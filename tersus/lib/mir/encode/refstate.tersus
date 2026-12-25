@@ -1,0 +1,2535 @@
+import std::core::types { Option };
+import std::map::map { HashMap };
+import std::set::set { HashSet };
+import data::ast::ast { AstBuiltin, AstNode, AstValidation };
+import data::codec::codec { Token };
+import data::intrinsics::intrinsics { AstPrim };
+import data::meta::meta { FnKind, mirModelAttr };
+import mir::pack::proofs { PackTerm };
+import data::validator::validator { ValidatorBuiltin, ValueRef };
+import mir::full::records { splitNodeRef };
+import mir::full::tokens { argEnd, integerAt, intToken, isRefAt, name, numberAt, operandEnd, sliceTokens, textAt, textStrAt, typeEnd, unwrapRefTokens, word, wordIs };
+import mir::instances::names { instanceNameAt };
+import mir::support::order { intAt, sortedOrder };
+import mir::analysis::rows { RefStepVal, operandLocalAt, operandLocalTok, parseCallTerm, parseRefSteps };
+import mir::encode::analysis { AliasEffects, CandidateMember, CandidatePassResult, PlaceVal, candidateMemberLookup, intListHas, localReferenceLeaves, referenceLeaves, resolveRef, swapRefRootTok, trackedBorrows };
+import mir::encode::checks { localTypeOf };
+import mir::encode::composites { bindEnvEntry, maybeAssumeMakeDataVariant };
+import mir::encode::contracts { RuleState, appendSteps, contractClauses, contractSteps };
+import mir::encode::proofs { refOperandTokens };
+import mir::encode::sequencefacts { proofBuiltin };
+import mir::encode::sequence { getSteps, setSteps };
+import mir::encode::variants { isEnumVariantName, variantRequirement };
+import mir::encode::types { ProgramEnv, invariantSplitEnv, lookupInvariantClauses, splitEnvLookup };
+import mir::encode::wire { BuildState, CtorFieldId, EncStep, StepsResult, ValidatorSymbol, applyBuiltinStep, applySymStep, assignStep, assumeStep, freshLocal, internSymbol, localRef, operandAt, prependCtorFields, splitNameValue, splitTermItems, splitTermView, termRef };
+import mir::analysis::types { FieldSpec, TypeDeclInfo, TypeTable, baseNameOf, baseNameView, baseNameViewStr, boxContent, fieldTypeLookup, fieldsOfRef, holdsInteriorMut, holdsMutRef, holdsRef, holdsSharedInteriorMut, isDynMutHolderTy, isMutRef, listElement, pushDeclFields, scalarType, tableBaseName, tupleElemTypes, typeKey, unref, variantFamilyStr };
+import mir::analysis::fninfo { FnInfo, fnTableIndex };
+import mir::encode::references { observedIgnoringExtractedMutLeaf };
+
+struct RefContext {
+    pub alias: AliasEffects,
+    pub modelled: Bool,
+    pub candidates: CandidatePassResult,
+    pub parentsOfLocals: HashMap<Int, HashSet<Int>>
+};
+struct ViewBinding { pub refLocal: Int, pub top: Int, pub steps: List<RefStepVal> };
+impl Clone for ViewBinding { };
+struct PlaceResult { pub ok: Bool, pub steps: List<EncStep>, pub value: ValueRef, pub state: BuildState };
+struct TypedPlaceResult { pub ok: Bool, pub extra: List<AstNode>, pub steps: List<EncStep>, pub value: ValueRef, pub state: BuildState };
+struct TypedStepsAcc { pub ok: Bool, pub extra: List<AstNode>, pub steps: List<EncStep>, pub state: BuildState };
+@noinline
+fn badPlace(state: BuildState) -> PlaceResult ~ {
+    return PlaceResult { ok: false, steps: [], value: termRef(0), state: state };
+};
+@noinline
+fn badTypedPlace(extra: List<AstNode>, state: BuildState) -> TypedPlaceResult ~ {
+    return TypedPlaceResult { ok: false, extra: extra, steps: [], value: termRef(0), state: state };
+};
+@noinline
+fn badTypedSteps(extra: List<AstNode>, state: BuildState) -> TypedStepsAcc ~ {
+    return TypedStepsAcc { ok: false, extra: extra, steps: [], state: state };
+};
+fn emptyTypeDeclRef() -> TypeDeclInfo ~ {
+    return TypeDeclInfo { name: String::new(), isStruct: false, structFields: [], enumVariants: [] };
+};
+fn sliceRefSteps(steps: &List<RefStepVal>, start: Int) -> List<RefStepVal> ~ {
+    out = [];
+    n = size(steps);
+    if start < 0 || start >= n { return out; };
+    for i in start..n { out.push(clone(get(steps, i))); };
+    return out;
+};
+// Matches SelfHostedMir.placeRefOf and SelfHostedMir.readPlace.
+fn placeRefOf(checked: Bool, rootRef: ValueRef, steps: &List<RefStepVal>, b0: BuildState) -> PlaceResult ~ {
+    curRef = rootRef;
+    curState = b0;
+    out = [];
+    for st in steps {
+        match st {
+            RefStepVal::RefField { owner: uo, field: field } => {
+                if checked && isEnumVariantName(&uo) {
+                    vr = variantRequirement(&uo, curRef, curState);
+                    out.push(vr.value);
+                    curState = vr.state;
+                };
+                fnId = internSymbol(ValidatorSymbol::Field { name: field.asStr() }, &mut curState);
+                alloc = freshLocal(curState);
+                local = alloc.id;
+                out.push(applySymStep(local, fnId, [curRef]));
+                curRef = localRef(local);
+                curState = alloc.state;
+            },
+            RefStepVal::RefTupleIndex { index: idx } => {
+                idxStr = String::fromInt(idx);
+                fnId = internSymbol(ValidatorSymbol::Field { name: idxStr.asStr() }, &mut curState);
+                alloc = freshLocal(curState);
+                local = alloc.id;
+                out.push(applySymStep(local, fnId, [curRef]));
+                curRef = localRef(local);
+                curState = alloc.state;
+            },
+            RefStepVal::RefIndex { op: op } => {
+                idxRes = operandAt(op, 0, size(op), curState);
+                if !idxRes.ok { return badPlace(idxRes.state); };
+                alloc = freshLocal(idxRes.state);
+                local = alloc.id;
+                if checked {
+                    got = getSteps(local, curRef, idxRes.refVal, alloc.state);
+                    if !got.ok { return badPlace(got.state); };
+                    out = appendSteps(out, &got.steps);
+                    curState = got.state;
+                } else {
+                    out.push(applyBuiltinStep(local, ValidatorBuiltin::Get, [curRef, idxRes.refVal]));
+                    curState = alloc.state;
+                };
+                curRef = localRef(local);
+            },
+        };
+    };
+    return PlaceResult { ok: true, steps: out, value: curRef, state: curState };
+};
+fn dropLeadingColons(s: &String) -> String ~ {
+    n = size(s.bytes);
+    i = 0;
+    scanning = true;
+    while i < n && scanning [{ affirm i >= 0; affirm i <= n; }] ~ {
+        if get(s.bytes, i) = toByte(58) { scanning = false; }
+        else { i = i + 1; };
+    };
+    colons = true;
+    while i < n && colons [{ affirm i >= 0; affirm i <= n; }] ~ {
+        if get(s.bytes, i) != toByte(58) { colons = false; }
+        else { i = i + 1; };
+    };
+    return s.slice(i, n);
+};
+struct FieldNamesResult { pub found: Bool, pub names: List<String> };
+fn fieldNamesFromSpecs(specs: &List<FieldSpec>) -> List<String> ~ {
+    out = [];
+    for f in specs { out.push(clone(f.name)); };
+    return out;
+};
+fn updateCtorFieldNames(table: &TypeTable, ctor: &String) -> FieldNamesResult ~ {
+    none = FieldNamesResult { found: false, names: [] };
+    cIdx = table.decls.lookupIndex(ctor);
+    if cIdx >= 0 {
+        decl = table.decls.valueRefAt(cIdx);
+        if (*decl).isStruct {
+            return FieldNamesResult { found: true, names: fieldNamesFromSpecs(&(*decl).structFields) };
+        };
+        shortName = dropLeadingColons(ctor);
+        for vi in 0..size(&(*decl).enumVariants) {
+            if vi < size(&(*decl).enumVariants) {
+                v = &get((*decl).enumVariants, vi);
+                if (*v).name = *ctor || shortName = (*v).name {
+                    return FieldNamesResult { found: true, names: fieldNamesFromSpecs(&(*v).fields) };
+                };
+            };
+        };
+        return none;
+    };
+    for ename in &table.order {
+        eIdx = table.decls.lookupIndex(ename);
+        if eIdx >= 0 {
+            decl = table.decls.valueRefAt(eIdx);
+            if !(*decl).isStruct {
+                for vi in 0..size(&(*decl).enumVariants) {
+                    if vi < size(&(*decl).enumVariants) {
+                        v = &get((*decl).enumVariants, vi);
+                        full = clone(ename).concatStr("::").concat(&(*v).name);
+                        if full = *ctor {
+                            return FieldNamesResult { found: true, names: fieldNamesFromSpecs(&(*v).fields) };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    vtoks = [word(String::fromStr("variant")), name(clone(ctor))];
+    fo = fieldsOfRef(table, &vtoks);
+    if fo.found {
+        return FieldNamesResult { found: true, names: fieldNamesFromSpecs(fo.fields) };
+    };
+    return none;
+};
+fn replaceCtorFieldNames(table: &TypeTable, ctor: &String) -> FieldNamesResult ~ {
+    ntoks = [word(String::fromStr("named")), name(clone(ctor)), intToken(0)];
+    fo = fieldsOfRef(table, &ntoks);
+    if fo.found {
+        return FieldNamesResult { found: true, names: fieldNamesFromSpecs(fo.fields) };
+    };
+    vtoks = [word(String::fromStr("variant")), name(clone(ctor))];
+    fv = fieldsOfRef(table, &vtoks);
+    if fv.found {
+        return FieldNamesResult { found: true, names: fieldNamesFromSpecs(fv.fields) };
+    };
+    return FieldNamesResult { found: false, names: [] };
+};
+fn localOnlyRefTokens(refVal: ValueRef) -> List<Token> ~ {
+    if refVal is ValueRef::Local {
+        return [word(String::fromStr("copy")), intToken((refVal as ValueRef::Local).local)];
+    };
+    return [];
+};
+struct FieldRefsAcc { pub ok: Bool, pub steps: List<EncStep>, pub refs: List<ValueRef>, pub state: BuildState };
+fn stepReplaceFieldArg(ctor: &String, field: &String, f: &String, rootRef: ValueRef, changed: ValueRef, acc: FieldRefsAcc) -> FieldRefsAcc ~ {
+    if !acc.ok { return acc; };
+    if f = field {
+        acc.refs.push(changed); p4t0 = mem::replace(&mut acc.refs, []); return FieldRefsAcc { ok: true, steps: acc.steps, refs: p4t0, state: acc.state };
+    };
+    fstep = [RefStepVal::RefField { owner: clone(ctor), field: clone(f) }];
+    fr = placeRefOf(false, rootRef, &fstep, acc.state);
+    if !fr.ok { return FieldRefsAcc { ok: false, steps: [], refs: [], state: fr.state }; };
+    acc.refs.push(fr.value); p4t1 = mem::replace(&mut acc.refs, []); return FieldRefsAcc { ok: true, steps: appendSteps(acc.steps, &fr.steps), refs: p4t1, state: fr.state };
+};
+struct CtorRegAcc { pub addedCfs: List<CtorFieldId>, pub state: BuildState };
+fn stepRegisterCtorField(ctorId: Int, fname: &String, idx: Int, acc: CtorRegAcc) -> CtorRegAcc ~ {
+    stAcc = acc.state;
+    fId = internSymbol(ValidatorSymbol::Field { name: fname.asStr() }, &mut stAcc);
+    acc.addedCfs.push(CtorFieldId { ctor: ctorId, field: fId, index: idx }); p4t2 = mem::replace(&mut acc.addedCfs, []); return CtorRegAcc { addedCfs: p4t2, state: stAcc };
+};
+fn stepReplaceProject(ctor: &String, fname: &String, newRef: ValueRef, origRef: ValueRef, acc: StepsResult) -> StepsResult ~ {
+    if !acc.ok { return acc; };
+    pstep = [RefStepVal::RefField { owner: clone(ctor), field: clone(fname) }];
+    pr = placeRefOf(false, newRef, &pstep, acc.state);
+    if !pr.ok { return StepsResult { ok: false, steps: [], state: pr.state }; };
+    steps = appendSteps(acc.steps, &pr.steps);
+    steps.push(assumeStep(0, pr.value, origRef));
+    return StepsResult { ok: true, steps: steps, state: pr.state };
+};
+fn maybeReplaceInvariants(
+    assumeMode: Bool,
+    penv: &ProgramEnv,
+    clauses: &List<Int>,
+    fnames: &List<String>,
+    refs: &List<ValueRef>,
+    extra: List<AstNode>,
+    state: BuildState
+) -> TypedStepsAcc ~ {
+    if size(clauses) = 0 { return TypedStepsAcc { ok: true, extra: extra, steps: [], state: state }; };
+    env = [];
+    for idx in 0..size(fnames) {
+        if idx < size(refs) {
+            tok = refOperandTokens(&state, get(refs, idx));
+            if !tok.found { return badTypedSteps(extra, state); };
+            env = bindEnvEntry(env, clone(get(fnames, idx)), tok.tokens);
+        };
+    };
+    rs = contractSteps(penv, assumeMode, clauses, RuleState { ok: true, extra: extra, steps: [], state: state, env: invariantSplitEnv(penv, env), nextLocal: 0 });
+    if !rs.ok { return badTypedSteps(rs.extra, rs.state); };
+    return TypedStepsAcc { ok: true, extra: rs.extra, steps: rs.steps, state: rs.state };
+};
+fn stepUpdateFieldArg(field: &String, f: &String, rootRef: ValueRef, changed: ValueRef, acc: FieldRefsAcc) -> FieldRefsAcc ~ {
+    if f = field {
+        acc.refs.push(changed); p4t3 = mem::replace(&mut acc.refs, []); return FieldRefsAcc { ok: true, steps: acc.steps, refs: p4t3, state: acc.state };
+    };
+    stAcc = acc.state;
+    fnId = internSymbol(ValidatorSymbol::Field { name: f.asStr() }, &mut stAcc);
+    alloc = freshLocal(stAcc);
+    local = alloc.id;
+    acc.steps.push(applySymStep(local, fnId, [rootRef])); p4t4 = mem::replace(&mut acc.steps, []); acc.refs.push(localRef(local)); p4t5 = mem::replace(&mut acc.refs, []); return FieldRefsAcc {
+        ok: true,
+        steps: p4t4,
+        refs: p4t5,
+        state: alloc.state
+    };
+};
+fn stepUpdateProject(fname: &String, newRef: ValueRef, argRef: ValueRef, acc: StepsResult) -> StepsResult ~ {
+    stAcc = acc.state;
+    fnId = internSymbol(ValidatorSymbol::Field { name: fname.asStr() }, &mut stAcc);
+    pAlloc = freshLocal(stAcc);
+    pLocal = pAlloc.id;
+    acc.steps.push(applySymStep(pLocal, fnId, [newRef])); p4t6 = mem::replace(&mut acc.steps, []); steps = p4t6;
+    steps.push(assumeStep(0, localRef(pLocal), argRef));
+    return StepsResult { ok: true, steps: steps, state: pAlloc.state };
+};
+fn maybeUpdateInvariants(
+    penv: &ProgramEnv,
+    clauses: &List<Int>,
+    fnames: &List<String>,
+    argRefs: &List<ValueRef>,
+    extra: List<AstNode>,
+    state: BuildState
+) -> TypedStepsAcc ~ {
+    if size(clauses) = 0 { return TypedStepsAcc { ok: true, extra: extra, steps: [], state: state }; };
+    env = [];
+    for idx in 0..size(fnames) {
+        if idx < size(argRefs) {
+            toks = localOnlyRefTokens(get(argRefs, idx));
+            if size(&toks) = 0 { return badTypedSteps(extra, state); };
+            env = bindEnvEntry(env, clone(get(fnames, idx)), toks);
+        };
+    };
+    rs = contractSteps(penv, false, clauses, RuleState { ok: true, extra: extra, steps: [], state: state, env: invariantSplitEnv(penv, env), nextLocal: 0 });
+    if !rs.ok { return badTypedSteps(rs.extra, rs.state); };
+    return TypedStepsAcc { ok: true, extra: rs.extra, steps: rs.steps, state: rs.state };
+};
+// Matches SelfHostedMir.replacePlace.
+fn emptyTokens() -> List<Token> ~ { return []; };
+fn unwrapPlaceType(penv: &ProgramEnv, ty: &List<Token>) -> List<Token> ~ {
+    cur = unref(ty);
+    bc = boxContent(&penv.storage, &cur);
+    if bc is Option::Some { return unwrapPlaceType(penv, (bc as Option::Some).value); };
+    return cur;
+};
+fn stepChildType(penv: &ProgramEnv, rootTy: &List<Token>, step: &RefStepVal) -> List<Token> ~ {
+    base = unwrapPlaceType(penv, rootTy);
+    match step {
+        RefStepVal::RefField { owner: ctor, field: field } => {
+            fr = fieldsOfRef(&penv.table, &base);
+            if fr.found {
+                ft = fieldTypeLookup(fr.fields, field);
+                if ft is Option::Some { return (ft as Option::Some).value; };
+            };
+            ntoks2 = [word(String::fromStr("named")), name(clone(ctor)), intToken(0)];
+            fr2 = fieldsOfRef(&penv.table, &ntoks2);
+            if fr2.found {
+                ft2 = fieldTypeLookup(fr2.fields, field);
+                if ft2 is Option::Some { return (ft2 as Option::Some).value; };
+            };
+            return [];
+        },
+        RefStepVal::RefTupleIndex { index: idx } => {
+            ets = tupleElemTypes(&base);
+            if idx >= 0 && idx < size(&ets) { return clone(get(&ets, idx)); };
+            return [];
+        },
+        RefStepVal::RefIndex { op: uo } => {
+            le = listElement(&penv.storage, &base);
+            if le is Option::Some { return (le as Option::Some).value; };
+            if wordIs(&base, 0, "array") { return sliceTokens(&base, 1, typeEnd(&base, 1)); };
+            return [];
+        },
+    };
+};
+fn replacePlaceAggregate(
+    assumeMode: Bool,
+    penv: &ProgramEnv,
+    childTy: &List<Token>,
+    head: &RefStepVal,
+    rest: &List<RefStepVal>,
+    rootRef: ValueRef,
+    valueRef: ValueRef,
+    isTuple: Bool,
+    tupleArity: Int,
+    ctor: &String,
+    field: &String,
+    names: &List<String>,
+    extra: List<AstNode>,
+    b0: BuildState
+) -> TypedPlaceResult ~ {
+    oneStep = [clone(head)];
+    r1 = placeRefOf(false, rootRef, &oneStep, b0);
+    if !r1.ok { return badTypedPlace(extra, r1.state); };
+    r2 = replacePlace(assumeMode, penv, childTy, r1.value, rest, valueRef, extra, r1.state);
+    if !r2.ok { return r2; };
+    fa = FieldRefsAcc { ok: true, steps: [], refs: [], state: r2.state };
+    for f in names {
+        fa = stepReplaceFieldArg(ctor, field, f, rootRef, r2.value, fa);
+    };
+    if !fa.ok { return badTypedPlace(r2.extra, fa.state); };
+    stFa = fa.state;
+    sym = if isTuple { ValidatorSymbol::TupleCtor { arity: tupleArity } } else { ValidatorSymbol::Ctor { name: ctor.asStr() } };
+    ctorId = internSymbol(sym, &mut stFa);
+    alloc = freshLocal(stFa);
+    local = alloc.id;
+    newRef = localRef(local);
+    create = applySymStep(local, ctorId, clone(fa.refs));
+    reg = CtorRegAcc { addedCfs: [], state: alloc.state };
+    for idx in 0..size(names) {
+        reg = stepRegisterCtorField(ctorId, get(names, idx), idx, reg);
+    };
+    nextCfs = prependCtorFields(&reg.addedCfs, &reg.state.ctorFields);
+    dCf = mem::replace(&mut reg.state.ctorFields, nextCfs);
+    proj = StepsResult { ok: true, steps: [], state: reg.state };
+    for idx in 0..size(names) {
+        if idx < size(&fa.refs) {
+            proj = stepReplaceProject(ctor, get(names, idx), newRef, get(&fa.refs, idx), proj);
+        };
+    };
+    if !proj.ok { return badTypedPlace(r2.extra, proj.state); };
+    if isTuple {
+        allSteps = appendSteps(r1.steps, &r2.steps);
+        allSteps = appendSteps(allSteps, &fa.steps);
+        allSteps.push(create);
+        allSteps = appendSteps(allSteps, &proj.steps);
+        return TypedPlaceResult { ok: true, extra: r2.extra, steps: allSteps, value: newRef, state: proj.state };
+    };
+    base = baseNameOf(ctor);
+    clauses = lookupInvariantClauses(penv, ctor, &base);
+    invRes = maybeReplaceInvariants(assumeMode, penv, &clauses, names, &fa.refs, r2.extra, proj.state);
+    if !invRes.ok { return badTypedPlace(invRes.extra, invRes.state); };
+    allSteps = appendSteps(r1.steps, &r2.steps);
+    allSteps = appendSteps(allSteps, &fa.steps);
+    allSteps.push(create);
+    varStep = maybeAssumeMakeDataVariant(ctor, local, allSteps, invRes.state);
+    if !varStep.ok { return badTypedPlace(invRes.extra, varStep.state); };
+    allSteps = appendSteps(varStep.steps, &proj.steps);
+    allSteps = appendSteps(allSteps, &invRes.steps);
+    return TypedPlaceResult { ok: true, extra: invRes.extra, steps: allSteps, value: newRef, state: varStep.state };
+};
+fn replacePlace(
+    assumeMode: Bool,
+    penv: &ProgramEnv,
+    rootTy: &List<Token>,
+    rootRef: ValueRef,
+    path: &List<RefStepVal>,
+    valueRef: ValueRef,
+    extra: List<AstNode>,
+    b0: BuildState
+) -> TypedPlaceResult ~ {
+    if size(path) = 0 {
+        return TypedPlaceResult { ok: true, extra: extra, steps: [], value: valueRef, state: b0 };
+    };
+    head = get(path, 0);
+    rest = sliceRefSteps(path, 1);
+    childTy = stepChildType(penv, rootTy, head);
+    match head {
+        RefStepVal::RefField { owner: ctor, field: field } => {
+            fnames = replaceCtorFieldNames(&penv.table, ctor);
+            if !fnames.found {
+                oneStep = [clone(head)];
+                r1 = placeRefOf(false, rootRef, &oneStep, b0);
+                if !r1.ok { return badTypedPlace(extra, r1.state); };
+                r2 = replacePlace(assumeMode, penv, &childTy, r1.value, &rest, valueRef, extra, r1.state);
+                if !r2.ok { return r2; };
+                return badTypedPlace(r2.extra, r2.state);
+            };
+            return replacePlaceAggregate(assumeMode, penv, &childTy, head, &rest, rootRef, valueRef, false, 0, ctor, field, &fnames.names, extra, b0);
+        },
+        RefStepVal::RefTupleIndex { index: tidx } => {
+            baseTy = unwrapPlaceType(penv, rootTy);
+            ets = tupleElemTypes(&baseTy);
+            if size(&ets) = 0 || tidx < 0 || tidx >= size(&ets) { return badTypedPlace(extra, b0); };
+            ctor = "$tuple:".concatString(String::fromInt(size(&ets)));
+            field = String::fromInt(tidx);
+            names = [];
+            for i in 0..size(&ets) { names.push(String::fromInt(i)); };
+            return replacePlaceAggregate(assumeMode, penv, &childTy, head, &rest, rootRef, valueRef, true, size(&ets), &ctor, &field, &names, extra, b0);
+        },
+        RefStepVal::RefIndex { op: op } => {
+            idxRes = operandAt(op, 0, size(op), b0);
+            if !idxRes.ok { return badTypedPlace(extra, idxRes.state); };
+            oneStep = [clone(head)];
+            r1 = placeRefOf(false, rootRef, &oneStep, idxRes.state);
+            if !r1.ok { return badTypedPlace(extra, r1.state); };
+            r2 = replacePlace(assumeMode, penv, &childTy, r1.value, &rest, valueRef, extra, r1.state);
+            if !r2.ok { return r2; };
+            alloc = freshLocal(r2.state);
+            local = alloc.id;
+            newRef = localRef(local);
+            s3 = setSteps(local, rootRef, idxRes.refVal, r2.value, alloc.state);
+            if !s3.ok { return badTypedPlace(r2.extra, s3.state); };
+            allSteps = appendSteps(r1.steps, &r2.steps);
+            allSteps = appendSteps(allSteps, &s3.steps);
+            return TypedPlaceResult { ok: true, extra: r2.extra, steps: allSteps, value: newRef, state: s3.state };
+        },
+    };
+};
+fn updateRefOfAggregate(
+    penv: &ProgramEnv,
+    childTy: &List<Token>,
+    head: &RefStepVal,
+    rest: &List<RefStepVal>,
+    rootRef: ValueRef,
+    valueRef: ValueRef,
+    isTuple: Bool,
+    tupleArity: Int,
+    ctor: &String,
+    field: &String,
+    names: &List<String>,
+    extra: List<AstNode>,
+    b0: BuildState
+) -> TypedPlaceResult ~ {
+    oneStep = [clone(head)];
+    r1 = placeRefOf(false, rootRef, &oneStep, b0);
+    if !r1.ok { return badTypedPlace(extra, r1.state); };
+    r2 = updateRefOf(penv, childTy, r1.value, rest, valueRef, extra, r1.state);
+    if !r2.ok { return r2; };
+    fa = FieldRefsAcc { ok: true, steps: [], refs: [], state: r2.state };
+    for f in names {
+        fa = stepUpdateFieldArg(field, f, rootRef, r2.value, fa);
+    };
+    stFa = fa.state;
+    sym = if isTuple { ValidatorSymbol::TupleCtor { arity: tupleArity } } else { ValidatorSymbol::Ctor { name: ctor.asStr() } };
+    ctorId = internSymbol(sym, &mut stFa);
+    alloc = freshLocal(stFa);
+    local = alloc.id;
+    newRef = localRef(local);
+    create = applySymStep(local, ctorId, clone(fa.refs));
+    proj = StepsResult { ok: true, steps: [], state: alloc.state };
+    for idx in 0..size(names) {
+        if idx < size(&fa.refs) {
+            proj = stepUpdateProject(get(names, idx), newRef, get(&fa.refs, idx), proj);
+        };
+    };
+    if isTuple {
+        allSteps = appendSteps(r1.steps, &r2.steps);
+        allSteps = appendSteps(allSteps, &fa.steps);
+        allSteps.push(create);
+        allSteps = appendSteps(allSteps, &proj.steps);
+        return TypedPlaceResult { ok: true, extra: r2.extra, steps: allSteps, value: newRef, state: proj.state };
+    };
+    base = baseNameOf(ctor);
+    clauses = lookupInvariantClauses(penv, ctor, &base);
+    invRes = maybeUpdateInvariants(penv, &clauses, names, &fa.refs, r2.extra, proj.state);
+    if !invRes.ok { return badTypedPlace(invRes.extra, invRes.state); };
+    allSteps = appendSteps(r1.steps, &r2.steps);
+    allSteps = appendSteps(allSteps, &fa.steps);
+    allSteps.push(create);
+    varStep = maybeAssumeMakeDataVariant(ctor, local, allSteps, invRes.state);
+    if !varStep.ok { return badTypedPlace(invRes.extra, varStep.state); };
+    allSteps = appendSteps(varStep.steps, &proj.steps);
+    allSteps = appendSteps(allSteps, &invRes.steps);
+    return TypedPlaceResult { ok: true, extra: invRes.extra, steps: allSteps, value: newRef, state: varStep.state };
+};
+// Matches SelfHostedMir.updateRefOf.
+fn updateRefOf(
+    penv: &ProgramEnv,
+    rootTy: &List<Token>,
+    rootRef: ValueRef,
+    steps: &List<RefStepVal>,
+    valueRef: ValueRef,
+    extra: List<AstNode>,
+    b0: BuildState
+) -> TypedPlaceResult ~ {
+    if size(steps) = 0 {
+        return TypedPlaceResult { ok: true, extra: extra, steps: [], value: valueRef, state: b0 };
+    };
+    head = get(steps, 0);
+    rest = sliceRefSteps(steps, 1);
+    childTy = stepChildType(penv, rootTy, head);
+    match head {
+        RefStepVal::RefField { owner: ctor, field: field } => {
+            fnames = updateCtorFieldNames(&penv.table, ctor);
+            if !fnames.found {
+                oneStep = [clone(head)];
+                r1 = placeRefOf(false, rootRef, &oneStep, b0);
+                if !r1.ok { return badTypedPlace(extra, r1.state); };
+                r2 = updateRefOf(penv, &childTy, r1.value, &rest, valueRef, extra, r1.state);
+                if !r2.ok { return r2; };
+                return badTypedPlace(r2.extra, r2.state);
+            };
+            return updateRefOfAggregate(penv, &childTy, head, &rest, rootRef, valueRef, false, 0, ctor, field, &fnames.names, extra, b0);
+        },
+        RefStepVal::RefTupleIndex { index: tidx } => {
+            baseTy = unwrapPlaceType(penv, rootTy);
+            ets = tupleElemTypes(&baseTy);
+            if size(&ets) = 0 || tidx < 0 || tidx >= size(&ets) { return badTypedPlace(extra, b0); };
+            emptyCtor = String::new();
+            field = String::fromInt(tidx);
+            names = [];
+            for i in 0..size(&ets) { names.push(String::fromInt(i)); };
+            return updateRefOfAggregate(penv, &childTy, head, &rest, rootRef, valueRef, true, size(&ets), &emptyCtor, &field, &names, extra, b0);
+        },
+        RefStepVal::RefIndex { op: op } => {
+            idxRes = operandAt(op, 0, size(op), b0);
+            if !idxRes.ok { return badTypedPlace(extra, idxRes.state); };
+            oneStep = [clone(head)];
+            r1 = placeRefOf(false, rootRef, &oneStep, idxRes.state);
+            if !r1.ok { return badTypedPlace(extra, r1.state); };
+            r2 = updateRefOf(penv, &childTy, r1.value, &rest, valueRef, extra, r1.state);
+            if !r2.ok { return r2; };
+            alloc = freshLocal(r2.state);
+            local = alloc.id;
+            newRef = localRef(local);
+            s3 = setSteps(local, rootRef, idxRes.refVal, r2.value, alloc.state);
+            if !s3.ok { return badTypedPlace(r2.extra, s3.state); };
+            allSteps = appendSteps(r1.steps, &r2.steps);
+            allSteps = appendSteps(allSteps, &s3.steps);
+            return TypedPlaceResult { ok: true, extra: r2.extra, steps: allSteps, value: newRef, state: s3.state };
+        },
+    };
+};
+// Matches SelfHostedMir.viewsThrough (sorted by ascending ref local ID).
+fn viewsThrough(alias: &AliasEffects, root: Int) -> List<ViewBinding> ~ {
+    rawKeys = [];
+    for bi in 0..alias.borrows.places.size() { if bi < alias.borrows.places.size() { rawKeys.push((*alias.borrows.places.entryRef(bi)).key); }; };
+    sorted = [];
+    for i in sortedOrder(&rawKeys) { sorted.push(intAt(&rawKeys, i)); };
+    out = [];
+    for refLocal in &sorted {
+        if refLocal != root {
+            let seen: HashSet<Int> = HashSet::new();
+            cur = refLocal;
+            foundRoot = false;
+            active = true;
+            while active ~ {
+                pIdx = if seen.contains(&cur) { 0 - 1 } else { alias.borrows.places.lookupIndex(&cur) };
+                if pIdx < 0 {
+                    active = false;
+                } else {
+                    seen.insert(cur);
+                    parent = (*alias.borrows.places.valueRefAt(pIdx)).root;
+                    if parent = root { foundRoot = true; active = false; }
+                    else { cur = parent; };
+                };
+            };
+            if foundRoot {
+                resolved = resolveRef(&alias.borrows.places, refLocal);
+                out.push(ViewBinding { refLocal: refLocal, top: resolved.root, steps: resolved.steps });
+            };
+        };
+    };
+    return out;
+};
+fn bindView(view: &ViewBinding, acc: StepsResult) -> StepsResult ~ {
+    if !acc.ok { return acc; };
+    pr = placeRefOf(false, localRef(view.top), &view.steps, acc.state);
+    if !pr.ok { return StepsResult { ok: false, steps: acc.steps, state: pr.state }; };
+    steps = appendSteps(acc.steps, &pr.steps);
+    steps.push(assignStep(view.refLocal, pr.value));
+    return StepsResult { ok: true, steps: steps, state: pr.state };
+};
+fn maybeBindView(hasDefined: Bool, defined: &HashSet<Int>, view: &ViewBinding, acc: StepsResult) -> StepsResult ~ {
+    if !acc.ok { return acc; };
+    if hasDefined && !defined.contains(&view.refLocal) { return acc; };
+    return bindView(view, acc);
+};
+fn rebindThrough(alias: &AliasEffects, hasDefined: Bool, defined: &HashSet<Int>, root: Int, b0: BuildState) -> StepsResult ~ {
+    views = viewsThrough(alias, root);
+    acc = StepsResult { ok: true, steps: [], state: b0 };
+    for v in &views {
+        acc = maybeBindView(hasDefined, defined, v, acc);
+    };
+    return acc;
+};
+struct CompleteTargetsResult { pub ok: Bool, pub points: List<PlaceVal> };
+fn completeTargets(ctx: &RefContext, refLocal: Int) -> CompleteTargetsResult ~ {
+    none = CompleteTargetsResult { ok: false, points: [] };
+    if !ctx.candidates.ok { return none; };
+    tIdx = ctx.candidates.places.targets.lookupIndex(&refLocal);
+    if tIdx < 0 { return none; };
+    pts = ctx.candidates.places.targets.valueRefAt(tIdx);
+    if size(pts) = 0 { return none; };
+    out = [];
+    for pi in 0..size(pts) {
+        if pi < size(pts) {
+            p = &get(*pts, pi);
+            if !(*p).known { return none; };
+            out.push(PlaceVal { root: (*p).root, steps: clone((*p).path) });
+        };
+    };
+    return CompleteTargetsResult { ok: true, points: out };
+};
+fn describedHolders(ctx: &RefContext, hasDefined: Bool, defined: &HashSet<Int>, roots: &List<Int>) -> List<CandidateMember> ~ {
+    if !ctx.candidates.ok { return []; };
+    out = [];
+    for row in &ctx.candidates.places.members {
+        if !intListHas(roots, row.owner) && (!hasDefined || defined.contains(&row.owner)) {
+            hits = false;
+            for p in &row.points { if intListHas(roots, p.root) { hits = true; }; };
+            if hits { out.push(clone(row)); };
+        };
+    };
+    return out;
+};
+fn closeLive(ctx: &RefContext, live: &HashSet<Int>) -> HashSet<Int> ~ {
+    cur = clone(live);
+    if !ctx.candidates.ok {
+        for li in 0..live.size() {
+            if li < live.size() {
+                top = resolveRef(&ctx.alias.borrows.places, *live.elementRef(li)).root;
+                cur.insert(top);
+            };
+        };
+        return cur;
+    };
+    changed = true;
+    while changed ~ {
+        before = cur.size();
+        next = clone(cur);
+        for ti in 0..ctx.candidates.places.targets.size() {
+            if ti < ctx.candidates.places.targets.size() {
+                entry = ctx.candidates.places.targets.entryRef(ti);
+                if cur.contains(&(*entry).key) {
+                    for pi in 0..size(&(*entry).value) { if pi < size(&(*entry).value) { next.insert(get((*entry).value, pi).root); }; };
+                };
+            };
+        };
+        for row in &ctx.candidates.places.members {
+            if cur.contains(&row.owner) {
+                for p in &row.points { next.insert(p.root); };
+            };
+        };
+        for ci in 0..cur.size() {
+            if ci < cur.size() {
+                top = resolveRef(&ctx.alias.borrows.places, *cur.elementRef(ci)).root;
+                next.insert(top);
+            };
+        };
+        cur = next;
+        changed = cur.size() != before;
+    };
+    return cur;
+};
+fn observed(ctx: &RefContext, b: &BuildState, local: Int) -> Bool ~ {
+    if !b.hasLive { return true; };
+    closed = closeLive(ctx, &b.live);
+    return closed.contains(&local);
+};
+fn invariantFree(penv: &ProgramEnv, startTy: &List<Token>) -> Bool ~ {
+    let seen: HashSet<String> = HashSet::new();
+    work = [clone(startTy)];
+    while size(&work) > 0 ~ {
+        ty = clone(get(&work, size(&work) - 1));
+        work.pop();
+        if size(&ty) = 0 { return false; };
+        if scalarType(&ty) {
+            // invariant-free
+        } else if isRefAt(&ty, 0) {
+            work.push(unwrapRefTokens(&ty));
+        } else if wordIs(&ty, 0, "uninit") {
+            work.push(sliceTokens(&ty, 1, size(&ty)));
+        } else if wordIs(&ty, 0, "fn") {
+            // invariant-free
+        } else if wordIs(&ty, 0, "array") {
+            end = typeEnd(&ty, 1);
+            if end <= 1 { return false; };
+            work.push(sliceTokens(&ty, 1, end));
+        } else {
+            k = typeKey(&ty);
+            if !seen.contains(&k) {
+                hasInv = false;
+                if wordIs(&ty, 0, "named") {
+                    base = textStrAt(&ty, 1);
+                    bname = baseNameViewStr(base);
+                    i1 = penv.invariants.lookupIndex(&base);
+                    if i1 >= 0 && size(penv.invariants.valueRefAt(i1)) > 0 {
+                        hasInv = true;
+                    } else {
+                        i2 = penv.invariants.lookupIndex(&bname);
+                        if i2 >= 0 && size(penv.invariants.valueRefAt(i2)) > 0 {
+                            hasInv = true;
+                        };
+                    };
+                };
+                if hasInv { return false; };
+                le = listElement(&penv.storage, &ty);
+                be = boxContent(&penv.storage, &ty);
+                if le is Option::Some {
+                    seen.insert(k);
+                    work.push((le as Option::Some).value);
+                } else if be is Option::Some {
+                    seen.insert(k);
+                    work.push((be as Option::Some).value);
+                } else if wordIs(&ty, 0, "named") {
+                    inst = instanceNameAt(&ty, 0);
+                    base = textStrAt(&ty, 1);
+                    di1 = penv.table.decls.lookupIndex(&inst);
+                    if di1 >= 0 {
+                        seen.insert(k);
+                        work = pushDeclFields(work, penv.table.decls.valueRefAt(di1));
+                    } else {
+                        di2 = penv.table.decls.lookupIndex(&base);
+                        if di2 >= 0 {
+                            seen.insert(k);
+                            work = pushDeclFields(work, penv.table.decls.valueRefAt(di2));
+                        } else {
+                            me1 = penv.table.modelElems.lookupIndex(&inst);
+                            if me1 >= 0 {
+                                seen.insert(k);
+                                work.push(clone(*penv.table.modelElems.valueRefAt(me1)));
+                            } else {
+                                me2 = penv.table.modelElems.lookupIndex(&base);
+                                if me2 >= 0 {
+                                    seen.insert(k);
+                                    work.push(clone(*penv.table.modelElems.valueRefAt(me2)));
+                                } else {
+                                    return false;
+                                };
+                            };
+                        };
+                    };
+                } else if wordIs(&ty, 0, "variant") {
+                    fam = variantFamilyStr(textStrAt(&ty, 1));
+                    bfam = baseNameView(&fam);
+                    fi1 = penv.invariants.lookupIndex(&fam);
+                    if fi1 >= 0 && size(penv.invariants.valueRefAt(fi1)) > 0 {
+                        return false;
+                    };
+                    fi2 = penv.invariants.lookupIndex(&bfam);
+                    if fi2 >= 0 && size(penv.invariants.valueRefAt(fi2)) > 0 {
+                        return false;
+                    };
+                    fo = fieldsOfRef(&penv.table, &ty);
+                    if !fo.found { return false; };
+                    seen.insert(k);
+                    for fi in 0..size(*fo.fields) {
+                        if fi < size(*fo.fields) { work.push(clone(get(*fo.fields, fi).ty)); };
+                    };
+                } else {
+                    return false;
+                };
+            };
+        };
+    };
+    return true;
+};
+fn mayHoldInto(ctx: &RefContext, roots: &List<Int>, local: Int) -> Bool ~ {
+    if !ctx.candidates.ok { return true; };
+    tIdx = ctx.candidates.places.targets.lookupIndex(&local);
+    described = tIdx >= 0;
+    if tIdx >= 0 {
+        tRef = ctx.candidates.places.targets.valueRefAt(tIdx);
+        for pi in 0..size(tRef) { if pi < size(tRef) && intListHas(roots, get(*tRef, pi).root) { return true; }; };
+    };
+    for row in &ctx.candidates.places.members {
+        if row.owner = local {
+            described = true;
+            for p in &row.points { if intListHas(roots, p.root) { return true; }; };
+        };
+    };
+    return !described;
+};
+fn isDirectNamedBase(penv: &ProgramEnv, ty: &List<Token>, elemBase: &String) -> Bool ~ {
+    u = unref(ty);
+    if !wordIs(&u, 0, "named") || size(&u) < 2 { return false; };
+    nm = textAt(&u, 1);
+    if nm = *elemBase || baseNameOf(&nm) = *elemBase { return true; };
+    inst = instanceNameAt(&u, 0);
+    return tableBaseName(&penv.table, &inst) = *elemBase;
+};
+fn tyMayReachStructBaseGo(
+    penv: &ProgramEnv,
+    ty: &List<Token>,
+    elemBase: &String,
+    visited: &mut HashSet<String>,
+    depth: Int
+) -> Bool ~ {
+    if depth > 24 || size(ty) = 0 { return true; };
+    if scalarType(ty) { return false; };
+    if isRefAt(ty, 0) {
+        inner = unwrapRefTokens(ty);
+        return tyMayReachStructBaseGo(penv, &inner, elemBase, visited, depth + 1);
+    };
+    if wordIs(ty, 0, "uninit") {
+        inner = sliceTokens(ty, 1, size(ty));
+        return tyMayReachStructBaseGo(penv, &inner, elemBase, visited, depth + 1);
+    };
+    if wordIs(ty, 0, "array") {
+        elEnd = typeEnd(ty, 1);
+        if elEnd <= 1 || elEnd > size(ty) { return true; };
+        el = sliceTokens(ty, 1, elEnd);
+        return tyMayReachStructBaseGo(penv, &el, elemBase, visited, depth + 1);
+    };
+    if wordIs(ty, 0, "tuple") {
+        elems = tupleElemTypes(ty);
+        for el in &elems {
+            if tyMayReachStructBaseGo(penv, el, elemBase, visited, depth + 1) { return true; };
+        };
+        return false;
+    };
+    le = listElement(&penv.storage, ty);
+    if le is Option::Some {
+        lv = (le as Option::Some).value;
+        return tyMayReachStructBaseGo(penv, &lv, elemBase, visited, depth + 1);
+    };
+    be = boxContent(&penv.storage, ty);
+    if be is Option::Some {
+        bv = (be as Option::Some).value;
+        return tyMayReachStructBaseGo(penv, &bv, elemBase, visited, depth + 1);
+    };
+    if wordIs(ty, 0, "named") {
+        if size(ty) < 3 { return true; };
+        nm = textAt(ty, 1);
+        inst = instanceNameAt(ty, 0);
+        base = baseNameOf(&nm);
+        if nm = *elemBase || base = *elemBase || tableBaseName(&penv.table, &inst) = *elemBase { return true; };
+        argc = numberAt(ty, 2);
+        if argc < 0 { return true; };
+        cur = 3;
+        for ai in 0..argc {
+            nxt = argEnd(ty, cur);
+            if nxt <= cur || nxt > size(ty) { return true; };
+            if wordIs(ty, cur, "type") {
+                argTy = sliceTokens(ty, cur + 1, nxt);
+                if tyMayReachStructBaseGo(penv, &argTy, elemBase, visited, depth + 1) { return true; };
+            };
+            cur = nxt;
+        };
+        dIdx = penv.table.decls.lookupIndex(&inst);
+        if dIdx < 0 { dIdx = penv.table.decls.lookupIndex(&base); };
+        if dIdx < 0 { return true; };
+        if (*visited).contains(&inst) { return false; };
+        (*visited).insert(inst);
+        d = penv.table.decls.valueRefAt(dIdx);
+        if (*d).isStruct {
+            sfs = &(*d).structFields;
+            for fi in 0..size(sfs) {
+                if fi < size(sfs) && tyMayReachStructBaseGo(penv, &get(*sfs, fi).ty, elemBase, visited, depth + 1) { return true; };
+            };
+            return false;
+        };
+        evs = &(*d).enumVariants;
+        for vi in 0..size(evs) {
+            if vi < size(evs) {
+                vr = &get(*evs, vi);
+                vfs = &(*vr).fields;
+                for fi in 0..size(vfs) {
+                    if fi < size(vfs) && tyMayReachStructBaseGo(penv, &get(*vfs, fi).ty, elemBase, visited, depth + 1) { return true; };
+                };
+            };
+        };
+        return false;
+    };
+    if wordIs(ty, 0, "variant") {
+        if size(ty) < 2 { return true; };
+        vname = textAt(ty, 1);
+        fr = fieldsOfRef(&penv.table, ty);
+        if !fr.found { return true; };
+        if (*visited).contains(&vname) { return false; };
+        (*visited).insert(vname);
+        for fi in 0..size(fr.fields) {
+            if fi < size(fr.fields) && tyMayReachStructBaseGo(penv, &get(*fr.fields, fi).ty, elemBase, visited, depth + 1) { return true; };
+        };
+        return false;
+    };
+    // Fail closed on param, proj, var, forall, fn, fnc, closures, and unknown type tags.
+    return true;
+};
+fn tyMayReachStructBase(penv: &ProgramEnv, ty: &List<Token>, elemBase: &String) -> Bool ~ {
+    let visited: HashSet<String> = HashSet::new();
+    return tyMayReachStructBaseGo(penv, ty, elemBase, &mut visited, 0);
+};
+fn projectedElemFieldSafe(penv: &ProgramEnv, elemTy: &List<Token>, fld: &String, elemBase: &String) -> Bool ~ {
+    u = unref(elemTy);
+    fr = fieldsOfRef(&penv.table, &u);
+    if !fr.found { return false; };
+    ftOpt = fieldTypeLookup(fr.fields, fld);
+    if ftOpt is Option::None { return false; };
+    return !tyMayReachStructBase(penv, &(ftOpt as Option::Some).value, elemBase);
+};
+fn structNameHasInvariant(penv: &ProgramEnv, nameStr: &String) -> Bool ~ {
+    i1 = penv.invariants.lookupIndex(nameStr);
+    if i1 >= 0 && size(penv.invariants.valueRefAt(i1)) > 0 { return true; };
+    bname = baseNameOf(nameStr);
+    i2 = penv.invariants.lookupIndex(&bname);
+    return i2 >= 0 && size(penv.invariants.valueRefAt(i2)) > 0;
+};
+fn getOnElemListAtomTy(
+    penv: &ProgramEnv,
+    id: Int,
+    elemBase: &String,
+    elemField: &String,
+    elemAtoms: &HashSet<String>,
+    directElemAtoms: &HashMap<String, List<Token>>,
+    elemListAtoms: &HashMap<String, List<Token>>,
+    seen: &mut HashSet<String>,
+    depth: Int
+) -> Option<List<Token>> ~ {
+    let emptyExtra: List<AstNode> = [];
+    p = splitTermView(&penv.baseArena, &emptyExtra, id);
+    if !(p is PackTerm::Call) { return Option::None; };
+    c = p as PackTerm::Call;
+    args = splitTermItems(&penv.baseArena, &emptyExtra, c.xs);
+    if size(&args) != 2 { return Option::None; };
+    isGet = false;
+    h = splitTermView(&penv.baseArena, &emptyExtra, c.f);
+    if h is PackTerm::Atom && splitNameValue(&penv.baseArena, &emptyExtra, (h as PackTerm::Atom).n).eqStr("get") {
+        isGet = true;
+    };
+    sb = proofBuiltin(&penv.baseArena, &emptyExtra, c.f);
+    if sb.found && (sb.value is AstBuiltin::Primitive) && ((sb.value as AstBuiltin::Primitive).op is AstPrim::Get) {
+        isGet = true;
+    };
+    if !isGet { return Option::None; };
+    t0 = splitTermView(&penv.baseArena, &emptyExtra, get(&args, 0));
+    if !(t0 is PackTerm::Atom) { return Option::None; };
+    t0Name = splitNameValue(&penv.baseArena, &emptyExtra, (t0 as PackTerm::Atom).n);
+    li = elemListAtoms.lookupIndex(&t0Name);
+    if li < 0 { return Option::None; };
+    if !fnElemFieldContractSafe(penv, get(&args, 1), elemBase, elemField, elemAtoms, directElemAtoms, elemListAtoms, seen, depth + 1) {
+        return Option::None;
+    };
+    return Option::Some { value: clone(*elemListAtoms.valueRefAt(li)) };
+};
+fn fnElemFieldContractSafe(
+    penv: &ProgramEnv,
+    id: Int,
+    elemBase: &String,
+    elemField: &String,
+    elemAtoms: &HashSet<String>,
+    directElemAtoms: &HashMap<String, List<Token>>,
+    elemListAtoms: &HashMap<String, List<Token>>,
+    seen: &mut HashSet<String>,
+    depth: Int
+) -> Bool ~ {
+    if depth > 48 { return false; };
+    let emptyExtra: List<AstNode> = [];
+    p = splitTermView(&penv.baseArena, &emptyExtra, id);
+    if p is PackTerm::Atom {
+        an = splitNameValue(&penv.baseArena, &emptyExtra, (p as PackTerm::Atom).n);
+        return !elemAtoms.contains(&an);
+    };
+    if p is PackTerm::Bound || p is PackTerm::Constant { return true; };
+    if p is PackTerm::Old {
+        an = splitNameValue(&penv.baseArena, &emptyExtra, (p as PackTerm::Old).n);
+        return !elemAtoms.contains(&an);
+    };
+    if p is PackTerm::TupleIndex {
+        return fnElemFieldContractSafe(penv, (p as PackTerm::TupleIndex).target, elemBase, elemField, elemAtoms, directElemAtoms, elemListAtoms, seen, depth + 1);
+    };
+    if p is PackTerm::Implies {
+        im = p as PackTerm::Implies;
+        return fnElemFieldContractSafe(penv, im.lhs, elemBase, elemField, elemAtoms, directElemAtoms, elemListAtoms, seen, depth + 1)
+            && fnElemFieldContractSafe(penv, im.rhs, elemBase, elemField, elemAtoms, directElemAtoms, elemListAtoms, seen, depth + 1);
+    };
+    if p is PackTerm::Quantifier {
+        q = p as PackTerm::Quantifier;
+        guards = splitTermItems(&penv.baseArena, &emptyExtra, q.gs);
+        for g in &guards {
+            if !fnElemFieldContractSafe(penv, g, elemBase, elemField, elemAtoms, directElemAtoms, elemListAtoms, seen, depth + 1) { return false; };
+        };
+        return fnElemFieldContractSafe(penv, q.b, elemBase, elemField, elemAtoms, directElemAtoms, elemListAtoms, seen, depth + 1);
+    };
+    if p is PackTerm::Call {
+        call = p as PackTerm::Call;
+        args = splitTermItems(&penv.baseArena, &emptyExtra, call.xs);
+        symbol = proofBuiltin(&penv.baseArena, &emptyExtra, call.f);
+        if symbol.found {
+            if symbol.value is AstBuiltin::Project {
+                proj = symbol.value as AstBuiltin::Project;
+                fld = splitNameValue(&penv.baseArena, &emptyExtra, proj.f);
+                if fld = *elemField { return false; };
+                if size(&args) = 1 {
+                    a0 = splitTermView(&penv.baseArena, &emptyExtra, get(&args, 0));
+                    if a0 is PackTerm::Atom {
+                        a0Name = splitNameValue(&penv.baseArena, &emptyExtra, (a0 as PackTerm::Atom).n);
+                        di = directElemAtoms.lookupIndex(&a0Name);
+                        if di >= 0 && projectedElemFieldSafe(penv, directElemAtoms.valueRefAt(di), &fld, elemBase) { return true; };
+                    };
+                    gTy = getOnElemListAtomTy(penv, get(&args, 0), elemBase, elemField, elemAtoms, directElemAtoms, elemListAtoms, seen, depth);
+                    if gTy is Option::Some && projectedElemFieldSafe(penv, &(gTy as Option::Some).value, &fld, elemBase) { return true; };
+                };
+                for a in &args {
+                    if !fnElemFieldContractSafe(penv, a, elemBase, elemField, elemAtoms, directElemAtoms, elemListAtoms, seen, depth + 1) { return false; };
+                };
+                return true;
+            };
+            if symbol.value is AstBuiltin::FieldBuiltin {
+                fb = symbol.value as AstBuiltin::FieldBuiltin;
+                fld = splitNameValue(&penv.baseArena, &emptyExtra, fb.n);
+                if fld = *elemField { return false; };
+                if size(&args) = 1 {
+                    a0 = splitTermView(&penv.baseArena, &emptyExtra, get(&args, 0));
+                    if a0 is PackTerm::Atom {
+                        a0Name = splitNameValue(&penv.baseArena, &emptyExtra, (a0 as PackTerm::Atom).n);
+                        di = directElemAtoms.lookupIndex(&a0Name);
+                        if di >= 0 && projectedElemFieldSafe(penv, directElemAtoms.valueRefAt(di), &fld, elemBase) { return true; };
+                    };
+                    gTy = getOnElemListAtomTy(penv, get(&args, 0), elemBase, elemField, elemAtoms, directElemAtoms, elemListAtoms, seen, depth);
+                    if gTy is Option::Some && projectedElemFieldSafe(penv, &(gTy as Option::Some).value, &fld, elemBase) { return true; };
+                };
+                for a in &args {
+                    if !fnElemFieldContractSafe(penv, a, elemBase, elemField, elemAtoms, directElemAtoms, elemListAtoms, seen, depth + 1) { return false; };
+                };
+                return true;
+            };
+            if symbol.value is AstBuiltin::Primitive {
+                op = (symbol.value as AstBuiltin::Primitive).op;
+                if op is AstPrim::Size && size(&args) = 1 {
+                    a0 = splitTermView(&penv.baseArena, &emptyExtra, get(&args, 0));
+                    if a0 is PackTerm::Atom {
+                        an = splitNameValue(&penv.baseArena, &emptyExtra, (a0 as PackTerm::Atom).n);
+                        if elemListAtoms.contains(&an) { return true; };
+                    };
+                };
+            };
+            for a in &args {
+                if !fnElemFieldContractSafe(penv, a, elemBase, elemField, elemAtoms, directElemAtoms, elemListAtoms, seen, depth + 1) { return false; };
+            };
+            return true;
+        };
+        head = splitTermView(&penv.baseArena, &emptyExtra, call.f);
+        if !(head is PackTerm::Atom) { return false; };
+        hname = splitNameValue(&penv.baseArena, &emptyExtra, (head as PackTerm::Atom).n);
+        if elemAtoms.contains(&hname) { return false; };
+        if hname.eqStr("size") && size(&args) = 1 {
+            a0 = splitTermView(&penv.baseArena, &emptyExtra, get(&args, 0));
+            if a0 is PackTerm::Atom {
+                an0 = splitNameValue(&penv.baseArena, &emptyExtra, (a0 as PackTerm::Atom).n);
+                if elemListAtoms.contains(&an0) { return true; };
+            };
+        };
+        anyElemArg = false;
+        for a in &args {
+            av = splitTermView(&penv.baseArena, &emptyExtra, a);
+            isDirElem = false;
+            if av is PackTerm::Atom {
+                anv = splitNameValue(&penv.baseArena, &emptyExtra, (av as PackTerm::Atom).n);
+                isDirElem = elemAtoms.contains(&anv);
+            };
+            isGetElem = getOnElemListAtomTy(penv, a, elemBase, elemField, elemAtoms, directElemAtoms, elemListAtoms, seen, depth) is Option::Some;
+            if isDirElem || isGetElem {
+                anyElemArg = true;
+            } else {
+                if !fnElemFieldContractSafe(penv, a, elemBase, elemField, elemAtoms, directElemAtoms, elemListAtoms, seen, depth + 1) { return false; };
+            };
+        };
+        if !anyElemArg { return true; };
+        tgtIdx = penv.instanceTargets.lookupIndex(&hname);
+        if tgtIdx >= 0 { return fnElemFieldIndependent(penv, penv.instanceTargets.valueRefAt(tgtIdx), elemBase, elemField, seen); };
+        return fnElemFieldIndependent(penv, &hname, elemBase, elemField, seen);
+    };
+    return false;
+};
+fn fnElemFieldContractNodeSafe(
+    penv: &ProgramEnv,
+    nodeId: Int,
+    elemBase: &String,
+    elemField: &String,
+    elemAtoms: &HashSet<String>,
+    directElemAtoms: &HashMap<String, List<Token>>,
+    elemListAtoms: &HashMap<String, List<Token>>,
+    seen: &mut HashSet<String>
+) -> Bool ~ {
+    if nodeId < 0 { return true; };
+    let emptyExtra: List<AstNode> = [];
+    cls = contractClauses(&penv.baseArena, &emptyExtra, nodeId);
+    if !cls.ok { return false; };
+    for cid in &cls.items {
+        if cid < 0 || cid >= size(&penv.baseArena) { return false; };
+        vNode = splitNodeRef(&penv.baseArena, &emptyExtra, cid);
+        if !((*vNode) is AstNode::Validation) { return false; };
+        v = ((*vNode) as AstNode::Validation).value;
+        if v is AstValidation::ProofAssert {
+            if !fnElemFieldContractSafe(penv, (v as AstValidation::ProofAssert).p, elemBase, elemField, elemAtoms, directElemAtoms, elemListAtoms, seen, 0) { return false; };
+        } else if v is AstValidation::Assume {
+            if !fnElemFieldContractSafe(penv, (v as AstValidation::Assume).p, elemBase, elemField, elemAtoms, directElemAtoms, elemListAtoms, seen, 0) { return false; };
+        } else {
+            return false;
+        };
+    };
+    return true;
+};
+fn fnElemFieldIndependent(
+    penv: &ProgramEnv,
+    fnName: &String,
+    elemBase: &String,
+    elemField: &String,
+    seen: &mut HashSet<String>
+) -> Bool ~ {
+    if seen.contains(fnName) { return true; };
+    fi = fnTableIndex(&penv.functions, fnName);
+    if fi < 0 || fi >= size(&penv.functions.items) { return false; };
+    callee = &get(penv.functions.items, fi);
+    if (*callee).meta.kind = FnKind::ExternFn || (*callee).meta.kind = FnKind::TraitStub { return false; };
+    seen.insert(clone(fnName));
+    // Also check contract clauses (covers elided ghost functions whose MIR body is `unreachable`).
+    if (*callee).requiresNode >= 0 || (*callee).ensuresNode >= 0 {
+        let elemAtoms: HashSet<String> = HashSet::new();
+        let directElemAtoms: HashMap<String, List<Token>> = HashMap::new();
+        let elemListAtoms: HashMap<String, List<Token>> = HashMap::new();
+        for p in &(*callee).params {
+            lt = localTypeOf(callee, p);
+            if lt is Option::Some {
+                pty = (lt as Option::Some).value;
+                if tyMayReachStructBase(penv, &pty, elemBase) {
+                    li = (*callee).locals.lookupIndex(&p);
+                    if li >= 0 {
+                        d = (*callee).locals.valueRefAt(li);
+                        if (*d).hasName {
+                            pName = clone((*d).name);
+                            elemAtoms.insert(clone(pName));
+                            uTy = unref(&pty);
+                            if isDirectNamedBase(penv, &uTy, elemBase) {
+                                directElemAtoms.insert(pName, uTy);
+                            } else {
+                                le = listElement(&penv.storage, &uTy);
+                                if le is Option::Some {
+                                    et = (le as Option::Some).value;
+                                    if isDirectNamedBase(penv, &et, elemBase) {
+                                        elemListAtoms.insert(pName, et);
+                                    };
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+        if elemAtoms.size() > 0 {
+            if !fnElemFieldContractNodeSafe(penv, (*callee).requiresNode, elemBase, elemField, &elemAtoms, &directElemAtoms, &elemListAtoms, seen) { return false; };
+            if !fnElemFieldContractNodeSafe(penv, (*callee).ensuresNode, elemBase, elemField, &elemAtoms, &directElemAtoms, &elemListAtoms, seen) { return false; };
+        };
+    };
+    for blk in &(*callee).blocks {
+        for line in &blk.lines {
+            if wordIs(line, 0, "assign") {
+                if wordIs(line, 2, "readfield") || wordIs(line, 2, "takefield") {
+                    opEnd = operandEnd(line, 3);
+                    if opEnd <= 3 || opEnd + 2 > size(line) { return false; };
+                    owner = textAt(line, opEnd);
+                    fld = textAt(line, opEnd + 1);
+                    if (owner = *elemBase || baseNameOf(&owner) = *elemBase) && fld = *elemField { return false; };
+                } else if wordIs(line, 2, "borrow") || wordIs(line, 2, "borrowmut") {
+                    parsed = parseRefSteps(line, 4);
+                    if !parsed.ok { return false; };
+                    for stp in &parsed.steps {
+                        if stp is RefStepVal::RefField {
+                            rf = stp as RefStepVal::RefField;
+                            if (rf.owner = *elemBase || baseNameOf(&rf.owner) = *elemBase) && rf.field = *elemField { return false; };
+                        };
+                    };
+                } else if wordIs(line, 2, "binary") {
+                    if size(line) >= 5 {
+                        e1 = operandEnd(line, 4);
+                        op1 = operandLocalTok(sliceTokens(line, 4, e1));
+                        if op1 is Option::Some {
+                            lt1 = localTypeOf(callee, (op1 as Option::Some).value);
+                            if lt1 is Option::Some && tyMayReachStructBase(penv, &(lt1 as Option::Some).value, elemBase) { return false; };
+                        };
+                        if e1 < size(line) {
+                            e2 = operandEnd(line, e1);
+                            op2 = operandLocalTok(sliceTokens(line, e1, e2));
+                            if op2 is Option::Some {
+                                lt2 = localTypeOf(callee, (op2 as Option::Some).value);
+                                if lt2 is Option::Some && tyMayReachStructBase(penv, &(lt2 as Option::Some).value, elemBase) { return false; };
+                            };
+                        };
+                    };
+                };
+            } else if wordIs(line, 0, "assignref") {
+                parsed = parseRefSteps(line, 2);
+                if !parsed.ok { return false; };
+                for stp in &parsed.steps {
+                    if stp is RefStepVal::RefField {
+                        rf = stp as RefStepVal::RefField;
+                        if (rf.owner = *elemBase || baseNameOf(&rf.owner) = *elemBase) && rf.field = *elemField { return false; };
+                    };
+                };
+            } else if wordIs(line, 0, "call") {
+                pc = parseCallTerm(line);
+                if !pc.isCall || !pc.isDirectFn { return false; };
+                passesElem = false;
+                for argTok in &pc.args {
+                    al = operandLocalTok(argTok);
+                    if al is Option::Some {
+                        alt = localTypeOf(callee, (al as Option::Some).value);
+                        if alt is Option::Some && tyMayReachStructBase(penv, &(alt as Option::Some).value, elemBase) { passesElem = true; };
+                    };
+                };
+                if passesElem {
+                    cfi = fnTableIndex(&penv.functions, &pc.calleeName);
+                    if cfi < 0 || cfi >= size(&penv.functions.items) { return false; };
+                    cfItem = &get(penv.functions.items, cfi);
+                    mtag = mirModelAttr(&(*cfItem).meta.attrs);
+                    isSafeSeq = mtag.eqStr("seqLen") || mtag.eqStr("seqGet") || mtag.eqStr("seqGetRef") || mtag.eqStr("seqFirst") || mtag.eqStr("seqLast") || mtag.eqStr("seqFirstRef") || mtag.eqStr("seqLastRef");
+                    if !isSafeSeq {
+                        if !fnElemFieldIndependent(penv, &pc.calleeName, elemBase, elemField, seen) { return false; };
+                    };
+                };
+            };
+        };
+    };
+    return true;
+};
+fn proofTermMentionsAtom(base: &List<AstNode>, id: Int, atomName: &String, depth: Int) -> Bool ~ {
+    if depth > 48 { return true; };
+    let emptyExtra: List<AstNode> = [];
+    p = splitTermView(base, &emptyExtra, id);
+    if p is PackTerm::Atom {
+        return splitNameValue(base, &emptyExtra, (p as PackTerm::Atom).n) = *atomName;
+    };
+    if p is PackTerm::Bound { return false; };
+    if p is PackTerm::Old {
+        return splitNameValue(base, &emptyExtra, (p as PackTerm::Old).n) = *atomName;
+    };
+    if p is PackTerm::Constant { return false; };
+    if p is PackTerm::TupleIndex {
+        return proofTermMentionsAtom(base, (p as PackTerm::TupleIndex).target, atomName, depth + 1);
+    };
+    if p is PackTerm::Implies {
+        im = p as PackTerm::Implies;
+        return proofTermMentionsAtom(base, im.lhs, atomName, depth + 1) || proofTermMentionsAtom(base, im.rhs, atomName, depth + 1);
+    };
+    if p is PackTerm::Call {
+        call = p as PackTerm::Call;
+        if proofTermMentionsAtom(base, call.f, atomName, depth + 1) { return true; };
+        args = splitTermItems(base, &emptyExtra, call.xs);
+        for a in &args {
+            if proofTermMentionsAtom(base, a, atomName, depth + 1) { return true; };
+        };
+        return false;
+    };
+    return true;
+};
+fn proofTermListElemSafe(
+    penv: &ProgramEnv,
+    id: Int,
+    listField: &String,
+    elemBase: &String,
+    elemField: &String,
+    seen: &mut HashSet<String>,
+    depth: Int
+) -> Bool ~ {
+    if depth > 48 { return false; };
+    let emptyExtra: List<AstNode> = [];
+    p = splitTermView(&penv.baseArena, &emptyExtra, id);
+    if p is PackTerm::Atom {
+        return splitNameValue(&penv.baseArena, &emptyExtra, (p as PackTerm::Atom).n) != *listField;
+    };
+    if p is PackTerm::Bound { return true; };
+    if p is PackTerm::Old {
+        return splitNameValue(&penv.baseArena, &emptyExtra, (p as PackTerm::Old).n) != *listField;
+    };
+    if p is PackTerm::Constant { return true; };
+    if p is PackTerm::TupleIndex {
+        return proofTermListElemSafe(penv, (p as PackTerm::TupleIndex).target, listField, elemBase, elemField, seen, depth + 1);
+    };
+    if p is PackTerm::Implies {
+        im = p as PackTerm::Implies;
+        return proofTermListElemSafe(penv, im.lhs, listField, elemBase, elemField, seen, depth + 1)
+            && proofTermListElemSafe(penv, im.rhs, listField, elemBase, elemField, seen, depth + 1);
+    };
+    if p is PackTerm::Call {
+        call = p as PackTerm::Call;
+        args = splitTermItems(&penv.baseArena, &emptyExtra, call.xs);
+        symbol = proofBuiltin(&penv.baseArena, &emptyExtra, call.f);
+        if symbol.found {
+            if symbol.value is AstBuiltin::Primitive {
+                op = (symbol.value as AstBuiltin::Primitive).op;
+                if op is AstPrim::Size && size(&args) = 1 {
+                    a0 = splitTermView(&penv.baseArena, &emptyExtra, get(&args, 0));
+                    if a0 is PackTerm::Atom && splitNameValue(&penv.baseArena, &emptyExtra, (a0 as PackTerm::Atom).n) = *listField {
+                        return true;
+                    };
+                };
+            };
+            for a in &args {
+                if !proofTermListElemSafe(penv, a, listField, elemBase, elemField, seen, depth + 1) { return false; };
+            };
+            return true;
+        };
+        head = splitTermView(&penv.baseArena, &emptyExtra, call.f);
+        if !(head is PackTerm::Atom) { return false; };
+        hname = splitNameValue(&penv.baseArena, &emptyExtra, (head as PackTerm::Atom).n);
+        if hname = *listField { return false; };
+        if hname.eqStr("size") && size(&args) = 1 && fnTableIndex(&penv.functions, &hname) < 0 && !penv.instanceTargets.contains(&hname) {
+            a0 = splitTermView(&penv.baseArena, &emptyExtra, get(&args, 0));
+            if a0 is PackTerm::Atom && splitNameValue(&penv.baseArena, &emptyExtra, (a0 as PackTerm::Atom).n) = *listField {
+                return true;
+            };
+        };
+        anyDirectField = false;
+        for a in &args {
+            av = splitTermView(&penv.baseArena, &emptyExtra, a);
+            if av is PackTerm::Atom && splitNameValue(&penv.baseArena, &emptyExtra, (av as PackTerm::Atom).n) = *listField {
+                anyDirectField = true;
+            } else {
+                if !proofTermListElemSafe(penv, a, listField, elemBase, elemField, seen, depth + 1) { return false; };
+            };
+        };
+        if !anyDirectField { return true; };
+        tgtIdx = penv.instanceTargets.lookupIndex(&hname);
+        if tgtIdx >= 0 { return fnElemFieldIndependent(penv, penv.instanceTargets.valueRefAt(tgtIdx), elemBase, elemField, seen); };
+        return fnElemFieldIndependent(penv, &hname, elemBase, elemField, seen);
+    };
+    return false;
+};
+fn proofTermOnlyMentionsSizeOf(
+    penv: &ProgramEnv,
+    id: Int,
+    listField: &String,
+    depth: Int
+) -> Bool ~ {
+    if depth > 48 { return false; };
+    let emptyExtra: List<AstNode> = [];
+    p = splitTermView(&penv.baseArena, &emptyExtra, id);
+    if p is PackTerm::Atom {
+        return splitNameValue(&penv.baseArena, &emptyExtra, (p as PackTerm::Atom).n) != *listField;
+    };
+    if p is PackTerm::Bound { return true; };
+    if p is PackTerm::Old {
+        return splitNameValue(&penv.baseArena, &emptyExtra, (p as PackTerm::Old).n) != *listField;
+    };
+    if p is PackTerm::Constant { return true; };
+    if p is PackTerm::TupleIndex {
+        return proofTermOnlyMentionsSizeOf(penv, (p as PackTerm::TupleIndex).target, listField, depth + 1);
+    };
+    if p is PackTerm::Implies {
+        im = p as PackTerm::Implies;
+        return proofTermOnlyMentionsSizeOf(penv, im.lhs, listField, depth + 1)
+            && proofTermOnlyMentionsSizeOf(penv, im.rhs, listField, depth + 1);
+    };
+    if p is PackTerm::Call {
+        call = p as PackTerm::Call;
+        args = splitTermItems(&penv.baseArena, &emptyExtra, call.xs);
+        symbol = proofBuiltin(&penv.baseArena, &emptyExtra, call.f);
+        if symbol.found {
+            if symbol.value is AstBuiltin::Primitive {
+                op = (symbol.value as AstBuiltin::Primitive).op;
+                if op is AstPrim::Size && size(&args) = 1 {
+                    a0 = splitTermView(&penv.baseArena, &emptyExtra, get(&args, 0));
+                    if a0 is PackTerm::Atom && splitNameValue(&penv.baseArena, &emptyExtra, (a0 as PackTerm::Atom).n) = *listField {
+                        return true;
+                    };
+                };
+            };
+            for i in 0..size(&args) {
+                if !proofTermOnlyMentionsSizeOf(penv, get(&args, i), listField, depth + 1) { return false; };
+            };
+            return true;
+        };
+        head = splitTermView(&penv.baseArena, &emptyExtra, call.f);
+        if !(head is PackTerm::Atom) { return false; };
+        hname = splitNameValue(&penv.baseArena, &emptyExtra, (head as PackTerm::Atom).n);
+        if hname = *listField { return false; };
+        if hname.eqStr("size") && size(&args) = 1 {
+            invEnv = invariantSplitEnv(penv, []);
+            if !splitEnvLookup(&penv.sharedData, &invEnv, &hname).found
+                && !penv.instanceTargets.contains(&hname)
+                && fnTableIndex(&penv.functions, &hname) < 0
+            {
+                a0 = splitTermView(&penv.baseArena, &emptyExtra, get(&args, 0));
+                if a0 is PackTerm::Atom && splitNameValue(&penv.baseArena, &emptyExtra, (a0 as PackTerm::Atom).n) = *listField {
+                    return true;
+                };
+            };
+        };
+        for i in 0..size(&args) {
+            if !proofTermOnlyMentionsSizeOf(penv, get(&args, i), listField, depth + 1) { return false; };
+        };
+        return true;
+    };
+    return false;
+};
+fn proofTermOnlyMentionsDisjointSubfield(
+    penv: &ProgramEnv,
+    id: Int,
+    outerField: &String,
+    touchedSubfield: &String,
+    depth: Int
+) -> Bool ~ {
+    if depth > 48 { return false; };
+    let emptyExtra: List<AstNode> = [];
+    p = splitTermView(&penv.baseArena, &emptyExtra, id);
+    if p is PackTerm::Atom {
+        return splitNameValue(&penv.baseArena, &emptyExtra, (p as PackTerm::Atom).n) != *outerField;
+    };
+    if p is PackTerm::Bound { return true; };
+    if p is PackTerm::Old {
+        return splitNameValue(&penv.baseArena, &emptyExtra, (p as PackTerm::Old).n) != *outerField;
+    };
+    if p is PackTerm::Constant { return true; };
+    if p is PackTerm::TupleIndex {
+        return proofTermOnlyMentionsDisjointSubfield(penv, (p as PackTerm::TupleIndex).target, outerField, touchedSubfield, depth + 1);
+    };
+    if p is PackTerm::Implies {
+        im = p as PackTerm::Implies;
+        return proofTermOnlyMentionsDisjointSubfield(penv, im.lhs, outerField, touchedSubfield, depth + 1)
+            && proofTermOnlyMentionsDisjointSubfield(penv, im.rhs, outerField, touchedSubfield, depth + 1);
+    };
+    if p is PackTerm::Call {
+        call = p as PackTerm::Call;
+        args = splitTermItems(&penv.baseArena, &emptyExtra, call.xs);
+        symbol = proofBuiltin(&penv.baseArena, &emptyExtra, call.f);
+        if symbol.found {
+            if size(&args) = 1 {
+                if symbol.value is AstBuiltin::Project {
+                    fld = splitNameValue(&penv.baseArena, &emptyExtra, (symbol.value as AstBuiltin::Project).f);
+                    a0 = splitTermView(&penv.baseArena, &emptyExtra, get(&args, 0));
+                    if a0 is PackTerm::Atom && splitNameValue(&penv.baseArena, &emptyExtra, (a0 as PackTerm::Atom).n) = *outerField {
+                        return fld != *touchedSubfield;
+                    };
+                };
+                if symbol.value is AstBuiltin::FieldBuiltin {
+                    fld = splitNameValue(&penv.baseArena, &emptyExtra, (symbol.value as AstBuiltin::FieldBuiltin).n);
+                    a0 = splitTermView(&penv.baseArena, &emptyExtra, get(&args, 0));
+                    if a0 is PackTerm::Atom && splitNameValue(&penv.baseArena, &emptyExtra, (a0 as PackTerm::Atom).n) = *outerField {
+                        return fld != *touchedSubfield;
+                    };
+                };
+            };
+            for i in 0..size(&args) {
+                if !proofTermOnlyMentionsDisjointSubfield(penv, get(&args, i), outerField, touchedSubfield, depth + 1) { return false; };
+            };
+            return true;
+        };
+        head = splitTermView(&penv.baseArena, &emptyExtra, call.f);
+        if !(head is PackTerm::Atom) { return false; };
+        hname = splitNameValue(&penv.baseArena, &emptyExtra, (head as PackTerm::Atom).n);
+        if hname = *outerField { return false; };
+        for i in 0..size(&args) {
+            if !proofTermOnlyMentionsDisjointSubfield(penv, get(&args, i), outerField, touchedSubfield, depth + 1) { return false; };
+        };
+        return true;
+    };
+    return false;
+};
+fn invClausesSafeForDisjointSubfield(
+    penv: &ProgramEnv,
+    structTy: &List<Token>,
+    outerField: &String,
+    touchedSubfield: &String
+) -> Bool ~ {
+    if !wordIs(structTy, 0, "named") { return false; };
+    inst = instanceNameAt(structTy, 0);
+    base = textAt(structTy, 1);
+    clauses = lookupInvariantClauses(penv, &inst, &base);
+    let emptyExtra: List<AstNode> = [];
+    for cid in &clauses {
+        if cid < 0 || cid >= size(&penv.baseArena) { return false; };
+        vNode = splitNodeRef(&penv.baseArena, &emptyExtra, cid);
+        if !((*vNode) is AstNode::Validation) { return false; };
+        v = ((*vNode) as AstNode::Validation).value;
+        if v is AstValidation::ProofAssert {
+            if !proofTermOnlyMentionsDisjointSubfield(penv, (v as AstValidation::ProofAssert).p, outerField, touchedSubfield, 0) { return false; };
+        } else if v is AstValidation::Assume {
+            if !proofTermOnlyMentionsDisjointSubfield(penv, (v as AstValidation::Assume).p, outerField, touchedSubfield, 0) { return false; };
+        } else {
+            return false;
+        };
+    };
+    return true;
+};
+fn invClausesSafeForStep(
+    penv: &ProgramEnv,
+    structTy: &List<Token>,
+    steps: &List<RefStepVal>
+) -> Bool ~ {
+    if !wordIs(structTy, 0, "named") { return false; };
+    inst = instanceNameAt(structTy, 0);
+    base = textAt(structTy, 1);
+    clauses = lookupInvariantClauses(penv, &inst, &base);
+    let emptyExtra: List<AstNode> = [];
+    if size(steps) = 1 {
+        s0 = get(steps, 0);
+        if !(s0 is RefStepVal::RefField) { return false; };
+        rf = s0 as RefStepVal::RefField;
+        for cid in &clauses {
+            if cid < 0 || cid >= size(&penv.baseArena) { return false; };
+            vNode = splitNodeRef(&penv.baseArena, &emptyExtra, cid);
+            if !((*vNode) is AstNode::Validation) { return false; };
+            v = ((*vNode) as AstNode::Validation).value;
+            if v is AstValidation::ProofAssert {
+                if proofTermMentionsAtom(&penv.baseArena, (v as AstValidation::ProofAssert).p, &rf.field, 0) { return false; };
+            } else if v is AstValidation::Assume {
+                if proofTermMentionsAtom(&penv.baseArena, (v as AstValidation::Assume).p, &rf.field, 0) { return false; };
+            } else {
+                return false;
+            };
+        };
+        return true;
+    };
+    if size(steps) = 2 {
+        s0 = get(steps, 0);
+        s1 = get(steps, 1);
+        if !(s0 is RefStepVal::RefField) || !(s1 is RefStepVal::RefIndex) { return false; };
+        lf = (s0 as RefStepVal::RefField).field;
+        for cid in &clauses {
+            if cid < 0 || cid >= size(&penv.baseArena) { return false; };
+            vNode = splitNodeRef(&penv.baseArena, &emptyExtra, cid);
+            if !((*vNode) is AstNode::Validation) { return false; };
+            v = ((*vNode) as AstNode::Validation).value;
+            if v is AstValidation::ProofAssert {
+                if !proofTermOnlyMentionsSizeOf(penv, (v as AstValidation::ProofAssert).p, &lf, 0) { return false; };
+            } else if v is AstValidation::Assume {
+                if !proofTermOnlyMentionsSizeOf(penv, (v as AstValidation::Assume).p, &lf, 0) { return false; };
+            } else {
+                return false;
+            };
+        };
+        return true;
+    };
+    if size(steps) = 3 {
+        s0 = get(steps, 0);
+        s1 = get(steps, 1);
+        s2 = get(steps, 2);
+        if !(s0 is RefStepVal::RefField) || !(s1 is RefStepVal::RefIndex) || !(s2 is RefStepVal::RefField) { return false; };
+        lf = (s0 as RefStepVal::RefField).field;
+        ef = s2 as RefStepVal::RefField;
+        if structNameHasInvariant(penv, &ef.owner) { return false; };
+        elemBase = baseNameOf(&ef.owner);
+        let seen: HashSet<String> = HashSet::new();
+        for cid in &clauses {
+            if cid < 0 || cid >= size(&penv.baseArena) { return false; };
+            vNode = splitNodeRef(&penv.baseArena, &emptyExtra, cid);
+            if !((*vNode) is AstNode::Validation) { return false; };
+            v = ((*vNode) as AstNode::Validation).value;
+            if v is AstValidation::ProofAssert {
+                if !proofTermListElemSafe(penv, (v as AstValidation::ProofAssert).p, &lf, &elemBase, &ef.field, &mut seen, 0) { return false; };
+            } else if v is AstValidation::Assume {
+                if !proofTermListElemSafe(penv, (v as AstValidation::Assume).p, &lf, &elemBase, &ef.field, &mut seen, 0) { return false; };
+            } else {
+                return false;
+            };
+        };
+        return true;
+    };
+    return false;
+};
+struct HolderExtracted {
+    pub holderLocs: HashSet<Int>,
+    pub holderTypes: List<List<Token>>,
+    pub mutLeafLocs: HashMap<Int, List<Token>>
+};
+fn isDerefOfLeafName(base: &List<AstNode>, id: Int, leafName: &String) -> Bool ~ {
+    let emptyExtra: List<AstNode> = [];
+    p = splitTermView(base, &emptyExtra, id);
+    if p is PackTerm::Atom {
+        return splitNameValue(base, &emptyExtra, (p as PackTerm::Atom).n) = *leafName;
+    };
+    if p is PackTerm::Call {
+        call = p as PackTerm::Call;
+        symbol = proofBuiltin(base, &emptyExtra, call.f);
+        if symbol.found && symbol.value is AstBuiltin::Primitive && (symbol.value as AstBuiltin::Primitive).op is AstPrim::DerefOf {
+            args = splitTermItems(base, &emptyExtra, call.xs);
+            if size(&args) = 1 {
+                a0 = splitTermView(base, &emptyExtra, get(&args, 0));
+                return a0 is PackTerm::Atom && splitNameValue(base, &emptyExtra, (a0 as PackTerm::Atom).n) = *leafName;
+            };
+        };
+    };
+    return false;
+};
+fn builtinFieldName(base: &List<AstNode>, b: &AstBuiltin) -> Option<String> ~ {
+    let emptyExtra: List<AstNode> = [];
+    if (*b) is AstBuiltin::FieldBuiltin {
+        return Option::Some { value: splitNameValue(base, &emptyExtra, ((*b) as AstBuiltin::FieldBuiltin).n) };
+    };
+    if (*b) is AstBuiltin::Project {
+        return Option::Some { value: splitNameValue(base, &emptyExtra, ((*b) as AstBuiltin::Project).f) };
+    };
+    return Option::None;
+};
+fn isFieldOfLeafName(base: &List<AstNode>, id: Int, leafName: &String, fieldName: &String) -> Bool ~ {
+    let emptyExtra: List<AstNode> = [];
+    p = splitTermView(base, &emptyExtra, id);
+    if !(p is PackTerm::Call) { return false; };
+    call = p as PackTerm::Call;
+    symbol = proofBuiltin(base, &emptyExtra, call.f);
+    if !symbol.found { return false; };
+    args = splitTermItems(base, &emptyExtra, call.xs);
+    if symbol.value is AstBuiltin::Primitive && (symbol.value as AstBuiltin::Primitive).op is AstPrim::BorrowOf && size(&args) = 1 {
+        return isFieldOfLeafName(base, get(&args, 0), leafName, fieldName);
+    };
+    fnOpt = builtinFieldName(base, &symbol.value);
+    if fnOpt is Option::None || (fnOpt as Option::Some).value != *fieldName { return false; };
+    return size(&args) = 1 && isDerefOfLeafName(base, get(&args, 0), leafName);
+};
+fn proofTermHolderListElemSafe(
+    penv: &ProgramEnv,
+    id: Int,
+    leafName: &String,
+    listField: &String,
+    elemBase: &String,
+    elemField: &String,
+    seen: &mut HashSet<String>,
+    depth: Int
+) -> Bool ~ {
+    if depth > 48 { return false; };
+    let emptyExtra: List<AstNode> = [];
+    p = splitTermView(&penv.baseArena, &emptyExtra, id);
+    if p is PackTerm::Atom {
+        return splitNameValue(&penv.baseArena, &emptyExtra, (p as PackTerm::Atom).n) != *leafName;
+    };
+    if p is PackTerm::Bound { return true; };
+    if p is PackTerm::Old {
+        return splitNameValue(&penv.baseArena, &emptyExtra, (p as PackTerm::Old).n) != *leafName;
+    };
+    if p is PackTerm::Constant { return true; };
+    if p is PackTerm::TupleIndex {
+        return proofTermHolderListElemSafe(penv, (p as PackTerm::TupleIndex).target, leafName, listField, elemBase, elemField, seen, depth + 1);
+    };
+    if p is PackTerm::Implies {
+        im = p as PackTerm::Implies;
+        return proofTermHolderListElemSafe(penv, im.lhs, leafName, listField, elemBase, elemField, seen, depth + 1)
+            && proofTermHolderListElemSafe(penv, im.rhs, leafName, listField, elemBase, elemField, seen, depth + 1);
+    };
+    if p is PackTerm::Call {
+        call = p as PackTerm::Call;
+        args = splitTermItems(&penv.baseArena, &emptyExtra, call.xs);
+        symbol = proofBuiltin(&penv.baseArena, &emptyExtra, call.f);
+        if symbol.found {
+            fnOpt = builtinFieldName(&penv.baseArena, &symbol.value);
+            if (fnOpt is Option::Some) && size(&args) = 1 {
+                if isDerefOfLeafName(&penv.baseArena, get(&args, 0), leafName) {
+                    return (fnOpt as Option::Some).value != *listField;
+                };
+            };
+            if symbol.value is AstBuiltin::Primitive {
+                op = (symbol.value as AstBuiltin::Primitive).op;
+                if op is AstPrim::Size && size(&args) = 1 && isFieldOfLeafName(&penv.baseArena, get(&args, 0), leafName, listField) {
+                    return true;
+                };
+            };
+            for a in &args {
+                if !proofTermHolderListElemSafe(penv, a, leafName, listField, elemBase, elemField, seen, depth + 1) { return false; };
+            };
+            return true;
+        };
+        head = splitTermView(&penv.baseArena, &emptyExtra, call.f);
+        if !(head is PackTerm::Atom) { return false; };
+        hname = splitNameValue(&penv.baseArena, &emptyExtra, (head as PackTerm::Atom).n);
+        if hname = *leafName { return false; };
+        if hname.eqStr("size") && size(&args) = 1 && fnTableIndex(&penv.functions, &hname) < 0 && !penv.instanceTargets.contains(&hname) {
+            if isFieldOfLeafName(&penv.baseArena, get(&args, 0), leafName, listField) {
+                return true;
+            };
+        };
+        anyDirectList = false;
+        for a in &args {
+            if isFieldOfLeafName(&penv.baseArena, a, leafName, listField) {
+                anyDirectList = true;
+            } else {
+                if !proofTermHolderListElemSafe(penv, a, leafName, listField, elemBase, elemField, seen, depth + 1) { return false; };
+            };
+        };
+        if !anyDirectList { return true; };
+        tgtIdx = penv.instanceTargets.lookupIndex(&hname);
+        if tgtIdx >= 0 { return fnElemFieldIndependent(penv, penv.instanceTargets.valueRefAt(tgtIdx), elemBase, elemField, seen); };
+        return fnElemFieldIndependent(penv, &hname, elemBase, elemField, seen);
+    };
+    return false;
+};
+fn holderTypeSafeForStepGo(
+    penv: &ProgramEnv,
+    holderTy: &List<Token>,
+    steps: &List<RefStepVal>,
+    visited: &mut HashSet<String>,
+    depth: Int
+) -> Bool ~ {
+    if depth > 16 { return false; };
+    inner = unref(holderTy);
+    if isMutRef(&inner) { return true; };
+    if wordIs(&inner, 0, "tuple") {
+        elems = tupleElemTypes(&inner);
+        for el in &elems {
+            if !isMutRef(el) && holdsMutRef(&penv.storage, &penv.table, el) {
+                if !holderTypeSafeForStepGo(penv, el, steps, visited, depth + 1) { return false; };
+            };
+        };
+        return true;
+    };
+    if wordIs(&inner, 0, "array") {
+        elEnd = typeEnd(&inner, 1);
+        if elEnd <= 1 || elEnd > size(&inner) { return false; };
+        el = sliceTokens(&inner, 1, elEnd);
+        if !isMutRef(&el) && holdsMutRef(&penv.storage, &penv.table, &el) {
+            return holderTypeSafeForStepGo(penv, &el, steps, visited, depth + 1);
+        };
+        return true;
+    };
+    if wordIs(&inner, 0, "variant") {
+        if size(&inner) < 2 { return false; };
+        vname = textAt(&inner, 1);
+        fam = variantFamilyStr(vname.asStr());
+        if structNameHasInvariant(penv, &fam) { return false; };
+        fr = fieldsOfRef(&penv.table, &inner);
+        if !fr.found { return false; };
+        if (*visited).contains(&vname) { return true; };
+        (*visited).insert(vname);
+        for fi in 0..size(*fr.fields) {
+            if fi < size(*fr.fields) {
+                ft = &get(*fr.fields, fi).ty;
+                if !isMutRef(ft) && holdsMutRef(&penv.storage, &penv.table, ft) {
+                    if !holderTypeSafeForStepGo(penv, ft, steps, visited, depth + 1) { return false; };
+                };
+            };
+        };
+        return true;
+    };
+    if !wordIs(&inner, 0, "named") { return false; };
+    inst = instanceNameAt(&inner, 0);
+    base = textAt(&inner, 1);
+    if (*visited).contains(&inst) { return true; };
+    (*visited).insert(clone(inst));
+    clauses = lookupInvariantClauses(penv, &inst, &base);
+    if size(&clauses) > 0 {
+        leaves = referenceLeaves(&penv.storage, &penv.table, &inner);
+        if !leaves.ok || size(&leaves.leaves) != 1 { return false; };
+        lf0 = get(&leaves.leaves, 0);
+        if !isMutRef(&lf0.ty) || size(&lf0.path) != 1 { return false; };
+        p0Step = get(&lf0.path, 0);
+        if !(p0Step is RefStepVal::RefField) { return false; };
+        leafName = (p0Step as RefStepVal::RefField).field;
+        let emptyExtra: List<AstNode> = [];
+        if size(steps) = 1 {
+            for cid in &clauses {
+                if cid < 0 || cid >= size(&penv.baseArena) { return false; };
+                vNode = splitNodeRef(&penv.baseArena, &emptyExtra, cid);
+                if !((*vNode) is AstNode::Validation) { return false; };
+                v = ((*vNode) as AstNode::Validation).value;
+                if v is AstValidation::ProofAssert {
+                    if proofTermMentionsAtom(&penv.baseArena, (v as AstValidation::ProofAssert).p, &leafName, 0) { return false; };
+                } else if v is AstValidation::Assume {
+                    if proofTermMentionsAtom(&penv.baseArena, (v as AstValidation::Assume).p, &leafName, 0) { return false; };
+                } else {
+                    return false;
+                };
+            };
+        } else if size(steps) = 3 {
+            s0 = get(steps, 0);
+            s1 = get(steps, 1);
+            s2 = get(steps, 2);
+            if !(s0 is RefStepVal::RefField) || !(s1 is RefStepVal::RefIndex) || !(s2 is RefStepVal::RefField) { return false; };
+            lf = (s0 as RefStepVal::RefField).field;
+            ef = s2 as RefStepVal::RefField;
+            elemBase = baseNameOf(&ef.owner);
+            let seen: HashSet<String> = HashSet::new();
+            for cid in &clauses {
+                if cid < 0 || cid >= size(&penv.baseArena) { return false; };
+                vNode = splitNodeRef(&penv.baseArena, &emptyExtra, cid);
+                if !((*vNode) is AstNode::Validation) { return false; };
+                v = ((*vNode) as AstNode::Validation).value;
+                if v is AstValidation::ProofAssert {
+                    if !proofTermHolderListElemSafe(penv, (v as AstValidation::ProofAssert).p, &leafName, &lf, &elemBase, &ef.field, &mut seen, 0) { return false; };
+                } else if v is AstValidation::Assume {
+                    if !proofTermHolderListElemSafe(penv, (v as AstValidation::Assume).p, &leafName, &lf, &elemBase, &ef.field, &mut seen, 0) { return false; };
+                } else {
+                    return false;
+                };
+            };
+        } else {
+            return false;
+        };
+    };
+    // Also recurse into every nested struct field / enum variant field that holds a &mut ref
+    // so wrapper structs/enums with empty top-level invariants cannot bypass inner holder invariants.
+    dIdx = penv.table.decls.lookupIndex(&inst);
+    if dIdx < 0 { dIdx = penv.table.decls.lookupIndex(&base); };
+    if dIdx < 0 { return false; };
+    d = penv.table.decls.valueRefAt(dIdx);
+    if (*d).isStruct {
+        sfs = &(*d).structFields;
+        for fi in 0..size(sfs) {
+            if fi < size(sfs) {
+                ft = &get(*sfs, fi).ty;
+                if !isMutRef(ft) && holdsMutRef(&penv.storage, &penv.table, ft) {
+                    if !holderTypeSafeForStepGo(penv, ft, steps, visited, depth + 1) { return false; };
+                };
+            };
+        };
+        return true;
+    };
+    evs = &(*d).enumVariants;
+    for vi in 0..size(evs) {
+        if vi < size(evs) {
+            vr = &get(*evs, vi);
+            vfs = &(*vr).fields;
+            for fi in 0..size(vfs) {
+                if fi < size(vfs) {
+                    ft = &get(*vfs, fi).ty;
+                    if !isMutRef(ft) && holdsMutRef(&penv.storage, &penv.table, ft) {
+                        if !holderTypeSafeForStepGo(penv, ft, steps, visited, depth + 1) { return false; };
+                    };
+                };
+            };
+        };
+    };
+    return true;
+};
+fn holderTypeSafeForStep(
+    penv: &ProgramEnv,
+    holderTy: &List<Token>,
+    steps: &List<RefStepVal>
+) -> Bool ~ {
+    let visited: HashSet<String> = HashSet::new();
+    return holderTypeSafeForStepGo(penv, holderTy, steps, &mut visited, 0);
+};
+fn sameSafeProjShape(a: &List<RefStepVal>, b: &List<RefStepVal>) -> Bool ~ {
+    if size(a) != size(b) { return false; };
+    for i in 0..size(a) {
+        sa = get(a, i);
+        sb = get(b, i);
+        if sa is RefStepVal::RefField && sb is RefStepVal::RefField {
+            fa = sa as RefStepVal::RefField;
+            fb = sb as RefStepVal::RefField;
+            if fa.owner != fb.owner || fa.field != fb.field { return false; };
+        } else if sa is RefStepVal::RefIndex && sb is RefStepVal::RefIndex {
+        } else {
+            return false;
+        };
+    };
+    return true;
+};
+struct SafeProjResult {
+    pub ok: Bool,
+    pub hasSteps: Bool,
+    pub targetKey: String,
+    pub steps: List<RefStepVal>,
+    pub topField: String
+};
+@noinline
+fn badSafeProj() -> SafeProjResult ~ {
+    return SafeProjResult { ok: false, hasSteps: false, targetKey: String::new(), steps: [], topField: String::new() };
+};
+fn typeIsWholeMutHolder(penv: &ProgramEnv, ty: &List<Token>) -> Bool ~ {
+    inner = unref(ty);
+    leaves = referenceLeaves(&penv.storage, &penv.table, &inner);
+    if !leaves.ok || size(&leaves.leaves) = 0 { return false; };
+    for lf in &leaves.leaves {
+        if !isMutRef(&lf.ty) { return false; };
+        target = unref(&lf.ty);
+        if !wordIs(&target, 0, "named") { return false; };
+    };
+    return true;
+};
+fn collectHolderExtractedLocals(penv: &ProgramEnv, callee: &FnInfo, p0: Int) -> HolderExtracted ~ {
+    let holderLocs: HashSet<Int> = HashSet::new();
+    let holderTypes: List<List<Token>> = [];
+    let mutLeafLocs: HashMap<Int, List<Token>> = HashMap::new();
+    p0TyOpt = localTypeOf(callee, p0);
+    if p0TyOpt is Option::None { return HolderExtracted { holderLocs: holderLocs, holderTypes: holderTypes, mutLeafLocs: mutLeafLocs }; };
+    p0TyVal = (p0TyOpt as Option::Some).value;
+    if !typeIsWholeMutHolder(penv, &p0TyVal) {
+        return HolderExtracted { holderLocs: holderLocs, holderTypes: holderTypes, mutLeafLocs: mutLeafLocs };
+    };
+    holderLocs.insert(p0);
+    holderTypes.push(p0TyVal);
+    let defCounts: HashMap<Int, Int> = HashMap::new();
+    for blk in &callee.blocks {
+        for line in &blk.lines {
+            if wordIs(line, 0, "assign") || (wordIs(line, 0, "peek") && !(wordIs(line, 2, "listop") && wordIs(line, 3, "uninitEmpty"))) {
+                d = integerAt(line, 1).unwrapOr(0 - 1);
+                if d >= 0 {
+                    prevD = defCounts.lookup(&d, 0);
+                    defCounts.insert(d, prevD + 1);
+                };
+            } else if wordIs(line, 0, "call") {
+                pc = parseCallTerm(line);
+                if pc.isCall && pc.dest >= 0 {
+                    prevC = defCounts.lookup(&pc.dest, 0);
+                    defCounts.insert(pc.dest, prevC + 1);
+                };
+            };
+        };
+    };
+    changed = true;
+    rounds = 0;
+    while changed && rounds < 32 [{ affirm rounds >= 0; }] ~ {
+        changed = false;
+        rounds = rounds + 1;
+        for blk in &callee.blocks {
+            for line in &blk.lines {
+                if wordIs(line, 0, "assign") {
+                    dst = integerAt(line, 1).unwrapOr(0 - 1);
+                    if dst >= 0 && !intListHas(&callee.params, dst) && defCounts.lookup(&dst, 0) = 1 && !holderLocs.contains(&dst) && !mutLeafLocs.contains(&dst) {
+                        src = 0 - 1;
+                        if wordIs(line, 2, "use") || wordIs(line, 2, "deref") || wordIs(line, 2, "asvariant") || wordIs(line, 2, "readfield") || wordIs(line, 2, "takefield") {
+                            so = operandLocalAt(line, 3);
+                            if so is Option::Some { src = (so as Option::Some).value; };
+                        } else if wordIs(line, 2, "borrowmut") {
+                            parsed = parseRefSteps(line, 4);
+                            if parsed.ok && size(&parsed.steps) = 0 {
+                                src = integerAt(line, 3).unwrapOr(0 - 1);
+                            };
+                        };
+                        if src >= 0 && (holderLocs.contains(&src) || mutLeafLocs.contains(&src)) {
+                            dstTyOpt = localTypeOf(callee, dst);
+                            if dstTyOpt is Option::Some {
+                                dstTy = (dstTyOpt as Option::Some).value;
+                                dstInner = unref(&dstTy);
+                                if isMutRef(&dstTy) && wordIs(&dstInner, 0, "named") {
+                                    mutLeafLocs.insert(dst, dstInner);
+                                    changed = true;
+                                } else if holderLocs.contains(&src) && typeIsWholeMutHolder(penv, &dstTy) {
+                                    holderLocs.insert(dst);
+                                    holderTypes.push(dstTy);
+                                    changed = true;
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return HolderExtracted { holderLocs: holderLocs, holderTypes: holderTypes, mutLeafLocs: mutLeafLocs };
+};
+fn safeInvMutProjectorInfo(penv: &ProgramEnv, fnName: &String, depth: Int) -> SafeProjResult ~ {
+    if depth > 6 { return badSafeProj(); };
+    fi = fnTableIndex(&penv.functions, fnName);
+    if fi < 0 || fi >= size(&penv.functions.items) { return badSafeProj(); };
+    callee = &get(penv.functions.items, fi);
+    if (*callee).meta.kind = FnKind::ExternFn || (*callee).meta.kind = FnKind::TraitStub || !(*callee).hasReturn || !isMutRef(&(*callee).retType) { return badSafeProj(); };
+    if size(&(*callee).params) = 0 { return badSafeProj(); };
+    p0 = get(&(*callee).params, 0);
+    p0TyOpt = localTypeOf(callee, p0);
+    if p0TyOpt is Option::None { return badSafeProj(); };
+    p0Ty = (p0TyOpt as Option::Some).value;
+    p0IsDirectMut = isMutRef(&p0Ty) || intListHas(&(*callee).mutBorrowed, p0);
+    structTy = unref(&p0Ty);
+    p0IsDirectStruct = p0IsDirectMut && wordIs(&structTy, 0, "named");
+    extracted = collectHolderExtractedLocals(penv, callee, p0);
+    p0IsHolder = extracted.holderLocs.contains(&p0);
+    if !p0IsDirectStruct && !p0IsHolder { return badSafeProj(); };
+    borrows = trackedBorrows(&penv.storage, &penv.table, &penv.functions, callee);
+    foundRet = false;
+    hasShape = false;
+    shapeValid = true;
+    resTargetKey = String::new();
+    let resSteps: List<RefStepVal> = [];
+    hasField = false;
+    sameField = String::new();
+    for blk in &(*callee).blocks {
+        n = size(&blk.lines);
+        if n > 0 {
+            term = get(&blk.lines, n - 1);
+            if wordIs(term, 0, "return") {
+                rl = 0;
+                foundRet = true;
+                resolved = resolveRef(&borrows.places, rl);
+                if p0IsDirectStruct && resolved.root = p0 && size(&resolved.steps) > 0 {
+                    if !invClausesSafeForStep(penv, &structTy, &resolved.steps) { return badSafeProj(); };
+                    s0 = get(&resolved.steps, 0);
+                    retFld = if s0 is RefStepVal::RefField { clone((s0 as RefStepVal::RefField).field) } else { String::new() };
+                    if !hasField {
+                        hasField = true;
+                        sameField = retFld;
+                    } else if sameField != retFld {
+                        sameField = String::new();
+                    };
+                    tk = typeKey(&structTy);
+                    if !hasShape {
+                        hasShape = true;
+                        resTargetKey = tk;
+                        resSteps = clone(resolved.steps);
+                    } else if tk != resTargetKey || !sameSafeProjShape(&resSteps, &resolved.steps) {
+                        shapeValid = false;
+                    };
+                } else if extracted.mutLeafLocs.contains(&resolved.root) && size(&resolved.steps) > 0 {
+                    leafTy = extracted.mutLeafLocs.lookupRef(&resolved.root);
+                    if !invClausesSafeForStep(penv, leafTy, &resolved.steps) { return badSafeProj(); };
+                    tk = typeKey(leafTy);
+                    if !hasShape {
+                        hasShape = true;
+                        resTargetKey = tk;
+                        resSteps = clone(resolved.steps);
+                    } else if tk != resTargetKey || !sameSafeProjShape(&resSteps, &resolved.steps) {
+                        return badSafeProj();
+                    };
+                    hasField = true;
+                    sameField = String::new();
+                } else {
+                    // Check delegation to another verified invariant-disjoint &mut projector on p0 (or a single field of p0, or an extracted holder/mut-leaf).
+                    work = [rl];
+                    let seenLocs: HashSet<Int> = HashSet::new();
+                    sawSafeCall = false;
+                    while size(&work) > 0 ~ {
+                        cur = get(&work, size(&work) - 1);
+                        work.pop();
+                        if !seenLocs.contains(&cur) {
+                            seenLocs.insert(cur);
+                            if intListHas(&(*callee).params, cur) { return badSafeProj(); };
+                            defCount = 0;
+                            for b2 in &(*callee).blocks {
+                                for l2 in &b2.lines {
+                                    if wordIs(l2, 0, "peek") && integerAt(l2, 1).unwrapOr(0 - 1) = cur {
+                                        return badSafeProj();
+                                    } else if wordIs(l2, 0, "assign") && integerAt(l2, 1).unwrapOr(0 - 1) = cur {
+                                        defCount = defCount + 1;
+                                        if wordIs(l2, 2, "use") && size(l2) = 5 && (wordIs(l2, 3, "copy") || wordIs(l2, 3, "move")) {
+                                            src = integerAt(l2, 4).unwrapOr(0 - 1);
+                                            if src < 0 { return badSafeProj(); };
+                                            work.push(src);
+                                        } else {
+                                            return badSafeProj();
+                                        };
+                                    } else if wordIs(l2, 0, "call") {
+                                        pc = parseCallTerm(l2);
+                                        if pc.isCall && pc.dest = cur {
+                                            defCount = defCount + 1;
+                                            if !pc.isDirectFn || size(&pc.args) = 0 { return badSafeProj(); };
+                                            a0 = operandLocalTok(get(&pc.args, 0));
+                                            if a0 is Option::None { return badSafeProj(); };
+                                            a0Res = resolveRef(&borrows.places, (a0 as Option::Some).value);
+                                            if size(&a0Res.steps) = 0 {
+                                                a0Direct = p0IsDirectStruct && a0Res.root = p0;
+                                                a0Holder = extracted.mutLeafLocs.contains(&a0Res.root)
+                                                    || extracted.holderLocs.contains(&a0Res.root);
+                                                if !a0Direct && !a0Holder { return badSafeProj(); };
+                                                subProj = safeInvMutProjectorInfo(penv, &pc.calleeName, depth + 1);
+                                                if !subProj.ok { return badSafeProj(); };
+                                                if subProj.hasSteps {
+                                                    if !hasShape {
+                                                        hasShape = true;
+                                                        resTargetKey = subProj.targetKey;
+                                                        resSteps = subProj.steps;
+                                                    } else if subProj.targetKey != resTargetKey || !sameSafeProjShape(&resSteps, &subProj.steps) {
+                                                        shapeValid = false;
+                                                    };
+                                                } else {
+                                                    shapeValid = false;
+                                                };
+                                                if a0Holder && (!hasShape || !shapeValid) { return badSafeProj(); };
+                                                if a0Direct {
+                                                    if !hasField {
+                                                        hasField = true;
+                                                        sameField = subProj.topField;
+                                                    } else if sameField != subProj.topField {
+                                                        sameField = String::new();
+                                                    };
+                                                } else {
+                                                    hasField = true;
+                                                    sameField = String::new();
+                                                };
+                                            } else if size(&a0Res.steps) = 1 && p0IsDirectStruct && a0Res.root = p0 {
+                                                subProj = safeInvMutProjectorInfo(penv, &pc.calleeName, depth + 1);
+                                                if !subProj.ok { return badSafeProj(); };
+                                                as0 = get(&a0Res.steps, 0);
+                                                if !(as0 is RefStepVal::RefField) || size(&subProj.topField.bytes) = 0 { return badSafeProj(); };
+                                                outerFld = clone((as0 as RefStepVal::RefField).field);
+                                                if !invClausesSafeForDisjointSubfield(penv, &structTy, &outerFld, &subProj.topField) { return badSafeProj(); };
+                                                if !hasField {
+                                                    hasField = true;
+                                                    sameField = outerFld;
+                                                } else if sameField != outerFld {
+                                                    sameField = String::new();
+                                                };
+                                                shapeValid = false;
+                                            } else {
+                                                return badSafeProj();
+                                            };
+                                            sawSafeCall = true;
+                                        };
+                                    };
+                                };
+                            };
+                            if defCount = 0 { return badSafeProj(); };
+                        };
+                    };
+                    if !sawSafeCall { return badSafeProj(); };
+                };
+            };
+        };
+    };
+    if !foundRet { return badSafeProj(); };
+    finalHasSteps = hasShape && shapeValid;
+    if size(&extracted.holderTypes) > 0 {
+        if !finalHasSteps { return badSafeProj(); };
+        for hty in &extracted.holderTypes {
+            if !holderTypeSafeForStep(penv, hty, &resSteps) { return badSafeProj(); };
+        };
+    };
+    return SafeProjResult {
+        ok: true,
+        hasSteps: finalHasSteps,
+        targetKey: if finalHasSteps { resTargetKey } else { String::new() },
+        steps: if finalHasSteps { resSteps } else { [] },
+        topField: sameField
+    };
+};
+fn holderPointsOnlyToWholeOwner(
+    penv: &ProgramEnv,
+    ctx: &RefContext,
+    fnInfo: &FnInfo,
+    holderLocal: Int,
+    ownerLocal: Int
+) -> Bool ~ {
+    if !ctx.candidates.ok || !ctx.alias.holders.contains(&holderLocal) { return false; };
+    let emptyMut: List<Int> = [];
+    if !isWholeObjectMutEscapedOwner(ctx, &emptyMut, ownerLocal) { return false; };
+    ownerTyOpt = localTypeOf(fnInfo, ownerLocal);
+    if ownerTyOpt is Option::None { return false; };
+    ownerTyVal = (ownerTyOpt as Option::Some).value;
+    ownerInner = unref(&ownerTyVal);
+    if !wordIs(&ownerInner, 0, "named") { return false; };
+    ownerKey = typeKey(&ownerInner);
+    leaves = localReferenceLeaves(&penv.storage, &penv.table, fnInfo, holderLocal);
+    if !leaves.ok || size(&leaves.leaves) = 0 { return false; };
+    for lf in &leaves.leaves {
+        if !isMutRef(&lf.ty) || typeKey(unref(&lf.ty)) != ownerKey { return false; };
+        pts = candidateMemberLookup(&ctx.candidates.places.members, holderLocal, &lf.path);
+        if size(&pts) = 0 { return false; };
+        for pt in &pts {
+            if !pt.known || pt.root != ownerLocal || size(&pt.path) != 0 { return false; };
+        };
+    };
+    return true;
+};
+fn holdersShareSingleWholeOwner(
+    penv: &ProgramEnv,
+    ctx: &RefContext,
+    fnInfo: &FnInfo,
+    holderA: Int,
+    holderB: Int
+) -> Bool ~ {
+    if !ctx.candidates.ok || !ctx.alias.holders.contains(&holderA) || !ctx.alias.holders.contains(&holderB) { return false; };
+    leavesA = localReferenceLeaves(&penv.storage, &penv.table, fnInfo, holderA);
+    if !leavesA.ok || size(&leavesA.leaves) = 0 { return false; };
+    lf0 = get(&leavesA.leaves, 0);
+    pts0 = candidateMemberLookup(&ctx.candidates.places.members, holderA, &lf0.path);
+    for pt in &pts0 {
+        if pt.known && size(&pt.path) = 0
+            && holderPointsOnlyToWholeOwner(penv, ctx, fnInfo, holderA, pt.root)
+            && holderPointsOnlyToWholeOwner(penv, ctx, fnInfo, holderB, pt.root) {
+            return true;
+        };
+    };
+    return false;
+};
+fn isSafeInvMutWriteTo(penv: &ProgramEnv, ctx: &RefContext, fnInfo: &FnInfo, writeLocals: &List<Int>, ownerLocal: Int) -> Bool ~ {
+    if size(writeLocals) = 0 { return false; };
+    ownerTyOpt = localTypeOf(fnInfo, ownerLocal);
+    if ownerTyOpt is Option::None { return false; };
+    ownerTy = (ownerTyOpt as Option::Some).value;
+    ownerIsHolder = ctx.alias.holders.contains(&ownerLocal);
+    work = clone(writeLocals);
+    let seen: HashSet<Int> = HashSet::new();
+    sawSafeCall = false;
+    while size(&work) > 0 ~ {
+        cur = get(&work, size(&work) - 1);
+        work.pop();
+        if !seen.contains(&cur) {
+            seen.insert(cur);
+            if intListHas(&fnInfo.params, cur) { return false; };
+            defCount = 0;
+            for blk in &fnInfo.blocks {
+                for line in &blk.lines {
+                    if wordIs(line, 0, "peek") && integerAt(line, 1).unwrapOr(0 - 1) = cur {
+                        return false;
+                    } else if wordIs(line, 0, "assign") && integerAt(line, 1).unwrapOr(0 - 1) = cur {
+                        defCount = defCount + 1;
+                        if wordIs(line, 2, "use") && size(line) = 5 && (wordIs(line, 3, "copy") || wordIs(line, 3, "move")) {
+                            src = integerAt(line, 4).unwrapOr(0 - 1);
+                            if src < 0 { return false; };
+                            work.push(src);
+                        } else if wordIs(line, 2, "borrowmut") && size(line) >= 5 {
+                            src = integerAt(line, 3).unwrapOr(0 - 1);
+                            if src < 0 { return false; };
+                            srcTy = localTypeOf(fnInfo, src);
+                            if srcTy is Option::None || !isMutRef(&(srcTy as Option::Some).value) { return false; };
+                            work.push(src);
+                        } else {
+                            return false;
+                        };
+                    } else if wordIs(line, 0, "call") {
+                        pc = parseCallTerm(line);
+                        if pc.isCall && pc.dest = cur {
+                            defCount = defCount + 1;
+                            if !pc.isDirectFn || size(&pc.args) = 0 { return false; };
+                            a0 = operandLocalTok(get(&pc.args, 0));
+                            if a0 is Option::None { return false; };
+                            a0Res = resolveRef(&ctx.alias.borrows.places, (a0 as Option::Some).value);
+                            viaHolder = false;
+                            if a0Res.root = ownerLocal {
+                                for stp in &a0Res.steps {
+                                    if !(stp is RefStepVal::RefField) { return false; };
+                                    rfS = stp as RefStepVal::RefField;
+                                    if structNameHasInvariant(penv, &rfS.owner) { return false; };
+                                };
+                            } else if size(&a0Res.steps) = 0
+                                && (holderPointsOnlyToWholeOwner(penv, ctx, fnInfo, a0Res.root, ownerLocal)
+                                    || holdersShareSingleWholeOwner(penv, ctx, fnInfo, a0Res.root, ownerLocal)) {
+                                viaHolder = true;
+                            } else {
+                                return false;
+                            };
+                            proj = safeInvMutProjectorInfo(penv, &pc.calleeName, 0);
+                            if !proj.ok { return false; };
+                            if ownerIsHolder {
+                                if !proj.hasSteps || !holderTypeSafeForStep(penv, &ownerTy, &proj.steps) { return false; };
+                            } else if viaHolder {
+                                if !proj.hasSteps || typeKey(unref(&ownerTy)) != proj.targetKey { return false; };
+                                a0TyOpt = localTypeOf(fnInfo, a0Res.root);
+                                if a0TyOpt is Option::None { return false; };
+                                a0TyVal = (a0TyOpt as Option::Some).value;
+                                if !holderTypeSafeForStep(penv, &a0TyVal, &proj.steps) { return false; };
+                            };
+                            sawSafeCall = true;
+                        };
+                    };
+                };
+            };
+            if defCount = 0 { return false; };
+        };
+    };
+    return sawSafeCall;
+};
+fn isWholeObjectMutEscapedOwner(
+    ctx: &RefContext,
+    mutCallArgs: &List<Int>,
+    ownerLocal: Int
+) -> Bool ~ {
+    if !ctx.alias.mutEscaped.contains(&ownerLocal) { return false; };
+    epIdx = ctx.alias.escapedPaths.lookupIndex(&ownerLocal);
+    if epIdx < 0 { return false; };
+    paths = ctx.alias.escapedPaths.valueRefAt(epIdx);
+    if size(paths) = 0 { return false; };
+    for pi in 0..size(paths) {
+        if pi < size(paths) && size(&get(*paths, pi)) != 0 { return false; };
+    };
+    for ma in mutCallArgs {
+        if !ctx.alias.borrows.places.contains(&ma) { return false; };
+        mRes = resolveRef(&ctx.alias.borrows.places, ma);
+        if mRes.root = ownerLocal && size(&mRes.steps) != 0 { return false; };
+    };
+    return true;
+};
+fn holderArgWholeForOwner(
+    penv: &ProgramEnv,
+    ctx: &RefContext,
+    caller: &FnInfo,
+    argLocal: Int,
+    ownerLocal: Int,
+    ownerKey: &String
+) -> Bool ~ {
+    if !ctx.candidates.ok { return false; };
+    leaves = localReferenceLeaves(&penv.storage, &penv.table, caller, argLocal);
+    if !leaves.ok || size(&leaves.leaves) = 0 { return false; };
+    for lf in &leaves.leaves {
+        if isMutRef(&lf.ty) {
+            pts = candidateMemberLookup(&ctx.candidates.places.members, argLocal, &lf.path);
+            if size(&pts) = 0 { return false; };
+            for pt in &pts {
+                if pt.root = ownerLocal {
+                    if !pt.known || size(&pt.path) != 0 || typeKey(unref(&lf.ty)) != *ownerKey {
+                        return false;
+                    };
+                } else {
+                    if !pt.known || ctx.alias.holders.contains(&pt.root) {
+                        return false;
+                    };
+                };
+            };
+        } else {
+            if holdsSharedInteriorMut(&penv.storage, &penv.table, unref(&lf.ty)) {
+                return false;
+            };
+        };
+    };
+    return true;
+};
+fn isWholeObjectMutEscapeCall(
+    penv: &ProgramEnv,
+    ctx: &RefContext,
+    caller: &FnInfo,
+    curState: &BuildState,
+    callIsDirect: Bool,
+    callCallee: &String,
+    callArgs: &List<List<Token>>,
+    mutCallArgs: &List<Int>,
+    ownerLocal: Int
+) -> Bool ~ {
+    if !callIsDirect { return false; };
+    fi = fnTableIndex(&penv.functions, callCallee);
+    if fi < 0 || fi >= size(&penv.functions.items) { return false; };
+    callee = &get(penv.functions.items, fi);
+    if (*callee).meta.kind = FnKind::ExternFn || (*callee).meta.kind = FnKind::TraitStub { return false; };
+    if isWholeObjectMutEscapedOwner(ctx, mutCallArgs, ownerLocal) {
+        ownerTyOpt = localTypeOf(caller, ownerLocal);
+        if ownerTyOpt is Option::None { return false; };
+        ownerTyVal = (ownerTyOpt as Option::Some).value;
+        ownerInner = unref(&ownerTyVal);
+        if !wordIs(&ownerInner, 0, "named") { return false; };
+        ownerKey = typeKey(&ownerInner);
+        for aTok in callArgs {
+            ao = operandLocalTok(aTok);
+            if ao is Option::Some {
+                al = (ao as Option::Some).value;
+                if ctx.alias.holders.contains(&al) {
+                    if !holderArgWholeForOwner(penv, ctx, caller, al, ownerLocal, &ownerKey) {
+                        return false;
+                    };
+                };
+            };
+        };
+        return true;
+    };
+    if ctx.alias.holders.contains(&ownerLocal) && !observed(ctx, curState, ownerLocal) && ctx.candidates.ok {
+        leaves = localReferenceLeaves(&penv.storage, &penv.table, caller, ownerLocal);
+        if leaves.ok && size(&leaves.leaves) > 0 {
+            allWhole = true;
+            for lf in &leaves.leaves {
+                if !isMutRef(&lf.ty) { allWhole = false; }
+                else {
+                    pts = candidateMemberLookup(&ctx.candidates.places.members, ownerLocal, &lf.path);
+                    if size(&pts) = 0 { allWhole = false; };
+                    for pt in &pts {
+                        if !pt.known || size(&pt.path) != 0 || !isWholeObjectMutEscapedOwner(ctx, mutCallArgs, pt.root) {
+                            allWhole = false;
+                        };
+                    };
+                };
+            };
+            if allWhole { return true; };
+        };
+    };
+    return false;
+};
+fn isLocalWrittenInFn(fnInfo: &FnInfo, local: Int) -> Bool ~ {
+    for blk in &fnInfo.blocks {
+        for line in &blk.lines {
+            if (wordIs(line, 0, "assign") || wordIs(line, 0, "assignref")) && integerAt(line, 1).unwrapOr(0 - 1) = local {
+                return true;
+            } else if wordIs(line, 0, "assign") && wordIs(line, 2, "borrowmut") && integerAt(line, 3).unwrapOr(0 - 1) = local {
+                return true;
+            } else if wordIs(line, 0, "assign") && wordIs(line, 2, "listop") && wordIs(line, 3, "swapRef") {
+                sr = swapRefRootTok(line);
+                if sr is Option::None || (sr as Option::Some).value = local { return true; };
+            } else if wordIs(line, 0, "call") {
+                pc = parseCallTerm(line);
+                if pc.isCall && pc.dest = local { return true; };
+            };
+        };
+    };
+    return false;
+};
+fn isImmutableParamDisjointFromLocals(penv: &ProgramEnv, fnInfo: &FnInfo, roots: &List<Int>, local: Int) -> Bool ~ {
+    if !intListHas(&fnInfo.params, local) || intListHas(&fnInfo.mutBorrowed, local) { return false; };
+    lt = localTypeOf(fnInfo, local);
+    if lt is Option::None { return false; };
+    ty = (lt as Option::Some).value;
+    if isMutRef(&ty) { return false; };
+    inner = unref(&ty);
+    if holdsMutRef(&penv.storage, &penv.table, &inner) || holdsInteriorMut(&penv.storage, &penv.table, &inner) { return false; };
+    if isLocalWrittenInFn(fnInfo, local) { return false; };
+    for r in roots {
+        if intListHas(&fnInfo.params, r) { return false; };
+    };
+    return true;
+};
+fn fnHasDynMutBorrow(penv: &ProgramEnv, fnInfo: &FnInfo) -> Bool ~ {
+    for blk in &fnInfo.blocks {
+        for row in &blk.lines {
+            if wordIs(row, 0, "assign") && wordIs(row, 2, "listop") {
+                if wordIs(row, 3, "dynMutToAddr") || wordIs(row, 3, "dynMutWitnessNew") || wordIs(row, 3, "dynOwnBorrowMut") || wordIs(row, 3, "dynMutReborrow") || wordIs(row, 3, "dynCheckMut") || wordIs(row, 3, "dynAsMut") {
+                    return true;
+                };
+            };
+        };
+    };
+    for lid in &fnInfo.localIds {
+        lt = localTypeOf(fnInfo, lid);
+        if lt is Option::Some {
+            lty = (lt as Option::Some).value;
+            if isDynMutHolderTy(&penv.storage, &penv.table, &lty) { return true; };
+        };
+    };
+    return false;
+};
+fn escapedOnlyWholeValue(alias: &AliasEffects, local: Int) -> Bool ~ {
+    epIdx = alias.escapedPaths.lookupIndex(&local);
+    if epIdx < 0 { return false; };
+    paths = alias.escapedPaths.valueRefAt(epIdx);
+    if size(paths) = 0 { return false; };
+    for p in paths {
+        if size(p) > 0 { return false; };
+    };
+    return true;
+};
+fn checkedWhenStale(penv: &ProgramEnv, ctx: &RefContext, fnInfo: &FnInfo, hasDefined: Bool, defined: &HashSet<Int>, roots: &List<Int>, local: Int) -> Bool ~ {
+    if !(hasDefined && defined.contains(&local)) { return true; };
+    lt = localTypeOf(fnInfo, local);
+    if lt is Option::None { return false; };
+    ty = (lt as Option::Some).value;
+    if invariantFree(penv, &ty) { return true; };
+    if isImmutableParamDisjointFromLocals(penv, fnInfo, roots, local) { return true; };
+    plainOwned = !isRefAt(&ty, 0) && !holdsRef(&penv.storage, &penv.table, &ty) && !holdsInteriorMut(&penv.storage, &penv.table, &ty);
+    if fnHasDynMutBorrow(penv, fnInfo) && escapedOnlyWholeValue(&ctx.alias, local) && ((!holdsRef(&penv.storage, &penv.table, &ty) && !holdsInteriorMut(&penv.storage, &penv.table, &ty)) || !mayHoldInto(ctx, roots, local)) { return true; };
+    return !intListHas(roots, local) && (plainOwned || !mayHoldInto(ctx, roots, local));
+};
+fn localIsMutRefToNamed(fnInfo: &FnInfo, local: Int) -> Bool ~ {
+    lt = localTypeOf(fnInfo, local);
+    if lt is Option::None { return false; };
+    ty = (lt as Option::Some).value;
+    if !isMutRef(&ty) { return false; };
+    inner = unref(&ty);
+    return wordIs(&inner, 0, "named");
+};
+fn requiring(penv: &ProgramEnv, ctx: &RefContext, fnInfo: &FnInfo, local: Int, b: BuildState) -> BuildState ~ {
+    if !b.hasLive { return b; };
+    hasHolders = ctx.alias.holders.size() > 0;
+    if !hasHolders {
+        owners0 = [];
+        if ctx.candidates.ok {
+            tIdx0 = ctx.candidates.places.targets.lookupIndex(&local);
+            if tIdx0 >= 0 {
+                tRef0 = ctx.candidates.places.targets.valueRefAt(tIdx0);
+                for pi in 0..size(tRef0) { if pi < size(tRef0) { owners0.push(get(*tRef0, pi).root); }; };
+            };
+        };
+        baseRoots0 = [local];
+        for o in &owners0 { baseRoots0.push(o); };
+        for s in &baseRoots0 {
+            b.live.insert(s);
+            pIdx0 = ctx.parentsOfLocals.lookupIndex(&s);
+            if pIdx0 >= 0 {
+                pSet0 = ctx.parentsOfLocals.valueRefAt(pIdx0);
+                for pi in 0..(*pSet0).size() { if pi < (*pSet0).size() { b.live.insert(*(*pSet0).elementRef(pi)); }; };
+            };
+        };
+        return b;
+    };
+    localMutNamed = localIsMutRefToNamed(fnInfo, local);
+    owners = [];
+    if ctx.candidates.ok {
+        tIdx = ctx.candidates.places.targets.lookupIndex(&local);
+        if tIdx >= 0 {
+            tRef = ctx.candidates.places.targets.valueRefAt(tIdx);
+            for pi in 0..size(tRef) {
+                if pi < size(tRef) {
+                    cand = get(*tRef, pi);
+                    isDeadHolder = localMutNamed && !cand.known && ctx.alias.holders.contains(&cand.root)
+                        && !intListHas(&fnInfo.mutBorrowed, cand.root)
+                        && !observedIgnoringExtractedMutLeaf(ctx, fnInfo, &b, cand.root);
+                    if !isDeadHolder { owners.push(cand.root); };
+                };
+            };
+        };
+    };
+    baseRoots = [local];
+    for o in &owners { baseRoots.push(o); };
+    let emptyDef: HashSet<Int> = HashSet::new();
+    holderRows = describedHolders(ctx, false, &emptyDef, &baseRoots);
+    allSeeds = clone(baseRoots);
+    for row in &holderRows {
+        skipDeadSingleOwnerHolder = false;
+        if !observed(ctx, &b, row.owner) {
+            for br in &baseRoots {
+                brTyOpt = localTypeOf(fnInfo, br);
+                if brTyOpt is Option::Some {
+                    brInner = unref(&(brTyOpt as Option::Some).value);
+                    if wordIs(&brInner, 0, "named") && holderPointsOnlyToWholeOwner(penv, ctx, fnInfo, row.owner, br) {
+                        skipDeadSingleOwnerHolder = true;
+                    };
+                };
+            };
+        };
+        if !skipDeadSingleOwnerHolder { allSeeds.push(row.owner); };
+    };
+    let toInsert: List<Int> = [];
+    for s in &allSeeds {
+        toInsert.push(s);
+        sMutNamed = localIsMutRefToNamed(fnInfo, s);
+        pIdx = ctx.parentsOfLocals.lookupIndex(&s);
+        if pIdx >= 0 {
+            pSet = ctx.parentsOfLocals.valueRefAt(pIdx);
+            for pi in 0..(*pSet).size() {
+                if pi < (*pSet).size() {
+                    pl = *(*pSet).elementRef(pi);
+                    skipDeadExtractedParent = sMutNamed && ctx.alias.holders.contains(&pl)
+                        && !observedIgnoringExtractedMutLeaf(ctx, fnInfo, &b, pl);
+                    if !skipDeadExtractedParent {
+                        toInsert.push(pl);
+                    };
+                };
+            };
+        };
+    };
+    for lid in &toInsert { b.live.insert(lid); };
+    return b;
+};
