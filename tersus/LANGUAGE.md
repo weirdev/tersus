@@ -1919,6 +1919,12 @@ affirm x > 0;
 
 Rule names share one validation rule namespace. Defining the same name twice fails validation. Rule bodies contain validation statements only.
 
+Rule declarations and applications obey three additional rules:
+
+- **Binding parity and closedness.** Rule formal parameters must be distinct. A `define` inside a rule's input contract, body, or output contract may not shadow a formal parameter or an earlier `define` in scope. A `proof` rule's output contract is checked against its formal parameters and input-contract definitions only (retaining facts proved by the body, never body-local variable bindings), so body-local helper `define`s can establish facts about formal parameters without leaking body-only names into the output contract. Neither `proof` nor `axiom` input/output clauses may reference unbound ambient variables from the caller's environment. At a `rewrite` site, every rule argument is evaluated once (including definedness checks even for unused parameters) and bound into an isolated rule-local environment, so caller names cannot be captured by `forall` binders inside a rule's clauses.
+- **Complete proof coverage.** Every declared `proof` rule must encode and pass validation; an unencodable `proof` rule fails validation rather than being skipped. Explicit `axiom` declarations remain trusted and attributed by `tersus assumptions`.
+- **Acyclicity.** Rewrite dependencies across rule input contracts, bodies, and output contracts must be acyclic; direct self-rewrites and mutually recursive rule cycles are rejected before any rule is assumed.
+
 ## Function Contracts
 
 Function definitions can include validation contract sections between the argument list and body:
@@ -1990,6 +1996,7 @@ return quadruple(3);              // double(3) > 4 is proved from double's promi
 
 - **What it knows about the call is the promise of the function**, never the body: `double(a)` is a term with the facts `double(a) = a * 2` that `double`'s output contract gives, as `x = double(a)` in the code would be. A function that promises nothing leaves `double(a)` unknown.
 - **The arguments meet the input contract where the call is written.** `affirm pos(a) > 4;` with a `pos` that asks for `x > 0` needs `a > 0` first (`Could not prove: x > 0`), in an input contract, an output contract, an `affirm` or a loop invariant. The function must have been defined before, and a function that may not end (`~`) cannot be called, since it gives no value.
+- **No update-capable calls in proofs or termination measures.** Proof-only expressions (`affirm`, `assume`, `define`, contracts, loop invariants, `forall` bodies) and `shrinks` measures do not execute at runtime and may not call update-capable functions — any function with `&mut` parameters, `writes(...)` targets, parameters holding mutable references (such as a struct containing `&'a mut T`), or mutable/one-shot closures (`Fn(&mut self, ...)` / `Fn(self, ...)`). Pure functions taking values or shared references (`&T`) remain allowed in proofs and measures; update-capable functions remain callable as ordinary executed calls.
 - **The name is a function of the program**: `f(x)`, `Type::f(x)` and `Trait::f(x)` for an impl (the first when the function is not in an impl, the other two as in the code; `<Type as Trait>::f(x)` is written in full). A function with types or sizes (`fn count<T>(s: &V<T>)`) is called without them, as in the code. `x.f()` is not written in a contract.
 - **`size`, `first`, `last`, `get`, `set` and `push` on a struct** are the functions of that name that its impl defines (`size(v)` for a `Vec<T>` is `Vec::size(v)`). On a list or an array they are the builtins, as before. In a contract of a trait, on a value of the type `Self`, they are the functions of the trait.
 - **What a promise can say of a result stays true for any caller**: the function's output contract is exported with the calls it makes, so a caller learns `count(return) = count(s) + 1` from a function that promises it.
