@@ -173,6 +173,50 @@ fn solverCompletenessFromCheck(g: &Network) -> Int
     return -1;
 };
 
+
+fn solverStepBoundGeneral(g: &Network) -> Int
+    [{ affirm endpointPrefix(g, size(g.arcs)); }]
+    [{ affirm return >= 0;
+       affirm return <= 6 * ((g.nodes * size(g.arcs)) * (g.nodes + size(g.arcs))) + 12 * (g.nodes + size(g.arcs)); }]
+{
+    ghost epZero = endpointPrefixToCount(g);
+    out = maxFlow(g);
+    if out is Option::Some {
+        res = (out as Option::Some).value;
+        affirm res.steps >= 0;
+        affirm res.steps <= 6 * ((g.nodes * size(g.arcs)) * (g.nodes + size(g.arcs))) + 12 * (g.nodes + size(g.arcs));
+        return res.steps;
+    };
+    affirm out is Option::None;
+    ghost v = badEndpointScalar(g);
+    affirm v = 0;
+    affirm v >= 1;
+    affirm v - v >= 1;
+    return 0;
+};
+
+fn solverStepBoundDense(g: &Network) -> Int
+    [{ affirm endpointPrefix(g, size(g.arcs));
+       affirm size(g.arcs) >= g.nodes; }]
+    [{ affirm return >= 0;
+       affirm return <= 12 * ((g.nodes * size(g.arcs)) * size(g.arcs)) + 24 * size(g.arcs); }]
+{
+    ghost epZero = endpointPrefixToCount(g);
+    out = maxFlow(g);
+    if out is Option::Some {
+        res = (out as Option::Some).value;
+        affirm res.steps >= 0;
+        affirm res.steps <= 12 * ((g.nodes * size(g.arcs)) * size(g.arcs)) + 24 * size(g.arcs);
+        return res.steps;
+    };
+    affirm out is Option::None;
+    ghost v = badEndpointScalar(g);
+    affirm v = 0;
+    affirm v >= 1;
+    affirm v - v >= 1;
+    return 0;
+};
+
 fn checkerBounds(g: &Network, c: &Certificate, otherFlow: &List<Int>, otherSide: &List<Bool>) -> Int
     [{ affirm boundedFlow(g, otherFlow); affirm conserved(g, otherFlow, otherSide); affirm validCut(g, otherSide); }]
     [{ }]
@@ -243,6 +287,7 @@ fn compareIndependentFixtures() -> Int {
     if !hasValue(&series, 1) { return 6; };
     if checkerFacts(&series, &winner, 1) != 1 || solverFacts(&series, 1) != 1 { return 7; };
     if solverCompletenessFromCheck(&series) < 0 || solverCompletenessFromPred(&series) > 9 { return 9; };
+    if solverStepBoundGeneral(&series) <= 0 || solverStepBoundDense(&series) <= 0 { return 10; };
     return 0;
 };
 
@@ -360,5 +405,62 @@ fn badUncheckedCompleteness(g: &Network) -> Int
 return 0;
 EOF_NEG2
 check_fail_contains     "negative control: completeness without endpoint precondition rejected"     "Could not prove: v = 0"     "$NEG2_FILE"
+
+
+# 4. Negative control: tighter general O(V*E*(V+E)) - 1 step bound must be rejected.
+NEG3_FILE="$WORK_TMP/neg_tighter_step_general.tersus"
+cat "$LIB_FILE" - > "$NEG3_FILE" <<'EOF_NEG3'
+
+fn badTighterStepBound(g: &Network) -> Int
+    [{ affirm endpointPrefix(g, size(g.arcs)); }]
+    [{ affirm return <= 6 * ((g.nodes * size(g.arcs)) * (g.nodes + size(g.arcs))) + 12 * (g.nodes + size(g.arcs)) - 1; }]
+{
+    ghost epZero = endpointPrefixToCount(g);
+    out = maxFlow(g);
+    if out is Option::Some {
+        return (out as Option::Some).value.steps;
+    };
+    affirm out is Option::None;
+    ghost v = badEndpointScalar(g);
+    affirm v = 0;
+    affirm v >= 1;
+    affirm v - v >= 1;
+    return 0;
+};
+
+return 0;
+EOF_NEG3
+check_fail_contains \
+    "negative control: tighter general step bound rejected" \
+    "Could not prove: return <= 6 * (g.nodes * size(g.arcs) * (g.nodes + size(g.arcs))) + 12 * (g.nodes + size(g.arcs)) - 1" \
+    "$NEG3_FILE"
+
+# 5. Negative control: dense O(V*E^2) step bound without E >= V hypothesis must be rejected.
+NEG4_FILE="$WORK_TMP/neg_dense_without_hyp.tersus"
+cat "$LIB_FILE" - > "$NEG4_FILE" <<'EOF_NEG4'
+
+fn badDenseStepBoundWithoutHypothesis(g: &Network) -> Int
+    [{ affirm endpointPrefix(g, size(g.arcs)); }]
+    [{ affirm return <= 12 * ((g.nodes * size(g.arcs)) * size(g.arcs)) + 24 * size(g.arcs); }]
+{
+    ghost epZero = endpointPrefixToCount(g);
+    out = maxFlow(g);
+    if out is Option::Some {
+        return (out as Option::Some).value.steps;
+    };
+    affirm out is Option::None;
+    ghost v = badEndpointScalar(g);
+    affirm v = 0;
+    affirm v >= 1;
+    affirm v - v >= 1;
+    return 0;
+};
+
+return 0;
+EOF_NEG4
+check_fail_contains \
+    "negative control: dense O(V*E^2) step bound without E >= V hypothesis rejected" \
+    "Could not prove: return <= 12 * (g.nodes * size(g.arcs) * size(g.arcs)) + 24 * size(g.arcs)" \
+    "$NEG4_FILE"
 
 printf 'max_flow certificate integration suite: ALL PASSED\n'
