@@ -5,10 +5,19 @@ import std::set::set { HashSet };
 import data::ast::ast { AstBuiltin, AstNode, AstValidation };
 import data::codec::codec { Token };
 import data::intrinsics::intrinsics { AstPrim };
-import data::meta::meta { FnKind, mirModelAttr };
+import data::meta::meta { FnKind, LocalKind, mirModelAttr };
 import data::validator::validator { ValidatorBuiltin, ValueRef };
 
-import mir::analysis::fninfo { FnInfo, SplitEnv, fnTableContains, fnTableIndex, isFnConstTokens };
+import mir::analysis::fninfo {
+    FnInfo,
+    SplitEnv,
+    fnTableContains,
+    fnTableIndex,
+    isFnConstTokens,
+    isModelBoxName,
+    isModelSequenceName,
+    isModelSliceName
+};
 import mir::analysis::rows {
     RefStepVal,
     operandLocalAt,
@@ -39,6 +48,7 @@ import mir::analysis::types {
     tupleElemTypes,
     typeKey,
     unref,
+    variantFamily,
     variantFamilyStr
 };
 import mir::encode::analysis {
@@ -74,6 +84,7 @@ import mir::encode::wire {
     applySymStep,
     assignStep,
     assumeStep,
+    defListHas,
     freshLocal,
     internSymbol,
     localRef,
@@ -546,6 +557,7 @@ fn updateRefOfAggregate(
     valueRef: ValueRef,
     isTuple: Bool,
     tupleArity: Int,
+    deferTopInv: Bool,
     ctor: &String,
     field: &String,
     names: &List<String>,
@@ -555,7 +567,7 @@ fn updateRefOfAggregate(
     oneStep = [clone(head)];
     r1 = placeRefOf(false, rootRef, &oneStep, b0);
     if !r1.ok { return badTypedPlace(extra, r1.state); };
-    r2 = updateRefOf(penv, childTy, r1.value, rest, valueRef, extra, r1.state);
+    r2 = updateRefOfWithInv(penv, childTy, r1.value, rest, valueRef, false, extra, r1.state);
     if !r2.ok { return r2; };
     fa = FieldRefsAcc { ok: true, steps: [], refs: [], state: r2.state };
     for f in names {
@@ -583,7 +595,11 @@ fn updateRefOfAggregate(
     };
     base = baseNameOf(ctor);
     clauses = lookupInvariantClauses(penv, ctor, &base);
-    invRes = maybeUpdateInvariants(penv, &clauses, names, &fa.refs, r2.extra, proj.state);
+    invRes = if deferTopInv {
+        TypedStepsAcc { ok: true, extra: r2.extra, steps: [], state: proj.state }
+    } else {
+        maybeUpdateInvariants(penv, &clauses, names, &fa.refs, r2.extra, proj.state)
+    };
     if !invRes.ok { return badTypedPlace(invRes.extra, invRes.state); };
     allSteps = appendSteps(r1.steps, &r2.steps);
     allSteps = appendSteps(allSteps, &fa.steps);
@@ -595,12 +611,13 @@ fn updateRefOfAggregate(
     return TypedPlaceResult { ok: true, extra: invRes.extra, steps: allSteps, value: newRef, state: varStep.state };
 };
 // Matches SelfHostedMir.updateRefOf.
-fn updateRefOf(
+fn updateRefOfWithInv(
     penv: &ProgramEnv,
     rootTy: &List<Token>,
     rootRef: ValueRef,
     steps: &List<RefStepVal>,
     valueRef: ValueRef,
+    deferTopInv: Bool,
     extra: List<AstNode>,
     b0: BuildState
 ) -> TypedPlaceResult ~ {
@@ -617,11 +634,11 @@ fn updateRefOf(
                 oneStep = [clone(head)];
                 r1 = placeRefOf(false, rootRef, &oneStep, b0);
                 if !r1.ok { return badTypedPlace(extra, r1.state); };
-                r2 = updateRefOf(penv, &childTy, r1.value, &rest, valueRef, extra, r1.state);
+                r2 = updateRefOfWithInv(penv, &childTy, r1.value, &rest, valueRef, false, extra, r1.state);
                 if !r2.ok { return r2; };
                 return badTypedPlace(r2.extra, r2.state);
             };
-            return updateRefOfAggregate(penv, &childTy, head, &rest, rootRef, valueRef, false, 0, ctor, field, &fnames.names, extra, b0);
+            return updateRefOfAggregate(penv, &childTy, head, &rest, rootRef, valueRef, false, 0, deferTopInv, ctor, field, &fnames.names, extra, b0);
         },
         RefStepVal::RefTupleIndex { index: tidx } => {
             baseTy = unwrapPlaceType(penv, rootTy);
@@ -631,7 +648,7 @@ fn updateRefOf(
             field = String::fromInt(tidx);
             names = [];
             for i in 0..size(&ets) { names.push(String::fromInt(i)); };
-            return updateRefOfAggregate(penv, &childTy, head, &rest, rootRef, valueRef, true, size(&ets), &emptyCtor, &field, &names, extra, b0);
+            return updateRefOfAggregate(penv, &childTy, head, &rest, rootRef, valueRef, true, size(&ets), false, &emptyCtor, &field, &names, extra, b0);
         },
         RefStepVal::RefIndex { op: op } => {
             idxRes = operandAt(op, 0, size(op), b0);
@@ -639,7 +656,7 @@ fn updateRefOf(
             oneStep = [clone(head)];
             r1 = placeRefOf(false, rootRef, &oneStep, idxRes.state);
             if !r1.ok { return badTypedPlace(extra, r1.state); };
-            r2 = updateRefOf(penv, &childTy, r1.value, &rest, valueRef, extra, r1.state);
+            r2 = updateRefOfWithInv(penv, &childTy, r1.value, &rest, valueRef, false, extra, r1.state);
             if !r2.ok { return r2; };
             alloc = freshLocal(r2.state);
             local = alloc.id;
@@ -651,6 +668,17 @@ fn updateRefOf(
             return TypedPlaceResult { ok: true, extra: r2.extra, steps: allSteps, value: newRef, state: s3.state };
         },
     };
+};
+fn updateRefOf(
+    penv: &ProgramEnv,
+    rootTy: &List<Token>,
+    rootRef: ValueRef,
+    steps: &List<RefStepVal>,
+    valueRef: ValueRef,
+    extra: List<AstNode>,
+    b0: BuildState
+) -> TypedPlaceResult ~ {
+    return updateRefOfWithInv(penv, rootTy, rootRef, steps, valueRef, false, extra, b0);
 };
 // Matches SelfHostedMir.viewsThrough (sorted by ascending ref local ID).
 fn viewsThrough(alias: &AliasEffects, root: Int) -> List<ViewBinding> ~ {
@@ -735,7 +763,254 @@ fn describedHolders(ctx: &RefContext, hasDefined: Bool, defined: &HashSet<Int>, 
     };
     return out;
 };
-fn closeLive(ctx: &RefContext, live: &HashSet<Int>) -> HashSet<Int> ~ {
+fn isTempLocal(fnInfo: &FnInfo, local: Int) -> Bool ~ {
+    return fnInfo.locals.contains(&local) && (*fnInfo.locals.lookupRef(&local)).kind = LocalKind::Temp;
+};
+fn localHoldsMutRef(penv: &ProgramEnv, fnInfo: &FnInfo, local: Int) -> Bool ~ {
+    lt = localTypeOf(fnInfo, local);
+    if lt is Option::None { return false; };
+    ltVal = (lt as Option::Some).value;
+    inner = unref(&ltVal);
+    return holdsMutRef(&penv.storage, &penv.table, &inner);
+};
+fn typeHasDropMode(penv: &ProgramEnv, ty: &List<Token>, seen: &mut HashSet<String>, conservative: Bool) -> Bool ~ {
+    if size(ty) = 0 { return conservative; };
+    if scalarType(ty) || isRefAt(ty, 0) || wordIs(ty, 0, "addr") || wordIs(ty, 0, "block") || wordIs(ty, 0, "blockr") || wordIs(ty, 0, "fn") || wordIs(ty, 0, "fnc") {
+        return false;
+    };
+    if wordIs(ty, 0, "uninit") {
+        inner = sliceTokens(ty, 1, size(ty));
+        return typeHasDropMode(penv, &inner, seen, conservative);
+    };
+    if wordIs(ty, 0, "array") {
+        end = typeEnd(ty, 1);
+        if end <= 1 || end > size(ty) { return conservative; };
+        el = sliceTokens(ty, 1, end);
+        return typeHasDropMode(penv, &el, seen, conservative);
+    };
+    if wordIs(ty, 0, "tuple") {
+        ets = tupleElemTypes(ty);
+        for el in &ets {
+            if typeHasDropMode(penv, el, seen, conservative) { return true; };
+        };
+        return false;
+    };
+    if wordIs(ty, 0, "named") {
+        if size(ty) < 3 { return conservative; };
+        inst = instanceNameAt(ty, 0);
+        base = textAt(ty, 1);
+        bname = baseNameOf(&base);
+        hasOwnDrop = penv.dropByOwner.contains(&inst) || penv.dropByOwner.contains(&base) || penv.dropByOwner.contains(&bname);
+        isSeqOrBox = isModelSequenceName(&penv.storage, &bname) || isModelBoxName(&penv.storage, &bname);
+        if hasOwnDrop && (!conservative || (!isSeqOrBox && !invariantFree(penv, ty))) {
+            return true;
+        };
+        if isSeqOrBox {
+            argc = numberAt(ty, 2);
+            if argc < 0 { return conservative; };
+            cur = 3;
+            for ai in 0..argc {
+                nxt = argEnd(ty, cur);
+                if nxt <= cur || nxt > size(ty) { return conservative; };
+                if wordIs(ty, cur, "type") {
+                    argTy = sliceTokens(ty, cur + 1, nxt);
+                    if typeHasDropMode(penv, &argTy, seen, conservative) { return true; };
+                };
+                cur = nxt;
+            };
+            return false;
+        };
+        declKey = clone(inst);
+        dIdx = penv.table.decls.lookupIndex(&inst);
+        if dIdx < 0 && conservative {
+            declKey = clone(base);
+            dIdx = penv.table.decls.lookupIndex(&base);
+        };
+        if dIdx < 0 { return conservative; };
+        if (*seen).contains(&declKey) { return false; };
+        (*seen).insert(declKey);
+        decl = penv.table.decls.valueRefAt(dIdx);
+        if (*decl).isStruct {
+            sfs = &(*decl).structFields;
+            for fi in 0..size(sfs) {
+                if fi < size(sfs) && typeHasDropMode(penv, &get(*sfs, fi).ty, seen, conservative) {
+                    return true;
+                };
+            };
+            return false;
+        };
+        evs = &(*decl).enumVariants;
+        for vi in 0..size(evs) {
+            if vi < size(evs) {
+                vr = &get(*evs, vi);
+                vfs = &(*vr).fields;
+                for fi in 0..size(vfs) {
+                    if fi < size(vfs) && typeHasDropMode(penv, &get(*vfs, fi).ty, seen, conservative) {
+                        return true;
+                    };
+                };
+            };
+        };
+        return false;
+    };
+    if wordIs(ty, 0, "variant") {
+        if size(ty) < 2 { return conservative; };
+        vname = textAt(ty, 1);
+        fam = variantFamily(&vname);
+        bfam = baseNameOf(&fam);
+        if (penv.dropByOwner.contains(&fam) || penv.dropByOwner.contains(&bfam)) && (!conservative || !invariantFree(penv, ty)) {
+            return true;
+        };
+        fr = fieldsOfRef(&penv.table, ty);
+        if !fr.found { return conservative; };
+        if (*seen).contains(&vname) { return false; };
+        (*seen).insert(vname);
+        for fi in 0..size(fr.fields) {
+            if fi < size(fr.fields) && typeHasDropMode(penv, &get(*fr.fields, fi).ty, seen, conservative) { return true; };
+        };
+        return false;
+    };
+    return conservative;
+};
+fn typeDefinitelyHasDrop(penv: &ProgramEnv, ty: &List<Token>) -> Bool ~ {
+    let seen: HashSet<String> = HashSet::new();
+    return typeHasDropMode(penv, ty, &mut seen, false);
+};
+fn typeContainsCellOrPermGo(penv: &ProgramEnv, ty: &List<Token>, seen: &mut HashSet<String>) -> Bool ~ {
+    if size(ty) = 0 { return true; };
+    if scalarType(ty) || wordIs(ty, 0, "addr") || wordIs(ty, 0, "block") || wordIs(ty, 0, "blockr") || wordIs(ty, 0, "fn") || wordIs(ty, 0, "fnc") {
+        return false;
+    };
+    if isRefAt(ty, 0) {
+        inner = unwrapRefTokens(ty);
+        return typeContainsCellOrPermGo(penv, &inner, seen);
+    };
+    if wordIs(ty, 0, "uninit") {
+        inner = sliceTokens(ty, 1, size(ty));
+        return typeContainsCellOrPermGo(penv, &inner, seen);
+    };
+    if wordIs(ty, 0, "array") {
+        end = typeEnd(ty, 1);
+        if end <= 1 || end > size(ty) { return true; };
+        el = sliceTokens(ty, 1, end);
+        return typeContainsCellOrPermGo(penv, &el, seen);
+    };
+    if wordIs(ty, 0, "tuple") {
+        ets = tupleElemTypes(ty);
+        for el in &ets {
+            if typeContainsCellOrPermGo(penv, el, seen) { return true; };
+        };
+        return false;
+    };
+    if wordIs(ty, 0, "named") {
+        if size(ty) < 3 { return true; };
+        baseStr = textStrAt(ty, 1);
+        rcLen = size(&penv.storage.rawCellName.bytes);
+        cpLen = size(&penv.storage.cellPermName.bytes);
+        if (rcLen > 0 && baseStr.sameString(&penv.storage.rawCellName)) || (cpLen > 0 && baseStr.sameString(&penv.storage.cellPermName)) {
+            return true;
+        };
+        inst = instanceNameAt(ty, 0);
+        base = textAt(ty, 1);
+        bname = baseNameOf(&base);
+        if isModelSequenceName(&penv.storage, &bname) || isModelBoxName(&penv.storage, &bname) || isModelSliceName(&penv.storage, &bname) {
+            argc = numberAt(ty, 2);
+            if argc < 0 { return true; };
+            cur = 3;
+            for ai in 0..argc {
+                nxt = argEnd(ty, cur);
+                if nxt <= cur || nxt > size(ty) { return true; };
+                if wordIs(ty, cur, "type") {
+                    argTy = sliceTokens(ty, cur + 1, nxt);
+                    if typeContainsCellOrPermGo(penv, &argTy, seen) { return true; };
+                };
+                cur = nxt;
+            };
+            return false;
+        };
+        declKey = clone(inst);
+        dIdx = penv.table.decls.lookupIndex(&inst);
+        if dIdx < 0 {
+            declKey = clone(base);
+            dIdx = penv.table.decls.lookupIndex(&base);
+        };
+        if dIdx < 0 { return true; };
+        if (*seen).contains(&declKey) { return false; };
+        (*seen).insert(declKey);
+        decl = penv.table.decls.valueRefAt(dIdx);
+        if (*decl).isStruct {
+            sfs = &(*decl).structFields;
+            for fi in 0..size(sfs) {
+                if fi < size(sfs) && typeContainsCellOrPermGo(penv, &get(*sfs, fi).ty, seen) { return true; };
+            };
+            return false;
+        };
+        evs = &(*decl).enumVariants;
+        for vi in 0..size(evs) {
+            if vi < size(evs) {
+                vr = &get(*evs, vi);
+                vfs = &(*vr).fields;
+                for fi in 0..size(vfs) {
+                    if fi < size(vfs) && typeContainsCellOrPermGo(penv, &get(*vfs, fi).ty, seen) { return true; };
+                };
+            };
+        };
+        return false;
+    };
+    if wordIs(ty, 0, "variant") {
+        if size(ty) < 2 { return true; };
+        vname = textAt(ty, 1);
+        if (*seen).contains(&vname) { return false; };
+        (*seen).insert(vname);
+        fr = fieldsOfRef(&penv.table, ty);
+        if !fr.found { return true; };
+        for fi in 0..size(fr.fields) {
+            if fi < size(fr.fields) && typeContainsCellOrPermGo(penv, &get(*fr.fields, fi).ty, seen) { return true; };
+        };
+        return false;
+    };
+    return true;
+};
+fn typeContainsCellOrPerm(penv: &ProgramEnv, ty: &List<Token>) -> Bool ~ {
+    let seen: HashSet<String> = HashSet::new();
+    return typeContainsCellOrPermGo(penv, ty, &mut seen);
+};
+fn paramHoldsMutRef(penv: &ProgramEnv, fnInfo: &FnInfo, local: Int) -> Bool ~ {
+    if !intListHas(&fnInfo.params, local) { return false; };
+    lt = localTypeOf(fnInfo, local);
+    if lt is Option::None { return true; };
+    ltVal = (lt as Option::Some).value;
+    if isMutRef(&ltVal) { return true; };
+    inner = unref(&ltVal);
+    return holdsMutRef(&penv.storage, &penv.table, &inner);
+};
+fn localMustBeObserved(penv: &ProgramEnv, fnInfo: &FnInfo, local: Int) -> Bool ~ {
+    if local = 0 || intListHas(&fnInfo.mutBorrowed, local) || paramHoldsMutRef(penv, fnInfo, local) { return true; };
+    if intListHas(&fnInfo.borrowed, local) { return false; };
+    lt = localTypeOf(fnInfo, local);
+    if lt is Option::None { return true; };
+    ltVal = (lt as Option::Some).value;
+    if isRefAt(&ltVal, 0) { return false; };
+    let seen: HashSet<String> = HashSet::new();
+    return typeHasDropMode(penv, &ltVal, &mut seen, true);
+};
+fn localMustBeObservedAt(penv: &ProgramEnv, fnInfo: &FnInfo, b: &BuildState, local: Int) -> Bool ~ {
+    if local = 0 || intListHas(&fnInfo.mutBorrowed, local) || paramHoldsMutRef(penv, fnInfo, local) { return true; };
+    if size(&b.deferredInv.movedDrop) > 0 && defListHas(&b.deferredInv.movedDrop, local) { return false; };
+    return localMustBeObserved(penv, fnInfo, local);
+};
+fn singleNonMutLeafCannotObserveView(penv: &ProgramEnv, fnInfo: &FnInfo, a: Int, b: Int) -> Bool ~ {
+    la = localReferenceLeaves(&penv.storage, &penv.table, fnInfo, a);
+    if !la.ok || size(&la.leaves) != 1 { return false; };
+    lb = localReferenceLeaves(&penv.storage, &penv.table, fnInfo, b);
+    if !lb.ok || size(&lb.leaves) != 1 { return false; };
+    lfa = &get(la.leaves, 0);
+    lfb = &get(lb.leaves, 0);
+    if !isMutRef(&(*lfa).ty) || !isMutRef(&(*lfb).ty) { return false; };
+    aInner = unref(&(*lfa).ty);
+    return !holdsMutRef(&penv.storage, &penv.table, &aInner);
+};
+fn closeLive(penv: &ProgramEnv, ctx: &RefContext, fnInfo: &FnInfo, b: &BuildState, live: &HashSet<Int>) -> HashSet<Int> ~ {
     cur = clone(live);
     if !ctx.candidates.ok {
         for li in 0..live.size() {
@@ -746,10 +1021,13 @@ fn closeLive(ctx: &RefContext, live: &HashSet<Int>) -> HashSet<Int> ~ {
         };
         return cur;
     };
+    let skipped: HashSet<Int> = HashSet::new();
     changed = true;
     while changed ~ {
-        before = cur.size();
+        beforeCur = cur.size();
+        beforeSkip = skipped.size();
         next = clone(cur);
+        nextSkip = clone(skipped);
         for ti in 0..ctx.candidates.places.targets.size() {
             if ti < ctx.candidates.places.targets.size() {
                 entry = ctx.candidates.places.targets.entryRef(ti);
@@ -759,8 +1037,18 @@ fn closeLive(ctx: &RefContext, live: &HashSet<Int>) -> HashSet<Int> ~ {
             };
         };
         for row in &ctx.candidates.places.members {
-            if cur.contains(&row.owner) {
-                for p in &row.points { next.insert(p.root); };
+            if cur.contains(&row.owner) || skipped.contains(&row.owner) {
+                ownerIsMutHolder = localHoldsMutRef(penv, fnInfo, row.owner);
+                for p in &row.points {
+                    skipDeadParentView = !p.known && ownerIsMutHolder && !cur.contains(&p.root)
+                        && localHoldsMutRef(penv, fnInfo, p.root) && !localMustBeObservedAt(penv, fnInfo, b, p.root)
+                        && singleNonMutLeafCannotObserveView(penv, fnInfo, row.owner, p.root);
+                    if skipDeadParentView {
+                        nextSkip.insert(p.root);
+                    } else {
+                        next.insert(p.root);
+                    };
+                };
             };
         };
         for ci in 0..cur.size() {
@@ -769,14 +1057,28 @@ fn closeLive(ctx: &RefContext, live: &HashSet<Int>) -> HashSet<Int> ~ {
                 next.insert(top);
             };
         };
+        for si in 0..skipped.size() {
+            if si < skipped.size() {
+                top = resolveRef(&ctx.alias.borrows.places, *skipped.elementRef(si)).root;
+                if !next.contains(&top) {
+                    if localHoldsMutRef(penv, fnInfo, top) && !localMustBeObservedAt(penv, fnInfo, b, top) {
+                        nextSkip.insert(top);
+                    } else {
+                        next.insert(top);
+                    };
+                };
+            };
+        };
         cur = next;
-        changed = cur.size() != before;
+        skipped = nextSkip;
+        changed = cur.size() != beforeCur || skipped.size() != beforeSkip;
     };
     return cur;
 };
-fn observed(ctx: &RefContext, b: &BuildState, local: Int) -> Bool ~ {
+fn observed(penv: &ProgramEnv, ctx: &RefContext, fnInfo: &FnInfo, b: &BuildState, local: Int) -> Bool ~ {
     if !b.hasLive { return true; };
-    closed = closeLive(ctx, &b.live);
+    if localMustBeObservedAt(penv, fnInfo, b, local) { return true; };
+    closed = closeLive(penv, ctx, fnInfo, b, &b.live);
     return closed.contains(&local);
 };
 fn invariantFree(penv: &ProgramEnv, startTy: &List<Token>) -> Bool ~ {
@@ -2504,7 +2806,7 @@ fn isWholeObjectMutEscapeCall(
         };
         return true;
     };
-    if ctx.alias.holders.contains(&ownerLocal) && !observed(ctx, curState, ownerLocal) && ctx.candidates.ok {
+    if ctx.alias.holders.contains(&ownerLocal) && !observed(penv, ctx, caller, curState, ownerLocal) && ctx.candidates.ok {
         leaves = localReferenceLeaves(&penv.storage, &penv.table, caller, ownerLocal);
         if leaves.ok && size(&leaves.leaves) > 0 {
             allWhole = true;
@@ -2638,9 +2940,14 @@ fn requiring(penv: &ProgramEnv, ctx: &RefContext, fnInfo: &FnInfo, local: Int, b
             for pi in 0..size(tRef) {
                 if pi < size(tRef) {
                     cand = get(*tRef, pi);
-                    isDeadHolder = localMutNamed && !cand.known && ctx.alias.holders.contains(&cand.root)
+                    candMoved = size(&b.deferredInv.movedDrop) > 0 && defListHas(&b.deferredInv.movedDrop, cand.root);
+                    isDeadHolder = (!cand.known && ctx.alias.holders.contains(&cand.root)
+                        && (localMutNamed || localHoldsMutRef(penv, fnInfo, cand.root))
                         && !intListHas(&fnInfo.mutBorrowed, cand.root)
-                        && !observedIgnoringExtractedMutLeaf(ctx, fnInfo, &b, cand.root);
+                        && !b.live.contains(&cand.root)
+                        && !localMustBeObservedAt(penv, fnInfo, &b, cand.root)
+                        && !observedIgnoringExtractedMutLeaf(penv, ctx, fnInfo, &b, cand.root))
+                        || (candMoved && !b.live.contains(&cand.root));
                     if !isDeadHolder { owners.push(cand.root); };
                 };
             };
@@ -2653,7 +2960,8 @@ fn requiring(penv: &ProgramEnv, ctx: &RefContext, fnInfo: &FnInfo, local: Int, b
     allSeeds = clone(baseRoots);
     for row in &holderRows {
         skipDeadSingleOwnerHolder = false;
-        if !observed(ctx, &b, row.owner) {
+        rowMoved = size(&b.deferredInv.movedDrop) > 0 && defListHas(&b.deferredInv.movedDrop, row.owner);
+        if !observed(penv, ctx, fnInfo, &b, row.owner) {
             for br in &baseRoots {
                 brTyOpt = localTypeOf(fnInfo, br);
                 if brTyOpt is Option::Some {
@@ -2663,8 +2971,21 @@ fn requiring(penv: &ProgramEnv, ctx: &RefContext, fnInfo: &FnInfo, local: Int, b
                     };
                 };
             };
+            if !skipDeadSingleOwnerHolder && localHoldsMutRef(penv, fnInfo, row.owner) && !localMustBeObservedAt(penv, fnInfo, &b, row.owner) {
+                rLeaves = localReferenceLeaves(&penv.storage, &penv.table, fnInfo, row.owner);
+                if rLeaves.ok && size(&rLeaves.leaves) = 1 {
+                    rlf0 = &get(rLeaves.leaves, 0);
+                    if isMutRef(&(*rlf0).ty) {
+                        allUnknown = size(&row.points) > 0;
+                        for rp in &row.points { if rp.known { allUnknown = false; }; };
+                        if allUnknown { skipDeadSingleOwnerHolder = true; };
+                    };
+                };
+            };
         };
-        if !skipDeadSingleOwnerHolder { allSeeds.push(row.owner); };
+        if !skipDeadSingleOwnerHolder && (b.live.contains(&row.owner) || (!rowMoved && (!isTempLocal(fnInfo, row.owner) || localMustBeObservedAt(penv, fnInfo, &b, row.owner)))) {
+            allSeeds.push(row.owner);
+        };
     };
     let toInsert: List<Int> = [];
     for s in &allSeeds {
@@ -2676,9 +2997,10 @@ fn requiring(penv: &ProgramEnv, ctx: &RefContext, fnInfo: &FnInfo, local: Int, b
             for pi in 0..(*pSet).size() {
                 if pi < (*pSet).size() {
                     pl = *(*pSet).elementRef(pi);
+                    plMoved = size(&b.deferredInv.movedDrop) > 0 && defListHas(&b.deferredInv.movedDrop, pl);
                     skipDeadExtractedParent = sMutNamed && ctx.alias.holders.contains(&pl)
-                        && !observedIgnoringExtractedMutLeaf(ctx, fnInfo, &b, pl);
-                    if !skipDeadExtractedParent {
+                        && !observedIgnoringExtractedMutLeaf(penv, ctx, fnInfo, &b, pl);
+                    if !skipDeadExtractedParent && (b.live.contains(&pl) || (!plMoved && (localMustBeObservedAt(penv, fnInfo, &b, pl) || (!isTempLocal(fnInfo, pl) && !localHoldsMutRef(penv, fnInfo, pl))))) {
                         toInsert.push(pl);
                     };
                 };

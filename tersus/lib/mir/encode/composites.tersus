@@ -37,7 +37,10 @@ import mir::analysis::types {
     baseNameOf,
     boxContent,
     listElement,
-    listHasString
+    listHasString,
+    scalarType,
+    typeKey,
+    unref
 };
 import mir::encode::calls { assumeTypeIntAndFieldBounds, indexInstances };
 import mir::encode::checks { localTypeOf };
@@ -83,6 +86,7 @@ import mir::encode::variants {
 import mir::encode::wire {
     BuildState,
     CtorFieldId,
+    DeferredInvState,
     EncStep,
     ProofRule,
     StepsResult,
@@ -93,6 +97,9 @@ import mir::encode::wire {
     assumeStep,
     checkStep,
     cloneBuildState,
+    defListAdd,
+    defListHas,
+    defListRemove,
     encStep,
     fieldSymbol,
     freshLocal,
@@ -763,7 +770,7 @@ fn typeSteps(
     acc: TypedSteps
 ) -> TypedSteps ~ {
     if !acc.ok { return acc; };
-    if localIsOpaque(fnInfo, local) {
+    if localIsOpaque(fnInfo, local) || defListHas(&acc.state.deferredInv.locals, local) {
         ltO = localTypeOf(fnInfo, local);
         if ltO is Option::Some {
             tyO = (ltO as Option::Some).value;
@@ -776,6 +783,68 @@ fn typeSteps(
     if lt is Option::None { return TypedSteps { ok: false, extra: acc.extra, steps: acc.steps, state: acc.state }; };
     ltTy = (lt as Option::Some).value;
     return typeFacts(penv, fnInfo, local, &ltTy, acc);
+};
+
+fn checkStructInvariantForDecl(
+    penv: &ProgramEnv,
+    inst: &String,
+    clauses: &List<Int>,
+    decl: &TypeDeclInfo,
+    local: Int,
+    acc: TypedSteps
+) -> TypedSteps ~ {
+    if !acc.ok || size(clauses) = 0 { return acc; };
+    if !decl.isStruct { return TypedSteps { ok: false, extra: acc.extra, steps: acc.steps, state: acc.state }; };
+    proj = StructProjAcc { steps: acc.steps, env: [], fieldIds: [], state: acc.state };
+    for f in &decl.structFields {
+        proj = projectStructField(local, &f.name, proj);
+    };
+    startLen = size(&proj.steps);
+    rs = contractSteps(penv, false, clauses, RuleState { ok: true, extra: acc.extra, steps: proj.steps, state: proj.state, env: invariantSplitEnv(penv, proj.env), nextLocal: 0 });
+    ctxText = "invariant of ".concatString(inst);
+    tagged = tagStepsContext(rs.state.keepNotes, rs.steps, startLen, &ctxText);
+    return TypedSteps { ok: rs.ok, extra: rs.extra, steps: tagged, state: rs.state };
+};
+
+fn checkStructInvariantSteps(
+    penv: &ProgramEnv,
+    fnInfo: &FnInfo,
+    local: Int,
+    acc: TypedSteps
+) -> TypedSteps ~ {
+    if !acc.ok { return acc; };
+    lt = localTypeOf(fnInfo, local);
+    if lt is Option::None { return TypedSteps { ok: false, extra: acc.extra, steps: acc.steps, state: acc.state }; };
+    ltVal = (lt as Option::Some).value;
+    inner = unref(&ltVal);
+    if !wordIs(&inner, 0, "named") { return acc; };
+    base = textAt(&inner, 1);
+    inst = instanceNameAt(&inner, 0);
+    clauses = lookupInvariantClauses(penv, &inst, &base);
+    if size(&clauses) = 0 { return acc; };
+    di1 = penv.table.decls.lookupIndex(&inst);
+    if di1 >= 0 {
+        return checkStructInvariantForDecl(penv, &inst, &clauses, penv.table.decls.valueRefAt(di1), local, acc);
+    };
+    di2 = penv.table.decls.lookupIndex(&base);
+    if di2 >= 0 {
+        return checkStructInvariantForDecl(penv, &inst, &clauses, penv.table.decls.valueRefAt(di2), local, acc);
+    };
+    return TypedSteps { ok: false, extra: acc.extra, steps: acc.steps, state: acc.state };
+};
+
+fn propagateDeferredInvRef(state: BuildState, dest: Int, src: &ValueRef) -> BuildState ~ {
+    if size(&state.deferredInv.locals) = 0 { return state; };
+    isDef = false;
+    if (*src) is ValueRef::Local {
+        isDef = defListHas(&state.deferredInv.locals, ((*src) as ValueRef::Local).local);
+    };
+    if isDef {
+        d1 = defListAdd(&mut state.deferredInv.locals, dest);
+    } else if !defListHas(&state.deferredInv.owners, dest) {
+        d2 = defListRemove(&mut state.deferredInv.locals, dest);
+    };
+    return state;
 };
 
 // Composite and sequence statements
@@ -1241,8 +1310,9 @@ fn encodeCompositeAssignment(
         };
         src = operandAt(row, 3, end, acc.state);
         if !src.ok { return CompositeStmtResult { handled: true, ok: false, extra: acc.extra, steps: acc.steps, state: src.state }; };
+        stProp = propagateDeferredInvRef(src.state, dest, &src.refVal);
         acc.steps.push(assignStep(dest, src.refVal)); p4t14 = mem::replace(&mut acc.steps, []); steps = p4t14;
-        return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: src.state });
+        return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: stProp });
     };
     if wordIs(row, 2, "packclosure") {
         if size(row) != 8 || !wordIs(row, 3, "move") || !wordIs(row, 5, "const") || !wordIs(row, 6, "fn") || !quotedAt(row, 7) {
@@ -1309,11 +1379,12 @@ fn encodeCompositeAssignment(
         vname = textAt(row, opEnd);
         src = operandAt(row, 3, opEnd, acc.state);
         if !src.ok { return CompositeStmtResult { handled: true, ok: false, extra: acc.extra, steps: acc.steps, state: src.state }; };
+        stAv = propagateDeferredInvRef(src.state, dest, &src.refVal);
         acc.steps.push(assignStep(dest, src.refVal)); p4t18 = mem::replace(&mut acc.steps, []); steps = p4t18;
         if !hasDoubleColon(&vname) {
-            return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: src.state });
+            return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: stAv });
         };
-        req = variantRequirement(&vname, localRef(dest), src.state);
+        req = variantRequirement(&vname, localRef(dest), stAv);
         reqStep = maybeWithNote(req.state.keepNotes, "value is ".concatString(&vname), req.value);
         steps.push(reqStep);
         return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: req.state });

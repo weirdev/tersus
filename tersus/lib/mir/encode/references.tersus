@@ -4,6 +4,8 @@ import std::set::set { HashSet };
 
 import data::ast::ast { AstNode };
 import data::codec::codec { Token };
+import data::defs::defs { DefEntry, defIsGhost };
+import data::meta::meta { FnKind, LocalKind };
 import data::validator::validator {
     ExecutionStep,
     ValidatorBuiltin,
@@ -23,6 +25,7 @@ import mir::analysis::fninfo {
     fnTableIndex
 };
 import mir::analysis::rows {
+    ParsedCall,
     RefStepVal,
     operandLocalAt,
     operandLocalTok,
@@ -59,8 +62,15 @@ import mir::encode::analysis {
     writeReach,
     writeTarget
 };
+import mir::encode::candidates { candidateBounded };
 import mir::encode::checks { localTypeOf };
-import mir::encode::composites { TypedSteps, typeFacts, typeSteps, validOperand };
+import mir::encode::composites {
+    TypedSteps,
+    checkStructInvariantSteps,
+    typeFacts,
+    typeSteps,
+    validOperand
+};
 import mir::encode::contracts { appendSteps, applyEntryContractDefs };
 import mir::encode::refstate {
     TypedPlaceResult,
@@ -68,6 +78,7 @@ import mir::encode::refstate {
     badTypedPlace,
     badTypedSteps,
     checkedWhenStale,
+    closeLive,
     completeTargets,
     describedHolders,
     emptyTokens,
@@ -75,19 +86,28 @@ import mir::encode::refstate {
     invariantFree,
     isSafeInvMutWriteTo,
     isWholeObjectMutEscapeCall,
+    localHoldsMutRef,
+    localMustBeObserved,
+    localMustBeObservedAt,
     observed,
+    paramHoldsMutRef,
     placeRefOf,
     rebindThrough,
     requiring,
     sliceRefSteps,
+    stepChildType,
+    typeContainsCellOrPerm,
+    typeDefinitelyHasDrop,
     updateRefOf,
+    updateRefOfWithInv,
     viewsThrough
 };
 pub import mir::encode::refstate { RefContext, TypedStepsAcc, bindView, replacePlace };
 import mir::encode::sequence { applyStep, setSteps };
-import mir::encode::types { ProgramEnv };
+import mir::encode::types { ProgramEnv, lookupInvariantClauses };
 import mir::encode::wire {
     BuildState,
+    DeferredInvState,
     EncStep,
     StepsResult,
     ValidatorSymbol,
@@ -95,6 +115,9 @@ import mir::encode::wire {
     assignStep,
     assumeStep,
     copyProofValueMeta,
+    defListAdd,
+    defListHas,
+    defListRemove,
     freshLocal,
     havocStep,
     internSymbol,
@@ -102,6 +125,7 @@ import mir::encode::wire {
     operandAt,
     termRef
 };
+import mir::full::full { FullBlock };
 import mir::full::records { EnvEntry };
 import mir::full::tokens {
     integerAt,
@@ -334,15 +358,17 @@ fn maybeObsTypeSteps(
     return TypedStepsAcc { ok: tf.ok, extra: tf.extra, steps: tf.steps, state: tf.state };
 };
 fn observedIgnoringExtractedMutLeaf(
+    penv: &ProgramEnv,
     ctx: &RefContext,
     fnInfo: &FnInfo,
     b: &BuildState,
     local: Int
 ) -> Bool ~ {
     if !b.hasLive { return true; };
+    if localMustBeObservedAt(penv, fnInfo, b, local) { return true; };
     if b.live.contains(&local) { return true; };
     locTyOpt = localTypeOf(fnInfo, local);
-    if locTyOpt is Option::None { return observed(ctx, b, local); };
+    if locTyOpt is Option::None { return observed(penv, ctx, fnInfo, b, local); };
     locTy = (locTyOpt as Option::Some).value;
     locKey = typeKey(unref(&locTy));
     cur = clone(b.live);
@@ -415,7 +441,7 @@ fn havocOneWithSkip(
     accExtra = acc.extra;
     accSteps = acc.steps;
     accState = acc.state;
-    obs = if skipObs { false } else { observed(ctx, &accState, local) };
+    obs = if skipObs { false } else { observed(penv, ctx, fnInfo, &accState, local) };
     alloc = freshLocal(accState);
     oldLocal = alloc.id;
     save = assignStep(oldLocal, localRef(local));
@@ -573,7 +599,7 @@ fn holderUpdates(
     entries = [];
     for row in &rawEntries {
         h = row.owner;
-        if !intListHas(checked, h) && !intListHas(seen, h) && observed(ctx, &b0, h) {
+        if !intListHas(checked, h) && !intListHas(seen, h) && observed(penv, ctx, fnInfo, &b0, h) {
             entries.push(clone(row));
         };
     };
@@ -783,7 +809,7 @@ fn isCellInnerMutRef(penv: &ProgramEnv, fnInfo: &FnInfo, root: Int) -> Bool ~ {
     rty = (lt as Option::Some).value;
     if !wordIs(&rty, 0, "mutref") || size(&rty) < 2 { return false; };
     inner = sliceTokens(&rty, 1, size(&rty));
-    return !isCellOrPermStorageTy(penv, &inner);
+    return !typeContainsCellOrPerm(penv, &inner);
 };
 fn isRawCellOrPermTy(penv: &ProgramEnv, ty: &List<Token>) -> Bool ~ {
     if isRefAt(ty, 0) {
@@ -930,10 +956,12 @@ fn afterChangeChecked(
         };
     };
     deadHolders = [];
+    hasClosedNoRoot = false;
+    let closedNoRoot: HashSet<Int> = HashSet::new();
     for l in &stale {
         deadExtractedHolder = false;
         if ctx.alias.holders.contains(&l) && !intListHas(&fnInfo.mutBorrowed, l) && b0.hasLive
-            && !observedIgnoringExtractedMutLeaf(ctx, fnInfo, &b0, l) {
+            && !observedIgnoringExtractedMutLeaf(penv, ctx, fnInfo, &b0, l) {
             if intListHas(&fnInfo.params, l) {
                 deadExtractedHolder = true;
             } else if rootIsCheckedMutLeaf {
@@ -947,8 +975,18 @@ fn afterChangeChecked(
                 };
             };
         };
+        if !deadExtractedHolder && ctx.alias.holders.contains(&l) && !intListHas(&fnInfo.mutBorrowed, l) && b0.hasLive
+            && localHoldsMutRef(penv, fnInfo, l) && !b0.live.contains(&l) && !localMustBeObservedAt(penv, fnInfo, &b0, l) {
+            if !hasClosedNoRoot {
+                liveNoRoot = clone(b0.live);
+                liveNoRoot.remove(&root);
+                closedNoRoot = closeLive(penv, ctx, fnInfo, &b0, &liveNoRoot);
+                hasClosedNoRoot = true;
+            };
+            if !closedNoRoot.contains(&l) { deadExtractedHolder = true; };
+        };
         if deadExtractedHolder { deadHolders = pushUniqueInt(deadHolders, l); };
-        ok = intListHas(checked, l) || intListHas(&rebuilt, l) || !observed(ctx, &b0, l)
+        ok = intListHas(checked, l) || intListHas(&rebuilt, l) || !observed(penv, ctx, fnInfo, &b0, l)
             || deadExtractedHolder
             || checkedWhenStale(penv, ctx, fnInfo, hasDefined, defined, &affected, l)
             || isSafeInvMutWriteTo(penv, ctx, fnInfo, &rootWriteList, l);
@@ -1050,8 +1088,67 @@ fn forgetElements(
     };
     return TypedStepsAcc { ok: true, extra: extra, steps: [], state: b0 };
 };
+fn pathHasMutRefField(penv: &ProgramEnv, rootTy: &List<Token>, steps: &List<RefStepVal>) -> Bool ~ {
+    curTy = clone(rootTy);
+    for st in steps {
+        child = stepChildType(penv, &curTy, st);
+        if isMutRef(&child) { return true; };
+        curTy = child;
+    };
+    return false;
+};
+
+fn structLocalHasInvariant(penv: &ProgramEnv, fnInfo: &FnInfo, local: Int) -> Bool ~ {
+    lt = localTypeOf(fnInfo, local);
+    if lt is Option::None { return false; };
+    ltVal = (lt as Option::Some).value;
+    inner = unref(&ltVal);
+    if !wordIs(&inner, 0, "named") { return false; };
+    inst = instanceNameAt(&inner, 0);
+    base = textAt(&inner, 1);
+    clauses = lookupInvariantClauses(penv, &inst, &base);
+    return size(&clauses) > 0;
+};
+
+fn deferOwnerAndAliases(
+    penv: &ProgramEnv,
+    ctx: &RefContext,
+    fnInfo: &FnInfo,
+    owner: Int,
+    defState: &mut DeferredInvState
+) -> Int writes(defState) ~ {
+    dO = defListAdd(&mut (*defState).owners, owner);
+    dL = defListAdd(&mut (*defState).locals, owner);
+    for l in &fnInfo.localIds {
+        if l != owner && !defListHas(&(*defState).locals, l) {
+            lt = localTypeOf(fnInfo, l);
+            if lt is Option::Some {
+                ltVal = (lt as Option::Some).value;
+                if !invariantFree(penv, &ltVal) {
+                    aliasesOwner = resolveRef(&ctx.alias.borrows.places, l).root = owner;
+                    if !aliasesOwner && ctx.candidates.ok {
+                        for cr in candidateBounded(fnInfo, &ctx.candidates.places, l) {
+                            if cr.root = owner { aliasesOwner = true; };
+                        };
+                    };
+                    if !aliasesOwner {
+                        pIdx = ctx.parentsOfLocals.lookupIndex(&l);
+                        if pIdx >= 0 && (*ctx.parentsOfLocals.valueRefAt(pIdx)).contains(&owner) {
+                            aliasesOwner = true;
+                        };
+                    };
+                    if aliasesOwner {
+                        dA = defListAdd(&mut (*defState).locals, l);
+                    };
+                };
+            };
+        };
+    };
+    return 0;
+};
+
 // Matches SelfHostedMir.writeVia.
-fn writeVia(
+fn writeViaWithDefer(
     penv: &ProgramEnv,
     ctx: &RefContext,
     fnInfo: &FnInfo,
@@ -1060,6 +1157,7 @@ fn writeVia(
     root: Int,
     place: &List<RefStepVal>,
     valueRef: ValueRef,
+    allowDeferInv: Bool,
     extra: List<AstNode>,
     b0: BuildState
 ) -> TypedStepsAcc ~ {
@@ -1078,9 +1176,16 @@ fn writeVia(
         if !(hasIndexStep(&fullPath) && !ctx.alias.borrows.places.contains(&root)) {
             owner = p0.root;
             ownerTy = localTypeOf(fnInfo, owner).unwrapOr(emptyTokens());
-            upd = updateRefOf(penv, &ownerTy, localRef(owner), &fullPath, valueRef, extra, b0);
+            deferTopInv = size(&fullPath) > 0
+                && structLocalHasInvariant(penv, fnInfo, owner)
+                && ((allowDeferInv && pathHasMutRefField(penv, &ownerTy, &fullPath)) || defListHas(&b0.deferredInv.owners, owner));
+            upd = updateRefOfWithInv(penv, &ownerTy, localRef(owner), &fullPath, valueRef, deferTopInv, extra, b0);
             if !upd.ok { return badTypedSteps(upd.extra, upd.state); };
-            tf = typeSteps(penv, fnInfo, owner, TypedSteps { ok: true, extra: upd.extra, steps: [], state: upd.state });
+            updState = upd.state;
+            if deferTopInv {
+                dDef1 = deferOwnerAndAliases(penv, ctx, fnInfo, owner, &mut updState.deferredInv);
+            };
+            tf = typeSteps(penv, fnInfo, owner, TypedSteps { ok: true, extra: upd.extra, steps: [], state: updState });
             if !tf.ok { return badTypedSteps(tf.extra, tf.state); };
             checkedOwner = [owner];
             after = afterChangeChecked(penv, ctx, fnInfo, &checkedOwner, hasDefined, defined, true, owner, tf.extra, tf.state);
@@ -1132,9 +1237,16 @@ fn writeVia(
     };
     fullPath = concatRefPaths(&above, place);
     topTy = localTypeOf(fnInfo, top).unwrapOr(emptyTokens());
-    upd = updateRefOf(penv, &topTy, localRef(top), &fullPath, valueRef, ex3, b3);
+    deferTop2 = size(&fullPath) > 0
+        && structLocalHasInvariant(penv, fnInfo, top)
+        && ((allowDeferInv && pathHasMutRefField(penv, &topTy, &fullPath)) || defListHas(&b3.deferredInv.owners, top));
+    upd = updateRefOfWithInv(penv, &topTy, localRef(top), &fullPath, valueRef, deferTop2, ex3, b3);
     if !upd.ok { return badTypedSteps(upd.extra, upd.state); };
-    tf = typeSteps(penv, fnInfo, top, TypedSteps { ok: true, extra: upd.extra, steps: [], state: upd.state });
+    updState2 = upd.state;
+    if deferTop2 {
+        dDef2 = deferOwnerAndAliases(penv, ctx, fnInfo, top, &mut updState2.deferredInv);
+    };
+    tf = typeSteps(penv, fnInfo, top, TypedSteps { ok: true, extra: upd.extra, steps: [], state: updState2 });
     if !tf.ok { return badTypedSteps(tf.extra, tf.state); };
     if size(&fullPath) = 0 { checkedLocals = pushUniqueInt(checkedLocals, top); };
     after = afterChangeChecked(penv, ctx, fnInfo, &checkedLocals, hasDefined, defined, placed, top, tf.extra, tf.state);
@@ -1147,6 +1259,20 @@ fn writeVia(
     steps = appendSteps(steps, &after.steps);
     steps = appendSteps(steps, &rf.steps);
     return TypedStepsAcc { ok: true, extra: rf.extra, steps: steps, state: rf.state };
+};
+fn writeVia(
+    penv: &ProgramEnv,
+    ctx: &RefContext,
+    fnInfo: &FnInfo,
+    hasDefined: Bool,
+    defined: &HashSet<Int>,
+    root: Int,
+    place: &List<RefStepVal>,
+    valueRef: ValueRef,
+    extra: List<AstNode>,
+    b0: BuildState
+) -> TypedStepsAcc ~ {
+    return writeViaWithDefer(penv, ctx, fnInfo, hasDefined, defined, root, place, valueRef, false, extra, b0);
 };
 // Matches SelfHostedMir.resultPlace.
 fn resultPlace(ctx: &RefContext, hasDefined: Bool, defined: &HashSet<Int>, dest: Int, b0: BuildState) -> StepsResult ~ {
@@ -1307,11 +1433,20 @@ fn encodeBorrowStatement(
 ) -> TypedStepsAcc ~ {
     root = integerAt(row, 3);
     if root is Option::None { return badTypedSteps(extra, b0); };
+    rootId = (root as Option::Some).value;
     parsed = parseRefSteps(row, 4);
     if !parsed.ok || parsed.next != size(row) { return badTypedSteps(extra, b0); };
-    pr = placeRefOf(true, localRef((root as Option::Some).value), &parsed.steps, b0);
+    pr = placeRefOf(true, localRef(rootId), &parsed.steps, b0);
     if !pr.ok { return badTypedSteps(extra, pr.state); };
-    tf = typeSteps(penv, fnInfo, dest, TypedSteps { ok: true, extra: extra, steps: [], state: pr.state });
+    stBr = pr.state;
+    if size(&stBr.deferredInv.locals) > 0 {
+        if size(&parsed.steps) = 0 && defListHas(&stBr.deferredInv.locals, rootId) {
+            dB1 = defListAdd(&mut stBr.deferredInv.locals, dest);
+        } else if !defListHas(&stBr.deferredInv.owners, dest) {
+            dB2 = defListRemove(&mut stBr.deferredInv.locals, dest);
+        };
+    };
+    tf = typeSteps(penv, fnInfo, dest, TypedSteps { ok: true, extra: extra, steps: [], state: stBr });
     if !tf.ok { return badTypedSteps(tf.extra, tf.state); };
     pr.steps.push(assignStep(dest, pr.value)); p4t9 = mem::replace(&mut pr.steps, []); steps = p4t9;
     steps = appendSteps(steps, &tf.steps);
@@ -1432,7 +1567,7 @@ fn encodeSwapRefStatement(
     hasDef = chk.state.hasDefined;
     defSet = clone(chk.state.defined);
     reqState = requiring(penv, ctx, fnInfo, rootId, chk.state);
-    wr = writeVia(penv, ctx, fnInfo, hasDef, &defSet, rootId, [], localRef(tempVal), extra, reqState);
+    wr = writeViaWithDefer(penv, ctx, fnInfo, hasDef, &defSet, rootId, [], localRef(tempVal), true, extra, reqState);
     if !wr.ok { return wr; };
     setDest = assignStep(dest, localRef(tempOld));
     steps = appendSteps([saveVal, saveOld], &chk.steps);
@@ -1653,6 +1788,8 @@ fn finishCallEffects(
     if !callOk || !ctx.modelled { return badTypedSteps(callExtra, callState); };
     curExtra = callExtra;
     curState = callState;
+    origHasLive = curState.hasLive;
+    origLive = clone(curState.live);
     postSteps = [];
     heldSteps = [];
     checked = [];
@@ -1689,6 +1826,8 @@ fn finishCallEffects(
             curState = wrD.state;
         };
     };
+    curState.hasLive = origHasLive;
+    curState.live = origLive;
     if ctx.alias.holders.size() = 0 && ctx.alias.escaped.size() = 0 && ctx.alias.mutEscaped.size() = 0 && ctx.alias.unplaced.size() = 0
         && size(&ctx.alias.borrows.keys) = 0 && size(&ctx.candidates.places.members) = 0 && ctx.candidates.places.targets.size() = 0 {
         tf = typeSteps(penv, caller, callDest, TypedSteps { ok: true, extra: curExtra, steps: [], state: curState });
@@ -1709,12 +1848,30 @@ fn finishCallEffects(
         };
     };
     hasCellInnerMutArg = false;
+    hasCellStorageArg = false;
     for aTok in &parsedCall.args {
         if size(aTok) = 2 && (wordIs(aTok, 0, "copy") || wordIs(aTok, 0, "move")) {
             al = integerAt(aTok, 1).unwrapOr(0 - 1);
-            if al >= 0 && isCellInnerMutRef(penv, caller, al) { hasCellInnerMutArg = true; };
+            if al < 0 {
+                hasCellStorageArg = true;
+            } else {
+                altC = localTypeOf(caller, al);
+                if altC is Option::None {
+                    hasCellStorageArg = true;
+                } else {
+                    altVal = (altC as Option::Some).value;
+                    if typeContainsCellOrPerm(penv, &altVal) {
+                        hasCellStorageArg = true;
+                    } else if isCellInnerMutRef(penv, caller, al) {
+                        hasCellInnerMutArg = true;
+                    };
+                };
+            };
+        } else if !wordIs(aTok, 0, "const") || !(wordIs(aTok, 1, "int") || wordIs(aTok, 1, "bool") || wordIs(aTok, 1, "byte") || wordIs(aTok, 1, "word") || wordIs(aTok, 1, "float") || wordIs(aTok, 1, "unit")) {
+            hasCellStorageArg = true;
         };
     };
+    if hasCellStorageArg { hasCellInnerMutArg = false; };
     versionedOwners = dynMutVersioned;
     callMutOwners = [];
     callMutAllKnown = false;
@@ -1842,7 +1999,7 @@ fn finishCallEffects(
     staleRoots = if callMutAllKnown && !callHasInteriorMutArg { callMutOwners } else { sortedIntSet(&ctx.alias.mutEscaped) };
     for w in &checked { staleRoots.push(w); };
     for l in &stale {
-        if !intListHas(&checked, l) && observed(ctx, &curState, l) && !checkedWhenStale(penv, ctx, caller, hasDefined, defined, &staleRoots, l) {
+        if !intListHas(&checked, l) && observed(penv, ctx, caller, &curState, l) && !checkedWhenStale(penv, ctx, caller, hasDefined, defined, &staleRoots, l) {
             ownerMutArgs = [];
             for ma in &mutCallArgs {
                 if !ctx.alias.borrows.places.contains(&ma) {
@@ -1912,4 +2069,458 @@ fn loopReboundViews(alias: &AliasEffects, loopDefined: &HashSet<Int>, assigned: 
         else { out.push(ViewBinding { refLocal: 0, top: 0, steps: [] }); };
     };
     return out;
+};
+
+struct DeferredInvMap {
+    pub hasAny: Bool,
+    pub blockIds: List<Int>,
+    pub ownerLists: List<List<Int>>,
+    pub localLists: List<List<Int>>,
+    pub movedLists: List<List<Int>>,
+    pub callMovedLists: List<List<Int>>
+};
+
+fn deferredInvBlockIndex(m: &DeferredInvMap, blockId: Int) -> Int ~ {
+    for i in 0..size(&m.blockIds) {
+        if get(&m.blockIds, i) = blockId { return i; };
+    };
+    return 0 - 1;
+};
+
+fn sortedUniqueIntList(xs: &List<Int>) -> List<Int> ~ {
+    out = [];
+    for x in xs {
+        if !defListHas(&out, x) { out.push(x); };
+    };
+    d = sortIntsInPlace(&mut out);
+    return out;
+};
+
+fn deferredInvTouchedByCall(
+    ctx: &RefContext,
+    fnInfo: &FnInfo,
+    deferredOwners: &List<Int>,
+    deferredLocals: &List<Int>,
+    row: &List<Token>
+) -> List<Int> ~ {
+    if size(deferredOwners) = 0 { return []; };
+    pc = parseCallTerm(row);
+    if !pc.isCall { return []; };
+    if !pc.isDirectFn { return sortedUniqueIntList(deferredOwners); };
+    let touched: List<Int> = [];
+    for aTok in &pc.args {
+        alOpt = operandLocalTok(aTok);
+        if alOpt is Option::Some {
+            al = (alOpt as Option::Some).value;
+            if defListHas(deferredOwners, al) { d0 = defListAdd(&mut touched, al); };
+            if defListHas(deferredLocals, al) {
+                for oi in 0..size(deferredOwners) {
+                    d1 = defListAdd(&mut touched, get(deferredOwners, oi));
+                };
+            };
+            top = resolveRef(&ctx.alias.borrows.places, al).root;
+            if defListHas(deferredOwners, top) { d2 = defListAdd(&mut touched, top); };
+            if ctx.candidates.ok {
+                for cr in candidateBounded(fnInfo, &ctx.candidates.places, al) {
+                    if defListHas(deferredOwners, cr.root) { d3 = defListAdd(&mut touched, cr.root); };
+                };
+            };
+            pIdx = ctx.parentsOfLocals.lookupIndex(&al);
+            if pIdx >= 0 {
+                pSet = ctx.parentsOfLocals.valueRefAt(pIdx);
+                for pi in 0..(*pSet).size() {
+                    if pi < (*pSet).size() {
+                        pv = *(*pSet).elementRef(pi);
+                        if defListHas(deferredOwners, pv) { d4 = defListAdd(&mut touched, pv); };
+                    };
+                };
+            };
+        };
+    };
+    return sortedUniqueIntList(&touched);
+};
+
+fn checkDeferredInvariants(
+    penv: &ProgramEnv,
+    fnInfo: &FnInfo,
+    owners: &List<Int>,
+    extra: List<AstNode>,
+    steps: List<EncStep>,
+    state: BuildState
+) -> TypedSteps ~ {
+    acc = TypedSteps { ok: true, extra: extra, steps: steps, state: state };
+    for owner in owners {
+        acc = checkStructInvariantSteps(penv, fnInfo, owner, acc);
+        if !acc.ok { return acc; };
+        d1 = defListRemove(&mut acc.state.deferredInv.owners, owner);
+        d2 = defListRemove(&mut acc.state.deferredInv.locals, owner);
+    };
+    if size(&acc.state.deferredInv.owners) = 0 {
+        acc.state.deferredInv.locals = [];
+    };
+    return acc;
+};
+
+fn blockSuccIds(term: &List<Token>) -> List<Int> ~ {
+    if wordIs(term, 0, "goto") && size(term) >= 2 {
+        t = integerAt(term, 1);
+        if t is Option::Some { return [(t as Option::Some).value]; };
+        return [];
+    };
+    if wordIs(term, 0, "switch") {
+        end = operandEnd(term, 1);
+        if end >= 0 && size(term) >= 2 && end = size(term) - 2 {
+            y = integerAt(term, end);
+            n = integerAt(term, end + 1);
+            out = [];
+            if y is Option::Some { out.push((y as Option::Some).value); };
+            if n is Option::Some { out.push((n as Option::Some).value); };
+            return out;
+        };
+        return [];
+    };
+    if wordIs(term, 0, "call") {
+        pc = parseCallTerm(term);
+        if pc.isCall { return [pc.nextBlock]; };
+        return [];
+    };
+    return [];
+};
+
+fn unionIntoIntList(dst: &mut List<Int>, src: &List<Int>) -> Bool writes(dst) ~ {
+    grew = false;
+    for i in 0..size(src) {
+        v = get(src, i);
+        if !defListHas(dst, v) {
+            (*dst).push(v);
+            grew = true;
+        };
+    };
+    return grew;
+};
+
+fn deferredInvTransferStmt(
+    penv: &ProgramEnv,
+    ctx: &RefContext,
+    fnInfo: &FnInfo,
+    row: &List<Token>,
+    st: &mut DeferredInvState
+) -> Bool ~ {
+    if !wordIs(row, 0, "assign") { return false; };
+    dOpt = integerAt(row, 1);
+    if dOpt is Option::None { return false; };
+    d = (dOpt as Option::Some).value;
+    found = false;
+    if wordIs(row, 2, "listop") && wordIs(row, 3, "swapRef") {
+        sr = swapRefRootTok(row);
+        if sr is Option::Some {
+            srId = (sr as Option::Some).value;
+            cellInnerRoot = isCellInnerMutRef(penv, fnInfo, srId);
+            ct = completeTargets(ctx, srId);
+            ctSkipCell = false;
+            if ct.ok && size(&ct.points) = 1 && cellInnerRoot {
+                ctP0 = get(&ct.points, 0);
+                if isRawCellOrPermLocal(penv, fnInfo, ctP0.root) || (size(&ctP0.steps) = 0 && isCellOrPermLocal(penv, fnInfo, ctP0.root)) {
+                    ctSkipCell = true;
+                };
+            };
+            handledCt = false;
+            if ct.ok && size(&ct.points) = 1 && !ctSkipCell {
+                p0 = get(&ct.points, 0);
+                if !(hasIndexStep(&p0.steps) && !ctx.alias.borrows.places.contains(&srId)) {
+                    handledCt = true;
+                    p0Ty = localTypeOf(fnInfo, p0.root).unwrapOr(emptyTokens());
+                    if size(&p0.steps) > 0 && structLocalHasInvariant(penv, fnInfo, p0.root) && pathHasMutRefField(penv, &p0Ty, &p0.steps) {
+                        dDef = deferOwnerAndAliases(penv, ctx, fnInfo, p0.root, st);
+                        found = true;
+                    };
+                };
+            };
+            if !handledCt {
+                wt = writeTarget(&ctx.alias, srId);
+                wtPlace = wt.place;
+                top = wtPlace.root;
+                above = wtPlace.steps;
+                if cellInnerRoot && isCellOrPermLocal(penv, fnInfo, top) {
+                    top = srId;
+                    above = [];
+                };
+                wtTy = localTypeOf(fnInfo, top).unwrapOr(emptyTokens());
+                if size(&above) > 0 && structLocalHasInvariant(penv, fnInfo, top) && pathHasMutRefField(penv, &wtTy, &above) {
+                    dDef = deferOwnerAndAliases(penv, ctx, fnInfo, top, st);
+                    found = true;
+                };
+            };
+        };
+        if !defListHas(&(*st).owners, d) { d3 = defListRemove(&mut (*st).locals, d); };
+        return found;
+    };
+    if wordIs(row, 2, "borrow") || wordIs(row, 2, "borrowmut") {
+        rOpt = integerAt(row, 3);
+        pr = parseRefSteps(row, 4);
+        rDef = size(&pr.steps) = 0 && rOpt is Option::Some && defListHas(&(*st).locals, (rOpt as Option::Some).value);
+        if rDef {
+            d1 = defListAdd(&mut (*st).locals, d);
+        } else if !defListHas(&(*st).owners, d) {
+            d2 = defListRemove(&mut (*st).locals, d);
+        };
+        return false;
+    };
+    if wordIs(row, 2, "deref") || wordIs(row, 2, "use") || wordIs(row, 2, "clone") || wordIs(row, 2, "asvariant") {
+        sOpt = operandLocalAt(row, 3);
+        sDef = sOpt is Option::Some && defListHas(&(*st).locals, (sOpt as Option::Some).value);
+        if sDef {
+            d1 = defListAdd(&mut (*st).locals, d);
+        } else if !defListHas(&(*st).owners, d) {
+            d2 = defListRemove(&mut (*st).locals, d);
+        };
+        return false;
+    };
+    if !defListHas(&(*st).owners, d) { d3 = defListRemove(&mut (*st).locals, d); };
+    return false;
+};
+
+fn deferredInvTransferBlock(
+    penv: &ProgramEnv,
+    ctx: &RefContext,
+    fnInfo: &FnInfo,
+    blk: &FullBlock,
+    st: &mut DeferredInvState
+) -> Bool ~ {
+    found = false;
+    n = size(&blk.lines);
+    if n > 1 {
+        for si in 0..n - 1 {
+            if si < size(&blk.lines) {
+                if deferredInvTransferStmt(penv, ctx, fnInfo, &get(blk.lines, si), st) { found = true; };
+            };
+        };
+    };
+    if n > 0 {
+        term = &get(blk.lines, n - 1);
+        if wordIs(term, 0, "call") {
+            if size(&(*st).owners) > 0 {
+                touched = deferredInvTouchedByCall(ctx, fnInfo, &(*st).owners, &(*st).locals, term);
+                for o in &touched {
+                    d1 = defListRemove(&mut (*st).owners, o);
+                    d2 = defListRemove(&mut (*st).locals, o);
+                };
+                if size(&(*st).owners) = 0 { (*st).locals = []; };
+            };
+            pc = parseCallTerm(term);
+            if pc.isCall && !defListHas(&(*st).owners, pc.dest) {
+                d3 = defListRemove(&mut (*st).locals, pc.dest);
+            };
+        };
+    };
+    return found;
+};
+
+fn fnHasSwapRef(fnInfo: &FnInfo) -> Bool ~ {
+    for blk in &fnInfo.blocks {
+        for row in &blk.lines {
+            if wordIs(row, 0, "assign") && wordIs(row, 2, "listop") && wordIs(row, 3, "swapRef") {
+                return true;
+            };
+        };
+    };
+    return false;
+};
+
+fn isConsumableDropLocal(penv: &ProgramEnv, fnInfo: &FnInfo, l: Int) -> Bool ~ {
+    if l = 0 || intListHas(&fnInfo.mutBorrowed, l) || intListHas(&fnInfo.borrowed, l) || paramHoldsMutRef(penv, fnInfo, l) {
+        return false;
+    };
+    lt = localTypeOf(fnInfo, l);
+    if lt is Option::None { return false; };
+    ltVal = (lt as Option::Some).value;
+    if isRefAt(&ltVal, 0) { return false; };
+    return typeDefinitelyHasDrop(penv, &ltVal);
+};
+
+fn addCallConsumedDropLocals(penv: &ProgramEnv, defs: &List<DefEntry>, fnInfo: &FnInfo, pc: &ParsedCall, dst: &mut List<Int>) -> Bool writes(dst) ~ {
+    if !pc.isCall || !pc.isDirectFn { return false; };
+    dli = fnInfo.locals.lookupIndex(&pc.dest);
+    if dli >= 0 && (*fnInfo.locals.valueRefAt(dli)).kind = LocalKind::Ghost { return false; };
+    fi = fnTableIndex(&penv.functions, &pc.calleeName);
+    if fi < 0 || fi >= size(&penv.functions.items) { return false; };
+    callee = &get(penv.functions.items, fi);
+    ck = (*callee).meta.kind;
+    if ck != FnKind::Fn && ck != FnKind::TraitImpl && ck != FnKind::TraitCheck { return false; };
+    if (*callee).meta.defId < 0 || defIsGhost(defs, (*callee).meta.defId) { return false; };
+    if size(&pc.args) != size(&(*callee).params) { return false; };
+    added = false;
+    for ai in 0..size(&pc.args) {
+        if ai < size(&(*callee).params) {
+            pid = get(&(*callee).params, ai);
+            if !intListHas(&(*callee).borrowed, pid) && !intListHas(&(*callee).mutBorrowed, pid) {
+                pli = (*callee).locals.lookupIndex(&pid);
+                if pli >= 0 && typeDefinitelyHasDrop(penv, &(*(*callee).locals.valueRefAt(pli)).ty) {
+                    alOpt = operandLocalTok(&get(pc.args, ai));
+                    if alOpt is Option::Some {
+                        al = (alOpt as Option::Some).value;
+                        if isConsumableDropLocal(penv, fnInfo, al) {
+                            dA = defListAdd(dst, al);
+                            added = true;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return added;
+};
+
+fn intersectIntListInPlace(dst: &mut List<Int>, src: &List<Int>) -> Bool writes(dst) ~ {
+    if size(dst) = 0 { return false; };
+    let next: List<Int> = [];
+    for i in 0..size(dst) {
+        v = get(dst, i);
+        if defListHas(src, v) { next.push(v); };
+    };
+    if size(&next) = size(dst) { return false; };
+    *dst = next;
+    return true;
+};
+
+fn movedDropTransferBlock(blk: &FullBlock, callConsumed: &List<Int>, cur: &mut List<Int>) -> Int writes(cur) ~ {
+    n = size(&blk.lines);
+    if n > 1 && size(cur) > 0 {
+        for si in 0..n - 1 {
+            if si < size(&blk.lines) {
+                row = &get(blk.lines, si);
+                if wordIs(row, 0, "assign") {
+                    dOpt = integerAt(row, 1);
+                    if dOpt is Option::Some {
+                        dRm = defListRemove(cur, (dOpt as Option::Some).value);
+                    };
+                };
+            };
+        };
+    };
+    if n > 0 {
+        term = &get(blk.lines, n - 1);
+        if wordIs(term, 0, "call") {
+            for al in callConsumed {
+                dAddC = defListAdd(cur, al);
+            };
+            pc = parseCallTerm(term);
+            if pc.isCall && size(cur) > 0 {
+                dRm2 = defListRemove(cur, pc.dest);
+            };
+        };
+    };
+    return 0;
+};
+
+fn computeDeferredInvEntry(penv: &ProgramEnv, defs: &List<DefEntry>, ctx: &RefContext, fnInfo: &FnInfo) -> DeferredInvMap ~ {
+    hasSwap = fnHasSwapRef(fnInfo);
+    hasAnyDrop = false;
+    for l in &fnInfo.localIds {
+        if !hasAnyDrop && isConsumableDropLocal(penv, fnInfo, l) { hasAnyDrop = true; };
+    };
+    bCount = size(&fnInfo.blocks);
+    let callMoved: List<List<Int>> = [];
+    hasMovedDrop = false;
+    if hasAnyDrop {
+        for bi in 0..bCount {
+            blk = &get(fnInfo.blocks, bi);
+            let cm: List<Int> = [];
+            n = size(&(*blk).lines);
+            if n > 0 {
+                term = &get((*blk).lines, n - 1);
+                if wordIs(term, 0, "call") {
+                    pc = parseCallTerm(term);
+                    if addCallConsumedDropLocals(penv, defs, fnInfo, &pc, &mut cm) { hasMovedDrop = true; };
+                };
+            };
+            callMoved.push(cm);
+        };
+    };
+    if !hasSwap && !hasMovedDrop {
+        return DeferredInvMap { hasAny: false, blockIds: [], ownerLists: [], localLists: [], movedLists: [], callMovedLists: [] };
+    };
+    if size(&callMoved) = 0 {
+        for bi in 0..bCount { callMoved.push([]); };
+    };
+    let idToIdx: HashMap<Int, Int> = HashMap::withCapacity(bCount);
+    let blockIds: List<Int> = List::withCapacity(bCount);
+    for bi in 0..bCount {
+        blk = &get(fnInfo.blocks, bi);
+        bid = (*blk).id;
+        idToIdx.insert(bid, bi);
+        blockIds.push(bid);
+    };
+    let inOwners: List<List<Int>> = [];
+    let inLocals: List<List<Int>> = [];
+    let inMoved: List<List<Int>> = [];
+    let movedInit: List<Bool> = [];
+    let succs: List<List<Int>> = [];
+    for bi in 0..bCount {
+        inOwners.push([]);
+        inLocals.push([]);
+        inMoved.push([]);
+        movedInit.push(bi = 0);
+        blk = &get(fnInfo.blocks, bi);
+        let sIdxList: List<Int> = [];
+        n = size(&(*blk).lines);
+        if n > 0 {
+            for tid in blockSuccIds(&get((*blk).lines, n - 1)) {
+                ti = idToIdx.lookupIndex(&tid);
+                if ti >= 0 { sIdxList.push(*idToIdx.valueRefAt(ti)); };
+            };
+        };
+        succs.push(sIdxList);
+    };
+    anyFound = false;
+    if hasSwap {
+        changed = true;
+        while changed ~ {
+            changed = false;
+            for bi in 0..bCount {
+                if bi < size(&inOwners) && bi < size(&inLocals) && bi < size(&succs) {
+                    blk = &get(fnInfo.blocks, bi);
+                    cur = DeferredInvState { owners: clone(get(&inOwners, bi)), locals: clone(get(&inLocals, bi)), movedDrop: [] };
+                    if deferredInvTransferBlock(penv, ctx, fnInfo, blk, &mut cur) { anyFound = true; };
+                    if size(&cur.owners) > 0 || size(&cur.locals) > 0 {
+                        for si in &get(succs, bi) {
+                            if si >= 0 && si < size(&inOwners) && si < size(&inLocals) {
+                                if unionIntoIntList(&mut get(inOwners, si), &cur.owners) { changed = true; };
+                                if unionIntoIntList(&mut get(inLocals, si), &cur.locals) { changed = true; };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    if hasMovedDrop {
+        mChanged = true;
+        while mChanged ~ {
+            mChanged = false;
+            for bi in 0..bCount {
+                if bi < size(&movedInit) && get(&movedInit, bi) && bi < size(&inMoved) && bi < size(&callMoved) && bi < size(&succs) {
+                    blk = &get(fnInfo.blocks, bi);
+                    curM = clone(get(&inMoved, bi));
+                    dMt = movedDropTransferBlock(blk, &get(callMoved, bi), &mut curM);
+                    if size(&curM) > 0 { anyFound = true; };
+                    for si in &get(succs, bi) {
+                        if si >= 0 && si < size(&movedInit) && si < size(&inMoved) {
+                            if !get(&movedInit, si) {
+                                movedInit.set(si, true);
+                                inMoved.set(si, clone(curM));
+                                mChanged = true;
+                            } else if intersectIntListInPlace(&mut get(inMoved, si), &curM) {
+                                mChanged = true;
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    if !anyFound {
+        return DeferredInvMap { hasAny: false, blockIds: [], ownerLists: [], localLists: [], movedLists: [], callMovedLists: [] };
+    };
+    return DeferredInvMap { hasAny: true, blockIds: blockIds, ownerLists: inOwners, localLists: inLocals, movedLists: inMoved, callMovedLists: callMoved };
 };

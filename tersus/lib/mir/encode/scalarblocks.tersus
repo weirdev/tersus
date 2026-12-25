@@ -61,10 +61,10 @@ import mir::encode::analysis {
 import mir::encode::calls {
     TermInfo, applyIndexInstances, callProof, dedupOperands, entryVariantSteps, proofIndexes
 };
-import mir::encode::checks { buildCallGraph, localTypeOf };
+import mir::encode::checks { buildCallGraph, buildDropByOwner, localTypeOf };
 import mir::encode::composites {
     TypedSteps, WordRange, buildInvariantsMap, encodeCompositeAssignment, narrowedInputFacts, enumSwitchBranch, variantTestAt,
-    sizeParameterSteps, typeIntKindBounded, typeSteps, validOperand, validSizeParams
+    propagateDeferredInvRef, sizeParameterSteps, typeIntKindBounded, typeSteps, validOperand, validSizeParams
 };
 import mir::encode::contracts {
     ContractSectionResult, RuleState, appendSteps, contractSteps, definitionEnvSplit, exportContractDefs, exprToProof,
@@ -85,9 +85,10 @@ import mir::encode::pointersteps { pointerStatement };
 import mir::encode::proofs { proofCheck, proofOperand };
 import mir::encode::quantifiers { assumedForall, assumedImplies };
 import mir::encode::references {
-    ReassignedParam, RefContext, afterChange, encodeAssignRefStatement,
+    DeferredInvMap, ReassignedParam, RefContext, afterChange, checkDeferredInvariants, computeDeferredInvEntry,
+    deferredInvBlockIndex, deferredInvTouchedByCall, encodeAssignRefStatement,
     encodeBorrowStatement, encodeSwapRefStatement, entryOldAndReassignedSteps,
-    finishCallEffects, reassignedParamsWith, returnContractEnv
+    finishCallEffects, reassignedParamsWith, returnContractEnv, sortedUniqueIntList
 };
 import mir::encode::sequence { applyStep };
 import mir::encode::types {
@@ -119,7 +120,11 @@ import mir::encode::wire {
     checkStep,
     copyProofValueMeta,
     contextWithApps,
+    defListAdd,
+    defListHas,
+    defListRemove,
     emptyBuildWithLocals,
+    emptyDeferredInvState,
     encStep,
     fresh,
     freshLocal,
@@ -1276,7 +1281,8 @@ struct ScalarContext {
     pub entryDefs: List<EnvEntry>,
     pub trackDefined: Bool,
     pub trackLive: Bool,
-    pub lifetimes: LifetimeModel
+    pub lifetimes: LifetimeModel,
+    pub deferredInv: DeferredInvMap
 };
 
 struct BuildCtxResult { pub ok: Bool, pub ctx: ScalarContext };
@@ -1347,6 +1353,9 @@ fn scalarAssignment(
     dest = integerAt(row, 1);
     if dest is Option::None || !fnInfo.locals.contains((dest as Option::Some).value) { return BlockSteps { ok: false, ..acc }; };
     destId = (dest as Option::Some).value;
+    if size(&acc.state.deferredInv.movedDrop) > 0 {
+        dMv = defListRemove(&mut acc.state.deferredInv.movedDrop, destId);
+    };
     if wordIs(row, 2, "borrow") || wordIs(row, 2, "borrowmut") {
         br = encodeBorrowStatement(penv, fnInfo, destId, row, acc.extra, acc.state);
         conds = acc.conditions; conds.remove(&destId);
@@ -1394,8 +1403,9 @@ fn scalarAssignment(
     };
     source = operandAt(row, 3, size(row), comp.state);
     if !source.ok { return BlockSteps { ok: false, extra: comp.extra, steps: comp.steps, state: source.state, conditions: acc.conditions }; };
+    stUse = propagateDeferredInvRef(source.state, destId, &source.refVal);
     assign = assignStep(destId, source.refVal);
-    comp.steps.push(assign); p4t14 = mem::replace(&mut comp.steps, []); result = StepsResult { ok: true, steps: p4t14, state: source.state };
+    comp.steps.push(assign); p4t14 = mem::replace(&mut comp.steps, []); result = StepsResult { ok: true, steps: p4t14, state: stUse };
     conds = acc.conditions; conds.remove(&destId);
     if ctx.refs.modelled && useSourceHasDestIntRange(fnInfo, destId, row, &result.state) {
         return BlockSteps { ok: true, extra: comp.extra, steps: result.steps, state: result.state, conditions: conds };
@@ -1421,10 +1431,31 @@ fn scalarCall(
     accExtra = acc.extra;
     accSteps = acc.steps;
     accState = acc.state;
+    if size(&accState.deferredInv.owners) > 0 {
+        touched = deferredInvTouchedByCall(&ctx.refs, caller, &accState.deferredInv.owners, &accState.deferredInv.locals, row);
+        if size(&touched) > 0 {
+            chk = checkDeferredInvariants(penv, caller, &touched, accExtra, accSteps, accState);
+            if !chk.ok { return rejectedBlock(chk.extra, chk.state); };
+            accExtra = chk.extra;
+            accSteps = chk.steps;
+            accState = chk.state;
+        };
+    };
     cBlkIdx = blockIndexById(caller, id);
     emptyBlk = FullBlock { id: id, lines: [] };
     cBlkRef = if cBlkIdx >= 0 && cBlkIdx < size(&caller.blocks) { &get(caller.blocks, cBlkIdx) } else { &emptyBlk };
     called = callProof(penv, &ctx.erasedLocals, caller, termInfo, cBlkRef, row, accExtra, accState);
+    if ctx.deferredInv.hasAny {
+        cmIdx = deferredInvBlockIndex(&ctx.deferredInv, srcBlockId);
+        if cmIdx >= 0 && cmIdx < size(&ctx.deferredInv.callMovedLists) {
+            for cmLoc in get(&ctx.deferredInv.callMovedLists, cmIdx) {
+                dCm = defListAdd(&mut called.state.deferredInv.movedDrop, cmLoc);
+            };
+        };
+        if size(&called.state.deferredInv.movedDrop) > 0 {
+            dCmD = defListRemove(&mut called.state.deferredInv.movedDrop, called.dest);
+        };
+    };
     target = called.target;
     fx = finishCallEffects(penv, &ctx.refs, caller, ctx.trackDefined, endDefined, row, called);
     if !fx.ok { return rejectedBlock(fx.extra, fx.state); };
@@ -1522,19 +1553,19 @@ fn finishLoopSwitch(
             cIdx = accConds.lookupIndex((local as Option::Some).value);
             if cIdx >= 0 {
                 cond = accConds.valueRefAt(cIdx);
-                loopRes = encodeLoop(penv, &ctx.refs, &ctx.regions, &ctx.defAssigned, &ctx.lifetimes, fnInfo, headerId, spec, (yes as Option::Some).value, (no as Option::Some).value, (local as Option::Some).value, (*cond).relation, localRef((*cond).leftLocal), localRef((*cond).rightLocal), accExtra, accState);
+                loopRes = encodeLoop(penv, &ctx.refs, &ctx.regions, &ctx.defAssigned, &ctx.lifetimes, &ctx.deferredInv, fnInfo, headerId, spec, (yes as Option::Some).value, (no as Option::Some).value, (local as Option::Some).value, (*cond).relation, localRef((*cond).leftLocal), localRef((*cond).rightLocal), accExtra, accState);
                 return finishLoopEncoding(headerId, accSteps, loopRes);
             };
         };
         if (no as Option::Some).value = spec.body && (yes as Option::Some).value != spec.body {
             falseRef = boolOperand(false, accState);
             if !falseRef.ok { return rejectedBlock(accExtra, falseRef.state); };
-            loopRes = encodeLoop(penv, &ctx.refs, &ctx.regions, &ctx.defAssigned, &ctx.lifetimes, fnInfo, headerId, spec, (no as Option::Some).value, (yes as Option::Some).value, (local as Option::Some).value, 0, localRef((local as Option::Some).value), falseRef.refVal, accExtra, falseRef.state);
+            loopRes = encodeLoop(penv, &ctx.refs, &ctx.regions, &ctx.defAssigned, &ctx.lifetimes, &ctx.deferredInv, fnInfo, headerId, spec, (no as Option::Some).value, (yes as Option::Some).value, (local as Option::Some).value, 0, localRef((local as Option::Some).value), falseRef.refVal, accExtra, falseRef.state);
             return finishLoopEncoding(headerId, accSteps, loopRes);
         };
         trueRef = boolOperand(true, accState);
         if !trueRef.ok { return rejectedBlock(accExtra, trueRef.state); };
-        loopRes = encodeLoop(penv, &ctx.refs, &ctx.regions, &ctx.defAssigned, &ctx.lifetimes, fnInfo, headerId, spec, (yes as Option::Some).value, (no as Option::Some).value, (local as Option::Some).value, 0, localRef((local as Option::Some).value), trueRef.refVal, accExtra, trueRef.state);
+        loopRes = encodeLoop(penv, &ctx.refs, &ctx.regions, &ctx.defAssigned, &ctx.lifetimes, &ctx.deferredInv, fnInfo, headerId, spec, (yes as Option::Some).value, (no as Option::Some).value, (local as Option::Some).value, 0, localRef((local as Option::Some).value), trueRef.refVal, accExtra, trueRef.state);
         return finishLoopEncoding(headerId, accSteps, loopRes);
     };
     if wordIs(row, 1, "const") && wordIs(row, 2, "bool") {
@@ -1543,7 +1574,7 @@ fn finishLoopSwitch(
         if !boolRef.ok { return rejectedBlock(accExtra, boolRef.state); };
         trueRef = boolOperand(true, boolRef.state);
         if !trueRef.ok { return rejectedBlock(accExtra, trueRef.state); };
-        loopRes = encodeLoop(penv, &ctx.refs, &ctx.regions, &ctx.defAssigned, &ctx.lifetimes, fnInfo, headerId, spec, (yes as Option::Some).value, (no as Option::Some).value, 0, 0, boolRef.refVal, trueRef.refVal, accExtra, trueRef.state);
+        loopRes = encodeLoop(penv, &ctx.refs, &ctx.regions, &ctx.defAssigned, &ctx.lifetimes, &ctx.deferredInv, fnInfo, headerId, spec, (yes as Option::Some).value, (no as Option::Some).value, 0, 0, boolRef.refVal, trueRef.refVal, accExtra, trueRef.state);
         return finishLoopEncoding(headerId, accSteps, loopRes);
     };
     return rejectedBlock(accExtra, accState);
@@ -1582,6 +1613,17 @@ fn finishScalarBlock(
         accState = acc.state;
         if fnInfo.hasReturn && (!fnInfo.isMain || size(&fnInfo.params) != 0) {
             accSteps.push(encStep(ExecutionStep::RequireDefined { value: localRef(0) }));
+        };
+        if size(&accState.deferredInv.owners) > 0 || defListHas(&accState.deferredInv.locals, 0) {
+            toCheck = sortedUniqueIntList(&accState.deferredInv.owners);
+            if defListHas(&accState.deferredInv.locals, 0) && !defListHas(&accState.deferredInv.owners, 0) {
+                toCheck.push(0);
+            };
+            chk = checkDeferredInvariants(penv, fnInfo, &toCheck, accExtra, accSteps, accState);
+            if !chk.ok { return rejectedBlock(chk.extra, chk.state); };
+            accExtra = chk.extra;
+            accSteps = chk.steps;
+            accState = chk.state;
         };
         env = returnContractEnv(penv, fnInfo, &ctx.reassigned, &ctx.oldLocals, &ctx.reassignedLocals, &ctx.entryDefs);
         startLen = size(&accSteps);
@@ -1950,6 +1992,21 @@ fn scalarBlockWithLive(
     encoded = finishScalarBlockAcc(penv, ctx, fnInfo, termInfo, block, emitId, isFastLoop, terminator, true, &blkLive.liveOut, acc);
     return attachSourceMarks(marks, bodySteps, terminator, encoded);
 };
+fn loadBlockDeferredInv(ctx: &ScalarContext, blockId: Int, state: &mut BuildState) -> Int ~ {
+    if ctx.deferredInv.hasAny {
+        sIdx = deferredInvBlockIndex(&ctx.deferredInv, blockId);
+        if sIdx >= 0 && sIdx < size(&ctx.deferredInv.ownerLists) && sIdx < size(&ctx.deferredInv.localLists) && sIdx < size(&ctx.deferredInv.movedLists) {
+            (*state).deferredInv.owners = clone(get(&ctx.deferredInv.ownerLists, sIdx));
+            (*state).deferredInv.locals = clone(get(&ctx.deferredInv.localLists, sIdx));
+            (*state).deferredInv.movedDrop = clone(get(&ctx.deferredInv.movedLists, sIdx));
+            return 0;
+        };
+    };
+    if size(&(*state).deferredInv.owners) > 0 { (*state).deferredInv.owners = []; };
+    if size(&(*state).deferredInv.locals) > 0 { (*state).deferredInv.locals = []; };
+    if size(&(*state).deferredInv.movedDrop) > 0 { (*state).deferredInv.movedDrop = []; };
+    return 0;
+};
 fn scalarBlock(
     penv: &ProgramEnv,
     ctx: &ScalarContext,
@@ -1972,6 +2029,7 @@ fn scalarBlock(
         dHd = mem::replace(&mut initState.hasDefined, true);
         dDf = mem::replace(&mut initState.defined, initDef);
     };
+    dLd1 = loadBlockDeferredInv(ctx, block.id, &mut initState);
     acc = BlockSteps { ok: true, extra: extra, steps: [], state: initState, conditions: emptyConds };
     if ctx.trackLive {
         p5i75 = ctx.liveness.lookupIndex(&block.id);
@@ -2020,8 +2078,9 @@ fn appendScalarBlock(
             testId = acc.nextSynthBlock;
             nextSynth = testId +| 1;
             preLoop = acc.state;
+            dLd2 = loadBlockDeferredInv(ctx, block.id, &mut preLoop);
             dR = mem::replace(&mut preLoop.recipeBlockEntry, size(&preLoop.lambdas));
-            loopRes = encodeLoopCfg(penv, &ctx.refs, &ctx.regions, &ctx.defAssigned, &ctx.lifetimes, fnInfo, block.id, testId, &spec, cfg, acc.extra, preLoop);
+            loopRes = encodeLoopCfg(penv, &ctx.refs, &ctx.regions, &ctx.defAssigned, &ctx.lifetimes, &ctx.deferredInv, fnInfo, block.id, testId, &spec, cfg, acc.extra, preLoop);
             if !loopRes.ok {
                 return ScalarBlocksAcc { ok: false, extra: loopRes.extra, blocks: acc.blocks, state: loopRes.state, nextSynthBlock: nextSynth };
             };
@@ -2160,6 +2219,7 @@ fn buildScalarContextFrom(
         candidates: candidates,
         parentsOfLocals: parentsOfLocals
     };
+    deferredInv = computeDeferredInvEntry(penv, &prog.defs, &refs, info);
     let emptyOld: HashMap<Int, Int> = HashMap::new();
     let emptyReassigned: HashMap<Int, Int> = HashMap::new();
     return BuildCtxResult {
@@ -2178,7 +2238,8 @@ fn buildScalarContextFrom(
             entryDefs: [],
             trackDefined: trackDefined,
             trackLive: trackLive,
-            lifetimes: emptyLifetimeModel()
+            lifetimes: emptyLifetimeModel(),
+            deferredInv: deferredInv
         }
     };
 };
@@ -2864,7 +2925,8 @@ fn encodeScalarFnInfo(prog: &FullProgram, extra: List<AstNode>, rules: HashMap<S
         stubBlankets: stubBlankets,
         genericStructParams: genStructParams,
         instanceTargets: buildInstanceTargets(prog),
-        ghostFns: ghostFnSet
+        ghostFns: ghostFnSet,
+        dropByOwner: buildDropByOwner(prog)
     };
     res = encodeFunctionWire(prog, &penv, [], false, false, info);
     if !res.ok { return bad; };
