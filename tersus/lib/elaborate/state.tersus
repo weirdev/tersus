@@ -8,6 +8,7 @@ import elaborate::out { typeTokenText };
 import data::transfer::transfer { TransferVerdict, transferMarkerNeed };
 import elaborate::transfer { evaluateTransfer };
 import elaborate::calls { BoundCallInfo, teHead };
+import elaborate::core { checkNoInteriorMutability, interiorMutabilityIn };
 
 enum TyKind {
     Int,
@@ -396,6 +397,7 @@ struct St {
     pub trialRound: Bool,
     pub trialLent: Bool,
     pub hasProjections: Bool,
+    pub normFatal: Bool,
     pub inTrait: Bool,
     pub logging: Bool,
     // An empty slot has no allocation until a trial actually checks a match.
@@ -628,6 +630,7 @@ fn copyState(st: &St) -> St ~ {
         currentImplSelfParam: clone(st.currentImplSelfParam),
         eqScopeId: st.eqScopeId,
         hasProjections: st.hasProjections,
+        normFatal: st.normFatal,
         scopedCtors: clone(st.scopedCtors),
         scopedInsts: clone(st.scopedInsts),
         traitSelf: clone(st.traitSelf),
@@ -877,6 +880,22 @@ fn failIn(st: &mut St, msg: String) -> Int writes(st) ~ {
 };
 fn typeErrorIn(st: &mut St, what: String) -> Int writes(st) ~ {
     return failIn(st, "Type error: ".concatString(what));
+};
+// A normalization error that no other impl candidate can repair (a depth limit, a cycle, a broken rule in an impl's
+// associated type): tryNormalizeInState keeps it instead of reading it as a candidate that does not match.
+fn normFatalIn(st: &mut St, what: String) -> Int writes(st) ~ {
+    if st.status != StatusOk { return 0; };
+    st.normFatal = true;
+    return typeErrorIn(st, what);
+};
+// After a speculative normalization (impl selection) that failed: a fatal error stays and true is returned, while a
+// candidate miss is rolled back. The caller clears `normFatal` before normalizing, so a stale flag is never read.
+fn keepFatalNormIn(st: &mut St) -> Bool writes(st) ~ {
+    if st.normFatal { return true; };
+    st.status = StatusOk;
+    emptyM = String::new();
+    st.msg = emptyM;
+    return false;
 };
 fn fail(st: St, msg: String) -> St ~ {
     dF = failIn(&mut st, msg); return st;
@@ -1858,16 +1877,20 @@ fn pushImpliedTParamsOutlive(st: St, t: Int, ltId: Int, depth: Int) -> St ~ {
     };
     return st;
 };
-fn fieldMayHoldRefOrNamedGo(st: &St, t: Int, seen: &List<String>, depth: Int) -> Bool ~ {
-    if depth > 8 || t < 0 { return false; };
+// `active` holds the named types on the current path, so a recursive one ends the walk; the depth cap answers "may".
+// `throughFns` also looks into function, generic function and closure signatures, whose references a value never holds
+// but whose types are checked.
+fn fieldMayHoldRefOrNamedGo(st: &St, t: Int, active: &mut List<String>, depth: Int, throughFns: Bool) -> Bool writes(active) ~ {
+    if t < 0 { return false; };
+    if depth > 64 { return true; };
     r = resolve(st, t);
     if r < 0 || r >= size(&st.tys) { return false; };
     match get(&st.tys, r).kind {
         TyKind::Int | TyKind::Byte | TyKind::Bool | TyKind::Word | TyKind::Float
         | TyKind::Param | TyKind::Var
         | TyKind::SizeConst | TyKind::SizeParam | TyKind::SizeVar | TyKind::SizeAssoc
-        | TyKind::RegionSystem | TyKind::RegionParam | TyKind::RegionLocal | TyKind::RegionVar
-        | TyKind::Forall | TyKind::Fn | TyKind::Closure => { return false; },
+        | TyKind::RegionSystem | TyKind::RegionParam | TyKind::RegionLocal | TyKind::RegionVar => { return false; },
+        TyKind::Forall | TyKind::Fn | TyKind::Closure => { if !throughFns { return false; }; },
         TyKind::LifetimeParam | TyKind::LifetimeScoped | TyKind::LifetimeStatic => { return true; },
         TyKind::Ref | TyKind::MutRef => {
             rt = &get(st.tys, r);
@@ -1878,23 +1901,23 @@ fn fieldMayHoldRefOrNamedGo(st: &St, t: Int, seen: &List<String>, depth: Int) ->
     x = tyAt(st, r);
     for a in &x.args {
         if isLifetime(st, a) { return true; };
-        if !isNonTypeKind(kindOf(st, a)) && fieldMayHoldRefOrNamedGo(st, a, seen, depth + 1) { return true; };
+        if !isNonTypeKind(kindOf(st, a)) && fieldMayHoldRefOrNamedGo(st, a, active, depth + 1, throughFns) { return true; };
     };
-    if x.kind = TyKind::Named && size(&x.name.bytes) > 0 && indexIn(seen, &x.name) < 0 {
-        nextSeen = clone(seen);
-        nextSeen.push(clone(x.name));
+    if x.kind = TyKind::Named && size(&x.name.bytes) > 0 && indexIn(active, &x.name) < 0 {
+        active.push(clone(x.name));
+        found = false;
         gIdx = st.generics.lookupIndex(&x.name);
         if gIdx >= 0 {
             gRef = st.generics.valueRefAt(gIdx);
             if (*gRef).isEnum {
                 for vfts in &(*gRef).variantFieldTypes {
                     for ft in vfts {
-                        if fieldMayHoldRefOrNamedGo(st, ft, &nextSeen, depth + 1) { return true; };
+                        if !found && fieldMayHoldRefOrNamedGo(st, ft, active, depth + 1, throughFns) { found = true; };
                     };
                 };
             } else {
                 for ft in &(*gRef).types {
-                    if fieldMayHoldRefOrNamedGo(st, ft, &nextSeen, depth + 1) { return true; };
+                    if !found && fieldMayHoldRefOrNamedGo(st, ft, active, depth + 1, throughFns) { found = true; };
                 };
             };
         } else {
@@ -1907,19 +1930,22 @@ fn fieldMayHoldRefOrNamedGo(st: &St, t: Int, seen: &List<String>, depth: Int) ->
                         if cIdx >= 0 {
                             ci = st.ctors.valueRefAt(cIdx);
                             for fi in 0..size(&(*ci).types) {
-                                if fi < size(&(*ci).types) && fieldMayHoldRefOrNamedGo(st, get(&(*ci).types, fi), &nextSeen, depth + 1) { return true; };
+                                if !found && fi < size(&(*ci).types) && fieldMayHoldRefOrNamedGo(st, get(&(*ci).types, fi), active, depth + 1, throughFns) { found = true; };
                             };
                         };
                     };
                 };
             };
         };
+        if size(active) > 0 { dPop = active.pop(); };
+        if found { return true; };
     };
     return false;
 };
 
 fn fieldMayHoldRefOrNamed(st: &St, t: Int, skipName: &String, depth: Int) -> Bool ~ {
-    return fieldMayHoldRefOrNamedGo(st, t, [clone(*skipName)], depth);
+    let active: List<String> = [clone(*skipName)];
+    return fieldMayHoldRefOrNamedGo(st, t, &mut active, depth, false);
 };
 
 fn genericFieldsMayHoldRefIn(st: &mut St, gName: &String) -> Bool ~ {
@@ -1946,6 +1972,26 @@ fn genericFieldsMayHoldRefIn(st: &mut St, gName: &String) -> Bool ~ {
         (*st).refWfGenCache.insert(clone(*gName), res);
     };
     return res;
+};
+
+// Whether the fields of generic `gName` can hold a `&'static` position once its arguments are put in: the cached test
+// above, or a reference in a function signature, which it skips.
+fn genericFieldsReachRefIn(st: &mut St, gName: &String) -> Bool ~ {
+    if genericFieldsMayHoldRefIn(st, gName) { return true; };
+    gIdx = (*st).generics.lookupIndex(gName);
+    if gIdx < 0 { return false; };
+    g = (*st).generics.valueRefAt(gIdx);
+    let fieldTys: List<Int> = [];
+    if (*g).isEnum {
+        for vfts in &(*g).variantFieldTypes { for ft in vfts { fieldTys.push(ft); }; };
+    } else {
+        for ft in &(*g).types { fieldTys.push(ft); };
+    };
+    for ft in &fieldTys {
+        let active: List<String> = [clone(*gName)];
+        if fieldMayHoldRefOrNamedGo(st, ft, &mut active, 0, true) { return true; };
+    };
+    return false;
 };
 
 fn addImpliedGenericFieldOutlives(st: St, gName: &String, args: &List<Int>, depth: Int) -> St ~ {
@@ -2043,16 +2089,29 @@ fn loadImpliedParamOutlives(st: St, ptys: &List<Int>) -> St ~ {
     };
     return st;
 };
-fn checkGenericFieldRefWellFormedIn(st: &mut St, gName: &String, args: &List<Int>, depth: Int) -> Int ~ {
-    if (*st).status != StatusOk || depth > 8 { return 0; };
+fn refWfTooDeepIn(st: &mut St, root: Int) -> Int ~ {
+    msg = catStrS("Type error: type nests too deeply to check that its references are well-formed: ", render(st, root));
+    return failIn(st, msg);
+};
+// `active` holds the generic instances being checked on the current path below the shallow levels (which the depth
+// already bounds), so a recursive one is checked once per path, whatever its siblings are. `root` is the type asked about.
+fn checkGenericFieldRefWellFormedIn(st: &mut St, t: Int, root: Int, gName: &String, args: &List<Int>, active: &mut List<String>, depth: Int) -> Int writes(st, active) ~ {
+    if (*st).status != StatusOk { return 0; };
     gIdx = (*st).generics.lookupIndex(gName);
     if gIdx < 0 { return 0; };
     needCheck = false;
     for ga0 in args { if !needCheck && isLifetime(st, ga0) { needCheck = true; }; };
     if !needCheck { needCheck = genericFieldsMayHoldRefIn(st, gName); };
     if !needCheck { return 0; };
+    if depth > 64 { return refWfTooDeepIn(st, root); };
     gIdx2 = (*st).generics.lookupIndex(gName);
     if gIdx2 < 0 { return 0; };
+    pushed = depth > 8;
+    if pushed {
+        instNm = rawInstanceName(st, t);
+        if indexIn(active, &instNm) >= 0 { return 0; };
+        active.push(instNm);
+    };
     g = clone(*(*st).generics.valueRefAt(gIdx2));
     let subKeys: List<String> = [];
     let subVals: List<Int> = [];
@@ -2081,7 +2140,7 @@ fn checkGenericFieldRefWellFormedIn(st: &mut St, gName: &String, args: &List<Int
             for ft in vfts {
                 if fieldMayHoldRefOrNamed(st, ft, gName, 0) {
                     subTy = substAssocTyIn(st, ft, &subKeys, &subVals);
-                    d = checkRefWellFormedIn(st, subTy, depth + 1);
+                    d = checkRefWellFormedGoIn(st, subTy, root, active, depth + 1);
                     if (*st).status != StatusOk { return 0; };
                 };
             };
@@ -2090,15 +2149,21 @@ fn checkGenericFieldRefWellFormedIn(st: &mut St, gName: &String, args: &List<Int
         for ft in &g.types {
             if fieldMayHoldRefOrNamed(st, ft, gName, 0) {
                 subTy = substAssocTyIn(st, ft, &subKeys, &subVals);
-                d = checkRefWellFormedIn(st, subTy, depth + 1);
+                d = checkRefWellFormedGoIn(st, subTy, root, active, depth + 1);
                 if (*st).status != StatusOk { return 0; };
             };
         };
     };
+    if pushed && size(active) > 0 { dPop = active.pop(); };
     return 0;
 };
 fn checkRefWellFormedIn(st: &mut St, t: Int, depth: Int) -> Int ~ {
-    if (*st).status != StatusOk || depth > 16 || t < 0 { return 0; };
+    let active: List<String> = [];
+    return checkRefWellFormedGoIn(st, t, t, &mut active, depth);
+};
+fn checkRefWellFormedGoIn(st: &mut St, t: Int, root: Int, active: &mut List<String>, depth: Int) -> Int writes(st, active) ~ {
+    if (*st).status != StatusOk || t < 0 { return 0; };
+    if depth > 64 { return refWfTooDeepIn(st, root); };
     r = resolve(st, t);
     if r < 0 || r >= size(&(*st).tys) { return 0; };
     match get(&(*st).tys, r).kind {
@@ -2128,12 +2193,12 @@ fn checkRefWellFormedIn(st: &mut St, t: Int, depth: Int) -> Int ~ {
                     },
                     _ => { },
                 };
-                return checkRefWellFormedIn(st, inner, depth + 1);
+                return checkRefWellFormedGoIn(st, inner, root, active, depth + 1);
             };
         },
         TyKind::Named => {
             if size(&x.args) > 0 && size(&x.name.bytes) > 0 {
-                d = checkGenericFieldRefWellFormedIn(st, &x.name, &x.args, depth + 1);
+                d = checkGenericFieldRefWellFormedIn(st, r, root, &x.name, &x.args, active, depth + 1);
                 if (*st).status != StatusOk { return 0; };
             };
         },
@@ -2141,7 +2206,7 @@ fn checkRefWellFormedIn(st: &mut St, t: Int, depth: Int) -> Int ~ {
     };
     for a in &x.args {
         if !isNonTypeKind(kindOf(st, a)) {
-            d = checkRefWellFormedIn(st, a, depth + 1);
+            d = checkRefWellFormedGoIn(st, a, root, active, depth + 1);
             if (*st).status != StatusOk { return 0; };
         };
     };
@@ -2169,12 +2234,8 @@ fn drainPendingOutlives(st: St) -> St ~ {
         dP4v1 = zonk(&mut st, tq.ty);
         tyZ = st.ty;
         if tq.lt = 0 - 2 {
-            if tyHasStaticMut(&st, tyZ, 16) {
-                return typeError(st, String::fromStr("&mut references do not support 'static lifetimes"));
-            };
-            if tyHasStaticAtomic(&st, tyZ, 16) {
-                return typeError(st, String::fromStr("&'static references are not allowed for types with interior mutability"));
-            };
+            st = staticRulesCheck(st, tyZ);
+            if st.status != StatusOk { return st; };
         } else {
             r = resolve(&st, tq.lt);
             if kindOf(&st, r) = TyKind::LifetimeVar { st = lScoped(st); r = st.ty; };
@@ -2935,13 +2996,17 @@ fn findProjTyByKeyInState(st: &St, key: &String) -> Int ~ {
 };
 fn tryNormalizeInState(st: &mut St, t: Int, stack: &List<String>, fuel: Int) -> (Bool, Int) writes(st) ~ {
     if !st.hasProjections { return (true, resolve(st, t)); };
-    if fuel <= 0 { return (false, t); };
+    if st.status != StatusOk { return (false, t); };
+    if fuel <= 0 {
+        errM = catStrS("normalization depth limit exceeded while checking impl bounds for ", render(st, resolve(st, t)));
+        dE = normFatalIn(st, errM);
+        return (false, t);
+    };
     savedOk = st.ok;
+    st.normFatal = false;
     res = normalizeTyGoIn(st, t, stack, fuel);
     if st.status != StatusOk {
-        st.status = StatusOk;
-        emptyM = String::new();
-        st.msg = emptyM;
+        dK = keepFatalNormIn(st);
         st.ok = savedOk;
         return (false, t);
     };
@@ -3677,20 +3742,49 @@ fn findMatchingImplAssoc(st: &mut St, iatSpec: &String, iatOwner: &String, assoc
     };
     return (false, [], 0 - 1, [], []);
 };
-fn nameHasAtomicSuffix(s: &String) -> Bool ~ {
-    return s.eqStr("AtomicInt") || s.eqStr("AtomicBool") || s.eqStr("AtomicU32") || s.eqStr("AtomicI32") || s.eqStr("AtomicU64") || s.eqStr("AtomicI64") || s.eqStr("AtomicUsize") || s.eqStr("AtomicPtr")
-        || s.endsWith("$AtomicInt") || s.endsWith("$AtomicBool") || s.endsWith("$AtomicU32") || s.endsWith("$AtomicI32") || s.endsWith("$AtomicU64") || s.endsWith("$AtomicI64") || s.endsWith("$AtomicUsize") || s.endsWith("$AtomicPtr");
+fn genericSubstKeys(st: &St, params: &List<String>, args: &List<Int>) -> (List<String>, List<Int>) ~ {
+    let keys: List<String> = [];
+    let vals: List<Int> = [];
+    for gi in 0..size(params) {
+        if gi < size(args) {
+            gp = get(params, gi);
+            av = get(args, gi);
+            if isLifetimeParamName(&gp) {
+                keys.push(patBindKey(TyKind::LifetimeParam, &gp));
+            } else if isRegionParamName(&gp) {
+                rb = regionParamBase(&gp);
+                keys.push(patBindKey(TyKind::RegionParam, &rb));
+            } else if size(&gp.bytes) > 0 && toInt(get(&gp.bytes, 0)) >= 65 && toInt(get(&gp.bytes, 0)) <= 90 {
+                keys.push(patBindKey(TyKind::Param, &gp));
+            } else {
+                keys.push(patBindKey(TyKind::SizeParam, &gp));
+            };
+            vals.push(av);
+        };
+    };
+    return (keys, vals);
 };
-fn tyHasAtomicGo(st: &St, t: Int, seen: &List<String>, depth: Int) -> Bool ~ {
-    if depth <= 0 || t < 0 { return false; };
+// Walks the `&'static` positions of `t`, through type arguments and the fields of each named type (a declared
+// instance's, or a generic's with the arguments put in when its fields can hold a reference): 1 on a `&'static mut`,
+// 3 when `t` nests past `depth` (refused, not passed), else 0 with the referent of each `&'static` in `refs`. `active`
+// holds the named types on the current path, so a recursive one ends the walk the same way whatever its siblings are.
+fn staticPositionsIn(st: &mut St, t: Int, active: &mut List<String>, depth: Int, refs: &mut List<Int>) -> Int writes(st, active, refs) ~ {
+    if t < 0 { return 0; };
+    if depth <= 0 { return 3; };
     r = resolve(st, t);
     x = tyAt(st, r);
+    if x.kind = TyKind::MutRef && size(&x.args) >= 2 && kindOf(st, resolve(st, nth(&x.args, 1))) = TyKind::LifetimeStatic { return 1; };
+    if x.kind = TyKind::Ref && isStaticRefTy(st, r) && size(&x.args) > 0 { refs.push(nth(&x.args, 0)); };
+    for a in &x.args {
+        if !isNonTypeKind(kindOf(st, a)) {
+            v = staticPositionsIn(st, a, active, depth - 1, refs);
+            if v != 0 { return v; };
+        };
+    };
     if x.kind = TyKind::Named && size(&x.name.bytes) > 0 {
-        if nameHasAtomicSuffix(&x.name) { return true; };
         instNm = rawInstanceName(st, r);
-        if indexIn(seen, &instNm) >= 0 { return false; };
-        nextSeen = clone(seen);
-        nextSeen.push(clone(instNm));
+        if indexIn(active, &instNm) >= 0 { return 0; };
+        let fieldTys: List<Int> = [];
         tIdx = st.types.lookupIndex(&instNm);
         if tIdx >= 0 {
             ctors = st.types.valueRefAt(tIdx);
@@ -3698,118 +3792,68 @@ fn tyHasAtomicGo(st: &St, t: Int, seen: &List<String>, depth: Int) -> Bool ~ {
                 cIdx = st.ctors.lookupIndex(&get(*ctors, ciIdx));
                 if cIdx >= 0 {
                     ci = st.ctors.valueRefAt(cIdx);
-                    for fi in 0..size(&(*ci).types) {
-                        if tyHasAtomicGo(st, get(&(*ci).types, fi), &nextSeen, depth - 1) { return true; };
-                    };
+                    for fi in 0..size(&(*ci).types) { fieldTys.push(get(&(*ci).types, fi)); };
+                };
+            };
+        } else if size(&x.args) > 0 && genericFieldsReachRefIn(st, &x.name) {
+            gIdx = st.generics.lookupIndex(&x.name);
+            if gIdx >= 0 {
+                g = clone(*st.generics.valueRefAt(gIdx));
+                (keys, vals) = genericSubstKeys(st, &g.params, &x.args);
+                if g.isEnum {
+                    for vfts in &g.variantFieldTypes { for ft in vfts { fieldTys.push(substAssocTyIn(st, ft, &keys, &vals)); }; };
+                } else {
+                    for ft in &g.types { fieldTys.push(substAssocTyIn(st, ft, &keys, &vals)); };
                 };
             };
         };
-    };
-    for a in &x.args {
-        if !isNonTypeKind(kindOf(st, a)) && tyHasAtomicGo(st, a, seen, depth - 1) { return true; };
-    };
-    return false;
-};
-fn genericFieldHasStaticAtomic(st: &St, ft: Int, gParams: &List<String>, args: &List<Int>) -> Bool ~ {
-    ftx = tyAt(st, resolve(st, ft));
-    if ftx.kind = TyKind::Ref && size(&ftx.args) >= 2 && kindOf(st, resolve(st, nth(&ftx.args, 1))) = TyKind::LifetimeParam {
-        flNm = tyAt(st, resolve(st, nth(&ftx.args, 1))).name;
-        fIdxP = indexIn(gParams, &flNm);
-        if fIdxP >= 0 && fIdxP < size(args) && kindOf(st, resolve(st, get(args, fIdxP))) = TyKind::LifetimeStatic {
-            if tyHasAtomicGo(st, nth(&ftx.args, 0), [], 12) { return true; };
-        };
-    };
-    return false;
-};
-fn genericHasStaticAtomicField(st: &St, name: &String, args: &List<Int>) -> Bool ~ {
-    gIdx = st.generics.lookupIndex(name);
-    if gIdx < 0 { return false; };
-    g = st.generics.valueRefAt(gIdx);
-    hasStatArg = false;
-    for ga in args { if isLifetime(st, ga) && kindOf(st, resolve(st, ga)) = TyKind::LifetimeStatic { hasStatArg = true; }; };
-    if !hasStatArg { return false; };
-    if (*g).isEnum {
-        for vfts in &(*g).variantFieldTypes {
-            for ft in vfts { if genericFieldHasStaticAtomic(st, ft, &(*g).params, args) { return true; }; };
-        };
-    } else {
-        for ft in &(*g).types { if genericFieldHasStaticAtomic(st, ft, &(*g).params, args) { return true; }; };
-    };
-    return false;
-};
-fn tyHasStaticAtomic(st: &St, t: Int, depth: Int) -> Bool ~ {
-    if depth <= 0 || t < 0 { return false; };
-    r = resolve(st, t);
-    x = tyAt(st, r);
-    if x.kind = TyKind::Ref && isStaticRefTy(st, r) && size(&x.args) > 0 {
-        if tyHasAtomicGo(st, nth(&x.args, 0), [], 12) { return true; };
-    };
-    if x.kind = TyKind::Named && size(&x.args) > 0 && size(&x.name.bytes) > 0 {
-        if genericHasStaticAtomicField(st, &x.name, &x.args) { return true; };
-    };
-    for a in &x.args {
-        if !isNonTypeKind(kindOf(st, a)) && tyHasStaticAtomic(st, a, depth - 1) { return true; };
-    };
-    return false;
-};
-fn genericFieldHasStaticMut(st: &St, ft: Int, gParams: &List<String>, args: &List<Int>) -> Bool ~ {
-    ftx = tyAt(st, resolve(st, ft));
-    if ftx.kind = TyKind::MutRef && size(&ftx.args) >= 2 && kindOf(st, resolve(st, nth(&ftx.args, 1))) = TyKind::LifetimeParam {
-        flNm = tyAt(st, resolve(st, nth(&ftx.args, 1))).name;
-        fIdxP = indexIn(gParams, &flNm);
-        if fIdxP >= 0 && fIdxP < size(args) && kindOf(st, resolve(st, get(args, fIdxP))) = TyKind::LifetimeStatic { return true; };
-    };
-    return false;
-};
-fn genericHasStaticMutField(st: &St, name: &String, args: &List<Int>) -> Bool ~ {
-    gIdx = st.generics.lookupIndex(name);
-    if gIdx < 0 { return false; };
-    g = st.generics.valueRefAt(gIdx);
-    hasStatArg = false;
-    for ga in args { if isLifetime(st, ga) && kindOf(st, resolve(st, ga)) = TyKind::LifetimeStatic { hasStatArg = true; }; };
-    if !hasStatArg { return false; };
-    if (*g).isEnum {
-        for vfts in &(*g).variantFieldTypes {
-            for ft in vfts { if genericFieldHasStaticMut(st, ft, &(*g).params, args) { return true; }; };
-        };
-    } else {
-        for ft in &(*g).types { if genericFieldHasStaticMut(st, ft, &(*g).params, args) { return true; }; };
-    };
-    return false;
-};
-fn tyHasStaticMutGo(st: &St, t: Int, seen: &List<String>, depth: Int) -> Bool ~ {
-    if depth <= 0 || t < 0 { return false; };
-    r = resolve(st, t);
-    x = tyAt(st, r);
-    if x.kind = TyKind::MutRef && size(&x.args) >= 2 && kindOf(st, resolve(st, nth(&x.args, 1))) = TyKind::LifetimeStatic { return true; };
-    for a in &x.args {
-        if !isNonTypeKind(kindOf(st, a)) && tyHasStaticMutGo(st, a, seen, depth - 1) { return true; };
-    };
-    if x.kind = TyKind::Named && size(&x.name.bytes) > 0 {
-        instNm = rawInstanceName(st, r);
-        if indexIn(seen, &instNm) >= 0 { return false; };
-        nextSeen = clone(seen);
-        nextSeen.push(clone(instNm));
-        tIdx = st.types.lookupIndex(&instNm);
-        if tIdx >= 0 {
-            ctors = st.types.valueRefAt(tIdx);
-            for ciIdx in 0..size(ctors) {
-                cIdx = st.ctors.lookupIndex(&get(*ctors, ciIdx));
-                if cIdx >= 0 {
-                    ci = st.ctors.valueRefAt(cIdx);
-                    for fi in 0..size(&(*ci).types) {
-                        if tyHasStaticMutGo(st, get(&(*ci).types, fi), &nextSeen, depth - 1) { return true; };
-                    };
-                };
+        if size(&fieldTys) > 0 {
+            active.push(instNm);
+            for ft in &fieldTys {
+                v = staticPositionsIn(st, ft, active, depth - 1, refs);
+                if v != 0 { return v; };
             };
-        } else if size(&x.args) > 0 {
-            return genericHasStaticMutField(st, &x.name, &x.args);
+            if size(active) > 0 { dPop = active.pop(); };
         };
     };
-    return false;
+    return 0;
 };
-fn tyHasStaticMut(st: &St, t: Int, depth: Int) -> Bool ~ {
-    return tyHasStaticMutGo(st, t, [], depth);
+// The rules for `&'static` in an associated type's value, checked while normalizing it: 0 when it keeps them, 1 for a
+// `&'static mut`, 3 when it nests too deeply to check, 4 when a referent behind a `&'static` has interior mutability
+// (elaborate::core decides that; an owned `AtomicInt` or `atomic_invariant` is not behind one and is fine), and 2 when
+// a referent reaches an undeclared generic instance or a projection: the caller defers that to drainPendingOutlives.
+fn staticRulesIn(st: &mut St, t: Int) -> Int writes(st) ~ {
+    let refs: List<Int> = [];
+    let active: List<String> = [];
+    v = staticPositionsIn(st, t, &mut active, 64, &mut refs);
+    if v != 0 || st.status != StatusOk { return v; };
+    deferred = false;
+    let noneDeclared: List<String> = [];
+    for rf in &refs {
+        let seen: List<String> = [];
+        (iv, need) = interiorMutabilityIn(st, rf, &mut seen, &noneDeclared, false);
+        if st.status != StatusOk { return 0; };
+        if iv = 1 { return 4; };
+        if iv = 2 { deferred = true; };
+    };
+    return if deferred { 2 } else { 0 };
+};
+// The same rules with the state by value, which declares the generic instances the referents reach.
+fn staticRulesCheck(st: St, t: Int) -> St ~ {
+    let refs: List<Int> = [];
+    let active: List<String> = [];
+    v = staticPositionsIn(&mut st, t, &mut active, 64, &mut refs);
+    if st.status != StatusOk { return st; };
+    if v = 1 { return typeError(st, String::fromStr("&mut references do not support 'static lifetimes")); };
+    if v = 3 { return typeError(st, staticCheckTooDeep(&st, t)); };
+    for rf in &refs {
+        st = checkNoInteriorMutability(st, rf);
+        if st.status != StatusOk { return st; };
+    };
+    return st;
+};
+fn staticCheckTooDeep(st: &St, t: Int) -> String ~ {
+    return catStrS("type nests too deeply to check its 'static references: ", render(st, t));
 };
 fn normalizeTyIn(st: &mut St, t: Int) -> Int writes(st) ~ {
     if !st.hasProjections { r = resolve(st, t); st.ty = r; return r; };
@@ -3824,7 +3868,7 @@ fn normalizeTyGoIn(st: &mut St, t: Int, stack: &List<String>, fuel: Int) -> Int 
     r = resolve(st, t);
     if fuel <= 0 {
         errM = catStrS("normalization depth limit (64) exceeded for ", render(st, r));
-        dE = typeErrorIn(st, errM);
+        dE = normFatalIn(st, errM);
         return st.ty;
     };
     x = tyAt(st, r);
@@ -3905,7 +3949,7 @@ fn normalizeTyGoIn(st: &mut St, t: Int, stack: &List<String>, fuel: Int) -> Int 
     // Step 3: Cycle check
     key = render(st, projId);
     if indexIn(stack, &key) >= 0 {
-        dE = typeErrorIn(st, catStrS("cycle while normalizing associated type: ", key));
+        dE = normFatalIn(st, catStrS("cycle while normalizing associated type: ", key));
         return st.ty;
     };
     nextStack = clone(*stack);
@@ -4013,18 +4057,28 @@ fn normalizeTyGoIn(st: &mut St, t: Int, stack: &List<String>, fuel: Int) -> Int 
                         };
                     };
                     subTyN = substAssocTyIn(st, iaRhsTy, &gNames, &gVals);
-                    if tyHasStaticMut(st, subTyN, 16) {
-                        dE = typeErrorIn(st, String::fromStr("&mut references do not support 'static lifetimes"));
+                    res = normalizeTyGoIn(st, subTyN, &nextStack, fuel - 1);
+                    if st.status != StatusOk { return st.ty; };
+                    ruleV = staticRulesIn(st, res);
+                    if st.status != StatusOk { return st.ty; };
+                    if ruleV = 1 {
+                        dE = normFatalIn(st, String::fromStr("&mut references do not support 'static lifetimes"));
                         return st.ty;
                     };
-                    if tyHasStaticAtomic(st, subTyN, 16) {
-                        dE = typeErrorIn(st, String::fromStr("&'static references are not allowed for types with interior mutability"));
+                    if ruleV = 4 {
+                        dE = normFatalIn(st, String::fromStr("&'static references are not allowed for types with interior mutability"));
                         return st.ty;
                     };
-                    if tyContainsVar(st, subTyN) {
-                        st.pendingTyOutlives.push(TypeOutlivesBound { ty: subTyN, lt: 0 - 2 });
+                    if ruleV = 3 {
+                        deepM = staticCheckTooDeep(st, res);
+                        dE = normFatalIn(st, deepM);
+                        return st.ty;
                     };
-                    return normalizeTyGoIn(st, subTyN, &nextStack, fuel - 1);
+                    if ruleV = 2 || tyContainsVar(st, res) {
+                        st.pendingTyOutlives.push(TypeOutlivesBound { ty: res, lt: 0 - 2 });
+                    };
+                    st.ty = res;
+                    return res;
                 };
             };
         };
@@ -4797,7 +4851,7 @@ fn undoTry(st: St, next: Int) -> St ~ {
     };
     st.defState.pendingBoundCalls = pbc;
     st.storeCache.clear();
-    st.next = next; st.status = StatusOk; stu19 = String::new(); st.msg = stu19; st.logging = size(&st.defState.tryPendingBoundCallsLens) > 0; return st;
+    st.next = next; st.status = StatusOk; stu19 = String::new(); st.msg = stu19; st.normFatal = false; st.logging = size(&st.defState.tryPendingBoundCallsLens) > 0; return st;
 };
 fn endTry(st: St) -> St ~ {
     dPopTry = popTryLen(&mut st.defState.tryPendingBoundCallsLens);
