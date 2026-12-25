@@ -1,4 +1,5 @@
 import std::core::types { Option };
+import std::map { mapEntryOf, lemmaMapKey };
 import std::map::map { HashMap };
 import std::multimap::multimap { MultiMap };
 import std::set::set { HashSet };
@@ -10,26 +11,32 @@ import mir::full::full { FullBlock };
 import mir::full::records { splitNodeRef, EnvEntry, entryAt };
 import mir::full::tokens { integerAt, intToken, operandEnd, quotedAt, sliceTokens, textAt, textStrAt, word, wordIs };
 import mir::pack::proofs { PackTerm };
-import mir::encode::analysis { AliasEffects, HeldParam, blockTermLine, heldParams, intListHas, operandLocalTok, parseCallTerm, pushUniqueInt, resolveRef, staleAfter, swapRefRootTok, termSuccessors, writeReach };
+import mir::encode::analysis {
+    AliasEffects, AliasWrite, HeldParam, blockTermLine, ghostCloneIntList, ghostIntListHas, ghostIntPush,
+    heldParams, intListHas, intListHasPrefix, lemmaHasPrefixAt, lemmaHasPrefixPush,
+    lemmaPushUniqueIntPreserves, operandLocalTok, parseCallTerm, pushUniqueInt, pushUniqueIntList,
+    pushUniqueIntListFor, pushUniqueIntListFor2, resolveRef, staleAfter, swapRefRootTok, termSuccessors,
+    writeReach, writeReachFromTarget, writeTarget
+};
 import mir::encode::checks { localTypeOf };
 import mir::encode::composites { TypedSteps, typeSteps };
 import mir::encode::lifetimes { LifetimeModel, lifetimeLoopHavocs };
-import mir::encode::contracts { RuleState, appendSteps, calleeEnsuresContract, contractClauses, definitionEnvSplit, exprToProof, functionContract, substituteProof };
+import mir::encode::contracts { RuleState, appendSteps, appendStepsFor, calleeEnsuresContract, contractClauses, definitionEnvSplit, exprToProof, functionContract, substituteProof };
 import mir::encode::notes { maybeNotedProof, maybeWithNote };
 import mir::encode::proofbuilders { mkAssert };
 import mir::encode::proofs { proofCheck, refOperandTokens };
 import mir::encode::quantifiers { assumedForall, assumedImplies };
-import mir::encode::references { RefContext, TypedStepsAcc, bindView, havocOne, keepsShape, loopReboundViews };
+import mir::encode::references { RefContext, TypedStepsAcc, assembleHavocOneSteps, bindView, havocOne, keepsShape, loopReboundViews };
 import mir::encode::sequence { applyStep };
 import mir::encode::sequencefacts { proofBuiltin };
 import mir::encode::types { ProgramEnv, SharedEnvData, TypeTable, splitEnvLookup };
 import mir::encode::variants { requireNarrowedProofArgs, variantRequirement };
 import mir::encode::wire {
-    BuildState, EncStep, FnInfo, FnTable, LoopInfo, SplitEnv, StepsResult, StorageInfo, ValidatorSymbol,
-    applyBuiltinStep, applySymStep, bindSplitLocal, checkStep, emptySplitEnv, encStep, fieldSymbol,
-    fnTableContains, fnTableIndex, freshLocal, internSymbol, isBoxDerefFn, isFnConstTokens, literalInt,
+    BuildState, EffectQuery, EncStep, FnInfo, FnTable, LoopInfo, SplitEnv, StepIdxQuery, StepsResult, StorageInfo, ValidatorSymbol,
+    applyBuiltinStep, applySymStep, assignStep, bindSplitLocal, checkStep, emptySplitEnv, encStep, fieldSymbol,
+    fnTableContains, fnTableIndex, freshLocal, havocStep, internSymbol, isBoxDerefFn, isFnConstTokens, literalInt,
     localRef, operandAt, relOfInt, splitNameValue, splitStatementAt, splitTermItems,
-    splitTermView, stripEncSteps, termRef, validatorSymbol
+    splitTermView, stripEncSteps, stripEncStepsFor, termRef, validatorSymbol
 };
 fn loopType(
     penv: &ProgramEnv,
@@ -765,62 +772,489 @@ fn canUseFastLoop(
     if rIdx >= 0 && regions.valueRefAt(rIdx).contains(&exitBlk) { return false; };
     return true;
 };
-fn sortedInts(set: &HashSet<Int>) -> List<Int> ~ {
-    n = set.size();
-    let out: List<Int> = List::withCapacity(n);
-    for i in 0..n {
-        if i < set.size() { out.push(*set.elementRef(i)); };
+ghost fn lemmaSwapPrefixEq(before: &List<Int>, after: &List<Int>, a: Int, b: Int, len: Int, q: Int) -> Int [{
+    affirm size(after) = size(before);
+    affirm a >= 0; affirm a < size(before);
+    affirm b >= 0; affirm b < size(before);
+    affirm len >= 0; affirm len <= size(before);
+    affirm get(before, a) != q;
+    affirm get(before, b) != q;
+    affirm *after === set(set(*before, a, get(*before, b)), b, get(*before, a));
+}] [{
+    affirm intListHasPrefix(after, len, q) === intListHasPrefix(before, len, q);
+}] shrinks len {
+    if len = 0 {
+        h0a = intListHasPrefix(after, 0, q);
+        h0b = intListHasPrefix(before, 0, q);
+        return 0;
     };
-    d = sortIntsInPlace(&mut out);
-    return out;
+    ih = lemmaSwapPrefixEq(before, after, a, b, len - 1, q);
+    k = len - 1;
+    if k = b {
+        affirm get(after, k) = get(before, a);
+        affirm get(after, k) != q;
+        affirm get(before, k) != q;
+        ha = intListHasPrefix(after, len, q);
+        hb = intListHasPrefix(before, len, q);
+        return 0;
+    };
+    if k = a {
+        affirm get(after, k) = get(before, b);
+        affirm get(after, k) != q;
+        affirm get(before, k) != q;
+        ha = intListHasPrefix(after, len, q);
+        hb = intListHasPrefix(before, len, q);
+        return 0;
+    };
+    affirm get(after, k) = get(before, k);
+    ha = intListHasPrefix(after, len, q);
+    hb = intListHasPrefix(before, len, q);
+    return 0;
 };
-fn loopAssigned(fnInfo: &FnInfo, alias: &AliasEffects, regionSorted: &List<Int>) -> List<Int> ~ {
-    assigned = [];
-    for member in regionSorted {
-        blkIdx = blockIndexById(fnInfo, member);
-        if blkIdx >= 0 && blkIdx < size(&fnInfo.blocks) {
-            blk = get(&fnInfo.blocks, blkIdx);
-            n = size(&blk.lines);
-            if n > 0 {
-                for i in 0..n - 1 {
-                    row = get(&blk.lines, i);
-                    if wordIs(row, 0, "assign") {
-                        d = integerAt(row, 1);
-                        if d is Option::Some {
-                            assigned = pushUniqueInt(assigned, (d as Option::Some).value);
-                            for s in staleAfter(alias, true, (d as Option::Some).value) { assigned = pushUniqueInt(assigned, s); };
-                        };
-                        sr = swapRefRootTok(row);
-                        if sr is Option::Some {
-                            for w in writeReach(alias, (sr as Option::Some).value) { assigned = pushUniqueInt(assigned, w); };
-                        };
-                    } else if wordIs(row, 0, "peek") {
-                        d = integerAt(row, 1);
-                        if d is Option::Some { assigned = pushUniqueInt(assigned, (d as Option::Some).value); };
-                    } else if wordIs(row, 0, "assignref") {
-                        r = integerAt(row, 1);
-                        if r is Option::Some {
-                            for w in writeReach(alias, (r as Option::Some).value) { assigned = pushUniqueInt(assigned, w); };
-                        };
-                    };
-                };
-                term = get(&blk.lines, n - 1);
-                if wordIs(term, 0, "call") {
-                    call = parseCallTerm(term);
-                    if call.isCall {
-                        assigned = pushUniqueInt(assigned, call.dest);
-                        for s in staleAfter(alias, true, call.dest) { assigned = pushUniqueInt(assigned, s); };
-                    };
-                };
-            };
-            ccIdx = alias.callChanges.lookupIndex(&member);
-            if ccIdx >= 0 {
-                ccRef = alias.callChanges.valueRefAt(ccIdx);
-                for ci in 0..size(ccRef) { if ci < size(ccRef) { assigned = pushUniqueInt(assigned, get(*ccRef, ci)); }; };
-            };
+
+ghost fn lemmaSwapIntsHas(orig: &List<Int>, after: &List<Int>, a: Int, b: Int, q: Int) -> Int [{
+    affirm size(after) = size(orig);
+    affirm a >= 0; affirm a < size(orig);
+    affirm b >= 0; affirm b < size(orig);
+    affirm *after === set(set(*orig, a, get(*orig, b)), b, get(*orig, a));
+}] [{
+    affirm intListHas(after, q) === intListHas(orig, q);
+}] {
+    va = get(orig, a);
+    vb = get(orig, b);
+    if va = q {
+        da = lemmaHasPrefixAt(orig, a, size(orig), q);
+        db = lemmaHasPrefixAt(after, b, size(after), q);
+        h1 = intListHas(orig, q);
+        h2 = intListHas(after, q);
+        return 0;
+    };
+    if vb = q {
+        db = lemmaHasPrefixAt(orig, b, size(orig), q);
+        da = lemmaHasPrefixAt(after, a, size(after), q);
+        h1 = intListHas(orig, q);
+        h2 = intListHas(after, q);
+        return 0;
+    };
+    de = lemmaSwapPrefixEq(orig, after, a, b, size(orig), q);
+    h1 = intListHas(orig, q);
+    h2 = intListHas(after, q);
+    return 0;
+};
+
+fn swapIntsFor(xs: List<Int>, a: Int, b: Int, ghost query: &EffectQuery) -> List<Int> [{
+    affirm a >= 0; affirm a < size(xs);
+    affirm b >= 0; affirm b < size(xs);
+}] [{
+    affirm size(return) = size(xs);
+    affirm intListHas(return, query.local) === intListHas(xs, query.local);
+}] {
+    ghost orig = ghostCloneIntList(&xs);
+    va = get(&xs, a);
+    vb = get(&xs, b);
+    xs.set(a, vb);
+    xs.set(b, va);
+    ghost d = lemmaSwapIntsHas(&orig, &xs, a, b, query.local);
+    return xs;
+};
+
+fn siftDownIntsFor(xs: List<Int>, start: Int, end: Int, ghost query: &EffectQuery) -> List<Int> [{
+    affirm start >= 0;
+    affirm start < end;
+    affirm end <= size(xs);
+}] [{
+    affirm size(return) = size(xs);
+    affirm intListHas(return, query.local) === intListHas(xs, query.local);
+}] {
+    ghost orig = ghostCloneIntList(&xs);
+    n = size(&xs);
+    root = start;
+    while root < end - 1 - root [{
+        affirm root >= 0;
+        affirm root < end;
+        affirm end <= n;
+        affirm size(xs) = n;
+        affirm intListHas(xs, query.local) === intListHas(orig, query.local);
+    }] shrinks end - root {
+        child = root + root + 1;
+        right = child + 1;
+        best = child;
+        if right < end {
+            if get(&xs, child) < get(&xs, right) { best = right; };
         };
+        if best < 0 || best >= end { return xs; };
+        if get(&xs, root) >= get(&xs, best) { return xs; };
+        xs = swapIntsFor(xs, root, best, query);
+        root = best;
+    };
+    return xs;
+};
+
+fn sortIntListFor(xs: List<Int>, ghost query: &EffectQuery) -> List<Int> [{ }] [{
+    affirm size(return) = size(xs);
+    affirm intListHas(return, query.local) === intListHas(xs, query.local);
+}] {
+    ghost orig = ghostCloneIntList(&xs);
+    n = size(&xs);
+    if n <= 1 { return xs; };
+    cur = xs;
+    if n <= 16 {
+        i = 1;
+        while i < n [{
+            affirm i >= 1;
+            affirm i <= n;
+            affirm size(cur) = n;
+            affirm intListHas(cur, query.local) === intListHas(orig, query.local);
+        }] shrinks n - i {
+            j = i;
+            while j > 0 && get(&cur, j) < get(&cur, j - 1) [{
+                affirm j >= 0;
+                affirm j <= i;
+                affirm i < n;
+                affirm size(cur) = n;
+                affirm intListHas(cur, query.local) === intListHas(orig, query.local);
+            }] shrinks j {
+                cur = swapIntsFor(cur, j - 1, j, query);
+                j = j - 1;
+            };
+            i = i + 1;
+        };
+        return cur;
+    };
+    start = n / 2;
+    while start > 0 [{
+        affirm start >= 0;
+        affirm start <= n / 2;
+        affirm size(cur) = n;
+        affirm intListHas(cur, query.local) === intListHas(orig, query.local);
+    }] shrinks start {
+        start = start - 1;
+        cur = siftDownIntsFor(cur, start, n, query);
+    };
+    end = n;
+    while end > 1 [{
+        affirm end >= 1;
+        affirm end <= n;
+        affirm size(cur) = n;
+        affirm intListHas(cur, query.local) === intListHas(orig, query.local);
+    }] shrinks end {
+        end = end - 1;
+        cur = swapIntsFor(cur, 0, end, query);
+        cur = siftDownIntsFor(cur, 0, end, query);
+    };
+    return cur;
+};
+
+ghost fn lemmaCopyPrefixStep(prev: &List<Int>, after: &List<Int>, ks: &List<Int>, i: Int, v: Int, q: Int) -> Int [{
+    affirm i >= 0; affirm i < size(ks);
+    affirm size(prev) = i;
+    affirm v = get(ks, i);
+    affirm *after === ghostIntPush(*prev, v);
+    affirm intListHasPrefix(prev, i, q) === intListHasPrefix(ks, i, q);
+}] [{
+    affirm intListHasPrefix(after, i + 1, q) === intListHasPrefix(ks, i + 1, q);
+}] {
+    ep = ghostIntPush(ghostCloneIntList(prev), v);
+    affirm *after === ep;
+    dp = lemmaHasPrefixPush(prev, after, v, i, q);
+    ha = intListHasPrefix(after, i + 1, q);
+    hk = intListHasPrefix(ks, i + 1, q);
+    if v = q {
+        affirm get(after, i) = q;
+        affirm ha === true;
+        affirm hk === true;
+        return 0;
+    };
+    affirm get(after, i) != q;
+    affirm ha === intListHasPrefix(after, i, q);
+    affirm hk === intListHasPrefix(ks, i, q);
+    return 0;
+};
+
+fn sortedIntsFor(set: &HashSet<Int>, ghost query: &EffectQuery) -> List<Int> [{ }] [{
+    affirm size(return) = HashSet::size(set);
+    affirm intListHas(return, query.local) === intListHas(HashSet::keyList(set), query.local);
+}] {
+    ks = set.keyList();
+    n = size(ks);
+    let out: List<Int> = List::withCapacity(n);
+    i = 0;
+    ghost h0o = intListHasPrefix(&out, 0, query.local);
+    ghost h0k = intListHasPrefix(ks, 0, query.local);
+    while i < n [{
+        affirm i >= 0;
+        affirm i <= n;
+        affirm n = size(ks);
+        affirm size(out) = i;
+        affirm intListHasPrefix(out, i, query.local) === intListHasPrefix(ks, i, query.local);
+    }] shrinks n - i {
+        v = get(ks, i);
+        ghost prev = ghostCloneIntList(&out);
+        out.push(v);
+        ghost ep = ghostIntPush(ghostCloneIntList(&prev), v);
+        affirm out === ep;
+        ghost dc = lemmaCopyPrefixStep(&prev, &out, ks, i, v, query.local);
+        i = i + 1;
+    };
+    ghost hOut = ghostIntListHas(&out, query.local);
+    ghost hKs = ghostIntListHas(ks, query.local);
+    return sortIntListFor(out, query);
+};
+
+fn sortedInts(set: &HashSet<Int>) -> List<Int> [{ }] [{
+    affirm size(return) = HashSet::size(set);
+}] {
+    ghost q = EffectQuery { local: 0 };
+    return sortedIntsFor(set, &q);
+};
+
+fn loopAssignedSwapRef(assigned: List<Int>, alias: &AliasEffects, row: &List<Token>, ghost q1: &EffectQuery, ghost q2: &EffectQuery) -> List<Int> [{ }] [{
+    affirm intListHas(assigned, q1.local) === true => intListHas(return, q1.local) === true;
+    affirm intListHas(assigned, q2.local) === true => intListHas(return, q2.local) === true;
+}] ~ {
+    sr = swapRefRootTok(row);
+    if sr is Option::Some {
+        target = writeTarget(alias, (sr as Option::Some).value);
+        reached = writeReachFromTarget(alias, &target);
+        out = pushUniqueIntListFor2(assigned, &reached, q1, q2);
+        return out;
     };
     return assigned;
+};
+
+fn loopAssignedRow(assigned: List<Int>, alias: &AliasEffects, row: &List<Token>, ghost query: &EffectQuery) -> List<Int> [{ }] [{
+    affirm intListHas(assigned, query.local) === true => intListHas(return, query.local) === true;
+}] ~ {
+    if wordIs(row, 0, "assign") {
+        d = integerAt(row, 1);
+        if d is Option::Some {
+            dv = (d as Option::Some).value;
+            ghost prev0 = ghostCloneIntList(&assigned);
+            out = pushUniqueInt(assigned, dv);
+            ghost dp0 = lemmaPushUniqueIntPreserves(&prev0, &out, dv, query.local);
+            stale = staleAfter(alias, true, dv);
+            ghost qDest = EffectQuery { local: dv };
+            out = pushUniqueIntListFor2(out, &stale, query, &qDest);
+            affirm intListHas(out, dv) === true;
+            out = loopAssignedSwapRef(out, alias, row, query, &qDest);
+            affirm intListHas(out, dv) === true;
+            return out;
+        };
+        return loopAssignedSwapRef(assigned, alias, row, query, query);
+    };
+    if wordIs(row, 0, "peek") {
+        d = integerAt(row, 1);
+        if d is Option::Some {
+            dv = (d as Option::Some).value;
+            ghost prev1 = ghostCloneIntList(&assigned);
+            out = pushUniqueInt(assigned, dv);
+            ghost dp1 = lemmaPushUniqueIntPreserves(&prev1, &out, dv, query.local);
+            affirm intListHas(out, dv) === true;
+            return out;
+        };
+        return assigned;
+    };
+    if wordIs(row, 0, "assignref") {
+        r = integerAt(row, 1);
+        if r is Option::Some {
+            target = writeTarget(alias, (r as Option::Some).value);
+            reached = writeReachFromTarget(alias, &target);
+            ghost qRoot = EffectQuery { local: target.place.root };
+            out = pushUniqueIntListFor2(assigned, &reached, query, &qRoot);
+            affirm intListHas(out, target.place.root) === true;
+            return out;
+        };
+        return assigned;
+    };
+    return assigned;
+};
+
+fn loopAssignedCallChanges(assigned: List<Int>, alias: &AliasEffects, member: Int, ghost query: &EffectQuery) -> List<Int> [{ }] [{
+    affirm intListHas(assigned, query.local) === true => intListHas(return, query.local) === true;
+    affirm mapEntryOf(HashMap::entryList(alias.callChanges), member) < size(HashMap::entryList(alias.callChanges)) => intListHas(get(HashMap::entryList(alias.callChanges), mapEntryOf(HashMap::entryList(alias.callChanges), member)).value, query.local) === true => intListHas(return, query.local) === true;
+}] {
+    ghost dk = lemmaMapKey(&alias.callChanges, &member);
+    ccIdx = alias.callChanges.lookupIndex(&member);
+    if ccIdx >= 0 {
+        ccRef = alias.callChanges.valueRefAt(ccIdx);
+        return pushUniqueIntListFor(assigned, ccRef, query);
+    };
+    return assigned;
+};
+
+fn loopAssignedTerm(assigned: List<Int>, alias: &AliasEffects, term: &List<Token>, ghost query: &EffectQuery) -> List<Int> [{ }] [{
+    affirm intListHas(assigned, query.local) === true => intListHas(return, query.local) === true;
+}] ~ {
+    out = assigned;
+    if wordIs(term, 0, "call") {
+        call = parseCallTerm(term);
+        if call.isCall {
+            ghost prevC = ghostCloneIntList(&out);
+            out = pushUniqueInt(out, call.dest);
+            ghost dpC = lemmaPushUniqueIntPreserves(&prevC, &out, call.dest, query.local);
+            stale = staleAfter(alias, true, call.dest);
+            ghost qDest = EffectQuery { local: call.dest };
+            out = pushUniqueIntListFor2(out, &stale, query, &qDest);
+            affirm intListHas(out, call.dest) === true;
+            return out;
+        };
+    };
+    return out;
+};
+
+fn loopAssignedBlock(assigned: List<Int>, fnInfo: &FnInfo, alias: &AliasEffects, member: Int, ghost query: &EffectQuery) -> List<Int> [{ }] [{
+    affirm intListHas(assigned, query.local) === true => intListHas(return, query.local) === true;
+}] ~ {
+    ghost orig = ghostCloneIntList(&assigned);
+    out = assigned;
+    blkIdx = blockIndexById(fnInfo, member);
+    if blkIdx < 0 || blkIdx >= size(&fnInfo.blocks) { return out; };
+    blk = get(&fnInfo.blocks, blkIdx);
+    n = size(&blk.lines);
+    if n = 0 { return loopAssignedCallChanges(out, alias, member, query); };
+    i = 0;
+    while i < n - 1 [{
+        affirm i >= 0;
+        affirm i <= n - 1;
+        affirm n = size(blk.lines);
+        affirm intListHas(orig, query.local) === true => intListHas(out, query.local) === true;
+    }] ~ {
+        out = loopAssignedRow(out, alias, get(&blk.lines, i), query);
+        i = i + 1;
+    };
+    out = loopAssignedTerm(out, alias, get(&blk.lines, n - 1), query);
+    return loopAssignedCallChanges(out, alias, member, query);
+};
+
+fn loopAssignedFrom(initial: List<Int>, fnInfo: &FnInfo, alias: &AliasEffects, regionSorted: &List<Int>, ghost query: &EffectQuery) -> List<Int> [{ }] [{
+    affirm intListHas(initial, query.local) === true => intListHas(return, query.local) === true;
+}] ~ {
+    ghost orig = ghostCloneIntList(&initial);
+    assigned = initial;
+    n = size(regionSorted);
+    i = 0;
+    while i < n [{
+        affirm i >= 0;
+        affirm i <= n;
+        affirm n = size(regionSorted);
+        affirm intListHas(orig, query.local) === true => intListHas(assigned, query.local) === true;
+    }] ~ {
+        assigned = loopAssignedBlock(assigned, fnInfo, alias, get(regionSorted, i), query);
+        i = i + 1;
+    };
+    return assigned;
+};
+
+fn loopAssigned(fnInfo: &FnInfo, alias: &AliasEffects, regionSorted: &List<Int>) -> List<Int> ~ {
+    ghost q = EffectQuery { local: 0 };
+    return loopAssignedFrom([], fnInfo, alias, regionSorted, &q);
+};
+
+ghost fn boolAndNot(a: Bool, b: Bool) -> Bool [{ }] [{
+    affirm a === true => b === false => return === true;
+    affirm a === false => return === false;
+    affirm b === true => return === false;
+    affirm return === true => a === true;
+    affirm return === true => b === false;
+}] {
+    if a && !b { return true; };
+    return false;
+};
+
+ghost fn lemmaHavocPushStep(prev: &List<Int>, after: &List<Int>, assigned: &List<Int>, heldOnly: &List<Int>, i: Int, l: Int, q: Int) -> Int [{
+    affirm i >= 0; affirm i < size(assigned);
+    affirm l = get(assigned, i);
+    affirm intListHas(heldOnly, l) === false;
+    affirm *after === ghostIntPush(*prev, l);
+    affirm intListHas(prev, q) === boolAndNot(intListHasPrefix(assigned, i, q), intListHas(heldOnly, q));
+}] [{
+    affirm intListHas(after, q) === boolAndNot(intListHasPrefix(assigned, i + 1, q), intListHas(heldOnly, q));
+}] {
+    ep = ghostIntPush(ghostCloneIntList(prev), l);
+    affirm *after === ep;
+    n0 = size(prev);
+    affirm size(after) = n0 + 1;
+    affirm get(after, n0) = l;
+    dp = lemmaHasPrefixPush(prev, after, l, n0, q);
+    hp = intListHasPrefix(after, size(after), q);
+    hPrev = intListHas(prev, q);
+    hAfter = intListHas(after, q);
+    hA1 = intListHasPrefix(assigned, i + 1, q);
+    hHQ = intListHas(heldOnly, q);
+    if l = q {
+        da = lemmaHasPrefixAt(after, n0, size(after), q);
+        b = boolAndNot(hA1, hHQ);
+        return 0;
+    };
+    affirm get(after, size(after) - 1) != q;
+    affirm hp === intListHasPrefix(after, n0, q);
+    affirm hAfter === hPrev;
+    b2 = boolAndNot(hA1, hHQ);
+    return 0;
+};
+
+ghost fn lemmaHavocSkipStep(havocked: &List<Int>, assigned: &List<Int>, heldOnly: &List<Int>, i: Int, l: Int, q: Int) -> Int [{
+    affirm i >= 0; affirm i < size(assigned);
+    affirm l = get(assigned, i);
+    affirm intListHas(heldOnly, l) === true;
+    affirm intListHas(havocked, q) === boolAndNot(intListHasPrefix(assigned, i, q), intListHas(heldOnly, q));
+}] [{
+    affirm intListHas(havocked, q) === boolAndNot(intListHasPrefix(assigned, i + 1, q), intListHas(heldOnly, q));
+}] {
+    hA0 = intListHasPrefix(assigned, i, q);
+    hA1 = intListHasPrefix(assigned, i + 1, q);
+    hHQ = intListHas(heldOnly, q);
+    if l = q {
+        b0 = boolAndNot(hA0, hHQ);
+        b1 = boolAndNot(hA1, hHQ);
+        return 0;
+    };
+    affirm hA1 === hA0;
+    b2 = boolAndNot(hA1, hHQ);
+    return 0;
+};
+
+fn buildLoopHavockedFor(assigned: &List<Int>, heldOnly: &List<Int>, ghost query: &EffectQuery) -> List<Int> [{ }] [{
+    affirm intListHas(assigned, query.local) === true => intListHas(heldOnly, query.local) === false => intListHas(return, query.local) === true;
+    affirm intListHas(heldOnly, query.local) === true => intListHas(return, query.local) === false;
+    affirm intListHas(return, query.local) === true => intListHas(assigned, query.local) === true;
+    affirm intListHas(return, query.local) === true => intListHas(heldOnly, query.local) === false;
+}] {
+    let havocked: List<Int> = [];
+    n = size(assigned);
+    i = 0;
+    ghost h0 = intListHasPrefix(assigned, 0, query.local);
+    ghost hOutPre0 = intListHasPrefix(&havocked, 0, query.local);
+    ghost hOut0 = ghostIntListHas(&havocked, query.local);
+    ghost hHeldQ = ghostIntListHas(heldOnly, query.local);
+    ghost bInit = boolAndNot(h0, hHeldQ);
+    while i < n [{
+        affirm i >= 0;
+        affirm i <= n;
+        affirm n = size(assigned);
+        affirm intListHas(havocked, query.local) === boolAndNot(intListHasPrefix(assigned, i, query.local), intListHas(heldOnly, query.local));
+    }] shrinks n - i {
+        l = get(assigned, i);
+        inHeld = intListHas(heldOnly, l);
+        if inHeld {
+            ghost dk = lemmaHavocSkipStep(&havocked, assigned, heldOnly, i, l, query.local);
+        } else {
+            ghost prev = ghostCloneIntList(&havocked);
+            havocked.push(l);
+            ghost ep = ghostIntPush(ghostCloneIntList(&prev), l);
+            affirm havocked === ep;
+            ghost ds = lemmaHavocPushStep(&prev, &havocked, assigned, heldOnly, i, l, query.local);
+        };
+        i = i + 1;
+    };
+    ghost hAll = ghostIntListHas(assigned, query.local);
+    ghost bEnd = boolAndNot(intListHasPrefix(assigned, n, query.local), ghostIntListHas(heldOnly, query.local));
+    return havocked;
+};
+
+fn buildLoopHavocked(assigned: &List<Int>, heldOnly: &List<Int>) -> List<Int> [{ }] [{ }] {
+    ghost q = EffectQuery { local: 0 };
+    return buildLoopHavockedFor(assigned, heldOnly, &q);
 };
 fn isHeldParam(held: &List<HeldParam>, param: Int) -> Bool ~ {
     for h in held { if h.localId = param { return true; }; };
@@ -1147,15 +1581,10 @@ fn encodeLoopCore(
     loopDefinedRef = if daIdx >= 0 { defAssigned.valueRefAt(daIdx) } else { &emptyDefSet };
     rebound = loopReboundViews(&refs.alias, loopDefinedRef, &assigned);
     heldOnly = loopHeldOnly(&penv.storage, &penv.table, &penv.functions, fnInfo, &refs.alias, &regionSorted, loopDefinedRef, &assigned);
-    havocked = [];
-    for l in &assigned {
-        if !intListHas(&heldOnly, l) { havocked.push(l); };
-    };
+    havocked = buildLoopHavocked(&assigned, &heldOnly);
     if (*lifetimes).enabled {
         ltHavocs = lifetimeLoopHavocs(lifetimes, &assigned);
-        for lh in &ltHavocs {
-            if !intListHas(&havocked, lh) { havocked.push(lh); };
-        };
+        havocked = pushUniqueIntList(havocked, &ltHavocs);
     };
 
     if !spec.hasTerm { return rejectedLoopCore(extra, withCondition); };
@@ -1272,7 +1701,6 @@ fn encodeLoopCore(
     if !rebAcc.ok { return rejectedLoopCore(heldExtra, rebAcc.state); };
     rebSteps = rebAcc.steps;
     rebState = rebAcc.state;
-    reboundSteps = appendSteps(heldSteps, &rebSteps);
 
     typeAcc = TypedSteps { ok: true, extra: heldExtra, steps: [], state: rebState };
     for loc in &assigned {
@@ -1291,7 +1719,8 @@ fn encodeLoopCore(
     expClauses = expanded.clauses;
 
     invEnv = definitionEnvSplit(penv, clone(spec.env), &typeState);
-    invAcc = InvariantAcc { ok: true, extra: expExtra, checks: [], assumptions: appendSteps(reboundSteps, &typeStepsOut), state: typeState };
+    // Effect order: held-only havocs -> dependent view rebindings -> type facts -> invariant assumptions.
+    invAcc = InvariantAcc { ok: true, extra: expExtra, checks: [], assumptions: assembleLoopAssumptions(heldSteps, &rebSteps, &typeStepsOut), state: typeState };
     for cid in &expClauses {
         invAcc = encodeInvariantClause(penv, &invEnv, cid, invAcc);
     };
@@ -1433,4 +1862,127 @@ fn encodeLoopCfg(
         zero: core.zeroRef,
     };
     return LoopEncoding { ok: true, extra: core.extra, checkNotes: core.checkNotes, ending: ending, state: core.state };
+};
+
+// Reachable legal controls (erased via ghost fn) exercising D3b membership preservation,
+// sort preservation, heldOnly/havocked partition, and exact effect-step ordering.
+ghost fn verifyD3bMembershipControl() -> Int [{ }] [{ affirm return = 0; }] {
+    qDirect = EffectQuery { local: 2 };
+    qCallRoot = EffectQuery { local: 5 };
+
+    // Direct store (2) + known direct-call root (5) + held-only (9), excluding sibling (7).
+    let a0: List<Int> = [];
+    hp0 = intListHasPrefix(&a0, 0, 7);
+    h0 = intListHas(&a0, 7);
+    affirm h0 === false;
+    a1 = pushUniqueInt(ghostCloneIntList(&a0), 2);
+    affirm intListHas(a1, 2) === true;
+    d1 = lemmaPushUniqueIntPreserves(&a0, &a1, 2, 7);
+    affirm intListHas(a1, 7) === false;
+
+    callRoots = [5, 9];
+    dC5 = lemmaHasPrefixAt(&callRoots, 0, 2, 5);
+    hC5 = intListHas(&callRoots, 5);
+    affirm hC5 === true;
+    a2 = pushUniqueIntListFor2(a1, &callRoots, &qDirect, &qCallRoot);
+    affirm intListHas(a2, 2) === true;
+    affirm intListHas(a2, 5) === true;
+
+    // Verify membership preservation across sorting for both direct store (2) and direct-call root (5).
+    aSortedDirect = sortIntListFor(ghostCloneIntList(&a2), &qDirect);
+    affirm intListHas(aSortedDirect, 2) === true;
+    aSortedCall = sortIntListFor(a2, &qCallRoot);
+    affirm intListHas(aSortedCall, 5) === true;
+    return 0;
+};
+
+ghost fn verifyD3bPartitionControl() -> Int [{ }] [{ affirm return = 0; }] {
+    qDirect = EffectQuery { local: 2 };
+    qCallRoot = EffectQuery { local: 5 };
+    qHeld = EffectQuery { local: 9 };
+
+    assigned = [2, 5, 9];
+    dA2 = lemmaHasPrefixAt(&assigned, 0, 3, 2);
+    hA2 = intListHas(&assigned, 2);
+    affirm hA2 === true;
+    dA5 = lemmaHasPrefixAt(&assigned, 1, 3, 5);
+    hA5 = intListHas(&assigned, 5);
+    affirm hA5 === true;
+
+    held = [9];
+    hpH02 = intListHasPrefix(&held, 0, 2);
+    hpH12 = intListHasPrefix(&held, 1, 2);
+    hH2 = intListHas(&held, 2);
+    affirm hH2 === false;
+    hpH05 = intListHasPrefix(&held, 0, 5);
+    hpH15 = intListHasPrefix(&held, 1, 5);
+    hH5 = intListHas(&held, 5);
+    affirm hH5 === false;
+    dH9 = lemmaHasPrefixAt(&held, 0, 1, 9);
+    hH9 = intListHas(&held, 9);
+    affirm hH9 === true;
+
+    hDirect = buildLoopHavockedFor(&assigned, &held, &qDirect);
+    affirm intListHas(hDirect, 2) === true;
+    hCall = buildLoopHavockedFor(&assigned, &held, &qCallRoot);
+    affirm intListHas(hCall, 5) === true;
+    hHeld = buildLoopHavockedFor(&assigned, &held, &qHeld);
+    affirm intListHas(hHeld, 9) === false;
+    return 0;
+};
+
+fn assembleLoopAssumptionsFor(
+    heldSteps: List<EncStep>,
+    rebSteps: &List<EncStep>,
+    typeStepsOut: &List<EncStep>,
+    ghost query: &StepIdxQuery
+) -> List<EncStep> [{ }] [{
+    affirm size(return) = size(heldSteps) + size(rebSteps) + size(typeStepsOut);
+    affirm query.idx >= 0 => query.idx < size(heldSteps) => get(return, query.idx) === get(heldSteps, query.idx);
+    affirm query.idx >= size(heldSteps) => query.idx < size(heldSteps) + size(rebSteps) => get(return, query.idx) === get(rebSteps, query.idx - size(heldSteps));
+    affirm query.idx >= size(heldSteps) + size(rebSteps) => query.idx < size(heldSteps) + size(rebSteps) + size(typeStepsOut) => get(return, query.idx) === get(typeStepsOut, query.idx - (size(heldSteps) + size(rebSteps)));
+}] {
+    reboundSteps = appendStepsFor(heldSteps, rebSteps, query);
+    return appendStepsFor(reboundSteps, typeStepsOut, query);
+};
+
+fn assembleLoopAssumptions(
+    heldSteps: List<EncStep>,
+    rebSteps: &List<EncStep>,
+    typeStepsOut: &List<EncStep>
+) -> List<EncStep> [{ }] [{
+    affirm size(return) = size(heldSteps) + size(rebSteps) + size(typeStepsOut);
+}] {
+    ghost q = StepIdxQuery { idx: 0 };
+    return assembleLoopAssumptionsFor(heldSteps, rebSteps, typeStepsOut, &q);
+};
+
+ghost fn verifyD3bEffectOrderControl() -> Int [{ }] [{ affirm return = 0; }] {
+    // Direct check on production `assembleHavocOneSteps`: old-value snapshot (0) -> havoc (1) -> dependent view rebind (2).
+    let emptySteps: List<EncStep> = [];
+    viewSteps = [assignStep(3, localRef(2))];
+    hav = assembleHavocOneSteps([], 10, 2, &emptySteps, &emptySteps, &viewSteps);
+    affirm size(hav) = 3;
+    affirm get(hav, 0).step === ExecutionStep::Assign { local: 10, value: ValueRef::Local { local: 2 } };
+    affirm get(hav, 1).step === ExecutionStep::Havoc { local: 2 };
+
+    // Direct check on production `assembleLoopAssumptionsFor` & `stripEncStepsFor`:
+    // heldSteps (0..2) -> rebSteps (2..3) -> typeSteps (3..4).
+    held = [assignStep(10, localRef(2)), havocStep(2)];
+    typeS = [assignStep(11, localRef(2))];
+    q0 = StepIdxQuery { idx: 0 };
+    q1 = StepIdxQuery { idx: 1 };
+    q2 = StepIdxQuery { idx: 2 };
+    q3 = StepIdxQuery { idx: 3 };
+    m0 = assembleLoopAssumptionsFor(held, &viewSteps, &typeS, &q0);
+    affirm get(m0, 0).step === ExecutionStep::Assign { local: 10, value: ValueRef::Local { local: 2 } };
+    m1 = assembleLoopAssumptionsFor([assignStep(10, localRef(2)), havocStep(2)], &viewSteps, &typeS, &q1);
+    affirm get(m1, 1).step === ExecutionStep::Havoc { local: 2 };
+    m2 = assembleLoopAssumptionsFor([assignStep(10, localRef(2)), havocStep(2)], &viewSteps, &typeS, &q2);
+    affirm get(m2, 2).step === ExecutionStep::Assign { local: 3, value: ValueRef::Local { local: 2 } };
+    m3 = assembleLoopAssumptionsFor([assignStep(10, localRef(2)), havocStep(2)], &viewSteps, &typeS, &q3);
+    affirm get(m3, 3).step === ExecutionStep::Assign { local: 11, value: ValueRef::Local { local: 2 } };
+    wire2 = stripEncStepsFor(&m2, &q2);
+    affirm get(wire2, 2) === ExecutionStep::Assign { local: 3, value: ValueRef::Local { local: 2 } };
+    return 0;
 };

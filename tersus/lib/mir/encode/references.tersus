@@ -22,7 +22,7 @@ import mir::encode::composites {
     TypedSteps, bindEnvEntry, maybeAssumeMakeDataVariant, typeFacts, typeSteps, validOperand
 };
 import mir::encode::contracts {
-    RuleState, appendSteps, contractClauses, contractSteps, definitionEnvSplit
+    RuleState, appendSteps, appendStepsFor, appendStepsFor2, contractClauses, contractSteps, definitionEnvSplit
 };
 import mir::encode::proofs { refOperandTokens };
 import mir::encode::sequencefacts { proofBuiltin };
@@ -33,9 +33,9 @@ import mir::encode::types {
     fieldTypeLookup, fieldsOfRef, holdsInteriorMut, holdsMutRef, holdsRef, invariantSplitEnv, isMutRef, listElement, listHasString, lookupInvariantClauses, pushDeclFields, scalarType, tableBaseName, tupleElemTypes, typeKey, unref, variantFamily, variantFamilyStr
 };
 import mir::encode::wire {
-    BuildState, CtorFieldId, EncStep, FnInfo, FnTable, LocalInfo, SplitEnv, StepsResult, StorageInfo, ValidatorSymbol,
+    BuildState, CtorFieldId, EncStep, FnInfo, FnTable, LocalInfo, SplitEnv, StepIdxQuery, StepsResult, StorageInfo, ValidatorSymbol,
     applyBuiltinStep, applySymStep, assignStep, assumeStep, bindSplitLocal, bindSplitOldLocal, fnTableIndex,
-    freshLocal, havocStep, internSymbol, localRef, operandAt, prependCtorFields,
+    freshLocal, ghostStepIdxAt, havocStep, internSymbol, localRef, operandAt, prependCtorFields,
     splitNameValue, splitTermItems, splitTermView, termRef
 };
 
@@ -679,7 +679,11 @@ fn viewsThrough(alias: &AliasEffects, root: Int) -> List<ViewBinding> ~ {
     };
     return out;
 };
-fn bindView(view: &ViewBinding, acc: StepsResult) -> StepsResult ~ {
+fn bindView(view: &ViewBinding, acc: StepsResult) -> StepsResult [{ }] [{
+    affirm return.ok === true => size(return.steps) > size(acc.steps);
+    affirm return.ok === true => get(return.steps, size(return.steps) - 1).step is ExecutionStep::Assign;
+    affirm return.ok === true => (get(return.steps, size(return.steps) - 1).step as ExecutionStep::Assign).local = view.refLocal;
+}] ~ {
     if !acc.ok { return acc; };
     pr = placeRefOf(false, localRef(view.top), &view.steps, acc.state);
     if !pr.ok { return StepsResult { ok: false, steps: acc.steps, state: pr.state }; };
@@ -687,7 +691,9 @@ fn bindView(view: &ViewBinding, acc: StepsResult) -> StepsResult ~ {
     steps.push(assignStep(view.refLocal, pr.value));
     return StepsResult { ok: true, steps: steps, state: pr.state };
 };
-fn maybeBindView(hasDefined: Bool, defined: &HashSet<Int>, view: &ViewBinding, acc: StepsResult) -> StepsResult ~ {
+fn maybeBindView(hasDefined: Bool, defined: &HashSet<Int>, view: &ViewBinding, acc: StepsResult) -> StepsResult [{ }] [{
+    affirm return.ok === true => size(return.steps) >= size(acc.steps);
+}] ~ {
     if !acc.ok { return acc; };
     if hasDefined && !defined.contains(&view.refLocal) { return acc; };
     return bindView(view, acc);
@@ -1836,6 +1842,29 @@ fn maybeObsTypeSteps(
     tf = typeSteps(penv, fnInfo, local, TypedSteps { ok: true, extra: extra, steps: [], state: state });
     return TypedStepsAcc { ok: tf.ok, extra: tf.extra, steps: tf.steps, state: tf.state };
 };
+fn assembleHavocOneSteps(
+    accSteps: List<EncStep>,
+    oldLocal: Int,
+    local: Int,
+    skSteps: &List<EncStep>,
+    tfSteps: &List<EncStep>,
+    rebSteps: &List<EncStep>
+) -> List<EncStep> [{ }] [{
+    affirm size(return) = size(accSteps) + 2 + size(skSteps) + size(tfSteps) + size(rebSteps);
+    affirm get(return, size(accSteps)).step === ExecutionStep::Assign { local: oldLocal, value: ValueRef::Local { local: local } };
+    affirm get(return, size(accSteps)).step is ExecutionStep::Assign;
+    affirm get(return, size(accSteps) + 1).step === ExecutionStep::Havoc { local: local };
+}] {
+    ghost qSave = ghostStepIdxAt(&accSteps, 0);
+    ghost qHavoc = ghostStepIdxAt(&accSteps, 1);
+    steps = accSteps;
+    steps.push(assignStep(oldLocal, localRef(local)));
+    steps.push(havocStep(local));
+    steps = appendStepsFor2(steps, skSteps, &qSave, &qHavoc);
+    steps = appendStepsFor2(steps, tfSteps, &qSave, &qHavoc);
+    steps = appendStepsFor2(steps, rebSteps, &qSave, &qHavoc);
+    return steps;
+};
 fn havocOne(
     penv: &ProgramEnv,
     ctx: &RefContext,
@@ -1852,7 +1881,6 @@ fn havocOne(
     obs = observed(ctx, &accState, local);
     alloc = freshLocal(accState);
     oldLocal = alloc.id;
-    save = assignStep(oldLocal, localRef(local));
     sk = maybeShapeKept(penv, ctx, fnInfo, local, localRef(oldLocal), alloc.state);
     if !sk.ok { return badTypedSteps(accExtra, sk.state); };
     skSteps = sk.steps;
@@ -1864,10 +1892,7 @@ fn havocOne(
     tfState = tf.state;
     reb = rebindThrough(&ctx.alias, hasDefined, defined, local, tfState);
     if !reb.ok { return badTypedSteps(tfExtra, reb.state); };
-    steps = accSteps; steps.push(save); steps.push(havocStep(local));
-    steps = appendSteps(steps, &skSteps);
-    steps = appendSteps(steps, &tfSteps);
-    steps = appendSteps(steps, &reb.steps);
+    steps = assembleHavocOneSteps(accSteps, oldLocal, local, &skSteps, &tfSteps, &reb.steps);
     return TypedStepsAcc { ok: true, extra: tfExtra, steps: steps, state: reb.state };
 };
 fn havocIfDefined(
@@ -2548,12 +2573,22 @@ fn reassignedParamsWith(
     };
     return out;
 };
-fn entryOldAndReassignedSteps(fnInfo: &FnInfo, reassigned: &List<ReassignedParam>, b0: BuildState) -> ParamSnapshotMap ~ {
+fn entryOldAndReassignedSteps(fnInfo: &FnInfo, reassigned: &List<ReassignedParam>, b0: BuildState) -> ParamSnapshotMap [{ }] [{
+    affirm return.state.nextTempLocal = b0.nextTempLocal + size(return.steps);
+}] ~ {
     let oldLocals: HashMap<Int, Int> = HashMap::new();
     let reassignedLocals: HashMap<Int, Int> = HashMap::new();
-    out = [];
+    let out: List<EncStep> = [];
     st = b0;
-    for p in &fnInfo.params {
+    nParams = size(&fnInfo.params);
+    pi = 0;
+    while pi < nParams [{
+        affirm pi >= 0;
+        affirm pi <= nParams;
+        affirm nParams = size(fnInfo.params);
+        affirm st.nextTempLocal = b0.nextTempLocal + size(out);
+    }] ~ {
+        p = get(&fnInfo.params, pi);
         p5i71 = fnInfo.locals.lookupIndex(&p);
         if p5i71 >= 0 {
             d = clone(*fnInfo.locals.valueRefAt(p5i71));
@@ -2564,12 +2599,22 @@ fn entryOldAndReassignedSteps(fnInfo: &FnInfo, reassigned: &List<ReassignedParam
                 out.push(assignStep(alloc.id, localRef(p)));
             };
         };
+        pi = pi + 1;
     };
-    for r in reassigned {
+    nReas = size(reassigned);
+    ri = 0;
+    while ri < nReas [{
+        affirm ri >= 0;
+        affirm ri <= nReas;
+        affirm nReas = size(reassigned);
+        affirm st.nextTempLocal = b0.nextTempLocal + size(out);
+    }] ~ {
+        r = get(reassigned, ri);
         alloc = freshLocal(st);
         st = alloc.state;
         reassignedLocals.insert(r.local, alloc.id);
         out.push(assignStep(alloc.id, localRef(r.local)));
+        ri = ri + 1;
     };
     return ParamSnapshotMap { oldLocals: oldLocals, reassignedLocals: reassignedLocals, steps: out, state: st };
 };
