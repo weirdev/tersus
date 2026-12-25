@@ -33,7 +33,7 @@ import mir::encode::types {
     SharedEnvData, TypeTable, TypeDeclInfo, FieldSpec, FieldStep,
     buildSharedEnvData, splitEnvLookup, typeKey,
     referenceType, isMutRef, unref, scalarType, listElement, boxContent,
-    fieldsOfRef, fieldTypeLookup, fieldPaths, holdsInteriorMut, holdsMutRef, holdsRef, holdsRefStored, isDynMutHolderTy,
+    fieldsOfRef, fieldTypeLookup, fieldPaths, holdsInteriorMut, holdsMutRef, holdsRef, holdsRefStored, holdsSharedInteriorMut, isDynMutHolderTy,
     tupleElemTypes, typeContainsReferences, listHasString
 };
 
@@ -98,7 +98,10 @@ fn noValidationUses() -> ValidationUses ~ {
     return ValidationUses { ok: true, observed: false, locals: [] };
 };
 fn useValidationOperand(op: &List<Token>, uses: ValidationUses) -> ValidationUses ~ {
-    return ValidationUses { observed: true, locals: addLocalUse(uses.locals, operandLocalTok(op)), ..uses };
+    uses.observed = true;
+    oldLocs = mem::replace(&mut uses.locals, []);
+    uses.locals = addLocalUse(oldLocs, operandLocalTok(op));
+    return uses;
 };
 fn validationTermUses(base: &List<AstNode>, extra: &List<AstNode>, sharedData: &List<SharedEnvData>, env: &SplitEnv, bound: &List<String>, id: Int, uses: ValidationUses) -> ValidationUses ~ {
     if !uses.ok { return uses; };
@@ -138,12 +141,12 @@ fn validationTermUses(base: &List<AstNode>, extra: &List<AstNode>, sharedData: &
         },
         PackTerm::Constant { v: v } => { return uses; },
         // exprToProof is undefined for IfExpr and BlockExpr.
-        PackTerm::Other => { return ValidationUses { ok: false, ..uses }; },
+        PackTerm::Other => { uses.ok = false; return uses; },
     };
 };
 fn addSharedValidationUses(sd: &SharedEnvData, own: &List<EnvEntry>, out: ValidationUses) -> ValidationUses ~ {
     if size(&sd.entries) > 0 {
-        out = ValidationUses { observed: true, ..out };
+        out.observed = true;
     };
     if sd.hasCopy {
         for entry in &sd.entries {
@@ -158,7 +161,7 @@ fn validationUses(base: &List<AstNode>, extra: &List<AstNode>, sharedData: &List
     snId1 = splitValidationAt(base, extra, id);
     if snId1 >= 0 && snId1 < size(base) + size(extra) {
         node = splitNodeRef(base, extra, snId1);
-        if !((*node) is AstNode::Validation) { return ValidationUses { ok: false, ..uses }; };
+        if !((*node) is AstNode::Validation) { uses.ok = false; return uses; };
         v = ((*node) as AstNode::Validation).value;
         let bound: List<String> = [];
         match v {
@@ -174,11 +177,11 @@ fn validationUses(base: &List<AstNode>, extra: &List<AstNode>, sharedData: &List
                 return out;
             },
         };
-    } else { return ValidationUses { ok: false, ..uses }; };
+    } else { uses.ok = false; return uses; };
 };
 fn validationClauseUses(base: &List<AstNode>, extra: &List<AstNode>, sharedData: &List<SharedEnvData>, env: &SplitEnv, id: Int, uses: ValidationUses) -> ValidationUses ~ {
     payload = splitStatementAt(base, extra, id);
-    if !(payload is AstStatement::Block) { return ValidationUses { ok: false, ..uses }; };
+    if !(payload is AstStatement::Block) { uses.ok = false; return uses; };
     out = uses;
     for clause in splitListItems(base, extra, (payload as AstStatement::Block).xs) {
         out = validationUses(base, extra, sharedData, env, clause, out);
@@ -255,11 +258,11 @@ fn validationLivenessWithFlag(
         if wordIs(&term, 0, "return") {
             if held.ok {
                 for param in &held.params {
-                    endUses.locals.push(param.localId); endUses = ValidationUses { observed: true, ..endUses };
+                    endUses.locals.push(param.localId); endUses.observed = true;
                 };
             };
             endUses = validationClauseUses(base, extra, sharedData, &fnInfo.env, fnInfo.ensuresNode, endUses);
-            if fnInfo.hasReturn { endUses.locals.push(0); endUses = ValidationUses { observed: true, ..endUses }; };
+            if fnInfo.hasReturn { endUses.locals.push(0); endUses.observed = true; };
         };
         if !endUses.ok { return ValidationLivenessResult { ok: false, blocks: HashMap::new() }; };
         // A resolved constant still causes Haskell to append the Peek and its after slot.
@@ -866,30 +869,48 @@ fn isModelCalleeCall(fns: &FnTable, call: &ParsedCall) -> Bool ~ {
     mtag = mirModelAttr(&(*f).meta.attrs);
     return size(&mtag.bytes) > 0 && !mtag.eqStr("physicalBridge");
 };
-fn heldStale(fns: &FnTable, alias: &AliasEffects, call: &ParsedCall) -> List<Int> ~ {
+fn isReadOnlySharedHolderArg(
+    storage: &StorageInfo,
+    table: &TypeTable,
+    fns: &FnTable,
+    fnInfo: &FnInfo,
+    call: &ParsedCall,
+    argIdx: Int,
+    l: Int
+) -> Bool ~ {
+    if !call.isDirectFn { return false; };
+    fi = fnTableIndex(fns, &call.calleeName);
+    if fi < 0 || fi >= size(&fns.items) { return false; };
+    callee = &get(fns.items, fi);
+    if (*callee).meta.kind = FnKind::ExternFn || (*callee).meta.kind = FnKind::TraitStub { return false; };
+    li = fnInfo.locals.lookupIndex(&l);
+    if li < 0 { return false; };
+    ty = &(*fnInfo.locals.valueRefAt(li)).ty;
+    isSharedParam = false;
+    if argIdx >= 0 && argIdx < size(&(*callee).params) {
+        p = get(&(*callee).params, argIdx);
+        if intListHas(&(*callee).borrowed, p) && !intListHas(&(*callee).mutBorrowed, p) {
+            isSharedParam = true;
+        };
+    };
+    isSharedLocal = referenceType(ty) && !isMutRef(ty);
+    if !isSharedParam && !isSharedLocal { return false; };
+    return !holdsSharedInteriorMut(storage, table, unref(ty));
+};
+fn heldStale(
+    storage: &StorageInfo,
+    table: &TypeTable,
+    fns: &FnTable,
+    fnInfo: &FnInfo,
+    alias: &AliasEffects,
+    call: &ParsedCall
+) -> List<Int> ~ {
     if alias.holders.size() = 0 || skipsHeldEffects(fns, call) || isModelCalleeCall(fns, call) { return []; };
-    let calleeOpt: Option<Int> = if call.isDirectFn {
-        fi = fnTableIndex(fns, &call.calleeName);
-        if fi >= 0 && fi < size(&fns.items) { Option::Some { value: fi } } else { Option::None }
-    } else { Option::None };
     for ai in 0..size(&call.args) {
-        arg = get(&call.args, ai);
-        l = operandLocalTok(arg);
-        if (l is Option::Some) && HashSet::contains(&alias.holders, (l as Option::Some).value) {
-            isSharedParamOnly = false;
-            if calleeOpt is Option::Some {
-                cfi = (calleeOpt as Option::Some).value;
-                if cfi >= 0 && cfi < size(&fns.items) {
-                    cf = &get(fns.items, cfi);
-                    if ai >= 0 && ai < size(&(*cf).params) {
-                        pid = get(&(*cf).params, ai);
-                        if intListHas(&(*cf).borrowed, pid) && !intListHas(&(*cf).mutBorrowed, pid) {
-                            isSharedParamOnly = true;
-                        };
-                    };
-                };
-            };
-            if !isSharedParamOnly {
+        l = operandLocalTok(get(&call.args, ai));
+        if (l is Option::Some) {
+            lv = (l as Option::Some).value;
+            if HashSet::contains(&alias.holders, &lv) && !isReadOnlySharedHolderArg(storage, table, fns, fnInfo, call, ai, lv) {
                 return staleLocals(alias, true, Option::None);
             };
         };
@@ -910,7 +931,7 @@ fn directCallChangesFor(callee: &FnInfo, alias: &AliasEffects, call: &ParsedCall
     };
     return out;
 };
-fn callChangesOf(fns: &FnTable, fnInfo: &FnInfo, alias: &AliasEffects, call: &ParsedCall) -> List<Int> ~ {
+fn callChangesOf(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, fnInfo: &FnInfo, alias: &AliasEffects, call: &ParsedCall) -> List<Int> ~ {
     out = [];
     if call.isDirectFn && !skipsHeldEffects(fns, call) {
         fi = fnTableIndex(fns, &call.calleeName);
@@ -918,7 +939,7 @@ fn callChangesOf(fns: &FnTable, fnInfo: &FnInfo, alias: &AliasEffects, call: &Pa
             out = directCallChangesFor(&get(fns.items, fi), alias, call);
         };
     };
-    for l in heldStale(fns, alias, call) { out = pushUniqueInt(out, l); };
+    for l in heldStale(storage, table, fns, fnInfo, alias, call) { out = pushUniqueInt(out, l); };
     return out;
 };
 
@@ -1024,9 +1045,10 @@ fn aliasingOfWithConflicted(storage: &StorageInfo, table: &TypeTable, fns: &FnTa
     alias = AliasEffects { borrows: borrows, escaped: escaped, mutEscaped: mutEscaped, escapedPaths: escapedPaths, unplaced: sets.unplaced, refRoots: sets.refRoots, holders: sets.holders, callChanges: HashMap::new() };
     let callChanges: HashMap<Int, List<Int>> = HashMap::new();
     for row in &calls {
-        callChanges.insert(row.block, callChangesOf(fns, fnInfo, &alias, &row.call));
+        callChanges.insert(row.block, callChangesOf(storage, table, fns, fnInfo, &alias, &row.call));
     };
-    return AliasWithConflicted { alias: AliasEffects { callChanges: callChanges, ..alias }, conflicted: conflicted };
+    alias.callChanges = callChanges;
+    return AliasWithConflicted { alias: alias, conflicted: conflicted };
 };
 fn aliasingOf(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, fnInfo: &FnInfo) -> AliasEffects ~ {
     return aliasingOfWithConflicted(storage, table, fns, fnInfo).alias;
@@ -1252,8 +1274,13 @@ fn enumReferenceLeaves(storage: &StorageInfo, table: &TypeTable, seen: List<Stri
     nextSeen = seen; nextSeen.push(clone(base));
     out = [];
     for v in &d.enumVariants {
-        vctor = clone(v.name);
-        if copyFind(&vctor, String::fromStr("::"), 0) < 0 { vctor = clone(base).concatStr("::").concat(&v.name); };
+        sep = copyFind(&v.name, String::fromStr("::"), 0);
+        vctor = if sep >= 0 && sep + 2 <= size(&v.name.bytes) {
+            vTail = v.name.slice(sep + 2, size(&v.name.bytes));
+            clone(base).concatStr("::").concat(&vTail)
+        } else {
+            clone(base).concatStr("::").concat(&v.name)
+        };
         for f in &v.fields {
             sub = referenceLeavesGo(storage, table, clone(nextSeen), depth + 1, &f.ty);
             if !sub.ok { return RefLeavesResult { ok: false, leaves: [] }; };
@@ -1312,7 +1339,7 @@ fn referenceLeavesGo(storage: &StorageInfo, table: &TypeTable, seen: List<String
         if !table.decls.contains(&key) && table.decls.contains(&base) { key = clone(base); };
         p5i45 = table.decls.lookupIndex(&key);
         if p5i45 >= 0 {
-            return enumReferenceLeaves(storage, table, seen, depth, &base, table.decls.valueRefAt(p5i45));
+            return enumReferenceLeaves(storage, table, seen, depth, &key, table.decls.valueRefAt(p5i45));
         };
     };
     return RefLeavesResult { ok: false, leaves: [] };
@@ -1426,7 +1453,7 @@ fn localReferenceLeaves(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInf
 };
 
 struct HeldParam { pub localId: Int, pub leaf: RefLeaf };
-struct HeldParamsResult { pub ok: Bool, pub params: List<HeldParam> };
+struct HeldParamsResult { pub ok: Bool, pub params: List<HeldParam>, pub hasSkippedMutHolder: Bool };
 fn heldParamAssigned(fnInfo: &FnInfo, param: Int) -> Bool ~ {
     for blk in &fnInfo.blocks {
         n = size(&blk.lines);
@@ -1504,40 +1531,46 @@ fn heldCallWritesSlots(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, 
 };
 fn heldParams(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, fnInfo: &FnInfo) -> HeldParamsResult ~ {
     params = [];
+    hasSkippedMutHolder = false;
     for param in &fnInfo.params {
         lIdx = fnInfo.locals.lookupIndex(param);
-        if lIdx < 0 { return HeldParamsResult { ok: false, params: [] }; };
+        if lIdx < 0 { return HeldParamsResult { ok: false, params: [], hasSkippedMutHolder: false }; };
         decl = fnInfo.locals.valueRefAt(lIdx);
-        if !referenceType(&(*decl).ty) && !intListHas(&fnInfo.mutBorrowed, param) {
+        if !referenceType(&(*decl).ty) && !intListHas(&fnInfo.mutBorrowed, param)
+            && !(intListHas(&fnInfo.borrowed, param) && !holdsSharedInteriorMut(storage, table, &(*decl).ty)) {
             leaves = referenceLeaves(storage, table, &(*decl).ty);
             if leaves.ok {
                 for leaf in &leaves.leaves {
                     if isMutRef(&leaf.ty) {
                         if size(&leaves.leaves) != 1 || size(&leaf.path) = 0 || !scalarType(unref(&leaf.ty)) || heldParamAssigned(fnInfo, param) {
-                            return HeldParamsResult { ok: false, params: [] };
+                            if fnInfo.meta.kind = FnKind::ExternFn {
+                                return HeldParamsResult { ok: false, params: [], hasSkippedMutHolder: false };
+                            };
+                            hasSkippedMutHolder = true;
+                        } else {
+                            params.push(HeldParam { localId: param, leaf: clone(leaf) });
                         };
-                        params.push(HeldParam { localId: param, leaf: clone(leaf) });
                     };
                 };
             };
         };
     };
     if size(&params) > 0 {
-        if fnInfo.meta.kind = FnKind::ExternFn { return HeldParamsResult { ok: false, params: [] }; };
+        if fnInfo.meta.kind = FnKind::ExternFn { return HeldParamsResult { ok: false, params: [], hasSkippedMutHolder: false }; };
         for blk in &fnInfo.blocks {
             n = size(&blk.lines);
             if n > 0 {
                 for i in 0..n - 1 {
                     if heldSlotWrite(storage, table, fnInfo, get(&blk.lines, i)) {
-                        return HeldParamsResult { ok: false, params: [] };
+                        return HeldParamsResult { ok: false, params: [], hasSkippedMutHolder: false };
                     };
                 };
                 call = parseCallTerm(get(&blk.lines, n - 1));
-                if heldCallWritesSlots(storage, table, fns, &call) { return HeldParamsResult { ok: false, params: [] }; };
+                if heldCallWritesSlots(storage, table, fns, &call) { return HeldParamsResult { ok: false, params: [], hasSkippedMutHolder: false }; };
             };
         };
     };
-    return HeldParamsResult { ok: true, params: params };
+    return HeldParamsResult { ok: true, params: params, hasSkippedMutHolder: hasSkippedMutHolder };
 };
 fn candidateLocalHolds(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo, local: Int) -> Bool ~ {
     p5i49 = fnInfo.locals.lookupIndex(&local);
@@ -1800,7 +1833,8 @@ fn candidateCopyLeaves(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo
     for leaf in &leaves.leaves {
         fullPath = concatRefPaths(prefix, &leaf.path);
         points = candidateMemberAt(&before, &roots, &fullPath);
-        places = CandidatePlacesState { members: candidateMemberInsert(places.members, dest, clone(leaf.path), &points), ..places };
+        oldMem = mem::replace(&mut places.members, []);
+        places.members = candidateMemberInsert(oldMem, dest, clone(leaf.path), &points);
     };
     return places;
 };
@@ -1818,9 +1852,11 @@ fn candidateStoreSource(fnInfo: &FnInfo, state: CandidatePlacesState, before: &L
     places = state;
     if candidateIsRef(fnInfo, source) {
         points = candidateRoots(fnInfo, &places, source);
-        places = CandidatePlacesState { members: candidateMemberInsert(places.members, dest, path, &points), ..places };
+        oldMem = mem::replace(&mut places.members, []);
+        places.members = candidateMemberInsert(oldMem, dest, path, &points);
     } else {
-        places = CandidatePlacesState { members: candidateCopyMembers(places.members, before, dest, source, &path), ..places };
+        oldMem = mem::replace(&mut places.members, []);
+        places.members = candidateCopyMembers(oldMem, before, dest, source, &path);
     };
     return places;
 };
@@ -1828,9 +1864,11 @@ fn candidateStoreType(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo,
     places = state;
     if referenceType(ty) {
         points = candidateRoots(fnInfo, &places, source);
-        places = CandidatePlacesState { members: candidateMemberInsert(places.members, dest, path, &points), ..places };
+        oldMem = mem::replace(&mut places.members, []);
+        places.members = candidateMemberInsert(oldMem, dest, path, &points);
     } else if typeContainsReferences(storage, table, ty) {
-        places = CandidatePlacesState { members: candidateCopyMembers(places.members, before, dest, source, &path), ..places };
+        oldMem = mem::replace(&mut places.members, []);
+        places.members = candidateCopyMembers(oldMem, before, dest, source, &path);
     };
     return places;
 };
@@ -1870,7 +1908,8 @@ fn candidateTransferList(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnIn
         if (len is Option::None) || (child is Option::None) { return places; };
         before = clone(places.members);
         if (source is Option::Some) {
-            places = CandidatePlacesState { members: candidateCopyMembers(places.members, &before, dest, (source as Option::Some).value, []), ..places };
+            oldMem = mem::replace(&mut places.members, []);
+            places.members = candidateCopyMembers(oldMem, &before, dest, (source as Option::Some).value, []);
         };
         return candidateStoreSource(fnInfo, places, &before, dest, (child as Option::Some).value, [candidateIndex((len as Option::Some).value)]);
     };
@@ -1956,7 +1995,7 @@ fn candidateTransferStatement(storage: &StorageInfo, table: &TypeTable, fnInfo: 
         points = [];
         for point in &roots {
             next = clone(point);
-            if next.known { next = CandidatePoint { path: concatRefPaths(&point.path, &suffix.steps), ..next }; };
+            if next.known { next.path = concatRefPaths(&point.path, &suffix.steps); };
             points.push(next);
         };
         return addCandidateTargets(places, dest, points);
@@ -2059,7 +2098,7 @@ fn candidateBounded(fnInfo: &FnInfo, places: &CandidatePlacesState, source: Int)
     return uniqueCandidatePoints(&roots, &nested);
 };
 
-struct CandidateSource { pub localId: Int, pub scalarIdentity: Bool };
+struct CandidateSource { pub localId: Int, pub scalarIdentity: Bool, pub ownedByValue: Bool };
 fn candidateScalarIdentity(callee: &FnInfo, param: Int) -> Bool ~ {
     if !callee.hasReturn || !referenceType(&callee.retType) || !callee.locals.contains(&param) { return false; };
     result = unref(&callee.retType);
@@ -2074,7 +2113,8 @@ fn candidateSources(callee: &FnInfo, args: &List<List<Token>>) -> List<Candidate
         if intListHas(&callee.fromLocals, param) {
             source = operandLocalTok(get(args, i));
             if (source is Option::Some) {
-                sources.push(CandidateSource { localId: (source as Option::Some).value, scalarIdentity: candidateScalarIdentity(callee, param) });
+                isOwned = !intListHas(&callee.borrowed, param) && !intListHas(&callee.mutBorrowed, param);
+                sources.push(CandidateSource { localId: (source as Option::Some).value, scalarIdentity: candidateScalarIdentity(callee, param), ownedByValue: isOwned });
             };
         };
     };
@@ -2135,15 +2175,33 @@ fn candidateExactPoint(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo
     if size(&unique) = 1 { return unique; };
     return [];
 };
+fn candidateMemberPointsOnly(places: &CandidatePlacesState, source: Int) -> List<CandidatePoint> ~ {
+    nested = [];
+    for row in &places.members {
+        if row.owner = source {
+            nested = appendCandidatePoints(nested, &row.points);
+        };
+    };
+    let empty: List<CandidatePoint> = [];
+    return uniqueCandidatePoints(&nested, &empty);
+};
 fn candidateCallPoints(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo, places: &CandidatePlacesState, callee: &FnInfo, args: &List<List<Token>>) -> List<CandidatePoint> ~ {
     sources = candidateSources(callee, args);
     exact = candidateExactPoint(storage, table, fnInfo, places, callee, &sources);
     if size(&exact) > 0 { return exact; };
     points = [];
     for source in &sources {
-        bounded = candidateBounded(fnInfo, places, source.localId);
+        isOwnedHolder = source.ownedByValue && !candidateIsRef(fnInfo, source.localId)
+            && localReferenceLeaves(storage, table, fnInfo, source.localId).ok;
+        bounded = if isOwnedHolder {
+            candidateMemberPointsOnly(places, source.localId)
+        } else {
+            candidateBounded(fnInfo, places, source.localId)
+        };
         if size(&bounded) = 0 {
-            points.push(CandidatePoint { root: source.localId, known: false, path: [] });
+            if !isOwnedHolder {
+                points.push(CandidatePoint { root: source.localId, known: false, path: [] });
+            };
         } else {
             for point in &bounded {
                 if source.scalarIdentity { points.push(clone(point)); }
@@ -2463,7 +2521,8 @@ fn candidateInvalidateParamWithSummary(
                 if calleeSummaryMutatesLeaf(summary, &leaf.path) {
                     path = concatRefPaths(&point.path, &leaf.path);
                     filtered = candidateUnknownForLeaf(storage, table, fnInfo, point.root, &leaf.ty, unknown);
-                    places = CandidatePlacesState { members: candidateMemberInsert(places.members, point.root, path, &filtered), ..places };
+                    oldMem = mem::replace(&mut places.members, []);
+                    places.members = candidateMemberInsert(oldMem, point.root, path, &filtered);
                 };
             };
         };
@@ -2505,7 +2564,175 @@ fn candidateInvalidateParam(
     fallback = computeCalleeParamMutSummary(callee, param);
     return candidateInvalidateParamWithSummary(storage, table, fnInfo, state, &roots, &leaves.leaves, unknown, &fallback);
 };
-fn candidateApplyCall(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo, state: CandidatePlacesState, calleeIdx: Int, callee: &FnInfo, call: &ParsedCall, mutSummaries: &HashMap<Int, CalleeParamMutSummary>) -> CandidatePlacesState ~ {
+fn calleeReturnsWholeMutHolderFromParam0(
+    storage: &StorageInfo,
+    table: &TypeTable,
+    fns: &FnTable,
+    callee: &FnInfo
+) -> Bool ~ {
+    if callee.meta.kind = FnKind::ExternFn || callee.meta.kind = FnKind::TraitStub { return false; };
+    if !callee.hasReturn || referenceType(&callee.retType) { return false; };
+    if size(&callee.params) = 0 || size(&callee.fromLocals) != 1 { return false; };
+    p0 = get(&callee.params, 0);
+    if get(&callee.fromLocals, 0) != p0 || !callee.locals.contains(&p0) { return false; };
+    retLeaves = referenceLeaves(storage, table, &callee.retType);
+    if !retLeaves.ok || size(&retLeaves.leaves) = 0 { return false; };
+    lf0 = get(&retLeaves.leaves, 0);
+    targetTy = unref(&lf0.ty);
+    if !wordIs(&targetTy, 0, "named") { return false; };
+    for lf in &retLeaves.leaves {
+        if !isMutRef(&lf.ty) || !sameTokens(unref(&lf.ty), &targetTy) { return false; };
+    };
+    p0Ty = &(*callee.locals.lookupRef(&p0)).ty;
+    p0IsDirectMut = (isMutRef(p0Ty) || intListHas(&callee.mutBorrowed, p0)) && sameTokens(unref(p0Ty), &targetTy);
+    p0IsHolder = false;
+    if !p0IsDirectMut && !referenceType(p0Ty) && !intListHas(&callee.borrowed, p0) && !intListHas(&callee.mutBorrowed, p0) {
+        p0Leaves = referenceLeaves(storage, table, p0Ty);
+        if p0Leaves.ok && size(&p0Leaves.leaves) > 0 {
+            allMatch = true;
+            for lf in &p0Leaves.leaves {
+                if !isMutRef(&lf.ty) || !sameTokens(unref(&lf.ty), &targetTy) { allMatch = false; };
+            };
+            p0IsHolder = allMatch;
+        };
+    };
+    if !p0IsDirectMut && !p0IsHolder { return false; };
+    borrows = trackedBorrows(storage, table, fns, callee);
+    let defCounts: HashMap<Int, Int> = HashMap::new();
+    for blk in &callee.blocks {
+        for line in &blk.lines {
+            if wordIs(line, 0, "assign") || (wordIs(line, 0, "peek") && !(wordIs(line, 2, "listop") && wordIs(line, 3, "uninitEmpty"))) {
+                d = integerAt(line, 1).unwrapOr(0 - 1);
+                if d >= 0 { prev = defCounts.lookup(&d, 0); defCounts.insert(d, prev + 1); };
+            } else if wordIs(line, 0, "call") {
+                pc = parseCallTerm(line);
+                if pc.isCall && pc.dest >= 0 { prev = defCounts.lookup(&pc.dest, 0); defCounts.insert(pc.dest, prev + 1); };
+            };
+        };
+    };
+    let wholeMutLocs: HashSet<Int> = HashSet::new();
+    let wholeHolderLocs: HashSet<Int> = HashSet::new();
+    if p0IsDirectMut { wholeMutLocs.insert(p0); } else { wholeHolderLocs.insert(p0); };
+    changed = true;
+    rounds = 0;
+    while changed && rounds < 32 [{ affirm rounds >= 0; }] ~ {
+        changed = false;
+        rounds = rounds + 1;
+        for blk in &callee.blocks {
+            for line in &blk.lines {
+                if wordIs(line, 0, "assign") {
+                    dst = integerAt(line, 1).unwrapOr(0 - 1);
+                    if dst >= 0 && !intListHas(&callee.params, dst) && defCounts.lookup(&dst, 0) = 1
+                        && !wholeMutLocs.contains(&dst) && !wholeHolderLocs.contains(&dst)
+                        && callee.locals.contains(&dst) {
+                        dstTy = &(*callee.locals.lookupRef(&dst)).ty;
+                        if wordIs(line, 2, "borrowmut") {
+                            parsed = parseRefSteps(line, 4);
+                            src = integerAt(line, 3).unwrapOr(0 - 1);
+                            if parsed.ok && size(&parsed.steps) = 0 && wholeMutLocs.contains(&src)
+                                && isMutRef(dstTy) && sameTokens(unref(dstTy), &targetTy) {
+                                wholeMutLocs.insert(dst);
+                                changed = true;
+                            };
+                        } else if wordIs(line, 2, "use") || wordIs(line, 2, "asvariant") || wordIs(line, 2, "readfield") || wordIs(line, 2, "takefield") {
+                            so = operandLocalAt(line, 3);
+                            if so is Option::Some {
+                                src = (so as Option::Some).value;
+                                if wholeMutLocs.contains(&src) && wordIs(line, 2, "use")
+                                    && isMutRef(dstTy) && sameTokens(unref(dstTy), &targetTy) {
+                                    wholeMutLocs.insert(dst);
+                                    changed = true;
+                                } else if wholeHolderLocs.contains(&src) {
+                                    if isMutRef(dstTy) && sameTokens(unref(dstTy), &targetTy) {
+                                        wholeMutLocs.insert(dst);
+                                        changed = true;
+                                    } else if !referenceType(dstTy) {
+                                        dl = referenceLeaves(storage, table, dstTy);
+                                        if dl.ok && size(&dl.leaves) > 0 {
+                                            allM = true;
+                                            for lf in &dl.leaves {
+                                                if !isMutRef(&lf.ty) || !sameTokens(unref(&lf.ty), &targetTy) { allM = false; };
+                                            };
+                                            if allM { wholeHolderLocs.insert(dst); changed = true; };
+                                        };
+                                    };
+                                };
+                            };
+                        } else if wordIs(line, 2, "makedata") && !referenceType(dstTy) {
+                            dl = referenceLeaves(storage, table, dstTy);
+                            if dl.ok && size(&dl.leaves) > 0 {
+                                allM = true;
+                                for lf in &dl.leaves {
+                                    if !isMutRef(&lf.ty) || !sameTokens(unref(&lf.ty), &targetTy) { allM = false; };
+                                };
+                                if allM {
+                                    ops = rvalueOperands(line, 2);
+                                    opsOk = true;
+                                    for op in &ops {
+                                        lo = operandLocalTok(op);
+                                        if lo is Option::Some {
+                                            lid = (lo as Option::Some).value;
+                                            if callee.locals.contains(&lid) {
+                                                lty = &(*callee.locals.lookupRef(&lid)).ty;
+                                                if referenceType(lty) || typeContainsReferences(storage, table, lty) {
+                                                    resL = resolveRef(&borrows.places, lid);
+                                                    okOp = (size(&resL.steps) = 0 && wholeMutLocs.contains(&resL.root))
+                                                        || wholeMutLocs.contains(&lid)
+                                                        || wholeHolderLocs.contains(&lid);
+                                                    if !okOp { opsOk = false; };
+                                                };
+                                            } else { opsOk = false; };
+                                        };
+                                    };
+                                    if opsOk { wholeHolderLocs.insert(dst); changed = true; };
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    foundDef0 = false;
+    for blk in &callee.blocks {
+        for line in &blk.lines {
+            if (wordIs(line, 0, "assign") || wordIs(line, 0, "peek")) && integerAt(line, 1).unwrapOr(0 - 1) = 0 {
+                if wordIs(line, 0, "peek") { return false; };
+                foundDef0 = true;
+                if wordIs(line, 2, "use") {
+                    so = operandLocalAt(line, 3);
+                    if so is Option::None { return false; };
+                    soV = (so as Option::Some).value;
+                    if !wholeHolderLocs.contains(&soV) { return false; };
+                } else if wordIs(line, 2, "makedata") {
+                    ops = rvalueOperands(line, 2);
+                    for op in &ops {
+                        lo = operandLocalTok(op);
+                        if lo is Option::Some {
+                            lid = (lo as Option::Some).value;
+                            if !callee.locals.contains(&lid) { return false; };
+                            lty = &(*callee.locals.lookupRef(&lid)).ty;
+                            if referenceType(lty) || typeContainsReferences(storage, table, lty) {
+                                resL = resolveRef(&borrows.places, lid);
+                                okOp = (size(&resL.steps) = 0 && wholeMutLocs.contains(&resL.root))
+                                    || wholeMutLocs.contains(&lid)
+                                    || wholeHolderLocs.contains(&lid);
+                                if !okOp { return false; };
+                            };
+                        };
+                    };
+                } else {
+                    return false;
+                };
+            } else if wordIs(line, 0, "call") {
+                pc = parseCallTerm(line);
+                if pc.isCall && pc.dest = 0 { return false; };
+            };
+        };
+    };
+    return foundDef0;
+};
+fn candidateApplyCall(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, fnInfo: &FnInfo, state: CandidatePlacesState, calleeIdx: Int, callee: &FnInfo, call: &ParsedCall, mutSummaries: &HashMap<Int, CalleeParamMutSummary>) -> CandidatePlacesState ~ {
     points = candidateCallPoints(storage, table, fnInfo, &state, callee, &call.args);
     unknown = candidateCallUnknown(fnInfo, &state, &call.args);
     places = state;
@@ -2517,8 +2744,27 @@ fn candidateApplyCall(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo,
     if candidateIsRef(fnInfo, call.dest) { return addCandidateTargets(places, call.dest, points); };
     leaves = localReferenceLeaves(storage, table, fnInfo, call.dest);
     if leaves.ok {
+        memberPts = points;
+        if size(&leaves.leaves) > 0 && size(&call.args) > 0 && size(&callee.params) > 0 && calleeReturnsWholeMutHolderFromParam0(storage, table, fns, callee) {
+            a0Opt = operandLocalTok(get(&call.args, 0));
+            if a0Opt is Option::Some {
+                a0Loc = (a0Opt as Option::Some).value;
+                p0Param = get(&callee.params, 0);
+                exactPts = if candidateIsRef(fnInfo, a0Loc) || intListHas(&callee.mutBorrowed, p0Param) {
+                    candidateRoots(fnInfo, &places, a0Loc)
+                } else {
+                    candidateMemberPointsOnly(&places, a0Loc)
+                };
+                allKnownWhole = size(&exactPts) > 0;
+                for ep in &exactPts {
+                    if !ep.known || size(&ep.path) != 0 { allKnownWhole = false; };
+                };
+                if allKnownWhole { memberPts = exactPts; };
+            };
+        };
         for leaf in &leaves.leaves {
-            places = CandidatePlacesState { members: candidateMemberInsert(places.members, call.dest, clone(leaf.path), &points), ..places };
+            oldMem = mem::replace(&mut places.members, []);
+            places.members = candidateMemberInsert(oldMem, call.dest, clone(leaf.path), &memberPts);
         };
     };
     return places;
@@ -2527,7 +2773,7 @@ fn candidateTransferCall(storage: &StorageInfo, table: &TypeTable, fns: &FnTable
     if !call.isCall || !call.isDirectFn { return state; };
     fi = fnTableIndex(fns, &call.calleeName);
     if fi < 0 || fi >= size(&fns.items) { return state; };
-    return candidateApplyCall(storage, table, fnInfo, state, fi, &get(fns.items, fi), call, mutSummaries);
+    return candidateApplyCall(storage, table, fns, fnInfo, state, fi, &get(fns.items, fi), call, mutSummaries);
 };
 fn candidateRound(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, fnInfo: &FnInfo) -> CandidatePassResult ~ {
     sweep = candidateStatementSweep(storage, table, fns, fnInfo);

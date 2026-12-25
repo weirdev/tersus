@@ -1,6 +1,6 @@
 // Compact open-addressed HashMap<K, V> with dense contiguous entries and proved lookup-completeness.
 import std::core::types { List, Option, Slice };
-import std::core::ownership { Clone };
+import std::core::ownership { Clone, NoRef };
 import std::core::convert { ToOwned };
 import std::core::storage { listAsSlice, listReplace };
 import std::eq { Eq, Equivalent };
@@ -2244,6 +2244,238 @@ fn removeSwapEntry<K: Hash + Clone, V: Clone>(t: TableCore, es: List<Entry<K, V>
     ghost origSnap = mkTableSnap(origI, origH, ghostZeroInts(0));
     ghost oldSM = mkSlotMap(oldSlots);
     return finishSwapEntries(newT, es, newSM, &origSnap, &oldSM, &midSM, ei);
+};
+
+// Single-probe entry API for HashMap<K, V>: OccupiedEntry, VacantEntry, and MapEntry.
+// Zero-forall invariants, zero assumptions, and zero Clone requirement on K or V for all core entry operations.
+struct OccupiedEntry<'a, K: Hash, V, a: Alloc> {
+    map: &'a mut HashMap<K, V, a>,
+    idx: Int,
+    slot: Int,
+} invariant [{
+    affirm idx >= 0;
+    affirm idx < size((*map).entries);
+    affirm slot >= 0;
+    affirm slot < size((*map).tbl.index);
+    affirm get((*map).tbl.index, slot) = idx + 1;
+}];
+
+struct VacantEntry<'a, K: Hash, V, a: Alloc> {
+    map: &'a mut HashMap<K, V, a>,
+    key: K,
+    hash: Int,
+} invariant [{
+    affirm hash = Hash::hash(key);
+    affirm firstKeyMatch((*map).entries, key) = size((*map).entries);
+}];
+
+enum MapEntry<'a, K: Hash, V, a: Alloc> {
+    Occupied { entry: OccupiedEntry<'a, K, V, a> },
+    Vacant { entry: VacantEntry<'a, K, V, a> },
+};
+
+ghost fn lemmaVacantHashEq<'a, K: Hash, V, a: Alloc>(e: &MapEntry<'a, K, V, a>) -> Int [{
+    affirm e is MapEntry::Vacant;
+}] [{
+    affirm (e as MapEntry::Vacant).entry.hash = Hash::hash((e as MapEntry::Vacant).entry.key);
+    affirm firstKeyMatch((*((e as MapEntry::Vacant).entry.map)).entries, (e as MapEntry::Vacant).entry.key) = size((*((e as MapEntry::Vacant).entry.map)).entries);
+}] {
+    return 0;
+};
+
+fn modifyValueAt<K: Hash, V, a: Alloc, F: Fn(self, &mut V) -> Int + NoRef>(m: &mut HashMap<K, V, a>, idx: Int, f: F) -> Int [{
+    affirm idx >= 0;
+    affirm idx < size((*m).entries);
+}] [{
+    affirm size((*m).entries) = old(size((*m).entries));
+    affirm (*m).tbl === old((*m).tbl);
+}] {
+    cur = mem::replace(m, HashMap::new());
+    HashMap { tbl: t, entries: es, slotOf: sm } = cur;
+    ghost oldEntry = get(es, idx);
+    e = &mut get(es, idx);
+    r = &mut (*e).value;
+    d = f(r);
+    dInv = ghostVerifyMapAfterReplace(&t.index, &t.hashes, &es, &sm.slots, idx, &oldEntry);
+    *m = HashMap { tbl: t, entries: es, slotOf: sm };
+    return d;
+};
+
+fn entryValueMutAt<'a, K: Hash, V, a: Alloc>(m: &'a mut HashMap<K, V, a>, idx: Int) -> &'a mut V from m [{
+    affirm idx >= 0;
+    affirm idx < size((*m).entries);
+}] [{ }] {
+    es = &mut (*m).entries;
+    e = &mut get(*es, idx);
+    return &mut (*e).value;
+};
+
+fn vacantInsertAt<'a, K: Hash, V, a: Alloc>(m: &'a mut HashMap<K, V, a>, k: K, h: Int, value: V) -> &'a mut V from m [{
+    affirm h = Hash::hash(k);
+    affirm firstKeyMatch((*m).entries, k) = size((*m).entries);
+}] [{ }] {
+    idx = size((*m).entries);
+    cur = mem::replace(m, HashMap::new());
+    HashMap { tbl: t, entries: es, slotOf: sm } = cur;
+    *m = insertNewEntry(t, es, sm, k, value, h);
+    return entryValueMutAt(m, idx);
+};
+
+impl<'a, K: Hash, V, a: Alloc> OccupiedEntry<'a, K, V, a> {
+    fn key(self: &Self) -> &K from self [{ }] [{
+        affirm *return === get((*self.map).entries, self.idx).key;
+    }] {
+        e = (*self.map).entryRef(self.idx);
+        return &(*e).key;
+    };
+
+    fn get(self: &Self) -> &V from self [{ }] [{
+        affirm *return === get((*self.map).entries, self.idx).value;
+    }] {
+        return (*self.map).valueRefAt(self.idx);
+    };
+
+    fn getMut(self: &mut Self) -> &mut V from self {
+        idx = (*self).idx;
+        return (*(*self).map).valueMutAt(idx);
+    };
+
+    fn intoMut(self: Self) -> &'a mut V from self {
+        OccupiedEntry { map: m, idx: idx, slot: s } = self;
+        return entryValueMutAt(m, idx);
+    };
+
+    fn insert(self: Self, value: V) -> &'a mut V from self {
+        OccupiedEntry { map: m, idx: idx, slot: s } = self;
+        r = entryValueMutAt(m, idx);
+        *r = value;
+        return r;
+    };
+
+    fn replace(self: Self, value: V) -> V {
+        OccupiedEntry { map: m, idx: idx, slot: s } = self;
+        r = entryValueMutAt(m, idx);
+        return mem::replace(r, value);
+    };
+};
+
+impl<'a, K: Hash + Clone, V: Clone, a: Alloc> OccupiedEntry<'a, K, V, a> {
+    fn removeEntry(self: Self) -> (K, V) {
+        OccupiedEntry { map: m, idx: ei, slot: s } = self;
+        cur = mem::replace(m, HashMap::new());
+        HashMap { tbl: t, entries: es, slotOf: sm } = cur;
+        k = clone(get(es, ei).key);
+        v = clone(get(es, ei).value);
+        lastIdx = size(es) - 1;
+        if ei < lastIdx {
+            affirm size(es) >= 2;
+            *m = removeSwapEntry(t, es, sm, s, ei);
+            return (k, v);
+        };
+        affirm ei = lastIdx;
+        *m = removeLastEntry(t, es, sm, s);
+        return (k, v);
+    };
+
+    fn remove(self: Self) -> V {
+        (k, v) = self.removeEntry();
+        return v;
+    };
+};
+
+impl<'a, K: Hash, V, a: Alloc> VacantEntry<'a, K, V, a> {
+    fn key(self: &Self) -> &K from self [{ }] [{
+        affirm *return === self.key;
+    }] {
+        return &self.key;
+    };
+
+    fn intoKey(self: Self) -> K {
+        VacantEntry { map: m, key: k, hash: h } = self;
+        return k;
+    };
+
+    fn insert(self: Self, value: V) -> &'a mut V from self {
+        VacantEntry { map: m, key: k, hash: h } = self;
+        return vacantInsertAt(m, k, h, value);
+    };
+};
+
+impl<'a, K: Hash, V, a: Alloc> MapEntry<'a, K, V, a> {
+    fn isOccupied(self: &Self) -> Bool [{ }] [{
+        affirm return = (self is MapEntry::Occupied);
+    }] {
+        return self is MapEntry::Occupied;
+    };
+
+    fn isVacant(self: &Self) -> Bool [{ }] [{
+        affirm return = (self is MapEntry::Vacant);
+    }] {
+        return self is MapEntry::Vacant;
+    };
+
+    fn key(self: &Self) -> &K from self {
+        if self is MapEntry::Occupied {
+            return (self as MapEntry::Occupied).entry.key();
+        };
+        v = &(self as MapEntry::Vacant).entry;
+        return &(*v).key;
+    };
+
+    fn orInsert(self: Self, default: V) -> &'a mut V from self {
+        if self is MapEntry::Occupied {
+            OccupiedEntry { map: m1, idx: idx, slot: s } = (self as MapEntry::Occupied).entry;
+            return entryValueMutAt(m1, idx);
+        };
+        VacantEntry { map: m2, key: k, hash: h } = (self as MapEntry::Vacant).entry;
+        return vacantInsertAt(m2, k, h, default);
+    };
+
+    fn orInsertWith<F: Fn(self) -> V>(self: Self, f: F) -> &'a mut V from self {
+        if self is MapEntry::Occupied {
+            OccupiedEntry { map: m1, idx: idx, slot: s } = (self as MapEntry::Occupied).entry;
+            return entryValueMutAt(m1, idx);
+        };
+        v = f();
+        dH = lemmaVacantHashEq(&self);
+        VacantEntry { map: m2, key: k, hash: h } = (self as MapEntry::Vacant).entry;
+        return vacantInsertAt(m2, k, h, v);
+    };
+
+    fn orInsertWithKey<F: Fn(self, &K) -> V>(self: Self, f: F) -> &'a mut V from self {
+        if self is MapEntry::Occupied {
+            OccupiedEntry { map: m1, idx: idx, slot: s } = (self as MapEntry::Occupied).entry;
+            return entryValueMutAt(m1, idx);
+        };
+        dH = lemmaVacantHashEq(&self);
+        VacantEntry { map: m2, key: k, hash: h } = (self as MapEntry::Vacant).entry;
+        v = f(&k);
+        return vacantInsertAt(m2, k, h, v);
+    };
+
+    fn andModify<F: Fn(self, &mut V) -> Int + NoRef>(self: Self, f: F) -> Self from self {
+        if self is MapEntry::Occupied {
+            OccupiedEntry { map: m, idx: idx, slot: s } = (self as MapEntry::Occupied).entry;
+            d = modifyValueAt(m, idx, f);
+            return MapEntry::Occupied { entry: OccupiedEntry<'a, K, V, a> { map: &mut *m, idx: idx, slot: s } };
+        };
+        return self;
+    };
+};
+
+impl<K: Hash, V, a: Alloc> HashMap<K, V, a> {
+    fn entry<'a>(self: &'a mut Self, key: K) -> MapEntry<'a, K, V, a> from self [{ }] [{
+        affirm firstKeyMatch(old((*self).entries), key) < old(size((*self).entries)) => return is MapEntry::Occupied;
+        affirm firstKeyMatch(old((*self).entries), key) = old(size((*self).entries)) => return is MapEntry::Vacant;
+    }] {
+        h = Hash::hash(key);
+        s = findSlotMap(&(*self).tbl, &(*self).entries, &key, h, &(*self).slotOf);
+        if s >= 0 {
+            ei = get((*self).tbl.index, s) - 1;
+            return MapEntry::Occupied { entry: OccupiedEntry<'a, K, V, a> { map: &mut *self, idx: ei, slot: s } };
+        };
+        return MapEntry::Vacant { entry: VacantEntry<'a, K, V, a> { map: &mut *self, key: key, hash: h } };
+    };
 };
 
 impl<K: Hash + Clone, V: Clone> HashMap<K, V> {
