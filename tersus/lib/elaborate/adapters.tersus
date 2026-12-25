@@ -1,9 +1,15 @@
-import data::ast::ast { AstBody, AstNode, AstStatement, AstValue };
-import data::codec::codec { catStrS, catSStr, catStrings };
-import elaborate::check { fnSigOf };
-import elaborate::out { emitBuiltinCall, emitCall, emitIn, emitName, emitNames, emitProofs, emitStatements, emitVal, emitVar };
-import elaborate::state { FnSig, St, TyKind, intText, rSystem, simpleTy, typeError, wrapTy };
-import elaborate::traits { closureAbsorb, directFnArgRecord, emitSignature, hasNonRegionSize };
+import std::core::types { Option };
+import data::ast::ast { AstBody, AstNode, AstOptTermination, AstProof, AstRel, AstStatement, AstValidation, AstValue, astRelFromWord, astRelTag };
+import data::codec::codec { Token, catStrS, catSStr, catStrings, countAt, fnClausesAt, namesAt, parseInt, tokenize };
+import data::meta::meta { Span };
+import elaborate::builtins { builtinValueOf, builtinValueOfStr };
+import elaborate::calls { bindIn, bindInner, emitIntValue };
+import elaborate::check { checkValidations, fnSigOf };
+import elaborate::core { checkType, unrefOf };
+import elaborate::expr { genericCallSeeded, nodesOf, typed };
+import elaborate::out { emitBuiltinCall, emitCall, emitIn, emitName, emitNames, emitProofs, emitStatements, emitVal, emitValidations, emitVar };
+import elaborate::state { FnSig, St, TE, Template, TyKind, drainPendingOutlives, intText, kindOf, oneScope, rSystem, refLifetimeOf, simpleTy, typeError, wrapTy, zonk };
+import elaborate::traits { checkBoundMethodWhere, closureAbsorb, directFnArgRecord, emitSignature, hasNonRegionSize, templateCallSeeded };
 
 fn boxedNamedThunk(st: St, name: &String, mode: Int) -> St ~ {
     rec = directFnArgRecord(&st, name);
@@ -105,4 +111,418 @@ fn boxedOnceAdapter(st: St, innerName: &String, captureTy: Int, innerMode: Int) 
     ndEm9 = AstNode::Statement { value: AstStatement::Assign { n: st.nid, e: expr } }; dEm9 = emitIn(&mut st, ndEm9);
     st = closureAbsorb(st, st.nid);
     stu30 = [thunk]; st.names = stu30; return st;
+};
+
+fn emitContractProofTerm(st: St, toks: &List<Token>, pos: Int, nameMap: &HashMap<String, String>, allowReturn: Bool) -> (St, Bool, Int, Int) ~ {
+    n = size(toks);
+    if pos < 0 || pos >= n { return (st, false, 0 - 1, pos); };
+    t0 = get(toks, pos);
+    if t0.quoted { return (st, false, 0 - 1, pos); };
+    if t0.text.eqStr("name") && pos + 1 < n {
+        t1 = get(toks, pos + 1);
+        if !t1.quoted { return (st, false, 0 - 1, pos); };
+        mapped = String::new();
+        if allowReturn && t1.text.eqStr("return") {
+            mapped = String::fromStr("return");
+        } else {
+            mIdx = nameMap.lookupIndex(&t1.text);
+            if mIdx < 0 { return (st, false, 0 - 1, pos); };
+            mapped = clone(*nameMap.valueRefAt(mIdx));
+        };
+        st = emitName(st, mapped);
+        nd0 = AstNode::Proof { value: AstProof::ATerm { n: st.nid } };
+        d = emitIn(&mut st, nd0);
+        return (st, true, st.nid, pos + 2);
+    };
+    if t0.text.eqStr("int") && pos + 1 < n {
+        t1 = get(toks, pos + 1);
+        if t1.quoted { return (st, false, 0 - 1, pos); };
+        parsed = parseInt(&t1.text);
+        if parsed.out is Option::None { return (st, false, 0 - 1, pos); };
+        st = emitIntValue(st, (parsed.out as Option::Some).value);
+        nd1 = AstNode::Proof { value: AstProof::CTerm { v: st.nid } };
+        d = emitIn(&mut st, nd1);
+        return (st, true, st.nid, pos + 2);
+    };
+    if t0.text.eqStr("bool") && pos + 1 < n {
+        t1 = get(toks, pos + 1);
+        if t1.quoted || (!t1.text.eqStr("true") && !t1.text.eqStr("false")) { return (st, false, 0 - 1, pos); };
+        d0 = emitIn(&mut st, AstNode::Value { value: AstValue::VBool { b: t1.text.eqStr("true") } });
+        nd2 = AstNode::Proof { value: AstProof::CTerm { v: st.nid } };
+        d1 = emitIn(&mut st, nd2);
+        return (st, true, st.nid, pos + 2);
+    };
+    if t0.text.eqStr("app") && pos + 2 < n {
+        t1 = get(toks, pos + 1);
+        t2 = get(toks, pos + 2);
+        if t1.quoted || t2.quoted { return (st, false, 0 - 1, pos); };
+        if t1.text.eqStr("Size") && t2.text.eqStr("1") {
+            (st, ok1, argId, next1) = emitContractProofTerm(st, toks, pos + 3, nameMap, allowReturn);
+            if !ok1 { return (st, false, 0 - 1, next1); };
+            bVal = builtinValueOfStr(&st, "Size");
+            if bVal < 0 { return (st, false, 0 - 1, next1); };
+            d0 = emitIn(&mut st, AstNode::Proof { value: AstProof::CTerm { v: bVal } });
+            headId = st.nid;
+            pArgs = [argId];
+            st = emitProofs(st, &pArgs);
+            nd3 = AstNode::Proof { value: AstProof::FApp { f: headId, xs: st.nid } };
+            d1 = emitIn(&mut st, nd3);
+            return (st, true, st.nid, next1);
+        };
+        if t2.text.eqStr("2") {
+            (st, okL, lhsId, nextL) = emitContractProofTerm(st, toks, pos + 3, nameMap, allowReturn);
+            if !okL { return (st, false, 0 - 1, nextL); };
+            (st, okR, rhsId, nextR) = emitContractProofTerm(st, toks, nextL, nameMap, allowReturn);
+            if !okR { return (st, false, 0 - 1, nextR); };
+            bVal = 0 - 1;
+            if t1.text.eqStr("Plus") || t1.text.eqStr("Minus") || t1.text.eqStr("Times") {
+                bVal = builtinValueOf(&st, &t1.text);
+            } else {
+                relOpt = astRelFromWord(&t1.text);
+                if relOpt is Option::Some {
+                    rKey = catStrS("Rel ", intText(astRelTag((relOpt as Option::Some).value)));
+                    bVal = builtinValueOf(&st, &rKey);
+                };
+            };
+            if bVal < 0 { return (st, false, 0 - 1, nextR); };
+            d0 = emitIn(&mut st, AstNode::Proof { value: AstProof::CTerm { v: bVal } });
+            headId = st.nid;
+            pArgs = [lhsId, rhsId];
+            st = emitProofs(st, &pArgs);
+            nd4 = AstNode::Proof { value: AstProof::FApp { f: headId, xs: st.nid } };
+            d1 = emitIn(&mut st, nd4);
+            return (st, true, st.nid, nextR);
+        };
+    };
+    return (st, false, 0 - 1, pos);
+};
+
+fn emitContractClauseList(st: St, clauses: &List<List<Token>>, nameMap: &HashMap<String, String>, allowReturn: Bool) -> (St, Bool, Int, Int) ~ {
+    let ids: List<Int> = [];
+    for i in 0..size(clauses) {
+        toks = &get(*clauses, i);
+        (st, okC, proofId, nextPos) = emitContractProofTerm(st, toks, 0, nameMap, allowReturn);
+        if !okC || nextPos != size(toks) { return (st, false, 0 - 1, 0); };
+        d = emitIn(&mut st, AstNode::Validation { value: AstValidation::ProofAssert { p: proofId } });
+        ids.push(st.nid);
+    };
+    st = emitValidations(st, &ids);
+    return (st, true, st.nid, size(&ids));
+};
+
+fn decodeFnContractValidations(st: St, suffix: &String, fwdParams: &List<String>) -> (St, Bool, Int, Int, Int) ~ {
+    if size(suffix.bytes) = 0 {
+        let emptyVals: List<Int> = [];
+        st = emitValidations(st, &emptyVals);
+        insNode = st.nid;
+        st = emitValidations(st, &emptyVals);
+        return (st, true, insNode, st.nid, 0);
+    };
+    tokens = tokenize(suffix);
+    if tokens.out is Option::None { return (st, false, 0 - 1, 0 - 1, 0); };
+    tokVal = (tokens.out as Option::Some).value;
+    ts = &tokVal;
+    if size(ts) = 0 { return (st, false, 0 - 1, 0 - 1, 0); };
+    count = countAt(ts, 0);
+    if count.out is Option::None { return (st, false, 0 - 1, 0 - 1, 0); };
+    cn = (count.out as Option::Some).value;
+    if cn != size(fwdParams) { return (st, false, 0 - 1, 0 - 1, 0); };
+    names = namesAt(ts, count.pos, cn);
+    if names.out is Option::None { return (st, false, 0 - 1, 0 - 1, 0); };
+    namesVal = (names.out as Option::Some).value;
+    requires = fnClausesAt(ts, names.pos);
+    if requires.out is Option::None { return (st, false, 0 - 1, 0 - 1, 0); };
+    ensures = fnClausesAt(ts, requires.pos);
+    if ensures.out is Option::None { return (st, false, 0 - 1, 0 - 1, 0); };
+    let nameMap: HashMap<String, String> = HashMap::new();
+    for i in 0..size(&namesVal) {
+        pn = clone(get(&namesVal, i));
+        if size(&pn.bytes) > 0 {
+            if pn.eqStr("return") || nameMap.contains(&pn) { return (st, false, 0 - 1, 0 - 1, 0); };
+            if i < size(fwdParams) { nameMap.insert(pn, clone(get(*fwdParams, i))); };
+        };
+    };
+    reqClauses = (requires.out as Option::Some).value;
+    ensClauses = (ensures.out as Option::Some).value;
+    (st, okReq, insNode, reqCount) = emitContractClauseList(st, &reqClauses, &nameMap, false);
+    if !okReq { return (st, false, 0 - 1, 0 - 1, 0); };
+    (st, okEns, outsNode, ensCount) = emitContractClauseList(st, &ensClauses, &nameMap, true);
+    if !okEns { return (st, false, 0 - 1, 0 - 1, 0); };
+    return (st, true, insNode, outsNode, ensCount);
+};
+
+// Emit a monomorphic thin-pointer forwarder calling a specialized named generic function directly
+// with pre-solved type and size bindings, returning Val(VFnRef(forwarder)) in st.te.
+fn genericFnForwarder(
+    st: St,
+    resolvedName: &String,
+    isTemplate: Bool,
+    tm: &Template,
+    sizeNames: &List<String>,
+    typeNames: &List<String>,
+    innerFnTy: Int,
+    targetFnTy: Int,
+    targetPtys: &List<Int>,
+    innerParamIsRef: &List<Bool>,
+    targetRty: Int,
+    targetContractSuffix: &String,
+    solvedSizes: &List<Int>,
+    solvedTypes: &List<Int>
+) -> St ~ {
+    fwdName = catStrings(catSStr(catStrS("$genfn$", &st.unitKey), "$"), intText(st.next));
+    st.next = st.next + 1;
+    let fwdParams: List<String> = [];
+    let fwdReadOnly: List<String> = [];
+    let fwdParamLts: HashMap<String, Int> = HashMap::new();
+    paramScope = oneScope();
+    for i in 0..size(targetPtys) {
+        pn = catStrS("$p", intText(i));
+        pty = get(*targetPtys, i);
+        pk = kindOf(&st, pty);
+        if pk = TyKind::Ref {
+            fwdReadOnly.push(clone(pn));
+            plt = refLifetimeOf(&st, pty);
+            if plt >= 0 { fwdParamLts.insert(clone(pn), plt); };
+        };
+        paramScope = bindIn(paramScope, &pn, unrefOf(&st, pty));
+        fwdParams.push(pn);
+    };
+    (st, okDec, rawInsNode, rawOutsNode, ensCount) = decodeFnContractValidations(st, targetContractSuffix, &fwdParams);
+    if !okDec {
+        return typeError(st, String::fromStr("malformed function pointer contract for generic function specialization"));
+    };
+    // Save caller checking state and check the forwarder contracts + seeded specialized call cleanly.
+    outerDefChecking = st.defChecking;
+    outerInLocalOpen = st.inLocalOpen;
+    outerInTrait = st.inTrait;
+    outerCurrent = clone(st.current);
+    outerRet = st.ret;
+    outerSizes = clone(st.sizeScope);
+    outerTypes = clone(st.typeScope);
+    outerRegions = clone(st.regionScope);
+    outerRegion = st.currentRegion;
+    outerReadOnly = clone(st.readOnly);
+    outerMut = clone(st.mutParams);
+    outerWrites = clone(st.writes);
+    outerParams = clone(st.params);
+    outerParamLifetimes = clone(st.paramLifetimes);
+    outerResultFrom = clone(st.resultFrom);
+    outerActive = clone(st.activeLocals);
+    outerWithTargets = clone(st.withTargets);
+    outerWithLocals = clone(st.withLocals);
+    outerEscaped = clone(st.escapedLocals);
+    outerAliasNames = clone(st.aliasNames);
+    outerAliasPlaces = clone(st.aliasPlaces);
+    outerOriginNames = clone(st.originNames);
+    outerOriginRoots = clone(st.originRoots);
+    outerPack = clone(st.pack);
+    outerPackType = clone(st.packType);
+    outerPackLent = st.packLent;
+    outerForwardNode = st.forwardNode;
+    outerScopes = mem::replace(&mut st.scopes, paramScope);
+    outerOldParams = mem::replace(&mut st.oldParams, HashMap::new());
+    outerActiveBounds = mem::replace(&mut st.activeBounds, []);
+    outerProjEqs = mem::replace(&mut st.projEqs, []);
+    outerConstEqs = mem::replace(&mut st.constEqs, []);
+    outerLifetimeOutlives = mem::replace(&mut st.lifetimeOutlives, []);
+    outerTypeOutlives = mem::replace(&mut st.typeOutlives, []);
+    outerPendingLt = mem::replace(&mut st.pendingLtOutlives, []);
+    outerPendingTy = mem::replace(&mut st.pendingTyOutlives, []);
+    prevRefListLen = size(&st.referenceList);
+
+    st.defChecking = false;
+    st.inLocalOpen = false;
+    st.inTrait = false;
+    st.current = clone(fwdName);
+    st.ret = targetRty;
+    st.sizeScope = [];
+    st.typeScope = [];
+    st.regionScope = [String::fromStr("ctx")];
+    st = rSystem(st);
+    fwdSysReg = st.ty;
+    st.currentRegion = fwdSysReg;
+    st.readOnly = fwdReadOnly;
+    st.mutParams = [];
+    st.writes = [];
+    st.params = clone(fwdParams);
+    st.paramLifetimes = fwdParamLts;
+    st.resultFrom = [];
+    st.activeLocals = [];
+    st.withTargets = [];
+    st.withLocals = [];
+    st.escapedLocals = HashMap::new();
+    st.aliasNames = [];
+    st.aliasPlaces = [];
+    st.originNames = [];
+    st.originRoots = [];
+    st.pack = String::new();
+    st.packType = String::new();
+    st.packLent = false;
+    st.forwardNode = 0 - 1;
+
+    for i in 0..size(targetPtys) {
+        if st.status = 0 { st = checkType(st, get(*targetPtys, i)); };
+    };
+    if st.status = 0 { st = checkType(st, targetRty); };
+
+    checkedIns = rawInsNode;
+    checkedOuts = rawOutsNode;
+    if st.status = 0 && size(targetContractSuffix.bytes) > 0 {
+        st = checkValidations(st, rawInsNode);
+        if st.status = 0 {
+            checkedIns = st.nid;
+            if ensCount > 0 {
+                insScopes = clone(st.scopes);
+                st = bindInner(st, String::fromStr("return"), targetRty);
+                st = checkValidations(st, rawOutsNode);
+                if st.status = 0 { checkedOuts = st.nid; };
+                st.scopes = insScopes;
+            };
+        };
+    };
+
+    callTE = TE { node: 0 - 1, types: [] };
+    if st.status = 0 {
+        let paramTEs: List<TE> = [];
+        for i in 0..size(&fwdParams) {
+            if i < size(targetPtys) {
+                st = emitVar(st, clone(get(&fwdParams, i)));
+                pty = get(*targetPtys, i);
+                pValTy = unrefOf(&st, pty);
+                if kindOf(&st, pty) = TyKind::Ref && (i >= size(innerParamIsRef) || !get(*innerParamIsRef, i)) {
+                    varTE = TE { node: st.nid, types: [pValTy] };
+                    bArgs = [varTE.node];
+                    st = emitBuiltinCall(st, "BorrowOf", &bArgs);
+                    bParts = [varTE];
+                    st = typed(st, st.nid, pty, &bParts);
+                    paramTEs.push(clone(st.te));
+                } else {
+                    paramTEs.push(TE { node: st.nid, types: [pValTy] });
+                };
+            };
+        };
+        if isTemplate {
+            st = templateCallSeeded(st, clone(*resolvedName), clone(*tm), &paramTEs, solvedTypes, solvedSizes);
+            if st.status = 0 { callTE = clone(st.te); };
+        } else {
+            beforeGC = size(&st.genericCalls);
+            st = genericCallSeeded(st, clone(*resolvedName), sizeNames, typeNames, innerFnTy, &paramTEs, solvedTypes, solvedSizes);
+            if st.status = 0 {
+                resultTy = st.ty;
+                callArgs = clone(st.tes);
+                bmwIdx = st.boundMethodWhere.lookupIndex(resolvedName);
+                if bmwIdx >= 0 {
+                    bmw = clone(*st.boundMethodWhere.valueRefAt(bmwIdx));
+                    let mArgTys: List<Int> = [];
+                    if size(&st.genericCalls) > beforeGC {
+                        gc = clone(get(&st.genericCalls, size(&st.genericCalls) - 1));
+                        gi = size(sizeNames);
+                        while gi < size(&gc.vars) [{ affirm gi >= 0; }] shrinks size(gc.vars) - gi {
+                            st = zonk(st, get(&gc.vars, gi));
+                            mArgTys.push(st.ty);
+                            gi = gi + 1;
+                        };
+                    };
+                    st = checkBoundMethodWhere(st, resolvedName, &bmw, &mArgTys);
+                };
+                if st.status = 0 {
+                    st = emitVar(st, clone(*resolvedName));
+                    functNode = st.nid;
+                    argNodes = nodesOf(&callArgs);
+                    st = emitCall(st, functNode, &argNodes);
+                    st = typed(st, st.nid, resultTy, &callArgs);
+                    callTE = clone(st.te);
+                };
+            };
+        };
+    };
+    if st.status = 0 { st = drainPendingOutlives(st); };
+
+    // Record newly added template instances for checkDefinition rollback if caller is defChecking.
+    if outerDefChecking && size(&st.referenceList) > prevRefListLen {
+        for ri in 0..st.references.size() {
+            if ri < st.references.size() {
+                re = st.references.entryRef(ri);
+                if (*re).value >= prevRefListLen {
+                    st.defAddedRefKeys.push(clone((*re).key));
+                };
+            };
+        };
+    };
+
+    // Restore caller state unconditionally.
+    st.defChecking = outerDefChecking;
+    st.inLocalOpen = outerInLocalOpen;
+    st.inTrait = outerInTrait;
+    st.current = outerCurrent;
+    st.ret = outerRet;
+    st.sizeScope = outerSizes;
+    st.typeScope = outerTypes;
+    st.regionScope = outerRegions;
+    st.currentRegion = outerRegion;
+    st.readOnly = outerReadOnly;
+    st.mutParams = outerMut;
+    st.writes = outerWrites;
+    st.params = outerParams;
+    st.paramLifetimes = outerParamLifetimes;
+    st.resultFrom = outerResultFrom;
+    st.activeLocals = outerActive;
+    st.withTargets = outerWithTargets;
+    st.withLocals = outerWithLocals;
+    st.escapedLocals = outerEscaped;
+    st.aliasNames = outerAliasNames;
+    st.aliasPlaces = outerAliasPlaces;
+    st.originNames = outerOriginNames;
+    st.originRoots = outerOriginRoots;
+    st.pack = outerPack;
+    st.packType = outerPackType;
+    st.packLent = outerPackLent;
+    st.forwardNode = outerForwardNode;
+    st.scopes = outerScopes;
+    st.oldParams = outerOldParams;
+    st.activeBounds = outerActiveBounds;
+    st.projEqs = outerProjEqs;
+    st.constEqs = outerConstEqs;
+    st.lifetimeOutlives = outerLifetimeOutlives;
+    st.typeOutlives = outerTypeOutlives;
+    st.pendingLtOutlives = outerPendingLt;
+    st.pendingTyOutlives = outerPendingTy;
+
+    if st.status != 0 { return st; };
+
+    // Emit the checked monomorphic forwarder Assign into st.genericOut / st.genericTypes.
+    dRet = emitIn(&mut st, AstNode::Statement { value: AstStatement::Return { e: callTE.node } });
+    retStmts = [st.nid];
+    st = emitStatements(st, &retStmts);
+    bodyStmtsNode = st.nid;
+    fwdSig = FnSig { params: clone(fwdParams), ptys: clone(*targetPtys), rty: targetRty, sizes: [], types: [], writes: [], froms: [] };
+    st = emitSignature(st, &fwdSig);
+    sigNode = st.nid;
+    dTerm = emitIn(&mut st, AstNode::OptTermination { value: AstOptTermination::NoTermination });
+    termNode = st.nid;
+    dBody = emitIn(&mut st, AstNode::Body { value: AstBody::NativeFunct { sig: sigNode, term: termNode, stmts: bodyStmtsNode } });
+    bodyNode = st.nid;
+    st = emitNames(st, &fwdParams);
+    paramsNode = st.nid;
+    let noProofs: List<Int> = [];
+    st = emitProofs(st, &noProofs);
+    exportsNode = st.nid;
+    dVal = emitIn(&mut st, AstNode::Value { value: AstValue::VFunct { ps: paramsNode, ins: checkedIns, outs: checkedOuts, body: bodyNode, exports: exportsNode } });
+    st = emitVal(st, st.nid);
+    fnExprNode = st.nid;
+    st = emitName(st, clone(fwdName));
+    ndAsg = AstNode::Statement { value: AstStatement::Assign { n: st.nid, e: fnExprNode } };
+    dAsg = emitIn(&mut st, ndAsg);
+    st.genericOut.push(st.nid);
+    for ty in &callTE.types { st.genericTypes.push(ty); };
+    if st.curLine > 0 { st.declSpans.insertIfAbsent(clone(fwdName), Span { line: st.curLine, col: st.curCol }); };
+
+    // Materialize the forwarder as a monomorphic VFnRef with the exact expected pointer type.
+    st = emitName(st, fwdName);
+    ndRef = AstNode::Value { value: AstValue::VFnRef { n: st.nid } };
+    dRef = emitIn(&mut st, ndRef);
+    st = emitVal(st, st.nid);
+    st.ok = true;
+    st.te = TE { node: st.nid, types: [targetFnTy] };
+    return st;
 };

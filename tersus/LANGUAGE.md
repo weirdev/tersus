@@ -309,6 +309,31 @@ type does not carry a decreases clause. Use a direct call for recursion that
 relies on `shrinks`. Contracted function types cannot be used as nominal
 generic type arguments.
 
+A resolved named generic function can also be converted to a thin `fn` pointer
+whenever a **fully known monomorphic** `fn(...) -> ...` type is expected (in a
+typed `let`, struct/enum field, `return`, tuple/list element, or a concrete
+`fn(...) -> ...` formal parameter position of a call):
+
+```tersus
+fn identity<T>(x: T) -> T { return x; };
+let intIdentity: fn(Int) -> Int = identity;
+return intIdentity(42);
+```
+
+One fresh instantiation is unified against both the expected parameter types
+and the expected return type, so type and array-size parameters can be solved
+from inputs or independently from the return type. All type, size, lifetime,
+and explicit region parameters must be uniquely and concretely solved, and all
+declared trait bounds, associated equalities, lifetime outlives constraints,
+and pointer contracts are checked at the conversion site (via a monomorphic
+forwarder calling the specialized instance with no runtime size parameters).
+There are no polymorphic function values and no overload resolution: bare
+untyped `let f = identity;`, polymorphic expected `fn` types, and prohibited
+real targets (`~` diverging functions including imported ones, `extern fn`,
+trait stubs, `ghost fn`, `async fn`, variadic packs, indirect recursion cycles,
+and `&mut`/`from`/`writes`/non-`System` region targets) are rejected. Local
+variable shadowing takes precedence over top-level generic function names.
+
 ### Boxed closures
 
 `Closure<fn(...) -> R>` owns its captured environment. It is not a `fn`
@@ -2122,7 +2147,7 @@ fn dot<n>(a: Array<Int, n>, b: Array<Int, n>) -> Int {
 return dot(#[1, 2, 3], #[4, 5, 6]) + dot(#[2], #[5]);   // 42
 ```
 
-- **A call does not write the sizes.** The arguments decide them: `dot(#[1, 2, 3], ...)` makes `n` 3, every other use of `n` has to agree (`dot(#[1, 2], #[1, 2, 3])` is rejected: `argument 2 of dot: expected Array<Int, 2>, got Array<Int, 3>`), and a size that no argument decides is an error (`fn f<n>() -> Int` cannot be called). The sizes are the last parameters of the function, so a function value cannot have them, and `h = dot` is an error (a function with sizes is called). A function of an impl can have them (`impl S { fn f<n>(a: Array<Int, n>) -> Int { ... } }`), after those of the impl, but not one of an impl of a trait yet.
+- **A call does not write the sizes.** The arguments decide them: `dot(#[1, 2, 3], ...)` makes `n` 3, every other use of `n` has to agree (`dot(#[1, 2], #[1, 2, 3])` is rejected: `argument 2 of dot: expected Array<Int, 2>, got Array<Int, 3>`), and a size that no argument decides is an error (`fn f<n>() -> Int` cannot be called). Untyped `h = dot` is an error (a function with sizes is polymorphic and cannot be used as an unspecialized value), while converting `dot` to a concrete monomorphic `fn(...) -> ...` type solves its sizes from the expected parameter and return types and emits a monomorphic thin-pointer forwarder with no runtime size parameters. A function of an impl can have them (`impl S { fn f<n>(a: Array<Int, n>) -> Int { ... } }`), after those of the impl, but not one of an impl of a trait yet.
 - **A size is an `Int` in the function.** The body and the contracts read it as a variable (`i < n`, `affirm n > 0`), and `array(n, x)` makes an array of it, with the size `n` in its type (the result type can say so: `-> Array<Int, n>`). It cannot be assigned, and a size in a type takes no arithmetic: `array(n + 1, 0)` is an error, since a size is a constant or a size parameter, which also keeps the number of copies finite.
 - **It is validated once.** The validator knows of `n` that it is the size of every array whose type says `n` (`size(a) = n`), as it knows the constant of an array of a size, and nothing else: a caller proves what the contract asks of `n` for its own size. Callers know the function by its contract, as for any function.
 - **Native code is made for each size.** An array is held inline, so a program that runs has a copy of the function for each list of sizes it is called with (`dot<3>` and `dot<1>` above), with the sizes replaced by the constants (`MirMono`). A size that a function passes on to another it calls is one of its own sizes, which the copy of it has replaced.

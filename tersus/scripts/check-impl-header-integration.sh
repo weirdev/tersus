@@ -72,3 +72,36 @@ grep -F 'call const fn "<Wrap$$sz$3 as Tag<'\''T>>::pick<Int>" ' "$tmp/d2_param.
 grep -F 'call const fn "<Wrap$$sz$4 as Tag<'\''T>>::pick<Int>" ' "$tmp/d2_param.mir"
 grep -F 'call const fn "Tag<'\''T> for Wrap$$sz$3::pick[Int]" ' "$tmp/d2_param.mir"
 grep -F 'call const fn "Tag<'\''T> for Wrap$$sz$4::pick[Int]" ' "$tmp/d2_param.mir"
+
+# D3 MIR inspection: (a) emitted pointer target forwarder has NO runtime size params,
+# and (b) specialized generic instances stay reachable in MIR without any direct source call.
+cat > "$tmp/d3_sized_mir.tersus" <<'EOF'
+fn firstElem<n>(a: &Array<Int, n>) -> Int [{ affirm n > 0; }] { return get(a, 0); };
+let f: fn(xs: &Array<Int, 3>) -> Int [{ affirm size(xs) = 3; }] = firstElem;
+a = #[42, 1, 2];
+return f(&a);
+EOF
+"$compiler" mir "$tmp/d3_sized_mir.tersus" > "$tmp/d3_sized.mir"
+grep -E '^function "\$genfn\$[^"]*" params 1 1 returns some int sizeparams 0 typeparams 0 ' "$tmp/d3_sized.mir"
+grep -F 'call const fn "firstElem<3>" 1 ' "$tmp/d3_sized.mir"
+grep -F 'function "firstElem<3>" params 1 1 returns some int sizeparams 0 typeparams 0 ' "$tmp/d3_sized.mir"
+
+mkdir -p "$tmp/d3pkg/lib"
+: > "$tmp/d3pkg/package.tersus"
+cat > "$tmp/d3pkg/lib/ops.tersus" <<'EOF'
+pub trait Score { fn score(self: &Self) -> Int; };
+pub fn evalScore<T: Score>(x: T) -> Int { return x.score() + 2; };
+EOF
+cat > "$tmp/d3pkg/main.tersus" <<'EOF'
+import d3pkg::lib::ops { Score, evalScore };
+struct Item { v: Int };
+impl Score for Item { fn score(self: &Self) -> Int { return self.v * 4; }; };
+struct Holder { f: fn(Item) -> Int };
+h = Holder { f: evalScore };
+g = h.f;
+return g(Item { v: 10 });
+EOF
+"$compiler" --package-root "d3pkg=$tmp/d3pkg" mir "$tmp/d3pkg/main.tersus" > "$tmp/d3_imported.mir"
+grep -E '^function "\$genfn\$[^"]*" params 1 1 returns some int sizeparams 0 typeparams 0 ' "$tmp/d3_imported.mir"
+grep -F 'call const fn "d3pkg$lib$ops$evalScore[Item]" 1 ' "$tmp/d3_imported.mir"
+grep -F 'function "d3pkg$lib$ops$evalScore[Item]" ' "$tmp/d3_imported.mir"
