@@ -9,7 +9,7 @@ import mir::full::records { EnvEntry, entryAt, envEntries };
 import mir::full::tokens { genericParamsEnd, isClosureTypeTag, isPrimitiveTypeTag, isRefAt, isRefTag, isSharedRefAt, isSharedRefTag, paramEnd, refInnerAt, textAt, textStrAt, quotedAt, unwrapRefTokens, wordIs, numberAt, sliceTokens, typeEnd, argEnd, fnReturnEnd, namesEnd, normalizeType };
 import mir::instances::names { instanceNameAt };
 import mir::copies::keys { sameTokens, copyFind };
-import mir::encode::wire { EnvLookup, FnTable, ProofRule, SplitEnv, StorageInfo, emptyFnTable, fnTableIndex, isFnConstTokens, isModelBoxName, isModelSequenceName, noStorage, ownSplitEnv, protocolStorageOf, sourceSuffix, isModelSliceName };
+import mir::encode::wire { EnvLookup, FnInfo, FnTable, ProofRule, SplitEnv, StorageInfo, emptyFnTable, fnTableIndex, isFnConstTokens, isModelBoxName, isModelSequenceName, noStorage, ownSplitEnv, protocolStorageOf, sourceSuffix, isModelSliceName, validatorSymbol };
 
 // Type-level helpers, FieldPaths.hs port (fieldPaths / mayBe), and reference-holder
 // predicates matching SelfHostedMir.hs.
@@ -1368,4 +1368,110 @@ fn populateTypeCaches(storage: &StorageInfo, baseTable: TypeTable) -> TypeTable 
         declContainsRefs: containsCache,
         emptyFields: midTable.emptyFields
     };
+};
+fn typeMayMutate(storage: &StorageInfo, table: &TypeTable, startTy: &List<Token>) -> Bool ~ {
+    if scalarType(startTy) || wordIs(startTy, 0, "fn") || wordIs(startTy, 0, "fnc") { return false; };
+    let seen: HashSet<String> = HashSet::new();
+    let work: List<List<Token>> = [clone(startTy)];
+    while size(&work) > 0 ~ {
+        t = clone(get(&work, size(&work) - 1));
+        work.pop();
+        tag = textStrAt(&t, 0);
+        if tag.same("mutref") || tag.same("lmutref")
+            || tag.same("closureonce") || tag.same("sendclosureonce")
+            || tag.same("closuremut") || tag.same("sendclosuremut") {
+            return true;
+        } else if tag.same("ref") || tag.same("lref") || tag.same("sref") {
+            work.push(unwrapRefTokens(&t));
+        } else if tag.same("array") {
+            work.push(sliceTokens(&t, 1, typeEnd(&t, 1)));
+        } else if tag.same("tuple") {
+            for et in tupleElemTypes(&t) { work.push(clone(et)); };
+        } else if tag.same("uninit") || tag.same("block") || tag.same("blockr") {
+            work.push(sliceTokens(&t, 1, size(&t)));
+        } else if tag.same("named") {
+            le = listElement(storage, &t);
+            be = boxContent(storage, &t);
+            if le is Option::Some || be is Option::Some {
+                elem = [];
+                if le is Option::Some { elem = (le as Option::Some).value; }
+                else if be is Option::Some { elem = (be as Option::Some).value; };
+                work.push(elem);
+                inst = instanceNameAt(&t, 0);
+                base = textAt(&t, 1);
+                if table.decls.contains(&inst) {
+                    if seen.insertBorrowed(&inst) {
+                        work = pushDeclFieldsByKey(work, &table.decls, &inst);
+                    };
+                } else if table.decls.contains(&base) {
+                    if seen.insertBorrowed(&base) {
+                        work = pushDeclFieldsByKey(work, &table.decls, &base);
+                    };
+                };
+            } else {
+                inst = instanceNameAt(&t, 0);
+                base = textAt(&t, 1);
+                if table.decls.contains(&inst) {
+                    if seen.insertBorrowed(&inst) {
+                        work = pushDeclFieldsByKey(work, &table.decls, &inst);
+                    };
+                } else if table.decls.contains(&base) {
+                    n = numberAt(&t, 2);
+                    p = 3;
+                    if n > 0 { for i in 0..n {
+                        if wordIs(&t, p, "type") { work.push(sliceTokens(&t, p + 1, typeEnd(&t, p + 1))); };
+                        p = argEnd(&t, p);
+                    }; };
+                    if seen.insertBorrowed(&base) {
+                        work = pushDeclFieldsByKey(work, &table.decls, &base);
+                    };
+                } else if table.modelElems.contains(&inst) {
+                    work.push(clone(*table.modelElems.lookupRef(&inst)));
+                } else if table.modelElems.contains(&base) {
+                    work.push(clone(*table.modelElems.lookupRef(&base)));
+                } else {
+                    return true;
+                };
+            };
+        } else if tag.same("variant") {
+            fam = tableVariantFamily(table, textStrAt(&t, 1));
+            if !table.decls.contains(&fam) { return true; };
+            if seen.insertBorrowed(&fam) {
+                work = pushDeclFieldsByKey(work, &table.decls, &fam);
+            };
+        };
+    };
+    return false;
+};
+fn fnIsUpdateCapable(penv: &ProgramEnv, fnInfo: &FnInfo) -> Bool ~ {
+    if size(&fnInfo.specMutParams) > 0 || size(&fnInfo.mutBorrowed) > 0 || size(&fnInfo.specWrites) > 0 {
+        return true;
+    };
+    for p in &fnInfo.params {
+        lIdx = fnInfo.locals.lookupIndex(p);
+        if lIdx < 0 { return true; };
+        decl = fnInfo.locals.valueRefAt(lIdx);
+        if typeMayMutate(&penv.storage, &penv.table, &(*decl).ty) {
+            return true;
+        };
+    };
+    return false;
+};
+fn calleeIsUpdateCapable(penv: &ProgramEnv, callee: &String) -> Bool ~ {
+    fi = fnTableIndex(&penv.functions, callee);
+    if fi >= 0 && fi < size(&penv.functions.items) {
+        if fnIsUpdateCapable(penv, &get(penv.functions.items, fi)) {
+            return true;
+        };
+    };
+    implName = validatorSymbol(&penv.checkToImpl, callee);
+    if implName != callee {
+        ifi = fnTableIndex(&penv.functions, &implName);
+        if ifi >= 0 && ifi < size(&penv.functions.items) {
+            if fnIsUpdateCapable(penv, &get(penv.functions.items, ifi)) {
+                return true;
+            };
+        };
+    };
+    return false;
 };
