@@ -4,6 +4,7 @@ import data::codec::floatbits { parseFloatDecimalBits };
 import data::ast::ast { AstAttr, AstAttrArg, AstTraitRef, AstTraitRefs, AstAssocConstraint, AstWherePred, AstWherePreds, AstName, AstValue, AstBody, AstExpression, AstTermination, AstValidation, AstProof, AstRule, AstStatement, AstSignature, AstTraitFn, AstBound, AstField, AstVariant, AstValueField, AstArg, AstOptName, AstOptTermination, AstBuiltin, AstRel, astRelWord, AstNames, AstValues, AstStatements, AstExpressions, AstProofs, AstValueFields, AstArgs, AstElaborated, AstNode, AstProgram };
 import data::defs::defs { FnTraitKind, fnTraitKindFromWord };
 import data::arena::arena { reorderArena, nodeChildren };
+import data::reader::reader { nodeRefs };
 import data::intrinsics::intrinsics { AstPrim, astPrimParams, astPrimProofName, astPrimDeclName, astPrimWord };
 import data::unicode::unicode { parserUnicodeLower };
 import parser::lexer::lexer as lex;
@@ -47,14 +48,14 @@ struct St {
     pub mintedTraits: List<Int>,
     pub selfName: String, pub hasSelf: Bool, pub selfTy: Type, pub hasSelfTy: Bool,
     pub typeParams: List<String>, pub implParams: List<String>, pub locate: Bool,
-    pub err: String, pub errPos: Int, pub errByte: Int, pub pack: String, pub allowAtomicGhost: Bool, pub inPackBound: Bool
+    pub err: String, pub errPos: Int, pub errByte: Int, pub pack: String, pub inPackBound: Bool
 };
 impl Clone for St { };
 
 struct Checkpoint {
     pub pos: Int, pub selfName: String, pub hasSelf: Bool, pub selfTy: Type, pub hasSelfTy: Bool,
     pub typeParams: List<String>, pub implParams: List<String>, pub locate: Bool,
-    pub err: String, pub errPos: Int, pub errByte: Int, pub pack: String, pub allowAtomicGhost: Bool, pub inPackBound: Bool,
+    pub err: String, pub errPos: Int, pub errByte: Int, pub pack: String, pub inPackBound: Bool,
     pub nodeCount: Int, pub ctorCount: Int, pub fieldCount: Int, pub typeCount: Int, pub genericCount: Int, pub predCount: Int, pub mintedCount: Int
 };
 impl Clone for Checkpoint { };
@@ -62,7 +63,7 @@ fn checkpoint(st: &St) -> Checkpoint ~ {
     return Checkpoint {
         pos: st.pos, selfName: clone(st.selfName), hasSelf: st.hasSelf, selfTy: clone(st.selfTy), hasSelfTy: st.hasSelfTy,
         typeParams: clone(st.typeParams), implParams: clone(st.implParams), locate: st.locate,
-        err: clone(st.err), errPos: st.errPos, errByte: st.errByte, pack: clone(st.pack), allowAtomicGhost: st.allowAtomicGhost, inPackBound: st.inPackBound,
+        err: clone(st.err), errPos: st.errPos, errByte: st.errByte, pack: clone(st.pack), inPackBound: st.inPackBound,
         nodeCount: size(st.nodes), ctorCount: size(st.ctors), fieldCount: size(st.fieldsOf), typeCount: size(st.types), genericCount: size(st.generics), predCount: size(st.preds), mintedCount: size(st.mintedTraits)
     };
 };
@@ -95,7 +96,6 @@ fn restore(st: St, saved: Checkpoint) -> St ~ {
     s.errPos = saved.errPos;
     s.errByte = saved.errByte;
     s.pack = saved.pack;
-    s.allowAtomicGhost = saved.allowAtomicGhost;
     s.inPackBound = saved.inPackBound;
     return s;
 };
@@ -132,16 +132,7 @@ impl Clone for FieldOut { };
 fn newSt() -> St ~ {
     return St { pos: 0, nodes: [], ctors: [], ctorPrev: [], ctorIdx: HashMap::new(), fieldsOf: [], types: [], generics: [], preds: [], mintedTraits: [],
         selfName: String::new(), hasSelf: false, selfTy: Type::TInt, hasSelfTy: false,
-        typeParams: [], implParams: [], locate: false, err: String::new(), errPos: 0, errByte: 0 - 1, pack: String::new(), allowAtomicGhost: false, inPackBound: false };
-};
-fn probeState(st: &St, pos: Int, typeParams: List<String>) -> St ~ {
-    return St {
-        pos: pos, nodes: [], ctors: clone(st.ctors), ctorPrev: clone(st.ctorPrev), ctorIdx: clone(st.ctorIdx),
-        fieldsOf: clone(st.fieldsOf), types: clone(st.types), generics: clone(st.generics), preds: clone(st.preds), mintedTraits: [],
-        selfName: clone(st.selfName), hasSelf: st.hasSelf, selfTy: clone(st.selfTy), hasSelfTy: st.hasSelfTy,
-        typeParams: typeParams, implParams: clone(st.implParams), locate: false,
-        err: String::new(), errPos: 0, errByte: 0 - 1, pack: clone(st.pack), allowAtomicGhost: false, inPackBound: st.inPackBound
-    };
+        typeParams: [], implParams: [], locate: false, err: String::new(), errPos: 0, errByte: 0 - 1, pack: String::new(), inPackBound: false };
 };
 fn fail<T>(st: St, msg: &String) -> Res<T> [{ }] [{ affirm return.out is Option::None; }] ~ {
     s = st;
@@ -319,79 +310,11 @@ fn failAtByte<T>(st: St, bytePos: Int, msg: &String) -> Res<T> [{ }] [{ affirm r
     };
     return Res<T> { st: s, out: Option::None };
 };
-fn isInternalLocalInvHook(name: &String) -> Bool [{ }] [{ }] {
-    return (*name).eqStr("localOpenInternal") || (*name).eqStr("localCloseInternal") || (*name).eqStr("localPeekInternal");
-};
-fn isInternalLocalInvHookStr<'a>(name: Str<'a>) -> Bool [{ }] [{ }] {
-    return name.same("localOpenInternal") || name.same("localCloseInternal") || name.same("localPeekInternal");
-};
-fn isInternalLocalOrAtomicHook(name: &String) -> Bool [{ }] [{ }] {
-    return isInternalLocalInvHook(name)
-        || (*name).eqStr("internalLocalOpenBody")
-        || (*name).eqStr("internalLocalRef")
-        || (*name).eqStr("internalAtomicGhostDeposit")
-        || (*name).eqStr("internalAtomicGhostSwap")
-        || (*name).eqStr("internalAtomicGhostRead");
-};
-fn isInternalLocalOrAtomicHookStr<'a>(name: Str<'a>) -> Bool [{ }] [{ }] {
-    return isInternalLocalInvHookStr(name)
-        || name.same("internalLocalOpenBody")
-        || name.same("internalLocalRef")
-        || name.same("internalAtomicGhostDeposit")
-        || name.same("internalAtomicGhostSwap")
-        || name.same("internalAtomicGhostRead");
-};
-fn isInternalLocalInvAttr(name: &String) -> Bool [{ }] [{ }] {
-    return (*name).eqStr("localInvariant")
-        || (*name).eqStr("localInvariantObs")
-        || (*name).eqStr("localInvariantGen")
-        || (*name).eqStr("atomicInvariant");
-};
-fn isInternalLocalInvAttrStr<'a>(name: Str<'a>) -> Bool [{ }] [{ }] {
-    return name.same("localInvariant")
-        || name.same("localInvariantObs")
-        || name.same("localInvariantGen")
-        || name.same("atomicInvariant");
-};
-fn isDigitsFromStr<'a>(s: Str<'a>, start: Int) -> Bool [{ }] [{ }] {
-    n = s.bytes.len;
-    if start < 0 || start >= n { return false; };
-    i = start;
-    while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
-        b = toInt(s.get(i));
-        if b < 48 || b > 57 { return false; };
-        i = i + 1;
-    };
-    return true;
-};
-fn isInternalLocalTempStr<'a>(name: Str<'a>) -> Bool [{ }] [{ }] {
-    if name.startsWith("locTgt") { return isDigitsFromStr(name, 6); };
-    if name.startsWith("locCur") { return isDigitsFromStr(name, 6); };
-    if name.startsWith("locOut") { return isDigitsFromStr(name, 6); };
-    if name.startsWith("locNext") { return isDigitsFromStr(name, 7); };
-    if name.startsWith("locNewSt") { return isDigitsFromStr(name, 8); };
-    if name.startsWith("locDone") { return isDigitsFromStr(name, 7); };
-    if name.startsWith("locSt") { return isDigitsFromStr(name, 5); };
-    return false;
-};
-fn isReservedInternalToken(sourceText: &lex::LexedSource, pos: Int) -> Bool ~ {
-    if !lex::sameTokenKind(lex::tokKindAt(sourceText, pos), lex::TokenKind::Ident) { return false; };
-    tokNm = lex::tokStr(sourceText, pos);
-    if isInternalLocalOrAtomicHookStr(tokNm) || isInternalLocalTempStr(tokNm) { return true; };
-    if pos > 0 && lex::sameTokenKind(lex::tokKindAt(sourceText, pos - 1), lex::TokenKind::At) && isInternalLocalInvAttrStr(tokNm) {
-        return true;
-    };
-    return false;
-};
 fn parseVariable(sourceText: &lex::LexedSource, st: St) -> Res<String> ~ {
     s = st;
     k = lex::tokKindAt(sourceText, s.pos);
     if lex::sameTokenKind(k, lex::TokenKind::Ident) {
-        tok = lex::tokStr(sourceText, s.pos);
-        if !s.allowAtomicGhost && isInternalLocalInvHookStr(tok) {
-            return fail(s, String::fromStr("internal local_invariant operation cannot be called directly"));
-        };
-        nm = tok.toString();
+        nm = lex::tokStr(sourceText, s.pos).toString();
         s.pos = s.pos + 1;
         return ok(s, nm);
     };
@@ -1576,7 +1499,6 @@ fn valueBlockJumpsOut(st: &St, stmts: &List<Int>) -> Bool ~ {
 fn scopedExpr(st: St, stmts: &List<Int>, value: Int) -> Res<Int> ~ {
     // Check raw expressions here too: const bounds can be evaluated before elaboration.
     if valueBlockJumpsOut(&st, stmts) {
-        if st.allowAtomicGhost { return fail(st, String::fromStr("loop control is not allowed inside a local(...) invariant block")); };
         return fail(st, String::fromStr("loop control is only allowed inside a loop body and cannot jump out of a value block"));
     };
     Res { st: next, out: valid } = statementsList(st, stmts);
@@ -2079,226 +2001,83 @@ fn ifLet(sourceText: &lex::LexedSource, st: St, valueForm: Bool) -> Res<Int> ~ {
     if no is Option::None { return Res<Int> { st: ns, out: Option::None }; };
     return stmtNode(ns, AstStatement::IfLet { subject: subject, pattern: pattern, yes: (yes as Option::Some).value, no: (no as Option::Some).value });
 };
-fn parseInternalAtomicGhost(sourceText: &lex::LexedSource, st: St, prim: AstPrim, arity: Int) -> Res<Int> ~ {
-    s = st; s.pos = s.pos + 1;
-    if !s.allowAtomicGhost {
-        return fail(s, String::fromStr("internal atomic_invariant operation cannot be called directly"));
-    };
-    if !atKind(sourceText, s, lex::TokenKind::LParen) { return fail(s, String::fromStr("expected (")); };
-    s.pos = s.pos + 1;
-    args = [];
-    i = 0;
-    while i < arity ~ {
-        if i > 0 {
-            if !atKind(sourceText, s, lex::TokenKind::Comma) { return fail(s, String::fromStr("expected ,")); };
-            s.pos = s.pos + 1;
-        };
-        a = expression(sourceText, s); Res { st: aState, out: aOk } = a;
-        if aOk is Option::None { return Res<Int> { st: aState, out: Option::None }; };
-        args.push((aOk as Option::Some).value);
-        s = aState;
-        i = i + 1;
-    };
-    if !atKind(sourceText, s, lex::TokenKind::RParen) { return fail(s, String::fromStr("expected )")); };
-    s.pos = s.pos + 1;
-    return primExpr(s, prim, args);
+fn invOpenBinder(sourceText: &lex::LexedSource, st: St, missing: Str<'static>) -> Res<String> ~ {
+    s = st;
+    if atKind(sourceText, &s, lex::TokenKind::KwGhost) { s.pos = s.pos + 1; };
+    Res { st: bState, out: bOk } = parseVariable(sourceText, s);
+    if bOk is Option::None { return fail(bState, String::fromStr(missing)); };
+    return ok(bState, (bOk as Option::Some).value);
 };
-fn parseAtomicOpenExpr(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
+fn parseInvOpenExpr(sourceText: &lex::LexedSource, st: St, atomic: Bool) -> Res<Int> ~ {
     s = st; s.pos = s.pos + 1;
-    if !atKind(sourceText, s, lex::TokenKind::LParen) { return fail(s, String::fromStr("expected (")); };
+    if !atKind(sourceText, &s, lex::TokenKind::LParen) { return fail(s, String::fromStr("expected (")); };
     s.pos = s.pos + 1;
-    tgt = expression(sourceText, s); Res { st: tState, out: tOk } = tgt;
+    Res { st: tState, out: tOk } = expression(sourceText, s);
     if tOk is Option::None { return Res<Int> { st: tState, out: Option::None }; };
+    target = (tOk as Option::Some).value;
     s = tState;
-    if !atKind(sourceText, s, lex::TokenKind::RParen) { return fail(s, String::fromStr("expected )")); };
+    if !atKind(sourceText, &s, lex::TokenKind::RParen) { return fail(s, String::fromStr("expected )")); };
     s.pos = s.pos + 1;
-    if !atKind(sourceText, s, lex::TokenKind::LBrace) { return fail(s, String::fromStr("expected { after atomic(...)")); };
-    s.pos = s.pos + 1;
-    body = expression(sourceText, s); Res { st: bState, out: bOk } = body;
-    if bOk is Option::None { return fail(bState, String::fromStr("atomic(...) block must contain a single atomic operation")); };
-    bodyId = (bOk as Option::Some).value;
-    s = bState;
-    if atKind(sourceText, s, lex::TokenKind::Semi) { s.pos = s.pos + 1; };
-    if !atKind(sourceText, s, lex::TokenKind::RBrace) {
-        return fail(s, String::fromStr("atomic(...) block must contain a single atomic operation"));
+    binders = [];
+    body = 0;
+    if !atomic && !atEnd(sourceText, &s) && lex::tokIsText(sourceText, s.pos, "|") {
+        s.pos = s.pos + 1;
+        Res { st: b1State, out: b1Ok } = invOpenBinder(sourceText, s, "expected binder name in local(...) |...|");
+        if b1Ok is Option::None { return Res<Int> { st: b1State, out: Option::None }; };
+        binders.push((b1Ok as Option::Some).value);
+        s = b1State;
+        if atKind(sourceText, &s, lex::TokenKind::Comma) {
+            s.pos = s.pos + 1;
+            Res { st: b2State, out: b2Ok } = invOpenBinder(sourceText, s, "expected ghost state binder name after , in local(...)");
+            if b2Ok is Option::None { return Res<Int> { st: b2State, out: Option::None }; };
+            binders.push((b2Ok as Option::Some).value);
+            s = b2State;
+        };
+        if atEnd(sourceText, &s) || !lex::tokIsText(sourceText, s.pos, "|") { return fail(s, String::fromStr("expected closing | after binder name in local(...)")); };
+        s.pos = s.pos + 1;
+        if !atKind(sourceText, &s, lex::TokenKind::LBrace) { return fail(s, String::fromStr("expected { after local(...) |...|")); };
+        Res { st: bState, out: bOk } = valueBlock(sourceText, s);
+        if bOk is Option::None { return Res<Int> { st: bState, out: Option::None }; };
+        body = (bOk as Option::Some).value;
+        s = bState;
+    } else {
+        single = if atomic { String::fromStr("atomic(...) block must contain a single atomic operation") } else { String::fromStr("local(...) block without |ghost st| must contain a single operation") };
+        if !atKind(sourceText, &s, lex::TokenKind::LBrace) {
+            if atomic { return fail(s, String::fromStr("expected { after atomic(...)")); };
+            return fail(s, String::fromStr("expected |ghost st| or { after local(...)"));
+        };
+        s.pos = s.pos + 1;
+        Res { st: bState, out: bOk } = expression(sourceText, s);
+        if bOk is Option::None {
+            if atomic { return fail(bState, &single); };
+            return fail(bState, String::fromStr("local(...) block must contain a single operation or use |ghost st| { ... }"));
+        };
+        body = (bOk as Option::Some).value;
+        s = bState;
+        if atKind(sourceText, &s, lex::TokenKind::Semi) { s.pos = s.pos + 1; };
+        if !atKind(sourceText, &s, lex::TokenKind::RBrace) { return fail(s, &single); };
+        s.pos = s.pos + 1;
     };
-    s.pos = s.pos + 1;
-    return withFieldsExpr(sourceText, s, bodyId);
+    Res { st: bnState, out: bnOk } = namesList(s, &binders);
+    if bnOk is Option::None { return Res<Int> { st: bnState, out: Option::None }; };
+    Res { st: oState, out: oOk } = exprNode(bnState, AstExpression::InvOpen { atomic: atomic, target: target, binders: (bnOk as Option::Some).value, body: body });
+    if oOk is Option::None { return Res<Int> { st: oState, out: Option::None }; };
+    return withFieldsExpr(sourceText, oState, (oOk as Option::Some).value);
 };
-fn parseLocalOpenExpr(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
-    startTokPos = st.pos;
-    s = st; s.pos = s.pos + 1;
-    if !atKind(sourceText, s, lex::TokenKind::LParen) { return fail(s, String::fromStr("expected (")); };
-    s.pos = s.pos + 1;
-    // Scan raw target expression inside local(...)
-    tgtStartTok = s.pos;
-    nToks = size(sourceText.tokens);
-    tp = tgtStartTok;
-    pDepth = 1;
-    while tp < nToks && pDepth > 0 ~ {
-        ttk = lex::tokKindAt(sourceText, tp);
-        if lex::sameTokenKind(ttk, lex::TokenKind::LParen) { pDepth = pDepth + 1; tp = tp + 1; }
-        else if lex::sameTokenKind(ttk, lex::TokenKind::RParen) {
-            pDepth = pDepth - 1;
-            if pDepth > 0 { tp = tp + 1; };
-        } else {
-            tp = tp + 1;
+// `local(inv) { op }` and `atomic(inv) { op }` stand for `op`
+fn singleOpenBody(st: &St, id: Int) -> Int ~ {
+    cur = id;
+    going = true;
+    while going ~ {
+        going = false;
+        n = nodeAt(st, cur);
+        if n is AstNode::Expression && (n as AstNode::Expression).value is AstExpression::InvOpen {
+            o = (n as AstNode::Expression).value as AstExpression::InvOpen;
+            bn = nodeAt(st, o.binders);
+            if bn is AstNode::Names && (bn as AstNode::Names).value is AstNames::End { cur = o.body; going = true; };
         };
     };
-    if pDepth != 0 || tp <= tgtStartTok { return fail(St { pos: tp, ..s }, String::fromStr("expected target expression in local(...)")); };
-    tgtScan = tgtStartTok;
-    while tgtScan < tp ~ {
-        if isReservedInternalToken(sourceText, tgtScan) {
-            return fail(St { pos: tgtScan, ..s }, String::fromStr("internal local_invariant operation cannot be called directly"));
-        };
-        tgtScan = tgtScan + 1;
-    };
-    tgtText = joinTokensRange(sourceText, tgtStartTok, tp);
-    tgtIn = newInput(clone(tgtText));
-    tgtProbe = probeState(&s, 0, clone(s.typeParams));
-    tgtRes = expression(&tgtIn, tgtProbe); Res { st: tgtResSt, out: tgtResOk } = tgtRes;
-    if tgtResOk is Option::None || !atEnd(&tgtIn, &tgtResSt) {
-        errMsg = if size(&tgtResSt.err.bytes) > 0 { clone(tgtResSt.err) } else { String::fromStr("invalid target expression in local(...)") };
-        s.pos = tgtStartTok;
-        return fail(s, &errMsg);
-    };
-    s.pos = tp + 1;
-
-    // Optional binder form:
-    //   local(inv) |cur, ghost st| { ... }  (binds runtime Int `cur` AND ghost state `st`)
-    //   local(inv) |ghost st| { ... }       (binds ghost state `st` only)
-    if !atEnd(sourceText, s) && lex::tokIsText(sourceText, s.pos, "|") {
-        s.pos = s.pos + 1;
-        hasCurBinder = false;
-        curBinderName = String::new();
-        if atKind(sourceText, s, lex::TokenKind::KwGhost) {
-            s.pos = s.pos + 1;
-        };
-        bn = parseVariable(sourceText, s); Res { st: bnSt, out: bnOk } = bn;
-        if bnOk is Option::None { return fail(bnSt, String::fromStr("expected binder name in local(...) |...|")); };
-        binderName = (bnOk as Option::Some).value;
-        bnView = binderName.asStr();
-        if isInternalLocalTempStr(bnView) {
-            return fail(bnSt, String::fromStr("internal local_invariant operation cannot be called directly"));
-        };
-        s = bnSt;
-        if atKind(sourceText, s, lex::TokenKind::Comma) {
-            hasCurBinder = true;
-            curBinderName = clone(binderName);
-            s.pos = s.pos + 1;
-            if atKind(sourceText, s, lex::TokenKind::KwGhost) {
-                s.pos = s.pos + 1;
-            };
-            bn2 = parseVariable(sourceText, s); Res { st: bn2St, out: bn2Ok } = bn2;
-            if bn2Ok is Option::None { return fail(bn2St, String::fromStr("expected ghost state binder name after , in local(...)")); };
-            binderName = (bn2Ok as Option::Some).value;
-            bn2View = binderName.asStr();
-            if isInternalLocalTempStr(bn2View) {
-                return fail(bn2St, String::fromStr("internal local_invariant operation cannot be called directly"));
-            };
-            s = bn2St;
-        };
-        if atEnd(sourceText, s) || !lex::tokIsText(sourceText, s.pos, "|") {
-            return fail(s, String::fromStr("expected closing | after binder name in local(...)"));
-        };
-        s.pos = s.pos + 1;
-        if !atKind(sourceText, s, lex::TokenKind::LBrace) {
-            return fail(s, String::fromStr("expected { after local(...) |...|"));
-        };
-        bp = s.pos + 1;
-        bDepth = 1;
-        while bp < nToks && bDepth > 0 ~ {
-            btk = lex::tokKindAt(sourceText, bp);
-            if lex::sameTokenKind(btk, lex::TokenKind::LBrace) { bDepth = bDepth + 1; bp = bp + 1; }
-            else if lex::sameTokenKind(btk, lex::TokenKind::RBrace) {
-                bDepth = bDepth - 1;
-                if bDepth > 0 { bp = bp + 1; };
-            } else {
-                bp = bp + 1;
-            };
-        };
-        if bDepth != 0 { return fail(St { pos: bp, ..s }, String::fromStr("unterminated { ... } in local(...)")); };
-        scanP = s.pos + 1;
-        while scanP < bp ~ {
-            if isReservedInternalToken(sourceText, scanP) {
-                return fail(St { pos: scanP, ..s }, String::fromStr("internal local_invariant operation cannot be called directly"));
-            };
-            scanP = scanP + 1;
-        };
-        bodyText = joinTokensRange(sourceText, s.pos + 1, bp);
-        bodyWrapped = "{ ".concatString(&bodyText).concatStr(" }");
-        bodyIn = newInput(bodyWrapped);
-        bodyProbe = probeState(&s, 0, clone(s.typeParams));
-        bodyRes = valueBlock(&bodyIn, bodyProbe); Res { st: bodyResSt, out: bodyResOk } = bodyRes;
-        if bodyResOk is Option::None || !atEnd(&bodyIn, &bodyResSt) {
-            errMsg = if size(&bodyResSt.err.bytes) > 0 { clone(bodyResSt.err) } else { String::fromStr("invalid body block in local(...)") };
-            return fail(St { pos: s.pos, ..s }, &errMsg);
-        };
-        savedEndPos = bp + 1;
-        origLocate = s.locate;
-        origAllowAtomic = s.allowAtomicGhost;
-        synth = String::fromStr("{ locTgt");
-        ds0 = pushIntDigits(&mut synth, startTokPos);
-        ds1 = synth.pushStrView(" = internalLocalRef(");
-        ds2 = synth.pushStr(&tgtText);
-        ds3 = synth.pushStrView("); (locCur");
-        ds4 = pushIntDigits(&mut synth, startTokPos);
-        ds5 = synth.pushStrView(", ghost ");
-        ds6 = synth.pushStr(&binderName);
-        ds7 = synth.pushStrView(") = locTgt");
-        ds8 = pushIntDigits(&mut synth, startTokPos);
-        ds9 = synth.pushStrView(".localOpenInternal(); ");
-        if hasCurBinder {
-            ds9a = synth.pushStr(&curBinderName);
-            ds9b = synth.pushStrView(" = locCur");
-            ds9c = pushIntDigits(&mut synth, startTokPos);
-            ds9d = synth.pushStrView("; ");
-        };
-        ds9e = synth.pushStrView("(locOut");
-        ds10 = pushIntDigits(&mut synth, startTokPos);
-        ds11 = synth.pushStrView(", locNext");
-        ds12 = pushIntDigits(&mut synth, startTokPos);
-        ds13 = synth.pushStrView(", ghost locNewSt");
-        ds14 = pushIntDigits(&mut synth, startTokPos);
-        ds15 = synth.pushStrView(") = internalLocalOpenBody({ ");
-        ds16 = synth.pushStr(&bodyText);
-        ds17 = synth.pushStrView(" }); locDone");
-        ds18 = pushIntDigits(&mut synth, startTokPos);
-        ds19 = synth.pushStrView(" = locTgt");
-        ds20 = pushIntDigits(&mut synth, startTokPos);
-        ds21 = synth.pushStrView(".localCloseInternal(locCur");
-        ds22 = pushIntDigits(&mut synth, startTokPos);
-        ds23 = synth.pushStrView(", locNext");
-        ds24 = pushIntDigits(&mut synth, startTokPos);
-        ds25 = synth.pushStrView(", ghost locNewSt");
-        ds26 = pushIntDigits(&mut synth, startTokPos);
-        ds27 = synth.pushStrView("); locOut");
-        ds28 = pushIntDigits(&mut synth, startTokPos);
-        ds29 = synth.pushStrView(" }");
-        synthIn = newInput(synth);
-        synSt = St { pos: 0, locate: false, allowAtomicGhost: true, ..s };
-        er = expression(&synthIn, synSt); Res { st: erSt, out: erOk } = er;
-        if erOk is Option::None || !atEnd(&synthIn, &erSt) {
-            errMsg = catStrS("local(...) desugaring failed: ", clone(erSt.err));
-            return fail(St { pos: savedEndPos, locate: origLocate, allowAtomicGhost: origAllowAtomic, ..erSt }, &errMsg);
-        };
-        finalSt = St { pos: savedEndPos, locate: origLocate, allowAtomicGhost: origAllowAtomic, ..erSt };
-        return withFieldsExpr(sourceText, finalSt, (erOk as Option::Some).value);
-    };
-
-    // Single-op form: local(inv) { expr }
-    if !atKind(sourceText, s, lex::TokenKind::LBrace) { return fail(s, String::fromStr("expected |ghost st| or { after local(...)")); };
-    s.pos = s.pos + 1;
-    body = expression(sourceText, s); Res { st: bState, out: bOk } = body;
-    if bOk is Option::None { return fail(bState, String::fromStr("local(...) block must contain a single operation or use |ghost st| { ... }")); };
-    bodyId = (bOk as Option::Some).value;
-    s = bState;
-    if atKind(sourceText, s, lex::TokenKind::Semi) { s.pos = s.pos + 1; };
-    if !atKind(sourceText, s, lex::TokenKind::RBrace) {
-        return fail(s, String::fromStr("local(...) block without |ghost st| must contain a single operation"));
-    };
-    s.pos = s.pos + 1;
-    return withFieldsExpr(sourceText, s, bodyId);
+    return cur;
 };
 fn isLocalOpenAhead(sourceText: &lex::LexedSource, st: &St) -> Bool ~ {
     if !atContextual(sourceText, st, "local") || !atKindAt(sourceText, st, 1, lex::TokenKind::LParen) { return false; };
@@ -2320,16 +2099,11 @@ fn isLocalOpenAhead(sourceText: &lex::LexedSource, st: &St) -> Bool ~ {
 };
 fn nonInfixExpr(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     s = st;
-    if atContextual(sourceText, s, "internalAtomicGhostDeposit") { return parseInternalAtomicGhost(sourceText, s, AstPrim::AtomicGhostDeposit, 1); };
-    if atContextual(sourceText, s, "internalAtomicGhostSwap") { return parseInternalAtomicGhost(sourceText, s, AstPrim::AtomicGhostSwap, 3); };
-    if atContextual(sourceText, s, "internalAtomicGhostRead") { return parseInternalAtomicGhost(sourceText, s, AstPrim::AtomicGhostRead, 4); };
-    if atContextual(sourceText, s, "internalLocalOpenBody") { return parseInternalAtomicGhost(sourceText, s, AstPrim::LocalOpenBody, 1); };
-    if atContextual(sourceText, s, "internalLocalRef") { return parseInternalAtomicGhost(sourceText, s, AstPrim::LocalRef, 1); };
     if atContextual(sourceText, s, "atomic") && atKindAt(sourceText, s, 1, lex::TokenKind::LParen) {
-        return parseAtomicOpenExpr(sourceText, s);
+        return parseInvOpenExpr(sourceText, s, true);
     };
     if isLocalOpenAhead(sourceText, &s) {
-        return parseLocalOpenExpr(sourceText, s);
+        return parseInvOpenExpr(sourceText, s, false);
     };
     if atKind(sourceText, s, lex::TokenKind::KwIf) { return ifExpression(sourceText, s); };
     if atKind(sourceText, s, lex::TokenKind::KwMatch) { return matchExpression(sourceText, s); };
@@ -2853,9 +2627,6 @@ fn withFieldsExpr(sourceText: &lex::LexedSource, st: St, base: Int) -> Res<Int> 
         if resultPartsvOk is Option::None { return Res<Int> { st: resultPartsvState, out: Option::None }; };
         fname = (resultPartsvOk as Option::Some).value;
         s = resultPartsvState;
-        if !s.allowAtomicGhost && isInternalLocalInvHook(&fname) {
-            return fail(s, String::fromStr("internal local_invariant operation cannot be called directly"));
-        };
         if atKind(sourceText, s, lex::TokenKind::LParen) {
             s.pos = s.pos + 1;
             args = exprArgs(sourceText, s); Res { st: resultPartsargsState, out: resultPartsargsOk } = args;
@@ -2945,6 +2716,7 @@ fn exprParts(st: &St, id: Int) -> List<Int> ~ {
             AstExpression::IfLetExpr { subject: subject, arm: arm, no: no } => { return []; },
             AstExpression::Rebind { e: e, ty: ty, slots: slots } => { return []; },
             AstExpression::MatchPlanExpr { setup: setup, plan: plan, arms: arms } => { return []; },
+            AstExpression::InvOpen { atomic: atomic, target: target, binders: binders, body: body } => { return []; },
         };
     };
     return [];
@@ -2968,6 +2740,7 @@ fn exprVarName(st: &St, id: Int) -> String ~ {
             AstExpression::IfLetExpr { subject: subject, arm: arm, no: no } => { return String::new(); },
             AstExpression::Rebind { e: e, ty: ty, slots: slots } => { return String::new(); },
             AstExpression::MatchPlanExpr { setup: setup, plan: plan, arms: arms } => { return String::new(); },
+            AstExpression::InvOpen { atomic: atomic, target: target, binders: binders, body: body } => { return String::new(); },
         };
     };
     return String::new();
@@ -3202,11 +2975,10 @@ fn fieldFromExpr(st: St, litName: &String, from: Int, field: &String) -> Res<Int
     return fieldExprOwned(st, litName, field, from);
 };
 fn hasDupStrings(xs: &List<String>) -> Bool ~ {
-    i = 0;
-    for x in &xs {
-        j = 0;
-        for y in &xs { if j > i && y = x { return true; }; j = j + 1; };
-        i = i + 1;
+    seen = HashSet::new();
+    for x in xs {
+        if HashSet::contains(&seen, x) { return true; };
+        seen.insert(clone(x));
     };
     return false;
 };
@@ -5307,9 +5079,6 @@ fn parseAttr(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     if nvOk is Option::None { return fail(nvState, String::fromStr("expected an attribute name after @")); };
     attrName = (nvOk as Option::Some).value;
     s = nvState;
-    if !s.allowAtomicGhost && isInternalLocalInvAttr(&attrName) {
-        return fail(s, String::fromStr("internal local_invariant attribute cannot be written directly"));
-    };
     nn = putName(s, attrName); Res { st: nnState, out: nnOk } = nn;
     if nnOk is Option::None { return Res<Int> { st: nnState, out: Option::None }; };
     nameId = (nnOk as Option::Some).value;
@@ -5507,924 +5276,287 @@ fn tryPredStatement(sourceText: &lex::LexedSource, st: St) -> Res<List<Int>> ~ {
     return ok(pdState, [(pdOk as Option::Some).value]);
 };
 
-struct AtomicInvParam { pub name: String, pub tyText: String, pub isGhost: Bool, pub isGhostCtx: Bool };
-impl Clone for AtomicInvParam { };
-fn joinTokensRange(src: &lex::LexedSource, fromTok: Int, toTok: Int) -> String ~ {
-    nToks = size(&src.tokens);
-    lo = if fromTok < 0 { 0 } else { fromTok };
-    hi = if toTok > nToks { nToks } else { toTok };
-    if lo >= hi { return String::new(); };
-    cap = lex::tokEndAt(src, hi - 1) - lex::tokStartAt(src, lo);
-    if cap < 0 { cap = 0; };
-    out = String { bytes: List::withCapacity(cap) };
-    first = true;
-    prevIdx = 0 - 1;
-    i = lo;
-    while i < hi [{ affirm i >= lo; affirm i <= hi; }] ~ {
-        if !lex::sameTokenKind(lex::tokKindAt(src, i), lex::TokenKind::Eof) {
-            if !first && prevIdx >= 0 && lex::tokEndAt(src, prevIdx) < lex::tokStartAt(src, i) {
-                dSp = out.pushByte(toByte(32));
-            };
-            tok = lex::tokStr(src, i);
-            dTk = out.pushStrView(tok);
-            first = false;
-            prevIdx = i;
-        };
-        i = i + 1;
-    };
-    return out;
-};
-fn substInvTokens(lexed: &lex::LexedSource, fromTok: Int, toTok: Int, stateName: &String, stateRep: &String, ctxNames: &List<String>) -> String ~ {
-    nToks = size(&lexed.tokens);
-    lo = if fromTok < 0 { 0 } else { fromTok };
-    hi = if toTok > nToks { nToks } else { toTok };
-    if lo >= hi { return String::new(); };
-    cap = lex::tokEndAt(lexed, hi - 1) - lex::tokStartAt(lexed, lo) + 32;
-    if cap < 32 { cap = 32; };
-    out = String { bytes: List::withCapacity(cap) };
-    first = true;
-    prevIdx = 0 - 1;
-    i = lo;
-    while i < hi [{ affirm i >= lo; affirm i <= hi; }] ~ {
-        tk = lex::tokKindAt(lexed, i);
-        if !lex::sameTokenKind(tk, lex::TokenKind::Eof) {
-            if !first && prevIdx >= 0 && lex::tokEndAt(lexed, prevIdx) < lex::tokStartAt(lexed, i) {
-                dSp = out.pushByte(toByte(32));
-            };
-            tok = lex::tokStr(lexed, i);
-            replaced = false;
-            if lex::sameTokenKind(tk, lex::TokenKind::Ident) {
-                afterMember = prevIdx >= 0 && (
-                    lex::sameTokenKind(lex::tokKindAt(lexed, prevIdx), lex::TokenKind::Dot)
-                    || lex::sameTokenKind(lex::tokKindAt(lexed, prevIdx), lex::TokenKind::ColonColon)
-                );
-                if !afterMember {
-                    if tok.sameString(stateName) {
-                        dRep = out.pushStr(stateRep);
-                        replaced = true;
-                    } else {
-                        for ci in 0..size(ctxNames) {
-                            if !replaced && ci < size(ctxNames) && tok.sameString(&get(*ctxNames, ci)) {
-                                dSelf = out.pushStrView("self.");
-                                dCn = out.pushStr(&get(*ctxNames, ci));
-                                replaced = true;
-                            };
-                        };
-                    };
-                };
-            };
-            if !replaced {
-                dTk = out.pushStrView(tok);
-            };
-            first = false;
-            prevIdx = i;
-        };
-        i = i + 1;
-    };
-    return out;
-};
-fn substInvClauses(invText: &String, stateName: &String, stateRep: &String, ctxNames: &List<String>) -> String ~ {
-    lexed = lex::lexSource(clone(invText));
-    return substInvTokens(&lexed, 0, size(&lexed.tokens), stateName, stateRep, ctxNames);
-};
-fn stateOnlyInvClauses(invText: &String, stateName: &String, stateRep: &String, ctxNames: &List<String>, ghostNames: &List<String>) -> String ~ {
-    lexed = lex::lexSource(clone(invText));
-    nToks = size(&lexed.tokens);
-    out = String { bytes: List::withCapacity(size(&invText.bytes) + 32) };
-    startTok = 0;
-    braceDepth = 0;
-    parenDepth = 0;
-    bracketDepth = 0;
-    i = 0;
-    while i < nToks [{ affirm i >= 0; affirm i <= nToks; affirm startTok >= 0; affirm startTok <= i; }] ~ {
-        tk = lex::tokKindAt(&lexed, i);
-        isEof = lex::sameTokenKind(tk, lex::TokenKind::Eof);
-        isTopSemi = braceDepth = 0 && parenDepth = 0 && bracketDepth = 0 && lex::sameTokenKind(tk, lex::TokenKind::Semi);
-        if isEof || isTopSemi {
-            if i > startTok {
-                usesGhost = false;
-                j = startTok;
-                while j < i && !usesGhost [{ affirm j >= startTok; affirm j <= i; }] ~ {
-                    if lex::sameTokenKind(lex::tokKindAt(&lexed, j), lex::TokenKind::Ident) {
-                        tok = lex::tokStr(&lexed, j);
-                        for gi in 0..size(ghostNames) {
-                            if gi < size(ghostNames) && tok.sameString(&get(*ghostNames, gi)) { usesGhost = true; };
-                        };
-                    };
-                    j = j + 1;
-                };
-                if !usesGhost {
-                    clause = substInvTokens(&lexed, startTok, i, stateName, stateRep, ctxNames);
-                    if size(&clause.bytes) > 0 {
-                        dC = out.pushStr(&clause);
-                        dS = out.pushStrView("; ");
-                    };
-                };
-            };
-            startTok = i + 1;
-        } else {
-            if lex::sameTokenKind(tk, lex::TokenKind::LBrace) { braceDepth = braceDepth + 1; }
-            else if lex::sameTokenKind(tk, lex::TokenKind::RBrace) { if braceDepth > 0 { braceDepth = braceDepth - 1; }; }
-            else if lex::sameTokenKind(tk, lex::TokenKind::LParen) { parenDepth = parenDepth + 1; }
-            else if lex::sameTokenKind(tk, lex::TokenKind::RParen) { if parenDepth > 0 { parenDepth = parenDepth - 1; }; }
-            else if lex::sameTokenKind(tk, lex::TokenKind::LBracket) { bracketDepth = bracketDepth + 1; }
-            else if lex::sameTokenKind(tk, lex::TokenKind::RBracket) { if bracketDepth > 0 { bracketDepth = bracketDepth - 1; }; };
-        };
-        i = i + 1;
-    };
-    return out;
-};
-fn atAtomicInvariant(sourceText: &lex::LexedSource, st: &St) -> Bool ~ {
-    if !atContextual(sourceText, st, "atomic") { return false; };
+fn atInvariantDecl<'a>(sourceText: &lex::LexedSource, st: &St, word: Str<'a>) -> Bool ~ {
+    if !atContextual(sourceText, st, word) { return false; };
     if !atKindAt(sourceText, st, 1, lex::TokenKind::Unknown) { return false; };
     if !lex::tokIsText(sourceText, st.pos + 1, "_") { return false; };
     if !atKindAt(sourceText, st, 2, lex::TokenKind::KwInvariant) { return false; };
     return lex::tokEndAt(sourceText, st.pos) = lex::tokStartAt(sourceText, st.pos + 1)
         && lex::tokEndAt(sourceText, st.pos + 1) = lex::tokStartAt(sourceText, st.pos + 2);
 };
-fn scanRawValidationBlock(sourceText: &lex::LexedSource, st: St) -> Res<String> ~ {
+// The structs an invariant declaration introduces are known to the rest of the file as if they were written out.
+fn declareInvStruct(st: St, name: String, params: &List<String>, fieldNames: &List<String>, fieldTypes: &List<Type>) -> Res<Int> ~ {
     s = st;
-    if !atKind(sourceText, s, lex::TokenKind::LBracket) || !atKindAt(sourceText, s, 1, lex::TokenKind::LBrace) {
-        return fail(s, String::fromStr("expected [{"));
-    };
-    bodyStartTok = s.pos + 2;
-    p = s.pos + 2;
-    nToks = size(sourceText.tokens);
-    depth = 1;
-    while p < nToks && depth > 0 ~ {
-        tk = lex::tokKindAt(sourceText, p);
-        if lex::sameTokenKind(tk, lex::TokenKind::LBrace) {
-            depth = depth + 1;
-            p = p + 1;
-        } else if lex::sameTokenKind(tk, lex::TokenKind::RBrace) {
-            depth = depth - 1;
-            if depth = 0 {
-                if !lex::sameTokenKind(lex::tokKindAt(sourceText, p + 1), lex::TokenKind::RBracket) {
-                    return fail(St { pos: p + 1, ..s }, String::fromStr("expected }]"));
-                };
-                return ok(St { pos: p + 2, ..s }, joinTokensRange(sourceText, bodyStartTok, p));
-            };
-            p = p + 1;
+    if isBuiltinTypeName(&name) { return fail(s, cat3(clone(name), String::fromStr(" is a builtin type and cannot be a struct name"), String::new())); };
+    if hasDupStrings(fieldNames) { return fail(s, cat3(String::fromStr("Struct "), clone(name), String::fromStr(" repeats a field"))); };
+    if size(params) > 0 { s = setGenerics(s, &name, params); } else { s = removeGenerics(s, &name); };
+    s = shadowCtors(s, &name);
+    s = setCtor(s, &name, fieldNames);
+    variants = [clone(name)];
+    s = setTypeInfo(s, &name, &variants);
+    finfos = [];
+    i = 0;
+    for fname in fieldNames { finfos.push(FieldInfo { name: clone(fname), ty: typeAtOr(fieldTypes, i) }); i = i + 1; };
+    return ok(setFields(s, &name, &finfos), 0);
+};
+// The structs an invariant declaration introduces, in the order the lowering defines them.
+struct InvStructShape { pub name: String, pub generic: Bool, pub fields: List<String>, pub types: List<Type> };
+impl Clone for InvStructShape { };
+fn declareInvariantTypes(st: St, atomic: Bool, shared: Bool, hasStep: Bool, monotonic: Bool, name: &String, params: &List<String>, stateFields: &List<String>, stateTypes: &List<Type>, ctxNames: &List<String>, ctxTypes: &List<Type>) -> Res<Int> ~ {
+    addrTy = Type::TAddr { inner: Box::new(Type::TInt) };
+    blkTy = Type::TBlock { inner: Box::new(Type::TInt), region: Region::RSystem };
+    ctxFields = [String::fromStr("dummy")];
+    ctxTys = [Type::TInt];
+    for cn in ctxNames { ctxFields.push(clone(cn)); };
+    for ct in ctxTypes { ctxTys.push(clone(ct)); };
+    shapes = [
+        InvStructShape { name: catSStr(clone(name), "State"), generic: true, fields: clone(stateFields), types: clone(stateTypes) },
+        InvStructShape { name: catSStr(clone(name), "Ctx"), generic: true, fields: ctxFields, types: ctxTys }
+    ];
+    invFields = [];
+    invTys = [];
+    if !atomic {
+        invFields.push(String::fromStr("stateWord"));
+        invTys.push(Type::TInt);
+        if monotonic && hasStep {
+            obsIdName = catSStr(clone(name), "ObsId");
+            noArgs = [];
+            shapes.push(InvStructShape { name: clone(obsIdName), generic: false, fields: [String::fromStr("id")], types: [Type::TInt] });
+            shapes.push(InvStructShape { name: catSStr(clone(name), "Obs"), generic: false, fields: [String::fromStr("id"), String::fromStr("minState")], types: [Type::TInt, Type::TInt] });
+            invFields.push(String::fromStr("obsId"));
+            invTys.push(namedTypeOf(&obsIdName, &noArgs));
+        };
+    } else {
+        if monotonic {
+            shapes.push(InvStructShape { name: catSStr(clone(name), "Obs"), generic: false, fields: [String::fromStr("minState")], types: [Type::TInt] });
+        };
+        invFields.push(String::fromStr("wordAddr"));
+        invTys.push(clone(addrTy));
+        if shared {
+            shapes.push(InvStructShape { name: catSStr(clone(name), "Word"), generic: false, fields: [String::fromStr("dummy"), String::fromStr("wordAddr"), String::fromStr("wordBlk")], types: [Type::TInt, clone(addrTy), clone(blkTy)] });
+            shapes.push(InvStructShape { name: catSStr(clone(name), "WordCtx"), generic: false, fields: [String::fromStr("dummy"), String::fromStr("wordAddr")], types: [Type::TInt, clone(addrTy)] });
         } else {
-            p = p + 1;
+            invFields.push(String::fromStr("wordBlk"));
+            invTys.push(blkTy);
         };
     };
-    return fail(St { pos: p, ..s }, String::fromStr("unterminated [{ ... }] block"));
+    for cn in ctxNames { invFields.push(clone(cn)); };
+    for ct in ctxTypes { invTys.push(clone(ct)); };
+    shapes.push(InvStructShape { name: clone(name), generic: true, fields: invFields, types: invTys });
+    s = st;
+    noParams = [];
+    for sh in &shapes {
+        r = if sh.generic { declareInvStruct(s, clone(sh.name), params, &sh.fields, &sh.types) } else { declareInvStruct(s, clone(sh.name), &noParams, &sh.fields, &sh.types) };
+        Res { st: ds, out: dOk } = r;
+        if dOk is Option::None { return Res<Int> { st: ds, out: Option::None }; };
+        s = ds;
+    };
+    return ok(s, 0);
 };
-fn verifySynthValidationClauses<'a>(st: &St, clauses: &String, errLabel: Str<'a>) -> String ~ {
-    if size(&clauses.bytes) = 0 { return String::new(); };
-    wrapped = "[{ ".concatString(clauses).concatStr(" }]");
-    lexed = newInput(wrapped);
-    nToks = size(&lexed.tokens);
-    ti = 0;
-    while ti < nToks [{ affirm ti >= 0; affirm ti <= nToks; }] ~ {
-        if isReservedInternalToken(&lexed, ti) {
-            return String::fromStr("internal local_invariant operation cannot be called directly");
-        };
-        ti = ti + 1;
-    };
-    probe = probeState(st, 0, clone(st.typeParams));
-    vr = validationBlock(&lexed, probe); Res { st: vrSt, out: vrOk } = vr;
-    if vrOk is Option::None || !atEnd(&lexed, &vrSt) {
-        if size(&vrSt.err.bytes) > 0 {
-            return "invalid ".concat(errLabel).concatStr(" block: ").concat(&vrSt.err);
-        };
-        return "invalid ".concat(errLabel).concatStr(" block");
-    };
-    return String::new();
+fn validationIsAffirm(st: &St, id: Int) -> Bool ~ {
+    n = nodeAt(st, id);
+    return n is AstNode::Validation && (n as AstNode::Validation).value is AstValidation::ProofAssert;
 };
-fn parseInvariantParamType<'a>(sourceText: &lex::LexedSource, st: St, invTypeParams: &List<String>, kindLabel: Str<'a>) -> Res<String> ~ {
-    tyStartTok = st.pos;
-    tps = clone(st.typeParams);
-    for tp in invTypeParams { tps.push(clone(tp)); };
-    probe = probeState(&st, tyStartTok, tps);
-    tr = typeAnnotation(sourceText, probe); Res { st: trSt, out: trOk } = tr;
-    if trOk is Option::None || trSt.pos <= tyStartTok {
-        errMsg = "expected parameter type in ".concat(kindLabel);
-        if size(&trSt.err.bytes) > 0 { errMsg = errMsg.concatStr(": ").concat(&trSt.err); };
-        return fail(St { pos: trSt.pos, ..st }, &errMsg);
-    };
-    endTok = trSt.pos;
-    if !atKind(sourceText, &trSt, lex::TokenKind::Comma) && !atKind(sourceText, &trSt, lex::TokenKind::RParen) {
-        return fail(St { pos: endTok, ..st }, "expected , or ) after parameter type in ".concat(kindLabel));
-    };
-    scanP = tyStartTok;
-    while scanP < endTok ~ {
-        if isReservedInternalToken(sourceText, scanP) {
-            return fail(St { pos: scanP, ..st }, String::fromStr("internal local_invariant operation cannot be called directly"));
-        };
-        scanP = scanP + 1;
-    };
-    tyText = joinTokensRange(sourceText, tyStartTok, endTok);
-    if size(&tyText.bytes) = 0 {
-        return fail(St { pos: endTok, ..st }, "expected parameter type in ".concat(kindLabel));
-    };
-    return ok(St { pos: endTok, ..st }, tyText);
+// The name bound by `define name = e;`, or empty for any other validation
+fn validationDefineName(st: &St, id: Int) -> String ~ {
+    n = nodeAt(st, id);
+    if !(n is AstNode::Validation) || !((n as AstNode::Validation).value is AstValidation::AssignProofVar) { return String::new(); };
+    return nameText(st, ((n as AstNode::Validation).value as AstValidation::AssignProofVar).n);
 };
-fn tryAtomicInvariantStatement(sourceText: &lex::LexedSource, st: St) -> Res<List<Int>> ~ {
-    save = checkpoint(&st);
-    if !atAtomicInvariant(sourceText, st) {
-        return Res<List<Int>> { st: restore(st, save), out: Option::None };
+// The name in `rewrite eval name;`, or empty for any other validation
+fn validationEvalName(st: &St, id: Int) -> String ~ {
+    n = nodeAt(st, id);
+    if !(n is AstNode::Validation) || !((n as AstNode::Validation).value is AstValidation::Rewrite) { return String::new(); };
+    r = nodeAt(st, ((n as AstNode::Validation).value as AstValidation::Rewrite).r);
+    if !(r is AstNode::Rule) || !((r as AstNode::Rule).value is AstRule::Eval) { return String::new(); };
+    return nameText(st, ((r as AstNode::Rule).value as AstRule::Eval).n);
+};
+// Whether `id` is `define x = e;` with `e` reading the variable `name` (seen through any nested node).
+fn validationDefineReads(st: &St, id: Int, name: &String) -> Bool ~ {
+    n = nodeAt(st, id);
+    if !(n is AstNode::Validation) || !((n as AstNode::Validation).value is AstValidation::AssignProofVar) { return false; };
+    todo = [((n as AstNode::Validation).value as AstValidation::AssignProofVar).e];
+    while size(&todo) > 0 ~ {
+        cur = get(&todo, size(&todo) - 1);
+        todo.pop();
+        cn = nodeAt(st, cur);
+        if cn is AstNode::Expression && (cn as AstNode::Expression).value is AstExpression::Var {
+            if nameText(st, ((cn as AstNode::Expression).value as AstExpression::Var).n) = *name { return true; };
+        } else {
+            for c in nodeRefs(&cn) { todo.push(c); };
+        };
     };
+    return false;
+};
+struct InvParam { pub name: String, pub ty: Type, pub isPub: Bool, pub isGhost: Bool };
+impl Clone for InvParam { };
+fn invariantStatement(sourceText: &lex::LexedSource, st: St, atomic: Bool) -> Res<List<Int>> ~ {
+    label = if atomic { String::fromStr("atomic_invariant") } else { String::fromStr("local_invariant") };
     s = st; s.pos = s.pos + 3;
-    isShared = false;
-    if atContextual(sourceText, s, "shared") {
-        isShared = true;
-        s.pos = s.pos + 1;
-    };
-    nm = parseVariable(sourceText, s); Res { st: nmState, out: nmOk } = nm;
-    if nmOk is Option::None { return fail(nmState, String::fromStr("expected atomic_invariant name")); };
+    shared = atomic && atContextual(sourceText, &s, "shared");
+    if shared { s.pos = s.pos + 1; };
+    Res { st: nmState, out: nmOk } = parseVariable(sourceText, s);
+    if nmOk is Option::None { return fail(nmState, catStrS("expected ", catSStr(clone(label), " name"))); };
     invName = (nmOk as Option::Some).value;
     s = nmState;
-    invTypeParams = [];
-    if atKind(sourceText, s, lex::TokenKind::Lt) {
-        s.pos = s.pos + 1;
-        tploop = true;
-        while tploop ~ {
-            tpRes = parseVariable(sourceText, s); Res { st: tpSt, out: tpOk } = tpRes;
-            if tpOk is Option::None { return fail(tpSt, String::fromStr("expected type parameter name in atomic_invariant")); };
-            invTypeParams.push((tpOk as Option::Some).value);
-            s = tpSt;
-            if atKind(sourceText, s, lex::TokenKind::Comma) { s.pos = s.pos + 1; } else { tploop = false; };
-        };
-        if !atKind(sourceText, s, lex::TokenKind::Gt) { return fail(s, String::fromStr("expected > closing atomic_invariant type parameters")); };
-        s.pos = s.pos + 1;
-    };
-    tpDecl = String::new();
-    if size(&invTypeParams) > 0 {
-        d0 = tpDecl.pushByte(toByte(60));
-        tpi = 0;
-        while tpi < size(&invTypeParams) [{ affirm tpi >= 0; affirm tpi <= size(invTypeParams); }] ~ {
-            if tpi > 0 { d1 = tpDecl.pushStrView(", "); };
-            d2 = tpDecl.pushStr(&get(invTypeParams, tpi));
-            tpi = tpi + 1;
-        };
-        d3 = tpDecl.pushByte(toByte(62));
-    };
-    if !atKind(sourceText, s, lex::TokenKind::LParen) { return fail(s, String::fromStr("expected ( after atomic_invariant name")); };
-    s.pos = s.pos + 1;
-    params = [];
-    if !atKind(sourceText, s, lex::TokenKind::RParen) {
-        ploop = true;
-        while ploop ~ {
-            isPubCtx = false;
-            if atKind(sourceText, s, lex::TokenKind::KwPub) {
-                isPubCtx = true;
-                s.pos = s.pos + 1;
-            };
-            isG = false;
-            if atKind(sourceText, s, lex::TokenKind::KwGhost) {
-                isG = true;
-                s.pos = s.pos + 1;
-            };
-            pn = parseVariable(sourceText, s); Res { st: pnState, out: pnOk } = pn;
-            if pnOk is Option::None { return fail(pnState, String::fromStr("expected parameter name in atomic_invariant")); };
-            pName = (pnOk as Option::Some).value;
-            s = pnState;
-            if !atKind(sourceText, s, lex::TokenKind::Colon) { return fail(s, String::fromStr("expected : after parameter name")); };
-            s.pos = s.pos + 1;
-            ptRes = parseInvariantParamType(sourceText, s, &invTypeParams, "atomic_invariant"); Res { st: ptSt, out: ptOk } = ptRes;
-            if ptOk is Option::None { return Res<List<Int>> { st: ptSt, out: Option::None }; };
-            tyText = (ptOk as Option::Some).value;
-            s = ptSt;
-            params.push(AtomicInvParam { name: pName, tyText: tyText, isGhost: isG && !isPubCtx, isGhostCtx: isG && isPubCtx });
-            if atKind(sourceText, s, lex::TokenKind::Comma) { s.pos = s.pos + 1; } else { ploop = false; };
-        };
-    };
-    if !atKind(sourceText, s, lex::TokenKind::RParen) { return fail(s, String::fromStr("expected )")); };
-    s.pos = s.pos + 1;
-    if size(&params) = 0 || get(&params, 0).isGhost || get(&params, 0).isGhostCtx || !get(&params, 0).tyText.eqStr("Int") {
-        return fail(s, String::fromStr("atomic_invariant first parameter must be a runtime Int state"));
-    };
-    if !atKind(sourceText, s, lex::TokenKind::LBrace) { return fail(s, String::fromStr("expected { for atomic_invariant body")); };
-    s.pos = s.pos + 1;
-    hasInv = false;
-    hasStep = false;
-    isMonotonic = false;
-    invText = String::new();
-    stepText = String::new();
-    bloop = true;
-    while bloop ~ {
-        if atEnd(sourceText, s) || atKind(sourceText, s, lex::TokenKind::RBrace) { bloop = false; }
-        else if atKind(sourceText, s, lex::TokenKind::KwInvariant) {
-            s.pos = s.pos + 1;
-            rb = scanRawValidationBlock(sourceText, s); Res { st: rbSt, out: rbOk } = rb;
-            if rbOk is Option::None { return Res<List<Int>> { st: rbSt, out: Option::None }; };
-            invText = (rbOk as Option::Some).value;
-            hasInv = true;
-            s = rbSt;
-            if atKind(sourceText, s, lex::TokenKind::Semi) { s.pos = s.pos + 1; };
-        } else if atContextual(sourceText, s, "monotonic") || atContextual(sourceText, s, "step") {
-            if atContextual(sourceText, s, "monotonic") {
-                isMonotonic = true;
-                s.pos = s.pos + 1;
-            };
-            if !atContextual(sourceText, s, "step") { return fail(s, String::fromStr("expected step after monotonic")); };
-            s.pos = s.pos + 1;
-            rb = scanRawValidationBlock(sourceText, s); Res { st: rbSt, out: rbOk } = rb;
-            if rbOk is Option::None { return Res<List<Int>> { st: rbSt, out: Option::None }; };
-            stepText = (rbOk as Option::Some).value;
-            hasStep = true;
-            s = rbSt;
-            if atKind(sourceText, s, lex::TokenKind::Semi) { s.pos = s.pos + 1; };
-        } else {
-            return fail(s, String::fromStr("expected invariant or step inside atomic_invariant"));
-        };
-    };
-    if !atKind(sourceText, s, lex::TokenKind::RBrace) { return fail(s, String::fromStr("expected } closing atomic_invariant")); };
-    s.pos = s.pos + 1;
-    if !hasInv || !hasStep { return fail(s, String::fromStr("atomic_invariant requires both invariant [{ ... }] and step [{ ... }]")); };
-
-    stateName = clone(get(&params, 0).name);
-    ctxParams = [];
-    ctxNames = [];
-    ghostParams = [];
-    ghostNames = [];
-    pi = 1;
-    while pi < size(&params) [{ affirm pi >= 1; affirm pi <= size(params); }] ~ {
-        pr = get(&params, pi);
-        if pr.isGhost {
-            ghostParams.push(clone(pr));
-            ghostNames.push(clone(pr.name));
-        } else {
-            ctxParams.push(clone(pr));
-            ctxNames.push(clone(pr.name));
-        };
-        pi = pi + 1;
-    };
-    ctxCount = size(&ctxParams);
-    ghostCount = size(&ghostParams);
-    ctxCountStr = String::fromInt(ctxCount);
-
-    stateStructName = catSStr(clone(invName), "State");
-    ctxStructName = catSStr(clone(invName), "Ctx");
-    wordStructName = catSStr(clone(invName), "Word");
-    wordCtxName = catSStr(clone(invName), "WordCtx");
-    peekWordName = catStrS("peek", clone(wordStructName));
-    invTy = clone(invName).concat(&tpDecl);
-    stateTy = clone(stateStructName).concat(&tpDecl);
-    ctxTy = clone(ctxStructName).concat(&tpDecl);
-    stepPredName = catStrS("step", clone(invName));
-    monoFnName = catStrS("mono", clone(invName));
-    obsStructName = catSStr(clone(invName), "Obs");
-    peekFnName = catStrS("peek", clone(invName));
-
-    synth = String::fromStr("pred ");
-    d = synth.pushStr(&stepPredName); d = synth.pushStrView("(old, new) [{ "); d = synth.pushStr(&stepText); d = synth.pushStrView(" }];\n");
-    d = synth.pushStrView("ghost linear struct "); d = synth.pushStr(&stateTy); d = synth.pushStrView(" { pub "); d = synth.pushStr(&stateName); d = synth.pushStrView(": Int");
-    for cp in &ctxParams {
-        if cp.isGhostCtx { d = synth.pushStrView(", pub ghost "); } else { d = synth.pushStrView(", pub "); };
-        d = synth.pushStr(&cp.name); d = synth.pushStrView(": "); d = synth.pushStr(&cp.tyText);
-    };
-    for gp in &ghostParams {
-        d = synth.pushStrView(", pub ghost "); d = synth.pushStr(&gp.name); d = synth.pushStrView(": "); d = synth.pushStr(&gp.tyText);
-    };
-    d = synth.pushStrView(" } invariant [{ "); d = synth.pushStr(&invText); d = synth.pushStrView(" }];\n");
-
-    d = synth.pushStrView("ghost struct "); d = synth.pushStr(&ctxTy); d = synth.pushStrView(" { pub dummy: Int");
-    for cp in &ctxParams {
-        if cp.isGhostCtx { d = synth.pushStrView(", pub ghost "); } else { d = synth.pushStrView(", pub "); };
-        d = synth.pushStr(&cp.name); d = synth.pushStrView(": "); d = synth.pushStr(&cp.tyText);
-    };
-    d = synth.pushStrView(" };\n");
-
-    if isMonotonic {
-        d = synth.pushStrView("ghost fn "); d = synth.pushStr(&monoFnName); d = synth.pushStrView("(old: Int, new: Int) -> Int [{ affirm "); d = synth.pushStr(&stepPredName); d = synth.pushStrView("(old, new); }] [{ affirm old <= new; }] { return 0; };\n");
-        d = synth.pushStrView("ghost struct "); d = synth.pushStr(&obsStructName); d = synth.pushStrView(" { pub minState: Int };\n");
-    };
-
-    if isShared {
-        d = synth.pushStrView("ghost linear struct "); d = synth.pushStr(&wordStructName); d = synth.pushStrView(" { pub dummy: Int, pub wordAddr: Addr<Int>, pub ghost wordBlk: Block<Int> } invariant [{ affirm base(wordBlk) = wordAddr; affirm start(wordBlk) = 0; affirm cap(wordBlk) = extent(origin(wordBlk)); affirm frac(wordBlk) = full(wordBlk); affirm cap(wordBlk) = 2; affirm count(wordBlk) = 2; affirm filled(wordBlk, 0) = true; affirm filled(wordBlk, 1) = true; }];\n");
-        d = synth.pushStrView("ghost struct "); d = synth.pushStr(&wordCtxName); d = synth.pushStrView(" { pub dummy: Int, pub wordAddr: Addr<Int> };\n");
-        d = synth.pushStrView("ghost fn "); d = synth.pushStr(&peekWordName); d = synth.pushStrView("(c: "); d = synth.pushStr(&wordCtxName); d = synth.pushStrView(", cur: Int, minState: Int) -> "); d = synth.pushStr(&wordStructName); d = synth.pushStrView(" [{ }] [{ affirm return.dummy = cur; affirm return.wordAddr = c.wordAddr; }] { return internalAtomicGhostRead(c, cur, minState, 1); };\n");
-        d = synth.pushStrView("@atomicInvariant\n@sharedMutable\nstruct "); d = synth.pushStr(&invTy); d = synth.pushStrView(" { wordAddr: Addr<Int>");
-        for cp in &ctxParams {
-            if cp.isGhostCtx { d = synth.pushStrView(", pub ghost "); } else { d = synth.pushStrView(", pub "); };
-            d = synth.pushStr(&cp.name); d = synth.pushStrView(": "); d = synth.pushStr(&cp.tyText);
-        };
-        d = synth.pushStrView(" };\n");
-        d = synth.pushStrView("impl"); d = synth.pushStr(&tpDecl); d = synth.pushStrView(" Drop for "); d = synth.pushStr(&invTy); d = synth.pushStrView(" { fn drop(self: Self) -> Int { prev = intrinsic::atomicRmw64(Addr::toInt(Addr::offset(self.wordAddr, 1)), 2, 1, 3); if prev = 1 { ghost wc = "); d = synth.pushStr(&wordCtxName); d = synth.pushStrView(" { dummy: 0, wordAddr: self.wordAddr }; ghost w = "); d = synth.pushStr(&peekWordName); d = synth.pushStrView("(wc, 0, 0); "); d = synth.pushStr(&wordStructName); d = synth.pushStrView(" { dummy: wd, wordAddr: wa, wordBlk: wb } = w; ghost wb = Addr::dropValue(self.wordAddr, 1, wb); ghost wb = Addr::dropValue(self.wordAddr, 0, wb); return Addr::free(self.wordAddr, wb); }; return 0; }; };\n");
-    } else {
-        d = synth.pushStrView("@atomicInvariant\n@sharedMutable\nstruct "); d = synth.pushStr(&invTy); d = synth.pushStrView(" { wordAddr: Addr<Int>, ghost wordBlk: Block<Int>");
-        for cp in &ctxParams {
-            if cp.isGhostCtx { d = synth.pushStrView(", pub ghost "); } else { d = synth.pushStrView(", pub "); };
-            d = synth.pushStr(&cp.name); d = synth.pushStrView(": "); d = synth.pushStr(&cp.tyText);
-        };
-        d = synth.pushStrView(" } invariant [{ affirm base(wordBlk) = wordAddr; affirm start(wordBlk) = 0; affirm cap(wordBlk) = extent(origin(wordBlk)); affirm frac(wordBlk) = full(wordBlk); affirm cap(wordBlk) = 1; affirm count(wordBlk) = 1; affirm filled(wordBlk, 0) = true; }];\n");
-        d = synth.pushStrView("impl"); d = synth.pushStr(&tpDecl); d = synth.pushStrView(" Drop for "); d = synth.pushStr(&invTy); d = synth.pushStrView(" { fn drop(self: Self) -> Int { return Addr::free(self.wordAddr, Addr::dropValue(self.wordAddr, 0, self.wordBlk)); }; };\n");
-    };
-    d = synth.pushStrView("ghost fn "); d = synth.pushStr(&peekFnName); d = synth.pushStr(&tpDecl); d = synth.pushStrView("(c: "); d = synth.pushStr(&ctxTy); d = synth.pushStrView(", cur: Int, minState: Int) -> "); d = synth.pushStr(&stateTy); d = synth.pushStrView(" [{ }] [{ affirm return."); d = synth.pushStr(&stateName); d = synth.pushStrView(" = cur; affirm return."); d = synth.pushStr(&stateName); d = synth.pushStrView(" >= minState; ");
-    for cp in &ctxParams { d = synth.pushStrView("affirm return."); d = synth.pushStr(&cp.name); d = synth.pushStrView(" === c."); d = synth.pushStr(&cp.name); d = synth.pushStrView("; "); };
-    d = synth.pushStrView("}] { return internalAtomicGhostRead(c, cur, minState, "); d = synth.pushStr(&ctxCountStr); d = synth.pushStrView("); };\n");
-
-    stateInvRet = stateOnlyInvClauses(&invText, &stateName, String::fromStr("return"), &ctxNames, &ghostNames);
-    stateInvRet0 = stateOnlyInvClauses(&invText, &stateName, String::fromStr("return.0"), &ctxNames, &ghostNames);
-    casPreInv = substInvClauses(&invText, &stateName, String::fromStr("desired"), &ctxNames);
-
-    vErr = verifySynthValidationClauses(&s, &stepText, "atomic_invariant step");
-    if size(&vErr.bytes) > 0 { return fail(s, &vErr); };
-    vErr = verifySynthValidationClauses(&s, &invText, "atomic_invariant invariant");
-    if size(&vErr.bytes) > 0 { return fail(s, &vErr); };
-    vErr = verifySynthValidationClauses(&s, &stateInvRet, "atomic_invariant invariant");
-    if size(&vErr.bytes) > 0 { return fail(s, &vErr); };
-    vErr = verifySynthValidationClauses(&s, &stateInvRet0, "atomic_invariant invariant");
-    if size(&vErr.bytes) > 0 { return fail(s, &vErr); };
-    vErr = verifySynthValidationClauses(&s, &casPreInv, "atomic_invariant invariant");
-    if size(&vErr.bytes) > 0 { return fail(s, &vErr); };
-
-    d = synth.pushStrView("impl"); d = synth.pushStr(&tpDecl); d = synth.pushByte(toByte(32)); d = synth.pushStr(&invTy); d = synth.pushStrView(" {\n");
-
-    d = synth.pushStrView("    fn new("); d = synth.pushStr(&stateName); d = synth.pushStrView(": Int");
-    for cp in &ctxParams {
-        if cp.isGhostCtx { d = synth.pushStrView(", ghost "); } else { d = synth.pushStrView(", "); };
-        d = synth.pushStr(&cp.name); d = synth.pushStrView(": "); d = synth.pushStr(&cp.tyText);
-    };
-    if ghostCount > 0 {
-        d = synth.pushStrView(", ghost initSt: "); d = synth.pushStr(&stateTy); d = synth.pushStrView(") -> Self [{ affirm initSt."); d = synth.pushStr(&stateName); d = synth.pushStrView(" = "); d = synth.pushStr(&stateName); d = synth.pushStrView("; ");
-        for cp in &ctxParams { d = synth.pushStrView("affirm initSt."); d = synth.pushStr(&cp.name); d = synth.pushStrView(" === "); d = synth.pushStr(&cp.name); d = synth.pushStrView("; "); };
-        d = synth.pushStrView("}] [{ ");
-    } else {
-        d = synth.pushStrView(") -> Self [{ "); d = synth.pushStr(&invText); d = synth.pushStrView(" }] [{ ");
-    };
-    for cp in &ctxParams { d = synth.pushStrView("affirm return."); d = synth.pushStr(&cp.name); d = synth.pushStrView(" === "); d = synth.pushStr(&cp.name); d = synth.pushStrView("; "); };
-    d = synth.pushStrView("}] {\n");
-    if ghostCount = 0 {
-        d = synth.pushStrView("        ghost initSt = "); d = synth.pushStr(&stateTy); d = synth.pushStrView(" { "); d = synth.pushStr(&stateName); d = synth.pushStrView(": "); d = synth.pushStr(&stateName);
-        for cp in &ctxParams { d = synth.pushStrView(", "); d = synth.pushStr(&cp.name); d = synth.pushStrView(": "); d = synth.pushStr(&cp.name); };
-        d = synth.pushStrView(" };\n");
-    };
-    d = synth.pushStrView("        ghost d0 = internalAtomicGhostDeposit(initSt);\n");
-    if isShared {
-        d = synth.pushStrView("        (a, ghost b) = Addr::alloc(2);\n");
-        d = synth.pushStrView("        ghost b = Addr::write(a, 0, "); d = synth.pushStr(&stateName); d = synth.pushStrView(", b);\n");
-        d = synth.pushStrView("        ghost b = Addr::write(a, 1, 1, b);\n");
-        d = synth.pushStrView("        ghost dw = internalAtomicGhostDeposit("); d = synth.pushStr(&wordStructName); d = synth.pushStrView(" { dummy: 0, wordAddr: a, wordBlk: b });\n");
-        d = synth.pushStrView("        return Self { wordAddr: a");
-        for cp in &ctxParams { d = synth.pushStrView(", "); d = synth.pushStr(&cp.name); d = synth.pushStrView(": "); d = synth.pushStr(&cp.name); };
-        d = synth.pushStrView(" };\n    };\n");
-        d = synth.pushStrView("    fn share(self: &Self) -> Self [{ }] [{ ");
-        for cp in &ctxParams { d = synth.pushStrView("affirm return."); d = synth.pushStr(&cp.name); d = synth.pushStrView(" === self."); d = synth.pushStr(&cp.name); d = synth.pushStrView("; "); };
-        d = synth.pushStrView("}] {\n");
-        d = synth.pushStrView("        drc = intrinsic::atomicRmw64(Addr::toInt(Addr::offset(self.wordAddr, 1)), 1, 1, 0);\n");
-        d = synth.pushStrView("        return Self { wordAddr: self.wordAddr");
-        for cp in &ctxParams { d = synth.pushStrView(", "); d = synth.pushStr(&cp.name); d = synth.pushStrView(": self."); d = synth.pushStr(&cp.name); };
-        d = synth.pushStrView(" };\n    };\n");
-        d = synth.pushStrView("    fn rawWordAddr(self: &Self) -> Addr<Int> [{ }] [{ }] { return self.wordAddr; };\n");
-        d = synth.pushStrView("    fn attachShared(wordAddr: Addr<Int>");
-        for cp in &ctxParams {
-            if cp.isGhostCtx { d = synth.pushStrView(", ghost "); } else { d = synth.pushStrView(", "); };
-            d = synth.pushStr(&cp.name); d = synth.pushStrView(": "); d = synth.pushStr(&cp.tyText);
-        };
-        d = synth.pushStrView(") -> Self [{ }] [{ ");
-        for cp in &ctxParams { d = synth.pushStrView("affirm return."); d = synth.pushStr(&cp.name); d = synth.pushStrView(" === "); d = synth.pushStr(&cp.name); d = synth.pushStrView("; "); };
-        d = synth.pushStrView("}] {\n");
-        d = synth.pushStrView("        drc = intrinsic::atomicRmw64(Addr::toInt(Addr::offset(wordAddr, 1)), 1, 1, 0);\n");
-        d = synth.pushStrView("        return Self { wordAddr: wordAddr");
-        for cp in &ctxParams { d = synth.pushStrView(", "); d = synth.pushStr(&cp.name); d = synth.pushStrView(": "); d = synth.pushStr(&cp.name); };
-        d = synth.pushStrView(" };\n    };\n");
-    } else {
-        d = synth.pushStrView("        (a, ghost b) = Addr::alloc(1);\n");
-        d = synth.pushStrView("        ghost b = Addr::write(a, 0, "); d = synth.pushStr(&stateName); d = synth.pushStrView(", b);\n");
-        d = synth.pushStrView("        return Self { wordAddr: a, wordBlk: b");
-        for cp in &ctxParams { d = synth.pushStrView(", "); d = synth.pushStr(&cp.name); d = synth.pushStrView(": "); d = synth.pushStr(&cp.name); };
-        d = synth.pushStrView(" };\n    };\n");
-    };
-
-    d = synth.pushStrView("    fn load(self: &Self) -> Int [{ }] [{ "); d = synth.pushStr(&stateInvRet); d = synth.pushStrView("}] {\n");
-    d = synth.pushStrView("        cur = intrinsic::atomicLoad64(Addr::toInt(self.wordAddr), 4);\n");
-    d = synth.pushStrView("        ghost c = "); d = synth.pushStr(&ctxTy); d = synth.pushStrView(" { dummy: 0");
-    for cp in &ctxParams { d = synth.pushStrView(", "); d = synth.pushStr(&cp.name); d = synth.pushStrView(": self."); d = synth.pushStr(&cp.name); };
-    d = synth.pushStrView(" };\n");
-    d = synth.pushStrView("        ghost st = "); d = synth.pushStr(&peekFnName); d = synth.pushStrView("(c, cur, cur);\n");
-    d = synth.pushStrView("        ghost d0 = internalAtomicGhostDeposit(st);\n");
-    d = synth.pushStrView("        return cur;\n    };\n");
-
-    d = synth.pushStrView("    fn cas(self: &Self, expected: Int, desired: Int");
-    if ghostCount > 0 {
-        d = synth.pushStrView(", ghost newSt: "); d = synth.pushStr(&stateTy); d = synth.pushStrView(") -> (Bool, Int, ghost "); d = synth.pushStr(&stateTy); d = synth.pushStrView(") [{ affirm "); d = synth.pushStr(&stepPredName); d = synth.pushStrView("(expected, desired); affirm newSt."); d = synth.pushStr(&stateName); d = synth.pushStrView(" = desired; ");
-        for cp in &ctxParams { d = synth.pushStrView("affirm newSt."); d = synth.pushStr(&cp.name); d = synth.pushStrView(" === self."); d = synth.pushStr(&cp.name); d = synth.pushStrView("; "); };
-        d = synth.pushStrView("}] [{ affirm return.0 = true => return.1 = expected; affirm return.0 = true => return.2."); d = synth.pushStr(&stateName); d = synth.pushStrView(" = expected; affirm return.0 = false => return.2."); d = synth.pushStr(&stateName); d = synth.pushStrView(" = desired; ");
-        for cp in &ctxParams { d = synth.pushStrView("affirm return.2."); d = synth.pushStr(&cp.name); d = synth.pushStrView(" === self."); d = synth.pushStr(&cp.name); d = synth.pushStrView("; "); };
-        d = synth.pushStrView("}] {\n");
-    } else {
-        d = synth.pushStrView(") -> (Bool, Int) [{ affirm "); d = synth.pushStr(&stepPredName); d = synth.pushStrView("(expected, desired); "); d = synth.pushStr(&casPreInv); d = synth.pushStrView(" }] [{ affirm return.0 = true => return.1 = expected; }] {\n");
-        d = synth.pushStrView("        ghost newSt = "); d = synth.pushStr(&stateTy); d = synth.pushStrView(" { "); d = synth.pushStr(&stateName); d = synth.pushStrView(": desired");
-        for cp in &ctxParams { d = synth.pushStrView(", "); d = synth.pushStr(&cp.name); d = synth.pushStrView(": self."); d = synth.pushStr(&cp.name); };
-        d = synth.pushStrView(" };\n");
-    };
-    d = synth.pushStrView("        old = intrinsic::atomicCmpXchg64(Addr::toInt(self.wordAddr), expected, desired, 4, 1);\n");
-    if ghostCount > 0 {
-        d = synth.pushStrView("        if old = expected { ghost prevSt = internalAtomicGhostSwap(newSt, expected, "); d = synth.pushStr(&ctxCountStr); d = synth.pushStrView("); return (true, old, ghost prevSt); };\n");
-        d = synth.pushStrView("        return (false, old, ghost newSt);\n    };\n");
-    } else {
-        d = synth.pushStrView("        if old = expected { ghost prevSt = internalAtomicGhostSwap(newSt, expected, "); d = synth.pushStr(&ctxCountStr); d = synth.pushStrView("); ghost d0 = internalAtomicGhostDeposit(prevSt); return (true, old); };\n");
-        d = synth.pushStrView("        ghost d1 = internalAtomicGhostDeposit(newSt);\n");
-        d = synth.pushStrView("        return (false, old);\n    };\n");
-    };
-
-    if isMonotonic {
-        d = synth.pushStrView("    fn observe(self: &Self) -> (Int, ghost "); d = synth.pushStr(&obsStructName); d = synth.pushStrView(") [{ }] [{ "); d = synth.pushStr(&stateInvRet0); d = synth.pushStrView("affirm return.1.minState = return.0; }] {\n");
-        d = synth.pushStrView("        cur = intrinsic::atomicLoad64(Addr::toInt(self.wordAddr), 4);\n");
-        d = synth.pushStrView("        ghost c = "); d = synth.pushStr(&ctxTy); d = synth.pushStrView(" { dummy: 0");
-        for cp in &ctxParams { d = synth.pushStrView(", "); d = synth.pushStr(&cp.name); d = synth.pushStrView(": self."); d = synth.pushStr(&cp.name); };
-        d = synth.pushStrView(" };\n");
-        d = synth.pushStrView("        ghost st = "); d = synth.pushStr(&peekFnName); d = synth.pushStrView("(c, cur, cur);\n");
-        d = synth.pushStrView("        ghost d0 = internalAtomicGhostDeposit(st);\n");
-        d = synth.pushStrView("        ghost o = "); d = synth.pushStr(&obsStructName); d = synth.pushStrView(" { minState: cur };\n");
-        d = synth.pushStrView("        return (cur, ghost o);\n    };\n");
-        d = synth.pushStrView("    fn loadAfter(self: &Self, ghost obs: &"); d = synth.pushStr(&obsStructName); d = synth.pushStrView(") -> Int [{ }] [{ "); d = synth.pushStr(&stateInvRet); d = synth.pushStrView("affirm return >= obs.minState; }] {\n");
-        d = synth.pushStrView("        cur = intrinsic::atomicLoad64(Addr::toInt(self.wordAddr), 4);\n");
-        d = synth.pushStrView("        ghost c = "); d = synth.pushStr(&ctxTy); d = synth.pushStrView(" { dummy: 0");
-        for cp in &ctxParams { d = synth.pushStrView(", "); d = synth.pushStr(&cp.name); d = synth.pushStrView(": self."); d = synth.pushStr(&cp.name); };
-        d = synth.pushStrView(" };\n");
-        d = synth.pushStrView("        ghost st = "); d = synth.pushStr(&peekFnName); d = synth.pushStrView("(c, cur, obs.minState);\n");
-        d = synth.pushStrView("        ghost d0 = internalAtomicGhostDeposit(st);\n");
-        d = synth.pushStrView("        return cur;\n    };\n");
-    };
-
-    if ghostCount > 0 && !isShared {
-        d = synth.pushStrView("    fn intoInner(self: Self) -> (Int, ghost "); d = synth.pushStr(&stateTy); d = synth.pushStrView(") [{ }] [{ affirm return.1."); d = synth.pushStr(&stateName); d = synth.pushStrView(" = return.0; ");
-        for cp in &ctxParams { d = synth.pushStrView("affirm return.1."); d = synth.pushStr(&cp.name); d = synth.pushStrView(" === self."); d = synth.pushStr(&cp.name); d = synth.pushStrView("; "); };
-        d = synth.pushStrView("}] {\n");
-        d = synth.pushStrView("        cur = intrinsic::atomicLoad64(Addr::toInt(self.wordAddr), 4);\n");
-        d = synth.pushStrView("        ghost c = "); d = synth.pushStr(&ctxTy); d = synth.pushStrView(" { dummy: 0");
-        for cp in &ctxParams { d = synth.pushStrView(", "); d = synth.pushStr(&cp.name); d = synth.pushStrView(": self."); d = synth.pushStr(&cp.name); };
-        d = synth.pushStrView(" };\n");
-        d = synth.pushStrView("        ghost st = "); d = synth.pushStr(&peekFnName); d = synth.pushStrView("(c, cur, cur);\n");
-        d = synth.pushStrView("        return (cur, ghost st);\n    };\n");
-    };
-
-    d = synth.pushStrView("};\n");
-
-    savedEndPos = s.pos;
-    origLocate = s.locate;
-    origAllowAtomic = s.allowAtomicGhost;
-    synthIn = newInput(synth);
-    synSt = St { pos: 0, locate: false, allowAtomicGhost: true, ..s };
-    out = [];
-    sloop = true;
-    while sloop ~ {
-        if atEnd(&synthIn, synSt) { sloop = false; }
-        else {
-            gr = statements(&synthIn, synSt); Res { st: grSt, out: grOk } = gr;
-            if grOk is Option::None {
-                errMsg = catStrS("atomic_invariant desugaring failed: ", clone(grSt.err));
-                return fail(St { pos: savedEndPos, locate: origLocate, allowAtomicGhost: origAllowAtomic, ..grSt }, &errMsg);
-            };
-            for nid in (grOk as Option::Some).value { out.push(nid); };
-            synSt = grSt;
-            if atKind(&synthIn, synSt, lex::TokenKind::Semi) {
-                synSt.pos = synSt.pos + 1;
-            };
-        };
-    };
-    finalSt = St { pos: savedEndPos, locate: origLocate, allowAtomicGhost: origAllowAtomic, ..synSt };
-    return ok(finalSt, out);
-};
-fn atLocalInvariant(sourceText: &lex::LexedSource, st: &St) -> Bool ~ {
-    if !atContextual(sourceText, st, "local") { return false; };
-    if !atKindAt(sourceText, st, 1, lex::TokenKind::Unknown) { return false; };
-    if !lex::tokIsText(sourceText, st.pos + 1, "_") { return false; };
-    if !atKindAt(sourceText, st, 2, lex::TokenKind::KwInvariant) { return false; };
-    return lex::tokEndAt(sourceText, st.pos) = lex::tokStartAt(sourceText, st.pos + 1)
-        && lex::tokEndAt(sourceText, st.pos + 1) = lex::tokStartAt(sourceText, st.pos + 2);
-};
-
-struct LocalInvParam { pub name: String, pub tyText: String, pub isGhost: Bool, pub isGhostCtx: Bool };
-impl Clone for LocalInvParam { };
-fn tryLocalInvariantStatement(sourceText: &lex::LexedSource, st: St) -> Res<List<Int>> ~ {
-    save = checkpoint(&st);
-    if !atLocalInvariant(sourceText, st) {
-        return Res<List<Int>> { st: restore(st, save), out: Option::None };
-    };
-    s = st; s.pos = s.pos + 3;
-    nm = parseVariable(sourceText, s); Res { st: nmState, out: nmOk } = nm;
-    if nmOk is Option::None { return fail(nmState, String::fromStr("expected local_invariant name")); };
-    invName = (nmOk as Option::Some).value;
-    s = nmState;
-
-    // Optional generic type parameters: local_invariant Foo<T, U>(...)
-    tyParamDecl = String::new();
-    implPrefix = String::fromStr("impl");
     tparams = [];
-    if atKind(sourceText, s, lex::TokenKind::Lt) {
+    if atKind(sourceText, &s, lex::TokenKind::Lt) {
         s.pos = s.pos + 1;
         tloop = true;
         while tloop ~ {
-            tpn = parseVariable(sourceText, s); Res { st: tpnSt, out: tpnOk } = tpn;
-            if tpnOk is Option::None { return fail(tpnSt, String::fromStr("expected type parameter name in local_invariant<...>")); };
-            tparams.push((tpnOk as Option::Some).value);
-            s = tpnSt;
-            if atKind(sourceText, s, lex::TokenKind::Comma) { s.pos = s.pos + 1; } else { tloop = false; };
+            Res { st: tpState, out: tpOk } = parseVariable(sourceText, s);
+            if tpOk is Option::None { return fail(tpState, catStrS("expected type parameter name in ", clone(label))); };
+            tparams.push((tpOk as Option::Some).value);
+            s = tpState;
+            if atKind(sourceText, &s, lex::TokenKind::Comma) { s.pos = s.pos + 1; } else { tloop = false; };
         };
-        if !atKind(sourceText, s, lex::TokenKind::Gt) { return fail(s, String::fromStr("expected > closing local_invariant type parameters")); };
+        if !atKind(sourceText, &s, lex::TokenKind::Gt) { return fail(s, catStrS("expected > closing ", catSStr(clone(label), " type parameters"))); };
         s.pos = s.pos + 1;
-        tyParamDecl = String::fromStr("<");
-        ti = 0;
-        while ti < size(&tparams) [{ affirm ti >= 0; affirm ti <= size(tparams); }] ~ {
-            if ti > 0 { d0 = tyParamDecl.pushStrView(", "); };
-            d1 = tyParamDecl.pushStr(&get(tparams, ti));
-            ti = ti + 1;
-        };
-        d2 = tyParamDecl.pushByte(toByte(62));
-        implPrefix = catStrS("impl", &tyParamDecl);
     };
-
-    if !atKind(sourceText, s, lex::TokenKind::LParen) { return fail(s, String::fromStr("expected ( after local_invariant name")); };
+    outerParams = clone(s.typeParams);
+    scoped = clone(outerParams);
+    for tp in &tparams { scoped.push(clone(tp)); };
+    s.typeParams = scoped;
+    if !atKind(sourceText, &s, lex::TokenKind::LParen) { return fail(s, catStrS("expected ( after ", catSStr(clone(label), " name"))); };
     s.pos = s.pos + 1;
     params = [];
-    if !atKind(sourceText, s, lex::TokenKind::RParen) {
+    if !atKind(sourceText, &s, lex::TokenKind::RParen) {
         ploop = true;
         while ploop ~ {
-            isPubCtx = false;
-            if atKind(sourceText, s, lex::TokenKind::KwPub) {
-                isPubCtx = true;
-                s.pos = s.pos + 1;
-            };
-            isG = false;
-            if atKind(sourceText, s, lex::TokenKind::KwGhost) {
-                isG = true;
-                s.pos = s.pos + 1;
-            };
-            pn = parseVariable(sourceText, s); Res { st: pnState, out: pnOk } = pn;
-            if pnOk is Option::None { return fail(pnState, String::fromStr("expected parameter name in local_invariant")); };
-            pName = (pnOk as Option::Some).value;
+            isPub = atKind(sourceText, &s, lex::TokenKind::KwPub);
+            if isPub { s.pos = s.pos + 1; };
+            isGhost = atKind(sourceText, &s, lex::TokenKind::KwGhost);
+            if isGhost { s.pos = s.pos + 1; };
+            Res { st: pnState, out: pnOk } = parseVariable(sourceText, s);
+            if pnOk is Option::None { return fail(pnState, catStrS("expected parameter name in ", clone(label))); };
             s = pnState;
-            if !atKind(sourceText, s, lex::TokenKind::Colon) { return fail(s, String::fromStr("expected : after parameter name")); };
+            if !atKind(sourceText, &s, lex::TokenKind::Colon) { return fail(s, String::fromStr("expected : after parameter name")); };
             s.pos = s.pos + 1;
-            ptRes = parseInvariantParamType(sourceText, s, &tparams, "local_invariant"); Res { st: ptSt, out: ptOk } = ptRes;
-            if ptOk is Option::None { return Res<List<Int>> { st: ptSt, out: Option::None }; };
-            tyText = (ptOk as Option::Some).value;
-            s = ptSt;
-            params.push(LocalInvParam { name: pName, tyText: tyText, isGhost: isG && !isPubCtx, isGhostCtx: isG && isPubCtx });
-            if atKind(sourceText, s, lex::TokenKind::Comma) { s.pos = s.pos + 1; } else { ploop = false; };
+            Res { st: tyState, out: tyOk } = typeAnnotation(sourceText, s);
+            if tyOk is Option::None { return Res<List<Int>> { st: tyState, out: Option::None }; };
+            ty = (tyOk as Option::Some).value;
+            s = tyState;
+            if isGhost && !ghostTypeOf(clone(ty)) { return fail(s, String::fromStr("ghost is written before a type that is a permission or a ghost type")); };
+            if !atKind(sourceText, &s, lex::TokenKind::Comma) && !atKind(sourceText, &s, lex::TokenKind::RParen) {
+                return fail(s, catStrS("expected , or ) after parameter type in ", clone(label)));
+            };
+            params.push(InvParam { name: (pnOk as Option::Some).value, ty: ty, isPub: isPub, isGhost: isGhost });
+            if atKind(sourceText, &s, lex::TokenKind::Comma) { s.pos = s.pos + 1; } else { ploop = false; };
         };
     };
-    if !atKind(sourceText, s, lex::TokenKind::RParen) { return fail(s, String::fromStr("expected )")); };
+    if !atKind(sourceText, &s, lex::TokenKind::RParen) { return fail(s, String::fromStr("expected )")); };
     s.pos = s.pos + 1;
-    if size(&params) = 0 || get(&params, 0).isGhost || get(&params, 0).isGhostCtx || !get(&params, 0).tyText.eqStr("Int") {
-        return fail(s, String::fromStr("local_invariant first parameter must be a runtime Int state"));
+    stateParam = String::new();
+    stateOk = false;
+    first = true;
+    stateFields = [];
+    stateTypes = [Type::TInt];
+    ctxNames = [];
+    ctxTypes = [];
+    ctxGhost = [];
+    ghostNames = [];
+    ghostTypes = [];
+    ghostPubs = [];
+    for prm in &params {
+        if first {
+            first = false;
+            stateOk = !prm.isGhost && prm.ty is Type::TInt;
+            stateParam = clone(prm.name);
+        } else if prm.isGhost && !prm.isPub {
+            ghostNames.push(clone(prm.name));
+            ghostTypes.push(clone(prm.ty));
+            ghostPubs.push(false);
+        } else {
+            ctxNames.push(clone(prm.name));
+            ctxTypes.push(clone(prm.ty));
+            ctxGhost.push(prm.isGhost);
+        };
     };
-    if !atKind(sourceText, s, lex::TokenKind::LBrace) { return fail(s, String::fromStr("expected { for local_invariant body")); };
+    if !stateOk { return fail(s, catSStr(clone(label), " first parameter must be a runtime Int state")); };
+    if !atKind(sourceText, &s, lex::TokenKind::LBrace) { return fail(s, catStrS("expected { for ", catSStr(clone(label), " body"))); };
     s.pos = s.pos + 1;
     hasInv = false;
     hasStep = false;
-    isMonotonic = false;
-    invText = String::new();
-    stepText = String::new();
+    monotonic = false;
+    invIds = [];
+    stepIds = [];
     bloop = true;
     while bloop ~ {
-        if atEnd(sourceText, s) || atKind(sourceText, s, lex::TokenKind::RBrace) { bloop = false; }
-        else if atKind(sourceText, s, lex::TokenKind::KwInvariant) {
+        if atEnd(sourceText, &s) || atKind(sourceText, &s, lex::TokenKind::RBrace) { bloop = false; }
+        else if atKind(sourceText, &s, lex::TokenKind::KwInvariant) {
             s.pos = s.pos + 1;
-            rb = scanRawValidationBlock(sourceText, s); Res { st: rbSt, out: rbOk } = rb;
-            if rbOk is Option::None { return Res<List<Int>> { st: rbSt, out: Option::None }; };
-            invText = (rbOk as Option::Some).value;
+            Res { st: ivState, out: ivOk } = validationBlock(sourceText, s);
+            if ivOk is Option::None { return Res<List<Int>> { st: ivState, out: Option::None }; };
+            invIds = (ivOk as Option::Some).value;
             hasInv = true;
-            s = rbSt;
-            if atKind(sourceText, s, lex::TokenKind::Semi) { s.pos = s.pos + 1; };
-        } else if atContextual(sourceText, s, "monotonic") || atContextual(sourceText, s, "step") {
-            if atContextual(sourceText, s, "monotonic") {
-                isMonotonic = true;
-                s.pos = s.pos + 1;
-            };
-            if !atContextual(sourceText, s, "step") { return fail(s, String::fromStr("expected step after monotonic")); };
+            s = ivState;
+            if atKind(sourceText, &s, lex::TokenKind::Semi) { s.pos = s.pos + 1; };
+        } else if atContextual(sourceText, &s, "monotonic") || atContextual(sourceText, &s, "step") {
+            if atContextual(sourceText, &s, "monotonic") { monotonic = true; s.pos = s.pos + 1; };
+            if !atContextual(sourceText, &s, "step") { return fail(s, String::fromStr("expected step after monotonic")); };
             s.pos = s.pos + 1;
-            rb = scanRawValidationBlock(sourceText, s); Res { st: rbSt, out: rbOk } = rb;
-            if rbOk is Option::None { return Res<List<Int>> { st: rbSt, out: Option::None }; };
-            stepText = (rbOk as Option::Some).value;
+            Res { st: spState, out: spOk } = validationBlock(sourceText, s);
+            if spOk is Option::None { return Res<List<Int>> { st: spState, out: Option::None }; };
+            stepIds = (spOk as Option::Some).value;
             hasStep = true;
-            s = rbSt;
-            if atKind(sourceText, s, lex::TokenKind::Semi) { s.pos = s.pos + 1; };
+            s = spState;
+            if atKind(sourceText, &s, lex::TokenKind::Semi) { s.pos = s.pos + 1; };
         } else {
-            return fail(s, String::fromStr("expected invariant or step inside local_invariant"));
+            return fail(s, catStrS("expected invariant or step inside ", clone(label)));
         };
     };
-    if !atKind(sourceText, s, lex::TokenKind::RBrace) { return fail(s, String::fromStr("expected } closing local_invariant")); };
+    if !atKind(sourceText, &s, lex::TokenKind::RBrace) { return fail(s, catStrS("expected } closing ", clone(label))); };
     s.pos = s.pos + 1;
+    if atomic && (!hasInv || !hasStep) { return fail(s, String::fromStr("atomic_invariant requires both invariant [{ ... }] and step [{ ... }]")); };
     if !hasInv { return fail(s, String::fromStr("local_invariant requires invariant [{ ... }]")); };
-
-    stateName = clone(get(&params, 0).name);
-    ctxParams = [];
-    ctxNames = [];
-    ghostParams = [];
-    ghostNames = [];
-    pi = 1;
-    while pi < size(&params) [{ affirm pi >= 1; affirm pi <= size(params); }] ~ {
-        pr = get(&params, pi);
-        if pr.isGhost {
-            ghostParams.push(clone(pr));
-            ghostNames.push(clone(pr.name));
-        } else {
-            ctxParams.push(clone(pr));
-            ctxNames.push(clone(pr.name));
+    for sv in &stepIds {
+        if !validationIsAffirm(&s, sv) { return fail(s, catSStr(clone(label), " step clauses must be affirm statements")); };
+    };
+    paramNames = HashSet::new();
+    for prm in &params { paramNames.insert(clone(prm.name)); };
+    for iv in &invIds {
+        if HashSet::contains(&paramNames, &stateParam) && validationDefineReads(&s, iv, &stateParam) {
+            return fail(s, catStrings(catSStr(clone(label), " invariant: a define cannot read the state parameter "), clone(stateParam)));
         };
-        pi = pi + 1;
-    };
-    ctxCount = size(&ctxParams);
-    ghostCount = size(&ghostParams);
-    ctxCountStr = String::fromInt(ctxCount);
-
-    stateStructName = catSStr(clone(invName), "State");
-    stateStructTy = catStrings(clone(stateStructName), clone(tyParamDecl));
-    ctxStructName = catSStr(clone(invName), "Ctx");
-    ctxStructTy = catStrings(clone(ctxStructName), clone(tyParamDecl));
-    invStructTy = catStrings(clone(invName), clone(tyParamDecl));
-    stepPredName = catStrS("step", clone(invName));
-    monoFnName = catStrS("mono", clone(invName));
-    obsStructName = catSStr(clone(invName), "Obs");
-
-    stateInvRet = stateOnlyInvClauses(&invText, &stateName, String::fromStr("return"), &ctxNames, &ghostNames);
-    stateInvRet0 = stateOnlyInvClauses(&invText, &stateName, String::fromStr("return.0"), &ctxNames, &ghostNames);
-    setPreInv = substInvClauses(&invText, &stateName, String::fromStr("desired"), &ctxNames);
-
-    if hasStep {
-        vErr = verifySynthValidationClauses(&s, &stepText, "local_invariant step");
-        if size(&vErr.bytes) > 0 { return fail(s, &vErr); };
-    };
-    vErr = verifySynthValidationClauses(&s, &invText, "local_invariant invariant");
-    if size(&vErr.bytes) > 0 { return fail(s, &vErr); };
-    vErr = verifySynthValidationClauses(&s, &stateInvRet, "local_invariant invariant");
-    if size(&vErr.bytes) > 0 { return fail(s, &vErr); };
-    vErr = verifySynthValidationClauses(&s, &stateInvRet0, "local_invariant invariant");
-    if size(&vErr.bytes) > 0 { return fail(s, &vErr); };
-    vErr = verifySynthValidationClauses(&s, &setPreInv, "local_invariant invariant");
-    if size(&vErr.bytes) > 0 { return fail(s, &vErr); };
-
-    synth = String::new();
-    if hasStep {
-        d = synth.pushStrView("pred "); d = synth.pushStr(&stepPredName); d = synth.pushStrView("(old, new) [{ "); d = synth.pushStr(&stepText); d = synth.pushStrView(" }];\n");
-    };
-    d = synth.pushStrView("ghost linear struct "); d = synth.pushStr(&stateStructTy); d = synth.pushStrView(" { pub "); d = synth.pushStr(&stateName); d = synth.pushStrView(": Int");
-    for cp in &ctxParams {
-        if cp.isGhostCtx { d = synth.pushStrView(", pub ghost "); } else { d = synth.pushStrView(", pub "); };
-        d = synth.pushStr(&cp.name); d = synth.pushStrView(": "); d = synth.pushStr(&cp.tyText);
-    };
-    for gp in &ghostParams {
-        d = synth.pushStrView(", pub ghost "); d = synth.pushStr(&gp.name); d = synth.pushStrView(": "); d = synth.pushStr(&gp.tyText);
-    };
-    d = synth.pushStrView(" } invariant [{ "); d = synth.pushStr(&invText); d = synth.pushStrView(" }];\n");
-
-    d = synth.pushStrView("ghost struct "); d = synth.pushStr(&ctxStructTy); d = synth.pushStrView(" { pub dummy: Int");
-    for cp in &ctxParams {
-        if cp.isGhostCtx { d = synth.pushStrView(", pub ghost "); } else { d = synth.pushStrView(", pub "); };
-        d = synth.pushStr(&cp.name); d = synth.pushStrView(": "); d = synth.pushStr(&cp.tyText);
-    };
-    d = synth.pushStrView(" };\n");
-
-    if isMonotonic && hasStep {
-        obsIdStructName = catSStr(clone(invName), "ObsId");
-        d = synth.pushStrView("ghost fn "); d = synth.pushStr(&monoFnName); d = synth.pushStrView("(old: Int, new: Int) -> Int [{ affirm "); d = synth.pushStr(&stepPredName); d = synth.pushStrView("(old, new); }] [{ affirm old <= new; }] { return 0; };\n");
-        d = synth.pushStrView("ghost struct "); d = synth.pushStr(&obsIdStructName); d = synth.pushStrView(" { pub id: Int };\n");
-        d = synth.pushStrView("impl Clone for "); d = synth.pushStr(&obsIdStructName); d = synth.pushStrView(" { };\n");
-        d = synth.pushStrView("impl Copy for "); d = synth.pushStr(&obsIdStructName); d = synth.pushStrView(" { };\n");
-        d = synth.pushStrView("@localInvariantObs(\""); d = synth.pushStr(&invName); d = synth.pushStrView("\")\nghost struct "); d = synth.pushStr(&obsStructName); d = synth.pushStrView(" { pub id: Int, pub minState: Int };\n");
-    };
-
-    d = synth.pushStrView("@localInvariant\nstruct "); d = synth.pushStr(&invStructTy); d = synth.pushStrView(" { stateWord: Int");
-    if isMonotonic && hasStep {
-        d = synth.pushStrView(", ghost obsId: "); d = synth.pushStr(&invName); d = synth.pushStrView("ObsId");
-    };
-    for cp in &ctxParams {
-        if cp.isGhostCtx { d = synth.pushStrView(", pub ghost "); } else { d = synth.pushStrView(", pub "); };
-        d = synth.pushStr(&cp.name); d = synth.pushStrView(": "); d = synth.pushStr(&cp.tyText);
-    };
-    d = synth.pushStrView(" };\n");
-
-    d = synth.pushStr(&implPrefix); d = synth.pushByte(toByte(32)); d = synth.pushStr(&invStructTy); d = synth.pushStrView(" {\n");
-
-    // Internal ghost peek method on Self (inherits <T...>)
-    d = synth.pushStrView("    @localInvariantGen(peek)\n    ghost fn localPeekInternal(self: &Self, cur: Int, minState: Int) -> "); d = synth.pushStr(&stateStructTy); d = synth.pushStrView(" [{ }] [{ affirm return."); d = synth.pushStr(&stateName); d = synth.pushStrView(" = cur; affirm return."); d = synth.pushStr(&stateName); d = synth.pushStrView(" >= minState; ");
-    for cp in &ctxParams { d = synth.pushStrView("affirm return."); d = synth.pushStr(&cp.name); d = synth.pushStrView(" === self."); d = synth.pushStr(&cp.name); d = synth.pushStrView("; "); };
-    d = synth.pushStrView("}] {\n");
-    d = synth.pushStrView("        ghost c = "); d = synth.pushStr(&ctxStructTy); d = synth.pushStrView(" { dummy: 0");
-    for cp in &ctxParams { d = synth.pushStrView(", "); d = synth.pushStr(&cp.name); d = synth.pushStrView(": self."); d = synth.pushStr(&cp.name); };
-    d = synth.pushStrView(" };\n");
-    d = synth.pushStrView("        return internalAtomicGhostRead(c, cur, minState, "); d = synth.pushStr(&ctxCountStr); d = synth.pushStrView(");\n    };\n");
-
-    // Constructor: inline stateWord, zero heap allocation
-    d = synth.pushStrView("    @localInvariantGen(new)\n    fn new("); d = synth.pushStr(&stateName); d = synth.pushStrView(": Int");
-    for cp in &ctxParams {
-        if cp.isGhostCtx { d = synth.pushStrView(", ghost "); } else { d = synth.pushStrView(", "); };
-        d = synth.pushStr(&cp.name); d = synth.pushStrView(": "); d = synth.pushStr(&cp.tyText);
-    };
-    if ghostCount > 0 {
-        d = synth.pushStrView(", ghost initSt: "); d = synth.pushStr(&stateStructTy); d = synth.pushStrView(") -> Self [{ affirm initSt."); d = synth.pushStr(&stateName); d = synth.pushStrView(" = "); d = synth.pushStr(&stateName); d = synth.pushStrView("; ");
-        for cp in &ctxParams { d = synth.pushStrView("affirm initSt."); d = synth.pushStr(&cp.name); d = synth.pushStrView(" === "); d = synth.pushStr(&cp.name); d = synth.pushStrView("; "); };
-        d = synth.pushStrView("}] [{ ");
-    } else {
-        d = synth.pushStrView(") -> Self [{ "); d = synth.pushStr(&invText); d = synth.pushStrView(" }] [{ ");
-    };
-    for cp in &ctxParams { d = synth.pushStrView("affirm return."); d = synth.pushStr(&cp.name); d = synth.pushStrView(" === "); d = synth.pushStr(&cp.name); d = synth.pushStrView("; "); };
-    d = synth.pushStrView("}] {\n");
-    if ghostCount = 0 {
-        d = synth.pushStrView("        ghost initSt = "); d = synth.pushStr(&stateStructTy); d = synth.pushStrView(" { "); d = synth.pushStr(&stateName); d = synth.pushStrView(": "); d = synth.pushStr(&stateName);
-        for cp in &ctxParams { d = synth.pushStrView(", "); d = synth.pushStr(&cp.name); d = synth.pushStrView(": "); d = synth.pushStr(&cp.name); };
-        d = synth.pushStrView(" };\n");
-    };
-    d = synth.pushStrView("        ghost d0 = internalAtomicGhostDeposit(initSt);\n");
-    if isMonotonic && hasStep {
-        d = synth.pushStrView("        ghost obsIdVal = "); d = synth.pushStr(&invName); d = synth.pushStrView("ObsId { id: 0 };\n");
-        d = synth.pushStrView("        return Self { stateWord: "); d = synth.pushStr(&stateName); d = synth.pushStrView(", obsId: obsIdVal");
-    } else {
-        d = synth.pushStrView("        return Self { stateWord: "); d = synth.pushStr(&stateName);
-    };
-    for cp in &ctxParams { d = synth.pushStrView(", "); d = synth.pushStr(&cp.name); d = synth.pushStrView(": "); d = synth.pushStr(&cp.name); };
-    d = synth.pushStrView(" };\n    };\n");
-
-    // Non-atomic inline load
-    d = synth.pushStrView("    @localInvariantGen(load)\n    fn load(self: &Self) -> Int [{ }] [{ "); d = synth.pushStr(&stateInvRet); d = synth.pushStrView("}] {\n");
-    d = synth.pushStrView("        cur = intrinsic::rawLoadInt(intrinsic::refAddr(&self.stateWord));\n");
-    d = synth.pushStrView("        ghost st = self.localPeekInternal(cur, cur);\n");
-    d = synth.pushStrView("        ghost d0 = internalAtomicGhostDeposit(st);\n");
-    d = synth.pushStrView("        return cur;\n    };\n");
-
-    // Internal open/close hooks used exclusively by `local(inv) |ghost st| { ... }` desugaring
-    d = synth.pushStrView("    @localInvariantGen(open)\n    fn localOpenInternal(self: &Self) -> (Int, ghost "); d = synth.pushStr(&stateStructTy); d = synth.pushStrView(") [{ }] [{ affirm return.1."); d = synth.pushStr(&stateName); d = synth.pushStrView(" = return.0; ");
-    for cp in &ctxParams { d = synth.pushStrView("affirm return.1."); d = synth.pushStr(&cp.name); d = synth.pushStrView(" === self."); d = synth.pushStr(&cp.name); d = synth.pushStrView("; "); };
-    d = synth.pushStrView("}] {\n");
-    d = synth.pushStrView("        cur = intrinsic::rawLoadInt(intrinsic::refAddr(&self.stateWord));\n");
-    d = synth.pushStrView("        ghost st = self.localPeekInternal(cur, cur);\n");
-    d = synth.pushStrView("        return (cur, ghost st);\n    };\n");
-
-    d = synth.pushStrView("    @localInvariantGen(close)\n    fn localCloseInternal(self: &Self, expectedCur: Int, nextState: Int, ghost newSt: "); d = synth.pushStr(&stateStructTy); d = synth.pushStrView(") -> Int [{ ");
-    if hasStep { d = synth.pushStrView("affirm "); d = synth.pushStr(&stepPredName); d = synth.pushStrView("(expectedCur, nextState); "); };
-    d = synth.pushStrView("affirm newSt."); d = synth.pushStr(&stateName); d = synth.pushStrView(" = nextState; ");
-    for cp in &ctxParams { d = synth.pushStrView("affirm newSt."); d = synth.pushStr(&cp.name); d = synth.pushStrView(" === self."); d = synth.pushStr(&cp.name); d = synth.pushStrView("; "); };
-    d = synth.pushStrView("}] [{ }] {\n");
-    d = synth.pushStrView("        d0 = intrinsic::rawStoreInt(intrinsic::refAddr(&self.stateWord), nextState);\n");
-    d = synth.pushStrView("        ghost d1 = internalAtomicGhostDeposit(newSt);\n");
-    d = synth.pushStrView("        return 0;\n    };\n");
-
-    if ghostCount = 0 && !hasStep {
-        d = synth.pushStrView("    @localInvariantGen(set)\n    fn set(self: &Self, desired: Int) -> Int [{ "); d = synth.pushStr(&setPreInv); d = synth.pushStrView(" }] [{ }] {\n");
-        d = synth.pushStrView("        cur = intrinsic::rawLoadInt(intrinsic::refAddr(&self.stateWord));\n");
-        d = synth.pushStrView("        d0 = intrinsic::rawStoreInt(intrinsic::refAddr(&self.stateWord), desired);\n");
-        d = synth.pushStrView("        ghost newSt = "); d = synth.pushStr(&stateStructTy); d = synth.pushStrView(" { "); d = synth.pushStr(&stateName); d = synth.pushStrView(": desired");
-        for cp in &ctxParams { d = synth.pushStrView(", "); d = synth.pushStr(&cp.name); d = synth.pushStrView(": self."); d = synth.pushStr(&cp.name); };
-        d = synth.pushStrView(" };\n");
-        d = synth.pushStrView("        ghost d1 = internalAtomicGhostDeposit(newSt);\n");
-        d = synth.pushStrView("        return cur;\n    };\n");
-    };
-
-    if isMonotonic && hasStep {
-        d = synth.pushStrView("    @localInvariantGen(observe)\n    fn observe(self: &Self) -> (Int, ghost "); d = synth.pushStr(&obsStructName); d = synth.pushStrView(") [{ }] [{ "); d = synth.pushStr(&stateInvRet0); d = synth.pushStrView("affirm return.1.minState = return.0; affirm return.1.id = self.obsId.id; }] {\n");
-        d = synth.pushStrView("        cur = intrinsic::rawLoadInt(intrinsic::refAddr(&self.stateWord));\n");
-        d = synth.pushStrView("        ghost st = self.localPeekInternal(cur, cur);\n");
-        d = synth.pushStrView("        ghost d0 = internalAtomicGhostDeposit(st);\n");
-        d = synth.pushStrView("        ghost o = "); d = synth.pushStr(&obsStructName); d = synth.pushStrView(" { id: self.obsId.id, minState: cur };\n");
-        d = synth.pushStrView("        return (cur, ghost o);\n    };\n");
-        d = synth.pushStrView("    @localInvariantGen(loadAfter)\n    fn loadAfter(self: &Self, ghost obs: &"); d = synth.pushStr(&obsStructName); d = synth.pushStrView(") -> Int [{ affirm obs.id = self.obsId.id; }] [{ "); d = synth.pushStr(&stateInvRet); d = synth.pushStrView("affirm return >= obs.minState; }] {\n");
-        d = synth.pushStrView("        cur = intrinsic::rawLoadInt(intrinsic::refAddr(&self.stateWord));\n");
-        d = synth.pushStrView("        ghost st = self.localPeekInternal(cur, obs.minState);\n");
-        d = synth.pushStrView("        ghost d0 = internalAtomicGhostDeposit(st);\n");
-        d = synth.pushStrView("        return cur;\n    };\n");
-    };
-
-    if ghostCount > 0 {
-        d = synth.pushStrView("    @localInvariantGen(intoInner)\n    fn intoInner(self: Self) -> (Int, ghost "); d = synth.pushStr(&stateStructTy); d = synth.pushStrView(") [{ }] [{ affirm return.1."); d = synth.pushStr(&stateName); d = synth.pushStrView(" = return.0; ");
-        for cp in &ctxParams { d = synth.pushStrView("affirm return.1."); d = synth.pushStr(&cp.name); d = synth.pushStrView(" === self."); d = synth.pushStr(&cp.name); d = synth.pushStrView("; "); };
-        d = synth.pushStrView("}] {\n");
-        d = synth.pushStrView("        cur = intrinsic::rawLoadInt(intrinsic::refAddr(&self.stateWord));\n");
-        d = synth.pushStrView("        ghost st = self.localPeekInternal(cur, cur);\n");
-        d = synth.pushStrView("        return (cur, ghost st);\n    };\n");
-    };
-
-    d = synth.pushStrView("};\n");
-
-    savedEndPos = s.pos;
-    origLocate = s.locate;
-    origAllowAtomic = s.allowAtomicGhost;
-    synthIn = newInput(synth);
-    synSt = St { pos: 0, locate: false, allowAtomicGhost: true, ..s };
-    out = [];
-    sloop = true;
-    while sloop ~ {
-        if atEnd(&synthIn, synSt) { sloop = false; }
-        else {
-            gr = statements(&synthIn, synSt); Res { st: grSt, out: grOk } = gr;
-            if grOk is Option::None {
-                errMsg = catStrS("local_invariant desugaring failed: ", clone(grSt.err));
-                return fail(St { pos: savedEndPos, locate: origLocate, allowAtomicGhost: origAllowAtomic, ..grSt }, &errMsg);
-            };
-            for nid in (grOk as Option::Some).value { out.push(nid); };
-            synSt = grSt;
-            if atKind(&synthIn, synSt, lex::TokenKind::Semi) {
-                synSt.pos = synSt.pos + 1;
-            };
+        evalName = validationEvalName(&s, iv);
+        if HashSet::contains(&paramNames, &evalName) {
+            return fail(s, catStrings(catSStr(clone(label), " invariant: rewrite eval cannot name the parameter "), evalName));
         };
+        defName = validationDefineName(&s, iv);
+        dp = paramNames.remove(&defName);
     };
-    finalSt = St { pos: savedEndPos, locate: origLocate, allowAtomicGhost: origAllowAtomic, ..synSt };
-    return ok(finalSt, out);
+    s.typeParams = outerParams;
+    stateFields.push(clone(stateParam));
+    for cn in &ctxNames { stateFields.push(clone(cn)); };
+    for ct in &ctxTypes { stateTypes.push(clone(ct)); };
+    for gn in &ghostNames { stateFields.push(clone(gn)); };
+    for gt in &ghostTypes { stateTypes.push(clone(gt)); };
+    if hasStep { s.preds.push(PredInfo { name: catStrS("step", clone(invName)), params: [String::fromStr("old"), String::fromStr("new")], clauses: clone(stepIds) }); };
+    Res { st: dtState, out: dtOk } = declareInvariantTypes(s, atomic, shared, hasStep, monotonic, &invName, &tparams, &stateFields, &stateTypes, &ctxNames, &ctxTypes);
+    if dtOk is Option::None { return Res<List<Int>> { st: dtState, out: Option::None }; };
+    s = dtState;
+    Res { st: n1, out: nameOk } = putName(s, &invName);
+    Res { st: n2, out: psOk } = namesList(n1, &tparams);
+    Res { st: n3, out: stateNameOk } = putName(n2, &stateParam);
+    Res { st: n4, out: ctxOk } = structFieldsNodes(n3, &ctxNames, &ctxTypes, &ctxGhost);
+    Res { st: n5, out: ghostsOk } = structFieldsNodes(n4, &ghostNames, &ghostTypes, &ghostPubs);
+    Res { st: n6, out: invOk } = validationsList(n5, &invIds);
+    Res { st: n7, out: stepOk } = validationsList(n6, &stepIds);
+    if nameOk is Option::None || psOk is Option::None || stateNameOk is Option::None || ctxOk is Option::None || ghostsOk is Option::None || invOk is Option::None || stepOk is Option::None {
+        return Res<List<Int>> { st: n7, out: Option::None };
+    };
+    Res { st: n8, out: defOk } = stmtNode(n7, AstStatement::InvariantDef {
+        atomic: atomic, shared: shared, n: (nameOk as Option::Some).value, ps: (psOk as Option::Some).value, state: (stateNameOk as Option::Some).value,
+        ctx: (ctxOk as Option::Some).value, ghosts: (ghostsOk as Option::Some).value, inv: (invOk as Option::Some).value, step: (stepOk as Option::Some).value,
+        hasStep: hasStep, monotonic: monotonic
+    });
+    if defOk is Option::None { return Res<List<Int>> { st: n8, out: Option::None }; };
+    return ok(n8, [(defOk as Option::Some).value]);
 };
 fn statementsFinal(sourceText: &lex::LexedSource, st: St) -> Res<List<Int>> ~ {
     s = st;
-    if atAtomicInvariant(sourceText, s) {
-        return tryAtomicInvariantStatement(sourceText, s);
-    };
-    if atLocalInvariant(sourceText, s) {
-        return tryLocalInvariantStatement(sourceText, s);
-    };
+    if atInvariantDecl(sourceText, &s, "atomic") { return invariantStatement(sourceText, s, true); };
+    if atInvariantDecl(sourceText, &s, "local") { return invariantStatement(sourceText, s, false); };
     if atKind(sourceText, s, lex::TokenKind::KwPred) {
         startPos = s.pos;
         pr = tryPredStatement(sourceText, s); Res { st: prState, out: prOk } = pr;
@@ -6590,6 +5722,7 @@ fn linearStatements(sourceText: &lex::LexedSource, st: St) -> Res<List<Int>> ~ {
             AstStatement::Continue => { isStruct = false; },
             AstStatement::LoopStep { s: a } => { isStruct = false; },
             AstStatement::ConstFnDef { n: a } => { isStruct = false; },
+            AstStatement::InvariantDef { atomic: atomic, shared: shared, n: n, ps: ps, state: state, ctx: ctx, ghosts: ghosts, inv: inv, step: step, hasStep: hasStep, monotonic: monotonic } => { isStruct = false; },
         };
     };
     if !isStruct { return fail(s, String::fromStr("linear is written before a struct or an enum")); };
@@ -6994,10 +6127,11 @@ fn statement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     if resultPartseOk is Option::None { return Res<Int> { st: resultPartseState, out: resultPartseOk }; };
     resultPartseValue = (resultPartseOk as Option::Some).value;
     s = resultPartseState;
-    enode = nodeAt(&s, resultPartseValue);
+    callCore = singleOpenBody(&s, resultPartseValue);
+    enode = nodeAt(&s, callCore);
     isCallStmt = enode is AstNode::Expression && (enode as AstNode::Expression).value is AstExpression::MethodCall;
     if !isCallStmt {
-        parts = exprParts(s, resultPartseValue);
+        parts = exprParts(s, callCore);
         if size(parts) = 2 {
             fname = exprVarName(s, get(parts, 0));
             if size(fname.bytes) > 0 || nodeIsVar(s, get(parts, 0)) { isCallStmt = true; };
@@ -7049,6 +6183,7 @@ fn nodeIsVar(st: &St, id: Int) -> Bool ~ {
             AstExpression::IfLetExpr { subject: subject, arm: arm, no: no } => { out = false; },
             AstExpression::Rebind { e: e, ty: ty, slots: slots } => { out = false; },
             AstExpression::MatchPlanExpr { setup: setup, plan: plan, arms: arms } => { out = false; },
+            AstExpression::InvOpen { atomic: atomic, target: target, binders: binders, body: body } => { out = false; },
         };
         return out;
     };
@@ -10780,13 +9915,9 @@ fn scanGenericNames(sourceText: &lex::LexedSource, st: &St) -> List<String> ~ {
                 if dots { p = p + 1; k = lex::tokKindAt(sourceText, p); };
                 if lex::sameTokenKind(k, lex::TokenKind::Ident) {
                     tok = lex::tokStr(sourceText, p);
-                    if !st.allowAtomicGhost && isInternalLocalInvHookStr(tok) {
-                        loop = false;
-                    } else {
-                        if dots { names.push("..".concat(tok)); } else { names.push(tok.toString()); };
-                        p = p + 1;
-                        expectName = false;
-                    };
+                    if dots { names.push("..".concat(tok)); } else { names.push(tok.toString()); };
+                    p = p + 1;
+                    expectName = false;
                 } else { loop = false; };
                 };
             } else {
@@ -11301,6 +10432,7 @@ fn statementAssignParts(st: &St, id: Int) -> List<Int> ~ {
             AstStatement::Continue => { out = []; },
             AstStatement::LoopStep { s: a } => { out = []; },
             AstStatement::ConstFnDef { n: a } => { out = []; },
+            AstStatement::InvariantDef { atomic: atomic, shared: shared, n: n, ps: ps, state: state, ctx: ctx, ghosts: ghosts, inv: inv, step: step, hasStep: hasStep, monotonic: monotonic } => { out = []; },
         };
         return out;
     };
@@ -11579,21 +10711,17 @@ fn metadataHeaderStartPos(sourceText: &lex::LexedSource, pos: Int) -> Int ~ {
     if lex::sameTokenKind(lex::tokKindAt(sourceText, p), lex::TokenKind::KwGhost) { p = p + 1; };
     return p;
 };
-fn parseVariableAt(sourceText: &lex::LexedSource, pos: Int, allowAtomicGhost: Bool) -> Parsed<String> ~ {
+fn parseVariableAt(sourceText: &lex::LexedSource, pos: Int) -> Parsed<String> ~ {
     if lex::sameTokenKind(lex::tokKindAt(sourceText, pos), lex::TokenKind::Ident) {
-        tok = lex::tokStr(sourceText, pos);
-        if !allowAtomicGhost && isInternalLocalInvHookStr(tok) {
-            return Parsed<String> { out: Option::None, pos: pos };
-        };
-        return Parsed<String> { out: Option::Some { value: tok.toString() }, pos: pos + 1 };
+        return Parsed<String> { out: Option::Some { value: lex::tokStr(sourceText, pos).toString() }, pos: pos + 1 };
     };
     return Parsed<String> { out: Option::None, pos: pos };
 };
-fn metadataEnumHeaderAt(sourceText: &lex::LexedSource, pos: Int, allowAtomicGhost: Bool) -> Parsed<List<String>> ~ {
+fn metadataEnumHeaderAt(sourceText: &lex::LexedSource, pos: Int) -> Parsed<List<String>> ~ {
     p = metadataHeaderStartPos(sourceText, pos);
     if !lex::sameTokenKind(lex::tokKindAt(sourceText, p), lex::TokenKind::KwEnum) { return Parsed<List<String>> { out: Option::None, pos: p }; };
     p = p + 1;
-    owner = parseVariableAt(sourceText, p, allowAtomicGhost);
+    owner = parseVariableAt(sourceText, p);
     if owner.out is Option::None { return Parsed<List<String>> { out: Option::None, pos: owner.pos }; };
     ownerName = (owner.out as Option::Some).value;
     p = owner.pos;
@@ -11602,7 +10730,7 @@ fn metadataEnumHeaderAt(sourceText: &lex::LexedSource, pos: Int, allowAtomicGhos
     names = [clone(ownerName)];
     variantsLoop = !lex::sameTokenKind(lex::tokKindAt(sourceText, p), lex::TokenKind::RBrace);
     while variantsLoop ~ {
-        variant = parseVariableAt(sourceText, p, allowAtomicGhost);
+        variant = parseVariableAt(sourceText, p);
         if variant.out is Option::None { return Parsed<List<String>> { out: Option::None, pos: variant.pos }; };
         variantName = (variant.out as Option::Some).value;
         names.push(cat3(&ownerName, String::fromStr("::"), &variantName));
@@ -11621,7 +10749,7 @@ fn metadataEnumHeaderAt(sourceText: &lex::LexedSource, pos: Int, allowAtomicGhos
     p = p + 1;
     return Parsed<List<String>> { out: Option::Some { value: names }, pos: p };
 };
-fn metadataNamedHeaderAt(sourceText: &lex::LexedSource, pos: Int, allowAtomicGhost: Bool) -> Parsed<List<String>> ~ {
+fn metadataNamedHeaderAt(sourceText: &lex::LexedSource, pos: Int) -> Parsed<List<String>> ~ {
     p = metadataHeaderStartPos(sourceText, pos);
     k = lex::tokKindAt(sourceText, p);
     if lex::sameTokenKind(k, lex::TokenKind::KwExtern) || lex::sameTokenKind(k, lex::TokenKind::KwBuiltin) || lex::sameTokenKind(k, lex::TokenKind::KwAsync) {
@@ -11635,7 +10763,7 @@ fn metadataNamedHeaderAt(sourceText: &lex::LexedSource, pos: Int, allowAtomicGho
     } else {
         return Parsed<List<String>> { out: Option::None, pos: p };
     };
-    named = parseVariableAt(sourceText, p, allowAtomicGhost);
+    named = parseVariableAt(sourceText, p);
     if named.out is Option::None { return Parsed<List<String>> { out: Option::None, pos: named.pos }; };
     name = (named.out as Option::Some).value;
     return Parsed<List<String>> { out: Option::Some { value: [name] }, pos: named.pos };
@@ -11645,9 +10773,9 @@ fn metadataDeclarationNames(sourceText: &lex::LexedSource, st: St) -> Res<List<S
     names = [];
     going = !atEnd(sourceText, &s);
     while going ~ {
-        header = metadataEnumHeaderAt(sourceText, s.pos, s.allowAtomicGhost);
+        header = metadataEnumHeaderAt(sourceText, s.pos);
         if header.out is Option::None {
-            header = metadataNamedHeaderAt(sourceText, s.pos, s.allowAtomicGhost);
+            header = metadataNamedHeaderAt(sourceText, s.pos);
         };
         if header.out is Option::Some {
             s.pos = header.pos;
