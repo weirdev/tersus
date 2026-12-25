@@ -48,14 +48,14 @@ struct St {
     pub mintedTraits: List<Int>,
     pub selfName: String, pub hasSelf: Bool, pub selfTy: Type, pub hasSelfTy: Bool,
     pub typeParams: List<String>, pub implParams: List<String>, pub locate: Bool,
-    pub err: String, pub errPos: Int, pub errByte: Int, pub pack: String, pub inPackBound: Bool
+    pub err: String, pub errPos: Int, pub errByte: Int, pub pack: String, pub inPackBound: Bool, pub inCond: Bool
 };
 impl Clone for St { };
 
 struct Checkpoint {
     pub pos: Int, pub selfName: String, pub hasSelf: Bool, pub selfTy: Type, pub hasSelfTy: Bool,
     pub typeParams: List<String>, pub implParams: List<String>, pub locate: Bool,
-    pub err: String, pub errPos: Int, pub errByte: Int, pub pack: String, pub inPackBound: Bool,
+    pub err: String, pub errPos: Int, pub errByte: Int, pub pack: String, pub inPackBound: Bool, pub inCond: Bool,
     pub nodeCount: Int, pub ctorCount: Int, pub fieldCount: Int, pub typeCount: Int, pub genericCount: Int, pub predCount: Int, pub mintedCount: Int
 };
 impl Clone for Checkpoint { };
@@ -63,7 +63,7 @@ fn checkpoint(st: &St) -> Checkpoint ~ {
     return Checkpoint {
         pos: st.pos, selfName: clone(st.selfName), hasSelf: st.hasSelf, selfTy: clone(st.selfTy), hasSelfTy: st.hasSelfTy,
         typeParams: clone(st.typeParams), implParams: clone(st.implParams), locate: st.locate,
-        err: clone(st.err), errPos: st.errPos, errByte: st.errByte, pack: clone(st.pack), inPackBound: st.inPackBound,
+        err: clone(st.err), errPos: st.errPos, errByte: st.errByte, pack: clone(st.pack), inPackBound: st.inPackBound, inCond: st.inCond,
         nodeCount: size(st.nodes), ctorCount: size(st.ctors), fieldCount: size(st.fieldsOf), typeCount: size(st.types), genericCount: size(st.generics), predCount: size(st.preds), mintedCount: size(st.mintedTraits)
     };
 };
@@ -97,6 +97,7 @@ fn restore(st: St, saved: Checkpoint) -> St ~ {
     s.errByte = saved.errByte;
     s.pack = saved.pack;
     s.inPackBound = saved.inPackBound;
+    s.inCond = saved.inCond;
     return s;
 };
 
@@ -136,7 +137,7 @@ fn withInPackBound(st: St, v: Bool) -> St [{ }] [{ }] { s = st; s.inPackBound = 
 fn newSt() -> St ~ {
     return St { pos: 0, nodes: [], ctors: [], ctorPrev: [], ctorIdx: HashMap::new(), fieldsOf: [], types: [], generics: [], preds: [], mintedTraits: [],
         selfName: String::new(), hasSelf: false, selfTy: Type::TInt, hasSelfTy: false,
-        typeParams: [], implParams: [], locate: false, err: String::new(), errPos: 0, errByte: 0 - 1, pack: String::new(), inPackBound: false };
+        typeParams: [], implParams: [], locate: false, err: String::new(), errPos: 0, errByte: 0 - 1, pack: String::new(), inPackBound: false, inCond: false };
 };
 fn fail<T>(st: St, msg: &String) -> Res<T> [{ }] [{ affirm return.out is Option::None; }] ~ {
     s = st;
@@ -1584,11 +1585,22 @@ fn valueBlock(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     };
     return fail(s, String::fromStr("expected }"));
 };
+// The head of `if`/`while`/`match`/`for`: a `{` after it opens the construct's block, so
+// `atomic(x) {` / `local(x) {` there is an ordinary call, not a retired open.
+fn condExpression(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
+    s = st;
+    outer = s.inCond;
+    s.inCond = true;
+    Res { st: cState, out: cOk } = expression(sourceText, s);
+    after = cState;
+    after.inCond = outer;
+    return Res<Int> { st: after, out: cOk };
+};
 fn ifExpression(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     Res { st: keywordState, out: keywordOk } = eatKind(sourceText, st, lex::TokenKind::KwIf);
     s = keywordState;
     if atKind(sourceText, s, lex::TokenKind::KwLet) { return ifLet(sourceText, s, true); };
-    Res { st: condState, out: condOk } = expression(sourceText, s);
+    Res { st: condState, out: condOk } = condExpression(sourceText, s);
     if condOk is Option::None { return Res<Int> { st: condState, out: Option::None }; };
     cond = (condOk as Option::Some).value;
     Res { st: yesState, out: yesOk } = valueBlock(sourceText, condState);
@@ -2108,7 +2120,7 @@ fn ifLet(sourceText: &lex::LexedSource, st: St, valueForm: Bool) -> Res<Int> ~ {
     if p is Option::None { return Res<Int> { st: s, out: Option::None }; };
     if !atKind(sourceText, s, lex::TokenKind::Eq) { return fail(s, String::fromStr("expected = in if let")); };
     s.pos = s.pos + 1;
-    Res { st: init, out: subj } = expression(sourceText, s);
+    Res { st: init, out: subj } = condExpression(sourceText, s);
     if subj is Option::None { return Res<Int> { st: init, out: Option::None }; };
     subject = (subj as Option::Some).value;
     pattern = (p as Option::Some).value;
@@ -2147,7 +2159,9 @@ fn invOpenBinder(sourceText: &lex::LexedSource, st: St, missing: Str<'static>) -
     if bOk is Option::None { return fail(bState, String::fromStr(missing)); };
     return ok(bState, (bOk as Option::Some).value);
 };
-fn parseInvOpenExpr(sourceText: &lex::LexedSource, st: St, atomic: Bool) -> Res<Int> ~ {
+// `local(inv) |cur, ghost st| { ... }` / `local(inv) |ghost st| { ... }`; the zero-binder
+// `atomic(inv) { op }` and `local(inv) { op }` wrappers are retired: `op` is written directly.
+fn parseInvOpenExpr(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     s = st; s.pos = s.pos + 1;
     if !atKind(sourceText, &s, lex::TokenKind::LParen) { return fail(s, String::fromStr("expected (")); };
     s.pos = s.pos + 1;
@@ -2157,92 +2171,83 @@ fn parseInvOpenExpr(sourceText: &lex::LexedSource, st: St, atomic: Bool) -> Res<
     s = tState;
     if !atKind(sourceText, &s, lex::TokenKind::RParen) { return fail(s, String::fromStr("expected )")); };
     s.pos = s.pos + 1;
+    if atEnd(sourceText, &s) || !lex::tokIsText(sourceText, s.pos, "|") { return fail(s, String::fromStr("expected |ghost st| after local(...)")); };
+    s.pos = s.pos + 1;
     binders = [];
-    body = 0;
-    if !atomic && !atEnd(sourceText, &s) && lex::tokIsText(sourceText, s.pos, "|") {
+    Res { st: b1State, out: b1Ok } = invOpenBinder(sourceText, s, "expected binder name in local(...) |...|");
+    if b1Ok is Option::None { return Res<Int> { st: b1State, out: Option::None }; };
+    binders.push((b1Ok as Option::Some).value);
+    s = b1State;
+    if atKind(sourceText, &s, lex::TokenKind::Comma) {
         s.pos = s.pos + 1;
-        Res { st: b1State, out: b1Ok } = invOpenBinder(sourceText, s, "expected binder name in local(...) |...|");
-        if b1Ok is Option::None { return Res<Int> { st: b1State, out: Option::None }; };
-        binders.push((b1Ok as Option::Some).value);
-        s = b1State;
-        if atKind(sourceText, &s, lex::TokenKind::Comma) {
-            s.pos = s.pos + 1;
-            Res { st: b2State, out: b2Ok } = invOpenBinder(sourceText, s, "expected ghost state binder name after , in local(...)");
-            if b2Ok is Option::None { return Res<Int> { st: b2State, out: Option::None }; };
-            binders.push((b2Ok as Option::Some).value);
-            s = b2State;
-        };
-        if atEnd(sourceText, &s) || !lex::tokIsText(sourceText, s.pos, "|") { return fail(s, String::fromStr("expected closing | after binder name in local(...)")); };
-        s.pos = s.pos + 1;
-        if !atKind(sourceText, &s, lex::TokenKind::LBrace) { return fail(s, String::fromStr("expected { after local(...) |...|")); };
-        Res { st: bState, out: bOk } = valueBlock(sourceText, s);
-        if bOk is Option::None { return Res<Int> { st: bState, out: Option::None }; };
-        body = (bOk as Option::Some).value;
-        s = bState;
-    } else {
-        single = if atomic { String::fromStr("atomic(...) block must contain a single atomic operation") } else { String::fromStr("local(...) block without |ghost st| must contain a single operation") };
-        if !atKind(sourceText, &s, lex::TokenKind::LBrace) {
-            if atomic { return fail(s, String::fromStr("expected { after atomic(...)")); };
-            return fail(s, String::fromStr("expected |ghost st| or { after local(...)"));
-        };
-        s.pos = s.pos + 1;
-        Res { st: bState, out: bOk } = expression(sourceText, s);
-        if bOk is Option::None {
-            if atomic { return fail(bState, &single); };
-            return fail(bState, String::fromStr("local(...) block must contain a single operation or use |ghost st| { ... }"));
-        };
-        body = (bOk as Option::Some).value;
-        s = bState;
-        if atKind(sourceText, &s, lex::TokenKind::Semi) { s.pos = s.pos + 1; };
-        if !atKind(sourceText, &s, lex::TokenKind::RBrace) { return fail(s, &single); };
-        s.pos = s.pos + 1;
+        Res { st: b2State, out: b2Ok } = invOpenBinder(sourceText, s, "expected ghost state binder name after , in local(...)");
+        if b2Ok is Option::None { return Res<Int> { st: b2State, out: Option::None }; };
+        binders.push((b2Ok as Option::Some).value);
+        s = b2State;
     };
+    if atEnd(sourceText, &s) || !lex::tokIsText(sourceText, s.pos, "|") { return fail(s, String::fromStr("expected closing | after binder name in local(...)")); };
+    s.pos = s.pos + 1;
+    if !atKind(sourceText, &s, lex::TokenKind::LBrace) { return fail(s, String::fromStr("expected { after local(...) |...|")); };
+    Res { st: bState, out: bOk } = valueBlock(sourceText, s);
+    if bOk is Option::None { return Res<Int> { st: bState, out: Option::None }; };
+    body = (bOk as Option::Some).value;
+    s = bState;
     Res { st: bnState, out: bnOk } = namesList(s, &binders);
     if bnOk is Option::None { return Res<Int> { st: bnState, out: Option::None }; };
-    Res { st: oState, out: oOk } = exprNode(bnState, AstExpression::InvOpen { atomic: atomic, target: target, binders: (bnOk as Option::Some).value, body: body });
+    Res { st: oState, out: oOk } = exprNode(bnState, AstExpression::InvOpen { target: target, binders: (bnOk as Option::Some).value, body: body });
     if oOk is Option::None { return Res<Int> { st: oState, out: Option::None }; };
     return withFieldsExpr(sourceText, oState, (oOk as Option::Some).value);
 };
-// `local(inv) { op }` and `atomic(inv) { op }` stand for `op`
-fn singleOpenBody(st: &St, id: Int) -> Int ~ {
-    cur = id;
-    going = true;
-    while going ~ {
-        going = false;
-        n = nodeAt(st, cur);
-        if n is AstNode::Expression && (n as AstNode::Expression).value is AstExpression::InvOpen {
-            o = (n as AstNode::Expression).value as AstExpression::InvOpen;
-            bn = nodeAt(st, o.binders);
-            if bn is AstNode::Names && (bn as AstNode::Names).value is AstNames::End { cur = o.body; going = true; };
-        };
-    };
-    return cur;
-};
-fn isLocalOpenAhead(sourceText: &lex::LexedSource, st: &St) -> Bool ~ {
-    if !atContextual(sourceText, st, "local") || !atKindAt(sourceText, st, 1, lex::TokenKind::LParen) { return false; };
+// The token index just past the `)` closing `word(`, or -1 when the tokens are not `word(...)`.
+fn afterWordParens(sourceText: &lex::LexedSource, st: &St, word: Str<'static>) -> Int ~ {
+    if !atContextual(sourceText, st, word) || !atKindAt(sourceText, st, 1, lex::TokenKind::LParen) { return 0 - 1; };
     nToks = size(sourceText.tokens);
     tp = st.pos + 2;
     pDepth = 1;
     while tp < nToks && pDepth > 0 ~ {
         ttk = lex::tokKindAt(sourceText, tp);
-        if lex::sameTokenKind(ttk, lex::TokenKind::LParen) { pDepth = pDepth + 1; tp = tp + 1; }
-        else if lex::sameTokenKind(ttk, lex::TokenKind::RParen) {
-            pDepth = pDepth - 1;
-            tp = tp + 1;
-        } else {
-            tp = tp + 1;
-        };
+        if lex::sameTokenKind(ttk, lex::TokenKind::LParen) { pDepth = pDepth + 1; }
+        else if lex::sameTokenKind(ttk, lex::TokenKind::RParen) { pDepth = pDepth - 1; };
+        tp = tp + 1;
     };
-    if pDepth != 0 || tp >= nToks { return false; };
-    return lex::tokIsText(sourceText, tp, "|") || lex::sameTokenKind(lex::tokKindAt(sourceText, tp), lex::TokenKind::LBrace);
+    if pDepth != 0 || tp >= nToks { return 0 - 1; };
+    return tp;
+};
+fn braceAt(sourceText: &lex::LexedSource, tp: Int) -> Bool ~ {
+    return tp >= 0 && lex::sameTokenKind(lex::tokKindAt(sourceText, tp), lex::TokenKind::LBrace);
+};
+// `|[ghost] a| {` or `|[ghost] a, [ghost] b| {` at `tp`: the binder shape of an invariant open, which an
+// operand of bitwise `|` cannot take. With `needGhost` one binder must be `ghost` (an `atomic(...)` mistake).
+fn openBindersAt(sourceText: &lex::LexedSource, tp: Int, needGhost: Bool) -> Bool ~ {
+    nToks = size(sourceText.tokens);
+    if tp < 0 || tp >= nToks || !lex::tokIsText(sourceText, tp, "|") { return false; };
+    p = tp + 1;
+    sawGhost = false;
+    names = 0;
+    going = true;
+    while going ~ {
+        if p < nToks && lex::sameTokenKind(lex::tokKindAt(sourceText, p), lex::TokenKind::KwGhost) { sawGhost = true; p = p + 1; };
+        if p >= nToks || !lex::sameTokenKind(lex::tokKindAt(sourceText, p), lex::TokenKind::Ident) { return false; };
+        p = p + 1;
+        names = names + 1;
+        if names < 2 && p < nToks && lex::sameTokenKind(lex::tokKindAt(sourceText, p), lex::TokenKind::Comma) { p = p + 1; } else { going = false; };
+    };
+    if p + 1 >= nToks || !lex::tokIsText(sourceText, p, "|") || !lex::sameTokenKind(lex::tokKindAt(sourceText, p + 1), lex::TokenKind::LBrace) { return false; };
+    return sawGhost || !needGhost;
 };
 fn nonInfixExpr(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     s = st;
-    if atContextual(sourceText, s, "atomic") && atKindAt(sourceText, s, 1, lex::TokenKind::LParen) {
-        return parseInvOpenExpr(sourceText, s, true);
+    atomicEnd = afterWordParens(sourceText, &s, "atomic");
+    if !s.inCond && braceAt(sourceText, atomicEnd) {
+        return fail(s, String::fromStr("atomic(...) { op } is retired; write the atomic operation directly (atomic(a) { a.cas(x, y) } is now a.cas(x, y))"));
     };
-    if isLocalOpenAhead(sourceText, &s) {
-        return parseInvOpenExpr(sourceText, s, false);
+    if openBindersAt(sourceText, atomicEnd, true) {
+        return fail(s, String::fromStr("atomic(...) |ghost st| { ... } is not an invariant open; an atomic_invariant changes state only through its operations (a.cas(x, y, ghost newSt)), and local(...) |ghost st| { ... } opens a local_invariant"));
+    };
+    localEnd = afterWordParens(sourceText, &s, "local");
+    if openBindersAt(sourceText, localEnd, false) { return parseInvOpenExpr(sourceText, s); };
+    if !s.inCond && braceAt(sourceText, localEnd) {
+        return fail(s, String::fromStr("local(...) { op } is retired; write the operation directly (local(c) { c.set(v) } is now c.set(v)) or open with local(...) |ghost st| { ... }"));
     };
     if atKind(sourceText, s, lex::TokenKind::KwIf) { return ifExpression(sourceText, s); };
     if atKind(sourceText, s, lex::TokenKind::KwMatch) { return matchExpression(sourceText, s); };
@@ -2845,7 +2850,7 @@ fn exprParts(st: &St, id: Int) -> List<Int> ~ {
             AstExpression::IfLetExpr { subject: subject, arm: arm, no: no } => { return []; },
             AstExpression::Rebind { e: e, ty: ty, slots: slots } => { return []; },
             AstExpression::MatchPlanExpr { setup: setup, plan: plan, arms: arms } => { return []; },
-            AstExpression::InvOpen { atomic: atomic, target: target, binders: binders, body: body } => { return []; },
+            AstExpression::InvOpen { target: target, binders: binders, body: body } => { return []; },
         };
     };
     return [];
@@ -2869,7 +2874,7 @@ fn exprVarName(st: &St, id: Int) -> String ~ {
             AstExpression::IfLetExpr { subject: subject, arm: arm, no: no } => { return String::new(); },
             AstExpression::Rebind { e: e, ty: ty, slots: slots } => { return String::new(); },
             AstExpression::MatchPlanExpr { setup: setup, plan: plan, arms: arms } => { return String::new(); },
-            AstExpression::InvOpen { atomic: atomic, target: target, binders: binders, body: body } => { return String::new(); },
+            AstExpression::InvOpen { target: target, binders: binders, body: body } => { return String::new(); },
         };
     };
     return String::new();
@@ -6230,11 +6235,10 @@ fn statement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     if resultPartseOk is Option::None { return Res<Int> { st: resultPartseState, out: resultPartseOk }; };
     resultPartseValue = (resultPartseOk as Option::Some).value;
     s = resultPartseState;
-    callCore = singleOpenBody(&s, resultPartseValue);
-    enode = nodeAt(&s, callCore);
+    enode = nodeAt(&s, resultPartseValue);
     isCallStmt = enode is AstNode::Expression && (enode as AstNode::Expression).value is AstExpression::MethodCall;
     if !isCallStmt {
-        parts = exprParts(s, callCore);
+        parts = exprParts(s, resultPartseValue);
         if size(parts) = 2 {
             fname = exprVarName(s, get(parts, 0));
             if size(fname.bytes) > 0 || nodeIsVar(s, get(parts, 0)) { isCallStmt = true; };
@@ -6286,7 +6290,7 @@ fn nodeIsVar(st: &St, id: Int) -> Bool ~ {
             AstExpression::IfLetExpr { subject: subject, arm: arm, no: no } => { out = false; },
             AstExpression::Rebind { e: e, ty: ty, slots: slots } => { out = false; },
             AstExpression::MatchPlanExpr { setup: setup, plan: plan, arms: arms } => { out = false; },
-            AstExpression::InvOpen { atomic: atomic, target: target, binders: binders, body: body } => { out = false; },
+            AstExpression::InvOpen { target: target, binders: binders, body: body } => { out = false; },
         };
         return out;
     };
@@ -6296,7 +6300,7 @@ fn ifStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     k = eatKind(sourceText, st, lex::TokenKind::KwIf); Res { st: resultPartskState, out: resultPartskOk } = k;
     s = resultPartskState;
     if atKind(sourceText, s, lex::TokenKind::KwLet) { return ifLet(sourceText, s, false); };
-    cond = expression(sourceText, s); Res { st: resultPartscondState, out: resultPartscondOk } = cond;
+    cond = condExpression(sourceText, s); Res { st: resultPartscondState, out: resultPartscondOk } = cond;
     if resultPartscondOk is Option::None { return Res<Int> { st: resultPartscondState, out: resultPartscondOk }; };
     resultPartscondValue = (resultPartscondOk as Option::Some).value;
     s = resultPartscondState;
@@ -6340,7 +6344,7 @@ fn whileLetStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
         return fail(s, String::fromStr("expected = in while let"));
     };
     s.pos = s.pos + 1;
-    Res { st: init, out: subj } = expression(sourceText, s);
+    Res { st: init, out: subj } = condExpression(sourceText, s);
     if subj is Option::None { return Res<Int> { st: init, out: Option::None }; };
     Res { st: invSt, out: invOk } = optContract(sourceText, init);
     if invOk is Option::None { return Res<Int> { st: invSt, out: Option::None }; };
@@ -6364,7 +6368,7 @@ fn whileStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     k = eatKind(sourceText, st, lex::TokenKind::KwWhile); Res { st: resultPartskState, out: resultPartskOk } = k;
     s = resultPartskState;
     if atKind(sourceText, s, lex::TokenKind::KwLet) { return whileLetStatement(sourceText, s); };
-    cond = expression(sourceText, s); Res { st: resultPartscondState, out: resultPartscondOk } = cond;
+    cond = condExpression(sourceText, s); Res { st: resultPartscondState, out: resultPartscondOk } = cond;
     if resultPartscondOk is Option::None { return Res<Int> { st: resultPartscondState, out: resultPartscondOk }; };
     resultPartscondValue = (resultPartscondOk as Option::Some).value;
     s = resultPartscondState;
@@ -6746,7 +6750,7 @@ fn matchHead(sourceText: &lex::LexedSource, st: St) -> Res<MatchHead> ~ {
     resultPartskValue = (resultPartskOk as Option::Some).value;
     if !resultPartskValue { return fail(resultPartskState, String::fromStr("expected match")); };
     s = resultPartskState;
-    sc = expression(sourceText, s); Res { st: resultPartsscState, out: resultPartsscOk } = sc;
+    sc = condExpression(sourceText, s); Res { st: resultPartsscState, out: resultPartsscOk } = sc;
     if resultPartsscOk is Option::None { return Res<MatchHead> { st: resultPartsscState, out: Option::None }; };
     resultPartsscValue = (resultPartsscOk as Option::Some).value;
     s = resultPartsscState;
@@ -7025,7 +7029,7 @@ fn forStatement(sourceText: &lex::LexedSource, st: St) -> Res<List<Int>> ~ {
     resultPartsikValue = (resultPartsikOk as Option::Some).value;
     if !resultPartsikValue { return fail(resultPartsikState, String::fromStr("expected in")); };
     s = resultPartsikState;
-    start = expression(sourceText, s); Res { st: resultPartsstartState, out: resultPartsstartOk } = start;
+    start = condExpression(sourceText, s); Res { st: resultPartsstartState, out: resultPartsstartOk } = start;
     if resultPartsstartOk is Option::None { return Res<List<Int>> { st: resultPartsstartState, out: Option::None }; };
     resultPartsstartValue = (resultPartsstartOk as Option::Some).value;
     s = resultPartsstartState;
@@ -7036,7 +7040,7 @@ fn forStatement(sourceText: &lex::LexedSource, st: St) -> Res<List<Int>> ~ {
     };
     if atKind(sourceText, s, lex::TokenKind::DotDot) {
         s.pos = s.pos + 1;
-        e = expression(sourceText, s); Res { st: resultPartseState, out: resultPartseOk } = e;
+        e = condExpression(sourceText, s); Res { st: resultPartseState, out: resultPartseOk } = e;
         if resultPartseOk is Option::None { return Res<List<Int>> { st: resultPartseState, out: Option::None }; };
         resultPartseValue = (resultPartseOk as Option::Some).value;
         endExpr = resultPartseValue;

@@ -158,9 +158,11 @@ shared` declaration: its type-parameter `Names`, the state parameter's name,
 the context parameters and the non-`pub` ghost parameters as `Fields` (a
 context field marked pub was written `pub ghost`), its `invariant` and `step`
 clauses as `Validations`, and whether a `step` block (and `monotonic`) was
-written. `InvOpen ATOMIC TARGET BINDERS BODY` is a `local(...)` or
-`atomic(...)` open expression; BINDERS is empty for the single-operation form
-and holds `st` or `cur, st` for `local(inv) |cur, ghost st| { ... }`. Both
+written. `InvOpen TARGET BINDERS BODY` is a `local(inv) |ghost st| { ... }` or
+`local(inv) |cur, ghost st| { ... }` open expression; BINDERS holds `st` or
+`cur, st`; the reader refuses an empty list or more than two names (the
+zero-binder `atomic(...) { op }` and binderless `local(...) { op }` forms are
+retired and refused by the parser). Both
 appear only in parser output: `lib/elaborate/invariants.tersus` lowers them
 before anything else reads the program.
 Other list kinds are `Names`,

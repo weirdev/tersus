@@ -241,7 +241,7 @@ Validate **lock-free algorithms** (atomics/CAS without locks) and **protocol tem
 - `lib/parser/syntax/` & `lib/elaborate/`: Add an `atomic_invariant` declaration tying an `Atomic<T>` state value to:
   - an `invariant` block relating the atomic state to owned ghost resources (e.g. `Option<Block<T>>`), and
   - a `step` block (using `pred` / `=>`) defining allowed state transitions `(old, new)`.
-- `lib/mir/encode/` & `lib/validation/`: Add an `atomic(a) { ... }` block around a single atomic operation (`load`, `store`, `cas`):
+- `lib/mir/encode/` & `lib/validation/`: Open the invariant for exactly one atomic operation (`load`, `cas`, `observe`, `loadAfter`) called directly on the handle (`a.cas(old, new, ghost dep)`; the zero-binder `atomic(a) { op }` wrapper that once marked it stood for `op` alone and is retired):
   - On entry, the validator introduces a fresh `cur` value satisfying `invariant` (plus any rely-stable monotonic witness the thread previously observed, e.g. `cur >= obs.minState` when `step` implies `old <= new`).
   - On exit, the validator checks `step(cur, next)` and re-checks `invariant` on `next`, transferring any ghost `Block<T>` into or out of the invariant atomically.
   - Safety (`□ Inv`) is proved inductively across every atomic step; bounded progress (`◇ Goal`) is proved using `shrinks` over the protocol state.
@@ -277,18 +277,14 @@ fn publish(flag: &Atomic<Int, HandoffInv>, p: Addr<Int>, val: Int, ghost blk: Bl
     [{ }]
 {
     ghost blk = Addr::write(p, 0, val, blk); // exclusive write: no race possible
-    atomic(flag) {
-        // Checks handoffStep(0, 1) and HandoffInv; deposits `blk` into the shared invariant
-        flag.cas(0, 1, ghost Option::Some { v: blk });
-    };
+    // Checks handoffStep(0, 1) and HandoffInv; deposits `blk` into the shared invariant
+    flag.cas(0, 1, ghost Option::Some { v: blk });
     return 0;
 };
 
 // Consumer atomically transitions 1 -> 2 and receives the exclusive ghost Block<Int>
 fn tryTake(flag: &Atomic<Int, HandoffInv>, p: Addr<Int>) -> Option<Int> [{ }] [{ }] {
-    res = atomic(flag) {
-        flag.cas(1, 2, ghost Option::None)
-    };
+    res = flag.cas(1, 2, ghost Option::None);
     match res {
         Option::Some { v: ghost blk } => {
             x = Addr::get(p, 0, &blk); // proved safe & race-free
@@ -321,5 +317,5 @@ Phases 1–4 require almost no new solver theory: they reuse `MirMoves` linearit
 - **Phase 2 (Fractional `Block<T>` permissions and cross-thread `Addr<T>` sharing)**: **Done** — `frac(b)`/`full(b)` ghost weights (`full(b) = 1073741824`), `Block::share(b, k)` / `Block::unshare(b1, b2)`, fractional preconditions (`Addr::get` requires `frac(b) > 0`; `Addr::write`/`take`/`dropValue`/`dropRange`/`resize`/`free`/`Block::cast` require `frac(b) = full(b)`), `whole(b)` expanded to include `frac(b) = full(b)`, `lib/mir/erase/` zero-cost erasure of all fractional ops, and `ReadSlice<E>` in `lib/std/thread/thread.tersus` (`tests/corpus/fractional.tests`).
 - **Phase 3 (Lock-ordered `Mutex<T>` / `RwLock<T>` with ghost invariants)**: **Done** — `std::sync::ordered` (`ghost linear struct Held`, `ghost struct LevelTag`, `OrderedMutex<T>` backed by `MutexCore<T>`, linear `OrderedMutexGuard<T>`, `@sharesInner OrderedRwLock<T>` backed by `RwCore<T>`, linear `OrderedReadGuard<T>` / `OrderedWriteGuard<T>`) enforcing strictly increasing lock levels, LIFO guard release, protected struct invariants, non-`Copy` guard accessors (`set`/`replace`/`withGuard`/`writeSet`/`writeReplace`/`withReadGuard`/`withWriteGuard`/`intoInner`), live-guard `Drop`/`intoInner` trap guards and `stateAddr` ownership checks, `@sharesInner` `!Sync` enforcement on `OrderedRwLock<T>`, and zero assumptions / zero runtime cost for `Held`/`LevelTag` (`tests/corpus/lock_order.tests`, `tests/corpus/sync.tests`). `std::sync::locks` also provides unboxed `LazyLock<T, F>` over `OnceCell<T>` + `MutexCore<Option<F>>` (`new`/`withBackend`/`isInitialized`/`withRef`/`get`/`intoInner`, running `F` at most once outside locks with Release–Acquire publication before reading/cloning, inheriting `OnceCell<T>`'s `@sharesInner` for `T` while keeping owned `!Sync` captures in `F` `Send`).
 - **Phase 4 (Linear ghost obligations for channels and condition variables)**: **Done** — `std::sync::obligations` (`ghost linear struct OblDebt`, `ghost linear struct MustSend<T>`, `ghost linear struct MustSignal`, `@sharesInner OblOneshot<T>` backed by `RwCore<OnceValue<T>>` + `AtomicU32` with no placeholder or `T: Copy` bound, terminating `send`, `recv`/`withRecv`, and `pub chId: Int`; `OblCondVar`) enforcing Chalice wait-order (`self.level > held.maxLevel` / `guard.prev.value` and `debt.pending > 0 => self.level < debt.minLevel`) and linear obligation discharge on every code path with zero assumptions and zero runtime cost for ghost obligations (`tests/corpus/obligations.tests`).
-- **Phase 5 (Atomic state-transition invariants and ghost protocols)**: **Done** — `atomic_invariant Name(state: Int, ..., [ghost ...]) { invariant [{ ... }]; [monotonic] step [{ ... }]; };` and single-op `atomic(a) { ... }` opening backed by internal-only erased ghost MIR ops (`atomicGhostDeposit`/`atomicGhostSwap`/`atomicGhostRead`), verifying inductive `□ Inv` safety, monotonic rely-stability (`monoName`, `observe`, `loadAfter`), bounded progress (`shrinks`), and zero-assumption lock-free `Block<T>` ownership transfer across OS threads (`tests/corpus/atomic_invariant.tests`, `examples/verified_ledger.tersus`).
+- **Phase 5 (Atomic state-transition invariants and ghost protocols)**: **Done** — `atomic_invariant Name(state: Int, ..., [ghost ...]) { invariant [{ ... }]; [monotonic] step [{ ... }]; };` and single-operation opening (each `load`/`cas`/`observe`/`loadAfter` call on the handle; the zero-binder `atomic(a) { op }` wrapper is retired) backed by internal-only erased ghost MIR ops (`atomicGhostDeposit`/`atomicGhostSwap`/`atomicGhostRead`), verifying inductive `□ Inv` safety, monotonic rely-stability (`monoName`, `observe`, `loadAfter`), bounded progress (`shrinks`), and zero-assumption lock-free `Block<T>` ownership transfer across OS threads (`tests/corpus/atomic_invariant.tests`, `examples/verified_ledger.tersus`).
 - **Async concurrency stdlib (`std::async`)**: **Done** — `std::async::{waiter,combinators,locks,channel,ordered,obligations}` (PRs #414, #417, #418, #419) brings refcounted async locks, bounded MPMC / oneshot channels, cooperative `yieldNow`/`join2`/`select2`, lock-ordered `AsyncOrderedMutex`/`AsyncOrderedRwLock` (linear `pollStep`/`takeGuard`/`cancel`/`wait` reusing `Held`), and Chalice wait-ordered `AsyncOblOneshot`/`AsyncOblNotify`/`AsyncOblCondVar` (reusing `OblDebt`/`MustSend`/`MustSignal`, with lock-free terminating `send` and `Future<T>` `recv`/`wait`) to `std::task`/`std::future` with zero assumptions (`tests/corpus/async_{core,locks,channel,proofs}.tests`, `examples/async_verified_ledger.tersus`).
