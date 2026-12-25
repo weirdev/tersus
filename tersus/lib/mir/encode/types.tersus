@@ -194,6 +194,29 @@ fn invariantSplitEnv(penv: &ProgramEnv, own: List<EnvEntry>) -> SplitEnv ~ {
 fn lookupInvariantClauses(penv: &ProgramEnv, inst: &String, base: &String) -> List<Int> ~ {
     ii = penv.invariants.lookupIndex(inst);
     if ii >= 0 { return clone(*penv.invariants.valueRefAt(ii)); };
+    // After region erasure, an instantiated type like `VacantEntry<Int, Int>` may match an
+    // invariant keyed with its trailing region parameter (e.g. `VacantEntry<Int, Int, a>`).
+    ilen = size(&inst.bytes);
+    if penv.invariants.size() > 0 && ilen > 1 && toInt(get(&inst.bytes, ilen - 1)) = 62 {
+        instHead = inst.sub(0, ilen - 1);
+        for ki in 0..penv.invariants.size() {
+            if ki < penv.invariants.size() {
+                ent = penv.invariants.entryRef(ki);
+                k = &(*ent).key;
+                klen = size(&(*k).bytes);
+                if klen > ilen + 1 && toInt(get(&(*k).bytes, klen - 1)) = 62
+                    && toInt(get(&(*k).bytes, ilen - 1)) = 44
+                    && toInt(get(&(*k).bytes, ilen)) = 32
+                    && (*k).startsWith(instHead)
+                {
+                    tail = (*k).sub(ilen + 1, klen - 1);
+                    if !tail.contains(",") && !tail.contains("<") {
+                        return clone((*ent).value);
+                    };
+                };
+            };
+        };
+    };
     bi = penv.invariants.lookupIndex(base);
     if bi >= 0 { return clone(*penv.invariants.valueRefAt(bi)); };
     return [];
@@ -1099,36 +1122,40 @@ fn holdsWhere(storage: &StorageInfo, inSlots: Bool, sharedFlag: Bool, table: &Ty
     };
     return holdsWhereWork(storage, inSlots, sharedFlag, table, useCache, HashSet::new(), [clone(startTy)]);
 };
-fn holdsInteriorMutGo(storage: &StorageInfo, table: &TypeTable, ty: &List<Token>, visited: &mut HashSet<String>, depth: Int) -> Bool ~ {
+fn holdsInteriorMutModeGo(storage: &StorageInfo, table: &TypeTable, ty: &List<Token>, visited: &mut HashSet<String>, depth: Int, mutRefIsMut: Bool) -> Bool ~ {
     if depth > 24 || size(ty) = 0 { return true; };
     if scalarType(ty) { return false; };
-    if isMutRef(ty) { return true; };
+    if isMutRef(ty) {
+        if mutRefIsMut { return true; };
+        innerM = unwrapRefTokens(ty);
+        return holdsInteriorMutModeGo(storage, table, &innerM, visited, depth + 1, mutRefIsMut);
+    };
     if isSharedRefAt(ty, 0) {
         inner = unwrapRefTokens(ty);
-        return holdsInteriorMutGo(storage, table, &inner, visited, depth + 1);
+        return holdsInteriorMutModeGo(storage, table, &inner, visited, depth + 1, mutRefIsMut);
     };
     if wordIs(ty, 0, "array") {
         elEnd = typeEnd(ty, 1);
         if elEnd <= 1 || elEnd > size(ty) { return true; };
         el = sliceTokens(ty, 1, elEnd);
-        return holdsInteriorMutGo(storage, table, &el, visited, depth + 1);
+        return holdsInteriorMutModeGo(storage, table, &el, visited, depth + 1, mutRefIsMut);
     };
     if wordIs(ty, 0, "tuple") {
         elems = tupleElemTypes(ty);
         for el in &elems {
-            if holdsInteriorMutGo(storage, table, el, visited, depth + 1) { return true; };
+            if holdsInteriorMutModeGo(storage, table, el, visited, depth + 1, mutRefIsMut) { return true; };
         };
         return false;
     };
     le = listElement(storage, ty);
     if le is Option::Some {
         lv = (le as Option::Some).value;
-        return holdsInteriorMutGo(storage, table, &lv, visited, depth + 1);
+        return holdsInteriorMutModeGo(storage, table, &lv, visited, depth + 1, mutRefIsMut);
     };
     be = boxContent(storage, ty);
     if be is Option::Some {
         bv = (be as Option::Some).value;
-        return holdsInteriorMutGo(storage, table, &bv, visited, depth + 1);
+        return holdsInteriorMutModeGo(storage, table, &bv, visited, depth + 1, mutRefIsMut);
     };
     if wordIs(ty, 0, "named") {
         if size(ty) < 3 { return true; };
@@ -1151,7 +1178,7 @@ fn holdsInteriorMutGo(storage: &StorageInfo, table: &TypeTable, ty: &List<Token>
             if nxt <= cur || nxt > size(ty) { return true; };
             if wordIs(ty, cur, "type") {
                 argTy = sliceTokens(ty, cur + 1, nxt);
-                if holdsInteriorMutGo(storage, table, &argTy, visited, depth + 1) { return true; };
+                if holdsInteriorMutModeGo(storage, table, &argTy, visited, depth + 1, mutRefIsMut) { return true; };
             };
             cur = nxt;
         };
@@ -1164,7 +1191,7 @@ fn holdsInteriorMutGo(storage: &StorageInfo, table: &TypeTable, ty: &List<Token>
         if (*d).isStruct {
             sfs = &(*d).structFields;
             for fi in 0..size(sfs) {
-                if fi < size(sfs) && holdsInteriorMutGo(storage, table, &get(*sfs, fi).ty, visited, depth + 1) { return true; };
+                if fi < size(sfs) && holdsInteriorMutModeGo(storage, table, &get(*sfs, fi).ty, visited, depth + 1, mutRefIsMut) { return true; };
             };
             return false;
         };
@@ -1174,7 +1201,7 @@ fn holdsInteriorMutGo(storage: &StorageInfo, table: &TypeTable, ty: &List<Token>
                 vr = &get(*evs, vi);
                 vfs = &(*vr).fields;
                 for fi in 0..size(vfs) {
-                    if fi < size(vfs) && holdsInteriorMutGo(storage, table, &get(*vfs, fi).ty, visited, depth + 1) { return true; };
+                    if fi < size(vfs) && holdsInteriorMutModeGo(storage, table, &get(*vfs, fi).ty, visited, depth + 1, mutRefIsMut) { return true; };
                 };
             };
         };
@@ -1188,7 +1215,7 @@ fn holdsInteriorMutGo(storage: &StorageInfo, table: &TypeTable, ty: &List<Token>
         if (*visited).contains(&vname) { return false; };
         (*visited).insert(vname);
         for fi in 0..size(fr.fields) {
-            if fi < size(fr.fields) && holdsInteriorMutGo(storage, table, &get(*fr.fields, fi).ty, visited, depth + 1) { return true; };
+            if fi < size(fr.fields) && holdsInteriorMutModeGo(storage, table, &get(*fr.fields, fi).ty, visited, depth + 1, mutRefIsMut) { return true; };
         };
         return false;
     };
@@ -1196,8 +1223,15 @@ fn holdsInteriorMutGo(storage: &StorageInfo, table: &TypeTable, ty: &List<Token>
     return true;
 };
 fn holdsInteriorMut(storage: &StorageInfo, table: &TypeTable, ty: &List<Token>) -> Bool ~ {
+    if scalarType(ty) { return false; };
+    if isMutRef(ty) { return true; };
     let visited: HashSet<String> = HashSet::new();
-    return holdsInteriorMutGo(storage, table, ty, &mut visited, 0);
+    return holdsInteriorMutModeGo(storage, table, ty, &mut visited, 0, true);
+};
+fn holdsSharedInteriorMut(storage: &StorageInfo, table: &TypeTable, ty: &List<Token>) -> Bool ~ {
+    if scalarType(ty) { return false; };
+    let visited: HashSet<String> = HashSet::new();
+    return holdsInteriorMutModeGo(storage, table, ty, &mut visited, 0, false);
 };
 fn isDynMutHolderTy(storage: &StorageInfo, table: &TypeTable, startTy: &List<Token>) -> Bool ~ {
     if size(&storage.dynNames.refMut.bytes) = 0 && size(&storage.dynNames.exclusiveWitness.bytes) = 0 { return false; };
