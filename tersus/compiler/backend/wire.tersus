@@ -1,0 +1,344 @@
+import std::io { Write, writeAll };
+import data::codec::codec { Token, parseInt, pushIntDigits };
+import data::reader::reader { tokenizeMirStr };
+import data::meta::meta { fnMetaAt, pushFnMeta };
+import data::defs::defs { DefEntry, defRecordAt, pushDefs, defTypeIndexMap, defFnIndexMap };
+import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord };
+import mir::full::read { noFull, noFunction };
+import mir::full::records { envEnd };
+import mir::full::tokens { intToken, integerAt, pushTokenLine, textAt, word, wordIs };
+import mir::full::write { outputFull, sortFunctions, sortRecords };
+import mir::ownership::mono { checkedMeta, ownershipRows };
+
+struct BackendResult { pub ok: Bool, pub error: String, pub program: FullProgram };
+impl Clone for BackendResult { };
+
+struct ParsedMir12 { pub ok: Bool, pub error: String, pub defs: List<DefEntry>, pub hasOwnership: Bool, pub ownedRows: List<FullRecord>, pub types: List<FullRecord>, pub functions: List<FullFunction>, pub entry: FullFunction };
+impl Clone for ParsedMir12 { };
+fn backendErr(msg: String) -> BackendResult ~ {
+    return BackendResult { ok: false, error: msg, program: noFull() };
+};
+fn zeroRow(label: String) -> List<Token> ~ {
+    return [word(label), intToken(0)];
+};
+fn emptyTrailer() -> List<List<Token>> ~ {
+    let out: List<List<Token>> = [];
+    out.push(zeroRow(String::fromStr("copies")));
+    out.push(zeroRow(String::fromStr("linear")));
+    out.push(zeroRow(String::fromStr("drops")));
+    out.push(zeroRow(String::fromStr("stubs")));
+    out.push(zeroRow(String::fromStr("declared")));
+    out.push(zeroRow(String::fromStr("nested")));
+    out.push(zeroRow(String::fromStr("assumes")));
+    return out;
+};
+fn localTypeStart(row: &List<Token>) -> Int ~ {
+    if wordIs(row, 3, "none") { return 4; };
+    if wordIs(row, 3, "some") { return 5; };
+    return 0 - 1;
+};
+fn sortBlocksNumeric(blocks: &List<FullBlock>) -> List<FullBlock> ~ {
+    out = clone(blocks);
+    d = sortByInPlace(&mut out, fn(a: &FullBlock, b: &FullBlock) -> Bool { return (*a).id < (*b).id; });
+    return out;
+};
+fn sortLocalsNumeric(locals: &List<FullRecord>) -> List<FullRecord> ~ {
+    out = clone(locals);
+    d = sortByInPlace(&mut out, fn(a: &FullRecord, b: &FullRecord) -> Bool {
+        return parseInt(&(*a).name).out.unwrapOr(0) < parseInt(&(*b).name).out.unwrapOr(0);
+    });
+    return out;
+};
+
+fn pushRow(buf: &mut String, row: &List<Token>) -> Int writes(buf) ~ {
+    d0 = pushTokenLine(buf, row);
+    d1 = buf.pushByte(toByte(10));
+    return 0;
+};
+
+fn pushFnMir(buf: &mut String, fun: &FullFunction, isMain: Bool, mode: Int) -> Int writes(buf) ~ {
+    hdr = clone(fun.header);
+    if size(&hdr) > 0 {
+        if isMain { hdr.set(0, word(String::fromStr("main"))); } else { hdr.set(0, word(String::fromStr("function"))); };
+    };
+    d0 = pushRow(buf, &hdr);
+    d1 = pushFnMeta(buf, &fun.meta);
+    for l in sortLocalsNumeric(&fun.locals) {
+        d2 = pushRow(buf, &l.tokens);
+    };
+    for b in sortBlocksNumeric(&fun.blocks) {
+        d3a = buf.pushStrView("block ");
+        d3b = pushIntDigits(buf, b.id);
+        d3c = buf.pushByte(toByte(10));
+        for row in &b.lines {
+            if wordIs(row, 0, "ghost") {
+                if mode = 1 {
+                    if wordIs(row, 1, "dissolve") {
+                        at = envEnd(row, 2);
+                        loc = integerAt(row, at);
+                        if at >= 0 && loc is Option::Some {
+                            d4a = buf.pushStrView("dissolve ");
+                            d4b = pushIntDigits(buf, (loc as Option::Some).value);
+                            d4c = buf.pushByte(toByte(10));
+                        } else {
+                            d4 = buf.pushStrView("ghost\n");
+                        };
+                    } else {
+                        d4 = buf.pushStrView("ghost\n");
+                    };
+                };
+            } else {
+                d4 = pushRow(buf, row);
+            };
+        };
+    };
+    dEnd = buf.pushStrView("end\n");
+    return 0;
+};
+
+fn emitMirForEraseTo<W: Write>(w: &mut W, p: &FullProgram) -> Result<(), String> writes(w) ~ {
+    buf = String { bytes: List::withCapacity(65536) };
+    dh = buf.pushStrView("pass erase\ntersus-mir 2\n");
+    d0 = pushDefs(&mut buf, &p.defs);
+    for r in sortRecords(clone(p.types)) { d = pushRow(&mut buf, &r.tokens); };
+    for r in sortRecords(clone(p.ghostTypes)) { d = pushRow(&mut buf, &r.tokens); };
+    for r in sortRecords(clone(p.ghostFns)) { d = pushRow(&mut buf, &r.tokens); };
+    for f in sortFunctions(clone(p.functions)) { d = pushFnMir(&mut buf, &f, false, 1); };
+    d = pushFnMir(&mut buf, &p.entry, true, 1);
+    r = writeAll(w, buf.asStr().bytes);
+    if r is Result::Err { return Result::Err { error: String::fromStr("could not write erase prep MIR") }; };
+    return Result::Ok { value: () };
+};
+
+fn emitMirForVerifyTo<W: Write>(w: &mut W, p: &FullProgram) -> Result<(), String> writes(w) ~ {
+    buf = String { bytes: List::withCapacity(65536) };
+    dh = buf.pushStrView("pass verify\ntersus-mir 1\n");
+    d0 = pushDefs(&mut buf, &p.defs);
+    for r in sortRecords(clone(p.types)) { d = pushRow(&mut buf, &r.tokens); };
+    for f in sortFunctions(clone(p.functions)) { d = pushFnMir(&mut buf, &f, false, 0); };
+    d = pushFnMir(&mut buf, &p.entry, true, 0);
+    r = writeAll(w, buf.asStr().bytes);
+    if r is Result::Err { return Result::Err { error: String::fromStr("could not write verify prep MIR") }; };
+    return Result::Ok { value: () };
+};
+
+fn emitOwnedMir1ForEmitterTo<W: Write>(w: &mut W, p: &FullProgram) -> Result<(), String> writes(w) ~ {
+    let metaRows: List<List<Token>> = [];
+    if p.checked {
+        m = checkedMeta(p);
+        if !m.ok { return Result::Err { error: m.message }; };
+        metaRows = m.rows;
+    };
+    buf = String { bytes: List::withCapacity(65536) };
+    dh = buf.pushStrView("tersus-mir 1\n");
+    d0 = pushDefs(&mut buf, &p.defs);
+    for r in sortRecords(clone(p.types)) { d = pushRow(&mut buf, &r.tokens); };
+    for mRow in &metaRows { d = pushRow(&mut buf, mRow); };
+    for f in sortFunctions(clone(p.functions)) { d = pushFnMir(&mut buf, &f, false, 0); };
+    d = pushFnMir(&mut buf, &p.entry, true, 0);
+    r = writeAll(w, buf.asStr().bytes);
+    if r is Result::Err { return Result::Err { error: String::fromStr("could not write emit prep MIR") }; };
+    return Result::Ok { value: () };
+};
+
+fn emitMirForOwnershipTo<W: Write>(w: &mut W, p: &FullProgram) -> Result<(), String> writes(w) ~ {
+    let metaRows: List<List<Token>> = [];
+    if p.checked {
+        m = checkedMeta(p);
+        if !m.ok { return Result::Err { error: m.message }; };
+        metaRows = m.rows;
+    };
+    receipt = outputFull(p);
+    rows = ownershipRows(&receipt, &metaRows);
+    buf = String { bytes: List::withCapacity(65536) };
+    dh = buf.pushStrView("pass ownership\n");
+    for row in &rows { d = pushRow(&mut buf, row); };
+    r = writeAll(w, buf.asStr().bytes);
+    if r is Result::Err { return Result::Err { error: String::fromStr("could not write ownership prep MIR") }; };
+    return Result::Ok { value: () };
+};
+fn validOwnedRowTokens(row: &List<Token>) -> Bool ~ {
+    if size(row) != 9 || !wordIs(row, 0, "owned") { return false; };
+    for i in 1..9 {
+        if !get(row, i).quoted { return false; };
+    };
+    dp = size(&get(row, 3).text.bytes) = 0;
+    df = size(&get(row, 4).text.bytes) = 0;
+    cp = size(&get(row, 5).text.bytes) = 0;
+    cf = size(&get(row, 6).text.bytes) = 0;
+    rp = size(&get(row, 7).text.bytes) = 0;
+    rf = size(&get(row, 8).text.bytes) = 0;
+    return dp = df && cp = cf && rp = rf;
+};
+
+fn parsedMir12Err<'a>(msg: Str<'a>) -> ParsedMir12 ~ {
+    return ParsedMir12 { ok: false, error: msg.toString(), defs: [], hasOwnership: false, ownedRows: [], types: [], functions: [], entry: noFunction() };
+};
+
+// Parse MIR v1 (from pass erase) or MIR v2 (from pass ownership / pass mono-ownership) into FullRecord/FullFunction structures.
+fn parseMir12Rows<'a>(rows: &List<List<Token>>, expectVer: Str<'a>) -> ParsedMir12 ~ {
+    if size(rows) < 2 { return parsedMir12Err("split backend: unreadable MIR v1/v2"); };
+    h0 = get(rows, 0);
+    if size(h0) != 2 || !wordIs(h0, 0, "tersus-mir") || !wordIs(h0, 1, expectVer) { return parsedMir12Err("split backend: unreadable MIR v1/v2"); };
+
+    let defs: List<DefEntry> = [];
+    let types: List<FullRecord> = [];
+    let functions: List<FullFunction> = [];
+    let ownedRows: List<FullRecord> = [];
+    let seenFns: HashSet<String> = HashSet::new();
+    hasDefs = false;
+    hasOwnership = false;
+    entry = noFunction();
+    hasMain = false;
+    at = 1;
+    if at < size(rows) && wordIs(get(rows, at), 0, "defs") {
+        drow = get(rows, at);
+        if size(drow) != 2 { return parsedMir12Err("split backend: unreadable MIR v1/v2"); };
+        let Option::Some { value: dcv } = integerAt(drow, 1) else {
+            return parsedMir12Err("split backend: unreadable MIR v1/v2");
+        };
+        if dcv < 0 || at + 1 + dcv > size(rows) { return parsedMir12Err("split backend: unreadable MIR v1/v2"); };
+        hasDefs = true;
+        defs = List::withCapacity(dcv);
+        at = at + 1;
+        for di in 0..dcv [{ affirm at >= 1; }] {
+            if at >= size(rows) { return parsedMir12Err("split backend: unreadable MIR v1/v2"); };
+            let Option::Some { value: dv } = defRecordAt(get(rows, at)).out else {
+                return parsedMir12Err("split backend: unreadable MIR v1/v2");
+            };
+            if dv.id != di { return parsedMir12Err("split backend: unreadable MIR v1/v2"); };
+            defs.push(dv);
+            at = at + 1;
+        };
+    };
+    defTypeIdx = defTypeIndexMap(&defs);
+    defFnIdx = defFnIndexMap(&defs);
+    while at < size(rows) [{ affirm at >= 1; }] ~ {
+        row = get(rows, at);
+        if wordIs(row, 0, "struct") || wordIs(row, 0, "enum") {
+            tname = textAt(row, 1);
+            tdid = HashMap::lookup(&defTypeIdx, &tname, 0 - 1);
+            types.push(FullRecord { name: tname, defId: tdid, tokens: clone(row) });
+            at = at + 1;
+        } else if wordIs(row, 0, "ownership") {
+            if hasOwnership || size(row) != 2 {
+                return parsedMir12Err("split backend: malformed or duplicate ownership header in reply");
+            };
+            let Option::Some { value: ocv } = integerAt(row, 1) else {
+                return parsedMir12Err("split backend: invalid ownership count in reply");
+            };
+            if ocv < 0 || at + 1 + ocv > size(rows) {
+                return parsedMir12Err("split backend: invalid ownership count in reply");
+            };
+            hasOwnership = true;
+            ownedRows = List::withCapacity(ocv);
+            at = at + 1;
+            for oi in 0..ocv [{ affirm at >= 1; }] {
+                if at >= size(rows) {
+                    return parsedMir12Err("split backend: truncated ownership rows in reply");
+                };
+                orow = get(rows, at);
+                if !validOwnedRowTokens(orow) {
+                    return parsedMir12Err("split backend: malformed owned row in reply");
+                };
+                ownedRows.push(FullRecord { name: textAt(orow, 1), defId: 0 - 1, tokens: clone(orow) });
+                at = at + 1;
+            };
+        } else if wordIs(row, 0, "owned") {
+            return parsedMir12Err("split backend: stray owned row without ownership header");
+        } else if wordIs(row, 0, "allocators") || wordIs(row, 0, "bulkfree") {
+            at = at + 1;
+        } else if wordIs(row, 0, "function") || wordIs(row, 0, "main") {
+            isMain = wordIs(row, 0, "main");
+            fname = textAt(row, 1);
+            if isMain {
+                if hasMain {
+                    return parsedMir12Err("split backend: the reply declares main twice");
+                };
+            } else {
+                if !seenFns.insertBorrowed(&fname) {
+                    return parsedMir12Err("split backend: the reply declares a function twice");
+                };
+            };
+            header = clone(row);
+            at = at + 1;
+            if at >= size(rows) || !wordIs(get(rows, at), 0, "fnmeta") { return parsedMir12Err("split backend: unreadable MIR v1/v2"); };
+            let Option::Some { value: fnMeta } = fnMetaAt(get(rows, at)).out else {
+                return parsedMir12Err("split backend: unreadable MIR v1/v2");
+            };
+            fdid = fnMeta.defId;
+            if fdid < 0 {
+                fdid = HashMap::lookup(&defFnIdx, &fname, 0 - 1);
+                if fdid >= 0 { fnMeta.defId = fdid; };
+            };
+            at = at + 1;
+            let locals: List<FullRecord> = [];
+            while at < size(rows) && wordIs(get(rows, at), 0, "local") [{ affirm at >= 1; }] ~ {
+                lr = get(rows, at);
+                locals.push(FullRecord { name: textAt(lr, 1), defId: 0 - 1, tokens: clone(lr) });
+                at = at + 1;
+            };
+            let blocks: List<FullBlock> = [];
+            while at < size(rows) && wordIs(get(rows, at), 0, "block") [{ affirm at >= 1; }] ~ {
+                let Option::Some { value: bidVal } = integerAt(get(rows, at), 1) else {
+                    return parsedMir12Err("split backend: unreadable MIR v1/v2");
+                };
+                at = at + 1;
+                let blines: List<List<Token>> = [];
+                while at < size(rows) && !wordIs(get(rows, at), 0, "block") && !wordIs(get(rows, at), 0, "end") [{ affirm at >= 1; }] ~ {
+                    blines.push(clone(get(rows, at)));
+                    at = at + 1;
+                };
+                blocks.push(FullBlock { id: bidVal, lines: blines });
+            };
+            if at >= size(rows) || !wordIs(get(rows, at), 0, "end") { return parsedMir12Err("split backend: unreadable MIR v1/v2"); };
+            at = at + 1;
+            fnVal = FullFunction { defId: fdid, header: header, meta: fnMeta, spec: [], env: [], locals: locals, loops: [], blocks: blocks };
+            if isMain {
+                entry = fnVal;
+                hasMain = true;
+            } else {
+                functions.push(fnVal);
+            };
+        } else {
+            return parsedMir12Err("split backend: unreadable MIR v1/v2");
+        };
+    };
+    if !hasMain { return parsedMir12Err("split backend: unreadable MIR v1/v2"); };
+    return ParsedMir12 { ok: true, error: String::new(), defs: defs, hasOwnership: hasOwnership, ownedRows: ownedRows, types: types, functions: functions, entry: entry };
+};
+fn parseMir12Str<'a, 'b>(text: Str<'a>, expectVer: Str<'b>) -> ParsedMir12 ~ {
+    n = text.bytes.len;
+    if n = 0 { return parsedMir12Err("split backend: unreadable MIR v1/v2"); };
+    let rows: List<List<Token>> = [];
+    ls = Lines::new();
+    while ls.pos < n [{ affirm ls.pos >= 0; affirm ls.pos <= n; affirm n = text.bytes.len; }] ~ {
+        line = ls.nextLine(text);
+        let Option::Some { value: row } = tokenizeMirStr(line).out else {
+            return parsedMir12Err("split backend: unreadable MIR v1/v2");
+        };
+        rows.push(row);
+    };
+    return parseMir12Rows(&rows, expectVer);
+};
+fn parseMir12Text<'a>(text: &String, expectVer: Str<'a>) -> ParsedMir12 ~ {
+    tv = text.asStr();
+    return parseMir12Str(tv, expectVer);
+};
+
+fn isCanonicalDataLine<'a>(line: Str<'a>, cntv: Int) -> Bool ~ {
+    if cntv < 0 { return false; };
+    restOpt = line.stripPrefix("data ");
+    if restOpt is Option::None { return false; };
+    rest = (restOpt as Option::Some).value;
+    if rest.isEmpty() { return false; };
+    if rest.bytes.len > 1 && rest.get(0) = toByte(48) { return false; };
+    acc = 0;
+    for i in 0..rest.bytes.len {
+        c = toInt(rest.get(i));
+        if c < 48 || c > 57 { return false; };
+        if acc > 922337203685477580 || (acc = 922337203685477580 && c - 48 > 7) { return false; };
+        acc = acc * 10 + (c - 48);
+    };
+    return acc = cntv;
+};
