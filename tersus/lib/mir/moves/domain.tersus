@@ -13,6 +13,7 @@ import mir::encode::types {
 import mir::analysis::rows { operandLocalTok };
 import mir::moves::base {
     Step, Place, Pos, noPos, samePos, samePlace, placeBefore, placeKey, placeListHas,
+    LinearPartKind, linearPartKindRank,
     nubPlaces, unionPlacesList, sortPlaces, mergeSortedPlaces, samePlaceList, samePlaceSet,
     overlaps, containsPlace, concatSteps, filterNoDeref,
     unionInts, nubInts, sortInts, sameIntList, intListContains,
@@ -38,10 +39,13 @@ struct FnCx {
     pub lent: HashSet<Int>,
     pub hasDropSelf: Bool,
     pub dropSelf: Int,
+    pub isGhostFn: Bool,
     pub defsCount: HashMap<Int, Int>,
     pub takes: HashSet<String>,
     pub allViewLocals: HashSet<Int>,
     pub fusedCasts: HashSet<Int>,
+    pub fusedProjs: HashSet<Int>,
+    pub ghostOriginLocals: HashSet<Int>,
     pub consumingBoxBlocks: HashSet<Int>
 };
 
@@ -75,8 +79,36 @@ fn fieldLoanKey(local: Int, field: &String) -> String ~ {
 struct MovedEntry { pub place: Place, pub pos: Pos, pub hasVia: Bool, pub via: String };
 impl Clone for MovedEntry { };
 
-struct HeldEntry { pub place: Place, pub pos: Pos };
+struct HeldEntry { pub place: Place, pub kind: LinearPartKind, pub variant: String, pub pos: Pos };
 impl Clone for HeldEntry { };
+
+fn heldKey(place: &Place, kind: LinearPartKind, variant: &String) -> String ~ {
+    pk = placeKey(place);
+    tag = match kind {
+        LinearPartKind::Value => "V|",
+        LinearPartKind::Nominal => "N|",
+        LinearPartKind::EnumPayload => "E|",
+    };
+    out = String { bytes: List::withCapacity(size(&pk.bytes) + size(&variant.bytes) + 4) };
+    d0 = out.pushStrView(tag);
+    d1 = out.pushStr(&pk);
+    d2 = out.pushByte(toByte(124));
+    d3 = out.pushStr(variant);
+    return out;
+};
+fn heldBefore(a: &HeldEntry, b: &HeldEntry) -> Bool ~ {
+    if !samePlace(&a.place, &b.place) { return placeBefore(&a.place, &b.place); };
+    ra = linearPartKindRank(a.kind);
+    rb = linearPartKindRank(b.kind);
+    if ra != rb { return ra < rb; };
+    return a.variant.cmp(&b.variant) < 0;
+};
+
+struct IsVarTestEntry { pub cond: Int, pub place: Place, pub variant: String };
+impl Clone for IsVarTestEntry { };
+
+struct RuledOutEntry { pub place: Place, pub variant: String };
+impl Clone for RuledOutEntry { };
 
 struct Loan { pub place: Place, pub mutable: Bool, pub pos: Pos };
 impl Clone for Loan { };
@@ -100,7 +132,10 @@ struct MoveState {
     pub directBorrows: HashMap<Int, List<Int>>,
     pub exact: HashMap<Int, Place>,
     pub shared: HashSet<Int>,
-    pub mayLiveDrop: HashSet<Int>
+    pub mayLiveDrop: HashSet<Int>,
+    pub isVarTests: List<IsVarTestEntry>,
+    pub ruledOut: List<RuledOutEntry>,
+    pub widenedLocals: List<Int>
 };
 impl Clone for MoveState { };
 fn emptyMoveState() -> MoveState ~ {
@@ -120,8 +155,62 @@ fn emptyMoveState() -> MoveState ~ {
         directBorrows: HashMap::new(),
         exact: HashMap::new(),
         shared: HashSet::new(),
-        mayLiveDrop: HashSet::new()
+        mayLiveDrop: HashSet::new(),
+        isVarTests: [],
+        ruledOut: [],
+        widenedLocals: []
     };
+};
+fn sameIsVarTest(a: &IsVarTestEntry, b: &IsVarTestEntry) -> Bool ~ {
+    return a.cond = b.cond && samePlace(&a.place, &b.place) && a.variant = b.variant;
+};
+fn sameIsVarTestList(a: &List<IsVarTestEntry>, b: &List<IsVarTestEntry>) -> Bool ~ {
+    na = size(a);
+    if na != size(b) { return false; };
+    if na = 0 { return true; };
+    for i in 0..na {
+        if !sameIsVarTest(get(a, i), get(b, i)) { return false; };
+    };
+    return true;
+};
+fn joinIsVarTests(a: &List<IsVarTestEntry>, b: &List<IsVarTestEntry>) -> List<IsVarTestEntry> ~ {
+    if size(a) = 0 || size(b) = 0 { return []; };
+    out = [];
+    for x in a {
+        found = false;
+        for y in b { if !found && sameIsVarTest(x, y) { found = true; }; };
+        if found { out.push(clone(x)); };
+    };
+    return out;
+};
+fn sameRuledOut(a: &RuledOutEntry, b: &RuledOutEntry) -> Bool ~ {
+    return samePlace(&a.place, &b.place) && a.variant = b.variant;
+};
+fn sameRuledOutList(a: &List<RuledOutEntry>, b: &List<RuledOutEntry>) -> Bool ~ {
+    na = size(a);
+    if na != size(b) { return false; };
+    if na = 0 { return true; };
+    for i in 0..na {
+        if !sameRuledOut(get(a, i), get(b, i)) { return false; };
+    };
+    return true;
+};
+fn joinRuledOut(a: &List<RuledOutEntry>, b: &List<RuledOutEntry>) -> List<RuledOutEntry> ~ {
+    if size(a) = 0 || size(b) = 0 { return []; };
+    out = [];
+    for x in a {
+        found = false;
+        for y in b { if !found && sameRuledOut(x, y) { found = true; }; };
+        if found { out.push(clone(x)); };
+    };
+    return out;
+};
+fn joinWidenedLocals(a: &List<Int>, b: &List<Int>) -> List<Int> ~ {
+    if size(a) = 0 && size(b) = 0 { return []; };
+    if size(a) = 0 { return clone(b); };
+    if size(b) = 0 { return clone(a); };
+    if sameIntList(a, b) { return clone(a); };
+    return sortInts(concatInts(a, b));
 };
 fn sameMovedEntry(a: &MovedEntry, b: &MovedEntry) -> Bool ~ {
     if !samePlace(&a.place, &b.place) || !samePos(&a.pos, &b.pos) || a.hasVia != b.hasVia { return false; };
@@ -224,7 +313,10 @@ fn sameShape(a: &MoveState, b: &MoveState) -> Bool ~ {
     if !sameIntListMap(&a.directBorrows, &b.directBorrows) { return false; };
     if !sameExactMap(&a.exact, &b.exact) { return false; };
     if !sameIntSet(&a.shared, &b.shared) { return false; };
-    return sameIntSet(&a.mayLiveDrop, &b.mayLiveDrop);
+    if !sameIntSet(&a.mayLiveDrop, &b.mayLiveDrop) { return false; };
+    if !sameIsVarTestList(&a.isVarTests, &b.isVarTests) { return false; };
+    if !sameRuledOutList(&a.ruledOut, &b.ruledOut) { return false; };
+    return sameIntList(&a.widenedLocals, &b.widenedLocals);
 };
 fn sameState(a: &MoveState, b: &MoveState) -> Bool ~ {
     if a.moved.size() != b.moved.size() { return false; };
@@ -283,7 +375,10 @@ fn sameState(a: &MoveState, b: &MoveState) -> Bool ~ {
     if !sameIntListMap(&a.directBorrows, &b.directBorrows) { return false; };
     if !sameExactMap(&a.exact, &b.exact) { return false; };
     if !sameIntSet(&a.shared, &b.shared) { return false; };
-    return sameIntSet(&a.mayLiveDrop, &b.mayLiveDrop);
+    if !sameIntSet(&a.mayLiveDrop, &b.mayLiveDrop) { return false; };
+    if !sameIsVarTestList(&a.isVarTests, &b.isVarTests) { return false; };
+    if !sameRuledOutList(&a.ruledOut, &b.ruledOut) { return false; };
+    return sameIntList(&a.widenedLocals, &b.widenedLocals);
 };
 fn concatPlaces(a: &List<Place>, b: &List<Place>) -> List<Place> ~ {
     out = clone(a);
@@ -554,7 +649,10 @@ fn joinState(a: &MoveState, b: &MoveState) -> MoveState ~ {
         directBorrows: directBorrows,
         exact: exact,
         shared: shared,
-        mayLiveDrop: mayLiveDrop
+        mayLiveDrop: mayLiveDrop,
+        isVarTests: joinIsVarTests(&a.isVarTests, &b.isVarTests),
+        ruledOut: joinRuledOut(&a.ruledOut, &b.ruledOut),
+        widenedLocals: joinWidenedLocals(&a.widenedLocals, &b.widenedLocals)
     };
 };
 
@@ -623,8 +721,8 @@ fn siftDownHeld(xs: &mut List<HeldEntry>, start: Int, end: Int) -> Int writes(xs
         child = root + root + 1;
         right = child + 1;
         best = child;
-        if right < end && placeBefore(get(*xs, child).place, get(*xs, right).place) { best = right; };
-        if best < 0 || best >= end || !placeBefore(get(*xs, root).place, get(*xs, best).place) { return 0; };
+        if right < end && heldBefore(get(*xs, child), get(*xs, right)) { best = right; };
+        if best < 0 || best >= end || !heldBefore(get(*xs, root), get(*xs, best)) { return 0; };
         d = (*xs).swap(root, best);
         root = best;
     };
@@ -640,7 +738,7 @@ fn sortedHeldEntries(st: &MoveState) -> List<HeldEntry> ~ {
         i = 1;
         while i < m [{ affirm i >= 1; affirm i <= m; affirm size(raw) = m; }] ~ {
             j = i;
-            while j > 0 && placeBefore(get(&raw, j).place, get(&raw, j - 1).place) [{ affirm j >= 0; affirm j <= i; affirm i < m; affirm size(raw) = m; }] ~ {
+            while j > 0 && heldBefore(get(&raw, j), get(&raw, j - 1)) [{ affirm j >= 0; affirm j <= i; affirm i < m; affirm size(raw) = m; }] ~ {
                 d = raw.swap(j - 1, j);
                 j = j - 1;
             };
@@ -702,10 +800,10 @@ fn fieldLoansHas(st: &MoveState, local: Int, field: &String) -> Bool ~ {
     k = fieldLoanKey(local, field);
     return st.fieldLoans.contains(&k);
 };
-fn putFieldLoan(fl: HashMap<String, FieldLoanEntry>, local: Int, field: String, places: List<Place>) -> HashMap<String, FieldLoanEntry> ~ {
+fn putFieldLoan(fl: &mut HashMap<String, FieldLoanEntry>, local: Int, field: String, places: List<Place>) -> Int ~ {
     k = fieldLoanKey(local, &field);
-    fl.insert(k, FieldLoanEntry { local: local, field: field, places: places });
-    return fl;
+    (*fl).insert(k, FieldLoanEntry { local: local, field: field, places: places });
+    return 0;
 };
 fn removeFieldLoansFor(fl: &HashMap<String, FieldLoanEntry>, local: Int) -> HashMap<String, FieldLoanEntry> ~ {
     let out: HashMap<String, FieldLoanEntry> = HashMap::new();
@@ -1477,13 +1575,13 @@ fn returnedArgumentLoans(
     mp: &MoveProgram,
     cache: &MoveCache,
     fnInfo: &FnInfo,
-    initial: &MoveState,
+    st: &mut MoveState,
     callee: &List<Token>,
     args: &List<List<Token>>,
     borrowed: &List<Bool>,
     mutable: &List<Bool>
-) -> MoveState ~ {
-    flSorted = sortedFieldLoanEntries(initial);
+) -> Int ~ {
+    flSorted = sortedFieldLoanEntries(&*st);
     srcRaw = [];
     nb = size(args);
     if size(borrowed) < nb { nb = size(borrowed); };
@@ -1492,9 +1590,9 @@ fn returnedArgumentLoans(
             ol = operandLocalTok(get(args, i));
             if (ol is Option::Some) {
                 l = (ol as Option::Some).value;
-                p5i150 = initial.extraLoans.lookupIndex(&l);
+                p5i150 = (*st).extraLoans.lookupIndex(&l);
                 if p5i150 >= 0 {
-                    xs = initial.extraLoans.valueRefAt(p5i150);
+                    xs = (*st).extraLoans.valueRefAt(p5i150);
                     for xi in 0..size(xs) { if xi < size(xs) { srcRaw.push(clone(*(&get(*xs, xi)))); }; };
                 };
                 for fe in &flSorted {
@@ -1503,22 +1601,22 @@ fn returnedArgumentLoans(
                     };
                 };
                 if get(borrowed, i) {
-                    p5i151 = initial.loans.lookupIndex(&l);
+                    p5i151 = (*st).loans.lookupIndex(&l);
                     if p5i151 >= 0 {
-                        srcRaw.push(clone((*initial.loans.valueRefAt(p5i151)).place));
-                        p5i152 = initial.extraLoans.lookupIndex(&l);
+                        srcRaw.push(clone((*(*st).loans.valueRefAt(p5i151)).place));
+                        p5i152 = (*st).extraLoans.lookupIndex(&l);
                         if p5i152 >= 0 {
-                            xs = initial.extraLoans.valueRefAt(p5i152);
+                            xs = (*st).extraLoans.valueRefAt(p5i152);
                             for xi in 0..size(xs) { if xi < size(xs) { srcRaw.push(clone(*(&get(*xs, xi)))); }; };
                         };
                     } else {
-                        for p in placesOf(initial, l) { srcRaw.push(clone(p)); };
+                        for p in placesOf(&*st, l) { srcRaw.push(clone(p)); };
                     };
                 };
             };
         };
     };
-    sources = referenceBounds(initial, &srcRaw);
+    sources = referenceBounds(&*st, &srcRaw);
 
     receivers = [];
     nm = size(args);
@@ -1532,16 +1630,16 @@ fn returnedArgumentLoans(
                     inner = unref(localTypeRefOr(fnInfo, l, &mp.intTy));
                     if cachedRefContents(mp, cache, &inner) {
                         rts = [];
-                        p5i153 = initial.loans.lookupIndex(&l);
+                        p5i153 = (*st).loans.lookupIndex(&l);
                         if p5i153 >= 0 {
-                            rts.push(clone((*initial.loans.valueRefAt(p5i153)).place));
-                            p5i154 = initial.extraLoans.lookupIndex(&l);
+                            rts.push(clone((*(*st).loans.valueRefAt(p5i153)).place));
+                            p5i154 = (*st).extraLoans.lookupIndex(&l);
                             if p5i154 >= 0 {
-                                xs = initial.extraLoans.valueRefAt(p5i154);
+                                xs = (*st).extraLoans.valueRefAt(p5i154);
                                 for xi in 0..size(xs) { if xi < size(xs) { rts.push(clone(*(&get(*xs, xi)))); }; };
                             };
                         } else {
-                            rts = placesOf(initial, l);
+                            rts = placesOf(&*st, l);
                         };
                         for rt in &rts {
                             receivers.push(ReceiverEntry { owner: rt.root, path: clone(rt.steps), referent: clone(inner) });
@@ -1551,14 +1649,14 @@ fn returnedArgumentLoans(
             };
         };
     };
-    heldMuts = heldMutationPlaces(mp, fnInfo, initial, callee, args);
+    heldMuts = heldMutationPlaces(mp, fnInfo, &*st, callee, args);
     for hm in &heldMuts {
         objs = nubInts(concatInts([hm.arg], &hm.owners));
         for obj in &objs {
             rfields = referenceFields(mp, localTypeRefOr(fnInfo, obj, &mp.intTy));
             for rf in &rfields {
                 refs = mutableReferenceReferents(mp, &rf.ty);
-                fls = fieldLoansLookup(initial, obj, &rf.name);
+                fls = fieldLoansLookup(&*st, obj, &rf.name);
                 for refTy in &refs {
                     for p in &fls {
                         receivers.push(ReceiverEntry { owner: p.root, path: clone(p.steps), referent: clone(refTy) });
@@ -1573,9 +1671,9 @@ fn returnedArgumentLoans(
             objTy = localTypeRefOr(fnInfo, obj, &mp.intTy);
             if size(referenceFields(mp, objTy)) = 0 {
                 refs = mutableReferenceReferents(mp, unref(objTy));
-                elIdx = initial.extraLoans.lookupIndex(&obj);
+                elIdx = (*st).extraLoans.lookupIndex(&obj);
                 if elIdx >= 0 {
-                    els = initial.extraLoans.valueRefAt(elIdx);
+                    els = (*st).extraLoans.valueRefAt(elIdx);
                     for refTy in &refs {
                         for ei in 0..size(els) {
                             if ei < size(els) {
@@ -1590,7 +1688,6 @@ fn returnedArgumentLoans(
     };
     receivers = nubReceivers(&receivers);
 
-    st = clone(initial);
     for rec in &receivers {
         fields = [];
         if size(&rec.path) > 0 {
@@ -1627,27 +1724,27 @@ fn returnedArgumentLoans(
             else { anyUntyped = true; };
             for p in &places { allReceived.push(clone(p)); };
             k = fieldLoanKey(rec.owner, &f.name);
-            p5i155 = st.fieldLoans.lookupIndex(&k);
+            p5i155 = (*st).fieldLoans.lookupIndex(&k);
             if p5i155 >= 0 {
-                feMut = st.fieldLoans.valueMutAt(p5i155);
+                feMut = (*st).fieldLoans.valueMutAt(p5i155);
                 merged = nubPlaces(concatPlaces(&places, &(*feMut).places));
                 (*feMut).places = merged;
             } else {
-                st.fieldLoans.insert(k, FieldLoanEntry { local: rec.owner, field: clone(f.name), places: places });
+                (*st).fieldLoans.insert(k, FieldLoanEntry { local: rec.owner, field: clone(f.name), places: places });
             };
         };
         addExtras = clone(sources);
         if size(&fields) > 0 && !anyUntyped { addExtras = nubPlaces(&allReceived); };
-        p5i156 = st.extraLoans.lookupIndex(&rec.owner);
+        p5i156 = (*st).extraLoans.lookupIndex(&rec.owner);
         if p5i156 >= 0 {
-            exMut = st.extraLoans.valueMutAt(p5i156);
+            exMut = (*st).extraLoans.valueMutAt(p5i156);
             merged = nubPlaces(concatPlaces(&addExtras, exMut));
             *exMut = merged;
         } else {
-            st.extraLoans.insert(rec.owner, addExtras);
+            (*st).extraLoans.insert(rec.owner, addExtras);
         };
     };
-    return st;
+    return 0;
 };
 fn genericCallee(mp: &MoveProgram, callName: &Option<String>) -> Bool ~ {
     if callName is Option::None { return false; };
