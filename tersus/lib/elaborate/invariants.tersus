@@ -1,0 +1,1340 @@
+import data::ast::ast { AstAttr, AstAttrArg, AstAttrs, AstArg, AstArgs, AstBody, AstBounds, AstBuiltin, AstExpression, AstExpressions, AstField, AstFields, AstName, AstNames, AstNode, AstOptName, AstOptTermination, AstProgram, AstProof, AstProofs, AstRel, AstRule, AstSignature, AstStatement, AstStatements, AstTypes, AstValidation, AstValidations, AstValue };
+import data::arena::arena { reorderArena };
+import data::reader::reader { nodeRefs };
+import data::codec::codec { GenericArg, Lifetime, ParamKind, Region, Size, Type, catSStr, catStrS, catStrings };
+import parser::syntax::syntax { isTypeParamName };
+import data::intrinsics::intrinsics { AstPrim, astPrimParams };
+
+// Lowers the parser's first-class `local_invariant` / `atomic_invariant` declarations and `local(...)` /
+// `atomic(...)` open expressions into the declarations and blocks they stand for. Internal operations and
+// temporaries carry `$` names, which source identifiers cannot spell; user clauses are reused as parsed and
+// rewritten structurally. Shared subtrees are fine: `reorderArena` gives every reference its own copy.
+
+struct InvBuilder { pub nodes: List<AstNode>, pub tmp: Int };
+
+struct InvariantFields { pub atomic: Bool, pub shared: Bool, pub n: Int, pub ps: Int, pub state: Int, pub ctx: Int, pub ghosts: Int, pub inv: Int, pub step: Int, pub hasStep: Bool, pub monotonic: Bool };
+
+struct InvDecl {
+    pub atomic: Bool, pub shared: Bool, pub name: String, pub tparams: List<String>, pub state: String,
+    pub ctxNames: List<String>, pub ctxTypes: List<Type>, pub ghostNames: List<String>, pub ghostTypes: List<Type>,
+    pub inv: List<Int>, pub step: List<Int>, pub hasStep: Bool, pub monotonic: Bool
+};
+
+@noinline
+fn invPut(n: AstNode, b: &mut InvBuilder) -> Int writes(b) ~ {
+    id = size(&b.nodes);
+    b.nodes.push(n);
+    return id;
+};
+fn invSetNode(id: Int, n: AstNode, b: &mut InvBuilder) -> Int writes(b) ~ {
+    if id >= 0 && id < size(&b.nodes) { b.nodes.set(id, n); };
+    return 0;
+};
+fn invTextOf(id: Int, b: &InvBuilder) -> String ~ {
+    out = String::new();
+    cur = id;
+    while cur >= 0 && cur < size(&b.nodes) ~ {
+        n = &get(b.nodes, cur);
+        if !((*n) is AstNode::Name) { return out; };
+        v = &((*n) as AstNode::Name).value;
+        if !((*v) is AstName::Part) { return out; };
+        part = &((*v) as AstName::Part);
+        d = out.pushStr(&(*part).text);
+        cur = (*part).tail;
+    };
+    return out;
+};
+fn invItemsOf(id: Int, b: &InvBuilder) -> List<Int> ~ {
+    out = [];
+    cur = id;
+    while cur >= 0 && cur < size(&b.nodes) ~ {
+        c = invConsAt(cur, b);
+        if c.head < 0 { return out; };
+        out.push(c.head);
+        cur = c.tail;
+    };
+    return out;
+};
+struct InvCons { pub head: Int, pub tail: Int };
+// The head and tail of a list cell of any of the list kinds an invariant declaration uses
+fn invConsAt(id: Int, b: &InvBuilder) -> InvCons ~ {
+    none = InvCons { head: 0 - 1, tail: 0 - 1 };
+    if id < 0 || id >= size(&b.nodes) { return none; };
+    n = &get(b.nodes, id);
+    if (*n) is AstNode::Names {
+        v = &((*n) as AstNode::Names).value;
+        if (*v) is AstNames::Cons { c = &((*v) as AstNames::Cons); return InvCons { head: (*c).head, tail: (*c).tail }; };
+    } else if (*n) is AstNode::Fields {
+        v = &((*n) as AstNode::Fields).value;
+        if (*v) is AstFields::Cons { c = &((*v) as AstFields::Cons); return InvCons { head: (*c).head, tail: (*c).tail }; };
+    } else if (*n) is AstNode::Validations {
+        v = &((*n) as AstNode::Validations).value;
+        if (*v) is AstValidations::Cons { c = &((*v) as AstValidations::Cons); return InvCons { head: (*c).head, tail: (*c).tail }; };
+    } else if (*n) is AstNode::Proofs {
+        v = &((*n) as AstNode::Proofs).value;
+        if (*v) is AstProofs::Cons { c = &((*v) as AstProofs::Cons); return InvCons { head: (*c).head, tail: (*c).tail }; };
+    } else if (*n) is AstNode::Statements {
+        v = &((*n) as AstNode::Statements).value;
+        if (*v) is AstStatements::Cons { c = &((*v) as AstStatements::Cons); return InvCons { head: (*c).head, tail: (*c).tail }; };
+    };
+    return none;
+};
+
+@noinline
+fn invName(text: String, b: &mut InvBuilder) -> Int writes(b) ~ {
+    end = invPut(AstNode::Name { value: AstName::End }, b);
+    if size(&text.bytes) = 0 { return end; };
+    return invPut(AstNode::Name { value: AstName::Part { text: text, tail: end } }, b);
+};
+@noinline
+fn invNameS<'a>(text: Str<'a>, b: &mut InvBuilder) -> Int writes(b) ~ { return invName(text.toString(), b); };
+@noinline
+fn invNameList(xs: &List<String>, b: &mut InvBuilder) -> Int writes(b) ~ {
+    tail = invPut(AstNode::Names { value: AstNames::End }, b);
+    i = size(xs) - 1;
+    while i >= 0 [{ affirm i + 1 >= 0; affirm i + 1 <= size(xs); }] ~ {
+        h = invName(clone(get(xs, i)), b);
+        tail = invPut(AstNode::Names { value: AstNames::Cons { head: h, tail: tail } }, b);
+        i = i - 1;
+    };
+    return tail;
+};
+@noinline
+fn invStrs<'a>(xs: List<Str<'a>>) -> List<String> ~ {
+    out = [];
+    for x in &xs { out.push(x.toString()); };
+    return out;
+};
+// kind: 0 statements, 1 expressions, 2 validations, 3 proofs, 4 fields, 5 types, 6 args, 7 attrs
+@noinline
+fn invListOf(kind: Int, ids: List<Int>, b: &mut InvBuilder) -> Int writes(b) ~ {
+    tail = invPut(invListEnd(kind), b);
+    i = size(&ids) - 1;
+    while i >= 0 [{ affirm i + 1 >= 0; affirm i + 1 <= size(ids); }] ~ {
+        tail = invPut(invListCons(kind, get(&ids, i), tail), b);
+        i = i - 1;
+    };
+    return tail;
+};
+fn invListEnd(kind: Int) -> AstNode ~ {
+    if kind = 0 { return AstNode::Statements { value: AstStatements::End }; };
+    if kind = 1 { return AstNode::Expressions { value: AstExpressions::End }; };
+    if kind = 2 { return AstNode::Validations { value: AstValidations::End }; };
+    if kind = 3 { return AstNode::Proofs { value: AstProofs::End }; };
+    if kind = 4 { return AstNode::Fields { value: AstFields::End }; };
+    if kind = 5 { return AstNode::Types { value: AstTypes::End }; };
+    if kind = 6 { return AstNode::Args { value: AstArgs::End }; };
+    return AstNode::Attrs { value: AstAttrs::End };
+};
+fn invListCons(kind: Int, h: Int, t: Int) -> AstNode ~ {
+    if kind = 0 { return AstNode::Statements { value: AstStatements::Cons { head: h, tail: t } }; };
+    if kind = 1 { return AstNode::Expressions { value: AstExpressions::Cons { head: h, tail: t } }; };
+    if kind = 2 { return AstNode::Validations { value: AstValidations::Cons { head: h, tail: t } }; };
+    if kind = 3 { return AstNode::Proofs { value: AstProofs::Cons { head: h, tail: t } }; };
+    if kind = 4 { return AstNode::Fields { value: AstFields::Cons { head: h, tail: t } }; };
+    if kind = 5 { return AstNode::Types { value: AstTypes::Cons { head: h, tail: t } }; };
+    if kind = 6 { return AstNode::Args { value: AstArgs::Cons { head: h, tail: t } }; };
+    return AstNode::Attrs { value: AstAttrs::Cons { head: h, tail: t } };
+};
+@noinline
+fn invTyNode(t: Type, b: &mut InvBuilder) -> Int writes(b) ~ { return invPut(AstNode::Type { value: t }, b); };
+fn invBuiltinVal(bi: AstBuiltin, params: List<String>, b: &mut InvBuilder) -> Int writes(b) ~ {
+    ps = invNameList(&params, b);
+    noIns = invListOf(2, [], b);
+    noOuts = invListOf(2, [], b);
+    bn = invPut(AstNode::Builtin { value: bi }, b);
+    body = invPut(AstNode::Body { value: AstBody::BuiltinFunct { b: bn } }, b);
+    ex = invListOf(3, [], b);
+    return invPut(AstNode::Value { value: AstValue::VFunct { ps: ps, ins: noIns, outs: noOuts, body: body, exports: ex } }, b);
+};
+fn invRelBuiltin(r: AstRel, b: &mut InvBuilder) -> Int writes(b) ~ { return invBuiltinVal(AstBuiltin::Rel { r: r }, [String::fromStr("a"), String::fromStr("b")], b); };
+fn invFieldBuiltin(field: String, b: &mut InvBuilder) -> Int writes(b) ~ {
+    owner = invPut(AstNode::OptName { value: AstOptName::NoName }, b);
+    f = invName(field, b);
+    return invBuiltinVal(AstBuiltin::FieldBuiltin { owner: owner, n: f }, [String::fromStr("struct")], b);
+};
+fn invIntVal(k: Int, b: &mut InvBuilder) -> Int writes(b) ~ {
+    n = invName(String::fromInt(k), b);
+    return invPut(AstNode::Value { value: AstValue::VInt { n: n } }, b);
+};
+
+@noinline
+fn invExpr(e: AstExpression, b: &mut InvBuilder) -> Int writes(b) ~ { return invPut(AstNode::Expression { value: e }, b); };
+@noinline
+fn invVar(name: String, b: &mut InvBuilder) -> Int writes(b) ~ { n = invName(name, b); return invExpr(AstExpression::Var { n: n }, b); };
+@noinline
+fn invVars<'a>(name: Str<'a>, b: &mut InvBuilder) -> Int writes(b) ~ { return invVar(name.toString(), b); };
+@noinline
+fn invEInt(k: Int, b: &mut InvBuilder) -> Int writes(b) ~ { v = invIntVal(k, b); return invExpr(AstExpression::Val { v: v }, b); };
+@noinline
+fn invEBool(x: Bool, b: &mut InvBuilder) -> Int writes(b) ~ { v = invPut(AstNode::Value { value: AstValue::VBool { b: x } }, b); return invExpr(AstExpression::Val { v: v }, b); };
+fn invApply(f: Int, args: List<Int>, b: &mut InvBuilder) -> Int writes(b) ~ { xs = invListOf(1, args, b); return invExpr(AstExpression::F { f: f, xs: xs }, b); };
+@noinline
+fn invCallS<'a>(fname: Str<'a>, args: List<Int>, b: &mut InvBuilder) -> Int writes(b) ~ { f = invVars(fname, b); return invApply(f, args, b); };
+@noinline
+fn invEField(base: Int, field: String, b: &mut InvBuilder) -> Int writes(b) ~ {
+    fb = invFieldBuiltin(field, b);
+    f = invExpr(AstExpression::Val { v: fb }, b);
+    return invApply(f, [base], b);
+};
+@noinline
+fn invEFieldS<'a>(base: Int, field: Str<'a>, b: &mut InvBuilder) -> Int writes(b) ~ { return invEField(base, field.toString(), b); };
+@noinline
+fn invSelfField(field: String, b: &mut InvBuilder) -> Int writes(b) ~ { s = invVars("self", b); return invEField(s, field, b); };
+@noinline
+fn invEPrim(op: AstPrim, args: List<Int>, b: &mut InvBuilder) -> Int writes(b) ~ {
+    pv = invBuiltinVal(AstBuiltin::Primitive { op: op }, invStrs(astPrimParams(op)), b);
+    f = invExpr(AstExpression::Val { v: pv }, b);
+    return invApply(f, args, b);
+};
+@noinline
+fn invERel(r: AstRel, x: Int, y: Int, b: &mut InvBuilder) -> Int writes(b) ~ {
+    rv = invRelBuiltin(r, b);
+    f = invExpr(AstExpression::Val { v: rv }, b);
+    return invApply(f, [x, y], b);
+};
+@noinline
+fn invEMethod(target: Int, method: String, args: List<Int>, b: &mut InvBuilder) -> Int writes(b) ~ {
+    m = invName(method, b);
+    xs = invListOf(1, args, b);
+    return invExpr(AstExpression::MethodCall { target: target, method: m, args: xs }, b);
+};
+@noinline
+fn invETuple(xs: List<Int>, b: &mut InvBuilder) -> Int writes(b) ~ { l = invListOf(1, xs, b); return invExpr(AstExpression::TupleLit { xs: l }, b); };
+@noinline
+fn invECtor(name: String, tparams: &List<String>, fields: List<String>, vals: List<Int>, b: &mut InvBuilder) -> Int writes(b) ~ {
+    n = invName(name, b);
+    argIds = [];
+    for p in tparams {
+        if isTypeParamName(p) {
+            tn = invTyNode(Type::TParam { name: clone(p), kind: ParamKind::TypeParam }, b);
+            argIds.push(invPut(AstNode::Arg { value: AstArg::ArgType { t: tn } }, b));
+        } else {
+            sn = invPut(AstNode::Size { value: Size::SParam { name: clone(p) } }, b);
+            argIds.push(invPut(AstNode::Arg { value: AstArg::ArgSize { s: sn } }, b));
+        };
+    };
+    args = invListOf(6, argIds, b);
+    fs = invNameList(&fields, b);
+    cv = invBuiltinVal(AstBuiltin::Ctor { n: n, args: args, fs: fs }, fields, b);
+    f = invExpr(AstExpression::Val { v: cv }, b);
+    return invApply(f, vals, b);
+};
+@noinline
+fn invRawStateWord(b: &mut InvBuilder) -> Int writes(b) ~ {
+    w = invSelfField(String::fromStr("stateWord"), b);
+    r = invEPrim(AstPrim::BorrowOf, [w], b);
+    a = invCallS("intrinsic::refAddr", [r], b);
+    return a;
+};
+@noinline
+fn invAtomicWordInt(base: Int, offset: Int, b: &mut InvBuilder) -> Int writes(b) ~ {
+    a = base;
+    if offset > 0 {
+        o = invEInt(offset, b);
+        a = invCallS("Addr::offset", [base, o], b);
+    };
+    return invCallS("Addr::toInt", [a], b);
+};
+
+@noinline
+fn invStmt(s: AstStatement, b: &mut InvBuilder) -> Int writes(b) ~ { return invPut(AstNode::Statement { value: s }, b); };
+@noinline
+fn invAssign(name: String, e: Int, b: &mut InvBuilder) -> Int writes(b) ~ { n = invName(name, b); return invStmt(AstStatement::Assign { n: n, e: e }, b); };
+@noinline
+fn invAssignS<'a>(name: Str<'a>, e: Int, b: &mut InvBuilder) -> Int writes(b) ~ { return invAssign(name.toString(), e, b); };
+@noinline
+fn invRet(e: Int, b: &mut InvBuilder) -> Int writes(b) ~ { return invStmt(AstStatement::Return { e: e }, b); };
+@noinline
+fn invIfStmt(c: Int, yes: List<Int>, no: List<Int>, b: &mut InvBuilder) -> Int writes(b) ~ {
+    y = invListOf(0, yes, b);
+    n = invListOf(0, no, b);
+    return invStmt(AstStatement::If { e: c, a: y, b: n }, b);
+};
+@noinline
+fn invNameStmt(kind: Int, name: String, b: &mut InvBuilder) -> Int writes(b) ~ {
+    n = invName(name, b);
+    if kind = 0 { return invStmt(AstStatement::GhostDef { n: n }, b); };
+    if kind = 1 { return invStmt(AstStatement::LinearDef { n: n }, b); };
+    if kind = 2 { return invStmt(AstStatement::GhostFnDef { n: n }, b); };
+    return invStmt(AstStatement::Dissolve { n: n }, b);
+};
+fn invFreshTag(b: &mut InvBuilder) -> String writes(b) ~ {
+    b.tmp = b.tmp + 1;
+    return catStrS("0:", String::fromInt(b.tmp));
+};
+// `(x0, x1, ...) = e` as the parser spells it: a `$tuple` temporary and one projection per name
+@noinline
+fn invDestructureTuple(out: &mut List<Int>, names: List<String>, e: Int, b: &mut InvBuilder) -> Int writes(out, b) ~ {
+    tmp = catStrS("$tuple ", invFreshTag(b));
+    out.push(invAssign(clone(tmp), e, b));
+    i = 0;
+    for n in &names {
+        tv = invVar(clone(tmp), b);
+        out.push(invAssign(clone(n), invExpr(AstExpression::TupleIndex { target: tv, index: i }, b), b));
+        i = i + 1;
+    };
+    return 0;
+};
+
+fn invPNode(p: AstProof, b: &mut InvBuilder) -> Int writes(b) ~ { return invPut(AstNode::Proof { value: p }, b); };
+@noinline
+fn invAterm(name: String, b: &mut InvBuilder) -> Int writes(b) ~ { n = invName(name, b); return invPNode(AstProof::ATerm { n: n }, b); };
+@noinline
+fn invAterms<'a>(name: Str<'a>, b: &mut InvBuilder) -> Int writes(b) ~ { return invAterm(name.toString(), b); };
+fn invPInt(k: Int, b: &mut InvBuilder) -> Int writes(b) ~ { v = invIntVal(k, b); return invPNode(AstProof::CTerm { v: v }, b); };
+fn invPBoolLit(x: Bool, b: &mut InvBuilder) -> Int writes(b) ~ { v = invPut(AstNode::Value { value: AstValue::VBool { b: x } }, b); return invPNode(AstProof::CTerm { v: v }, b); };
+fn invPApp(f: Int, args: List<Int>, b: &mut InvBuilder) -> Int writes(b) ~ { xs = invListOf(3, args, b); return invPNode(AstProof::FApp { f: f, xs: xs }, b); };
+@noinline
+fn invPCall<'a>(fname: Str<'a>, args: List<Int>, b: &mut InvBuilder) -> Int writes(b) ~ { f = invAterms(fname, b); return invPApp(f, args, b); };
+fn invPRelation(r: AstRel, x: Int, y: Int, b: &mut InvBuilder) -> Int writes(b) ~ {
+    rv = invRelBuiltin(r, b);
+    f = invPNode(AstProof::CTerm { v: rv }, b);
+    return invPApp(f, [x, y], b);
+};
+@noinline
+fn invPField(base: Int, field: String, b: &mut InvBuilder) -> Int writes(b) ~ {
+    fv = invFieldBuiltin(field, b);
+    f = invPNode(AstProof::CTerm { v: fv }, b);
+    return invPApp(f, [base], b);
+};
+@noinline
+fn invPFieldS<'a>(base: Int, field: Str<'a>, b: &mut InvBuilder) -> Int writes(b) ~ { return invPField(base, field.toString(), b); };
+@noinline
+fn invPRetField(index: Int, field: String, b: &mut InvBuilder) -> Int writes(b) ~ {
+    r = invAterms("return", b);
+    if index < 0 { return invPField(r, field, b); };
+    t = invPNode(AstProof::TupleIndex { target: r, index: index }, b);
+    return invPField(t, field, b);
+};
+@noinline
+fn invPRetIndex(index: Int, b: &mut InvBuilder) -> Int writes(b) ~ { r = invAterms("return", b); return invPNode(AstProof::TupleIndex { target: r, index: index }, b); };
+@noinline
+fn invPSelfField(field: String, b: &mut InvBuilder) -> Int writes(b) ~ { s = invAterms("self", b); return invPField(s, field, b); };
+@noinline
+fn invPAssert(p: Int, b: &mut InvBuilder) -> Int writes(b) ~ { return invPut(AstNode::Validation { value: AstValidation::ProofAssert { p: p } }, b); };
+@noinline
+fn invAffirmRel(r: AstRel, x: Int, y: Int, b: &mut InvBuilder) -> Int writes(b) ~ { p = invPRelation(r, x, y, b); return invPAssert(p, b); };
+
+// A proof node's variant and fields: 1 ATerm(x), 2 FApp(x, y), 3 Forall(x, y, z), 4 Implies(x, y), 5 TupleIndex(x, y), 0 a leaf
+struct InvProofShape { pub kind: Int, pub x: Int, pub y: Int, pub z: Int };
+fn invProofShape(id: Int, b: &InvBuilder) -> InvProofShape ~ {
+    none = InvProofShape { kind: 0, x: 0, y: 0, z: 0 };
+    if id < 0 || id >= size(&b.nodes) { return none; };
+    n = &get(b.nodes, id);
+    if !((*n) is AstNode::Proof) { return none; };
+    v = &((*n) as AstNode::Proof).value;
+    match *v {
+        AstProof::ATerm { n: a } => { return InvProofShape { kind: 1, x: a, y: 0, z: 0 }; },
+        AstProof::FApp { f: f, xs: xs } => { return InvProofShape { kind: 2, x: f, y: xs, z: 0 }; },
+        AstProof::Forall { n: a, gs: gs, b: body } => { return InvProofShape { kind: 3, x: a, y: gs, z: body }; },
+        AstProof::Implies { lhs: l, rhs: r } => { return InvProofShape { kind: 4, x: l, y: r, z: 0 }; },
+        AstProof::TupleIndex { target: t, index: i } => { return InvProofShape { kind: 5, x: t, y: i, z: 0 }; },
+        AstProof::BVar { n: a } => { return none; },
+        AstProof::OldTerm { n: a } => { return none; },
+        AstProof::CTerm { v: a } => { return none; },
+        AstProof::StringLit { v: a } => { return none; },
+    };
+};
+// Structural substitution of names in a proof: `subst` maps a free name to the proof that replaces it.
+// A quantifier hides its bound name for its guards and body; the map is restored afterwards.
+@noinline
+fn invSubstProof(id: Int, subst: &mut HashMap<String, Int>, b: &mut InvBuilder) -> Int writes(subst, b) ~ {
+    sh = invProofShape(id, b);
+    if sh.kind = 1 {
+        key = invTextOf(sh.x, b);
+        idx = (*subst).lookupIndex(&key);
+        if idx >= 0 { return *(*subst).valueRefAt(idx); };
+        return id;
+    };
+    if sh.kind = 2 {
+        sf = invSubstProof(sh.x, subst, b);
+        args = [];
+        for x in invItemsOf(sh.y, b) { args.push(invSubstProof(x, subst, b)); };
+        return invPApp(sf, args, b);
+    };
+    if sh.kind = 3 {
+        bound = invTextOf(sh.x, b);
+        idx = (*subst).lookupIndex(&bound);
+        saved = 0 - 1;
+        if idx >= 0 { saved = *(*subst).valueRefAt(idx); dr = (*subst).remove(&bound); };
+        guards = [];
+        for g in invItemsOf(sh.y, b) { guards.push(invSubstProof(g, subst, b)); };
+        gl = invListOf(3, guards, b);
+        sb = invSubstProof(sh.z, subst, b);
+        if saved >= 0 { (*subst).insert(bound, saved); };
+        return invPNode(AstProof::Forall { n: sh.x, gs: gl, b: sb }, b);
+    };
+    if sh.kind = 4 {
+        sl = invSubstProof(sh.x, subst, b);
+        sr = invSubstProof(sh.y, subst, b);
+        return invPNode(AstProof::Implies { lhs: sl, rhs: sr }, b);
+    };
+    if sh.kind = 5 {
+        st = invSubstProof(sh.x, subst, b);
+        return invPNode(AstProof::TupleIndex { target: st, index: sh.y }, b);
+    };
+    return id;
+};
+fn invMentionsName(id: Int, names: &mut HashSet<String>, b: &InvBuilder) -> Bool writes(names) ~ {
+    sh = invProofShape(id, b);
+    if sh.kind = 1 { key = invTextOf(sh.x, b); return HashSet::contains(names, &key); };
+    if sh.kind = 2 {
+        if invMentionsName(sh.x, names, b) { return true; };
+        for x in invItemsOf(sh.y, b) { if invMentionsName(x, names, b) { return true; }; };
+        return false;
+    };
+    if sh.kind = 3 {
+        bound = invTextOf(sh.x, b);
+        had = HashSet::contains(names, &bound);
+        if had { dr = (*names).remove(&bound); };
+        found = false;
+        for g in invItemsOf(sh.y, b) { if !found && invMentionsName(g, names, b) { found = true; }; };
+        if !found { found = invMentionsName(sh.z, names, b); };
+        if had { (*names).insert(bound); };
+        return found;
+    };
+    if sh.kind = 4 { return invMentionsName(sh.x, names, b) || invMentionsName(sh.y, names, b); };
+    if sh.kind = 5 { return invMentionsName(sh.x, names, b); };
+    return false;
+};
+fn invExprMentions(e: Int, names: &HashSet<String>, b: &InvBuilder) -> Bool ~ {
+    todo = [e];
+    while size(&todo) > 0 ~ {
+        cur = get(&todo, size(&todo) - 1);
+        todo.pop();
+        if cur >= 0 && cur < size(&b.nodes) {
+            n = &get(b.nodes, cur);
+            if (*n) is AstNode::Expression && ((*n) as AstNode::Expression).value is AstExpression::Var {
+                key = invTextOf((((*n) as AstNode::Expression).value as AstExpression::Var).n, b);
+                if HashSet::contains(names, &key) { return true; };
+            } else {
+                for c in nodeRefs(n) { todo.push(c); };
+            };
+        };
+    };
+    return false;
+};
+// A validation's variant and fields: 1 affirm(x), 2 assume(x), 3 define x = y, 4 rewrite(x), 0 other
+struct InvValShape { pub kind: Int, pub x: Int, pub y: Int };
+fn invValShape(id: Int, b: &InvBuilder) -> InvValShape ~ {
+    none = InvValShape { kind: 0, x: 0, y: 0 };
+    if id < 0 || id >= size(&b.nodes) { return none; };
+    n = &get(b.nodes, id);
+    if !((*n) is AstNode::Validation) { return none; };
+    v = &((*n) as AstNode::Validation).value;
+    match *v {
+        AstValidation::ProofAssert { p: p } => { return InvValShape { kind: 1, x: p, y: 0 }; },
+        AstValidation::Assume { p: p } => { return InvValShape { kind: 2, x: p, y: 0 }; },
+        AstValidation::AssignProofVar { n: nm, e: e } => { return InvValShape { kind: 3, x: nm, y: e }; },
+        AstValidation::Rewrite { r: r } => { return InvValShape { kind: 4, x: r, y: 0 }; },
+    };
+};
+// A rule's proofs and how to rebuild it: 1 refl(p), 2 checkGtZero(p), 3 checkRel(p), 4 user rewrite (name, proofs), 5 eval(name), 0 evalAll
+struct InvRuleShape { pub kind: Int, pub x: Int, pub y: Int };
+fn invRuleShape(id: Int, b: &InvBuilder) -> InvRuleShape ~ {
+    none = InvRuleShape { kind: 0, x: 0, y: 0 };
+    if id < 0 || id >= size(&b.nodes) { return none; };
+    n = &get(b.nodes, id);
+    if !((*n) is AstNode::Rule) { return none; };
+    v = &((*n) as AstNode::Rule).value;
+    match *v {
+        AstRule::Refl { p: p } => { return InvRuleShape { kind: 1, x: p, y: 0 }; },
+        AstRule::CheckGtZero { p: p } => { return InvRuleShape { kind: 2, x: p, y: 0 }; },
+        AstRule::CheckRel { p: p } => { return InvRuleShape { kind: 3, x: p, y: 0 }; },
+        AstRule::UserRewrite { n: nm, xs: xs } => { return InvRuleShape { kind: 4, x: nm, y: xs }; },
+        AstRule::Eval { n: nm } => { return InvRuleShape { kind: 5, x: nm, y: 0 }; },
+        AstRule::EvalAll => { return none; },
+    };
+};
+fn invRuleProofs(sh: &InvRuleShape, b: &InvBuilder) -> List<Int> ~ {
+    if (*sh).kind = 4 { return invItemsOf((*sh).y, b); };
+    if (*sh).kind > 0 && (*sh).kind < 4 { return [(*sh).x]; };
+    return [];
+};
+@noinline
+fn invSubstRule(r: Int, subst: &mut HashMap<String, Int>, defs: &HashMap<String, String>, b: &mut InvBuilder) -> Int writes(subst, b) ~ {
+    sh = invRuleShape(r, b);
+    if sh.kind = 0 { return r; };
+    if sh.kind = 5 {
+        key = invTextOf(sh.x, b);
+        idx = defs.lookupIndex(&key);
+        if idx < 0 { return r; };
+        fresh = invName(clone(*defs.valueRefAt(idx)), b);
+        return invPut(AstNode::Rule { value: AstRule::Eval { n: fresh } }, b);
+    };
+    if sh.kind = 4 {
+        args = [];
+        for x in invItemsOf(sh.y, b) { args.push(invSubstProof(x, subst, b)); };
+        xs = invListOf(3, args, b);
+        return invPut(AstNode::Rule { value: AstRule::UserRewrite { n: sh.x, xs: xs } }, b);
+    };
+    p = invSubstProof(sh.x, subst, b);
+    if sh.kind = 1 { return invPut(AstNode::Rule { value: AstRule::Refl { p: p } }, b); };
+    if sh.kind = 2 { return invPut(AstNode::Rule { value: AstRule::CheckGtZero { p: p } }, b); };
+    return invPut(AstNode::Rule { value: AstRule::CheckRel { p: p } }, b);
+};
+fn invMentionsAny(proofs: &List<Int>, names: &mut HashSet<String>, b: &InvBuilder) -> Bool writes(names) ~ {
+    for i in 0..size(proofs) { if invMentionsName(get(proofs, i), names, b) { return true; }; };
+    return false;
+};
+// The expression forms a define can hold: those the contract encoder accepts (`exprToProofExpr`) and a method
+// call, which the checker turns into a call before encoding. 1 Var(x), 2 F(x, y), 3 TupleIndex(x, y),
+// 4 Ascribed(x, y), 5 Rebind(x, y, z), 6 MethodCall(x, y, z), 0 a value or a form the encoder refuses
+struct InvExprShape { pub kind: Int, pub x: Int, pub y: Int, pub z: Int };
+fn invExprShape(id: Int, b: &InvBuilder) -> InvExprShape ~ {
+    none = InvExprShape { kind: 0, x: 0, y: 0, z: 0 };
+    if id < 0 || id >= size(&b.nodes) { return none; };
+    n = &get(b.nodes, id);
+    if !((*n) is AstNode::Expression) { return none; };
+    e = &((*n) as AstNode::Expression).value;
+    if (*e) is AstExpression::Var { return InvExprShape { kind: 1, x: ((*e) as AstExpression::Var).n, y: 0, z: 0 }; };
+    if (*e) is AstExpression::F { f = &((*e) as AstExpression::F); return InvExprShape { kind: 2, x: (*f).f, y: (*f).xs, z: 0 }; };
+    if (*e) is AstExpression::TupleIndex { t = &((*e) as AstExpression::TupleIndex); return InvExprShape { kind: 3, x: (*t).target, y: (*t).index, z: 0 }; };
+    if (*e) is AstExpression::Ascribed { a = &((*e) as AstExpression::Ascribed); return InvExprShape { kind: 4, x: (*a).e, y: (*a).ty, z: 0 }; };
+    if (*e) is AstExpression::Rebind { r = &((*e) as AstExpression::Rebind); return InvExprShape { kind: 5, x: (*r).e, y: (*r).ty, z: (*r).slots }; };
+    if (*e) is AstExpression::MethodCall { m = &((*e) as AstExpression::MethodCall); return InvExprShape { kind: 6, x: (*m).target, y: (*m).method, z: (*m).args }; };
+    return none;
+};
+fn invSubstExprList(list: Int, ctx: &HashSet<String>, defs: &HashMap<String, String>, b: &mut InvBuilder) -> Int writes(b) ~ {
+    items = invItemsOfExprs(list, b);
+    out = [];
+    changed = false;
+    for i in 0..size(&items) {
+        x = get(&items, i);
+        y = invSubstExpr(x, ctx, defs, b);
+        if y != x { changed = true; };
+        out.push(y);
+    };
+    if !changed { return list; };
+    return invListOf(1, out, b);
+};
+fn invItemsOfExprs(id: Int, b: &InvBuilder) -> List<Int> ~ {
+    out = [];
+    cur = id;
+    while cur >= 0 && cur < size(&b.nodes) ~ {
+        n = &get(b.nodes, cur);
+        if !((*n) is AstNode::Expressions) { return out; };
+        v = &((*n) as AstNode::Expressions).value;
+        if !((*v) is AstExpressions::Cons) { return out; };
+        c = &((*v) as AstExpressions::Cons);
+        out.push((*c).head);
+        cur = (*c).tail;
+    };
+    return out;
+};
+// A define's expression with each earlier define read under its fresh name and each context parameter as `self.c`
+@noinline
+fn invSubstExpr(id: Int, ctx: &HashSet<String>, defs: &HashMap<String, String>, b: &mut InvBuilder) -> Int writes(b) ~ {
+    sh = invExprShape(id, b);
+    if sh.kind = 1 {
+        key = invTextOf(sh.x, b);
+        idx = defs.lookupIndex(&key);
+        if idx >= 0 { return invVar(clone(*defs.valueRefAt(idx)), b); };
+        if HashSet::contains(ctx, &key) { return invSelfField(key, b); };
+        return id;
+    };
+    if sh.kind = 2 {
+        f = invSubstExpr(sh.x, ctx, defs, b);
+        xs = invSubstExprList(sh.y, ctx, defs, b);
+        if f = sh.x && xs = sh.y { return id; };
+        return invExpr(AstExpression::F { f: f, xs: xs }, b);
+    };
+    if sh.kind = 3 {
+        t = invSubstExpr(sh.x, ctx, defs, b);
+        if t = sh.x { return id; };
+        return invExpr(AstExpression::TupleIndex { target: t, index: sh.y }, b);
+    };
+    if sh.kind = 4 {
+        e = invSubstExpr(sh.x, ctx, defs, b);
+        if e = sh.x { return id; };
+        return invExpr(AstExpression::Ascribed { e: e, ty: sh.y }, b);
+    };
+    if sh.kind = 5 {
+        e = invSubstExpr(sh.x, ctx, defs, b);
+        if e = sh.x { return id; };
+        return invExpr(AstExpression::Rebind { e: e, ty: sh.y, slots: sh.z }, b);
+    };
+    if sh.kind = 6 {
+        t = invSubstExpr(sh.x, ctx, defs, b);
+        xs = invSubstExprList(sh.z, ctx, defs, b);
+        if t = sh.x && xs = sh.z { return id; };
+        return invExpr(AstExpression::MethodCall { target: t, method: sh.y, args: xs }, b);
+    };
+    return id;
+};
+// The invariant with its state parameter read as `stateRep` and context parameters as fields of `self`.
+// With `stateOnly`, clauses that read a non-context ghost parameter (or a define computed from one) are dropped.
+// Each define is renamed to a fresh `$localDef` name, which the clauses after it read in place of the source name,
+// so a define can neither capture nor be captured by a generated formal. The parser refuses a define that reads
+// the state parameter and an `eval` of any parameter that no define shadows.
+@noinline
+fn invInvClauses(d: &InvDecl, stateRep: Int, stateOnly: Bool, out: &mut List<Int>, b: &mut InvBuilder) -> Int writes(out, b) ~ {
+    subst = HashMap::new();
+    ctx = HashSet::new();
+    if stateRep >= 0 {
+        subst.insert(clone(d.state), stateRep);
+        for cn in &d.ctxNames { subst.insert(clone(cn), invPSelfField(clone(cn), b)); ctx.insert(clone(cn)); };
+    };
+    tainted = HashSet::new();
+    for gn in &d.ghostNames { tainted.insert(clone(gn)); };
+    let defs: HashMap<String, String> = HashMap::new();
+    for i in 0..size(&d.inv) {
+        v = get(&d.inv, i);
+        sh = invValShape(v, b);
+        if sh.kind = 1 || sh.kind = 2 {
+            if !stateOnly || !invMentionsName(sh.x, &mut tainted, b) {
+                p = invSubstProof(sh.x, &mut subst, b);
+                if sh.kind = 1 { out.push(invPAssert(p, b)); } else { out.push(invPut(AstNode::Validation { value: AstValidation::Assume { p: p } }, b)); };
+            };
+        } else if sh.kind = 3 {
+            name = invTextOf(sh.x, b);
+            if stateOnly && invExprMentions(sh.y, &tainted, b) {
+                tainted.insert(clone(name));
+                ds = subst.remove(&name);
+                dd = defs.remove(&name);
+                dc = ctx.remove(&name);
+            } else {
+                e = invSubstExpr(sh.y, &ctx, &defs, b);
+                dc = ctx.remove(&name);
+                b.tmp = b.tmp + 1;
+                fresh = catStrS("$localDef", String::fromInt(b.tmp));
+                out.push(invPut(AstNode::Validation { value: AstValidation::AssignProofVar { n: invName(clone(fresh), b), e: e } }, b));
+                dt = tainted.remove(&name);
+                subst.insert(clone(name), invAterm(clone(fresh), b));
+                defs.insert(name, fresh);
+            };
+        } else if sh.kind = 4 {
+            rs = invRuleShape(sh.x, b);
+            keep = true;
+            if stateOnly && rs.kind = 5 {
+                evalName = invTextOf(rs.x, b);
+                keep = !HashSet::contains(&tainted, &evalName);
+            } else if stateOnly {
+                proofs = invRuleProofs(&rs, b);
+                keep = !invMentionsAny(&proofs, &mut tainted, b);
+            };
+            if keep {
+                r = invSubstRule(sh.x, &mut subst, &defs, b);
+                out.push(invPut(AstNode::Validation { value: AstValidation::Rewrite { r: r } }, b));
+            };
+        };
+    };
+    return 0;
+};
+// `affirm stepX(a, c)`: the step clauses with `old` and `new` replaced, as the parser expands a pred
+@noinline
+fn invStepClauses(d: &InvDecl, a: Int, c: Int, out: &mut List<Int>, b: &mut InvBuilder) -> Int writes(out, b) ~ {
+    subst = HashMap::new();
+    subst.insert(String::fromStr("old"), a);
+    subst.insert(String::fromStr("new"), c);
+    for i in 0..size(&d.step) {
+        sh = invValShape(get(&d.step, i), b);
+        if sh.kind = 1 { out.push(invPAssert(invSubstProof(sh.x, &mut subst, b), b)); };
+    };
+    return 0;
+};
+@noinline
+fn invCtxIdentities(d: &InvDecl, lhsIndex: Int, lhsName: Str<'static>, rhsBase: Str<'static>, out: &mut List<Int>, b: &mut InvBuilder) -> Int writes(out, b) ~ {
+    for cn in &d.ctxNames {
+        lhs = if lhsName.bytes.len = 0 { invPRetField(lhsIndex, clone(cn), b) } else { invPFieldS(invAterms(lhsName, b), cn.asStr(), b) };
+        rhs = if rhsBase.bytes.len = 0 { invAterm(clone(cn), b) } else { invPFieldS(invAterms(rhsBase, b), cn.asStr(), b) };
+        out.push(invAffirmRel(AstRel::Identity, lhs, rhs, b));
+    };
+    return 0;
+};
+
+@noinline
+fn invGenericType(d: &InvDecl, base: String) -> Type ~ {
+    args = [];
+    for p in &d.tparams {
+        if isTypeParamName(p) { args.push(GenericArg::TypeArg { ty: Type::TParam { name: clone(p), kind: ParamKind::TypeParam } }); }
+        else { args.push(GenericArg::SizeArg { sz: Size::SParam { name: clone(p) } }); };
+    };
+    return Type::TNamed { defId: 0 - 1, base: base, args: args };
+};
+fn invPlainType(base: String) -> Type ~ { return Type::TNamed { defId: 0 - 1, base: base, args: [] }; };
+fn invInstName(d: &InvDecl, base: String) -> String ~ {
+    if size(&d.tparams) = 0 { return base; };
+    out = base;
+    dl = out.pushByte(toByte(60));
+    i = 0;
+    for p in &d.tparams {
+        if i > 0 { ds = out.pushStrView(", "); };
+        if isTypeParamName(p) { dq = out.pushByte(toByte(39)); };
+        dp = out.pushStr(p);
+        i = i + 1;
+    };
+    dr = out.pushByte(toByte(62));
+    return out;
+};
+fn invTypeAt(ts: &List<Type>, i: Int) -> Type ~ {
+    if i >= 0 && i < size(ts) { return clone(get(ts, i)); };
+    return Type::TInt;
+};
+fn invRefType(t: Type) -> Type ~ { return Type::TRef { inner: Box::new(t), lt: Lifetime::LScoped }; };
+fn invAddrInt() -> Type ~ { return Type::TAddr { inner: Box::new(Type::TInt) }; };
+fn invBlockInt() -> Type ~ { return Type::TBlock { inner: Box::new(Type::TInt), region: Region::RSystem }; };
+fn invStateName(d: &InvDecl) -> String ~ { return catSStr(clone(d.name), "State"); };
+fn invCtxName(d: &InvDecl) -> String ~ { return catSStr(clone(d.name), "Ctx"); };
+fn invStateType(d: &InvDecl) -> Type ~ { return invGenericType(d, invStateName(d)); };
+fn invSelfType(d: &InvDecl) -> Type ~ { return invGenericType(d, clone(d.name)); };
+fn invMethodName<'a>(d: &InvDecl, m: Str<'a>) -> String ~ { return catStrings(catSStr(catStrS("<", clone(d.name)), ">::"), m.toString()); };
+
+@noinline
+fn invFieldNode(name: String, t: Type, isPub: Bool, b: &mut InvBuilder) -> Int writes(b) ~ {
+    n = invName(name, b);
+    tn = invTyNode(t, b);
+    return invPut(AstNode::Field { value: AstField { n: n, ty: tn, isPub: isPub } }, b);
+};
+@noinline
+fn invStructDef(name: String, tparams: &List<String>, fields: List<Int>, inv: List<Int>, b: &mut InvBuilder) -> Int writes(b) ~ {
+    n = invName(name, b);
+    ps = invNameList(tparams, b);
+    fs = invListOf(4, fields, b);
+    vs = invListOf(2, inv, b);
+    return invStmt(AstStatement::StructDef { n: n, ps: ps, fs: fs, vs: vs }, b);
+};
+@noinline
+fn invWithAttr<'a>(attr: Str<'a>, arg: AstAttrArg, s: Int, b: &mut InvBuilder) -> Int writes(b) ~ {
+    an = invNameS(attr, b);
+    a = invPut(AstNode::Attr { value: AstAttr { n: an, arg: arg } }, b);
+    attrs = invListOf(7, [a], b);
+    return invStmt(AstStatement::AttrDef { attrs: attrs, s: s }, b);
+};
+@noinline
+fn invWithTwoAttrs<'a, 'b>(attr1: Str<'a>, attr2: Str<'b>, s: Int, b: &mut InvBuilder) -> Int writes(b) ~ {
+    an1 = invNameS(attr1, b);
+    a1 = invPut(AstNode::Attr { value: AstAttr { n: an1, arg: AstAttrArg::NoArg } }, b);
+    an2 = invNameS(attr2, b);
+    a2 = invPut(AstNode::Attr { value: AstAttr { n: an2, arg: AstAttrArg::NoArg } }, b);
+    attrs = invListOf(7, [a1, a2], b);
+    return invStmt(AstStatement::AttrDef { attrs: attrs, s: s }, b);
+};
+@noinline
+fn invGenAttr<'a>(role: Str<'a>, s: Int, b: &mut InvBuilder) -> Int writes(b) ~ {
+    r = invNameS(role, b);
+    return invWithAttr("$localInvariantGen", AstAttrArg::IdentArg { n: r }, s, b);
+};
+@noinline
+fn invFnDef(name: String, params: List<String>, ptys: List<Type>, retTy: Type, tparams: &List<String>, ins: List<Int>, outs: List<Int>, body: List<Int>, b: &mut InvBuilder) -> Int writes(b) ~ {
+    sizes = [];
+    types = [];
+    for p in tparams { if isTypeParamName(p) { types.push(clone(p)); } else { sizes.push(clone(p)); }; };
+    allParams = params;
+    allTys = ptys;
+    for sz in &sizes { allParams.push(clone(sz)); allTys.push(Type::TInt); };
+    tyIds = [];
+    for t in &allTys { tyIds.push(invTyNode(clone(t), b)); };
+    ts = invListOf(5, tyIds, b);
+    rt = invTyNode(retTy, b);
+    let none: List<String> = [];
+    ss = invNameList(&sizes, b);
+    ps = invNameList(&types, b);
+    ws = invNameList(&none, b);
+    fs = invNameList(&none, b);
+    sig = invPut(AstNode::Signature { value: AstSignature { ts: ts, ret: rt, ss: ss, ps: ps, ws: ws, fs: fs } }, b);
+    term = invPut(AstNode::OptTermination { value: AstOptTermination::NoTermination }, b);
+    stmts = invListOf(0, body, b);
+    nf = invPut(AstNode::Body { value: AstBody::NativeFunct { sig: sig, term: term, stmts: stmts } }, b);
+    pn = invNameList(&allParams, b);
+    iv = invListOf(2, ins, b);
+    ov = invListOf(2, outs, b);
+    ex = invListOf(3, [], b);
+    fv = invPut(AstNode::Value { value: AstValue::VFunct { ps: pn, ins: iv, outs: ov, body: nf, exports: ex } }, b);
+    return invAssign(name, invExpr(AstExpression::Val { v: fv }, b), b);
+};
+@noinline
+fn invImplDef(traitName: Str<'static>, selfName: String, selfTy: Type, items: List<Int>, b: &mut InvBuilder) -> Int writes(b) ~ {
+    tn = if traitName.bytes.len = 0 { invPut(AstNode::OptName { value: AstOptName::NoName }, b) } else { invPut(AstNode::OptName { value: AstOptName::SomeName { n: invNameS(traitName, b) } }, b) };
+    args = invListOf(6, [], b);
+    n = invName(selfName, b);
+    ty = invTyNode(selfTy, b);
+    bs = invPut(AstNode::Bounds { value: AstBounds::End }, b);
+    xs = invListOf(0, items, b);
+    return invStmt(AstStatement::ImplDef { traitName: tn, args: args, n: n, ty: ty, bs: bs, xs: xs }, b);
+};
+fn invCtxValues(d: &InvDecl, fromSelf: Bool, b: &mut InvBuilder) -> List<Int> writes(b) ~ {
+    out = [];
+    for cn in &d.ctxNames {
+        if fromSelf { out.push(invSelfField(clone(cn), b)); } else { out.push(invVar(clone(cn), b)); };
+    };
+    return out;
+};
+@noinline
+fn invStateCtor(d: &InvDecl, stateVal: Int, fromSelf: Bool, b: &mut InvBuilder) -> Int writes(b) ~ {
+    fields = [clone(d.state)];
+    vals = [stateVal];
+    for cn in &d.ctxNames { fields.push(clone(cn)); };
+    for v in invCtxValues(d, fromSelf, b) { vals.push(v); };
+    return invECtor(invInstName(d, invStateName(d)), &d.tparams, fields, vals, b);
+};
+@noinline
+fn invCtxCtor(d: &InvDecl, fromSelf: Bool, b: &mut InvBuilder) -> Int writes(b) ~ {
+    fields = [String::fromStr("dummy")];
+    vals = [invEInt(0, b)];
+    for cn in &d.ctxNames { fields.push(clone(cn)); };
+    for v in invCtxValues(d, fromSelf, b) { vals.push(v); };
+    return invECtor(invInstName(d, invCtxName(d)), &d.tparams, fields, vals, b);
+};
+@noinline
+fn invSelfCtor(d: &InvDecl, lead: List<String>, leadVals: List<Int>, fromSelf: Bool, b: &mut InvBuilder) -> Int writes(b) ~ {
+    fields = lead;
+    vals = leadVals;
+    for cn in &d.ctxNames { fields.push(clone(cn)); };
+    for v in invCtxValues(d, fromSelf, b) { vals.push(v); };
+    let none: List<String> = [];
+    return invECtor(invInstName(d, clone(d.name)), &none, fields, vals, b);
+};
+@noinline
+fn invDeposit(name: Str<'static>, e: Int, b: &mut InvBuilder) -> Int writes(b) ~ { return invAssignS(name, invEPrim(AstPrim::AtomicGhostDeposit, [e], b), b); };
+@noinline
+fn invStateFields(d: &InvDecl, b: &mut InvBuilder) -> List<Int> writes(b) ~ {
+    out = [invFieldNode(clone(d.state), Type::TInt, true, b)];
+    i = 0;
+    for cn in &d.ctxNames { out.push(invFieldNode(clone(cn), invTypeAt(&d.ctxTypes, i), true, b)); i = i + 1; };
+    i = 0;
+    for gn in &d.ghostNames { out.push(invFieldNode(clone(gn), invTypeAt(&d.ghostTypes, i), true, b)); i = i + 1; };
+    return out;
+};
+@noinline
+fn invCtxFields(d: &InvDecl, b: &mut InvBuilder) -> List<Int> writes(b) ~ {
+    out = [];
+    i = 0;
+    for cn in &d.ctxNames { out.push(invFieldNode(clone(cn), invTypeAt(&d.ctxTypes, i), true, b)); i = i + 1; };
+    return out;
+};
+
+@noinline
+fn invCommonDecls(d: &InvDecl, out: &mut List<Int>, b: &mut InvBuilder) -> Int writes(out, b) ~ {
+    let noParams: List<String> = [];
+    stepName = catStrS("step", clone(d.name));
+    if d.hasStep {
+        pn = invName(clone(stepName), b);
+        oldNew = [String::fromStr("old"), String::fromStr("new")];
+        pps = invNameList(&oldNew, b);
+        vs = invListOf(2, clone(d.step), b);
+        out.push(invStmt(AstStatement::PredDef { n: pn, ps: pps, vs: vs }, b));
+    };
+    let stateInv: List<Int> = [];
+    dsi = invInvClauses(d, 0 - 1, false, &mut stateInv, b);
+    out.push(invStructDef(invStateName(d), &d.tparams, invStateFields(d, b), stateInv, b));
+    out.push(invNameStmt(1, invStateName(d), b));
+    out.push(invNameStmt(0, invStateName(d), b));
+    cf = [invFieldNode(String::fromStr("dummy"), Type::TInt, true, b)];
+    for f in invCtxFields(d, b) { cf.push(f); };
+    out.push(invStructDef(invCtxName(d), &d.tparams, cf, [], b));
+    out.push(invNameStmt(0, invCtxName(d), b));
+    if d.monotonic && d.hasStep {
+        monoName = catStrS("mono", clone(d.name));
+        ins = [];
+        dm = invStepClauses(d, invAterms("old", b), invAterms("new", b), &mut ins, b);
+        outs = [invAffirmRel(AstRel::LtEq, invAterms("old", b), invAterms("new", b), b)];
+        body = [invRet(invEInt(0, b), b)];
+        out.push(invFnDef(clone(monoName), [String::fromStr("old"), String::fromStr("new")], [Type::TInt, Type::TInt], Type::TInt, &noParams, ins, outs, body, b));
+        out.push(invNameStmt(2, monoName, b));
+    };
+    return 0;
+};
+
+@noinline
+fn invLocalPeekCall(minState: Int, b: &mut InvBuilder) -> Int writes(b) ~ {
+    s = invVars("self", b);
+    return invEMethod(s, String::fromStr("$localPeek"), [invVars("cur", b), minState], b);
+};
+@noinline
+fn invLocalDecls(d: &InvDecl, out: &mut List<Int>, b: &mut InvBuilder) -> Int writes(out, b) ~ {
+    let noParams: List<String> = [];
+    dc = invCommonDecls(d, out, b);
+    mono = d.monotonic && d.hasStep;
+    ghostCount = size(&d.ghostNames);
+    obsName = catSStr(clone(d.name), "Obs");
+    obsIdName = catSStr(clone(d.name), "ObsId");
+    if mono {
+        out.push(invStructDef(clone(obsIdName), &noParams, [invFieldNode(String::fromStr("id"), Type::TInt, true, b)], [], b));
+        out.push(invNameStmt(0, clone(obsIdName), b));
+        out.push(invImplDef("Clone", clone(obsIdName), invPlainType(clone(obsIdName)), [], b));
+        out.push(invImplDef("Copy", clone(obsIdName), invPlainType(clone(obsIdName)), [], b));
+        obsStruct = invStructDef(clone(obsName), &noParams, [invFieldNode(String::fromStr("id"), Type::TInt, true, b), invFieldNode(String::fromStr("minState"), Type::TInt, true, b)], [], b);
+        out.push(invWithAttr("$localInvariantObs", AstAttrArg::StrArg { v: invName(clone(d.name), b) }, obsStruct, b));
+        out.push(invNameStmt(0, clone(obsName), b));
+    };
+    invFields = [invFieldNode(String::fromStr("stateWord"), Type::TInt, false, b)];
+    if mono { invFields.push(invFieldNode(String::fromStr("obsId"), invPlainType(clone(obsIdName)), false, b)); };
+    for f in invCtxFields(d, b) { invFields.push(f); };
+    out.push(invWithAttr("$localInvariant", AstAttrArg::NoArg, invStructDef(clone(d.name), &d.tparams, invFields, [], b), b));
+
+    selfRef = invRefType(invSelfType(d));
+    items = [];
+    peekOuts = [
+        invAffirmRel(AstRel::Eq, invPRetField(0 - 1, clone(d.state), b), invAterms("cur", b), b),
+        invAffirmRel(AstRel::GtEq, invPRetField(0 - 1, clone(d.state), b), invAterms("minState", b), b)
+    ];
+    dpo = invCtxIdentities(d, 0 - 1, "", "self", &mut peekOuts, b);
+    peekBody = [
+        invAssignS("c", invCtxCtor(d, true, b), b),
+        invRet(invEPrim(AstPrim::AtomicGhostRead, [invVars("c", b), invVars("cur", b), invVars("minState", b), invEInt(size(&d.ctxNames), b)], b), b)
+    ];
+    items.push(invGenAttr("peek", invFnDef(invMethodName(d, "$localPeek"), invStrs(["self", "cur", "minState"]), [clone(selfRef), Type::TInt, Type::TInt], invStateType(d), &d.tparams, [], peekOuts, peekBody, b), b));
+    items.push(invNameStmt(2, invMethodName(d, "$localPeek"), b));
+    newParams = [clone(d.state)];
+    newTys = [Type::TInt];
+    for cn in &d.ctxNames { newParams.push(clone(cn)); };
+    for ct in &d.ctxTypes { newTys.push(clone(ct)); };
+    newIns = [];
+    newBody = [];
+    if ghostCount > 0 {
+        newParams.push(String::fromStr("initSt"));
+        newTys.push(invStateType(d));
+        newIns.push(invAffirmRel(AstRel::Eq, invPFieldS(invAterms("initSt", b), d.state.asStr(), b), invAterm(clone(d.state), b), b));
+        dni = invCtxIdentities(d, 0 - 1, "initSt", "", &mut newIns, b);
+    } else {
+        dni0 = invInvClauses(d, 0 - 1, false, &mut newIns, b);
+        newBody.push(invAssignS("initSt", invStateCtor(d, invVar(clone(d.state), b), false, b), b));
+    };
+    newOuts = [];
+    dno = invCtxIdentities(d, 0 - 1, "", "", &mut newOuts, b);
+    newBody.push(invDeposit("d0", invVars("initSt", b), b));
+    if mono {
+        newBody.push(invAssignS("obsIdVal", invECtor(clone(obsIdName), &noParams, [String::fromStr("id")], [invEInt(0, b)], b), b));
+        newBody.push(invRet(invSelfCtor(d, invStrs(["stateWord", "obsId"]), [invVar(clone(d.state), b), invVars("obsIdVal", b)], false, b), b));
+    } else {
+        newBody.push(invRet(invSelfCtor(d, invStrs(["stateWord"]), [invVar(clone(d.state), b)], false, b), b));
+    };
+    items.push(invGenAttr("new", invFnDef(invMethodName(d, "new"), newParams, newTys, invSelfType(d), &d.tparams, newIns, newOuts, newBody, b), b));
+    loadOuts = [];
+    dl = invInvClauses(d, invAterms("return", b), true, &mut loadOuts, b);
+    loadBody = [
+        invAssignS("cur", invCallS("intrinsic::rawLoadInt", [invRawStateWord(b)], b), b),
+        invAssignS("st", invLocalPeekCall(invVars("cur", b), b), b),
+        invDeposit("d0", invVars("st", b), b),
+        invRet(invVars("cur", b), b)
+    ];
+    items.push(invGenAttr("load", invFnDef(invMethodName(d, "load"), invStrs(["self"]), [clone(selfRef)], Type::TInt, &d.tparams, [], loadOuts, loadBody, b), b));
+    openOuts = [invAffirmRel(AstRel::Eq, invPRetField(1, clone(d.state), b), invPRetIndex(0, b), b)];
+    doo = invCtxIdentities(d, 1, "", "self", &mut openOuts, b);
+    openBody = [
+        invAssignS("cur", invCallS("intrinsic::rawLoadInt", [invRawStateWord(b)], b), b),
+        invAssignS("st", invLocalPeekCall(invVars("cur", b), b), b),
+        invRet(invETuple([invVars("cur", b), invVars("st", b)], b), b)
+    ];
+    items.push(invGenAttr("open", invFnDef(invMethodName(d, "$localOpen"), invStrs(["self"]), [clone(selfRef)], Type::TTuple { elems: [Type::TInt, invStateType(d)] }, &d.tparams, [], openOuts, openBody, b), b));
+    closeIns = [];
+    if d.hasStep { dcs = invStepClauses(d, invAterms("expectedCur", b), invAterms("nextState", b), &mut closeIns, b); };
+    closeIns.push(invAffirmRel(AstRel::Eq, invPFieldS(invAterms("newSt", b), d.state.asStr(), b), invAterms("nextState", b), b));
+    dci = invCtxIdentities(d, 0 - 1, "newSt", "self", &mut closeIns, b);
+    closeBody = [
+        invAssignS("d0", invCallS("intrinsic::rawStoreInt", [invRawStateWord(b), invVars("nextState", b)], b), b),
+        invDeposit("d1", invVars("newSt", b), b),
+        invRet(invEInt(0, b), b)
+    ];
+    items.push(invGenAttr("close", invFnDef(invMethodName(d, "$localClose"), invStrs(["self", "expectedCur", "nextState", "newSt"]), [clone(selfRef), Type::TInt, Type::TInt, invStateType(d)], Type::TInt, &d.tparams, closeIns, [], closeBody, b), b));
+    if ghostCount = 0 && !d.hasStep {
+        setIns = [];
+        ds = invInvClauses(d, invAterms("desired", b), false, &mut setIns, b);
+        setBody = [
+            invAssignS("cur", invCallS("intrinsic::rawLoadInt", [invRawStateWord(b)], b), b),
+            invAssignS("d0", invCallS("intrinsic::rawStoreInt", [invRawStateWord(b), invVars("desired", b)], b), b),
+            invAssignS("newSt", invStateCtor(d, invVars("desired", b), true, b), b),
+            invDeposit("d1", invVars("newSt", b), b),
+            invRet(invVars("cur", b), b)
+        ];
+        items.push(invGenAttr("set", invFnDef(invMethodName(d, "set"), invStrs(["self", "desired"]), [clone(selfRef), Type::TInt], Type::TInt, &d.tparams, setIns, [], setBody, b), b));
+    };
+    if mono {
+        obsOuts = [];
+        dob = invInvClauses(d, invPRetIndex(0, b), true, &mut obsOuts, b);
+        obsOuts.push(invAffirmRel(AstRel::Eq, invPRetField(1, String::fromStr("minState"), b), invPRetIndex(0, b), b));
+        obsOuts.push(invAffirmRel(AstRel::Eq, invPRetField(1, String::fromStr("id"), b), invPFieldS(invPSelfField(String::fromStr("obsId"), b), "id", b), b));
+        obsVal = invECtor(clone(obsName), &noParams, invStrs(["id", "minState"]), [invEFieldS(invSelfField(String::fromStr("obsId"), b), "id", b), invVars("cur", b)], b);
+        obsBody = [
+            invAssignS("cur", invCallS("intrinsic::rawLoadInt", [invRawStateWord(b)], b), b),
+            invAssignS("st", invLocalPeekCall(invVars("cur", b), b), b),
+            invDeposit("d0", invVars("st", b), b),
+            invAssignS("o", obsVal, b),
+            invRet(invETuple([invVars("cur", b), invVars("o", b)], b), b)
+        ];
+        items.push(invGenAttr("observe", invFnDef(invMethodName(d, "observe"), invStrs(["self"]), [clone(selfRef)], Type::TTuple { elems: [Type::TInt, invPlainType(clone(obsName))] }, &d.tparams, [], obsOuts, obsBody, b), b));
+        laIns = [invAffirmRel(AstRel::Eq, invPFieldS(invAterms("obs", b), "id", b), invPFieldS(invPSelfField(String::fromStr("obsId"), b), "id", b), b)];
+        laOuts = [];
+        dla = invInvClauses(d, invAterms("return", b), true, &mut laOuts, b);
+        laOuts.push(invAffirmRel(AstRel::GtEq, invAterms("return", b), invPFieldS(invAterms("obs", b), "minState", b), b));
+        laBody = [
+            invAssignS("cur", invCallS("intrinsic::rawLoadInt", [invRawStateWord(b)], b), b),
+            invAssignS("st", invLocalPeekCall(invEFieldS(invVars("obs", b), "minState", b), b), b),
+            invDeposit("d0", invVars("st", b), b),
+            invRet(invVars("cur", b), b)
+        ];
+        items.push(invGenAttr("loadAfter", invFnDef(invMethodName(d, "loadAfter"), invStrs(["self", "obs"]), [clone(selfRef), invRefType(invPlainType(clone(obsName)))], Type::TInt, &d.tparams, laIns, laOuts, laBody, b), b));
+    };
+    if ghostCount > 0 {
+        iiOuts = [invAffirmRel(AstRel::Eq, invPRetField(1, clone(d.state), b), invPRetIndex(0, b), b)];
+        dii = invCtxIdentities(d, 1, "", "self", &mut iiOuts, b);
+        iiBody = [
+            invAssignS("cur", invCallS("intrinsic::rawLoadInt", [invRawStateWord(b)], b), b),
+            invAssignS("st", invLocalPeekCall(invVars("cur", b), b), b),
+            invRet(invETuple([invVars("cur", b), invVars("st", b)], b), b)
+        ];
+        items.push(invGenAttr("intoInner", invFnDef(invMethodName(d, "intoInner"), invStrs(["self"]), [invSelfType(d)], Type::TTuple { elems: [Type::TInt, invStateType(d)] }, &d.tparams, [], iiOuts, iiBody, b), b));
+    };
+    out.push(invImplDef("", clone(d.name), invSelfType(d), items, b));
+    return 0;
+};
+
+@noinline
+fn invWordClauses(words: Int, out: &mut List<Int>, b: &mut InvBuilder) -> Int writes(out, b) ~ {
+    out.push(invAffirmRel(AstRel::Eq, invPCall("base", [invAterms("wordBlk", b)], b), invAterms("wordAddr", b), b));
+    out.push(invAffirmRel(AstRel::Eq, invPCall("start", [invAterms("wordBlk", b)], b), invPInt(0, b), b));
+    out.push(invAffirmRel(AstRel::Eq, invPCall("cap", [invAterms("wordBlk", b)], b), invPCall("extent", [invPCall("origin", [invAterms("wordBlk", b)], b)], b), b));
+    out.push(invAffirmRel(AstRel::Eq, invPCall("frac", [invAterms("wordBlk", b)], b), invPCall("full", [invAterms("wordBlk", b)], b), b));
+    out.push(invAffirmRel(AstRel::Eq, invPCall("cap", [invAterms("wordBlk", b)], b), invPInt(words, b), b));
+    out.push(invAffirmRel(AstRel::Eq, invPCall("count", [invAterms("wordBlk", b)], b), invPInt(words, b), b));
+    out.push(invAffirmRel(AstRel::Eq, invPCall("filled", [invAterms("wordBlk", b), invPInt(0, b)], b), invPBoolLit(true, b), b));
+    if words = 2 { out.push(invAffirmRel(AstRel::Eq, invPCall("filled", [invAterms("wordBlk", b), invPInt(1, b)], b), invPBoolLit(true, b), b)); };
+    return 0;
+};
+@noinline
+fn invAtomicLoad(b: &mut InvBuilder) -> Int writes(b) ~ {
+    return invCallS("intrinsic::atomicLoad64", [invAtomicWordInt(invSelfField(String::fromStr("wordAddr"), b), 0, b), invEInt(4, b)], b);
+};
+fn invAtomicPeek(d: &InvDecl, minState: Int, b: &mut InvBuilder) -> Int writes(b) ~ {
+    return invCallS(catStrS("peek", clone(d.name)).asStr(), [invVars("c", b), invVars("cur", b), minState], b);
+};
+@noinline
+fn invAtomicDecls(d: &InvDecl, out: &mut List<Int>, b: &mut InvBuilder) -> Int writes(out, b) ~ {
+    let noParams: List<String> = [];
+    dc = invCommonDecls(d, out, b);
+    shared = d.shared;
+    ghostCount = size(&d.ghostNames);
+    ctxCount = size(&d.ctxNames);
+    obsName = catSStr(clone(d.name), "Obs");
+    wordName = catSStr(clone(d.name), "Word");
+    wordCtxName = catSStr(clone(d.name), "WordCtx");
+    peekWordName = catStrS("peek", clone(wordName));
+    peekName = catStrS("peek", clone(d.name));
+    if d.monotonic {
+        out.push(invStructDef(clone(obsName), &noParams, [invFieldNode(String::fromStr("minState"), Type::TInt, true, b)], [], b));
+        out.push(invNameStmt(0, clone(obsName), b));
+    };
+    dropBody = [];
+    invFields = [invFieldNode(String::fromStr("wordAddr"), invAddrInt(), false, b)];
+    invInv = [];
+    if shared {
+        wc = [];
+        dw = invWordClauses(2, &mut wc, b);
+        out.push(invStructDef(clone(wordName), &noParams, [invFieldNode(String::fromStr("dummy"), Type::TInt, true, b), invFieldNode(String::fromStr("wordAddr"), invAddrInt(), true, b), invFieldNode(String::fromStr("wordBlk"), invBlockInt(), true, b)], wc, b));
+        out.push(invNameStmt(1, clone(wordName), b));
+        out.push(invNameStmt(0, clone(wordName), b));
+        out.push(invStructDef(clone(wordCtxName), &noParams, [invFieldNode(String::fromStr("dummy"), Type::TInt, true, b), invFieldNode(String::fromStr("wordAddr"), invAddrInt(), true, b)], [], b));
+        out.push(invNameStmt(0, clone(wordCtxName), b));
+        pwOuts = [
+            invAffirmRel(AstRel::Eq, invPRetField(0 - 1, String::fromStr("dummy"), b), invAterms("cur", b), b),
+            invAffirmRel(AstRel::Eq, invPRetField(0 - 1, String::fromStr("wordAddr"), b), invPFieldS(invAterms("c", b), "wordAddr", b), b)
+        ];
+        pwBody = [invRet(invEPrim(AstPrim::AtomicGhostRead, [invVars("c", b), invVars("cur", b), invVars("minState", b), invEInt(1, b)], b), b)];
+        out.push(invFnDef(clone(peekWordName), invStrs(["c", "cur", "minState"]), [invPlainType(clone(wordCtxName)), Type::TInt, Type::TInt], invPlainType(clone(wordName)), &noParams, [], pwOuts, pwBody, b));
+        out.push(invNameStmt(2, clone(peekWordName), b));
+        lastRef = [];
+        lastRef.push(invAssignS("wc", invECtor(clone(wordCtxName), &noParams, invStrs(["dummy", "wordAddr"]), [invEInt(0, b), invSelfField(String::fromStr("wordAddr"), b)], b), b));
+        lastRef.push(invAssignS("w", invCallS(peekWordName.asStr(), [invVars("wc", b), invEInt(0, b), invEInt(0, b)], b), b));
+        tmp = catStrS("$struct ", invFreshTag(b));
+        lastRef.push(invAssign(clone(tmp), invVars("w", b), b));
+        lastRef.push(invAssignS("wd", invEFieldS(invVar(clone(tmp), b), "dummy", b), b));
+        lastRef.push(invAssignS("wa", invEFieldS(invVar(clone(tmp), b), "wordAddr", b), b));
+        lastRef.push(invAssignS("wb", invEFieldS(invVar(clone(tmp), b), "wordBlk", b), b));
+        lastRef.push(invNameStmt(3, tmp, b));
+        lastRef.push(invAssignS("wb", invCallS("Addr::dropValue", [invSelfField(String::fromStr("wordAddr"), b), invEInt(1, b), invVars("wb", b)], b), b));
+        lastRef.push(invAssignS("wb", invCallS("Addr::dropValue", [invSelfField(String::fromStr("wordAddr"), b), invEInt(0, b), invVars("wb", b)], b), b));
+        lastRef.push(invRet(invCallS("Addr::free", [invSelfField(String::fromStr("wordAddr"), b), invVars("wb", b)], b), b));
+        dropBody.push(invAssignS("prev", invCallS("intrinsic::atomicRmw64", [invAtomicWordInt(invSelfField(String::fromStr("wordAddr"), b), 1, b), invEInt(2, b), invEInt(1, b), invEInt(3, b)], b), b));
+        dropBody.push(invIfStmt(invERel(AstRel::Eq, invVars("prev", b), invEInt(1, b), b), lastRef, [], b));
+        dropBody.push(invRet(invEInt(0, b), b));
+    } else {
+        invFields.push(invFieldNode(String::fromStr("wordBlk"), invBlockInt(), false, b));
+        dw = invWordClauses(1, &mut invInv, b);
+        freed = invCallS("Addr::dropValue", [invSelfField(String::fromStr("wordAddr"), b), invEInt(0, b), invSelfField(String::fromStr("wordBlk"), b)], b);
+        dropBody.push(invRet(invCallS("Addr::free", [invSelfField(String::fromStr("wordAddr"), b), freed], b), b));
+    };
+    for f in invCtxFields(d, b) { invFields.push(f); };
+    invStruct = invWithTwoAttrs("$atomicInvariant", "sharedMutable", invStructDef(clone(d.name), &d.tparams, invFields, invInv, b), b);
+    out.push(invStruct);
+    dropFn = invFnDef(catSStr(catStrS("<", clone(d.name)), " as Drop>::drop"), invStrs(["self"]), [invSelfType(d)], Type::TInt, &d.tparams, [], [], dropBody, b);
+    out.push(invImplDef("Drop", clone(d.name), invSelfType(d), [dropFn], b));
+    peekOuts = [
+        invAffirmRel(AstRel::Eq, invPRetField(0 - 1, clone(d.state), b), invAterms("cur", b), b),
+        invAffirmRel(AstRel::GtEq, invPRetField(0 - 1, clone(d.state), b), invAterms("minState", b), b)
+    ];
+    dpo = invCtxIdentities(d, 0 - 1, "", "c", &mut peekOuts, b);
+    peekBody = [invRet(invEPrim(AstPrim::AtomicGhostRead, [invVars("c", b), invVars("cur", b), invVars("minState", b), invEInt(ctxCount, b)], b), b)];
+    out.push(invFnDef(clone(peekName), invStrs(["c", "cur", "minState"]), [invGenericType(d, invCtxName(d)), Type::TInt, Type::TInt], invStateType(d), &d.tparams, [], peekOuts, peekBody, b));
+    out.push(invNameStmt(2, clone(peekName), b));
+
+    selfRef = invRefType(invSelfType(d));
+    items = [];
+    newParams = [clone(d.state)];
+    newTys = [Type::TInt];
+    for cn in &d.ctxNames { newParams.push(clone(cn)); };
+    for ct in &d.ctxTypes { newTys.push(clone(ct)); };
+    newIns = [];
+    newBody = [];
+    if ghostCount > 0 {
+        newParams.push(String::fromStr("initSt"));
+        newTys.push(invStateType(d));
+        newIns.push(invAffirmRel(AstRel::Eq, invPFieldS(invAterms("initSt", b), d.state.asStr(), b), invAterm(clone(d.state), b), b));
+        dni = invCtxIdentities(d, 0 - 1, "initSt", "", &mut newIns, b);
+    } else {
+        dni0 = invInvClauses(d, 0 - 1, false, &mut newIns, b);
+        newBody.push(invAssignS("initSt", invStateCtor(d, invVar(clone(d.state), b), false, b), b));
+    };
+    newOuts = [];
+    dno = invCtxIdentities(d, 0 - 1, "", "", &mut newOuts, b);
+    newBody.push(invDeposit("d0", invVars("initSt", b), b));
+    dt = invDestructureTuple(&mut newBody, invStrs(["a", "b"]), invCallS("Addr::alloc", [invEInt(if shared { 2 } else { 1 }, b)], b), b);
+    newBody.push(invAssignS("b", invCallS("Addr::write", [invVars("a", b), invEInt(0, b), invVar(clone(d.state), b), invVars("b", b)], b), b));
+    if shared {
+        newBody.push(invAssignS("b", invCallS("Addr::write", [invVars("a", b), invEInt(1, b), invEInt(1, b), invVars("b", b)], b), b));
+        newBody.push(invDeposit("dw", invECtor(clone(wordName), &noParams, invStrs(["dummy", "wordAddr", "wordBlk"]), [invEInt(0, b), invVars("a", b), invVars("b", b)], b), b));
+        newBody.push(invRet(invSelfCtor(d, invStrs(["wordAddr"]), [invVars("a", b)], false, b), b));
+    } else {
+        newBody.push(invRet(invSelfCtor(d, invStrs(["wordAddr", "wordBlk"]), [invVars("a", b), invVars("b", b)], false, b), b));
+    };
+    items.push(invFnDef(invMethodName(d, "new"), newParams, newTys, invSelfType(d), &d.tparams, newIns, newOuts, newBody, b));
+    if shared {
+        shareOuts = [];
+        dso = invCtxIdentities(d, 0 - 1, "", "self", &mut shareOuts, b);
+        shareBody = [
+            invAssignS("drc", invCallS("intrinsic::atomicRmw64", [invAtomicWordInt(invSelfField(String::fromStr("wordAddr"), b), 1, b), invEInt(1, b), invEInt(1, b), invEInt(0, b)], b), b),
+            invRet(invSelfCtor(d, invStrs(["wordAddr"]), [invSelfField(String::fromStr("wordAddr"), b)], true, b), b)
+        ];
+        items.push(invFnDef(invMethodName(d, "share"), invStrs(["self"]), [clone(selfRef)], invSelfType(d), &d.tparams, [], shareOuts, shareBody, b));
+        items.push(invFnDef(invMethodName(d, "rawWordAddr"), invStrs(["self"]), [clone(selfRef)], invAddrInt(), &d.tparams, [], [], [invRet(invSelfField(String::fromStr("wordAddr"), b), b)], b));
+        attParams = [String::fromStr("wordAddr")];
+        attTys = [invAddrInt()];
+        for cn in &d.ctxNames { attParams.push(clone(cn)); };
+        for ct in &d.ctxTypes { attTys.push(clone(ct)); };
+        attOuts = [];
+        dao = invCtxIdentities(d, 0 - 1, "", "", &mut attOuts, b);
+        attBody = [
+            invAssignS("drc", invCallS("intrinsic::atomicRmw64", [invAtomicWordInt(invVars("wordAddr", b), 1, b), invEInt(1, b), invEInt(1, b), invEInt(0, b)], b), b),
+            invRet(invSelfCtor(d, invStrs(["wordAddr"]), [invVars("wordAddr", b)], false, b), b)
+        ];
+        items.push(invFnDef(invMethodName(d, "attachShared"), attParams, attTys, invSelfType(d), &d.tparams, [], attOuts, attBody, b));
+    };
+    loadOuts = [];
+    dl = invInvClauses(d, invAterms("return", b), true, &mut loadOuts, b);
+    loadBody = [
+        invAssignS("cur", invAtomicLoad(b), b),
+        invAssignS("c", invCtxCtor(d, true, b), b),
+        invAssignS("st", invAtomicPeek(d, invVars("cur", b), b), b),
+        invDeposit("d0", invVars("st", b), b),
+        invRet(invVars("cur", b), b)
+    ];
+    items.push(invFnDef(invMethodName(d, "load"), invStrs(["self"]), [clone(selfRef)], Type::TInt, &d.tparams, [], loadOuts, loadBody, b));
+    casParams = invStrs(["self", "expected", "desired"]);
+    casTys = [clone(selfRef), Type::TInt, Type::TInt];
+    casIns = [];
+    dcs = invStepClauses(d, invAterms("expected", b), invAterms("desired", b), &mut casIns, b);
+    casOuts = [invPAssert(invPNode(AstProof::Implies { lhs: invPRelation(AstRel::Eq, invPRetIndex(0, b), invPBoolLit(true, b), b), rhs: invPRelation(AstRel::Eq, invPRetIndex(1, b), invAterms("expected", b), b) }, b), b)];
+    casBody = [];
+    cmpxchg = invCallS("intrinsic::atomicCmpXchg64", [invAtomicWordInt(invSelfField(String::fromStr("wordAddr"), b), 0, b), invVars("expected", b), invVars("desired", b), invEInt(4, b), invEInt(1, b)], b);
+    swapped = invEPrim(AstPrim::AtomicGhostSwap, [invVars("newSt", b), invVars("expected", b), invEInt(ctxCount, b)], b);
+    casRet = Type::TTuple { elems: [Type::TBool, Type::TInt] };
+    if ghostCount > 0 {
+        casParams.push(String::fromStr("newSt"));
+        casTys.push(invStateType(d));
+        casRet = Type::TTuple { elems: [Type::TBool, Type::TInt, invStateType(d)] };
+        casIns.push(invAffirmRel(AstRel::Eq, invPFieldS(invAterms("newSt", b), d.state.asStr(), b), invAterms("desired", b), b));
+        dci = invCtxIdentities(d, 0 - 1, "newSt", "self", &mut casIns, b);
+        casOuts.push(invPAssert(invPNode(AstProof::Implies { lhs: invPRelation(AstRel::Eq, invPRetIndex(0, b), invPBoolLit(true, b), b), rhs: invPRelation(AstRel::Eq, invPRetField(2, clone(d.state), b), invAterms("expected", b), b) }, b), b));
+        casOuts.push(invPAssert(invPNode(AstProof::Implies { lhs: invPRelation(AstRel::Eq, invPRetIndex(0, b), invPBoolLit(false, b), b), rhs: invPRelation(AstRel::Eq, invPRetField(2, clone(d.state), b), invAterms("desired", b), b) }, b), b));
+        dco = invCtxIdentities(d, 2, "", "self", &mut casOuts, b);
+        casBody.push(invAssignS("old", cmpxchg, b));
+        won = [invAssignS("prevSt", swapped, b), invRet(invETuple([invEBool(true, b), invVars("old", b), invVars("prevSt", b)], b), b)];
+        casBody.push(invIfStmt(invERel(AstRel::Eq, invVars("old", b), invVars("expected", b), b), won, [], b));
+        casBody.push(invRet(invETuple([invEBool(false, b), invVars("old", b), invVars("newSt", b)], b), b));
+    } else {
+        dcp = invInvClauses(d, invAterms("desired", b), false, &mut casIns, b);
+        casBody.push(invAssignS("newSt", invStateCtor(d, invVars("desired", b), true, b), b));
+        casBody.push(invAssignS("old", cmpxchg, b));
+        won = [invAssignS("prevSt", swapped, b), invDeposit("d0", invVars("prevSt", b), b), invRet(invETuple([invEBool(true, b), invVars("old", b)], b), b)];
+        casBody.push(invIfStmt(invERel(AstRel::Eq, invVars("old", b), invVars("expected", b), b), won, [], b));
+        casBody.push(invDeposit("d1", invVars("newSt", b), b));
+        casBody.push(invRet(invETuple([invEBool(false, b), invVars("old", b)], b), b));
+    };
+    items.push(invFnDef(invMethodName(d, "cas"), casParams, casTys, casRet, &d.tparams, casIns, casOuts, casBody, b));
+    if d.monotonic {
+        obsOuts = [];
+        dob = invInvClauses(d, invPRetIndex(0, b), true, &mut obsOuts, b);
+        obsOuts.push(invAffirmRel(AstRel::Eq, invPRetField(1, String::fromStr("minState"), b), invPRetIndex(0, b), b));
+        obsBody = [
+            invAssignS("cur", invAtomicLoad(b), b),
+            invAssignS("c", invCtxCtor(d, true, b), b),
+            invAssignS("st", invAtomicPeek(d, invVars("cur", b), b), b),
+            invDeposit("d0", invVars("st", b), b),
+            invAssignS("o", invECtor(clone(obsName), &noParams, invStrs(["minState"]), [invVars("cur", b)], b), b),
+            invRet(invETuple([invVars("cur", b), invVars("o", b)], b), b)
+        ];
+        items.push(invFnDef(invMethodName(d, "observe"), invStrs(["self"]), [clone(selfRef)], Type::TTuple { elems: [Type::TInt, invPlainType(clone(obsName))] }, &d.tparams, [], obsOuts, obsBody, b));
+        laOuts = [];
+        dla = invInvClauses(d, invAterms("return", b), true, &mut laOuts, b);
+        laOuts.push(invAffirmRel(AstRel::GtEq, invAterms("return", b), invPFieldS(invAterms("obs", b), "minState", b), b));
+        laBody = [
+            invAssignS("cur", invAtomicLoad(b), b),
+            invAssignS("c", invCtxCtor(d, true, b), b),
+            invAssignS("st", invAtomicPeek(d, invEFieldS(invVars("obs", b), "minState", b), b), b),
+            invDeposit("d0", invVars("st", b), b),
+            invRet(invVars("cur", b), b)
+        ];
+        items.push(invFnDef(invMethodName(d, "loadAfter"), invStrs(["self", "obs"]), [clone(selfRef), invRefType(invPlainType(clone(obsName)))], Type::TInt, &d.tparams, [], laOuts, laBody, b));
+    };
+    if ghostCount > 0 && !shared {
+        iiOuts = [invAffirmRel(AstRel::Eq, invPRetField(1, clone(d.state), b), invPRetIndex(0, b), b)];
+        dii = invCtxIdentities(d, 1, "", "self", &mut iiOuts, b);
+        iiBody = [
+            invAssignS("cur", invAtomicLoad(b), b),
+            invAssignS("c", invCtxCtor(d, true, b), b),
+            invAssignS("st", invAtomicPeek(d, invVars("cur", b), b), b),
+            invRet(invETuple([invVars("cur", b), invVars("st", b)], b), b)
+        ];
+        items.push(invFnDef(invMethodName(d, "intoInner"), invStrs(["self"]), [invSelfType(d)], Type::TTuple { elems: [Type::TInt, invStateType(d)] }, &d.tparams, [], iiOuts, iiBody, b));
+    };
+    out.push(invImplDef("", clone(d.name), invSelfType(d), items, b));
+    return 0;
+};
+
+fn invFieldParts(list: Int, names: &mut List<String>, types: &mut List<Type>, b: &InvBuilder) -> Int writes(names, types) ~ {
+    for f in invItemsOf(list, b) {
+        if f >= 0 && f < size(&b.nodes) {
+            n = &get(b.nodes, f);
+            if (*n) is AstNode::Field {
+                fv = &((*n) as AstNode::Field).value;
+                names.push(invTextOf((*fv).n, b));
+                ty = Type::TInt;
+                tid = (*fv).ty;
+                if tid >= 0 && tid < size(&b.nodes) {
+                    tn = &get(b.nodes, tid);
+                    if (*tn) is AstNode::Type { ty = clone(((*tn) as AstNode::Type).value); };
+                };
+                types.push(ty);
+            };
+        };
+    };
+    return 0;
+};
+fn invReadDecl(d: &InvariantFields, b: &InvBuilder) -> InvDecl ~ {
+    tparams = [];
+    for p in invItemsOf(d.ps, b) { tparams.push(invTextOf(p, b)); };
+    ctxNames = [];
+    ctxTypes = [];
+    ghostNames = [];
+    ghostTypes = [];
+    dc = invFieldParts(d.ctx, &mut ctxNames, &mut ctxTypes, b);
+    dg = invFieldParts(d.ghosts, &mut ghostNames, &mut ghostTypes, b);
+    return InvDecl {
+        atomic: d.atomic, shared: d.shared, name: invTextOf(d.n, b), tparams: tparams, state: invTextOf(d.state, b),
+        ctxNames: ctxNames, ctxTypes: ctxTypes, ghostNames: ghostNames, ghostTypes: ghostTypes,
+        inv: invItemsOf(d.inv, b), step: invItemsOf(d.step, b), hasStep: d.hasStep, monotonic: d.monotonic
+    };
+};
+
+// `local(tgt) |cur, ghost st| { body }`: borrow the target, open it, run the body, close it with the body's
+// next state, and yield the body's result. Locals of the body are dropped after the close.
+@noinline
+fn invLowerOpen(id: Int, target: Int, bindersId: Int, body: Int, b: &mut InvBuilder) -> Int writes(b) ~ {
+    binders = [];
+    for x in invItemsOf(bindersId, b) { binders.push(invTextOf(x, b)); };
+    if size(&binders) = 0 {
+        if body >= 0 && body < size(&b.nodes) {
+            bodyNode = clone(get(&b.nodes, body));
+            ds = invSetNode(id, bodyNode, b);
+        };
+        return 0;
+    };
+    b.tmp = b.tmp + 1;
+    k = String::fromInt(b.tmp);
+    tgt = catStrS("$localTgt", clone(k));
+    cur = catStrS("$localCur", clone(k));
+    resOut = catStrS("$localOut", clone(k));
+    next = catStrS("$localNext", clone(k));
+    newSt = catStrS("$localNewSt", clone(k));
+    xs = [invAssign(clone(tgt), invEPrim(AstPrim::LocalRef, [target], b), b)];
+    curBinder = String::new();
+    stBinder = String::new();
+    for x in &binders {
+        if size(&stBinder.bytes) > 0 { curBinder = stBinder; };
+        stBinder = clone(x);
+    };
+    dt = invDestructureTuple(&mut xs, [clone(cur), stBinder], invEMethod(invVar(clone(tgt), b), String::fromStr("$localOpen"), [], b), b);
+    if size(&curBinder.bytes) > 0 { xs.push(invAssign(curBinder, invVar(clone(cur), b), b)); };
+    db = invDestructureTuple(&mut xs, [clone(resOut), clone(next), clone(newSt)], invEPrim(AstPrim::LocalOpenBody, [body], b), b);
+    closed = invEMethod(invVar(clone(tgt), b), String::fromStr("$localClose"), [invVar(clone(cur), b), invVar(clone(next), b), invVar(clone(newSt), b)], b);
+    xs.push(invAssign(catStrS("$localDone", k), closed, b));
+    l = invListOf(0, xs, b);
+    r = invVar(resOut, b);
+    invSetNode(id, AstNode::Expression { value: AstExpression::BlockExpr { xs: l, e: r } }, b);
+    return 0;
+};
+fn invSpliceDecl(consId: Int, head: Int, tail: Int, b: &mut InvBuilder) -> Int writes(b) ~ {
+    found = invDefAt(head, b);
+    if found is Option::None { return 0; };
+    fields = (found as Option::Some).value;
+    d = invReadDecl(&fields, b);
+    lowered = [];
+    if !d.atomic { dl = invLocalDecls(&d, &mut lowered, b); } else { da = invAtomicDecls(&d, &mut lowered, b); };
+    rest = tail;
+    first = 0 - 1;
+    i = size(&lowered) - 1;
+    while i >= 0 [{ affirm i + 1 >= 0; affirm i + 1 <= size(lowered); }] ~ {
+        if i = 0 { first = get(&lowered, i); } else { rest = invPut(AstNode::Statements { value: AstStatements::Cons { head: get(&lowered, i), tail: rest } }, b); };
+        i = i - 1;
+    };
+    if first < 0 { return 0; };
+    return invSetNode(consId, AstNode::Statements { value: AstStatements::Cons { head: first, tail: rest } }, b);
+};
+fn invDefAt(id: Int, b: &InvBuilder) -> Option<InvariantFields> ~ {
+    if id < 0 || id >= size(&b.nodes) { return Option::None; };
+    n = &get(b.nodes, id);
+    if !((*n) is AstNode::Statement) { return Option::None; };
+    s = &((*n) as AstNode::Statement).value;
+    if !((*s) is AstStatement::InvariantDef) { return Option::None; };
+    v = &((*s) as AstStatement::InvariantDef);
+    return Option::Some { value: InvariantFields {
+        atomic: (*v).atomic, shared: (*v).shared, n: (*v).n, ps: (*v).ps, state: (*v).state, ctx: (*v).ctx, ghosts: (*v).ghosts,
+        inv: (*v).inv, step: (*v).step, hasStep: (*v).hasStep, monotonic: (*v).monotonic
+    } };
+};
+struct InvOpenFields { pub target: Int, pub binders: Int, pub body: Int };
+fn invOpenAt(id: Int, b: &InvBuilder) -> Option<InvOpenFields> ~ {
+    if id < 0 || id >= size(&b.nodes) { return Option::None; };
+    n = &get(b.nodes, id);
+    if !((*n) is AstNode::Expression) { return Option::None; };
+    e = &((*n) as AstNode::Expression).value;
+    if !((*e) is AstExpression::InvOpen) { return Option::None; };
+    o = &((*e) as AstExpression::InvOpen);
+    return Option::Some { value: InvOpenFields { target: (*o).target, binders: (*o).binders, body: (*o).body } };
+};
+fn invHasInvariantNodes(nodes: &List<AstNode>) -> Bool ~ {
+    for n in nodes {
+        if n is AstNode::Statement && (n as AstNode::Statement).value is AstStatement::InvariantDef { return true; };
+        if n is AstNode::Expression && (n as AstNode::Expression).value is AstExpression::InvOpen { return true; };
+    };
+    return false;
+};
+fn lowerInvariants(program: AstProgram) -> AstProgram ~ {
+    if !invHasInvariantNodes(&program.nodes) { return program; };
+    n0 = size(&program.nodes);
+    b = InvBuilder { nodes: program.nodes, tmp: 0 };
+    for i in 0..n0 {
+        c = invConsAt(i, &b);
+        if c.head >= 0 {
+            ds = invSpliceDecl(i, c.head, c.tail, &mut b);
+        } else {
+            op = invOpenAt(i, &b);
+            if op is Option::Some {
+                o = (op as Option::Some).value;
+                dop = invLowerOpen(i, o.target, o.binders, o.body, &mut b);
+            };
+        };
+    };
+    return reorderArena(&b.nodes, program.root, program.stage);
+};

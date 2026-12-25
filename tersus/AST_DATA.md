@@ -145,6 +145,17 @@ Lists are typed links, not variable-length node records. For example,
 `Statement` and another `Statements` node. `Break` and `Continue` are
 argument-free statements. `LoopStep S` refers to the generated increment
 statement at the end of a counted loop, which a `continue` must run.
+`InvariantDef ATOMIC SHARED NAME PARAMS STATE CTX GHOSTS INV STEP HASSTEP
+MONOTONIC` is a `local_invariant`, `atomic_invariant` or `atomic_invariant
+shared` declaration: its type-parameter `Names`, the state parameter's name,
+the context parameters and the non-`pub` ghost parameters as `Fields` (a
+context field marked pub was written `pub ghost`), its `invariant` and `step`
+clauses as `Validations`, and whether a `step` block (and `monotonic`) was
+written. `InvOpen ATOMIC TARGET BINDERS BODY` is a `local(...)` or
+`atomic(...)` open expression; BINDERS is empty for the single-operation form
+and holds `st` or `cur, st` for `local(inv) |cur, ghost st| { ... }`. Both
+appear only in parser output: `lib/elaborate/invariants.tersus` lowers them
+before anything else reads the program.
 Other list kinds are `Names`,
 `Values`, `Expressions`, `Validations`, `Proofs`, `Fields`, `Variants`,
 `ValueFields`, `Types`, `Args`, `TraitFns` and `Bounds`.

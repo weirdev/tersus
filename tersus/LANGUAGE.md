@@ -683,7 +683,7 @@ Verified zero-assumption inline interior mutability splits inline storage from i
       }];
   };
   ```
-  Open with `local(inv) |cur, ghost st| { ... }` (binding runtime `cur: Int` and `ghost st: <Name>State<T>`) or `local(inv) |ghost st| { ... }`, returning `(outVal, nextState, ghost newSt)`. The body is checked to be non-reentrant (no nested `local(...)`, no runtime user/closure calls, no `return`, and no loops) and compiles to plain non-atomic loads/stores with zero assumptions.
+  Open with `local(inv) |cur, ghost st| { ... }` (binding runtime `cur: Int` and `ghost st: <Name>State<T>`) or `local(inv) |ghost st| { ... }`, returning `(outVal, nextState, ghost newSt)`. The body is checked to be non-reentrant (no nested `local(...)`, no runtime user/closure calls, no `return`, and no loops) and compiles to plain non-atomic loads/stores with zero assumptions. Both forms are parsed once into first-class syntax and lowered by the elaborator; the internal open/close/peek operations and temporaries have `$` names that source identifiers cannot spell, so no user identifier is reserved. Locals of the body are dropped after the invariant is closed.
 
 ## Assumptions
 
