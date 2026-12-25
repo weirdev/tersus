@@ -1,10 +1,10 @@
-import std::core::convert { AsRef, Borrow, From };
+import std::core::convert { AsRef, Borrow, From, ToOwned };
 import std::core::ownership { Clone, Drop };
 pub import std::core::types { Slice, SliceMut };
 import std::core::types { List, Option, whole };
 import std::core::storage { ListRaw, listIntoRaw, sliceFromRaw, listAsSlice, listSubSlice, sliceSub, sliceGet, sliceGetRef, listSwap };
-import std::eq::eq { Eq };
-import std::ops { Sequence };
+import std::eq::eq { Eq, Equivalent, listFirstDiff, listElemEqAt, sliceFirstDiff, sliceFirstDiffFrom };
+import std::ops { Sequence, Hash };
 import std::string { String };
 
 // Fixed-length heap-allocated slice with runtime length.
@@ -160,8 +160,50 @@ impl<E> Borrow<List<E>> for BoxSlice<E> {
 };
 
 impl<T> BoxSlice<T> {
-    fn asSlice(self: &Self) -> Slice<T> from self [{ }] [{ affirm return.len = self.len; }] {
+    fn asSlice(self: &Self) -> Slice<T> from self [{ }] [{ affirm return.len = self.len; affirm return === listAsSlice(self.data); }] {
         return listAsSlice(&self.data);
+    };
+};
+
+ghost fn listAsSliceEqFrom<T: Eq>(xs: &List<T>, ys: &List<T>, i: Int) -> Int [{
+    affirm size(xs) = size(ys);
+    affirm listFirstDiff(xs, ys) = size(xs);
+    affirm i >= 0; affirm i <= size(xs);
+}] [{
+    affirm sliceFirstDiffFrom(listAsSlice(xs), listAsSlice(ys), i, size(xs)) = size(xs);
+}] shrinks size(xs) - i {
+    if i >= size(xs) { return 0; };
+    de = listElemEqAt(xs, ys, 0, i);
+    sx = listAsSlice(xs);
+    sy = listAsSlice(ys);
+    affirm *sliceGetRef(sx, i) === get(xs, i);
+    affirm *sliceGetRef(sy, i) === get(ys, i);
+    return listAsSliceEqFrom(xs, ys, i + 1);
+};
+
+impl<T: Hash> Hash for BoxSlice<T> {
+    fn hash(self: &Self) -> Int [{ }] [{
+        affirm return >= 0; affirm return < 2147483647;
+        affirm return = Hash::hash(BoxSlice::asSlice(self));
+    }] {
+        s = self.asSlice();
+        return s.hash();
+    };
+
+    ghost fn hashEq(self: &Self, other: &Self) -> Int [{
+        affirm self = other;
+    }] [{
+        affirm Hash::hash(self) = Hash::hash(other);
+    }] {
+        eq = Eq::eq(&self.data, &other.data);
+        affirm eq === true;
+        d0 = listFirstDiff(&self.data, &other.data);
+        de = listAsSliceEqFrom(&self.data, &other.data, 0);
+        sa = self.asSlice();
+        sb = other.asSlice();
+        ds = sliceFirstDiff(&sa, &sb);
+        dh = Hash::hashEq(&sa, &sb);
+        return 0;
     };
 };
 
@@ -945,6 +987,93 @@ impl<'a, T: Clone> Cow<'a, T> {
             },
             Cow::Owned { value: xs } => { return xs; },
         };
+    };
+};
+
+impl<'a, T: Clone> Clone for Cow<'a, T> {
+    fn clone(self: &Self) -> Self from self [{ }] [{ affirm return === self; }] {
+        if *self is Cow::Borrowed {
+            return Cow::Borrowed { value: ((*self) as Cow::Borrowed).value.clone() };
+        };
+        xs = &((*self) as Cow::Owned).value;
+        out = List::sliceCopy(xs, 0, size(xs));
+        affirm size(out) = size(xs);
+        affirm forall j in 0..size(xs): get(out, j) === get(xs, j);
+        return Cow::Owned { value: out };
+    };
+};
+
+impl<'a, T: Eq> Eq for Cow<'a, T> {
+    fn eq(self: &Self, other: &Self) -> Bool [{ }] [{
+        affirm self === other => return === true;
+        affirm return === false => self !== other;
+        affirm return === true => Cow::asSlice(self) = Cow::asSlice(other);
+        affirm Cow::asSlice(self) = Cow::asSlice(other) => return === true;
+    }] {
+        a = self.asSlice();
+        b = other.asSlice();
+        if !Eq::eq(&a, &b) {
+            affirm a !== b;
+            affirm self !== other;
+            return false;
+        };
+        return true;
+    };
+
+    ghost fn eqSym(self: &Self, other: &Self) -> Int [{ affirm self = other; }] [{ affirm other = self; }] {
+        a = self.asSlice();
+        b = other.asSlice();
+        d = Eq::eqSym(&a, &b);
+        return 0;
+    };
+
+    ghost fn eqTrans(self: &Self, mid: &Self, other: &Self) -> Int [{ affirm self = mid; affirm mid = other; }] [{ affirm self = other; }] {
+        a = self.asSlice();
+        m = mid.asSlice();
+        b = other.asSlice();
+        d = Eq::eqTrans(&a, &m, &b);
+        return 0;
+    };
+};
+
+impl<'a, T: Hash> Hash for Cow<'a, T> {
+    fn hash(self: &Self) -> Int [{ }] [{
+        affirm return >= 0; affirm return < 2147483647;
+        affirm return = Hash::hash(Cow::asSlice(self));
+    }] {
+        s = self.asSlice();
+        return s.hash();
+    };
+
+    ghost fn hashEq(self: &Self, other: &Self) -> Int [{
+        affirm self = other;
+    }] [{
+        affirm Hash::hash(self) = Hash::hash(other);
+    }] {
+        a = self.asSlice();
+        b = other.asSlice();
+        d = Hash::hashEq(&a, &b);
+        return 0;
+    };
+};
+
+impl<'a, T: Eq> Equivalent<List<T>> for Cow<'a, T> {
+    fn equivalent(self: &Self, key: &List<T>) -> Bool [{ }] [{ }] {
+        s = self.asSlice();
+        return s.equivalent(key);
+    };
+};
+
+impl<'a, T: Clone> ToOwned<List<T>> for Cow<'a, T> {
+    fn toOwned(self: &Self) -> List<T> [{ }] [{
+        affirm self is Cow::Borrowed => size(return) = (self as Cow::Borrowed).value.len;
+        affirm self is Cow::Owned => size(return) = size((self as Cow::Owned).value);
+    }] {
+        if *self is Cow::Borrowed {
+            return ((*self) as Cow::Borrowed).value.toOwned();
+        };
+        xs = &((*self) as Cow::Owned).value;
+        return List::sliceCopy(xs, 0, size(xs));
     };
 };
 
