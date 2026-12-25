@@ -99,8 +99,9 @@ The root module files are:
 - `context.tersus` and `linear.tersus`: context closure/analysis and linear entailment.
 - `sequenceFacts.tersus`: finite and quantified facts about sequence reads.
 - `floatFacts.tersus`: floating-point classification, comparisons and arithmetic preconditions.
+- `slice.tersus`: term-indexed fact lookup and budgeted goal slicing (`goalSlice`, `checkInSlices`).
 - `validation.tersus`: goal entailment, proof-step checking and proof-flow queries.
-- `state.tersus` and `joins.tersus`: values, boolean facts, branch joins and read/write splits.
+- `state.tersus`, `hull.tersus`, and `joins.tersus`: values, boolean facts, branch-join convex-hull bounds, branch joins and read/write splits.
 - `evaluation.tersus`: concrete evaluation and builtin dispatch.
 - `execution.tersus`: execution steps.
 - `saturation.tersus`: quantified instances, frames and bounded proof search.
