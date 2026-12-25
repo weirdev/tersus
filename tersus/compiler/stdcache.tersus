@@ -1,0 +1,644 @@
+import std::cell { RefCell };
+import std::core::storage { listPopValue };
+import std::async::block { blockOn };
+import std::async::combinators { join2 };
+import std::async::fs { readToString };
+import data::codec::codec { proofMirHeader, Token, pushIntDigits };
+import data::defs::defs { logicalModulePath };
+import data::pathnames { importableModulePath };
+import data::reader::reader { tokenizeMirStr };
+import mir::full::full { FullProgram, fullAt };
+import mir::full::read { noFull };
+import compiler::os { absPath, countNewlines, dirName, getEnvStr, isFile, joinPath, joinPathStr, listPackageDirectory, readFileAll, sameFileOrDir, sha256String, sortStrings, StatusOut, statusErr, statusOk };
+import compiler::capture { StdSnapshot, findPackageRoot, virtualStdPrefix };
+import compiler::handoff { ElaboratedUnit };
+import compiler::receipt { LangItemRow, LinkUnit, extractLangItems };
+import compiler::stddeps::index { StdModIndex, addStdUnitToIndex, emptyStdModIndex, extractStdUnitReverseDeps };
+import compiler::stddeps::stddeps { collectProgramStdMods, joinDelimList, manifestListSep, manifestListSepByte, splitDelimListStr };
+
+struct ParsedFull { pub ok: Bool, pub error: String, pub program: FullProgram };
+impl Clone for ParsedFull { };
+
+fn parsedFullErr(msg: String) -> ParsedFull ~ {
+    return ParsedFull { ok: false, error: msg, program: noFull() };
+};
+fn parseFullText(text: &String) -> ParsedFull ~ {
+    tv = text.asStr();
+    n = tv.bytes.len;
+    let rows: List<List<Token>> = [];
+    ls = Lines::new();
+    while ls.pos < n [{ affirm ls.pos >= 0; affirm ls.pos <= n; affirm n = tv.bytes.len; }] ~ {
+        line = ls.nextLine(tv);
+        tok = tokenizeMirStr(line);
+        if tok.out is Option::None { return ParsedFull { ok: false, error: String::fromStr("malformed MIR record line"), program: noFull() }; };
+        rows.push((tok.out as Option::Some).value);
+    };
+    parsed = fullAt(&rows);
+    if parsed.out is Option::None { return ParsedFull { ok: false, error: String::fromStr("could not parse proof MIR program"), program: noFull() }; };
+    return ParsedFull { ok: true, error: String::new(), program: (parsed.out as Option::Some).value };
+};
+
+struct CachedStdUnit {
+    pub modu: String,
+    pub key: String,
+    pub deps: List<String>,
+    pub implOwners: List<String>,
+    pub extraSyms: List<String>,
+    pub loaded: Bool,
+    pub mirText: String,
+    pub mirLines: Int,
+    pub checked: Bool,
+    pub langItems: List<LangItemRow>,
+    pub hasProg: Bool,
+    pub program: FullProgram
+};
+impl Clone for CachedStdUnit { };
+
+struct StdLibCache {
+    pub ready: Bool,
+    pub stdAbs: String,
+    pub cacheDir: String,
+    pub catalogPut: String,
+    pub catalogUse: String,
+    pub units: List<CachedStdUnit>,
+    pub modIndex: StdModIndex
+};
+
+struct WorkerCacheState {
+    pub f0StdLoaded: Bool,
+    pub e0UnitKeys: HashSet<String>
+};
+fn emptyStdCache() -> StdLibCache ~ {
+    return StdLibCache {
+        ready: false,
+        stdAbs: String::new(),
+        cacheDir: String::new(),
+        catalogPut: String::new(),
+        catalogUse: String::new(),
+        units: [],
+        modIndex: emptyStdModIndex()
+    };
+};
+fn emptyWorkerCache() -> WorkerCacheState ~ {
+    return WorkerCacheState { f0StdLoaded: false, e0UnitKeys: HashSet::new() };
+};
+fn stdCacheDisabled() -> Bool ~ {
+    ev = getEnvStr("TERSUS_NO_STD_CACHE");
+    return ev.ok && (ev.value.eqStr("1") || ev.value.eqStr("true"));
+};
+struct StdUnitLoadInfo { pub valid: Bool, pub loaded: Bool, pub mirPath: String };
+
+fn getStdUnitLoadInfo(sc: &RefCell<StdLibCache>, idx: Int, needProg: Bool) -> StdUnitLoadInfo ~ {
+    g = sc.borrow();
+    scRef = &*g;
+    if idx < 0 || idx >= size(&(*scRef).units) {
+        return StdUnitLoadInfo { valid: false, loaded: false, mirPath: String::new() };
+    };
+    u = &get((*scRef).units, idx);
+    if (*u).loaded && (!needProg || (*u).hasProg) {
+        return StdUnitLoadInfo { valid: true, loaded: true, mirPath: String::new() };
+    };
+    mirSubDir = joinPathStr(&(*scRef).cacheDir, "mir");
+    mirFile = (*u).modu.clone().concatStr(".mir");
+    return StdUnitLoadInfo { valid: true, loaded: false, mirPath: joinPath(&mirSubDir, &mirFile) };
+};
+
+fn storeLoadedStdUnit(sc: &RefCell<StdLibCache>, idx: Int, mirText: String, mirLines: Int, checked: Bool, langItems: List<LangItemRow>, needProg: Bool, prog: FullProgram) -> Bool ~ {
+    g = sc.borrowMut();
+    s = g.getMut();
+    if idx < 0 || idx >= size(&(*s).units) { return false; };
+    u = &get((*s).units, idx);
+    keep = needProg || (*u).modu.eqStr("core");
+    modu = (*u).modu.clone();
+    key = (*u).key.clone();
+    deps = clone((*u).deps);
+    implOwners = clone((*u).implOwners);
+    extraSyms = clone((*u).extraSyms);
+    (*s).units.set(idx, CachedStdUnit {
+        modu: modu,
+        key: key,
+        deps: deps,
+        implOwners: implOwners,
+        extraSyms: extraSyms,
+        loaded: true,
+        mirText: mirText,
+        mirLines: mirLines,
+        checked: checked,
+        langItems: langItems,
+        hasProg: keep,
+        program: if keep { prog } else { noFull() }
+    });
+    return true;
+};
+
+fn ensureStdUnitLoaded(sc: &RefCell<StdLibCache>, idx: Int, needProg: Bool) -> Bool ~ {
+    info = getStdUnitLoadInfo(sc, idx, needProg);
+    if !info.valid { return false; };
+    if info.loaded { return true; };
+    rd = readFileAll(&info.mirPath);
+    if !rd.ok { return false; };
+    fp = parseFullText(&rd.value);
+    if !fp.ok { return false; };
+    lc = countNewlines(&rd.value);
+    checked = fp.program.checked;
+    langItems = extractLangItems(&fp.program.defs);
+    return storeLoadedStdUnit(sc, idx, rd.value, lc, checked, langItems, needProg, fp.program);
+};
+fn parseStdManifest(stdAbs: &String, cacheDir: &String, catPut: String, catUse: String, manText: &String) -> StdLibCache ~ {
+    modIndex = emptyStdModIndex();
+    mv = manText.asStr();
+    n = mv.bytes.len;
+    let units: List<CachedStdUnit> = [];
+    ls = Lines::new();
+    if n = 0 || !ls.nextLine(mv).same(proofMirHeader()) { return emptyStdCache(); };
+    while ls.pos < n [{ affirm ls.pos >= 0; affirm ls.pos <= n; affirm n = mv.bytes.len; }] ~ {
+        ml = ls.nextLine(mv);
+        if !ml.isEmpty() {
+            sp = Split::new(toByte(9));
+            f0 = sp.next(ml);
+            f1 = sp.next(ml);
+            f2 = sp.next(ml);
+            f3 = sp.next(ml);
+            f4 = sp.next(ml);
+            if f0 is Option::None || f1 is Option::None || f2 is Option::None || f3 is Option::None || f4 is Option::None {
+                return emptyStdCache();
+            };
+            modu = (f0 as Option::Some).value.toString();
+            key = (f1 as Option::Some).value.toString();
+            f2v = (f2 as Option::Some).value;
+            f3v = (f3 as Option::Some).value;
+            f4v = (f4 as Option::Some).value;
+            deps = splitDelimListStr(f2v, 44);
+            implOwners = splitDelimListStr(f3v, manifestListSepByte());
+            extraSyms = splitDelimListStr(f4v, manifestListSepByte());
+            dIdx = addStdUnitToIndex(&mut modIndex, &modu, &implOwners, &extraSyms);
+            units.push(CachedStdUnit {
+                modu: modu,
+                key: key,
+                deps: deps,
+                implOwners: implOwners,
+                extraSyms: extraSyms,
+                loaded: false,
+                mirText: String::new(),
+                mirLines: 0,
+                checked: false,
+                langItems: [],
+                hasProg: false,
+                program: noFull()
+            });
+        };
+    };
+    if size(&units) = 0 { return emptyStdCache(); };
+    return StdLibCache {
+        ready: true,
+        stdAbs: stdAbs.clone(),
+        cacheDir: cacheDir.clone(),
+        catalogPut: catPut,
+        catalogUse: catUse,
+        units: units,
+        modIndex: modIndex
+    };
+};
+
+fn loadStdCacheFromDisk(stdAbs: String, cacheDir: String) -> StdLibCache ~ {
+    readyPath = joinPathStr(&cacheDir, "READY");
+    if !isFile(&readyPath) { return emptyStdCache(); };
+    catPutPath = joinPathStr(&cacheDir, "catalog-put.txt");
+    catUsePath = joinPathStr(&cacheDir, "catalog-use.txt");
+    manPath = joinPathStr(&cacheDir, "manifest.txt");
+    (puRd, manRd) = blockOn(join2(join2(readToString(catPutPath, 536870912), readToString(catUsePath, 536870912)), readToString(manPath, 536870912)));
+    (catPutRd, catUseRd) = puRd;
+    if (catPutRd is Result::Err) || (catUseRd is Result::Err) || (manRd is Result::Err) { return emptyStdCache(); };
+    manVal = (manRd as Result::Ok).value;
+    return parseStdManifest(&stdAbs, &cacheDir, (catPutRd as Result::Ok).value, (catUseRd as Result::Ok).value, &manVal);
+};
+
+struct BuiltStdCacheData {
+    pub ok: Bool,
+    pub catPut: String,
+    pub catUse: String,
+    pub manifest: String,
+    pub mirPaths: List<String>,
+    pub mirBodies: List<String>,
+    pub units: List<CachedStdUnit>,
+    pub modIndex: StdModIndex
+};
+fn assembleStdCacheFiles(stdUnits: &List<ElaboratedUnit>, finMirs: &List<String>, mirDir: &String, keepProg: Bool) -> BuiltStdCacheData ~ {
+    bad = BuiltStdCacheData { ok: false, catPut: String::new(), catUse: String::new(), manifest: String::new(), mirPaths: [], mirBodies: [], units: [], modIndex: emptyStdModIndex() };
+    nStd = size(stdUnits);
+    putStr = String { bytes: List::withCapacity(65536) };
+    useStr = String { bytes: List::withCapacity(4096) };
+    dH0 = putStr.pushStrView("libraries ");
+    dH1 = pushIntDigits(&mut putStr, nStd);
+    dH2 = putStr.pushByte(toByte(10));
+    dH3 = useStr.pushStrView("libraries ");
+    dH4 = pushIntDigits(&mut useStr, nStd);
+    dH5 = useStr.pushByte(toByte(10));
+    manifest = String { bytes: List::withCapacity(4096) };
+    dSchema = manifest.pushStrView(proofMirHeader());
+    dSchemaNl = manifest.pushByte(toByte(10));
+    let mirPaths: List<String> = List::withCapacity(nStd);
+    let mirBodies: List<String> = List::withCapacity(nStd);
+    let units: List<CachedStdUnit> = List::withCapacity(nStd);
+    modIndex = emptyStdModIndex();
+    for idx in 0..nStd {
+        if idx < size(stdUnits) && idx < size(finMirs) {
+            u = get(stdUnits, idx);
+            finMir = get(finMirs, idx);
+            fp = parseFullText(finMir);
+            if !fp.ok { return bad; };
+            rev = extractStdUnitReverseDeps(&u.sub, &fp.program);
+            dIdx = addStdUnitToIndex(&mut modIndex, &u.sub, &rev.implOwners, &rev.extraSyms);
+            ifTotal = 0;
+            for il in &u.ifaceLines { ifTotal = ifTotal + size(&il.bytes) + 1; };
+            if ifTotal < 0 { ifTotal = 0; };
+            ifaceBody = String { bytes: List::withCapacity(ifTotal) };
+            for il in &u.ifaceLines {
+                dI0 = ifaceBody.pushStr(il);
+                dI1 = ifaceBody.pushByte(toByte(10));
+            };
+            ifaceSha = sha256String(&ifaceBody);
+            kLen = if size(&ifaceSha.bytes) < 16 { size(&ifaceSha.bytes) } else { 16 };
+            keyHash = ifaceSha.sub(0, kLen);
+            uSubLen = size(&u.sub.bytes);
+            kCap = if uSubLen <= 1073741824 { 5 + uSubLen + keyHash.bytes.len } else { 0 };
+            if kCap < 0 { kCap = 0; };
+            key = String { bytes: List::withCapacity(kCap) };
+            dK0 = key.pushStrView("std_");
+            dK1 = key.pushStr(&u.sub);
+            dK2 = key.pushByte(toByte(95));
+            dK3 = key.pushStrView(keyHash);
+            dL0 = putStr.pushStrView("library \"");
+            dL1 = putStr.pushStr(&u.sub);
+            dL2 = putStr.pushStrView("\" 0\ndata-put ");
+            dL3 = putStr.pushStr(&key);
+            dL4 = putStr.pushByte(toByte(32));
+            dL5 = pushIntDigits(&mut putStr, size(&u.ifaceLines));
+            dL6 = putStr.pushByte(toByte(10));
+            dL7 = putStr.pushStr(&ifaceBody);
+            dU0 = useStr.pushStrView("library \"");
+            dU1 = useStr.pushStr(&u.sub);
+            dU2 = useStr.pushStrView("\" 0\ndata-use ");
+            dU3 = useStr.pushStr(&key);
+            dU4 = useStr.pushByte(toByte(10));
+            mirFileName = u.sub.clone().concatStr(".mir");
+            mirPaths.push(joinPath(mirDir, &mirFileName));
+            mirBodies.push(finMir.clone());
+            comma = String::fromStr(",");
+            depCsv = joinDelimList(&u.loweringStd, &comma);
+            listSep = manifestListSep();
+            ownerField = joinDelimList(&rev.implOwners, &listSep);
+            symField = joinDelimList(&rev.extraSyms, &listSep);
+            dM0 = manifest.pushStr(&u.sub);
+            dM1 = manifest.pushByte(toByte(9));
+            dM2 = manifest.pushStr(&key);
+            dM3 = manifest.pushByte(toByte(9));
+            dM4 = manifest.pushStr(&depCsv);
+            dM5 = manifest.pushByte(toByte(9));
+            dM6 = manifest.pushStr(&ownerField);
+            dM7 = manifest.pushByte(toByte(9));
+            dM8 = manifest.pushStr(&symField);
+            dM9 = manifest.pushByte(toByte(10));
+            keep = keepProg || u.sub.eqStr("core");
+            checked = fp.program.checked;
+            langItems = extractLangItems(&fp.program.defs);
+            units.push(CachedStdUnit {
+                modu: u.sub.clone(),
+                key: key,
+                deps: clone(u.loweringStd),
+                implOwners: rev.implOwners,
+                extraSyms: rev.extraSyms,
+                loaded: true,
+                mirText: finMir.clone(),
+                mirLines: countNewlines(finMir),
+                checked: checked,
+                langItems: langItems,
+                hasProg: keep,
+                program: if keep { fp.program } else { noFull() }
+            });
+        };
+    };
+    return BuiltStdCacheData {
+        ok: true,
+        catPut: putStr,
+        catUse: useStr,
+        manifest: manifest,
+        mirPaths: mirPaths,
+        mirBodies: mirBodies,
+        units: units,
+        modIndex: modIndex
+    };
+};
+fn filterStdUnitsWithIface(parsedUnits: &List<ElaboratedUnit>) -> List<ElaboratedUnit> ~ {
+    let stdUnits: List<ElaboratedUnit> = [];
+    for u in parsedUnits {
+        if u.pkg.eqStr("std") && u.hasSub && size(&u.ifaceLines) >= 2 {
+            stdUnits.push(clone(u));
+        };
+    };
+    return stdUnits;
+};
+
+fn stdCatalogModules(snap: &StdSnapshot) -> List<String> ~ {
+    let names: List<String> = [];
+    pref = virtualStdPrefix();
+    pLen = pref.bytes.len;
+    for i in 0..snap.dirs.size() {
+        d = snap.dirs.entryRef(i);
+        if (*d).key.startsWith(pref) && size(&(*d).value.files) > 0 {
+            path = (*d).key.slice(pLen, size(&(*d).key.bytes));
+            if importableModulePath(&path) { names.push(logicalModulePath(path)); };
+        };
+    };
+    return sortStrings(names);
+};
+
+fn stdCacheDirName(stdHash: &String, binHash: &String) -> String ~ {
+    n1 = size(&stdHash.bytes);
+    n2 = size(&binHash.bytes);
+    cCap = if n1 <= 1073741824 && n2 <= 1073741824 { n1 + 5 + n2 + proofMirHeader().size() } else { 0 };
+    if cCap < 0 { cCap = 0; };
+    comb = String { bytes: List::withCapacity(cCap) };
+    dv = comb.pushStrView("v2:");
+    d0 = comb.pushStr(stdHash);
+    d1 = comb.pushByte(toByte(58));
+    d2 = comb.pushStr(binHash);
+    dSchemaSep = comb.pushByte(toByte(58));
+    dSchema = comb.pushStrView(proofMirHeader());
+    combSha = sha256String(&comb);
+    kLen = if size(&combSha.bytes) < 16 { size(&combSha.bytes) } else { 16 };
+    key16 = combSha.sub(0, kLen);
+    out = String { bytes: List::withCapacity(13 + key16.bytes.len) };
+    d3 = out.pushStrView("std-cache-v2-");
+    d4 = out.pushStrView(key16);
+    return out;
+};
+fn selectCatalogForF0(sc: &StdLibCache, ws: &WorkerCacheState, noPrelude: Bool, targetPath: &String) -> String ~ {
+    if !sc.ready || noPrelude { return String::new(); };
+    if size(&targetPath.bytes) > 0 && !targetPath.eqStr("-") {
+        tAbs = absPath(targetPath);
+        stdPrefix = sc.stdAbs.clone().concatStr("/");
+        if tAbs = sc.stdAbs || tAbs.startsWith(stdPrefix.asStr()) {
+            return String::new();
+        };
+        tPkg = findPackageRoot(dirName(&tAbs));
+        if tPkg.ok && sameFileOrDir(&tPkg.value, &sc.stdAbs) {
+            return String::new();
+        };
+    };
+    dumpEnv = getEnvStr("TERSUS_DUMP_PASS_DIR");
+    selfContainedDump = dumpEnv.ok && size(&dumpEnv.value.bytes) > 0;
+    if ws.f0StdLoaded && !selfContainedDump { return sc.catalogUse.clone(); };
+    return sc.catalogPut.clone();
+};
+
+fn selectCatalogFromCells(sc: &RefCell<StdLibCache>, ws: &RefCell<WorkerCacheState>, noPrelude: Bool, targetPath: &String) -> String ~ {
+    scRef = sc.borrow();
+    wsRef = ws.borrow();
+    return selectCatalogForF0(&*scRef, &*wsRef, noPrelude, targetPath);
+};
+fn isStdCacheReady(sc: &RefCell<StdLibCache>) -> Bool ~ {
+    g = sc.borrow();
+    return (*g).ready;
+};
+fn markF0StdLoaded(ws: &RefCell<WorkerCacheState>) -> Int ~ {
+    g = ws.borrowMut();
+    (*g.getMut()).f0StdLoaded = true;
+    return 0;
+};
+fn hasWordStdMod(sc: &RefCell<StdLibCache>) -> Bool ~ {
+    g = sc.borrow();
+    w = "word";
+    return (*g).modIndex.stdMods.contains(&w);
+};
+fn collectProgramStdModsCell(sc: &RefCell<StdLibCache>, prog: &FullProgram, out: &mut HashSet<String>) -> Int ~ {
+    g = sc.borrow();
+    return collectProgramStdMods(prog, &(*g).modIndex, out);
+};
+fn closeNeededStdSync(sc: &StdLibCache, needed0: HashSet<String>) -> HashSet<String> ~ {
+    neededStd = needed0;
+    changed = true;
+    while changed [{ }] ~ {
+        changed = false;
+        for ui in 0..size(&sc.units) {
+            su = &get(sc.units, ui);
+            if HashSet::contains(&neededStd, &(*su).modu) {
+                for dep in &(*su).deps {
+                    if neededStd.insertBorrowed(dep) {
+                        changed = true;
+                    };
+                };
+            };
+        };
+    };
+    return neededStd;
+};
+fn closeNeededStdCell(sc: &RefCell<StdLibCache>, needed0: HashSet<String>) -> HashSet<String> ~ {
+    g = sc.borrow();
+    return closeNeededStdSync(&*g, needed0);
+};
+
+struct MergedStdOut {
+    pub libUnits: List<LinkUnit>,
+    pub libProgs: List<FullProgram>,
+    pub libMirs: List<String>,
+    pub libKeys: List<String>,
+    pub hasCore: Bool,
+    pub coreProg: FullProgram,
+    pub coreMir: String
+};
+fn findFirstUnloadedStdIdx(sc: &StdLibCache, neededStd: &HashSet<String>, returnedStd: &HashSet<String>, needProg: Bool) -> Int ~ {
+    nSc = size(&sc.units);
+    ui = 0;
+    while ui < nSc [{ affirm ui >= 0; }] ~ {
+        if ui < size(&sc.units) {
+            su = &get(sc.units, ui);
+            if (!(*su).loaded || (needProg && !(*su).hasProg)) && HashSet::contains(neededStd, &(*su).modu) && !HashSet::contains(returnedStd, &(*su).modu) {
+                return ui;
+            };
+        };
+        ui = ui + 1;
+    };
+    return 0 - 1;
+};
+fn findFirstUnloadedStdIdxCell(sc: &RefCell<StdLibCache>, neededStd: &HashSet<String>, returnedStd: &HashSet<String>, needProg: Bool) -> Int ~ {
+    g = sc.borrow();
+    return findFirstUnloadedStdIdx(&*g, neededStd, returnedStd, needProg);
+};
+fn stdCacheUnitsLen(sc: &RefCell<StdLibCache>) -> Int ~ {
+    g = sc.borrow();
+    return size(&(*g).units);
+};
+fn unloadedStdModAt(sc: &RefCell<StdLibCache>, ui: Int, neededStd: &HashSet<String>, returnedStd: &HashSet<String>, needProg: Bool) -> String ~ {
+    g = sc.borrow();
+    scRef = &*g;
+    if ui < 0 || ui >= size(&(*scRef).units) { return String::new(); };
+    su = &get((*scRef).units, ui);
+    if (!(*su).loaded || (needProg && !(*su).hasProg)) && HashSet::contains(neededStd, &(*su).modu) && !HashSet::contains(returnedStd, &(*su).modu) {
+        return (*su).modu.clone();
+    };
+    return String::new();
+};
+
+fn preloadNeededStd(sc: &RefCell<StdLibCache>, neededStd: &HashSet<String>, returnedStd: &HashSet<String>, needProg: Bool) -> StatusOut ~ {
+    nSc = stdCacheUnitsLen(sc);
+    ui = 0;
+    while ui < nSc ~ {
+        modu = unloadedStdModAt(sc, ui, neededStd, returnedStd, needProg);
+        if size(&modu.bytes) > 0 {
+            ok = ensureStdUnitLoaded(sc, ui, needProg);
+            if !ok {
+                return statusErr("could not load cached std module: ".concatString(&modu));
+            };
+        };
+        ui = ui + 1;
+    };
+    return statusOk(String::new());
+};
+fn mergeCachedStdUnitsSync(
+    sc: &StdLibCache,
+    neededStd: &HashSet<String>,
+    returnedStd: &HashSet<String>,
+    libUnits0: List<LinkUnit>,
+    libProgs0In: List<FullProgram>,
+    libMirs0: List<String>,
+    libKeys0: List<String>,
+    hasCore0: Bool,
+    coreProg0: FullProgram,
+    coreMir0: String,
+    useDirect: Bool
+) -> MergedStdOut ~ {
+    libProgs0 = libProgs0In;
+    let cachedLibUnits: List<LinkUnit> = [];
+    let cachedLibProgs: List<FullProgram> = [];
+    let cachedLibMirs: List<String> = [];
+    let cachedLibKeys: List<String> = [];
+    hasCore = hasCore0;
+    coreProg = coreProg0;
+    coreMir = coreMir0;
+    for su in &sc.units {
+        if HashSet::contains(neededStd, &su.modu) && !HashSet::contains(returnedStd, &su.modu) {
+            if su.modu.eqStr("core") {
+                hasCore = true;
+                coreProg = clone(su.program);
+                coreMir = su.mirText.clone();
+            };
+            cachedLibUnits.push(LinkUnit { pkg: String::fromStr("std"), hasSub: true, sub: su.modu.clone(), checked: su.checked, langItems: clone(su.langItems) });
+            if useDirect {
+                cachedLibProgs.push(clone(su.program));
+                cachedLibMirs.push(String::new());
+                cachedLibKeys.push(String::new());
+            } else {
+                cachedLibMirs.push(su.mirText.clone());
+                cachedLibKeys.push(su.key.clone());
+            };
+        };
+    };
+    nLu = size(&libUnits0);
+    li = 0;
+    while li < nLu [{ affirm li >= 0; }] ~ {
+        if li < size(&libUnits0) && li < size(&libMirs0) && li < size(&libKeys0) {
+            cachedLibUnits.push(clone(get(&libUnits0, li)));
+            cachedLibMirs.push(get(&libMirs0, li).clone());
+            cachedLibKeys.push(get(&libKeys0, li).clone());
+        };
+        li = li + 1;
+    };
+    if useDirect {
+        let revLP: List<FullProgram> = [];
+        while size(&libProgs0) > 0 ~ {
+            (rem, p) = listPopValue(libProgs0);
+            libProgs0 = rem;
+            revLP.push(p);
+        };
+        while size(&revLP) > 0 ~ {
+            (rem2, p) = listPopValue(revLP);
+            revLP = rem2;
+            cachedLibProgs.push(p);
+        };
+    };
+    return MergedStdOut {
+        libUnits: cachedLibUnits,
+        libProgs: cachedLibProgs,
+        libMirs: cachedLibMirs,
+        libKeys: cachedLibKeys,
+        hasCore: hasCore,
+        coreProg: coreProg,
+        coreMir: coreMir
+    };
+};
+fn mergeCachedStdUnitsCell(
+    sc: &RefCell<StdLibCache>,
+    neededStd: &HashSet<String>,
+    returnedStd: &HashSet<String>,
+    libUnits0: List<LinkUnit>,
+    libProgs0: List<FullProgram>,
+    libMirs0: List<String>,
+    libKeys0: List<String>,
+    hasCore0: Bool,
+    coreProg0: FullProgram,
+    coreMir0: String,
+    useDirect: Bool
+) -> MergedStdOut ~ {
+    g = sc.borrow();
+    return mergeCachedStdUnitsSync(&*g, neededStd, returnedStd, libUnits0, libProgs0, libMirs0, libKeys0, hasCore0, coreProg0, coreMir0, useDirect);
+};
+
+struct HashWorkItem { pub dir: String, pub prefix: String };
+impl Clone for HashWorkItem { };
+
+fn hashDirTree(dir0: String) -> String ~ {
+    let stack: List<HashWorkItem> = [HashWorkItem { dir: dir0, prefix: String::new() }];
+    acc = String { bytes: List::withCapacity(4096) };
+    while size(&stack) > 0 ~ {
+        sLen = size(&stack);
+        if sLen > 0 {
+            item = clone(get(&stack, sLen - 1));
+            dPop = stack.pop();
+            listing = listPackageDirectory(&item.dir);
+            if listing.ok {
+                nf = size(&listing.files);
+                fi = 0;
+                while fi < nf ~ {
+                    if fi >= 0 && fi < size(&listing.files) {
+                        f = clone(get(&listing.files, fi));
+                        if f.endsWith(".tersus") {
+                            fp = joinPath(&item.dir, &f);
+                            rd = readFileAll(&fp);
+                            if rd.ok {
+                                fh = sha256String(&rd.value);
+                                dA0 = acc.pushStr(&item.prefix);
+                                dA1 = acc.pushStr(&f);
+                                dA2 = acc.pushByte(toByte(58));
+                                dA3 = acc.pushStr(&fh);
+                                dA4 = acc.pushByte(toByte(10));
+                            };
+                        };
+                    };
+                    fi = fi + 1;
+                };
+                nd = size(&listing.dirs);
+                di = nd - 1;
+                while di >= 0 ~ {
+                    if di >= 0 && di < size(&listing.dirs) {
+                        sub = clone(get(&listing.dirs, di));
+                        if !sub.startsWith(".") && !sub.contains(":") {
+                            sp = joinPath(&item.dir, &sub);
+                            np1 = size(&item.prefix.bytes);
+                            np2 = size(&sub.bytes);
+                            nCap = if np1 <= 1073741824 && np2 <= 1073741824 { np1 + np2 + 1 } else { 0 };
+                            if nCap < 0 { nCap = 0; };
+                            nextPref = String { bytes: List::withCapacity(nCap) };
+                            dP0 = nextPref.pushStr(&item.prefix);
+                            dP1 = nextPref.pushStr(&sub);
+                            dP2 = nextPref.pushByte(toByte(47));
+                            stack.push(HashWorkItem { dir: sp, prefix: nextPref });
+                        };
+                    };
+                    di = di - 1;
+                };
+            };
+        };
+    };
+    return sha256String(&acc);
+};

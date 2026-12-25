@@ -1,0 +1,1475 @@
+import std::core::storage { listPopValue, listReplace };
+import std::pool { FixedThreadPool, ThreadPool };
+import std::sync::channel { MpmcChannel, RecvResult, SendResult };
+import std::process { id };
+import data::codec::codec { Token, pushIntDigits };
+import data::meta::meta { mirModelAttr };
+import data::reader::reader { tokenizeMirStr };
+import data::validator::validator { LimitHints, ValidationOutcome };
+import data::validator::verdict { parseVerdictInts };
+import mir::full::full { FullFunction, FullProgram };
+import mir::full::handoff { E0EncodedEntry, e0ReqEncode };
+import mir::full::read { noFull };
+import mir::full::tokens { integerAt, quotedAt, textAt, textStrAt, wordIs };
+import mir::full::write { compactProgramArena };
+import compiler::elf { auditElfPath };
+import compiler::os { Worker, countNewlines, emptyWorkerImage, ensureDir, execMemfd, execMemfdCapture, getEnvStr, isFile, joinPath, joinPathStr, monotonicMs, readFileAll, renamePath, sha256FileStd, sha256Str, sha256String, trimAsciiStr, unlinkPath, writeFileAtomic, callE0Worker, StatusOut, parseNonNegInt, statusErr, statusOk };
+import compiler::capture { CaptureOpts, PkgRoot, buildStdSnapshot, captureOverlay, captureFileEntryWithRoots, captureSourceTextFromSnap };
+import compiler::proof { EncodedFrame, EncodedFrameSpan, extractModelStorage, packFramesBatch, packFrameViewsBatch, parseEncodedFrames, prepareProofView };
+import compiler::proofbatch { BatchKind, BatchOutcome, ReconcileResult, ScheduledBatch, buildScheduledBatches, buildSerialSchedule, canReusePreEncodeCache, canReuseVerdictCache, computeVerdictNs, evaluateValidatorExec, evaluateValidatorExecRaw, publishReconciledMarkers, reconcileBatchOutcomes, verdictDirName, verdictMarkerPath, verifyBatchSchedule };
+import compiler::bootstrap { Toolchain, runtimeImportSource };
+import compiler::bootstrap::materialize { materializeExecutable };
+import compiler::bootstrap::toolchain { profileBuildEnabled };
+import compiler::pipeline { LinkOut, callE0Direct, captureFullMir, elaborateAndLink, hashFullProgram, lowerAndEmitFused, profEnabled, profLog, runE0, selectedTransportError };
+
+struct ProofOut {
+    pub ok: Bool,
+    pub error: String
+};
+impl Clone for ProofOut { };
+
+struct ValInfo {
+    pub ok: Bool,
+    pub error: String,
+    pub path: String,
+    pub hash16: String,
+    pub verdictNs: String,
+    pub e0Sha: String
+};
+impl Clone for ValInfo { };
+fn valErr(msg: String) -> ValInfo ~ {
+    return ValInfo { ok: false, error: msg, path: String::new(), hash16: String::new(), verdictNs: String::new(), e0Sha: String::new() };
+};
+fn makeValInfo(path: String, binSha: &String, e0Sha: String) -> ValInfo ~ {
+    bLen = if size(&binSha.bytes) < 16 { size(&binSha.bytes) } else { 16 };
+    ns = computeVerdictNs(binSha, &e0Sha);
+    return ValInfo {
+        ok: true,
+        error: String::new(),
+        path: path,
+        hash16: binSha.sub(0, bLen).toString(),
+        verdictNs: ns,
+        e0Sha: e0Sha
+    };
+};
+fn shownFrameNameCow(frameName: &String) -> CowStr from frameName ~ {
+    fv = frameName.asStr();
+    baseOpt = fv.stripSuffix("$contract");
+    if baseOpt is Option::Some {
+        base = (baseOpt as Option::Some).value;
+        if !base.isEmpty() {
+            owned = "the contracts of ".concat(base);
+            return CowStr::Owned { value: owned };
+        };
+    };
+    return CowStr::Borrowed { value: fv };
+};
+fn formatHintReasons(hints: LimitHints) -> String ~ {
+    if !hints.sliceCapped && !hints.satCapped && !hints.rowCapped && !hints.templateCapped {
+        return String::new();
+    };
+    out = String { bytes: List::withCapacity(96) };
+    d0 = out.pushStrView("validator limit: ");
+    cnt = 0;
+    if hints.sliceCapped {
+        d1 = out.pushStrView("slice capped");
+        cnt = cnt + 1;
+    };
+    if hints.satCapped {
+        if cnt > 0 { d2 = out.pushStrView("; "); };
+        d3 = out.pushStrView("saturation budget exhausted");
+        cnt = cnt + 1;
+    };
+    if hints.rowCapped {
+        if cnt > 0 { d4 = out.pushStrView("; "); };
+        d5 = out.pushStrView("read-over-write split budget exhausted");
+        cnt = cnt + 1;
+    };
+    if hints.templateCapped {
+        if cnt > 0 { d6 = out.pushStrView("; "); };
+        d7 = out.pushStrView("forall template cap reached");
+    };
+    return out;
+};
+fn formatRefusalWithNote(hasNote: Bool, noteText: &String, frameName: &String, outcome: ValidationOutcome) -> String ~ {
+    shownCow = shownFrameNameCow(frameName);
+    shown = shownCow.asStr();
+    if outcome is ValidationOutcome::Malformed {
+        uo = outcome as ValidationOutcome::Malformed;
+        out = String::new();
+        d0 = out.pushStrView("the program uses a feature the Tersus validator does not model yet: an operation in ");
+        d1 = out.pushStr(frameName);
+        d2 = out.pushStrView(", block ");
+        d3 = pushIntDigits(&mut out, uo.block);
+        d4 = out.pushStrView(", step ");
+        d5 = pushIntDigits(&mut out, uo.step);
+        if hasNote {
+            nv = noteText.asStr();
+            opOpt = nv.stripPrefix("op:");
+            if opOpt is Option::Some {
+                op = (opOpt as Option::Some).value;
+                if !op.isEmpty() {
+                    d6 = out.pushStrView(" (");
+                    d7 = out.pushStrView(op);
+                    d8 = out.pushByte(toByte(41));
+                };
+            };
+        };
+        return out;
+    };
+    if outcome is ValidationOutcome::InvalidGraph {
+        return "the program uses a feature the Tersus validator does not model yet: the control flow of ".concatString(frameName);
+    };
+    if outcome is ValidationOutcome::UncheckedCycle {
+        lf = outcome as ValidationOutcome::UncheckedCycle;
+        out = String::new();
+        d0 = out.pushStrView("the program uses a feature the Tersus validator does not model yet: a loop of ");
+        d1 = out.pushStr(frameName);
+        d2 = out.pushStrView(" at block ");
+        d3 = pushIntDigits(&mut out, lf.block);
+        return out;
+    };
+    if !(outcome is ValidationOutcome::Unproved) {
+        return String::fromStr("Validation succeeded");
+    };
+    unp = outcome as ValidationOutcome::Unproved;
+
+    // Split raw note: ignore "op:..." on unproved status; split optional "\t<ctx>" context suffix.
+    nv = noteText.asStr();
+    hasBody = hasNote && !nv.startsWith("op:");
+    bodyText = nv.sub(0, 0);
+    ctxText = nv.sub(0, 0);
+    if hasBody {
+        tabPos = nv.find(toByte(9), 0);
+        if tabPos >= 0 && tabPos < nv.bytes.len {
+            bodyText = nv.sub(0, tabPos);
+            if tabPos + 1 < nv.bytes.len {
+                ctxText = nv.sub(tabPos + 1, nv.bytes.len);
+            };
+        } else {
+            bodyText = nv.sub(0, nv.bytes.len);
+        };
+    };
+
+    limitText = formatHintReasons(unp.hints);
+    suffix = String::new();
+    if ctxText.bytes.len > 0 && size(&limitText.bytes) > 0 {
+        dS0 = suffix.pushStrView(" [");
+        dS1 = suffix.pushStrView(ctxText);
+        dS2 = suffix.pushStrView("; ");
+        dS3 = suffix.pushStr(&limitText);
+        dS4 = suffix.pushByte(toByte(93));
+    } else if ctxText.bytes.len > 0 {
+        dS0 = suffix.pushStrView(" [");
+        dS1 = suffix.pushStrView(ctxText);
+        dS2 = suffix.pushByte(toByte(93));
+    } else if size(&limitText.bytes) > 0 {
+        dS0 = suffix.pushStrView(" [");
+        dS1 = suffix.pushStr(&limitText);
+        dS2 = suffix.pushByte(toByte(93));
+    };
+
+    if hasBody {
+        // Check for trait impl contract check frame: "<Trait> for <Owner>::<method>"
+        forPos = frameName.findStr(" for ", 0);
+        if forPos > 0 && forPos + 5 <= size(&frameName.bytes) {
+            ccPos = frameName.findStr("::", forPos + 5);
+            if ccPos > forPos + 5 && ccPos + 2 < size(&frameName.bytes) {
+                traitName = frameName.sub(0, forPos);
+                ownerName = frameName.sub(forPos + 5, ccPos);
+                fnName = frameName.sub(ccPos + 2, size(&frameName.bytes));
+                out = String::new();
+                d0 = out.pushStrView("impl ");
+                d1 = out.pushStrView(traitName);
+                d2 = out.pushStrView(" for ");
+                d3 = out.pushStrView(ownerName);
+                d4 = out.pushStrView(": ");
+                d5 = out.pushStrView(fnName);
+                d6 = out.pushStrView(" does not meet what ");
+                d7 = out.pushStrView(traitName);
+                d8 = out.pushStrView(" declares: could not prove ");
+                d9 = out.pushStrView(bodyText);
+                d10 = out.pushStr(&suffix);
+                return out;
+            };
+        };
+        out = String::new();
+        d0 = out.pushStrView("Could not prove: ");
+        d1 = out.pushStrView(bodyText);
+        d2 = out.pushStrView(" (in ");
+        d3 = out.pushStrView(shown);
+        d4 = out.pushByte(toByte(41));
+        d5 = out.pushStr(&suffix);
+        return out;
+    };
+    out = String::new();
+    d0 = out.pushStrView("Could not prove: an obligation could not be proved by the Tersus validator (in ");
+    d1 = out.pushStrView(shown);
+    d2 = out.pushStrView(", block ");
+    d3 = pushIntDigits(&mut out, unp.block);
+    d4 = out.pushStrView(", step ");
+    d5 = pushIntDigits(&mut out, unp.step);
+    d6 = out.pushByte(toByte(41));
+    d7 = out.pushStr(&suffix);
+    return out;
+};
+fn fetchFailureNote(e0: &Worker, mono: Bool, viewMir: &String, frameName: &String, outcome: ValidationOutcome) -> String ~ {
+    let ValidationOutcome::Unproved { block, step, hints: _ } | ValidationOutcome::Malformed { block, step } = outcome else {
+        return formatRefusalWithNote(false, String::new(), frameName, outcome);
+    };
+    n = size(&viewMir.bytes);
+    fnLen = size(&frameName.bytes);
+    cap = if n <= 1073741824 && fnLen <= 1048576 { n + 128 + fnLen } else { n };
+    if cap < 0 { cap = 0; };
+    req = String { bytes: List::withCapacity(cap) };
+    d0 = req.pushStrView(if mono { "pass validation-mono-note \"" } else { "pass validation-note \"" });
+    d1 = req.pushStr(frameName);
+    d2 = req.pushStrView("\" ");
+    d3 = pushIntDigits(&mut req, block);
+    d4 = req.pushByte(toByte(32));
+    d5 = pushIntDigits(&mut req, step);
+    d6 = req.pushStrView("\nprogram ");
+    d7 = pushIntDigits(&mut req, countNewlines(viewMir));
+    d8 = req.pushByte(toByte(10));
+    d9 = req.pushStr(viewMir);
+    res = callE0Worker(e0, &req);
+    if res.ok && res.code = 0 && size(&res.stdout.bytes) > 0 {
+        rv = res.stdout.asStr();
+        raw = trimAsciiStr(rv);
+        if let Option::Some { value: tv } = tokenizeMirStr(raw).out {
+            if size(&tv) = 2 && wordIs(&tv, 0, "NOTE") && quotedAt(&tv, 1) {
+                noteText = textAt(&tv, 1);
+                return formatRefusalWithNote(true, &noteText, frameName, outcome);
+            };
+        };
+    };
+    return formatRefusalWithNote(false, String::new(), frameName, outcome);
+};
+
+struct ValChunkWork {
+    pub batchId: Int,
+    pub frames: List<EncodedFrame>,
+};
+
+fn collectChunkFrameNames(chunk: &List<EncodedFrame>) -> List<String> ~ {
+    n = size(chunk);
+    let out: List<String> = List::withCapacity(n);
+    for i in 0..n {
+        if i < size(chunk) {
+            out.push(get(chunk, i).name.clone());
+        };
+    };
+    return out;
+};
+
+fn runValidatorChunkEval(valPath: &String, batchId: Int, chunk: &List<EncodedFrame>) -> BatchOutcome ~ {
+    names = collectChunkFrameNames(chunk);
+    batch = packFramesBatch(chunk);
+    let noArgs: List<String> = [];
+    vRes = execMemfd(valPath, &noArgs, &batch, true);
+    return evaluateValidatorExec(batchId, size(chunk), &names, &vRes);
+};
+
+fn runValidatorThreadWorker(
+    valPath: &String,
+    workCh: MpmcChannel<ValChunkWork>,
+    resCh: MpmcChannel<BatchOutcome>
+) -> Int ~ {
+    while let RecvResult::Value { value: w } = workCh.recv() ~ {
+        bo = runValidatorChunkEval(valPath, w.batchId, &w.frames);
+        dS = resCh.send(bo);
+    };
+    return 0;
+};
+
+fn submitValidatorWorker(
+    pool: &FixedThreadPool,
+    wValPath: String,
+    wIn: MpmcChannel<ValChunkWork>,
+    wOut: MpmcChannel<BatchOutcome>
+) -> Bool ~ {
+    let task: ClosureOnce<fn() -> Int> = move fn(self) -> Int ~ {
+        return runValidatorThreadWorker(&wValPath, wIn, wOut);
+    };
+    return pool.execute(task) is Result::Ok;
+};
+
+fn takeEncodedFrame(frames: &mut List<EncodedFrame>, idx: Int) -> EncodedFrame writes(frames) ~ {
+    cur = mem::replace(frames, []);
+    if idx < 0 || idx >= size(&cur) {
+        d0 = mem::replace(frames, cur);
+        return EncodedFrame { name: String::new(), payload: String::new() };
+    };
+    (cur2, fr) = listReplace(cur, idx, EncodedFrame { name: String::new(), payload: String::new() });
+    d1 = mem::replace(frames, cur2);
+    return fr;
+};
+
+fn takeStringAt(xs: &mut List<String>, idx: Int) -> String writes(xs) ~ {
+    cur = mem::replace(xs, []);
+    if idx < 0 || idx >= size(&cur) {
+        d0 = mem::replace(xs, cur);
+        return String::new();
+    };
+    (cur2, s) = listReplace(cur, idx, String::new());
+    d1 = mem::replace(xs, cur2);
+    return s;
+};
+
+fn framePayloadSha256(frames: &List<EncodedFrame>, fi: Int) -> String ~ {
+    if fi < 0 || fi >= size(frames) { return String::new(); };
+    f = &get(*frames, fi);
+    return sha256String(&(*f).payload);
+};
+
+fn observationPhaseName(code: Int) -> String ~ {
+    if code = 0 { return String::fromStr("passed"); };
+    if code = 1 { return String::fromStr("entry-refused"); };
+    if code = 2 { return String::fromStr("rank-start-refused"); };
+    if code = 3 { return String::fromStr("latch-bound-refused"); };
+    if code = 4 { return String::fromStr("latch-decrease-refused"); };
+    if code = 5 { return String::fromStr("other-refusal"); };
+    if code = 6 { return String::fromStr("latch-check-refused"); };
+    if code = 7 { return String::fromStr("passed-guard-binding-restored"); };
+    if code = 8 { return String::fromStr("passed-after-candidate-drop"); };
+    if code = 9 { return String::fromStr("passed-guard-binding-restored-after-candidate-drop"); };
+    return String::new();
+};
+
+fn renderObservation(observation: &String, index: Int, bo: &BatchOutcome) -> String ~ {
+    if bo.kind is BatchKind::ExecError { return String::new(); };
+    bytes = &observation.bytes;
+    if size(bytes) != 8 { return String::new(); };
+    if toInt(get(bytes, 0)) != 1 || toInt(get(bytes, 1)) != index { return String::new(); };
+    high = toInt(get(bytes, 5));
+    path = toInt(get(bytes, 6));
+    phase = toInt(get(bytes, 7));
+    valid = bo.kind is BatchKind::Valid;
+    passed = phase = 0 || phase >= 7;
+    if high > 127 || path > 1 || phase > 9 || (path = 1 && phase >= 7) || passed != valid || (!valid && bo.failLocalIdx != index) { return String::new(); };
+    header = toInt(get(bytes, 2)) + 256 * toInt(get(bytes, 3)) + 65536 * toInt(get(bytes, 4)) + 16777216 * high;
+    return String::fromInt(index).concatStr(" ").concat(String::fromInt(header))
+        .concatStr(if path = 1 { " cfg " } else { " fast " }).concat(observationPhaseName(phase)).concatStr("\n");
+};
+
+fn runValidatorChunkEvalObserved(
+    valPath: &String,
+    valHash16: &String,
+    cacheDir: &String,
+    batchId: Int,
+    chunk: &List<EncodedFrame>,
+    observeLogical: Bool
+) -> BatchOutcome ~ {
+    names = collectChunkFrameNames(chunk);
+    batch = packFramesBatch(chunk);
+    let noArgs: List<String> = [];
+    observeAt = -1;
+    matches = 0;
+    watch = getEnvStr("TERSUS_TEST_LOOP_OBSERVATION");
+    if observeLogical && size(&cacheDir.bytes) > 0 && watch.ok && size(&watch.value.bytes) > 0 {
+        for i in 0..size(chunk) {
+            if get(chunk, i).name = watch.value {
+                observeAt = i;
+                matches = matches + 1;
+            };
+        };
+    };
+    (vRes, observation) = if matches = 1 {
+        execMemfdCapture(valPath, &noArgs, &batch, true, String::new(), observeAt)
+    } else {
+        (execMemfd(valPath, &noArgs, &batch, true), String::new())
+    };
+    bo = evaluateValidatorExec(batchId, size(chunk), &names, &vRes);
+    if matches = 1 && vRes.ok && vRes.exitedZero && vRes.code = 0 && size(&observation.bytes) > 0 {
+        rendered = renderObservation(&observation, observeAt, &bo);
+        if size(&rendered.bytes) > 0 {
+            indexPrefix = String::fromInt(observeAt).concatStr(" ");
+            sinkName = "test-loop-observation-".concatString(String::fromInt(id()));
+            sink = joinPath(cacheDir, &sinkName);
+            if isFile(&sink) {
+                written = writeFileAtomic(&sink, String::fromStr("duplicate\n"), 384);
+            } else {
+                prefix = valHash16.clone().concatStr(" ").concat(indexPrefix);
+                written = writeFileAtomic(&sink, prefix.concat(rendered), 384);
+            };
+        };
+    };
+    return bo;
+};
+
+fn lptFrameOrder(frames: &List<EncodedFrame>) -> List<Int> ~ {
+    total = size(frames);
+    let order: List<Int> = [];
+    let sizes: List<Int> = [];
+    for i in 0..total {
+        order.push(i);
+        uf = &get(*frames, i);
+        sz = size(&(*uf).payload.bytes);
+        if !isStdFrameViewName((*uf).name.asStr()) { sz = sz + 1073741824; };
+        sizes.push(sz);
+    };
+    if total <= 1 || size(&order) != total || size(&sizes) != total { return order; };
+    oi = 1;
+    while oi < total [{ affirm oi >= 1; affirm oi <= total; affirm size(order) = total; affirm size(sizes) = total; }] ~ {
+        keyIdx = get(&order, oi);
+        keySz = if keyIdx >= 0 && keyIdx < total { get(&sizes, keyIdx) } else { 0 };
+        oj = oi;
+        shifting = true;
+        while oj > 0 && shifting [{ affirm oj >= 0; affirm oj <= oi; affirm oi < total; affirm size(order) = total; affirm size(sizes) = total; }] ~ {
+            prevIdx = get(&order, oj - 1);
+            prevSz = if prevIdx >= 0 && prevIdx < total { get(&sizes, prevIdx) } else { 0 };
+            if prevSz < keySz {
+                order.set(oj, prevIdx);
+                oj = oj - 1;
+            } else {
+                shifting = false;
+            };
+        };
+        order.set(oj, keyIdx);
+        oi = oi + 1;
+    };
+    return order;
+};
+
+fn buildValidatorWorkQueue(total: Int) -> (List<Int>, List<Int>) ~ {
+    let starts: List<Int> = [];
+    let ends: List<Int> = [];
+    if total <= 0 { return (starts, ends); };
+    pos = 0;
+    while pos < total [{ affirm pos >= 0; affirm pos <= total; }] ~ {
+        // Fine-grained chunks for the largest functions prevent worker tail-straggler imbalance.
+        step = if pos < 16 { 1 } else if pos < 64 { 6 } else { 20 };
+        end = pos + step;
+        if end > total { end = total; };
+        starts.push(pos);
+        ends.push(end);
+        pos = end;
+    };
+    return (starts, ends);
+};
+
+fn buildBatchSlice(uncached: &mut List<EncodedFrame>, uncachedHashes: &mut List<String>, ordinals: &List<Int>) -> (List<EncodedFrame>, List<String>) writes(uncached, uncachedHashes) ~ {
+    nOrds = size(ordinals);
+    let subF: List<EncodedFrame> = List::withCapacity(nOrds);
+    let subH: List<String> = List::withCapacity(nOrds);
+    total = size(uncached);
+    for oi in 0..nOrds {
+        if oi < size(ordinals) {
+            idx = get(ordinals, oi);
+            if idx >= 0 && idx < total && idx < size(uncachedHashes) {
+                subF.push(takeEncodedFrame(uncached, idx));
+                subH.push(takeStringAt(uncachedHashes, idx));
+            };
+        };
+    };
+    return (subF, subH);
+};
+
+fn makeReconcileExecError(msg: String) -> ReconcileResult ~ {
+    return ReconcileResult {
+        ok: false,
+        receivedCount: 0,
+        launchedWorkers: 0,
+        hasExecError: true,
+        execError: msg,
+        hasRefusal: false,
+        refusalBatchId: 0 - 1,
+        refusalFailName: String::new(),
+        refusalCode: 0 - 1,
+        refusalHintsMask: 0,
+        refusalBlock: 0 - 1,
+        refusalStep: 0 - 1,
+        validBatchIds: []
+    };
+};
+
+fn formatReconciledFailureWith(rec: &ReconcileResult, e0: &Worker, mono: Bool, viewMir: &String, hasFallback: Bool, fallbackProg: &FullProgram, allowNoteReplay: Bool) -> StatusOut ~ {
+    if rec.hasExecError {
+        if size(&rec.execError.bytes) > 0 { return statusErr(rec.execError.clone()); };
+        return statusErr(String::fromStr("Validation failed: validator execution failed"));
+    };
+    if rec.hasRefusal {
+        recOpt = parseVerdictInts(rec.refusalCode, rec.refusalHintsMask, rec.refusalBlock, rec.refusalStep, 0);
+        if recOpt is Option::None {
+            return statusErr(String::fromStr("Validation failed: malformed validator refusal outcome"));
+        };
+        outcome = (recOpt as Option::Some).value.outcome;
+        note = if !allowNoteReplay {
+            formatRefusalWithNote(false, String::new(), &rec.refusalFailName, outcome)
+        } else if size(&viewMir.bytes) = 0 && hasFallback {
+            failPrep = prepareProofView(fallbackProg.clone());
+            if failPrep.ok {
+                failMir = captureFullMir(&failPrep.view);
+                if failMir.ok {
+                    fetchFailureNote(e0, mono, &failMir.value, &rec.refusalFailName, outcome)
+                } else {
+                    fetchFailureNote(e0, mono, viewMir, &rec.refusalFailName, outcome)
+                }
+            } else {
+                fetchFailureNote(e0, mono, viewMir, &rec.refusalFailName, outcome)
+            }
+        } else {
+            fetchFailureNote(e0, mono, viewMir, &rec.refusalFailName, outcome)
+        };
+        return statusErr("Validation failed: ".concatString(&note));
+    };
+    return statusErr(String::fromStr("Validation failed: validator batch reconciliation failed"));
+};
+fn formatReconciledFailure(rec: &ReconcileResult, e0: &Worker, mono: Bool, viewMir: &String) -> StatusOut ~ {
+    emptyFallback = noFull();
+    return formatReconciledFailureWith(rec, e0, mono, viewMir, false, &emptyFallback, true);
+};
+
+fn runValidatorSerialBatches(
+    valPath: &String,
+    valHash16: &String,
+    cacheDir: &String,
+    uncachedIn: List<EncodedFrame>,
+    uncachedHashesIn: List<String>,
+    batches: &List<ScheduledBatch>,
+    observeLogical: Bool
+) -> (ReconcileResult, List<List<String>>) ~ {
+    uncached = uncachedIn;
+    uncachedHashes = uncachedHashesIn;
+    nChunks = size(batches);
+    let batchHashes: List<List<String>> = List::withCapacity(nChunks);
+    let outcomes: List<BatchOutcome> = List::withCapacity(nChunks);
+    for bi in 0..nChunks {
+        if bi < size(batches) {
+            b = &get(*batches, bi);
+            (subF, subH) = buildBatchSlice(&mut uncached, &mut uncachedHashes, &(*b).ordinals);
+            bo = if nChunks = 1 && observeLogical {
+                runValidatorChunkEvalObserved(valPath, valHash16, cacheDir, (*b).batchId, &subF, true)
+            } else {
+                runValidatorChunkEval(valPath, (*b).batchId, &subF)
+            };
+            batchHashes.push(subH);
+            outcomes.push(bo);
+        };
+    };
+    return (reconcileBatchOutcomes(nChunks, &outcomes), batchHashes);
+};
+
+fn runValidatorPoolBatches(
+    valPath: &String,
+    uncachedIn: List<EncodedFrame>,
+    uncachedHashesIn: List<String>,
+    batches: &List<ScheduledBatch>,
+    workers: Int
+) -> (ReconcileResult, List<List<String>>) ~ {
+    uncached = uncachedIn;
+    uncachedHashes = uncachedHashesIn;
+    nChunks = size(batches);
+    let batchHashes: List<List<String>> = List::withCapacity(nChunks);
+    if workers <= 0 {
+        return (makeReconcileExecError(String::fromStr("Validation failed: invalid validator worker count")), batchHashes);
+    };
+    if nChunks <= 0 {
+        let emptyOut: List<BatchOutcome> = [];
+        return (reconcileBatchOutcomes(0, &emptyOut), batchHashes);
+    };
+
+    let workCh: MpmcChannel<ValChunkWork> = MpmcChannel::bounded(nChunks);
+    pushed = 0;
+    for ci in 0..nChunks {
+        if ci < size(batches) {
+            b = &get(*batches, ci);
+            (subF, subH) = buildBatchSlice(&mut uncached, &mut uncachedHashes, &(*b).ordinals);
+            if size(&subF) != size(&(*b).ordinals) || size(&subF) <= 0 {
+                dClBad = workCh.close();
+                return (makeReconcileExecError(String::fromStr("Validation failed: incomplete validator batch slice")), batchHashes);
+            };
+            sr = workCh.send(ValChunkWork { batchId: (*b).batchId, frames: subF });
+            if !(sr is SendResult::Sent) {
+                dClSend = workCh.close();
+                return (makeReconcileExecError(String::fromStr("Validation failed: could not enqueue validator batch")), batchHashes);
+            };
+            batchHashes.push(subH);
+            pushed = pushed + 1;
+        };
+    };
+    dCl = workCh.close();
+    if pushed != nChunks {
+        return (makeReconcileExecError(String::fromStr("Validation failed: validator batch enqueue count mismatch")), batchHashes);
+    };
+
+    return (runValidatorChannelPool(valPath, workCh, nChunks, workers), batchHashes);
+};
+
+fn runValidatorChannelPool(valPath: &String, workCh: MpmcChannel<ValChunkWork>, expectedCount: Int, workers: Int) -> ReconcileResult ~ {
+    if workers <= 0 || expectedCount <= 0 {
+        return makeReconcileExecError(String::fromStr("Validation failed: invalid validator worker or batch count"));
+    };
+    let resCh: MpmcChannel<BatchOutcome> = MpmcChannel::bounded(expectedCount);
+    pool = FixedThreadPool::new(workers, workers);
+    launched = 0;
+    for w in 0..workers {
+        if submitValidatorWorker(&pool, valPath.clone(), workCh.share(), resCh.share()) {
+            launched = launched + 1;
+        };
+    };
+    if launched = 0 {
+        dSh0 = pool.shutdown();
+        outCap0 = if expectedCount > 0 { expectedCount } else { 0 };
+        let fbOutcomes: List<BatchOutcome> = List::withCapacity(outCap0);
+        while let RecvResult::Value { value: wFb } = workCh.recv() ~ {
+            fbOutcomes.push(runValidatorChunkEval(valPath, wFb.batchId, &wFb.frames));
+        };
+        return reconcileBatchOutcomes(expectedCount, &fbOutcomes);
+    };
+
+    shRes = pool.shutdown();
+    dClRes = resCh.close();
+    outCap = if expectedCount > 0 { expectedCount } else { 0 };
+    let outcomes: List<BatchOutcome> = List::withCapacity(outCap);
+    while let RecvResult::Value { value: bo } = resCh.recv() ~ {
+        outcomes.push(bo);
+    };
+    if shRes is Result::Err {
+        return makeReconcileExecError(String::fromStr("Validation failed: validator worker pool shutdown failed"));
+    };
+    rec = reconcileBatchOutcomes(expectedCount, &outcomes);
+    rec.launchedWorkers = launched;
+    return rec;
+};
+
+fn profileValidatorBatches<'a>(transport: Str<'a>, frames: Int, misses: Int, workers: Int, hashes: &List<List<String>>, rec: &ReconcileResult, traceKeys: Bool) -> Int ~ {
+    n = size(hashes);
+    line = String::fromStr("[PROF] val_batches: ");
+    dT = line.pushStrView(transport);
+    dH = line.pushStrView(" hits=");
+    dHm = pushIntDigits(&mut line, frames - misses);
+    dM = line.pushStrView(" misses=");
+    dMm = pushIntDigits(&mut line, misses);
+    dB = line.pushStrView(" batches=");
+    dBm = pushIntDigits(&mut line, n);
+    dR = line.pushStrView(" received=");
+    dRm = pushIntDigits(&mut line, rec.receivedCount);
+    dV = line.pushStrView(" valid=");
+    dVm = pushIntDigits(&mut line, size(&rec.validBatchIds));
+    dW = line.pushStrView(" workers=");
+    dWm = pushIntDigits(&mut line, workers);
+    dL = line.pushStrView(" launched=");
+    dLm = pushIntDigits(&mut line, rec.launchedWorkers);
+    dF = line.pushStrView(" refusal=");
+    dFm = line.pushStr(String::fromInt(rec.refusalBatchId));
+    dNl = line.pushByte(toByte(10));
+    dLog = line.printError();
+    if traceKeys && misses <= 32 {
+        for i in 0..n {
+            batchLine = String::fromStr("[PROF] val_batch_hashes: ");
+            dI = pushIntDigits(&mut batchLine, i);
+            for h in &get(*hashes, i) {
+                dSep = batchLine.pushByte(toByte(32));
+                dHash = batchLine.pushStr(h);
+            };
+            dBn = batchLine.pushByte(toByte(10));
+            dBl = batchLine.printError();
+        };
+    };
+    return 0;
+};
+
+fn traceValidatorFrame<'a>(ordinal: Int, name: Str<'a>, payloadSize: Int, hash: &String, hit: Bool) -> Int ~ {
+    line = String::fromStr("[PROF] val_frame: ");
+    dI = pushIntDigits(&mut line, ordinal);
+    dS0 = line.pushByte(toByte(32));
+    dSz = pushIntDigits(&mut line, payloadSize);
+    dS1 = line.pushByte(toByte(32));
+    dH = pushIntDigits(&mut line, if hit { 1 } else { 0 });
+    dS2 = line.pushByte(toByte(32));
+    dHs = line.pushStr(hash);
+    dS3 = line.pushByte(toByte(32));
+    dN = line.pushStrView(name);
+    dEnd = line.pushByte(toByte(10));
+    dLog = line.printError();
+    return 0;
+};
+
+struct ValFramesDetailedOut {
+    pub ok: Bool,
+    pub error: String,
+    pub uncachedFrames: Int,
+    pub usedPool: Bool,
+    pub noteReplayed: Bool
+};
+
+fn runValidatorFramesDetailed(
+    valPath: &String,
+    valHash16: &String,
+    verdictNs: &String,
+    cacheDir: &String,
+    framesIn: List<EncodedFrame>,
+    useCache: Bool,
+    prof: Bool,
+    traceKeys: Bool,
+    e0: &Worker,
+    mono: Bool,
+    viewMir: &String,
+    hasFallback: Bool,
+    fallbackProg: &FullProgram,
+    observeLogical: Bool,
+    allowNoteReplay: Bool
+) -> ValFramesDetailedOut ~ {
+    frames = framesIn;
+    let uncached: List<EncodedFrame> = [];
+    let uncachedHashes: List<String> = [];
+    nf = size(&frames);
+    fi = 0;
+    while fi < nf ~ {
+        if fi >= 0 && fi < size(&frames) {
+            fh = if useCache { framePayloadSha256(&frames, fi) } else { String::new() };
+            hit = false;
+            if useCache {
+                mp = verdictMarkerPath(cacheDir, verdictNs, &fh);
+                if size(&mp.bytes) > 0 && isFile(&mp) { hit = true; };
+            };
+            if traceKeys && useCache && nf <= 32 {
+                f = &get(frames, fi);
+                dTrace = traceValidatorFrame(fi, (*f).name.asStr(), size(&(*f).payload.bytes), &fh, hit);
+            };
+            if !hit {
+                uncached.push(takeEncodedFrame(&mut frames, fi));
+                uncachedHashes.push(fh);
+            };
+        };
+        fi = fi + 1;
+    };
+    total = size(&uncached);
+    if total = 0 {
+        if prof {
+            emptyRec = reconcileBatchOutcomes(0, []);
+            dLog = profileValidatorBatches("typed", nf, 0, 0, [], &emptyRec, traceKeys);
+        };
+        return ValFramesDetailedOut { ok: true, error: String::new(), uncachedFrames: 0, usedPool: false, noteReplayed: false };
+    };
+
+    if total <= 16 {
+        batches = buildSerialSchedule(total, 24);
+        sc = verifyBatchSchedule(total, &batches);
+        if !sc.ok {
+            return ValFramesDetailedOut { ok: false, error: sc.error, uncachedFrames: total, usedPool: false, noteReplayed: false };
+        };
+        (rec, batchHashes) = runValidatorSerialBatches(valPath, valHash16, cacheDir, uncached, uncachedHashes, &batches, useCache && observeLogical);
+        if prof { dLog = profileValidatorBatches("typed", nf, total, 1, &batchHashes, &rec, traceKeys); };
+        if useCache {
+            dPub = publishReconciledMarkers(cacheDir, verdictNs, &batchHashes, &rec.validBatchIds);
+        };
+        if !rec.ok {
+            failOut = formatReconciledFailureWith(&rec, e0, mono, viewMir, hasFallback, fallbackProg, allowNoteReplay);
+            replayed = allowNoteReplay && !rec.hasExecError && rec.hasRefusal;
+            return ValFramesDetailedOut { ok: false, error: failOut.error, uncachedFrames: total, usedPool: false, noteReplayed: replayed };
+        };
+        return ValFramesDetailedOut { ok: true, error: String::new(), uncachedFrames: total, usedPool: false, noteReplayed: false };
+    };
+
+    workers = 4;
+    wEnv = getEnvStr("TERSUS_VAL_WORKERS");
+    if wEnv.ok && size(&wEnv.value.bytes) > 0 {
+        wp = parseNonNegInt(&wEnv.value);
+        if wp.ok && wp.value >= 1 && wp.value <= 16 { workers = wp.value; };
+    };
+    order = lptFrameOrder(&uncached);
+    (cStarts, cEnds) = buildValidatorWorkQueue(total);
+    batches = buildScheduledBatches(&order, &cStarts, &cEnds);
+    sc = verifyBatchSchedule(total, &batches);
+    if !sc.ok {
+        return ValFramesDetailedOut { ok: false, error: sc.error, uncachedFrames: total, usedPool: true, noteReplayed: false };
+    };
+    (rec, batchHashes) = runValidatorPoolBatches(valPath, uncached, uncachedHashes, &batches, workers);
+    if prof { dLog = profileValidatorBatches("typed", nf, total, workers, &batchHashes, &rec, traceKeys); };
+    if useCache {
+        dPub = publishReconciledMarkers(cacheDir, verdictNs, &batchHashes, &rec.validBatchIds);
+    };
+    if !rec.ok {
+        failOut = formatReconciledFailureWith(&rec, e0, mono, viewMir, hasFallback, fallbackProg, allowNoteReplay);
+        replayed = allowNoteReplay && !rec.hasExecError && rec.hasRefusal;
+        return ValFramesDetailedOut { ok: false, error: failOut.error, uncachedFrames: total, usedPool: true, noteReplayed: replayed };
+    };
+    return ValFramesDetailedOut { ok: true, error: String::new(), uncachedFrames: total, usedPool: true, noteReplayed: false };
+};
+
+fn runValidatorFrames(
+    valPath: &String,
+    valHash16: &String,
+    verdictNs: &String,
+    cacheDir: &String,
+    framesIn: List<EncodedFrame>,
+    useCache: Bool,
+    prof: Bool,
+    traceKeys: Bool,
+    e0: &Worker,
+    mono: Bool,
+    viewMir: &String,
+    hasFallback: Bool,
+    fallbackProg: &FullProgram,
+    observeLogical: Bool
+) -> StatusOut ~ {
+    d = runValidatorFramesDetailed(valPath, valHash16, verdictNs, cacheDir, framesIn, useCache, prof, traceKeys, e0, mono, viewMir, hasFallback, fallbackProg, observeLogical, true);
+    if !d.ok { return statusErr(d.error); };
+    return statusOk(if d.usedPool { String::fromStr("parallel-ok") } else { String::fromStr("serial-ok") });
+};
+fn extractDataRowsFromMirText(text: &String) -> List<List<Token>> ~ {
+    tv = text.asStr();
+    n = tv.bytes.len;
+    let out: List<List<Token>> = [];
+    ls = Lines::new();
+    while ls.pos < n [{ affirm ls.pos >= 0; affirm ls.pos <= n; affirm n = tv.bytes.len; }] ~ {
+        l = ls.nextLine(tv);
+        if l.startsWith("data ") {
+            tok = tokenizeMirStr(l);
+            if tok.out is Option::Some {
+                r = (tok.out as Option::Some).value;
+                if wordIs(&r, 0, "data") {
+                    cnt = integerAt(&r, 1);
+                    if cnt is Option::Some {
+                        cv = (cnt as Option::Some).value;
+                        if cv >= 2 && ls.pos < n {
+                            dHdr = ls.nextLine(tv);
+                            nodeCount = cv - 2;
+                            for j in 0..nodeCount {
+                                if ls.pos < n {
+                                    dl = ls.nextLine(tv);
+                                    dt = tokenizeMirStr(dl);
+                                    if dt.out is Option::Some {
+                                        p4v0 = (dt.out as Option::Some).value;
+                                        out.push(p4v0);
+                                    };
+                                };
+                            };
+                        };
+                    };
+                    return out;
+                };
+            };
+        };
+    };
+    return out;
+};
+fn collectPhysicalBridges(fns: &List<FullFunction>) -> HashSet<String> ~ {
+    let out: HashSet<String> = HashSet::new();
+    for f in fns {
+        mtag = mirModelAttr(&f.meta.attrs);
+        if mtag.eqStr("physicalBridge") || mtag.eqStr("sliceFromSeq") {
+            fnm = textStrAt(&f.header, 1);
+            out.insertBorrowed(&fnm);
+        };
+    };
+    return out;
+};
+fn filterBridgeFrames(framesIn: List<EncodedFrame>, physBridges: &HashSet<String>) -> List<EncodedFrame> ~ {
+    frames = framesIn;
+    nf = size(&frames);
+    let userOut: List<EncodedFrame> = List::withCapacity(nf);
+    let stdOut: List<EncodedFrame> = [];
+    hasBridges = physBridges.size() > 0;
+    for i in 0..nf {
+        if i < size(&frames) {
+            fr = &get(frames, i);
+            fname = &(*fr).name;
+            skipBridge = false;
+            if hasBridges {
+                ltAt = fname.find(toByte(60), 0);
+                fbase = fname.sub(0, ltAt);
+                skipBridge = physBridges.contains(&fbase);
+            };
+            if !skipBridge {
+                isStd = isStdFrameViewName(fname.asStr());
+                if isStd { stdOut.push(takeEncodedFrame(&mut frames, i)); }
+                else { userOut.push(takeEncodedFrame(&mut frames, i)); };
+            };
+        };
+    };
+    ns = size(&stdOut);
+    for j in 0..ns {
+        if j < size(&stdOut) { userOut.push(takeEncodedFrame(&mut stdOut, j)); };
+    };
+    return userOut;
+};
+
+fn isStdFrameViewName<'a>(nm: Str<'a>) -> Bool ~ {
+    return nm.startsWith("std$") || nm.startsWith("<std$");
+};
+
+fn filterBridgeFrameIndices<'a>(encoded: Str<'a>, spans: &List<EncodedFrameSpan>, physBridges: &HashSet<String>) -> List<Int> ~ {
+    nf = size(spans);
+    let userOut: List<Int> = List::withCapacity(nf);
+    let stdOut: List<Int> = [];
+    hasBridges = physBridges.size() > 0;
+    for i in 0..nf {
+        fv = get(spans, i).view(encoded);
+        keep = true;
+        if hasBridges {
+            ltAt = fv.name.find(toByte(60), 0);
+            fbase = fv.name.sub(0, ltAt);
+            if physBridges.contains(&fbase) { keep = false; };
+        };
+        if keep {
+            if isStdFrameViewName(fv.name) { stdOut.push(i); } else { userOut.push(i); };
+        };
+    };
+    for j in 0..size(&stdOut) { userOut.push(get(&stdOut, j)); };
+    return userOut;
+};
+
+fn runValidatorSerialViews<'a>(
+    valPath: &String,
+    encoded: Str<'a>,
+    spans: &List<EncodedFrameSpan>,
+    indices: &List<Int>
+) -> ReconcileResult ~ {
+    n = size(indices);
+    batch = packFrameViewsBatch(encoded, spans, indices, 0, n);
+    let noArgs: List<String> = [];
+    vRes = execMemfd(valPath, &noArgs, &batch, true);
+    outcome = evaluateValidatorExecRaw(0, n, &vRes);
+    if outcome.kind is BatchKind::Refusal {
+        ord = outcome.failLocalIdx;
+        if ord < 0 || ord >= n {
+            return makeReconcileExecError(String::fromStr("Validation failed: invalid validator refusal ordinal"));
+        };
+        fi = get(indices, ord);
+        if fi < 0 || fi >= size(spans) {
+            return makeReconcileExecError(String::fromStr("Validation failed: invalid validator frame index"));
+        };
+        fv = get(spans, fi).view(encoded);
+        outcome.failName = fv.name.toString();
+    };
+    return reconcileBatchOutcomes(1, [outcome]);
+};
+
+fn lptFrameViewOrder<'a>(encoded: Str<'a>, spans: &List<EncodedFrameSpan>, uncachedIdx: &List<Int>) -> List<Int> ~ {
+    total = size(uncachedIdx);
+    nf = size(spans);
+    let order: List<Int> = List::withCapacity(total);
+    let sizes: List<Int> = List::withCapacity(total);
+    for i in 0..total {
+        order.push(i);
+        fIdx = get(uncachedIdx, i);
+        sz = if fIdx >= 0 && fIdx < nf {
+            sp = get(spans, fIdx);
+            raw = if sp.payEnd >= sp.payStart { sp.payEnd - sp.payStart } else { 0 };
+            fv = sp.view(encoded);
+            if !isStdFrameViewName(fv.name) { raw + 1073741824 } else { raw }
+        } else { 0 };
+        sizes.push(sz);
+    };
+    if total <= 1 || size(&order) != total || size(&sizes) != total { return order; };
+    oi = 1;
+    while oi < total [{ affirm oi >= 1; affirm oi <= total; affirm size(order) = total; affirm size(sizes) = total; }] ~ {
+        keyIdx = get(&order, oi);
+        keySz = if keyIdx >= 0 && keyIdx < total { get(&sizes, keyIdx) } else { 0 };
+        oj = oi;
+        shifting = true;
+        while oj > 0 && shifting [{ affirm oj >= 0; affirm oj <= oi; affirm oi < total; affirm size(order) = total; affirm size(sizes) = total; }] ~ {
+            prevIdx = get(&order, oj - 1);
+            prevSz = if prevIdx >= 0 && prevIdx < total { get(&sizes, prevIdx) } else { 0 };
+            if prevSz < keySz {
+                order.set(oj, prevIdx);
+                oj = oj - 1;
+            } else {
+                shifting = false;
+            };
+        };
+        order.set(oj, keyIdx);
+        oi = oi + 1;
+    };
+    return order;
+};
+
+// Materialize payloads once, only when they cross the owned work channel.
+fn buildBatchSliceViews<'a>(
+    encoded: Str<'a>,
+    spans: &List<EncodedFrameSpan>,
+    indices: &List<Int>,
+    hashes: &mut List<String>,
+    ordinals: &List<Int>
+) -> (List<EncodedFrame>, List<String>) writes(hashes) ~ {
+    n = size(ordinals);
+    let frames: List<EncodedFrame> = List::withCapacity(n);
+    let batchHashes: List<String> = List::withCapacity(n);
+    for i in 0..n {
+        ord = get(ordinals, i);
+        if ord >= 0 && ord < size(indices) && ord < size(hashes) {
+            fi = get(indices, ord);
+            if fi >= 0 && fi < size(spans) {
+                fv = get(spans, fi).view(encoded);
+                frames.push(EncodedFrame { name: fv.name.toString(), payload: fv.payload.toString() });
+                batchHashes.push(takeStringAt(hashes, ord));
+            };
+        };
+    };
+    return (frames, batchHashes);
+};
+
+fn runValidatorPoolViews<'a>(
+    valPath: &String,
+    encoded: Str<'a>,
+    spans: &List<EncodedFrameSpan>,
+    indices: &List<Int>,
+    hashesIn: List<String>,
+    batches: &List<ScheduledBatch>,
+    workers: Int
+) -> (ReconcileResult, List<List<String>>) ~ {
+    hashes = hashesIn;
+    n = size(batches);
+    let batchHashes: List<List<String>> = List::withCapacity(n);
+    if n <= 0 || workers <= 0 {
+        return (makeReconcileExecError(String::fromStr("Validation failed: invalid validator worker or batch count")), batchHashes);
+    };
+    let workCh: MpmcChannel<ValChunkWork> = MpmcChannel::bounded(n);
+    for i in 0..n {
+        b = &get(*batches, i);
+        (frames, fh) = buildBatchSliceViews(encoded, spans, indices, &mut hashes, &(*b).ordinals);
+        if size(&frames) <= 0 || size(&frames) != size(&(*b).ordinals) || size(&fh) != size(&frames) {
+            dClBad = workCh.close();
+            return (makeReconcileExecError(String::fromStr("Validation failed: incomplete validator frame-view batch")), batchHashes);
+        };
+        sr = workCh.send(ValChunkWork { batchId: (*b).batchId, frames: frames });
+        if !(sr is SendResult::Sent) {
+            dClSend = workCh.close();
+            return (makeReconcileExecError(String::fromStr("Validation failed: could not enqueue validator batch")), batchHashes);
+        };
+        batchHashes.push(fh);
+    };
+    dCl = workCh.close();
+    if size(&batchHashes) != n {
+        return (makeReconcileExecError(String::fromStr("Validation failed: validator batch enqueue count mismatch")), batchHashes);
+    };
+    return (runValidatorChannelPool(valPath, workCh, n, workers), batchHashes);
+};
+
+fn runValidatorFrameViews<'a>(
+    valPath: &String,
+    verdictNs: &String,
+    cacheDir: &String,
+    encoded: Str<'a>,
+    spans: &List<EncodedFrameSpan>,
+    keptIndices: &List<Int>,
+    useCache: Bool,
+    prof: Bool,
+    traceKeys: Bool,
+    e0: &Worker,
+    mono: Bool,
+    viewMir: &String
+) -> StatusOut ~ {
+    let uncachedIdx: List<Int> = [];
+    let uncachedHashes: List<String> = [];
+    nf = size(spans);
+    nk = size(keptIndices);
+    for ki in 0..nk {
+        fi = get(keptIndices, ki);
+        if fi < 0 || fi >= nf {
+            return statusErr(String::fromStr("Validation failed: invalid validator frame index"));
+        };
+        fv = get(spans, fi).view(encoded);
+        fh = if useCache { sha256Str(fv.payload) } else { String::new() };
+        hit = false;
+        if useCache {
+            mp = verdictMarkerPath(cacheDir, verdictNs, &fh);
+            if size(&mp.bytes) > 0 && isFile(&mp) { hit = true; };
+        };
+        if traceKeys && useCache && nk <= 32 {
+            dTrace = traceValidatorFrame(ki, fv.name, fv.payload.bytes.len, &fh, hit);
+        };
+        if !hit {
+            uncachedIdx.push(fi);
+            uncachedHashes.push(fh);
+        };
+    };
+    total = size(&uncachedIdx);
+    if total = 0 {
+        if prof {
+            emptyRec = reconcileBatchOutcomes(0, []);
+            dLog = profileValidatorBatches("framed", nk, 0, 0, [], &emptyRec, traceKeys);
+        };
+        return statusOk(String::new());
+    };
+
+    if total <= 16 {
+        batches = buildSerialSchedule(total, 24);
+        sc = verifyBatchSchedule(total, &batches);
+        if !sc.ok { return statusErr(sc.error); };
+        if size(&batches) != 1 {
+            return statusErr(String::fromStr("Validation failed: expected one serial validator batch"));
+        };
+        rec = runValidatorSerialViews(valPath, encoded, spans, &uncachedIdx);
+        if useCache || prof {
+            batchHashes = [uncachedHashes];
+            if prof { dLog = profileValidatorBatches("framed", nk, total, 1, &batchHashes, &rec, traceKeys); };
+            if useCache { dPub = publishReconciledMarkers(cacheDir, verdictNs, &batchHashes, &rec.validBatchIds); };
+        };
+        if !rec.ok { return formatReconciledFailure(&rec, e0, mono, viewMir); };
+        return statusOk(String::fromStr("serial-ok"));
+    };
+
+    workers = 4;
+    wEnv = getEnvStr("TERSUS_VAL_WORKERS");
+    if wEnv.ok && size(&wEnv.value.bytes) > 0 {
+        wp = parseNonNegInt(&wEnv.value);
+        if wp.ok && wp.value >= 1 && wp.value <= 16 { workers = wp.value; };
+    };
+    order = lptFrameViewOrder(encoded, spans, &uncachedIdx);
+    (cStarts, cEnds) = buildValidatorWorkQueue(total);
+    batches = buildScheduledBatches(&order, &cStarts, &cEnds);
+    sc = verifyBatchSchedule(total, &batches);
+    if !sc.ok { return statusErr(sc.error); };
+    (rec, batchHashes) = runValidatorPoolViews(valPath, encoded, spans, &uncachedIdx, uncachedHashes, &batches, workers);
+    if prof { dLog = profileValidatorBatches("framed", nk, total, workers, &batchHashes, &rec, traceKeys); };
+    if useCache { dPub = publishReconciledMarkers(cacheDir, verdictNs, &batchHashes, &rec.validBatchIds); };
+    if !rec.ok { return formatReconciledFailure(&rec, e0, mono, viewMir); };
+    return statusOk(String::fromStr("parallel-ok"));
+};
+
+fn directEntriesToFrames(entries: List<E0EncodedEntry>) -> List<EncodedFrame> ~ {
+    let rev: List<EncodedFrame> = [];
+    raw = entries;
+    while size(&raw) > 0 ~ {
+        (rem, en) = listPopValue(raw);
+        raw = rem;
+        rev.push(EncodedFrame { name: en.name, payload: en.text });
+    };
+    let out: List<EncodedFrame> = [];
+    while size(&rev) > 0 ~ {
+        (rem2, fr) = listPopValue(rev);
+        rev = rem2;
+        out.push(fr);
+    };
+    return out;
+};
+
+fn storePreEncodeMarker(cacheDir: &String, verdictNs: &String, marker: &String) -> Int ~ {
+    if size(&marker.bytes) = 0 { return 0; };
+    vDirName = verdictDirName(verdictNs);
+    vDir = joinPath(cacheDir, &vDirName);
+    dMk = ensureDir(&vDir);
+    dWr = writeFileAtomic(marker, String::fromStr("VERIFIED\n"), 420);
+    return 0;
+};
+
+struct ProofDetailedOut {
+    pub ok: Bool,
+    pub error: String,
+    pub uncachedFrames: Int,
+    pub usedPool: Bool,
+    pub noteReplayed: Bool
+};
+
+fn proofDetailedErr(msg: String) -> ProofDetailedOut ~ {
+    return ProofDetailedOut { ok: false, error: msg, uncachedFrames: 0, usedPool: false, noteReplayed: false };
+};
+
+fn validateLinkedProgramDetailed(e0: &Worker, val: &ValInfo, cacheDir: &String, linked: &LinkOut, skipCache: Bool) -> ProofDetailedOut ~ {
+    if !val.ok {
+        msg = if size(&val.error.bytes) > 0 { val.error.clone() } else { String::fromStr("Validation failed: validator is not ready") };
+        return proofDetailedErr(msg);
+    };
+    hasSelected = size(&linked.linkedProg.selected) > 0;
+    if hasSelected {
+        tErr = selectedTransportError(e0);
+        if size(&tErr.bytes) > 0 { return proofDetailedErr(tErr); };
+    };
+    prof = profEnabled();
+    traceKeys = if prof {
+        testTrace = getEnvStr("TERSUS_TEST_PROOF_CACHE_TRACE");
+        testTrace.ok && testTrace.value.eqStr("1")
+    } else { false };
+    activeE0 = if skipCache || hasSelected || size(&cacheDir.bytes) = 0 { emptyWorkerImage() } else { e0.exeIdentity() };
+    useFrameCache = !hasSelected && activeE0.digest.ok && canReuseVerdictCache(skipCache, cacheDir, &val.verdictNs, &val.e0Sha, &activeE0.digest.value);
+    usePreEncodeCache = !hasSelected && canReusePreEncodeCache(useFrameCache, e0.inproc, &activeE0);
+    transport = if e0.directE0 { "typed-" } else { "framed-" };
+    let physBridges: HashSet<String> = HashSet::new();
+    coreSelector = String::fromStr("no-core");
+
+    tPhys = monotonicMs();
+    if prof {
+        phase = if e0.directE0 { "val_e0_typed" } else { if e0.inproc { "val_e0_mailbox" } else { "val_e0_subprocess" } };
+        dpWorker = profLog(prof, phase, tPhys);
+    };
+    if linked.hasCore {
+        corePrep = extractModelStorage(linked.coreProg.clone());
+        if !corePrep.ok { return proofDetailedErr(corePrep.error); };
+        physBridges = collectPhysicalBridges(&corePrep.view.functions);
+        sMirRes = captureFullMir(&corePrep.view);
+        if !sMirRes.ok { return proofDetailedErr(sMirRes.error); };
+        physMark = if usePreEncodeCache {
+            coreSelector = sha256String(&sMirRes.value);
+            if size(&coreSelector.bytes) = 64 {
+                physKey = "phys-v3-".concat(transport).concatStr(coreSelector.asStr());
+                verdictMarkerPath(cacheDir, &val.verdictNs, &physKey)
+            } else { String::new() }
+        } else { String::new() };
+        if size(&physMark.bytes) = 0 || !isFile(&physMark) {
+            sCheck = if e0.directE0 {
+                seResp = callE0Direct(e0ReqEncode(compactProgramArena(corePrep.view), true, true));
+                if !seResp.ok {
+                    eMsg = if size(&seResp.error.bytes) > 0 {
+                        String::fromStr("Validation failed: the program uses a feature the Tersus validator does not model yet: ").concat(&seResp.error)
+                    } else {
+                        String::fromStr("Validation failed: emitter worker failed during validation-mono-encode physical")
+                    };
+                    return proofDetailedErr(eMsg);
+                };
+                if size(&seResp.entries) = 0 {
+                    return proofDetailedErr(String::fromStr("malformed validation encoder OK header"));
+                };
+                sFrames = directEntriesToFrames(seResp.entries);
+                runValidatorFrames(&val.path, &val.hash16, &val.verdictNs, cacheDir, sFrames, useFrameCache, prof, traceKeys, e0, true, &sMirRes.value, false, &linked.linkedProg, false)
+            } else {
+                sN = size(&sMirRes.value.bytes);
+                sCap = if sN <= 9223372036854775730 { sN + 64 } else { sN };
+                sEncReq = String { bytes: List::withCapacity(sCap) };
+                dS0 = sEncReq.pushStrView("pass validation-mono-encode physical\nprogram ");
+                dS1 = pushIntDigits(&mut sEncReq, countNewlines(&sMirRes.value));
+                dS2 = sEncReq.pushByte(toByte(10));
+                dS3 = sEncReq.pushStr(&sMirRes.value);
+                sEnc = runE0(e0, &sEncReq, "validation-mono-encode physical");
+                if !sEnc.ok { return proofDetailedErr("Validation failed: ".concatString(&sEnc.error)); };
+                sEncV = sEnc.value.asStr();
+                sBatch = parseEncodedFrames(sEncV);
+                if !sBatch.ok { return proofDetailedErr(sBatch.error); };
+                let noBridges: HashSet<String> = HashSet::new();
+                sKept = filterBridgeFrameIndices(sEncV, &sBatch.spans, &noBridges);
+                runValidatorFrameViews(&val.path, &val.verdictNs, cacheDir, sEncV, &sBatch.spans, &sKept, useFrameCache, prof, traceKeys, e0, true, &sMirRes.value)
+            };
+            if !sCheck.ok { return proofDetailedErr(sCheck.error); };
+            dWrP = storePreEncodeMarker(cacheDir, &val.verdictNs, &physMark);
+            dpEncP = profLog(prof, "val_phys_encode", tPhys);
+        } else {
+            dpHitP = profLog(prof, "val_phys_cache_hit", tPhys);
+        };
+    };
+    dpPhys = profLog(prof, "val_phys", tPhys);
+
+    prep = prepareProofView(linked.linkedProg.clone());
+    if !prep.ok { return proofDetailedErr(prep.error); };
+
+    allowNoteReplay = !hasSelected;
+    tSer = monotonicMs();
+    viewMirRes = if !e0.directE0 && !hasSelected { captureFullMir(&prep.view) } else { statusOk(String::new()) };
+    if !viewMirRes.ok { return proofDetailedErr(viewMirRes.error); };
+    progMark = if usePreEncodeCache {
+        progSha = if e0.directE0 { hashFullProgram(&prep.view) } else { sha256String(&viewMirRes.value) };
+        if size(&progSha.bytes) = 64 && (!linked.hasCore || size(&coreSelector.bytes) = 64) {
+            mode = if prep.mono { "prog-mono-v3-" } else { "prog-plain-v3-" };
+            // The physical proof view supplies the bridge set used to select logical frames.
+            progKey = mode.concat(transport).concatStr(progSha.asStr()).concatStr("-").concatStr(coreSelector.asStr());
+            verdictMarkerPath(cacheDir, &val.verdictNs, &progKey)
+        } else { String::new() }
+    } else { String::new() };
+    dpSer = profLog(prof, "val_prep_ser_sha", tSer);
+    if size(&progMark.bytes) = 0 || !isFile(&progMark) {
+        tEnc = monotonicMs();
+        if e0.directE0 {
+            eResp = callE0Direct(e0ReqEncode(compactProgramArena(prep.view), prep.mono, false));
+            dpEnc = profLog(prof, "val_encode", tEnc);
+            if !eResp.ok {
+                eMsg2 = if size(&eResp.error.bytes) > 0 {
+                    String::fromStr("Validation failed: the program uses a feature the Tersus validator does not model yet: ").concat(&eResp.error)
+                } else {
+                    String::fromStr("Validation failed: emitter worker failed during validation-encode")
+                };
+                return proofDetailedErr(eMsg2);
+            };
+            if size(&eResp.entries) = 0 {
+                return proofDetailedErr(String::fromStr("malformed validation encoder OK header"));
+            };
+            rawFrames = directEntriesToFrames(eResp.entries);
+            tRun = monotonicMs();
+            framesToCheck = filterBridgeFrames(rawFrames, &physBridges);
+            vCheck = runValidatorFramesDetailed(&val.path, &val.hash16, &val.verdictNs, cacheDir, framesToCheck, useFrameCache, prof, traceKeys, e0, prep.mono, &viewMirRes.value, allowNoteReplay, &linked.linkedProg, !hasSelected, allowNoteReplay);
+            dpRun = profLog(prof, "val_run", tRun);
+            if !vCheck.ok {
+                return ProofDetailedOut {
+                    ok: false,
+                    error: vCheck.error,
+                    uncachedFrames: vCheck.uncachedFrames,
+                    usedPool: vCheck.usedPool,
+                    noteReplayed: vCheck.noteReplayed
+                };
+            };
+            dWrV = storePreEncodeMarker(cacheDir, &val.verdictNs, &progMark);
+            return ProofDetailedOut {
+                ok: true,
+                error: String::new(),
+                uncachedFrames: vCheck.uncachedFrames,
+                usedPool: vCheck.usedPool,
+                noteReplayed: vCheck.noteReplayed
+            };
+        } else {
+            vN = size(&viewMirRes.value.bytes);
+            vCap = if vN <= 9223372036854775730 { vN + 64 } else { vN };
+            encReq = String { bytes: List::withCapacity(vCap) };
+            dV0 = encReq.pushStrView(if prep.mono { "pass validation-mono-encode\nprogram " } else { "pass validation-encode\nprogram " });
+            dV1 = pushIntDigits(&mut encReq, countNewlines(&viewMirRes.value));
+            dV2 = encReq.pushByte(toByte(10));
+            dV3 = encReq.pushStr(&viewMirRes.value);
+            enc = runE0(e0, &encReq, "validation-encode");
+            if !enc.ok { return proofDetailedErr("Validation failed: ".concatString(&enc.error)); };
+            encV = enc.value.asStr();
+            batch = parseEncodedFrames(encV);
+            dpEnc = profLog(prof, "val_encode", tEnc);
+            if !batch.ok { return proofDetailedErr(batch.error); };
+            tRun = monotonicMs();
+            keptIdx = filterBridgeFrameIndices(encV, &batch.spans, &physBridges);
+            vc1 = runValidatorFrameViews(&val.path, &val.verdictNs, cacheDir, encV, &batch.spans, &keptIdx, useFrameCache, prof, traceKeys, e0, prep.mono, &viewMirRes.value);
+            dpRun = profLog(prof, "val_run", tRun);
+            if !vc1.ok { return proofDetailedErr(vc1.error); };
+            dWrV = storePreEncodeMarker(cacheDir, &val.verdictNs, &progMark);
+            return ProofDetailedOut { ok: true, error: String::new(), uncachedFrames: 0, usedPool: false, noteReplayed: false };
+        };
+    } else {
+        dpHitV = profLog(prof, "val_prog_cache_hit", tSer);
+    };
+
+    return ProofDetailedOut { ok: true, error: String::new(), uncachedFrames: 0, usedPool: false, noteReplayed: false };
+};
+
+fn validateLinkedProgram(e0: &Worker, val: &ValInfo, cacheDir: &String, linked: &LinkOut, skipCache: Bool) -> ProofOut ~ {
+    d = validateLinkedProgramDetailed(e0, val, cacheDir, linked, skipCache);
+    return ProofOut { ok: d.ok, error: d.error };
+};
+
+// REQ-008: Build the validator from lib/validation/ and prove ALL THREE fresh sides before caching or trusting it.
+fn ensureValidator(tc: &Toolchain, f0: &Worker, e0: &Worker, forceFresh: Bool) -> ValInfo ~ {
+    return ensureValidatorEntry(tc, f0, e0, forceFresh, false);
+};
+
+fn ensureValidatorEntry(tc: &Toolchain, f0: &Worker, e0: &Worker, forceFresh: Bool, diagnostic: Bool) -> ValInfo ~ {
+    libDir = joinPathStr(&tc.repoDir, "lib");
+    dataDir = joinPathStr(&libDir, "data");
+    valDir = joinPathStr(&libDir, "validation");
+    valEntry = joinPathStr(&valDir, "driver.tersus");
+    if !isFile(&valEntry) {
+        return valErr("could not find validator source at ".concatString(&valEntry));
+    };
+    // Only these roots are eligible for the validator, and the key covers the exact snapshot it will check.
+    let valRoots: List<PkgRoot> = [PkgRoot { name: String::fromStr("data"), path: dataDir }];
+    valOpts = CaptureOpts { noPrelude: false, stdRoot: tc.stdRoot.clone(), pkgRoots: valRoots, catalog: String::new() };
+    stdSnap = buildStdSnapshot(&tc.stdRoot);
+    if !stdSnap.ok { return valErr("validator std capture failed: ".concatString(&stdSnap.error)); };
+    capVal = captureFileEntryWithRoots(&valOpts, &stdSnap, &valEntry, false);
+    if capVal.ok && diagnostic {
+        // Both entry bodies run in the validation module. Only the proof entry includes the formatter.
+        inspectPath = joinPathStr(&valDir, "inspect/driver.tersus");
+        inspect = readFileAll(&inspectPath);
+        if !inspect.ok { return valErr(String::fromStr("could not read proof diagnostic source")); };
+        capVal = captureOverlay(&capVal, &inspect.value);
+    };
+    if !capVal.ok { return valErr("validator capture failed: ".concatString(&capVal.error)); };
+    // The validator and runtime checks must consume the same captured std sources.
+    rtOpts = CaptureOpts { noPrelude: true, stdRoot: tc.stdRoot.clone(), pkgRoots: [], catalog: String::new() };
+    rtSrc = runtimeImportSource().toString();
+    capRt = captureSourceTextFromSnap(&rtOpts, &stdSnap, &rtSrc);
+    if !capRt.ok { return valErr("validator runtime capture failed: ".concatString(&capRt.error)); };
+    srcHash = sha256String(&capVal.request);
+    rtSrcHash = sha256String(&capRt.request);
+    e0Image = e0.exeIdentity();
+    e0H = e0Image.digest;
+    f0H = if f0.inproc && e0.inproc && e0Image.running { clone(e0H) } else { f0.exeIdentity().digest };
+    rtH = sha256FileStd(&tc.runtimeObj);
+    efH = sha256FileStd(&tc.entryFastObj);
+    clangH = sha256FileStd(&tc.clangPath);
+    if !f0H.ok || !e0H.ok || !rtH.ok || !efH.ok || !clangH.ok || size(&tc.entryFastSha.bytes) = 0 {
+        return valErr(String::fromStr("could not hash bootstrap artifacts for validator key"));
+    };
+    keyInput = String { bytes: List::withCapacity(640) };
+    dK0 = keyInput.pushStrView("val-v6\n");
+    dK1 = keyInput.pushStr(&srcHash);
+    dK2 = keyInput.pushByte(toByte(10));
+    dK3 = keyInput.pushStr(&rtSrcHash);
+    dK4 = keyInput.pushByte(toByte(10));
+    dK5 = keyInput.pushStr(&f0H.value);
+    dK6 = keyInput.pushByte(toByte(10));
+    dK7 = keyInput.pushStr(&e0H.value);
+    dK8 = keyInput.pushByte(toByte(10));
+    dK9 = keyInput.pushStr(&rtH.value);
+    dK10 = keyInput.pushByte(toByte(10));
+    dK11 = keyInput.pushStr(&tc.entryFastSha);
+    dK12 = keyInput.pushByte(toByte(10));
+    dK13 = keyInput.pushStr(&efH.value);
+    dK14 = keyInput.pushByte(toByte(10));
+    dK15 = keyInput.pushStr(&tc.clangPath);
+    dK16 = keyInput.pushByte(toByte(10));
+    dK17 = keyInput.pushStr(&clangH.value);
+    keySha = sha256String(&keyInput);
+    kLen = if size(&keySha.bytes) < 16 { size(&keySha.bytes) } else { 16 };
+    key16 = keySha.sub(0, kLen).toString();
+
+    valProfBuild = profileBuildEnabled();
+    valProfSuf = if valProfBuild { "-prof" } else { "" };
+    binName = String { bytes: List::withCapacity(18 + size(&key16.bytes) + valProfSuf.bytes.len) };
+    dB0 = binName.pushStrView(if diagnostic { "validator-proof-checked-" } else { "validator-checked-" });
+    dB1 = binName.pushStr(&key16);
+    dB2 = binName.pushStrView(valProfSuf);
+    certName = String { bytes: List::withCapacity(size(&binName.bytes) + 5) };
+    dC0 = certName.pushStr(&binName);
+    dC1 = certName.pushStrView(".cert");
+    candName = String::new();
+    dN0 = candName.pushStrView("validator-unchecked-");
+    dN1 = candName.pushStr(&key16);
+    dN2 = candName.pushStrView(valProfSuf);
+    dN3 = candName.pushByte(toByte(45));
+    dN4 = pushIntDigits(&mut candName, id());
+    valBin = joinPath(&tc.cacheDir, &binName);
+    certPath = joinPath(&tc.cacheDir, &certName);
+
+    if !forceFresh && isFile(&valBin) && isFile(&certPath) {
+        certRd = readFileAll(&certPath);
+        binSha = sha256FileStd(&valBin);
+        if certRd.ok && binSha.ok {
+            expectedPrefix = "checks-v5 ".concatString(&binSha.value);
+            if certRd.value.startsWith(expectedPrefix.asStr()) {
+                aud = auditElfPath(&valBin);
+                if aud.ok {
+                    return makeValInfo(valBin, &binSha.value, e0H.value);
+                };
+            };
+        };
+    };
+
+    valLinked = elaborateAndLink(f0, e0, capVal.request, capVal.hasStd);
+    if !valLinked.ok { return valErr("validator link failed: ".concatString(&valLinked.error)); };
+    if !valLinked.hasCore { return valErr(String::fromStr("validator link missing std::core")); };
+
+    valIr = lowerAndEmitFused(e0, valLinked.linkedProg.clone(), false, capVal.hasStd);
+    if !valIr.ok { return valErr("validator emit failed: ".concatString(&valIr.error)); };
+
+    candPath = joinPath(&tc.cacheDir, &candName);
+    mat = materializeExecutable(tc, valIr.ir, clone(candPath), valIr.hosted, false, String::fromStr("-O2"));
+    if !mat.ok { return valErr("validator link/audit failed: ".concatString(&mat.error)); };
+    candSha = sha256FileStd(&candPath);
+    if !candSha.ok { return valErr(String::fromStr("could not hash candidate validator")); };
+
+    emptyStr = String::new();
+    candVal = ValInfo { ok: true, error: String::new(), path: candPath.clone(), hash16: String::new(), verdictNs: String::new(), e0Sha: e0H.value.clone() };
+    s12 = validateLinkedProgram(e0, &candVal, &emptyStr, &valLinked, true);
+    if !s12.ok {
+        du = unlinkPath(&candPath);
+        return valErr("validator self-check failed (side 1/2): ".concatString(&s12.error));
+    };
+
+    rtLinked = elaborateAndLink(f0, e0, capRt.request, capRt.hasStd);
+    if !rtLinked.ok {
+        du = unlinkPath(&candPath);
+        return valErr("validator self-check side 3 link failed: ".concatString(&rtLinked.error));
+    };
+    s3 = validateLinkedProgram(e0, &candVal, &emptyStr, &rtLinked, true);
+    if !s3.ok {
+        du = unlinkPath(&candPath);
+        return valErr("validator self-check failed (side 3 runtime): ".concatString(&s3.error));
+    };
+
+    if !renamePath(&candPath, &valBin) {
+        du = unlinkPath(&candPath);
+        return valErr(String::fromStr("could not publish certified validator"));
+    };
+    certBody = String { bytes: List::withCapacity(11 + size(&candSha.value.bytes)) };
+    dCb0 = certBody.pushStrView("checks-v5 ");
+    dCb1 = certBody.pushStr(&candSha.value);
+    dCb2 = certBody.pushByte(toByte(10));
+    if !writeFileAtomic(&certPath, &certBody, 384) {
+        return valErr(String::fromStr("could not write validator certificate"));
+    };
+    return makeValInfo(valBin, &candSha.value, e0H.value);
+};

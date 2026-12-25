@@ -1,0 +1,1661 @@
+import std::cell { RefCell };
+import std::sys::mem { rtWordAddr, slotDumpSeq, threadModeDirectE0 };
+import std::core::storage { listDataAddr, listPopValue, listReplace };
+import std::sys::alloc { systemTrimHeap };
+import std::io { Cursor };
+import std::pool { FixedThreadPool, ThreadPool };
+import std::sync::channel { MpmcChannel, RecvResult };
+import std::process { id };
+import data::ast::ast { pushNode };
+import data::codec::codec { Token, pushIntDigits };
+import data::defs::defs { pushDefs };
+import data::meta::meta { pushFnMeta };
+import data::prof::prof { profAllocIsEnabled };
+import mir::full::full { FullFunction, FullProgram, FullRecord, programHasSendPack };
+import mir::full::handoff { E0DirectUnit, E0DirectReq, E0DirectResp, E0DirectPair, emptyE0DirectResp, e0ReqCheckOwnership, e0ReqProgram, e0ReqUnits, e0ReqEmit };
+import mir::full::read { noFull };
+import mir::full::tokens { name, pushTokenLine, textAt, textStrAt, tokenLine, word };
+import mir::full::write { outputFull, writeFull };
+import mir::ownership::mono { ownershipRows };
+import mir::ownership::refwrites { expandRefWrites };
+import mir::reachability::prune { pruneProgram };
+import mir::reader::reader { ghostProgramAt };
+import mir::writer::writer { writeProgramWithGhosts };
+import compiler::os { ExecOut, Sha256DigestBuf, Worker, absPath, countNewlines, ensureDir, getEnvStr, getExePath, isDir, isFile, joinPath, joinPathStr, monotonicMs, sha256BufFinish, sha256BufMaybeFlush, sha256BufNew, sha256FileStd, startWorker, trimAscii, trimAsciiStr, writeFileAtomic, callF0Worker, callE0Worker, StatusOut, parseNonNegInt, statusErr, statusOk };
+import compiler::capture { CaptureOpts, buildStdSnapshot, captureStdInventory, quoteWire };
+import compiler::handoff { ElaboratedUnit, parsePackageReplyHeader, parsePackageReplyNextBatch, parsePackageReplyText, parsePackageReplyTextWithIface };
+import compiler::receipt { LinkUnit, captureLinkReceiptExpect, checkLinkReceiptExpect, extractLangItems, programHasPackClosure };
+import compiler::backend { ParsedMir12, checkEraseScope, checkVerifyScope, completeErasedInstancesProgram, emitMirForEraseTo, emitMirForOwnershipTo, emitMirForVerifyTo, emitOwnedMir1ForEmitterTo, hasAnyGenericFn, hasExpandableWrites, hasExpandableWritesFn, mergeErasedProgram, parseMir12Text, parsedMir12Err, restoreMonoOwnershipText, restoreOwnershipProgram, withoutGenericProgram };
+import compiler::bootstrap { EmitUnitOpts, Toolchain, defaultEmitUnitOpts };
+import compiler::stdcache { ParsedFull, StdLibCache, WorkerCacheState, assembleStdCacheFiles, closeNeededStdCell, collectProgramStdModsCell, emptyStdCache, emptyWorkerCache, filterStdUnitsWithIface, findFirstUnloadedStdIdxCell, hasWordStdMod, hashDirTree, isStdCacheReady, loadStdCacheFromDisk, markF0StdLoaded, mergeCachedStdUnitsCell, parseFullText, parsedFullErr, preloadNeededStd, stdCacheDirName, stdCacheDisabled, stdCatalogModules };
+
+struct LinkOut {
+    pub ok: Bool,
+    pub error: String,
+    pub linkedMir: String,
+    pub linkedProg: FullProgram,
+    pub hasCore: Bool,
+    pub coreProg: FullProgram,
+    pub coreMir: String
+};
+impl Clone for LinkOut { };
+fn linkErr(msg: String) -> LinkOut ~ {
+    return LinkOut { ok: false, error: msg, linkedMir: String::new(), linkedProg: noFull(), hasCore: false, coreProg: noFull(), coreMir: String::new() };
+};
+fn profEnabled() -> Bool ~ {
+    ev = getEnvStr("TERSUS_PROFILE");
+    if ev.ok && ev.value.eqStr("1") {
+        da = profAllocIsEnabled();
+        return true;
+    };
+    return false;
+};
+fn dumpPassSanitizeCow<'a>(label: Str<'a>) -> CowStr<'a> from label ~ {
+    n = label.bytes.len;
+    allSafe = true;
+    for i in 0..n {
+        match label.get(i) {
+            48..=57 | 65..=90 | 97..=122 | 45 | 95 => { },
+            _ => { allSafe = false; },
+        };
+    };
+    if allSafe { return CowStr::Borrowed { value: label.sub(0, n) }; };
+    let out: List<Byte> = List::withCapacity(n);
+    for i in 0..n {
+        match label.get(i) {
+            b @ (48..=57 | 65..=90 | 97..=122 | 45 | 95) => { out.push(b); },
+            _ => { out.push(toByte(95)); },
+        };
+    };
+    return CowStr::Owned { value: String::fromBytes(out) };
+};
+fn maybeDumpPass<'a, 'b>(kind: Str<'a>, label: Str<'b>, body: &String) -> Int ~ {
+    ev = getEnvStr("TERSUS_DUMP_PASS_DIR");
+    if !ev.ok || size(&ev.value.bytes) = 0 { return 0; };
+    dir = ev.value;
+    if !ensureDir(&dir) { return 0; };
+    pid = id();
+    seq = intrinsic::atomicRmw64(rtWordAddr(slotDumpSeq()), 1, 1, 0) + 1;
+    safe = dumpPassSanitizeCow(label);
+    sv = safe.asStr();
+    fname = String { bytes: List::withCapacity(64) };
+    d0 = pushIntDigits(&mut fname, pid);
+    d1 = fname.pushByte(toByte(95));
+    d2 = pushIntDigits(&mut fname, seq);
+    d3 = fname.pushByte(toByte(95));
+    d4 = fname.pushStrView(kind);
+    d5 = fname.pushByte(toByte(95));
+    if sv.isEmpty() { d6 = fname.pushStrView("req"); } else { d6 = fname.pushStrView(sv); };
+    d7 = fname.pushStrView(".req");
+    path = joinPath(&dir, &fname);
+    dw = writeFileAtomic(&path, body, 384);
+    return 0;
+};
+fn forwardProfStderr(stderrText: &String) -> Int ~ {
+    if size(&stderrText.bytes) > 0 && profEnabled() {
+        d = stderrText.printError();
+    };
+    return 0;
+};
+fn profLog<'a>(prof: Bool, phase: Str<'a>, startMs: Int) -> Int ~ {
+    if !prof { return 0; };
+    dt = monotonicMs() - startMs;
+    line = String { bytes: List::withCapacity(64) };
+    d0 = line.pushStrView("[PROF] ");
+    d1 = line.pushStrView(phase);
+    d2 = line.pushStrView(": ");
+    d3 = pushIntDigits(&mut line, dt);
+    d4 = line.pushStrView("ms\n");
+    d5 = line.printError();
+    return 0;
+};
+fn profLogDur<'a>(prof: Bool, phase: Str<'a>, durMs: Int) -> Int ~ {
+    if !prof { return 0; };
+    line = String { bytes: List::withCapacity(64) };
+    d0 = line.pushStrView("[PROF] ");
+    d1 = line.pushStrView(phase);
+    d2 = line.pushStrView(": ");
+    d3 = pushIntDigits(&mut line, durMs);
+    d4 = line.pushStrView("ms\n");
+    d5 = line.printError();
+    return 0;
+};
+enum E0Opcode {
+    FinishLowered,
+    CheckSpawns,
+    LinkMergeCopies,
+    ValEncode,
+    FusedEmit,
+    PackOriginReplay,
+    CheckOwnership,
+};
+impl Clone for E0Opcode { };
+impl Copy for E0Opcode { };
+impl Eq for E0Opcode { };
+
+fn e0OpcodeInt(op: E0Opcode) -> Int [{ }] [{ }] {
+    match op {
+        E0Opcode::FinishLowered => { return 1; },
+        E0Opcode::CheckSpawns => { return 2; },
+        E0Opcode::LinkMergeCopies => { return 3; },
+        E0Opcode::ValEncode => { return 4; },
+        E0Opcode::FusedEmit => { return 6; },
+        E0Opcode::PackOriginReplay => { return 7; },
+        E0Opcode::CheckOwnership => { return 8; },
+    };
+};
+
+fn e0OpcodeShouldTrimHeap(op: Int) -> Bool [{ }] [{ }] {
+    return op = e0OpcodeInt(E0Opcode::LinkMergeCopies)
+        || op = e0OpcodeInt(E0Opcode::ValEncode)
+        || op = e0OpcodeInt(E0Opcode::FusedEmit)
+        || op = e0OpcodeInt(E0Opcode::CheckOwnership);
+};
+
+enum ValidatorMode {
+    VerifyPruned,
+    VerifyPackPruned,
+};
+impl Clone for ValidatorMode { };
+impl Copy for ValidatorMode { };
+impl Eq for ValidatorMode { };
+
+fn validatorModeInt(mode: ValidatorMode) -> Int [{ }] [{ }] {
+    match mode {
+        ValidatorMode::VerifyPruned => { return 1; },
+        ValidatorMode::VerifyPackPruned => { return 2; },
+    };
+};
+fn hashTokenLine(h: &mut Sha256DigestBuf, ts: &List<Token>) -> Int writes(h) ~ {
+    d0 = pushTokenLine(&mut (*h).chunk, ts);
+    d1 = (*h).chunk.pushByte(toByte(10));
+    return sha256BufMaybeFlush(h);
+};
+fn hashRecordList<'a>(h: &mut Sha256DigestBuf, tag: Str<'a>, rows: &List<FullRecord>) -> Int writes(h) ~ {
+    d0 = (*h).chunk.pushStrView(tag);
+    d1 = pushIntDigits(&mut (*h).chunk, size(rows));
+    d2 = (*h).chunk.pushByte(toByte(10));
+    for r in rows {
+        d3 = hashTokenLine(h, &r.tokens);
+    };
+    return sha256BufMaybeFlush(h);
+};
+fn hashFullFunction(h: &mut Sha256DigestBuf, f: &FullFunction) -> Int writes(h) ~ {
+    d0 = hashTokenLine(h, &f.header);
+    d1 = pushFnMeta(&mut (*h).chunk, &f.meta);
+    d2 = (*h).chunk.pushByte(toByte(10));
+    d3 = hashTokenLine(h, &f.spec);
+    d4 = hashTokenLine(h, &f.env);
+    d5 = hashRecordList(h, "L ", &f.locals);
+    d6 = hashRecordList(h, "P ", &f.loops);
+    for b in &f.blocks {
+        d7 = (*h).chunk.pushStrView("B ");
+        d8 = pushIntDigits(&mut (*h).chunk, b.id);
+        d9 = (*h).chunk.pushByte(toByte(10));
+        for ln in &b.lines {
+            d10 = hashTokenLine(h, ln);
+        };
+    };
+    return sha256BufMaybeFlush(h);
+};
+fn hashFullProgram(p: &FullProgram) -> String ~ {
+    h = sha256BufNew();
+    d0 = h.chunk.pushStrView("prog-sha-v1\n");
+    d1 = h.chunk.pushStrView(if p.checked { "checked 1\n" } else { "checked 0\n" });
+    d2 = pushDefs(&mut h.chunk, &p.defs);
+    d3 = sha256BufMaybeFlush(&mut h);
+    d4 = hashRecordList(&mut h, "T ", &p.types);
+    d5 = hashRecordList(&mut h, "G ", &p.generics);
+    d6 = hashRecordList(&mut h, "I ", &p.invariants);
+    d7 = hashRecordList(&mut h, "B ", &p.bounded);
+    d8 = hashRecordList(&mut h, "BF ", &p.boundedFacts);
+    d9 = hashRecordList(&mut h, "IN ", &p.instances);
+    d10 = hashRecordList(&mut h, "GT ", &p.ghostTypes);
+    d11 = hashRecordList(&mut h, "GF ", &p.ghostFns);
+    d12 = hashRecordList(&mut h, "AT ", &p.assocTypes);
+    d13 = hashRecordList(&mut h, "OE ", &p.ownedElems);
+    d14 = hashRecordList(&mut h, "OW ", &p.ownership);
+    for sh in &p.shared {
+        d15 = hashTokenLine(&mut h, sh);
+    };
+    d16 = h.chunk.pushStrView("F ");
+    d17 = pushIntDigits(&mut h.chunk, size(&p.functions));
+    d18 = h.chunk.pushByte(toByte(10));
+    for f in &p.functions {
+        d19 = hashFullFunction(&mut h, f);
+    };
+    d20 = hashFullFunction(&mut h, &p.entry);
+    for tr in &p.trailer {
+        d21 = hashTokenLine(&mut h, tr);
+    };
+    d22 = h.chunk.pushStrView("A ");
+    d23 = pushIntDigits(&mut h.chunk, size(&p.arena));
+    d24 = h.chunk.pushByte(toByte(10));
+    for ai in 0..size(&p.arena) {
+        d25 = pushNode(&mut h.chunk, &get(p.arena, ai));
+        d26 = h.chunk.pushByte(toByte(10));
+        d27 = sha256BufMaybeFlush(&mut h);
+    };
+    return sha256BufFinish(&mut h);
+};
+fn captureFullMir(p: &FullProgram) -> StatusOut ~ {
+    out = outputFull(p);
+    cur = Cursor::new([]);
+    r = writeFull(&mut cur, &out);
+    if r is Result::Err { return statusErr(String::fromStr("could not serialize MIR")); };
+    return statusOk(String::fromBytes(cur.intoInner()));
+};
+fn captureErasePrep(p: &FullProgram) -> StatusOut ~ {
+    why = checkEraseScope(p);
+    if size(&why.bytes) > 0 { return statusErr(why); };
+    cur = Cursor::new([]);
+    match emitMirForEraseTo(&mut cur, p) {
+        Result::Err { error } => { return statusErr(error); },
+        Result::Ok { value: _ } => { },
+    };
+    return statusOk(String::fromBytes(cur.intoInner()));
+};
+fn captureOwnershipPrep(p: &FullProgram) -> StatusOut ~ {
+    cur = Cursor::new([]);
+    match emitMirForOwnershipTo(&mut cur, p) {
+        Result::Err { error } => { return statusErr(error); },
+        Result::Ok { value: _ } => { },
+    };
+    return statusOk(String::fromBytes(cur.intoInner()));
+};
+fn captureVerifyPrep(p: &FullProgram) -> StatusOut ~ {
+    why = checkVerifyScope(p);
+    if size(&why.bytes) > 0 { return statusErr(why); };
+    cur = Cursor::new([]);
+    match emitMirForVerifyTo(&mut cur, p) {
+        Result::Err { error } => { return statusErr(error); },
+        Result::Ok { value: _ } => { },
+    };
+    return statusOk(String::fromBytes(cur.intoInner()));
+};
+fn captureEmitPrep(p: &FullProgram) -> StatusOut ~ {
+    why = checkVerifyScope(p);
+    if size(&why.bytes) > 0 { return statusErr(why); };
+    cur = Cursor::new([]);
+    match emitOwnedMir1ForEmitterTo(&mut cur, p) {
+        Result::Err { error } => { return statusErr(error); },
+        Result::Ok { value: _ } => { },
+    };
+    return statusOk(String::fromBytes(cur.intoInner()));
+};
+fn runE0<'a>(e0: &Worker, body: &String, label: Str<'a>) -> StatusOut ~ {
+    dd = maybeDumpPass("em", label, body);
+    return runE0WithoutDump(e0, body, label);
+};
+fn runE0WithoutDump<'a>(e0: &Worker, body: &String, label: Str<'a>) -> StatusOut ~ {
+    res = callE0Worker(e0, body);
+    if !res.ok { return statusErr("emitter worker failed during ".concat(label)); };
+    if res.code != 0 {
+        if size(&res.stderr.bytes) > 0 { return statusErr(trimAscii(&res.stderr)); };
+        errMsg = String { bytes: List::withCapacity(28 + label.bytes.len) };
+        dE0 = errMsg.pushStrView("emitter pass ");
+        dE1 = errMsg.pushStrView(label);
+        dE2 = errMsg.pushStrView(" exited nonzero");
+        return statusErr(errMsg);
+    };
+    dp = forwardProfStderr(&res.stderr);
+    return statusOk(res.stdout);
+};
+fn buildCheckSpawnsReq(mir: &String) -> String ~ {
+    n = size(&mir.bytes);
+    cap = if n <= 9223372036854775750 { n + 48 } else { n };
+    out = String { bytes: List::withCapacity(cap) };
+    d0 = out.pushStrView("pass check-spawns\nprogram ");
+    d1 = pushIntDigits(&mut out, countNewlines(mir));
+    d2 = out.pushByte(toByte(10));
+    d3 = out.pushStr(mir);
+    return out;
+};
+fn buildFinishLoweredReq(mir: &String, keepPositions: Bool) -> String ~ {
+    n = size(&mir.bytes);
+    cap = if n <= 9223372036854775750 { n + 48 } else { n };
+    out = String { bytes: List::withCapacity(cap) };
+    d0 = out.pushStrView(if keepPositions { "pass finish-lowered keep-positions\nprogram " } else { "pass finish-lowered\nprogram " });
+    d1 = pushIntDigits(&mut out, countNewlines(mir));
+    d2 = out.pushByte(toByte(10));
+    d3 = out.pushStr(mir);
+    return out;
+};
+fn lptUnitOrder(units: &List<ElaboratedUnit>) -> List<Int> ~ {
+    total = size(units);
+    let order: List<Int> = [];
+    let sizes: List<Int> = [];
+    for i in 0..total {
+        order.push(i);
+        u = get(units, i);
+        sizes.push(size(&u.program.functions));
+    };
+    if total <= 1 || size(&order) != total || size(&sizes) != total { return order; };
+    oi = 1;
+    while oi < total [{ affirm oi >= 1; affirm oi <= total; affirm size(order) = total; affirm size(sizes) = total; }] ~ {
+        keyIdx = get(&order, oi);
+        keySz = if keyIdx >= 0 && keyIdx < total { get(&sizes, keyIdx) } else { 0 };
+        oj = oi;
+        shifting = true;
+        while oj > 0 && shifting [{ affirm oj >= 0; affirm oj <= oi; affirm oi < total; affirm size(order) = total; affirm size(sizes) = total; }] ~ {
+            prevIdx = get(&order, oj - 1);
+            prevSz = if prevIdx >= 0 && prevIdx < total { get(&sizes, prevIdx) } else { 0 };
+            if prevSz < keySz {
+                order.set(oj, prevIdx);
+                oj = oj - 1;
+            } else {
+                shifting = false;
+            };
+        };
+        order.set(oj, keyIdx);
+        oi = oi + 1;
+    };
+    return order;
+};
+fn finishWorkersCount(nUnits: Int) -> Int ~ {
+    workers = 4;
+    wEnv = getEnvStr("TERSUS_FINISH_WORKERS");
+    if wEnv.ok && size(&wEnv.value.bytes) > 0 {
+        wp = parseNonNegInt(&wEnv.value);
+        if wp.ok && wp.value >= 1 && wp.value <= 16 { workers = wp.value; };
+    };
+    if workers > nUnits { return nUnits; };
+    return workers;
+};
+
+// Zero-copy typed synchronous call into emitter (E1) via @__tersus_unit_e0_direct.
+// Runs directly on caller's thread with zero serialization, zero thread spawn, and zero futexes.
+fn callE0Direct(req: E0DirectReq) -> E0DirectResp ~ {
+    op = req.op;
+    let boxList: List<Box<E0DirectPair>> = [Box::new(E0DirectPair { req: req, resp: emptyE0DirectResp() })];
+    slotPtr = listDataAddr(&mut boxList);
+    dCall = intrinsic::threadJoin(slotPtr, threadModeDirectE0());
+    if size(&boxList) = 0 { return emptyE0DirectResp(); };
+    (rem, resBox) = listPopValue(boxList);
+    E0DirectPair { req: unusedReq, resp: resp } = Box::unbox(resBox);
+    if !resp.ok && size(&resp.error.bytes) = 0 {
+        resp.error = String::fromStr("direct E0 entry unavailable");
+    };
+    if e0OpcodeShouldTrimHeap(op) {
+        dTr = systemTrimHeap();
+    };
+    return resp;
+};
+
+fn selectedTransportError(e0: &Worker) -> String ~ {
+    dumpEnv = getEnvStr("TERSUS_DUMP_PASS_DIR");
+    if dumpEnv.ok && size(&dumpEnv.value.bytes) > 0 {
+        return String::fromStr("selected imports do not support dump mode (TERSUS_DUMP_PASS_DIR)");
+    };
+    inprocEnv = getEnvStr("TERSUS_INPROC_WORKERS");
+    if inprocEnv.ok && inprocEnv.value.eqStr("0") {
+        return String::fromStr("selected imports do not support TERSUS_INPROC_WORKERS=0 (direct E0 required)");
+    };
+    if !e0.directE0 {
+        return String::fromStr("selected imports require same-binary direct E0 dispatch (cross-binary workers are unsupported)");
+    };
+    return String::new();
+};
+
+fn unitsHaveSelected(units: &List<ElaboratedUnit>) -> Bool ~ {
+    for u in units {
+        if size(&u.program.selected) > 0 { return true; };
+    };
+    return false;
+};
+
+fn progsHaveSelected(progs: &List<FullProgram>) -> Bool ~ {
+    for p in progs {
+        if size(&p.selected) > 0 { return true; };
+    };
+    return false;
+};
+
+
+struct FinishUnitsOut { ok: Bool, error: String, mirs: List<String>, progs: List<FullProgram>, hasProgs: Bool };
+
+fn takeUnitProgram(units: &mut List<ElaboratedUnit>, idx: Int) -> FullProgram writes(units) ~ {
+    cur = mem::replace(units, []);
+    if idx < 0 || idx >= size(&cur) {
+        d0 = mem::replace(units, cur);
+        return noFull();
+    };
+    emptyUnit = ElaboratedUnit { pkg: String::new(), hasSub: false, sub: String::new(), program: noFull(), loweringStd: [], ifaceLines: [] };
+    (cur2, u) = listReplace(cur, idx, emptyUnit);
+    prog = mem::replace(&mut u.program, noFull());
+    (cur3, ignoredEmpty) = listReplace(cur2, idx, u);
+    d1 = mem::replace(units, cur3);
+    return prog;
+};
+
+fn finishUnitsSeq(e0: &Worker, units: &mut List<ElaboratedUnit>, keepPositions: Bool) -> FinishUnitsOut ~ {
+    nUnits = size(units);
+    let empty: List<String> = [];
+    let emptyP: List<FullProgram> = [];
+    if unitsHaveSelected(units) {
+        tErr = selectedTransportError(e0);
+        if size(&tErr.bytes) > 0 {
+            return FinishUnitsOut { ok: false, error: tErr, mirs: empty, progs: emptyP, hasProgs: false };
+        };
+    };
+    if e0.directE0 && !keepPositions {
+        let outP: List<FullProgram> = List::withCapacity(nUnits);
+        for i in 0..nUnits {
+            prog = takeUnitProgram(units, i);
+            req = e0ReqProgram(e0OpcodeInt(E0Opcode::FinishLowered), prog);
+            resp = callE0Direct(req);
+            if !resp.ok { return FinishUnitsOut { ok: false, error: "Lowering failed: ".concatString(&resp.error), mirs: empty, progs: emptyP, hasProgs: false }; };
+            outP.push(resp.program);
+        };
+        return FinishUnitsOut { ok: true, error: String::new(), mirs: empty, progs: outP, hasProgs: true };
+    };
+    let out: List<String> = List::withCapacity(nUnits);
+    for i in 0..nUnits {
+        if i < size(units) {
+            u = &get(*units, i);
+            uMir = captureFullMir(&(*u).program);
+            if !uMir.ok { return FinishUnitsOut { ok: false, error: uMir.error, mirs: empty, progs: emptyP, hasProgs: false }; };
+            finReq = buildFinishLoweredReq(&uMir.value, keepPositions);
+            fin = runE0(e0, &finReq, "finish-lowered");
+            if !fin.ok { return FinishUnitsOut { ok: false, error: "Lowering failed: ".concatString(&fin.error), mirs: empty, progs: emptyP, hasProgs: false }; };
+            out.push(fin.value);
+        };
+    };
+    return FinishUnitsOut { ok: true, error: String::new(), mirs: out, progs: emptyP, hasProgs: false };
+};
+struct FinishWork {
+    pub idx: Int,
+    pub req: String,
+    pub prog: FullProgram,
+};
+
+struct FinishItem {
+    pub idx: Int,
+    pub ok: Bool,
+    pub error: String,
+    pub mir: String,
+    pub prog: FullProgram,
+    pub hasProg: Bool,
+    pub workerDone: Bool,
+};
+
+struct DrainFinishOut {
+    pub ok: Bool,
+    pub error: String,
+    pub drained: Int,
+};
+
+fn runFinishThreadWorker(exePath: &String, useDirectE0: Bool, workCh: MpmcChannel<FinishWork>, resCh: MpmcChannel<FinishItem>) -> Int ~ {
+    doneMsg = FinishItem { idx: 0 - 1, ok: true, error: String::new(), mir: String::new(), prog: noFull(), hasProg: false, workerDone: true };
+    if useDirectE0 {
+        while let RecvResult::Value { value: item } = workCh.recv() ~ {
+            req = e0ReqProgram(e0OpcodeInt(E0Opcode::FinishLowered), item.prog);
+            resp = callE0Direct(req);
+            if !resp.ok {
+                dSd1 = resCh.send(FinishItem { idx: item.idx, ok: false, error: "Lowering failed: ".concatString(&resp.error), mir: String::new(), prog: noFull(), hasProg: false, workerDone: false });
+            } else {
+                dSd2 = resCh.send(FinishItem { idx: item.idx, ok: true, error: String::new(), mir: String::new(), prog: resp.program, hasProg: true, workerDone: false });
+            };
+        };
+        dDoneD = resCh.send(doneMsg);
+        return 0;
+    };
+    cw = startWorker(exePath, false);
+    if !cw.ok {
+        // Do not drain or poison workCh so other healthy workers can still process all units.
+        dDone0 = resCh.send(doneMsg);
+        return 1;
+    };
+    while let RecvResult::Value { value: item } = workCh.recv() ~ {
+        fin = runE0(&cw, &item.req, "finish-lowered");
+        if !fin.ok {
+            dS2 = resCh.send(FinishItem { idx: item.idx, ok: false, error: "Lowering failed: ".concatString(&fin.error), mir: String::new(), prog: noFull(), hasProg: false, workerDone: false });
+        } else {
+            dS3 = resCh.send(FinishItem { idx: item.idx, ok: true, error: String::new(), mir: fin.value, prog: noFull(), hasProg: false, workerDone: false });
+        };
+    };
+    dDone1 = resCh.send(doneMsg);
+    return 0;
+};
+
+fn submitFinishWorker(pool: &FixedThreadPool, wExe: String, useDirect: Bool, wIn: MpmcChannel<FinishWork>, wOut: MpmcChannel<FinishItem>) -> Bool ~ {
+    let task: ClosureOnce<fn() -> Int> = move fn(self) -> Int ~ {
+        return runFinishThreadWorker(&wExe, useDirect, wIn, wOut);
+    };
+    return pool.execute(task) is Result::Ok;
+};
+
+fn drainTextFinishWork(e0: &Worker, workCh: &MpmcChannel<FinishWork>, out: &mut List<String>) -> DrainFinishOut ~ {
+    drained = 0;
+    while let RecvResult::Value { value: item } = workCh.recv() ~ {
+        fin = runE0(e0, &item.req, "finish-lowered");
+        if !fin.ok {
+            return DrainFinishOut { ok: false, error: "Lowering failed: ".concatString(&fin.error), drained: drained };
+        };
+        if item.idx >= 0 && item.idx < size(out) {
+            out.set(item.idx, fin.value);
+        };
+        drained = drained + 1;
+    };
+    return DrainFinishOut { ok: true, error: String::new(), drained: drained };
+};
+
+fn drainDirectFinishWork(workCh: &MpmcChannel<FinishWork>, outP: &mut List<FullProgram>) -> DrainFinishOut ~ {
+    drained = 0;
+    while let RecvResult::Value { value: item } = workCh.recv() ~ {
+        resp = callE0Direct(e0ReqProgram(e0OpcodeInt(E0Opcode::FinishLowered), item.prog));
+        if !resp.ok {
+            return DrainFinishOut { ok: false, error: "Lowering failed: ".concatString(&resp.error), drained: drained };
+        };
+        if item.idx >= 0 && item.idx < size(outP) {
+            outP.set(item.idx, resp.program);
+        };
+        drained = drained + 1;
+    };
+    return DrainFinishOut { ok: true, error: String::new(), drained: drained };
+};
+
+fn runFinishUnitsPool(e0: &Worker, units: &mut List<ElaboratedUnit>, workers: Int) -> FinishUnitsOut ~ {
+    nUnits = size(units);
+    let empty: List<String> = [];
+    let emptyP: List<FullProgram> = [];
+    if unitsHaveSelected(units) {
+        tErr = selectedTransportError(e0);
+        if size(&tErr.bytes) > 0 {
+            return FinishUnitsOut { ok: false, error: tErr, mirs: empty, progs: emptyP, hasProgs: false };
+        };
+    };
+    if nUnits <= 0 || workers <= 1 { return finishUnitsSeq(e0, units, false); };
+
+    useDirect = e0.directE0;
+    order = lptUnitOrder(units);
+    let workCh: MpmcChannel<FinishWork> = MpmcChannel::bounded(nUnits);
+    let resCh: MpmcChannel<FinishItem> = MpmcChannel::bounded(nUnits + workers);
+    pushed = 0;
+    for pos in 0..size(&order) {
+        idx = get(&order, pos);
+        if idx >= 0 && idx < size(units) {
+            if useDirect {
+                prog = takeUnitProgram(units, idx);
+                dPd = workCh.send(FinishWork { idx: idx, req: String::new(), prog: prog });
+            } else {
+                prog = takeUnitProgram(units, idx);
+                uMir = captureFullMir(&prog);
+                if !uMir.ok { return FinishUnitsOut { ok: false, error: uMir.error, mirs: empty, progs: emptyP, hasProgs: false }; };
+                finReq = buildFinishLoweredReq(&uMir.value, false);
+                dP = workCh.send(FinishWork { idx: idx, req: finReq, prog: noFull() });
+            };
+            pushed = pushed + 1;
+        };
+    };
+    dTrimFin = systemTrimHeap();
+    dCloseWork = workCh.close();
+
+    let out: List<String> = [];
+    let outP: List<FullProgram> = [];
+    if useDirect {
+        for zi in 0..nUnits { outP.push(noFull()); };
+    } else {
+        for zi in 0..nUnits { out.push(String::new()); };
+    };
+
+    pool = FixedThreadPool::new(workers, workers);
+    launched = 0;
+    for w in 0..workers {
+        if submitFinishWorker(&pool, e0.exePath.clone(), useDirect, workCh.share(), resCh.share()) {
+            launched = launched + 1;
+        };
+    };
+    if launched = 0 {
+        dSh0 = pool.shutdown();
+        if useDirect {
+            dr0 = drainDirectFinishWork(&workCh, &mut outP);
+            if !dr0.ok { return FinishUnitsOut { ok: false, error: dr0.error, mirs: empty, progs: emptyP, hasProgs: false }; };
+            return FinishUnitsOut { ok: true, error: String::new(), mirs: empty, progs: outP, hasProgs: true };
+        };
+        drT0 = drainTextFinishWork(e0, &workCh, &mut out);
+        if !drT0.ok { return FinishUnitsOut { ok: false, error: drT0.error, mirs: empty, progs: emptyP, hasProgs: false }; };
+        return FinishUnitsOut { ok: true, error: String::new(), mirs: out, progs: emptyP, hasProgs: false };
+    };
+
+    allOk = true;
+    firstErr = String::new();
+    activeWorkers = launched;
+    received = 0;
+    while activeWorkers > 0 [{ affirm activeWorkers >= 0; affirm received >= 0; }] ~ {
+        match resCh.recv() {
+            RecvResult::Value { value: it } => {
+                if it.workerDone {
+                    activeWorkers = activeWorkers - 1;
+                } else {
+                    received = received + 1;
+                    if !it.ok {
+                        if allOk {
+                            allOk = false;
+                            firstErr = if size(&it.error.bytes) > 0 { it.error } else { String::fromStr("finish-lowered worker failed") };
+                        };
+                    } else if useDirect {
+                        if it.idx >= 0 && it.idx < size(&outP) { outP.set(it.idx, it.prog); };
+                    } else if it.idx >= 0 && it.idx < size(&out) {
+                        out.set(it.idx, it.mir);
+                    };
+                };
+            },
+            RecvResult::Closed => {
+                if allOk {
+                    allOk = false;
+                    firstErr = String::fromStr("finish-lowered channel closed unexpectedly");
+                };
+                activeWorkers = 0;
+            },
+        };
+    };
+    dSh = pool.shutdown();
+    if !allOk {
+        return FinishUnitsOut { ok: false, error: firstErr, mirs: empty, progs: emptyP, hasProgs: false };
+    };
+    if received < pushed {
+        if useDirect {
+            dr1 = drainDirectFinishWork(&workCh, &mut outP);
+            if !dr1.ok { return FinishUnitsOut { ok: false, error: dr1.error, mirs: empty, progs: emptyP, hasProgs: false }; };
+            if received + dr1.drained < pushed {
+                return FinishUnitsOut { ok: false, error: String::fromStr("finish-lowered worker stopped early"), mirs: empty, progs: emptyP, hasProgs: false };
+            };
+            return FinishUnitsOut { ok: true, error: String::new(), mirs: empty, progs: outP, hasProgs: true };
+        };
+        drT1 = drainTextFinishWork(e0, &workCh, &mut out);
+        if !drT1.ok { return FinishUnitsOut { ok: false, error: drT1.error, mirs: empty, progs: emptyP, hasProgs: false }; };
+        if received + drT1.drained < pushed {
+            return FinishUnitsOut { ok: false, error: String::fromStr("finish-lowered worker stopped early"), mirs: empty, progs: emptyP, hasProgs: false };
+        };
+        return FinishUnitsOut { ok: true, error: String::new(), mirs: out, progs: emptyP, hasProgs: false };
+    };
+    if useDirect {
+        return FinishUnitsOut { ok: true, error: String::new(), mirs: empty, progs: outP, hasProgs: true };
+    };
+    return FinishUnitsOut { ok: true, error: String::new(), mirs: out, progs: emptyP, hasProgs: false };
+};
+
+fn finishUnitsParallel(e0: &Worker, units: &mut List<ElaboratedUnit>) -> FinishUnitsOut ~ {
+    nUnits = size(units);
+    workers = finishWorkersCount(nUnits);
+    if nUnits < 4 || workers <= 1 || size(&e0.exePath.bytes) = 0 {
+        return finishUnitsSeq(e0, units, false);
+    };
+    return runFinishUnitsPool(e0, units, workers);
+};
+
+fn renderFinishedProgsToMirs(progs: &List<FullProgram>) -> (Bool, List<String>) ~ {
+    let out: List<String> = [];
+    for si in 0..size(progs) {
+        cm = captureFullMir(get(progs, si));
+        if !cm.ok { return (false, []); };
+        out.push(cm.value);
+    };
+    return (true, out);
+};
+
+fn buildStdCacheOnDisk(tc: &Toolchain, stdAbs: String, cacheDir: String, f0: &Worker, e0: &Worker) -> StdLibCache ~ {
+    snap = buildStdSnapshot(&stdAbs);
+    if !snap.ok { return emptyStdCache(); };
+    modules = stdCatalogModules(&snap);
+    if size(&modules) = 0 { return emptyStdCache(); };
+    opts = CaptureOpts { noPrelude: false, stdRoot: stdAbs.clone(), pkgRoots: [], catalog: String::new() };
+    cap = captureStdInventory(&opts, &snap, &modules);
+    if !cap.ok { return emptyStdCache(); };
+    dd0 = maybeDumpPass("fe", "std-cache", &cap.request);
+    f0Res = callF0Worker(f0, &cap.request);
+    dp0s = forwardProfStderr(&f0Res.stderr);
+    if !f0Res.ok || (f0Res.code != 0 && size(&f0Res.stdout.bytes) = 0) { return emptyStdCache(); };
+    parsed = parsePackageReplyTextWithIface(&f0Res.stdout, true);
+    if !parsed.ok { return emptyStdCache(); };
+
+    stdUnits = filterStdUnitsWithIface(&parsed.units);
+    nStd = size(&stdUnits);
+    if nStd = 0 { return emptyStdCache(); };
+
+    finAll = finishUnitsParallel(e0, &mut stdUnits);
+    if !finAll.ok { return emptyStdCache(); };
+    let stdMirs: List<String> = [];
+    if finAll.hasProgs {
+        if size(&finAll.progs) != nStd { return emptyStdCache(); };
+        (okR, rMirs) = renderFinishedProgsToMirs(&finAll.progs);
+        if !okR { return emptyStdCache(); };
+        stdMirs = rMirs;
+    } else {
+        if size(&finAll.mirs) != nStd { return emptyStdCache(); };
+        stdMirs = finAll.mirs;
+    };
+
+    mirDir = joinPathStr(&cacheDir, "mir");
+    if !ensureDir(&cacheDir) || !ensureDir(&mirDir) { return emptyStdCache(); };
+
+    built = assembleStdCacheFiles(&stdUnits, &stdMirs, &mirDir, e0.directE0);
+    if !built.ok { return emptyStdCache(); };
+
+    nm = size(&built.mirPaths);
+    mi = 0;
+    while mi < nm ~ {
+        if mi >= 0 && mi < size(&built.mirPaths) && mi < size(&built.mirBodies) {
+            if !writeFileAtomic(&get(built.mirPaths, mi), &get(built.mirBodies, mi), 420) {
+                return emptyStdCache();
+            };
+        };
+        mi = mi + 1;
+    };
+
+    cpPath = joinPathStr(&cacheDir, "catalog-put.txt");
+    cuPath = joinPathStr(&cacheDir, "catalog-use.txt");
+    mnPath = joinPathStr(&cacheDir, "manifest.txt");
+    rdPath = joinPathStr(&cacheDir, "READY");
+    if !writeFileAtomic(&cpPath, &built.catPut, 420) { return emptyStdCache(); };
+    if !writeFileAtomic(&cuPath, &built.catUse, 420) { return emptyStdCache(); };
+    if !writeFileAtomic(&mnPath, &built.manifest, 420) { return emptyStdCache(); };
+    if !writeFileAtomic(&rdPath, String::fromStr("ok\n"), 420) { return emptyStdCache(); };
+
+    return StdLibCache {
+        ready: true,
+        stdAbs: stdAbs,
+        cacheDir: cacheDir,
+        catalogPut: built.catPut,
+        catalogUse: built.catUse,
+        units: built.units,
+        modIndex: built.modIndex
+    };
+};
+
+fn ensureStdCache(tc: &Toolchain, toolBin: &String, f0: &Worker, e0: &Worker, skipCache: Bool) -> StdLibCache ~ {
+    if skipCache || stdCacheDisabled() { return emptyStdCache(); };
+    stdAbs = absPath(&tc.stdRoot);
+    if !isDir(&stdAbs) { return emptyStdCache(); };
+    stdHash = hashDirTree(clone(stdAbs));
+    binHash = sha256FileStd(toolBin);
+    if !binHash.ok || size(&stdHash.bytes) = 0 { return emptyStdCache(); };
+    cName = stdCacheDirName(&stdHash, &binHash.value);
+    cacheDir = joinPath(&tc.cacheDir, &cName);
+    disk = loadStdCacheFromDisk(clone(stdAbs), clone(cacheDir));
+    if disk.ready { return disk; };
+    return buildStdCacheOnDisk(tc, stdAbs, cacheDir, f0, e0);
+};
+
+fn prewarmStdCache(tc: &Toolchain, toolBin: &String) -> Int ~ {
+    if stdCacheDisabled() { return 0; };
+    stdAbs = absPath(&tc.stdRoot);
+    if !isDir(&stdAbs) { return 0; };
+    stdHash = hashDirTree(clone(stdAbs));
+    binHash = sha256FileStd(toolBin);
+    if !binHash.ok || size(&stdHash.bytes) = 0 { return 0; };
+    cName = stdCacheDirName(&stdHash, &binHash.value);
+    cacheDir = joinPath(&tc.cacheDir, &cName);
+    rdy = joinPathStr(&cacheDir, "READY");
+    if isFile(&rdy) { return 0; };
+    fW = startWorker(toolBin, true);
+    if !fW.ok { return 0; };
+    eW = startWorker(toolBin, false);
+    if !eW.ok { return 0; };
+    dBuilt = buildStdCacheOnDisk(tc, stdAbs, cacheDir, &fW, &eW);
+    return 0;
+};
+
+struct ParsedFinUnits {
+    pub ok: Bool,
+    pub error: String,
+    pub libUnits: List<LinkUnit>,
+    pub libProgs: List<FullProgram>,
+    pub libMirs: List<String>,
+    pub libKeys: List<String>,
+    pub userUnits: List<LinkUnit>,
+    pub userProgs: List<FullProgram>,
+    pub userMirs: List<String>,
+    pub hasCore: Bool,
+    pub coreProg: FullProgram,
+    pub coreMir: String,
+    pub returnedStd: HashSet<String>,
+    pub neededStd: HashSet<String>
+};
+fn parsedFinUnitsErr(msg: String) -> ParsedFinUnits ~ {
+    return ParsedFinUnits {
+        ok: false, error: msg, libUnits: [], libProgs: [], libMirs: [], libKeys: [],
+        userUnits: [], userProgs: [], userMirs: [], hasCore: false, coreProg: noFull(), coreMir: String::new(),
+        returnedStd: HashSet::new(), neededStd: HashSet::new()
+    };
+};
+fn parseFinishedUnitsSync(parsedUnits: &List<ElaboratedUnit>, finMirs: &List<String>, hasCompilerStd: Bool, useStd: Bool, sc: &RefCell<StdLibCache>) -> ParsedFinUnits ~ {
+    let libUnits: List<LinkUnit> = [];
+    let libMirs: List<String> = [];
+    let libKeys: List<String> = [];
+    let userUnits: List<LinkUnit> = [];
+    let userMirs: List<String> = [];
+    hasCore = false;
+    coreProg = noFull();
+    coreMir = String::new();
+    let returnedStd: HashSet<String> = HashSet::new();
+    let neededStd: HashSet<String> = HashSet::new();
+    nParsed = size(parsedUnits);
+    needsPreludeScan = false;
+    for idx0 in 0..nParsed {
+        if idx0 < size(parsedUnits) {
+            u0 = &get(*parsedUnits, idx0);
+            for sm in &(*u0).loweringStd {
+                if useStd && sm.eqStr("prelude") { needsPreludeScan = true; };
+                neededStd.insertBorrowed(sm);
+            };
+        };
+    };
+    let trimmedStd: HashSet<String> = HashSet::new();
+    if needsPreludeScan {
+        qCore = "core";
+        trimmedStd.insertBorrowed(&qCore);
+        if hasWordStdMod(sc) { qWord = "word"; trimmedStd.insertBorrowed(&qWord); };
+    };
+    for idx in 0..nParsed {
+        if idx < size(parsedUnits) && idx < size(finMirs) {
+            u = &get(*parsedUnits, idx);
+            finMir = &get(*finMirs, idx);
+            fp = parseFullText(finMir);
+            if !fp.ok {
+                return parsedFinUnitsErr(fp.error);
+            };
+            if needsPreludeScan {
+                dScan = collectProgramStdModsCell(sc, &fp.program, &mut trimmedStd);
+            };
+            uChecked = fp.program.checked;
+            uLangItems = extractLangItems(&fp.program.defs);
+            if hasCompilerStd && (*u).pkg.eqStr("std") && (*u).hasSub && (*u).sub.eqStr("core") {
+                hasCore = true;
+                coreProg = fp.program;
+                coreMir = (*finMir).clone();
+            };
+            lu = LinkUnit { pkg: (*u).pkg.clone(), hasSub: (*u).hasSub, sub: (*u).sub.clone(), checked: uChecked, langItems: uLangItems };
+            if hasCompilerStd && (*u).pkg.eqStr("std") {
+                if (*u).hasSub { returnedStd.insertBorrowed(&(*u).sub); };
+                libUnits.push(lu);
+                libMirs.push((*finMir).clone());
+                libKeys.push(String::new());
+            } else {
+                userUnits.push(lu);
+                userMirs.push((*finMir).clone());
+            };
+        };
+    };
+    finalNeeded = if needsPreludeScan { trimmedStd } else { neededStd };
+    return ParsedFinUnits {
+        ok: true, error: String::new(), libUnits: libUnits, libProgs: [], libMirs: libMirs, libKeys: libKeys,
+        userUnits: userUnits, userProgs: [], userMirs: userMirs, hasCore: hasCore, coreProg: coreProg, coreMir: coreMir,
+        returnedStd: returnedStd, neededStd: finalNeeded
+    };
+};
+fn parseFinishedUnitsDirect(parsedUnits: &List<ElaboratedUnit>, finProgsIn: List<FullProgram>, hasCompilerStd: Bool, useStd: Bool, sc: &RefCell<StdLibCache>) -> ParsedFinUnits ~ {
+    finProgs = finProgsIn;
+    let libUnits: List<LinkUnit> = [];
+    let libProgs: List<FullProgram> = [];
+    let libMirs: List<String> = [];
+    let libKeys: List<String> = [];
+    let userUnits: List<LinkUnit> = [];
+    let userProgs: List<FullProgram> = [];
+    let userMirs: List<String> = [];
+    hasCore = false;
+    coreProg = noFull();
+    let returnedStd: HashSet<String> = HashSet::new();
+    let neededStd: HashSet<String> = HashSet::new();
+    nParsed = size(parsedUnits);
+    needsPreludeScan = false;
+    for idx0 in 0..nParsed {
+        if idx0 < size(parsedUnits) {
+            u0 = &get(*parsedUnits, idx0);
+            for sm in &(*u0).loweringStd {
+                if useStd && sm.eqStr("prelude") { needsPreludeScan = true; };
+                neededStd.insertBorrowed(sm);
+            };
+        };
+    };
+    let trimmedStd: HashSet<String> = HashSet::new();
+    if needsPreludeScan {
+        qCore = "core";
+        trimmedStd.insertBorrowed(&qCore);
+        if hasWordStdMod(sc) { qWord = "word"; trimmedStd.insertBorrowed(&qWord); };
+    };
+    let revP: List<FullProgram> = [];
+    while size(&finProgs) > 0 ~ {
+        (rem, fp) = listPopValue(finProgs);
+        finProgs = rem;
+        revP.push(fp);
+    };
+    for idx in 0..nParsed {
+        if size(&revP) > 0 {
+            (rem2, fp) = listPopValue(revP);
+            revP = rem2;
+            u = &get(*parsedUnits, idx);
+            if needsPreludeScan {
+                dScan = collectProgramStdModsCell(sc, &fp, &mut trimmedStd);
+            };
+            uChecked = fp.checked;
+            uLangItems = extractLangItems(&fp.defs);
+            if hasCompilerStd && (*u).pkg.eqStr("std") && (*u).hasSub && (*u).sub.eqStr("core") {
+                hasCore = true;
+                coreProg = clone(fp);
+            };
+            lu = LinkUnit { pkg: (*u).pkg.clone(), hasSub: (*u).hasSub, sub: (*u).sub.clone(), checked: uChecked, langItems: uLangItems };
+            if hasCompilerStd && (*u).pkg.eqStr("std") {
+                if (*u).hasSub { returnedStd.insertBorrowed(&(*u).sub); };
+                libUnits.push(lu);
+                libProgs.push(fp);
+                libMirs.push(String::new());
+                libKeys.push(String::new());
+            } else {
+                userUnits.push(lu);
+                userProgs.push(fp);
+                userMirs.push(String::new());
+            };
+        };
+    };
+    finalNeeded = if needsPreludeScan { trimmedStd } else { neededStd };
+    return ParsedFinUnits {
+        ok: true, error: String::new(), libUnits: libUnits, libProgs: libProgs, libMirs: libMirs, libKeys: libKeys,
+        userUnits: userUnits, userProgs: userProgs, userMirs: userMirs, hasCore: hasCore, coreProg: coreProg, coreMir: String::new(),
+        returnedStd: returnedStd, neededStd: finalNeeded
+    };
+};
+
+fn pushLinkUnitReq(
+    linkReq: &mut String,
+    lu: &LinkUnit,
+    fm: &String,
+    fk: &String,
+    selfContainedDump: Bool,
+    ws: &mut WorkerCacheState
+) -> Int ~ {
+    if size(&fk.bytes) > 0 && !selfContainedDump {
+        if HashSet::contains(&ws.e0UnitKeys, fk) {
+            uhdr = [word(String::fromStr("unit-use")), name(fk.clone()), name(lu.pkg.clone())];
+            if lu.hasSub {
+                uhdr.push(word(String::fromStr("some"))); uhdr.push(name(lu.sub.clone()));
+            } else {
+                uhdr.push(word(String::fromStr("none")));
+            };
+            uLine = tokenLine(&uhdr);
+            dU0 = linkReq.pushStr(&uLine);
+            dU1 = linkReq.pushByte(toByte(10));
+        } else {
+            lc = countNewlines(fm);
+            uhdr = [word(String::fromStr("unit-put")), name(fk.clone()), name(lu.pkg.clone())];
+            if lu.hasSub {
+                uhdr.push(word(String::fromStr("some"))); uhdr.push(name(lu.sub.clone()));
+            } else {
+                uhdr.push(word(String::fromStr("none")));
+            };
+            uLine = tokenLine(&uhdr);
+            dP0 = linkReq.pushStr(&uLine);
+            dP1 = linkReq.pushByte(toByte(32));
+            dP2 = pushIntDigits(linkReq, lc);
+            dP3 = linkReq.pushByte(toByte(10));
+            dP4 = linkReq.pushStr(fm);
+            ws.e0UnitKeys.insertBorrowed(fk);
+        };
+    } else {
+        lc = countNewlines(fm);
+        uhdr = [word(String::fromStr("unit")), name(lu.pkg.clone())];
+        if lu.hasSub {
+            uhdr.push(word(String::fromStr("some"))); uhdr.push(name(lu.sub.clone()));
+        } else {
+            uhdr.push(word(String::fromStr("none")));
+        };
+        uLine = tokenLine(&uhdr);
+        dR0 = linkReq.pushStr(&uLine);
+        dR1 = linkReq.pushByte(toByte(32));
+        dR2 = pushIntDigits(linkReq, lc);
+        dR3 = linkReq.pushByte(toByte(10));
+        dR4 = linkReq.pushStr(fm);
+    };
+    return 0;
+};
+
+fn finishLinkAndCheckSync(
+    e0: &Worker,
+    libUnitsIn: List<LinkUnit>,
+    libProgsIn: List<FullProgram>,
+    libMirsIn: List<String>,
+    libKeysIn: List<String>,
+    userUnitsIn: List<LinkUnit>,
+    userProgsIn: List<FullProgram>,
+    userMirsIn: List<String>,
+    hasCore: Bool,
+    coreProg: FullProgram,
+    coreMir: String,
+    ws: &mut WorkerCacheState,
+    usedCatalog: Bool,
+    prof: Bool
+) -> LinkOut ~ {
+    libUnits = libUnitsIn;
+    libProgs = libProgsIn;
+    libMirs = libMirsIn;
+    libKeys = libKeysIn;
+    userUnits = userUnitsIn;
+    userProgs = userProgsIn;
+    userMirs = userMirsIn;
+    t2 = monotonicMs();
+    libCount = size(&libUnits);
+    userCount = size(&userUnits);
+    nUnits = libCount + userCount;
+    exp = captureLinkReceiptExpect(&libUnits, &userUnits);
+    dumpEnv = getEnvStr("TERSUS_DUMP_PASS_DIR");
+    selfContainedDump = dumpEnv.ok && size(&dumpEnv.value.bytes) > 0;
+    if progsHaveSelected(&libProgs) || progsHaveSelected(&userProgs) {
+        tErrL = selectedTransportError(e0);
+        if size(&tErrL.bytes) > 0 { return linkErr(tErrL); };
+    };
+    if e0.directE0 && !selfContainedDump && size(&libProgs) = libCount && size(&userProgs) = userCount {
+        // Move LinkUnits + FullPrograms into E0DirectUnit in exact [libUnits..., userUnits...] order via listPopValue (zero FullProgram clones).
+        let revUnits: List<E0DirectUnit> = List::withCapacity(nUnits);
+        while size(&userUnits) > 0 && size(&userProgs) > 0 [{ }] shrinks size(&userUnits) {
+            (userUnits, lu) = listPopValue(userUnits);
+            (userProgs, up) = listPopValue(userProgs);
+            revUnits.push(E0DirectUnit { pkg: lu.pkg, modu: lu.sub, hasModule: lu.hasSub, program: up });
+        };
+        while size(&libUnits) > 0 && size(&libProgs) > 0 [{ }] shrinks size(&libUnits) {
+            (libUnits, lu) = listPopValue(libUnits);
+            (libProgs, lp) = listPopValue(libProgs);
+            revUnits.push(E0DirectUnit { pkg: lu.pkg, modu: lu.sub, hasModule: lu.hasSub, program: lp });
+        };
+        let dirUnits: List<E0DirectUnit> = List::withCapacity(nUnits);
+        while size(&revUnits) > 0 [{ }] shrinks size(&revUnits) {
+            (revUnits, du) = listPopValue(revUnits);
+            dirUnits.push(du);
+        };
+        libMirs = [];
+        userMirs = [];
+        libKeys = [];
+        dTrimD = systemTrimHeap();
+        pruneLibsD = usedCatalog && libCount > 0 && libCount < nUnits;
+        dp3D = profLog(prof, "link_req_build", t2);
+        t3D = monotonicMs();
+        lResp = callE0Direct(e0ReqUnits(dirUnits, libCount, true, pruneLibsD));
+        dp4D = profLog(prof, "e0_link", t3D);
+        if !lResp.ok { return linkErr(lResp.error); };
+        t5D = monotonicMs();
+        rcptD = checkLinkReceiptExpect(&exp, libCount, lResp.program);
+        dp6D = profLog(prof, "link_receipt", t5D);
+        if !rcptD.ok { return linkErr(rcptD.error); };
+        t6D = monotonicMs();
+        spResp = callE0Direct(e0ReqProgram(e0OpcodeInt(E0Opcode::CheckSpawns), rcptD.program));
+        if !spResp.ok { return linkErr(spResp.error); };
+        linkedProgD = spResp.program;
+        dp7D = profLog(prof, "check_spawns", t6D);
+        return LinkOut {
+            ok: true, error: String::new(),
+            linkedMir: String::new(),
+            linkedProg: linkedProgD,
+            hasCore: hasCore,
+            coreProg: coreProg,
+            coreMir: coreMir
+        };
+    };
+    // A text request sent to in-process E0 is one-shot and cannot use the link cache.
+    selfContainedLink = selfContainedDump || e0.directE0;
+    estBytes = 128;
+    for i in 0..libCount {
+        if i < size(&libMirs) && i < size(&libKeys) {
+            fk = get(&libKeys, i);
+            useCached = size(&fk.bytes) > 0 && !selfContainedLink && HashSet::contains(&ws.e0UnitKeys, fk);
+            lm = get(&libMirs, i);
+            estBytes = estBytes + 128 + (if useCached { 0 } else { size(&lm.bytes) });
+        };
+    };
+    for i in 0..userCount {
+        if i < size(&userMirs) {
+            um = get(&userMirs, i);
+            estBytes = estBytes + 128 + size(&um.bytes);
+        };
+    };
+    if estBytes < 0 { estBytes = 0; };
+    linkReq = String { bytes: List::withCapacity(estBytes) };
+    dLr0 = linkReq.pushStrView("pass link\nmerge-copies ");
+    dLr1 = pushIntDigits(&mut linkReq, nUnits);
+    dLr2 = linkReq.pushByte(toByte(32));
+    dLr3 = pushIntDigits(&mut linkReq, libCount);
+    dLr4 = linkReq.pushStrView(if usedCatalog && libCount > 0 && libCount < nUnits { " record prune-libs\n" } else { " record\n" });
+    for i in 0..libCount {
+        if i < size(&libUnits) && i < size(&libMirs) && i < size(&libKeys) {
+            dPu = pushLinkUnitReq(&mut linkReq, get(&libUnits, i), get(&libMirs, i), get(&libKeys, i), selfContainedLink, ws);
+        };
+    };
+    emptyKey = String::new();
+    for i in 0..userCount {
+        if i < size(&userUnits) && i < size(&userMirs) {
+            dPu2 = pushLinkUnitReq(&mut linkReq, get(&userUnits, i), get(&userMirs, i), &emptyKey, selfContainedLink, ws);
+        };
+    };
+    // Release all per-unit FullPrograms and MIR strings before invoking E0 link in-process.
+    libUnits = [];
+    libProgs = [];
+    userUnits = [];
+    userProgs = [];
+    libMirs = [];
+    userMirs = [];
+    libKeys = [];
+    dTrim0 = systemTrimHeap();
+    dp3 = profLog(prof, "link_req_build", t2);
+    t3 = monotonicMs();
+    linked = runE0(e0, &linkReq, "link");
+    linkReq = String::new();
+    dp4 = profLog(prof, "e0_link", t3);
+    if !linked.ok { return linkErr(linked.error); };
+    t4 = monotonicMs();
+    lp = parseFullText(&linked.value);
+    dp5 = profLog(prof, "link_parse", t4);
+    if !lp.ok { return linkErr(lp.error); };
+    t5 = monotonicMs();
+    rcpt = checkLinkReceiptExpect(&exp, libCount, lp.program);
+    dp6 = profLog(prof, "link_receipt", t5);
+    if !rcpt.ok { return linkErr(rcpt.error); };
+    t6 = monotonicMs();
+    spReq = buildCheckSpawnsReq(&linked.value);
+    sp = runE0(e0, &spReq, "check-spawns");
+    if !sp.ok { return linkErr(sp.error); };
+    dp7 = profLog(prof, "check_spawns", t6);
+    return LinkOut {
+        ok: true, error: String::new(),
+        linkedMir: linked.value,
+        linkedProg: rcpt.program,
+        hasCore: hasCore,
+        coreProg: coreProg,
+        coreMir: coreMir
+    };
+};
+
+fn finishLinkAndCheckCell(
+    e0: &Worker,
+    libUnits: List<LinkUnit>,
+    libProgs: List<FullProgram>,
+    libMirs: List<String>,
+    libKeys: List<String>,
+    userUnits: List<LinkUnit>,
+    userProgs: List<FullProgram>,
+    userMirs: List<String>,
+    hasCore: Bool,
+    coreProg: FullProgram,
+    coreMir: String,
+    ws: &RefCell<WorkerCacheState>,
+    usedCatalog: Bool,
+    prof: Bool
+) -> LinkOut ~ {
+    g = ws.borrowMut();
+    return finishLinkAndCheckSync(e0, libUnits, libProgs, libMirs, libKeys, userUnits, userProgs, userMirs, hasCore, coreProg, coreMir, g.getMut(), usedCatalog, prof);
+};
+
+fn elaborateAndLinkWithPositions(f0: &Worker, e0: &Worker, req: String, hasCompilerStd: Bool, sc: &RefCell<StdLibCache>, ws: &RefCell<WorkerCacheState>, usedCatalog: Bool, closeF0Early: Bool, keepPositions: Bool) -> LinkOut ~ {
+    prof = profEnabled();
+    t0 = monotonicMs();
+    ddF = maybeDumpPass("fe", "elaborate", &req);
+    isDirectF0 = f0.directF0;
+    f0Res = callF0Worker(f0, &req);
+    if closeF0Early { dCf0 = f0.close(); };
+    dpF0s = forwardProfStderr(&f0Res.stderr);
+    dp0 = profLog(prof, "f0_call", t0);
+    if !f0Res.ok { return linkErr(String::fromStr("elaborator worker crashed or closed")); };
+    useStd = usedCatalog && hasCompilerStd && isStdCacheReady(sc);
+    if !isDirectF0 && useStd {
+        dMark = markF0StdLoaded(ws);
+    };
+    if f0Res.code != 0 && size(&f0Res.stdout.bytes) = 0 {
+        msg = if size(&f0Res.stderr.bytes) > 0 { trimAscii(&f0Res.stderr) } else { String::fromStr("elaborator exited nonzero") };
+        return linkErr(msg);
+    };
+    t1 = monotonicMs();
+    dTrim0 = systemTrimHeap();
+    let parsedUnits: List<ElaboratedUnit> = [];
+    finAll = FinishUnitsOut { ok: true, error: String::new(), mirs: [], progs: [], hasProgs: false };
+    if e0.directE0 && !keepPositions {
+        (hdrOk, rPos, hdrErr) = parsePackageReplyHeader(&f0Res.stdout);
+        if !hdrOk { return linkErr(hdrErr); };
+        let finProgsAll: List<FullProgram> = [];
+        streamDone = false;
+        while !streamDone ~ {
+            bOut = parsePackageReplyNextBatch(&f0Res.stdout, rPos, false);
+            if !bOut.ok { return linkErr(bOut.error); };
+            rPos = bOut.nextPos;
+            streamDone = bOut.done;
+            bUnits = bOut.units;
+            if size(&bUnits) > 0 {
+                bFin = if size(&bUnits) < 2 {
+                    finishUnitsSeq(e0, &mut bUnits, false)
+                } else {
+                    finishUnitsParallel(e0, &mut bUnits)
+                };
+                if !bFin.ok { return linkErr(bFin.error); };
+                bProgs = bFin.progs;
+                let revBP: List<FullProgram> = List::withCapacity(size(&bProgs));
+                while size(&bProgs) > 0 [{ affirm size(bProgs) >= 0; }] shrinks size(bProgs) {
+                    (bProgs2, fp) = listPopValue(bProgs);
+                    bProgs = bProgs2;
+                    revBP.push(fp);
+                };
+                while size(&revBP) > 0 [{ affirm size(revBP) >= 0; }] shrinks size(revBP) {
+                    (revBP2, fp) = listPopValue(revBP);
+                    revBP = revBP2;
+                    finProgsAll.push(fp);
+                };
+                let revBU: List<ElaboratedUnit> = List::withCapacity(size(&bUnits));
+                while size(&bUnits) > 0 [{ affirm size(bUnits) >= 0; }] shrinks size(bUnits) {
+                    (bUnits2, u) = listPopValue(bUnits);
+                    bUnits = bUnits2;
+                    u.program = noFull();
+                    revBU.push(u);
+                };
+                while size(&revBU) > 0 [{ affirm size(revBU) >= 0; }] shrinks size(revBU) {
+                    (revBU2, u) = listPopValue(revBU);
+                    revBU = revBU2;
+                    parsedUnits.push(u);
+                };
+            };
+        };
+        f0Res = ExecOut { ok: true, exitedZero: true, code: 0, signaled: false, stdout: String::new(), stderr: String::new() };
+        dTrim1 = systemTrimHeap();
+        if size(&parsedUnits) = 0 { return linkErr(String::fromStr("elaborator returned zero units")); };
+        finAll = FinishUnitsOut { ok: true, error: String::new(), mirs: [], progs: finProgsAll, hasProgs: true };
+        dp2b = profLog(prof, "finish_lowered_e0", t1);
+    } else {
+        parsed = parsePackageReplyText(&f0Res.stdout);
+        f0Res = ExecOut { ok: true, exitedZero: true, code: 0, signaled: false, stdout: String::new(), stderr: String::new() };
+        dTrim1 = systemTrimHeap();
+        dp1 = profLog(prof, "f0_parse", t1);
+        if !parsed.ok { return linkErr(parsed.error); };
+        nParsed = size(&parsed.units);
+        if nParsed = 0 { return linkErr(String::fromStr("elaborator returned zero units")); };
+        tFin = monotonicMs();
+        finAll = if keepPositions || nParsed < 4 {
+            finishUnitsSeq(e0, &mut parsed.units, keepPositions)
+        } else {
+            finishUnitsParallel(e0, &mut parsed.units)
+        };
+        dp2b = profLog(prof, "finish_lowered_e0", tFin);
+        if !finAll.ok { return linkErr(finAll.error); };
+        parsedUnits = parsed.units;
+    };
+
+    tFinParse = monotonicMs();
+    hasProgs = finAll.hasProgs;
+    pf = if hasProgs {
+        parseFinishedUnitsDirect(&parsedUnits, finAll.progs, hasCompilerStd, useStd, sc)
+    } else {
+        parseFinishedUnitsSync(&parsedUnits, &finAll.mirs, hasCompilerStd, useStd, sc)
+    };
+    parsedUnits = [];
+    finAll = FinishUnitsOut { ok: true, error: String::new(), mirs: [], progs: [], hasProgs: false };
+    ParsedFinUnits { ok: pfOk, error: pfError, libUnits: libUnits, libProgs: libProgs, libMirs: libMirs, libKeys: libKeys, userUnits: pfUserUnits, userProgs: pfUserProgs, userMirs: pfUserMirs, hasCore: hasCore, coreProg: coreProg, coreMir: coreMir, returnedStd: pfReturnedStd, neededStd: pfNeededStd } = pf;
+    if !pfOk { return linkErr(pfError); };
+
+    if useStd {
+        neededStd = closeNeededStdCell(sc, pfNeededStd);
+        unloadedIdx = findFirstUnloadedStdIdxCell(sc, &neededStd, &pfReturnedStd, hasProgs);
+        if unloadedIdx >= 0 {
+            pr = preloadNeededStd(sc, &neededStd, &pfReturnedStd, hasProgs);
+            if !pr.ok {
+                return linkErr(pr.error);
+            };
+        };
+        merged = mergeCachedStdUnitsCell(sc, &neededStd, &pfReturnedStd, libUnits, libProgs, libMirs, libKeys, hasCore, coreProg, coreMir, hasProgs);
+        libUnits = merged.libUnits;
+        libProgs = merged.libProgs;
+        libMirs = merged.libMirs;
+        libKeys = merged.libKeys;
+        hasCore = merged.hasCore;
+        coreProg = merged.coreProg;
+        coreMir = merged.coreMir;
+    };
+    dp2c = profLog(prof, "finish_lowered_parse", tFinParse);
+    return finishLinkAndCheckCell(e0, libUnits, libProgs, libMirs, libKeys, pfUserUnits, pfUserProgs, pfUserMirs, hasCore, coreProg, coreMir, ws, usedCatalog, prof);
+};
+
+fn elaborateAndLinkCachedWithClose(f0: &Worker, e0: &Worker, req: String, hasCompilerStd: Bool, sc: &RefCell<StdLibCache>, ws: &RefCell<WorkerCacheState>, usedCatalog: Bool, closeF0Early: Bool) -> LinkOut ~ {
+    return elaborateAndLinkWithPositions(f0, e0, req, hasCompilerStd, sc, ws, usedCatalog, closeF0Early, false);
+};
+
+fn elaborateAndLinkCached(f0: &Worker, e0: &Worker, req: String, hasCompilerStd: Bool, sc: &RefCell<StdLibCache>, ws: &RefCell<WorkerCacheState>, usedCatalog: Bool) -> LinkOut ~ {
+    return elaborateAndLinkCachedWithClose(f0, e0, req, hasCompilerStd, sc, ws, usedCatalog, false);
+};
+
+fn elaborateAndLink(f0: &Worker, e0: &Worker, req: String, hasCompilerStd: Bool) -> LinkOut ~ {
+    sc = RefCell::new(emptyStdCache());
+    ws = RefCell::new(emptyWorkerCache());
+    return elaborateAndLinkCached(f0, e0, req, hasCompilerStd, &sc, &ws, false);
+};
+// Keep the serialized request out of the parser's working set.
+fn requestErase(e0: &Worker, prog: &FullProgram) -> StatusOut ~ {
+    prep = captureErasePrep(prog);
+    if !prep.ok { return prep; };
+    return runE0(e0, &prep.value, "erase");
+};
+// Only the parsed reply needs to survive into the merge.
+fn readEraseReply(e0: &Worker, prog: &FullProgram) -> ParsedMir12 ~ {
+    er = requestErase(e0, prog);
+    if !er.ok { return parsedMir12Err(er.error.asStr()); };
+    return parseMir12Text(&er.value, "1");
+};
+fn eraseProgram(e0: &Worker, prog: FullProgram) -> ParsedFull ~ {
+    parsedEr = readEraseReply(e0, &prog);
+    if !parsedEr.ok { return parsedFullErr(parsedEr.error); };
+    merged = mergeErasedProgram(prog, &parsedEr);
+    if !merged.ok { return parsedFullErr(merged.error); };
+    return ParsedFull { ok: true, error: String::new(), program: merged.program };
+};
+fn spliceExpandedFns(origFns: &List<FullFunction>, expanded: &List<FullFunction>) -> List<FullFunction> ~ {
+    nExp = size(expanded);
+    let byName: HashMap<String, Int> = HashMap::withCapacity(nExp);
+    for ri in 0..nExp {
+        rn = textAt(&(*(&get(*expanded, ri))).header, 1);
+        byName.insert(rn, ri);
+    };
+    nOrig = size(origFns);
+    let outFns: List<FullFunction> = List::withCapacity(nOrig);
+    for fi in 0..nOrig {
+        f = &get(*origFns, fi);
+        fnName = textStrAt(&(*f).header, 1);
+        idx = byName.lookup(&fnName, 0 - 1);
+        if idx >= 0 && idx < nExp {
+            outFns.push(clone(*(&get(*expanded, idx))));
+        } else {
+            outFns.push(clone(*f));
+        };
+    };
+    return outFns;
+};
+fn expandRefWritesInProc(prog: FullProgram) -> ParsedFull ~ {
+    let subFns: List<FullFunction> = [];
+    for fi in 0..size(&prog.functions) {
+        f = &get(prog.functions, fi);
+        if hasExpandableWritesFn(f) {
+            subFns.push(clone(*f));
+        };
+    };
+    subProg = noFull();
+    subProg.defs = clone(prog.defs);
+    subProg.types = clone(prog.types);
+    subProg.ownership = clone(prog.ownership);
+    subProg.checked = prog.checked;
+    subProg.arena = clone(prog.arena);
+    subProg.shared = clone(prog.shared);
+    subProg.functions = subFns;
+    subProg.entry = clone(prog.entry);
+    let meta: List<List<Token>> = [];
+    receipt = outputFull(&subProg);
+    let Option::Some { value: rtProg } = ghostProgramAt(ownershipRows(&receipt, &meta)).out else {
+        return parsedFullErr(String::fromStr("the ownership input is not the MIR as data"));
+    };
+    expandedProg = expandRefWrites(rtProg);
+    cur = Cursor::new([]);
+    wr = writeProgramWithGhosts(&mut cur, &expandedProg);
+    if wr is Result::Err { return parsedFullErr(String::fromStr("could not serialize expanded MIR12")); };
+    expText = String::fromBytes(cur.intoInner());
+    parsedExp = parseMir12Text(&expText, "2");
+    if !parsedExp.ok { return parsedFullErr(parsedExp.error); };
+    rest = restoreOwnershipProgram(subProg, &parsedExp);
+    if !rest.ok { return parsedFullErr(rest.error); };
+    outFns = spliceExpandedFns(&prog.functions, &rest.program.functions);
+    outProg = prog;
+    outProg.functions = outFns;
+    outProg.entry = rest.program.entry;
+    return ParsedFull { ok: true, error: String::new(), program: outProg };
+};
+fn lowerRuntimeStorage(e0: &Worker, prog: FullProgram, skipGeneralErase: Bool) -> ParsedFull ~ {
+    prof = profEnabled();
+    t0 = monotonicMs();
+    wg = withoutGenericProgram(prog);
+    dp0 = profLog(prof, "lower_without_generic", t0);
+    if !wg.ok { return parsedFullErr(wg.error); };
+    cur = wg.program;
+
+    if !skipGeneralErase {
+        t1 = monotonicMs();
+        er = eraseProgram(e0, cur);
+        dp1 = profLog(prof, "lower_erase", t1);
+        if !er.ok { return parsedFullErr(er.error); };
+        t2 = monotonicMs();
+        cur = pruneProgram(er.program);
+        dp2 = profLog(prof, "lower_prune1", t2);
+    } else {
+        t2 = monotonicMs();
+        cur = pruneProgram(cur);
+        dp2 = profLog(prof, "lower_prune1", t2);
+    };
+
+    // Expandable writes (in-process: cur is already pruned above)
+    t3 = monotonicMs();
+    why1 = checkEraseScope(&cur);
+    if size(&why1.bytes) > 0 { return parsedFullErr(why1); };
+    if hasExpandableWrites(&cur) {
+        exp = expandRefWritesInProc(cur);
+        if !exp.ok { return parsedFullErr(exp.error); };
+        cur = exp.program;
+    };
+    dp3 = profLog(prof, "lower_prune_expand", t3);
+
+    t4 = monotonicMs();
+    cur = completeErasedInstancesProgram(cur);
+    dp4 = profLog(prof, "lower_complete", t4);
+    return ParsedFull { ok: true, error: String::new(), program: cur };
+};
+
+struct PostStorage {
+    pub runtime: ParsedFull,
+    pub linkedForReplay: Option<Box<FullProgram>>
+};
+fn lowerToPostStorage(e0: &Worker, prog: FullProgram, skipGeneralErase: Bool) -> PostStorage ~ {
+    trace = getEnvStr("TERSUS_TRACE_PACK_ORIGINS");
+    let linked: Option<Box<FullProgram>> = Option::None;
+    if trace.ok && trace.value.eqStr("1") && programHasSendPack(&prog) {
+        selfExe = getExePath();
+        if selfExe.ok && selfExe.value = e0.exePath { linked = Option::Some { value: Box::new(clone(prog)) }; };
+    };
+    return PostStorage { runtime: lowerRuntimeStorage(e0, prog, skipGeneralErase), linkedForReplay: linked };
+};
+fn traceTextPackOrigins(e0: &Worker, text: &String, source: &Option<Box<FullProgram>>) -> Int ~ {
+    if let Option::Some { value: linked } = source {
+        prof = profEnabled();
+        tReplay = monotonicMs();
+        typed = captureFullMir(linked.borrow());
+        if !typed.ok { return 0; };
+        req = String::fromStr("pass pack-origin-replay\nprogram ");
+        d0 = pushIntDigits(&mut req, countNewlines(&typed.value));
+        d1 = req.pushByte(toByte(10));
+        d2 = req.pushStr(&typed.value);
+        d3 = req.pushStr(text);
+        // The pre-erasure witness is not part of the production pass dump.
+        out = runE0WithoutDump(e0, &req, "pack-origin-replay");
+        dReplay = profLog(prof, "pack_origin_replay", tReplay);
+        if out.ok { return out.value.printError(); };
+    };
+    return 0;
+};
+
+struct EmitOut {
+    pub ok: Bool,
+    pub error: String,
+    pub ir: String,
+    pub hosted: Bool
+};
+impl Clone for EmitOut { };
+fn emitErr(msg: String) -> EmitOut ~ {
+    return EmitOut { ok: false, error: msg, ir: String::new(), hosted: false };
+};
+fn formatEmitWireOpts(opts: &EmitUnitOpts) -> String ~ {
+    out = String { bytes: List::withCapacity(128) };
+    d0 = out.pushStrView(" with-meta");
+    if size(&opts.symbolPrefix.bytes) > 0 {
+        qp = quoteWire(&opts.symbolPrefix);
+        d1 = out.pushStrView(" symbol-prefix ");
+        d2 = out.pushStr(&qp);
+    };
+    if size(&opts.entrySymbol.bytes) > 0 {
+        qe = quoteWire(&opts.entrySymbol);
+        d3 = out.pushStrView(" entry-symbol ");
+        d4 = out.pushStr(&qe);
+    };
+    if opts.externalRtState { d5 = out.pushStrView(" external-rt-state"); };
+    if opts.omitDecls { d6 = out.pushStrView(" no-decls"); };
+    if opts.runtimeUnit { d7 = out.pushStrView(" runtime-unit"); };
+    if opts.trustedStd { d8 = out.pushStrView(" trusted-std"); };
+    return out;
+};
+fn parseEmitReply(raw: &String) -> EmitOut ~ {
+    nl = raw.find(toByte(10), 0);
+    if nl < 0 || nl >= size(&raw.bytes) {
+        return emitErr(String::fromStr("emitter worker returned malformed emit metadata header"));
+    };
+    hdr = raw.sub(0, nl);
+    if hdr.same("tersus-emit 1 hosted 0") {
+        body = raw.sub(nl + 1, size(&raw.bytes)).toString();
+        return EmitOut { ok: true, error: String::new(), ir: body, hosted: false };
+    };
+    if hdr.same("tersus-emit 1 hosted 1") {
+        body = raw.sub(nl + 1, size(&raw.bytes)).toString();
+        return EmitOut { ok: true, error: String::new(), ir: body, hosted: true };
+    };
+    return emitErr("emitter worker returned unexpected emit metadata header: ".concat(hdr));
+};
+
+// Fast fused backend: mono + ownership + verify + prune + LLVM IR emit in one E0 round trip.
+fn lowerAndEmitFusedWithOpts(e0: &Worker, prog: FullProgram, skipGeneralErase: Bool, opts: &EmitUnitOpts) -> EmitOut ~ {
+    prof = profEnabled();
+    post = lowerToPostStorage(e0, prog, skipGeneralErase);
+    linked = post.linkedForReplay;
+    runtime = post.runtime;
+    if !runtime.ok { return emitErr(runtime.error); };
+    cur = runtime.program;
+    tSer = monotonicMs();
+    why2 = checkEraseScope(&cur);
+    if size(&why2.bytes) > 0 { return emitErr(why2); };
+    dumpEnvE = getEnvStr("TERSUS_DUMP_PASS_DIR");
+    dumpPassE = dumpEnvE.ok && size(&dumpEnvE.value.bytes) > 0;
+    if e0.directE0 && !dumpPassE {
+        vMode = if programHasPackClosure(&cur) { ValidatorMode::VerifyPackPruned } else { ValidatorMode::VerifyPruned };
+        dpSer = profLog(prof, "emit_ser", tSer);
+        originTrace = String::new();
+        if linked is Option::Some {
+            tReplay = monotonicMs();
+            req = e0ReqProgram(e0OpcodeInt(E0Opcode::PackOriginReplay), clone(cur));
+            req.packOriginSource = linked;
+            replay = callE0Direct(req);
+            if replay.ok { originTrace = replay.text; };
+            dReplay = profLog(prof, "pack_origin_replay", tReplay);
+        };
+        tE0 = monotonicMs();
+        feResp = callE0Direct(e0ReqEmit(
+            cur,
+            validatorModeInt(vMode),
+            true,
+            opts.externalRtState,
+            opts.omitDecls,
+            opts.runtimeUnit,
+            opts.trustedStd,
+            opts.symbolPrefix.clone(),
+            opts.entrySymbol.clone()
+        ));
+        dpE0 = profLog(prof, "emit_mono_own_ir", tE0);
+        if !feResp.ok { return emitErr(feResp.error); };
+        if size(&originTrace.bytes) > 0 { dOrigins = originTrace.printError(); };
+        return EmitOut { ok: true, error: String::new(), ir: feResp.text, hosted: feResp.hosted };
+    };
+    m = captureFullMir(&cur);
+    if !m.ok { return emitErr(m.error); };
+    optSuffix = formatEmitWireOpts(opts);
+    mN = size(&m.value.bytes);
+    sLen = size(&optSuffix.bytes);
+    rCap = if mN <= 1073741824 && sLen <= 1048576 { mN + sLen + 64 } else { mN };
+    if rCap < 0 { rCap = 0; };
+    req = String { bytes: List::withCapacity(rCap) };
+    d0 = req.pushStrView(if programHasPackClosure(&cur) { "pass mono-ownership-emit verify-pack-pruned" } else { "pass mono-ownership-emit verify-pruned" });
+    d1 = req.pushStr(&optSuffix);
+    d2 = req.pushByte(toByte(10));
+    d3 = req.pushStr(&m.value);
+    dpSer = profLog(prof, "emit_ser", tSer);
+    tE0 = monotonicMs();
+    out = runE0(e0, &req, "mono-ownership-emit");
+    dpE0 = profLog(prof, "emit_mono_own_ir", tE0);
+    if !out.ok { return emitErr(out.error); };
+    dOrigins = traceTextPackOrigins(e0, &m.value, &linked);
+    return parseEmitReply(&out.value);
+};
+fn lowerAndEmitFused(e0: &Worker, prog: FullProgram, skipGeneralErase: Bool, trustedStd: Bool) -> EmitOut ~ {
+    opts = defaultEmitUnitOpts();
+    opts.trustedStd = trustedStd;
+    return lowerAndEmitFusedWithOpts(e0, prog, skipGeneralErase, &opts);
+};
+fn lowerToOwnedMir1(e0: &Worker, prog: FullProgram, skipGeneralErase: Bool) -> StatusOut ~ {
+    post = lowerToPostStorage(e0, prog, skipGeneralErase);
+    linked = post.linkedForReplay;
+    runtime = post.runtime;
+    if !runtime.ok { return statusErr(runtime.error); };
+    cur = runtime.program;
+    if programHasSendPack(&cur) {
+        mir = captureFullMir(&cur);
+        if !mir.ok { return mir; };
+        req = "pass mono-ownership-verify\n".concatString(&mir.value);
+        owned = runE0(e0, &req, "mono-ownership-verify");
+        if owned.ok { dOrigins = traceTextPackOrigins(e0, &mir.value, &linked); };
+        return owned;
+    };
+
+    // Ownership (mono-ownership if generic functions remain, else ownership)
+    why2 = checkEraseScope(&cur);
+    if size(&why2.bytes) > 0 { return statusErr(why2); };
+    if hasAnyGenericFn(&cur) {
+        m = captureFullMir(&cur);
+        if !m.ok { return m; };
+        moReq = "pass mono-ownership\n".concatString(&m.value);
+        mo = runE0(e0, &moReq, "mono-ownership");
+        if !mo.ok { return mo; };
+        rest = restoreMonoOwnershipText(&mo.value);
+        if !rest.ok { return statusErr(rest.error); };
+        cur = rest.program;
+    } else {
+        op = captureOwnershipPrep(&cur);
+        if !op.ok { return op; };
+        ow = runE0(e0, &op.value, "ownership");
+        if !ow.ok { return ow; };
+        pm = parseMir12Text(&ow.value, "2");
+        if !pm.ok { return statusErr(pm.error); };
+        rest = restoreOwnershipProgram(cur.clone(), &pm);
+        if !rest.ok { return statusErr(rest.error); };
+        cur = rest.program;
+    };
+
+    // Structural verify
+    vp = captureVerifyPrep(&cur);
+    if !vp.ok { return vp; };
+    vr = runE0(e0, &vp.value, "verify");
+    if !vr.ok { return vr; };
+    vrv = vr.value.asStr();
+    if !trimAsciiStr(vrv).same("OK") {
+        return statusErr("MIR verify refused lowered program: ".concatString(&vr.value));
+    };
+
+    // Final prune + owned MIR 1 for emitter
+    finalPr = pruneProgram(cur);
+    return captureEmitPrep(&finalPr);
+};
+fn emitLlvmFromOwned(e0: &Worker, ownedMir1: &String) -> StatusOut ~ {
+    return runE0(e0, ownedMir1, "emit");
+};
+fn checkOwnershipVerifyDirect(e0: &Worker, prog: FullProgram) -> StatusOut ~ {
+    if size(&prog.selected) > 0 {
+        tErr = selectedTransportError(e0);
+        if size(&tErr.bytes) > 0 { return statusErr(tErr); };
+    };
+    post = lowerToPostStorage(e0, prog, true);
+    if !post.runtime.ok { return statusErr(post.runtime.error); };
+    cur = post.runtime.program;
+    why2 = checkEraseScope(&cur);
+    if size(&why2.bytes) > 0 { return statusErr(why2); };
+    vMode = if programHasPackClosure(&cur) { ValidatorMode::VerifyPackPruned } else { ValidatorMode::VerifyPruned };
+    resp = callE0Direct(e0ReqCheckOwnership(cur, validatorModeInt(vMode), true));
+    if !resp.ok { return statusErr(resp.error); };
+    return statusOk(String::new());
+};
+fn checkPostValidateErase(e0: &Worker, prog: FullProgram) -> StatusOut ~ {
+    wg = withoutGenericProgram(prog);
+    if !wg.ok { return statusErr(wg.error); };
+    er = eraseProgram(e0, wg.program);
+    if !er.ok { return statusErr(er.error); };
+    return statusOk(String::new());
+};
