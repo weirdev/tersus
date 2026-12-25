@@ -68,7 +68,42 @@ Prove **no read-write or write-write data races** on aliased `Addr<T>` memory ac
 - Builtin contracts on memory operations:
   - `Addr::get` requires `frac(b) > 0`.
   - `Addr::write`, `Addr::take`, `Addr::dropValue`, `Addr::dropRange`, `Addr::resize`, and `Addr::free` require `frac(b) = full(b)`.
-- `lib/mir/moves/` (`checkSpawns`) & `lib/std/thread/`: Allow `Thread::spawn` / `ScopedThread` closures to move `Addr<T>` and `ghost Block<T>` (disjoint slices from `Block::split` for concurrent writes, or fractional shares from `Block::share` for concurrent reads). Because `Addr::write` requires `frac = full` and fractions sum to `full`, no thread can write while any other thread holds a share.
+- `lib/mir/moves/` (`checkSpawns`) & `lib/std/thread/`: `Thread::spawn` closures can move `Addr<T>` and `ghost Block<T>` (disjoint slices from `Block::split` for concurrent writes, or fractional shares from `Block::share` for concurrent reads). Because `Addr::write` requires `frac = full` and fractions sum to `full`, no thread can write while any other thread holds a share. A fraction is not exclusive just because the token moved: sharing still requires a shareable element type.
+
+### Transfer and protected state
+
+`Send` (moving a value) and `Sync` (sharing a reference) do not establish a
+loan, a region, or permission to use an address. The generated declarations
+for atomic and local invariants identify their proof-state type in their
+compiler metadata. Linking keeps that state and its field types reachable
+through the handle, including when the state is generic and has no concrete
+layout. This metadata describes where to look; it does not by itself authorize
+a transfer.
+
+| Storage path | How the payload is exposed | Required rule when protected-payload qualification is enabled |
+|---|---|---|
+| `MpmcChannel<T>` via `MpmcRing<T>`, and `Oneshot<T>` via `OneshotSlot<T>` | A filled slot gives up its value on receive | `T: Send` |
+| Pool `ResultSlot<T>` | A single take transfers the result; cancellation must still dispose of unclaimed ownership once | `T: Send` |
+| `OblOneshot<T>::withRecv`, `RwLock<T>`, `OnceCell<T>` | A reader can borrow the payload in place | Retain `Send + Sync` |
+| `Mutex<T>` via `MutexInv<T>` | Exclusive access under a lock | `T: Send` only after callback loans are proved to end before unlock |
+| `LazyLock<T, F>` | Shares the initialized `T`; consumes `F` once | `T: Send + Sync`, `F: Send` |
+
+These are rules for the specified storage paths, not for every field of a
+wrapper. Other fields still need checking. A wrapper's name, layout, or `@lang`
+annotation is not evidence that it implements the protocol. No positive rule
+is enabled until the compiler can tie both the implementation and the original
+payload substitutions to the actual specialized operation.
+
+Source calls to raw `spawnTask` and `joinTask` are reserved for the audited
+`std::thread` module. The front end checks the bytes it actually loaded, not
+just the `--std-root` mount. It compares against a compiled copy of the audited
+source, so the frontend does not need a separate copy of SHA-256. If the file
+changes, review both pairing paths and run `python3 scripts/update_raw_task_source.py`.
+Use `Thread::spawn` and join
+its typed handle to carry borrowed data until join. The separate `fn(Int)` OS
+thread entry point is outside this guarantee. OS launch failure is a separate
+runtime follow-up: a failed launch must not let `Thread::join` consume a
+result that was never produced.
 
 ### Before
 ```tersus
