@@ -2337,12 +2337,27 @@ fn parensExpr(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
 fn qualifiedHeadName(sourceText: &lex::LexedSource, st: St) -> Res<String> ~ {
     s = st;
     s.pos = s.pos + 1;
+    saveOwn = checkpoint(&s);
     rawIsSelf = atKind(sourceText, &s, lex::TokenKind::KwSelf) && !atKindAt(sourceText, &s, 1, lex::TokenKind::ColonColon);
+    owner = String::new();
+    isTypedOwner = false;
     v = qualifiedName(sourceText, s); Res { st: resultPartsvState, out: resultPartsvOk } = v;
-    if resultPartsvOk is Option::None { return Res<String> { st: resultPartsvState, out: Option::None }; };
-    resultPartsvValue = (resultPartsvOk as Option::Some).value;
-    owner = baseNameOf(resultPartsvValue);
-    s = resultPartsvState;
+    if resultPartsvOk is Option::Some && (atKind(sourceText, &resultPartsvState, lex::TokenKind::KwAs) || atKind(sourceText, &resultPartsvState, lex::TokenKind::Gt)) {
+        resultPartsvValue = (resultPartsvOk as Option::Some).value;
+        owner = if rawIsSelf { String::fromStr("Self") } else { baseNameOf(resultPartsvValue) };
+        s = resultPartsvState;
+    } else {
+        s = restore(resultPartsvState, saveOwn);
+        stR = typeAnnotation(sourceText, s); Res { st: stState, out: stOk } = stR;
+        if stOk is Option::None { return Res<String> { st: stState, out: Option::None }; };
+        s = stState;
+        if !atKind(sourceText, &s, lex::TokenKind::KwAs) {
+            return fail(s, String::fromStr("expected as"));
+        };
+        ownerTy = (stOk as Option::Some).value;
+        owner = renderTypeForName(&ownerTy, 64);
+        isTypedOwner = true;
+    };
     trt = String::new();
     hasTrait = false;
     k = eatKind(sourceText, s, lex::TokenKind::KwAs); Res { st: resultPartskState, out: resultPartskOk } = k;
@@ -2356,22 +2371,51 @@ fn qualifiedHeadName(sourceText: &lex::LexedSource, st: St) -> Res<String> ~ {
         hasTrait = true;
         s = resultPartswState;
         if atKind(sourceText, s, lex::TokenKind::Lt) {
-            s.pos = s.pos + 1;
             qArgs = [];
-            qLoop = true;
-            while qLoop ~ {
-                qt = typeAnnotation(sourceText, s); Res { st: qtState, out: qtOk } = qt;
-                if qtOk is Option::None { return Res<String> { st: qtState, out: Option::None }; };
-                qArgs.push(ArgV { isSize: false, isRegion: false, isLifetime: false, size: Size::SConst { n: 0 }, region: Region::RSystem, lifetime: Lifetime::LScoped, ty: (qtOk as Option::Some).value });
-                s = qtState;
-                if atKind(sourceText, s, lex::TokenKind::Comma) { s.pos = s.pos + 1; } else { qLoop = false; };
+            tpQ = genericsForPath(&s, &trt);
+            parsedGen = false;
+            if size(&tpQ) > 0 {
+                saveTg = checkpoint(&s);
+                tg = genericArguments(sourceText, s, &tpQ); Res { st: tgState, out: tgOk } = tg;
+                if tgOk is Option::Some {
+                    qArgs = (tgOk as Option::Some).value;
+                    s = tgState;
+                    parsedGen = true;
+                } else {
+                    s = restore(tgState, saveTg);
+                };
             };
-            if !atKind(sourceText, s, lex::TokenKind::Gt) { return fail(s, String::fromStr("expected >")); };
-            s.pos = s.pos + 1;
+            if !parsedGen {
+                s.pos = s.pos + 1;
+                qLoop = true;
+                while qLoop ~ {
+                    if atKind(sourceText, &s, lex::TokenKind::IntLit) {
+                        qz = sizeArgument(sourceText, s); Res { st: qzState, out: qzOk } = qz;
+                        if qzOk is Option::None { return Res<String> { st: qzState, out: Option::None }; };
+                        qArgs.push(ArgV { isSize: true, isRegion: false, isLifetime: false, size: (qzOk as Option::Some).value, region: Region::RSystem, lifetime: Lifetime::LScoped, ty: Type::TInt });
+                        s = qzState;
+                    } else if atKind(sourceText, &s, lex::TokenKind::Lifetime) {
+                        ql = lifetimeArgument(sourceText, s); Res { st: qlState, out: qlOk } = ql;
+                        if qlOk is Option::None { return Res<String> { st: qlState, out: Option::None }; };
+                        qArgs.push(ArgV { isSize: false, isRegion: false, isLifetime: true, size: Size::SConst { n: 0 }, region: Region::RSystem, lifetime: (qlOk as Option::Some).value, ty: Type::TInt });
+                        s = qlState;
+                    } else {
+                        qt = typeAnnotation(sourceText, s); Res { st: qtState, out: qtOk } = qt;
+                        if qtOk is Option::None { return Res<String> { st: qtState, out: Option::None }; };
+                        qArgs.push(ArgV { isSize: false, isRegion: false, isLifetime: false, size: Size::SConst { n: 0 }, region: Region::RSystem, lifetime: Lifetime::LScoped, ty: (qtOk as Option::Some).value });
+                        s = qtState;
+                    };
+                    if atKind(sourceText, s, lex::TokenKind::Comma) { s.pos = s.pos + 1; } else { qLoop = false; };
+                };
+                if !atKind(sourceText, s, lex::TokenKind::Gt) { return fail(s, String::fromStr("expected >")); };
+                s.pos = s.pos + 1;
+            };
             trt = instanceNameOf(trt, qArgs);
         };
-    } else { s = resultPartskState; };
-    if !hasTrait && rawIsSelf { owner = String::fromStr("Self"); };
+    } else {
+        s = resultPartskState;
+        if isTypedOwner { return fail(s, String::fromStr("expected as")); };
+    };
     if !atKind(sourceText, s, lex::TokenKind::Gt) { return fail(s, String::fromStr("expected >")); };
     s.pos = s.pos + 1;
     if !atKind(sourceText, s, lex::TokenKind::ColonColon) { return fail(s, String::fromStr("expected ::")); };
@@ -2439,44 +2483,6 @@ fn nameLedExpr(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     s = restore(resultPartslitState, save);
     if size(literalError.bytes) > 0 && (size(s.err.bytes) = 0 || literalPos > s.errPos) {
         s = St { err: literalError, errPos: literalPos, ..s };
-    };
-    // qualified associated path in expression position: <Ty as TraitRef>::ITEM or Self::ITEM
-    if atKind(sourceText, &s, lex::TokenKind::Lt) {
-        saveQ = checkpoint(&s);
-        sQ = s; sQ.pos = sQ.pos + 1;
-        stR = typeAnnotation(sourceText, sQ); Res { st: stState, out: stOk } = stR;
-        sQ = stState;
-        if stOk is Option::Some && atKind(sourceText, &sQ, lex::TokenKind::KwAs) {
-            selfTyQ = (stOk as Option::Some).value;
-            sQ.pos = sQ.pos + 1;
-            trR = qualifiedName(sourceText, sQ); Res { st: trState, out: trOk } = trR;
-            sQ = trState;
-            if trOk is Option::Some {
-                trNameQ = (trOk as Option::Some).value;
-                if atKind(sourceText, &sQ, lex::TokenKind::Gt) && atKindAt(sourceText, &sQ, 1, lex::TokenKind::ColonColon) {
-                    sQ.pos = sQ.pos + 2;
-                    anR = parseVariable(sourceText, sQ); Res { st: anState, out: anOk } = anR;
-                    sQ = anState;
-                    if anOk is Option::Some {
-                        itemNameQ = (anOk as Option::Some).value;
-                        qExprName = catStrings(catSStr(catStrings(catSStr(catStrS("<", renderTypeForName(&selfTyQ, 64)), " as "), trNameQ), ">::"), itemNameQ);
-                        if atKind(sourceText, &sQ, lex::TokenKind::LParen) {
-                            sQ.pos = sQ.pos + 1;
-                            argsQ = exprArgs(sourceText, sQ); Res { st: aqState, out: aqOk } = argsQ;
-                            if aqOk is Option::None { return Res<Int> { st: aqState, out: Option::None }; };
-                            veQ = varExprNode(aqState, &qExprName); Res { st: veqState, out: veqOk } = veQ;
-                            if veqOk is Option::None { return Res<Int> { st: veqState, out: veqOk }; };
-                            aqArgs = (aqOk as Option::Some).value;
-                            xsQ = expressionsList(veqState, &aqArgs); Res { st: xsqState, out: xsqOk } = xsQ;
-                            if xsqOk is Option::None { return Res<Int> { st: xsqState, out: xsqOk }; };
-                            return exprNode(xsqState, AstExpression::F { f: (veqOk as Option::Some).value, xs: (xsqOk as Option::Some).value });
-                        };
-                        return varExprNode(sQ, &qExprName);
-                    };
-                };
-            };
-        };
-        s = restore(sQ, saveQ);
     };
     name = String::new();
     matchedRawSelf = false;

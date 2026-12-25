@@ -213,12 +213,13 @@ struct ImplHeaders {
     pub records: List<ImplHeader>,
     pub origins: HashMap<(String, String, Int), Int>,
     pub inherent: HashMap<(String, String), List<Int>>,
+    pub traits: HashMap<(String, String), List<Int>>,
     pub byTarget: HashMap<String, Int>,
     pub nominal: HashSet<String>,
 };
 impl Clone for ImplHeaders { };
 fn emptyImplHeaders() -> ImplHeaders ~ {
-    return ImplHeaders { packageOrder: false, receivers: HashMap::new(), pending: [], witnesses: [], pendingTargets: HashSet::new(), records: [], origins: HashMap::new(), inherent: HashMap::new(), byTarget: HashMap::new(), nominal: HashSet::new() };
+    return ImplHeaders { packageOrder: false, receivers: HashMap::new(), pending: [], witnesses: [], pendingTargets: HashSet::new(), records: [], origins: HashMap::new(), inherent: HashMap::new(), traits: HashMap::new(), byTarget: HashMap::new(), nominal: HashSet::new() };
 };
 
 // A function with bounds on its types (Template): its bounds, its parameters, its signature as types, and the records of
@@ -409,6 +410,7 @@ struct St {
     pub implWhereNodes: HashMap<(String, String), Int>,
     pub implProjEqs: HashMap<(String, String), List<ProjEq>>,
     pub implSpecs: HashMap<(String, String), List<String>>,
+    pub sizedOwners: HashMap<String, List<String>>,
     pub blanketStack: List<String>,
     pub ownerViews: List<String>,
     pub implDefined: List<Defined>,
@@ -595,6 +597,7 @@ fn copyState(st: &St) -> St ~ {
         implWhereNodes: clone(st.implWhereNodes),
         implProjEqs: clone(st.implProjEqs),
         implSpecs: clone(st.implSpecs),
+        sizedOwners: clone(st.sizedOwners),
         blanketStack: clone(st.blanketStack),
         ownerViews: clone(st.ownerViews),
         logging: clone(st.logging),
@@ -2019,6 +2022,351 @@ fn isCurrentBlanketSelfParam(st: &St, t: Int) -> Bool ~ {
     if r < 0 || r >= size(&st.tys) { return false; };
     return (*(&get(st.tys, r))).kind = TyKind::Param && (*(&get(st.tys, r))).name = st.currentImplSelfParam;
 };
+fn sizeSuffixPos(owner: &String) -> Int ~ {
+    n = size(&owner.bytes);
+    i = 0;
+    while i + 4 < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
+        if get(&owner.bytes, i) = toByte(36) && get(&owner.bytes, i + 1) = toByte(36) && get(&owner.bytes, i + 2) = toByte(115) && get(&owner.bytes, i + 3) = toByte(122) && get(&owner.bytes, i + 4) = toByte(36) {
+            hasDollarAfter = false;
+            j = i + 5;
+            while j < n && !hasDollarAfter [{ affirm j >= i + 5; affirm j <= n; }] shrinks n - j {
+                if get(&owner.bytes, j) = toByte(36) { hasDollarAfter = true; };
+                j = j + 1;
+            };
+            if !hasDollarAfter && i + 5 < n { return i; };
+        };
+        i = i + 1;
+    };
+    return n;
+};
+fn stripSizeSuffix(owner: &String) -> String ~ {
+    n = size(&owner.bytes);
+    at = sizeSuffixPos(owner);
+    if at >= 0 && at < n { return owner.slice(0, at); };
+    return clone(*owner);
+};
+fn sizeSuffixOfOwner(owner: &String) -> String ~ {
+    n = size(&owner.bytes);
+    at = sizeSuffixPos(owner);
+    if at >= 0 && at < n { return owner.slice(at, n); };
+    return String::new();
+};
+fn structuralOwnerKey(owner: &String, sizeSuffix: &String) -> String ~ {
+    if size(&sizeSuffix.bytes) = 0 { return clone(*owner); };
+    return catStrings(clone(*owner), clone(*sizeSuffix));
+};
+fn isInherentOrigin(origin: &String) -> Bool ~ {
+    if size(&origin.bytes) = 0 { return true; };
+    return origin.startsWith("$$sz$") && !origin.contains(" as ");
+};
+fn assocTraitOrigin(sizeSuffix: &String, traitSpec: &String) -> String ~ {
+    if size(&sizeSuffix.bytes) = 0 { return clone(*traitSpec); };
+    return catStrings(catSStr(clone(*sizeSuffix), " as "), clone(*traitSpec));
+};
+fn splitAssocTraitOrigin(owner: &String, origin: &String) -> (String, String) ~ {
+    if origin.startsWith("$$sz$") {
+        asAt = origin.findStr(" as ", 0);
+        if asAt >= 5 && asAt + 4 < size(&origin.bytes) {
+            sz = origin.slice(0, asAt);
+            tr = origin.slice(asAt + 4, size(&origin.bytes));
+            return (catStrings(clone(*owner), sz), tr);
+        };
+    };
+    return (clone(*owner), clone(*origin));
+};
+fn recordSizedOwnerIn(st: &mut St, structOwner: &String) -> Int ~ {
+    sfxR = sizeSuffixOfOwner(structOwner);
+    if size(&sfxR.bytes) = 0 { return 0; };
+    head = stripSizeSuffix(structOwner);
+    if size(&head.bytes) = 0 || head = *structOwner { return 0; };
+    idx = (*st).sizedOwners.lookupIndex(&head);
+    let cur: List<String> = if idx >= 0 { clone(*(*st).sizedOwners.valueRefAt(idx)) } else { [] };
+    if indexIn(&cur, structOwner) < 0 {
+        cur.push(clone(*structOwner));
+        (*st).sizedOwners.insert(head, cur);
+    };
+    return 0;
+};
+fn ownersForHead(st: &St, ownerHead: &String) -> List<String> ~ {
+    let out: List<String> = [clone(*ownerHead)];
+    sfxH = sizeSuffixOfOwner(ownerHead);
+    if size(&sfxH.bytes) > 0 { return out; };
+    idx = st.sizedOwners.lookupIndex(ownerHead);
+    if idx >= 0 {
+        xs = st.sizedOwners.valueRefAt(idx);
+        for i in 0..size(xs) {
+            if i < size(xs) { out.push(clone(get(*xs, i))); };
+        };
+    };
+    return out;
+};
+fn implKeysForHead(st: &St, baseTrait: &String, ownerHead: &String) -> List<(String, String)> ~ {
+    let out: List<(String, String)> = [];
+    ows = ownersForHead(st, ownerHead);
+    for oi in 0..size(&ows) {
+        if oi < size(&ows) {
+            ow = &get(ows, oi);
+            sk = (clone(*baseTrait), clone(*ow));
+            spIdx = st.implSpecs.lookupIndex(&sk);
+            added = false;
+            if spIdx >= 0 {
+                spRef = st.implSpecs.valueRefAt(spIdx);
+                for si in 0..size(spRef) {
+                    if si < size(spRef) {
+                        out.push((clone(get(*spRef, si)), clone(*ow)));
+                        added = true;
+                    };
+                };
+            };
+            if !added && (st.implArgs.lookupIndex(&sk) >= 0 || HashSet::contains(&st.impls, &sk)) {
+                out.push(sk);
+            };
+        };
+    };
+    return out;
+};
+fn extractTySizes(st: &St, ty: Int) -> (Bool, List<Int>) ~ {
+    r = resolve(st, ty);
+    if r < 0 || r >= size(&st.tys) { return (false, []); };
+    x = &get(st.tys, r);
+    let out: List<Int> = [];
+    if (*x).kind = TyKind::Array && size(&(*x).args) = 2 {
+        out.push(resolve(st, get(&(*x).args, 1)));
+        return (true, out);
+    };
+    if (*x).kind = TyKind::Named {
+        for a in &(*x).args {
+            if isSizeArgument(st, a) { out.push(resolve(st, a)); };
+        };
+        return (true, out);
+    };
+    return (false, out);
+};
+fn parsePendingOwnerId(owner: &String) -> Int ~ {
+    sfx = sizeSuffixOfOwner(owner);
+    if size(&sfx.bytes) <= 6 || !sfx.startsWith("$$sz$p") { return 0 - 1; };
+    idStr = sfx.slice(6, size(&sfx.bytes));
+    parsedId = parseInt(&idStr);
+    if parsedId.out is Option::None { return 0 - 1; };
+    return (parsedId.out as Option::Some).value;
+};
+fn constIntSizeValue(st: &St, name: &String) -> Int ~ {
+    ci = st.consts.lookupIndex(name);
+    if ci < 0 { return 0 - 1; };
+    c = st.consts.valueRefAt(ci);
+    if (*c).hasInt && (*c).intVal >= 0 { return (*c).intVal; };
+    return 0 - 1;
+};
+fn lookupPendingTraitOwnerInfo(st: &St, pendId: Int) -> (Int, Int, List<String>) ~ {
+    pIdx = findPendingTraitHeaderIdx(st, pendId);
+    if pIdx >= 0 && pIdx < size(&st.implHeaders.pending) {
+        pr = &get(st.implHeaders.pending, pIdx);
+        return (1, (*pr).0.pattern.ty, clone((*pr).1.sizes));
+    };
+    rIdx = findResolvedTraitHeaderIdx(st, pendId);
+    if rIdx >= 0 && rIdx < size(&st.implHeaders.records) {
+        hr = &get(st.implHeaders.records, rIdx);
+        return (2, (*hr).pattern.ty, []);
+    };
+    return (0, 0 - 1, []);
+};
+fn ownerKeyMatchesSelfSizes(st: &St, keyOwner: &String, selfTy: Int) -> Bool ~ {
+    sfx = sizeSuffixOfOwner(keyOwner);
+    if size(&sfx.bytes) = 0 { return true; };
+    if size(&sfx.bytes) <= 5 { return false; };
+    body = sfx.slice(5, size(&sfx.bytes));
+    (aOk, actualSizes) = extractTySizes(st, selfTy);
+    if !aOk { return false; };
+    if body.startsWith("p") {
+        pendId = parsePendingOwnerId(keyOwner);
+        if pendId < 0 { return false; };
+        (pStat, pPatTy, pSizes) = lookupPendingTraitOwnerInfo(st, pendId);
+        if pStat = 0 || pPatTy < 0 { return false; };
+        (pOk, patSizes) = extractTySizes(st, pPatTy);
+        if !pOk || size(&patSizes) != size(&actualSizes) { return false; };
+        for pi in 0..size(&patSizes) {
+            if pi < size(&patSizes) && pi < size(&actualSizes) {
+                pr = get(&patSizes, pi);
+                ar = get(&actualSizes, pi);
+                if pr < 0 || pr >= size(&st.tys) || ar < 0 || ar >= size(&st.tys) { return false; };
+                px = &get(st.tys, pr);
+                ax = &get(st.tys, ar);
+                if (*px).kind = TyKind::SizeConst {
+                    if (*px).n < 0 || (*ax).kind != TyKind::SizeConst || (*ax).n != (*px).n { return false; };
+                } else if (*px).kind = TyKind::SizeParam {
+                    if pStat = 1 && indexIn(&pSizes, &(*px).name) < 0 {
+                        cv = constIntSizeValue(st, &(*px).name);
+                        if cv < 0 || (*ax).kind != TyKind::SizeConst || (*ax).n != cv { return false; };
+                    };
+                } else {
+                    return false;
+                };
+            };
+        };
+        return true;
+    };
+    bv = body.asStr();
+    bn = bv.bytes.len;
+    sp = bv.split(toByte(95));
+    let parts: List<String> = [];
+    while sp.pos <= bn [{ affirm sp.pos >= 0; affirm sp.pos <= bn + 1; affirm bn = bv.bytes.len; }] shrinks bn + 1 - sp.pos {
+        parts.push(sp.nextPart(&bv).toString());
+    };
+    if size(&parts) != size(&actualSizes) { return false; };
+    for pi in 0..size(&parts) {
+        if pi < size(&parts) && pi < size(&actualSizes) {
+            pt = &get(parts, pi);
+            if !(*pt).eqStr("any") {
+                ar = get(&actualSizes, pi);
+                if ar < 0 || ar >= size(&st.tys) { return false; };
+                ax = &get(st.tys, ar);
+                if (*ax).kind != TyKind::SizeConst || (*ax).n < 0 { return false; };
+                if intText((*ax).n) != *pt { return false; };
+            };
+        };
+    };
+    return true;
+};
+
+fn tyMentionsTypeOrSizeParam(st: &St, t: Int) -> Bool ~ {
+    r = resolve(st, t);
+    if r < 0 || r >= size(&st.tys) { return false; };
+    x = &get(st.tys, r);
+    if (*x).kind = TyKind::Param || (*x).kind = TyKind::SizeParam { return true; };
+    for a in &(*x).args {
+        if tyMentionsTypeOrSizeParam(st, a) { return true; };
+    };
+    return false;
+};
+fn hasUnresolvedPendingSize(st: &St, t: Int) -> Bool ~ {
+    r = resolve(st, t);
+    if r < 0 || r >= size(&st.tys) { return false; };
+    x = &get(st.tys, r);
+    if (*x).kind = TyKind::SizeParam { return indexIn(&st.sizeScope, &(*x).name) < 0; };
+    if (*x).kind = TyKind::SizeConst { return (*x).n < 0; };
+    if (*x).kind = TyKind::SizeAssoc || (*x).kind = TyKind::Proj {
+        dependent = false;
+        for a in &(*x).args {
+            if tyMentionsTypeOrSizeParam(st, a) { dependent = true; };
+        };
+        if !dependent { return true; };
+    };
+    for a in &(*x).args {
+        if hasUnresolvedPendingSize(st, a) { return true; };
+    };
+    return false;
+};
+fn normalizePendingSelfTy(st: St, t: Int, depth: Int) -> St ~ {
+    if depth <= 0 || st.status != 0 { return withTy(st, t); };
+    r = resolve(&st, t);
+    x = tyAt(&st, r);
+    if x.kind = TyKind::SizeParam { return normalizeSize(st, r); };
+    if size(&x.args) = 0 { return withTy(st, r); };
+    args = [];
+    changed = false;
+    for a in &x.args {
+        st = normalizePendingSelfTy(st, a, depth - 1);
+        if st.status != 0 { return st; };
+        if st.ty != a { changed = true; };
+        args.push(st.ty);
+    };
+    if x.kind = TyKind::Named && x.name.eqStr("Array") && size(&args) = 2 && !isSizeArgument(&st, get(&args, 0)) && isSizeArgument(&st, get(&args, 1)) {
+        return arrayTy(st, get(&args, 0), get(&args, 1));
+    };
+    k = x.kind;
+    if changed { dAtP = addTyIn(&mut st, Ty { args: args, ..x }); r = st.ty; };
+    if k = TyKind::SizeAssoc { return normalizeSize(st, r); };
+    if k = TyKind::Proj {
+        st = normalizeTyGo(st, r, [], 32);
+        if st.status != 0 { return st; };
+        if kindOf(&st, st.ty) != TyKind::Proj && !sameTy(&st, st.ty, r) {
+            return normalizePendingSelfTy(st, st.ty, depth - 1);
+        };
+        return st;
+    };
+    return withTy(st, r);
+};
+fn findPendingTraitHeaderIdx(st: &St, pendId: Int) -> Int ~ {
+    for pi in 0..size(&st.implHeaders.pending) {
+        if pi < size(&st.implHeaders.pending) {
+            pr = &get(st.implHeaders.pending, pi);
+            if (*pr).0.id = pendId && size(&(*pr).0.traitSpec.bytes) > 0 && size(&(*pr).0.method.bytes) = 0 {
+                return pi;
+            };
+        };
+    };
+    return 0 - 1;
+};
+fn findResolvedTraitHeaderIdx(st: &St, pendId: Int) -> Int ~ {
+    for ri in 0..size(&st.implHeaders.records) {
+        if ri < size(&st.implHeaders.records) {
+            hr = &get(st.implHeaders.records, ri);
+            if (*hr).pkg = st.defState.unitPkg && (*hr).modu = st.defState.unitModu && (*hr).id = pendId && size(&(*hr).traitSpec.bytes) > 0 && size(&(*hr).method.bytes) = 0 {
+                return ri;
+            };
+        };
+    };
+    return 0 - 1;
+};
+fn getPendingHeaderAt(st: &St, idx: Int) -> Option<(ImplHeader, HeaderScope)> ~ {
+    if idx >= 0 && idx < size(&st.implHeaders.pending) {
+        return Option::Some { value: clone(get(&st.implHeaders.pending, idx)) };
+    };
+    return Option::None;
+};
+fn setPendingHeaderAt(st: St, idx: Int, val: (ImplHeader, HeaderScope)) -> St ~ {
+    if idx >= 0 && idx < size(&st.implHeaders.pending) {
+        st.implHeaders.pending.set(idx, val);
+    };
+    return st;
+};
+fn swapHeaderScopeInState(st: St, scope: HeaderScope) -> (St, HeaderScope) ~ {
+    sizes = mem::replace(&mut st.sizeScope, scope.sizes);
+    bounds = mem::replace(&mut st.activeBounds, scope.bounds);
+    projections = mem::replace(&mut st.projEqs, scope.projections);
+    constants = mem::replace(&mut st.constEqs, scope.constants);
+    return (st, HeaderScope { sizes: sizes, bounds: bounds, projections: projections, constants: constants });
+};
+fn resolvePendingImplSelfTy(st: St, structOwner: &String, rawSelfTy: Int) -> (St, Bool, Int) ~ {
+    sfx = sizeSuffixOfOwner(structOwner);
+    if size(&sfx.bytes) <= 6 || !sfx.startsWith("$$sz$p") { return (st, true, rawSelfTy); };
+    idStr = sfx.slice(6, size(&sfx.bytes));
+    parsedId = parseInt(&idStr);
+    if parsedId.out is Option::None { return (st, false, rawSelfTy); };
+    pendId = (parsedId.out as Option::Some).value;
+    foundIdx = findPendingTraitHeaderIdx(&st, pendId);
+    savedOpt = getPendingHeaderAt(&st, foundIdx);
+    if savedOpt is Option::None {
+        recIdx = findResolvedTraitHeaderIdx(&st, pendId);
+        if recIdx >= 0 && recIdx < size(&st.implHeaders.records) {
+            hr = &get(st.implHeaders.records, recIdx);
+            return (st, true, (*hr).pattern.ty);
+        };
+        return (st, false, rawSelfTy);
+    };
+    savedEntry = (savedOpt as Option::Some).value;
+    guardHdr = clone(savedEntry.0);
+    guardHdr.id = 0 - 1;
+    guardScope = clone(savedEntry.1);
+    st = setPendingHeaderAt(st, foundIdx, (guardHdr, emptyHeaderScope()));
+    (st, outerScope) = swapHeaderScopeInState(st, guardScope);
+    savedStatus = st.status;
+    savedMsg = clone(st.msg);
+    st.status = 0;
+    st.msg = String::new();
+    targetSelfTy = if savedEntry.0.pattern.ty >= 0 { savedEntry.0.pattern.ty } else { rawSelfTy };
+    st = normalizePendingSelfTy(st, targetSelfTy, 16);
+    normOk = st.status = 0;
+    normTy = if normOk { st.ty } else { rawSelfTy };
+    unresolved = !normOk || hasUnresolvedPendingSize(&st, normTy);
+    st.status = savedStatus;
+    st.msg = savedMsg;
+    (st, usedScope) = swapHeaderScopeInState(st, outerScope);
+    st = setPendingHeaderAt(st, foundIdx, savedEntry);
+    if unresolved { return (st, false, rawSelfTy); };
+    return (st, true, normTy);
+};
+
 fn resolveShorthandConstTrait(st: &St, selfTy: Int, cname: &String) -> String ~ {
     sr = resolve(st, selfTy);
     sx = tyAt(st, sr);
@@ -2059,7 +2407,7 @@ fn resolveShorthandConstTrait(st: &St, selfTy: Int, cname: &String) -> String ~ 
         for ei in 0..st.implAssocConsts.size() {
             if ei < st.implAssocConsts.size() {
                 e = st.implAssocConsts.entryRef(ei);
-                if (*e).key.1 = h2 {
+                if stripSizeSuffix(&(*e).key.1) = h2 && ownerKeyMatchesSelfSizes(st, &(*e).key.1, sr) {
                     for ici in 0..size(&(*e).value) {
                         if ici < size(&(*e).value) && get((*e).value, ici).name = *cname {
                             if size(found.bytes) = 0 { found = clone((*e).key.0); }
@@ -2149,19 +2497,20 @@ fn tyArgsMatchRigid(st: &St, haveArgs: &List<Int>, wantedArgs: &List<Int>) -> Bo
     return true;
 };
 fn specsSatisfyTraitInState(st: St, trName: &String, owner: &String, r: Int, wantedArgs: &List<Int>, isRigidOwner: Bool, sysReg: Int, scopedLt: Int, depth: Int, stack: &List<String>, fuel: Int) -> (St, Bool) ~ {
-    spKey = (clone(*trName), clone(*owner));
-    spIdx = st.implSpecs.lookupIndex(&spKey);
-    if spIdx >= 0 {
-        specs = clone(*st.implSpecs.valueRefAt(spIdx));
-        for si in 0..size(&specs) {
-            if si < size(&specs) {
-                sp = &get(specs, si);
-                iaKey = (clone(*sp), clone(*owner));
+    keys = implKeysForHead(&st, trName, owner);
+    if size(&keys) > 0 {
+        for ki in 0..size(&keys) {
+            if ki < size(&keys) {
+                iaKey = clone(get(&keys, ki));
                 iaIdx = st.implArgs.lookupIndex(&iaKey);
                 if iaIdx >= 0 {
-                    iaTy = (*st.implArgs.valueRefAt(iaIdx)).ty;
-                    iaArgs = clone((*st.implArgs.valueRefAt(iaIdx)).args);
-                    if isRigidOwner {
+                    iaRef = st.implArgs.valueRefAt(iaIdx);
+                    iaTy = if (*iaRef).selfTy >= 0 { (*iaRef).selfTy } else { (*iaRef).ty };
+                    iaArgs = clone((*iaRef).args);
+                    (st, pendOkS, iaTy) = resolvePendingImplSelfTy(st, &iaKey.1, iaTy);
+                    if !pendOkS {
+                        // Pending forward-const impl still unresolved; never match as wildcard.
+                    } else if isRigidOwner {
                         if sameTy(&st, iaTy, r) && tyArgsMatchRigid(&st, &iaArgs, wantedArgs) {
                             return (st, true);
                         };
@@ -2215,14 +2564,14 @@ fn specsSatisfyTraitInState(st: St, trName: &String, owner: &String, r: Int, wan
                             if met { return (st, true); };
                         };
                     };
+                } else if !isRigidOwner && size(wantedArgs) = 0 && !iaKey.1.eqStr("$blanket") && HashSet::contains(&st.impls, &iaKey) && ownerKeyMatchesSelfSizes(&st, &iaKey.1, r) {
+                    let emptyN: List<String> = [];
+                    let emptyV: List<Int> = [];
+                    (st, met) = implBoundsMetInState(st, &iaKey, &emptyN, &emptyV, sysReg, scopedLt, depth - 1, stack, fuel);
+                    if met { return (st, true); };
                 };
             };
         };
-    } else if !isRigidOwner && size(wantedArgs) = 0 && !(*owner).eqStr("$blanket") && HashSet::contains(&st.impls, &spKey) {
-        let emptyN: List<String> = [];
-        let emptyV: List<Int> = [];
-        (st, met) = implBoundsMetInState(st, &spKey, &emptyN, &emptyV, sysReg, scopedLt, depth - 1, stack, fuel);
-        if met { return (st, true); };
     };
     return (st, false);
 };
@@ -2347,11 +2696,13 @@ fn implBoundsMetInState(st: St, iaKey: &(String, String), bindNames: &List<Strin
     };
     return (st, true);
 };
-fn matchAssocConstList(st: St, icIdx: Int, spec: &String, curOwnerC: &String, cname: &String, selfN: Int, xArgs: &List<Int>, nSTrait: Int, sysReg: Int, scopedLt: Int) -> (St, Bool, Int, Int) ~ {
-    if icIdx < 0 || icIdx >= st.implAssocConsts.size() { return (st, false, 0, 0); };
-    isBlanketC = (*curOwnerC).eqStr("$blanket");
+fn matchAssocConstList(st: St, icIdx: Int, icKey: &(String, String), cname: &String, selfN: Int, xArgs: &List<Int>, nSTrait: Int, sysReg: Int, scopedLt: Int) -> (St, Int, Int, Int) ~ {
+    if icIdx < 0 || icIdx >= st.implAssocConsts.size() { return (st, 0, 0, 0); };
     nIcs = size(*st.implAssocConsts.valueRefAt(icIdx));
     let emptyStack: List<String> = [];
+    foundCount = 0;
+    hitKind = 0;
+    hitVal = 0;
     for ici in 0..nIcs {
         if icIdx >= 0 && icIdx < st.implAssocConsts.size() && ici < size(*st.implAssocConsts.valueRefAt(icIdx)) {
             nameHit = (*(&get(*st.implAssocConsts.valueRefAt(icIdx), ici))).name = *cname;
@@ -2361,51 +2712,72 @@ fn matchAssocConstList(st: St, icIdx: Int, spec: &String, curOwnerC: &String, cn
                 hasIntC = (*icRef0).hasInt;
                 intValC = (*icRef0).intVal;
                 symSizeC = (*icRef0).symSize;
-                m = matchTyPat(&st, selfPatC, selfN, [], [], sysReg, scopedLt);
-                if m.ok && nSTrait > 0 {
-                    iaKeyC = (clone(spec), clone(curOwnerC));
-                    iaIdx = st.implArgs.lookupIndex(&iaKeyC);
-                    if iaIdx < 0 {
-                        m = PatMatchOut { ok: false, names: m.names, vals: m.vals };
-                    } else {
-                        iaRefC = st.implArgs.valueRefAt(iaIdx);
-                        m = matchImplAssocArgs(&st, &(*iaRefC).args, xArgs, nSTrait, m, sysReg, scopedLt);
+                (st, pendOkC, selfPatC) = resolvePendingImplSelfTy(st, &(*icKey).1, selfPatC);
+                if pendOkC {
+                    m = matchTyPat(&st, selfPatC, selfN, [], [], sysReg, scopedLt);
+                    if m.ok && nSTrait > 0 {
+                        iaIdx = st.implArgs.lookupIndex(icKey);
+                        if iaIdx < 0 {
+                            m = PatMatchOut { ok: false, names: m.names, vals: m.vals };
+                        } else {
+                            iaRefC = st.implArgs.valueRefAt(iaIdx);
+                            m = matchImplAssocArgs(&st, &(*iaRefC).args, xArgs, nSTrait, m, sysReg, scopedLt);
+                        };
                     };
-                };
-                if m.ok && isBlanketC {
-                    iaKeyChk = (clone(*spec), clone(*curOwnerC));
-                    (st, metC) = implBoundsMetInState(st, &iaKeyChk, &m.names, &m.vals, sysReg, scopedLt, 8, &emptyStack, 32);
-                    if !metC {
-                        m = PatMatchOut { ok: false, names: m.names, vals: m.vals };
+                    if m.ok && (st.implBounds.lookupIndex(icKey) >= 0 || st.implProjEqs.lookupIndex(icKey) >= 0) {
+                        (st, metC) = implBoundsMetInState(st, icKey, &m.names, &m.vals, sysReg, scopedLt, 8, &emptyStack, 32);
+                        if !metC {
+                            m = PatMatchOut { ok: false, names: m.names, vals: m.vals };
+                        };
                     };
-                };
-                if m.ok {
-                    if hasIntC && intValC >= 0 { return (st, true, 1, intValC); };
-                    if symSizeC >= 0 { return (st, true, 2, symSizeC); };
+                    if m.ok {
+                        if hasIntC && intValC >= 0 {
+                            foundCount = foundCount + 1;
+                            hitKind = 1;
+                            hitVal = intValC;
+                        } else if symSizeC >= 0 {
+                            foundCount = foundCount + 1;
+                            hitKind = 2;
+                            hitVal = symSizeC;
+                        };
+                    };
                 };
             };
         };
     };
-    return (st, false, 0, 0);
+    if foundCount = 1 { return (st, 1, hitKind, hitVal); };
+    if foundCount > 1 { return (st, 2, 0, 0); };
+    return (st, 0, 0, 0);
 };
-fn lookupImplAssocConst(st: St, trName: &String, curOwnerC: &String, cname: &String, selfN: Int, xArgs: &List<Int>, nSTrait: Int, sysReg: Int, scopedLt: Int, fallbackBare: Bool) -> (St, Bool, Int, Int) ~ {
-    sKeyC = (clone(trName), clone(curOwnerC));
-    sIdxC = st.implSpecs.lookupIndex(&sKeyC);
-    let specs: List<String> = [];
-    if sIdxC >= 0 { specs = clone(*st.implSpecs.valueRefAt(sIdxC)); }
-    else if fallbackBare { specs.push(clone(trName)); };
-    for si in 0..size(&specs) {
-        if si < size(&specs) {
-            spec = &get(specs, si);
-            icKeyC = (clone(*spec), clone(curOwnerC));
+fn lookupImplAssocConst(st: St, trName: &String, curOwnerC: &String, cname: &String, selfN: Int, xArgs: &List<Int>, nSTrait: Int, sysReg: Int, scopedLt: Int, fallbackBare: Bool) -> (St, Int, Int, Int) ~ {
+    keys = implKeysForHead(&st, trName, curOwnerC);
+    if size(&keys) = 0 && fallbackBare {
+        ows = ownersForHead(&st, curOwnerC);
+        for oi in 0..size(&ows) {
+            if oi < size(&ows) { keys.push((clone(*trName), clone(get(&ows, oi)))); };
+        };
+    };
+    foundCount = 0;
+    hitKind = 0;
+    hitVal = 0;
+    for ki in 0..size(&keys) {
+        if ki < size(&keys) {
+            icKeyC = clone(get(&keys, ki));
             icIdx = st.implAssocConsts.lookupIndex(&icKeyC);
             if icIdx >= 0 {
-                (st, hit, kind, val) = matchAssocConstList(st, icIdx, spec, curOwnerC, cname, selfN, xArgs, nSTrait, sysReg, scopedLt);
-                if hit { return (st, hit, kind, val); };
+                (st, hitSt, kind, val) = matchAssocConstList(st, icIdx, &icKeyC, cname, selfN, xArgs, nSTrait, sysReg, scopedLt);
+                if hitSt = 2 { return (st, 2, 0, 0); };
+                if hitSt = 1 {
+                    foundCount = foundCount + 1;
+                    hitKind = kind;
+                    hitVal = val;
+                    if foundCount > 1 { return (st, 2, 0, 0); };
+                };
             };
         };
     };
-    return (st, false, 0, 0);
+    if foundCount = 1 { return (st, 1, hitKind, hitVal); };
+    return (st, 0, 0, 0);
 };
 fn namedSizeValue(st: &St, name: &String) -> Int ~ {
     if indexIn(&st.sizeScope, name) >= 0 { return 0 - 1; };
@@ -2523,13 +2895,16 @@ fn normalizeSize(st: St, s: Int) -> St ~ {
             st = lScoped(st);
             scopedLt = st.ty;
             nSTrait = if size(&normArgs) > 1 { size(&normArgs) - 1 } else { 0 };
-            (st, hitC, kindC, valC) = lookupImplAssocConst(st, &trName, &ownerHead, &cname, selfN, &normArgs, nSTrait, sysReg, scopedLt, true);
-            if !hitC && !ownerHead.eqStr("$blanket") {
+            (st, hitStC, kindC, valC) = lookupImplAssocConst(st, &trName, &ownerHead, &cname, selfN, &normArgs, nSTrait, sysReg, scopedLt, true);
+            if hitStC = 0 && !ownerHead.eqStr("$blanket") {
                 bOwnerC = String::fromStr("$blanket");
-                (st, hitC, kindC, valC) = lookupImplAssocConst(st, &trName, &bOwnerC, &cname, selfN, &normArgs, nSTrait, sysReg, scopedLt, false);
+                (st, hitStC, kindC, valC) = lookupImplAssocConst(st, &trName, &bOwnerC, &cname, selfN, &normArgs, nSTrait, sysReg, scopedLt, false);
             };
-            if hitC && kindC = 1 { return sizeConst(st, valC); };
-            if hitC && kindC = 2 { return normalizeSize(st, valC); };
+            if hitStC = 2 {
+                return typeError(st, catStrings(catStrS("ambiguous associated constant ", render(&st, selfN)), catStrS("::", clone(cname))));
+            };
+            if hitStC = 1 && kindC = 1 { return sizeConst(st, valC); };
+            if hitStC = 1 && kindC = 2 { return normalizeSize(st, valC); };
         };
     };
     if argsChanged || (size(&x.types) > 0 && trName != get(&x.types, 0)) {
@@ -2777,7 +3152,7 @@ fn resolveShorthandProjTrait(st: St, selfTy: Int, assoc: &String, stack: &List<S
         for ei in 0..st.implAssocTypes.size() {
             if ei < st.implAssocTypes.size() {
                 e = st.implAssocTypes.entryRef(ei);
-                if (*e).key.1 = h2 {
+                if stripSizeSuffix(&(*e).key.1) = h2 && ownerKeyMatchesSelfSizes(&st, &(*e).key.1, sr) {
                     for iai in 0..size(&(*e).value) {
                         if iai < size(&(*e).value) && get((*e).value, iai).name = *assoc {
                             if size(found.bytes) = 0 { found = clone((*e).key.0); }
@@ -2854,25 +3229,28 @@ fn findMatchingImplAssoc(st: St, iatKey: &(String, String), assocName: &String, 
                 iaRef0 = &get(*st.implAssocTypes.valueRefAt(iatIdx), ii);
                 iaSelfPat = (*iaRef0).selfPatTy;
                 iaRhsTy = (*iaRef0).rhsTy;
-                m = matchTyPat(&st, iaSelfPat, selfN, [], [], sysReg, scopedLt);
-                if m.ok && nTrait > 0 && !hasAngle {
-                    iaRecIdx = st.implArgs.lookupIndex(iatKey);
-                    if iaRecIdx < 0 {
-                        m = PatMatchOut { ok: false, names: m.names, vals: m.vals };
-                    } else {
-                        iaRefN = st.implArgs.valueRefAt(iaRecIdx);
-                        m = matchImplAssocArgs(&st, &(*iaRefN).args, projArgs, nTrait, m, sysReg, scopedLt);
+                (st, pendOkA, iaSelfPat) = resolvePendingImplSelfTy(st, &(*iatKey).1, iaSelfPat);
+                if pendOkA {
+                    m = matchTyPat(&st, iaSelfPat, selfN, [], [], sysReg, scopedLt);
+                    if m.ok && nTrait > 0 && !hasAngle {
+                        iaRecIdx = st.implArgs.lookupIndex(iatKey);
+                        if iaRecIdx < 0 {
+                            m = PatMatchOut { ok: false, names: m.names, vals: m.vals };
+                        } else {
+                            iaRefN = st.implArgs.valueRefAt(iaRecIdx);
+                            m = matchImplAssocArgs(&st, &(*iaRefN).args, projArgs, nTrait, m, sysReg, scopedLt);
+                        };
                     };
-                };
-                if m.ok && isBlanketOwner {
-                    (st, metB) = implBoundsMetInState(st, iatKey, &m.names, &m.vals, sysReg, scopedLt, 8, stack, fuel);
-                    if !metB {
-                        m = PatMatchOut { ok: false, names: m.names, vals: m.vals };
+                    if m.ok && isBlanketOwner {
+                        (st, metB) = implBoundsMetInState(st, iatKey, &m.names, &m.vals, sysReg, scopedLt, 8, stack, fuel);
+                        if !metB {
+                            m = PatMatchOut { ok: false, names: m.names, vals: m.vals };
+                        };
                     };
-                };
-                if m.ok && iatIdx >= 0 && iatIdx < st.implAssocTypes.size() && ii < size(*st.implAssocTypes.valueRefAt(iatIdx)) {
-                    iaRefHit = &get(*st.implAssocTypes.valueRefAt(iatIdx), ii);
-                    return (st, true, clone((*iaRefHit).gatParams), iaRhsTy, m.names, m.vals);
+                    if m.ok && iatIdx >= 0 && iatIdx < st.implAssocTypes.size() && ii < size(*st.implAssocTypes.valueRefAt(iatIdx)) {
+                        iaRefHit = &get(*st.implAssocTypes.valueRefAt(iatIdx), ii);
+                        return (st, true, clone((*iaRefHit).gatParams), iaRhsTy, m.names, m.vals);
+                    };
                 };
             };
         };
@@ -2995,18 +3373,23 @@ fn normalizeTyGo(st: St, t: Int, stack: List<String>, fuel: Int) -> St ~ {
         scopedLt = st.ty;
         for oi in 0..size(&ownersToTry) {
             curOwner = clone(get(&ownersToTry, oi));
-            let specs: List<String> = [];
+            let keysN: List<(String, String)> = [];
             if hasAngle {
-                specs = [clone(trName)];
+                owsN = ownersForHead(&st, &curOwner);
+                for oki in 0..size(&owsN) {
+                    if oki < size(&owsN) { keysN.push((clone(trName), clone(get(&owsN, oki)))); };
+                };
             } else {
-                spKeyN = (clone(trName), clone(curOwner));
-                spIdx = st.implSpecs.lookupIndex(&spKeyN);
-                if spIdx >= 0 { specs = clone(*st.implSpecs.valueRefAt(spIdx)); };
-                if size(&specs) = 0 && !curOwner.eqStr("$blanket") { specs = [clone(trName)]; };
+                keysN = implKeysForHead(&st, &trName, &curOwner);
+                if size(&keysN) = 0 && !curOwner.eqStr("$blanket") {
+                    owsN = ownersForHead(&st, &curOwner);
+                    for oki in 0..size(&owsN) {
+                        if oki < size(&owsN) { keysN.push((clone(trName), clone(get(&owsN, oki)))); };
+                    };
+                };
             };
-            for si in 0..size(&specs) {
-                spec = clone(get(&specs, si));
-                iatKey = (clone(spec), clone(curOwner));
+            for si in 0..size(&keysN) {
+                iatKey = clone(get(&keysN, si));
                 (st, hitIa, iaGatParams, iaRhsTy, mNames, mVals) = findMatchingImplAssoc(st, &iatKey, &assocName, selfN, nTrait, hasAngle, &projArgs, curOwner.eqStr("$blanket"), sysReg, scopedLt, &nextStack, fuel);
                 if hitIa {
                     nAssoc = size(&projArgs) - 1 - nTrait;

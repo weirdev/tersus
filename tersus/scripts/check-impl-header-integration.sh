@@ -40,3 +40,35 @@ for arg in 'fn(Int) -> Int' '(fn(Int) -> Int, Int)'; do
     "$compiler" mir "$tmp/local.tersus" > "$tmp/local.mir"
     grep -F 'call const fn "<Packet$$sz$3>::pick" 0 ' "$tmp/local.mir"
 done
+
+cat > "$tmp/d2_nonparam.tersus" <<'EOF'
+struct Packet<n> { cells: Array<Int, n> };
+trait Tag { fn pick(x: &Self) -> Int; };
+impl Tag for Packet<3> { fn pick(x: &Self) -> Int { return 30; }; };
+impl Tag for Packet<4> { fn pick(x: &Self) -> Int { return 4; }; };
+fn run<T: Tag>(p: &T) -> Int { return p.pick(); };
+a = Packet<3> { cells: #[1, 2, 3] };
+b = Packet<4> { cells: #[1, 2, 3, 4] };
+return a.pick() + b.pick() + run(&a) + run(&b);
+EOF
+"$compiler" mir "$tmp/d2_nonparam.tersus" > "$tmp/d2_nonparam.mir"
+grep -F 'call const fn "<Packet$$sz$3 as Tag>::pick" ' "$tmp/d2_nonparam.mir"
+grep -F 'call const fn "<Packet$$sz$4 as Tag>::pick" ' "$tmp/d2_nonparam.mir"
+grep -F 'call const fn "Tag for Packet$$sz$3::pick" ' "$tmp/d2_nonparam.mir"
+grep -F 'call const fn "Tag for Packet$$sz$4::pick" ' "$tmp/d2_nonparam.mir"
+
+cat > "$tmp/d2_param.tersus" <<'EOF'
+struct Wrap<T, n> { item: T, cells: Array<Int, n> };
+trait Tag<A> { fn pick(w: &Self, a: A) -> Int; };
+impl<T> Tag<T> for Wrap<T, 3> { fn pick(w: &Self, a: T) -> Int { return 30; }; };
+impl<T> Tag<T> for Wrap<T, 4> { fn pick(w: &Self, a: T) -> Int { return 4; }; };
+fn run<W: Tag<Int>>(w: &W, v: Int) -> Int { return w.pick(v); };
+a = Wrap<Int, 3> { item: 1, cells: #[1, 2, 3] };
+b = Wrap<Int, 4> { item: 2, cells: #[1, 2, 3, 4] };
+return a.pick(0) + b.pick(0) + run(&a, 0) + run(&b, 0);
+EOF
+"$compiler" mir "$tmp/d2_param.tersus" > "$tmp/d2_param.mir"
+grep -F 'call const fn "<Wrap$$sz$3 as Tag<'\''T>>::pick<Int>" ' "$tmp/d2_param.mir"
+grep -F 'call const fn "<Wrap$$sz$4 as Tag<'\''T>>::pick<Int>" ' "$tmp/d2_param.mir"
+grep -F 'call const fn "Tag<'\''T> for Wrap$$sz$3::pick[Int]" ' "$tmp/d2_param.mir"
+grep -F 'call const fn "Tag<'\''T> for Wrap$$sz$4::pick[Int]" ' "$tmp/d2_param.mir"

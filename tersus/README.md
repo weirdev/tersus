@@ -47,6 +47,11 @@ Opt-in compiler diagnostics (disabled by default with zero stderr output):
 
 See [PERFORMANCE.md](PERFORMANCE.md) for compiler performance guidelines (in-place field writes on large structs, zero-clone pass traversal, forked COW worker invariants, allocator pools) and `scripts/perf_guard.py` (`check-ir`, `check-alloc`, `lint`, and matched-hardware `ab` benchmarks against `bootstrap/perf_budgets.json`).
 
+**Static generics roadmap:**
+- Phase 1 — Disjoint concrete-size inherent and user-trait impls (`D1a → D1b → D1c → D2`, done): unified `AstInterface` impl-header coherence with scoped full-key `ConstEq`, checked directional candidate selection and shared default substitution, owner-first structural `<Owner$$sz$...>` targets for inherent and user-trait impls (structs, enums, and `Array<T, n>`), lexical `Self`, complete-header MIR bound dispatch with companion check wrappers, end-to-end typed qualified associated constants (`<Packet<3> as Tag>::LEN` in expressions and array sizes), and explicit rejection of concrete-size built-in head-only traits (`Copy`, `Clone`, `Drop`, `Deref`, `DerefMut`, `Eq`, `ExactEq`, `Allocator`, `BulkFree`, `Future`, `Fn*`).
+- Phase 2 (`D3`, planned): specializing named generic functions against concrete expected `fn(...) -> ...` thin-pointer types.
+- Phase 3 (`D4 → D5 → D6`, planned): return-position `impl Trait` opaque nominal carriers with proof opacity and zero-cost layout/drop.
+
 **Future lowering roadmap:** lower owned `S { f: v, ..s }` struct updates directly to move + in-place `assignref` inside `lib/elaborate/lowerexpr.tersus` so large structs do not expand to `N` `takefield`s + `makedata` at the language level.
 
 ## Validator written in Tersus
