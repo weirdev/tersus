@@ -33,7 +33,8 @@ return direct(6) + nested(1, true) + nested();
 '''
 
 COROUTINE = '''\
-import std::future::future { ready, blockOn };
+import std::future::future { ready };
+import std::async::block { blockOn };
 async fn copied(n: Int) -> Int ~ {
     i = n;
     while i > 0 shrinks i { i = i - 1; };

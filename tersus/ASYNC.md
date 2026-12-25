@@ -9,7 +9,8 @@ Tersus's MIR already represents every function as a graph of basic blocks ending
 This design adapts Rust's `core::task` and `core::future` stack:
 
 - **`std::task`** (`lib/std/task/task.tersus`): `Poll<T>`, `RawWakerVTable`, `RawWaker`, `Waker`, `Context`.
-- **`std::future`** (`lib/std/future/future.tersus`): the `Future` trait (`type Output;`), leaf futures (`Ready<T>`, `Pending<T>`, `PollFn<T, F>`), and drivers (`pollOnce`, parking `blockOn` over `std::sync::park` + `std::atomic`).
+- **`std::future`** (`lib/std/future/future.tersus`): the `Future` trait (`type Output;`), `SpecPred`/`TrivialSpec`, leaf futures (`Ready<T>`, `Pending<T>`, `PollFn<T, F>`), and single-step driver (`pollOnce`), depending only on `std::core` and `std::task`.
+- **`std::async::block`** (`lib/std/async/block.tersus`, re-exported by `std::async::waiter`): reusable pooled `Parker` (`atomic_invariant shared ParkerSlot`) and parking `blockOn` over `std::sync::park` + `std::atomic`.
 
 It adapts four details where Tersus's borrow checker, proof model, and current type system differ from Rust:
 
@@ -190,7 +191,10 @@ Omitting `writes(...)` on `trait Future` defaults to `writes(self, cx)`, letting
 - **`Pending<T>` and `pending()`**: empty generic struct `struct Pending<T> { };` whose `poll` always returns `Poll::Pending`.
 - **`PollFn<T, F>` and `pollFn(f)`**: wraps a stateful `F: Fn(&mut self, &mut Context) -> Poll<T>` closure as a `Future` with `type Output = T;`.
 - **`pollOnce<F: Future>(f: &mut F, cx: &mut Context) -> Poll<F::Output>`**: single non-blocking poll step (terminating, usable from non-`~` callers and tests).
-- **`blockOn<F: Future>(f: F) -> F::Output ~`**: real single-task executor backed by `std::sync::park` (`waitWord` / `wakeOne` over `LinuxFutex` or `PortableSpin`) and `std::atomic` (`AtomicInt` state word + refcount). `blockOn` allocates a small parker state, constructs a real parking `Waker`, polls `f`, and parks on the atomic word whenever `poll` returns `Poll::Pending` until a cloned `Waker` wakes it (including from another `Thread`), freeing the parker state once both `blockOn` and all cloned wakers have dropped.
+
+### `std::async::block` (`lib/std/async/block.tersus`, re-exported by `std::async::waiter`)
+
+- **`ParkerSlot`, `Parker`, and `blockOn<F: Future>(f: F) -> F::Output ~`**: real single-task executor backed by `std::sync::park` (`waitWord` / `wakeOne` over `LinuxFutex` or `PortableSpin`) and `std::atomic` (`AtomicInt` state word + refcount). `blockOn` allocates a small parker state, constructs a real parking `Waker`, polls `f`, and parks on the atomic word whenever `poll` returns `Poll::Pending` until a cloned `Waker` wakes it (including from another `Thread`), freeing the parker state once both `blockOn` and all cloned wakers have dropped. Kept in `std::async::block` (rather than `std::future`) so `std::prelude` does not transitively pull in `std::atomic`, `std::sync`, `std::sys`, `std::arc`, or `std::time`.
 
 ---
 
@@ -265,9 +269,9 @@ Once conditional output contracts (roadmap step 16: `affirm return is Poll::Read
 1. **Generic enums** (PR #358) & **`Option`/`Result`** (PR #369) — **Merged**.
 2. **Non-`Block` `Drop` impls** (PR #378) — **Merged**.
 3. **Move-based `replace` and generic `mem::replace(&mut T, T) -> T`** (PR #376) — **Merged**.
-4. **`std::task` and `std::future`** — **Implemented** (`lib/std/task/task.tersus`, `lib/std/future/future.tersus`, `tests/corpus/future.tests`): `Poll<T>` (with `unwrapOr` and `pollMap`), `RawWakerVTable` (with `tag`), `RawWaker`, sealed `Waker` (private `raw`, `fromRaw`, `intoRaw`, `willWake`, dissolve-on-`wake`), `Context` (private `waker`, `cloneWaker`, `wakeByRef`), `Future` (`type Output;`), `Ready<T>` (over `Option<T>` + `mem::replace`), `Pending<T>`, `PollFn<T, F>`, `pollOnce`, reusable pooled `Parker` (`atomic_invariant shared ParkerSlot` backed by `Addr::alloc(2)` over `std::sync::park` + `std::atomic`), and parking `blockOn`.
+4. **`std::task` and `std::future`** — **Implemented** (`lib/std/task/task.tersus`, `lib/std/future/future.tersus`, `tests/corpus/future.tests`): `Poll<T>` (with `unwrapOr` and `pollMap`), `RawWakerVTable` (with `tag`), `RawWaker`, sealed `Waker` (private `raw`, `fromRaw`, `intoRaw`, `willWake`, dissolve-on-`wake`), `Context` (private `waker`, `cloneWaker`, `wakeByRef`), `Future` (`type Output;`), `SpecPred`/`TrivialSpec`, `Ready<T>` (over `Option<T>` + `mem::replace`), `Pending<T>`, `PollFn<T, F>`, and `pollOnce`.
 5. **`std::async` concurrency stdlib** — **Implemented** (`lib/std/async/*.tersus`, `examples/async_verified_ledger.tersus`, modernized onto `Arc` + `Mutex` + `MutexCore<T>` / `RwCore<T>` / `OnceCell<T>` for arbitrary non-`Copy` `T` with zero `pageAlloc`):
-   - `std::async::waiter` (`WaitQueue` with zero-clone in-place `Option<WaiterEntry>` shifting, `&self` `WaitList`, re-exported `Parker`) and `std::async::combinators` (`yieldNow`, `join2`, `select2`, `Either`) — `tests/corpus/async_core.tests`.
+   - `std::async::block` (reusable pooled `Parker` via `atomic_invariant shared ParkerSlot` backed by `Addr::alloc(2)` over `std::sync::park` + `std::atomic`, and parking `blockOn`), `std::async::waiter` (`WaitQueue` with zero-clone in-place `Option<WaiterEntry>` shifting, `&self` `WaitList`, re-exporting `ParkerSlot`, `Parker`, `blockOn`), and `std::async::combinators` (`yieldNow`, `join2`, `select2`, `Either`) — `tests/corpus/async_core.tests`.
    - `std::async::locks` (`Arc`-backed `AsyncMutex<T>`, writer-fair `@sharesInner` `AsyncRwLock<T>`, stored-permit/broadcast `AsyncNotify`, `OnceCell<T>` + `WaitList`-backed `@sharesInner` `AsyncOnceCell<T>` with reference-free futures, `Drop` guards, and cancellation baton-passing) — `tests/corpus/async_locks.tests`.
    - `std::async::channel` (`AsyncOneshot<T>` with linear `AsyncOneshotTx<T>` + `AsyncOneshotRx<T>: Future<Output = RecvResult<T>>`, bounded MPMC `AsyncChannel<T>` over `List<Option<T>>` ring) — `tests/corpus/async_channel.tests`.
    - `std::async::ordered` (`AsyncOrderedMutex<T>`, `AsyncOrderedRwLock<T>` with concrete linear futures `pollStep`/`takeGuard`/`cancel`/`wait` reusing `Held`/`LevelTag`) and `std::async::obligations` (`AsyncOblOneshot<T>` with terminating `send` over `MutexCore<OnceValue<T>>` + `MutexCore<Option<Waker>>` and `Future<Output = T>` `recv(&held, &debt)`, `AsyncOblNotify`, `AsyncOblCondVar` reusing `OblDebt`/`MustSend`/`MustSignal`) — `tests/corpus/async_proofs.tests`.
