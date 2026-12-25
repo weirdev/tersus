@@ -1,7 +1,12 @@
 import data::codec::codec { Token, isRegionParamName, regionParamBase, pushIntDigits };
 import data::meta::meta { FnKind };
+import std::core::types { Option };
+import data::ast::ast { AstBody, AstBuiltin, AstExpression, AstNode, AstStatement, AstValue };
+import data::intrinsics::intrinsics { AstPrim };
+import data::reader::reader { nameValue };
 import mir::full::full { FullProgram };
-import mir::full::tokens { numberAt, sliceTokens, textAt, textStrAt, tokenLine, typeEnd, wordIs };
+import mir::full::records { assumeCount, assumeMetaAt, assumeTrusted, nodeRef, statementRef };
+import mir::full::tokens { integerAt, numberAt, sliceTokens, textAt, textStrAt, tokenLine, typeEnd, wordIs };
 import mir::instances::names { renderCopyType };
 
 import compiler::bootstrap { StatusOut, statusErr, statusOk };
@@ -37,27 +42,80 @@ fn renderAssumptions(p: &FullProgram) -> String ~ {
             d5 = res.pushStr(&f.meta.externSymbol);
             d6 = res.pushByte(toByte(10));
         };
-        for b in &f.blocks {
-            for row in &b.lines {
-                if wordIs(row, 0, "assumes") || (wordIs(row, 0, "ghost") && wordIs(row, 1, "axiom")) {
-                    tl = tokenLine(row);
-                    d0 = res.pushStr(&tl);
-                    d1 = res.pushByte(toByte(10));
-                };
-            };
-        };
     };
-    for b in &p.entry.blocks {
-        for row in &b.lines {
-            if wordIs(row, 0, "assumes") || (wordIs(row, 0, "ghost") && wordIs(row, 1, "axiom")) {
-                tl = tokenLine(row);
-                d0 = res.pushStr(&tl);
-                d1 = res.pushByte(toByte(10));
-            };
-        };
-    };
+    if size(&p.trailer) = 7 { dA = pushUserAssumes(&mut res, &p.arena, &get(p.trailer, 6)); };
     if size(&res.bytes) = 0 { return String::fromStr("No assumptions\n"); };
     return res;
+};
+// The linked `assumes` record's assumptions that were not lowered from the trusted std, each at its statement's line
+fn pushUserAssumes(res: &mut String, arena: &List<AstNode>, row: &List<Token>) -> Int writes(res) ~ {
+    n = assumeCount(row);
+    if n < 0 { return 0; };
+    for i in 0..n {
+        if !assumeTrusted(row, i) {
+            at = assumeMetaAt(n, i);
+            ln = intAtOr(row, at + 1, 0);
+            if ln > 0 {
+                d0 = res.pushStrView("line ");
+                d1 = pushIntDigits(res, ln);
+                d2 = res.pushByte(toByte(58));
+                d3 = pushIntDigits(res, intAtOr(row, at + 2, 0));
+                d4 = res.pushStrView(": ");
+            };
+            d5 = pushAssumption(res, arena, intAtOr(row, i + 2, 0 - 1));
+            d6 = res.pushByte(toByte(10));
+        };
+    };
+    return 0;
+};
+fn intAtOr(row: &List<Token>, i: Int, fallback: Int) -> Int ~ {
+    v = integerAt(row, i);
+    if v is Option::Some { return (v as Option::Some).value; };
+    return fallback;
+};
+// An `assume e;` payload is its validation statement, an axiom's its AxiomDef, and a Block::assumeRaw or
+// Block::assumeShared payload returns the call
+fn pushAssumption(res: &mut String, arena: &List<AstNode>, id: Int) -> Int writes(res) ~ {
+    sOpt = statementRef(arena, id);
+    if sOpt is Option::Some {
+        stmt = (sOpt as Option::Some).value;
+        if (*stmt) is AstStatement::AxiomDef {
+            // (an axiom of another module has its canonical name, pkg$module$file$name: shown as pkg::module::file::name)
+            name = nameValue(arena, ((*stmt) as AstStatement::AxiomDef).n);
+            d0 = res.pushStrView("axiom ");
+            for b in &name.bytes {
+                if toInt(b) = 36 { d1 = res.pushStrView("::"); } else { d2 = res.pushByte(b); };
+            };
+            return 0;
+        };
+        if (*stmt) is AstStatement::Return && callsAssumeShared(arena, ((*stmt) as AstStatement::Return).e) { return res.pushStrView("Block::assumeShared"); };
+        if (*stmt) is AstStatement::Return { return res.pushStrView("Block::assumeRaw"); };
+    };
+    return res.pushStrView("assume");
+};
+// Whether e is a call of Block::assumeShared (F (Val (VFunct .. BuiltinFunct (Primitive BlockAssumeShared))))
+fn callsAssumeShared(arena: &List<AstNode>, e: Int) -> Bool ~ {
+    call = nodeRef(arena, e);
+    if !(call is Option::Some) { return false; };
+    cn = (call as Option::Some).value;
+    if !((*cn) is AstNode::Expression) || !(((*cn) as AstNode::Expression).value is AstExpression::F) { return false; };
+    fun = nodeRef(arena, (((*cn) as AstNode::Expression).value as AstExpression::F).f);
+    if !(fun is Option::Some) { return false; };
+    fnode = (fun as Option::Some).value;
+    if !((*fnode) is AstNode::Expression) || !(((*fnode) as AstNode::Expression).value is AstExpression::Val) { return false; };
+    val = nodeRef(arena, (((*fnode) as AstNode::Expression).value as AstExpression::Val).v);
+    if !(val is Option::Some) { return false; };
+    vnode = (val as Option::Some).value;
+    if !((*vnode) is AstNode::Value) || !(((*vnode) as AstNode::Value).value is AstValue::VFunct) { return false; };
+    body = nodeRef(arena, (((*vnode) as AstNode::Value).value as AstValue::VFunct).body);
+    if !(body is Option::Some) { return false; };
+    bnode = (body as Option::Some).value;
+    if !((*bnode) is AstNode::Body) || !(((*bnode) as AstNode::Body).value is AstBody::BuiltinFunct) { return false; };
+    bi = nodeRef(arena, (((*bnode) as AstNode::Body).value as AstBody::BuiltinFunct).b);
+    if !(bi is Option::Some) { return false; };
+    binode = (bi as Option::Some).value;
+    if !((*binode) is AstNode::Builtin) || !(((*binode) as AstNode::Builtin).value is AstBuiltin::Primitive) { return false; };
+    return (((*binode) as AstNode::Builtin).value as AstBuiltin::Primitive).op is AstPrim::BlockAssumeShared;
 };
 
 fn shortSigNameView<'a>(name: Str<'a>) -> Str<'a> from name ~ {
