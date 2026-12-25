@@ -150,6 +150,9 @@ p_rest=$!
     export TERSUS_VAL_WORKERS=2
     run_zero "$compiler" -O1 --package-root data="$PWD/lib/data" --package-root mir="$PWD/lib/mir" \
         --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/loop_cutpoint_validation.tersus
+    run_zero "$compiler" -O1 --package-root data="$PWD/lib/data" --package-root mir="$PWD/lib/mir" \
+        --freestanding-checked run tests/integration/loop_exit_metadata.tersus
+    python3 tests/integration/loop_exit_metadata.py "$compiler"
 ) > "$WORK_TMP/loop.log" 2>&1 &
 p_loop=$!
 

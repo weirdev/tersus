@@ -243,8 +243,8 @@ the elaborator keeps it `true` only for a pack taken by value, whose loop
 takes the elements, and writes `false` for a lent pack. In an elaborated program its first expression type is the element's.
 
 A mir root is a `Statements` list: the validator's payloads of a lowered unit,
-each one statement record (`MIR.md`, "Version 3: a lowered unit"). Only
-Haskell reads this stage; the Tersus reader does not accept it.
+each one statement record (`MIR.md`, "Version 4: a lowered unit"). The full
+proof-MIR reader resolves these records before running MIR passes.
 
 An interface root is `Interface PACKAGE MODULE TYPES CTORS GENERICS INVARIANTS
 TRAITS TRAITPARAMS FUNCTIONS IMPLS ASSOC IMPLARGS IMPLBOUNDS COPIES LINEAR DROPS
@@ -427,8 +427,8 @@ cannot be given it; the message is whole),
 `interfaceRefused "MESSAGE"` (it checks, but the requested interface cannot be given)
 or `unmodelled "WHAT"` (the elaborator
 does not handle the program yet, which is no verdict on it).
-The MIR is `mir N` and the N lines of the module's lowered unit (`tersus-mir 3`,
-MIR.md, "Version 3", its payload block included), or `mir refused "MESSAGE"` when the
+The MIR is `mir N` and the N lines of the module's lowered unit (`tersus-mir 4`,
+MIR.md, "Version 4", its payload block included), or `mir refused "MESSAGE"` when the
 lowering refuses the module (`lib/elaborate/lower.tersus` and its siblings), which is the
 compiler's lowering error, in those words. The elaborator lowers each module against
 the interfaces the compiler lowers it with: for a module request, the request's

@@ -11,7 +11,7 @@ import tempfile
 #   x = 2719;
 #   y = x; affirm x > 0;
 #   return y;
-MIR = b'''tersus-mir 3
+MIR = b'''tersus-mir 4
 defs 1
 def 0 entry "main" "main" "" "" "" 0 0 -1 -1 -1 "" 0 0 0 0
 ownership 0

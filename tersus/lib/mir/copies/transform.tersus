@@ -6,7 +6,7 @@ import data::meta::meta { FnMeta };
 import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord, normalizeProjTypeWithSys };
 import mir::full::read { noFunction };
 import mir::full::environments { resolveEnv };
-import mir::full::records { EnvEntry, envEnd, envStart, keyOrder, mergeEntries, orderEntries, payloadSlots };
+import mir::full::records { LexicalExit, loopHeader, loopBody, loopExit, setLoopExit, EnvEntry, envEnd, envStart, keyOrder, mergeEntries, orderEntries, payloadSlots };
 import mir::full::tokens { appendTokens, appendTokensInto, argEnd, constantEnd, integerAt, intToken, intsEnd, isPrimitiveTypeTag, isRefAt, name, namedBoxAt, namesEnd, numberAt, operandEnd, paramEnd, quotedAt, refInnerAt, sliceTokens, stepsEnd, textAt, textStrAt, typeEnd, word, wordIs };
 import mir::pack::body { RowKind, constInt, operandLocal, rowSites, rvalueSites, targets };
 import std::core::types { Option };
@@ -274,15 +274,15 @@ fn transformFunctionWith(program: &FullProgram, own: &CopyCx, fun: FullFunction,
     for i in keyOrder(&lKeys, true) {
         if i >= 0 && i < size(fun.loops) {
             loop = get(&fun.loops, i);
-            extra = HashMap::lookup(&own.blockTypes, integerAt(&loop.tokens, 1).unwrapOr(0), []);
-            if size(extra) = 0 {
+            extraIdx = own.blockTypes.lookupIndex(loopHeader(&loop.tokens));
+            if extraIdx < 0 || size(own.blockTypes.valueRefAt(extraIdx)) = 0 {
                 payloads = transformPayloads(program, own, &renames, clone(loop.tokens), arena, &mut st);
                 arena = payloads.arena;
                 if !st.error.eqStr("") { return failedCopy(fun, arena, st); };
                 row = transformEnv(program, own, &constants, &payloads.row, []);
                 loops.push(FullRecord { tokens: row, ..clone(loop) });
             } else {
-                lrOut = transformLoopWithExtra(program, own, extra, &constants, &fun, clone(loop.tokens), arena, &mut st);
+                lrOut = transformLoopWithExtra(program, own, clone(*own.blockTypes.valueRefAt(extraIdx)), &constants, &fun, clone(loop.tokens), arena, &mut st);
                 arena = lrOut.arena;
                 if !st.error.eqStr("") { return failedCopy(fun, arena, st); };
                 loops.push(FullRecord { tokens: lrOut.row, ..clone(loop) });
@@ -320,7 +320,8 @@ fn transformFunctionWith(program: &FullProgram, own: &CopyCx, fun: FullFunction,
         hasDispatch: false,
         dispatchTargets: []
     };
-    out = FullFunction { defId: 0 - 1, header: header, meta: outMeta, spec: spec, env: env, locals: locals, loops: loops, blocks: mergeInlined(&fun.loops, blocks) };
+    merged = mergeInlined(loops, blocks);
+    out = FullFunction { defId: 0 - 1, header: header, meta: outMeta, spec: spec, env: env, locals: locals, loops: merged.loops, blocks: merged.blocks };
     return CopiedFunction { fun: out, needs: st.needs, dispatch: st.dispatch, arena: arena, error: String::new() };
 };
 struct ForwardedBoundCall { pub rootParam: String, pub traitName: String, pub method: String, pub stubDef: Int };
@@ -813,7 +814,8 @@ fn transformPayloads(program: &FullProgram, cx: &CopyCx, renames: &HashMap<Strin
     };
     return ProofRow { row: row, arena: arena };
 };
-fn mergeInlined(loops: &List<FullRecord>, blocks: List<WrittenBlock>) -> List<FullBlock> ~ {
+struct MergedInlined { pub loops: List<FullRecord>, pub blocks: List<FullBlock> };
+fn mergeInlined(loops: List<FullRecord>, blocks: List<WrittenBlock>) -> MergedInlined ~ {
     anyInlined = false;
     sorted = true;
     prevId = 0 - 1;
@@ -836,16 +838,16 @@ fn mergeInlined(loops: &List<FullRecord>, blocks: List<WrittenBlock>) -> List<Fu
             rev = rev2;
             fastOut.push(fb);
         };
-        return fastOut;
+        return MergedInlined { loops: loops, blocks: fastOut };
     };
     kept = HashSet::new();
-    for l in loops {
-        kept.insert(integerAt(&l.tokens, 1).unwrapOr(0));
-        kept.insert(integerAt(&l.tokens, 3).unwrapOr(0));
+    for l in &loops {
+        kept.insert(loopHeader(&l.tokens));
+        kept.insert(loopBody(&l.tokens));
     };
     keys = []; for b in &blocks { keys.push(String::fromInt(b.block.id)); };
     order = keyOrder(&keys, true);
-    removed = HashSet::new(); changed = true;
+    removed = HashSet::new(); absorbed = HashSet::new(); changed = true;
     while changed ~ {
         changed = false;
         incoming = HashMap::new(); index = HashMap::new(); incoming.insert(0, 1);
@@ -872,7 +874,7 @@ fn mergeInlined(loops: &List<FullRecord>, blocks: List<WrittenBlock>) -> List<Fu
                         prefix = []; for j in 0..n - 1 { prefix.push(clone(get(&b.block.lines, j))); };
                         combined = WrittenBlock { block: FullBlock { id: b.block.id, lines: appendRows(prefix, &after.block.lines) }, inlined: after.inlined };
                         blocks.set(i, combined);
-                        removed.insert(next); changed = true;
+                        removed.insert(next); absorbed.insert(dest); changed = true;
                     };
                 };
             };
@@ -880,7 +882,16 @@ fn mergeInlined(loops: &List<FullRecord>, blocks: List<WrittenBlock>) -> List<Fu
     };
     out = [];
     for i in &order { if i >= 0 && i < size(blocks) && !HashSet::contains(&removed, i) { out.push(clone(get(&blocks, i).block)); }; };
-    return out;
+    nLoops = size(&loops);
+    for i in 0..nLoops [{ affirm size(loops) = nLoops; }] {
+        l = get(&loops, i);
+        exit = loopExit(&l.tokens);
+        if exit is LexicalExit::Block && absorbed.contains((exit as LexicalExit::Block).id) {
+            updated = FullRecord { name: clone(l.name), defId: l.defId, tokens: setLoopExit(clone(l.tokens), LexicalExit::Absorbed) };
+            loops.set(i, updated);
+        };
+    };
+    return MergedInlined { loops: loops, blocks: out };
 };
 fn replaceEnvFast(ts: &List<Token>, entries: &List<EnvEntry>) -> List<Token> ~ {
     p = envStart(ts); end = envEnd(ts, p);

@@ -177,8 +177,8 @@ The compiler driver (`compiler/backend/`) sends the merge, environment-completio
 and pruning requests to `lib/mir/link/` through the unified `tersus` binary's
 `__tersus_em` worker mode (`tersus.ll`). `pass link` is followed by `merge N` and N units, each
 `unit "package" none LINES` or `unit "package" some "module" LINES` followed
-by that many MIR3 lines, or by `prune` or `environments` and one MIR3 program.
-The answer is raw complete MIR3, or `1` with a refusal on stderr. The same
+by that many proof MIR lines, or by `prune` or `environments` and one proof MIR program.
+The answer is raw complete proof MIR, or `1` with a refusal on stderr. The same
 emitter retains `pass mono`; there is no second carrier or metadata sidecar.
 
 The linker preserves the root main's entire original specification and loop
@@ -190,7 +190,7 @@ without changing reachability, implementation discovery or metadata scrubbing.
 
 ## The copy step (functions with bounds)
 
-The elaborator checks the body of a function with bounds once, against its bounds alone (LANGUAGE.md, Bounded types), and hands it back with its type parameters as parameters: a `BoundedDef` after the module's statements, with its expression types after the module's (AST_DATA.md). A call names the copy it needs (`total[List<Int>]`, the types rendered as an instance writes them, then the sizes its bounds name), and an `Instance` record says what each such name stands for: the function with bounds and its type and size arguments, which may name the type parameters of the function with bounds that makes the call (`count['T]`), and the copy's signature. A call through a bound is a call of `<$param T as Tr>::g`, and an `Instance` with no function gives its signature (the trait function's, with `Self` the parameter and the trait's parameters the bound's types; one of the prelude's `Sequence` or `Growable` that a builtin has carries `isBuiltin: true`, serialized as `instance "<name>" builtin` in MIR3).
+The elaborator checks the body of a function with bounds once, against its bounds alone (LANGUAGE.md, Bounded types), and hands it back with its type parameters as parameters: a `BoundedDef` after the module's statements, with its expression types after the module's (AST_DATA.md). A call names the copy it needs (`total[List<Int>]`, the types rendered as an instance writes them, then the sizes its bounds name), and an `Instance` record says what each such name stands for: the function with bounds and its type and size arguments, which may name the type parameters of the function with bounds that makes the call (`count['T]`), and the copy's signature. A call through a bound is a call of `<$param T as Tr>::g`, and an `Instance` with no function gives its signature (the trait function's, with `Self` the parameter and the trait's parameters the bound's types; one of the prelude's `Sequence` or `Growable` that a builtin has carries `isBuiltin: true`, serialized as `instance "<name>" builtin` in proof MIR).
 
 The lowering lowers a `BoundedDef` like any function with type parameters and records it in `progBounded` (the sizes its bounds name, its parameters bounded by `Copy`, and the functions lifted out of its body); an `Instance` is a stub of its signature while the program is lowered, which calls and proof terms name, recorded in `progInstances`. The check of moves covers the generic body once: a value of a type parameter is moved unless a bound makes the parameter `Copy`, and a call through a bound lends and gives `from` as the trait function's signature says. The stubs are not part of the unit.
 
@@ -299,7 +299,7 @@ The Tersus emitter (`lib/mir/emit/`) lowers the owned MIR to LLVM IR as text; `t
 
 ## Native monomorphization
 
-`lib/mir/mono/` specializes generic functions over the complete MIR3 codec.
+`lib/mir/mono/` specializes generic functions over the complete proof MIR codec.
 It keeps canonical declaration and selector keys distinct from ordinary
 function-argument rendering, substitutes types and sizes, follows reachable
 calls and instantiates implicit Drop functions. Final-name collisions follow
@@ -311,7 +311,7 @@ instances and drops symbolic declarations; program invariants and the remaining
 generic, bounded and instance metadata survive. This is separate from
 validation specialization, which keeps contracts and ghost statements.
 
-The emitter's `pass mono` entry reads strict, EOF-exact MIR3. The published
+The emitter's `pass mono` entry reads strict, EOF-exact proof MIR. The published
 matching seed runs this pass during cold builds; linking and pruning use
 the native `Link` transport. `TestMirMono` compares canonical raw bytes on raw and
 pre-native-stage inputs, and the current host-validator group proves the pass.
@@ -376,12 +376,12 @@ references. Uncalled Drop/Clone implementations are not pruned at this boundary.
 `forNative` still removes proof metadata only for emitter data.
 
 `monomorphizeOwnershipWith` fuses adjacent Mono and ownership calls only when
-functions are generic. Its `pass mono-ownership` request carries strict MIR3;
+functions are generic. Its `pass mono-ownership` request carries strict proof MIR;
 the native entry specializes it and feeds the existing ownership reader token
-records without another text round trip. It returns the specialized MIR3 and
+records without another text round trip. It returns the specialized proof MIR and
 owned MIR2 receipts, both consumed by the host, so `restoreOwnership` remains
 the metadata authority. A program without generic functions still uses the
-original MIR2 ownership request and need not serialize its proof AST as MIR3.
+original MIR2 ownership request and need not serialize its proof AST as proof MIR.
 The separate `pass mono` and `pass ownership` entries remain available for
 staged comparisons. Expansion and list lowering stay before both passes.
 
@@ -503,7 +503,7 @@ return
 end
 ```
 
-`LocalKind` wire words are `user`, `return`, `temp`, `for_source`, `for_index`, `for_bound`, `match`, `destructure`, `pack_elem`, `old`, and `ghost`. Synthetic local-name prefixes (`$local <id> ...`, `$match`, `$list `, `$index `, `$lo `, `$hi `, `$tuple `, `$struct `, `$element `, `$old `) are decoded through a single table in `lib/data/meta/meta.tersus` (`SyntheticLocalTag`, `DecodedLocalName`, `decodeLocalName`, `classifyLocalName`, `stripLocalPrefix`, `isScopedLocalName`, `isPackElementLocalName`), shared by `lib/mir/encode/notes.tersus` and `lib/elaborate/{lower,lowerbuild}.tersus`. `FnKind` wire words are `entry`, `fn`, `extern`, `builtin`, `trait_impl`, `trait_check`, `trait_stub`, `closure_thunk`, and `pack_contract`. `MirAttr` propagates function attributes (`@noinline`, `@cold`, `@inline(always|never)` / `@inline`, `@export` / `@export("c_name")`, `@$localInvariantGen(...)`) from AST through `DefEntry.attrs` and `FnMeta.attrs` (preserved across `mir/copies` and `mir/mono`) to `lib/mir/verify/verify.tersus`, `lib/mir/reachability/prune.tersus`, `lib/mir/opt/{arith,inline}.tersus`, and `lib/mir/emit/functions.tersus`. In MIR3, `isGeneric`, `isCovered`, `opaqueLocals`, and closed-world `dispatchTargets` live directly on `FnMeta` rather than as synthetic entries in `fun.env`.
+`LocalKind` wire words are `user`, `return`, `temp`, `for_source`, `for_index`, `for_bound`, `match`, `destructure`, `pack_elem`, `old`, and `ghost`. Synthetic local-name prefixes (`$local <id> ...`, `$match`, `$list `, `$index `, `$lo `, `$hi `, `$tuple `, `$struct `, `$element `, `$old `) are decoded through a single table in `lib/data/meta/meta.tersus` (`SyntheticLocalTag`, `DecodedLocalName`, `decodeLocalName`, `classifyLocalName`, `stripLocalPrefix`, `isScopedLocalName`, `isPackElementLocalName`), shared by `lib/mir/encode/notes.tersus` and `lib/elaborate/{lower,lowerbuild}.tersus`. `FnKind` wire words are `entry`, `fn`, `extern`, `builtin`, `trait_impl`, `trait_check`, `trait_stub`, `closure_thunk`, and `pack_contract`. `MirAttr` propagates function attributes (`@noinline`, `@cold`, `@inline(always|never)` / `@inline`, `@export` / `@export("c_name")`, `@$localInvariantGen(...)`) from AST through `DefEntry.attrs` and `FnMeta.attrs` (preserved across `mir/copies` and `mir/mono`) to `lib/mir/verify/verify.tersus`, `lib/mir/reachability/prune.tersus`, `lib/mir/opt/{arith,inline}.tersus`, and `lib/mir/emit/functions.tersus`. In proof MIR, `isGeneric`, `isCovered`, `opaqueLocals`, and closed-world `dispatchTargets` live directly on `FnMeta` rather than as synthetic entries in `fun.env`.
 
 A type is `int`, `byte`, `bool`, `array T SIZE`, `fn N T... T`, `named "n" N ARG...` (each ARG `size SIZE`, `region REG`, `lifetime LT`, `interface IFACE`, or `type T`, where `IFACE` is `iparam "n"` or `itrait "n" N T... M ("a" T)...` with canonically sorted associated-type equalities), `variant "n"`, `var N`, `forall N "n"... N "n"... T`, `param "n" KIND` (where `KIND` is `type`, `size`, `pack`, `packidx I`, or `packdyn S`, decoded into `ParamKind`), `tuple N T...`, or `ref T`/`sref T`/`mutref T`/`addr T`/`block T REG`, and a size is `c N`, `any`, `p "n"` or `v N`. Legacy `"list"` and `"box"` MIR type wire-token shims are retired: `List<T, A>` and `Box<T, A>` are encoded strictly as `named` structs throughout the codec and all MIR passes. In memory, `Type::TNamed { base: String, args: List<GenericArg<Type>> }` carries structured `GenericArg` values (`TypeArg { ty }` / `SizeArg { sz }` / `RegionArg { rg }` / `LifetimeArg { lt }` / `InterfaceArg { iface }`, with `Interface<T>` variants `IParam` and `ITrait`) rather than raw `argTokens` or backtick-escaped rendered strings; `MIR` passes never re-parse type strings (`textTypeAt` and `name-classes` are removed). An operand is `copy L`, `move L` or `const C`, and a constant `int N`, `bool true`, `list N C...`, `array N C...`, `data "n" N ("f" C)...` or `fn "n"`. A statement is `assign L RVALUE`, `peek L RVALUE` or `drop L`, and a terminator `goto B`, `switch O B B`, `call O N O... L B`, `return` or `unreachable`. An rvalue is `use O`, `binary OP O O` (`add sub mul div mod eq noteq lt lteq gt gteq`), `listop OP N O...` (the names of the `MirIntrinsic`s, such as `get`, `newArray`, `writeByte`, and `trap` for `intrinsic::trap(code)` immediately preceding `unreachable`), `makelist N O...`, `makebox O`, `unbox O`, `unsize O`, `makedata "n" N ("f" O)...`, `readfield O "n" "f"`, `isvariant O "n"`, `asvariant O "n"`, `clone O` or `takefield L "n" "f"`.
 
@@ -519,7 +519,7 @@ without its row, a provider without its function, or a function the program does
 today), a type's drop is `<T as Drop>::drop`, its clone `<T as Clone>::clone`, and native storage the declarations
 named `List` and `Box`. The emitter written in Tersus and its ownership passes read both forms.
 
-### Version 3: a lowered unit
+### Version 4: a lowered unit
 
 `MirData.writeLowered` and `MirData.readLowered` (`readLoweredBytes` for the
 lines of a response as bytes) write and read a whole module as lowering gives
@@ -532,10 +532,10 @@ lowered on its own (a statement list) is the whole program, so
 made when the program is linked. It is the contract of the lowering written in
 Tersus (`REPLACING_HASKELL.md`, "MIR lowering in Tersus"), which the host will
 finish with the same code. The elaborator written in Tersus writes it in the
-`mir` section of its answer (`AST_DATA.md`); the host reads it only to compare
-it with its own lowering yet.
+`mir` section of its answer (`AST_DATA.md`). The compiler and emitter workers
+use the same proof-MIR schema for framed pass requests and receipts.
 
-Version 3 keeps the type, operand, constant, rvalue, statement and terminator
+Version 4 keeps the type, operand, constant, rvalue, statement and terminator
 words of the earlier versions. Its records come in this order, each kind by
 name (functions, then `main`), and a function's loops by header block. The
 allocation record is `assign L packclosure move CAPTURE const fn "thunk"`.
@@ -547,7 +547,7 @@ that can be supplied dynamically, and the operation cannot be used with
 `peek` or as a reference write.
 
 ```
-tersus-mir 3
+tersus-mir 4
 struct ... | enum ...                  as in version 1
 generic "S" N ("n" type|size)... M ("f" TYPE)...          a generic struct: its typed parameters and fields
 genericenum "E" N ("n" type|size)... K ("V" M ("f" TYPE)...)...  a generic enum: its typed parameters and variants
@@ -566,7 +566,7 @@ fnmeta kind <FnKindWord> span <line> <col> extern none|some "<sym>" flags <0|1> 
 spec requires P ensures P termination P|none writes N "w"... mutparams N "p"... from N "p"...
 env ENV
 local <id> <kindWord> none|some "<name>" <Type>
-loop B body B invariant P termination P|none env ENV
+loop B body B invariant P termination P|none exit B|pruned|absorbed env ENV
 block B, its statements and terminator, ..., end
 copies N "x"...
 linear N "x"...
@@ -578,6 +578,20 @@ assumes N P...                         each `assume`, `Block::assumeRaw` and `Bl
 data N
 N lines of AST data, stage mir
 ```
+
+The `exit` field records the block at the lexical boundary of the loop in
+that function. `pruned` means that no single corresponding block survives;
+`absorbed` means an inlining merge removed the entry of the exit block. In
+particular, the predecessor's ID is not the original exit. Existing rules
+still decide whether to keep the entire loop row. This field is not an AST
+reference and does not select a proof edge or appear in validator frames.
+Ownership MIR v2 omits the loop row; restoration uses the original block
+IDs. Native-only MIR v1/v2 are unchanged.
+
+Version 4 rejects version 3 on input. The standard-library MIR cache is
+scoped to the proof-MIR schema, selected producer executable, and stdlib
+sources. Its manifest must name the current schema before its unit paths
+are used.
 
 `ENV` is `S N ("x" OPERAND)...`: the names listed (by name), and those of
 shared environment `S` that are not listed, or none when `S` is `none`. The
@@ -603,7 +617,7 @@ position into a later block for diagnostics, but does not mark a new statement.
 `ghost packread` records source line/column spans for pack element reads (replacing synthetic `$pack read at LINE:COL` proof defines). Postcondition `old(...)` terms use structured `AstProof::OldTerm { n }` nodes resolved through `SplitEnv.oldOwn` rather than `"$old "` variable prefixes.
 
 The bare `ghost`, the numbered `ghost N` and `dissolve L` of version 2 are not
-records of version 3. The sets (`copies` to `nested`) are in ascending order.
+records of version 4. The sets (`copies` to `nested`) are in ascending order.
 `declared` holds the structs, enums and traits at the module's top and the
 functions at its top and in its impls, the names a package module's library
 units do not declare again (`PackageCompile.moduleDeclaredNames`); `nested`
@@ -665,10 +679,10 @@ stack run tersus-exe -- check lib/mir/emit/emit.tersus              # prints OK
 | `mir/reader/reader.tersus` | The MIR record types and parsers; imports the common token and type codec (`programAt` for version 1, `ghostProgramAt` for version 2 with `ghost`/`dissolve`). It declares only, and runs nothing |
 | `mir/support/support.tersus` | Shared declaration lookup, variant ownership, array classification, primitive layout results, type/name rendering and LLVM escaping. Owns its result records and Clone impls; reuses the codec's `catStrings` for text construction. Imports the codec and reader; full layouts and wire writers are not shared |
 | `mir/writer/writer.tersus` | Shared normalizing writer. `printProgram` writes MIR v1; `printProgramWithGhosts` writes MIR v2 with `ghost N` identities; `printProgramAsRead` writes MIR v1 with the `list` and `box` tokens of older data kept (the eraser's output). Structural type/size arguments and function metadata are retained |
-| `mir/ownership/ownership.tersus` | Declarations-only request dispatcher imported by the emitter. `pass ownership` or `pass expand` followed by MIR v2 produces MIR v2. `isOwnershipRequest` and `runOwnership` dispatch to the algorithms in `rewrite` and `refwrites`; `common`, `analysis` and `drops` provide their shared data and analyses. The host retains metadata sidecars; native monomorphization runs first through the full MIR3 codec |
+| `mir/ownership/ownership.tersus` | Declarations-only request dispatcher imported by the emitter. `pass ownership` or `pass expand` followed by MIR v2 produces MIR v2. `isOwnershipRequest` and `runOwnership` dispatch to the algorithms in `rewrite` and `refwrites`; `common`, `analysis` and `drops` provide their shared data and analyses. The host retains metadata sidecars; native monomorphization runs first through the full proof MIR codec |
 | `mir/opt/opt.tersus` | Post-ownership, pre-emit MIR v1 optimizer (`pass optimize` and the start of `mir::emit::assembly::irWithOpts`): CFG simplification and drop-block coalescing (`cfg.tersus`), pure-memory early temporary drops (`earlydrop.tersus`), copy/move/clone/literal elision (`copies.tersus`), interprocedural `fnBorrowed` inference and small-function / trait-wrapper inlining (`inline.tersus`), and interprocedural + CFG interval/range arithmetic optimization (`arith.tersus`), sharing index and general fixpoint pure-drop helpers in `common.tersus` |
 | `mir/mir_reader/mir_reader.tersus` | The round-trip entry: imports the shared reader and writer |
-| `mir/emit/emit.tersus` | Emitter entry and request dispatch. The sibling `assembly.tersus` runs `mir::opt::opt::optimizeProgram` before lowering MIR v1 to LLVM IR. The entry parses structured `EmitOpts` (`symbol-prefix`/`--symbol-prefix`, `entry-symbol`/`--entry-symbol`, `external-rt-state`/`--external-rt-state`, `no-decls`/`--no-decls`, `runtime-unit`/`--runtime-unit`) and optionally writes the `hosted: Bool` metadata (`with-meta`/`--meta`, derived from `DefKind::ExternFn` / `FnKind::ExternFn`). It dispatches `pass emit`, `pass optimize`, `pass verify`, `pass erase`, `pass ownership`, `pass expand`, and `pass ownership-emit` over MIR v1/v2, and runs `pass mono`, `pass mono-ownership`, `pass mono-ownership-emit`, `pass prune-expand`, `pass validation-mono`, `pass validation-encode`, `pass validation-mono-encode`, `pass validation-note`, `pass validation-mono-note`, and `pass link` over the shared complete MIR3 codec (in both single-shot and pooled `worker` modes). The emitter unit inside the pinned `tersus.ll` seed carries these entries |
+| `mir/emit/emit.tersus` | Emitter entry and request dispatch. The sibling `assembly.tersus` runs `mir::opt::opt::optimizeProgram` before lowering MIR v1 to LLVM IR. The entry parses structured `EmitOpts` (`symbol-prefix`/`--symbol-prefix`, `entry-symbol`/`--entry-symbol`, `external-rt-state`/`--external-rt-state`, `no-decls`/`--no-decls`, `runtime-unit`/`--runtime-unit`) and optionally writes the `hosted: Bool` metadata (`with-meta`/`--meta`, derived from `DefKind::ExternFn` / `FnKind::ExternFn`). It dispatches `pass emit`, `pass optimize`, `pass verify`, `pass erase`, `pass ownership`, `pass expand`, and `pass ownership-emit` over MIR v1/v2, and runs `pass mono`, `pass mono-ownership`, `pass mono-ownership-emit`, `pass prune-expand`, `pass validation-mono`, `pass validation-encode`, `pass validation-mono-encode`, `pass validation-note`, `pass validation-mono-note`, and `pass link` over the shared complete proof MIR codec (in both single-shot and pooled `worker` modes). The emitter unit inside the pinned `tersus.ll` seed carries these entries |
 | `mir/emit/types.tersus` | Emitter model, layouts, symbols, type closure and cached context; owns the module-local `String.then` |
 | `mir/emit/values.tersus` | Generation state, memory primitives, constants, operands and reference places |
 | `mir/emit/operations.tersus` | Arithmetic, array/address operations, rvalues, aggregate construction and statements |
@@ -739,11 +753,11 @@ The validator is written in Tersus (`lib/validation/`, one root module with expl
 
 `lib/data/defs/defs.tersus` defines `FnTraitKind` (`FnThin`, `Fn`, `FnMut`, `FnOnce`), `LangItem` (`Copy`, `Clone`, `Drop`, `Deref`, `DerefMut`, `Eq`, `NoRef`, `StringLiteral`, `ListLiteral`, `Box`, `Allocator`, `BulkFree`, `Future`, `Poll`, `Context`, `From`, `Into`, `AsRef`, `AsMut`, `SystemAllocator`, `Thread`, `RawCell`, `CellPerm`, `OsThread`, `ExactEq`, `Sequence`, `Growable`, `DynSharedWitness`), `wireRoles`/`wireOwnershipRole` (derived directly from `LangItem`), `LangItems` (`buildLangItems`, `langItemDef`), `DefKind` (including `BoundCall` for `<$param P as Trait>::m`), `UnitDefRef`, and `DefEntry` (`id`, `kind`, `canonicalName`, `displayName`, `pkg`, `modu`, `fileStem`, `span`, `owner`, `traitDef`, `targetDef`, `originDef`, `externSymbol`, `attrs`, `isGhost`, `isGeneric`, `isCovered`, `fnTraitKind`, `langItem`), together with lookup/predicate helpers (`defAt`, `defIsTraitImpl`, `defIsTraitCheck`, `defIsTraitStub`, `defIsBoundCall`, `defIsFnTrait`, `defOwner`, `defTrait`, `defTarget`, `defOrigin`, `defBaseDef`, `defBaseName`, `defBaseAttrArg`, `defBaseModelAttr`, `defLocalInvariantGenRole`, `defIdByName`, `defBaseLangItem`, `defByLangItem`, `defNameByLangItem`, `defIsLangTraitImpl`, `defIsLangTraitMethod`, `defLangImplFnForOwner`, `allocatorTypeNames`, `bulkFreeTypeNames`, `parseRegionAllocCall`, `defIsGhost`, `defExternSymbol`, `registerMonoTypeDef`, `registerMonoFnDef`). `lib/mir/verify/verify.tersus` identifies `@$localInvariant` open/close calls (the lowered `$localOpen` / `$localClose` methods) strictly via `defLocalInvariantGenRole` (`@$localInvariantGen(open)` / `@$localInvariantGen(close)` on `defBaseDef`, falling back from out-of-range/missing `defId` via a precomputed `DefTable` name index, never by method-name suffix).
 
-- **Per-unit `DefTable` (`F0`):** Each unit builds a deterministic per-unit `DefTable` (`0..N-1`) during elaboration/lowering (`lib/elaborate/{exports,elaborate,lowerout}.tersus`), including `DefKind::BoundCall` entries for trait-bound calls, structured `FnTraitKind` on `DefKind::FnTrait` entries (eliminating `"Fn$"`/`"FnMut$"`/`"FnOnce$"` prefix parsing), structured `LangItem` from `@lang("...")` attributes (replacing `role = path` manifests in `package.tersus`), `DefKind::Other` marker-impl records for `@lang("bulk_free")` allocators, and `DefKind::Other` owner anchors for primitive inherent/trait impls, exports it in `AstInterface.defs` (`AstEntry::DefEntryNode`, with `FnTraitKind` and `LangItem` packed in `flags`), and writes an optional `defs N` / `def ... [origin <id>] [fnkind <fn|fn_mut|fn_once>] [lang <name>]` section immediately after the `tersus-mir 3` header alongside `fnmeta ... [copy] [mono] [def <id>]` tags.
+- **Per-unit `DefTable` (`F0`):** Each unit builds a deterministic per-unit `DefTable` (`0..N-1`) during elaboration/lowering (`lib/elaborate/{exports,elaborate,lowerout}.tersus`), including `DefKind::BoundCall` entries for trait-bound calls, structured `FnTraitKind` on `DefKind::FnTrait` entries (eliminating `"Fn$"`/`"FnMut$"`/`"FnOnce$"` prefix parsing), structured `LangItem` from `@lang("...")` attributes (replacing `role = path` manifests in `package.tersus`), `DefKind::Other` marker-impl records for `@lang("bulk_free")` allocators, and `DefKind::Other` owner anchors for primitive inherent/trait impls, exports it in `AstInterface.defs` (`AstEntry::DefEntryNode`, with `FnTraitKind` and `LangItem` packed in `flags`), and writes an optional `defs N` / `def ... [origin <id>] [fnkind <fn|fn_mut|fn_once>] [lang <name>]` section immediately after the `tersus-mir 4` header alongside `fnmeta ... [copy] [mono] [def <id>]` tags.
 - **Unified primitives, structured syntax, centralized registries, and `@lang` wiring:** `lib/data/codec/codec.tersus` defines the canonical `ClosureMode` (`Ref`, `Mut`, `Once` on `Type::TBoxedClosure`), `WordKind` (`I8`, `I16`, `I32`, `U16`, `U32`), and `PrimitiveType` (`PInt`, `PByte`, `PBool`, `PWord`) enums and `Option`-returning lookup helpers used across parser, elaborator, and MIR passes with no silent `U32` fallbacks; `lib/data/intrinsics/intrinsics.tersus` owns canonical `MirIntrinsic`/`AstPrim` classification (`isGhostIntrinsic`, `astPrimPointerWord`, `isImpureGhostPrim`, `isCollectionPrim`, `isPureOpPrim`, `isBlockResultPrim`, `isAddrPermPrim`); and `lib/mir/full/tokens.tersus` centralizes `isClosureTypeTag`/`isUnaryTypeTag`/`isWrapperTypeTag`/`typeTagArity`. Dot-method calls use `AstExpression::MethodCall` (no `".m"` `Var` encoding), proof implications use `AstProof::Implies` / `PackTerm::Implies` (no `"$implies"` `Forall`), string literals use `AstExpression::StringLit` / `AstProof::StringLit` elaborated via `@lang("string_literal")` (no hardcoded `"String"`/`"bytes"` in `syntax.tersus`), `pub import` re-exports in `lib/std/prelude/prelude.tersus` replace the 49 hardcoded prelude imports in `lib/elaborate/load.tersus`, and all `@lang("...")` bindings (including `Sequence` and `Growable` alongside `Copy`, `Clone`, `Drop`, `Deref`, `DerefMut`, `Eq`, `NoRef`, `StringLiteral`, `ListLiteral`, `Box`, `Allocator`, `BulkFree`, `Future`, `Poll`, `Context`, `From`, `Into`, `AsRef`, `AsMut`, `SystemAllocator`, `Thread`, `RawCell`, `CellPerm`, `OsThread`) are validated and deduplicated via `DefTable`/`LangItems` during elaboration and `lib/mir/link/merge.tersus`, leaving zero hardcoded `std$*` fallback strings across `lib/elaborate/` and `lib/mir/`.
 - **Whole-program linking (`lib/mir/link/merge.tersus`):** Merging units flattens all unit `DefTable`s deterministically in `(unitOrder, defIdx)` order into a dense whole-program `DefId = 0..M-1` table (deduplicating `ExternFn` by `externSymbol` and shared declarations by `(canonicalName, kind)`), remapping every `owner`, `traitDef`, `targetDef`, `originDef`, `FullFunction.defId`, and `FullRecord.defId` so `defs[id].id == id`.
 - **Phase 1–8 associated types, associated constants, multi-impl projections, and non-borrowing GATs (`ASSOC_TYPES_CONSTS.md`):**
-  - **IR & wire format:** `Type::TProj` (`proj <selfTy> "<trait>" <traitDef> <nTraitArgs> ... "<assoc>" <nAssocArgs> ...`) and `Size::SAssoc` (`sassoc <selfTy> "<trait>" <traitDef> <nTraitArgs> ... "<assoc>"`) across the shared codec and MIR1/2/3 token/reader/printer/verify pipeline; MIR3 declaration records `assoctype`, `assoctypegat` (for GATs with type, size, and `@`-prefixed region params), and `assocconst` (all stored in `FullProgram.assocTypes`, merged across modules in `lib/mir/link/merge.tersus` and compared in `sameProgram`).
+  - **IR & wire format:** `Type::TProj` (`proj <selfTy> "<trait>" <traitDef> <nTraitArgs> ... "<assoc>" <nAssocArgs> ...`) and `Size::SAssoc` (`sassoc <selfTy> "<trait>" <traitDef> <nTraitArgs> ... "<assoc>"`) across the shared codec and MIR1/2/3 token/reader/printer/verify pipeline; proof MIR declaration records `assoctype`, `assoctypegat` (for GATs with type, size, and `@`-prefixed region params), and `assocconst` (all stored in `FullProgram.assocTypes`, merged across modules in `lib/mir/link/merge.tersus` and compared in `sameProgram`).
   - **Option 1B elimination invariant:** `MirCopies`, `ValidationMono`, and `MirMono` share token-level `normalizeProjType` (including projection-bound call dispatch `resolveProjParamType`, trait input-arg matching for multi-impl parameterized traits, and GAT parameter substitution with GAT-before-impl shadowing precedence) and `SAssoc` constant resolution. All `TProj`, `SAssoc`, and `FullProgram.assocTypes` records (`assoctype`, `assoctypegat`, `assocconst`) are resolved and cleared during `MirMono`, and `MirVerify` rejects any `TProj`/`SAssoc` surviving into concrete (`typeparams 0`) post-monomorphization functions — leaving `MirOpt` and `MirEmit` completely unchanged (with `MirOwnership` and `MirErase` needing no projection semantics beyond exhaustive codec match arms).
   - **`@lang` items:** `LangItem` includes `Sequence`, `Growable`, `Deref`, `DerefMut`, `Future`, and `DynSharedWitness` (zero-field ghost witness struct `<'a, V>` for Phase 1 `staticRef`/`dynRefToAddr`/`dynSharedWitnessNew`/`dynCheckShared`/`witnessAddr`/`witnessTable` intrinsics, preserving `sref` across link/mono/erase/verify and marking enclosing structs `@erasedBorrow` in `lib/mir/erase/erase.tersus`), allowing stdlib `Sequence`/`Growable`/`Deref`/`DerefMut`/`Future` to dispatch as ordinary associated-type traits (`Sequence { type Elem; }`, `Deref { type Target; }`, `Future { type Output; }`) with no `$builtin` interception or silent `MirMono` `int` fallback for referenced non-pack type parameters.
 

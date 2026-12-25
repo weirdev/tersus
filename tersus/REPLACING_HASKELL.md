@@ -685,14 +685,14 @@ validator, ownership and the emitter, which are Tersus programs the host runs. F
    (`Mir.Lowered`), `MirMoves.finishLowered` finishes it with the code that
    used to end the lowering, and every production lowering starts at
    `Lowering.lowerAccepted`. `MirData` writes and reads the raw unit as
-   `tersus-mir 3` (`MIR.md`), and `testMirLowered` round trips every unit of
+   `tersus-mir 4` (`MIR.md`), and `testMirLowered` round trips every unit of
    the corpus through it.
 2. The lowering written in Tersus beside the Haskell one (done).
    `lib/elaborate/lower.tersus` (statements, control flow, functions and the
    program), `lowerexpr.tersus` (operands, builtins, conditions),
    `lowerplace.tersus` (places and assignments through references),
    `loweriface.tersus` (what a module is lowered against: the types, marks and
-   stub functions of its interfaces), `lowerout.tersus` (the `tersus-mir 3`
+   stub functions of its interfaces), `lowerout.tersus` (the `tersus-mir 4`
    writer) and `lowerstate.tersus`/`lowerbuild.tersus` (its types and state)
    port `MirLower.lowerRaw` function by function: the lowering walks the
    elaborated program and takes its types in `MirLower`'s order. The elaborator's answer carries the unit in a `mir`
