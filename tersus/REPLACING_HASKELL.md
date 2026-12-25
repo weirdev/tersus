@@ -65,8 +65,8 @@ function/type edge source once.
   `MirOwnershipData` are retired.
 - **Shared data codecs:** `lib/data/` (`arena`, `ast`, `codec`, `defs`,
   `intrinsics`, `meta`, `pathnames`, `patternkeys`, `prof`, `reader`,
-  `transfer`, `unicode`, `validator`) owns the shared AST, type, metadata,
-  profiling, transfer, and validator wire codecs. `AstData` and `lib/ast_reader/`
+  `unicode`, `validator`) owns the shared AST, type, metadata,
+  profiling, and validator wire codecs. `AstData` and `lib/ast_reader/`
   are retired.
 - **Elaboration and package resolution:** `lib/elaborate/` type-checks every
   program and module, resolves a package module's names, injects `std::prelude`
