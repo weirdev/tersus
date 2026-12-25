@@ -1,11 +1,15 @@
 import std::cell { RefCell };
-import compiler::bootstrap { Toolchain, buildAndRunIrCaptured };
-import compiler::capture { CaptureOpts, buildStdSnapshot };
+import std::process { id };
+import data::codec::codec { pushIntDigits };
 import compiler::cliargs { CliArgs };
-import compiler::clioutput { eprintLine, failLine };
-import compiler::compiler { ValInfo, compileEntryToIr, emptyWorkerCache, ensureStdCache, runOneTestCase };
-import compiler::os { DirListing, Worker, absPath, isDir, isFile, joinPath, joinPathStr, listDirectory, monotonicMs };
-import compiler::testrunner { loadCorpusFile, parseNonNegIntStr };
+import compiler::clioutput { eprintLine, failLine, renderAssumptions };
+import compiler::os { ExecOut, Worker, absPath, dirName, ensureDir, isDir, isFile, joinPath, joinPathStr, monotonicMs, removeTree, writeFileMode, DirListing, listDirectory, StatusOut, parseNonNegIntStr, statusErr, statusOk };
+import compiler::capture { CaptureOpts, CaptureOut, PkgRoot, StdSnapshot, buildStdSnapshot, captureFileEntrySync, captureFileEntryWithStd, captureSourceTextFromSnap, captureSourceTextWithStd, captureStdinSync };
+import compiler::bootstrap { Toolchain, buildAndRunIrCaptured };
+import compiler::testrunner { TestCase, TestFile, loadCorpusFile };
+import compiler::stdcache { StdLibCache, WorkerCacheState, emptyWorkerCache, selectCatalogFromCells };
+import compiler::pipeline { EmitOut, checkPostValidateErase, elaborateAndLink, elaborateAndLinkCached, emitErr, ensureStdCache, lowerAndEmitFused };
+import compiler::validate { ValInfo, validateLinkedProgram };
 
 fn collectMatchingFiles(p: &String, listing: &DirListing, out0: List<String>) -> List<String> ~ {
     out = out0;
@@ -36,6 +40,225 @@ fn collectTestPaths(inputs: List<String>) -> List<String> ~ {
         ii = ii + 1;
     };
     return out;
+};
+fn formatExpectedGot<'a>(head: Str<'a>, exp: &String, got: &String) -> String ~ {
+    ne = size(&exp.bytes);
+    ng = size(&got.bytes);
+    cap = if ne <= 1073741824 && ng <= 1073741824 { head.bytes.len + ne + 8 + ng + 1 } else { 0 };
+    if cap < 0 { cap = 0; };
+    out = String { bytes: List::withCapacity(cap) };
+    d0 = out.pushStrView(head);
+    d1 = out.pushStr(exp);
+    d2 = out.pushStrView("], got [");
+    d3 = out.pushStr(got);
+    d4 = out.pushByte(toByte(93));
+    return out;
+};
+fn matchExpectedFail(c: &TestCase, err: &String) -> StatusOut ~ {
+    if c.hasExpect && !err.contains(c.expect.asStr()) {
+        return statusErr(formatExpectedGot("expected error containing [", &c.expect, err));
+    };
+    return statusOk(String::new());
+};
+
+fn stageTestFiles(dir: String, files: &List<TestFile>, kindLabel: String) -> StatusOut ~ {
+    dRm0 = removeTree(&dir, 8);
+    if !ensureDir(&dir) {
+        errMsg = String::new();
+        d0 = errMsg.pushStrView("could not create temp ");
+        d1 = errMsg.pushStr(&kindLabel);
+        d2 = errMsg.pushStrView(" dir");
+        return statusErr(errMsg);
+    };
+    nf = size(files);
+    fi = 0;
+    while fi < nf ~ {
+        if fi >= 0 && fi < size(files) {
+            tf = &get(*files, fi);
+            fp = joinPath(&dir, &(*tf).relPath);
+            fpDir = dirName(&fp);
+            dMk = ensureDir(&fpDir);
+            if !writeFileMode(&fp, &(*tf).content, 384) {
+                dRm = removeTree(&dir, 8);
+                errMsg = String::new();
+                d0 = errMsg.pushStrView("could not write ");
+                d1 = errMsg.pushStr(&kindLabel);
+                d2 = errMsg.pushStrView(" file: ");
+                d3 = errMsg.pushStr(&(*tf).relPath);
+                return statusErr(errMsg);
+            };
+        };
+        fi = fi + 1;
+    };
+    return statusOk(dir);
+};
+
+fn capturePkgTestCase(tc: &Toolchain, opts: &CaptureOpts, stdSnap: &StdSnapshot, files: &List<TestFile>, caseIdx: Int) -> CaptureOut ~ {
+    pkgName = String::new();
+    d0 = pkgName.pushStrView("tpkg-");
+    d1 = pushIntDigits(&mut pkgName, id());
+    d2 = pkgName.pushByte(toByte(45));
+    d3 = pushIntDigits(&mut pkgName, caseIdx);
+    tmpBase = joinPathStr(&tc.cacheDir, "tmp");
+    tmpPkgDir = joinPath(&tmpBase, &pkgName);
+    st = stageTestFiles(clone(tmpPkgDir), files, String::fromStr("package test"));
+    if !st.ok { return CaptureOut { ok: false, error: st.error, request: String::new(), hasStd: false }; };
+    entryPath = joinPathStr(&tmpPkgDir, "app/main.tersus");
+    if !isFile(&entryPath) {
+        entryPath = joinPathStr(&tmpPkgDir, "main.tersus");
+    };
+    cap = captureFileEntryWithStd(opts, stdSnap, &entryPath);
+    dRm = removeTree(&tmpPkgDir, 8);
+    return cap;
+};
+
+fn runCaseWithData(tc: &Toolchain, ir: String, c: &TestCase, caseIdx: Int, hosted: Bool, checked: Bool) -> ExecOut ~ {
+    workDir = String::new();
+    if size(&c.dataFiles) > 0 {
+        dName = String::new();
+        d0 = dName.pushStrView("tdata-");
+        d1 = pushIntDigits(&mut dName, id());
+        d2 = dName.pushByte(toByte(45));
+        d3 = pushIntDigits(&mut dName, caseIdx);
+        tmpBase = joinPathStr(&tc.cacheDir, "tmp");
+        workDir = joinPath(&tmpBase, &dName);
+        st = stageTestFiles(clone(workDir), &c.dataFiles, String::fromStr("DATA"));
+        if !st.ok { return ExecOut { ok: false, exitedZero: false, code: 0 - 1, signaled: false, stdout: String::new(), stderr: st.error }; };
+    };
+    ran = buildAndRunIrCaptured(tc, ir, clone((*c).args), c.stdinText.clone(), clone(workDir), hosted, checked);
+    if size(&workDir.bytes) > 0 { dRm = removeTree(&workDir, 8); };
+    return ran;
+};
+
+fn checkRunEq(c: &TestCase, ran: &ExecOut) -> StatusOut ~ {
+    if !ran.ok { return statusErr("run harness error: ".concatString(&ran.stderr)); };
+    if ran.code != 0 {
+        errMsg = String::new();
+        d0 = errMsg.pushStrView("program exited ");
+        d1 = pushIntDigits(&mut errMsg, ran.code);
+        d2 = errMsg.pushStrView(": ");
+        d3 = errMsg.pushStr(&ran.stderr);
+        return statusErr(errMsg);
+    };
+    if ran.stdout != c.expect {
+        return statusErr(formatExpectedGot("stdout mismatch: expected [", &c.expect, &ran.stdout));
+    };
+    return statusOk(String::new());
+};
+
+fn checkRuntimeFail(c: &TestCase, ran: &ExecOut) -> StatusOut ~ {
+    if !ran.ok { return statusErr("run harness error: ".concatString(&ran.stderr)); };
+    if ran.code = 0 { return statusErr(String::fromStr("expected runtime failure, but exited 0")); };
+    if c.hasExit && (ran.signaled || ran.code != c.exitCode) {
+        errMsg = String::fromStr("expected exit ");
+        d0 = pushIntDigits(&mut errMsg, c.exitCode);
+        d1 = errMsg.pushStrView(if ran.signaled { ", got signal " } else { ", got " });
+        d2 = pushIntDigits(&mut errMsg, if ran.signaled { ran.code - 128 } else { ran.code });
+        d3 = errMsg.pushStrView(": ");
+        d4 = errMsg.pushStr(&ran.stderr);
+        return statusErr(errMsg);
+    };
+    return matchExpectedFail(c, &ran.stderr);
+};
+
+fn caseShapeError(c: &TestCase) -> String ~ {
+    isRuntimeFail = c.kind.eqStr("runtime-fail");
+    if c.hasExit && !isRuntimeFail { return String::fromStr("EXIT is only valid for runtime-fail"); };
+    if isRuntimeFail && c.hasExpect && size(&c.expect.bytes) = 0 { return String::fromStr("runtime-fail EXPECT must not be empty"); };
+    if isRuntimeFail && !c.hasExpect && !c.hasExit { return String::fromStr("runtime-fail needs EXPECT or EXIT"); };
+    return String::new();
+};
+
+fn runOneTestCase(tc: &Toolchain, f0: &Worker, e0: &Worker, val: &ValInfo, c: &TestCase, caseIdx: Int, checked: Bool, stdSnap: &StdSnapshot, sc: &RefCell<StdLibCache>, ws: &RefCell<WorkerCacheState>) -> StatusOut ~ {
+    shapeErr = caseShapeError(c);
+    if size(&shapeErr.bytes) > 0 { return statusErr(shapeErr); };
+    isPkg = c.kind.startsWith("pkg-");
+    let noRoots: List<PkgRoot> = [];
+    catStr = selectCatalogFromCells(sc, ws, c.noPrelude, String::new());
+    usedCat = size(&catStr.bytes) > 0;
+    opts = CaptureOpts {
+        noPrelude: c.noPrelude,
+        stdRoot: tc.stdRoot.clone(),
+        pkgRoots: noRoots,
+        catalog: catStr
+    };
+
+    cap = if isPkg {
+        capturePkgTestCase(tc, &opts, stdSnap, &c.files, caseIdx)
+    } else if stdSnap.ok {
+        captureSourceTextFromSnap(&opts, stdSnap, &c.source)
+    } else {
+        captureSourceTextWithStd(opts, stdSnap, c.source.clone())
+    };
+
+    match c.kind {
+        "check-fail" | "pkg-check-fail" => {
+            if !cap.ok { return matchExpectedFail(c, &cap.error); };
+            linked = elaborateAndLinkCached(f0, e0, cap.request, cap.hasStd, sc, ws, usedCat);
+            if !linked.ok { return matchExpectedFail(c, &linked.error); };
+            pk = validateLinkedProgram(e0, val, &tc.cacheDir, &linked, false);
+            if !pk.ok { return matchExpectedFail(c, &pk.error); };
+            erChk = checkPostValidateErase(e0, linked.linkedProg);
+            if !erChk.ok { return matchExpectedFail(c, &erChk.error); };
+            return statusErr(String::fromStr("expected failure, but check succeeded"));
+        },
+        "run-fail" => {
+            if !cap.ok { return matchExpectedFail(c, &cap.error); };
+            linked = elaborateAndLinkCached(f0, e0, cap.request, cap.hasStd, sc, ws, usedCat);
+            if !linked.ok { return matchExpectedFail(c, &linked.error); };
+            pk = validateLinkedProgram(e0, val, &tc.cacheDir, &linked, false);
+            if !pk.ok { return matchExpectedFail(c, &pk.error); };
+            ir = lowerAndEmitFused(e0, linked.linkedProg, false, cap.hasStd);
+            if !ir.ok { return matchExpectedFail(c, &ir.error); };
+            ran = buildAndRunIrCaptured(tc, ir.ir, clone((*c).args), c.stdinText.clone(), String::new(), ir.hosted, checked);
+            if !ran.ok { return matchExpectedFail(c, &ran.stderr); };
+            if ran.code = 0 { return statusErr(String::fromStr("expected runtime failure, but exited 0")); };
+            return matchExpectedFail(c, &ran.stderr);
+        },
+        _ => { },
+    };
+
+    if !cap.ok { return statusErr("capture failed: ".concatString(&cap.error)); };
+    linked = elaborateAndLinkCached(f0, e0, cap.request, cap.hasStd, sc, ws, usedCat);
+    if !linked.ok { return statusErr("elaborate/link failed: ".concatString(&linked.error)); };
+
+    if c.kind.eqStr("assumptions-eq") || c.kind.eqStr("pkg-assumptions-eq") {
+        got = renderAssumptions(&linked.linkedProg);
+        if got != c.expect {
+            return statusErr(formatExpectedGot("assumptions mismatch: expected [", &c.expect, &got));
+        };
+        return statusOk(String::new());
+    };
+
+    pk = validateLinkedProgram(e0, val, &tc.cacheDir, &linked, false);
+    if !pk.ok { return statusErr("validation failed: ".concatString(&pk.error)); };
+
+    match c.kind {
+        "check-pass" | "pkg-check-pass" => {
+            erChk = checkPostValidateErase(e0, linked.linkedProg);
+            if !erChk.ok { return statusErr("erase check failed: ".concatString(&erChk.error)); };
+            return statusOk(String::new());
+        },
+        "runtime-fail" | "run-eq" | "pkg-run-eq" => {
+            ir = lowerAndEmitFused(e0, linked.linkedProg, false, cap.hasStd);
+            if !ir.ok { return statusErr("backend failed: ".concatString(&ir.error)); };
+            ran = runCaseWithData(tc, ir.ir, c, caseIdx, ir.hosted, checked);
+            if c.kind.eqStr("runtime-fail") { return checkRuntimeFail(c, &ran); };
+            return checkRunEq(c, &ran);
+        },
+        _ => {
+            return statusErr("unknown test kind: ".concatString(&c.kind));
+        },
+    };
+};
+fn compileEntryToIr(tc: &Toolchain, f0: &Worker, e0: &Worker, val: &ValInfo, opts: CaptureOpts, target: String, skipCache: Bool) -> EmitOut ~ {
+    cap = if target.eqStr("-") { captureStdinSync(&opts) } else { captureFileEntrySync(&opts, &target) };
+    if !cap.ok { return emitErr(cap.error); };
+    linked = elaborateAndLink(f0, e0, cap.request, cap.hasStd);
+    if !linked.ok { return emitErr(linked.error); };
+    proved = validateLinkedProgram(e0, val, &tc.cacheDir, &linked, skipCache);
+    if !proved.ok { return emitErr(proved.error); };
+    return lowerAndEmitFused(e0, linked.linkedProg, false, cap.hasStd);
 };
 
 fn runTestCommand(tc: &Toolchain, f0: &Worker, e0: &Worker, val: &ValInfo, cli: &CliArgs) -> Int ~ {

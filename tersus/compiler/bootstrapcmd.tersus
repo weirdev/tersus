@@ -1,0 +1,346 @@
+import std::cell { RefCell };
+import std::sys::alloc { systemTrimHeap };
+import std::io { IoError };
+import std::async::block { blockOn };
+import std::async::combinators { join2 };
+import std::process { Output, id };
+import std::async::process { AsyncCommand };
+import data::codec::codec { pushIntDigits };
+import compiler::clioutput { eprintLine, eprintStr, failLine };
+import compiler::os { absPath, ensureDir, joinPath, joinPathStr, monotonicMs, readFileAll, removeTree, sha256String, startWorker, writeFileAtomic, StatusOut, statusErr, statusOk };
+import compiler::capture { CaptureOpts, CaptureOut, PkgRoot, captureFileEntrySync, captureSourceTextSync, captureStdinSync };
+import compiler::bootstrap::abi { assembleRuntimeCoreIr, combineUnifiedSeed };
+import compiler::bootstrap { BootstrapUnitSpec, EmitUnitOpts, Toolchain, bootstrapUnitEmitOpts, combineUnifiedSeedFiles, findBootstrapUnitSpec, isBootstrapUnitName, runtimeImportSource };
+import compiler::bootstrap::materialize { materializeExecutable };
+import compiler::stdcache { emptyStdCache, emptyWorkerCache, selectCatalogFromCells };
+import compiler::pipeline { EmitOut, elaborateAndLinkCachedWithClose, emitErr, ensureStdCache, forwardProfStderr, lowerAndEmitFusedWithOpts, prewarmStdCache, profEnabled, profLog };
+import compiler::validate { ValInfo, ensureValidator, valErr, validateLinkedProgram };
+
+fn compileCapturedToIrIsolatedWithOpts(tc: &Toolchain, toolBin: &String, val: &ValInfo, cap: CaptureOut, skipCache: Bool, emitOpts: &EmitUnitOpts) -> EmitOut ~ {
+    fW = startWorker(toolBin, true);
+    if !fW.ok { return emitErr(String::fromStr("could not start frontend worker")); };
+    eW = startWorker(toolBin, false);
+    if !eW.ok { return emitErr(String::fromStr("could not start emitter worker")); };
+    sc = RefCell::new(emptyStdCache());
+    ws = RefCell::new(emptyWorkerCache());
+    linked = elaborateAndLinkCachedWithClose(&fW, &eW, cap.request, cap.hasStd, &sc, &ws, false, true);
+    if !linked.ok { return emitErr(linked.error); };
+    proved = validateLinkedProgram(&eW, val, &tc.cacheDir, &linked, skipCache);
+    dE1 = eW.close();
+    if !proved.ok { return emitErr(proved.error); };
+    eW2 = startWorker(toolBin, false);
+    if !eW2.ok { return emitErr(String::fromStr("could not restart emitter worker")); };
+    effEmitOpts = clone(emitOpts);
+    effEmitOpts.trustedStd = cap.hasStd;
+    return lowerAndEmitFusedWithOpts(&eW2, linked.linkedProg, false, &effEmitOpts);
+};
+
+fn compileEntryToIrIsolatedWithOpts(tc: &Toolchain, toolBin: &String, val: &ValInfo, opts: &CaptureOpts, target: &String, skipCache: Bool, emitOpts: &EmitUnitOpts) -> EmitOut ~ {
+    prof = profEnabled();
+    tAll = monotonicMs();
+    fW = startWorker(toolBin, true);
+    if !fW.ok { return emitErr(String::fromStr("could not start frontend worker")); };
+    eW = startWorker(toolBin, false);
+    if !eW.ok { return emitErr(String::fromStr("could not start emitter worker")); };
+    sc = RefCell::new(ensureStdCache(tc, toolBin, &fW, &eW, skipCache));
+    ws = RefCell::new(emptyWorkerCache());
+    catStr = selectCatalogFromCells(&sc, &ws, opts.noPrelude, target);
+    usedCat = size(&catStr.bytes) > 0;
+    effOpts = CaptureOpts {
+        noPrelude: opts.noPrelude,
+        stdRoot: opts.stdRoot.clone(),
+        pkgRoots: clone((*opts).pkgRoots),
+        catalog: catStr
+    };
+    tCap = monotonicMs();
+    cap = if target.eqStr("-") { captureStdinSync(&effOpts) } else { captureFileEntrySync(&effOpts, target) };
+    dpCap = profLog(prof, "capture", tCap);
+    if !cap.ok { return emitErr(cap.error); };
+    linked = elaborateAndLinkCachedWithClose(&fW, &eW, cap.request, cap.hasStd, &sc, &ws, usedCat, true);
+    if !linked.ok { return emitErr(linked.error); };
+    // Linking owns the selected stdlib MIR now; validation does not need the cached copies.
+    dDropStd = sc.set(emptyStdCache());
+    dTrim = systemTrimHeap();
+    proved = validateLinkedProgram(&eW, val, &tc.cacheDir, &linked, skipCache);
+    dE1 = eW.close();
+    if !proved.ok { return emitErr(proved.error); };
+    eW2 = startWorker(toolBin, false);
+    if !eW2.ok { return emitErr(String::fromStr("could not restart emitter worker")); };
+    effEmitOpts = clone(emitOpts);
+    effEmitOpts.trustedStd = cap.hasStd;
+    ir = lowerAndEmitFusedWithOpts(&eW2, linked.linkedProg, false, &effEmitOpts);
+    dpAll = profLog(prof, "compile_unit_total", tAll);
+    return ir;
+};
+
+fn buildEmitUnitCmd(toolBin: &String, tc: &Toolchain, unit: &String, outFile: &String) -> AsyncCommand ~ {
+    return AsyncCommand::new(toolBin.asStr())
+        .arg("--std-root").arg(tc.stdRoot.asStr())
+        .arg("--repo-root").arg(tc.repoDir.asStr())
+        .arg("--cache-dir").arg(tc.cacheDir.asStr())
+        .arg("bootstrap")
+        .arg("--emit-unit").arg(unit.asStr()).arg(outFile.asStr());
+};
+
+fn checkUnitCmdResult<'a>(label: Str<'a>, res: Result<Output, IoError>) -> StatusOut ~ {
+    let Result::Ok { value: out } = res else {
+        m0 = String::new();
+        d0 = m0.pushStrView("bootstrap ");
+        d1 = m0.pushStrView(label);
+        d2 = m0.pushStrView(" failed: could not run --emit-unit subprocess");
+        dE = eprintLine(&m0);
+        m1 = String::new();
+        d3 = m1.pushStrView("bootstrap ");
+        d4 = m1.pushStrView(label);
+        d5 = m1.pushStrView(" subprocess spawn failed");
+        return statusErr(m1);
+    };
+    if !out.status.success() {
+        errTxt = String::fromBytes(out.stderr);
+        if size(&errTxt.bytes) > 0 { dP = errTxt.printError(); };
+        m2 = String::new();
+        d6 = m2.pushStrView("bootstrap ");
+        d7 = m2.pushStrView(label);
+        d8 = m2.pushStrView(" failed");
+        return statusErr(m2);
+    };
+    if size(&out.stderr) > 0 {
+        errTxt = String::fromBytes(out.stderr);
+        dP = forwardProfStderr(&errTxt);
+    };
+    return statusOk(String::new());
+};
+
+fn emitBootstrapStageParallel(tc: &Toolchain, toolBin: &String, stageTag: String, outPath: String) -> StatusOut ~ {
+    parName = String::new();
+    dP0 = parName.pushStrView("boot-par-");
+    dP1 = parName.pushStr(&stageTag);
+    dP2 = parName.pushByte(toByte(45));
+    dP3 = pushIntDigits(&mut parName, id());
+    parDir = joinPath(&tc.cacheDir, &parName);
+    if !ensureDir(&parDir) { return statusErr(String::fromStr("could not create parallel bootstrap dir")); };
+    cOut = joinPathStr(&parDir, "compiler.ll");
+    fOut = joinPathStr(&parDir, "frontend.ll");
+    eOut = joinPathStr(&parDir, "emitter.ll");
+
+    cmdC = buildEmitUnitCmd(toolBin, tc, String::fromStr("compiler"), &cOut);
+    cmdF = buildEmitUnitCmd(toolBin, tc, String::fromStr("frontend"), &fOut);
+    cmdE = buildEmitUnitCmd(toolBin, tc, String::fromStr("emitter"), &eOut);
+    (rCF, rE) = blockOn(join2(join2(cmdC.output(), cmdF.output()), cmdE.output()));
+    (rC, rF) = rCF;
+
+    stC = checkUnitCmdResult("compiler", rC);
+    stF = checkUnitCmdResult("frontend", rF);
+    stE = checkUnitCmdResult("emitter", rE);
+    if !stC.ok || !stF.ok || !stE.ok {
+        dRm1 = removeTree(&parDir, 4);
+        if !stC.ok { return stC; };
+        if !stF.ok { return stF; };
+        return stE;
+    };
+    comb = combineUnifiedSeedFiles(cOut, fOut, eOut, outPath);
+    dRm2 = removeTree(&parDir, 4);
+    return comb;
+};
+
+fn compileRuntimeToIrIsolated(tc: &Toolchain, toolBin: &String, val: &ValInfo, skipCache: Bool) -> StatusOut ~ {
+    let rtNoRoots: List<PkgRoot> = [];
+    rtOpts = CaptureOpts {
+        noPrelude: true,
+        stdRoot: tc.stdRoot.clone(),
+        pkgRoots: rtNoRoots,
+        catalog: String::new()
+    };
+    rtSrc = runtimeImportSource().toString();
+    cap = captureSourceTextSync(&rtOpts, rtSrc);
+    if !cap.ok { return statusErr(cap.error); };
+    rtEmitOpts = bootstrapUnitEmitOpts("runtime");
+    ir = compileCapturedToIrIsolatedWithOpts(tc, toolBin, val, cap, skipCache, &rtEmitOpts);
+    if !ir.ok { return statusErr(ir.error); };
+    return statusOk(assembleRuntimeCoreIr(&ir.ir));
+};
+
+fn captureOptsForUnitSpec(tc: &Toolchain, spec: &BootstrapUnitSpec) -> CaptureOpts ~ {
+    let pkgRoots: List<PkgRoot> = [];
+    n = size(&spec.pkgRootNames);
+    for i in 0..n {
+        if i < size(&spec.pkgRootRelPaths) {
+            rPath = joinPath(&tc.repoDir, get(&spec.pkgRootRelPaths, i));
+            pkgRoots.push(PkgRoot { name: clone(get(&spec.pkgRootNames, i)), path: rPath });
+        };
+    };
+    return CaptureOpts { noPrelude: spec.noPrelude, stdRoot: tc.stdRoot.clone(), pkgRoots: pkgRoots, catalog: String::new() };
+};
+
+fn compileBootstrapUnitSpec(tc: &Toolchain, toolBin: &String, val: &ValInfo, spec: &BootstrapUnitSpec) -> StatusOut ~ {
+    if spec.emitOpts.runtimeUnit {
+        return compileRuntimeToIrIsolated(tc, toolBin, val, false);
+    };
+    opts = captureOptsForUnitSpec(tc, spec);
+    entry = joinPath(&tc.repoDir, &spec.entryRelPath);
+    er = compileEntryToIrIsolatedWithOpts(tc, toolBin, val, &opts, &entry, false, &spec.emitOpts);
+    if er.ok { return statusOk(er.ir); };
+    return statusErr(er.error);
+};
+
+fn runBootstrapEmitUnit(tc: &Toolchain, val: &ValInfo, emitSeedOut: &String, modeTarget: &String) -> Int ~ {
+    mtv = modeTarget.asStr();
+    specOpt = findBootstrapUnitSpec(mtv);
+    if specOpt is Option::None {
+        d = failLine("unknown bootstrap unit: ", modeTarget);
+        return 1;
+    };
+    spec = (specOpt as Option::Some).value;
+    uIr = compileBootstrapUnitSpec(tc, &tc.e0Path, val, &spec);
+    if !uIr.ok { d = failLine("bootstrap unit failed: ", &uIr.error); return 1; };
+    uSha = sha256String(&uIr.value);
+    modeTarget.print(); ".ll: ".print(); uSha.print(); "\n".print();
+    if size(&emitSeedOut.bytes) > 0 {
+        outAbs = absPath(emitSeedOut);
+        if !writeFileAtomic(&outAbs, &uIr.value, 420) {
+            d = failLine("could not write unit IR: ", &outAbs);
+            return 1;
+        };
+    };
+    "BOOTSTRAP_UNIT_OK\n".print();
+    return 0;
+};
+
+fn prewarmValidatorForBin(tc: &Toolchain, toolBin: &String) -> ValInfo ~ {
+    bad = valErr(String::fromStr("could not start validator prewarm workers"));
+    fW = startWorker(toolBin, true);
+    if !fW.ok { return bad; };
+    eW = startWorker(toolBin, false);
+    if !eW.ok { return bad; };
+    return ensureValidator(tc, &fW, &eW, false);
+};
+
+fn runBootstrapParallelMode(tc: &Toolchain, val: &ValInfo, checkFixpoints: Bool, emitSeedOut: &String) -> Int ~ {
+    pidStr = String::fromInt(id());
+    bootTmp = joinPath(&tc.cacheDir, "boot-fixpoint-".concatString(&pidStr));
+    dMk = ensureDir(&bootTmp);
+    t1Out = if size(&emitSeedOut.bytes) > 0 { absPath(emitSeedOut) } else { joinPathStr(&bootTmp, "T1.ll") };
+    dPre1 = prewarmStdCache(tc, &tc.e0Path);
+    s1 = emitBootstrapStageParallel(tc, &tc.e0Path, String::fromStr("s1"), clone(t1Out));
+    if !s1.ok { dRm = removeTree(&bootTmp, 4); d = failLine("bootstrap stage 1 failed: ", &s1.error); return 1; };
+    t1Sha = s1.value;
+    "T1.ll: ".print(); t1Sha.print(); "\n".print();
+    if !checkFixpoints {
+        dRm = removeTree(&bootTmp, 4);
+        "BOOTSTRAP_OK\n".print();
+        return 0;
+    };
+    r1Ir = compileRuntimeToIrIsolated(tc, &tc.e0Path, val, false);
+    if !r1Ir.ok { dRm = removeTree(&bootTmp, 4); d = failLine("bootstrap R1 failed: ", &r1Ir.error); return 1; };
+    r1Sha = sha256String(&r1Ir.value);
+    "R1.ll: ".print(); r1Sha.print(); "\n".print();
+    t1Rd = readFileAll(&t1Out);
+    if !t1Rd.ok { dRm = removeTree(&bootTmp, 4); d = eprintStr("bootstrap could not read T1.ll"); return 1; };
+    t1Bin = joinPathStr(&bootTmp, "T1");
+    mT1 = materializeExecutable(tc, t1Rd.value, clone(t1Bin), false, false, String::fromStr("-O2"));
+    if !mT1.ok { dRm = removeTree(&bootTmp, 4); d = failLine("bootstrap T1 link failed: ", &mT1.error); return 1; };
+    t2Out = joinPathStr(&bootTmp, "T2.ll");
+    vT1 = prewarmValidatorForBin(tc, &t1Bin);
+    if !vT1.ok { dRm = removeTree(&bootTmp, 4); d = failLine("bootstrap T1 validator certification failed: ", &vT1.error); return 1; };
+    dPre2 = prewarmStdCache(tc, &t1Bin);
+    s2 = emitBootstrapStageParallel(tc, &t1Bin, String::fromStr("s2"), t2Out);
+    if !s2.ok { dRm = removeTree(&bootTmp, 4); d = failLine("bootstrap stage 2 failed: ", &s2.error); return 1; };
+    r2Ir = compileRuntimeToIrIsolated(tc, &t1Bin, &vT1, false);
+    dRm = removeTree(&bootTmp, 4);
+    if !r2Ir.ok { d = failLine("bootstrap R2 failed: ", &r2Ir.error); return 1; };
+    t2Sha = s2.value;
+    "T2.ll: ".print(); t2Sha.print(); "\n".print();
+    r2Sha = sha256String(&r2Ir.value);
+    "R2.ll: ".print(); r2Sha.print(); "\n".print();
+    if t1Sha != t2Sha { d = eprintStr("bootstrap fixpoint mismatch: T1 != T2"); return 1; };
+    if r1Sha != r2Sha { d = eprintStr("bootstrap fixpoint mismatch: R1 != R2"); return 1; };
+    "FIXPOINTS_OK T1==T2 R1==R2\n".print();
+    return 0;
+};
+
+fn runBootstrapSeqUnit<'a>(tc: &Toolchain, toolBin: &String, val: &ValInfo, unitName: Str<'a>, stageNum: &String, logUnits: Bool) -> StatusOut ~ {
+    specOpt = findBootstrapUnitSpec(unitName);
+    if specOpt is Option::None { return statusErr("unknown bootstrap unit: ".concat(unitName)); };
+    spec = (specOpt as Option::Some).value;
+    uRes = compileBootstrapUnitSpec(tc, toolBin, val, &spec);
+    if !uRes.ok {
+        return statusErr("bootstrap ".concatString(&spec.logPrefix).concat(stageNum).concatStr(" failed: ").concat(&uRes.error));
+    };
+    if logUnits {
+        uSha = sha256String(&uRes.value);
+        spec.logPrefix.print(); stageNum.print(); ".ll: ".print(); uSha.print(); "\n".print();
+    };
+    return uRes;
+};
+
+fn runBootstrapSeqStage(tc: &Toolchain, toolBin: &String, val: &ValInfo, stageNum: &String, logUnits: Bool) -> StatusOut ~ {
+    cRes = runBootstrapSeqUnit(tc, toolBin, val, "compiler", stageNum, logUnits);
+    if !cRes.ok { return cRes; };
+    fRes = runBootstrapSeqUnit(tc, toolBin, val, "frontend", stageNum, logUnits);
+    if !fRes.ok { return fRes; };
+    eRes = runBootstrapSeqUnit(tc, toolBin, val, "emitter", stageNum, logUnits);
+    if !eRes.ok { return eRes; };
+    return statusOk(combineUnifiedSeed(&cRes.value, &fRes.value, &eRes.value));
+};
+
+fn runBootstrapSequentialMode(tc: &Toolchain, val: &ValInfo, checkFixpoints: Bool, emitSeedOut: &String) -> Int ~ {
+    s1 = runBootstrapSeqStage(tc, &tc.e0Path, val, String::fromStr("1"), true);
+    if !s1.ok { d = eprintLine(&s1.error); return 1; };
+    t1Ir = s1.value;
+    t1Sha = sha256String(&t1Ir);
+    "T1.ll: ".print(); t1Sha.print(); "\n".print();
+
+    if size(&emitSeedOut.bytes) > 0 {
+        outAbs = absPath(emitSeedOut);
+        if !writeFileAtomic(&outAbs, &t1Ir, 420) {
+            d = failLine("could not write unified seed: ", &outAbs);
+            return 1;
+        };
+    };
+
+    if !checkFixpoints {
+        "BOOTSTRAP_OK\n".print();
+        return 0;
+    };
+
+    r1Ir = compileRuntimeToIrIsolated(tc, &tc.e0Path, val, false);
+    if !r1Ir.ok { d = failLine("bootstrap R1 failed: ", &r1Ir.error); return 1; };
+    r1Sha = sha256String(&r1Ir.value);
+    "R1.ll: ".print(); r1Sha.print(); "\n".print();
+
+    bootTmp = joinPathStr(&tc.cacheDir, "boot-fixpoint");
+    dMk = ensureDir(&bootTmp);
+    t1Bin = joinPathStr(&bootTmp, "T1");
+    mT1 = materializeExecutable(tc, t1Ir, clone(t1Bin), false, false, String::fromStr("-O2"));
+    if !mT1.ok { d = failLine("bootstrap T1 link failed: ", &mT1.error); return 1; };
+
+    vT1 = prewarmValidatorForBin(tc, &t1Bin);
+    if !vT1.ok { d = failLine("bootstrap T1 validator certification failed: ", &vT1.error); return 1; };
+    s2 = runBootstrapSeqStage(tc, &t1Bin, &vT1, String::fromStr("2"), false);
+    if !s2.ok { d = eprintLine(&s2.error); return 1; };
+    r2Ir = compileRuntimeToIrIsolated(tc, &t1Bin, &vT1, false);
+    if !r2Ir.ok { d = failLine("bootstrap R2 failed: ", &r2Ir.error); return 1; };
+
+    t2Sha = sha256String(&s2.value);
+    "T2.ll: ".print(); t2Sha.print(); "\n".print();
+    r2Sha = sha256String(&r2Ir.value);
+    "R2.ll: ".print(); r2Sha.print(); "\n".print();
+
+    if t1Sha != t2Sha { d = eprintStr("bootstrap fixpoint mismatch: T1 != T2"); return 1; };
+    if r1Sha != r2Sha { d = eprintStr("bootstrap fixpoint mismatch: R1 != R2"); return 1; };
+    "FIXPOINTS_OK T1==T2 R1==R2\n".print();
+    return 0;
+};
+
+fn runBootstrapCommand(tc: &Toolchain, val: &ValInfo, checkFixpoints: Bool, emitSeedOut: &String, modeTarget: &String, extra: &List<String>) -> Int ~ {
+    "validator: ".print(); val.hash16.print(); " (3-side certified)\n".print();
+    mtv = modeTarget.asStr();
+    isUnit = isBootstrapUnitName(mtv);
+    if size(extra) > 0 && get(extra, 0).eqStr("--parallel") && !isUnit {
+        return runBootstrapParallelMode(tc, val, checkFixpoints, emitSeedOut);
+    };
+    if isUnit {
+        return runBootstrapEmitUnit(tc, val, emitSeedOut, modeTarget);
+    };
+    return runBootstrapSequentialMode(tc, val, checkFixpoints, emitSeedOut);
+};
