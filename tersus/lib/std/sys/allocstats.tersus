@@ -1,12 +1,55 @@
-import std::sys::mem { rtLoadWord, rtStoreWord, rtWordAddr, rtHasActiveThreads, slotAllocLock, slotAllocCacheList, slotAllocStatsEnabled, slotAllocCalls, slotAllocBytes, slotFreeCalls, slotLargeAllocCalls, slotLargeAllocBytes };
-import std::sys::linux { rtLockAcquire, rtLockRelease };
+import std::sys::mem { rtLoadWord, rtWordAddr, rtHasActiveThreads, slotAllocLock, slotAllocCacheList, slotAllocStatsEnabled, slotAllocCalls, slotAllocBytes, slotFreeCalls, slotLargeAllocCalls, slotLargeAllocBytes };
+import std::sys::mem { rtThreadsStarted, rtThreadBackend, slotMainTlsCache };
+import std::sys::linux { nrArchPrctl, rtLockAcquire, rtLockRelease };
+
+// Zero also covers a pre-attribution runtime, hosted TLS and checked allocation.
+// Slots 1807 (serial), 1822 (ARCH_GET_FS scratch), and 1823 (epoch) are reserved in mem.tersus.
+fn rtWorkerEpoch() -> Int [{ }] [{ }] {
+    return intrinsic::atomicLoad64(rtWordAddr(1823), 1);
+};
+
+// Before the first spawn the ABI passes a null cache slot, even for the main thread.
+// ARCH_GET_FS needs writable storage; never allocate recursively to obtain it.
+fn rtWorkerSlot() -> Int [{ }] [{ }] ~ {
+    if rtThreadBackend() != 0 || rtWorkerEpoch() = 0 { return 0; };
+    if !rtThreadsStarted() { return rtWordAddr(slotMainTlsCache()); };
+    dl = rtLockAcquire(slotAllocLock());
+    rc = intrinsic::syscall2(nrArchPrctl(), 4099, rtWordAddr(1822));
+    fs = rtLoadWord(1822);
+    du = rtLockRelease(slotAllocLock());
+    if rc != 0 || fs = 0 { return intrinsic::atomicStore64(rtWordAddr(1823), 0, 2); };
+    return fs + 8;
+};
+
+// Fields 0..4: calls, requested bytes, frees, large calls, large bytes. Only
+// +24..40 participate in process totals; the other two banks are private mirrors.
+fn rtWorkerStat(cache: Int, field: Int, joined: Bool) -> Int [{ }] [{ }] {
+    if cache = 0 { return 0; };
+    off = field * 8;
+    n = intrinsic::atomicLoad64(cache + 704 + off, 0);
+    if field < 3 { n = n + intrinsic::atomicLoad64(cache + 24 + off, 0); };
+    if joined { n = n + intrinsic::atomicLoad64(cache + 744 + off, 0); };
+    return n;
+};
 
 fn rtSetAllocStats(enabled: Bool) -> Int [{ }] [{ }] {
-    return rtStoreWord(slotAllocStatsEnabled(), if enabled { 1 } else { 0 });
+    // The nonzero enable word is also the interval ID. Racing enablers
+    // publish just one ID, so a redundant enable never breaks a span.
+    addr = rtWordAddr(slotAllocStatsEnabled());
+    if !enabled { return intrinsic::atomicStore64(addr, 0, 2); };
+    if !rtAllocStatsEnabled() {
+        seq = intrinsic::atomicRmw64(rtWordAddr(1807), 1, 1, 0);
+        prev = intrinsic::atomicCmpXchg64(addr, 0, seq + 1, 3, 1);
+    };
+    return 0;
+};
+
+fn rtAllocStatsInterval() -> Int [{ }] [{ }] {
+    return intrinsic::atomicLoad64(rtWordAddr(slotAllocStatsEnabled()), 1);
 };
 
 fn rtAllocStatsEnabled() -> Bool [{ }] [{ }] {
-    return rtLoadWord(slotAllocStatsEnabled()) != 0;
+    return rtAllocStatsInterval() != 0;
 };
 
 fn rtAllocStatsReset() -> Int [{ }] [{ }] ~ {
@@ -17,8 +60,12 @@ fn rtAllocStatsReset() -> Int [{ }] [{ }] ~ {
         dz0 = intrinsic::atomicStore64(cur + 24, 0, 0);
         dz1 = intrinsic::atomicStore64(cur + 32, 0, 0);
         dz2 = intrinsic::atomicStore64(cur + 40, 0, 0);
+        for i in 0..10 { dz = intrinsic::atomicStore64(cur + 704 + i * 8, 0, 0); };
         cur = intrinsic::rawLoadInt(cur + 8);
     };
+    // A joined child may still have a pre-reset snapshot on its stack.
+    epoch = rtWorkerEpoch();
+    if epoch != 0 { dep = intrinsic::atomicCmpXchg64(rtWordAddr(1823), epoch, epoch + 1, 3, 1); };
     d0 = intrinsic::atomicStore64(rtWordAddr(slotAllocCalls()), 0, 2);
     d1 = intrinsic::atomicStore64(rtWordAddr(slotAllocBytes()), 0, 2);
     d2 = intrinsic::atomicStore64(rtWordAddr(slotFreeCalls()), 0, 2);
@@ -59,20 +106,4 @@ fn rtAllocStatsLargeCalls() -> Int [{ }] [{ }] {
 
 fn rtAllocStatsLargeBytes() -> Int [{ }] [{ }] {
     return intrinsic::atomicLoad64(rtWordAddr(slotLargeAllocBytes()), 1);
-};
-
-fn rtRecordAllocStat(req: Int, isLarge: Bool) -> Int [{ }] [{ }] {
-    if rtLoadWord(slotAllocStatsEnabled()) = 0 { return 0; };
-    d0 = intrinsic::atomicRmw64(rtWordAddr(slotAllocCalls()), 1, 1, 0);
-    d1 = intrinsic::atomicRmw64(rtWordAddr(slotAllocBytes()), 1, req, 0);
-    if isLarge {
-        d2 = intrinsic::atomicRmw64(rtWordAddr(slotLargeAllocCalls()), 1, 1, 0);
-        d3 = intrinsic::atomicRmw64(rtWordAddr(slotLargeAllocBytes()), 1, req, 0);
-    };
-    return 0;
-};
-
-fn rtRecordFreeStat() -> Int [{ }] [{ }] {
-    if rtLoadWord(slotAllocStatsEnabled()) = 0 { return 0; };
-    return intrinsic::atomicRmw64(rtWordAddr(slotFreeCalls()), 1, 1, 0);
 };

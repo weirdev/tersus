@@ -2,15 +2,23 @@ import std::core::types { Option };
 import std::time { Instant };
 import std::env { var };
 import std::sys::allocstats {
-    rtSetAllocStats, rtAllocStatsEnabled,
+    rtSetAllocStats, rtAllocStatsEnabled, rtAllocStatsInterval, rtWorkerEpoch, rtWorkerSlot, rtWorkerStat,
     rtAllocStatsCalls, rtAllocStatsBytes, rtAllocStatsFrees,
     rtAllocStatsLargeCalls, rtAllocStatsLargeBytes
 };
 import data::codec::codec { pushIntDigits };
 
+enum AllocScope { Process, Worker, Joined };
+impl Clone for AllocScope { };
+impl Copy for AllocScope { };
+
 struct ProfSpan {
     pub active: Bool,
     pub withAlloc: Bool,
+    pub scope: AllocScope,
+    pub epoch: Int,
+    pub interval: Int,
+    pub slot: Int,
     pub startMs: Int,
     pub startCalls: Int,
     pub startBytes: Int,
@@ -39,34 +47,51 @@ fn profAllocIsEnabled() -> Bool ~ {
     };
     return false;
 };
+// Process spans may enclose whole parallel passes, never overlapping requests.
 fn profStart(active: Bool) -> ProfSpan ~ {
-    if !active {
+    return profStartScope(active, AllocScope::Process);
+};
+fn profWorkerStart(active: Bool) -> ProfSpan ~ {
+    return profStartScope(active, AllocScope::Worker);
+};
+// All children must be spawned and joined within the span.
+fn profJoinedStart(active: Bool) -> ProfSpan ~ {
+    return profStartScope(active, AllocScope::Joined);
+};
+fn profStartScope(active: Bool, scope: AllocScope) -> ProfSpan ~ {
+    wa = active && profAllocIsEnabled();
+    startMs = if active { profMonotonicMs() } else { 0 };
+    return profSnapshot(active, wa, scope, startMs);
+};
+fn profSnapshot(active: Bool, wa: Bool, scope: AllocScope, startMs: Int) -> ProfSpan ~ {
+    if !wa {
         return ProfSpan {
-            active: false, withAlloc: false, startMs: 0,
-            startCalls: 0, startBytes: 0, startFrees: 0,
-            startLargeCalls: 0, startLargeBytes: 0
+            active: active, withAlloc: false, scope: scope, epoch: 0, interval: 0, slot: 0, startMs: startMs,
+            startCalls: 0, startBytes: 0, startFrees: 0, startLargeCalls: 0, startLargeBytes: 0
         };
     };
-    wa = profAllocIsEnabled();
-    startMs = profMonotonicMs();
+    interval = rtAllocStatsInterval();
+    epoch = rtWorkerEpoch();
+    process = scope is AllocScope::Process;
+    joined = scope is AllocScope::Joined;
+    slot = if process { 0 } else { rtWorkerSlot() };
+    cache = if slot != 0 { intrinsic::rawLoadInt(slot) } else { 0 };
     return ProfSpan {
-        active: true,
-        withAlloc: wa,
+        active: active, withAlloc: wa, scope: scope, epoch: epoch, interval: interval, slot: slot,
         startMs: startMs,
-        startCalls: if wa { rtAllocStatsCalls() } else { 0 },
-        startBytes: if wa { rtAllocStatsBytes() } else { 0 },
-        startFrees: if wa { rtAllocStatsFrees() } else { 0 },
-        startLargeCalls: if wa { rtAllocStatsLargeCalls() } else { 0 },
-        startLargeBytes: if wa { rtAllocStatsLargeBytes() } else { 0 }
+        startCalls: if process { rtAllocStatsCalls() } else { rtWorkerStat(cache, 0, joined) },
+        startBytes: if process { rtAllocStatsBytes() } else { rtWorkerStat(cache, 1, joined) },
+        startFrees: if process { rtAllocStatsFrees() } else { rtWorkerStat(cache, 2, joined) },
+        startLargeCalls: if process { rtAllocStatsLargeCalls() } else { rtWorkerStat(cache, 3, joined) },
+        startLargeBytes: if process { rtAllocStatsLargeBytes() } else { rtWorkerStat(cache, 4, joined) }
     };
 };
 fn profEnd(prefix: &String, label: &String, sp: &ProfSpan) -> Int ~ {
     if !sp.active { return 0; };
-    endCalls = if sp.withAlloc { rtAllocStatsCalls() } else { 0 };
-    endBytes = if sp.withAlloc { rtAllocStatsBytes() } else { 0 };
-    endFrees = if sp.withAlloc { rtAllocStatsFrees() } else { 0 };
-    endLCalls = if sp.withAlloc { rtAllocStatsLargeCalls() } else { 0 };
-    endLBytes = if sp.withAlloc { rtAllocStatsLargeBytes() } else { 0 };
+    end = profSnapshot(true, sp.withAlloc, sp.scope, 0);
+    valid = sp.withAlloc && sp.interval != 0 && sp.interval = rtAllocStatsInterval()
+        && sp.epoch != 0 && sp.epoch = rtWorkerEpoch()
+        && (sp.scope is AllocScope::Process || (end.slot != 0 && end.slot = sp.slot));
     dt = profMonotonicMs() - sp.startMs;
     line = String { bytes: List::withCapacity(128) };
     d0 = line.pushByte(toByte(91));
@@ -76,18 +101,20 @@ fn profEnd(prefix: &String, label: &String, sp: &ProfSpan) -> Int ~ {
     d4 = line.pushStrView(": ");
     d5 = pushIntDigits(&mut line, dt);
     d6 = line.pushStrView("ms");
-    if sp.withAlloc {
+    if valid {
         d7 = line.pushStrView(" (allocs=");
-        d8 = pushIntDigits(&mut line, endCalls - sp.startCalls);
+        d8 = pushIntDigits(&mut line, end.startCalls - sp.startCalls);
         d9 = line.pushStrView(" bytes=");
-        da = pushIntDigits(&mut line, endBytes - sp.startBytes);
+        da = pushIntDigits(&mut line, end.startBytes - sp.startBytes);
         db = line.pushStrView(" frees=");
-        dc = pushIntDigits(&mut line, endFrees - sp.startFrees);
+        dc = pushIntDigits(&mut line, end.startFrees - sp.startFrees);
         dd = line.pushStrView(" large=");
-        de = pushIntDigits(&mut line, endLCalls - sp.startLargeCalls);
+        de = pushIntDigits(&mut line, end.startLargeCalls - sp.startLargeCalls);
         df = line.pushByte(toByte(47));
-        dg = pushIntDigits(&mut line, endLBytes - sp.startLargeBytes);
+        dg = pushIntDigits(&mut line, end.startLargeBytes - sp.startLargeBytes);
         dh = line.pushByte(toByte(41));
+    } else if sp.withAlloc {
+        dn = line.pushStrView(" (allocs=n/a; unavailable)");
     };
     di = line.pushByte(toByte(10));
     dj = line.printError();

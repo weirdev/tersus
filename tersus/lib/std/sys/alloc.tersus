@@ -11,11 +11,12 @@
 //   - Arena: local bump allocator over raw mmap chunks (reclaims/grows last block, bulk reset & destroy).
 //   - Fixed: local bump allocator over caller-supplied fixed storage (zero syscalls, explicit tryAlloc failure).
 import std::word { toByte, toInt };
-import std::sys::mem { maxAllocBytes, checkedSlotBytes, alignUp, pageAlignDown, memCopy, memSet, rtLoadWord, rtStoreWord, rtWordAddr, rtHasActiveThreads, rtMarkThreadExited, slotAllocLock, slotAllocCacheList, slotAllocStatsEnabled, slotAllocCalls, slotAllocBytes, slotFreeCalls };
+import std::sys::mem { maxAllocBytes, checkedSlotBytes, alignUp, pageAlignDown, memCopy, memSet, rtLoadWord, rtStoreWord, rtWordAddr, rtHasActiveThreads, rtMarkThreadExited, slotAllocLock, slotAllocCacheList, slotAllocCalls, slotAllocBytes, slotFreeCalls, slotLargeAllocCalls, slotLargeAllocBytes };
+import std::sys::allocstats { rtWorkerEpoch, rtWorkerSlot };
 pub import std::sys::allocstats {
     rtSetAllocStats, rtAllocStatsEnabled, rtAllocStatsReset, rtAllocStatsTotal,
     rtAllocStatsCalls, rtAllocStatsBytes, rtAllocStatsFrees,
-    rtAllocStatsLargeCalls, rtAllocStatsLargeBytes, rtRecordAllocStat, rtRecordFreeStat
+    rtAllocStatsLargeCalls, rtAllocStatsLargeBytes
 };
 import std::sys::linux { protNone, isSysError, pageAlloc, pageFree, pageProtect, pageRemap, rtLockAcquire, rtLockRelease };
 import std::sys::console { slotStopped, rtFailOutOfMemory, rtMemoryCheckFailedCode, rtMemoryLeakFailed };
@@ -114,6 +115,8 @@ fn failOutOfMemory() -> Int [{ }] [{ }] ~ {
 //   +32 tlsAllocBytes (per-thread alloc-bytes counter; flushed on thread exit)
 //   +40 tlsFreeCalls  (per-thread free counter; flushed on thread exit)
 //   +64 + sizeClass * 16: { head: i64, count: i64 } for sizeClass 1..39 (bytes 80..703).
+//   +704..743 global-path events already charged to process totals
+//   +744..783 inclusive results of joined children (never flushed to process totals)
 // Fast-path alloc/free does zero atomic RMWs; refill/drain batches amortize slotAllocLock() by 4-128x
 // and skip locking completely whenever rtHasActiveThreads() is false.
 
@@ -146,6 +149,47 @@ fn allocThreadCache(tlsSlot: Int) -> Int [{ }] [{ }] ~ {
     if threaded { du0 = rtLockRelease(slotAllocLock()); };
     d4 = intrinsic::rawStoreInt(tlsSlot, cache);
     return cache;
+};
+
+// Called only with stats enabled. A global-slab allocation or mmap can be the
+// first event on a thread, and explicit System calls need not pass a TLS slot.
+fn workerStatsCache(tlsSlot: Int) -> Int [{ }] [{ }] ~ {
+    if rtWorkerEpoch() = 0 { return 0; };
+    slot = if tlsSlot != 0 { tlsSlot } else { rtWorkerSlot() };
+    if slot = 0 { return 0; };
+    cache = intrinsic::rawLoadInt(slot);
+    if cache = 0 { cache = allocThreadCache(slot); };
+    if cache = 0 { return intrinsic::atomicStore64(rtWordAddr(1823), 0, 2); };
+    return cache;
+};
+
+// A single flag read decides both the process charge and its worker mirror.
+fn recordGlobalAlloc(req: Int, isLarge: Bool, tlsSlot: Int) -> Int [{ }] [{ }] ~ {
+    if !rtAllocStatsEnabled() { return 0; };
+    d0 = intrinsic::atomicRmw64(rtWordAddr(slotAllocCalls()), 1, 1, 0);
+    d1 = intrinsic::atomicRmw64(rtWordAddr(slotAllocBytes()), 1, req, 0);
+    if isLarge {
+        d2 = intrinsic::atomicRmw64(rtWordAddr(slotLargeAllocCalls()), 1, 1, 0);
+        d3 = intrinsic::atomicRmw64(rtWordAddr(slotLargeAllocBytes()), 1, req, 0);
+    };
+    stats = workerStatsCache(tlsSlot);
+    if stats != 0 {
+        dc = intrinsic::atomicStore64(stats + 704, intrinsic::atomicLoad64(stats + 704, 0) + 1, 0);
+        db = intrinsic::atomicStore64(stats + 712, intrinsic::atomicLoad64(stats + 712, 0) + req, 0);
+        if isLarge {
+            dlc = intrinsic::atomicStore64(stats + 728, intrinsic::atomicLoad64(stats + 728, 0) + 1, 0);
+            dlb = intrinsic::atomicStore64(stats + 736, intrinsic::atomicLoad64(stats + 736, 0) + req, 0);
+        };
+    };
+    return 0;
+};
+
+fn recordGlobalFree(tlsSlot: Int) -> Int [{ }] [{ }] ~ {
+    if !rtAllocStatsEnabled() { return 0; };
+    prev = intrinsic::atomicRmw64(rtWordAddr(slotFreeCalls()), 1, 1, 0);
+    cache = workerStatsCache(tlsSlot);
+    if cache != 0 { df = intrinsic::atomicStore64(cache + 720, intrinsic::atomicLoad64(cache + 720, 0) + 1, 0); };
+    return prev;
 };
 
 // ---------------- Homogeneous per-class slab helpers (O(1) alloc, free, & OS munmap) ----------------
@@ -638,14 +682,14 @@ fn systemTryAllocTls(size: Int, tlsSlot: Int) -> Int [{ }] [{ }] ~ {
                     d0 = intrinsic::rawStoreInt(bin, nextFree);
                     d1 = intrinsic::rawStoreInt(bin + 8, if cnt > 0 { cnt - 1 } else { 0 });
                     d2 = intrinsic::rawStoreInt(head - 8, req);
-                    if rtLoadWord(slotAllocStatsEnabled()) != 0 {
+                    if rtAllocStatsEnabled() {
                         ds0 = intrinsic::atomicStore64(cache + 24, intrinsic::atomicLoad64(cache + 24, 0) + 1, 0);
                         ds1 = intrinsic::atomicStore64(cache + 32, intrinsic::atomicLoad64(cache + 32, 0) + req, 0);
                     };
                     return head;
                 };
                 pRef = refillThreadBin(cache, sizeClass, req);
-                if pRef != 0 && rtLoadWord(slotAllocStatsEnabled()) != 0 {
+                if pRef != 0 && rtAllocStatsEnabled() {
                     ds2 = intrinsic::atomicStore64(cache + 24, intrinsic::atomicLoad64(cache + 24, 0) + 1, 0);
                     ds3 = intrinsic::atomicStore64(cache + 32, intrinsic::atomicLoad64(cache + 32, 0) + req, 0);
                 };
@@ -658,7 +702,7 @@ fn systemTryAllocTls(size: Int, tlsSlot: Int) -> Int [{ }] [{ }] ~ {
         if threaded { du0 = rtLockRelease(slotAllocLock()); };
         if blk = 0 { return 0; };
         d0b = intrinsic::rawStoreInt(blk - 8, req);
-        if rtLoadWord(slotAllocStatsEnabled()) != 0 { ds0 = rtRecordAllocStat(req, false); };
+        dsa = recordGlobalAlloc(req, false, tlsSlot);
         return blk;
     };
     mapped = alignUp(16 + req, 4096);
@@ -669,7 +713,7 @@ fn systemTryAllocTls(size: Int, tlsSlot: Int) -> Int [{ }] [{ }] ~ {
     // shrinking header+8 (req) in systemTryResizeTls never loses the true munmap/mremap length.
     d7 = intrinsic::rawStoreInt(page, mapped);
     d8 = intrinsic::rawStoreInt(page + 8, req);
-    if rtLoadWord(slotAllocStatsEnabled()) != 0 { ds2 = rtRecordAllocStat(req, true); };
+    dsl = recordGlobalAlloc(req, true, tlsSlot);
     return page + 16;
 };
 
@@ -693,7 +737,7 @@ fn systemFreeTls(addr: Int, tlsSlot: Int) -> Int [{ }] [{ }] ~ {
     tag = intrinsic::rawLoadInt(header);
     sizeClass = intrinsic::bitAnd(tag, 63);
     if sizeClass = 0 {
-        if rtLoadWord(slotAllocStatsEnabled()) != 0 { dsf0 = rtRecordFreeStat(); };
+        dsf0 = recordGlobalFree(tlsSlot);
         mapped = intrinsic::bitAnd(tag, 0 - 4096);
         if mapped <= 0 {
             req = intrinsic::rawLoadInt(header + 8);
@@ -711,7 +755,7 @@ fn systemFreeTls(addr: Int, tlsSlot: Int) -> Int [{ }] [{ }] ~ {
                 cache = allocThreadCache(tlsSlot);
             };
             if cache != 0 {
-                if rtLoadWord(slotAllocStatsEnabled()) != 0 {
+                if rtAllocStatsEnabled() {
                     dsfT = intrinsic::atomicStore64(cache + 40, intrinsic::atomicLoad64(cache + 40, 0) + 1, 0);
                 };
                 bin = cache + 64 + sizeClass * 16;
@@ -727,7 +771,7 @@ fn systemFreeTls(addr: Int, tlsSlot: Int) -> Int [{ }] [{ }] ~ {
                 return 0;
             };
         };
-        if rtLoadWord(slotAllocStatsEnabled()) != 0 { dsfG = rtRecordFreeStat(); };
+        dsfG = recordGlobalFree(tlsSlot);
         threaded = rtHasActiveThreads();
         if threaded { dl0 = rtLockAcquire(slotAllocLock()); };
         unmapHead = slabReturnOneLocked(addr, sizeClass, 0);
@@ -736,7 +780,7 @@ fn systemFreeTls(addr: Int, tlsSlot: Int) -> Int [{ }] [{ }] ~ {
             duM = unmapSlabList(unmapHead);
         };
     } else {
-        if rtLoadWord(slotAllocStatsEnabled()) != 0 { dsfO = rtRecordFreeStat(); };
+        dsfO = recordGlobalFree(tlsSlot);
     };
     return 0;
 };
