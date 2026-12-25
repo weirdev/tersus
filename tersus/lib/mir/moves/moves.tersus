@@ -2,7 +2,7 @@ import std::set::set { HashSet };
 import std::sync::parallel { parallel };
 import data::codec::codec { Token, pushIntDigits, isRegionParamName, regionParamBase };
 import data::meta::meta { FnKind, LocalKind };
-import data::defs::defs { DefKind, defBaseDef, defCoroDoneVariantName, defIsCoroState, defIsCoroType, defTableHasCoroTypes };
+import data::defs::defs { DefKind, defBaseDef, defCoroDoneVariantName, defIsCoroSpec, defIsCoroState, defIsCoroType, defTableHasCoroTypes };
 import data::prof::prof { profIsEnabled, profWorkerStart, profJoinedStart, profEnd };
 import mir::full::full { FullBlock, FullFunction, FullProgram, programHasSendPack, programHasDuplicateFullLocal };
 import mir::full::records { keyOrder };
@@ -121,6 +121,10 @@ fn checkMovesStripe(
     return false;
 };
 
+fn isCoroSpecBaseName(mp: &MoveProgram, name: &String) -> Bool ~ {
+    base = baseNameOf(name);
+    return defIsCoroSpec(&mp.defs, HashMap::lookup(&mp.typeDefIds, &base, 0 - 1));
+};
 fn checkGhostDeclRuntimeLinear(
     mp: &MoveProgram,
     linearTypes: &HashSet<String>,
@@ -130,7 +134,7 @@ fn checkGhostDeclRuntimeLinear(
     out = [];
     for key in &mp.sortedTypeOrder {
         base = baseNameOf(key);
-        if (isGhostNamedBase(mp, &base) || HashSet::contains(&mp.ghostStructs, key)) && !base.endsWith("$Spec") {
+        if (isGhostNamedBase(mp, &base) || HashSet::contains(&mp.ghostStructs, key)) && !isCoroSpecBaseName(mp, &base) {
             dIdx = mp.table.decls.lookupIndex(key);
             if dIdx >= 0 {
                 d = mp.table.decls.valueRefAt(dIdx);
@@ -528,27 +532,6 @@ fn checkSpawnsInFn(mp: &MoveProgram, f: &FullFunction, afterMono: Bool, sendOnly
     };
     return SpawnChecks { errors: errs, sendPack: sendPack };
 };
-fn coroBaseEndsWith<'a>(name: &String, suffix: Str<'a>) -> Bool ~ {
-    bs = &name.bytes;
-    n = size(bs);
-    cut = n;
-    i = 0;
-    while i < n [{ affirm i >= 0; affirm i <= n; affirm cut >= 0; affirm cut <= n; }] shrinks n - i {
-        if get(bs, i) = toByte(60) { cut = i; i = n; } else { i = i + 1; };
-    };
-    return name.sub(0, cut).endsWith(suffix);
-};
-fn programHasCoroTypes(program: &FullProgram) -> Bool ~ {
-    if defTableHasCoroTypes(&program.defs) { return true; };
-    // Spec types carry no coroutine DefTable attr; a program can reference one without its future.
-    for ti in 0..size(&program.types) {
-        if coroBaseEndsWith(&(*(&get(program.types, ti))).name, "$Spec") { return true; };
-    };
-    for gi in 0..size(&program.generics) {
-        if coroBaseEndsWith(&(*(&get(program.generics, gi))).name, "$Spec") { return true; };
-    };
-    return false;
-};
 fn coroTypeHasValueCycle(mp: &MoveProgram, ty: &List<Token>, color: &mut HashMap<String, Int>) -> Bool ~ {
     if size(ty) = 0 { return false; };
     tag = &(*(&get(*ty, 0))).text;
@@ -791,7 +774,7 @@ fn checkCoroStateSafetyWith(program: &FullProgram, mp: &MoveProgram, allowPoly: 
                         };
                     };
                 };
-            } else if coroBaseEndsWith(tname, "$Spec") {
+            } else if defIsCoroSpec(&program.defs, tid) || isCoroSpecBaseName(mp, tname) {
                 dIdx = mp.table.decls.lookupIndex(tname);
                 if dIdx >= 0 {
                     d = mp.table.decls.valueRefAt(dIdx);
@@ -996,16 +979,18 @@ fn genericGhostHasPolyField(tokens: &List<Token>, gCount: Int) -> Bool ~ {
 fn scanPolyGhostRecheck(program: &FullProgram) -> PolyGhostRecheck ~ {
     if size(&program.generics) = 0 { return emptyPolyGhostRecheck(); };
     let ghostStructDefs: HashSet<String> = HashSet::new();
+    let coroSpecNames: HashSet<String> = HashSet::new();
     for di in 0..size(&program.defs) {
         d = &get(program.defs, di);
-        if (*d).isGhost && ((*d).kind = DefKind::Struct || (*d).kind = DefKind::Enum) && !(*d).canonicalName.endsWith("$Spec") {
-            ghostStructDefs.insert(clone((*d).canonicalName));
+        if (*d).isGhost && ((*d).kind = DefKind::Struct || (*d).kind = DefKind::Enum) {
+            if defIsCoroSpec(&program.defs, di) { coroSpecNames.insertBorrowed(&(*d).canonicalName); }
+            else { ghostStructDefs.insertBorrowed(&(*d).canonicalName); };
         };
     };
     for gti in 0..size(&program.ghostTypes) {
         gt = &get(program.ghostTypes, gti);
-        if !(*gt).name.endsWith("$Spec") {
-            ghostStructDefs.insert(clone((*gt).name));
+        if !defIsCoroSpec(&program.defs, (*gt).defId) && !coroSpecNames.contains(&(*gt).name) {
+            ghostStructDefs.insertBorrowed(&(*gt).name);
         };
     };
     if ghostStructDefs.size() = 0 { return emptyPolyGhostRecheck(); };
@@ -1111,12 +1096,12 @@ fn coroTemplateMayHoldGeneric(program: &FullProgram, mp: &MoveProgram) -> Bool ~
     for gi in 0..size(&program.generics) {
         g = &get(program.generics, gi);
         gid = if (*g).defId >= 0 { (*g).defId } else { HashMap::lookup(&mp.typeDefIds, &(*g).name, 0 - 1) };
-        if coroBaseEndsWith(&(*g).name, "$Spec") || defIsCoroType(&program.defs, gid) { return true; };
+        if defIsCoroSpec(&program.defs, gid) || defIsCoroType(&program.defs, gid) { return true; };
     };
     for ti in 0..size(&program.types) {
         t = &get(program.types, ti);
         tid = if (*t).defId >= 0 { (*t).defId } else { HashMap::lookup(&mp.typeDefIds, &(*t).name, 0 - 1) };
-        if (coroBaseEndsWith(&(*t).name, "$Spec") || defIsCoroType(&program.defs, tid)) && coroTypeHasParamOrProj(&(*t).tokens) { return true; };
+        if (defIsCoroSpec(&program.defs, tid) || defIsCoroType(&program.defs, tid)) && coroTypeHasParamOrProj(&(*t).tokens) { return true; };
     };
     return false;
 };
@@ -1124,7 +1109,7 @@ fn checkSpawns(program: FullProgram) -> MoveCheckResult ~ {
     if programHasDuplicateFullLocal(&program) {
         return MoveCheckResult { ok: false, program: program, error: String::fromStr("duplicate local id") };
     };
-    hasCoro = programHasCoroTypes(&program);
+    hasCoro = defTableHasCoroTypes(&program.defs);
     hasSpawn = programHasSpawnOrPack(&program);
     hasEntryThread = entryMayHoldThreadHandle(&program);
     polyScan = scanPolyGhostRecheck(&program);
