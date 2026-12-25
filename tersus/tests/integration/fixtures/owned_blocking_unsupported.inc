@@ -1,4 +1,4 @@
-import std::async::pool { OwnedBlockingWork, spawnBlockingOwned };
+import std::async::blocking { OwnedBlockingWork, spawnBlockingOwned };
 import std::pool { SpawnPerTaskPool };
 
 struct Work { };
