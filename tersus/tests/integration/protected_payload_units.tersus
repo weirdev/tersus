@@ -1,0 +1,102 @@
+import std::set::set { HashSet };
+import std::sys::exit { rtEntryFinish };
+import data::codec::codec { Type };
+import data::defs::defs { DefEntry, DefKind, emptyDefEntry };
+import data::intrinsics::intrinsics { MirIntrinsic };
+import data::meta::meta { MirAttr, LocalKind };
+import data::reader::reader { tokenizeMir };
+import mir::full::full { FullProgram, FullRecord };
+import mir::full::read { noFull };
+import mir::reachability::prune { liveRoots, pruneProgramWithRoots };
+import mir::reader::reader { Constant, LocalDecl, Operand, noFunction, noProgram };
+import mir::verify::intrinsics { listOpWhy };
+import mir::verify::verify { FunctionIndex, indexLocals };
+
+fn record<'a, 'b>(name: Str<'a>, row: Str<'b>, id: Int) -> FullRecord ~ {
+    text = row.toString();
+    decoded = tokenizeMir(&text);
+    tokens = if decoded.out is Option::Some { (decoded.out as Option::Some).value } else { [] };
+    return FullRecord { name: name.toString(), defId: id, tokens: tokens };
+};
+
+fn stateFixture(withEdge: Bool, generic: Bool) -> FullProgram ~ {
+    p = noFull();
+    attrs = if withEdge { [MirAttr { name: String::fromStr("$localInvariant"), hasArg: true, arg: String::fromStr("HiddenState"), isStr: true }] } else { [] };
+    p.defs = [DefEntry { id: 0, kind: DefKind::Struct, canonicalName: String::fromStr("Handle"), attrs: attrs, ..emptyDefEntry() }];
+    p.types = [
+        record("Handle", "struct \"Handle\" 1 \"word\" int", 0),
+        record("Payload", "struct \"Payload\" 1 \"value\" int", -1),
+        record("ColdPayload", "struct \"ColdPayload\" 1 \"value\" int", -1)
+    ];
+    if generic {
+        p.generics = [
+            record("Cold", "generic \"Cold\" 1 \"T\" type 1 \"field\" named \"ColdPayload\" 0", -1),
+            record("HiddenState", "generic \"HiddenState\" 1 \"T\" type 1 \"field\" named \"Slot\" 1 type param \"T\" type", -1),
+            record("Slot", "genericenum \"Slot\" 1 \"T\" type 1 \"Slot::Value\" 1 \"field\" named \"Payload\" 0", -1)
+        ];
+    } else {
+        p.types.push(record("HiddenState", "struct \"HiddenState\" 1 \"field\" named \"Payload\" 0", -1));
+    };
+    return p;
+};
+
+fn containsRecord<'a>(rec: &List<FullRecord>, name: Str<'a>) -> Bool ~ {
+    for item in rec { if item.name.eqStr(name) { return true; }; };
+    return false;
+};
+
+fn testHandleOnlyPruning(generic: Bool) -> Bool ~ {
+    let noFunctions: HashSet<String> = HashSet::new();
+    let roots: HashSet<String> = HashSet::new();
+    roots.insert(String::fromStr("Handle"));
+    kept = pruneProgramWithRoots(stateFixture(true, generic), &noFunctions, &roots, false);
+    control = pruneProgramWithRoots(stateFixture(false, generic), &noFunctions, &roots, false);
+    if generic {
+        runtimeInput = stateFixture(true, true);
+        runtimeInput.entry.locals = [record("1", "local 1 user none named \"Handle\" 0", -1)];
+        runtime = liveRoots(&runtimeInput);
+        if !runtime.types.contains(String::fromStr("Handle")) || runtime.types.contains(String::fromStr("Payload")) { return false; };
+    };
+    return containsRecord(&kept.types, "Handle") && containsRecord(&kept.types, "Payload")
+        && !containsRecord(&kept.types, "ColdPayload") && !containsRecord(&control.types, "Payload")
+        && (generic || (containsRecord(&kept.types, "HiddenState") && !containsRecord(&control.types, "HiddenState")));
+};
+
+fn slotType(payload: Type) -> Type ~ {
+    return Type::TTuple { elems: [Type::TInt, Type::TAddr { inner: Box::new(payload) }] };
+};
+
+// Exercise the verifier as a predicate; the fixture has no blocks and does not run a task.
+fn testTaskContract() -> Bool ~ {
+    name = String::fromStr("taskSignature");
+    callee = noFunction();
+    callee.name = clone(name);
+    callee.params = [1];
+    callee.hasReturn = true;
+    callee.returns = Type::TBool;
+    callee.locals = [LocalDecl { id: 1, kind: LocalKind::User, named: false, name: String::new(), ty: Type::TInt }];
+    p = noProgram();
+    calleeLocals = indexLocals(&callee);
+    p.functions = [callee];
+    let byName: HashMap<String, Int> = HashMap::new();
+    byName.insert(clone(name), 0);
+    funcs = FunctionIndex { names: [clone(name)], byName: byName, ctorToDecl: HashMap::new(), locals: [calleeLocals], entry: indexLocals(&p.entry), hasLocalOpen: false, defByName: HashMap::new() };
+    good = [Operand::Const { value: Constant::CFn { defId: -1, name: clone(name) } }, Operand::Const { value: Constant::CInt { n: 7 } }];
+    wrongArg = [Operand::Const { value: Constant::CFn { defId: -1, name: name } }, Operand::Const { value: Constant::CBool { b: true } }];
+    shape = slotType(Type::TBool);
+    ok = listOpWhy(&p, &funcs, &p.entry, &funcs.entry, &shape, MirIntrinsic::SpawnTask, &good, false);
+    env = listOpWhy(&p, &funcs, &p.entry, &funcs.entry, &shape, MirIntrinsic::SpawnTask, &wrongArg, false);
+    result = listOpWhy(&p, &funcs, &p.entry, &funcs.entry, slotType(Type::TInt), MirIntrinsic::SpawnTask, &good, false);
+    return size(&ok) = 0 && env = [String::fromStr("spawnTask callee environment does not match the lowered operand")]
+        && result = [String::fromStr("spawnTask destination must be (Int, Addr<callee result>)")];
+};
+
+fn testAll() -> Int ~ {
+    if !testHandleOnlyPruning(false) { d = "concrete handle-only pruning failed\n".print(); return 1; };
+    if !testHandleOnlyPruning(true) { d = "generic handle-only pruning failed\n".print(); return 2; };
+    if !testTaskContract() { d = "task signature verifier contract failed\n".print(); return 3; };
+    d = "PROTECTED_PAYLOAD_UNITS_OK\n".print();
+    return 0;
+};
+
+rtEntryFinish(testAll());

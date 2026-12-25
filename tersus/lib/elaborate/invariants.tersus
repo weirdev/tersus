@@ -696,20 +696,19 @@ fn invStructDef(name: String, tparams: &List<String>, fields: List<Int>, inv: Li
     return invStmt(AstStatement::StructDef { n: n, ps: ps, fs: fs, vs: vs }, b);
 };
 @noinline
-fn invWithAttr<'a>(attr: Str<'a>, arg: AstAttrArg, s: Int, b: &mut InvBuilder) -> Int writes(b) ~ {
+fn invAttr<'a>(attr: Str<'a>, arg: AstAttrArg, b: &mut InvBuilder) -> Int writes(b) ~ {
     an = invNameS(attr, b);
-    a = invPut(AstNode::Attr { value: AstAttr { n: an, arg: arg } }, b);
-    attrs = invListOf(7, [a], b);
+    return invPut(AstNode::Attr { value: AstAttr { n: an, arg: arg } }, b);
+};
+@noinline
+fn invAttachAttrs(s: Int, args: List<Int>, b: &mut InvBuilder) -> Int writes(b) ~ {
+    attrs = invListOf(7, args, b);
     return invStmt(AstStatement::AttrDef { attrs: attrs, s: s }, b);
 };
 @noinline
-fn invWithTwoAttrs<'a, 'b>(attr1: Str<'a>, attr2: Str<'b>, s: Int, b: &mut InvBuilder) -> Int writes(b) ~ {
-    an1 = invNameS(attr1, b);
-    a1 = invPut(AstNode::Attr { value: AstAttr { n: an1, arg: AstAttrArg::NoArg } }, b);
-    an2 = invNameS(attr2, b);
-    a2 = invPut(AstNode::Attr { value: AstAttr { n: an2, arg: AstAttrArg::NoArg } }, b);
-    attrs = invListOf(7, [a1, a2], b);
-    return invStmt(AstStatement::AttrDef { attrs: attrs, s: s }, b);
+fn invWithAttr<'a>(attr: Str<'a>, arg: AstAttrArg, s: Int, b: &mut InvBuilder) -> Int writes(b) ~ {
+    a = invAttr(attr, arg, b);
+    return invAttachAttrs(s, [a], b);
 };
 @noinline
 fn invGenAttr<'a>(role: Str<'a>, s: Int, b: &mut InvBuilder) -> Int writes(b) ~ {
@@ -842,10 +841,46 @@ fn invCommonDecls(d: &InvDecl, out: &mut List<Int>, b: &mut InvBuilder) -> Int w
     return 0;
 };
 
+struct InvNewParts { pub params: List<String>, pub tys: List<Type>, pub ins: List<Int>, pub outs: List<Int>, pub body: List<Int> };
+
+@noinline
+fn invNewParts(d: &InvDecl, b: &mut InvBuilder) -> InvNewParts writes(b) ~ {
+    params = [clone(d.state)];
+    tys = [Type::TInt];
+    for cn in &d.ctxNames { params.push(clone(cn)); };
+    for ct in &d.ctxTypes { tys.push(clone(ct)); };
+    ins = [];
+    body = [];
+    if size(&d.ghostNames) > 0 {
+        params.push(String::fromStr("initSt"));
+        tys.push(invStateType(d));
+        ins.push(invAffirmRel(AstRel::Eq, invPFieldS(invAterms("initSt", b), d.state.asStr(), b), invAterm(clone(d.state), b), b));
+        di = invCtxIdentities(d, 0 - 1, "initSt", "", &mut ins, b);
+    } else {
+        di = invInvClauses(d, 0 - 1, false, &mut ins, b);
+        body.push(invAssignS("initSt", invStateCtor(d, invVar(clone(d.state), b), false, b), b));
+    };
+    outs = [];
+    do0 = invCtxIdentities(d, 0 - 1, "", "", &mut outs, b);
+    body.push(invDeposit("d0", invVars("initSt", b), b));
+    return InvNewParts { params: params, tys: tys, ins: ins, outs: outs, body: body };
+};
+
 @noinline
 fn invLocalPeekCall(minState: Int, b: &mut InvBuilder) -> Int writes(b) ~ {
     s = invVars("self", b);
     return invEMethod(s, String::fromStr("$localPeek"), [invVars("cur", b), minState], b);
+};
+@noinline
+fn invLocalReadState(d: &InvDecl, b: &mut InvBuilder) -> (List<Int>, List<Int>) writes(b) ~ {
+    outs = [invAffirmRel(AstRel::Eq, invPRetField(1, clone(d.state), b), invPRetIndex(0, b), b)];
+    di = invCtxIdentities(d, 1, "", "self", &mut outs, b);
+    body = [
+        invAssignS("cur", invCallS("intrinsic::rawLoadInt", [invRawStateWord(b)], b), b),
+        invAssignS("st", invLocalPeekCall(invVars("cur", b), b), b),
+        invRet(invETuple([invVars("cur", b), invVars("st", b)], b), b)
+    ];
+    return (outs, body);
 };
 @noinline
 fn invLocalDecls(d: &InvDecl, out: &mut List<Int>, b: &mut InvBuilder) -> Int writes(out, b) ~ {
@@ -867,7 +902,8 @@ fn invLocalDecls(d: &InvDecl, out: &mut List<Int>, b: &mut InvBuilder) -> Int wr
     invFields = [invFieldNode(String::fromStr("stateWord"), Type::TInt, false, b)];
     if mono { invFields.push(invFieldNode(String::fromStr("obsId"), invPlainType(clone(obsIdName)), false, b)); };
     for f in invCtxFields(d, b) { invFields.push(f); };
-    out.push(invWithAttr("$localInvariant", AstAttrArg::NoArg, invStructDef(clone(d.name), &d.tparams, invFields, [], b), b));
+    stateName = invName(invStateName(d), b);
+    out.push(invWithAttr("$localInvariant", AstAttrArg::StrArg { v: stateName }, invStructDef(clone(d.name), &d.tparams, invFields, [], b), b));
 
     selfRef = invRefType(invSelfType(d));
     items = [];
@@ -882,24 +918,7 @@ fn invLocalDecls(d: &InvDecl, out: &mut List<Int>, b: &mut InvBuilder) -> Int wr
     ];
     items.push(invGenAttr("peek", invFnDef(invMethodName(d, "$localPeek"), invStrs(["self", "cur", "minState"]), [clone(selfRef), Type::TInt, Type::TInt], invStateType(d), &d.tparams, [], peekOuts, peekBody, b), b));
     items.push(invNameStmt(2, invMethodName(d, "$localPeek"), b));
-    newParams = [clone(d.state)];
-    newTys = [Type::TInt];
-    for cn in &d.ctxNames { newParams.push(clone(cn)); };
-    for ct in &d.ctxTypes { newTys.push(clone(ct)); };
-    newIns = [];
-    newBody = [];
-    if ghostCount > 0 {
-        newParams.push(String::fromStr("initSt"));
-        newTys.push(invStateType(d));
-        newIns.push(invAffirmRel(AstRel::Eq, invPFieldS(invAterms("initSt", b), d.state.asStr(), b), invAterm(clone(d.state), b), b));
-        dni = invCtxIdentities(d, 0 - 1, "initSt", "", &mut newIns, b);
-    } else {
-        dni0 = invInvClauses(d, 0 - 1, false, &mut newIns, b);
-        newBody.push(invAssignS("initSt", invStateCtor(d, invVar(clone(d.state), b), false, b), b));
-    };
-    newOuts = [];
-    dno = invCtxIdentities(d, 0 - 1, "", "", &mut newOuts, b);
-    newBody.push(invDeposit("d0", invVars("initSt", b), b));
+    InvNewParts { params: newParams, tys: newTys, ins: newIns, outs: newOuts, body: newBody } = invNewParts(d, b);
     if mono {
         newBody.push(invAssignS("obsIdVal", invECtor(clone(obsIdName), &noParams, [String::fromStr("id")], [invEInt(0, b)], b), b));
         newBody.push(invRet(invSelfCtor(d, invStrs(["stateWord", "obsId"]), [invVar(clone(d.state), b), invVars("obsIdVal", b)], false, b), b));
@@ -916,13 +935,7 @@ fn invLocalDecls(d: &InvDecl, out: &mut List<Int>, b: &mut InvBuilder) -> Int wr
         invRet(invVars("cur", b), b)
     ];
     items.push(invGenAttr("load", invFnDef(invMethodName(d, "load"), invStrs(["self"]), [clone(selfRef)], Type::TInt, &d.tparams, [], loadOuts, loadBody, b), b));
-    openOuts = [invAffirmRel(AstRel::Eq, invPRetField(1, clone(d.state), b), invPRetIndex(0, b), b)];
-    doo = invCtxIdentities(d, 1, "", "self", &mut openOuts, b);
-    openBody = [
-        invAssignS("cur", invCallS("intrinsic::rawLoadInt", [invRawStateWord(b)], b), b),
-        invAssignS("st", invLocalPeekCall(invVars("cur", b), b), b),
-        invRet(invETuple([invVars("cur", b), invVars("st", b)], b), b)
-    ];
+    (openOuts, openBody) = invLocalReadState(d, b);
     items.push(invGenAttr("open", invFnDef(invMethodName(d, "$localOpen"), invStrs(["self"]), [clone(selfRef)], Type::TTuple { elems: [Type::TInt, invStateType(d)] }, &d.tparams, [], openOuts, openBody, b), b));
     closeIns = [];
     if d.hasStep { dcs = invStepClauses(d, invAterms("expectedCur", b), invAterms("nextState", b), &mut closeIns, b); };
@@ -973,13 +986,7 @@ fn invLocalDecls(d: &InvDecl, out: &mut List<Int>, b: &mut InvBuilder) -> Int wr
         items.push(invGenAttr("loadAfter", invFnDef(invMethodName(d, "loadAfter"), invStrs(["self", "obs"]), [clone(selfRef), invRefType(invPlainType(clone(obsName)))], Type::TInt, &d.tparams, laIns, laOuts, laBody, b), b));
     };
     if ghostCount > 0 {
-        iiOuts = [invAffirmRel(AstRel::Eq, invPRetField(1, clone(d.state), b), invPRetIndex(0, b), b)];
-        dii = invCtxIdentities(d, 1, "", "self", &mut iiOuts, b);
-        iiBody = [
-            invAssignS("cur", invCallS("intrinsic::rawLoadInt", [invRawStateWord(b)], b), b),
-            invAssignS("st", invLocalPeekCall(invVars("cur", b), b), b),
-            invRet(invETuple([invVars("cur", b), invVars("st", b)], b), b)
-        ];
+        (iiOuts, iiBody) = invLocalReadState(d, b);
         items.push(invGenAttr("intoInner", invFnDef(invMethodName(d, "intoInner"), invStrs(["self"]), [invSelfType(d)], Type::TTuple { elems: [Type::TInt, invStateType(d)] }, &d.tparams, [], iiOuts, iiBody, b), b));
     };
     out.push(invImplDef("", clone(d.name), invSelfType(d), items, b));
@@ -1062,8 +1069,11 @@ fn invAtomicDecls(d: &InvDecl, out: &mut List<Int>, b: &mut InvBuilder) -> Int w
         dropBody.push(invRet(invCallS("Addr::free", [invSelfField(String::fromStr("wordAddr"), b), freed], b), b));
     };
     for f in invCtxFields(d, b) { invFields.push(f); };
-    invStruct = invWithTwoAttrs("$atomicInvariant", "sharedMutable", invStructDef(clone(d.name), &d.tparams, invFields, invInv, b), b);
-    out.push(invStruct);
+    invStruct = invStructDef(clone(d.name), &d.tparams, invFields, invInv, b);
+    stateName = invName(invStateName(d), b);
+    stateAttr = invAttr("$atomicInvariant", AstAttrArg::StrArg { v: stateName }, b);
+    shareAttr = invAttr("sharedMutable", AstAttrArg::NoArg, b);
+    out.push(invAttachAttrs(invStruct, [stateAttr, shareAttr], b));
     dropFn = invAtomicGenAttr("atomicDrop", invFnDef(catSStr(catStrS("<", clone(d.name)), " as Drop>::drop"), invStrs(["self"]), [invSelfType(d)], Type::TInt, &d.tparams, [], [], dropBody, b), b);
     out.push(invImplDef("Drop", clone(d.name), invSelfType(d), [dropFn], b));
     peekOuts = [
@@ -1077,24 +1087,7 @@ fn invAtomicDecls(d: &InvDecl, out: &mut List<Int>, b: &mut InvBuilder) -> Int w
 
     selfRef = invRefType(invSelfType(d));
     items = [];
-    newParams = [clone(d.state)];
-    newTys = [Type::TInt];
-    for cn in &d.ctxNames { newParams.push(clone(cn)); };
-    for ct in &d.ctxTypes { newTys.push(clone(ct)); };
-    newIns = [];
-    newBody = [];
-    if ghostCount > 0 {
-        newParams.push(String::fromStr("initSt"));
-        newTys.push(invStateType(d));
-        newIns.push(invAffirmRel(AstRel::Eq, invPFieldS(invAterms("initSt", b), d.state.asStr(), b), invAterm(clone(d.state), b), b));
-        dni = invCtxIdentities(d, 0 - 1, "initSt", "", &mut newIns, b);
-    } else {
-        dni0 = invInvClauses(d, 0 - 1, false, &mut newIns, b);
-        newBody.push(invAssignS("initSt", invStateCtor(d, invVar(clone(d.state), b), false, b), b));
-    };
-    newOuts = [];
-    dno = invCtxIdentities(d, 0 - 1, "", "", &mut newOuts, b);
-    newBody.push(invDeposit("d0", invVars("initSt", b), b));
+    InvNewParts { params: newParams, tys: newTys, ins: newIns, outs: newOuts, body: newBody } = invNewParts(d, b);
     dt = invDestructureTuple(&mut newBody, invStrs(["a", "b"]), invCallS("Addr::alloc", [invEInt(if shared { 2 } else { 1 }, b)], b), b);
     newBody.push(invAssignS("b", invCallS("Addr::write", [invVars("a", b), invEInt(0, b), invVar(clone(d.state), b), invVars("b", b)], b), b));
     if shared {

@@ -2,11 +2,12 @@ import std::core::types { Option };
 import data::codec::codec { catStrS, catSStr, Token, Type, catStrings, typeAt, typeNamedKey, primitiveFromWire, primitiveName, stripImplicitRegionArgsStringCow };
 import data::defs::defs { DefKind, LangItem, defAt, defCanonicalName, defBaseName, defFnIndexMap, defNameByLangItem };
 import data::meta::meta { hasMirAttr };
+import data::transfer::transfer { opaqueTransferAttr };
 import data::ast::ast { AstNode, AstOptTermination, AstTermination, AstProof, AstExpression, AstValue, AstValidation, AstRule, AstStatement };
 import data::reader::reader { nodeConsPair, nodeKind, nameValue };
 import mir::full::full { FullProgram, FullFunction, FullRecord, FullBlock, rowIndex };
 import mir::full::read { noFunction };
-import mir::full::tokens { appendTokens, argEnd, constantEnd, integerAt, interfaceEnd, intsEnd, intToken, isRefAt, isWrapperTypeTag, name, namedBoxAt, numberAt, operandEnd, namesEnd, refInnerAt, runtimeRefs, sizeEnd, sliceTokens, stepsEnd, textAt, textStrAt, typeEnd, wordIs, word, quotedAt };
+import mir::full::tokens { appendTokens, argEnd, constantEnd, genericParamsEnd, integerAt, interfaceEnd, intsEnd, intToken, isRefAt, isWrapperTypeTag, name, namedBoxAt, numberAt, operandEnd, namesEnd, refInnerAt, runtimeRefs, sizeEnd, sliceTokens, stepsEnd, textAt, textStrAt, typeEnd, wordIs, word, quotedAt };
 import mir::full::records { loopInvariant, loopTermination, nodeAt, statementAt, envStart, envEnd, envEntries, envTokens, replaceEnv, EnvEntry };
 import mir::full::environments { replaceEnvBase };
 import mir::instances::names { instanceNameAt };
@@ -157,10 +158,12 @@ fn emptyListMap() -> HashMap<String, List<String>> ~ { return HashMap::new(); };
 struct ReachIndex {
     pub fns: HashMap<String, Int>,
     pub types: HashMap<String, Int>,
+    pub genericDecls: HashMap<String, Int>,
     pub invariants: HashMap<String, Int>,
     pub ownership: HashMap<String, Int>,
     pub ownerByCtor: HashMap<String, String>,
     pub baseOfType: HashMap<String, String>,
+    pub invariantState: HashMap<String, String>,
     pub exactImpls: HashMap<String, List<String>>,
     pub baseImpls: HashMap<String, List<String>>,
     pub blanketChecks: HashMap<String, List<String>>,
@@ -238,9 +241,17 @@ fn buildReachIndex(p: &FullProgram) -> ReachIndex ~ {
     let bkTargets: List<Int> = [];
     let bkDefs: List<Int> = [];
     let blanketChecks: HashMap<String, List<String>> = emptyListMap();
+    invariantState = emptyTextMap();
     nDefs = size(&p.defs);
     for di in 0..nDefs {
         dd = &get(p.defs, di);
+        if (*dd).originDef < 0 && (*dd).kind = DefKind::Struct {
+            for a in &(*dd).attrs {
+                if a.hasArg && a.isStr && opaqueTransferAttr(&a.name) {
+                    invariantState.insert(clone((*dd).canonicalName), clone(a.arg));
+                };
+            };
+        };
         if (*dd).originDef < 0 && (*dd).kind = DefKind::TraitCheck && (*dd).traitDef >= 0 && (*dd).targetDef >= 0 && (*dd).targetDef < nDefs {
             tiD = &get(p.defs, (*dd).targetDef);
             if (*tiD).targetDef >= 0 && (*dd).canonicalName.contains(" for $blanket::") {
@@ -266,9 +277,14 @@ fn buildReachIndex(p: &FullProgram) -> ReachIndex ~ {
             };
         };
     };
+    genericDecls = emptyIndexMap();
+    for gi in 0..size(&p.generics) {
+        rec = &get(p.generics, gi);
+        genericDecls.insertIfAbsentBorrowed(&(*rec).name, gi);
+    };
     return ReachIndex {
-        fns: fns, types: types, invariants: invariants, ownership: ownership,
-        ownerByCtor: ownerByCtor, baseOfType: baseOfType, exactImpls: exactImpls, baseImpls: baseImpls,
+        fns: fns, types: types, genericDecls: genericDecls, invariants: invariants, ownership: ownership,
+        ownerByCtor: ownerByCtor, baseOfType: baseOfType, invariantState: invariantState, exactImpls: exactImpls, baseImpls: baseImpls,
         blanketChecks: blanketChecks,
         listRole: defNameByLangItem(&p.defs, LangItem::ListLiteral), boxRole: defNameByLangItem(&p.defs, LangItem::Box)
     };
@@ -824,12 +840,17 @@ fn storageImagesWith(idx: &ReachIndex, ts: &List<Token>, pos: Int) -> List<Strin
     };
     return out;
 };
-// The positions of the field types of a struct or enum record
+// The positions of the field types of a concrete or generic declaration.
 fn fieldTypeStarts(ts: &List<Token>) -> List<Int> ~ {
+    countAt = 2;
+    if wordIs(ts, 0, "generic") || wordIs(ts, 0, "genericenum") {
+        countAt = genericParamsEnd(ts, 2);
+        if countAt < 0 { return []; };
+    };
     out = [];
-    if wordIs(ts, 0, "struct") { n = numberAt(ts, 2); at = 3; if n > 0 { for i in 0..n { out.push(at + 1); at = typeEnd(ts, at + 1); if at < 0 { return out; }; }; }; return out; };
-    if wordIs(ts, 0, "enum") {
-        n = numberAt(ts, 2); at = 3;
+    if wordIs(ts, 0, "struct") || wordIs(ts, 0, "generic") { n = numberAt(ts, countAt); at = countAt + 1; if n > 0 { for i in 0..n { out.push(at + 1); at = typeEnd(ts, at + 1); if at < 0 { return out; }; }; }; return out; };
+    if wordIs(ts, 0, "enum") || wordIs(ts, 0, "genericenum") {
+        n = numberAt(ts, countAt); at = countAt + 1;
         if n > 0 {
             for i in 0..n { k = numberAt(ts, at + 1); at = at + 2; if k > 0 { for j in 0..k { out.push(at + 1); at = typeEnd(ts, at + 1); if at < 0 { return out; }; }; }; };
         };
@@ -1051,10 +1072,33 @@ fn unseenFunctions(n: Int) -> List<Bool> ~ {
     if n > 0 { for i in 0..n { out.push(false); }; };
     return out;
 };
-fn liveRootsWithExtra(p: &FullProgram, idx: &ReachIndex, extraFnRoots: &HashSet<String>, extraTypeRoots: &HashSet<String>, includeExports: Bool) -> LiveRoots ~ {
+fn enqueueInvariantProofTypes(p: &FullProgram, idx: &ReachIndex, state: &String, seen: &mut HashSet<String>, q: WorkQueue) -> WorkQueue writes(seen) ~ {
+    if !seen.insertBorrowed(state) { return q; };
+    pending = [clone(*state)];
+    at = 0;
+    while at < size(&pending) [{ affirm at >= 0; }] ~ {
+        name = clone(get(&pending, at));
+        at = at + 1;
+        if q.seen.insertBorrowed(&name) { q.items.push(clone(name)); };
+        ci = idx.types.lookup(&name, -1);
+        if ci >= 0 && ci < size(&p.types) {
+            deps = declarationTypes(&get(p.types, ci));
+            for dep in &deps { if seen.insertBorrowed(dep) { pending.push(clone(dep)); }; };
+        };
+        gi = idx.genericDecls.lookup(&name, -1);
+        if gi >= 0 && gi < size(&p.generics) {
+            deps = declarationTypes(&get(p.generics, gi));
+            for dep in &deps { if seen.insertBorrowed(dep) { pending.push(clone(dep)); }; };
+        };
+    };
+    return q;
+};
+
+fn liveRootsWithExtra(p: &FullProgram, idx: &ReachIndex, extraFnRoots: &HashSet<String>, extraTypeRoots: &HashSet<String>, includeExports: Bool, includeGenericProofFields: Bool) -> LiveRoots ~ {
     nFns = size(&p.functions);
     nInvs = size(&p.invariants);
     nTypes = size(&p.types);
+    let seenProof: HashSet<String> = HashSet::new();
     entryFns = functionRefsWith(p, idx, &p.entry);
     for i in 0..nFns {
         fun = &get(p.functions, i);
@@ -1095,6 +1139,17 @@ fn liveRootsWithExtra(p: &FullProgram, idx: &ReachIndex, extraFnRoots: &HashSet<
         };
         while ti < size(&tyQ.items) [{ affirm ti >= 0; affirm nInvs = size(p.invariants); affirm nTypes = size(p.types); }] ~ {
             n = clone(get(&tyQ.items, ti)); ti = ti + 1;
+            if idx.invariantState.size() > 0 {
+                // Keep the proof-state declaration even when only the handle survives linking.
+                base = idx.baseOfType.lookupRefOr(&n, &n);
+                si = idx.invariantState.lookupIndex(base);
+                if si >= 0 {
+                    state = idx.invariantState.valueRefAt(si);
+                    if includeGenericProofFields && idx.genericDecls.size() > 0 {
+                        tyQ = enqueueInvariantProofTypes(p, idx, state, &mut seenProof, tyQ);
+                    } else if tyQ.seen.insertBorrowed(state) { tyQ.items.push(clone(*state)); };
+                };
+            };
             iRefs = implRefsWith(idx, &n);
             fcRefs = factRefsWith(p, idx, &n);
             iIdx = addKeptIndices([], &iRefs, idx);
@@ -1123,7 +1178,7 @@ fn liveRootsWithExtra(p: &FullProgram, idx: &ReachIndex, extraFnRoots: &HashSet<
 fn liveRootsWith(p: &FullProgram, idx: &ReachIndex) -> LiveRoots ~ {
     let emptyFns: HashSet<String> = HashSet::new();
     let emptyTys: HashSet<String> = HashSet::new();
-    return liveRootsWithExtra(p, idx, &emptyFns, &emptyTys, true);
+    return liveRootsWithExtra(p, idx, &emptyFns, &emptyTys, true, false);
 };
 fn liveRoots(p: &FullProgram) -> LiveRoots ~ {
     idx = buildReachIndex(p);
@@ -1131,7 +1186,7 @@ fn liveRoots(p: &FullProgram) -> LiveRoots ~ {
 };
 fn pruneProgramWithRoots(p: FullProgram, extraFnRoots: &HashSet<String>, extraTypeRoots: &HashSet<String>, includeExports: Bool) -> FullProgram ~ {
     idx = buildReachIndex(&p);
-    live = liveRootsWithExtra(&p, &idx, extraFnRoots, extraTypeRoots, includeExports); fns = live.functions; types = live.types;
+    live = liveRootsWithExtra(&p, &idx, extraFnRoots, extraTypeRoots, includeExports, true); fns = live.functions; types = live.types;
     functions = keptFunctions(&p.functions, &idx.fns, &fns); decls = []; invariants = [];
     for r in &p.types { if HashSet::contains(&types, &r.name) { decls.push(clone(r)); }; };
     let baseTypes: HashSet<String> = HashSet::new();
