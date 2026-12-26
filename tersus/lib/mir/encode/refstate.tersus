@@ -8,7 +8,7 @@ import data::intrinsics::intrinsics { AstPrim };
 import data::meta::meta { FnKind, mirModelAttr };
 import data::validator::validator { ValidatorBuiltin, ValueRef };
 
-import mir::analysis::fninfo { FnInfo, fnTableIndex };
+import mir::analysis::fninfo { FnInfo, SplitEnv, fnTableContains, fnTableIndex, isFnConstTokens };
 import mir::analysis::rows {
     RefStepVal,
     operandLocalAt,
@@ -57,6 +57,7 @@ import mir::encode::analysis {
 import mir::encode::checks { localTypeOf };
 import mir::encode::composites { bindEnvEntry, maybeAssumeMakeDataVariant };
 import mir::encode::contracts { RuleState, appendSteps, contractClauses, contractSteps };
+import mir::encode::models { effectiveModelTag };
 import mir::encode::proofs { refOperandTokens };
 import mir::encode::references { observedIgnoringExtractedMutLeaf };
 import mir::encode::sequence { getSteps, setSteps };
@@ -83,7 +84,7 @@ import mir::encode::wire {
     splitTermView,
     termRef
 };
-import mir::full::records { splitNodeRef };
+import mir::full::records { EnvEntry, splitNodeRef };
 import mir::full::tokens {
     argEnd,
     integerAt,
@@ -1017,8 +1018,65 @@ fn structNameHasInvariant(penv: &ProgramEnv, nameStr: &String) -> Bool ~ {
     i2 = penv.invariants.lookupIndex(&bname);
     return i2 >= 0 && size(penv.invariants.valueRefAt(i2)) > 0;
 };
+// Resolves an atom call head in the split environment its clause is encoded under (the owner's invariant
+// env, or the callee's own env for a contract), then the instance table, as `proofOperand` does. A head
+// bound to a non-function value or bound nowhere establishes no callee.
+fn resolveAtomFn(penv: &ProgramEnv, env: &SplitEnv, name: &String) -> Option<String> ~ {
+    lu = splitEnvLookup(&penv.sharedData, env, name);
+    if lu.found {
+        if !isFnConstTokens(&lu.value) { return Option::None; };
+        return Option::Some { value: textAt(&lu.value, 2) };
+    };
+    ti = penv.instanceTargets.lookupIndex(name);
+    if ti < 0 {
+        if fnTableContains(&penv.functions, name) { return Option::Some { value: clone(name) }; };
+        return Option::None;
+    };
+    target = clone(*penv.instanceTargets.valueRefAt(ti));
+    ilu = splitEnvLookup(&penv.sharedData, env, &target);
+    if ilu.found && isFnConstTokens(&ilu.value) { return Option::Some { value: textAt(&ilu.value, 2) }; };
+    return Option::Some { value: target };
+};
+// `proofOperand` encodes a `size`/`get` head bound nowhere as the builtin sequence operation.
+fn atomIsUnboundBuiltin(penv: &ProgramEnv, env: &SplitEnv, name: &String, builtinName: Str<'static>) -> Bool ~ {
+    if !name.eqStr(builtinName) { return false; };
+    if splitEnvLookup(&penv.sharedData, env, name).found { return false; };
+    return !penv.instanceTargets.contains(name) && !fnTableContains(&penv.functions, name);
+};
+fn atomIsSize(penv: &ProgramEnv, env: &SplitEnv, name: &String, callee: &Option<String>) -> Bool ~ {
+    if callee is Option::Some { return fnModelTag(penv, &(callee as Option::Some).value).eqStr("seqLen"); };
+    return atomIsUnboundBuiltin(penv, env, name, "size");
+};
+fn fnModelTag(penv: &ProgramEnv, target: &String) -> String ~ {
+    fi = fnTableIndex(&penv.functions, target);
+    if fi < 0 || fi >= size(&penv.functions.items) { return String::new(); };
+    return effectiveModelTag(&penv.storage, &penv.checkToImpl, &get(penv.functions.items, fi));
+};
+fn atomIsGet(penv: &ProgramEnv, env: &SplitEnv, name: &String) -> Bool ~ {
+    rt = resolveAtomFn(penv, env, name);
+    if rt is Option::None { return atomIsUnboundBuiltin(penv, env, name, "get"); };
+    tag = fnModelTag(penv, &(rt as Option::Some).value);
+    return tag.eqStr("seqGet") || tag.eqStr("seqGetRef");
+};
+// Field names shadow functions in an invariant clause, as the encoder's field projection env does; only
+// whether a name is bound to a function matters for callee resolution.
+fn invariantClauseEnv(penv: &ProgramEnv, inst: &String, base: &String) -> SplitEnv ~ {
+    let own: List<EnvEntry> = [];
+    di = penv.table.decls.lookupIndex(inst);
+    if di < 0 { di = penv.table.decls.lookupIndex(base); };
+    if di >= 0 {
+        decl = penv.table.decls.valueRefAt(di);
+        if (*decl).isStruct {
+            for f in &(*decl).structFields {
+                own.push(EnvEntry { name: clone(f.name), value: [word(String::fromStr("field"))] });
+            };
+        };
+    };
+    return invariantSplitEnv(penv, own);
+};
 fn getOnElemListAtomTy(
     penv: &ProgramEnv,
+    env: &SplitEnv,
     id: Int,
     elemBase: &String,
     elemField: &String,
@@ -1036,8 +1094,9 @@ fn getOnElemListAtomTy(
     if size(&args) != 2 { return Option::None; };
     isGet = false;
     h = splitTermView(&penv.baseArena, &emptyExtra, c.f);
-    if h is PackTerm::Atom && splitNameValue(&penv.baseArena, &emptyExtra, (h as PackTerm::Atom).n).eqStr("get") {
-        isGet = true;
+    if h is PackTerm::Atom {
+        hn = splitNameValue(&penv.baseArena, &emptyExtra, (h as PackTerm::Atom).n);
+        if atomIsGet(penv, env, &hn) { isGet = true; };
     };
     sb = proofBuiltin(&penv.baseArena, &emptyExtra, c.f);
     if sb.found && (sb.value is AstBuiltin::Primitive) && ((sb.value as AstBuiltin::Primitive).op is AstPrim::Get) {
@@ -1049,13 +1108,14 @@ fn getOnElemListAtomTy(
     t0Name = splitNameValue(&penv.baseArena, &emptyExtra, (t0 as PackTerm::Atom).n);
     li = elemListAtoms.lookupIndex(&t0Name);
     if li < 0 { return Option::None; };
-    if !fnElemFieldContractSafe(penv, get(&args, 1), elemBase, elemField, elemAtoms, directElemAtoms, elemListAtoms, seen, depth +| 1) {
+    if !fnElemFieldContractSafe(penv, env, get(&args, 1), elemBase, elemField, elemAtoms, directElemAtoms, elemListAtoms, seen, depth +| 1) {
         return Option::None;
     };
     return Option::Some { value: clone(*elemListAtoms.valueRefAt(li)) };
 };
 fn fnElemFieldContractSafe(
     penv: &ProgramEnv,
+    env: &SplitEnv,
     id: Int,
     elemBase: &String,
     elemField: &String,
@@ -1078,20 +1138,20 @@ fn fnElemFieldContractSafe(
         return !elemAtoms.contains(&an);
     };
     if p is PackTerm::TupleIndex {
-        return fnElemFieldContractSafe(penv, (p as PackTerm::TupleIndex).target, elemBase, elemField, elemAtoms, directElemAtoms, elemListAtoms, seen, depth + 1);
+        return fnElemFieldContractSafe(penv, env, (p as PackTerm::TupleIndex).target, elemBase, elemField, elemAtoms, directElemAtoms, elemListAtoms, seen, depth + 1);
     };
     if p is PackTerm::Implies {
         im = p as PackTerm::Implies;
-        return fnElemFieldContractSafe(penv, im.lhs, elemBase, elemField, elemAtoms, directElemAtoms, elemListAtoms, seen, depth + 1)
-            && fnElemFieldContractSafe(penv, im.rhs, elemBase, elemField, elemAtoms, directElemAtoms, elemListAtoms, seen, depth + 1);
+        return fnElemFieldContractSafe(penv, env, im.lhs, elemBase, elemField, elemAtoms, directElemAtoms, elemListAtoms, seen, depth + 1)
+            && fnElemFieldContractSafe(penv, env, im.rhs, elemBase, elemField, elemAtoms, directElemAtoms, elemListAtoms, seen, depth + 1);
     };
     if p is PackTerm::Quantifier {
         q = p as PackTerm::Quantifier;
         guards = splitTermItems(&penv.baseArena, &emptyExtra, q.gs);
         for g in &guards {
-            if !fnElemFieldContractSafe(penv, g, elemBase, elemField, elemAtoms, directElemAtoms, elemListAtoms, seen, depth + 1) { return false; };
+            if !fnElemFieldContractSafe(penv, env, g, elemBase, elemField, elemAtoms, directElemAtoms, elemListAtoms, seen, depth + 1) { return false; };
         };
-        return fnElemFieldContractSafe(penv, q.b, elemBase, elemField, elemAtoms, directElemAtoms, elemListAtoms, seen, depth + 1);
+        return fnElemFieldContractSafe(penv, env, q.b, elemBase, elemField, elemAtoms, directElemAtoms, elemListAtoms, seen, depth + 1);
     };
     if p is PackTerm::Call {
         call = p as PackTerm::Call;
@@ -1109,11 +1169,11 @@ fn fnElemFieldContractSafe(
                         di = directElemAtoms.lookupIndex(&a0Name);
                         if di >= 0 && projectedElemFieldSafe(penv, directElemAtoms.valueRefAt(di), &fld, elemBase) { return true; };
                     };
-                    gTy = getOnElemListAtomTy(penv, get(&args, 0), elemBase, elemField, elemAtoms, directElemAtoms, elemListAtoms, seen, depth);
+                    gTy = getOnElemListAtomTy(penv, env, get(&args, 0), elemBase, elemField, elemAtoms, directElemAtoms, elemListAtoms, seen, depth);
                     if gTy is Option::Some && projectedElemFieldSafe(penv, &(gTy as Option::Some).value, &fld, elemBase) { return true; };
                 };
                 for a in &args {
-                    if !fnElemFieldContractSafe(penv, a, elemBase, elemField, elemAtoms, directElemAtoms, elemListAtoms, seen, depth + 1) { return false; };
+                    if !fnElemFieldContractSafe(penv, env, a, elemBase, elemField, elemAtoms, directElemAtoms, elemListAtoms, seen, depth + 1) { return false; };
                 };
                 return true;
             };
@@ -1128,11 +1188,11 @@ fn fnElemFieldContractSafe(
                         di = directElemAtoms.lookupIndex(&a0Name);
                         if di >= 0 && projectedElemFieldSafe(penv, directElemAtoms.valueRefAt(di), &fld, elemBase) { return true; };
                     };
-                    gTy = getOnElemListAtomTy(penv, get(&args, 0), elemBase, elemField, elemAtoms, directElemAtoms, elemListAtoms, seen, depth);
+                    gTy = getOnElemListAtomTy(penv, env, get(&args, 0), elemBase, elemField, elemAtoms, directElemAtoms, elemListAtoms, seen, depth);
                     if gTy is Option::Some && projectedElemFieldSafe(penv, &(gTy as Option::Some).value, &fld, elemBase) { return true; };
                 };
                 for a in &args {
-                    if !fnElemFieldContractSafe(penv, a, elemBase, elemField, elemAtoms, directElemAtoms, elemListAtoms, seen, depth + 1) { return false; };
+                    if !fnElemFieldContractSafe(penv, env, a, elemBase, elemField, elemAtoms, directElemAtoms, elemListAtoms, seen, depth + 1) { return false; };
                 };
                 return true;
             };
@@ -1147,7 +1207,7 @@ fn fnElemFieldContractSafe(
                 };
             };
             for a in &args {
-                if !fnElemFieldContractSafe(penv, a, elemBase, elemField, elemAtoms, directElemAtoms, elemListAtoms, seen, depth + 1) { return false; };
+                if !fnElemFieldContractSafe(penv, env, a, elemBase, elemField, elemAtoms, directElemAtoms, elemListAtoms, seen, depth + 1) { return false; };
             };
             return true;
         };
@@ -1155,7 +1215,8 @@ fn fnElemFieldContractSafe(
         if !(head is PackTerm::Atom) { return false; };
         hname = splitNameValue(&penv.baseArena, &emptyExtra, (head as PackTerm::Atom).n);
         if elemAtoms.contains(&hname) { return false; };
-        if hname.eqStr("size") && size(&args) = 1 {
+        callee = resolveAtomFn(penv, env, &hname);
+        if size(&args) = 1 && atomIsSize(penv, env, &hname, &callee) {
             a0 = splitTermView(&penv.baseArena, &emptyExtra, get(&args, 0));
             if a0 is PackTerm::Atom {
                 an0 = splitNameValue(&penv.baseArena, &emptyExtra, (a0 as PackTerm::Atom).n);
@@ -1168,24 +1229,24 @@ fn fnElemFieldContractSafe(
             isDirElem = false;
             if av is PackTerm::Atom {
                 anv = splitNameValue(&penv.baseArena, &emptyExtra, (av as PackTerm::Atom).n);
-                isDirElem = elemAtoms.contains(&anv);
+                isDirElem = elemAtoms.contains(&anv) || elemListAtoms.contains(&anv);
             };
-            isGetElem = getOnElemListAtomTy(penv, a, elemBase, elemField, elemAtoms, directElemAtoms, elemListAtoms, seen, depth) is Option::Some;
+            isGetElem = getOnElemListAtomTy(penv, env, a, elemBase, elemField, elemAtoms, directElemAtoms, elemListAtoms, seen, depth) is Option::Some;
             if isDirElem || isGetElem {
                 anyElemArg = true;
             } else {
-                if !fnElemFieldContractSafe(penv, a, elemBase, elemField, elemAtoms, directElemAtoms, elemListAtoms, seen, depth + 1) { return false; };
+                if !fnElemFieldContractSafe(penv, env, a, elemBase, elemField, elemAtoms, directElemAtoms, elemListAtoms, seen, depth + 1) { return false; };
             };
         };
         if !anyElemArg { return true; };
-        tgtIdx = penv.instanceTargets.lookupIndex(&hname);
-        if tgtIdx >= 0 { return fnElemFieldIndependent(penv, penv.instanceTargets.valueRefAt(tgtIdx), elemBase, elemField, seen); };
-        return fnElemFieldIndependent(penv, &hname, elemBase, elemField, seen);
+        if callee is Option::None { return false; };
+        return fnElemFieldIndependent(penv, &(callee as Option::Some).value, elemBase, elemField, seen);
     };
     return false;
 };
 fn fnElemFieldContractNodeSafe(
     penv: &ProgramEnv,
+    env: &SplitEnv,
     nodeId: Int,
     elemBase: &String,
     elemField: &String,
@@ -1204,9 +1265,9 @@ fn fnElemFieldContractNodeSafe(
         if !((*vNode) is AstNode::Validation) { return false; };
         v = ((*vNode) as AstNode::Validation).value;
         if v is AstValidation::ProofAssert {
-            if !fnElemFieldContractSafe(penv, (v as AstValidation::ProofAssert).p, elemBase, elemField, elemAtoms, directElemAtoms, elemListAtoms, seen, 0) { return false; };
+            if !fnElemFieldContractSafe(penv, env, (v as AstValidation::ProofAssert).p, elemBase, elemField, elemAtoms, directElemAtoms, elemListAtoms, seen, 0) { return false; };
         } else if v is AstValidation::Assume {
-            if !fnElemFieldContractSafe(penv, (v as AstValidation::Assume).p, elemBase, elemField, elemAtoms, directElemAtoms, elemListAtoms, seen, 0) { return false; };
+            if !fnElemFieldContractSafe(penv, env, (v as AstValidation::Assume).p, elemBase, elemField, elemAtoms, directElemAtoms, elemListAtoms, seen, 0) { return false; };
         } else {
             return false;
         };
@@ -1260,8 +1321,8 @@ fn fnElemFieldIndependent(
             };
         };
         if elemAtoms.size() > 0 {
-            if !fnElemFieldContractNodeSafe(penv, (*callee).requiresNode, elemBase, elemField, &elemAtoms, &directElemAtoms, &elemListAtoms, seen) { return false; };
-            if !fnElemFieldContractNodeSafe(penv, (*callee).ensuresNode, elemBase, elemField, &elemAtoms, &directElemAtoms, &elemListAtoms, seen) { return false; };
+            if !fnElemFieldContractNodeSafe(penv, &(*callee).env, (*callee).requiresNode, elemBase, elemField, &elemAtoms, &directElemAtoms, &elemListAtoms, seen) { return false; };
+            if !fnElemFieldContractNodeSafe(penv, &(*callee).env, (*callee).ensuresNode, elemBase, elemField, &elemAtoms, &directElemAtoms, &elemListAtoms, seen) { return false; };
         };
     };
     for blk in &(*callee).blocks {
@@ -1367,6 +1428,7 @@ fn proofTermMentionsAtom(base: &List<AstNode>, id: Int, atomName: &String, depth
 };
 fn proofTermListElemSafe(
     penv: &ProgramEnv,
+    env: &SplitEnv,
     id: Int,
     listField: &String,
     elemBase: &String,
@@ -1386,12 +1448,12 @@ fn proofTermListElemSafe(
     };
     if p is PackTerm::Constant { return true; };
     if p is PackTerm::TupleIndex {
-        return proofTermListElemSafe(penv, (p as PackTerm::TupleIndex).target, listField, elemBase, elemField, seen, depth + 1);
+        return proofTermListElemSafe(penv, env, (p as PackTerm::TupleIndex).target, listField, elemBase, elemField, seen, depth + 1);
     };
     if p is PackTerm::Implies {
         im = p as PackTerm::Implies;
-        return proofTermListElemSafe(penv, im.lhs, listField, elemBase, elemField, seen, depth + 1)
-            && proofTermListElemSafe(penv, im.rhs, listField, elemBase, elemField, seen, depth + 1);
+        return proofTermListElemSafe(penv, env, im.lhs, listField, elemBase, elemField, seen, depth + 1)
+            && proofTermListElemSafe(penv, env, im.rhs, listField, elemBase, elemField, seen, depth + 1);
     };
     if p is PackTerm::Call {
         call = p as PackTerm::Call;
@@ -1408,7 +1470,7 @@ fn proofTermListElemSafe(
                 };
             };
             for a in &args {
-                if !proofTermListElemSafe(penv, a, listField, elemBase, elemField, seen, depth + 1) { return false; };
+                if !proofTermListElemSafe(penv, env, a, listField, elemBase, elemField, seen, depth + 1) { return false; };
             };
             return true;
         };
@@ -1416,7 +1478,8 @@ fn proofTermListElemSafe(
         if !(head is PackTerm::Atom) { return false; };
         hname = splitNameValue(&penv.baseArena, &emptyExtra, (head as PackTerm::Atom).n);
         if hname = *listField { return false; };
-        if hname.eqStr("size") && size(&args) = 1 && fnTableIndex(&penv.functions, &hname) < 0 && !penv.instanceTargets.contains(&hname) {
+        callee = resolveAtomFn(penv, env, &hname);
+        if size(&args) = 1 && atomIsSize(penv, env, &hname, &callee) {
             a0 = splitTermView(&penv.baseArena, &emptyExtra, get(&args, 0));
             if a0 is PackTerm::Atom && splitNameValue(&penv.baseArena, &emptyExtra, (a0 as PackTerm::Atom).n) = *listField {
                 return true;
@@ -1428,13 +1491,12 @@ fn proofTermListElemSafe(
             if av is PackTerm::Atom && splitNameValue(&penv.baseArena, &emptyExtra, (av as PackTerm::Atom).n) = *listField {
                 anyDirectField = true;
             } else {
-                if !proofTermListElemSafe(penv, a, listField, elemBase, elemField, seen, depth + 1) { return false; };
+                if !proofTermListElemSafe(penv, env, a, listField, elemBase, elemField, seen, depth + 1) { return false; };
             };
         };
         if !anyDirectField { return true; };
-        tgtIdx = penv.instanceTargets.lookupIndex(&hname);
-        if tgtIdx >= 0 { return fnElemFieldIndependent(penv, penv.instanceTargets.valueRefAt(tgtIdx), elemBase, elemField, seen); };
-        return fnElemFieldIndependent(penv, &hname, elemBase, elemField, seen);
+        if callee is Option::None { return false; };
+        return fnElemFieldIndependent(penv, &(callee as Option::Some).value, elemBase, elemField, seen);
     };
     return false;
 };
@@ -1652,6 +1714,7 @@ fn invClausesSafeForStep(
         ef = s2 as RefStepVal::RefField;
         if structNameHasInvariant(penv, &ef.owner) { return false; };
         elemBase = baseNameOf(&ef.owner);
+        env = invariantClauseEnv(penv, &inst, &base);
         let seen: HashSet<String> = HashSet::new();
         for cid in &clauses {
             if cid < 0 || cid >= size(&penv.baseArena) { return false; };
@@ -1659,9 +1722,9 @@ fn invClausesSafeForStep(
             if !((*vNode) is AstNode::Validation) { return false; };
             v = ((*vNode) as AstNode::Validation).value;
             if v is AstValidation::ProofAssert {
-                if !proofTermListElemSafe(penv, (v as AstValidation::ProofAssert).p, &lf, &elemBase, &ef.field, &mut seen, 0) { return false; };
+                if !proofTermListElemSafe(penv, &env, (v as AstValidation::ProofAssert).p, &lf, &elemBase, &ef.field, &mut seen, 0) { return false; };
             } else if v is AstValidation::Assume {
-                if !proofTermListElemSafe(penv, (v as AstValidation::Assume).p, &lf, &elemBase, &ef.field, &mut seen, 0) { return false; };
+                if !proofTermListElemSafe(penv, &env, (v as AstValidation::Assume).p, &lf, &elemBase, &ef.field, &mut seen, 0) { return false; };
             } else {
                 return false;
             };
@@ -1721,6 +1784,7 @@ fn isFieldOfLeafName(base: &List<AstNode>, id: Int, leafName: &String, fieldName
 };
 fn proofTermHolderListElemSafe(
     penv: &ProgramEnv,
+    env: &SplitEnv,
     id: Int,
     leafName: &String,
     listField: &String,
@@ -1741,12 +1805,12 @@ fn proofTermHolderListElemSafe(
     };
     if p is PackTerm::Constant { return true; };
     if p is PackTerm::TupleIndex {
-        return proofTermHolderListElemSafe(penv, (p as PackTerm::TupleIndex).target, leafName, listField, elemBase, elemField, seen, depth + 1);
+        return proofTermHolderListElemSafe(penv, env, (p as PackTerm::TupleIndex).target, leafName, listField, elemBase, elemField, seen, depth + 1);
     };
     if p is PackTerm::Implies {
         im = p as PackTerm::Implies;
-        return proofTermHolderListElemSafe(penv, im.lhs, leafName, listField, elemBase, elemField, seen, depth + 1)
-            && proofTermHolderListElemSafe(penv, im.rhs, leafName, listField, elemBase, elemField, seen, depth + 1);
+        return proofTermHolderListElemSafe(penv, env, im.lhs, leafName, listField, elemBase, elemField, seen, depth + 1)
+            && proofTermHolderListElemSafe(penv, env, im.rhs, leafName, listField, elemBase, elemField, seen, depth + 1);
     };
     if p is PackTerm::Call {
         call = p as PackTerm::Call;
@@ -1766,7 +1830,7 @@ fn proofTermHolderListElemSafe(
                 };
             };
             for a in &args {
-                if !proofTermHolderListElemSafe(penv, a, leafName, listField, elemBase, elemField, seen, depth + 1) { return false; };
+                if !proofTermHolderListElemSafe(penv, env, a, leafName, listField, elemBase, elemField, seen, depth + 1) { return false; };
             };
             return true;
         };
@@ -1774,7 +1838,8 @@ fn proofTermHolderListElemSafe(
         if !(head is PackTerm::Atom) { return false; };
         hname = splitNameValue(&penv.baseArena, &emptyExtra, (head as PackTerm::Atom).n);
         if hname = *leafName { return false; };
-        if hname.eqStr("size") && size(&args) = 1 && fnTableIndex(&penv.functions, &hname) < 0 && !penv.instanceTargets.contains(&hname) {
+        callee = resolveAtomFn(penv, env, &hname);
+        if size(&args) = 1 && atomIsSize(penv, env, &hname, &callee) {
             if isFieldOfLeafName(&penv.baseArena, get(&args, 0), leafName, listField) {
                 return true;
             };
@@ -1784,13 +1849,12 @@ fn proofTermHolderListElemSafe(
             if isFieldOfLeafName(&penv.baseArena, a, leafName, listField) {
                 anyDirectList = true;
             } else {
-                if !proofTermHolderListElemSafe(penv, a, leafName, listField, elemBase, elemField, seen, depth + 1) { return false; };
+                if !proofTermHolderListElemSafe(penv, env, a, leafName, listField, elemBase, elemField, seen, depth + 1) { return false; };
             };
         };
         if !anyDirectList { return true; };
-        tgtIdx = penv.instanceTargets.lookupIndex(&hname);
-        if tgtIdx >= 0 { return fnElemFieldIndependent(penv, penv.instanceTargets.valueRefAt(tgtIdx), elemBase, elemField, seen); };
-        return fnElemFieldIndependent(penv, &hname, elemBase, elemField, seen);
+        if callee is Option::None { return false; };
+        return fnElemFieldIndependent(penv, &(callee as Option::Some).value, elemBase, elemField, seen);
     };
     return false;
 };
@@ -1878,6 +1942,7 @@ fn holderTypeSafeForStepGo(
             lf = (s0 as RefStepVal::RefField).field;
             ef = s2 as RefStepVal::RefField;
             elemBase = baseNameOf(&ef.owner);
+            env = invariantClauseEnv(penv, &inst, &base);
             let seen: HashSet<String> = HashSet::new();
             for cid in &clauses {
                 if cid < 0 || cid >= size(&penv.baseArena) { return false; };
@@ -1885,9 +1950,9 @@ fn holderTypeSafeForStepGo(
                 if !((*vNode) is AstNode::Validation) { return false; };
                 v = ((*vNode) as AstNode::Validation).value;
                 if v is AstValidation::ProofAssert {
-                    if !proofTermHolderListElemSafe(penv, (v as AstValidation::ProofAssert).p, &leafName, &lf, &elemBase, &ef.field, &mut seen, 0) { return false; };
+                    if !proofTermHolderListElemSafe(penv, &env, (v as AstValidation::ProofAssert).p, &leafName, &lf, &elemBase, &ef.field, &mut seen, 0) { return false; };
                 } else if v is AstValidation::Assume {
-                    if !proofTermHolderListElemSafe(penv, (v as AstValidation::Assume).p, &leafName, &lf, &elemBase, &ef.field, &mut seen, 0) { return false; };
+                    if !proofTermHolderListElemSafe(penv, &env, (v as AstValidation::Assume).p, &leafName, &lf, &elemBase, &ef.field, &mut seen, 0) { return false; };
                 } else {
                     return false;
                 };
