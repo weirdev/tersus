@@ -40,6 +40,7 @@ import data::codec::codec {
 };
 import data::intrinsics::intrinsics { AstPrim };
 
+import elaborate::core { typeIsSharedMutableElab };
 import elaborate::out { emit, emitIn, emitName, emitNames, emitType, emitTypes, emitVar };
 import elaborate::records {
     childRefs,
@@ -271,17 +272,6 @@ fn asyncTypeIsConcrete(st: &St, t: Int) -> Bool ~ {
     return asyncTypeIsConcreteGo(st, t, &mut seen);
 };
 
-fn asyncTypeHasLocalInv(st: &St, name: &String) -> Bool ~ {
-    daIdx = st.declAttrs.lookupIndex(name);
-    if daIdx >= 0 {
-        daRef = st.declAttrs.valueRefAt(daIdx);
-        for ai in 0..size(daRef) {
-            if ai < size(daRef) && get(*daRef, ai).name.eqStr("$localInvariant") { return true; };
-        };
-    };
-    return false;
-};
-
 fn asyncInteriorMutFieldList(st: &St, fts: &List<Int>, seen: &mut HashSet<String>) -> Bool writes(seen) ~ {
     for i in 0..size(fts) {
         if i < size(fts) && asyncTypeHasInteriorMutGo(st, get(fts, i), seen) { return true; };
@@ -320,15 +310,14 @@ fn asyncTypeHasInteriorMutGo(st: &St, t0: Int, seen: &mut HashSet<String>) -> Bo
     };
     if k = TyKind::Named {
         base = &(*x).name;
-        rc = protocolName(st, "RawCell");
-        if size(&rc.bytes) > 0 && *base = rc { return true; };
+        if typeIsSharedMutableElab(st, base) { return true; };
+        // Snapshotting a cell permission or a live thread handle into `$Spec` is never meaningful either.
         cp = protocolName(st, "CellPerm");
         if size(&cp.bytes) > 0 && *base = cp { return true; };
         th = protocolName(st, "Thread");
         if size(&th.bytes) > 0 && *base = th { return true; };
         oth = protocolName(st, "OsThread");
         if size(&oth.bytes) > 0 && *base = oth { return true; };
-        if asyncTypeHasLocalInv(st, base) { return true; };
         n = instanceName(st, t);
         if HashSet::contains(seen, &n) { return false; };
         seen.insertBorrowed(&n);
@@ -787,6 +776,8 @@ fn asyncDefaultSpecTy(st: St, futureProto: &String, outputTy: Int) -> St ~ {
     return st;
 };
 
+// The named type `Future::spec` returns (`Option<Self::Spec>` in std); async contracts build its
+// `Some { value }` variant. Empty when the trait has no `spec` or it does not return a named type.
 fn asyncOptionTypeName(st: &St) -> String ~ {
     futureProto = protocolName(st, "Future");
     tfIdx = st.traitFns.lookupIndex(&futureProto);
@@ -800,15 +791,18 @@ fn asyncOptionTypeName(st: &St) -> String ~ {
                     if nameText(&st.nodes, tf.n).eqStr("spec") {
                         sig = signatureOf(&st.nodes, tf.sig);
                         retc = codecTypeAt(&st.nodes, sig.ret);
-                        if retc is Type::TNamed {
-                            return clone((retc as Type::TNamed).base);
-                        };
+                        if retc is Type::TNamed { return clone((retc as Type::TNamed).base); };
+                        return String::new();
                     };
                 };
             };
         };
     };
-    return String::fromStr("Option");
+    return String::new();
+};
+
+fn asyncMissingOptionError(st: St) -> St ~ {
+    return typeError(st, String::fromStr("async fn contract needs Future::spec to return a named Option-like type"));
 };
 fn attrsHaveAsync(nodes: &List<AstNode>, attrsNode: Int) -> Bool ~ {
     if attrsNode < 0 { return false; };
@@ -1284,6 +1278,7 @@ fn preRegisterAsyncFnWithBoundsFull(
         dAt9 = addTyIn(&mut st, Ty { kind: TyKind::Ref, name: String::new(), args: [futTy], n: 0, flag: false, sizes: [], types: [] });
         futRefTy = st.ty;
         optName = asyncOptionTypeName(&st);
+        if size(&optName.bytes) = 0 { return asyncMissingOptionError(st); };
         st = namedTy(st, optName, [specTy]);
         optSpecTy = st.ty;
         specFnName = asyncImplFnName(&futName, &futureProto, String::fromStr("spec"));
