@@ -70,6 +70,9 @@ import mir::abi::nativecalls {
     nativeCallShape
 };
 import mir::analysis::fninfo {
+    FnInfo,
+    FnTable,
+    SplitEnv,
     emptyFnInfo,
     emptyFnTable,
     insertFnTable,
@@ -78,10 +81,20 @@ import mir::analysis::fninfo {
     ownSplitEnv,
     protocolStorageOf
 };
+import mir::analysis::types { FieldSpec, TypeDeclInfo };
 import mir::copies::worklist { makeCopiesWithPolicy };
 import mir::encode::proofs { proofUserFnCall };
+import mir::encode::refstate {
+    atomIsGet,
+    fnElemFieldContractSafe,
+    fnModelTag,
+    getOnElemListAtomTy,
+    invariantClauseEnv,
+    proofTermListElemSafe,
+    resolveAtomFn
+};
 import mir::encode::sequencefacts { binaryProof };
-import mir::encode::types { ruleProgramEnv };
+import mir::encode::types { ProgramEnv, SharedEnvData, ruleProgramEnv };
 import mir::encode::wire { emptyBuildWithLocals };
 import mir::full::full {
     FullBlock,
@@ -861,6 +874,146 @@ fn testPhase16c(e0: &Worker) -> String ~ {
     return String::new();
 };
 
+fn d9ModelFn<'a>(name: Str<'a>, model: Str<'a>) -> FnInfo ~ {
+    f = emptyFnInfo();
+    f.name = name.toString();
+    f.meta.attrs = [MirAttr { name: String::fromStr("model"), hasArg: true, arg: model.toString(), isStr: false }];
+    return f;
+};
+fn d9ResolvedTag<'a>(penv: &ProgramEnv, env: &SplitEnv, name: Str<'a>) -> String ~ {
+    n = name.toString();
+    rt = resolveAtomFn(penv, env, &n);
+    if rt is Option::None { return String::fromStr("<unresolved>"); };
+    return fnModelTag(penv, &(rt as Option::Some).value);
+};
+fn d9ListSafe(penv: &ProgramEnv, env: &SplitEnv, term: Int) -> Bool ~ {
+    let seen: HashSet<String> = HashSet::new();
+    listField = String::fromStr("xs");
+    elemBase = String::fromStr("Pair");
+    elemField = String::fromStr("v");
+    return proofTermListElemSafe(penv, env, term, &listField, &elemBase, &elemField, &mut seen, 0);
+};
+fn d9ContractSafe(penv: &ProgramEnv, env: &SplitEnv, term: Int) -> Bool ~ {
+    let seen: HashSet<String> = HashSet::new();
+    let elemAtoms: HashSet<String> = HashSet::new();
+    let directElemAtoms: HashMap<String, List<Token>> = HashMap::new();
+    let elemListAtoms: HashMap<String, List<Token>> = HashMap::new();
+    elemListAtoms.insert(String::fromStr("xs"), mirRow("named \"Pair\" 0"));
+    elemBase = String::fromStr("Pair");
+    elemField = String::fromStr("v");
+    return fnElemFieldContractSafe(penv, env, term, &elemBase, &elemField, &elemAtoms, &directElemAtoms, &elemListAtoms, &mut seen, 0);
+};
+fn d9GetOnElem(penv: &ProgramEnv, env: &SplitEnv, term: Int) -> Bool ~ {
+    let seen: HashSet<String> = HashSet::new();
+    let elemAtoms: HashSet<String> = HashSet::new();
+    let directElemAtoms: HashMap<String, List<Token>> = HashMap::new();
+    let elemListAtoms: HashMap<String, List<Token>> = HashMap::new();
+    elemListAtoms.insert(String::fromStr("xs"), mirRow("named \"Pair\" 0"));
+    elemBase = String::fromStr("Pair");
+    elemField = String::fromStr("v");
+    return getOnElemListAtomTy(penv, env, term, &elemBase, &elemField, &elemAtoms, &directElemAtoms, &elemListAtoms, &mut seen, 0) is Option::Some;
+};
+
+// Phase 21.15 D9: invariant-disjointness exemptions for `size`/`get` call atoms follow the callee the
+// clause's own SplitEnv binds, never the atom's spelling; a head bound nowhere is the builtin operation.
+fn testPhase21d9() -> String ~ {
+    arena = [
+        AstNode::Name { value: AstName::End },
+        AstNode::Name { value: AstName::Part { text: String::fromStr("xs"), tail: 0 } },
+        AstNode::Proof { value: AstProof::ATerm { n: 1 } },
+        AstNode::Name { value: AstName::Part { text: String::fromStr("size"), tail: 0 } },
+        AstNode::Proof { value: AstProof::ATerm { n: 3 } },
+        AstNode::Proofs { value: AstProofs::End },
+        AstNode::Proofs { value: AstProofs::Cons { head: 2, tail: 5 } },
+        AstNode::Proof { value: AstProof::FApp { f: 4, xs: 6 } },
+        AstNode::Name { value: AstName::Part { text: String::fromStr("i"), tail: 0 } },
+        AstNode::Proof { value: AstProof::ATerm { n: 8 } },
+        AstNode::Name { value: AstName::Part { text: String::fromStr("get"), tail: 0 } },
+        AstNode::Proof { value: AstProof::ATerm { n: 10 } },
+        AstNode::Proofs { value: AstProofs::Cons { head: 9, tail: 5 } },
+        AstNode::Proofs { value: AstProofs::Cons { head: 2, tail: 12 } },
+        AstNode::Proof { value: AstProof::FApp { f: 11, xs: 13 } }
+    ];
+    sizeOfXs = 7;
+    getOfXs = 14;
+    let penv = ruleProgramEnv(arena, HashMap::new());
+    userFn = emptyFnInfo();
+    userFn.name = String::fromStr("user$count");
+    userFn.meta = defaultFnMeta(FnKind::ExternFn);
+    let index: HashMap<String, Int> = HashMap::new();
+    index.insert(String::fromStr("lib$len"), 0);
+    index.insert(String::fromStr("lib$at"), 1);
+    index.insert(String::fromStr("user$count"), 2);
+    penv.functions = FnTable { items: [d9ModelFn("lib$len", "seqLen"), d9ModelFn("lib$at", "seqGet"), userFn], index: index };
+
+    modelEnv = ownSplitEnv([
+        EnvEntry { name: String::fromStr("size"), value: mirRow("const fn \"lib$len\"") },
+        EnvEntry { name: String::fromStr("get"), value: mirRow("const fn \"lib$at\"") }
+    ]);
+    userEnv = ownSplitEnv([
+        EnvEntry { name: String::fromStr("size"), value: mirRow("const fn \"user$count\"") },
+        EnvEntry { name: String::fromStr("get"), value: mirRow("const fn \"user$count\"") }
+    ]);
+    valueEnv = ownSplitEnv([
+        EnvEntry { name: String::fromStr("size"), value: mirRow("copy 1") },
+        EnvEntry { name: String::fromStr("get"), value: mirRow("copy 2") }
+    ]);
+    unresolvedEnv = ownSplitEnv([]);
+
+    if !d9ResolvedTag(&penv, &modelEnv, "size").eqStr("seqLen") || !d9ResolvedTag(&penv, &modelEnv, "get").eqStr("seqGet") {
+        return String::fromStr("Phase21.15 D9: size/get bound to seqLen/seqGet model fns did not resolve to their model tags");
+    };
+    if !d9ResolvedTag(&penv, &userEnv, "size").eqStr("") || !d9ResolvedTag(&penv, &unresolvedEnv, "size").eqStr("<unresolved>")
+        || !d9ResolvedTag(&penv, &valueEnv, "size").eqStr("<unresolved>") {
+        return String::fromStr("Phase21.15 D9: size bound to a user fn, a value, or nothing resolved to a model tag");
+    };
+    getName = String::fromStr("get");
+    if !atomIsGet(&penv, &modelEnv, &getName) || !atomIsGet(&penv, &unresolvedEnv, &getName)
+        || atomIsGet(&penv, &userEnv, &getName) || atomIsGet(&penv, &valueEnv, &getName) {
+        return String::fromStr("Phase21.15 D9: atomIsGet exempted a get atom bound to a user fn or a value, or missed seqGet or builtin get");
+    };
+
+    if !d9ListSafe(&penv, &modelEnv, sizeOfXs) || !d9ListSafe(&penv, &unresolvedEnv, sizeOfXs) {
+        return String::fromStr("Phase21.15 D9: invariant size(xs) bound to seqLen or bound nowhere (builtin) was not exempt");
+    };
+    if d9ListSafe(&penv, &userEnv, sizeOfXs) || d9ListSafe(&penv, &valueEnv, sizeOfXs) {
+        return String::fromStr("Phase21.15 D9: invariant size(xs) bound to a user fn or a value was exempt");
+    };
+    if !d9ContractSafe(&penv, &modelEnv, sizeOfXs) || !d9ContractSafe(&penv, &unresolvedEnv, sizeOfXs) {
+        return String::fromStr("Phase21.15 D9: contract size(xs) bound to seqLen or bound nowhere (builtin) was not exempt");
+    };
+    if d9ContractSafe(&penv, &userEnv, sizeOfXs) || d9ContractSafe(&penv, &valueEnv, sizeOfXs) {
+        return String::fromStr("Phase21.15 D9: contract size(xs) bound to a user fn or a value was exempt");
+    };
+    if !d9GetOnElem(&penv, &modelEnv, getOfXs) || !d9GetOnElem(&penv, &unresolvedEnv, getOfXs) {
+        return String::fromStr("Phase21.15 D9: contract get(xs, i) bound to seqGet or bound nowhere (builtin) was not read as an element of xs");
+    };
+    if d9GetOnElem(&penv, &userEnv, getOfXs) || d9GetOnElem(&penv, &valueEnv, getOfXs) {
+        return String::fromStr("Phase21.15 D9: contract get(xs, i) bound to a user fn or a value was read as an element of xs");
+    };
+
+    // The owner's invariant env (shared function table, fields shadowing functions) and a callee's own env
+    // bind `size` differently; each clause is judged by its own binding.
+    let fnMap: HashMap<String, List<Token>> = HashMap::new();
+    fnMap.insert(String::fromStr("size"), mirRow("const fn \"lib$len\""));
+    fnMap.insert(String::fromStr("get"), mirRow("const fn \"lib$at\""));
+    penv.sharedData = [SharedEnvData { entries: [], map: HashMap::new(), fnMap: fnMap, suffixFns: HashMap::new(), hasCopy: false, hasNonConst: false }];
+    penv.table.decls.insert(String::fromStr("Holder"), TypeDeclInfo {
+        name: String::fromStr("Holder"), isStruct: true,
+        structFields: [FieldSpec { name: String::fromStr("xs"), ty: [] }, FieldSpec { name: String::fromStr("get"), ty: [] }],
+        enumVariants: []
+    });
+    holderName = String::fromStr("Holder");
+    invEnv = invariantClauseEnv(&penv, &holderName, &holderName);
+    if !d9ListSafe(&penv, &invEnv, sizeOfXs) || d9ContractSafe(&penv, &userEnv, sizeOfXs) {
+        return String::fromStr("Phase21.15 D9: invariant env and callee env bindings of size were not kept apart");
+    };
+    if atomIsGet(&penv, &invEnv, &getName) {
+        return String::fromStr("Phase21.15 D9: a Holder field named get did not shadow the shared seqGet binding in the invariant env");
+    };
+    return String::new();
+};
+
 fn testPhase17a(e0: &Worker) -> String ~ {
     baseDef = emptyDefEntry();
 
@@ -900,6 +1053,20 @@ fn testPhase17a(e0: &Worker) -> String ~ {
             canonicalName: String::fromStr("std$core$storage$sliceGetByte"),
             displayName: String::fromStr("sliceGetByte"),
             ..clone(baseDef)
+        },
+        DefEntry {
+            id: 5, kind: DefKind::Fn,
+            canonicalName: String::fromStr("custom$pkg$View::get"),
+            displayName: String::fromStr("get"),
+            attrs: [MirAttr { name: String::fromStr("model"), hasArg: true, arg: String::fromStr("sliceGet"), isStr: false }],
+            ..clone(baseDef)
+        },
+        DefEntry {
+            id: 6, kind: DefKind::Fn,
+            canonicalName: String::fromStr("custom$pkg$View<Int>::get"),
+            displayName: String::fromStr("get"),
+            originDef: 5,
+            ..clone(baseDef)
         }
     ];
     stSlice = protocolStorageOf(&sliceProg);
@@ -918,6 +1085,17 @@ fn testPhase17a(e0: &Worker) -> String ~ {
     if isSliceFromSeqFn(&stSlice, &sLegView)
         || isSliceGetFn(&stSlice, &sLegGet) {
         return String::fromStr("Phase17a M1: untagged std$core$storage$ names falsely matched without @model");
+    };
+    // A model method instance on a generic owner is indexed by its exact name; its owner prefix must not
+    // stand for sibling methods or for the owner type itself.
+    sViewGet = String::fromStr("custom$pkg$View<Int>::get");
+    sViewOther = String::fromStr("custom$pkg$View<Int>::other");
+    sViewOwner = String::fromStr("custom$pkg$View");
+    if !isSliceGetFn(&stSlice, &sViewGet) {
+        return String::fromStr("Phase21.15 D7: model method instance custom$pkg$View<Int>::get not indexed by exact name");
+    };
+    if isSliceGetFn(&stSlice, &sViewOther) || isSliceGetFn(&stSlice, &sViewOwner) {
+        return String::fromStr("Phase21.15 D7: owner prefix of custom$pkg$View<Int>::get matched a sibling or the owner type");
     };
 
     encArena = [
@@ -2128,6 +2306,9 @@ fn testAll() -> Int ~ {
     p17aErr = testPhase17a(&e0);
     dcE = e0.close();
     if size(&p17aErr.bytes) > 0 { return fail(&p17aErr); };
+
+    d9Err = testPhase21d9();
+    if size(&d9Err.bytes) > 0 { return fail(&d9Err); };
 
     return 0;
 };
