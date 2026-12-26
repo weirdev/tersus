@@ -502,6 +502,35 @@ fn programHasSpawnOrPack(program: &FullProgram) -> Bool ~ {
     };
     return false;
 };
+fn packCaptureLocal(row: &List<Token>) -> Int ~ {
+    if size(row) >= 5 && (wordIs(row, 3, "move") || wordIs(row, 3, "copy")) { return integerAt(row, 4).unwrapOr(0 - 1); };
+    return 0 - 1;
+};
+// A capture typed by a type, size or region parameter is only known after specialization.
+fn functionHasSymbolicBoxCapture(f: &FullFunction) -> Bool ~ {
+    let caps: HashSet<Int> = HashSet::new();
+    for b in &f.blocks {
+        for row in &b.lines {
+            if wordIs(row, 0, "assign") && wordIs(row, 2, "packclosure") { caps.insert(packCaptureLocal(row)); };
+        };
+    };
+    if caps.size() = 0 { return false; };
+    for d in &f.locals {
+        id = integerAt(&d.tokens, 1).unwrapOr(0 - 1);
+        if caps.contains(&id) {
+            for t in &d.tokens {
+                if !t.quoted && (t.text.eqStr("param") || t.text.eqStr("p") || t.text.eqStr("rparam")) { return true; };
+            };
+        };
+    };
+    return false;
+};
+fn programHasSymbolicBoxCapture(program: &FullProgram) -> Bool ~ {
+    for f in &program.functions {
+        if monoGeneric(f) && functionHasSymbolicBoxCapture(f) { return true; };
+    };
+    return false;
+};
 struct SpawnChecks {
     pub errors: List<String>,
     pub sendPack: Bool
@@ -548,10 +577,7 @@ fn checkSpawnsInFn(mp: &MoveProgram, f: &FullFunction, afterMono: Bool, sendOnly
                 errs.push(String::fromStr("Thread::spawn and closure boxing must be a plain assignment to a local"));
             };
             if wordIs(row, 0, "assign") && wordIs(row, 2, "packclosure") {
-                capLocal = 0 - 1;
-                if size(row) >= 5 && (wordIs(row, 3, "move") || wordIs(row, 3, "copy")) {
-                    capLocal = integerAt(row, 4).unwrapOr(0 - 1);
-                };
+                capLocal = packCaptureLocal(row);
                 dest = integerAt(row, 1).unwrapOr(0 - 1);
                 destTy = localTypeRefOr(&fnInfo, dest, &mp.intTy);
                 sendBox = wordIs(destTy, 0, "sendclosureonce");
@@ -560,38 +586,42 @@ fn checkSpawnsInFn(mp: &MoveProgram, f: &FullFunction, afterMono: Bool, sendOnly
                     errs.push(String::fromStr("packclosure destination does not declare its closure mode"));
                 } else if sendBox && (!wordIs(row, 3, "move") || capLocal < 0 || !fnInfo.locals.contains(&capLocal)) {
                     errs.push(String::fromStr("SendClosureOnce must move a declared capture local"));
-                } else if (!sendOnly || sendBox) && capLocal >= 0 && fnInfo.locals.contains(&capLocal) {
+                } else if capLocal >= 0 && fnInfo.locals.contains(&capLocal) {
                     capTy = localTypeRefOr(&fnInfo, capLocal, &mp.intTy);
-                    if mayHoldSharedLocalCell(mp, capTy) {
-                        errs.push(String::fromStr("cannot box a closure capturing a shared handle to RawCell or local_invariant (boxed closures may cross threads)"));
-                    };
-                    template = sendBox && !afterMono && canDeferSendCapture(f, &fnInfo, capTy);
-                    issue = captureTransferIssue(mp, capTy, sendBox, template, original);
-                    if issue is CaptureTransferIssue::NotSend {
-                        if sendBox {
-                            errs.push(String::fromStr("cannot box a closure capturing a @notSend type into SendClosureOnce"));
-                        } else {
-                            errs.push(String::fromStr("cannot box a closure capturing a @notSend type into Closure/ClosureMut/ClosureOnce (boxed closures may cross threads)"));
-                        };
-                    } else if issue is CaptureTransferIssue::Unresolved {
-                        errs.push(String::fromStr("SendClosureOnce capture type is unresolved"));
-                    } else if issue is CaptureTransferIssue::MissingDefinition {
-                        errs.push(String::fromStr("SendClosureOnce capture requires definition evidence"));
-                    } else if issue is CaptureTransferIssue::OpaqueInvariant {
-                        errs.push(String::fromStr("SendClosureOnce cannot capture an invariant with unclassified state"));
-                    } else if issue is CaptureTransferIssue::Erased {
-                        errs.push(String::fromStr("SendClosureOnce cannot capture an ordinary erased closure"));
-                    };
+                    // packclosure drops capture loans for every boxed mode, so no boxed capture may hold a reference.
                     if intListContains(&fnInfo.borrowed, capLocal) || mayHoldReference(mp, capTy) {
                         errs.push(String::fromStr("a boxed closure capture cannot contain references"));
                     };
+                    // Region-only generics are rechecked with sendOnly, and only specialization names their allocator.
                     if mayHoldNonSystemRegion(mp, capTy) {
                         errs.push(String::fromStr("a boxed closure capture cannot contain a value in a custom allocator region"));
                     };
-                    if sendBox {
-                        capInfo = fnInfo.locals.lookupRef(&capLocal);
-                        if (*capInfo).kind = LocalKind::Ghost {
-                            errs.push(String::fromStr("SendClosureOnce cannot move a ghost capture"));
+                    if !sendOnly || sendBox {
+                        if mayHoldSharedLocalCell(mp, capTy) {
+                            errs.push(String::fromStr("cannot box a closure capturing a shared handle to RawCell or local_invariant (boxed closures may cross threads)"));
+                        };
+                        template = sendBox && !afterMono && canDeferSendCapture(f, &fnInfo, capTy);
+                        issue = captureTransferIssue(mp, capTy, sendBox, template, original);
+                        if issue is CaptureTransferIssue::NotSend {
+                            if sendBox {
+                                errs.push(String::fromStr("cannot box a closure capturing a @notSend type into SendClosureOnce"));
+                            } else {
+                                errs.push(String::fromStr("cannot box a closure capturing a @notSend type into Closure/ClosureMut/ClosureOnce (boxed closures may cross threads)"));
+                            };
+                        } else if issue is CaptureTransferIssue::Unresolved {
+                            errs.push(String::fromStr("SendClosureOnce capture type is unresolved"));
+                        } else if issue is CaptureTransferIssue::MissingDefinition {
+                            errs.push(String::fromStr("SendClosureOnce capture requires definition evidence"));
+                        } else if issue is CaptureTransferIssue::OpaqueInvariant {
+                            errs.push(String::fromStr("SendClosureOnce cannot capture an invariant with unclassified state"));
+                        } else if issue is CaptureTransferIssue::Erased {
+                            errs.push(String::fromStr("SendClosureOnce cannot capture an ordinary erased closure"));
+                        };
+                        if sendBox {
+                            capInfo = fnInfo.locals.lookupRef(&capLocal);
+                            if (*capInfo).kind = LocalKind::Ghost {
+                                errs.push(String::fromStr("SendClosureOnce cannot move a ghost capture"));
+                            };
                         };
                     };
                 };
@@ -1022,8 +1052,9 @@ fn hasMonoTemplates(program: &FullProgram) -> Bool ~ {
     for f in &program.functions { if monoGeneric(f) { return true; }; };
     return false;
 };
-fn checkConcreteSendPacks(program: &FullProgram, original: &HashSet<String>) -> String ~ {
-    if !programHasSendPack(program) { return String::new(); };
+// After specialization: worker boxes get their transfer checks and every boxed capture its reference check.
+fn checkConcreteBoxPacks(program: &FullProgram, original: &HashSet<String>, symbolicBox: Bool) -> String ~ {
+    if !symbolicBox && !programHasSendPack(program) { return String::new(); };
     mp = buildMoveProgram(program);
     checks = checkSpawnsOnProgramWith(program, &mp, true, true, original);
     return formatMoveErrors(&checks.errors, false);
@@ -1310,8 +1341,8 @@ fn checkSpawns(program: FullProgram) -> MoveCheckResult ~ {
         compA = completeInstances(clone(program));
         errs = checkMovesFiltered(&copiesA, &linearA, &dropsA, &polyScan.setA, true, false, &compA);
     };
-    needSpawnMono = templateMono || coroMono || (sendPack && hasMonoTemplates(&program));
-    // Only worker boxes, generic coroutine specs or unbounded generic functions using poly ghost structs trigger monomorphize.
+    needSpawnMono = templateMono || coroMono || (hasMonoTemplates(&program) && (sendPack || programHasSymbolicBoxCapture(&program)));
+    // Worker boxes, parameter-typed box captures, generic coroutine specs or unbounded generic functions using poly ghost structs trigger monomorphize.
     if size(&errs) = 0 && (needSpawnMono || hasPolyB) {
         monoRes = if hasPolyB { monomorphizeForMoves(clone(program)) } else { monomorphize(clone(program)) };
         if !monoRes.ok {

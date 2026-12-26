@@ -84,8 +84,10 @@ import mir::mono::functions {
     MonoRedirect,
     monoArgumentType,
     monoFunctionIndex,
+    monoInstanceTieBreak,
     monoKept,
     monoLocal,
+    monoLowerSystemAllocCall,
     monoRenameLine,
     monoReturn,
     monoSection,
@@ -102,16 +104,10 @@ import mir::mono::tokens {
 };
 import mir::mono::types { monoFields };
 import mir::pack::proofs { addName };
-import mir::validationmono::types {
-    compareKeys,
-    instanceLabel,
-    matchSizes,
-    namedTypes,
-    symbolic,
-    typeMatch
-};
+import mir::validationmono::types { instanceLabel, matchSizes, namedTypes, symbolic, typeMatch };
 
 struct ValidationInstance { pub key: MonoKey, pub function: FullFunction };
+struct ValidationMonoOut { pub program: FullProgram, pub error: String };
 impl Clone for ValidationInstance { };
 struct ValidationRole { pub owner: String, pub role: Int, pub key: MonoKey };
 impl Clone for ValidationRole { };
@@ -625,37 +621,8 @@ fn retarget(ownership: &List<FullRecord>, owners: &List<ValidationRole>) -> List
     };
     return out;
 };
-fn winners(plain: &List<FullFunction>, done: &List<ValidationInstance>) -> List<FullFunction> ~ {
-    indexes = HashMap::new();
-    for i in 0..size(done) {
-        item = get(done, i); label = textAt(&item.function.header, 1);
-        j = indexes.lookup(&label, 0 - 1);
-        keep = true;
-        if j >= 0 && j < size(done) { keep = compareKeys(&item.key, &get(done, j).key) > 0; };
-        if keep { indexes.insert(label, i); };
-    };
-    fs = [];
-    for f in plain { if size(&f.header) <= 1 || !indexes.contains(&get(f.header, 1).text) { fs.push(clone(f)); }; };
-    for e in indexes.entries() {
-        i = e.value;
-        if i >= 0 && i < size(done) {
-            fs.push(clone(get(done, i).function));
-        };
-    };
-    return sortFunctions(fs);
-};
-fn winnersOwn(plain: List<FullFunction>, done: List<ValidationInstance>) -> List<FullFunction> ~ {
-    indexes = HashMap::new();
-    for i in 0..size(&done) {
-        item = &get(done, i); label = textAt(&(*item).function.header, 1);
-        j = indexes.lookup(&label, 0 - 1);
-        keep = true;
-        if j >= 0 && j < size(&done) {
-            prev = &get(done, j);
-            keep = compareKeys(&(*item).key, &(*prev).key) > 0;
-        };
-        if keep { indexes.insert(label, i); };
-    };
+fn winnersOwn(plain: List<FullFunction>, done: List<ValidationInstance>, err: &mut String) -> List<FullFunction> ~ {
+    indexes = winnerCopyIndexMap(&done, err);
     let winIdx: HashSet<Int> = HashSet::withCapacity(indexes.size());
     for ii in 0..indexes.size() { winIdx.insert(*indexes.valueRefAt(ii)); };
     capFs = size(&plain) +| indexes.size();
@@ -876,7 +843,7 @@ fn valStripImplicitRegionTokensOwned(ts: List<Token>) -> List<Token> ~ {
     if !hasAny { return ts; };
     return valStripImplicitRegionTokens(&ts);
 };
-fn eraseRegionCallsInFn(allocTrait: &String, f: FullFunction) -> FullFunction ~ {
+fn eraseRegionCallsInFn(allocTrait: &String, f: FullFunction, err: &mut String) -> FullFunction ~ {
     // Strip region tokens from header & locals and collect type-name renames (e.g. Slab<Int, a> -> Slab<Int>)
     named = namedTypes(monoReturn(&f), 0, collectLocals(&f, []));
     renames = [];
@@ -920,52 +887,13 @@ fn eraseRegionCallsInFn(allocTrait: &String, f: FullFunction) -> FullFunction ~ 
                             else { ops.push(sliceTokens(&l, at, e)); at = e; };
                         };
                         if okOps && at +| 2 = size(&l) {
-                            destStr = textAt(&l, at);
-                            nextStr = textAt(&l, at +| 1);
-                            isAlloc = rac.method.eqStr("alloc");
-                            isResize = rac.method.eqStr("resize");
-                            isFree = rac.method.eqStr("free");
-                            if isFree && size(&ops) = 2 {
-                                freeLine = appendTokens(appendTokens([word(String::fromStr("assign")), word(destStr), word(String::fromStr("listop")), word(String::fromStr("addrFree")), intToken(2)], get(&ops, 0)), get(&ops, 1));
-                                newLines.push(freeLine);
-                                newLines.push([word(String::fromStr("goto")), word(nextStr)]);
-                                handled = true;
-                            } else if (isAlloc && size(&ops) = 1) || (isResize && size(&ops) = 3) {
-                                // Dest local has type `tuple 2 addr T block T`
-                                destTy = [];
-                                for dl in &locals { if textStrAt(&dl.tokens, 1).sameString(&destStr) { destTy = localType(&dl.tokens); }; };
-                                elemTy = [word(String::fromStr("int"))];
-                                if wordIs(&destTy, 0, "tuple") && wordIs(&destTy, 2, "addr") {
-                                    ee = typeEnd(&destTy, 3);
-                                    if ee > 3 && ee <= size(&destTy) { elemTy = sliceTokens(&destTy, 3, ee); };
-                                };
-                                tAddrId = nextLid; tBlkId = nextLid +| 1; nextLid = nextLid +| 2;
-                                tAddrStr = String::fromInt(tAddrId); tBlkStr = String::fromInt(tBlkId);
-                                locals.push(FullRecord { name: clone(tAddrStr), defId: 0 - 1, tokens: appendTokens([word(String::fromStr("local")), intToken(tAddrId), word(String::fromStr("temp")), word(String::fromStr("none")), word(String::fromStr("addr"))], &elemTy) });
-                                locals.push(FullRecord { name: clone(tBlkStr), defId: 0 - 1, tokens: appendTokens([word(String::fromStr("local")), intToken(tBlkId), word(String::fromStr("temp")), word(String::fromStr("none")), word(String::fromStr("block"))], &elemTy) });
-                                if isAlloc && size(&ops) = 1 {
-                                    aLine = appendTokens([word(String::fromStr("assign")), intToken(tAddrId), word(String::fromStr("listop")), word(String::fromStr("addrAlloc")), intToken(1)], get(&ops, 0));
-                                    bLine = appendTokens([word(String::fromStr("assign")), intToken(tBlkId), word(String::fromStr("listop")), word(String::fromStr("blockNew")), intToken(2), word(String::fromStr("copy")), intToken(tAddrId)], get(&ops, 0));
-                                    newLines.push(aLine);
-                                    newLines.push(bLine);
-                                } else if isResize && size(&ops) = 3 {
-                                    aLine = appendTokens(appendTokens(appendTokens([word(String::fromStr("assign")), intToken(tAddrId), word(String::fromStr("listop")), word(String::fromStr("addrResize")), intToken(3)], get(&ops, 0)), get(&ops, 1)), get(&ops, 2));
-                                    bLine = appendTokens(appendTokens([word(String::fromStr("assign")), intToken(tBlkId), word(String::fromStr("listop")), word(String::fromStr("blockResized")), intToken(3)], get(&ops, 2)), appendTokens([word(String::fromStr("copy")), intToken(tAddrId)], get(&ops, 1)));
-                                    newLines.push(aLine);
-                                    newLines.push(bLine);
-                                };
-                                mkLine = [
-                                    word(String::fromStr("assign")),
-                                    word(destStr),
-                                    word(String::fromStr("maketuple")),
-                                    intToken(2),
-                                    word(String::fromStr("copy")),
-                                    intToken(tAddrId),
-                                    word(String::fromStr("copy")),
-                                    intToken(tBlkId),
-                                ];
-                                newLines.push(mkLine);
-                                newLines.push([word(String::fromStr("goto")), word(nextStr)]);
+                            destStr = textAt(&l, at); nextStr = textAt(&l, at +| 1);
+                            lowered = monoLowerSystemAllocCall(&rac.method, &ops, &destStr, &nextStr, &locals, nextLid, true);
+                            if size(&(*err).bytes) = 0 && size(&lowered.error.bytes) > 0 { *err = clone(lowered.error); };
+                            if lowered.handled {
+                                nextLid = lowered.nextLid;
+                                for el in &lowered.extraLocals { locals.push(clone(el)); };
+                                for ll in &lowered.lines { newLines.push(clone(ll)); };
                                 handled = true;
                             };
                         };
@@ -992,15 +920,16 @@ fn eraseRegionCallsInFn(allocTrait: &String, f: FullFunction) -> FullFunction ~ 
     };
     return FullFunction { header: header, locals: locals, blocks: blocks, ..f };
 };
-fn eraseRegionsForValidation(p: FullProgram) -> FullProgram ~ {
+fn eraseRegionsForValidation(p: FullProgram) -> ValidationMonoOut ~ {
     allocTrait = defNameByLangItem(&p.defs, LangItem::Allocator);
     any = fnHasRegionOrAllocCall(&allocTrait, &p.entry);
     if !any { for fi in 0..size(&p.functions) { if fnHasRegionOrAllocCall(&allocTrait, &get(p.functions, fi)) { any = true; }; }; };
     if !any { for di in 0..size(&p.types) { if tokensHaveRegionOrAllocCall(&allocTrait, &(*(&get(p.types, di))).tokens) { any = true; }; }; };
     if !any { for gi in 0..size(&p.generics) { if tokensHaveRegionOrAllocCall(&allocTrait, &(*(&get(p.generics, gi))).tokens) { any = true; }; }; };
-    if !any { return p; };
+    if !any { return ValidationMonoOut { program: p, error: String::new() }; };
+    err = String::new();
     origEntry = mem::replace(&mut p.entry, noFunction());
-    entry = if fnHasRegionOrAllocCall(&allocTrait, &origEntry) { eraseRegionCallsInFn(&allocTrait, origEntry) } else { origEntry };
+    entry = if fnHasRegionOrAllocCall(&allocTrait, &origEntry) { eraseRegionCallsInFn(&allocTrait, origEntry, &mut err) } else { origEntry };
     origFns = mem::replace(&mut p.functions, []);
     revFns = List::withCapacity(size(&origFns));
     while size(&origFns) > 0 [{ affirm size(origFns) >= 0; }] shrinks size(origFns) {
@@ -1013,7 +942,7 @@ fn eraseRegionsForValidation(p: FullProgram) -> FullProgram ~ {
     while size(&revFns) > 0 [{ affirm size(revFns) >= 0; }] shrinks size(revFns) {
         (revFns2, f) = listPopValue(revFns);
         revFns = revFns2;
-        ef = if fnHasRegionOrAllocCall(&allocTrait, &f) { eraseRegionCallsInFn(&allocTrait, f) } else { f };
+        ef = if fnHasRegionOrAllocCall(&allocTrait, &f) { eraseRegionCallsInFn(&allocTrait, f, &mut err) } else { f };
         fnm = textStrAt(&ef.header, 1);
         keepEf = seenFnNames.insertBorrowed(&fnm);
         if keepEf {
@@ -1119,7 +1048,7 @@ fn eraseRegionsForValidation(p: FullProgram) -> FullProgram ~ {
     p.invariants = invs;
     p.ghostFns = gfs;
     p.arena = arenaOut;
-    return completeInstances(p);
+    return ValidationMonoOut { program: completeInstances(p), error: err };
 };
 fn normalizeValidationProgramAssoc(p: FullProgram) -> FullProgram ~ {
     if size(&p.assocTypes) = 0 { return p; };
@@ -1162,11 +1091,13 @@ fn normalizeValidationProgramAssoc(p: FullProgram) -> FullProgram ~ {
     p.assocTypes = assoc;
     return p;
 };
-fn monomorphizeForValidation(p: FullProgram) -> FullProgram ~ {
+fn monomorphizeForValidation(p: FullProgram) -> ValidationMonoOut ~ {
     normed = normalizeValidationProgramAssoc(p);
-    return monomorphizeForValidationErased(eraseRegionsForValidation(normed));
+    erased = eraseRegionsForValidation(normed);
+    if size(&erased.error.bytes) > 0 { return erased; };
+    return monomorphizeForValidationErased(erased.program);
 };
-fn winnerCopyIndexMap(done: &List<ValidationInstance>) -> HashMap<String, Int> ~ {
+fn winnerCopyIndexMap(done: &List<ValidationInstance>, err: &mut String) -> HashMap<String, Int> ~ {
     indexes = HashMap::new();
     for i in 0..size(done) {
         item = &get(*done, i); label = textAt(&(*item).function.header, 1);
@@ -1174,7 +1105,9 @@ fn winnerCopyIndexMap(done: &List<ValidationInstance>) -> HashMap<String, Int> ~
         keep = true;
         if j >= 0 && j < size(done) {
             prev = &get(*done, j);
-            keep = compareKeys(&(*item).key, &(*prev).key) > 0;
+            tie = monoInstanceTieBreak(&(*item).key, &(*item).function, &(*prev).key, &(*prev).function);
+            if size(&(*err).bytes) = 0 && size(&tie.error.bytes) > 0 { *err = tie.error; };
+            keep = tie.candidateWins;
         };
         if keep { indexes.insert(label, i); };
     };
@@ -1336,7 +1269,7 @@ fn originalNamesBorrowed(
     for item in &named { out.insertIfAbsentBorrowed(&item.name, clone(item.tokens)); };
     return out;
 };
-fn monomorphizeForValidationErased(p: FullProgram) -> FullProgram ~ {
+fn monomorphizeForValidationErased(p: FullProgram) -> ValidationMonoOut ~ {
     anyGeneric = false;
     fnIdx = emptyIntMap();
     let originals: List<FullFunction> = [];
@@ -1350,7 +1283,7 @@ fn monomorphizeForValidationErased(p: FullProgram) -> FullProgram ~ {
             originals.push(clone(*f));
         };
     };
-    if !anyGeneric { return completeInstances(p); };
+    if !anyGeneric { return ValidationMonoOut { program: completeInstances(p), error: String::new() }; };
     named = originalNames(&p);
     shared = rewritableEnvBases(&p.shared);
     origEntry = mem::replace(&mut p.entry, noFunction());
@@ -1395,7 +1328,8 @@ fn monomorphizeForValidationErased(p: FullProgram) -> FullProgram ~ {
     owners = []; let roleDone: HashSet<String> = HashSet::new(); roleTags = ["0", "1", "2"];
     round = 0;
     while round < 5 [{ affirm round >= 0; affirm round <= 5; }] ~ {
-        winMap = winnerCopyIndexMap(&work.copies);
+        roundErr = String::new();
+        winMap = winnerCopyIndexMap(&work.copies, &mut roundErr);
         curTypes = completedTypesBorrowed(&base, &plain, &work.copies, &winMap, &named);
         held = originalNamesBorrowed(&base.entry, &plain, &work.copies, &winMap, &curTypes);
         pending = [];
@@ -1490,9 +1424,11 @@ fn monomorphizeForValidationErased(p: FullProgram) -> FullProgram ~ {
     retargetedOwn = retarget(&ownership, &owners);
     base.ownership = retargetedOwn;
     base.arena = work.arena;
-    winFns = winnersOwn(plain, taggedCopies);
+    selectErr = String::new();
+    winFns = winnersOwn(plain, taggedCopies, &mut selectErr);
+    if size(&selectErr.bytes) > 0 { return ValidationMonoOut { program: base, error: selectErr }; };
     base.functions = winFns;
-    if size(&base.assocTypes) = 0 { return completed(base, &named); };
+    if size(&base.assocTypes) = 0 { return ValidationMonoOut { program: completed(base, &named), error: String::new() }; };
     sysAlloc = defNameByLangItem(&base.defs, LangItem::SystemAllocator);
     assoc = mem::replace(&mut base.assocTypes, []);
     origOutFns = mem::replace(&mut base.functions, []);
