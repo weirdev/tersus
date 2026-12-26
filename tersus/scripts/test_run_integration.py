@@ -53,7 +53,7 @@ class ManifestTest(unittest.TestCase):
             delegated.update(re.findall(r'tests/integration/([\w.]+)(?![\w./])', shell))
         helpers = {
             'alloc_attribution.tersus', 'inspect_direct_guard.tersus',
-            'proofedit_overlay.tersus', 'loop_exit_readback.tersus',
+            'proofedit_overlay.tersus', 'loop_exit_readback.tersus', 'counted_loops.tersus',
         }
         manual = {
             'f0_lower_arena.tersus', 'f0_lower_arena.expected.mir',  # check-f0-lower-arena.sh
@@ -83,7 +83,7 @@ class ManifestTest(unittest.TestCase):
                 'env', 'TERSUS_THINLTO_JOBS=2', 'python3', f'tests/integration/{suite.name}.py', './tersus',
             ])
         self.assertEqual([[s.name for s in lane.suites] for lane in heavy_a.lanes], [
-            ['mir_passes_and_cli:checked'], ['opt_replay'],
+            ['mir_passes_and_cli:checked'], ['opt_replay', 'counted_loops'],
         ])
         patterns_b1 = buckets['integration-patterns-b1']
         self.assertEqual([[s.name for s in lane.suites] for lane in patterns_b1.lanes], [

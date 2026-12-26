@@ -4,6 +4,7 @@ import mir::emit::types { Ctx, allocaAlign, bytesIn, closurePayloadSlot, constru
 import mir::emit::debug { DebugInfo, debugFunction, debugLocation, debugSourceLocation, flushDebugLocations, newDebugInfo, pushDebugInt };
 import mir::emit::values { ConstPool, Gen, appendDebugLocation, blockLabel, copyWords, dataBase, emit, entryTemp, failG, ins, isPeekPtr, label, loadAt, localAddress, memcpyText, needsCloneDispatch, newGen, operandLocalType, operandValue, slot, typeText, withLocalEmitInfo, withPeekPtrs, zeroOf };
 import mir::emit::operations { emitStatement, storeResult };
+import mir::emit::loops { LoopPlans, countedEdges, emitCountedBlock, noLoopPlans };
 import mir::support::support { Res, noStrings, showInt, joinWith, isAggregate };
 import data::codec::codec { closureModeConsumes, Type, pushIntDigits };
 import data::intrinsics::intrinsics { MirIntrinsic, syscallArity, isSyncOrInteriorMutIntrinsic };
@@ -331,9 +332,11 @@ fn emitLocatedStatement(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool
     };
     return emitStatement(g, pool, cx, entry, f, st);
 };
-fn emitBlock(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &Function, b: &MirBlock, dbg: &mut DebugInfo, scope: Int, unknown: Int) -> Int ~ {
-    dl = label(g, blockLabel(b.id));
+fn emitBlock(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &Function, b: &MirBlock, dbg: &mut DebugInfo, scope: Int, unknown: Int, loops: &LoopPlans) -> Int ~ {
     g.debugLoc = unknown;
+    ci = HashMap::lookup(&loops.edges, &b.id, -1);
+    if ci >= 0 && ci < size(&loops.plans) { return emitCountedBlock(g, pool, cx, entry, f, &get(loops.plans, ci), b); };
+    dl = label(g, blockLabel(b.id));
     for st in &b.stmts { ds = emitLocatedStatement(g, pool, cx, entry, f, st, dbg, scope); };
     return emitTerminator(g, pool, cx, entry, f, &b.term);
 };
@@ -671,6 +674,8 @@ fn emitBodyWithDebug(cx: &Ctx, entry: Bool, f: &Function, pool: &mut ConstPool, 
     bpos = blockPosMap(&f.blocks, bspan);
     preds = blockPredCounts(f, bspan);
     rreads = linfo.readCounts;
+    // Keep source locations and line attribution unchanged in profiling builds.
+    let loopEdges: LoopPlans = if scope < 0 { countedEdges(cx, f, &bpos, &preds, &rreads, &g.ssaLocals, bspan) } else { noLoopPlans() };
 
     tagEnum = makeInts(bspan, 0 - 1);
     for b in &f.blocks {
@@ -794,7 +799,7 @@ fn emitBodyWithDebug(cx: &Ctx, entry: Bool, f: &Function, pool: &mut ConstPool, 
                     };
                 };
             };
-            if !emittedSwitch { db = emitBlock(&mut g, pool, cx, entry, f, b, dbg, scope, unknown); };
+            if !emittedSwitch { db = emitBlock(&mut g, pool, cx, entry, f, b, dbg, scope, unknown, &loopEdges); };
         };
     };
     return g;
@@ -869,6 +874,62 @@ fn ptrParamAttrs<'a>(cx: &Ctx, t: &Type, extra: Str<'a>) -> String ~ {
 
 // Local leaf purity check (only when function has no calls and no overflow block):
 // 2 = memory(none), 1 = memory(read), 0 = impure
+fn leafRvaluePurity(cx: &Ctx, f: &Function, rv: &Rvalue, destLocal: Int, isPeek: Bool) -> Int ~ {
+    reads = false;
+    if rv is Rvalue::PackClosure { return 0; };
+    if rv is Rvalue::AsVariant {
+        vo = (rv as Rvalue::AsVariant).o;
+        held = operandLocalType(f, &vo);
+        if held.ok && derefAddrElem(cx, &held.ty).ok {
+            if vo is Operand::Move { return 0; };
+            reads = true;
+        };
+    };
+    if rv is Rvalue::Deref { reads = true; };
+    if rv is Rvalue::Copy {
+        cl = 0 - 1;
+        co = (rv as Rvalue::Copy).o;
+        if co is Operand::Copy { cl = (co as Operand::Copy).local; }
+        else if co is Operand::Move { cl = (co as Operand::Move).local; };
+        if cl >= 0 {
+            lt = localTypeOf(f, cl);
+            if lt.ok && needsCloneDispatch(cx, &lt.ty) { return 0; };
+        };
+        dt = localTypeOf(f, destLocal);
+        if dt.ok && needsCloneDispatch(cx, &dt.ty) { return 0; };
+    };
+    if rv is Rvalue::ListOp {
+        op = (rv as Rvalue::ListOp).op;
+        match op {
+            MirIntrinsic::StaticList if !isPeek => { return 0; },
+            MirIntrinsic::FromList | MirIntrinsic::Set
+            | MirIntrinsic::WriteByte | MirIntrinsic::WriteBytes | MirIntrinsic::WriteError | MirIntrinsic::WriteErrorBytes | MirIntrinsic::ReadByte | MirIntrinsic::ArgCount | MirIntrinsic::ArgByte | MirIntrinsic::PathByte | MirIntrinsic::FileLoad | MirIntrinsic::FileByte | MirIntrinsic::StoreByte | MirIntrinsic::FileStore | MirIntrinsic::FileLoadBytes | MirIntrinsic::FileCopyBytes | MirIntrinsic::FileWriteBytes
+            | MirIntrinsic::AddrAlloc | MirIntrinsic::AddrWrite | MirIntrinsic::AddrTake | MirIntrinsic::AddrDropValue | MirIntrinsic::AddrDropRange | MirIntrinsic::AddrResize | MirIntrinsic::AddrFree | MirIntrinsic::AddrCopy
+            | MirIntrinsic::Syscall0 | MirIntrinsic::Syscall1 | MirIntrinsic::Syscall2 | MirIntrinsic::Syscall3 | MirIntrinsic::Syscall4 | MirIntrinsic::Syscall5 | MirIntrinsic::Syscall6
+            | MirIntrinsic::Trap | MirIntrinsic::RawStoreInt | MirIntrinsic::RawStoreByte
+            | MirIntrinsic::SetMut | MirIntrinsic::Replace | MirIntrinsic::DynDropOwned
+            | MirIntrinsic::AtomicLoad32 | MirIntrinsic::AtomicStore32 | MirIntrinsic::AtomicRmw32 | MirIntrinsic::AtomicCmpXchg32
+            | MirIntrinsic::AtomicLoad64 | MirIntrinsic::AtomicStore64 | MirIntrinsic::AtomicRmw64 | MirIntrinsic::AtomicCmpXchg64
+            | MirIntrinsic::AtomicFence | MirIntrinsic::SpinHint
+            | MirIntrinsic::SwapRef | MirIntrinsic::ThreadSpawn | MirIntrinsic::ThreadJoin | MirIntrinsic::SpawnTask | MirIntrinsic::JoinTask | MirIntrinsic::RefAddr | MirIntrinsic::CellBorrow | MirIntrinsic::CellBorrowMut | MirIntrinsic::CellReplace => {
+                return 0;
+            },
+            MirIntrinsic::AddrGet | MirIntrinsic::AddrGetAt | MirIntrinsic::RuntimeState | MirIntrinsic::RawLoadInt | MirIntrinsic::RawLoadByte => {
+                reads = true;
+            },
+            MirIntrinsic::Get | MirIntrinsic::First | MirIntrinsic::Last | MirIntrinsic::Length => {
+                largs = (rv as Rvalue::ListOp).args;
+                if size(&largs) > 0 {
+                    seqTy = operandLocalType(f, get(&largs, 0));
+                    if seqTy.ok && !(seqTy.ty is Type::TArray) { reads = true; };
+                };
+            },
+            _ => {},
+        };
+    };
+    return if reads { 1 } else { 2 };
+};
+
 fn leafPurity(cx: &Ctx, f: &Function) -> Int ~ {
     if size(f.mutBorrowed) > 0 { return 0; };
     reads = size(f.borrowed) > 0;
@@ -890,65 +951,16 @@ fn leafPurity(cx: &Ctx, f: &Function) -> Int ~ {
                 lt = localTypeOf(f, dl);
                 if lt.ok && ownsIn(cx, lt.ty) { return 0; };
             };
-            hasRv = false;
-            isPeek = st is Statement::Peek;
-            destLocal = 0 - 1;
-            rv = Rvalue::Use { o: Operand::Const { value: Constant::CInt { n: 0 } } };
-            if st is Statement::Assign { hasRv = true; destLocal = (st as Statement::Assign).local; rv = clone((st as Statement::Assign).rv); }
-            else if st is Statement::Peek { hasRv = true; destLocal = (st as Statement::Peek).local; rv = clone((st as Statement::Peek).rv); };
-            if hasRv {
-                if rv is Rvalue::PackClosure { return 0; };
-                if rv is Rvalue::AsVariant {
-                    vo = (rv as Rvalue::AsVariant).o;
-                    held = operandLocalType(f, &vo);
-                    if held.ok && derefAddrElem(cx, &held.ty).ok {
-                        if vo is Operand::Move { return 0; };
-                        reads = true;
-                    };
-                };
-                if rv is Rvalue::Deref { reads = true; };
-                if rv is Rvalue::Copy {
-                    cl = 0 - 1;
-                    co = (rv as Rvalue::Copy).o;
-                    if co is Operand::Copy { cl = (co as Operand::Copy).local; }
-                    else if co is Operand::Move { cl = (co as Operand::Move).local; };
-                    if cl >= 0 {
-                        lt = localTypeOf(f, cl);
-                        if lt.ok && needsCloneDispatch(cx, &lt.ty) { return 0; };
-                    };
-                    dt = localTypeOf(f, destLocal);
-                    if dt.ok && needsCloneDispatch(cx, &dt.ty) { return 0; };
-                };
-                if rv is Rvalue::ListOp {
-                    op = (rv as Rvalue::ListOp).op;
-                    match op {
-                        MirIntrinsic::StaticList if !isPeek => { return 0; },
-                        MirIntrinsic::FromList | MirIntrinsic::Set
-                        | MirIntrinsic::WriteByte | MirIntrinsic::WriteBytes | MirIntrinsic::WriteError | MirIntrinsic::WriteErrorBytes | MirIntrinsic::ReadByte | MirIntrinsic::ArgCount | MirIntrinsic::ArgByte | MirIntrinsic::PathByte | MirIntrinsic::FileLoad | MirIntrinsic::FileByte | MirIntrinsic::StoreByte | MirIntrinsic::FileStore | MirIntrinsic::FileLoadBytes | MirIntrinsic::FileCopyBytes | MirIntrinsic::FileWriteBytes
-                        | MirIntrinsic::AddrAlloc | MirIntrinsic::AddrWrite | MirIntrinsic::AddrTake | MirIntrinsic::AddrDropValue | MirIntrinsic::AddrDropRange | MirIntrinsic::AddrResize | MirIntrinsic::AddrFree | MirIntrinsic::AddrCopy
-                        | MirIntrinsic::Syscall0 | MirIntrinsic::Syscall1 | MirIntrinsic::Syscall2 | MirIntrinsic::Syscall3 | MirIntrinsic::Syscall4 | MirIntrinsic::Syscall5 | MirIntrinsic::Syscall6
-                        | MirIntrinsic::Trap | MirIntrinsic::RawStoreInt | MirIntrinsic::RawStoreByte
-                        | MirIntrinsic::SetMut | MirIntrinsic::Replace | MirIntrinsic::DynDropOwned
-                        | MirIntrinsic::AtomicLoad32 | MirIntrinsic::AtomicStore32 | MirIntrinsic::AtomicRmw32 | MirIntrinsic::AtomicCmpXchg32
-                        | MirIntrinsic::AtomicLoad64 | MirIntrinsic::AtomicStore64 | MirIntrinsic::AtomicRmw64 | MirIntrinsic::AtomicCmpXchg64
-                        | MirIntrinsic::AtomicFence | MirIntrinsic::SpinHint
-                        | MirIntrinsic::SwapRef | MirIntrinsic::ThreadSpawn | MirIntrinsic::ThreadJoin | MirIntrinsic::SpawnTask | MirIntrinsic::JoinTask | MirIntrinsic::RefAddr | MirIntrinsic::CellBorrow | MirIntrinsic::CellBorrowMut | MirIntrinsic::CellReplace => {
-                            return 0;
-                        },
-                        MirIntrinsic::AddrGet | MirIntrinsic::AddrGetAt | MirIntrinsic::RuntimeState | MirIntrinsic::RawLoadInt | MirIntrinsic::RawLoadByte => {
-                            reads = true;
-                        },
-                        MirIntrinsic::Get | MirIntrinsic::First | MirIntrinsic::Last | MirIntrinsic::Length => {
-                            largs = (rv as Rvalue::ListOp).args;
-                            if size(&largs) > 0 {
-                                seqTy = operandLocalType(f, get(&largs, 0));
-                                if seqTy.ok && !(seqTy.ty is Type::TArray) { reads = true; };
-                            };
-                        },
-                        _ => {},
-                    };
-                };
+            purity = 2;
+            if st is Statement::Assign {
+                a = st as Statement::Assign;
+                purity = leafRvaluePurity(cx, f, &a.rv, a.local, false);
+            } else if st is Statement::Peek {
+                pk = st as Statement::Peek;
+                purity = leafRvaluePurity(cx, f, &pk.rv, pk.local, true);
             };
+            if purity = 0 { return 0; };
+            if purity = 1 { reads = true; };
         };
     };
     if reads { return 1; };
