@@ -4,10 +4,16 @@ on:
   push:
     branches: [master]
   pull_request:
+    types: [opened, synchronize, reopened, unlabeled]
 
 permissions:
   contents: read
 
+# Note: pull_request `unlabeled` fires for any removed label. While `codex-precheck`
+# is still present, all jobs remain skipped with 0 runners. Once `codex-precheck` is
+# removed, removing another unrelated label while CI is running will cancel and restart
+# CI cleanly under this group rather than emitting an all-skipped run that would shadow
+# a real run's `CI` status check.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -15,15 +21,73 @@ concurrency:
 jobs:
   prepare:
     name: Prepare freestanding compiler, validators & std-cache
+    if: ${{ github.event_name != 'pull_request' || !contains(github.event.pull_request.labels.*.name, 'codex-precheck') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    outputs:
+      needs_bootstrap: ${{ steps.scope.outputs.needs_bootstrap }}
     defaults:
       run:
         working-directory: tersus
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 1
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
+
+      - name: Determine whether cold bootstrap is required
+        id: scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          # Fail-closed default: run cold bootstrap on non-pull_request events
+          # (e.g. push), empty/unexpected diffs, or any git failure.
+          needs_bootstrap=true
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            diff_base=""
+            if git rev-parse --verify HEAD^1 >/dev/null 2>&1 && git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
+              # GitHub pull_request checkout is refs/pull/<n>/merge; HEAD^1 is the exact merged base.
+              diff_base="HEAD^1"
+            elif [ -n "$BASE_SHA" ] && git fetch --no-tags --depth=1 origin "$BASE_SHA" >/dev/null 2>&1; then
+              diff_base="$BASE_SHA"
+            fi
+            if [ -n "$diff_base" ]; then
+              changed_tmp=$(mktemp)
+              trap 'rm -f "$changed_tmp"' EXIT
+              if git diff --no-renames --name-only -z "$diff_base" HEAD > "$changed_tmp"; then
+                count=0
+                hit=false
+                while IFS= read -r -d '' f; do
+                  count=$((count + 1))
+                  case "$f" in
+                    tersus/compiler/*|\
+                    tersus/lib/*|\
+                    tersus/bootstrap/*|\
+                    tersus/scripts/perf_guard.py|\
+                    .github/workflows/ci.yml)
+                      echo "Bootstrap-affecting file changed: $f"
+                      hit=true
+                      break
+                      ;;
+                  esac
+                done < "$changed_tmp"
+                if [ "$count" -gt 0 ] && [ "$hit" = "false" ]; then
+                  needs_bootstrap=false
+                  echo "No bootstrap-affecting files among $count changed file(s); skipping cold bootstrap."
+                elif [ "$count" -eq 0 ]; then
+                  echo "Empty diff against $diff_base; failing closed with needs_bootstrap=true."
+                fi
+              else
+                echo "git diff failed; failing closed with needs_bootstrap=true."
+              fi
+            else
+              echo "Could not resolve PR base commit; failing closed with needs_bootstrap=true."
+            fi
+          else
+            echo "Non-pull_request event ($EVENT_NAME); running cold bootstrap."
+          fi
+          echo "needs_bootstrap=${needs_bootstrap}" >> "$GITHUB_OUTPUT"
 
       - name: Install lld and record clang fingerprint
         id: toolchain
@@ -157,22 +221,22 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
         include:
-          - shard: integration-heavy
-            label: Native integration (compiler & MIR)
+          - shard: integration-heavy-a
+            label: Native integration (compiler & MIR A)
+          - shard: integration-heavy-b
+            label: Native integration (compiler & MIR B)
           - shard: integration-proof-helper
             label: Native integration (proof helper & provenance)
           - shard: integration-proof-cache
             label: Native integration (proof cache & self-check)
-          - shard: integration-patterns
-            label: Native integration (flat patterns & cutpoints)
-          - shard: integration-runtime
-            label: Native integration (runtime & perf)
-          - shard: bootstrap-compiler
-            label: Cold bootstrap unit (compiler C1)
-          - shard: bootstrap-frontend
-            label: Cold bootstrap unit (frontend F1)
-          - shard: bootstrap-emitter
-            label: Cold bootstrap unit (emitter E1)
+          - shard: integration-patterns-a
+            label: Native integration (flat patterns A)
+          - shard: integration-patterns-b
+            label: Native integration (flat patterns B)
+          - shard: integration-runtime-a
+            label: Native integration (runtime & perf A)
+          - shard: integration-runtime-b
+            label: Native integration (runtime & perf B)
     timeout-minutes: 45
     defaults:
       run:
@@ -180,7 +244,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: ${{ matrix.shard == 'integration-runtime' && 2 || 1 }}
+          fetch-depth: ${{ matrix.shard == 'integration-runtime-a' && 2 || 1 }}
 
       - name: Install lld for native test linking
         run: |
@@ -189,7 +253,7 @@ jobs:
           fi
 
       - name: Verify zero Haskell files remain
-        if: ${{ matrix.shard == 'integration-runtime' }}
+        if: ${{ matrix.shard == 'integration-runtime-a' }}
         run: |
           set -euo pipefail
           hs_count=$(find . -name '*.hs' -o -name '*.hsc' -o -name '*.cabal' -o -name 'stack.yaml' -o -name 'package.yaml' | wc -l)
@@ -240,11 +304,11 @@ jobs:
             native-verdicts-v4-${{ runner.os }}-${{ matrix.shard }}-
 
       - name: Forget restored verdicts on master push
-        if: ${{ (startsWith(matrix.shard, 'bootstrap-') || startsWith(matrix.shard, 'integration-')) && github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+        if: ${{ startsWith(matrix.shard, 'integration-') && github.event_name == 'push' && github.ref == 'refs/heads/master' }}
         run: rm -rf ~/.cache/tersus-native/verdicts-*
 
       - name: Run native corpus shard (4 parallel sub-shards of 48 per runner)
-        if: ${{ !startsWith(matrix.shard, 'integration-') && !startsWith(matrix.shard, 'bootstrap-') }}
+        if: ${{ !startsWith(matrix.shard, 'integration-') }}
         run: |
           set -euo pipefail
           ./tersus check examples/hello.tersus
@@ -265,35 +329,39 @@ jobs:
           done
           exit "$fail"
 
-      - name: Run native integration (compiler & MIR, 3-way parallel)
-        if: ${{ matrix.shard == 'integration-heavy' }}
+      - name: Run native integration (compiler & MIR A)
+        if: ${{ matrix.shard == 'integration-heavy-a' }}
+        run: |
+          set -euxo pipefail
+          export TERSUS_VAL_WORKERS=4
+          ./tersus check examples/hello.tersus
+          ./tersus -O1 --package-root data="$PWD/lib/data" --package-root mir="$PWD/lib/mir" --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/mir_passes_and_cli.tersus
+          python3 tests/integration/worker_wire.py ./tersus
+
+      - name: Run native integration (compiler & MIR B, 2-way parallel)
+        if: ${{ matrix.shard == 'integration-heavy-b' }}
         run: |
           set -euo pipefail
           ./tersus check examples/hello.tersus
           (
             set -euxo pipefail
-            TERSUS_VAL_WORKERS=2 ./tersus -O1 --package-root data="$PWD/lib/data" --package-root mir="$PWD/lib/mir" --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/mir_passes_and_cli.tersus
-            python3 tests/integration/worker_wire.py ./tersus
+            export TERSUS_VAL_WORKERS=2
+            ./tersus -O1 --package-root data="$PWD/lib/data" --package-root mir="$PWD/lib/mir" --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/worker_pack_origins.tersus ./tersus
+            python3 tests/integration/check_pack_origins.py ./tersus
           ) > /tmp/int-b1.log 2>&1 &
           p1=$!
           (
-            set -euxo pipefail
-            TERSUS_VAL_WORKERS=1 ./tersus -O1 --package-root data="$PWD/lib/data" --package-root mir="$PWD/lib/mir" --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/worker_pack_origins.tersus ./tersus
-            TERSUS_VAL_WORKERS=1 python3 tests/integration/check_pack_origins.py ./tersus
+            set -euo pipefail
+            export TERSUS_VAL_WORKERS=2
+            python3 tests/integration/clone_elision.py ./tersus
+            python3 tests/integration/opt_replay.py ./tersus
           ) > /tmp/int-b2.log 2>&1 &
           p2=$!
-          (
-            set -euo pipefail
-            TERSUS_VAL_WORKERS=1 python3 tests/integration/clone_elision.py ./tersus
-            TERSUS_VAL_WORKERS=1 python3 tests/integration/opt_replay.py ./tersus
-          ) > /tmp/int-b3.log 2>&1 &
-          p3=$!
           fail=0
           wait "$p1" || fail=1
           wait "$p2" || fail=1
-          wait "$p3" || fail=1
-          for b in 1 2 3; do
-            echo "=== integration-heavy bucket ${b}/3 ==="
+          for b in 1 2; do
+            echo "=== integration-heavy-b bucket ${b}/2 ==="
             cat "/tmp/int-b${b}.log"
           done
           exit "$fail"
@@ -336,78 +404,152 @@ jobs:
           # and sets TERSUS_VAL_WORKERS=4 internally for its batch-scheduling assertions.
           python3 tests/integration/proof_program_cache.py ./tersus
 
-      - name: Run native integration (flat patterns & cutpoints)
-        if: ${{ matrix.shard == 'integration-patterns' }}
+      - name: Run native integration (flat patterns A)
+        if: ${{ matrix.shard == 'integration-patterns-a' }}
         run: |
           set -euo pipefail
           ./tersus check examples/hello.tersus
-          bash scripts/check-flat-pattern-integration.sh
+          bash scripts/check-flat-pattern-integration.sh --part=a ./tersus
 
-      - name: Run native integration (runtime & perf, 2-way parallel)
-        if: ${{ matrix.shard == 'integration-runtime' }}
+      - name: Run native integration (flat patterns B)
+        if: ${{ matrix.shard == 'integration-patterns-b' }}
         run: |
           set -euo pipefail
           ./tersus check examples/hello.tersus
-          (
-            set -euo pipefail
-            export TERSUS_VAL_WORKERS=2
-            python3 scripts/perf_guard.py check-alloc ./tersus
-            ./tersus -O1 --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/cache_and_seed_refusal.tersus
-            ./tersus -O1 --freestanding-checked run tests/integration/parallel_passes_regression.tersus
-            ./tersus -O1 --freestanding-checked run tests/integration/mt_alloc_cache.tersus
-            ./tersus run tests/integration/mt_alloc_cache.tersus
-            python3 tests/integration/alloc_attribution.py ./tersus
-            ./tersus -O1 --freestanding-checked run tests/integration/alloc_reclaim_freestanding.tersus
-            ./tersus run tests/integration/alloc_reclaim_freestanding.tersus
-            ./tersus -O1 --freestanding-checked run tests/integration/inproc_workers.tersus
-            ./tersus run tests/integration/inproc_workers.tersus
-            ./tersus -O1 --freestanding-checked run tests/integration/os_linux_freestanding.tersus
-            ./tersus run tests/integration/os_linux_freestanding.tersus
-          ) > /tmp/int-r1.log 2>&1 &
-          p1=$!
-          (
-            set -euo pipefail
-            export TERSUS_VAL_WORKERS=2
-            ./tersus -O1 --freestanding-checked run tests/integration/process_freestanding.tersus
-            ./tersus run tests/integration/process_freestanding.tersus
-            ./tersus -O1 --freestanding-checked run tests/integration/timers_freestanding.tersus
-            ./tersus run tests/integration/timers_freestanding.tersus
-            ./tersus -O1 --freestanding-checked run tests/integration/freestanding_sys.tersus
-            ./tersus -O1 --freestanding-checked run tests/integration/fs_freestanding.tersus
-            ./tersus -O1 --freestanding-checked run tests/integration/env_time_freestanding.tersus alpha "" beta
-            ./tersus run tests/integration/env_time_freestanding.tersus one two
-            ./tersus -O1 --freestanding-checked run tests/integration/pool_freestanding.tersus
-            ./tersus -O1 --freestanding-checked run tests/integration/async_fs_freestanding.tersus
-            ./tersus -O1 --freestanding-checked run tests/integration/os_threads.tersus
-            ./tersus run tests/integration/os_threads.tersus
-            ./tersus run tests/integration/os_threads_posix.tersus
-            ./tersus -O1 --freestanding-checked run tests/integration/native_threads.tersus
-            ./tersus run tests/integration/native_threads.tersus
-            ./tersus -O1 --package-root data="$PWD/lib/data" --package-root parser="$PWD/lib/parser" --freestanding-checked run tests/integration/parser_unicode.tersus
-            ./tersus -O1 --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/elf_audit_test.tersus
-          ) > /tmp/int-r2.log 2>&1 &
-          p2=$!
-          fail=0
-          wait "$p1" || fail=1
-          wait "$p2" || fail=1
-          for b in 1 2; do
-            echo "=== integration-runtime bucket ${b}/2 ==="
-            cat "/tmp/int-r${b}.log"
-          done
-          if [ "$fail" -ne 0 ]; then exit "$fail"; fi
-          if [ -n "${{ github.event.pull_request.base.sha }}" ]; then
-            git fetch --no-tags --depth=1 origin "${{ github.event.pull_request.base.sha }}"
-            python3 scripts/perf_guard.py lint --base "${{ github.event.pull_request.base.sha }}" --strict-base
+          bash scripts/check-flat-pattern-integration.sh --part=b ./tersus
+
+      - name: Run native integration (runtime & perf A)
+        if: ${{ matrix.shard == 'integration-runtime-a' }}
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          export TERSUS_VAL_WORKERS=4
+          ./tersus check examples/hello.tersus
+          python3 scripts/perf_guard.py check-alloc ./tersus
+          ./tersus -O1 --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/cache_and_seed_refusal.tersus
+          ./tersus -O1 --freestanding-checked run tests/integration/parallel_passes_regression.tersus
+          ./tersus -O1 --freestanding-checked run tests/integration/mt_alloc_cache.tersus
+          ./tersus run tests/integration/mt_alloc_cache.tersus
+          python3 tests/integration/alloc_attribution.py ./tersus
+          ./tersus -O1 --freestanding-checked run tests/integration/alloc_reclaim_freestanding.tersus
+          ./tersus run tests/integration/alloc_reclaim_freestanding.tersus
+          ./tersus -O1 --freestanding-checked run tests/integration/inproc_workers.tersus
+          ./tersus run tests/integration/inproc_workers.tersus
+          ./tersus -O1 --freestanding-checked run tests/integration/os_linux_freestanding.tersus
+          ./tersus run tests/integration/os_linux_freestanding.tersus
+          if [ -n "$BASE_SHA" ]; then
+            git fetch --no-tags --depth=1 origin "$BASE_SHA"
+            python3 scripts/perf_guard.py lint --base "$BASE_SHA" --strict-base
           elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
             python3 scripts/perf_guard.py lint --base HEAD~1 --strict-base
           fi
 
-      - name: Emit bootstrap unit IR in parallel across 3 runners
-        if: ${{ startsWith(matrix.shard, 'bootstrap-') }}
+      - name: Run native integration (runtime & perf B)
+        if: ${{ matrix.shard == 'integration-runtime-b' }}
         run: |
           set -euo pipefail
-          unit="${{ matrix.shard }}"
-          unit="${unit#bootstrap-}"
+          export TERSUS_VAL_WORKERS=4
+          ./tersus check examples/hello.tersus
+          ./tersus -O1 --freestanding-checked run tests/integration/process_freestanding.tersus
+          ./tersus run tests/integration/process_freestanding.tersus
+          ./tersus -O1 --freestanding-checked run tests/integration/timers_freestanding.tersus
+          ./tersus run tests/integration/timers_freestanding.tersus
+          ./tersus -O1 --freestanding-checked run tests/integration/freestanding_sys.tersus
+          ./tersus -O1 --freestanding-checked run tests/integration/fs_freestanding.tersus
+          ./tersus -O1 --freestanding-checked run tests/integration/env_time_freestanding.tersus alpha "" beta
+          ./tersus run tests/integration/env_time_freestanding.tersus one two
+          ./tersus -O1 --freestanding-checked run tests/integration/pool_freestanding.tersus
+          ./tersus -O1 --freestanding-checked run tests/integration/async_fs_freestanding.tersus
+          ./tersus -O1 --freestanding-checked run tests/integration/os_threads.tersus
+          ./tersus run tests/integration/os_threads.tersus
+          ./tersus run tests/integration/os_threads_posix.tersus
+          ./tersus -O1 --freestanding-checked run tests/integration/native_threads.tersus
+          ./tersus run tests/integration/native_threads.tersus
+          ./tersus -O1 --package-root data="$PWD/lib/data" --package-root parser="$PWD/lib/parser" --freestanding-checked run tests/integration/parser_unicode.tersus
+          ./tersus -O1 --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/elf_audit_test.tersus
+
+  bootstrap-units:
+    name: ${{ matrix.label }}
+    needs: [prepare]
+    if: ${{ needs.prepare.outputs.needs_bootstrap == 'true' }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - unit: compiler
+            label: Cold bootstrap unit (compiler C1)
+          - unit: frontend
+            label: Cold bootstrap unit (frontend F1)
+          - unit: emitter
+            label: Cold bootstrap unit (emitter E1)
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: tersus
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install lld for native test linking
+        run: |
+          if ! command -v ld.lld >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq lld
+          fi
+
+      - name: Download prepared compiler & warm cache artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: native-prepared
+          path: /tmp/native-prepared
+
+      - name: Unpack prepared compiler, runtime seed, validators & std-cache
+        run: |
+          set -euo pipefail
+          rt_pin=$(awk '{print $1; exit}' bootstrap/runtime.sha256)
+          mkdir -p /tmp/native-stage "$HOME/.cache/tersus-seeds" "$HOME/.cache/tersus-native"
+          tar -xf /tmp/native-prepared/native-prepared.tar -C /tmp/native-stage
+          mv /tmp/native-stage/tersus "$PWD/tersus"
+          chmod +x "$PWD/tersus"
+          mv /tmp/native-stage/runtime.ll "$HOME/.cache/tersus-seeds/runtime-${rt_pin}.ll"
+          cp -a /tmp/native-stage/cache/. "$HOME/.cache/tersus-native/"
+          rm -rf /tmp/native-stage /tmp/native-prepared
+          {
+            echo "TERSUS_RUNTIME_SEED_FILE=$HOME/.cache/tersus-seeds/runtime-${rt_pin}.ll"
+            echo "TERSUS_CACHE_DIR=$HOME/.cache/tersus-native"
+            echo "TERSUS_ROOT=$PWD"
+            echo "TERSUS_BIN=$PWD/tersus"
+            echo "TERSUS_VAL_WORKERS=4"
+          } >> "$GITHUB_ENV"
+
+      - name: Cache compiled verdicts per shard (master push)
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/tersus-native/verdicts-*
+          key: native-verdicts-v4-${{ runner.os }}-bootstrap-${{ matrix.unit }}-${{ hashFiles('tersus/bootstrap/*.sha256', 'tersus/lib/**', 'tersus/compiler/**') }}
+          restore-keys: |
+            native-verdicts-v4-${{ runner.os }}-bootstrap-${{ matrix.unit }}-
+
+      - name: Restore compiled verdicts per shard (read-only on PR)
+        if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/master') }}
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/tersus-native/verdicts-*
+          key: native-verdicts-v4-${{ runner.os }}-bootstrap-${{ matrix.unit }}-${{ hashFiles('tersus/bootstrap/*.sha256', 'tersus/lib/**', 'tersus/compiler/**') }}
+          restore-keys: |
+            native-verdicts-v4-${{ runner.os }}-bootstrap-${{ matrix.unit }}-
+
+      - name: Forget restored verdicts on master push
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+        run: rm -rf ~/.cache/tersus-native/verdicts-*
+
+      - name: Emit bootstrap unit IR in parallel across 3 runners
+        run: |
+          set -euo pipefail
+          unit="${{ matrix.unit }}"
           if [ "$unit" = "emitter" ] || [ "$unit" = "frontend" ]; then
             sudo fallocate -l 12G /mnt/tersus-swapfile
             sudo chmod 600 /mnt/tersus-swapfile
@@ -428,17 +570,17 @@ jobs:
           fi
 
       - name: Upload bootstrap unit artifact
-        if: ${{ startsWith(matrix.shard, 'bootstrap-') }}
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.shard }}
+          name: bootstrap-${{ matrix.unit }}
           path: /tmp/boot-unit
           retention-days: 1
 
   bootstrap-verify:
     name: Cold bootstrap fixpoint (C1+F1+E1 == T0, R1 == R0)
     runs-on: ubuntu-latest
-    needs: [native]
+    needs: [prepare, bootstrap-units]
+    if: ${{ needs.prepare.outputs.needs_bootstrap == 'true' }}
     timeout-minutes: 10
     defaults:
       run:
@@ -478,8 +620,28 @@ jobs:
   ci-pass:
     name: CI
     runs-on: ubuntu-latest
-    needs: [prepare, native, bootstrap-verify]
-    if: always()
+    needs: [prepare, native, bootstrap-units, bootstrap-verify]
+    if: ${{ always() && (github.event_name != 'pull_request' || !contains(github.event.pull_request.labels.*.name, 'codex-precheck')) }}
     steps:
-      - name: Require prepare, all native jobs, and bootstrap fixpoint to succeed
-        run: test "${{ needs.prepare.result }}" = "success" && test "${{ needs.native.result }}" = "success" && test "${{ needs.bootstrap-verify.result }}" = "success"
+      - name: Require prepare, all native jobs, and required bootstrap jobs to succeed
+        env:
+          PREPARE_RESULT: ${{ needs.prepare.result }}
+          NATIVE_RESULT: ${{ needs.native.result }}
+          NEEDS_BOOTSTRAP: ${{ needs.prepare.outputs.needs_bootstrap }}
+          BOOTSTRAP_UNITS_RESULT: ${{ needs.bootstrap-units.result }}
+          BOOTSTRAP_VERIFY_RESULT: ${{ needs.bootstrap-verify.result }}
+        run: |
+          set -euo pipefail
+          echo "prepare=$PREPARE_RESULT native=$NATIVE_RESULT needs_bootstrap=$NEEDS_BOOTSTRAP bootstrap-units=$BOOTSTRAP_UNITS_RESULT bootstrap-verify=$BOOTSTRAP_VERIFY_RESULT"
+          test "$PREPARE_RESULT" = "success"
+          test "$NATIVE_RESULT" = "success"
+          if [ "$NEEDS_BOOTSTRAP" = "true" ]; then
+            test "$BOOTSTRAP_UNITS_RESULT" = "success"
+            test "$BOOTSTRAP_VERIFY_RESULT" = "success"
+          elif [ "$NEEDS_BOOTSTRAP" = "false" ]; then
+            test "$BOOTSTRAP_UNITS_RESULT" = "skipped"
+            test "$BOOTSTRAP_VERIFY_RESULT" = "skipped"
+          else
+            echo "Unexpected needs_bootstrap output: '$NEEDS_BOOTSTRAP'" >&2
+            exit 1
+          fi

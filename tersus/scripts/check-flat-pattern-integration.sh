@@ -1,8 +1,58 @@
 #!/usr/bin/env bash
-# Same entrypoint for the compiler & MIR CI bucket and local runs.
+# Same entrypoint for the flat-patterns CI buckets (--part=a / --part=b) and local runs (--part=all).
 set -euo pipefail
 repo=$(cd -- "$(dirname -- "$0")/.." && pwd)
-compiler=$(realpath -- "${1:-$repo/tersus}")
+
+part="all"
+compiler_arg=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --part=*)
+            part="${1#--part=}"
+            shift
+            ;;
+        --part)
+            if [[ $# -lt 2 ]]; then
+                printf 'missing value for --part (expected all, a, or b)\n' >&2
+                exit 2
+            fi
+            part="$2"
+            shift 2
+            ;;
+        --)
+            shift
+            if [[ $# -gt 0 ]]; then
+                if [[ -n "$compiler_arg" || $# -gt 1 ]]; then
+                    printf 'unexpected extra positional arguments: %s\n' "$*" >&2
+                    exit 2
+                fi
+                compiler_arg="$1"
+                shift
+            fi
+            ;;
+        -*)
+            printf 'unknown option: %s\n' "$1" >&2
+            exit 2
+            ;;
+        *)
+            if [[ -n "$compiler_arg" ]]; then
+                printf 'unexpected extra positional argument: %s\n' "$1" >&2
+                exit 2
+            fi
+            compiler_arg="$1"
+            shift
+            ;;
+    esac
+done
+case "$part" in
+    all|a|b) ;;
+    *)
+        printf 'invalid --part value: %s (expected all, a, or b)\n' "$part" >&2
+        exit 2
+        ;;
+esac
+
+compiler=$(realpath -- "${compiler_arg:-$repo/tersus}")
 cd "$repo"
 
 WORK_TMP=$(mktemp -d "${TMPDIR:-/tmp}/tersus-flat-patterns.XXXXXX")
@@ -59,13 +109,15 @@ if [[ ${#matches[@]} -lt 1 ]]; then
     exit 1
 fi
 VAL_BIN=${matches[0]}
-TERSUS_CACHE_DIR="$PROBE_CACHE" "$compiler" proof explain examples/hello.tersus --json >/dev/null
-proof_bins=("$PROBE_CACHE"/validator-proof-checked-*.cert)
-if [[ ${#proof_bins[@]} -ne 1 ]]; then
-    printf 'expected exactly one certified proof diagnostic executable, found %s\n' "${#proof_bins[@]}" >&2
-    exit 1
+if [[ "$part" == "all" || "$part" == "a" ]]; then
+    TERSUS_CACHE_DIR="$PROBE_CACHE" "$compiler" proof explain examples/hello.tersus --json >/dev/null
+    proof_bins=("$PROBE_CACHE"/validator-proof-checked-*.cert)
+    if [[ ${#proof_bins[@]} -ne 1 ]]; then
+        printf 'expected exactly one certified proof diagnostic executable, found %s\n' "${#proof_bins[@]}" >&2
+        exit 1
+    fi
+    python3 tests/integration/validator_proof_diagnostics.py "${proof_bins[0]%.cert}" "$VAL_BIN"
 fi
-python3 tests/integration/validator_proof_diagnostics.py "${proof_bins[0]%.cert}" "$VAL_BIN"
 
 run_zero() {
     local output
@@ -78,116 +130,148 @@ run_zero() {
     fi
 }
 
+run_proj() {
+    local workers="$1"
+    (
+        set -euo pipefail
+        export TERSUS_VALIDATOR_BIN="$VAL_BIN"
+        export TERSUS_VAL_WORKERS="$workers"
+        run_zero "$compiler" -O1 --package-root data="$PWD/lib/data" --package-root mir="$PWD/lib/mir" \
+            --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/flat_pattern_projection.tersus
+    ) > "$WORK_TMP/proj.log" 2>&1
+}
+
+run_rest() {
+    local workers="$1"
+    (
+        set -euo pipefail
+        export TERSUS_VAL_WORKERS="$workers"
+        # Build flat_pattern_codec once and execute the native binary for all 5 modes (default, print, push, read x2).
+        CODEC_BIN="$WORK_TMP/flat_pattern_codec"
+        "$compiler" -O1 --package-root data="$PWD/lib/data" --freestanding-checked build tests/integration/flat_pattern_codec.tersus -o "$CODEC_BIN"
+        run_zero "$CODEC_BIN"
+        for printer in print push; do
+            "$CODEC_BIN" "$printer" > "$WORK_TMP/$printer.stdout"
+            [[ $(tail -n1 "$WORK_TMP/$printer.stdout") == 0 ]]
+            sed '$d' "$WORK_TMP/$printer.stdout" > "$WORK_TMP/$printer.ast"
+        done
+        cmp "$WORK_TMP/print.ast" "$WORK_TMP/push.ast"
+        for printer in print push; do
+            run_zero "$CODEC_BIN" read < "$WORK_TMP/$printer.ast"
+        done
+        for suffix in let letplan whilelet whileletplan scalar or; do
+            for printer in print push; do
+                "$CODEC_BIN" "${printer}-${suffix}" > "$WORK_TMP/${printer}-${suffix}.stdout"
+                [[ $(tail -n1 "$WORK_TMP/${printer}-${suffix}.stdout") == 0 ]]
+                sed '$d' "$WORK_TMP/${printer}-${suffix}.stdout" > "$WORK_TMP/${printer}-${suffix}.ast"
+            done
+            cmp "$WORK_TMP/print-${suffix}.ast" "$WORK_TMP/push-${suffix}.ast"
+            for printer in print push; do
+                run_zero "$CODEC_BIN" "read-${suffix}" < "$WORK_TMP/${printer}-${suffix}.ast"
+            done
+        done
+        run_zero "$compiler" -O1 --package-root data="$PWD/lib/data" --freestanding-checked run tests/integration/flat_coverage_identity.tersus
+        # Two matches survive a reference-widening trial: check each once and reuse it on round two.
+        if ! TERSUS_PROFILE=1 "$compiler" check tests/integration/flat_coverage_rounds.tersus 2>"$WORK_TMP/coverage.profile" ||
+            ! grep -Fx '[PROF:F0] pattern coverage rounds=2 checks=2 hits=2' "$WORK_TMP/coverage.profile"; then
+            cat "$WORK_TMP/coverage.profile" >&2
+            exit 1
+        fi
+        if ! TERSUS_PROFILE=1 "$compiler" check tests/integration/while_let_coverage_rounds.tersus 2>"$WORK_TMP/while_let_coverage.profile" ||
+            ! grep -Fx '[PROF:F0] pattern coverage rounds=2 checks=2 hits=2' "$WORK_TMP/while_let_coverage.profile"; then
+            cat "$WORK_TMP/while_let_coverage.profile" >&2
+            exit 1
+        fi
+        # Verify structural decision DAG emits one body per arm (no arm duplication) and bounded MIR blocks.
+        run_zero "$compiler" -O1 --freestanding-checked run tests/integration/structural_dag_single_body.tersus
+        "$compiler" mir tests/integration/structural_dag_single_body.tersus > "$WORK_TMP/structural_dag.mir"
+        sentinel_calls=$(grep -c 'call const fn "armSentinel"' "$WORK_TMP/structural_dag.mir" || true)
+        classify_blocks=$(awk '/^function "classify" /{in_fn=1} /^end$/{if(in_fn){in_fn=0}} in_fn && /^block /{c++} END{print c+0}' "$WORK_TMP/structural_dag.mir")
+        if [[ "$sentinel_calls" != 5 ]]; then
+            printf 'expected exactly 5 armSentinel calls (1 per arm), found %s\n' "$sentinel_calls" >&2
+            exit 1
+        fi
+        if [[ "$classify_blocks" -le 0 || "$classify_blocks" -gt 48 ]]; then
+            printf 'expected bounded MIR block count in classify (1..48), found %s\n' "$classify_blocks" >&2
+            exit 1
+        fi
+        # Verify nested or-patterns emit ONE shared arm body (zero body duplication) across 4 paths and bounded MIR blocks.
+        run_zero "$compiler" -O1 --freestanding-checked run tests/integration/or_dag_single_body.tersus
+        "$compiler" mir tests/integration/or_dag_single_body.tersus > "$WORK_TMP/or_dag.mir"
+        or_sentinel_calls=$(awk '/^function "fourWay" /{in_fn=1} /^end$/{if(in_fn){in_fn=0}} in_fn && /call const fn "armSentinel"/{c++} END{print c+0}' "$WORK_TMP/or_dag.mir")
+        or_fourway_blocks=$(awk '/^function "fourWay" /{in_fn=1} /^end$/{if(in_fn){in_fn=0}} in_fn && /^block /{c++} END{print c+0}' "$WORK_TMP/or_dag.mir")
+        if [[ "$or_sentinel_calls" != 1 ]]; then
+            printf 'expected exactly 1 armSentinel call in fourWay (single shared body), found %s\n' "$or_sentinel_calls" >&2
+            exit 1
+        fi
+        if [[ "$or_fourway_blocks" -le 0 || "$or_fourway_blocks" -gt 16 ]]; then
+            printf 'expected bounded MIR block count in fourWay (1..16), found %s\n' "$or_fourway_blocks" >&2
+            exit 1
+        fi
+    ) > "$WORK_TMP/rest.log" 2>&1
+}
+
+run_loop() {
+    local workers="$1"
+    (
+        set -euo pipefail
+        export TERSUS_VALIDATOR_BIN="$VAL_BIN"
+        export TERSUS_VAL_WORKERS="$workers"
+        run_zero "$compiler" -O1 --package-root data="$PWD/lib/data" --package-root mir="$PWD/lib/mir" \
+            --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/loop_cutpoint_validation.tersus
+        run_zero "$compiler" -O1 --package-root data="$PWD/lib/data" --package-root mir="$PWD/lib/mir" \
+            --freestanding-checked run tests/integration/loop_exit_metadata.tersus
+        python3 tests/integration/loop_exit_metadata.py "$compiler"
+    ) > "$WORK_TMP/loop.log" 2>&1
+}
+
+run_pat() {
+    local workers="$1"
+    (
+        set -euo pipefail
+        export TERSUS_VAL_WORKERS="$workers"
+        # The ordinary corpus shards do not enable heap checking.
+        "$compiler" --freestanding-checked test --filter flat_owning_view tests/corpus/patterns.tests
+        "$compiler" --freestanding-checked test --filter structural_owning_view tests/corpus/patterns.tests
+        "$compiler" --freestanding-checked test --filter let_else_owning_view tests/corpus/patterns.tests
+        "$compiler" --freestanding-checked test --filter while_let_owning_view tests/corpus/patterns.tests
+        "$compiler" --freestanding-checked test --filter or_pattern_owning_view tests/corpus/patterns.tests
+    ) > "$WORK_TMP/pat.log" 2>&1
+}
+
 # Run the heavy compiler+MIR fixtures and codec/coverage/corpus checks in parallel,
 # keeping per-subshell validator concurrency bounded so 4-core CI runners do not thrash.
-(
-    set -euo pipefail
-    export TERSUS_VALIDATOR_BIN="$VAL_BIN"
-    export TERSUS_VAL_WORKERS=2
-    run_zero "$compiler" -O1 --package-root data="$PWD/lib/data" --package-root mir="$PWD/lib/mir" \
-        --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/flat_pattern_projection.tersus
-) > "$WORK_TMP/proj.log" 2>&1 &
-p_proj=$!
-
-(
-    set -euo pipefail
-    export TERSUS_VAL_WORKERS=1
-    # Build flat_pattern_codec once and execute the native binary for all 5 modes (default, print, push, read x2).
-    CODEC_BIN="$WORK_TMP/flat_pattern_codec"
-    "$compiler" -O1 --package-root data="$PWD/lib/data" --freestanding-checked build tests/integration/flat_pattern_codec.tersus -o "$CODEC_BIN"
-    run_zero "$CODEC_BIN"
-    for printer in print push; do
-        "$CODEC_BIN" "$printer" > "$WORK_TMP/$printer.stdout"
-        [[ $(tail -n1 "$WORK_TMP/$printer.stdout") == 0 ]]
-        sed '$d' "$WORK_TMP/$printer.stdout" > "$WORK_TMP/$printer.ast"
-    done
-    cmp "$WORK_TMP/print.ast" "$WORK_TMP/push.ast"
-    for printer in print push; do
-        run_zero "$CODEC_BIN" read < "$WORK_TMP/$printer.ast"
-    done
-    for suffix in let letplan whilelet whileletplan scalar or; do
-        for printer in print push; do
-            "$CODEC_BIN" "${printer}-${suffix}" > "$WORK_TMP/${printer}-${suffix}.stdout"
-            [[ $(tail -n1 "$WORK_TMP/${printer}-${suffix}.stdout") == 0 ]]
-            sed '$d' "$WORK_TMP/${printer}-${suffix}.stdout" > "$WORK_TMP/${printer}-${suffix}.ast"
-        done
-        cmp "$WORK_TMP/print-${suffix}.ast" "$WORK_TMP/push-${suffix}.ast"
-        for printer in print push; do
-            run_zero "$CODEC_BIN" "read-${suffix}" < "$WORK_TMP/${printer}-${suffix}.ast"
-        done
-    done
-    run_zero "$compiler" -O1 --package-root data="$PWD/lib/data" --freestanding-checked run tests/integration/flat_coverage_identity.tersus
-    # Two matches survive a reference-widening trial: check each once and reuse it on round two.
-    if ! TERSUS_PROFILE=1 "$compiler" check tests/integration/flat_coverage_rounds.tersus 2>"$WORK_TMP/coverage.profile" ||
-        ! grep -Fx '[PROF:F0] pattern coverage rounds=2 checks=2 hits=2' "$WORK_TMP/coverage.profile"; then
-        cat "$WORK_TMP/coverage.profile" >&2
-        exit 1
-    fi
-    if ! TERSUS_PROFILE=1 "$compiler" check tests/integration/while_let_coverage_rounds.tersus 2>"$WORK_TMP/while_let_coverage.profile" ||
-        ! grep -Fx '[PROF:F0] pattern coverage rounds=2 checks=2 hits=2' "$WORK_TMP/while_let_coverage.profile"; then
-        cat "$WORK_TMP/while_let_coverage.profile" >&2
-        exit 1
-    fi
-    # Verify structural decision DAG emits one body per arm (no arm duplication) and bounded MIR blocks.
-    run_zero "$compiler" -O1 --freestanding-checked run tests/integration/structural_dag_single_body.tersus
-    "$compiler" mir tests/integration/structural_dag_single_body.tersus > "$WORK_TMP/structural_dag.mir"
-    sentinel_calls=$(grep -c 'call const fn "armSentinel"' "$WORK_TMP/structural_dag.mir" || true)
-    classify_blocks=$(awk '/^function "classify" /{in_fn=1} /^end$/{if(in_fn){in_fn=0}} in_fn && /^block /{c++} END{print c+0}' "$WORK_TMP/structural_dag.mir")
-    if [[ "$sentinel_calls" != 5 ]]; then
-        printf 'expected exactly 5 armSentinel calls (1 per arm), found %s\n' "$sentinel_calls" >&2
-        exit 1
-    fi
-    if [[ "$classify_blocks" -le 0 || "$classify_blocks" -gt 48 ]]; then
-        printf 'expected bounded MIR block count in classify (1..48), found %s\n' "$classify_blocks" >&2
-        exit 1
-    fi
-    # Verify nested or-patterns emit ONE shared arm body (zero body duplication) across 4 paths and bounded MIR blocks.
-    run_zero "$compiler" -O1 --freestanding-checked run tests/integration/or_dag_single_body.tersus
-    "$compiler" mir tests/integration/or_dag_single_body.tersus > "$WORK_TMP/or_dag.mir"
-    or_sentinel_calls=$(awk '/^function "fourWay" /{in_fn=1} /^end$/{if(in_fn){in_fn=0}} in_fn && /call const fn "armSentinel"/{c++} END{print c+0}' "$WORK_TMP/or_dag.mir")
-    or_fourway_blocks=$(awk '/^function "fourWay" /{in_fn=1} /^end$/{if(in_fn){in_fn=0}} in_fn && /^block /{c++} END{print c+0}' "$WORK_TMP/or_dag.mir")
-    if [[ "$or_sentinel_calls" != 1 ]]; then
-        printf 'expected exactly 1 armSentinel call in fourWay (single shared body), found %s\n' "$or_sentinel_calls" >&2
-        exit 1
-    fi
-    if [[ "$or_fourway_blocks" -le 0 || "$or_fourway_blocks" -gt 16 ]]; then
-        printf 'expected bounded MIR block count in fourWay (1..16), found %s\n' "$or_fourway_blocks" >&2
-        exit 1
-    fi
-) > "$WORK_TMP/rest.log" 2>&1 &
-p_rest=$!
-
-(
-    set -euo pipefail
-    export TERSUS_VALIDATOR_BIN="$VAL_BIN"
-    export TERSUS_VAL_WORKERS=2
-    run_zero "$compiler" -O1 --package-root data="$PWD/lib/data" --package-root mir="$PWD/lib/mir" \
-        --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/loop_cutpoint_validation.tersus
-    run_zero "$compiler" -O1 --package-root data="$PWD/lib/data" --package-root mir="$PWD/lib/mir" \
-        --freestanding-checked run tests/integration/loop_exit_metadata.tersus
-    python3 tests/integration/loop_exit_metadata.py "$compiler"
-) > "$WORK_TMP/loop.log" 2>&1 &
-p_loop=$!
-
-(
-    set -euo pipefail
-    export TERSUS_VAL_WORKERS=1
-    # The ordinary corpus shards do not enable heap checking.
-    "$compiler" --freestanding-checked test --filter flat_owning_view tests/corpus/patterns.tests
-    "$compiler" --freestanding-checked test --filter structural_owning_view tests/corpus/patterns.tests
-    "$compiler" --freestanding-checked test --filter let_else_owning_view tests/corpus/patterns.tests
-    "$compiler" --freestanding-checked test --filter while_let_owning_view tests/corpus/patterns.tests
-    "$compiler" --freestanding-checked test --filter or_pattern_owning_view tests/corpus/patterns.tests
-) > "$WORK_TMP/pat.log" 2>&1 &
-p_pat=$!
-
 fail=0
-wait "$p_proj" || fail=1
-wait "$p_rest" || fail=1
-wait "$p_loop" || fail=1
-wait "$p_pat" || fail=1
-cat "$WORK_TMP/rest.log"
-cat "$WORK_TMP/pat.log"
-cat "$WORK_TMP/proj.log"
-cat "$WORK_TMP/loop.log"
+case "$part" in
+    all)
+        run_proj 2 & p_proj=$!
+        run_rest 1 & p_rest=$!
+        run_loop 2 & p_loop=$!
+        run_pat 1 & p_pat=$!
+        wait "$p_proj" || fail=1
+        wait "$p_rest" || fail=1
+        wait "$p_loop" || fail=1
+        wait "$p_pat" || fail=1
+        cat "$WORK_TMP/rest.log"
+        cat "$WORK_TMP/pat.log"
+        cat "$WORK_TMP/proj.log"
+        cat "$WORK_TMP/loop.log"
+        ;;
+    a)
+        run_proj 3 & p_proj=$!
+        run_pat 1 & p_pat=$!
+        wait "$p_proj" || fail=1
+        wait "$p_pat" || fail=1
+        cat "$WORK_TMP/pat.log"
+        cat "$WORK_TMP/proj.log"
+        ;;
+    b)
+        run_rest 2 & p_rest=$!
+        run_loop 2 & p_loop=$!
+        wait "$p_rest" || fail=1
+        wait "$p_loop" || fail=1
+        cat "$WORK_TMP/rest.log"
+        cat "$WORK_TMP/loop.log"
+        ;;
+esac
 exit "$fail"
