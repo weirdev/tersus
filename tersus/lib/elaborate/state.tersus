@@ -1,6 +1,6 @@
 import std::core::storage { listPopValue };
 import std::core::types { Option };
-import data::ast::ast { AstBounds, AstName, AstNode, AstWherePred, AstWherePreds };
+import data::ast::ast { AstBounds, AstName, AstNode, AstTypes, AstValidations, AstWherePred, AstWherePreds };
 import data::meta::meta { Span, mirModelAttr };
 import data::defs::defs { DefEntry, FnTraitKind, ModelKind, modelKindFromWord };
 import data::codec::codec { ClosureMode, closureModeTag, catStrS, catSStr, FnContract, Token, Type, WordKind, IntKind, wordKindFromName, wordKindSigned, wordKindName, wordKindTag, wordKindFromTag, wordKindToIntKind, wordSpecName, primitiveFromName, catStrings, countAt, fnClausesAt, namesAt, parseInt, pushIntDigits, pushQuotedBytes, renderFnClauses, tokenize, boxedClosureKey, boxedClosureInSpan, isLifetimeParamName, isRegionParamName, regionParamBase, isInterfaceParamName, interfaceParamBase, FloatKind, floatKindFromName, floatKindIsRaw, floatKindName, floatKindTag, floatKindFromTag };
@@ -529,6 +529,7 @@ struct St {
     pub defQueue: List<String>,
     pub defChecking: Bool,
     pub hasGenericAsync: Bool,
+    pub checkedAsyncFnSeen: Bool,
     pub defAddedStubKeys: List<String>,
     pub defAddedCallKeys: List<String>,
     pub defAddedRefKeys: List<String>,
@@ -722,6 +723,7 @@ fn copyState(st: &St) -> St ~ {
         defQueue: clone(st.defQueue),
         defChecking: clone(st.defChecking),
         hasGenericAsync: st.hasGenericAsync,
+        checkedAsyncFnSeen: st.checkedAsyncFnSeen,
         defAddedStubKeys: clone(st.defAddedStubKeys),
         defAddedCallKeys: clone(st.defAddedCallKeys),
         defAddedRefKeys: clone(st.defAddedRefKeys),
@@ -2604,12 +2606,36 @@ fn renderArgText(st: &St, a: Int) -> String ~ {
     return render(st, a);
 };
 
-fn projCanonicalInner(st: &St, t: Int) -> String ~ {
+fn renderProjArgMir(st: &St, t: Int) -> String ~ {
+    r = resolve(st, t);
+    x = tyAt(st, r);
+    if x.kind = TyKind::Param { return clone(x.name); };
+    if x.kind = TyKind::Proj { return projCanonicalInnerGo(st, r, true); };
+    if x.kind = TyKind::Named {
+        if size(&x.args) = 0 { return clone(x.name); };
+        parts = [];
+        for ai in 0..size(&x.args) {
+            aId = get(&x.args, ai);
+            if !isLifetime(st, aId) && !isImplicitRenderRegion(st, aId) {
+                parts.push(renderProjArgMir(st, aId));
+            };
+        };
+        if size(&parts) = 0 { return clone(x.name); };
+        return catStrings(catSStr(clone(x.name), "<"), catSStr(joinWith(&parts, ", "), ">"));
+    };
+    if x.kind = TyKind::Tuple {
+        parts = [];
+        for ai in 0..size(&x.args) { parts.push(renderProjArgMir(st, get(&x.args, ai))); };
+        return catStrings(catStrS("(", joinWith(&parts, ", ")), String::fromStr(")"));
+    };
+    return render(st, r);
+};
+fn projCanonicalInnerGo(st: &St, t: Int, dropLifetimes: Bool) -> String ~ {
     r = resolve(st, t);
     x = tyAt(st, r);
     if x.kind = TyKind::Param { return clone(x.name); };
     if x.kind = TyKind::Proj && size(&x.args) > 0 {
-        sText = projCanonicalInner(st, get(&x.args, 0));
+        sText = projCanonicalInnerGo(st, get(&x.args, 0), dropLifetimes);
         tr = if size(&x.types) > 0 { clone(get(&x.types, 0)) } else { String::new() };
         nTr = if size(&x.sizes) > 0 { parseIntCount(get(&x.sizes, 0)) } else { 0 };
         if nTr < 0 { nTr = 0; };
@@ -2617,9 +2643,16 @@ fn projCanonicalInner(st: &St, t: Int) -> String ~ {
             tParts = [];
             for ti in 0..nTr {
                 tIdx = 1 + ti;
-                if tIdx >= 0 && tIdx < size(&x.args) { tParts.push(renderArgText(st, get(&x.args, tIdx))); };
+                if tIdx >= 0 && tIdx < size(&x.args) {
+                    taId = get(&x.args, tIdx);
+                    if !dropLifetimes || !isLifetime(st, taId) {
+                        tParts.push(if dropLifetimes { renderProjArgMir(st, taId) } else { renderArgText(st, taId) });
+                    };
+                };
             };
-            tr = catStrings(catSStr(tr, "<"), catSStr(joinWith(&tParts, ", "), ">"));
+            if size(&tParts) > 0 {
+                tr = catStrings(catSStr(tr, "<"), catSStr(joinWith(&tParts, ", "), ">"));
+            };
         };
         baseS = if size(tr.bytes) > 0 {
             catStrings(catSStr(catStrings(catSStr(catStrS("<", sText), " as "), tr), ">::"), clone(x.name))
@@ -2630,19 +2663,36 @@ fn projCanonicalInner(st: &St, t: Int) -> String ~ {
         if startA >= 0 && startA < size(&x.args) {
             aParts = [];
             for ai in startA..size(&x.args) {
-                if ai >= 0 && ai < size(&x.args) { aParts.push(renderArgText(st, get(&x.args, ai))); };
+                if ai >= 0 && ai < size(&x.args) {
+                    aaId = get(&x.args, ai);
+                    if !dropLifetimes || !isLifetime(st, aaId) {
+                        aParts.push(renderArgText(st, aaId));
+                    };
+                };
             };
-            return catStrings(catSStr(baseS, "<"), catSStr(joinWith(&aParts, ", "), ">"));
+            if size(&aParts) > 0 {
+                return catStrings(catSStr(baseS, "<"), catSStr(joinWith(&aParts, ", "), ">"));
+            };
         };
         return baseS;
     };
     return renderArgText(st, r);
+};
+fn projCanonicalInner(st: &St, t: Int) -> String ~ {
+    return projCanonicalInnerGo(st, t, false);
 };
 fn projOwnerKey(st: &St, t: Int) -> String ~ {
     r = resolve(st, t);
     x = tyAt(st, r);
     if x.kind = TyKind::Param { return clone(x.name); };
     if x.kind = TyKind::Proj { return catStrS("$proj ", projCanonicalInner(st, r)); };
+    return render(st, r);
+};
+fn projNonDropKey(st: &St, t: Int) -> String ~ {
+    r = resolve(st, t);
+    x = tyAt(st, r);
+    if x.kind = TyKind::Param { return clone(x.name); };
+    if x.kind = TyKind::Proj { return catStrS("$proj ", projCanonicalInnerGo(st, r, true)); };
     return render(st, r);
 };
 fn tyContainsVar(st: &St, t: Int) -> Bool ~ {
@@ -2990,7 +3040,164 @@ fn specsSatisfyTraitInState(st: &mut St, trName: &String, owner: &String, r: Int
         let emptyV: List<Int> = [];
         if implBoundsMetInState(st, trName, owner, &emptyN, &emptyV, sysReg, scopedLt, depth - 1, stack, fuel) { return true; };
     };
+    if protocolIs(st, "LinearFuture", trName) && size(wantedArgs) = 0 && futureBridgeEligible(st) {
+        if ownerHasLinearFutureBridge(st, owner) {
+            fProtoB = protocolName(st, "Future");
+            return specsSatisfyTraitInState(st, &fProtoB, owner, r, wantedArgs, isRigidOwner, sysReg, scopedLt, depth, stack, fuel);
+        };
+    };
     return false;
+};
+fn traitMethodParam1IsSharedRef(st: &St, trName: &String, methName: &String) -> Bool ~ {
+    tfIdx = st.traitFns.lookupIndex(trName);
+    if tfIdx < 0 { return false; };
+    fIds = st.traitFns.valueRefAt(tfIdx);
+    for i in 0..size(*fIds) {
+        if i < size(*fIds) {
+            fid = get(*fIds, i);
+            if fid >= 0 && fid < size(&st.nodes) {
+                fnNd = &get(st.nodes, fid);
+                if *fnNd is AstNode::TraitFn {
+                    tf = ((*fnNd) as AstNode::TraitFn).value;
+                    if stateNameText(&st.nodes, tf.n) = *methName {
+                        if tf.sig >= 0 && tf.sig < size(&st.nodes) {
+                            sn = &get(st.nodes, tf.sig);
+                            if *sn is AstNode::Signature {
+                                tsCur = ((*sn) as AstNode::Signature).value.ts;
+                                if tsCur >= 0 && tsCur < size(&st.nodes) {
+                                    tn0 = &get(st.nodes, tsCur);
+                                    if *tn0 is AstNode::Types {
+                                        tv0 = ((*tn0) as AstNode::Types).value;
+                                        if tv0 is AstTypes::Cons {
+                                            ts1 = (tv0 as AstTypes::Cons).tail;
+                                            if ts1 >= 0 && ts1 < size(&st.nodes) {
+                                                tn1 = &get(st.nodes, ts1);
+                                                if *tn1 is AstNode::Types {
+                                                    tv1 = ((*tn1) as AstNode::Types).value;
+                                                    if tv1 is AstTypes::Cons {
+                                                        h1 = (tv1 as AstTypes::Cons).head;
+                                                        if h1 >= 0 && h1 < size(&st.nodes) {
+                                                            tyN = &get(st.nodes, h1);
+                                                            if *tyN is AstNode::Type {
+                                                                return ((*tyN) as AstNode::Type).value is Type::TRef;
+                                                            };
+                                                        };
+                                                    };
+                                                };
+                                            };
+                                        };
+                                    };
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return false;
+};
+fn modulePrefixOf(s: &String) -> String ~ {
+    n = size(&s.bytes);
+    i = n;
+    while i > 0 [{ affirm i >= 0; affirm i <= n; affirm n = size(s.bytes); }] shrinks i {
+        if toInt(get(&s.bytes, i - 1)) = 36 {
+            let out: List<Byte> = [];
+            j = 0;
+            while j < i - 1 [{ affirm j >= 0; affirm i - 1 <= size(s.bytes); }] shrinks (i - 1) - j {
+                out.push(get(&s.bytes, j));
+                j = j + 1;
+            };
+            return String { bytes: out };
+        };
+        i = i - 1;
+    };
+    return String::new();
+};
+fn ownerHasLinearFutureBridge(st: &St, owner: &String) -> Bool ~ {
+    if owner.startsWith("$param ") || owner.startsWith("$proj ") { return true; };
+    lfProto = protocolName(st, "LinearFuture");
+    if size(&lfProto.bytes) = 0 { return false; };
+    return st.impls.contains(StrPair { a: lfProto.asStr(), b: owner.asStr() });
+};
+fn traitMethodIsUnconstrainedContract(st: &St, trName: &String, methName: &String) -> Bool ~ {
+    tfIdx = st.traitFns.lookupIndex(trName);
+    if tfIdx < 0 { return false; };
+    fIds = st.traitFns.valueRefAt(tfIdx);
+    if size(*fIds) != 1 { return false; };
+    fid = get(*fIds, 0);
+    if fid < 0 || fid >= size(&st.nodes) { return false; };
+    fnNd = &get(st.nodes, fid);
+    if !(*fnNd is AstNode::TraitFn) { return false; };
+    tf = ((*fnNd) as AstNode::TraitFn).value;
+    if !stateNameText(&st.nodes, tf.n).eqStr(methName.asStr()) { return false; };
+    if tf.isGhost || tf.hasDefault { return false; };
+    // Check ins/outs/wh are empty
+    if tf.ins >= 0 && tf.ins < size(&st.nodes) {
+        inNd = &get(st.nodes, tf.ins);
+        if *inNd is AstNode::Validations && (((*inNd) as AstNode::Validations).value is AstValidations::Cons) { return false; };
+    };
+    if tf.outs >= 0 && tf.outs < size(&st.nodes) {
+        outNd = &get(st.nodes, tf.outs);
+        if *outNd is AstNode::Validations && (((*outNd) as AstNode::Validations).value is AstValidations::Cons) { return false; };
+    };
+    if tf.wh >= 0 && tf.wh < size(&st.nodes) {
+        whNd = &get(st.nodes, tf.wh);
+        if *whNd is AstNode::WherePreds && (((*whNd) as AstNode::WherePreds).value is AstWherePreds::Cons) { return false; };
+    };
+    return true;
+};
+fn futureBridgeEligible(st: &St) -> Bool ~ {
+    fProto = protocolName(st, "Future");
+    if size(&fProto.bytes) = 0 { return false; };
+    lfProto = protocolName(st, "LinearFuture");
+    if size(&lfProto.bytes) = 0 { return false; };
+    pProto = protocolName(st, "Poll");
+    if size(&pProto.bytes) = 0 { return false; };
+    lpProto = protocolName(st, "LinearPoll");
+    if size(&lpProto.bytes) = 0 { return false; };
+    cProto = protocolName(st, "Context");
+    if size(&cProto.bytes) = 0 { return false; };
+    if modulePrefixOf(&fProto) != modulePrefixOf(&lfProto) { return false; };
+    fTpIdx = st.traitParams.lookupIndex(&fProto);
+    if fTpIdx >= 0 && size(st.traitParams.valueRefAt(fTpIdx)) > 0 { return false; };
+    lfTpIdx = st.traitParams.lookupIndex(&lfProto);
+    if lfTpIdx >= 0 && size(st.traitParams.valueRefAt(lfTpIdx)) > 0 { return false; };
+    lfSupIdx = st.traitSupers.lookupIndex(&lfProto);
+    if lfSupIdx >= 0 && size(st.traitSupers.valueRefAt(lfSupIdx)) > 0 { return false; };
+    lfWhNode = HashMap::lookup(&st.traitWhere, &lfProto, 0 - 1);
+    if lfWhNode >= 0 && lfWhNode < size(&st.nodes) {
+        lwn = &get(st.nodes, lfWhNode);
+        if *lwn is AstNode::WherePreds && (((*lwn) as AstNode::WherePreds).value is AstWherePreds::Cons) { return false; };
+    };
+    if !traitImpliesDropInState(st, &fProto, 16) { return false; };
+    outNmF = String::fromStr("Output");
+    if !traitAssocRelaxedDropGo(st, &lfProto, &outNmF, 1) { return false; };
+    if !traitAssocRelaxedDropGo(st, &fProto, &outNmF, 1) { return false; };
+    mPoll = String::fromStr("poll");
+    if !traitMethodParam1IsSharedRef(st, &fProto, &mPoll) { return false; };
+    mPollLin = String::fromStr("pollLinear");
+    if !traitMethodParam1IsSharedRef(st, &lfProto, &mPollLin) { return false; };
+    if !traitMethodIsUnconstrainedContract(st, &lfProto, &mPollLin) { return false; };
+    return true;
+};
+fn traitLookupMergeWithBridge(st: &St, cur: TraitLookup, next: TraitLookup) -> TraitLookup ~ {
+    if (cur is TraitLookup::Found) && (next is TraitLookup::Found) {
+        cName = (cur as TraitLookup::Found).name;
+        nName = (next as TraitLookup::Found).name;
+        if cName = nName { return TraitLookup::Found { name: cName }; };
+        if futureBridgeEligible(st) {
+            cIsF = protocolIs(st, "Future", &cName);
+            cIsL = protocolIs(st, "LinearFuture", &cName);
+            nIsF = protocolIs(st, "Future", &nName);
+            nIsL = protocolIs(st, "LinearFuture", &nName);
+            if (cIsF && nIsL) || (cIsL && nIsF) {
+                return TraitLookup::Found { name: protocolName(st, "Future") };
+            };
+        };
+        return TraitLookup::Ambiguous;
+    };
+    return traitLookupMerge(cur, next);
 };
 fn isDropBoundName(st: &St, name: &String) -> Bool ~ {
     if (*name).eqStr("$Drop") { return true; };
@@ -3021,6 +3228,77 @@ fn traitImpliesDropInState(st: &St, trName: &String, depth: Int) -> Bool ~ {
         whNode = *st.traitWhere.valueRefAt(whIdx);
         for wsup in stateWhereSelfSupers(&st.nodes, whNode) {
             if traitImpliesDropInState(st, &wsup, depth - 1) { return true; };
+        };
+    };
+    return false;
+};
+fn assocBoundsRelaxedDrop(nodes: &List<AstNode>, boundsNode: Int) -> Bool ~ {
+    cur = boundsNode;
+    while cur >= 0 && cur < size(nodes) [{ }] ~ {
+        nd = &get(*nodes, cur);
+        if *nd is AstNode::Bounds {
+            bv = ((*nd) as AstNode::Bounds).value;
+            match bv {
+                AstBounds::End => { return false; },
+                AstBounds::Cons { head: h, tail: t } => {
+                    if h >= 0 && h < size(nodes) {
+                        hn = &get(*nodes, h);
+                        if *hn is AstNode::Bound {
+                            bn = ((*hn) as AstNode::Bound).value;
+                            if stateNameText(nodes, bn.n).startsWith("?") { return true; };
+                        };
+                    };
+                    cur = t;
+                },
+            };
+        } else {
+            return false;
+        };
+    };
+    return false;
+};
+fn traitAssocRelaxedDropGo(st: &St, trName: &String, assocName: &String, depth: Int) -> Bool ~ {
+    if depth <= 0 || size(&trName.bytes) = 0 { return false; };
+    taIdx = st.traitAssocTypes.lookupIndex(trName);
+    if taIdx >= 0 {
+        taList = st.traitAssocTypes.valueRefAt(taIdx);
+        for i in 0..size(*taList) {
+            if i < size(*taList) {
+                ta = &get(*taList, i);
+                if (*ta).name = *assocName {
+                    return assocBoundsRelaxedDrop(&st.nodes, (*ta).boundsNode);
+                };
+            };
+        };
+    };
+    sIdx = st.traitSupers.lookupIndex(trName);
+    if sIdx >= 0 {
+        sups = st.traitSupers.valueRefAt(sIdx);
+        for i in 0..size(*sups) {
+            if i < size(*sups) && traitAssocRelaxedDropGo(st, &(*(&get(*sups, i))).name, assocName, depth - 1) { return true; };
+        };
+    };
+    return false;
+};
+fn projAssocRelaxedDrop(st: &St, projTy: Int) -> Bool ~ {
+    r = resolve(st, projTy);
+    if r < 0 || r >= size(&st.tys) { return false; };
+    x = &get(st.tys, r);
+    if (*x).kind != TyKind::Proj { return false; };
+    assocName = &(*x).name;
+    if size(&(*x).types) > 0 {
+        trName = &get((*x).types, 0);
+        if size(&(*trName).bytes) > 0 {
+            return traitAssocRelaxedDropGo(st, trName, assocName, 16);
+        };
+    };
+    if size(&(*x).args) > 0 {
+        ownerKey = projOwnerKey(st, get((*x).args, 0));
+        for ai in 0..size(&st.activeBounds) {
+            if ai < size(&st.activeBounds) {
+                ab = &get(st.activeBounds, ai);
+                if (*ab).p = ownerKey && traitAssocRelaxedDropGo(st, &(*ab).n, assocName, 16) { return true; };
+            };
         };
     };
     return false;
@@ -3142,6 +3420,104 @@ fn ownsHeapInState(st: &mut St, t0: Int, seen: &mut HashSet<String>, depth: Int)
     };
     return false;
 };
+fn trimBytesRange(s: &String, lo0: Int, hi0: Int) -> String ~ {
+    n = size(&s.bytes);
+    lo = if lo0 < 0 { 0 } else if lo0 > n { n } else { lo0 };
+    hi = if hi0 < lo { lo } else if hi0 > n { n } else { hi0 };
+    while lo < hi [{ affirm lo >= 0; affirm hi <= size(s.bytes); }] shrinks hi - lo {
+        c = toInt(get(&s.bytes, lo));
+        if c = 32 || c = 9 || c = 10 || c = 13 { lo = lo + 1; } else { break; };
+    };
+    while hi > lo [{ affirm lo >= 0; affirm hi <= size(s.bytes); }] shrinks hi - lo {
+        c = toInt(get(&s.bytes, hi - 1));
+        if c = 32 || c = 9 || c = 10 || c = 13 { hi = hi - 1; } else { break; };
+    };
+    let out: List<Byte> = [];
+    i = lo;
+    while i < hi [{ affirm i >= 0; affirm hi <= size(s.bytes); }] shrinks hi - i {
+        out.push(get(&s.bytes, i));
+        i = i + 1;
+    };
+    return String { bytes: out };
+};
+fn parseInstanceTyIn(st: &mut St, raw: &String, depth: Int) -> Int writes(st) ~ {
+    if depth <= 0 { return 0 - 1; };
+    s = trimBytesRange(raw, 0, size(&raw.bytes));
+    n = size(&s.bytes);
+    if n = 0 { return 0 - 1; };
+    if s.eqStr("Int") { d0 = addTyIn(st, Ty { kind: TyKind::Int, name: String::new(), args: [], n: 0, flag: false, sizes: [], types: [] }); return st.ty; };
+    if s.eqStr("Bool") { d0 = addTyIn(st, Ty { kind: TyKind::Bool, name: String::new(), args: [], n: 0, flag: false, sizes: [], types: [] }); return st.ty; };
+    if s.eqStr("Byte") { d0 = addTyIn(st, Ty { kind: TyKind::Byte, name: String::new(), args: [], n: 0, flag: false, sizes: [], types: [] }); return st.ty; };
+    if s.startsWith("&") { d0 = addTyIn(st, Ty { kind: TyKind::Ref, name: String::new(), args: [], n: 0, flag: false, sizes: [], types: [] }); return st.ty; };
+    lt = indexOfByteIn(&s, 60);
+    if lt < 0 {
+        d0 = addTyIn(st, Ty { kind: TyKind::Named, name: s, args: [], n: 0, flag: false, sizes: [], types: [] });
+        return st.ty;
+    };
+    if lt = 0 || toInt(get(&s.bytes, n - 1)) != 62 { return 0 - 1; };
+    base = trimBytesRange(&s, 0, lt);
+    let args: List<Int> = [];
+    curStart = lt + 1;
+    angle = 0;
+    i = lt + 1;
+    while i < n - 1 [{ affirm i >= 0; affirm n = size(s.bytes); }] shrinks n - i {
+        c = toInt(get(&s.bytes, i));
+        if c = 60 || c = 40 || c = 91 { angle = angle + 1; }
+        else if c = 62 || c = 41 || c = 93 { if angle > 0 { angle = angle - 1; }; }
+        else if c = 44 && angle = 0 {
+            part = trimBytesRange(&s, curStart, i);
+            aTy = parseInstanceTyIn(st, &part, depth - 1);
+            if aTy < 0 { return 0 - 1; };
+            args.push(aTy);
+            curStart = i + 1;
+        };
+        i = i + 1;
+    };
+    lastPart = trimBytesRange(&s, curStart, n - 1);
+    if size(&lastPart.bytes) > 0 {
+        aTyL = parseInstanceTyIn(st, &lastPart, depth - 1);
+        if aTyL < 0 { return 0 - 1; };
+        args.push(aTyL);
+    };
+    dN = addTyIn(st, Ty { kind: TyKind::Named, name: base, args: args, n: 0, flag: false, sizes: [], types: [] });
+    return st.ty;
+};
+fn variantOwnerPrefixOf(vFull: &String) -> String ~ {
+    n = size(&vFull.bytes);
+    i = n;
+    while i >= 2 [{ affirm i >= 0; affirm i <= n; affirm n = size(vFull.bytes); }] shrinks i {
+        if toInt(get(&vFull.bytes, i - 2)) = 58 && toInt(get(&vFull.bytes, i - 1)) = 58 {
+            return trimBytesRange(vFull, 0, i - 2);
+        };
+        i = i - 1;
+    };
+    return String::new();
+};
+fn isDroppableVariantInState(st: &mut St, r: Int, name: &String, args: &List<Int>, depth: Int, seen: &mut HashSet<String>, stack: &List<String>, fuel: Int) -> Bool writes(st, seen) ~ {
+    vKey = if size(args) > 0 { instanceName(st, r) } else { clone(*name) };
+    if HashSet::contains(seen, &vKey) { return true; };
+    seen.insert(clone(vKey));
+    cIdx = st.ctors.lookupIndex(&vKey);
+    if cIdx >= 0 && cIdx < st.ctors.size() {
+        ci = st.ctors.valueRefAt(cIdx);
+        ownerBase = baseNameOf(&(*ci).owner).toString();
+        if HashSet::contains(&st.linearTypes, &ownerBase) { return false; };
+        if HashSet::contains(&st.drops, &ownerBase) || HashSet::contains(&st.pendingDrops, &ownerBase) { return true; };
+        fts = clone((*ci).types);
+        for fi in 0..size(&fts) {
+            if fi < size(&fts) && !isDroppableInState(st, get(&fts, fi), depth - 1, seen, stack, fuel) { return false; };
+        };
+        return true;
+    };
+    ownPref = variantOwnerPrefixOf(&vKey);
+    if size(&ownPref.bytes) > 0 {
+        enumTy = parseInstanceTyIn(st, &ownPref, 16);
+        if enumTy >= 0 {
+            return isDroppableInState(st, enumTy, depth - 1, seen, stack, fuel);
+        };
+    };
+    return false;
+};
 fn isDroppableInState(st: &mut St, t0: Int, depth: Int, seen: &mut HashSet<String>, stack: &List<String>, fuel: Int) -> Bool writes(st, seen) ~ {
     if depth <= 0 { return false; };
     r = resolve(st, t0);
@@ -3192,7 +3568,7 @@ fn isDroppableInState(st: &mut St, t0: Int, depth: Int, seen: &mut HashSet<Strin
         };
         okKey = projOwnerKey(st, r);
         if paramHasDropOrCopyInState(st, &okKey) { return true; };
-        return true;
+        return !projAssocRelaxedDrop(st, r);
     };
     if x.kind = TyKind::Named {
         if HashSet::contains(&st.linearTypes, &x.name) { return false; };
@@ -3234,22 +3610,26 @@ fn isDroppableInState(st: &mut St, t0: Int, depth: Int, seen: &mut HashSet<Strin
             };
             return true;
         };
+        colonPosN = indexOfByteIn(&x.name, 58);
+        if colonPosN > 0 && colonPosN + 1 < size(&x.name.bytes) && toInt(get(&x.name.bytes, colonPosN + 1)) = 58 {
+            ownerBaseN = baseNameOf(&x.name).toString();
+            cpN = indexOfByteIn(&ownerBaseN, 58);
+            if cpN > 0 && cpN <= size(&ownerBaseN.bytes) {
+                let obN: List<Byte> = [];
+                oiN = 0;
+                while oiN < cpN [{ affirm oiN >= 0; affirm cpN <= size(ownerBaseN.bytes); }] shrinks cpN - oiN {
+                    obN.push(get(&ownerBaseN.bytes, oiN));
+                    oiN = oiN + 1;
+                };
+                ownerBaseN = String { bytes: obN };
+            };
+            dAtVN = addTyIn(st, Ty { kind: TyKind::Named, name: ownerBaseN, args: clone(x.args), n: 0, flag: false, sizes: [], types: [] });
+            return isDroppableInState(st, st.ty, depth - 1, seen, stack, fuel);
+        };
         return false;
     };
     if x.kind = TyKind::Variant {
-        if HashSet::contains(seen, &x.name) { return true; };
-        seen.insert(clone(x.name));
-        cIdx = st.ctors.lookupIndex(&x.name);
-        if cIdx < 0 { return false; };
-        ci = st.ctors.valueRefAt(cIdx);
-        ownerBase = baseNameOf(&(*ci).owner).toString();
-        if HashSet::contains(&st.linearTypes, &ownerBase) { return false; };
-        if HashSet::contains(&st.drops, &ownerBase) || HashSet::contains(&st.pendingDrops, &ownerBase) { return true; };
-        fts = clone((*ci).types);
-        for ft in &fts {
-            if !isDroppableInState(st, ft, depth - 1, seen, stack, fuel) { return false; };
-        };
-        return true;
+        return isDroppableVariantInState(st, r, &x.name, &x.args, depth, seen, stack, fuel);
     };
     return false;
 };
@@ -3744,7 +4124,7 @@ fn resolveShorthandProjTrait(st: &mut St, selfTy: Int, assoc: &String, stack: &L
         for b in &st.activeBounds {
             if b.p = okKey {
                 sub = findAssocTraitInSuper(st, &b.n, assoc, 16);
-                found = traitLookupMerge(found, sub);
+                found = traitLookupMergeWithBridge(st, found, sub);
                 if found is TraitLookup::Ambiguous { return TraitLookup::Ambiguous; };
             };
         };
@@ -3769,7 +4149,7 @@ fn resolveShorthandProjTrait(st: &mut St, selfTy: Int, assoc: &String, stack: &L
                 if (*e).key.1 = h2 {
                     for iai in 0..size(&(*e).value) {
                         if iai < size(&(*e).value) && get((*e).value, iai).name = *assoc {
-                            found = traitLookupMerge(found, TraitLookup::Found { name: clone((*e).key.0) });
+                            found = traitLookupMergeWithBridge(st, found, TraitLookup::Found { name: clone((*e).key.0) });
                             if found is TraitLookup::Ambiguous { return TraitLookup::Ambiguous; };
                         };
                     };
@@ -4137,6 +4517,19 @@ fn normalizeTyGoIn(st: &mut St, t: Int, stack: &List<String>, fuel: Int) -> Int 
                 spIdx = st.implSpecs.lookupIndex(StrPair { a: trName.asStr(), b: curOwner.asStr() });
                 if spIdx >= 0 { specs = clone(*st.implSpecs.valueRefAt(spIdx)); };
                 if size(&specs) = 0 && !curOwner.eqStr("$blanket") { specs = [clone(trName)]; };
+                if protocolIs(st, "LinearFuture", &trName) && futureBridgeEligible(st) {
+                    fProtoN = protocolName(st, "Future");
+                    fSpIdx = st.implSpecs.lookupIndex(StrPair { a: fProtoN.asStr(), b: curOwner.asStr() });
+                    if fSpIdx >= 0 {
+                        fSpRef = st.implSpecs.valueRefAt(fSpIdx);
+                        for fsi in 0..size(*fSpRef) {
+                            if fsi < size(*fSpRef) {
+                                fsN = &get(*fSpRef, fsi);
+                                if indexIn(&specs, fsN) < 0 { specs.push(clone(*fsN)); };
+                            };
+                        };
+                    };
+                };
             };
             for si in 0..size(&specs) {
                 spec = clone(get(&specs, si));

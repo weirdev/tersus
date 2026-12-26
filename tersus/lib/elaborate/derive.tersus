@@ -585,7 +585,7 @@ fn deriveEqField(st: St, typeName: &String, fi: Int, fname: &String, fty: Int, h
     return StmtsRes { st: st, stmts: out };
 };
 
-fn buildDerivedFnAssignFull(
+fn buildDerivedFnAssignWithTerm(
     st: St,
     fullName: String,
     paramNames: &List<String>,
@@ -595,7 +595,8 @@ fn buildDerivedFnAssignFull(
     inAssertProofs: &List<Int>,
     outAssertProofs: &List<Int>,
     bodyStmts: &List<Int>,
-    isGhost: Bool
+    isGhost: Bool,
+    useMayDiverge: Bool
 ) -> St ~ {
     allNames = clone(paramNames);
     allParamTys = clone(paramTys);
@@ -621,8 +622,12 @@ fn buildDerivedFnAssignFull(
     fsNode = st.nid;
     dEm9 = emitIn(&mut st, AstNode::Signature { value: AstSignature { ts: tsNode, ret: retNode, ss: ssNode, ps: psNode, ws: wsNode, fs: fsNode } });
     sigNode = st.nid;
-    dP4v54 = emitVar(&mut st, String::fromStr("self"));
-    ndEm9 = AstNode::Termination { value: AstTermination::Shrinks { e: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
+    if useMayDiverge {
+        ndEm9 = AstNode::Termination { value: AstTermination::MayDiverge }; dEm9 = emitIn(&mut st, ndEm9);
+    } else {
+        dP4v54 = emitVar(&mut st, String::fromStr("self"));
+        ndEm9 = AstNode::Termination { value: AstTermination::Shrinks { e: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
+    };
     ndEm9 = AstNode::OptTermination { value: AstOptTermination::SomeTermination { t: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
     termNode = st.nid;
     dP4v55 = emitStatements(&mut st, bodyStmts);
@@ -658,6 +663,10 @@ fn buildDerivedFnAssignFull(
         st.outs = [st.nid, assignNode]; st.nid = assignNode; return st;
     };
     st.nid = assignNode; return st;
+};
+
+fn buildDerivedFnAssignFull(st: St, fullName: String, paramNames: &List<String>, paramTys: &List<Int>, retTy: Int, params: &DeriveParams, inAssertProofs: &List<Int>, outAssertProofs: &List<Int>, bodyStmts: &List<Int>, isGhost: Bool) -> St ~ {
+    return buildDerivedFnAssignWithTerm(st, fullName, paramNames, paramTys, retTy, params, inAssertProofs, outAssertProofs, bodyStmts, isGhost, false);
 };
 
 fn buildDerivedFnAssign(st: St, fullName: String, paramNames: &List<String>, paramTys: &List<Int>, retTy: Int, params: &DeriveParams, outAssertProof: Int, bodyStmts: &List<Int>) -> St ~ {
@@ -1274,4 +1283,74 @@ fn deriveCloneFn(st: St, fullName: String, typeName: &String, selfInput: Int, sh
     pNames = [String::fromStr("self")];
     pTys = [refSelfTy];
     return buildDerivedFnAssign(st, fullName, &pNames, &pTys, selfInput, params, outProof, &bodyStmts);
+};
+
+fn deriveLinearFutureBridgeFn(
+    st: St,
+    fullName: String,
+    pollFnName: &String,
+    pollProto: &String,
+    lpProto: &String,
+    selfType: Int,
+    outTy: Int,
+    ctxRefTy: Int,
+    params: &DeriveParams,
+    pollMayDiverge: Bool
+) -> St ~ {
+    st = namedTy(st, clone(*lpProto), [outTy, selfType]);
+    lpRetTy = st.ty;
+    let bodyStmts: List<Int> = [];
+    curNm = String::fromStr("cur");
+    resNm = String::fromStr("res");
+    valNm = String::fromStr("value");
+    nextNm = String::fromStr("next");
+    placePs = [String::fromStr("place")];
+    valFlds = [clone(valNm)];
+    nextFlds = [clone(nextNm)];
+    lpArgs = [outTy, selfType];
+    // 1. cur = self;
+    dV0 = emitVar(&mut st, String::fromStr("self"));
+    st = dAssignStmt(st, &curNm, st.nid);
+    bodyStmts.push(st.nid);
+    // 2. res = <Self as Future>::poll(&mut cur, cx);
+    dV1 = emitVar(&mut st, clone(curNm));
+    mutCurIn = [st.nid];
+    st = dPrimExpr(st, AstPrim::BorrowMutOf, &placePs, &mutCurIn);
+    mutCurExpr = st.nid;
+    dV2 = emitVar(&mut st, String::fromStr("cx"));
+    pollCallArgs = [mutCurExpr, st.nid];
+    st = dCallVar(st, pollFnName, &pollCallArgs);
+    st = dAssignStmt(st, &resNm, st.nid);
+    bodyStmts.push(st.nid);
+    // 3. if res is Poll::Ready { return LinearPoll::Ready { value: (res as Poll::Ready).value }; };
+    pollReady = catSStr(clone(*pollProto), "::Ready");
+    lpReady = catSStr(clone(*lpProto), "::Ready");
+    lpPending = catSStr(clone(*lpProto), "::Pending");
+    dV3 = emitVar(&mut st, clone(resNm));
+    st = dIsExpr(st, &pollReady, st.nid);
+    condExpr = st.nid;
+    dV4 = emitVar(&mut st, clone(resNm));
+    st = dCastExpr(st, &pollReady, st.nid);
+    st = dFieldExpr(st, st.nid, &valNm);
+    valCallArgs = [st.nid];
+    st = emitCtorValue(st, lpReady, &lpArgs, &valFlds);
+    prR0 = st.nid; dR0 = emitVal(&mut st, prR0);
+    prR1 = st.nid; dR1 = emitCall(&mut st, prR1, &valCallArgs);
+    st = dReturnStmt(st, st.nid);
+    yesStmts = [st.nid];
+    noStmts = [];
+    st = dIfStmt(st, condExpr, &yesStmts, &noStmts);
+    bodyStmts.push(st.nid);
+    // 4. return LinearPoll::Pending { next: cur };
+    dV5 = emitVar(&mut st, curNm);
+    curCallArgs = [st.nid];
+    st = emitCtorValue(st, lpPending, &lpArgs, &nextFlds);
+    prP0 = st.nid; dP0 = emitVal(&mut st, prP0);
+    prP1 = st.nid; dP1 = emitCall(&mut st, prP1, &curCallArgs);
+    st = dReturnStmt(st, st.nid);
+    bodyStmts.push(st.nid);
+    pNames = [String::fromStr("self"), String::fromStr("cx")];
+    pTys = [selfType, ctxRefTy];
+    let noPsBr: List<Int> = [];
+    return buildDerivedFnAssignWithTerm(st, fullName, &pNames, &pTys, lpRetTy, params, &noPsBr, &noPsBr, &bodyStmts, false, pollMayDiverge);
 };

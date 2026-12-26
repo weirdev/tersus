@@ -7,7 +7,7 @@ import data::ast::ast { AstElaborated, AstEntry, AstNode, AstOptExpr, AstOptName
 import data::codec::codec { catSStr, Lifetime, Parsed, Type, catStrings, intAt, pushIntDigits, pushQuotedBytes, tokenize };
 import data::reader::reader { readAstRecords, readRecord };
 import data::prof::prof { profIsEnabled, profStart, profEnd };
-import elaborate::asyncfn { asyncOptionTypeName, asyncSpecPredBase, attrsHaveAsync, isAsyncDecl, preRegisterAsyncFnWith };
+import elaborate::asyncfn { asyncFutureCtxByRef, asyncOptionTypeName, asyncSpecPredBase, asyncSpecPredOutByRef, attrsHaveAsync, isAsyncDecl, preRegisterAsyncFnPredeclare, preRegisterAsyncFnWith };
 import elaborate::dyn { ensureAllDynVTables };
 import elaborate::traits { asyncSpecPredSpec };
 import elaborate::builtintable { defaultBuiltinTable };
@@ -24,12 +24,12 @@ import elaborate::refs { putRefResult, refResultIndex, traitResultFrom };
 import data::meta::meta { MirAttr, Span };
 import data::defs::defs { DefEntry, DefKind, defKindFromTag, defKindIsFn, defFlagsGhost, defFlagsGeneric, defFlagsCovered, defFlagsFnKind, defFlagsLangItem, wireRoles };
 import elaborate::consteval { ConstVal, evalConstExpr };
-import elaborate::state { StrPair, TyKind, Way, BoundInfo, ConstInfo, CtorInfo, DefState, FnSig, Generic, ImplArgs, ImplAssocConst, ImplAssocType, ProjEq, St, TE, Template, TraitAssocConst, TraitAssocType, allTrueFlags, collectLifetimesInTy, drainPendingOutlives, dropCapabilityName, emptyDefState, enumGeneric, genericHasTrailingRegion, indexIn, intText, isDropBoundName, isPackTypeName, isTypeName, kindOf, loadImpliedParamOutlives, modelSliceName, noBoundedParts, noGeneric, noPackTuples, notModelled, oneScope, protocolIs, protocolName, protocolStr, rParam, resolve, structGenericWith, takeNames, takeTeTypes, takeBoundsOut, takeProjEqsOut };
+import elaborate::state { futureBridgeEligible, StrPair, TyKind, Way, BoundInfo, ConstInfo, CtorInfo, DefState, FnSig, Generic, ImplArgs, ImplAssocConst, ImplAssocType, ProjEq, St, TE, Template, TraitAssocConst, TraitAssocType, allTrueFlags, collectLifetimesInTy, drainPendingOutlives, dropCapabilityName, emptyDefState, enumGeneric, genericHasTrailingRegion, indexIn, intText, isDropBoundName, isPackTypeName, isTypeName, kindOf, loadImpliedParamOutlives, modelSliceName, noBoundedParts, noGeneric, noPackTuples, notModelled, oneScope, protocolIs, protocolName, protocolStr, rParam, resolve, structGenericWith, takeNames, takeTeTypes, takeBoundsOut, takeProjEqsOut };
 import data::codec::codec { catStrS, isInterfaceParamName, isLifetimeParamName, isRegionParamName, isTupleOwnerKey, regionParamBase };
 import data::reader::reader { before };
 import elaborate::wire { wireComplete, wireOwnLangBindings, wireEntries, wireLoad, wireOwnerBindings, wireValidateBindings, wireWrapInterface };
 import elaborate::core { baseNameOf };
-import elaborate::traits { argListOf, boundsOf, checkDefinitions, checkImplOverlap, collectParamNamesInTy, drainPendingBoundCalls, emitInstances, implFunctionName, isClosureValue, loadOutlivesFromWhere, normalizeRelaxedDropBounds, parseImplFnParts, selfOf, validateLoadedDropProvider, wherePredsOf };
+import elaborate::traits { argListOf, boundsOf, checkDefinitions, checkImplOverlap, collectParamNamesInTy, drainPendingBoundCalls, emitInstances, implFunctionName, isClosureValue, loadOutlivesFromWhere, normalizeRelaxedDropBounds, parseImplFnParts, selfOf, validateCrossRoleFutureOverlap, validateLoadedDropProvider, wherePredsOf };
 import elaborate::units { answerLoad, answerLoadWith, answerLoadWithCache };
 import elaborate::load { StdCache, newStdCache };
 import elaborate::lowerstate { LangProviders, UnitMeta, declAttrsToMir, emptyLangProviders, emptyUnitMeta };
@@ -52,7 +52,7 @@ fn newState() -> St ~ {
         methodOf: HashMap::new(), ty: 0, ok: true, te: TE { node: 0 - 1, types: [] }, tes: [], outs: [], nid: 0 - 1, n: 0,
         gen: noGeneric(), ctor: CtorInfo { owner: String::new(), ownerTy: 0 - 1, names: [], types: [], pubFlags: [], imported: false }, names: [],
         fnSig: FnSig { params: [], ptys: [], rty: 0, sizes: [], types: [], writes: [], froms: [] }, sigNode: 0 - 1, boundsOut: [], projEqsOut: [],
-        seen: [], defQueue: [], defChecking: false, hasGenericAsync: false, defAddedStubKeys: [], defAddedCallKeys: [], defAddedRefKeys: [],
+        seen: [], defQueue: [], defChecking: false, hasGenericAsync: false, checkedAsyncFnSeen: false, defAddedStubKeys: [], defAddedCallKeys: [], defAddedRefKeys: [],
         pack: String::new(), packType: String::new(), packLent: false, packBounds: [], packTuples: noPackTuples(), packIndexNames: [], packIndexTypes: [], packElements: [], packElementTexts: [], packCounter: 0, packCallOffset: 0, forwardNode: 0 - 1, forwardUsed: false, forwardLo: 0 - 1, forwardHi: 0 - 1, forwardRep: String::new(), eqImplBodies: HashMap::new(), exactEqCalls: HashSet::new(), explicitExactEqTypes: HashSet::new(), inDynInternal: false, status: 0, msg: String::new()
     };
 };
@@ -200,6 +200,10 @@ fn normalizeLoadedBounds<'a>(st: St, typeParams: &List<String>, bounds: List<Bou
 
 // What an interface whose records start at base gives the checker (Interface.interfaceImportEnv, merged so that the first
 // interface wins a name)
+fn needsImportedDef(defs: &HashMap<String, DefEntry>, name: &String, kVal: DefKind) -> Bool ~ {
+    impEx = defs.lookupIndex(name);
+    return impEx < 0 || ((*defs.valueRefAt(impEx)).kind = DefKind::Other && kVal != DefKind::Other);
+};
 fn loadInterface(st: St, iface: &AstProgram, base: Int, collectBindings: Bool) -> St ~ {
     root = nodeIn(&iface.nodes, iface.root);
     st = wireLoad(st, iface, &root, collectBindings);
@@ -598,10 +602,10 @@ fn loadInterface(st: St, iface: &AstProgram, base: Int, collectBindings: Bool) -
             };
         };
     };
-    for n in namesText(nodes, v.linearTypes) { st.linearTypes.insert(clone(n)); };
-    for n in namesText(nodes, v.drops) { st.drops.insert(clone(n)); };
-    if v.ghostTypes >= 0 { for n in namesText(nodes, v.ghostTypes) { st.ghostTypes.insert(clone(n)); }; };
-    if v.ghostFns >= 0 { for n in namesText(nodes, v.ghostFns) { st.ghostFns.insert(clone(n)); }; };
+    for n in namesText(nodes, v.linearTypes) { if !st.linearTypes.contains(&n) { st.linearTypes.insert(clone(n)); }; };
+    for n in namesText(nodes, v.drops) { if !st.drops.contains(&n) { st.drops.insert(clone(n)); }; };
+    if v.ghostTypes >= 0 { for n in namesText(nodes, v.ghostTypes) { if !st.ghostTypes.contains(&n) { st.ghostTypes.insert(clone(n)); }; }; };
+    if v.ghostFns >= 0 { for n in namesText(nodes, v.ghostFns) { if !st.ghostFns.contains(&n) { st.ghostFns.insert(clone(n)); }; }; };
     if v.attrs >= 0 {
         for e in listItems(nodes, v.attrs) {
             entry = entryOf(nodes, e);
@@ -648,10 +652,10 @@ fn loadInterface(st: St, iface: &AstProgram, base: Int, collectBindings: Bool) -
                 kOpt = defKindFromTag(de.kind);
                 kVal = if kOpt is Option::Some { (kOpt as Option::Some).value } else { DefKind::Other };
                 ci = idToName.lookupIndex(&de.id);
-                canName = if ci >= 0 { clone(*idToName.valueRefAt(ci)) } else { nameText(nodes, de.canonical) };
-                impEx = st.defState.importedDefs.lookupIndex(&canName);
-                needImpDef = impEx < 0 || ((*st.defState.importedDefs.valueRefAt(impEx)).kind = DefKind::Other && kVal != DefKind::Other);
+                needImpDef = if ci >= 0 { needsImportedDef(&st.defState.importedDefs, idToName.valueRefAt(ci), kVal) } else { true };
                 if needImpDef {
+                    canName = if ci >= 0 { clone(*idToName.valueRefAt(ci)) } else { nameText(nodes, de.canonical) };
+                    if ci >= 0 || needsImportedDef(&st.defState.importedDefs, &canName, kVal) {
                     let dAttrs: List<MirAttr> = [];
                     if !isEmptyAstList(nodes, de.attrs) {
                         rawAttrs = readAstAttrs(nodes, de.attrs);
@@ -718,7 +722,8 @@ fn loadInterface(st: St, iface: &AstProgram, base: Int, collectBindings: Bool) -
                         fnTraitKind: fnKindVal,
                         langItem: defFlagsLangItem(de.flags),
                     };
-                    st.defState.importedDefs.insert(canName, impDef);
+                        st.defState.importedDefs.insert(canName, impDef);
+                    };
                 };
             };
         };
@@ -936,6 +941,7 @@ fn loadInterface(st: St, iface: &AstProgram, base: Int, collectBindings: Bool) -
         };
     };
     st = validateLoadedDropProvider(st);
+    if st.status = 0 { st = validateCrossRoleFutureOverlap(st); };
     return st;
 };
 
@@ -1173,7 +1179,7 @@ fn gatherSignatures(st: St, stmts: &List<Int>) -> St ~ {
                         hasPostPre = size(listItems(&st.nodes, value.outs)) > 0;
                         hasSpecPre = hasInsPre || hasPostPre;
                         spPredPre = if hasPostPre { asyncSpecPredSpec(&st, fs.rty) } else { String::new() };
-                        st = preRegisterAsyncFnWith(st, clone(name), &fs, div, hasSpecPre, hasPostPre, spPredPre, value.ins, value.outs, value.stmts);
+                        st = preRegisterAsyncFnPredeclare(st, clone(name), &fs, div, hasSpecPre, hasPostPre, spPredPre, value.ins, value.outs, value.stmts);
                         if st.status != 0 {
                             if seededFuture {
                                 st.traitFns.remove(&futureProto);
@@ -1390,14 +1396,20 @@ fn unitMetaOf(st: &mut St) -> UnitMeta writes(st) ~ {
         };
     };
     let assocLines: List<String> = [];
+    bridgeEligU = futureBridgeEligible(st);
+    lfProtoU = if bridgeEligU { protocolName(st, "LinearFuture") } else { String::new() };
     for ii in 0..(*st).implAssocTypes.size() {
         if ii < (*st).implAssocTypes.size() {
             e = (*st).implAssocTypes.entryRef(ii);
             trSpec = &(*e).key.0;
             ownName = &(*e).key.1;
+            isFutureBrU = bridgeEligU && protocolIs(st, "Future", trSpec);
             for iai in 0..size(&(*e).value) {
                 if iai < size(&(*e).value) {
                     assocLines.push(assocTypeMetaLine(st, trSpec, ownName, &get((*e).value, iai)));
+                    if isFutureBrU {
+                        assocLines.push(assocTypeMetaLine(st, &lfProtoU, ownName, &get((*e).value, iai)));
+                    };
                 };
             };
         };
@@ -1483,7 +1495,9 @@ fn unitAnswer(st: &mut St, out: AstProgram, iface: AstProgram, facts: AstProgram
         copyName: protocolName(st, "Copy"),
         cloneName: protocolName(st, "Clone"),
         futureName: clone(futureProtoU),
+        linearFutureName: protocolName(st, "LinearFuture"),
         pollName: protocolName(st, "Poll"),
+        linearPollName: protocolName(st, "LinearPoll"),
         contextName: protocolName(st, "Context"),
         specPredName: asyncSpecPredBase(st, &futureProtoU),
         optionName: if size(&futureProtoU.bytes) > 0 { asyncOptionTypeName(st) } else { String::new() },
@@ -1491,7 +1505,10 @@ fn unitAnswer(st: &mut St, out: AstProgram, iface: AstProgram, facts: AstProgram
         cellPermName: protocolName(st, "CellPerm"),
         sliceName: modelSliceName(st),
         bulkFreeName: bfProto,
-        bulkFreeTypes: sortTexts(bfTypes)
+        bulkFreeTypes: sortTexts(bfTypes),
+        futureCtxByRef: asyncFutureCtxByRef(st, &futureProtoU),
+        specOutByRef: asyncSpecPredOutByRef(st, &futureProtoU),
+        futureBridgeEligible: futureBridgeEligible(st)
     };
     ansStatus = (*st).status;
     ansMsg = mem::replace(&mut (*st).msg, String::new());

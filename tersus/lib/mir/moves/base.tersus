@@ -49,11 +49,56 @@ fn stepRank(s: &Step) -> Int [{ }] [{ }] {
         Step::SDeref => { return 4; },
     };
 };
+fn enumBaseEndOf(v: &String) -> Int [{ }] [{ affirm return >= 0; affirm return <= size(v.bytes); }] {
+    bs = &v.bytes;
+    n = size(bs);
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; affirm n = size(bs); }] shrinks n - i {
+        c = toInt(get(bs, i));
+        if c = 60 || (c = 58 && i + 1 < n && toInt(get(bs, i + 1)) = 58) { return i; };
+        i = i + 1;
+    };
+    return n;
+};
+fn variantTagStartOf(v: &String) -> Int [{ }] [{ affirm return >= 0; affirm return <= size(v.bytes); }] {
+    bs = &v.bytes;
+    n = size(bs);
+    i = n;
+    while i >= 2 [{ affirm i >= 0; affirm i <= n; affirm n = size(bs); }] shrinks i {
+        if toInt(get(bs, i - 2)) = 58 && toInt(get(bs, i - 1)) = 58 { return i; };
+        i = i - 1;
+    };
+    return 0;
+};
+fn sameVariantName(a: &String, b: &String) -> Bool [{ }] [{ }] {
+    if *a = *b { return true; };
+    ab = enumBaseEndOf(a);
+    bb = enumBaseEndOf(b);
+    if ab != bb { return false; };
+    at = variantTagStartOf(a);
+    bt = variantTagStartOf(b);
+    if at = 0 || bt = 0 { return false; };
+    aLen = size(&a.bytes);
+    bLen = size(&b.bytes);
+    if aLen - at != bLen - bt { return false; };
+    i = 0;
+    while i < ab [{ affirm i >= 0; affirm ab <= size(a.bytes); affirm ab <= size(b.bytes); }] shrinks ab - i {
+        if get(&a.bytes, i) != get(&b.bytes, i) { return false; };
+        i = i + 1;
+    };
+    tLen = aLen - at;
+    j = 0;
+    while j < tLen [{ affirm j >= 0; affirm at >= 0; affirm bt >= 0; affirm at + tLen <= size(a.bytes); affirm bt + tLen <= size(b.bytes); }] shrinks tLen - j {
+        if get(&a.bytes, at + j) != get(&b.bytes, bt + j) { return false; };
+        j = j + 1;
+    };
+    return true;
+};
 fn sameStep(a: &Step, b: &Step) -> Bool [{ }] [{ }] {
     match a {
         Step::SField { owner: oa, field: fa } => {
             match b {
-                Step::SField { owner: ob, field: fb } => { return oa = ob && fa = fb; },
+                Step::SField { owner: ob, field: fb } => { return fa = fb && (oa = ob || sameVariantName(&oa, &ob)); },
                 Step::SElem { hasIdx: uh, idx: ui } => { return false; },
                 Step::STag => { return false; },
                 Step::SSlot => { return false; },
@@ -146,10 +191,35 @@ fn placeBefore(a: &Place, b: &Place) -> Bool [{ }] [{ }] {
     };
     return na < nb;
 };
+fn canonicalFieldOwner(o: &String) -> String ~ {
+    vt = variantTagStartOf(o);
+    if vt > 2 {
+        be = enumBaseEndOf(o);
+        if be < vt - 2 {
+            let bs: List<Byte> = [];
+            n = size(&o.bytes);
+            i = 0;
+            while i < be [{ affirm i >= 0; affirm be <= size(o.bytes); }] shrinks be - i {
+                bs.push(get(&o.bytes, i));
+                i = i + 1;
+            };
+            bs.push(toByte(58));
+            bs.push(toByte(58));
+            j = vt;
+            while j < n [{ affirm j >= 0; affirm n = size(o.bytes); }] shrinks n - j {
+                bs.push(get(&o.bytes, j));
+                j = j + 1;
+            };
+            return String { bytes: bs };
+        };
+    };
+    return clone(*o);
+};
 fn stepKey(s: &Step) -> String ~ {
     match s {
         Step::SField { owner: o, field: f } => {
-            return "F".concatString(String::fromInt(size(o.bytes))).concatStr(":").concat(o)
+            co = canonicalFieldOwner(&o);
+            return "F".concatString(String::fromInt(size(&co.bytes))).concatStr(":").concat(co)
                 .concatStr(":").concat(String::fromInt(size(f.bytes))).concatStr(":").concat(f).concatStr(";");
         },
         Step::SElem { hasIdx: h, idx: i } => {
@@ -1449,6 +1519,14 @@ fn linearPartsGo(
         pName = textStrAt(ty, 1);
         pKey = "$param ".concat(pName);
         if linearTypes.contains(&pKey) {
+            return [LinearPart { steps: [], kind: LinearPartKind::Value, variant: String::new() }];
+        };
+        return [];
+    };
+    if tag.same("proj") {
+        prRc = renderCopyType(ty, 0, false);
+        prKey = "$proj ".concatString(&prRc);
+        if linearTypes.contains(&prKey) {
             return [LinearPart { steps: [], kind: LinearPartKind::Value, variant: String::new() }];
         };
         return [];
@@ -2808,8 +2886,11 @@ fn mayContainLinearSeen(
         };
         return !allowPolyParam;
     };
-    if allowPolyParam && tag.same("proj") {
-        return false;
+    if tag.same("proj") {
+        prRc = renderCopyType(ty, 0, false);
+        prKey = "$proj ".concatString(&prRc);
+        if linearTypes.contains(&prKey) { return true; };
+        return !allowPolyParam;
     };
     if tag.same("var") || tag.same("typevar") || tag.same("block") || tag.same("blockr") || tag.same("mutref") || tag.same("lmutref") {
         return true;
@@ -2897,7 +2978,17 @@ fn mayContainLinearSeen(
 fn mayContainLinearGoWith(mp: &MoveProgram, linearTypes: &HashSet<String>, ty: &List<Token>, depth: Int, allowPolyParam: Bool) -> Bool ~ {
     if size(ty) = 0 { return true; };
     tag = textStrAt(ty, 0);
-    if allowPolyParam && (tag.same("param") || tag.same("proj")) { return false; };
+    if allowPolyParam && tag.same("param") {
+        pName = textStrAt(ty, 1);
+        if pName.same("Self") { return false; };
+        pKey = "$param ".concat(pName);
+        return linearTypes.contains(&pKey);
+    };
+    if allowPolyParam && tag.same("proj") {
+        prRc = renderCopyType(ty, 0, false);
+        prKey = "$proj ".concatString(&prRc);
+        return linearTypes.contains(&prKey);
+    };
     if tag.same("var") || tag.same("typevar") || tag.same("block") || tag.same("blockr") || tag.same("mutref") || tag.same("lmutref") { return true; };
     if scalarType(ty) || tag.same("addr") || tag.same("fn") || tag.same("fnc") || tag.same("ref") || tag.same("sref") || tag.same("lref") { return false; };
     let seen: HashSet<String> = HashSet::new();
@@ -2985,6 +3076,11 @@ fn hasRuntimeLinearPartGo(
         pNameR = textStrAt(ty, 1);
         pKeyR = "$param ".concat(pNameR);
         return linearTypes.contains(&pKeyR);
+    };
+    if tag.same("proj") {
+        prRcR = renderCopyType(ty, 0, false);
+        prKeyR = "$proj ".concatString(&prRcR);
+        return linearTypes.contains(&prKeyR);
     };
     if tag.same("array") {
         elem = sliceTokens(ty, 1, typeEnd(ty, 1));
