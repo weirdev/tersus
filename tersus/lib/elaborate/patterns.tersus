@@ -33,10 +33,18 @@ import data::codec::codec {
     u64ToString
 };
 import data::defs::defs { DefKind, FnTraitKind };
+import data::intrinsics::intrinsics { AstPrim, AstRel, astPrimWord, astRelTag, sameAstPrim };
 import data::meta::meta { stripLocalPrefix };
 import data::patternkeys::patternkeys { structuralCoverageIdentity };
 
-import elaborate::builtins { builtinKey, builtinOfValue, builtinValueOfStr };
+import elaborate::builtins {
+    builtinAt,
+    builtinOfIndex,
+    builtinOfValue,
+    builtinText,
+    primBuiltinValue,
+    relBuiltinValue
+};
 import elaborate::calls {
     bindInner,
     bodyFunction,
@@ -93,7 +101,6 @@ import elaborate::expr {
     variantView
 };
 import elaborate::out {
-    emitBuiltinCall,
     emitCall,
     emitExpressions,
     emitIn,
@@ -102,7 +109,9 @@ import elaborate::out {
     emitStatements,
     emitVal,
     emitValidations,
-    emitVar
+    emitVar,
+    emitPrimCall,
+    emitRelCall
 };
 import elaborate::records {
     FlatArmView,
@@ -2991,18 +3000,23 @@ fn isVarRef(st: &St, baseVar: &String) -> Bool ~ {
     return k = TyKind::Ref || k = TyKind::MutRef;
 };
 
-fn emitBuiltin1(st: &mut St, key: Str<'static>, a: Int) -> Int writes(st) ~ {
+fn emitPrim1(st: &mut St, op: AstPrim, a: Int) -> Int writes(st) ~ {
     xs = [a];
-    return emitBuiltinCall(st, key, &xs);
+    return emitPrimCall(st, op, &xs);
 };
 
-fn emitBuiltin2(st: &mut St, key: Str<'static>, a: Int, b: Int) -> Int writes(st) ~ {
+fn emitPrim2(st: &mut St, op: AstPrim, a: Int, b: Int) -> Int writes(st) ~ {
     xs = [a, b];
-    return emitBuiltinCall(st, key, &xs);
+    return emitPrimCall(st, op, &xs);
+};
+
+fn emitRel2(st: &mut St, r: AstRel, a: Int, b: Int) -> Int writes(st) ~ {
+    xs = [a, b];
+    return emitRelCall(st, r, &xs);
 };
 
 fn emitDerefIfRef(st: &mut St, baseVar: &String, exprId: Int) -> Int writes(st) ~ {
-    if isVarRef(st, baseVar) { return emitBuiltin1(st, "DerefOf", exprId); };
+    if isVarRef(st, baseVar) { return emitPrim1(st, AstPrim::DerefOf, exprId); };
     return exprId;
 };
 
@@ -3019,7 +3033,7 @@ fn emitSeqLenExpr(st: St, baseVar: &String, seqKind: Int) -> St ~ {
         return inferExpr(st, st.nid);
     };
     if seqKind = 4 { baseId = emitDerefIfRef(&mut st, baseVar, baseId); };
-    dS = emitBuiltin1(&mut st, "Size", baseId);
+    dS = emitPrim1(&mut st, AstPrim::Size, baseId);
     return inferExpr(st, st.nid);
 };
 
@@ -3027,7 +3041,7 @@ fn emitSeqLenLeTest(st: St, lenVar: &String, bound: Int) -> St ~ {
     dV = emitVar(&mut st, clone(lenVar));
     lv = st.nid;
     bv = emitIntLitExpr(&mut st, bound);
-    dR = emitBuiltin2(&mut st, "Rel 4", lv, bv);
+    dR = emitRel2(&mut st, AstRel::LtEq, lv, bv);
     return inferExpr(st, st.nid);
 };
 
@@ -3041,7 +3055,7 @@ fn emitSeqSubExpr(st: St, baseVar: &String, step: &SlotStep) -> St ~ {
     lv = st.nid;
     hiExpr = if step.hi = 0 { lv } else {
         hv = emitIntLitExpr(&mut st, step.hi);
-        emitBuiltin2(&mut st, "Minus", lv, hv)
+        emitPrim2(&mut st, AstPrim::Minus, lv, hv)
     };
     baseIsRef = isVarRef(&st, baseVar);
     dB = emitVar(&mut st, clone(baseVar));
@@ -3054,7 +3068,7 @@ fn emitSeqSubExpr(st: St, baseVar: &String, step: &SlotStep) -> St ~ {
         if size(&asName.bytes) = 0 {
             return typeErrorStr(st, "named '..rest' on List requires std::core::storage::listAsSlice (not available under --no-prelude)");
         };
-        listArg = if baseIsRef { bv } else { emitBuiltin1(&mut st, "BorrowOf", bv) };
+        listArg = if baseIsRef { bv } else { emitPrim1(&mut st, AstPrim::BorrowOf, bv) };
         dA = emitVar(&mut st, asName);
         av = st.nid;
         aArgs = [listArg];
@@ -3081,7 +3095,7 @@ fn emitStepProjection(st: St, baseVar: &String, step: &SlotStep) -> St ~ {
             dLv = emitVar(&mut st, clone(step.lenVar));
             lv = st.nid;
             kv = emitIntLitExpr(&mut st, step.idx);
-            emitBuiltin2(&mut st, "Minus", lv, kv)
+            emitPrim2(&mut st, AstPrim::Minus, lv, kv)
         };
         if step.seqKind = 2 {
             hName = if isVarRef(&st, baseVar) {
@@ -3098,14 +3112,14 @@ fn emitStepProjection(st: St, baseVar: &String, step: &SlotStep) -> St ~ {
             hv = st.nid;
             cArgs = [bv, idxExpr];
             refCall = emitCall(&mut st, hv, &cArgs);
-            resExpr = if step.elemIsCopy { emitBuiltin1(&mut st, "DerefOf", refCall) } else { refCall };
+            resExpr = if step.elemIsCopy { emitPrim1(&mut st, AstPrim::DerefOf, refCall) } else { refCall };
             return inferExpr(st, resExpr);
         };
         dB = emitVar(&mut st, clone(baseVar));
         bv = st.nid;
         if step.seqKind = 1 || step.seqKind = 4 { bv = emitDerefIfRef(&mut st, baseVar, bv); };
-        getExpr = emitBuiltin2(&mut st, "Get", bv, idxExpr);
-        resExpr = if !step.elemIsCopy { emitBuiltin1(&mut st, "BorrowOf", getExpr) } else { getExpr };
+        getExpr = emitPrim2(&mut st, AstPrim::Get, bv, idxExpr);
+        resExpr = if !step.elemIsCopy { emitPrim1(&mut st, AstPrim::BorrowOf, getExpr) } else { getExpr };
         return inferExpr(st, resExpr);
     };
     if step.stepKind = 4 { return emitSeqSubExpr(st, baseVar, step); };
@@ -3158,7 +3172,7 @@ fn emitVariantAssertStep(st: St, db: &mut DagBuild, vname: &String, varTy: Int, 
     argProof = varAtom;
     vt = resolve(&st, varTy);
     if kindOf(&st, vt) = TyKind::Ref || kindOf(&st, vt) = TyKind::MutRef {
-        dv = builtinValueOfStr(&st, "DerefOf");
+        dv = primBuiltinValue(&st, AstPrim::DerefOf);
         if dv >= 0 {
             dHead = emitIn(&mut st, AstNode::Proof { value: AstProof::CTerm { v: dv } });
             dArgs = [varAtom];
@@ -3177,7 +3191,7 @@ fn emitVariantAssertStep(st: St, db: &mut DagBuild, vname: &String, varTy: Int, 
     return appendProofAssertStep(st, db, isProof, nextTarget);
 };
 
-fn emitLenBoundAssertStep(st: St, db: &mut DagBuild, lenVar: &String, relKey: Str<'static>, bound: Int, nextTarget: Int) -> St ~ {
+fn emitLenBoundAssertStep(st: St, db: &mut DagBuild, lenVar: &String, r: AstRel, bound: Int, nextTarget: Int) -> St ~ {
     dNm = emitName(&mut st, clone(lenVar));
     lenNmId = st.nid;
     lenAtom = emitIn(&mut st, AstNode::Proof { value: AstProof::ATerm { n: lenNmId } });
@@ -3185,7 +3199,7 @@ fn emitLenBoundAssertStep(st: St, db: &mut DagBuild, lenVar: &String, relKey: St
     bNmId = st.nid;
     bValId = emitIn(&mut st, AstNode::Value { value: AstValue::VInt { n: bNmId } });
     bTerm = emitIn(&mut st, AstNode::Proof { value: AstProof::CTerm { v: bValId } });
-    rv = builtinValueOfStr(&st, relKey);
+    rv = relBuiltinValue(&st, r);
     if rv < 0 { return fail(st, String::fromStr("missing relation builtin for length proof assert")); };
     relHead = emitIn(&mut st, AstNode::Proof { value: AstProof::CTerm { v: rv } });
     rArgs = [lenAtom, bTerm];
@@ -3208,7 +3222,7 @@ fn appendBindStep(st: St, db: &mut DagBuild, bindStmt: Int, bindTypes: List<Int>
 fn emitBoolTest(st: &mut St, boolTy: Int, varName: &String, wantTrue: Bool) -> TE writes(st) ~ {
     varNode = emitVar(st, clone(varName));
     if wantTrue { return TE { node: varNode, types: [boolTy] }; };
-    nid = emitBuiltinCall(st, "Not", [varNode]);
+    nid = emitPrimCall(st, AstPrim::Not, [varNode]);
     return TE { node: nid, types: [boolTy, boolTy] };
 };
 
@@ -3223,8 +3237,15 @@ fn emitScalarLitTE(st: &mut St, valTy: Int, ordVal: Int, k: IntKind) -> TE write
     return TE { node: eid, types: [valTy] };
 };
 
-fn emitIntRelTE(st: &mut St, boolTy: Int, relKey: Str<'static>, lhsTE: TE, rhsTE: TE) -> TE writes(st) ~ {
-    nid = emitBuiltinCall(st, relKey, [lhsTE.node, rhsTE.node]);
+fn emitIntRelTE(st: &mut St, boolTy: Int, r: AstRel, lhsTE: TE, rhsTE: TE) -> TE writes(st) ~ {
+    nid = emitRelCall(st, r, [lhsTE.node, rhsTE.node]);
+    return boolPairTE(nid, boolTy, lhsTE, rhsTE);
+};
+fn emitBoolAndTE(st: &mut St, boolTy: Int, lhsTE: TE, rhsTE: TE) -> TE writes(st) ~ {
+    nid = emitPrimCall(st, AstPrim::And, [lhsTE.node, rhsTE.node]);
+    return boolPairTE(nid, boolTy, lhsTE, rhsTE);
+};
+fn boolPairTE(nid: Int, boolTy: Int, lhsTE: TE, rhsTE: TE) -> TE ~ {
     let ts: List<Int> = [boolTy];
     for t in &lhsTE.types { ts.push(t); };
     for t in &rhsTE.types { ts.push(t); };
@@ -3239,7 +3260,7 @@ fn emitScalarRangeTest(st: &mut St, valTy: Int, boolTy: Int, varName: &String, l
     if lo = hi && (preferEqPoint || !loKnown) {
         v1 = emitVar(st, clone(varName));
         litTE = emitScalarLitTE(st, valTy, lo, k);
-        return emitIntRelTE(st, boolTy, "Rel 0", TE { node: v1, types: [valTy] }, litTE);
+        return emitIntRelTE(st, boolTy, AstRel::Eq, TE { node: v1, types: [valTy] }, litTE);
     };
     if loKnown && hiKnown {
         vid = emitIn(st, AstNode::Value { value: AstValue::VBool { b: true } });
@@ -3249,20 +3270,20 @@ fn emitScalarRangeTest(st: &mut St, valTy: Int, boolTy: Int, varName: &String, l
     if loKnown {
         v1 = emitVar(st, clone(varName));
         hiTE = emitScalarLitTE(st, valTy, hi, k);
-        return emitIntRelTE(st, boolTy, "Rel 4", TE { node: v1, types: [valTy] }, hiTE);
+        return emitIntRelTE(st, boolTy, AstRel::LtEq, TE { node: v1, types: [valTy] }, hiTE);
     };
     if hiKnown {
         v1 = emitVar(st, clone(varName));
         loTE = emitScalarLitTE(st, valTy, lo, k);
-        return emitIntRelTE(st, boolTy, "Rel 5", TE { node: v1, types: [valTy] }, loTE);
+        return emitIntRelTE(st, boolTy, AstRel::GtEq, TE { node: v1, types: [valTy] }, loTE);
     };
     loTE = emitScalarLitTE(st, valTy, lo, k);
     v1 = emitVar(st, clone(varName));
-    lhs = emitIntRelTE(st, boolTy, "Rel 4", loTE, TE { node: v1, types: [valTy] });
+    lhs = emitIntRelTE(st, boolTy, AstRel::LtEq, loTE, TE { node: v1, types: [valTy] });
     v2 = emitVar(st, clone(varName));
     hiTE = emitScalarLitTE(st, valTy, hi, k);
-    rhs = emitIntRelTE(st, boolTy, "Rel 4", TE { node: v2, types: [valTy] }, hiTE);
-    return emitIntRelTE(st, boolTy, "And", lhs, rhs);
+    rhs = emitIntRelTE(st, boolTy, AstRel::LtEq, TE { node: v2, types: [valTy] }, hiTE);
+    return emitBoolAndTE(st, boolTy, lhs, rhs);
 };
 
 fn mkTupleStep(idx: Int, ty: Int) -> SlotStep ~ {
@@ -3304,7 +3325,7 @@ fn emitStrBytesFieldExpr(st: St, varName: &String, fieldName: &String) -> St ~ {
     vty = resolve(&st, scopeLookup(&st, varName));
     vk = kindOf(&st, vty);
     if vk = TyKind::Ref || vk = TyKind::MutRef {
-        recv = emitBuiltinCall(&mut st, "DerefOf", [recv]);
+        recv = emitPrimCall(&mut st, AstPrim::DerefOf, [recv]);
     };
     args1 = [recv];
     dC = emitCall(&mut st, f, &args1);
@@ -3321,8 +3342,8 @@ fn emitStrLenExpr(st: St, varName: &String, strKind: Int, fieldName: &String) ->
         dC = emitCall(&mut st, f, &args1);
         return inferExpr(st, st.nid);
     };
-    borrowBytes = emitBuiltinCall(&mut st, "BorrowOf", [bytesExpr]);
-    szNode = emitBuiltinCall(&mut st, "Size", [borrowBytes]);
+    borrowBytes = emitPrimCall(&mut st, AstPrim::BorrowOf, [bytesExpr]);
+    szNode = emitPrimCall(&mut st, AstPrim::Size, [borrowBytes]);
     return inferExpr(st, szNode);
 };
 
@@ -3345,7 +3366,7 @@ fn emitStrInlineBytesTest(st: St, varName: &String, strKind: Int, fieldName: &St
     for i in 0..n {
         st = emitStrBytesFieldExpr(st, varName, fieldName);
         bytesExpr = st.nid;
-        borrowBytes = emitBuiltinCall(&mut st, "BorrowOf", [bytesExpr]);
+        borrowBytes = emitPrimCall(&mut st, AstPrim::BorrowOf, [bytesExpr]);
         iNameId = emitName(&mut st, intText(i));
         iValId = emitIn(&mut st, AstNode::Value { value: AstValue::VInt { n: iNameId } });
         idxExpr = emitVal(&mut st, iValId);
@@ -3355,16 +3376,16 @@ fn emitStrInlineBytesTest(st: St, varName: &String, strKind: Int, fieldName: &St
             callArgs = [borrowBytes, idxExpr];
             getExpr = emitCall(&mut st, fnVar, &callArgs);
         } else {
-            getExpr = emitBuiltinCall(&mut st, "Get", [borrowBytes, idxExpr]);
+            getExpr = emitPrimCall(&mut st, AstPrim::Get, [borrowBytes, idxExpr]);
         };
         bNameId = emitName(&mut st, intText(toInt(get(&(*lit).bytes, i))));
         bValId = emitIn(&mut st, AstNode::Value { value: AstValue::VTypedInt { n: bNameId, kind: IntKind::U8 } });
         byteLit = emitVal(&mut st, bValId);
-        eqExpr = emitBuiltinCall(&mut st, "Rel 0", [getExpr, byteLit]);
+        eqExpr = emitRelCall(&mut st, AstRel::Eq, [getExpr, byteLit]);
         if acc < 0 {
             acc = eqExpr;
         } else {
-            acc = emitBuiltinCall(&mut st, "And", [acc, eqExpr]);
+            acc = emitPrimCall(&mut st, AstPrim::And, [acc, eqExpr]);
         };
     };
     return inferExpr(st, acc);
@@ -3385,7 +3406,7 @@ fn emitStrEqTest(st: St, varName: &String, info: &StrSlotInfo, lit: &String) -> 
         vty = resolve(&st, scopeLookup(&st, varName));
         vk = kindOf(&st, vty);
         if vk = TyKind::Ref || vk = TyKind::MutRef {
-            recvVar = emitBuiltinCall(&mut st, "DerefOf", [recvVar]);
+            recvVar = emitPrimCall(&mut st, AstPrim::DerefOf, [recvVar]);
         };
         callArgs = [recvVar, litExpr];
         callNode = emitCall(&mut st, fnVar, &callArgs);
@@ -3438,7 +3459,7 @@ fn setSlotAnchor(st: &St, cur: &mut SlotState, path: String, varName: String, cl
 
 fn materializeScalarDeref(st: St, db: &mut DagBuild, cur: &mut SlotState, recv: Int, t: Int, bindChain: &mut List<Int>) -> St ~ {
     referent = resolve(&st, argAt(&st, t, 0));
-    dn = emitBuiltinCall(&mut st, "DerefOf", [recv]);
+    dn = emitPrimCall(&mut st, AstPrim::DerefOf, [recv]);
     derefTE = TE { node: dn, types: [referent, t] };
     spath = catSStr(clone((*cur).anchorPath), ".$s");
     let sname = String::new();
@@ -3501,7 +3522,7 @@ fn materializeAndStabilizeSlot(st: St, db: &mut DagBuild, cur: &mut SlotState, w
                 recvTE = TE { node: recv, types: [t] };
                 if kindOf(&st, t) = TyKind::Ref || kindOf(&st, t) = TyKind::MutRef {
                     referent = resolve(&st, argAt(&st, t, 0));
-                    dn = emitBuiltinCall(&mut st, "DerefOf", [recv]);
+                    dn = emitPrimCall(&mut st, AstPrim::DerefOf, [recv]);
                     recvTE = TE { node: dn, types: [referent, t] };
                 };
                 st = derefProviderCall(st, recvTE);
@@ -4173,12 +4194,12 @@ fn compileSeqBranch(
     if st.status != 0 { return st; };
     target = (*db).target;
     if needUpper && !isTail {
-        st = emitLenBoundAssertStep(st, db, lenVar, "Rel 4", hi, target);
+        st = emitLenBoundAssertStep(st, db, lenVar, AstRel::LtEq, hi, target);
         if st.status != 0 { return st; };
         target = (*db).target;
     };
     if lo > minLo {
-        st = emitLenBoundAssertStep(st, db, lenVar, "Rel 5", lo, target);
+        st = emitLenBoundAssertStep(st, db, lenVar, AstRel::GtEq, lo, target);
         if st.status != 0 { return st; };
         target = (*db).target;
     };
@@ -4278,19 +4299,19 @@ fn compileDagSeqCol(
     return st;
 };
 
-struct GuardCall { pub ok: Bool, pub head: Int, pub args: List<Int>, pub key: String, pub callee: String, pub field: String };
+struct GuardCall { pub ok: Bool, pub head: Int, pub args: List<Int>, pub bi: Option<AstBuiltin>, pub callee: String, pub field: String };
 impl Clone for GuardCall { };
 
 fn guardCallOf(st: &St, e: Int) -> GuardCall ~ {
     ex = exprOf(st, e);
     if !(ex is AstExpression::F) {
-        return GuardCall { ok: false, head: -1, args: [], key: String::new(), callee: String::new(), field: String::new() };
+        return GuardCall { ok: false, head: -1, args: [], bi: Option::None, callee: String::new(), field: String::new() };
     };
     f = ex as AstExpression::F;
     args = listItems(&st.nodes, f.xs);
     hd = exprOf(st, f.f);
     if hd is AstExpression::Var {
-        return GuardCall { ok: true, head: f.f, args: args, key: String::new(), callee: nameText(&st.nodes, (hd as AstExpression::Var).n), field: String::new() };
+        return GuardCall { ok: true, head: f.f, args: args, bi: Option::None, callee: nameText(&st.nodes, (hd as AstExpression::Var).n), field: String::new() };
     };
     if hd is AstExpression::Val {
         b = builtinOfValue(st, (hd as AstExpression::Val).v);
@@ -4301,10 +4322,10 @@ fn guardCallOf(st: &St, e: Int) -> GuardCall ~ {
                 rec = (bnd as AstNode::Builtin).value;
                 if rec is AstBuiltin::FieldBuiltin { field = nameText(&st.nodes, (rec as AstBuiltin::FieldBuiltin).n); };
             };
-            return GuardCall { ok: true, head: f.f, args: args, key: String::fromStr(builtinKey(st, b)), callee: String::new(), field: field };
+            return GuardCall { ok: true, head: f.f, args: args, bi: builtinAt(st, b), callee: String::new(), field: field };
         };
     };
-    return GuardCall { ok: true, head: f.f, args: args, key: String::new(), callee: String::new(), field: String::new() };
+    return GuardCall { ok: true, head: f.f, args: args, bi: Option::None, callee: String::new(), field: String::new() };
 };
 
 fn isMayDivergeOpt(st: &St, optTerm: Int) -> Bool ~ {
@@ -4438,20 +4459,44 @@ fn isMutatingOrConsumingFnTrait(st: &St, callee: &String) -> Bool ~ {
     return false;
 };
 
-fn guardAllowedBuiltin(key: &String) -> Bool ~ {
-    v = key.asStr();
+fn isElemAccessPrim(op: AstPrim) -> Bool ~ { return op is AstPrim::Get || op is AstPrim::First || op is AstPrim::Last; };
+fn guardCallAllowed(c: &GuardCall) -> Bool ~ {
+    if !((*c).bi is Option::Some) { return false; };
+    return guardAllowedBuiltin(&((*c).bi as Option::Some).value);
+};
+fn guardAllowedBuiltin(b: &AstBuiltin) -> Bool ~ {
+    if !((*b) is AstBuiltin::Primitive) { return true; };
+    v = astPrimWord(((*b) as AstBuiltin::Primitive).op);
     return v.same("And") || v.same("Or") || v.same("Not") || v.same("Within")
-        || v.startsWith("Rel ") || v.startsWith("Cast") || v.startsWith("BitCast") || v.startsWith("Float")
+        || v.startsWith("Cast") || v.startsWith("BitCast") || v.startsWith("Float")
         || v.same("Plus") || v.same("Minus") || v.same("Times") || v.same("Div") || v.same("Mod")
         || v.same("WrapAdd") || v.same("WrapSub") || v.same("WrapMul") || v.same("WrapNeg")
         || v.same("SatAdd") || v.same("SatSub") || v.same("SatMul")
         || v.same("BitAnd") || v.same("BitOr") || v.same("BitXor") || v.same("BitNot")
         || v.same("Shl") || v.same("Lshr") || v.same("Shr")
         || v.same("Ctlz") || v.same("Cttz") || v.same("Ctpop") || v.same("Bswap") || v.same("Rotl") || v.same("Rotr")
-        || v.same("Field") || v.same("Is") || v.same("Project") || v.same("Cast") || v.same("Ctor")
         || v.same("BorrowOf") || v.same("DerefOf") || v.same("Size") || v.same("First") || v.same("Last") || v.same("Get")
-        || v.same("StaticBytes") || v.same("Unsize")
-        || v.endsWith(" ToWord") || v.endsWith(" FromWord");
+        || v.same("StaticBytes") || v.same("Unsize");
+};
+fn guardIsBuiltin(c: &GuardCall) -> Bool ~ { return (*c).bi is Option::Some; };
+fn guardPrimIs(c: &GuardCall, op: AstPrim) -> Bool ~ {
+    if !((*c).bi is Option::Some) { return false; };
+    b = &((*c).bi as Option::Some).value;
+    return (*b) is AstBuiltin::Primitive && sameAstPrim(((*b) as AstBuiltin::Primitive).op, op);
+};
+fn guardRelIs(c: &GuardCall, r: AstRel) -> Bool ~ {
+    if !((*c).bi is Option::Some) { return false; };
+    b = &((*c).bi as Option::Some).value;
+    return (*b) is AstBuiltin::Rel && astRelTag(((*b) as AstBuiltin::Rel).r) = astRelTag(r);
+};
+fn guardIsCtor(c: &GuardCall) -> Bool ~ { return (*c).bi is Option::Some && ((*c).bi as Option::Some).value is AstBuiltin::Ctor; };
+fn guardIsField(c: &GuardCall) -> Bool ~ { return (*c).bi is Option::Some && ((*c).bi as Option::Some).value is AstBuiltin::FieldBuiltin; };
+fn guardIsProject(c: &GuardCall) -> Bool ~ { return (*c).bi is Option::Some && ((*c).bi as Option::Some).value is AstBuiltin::Project; };
+fn guardIsCast(c: &GuardCall) -> Bool ~ { return (*c).bi is Option::Some && ((*c).bi as Option::Some).value is AstBuiltin::Cast; };
+fn guardIsVariantTest(c: &GuardCall) -> Bool ~ { return (*c).bi is Option::Some && ((*c).bi as Option::Some).value is AstBuiltin::Is; };
+fn guardBuiltinText(c: &GuardCall) -> String ~ {
+    if !((*c).bi is Option::Some) { return String::new(); };
+    return builtinText(&((*c).bi as Option::Some).value);
 };
 
 fn ctorNameOfHead(st: &St, headExpr: Int) -> String ~ {
@@ -4506,7 +4551,7 @@ fn guardMovedPlaceName(st: &St, e: Int, guardLocals: &HashSet<String>, viewNames
         return String::new();
     };
     c = guardCallOf(st, e);
-    if c.ok && size(&c.args) = 1 && (c.key.eqStr("Field") || c.key.eqStr("Project") || c.key.eqStr("Cast") || c.key.eqStr("DerefOf")) {
+    if c.ok && size(&c.args) = 1 && (guardIsField(&c) || guardIsProject(&c) || guardIsCast(&c) || guardPrimIs(&c, AstPrim::DerefOf)) {
         return guardMovedPlaceName(st, get(&c.args, 0), guardLocals, viewNames);
     };
     return String::new();
@@ -4664,10 +4709,11 @@ fn checkGuardCallSig(st: &St, c: &GuardCall, paramKinds: &mut List<TyKind>) -> (
     si = st.stdNames.lookupIndex(&c.callee);
     if si >= 0 {
         bIdx = *st.stdNames.valueRefAt(si);
-        if bIdx >= 0 && bIdx < size(&st.builtinKinds) {
-            bKey = clone(get(&st.builtinKinds, bIdx));
-            if !guardAllowedBuiltin(&bKey) {
-                return (2, catSStr(catStrS("match guard cannot perform effectful or unsupported operation '", bKey), "'"));
+        bOpt = builtinOfIndex(st, bIdx);
+        if bOpt is Option::Some {
+            bRec = (bOpt as Option::Some).value;
+            if !guardAllowedBuiltin(&bRec) {
+                return (2, catSStr(catStrS("match guard cannot perform effectful or unsupported operation '", builtinText(&bRec)), "'"));
             };
             return (1, String::new());
         };
@@ -4772,17 +4818,17 @@ fn checkGuardExpr(st: St, db: &mut DagBuild, e: Int, types: &List<Int>, idx: &mu
             if st.status != 0 { return st; };
             return typeErrorStr(st, "match guard cannot perform indirect function calls");
         };
-        if size(&c.key.bytes) > 0 {
-            if c.key.eqStr("AwaitOf") || c.key.eqStr("AsyncBlock") {
+        if guardIsBuiltin(&c) {
+            if guardPrimIs(&c, AstPrim::AwaitOf) || guardPrimIs(&c, AstPrim::AsyncBlock) {
                 return typeErrorStr(st, "match guard cannot contain await or async block");
             };
-            if c.key.eqStr("BorrowMutOf") {
+            if guardPrimIs(&c, AstPrim::BorrowMutOf) {
                 return typeErrorStr(st, "match guard cannot take a mutable borrow (&mut)");
             };
-            if !guardAllowedBuiltin(&c.key) {
-                return typeErrorSStr(st, catStrS("match guard cannot perform effectful or unsupported operation '", c.key), "'");
+            if !guardCallAllowed(&c) {
+                return typeErrorSStr(st, catStrS("match guard cannot perform effectful or unsupported operation '", guardBuiltinText(&c)), "'");
             };
-            isCtor = c.key.eqStr("Ctor");
+            isCtor = guardIsCtor(&c);
             for ai in 0..size(&c.args) {
                 a = get(&c.args, ai);
                 argTy = if *idx >= 0 && *idx < size(types) { get(types, *idx) } else { -1 };
@@ -4836,21 +4882,21 @@ struct GuardPostCtx {
 
 fn isTrivialStrFieldBorrow(st: &St, e: Int) -> Bool ~ {
     c = guardCallOf(st, e);
-    if !c.ok || !c.key.eqStr("BorrowOf") || size(&c.args) != 1 { return false; };
+    if !c.ok || !guardPrimIs(&c, AstPrim::BorrowOf) || size(&c.args) != 1 { return false; };
     cf = guardCallOf(st, get(&c.args, 0));
-    if !cf.ok || !cf.key.eqStr("Field") || size(&cf.args) != 1 { return false; };
+    if !cf.ok || !guardIsField(&cf) || size(&cf.args) != 1 { return false; };
     recv = exprOf(st, get(&cf.args, 0));
     if recv is AstExpression::Var { return true; };
     cd = guardCallOf(st, get(&cf.args, 0));
-    return cd.ok && cd.key.eqStr("DerefOf") && size(&cd.args) = 1 && (exprOf(st, get(&cd.args, 0)) is AstExpression::Var);
+    return cd.ok && guardPrimIs(&cd, AstPrim::DerefOf) && size(&cd.args) = 1 && (exprOf(st, get(&cd.args, 0)) is AstExpression::Var);
 };
 
 fn isTrivialStrByteRead(st: &St, e: Int) -> Bool ~ {
     c = guardCallOf(st, e);
     if !c.ok || size(&c.args) != 2 { return false; };
     if !(exprOf(st, get(&c.args, 1)) is AstExpression::Val) { return false; };
-    if c.key.eqStr("Get") { return isTrivialStrFieldBorrow(st, get(&c.args, 0)); };
-    if size(&c.key.bytes) = 0 && (c.callee.eqStr("std$core$storage$sliceGetByte") || c.callee.startsWith("std$core$storage$sliceGetByte<")) {
+    if guardPrimIs(&c, AstPrim::Get) { return isTrivialStrFieldBorrow(st, get(&c.args, 0)); };
+    if !guardIsBuiltin(&c) && (c.callee.eqStr("std$core$storage$sliceGetByte") || c.callee.startsWith("std$core$storage$sliceGetByte<")) {
         return isTrivialStrFieldBorrow(st, get(&c.args, 0));
     };
     return false;
@@ -4858,14 +4904,14 @@ fn isTrivialStrByteRead(st: &St, e: Int) -> Bool ~ {
 
 fn isTrivialStrStaticLit(st: &St, e: Int) -> Bool ~ {
     c = guardCallOf(st, e);
-    if !c.ok || !c.key.eqStr("Ctor") || size(&c.args) != 1 { return false; };
+    if !c.ok || !guardIsCtor(&c) || size(&c.args) != 1 { return false; };
     cs = guardCallOf(st, get(&c.args, 0));
-    return cs.ok && cs.key.eqStr("StaticBytes") && size(&cs.args) = 1 && (exprOf(st, get(&cs.args, 0)) is AstExpression::Val);
+    return cs.ok && guardPrimIs(&cs, AstPrim::StaticBytes) && size(&cs.args) = 1 && (exprOf(st, get(&cs.args, 0)) is AstExpression::Val);
 };
 
 fn isTrivialStrEqCall(st: &St, e: Int) -> Bool ~ {
     c = guardCallOf(st, e);
-    if !c.ok || size(&c.key.bytes) != 0 || size(&c.args) != 2 { return false; };
+    if !c.ok || guardIsBuiltin(&c) || size(&c.args) != 2 { return false; };
     if !(c.callee.eqStr("<std$string$string$Str>::same")
         || c.callee.startsWith("<std$string$string$Str>::same<")
         || c.callee.eqStr("<std$string$string$String>::eqStr")
@@ -4876,7 +4922,7 @@ fn isTrivialStrEqCall(st: &St, e: Int) -> Bool ~ {
     a0Ok = exprOf(st, a0) is AstExpression::Var;
     if !a0Ok {
         cd = guardCallOf(st, a0);
-        a0Ok = cd.ok && cd.key.eqStr("DerefOf") && size(&cd.args) = 1 && (exprOf(st, get(&cd.args, 0)) is AstExpression::Var);
+        a0Ok = cd.ok && guardPrimIs(&cd, AstPrim::DerefOf) && size(&cd.args) = 1 && (exprOf(st, get(&cd.args, 0)) is AstExpression::Var);
     };
     return a0Ok && isTrivialStrStaticLit(st, get(&c.args, 1));
 };
@@ -4887,17 +4933,17 @@ fn isTrivialPatternTest(st: &St, e: Int) -> Bool ~ {
     if !(ex is AstExpression::F) { return false; };
     if isTrivialStrEqCall(st, e) { return true; };
     c = guardCallOf(st, e);
-    if size(&c.key.bytes) = 0 { return false; };
-    if c.key.eqStr("Is") && size(&c.args) = 1 { return exprOf(st, get(&c.args, 0)) is AstExpression::Var; };
-    if c.key.eqStr("Not") && size(&c.args) = 1 { return isTrivialPatternTest(st, get(&c.args, 0)); };
-    if (c.key.eqStr("Rel 0") || c.key.eqStr("Rel 2") || c.key.eqStr("Rel 4") || c.key.eqStr("Rel 5")) && size(&c.args) = 2 {
+    if !guardIsBuiltin(&c) { return false; };
+    if guardIsVariantTest(&c) && size(&c.args) = 1 { return exprOf(st, get(&c.args, 0)) is AstExpression::Var; };
+    if guardPrimIs(&c, AstPrim::Not) && size(&c.args) = 1 { return isTrivialPatternTest(st, get(&c.args, 0)); };
+    if (guardRelIs(&c, AstRel::Eq) || guardRelIs(&c, AstRel::Lt) || guardRelIs(&c, AstRel::LtEq) || guardRelIs(&c, AstRel::GtEq)) && size(&c.args) = 2 {
         a0 = exprOf(st, get(&c.args, 0));
         a1 = exprOf(st, get(&c.args, 1));
         if (a0 is AstExpression::Var || a0 is AstExpression::Val) && (a1 is AstExpression::Var || a1 is AstExpression::Val) { return true; };
-        if c.key.eqStr("Rel 0") && (a1 is AstExpression::Val) && isTrivialStrByteRead(st, get(&c.args, 0)) { return true; };
+        if guardRelIs(&c, AstRel::Eq) && (a1 is AstExpression::Val) && isTrivialStrByteRead(st, get(&c.args, 0)) { return true; };
         return false;
     };
-    if c.key.eqStr("And") && size(&c.args) = 2 {
+    if guardPrimIs(&c, AstPrim::And) && size(&c.args) = 2 {
         return isTrivialPatternTest(st, get(&c.args, 0)) && isTrivialPatternTest(st, get(&c.args, 1));
     };
     return false;
@@ -5607,21 +5653,21 @@ fn checkPureBodyExpr(st: St, gcx: &mut GuardPostCtx, e: Int, types: &List<Int>, 
         if !(hd is AstExpression::Var) && !(hd is AstExpression::Val) {
             return typeErrorStr(st, "match guard cannot perform indirect function calls");
         };
-        if size(&c.key.bytes) > 0 {
-            if c.key.eqStr("AwaitOf") || c.key.eqStr("AsyncBlock") {
+        if guardIsBuiltin(&c) {
+            if guardPrimIs(&c, AstPrim::AwaitOf) || guardPrimIs(&c, AstPrim::AsyncBlock) {
                 return typeErrorStr(st, "match guard cannot call function containing await or async block");
             };
-            if c.key.eqStr("BorrowMutOf") {
+            if guardPrimIs(&c, AstPrim::BorrowMutOf) {
                 return typeErrorStr(st, "match guard cannot call function taking a mutable borrow (&mut)");
             };
-            if !guardAllowedBuiltin(&c.key) {
-                return typeErrorSStr(st, catStrS("match guard cannot call function performing effectful operation '", c.key), "'");
+            if !guardCallAllowed(&c) {
+                return typeErrorSStr(st, catStrS("match guard cannot call function performing effectful operation '", guardBuiltinText(&c)), "'");
             };
             for ai in 0..size(&c.args) {
                 st = checkPureBodyExpr(st, gcx, get(&c.args, ai), types, idx, bodyLocals, callSeen, mainTypes, genTypes);
                 if st.status != 0 { return st; };
             };
-            if c.key.eqStr("Ctor") {
+            if guardIsCtor(&c) {
                 let dropSeen: HashSet<String> = HashSet::new();
                 st = checkGuardTypeDropPure(st, gcx, myTy, &mut dropSeen, callSeen, mainTypes, genTypes);
                 if st.status != 0 { return st; };
@@ -5631,7 +5677,7 @@ fn checkPureBodyExpr(st: St, gcx: &mut GuardPostCtx, e: Int, types: &List<Int>, 
                     st = checkGuardCalleePure(st, gcx, &bodyFn, callSeen, mainTypes, genTypes);
                     if st.status != 0 { return st; };
                 };
-            } else if c.key.eqStr("Get") || c.key.eqStr("First") || c.key.eqStr("Last") {
+            } else if guardPrimIs(&c, AstPrim::Get) || guardPrimIs(&c, AstPrim::First) || guardPrimIs(&c, AstPrim::Last) {
                 st = checkGuardElemAccessPure(st, gcx, myTy, callSeen, mainTypes, genTypes);
                 if st.status != 0 { return st; };
             };
@@ -5654,12 +5700,13 @@ fn checkPureBodyExpr(st: St, gcx: &mut GuardPostCtx, e: Int, types: &List<Int>, 
         si = st.stdNames.lookupIndex(&c.callee);
         if si >= 0 && st.fns.lookupIndex(&c.callee) < 0 {
             bIdx = *st.stdNames.valueRefAt(si);
-            if bIdx >= 0 && bIdx < size(&st.builtinKinds) {
-                bKey = clone(get(&st.builtinKinds, bIdx));
-                if !guardAllowedBuiltin(&bKey) {
-                    return typeErrorSStr(st, catStrS("match guard cannot perform effectful or unsupported operation '", bKey), "'");
+            bOpt = builtinOfIndex(&st, bIdx);
+            if bOpt is Option::Some {
+                bRec = (bOpt as Option::Some).value;
+                if !guardAllowedBuiltin(&bRec) {
+                    return typeErrorSStr(st, catStrS("match guard cannot perform effectful or unsupported operation '", builtinText(&bRec)), "'");
                 };
-                if bKey.eqStr("Get") || bKey.eqStr("First") || bKey.eqStr("Last") {
+                if bRec is AstBuiltin::Primitive && isElemAccessPrim((bRec as AstBuiltin::Primitive).op) {
                     return checkGuardElemAccessPure(st, gcx, myTy, callSeen, mainTypes, genTypes);
                 };
                 return st;
@@ -6667,7 +6714,7 @@ fn emitGuardViewBindings(st: St, binders: &List<ArmBinder>, guardNode: Int) -> G
                 dEv = emitVar(&mut st, clone((*slot).anchorVar));
                 vExpr = st.nid;
                 if kindOf(&st, resolve(&st, (*slot).anchorTy)) = TyKind::MutRef {
-                    dD = emitBuiltinCall(&mut st, "DerefOf", [vExpr]);
+                    dD = emitPrimCall(&mut st, AstPrim::DerefOf, [vExpr]);
                     bArgs = [dD];
                     st = inferBorrowCall(st, false, &bArgs);
                     if st.status != 0 { return GuardViewOut { st: st, steps: steps, varMap: varMap, viewNames: viewNames }; };
@@ -7422,7 +7469,7 @@ fn prepareRichSubject(st: St, initializer: Int, preserveMutRef: Bool) -> FlatSub
             st = freshMatchName(st);
             n = st.nid;
             name = nameText(&st.nodes, n);
-            dD = emitBuiltinCall(&mut st, "DerefOf", [initializer]);
+            dD = emitPrimCall(&mut st, AstPrim::DerefOf, [initializer]);
             bArgs = [dD];
             st = inferBorrowCall(st, true, &bArgs);
             if st.status = 0 {
