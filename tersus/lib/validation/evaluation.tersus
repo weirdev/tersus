@@ -74,6 +74,39 @@ fn withZero(index: &FactIndex, seeds: List<Int>) -> List<Int> {
     return seeds;
 };
 
+// Reads written in proofs carry no bounds check, so a read is traced into a
+// sequence only at an index proved to satisfy 0 <= at and at - length <= gap.
+fn indexProvedBelow(state: &ValidatorContext, index: &FactIndex, at: Int, length: Int, gap: Int) -> Bool {
+    near = nearFacts(state, index, withZero(index, [at, length]));
+    classes = leastClasses(semanticFacts(near.equalities, near.applications, near.constants));
+    lengthValue = integerValueIn(classes, near.constants, length);
+    position = integerValueIn(classes, near.constants, at);
+    if lengthValue is IntegerLookup::Found && position is IntegerLookup::Found {
+        n = (lengthValue as IntegerLookup::Found).value;
+        i = (position as IntegerLookup::Found).value;
+        excess = viSub(&i, &n);
+        limit = viSmall(gap);
+        if viIsNonNeg(&i) && !viGt(&excess, &limit) { return true; };
+    };
+    orders = refinedOrders(classes, constantOrders(near.orders, near.constants), near.different);
+    differences = constantDifferences(near.constants, comparisonDifferences(orders, near.differences));
+    below = hasDifferenceIn(classes, differences, at, length, gap);
+    if below = false { below = linearEntails(near, at, length, gap); };
+    return below && knownNonnegativeWith(near, signFacts(near), at);
+};
+
+fn indexProvedInList(state: &ValidatorContext, index: &FactIndex, at: Int, list: Int, gap: Int) -> Bool {
+    sized = nearApplications(state, index, list);
+    for lengthApp in &sized.applications {
+        if isBuiltinFn(lengthApp.function, ValidatorBuiltin::Size) && size(lengthApp.arguments) = 1 {
+            if sized.terms.contains(get(lengthApp.arguments, 0)) {
+                if indexProvedBelow(state, index, at, lengthApp.id, gap) { return true; };
+            };
+        };
+    };
+    return false;
+};
+
 // A recorded read can be traced through a sequence operation when its index
 // is known to survive. Each hop reads what the list is made of from the index
 // links and asks its questions on the slice ladder, so a hop costs at most the
@@ -95,8 +128,10 @@ fn readThroughSequence(context: ValidatorContext, index: &FactIndex, result: Int
             if moved = false && made.terms.contains(app.id) {
                 if isBuiltinFn(app.function, ValidatorBuiltin::NewArray) {
                     if size(app.arguments) = 2 {
-                        fact = EqualityFact { left: result, right: get(app.arguments, 1) };
-                        state.equalities.push(fact);
+                        if indexProvedBelow(&state, index, at, get(app.arguments, 0), -1) {
+                            fact = EqualityFact { left: result, right: get(app.arguments, 1) };
+                            state.equalities.push(fact);
+                        };
                         return state;
                     };
                 };
@@ -116,16 +151,13 @@ fn readThroughSequence(context: ValidatorContext, index: &FactIndex, result: Int
                             state = contextWithConstant(state, ConstantTerm { id: at, kind: ConstantKind::IntConst, value: clone((a as IntegerLookup::Found).value) });
                             atStated = true;
                         };
+                        distinct = false;
                         if a is IntegerLookup::Found {
                             if b is IntegerLookup::Found {
-                                if !viEq((a as IntegerLookup::Found).value, (b as IntegerLookup::Found).value) {
-                                    current = get(app.arguments, 0);
-                                    moved = true;
-                                };
+                                if !viEq((a as IntegerLookup::Found).value, (b as IntegerLookup::Found).value) { distinct = true; };
                             };
                         };
-                        if moved = false {
-                            distinct = false;
+                        if distinct = false {
                             for d in near.different {
                                 if sameIn(classes, d.left, at) {
                                     if sameIn(classes, d.right, changed) { distinct = true; };
@@ -134,8 +166,13 @@ fn readThroughSequence(context: ValidatorContext, index: &FactIndex, result: Int
                                     if sameIn(classes, d.right, at) { distinct = true; };
                                 };
                             };
-                            if distinct {
-                                current = get(app.arguments, 0);
+                        };
+                        if distinct {
+                            original = get(app.arguments, 0);
+                            inBounds = indexProvedInList(&state, index, at, current, -1);
+                            if inBounds = false { inBounds = indexProvedInList(&state, index, at, original, -1); };
+                            if inBounds {
+                                current = original;
                                 moved = true;
                             };
                         };
@@ -146,61 +183,12 @@ fn readThroughSequence(context: ValidatorContext, index: &FactIndex, result: Int
                         original = get(app.arguments, 0);
                         // Guard Pop identically to Push: proof get carries no bounds check, so
                         // Get(Pop(b), at) only steps to Get(b, at) when 0 <= at < size(Pop(b)).
-                        sizedCur = nearApplications(state, index, current);
-                        for lengthApp in &sizedCur.applications {
-                            if moved = false && isBuiltinFn(lengthApp.function, ValidatorBuiltin::Size) {
-                                if size(lengthApp.arguments) = 1 && sizedCur.terms.contains(get(lengthApp.arguments, 0)) {
-                                    near = nearFacts(state, index, withZero(index, [at, lengthApp.id]));
-                                    classes = leastClasses(semanticFacts(near.equalities, near.applications, near.constants));
-                                    length = integerValueIn(classes, near.constants, lengthApp.id);
-                                    position = integerValueIn(classes, near.constants, at);
-                                    if length is IntegerLookup::Found && position is IntegerLookup::Found {
-                                        n = (length as IntegerLookup::Found).value;
-                                        i = (position as IntegerLookup::Found).value;
-                                        if viIsNonNeg(&i) && viLt(&i, &n) { current = original; moved = true; };
-                                    };
-                                    if moved = false {
-                                        orders = refinedOrders(classes, constantOrders(near.orders, near.constants), near.different);
-                                        differences = constantDifferences(near.constants, comparisonDifferences(orders, near.differences));
-                                        below = hasDifferenceIn(classes, differences, at, lengthApp.id, -1);
-                                        if below = false { below = linearEntails(near, at, lengthApp.id, -1); };
-                                        if below && knownNonnegativeWith(near, signFacts(near), at) {
-                                            current = original;
-                                            moved = true;
-                                        };
-                                    };
-                                };
-                            };
-                        };
-                        if moved = false {
-                            sizedOrig = nearApplications(state, index, original);
-                            for lengthApp in &sizedOrig.applications {
-                                if moved = false && isBuiltinFn(lengthApp.function, ValidatorBuiltin::Size) {
-                                    if size(lengthApp.arguments) = 1 && sizedOrig.terms.contains(get(lengthApp.arguments, 0)) {
-                                        near = nearFacts(state, index, withZero(index, [at, lengthApp.id]));
-                                        classes = leastClasses(semanticFacts(near.equalities, near.applications, near.constants));
-                                        length = integerValueIn(classes, near.constants, lengthApp.id);
-                                        position = integerValueIn(classes, near.constants, at);
-                                        if length is IntegerLookup::Found && position is IntegerLookup::Found {
-                                            n = (length as IntegerLookup::Found).value;
-                                            i = (position as IntegerLookup::Found).value;
-                                            oneV = viOne();
-                                            nPrev = viSub(&n, &oneV);
-                                            if viIsNonNeg(&i) && viLt(&i, &nPrev) { current = original; moved = true; };
-                                        };
-                                        if moved = false {
-                                            orders = refinedOrders(classes, constantOrders(near.orders, near.constants), near.different);
-                                            differences = constantDifferences(near.constants, comparisonDifferences(orders, near.differences));
-                                            below = hasDifferenceIn(classes, differences, at, lengthApp.id, -2);
-                                            if below = false { below = linearEntails(near, at, lengthApp.id, -2); };
-                                            if below && knownNonnegativeWith(near, signFacts(near), at) {
-                                                current = original;
-                                                moved = true;
-                                            };
-                                        };
-                                    };
-                                };
-                            };
+                        if indexProvedInList(&state, index, at, current, -1) {
+                            current = original;
+                            moved = true;
+                        } else if indexProvedInList(&state, index, at, original, -2) {
+                            current = original;
+                            moved = true;
                         };
                     };
                 };
