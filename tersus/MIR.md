@@ -570,9 +570,9 @@ instance "n" "f" N ARG... | instance "n" builtin
                                        and its arguments (each ARG `size SIZE` or `type T`); `builtin`
                                        for a builtin-backed Sequence/Growable bound call
 shared N ("x" OPERAND)...              a shared environment, numbered from 0 in order
-function ... | main ...                the version 1 header line, then:
+function ... | main ...                the version 1 header line (with optional trailing `mutborrowed N L... from N L... [fromthrough N L...]`), then:
 fnmeta kind <FnKindWord> span <line> <col> extern none|some "<sym>" flags <0|1> <0|1> attrs <N> ... [opaque ...] [dispatch ...]
-spec requires P ensures P termination P|none writes N "w"... mutparams N "p"... from N "p"...
+spec requires P ensures P termination P|none writes N "w"... mutparams N "p"... from N "p"... [fromthrough N "p[:f1,f2]"...]
 env ENV
 local <id> <kindWord> none|some "<name>" <Type>
 loop B body B invariant P termination P|none exit B|pruned|absorbed env ENV

@@ -102,6 +102,7 @@ The validator knows a block through ghost functions, usable in contracts, `affir
 | `Addr::alloc(n)` | `n >= 0` | `(p, ghost b)`: `base(b) = p`, `cap(b) = n`, `whole(b)`, a new `origin(b)`, no slot filled |
 | `Addr::get(p, i, b)` | `filled(b, i)` | `at(b, i)`, a view: reading it moves nothing, and `b` is lent |
 | `Addr::getRef(p, i, b)` | `filled(b, i)`, `frac(b) > 0` | `&T from b` pointing to slot `i` (`*return = at(b, i)`), zero-copy scalar pointer borrow |
+| `Addr::getRefAt(p, i, b)` | `addrBase(p) = base(*b)`, `addrIdx(p) >= 0`, `i >= 0`, `addrIdx(p) + i < cap(*b)`, `filled(*b, addrIdx(p) + i)`, `frac(*b) > 0` | `&'a T` from `b: &'a Block<T>` pointing to subslice slot `addrIdx(p) + i` (`*return === at(*b, addrIdx(p) + i)`), zero-copy scalar pointer borrow |
 | `Block::empty()` | (none) | ghost `Block<T>` with `base = Addr::null()`, `whole`, `cap = 0`, `count = 0` (zero runtime cost) |
 | `Block::discardEmpty(b)` | `base(b) = Addr::null()`, `whole(b)`, `cap(b) = 0`, `count(b) = 0` | `0`; consumes empty ghost block `b` without calling `Addr::free` |
 | `Addr::write(p, i, x, b)` | `!filled(b, i)` | a block with slot `i` filled with `x` |

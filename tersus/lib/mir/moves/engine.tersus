@@ -37,7 +37,7 @@ import mir::moves::domain {
     placesOf, mayPlacesOf, resolvePlaceChain, resolvePlace, readPlace,
     ancestorsOrSelf, descendsFrom, loansOfState, mutableHolderLoan,
     LoanRow, loanRows, loanPlacesOf,
-    lentArguments, mutArguments, knownCallee, resultFromArgs,
+    lentArguments, mutArguments, knownCallee, resultFromArgs, lookupThroughSpec, projectedFieldsHoldMutRef,
     SourceArg, resultSourcePlaces, HeldMutationEntry, heldMutationPlaces,
     returnedArgumentLoans, genericCallee, storingCallee, BoundaryHolder, boundaryHolders,
     callersPlace, exactCandidate,
@@ -772,6 +772,7 @@ fn defineState(st: MoveState, d: Int, view0: &List<Place>) -> MoveState ~ {
             dRb = mem::replace(&mut st.reborrowedThrough, newReb);
         };
     };
+    st.directBorrows.remove(&d);
     st.exact.remove(&d);
     st.shared.remove(&d);
     return st;
@@ -2347,6 +2348,38 @@ fn assignStmt(
         outErrs = appendErrs(outErrs, assignTailErrors(mp, cache, fnInfo, cx, liveNow, pos, &st1, d, ty, hasBorrow, borrowMut, &borrowTarget, &view, lrModelled, line, rvPos));
     };
 
+    let directBorrowVal: List<Int> = [];
+    if size(&fnInfo.specFromThrough) > 0 {
+        if hasBorrow {
+            if intListContains(&fnInfo.params, borrowTarget.root) {
+                directBorrowVal.push(borrowTarget.root);
+            };
+            dbBIdx = st1.directBorrows.lookupIndex(&borrowTarget.root);
+            if dbBIdx >= 0 {
+                directBorrowVal = unionInts(&directBorrowVal, st1.directBorrows.valueRefAt(dbBIdx));
+            };
+        } else {
+            if tag.same("listop") && textStrAt(line, rvPos + 1).same("addrGetRef") {
+                ao0 = operandEnd(line, rvPos + 3);
+                ao1 = operandEnd(line, ao0);
+                blkOp = operandLocalAt(line, ao1);
+                if blkOp is Option::Some {
+                    blId = (blkOp as Option::Some).value;
+                    for bpl in placesOf(&st1, blId) {
+                        if intListContains(&fnInfo.params, bpl.root) { directBorrowVal.push(bpl.root); };
+                    };
+                };
+            };
+            for uu in &used {
+                dbUIdx = st1.directBorrows.lookupIndex(&uu.local);
+                if dbUIdx >= 0 {
+                    directBorrowVal = unionInts(&directBorrowVal, st1.directBorrows.valueRefAt(dbUIdx));
+                };
+            };
+            if size(&directBorrowVal) > 0 { directBorrowVal = nubInts(&directBorrowVal); };
+        };
+    };
+
     // Move st1 directly without cloning!
     base = holdState(mp, cache, fnInfo, cx, pos, defineState(st1, d, &view), d, &view);
 
@@ -2372,6 +2405,28 @@ fn assignStmt(
     };
 
     if rebOut is Option::Some { base.reborrowedThrough.insert(d, (rebOut as Option::Some).value); };
+    if size(&directBorrowVal) > 0 { base.directBorrows.insert(d, directBorrowVal); };
+    if size(&fnInfo.specFromThrough) > 0 && tag.same("listop") && textStrAt(line, rvPos + 1).same("swapRef") {
+        swRhs = operandLocalAt(line, operandEnd(line, rvPos + 3));
+        if swRhs is Option::Some {
+            swDbIdx = base.directBorrows.lookupIndex((swRhs as Option::Some).value);
+            if swDbIdx >= 0 {
+                swDbs = clone(*base.directBorrows.valueRefAt(swDbIdx));
+                swSr = operandLocalAt(line, rvPos + 3);
+                if swSr is Option::Some {
+                    for swT in assignRefTargets(fnInfo, &base, (swSr as Option::Some).value, []) {
+                        swE = base.directBorrows.lookupIndex(&swT.root);
+                        if swE >= 0 {
+                            swM = unionInts(base.directBorrows.valueRefAt(swE), &swDbs);
+                            base.directBorrows.insert(swT.root, swM);
+                        } else {
+                            base.directBorrows.insert(swT.root, clone(swDbs));
+                        };
+                    };
+                };
+            };
+        };
+    };
     if exactOut is Option::Some { base.exact.insert(d, (exactOut as Option::Some).value); };
     if markSharedD { base.shared.insert(d); };
     for srRoot in &swapSharedRoots { base.shared.insert(srRoot); };
@@ -2744,6 +2799,24 @@ fn updatePlace(
         defSt.may.remove(&root);
     };
     dSh = mem::replace(&mut defSt.shared, sharedOut);
+    if size(&fnInfo.specFromThrough) > 0 {
+        let arDbs: List<Int> = [];
+        for aDb in &rvAcc {
+            arIdx = st1.directBorrows.lookupIndex(&aDb.local);
+            if arIdx >= 0 { arDbs = unionInts(&arDbs, st1.directBorrows.valueRefAt(arIdx)); };
+        };
+        if size(&arDbs) > 0 {
+            for tDb in &targets {
+                tIdx = defSt.directBorrows.lookupIndex(&tDb.root);
+                if tIdx >= 0 {
+                    tMerged = unionInts(defSt.directBorrows.valueRefAt(tIdx), &arDbs);
+                    defSt.directBorrows.insert(tDb.root, tMerged);
+                } else {
+                    defSt.directBorrows.insert(tDb.root, clone(arDbs));
+                };
+            };
+        };
+    };
     defined = defSt;
 
     tag = textStrAt(line, rvPos);
@@ -2993,8 +3066,8 @@ fn callApplyResultState(
     boundary: &List<BoundaryHolder>,
     boundaryKeep: &List<Bool>
 ) -> MoveState ~ {
-    resultPlaces = resultSourcePlaces(&returnedFields, sources);
-    declaredPlaces = resultSourcePlaces(&returnedFields, declared);
+    resultPlaces = resultSourcePlaces(fnInfo, &returnedFields, sources);
+    declaredPlaces = resultSourcePlaces(fnInfo, &returnedFields, declared);
     defSt = defineState(returnedFields, dest, []);
     defSt.loans.remove(&dest);
     defSt.extraLoans.remove(&dest);
@@ -3044,20 +3117,100 @@ fn callApplyResultState(
     };
 
     srcParents = [];
+    let callDirectBorrows: List<Int> = [];
+    trackCallDirect = size(&fnInfo.specFromThrough) > 0;
     for s in sources {
         ol = operandLocalTok(&s.op);
-        if (ol is Option::Some) && (ol as Option::Some).value != dest { srcParents.push((ol as Option::Some).value); };
+        if (ol is Option::Some) {
+            sl = (ol as Option::Some).value;
+            if s.throughOnly {
+                if isReferenceLocal(fnInfo, sl) {
+                    lps = loansOfState(&windowed, sl);
+                    if size(&lps) > 0 {
+                        for lp in &lps {
+                            pIdx = windowed.parents.lookupIndex(&lp.root);
+                            if pIdx >= 0 {
+                                opList = clone(*windowed.parents.valueRefAt(pIdx));
+                                for op in &opList {
+                                    if op != dest { srcParents.push(op); };
+                                };
+                            };
+                        };
+                    } else {
+                        pIdx = windowed.parents.lookupIndex(&sl);
+                        if pIdx >= 0 {
+                            opList = clone(*windowed.parents.valueRefAt(pIdx));
+                            for op in &opList {
+                                if op != dest { srcParents.push(op); };
+                            };
+                        };
+                    };
+                } else {
+                    pIdx = windowed.parents.lookupIndex(&sl);
+                    if pIdx >= 0 {
+                        opList = clone(*windowed.parents.valueRefAt(pIdx));
+                        for op in &opList {
+                            if op != dest { srcParents.push(op); };
+                        };
+                    };
+                };
+            } else {
+                if sl != dest { srcParents.push(sl); };
+                if trackCallDirect {
+                    dbSIdx = windowed.directBorrows.lookupIndex(&sl);
+                    if dbSIdx >= 0 {
+                        callDirectBorrows = unionInts(&callDirectBorrows, windowed.directBorrows.valueRefAt(dbSIdx));
+                    };
+                    if s.borrowed {
+                        if intListContains(&fnInfo.params, sl) {
+                            callDirectBorrows.push(sl);
+                        };
+                        for plD in placesOf(&windowed, sl) {
+                            if intListContains(&fnInfo.params, plD.root) {
+                                callDirectBorrows.push(plD.root);
+                            };
+                        };
+                        if isReferenceLocal(fnInfo, sl) {
+                            for llD in loansOfState(&windowed, sl) {
+                                if intListContains(&fnInfo.params, llD.root) {
+                                    callDirectBorrows.push(llD.root);
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
     };
     srcParents = nubInts(&srcParents);
+    callDirectBorrows = nubInts(&callDirectBorrows);
     parented = windowed;
     if size(&srcParents) = 0 { parented.parents.remove(&dest); }
     else { parented.parents.insert(dest, srcParents); };
+    if size(&callDirectBorrows) = 0 { parented.directBorrows.remove(&dest); }
+    else { parented.directBorrows.insert(dest, callDirectBorrows); };
 
     stored = parented;
     for bi in 0..size(boundary) {
         bh = &get(*boundary, bi);
         keep = bi < size(boundaryKeep) && get(boundaryKeep, bi);
         if size(&(*bh).places) > 0 && (*bh).holder != dest && keep {
+            if trackCallDirect {
+                let bhDbs: List<Int> = [];
+                for bfr in &(*bh).from {
+                    bfrIdx = stored.directBorrows.lookupIndex(&bfr);
+                    if bfrIdx >= 0 { bhDbs = unionInts(&bhDbs, stored.directBorrows.valueRefAt(bfrIdx)); };
+                };
+                if size(&bhDbs) > 0 {
+                    bhE = stored.directBorrows.lookupIndex(&(*bh).holder);
+                    if bhE >= 0 {
+                        bhM = unionInts(stored.directBorrows.valueRefAt(bhE), &bhDbs);
+                        stored.directBorrows.insert((*bh).holder, bhM);
+                    } else {
+                        stored.directBorrows.insert((*bh).holder, bhDbs);
+                    };
+                };
+            };
             p5i180 = stored.parents.lookupIndex(&(*bh).holder);
             if p5i180 >= 0 {
                 pMut = stored.parents.valueMutAt(p5i180);
@@ -3270,6 +3423,51 @@ fn callPostErrors(
     out = appendErrs(out, &unsourced);
     return appendErrs(out, lostErrors(mp, fnInfo, pos, stPrime, dest));
 };
+struct CallSourcesRes { pub declared: List<SourceArg>, pub sources: List<SourceArg> };
+fn computeCallSources(
+    mp: &MoveProgram,
+    cache: &MoveCache,
+    fnInfo: &FnInfo,
+    stPrime: &MoveState,
+    callNameEarly: &String,
+    calleeOp: &List<Token>,
+    args: &List<List<Token>>,
+    lent: &List<Bool>,
+    resultType: &List<Token>
+) -> CallSourcesRes ~ {
+    declared = resultFromArgs(mp, cache, fnInfo, stPrime, calleeOp, args, resultType);
+    defaultSources = [];
+    nDef = size(args);
+    if size(lent) < nDef { nDef = size(lent); };
+    if nDef > 0 {
+        for i in 0..nDef {
+            aOp = get(args, i);
+            b = get(lent, i);
+            ol = operandLocalTok(aOp);
+            if (ol is Option::Some) {
+                argTy = localTypeRefOr(fnInfo, (ol as Option::Some).value, &mp.intTy);
+                if b || cachedMayHoldRef(mp, cache, argTy) || cachedMayHoldThreadHandle(mp, cache, argTy) || (wordIs(argTy, 0, "param") && HashSet::contains(&mp.boundCalls, callNameEarly)) {
+                    defaultSources.push(SourceArg { op: clone(aOp), borrowed: b, throughOnly: false, throughFields: [] });
+                };
+            };
+        };
+    };
+    sources = [];
+    for da in &declared { sources.push(clone(da)); };
+    if (size(&declared) = 0 && (cachedMayHoldRef(mp, cache, resultType) || cachedMayHoldThreadHandle(mp, cache, resultType))) || cachedHoldsPermRefs(mp, cache, resultType) {
+        for ds in &defaultSources { sources.push(clone(ds)); };
+    };
+    return CallSourcesRes { declared: declared, sources: sources };
+};
+fn markForwardedPackIn(moved: &mut HashMap<String, MovedEntry>, pk: &String) -> Int ~ {
+    p5i = moved.lookupIndex(pk);
+    if p5i >= 0 {
+        me = moved.valueMutAt(p5i);
+        (*me).hasVia = true;
+        (*me).via = String::fromStr("$forwarded");
+    };
+    return 0;
+};
 fn checkCallTerminator(
     mp: &MoveProgram,
     cache: &MoveCache,
@@ -3356,38 +3554,14 @@ fn checkCallTerminator(
         accF = StateErrs { st: st, errs: [] };
         for a in &accItems { accF = accessStep(mp, cache, fnInfo, cx, liveNow, pos, false, true, &call.args, false, accF, a); };
         stPrimeF = accF.st;
-        declaredF = resultFromArgs(mp, &stPrimeF, &call.calleeOp, &call.args);
         resultTypeF = localTypeRefOr(fnInfo, call.dest, &mp.intTy);
-        defaultSourcesF = [];
-        nDefF = size(&call.args);
-        if size(&lent) < nDefF { nDefF = size(&lent); };
-        if nDefF > 0 {
-            for i in 0..nDefF {
-                aOp = get(&call.args, i);
-                b = get(&lent, i);
-                ol = operandLocalTok(aOp);
-                if (ol is Option::Some) {
-                    argTy = localTypeRefOr(fnInfo, (ol as Option::Some).value, &mp.intTy);
-                    if b || cachedMayHoldRef(mp, cache, argTy) || cachedMayHoldThreadHandle(mp, cache, argTy) || (wordIs(argTy, 0, "param") && HashSet::contains(&mp.boundCalls, &callNameEarly)) {
-                        defaultSourcesF.push(SourceArg { op: clone(aOp), borrowed: b });
-                    };
-                };
-            };
-        };
-        sourcesF = [];
-        for da in &declaredF { sourcesF.push(clone(da)); };
-        if (size(&declaredF) = 0 && (cachedMayHoldRef(mp, cache, resultTypeF) || cachedMayHoldThreadHandle(mp, cache, resultTypeF))) || cachedHoldsPermRefs(mp, cache, resultTypeF) {
-            for ds in &defaultSourcesF { sourcesF.push(clone(ds)); };
-        };
+        csF = computeCallSources(mp, cache, fnInfo, &stPrimeF, &callNameEarly, &call.calleeOp, &call.args, &lent, resultTypeF);
+        declaredF = csF.declared;
+        sourcesF = csF.sources;
         for al in &argLocals {
             if !al.borrowed && isPackRoot(fnInfo, al.local) {
                 pk = placeKey(Place { root: al.local, steps: [] });
-                p5i182f = stPrimeF.moved.lookupIndex(&pk);
-                if p5i182f >= 0 {
-                    me = stPrimeF.moved.valueMutAt(p5i182f);
-                    (*me).hasVia = true;
-                    (*me).via = String::fromStr("$forwarded");
-                };
+                dMf = markForwardedPackIn(&mut stPrimeF.moved, &pk);
             };
         };
         returnedFieldsF = stPrimeF;
@@ -3401,29 +3575,10 @@ fn checkCallTerminator(
     for a in &accItems { acc = accessStep(mp, cache, fnInfo, cx, liveNow, pos, collectErrs, true, &call.args, isGhostCallee, acc, a); };
     stPrime = acc.st;
 
-    declared = resultFromArgs(mp, &stPrime, &call.calleeOp, &call.args);
     resultType = localTypeRefOr(fnInfo, call.dest, &mp.intTy);
-    defaultSources = [];
-    nDef = size(&call.args);
-    if size(&lent) < nDef { nDef = size(&lent); };
-    if nDef > 0 {
-        for i in 0..nDef {
-            aOp = get(&call.args, i);
-            b = get(&lent, i);
-            ol = operandLocalTok(aOp);
-            if (ol is Option::Some) {
-                argTy = localTypeRefOr(fnInfo, (ol as Option::Some).value, &mp.intTy);
-                if b || cachedMayHoldRef(mp, cache, argTy) || cachedMayHoldThreadHandle(mp, cache, argTy) || (wordIs(argTy, 0, "param") && HashSet::contains(&mp.boundCalls, &callNameEarly)) {
-                    defaultSources.push(SourceArg { op: clone(aOp), borrowed: b });
-                };
-            };
-        };
-    };
-    sources = [];
-    for da in &declared { sources.push(clone(da)); };
-    if (size(&declared) = 0 && (cachedMayHoldRef(mp, cache, resultType) || cachedMayHoldThreadHandle(mp, cache, resultType))) || cachedHoldsPermRefs(mp, cache, resultType) {
-        for ds in &defaultSources { sources.push(clone(ds)); };
-    };
+    csS = computeCallSources(mp, cache, fnInfo, &stPrime, &callNameEarly, &call.calleeOp, &call.args, &lent, resultType);
+    declared = csS.declared;
+    sources = csS.sources;
 
     outErrs = [];
     if collectErrs {
@@ -3463,12 +3618,7 @@ fn checkCallTerminator(
     for al in &argLocals {
         if !al.borrowed && isPackRoot(fnInfo, al.local) {
             pk = placeKey(Place { root: al.local, steps: [] });
-            p5i182 = stPrime.moved.lookupIndex(&pk);
-            if p5i182 >= 0 {
-                me = stPrime.moved.valueMutAt(p5i182);
-                (*me).hasVia = true;
-                (*me).via = String::fromStr("$forwarded");
-            };
+            dMs = markForwardedPackIn(&mut stPrime.moved, &pk);
         };
     };
     returnedFields = stPrime;
@@ -3571,6 +3721,45 @@ fn checkReturnTerminator(
                 txt = "the value returned holds a reference to ".concatString(describePlace(fnInfo, place))
                     .concatStr(", which is ").concat(&fnInfo.name).concatStr("'s own and ends with the call");
                 ownReturned = [message(fnInfo, pos, &txt)];
+            };
+        };
+        if size(&ownReturned) = 0 && size(&fnInfo.specFromThrough) > 0 {
+            retTy0 = localTypeRefOr(fnInfo, 0, &mp.intTy);
+            if cachedMayHoldRef(mp, cache, retTy0) && !mayHoldUpdate(mp, retTy0) {
+                for p in &fnInfo.params {
+                    pIdx = fnInfo.locals.lookupIndex(&p);
+                    if pIdx >= 0 {
+                        pd = fnInfo.locals.valueRefAt(pIdx);
+                        if (*pd).hasName {
+                            th = lookupThroughSpec(&fnInfo.specFromThrough, &(*pd).name);
+                            if th.found && !projectedFieldsHoldMutRef(mp, &(*pd).ty, &th.fields) {
+                                retLocId = 0;
+                                retDbIdx = st.directBorrows.lookupIndex(&retLocId);
+                                if retDbIdx >= 0 && intListContains(st.directBorrows.valueRefAt(retDbIdx), p) {
+                                    txt = "the value returned borrows ".concatString(&(*pd).name)
+                                        .concatStr(" directly instead of a reference carried inside ").concat(&(*pd).name);
+                                    ownReturned = [message(fnInfo, pos, &txt)];
+                                };
+                                for place in nubPlaces(&ps) {
+                                    if size(&ownReturned) = 0 && place.root = p {
+                                        ptOpt = placeTypeOf(mp, fnInfo, &place);
+                                        isCarriedRefField = (ptOpt is Option::Some) && mayHoldReference(mp, &(ptOpt as Option::Some).value) && !(size(&place.steps) = 0 && referenceType(retTy0));
+                                        fieldAllowed = size(&th.fields) = 0;
+                                        if !fieldAllowed && size(&place.steps) > 0 && (get(&place.steps, 0) is Step::SField) {
+                                            sfNm = clone((get(&place.steps, 0) as Step::SField).field);
+                                            fieldAllowed = listHasString(&th.fields, &sfNm);
+                                        };
+                                        if !isCarriedRefField || !fieldAllowed {
+                                            txt = "the value returned borrows ".concatString(describePlace(fnInfo, place))
+                                                .concatStr(" directly instead of a reference carried inside ").concat(&(*pd).name);
+                                            ownReturned = [message(fnInfo, pos, &txt)];
+                                        };
+                                    };
+                                };
+                            };
+                        };
+                    };
+                };
             };
         };
     };
@@ -4064,7 +4253,7 @@ fn pruneDeadMoveState(stIn: MoveState, liveOut: &HashSet<Int>, params: &List<Int
     st = stIn;
     tot = st.moved.size() + st.views.size() + st.may.size() + st.loans.size() + st.extraLoans.size()
         + st.consts.size() + st.fnAlias.size() + st.parents.size() + st.through.size()
-        + st.reborrowedThrough.size() + st.exact.size();
+        + st.reborrowedThrough.size() + st.directBorrows.size() + st.exact.size();
     if tot <= 48 { return st; };
 
     let keep: HashSet<Int> = HashSet::new();
@@ -4150,6 +4339,7 @@ fn pruneDeadMoveState(stIn: MoveState, liveOut: &HashSet<Int>, params: &List<Int
     dp7 = pruneIntIntListMap(&mut st.parents, &keep);
     dp8 = pruneIntIntListMap(&mut st.through, &keep);
     dp9 = pruneIntIntListMap(&mut st.reborrowedThrough, &keep);
+    dp9b = pruneIntIntListMap(&mut st.directBorrows, &keep);
     dp10 = pruneIntPlaceMap(&mut st.exact, &keep);
 
     if st.moved.size() > 0 {

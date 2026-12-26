@@ -5,7 +5,7 @@ import elaborate::asyncfn { asyncFutureName, attrsHaveAsync };
 import elaborate::loweriface { stubFunction };
 import elaborate::records { codecLifetimeAt, codecRegionAt, codecSizeAt, codecTypeAt, decisionCases, decisionSteps, listItems, nameText, nativeFn, nodeIn, signatureOf };
 import elaborate::state { TyKind, intText };
-import elaborate::lowerstate { LangProviders, lwInterfaceArg, lwLifetimeArg, lwRegionArg, pushLwLifetimeTokens, pushLwRegionTokens, pushLwSizeTokens, pushTyText, PackLoopRec, paramType, simpleType, lwMalformed, swapBuilder, Binding, GenericRec, LBlock, LDecl, LFn, LRv, LStmt, LoopRec, LoopTarget, LowSt, WithScope, BoundedRec, Stmt, TDecl, Term, argOf, claim, cloneOp, cloneOps, cloneSteps, defaultTy, fromCodecTy, functionType, hasText, intAt, isMutRefTy, isRefTy, lfail, ltyRef, lwCat, lwCat3, lwKind, lwBaseNameStr, lwSort, namedType, newBuilder, quote, renderTy, lwSp, typeNameOf, unrefTy, wrapType, Sig };
+import elaborate::lowerstate { LangProviders, computeFromThrough, validationsHaveOutlives, lwInterfaceArg, lwLifetimeArg, lwRegionArg, pushLwLifetimeTokens, pushLwRegionTokens, pushLwSizeTokens, pushTyText, PackLoopRec, paramType, simpleType, lwMalformed, swapBuilder, Binding, GenericRec, LBlock, LDecl, LFn, LRv, LStmt, LoopRec, LoopTarget, LowSt, WithScope, BoundedRec, Stmt, TDecl, Term, argOf, claim, cloneOp, cloneOps, cloneSteps, defaultTy, fromCodecTy, functionType, hasText, intAt, isMutRefTy, isRefTy, lfail, ltyRef, lwCat, lwCat3, lwKind, lwBaseNameStr, lwSort, namedType, newBuilder, quote, renderTy, lwSp, typeNameOf, unrefTy, wrapType, Sig };
 import elaborate::lowerbuild { assignRefUseStmt, binaryRv, borrowRv, copyOp, lifetimeNotePayload, listRv, packReadMark, scopeEndStmt, switchTerm, tempLocal, validationReadsPack, bindName, bodyOf, constOp, definedFunction, emitAssign, emitStmt, emptyBlockPayload, enterScope, exprAt, exprRef, fnConst, ghostHere, ghostStmt, gotoTerm, leaveScope, localBinding, lookupBinding, namesOf, newBlock, newLocal, newLocalWithKind, openBlock, positionStmt, returnTerm, setDecl, setGlobal, stmtAt, terminate, terminationPayload, uniqueName, unreachableTerm, useRv, validationsPayload, visibleEnv };
 import elaborate::lowerexpr { finishInto, lentNames, lowerCondition, lowerLast, lowerOperand, lwLastColons, materializeFunction };
 import elaborate::lowerplace { lowerDerefPlace };
@@ -1252,7 +1252,10 @@ fn defineFunction(ls: LowSt, src: &List<AstNode>, var: String, v: Int) -> LowSt 
         if hasText(&sig.froms, &get(params, i)) { fromLocals.push(intAt(&ls.bParams, i)); };
         i = i + 1;
     };
-    ls = buildFunction(ls, src, parts.ins, parts.outs, parts.term, env, clone(sig.writes), mutParams, clone(sig.froms), fromLocals);
+    isTrImpl = HashSet::contains(&ls.unitMeta.traitImplFns, &ls.bName);
+    hasLtOut = validationsHaveOutlives(src, parts.ins);
+    ftRes = computeFromThrough(&ls, isTrImpl, hasLtOut, &params, &sig.ptys, sig.rty, &sig.froms, &ls.bParams);
+    ls = buildFunction(ls, src, parts.ins, parts.outs, parts.term, env, clone(sig.writes), mutParams, clone(sig.froms), fromLocals, ftRes.specEntries, ftRes.locals);
     done = swapBuilder(&mut ls, outer);
     return ls;
 };
@@ -1283,7 +1286,7 @@ fn lowerParams(ls: LowSt, params: List<String>, sig: &Sig) -> LowSt ~ {
 
 // The function being built, finished under its name (main under ""): its blocks numbered in the order a walk from the
 // entry reaches them, the blocks nothing jumps to dropped
-fn buildFunction(ls: LowSt, src: &List<AstNode>, ins: Int, outs: Int, term: Int, env: Int, writes: List<String>, mutParams: List<String>, specFrom: List<String>, fnFrom: List<Int>) -> LowSt ~ {
+fn buildFunction(ls: LowSt, src: &List<AstNode>, ins: Int, outs: Int, term: Int, env: Int, writes: List<String>, mutParams: List<String>, specFrom: List<String>, fnFrom: List<Int>, specFromThrough: List<String>, fnFromThrough: List<Int>) -> LowSt ~ {
     order = blockOrder(&ls.bBlocks);
     mapping = [];
     i = 0;
@@ -1333,8 +1336,8 @@ fn buildFunction(ls: LowSt, src: &List<AstNode>, ins: Int, outs: Int, term: Int,
     f = LFn {
         name: clone(ls.bName), meta: clone(ls.bMeta), params: clone(ls.bParams), hasReturns: ls.bHasReturns, returns: ls.bReturns, locals: clone(ls.bLocals),
         sizes: clone(ls.bSizes), typeParams: clone(ls.bTypeParams), borrowed: clone(ls.bBorrowed), mutBorrowed: clone(ls.bMutBorrowed),
-        from: fnFrom, blocks: blocks, requires: requires, ensures: ensures, term: termPay, loops: loops, hasLoopSyntax: ls.bHasLoopSyntax, env: env,
-        writes: writes, mutParams: mutParams, specFrom: specFrom
+        from: fnFrom, fromThrough: fnFromThrough, blocks: blocks, requires: requires, ensures: ensures, term: termPay, loops: loops, hasLoopSyntax: ls.bHasLoopSyntax, env: env,
+        writes: writes, mutParams: mutParams, specFrom: specFrom, specFromThrough: specFromThrough
     };
     ls.fnKeys.insert(clone(key));
     ls.functions.insert(key, f);
@@ -1863,7 +1866,7 @@ fn lowerProgram(ls: LowSt, src: &List<AstNode>, stmts: &List<Int>, providers: &L
     for s in stmts { if ls.ok { ls = lowerProgramStatement(ls, src, s); }; };
     if !ls.ok { return ls; };
     if ls.bHasOpen { ls = terminate(ls, returnTerm()); };
-    ls = buildFunction(ls, src, 0 - 1, 0 - 1, 0 - 1, 0 - 1, [], [], [], []);
+    ls = buildFunction(ls, src, 0 - 1, 0 - 1, 0 - 1, 0 - 1, [], [], [], [], [], []);
     if ls.nextElab < size(ls.elab) { return lfail(ls, String::fromStr("Lowering: the elaborated program has expression types the lowering never reached")); };
     ls = resolveFunction(ls, String::new());
     for name in functionNames(&ls) { if ls.ok { ls = resolveFunction(ls, clone(name)); }; };
@@ -2055,6 +2058,6 @@ fn resolveStmt(ls: LowSt, id: Int, s: Stmt, locals: &List<LDecl>, oldNamed: &Has
 };
 fn withText(ls: LowSt, text: String) -> LowSt ~ { ls.name = text; return ls; };
 fn emptyFn() -> LFn ~ {
-    return LFn { name: String::new(), meta: defaultFnMeta(FnKind::Fn), params: [], hasReturns: false, returns: 0 - 1, locals: [], sizes: [], typeParams: [], borrowed: [], mutBorrowed: [], from: [], blocks: [],
-        requires: 0 - 1, ensures: 0 - 1, term: 0 - 1, loops: [], hasLoopSyntax: false, env: 0 - 1, writes: [], mutParams: [], specFrom: [] };
+    return LFn { name: String::new(), meta: defaultFnMeta(FnKind::Fn), params: [], hasReturns: false, returns: 0 - 1, locals: [], sizes: [], typeParams: [], borrowed: [], mutBorrowed: [], from: [], fromThrough: [], blocks: [],
+        requires: 0 - 1, ensures: 0 - 1, term: 0 - 1, loops: [], hasLoopSyntax: false, env: 0 - 1, writes: [], mutParams: [], specFrom: [], specFromThrough: [] };
 };
