@@ -93,6 +93,7 @@ import data::codec::codec {
     decIntLen,
     decSignedVal,
     pushIntDigits,
+    typeAt,
     typeNamedKey
 };
 import data::defs::defs { LangItem, defIsLocalCell, langItemTag, langTypeOf, modelTypeOf };
@@ -311,6 +312,64 @@ fn mirRow<'a>(line: Str<'a>) -> List<Token> ~ {
     tok = tokenizeMir(&s);
     if tok.out is Option::Some { return (tok.out as Option::Some).value; };
     return [];
+};
+fn structuredLayoutVerdict<'a, 'b>(wantedTy: Str<'a>, actualTy: Str<'b>) -> String ~ {
+    wantedToks = mirRow(wantedTy);
+    actualToks = mirRow(actualTy);
+    if size(&wantedToks) = 0 || size(&actualToks) = 0 { return String::fromStr("PARSE: type tokens"); };
+    wantedParsed = typeAt(&wantedToks, 0);
+    actualParsed = typeAt(&actualToks, 0);
+    if wantedParsed.out is Option::None || actualParsed.out is Option::None { return String::fromStr("PARSE: type"); };
+    wantedKey = typeNamedKey(&(wantedParsed.out as Option::Some).value);
+    actualKey = typeNamedKey(&(actualParsed.out as Option::Some).value);
+    rows = [mirRow("tersus-mir 1")];
+    rows.push(mirRow(String::fromStr("struct \"").concat(&wantedKey).concatStr("\" 1 \"len\" int").asStr()));
+    if wantedKey != actualKey {
+        rows.push(mirRow(String::fromStr("struct \"").concat(&actualKey).concatStr("\" 1 \"len\" int").asStr()));
+    };
+    rows.push(mirRow("main \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0"));
+    rows.push(mirRow("fnmeta kind entry span 0 0 extern none flags 0 0 attrs 0"));
+    rows.push(mirRow("local 0 return none int"));
+    rows.push(mirRow(String::fromStr("local 1 temp none ref ").concatStr(actualTy).asStr()));
+    rows.push(mirRow(String::fromStr("local 2 temp none ref ").concatStr(wantedTy).asStr()));
+    rows.push(mirRow("block 0"));
+    rows.push(mirRow("assign 2 use copy 1"));
+    rows.push(mirRow("assign 0 use const int 0"));
+    rows.push(mirRow("return"));
+    rows.push(mirRow("end"));
+    parsed = programAt(&rows);
+    if parsed.out is Option::None { return String::fromStr("PARSE: program"); };
+    return verifyProgram(&(parsed.out as Option::Some).value);
+};
+fn expectStructuredSame<'a, 'b>(wantedTy: Str<'a>, actualTy: Str<'b>) -> String ~ {
+    verdict = structuredLayoutVerdict(wantedTy, actualTy);
+    if size(&verdict.bytes) = 0 { return verdict; };
+    return String::fromStr("mir/verify rejected structured erased layout ").concatStr(actualTy).concatStr(" -> ").concatStr(wantedTy).concatStr(": ").concat(&verdict);
+};
+fn expectStructuredDifferent<'a, 'b>(wantedTy: Str<'a>, actualTy: Str<'b>) -> String ~ {
+    verdict = structuredLayoutVerdict(wantedTy, actualTy);
+    if size(&verdict.bytes) > 0 && !verdict.startsWith("PARSE") { return String::new(); };
+    return String::fromStr("mir/verify accepted structured layout ").concatStr(actualTy).concatStr(" as ").concatStr(wantedTy).concatStr(": ").concat(&verdict);
+};
+// mir/verify compares structured generic arguments with regions and lifetimes erased through Uninit, Block and references.
+fn testStructuredErasedLayouts() -> String ~ {
+    e = expectStructuredSame("named \"Wrap\" 1 type uninit named \"List\" 1 type int", "named \"Wrap\" 1 type uninit named \"List\" 2 type int region rparam \"@a\"");
+    if size(&e.bytes) > 0 { return e; };
+    e = expectStructuredSame("named \"Wrap\" 1 type block named \"List\" 1 type int", "named \"Wrap\" 1 type blockr named \"List\" 2 type int region rsys rparam \"@a\"");
+    if size(&e.bytes) > 0 { return e; };
+    e = expectStructuredSame("named \"Foo\" 1 type lref \"'a\" named \"Vec\" 1 type int", "named \"Foo\" 1 type lref \"'b\" named \"Vec\" 2 type int region rsys");
+    if size(&e.bytes) > 0 { return e; };
+    e = expectStructuredSame("named \"Foo\" 1 type mutref named \"Vec\" 1 type int", "named \"Foo\" 1 type lmutref \"'b\" named \"Vec\" 1 type int");
+    if size(&e.bytes) > 0 { return e; };
+    e = expectStructuredDifferent("named \"Wrap\" 1 type uninit named \"List\" 1 type int", "named \"Wrap\" 1 type uninit named \"List\" 1 type bool");
+    if size(&e.bytes) > 0 { return e; };
+    e = expectStructuredDifferent("named \"Wrap\" 1 type block named \"List\" 1 type int", "named \"Wrap\" 1 type block named \"List\" 1 type bool");
+    if size(&e.bytes) > 0 { return e; };
+    e = expectStructuredDifferent("named \"Foo\" 1 type lref \"'a\" named \"Vec\" 1 type int", "named \"Foo\" 1 type mutref named \"Vec\" 1 type int");
+    if size(&e.bytes) > 0 { return e; };
+    e = expectStructuredDifferent("named \"Foo\" 1 type lref \"'a\" named \"Vec\" 1 type int", "named \"Foo\" 1 type lref \"'a\" named \"Vec\" 1 type bool");
+    if size(&e.bytes) > 0 { return e; };
+    return expectStructuredDifferent("named \"Foo\" 1 type uninit named \"Vec\" 1 type int", "named \"Foo\" 1 type block named \"Vec\" 1 type int");
 };
 
 fn testWorkerErasureBinding() -> String ~ {
@@ -1621,6 +1680,10 @@ fn testAll() -> Int ~ {
     if size(&pairBadErr.bytes) = 0 {
         return fail(String::fromStr("mir/verify accepted Pair<System, Int> as Pair<Int, System>"));
     };
+
+    // 11d2. Structured generic arguments: regions and lifetimes erased through Uninit, Block and references
+    structuredErr = testStructuredErasedLayouts();
+    if size(&structuredErr.bytes) > 0 { return fail(&structuredErr); };
 
     // 11e. mir/verify rejects borrowing a local stack place into &'static (sref)
     srefBorrowRows = [
