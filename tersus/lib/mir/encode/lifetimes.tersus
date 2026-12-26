@@ -35,7 +35,6 @@ import mir::encode::wire {
     localRef,
     operandAt,
     splitNameValue,
-    splitTermItems,
     splitValidationAt
 };
 import mir::full::full { FullBlock };
@@ -187,14 +186,17 @@ fn isLifetimeParamName(s: &String) -> Bool ~ {
     return size(&s.bytes) >= 2 && get(&s.bytes, 0) = toByte(39);
 };
 
+// `op` is empty when the proof is not a lifetime op. A recognized op whose arguments do not all
+// decode in position is `ok = false`: dropping one would shift the remaining slot/lifetime args.
 struct LifetimeOp {
     pub op: String,
+    pub ok: Bool,
     pub args: List<String>
 };
 impl Clone for LifetimeOp { };
 
 fn parseLifetimeProofOp(base: &List<AstNode>, extra: &List<AstNode>, proofId: Int) -> LifetimeOp ~ {
-    empty = LifetimeOp { op: String::new(), args: [] };
+    empty = LifetimeOp { op: String::new(), ok: true, args: [] };
     total = size(base) + size(extra);
     if proofId < 0 || proofId >= total { return empty; };
     nd = splitNodeRef(base, extra, proofId);
@@ -212,20 +214,26 @@ fn parseLifetimeProofOp(base: &List<AstNode>, extra: &List<AstNode>, proofId: In
     if !op.eqStr("$outlives") && !op.eqStr("$ty_outlives") && !op.eqStr("$lt_param_idx") && !op.eqStr("$rebind_lt") && !op.eqStr("$live_ref") {
         return empty;
     };
-    argIds = splitTermItems(base, extra, faXs);
     let args: List<String> = [];
-    for aid in &argIds {
-        if aid >= 0 && aid < total {
-            an = splitNodeRef(base, extra, aid);
-            if (*an) is AstNode::Proof {
-                av = &(((*an) as AstNode::Proof).value);
-                if (*av) is AstProof::ATerm {
-                    args.push(splitNameValue(base, extra, ((*av) as AstProof::ATerm).n));
-                };
-            };
-        };
+    cur = faXs;
+    while cur >= 0 && cur < total ~ {
+        cell = splitNodeRef(base, extra, cur);
+        if !((*cell) is AstNode::Proofs) { return LifetimeOp { op: op, ok: false, args: [] }; };
+        xs = &(((*cell) as AstNode::Proofs).value);
+        if (*xs) is AstProofs::End { return LifetimeOp { op: op, ok: true, args: args }; };
+        c = (*xs) as AstProofs::Cons;
+        aid = c.head;
+        if aid < 0 || aid >= total { return LifetimeOp { op: op, ok: false, args: [] }; };
+        an = splitNodeRef(base, extra, aid);
+        if !((*an) is AstNode::Proof) { return LifetimeOp { op: op, ok: false, args: [] }; };
+        av = &(((*an) as AstNode::Proof).value);
+        if !((*av) is AstProof::ATerm) { return LifetimeOp { op: op, ok: false, args: [] }; };
+        argName = splitNameValue(base, extra, ((*av) as AstProof::ATerm).n);
+        if size(&argName.bytes) = 0 { return LifetimeOp { op: op, ok: false, args: [] }; };
+        args.push(argName);
+        cur = c.tail;
     };
-    return LifetimeOp { op: op, args: args };
+    return LifetimeOp { op: op, ok: false, args: [] };
 };
 
 fn isLifetimeValidationClause(base: &List<AstNode>, extra: &List<AstNode>, clause: &AstValidation) -> Bool ~ {
@@ -1269,13 +1277,14 @@ fn encodeLifetimeValidationClause(
     stepsIn: List<EncStep>,
     state0: BuildState
 ) -> StepsResult ~ {
-    if !model.enabled { return StepsResult { ok: true, steps: stepsIn, state: state0 }; };
     isAssume = clause is AstValidation::Assume;
     pId = if clause is AstValidation::ProofAssert { (clause as AstValidation::ProofAssert).p }
         else if clause is AstValidation::Assume { (clause as AstValidation::Assume).p }
         else { 0 - 1 };
     if pId < 0 { return StepsResult { ok: false, steps: [], state: state0 }; };
     op = parseLifetimeProofOp(&penv.baseArena, extra, pId);
+    if !op.ok { return StepsResult { ok: false, steps: [], state: state0 }; };
+    if !model.enabled { return StepsResult { ok: true, steps: stepsIn, state: state0 }; };
     steps = stepsIn;
 
     if op.op.eqStr("$outlives") && size(&op.args) = 2 {
@@ -1319,13 +1328,17 @@ fn encodeLifetimeValidationClause(
             slotIdx = i - 1;
             ltNm = get(&op.args, i);
             sLoc = lookupSlot(model, lid, slotIdx);
-            eLoc = lookupLtEnd(model, ltNm.asStr());
-            if sLoc >= 0 && eLoc >= 0 {
+            if sLoc < 0 { return StepsResult { ok: false, steps: [], state: state0 }; };
+            // An elided `'_` slot keeps its conservative initial epoch; every named lifetime must resolve.
+            if !ltNm.eqStr("'_") {
+                eLoc = lookupLtEnd(model, ltNm.asStr());
+                if eLoc < 0 { return StepsResult { ok: false, steps: [], state: state0 }; };
                 steps.push(assignStep(sLoc, localRef(eLoc)));
             };
         };
         vLoc = model.validLocals.lookup(&lid, 0 - 1);
-        if vLoc >= 0 { steps.push(assignStep(vLoc, model.trueRef)); };
+        if vLoc < 0 { return StepsResult { ok: false, steps: [], state: state0 }; };
+        steps.push(assignStep(vLoc, model.trueRef));
         return StepsResult { ok: true, steps: steps, state: state0 };
     };
 
@@ -2039,12 +2052,12 @@ fn updateLifetimeAfterRowCore(
         return StepsResult { ok: true, steps: steps, state: st };
     };
 
-    // 3d. `assign d readfield copy/move s <owner> <fieldName>` (or legacy `<fieldName>`)
-    if wordIs(row, 2, "readfield") && (wordIs(row, 3, "copy") || wordIs(row, 3, "move")) && size(row) >= 6 {
+    // 3d. `assign d readfield copy/move s <owner> <fieldName>`
+    if wordIs(row, 2, "readfield") && (wordIs(row, 3, "copy") || wordIs(row, 3, "move")) && size(row) = 7 {
         sOpt = integerAt(row, 4);
         if sOpt is Option::Some {
             s = (sOpt as Option::Some).value;
-            fName = if size(row) >= 7 { textAt(row, 6) } else { textAt(row, 5) };
+            fName = textAt(row, 6);
             sTyOpt = localTypeOf(fnInfo, s);
             if sTyOpt is Option::Some {
                 sTy = (sTyOpt as Option::Some).value;
