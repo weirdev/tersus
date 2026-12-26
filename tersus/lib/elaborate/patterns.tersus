@@ -1,5 +1,5 @@
 import data::ast::ast { AstBody, AstBuiltin, AstExpression, AstNode, AstOptName, AstOptTermination, AstProof, AstRule, AstStatement, AstTermination, AstValidation, AstValue };
-import data::codec::codec { catStrS, catSStr, catStrings, parseInt, pushIntDigits };
+import data::codec::codec { IntKind, catStrS, catSStr, catStrings, decimalInIntKindRange, intKindFromTag, intKindMaxDecimal, intKindMinDecimal, intKindName, intKindSuffix, intKindTag, parseInt, parseU64, pushIntDigits, u64ToString };
 import data::defs::defs { DefKind, FnTraitKind };
 import data::meta::meta { stripLocalPrefix };
 import data::patternkeys::patternkeys { structuralCoverageIdentity };
@@ -12,7 +12,7 @@ import elaborate::expr { branchType, derefProviderCall, derefTarget, emitFieldVa
 import elaborate::out { emitBuiltinCall, emitCall, emitExpressions, emitIn, emitName, emitProofs, emitStatements, emitVal, emitValidations, emitVar };
 import elaborate::records { FlatArmView, decisionCases, decisionSteps, exprOf, flatBindings, isVar, listItems, mentionsVariable, nameText, namesText, nativeFn, nodeIn, patFields, patItems, patternLineCol, varName };
 import elaborate::refs { captureExpression, joinBranchReferences, refsOf, resetBranchReferences, withRefs };
-import elaborate::state { CtorInfo, Refs, St, TE, Ty, TyKind, activeContextRegion, addTyIn, argAt, defaultRegions, expect, fail, failIn, firstText, indexIn, instanceName, intText, isLifetime, isNonTypeKind, kindOf, namedTy, newCoverageTrialMemo, normalizeTy, protocolName, render, resolve, simpleTy, storageShape, tyAt, typeError, typeErrorIn, zonk, takeTE };
+import elaborate::state { CtorInfo, Refs, St, TE, Ty, TyKind, activeContextRegion, addTyIn, argAt, defaultRegions, expect, fail, failIn, firstText, indexIn, instanceName, intKindOfTy, intKindTy, intText, isLifetime, isNonTypeKind, kindOf, namedTy, newCoverageTrialMemo, normalizeTy, protocolName, render, resolve, simpleTy, storageShape, tyAt, typeError, typeErrorIn, zonk, takeTE };
 import elaborate::traits { implFunctionName, isClosureValue };
 
 // Structural pattern elaboration, Maranget matrix usefulness/witness checking, and checked Decision DAG builder.
@@ -50,6 +50,85 @@ fn isFlatMatchArms(nodes: &List<AstNode>, arms: &List<FlatArmView>) -> Bool ~ {
 fn patIntMin() -> Int [{ }] [{ }] { return -9223372036854775808; };
 fn patIntMax() -> Int [{ }] [{ }] { return 9223372036854775807; };
 
+fn isUnsigned64Kind(k: IntKind) -> Bool [{ }] [{ }] {
+    return k is IntKind::U64 || k is IntKind::USize;
+};
+
+fn isSupportedPatIntKind(k: IntKind) -> Bool [{ }] [{ }] {
+    return !(k is IntKind::I128) && !(k is IntKind::U128);
+};
+
+fn patDomainMin(k: IntKind) -> Int [{ }] [{ }] {
+    match k {
+        IntKind::I8 => { return -128; },
+        IntKind::I16 => { return -32768; },
+        IntKind::I32 => { return -2147483648; },
+        IntKind::I64 => { return patIntMin(); },
+        IntKind::ISize => { return patIntMin(); },
+        IntKind::U8 => { return 0; },
+        IntKind::U16 => { return 0; },
+        IntKind::U32 => { return 0; },
+        IntKind::U64 => { return patIntMin(); },
+        IntKind::USize => { return patIntMin(); },
+        IntKind::I128 => { return patIntMin(); },
+        IntKind::U128 => { return patIntMin(); },
+    };
+};
+
+fn patDomainMax(k: IntKind) -> Int [{ }] [{ }] {
+    match k {
+        IntKind::I8 => { return 127; },
+        IntKind::I16 => { return 32767; },
+        IntKind::I32 => { return 2147483647; },
+        IntKind::I64 => { return patIntMax(); },
+        IntKind::ISize => { return patIntMax(); },
+        IntKind::U8 => { return 255; },
+        IntKind::U16 => { return 65535; },
+        IntKind::U32 => { return 4294967295; },
+        IntKind::U64 => { return patIntMax(); },
+        IntKind::USize => { return patIntMax(); },
+        IntKind::I128 => { return patIntMax(); },
+        IntKind::U128 => { return patIntMax(); },
+    };
+};
+
+// Order-preserving bijection between U64 [0, 2^64-1] and signed Int [I64_MIN, I64_MAX]
+// so one shared closed-interval partitioner handles all 10 <=64-bit integer types without overflow.
+fn u64ToOrdInt(u: U64) -> Int ~ {
+    half = 9223372036854775808u64;
+    if u < half {
+        b = u.toBits();
+        if b >= 0 { return (b - 9223372036854775807) - 1; };
+        return patIntMin();
+    };
+    diff = u - half;
+    b = diff.toBits();
+    if b >= 0 { return b; };
+    return 0;
+};
+
+fn ordIntToU64(k: Int) -> U64 ~ {
+    if k < 0 {
+        n = (k + 9223372036854775807) + 1;
+        if n >= 0 { return U64::from(n); };
+        return 0u64;
+    };
+    uk = U64::from(k);
+    if uk <= 9223372036854775807u64 { return 9223372036854775808u64 + uk; };
+    return 18446744073709551615u64;
+};
+
+fn scalarOrdDecimal(ordVal: Int, k: IntKind) -> String ~ {
+    if isUnsigned64Kind(k) { return u64ToString(ordIntToU64(ordVal)); };
+    return intText(ordVal);
+};
+
+fn formatScalarWitness(ordVal: Int, k: IntKind) -> String ~ {
+    base = scalarOrdDecimal(ordVal, k);
+    if k is IntKind::I64 { return base; };
+    return catSStr(base, intKindSuffix(k));
+};
+
 enum TPat {
     Wild,
     Bind { name: String, nameNode: Int, ty: Int, isGhost: Bool, line: Int, col: Int },
@@ -60,7 +139,7 @@ enum TPat {
         unwrappedTy: Int, isGhost: Bool, line: Int, col: Int
     },
     BoolLit { v: Bool, isGhost: Bool, line: Int, col: Int },
-    IntRange { lo: Int, hi: Int, isPoint: Bool, isGhost: Bool, line: Int, col: Int },
+    IntRange { lo: Int, hi: Int, kind: IntKind, isPoint: Bool, isGhost: Bool, line: Int, col: Int },
     Or { alts: List<Int>, line: Int, col: Int },
     Seq {
         seqKind: Int, constLen: Int, elemTy: Int, elemSlotTy: Int, elemIsCopy: Bool,
@@ -239,7 +318,7 @@ fn resolveSlotType(st: St, rawTy: Int, wantKind: Int, targetBase: &String) -> St
         if wantKind = 1 && ty.kind = TyKind::Tuple { st.ty = t; return st; };
         if wantKind = 0 && ty.kind = TyKind::Named && (size(&targetBase.bytes) = 0 || ty.name = *targetBase) { st.ty = t; return st; };
         if wantKind = 2 && ty.kind = TyKind::Bool { st.ty = t; return st; };
-        if wantKind = 3 && ty.kind = TyKind::Int { st.ty = t; return st; };
+        if wantKind = 3 && !(intKindOfTy(&ty) is Option::None) { st.ty = t; return st; };
         st = derefTarget(st, t);
         if st.status != 0 { return st; };
         if !st.ok { st.ty = t; return st; };
@@ -302,60 +381,175 @@ fn checkBareVariantOnBind(st: St, rawTy: Int, rawName: &String, line: Int, col: 
     return st;
 };
 
-fn elaborateScalarPat(st: St, pool: &mut List<TPat>, nd: &AstNode, rawSlotTy: Int, slotGhost: Bool, inGhostFn: Bool) -> St ~ {
-    wantKind = if *nd is AstNode::PatBool { 2 } else { 3 };
-    line = 0; col = 0;
-    if *nd is AstNode::PatBool { pb = (*nd) as AstNode::PatBool; line = pb.line; col = pb.col; }
-    else if *nd is AstNode::PatInt { pi = (*nd) as AstNode::PatInt; line = pi.line; col = pi.col; }
-    else if *nd is AstNode::PatIntRange { pr = (*nd) as AstNode::PatIntRange; line = pr.line; col = pr.col; };
+fn patOutOfRangeError(text: &String, k: IntKind) -> String ~ {
+    dom = catStrings(catSStr(catStrS(" (", intKindMinDecimal(k).toString()), "..="), catSStr(intKindMaxDecimal(k).toString(), ")"));
+    return catStrings(catSStr(catStrS("pattern literal ", clone(*text)), " is out of range for "), catStrings(intKindName(k).toString(), dom));
+};
+
+fn elaborateScalarIntPat(
+    st: St, pool: &mut List<TPat>, rawSlotTy: Int, slotGhost: Bool, inGhostFn: Bool,
+    loText: &String, hiText: &String, isRange: Bool, isInclusive: Bool,
+    hasExplicitKind: Bool, explicitKindTag: Int, line: Int, col: Int
+) -> St ~ {
     oldLine = st.curLine; oldCol = st.curCol;
     st.curLine = line; st.curCol = col;
     empty = String::new();
-    st = resolveSlotType(st, rawSlotTy, wantKind, &empty);
+    st = resolveSlotType(st, rawSlotTy, 3, &empty);
+    if st.status != 0 { st.nid = -1; return st; };
+    t = st.ty;
+    ty = tyAt(&st, t);
+    scrutKindOpt = intKindOfTy(&ty);
+    if scrutKindOpt is Option::None {
+        patLabel = if hasExplicitKind {
+            ekO = intKindFromTag(explicitKindTag);
+            if ekO is Option::Some { intKindName((ekO as Option::Some).value).toString() } else { String::fromStr("Int") }
+        } else { String::fromStr("Int") };
+        msg = if isRange {
+            catStrings(catSStr(catStrS("cannot match ", patLabel), " range pattern against "), render(&st, t))
+        } else {
+            catStrings(catSStr(catStrS("cannot match ", patLabel), " pattern against "), render(&st, t))
+        };
+        st = typeError(st, msg); st.nid = -1; return st;
+    };
+    scrutKind = (scrutKindOpt as Option::Some).value;
+    if !isSupportedPatIntKind(scrutKind) {
+        st = typeError(st, catStrS("128-bit integer patterns are not supported for ", intKindName(scrutKind).toString()));
+        st.nid = -1; return st;
+    };
+    if hasExplicitKind {
+        ekOpt = intKindFromTag(explicitKindTag);
+        if ekOpt is Option::None {
+            st = fail(st, String::fromStr("invalid integer pattern kind tag"));
+            st.nid = -1; return st;
+        };
+        ek = (ekOpt as Option::Some).value;
+        if !isSupportedPatIntKind(ek) {
+            st = typeError(st, catStrS("128-bit integer patterns are not supported for ", intKindName(ek).toString()));
+            st.nid = -1; return st;
+        };
+        if ek != scrutKind {
+            msg = if isRange {
+                catStrings(catSStr(catStrS("cannot match ", intKindName(ek).toString()), " range pattern against "), render(&st, t))
+            } else {
+                catStrings(catSStr(catStrS("cannot match ", intKindName(ek).toString()), " pattern against "), render(&st, t))
+            };
+            st = typeError(st, msg); st.nid = -1; return st;
+        };
+    };
+    if !decimalInIntKindRange(loText, scrutKind) {
+        st = typeError(st, patOutOfRangeError(loText, scrutKind)); st.nid = -1; return st;
+    };
+    if isRange && !decimalInIntKindRange(hiText, scrutKind) {
+        st = typeError(st, patOutOfRangeError(hiText, scrutKind)); st.nid = -1; return st;
+    };
+    loOrd = 0;
+    hiOrd = 0;
+    if isUnsigned64Kind(scrutKind) {
+        loU = parseU64(loText);
+        if loU.out is Option::None {
+            st = typeError(st, patOutOfRangeError(loText, scrutKind)); st.nid = -1; return st;
+        };
+        loOrd = u64ToOrdInt((loU.out as Option::Some).value);
+        if isRange {
+            hiU = parseU64(hiText);
+            if hiU.out is Option::None {
+                st = typeError(st, patOutOfRangeError(hiText, scrutKind)); st.nid = -1; return st;
+            };
+            hiOrd = u64ToOrdInt((hiU.out as Option::Some).value);
+        } else {
+            hiOrd = loOrd;
+        };
+    } else {
+        loP = parseInt(loText);
+        if loP.out is Option::None {
+            st = typeError(st, patOutOfRangeError(loText, scrutKind)); st.nid = -1; return st;
+        };
+        loOrd = (loP.out as Option::Some).value;
+        if isRange {
+            hiP = parseInt(hiText);
+            if hiP.out is Option::None {
+                st = typeError(st, patOutOfRangeError(hiText, scrutKind)); st.nid = -1; return st;
+            };
+            hiOrd = (hiP.out as Option::Some).value;
+        } else {
+            hiOrd = loOrd;
+        };
+    };
+    cLo = loOrd;
+    cHi = hiOrd;
+    if isRange {
+        if isInclusive {
+            if loOrd > hiOrd {
+                st = typeError(st, catStrings(catSStr(catStrS("empty or inverted inclusive range pattern ", clone(*loText)), "..="), clone(*hiText)));
+                st.nid = -1; return st;
+            };
+        } else {
+            if loOrd >= hiOrd {
+                st = typeError(st, String::fromStr("empty or inverted integer range pattern (expected lo < hi in lo..hi)"));
+                st.nid = -1; return st;
+            };
+            cHi = hiOrd - 1;
+        };
+    };
+    hereGhost = slotGhost || isGhostTy(&st, t);
+    if hereGhost && !inGhostFn {
+        st = typeError(st, String::fromStr("a ghost value cannot control runtime branching"));
+        st.nid = -1; return st;
+    };
+    st.curLine = oldLine; st.curCol = oldCol;
+    idx = size(pool);
+    (*pool).push(TPat::IntRange { lo: cLo, hi: cHi, kind: scrutKind, isPoint: !isRange, isGhost: hereGhost, line: line, col: col });
+    st.nid = idx;
+    return st;
+};
+
+fn elaborateScalarPat(st: St, pool: &mut List<TPat>, nd: &AstNode, rawSlotTy: Int, slotGhost: Bool, inGhostFn: Bool) -> St ~ {
+    if *nd is AstNode::PatInt {
+        pi = (*nd) as AstNode::PatInt;
+        text = nameText(&st.nodes, pi.n);
+        return elaborateScalarIntPat(st, pool, rawSlotTy, slotGhost, inGhostFn, &text, &text, false, true, false, -1, pi.line, pi.col);
+    };
+    if *nd is AstNode::PatIntRange {
+        pr = (*nd) as AstNode::PatIntRange;
+        loText = nameText(&st.nodes, pr.lo);
+        hiText = nameText(&st.nodes, pr.hi);
+        return elaborateScalarIntPat(st, pool, rawSlotTy, slotGhost, inGhostFn, &loText, &hiText, true, false, false, -1, pr.line, pr.col);
+    };
+    if *nd is AstNode::PatIntRangeIncl {
+        pr = (*nd) as AstNode::PatIntRangeIncl;
+        loText = nameText(&st.nodes, pr.lo);
+        hiText = nameText(&st.nodes, pr.hi);
+        return elaborateScalarIntPat(st, pool, rawSlotTy, slotGhost, inGhostFn, &loText, &hiText, true, true, false, -1, pr.line, pr.col);
+    };
+    if *nd is AstNode::PatTypedInt {
+        pt = (*nd) as AstNode::PatTypedInt;
+        text = nameText(&st.nodes, pt.n);
+        return elaborateScalarIntPat(st, pool, rawSlotTy, slotGhost, inGhostFn, &text, &text, false, true, true, pt.kind, pt.line, pt.col);
+    };
+    if *nd is AstNode::PatTypedIntRange {
+        pr = (*nd) as AstNode::PatTypedIntRange;
+        loText = nameText(&st.nodes, pr.lo);
+        hiText = nameText(&st.nodes, pr.hi);
+        return elaborateScalarIntPat(st, pool, rawSlotTy, slotGhost, inGhostFn, &loText, &hiText, true, pr.inclusive, true, pr.kind, pr.line, pr.col);
+    };
+    if !(*nd is AstNode::PatBool) { st = fail(st, String::fromStr("malformed scalar pattern")); st.nid = -1; return st; };
+    pb = (*nd) as AstNode::PatBool;
+    oldLine = st.curLine; oldCol = st.curCol;
+    st.curLine = pb.line; st.curCol = pb.col;
+    empty = String::new();
+    st = resolveSlotType(st, rawSlotTy, 2, &empty);
     id = -1;
     if st.status = 0 {
         t = st.ty;
-        err = String::new();
         hereGhost = slotGhost || isGhostTy(&st, t);
-        let built = TPat::Wild;
-        wantTy = if wantKind = 2 { TyKind::Bool } else { TyKind::Int };
-        if kindOf(&st, t) != wantTy {
-            pre = if *nd is AstNode::PatBool { "cannot match Bool pattern against " }
-                  else if *nd is AstNode::PatInt { "cannot match Int pattern against " }
-                  else { "cannot match Int range pattern against " };
-            err = catStrS(pre, render(&st, t));
+        if kindOf(&st, t) != TyKind::Bool {
+            st = typeError(st, catStrS("cannot match Bool pattern against ", render(&st, t)));
         } else if hereGhost && !inGhostFn {
-            err = String::fromStr("a ghost value cannot control runtime branching");
-        } else if *nd is AstNode::PatBool {
-            built = TPat::BoolLit { v: ((*nd) as AstNode::PatBool).v, isGhost: hereGhost, line: line, col: col };
-        } else if *nd is AstNode::PatInt {
-            text = nameText(&st.nodes, ((*nd) as AstNode::PatInt).n);
-            parsed = parseInt(&text);
-            if parsed.out is Option::None { err = String::fromStr("integer pattern literal out of range for Int (64-bit signed)"); }
-            else {
-                val = (parsed.out as Option::Some).value;
-                built = TPat::IntRange { lo: val, hi: val, isPoint: true, isGhost: hereGhost, line: line, col: col };
-            };
-        } else if *nd is AstNode::PatIntRange {
-            pr = (*nd) as AstNode::PatIntRange;
-            loText = nameText(&st.nodes, pr.lo);
-            hiText = nameText(&st.nodes, pr.hi);
-            loP = parseInt(&loText);
-            hiP = parseInt(&hiText);
-            if loP.out is Option::None || hiP.out is Option::None {
-                err = String::fromStr("integer range pattern endpoint out of range for Int (64-bit signed)");
-            } else {
-                loV = (loP.out as Option::Some).value;
-                hiV = (hiP.out as Option::Some).value;
-                if loV >= hiV { err = String::fromStr("empty or inverted integer range pattern (expected lo < hi in lo..hi)"); }
-                else { built = TPat::IntRange { lo: loV, hi: hiV - 1, isPoint: false, isGhost: hereGhost, line: line, col: col }; };
-            };
-        };
-        if size(&err.bytes) > 0 { st = typeError(st, err); }
-        else {
+            st = typeError(st, String::fromStr("a ghost value cannot control runtime branching"));
+        } else {
             st.curLine = oldLine; st.curCol = oldCol;
             id = size(pool);
-            (*pool).push(built);
+            (*pool).push(TPat::BoolLit { v: pb.v, isGhost: hereGhost, line: pb.line, col: pb.col });
         };
     };
     st.nid = id;
@@ -424,7 +618,7 @@ fn elaboratePat(st: St, pool: &mut List<TPat>, patId: Int, rawSlotTy: Int, slotG
     if nd is AstNode::PatCtor || nd is AstNode::FlatPattern {
         return elaborateCtorPat(st, pool, patId, &nd, rawSlotTy, slotGhost, inGhostFn, seenBinders);
     };
-    if nd is AstNode::PatBool || nd is AstNode::PatInt || nd is AstNode::PatIntRange {
+    if nd is AstNode::PatBool || nd is AstNode::PatInt || nd is AstNode::PatIntRange || nd is AstNode::PatIntRangeIncl || nd is AstNode::PatTypedInt || nd is AstNode::PatTypedIntRange {
         return elaborateScalarPat(st, pool, &nd, rawSlotTy, slotGhost, inGhostFn);
     };
     if nd is AstNode::PatOr {
@@ -789,11 +983,13 @@ fn patKey(pool: &List<TPat>, id: Int, out: &mut String) -> Int writes(out) ~ {
             if v { return (*out).pushStrView("BT"); };
             return (*out).pushStrView("BF");
         },
-        TPat::IntRange { lo: lo, hi: hi, isPoint: ip, isGhost: g, line: l, col: c } => {
-            d0 = (*out).pushStrView("I:");
-            d1 = pushIntDigits(out, lo);
+        TPat::IntRange { lo: lo, hi: hi, kind: k, isPoint: ip, isGhost: g, line: l, col: c } => {
+            d0 = (*out).pushStrView("I");
+            dk = pushIntDigits(out, intKindTag(k));
+            d0b = (*out).pushStrView(":");
+            d1 = pushSignedInt(out, lo);
             d2 = (*out).pushStrView("..");
-            return pushIntDigits(out, hi);
+            return pushSignedInt(out, hi);
         },
         TPat::Or { alts: alts, line: l, col: c } => {
             d0 = (*out).pushStrView("O(");
@@ -878,11 +1074,12 @@ fn expandMatrixOrCol(pool: &List<TPat>, matrix: &List<List<Int>>, col: Int) -> L
 };
 
 struct ColShape {
-    pub kind: Int, // 0 none/wild, 1 tuple, 2 ctor, 3 bool, 4 int, 5 seqConst, 6 seqVar
+    pub kind: Int, // 0 none/wild, 1 tuple, 2 ctor, 3 bool, 4 int/byte/word, 5 seqConst, 6 seqVar
     pub arity: Int,
     pub family: String,
     pub totalCtors: Int,
     pub elemTys: List<Int>,
+    pub intKind: IntKind,
     pub seqKind: Int,
     pub constLen: Int,
     pub elemSlotTy: Int,
@@ -896,7 +1093,7 @@ fn appendInts(dst: &mut List<Int>, src: &List<Int>) -> Int ~ {
 };
 
 fn emptyColShape() -> ColShape ~ {
-    return ColShape { kind: 0, arity: 0, family: String::new(), totalCtors: 0, elemTys: [], seqKind: 0, constLen: -1, elemSlotTy: -1, elemIsCopy: false, unwrappedTy: -1 };
+    return ColShape { kind: 0, arity: 0, family: String::new(), totalCtors: 0, elemTys: [], intKind: IntKind::I64, seqKind: 0, constLen: -1, elemSlotTy: -1, elemIsCopy: false, unwrappedTy: -1 };
 };
 
 fn colShapeOfPat(pool: &List<TPat>, pid: Int) -> ColShape ~ {
@@ -904,18 +1101,21 @@ fn colShapeOfPat(pool: &List<TPat>, pid: Int) -> ColShape ~ {
         p = &get(*pool, pid);
         if *p is TPat::Tuple {
             tp = (*p) as TPat::Tuple;
-            return ColShape { kind: 1, arity: tp.arity, family: String::new(), totalCtors: 1, elemTys: clone(tp.elemTys), seqKind: 0, constLen: -1, elemSlotTy: -1, elemIsCopy: false, unwrappedTy: -1 };
+            return ColShape { kind: 1, arity: tp.arity, family: String::new(), totalCtors: 1, elemTys: clone(tp.elemTys), intKind: IntKind::I64, seqKind: 0, constLen: -1, elemSlotTy: -1, elemIsCopy: false, unwrappedTy: -1 };
         };
         if *p is TPat::Ctor {
             cp = (*p) as TPat::Ctor;
-            return ColShape { kind: 2, arity: size(&cp.fieldNames), family: clone(cp.family), totalCtors: cp.totalCtors, elemTys: [], seqKind: 0, constLen: -1, elemSlotTy: -1, elemIsCopy: false, unwrappedTy: -1 };
+            return ColShape { kind: 2, arity: size(&cp.fieldNames), family: clone(cp.family), totalCtors: cp.totalCtors, elemTys: [], intKind: IntKind::I64, seqKind: 0, constLen: -1, elemSlotTy: -1, elemIsCopy: false, unwrappedTy: -1 };
         };
-        if *p is TPat::BoolLit { return ColShape { kind: 3, arity: 0, family: String::new(), totalCtors: 2, elemTys: [], seqKind: 0, constLen: -1, elemSlotTy: -1, elemIsCopy: false, unwrappedTy: -1 }; };
-        if *p is TPat::IntRange { return ColShape { kind: 4, arity: 0, family: String::new(), totalCtors: 0, elemTys: [], seqKind: 0, constLen: -1, elemSlotTy: -1, elemIsCopy: false, unwrappedTy: -1 }; };
+        if *p is TPat::BoolLit { return ColShape { kind: 3, arity: 0, family: String::new(), totalCtors: 2, elemTys: [], intKind: IntKind::I64, seqKind: 0, constLen: -1, elemSlotTy: -1, elemIsCopy: false, unwrappedTy: -1 }; };
+        if *p is TPat::IntRange {
+            ir = (*p) as TPat::IntRange;
+            return ColShape { kind: 4, arity: 0, family: String::new(), totalCtors: 0, elemTys: [], intKind: ir.kind, seqKind: 0, constLen: -1, elemSlotTy: -1, elemIsCopy: false, unwrappedTy: -1 };
+        };
         if *p is TPat::Seq {
             sp = (*p) as TPat::Seq;
             k = if sp.seqKind = 1 { 5 } else { 6 };
-            return ColShape { kind: k, arity: sp.constLen, family: String::new(), totalCtors: 1, elemTys: [], seqKind: sp.seqKind, constLen: sp.constLen, elemSlotTy: sp.elemSlotTy, elemIsCopy: sp.elemIsCopy, unwrappedTy: sp.unwrappedTy };
+            return ColShape { kind: k, arity: sp.constLen, family: String::new(), totalCtors: 1, elemTys: [], intKind: IntKind::I64, seqKind: sp.seqKind, constLen: sp.constLen, elemSlotTy: sp.elemSlotTy, elemIsCopy: sp.elemIsCopy, unwrappedTy: sp.unwrappedTy };
         };
     };
     return emptyColShape();
@@ -1098,33 +1298,38 @@ fn sortDedupInts(xs: List<Int>) -> List<Int> ~ {
     return out;
 };
 
-fn collectIntStartsFromPat(pool: &List<TPat>, pid: Int, starts: &mut List<Int>) -> Int writes(starts) ~ {
+fn collectIntStartsFromPat(pool: &List<TPat>, pid: Int, domainMax: Int, starts: &mut List<Int>) -> Int writes(starts) ~ {
     if pid >= 0 && pid < size(pool) && get(*pool, pid) is TPat::IntRange {
         ir = get(*pool, pid) as TPat::IntRange;
         (*starts).push(ir.lo);
-        if ir.hi < patIntMax() { (*starts).push(ir.hi + 1); };
+        if ir.hi < domainMax { (*starts).push(ir.hi + 1); };
     };
     return 0;
 };
 
-// Sorted start cutpoints over [I64_MIN, I64_MAX] without ever computing min - 1 or max + 1.
-fn intPartitionStarts(pool: &List<TPat>, matrix: &List<List<Int>>, row: &List<Int>, col: Int) -> List<Int> ~ {
-    let starts: List<Int> = [patIntMin()];
+// Sorted start cutpoints over [domainMin, domainMax] without ever computing domainMin - 1 or domainMax + 1.
+fn intPartitionStarts(pool: &List<TPat>, matrix: &List<List<Int>>, row: &List<Int>, col: Int, intKind: IntKind) -> List<Int> ~ {
+    dMin = patDomainMin(intKind);
+    dMax = patDomainMax(intKind);
+    let starts: List<Int> = [dMin];
     for ri in 0..size(matrix) {
         r = &get(*matrix, ri);
         if col >= 0 && col < size(r) {
-            d = collectIntStartsFromPat(pool, get(*r, col), &mut starts);
+            d = collectIntStartsFromPat(pool, get(*r, col), dMax, &mut starts);
         };
     };
     if col >= 0 && col < size(row) {
-        d = collectIntStartsFromPat(pool, get(row, col), &mut starts);
+        d = collectIntStartsFromPat(pool, get(row, col), dMax, &mut starts);
     };
     return sortDedupInts(starts);
 };
 
-fn partitionHi(starts: &List<Int>, k: Int) -> Int ~ {
-    if k + 1 >= 0 && k + 1 < size(starts) { return get(starts, k + 1) - 1; };
-    return patIntMax();
+fn partitionHi(starts: &List<Int>, k: Int, domainMax: Int) -> Int ~ {
+    if k + 1 >= 0 && k + 1 < size(starts) {
+        nxt = get(starts, k + 1) - 1;
+        return if nxt < domainMax { nxt } else { domainMax };
+    };
+    return domainMax;
 };
 
 fn rowMatchesIntInterval(pool: &List<TPat>, row: &List<Int>, col: Int, lo: Int, hi: Int) -> Bool ~ {
@@ -1162,10 +1367,12 @@ fn intRowMaskKey(pool: &List<TPat>, matrix: &List<List<Int>>, col: Int, lo: Int,
     return out;
 };
 
-fn pickIntWitness(lo: Int, hi: Int) -> String ~ {
-    if lo <= 0 && 0 <= hi { return String::fromStr("0"); };
-    if lo > patIntMin() { return intText(lo); };
-    return intText(hi);
+fn pickIntWitness(lo: Int, hi: Int, k: IntKind) -> String ~ {
+    if isUnsigned64Kind(k) { return formatScalarWitness(lo, k); };
+    dMin = patDomainMin(k);
+    if lo <= 0 && 0 <= hi { return formatScalarWitness(0, k); };
+    if lo > dMin { return formatScalarWitness(lo, k); };
+    return formatScalarWitness(hi, k);
 };
 
 // Validate that all structured patterns sharing a structural column resolve to the exact same Deref depth and type.
@@ -1315,14 +1522,15 @@ fn validateColumnPats(st: &mut St, pool: &List<TPat>, rawPats: &List<Int>) -> In
     expArity = 0;
     expFamily = String::new();
     expTotal = 0;
+    expIntKind = IntKind::I64;
     for i in 0..size(&pats) {
         pid = get(&pats, i);
         s = colShapeOfPat(pool, pid);
         if s.kind != 0 {
             sFam = if s.kind = 5 || s.kind = 6 { render(st, s.unwrappedTy) } else { s.family };
             if expKind = 0 {
-                expKind = s.kind; expArity = s.arity; expFamily = sFam; expTotal = s.totalCtors;
-            } else if expKind != s.kind || (s.kind = 1 && s.arity != expArity) || ((s.kind = 2 || s.kind = 5 || s.kind = 6) && sFam != expFamily) {
+                expKind = s.kind; expArity = s.arity; expFamily = sFam; expTotal = s.totalCtors; expIntKind = s.intKind;
+            } else if expKind != s.kind || (s.kind = 1 && s.arity != expArity) || (s.kind = 4 && s.intKind != expIntKind) || ((s.kind = 2 || s.kind = 5 || s.kind = 6) && sFam != expFamily) {
                 pos = patPosOf(pool, pid, ((*st).curLine, (*st).curCol));
                 (*st).curLine = pos.0; (*st).curCol = pos.1;
                 return typeErrorIn(st, String::fromStr("patterns in the same match column must match the same Deref depth and type"));
@@ -1479,7 +1687,7 @@ fn coverageMemoKey(matrix: &List<List<Int>>, row: &List<Int>) -> String ~ {
     return out;
 };
 
-fn isUsefulScalar(st: &St, pool: &List<TPat>, matrix: &List<List<Int>>, row: &List<Int>, col: Int, isInt: Bool, steps: &mut Int, memo: &mut HashMap<String, Bool>) -> UsefulnessOut ~ {
+fn isUsefulScalar(st: &St, pool: &List<TPat>, matrix: &List<List<Int>>, row: &List<Int>, col: Int, isInt: Bool, intKind: IntKind, steps: &mut Int, memo: &mut HashMap<String, Bool>) -> UsefulnessOut ~ {
     rid = if col >= 0 && col < size(row) { get(row, col) } else { -1 };
     subR = dropRowCol(row, col);
     if !isInt {
@@ -1498,17 +1706,19 @@ fn isUsefulScalar(st: &St, pool: &List<TPat>, matrix: &List<List<Int>>, row: &Li
         defM = defaultMatrixCol(pool, matrix, col);
         return isUseful(st, pool, &defM, &subR, steps, memo);
     };
-    hasRowRange = false; rLo = patIntMin(); rHi = patIntMax();
+    dMin = patDomainMin(intKind);
+    dMax = patDomainMax(intKind);
+    hasRowRange = false; rLo = dMin; rHi = dMax;
     if rid >= 0 && rid < size(pool) && get(*pool, rid) is TPat::IntRange {
         ir = get(*pool, rid) as TPat::IntRange;
         hasRowRange = true; rLo = ir.lo; rHi = ir.hi;
     };
-    starts = intPartitionStarts(pool, matrix, row, col);
+    starts = intPartitionStarts(pool, matrix, row, col, intKind);
     seenMasks = HashSet::new();
     for pi in 0..size(&starts) {
         lo = get(&starts, pi);
-        hi = partitionHi(&starts, pi);
-        if (!hasRowRange || (rLo <= lo && hi <= rHi)) && seenMasks.insert(intRowMaskKey(pool, matrix, col, lo, hi)) {
+        hi = partitionHi(&starts, pi, dMax);
+        if lo >= dMin && lo <= hi && (!hasRowRange || (rLo <= lo && hi <= rHi)) && seenMasks.insert(intRowMaskKey(pool, matrix, col, lo, hi)) {
             subM = specializeMatrixIntInterval(pool, matrix, col, lo, hi);
             res = isUseful(st, pool, &subM, &subR, steps, memo);
             if !res.ok || res.useful { return res; };
@@ -1630,7 +1840,7 @@ fn isUseful(st: &St, pool: &List<TPat>, matrix: &List<List<Int>>, row: &List<Int
             };
         };
     } else if shape.kind = 3 || shape.kind = 4 {
-        res = isUsefulScalar(st, pool, matrix, row, col, shape.kind = 4, steps, memo);
+        res = isUsefulScalar(st, pool, matrix, row, col, shape.kind = 4, shape.intKind, steps, memo);
     } else if shape.kind = 5 {
         subM = specializeMatrixConstArr(pool, matrix, col, shape.constLen);
         subR = expandRowSeq(pool, row, col, shape.constLen, 0);
@@ -1711,7 +1921,7 @@ fn insertColWitness(rest: &List<String>, col: Int, val: String) -> List<String> 
     return out;
 };
 
-fn findWitnessScalar(st: &St, pool: &List<TPat>, matrix: &List<List<Int>>, ncols: Int, col: Int, isInt: Bool, steps: &mut Int) -> WitnessOut ~ {
+fn findWitnessScalar(st: &St, pool: &List<TPat>, matrix: &List<List<Int>>, ncols: Int, col: Int, isInt: Bool, intKind: IntKind, steps: &mut Int) -> WitnessOut ~ {
     if !isInt {
         (seenFalse, seenTrue) = boolColSeen(pool, matrix, col);
         if seenFalse && seenTrue {
@@ -1732,18 +1942,20 @@ fn findWitnessScalar(st: &St, pool: &List<TPat>, matrix: &List<List<Int>>, ncols
         return WitnessOut { ok: true, found: true, cols: insertColWitness(&defW.cols, col, if !seenFalse { String::fromStr("false") } else { String::fromStr("true") }) };
     };
     let emptyRow: List<Int> = [];
-    starts = intPartitionStarts(pool, matrix, &emptyRow, col);
+    dMin = patDomainMin(intKind);
+    dMax = patDomainMax(intKind);
+    starts = intPartitionStarts(pool, matrix, &emptyRow, col, intKind);
     seenMasks = HashSet::new();
     for pass in 0..2 {
         for pi in 0..size(&starts) {
             lo = get(&starts, pi);
-            hi = partitionHi(&starts, pi);
-            isInterior = lo > patIntMin() && hi < patIntMax();
-            if ((pass = 0 && isInterior) || (pass = 1 && !isInterior)) && seenMasks.insert(intRowMaskKey(pool, matrix, col, lo, hi)) {
+            hi = partitionHi(&starts, pi, dMax);
+            isInterior = lo > dMin && hi < dMax;
+            if lo >= dMin && lo <= hi && ((pass = 0 && isInterior) || (pass = 1 && !isInterior)) && seenMasks.insert(intRowMaskKey(pool, matrix, col, lo, hi)) {
                 subM = specializeMatrixIntInterval(pool, matrix, col, lo, hi);
                 subW = findWitness(st, pool, &subM, ncols - 1, steps);
                 if !subW.ok { return subW; };
-                if subW.found { return WitnessOut { ok: true, found: true, cols: insertColWitness(&subW.cols, col, pickIntWitness(lo, hi)) }; };
+                if subW.found { return WitnessOut { ok: true, found: true, cols: insertColWitness(&subW.cols, col, pickIntWitness(lo, hi, intKind)) }; };
             };
         };
     };
@@ -1860,7 +2072,7 @@ fn findWitness(st: &St, pool: &List<TPat>, matrix: &List<List<Int>>, ncols: Int,
         return WitnessOut { ok: true, found: true, cols: insertColWitness(&defW.cols, col, formatCtorWitness(&cname, &fnames, &noWits)) };
     };
     if shape.kind = 3 || shape.kind = 4 {
-        return findWitnessScalar(st, pool, matrix, ncols, col, shape.kind = 4, steps);
+        return findWitnessScalar(st, pool, matrix, ncols, col, shape.kind = 4, shape.intKind, steps);
     };
     if shape.kind = 5 {
         ar = if shape.constLen > 0 { shape.constLen } else { 0 };
@@ -2464,11 +2676,15 @@ fn emitBoolTest(st: &mut St, boolTy: Int, varName: &String, wantTrue: Bool) -> T
     return TE { node: nid, types: [boolTy, boolTy] };
 };
 
-fn emitIntLitTE(st: &mut St, intTy: Int, val: Int) -> TE writes(st) ~ {
-    nid = emitName(st, intText(val));
-    vid = emitIn(st, AstNode::Value { value: AstValue::VInt { n: nid } });
+fn emitScalarLitTE(st: &mut St, valTy: Int, ordVal: Int, k: IntKind) -> TE writes(st) ~ {
+    nid = emitName(st, scalarOrdDecimal(ordVal, k));
+    vid = if k is IntKind::I64 {
+        emitIn(st, AstNode::Value { value: AstValue::VInt { n: nid } })
+    } else {
+        emitIn(st, AstNode::Value { value: AstValue::VTypedInt { n: nid, kind: k } })
+    };
     eid = emitVal(st, vid);
-    return TE { node: eid, types: [intTy] };
+    return TE { node: eid, types: [valTy] };
 };
 
 fn emitIntRelTE(st: &mut St, boolTy: Int, relKey: Str<'static>, lhsTE: TE, rhsTE: TE) -> TE writes(st) ~ {
@@ -2479,20 +2695,37 @@ fn emitIntRelTE(st: &mut St, boolTy: Int, relKey: Str<'static>, lhsTE: TE, rhsTE
     return TE { node: nid, types: ts };
 };
 
-fn emitIntRangeTest(st: &mut St, intTy: Int, boolTy: Int, varName: &String, lo: Int, hi: Int) -> TE writes(st) ~ {
-    if lo = hi {
+fn emitScalarRangeTest(st: &mut St, valTy: Int, boolTy: Int, varName: &String, lo: Int, hi: Int, knownLo: Int, hasKnownLo: Bool, preferEqPoint: Bool, k: IntKind) -> TE writes(st) ~ {
+    dMax = patDomainMax(k);
+    hasDomainHi = !(k is IntKind::I64);
+    loKnown = hasKnownLo && lo <= knownLo;
+    hiKnown = hasDomainHi && hi >= dMax;
+    if lo = hi && (preferEqPoint || !loKnown) {
         v1 = emitVar(st, clone(varName));
-        litTE = emitIntLitTE(st, intTy, lo);
-        return emitIntRelTE(st, boolTy, "Rel 0", TE { node: v1, types: [intTy] }, litTE);
+        litTE = emitScalarLitTE(st, valTy, lo, k);
+        return emitIntRelTE(st, boolTy, "Rel 0", TE { node: v1, types: [valTy] }, litTE);
     };
-    loTE = emitIntLitTE(st, intTy, lo);
+    if loKnown && hiKnown {
+        vid = emitIn(st, AstNode::Value { value: AstValue::VBool { b: true } });
+        eid = emitVal(st, vid);
+        return TE { node: eid, types: [boolTy] };
+    };
+    if loKnown {
+        v1 = emitVar(st, clone(varName));
+        hiTE = emitScalarLitTE(st, valTy, hi, k);
+        return emitIntRelTE(st, boolTy, "Rel 4", TE { node: v1, types: [valTy] }, hiTE);
+    };
+    if hiKnown {
+        v1 = emitVar(st, clone(varName));
+        loTE = emitScalarLitTE(st, valTy, lo, k);
+        return emitIntRelTE(st, boolTy, "Rel 5", TE { node: v1, types: [valTy] }, loTE);
+    };
+    loTE = emitScalarLitTE(st, valTy, lo, k);
     v1 = emitVar(st, clone(varName));
-    lhs = emitIntRelTE(st, boolTy, "Rel 4", loTE, TE { node: v1, types: [intTy] });
+    lhs = emitIntRelTE(st, boolTy, "Rel 4", loTE, TE { node: v1, types: [valTy] });
     v2 = emitVar(st, clone(varName));
-    hiKey = if hi < patIntMax() { "Rel 2" } else { "Rel 4" };
-    hiVal = if hi < patIntMax() { hi + 1 } else { patIntMax() };
-    hiTE = emitIntLitTE(st, intTy, hiVal);
-    rhs = emitIntRelTE(st, boolTy, hiKey, TE { node: v2, types: [intTy] }, hiTE);
+    hiTE = emitScalarLitTE(st, valTy, hi, k);
+    rhs = emitIntRelTE(st, boolTy, "Rel 4", TE { node: v2, types: [valTy] }, hiTE);
     return emitIntRelTE(st, boolTy, "And", lhs, rhs);
 };
 
@@ -2516,7 +2749,7 @@ fn slotMatchesKind(uxKind: TyKind, uxName: &String, wantKind: Int, targetBase: &
     if wantKind = 1 { return uxKind = TyKind::Tuple; };
     if wantKind = 0 { return uxKind = TyKind::Named && (size(&targetBase.bytes) = 0 || *uxName = *targetBase); };
     if wantKind = 2 { return uxKind = TyKind::Bool; };
-    if wantKind = 3 { return uxKind = TyKind::Int; };
+    if wantKind = 3 { return uxKind = TyKind::Int || uxKind = TyKind::Byte || uxKind = TyKind::Word; };
     if wantKind = 4 { return uxKind = TyKind::Array || (uxKind = TyKind::Named && (uxName.eqStr("std$core$types$Slice") || uxName.eqStr("Slice") || uxName.eqStr("std$core$types$List") || uxName.eqStr("List"))); };
     return false;
 };
@@ -2841,14 +3074,16 @@ fn buildDagSubRowsByIdx(pool: &List<TPat>, rows: &List<DagRow>, idxs: &List<Int>
     return out;
 };
 
-// Pure partition builder for Int DAG columns (no St copies).
-// Returns (caseLo, caseHi, caseRows, fbRows, ok).
-fn partitionDagIntCol(db: &DagBuild, pool: &List<TPat>, rows: &List<DagRow>, col: Int) -> (List<Int>, List<Int>, List<List<Int>>, List<Int>, Bool) ~ {
-    let starts0: List<Int> = [patIntMin()];
+// Pure partition builder for scalar integer DAG columns (no St copies).
+// Returns (caseLo, caseHi, caseRows, fbRows, usedDefault, ok).
+fn partitionDagIntCol(db: &DagBuild, pool: &List<TPat>, rows: &List<DagRow>, col: Int, intKind: IntKind) -> (List<Int>, List<Int>, List<List<Int>>, List<Int>, Bool, Bool) ~ {
+    dMin = patDomainMin(intKind);
+    dMax = patDomainMax(intKind);
+    let starts0: List<Int> = [dMin];
     for ri in 0..size(rows) {
         rr = &get(*rows, ri);
         if col >= 0 && col < size(&(*rr).pats) {
-            d = collectIntStartsFromPat(pool, get(&(*rr).pats, col), &mut starts0);
+            d = collectIntStartsFromPat(pool, get(&(*rr).pats, col), dMax, &mut starts0);
         };
     };
     starts = sortDedupInts(starts0);
@@ -2858,13 +3093,15 @@ fn partitionDagIntCol(db: &DagBuild, pool: &List<TPat>, rows: &List<DagRow>, col
     let mRows: List<List<Int>> = [];
     for pi in 0..size(&starts) {
         lo = get(&starts, pi);
-        hi = partitionHi(&starts, pi);
-        eff = dagEffectiveIntRows(db, pool, rows, col, lo, hi, false);
-        gLen = size(&mRows);
-        if gLen > 0 && gLen <= size(&mHi) && sameIntList(&get(mRows, gLen - 1), &eff) {
-            mHi.set(gLen - 1, hi);
-        } else {
-            mLo.push(lo); mHi.push(hi); mRows.push(eff);
+        hi = partitionHi(&starts, pi, dMax);
+        if lo >= dMin && lo <= hi {
+            eff = dagEffectiveIntRows(db, pool, rows, col, lo, hi, false);
+            gLen = size(&mRows);
+            if gLen > 0 && gLen <= size(&mHi) && sameIntList(&get(mRows, gLen - 1), &eff) {
+                mHi.set(gLen - 1, hi);
+            } else {
+                mLo.push(lo); mHi.push(hi); mRows.push(eff);
+            };
         };
     };
     hasDef = false;
@@ -2879,19 +3116,20 @@ fn partitionDagIntCol(db: &DagBuild, pool: &List<TPat>, rows: &List<DagRow>, col
             cRows.push(clone(get(&mRows, gi)));
         };
     };
-    if hasDef { return (cLo, cHi, cRows, defEff, true); };
+    hasDomainLo = !(intKind is IntKind::I64);
+    if hasDef || (!hasDomainLo && size(&defEff) > 0) { return (cLo, cHi, cRows, defEff, true, true); };
     nc = size(&cRows);
-    if nc <= 0 { return ([], [], [], [], false); };
+    if nc <= 0 { return ([], [], [], [], false, false); };
     fb = clone(get(&cRows, nc - 1));
     if size(&cLo) > 0 { cLo.pop(); };
     if size(&cHi) > 0 { cHi.pop(); };
     cRows.pop();
-    return (cLo, cHi, cRows, fb, true);
+    return (cLo, cHi, cRows, fb, false, true);
 };
 
 fn compileDagScalar(
     st: St, db: &mut DagBuild, pool: &List<TPat>, rows: &List<DagRow>, slots: &List<SlotState>,
-    col: Int, isInt: Bool, anchorVar: &String, preMatSlot: &SlotState, bindChain: &List<Int>, mkey: String
+    col: Int, isInt: Bool, intKind: IntKind, anchorVar: &String, preMatSlot: &SlotState, bindChain: &List<Int>, mkey: String
 ) -> St ~ {
     if size(&(*db).steps) >= patternEmissionBudget() {
         return typeError(st, String::fromStr("pattern decision graph exceeded emission budget"));
@@ -2932,14 +3170,25 @@ fn compileDagScalar(
             cases.push(DagCaseData { testNode: testTE.node, testTypes: testTE.types, target: (*db).target });
         };
     } else {
-        st = simpleTy(st, TyKind::Int);
-        intTy = st.ty;
-        (cLo, cHi, cRows, fbIdxs, okPart) = partitionDagIntCol(db, pool, rows, col);
+        st = intKindTy(st, intKind);
+        valTy = st.ty;
+        dMin = patDomainMin(intKind);
+        dMax = patDomainMax(intKind);
+        hasDomainLo = !(intKind is IntKind::I64);
+        (cLo, cHi, cRows, fbIdxs, usedDefault, okPart) = partitionDagIntCol(db, pool, rows, col, intKind);
         if !okPart { st = fail(st, String::fromStr("empty integer partition in pattern lowering")); }
         else {
+            knownLo = dMin;
             for ci in 0..size(&cRows) {
                 if st.status = 0 && ci < size(&cLo) && ci < size(&cHi) {
-                    testTE = emitIntRangeTest(&mut st, intTy, boolTy, anchorVar, get(&cLo, ci), get(&cHi, ci));
+                    lo = get(&cLo, ci);
+                    hi = get(&cHi, ci);
+                    testTE = if usedDefault {
+                        emitScalarRangeTest(&mut st, valTy, boolTy, anchorVar, lo, hi, dMin, hasDomainLo, true, intKind)
+                    } else {
+                        emitScalarRangeTest(&mut st, valTy, boolTy, anchorVar, lo, hi, knownLo, true, false, intKind)
+                    };
+                    if !usedDefault && hi < dMax { knownLo = hi + 1; };
                     if st.status = 0 {
                         subRows = buildDagSubRowsByIdx(pool, rows, &get(cRows, ci), col, preMatSlot);
                         st = compileDagMatrix(st, db, pool, &subRows, &nextSlots);
@@ -3879,7 +4128,7 @@ fn isTrivialPatternTest(st: &St, e: Int) -> Bool ~ {
     if size(&c.key.bytes) = 0 { return false; };
     if c.key.eqStr("Is") && size(&c.args) = 1 { return exprOf(st, get(&c.args, 0)) is AstExpression::Var; };
     if c.key.eqStr("Not") && size(&c.args) = 1 { return isTrivialPatternTest(st, get(&c.args, 0)); };
-    if (c.key.eqStr("Rel 0") || c.key.eqStr("Rel 2") || c.key.eqStr("Rel 4")) && size(&c.args) = 2 {
+    if (c.key.eqStr("Rel 0") || c.key.eqStr("Rel 2") || c.key.eqStr("Rel 4") || c.key.eqStr("Rel 5")) && size(&c.args) = 2 {
         a0 = exprOf(st, get(&c.args, 0));
         a1 = exprOf(st, get(&c.args, 1));
         return (a0 is AstExpression::Var || a0 is AstExpression::Val) && (a1 is AstExpression::Var || a1 is AstExpression::Val);
@@ -5772,7 +6021,7 @@ fn compileDagMatrix(st: St, db: &mut DagBuild, pool: &List<TPat>, rows: &List<Da
     };
 
     if shape.kind = 3 || shape.kind = 4 {
-        return compileDagScalar(st, db, pool, rows, slots, col, shape.kind = 4, &curSlot.anchorVar, &preMatSlot, &bindChain, mkey);
+        return compileDagScalar(st, db, pool, rows, slots, col, shape.kind = 4, shape.intKind, &curSlot.anchorVar, &preMatSlot, &bindChain, mkey);
     };
 
     if shape.kind = 5 {

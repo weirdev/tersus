@@ -89,8 +89,11 @@ Pattern nodes (kind `55`, `parsed` stage only):
 - `PatTuple ITEMS LINE COL` matches a unit or tuple using a list of `PatItem PATTERN TAIL` records ending in `PatItemEnd` (kind `59`).
 - `PatCtor CTOR FIELDS HAS_REST LINE COL` matches a struct or variant constructor using a list of `PatField FIELD PATTERN TAIL LINE COL` records ending in `PatFieldEnd` (kind `60`).
 - `PatBool VALUE LINE COL` matches a `Bool` literal (`true` or `false`).
-- `PatInt NAME LINE COL` matches an unsuffixed 64-bit signed `Int` literal (`NAME` holds the canonical signed decimal string).
-- `PatIntRange LO HI LINE COL` matches a half-open 64-bit signed `Int` range `LO..HI` (`LO <= x && x < HI`, `LO < HI`, both `Name` records holding canonical signed decimal strings).
+- `PatInt NAME LINE COL` matches an unsuffixed integer literal (`NAME` holds the canonical signed decimal string, coerced to the scrutinee's `<=64-bit` integer type).
+- `PatIntRange LO HI LINE COL` matches an unsuffixed half-open integer range `LO..HI` (`LO <= x && x < HI`, `LO < HI`, both `Name` records holding canonical signed decimal strings).
+- `PatIntRangeIncl LO HI LINE COL` matches an unsuffixed inclusive integer range `LO..=HI` (`LO <= x && x <= HI`, `LO <= HI`, both `Name` records holding canonical signed decimal strings).
+- `PatTypedInt NAME KIND LINE COL` matches an explicitly suffixed integer literal (`NAME` holds the canonical signed decimal string; `KIND` is the `IntKind` tag `0..11`).
+- `PatTypedIntRange LO HI KIND INCLUSIVE LINE COL` matches an explicitly suffixed integer range (`LO..HI` when `INCLUSIVE` is `false`, `LO..=HI` when `INCLUSIVE` is `true`; `KIND` is the `IntKind` tag `0..11`).
 - `PatOr ITEMS LINE COL` matches an ordered disjunction `p1 | p2 | ...` using a list of `PatItem PATTERN TAIL` records ending in `PatItemEnd` (kind `59`); all alternatives expose the same binder names with compatible types, borrow modes, and ghostness, unified onto one shared `$local` per binder name.
 - `PatSeq PREFIX REST SUFFIX HAS_REST LINE COL` (tag `318`, kind `55`) matches a sequence pattern (`[]`, `[x]`, `[a, b]`, `[first, ..rest, last]`) over `Array<T, N>`, `Slice<'a, T>`, or `List<T, a>`, using `PatItem` lists (kind `59`) for `PREFIX` and `SUFFIX`, an `OptName` (kind `19`) for optional named `..rest`, and one-based coordinates. When `HAS_REST` is `false`, `REST` must be `NoName` and `SUFFIX` must be `PatItemEnd`.
 

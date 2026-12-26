@@ -46,6 +46,7 @@ Each program in the top-level directory passes validation, and its concrete eval
 | `or_patterns.tersus` | Nested or-patterns (`\|`) with per-alternative commit and shared body across `match`, irrefutable `let`, `let ... else`, and verified `while let` | returns `52` |
 | `sequence_patterns.tersus` | Sequence patterns (`[]`, `[a, b, c]`, `[first, ..rest, last]`) over `Array`, `Slice`, and `List` with zero-clone borrows and proved bounds | returns `54` |
 | `match_guards.tersus` | Read-only `match` arm guards (`if`) with validator-proved branch facts, non-consuming peeks before moving owned `Box`/`Drop` values, and PAT-8 or-pattern fallthrough to the next arm | returns `77` |
+| `byte_range_patterns.tersus` | Inclusive range patterns (`..=`) and exhaustive `Byte`, `I8`, and `U64` literal/range patterns with validator-proved bounds and `const fn` evaluation | returns `72` |
 | `branching.tersus` | `if`/`else if`/`else`, and a guard that makes `first` safe for a list only known at runtime | returns `106` |
 | `arithmetic.tersus` | `*`, `/` (rounding down, with a non-zero divisor contract), operator precedence and negative literals | returns `6` |
 | `helper_functions.tersus` | Functions calling other functions, with each call checked against the callee's contract | returns `11` |
