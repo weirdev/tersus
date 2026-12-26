@@ -90,6 +90,7 @@ python3 tests/integration/thread_launch_ir.py ./tersus
 ./tersus --package-root data="$PWD/lib/data" --package-root mir="$PWD/lib/mir" --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/mir_passes_and_cli_p2.tersus
 ./tersus --package-root data="$PWD/lib/data" --package-root mir="$PWD/lib/mir" --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/mir_passes_cli_subproc.tersus
 ./tersus --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/cache_and_seed_refusal.tersus
+bash scripts/check-out-serializer.sh ./tersus
 python3 scripts/perf_guard.py check-alloc ./tersus
 python3 scripts/perf_guard.py lint --base origin/master --strict-base
 ```

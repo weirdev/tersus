@@ -78,6 +78,7 @@ class ManifestTest(unittest.TestCase):
         manual = {
             'f0_lower_arena.tersus', 'f0_lower_arena.expected.mir',  # check-f0-lower-arena.sh
             'impl_header_context.tersus',  # check-impl-header-integration.sh --with-context (compiles full lib/elaborate)
+            'out_serializer.tersus',  # check-out-serializer.sh (compiles full lib/elaborate)
             'handoff_spawn_failure.py',  # strace/prlimit on an already-built MIR fixture
             # check-formatter-integration.sh (offline unit fixtures; CI keeps formatter_cli.py)
             'formatter_trivia.tersus', 'formatter_imports.tersus', 'formatter_contracts.tersus',

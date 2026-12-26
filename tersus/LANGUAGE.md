@@ -395,6 +395,11 @@ boxed `ClosureOnce`. This type does not promise that a reference to the box can
 be shared across threads. Existing thread and pool APIs keep their current
 types and capture rules.
 
+`Closure`, `ClosureMut`, `ClosureOnce` and `SendClosureOnce` are builtin type
+names, like `Array`, `Addr`, `Block` and `Uninit`: a struct, enum or trait
+declared with one of them is refused (`Closure is a builtin type and cannot be
+a struct name`).
+
 ### Thread-safety bounds
 
 `T: Send` asks whether ownership of a value of type `T` can cross threads.
