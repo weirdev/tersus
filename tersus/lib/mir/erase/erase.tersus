@@ -167,9 +167,6 @@ fn typeText(t: &Type) -> String ~ {
 struct LocalInfo { pub ghostBool: Bool, pub position: Int };
 
 impl Clone for LocalInfo { };
-fn noLocalInfo() -> LocalInfo [{}] [{}] {
-    return LocalInfo { ghostBool: false, position: -1 };
-};
 fn isGhostTypeName(defs: &List<DefEntry>, meta: &ProgramMeta, defId: Int, name: &String) -> Bool ~ {
     if defId >= 0 {
         if defIsGhost(defs, defId) { return true; };
@@ -1141,15 +1138,6 @@ fn buildGhostStructs(defs: &List<DefEntry>, meta: &ProgramMeta, types: &List<Typ
     return gi;
 };
 
-// Whether a type is only for the validator: a permission, a ghost struct/enum, a reference to one, or a struct made only of them
-fn ghostTypeAt(defs: &List<DefEntry>, meta: &ProgramMeta, types: &List<TypeDecl>, t: &Type, depth: Int) -> Bool ~ {
-    ghostStructs = buildGhostStructs(defs, meta, types);
-    return isGhostTypeIn(defs, meta, &ghostStructs, t, depth);
-};
-fn ghostType(defs: &List<DefEntry>, meta: &ProgramMeta, types: &List<TypeDecl>, t: &Type) -> Bool ~ {
-    return ghostTypeAt(defs, meta, types, t, 0);
-};
-
 // Index the first declaration of each explicit ID, not the ID's position in the list.
 // Casts retain a position into the original declarations; no recursive Type is copied into the map.
 fn emptyLocalIndex() -> HashMap<Int, LocalInfo> [{}] [{}] {
@@ -1159,22 +1147,29 @@ fn localInfo(defs: &List<DefEntry>, meta: &ProgramMeta, ghostStructs: &GhostInde
     return LocalInfo { ghostBool: isGhostTypeIn(defs, meta, ghostStructs, &d.ty, 0), position: position };
 };
 fn rvalueUsesGhostLocal(locals: &HashMap<Int, LocalInfo>, rv: &Rvalue) -> Bool ~ {
-    if rv is Rvalue::Use { u = rv as Rvalue::Use; return ghostOperand(locals, &u.o); };
-    if rv is Rvalue::Copy { c = rv as Rvalue::Copy; return ghostOperand(locals, &c.o); };
-    if rv is Rvalue::BinaryOp {
-        b = rv as Rvalue::BinaryOp;
-        return ghostOperand(locals, &b.a) || ghostOperand(locals, &b.b);
+    out = false;
+    match rv {
+        Rvalue::Use { o: o } => { out = ghostOperand(locals, o); },
+        Rvalue::Copy { o: o } => { out = ghostOperand(locals, o); },
+        Rvalue::BinaryOp { a: a, b: b } => { out = ghostOperand(locals, a) || ghostOperand(locals, b); },
+        Rvalue::ReadField { o: o } => { out = ghostOperand(locals, o); },
+        Rvalue::TakeField { local: l } => { out = isGhostLocal(locals, l); },
+        Rvalue::TupleIndex { o: o } => { out = ghostOperand(locals, o); },
+        Rvalue::TakeTupleIndex { local: l } => { out = isGhostLocal(locals, l); },
+        Rvalue::IsVariant { o: o } => { out = ghostOperand(locals, o); },
+        Rvalue::AsVariant { o: o } => { out = ghostOperand(locals, o); },
+        Rvalue::Borrow { root: root } => { out = isGhostLocal(locals, root); },
+        Rvalue::Deref { o: o } => { out = ghostOperand(locals, o); },
+        Rvalue::ListOp { op: op } => { out = isGhostIntrinsic(op); },
+        // Aggregates keep their runtime parts; eraseRvalue drops ghost operands one by one.
+        Rvalue::MakeTuple { values: values } => { out = false; },
+        Rvalue::MakeData { values: values } => { out = false; },
+        Rvalue::PackClosure { env: env } => { out = false; },
     };
-    if rv is Rvalue::ReadField { rf = rv as Rvalue::ReadField; return ghostOperand(locals, &rf.o); };
-    if rv is Rvalue::TakeField { return isGhostLocal(locals, (rv as Rvalue::TakeField).local); };
-    if rv is Rvalue::TupleIndex { ti = rv as Rvalue::TupleIndex; return ghostOperand(locals, &ti.o); };
-    if rv is Rvalue::TakeTupleIndex { return isGhostLocal(locals, (rv as Rvalue::TakeTupleIndex).local); };
-    if rv is Rvalue::IsVariant { iv = rv as Rvalue::IsVariant; return ghostOperand(locals, &iv.o); };
-    if rv is Rvalue::AsVariant { av = rv as Rvalue::AsVariant; return ghostOperand(locals, &av.o); };
-    if rv is Rvalue::Borrow { return isGhostLocal(locals, (rv as Rvalue::Borrow).root); };
-    if rv is Rvalue::Deref { d = rv as Rvalue::Deref; return ghostOperand(locals, &d.o); };
-    if rv is Rvalue::ListOp { return isGhostIntrinsic((rv as Rvalue::ListOp).op); };
-    return false;
+    return out;
+};
+fn isGhostIntrinsicRvalue(rv: &Rvalue) -> Bool ~ {
+    return rv is Rvalue::ListOp && isGhostIntrinsic((rv as Rvalue::ListOp).op);
 };
 fn indexLocals(defs: &List<DefEntry>, meta: &ProgramMeta, ghostStructs: &GhostIndex, f: &Function) -> HashMap<Int, LocalInfo> ~ {
     locals = emptyLocalIndex();
@@ -1195,10 +1190,14 @@ fn indexLocals(defs: &List<DefEntry>, meta: &ProgramMeta, ghostStructs: &GhostIn
         for b0 in &f.blocks {
             for st0 in &b0.stmts {
                 if st0 is Statement::Assign {
-                    rv0 = (st0 as Statement::Assign).rv;
-                    if rv0 is Rvalue::ListOp && isGhostIntrinsic((rv0 as Rvalue::ListOp).op) {
-                        needsTaint = true;
-                    };
+                    a0 = st0 as Statement::Assign;
+                    if isGhostIntrinsicRvalue(&a0.rv) { needsTaint = true; };
+                } else if st0 is Statement::Peek {
+                    pk0 = st0 as Statement::Peek;
+                    if isGhostIntrinsicRvalue(&pk0.rv) { needsTaint = true; };
+                } else if st0 is Statement::AssignRef {
+                    ar0 = st0 as Statement::AssignRef;
+                    if isGhostIntrinsicRvalue(&ar0.rv) { needsTaint = true; };
                 };
             };
         };
@@ -1209,14 +1208,27 @@ fn indexLocals(defs: &List<DefEntry>, meta: &ProgramMeta, ghostStructs: &GhostIn
             changed = 0;
             for b in &f.blocks {
                 for st in &b.stmts {
+                    tainted = false;
+                    target = 0;
                     if st is Statement::Assign {
                         a = st as Statement::Assign;
-                        if !isGhostLocal(&locals, a.local) && rvalueUsesGhostLocal(&locals, &a.rv) {
-                            aIdx = locals.lookupIndex(&a.local);
-                            aPos = if aIdx >= 0 { (*locals.valueRefAt(aIdx)).position } else { 0 - 1 };
-                            locals.insert(a.local, LocalInfo { ghostBool: true, position: aPos });
-                            changed = 1;
-                        };
+                        target = a.local;
+                        tainted = rvalueUsesGhostLocal(&locals, &a.rv);
+                    } else if st is Statement::Peek {
+                        pk = st as Statement::Peek;
+                        target = pk.local;
+                        tainted = rvalueUsesGhostLocal(&locals, &pk.rv);
+                    } else if st is Statement::AssignRef {
+                        // A projected store is erased by refTargetIsGhost; only a whole-referent store makes its root ghost.
+                        ar = st as Statement::AssignRef;
+                        target = ar.local;
+                        tainted = size(&ar.steps) = 0 && rvalueUsesGhostLocal(&locals, &ar.rv);
+                    };
+                    if tainted && !isGhostLocal(&locals, target) {
+                        tIdx = locals.lookupIndex(&target);
+                        tPos = if tIdx >= 0 { (*locals.valueRefAt(tIdx)).position } else { 0 - 1 };
+                        locals.insert(target, LocalInfo { ghostBool: true, position: tPos });
+                        changed = 1;
                     };
                 };
                 if b.term is Terminator::Call {
@@ -1370,17 +1382,6 @@ fn eraseStatement(p: &Program, ghostStructs: &GhostIndex, f: &Function, locals: 
         return out;
     };
     return out;
-};
-fn retargetId(oldIds: &List<Int>, newIds: &List<Int>, id: Int) -> Int ~ {
-    i = 0;
-    while i < size(oldIds) && i < size(newIds)
-        [{ affirm i >= 0; affirm i <= size(oldIds); affirm i <= size(newIds); }] ~ {
-        if i < size(newIds) {
-            if get(oldIds, i) = id { return get(newIds, i); };
-        };
-        i = i + 1;
-    };
-    return id;
 };
 fn eraseLocalDeclTy(f: &Function, lid: Int) -> Option<Type> ~ {
     for d in &f.locals {

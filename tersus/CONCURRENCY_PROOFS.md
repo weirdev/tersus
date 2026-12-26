@@ -25,7 +25,7 @@ Lift the `Block<T>`-only restriction on `ghost` (`LANGUAGE.md`, Addresses and pe
 - `lib/parser/syntax/syntax.tersus`: Accept `ghost` on type declarations (`ghost struct`, `ghost linear struct`, `ghost enum`), `ghost fn`, locals, parameters, struct fields, and tuple elements.
 - `lib/elaborate/`: Enforce ghost non-interference — runtime values may flow into ghost expressions, but ghost values may never influence runtime control flow, runtime fields, or runtime return values.
 - `lib/mir/moves/`: Apply existing linearity checks (`linear struct` / `linear enum` used exactly once on every path) to `ghost linear` types identically to `Block<T>`.
-- `lib/mir/erase/erase.tersus`: Generalize `ghostType` beyond `Type::TBlock` so all `ghost`-declared types, fields, locals, parameters, and `ghost fn` calls are erased before ownership and native codegen.
+- `lib/mir/erase/erase.tersus`: Generalize `isGhostTypeIn` beyond `Type::TBlock` so all `ghost`-declared types, fields, locals, parameters, and `ghost fn` calls are erased before ownership and native codegen.
 
 ### Before
 ```tersus

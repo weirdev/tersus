@@ -2,9 +2,10 @@ import std::core::storage { listPopValue, listReplace };
 import std::core::types { Option };
 
 import data::ast::ast { AstNode };
-import data::codec::codec { Token, parseInt, isRegionParamName, pushIntDigits };
+import data::codec::codec { Token, parseInt, pushIntDigits };
 import data::meta::meta { FnKind };
 
+import mir::copies::finishPack { isPackTupleTokens, tupleConsName, tupleEmptyName };
 import mir::copies::finishProofs { NameMode, payloadNames };
 import mir::copies::keys {
     CopyBinding,
@@ -494,13 +495,6 @@ fn stringListHasStr<'a>(xs: &List<String>, x: Str<'a>) -> Bool ~ {
     for s in xs { if s.eqStr(x) { return true; }; };
     return false;
 };
-fn isPackTupleTyTok(ty: &List<Token>) -> Option<String> ~ {
-    if size(ty) >= 6 && wordIs(ty, 0, "named") && textStrAt(ty, 1).same("$packtuple") && wordIs(ty, 2, "1") && wordIs(ty, 3, "type") {
-        if wordIs(ty, 4, "param") { return Option::Some { value: textAt(ty, 5) }; };
-        if wordIs(ty, 4, "proj") && size(ty) >= 7 && wordIs(ty, 5, "param") { return Option::Some { value: textAt(ty, 6) }; };
-    };
-    return Option::None;
-};
 fn packTupleConcreteTy(rp: &String, lo: Int, hi: Int) -> List<Token> ~ {
     n = hi -| lo;
     if n < 0 { n = 0; };
@@ -567,7 +561,7 @@ fn expandPackTuples(bindings: &List<CopyBinding>, fun: FullFunction, spreads: &H
     if wordIs(&header, retAt, "some") {
         retEnd = typeEnd(&header, retAt +| 1);
         retTy = sliceTokens(&header, retAt +| 1, retEnd);
-        rpRet = isPackTupleTyTok(&retTy);
+        rpRet = isPackTupleTokens(&retTy);
         if rpRet is Option::Some {
             hasAny = true;
             rpv = (rpRet as Option::Some).value;
@@ -585,7 +579,7 @@ fn expandPackTuples(bindings: &List<CopyBinding>, fun: FullFunction, spreads: &H
         ltAt = if wordIs(&l.tokens, 3, "some") { 5 } else { 4 };
         lty = sliceTokens(&l.tokens, ltAt, size(&l.tokens));
         localTypes.insert(id, clone(lty));
-        rp = isPackTupleTyTok(&lty);
+        rp = isPackTupleTokens(&lty);
         if rp is Option::Some {
             hasAny = true;
             packTupleLocals.insert(id, (rp as Option::Some).value);
@@ -611,13 +605,13 @@ fn expandPackTuples(bindings: &List<CopyBinding>, fun: FullFunction, spreads: &H
                     };
                 } else if wordIs(row, 0, "call") && wordIs(row, 1, "const") && wordIs(row, 2, "fn") {
                     callee = textStrAt(row, 3);
-                    if callee.same("<$tuple empty>") && size(row) >= 7 {
+                    if callee.same(tupleEmptyName()) && size(row) >= 7 {
                         d = integerAt(row, 5).unwrapOr(0);
                         if !resolved.contains(&d) {
                             resolved.insert(d, [word(String::fromStr("tuple")), intToken(0)]);
                             changed = true;
                         };
-                    } else if callee.same("<$tuple cons>") && size(row) >= 8 {
+                    } else if callee.same(tupleConsName()) && size(row) >= 8 {
                         hEnd = operandEnd(row, 5);
                         tEnd = operandEnd(row, hEnd);
                         d = integerAt(row, tEnd).unwrapOr(0);
@@ -665,7 +659,7 @@ fn expandPackTuples(bindings: &List<CopyBinding>, fun: FullFunction, spreads: &H
         nLines = size(&b.lines);
         if nLines = 0 { blocks.push(clone(b)); } else {
             last = get(&b.lines, nLines - 1);
-            if wordIs(last, 0, "call") && wordIs(last, 1, "const") && wordIs(last, 2, "fn") && textStrAt(last, 3).same("<$tuple empty>") && size(last) >= 7 {
+            if wordIs(last, 0, "call") && wordIs(last, 1, "const") && wordIs(last, 2, "fn") && textStrAt(last, 3).same(tupleEmptyName()) && size(last) >= 7 {
                 d = integerAt(last, 5).unwrapOr(0);
                 nxt = integerAt(last, 6).unwrapOr(0);
                 rows = [];
@@ -673,7 +667,7 @@ fn expandPackTuples(bindings: &List<CopyBinding>, fun: FullFunction, spreads: &H
                 rows.push([word(String::fromStr("assign")), intToken(d), word(String::fromStr("maketuple")), intToken(0)]);
                 rows.push([word(String::fromStr("goto")), intToken(nxt)]);
                 blocks.push(FullBlock { id: b.id, lines: rows });
-            } else if wordIs(last, 0, "call") && wordIs(last, 1, "const") && wordIs(last, 2, "fn") && textStrAt(last, 3).same("<$tuple cons>") && size(last) >= 8 {
+            } else if wordIs(last, 0, "call") && wordIs(last, 1, "const") && wordIs(last, 2, "fn") && textStrAt(last, 3).same(tupleConsName()) && size(last) >= 8 {
                 hEnd = operandEnd(last, 5);
                 tEnd = operandEnd(last, hEnd);
                 d = integerAt(last, tEnd).unwrapOr(0);
@@ -799,20 +793,6 @@ fn bindPackIndexes(indexes: &HashMap<Int, HashMap<String, String>>, types: &List
                 };
             };
             out.insert((*e).key, binds);
-        };
-    };
-    return out;
-};
-fn trailingRegionGenericSet(program: &FullProgram) -> HashSet<String> ~ {
-    let out: HashSet<String> = HashSet::new();
-    for g in &program.generics {
-        ts = &g.tokens;
-        n = numberAt(ts, 2);
-        if n > 0 && 3 +| 2 *| n <= size(ts) {
-            lastP = textAt(ts, 3 +| 2 *| (n -| 1));
-            if wordIs(ts, 4 +| 2 *| (n -| 1), "region") || isRegionParamName(&lastP) {
-                out.insertBorrowed(&g.name);
-            };
         };
     };
     return out;
