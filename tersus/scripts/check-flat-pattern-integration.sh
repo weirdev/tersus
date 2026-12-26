@@ -105,7 +105,7 @@ p_proj=$!
     for printer in print push; do
         run_zero "$CODEC_BIN" read < "$WORK_TMP/$printer.ast"
     done
-    for suffix in let letplan whilelet whileletplan scalar; do
+    for suffix in let letplan whilelet whileletplan scalar or; do
         for printer in print push; do
             "$CODEC_BIN" "${printer}-${suffix}" > "$WORK_TMP/${printer}-${suffix}.stdout"
             [[ $(tail -n1 "$WORK_TMP/${printer}-${suffix}.stdout") == 0 ]]
@@ -141,6 +141,19 @@ p_proj=$!
         printf 'expected bounded MIR block count in classify (1..48), found %s\n' "$classify_blocks" >&2
         exit 1
     fi
+    # Verify nested or-patterns emit ONE shared arm body (zero body duplication) across 4 paths and bounded MIR blocks.
+    run_zero "$compiler" -O1 --freestanding-checked run tests/integration/or_dag_single_body.tersus
+    "$compiler" mir tests/integration/or_dag_single_body.tersus > "$WORK_TMP/or_dag.mir"
+    or_sentinel_calls=$(awk '/^function "fourWay" /{in_fn=1} /^end$/{if(in_fn){in_fn=0}} in_fn && /call const fn "armSentinel"/{c++} END{print c+0}' "$WORK_TMP/or_dag.mir")
+    or_fourway_blocks=$(awk '/^function "fourWay" /{in_fn=1} /^end$/{if(in_fn){in_fn=0}} in_fn && /^block /{c++} END{print c+0}' "$WORK_TMP/or_dag.mir")
+    if [[ "$or_sentinel_calls" != 1 ]]; then
+        printf 'expected exactly 1 armSentinel call in fourWay (single shared body), found %s\n' "$or_sentinel_calls" >&2
+        exit 1
+    fi
+    if [[ "$or_fourway_blocks" -le 0 || "$or_fourway_blocks" -gt 16 ]]; then
+        printf 'expected bounded MIR block count in fourWay (1..16), found %s\n' "$or_fourway_blocks" >&2
+        exit 1
+    fi
 ) > "$WORK_TMP/rest.log" 2>&1 &
 p_rest=$!
 
@@ -164,6 +177,7 @@ p_loop=$!
     "$compiler" --freestanding-checked test --filter structural_owning_view tests/corpus/patterns.tests
     "$compiler" --freestanding-checked test --filter let_else_owning_view tests/corpus/patterns.tests
     "$compiler" --freestanding-checked test --filter while_let_owning_view tests/corpus/patterns.tests
+    "$compiler" --freestanding-checked test --filter or_pattern_owning_view tests/corpus/patterns.tests
 ) > "$WORK_TMP/pat.log" 2>&1 &
 p_pat=$!
 

@@ -1868,11 +1868,30 @@ fn parseIntOrRangePattern(sourceText: &lex::LexedSource, st: St, line: Int, col:
     return emit(ns, AstNode::PatInt { n: (nid as Option::Some).value, line: line, col: col });
 };
 
-fn parsePattern(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
+fn emitPatItems(st: St, items: &List<Int>) -> Res<Int> ~ {
+    Res { st: es, out: endId } = emit(st, AstNode::PatItemEnd);
+    if endId is Option::None { return Res<Int> { st: es, out: Option::None }; };
+    s = es;
+    tail = (endId as Option::Some).value;
+    i = size(items) - 1;
+    while i >= 0 [{ affirm i < size(items); affirm i >= -1; }] shrinks i + 1 {
+        Res { st: ns, out: itemId } = emit(s, AstNode::PatItem { pattern: get(items, i), tail: tail });
+        if itemId is Option::None { return Res<Int> { st: ns, out: Option::None }; };
+        s = ns;
+        tail = (itemId as Option::Some).value;
+        i = i - 1;
+    };
+    return ok(s, tail);
+};
+
+fn parseAtomPattern(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     pos = st.pos;
     lc = inputLineCol(sourceText, pos);
     line = intAtOr(&lc, 0, 1);
     col = intAtOr(&lc, 1, 1);
+    if atKind(sourceText, &st, lex::TokenKind::Pipe) {
+        return fail(st, String::fromStr("unexpected | in pattern; expected a pattern before |"));
+    };
     if atKind(sourceText, &st, lex::TokenKind::Unknown) && lex::tokIsText(sourceText, st.pos, "_") {
         s = st;
         s.pos = s.pos + 1;
@@ -1911,19 +1930,9 @@ fn parsePattern(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
         if !atKind(sourceText, &s, lex::TokenKind::RParen) { return fail(s, String::fromStr("expected )")); };
         s.pos = s.pos + 1;
         if size(&items) = 1 && !trailing { return ok(s, get(&items, 0)); };
-        Res { st: es, out: endId } = emit(s, AstNode::PatItemEnd);
-        if endId is Option::None { return Res<Int> { st: es, out: Option::None }; };
-        s = es;
-        tail = (endId as Option::Some).value;
-        i = size(&items) - 1;
-        while i >= 0 [{ affirm i < size(items); affirm i >= -1; }] shrinks i + 1 {
-            Res { st: ns, out: itemId } = emit(s, AstNode::PatItem { pattern: get(&items, i), tail: tail });
-            if itemId is Option::None { return Res<Int> { st: ns, out: Option::None }; };
-            s = ns;
-            tail = (itemId as Option::Some).value;
-            i = i - 1;
-        };
-        return emit(s, AstNode::PatTuple { items: tail, line: line, col: col });
+        Res { st: its, out: tail } = emitPatItems(s, &items);
+        if tail is Option::None { return Res<Int> { st: its, out: Option::None }; };
+        return emit(its, AstNode::PatTuple { items: (tail as Option::Some).value, line: line, col: col });
     };
     s = st;
     ctor = String::new();
@@ -2034,6 +2043,29 @@ fn parsePattern(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     Res { st: ns, out: n } = putName(s, ctor);
     if n is Option::None { return Res<Int> { st: ns, out: Option::None }; };
     return emit(ns, AstNode::PatCtor { ctor: (n as Option::Some).value, fields: tail, hasRest: hasRest, line: line, col: col });
+};
+
+fn parsePattern(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
+    pos = st.pos;
+    lc = inputLineCol(sourceText, pos);
+    line = intAtOr(&lc, 0, 1);
+    col = intAtOr(&lc, 1, 1);
+    Res { st: firstSt, out: firstOk } = parseAtomPattern(sourceText, st);
+    if firstOk is Option::None { return Res<Int> { st: firstSt, out: Option::None }; };
+    s = firstSt;
+    firstId = (firstOk as Option::Some).value;
+    if !atKind(sourceText, &s, lex::TokenKind::Pipe) { return ok(s, firstId); };
+    let alts: List<Int> = [firstId];
+    while atKind(sourceText, &s, lex::TokenKind::Pipe) ~ {
+        s.pos = s.pos + 1;
+        Res { st: nextSt, out: nextOk } = parseAtomPattern(sourceText, s);
+        if nextOk is Option::None { return Res<Int> { st: nextSt, out: Option::None }; };
+        s = nextSt;
+        alts.push((nextOk as Option::Some).value);
+    };
+    Res { st: its, out: tail } = emitPatItems(s, &alts);
+    if tail is Option::None { return Res<Int> { st: its, out: Option::None }; };
+    return emit(its, AstNode::PatOr { items: (tail as Option::Some).value, line: line, col: col });
 };
 
 fn ifLet(sourceText: &lex::LexedSource, st: St, valueForm: Bool) -> Res<Int> ~ {
@@ -6785,8 +6817,10 @@ fn flatBindsName(st: &St, pat: Int, name: &String) -> Bool ~ {
     nd = nodeAt(st, pat);
     if nd is AstNode::PatWild || nd is AstNode::PatBool || nd is AstNode::PatInt || nd is AstNode::PatIntRange { return false; };
     if nd is AstNode::PatBind { return nameText(st, (nd as AstNode::PatBind).name) = name; };
-    if nd is AstNode::PatTuple {
-        i = (nd as AstNode::PatTuple).items;
+    if nd is AstNode::PatTuple || nd is AstNode::PatOr {
+        i = -1;
+        if nd is AstNode::PatTuple { i = (nd as AstNode::PatTuple).items; }
+        else if nd is AstNode::PatOr { i = (nd as AstNode::PatOr).items; };
         while i >= 0 ~ {
             item = nodeAt(st, i);
             if !(item is AstNode::PatItem) { return false; };
