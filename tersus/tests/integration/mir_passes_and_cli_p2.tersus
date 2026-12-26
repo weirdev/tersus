@@ -68,6 +68,7 @@ import data::ast::ast {
     AstExpressions
 };
 import data::codec::codec {
+    ClosureMode,
     Region,
     Size,
     Token,
@@ -127,7 +128,8 @@ import data::meta::meta {
     stripLocalPrefix
 };
 import data::reader::reader { tokenizeMir };
-import mir::analysis::fninfo { isSliceCloneFn, protocolStorageOf };
+import mir::analysis::fninfo { isSliceCloneFn, noStorage, protocolStorageOf };
+import mir::analysis::types { boxedLoanRef, emptyTypeTable, holdsMutRef, holdsRefStored };
 import mir::copies::calls {
     CopyTarget,
     boxedArray,
@@ -142,7 +144,8 @@ import mir::copies::keys {
     CopyCx,
     CopyShared,
     RegionArity,
-    blanketIndexKey
+    blanketIndexKey,
+    sameTokens
 };
 import mir::copies::transform { opaqueType, transformFunction };
 import mir::copies::worklist {
@@ -152,6 +155,8 @@ import mir::copies::worklist {
     buildVariantOwnersMap,
     copySources
 };
+import mir::encode::calls { fnValueSignature, mentionsParameter, permissionFree };
+import mir::encode::program { validAnnotation };
 import mir::erase::erase { plainName };
 import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord };
 import mir::full::read { noFull };
@@ -1277,6 +1282,63 @@ fn testM1CbAndStripping(
 
 
 
+fn testEncoderSignatureWalks() -> String ~ {
+    storage = noStorage();
+    table = emptyTypeTable();
+    lmutInt = mirRow("lmutref \"'a\" int");
+    tupLmut = mirRow("tuple 2 int lmutref \"'a\" int");
+    if !holdsMutRef(&storage, &table, &lmutInt) || !holdsRefStored(&storage, &table, &lmutInt) {
+        return String::fromStr("encode: &'a mut Int is not reference-holding");
+    };
+    if !holdsMutRef(&storage, &table, &tupLmut) || !holdsRefStored(&storage, &table, &tupLmut) {
+        return String::fromStr("encode: (Int, &'a mut Int) is not reference-holding");
+    };
+    lmutSig = mirRow("fn 1 lmutref \"'a\" int int");
+    let noBase: List<AstNode> = [];
+    if fnValueSignature(&noBase, &storage, &table, &lmutSig, []).ok {
+        return String::fromStr("encode: fn(&'a mut Int) -> Int accepted as a function value signature");
+    };
+    lmutClosureMut = mirRow("lmutref \"'a\" closuremut fn 1 int int");
+    closureSig = mirRow("fn 1 int int");
+    loanMut = boxedLoanRef(&lmutClosureMut);
+    if !loanMut.found || loanMut.mode != ClosureMode::Mut || !sameTokens(&loanMut.signature, &closureSig) {
+        return String::fromStr("encode: &'a mut ClosureMut is not a ClosureMut loan");
+    };
+    lmutClosure = mirRow("lmutref \"'a\" closure fn 1 int int");
+    loanRef = boxedLoanRef(&lmutClosure);
+    if !loanRef.found || loanRef.mode != ClosureMode::Ref {
+        return String::fromStr("encode: &'a mut Closure is not a Closure loan");
+    };
+    lrefClosureMut = mirRow("lref \"'a\" closuremut fn 1 int int");
+    if boxedLoanRef(&lrefClosureMut).found {
+        return String::fromStr("encode: &'a ClosureMut decoded as a callable loan");
+    };
+    tupBlock = [mirRow("tuple 2 int block int")];
+    tupInts = [mirRow("tuple 2 int int")];
+    tupParam = mirRow("tuple 2 int param \"T\" type");
+    if permissionFree(&storage, &table, &tupBlock) {
+        return String::fromStr("encode: (Int, Block<Int>) is permission-free");
+    };
+    if !permissionFree(&storage, &table, &tupInts) {
+        return String::fromStr("encode: (Int, Int) is not permission-free");
+    };
+    if !mentionsParameter(&tupParam) {
+        return String::fromStr("encode: (Int, T) does not mention a type parameter");
+    };
+    if mentionsParameter(get(&tupInts, 0)) || holdsMutRef(&storage, &table, get(&tupInts, 0)) || !validAnnotation(&storage, &table, get(&tupInts, 0)) {
+        return String::fromStr("encode: (Int, Int) rejected by a tuple walk");
+    };
+    malformedTuples = [mirRow("tuple 3 int int"), mirRow("tuple 1 int block int")];
+    for mt in &malformedTuples {
+        mtList = [clone(mt)];
+        if permissionFree(&storage, &table, &mtList) || !mentionsParameter(mt) || validAnnotation(&storage, &table, mt) || !holdsMutRef(&storage, &table, mt) {
+            mtText = tokenLine(mt);
+            return "encode: a tuple walk accepted malformed ".concatString(&mtText);
+        };
+    };
+    return String::new();
+};
+
 fn testLocalNameDecoding() -> String ~ {
     // 1. $local (single, nested, and malformed without second space)
     sLocal = String::fromStr("$local 7 count");
@@ -2268,6 +2330,9 @@ fn testAll() -> Int ~ {
 
     lnErr = testLocalNameDecoding();
     if size(&lnErr.bytes) > 0 { return fail(&lnErr); };
+
+    encSigErr = testEncoderSignatureWalks();
+    if size(&encSigErr.bytes) > 0 { return fail(&encSigErr); };
 
     p18bErr = testPhase18b();
     if size(&p18bErr.bytes) > 0 { return fail(&p18bErr); };
