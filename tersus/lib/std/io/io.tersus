@@ -1,7 +1,7 @@
 // Synchronous byte-stream IO traits, error types, adapters, and locked console handles.
 import std::core::types { List, Option, Result, Slice };
 import std::core::ownership { Clone, Copy };
-import std::core::storage { listByteSlicePtr, listByteFillFrom, sliceGetByte };
+import std::core::storage { listAsSlice, sliceSub, sliceBytePtr, listByteFillFrom, sliceGetByte };
 import std::word { Byte, toByte, toInt };
 import std::eq { Eq };
 import std::string { String, Str, Format };
@@ -134,11 +134,11 @@ trait Read {
 };
 
 trait Write {
-    fn write(self: &mut Self, src: &List<Byte>, off: Int, len: Int) -> Result<Int, IoError>
+    fn write<'a>(self: &mut Self, src: Slice<'a, Byte>) -> Result<Int, IoError>
         writes(self)
-        [{ affirm off >= 0; affirm len >= 0; affirm off + len <= size(src); }]
+        [{ }]
         [{ affirm return is Result::Ok => (return as Result::Ok).value >= 0;
-           affirm return is Result::Ok => (return as Result::Ok).value <= len; }];
+           affirm return is Result::Ok => (return as Result::Ok).value <= src.len; }];
 
     fn flush(self: &mut Self) -> Result<Int, IoError> writes(self) [{ }] [{ }];
 };
@@ -201,15 +201,16 @@ fn readExact<R: Read>(r: &mut R, dst: &mut List<Byte>, n: Int) -> Result<Int, Io
     return Result::Ok { value: n };
 };
 
-fn writeSliceAll<W: Write>(w: &mut W, src: &List<Byte>, off: Int, len: Int) -> Result<Int, IoError>
+fn writeAll<'a, W: Write>(w: &mut W, src: Slice<'a, Byte>) -> Result<Int, IoError>
     writes(w)
-    [{ affirm off >= 0; affirm len >= 0; affirm off + len <= size(src); }]
-    [{ affirm return is Result::Ok => (return as Result::Ok).value = len; }] ~
+    [{ }]
+    [{ affirm return is Result::Ok => (return as Result::Ok).value = src.len; }] ~
 {
+    n = src.len;
     done = 0;
-    while done < len [{ affirm done >= 0; affirm done <= len; affirm off + done <= size(src); }] ~ {
-        rem = len - done;
-        res = w.write(src, off + done, rem);
+    while done < n [{ affirm done >= 0; affirm done <= n; affirm n = src.len; }] ~ {
+        rem = n - done;
+        res = w.write(sliceSub(src, done, n));
         if res is Result::Err {
             return Result::Err { error: (res as Result::Err).error };
         };
@@ -218,80 +219,20 @@ fn writeSliceAll<W: Write>(w: &mut W, src: &List<Byte>, off: Int, len: Int) -> R
             return Result::Err { error: IoError::new(IoErrorKind::WriteZero) };
         };
         if nw > rem {
-            done = len;
+            done = n;
         } else {
             done = done + nw;
         };
     };
-    return Result::Ok { value: len };
+    return Result::Ok { value: n };
 };
 
-fn writeAll<W: Write>(w: &mut W, src: &List<Byte>) -> Result<Int, IoError>
-    writes(w)
-    [{ }]
-    [{ affirm return is Result::Ok => (return as Result::Ok).value = size(src); }] ~
-{
-    return writeSliceAll(w, src, 0, size(src));
-};
-
-// Write all bytes of a borrowed Slice<'a, Byte> through `Write`, staging at most 4 KiB
-// per chunk since `Write::write` takes `&List<Byte>` and `Slice`'s backing pointer is private to `std::core`.
 fn writeSlice<'a, W: Write>(w: &mut W, s: Slice<'a, Byte>) -> Result<Int, IoError>
     writes(w)
     [{ }]
     [{ }] ~
 {
-    n = s.len;
-    if n <= 0 {
-        return Result::Ok { value: 0 };
-    };
-    chunkCap = n;
-    if chunkCap > 4096 { chunkCap = 4096; };
-    let buf: List<Byte> = List::withCapacity(chunkCap);
-    i = 0;
-    while i < chunkCap [{
-        affirm i >= 0; affirm i <= chunkCap;
-        affirm chunkCap <= n; affirm n = s.len;
-        affirm size(buf) = i;
-    }] shrinks chunkCap - i {
-        buf.push(sliceGetByte(&s, i));
-        i = i + 1;
-    };
-    res0 = writeSliceAll(w, &buf, 0, chunkCap);
-    if res0 is Result::Err {
-        return Result::Err { error: (res0 as Result::Err).error };
-    };
-    off = chunkCap;
-    while off < n [{
-        affirm off >= 0;
-        affirm off <= n;
-        affirm n = s.len;
-        affirm chunkCap > 0;
-        affirm size(buf) = chunkCap;
-    }] ~ {
-        rem = n - off;
-        chunk = rem;
-        if chunk > chunkCap { chunk = chunkCap; };
-        if chunk <= 0 {
-            return Result::Ok { value: n };
-        };
-        j = 0;
-        while j < chunk [{
-            affirm j >= 0; affirm j <= chunk;
-            affirm off + chunk <= n; affirm n = s.len;
-            affirm chunk <= size(buf);
-            affirm size(buf) = chunkCap;
-        }] shrinks chunk - j {
-            buf.set(j, sliceGetByte(&s, off + j));
-            j = j + 1;
-        };
-        res = writeSliceAll(w, &buf, 0, chunk);
-        if res is Result::Err {
-            return Result::Err { error: (res as Result::Err).error };
-        };
-        off = off + chunk;
-    };
-    return Result::Ok { value: n };
+    return writeAll(w, s);
 };
 
 fn writeStrView<'a, W: Write>(w: &mut W, s: Str<'a>) -> Result<Int, IoError>
@@ -299,7 +240,7 @@ fn writeStrView<'a, W: Write>(w: &mut W, s: Str<'a>) -> Result<Int, IoError>
     [{ }]
     [{ }] ~
 {
-    return writeSlice(w, s.bytes);
+    return writeAll(w, s.bytes);
 };
 
 fn writeStr<W: Write>(w: &mut W, s: &String) -> Result<Int, IoError>
@@ -307,7 +248,7 @@ fn writeStr<W: Write>(w: &mut W, s: &String) -> Result<Int, IoError>
     [{ }]
     [{ }] ~
 {
-    return writeAll(w, &s.bytes);
+    return writeAll(w, listAsSlice(&s.bytes));
 };
 
 fn copy<R: Read, W: Write>(src: &mut R, dst: &mut W, limit: Int) -> Result<Int, IoError>
@@ -333,7 +274,7 @@ fn copy<R: Read, W: Write>(src: &mut R, dst: &mut W, limit: Int) -> Result<Int, 
         if got <= 0 {
             return Result::Ok { value: copied };
         };
-        wres = writeAll(dst, &buf);
+        wres = writeAll(dst, listAsSlice(&buf));
         if wres is Result::Err {
             return Result::Err { error: (wres as Result::Err).error };
         };
@@ -374,37 +315,6 @@ impl Cursor {
     fn intoInner(self: Self) -> List<Byte> [{ }] [{ }] {
         return self.data;
     };
-
-    fn writeSlice<'a>(self: &mut Self, s: Slice<'a, Byte>) -> Result<Int, IoError> writes(self) [{ }] [{ }] {
-        n = s.len;
-        if n = 0 {
-            return Result::Ok { value: 0 };
-        };
-        while size(&self.data) < self.pos [{ affirm self.pos >= 0; }] shrinks self.pos - size(self.data) {
-            self.data.push(toByte(0));
-        };
-        i = 0;
-        while i < n [{
-            affirm i >= 0; affirm i <= n;
-            affirm n = s.len;
-            affirm self.pos <= size(self.data);
-        }] shrinks n - i {
-            b = sliceGetByte(&s, i);
-            p = self.pos;
-            if p < size(&self.data) {
-                self.data.set(p, b);
-            } else {
-                self.data.push(b);
-            };
-            self.pos = p + 1;
-            i = i + 1;
-        };
-        return Result::Ok { value: n };
-    };
-
-    fn writeStrView<'a>(self: &mut Self, s: Str<'a>) -> Result<Int, IoError> writes(self) [{ }] [{ }] {
-        return self.writeSlice(s.bytes);
-    };
 };
 
 impl Read for Cursor {
@@ -443,12 +353,13 @@ impl Read for Cursor {
 };
 
 impl Write for Cursor {
-    fn write(self: &mut Self, src: &List<Byte>, off: Int, len: Int) -> Result<Int, IoError>
+    fn write<'a>(self: &mut Self, src: Slice<'a, Byte>) -> Result<Int, IoError>
         writes(self)
-        [{ affirm off >= 0; affirm len >= 0; affirm off + len <= size(src); }]
+        [{ }]
         [{ affirm return is Result::Ok => (return as Result::Ok).value >= 0;
-           affirm return is Result::Ok => (return as Result::Ok).value <= len; }]
+           affirm return is Result::Ok => (return as Result::Ok).value <= src.len; }]
     {
+        len = src.len;
         if len = 0 {
             return Result::Ok { value: 0 };
         };
@@ -458,10 +369,10 @@ impl Write for Cursor {
         i = 0;
         while i < len [{
             affirm i >= 0; affirm i <= len;
-            affirm off + len <= size(src);
+            affirm len = src.len;
             affirm self.pos <= size(self.data);
         }] shrinks len - i {
-            b = get(src, off + i);
+            b = sliceGetByte(&src, i);
             p = self.pos;
             if p < size(&self.data) {
                 self.data.set(p, b);
@@ -476,6 +387,16 @@ impl Write for Cursor {
 
     fn flush(self: &mut Self) -> Result<Int, IoError> writes(self) [{ }] [{ }] {
         return Result::Ok { value: 0 };
+    };
+};
+
+impl Cursor {
+    fn writeSlice<'a>(self: &mut Self, s: Slice<'a, Byte>) -> Result<Int, IoError> writes(self) [{ }] [{ }] {
+        return self.write(s);
+    };
+
+    fn writeStrView<'a>(self: &mut Self, s: Str<'a>) -> Result<Int, IoError> writes(self) [{ }] [{ }] {
+        return self.write(s.bytes);
     };
 };
 
@@ -684,7 +605,7 @@ impl<W: Write> BufWriter<W> {
         };
         let empty: List<Byte> = [];
         pending = mem::replace(&mut self.buf, empty);
-        res = writeAll(&mut self.inner, &pending);
+        res = writeAll(&mut self.inner, listAsSlice(&pending));
         if res is Result::Err {
             d0 = mem::replace(&mut self.buf, pending);
             return Result::Err { error: (res as Result::Err).error };
@@ -695,7 +616,7 @@ impl<W: Write> BufWriter<W> {
     fn intoInner(self: Self) -> Result<W, (W, IoError)> [{ }] [{ }] ~ {
         BufWriter { inner: w, buf: pending, cap: c } = self;
         if size(&pending) > 0 {
-            res = writeAll(&mut w, &pending);
+            res = writeAll(&mut w, listAsSlice(&pending));
             if res is Result::Err {
                 return Result::Err { error: (w, (res as Result::Err).error) };
             };
@@ -719,7 +640,7 @@ impl<W: Write> BufWriter<W> {
             };
         };
         if n >= self.cap {
-            return writeSlice(&mut self.inner, s);
+            return writeAll(&mut self.inner, s);
         };
         i = 0;
         while i < n [{ affirm i >= 0; affirm i <= n; affirm n = s.len; }] shrinks n - i {
@@ -735,12 +656,13 @@ impl<W: Write> BufWriter<W> {
 };
 
 impl<W: Write> Write for BufWriter<W> {
-    fn write(self: &mut Self, src: &List<Byte>, off: Int, len: Int) -> Result<Int, IoError>
+    fn write<'a>(self: &mut Self, src: Slice<'a, Byte>) -> Result<Int, IoError>
         writes(self)
-        [{ affirm off >= 0; affirm len >= 0; affirm off + len <= size(src); }]
+        [{ }]
         [{ affirm return is Result::Ok => (return as Result::Ok).value >= 0;
-           affirm return is Result::Ok => (return as Result::Ok).value <= len; }] ~
+           affirm return is Result::Ok => (return as Result::Ok).value <= src.len; }] ~
     {
+        len = src.len;
         if len = 0 {
             return Result::Ok { value: 0 };
         };
@@ -751,11 +673,11 @@ impl<W: Write> Write for BufWriter<W> {
             };
         };
         if len >= self.cap {
-            return self.inner.write(src, off, len);
+            return self.inner.write(src);
         };
         i = 0;
-        while i < len [{ affirm i >= 0; affirm i <= len; affirm off + len <= size(src); }] shrinks len - i {
-            self.buf.push(get(src, off + i));
+        while i < len [{ affirm i >= 0; affirm i <= len; affirm len = src.len; }] shrinks len - i {
+            self.buf.push(sliceGetByte(&src, i));
             i = i + 1;
         };
         return Result::Ok { value: len };
@@ -816,16 +738,17 @@ impl Read for Stdin {
 };
 
 impl Write for Stdout {
-    fn write(self: &mut Self, src: &List<Byte>, off: Int, len: Int) -> Result<Int, IoError>
+    fn write<'a>(self: &mut Self, src: Slice<'a, Byte>) -> Result<Int, IoError>
         writes(self)
-        [{ affirm off >= 0; affirm len >= 0; affirm off + len <= size(src); }]
+        [{ }]
         [{ affirm return is Result::Ok => (return as Result::Ok).value >= 0;
-           affirm return is Result::Ok => (return as Result::Ok).value <= len; }] ~
+           affirm return is Result::Ok => (return as Result::Ok).value <= src.len; }] ~
     {
+        len = src.len;
         if len = 0 {
             return Result::Ok { value: 0 };
         };
-        ptr = listByteSlicePtr(src, off, len);
+        ptr = sliceBytePtr(src);
         got = rtWriteStdoutRange(ptr, len);
         if got < 0 {
             return Result::Err { error: IoError::fromErrno(got) };
@@ -846,16 +769,17 @@ impl Write for Stdout {
 };
 
 impl Write for Stderr {
-    fn write(self: &mut Self, src: &List<Byte>, off: Int, len: Int) -> Result<Int, IoError>
+    fn write<'a>(self: &mut Self, src: Slice<'a, Byte>) -> Result<Int, IoError>
         writes(self)
-        [{ affirm off >= 0; affirm len >= 0; affirm off + len <= size(src); }]
+        [{ }]
         [{ affirm return is Result::Ok => (return as Result::Ok).value >= 0;
-           affirm return is Result::Ok => (return as Result::Ok).value <= len; }] ~
+           affirm return is Result::Ok => (return as Result::Ok).value <= src.len; }] ~
     {
+        len = src.len;
         if len = 0 {
             return Result::Ok { value: 0 };
         };
-        ptr = listByteSlicePtr(src, off, len);
+        ptr = sliceBytePtr(src);
         got = rtWriteStderrRange(ptr, len);
         if got < 0 {
             return Result::Err { error: IoError::fromErrno(got) };

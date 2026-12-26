@@ -1,9 +1,10 @@
-// Asynchronous filesystem IO: ABA-safe SharedFd, positioned AsyncFile,
-// cancellable AsyncCloseFuture, sequential AsyncFileStream, and one-shot async fs helpers.
-import std::core::types { List, Option, Result };
+// Asynchronous filesystem IO: ABA-safe SharedFd, positioned AsyncFile (default ioThreadPool()
+// and explicit *On<P: ThreadPool> entry points), cancellable AsyncCloseFuture, sequential
+// AsyncFileStream (AsyncRead + AsyncWrite + seek), and one-shot async fs helpers.
+import std::core::types { List, Option, Result, Slice };
 import std::string { String };
 import std::core::ownership { Clone, Copy, Drop, NoRef, System };
-import std::core::storage { listByteSlicePtr, listByteFillFrom, listGet };
+import std::core::storage { listByteSlicePtr, listByteFillFrom, listGet, sliceGetByte };
 import std::arc { Arc };
 import std::atomic::atomic { AtomicInt, Ordering, load64Ord, rmw64Sub };
 import std::sync::locks { Mutex };
@@ -831,14 +832,15 @@ fn asyncSeekEndRaw(g: SharedFd, delta: Int) -> AsyncIoFuture<Int> [{ }] [{ }] ~ 
     };
 };
 
-fn sliceBytesCopy(src: &List<Byte>, off: Int, len: Int) -> List<Byte>
-    [{ affirm off >= 0; affirm len >= 0; affirm off + len <= size(src); }]
-    [{ affirm size(return) = len; }]
+fn sliceBytesCopy<'a>(src: Slice<'a, Byte>) -> List<Byte>
+    [{ }]
+    [{ affirm size(return) = src.len; }]
 {
-    let out: List<Byte> = [];
+    len = src.len;
+    let out: List<Byte> = List::withCapacity(len);
     i = 0;
-    while i < len [{ affirm i >= 0; affirm i <= len; affirm off + i <= size(src); affirm size(out) = i; }] shrinks len - i {
-        out.push(get(src, off + i));
+    while i < len [{ affirm i >= 0; affirm i <= len; affirm len = src.len; affirm size(out) = i; }] shrinks len - i {
+        out.push(sliceGetByte(&src, i));
         i = i + 1;
     };
     return out;
@@ -930,20 +932,20 @@ impl AsyncRead for AsyncFileStream {
 };
 
 impl AsyncWrite for AsyncFileStream {
-    fn pollWrite(self: &mut Self, cx: &mut Context, src: &List<Byte>, off: Int, len: Int) -> Poll<Result<Int, IoError>>
+    fn pollWrite<'a>(self: &mut Self, cx: &mut Context, src: Slice<'a, Byte>) -> Poll<Result<Int, IoError>>
         writes(self, cx)
-        [{ affirm off >= 0; affirm len >= 0; affirm off + len <= size(src); }]
+        [{ }]
         [{ affirm return is Poll::Ready => (return as Poll::Ready).value is Result::Ok => ((return as Poll::Ready).value as Result::Ok).value >= 0;
-           affirm return is Poll::Ready => (return as Poll::Ready).value is Result::Ok => ((return as Poll::Ready).value as Result::Ok).value <= len; }]
+           affirm return is Poll::Ready => (return as Poll::Ready).value is Result::Ok => ((return as Poll::Ready).value as Result::Ok).value <= src.len; }]
     ~ {
-        if len = 0 {
+        if src.len = 0 {
             return Poll::Ready { value: Result::Ok { value: 0 } };
         };
         wfOpt = mem::replace(&mut self.writeFut, Option::None);
         wf = match wfOpt {
             Option::Some { value: existing } => existing,
             Option::None => {
-                chunk = sliceBytesCopy(src, off, len);
+                chunk = sliceBytesCopy(src);
                 if self.appendMode {
                     asyncAppendWriteDefault(&self.file, chunk)
                 } else {
@@ -964,7 +966,7 @@ impl AsyncWrite for AsyncFileStream {
                 n = (res as Result::Ok).value;
                 if n < 0 { n = 0; };
                 if n > 0 { self.offset = self.offset + n; };
-                if n > len { n = len; };
+                if n > src.len { n = src.len; };
                 return Poll::Ready { value: Result::Ok { value: n } };
             },
         };
