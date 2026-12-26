@@ -36,11 +36,8 @@ import mir::analysis::types {
     VariantFields,
     baseNameOf,
     boxContent,
-    fieldsOfRef,
     listElement,
-    listHasString,
-    scalarType,
-    typeKey
+    listHasString
 };
 import mir::encode::calls { assumeTypeIntAndFieldBounds, indexInstances };
 import mir::encode::checks { localTypeOf };
@@ -116,19 +113,12 @@ import mir::full::tokens {
     argEnd,
     integerAt,
     intToken,
-    isClosureTypeTag,
-    isPackParamAt,
     isRefAt,
-    isRefTag,
-    isSharedRefAt,
     numberAt,
     operandEnd,
-    paramEnd,
     quotedAt,
-    sizeEnd,
     sliceTokens,
     textAt,
-    textStrAt,
     typeEnd,
     unwrapRefTokens,
     word,
@@ -182,31 +172,6 @@ fn validOperand(tokens: &List<Token>, start: Int, end: Int) -> Bool ~ {
 };
 
 struct WordRange { pub isWord: Bool, pub low: Int, pub high: Int };
-fn wordTypeRange(ty: &List<Token>) -> WordRange ~ {
-    if size(ty) != 1 { return WordRange { isWord: false, low: 0, high: 0 }; };
-    if wordIs(ty, 0, "byte") { return WordRange { isWord: true, low: 0, high: 256 }; };
-    if wordIs(ty, 0, "i8") { return WordRange { isWord: true, low: 0 - 128, high: 128 }; };
-    if wordIs(ty, 0, "i16") { return WordRange { isWord: true, low: 0 - 32768, high: 32768 }; };
-    if wordIs(ty, 0, "i32") { return WordRange { isWord: true, low: 0 - 2147483648, high: 2147483648 }; };
-    if wordIs(ty, 0, "u16") { return WordRange { isWord: true, low: 0, high: 65536 }; };
-    if wordIs(ty, 0, "u32") { return WordRange { isWord: true, low: 0, high: 4294967296 }; };
-    return WordRange { isWord: false, low: 0, high: 0 };
-};
-fn proofPackElement(storage: &StorageInfo, ty: &List<Token>) -> Bool ~ {
-    if size(storage.listName.bytes) = 0 && wordIs(ty, 0, "named") && textStrAt(ty, 1).same("$packlist") && numberAt(ty, 2) = 1 && wordIs(ty, 3, "type") {
-        if wordIs(ty, 4, "param") && paramEnd(ty, 4) = size(ty) {
-            return isPackParamAt(ty, 4);
-        };
-    };
-    le = listElement(storage, ty);
-    if le is Option::Some {
-        lv = (le as Option::Some).value;
-        if wordIs(&lv, 0, "param") && paramEnd(&lv, 0) = size(&lv) {
-            return isPackParamAt(&lv, 0);
-        };
-    };
-    return false;
-};
 
 // kind: 0 = none/any, 1 = SizeConst, 2 = SizeParam
 struct ArraySizeInfo { pub kind: Int, pub constSize: Int, pub paramName: String };
@@ -745,13 +710,6 @@ fn typeFacts(
         steps.push(applyBuiltinStep(sizeLocal, ValidatorBuiltin::Size, [localRef(local)]));
         sized = TypedSteps { ok: true, extra: acc.extra, steps: steps, state: alloc.state };
         return listElementInvariants(penv, local, sizeLocal, &lev, sized);
-    };
-    if proofPackElement(&penv.storage, ty) {
-        alloc = freshLocal(acc.state);
-        sizeLocal = alloc.id;
-        steps = acc.steps;
-        steps.push(applyBuiltinStep(sizeLocal, ValidatorBuiltin::Size, [localRef(local)]));
-        return TypedSteps { ok: true, extra: acc.extra, steps: steps, state: alloc.state };
     };
     if wordIs(ty, 0, "named") {
         return structTypeFacts(penv, ty, local, isParamLocal(fnInfo, local), acc);
@@ -1628,111 +1586,4 @@ fn enumSwitchBranch(
         ending: ending,
         state: flVal.state
     };
-};
-
-// Supported value type check for execution-blocks (allows composites, containers, words, references; refuses typeParams).
-fn supportedValueType(storage: &StorageInfo, table: &TypeTable, startTy: &List<Token>) -> Bool ~ {
-    let seen: HashSet<String> = HashSet::new();
-    work = [clone(startTy)];
-    while size(&work) > 0 ~ {
-        t = clone(get(&work, size(&work) - 1));
-        work.pop();
-        if size(&t) = 0 { return false; };
-        if scalarType(&t) {
-            if size(&t) != 1 { return false; };
-        } else {
-            tag = textStrAt(&t, 0);
-            if isRefTag(tag) {
-                work.push(unwrapRefTokens(&t));
-            } else if tag.same("addr") || tag.same("block") || tag.same("blockr") || tag.same("uninit") {
-                work.push(sliceTokens(&t, 1, size(&t)));
-            } else if tag.same("array") {
-                end = typeEnd(&t, 1);
-                if end <= 1 || sizeEnd(&t, end) != size(&t) { return false; };
-                work.push(sliceTokens(&t, 1, end));
-            } else if isClosureTypeTag(tag) {
-                work.push(sliceTokens(&t, 1, size(&t)));
-            } else if tag.same("fn") || tag.same("fnc") {
-                if typeEnd(&t, 0) != size(&t) { return false; };
-                arity = numberAt(&t, 1);
-                if arity < 0 { return false; };
-                p = 2;
-                if arity > 0 {
-                    for i in 0..arity {
-                        e = typeEnd(&t, p);
-                        if e <= p { return false; };
-                        argTy = sliceTokens(&t, p, e);
-                        if isSharedRefAt(&argTy, 0) { argTy = unwrapRefTokens(&argTy); };
-                        work.push(argTy);
-                        p = e;
-                    };
-                };
-                re = typeEnd(&t, p);
-                if re <= p { return false; };
-                work.push(sliceTokens(&t, p, re));
-            } else if tag.same("named") {
-                le = listElement(storage, &t);
-                be = boxContent(storage, &t);
-                if le is Option::Some {
-                    work.push((le as Option::Some).value);
-                } else if be is Option::Some {
-                    work.push((be as Option::Some).value);
-                } else {
-                    k = typeKey(&t);
-                    if !HashSet::contains(&seen, &k) {
-                        seen.insert(k);
-                        n = numberAt(&t, 2);
-                        if n < 0 { return false; };
-                        p = 3;
-                        if n > 0 {
-                            for i in 0..n {
-                                if wordIs(&t, p, "type") {
-                                    te = typeEnd(&t, p +| 1);
-                                    if te <= p +| 1 { return false; };
-                                    work.push(sliceTokens(&t, p +| 1, te));
-                                };
-                                p = argEnd(&t, p);
-                                if p < 0 { return false; };
-                            };
-                        };
-                        inst = instanceNameAt(&t, 0);
-                        base = textAt(&t, 1);
-                        dIdx = table.decls.lookupIndex(&inst);
-                        if dIdx < 0 { dIdx = table.decls.lookupIndex(&base); };
-                        if dIdx >= 0 {
-                            decl = table.decls.valueRefAt(dIdx);
-                            if (*decl).isStruct {
-                                for fi in 0..size(&(*decl).structFields) {
-                                    if fi < size(&(*decl).structFields) { work.push(clone(get((*decl).structFields, fi).ty)); };
-                                };
-                            } else {
-                                for vi in 0..size(&(*decl).enumVariants) {
-                                    if vi < size(&(*decl).enumVariants) {
-                                        v = &get((*decl).enumVariants, vi);
-                                        for fi in 0..size(&(*v).fields) {
-                                            if fi < size(&(*v).fields) { work.push(clone(get((*v).fields, fi).ty)); };
-                                        };
-                                    };
-                                };
-                            };
-                        };
-                    };
-                };
-            } else if tag.same("variant") {
-                k = typeKey(&t);
-                if !HashSet::contains(&seen, &k) {
-                    seen.insert(k);
-                    fr = fieldsOfRef(table, &t);
-                    if fr.found {
-                        for fi in 0..size(*fr.fields) {
-                            if fi < size(*fr.fields) { work.push(clone(get(*fr.fields, fi).ty)); };
-                        };
-                    };
-                };
-            } else {
-                return false;
-            };
-        };
-    };
-    return true;
 };
