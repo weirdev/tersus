@@ -288,8 +288,15 @@ The Tersus emitter (`lib/mir/emit/`) lowers the owned MIR to LLVM IR as text; `.
 `lib/mir/mono/` specializes generic functions over the complete proof MIR codec.
 It keeps canonical declaration and selector keys distinct from ordinary
 function-argument rendering, substitutes types and sizes, follows reachable
-calls and instantiates implicit Drop functions. Final-name collisions follow
-deterministic structural-key precedence.
+calls and instantiates implicit Drop functions. `MirMono` and `ValidationMono`
+pick the instance that keeps a final name with one rule
+(`monoInstanceTieBreak`): keys are ordered by one comparator with a rank for
+every type tag, the greatest key wins, and an equal key keeps the earlier
+instance. Two distinct keys that produce the same name must also produce the
+same body; otherwise both passes stop with a collision error. Both lower
+`System` `alloc`/`resize`/`free` through `monoLowerSystemAllocCall`, which
+refuses a result local that is not `tuple _ addr T ...` instead of assuming
+`Int` elements.
 
 Without a generic function, the pass preserves the complete original program.
 Otherwise it removes function specifications and ghosts, completes erased
@@ -422,6 +429,10 @@ resolved thunk's header when it has a kept body, and the pack's local
 declarations must also match their projections. This receipt check does not bind
 symbolic pack sites or packs first created by runtime specialization; the fused
 backend still checks the concrete captures it produces.
+`packclosure` drops the capture's loans in every mode, so `MirMoves` refuses a
+capture type that may hold a reference for all four boxed modes. A capture
+typed by a type, size, or region parameter is checked again after
+specialization, by `check-spawns` and by the fused mono verification passes.
 
 The heap allocation has one call entry, one drop entry chosen from the concrete
 environment's layout, a reserved null clone entry, and the environment inline.

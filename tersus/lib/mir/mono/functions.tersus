@@ -44,6 +44,8 @@ impl Eq for MonoKey { };
 struct MonoRedirect { pub function: FullFunction, pub needs: List<MonoKey>, pub unavailable: List<String>, pub error: String };
 impl Clone for MonoRedirect { };
 
+struct MonoInstantiated { pub function: FullFunction, pub error: String };
+
 struct MonoCall { pub line: List<Token>, pub needs: List<MonoKey>, pub originComplete: Bool, pub error: String };
 impl Clone for MonoCall { };
 fn monoFind<'a>(ts: &List<Token>, word: Str<'a>) -> Int
@@ -704,6 +706,52 @@ fn monoKeyCompare(a: &MonoKey, b: &MonoKey) -> Int ~ {
     order = monoCompareText(a.name, b.name); if order != 0 { return order; };
     order = monoCompareTypeLists(a.types, b.types, false); if order != 0 { return order; };
     return monoCompareNames(a.sizes, b.sizes, true);
+};
+fn monoSameTokenRows(a: &List<List<Token>>, b: &List<List<Token>>) -> Bool ~ {
+    if size(a) != size(b) { return false; };
+    for i in 0..size(a) { if get(a, i) != get(b, i) { return false; }; };
+    return true;
+};
+fn monoSameRecords(a: &List<FullRecord>, b: &List<FullRecord>) -> Bool ~ {
+    if size(a) != size(b) { return false; };
+    for i in 0..size(a) {
+        ra = &get(a, i); rb = &get(b, i);
+        if (*ra).name != (*rb).name || (*ra).tokens != (*rb).tokens { return false; };
+    };
+    return true;
+};
+fn monoSameInstanceBody(a: &FullFunction, b: &FullFunction) -> Bool ~ {
+    if a.header != b.header || a.spec != b.spec || a.env != b.env { return false; };
+    if !monoSameRecords(&a.locals, &b.locals) || !monoSameRecords(&a.loops, &b.loops) { return false; };
+    if size(&a.blocks) != size(&b.blocks) { return false; };
+    for i in 0..size(&a.blocks) {
+        ba = &get(a.blocks, i); bb = &get(b.blocks, i);
+        if (*ba).id != (*bb).id || !monoSameTokenRows(&(*ba).lines, &(*bb).lines) { return false; };
+    };
+    return true;
+};
+// A key's rendered name plus its structural type tokens, since distinct keys can render alike (`fn` vs `fnc`).
+fn monoKeyDiagnostic(key: &MonoKey) -> String ~ {
+    out = monoInstanceName(key);
+    d0 = out.pushStrView(" [");
+    for i in 0..size(&key.types) {
+        if i > 0 { d1 = out.pushStrView("; "); };
+        d2 = full::tokens::pushTokenLine(&mut out, &get(key.types, i));
+    };
+    for s in &key.sizes { d3 = out.pushStrView("; size "); d4 = out.pushStr(s); };
+    d5 = out.pushStrView("]");
+    return out;
+};
+struct MonoTieBreak { pub candidateWins: Bool, pub error: String };
+// The one instance tie-break for mono and validationmono: per symbol the greatest key wins and an equal key
+// keeps the earlier instance. Distinct keys may share a symbol only when they produced the same body.
+fn monoInstanceTieBreak(candidate: &MonoKey, candidateFn: &FullFunction, incumbent: &MonoKey, incumbentFn: &FullFunction) -> MonoTieBreak ~ {
+    wins = monoKeyCompare(candidate, incumbent) > 0;
+    if candidate = incumbent || monoSameInstanceBody(candidateFn, incumbentFn) { return MonoTieBreak { candidateWins: wins, error: String::new() }; };
+    symbol = full::tokens::textAt(&candidateFn.header, 1);
+    incName = monoKeyDiagnostic(incumbent); candName = monoKeyDiagnostic(candidate);
+    err = String::fromStr("mono error: instances ").concat(&incName).concatStr(" and ").concat(&candName).concatStr(" collide on symbol ").concat(&symbol).concatStr(" with different bodies");
+    return MonoTieBreak { candidateWins: wins, error: err };
 };
 fn monoStorageCalleeAt(line: &List<Token>) -> Int ~ {
     if !full::tokens::wordIs(line, 0, "assignref") || full::tokens::numberAt(line, 2) != 0 || !full::tokens::wordIs(line, 3, "listop") { return 0 - 1; };
@@ -1614,51 +1662,112 @@ fn monoRenameLine(ts: &List<Token>, values: &List<MonoBinding>, renames: &List<M
     return out;
 };
 
-struct RewrittenRegLines { lines: List<List<Token>>, extraLocals: List<FullRecord>, nextLid: Int };
-fn monoEraseSystemAllocCall(
-    method: &String,
-    ops: &List<List<Token>>,
-    destStr: String,
-    nextStr: String,
-    locals: &List<FullRecord>,
-    nextLid: Int,
-    unchanged: RewrittenRegLines
-) -> RewrittenRegLines ~ {
-    if size(ops) = 0 { return unchanged; };
-    isAlloc = method.eqStr("alloc");
-    isResize = method.eqStr("resize");
-    isFree = method.eqStr("free");
-    if isFree && size(ops) <= 2 {
-        fLine = full::tokens::appendTokens([full::tokens::word(String::fromStr("assign")), full::tokens::word(destStr), full::tokens::word(String::fromStr("listop")), full::tokens::word(String::fromStr("addrFree")), full::tokens::word(String::fromInt(size(ops)))], get(ops, 0));
-        if size(ops) >= 2 { fLine = full::tokens::appendTokens(fLine, get(ops, 1)); };
-        gLine = [full::tokens::word(String::fromStr("goto")), full::tokens::word(nextStr)];
-        return RewrittenRegLines { lines: [fLine, gLine], extraLocals: [], nextLid: nextLid };
-    };
-    if !((isAlloc && size(ops) = 1) || (isResize && size(ops) >= 2 && size(ops) <= 3)) { return unchanged; };
-    destTy = [];
+struct RewrittenRegLines { lines: List<List<Token>>, extraLocals: List<FullRecord>, nextLid: Int, error: String };
+struct SystemAllocLowering { pub handled: Bool, pub error: String, pub lines: List<List<Token>>, pub extraLocals: List<FullRecord>, pub nextLid: Int };
+fn systemAllocWord<'a>(w: Str<'a>) -> Token ~ { return full::tokens::word(w.toString()); };
+fn systemAllocLocal(id: Int, tag: Str<'static>, elemTy: &List<Token>) -> FullRecord ~ {
+    head = [
+        full::tokens::word(String::fromStr("local")),
+        full::tokens::intToken(id),
+        systemAllocWord("temp"),
+        systemAllocWord("none"),
+        systemAllocWord(tag),
+    ];
+    return FullRecord { name: String::fromInt(id), defId: 0 - 1, tokens: full::tokens::appendTokens(head, elemTy) };
+};
+fn systemAllocDestType(locals: &List<FullRecord>, dest: &String) -> List<Token> ~ {
     for dl in locals {
-        if full::tokens::textStrAt(&dl.tokens, 1).sameString(&destStr) {
-            ts = 4;
-            if full::tokens::wordIs(&dl.tokens, 3, "some") { ts = 5; };
-            destTy = full::tokens::sliceTokens(&dl.tokens, ts, size(&dl.tokens));
+        if full::tokens::textStrAt(&dl.tokens, 1).sameString(dest) {
+            at = 4;
+            if full::tokens::wordIs(&dl.tokens, 3, "some") { at = 5; };
+            return full::tokens::sliceTokens(&dl.tokens, at, size(&dl.tokens));
         };
     };
-    elemTy = [full::tokens::word(String::fromStr("int"))];
-    if full::tokens::wordIs(&destTy, 0, "tuple") && full::tokens::wordIs(&destTy, 2, "addr") {
-        ee = full::tokens::typeEnd(&destTy, 3);
-        if ee > 3 && ee <= size(&destTy) { elemTy = full::tokens::sliceTokens(&destTy, 3, ee); };
+    return [];
+};
+// The one System `alloc`/`resize`/`free` lowering. Runtime mono keeps only the address; validation
+// (`withBlock`) also rebuilds the ghost block, so its result is `tuple 2 addr T block T`.
+fn systemAllocOp(ops: &List<List<Token>>, i: Int) -> List<Token> ~ {
+    if i < 0 || i >= size(ops) { return []; };
+    return clone(get(ops, i));
+};
+fn monoLowerSystemAllocCall(method: &String, ops: &List<List<Token>>, dest: &String, next: &String, locals: &List<FullRecord>, nextLid: Int, withBlock: Bool) -> SystemAllocLowering ~ {
+    unhandled = SystemAllocLowering { handled: false, error: String::new(), lines: [], extraLocals: [], nextLid: nextLid };
+    n = size(ops);
+    isAlloc = method.eqStr("alloc") && n = 1;
+    isResize = method.eqStr("resize") && (if withBlock { n = 3 } else { n >= 2 && n <= 3 });
+    isFree = method.eqStr("free") && (if withBlock { n = 2 } else { n >= 1 && n <= 2 });
+    gotoLine = [systemAllocWord("goto"), full::tokens::word(clone(next))];
+    if isFree {
+        fLine = [
+            systemAllocWord("assign"),
+            full::tokens::word(clone(dest)),
+            systemAllocWord("listop"),
+            systemAllocWord("addrFree"),
+            full::tokens::intToken(n),
+        ];
+        for op in ops { fLine = full::tokens::appendTokens(fLine, op); };
+        return SystemAllocLowering { handled: true, error: String::new(), lines: [fLine, gotoLine], extraLocals: [], nextLid: nextLid };
     };
-    tAddrStr = String::fromInt(nextLid);
-    locA = FullRecord { name: clone(tAddrStr), defId: 0 - 1, tokens: full::tokens::appendTokens([full::tokens::word(String::fromStr("local")), full::tokens::word(clone(tAddrStr)), full::tokens::word(String::fromStr("temp")), full::tokens::word(String::fromStr("none")), full::tokens::word(String::fromStr("addr"))], &elemTy) };
+    if !isAlloc && !isResize { return unhandled; };
+    destTy = systemAllocDestType(locals, dest);
+    ee = full::tokens::typeEnd(&destTy, 3);
+    if !full::tokens::wordIs(&destTy, 0, "tuple") || full::tokens::numberAt(&destTy, 1) < (if withBlock { 2 } else { 1 }) || !full::tokens::wordIs(&destTy, 2, "addr") || ee <= 3 {
+        err = String::fromStr("System allocator ").concat(method).concatStr(" result local ").concat(dest).concatStr(" does not have type (Addr<T>, ...)");
+        return SystemAllocLowering { handled: false, error: err, lines: [], extraLocals: [], nextLid: nextLid };
+    };
+    elemTy = full::tokens::sliceTokens(&destTy, 3, ee);
+    op0 = systemAllocOp(ops, 0); op1 = systemAllocOp(ops, 1); op2 = systemAllocOp(ops, 2);
+    addrId = nextLid;
     outLines = [];
-    if isAlloc && size(ops) >= 1 {
-        outLines.push(full::tokens::appendTokens([full::tokens::word(String::fromStr("assign")), full::tokens::word(clone(tAddrStr)), full::tokens::word(String::fromStr("listop")), full::tokens::word(String::fromStr("addrAlloc")), full::tokens::word(String::fromStr("1"))], get(ops, 0)));
-    } else if isResize && size(ops) >= 2 {
-        outLines.push(full::tokens::appendTokens(full::tokens::appendTokens([full::tokens::word(String::fromStr("assign")), full::tokens::word(clone(tAddrStr)), full::tokens::word(String::fromStr("listop")), full::tokens::word(String::fromStr("addrResize")), full::tokens::word(String::fromStr("2"))], get(ops, 0)), get(ops, 1)));
+    extra = [systemAllocLocal(addrId, "addr", &elemTy)];
+    addrLine = [
+        systemAllocWord("assign"),
+        full::tokens::intToken(addrId),
+        systemAllocWord("listop"),
+    ];
+    if isAlloc {
+        addrLine.push(systemAllocWord("addrAlloc")); addrLine.push(full::tokens::intToken(1));
+        addrLine = full::tokens::appendTokens(addrLine, &op0);
+    } else {
+        addrLine.push(systemAllocWord("addrResize")); addrLine.push(full::tokens::intToken(if withBlock { 3 } else { 2 }));
+        addrLine = full::tokens::appendTokens(full::tokens::appendTokens(addrLine, &op0), &op1);
+        if withBlock { addrLine = full::tokens::appendTokens(addrLine, &op2); };
     };
-    outLines.push([full::tokens::word(String::fromStr("assign")), full::tokens::word(destStr), full::tokens::word(String::fromStr("maketuple")), full::tokens::word(String::fromStr("1")), full::tokens::word(String::fromStr("copy")), full::tokens::word(tAddrStr)]);
-    outLines.push([full::tokens::word(String::fromStr("goto")), full::tokens::word(nextStr)]);
-    return RewrittenRegLines { lines: outLines, extraLocals: [locA], nextLid: nextLid +| 1 };
+    outLines.push(addrLine);
+    mk = [
+        systemAllocWord("assign"),
+        full::tokens::word(clone(dest)),
+        systemAllocWord("maketuple"),
+        full::tokens::intToken(if withBlock { 2 } else { 1 }),
+        systemAllocWord("copy"),
+        full::tokens::intToken(addrId),
+    ];
+    used = 1;
+    if withBlock {
+        blkId = nextLid +| 1;
+        used = 2;
+        extra.push(systemAllocLocal(blkId, "block", &elemTy));
+        blkLine = [
+            systemAllocWord("assign"),
+            full::tokens::intToken(blkId),
+            systemAllocWord("listop"),
+        ];
+        if isAlloc {
+            blkLine.push(systemAllocWord("blockNew")); blkLine.push(full::tokens::intToken(2)); blkLine.push(systemAllocWord("copy")); blkLine.push(full::tokens::intToken(addrId));
+            blkLine = full::tokens::appendTokens(blkLine, &op0);
+        } else {
+            blkLine.push(systemAllocWord("blockResized")); blkLine.push(full::tokens::intToken(3));
+            blkLine = full::tokens::appendTokens(blkLine, &op2);
+            blkLine.push(systemAllocWord("copy")); blkLine.push(full::tokens::intToken(addrId));
+            blkLine = full::tokens::appendTokens(blkLine, &op1);
+        };
+        outLines.push(blkLine);
+        mk.push(systemAllocWord("copy")); mk.push(full::tokens::intToken(blkId));
+    };
+    outLines.push(mk);
+    outLines.push(gotoLine);
+    return SystemAllocLowering { handled: true, error: String::new(), lines: outLines, extraLocals: extra, nextLid: nextLid +| used };
 };
 fn monoIsDigitsView<'a>(s: Str<'a>) -> Bool ~ {
     n = s.bytes.len;
@@ -1744,7 +1853,7 @@ fn monoRewriteRegionCallLines(
     locals: &List<FullRecord>,
     nextLid: Int
 ) -> RewrittenRegLines ~ {
-    unchanged = RewrittenRegLines { lines: [clone(line)], extraLocals: [], nextLid: nextLid };
+    unchanged = RewrittenRegLines { lines: [clone(line)], extraLocals: [], nextLid: nextLid, error: String::new() };
     if !full::tokens::wordIs(line, 0, "call") || !full::tokens::wordIs(line, 1, "const") || !full::tokens::wordIs(line, 2, "fn") { return unchanged; };
     callee = full::tokens::textAt(line, 3);
     rac = parseRegionAllocCall(allocTrait, &callee);
@@ -1763,7 +1872,11 @@ fn monoRewriteRegionCallLines(
             at = e;
         };
         if at +| 2 != size(line) { return unchanged; };
-        return monoEraseSystemAllocCall(&rac.method, &ops, full::tokens::textAt(line, at), full::tokens::textAt(line, at +| 1), locals, nextLid, unchanged);
+        destStr = full::tokens::textAt(line, at); nextStr = full::tokens::textAt(line, at +| 1);
+        lowered = monoLowerSystemAllocCall(&rac.method, &ops, &destStr, &nextStr, locals, nextLid, false);
+        if size(&lowered.error.bytes) > 0 { unchanged.error = lowered.error; return unchanged; };
+        if !lowered.handled { return unchanged; };
+        return RewrittenRegLines { lines: lowered.lines, extraLocals: lowered.extraLocals, nextLid: lowered.nextLid, error: String::new() };
     };
     kindName = full::tokens::textAt(&kindToks, 1);
     handleToks = monoLookup(regionHandles, &rparamKey);
@@ -1799,7 +1912,7 @@ fn monoRewriteRegionCallLines(
             out.push(full::tokens::word(String::fromStr("const"))); out.push(full::tokens::word(String::fromStr("int"))); out.push(full::tokens::word(clone(sa)));
         };
         out = full::tokens::appendTokens(out, full::tokens::sliceTokens(line, at, size(line)));
-        return RewrittenRegLines { lines: [out], extraLocals: [], nextLid: nextLid };
+        return RewrittenRegLines { lines: [out], extraLocals: [], nextLid: nextLid, error: String::new() };
     };
     newCallee = monoResolveAllocCallee(defs, typeDefIdx, allocImplMap, allocTrait, &kindName, "", &rac.method);
     out = [
@@ -1810,7 +1923,7 @@ fn monoRewriteRegionCallLines(
         full::tokens::word(String::fromInt(count +| 1)),
     ];
     out.push(full::tokens::word(String::fromStr("copy"))); out.push(full::tokens::word(handleLocal));
-    return RewrittenRegLines { lines: [full::tokens::appendTokens(out, full::tokens::sliceTokens(line, 5, size(line)))], extraLocals: [], nextLid: nextLid };
+    return RewrittenRegLines { lines: [full::tokens::appendTokens(out, full::tokens::sliceTokens(line, 5, size(line)))], extraLocals: [], nextLid: nextLid, error: String::new() };
 };
 fn monoInstantiateHeaderWithHandles(function: &FullFunction, key: &MonoKey, removed: &List<String>, extraParams: &List<String>, sizes: &List<MonoBinding>, types: &List<MonoBinding>) -> List<Token> ~ {
     out = [full::tokens::word(full::tokens::textAt(function.header, 0))]; out.push(full::tokens::name(monoInstanceName(key)));
@@ -1840,7 +1953,7 @@ fn monoNextLocalId(locals: &List<FullRecord>) -> Int ~ {
     };
     return mx;
 };
-fn monoInstantiateWith(function: &FullFunction, key: &MonoKey, skipTypeRegs: &HashSet<String>, allocTrait: &String) -> FullFunction ~ {
+fn monoInstantiateWith(function: &FullFunction, key: &MonoKey, skipTypeRegs: &HashSet<String>, allocTrait: &String) -> MonoInstantiated ~ {
     let noDefs: List<DefEntry> = [];
     let noTypeIdx: HashMap<String, Int> = HashMap::new();
     let noAllocMap: HashMap<String, String> = HashMap::new();
@@ -1854,8 +1967,9 @@ fn monoInstantiateWithDefs(
     defs: &List<DefEntry>,
     typeDefIdx: &HashMap<String, Int>,
     allocImplMap: &HashMap<String, String>
-) -> FullFunction ~ {
+) -> MonoInstantiated ~ {
     types = []; sizes = []; values = []; removed = [];
+    lowerErr = String::new();
     names = monoSection(&function.header, "typeparams");
     for i in 0..size(&names) { if i < size(&key.types) { p4v1 = MonoBinding { name: clone(get(&names, i)), tokens: clone(get(&key.types, i)) }; types.push(p4v1); }; };
     params = monoSection(&function.header, "params"); snames = monoSection(&function.header, "sizeparams");
@@ -2008,6 +2122,7 @@ fn monoInstantiateWithDefs(
                 if size(&regionSnames) > 0 { l1 = monoRewriteHintLine(&l1, &regionSnames, &regionHandles); };
                 if size(&regionKinds) > 0 {
                     rw = monoRewriteRegionCallLines(&l1, allocTrait, defs, typeDefIdx, allocImplMap, &regionKinds, &regionHandles, &locals, nextLid);
+                    if size(&lowerErr.bytes) = 0 && size(&rw.error.bytes) > 0 { lowerErr = clone(rw.error); };
                     nextLid = rw.nextLid;
                     for nl in &rw.extraLocals { locals.push(clone(nl)); };
                     for rl in &rw.lines { lines.push(clone(rl)); };
@@ -2019,7 +2134,7 @@ fn monoInstantiateWithDefs(
         blocks.push(FullBlock { id: (*b).id, lines: lines });
     };
     instMeta = FnMeta { defId: 0 - 1, isMono: true, ..clone(function.meta) };
-    return FullFunction {
+    instFn = FullFunction {
         defId: 0 - 1,
         header: monoRenameVariantTokens(monoInstantiateHeaderWithHandles(function, key, &removed, &extraParams, &sizes, &types), &renames),
         meta: instMeta,
@@ -2029,4 +2144,5 @@ fn monoInstantiateWithDefs(
         loops: clone(function.loops),
         blocks: blocks
     };
+    return MonoInstantiated { function: instFn, error: lowerErr };
 };

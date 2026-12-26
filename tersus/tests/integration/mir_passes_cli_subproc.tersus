@@ -78,12 +78,26 @@ import mir::encode::proofs { proofUserFnCall };
 import mir::encode::sequencefacts { binaryProof };
 import mir::encode::types { ruleProgramEnv };
 import mir::encode::wire { emptyBuildWithLocals };
-import mir::full::full { FullFunction, FullProgram, FullRecord, fullAt, normalizeProjTypeWithSys };
+import mir::full::full {
+    FullBlock,
+    FullFunction,
+    FullProgram,
+    FullRecord,
+    fullAt,
+    normalizeProjTypeWithSys
+};
 import mir::full::read { noFull, noFunction };
 import mir::full::records { EnvEntry };
 import mir::full::tokens { namedBoxAt, textAt, textStrAt, tokenLine, wordIs };
 import mir::full::write { outputFull, writeFull };
+import mir::mono::functions {
+    MonoKey,
+    monoInstanceTieBreak,
+    monoKeyCompare,
+    monoLowerSystemAllocCall
+};
 import mir::mono::mono { monomorphize };
+import mir::mono::tokens { monoTypeCompare };
 import mir::mono::types { monoBuildDropCtx, monoDropSlotTag, monoEraseGenerics };
 import mir::moves::moves { checkSpawns };
 import mir::opt::arith { isNonNegModelSlot };
@@ -1133,6 +1147,103 @@ fn testPhase17a(e0: &Worker) -> String ~ {
     return String::new();
 };
 
+// Strict order over type pairs; the block, reference, and region pairs compared equal before the shared comparator.
+fn monoOrderedPair<'a, 'b>(lo: Str<'a>, hi: Str<'b>) -> String ~ {
+    a = mirRow(lo); b = mirRow(hi);
+    loText = lo.toString(); hiText = hi.toString();
+    if size(&a) = 0 || size(&b) = 0 { return "could not tokenize ".concatString(&loText); };
+    if monoTypeCompare(&a, &b) >= 0 || monoTypeCompare(&b, &a) <= 0 || monoTypeCompare(&a, &a) != 0 {
+        return "mono type order is not strict for ".concatString(&loText).concatStr(" < ").concat(&hiText);
+    };
+    return String::new();
+};
+fn monoTestFunction(name: &String, value: Int) -> FullFunction ~ {
+    f = noFunction();
+    header = [Token { quoted: false, text: String::fromStr("function") }, Token { quoted: true, text: clone(name) }];
+    for t in mirRow("params 0 returns some int sizeparams 0 typeparams 0 borrowed 0") { header.push(clone(t)); };
+    f.header = header;
+    f.locals.push(FullRecord { name: String::fromStr("0"), defId: 0 - 1, tokens: mirRow("local 0 return none int") });
+    valueText = String::fromInt(value);
+    line = String::fromStr("assign 0 use const int ").concat(&valueText);
+    f.blocks.push(FullBlock { id: 0, lines: [mirRow(line.asStr()), mirRow("return")] });
+    return f;
+};
+fn monoRowText(rows: &List<List<Token>>, i: Int) -> String ~ {
+    if i < 0 || i >= size(rows) { return String::new(); };
+    return tokenLine(&get(*rows, i));
+};
+fn monoRecordText(rows: &List<FullRecord>, i: Int) -> String ~ {
+    if i < 0 || i >= size(rows) { return String::new(); };
+    return tokenLine(&(*(&get(*rows, i))).tokens);
+};
+fn testMonoConsistency() -> String ~ {
+    los = [
+        "block int",
+        "ref int",
+        "mutref int",
+        "named \"Foo\" 1 region rparam \"a\"",
+        "named \"Foo\" 1 region rsys",
+        "tuple 2 int bool",
+        "array int c 3",
+    ];
+    his = [
+        "blockr int rsys",
+        "lref \"a\" int",
+        "lmutref \"a\" int",
+        "named \"Foo\" 1 region rparam \"b\"",
+        "named \"Foo\" 1 lifetime lstatic",
+        "tuple 2 bool int",
+        "array int sassoc int \"Trait\" 0 0 \"N\"",
+    ];
+    for i in 0..size(&los) {
+        if i < size(&his) {
+            err = monoOrderedPair(get(&los, i), get(&his, i));
+            if size(&err.bytes) > 0 { return err; };
+        };
+    };
+
+    sym = String::fromStr("pick<T>");
+    lowKey = MonoKey { name: String::fromStr("pick"), types: [mirRow("ref int")], sizes: [] };
+    highKey = MonoKey { name: String::fromStr("pick"), types: [mirRow("lref \"a\" int")], sizes: [] };
+    if monoKeyCompare(&lowKey, &highKey) >= 0 { return String::fromStr("mono key order ignored a reference lifetime"); };
+    same = monoTestFunction(&sym, 1);
+    other = monoTestFunction(&sym, 2);
+    tie = monoInstanceTieBreak(&highKey, &same, &lowKey, &same);
+    if !tie.candidateWins || size(&tie.error.bytes) > 0 { return "greater key with the same body did not win cleanly: ".concatString(&tie.error); };
+    keep = monoInstanceTieBreak(&lowKey, &same, &highKey, &same);
+    if keep.candidateWins { return String::fromStr("lesser key replaced the incumbent instance"); };
+    equal = monoInstanceTieBreak(&lowKey, &other, &lowKey, &same);
+    if equal.candidateWins || size(&equal.error.bytes) > 0 { return String::fromStr("an equal key did not keep the earlier instance"); };
+    clash = monoInstanceTieBreak(&highKey, &other, &lowKey, &same);
+    if !clash.error.contains("collide on symbol") { return "distinct keys with different bodies did not fail closed: ".concatString(&clash.error); };
+
+    alloc = String::fromStr("alloc"); resize = String::fromStr("resize"); dest = String::fromStr("5"); next = String::fromStr("2");
+    op = mirRow("copy 1"); ops1 = [clone(op)]; ops3 = [clone(op), mirRow("copy 3"), mirRow("copy 4")];
+    let noLocals: List<FullRecord> = [];
+    badLocals = [FullRecord { name: String::fromStr("5"), defId: 0 - 1, tokens: mirRow("local 5 temp none int") }];
+    for withBlock in [false, true] {
+        bad = monoLowerSystemAllocCall(&alloc, &ops1, &dest, &next, &badLocals, 9, withBlock);
+        if bad.handled || !bad.error.contains("does not have type (Addr<T>, ...)") { return "System alloc lowering defaulted a non-tuple destination: ".concatString(&bad.error); };
+        missing = monoLowerSystemAllocCall(&resize, &ops3, &dest, &next, &noLocals, 9, withBlock);
+        if missing.handled || !missing.error.contains("does not have type (Addr<T>, ...)") { return String::fromStr("System resize lowering defaulted an undeclared destination"); };
+    };
+    runLocals = [FullRecord { name: String::fromStr("5"), defId: 0 - 1, tokens: mirRow("local 5 temp none tuple 1 addr bool") }];
+    run = monoLowerSystemAllocCall(&alloc, &ops1, &dest, &next, &runLocals, 9, false);
+    if !run.handled || size(&run.error.bytes) > 0 || size(&run.extraLocals) != 1 || run.nextLid != 10
+        || monoRecordText(&run.extraLocals, 0) != String::fromStr("local 9 temp none addr bool")
+        || size(&run.lines) != 3 || monoRowText(&run.lines, 1) != String::fromStr("assign 5 maketuple 1 copy 9") {
+        return "runtime System alloc lowering changed shape: ".concatString(&run.error);
+    };
+    valLocals = [FullRecord { name: String::fromStr("5"), defId: 0 - 1, tokens: mirRow("local 5 temp none tuple 2 addr bool block bool") }];
+    val = monoLowerSystemAllocCall(&resize, &ops3, &dest, &next, &valLocals, 9, true);
+    if !val.handled || size(&val.extraLocals) != 2 || val.nextLid != 11 || size(&val.lines) != 4
+        || monoRowText(&val.lines, 0) != String::fromStr("assign 9 listop addrResize 3 copy 1 copy 3 copy 4")
+        || monoRowText(&val.lines, 1) != String::fromStr("assign 10 listop blockResized 3 copy 4 copy 9 copy 3")
+        || monoRowText(&val.lines, 2) != String::fromStr("assign 5 maketuple 2 copy 9 copy 10") {
+        return "validation System resize lowering changed shape: ".concatString(&val.error);
+    };
+    return String::new();
+};
 fn testSendClosureOnceMir(e0: &Worker, bin: &String) -> String ~ {
     forward = String::fromStr("tersus-mir 1\nstorage \"\" \"\"\nownership 0\nfunction \"forwardJob\" params 1 1 returns some sendclosureonce fn 0 int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind fn span 1 1 extern none flags 0 0 attrs 0\nlocal 0 return none sendclosureonce fn 0 int\nlocal 1 user some \"job\" sendclosureonce fn 0 int\nblock 0\nassign 0 use move 1\nreturn\nend\nmain \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 1 1 extern none flags 0 0 attrs 0\nlocal 0 return none int\nblock 0\nassign 0 use const int 0\nreturn\nend\n");
     valid = callE0Pass(e0, "pass verify\n", &forward);
@@ -1231,6 +1342,40 @@ fn testSendClosureOnceMir(e0: &Worker, bin: &String) -> String ~ {
     badDest = callE0Pass(e0, checkView, &symbolicDest);
     if !badDest.ok || badDest.code = 0 || !badDest.stderr.contains("packclosure destination does not declare its closure mode") {
         return "Linked MIR accepted unresolved pack destination: ".concatString(&badDest.stderr);
+    };
+    // packclosure drops capture loans in every boxed mode, so MirMoves refuses a reference capture for each mode.
+    for mode in ["closure", "closuremut", "closureonce", "sendclosureonce"] {
+        modeText = mode.toString();
+        boxed = replaceFirst(&pack, String::fromStr("sendclosureonce fn 1 bool bool"), clone(modeText).concatStr(" fn 1 bool bool"));
+        okHdr = "pass check-spawns\nprogram ".concatString(String::fromInt(size(splitLines(&boxed)))).concatStr("\n");
+        accepted = callE0Pass(e0, okHdr.asStr(), &boxed);
+        if !accepted.ok || accepted.code != 0 {
+            return "MirMoves refused an owned ".concatString(&modeText).concatStr(" capture: ").concat(&accepted.stderr);
+        };
+        withRef = replaceFirst(&boxed, String::fromStr("local 1 temp none int"), String::fromStr("local 1 temp none ref int"));
+        refHdr = "pass check-spawns\nprogram ".concatString(String::fromInt(size(splitLines(&withRef)))).concatStr("\n");
+        refRes = callE0Pass(e0, refHdr.asStr(), &withRef);
+        if !refRes.ok || refRes.code = 0 || !refRes.stderr.contains("a boxed closure capture cannot contain references") {
+            return "MirMoves accepted a reference capture in a ".concatString(&modeText).concatStr(" box: ").concat(&refRes.stderr);
+        };
+    };
+    // A generic capture becomes a reference only after specialization; check-spawns and fused verification both recheck it.
+    makeAll = String::fromStr("tersus-mir 4\nownership 0\nshared 1 \"job\" const fn \"job\"\nfunction \"job\" params 1 1 returns some int sizeparams 0 typeparams 1 \"T\" borrowed 0\nfnmeta kind fn span 1 1 extern none flags 0 0 attrs 0\nspec requires 0 ensures 1 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none int\nlocal 1 user some \"capture\" param \"T\" type\nblock 0\nassign 0 use const int 0\nreturn\nend\nfunction \"makeAll\" params 1 1 returns some int sizeparams 0 typeparams 1 \"T\" borrowed 0\nfnmeta kind fn span 1 1 extern none flags 0 0 attrs 0\nspec requires 4 ensures 5 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none int\nlocal 1 user some \"item\" param \"T\" type\nlocal 2 temp none closureonce fn 0 int\nblock 0\nassign 2 packclosure move 1 const fn \"job\"\nassign 0 use const int 0\nreturn\nend\nmain \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 0 0 extern none flags 0 0 attrs 0\nspec requires 2 ensures 3 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none int\nlocal 1 temp none tuple 1 int\nlocal 2 temp none int\nblock 0\nassign 2 use const int 0\nassign 1 maketuple 1 move 2\ncall const fn \"makeAll\" 1 move 1 0 1\nblock 1\nreturn\nend\ncopies 0\nlinear 0\ndrops 0\nstubs 0\ndeclared 2 \"job\" \"makeAll\"\nnested 0\nassumes 0\ndata 21\ntersus-ast 2 mir\nStatementsEnd\nStatementsEnd\nBlock 1\nStatementsCons 2 0\nStatementsEnd\nBlock 4\nStatementsCons 5 3\nStatementsEnd\nBlock 7\nStatementsCons 8 6\nStatementsEnd\nBlock 10\nStatementsCons 11 9\nStatementsEnd\nBlock 13\nStatementsCons 14 12\nStatementsEnd\nBlock 16\nStatementsCons 17 15\nroot 18\n");
+    refMakeAll = replaceFirst(&makeAll, String::fromStr("local 1 temp none tuple 1 int\nlocal 2 temp none int\nblock 0\nassign 2 use const int 0"), String::fromStr("local 1 temp none tuple 1 ref int\nlocal 2 temp none ref int\nlocal 3 temp none int\nblock 0\nassign 3 use const int 0\nassign 2 borrow 3 0"));
+    if refMakeAll = makeAll { return String::fromStr("could not build the reference makeAll fixture"); };
+    for spec in [makeAll, refMakeAll] {
+        byRef = spec.contains("tuple 1 ref int");
+        specHdr = "pass check-spawns\nprogram ".concatString(String::fromInt(size(splitLines(&spec)))).concatStr("\n");
+        spawnRes = callE0Pass(e0, specHdr.asStr(), &spec);
+        fusedRes = callE0Pass(e0, "pass mono-ownership-verify\n", &spec);
+        for res in [spawnRes, fusedRes] {
+            if byRef && (!res.ok || res.code = 0 || !res.stderr.contains("a boxed closure capture cannot contain references")) {
+                return "a generic closureonce capture specialized to (&Int,) was accepted: ".concatString(&res.stderr);
+            };
+            if !byRef && (!res.ok || res.code != 0) {
+                return "a generic closureonce capture specialized to (Int,) was refused: ".concatString(&res.stderr);
+            };
+        };
     };
     badFused = callE0Pass(e0, "pass mono-ownership-emit verify-pack\n", &unresolved);
     if !badFused.ok || badFused.code = 0 || !badFused.stderr.contains("SendClosureOnce capture type is unresolved") {
@@ -1871,6 +2016,11 @@ fn testAll() -> Int ~ {
     e0 = startWorker(&tc.e0Path, false);
     if !e0.ok { return fail(String::fromStr("could not start E0 worker")); };
 
+    monoConsistencyErr = testMonoConsistency();
+    if size(&monoConsistencyErr.bytes) > 0 {
+        dc = e0.close();
+        return fail(&monoConsistencyErr);
+    };
     sendBoxErr = testSendClosureOnceMir(&e0, &tc.e0Path);
     if size(&sendBoxErr.bytes) > 0 {
         dc = e0.close();
