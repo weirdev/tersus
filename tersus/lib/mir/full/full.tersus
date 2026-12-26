@@ -3,7 +3,16 @@ import std::core::types { Option };
 import std::set::set { HashSet };
 
 import data::ast::ast { AstNode };
-import data::codec::codec { Token, Parsed, catStrings, catStrS, catSStr };
+import data::codec::codec {
+    Token,
+    Parsed,
+    catStrings,
+    catStrS,
+    catSStr,
+    systemRegionName,
+    primitiveFromWireStr,
+    primitiveName
+};
 import data::defs::defs { DefEntry };
 import data::meta::meta { FnMeta };
 
@@ -354,23 +363,8 @@ fn assocSubstTokens(ts: &List<Token>, bs: &List<AssocBind>) -> List<Token> ~ {
 fn renderTokTypeForSpec(ts: &List<Token>, lo: Int, hi: Int) -> String ~ {
     if lo >= hi || lo < 0 || hi > size(ts) { return String::new(); };
     tag = textStrAt(ts, lo);
-    if tag.same("int") { return String::fromStr("Int"); };
-    if tag.same("bool") { return String::fromStr("Bool"); };
-    if tag.same("byte") { return String::fromStr("Byte"); };
-    if tag.same("i8") { return String::fromStr("I8"); };
-    if tag.same("i16") { return String::fromStr("I16"); };
-    if tag.same("i32") { return String::fromStr("I32"); };
-    if tag.same("i128") { return String::fromStr("I128"); };
-    if tag.same("u16") { return String::fromStr("U16"); };
-    if tag.same("u32") { return String::fromStr("U32"); };
-    if tag.same("u64") { return String::fromStr("U64"); };
-    if tag.same("u128") { return String::fromStr("U128"); };
-    if tag.same("usize") { return String::fromStr("USize"); };
-    if tag.same("isize") { return String::fromStr("ISize"); };
-    if tag.same("f32") { return String::fromStr("F32"); };
-    if tag.same("f64") { return String::fromStr("F64"); };
-    if tag.same("rawf32") { return String::fromStr("RawF32"); };
-    if tag.same("rawf64") { return String::fromStr("RawF64"); };
+    prim = primitiveFromWireStr(tag);
+    if prim is Option::Some { return String::fromStr(primitiveName((prim as Option::Some).value)); };
     if tag.same("ref") && lo + 1 < hi { return catStrS("&", renderTokTypeForSpec(ts, lo + 1, hi)); };
     if tag.same("mutref") && lo + 1 < hi { return catStrS("&mut ", renderTokTypeForSpec(ts, lo + 1, hi)); };
     if tag.same("sref") && lo + 1 < hi { return catStrS("&'static ", renderTokTypeForSpec(ts, lo + 1, hi)); };
@@ -627,7 +621,7 @@ fn findByteFrom<'a>(s: Str<'a>, from: Int, target: Byte) -> Int ~ {
     return 0 - 1;
 };
 
-fn assocMatchSpecFn<'a>(pat: Str<'a>, body: &List<Token>, binds: List<AssocBind>) -> AssocMatch ~ {
+fn assocMatchSpecFn<'a>(pat: Str<'a>, body: &List<Token>, binds: List<AssocBind>, sysAlloc: &String) -> AssocMatch ~ {
     bs = binds;
     pn = pat.bytes.len;
     cp = findMatchingCloseParen(pat, 2);
@@ -646,7 +640,7 @@ fn assocMatchSpecFn<'a>(pat: Str<'a>, body: &List<Token>, binds: List<AssocBind>
         if pe <= pos { return AssocMatch { ok: false, binds: bs }; };
         pToks = sliceTokens(body, pos, pe);
         pSub = subSpecSpan(pInner, &pSpans, k);
-        m = assocMatchSpecType(pSub, &pToks, bs, false, false, false);
+        m = assocMatchSpecType(pSub, &pToks, bs, false, false, false, sysAlloc);
         if !m.ok { return m; };
         bs = m.binds;
         pos = pe;
@@ -654,10 +648,10 @@ fn assocMatchSpecFn<'a>(pat: Str<'a>, body: &List<Token>, binds: List<AssocBind>
     re = typeEnd(body, pos);
     if re <= pos { return AssocMatch { ok: false, binds: bs }; };
     rToks = sliceTokens(body, pos, re);
-    return assocMatchSpecType(rPat, &rToks, bs, false, false, false);
+    return assocMatchSpecType(rPat, &rToks, bs, false, false, false, sysAlloc);
 };
 
-fn assocMatchSpecNamed<'a, 'b>(pHead: Str<'a>, inner: Str<'b>, subSpans: &List<Int>, body: &List<Token>, binds: List<AssocBind>) -> AssocMatch ~ {
+fn assocMatchSpecNamed<'a, 'b>(pHead: Str<'a>, inner: Str<'b>, subSpans: &List<Int>, body: &List<Token>, binds: List<AssocBind>, sysAlloc: &String) -> AssocMatch ~ {
     bs = binds;
     nPat = size(subSpans) / 2;
     if pHead.same("Array") && wordIs(body, 0, "array") && nPat = 2 {
@@ -665,11 +659,11 @@ fn assocMatchSpecNamed<'a, 'b>(pHead: Str<'a>, inner: Str<'b>, subSpans: &List<I
         if ae <= 1 || ae >= size(body) { return AssocMatch { ok: false, binds: bs }; };
         elToks = sliceTokens(body, 1, ae);
         s0 = subSpecSpan(inner, subSpans, 0);
-        m0 = assocMatchSpecType(s0, &elToks, bs, false, false, false);
+        m0 = assocMatchSpecType(s0, &elToks, bs, false, false, false, sysAlloc);
         if !m0.ok { return m0; };
         szToks = sliceTokens(body, ae, size(body));
         s1 = subSpecSpan(inner, subSpans, 1);
-        return assocMatchSpecType(s1, &szToks, m0.binds, true, false, false);
+        return assocMatchSpecType(s1, &szToks, m0.binds, true, false, false, sysAlloc);
     };
     if nPat = 1 && size(body) > 1 {
         if (pHead.same("Addr") && wordIs(body, 0, "addr"))
@@ -677,7 +671,7 @@ fn assocMatchSpecNamed<'a, 'b>(pHead: Str<'a>, inner: Str<'b>, subSpans: &List<I
             || (pHead.same("Block") && wordIs(body, 0, "block")) {
             subToks = sliceTokens(body, 1, size(body));
             s0 = subSpecSpan(inner, subSpans, 0);
-            return assocMatchSpecType(s0, &subToks, bs, false, false, false);
+            return assocMatchSpecType(s0, &subToks, bs, false, false, false, sysAlloc);
         };
     };
     if pHead.same("Block") && wordIs(body, 0, "blockr") && nPat >= 1 && nPat <= 2 {
@@ -685,12 +679,12 @@ fn assocMatchSpecNamed<'a, 'b>(pHead: Str<'a>, inner: Str<'b>, subSpans: &List<I
         if ae <= 1 || ae >= size(body) { return AssocMatch { ok: false, binds: bs }; };
         elToks = sliceTokens(body, 1, ae);
         s0 = subSpecSpan(inner, subSpans, 0);
-        m0 = assocMatchSpecType(s0, &elToks, bs, false, false, false);
+        m0 = assocMatchSpecType(s0, &elToks, bs, false, false, false, sysAlloc);
         if !m0.ok { return m0; };
         if nPat = 2 {
             rgToks = sliceTokens(body, ae, size(body));
             s1 = subSpecSpan(inner, subSpans, 1);
-            return assocMatchSpecType(s1, &rgToks, m0.binds, false, true, false);
+            return assocMatchSpecType(s1, &rgToks, m0.binds, false, true, false, sysAlloc);
         };
         return m0;
     };
@@ -707,7 +701,7 @@ fn assocMatchSpecNamed<'a, 'b>(pHead: Str<'a>, inner: Str<'b>, subSpans: &List<I
         isLt = wordIs(body, pos, "lifetime");
         subToks = sliceTokens(body, pos +| 1, ae);
         sk = subSpecSpan(inner, subSpans, k);
-        m = assocMatchSpecType(sk, &subToks, bs, isSz, isRg, isLt);
+        m = assocMatchSpecType(sk, &subToks, bs, isSz, isRg, isLt, sysAlloc);
         if !m.ok { return m; };
         bs = m.binds;
         pos = ae;
@@ -720,7 +714,11 @@ fn assocMatchSpecNamed<'a, 'b>(pHead: Str<'a>, inner: Str<'b>, subSpans: &List<I
     return AssocMatch { ok: true, binds: bs };
 };
 
-fn assocMatchSpecType<'a>(patRaw: Str<'a>, body: &List<Token>, binds: List<AssocBind>, isSizeBody: Bool, isRegionBody: Bool, isLifetimeBody: Bool) -> AssocMatch ~ {
+// A spec names the System region by its rendered spelling or by the resolved system allocator type.
+fn specNamesSystemRegion<'a>(pat: Str<'a>, sysAlloc: &String) -> Bool ~ {
+    return pat.same(systemRegionName()) || (size(&sysAlloc.bytes) > 0 && pat.sameString(sysAlloc));
+};
+fn assocMatchSpecType<'a>(patRaw: Str<'a>, body: &List<Token>, binds: List<AssocBind>, isSizeBody: Bool, isRegionBody: Bool, isLifetimeBody: Bool, sysAlloc: &String) -> AssocMatch ~ {
     pat = trimSpacesView(patRaw);
     bs = binds;
     pn = pat.bytes.len;
@@ -751,7 +749,7 @@ fn assocMatchSpecType<'a>(patRaw: Str<'a>, body: &List<Token>, binds: List<Assoc
         return AssocMatch { ok: actualS.same(pat), binds: bs };
     };
     if isRegionBody {
-        if pat.same("System") { return AssocMatch { ok: wordIs(body, 0, "rsys"), binds: bs }; };
+        if specNamesSystemRegion(pat, sysAlloc) { return AssocMatch { ok: wordIs(body, 0, "rsys"), binds: bs }; };
         if (pn >= 2 && isSpecParamPat(pat)) || (pn >= 2 && pat.get(0) = toByte(64)) || isIdentPat(pat) {
             rbase = if pn >= 2 && (pat.get(0) = toByte(39) || pat.get(0) = toByte(64)) { pat.sub(1, pn) } else { pat };
             capR = rbase.bytes.len +| 1;
@@ -765,7 +763,7 @@ fn assocMatchSpecType<'a>(patRaw: Str<'a>, body: &List<Token>, binds: List<Assoc
             bs.push(AssocBind { name: rkey, tokens: val });
             return AssocMatch { ok: true, binds: bs };
         };
-        okR = if wordIs(body, 0, "rsys") { pat.same("System") } else if size(body) >= 2 { textStrAt(body, 1).same(pat) } else { textStrAt(body, 0).same(pat) };
+        okR = if wordIs(body, 0, "rsys") { specNamesSystemRegion(pat, sysAlloc) } else if size(body) >= 2 { textStrAt(body, 1).same(pat) } else { textStrAt(body, 0).same(pat) };
         return AssocMatch { ok: okR, binds: bs };
     };
     // Pattern variable `'T`
@@ -784,7 +782,7 @@ fn assocMatchSpecType<'a>(patRaw: Str<'a>, body: &List<Token>, binds: List<Assoc
         if innerP.bytes.len > 0 {
             if !wordIs(body, 0, "mutref") || size(body) <= 1 { return AssocMatch { ok: false, binds: bs }; };
             innerToks = sliceTokens(body, 1, size(body));
-            return assocMatchSpecType(innerP, &innerToks, bs, false, false, false);
+            return assocMatchSpecType(innerP, &innerToks, bs, false, false, false, sysAlloc);
         };
     };
     statRest = pat.stripPrefix("&'static ");
@@ -793,7 +791,7 @@ fn assocMatchSpecType<'a>(patRaw: Str<'a>, body: &List<Token>, binds: List<Assoc
         if innerP.bytes.len > 0 {
             if !wordIs(body, 0, "sref") || size(body) <= 1 { return AssocMatch { ok: false, binds: bs }; };
             innerToks = sliceTokens(body, 1, size(body));
-            return assocMatchSpecType(innerP, &innerToks, bs, false, false, false);
+            return assocMatchSpecType(innerP, &innerToks, bs, false, false, false, sysAlloc);
         };
     };
     if pat.startsWith("&'") && pn > 3 {
@@ -823,18 +821,18 @@ fn assocMatchSpecType<'a>(patRaw: Str<'a>, body: &List<Token>, binds: List<Assoc
             };
             innerP = if isMutPat && restP.bytes.len > 4 { restP.sub(4, restP.bytes.len) } else { restP };
             innerToks = sliceTokens(body, innerStart, size(body));
-            return assocMatchSpecType(innerP, &innerToks, bs, false, false, false);
+            return assocMatchSpecType(innerP, &innerToks, bs, false, false, false, sysAlloc);
         };
     };
     if pat.startsWith("&") && pn > 1 {
         if !wordIs(body, 0, "ref") || size(body) <= 1 { return AssocMatch { ok: false, binds: bs }; };
         innerP = pat.sub(1, pn);
         innerToks = sliceTokens(body, 1, size(body));
-        return assocMatchSpecType(innerP, &innerToks, bs, false, false, false);
+        return assocMatchSpecType(innerP, &innerToks, bs, false, false, false, sysAlloc);
     };
     // Function pointer pattern `fn(P0, P1, ...) -> R`
     if pat.startsWith("fn(") && pn >= 4 {
-        return assocMatchSpecFn(pat, body, bs);
+        return assocMatchSpecFn(pat, body, bs, sysAlloc);
     };
     // Tuple pattern `()`, `(P0,)`, `(P0, P1, ...)`
     if pn >= 2 && pat.get(0) = toByte(40) && pat.get(pn - 1) = toByte(41) {
@@ -853,7 +851,7 @@ fn assocMatchSpecType<'a>(patRaw: Str<'a>, body: &List<Token>, binds: List<Assoc
             if pe <= pos { return AssocMatch { ok: false, binds: bs }; };
             subToks = sliceTokens(body, pos, pe);
             sk = subSpecSpan(inner, &subSpans, k);
-            m = assocMatchSpecType(sk, &subToks, bs, false, false, false);
+            m = assocMatchSpecType(sk, &subToks, bs, false, false, false, sysAlloc);
             if !m.ok { return m; };
             bs = m.binds;
             pos = pe;
@@ -866,14 +864,14 @@ fn assocMatchSpecType<'a>(patRaw: Str<'a>, body: &List<Token>, binds: List<Assoc
         pHead = pat.sub(0, lt);
         inner = pat.sub(lt + 1, pn - 1);
         subSpans = splitSpecArgSpans(inner);
-        return assocMatchSpecNamed(pHead, inner, &subSpans, body, bs);
+        return assocMatchSpecNamed(pHead, inner, &subSpans, body, bs, sysAlloc);
     };
     // Concrete type pattern (no generic parameters)
     rendered = renderTokTypeForSpec(body, 0, size(body));
     return AssocMatch { ok: pat.sameString(&rendered), binds: bs };
 };
 
-fn assocMatchTraitSpec<'a>(rTr: Str<'a>, trName: &String, wantSpec: &String, n1: Int, tArgsToks: &List<Token>) -> AssocMatch ~ {
+fn assocMatchTraitSpec<'a>(rTr: Str<'a>, trName: &String, wantSpec: &String, n1: Int, tArgsToks: &List<Token>, sysAlloc: &String) -> AssocMatch ~ {
     if size(&trName.bytes) = 0 { return AssocMatch { ok: true, binds: [] }; };
     if rTr.sameString(wantSpec) { return AssocMatch { ok: true, binds: [] }; };
     if n1 = 0 && rTr.sameString(trName) { return AssocMatch { ok: true, binds: [] }; };
@@ -896,7 +894,7 @@ fn assocMatchTraitSpec<'a>(rTr: Str<'a>, trName: &String, wantSpec: &String, n1:
         isLt = wordIs(tArgsToks, pos, "lifetime");
         subToks = sliceTokens(tArgsToks, pos +| 1, pe);
         pk = subSpecSpan(inner, &patSpans, k);
-        m = assocMatchSpecType(pk, &subToks, bs, isSz, isRg, isLt);
+        m = assocMatchSpecType(pk, &subToks, bs, isSz, isRg, isLt, sysAlloc);
         if !m.ok { return m; };
         bs = m.binds;
         pos = pe;
@@ -955,7 +953,7 @@ fn normalizeProjTypeWithSys(ty: &List<Token>, assocTypes: &List<FullRecord>, sys
                                 if isBlanketRecS = wantBlanketPassS {
                                     rTr = textStrAt(&(*rec).tokens, 2);
                                     rAn = textStrAt(&(*rec).tokens, 3);
-                                    mTrS = assocMatchTraitSpec(rTr, &trName, &wantSSpec, n1, &sArgsToks);
+                                    mTrS = assocMatchTraitSpec(rTr, &trName, &wantSSpec, n1, &sArgsToks, sysAlloc);
                                     if mTrS.ok && rAn.same(anName) {
                                         rse = typeEnd(&(*rec).tokens, 4);
                                         if rse > 4 && rse < size(&(*rec).tokens) {
@@ -1038,7 +1036,7 @@ fn normalizeProjTypeWithSys(ty: &List<Token>, assocTypes: &List<FullRecord>, sys
                                     isGatRec = wordIs(&(*rec).tokens, 0, "assoctypegat");
                                     rTr = textStrAt(&(*rec).tokens, 2);
                                     rAn = textStrAt(&(*rec).tokens, 3);
-                                    mTr = assocMatchTraitSpec(rTr, &trName, &wantTrSpec, n1, &tArgsToks);
+                                    mTr = assocMatchTraitSpec(rTr, &trName, &wantTrSpec, n1, &tArgsToks, sysAlloc);
                                     if mTr.ok && rAn.same(anName) {
                                         rse = typeEnd(&(*rec).tokens, 4);
                                         if rse > 4 && rse < size(&(*rec).tokens) {
