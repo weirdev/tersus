@@ -167,6 +167,10 @@ fn sharedTransfer(mp: &MoveProgram, cache: &MoveCache, fnInfo: &FnInfo, cx: &FnC
         if op.same("cellReplace") || op.same("cellIntoInner") {
             return false;
         };
+        if op.same("blockDisjoint") || op.same("cellPermDisjoint") {
+            if size(&ops) > 0 { return carriesOps(mp, cache, fnInfo, cx, st, moved, [clone(get(&ops, 0))]); };
+            return false;
+        };
         if isCarryListOp(op) {
             return carriesOps(mp, cache, fnInfo, cx, st, moved, &ops);
         };
@@ -1082,6 +1086,14 @@ fn assignListLoans(
         };
         return LoanRuleOut { modelled: true, loans: clone(loansPrime), extras: keepExtrasMap(clone(base.extraLoans), d, ps), fields: clone(clearedFields) };
     };
+    if op.same("blockDisjoint") || op.same("cellPermDisjoint") {
+        ps = [];
+        if size(&ops) > 0 {
+            ol = operandLocalTok(get(&ops, 0));
+            if (ol is Option::Some) { for p in loansOfState(st1, (ol as Option::Some).value) { ps.push(clone(p)); }; };
+        };
+        return LoanRuleOut { modelled: true, loans: clone(loansPrime), extras: keepExtrasMap(clone(base.extraLoans), d, ps), fields: clone(clearedFields) };
+    };
     if isPassThroughListOp(op) {
         ps = [];
         for o in &ops {
@@ -1530,6 +1542,7 @@ fn readOutParents(fnInfo: &FnInfo, st1: &MoveState, src: Int) -> List<Int> ~ {
 };
 fn assignParentsVal(
     fnInfo: &FnInfo,
+    cx: &FnCx,
     st1: &MoveState,
     d: Int,
     borrowParents: &List<Int>,
@@ -1537,16 +1550,18 @@ fn assignParentsVal(
     rvPos: Int
 ) -> List<Int> ~ {
     tag = textStrAt(line, rvPos);
+    tracksParents = isReferenceLocal(fnInfo, d) || HashSet::contains(&cx.mayHoldUpdateLocals, &d);
     rawParents = [];
     if tag.same("borrow") || tag.same("borrowmut") {
         rawParents = clone(borrowParents);
     } else if tag.same("readfield") || tag.same("tupleindex") {
         ol = operandLocalAt(line, rvPos + 1);
-        if isReferenceLocal(fnInfo, d) && (ol is Option::Some) {
+        if tracksParents && (ol is Option::Some) {
+            src = (ol as Option::Some).value;
             oe = operandEnd(line, rvPos + 1);
             field = if tag.same("tupleindex") { textAt(line, oe) } else { textAt(line, oe + 1) };
-            if fieldLoansThrough(fnInfo, st1, (ol as Option::Some).value, &field) is Option::Some {
-                rawParents = readOutParents(fnInfo, st1, (ol as Option::Some).value);
+            if fieldLoansThrough(fnInfo, st1, src, &field) is Option::Some || (!isReferenceLocal(fnInfo, d) && size(loansOfState(st1, src)) > 0) {
+                rawParents = readOutParents(fnInfo, st1, src);
             };
         };
     } else if tag.same("listop") {
@@ -1588,10 +1603,15 @@ fn assignParentsVal(
                     };
                 };
             };
-        } else if isReadOutListOp(op) && size(&ops) > 0 && isReferenceLocal(fnInfo, d) {
+        } else if (isReadOutListOp(op) || isSlotReadOp(op)) && size(&ops) > 0 && tracksParents {
             ros = readOutSourceOf(line, rvPos);
             if (ros is Option::Some) && size(loansOfState(st1, (ros as Option::Some).value)) > 0 {
                 rawParents = readOutParents(fnInfo, st1, (ros as Option::Some).value);
+            };
+        } else if op.same("blockDisjoint") || op.same("cellPermDisjoint") {
+            if size(&ops) > 0 {
+                ol = operandLocalTok(get(&ops, 0));
+                if (ol is Option::Some) && size(loansOfState(st1, (ol as Option::Some).value)) > 0 { rawParents.push((ol as Option::Some).value); };
             };
         } else if isCarryListOp(op) {
             for o in &ops {
@@ -1606,12 +1626,23 @@ fn assignParentsVal(
         };
     } else if tag.same("deref") {
         ol = operandLocalAt(line, rvPos + 1);
-        if isReferenceLocal(fnInfo, d) && (ol is Option::Some) {
-            rawParents = [(ol as Option::Some).value];
-            pIdx = st1.parents.lookupIndex((ol as Option::Some).value);
+        if tracksParents && (ol is Option::Some) {
+            src = (ol as Option::Some).value;
+            rawParents = [src];
+            pIdx = st1.parents.lookupIndex(&src);
             if pIdx >= 0 {
                 ps = st1.parents.valueRefAt(pIdx);
                 for pi in 0..size(ps) { if pi < size(ps) { rawParents.push(get(*ps, pi)); }; };
+            };
+            if !isReferenceLocal(fnInfo, d) {
+                for dp in derefPlacesOf(st1, src) {
+                    rawParents.push(dp.root);
+                    rpIdx = st1.parents.lookupIndex(&dp.root);
+                    if rpIdx >= 0 {
+                        rps = st1.parents.valueRefAt(rpIdx);
+                        for rpi in 0..size(rps) { if rpi < size(rps) { rawParents.push(get(*rps, rpi)); }; };
+                    };
+                };
             };
         };
     } else if tag.same("asvariant") || tag.same("use") || tag.same("clone") {
@@ -2140,7 +2171,7 @@ fn assignStmt(
         mdBase = baseNameOfStr(mdRaw);
         mdGhost = mp.ghostStructs.contains(&mdBase);
     };
-    isGhostMerge = (tag.same("listop") && size(line) > rvPos + 1 && textStrAt(line, rvPos + 1).same("blockUnshare"))
+    isGhostMerge = (tag.same("listop") && size(line) > rvPos + 1 && (textStrAt(line, rvPos + 1).same("blockUnshare") || textStrAt(line, rvPos + 1).same("blockDisjoint") || textStrAt(line, rvPos + 1).same("cellPermDisjoint")))
         || mdGhost
         || tag.same("maketuple") || tag.same("use") || tag.same("tupleindex") || tag.same("takefield") || tag.same("taketupleindex");
     needSt0 = false;
@@ -2253,7 +2284,7 @@ fn assignStmt(
         slowFieldsOut = if lrModelled { lr.fields } else { clearedFields };
     };
 
-    parentsVal = assignParentsVal(fnInfo, &st1, d, &borrowParents, line, rvPos);
+    parentsVal = assignParentsVal(fnInfo, cx, &st1, d, &borrowParents, line, rvPos);
     throughVal = assignThroughVal(fnInfo, cx, &st1, d, &view, line, rvPos);
 
     let rebOut: Option<List<Int>> = Option::None;

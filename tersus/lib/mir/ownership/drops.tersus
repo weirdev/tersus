@@ -219,6 +219,7 @@ fn ownTransferStatement(names: &List<FieldName>, isTracked: &List<Bool>, parts: 
     };
     if st is Statement::ScopeEnd {
         se = st as Statement::ScopeEnd;
+        if se.guard <= 0 - 2 { return consumed; };
         out = consumed;
         for l in &se.locals { out = ownSetState(isTracked, ownClearFields(out, l), whole(l), OwnState::Empty); };
         return out;
@@ -582,9 +583,11 @@ fn dropDiscoverFlagsFast(names: &List<FieldName>, dc: &DropCx, tracked: &List<In
         for st in &block.stmts {
             if st is Statement::ScopeEnd {
                 se = st as Statement::ScopeEnd;
-                for local in &se.locals {
-                    if boolAt(isTracked, local) {
-                        out = keySetUnionVal(out, dropNeededKeys(names, isTracked, &parts, local, dropPlan(names, dc, isTracked, &parts, local)));
+                if se.guard >= 0 - 1 {
+                    for local in &se.locals {
+                        if boolAt(isTracked, local) {
+                            out = keySetUnionVal(out, dropNeededKeys(names, isTracked, &parts, local, dropPlan(names, dc, isTracked, &parts, local)));
+                        };
                     };
                 };
             } else if st is Statement::Assign && dropAssignNeeded(isTracked, &parts, st) {
@@ -806,8 +809,44 @@ fn dropStatementRouted(aliases: &List<Loan>, st: &Statement, dest: Int) -> Bool 
     };
     return false;
 };
-fn dropCallRouted(aliases: &List<Loan>, term: &Terminator, dest: Int) -> Bool ~ {
+fn dropLocalContains(aliases: &List<Loan>, local: Int, dest: Int) -> Bool ~ {
+    lpos = loanFindPos(aliases, local);
+    if lpos >= 0 {
+        for k in &get(aliases, lpos).refs {
+            if k.local = dest { return true; };
+        };
+    };
+    return false;
+};
+fn dropCallRouted(aliases: &List<Loan>, origStmts: &List<Statement>, term: &Terminator, dest: Int) -> Bool ~ {
     for o in dropCallOperands(term) { if dropRootsContain(aliases, &o, dest) { return true; }; };
+    i = size(origStmts);
+    while i > 0 [{ affirm i >= 0; affirm i <= size(origStmts); }] ~ {
+        i = i - 1;
+        st = &get(*origStmts, i);
+        if (*st) is Statement::Ghost {
+            // skip proof lines drained after pre-call ghost-loan markers
+        } else if !((*st) is Statement::ScopeEnd) {
+            return false;
+        } else {
+            se = (*st) as Statement::ScopeEnd;
+            if se.guard = 0 - 2 || se.guard = 0 - 5 || se.guard = 0 - 7 {
+                // skip region hints & &mut-out-param markers preceding Call
+            } else if (se.guard = 0 - 6 || se.guard = 0 - 8) && size(&se.locals) > 1 && get(&se.locals, 0) = dest {
+                for si in 1..size(&se.locals) {
+                    s = get(&se.locals, si);
+                    if s <= 0 - 2 && dropLocalContains(aliases, s, dest) { return true; };
+                };
+            } else if se.guard = 0 - 4 {
+                for si in 0..size(&se.locals) {
+                    s = get(&se.locals, si);
+                    if s <= 0 - 2 && dropLocalContains(aliases, s, dest) { return true; };
+                };
+            } else {
+                return false;
+            };
+        };
+    };
     return false;
 };
 fn dropForgetAlias(aliases: List<Loan>, local: Int) -> List<Loan> ~ {
@@ -829,7 +868,7 @@ fn dropPlainCall(bid: Int, stmts: List<Statement>, term: &Terminator, flags: &Li
     };
     return dropAddBlock(acc, bid, stmts, clone(term));
 };
-fn dropFinishTerm(names: &List<FieldName>, dc: &DropCx, locals: &List<LocalDecl>, localPos: &List<Int>, tracked: &List<Int>, isTracked: &List<Bool>, flags: &List<DropFlag>, bid: Int, stmts: List<Statement>, parts: &List<OwnPart>, aliases: &List<Loan>, term: &Terminator, acc: DropBuild) -> Built ~ {
+fn dropFinishTerm(names: &List<FieldName>, dc: &DropCx, locals: &List<LocalDecl>, localPos: &List<Int>, tracked: &List<Int>, isTracked: &List<Bool>, flags: &List<DropFlag>, bid: Int, stmts: List<Statement>, origStmts: &List<Statement>, parts: &List<OwnPart>, aliases: &List<Loan>, term: &Terminator, acc: DropBuild) -> Built ~ {
     if term is Terminator::Return {
         acts = [];
         // Drop locals in reverse (LIFO) declaration order so RAII guards (e.g. Ref/RefMut)
@@ -853,7 +892,7 @@ fn dropFinishTerm(names: &List<FieldName>, dc: &DropCx, locals: &List<LocalDecl>
     if term is Terminator::Call && dropCallNeeded(isTracked, parts, term) {
         call = term as Terminator::Call;
         plan = dropPlan(names, dc, isTracked, parts, call.dest);
-        if dropCallRouted(aliases, term, call.dest) {
+        if dropCallRouted(aliases, origStmts, term, call.dest) {
             temp = acc.nextLocal;
             lpos = intAtDef(localPos, call.dest, 0 - 1);
             dty = Type::TInt;
@@ -900,7 +939,7 @@ fn dropProcessBlock(names: &List<FieldName>, dc: &DropCx, func: &Function, info:
     for st in &block.stmts {
         if st is Statement::ScopeEnd {
             se = st as Statement::ScopeEnd;
-            if se.guard != 0 - 2 {
+            if se.guard >= 0 - 1 {
                 acts = [];
                 clearStmts = [];
                 for local in &se.locals {
@@ -922,6 +961,18 @@ fn dropProcessBlock(names: &List<FieldName>, dc: &DropCx, func: &Function, info:
                     stmts = clearStmts;
                 } else {
                     stmts = concatStatements(stmts, clearStmts);
+                };
+            } else {
+                if hasOverwrites && (se.guard = 0 - 3 || se.guard = 0 - 5 || se.guard = 0 - 7) {
+                    aliases = loanStatement(locals, info, names, aliases, st);
+                };
+                if (se.guard = 0 - 7 || se.guard = 0 - 8) && size(&se.locals) > 1 {
+                    let keepRt: List<Int> = [];
+                    for ki in 1..size(&se.locals) {
+                        lv = get(&se.locals, ki);
+                        if lv >= 0 { keepRt.push(lv); };
+                    };
+                    if size(&keepRt) > 0 { stmts.push(Statement::ScopeEnd { guard: 0 - 4, locals: keepRt }); };
                 };
             };
         } else if !(st is Statement::Assign) || !dropAssignNeeded(isTracked, &parts, st) {
@@ -974,7 +1025,7 @@ fn dropProcessBlock(names: &List<FieldName>, dc: &DropCx, func: &Function, info:
             if hasOverwrites { aliases = dropForgetAlias(aliases, dest); };
         };
     };
-    finished = dropFinishTerm(names, dc, allLocals, &info.pos, tracked, isTracked, flags, bid, stmts, &parts, &aliases, &block.term, acc);
+    finished = dropFinishTerm(names, dc, allLocals, &info.pos, tracked, isTracked, flags, bid, stmts, &block.stmts, &parts, &aliases, &block.term, acc);
     return finished.acc;
 };
 fn dropSortLocals(locals: &List<LocalDecl>) -> List<LocalDecl> ~ {
@@ -997,7 +1048,21 @@ fn stripScopeEnds(blocks: List<MirBlock>) -> List<MirBlock> ~ {
     out = [];
     for b in blocks {
         sts = [];
-        for st in &b.stmts { if !(st is Statement::ScopeEnd) { sts.push(clone(st)); }; };
+        for st in &b.stmts {
+            if !(st is Statement::ScopeEnd) {
+                sts.push(clone(st));
+            } else {
+                se = st as Statement::ScopeEnd;
+                if (se.guard = 0 - 7 || se.guard = 0 - 8) && size(&se.locals) > 1 {
+                    let keepRt: List<Int> = [];
+                    for ki in 1..size(&se.locals) {
+                        lv = get(&se.locals, ki);
+                        if lv >= 0 { keepRt.push(lv); };
+                    };
+                    if size(&keepRt) > 0 { sts.push(Statement::ScopeEnd { guard: 0 - 4, locals: keepRt }); };
+                };
+            };
+        };
         out.push(MirBlock { id: b.id, stmts: sts, term: clone(b.term) });
     };
     return out;
