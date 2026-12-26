@@ -1,13 +1,15 @@
-import data::ast::ast { AstNode };
+import std::set::set { HashSet };
+import data::ast::ast { AstNode, AstValue };
+import mir::pack::proofs { PackTerm };
 import data::validator::validator { ExecutionStep, ForallTemplate, TemplateNode, TemplateNodeKind, TemplateRelation, ValidatorBuiltin, ValidatorFn, ValidatorRelation, ValueRef, fnSymbol };
-import mir::full::records { EnvEntry, entryAt };
+import mir::full::records { EnvEntry, entryAt, splitNodeRef };
 import mir::full::tokens { word, intToken };
 import mir::encode::proofs { forallFactSteps, isVariantProofName, proofCheck, proofOperand, proofValue };
-import mir::encode::sequencefacts { addFreeNames };
+import mir::encode::sequencefacts { addFreeNames, binaryProof, indexedRead, lambdaSequenceFact, rangeBounds };
 import mir::encode::types { ProgramEnv, SharedEnvData, splitEnvLookup };
 import mir::encode::wire {
     ArenaStepsResult, BuildState, EncStep, SplitEnv, assignStep, checkStep, encStep, fresh, freshLocal,
-    isFnConstTokens, splitConjuncts, splitImpliesParts, splitNameValue, splitTermItems, termRef
+    isFnConstTokens, splitConjuncts, splitImpliesParts, splitNameValue, splitTermItems, splitTermView, termRef, trimRecipes
 };
 import mir::encode::templatenodes { TemplateNodes, TemplateStep, templateStart, addTemplateStep, templateRef, templateRelation };
 
@@ -79,7 +81,109 @@ fn assumedForall(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, name: 
         for s in &kept.steps { steps.push(clone(s)); };
         return ArenaStepsResult { ok: true, extra: kept.extra, steps: steps, state: kept.state };
     };
+    if emitted.state.inlineDepth = 1 && !emitted.state.inTemplate && emitted.state.keepForalls
+        && inlineResultTemplate(penv, env, &emitted.extra, &guardIds, body, &index, !emitted.state.physical) {
+        attempt = buildForallTemplate(penv, emitted.extra, env, true, true, &index, &guardIds, body, clone(emitted.state));
+        if !attempt.omitted && closedInlineRecurrence(&attempt.result.steps) { return attempt.result; };
+        return ArenaStepsResult { ok: true, extra: attempt.result.extra, steps: [], state: emitted.state };
+    };
     return registerForallTemplate(penv, emitted.extra, env, true, &index, &guardIds, body, emitted.state);
+};
+
+fn isProofOne(base: &List<AstNode>, extra: &List<AstNode>, id: Int) -> Bool ~ {
+    term = splitTermView(base, extra, id);
+    if !(term is PackTerm::Constant) { return false; };
+    val = (term as PackTerm::Constant).v;
+    if val < 0 || val >= size(base) + size(extra) { return false; };
+    node = splitNodeRef(base, extra, val);
+    if !((*node) is AstNode::Value) { return false; };
+    v = &(((*node) as AstNode::Value).value);
+    if (*v) is AstValue::VInt { return splitNameValue(base, extra, ((*v) as AstValue::VInt).n).eqStr("1"); };
+    if (*v) is AstValue::VTypedInt { return splitNameValue(base, extra, ((*v) as AstValue::VTypedInt).n).eqStr("1"); };
+    return false;
+};
+
+// The unshifted read supplies the existing template match at the induction index.
+fn isResultRecurrence(penv: &ProgramEnv, env: &SplitEnv, extra: &List<AstNode>, guards: &List<Int>, body: Int, index: &String, allowModelSliceGet: Bool) -> Bool ~ {
+    base = &penv.baseArena;
+    fact = lambdaSequenceFact(penv, env, extra, guards, body, index, allowModelSliceGet);
+    if !fact.found || !isProofOne(base, extra, fact.offset) { return false; };
+    seq = splitTermView(base, extra, fact.sequence);
+    if !(seq is PackTerm::Atom) || !splitNameValue(base, extra, (seq as PackTerm::Atom).n).eqStr("return") { return false; };
+    sum = binaryProof(penv, env, extra, fact.expr, allowModelSliceGet);
+    if !sum.primitive.eqStr("Plus") || size(&sum.args) != 2 { return false; };
+    prev = indexedRead(penv, env, extra, get(&sum.args, 0), index, allowModelSliceGet);
+    if prev.sequence < 0 || prev.offset >= 0 { return false; };
+    prevSeq = splitTermView(base, extra, prev.sequence);
+    if !(prevSeq is PackTerm::Atom) { return false; };
+    return splitNameValue(base, extra, (prevSeq as PackTerm::Atom).n).eqStr("return");
+};
+
+fn resultAtom(base: &List<AstNode>, extra: &List<AstNode>, id: Int) -> Bool ~ {
+    term = splitTermView(base, extra, id);
+    if !(term is PackTerm::Atom) { return false; };
+    return splitNameValue(base, extra, (term as PackTerm::Atom).n).eqStr("return");
+};
+
+fn isProofInt(base: &List<AstNode>, extra: &List<AstNode>, id: Int) -> Bool ~ {
+    term = splitTermView(base, extra, id);
+    if !(term is PackTerm::Constant) { return false; };
+    val = (term as PackTerm::Constant).v;
+    if val < 0 || val >= size(base) + size(extra) { return false; };
+    node = splitNodeRef(base, extra, val);
+    if !((*node) is AstNode::Value) { return false; };
+    v = &(((*node) as AstNode::Value).value);
+    return (*v) is AstValue::VInt || (*v) is AstValue::VTypedInt;
+};
+
+fn indexScale(penv: &ProgramEnv, env: &SplitEnv, extra: &List<AstNode>, id: Int, index: &String, allowMinus: Bool, allowModelSliceGet: Bool) -> Bool ~ {
+    base = &penv.baseArena;
+    op = binaryProof(penv, env, extra, id, allowModelSliceGet);
+    if size(&op.args) != 2 { return false; };
+    a = get(&op.args, 0);
+    b = get(&op.args, 1);
+    if allowMinus && op.primitive.eqStr("Minus") && isProofInt(base, extra, a) {
+        return indexScale(penv, env, extra, b, index, false, allowModelSliceGet);
+    };
+    if !op.primitive.eqStr("Times") || !isProofInt(base, extra, b) { return false; };
+    term = splitTermView(base, extra, a);
+    if !(term is PackTerm::Bound) { return false; };
+    return splitNameValue(base, extra, (term as PackTerm::Bound).n) = index;
+};
+
+fn inlineResultTemplate(penv: &ProgramEnv, env: &SplitEnv, extra: &List<AstNode>, guards: &List<Int>, body: Int, index: &String, allowModelSliceGet: Bool) -> Bool ~ {
+    base = &penv.baseArena;
+    if isResultRecurrence(penv, env, extra, guards, body, index, allowModelSliceGet) { return true; };
+    // Preserve indexed linear bounds accompanying a recurrence when calling through its contract.
+    bounds = rangeBounds(penv, env, extra, guards, index, allowModelSliceGet);
+    if !bounds.ok || bounds.excluded { return false; };
+    rel = binaryProof(penv, env, extra, body, allowModelSliceGet);
+    if (rel.relation != 4 && rel.relation != 5) || size(&rel.args) != 2 { return false; };
+    read = indexedRead(penv, env, extra, get(&rel.args, 0), index, allowModelSliceGet);
+    if read.sequence < 0 || read.offset >= 0 || !resultAtom(base, extra, read.sequence) { return false; };
+    return indexScale(penv, env, extra, get(&rel.args, 1), index, true, allowModelSliceGet);
+};
+
+// A replayed template may refer only to constants and copies made on this tape.
+fn closedInlineRecurrence(steps: &List<EncStep>) -> Bool ~ {
+    let copied: HashSet<Int> = HashSet::new();
+    seen = false;
+    for s in steps {
+        if seen { return false; };
+        if s.step is ExecutionStep::Assign {
+            copied.insert((s.step as ExecutionStep::Assign).local);
+        } else if s.step is ExecutionStep::AssumeForall {
+            t = &((s.step as ExecutionStep::AssumeForall).template);
+            for n in &(*t).nodes {
+                if n.kind is TemplateNodeKind::Value && n.value is ValueRef::Local {
+                    local = (n.value as ValueRef::Local).local;
+                    if !copied.contains(&local) { return false; };
+                };
+            };
+            seen = true;
+        } else { return false; };
+    };
+    return seen;
 };
 fn registerForallTemplate(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, hasBinder: Bool, index: &String, guardIds: &List<Int>, body: Int, state: BuildState) -> ArenaStepsResult ~ {
     if state.inlineDepth > 0 && (hasBinder || state.inlineDepth > 1) { return ArenaStepsResult { ok: true, extra: extra, steps: [], state: state }; };
@@ -131,6 +235,12 @@ fn buildForallBoundEnv(penv: &ProgramEnv, env: &SplitEnv, hasBinder: Bool, index
     return SplitEnv { own: own, oldOwn: clone(env.oldOwn), sharedIdx: 0 - 1, onlyFnShared: false };
 };
 fn buildForallTemplate(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, hasBinder: Bool, setInTemplate: Bool, index: &String, guardIds: &List<Int>, body: Int, state: BuildState) -> TemplateAttempt ~ {
+    keep = size(&state.lambdas);
+    attempted = prepareForallTemplate(penv, extra, env, hasBinder, setInTemplate, index, guardIds, body, state);
+    d = trimRecipes(&mut attempted.result.state, keep);
+    return attempted;
+};
+fn prepareForallTemplate(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, hasBinder: Bool, setInTemplate: Bool, index: &String, guardIds: &List<Int>, body: Int, state: BuildState) -> TemplateAttempt ~ {
     names = addFreeNames(penv, &extra, env, body, []);
     for id in guardIds { names = addFreeNames(penv, &extra, env, id, names); };
     capture = Capture { ok: true, state: state, env: [], steps: [] };

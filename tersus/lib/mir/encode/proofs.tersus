@@ -3,27 +3,28 @@ import data::ast::ast { AstNode, AstValue, AstBuiltin, AstOptName, AstRel, AstVa
 import data::intrinsics::intrinsics { AstPrim, astPrimWord, astPrimCastTarget };
 import data::codec::codec { Token, IntKind, intKindMinDecimal, intKindMaxPlusOneDecimal };
 import data::validator::validator {
-    ConstantKind, ExecutionStep, ValInt, ValidatorBuiltin, ValidatorFn, ValueRef, fnBuiltin, fnSymbol, isBuiltinFn
+    ConstantKind, ExecutionStep, ForallTemplate, TemplateNode, TemplateNodeKind, ValInt, ValidatorBuiltin, ValidatorFn, ValidatorRelation, ValueRef, fnBuiltin, fnSymbol, isBuiltinFn
 };
 import mir::full::records { splitNodeRef, EnvEntry };
 import mir::full::tokens { word, intToken, appendTokens, textAt };
 import mir::pack::proofs { PackTerm };
-import mir::encode::calls { indexInstances, lambdaOf, proofCallFacts, resolveProofCallee, uniqueSuffixFn };
+import mir::encode::calls { indexInstances, proofCallFacts, resolveProofCallee, uniqueSuffixFn };
 import mir::encode::constants { constantValueTokens, sequenceConstant };
 import mir::encode::notes { maybeWithNote };
 import mir::encode::sequence { applyStep, arraySteps, firstSteps, popSteps, proofLastSteps, pushSteps, setSteps };
+import mir::encode::recipes { buildRecipe, instantiateRecipe, snapshotRecipe };
 import mir::encode::sequencefacts {
     ProofBuiltin, proofBuiltin, normalizeProofRel, SequenceFact, PairSequenceFact, LambdaSequenceFact,
-    constantSequenceFact, pairSequenceFact, lambdaSequenceFact, lambdaNameKey
+    constantSequenceFact, pairSequenceFact, lambdaSequenceFact
 };
 import mir::encode::specs { BuiltinSpec, builtinSpecForMode };
 import mir::encode::types { baseNameOf, calleeIsUpdateCapable, ProgramEnv, splitEnvLookup };
 import mir::encode::variants { assumeVariantPredSteps, variantFamily, variantPredicate, variantRequirement };
 import mir::encode::wire {
-    ArenaStepsResult, BuildState, CtorFieldId, EncStep, LambdaInfo, SplitEnv, StepsResult, ValidatorSymbol,
+    ArenaStepsResult, BuildState, CtorFieldId, EncStep, SplitEnv, StepsResult, ValidatorSymbol,
     applyBuiltinStep, applySymStep, arraySizeSteps, checkStep, encStep, fieldSymbol, freshLocal,
     havocStep, internSymbol, isBoxDerefFn, isModelSequenceName, isModelSliceName, isSliceFromSeqFn, isSliceGetFn, isFnConstTokens, literalBigInt, literalInt, localRef, lookupSplitOldLocal,
-    operandAt, ownSplitEnv, prependCtorFields, prependSplitEnv, splitConjuncts, splitImpliesParts, splitNameValue, splitTermItems, splitTermView, splitTransportNames, stripEncSteps, termRef, validatorSymbol
+    operandAt, ownSplitEnv, prependCtorFields, prependSplitEnv, splitConjuncts, splitImpliesParts, splitNameValue, splitTermItems, splitTermView, splitTransportNames, stripEncSteps, termRef, trimRecipes, validatorSymbol
 };
 
 struct ProofValue { pub ok: Bool, pub value: ValueRef, pub state: BuildState };
@@ -701,30 +702,26 @@ fn factOffsetOperand(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, of
     return ProofResult { ok: v.ok, extra: extra, steps: [], value: v.value, state: v.state };
 };
 fn emitLambdaFact(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, index: &String, fact: &LambdaSequenceFact, state: BuildState) -> ForallFactResult ~ {
-    sA = proofOperand(penv, extra, env, fact.sequence, state);
+    recipe = buildRecipe(penv, &extra, env, index, fact.expr, state);
+    if recipe.info is Option::None { return ForallFactResult { matched: false, ok: false, extra: extra, steps: [], state: recipe.state }; };
+    info = (recipe.info as Option::Some).value;
+    sA = proofOperand(penv, extra, env, fact.sequence, recipe.state);
     if !sA.ok { return ForallFactResult { matched: true, ok: false, extra: sA.extra, steps: [], state: sA.state }; };
-    sM = lambdaOf(penv, sA.extra, env, index, fact.expr, sA.state);
-    if !sM.ok { return ForallFactResult { matched: true, ok: false, extra: sM.extra, steps: [], state: sM.state }; };
-    sLo = proofOperand(penv, sM.extra, env, fact.lo, sM.state);
+    sLo = proofOperand(penv, sA.extra, env, fact.lo, sA.state);
     if !sLo.ok { return ForallFactResult { matched: true, ok: false, extra: sLo.extra, steps: [], state: sLo.state }; };
     sHi = proofOperand(penv, sLo.extra, env, fact.hi, sLo.state);
     if !sHi.ok { return ForallFactResult { matched: true, ok: false, extra: sHi.extra, steps: [], state: sHi.state }; };
     sBase = factOffsetOperand(penv, sHi.extra, env, fact.offset, sHi.state);
     if !sBase.ok { return ForallFactResult { matched: true, ok: false, extra: sBase.extra, steps: [], state: sBase.state }; };
-    dest = freshLocal(sBase.state);
     steps = sA.steps;
-    for s in &sM.steps { steps.push(clone(s)); };
     for s in &sLo.steps { steps.push(clone(s)); };
     for s in &sHi.steps { steps.push(clone(s)); };
     for s in &sBase.steps { steps.push(clone(s)); };
-    apply = applyBuiltinStep(dest.id, ValidatorBuiltin::ForallEqRange, [sA.value, sM.value, sLo.value, sHi.value, sBase.value]);
-    key = lambdaNameKey(&penv.baseArena, &sBase.extra, index, fact.expr);
-    st = dest.state;
-    lamId = internSymbol(ValidatorSymbol::Lambda { key: key.asStr() }, &mut st);
-    info = LambdaInfo { id: lamId, param: clone(index), bodyNode: fact.expr, env: clone(env) };
-    st.lambdas.push(info);
-    nextState = st;
-    p4t13 = steps; p4t13.push(apply); return ForallFactResult { matched: true, ok: true, extra: sBase.extra, steps: p4t13, state: nextState };
+    app = snapshotRecipe(info, steps, sBase.state);
+    dest = freshLocal(app.state);
+    steps = app.steps;
+    steps.push(applyBuiltinStep(dest.id, ValidatorBuiltin::ForallEqRange, [sA.value, app.value, sLo.value, sHi.value, sBase.value]));
+    return ForallFactResult { matched: true, ok: true, extra: sBase.extra, steps: steps, state: dest.state };
 };
 fn emitPairFact(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, fact: &PairSequenceFact, state: BuildState) -> ForallFactResult ~ {
     args = factOperands(penv, extra, env, [fact.first, fact.second, fact.lo, fact.hi], state);
@@ -763,7 +760,7 @@ fn forallFactSteps(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, inde
     constFact = constantSequenceFact(penv, env, &extra, guards, body, index, allowModelSliceGet);
     if constFact.found { return emitConstantFact(penv, extra, env, &constFact, state); };
     lamFact = lambdaSequenceFact(penv, env, &extra, guards, body, index, allowModelSliceGet);
-    if lamFact.found { return emitLambdaFact(penv, extra, env, index, &lamFact, state); };
+    if lamFact.found && !state.inTemplate { return emitLambdaFact(penv, extra, env, index, &lamFact, state); };
     pairFact = pairSequenceFact(penv, env, &extra, guards, body, index, allowModelSliceGet);
     if pairFact.found { return emitPairFact(penv, extra, env, &pairFact, state); };
     return ForallFactResult { matched: false, ok: false, extra: extra, steps: [], state: state };
@@ -807,14 +804,105 @@ fn sizeOperand(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, args: &L
     if !value.ok { return value; };
     return finishApplication(value.extra, fnBuiltin(ValidatorBuiltin::Size), value.steps, [value.value], value.state);
 };
+struct BoundTerm { pub found: Bool, pub scale: ValueRef, pub subtract: Bool, pub base: ValueRef };
+fn noBoundTerm() -> BoundTerm ~ { return BoundTerm { found: false, scale: termRef(0), subtract: false, base: termRef(0) }; };
+fn boundNode(t: &ForallTemplate, id: Int) -> Option<TemplateNode> ~ {
+    if id < 0 || id >= size(&t.nodes) { return Option::None; };
+    return Option::Some { value: clone(get(&t.nodes, id)) };
+};
+fn boundNodeConstant(t: &ForallTemplate, id: Int) -> Option<ValueRef> ~ {
+    node = boundNode(t, id);
+    if node is Option::Some {
+        n = (node as Option::Some).value;
+        if n.kind is TemplateNodeKind::Value && n.value is ValueRef::Term { return Option::Some { value: n.value }; };
+    };
+    return Option::None;
+};
+fn linearBoundTerm(t: &ForallTemplate, id: Int, allowSubtract: Bool) -> BoundTerm ~ {
+    op = boundNode(t, id);
+    if !(op is Option::Some) { return noBoundTerm(); };
+    n = (op as Option::Some).value;
+    if !(n.kind is TemplateNodeKind::Call) || size(&n.arguments) != 2 { return noBoundTerm(); };
+    first = get(&n.arguments, 0);
+    second = get(&n.arguments, 1);
+    if allowSubtract && isBuiltinFn(n.function, ValidatorBuiltin::Sub) {
+        constant = boundNodeConstant(t, first);
+        if !(constant is Option::Some) { return noBoundTerm(); };
+        inner = linearBoundTerm(t, second, false);
+        inner.subtract = true;
+        inner.base = (constant as Option::Some).value;
+        return inner;
+    };
+    if !isBuiltinFn(n.function, ValidatorBuiltin::Mul) { return noBoundTerm(); };
+    ix = boundNode(t, first);
+    if !(ix is Option::Some) || !((ix as Option::Some).value.kind is TemplateNodeKind::Index) { return noBoundTerm(); };
+    scale = boundNodeConstant(t, second);
+    if !(scale is Option::Some) { return noBoundTerm(); };
+    return BoundTerm { found: true, scale: (scale as Option::Some).value, subtract: false, base: termRef(0) };
+};
+fn resultSnapshot(t: &ForallTemplate, id: Int) -> Int ~ {
+    node = boundNode(t, id);
+    if !(node is Option::Some) { return -1; };
+    n = (node as Option::Some).value;
+    if !(n.kind is TemplateNodeKind::Call) || !isBuiltinFn(n.function, ValidatorBuiltin::Get) || size(&n.arguments) != 2 { return -1; };
+    collection = boundNode(t, get(&n.arguments, 0));
+    at = boundNode(t, get(&n.arguments, 1));
+    if !(at is Option::Some) || !((at as Option::Some).value.kind is TemplateNodeKind::Index) || !(collection is Option::Some) { return -1; };
+    value = (collection as Option::Some).value;
+    if !(value.kind is TemplateNodeKind::Value) || !(value.value is ValueRef::Local) { return -1; };
+    return (value.value as ValueRef::Local).local;
+};
+fn inlineBoundTerms(steps: &List<EncStep>, seq: ValueRef) -> List<BoundTerm> ~ {
+    if !(seq is ValueRef::Local) { return []; };
+    result = (seq as ValueRef::Local).local;
+    let copies: List<Int> = [];
+    out = [];
+    for s in steps {
+        if s.step is ExecutionStep::Assign {
+            a = s.step as ExecutionStep::Assign;
+            if a.value is ValueRef::Local && (a.value as ValueRef::Local).local = result { copies.push(a.local); };
+        } else if s.step is ExecutionStep::AssumeForall && size(&copies) > 0 {
+            t = &((s.step as ExecutionStep::AssumeForall).template);
+            if (*t).body.relation is ValidatorRelation::AtMost {
+                // Only terms from the template's arithmetic side; the template keeps its guards.
+                left = resultSnapshot(t, (*t).body.left);
+                right = resultSnapshot(t, (*t).body.right);
+                for c in &copies {
+                    if c = left || c = right {
+                        id = if c = left { (*t).body.right } else { (*t).body.left };
+                        term = linearBoundTerm(t, id, true);
+                        if term.found { out.push(term); };
+                        break;
+                    };
+                };
+            };
+        };
+    };
+    return out;
+};
 fn binaryOperand(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, op: ValidatorBuiltin, args: &List<Int>, state: BuildState) -> ProofResult ~ {
     if size(args) != 2 { return unmodeledProof(extra, state); };
     left = proofOperand(penv, extra, env, get(args, 0), state);
     if !left.ok { return left; };
     right = proofOperand(penv, left.extra, env, get(args, 1), left.state);
     if !right.ok { return right; };
+    bounds = if op is ValidatorBuiltin::Get && !right.state.inTemplate { inlineBoundTerms(&left.steps, left.value) } else { [] };
     steps = left.steps;
     for s in &right.steps { steps.push(clone(s)); };
+    if size(&bounds) > 0 {
+        st = right.state;
+        for bound in &bounds {
+            scale = freshLocal(st);
+            steps.push(applyBuiltinStep(scale.id, ValidatorBuiltin::Mul, [right.value, bound.scale]));
+            st = scale.state;
+            if bound.subtract {
+                minus = freshLocal(st);
+                steps.push(applyBuiltinStep(minus.id, ValidatorBuiltin::Sub, [bound.base, localRef(scale.id)]));
+                st = minus.state;
+            };
+        };
+        return finishApplication(right.extra, fnBuiltin(op), steps, [left.value, right.value], st);
+    };
     if op is ValidatorBuiltin::Div || op is ValidatorBuiltin::Mod {
         zero = proofValue([word(String::fromStr("const")), word(String::fromStr("int")), intToken(0)], right.state);
         if !zero.ok { return ProofResult { ok: false, extra: right.extra, steps: [], value: termRef(0), state: zero.state }; };
@@ -921,6 +1009,7 @@ fn checkImpliesPart(penv: &ProgramEnv, env: &SplitEnv, partId: Int, acc: ArenaSt
     return ArenaStepsResult { ok: true, extra: checked.extra, steps: steps, state: checked.state };
 };
 fn checkImplies(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, lhs: Int, rhs: Int, state: BuildState) -> ProofCheckResult ~ {
+    keep = size(&state.lambdas);
     imp = splitImpliesParts(&penv.baseArena, &extra, lhs, rhs);
     let prefix: ArenaStepsResult = ArenaStepsResult { ok: true, extra: extra, steps: [], state: state };
     for guardId in &imp.guards {
@@ -933,27 +1022,42 @@ fn checkImplies(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, lhs: In
         acc = checkImpliesPart(penv, env, partId, acc);
         if !acc.ok { return unmodeledCheck(acc.extra, acc.state); };
     };
+    d = trimRecipes(&mut acc.state, keep);
     return ProofCheckResult { ok: true, extra: acc.extra, steps: [], value: encStep(ExecutionStep::Scoped { steps: stripEncSteps(&acc.steps) }), state: acc.state };
 };
 fn checkForall(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, name: Int, guards: Int, body: Int, state: BuildState) -> ProofCheckResult ~ {
+    keep = size(&state.lambdas);
     indexName = splitNameValue(&penv.baseArena, &extra, name);
     guardIds = splitTermItems(&penv.baseArena, &extra, guards);
     allocated = freshLocal(state);
     local = allocated.id;
     kToks = [word(String::fromStr("copy")), intToken(local)];
-    bound = prependSplitEnv(env, indexName, clone(kToks));
+    bound = prependSplitEnv(env, clone(indexName), clone(kToks));
     let prefix: ArenaStepsResult = ArenaStepsResult { ok: true, extra: extra, steps: [havocStep(local)], state: allocated.state };
     for guardId in &guardIds {
         prefix = checkForallGuard(penv, &bound, guardId, prefix);
         if !prefix.ok { return unmodeledCheck(prefix.extra, prefix.state); };
     };
     inst = indexInstances(penv, prefix.extra, &kToks, prefix.state);
-    checked = proofCheck(penv, inst.extra, &bound, body, inst.state);
-    if !checked.ok { return checked; };
     steps = prefix.steps;
     for s in &inst.steps { steps.push(clone(s)); };
+    st = inst.state;
+    fact = lambdaSequenceFact(penv, env, &inst.extra, &guardIds, body, &indexName, !st.physical);
+    if fact.found {
+        recipe = buildRecipe(penv, &inst.extra, env, &indexName, fact.expr, st);
+        st = recipe.state;
+        if recipe.info is Option::Some {
+            info = (recipe.info as Option::Some).value;
+            localRhs = instantiateRecipe(&info, localRef(local), steps, st);
+            steps = localRhs.steps;
+            st = localRhs.state;
+        };
+    };
+    checked = proofCheck(penv, inst.extra, &bound, body, st);
+    if !checked.ok { return checked; };
     for s in &checked.steps { steps.push(clone(s)); };
     steps.push(checked.value);
+    d = trimRecipes(&mut checked.state, keep);
     return ProofCheckResult { ok: true, extra: checked.extra, steps: [], value: encStep(ExecutionStep::Scoped { steps: stripEncSteps(&steps) }), state: checked.state };
 };
 fn checkForallGuard(penv: &ProgramEnv, env: &SplitEnv, guardId: Int, prefix: ArenaStepsResult) -> ArenaStepsResult ~ {
