@@ -41,6 +41,7 @@ import data::codec::codec {
     catStrS,
     catStrings
 };
+import data::defs::defs { LangItem, langItemFromRoleName, langItemRoleName };
 import data::intrinsics::intrinsics { AstPrim, astPrimParams };
 import data::reader::reader { nodeRefs };
 import parser::syntax::syntax { isTypeParamName };
@@ -212,16 +213,6 @@ fn invApply(f: Int, args: List<Int>, b: &mut InvBuilder) -> Int writes(b) ~ { xs
 @noinline
 fn invCallS<'a>(fname: Str<'a>, args: List<Int>, b: &mut InvBuilder) -> Int writes(b) ~ { f = invVars(fname, b); return invApply(f, args, b); };
 @noinline
-fn invCall1<'a>(fname: Str<'a>, a: Int, b: &mut InvBuilder) -> Int writes(b) ~ { return invCallS(fname, [a], b); };
-@noinline
-fn invCall2<'a>(fname: Str<'a>, a: Int, x2: Int, b: &mut InvBuilder) -> Int writes(b) ~ { return invCallS(fname, [a, x2], b); };
-@noinline
-fn invCall3<'a>(fname: Str<'a>, a: Int, x2: Int, x3: Int, b: &mut InvBuilder) -> Int writes(b) ~ { return invCallS(fname, [a, x2, x3], b); };
-@noinline
-fn invCall4<'a>(fname: Str<'a>, a: Int, x2: Int, x3: Int, x4: Int, b: &mut InvBuilder) -> Int writes(b) ~ { return invCallS(fname, [a, x2, x3, x4], b); };
-@noinline
-fn invCall5<'a>(fname: Str<'a>, a: Int, x2: Int, x3: Int, x4: Int, x5: Int, b: &mut InvBuilder) -> Int writes(b) ~ { return invCallS(fname, [a, x2, x3, x4, x5], b); };
-@noinline
 fn invStr1(a: Str<'static>) -> List<String> ~ { return [a.toString()]; };
 @noinline
 fn invStr2(a: Str<'static>, x2: Str<'static>) -> List<String> ~ { return [a.toString(), x2.toString()]; };
@@ -284,7 +275,7 @@ fn invECtor(name: String, tparams: &List<String>, fields: List<String>, vals: Li
 fn invRawStateWord(b: &mut InvBuilder) -> Int writes(b) ~ {
     w = invSelfField(String::fromStr("stateWord"), b);
     r = invEPrim(AstPrim::BorrowOf, [w], b);
-    a = invCall1("intrinsic::refAddr", r, b);
+    a = invEPrim(AstPrim::RefAddr, [r], b);
     return a;
 };
 @noinline
@@ -292,9 +283,9 @@ fn invAtomicWordInt(base: Int, offset: Int, b: &mut InvBuilder) -> Int writes(b)
     a = base;
     if offset > 0 {
         o = invEInt(offset, b);
-        a = invCall2("Addr::offset", base, o, b);
+        a = invEPrim(AstPrim::AddrOffset, [base, o], b);
     };
-    return invCall1("Addr::toInt", a, b);
+    return invEPrim(AstPrim::AddrToInt, [a], b);
 };
 
 @noinline
@@ -345,8 +336,13 @@ fn invAterms<'a>(name: Str<'a>, b: &mut InvBuilder) -> Int writes(b) ~ { return 
 fn invPInt(k: Int, b: &mut InvBuilder) -> Int writes(b) ~ { v = invIntVal(k, b); return invPNode(AstProof::CTerm { v: v }, b); };
 fn invPBoolLit(x: Bool, b: &mut InvBuilder) -> Int writes(b) ~ { v = invPut(AstNode::Value { value: AstValue::VBool { b: x } }, b); return invPNode(AstProof::CTerm { v: v }, b); };
 fn invPApp(f: Int, args: List<Int>, b: &mut InvBuilder) -> Int writes(b) ~ { xs = invListOf(3, args, b); return invPNode(AstProof::FApp { f: f, xs: xs }, b); };
+// A builtin's own value as the head, never its surface name, which a declaration in the user's module would shadow
 @noinline
-fn invPCall<'a>(fname: Str<'a>, args: List<Int>, b: &mut InvBuilder) -> Int writes(b) ~ { f = invAterms(fname, b); return invPApp(f, args, b); };
+fn invPPrim(op: AstPrim, args: List<Int>, b: &mut InvBuilder) -> Int writes(b) ~ {
+    pv = invBuiltinVal(AstBuiltin::Primitive { op: op }, invStrs(astPrimParams(op)), b);
+    f = invPNode(AstProof::CTerm { v: pv }, b);
+    return invPApp(f, args, b);
+};
 fn invPRelation(r: AstRel, x: Int, y: Int, b: &mut InvBuilder) -> Int writes(b) ~ {
     rv = invRelBuiltin(r, b);
     f = invPNode(AstProof::CTerm { v: rv }, b);
@@ -830,9 +826,20 @@ fn invFnDef(name: String, params: List<String>, ptys: List<Type>, retTy: Type, t
     fv = invPut(AstNode::Value { value: AstValue::VFunct { ps: pn, ins: iv, outs: ov, body: nf, exports: ex } }, b);
     return invAssign(name, invExpr(AstExpression::Val { v: fv }, b), b);
 };
+// A synthesized impl names its trait by lang item, a `$` name no source spells, so no declaration in the user's module captures
+// it; wireResolveLangTraitRefs binds it to the item's provider once the module's own @lang declarations are known
+fn langTraitRef(k: LangItem) -> String ~ { return catStrS("$lang$", langItemRoleName(k).toString()); };
+fn langTraitRefItem(name: &String) -> Option<LangItem> ~ {
+    n = size(&name.bytes);
+    if n <= 6 { return Option::None; };
+    lead = name.slice(0, 6);
+    if !lead.eqStr("$lang$") { return Option::None; };
+    role = name.slice(6, n);
+    return langItemFromRoleName(&role);
+};
 @noinline
-fn invImplDef(traitName: Str<'static>, selfName: String, selfTy: Type, items: List<Int>, b: &mut InvBuilder) -> Int writes(b) ~ {
-    tn = if traitName.bytes.len = 0 { invPut(AstNode::OptName { value: AstOptName::NoName }, b) } else { invPut(AstNode::OptName { value: AstOptName::SomeName { n: invNameS(traitName, b) } }, b) };
+fn invImplDef(traitName: String, selfName: String, selfTy: Type, items: List<Int>, b: &mut InvBuilder) -> Int writes(b) ~ {
+    tn = if size(&traitName.bytes) = 0 { invPut(AstNode::OptName { value: AstOptName::NoName }, b) } else { invPut(AstNode::OptName { value: AstOptName::SomeName { n: invName(traitName, b) } }, b) };
     args = invListOf(6, [], b);
     n = invName(selfName, b);
     ty = invTyNode(selfTy, b);
@@ -934,17 +941,17 @@ fn invNewParts(d: &InvDecl, b: &mut InvBuilder) -> InvNewParts writes(b) ~ {
     ins = [];
     body = [];
     if size(&d.ghostNames) > 0 {
-        params.push(String::fromStr("initSt"));
+        params.push(String::fromStr("$inv initSt"));
         tys.push(invStateType(d));
-        ins.push(invAffirmRel(AstRel::Eq, invPFieldS(invAterms("initSt", b), d.state.asStr(), b), invAterm(clone(d.state), b), b));
-        di = invCtxIdentities(d, 0 - 1, "initSt", "", &mut ins, b);
+        ins.push(invAffirmRel(AstRel::Eq, invPFieldS(invAterms("$inv initSt", b), d.state.asStr(), b), invAterm(clone(d.state), b), b));
+        di = invCtxIdentities(d, 0 - 1, "$inv initSt", "", &mut ins, b);
     } else {
         di = invInvClauses(d, 0 - 1, false, &mut ins, b);
-        body.push(invAssignS("initSt", invStateCtor(d, invVar(clone(d.state), b), false, b), b));
+        body.push(invAssignS("$inv initSt", invStateCtor(d, invVar(clone(d.state), b), false, b), b));
     };
     outs = [];
     do0 = invCtxIdentities(d, 0 - 1, "", "", &mut outs, b);
-    body.push(invDeposit("d0", invVars("initSt", b), b));
+    body.push(invDeposit("$inv d0", invVars("$inv initSt", b), b));
     return InvNewParts { params: params, tys: tys, ins: ins, outs: outs, body: body };
 };
 
@@ -958,7 +965,7 @@ fn invLocalReadState(d: &InvDecl, b: &mut InvBuilder) -> (List<Int>, List<Int>) 
     outs = [invAffirmRel(AstRel::Eq, invPRetField(1, clone(d.state), b), invPRetIndex(0, b), b)];
     di = invCtxIdentities(d, 1, "", "self", &mut outs, b);
     body = [
-        invAssignS("cur", invCall1("intrinsic::rawLoadInt", invRawStateWord(b), b), b),
+        invAssignS("cur", invEPrim(AstPrim::RawLoadInt, [invRawStateWord(b)], b), b),
         invAssignS("st", invLocalPeekCall(invVars("cur", b), b), b),
         invRet(invETuple([invVars("cur", b), invVars("st", b)], b), b),
     ];
@@ -975,8 +982,8 @@ fn invLocalDecls(d: &InvDecl, out: &mut List<Int>, b: &mut InvBuilder) -> Int wr
     if mono {
         out.push(invStructDef(clone(obsIdName), &noParams, [invFieldNode(String::fromStr("id"), Type::TInt, true, b)], [], b));
         out.push(invNameStmt(0, clone(obsIdName), b));
-        out.push(invImplDef("Clone", clone(obsIdName), invPlainType(clone(obsIdName)), [], b));
-        out.push(invImplDef("Copy", clone(obsIdName), invPlainType(clone(obsIdName)), [], b));
+        out.push(invImplDef(langTraitRef(LangItem::Clone), clone(obsIdName), invPlainType(clone(obsIdName)), [], b));
+        out.push(invImplDef(langTraitRef(LangItem::Copy), clone(obsIdName), invPlainType(clone(obsIdName)), [], b));
         obsStruct = invStructDef(clone(obsName), &noParams, [invFieldNode(String::fromStr("id"), Type::TInt, true, b), invFieldNode(String::fromStr("minState"), Type::TInt, true, b)], invObsRange(b), b);
         out.push(invWithAttr("$localInvariantObs", AstAttrArg::StrArg { v: invName(clone(d.name), b) }, obsStruct, b));
         out.push(invNameStmt(0, clone(obsName), b));
@@ -1002,8 +1009,8 @@ fn invLocalDecls(d: &InvDecl, out: &mut List<Int>, b: &mut InvBuilder) -> Int wr
     items.push(invNameStmt(2, invMethodName(d, "$localPeek"), b));
     InvNewParts { params: newParams, tys: newTys, ins: newIns, outs: newOuts, body: newBody } = invNewParts(d, b);
     if mono {
-        newBody.push(invAssignS("obsIdVal", invECtor(clone(obsIdName), &noParams, [String::fromStr("id")], [invEInt(0, b)], b), b));
-        newBody.push(invRet(invSelfCtor(d, invStr2("stateWord", "obsId"), [invVar(clone(d.state), b), invVars("obsIdVal", b)], false, b), b));
+        newBody.push(invAssignS("$inv obsIdVal", invECtor(clone(obsIdName), &noParams, [String::fromStr("id")], [invEInt(0, b)], b), b));
+        newBody.push(invRet(invSelfCtor(d, invStr2("stateWord", "obsId"), [invVar(clone(d.state), b), invVars("$inv obsIdVal", b)], false, b), b));
     } else {
         newBody.push(invRet(invSelfCtor(d, invStr1("stateWord"), [invVar(clone(d.state), b)], false, b), b));
     };
@@ -1011,9 +1018,9 @@ fn invLocalDecls(d: &InvDecl, out: &mut List<Int>, b: &mut InvBuilder) -> Int wr
     loadOuts = [];
     dl = invInvClauses(d, invAterms("return", b), true, &mut loadOuts, b);
     loadBody = [
-        invAssignS("cur", invCall1("intrinsic::rawLoadInt", invRawStateWord(b), b), b),
+        invAssignS("cur", invEPrim(AstPrim::RawLoadInt, [invRawStateWord(b)], b), b),
         invAssignS("st", invLocalPeekCall(invVars("cur", b), b), b),
-        invDeposit("d0", invVars("st", b), b),
+        invDeposit("$inv d0", invVars("st", b), b),
         invRet(invVars("cur", b), b),
     ];
     items.push(invGenAttr("load", invFnDef(invMethodName(d, "load"), invStr1("self"), [clone(selfRef)], Type::TInt, &d.tparams, [], loadOuts, loadBody, b), b));
@@ -1024,7 +1031,7 @@ fn invLocalDecls(d: &InvDecl, out: &mut List<Int>, b: &mut InvBuilder) -> Int wr
     closeIns.push(invAffirmRel(AstRel::Eq, invPFieldS(invAterms("newSt", b), d.state.asStr(), b), invAterms("nextState", b), b));
     dci = invCtxIdentities(d, 0 - 1, "newSt", "self", &mut closeIns, b);
     closeBody = [
-        invAssignS("d0", invCall2("intrinsic::rawStoreInt", invRawStateWord(b), invVars("nextState", b), b), b),
+        invAssignS("$inv d0", invEPrim(AstPrim::RawStoreInt, [invRawStateWord(b), invVars("nextState", b)], b), b),
         invDeposit("d1", invVars("newSt", b), b),
         invRet(invEInt(0, b), b),
     ];
@@ -1033,8 +1040,8 @@ fn invLocalDecls(d: &InvDecl, out: &mut List<Int>, b: &mut InvBuilder) -> Int wr
         setIns = [];
         ds = invInvClauses(d, invAterms("desired", b), false, &mut setIns, b);
         setBody = [
-            invAssignS("cur", invCall1("intrinsic::rawLoadInt", invRawStateWord(b), b), b),
-            invAssignS("d0", invCall2("intrinsic::rawStoreInt", invRawStateWord(b), invVars("desired", b), b), b),
+            invAssignS("cur", invEPrim(AstPrim::RawLoadInt, [invRawStateWord(b)], b), b),
+            invAssignS("$inv d0", invEPrim(AstPrim::RawStoreInt, [invRawStateWord(b), invVars("desired", b)], b), b),
             invAssignS("newSt", invStateCtor(d, invVars("desired", b), true, b), b),
             invDeposit("d1", invVars("newSt", b), b),
             invRet(invVars("cur", b), b),
@@ -1048,9 +1055,9 @@ fn invLocalDecls(d: &InvDecl, out: &mut List<Int>, b: &mut InvBuilder) -> Int wr
         obsOuts.push(invAffirmRel(AstRel::Eq, invPRetField(1, String::fromStr("id"), b), invPFieldS(invPSelfField(String::fromStr("obsId"), b), "id", b), b));
         obsVal = invECtor(clone(obsName), &noParams, invStr2("id", "minState"), [invEFieldS(invSelfField(String::fromStr("obsId"), b), "id", b), invVars("cur", b)], b);
         obsBody = [
-            invAssignS("cur", invCall1("intrinsic::rawLoadInt", invRawStateWord(b), b), b),
+            invAssignS("cur", invEPrim(AstPrim::RawLoadInt, [invRawStateWord(b)], b), b),
             invAssignS("st", invLocalPeekCall(invVars("cur", b), b), b),
-            invDeposit("d0", invVars("st", b), b),
+            invDeposit("$inv d0", invVars("st", b), b),
             invAssignS("o", obsVal, b),
             invRet(invETuple([invVars("cur", b), invVars("o", b)], b), b),
         ];
@@ -1062,9 +1069,9 @@ fn invLocalDecls(d: &InvDecl, out: &mut List<Int>, b: &mut InvBuilder) -> Int wr
         dla = invInvClauses(d, invAterms("return", b), true, &mut laOuts, b);
         laOuts.push(invAffirmRel(AstRel::GtEq, invAterms("return", b), invPFieldS(invAterms("obs", b), "minState", b), b));
         laBody = [
-            invAssignS("cur", invCall1("intrinsic::rawLoadInt", invRawStateWord(b), b), b),
+            invAssignS("cur", invEPrim(AstPrim::RawLoadInt, [invRawStateWord(b)], b), b),
             invAssignS("st", invLocalPeekCall(invEFieldS(invVars("obs", b), "minState", b), b), b),
-            invDeposit("d0", invVars("st", b), b),
+            invDeposit("$inv d0", invVars("st", b), b),
             invRet(invVars("cur", b), b),
         ];
         items.push(invGenAttr("loadAfter", invFnDef(invMethodName(d, "loadAfter"), invStr2("self", "obs"), [clone(selfRef), invRefType(invPlainType(clone(obsName)))], Type::TInt, &d.tparams, laIns, laOuts, laBody, b), b));
@@ -1073,25 +1080,32 @@ fn invLocalDecls(d: &InvDecl, out: &mut List<Int>, b: &mut InvBuilder) -> Int wr
         (iiOuts, iiBody) = invLocalReadState(d, b);
         items.push(invGenAttr("intoInner", invFnDef(invMethodName(d, "intoInner"), invStr1("self"), [invSelfType(d)], Type::TTuple { elems: [Type::TInt, invStateType(d)] }, &d.tparams, [], iiOuts, iiBody, b), b));
     };
-    out.push(invImplDef("", clone(d.name), invImplSelfType(d), items, b));
+    out.push(invImplDef(String::new(), clone(d.name), invImplSelfType(d), items, b));
     return 0;
 };
 
+// filled(wordBlk, i), spelled as the get of the slot list the elaborator makes of it
+fn invPFilled(slot: Int, b: &mut InvBuilder) -> Int writes(b) ~ {
+    slots = invBlkPrim(AstPrim::BlockFilled, b);
+    return invPPrim(AstPrim::Get, [slots, invPInt(slot, b)], b);
+};
+@noinline
+fn invBlkPrim(op: AstPrim, b: &mut InvBuilder) -> Int writes(b) ~ { return invPPrim(op, [invAterms("wordBlk", b)], b); };
 @noinline
 fn invWordClauses(words: Int, out: &mut List<Int>, b: &mut InvBuilder) -> Int writes(out, b) ~ {
-    out.push(invAffirmRel(AstRel::Eq, invPCall("base", [invAterms("wordBlk", b)], b), invAterms("wordAddr", b), b));
-    out.push(invAffirmRel(AstRel::Eq, invPCall("start", [invAterms("wordBlk", b)], b), invPInt(0, b), b));
-    out.push(invAffirmRel(AstRel::Eq, invPCall("cap", [invAterms("wordBlk", b)], b), invPCall("extent", [invPCall("origin", [invAterms("wordBlk", b)], b)], b), b));
-    out.push(invAffirmRel(AstRel::Eq, invPCall("frac", [invAterms("wordBlk", b)], b), invPCall("full", [invAterms("wordBlk", b)], b), b));
-    out.push(invAffirmRel(AstRel::Eq, invPCall("cap", [invAterms("wordBlk", b)], b), invPInt(words, b), b));
-    out.push(invAffirmRel(AstRel::Eq, invPCall("count", [invAterms("wordBlk", b)], b), invPInt(words, b), b));
-    out.push(invAffirmRel(AstRel::Eq, invPCall("filled", [invAterms("wordBlk", b), invPInt(0, b)], b), invPBoolLit(true, b), b));
-    if words = 2 { out.push(invAffirmRel(AstRel::Eq, invPCall("filled", [invAterms("wordBlk", b), invPInt(1, b)], b), invPBoolLit(true, b), b)); };
+    out.push(invAffirmRel(AstRel::Eq, invBlkPrim(AstPrim::BlockBase, b), invAterms("wordAddr", b), b));
+    out.push(invAffirmRel(AstRel::Eq, invBlkPrim(AstPrim::BlockStart, b), invPInt(0, b), b));
+    out.push(invAffirmRel(AstRel::Eq, invBlkPrim(AstPrim::BlockCap, b), invPPrim(AstPrim::BlockExtent, [invBlkPrim(AstPrim::BlockOrigin, b)], b), b));
+    out.push(invAffirmRel(AstRel::Eq, invBlkPrim(AstPrim::BlockFrac, b), invBlkPrim(AstPrim::BlockFull, b), b));
+    out.push(invAffirmRel(AstRel::Eq, invBlkPrim(AstPrim::BlockCap, b), invPInt(words, b), b));
+    out.push(invAffirmRel(AstRel::Eq, invBlkPrim(AstPrim::BlockCount, b), invPInt(words, b), b));
+    out.push(invAffirmRel(AstRel::Eq, invPFilled(0, b), invPBoolLit(true, b), b));
+    if words = 2 { out.push(invAffirmRel(AstRel::Eq, invPFilled(1, b), invPBoolLit(true, b), b)); };
     return 0;
 };
 @noinline
 fn invAtomicLoad(b: &mut InvBuilder) -> Int writes(b) ~ {
-    return invCall2("intrinsic::atomicLoad64", invAtomicWordInt(invSelfField(String::fromStr("wordAddr"), b), 0, b), invEInt(4, b), b);
+    return invEPrim(AstPrim::AtomicLoad64, [invAtomicWordInt(invSelfField(String::fromStr("wordAddr"), b), 0, b), invEInt(4, b)], b);
 };
 fn invAtomicPeek(d: &InvDecl, minState: Int, b: &mut InvBuilder) -> Int writes(b) ~ {
     return invCallS(catStrS("peek", clone(d.name)).asStr(), [invVars("c", b), invVars("cur", b), minState], b);
@@ -1142,17 +1156,17 @@ fn invAtomicDecls(d: &InvDecl, out: &mut List<Int>, b: &mut InvBuilder) -> Int w
         lastRef.push(invAssignS("wa", invEFieldS(invVar(clone(tmp), b), "wordAddr", b), b));
         lastRef.push(invAssignS("wb", invEFieldS(invVar(clone(tmp), b), "wordBlk", b), b));
         lastRef.push(invNameStmt(3, tmp, b));
-        lastRef.push(invAssignS("wb", invCall3("Addr::dropValue", invSelfField(String::fromStr("wordAddr"), b), invEInt(1, b), invVars("wb", b), b), b));
-        lastRef.push(invAssignS("wb", invCall3("Addr::dropValue", invSelfField(String::fromStr("wordAddr"), b), invEInt(0, b), invVars("wb", b), b), b));
-        lastRef.push(invRet(invCall2("Addr::free", invSelfField(String::fromStr("wordAddr"), b), invVars("wb", b), b), b));
-        dropBody.push(invAssignS("prev", invCall4("intrinsic::atomicRmw64", invAtomicWordInt(invSelfField(String::fromStr("wordAddr"), b), 1, b), invEInt(2, b), invEInt(1, b), invEInt(3, b), b), b));
+        lastRef.push(invAssignS("wb", invEPrim(AstPrim::AddrDropValue, [invSelfField(String::fromStr("wordAddr"), b), invEInt(1, b), invVars("wb", b)], b), b));
+        lastRef.push(invAssignS("wb", invEPrim(AstPrim::AddrDropValue, [invSelfField(String::fromStr("wordAddr"), b), invEInt(0, b), invVars("wb", b)], b), b));
+        lastRef.push(invRet(invEPrim(AstPrim::AddrFree, [invSelfField(String::fromStr("wordAddr"), b), invVars("wb", b)], b), b));
+        dropBody.push(invAssignS("prev", invEPrim(AstPrim::AtomicRmw64, [invAtomicWordInt(invSelfField(String::fromStr("wordAddr"), b), 1, b), invEInt(2, b), invEInt(1, b), invEInt(3, b)], b), b));
         dropBody.push(invIfStmt(invERel(AstRel::Eq, invVars("prev", b), invEInt(1, b), b), lastRef, [], b));
         dropBody.push(invRet(invEInt(0, b), b));
     } else {
         invFields.push(invFieldNode(String::fromStr("wordBlk"), invBlockInt(), false, b));
         dw = invWordClauses(1, &mut invInv, b);
-        freed = invCall3("Addr::dropValue", invSelfField(String::fromStr("wordAddr"), b), invEInt(0, b), invSelfField(String::fromStr("wordBlk"), b), b);
-        dropBody.push(invRet(invCall2("Addr::free", invSelfField(String::fromStr("wordAddr"), b), freed, b), b));
+        freed = invEPrim(AstPrim::AddrDropValue, [invSelfField(String::fromStr("wordAddr"), b), invEInt(0, b), invSelfField(String::fromStr("wordBlk"), b)], b);
+        dropBody.push(invRet(invEPrim(AstPrim::AddrFree, [invSelfField(String::fromStr("wordAddr"), b), freed], b), b));
     };
     for f in invCtxFields(d, b) { invFields.push(f); };
     invStruct = invStructDef(clone(d.name), &d.tparams, invFields, invInv, b);
@@ -1160,8 +1174,8 @@ fn invAtomicDecls(d: &InvDecl, out: &mut List<Int>, b: &mut InvBuilder) -> Int w
     stateAttr = invAttr("$atomicInvariant", AstAttrArg::StrArg { v: stateName }, b);
     shareAttr = invAttr("sharedMutable", AstAttrArg::NoArg, b);
     out.push(invAttachAttrs(invStruct, [stateAttr, shareAttr], b));
-    dropFn = invAtomicGenAttr("atomicDrop", invFnDef(catSStr(catStrS("<", clone(d.name)), " as Drop>::drop"), invStr1("self"), [invSelfType(d)], Type::TInt, &d.tparams, [], [], dropBody, b), b);
-    out.push(invImplDef("Drop", clone(d.name), invImplSelfType(d), [dropFn], b));
+    dropFn = invAtomicGenAttr("atomicDrop", invFnDef(catSStr(catStrings(catSStr(catStrS("<", clone(d.name)), " as "), langTraitRef(LangItem::Drop)), ">::drop"), invStr1("self"), [invSelfType(d)], Type::TInt, &d.tparams, [], [], dropBody, b), b);
+    out.push(invImplDef(langTraitRef(LangItem::Drop), clone(d.name), invImplSelfType(d), [dropFn], b));
     peekOuts = [
         invAffirmRel(AstRel::Eq, invPRetField(0 - 1, clone(d.state), b), invAterms("cur", b), b),
         invAffirmRel(AstRel::GtEq, invPRetField(0 - 1, clone(d.state), b), invAterms("minState", b), b),
@@ -1176,14 +1190,14 @@ fn invAtomicDecls(d: &InvDecl, out: &mut List<Int>, b: &mut InvBuilder) -> Int w
     selfRef = invRefType(invSelfType(d));
     items = [];
     InvNewParts { params: newParams, tys: newTys, ins: newIns, outs: newOuts, body: newBody } = invNewParts(d, b);
-    dt = invDestructureTuple(&mut newBody, invStr2("a", "b"), invCall1("Addr::alloc", invEInt(if shared { 2 } else { 1 }, b), b), b);
-    newBody.push(invAssignS("b", invCall4("Addr::write", invVars("a", b), invEInt(0, b), invVar(clone(d.state), b), invVars("b", b), b), b));
+    dt = invDestructureTuple(&mut newBody, invStr2("$inv a", "$inv b"), invEPrim(AstPrim::AllocPair, [invEInt(if shared { 2 } else { 1 }, b)], b), b);
+    newBody.push(invAssignS("$inv b", invEPrim(AstPrim::AddrWrite, [invVars("$inv a", b), invEInt(0, b), invVar(clone(d.state), b), invVars("$inv b", b)], b), b));
     if shared {
-        newBody.push(invAssignS("b", invCall4("Addr::write", invVars("a", b), invEInt(1, b), invEInt(1, b), invVars("b", b), b), b));
-        newBody.push(invDeposit("dw", invECtor(clone(wordName), &noParams, invStr3("dummy", "wordAddr", "wordBlk"), [invEInt(0, b), invVars("a", b), invVars("b", b)], b), b));
-        newBody.push(invRet(invSelfCtor(d, invStr1("wordAddr"), [invVars("a", b)], false, b), b));
+        newBody.push(invAssignS("$inv b", invEPrim(AstPrim::AddrWrite, [invVars("$inv a", b), invEInt(1, b), invEInt(1, b), invVars("$inv b", b)], b), b));
+        newBody.push(invDeposit("$inv dw", invECtor(clone(wordName), &noParams, invStr3("dummy", "wordAddr", "wordBlk"), [invEInt(0, b), invVars("$inv a", b), invVars("$inv b", b)], b), b));
+        newBody.push(invRet(invSelfCtor(d, invStr1("wordAddr"), [invVars("$inv a", b)], false, b), b));
     } else {
-        newBody.push(invRet(invSelfCtor(d, invStr2("wordAddr", "wordBlk"), [invVars("a", b), invVars("b", b)], false, b), b));
+        newBody.push(invRet(invSelfCtor(d, invStr2("wordAddr", "wordBlk"), [invVars("$inv a", b), invVars("$inv b", b)], false, b), b));
     };
     items.push(invAtomicGenAttr("atomicNew", invFnDef(invMethodName(d, "new"), newParams, newTys, invSelfType(d), &d.tparams, newIns, newOuts, newBody, b), b));
     if shared {
@@ -1192,20 +1206,20 @@ fn invAtomicDecls(d: &InvDecl, out: &mut List<Int>, b: &mut InvBuilder) -> Int w
         ];
         dso = invCtxIdentities(d, 0 - 1, "", "self", &mut shareOuts, b);
         shareBody = [
-            invAssignS("drc", invCall4("intrinsic::atomicRmw64", invAtomicWordInt(invSelfField(String::fromStr("wordAddr"), b), 1, b), invEInt(1, b), invEInt(1, b), invEInt(0, b), b), b),
+            invAssignS("$inv drc", invEPrim(AstPrim::AtomicRmw64, [invAtomicWordInt(invSelfField(String::fromStr("wordAddr"), b), 1, b), invEInt(1, b), invEInt(1, b), invEInt(0, b)], b), b),
             invRet(invSelfCtor(d, invStr1("wordAddr"), [invSelfField(String::fromStr("wordAddr"), b)], true, b), b),
         ];
         items.push(invAtomicGenAttr("atomicShare", invFnDef(invMethodName(d, "share"), invStr1("self"), [clone(selfRef)], invSelfType(d), &d.tparams, [], shareOuts, shareBody, b), b));
         items.push(invAtomicGenAttr("atomicRawWordAddr", invFnDef(invMethodName(d, "rawWordAddr"), invStr1("self"), [clone(selfRef)], invAddrInt(), &d.tparams, [], [], [invRet(invSelfField(String::fromStr("wordAddr"), b), b)], b), b));
-        attParams = [String::fromStr("wordAddr")];
+        attParams = [String::fromStr("$inv wordAddr")];
         attTys = [invAddrInt()];
         for cn in &d.ctxNames { attParams.push(clone(cn)); };
         for ct in &d.ctxTypes { attTys.push(clone(ct)); };
         attOuts = [];
         dao = invCtxIdentities(d, 0 - 1, "", "", &mut attOuts, b);
         attBody = [
-            invAssignS("drc", invCall4("intrinsic::atomicRmw64", invAtomicWordInt(invVars("wordAddr", b), 1, b), invEInt(1, b), invEInt(1, b), invEInt(0, b), b), b),
-            invRet(invSelfCtor(d, invStr1("wordAddr"), [invVars("wordAddr", b)], false, b), b),
+            invAssignS("$inv drc", invEPrim(AstPrim::AtomicRmw64, [invAtomicWordInt(invVars("$inv wordAddr", b), 1, b), invEInt(1, b), invEInt(1, b), invEInt(0, b)], b), b),
+            invRet(invSelfCtor(d, invStr1("wordAddr"), [invVars("$inv wordAddr", b)], false, b), b),
         ];
         items.push(invAtomicGenAttr("atomicAttachShared", invFnDef(invMethodName(d, "attachShared"), attParams, attTys, invSelfType(d), &d.tparams, [], attOuts, attBody, b), b));
     };
@@ -1215,7 +1229,7 @@ fn invAtomicDecls(d: &InvDecl, out: &mut List<Int>, b: &mut InvBuilder) -> Int w
         invAssignS("cur", invAtomicLoad(b), b),
         invAssignS("c", invCtxCtor(d, true, b), b),
         invAssignS("st", invAtomicPeek(d, invVars("cur", b), b), b),
-        invDeposit("d0", invVars("st", b), b),
+        invDeposit("$inv d0", invVars("st", b), b),
         invRet(invVars("cur", b), b),
     ];
     items.push(invAtomicGenAttr("atomicLoad", invFnDef(invMethodName(d, "load"), invStr1("self"), [clone(selfRef)], Type::TInt, &d.tparams, [], loadOuts, loadBody, b), b));
@@ -1225,7 +1239,7 @@ fn invAtomicDecls(d: &InvDecl, out: &mut List<Int>, b: &mut InvBuilder) -> Int w
     dcs = invStepClauses(d, invAterms("expected", b), invAterms("desired", b), &mut casIns, b);
     casOuts = [invPAssert(invPNode(AstProof::Implies { lhs: invPRelation(AstRel::Eq, invPRetIndex(0, b), invPBoolLit(true, b), b), rhs: invPRelation(AstRel::Eq, invPRetIndex(1, b), invAterms("expected", b), b) }, b), b)];
     casBody = [];
-    cmpxchg = invCall5("intrinsic::atomicCmpXchg64", invAtomicWordInt(invSelfField(String::fromStr("wordAddr"), b), 0, b), invVars("expected", b), invVars("desired", b), invEInt(4, b), invEInt(1, b), b);
+    cmpxchg = invEPrim(AstPrim::AtomicCmpXchg64, [invAtomicWordInt(invSelfField(String::fromStr("wordAddr"), b), 0, b), invVars("expected", b), invVars("desired", b), invEInt(4, b), invEInt(1, b)], b);
     swapped = invEPrim(AstPrim::AtomicGhostSwap, [invVars("newSt", b), invVars("expected", b), invEInt(ctxCount, b)], b);
     casRet = Type::TTuple { elems: [Type::TBool, Type::TInt] };
     if ghostCount > 0 {
@@ -1250,7 +1264,7 @@ fn invAtomicDecls(d: &InvDecl, out: &mut List<Int>, b: &mut InvBuilder) -> Int w
         casBody.push(invAssignS("old", cmpxchg, b));
         won = [
             invAssignS("prevSt", swapped, b),
-            invDeposit("d0", invVars("prevSt", b), b),
+            invDeposit("$inv d0", invVars("prevSt", b), b),
             invRet(invETuple([invEBool(true, b), invVars("old", b)], b), b),
         ];
         casBody.push(invIfStmt(invERel(AstRel::Eq, invVars("old", b), invVars("expected", b), b), won, [], b));
@@ -1267,7 +1281,7 @@ fn invAtomicDecls(d: &InvDecl, out: &mut List<Int>, b: &mut InvBuilder) -> Int w
             invAssignS("cur", invAtomicLoad(b), b),
             invAssignS("c", invCtxCtor(d, true, b), b),
             invAssignS("st", invAtomicPeek(d, invVars("cur", b), b), b),
-            invDeposit("d0", invVars("st", b), b),
+            invDeposit("$inv d0", invVars("st", b), b),
             invAssignS("o", invECtor(clone(obsName), &noParams, invStr2("wordAddr", "minState"), [invSelfField(String::fromStr("wordAddr"), b), invVars("cur", b)], b), b),
             invRet(invETuple([invVars("cur", b), invVars("o", b)], b), b),
         ];
@@ -1282,7 +1296,7 @@ fn invAtomicDecls(d: &InvDecl, out: &mut List<Int>, b: &mut InvBuilder) -> Int w
             invAssignS("cur", invAtomicLoad(b), b),
             invAssignS("c", invCtxCtor(d, true, b), b),
             invAssignS("st", invAtomicPeek(d, invEFieldS(invVars("obs", b), "minState", b), b), b),
-            invDeposit("d0", invVars("st", b), b),
+            invDeposit("$inv d0", invVars("st", b), b),
             invRet(invVars("cur", b), b),
         ];
         items.push(invAtomicGenAttr("atomicLoadAfter", invFnDef(invMethodName(d, "loadAfter"), invStr2("self", "obs"), [clone(selfRef), invRefType(invPlainType(clone(obsName)))], Type::TInt, &d.tparams, laIns, laOuts, laBody, b), b));
@@ -1300,7 +1314,7 @@ fn invAtomicDecls(d: &InvDecl, out: &mut List<Int>, b: &mut InvBuilder) -> Int w
         ];
         items.push(invAtomicGenAttr("atomicIntoInner", invFnDef(invMethodName(d, "intoInner"), invStr1("self"), [invSelfType(d)], Type::TTuple { elems: [Type::TInt, invStateType(d)] }, &d.tparams, [], iiOuts, iiBody, b), b));
     };
-    out.push(invImplDef("", clone(d.name), invImplSelfType(d), items, b));
+    out.push(invImplDef(String::new(), clone(d.name), invImplSelfType(d), items, b));
     return 0;
 };
 
