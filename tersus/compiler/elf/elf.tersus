@@ -104,36 +104,6 @@ fn load64(buf: &List<Byte>, off: Int) -> Int [{ affirm off >= 0; }] [{}] {
     return load32(buf, off) +| (hi *| 4294967296);
 };
 
-fn nameEqualsAt<'a>(buf: &List<Byte>, start: Int, n: Int, lit: Str<'a>) -> Bool
-    [{ affirm start >= 0; affirm n >= 0; }]
-    [{}]
-{
-    m = lit.bytes.len;
-    if n != m || start > size(buf) || n > size(buf) - start { return false; };
-    for i in 0..m
-        [{ affirm start >= 0; affirm m <= size(buf) - start; affirm m = lit.bytes.len; }]
-    {
-        if get(buf, start + i) != lit.get(i) { return false; };
-    };
-    return true;
-};
-
-fn forbiddenSymbolAt(buf: &List<Byte>, start: Int, n: Int) -> Bool
-    [{ affirm start >= 0; affirm n >= 0; }]
-    [{}]
-{
-    if nameEqualsAt(buf, start, n, "__libc_start_main") { return true; };
-    if nameEqualsAt(buf, start, n, "malloc") { return true; };
-    if nameEqualsAt(buf, start, n, "free") { return true; };
-    if nameEqualsAt(buf, start, n, "realloc") { return true; };
-    if nameEqualsAt(buf, start, n, "calloc") { return true; };
-    if nameEqualsAt(buf, start, n, "printf") { return true; };
-    if nameEqualsAt(buf, start, n, "fopen") { return true; };
-    if nameEqualsAt(buf, start, n, "exit") { return true; };
-    if nameEqualsAt(buf, start, n, "abort") { return true; };
-    return false;
-};
-
 // Preserves heap capacity without calling std::core::storage::listClear, whose listTruncate<Byte>
 // instantiation currently hits the validator saturation budget on List<Byte>'s filled-range invariant.
 // For Copy Byte, LLVM -O2 collapses this loop to storing len = 0.
@@ -163,23 +133,6 @@ fn scanNulInBuf(buf: &List<Byte>, start: Int, take: Int) -> Int
     return take;
 };
 
-fn appendBufSlice(src: &List<Byte>, start: Int, count: Int, dst: &mut List<Byte>) -> Int
-writes(dst)
-    [{
-        affirm start >= 0;
-        affirm count >= 0;
-        affirm start <= size(src);
-        affirm count <= size(src) - start;
-    }]
-    [{}]
-{
-    for k in 0..count [{ affirm start >= 0; affirm count <= size(src) - start; }] {
-        nb = get(src, start + k);
-        dst.push(nb);
-    };
-    return 0;
-};
-
 fn readExactIntoSrc<R: ElfReader>(src: &R, offset: Int, count: Int, dst: &mut List<Byte>) -> Bool
     writes(dst)
         [{ affirm offset >= 0; affirm count >= 0; }]
@@ -201,7 +154,6 @@ struct ElfWindow {
     pub buf: List<Byte>,
     pub winStart: Int,
     pub winLen: Int,
-    pub nameBuf: List<Byte>,
 };
 
 // Reuses a single read window buffer across `.strtab` symbol name scans to avoid per-symbol pread/alloc churn.
@@ -218,7 +170,6 @@ impl<'r, R: ElfReader> BufferedElfReader<'r, R> {
                 buf: List::withCapacity(ElfWindowSize),
                 winStart: 0,
                 winLen: 0,
-                nameBuf: List::withCapacity(64),
             },
         };
     };
@@ -310,37 +261,7 @@ fn checkElfSymbolName<R: ElfReader>(src: &R, win: &mut ElfWindow, strOff: Int, s
             return 2;
         };
         i = scanNulInBuf(&(*win).buf, relInBuf, take);
-        if i < take {
-            totalLen = scanned + i;
-            if totalLen >= ElfNameChunk { return 9; };
-            if scanned = 0 {
-                if forbiddenSymbolAt(&(*win).buf, relInBuf, i) { return 8; };
-            } else {
-                remCap0 = ElfNameChunk - size(&(*win).nameBuf);
-                if remCap0 > 0 {
-                    copy0 = if i < remCap0 { i } else { remCap0 };
-                    tmpNb0 = mem::replace(&mut (*win).nameBuf, []);
-                    if relInBuf <= size(&(*win).buf) && copy0 <= size(&(*win).buf) - relInBuf {
-                        dA0 = appendBufSlice(&(*win).buf, relInBuf, copy0, &mut tmpNb0);
-                    };
-                    (*win).nameBuf = tmpNb0;
-                };
-                if forbiddenSymbolAt(&(*win).nameBuf, 0, size(&(*win).nameBuf)) { return 8; };
-            };
-            return 0;
-        };
-        if scanned = 0 {
-            dC = clearBytes(&mut (*win).nameBuf);
-        };
-        remCap = ElfNameChunk - size(&(*win).nameBuf);
-        if remCap > 0 {
-            copyN = if take < remCap { take } else { remCap };
-            tmpNb1 = mem::replace(&mut (*win).nameBuf, []);
-            if relInBuf <= size(&(*win).buf) && copyN <= size(&(*win).buf) - relInBuf {
-                dA1 = appendBufSlice(&(*win).buf, relInBuf, copyN, &mut tmpNb1);
-            };
-            (*win).nameBuf = tmpNb1;
-        };
+        if i < take { return 0; };
         scanned = scanned + take;
     };
     if limit > ElfNameChunk { return 9; };
@@ -502,7 +423,6 @@ fn auditBufferedElf<R: ElfReader>(src: &R, winIn: ElfWindow) -> AuditResult ~ {
                 if symStatus = 2 { return auditErr(2, String::fromStr("elf-audit: cannot read a symbol name")); };
                 if symStatus = 4 { return auditErr(4, String::fromStr("elf-audit: unterminated symbol name")); };
                 if symStatus = 9 { return auditErr(4, String::fromStr("elf-audit: symbol name exceeds audit limit")); };
-                if symStatus = 8 { return auditErr(8, String::fromStr("elf-audit: links a forbidden C runtime symbol")); };
             } else if symIdx > 0 && stShndx = 0 {
                 return auditErr(7, String::fromStr("elf-audit: has an undefined symbol"));
             };

@@ -119,14 +119,38 @@ fn injectCodegenAttrs(ir: &String, targetAttrs: &String, profBuild: Bool) -> Str
 struct CompileSettings { pub args: List<String>, pub targetAttrs: String, pub remarks: Bool };
 impl Clone for CompileSettings { };
 
+fn objectCompileFlags(args: &List<String>, profBuild: Bool) -> List<String> ~ {
+    flags = appendStrings([], args);
+    if profBuild { flags.push(String::fromStr("-g1")); };
+    flags.push(String::fromStr("-ffreestanding"));
+    flags.push(String::fromStr("-fno-builtin"));
+    flags.push(String::fromStr("-Wno-override-module"));
+    flags.push(String::fromStr("-c"));
+    return flags;
+};
+
+fn withSourceFilename(ir: String) -> String ~ {
+    if ir.startsWith("source_filename =") { return ir; };
+    return "source_filename = \"tersus_ir.ll\"\n".concatString(&ir);
+};
+
+// Content-keyed cache: never removes the shared destination, and a concurrent publisher of the same key may win the rename.
 fn compileIrToObject(clangPath: String, ir: String, objPath: String, optLevel: String, tmpDir: String) -> StatusOut ~ {
     if isFile(&objPath) { return statusOk(objPath); };
     settings = CompileSettings { args: [optLevel], targetAttrs: String::new(), remarks: false };
-    return compileWholeIr(&clangPath, ir, &objPath, &settings, &tmpDir, false);
+    irBase = withSourceFilename(ir);
+    tag = makeTag();
+    tmp = compileIrToTempObject(&clangPath, &irBase, &objPath, &settings, &tmpDir, &tag, false);
+    if !tmp.ok { return tmp; };
+    if !renamePath(&tmp.value, &objPath) {
+        d0 = unlinkPath(&tmp.value);
+        if !isFile(&objPath) { return statusErr("could not publish object: ".concatString(&objPath)); };
+    };
+    return statusOk(objPath);
 };
 
 fn compileWholeIr(clangPath: &String, ir: String, objPath: &String, settings: &CompileSettings, tmpDir: &String, report: Bool) -> StatusOut ~ {
-    irBase = if ir.startsWith("source_filename =") { ir } else { "source_filename = \"tersus_ir.ll\"\n".concatString(&ir) };
+    irBase = withSourceFilename(ir);
     tag = makeTag();
     return compileStagedIr(clangPath, &irBase, objPath, settings, tmpDir, &tag, report);
 };
@@ -142,14 +166,24 @@ fn clangSupportsLld(clangPath: &String) -> Bool ~ {
     return res.ok && res.code = 0;
 };
 
+// Per-build objects: a stale file at the destination is removed, never trusted, and publication must win the rename.
 fn compileStagedIr(clangPath: &String, ir: &String, objPath: &String, settings: &CompileSettings, tmpDir: &String, chunkTag: &String, report: Bool) -> StatusOut ~ {
-    if isFile(objPath) { return statusOk(clone(objPath)); };
+    if !unlinkPath(objPath) { return statusErr("could not remove stale object: ".concatString(objPath)); };
+    tmp = compileIrToTempObject(clangPath, ir, objPath, settings, tmpDir, chunkTag, report);
+    if !tmp.ok { return tmp; };
+    if renamePath(&tmp.value, objPath) { return statusOk(clone(objPath)); };
+    d0 = unlinkPath(&tmp.value);
+    return statusErr("could not publish object: ".concatString(objPath));
+};
+
+fn compileIrToTempObject(clangPath: &String, ir: &String, objPath: &String, settings: &CompileSettings, tmpDir: &String, chunkTag: &String, report: Bool) -> StatusOut ~ {
     if !ensureDir(tmpDir) { return statusErr("could not create temp dir: ".concatString(tmpDir)); };
     parent = dirName(objPath);
     if !ensureDir(&parent) { return statusErr("could not create object dir: ".concatString(&parent)); };
     irName = joinWrapStr("ir-", chunkTag, ".ll");
     irTmp = joinPath(tmpDir, &irName);
     objTmp = tmpSuffixed(objPath, chunkTag);
+    if !unlinkPath(&objTmp) { return statusErr("could not remove stale temporary object: ".concatString(&objTmp)); };
     profBuild = profileBuildEnabled();
     stagedOk = if profBuild || size(&settings.targetAttrs.bytes) > 0 {
         irWithAttrs = injectCodegenAttrs(ir, &settings.targetAttrs, profBuild);
@@ -160,12 +194,7 @@ fn compileStagedIr(clangPath: &String, ir: &String, objPath: &String, settings: 
     if !stagedOk {
         return statusErr("could not stage IR file: ".concatString(&irTmp));
     };
-    args = appendStrings([], &settings.args);
-    if profBuild { args.push(String::fromStr("-g1")); };
-    args.push(String::fromStr("-ffreestanding"));
-    args.push(String::fromStr("-fno-builtin"));
-    args.push(String::fromStr("-Wno-override-module"));
-    args.push(String::fromStr("-c"));
+    args = objectCompileFlags(&settings.args, profBuild);
     args.push(String::fromStr("-o"));
     args.push(clone(objTmp));
     args.push(clone(irTmp));
@@ -175,11 +204,7 @@ fn compileStagedIr(clangPath: &String, ir: &String, objPath: &String, settings: 
         d1 = unlinkPath(&objTmp);
         return compiled;
     };
-    if !renamePath(&objTmp, objPath) {
-        d2 = unlinkPath(&objTmp);
-        if !isFile(objPath) { return statusErr("could not publish object: ".concatString(objPath)); };
-    };
-    return statusOk(clone(objPath));
+    return statusOk(objTmp);
 };
 
 struct ChunkWork {
