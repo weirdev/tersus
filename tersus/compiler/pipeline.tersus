@@ -109,11 +109,11 @@ import compiler::stdcache {
     emptyWorkerCache,
     filterStdUnitsWithIface,
     findFirstUnloadedStdIdxCell,
-    hasWordStdMod,
     hashDirTree,
     isStdCacheReady,
     loadStdCacheFromDisk,
     markF0StdLoaded,
+    preludeRootStdMods,
     mergeCachedStdUnitsCell,
     parseFullText,
     parsedFullErr,
@@ -941,73 +941,16 @@ fn parsedFinUnitsErr(msg: String) -> ParsedFinUnits ~ {
         returnedStd: HashSet::new(), neededStd: HashSet::new()
     };
 };
-fn parseFinishedUnitsSync(parsedUnits: &List<ElaboratedUnit>, finMirs: &List<String>, hasCompilerStd: Bool, useStd: Bool, sc: &RefCell<StdLibCache>) -> ParsedFinUnits ~ {
-    let libUnits: List<LinkUnit> = [];
-    let libMirs: List<String> = [];
-    let libKeys: List<String> = [];
-    let userUnits: List<LinkUnit> = [];
-    let userMirs: List<String> = [];
-    hasCore = false;
-    coreProg = noFull();
-    coreMir = String::new();
-    let returnedStd: HashSet<String> = HashSet::new();
-    let neededStd: HashSet<String> = HashSet::new();
-    nParsed = size(parsedUnits);
-    needsPreludeScan = false;
-    for idx0 in 0..nParsed {
-        if idx0 < size(parsedUnits) {
-            u0 = &get(*parsedUnits, idx0);
-            for sm in &(*u0).loweringStd {
-                if useStd && sm.eqStr("prelude") { needsPreludeScan = true; };
-                neededStd.insertBorrowed(sm);
-            };
-        };
-    };
-    let trimmedStd: HashSet<String> = HashSet::new();
-    if needsPreludeScan {
-        qCore = "core";
-        trimmedStd.insertBorrowed(&qCore);
-        if hasWordStdMod(sc) { qWord = "word"; trimmedStd.insertBorrowed(&qWord); };
-    };
-    for idx in 0..nParsed {
-        if idx < size(parsedUnits) && idx < size(finMirs) {
-            u = &get(*parsedUnits, idx);
-            finMir = &get(*finMirs, idx);
-            fp = parseFullText(finMir);
-            if !fp.ok {
-                return parsedFinUnitsErr(fp.error);
-            };
-            if needsPreludeScan {
-                dScan = collectProgramStdModsCell(sc, &fp.program, &mut trimmedStd);
-            };
-            uChecked = fp.program.checked;
-            uLangItems = extractLangItems(&fp.program.defs);
-            if hasCompilerStd && (*u).pkg.eqStr("std") && (*u).hasSub && (*u).sub.eqStr("core") {
-                hasCore = true;
-                coreProg = fp.program;
-                coreMir = (*finMir).clone();
-            };
-            lu = LinkUnit { pkg: (*u).pkg.clone(), hasSub: (*u).hasSub, sub: (*u).sub.clone(), checked: uChecked, langItems: uLangItems };
-            if hasCompilerStd && (*u).pkg.eqStr("std") {
-                if (*u).hasSub { returnedStd.insertBorrowed(&(*u).sub); };
-                libUnits.push(lu);
-                libMirs.push((*finMir).clone());
-                libKeys.push(String::new());
-            } else {
-                userUnits.push(lu);
-                userMirs.push((*finMir).clone());
-            };
-        };
-    };
-    finalNeeded = if needsPreludeScan { trimmedStd } else { neededStd };
-    return ParsedFinUnits {
-        ok: true, error: String::new(), libUnits: libUnits, libProgs: [], libMirs: libMirs, libKeys: libKeys,
-        userUnits: userUnits, userProgs: [], userMirs: userMirs, hasCore: hasCore, coreProg: coreProg, coreMir: coreMir,
-        returnedStd: returnedStd, neededStd: finalNeeded
-    };
-};
-fn parseFinishedUnitsDirect(parsedUnits: &List<ElaboratedUnit>, finProgsIn: List<FullProgram>, hasCompilerStd: Bool, useStd: Bool, sc: &RefCell<StdLibCache>) -> ParsedFinUnits ~ {
-    finProgs = finProgsIn;
+// Finished units arrive either as in-memory programs (`direct`, from in-process E0) or as MIR text to parse.
+fn parseFinishedUnits(
+    parsedUnits: &List<ElaboratedUnit>,
+    finMirs: &List<String>,
+    finProgsIn: List<FullProgram>,
+    direct: Bool,
+    hasCompilerStd: Bool,
+    useStd: Bool,
+    sc: &RefCell<StdLibCache>
+) -> ParsedFinUnits ~ {
     let libUnits: List<LinkUnit> = [];
     let libProgs: List<FullProgram> = [];
     let libMirs: List<String> = [];
@@ -1017,63 +960,88 @@ fn parseFinishedUnitsDirect(parsedUnits: &List<ElaboratedUnit>, finProgsIn: List
     let userMirs: List<String> = [];
     hasCore = false;
     coreProg = noFull();
+    coreMir = String::new();
     let returnedStd: HashSet<String> = HashSet::new();
     let neededStd: HashSet<String> = HashSet::new();
     nParsed = size(parsedUnits);
     needsPreludeScan = false;
-    for idx0 in 0..nParsed {
-        if idx0 < size(parsedUnits) {
-            u0 = &get(*parsedUnits, idx0);
-            for sm in &(*u0).loweringStd {
-                if useStd && sm.eqStr("prelude") { needsPreludeScan = true; };
-                neededStd.insertBorrowed(sm);
-            };
+    for u0 in parsedUnits {
+        for sm in &u0.loweringStd {
+            if useStd && sm.eqStr("prelude") { needsPreludeScan = true; };
+            neededStd.insertBorrowed(sm);
         };
     };
     let trimmedStd: HashSet<String> = HashSet::new();
+    trimOk = false;
     if needsPreludeScan {
-        qCore = "core";
-        trimmedStd.insertBorrowed(&qCore);
-        if hasWordStdMod(sc) { qWord = "word"; trimmedStd.insertBorrowed(&qWord); };
+        roots = preludeRootStdMods(sc);
+        if roots is Option::Some {
+            trimmedStd = (roots as Option::Some).value;
+            trimOk = true;
+        };
     };
+    // Pop in reverse so each program moves out without a clone.
+    finProgs = finProgsIn;
     let revP: List<FullProgram> = [];
     while size(&finProgs) > 0 ~ {
-        (rem, fp) = listPopValue(finProgs);
+        (rem, fp0) = listPopValue(finProgs);
         finProgs = rem;
-        revP.push(fp);
+        revP.push(fp0);
     };
     for idx in 0..nParsed {
-        if size(&revP) > 0 {
-            (rem2, fp) = listPopValue(revP);
-            revP = rem2;
+        fp = noFull();
+        mir = String::new();
+        haveProg = false;
+        if direct {
+            if size(&revP) > 0 {
+                (rem2, fpD) = listPopValue(revP);
+                revP = rem2;
+                fp = fpD;
+                haveProg = true;
+            };
+        } else if idx < size(finMirs) {
+            finMir = &get(*finMirs, idx);
+            parsedFp = parseFullText(finMir);
+            if !parsedFp.ok {
+                return parsedFinUnitsErr(parsedFp.error);
+            };
+            fp = parsedFp.program;
+            mir = (*finMir).clone();
+            haveProg = true;
+        };
+        if haveProg && idx < size(parsedUnits) {
             u = &get(*parsedUnits, idx);
-            if needsPreludeScan {
-                dScan = collectProgramStdModsCell(sc, &fp, &mut trimmedStd);
+            if trimOk {
+                trimOk = collectProgramStdModsCell(sc, &fp, &mut trimmedStd);
             };
-            uChecked = fp.checked;
-            uLangItems = extractLangItems(&fp.defs);
-            if hasCompilerStd && (*u).pkg.eqStr("std") && (*u).hasSub && (*u).sub.eqStr("core") {
+            lu = LinkUnit { pkg: (*u).pkg.clone(), hasSub: (*u).hasSub, sub: (*u).sub.clone(), checked: fp.checked, langItems: extractLangItems(&fp.defs) };
+            isLib = hasCompilerStd && (*u).pkg.eqStr("std");
+            isCore = isLib && (*u).hasSub && (*u).sub.eqStr("core");
+            if isCore {
                 hasCore = true;
-                coreProg = clone(fp);
+                coreMir = mir.clone();
             };
-            lu = LinkUnit { pkg: (*u).pkg.clone(), hasSub: (*u).hasSub, sub: (*u).sub.clone(), checked: uChecked, langItems: uLangItems };
-            if hasCompilerStd && (*u).pkg.eqStr("std") {
+            if isLib {
                 if (*u).hasSub { returnedStd.insertBorrowed(&(*u).sub); };
                 libUnits.push(lu);
-                libProgs.push(fp);
-                libMirs.push(String::new());
+                libMirs.push(mir);
                 libKeys.push(String::new());
             } else {
                 userUnits.push(lu);
-                userProgs.push(fp);
-                userMirs.push(String::new());
+                userMirs.push(mir);
+            };
+            if direct {
+                if isCore { coreProg = clone(fp); };
+                if isLib { libProgs.push(fp); } else { userProgs.push(fp); };
+            } else if isCore {
+                coreProg = fp;
             };
         };
     };
-    finalNeeded = if needsPreludeScan { trimmedStd } else { neededStd };
+    finalNeeded = if needsPreludeScan && trimOk { trimmedStd } else { neededStd };
     return ParsedFinUnits {
         ok: true, error: String::new(), libUnits: libUnits, libProgs: libProgs, libMirs: libMirs, libKeys: libKeys,
-        userUnits: userUnits, userProgs: userProgs, userMirs: userMirs, hasCore: hasCore, coreProg: coreProg, coreMir: String::new(),
+        userUnits: userUnits, userProgs: userProgs, userMirs: userMirs, hasCore: hasCore, coreProg: coreProg, coreMir: coreMir,
         returnedStd: returnedStd, neededStd: finalNeeded
     };
 };
@@ -1398,11 +1366,8 @@ fn elaborateAndLinkWithPositions(f0: &Worker, e0: &Worker, req: String, hasCompi
 
     tFinParse = monotonicMs();
     hasProgs = finAll.hasProgs;
-    pf = if hasProgs {
-        parseFinishedUnitsDirect(&parsedUnits, finAll.progs, hasCompilerStd, useStd, sc)
-    } else {
-        parseFinishedUnitsSync(&parsedUnits, &finAll.mirs, hasCompilerStd, useStd, sc)
-    };
+    finProgs = mem::replace(&mut finAll.progs, []);
+    pf = parseFinishedUnits(&parsedUnits, &finAll.mirs, finProgs, hasProgs, hasCompilerStd, useStd, sc);
     parsedUnits = [];
     finAll = FinishUnitsOut { ok: true, error: String::new(), mirs: [], progs: [], hasProgs: false };
     ParsedFinUnits { ok: pfOk, error: pfError, libUnits: libUnits, libProgs: libProgs, libMirs: libMirs, libKeys: libKeys, userUnits: pfUserUnits, userProgs: pfUserProgs, userMirs: pfUserMirs, hasCore: hasCore, coreProg: coreProg, coreMir: coreMir, returnedStd: pfReturnedStd, neededStd: pfNeededStd } = pf;

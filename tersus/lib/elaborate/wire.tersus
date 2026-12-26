@@ -36,7 +36,16 @@ import data::defs::defs {
     modelKindIsStruct,
     wireOwnershipRole
 };
-import data::reader::reader { entryKey, transportNames };
+import data::reader::reader {
+    OwnershipFacts,
+    RoleFact,
+    entryKey,
+    noOwnershipFacts,
+    noRoleFact,
+    ownershipFactsFromNames,
+    ownershipFactsNames,
+    transportNames
+};
 
 import elaborate::builtins { substitute };
 import elaborate::check { attrTargetName, mapExtendDeclAttrs, readAstAttrs, stmtOf };
@@ -45,6 +54,7 @@ import elaborate::out { emitIn, emitName, emitNames, pushTypeTokenText, typeToke
 import elaborate::records { codecTypeAt, listItems, nameText, nodeIn };
 import elaborate::state {
     StrPair,
+    TemplateFacts,
     TyKind,
     beginTry,
     endTry,
@@ -121,6 +131,7 @@ fn wireLoadOneProtocol(st: St, iface: &AstProgram, baseId: Int, e: Int) -> St ~ 
     if !(entryValue is AstEntry::NamesEntry) { return notModelled(st, String::fromStr("ownership transport has the wrong entry kind")); };
     entry = entryValue as AstEntry::NamesEntry;
     role = nameText(&iface.nodes, entry.n);
+    if langItemFromRoleName(&role) is Option::None { return notModelled(st, catStrS("ownership transport names an unknown protocol role: ", &role)); };
     providers = transportNames(&iface.nodes, entry.ns);
     wpIdx0 = st.wireProtocols.lookupIndex(&role);
     previous = if wpIdx0 >= 0 { clone(*st.wireProtocols.valueRefAt(wpIdx0)) } else { [] };
@@ -139,10 +150,13 @@ fn wireLoadOneOwnership(st: St, iface: &AstProgram, e: Int) -> St ~ {
     if !(entryValue is AstEntry::NamesEntry) { return notModelled(st, String::fromStr("ownership transport has the wrong entry kind")); };
     entry = entryValue as AstEntry::NamesEntry;
     owner = nameText(&iface.nodes, entry.n);
-    facts = transportNames(&iface.nodes, entry.ns);
+    factNames = transportNames(&iface.nodes, entry.ns);
+    let Option::Some { value: facts } = ownershipFactsFromNames(&factNames) else {
+        return notModelled(st, catStrS("malformed checked ownership facts for ", &owner));
+    };
     woIdx = findEntryMap(&st.wireOwnership, &owner);
     if woIdx >= 0 {
-        if *st.wireOwnership.valueRefAt(woIdx) != facts { return notModelled(st, catStrS("conflicting checked ownership for ", &owner)); };
+        if ownershipFactsNames(st.wireOwnership.valueRefAt(woIdx)) != factNames { return notModelled(st, catStrS("conflicting checked ownership for ", &owner)); };
     } else {
         st.wireOwnership.insertAbsent(owner, facts);
     };
@@ -501,33 +515,33 @@ fn wireOwnLangBindings(st: St, stmts: &List<Int>) -> St ~ {
     };
     return st;
 };
-fn wireNoFacts() -> List<String> [{}] [{ affirm size(return) = 7; }] { return [String::new(), String::new(), String::new(), String::new(), String::new(), String::new(), String::new()]; };
-fn wireBaseFacts(st: &St, owner: &String) -> List<String> [{}] [{ affirm size(return) = 7; }] ~ {
+fn wireCandidateFact<'a>(st: &St, owner: &String, role: Str<'a>, method: Str<'a>) -> RoleFact ~ {
+    provider = protocolName(st, role);
+    specs = implSpecsOf(st, &provider, owner);
+    if size(provider.bytes) = 0 || size(&specs) = 0 { return noRoleFact(); };
+    spec = clone(get(&specs, 0));
+    callee = implFunctionNameStr(owner, &spec, method);
+    return RoleFact { provider: provider, callee: callee };
+};
+fn wireBaseFacts(st: &St, owner: &String) -> OwnershipFacts ~ {
     copyV = protocolStr(st, "Copy");
     copy = if !copyV.isEmpty() && st.impls.contains(StrPair { a: copyV.sub(0, copyV.bytes.len), b: owner.asStr() }) { copyV.toString() } else { String::new() };
-    facts = wireNoFacts(); facts.set(0, copy);
-    roles = ["Drop", "Clone", "Deref"];
-    methods = ["drop", "clone", "deref"];
-    for i in 0..3 [{ affirm size(facts) = 7; affirm size(roles) = 3; affirm size(methods) = 3; }] {
-        provider = protocolName(st, get(roles, i));
-        specs = implSpecsOf(st, &provider, owner);
-        if size(provider.bytes) > 0 && size(&specs) > 0 {
-            spec = clone(get(&specs, 0));
-            function = implFunctionNameStr(owner, &spec, get(methods, i));
-            facts.set(1 + 2 * i, provider);
-            facts.set(2 + 2 * i, function);
-        };
+    return OwnershipFacts {
+        copyProvider: copy,
+        dropFact: wireCandidateFact(st, owner, "Drop", "drop"),
+        cloneFact: wireCandidateFact(st, owner, "Clone", "clone"),
+        derefFact: wireCandidateFact(st, owner, "Deref", "deref")
     };
-    return facts;
 };
-fn wireSelect(st: St, t: Int, provider: &String, function0: &String) -> St ~ {
-    if size(function0.bytes) = 0 { stu1 = [String::new(), String::new()]; st.names = stu1; return st; };
-    function = clone(function0);
+// The impl a role's checked fact selects for type t: the fact itself, or none when its callee is not made for t
+fn wireSelect(st: St, t: Int, fact: &RoleFact) -> (St, RoleFact) ~ {
+    if size(fact.callee.bytes) = 0 { return (st, noRoleFact()); };
+    function = clone(fact.callee);
     tmIdx = st.templates.lookupIndex(&function);
     hasTemplate = tmIdx >= 0;
-    if !hasTemplate && !st.fns.contains(&function) { return notModelled(st, catStrS("the checked ownership target is absent: ", &function)); };
-    st = traitArguments(st, clone(provider), t);
-    if st.status != 0 { return st; };
+    if !hasTemplate && !st.fns.contains(&function) { return (notModelled(st, catStrS("the checked ownership target is absent: ", &function)), noRoleFact()); };
+    st = traitArguments(st, clone(fact.provider), t);
+    if st.status != 0 { return (st, noRoleFact()); };
     selected = String::new();
     if st.ok {
         selected = clone(function);
@@ -550,26 +564,34 @@ fn wireSelect(st: St, t: Int, provider: &String, function0: &String) -> St ~ {
             st = templateCall(st, clone(function), tm, &args);
             if st.status = 1 { st = undoTry(st, next); selected = String::new(); } else {
                 st = endTry(st);
-                if st.status != 0 { return st; };
+                if st.status != 0 { return (st, noRoleFact()); };
                 selected = firstText(&st.names);
             };
         };
     };
-    if size(selected.bytes) = 0 { stu2 = [String::new(), String::new()]; st.names = stu2; return st; };
-    stu3 = [clone(provider), selected]; st.names = stu3;
-    return st;
+    if size(selected.bytes) = 0 { return (st, noRoleFact()); };
+    return (st, RoleFact { provider: clone(fact.provider), callee: selected });
 };
 
 // The state with each role an owner's checked facts name taken by that fact's provider: a type of a module the caller
 // does not import is selected for as its module sees its own providers
-fn wireFactRoles(st: St, copyProvider: String, dropProvider: String, cloneProvider: String, derefProvider: String) -> St ~ {
+fn wireFactRoles(st: St, facts: &OwnershipFacts) -> St ~ {
     roles = clone(st.wireProtocols);
-    if size(copyProvider.bytes) > 0 { roles.insert(String::fromStr("Copy"), [copyProvider]); };
-    if size(dropProvider.bytes) > 0 { roles.insert(String::fromStr("Drop"), [dropProvider]); };
-    if size(cloneProvider.bytes) > 0 { roles.insert(String::fromStr("Clone"), [cloneProvider]); };
-    if size(derefProvider.bytes) > 0 { roles.insert(String::fromStr("Deref"), [derefProvider]); };
+    if size(facts.copyProvider.bytes) > 0 { roles.insert(String::fromStr("Copy"), [clone(facts.copyProvider)]); };
+    if size(facts.dropFact.provider.bytes) > 0 { roles.insert(String::fromStr("Drop"), [clone(facts.dropFact.provider)]); };
+    if size(facts.cloneFact.provider.bytes) > 0 { roles.insert(String::fromStr("Clone"), [clone(facts.cloneFact.provider)]); };
+    if size(facts.derefFact.provider.bytes) > 0 { roles.insert(String::fromStr("Deref"), [clone(facts.derefFact.provider)]); };
     st.wireProtocols = roles;
     return st;
+};
+fn wireFillEmpty(dst: &mut String, src: &String) -> Int writes(dst) ~ {
+    if size(&(*dst).bytes) = 0 && size(&src.bytes) > 0 { *dst = clone(*src); };
+    return 0;
+};
+fn wireFillRoleFact(dst: &mut RoleFact, src: &RoleFact) -> Int writes(dst) ~ {
+    d0 = wireFillEmpty(&mut (*dst).provider, &src.provider);
+    d1 = wireFillEmpty(&mut (*dst).callee, &src.callee);
+    return 0;
 };
 
 // (a size no use decided is kept by the lowering as it is, which the type's facts can name)
@@ -604,14 +626,14 @@ fn wireDefaulted(st: St, t: Int) -> St ~ {
     ty.args = args; dAt9 = addTyIn(&mut st, ty);
     return st;
 };
-fn mergeWireBaseFactsAt(m: &mut HashMap<String, List<String>>, idx: Int, candidate: &List<String>) -> Bool writes(m) ~ {
-    if idx < 0 || idx >= m.size() || size(candidate) != 7 { return false; };
+fn mergeWireBaseFactsAt(m: &mut HashMap<String, OwnershipFacts>, idx: Int, candidate: &OwnershipFacts) -> Int writes(m) ~ {
+    if idx < 0 || idx >= m.size() { return 0; };
     factsMut = m.valueMutAt(idx);
-    if size(factsMut) != 7 { return false; };
-    for slot in 0..7 [{ affirm size(*factsMut) = 7; affirm size(*candidate) = 7; }] {
-        if size(get(factsMut, slot).bytes) = 0 && size(get(candidate, slot).bytes) > 0 { factsMut.set(slot, clone(get(candidate, slot))); };
-    };
-    return true;
+    d0 = wireFillEmpty(&mut (*factsMut).copyProvider, &candidate.copyProvider);
+    d1 = wireFillRoleFact(&mut (*factsMut).dropFact, &candidate.dropFact);
+    d2 = wireFillRoleFact(&mut (*factsMut).cloneFact, &candidate.cloneFact);
+    d3 = wireFillRoleFact(&mut (*factsMut).derefFact, &candidate.derefFact);
+    return 0;
 };
 fn wireComplete(st: St) -> St ~ {
     original = takeTE(&mut st);
@@ -621,12 +643,9 @@ fn wireComplete(st: St) -> St ~ {
     for gi in 0..st.generics.size() { e = st.generics.entryRef(gi); if !st.types.contains(&(*e).key) { bases.push(clone((*e).key)); }; };
     for owner in &bases {
         candidate = wireBaseFacts(&st, owner);
-        if size(&candidate) != 7 { return notModelled(st, String::fromStr("ownership facts must have seven names")); };
         woIdx = findEntryMap(&st.wireOwnership, owner);
         if woIdx >= 0 {
-            if !mergeWireBaseFactsAt(&mut st.wireOwnership, woIdx, &candidate) {
-                return notModelled(st, String::fromStr("ownership facts must have seven names"));
-            };
+            dM = mergeWireBaseFactsAt(&mut st.wireOwnership, woIdx, &candidate);
         } else {
             st.wireOwnership.insertAbsent(clone(owner), candidate);
         };
@@ -667,10 +686,9 @@ fn wireComplete(st: St) -> St ~ {
             };
             owner = rawInstanceName(&st, t);
             if !checked.contains(&owner) && seen.insertBorrowed(&owner) {
-                st = wireFactsOf(st, t);
+                (st, wFacts) = wireFactsOf(st, t);
                 if st.status != 0 { return st; };
-                wNames = takeNames(&mut st);
-                st.wireOwnership.insert(owner, wNames);
+                st.wireOwnership.insert(owner, wFacts);
             };
         };
         i = i + 1;
@@ -901,17 +919,15 @@ fn wireGround(st: &St, t: Int) -> Bool ~ {
     return true;
 };
 
-// The checked facts of a type (st.names, seven names), each role selected as its declaration's candidate impl gives it;
-// st.ok is whether every role with a candidate impl was selected
-fn wireFactsOf(st: St, t: Int) -> St ~ {
+// The checked facts of a type, each role selected as its declaration's candidate impl gives it; st.ok is whether every
+// role with a candidate impl was selected
+fn wireFactsOf(st: St, t: Int) -> (St, OwnershipFacts) ~ {
     ty = tyAt(&st, t);
     woIdx = st.wireOwnership.lookupIndex(&ty.name);
     facts = if woIdx >= 0 { clone(*st.wireOwnership.valueRefAt(woIdx)) } else { wireBaseFacts(&st, &ty.name) };
-    if size(facts) != 7 { return notModelled(st, String::fromStr("ownership facts must have seven names")); };
     callerRoles = clone(st.wireProtocols);
-    st = wireFactRoles(st, clone(get(facts, 0)), clone(get(facts, 1)), clone(get(facts, 3)), clone(get(facts, 5)));
-    complete = true;
-    copyProvider = clone(get(facts, 0));
+    st = wireFactRoles(st, &facts);
+    copyProvider = clone(facts.copyProvider);
     if size(copyProvider.bytes) > 0 {
         copyNext = st.next;
         st = beginTry(st);
@@ -921,26 +937,25 @@ fn wireFactsOf(st: St, t: Int) -> St ~ {
             copyProvider = String::new();
         } else {
             st = endTry(st);
-            if st.status != 0 { return st; };
+            if st.status != 0 { return (st, facts); };
             // Copy is a marker trait with no callee function; leaving it unset under a template's
             // weaker bounds must not drop the type's Drop/Clone/Deref checked facts row.
             if !st.ok { copyProvider = String::new(); };
         };
     };
-    facts.set(0, copyProvider);
-    for slot in 0..3 [{ affirm size(facts) = 7; }] {
-        provider = get(facts, 1 + 2 * slot);
-        function = get(facts, 2 + 2 * slot);
-        st = wireSelect(st, t, &provider, &function);
-        if st.status != 0 { return st; };
-        selected = takeNames(&mut st);
-        if size(selected) != 2 { return notModelled(st, String::fromStr("ownership selection did not return a provider and callee")); };
-        if slot = 0 && size(function.bytes) > 0 && size(get(selected, 1).bytes) = 0 { complete = false; };
-        facts.set(1 + 2 * slot, clone(get(selected, 0)));
-        facts.set(2 + 2 * slot, clone(get(selected, 1)));
-    };
-    st.wireProtocols = callerRoles; st.names = facts; st.ok = complete;
-    return st;
+    facts.copyProvider = copyProvider;
+    (st, dropSel) = wireSelect(st, t, &facts.dropFact);
+    if st.status != 0 { return (st, facts); };
+    complete = size(facts.dropFact.callee.bytes) = 0 || size(dropSel.callee.bytes) > 0;
+    facts.dropFact = dropSel;
+    (st, cloneSel) = wireSelect(st, t, &facts.cloneFact);
+    if st.status != 0 { return (st, facts); };
+    facts.cloneFact = cloneSel;
+    (st, derefSel) = wireSelect(st, t, &facts.derefFact);
+    if st.status != 0 { return (st, facts); };
+    facts.derefFact = derefSel;
+    st.wireProtocols = callerRoles; st.ok = complete;
+    return (st, facts);
 };
 
 // The facts, under a function with bounds' own bounds, of the types its checked body has that name its type
@@ -950,6 +965,10 @@ fn wireTemplateFacts(st: St, template: &String, types: &List<Int>) -> St ~ {
     te = takeTE(&mut st);
     names = takeNames(&mut st);
     okBefore = st.ok;
+    let known: HashSet<String> = HashSet::new();
+    for row in &st.templateFacts {
+        if row.template = *template { known.insertBorrowed(&row.owner); };
+    };
     for t0 in types {
         dP4v7 = zonk(&mut st, t0);
         t = st.ty;
@@ -958,30 +977,34 @@ fn wireTemplateFacts(st: St, template: &String, types: &List<Int>) -> St ~ {
         // that declares it: its checked row, or this unit's own declaration)
         if ty.kind = TyKind::Named && wireGenericIn(&st, t) && !wireUnknownIn(&st, t) && (st.wireOwnership.contains(&ty.name) || st.ownTypes.contains(&ty.name)) {
             owner = typeTokenText(&st, t);
-            known = false;
-            i = 0;
-            while i <= size(st.templateFacts) - 9
-                [{ affirm i >= 0; }]
-                shrinks size(st.templateFacts) - i
-            {
-                if get(st.templateFacts, i) = clone(template) && get(st.templateFacts, i + 1) = clone(owner) { known = true; };
-                i = i + 9;
-            };
-            if !known {
-                st = wireFactsOf(st, t);
+            if !known.contains(&owner) {
+                (st, rowFacts) = wireFactsOf(st, t);
                 if st.status != 0 { return st; };
                 if st.ok {
-                    row = [clone(template), owner];
-                    for f in &st.names { row.push(clone(f)); };
-                    out = clone(st.templateFacts);
-                    for f in &row { out.push(clone(f)); };
-                    st.templateFacts = out;
+                    known.insertBorrowed(&owner);
+                    st.templateFacts.push(TemplateFacts { template: clone(template), owner: owner, facts: rowFacts });
                 };
             };
         };
     };
     st.te = te; st.names = names; st.ok = okBefore;
     return st;
+};
+// The `boundedfacts TEMPLATE OWNER` + seven-name lines of wireTemplateFacts' rows, as the lowered unit writes them
+fn wireBoundedFactLines(st: &St) -> List<String> ~ {
+    let lines: List<String> = List::withCapacity(size(&st.templateFacts));
+    for row in &st.templateFacts {
+        line = String::fromStr("boundedfacts ");
+        d0 = pushQuotedBytes(&mut line, &row.template);
+        d1 = line.pushStr(&row.owner);
+        names = ownershipFactsNames(&row.facts);
+        for f in &names {
+            d2 = line.pushByte(toByte(32));
+            d3 = pushQuotedBytes(&mut line, f);
+        };
+        lines.push(line);
+    };
+    return lines;
 };
 fn wireDeclared(st: &St, name: &String) -> Bool ~ { return st.types.contains(name) || st.generics.contains(name); };
 fn wireUnknownIn(st: &St, t: Int) -> Bool ~ {
@@ -1017,6 +1040,17 @@ fn wireEntries(st: St, values: &HashMap<String, List<String>>) -> St ~ {
     };
     return st;
 };
+// The ownership facts as the transport carries them, seven names per owner
+fn wireOwnershipNames(facts: &HashMap<String, OwnershipFacts>) -> HashMap<String, List<String>> ~ {
+    out = HashMap::withCapacity(facts.size());
+    for i in 0..facts.size() {
+        if i < facts.size() {
+            e = facts.entryRef(i);
+            out.insert(clone((*e).key), ownershipFactsNames(&(*e).value));
+        };
+    };
+    return out;
+};
 fn wireWrapInterface(st: St, base: Int) -> St ~ {
     node = nodeIn(&st.nodes, base);
     if !(node is AstNode::Interface) { return notModelled(st, String::fromStr("checked interface ownership has no interface root")); };
@@ -1043,7 +1077,7 @@ fn wireWrapInterface(st: St, base: Int) -> St ~ {
     for owner in &owners {
         woIdx = st.wireOwnership.lookupIndex(owner);
         if woIdx < 0 { return notModelled(st, String::fromStr("checked interface declaration has no ownership verdict")); };
-        facts.insert(clone(owner), clone(*st.wireOwnership.valueRefAt(woIdx)));
+        facts.insert(clone(owner), ownershipFactsNames(st.wireOwnership.valueRefAt(woIdx)));
     };
     st = wireEntries(st, &facts);
     ndEm9 = AstNode::OwnershipInterface { base: base, protocols: protocols, ownership: st.nid }; dEm9 = emitIn(&mut st, ndEm9);
