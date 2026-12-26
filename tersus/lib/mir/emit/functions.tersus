@@ -41,18 +41,21 @@ import mir::emit::types {
     sharedType,
     sigIndex,
     slotsIn,
-    typeHasInteriorMut
+    typeHasInteriorMut,
+    Gen,
+    failG,
+    newGen,
+    withLocalEmitInfo,
+    withPeekPtrs
 };
 import mir::emit::values {
     ConstPool,
-    Gen,
     appendDebugLocation,
     blockLabel,
     copyWords,
     dataBase,
     emit,
     entryTemp,
-    failG,
     ins,
     isPeekPtr,
     label,
@@ -60,13 +63,10 @@ import mir::emit::values {
     localAddress,
     memcpyText,
     needsCloneDispatch,
-    newGen,
     operandLocalType,
     operandValue,
     slot,
     typeText,
-    withLocalEmitInfo,
-    withPeekPtrs,
     zeroOf
 };
 import mir::reader::reader {
@@ -228,7 +228,9 @@ fn callWithFree(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &Fu
                 if isAggregate(wanted) {
                     argVal = v;
                 } else {
-                    room = entryTemp(g, slotsIn(cx, wanted), layoutIn(cx, wanted).align);
+                    nSlots = slotsIn(g, cx, wanted);
+                    lay = layoutIn(g, cx, wanted);
+                    room = entryTemp(g, nSlots, lay.align);
                     text = typeText(g, wanted);
                     ds = emit(g, llvmStoreText("store ", &text, &v, &room));
                     argVal = room;
@@ -238,15 +240,17 @@ fn callWithFree(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &Fu
             address = operandValue(g, pool, cx, f, given.ty, argument);
             if !isAggregate(wanted) {
                 argVal = loadAt(g, wanted, &address);
-            } else if isRegAggregate(cx, wanted) {
-                argVal = ins(g, "rv", llvmLoadText(regAggregateText(cx, wanted), &address));
+            } else if isRegAggregate(g, cx, wanted) {
+                regText = regAggregateText(g, cx, wanted);
+                argVal = ins(g, "rv", llvmLoadText(regText, &address));
             } else {
                 argVal = address;
             };
         } else {
             v = operandValue(g, pool, cx, f, wanted, argument);
-            if isRegAggregate(cx, wanted) {
-                argVal = ins(g, "rv", llvmLoadText(regAggregateText(cx, wanted), &v));
+            if isRegAggregate(g, cx, wanted) {
+                regText = regAggregateText(g, cx, wanted);
+                argVal = ins(g, "rv", llvmLoadText(regText, &v));
             } else {
                 argVal = v;
             };
@@ -261,8 +265,8 @@ fn callWithFree(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &Fu
         [{ affirm j >= 0; affirm j <= size(values); affirm j <= size(argTypes); }] ~ {
         if j < size(ptrs) && get(ptrs, j) {
             arguments.push("ptr ".thenString(get(values, j)));
-        } else if isRegAggregate(cx, get(argTypes, j)) {
-            arguments.push(regAggregateText(cx, get(argTypes, j)).concatStr(" ").then(get(values, j)));
+        } else if isRegAggregate(g, cx, get(argTypes, j)) {
+            arguments.push(regAggregateText(g, cx, get(argTypes, j)).concatStr(" ").then(get(values, j)));
         } else {
             at = typeText(g, get(argTypes, j));
             arguments.push(at.thenStr(" ").then(get(values, j)));
@@ -270,8 +274,8 @@ fn callWithFree(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &Fu
         j = j + 1;
     };
     result = typeText(g, returnType);
-    if isRegAggregate(cx, returnType) {
-        rt = regAggregateText(cx, returnType);
+    if isRegAggregate(g, cx, returnType) {
+        rt = regAggregateText(g, cx, returnType);
         rv = ins(g, "c", llvmCallText(rt.asStr(), target, &arguments));
         d0 = emit(g, llvmStoreText("store ", &rt, &rv, slot(dest)));
         return finishCall(g, freeEnv, entry && dest = 0, next);
@@ -289,12 +293,15 @@ fn callWithFree(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &Fu
             };
         };
         if aliasesDest {
-            room = entryTemp(g, slotsIn(cx, returnType), layoutIn(cx, returnType).align);
+            nSlots = slotsIn(g, cx, returnType);
+            lay = layoutIn(g, cx, returnType);
+            room = entryTemp(g, nSlots, lay.align);
             all = noStrings();
             all.push("ptr ".thenString(&room));
             for a in arguments { all.push(clone(a)); };
             d0 = emit(g, llvmCallText("void", target, &all));
-            d1 = copyWords(g, slot(dest), &room, bytesIn(cx, returnType));
+            nBytes = bytesIn(g, cx, returnType);
+            d1 = copyWords(g, slot(dest), &room, nBytes);
         } else {
             all = noStrings();
             all.push("ptr ".thenString(slot(dest)));
@@ -385,13 +392,14 @@ fn emitTerminator(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &
     if !f.hasReturn { return emit(g, String::fromStr("ret void")); };
     ty = f.returns;
     if isAggregate(ty) {
-        if !entry && isRegAggregate(cx, ty) {
-            rt = regAggregateText(cx, ty);
+        if !entry && isRegAggregate(g, cx, ty) {
+            rt = regAggregateText(g, cx, ty);
             v = ins(g, "v", llvmLoadText(&rt, slot(0)));
             return emit(g, "ret ".thenString(&rt).concatStr(" ").then(&v));
         };
         if returnSlotDirect(entry, f) { return emit(g, String::fromStr("ret void")); };
-        dc = copyWords(g, String::fromStr("%ret"), slot(0), bytesIn(cx, ty));
+        nBytes = bytesIn(g, cx, ty);
+        dc = copyWords(g, String::fromStr("%ret"), slot(0), nBytes);
         if entry {
             returned = ins(g, "f", String::fromStr("load i1, ptr %returned"));
             return emit(g, "ret i1 ".thenString(&returned));
@@ -515,13 +523,13 @@ fn isAddressablePeekRv(cx: &Ctx, f: &Function, dest: Int, rv: &Rvalue) -> Bool ~
     };
     return false;
 };
-fn computePeekPtrLocals(cx: &Ctx, f: &Function) -> List<Bool> ~ {
+fn computePeekPtrLocals(g: &mut Gen, cx: &Ctx, f: &Function) -> List<Bool> ~ {
     span = localSpan(&f.locals);
     if span <= 1 { return []; };
     ok = makeBools(span, false);
     hasPeek = makeBools(span, false);
     for d in &f.locals {
-        if d.id > 0 && d.id < span && isAggregate(&d.ty) && bytesIn(cx, &d.ty) > 0 {
+        if d.id > 0 && d.id < span && isAggregate(&d.ty) && bytesIn(g, cx, &d.ty) > 0 {
             ok = safeSetBool(ok, d.id, true);
         };
     };
@@ -758,9 +766,10 @@ fn emitBody(cx: &Ctx, entry: Bool, f: &Function, pool: &mut ConstPool) -> Gen ~ 
     return emitBodyWithDebug(cx, entry, f, pool, &mut dbg, 0 - 1, 0 - 1);
 };
 fn emitBodyWithDebug(cx: &Ctx, entry: Bool, f: &Function, pool: &mut ConstPool, dbg: &mut DebugInfo, scope: Int, unknown: Int) -> Gen ~ {
-    peekPtrs = computePeekPtrLocals(cx, f);
+    g = newGen(f.name);
+    peekPtrs = computePeekPtrLocals(&mut g, cx, f);
     linfo = computeLocalEmitInfo(cx, f, &peekPtrs);
-    g = withLocalEmitInfo(withPeekPtrs(newGen(f.name), peekPtrs), linfo.usedLocals, linfo.ssaLocals);
+    g = withLocalEmitInfo(withPeekPtrs(g, peekPtrs), linfo.usedLocals, linfo.ssaLocals);
     if size(f.blocks) = 0 { return g; };
     bspan = blockSpan(&f.blocks);
     bpos = blockPosMap(&f.blocks, bspan);
@@ -912,8 +921,12 @@ fn failedInFn(f: &Function, message: &String) -> FnOut [{}] [{}] {
 };
 
 // What a local takes in the frame: a word, or for a value held inline all the words it is made of
-fn storageText(cx: &Ctx, t: &Type) -> Res ~ {
-    if isAggregate(t) { return Res { ok: true, text: "[".thenString(showInt(slotsIn(cx, t))).concatStr(" x i64]").concatStr(allocaAlign(layoutIn(cx, t).align)) }; };
+fn storageText(g: &mut Gen, cx: &Ctx, t: &Type) -> Res ~ {
+    if isAggregate(t) {
+        nSlots = slotsIn(g, cx, t);
+        align = layoutIn(g, cx, t).align;
+        return Res { ok: true, text: "[".thenString(showInt(nSlots)).concatStr(" x i64]").concatStr(allocaAlign(align)) };
+    };
     r = llvmType(t);
     if r is Result::Err { return Res { ok: false, text: (r as Result::Err).error }; };
     return Res { ok: true, text: (r as Result::Ok).value.toString() };
@@ -949,10 +962,10 @@ fn externDeclaration(cx: &Ctx, f: &Function) -> FnOut ~ {
 fn isInteriorMutRefType(cx: &Ctx, t: &Type) -> Bool ~ {
     return typeHasInteriorMut(cx, t);
 };
-fn ptrParamAttrs<'a>(cx: &Ctx, t: &Type, extra: Str<'a>) -> String ~ {
+fn ptrParamAttrs<'a>(g: &mut Gen, cx: &Ctx, t: &Type, extra: Str<'a>) -> String ~ {
     target = clone(t);
     if target is Type::TRef || target is Type::TMutRef { target = refTargetOf(target); };
-    l = layoutIn(cx, target);
+    l = layoutIn(g, cx, target);
     cap = if l.size > 0 && l.align > 0 { extra.bytes.len +| 48 } else { extra.bytes.len +| 12 };
     if cap < 0 { cap = 0; };
     out = String { bytes: List::withCapacity(cap) };
@@ -970,7 +983,7 @@ fn ptrParamAttrs<'a>(cx: &Ctx, t: &Type, extra: Str<'a>) -> String ~ {
 
 // Local leaf purity check (only when function has no calls):
 // 2 = memory(none), 1 = memory(read), 0 = impure
-fn leafRvaluePurity(cx: &Ctx, f: &Function, rv: &Rvalue, destLocal: Int, isPeek: Bool) -> Int ~ {
+fn leafRvaluePurity(g: &mut Gen, cx: &Ctx, f: &Function, rv: &Rvalue, destLocal: Int, isPeek: Bool) -> Int ~ {
     reads = false;
     if rv is Rvalue::PackClosure { return 0; };
     if rv is Rvalue::AsVariant {
@@ -989,10 +1002,10 @@ fn leafRvaluePurity(cx: &Ctx, f: &Function, rv: &Rvalue, destLocal: Int, isPeek:
         else if co is Operand::Move { cl = (co as Operand::Move).local; };
         if cl >= 0 {
             lt = localTypeOf(f, cl);
-            if lt.ok && needsCloneDispatch(cx, &lt.ty) { return 0; };
+            if lt.ok && needsCloneDispatch(g, cx, &lt.ty) { return 0; };
         };
         dt = localTypeOf(f, destLocal);
-        if dt.ok && needsCloneDispatch(cx, &dt.ty) { return 0; };
+        if dt.ok && needsCloneDispatch(g, cx, &dt.ty) { return 0; };
     };
     if rv is Rvalue::ListOp {
         op = (rv as Rvalue::ListOp).op;
@@ -1026,7 +1039,7 @@ fn leafRvaluePurity(cx: &Ctx, f: &Function, rv: &Rvalue, destLocal: Int, isPeek:
     return if reads { 1 } else { 2 };
 };
 
-fn leafPurity(cx: &Ctx, f: &Function) -> Int ~ {
+fn leafPurity(g: &mut Gen, cx: &Ctx, f: &Function) -> Int ~ {
     if size(f.mutBorrowed) > 0 { return 0; };
     reads = size(f.borrowed) > 0;
     for p in &f.params {
@@ -1035,7 +1048,7 @@ fn leafPurity(cx: &Ctx, f: &Function) -> Int ~ {
             if dropSelfInPlace(cx, f, p) { return 0; };
             if lt.ty is Type::TMutRef { return 0; };
             if (lt.ty is Type::TRef || hasInt(f.borrowed, p)) && isInteriorMutRefType(cx, &lt.ty) { return 0; };
-            if lt.ty is Type::TRef || (isAggregate(lt.ty) && !isRegAggregate(cx, lt.ty)) { reads = true; };
+            if lt.ty is Type::TRef || (isAggregate(lt.ty) && !isRegAggregate(g, cx, lt.ty)) { reads = true; };
         };
     };
     for blk in &f.blocks {
@@ -1045,15 +1058,15 @@ fn leafPurity(cx: &Ctx, f: &Function) -> Int ~ {
             if st is Statement::Drop {
                 dl = (st as Statement::Drop).local;
                 lt = localTypeOf(f, dl);
-                if lt.ok && ownsIn(cx, lt.ty) { return 0; };
+                if lt.ok && ownsIn(g, cx, lt.ty) { return 0; };
             };
             purity = 2;
             if st is Statement::Assign {
                 a = st as Statement::Assign;
-                purity = leafRvaluePurity(cx, f, &a.rv, a.local, false);
+                purity = leafRvaluePurity(g, cx, f, &a.rv, a.local, false);
             } else if st is Statement::Peek {
                 pk = st as Statement::Peek;
-                purity = leafRvaluePurity(cx, f, &pk.rv, pk.local, true);
+                purity = leafRvaluePurity(g, cx, f, &pk.rv, pk.local, true);
             };
             if purity = 0 { return 0; };
             if purity = 1 { reads = true; };
@@ -1095,6 +1108,8 @@ fn llvmParamStore(ty: &String, id: Int) -> String ~ {
 };
 
 fn emitFunctionWithDebug(cx: &Ctx, entry: Bool, symbol: &String, f: &Function, pool: &mut ConstPool, inlineGlobals: Bool, dbg: &mut DebugInfo) -> FnOut ~ {
+    // Collects the first layout failure of the signature and frame; the body has its own.
+    sg = newGen(f.name);
     ptexts = noStrings();
     for p in f.params {
         lt = localTypeOf(f, p);
@@ -1110,12 +1125,12 @@ fn emitFunctionWithDebug(cx: &Ctx, entry: Bool, symbol: &String, f: &Function, p
         valueType = (r as Result::Ok).value;
     };
     returnsAggregate = f.hasReturn && isAggregate(f.returns);
-    returnsRegAgg = !entry && returnsAggregate && isRegAggregate(cx, f.returns);
+    returnsRegAgg = !entry && returnsAggregate && isRegAggregate(&mut sg, cx, f.returns);
     returnsSret = returnsAggregate && !returnsRegAgg;
     // (small 8-byte-aligned 1..3-word aggregates return in registers as [N x i64]; larger aggregates use sret)
     returnType = valueType.toString();
     if returnsRegAgg {
-        returnType = regAggregateText(cx, f.returns);
+        returnType = regAggregateText(&mut sg, cx, f.returns);
     } else if returnsSret {
         if entry { returnType = String::fromStr("i1"); } else { returnType = String::fromStr("void"); };
     } else {
@@ -1123,7 +1138,7 @@ fn emitFunctionWithDebug(cx: &Ctx, entry: Bool, symbol: &String, f: &Function, p
     };
     localTexts = noStrings();
     for d in f.locals {
-        r = storageText(cx, d.ty);
+        r = storageText(&mut sg, cx, d.ty);
         if !r.ok { return failedInFn(f, &r.text); };
         localTexts.push(r.text);
     };
@@ -1135,7 +1150,7 @@ fn emitFunctionWithDebug(cx: &Ctx, entry: Bool, symbol: &String, f: &Function, p
     directRet = returnsSret && returnSlotDirect(entry, f);
     params = noStrings();
     if returnsSret {
-        sretAttrs = ptrParamAttrs(cx, f.returns, "noalias writeonly");
+        sretAttrs = ptrParamAttrs(&mut sg, cx, f.returns, "noalias writeonly");
         if directRet { params.push(sretAttrs.concatStr(" %l.0")); } else { params.push(sretAttrs.concatStr(" %ret")); };
     };
     usesRefAddr = fnUsesRefAddr(f);
@@ -1145,25 +1160,25 @@ fn emitFunctionWithDebug(cx: &Ctx, entry: Bool, symbol: &String, f: &Function, p
         p = get(f.params, i);
         lt = localTypeOf(f, p);
         if hasInt(f.mutBorrowed, p) {
-            if lt.ok { params.push(appendArgSlot(ptrParamAttrs(cx, lt.ty, "noalias"), " %l.", p)); }
+            if lt.ok { params.push(appendArgSlot(ptrParamAttrs(&mut sg, cx, lt.ty, "noalias"), " %l.", p)); }
             else { params.push("ptr noalias nonnull ".thenString(slot(p))); };
         } else if dropSelfInPlace(cx, f, p) {
-            if lt.ok { params.push(appendArgSlot(ptrParamAttrs(cx, lt.ty, ""), " %l.", p)); }
+            if lt.ok { params.push(appendArgSlot(ptrParamAttrs(&mut sg, cx, lt.ty, ""), " %l.", p)); }
             else { params.push("ptr nonnull ".thenString(slot(p))); };
         } else if hasInt(f.borrowed, p) {
             noReadonly = usesRefAddr || (lt.ok && isInteriorMutRefType(cx, &lt.ty));
             extra = if noReadonly { "" } else { "readonly" };
-            if lt.ok { params.push(appendArgSlot(ptrParamAttrs(cx, lt.ty, extra), " %l.", p)); }
+            if lt.ok { params.push(appendArgSlot(ptrParamAttrs(&mut sg, cx, lt.ty, extra), " %l.", p)); }
             else if noReadonly { params.push("ptr nonnull ".thenString(slot(p))); }
             else { params.push("ptr readonly nonnull ".thenString(slot(p))); };
         } else {
-            if lt.ok && isRegAggregate(cx, lt.ty) {
-                params.push(appendArgSlot(regAggregateText(cx, lt.ty), " %p.", p));
+            if lt.ok && isRegAggregate(&mut sg, cx, lt.ty) {
+                params.push(appendArgSlot(regAggregateText(&mut sg, cx, lt.ty), " %p.", p));
             } else if lt.ok && isAggregate(lt.ty) {
-                params.push(appendArgSlot(ptrParamAttrs(cx, lt.ty, "readonly"), " %p.", p));
+                params.push(appendArgSlot(ptrParamAttrs(&mut sg, cx, lt.ty, "readonly"), " %p.", p));
             } else if lt.ok && (lt.ty is Type::TRef || lt.ty is Type::TMutRef) {
                 extra = if lt.ty is Type::TMutRef { "noalias" } else if usesRefAddr || isInteriorMutRefType(cx, &lt.ty) { "" } else { "readonly" };
-                params.push(appendArgSlot(ptrParamAttrs(cx, lt.ty, extra), " %p.", p));
+                params.push(appendArgSlot(ptrParamAttrs(&mut sg, cx, lt.ty, extra), " %p.", p));
             } else {
                 params.push(appendArgSlot(clone(get(ptexts, i)), " noundef %p.", p));
             };
@@ -1187,7 +1202,7 @@ fn emitFunctionWithDebug(cx: &Ctx, entry: Bool, symbol: &String, f: &Function, p
         };
     };
     if !entry && !returnsSret {
-        pur = leafPurity(cx, f);
+        pur = leafPurity(&mut sg, cx, f);
         if pur = 2 { fnAttrs = String::fromStr("nounwind memory(none)"); }
         else if pur = 1 { fnAttrs = String::fromStr("nounwind memory(read)"); };
     };
@@ -1242,10 +1257,10 @@ fn emitFunctionWithDebug(cx: &Ctx, entry: Bool, symbol: &String, f: &Function, p
         // (small 1..3-word aggregates arrive by value in registers; larger ones arrive by address)
         if lt.ok {
             if !lentInline(cx, f, p) {
-                if isRegAggregate(cx, lt.ty) {
-                    lines.push(llvmParamStore(regAggregateText(cx, lt.ty), p));
+                if isRegAggregate(&mut sg, cx, lt.ty) {
+                    lines.push(llvmParamStore(regAggregateText(&mut sg, cx, lt.ty), p));
                 } else if isAggregate(lt.ty) {
-                    lines.push("    ".thenString(memcpyText(slot(p), "%p.".thenString(showInt(p)), bytesIn(cx, lt.ty))));
+                    lines.push("    ".thenString(memcpyText(slot(p), "%p.".thenString(showInt(p)), bytesIn(&mut sg, cx, lt.ty))));
                 } else {
                     lines.push(llvmParamStore(get(ptexts, k), p));
                 };
@@ -1269,6 +1284,7 @@ fn emitFunctionWithDebug(cx: &Ctx, entry: Bool, symbol: &String, f: &Function, p
     if !cx.internalizeExports {
         lines.push(String::fromStr("; @tersus-fn-end"));
     };
+    if size(&sg.error.bytes) > 0 { return failedInFn(f, &sg.error); };
     newest = noTypes();
     m = size(body.types);
     while m > 0 [{ affirm m >= 0; affirm m <= size(body.types); }] shrinks m {

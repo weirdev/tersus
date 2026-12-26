@@ -35,8 +35,7 @@ impl Clone for AbiLayout { };
 enum LayoutVisit { Active, Done { shape: AbiLayout } };
 impl Clone for LayoutVisit { };
 struct LayoutGraph {
-    pub checked: Bool,
-    // Lenient resolution like `checked = false`, but overflow and inline cycles fail instead of wrapping or recursing.
+    // Lenient name resolution (an unknown name takes one word), but overflow and inline cycles fail.
     pub bounded: Bool,
     pub index: HashMap<String, Int>,
     pub variantOwners: HashMap<String, Int>,
@@ -45,18 +44,15 @@ struct LayoutGraph {
     pub error: String,
 };
 
-fn layoutGraph(types: &List<TypeDecl>, checked: Bool) -> LayoutGraph ~ {
+fn layoutGraph(types: &List<TypeDecl>) -> LayoutGraph ~ {
     let index: HashMap<String, Int> = HashMap::new();
-    if checked {
-        for i in 0..size(types) { index.insertIfAbsent(declName(get(types, i)), i); };
-    };
-    return LayoutGraph { checked: checked, bounded: false, index: index, variantOwners: HashMap::new(), visited: HashMap::new(), pending: [], error: String::new() };
+    for i in 0..size(types) { index.insertIfAbsent(declName(get(types, i)), i); };
+    return LayoutGraph { bounded: false, index: index, variantOwners: HashMap::new(), visited: HashMap::new(), pending: [], error: String::new() };
 };
 
 // Reusable across queries: only completed layouts are memoized, so a failed walk leaves no entry behind.
 fn boundedLayoutGraph(types: &List<TypeDecl>) -> LayoutGraph ~ {
-    g = layoutGraph(types, true);
-    g.checked = false;
+    g = layoutGraph(types);
     g.bounded = true;
     for di in 0..size(types) {
         td = &get(*types, di);
@@ -86,8 +82,12 @@ fn boundedDeclIndex(types: &List<TypeDecl>, t: &Type, g: &LayoutGraph) -> Int ~ 
     return g.index.lookup(&n.text, 0 - 1);
 };
 
-fn layoutRoundUp(n: Int, a: Int, checked: Bool) -> Option<Int> ~ {
-    if !checked { return Option::Some { value: roundUp(n, a) }; };
+// A graph that resolves no declaration: register flattening then reads no memoized zero-size layouts.
+fn emptyLayoutGraph() -> LayoutGraph ~ {
+    return LayoutGraph { bounded: false, index: HashMap::new(), variantOwners: HashMap::new(), visited: HashMap::new(), pending: [], error: String::new() };
+};
+
+fn layoutRoundUp(n: Int, a: Int) -> Option<Int> ~ {
     if a <= 1 { return Option::Some { value: n }; };
     rem = n % a;
     if rem = 0 { return Option::Some { value: n }; };
@@ -100,17 +100,17 @@ fn plainAbiLayout(size: Int, align: Int) -> AbiLayout ~ {
     return AbiLayout { layout: Layout { size: size, align: align }, pointers: false };
 };
 
-fn placeLayoutField(total: &AbiLayout, field: &AbiLayout, checked: Bool) -> Option<AbiLayout> ~ {
-    start = layoutRoundUp(total.layout.size, field.layout.align, checked);
+fn placeLayoutField(total: &AbiLayout, field: &AbiLayout) -> Option<AbiLayout> ~ {
+    start = layoutRoundUp(total.layout.size, field.layout.align);
     if start is Option::None { return Option::None; };
     off = (start as Option::Some).value;
-    if checked && field.layout.size > 9223372036854775807 -| off { return Option::None; };
+    if field.layout.size > 9223372036854775807 -| off { return Option::None; };
     align = if field.layout.align > total.layout.align { field.layout.align } else { total.layout.align };
     return Option::Some { value: AbiLayout { layout: Layout { size: off +| field.layout.size, align: align }, pointers: total.pointers || field.pointers } };
 };
 
-fn finishLayout(total: AbiLayout, checked: Bool) -> Option<AbiLayout> ~ {
-    n = layoutRoundUp(total.layout.size, total.layout.align, checked);
+fn finishLayout(total: AbiLayout) -> Option<AbiLayout> ~ {
+    n = layoutRoundUp(total.layout.size, total.layout.align);
     if n is Option::None { return Option::None; };
     total.layout.size = (n as Option::Some).value;
     return Option::Some { value: total };
@@ -157,7 +157,7 @@ fn validNativeOccurrence(types: &List<TypeDecl>, g: &LayoutGraph, t: &Type, fuel
 
 fn pointerLayout(g: &mut LayoutGraph, pointee: &Type) -> Option<AbiLayout> ~ {
     // Follow pointees only after finishing inline storage, so pointer cycles are not inline cycles.
-    if g.checked { g.pending.push(clone(pointee)); };
+    if !g.bounded { g.pending.push(clone(pointee)); };
     return Option::Some { value: AbiLayout { layout: wordLayout(), pointers: true } };
 };
 
@@ -166,11 +166,11 @@ fn fieldListLayout(types: &List<TypeDecl>, fields: &List<Field>, g: &mut LayoutG
     for f in fields {
         field = walkLayout(types, &f.ty, &mut *g);
         if field is Option::None { return Option::None; };
-        next = placeLayoutField(&total, (field as Option::Some).value, g.checked || g.bounded);
+        next = placeLayoutField(&total, (field as Option::Some).value);
         if next is Option::None { return Option::None; };
         total = (next as Option::Some).value;
     };
-    return finishLayout(total, g.checked || g.bounded);
+    return finishLayout(total);
 };
 
 fn nominalLayout(types: &List<TypeDecl>, decl: &TypeDecl, g: &mut LayoutGraph) -> Option<AbiLayout> ~ {
@@ -184,13 +184,13 @@ fn nominalLayout(types: &List<TypeDecl>, decl: &TypeDecl, g: &mut LayoutGraph) -
         if l.layout.size > payload.layout.size { payload.layout.size = l.layout.size; };
         if l.pointers { payload.pointers = true; };
     };
-    start = layoutRoundUp(4, payload.layout.align, g.checked || g.bounded);
+    start = layoutRoundUp(4, payload.layout.align);
     if start is Option::None { return Option::None; };
     off = (start as Option::Some).value;
-    if (g.checked || g.bounded) && payload.layout.size > 9223372036854775807 -| off { return Option::None; };
+    if payload.layout.size > 9223372036854775807 -| off { return Option::None; };
     payload.layout.size = payload.layout.size +| off;
     if payload.layout.align < 4 { payload.layout.align = 4; };
-    return finishLayout(payload, g.checked || g.bounded);
+    return finishLayout(payload);
 };
 
 fn boundedNominalLayout(types: &List<TypeDecl>, t: &Type, i: Int, g: &mut LayoutGraph) -> Option<AbiLayout> ~ {
@@ -220,8 +220,8 @@ fn setLayoutVisitAt(m: &mut HashMap<Int, LayoutVisit>, idx: Int, val: LayoutVisi
     return 0;
 };
 fn walkLayout(types: &List<TypeDecl>, t: &Type, g: &mut LayoutGraph) -> Option<AbiLayout> ~ {
-    if t is Type::TBlock && !g.checked { return Option::Some { value: plainAbiLayout(0, 1) }; };
-    if t is Type::TUninit && !g.checked { return walkLayout(types, Box::unbox((t as Type::TUninit).inner), &mut *g); };
+    if t is Type::TBlock && g.bounded { return Option::Some { value: plainAbiLayout(0, 1) }; };
+    if t is Type::TUninit && g.bounded { return walkLayout(types, Box::unbox((t as Type::TUninit).inner), &mut *g); };
     simple = simpleLayout(t);
     if simple.ok { return Option::Some { value: AbiLayout { layout: simple.layout, pointers: false } }; };
     if t is Type::TInt { return Option::Some { value: plainAbiLayout(8, 8) }; };
@@ -233,7 +233,7 @@ fn walkLayout(types: &List<TypeDecl>, t: &Type, g: &mut LayoutGraph) -> Option<A
         elem = walkLayout(types, arr.elem, &mut *g);
         if elem is Option::None { return Option::None; };
         e = (elem as Option::Some).value;
-        if (g.checked || g.bounded) && (arr.length < 0 || (e.layout.size > 0 && arr.length > 9223372036854775807 / e.layout.size)) { return Option::None; };
+        if (arr.length < 0 || (e.layout.size > 0 && arr.length > 9223372036854775807 / e.layout.size)) { return Option::None; };
         return Option::Some { value: AbiLayout { layout: Layout { size: arr.length *| e.layout.size, align: e.layout.align }, pointers: arr.length > 0 && e.pointers } };
     };
     if t is Type::TTuple {
@@ -241,23 +241,15 @@ fn walkLayout(types: &List<TypeDecl>, t: &Type, g: &mut LayoutGraph) -> Option<A
         for e in (t as Type::TTuple).elems {
             field = walkLayout(types, e, &mut *g);
             if field is Option::None { return Option::None; };
-            next = placeLayoutField(&total, (field as Option::Some).value, g.checked || g.bounded);
+            next = placeLayoutField(&total, (field as Option::Some).value);
             if next is Option::None { return Option::None; };
             total = (next as Option::Some).value;
         };
-        return finishLayout(total, g.checked || g.bounded);
+        return finishLayout(total);
     };
     if g.bounded {
         i = boundedDeclIndex(types, t, g);
         if i >= 0 { return boundedNominalLayout(types, t, i, &mut *g); };
-        return Option::Some { value: plainAbiLayout(8, 8) };
-    };
-    if !g.checked {
-        n = declaredName(types, t);
-        if n.ok {
-            i = lookupDecl(types, n.text);
-            if i >= 0 { return nominalLayout(types, get(types, i), &mut *g); };
-        };
         return Option::Some { value: plainAbiLayout(8, 8) };
     };
     // Match the codec namedTypeName fuel; a truncated key must not select a layout.
@@ -283,13 +275,6 @@ fn walkLayout(types: &List<TypeDecl>, t: &Type, g: &mut LayoutGraph) -> Option<A
         dV = setLayoutVisitAt(&mut g.visited, slotIdx, LayoutVisit::Done { shape: clone((shape as Option::Some).value) });
     };
     return shape;
-};
-
-fn layoutOf(types: &List<TypeDecl>, t: &Type) -> Layout ~ {
-    g = layoutGraph(types, false);
-    r = walkLayout(types, t, &mut g);
-    if r is Option::Some { return (r as Option::Some).value.layout; };
-    return wordLayout();
 };
 
 // A frame layout for the verifier: an inline cycle or a size past the Int range is an error.
@@ -319,6 +304,150 @@ fn badNativeLayout(t: &Type, g: &LayoutGraph) -> Result<AbiLayout, String> ~ {
     return Result::Err { error: "Native layout size overflow: ".concatString(renderType(t)) };
 };
 
+// Inline frame layouts of every declaration, settled once by `frameLayouts` and then only read.
+// A declaration that names an unknown type or holds itself inline records an error, never a guessed word.
+struct FrameLayouts { pub owners: HashMap<String, Int>, pub state: List<Int>, pub shapes: List<Layout>, pub errors: List<String> };
+enum FrameShape { Ready { layout: Layout }, Pending { decl: Int }, Failed { error: String } };
+
+// Declaration states: 0 unvisited, 1 being laid out, 2 laid out, 3 failed.
+fn frameLayouts(types: &List<TypeDecl>, index: &HashMap<String, Int>) -> FrameLayouts ~ {
+    n = size(types);
+    // Constructor names resolve like the emitter's constructor table: structs first, then enum variants.
+    let owners: HashMap<String, Int> = HashMap::withCapacity(n);
+    for i in 0..n {
+        d = get(types, i);
+        if d is TypeDecl::DStruct { owners.insertIfAbsent(clone((d as TypeDecl::DStruct).name), i); };
+    };
+    for i in 0..n {
+        d = get(types, i);
+        if d is TypeDecl::DEnum {
+            for v in (d as TypeDecl::DEnum).variants { owners.insertIfAbsent(clone(v.name), i); };
+        };
+    };
+    let state: List<Int> = List::withCapacity(n);
+    let shapes: List<Layout> = List::withCapacity(n);
+    let errors: List<String> = List::withCapacity(n);
+    for i in 0..n {
+        state.push(0);
+        shapes.push(wordLayout());
+        errors.push(String::new());
+    };
+    fl = FrameLayouts { owners: owners, state: state, shapes: shapes, errors: errors };
+    for i in 0..n {
+        if i < size(&fl.state) && get(&fl.state, i) = 0 { d0 = settleFrameDecl(types, index, &mut fl, i); };
+    };
+    return fl;
+};
+
+fn frameDeclIndex(index: &HashMap<String, Int>, fl: &FrameLayouts, t: &Type) -> Int ~ {
+    i = 0 - 1;
+    if t is Type::TNamed { i = index.lookup(typeNamedKey(t), 0 - 1); };
+    if t is Type::TVariant { i = fl.owners.lookup((t as Type::TVariant).name, 0 - 1); };
+    return i;
+};
+
+// The layout of a value held inline, read from settled declarations; `Pending` names an unvisited one.
+// Pointers, functions, closures, and erased parameters take one word.
+fn frameShapeOf(index: &HashMap<String, Int>, fl: &FrameLayouts, t: &Type) -> FrameShape ~ {
+    if t is Type::TBlock { return FrameShape::Ready { layout: Layout { size: 0, align: 1 } }; };
+    if t is Type::TUninit { return frameShapeOf(index, fl, Box::unbox((t as Type::TUninit).inner)); };
+    simple = simpleLayout(t);
+    if simple.ok { return FrameShape::Ready { layout: simple.layout }; };
+    arr = sizedArray(t);
+    if arr.ok {
+        elem = frameShapeOf(index, fl, &arr.elem);
+        if !(elem is FrameShape::Ready) { return elem; };
+        e = (elem as FrameShape::Ready).layout;
+        return FrameShape::Ready { layout: Layout { size: arr.length *| e.size, align: e.align } };
+    };
+    if t is Type::TTuple {
+        align = 1;
+        end = 0;
+        for e in (t as Type::TTuple).elems {
+            shape = frameShapeOf(index, fl, e);
+            if !(shape is FrameShape::Ready) { return shape; };
+            l = (shape as FrameShape::Ready).layout;
+            if l.align > align { align = l.align; };
+            end = roundUp(end, l.align) +| l.size;
+        };
+        return FrameShape::Ready { layout: Layout { size: roundUp(end, align), align: align } };
+    };
+    if !(t is Type::TNamed) && !(t is Type::TVariant) { return FrameShape::Ready { layout: wordLayout() }; };
+    i = frameDeclIndex(index, fl, t);
+    if i < 0 || i >= size(&fl.state) || i >= size(&fl.shapes) || i >= size(&fl.errors) { return FrameShape::Failed { error: "Unresolved type in native layout: ".concatString(renderType(t)) }; };
+    st = get(&fl.state, i);
+    if st = 2 { return FrameShape::Ready { layout: clone(get(&fl.shapes, i)) }; };
+    if st = 3 { return FrameShape::Failed { error: clone(get(&fl.errors, i)) }; };
+    if st = 1 { return FrameShape::Failed { error: "Recursive inline native layout: ".concatString(renderType(t)) }; };
+    return FrameShape::Pending { decl: i };
+};
+
+fn frameLayoutOf(index: &HashMap<String, Int>, fl: &FrameLayouts, t: &Type) -> Result<Layout, String> ~ {
+    shape = frameShapeOf(index, fl, t);
+    if shape is FrameShape::Ready { return Result::Ok { value: (shape as FrameShape::Ready).layout }; };
+    if shape is FrameShape::Failed { return Result::Err { error: (shape as FrameShape::Failed).error }; };
+    return Result::Err { error: "Unsettled native layout: ".concatString(renderType(t)) };
+};
+
+fn settleFrameDecl(types: &List<TypeDecl>, index: &HashMap<String, Int>, fl: &mut FrameLayouts, i: Int) -> Int ~ {
+    if i < 0 || i >= size(&fl.state) || i >= size(&fl.shapes) || i >= size(&fl.errors) { return 0; };
+    if i >= size(types) {
+        fl.errors.set(i, String::fromStr("Unresolved declaration in native layout"));
+        fl.state.set(i, 3);
+        return 0;
+    };
+    fl.state.set(i, 1);
+    shape = frameDeclShape(types, index, &mut *fl, get(types, i));
+    if i >= size(&fl.state) || i >= size(&fl.shapes) || i >= size(&fl.errors) { return 0; };
+    if shape is FrameShape::Ready {
+        fl.shapes.set(i, (shape as FrameShape::Ready).layout);
+        fl.state.set(i, 2);
+        return 0;
+    };
+    err = if shape is FrameShape::Failed { (shape as FrameShape::Failed).error } else { "Unsettled native layout: ".concatString(declName(get(types, i))) };
+    fl.errors.set(i, err);
+    fl.state.set(i, 3);
+    return 0;
+};
+
+// Each `Pending` settles one more unvisited declaration, so the retries end.
+fn settledFrameShape(types: &List<TypeDecl>, index: &HashMap<String, Int>, fl: &mut FrameLayouts, t: &Type) -> FrameShape ~ {
+    shape = frameShapeOf(index, &*fl, t);
+    while shape is FrameShape::Pending [{}] ~ {
+        d0 = settleFrameDecl(types, index, &mut *fl, (shape as FrameShape::Pending).decl);
+        shape = frameShapeOf(index, &*fl, t);
+    };
+    return shape;
+};
+
+fn frameFieldsShape(types: &List<TypeDecl>, index: &HashMap<String, Int>, fl: &mut FrameLayouts, fields: &List<Field>) -> FrameShape ~ {
+    align = 1;
+    end = 0;
+    for f in fields {
+        shape = settledFrameShape(types, index, &mut *fl, &f.ty);
+        if !(shape is FrameShape::Ready) { return shape; };
+        l = (shape as FrameShape::Ready).layout;
+        if l.align > align { align = l.align; };
+        end = roundUp(end, l.align) +| l.size;
+    };
+    return FrameShape::Ready { layout: Layout { size: roundUp(end, align), align: align } };
+};
+
+fn frameDeclShape(types: &List<TypeDecl>, index: &HashMap<String, Int>, fl: &mut FrameLayouts, decl: &TypeDecl) -> FrameShape ~ {
+    if decl is TypeDecl::DStruct { return frameFieldsShape(types, index, &mut *fl, (decl as TypeDecl::DStruct).fields); };
+    payload = 1;
+    widest = 0;
+    for v in (decl as TypeDecl::DEnum).variants {
+        shape = frameFieldsShape(types, index, &mut *fl, &v.fields);
+        if !(shape is FrameShape::Ready) { return shape; };
+        l = (shape as FrameShape::Ready).layout;
+        if l.align > payload { payload = l.align; };
+        if l.size > widest { widest = l.size; };
+    };
+    align = if payload < 4 { 4 } else { payload };
+    return FrameShape::Ready { layout: Layout { size: roundUp(roundUp(4, payload) +| widest, align), align: align } };
+};
+
 fn llvmType(t: &Type) -> Result<Str<'static>, String> ~ {
     ik = intKindOf(t);
     if ik is Option::Some { return Result::Ok { value: intKindLlvmType((ik as Option::Some).value) }; };
@@ -339,7 +468,7 @@ fn llvmType(t: &Type) -> Result<Str<'static>, String> ~ {
 struct RegWords { pub ok: Bool, pub words: List<String> };
 
 fn memoizedZeroLayout(types: &List<TypeDecl>, t: &Type, g: &LayoutGraph) -> Bool ~ {
-    if !g.checked || !(t is Type::TNamed) { return false; };
+    if g.bounded || !(t is Type::TNamed) { return false; };
     i = resolvedLayoutIndex(types, g, t);
     at = g.visited.lookupIndex(&i);
     if at < 0 { return false; };
@@ -393,7 +522,7 @@ fn isRegLayout(l: &Layout) -> Bool [{}] [{}] {
 };
 
 fn pointerRegAggregateText(types: &List<TypeDecl>, t: &Type, slots: Int) -> Option<String> ~ {
-    g = layoutGraph(types, false);
+    g = emptyLayoutGraph();
     return pointerRegAggregateTextOf(types, t, slots, &g);
 };
 
