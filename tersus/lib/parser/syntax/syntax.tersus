@@ -1934,6 +1934,72 @@ fn parseAtomPattern(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
         if tail is Option::None { return Res<Int> { st: its, out: Option::None }; };
         return emit(its, AstNode::PatTuple { items: (tail as Option::Some).value, line: line, col: col });
     };
+    if atKind(sourceText, &st, lex::TokenKind::LBracket) {
+        s = st;
+        s.pos = s.pos + 1;
+        let prefix: List<Int> = [];
+        let suffix: List<Int> = [];
+        hasRest = false;
+        hasRestName = false;
+        restName = String::new();
+        loop = !atKind(sourceText, &s, lex::TokenKind::RBracket);
+        while loop ~ {
+            if atKind(sourceText, &s, lex::TokenKind::DotDot) {
+                if hasRest {
+                    return fail(s, String::fromStr("a sequence pattern can contain at most one '..' rest pattern"));
+                };
+                hasRest = true;
+                s.pos = s.pos + 1;
+                if atKind(sourceText, &s, lex::TokenKind::Unknown) && lex::tokIsText(sourceText, s.pos, "_") {
+                    return fail(s, String::fromStr("write '..' instead of '.._' in sequence patterns"));
+                };
+                if !atKind(sourceText, &s, lex::TokenKind::Comma) && !atKind(sourceText, &s, lex::TokenKind::RBracket) {
+                    Res { st: rs, out: rOk } = parseVariable(sourceText, s);
+                    if rOk is Option::None { return Res<Int> { st: rs, out: Option::None }; };
+                    s = rs;
+                    hasRestName = true;
+                    restName = (rOk as Option::Some).value;
+                };
+            } else if (atKind(sourceText, &s, lex::TokenKind::Ident) || (atKind(sourceText, &s, lex::TokenKind::Unknown) && lex::tokIsText(sourceText, s.pos, "_")))
+                && atKindAt(sourceText, &s, 1, lex::TokenKind::At)
+                && atKindAt(sourceText, &s, 2, lex::TokenKind::DotDot) {
+                return fail(s, String::fromStr("write '..rest' instead of 'rest @ ..' in sequence patterns"));
+            } else {
+                Res { st: ps, out: p } = parsePattern(sourceText, s);
+                if p is Option::None { return Res<Int> { st: ps, out: Option::None }; };
+                s = ps;
+                if hasRest { suffix.push((p as Option::Some).value); }
+                else { prefix.push((p as Option::Some).value); };
+            };
+            if atKind(sourceText, &s, lex::TokenKind::Comma) {
+                s.pos = s.pos + 1;
+                if atKind(sourceText, &s, lex::TokenKind::RBracket) { loop = false; };
+            } else { loop = false; };
+        };
+        if !atKind(sourceText, &s, lex::TokenKind::RBracket) { return fail(s, String::fromStr("expected ]")); };
+        s.pos = s.pos + 1;
+        Res { st: es1, out: preId } = emitPatItems(s, &prefix);
+        if preId is Option::None { return Res<Int> { st: es1, out: Option::None }; };
+        s = es1;
+        preTail = (preId as Option::Some).value;
+        restId = -1;
+        if hasRestName {
+            Res { st: rns, out: rnId } = putName(s, restName);
+            if rnId is Option::None { return Res<Int> { st: rns, out: Option::None }; };
+            Res { st: ros, out: roId } = emit(rns, AstNode::OptName { value: AstOptName::SomeName { n: (rnId as Option::Some).value } });
+            if roId is Option::None { return Res<Int> { st: ros, out: Option::None }; };
+            s = ros;
+            restId = (roId as Option::Some).value;
+        } else {
+            Res { st: ros, out: roId } = emit(s, AstNode::OptName { value: AstOptName::NoName });
+            if roId is Option::None { return Res<Int> { st: ros, out: Option::None }; };
+            s = ros;
+            restId = (roId as Option::Some).value;
+        };
+        Res { st: es2, out: sufId } = emitPatItems(s, &suffix);
+        if sufId is Option::None { return Res<Int> { st: es2, out: Option::None }; };
+        return emit(es2, AstNode::PatSeq { prefix: preTail, rest: restId, suffix: (sufId as Option::Some).value, hasRest: hasRest, line: line, col: col });
+    };
     s = st;
     ctor = String::new();
     isCtor = false;
@@ -6813,23 +6879,23 @@ fn matchStatement(sourceText: &lex::LexedSource, st: St) -> Res<List<Int>> ~ {
 fn assignsVar(st: &St, var: &String, stmts: &List<Int>) -> Bool ~ {
     return assignsScope(st, var, stmts, -1);
 };
+fn flatBindsPatItemList(st: &St, head: Int, name: &String) -> Bool ~ {
+    i = head;
+    while i >= 0 ~ {
+        item = nodeAt(st, i);
+        if !(item is AstNode::PatItem) { return false; };
+        it = item as AstNode::PatItem;
+        if flatBindsName(st, it.pattern, name) { return true; };
+        i = it.tail;
+    };
+    return false;
+};
 fn flatBindsName(st: &St, pat: Int, name: &String) -> Bool ~ {
     nd = nodeAt(st, pat);
     if nd is AstNode::PatWild || nd is AstNode::PatBool || nd is AstNode::PatInt || nd is AstNode::PatIntRange { return false; };
     if nd is AstNode::PatBind { return nameText(st, (nd as AstNode::PatBind).name) = name; };
-    if nd is AstNode::PatTuple || nd is AstNode::PatOr {
-        i = -1;
-        if nd is AstNode::PatTuple { i = (nd as AstNode::PatTuple).items; }
-        else if nd is AstNode::PatOr { i = (nd as AstNode::PatOr).items; };
-        while i >= 0 ~ {
-            item = nodeAt(st, i);
-            if !(item is AstNode::PatItem) { return false; };
-            it = item as AstNode::PatItem;
-            if flatBindsName(st, it.pattern, name) { return true; };
-            i = it.tail;
-        };
-        return false;
-    };
+    if nd is AstNode::PatTuple { return flatBindsPatItemList(st, (nd as AstNode::PatTuple).items, name); };
+    if nd is AstNode::PatOr { return flatBindsPatItemList(st, (nd as AstNode::PatOr).items, name); };
     if nd is AstNode::PatCtor {
         i = (nd as AstNode::PatCtor).fields;
         while i >= 0 ~ {
@@ -6840,6 +6906,18 @@ fn flatBindsName(st: &St, pat: Int, name: &String) -> Bool ~ {
             i = f.tail;
         };
         return false;
+    };
+    if nd is AstNode::PatSeq {
+        ps = nd as AstNode::PatSeq;
+        if flatBindsPatItemList(st, ps.prefix, name) { return true; };
+        rNd = nodeAt(st, ps.rest);
+        if rNd is AstNode::OptName {
+            ov = (rNd as AstNode::OptName).value;
+            if ov is AstOptName::SomeName {
+                if nameText(st, (ov as AstOptName::SomeName).n) = name { return true; };
+            };
+        };
+        return flatBindsPatItemList(st, ps.suffix, name);
     };
     if !(nd is AstNode::FlatPattern) { return false; };
     i = (nd as AstNode::FlatPattern).bindings;
