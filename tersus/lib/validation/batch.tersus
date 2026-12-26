@@ -3,7 +3,7 @@ import data::validator::validator {
 };
 import data::validator::verdict { printVerdict };
 import validation::execution { maxScopeDepth };
-import validation::flow { validateExecution };
+import validation::flow { validateExecution, validateExecutionObserved };
 import validation::model { ExecutionFlowResult };
 
 fn driverReadAll() -> List<Int> [{ }] [{ }] {
@@ -18,7 +18,27 @@ fn driverReadAll() -> List<Int> [{ }] [{ }] {
     return bytes;
 };
 
-fn runBatch(bytes: &List<Int>, start: Int, total: Int) -> Int [{ affirm start >= 0; affirm start <= size(bytes); }] [{ }] {
+// Linux x86-64 write(2) of packed 8-byte sidecar; retry EINTR and continue after a short write.
+fn writeObservationWord(fd: Int, word: Int) -> Int ~ {
+    (addr, blk) = Addr::alloc(1);
+    blk = Addr::write(addr, 0, word, blk);
+    ptr = Addr::toInt(addr);
+    done = 0;
+    rc = 0;
+    while done < 8 && rc = 0 [{ affirm done >= 0; affirm done <= 8; }] ~ {
+        written = intrinsic::syscall3(1, fd, ptr + done, 8 - done);
+        if written != -4 {
+            if written <= 0 || written > 8 - done { rc = -1; } else { done = done + written; };
+        };
+    };
+    (ignored, blk) = Addr::take(addr, 0, blk);
+    d = Addr::free(addr, blk);
+    return rc;
+};
+
+fn runBatchObserved(bytes: &List<Int>, start: Int, total: Int, watch: Int) -> Int [{ affirm start >= 0; affirm start <= size(bytes); }] [{ }] ~ {
+    watchFd = if watch >= 0 { watch / 256 } else { -1 };
+    watchIndex = if watch >= 0 { watch % 256 } else { -1 };
     at = start;
     index = 0;
     while index < total [{ affirm index >= 0; affirm at >= 0; affirm at <= size(bytes); }] shrinks total - index {
@@ -27,9 +47,29 @@ fn runBatch(bytes: &List<Int>, start: Int, total: Int) -> Int [{ affirm start >=
             return printVerdict(ValidationOutcome::Malformed { block: -1, step: -1 }, index);
         };
         at = decoded.pos;
-        result = validateExecution(decoded.value.blocks, decoded.value.entry, decoded.value.initial);
-        if !(result.outcome is ValidationOutcome::Valid) {
-            return printVerdict(result.outcome, index);
+        if watchFd >= 3 && watchIndex = index {
+            let obsOut: List<Int> = [];
+            result = validateExecutionObserved(decoded.value.blocks, decoded.value.entry, decoded.value.initial, &mut obsOut);
+            if size(&obsOut) = 2 {
+                header = get(&obsOut, 0);
+                code = get(&obsOut, 1);
+                cfg = code / 16;
+                phase = code % 16;
+                passed = phase = 0 || phase >= 7;
+                valid = result.outcome is ValidationOutcome::Valid;
+                if passed = valid && header >= 0 && header <= 2147483647 && cfg >= 0 && cfg <= 1 && phase >= 0 && phase <= 9 {
+                    word = 1 + watchIndex * 256 + header * 65536 + cfg * 281474976710656 + phase * 72057594037927936;
+                    written = writeObservationWord(watchFd, word);
+                };
+            };
+            if !(result.outcome is ValidationOutcome::Valid) {
+                return printVerdict(result.outcome, index);
+            };
+        } else {
+            result = validateExecution(decoded.value.blocks, decoded.value.entry, decoded.value.initial);
+            if !(result.outcome is ValidationOutcome::Valid) {
+                return printVerdict(result.outcome, index);
+            };
         };
         index = index + 1;
     };
@@ -37,4 +77,8 @@ fn runBatch(bytes: &List<Int>, start: Int, total: Int) -> Int [{ affirm start >=
         return printVerdict(ValidationOutcome::Malformed { block: -1, step: -1 }, 0);
     };
     return printVerdict(ValidationOutcome::Valid, -1);
+};
+
+fn runBatch(bytes: &List<Int>, start: Int, total: Int) -> Int [{ affirm start >= 0; affirm start <= size(bytes); }] [{ }] ~ {
+    return runBatchObserved(bytes, start, total, -1);
 };

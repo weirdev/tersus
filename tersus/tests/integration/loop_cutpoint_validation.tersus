@@ -1,13 +1,17 @@
+import std::core::types { Option };
 import data::codec::codec { Token };
 import data::reader::reader { tokenizeMir };
 import data::validator::validator {
-    ConstantKind, ConstantTerm, ExecutionBlock, ExecutionEnd, ExecutionStep,
+    ApplicationTerm, ConstantKind, ConstantTerm, ExecutionBlock, ExecutionEnd, ExecutionStep,
     LocalBindingPair, LoopVariantMode, ValidatorBuiltin, ValidatorContext, ValidatorRelation,
-    ValueRef, emptyValidatorContext, encodeWireFunctionWithBindings, fnBuiltin, viSmall,
-    wireMaxScopeDepth
+    ValueRef, emptyValidatorContext, encodeWireFunctionWithBindings, fnBuiltin, isBuiltinFn,
+    viSmall, wireMaxScopeDepth
 };
 import mir::full::full { fullAt };
+import mir::encode::literalfacts { placeBlockLiterals };
+import mir::encode::notes { noteFromBlocks };
 import mir::encode::program { encodeProgram };
+import mir::encode::wire { EncBlock, EncStep, termRef };
 import compiler::os { execMemfd, getEnv, splitLines };
 
 fn runWireVerdict(wireText: &String, validator: &String) -> String ~ {
@@ -515,8 +519,135 @@ for mode in 0..9 {
     if rc != 0 { return 70 + mode * 5 + rc; };
 };
 
+fn countLiteralStepsPrefix(steps: &List<ExecutionStep>) -> Int ~ {
+    c = 0;
+    n = size(steps);
+    while c < n [{ affirm c >= 0; affirm c <= n; }] shrinks n - c {
+        if get(steps, c) is ExecutionStep::Literal { c = c + 1; } else { return c; };
+    };
+    return c;
+};
+
+fn countLiteralStepsAll(steps: &List<ExecutionStep>) -> Int ~ {
+    c = 0;
+    for s in steps {
+        if s is ExecutionStep::Literal { c = c + 1; };
+    };
+    return c;
+};
+
+fn countLiteralListLits(steps: &List<ExecutionStep>) -> Int ~ {
+    c = 0;
+    for s in steps {
+        if s is ExecutionStep::Literal {
+            lit = s as ExecutionStep::Literal;
+            if isBuiltinFn(lit.function, ValidatorBuiltin::ListLit) { c = c + 1; };
+        };
+    };
+    return c;
+};
+
+// Safe encoder placement check: placeBlockLiterals stages transitive literal apps referenced ONLY
+// by variant, variantOther, or zero even when measureSteps starts empty, ignores scalar-only zero,
+// leaves LoopCfg pure headers unchanged, and keeps noteFromBlocks aligned past literal prefixes.
+fn verifyFastLoopLiteralPlacement() -> Int ~ {
+    let apps: List<ApplicationTerm> = [
+        ApplicationTerm { id: 100, function: fnBuiltin(ValidatorBuiltin::Size), arguments: [10] },
+        ApplicationTerm { id: 10, function: fnBuiltin(ValidatorBuiltin::ListLit), arguments: [101, 102] },
+        ApplicationTerm { id: 101, function: fnBuiltin(ValidatorBuiltin::Get), arguments: [10, 103] },
+        ApplicationTerm { id: 102, function: fnBuiltin(ValidatorBuiltin::Get), arguments: [10, 104] },
+        ApplicationTerm { id: 105, function: fnBuiltin(ValidatorBuiltin::Size), arguments: [20] },
+        ApplicationTerm { id: 20, function: fnBuiltin(ValidatorBuiltin::ListLit), arguments: [10] },
+        ApplicationTerm { id: 10, function: fnBuiltin(ValidatorBuiltin::Get), arguments: [20, 103] },
+    ];
+    for which in 0..3 {
+        vRef = if which = 0 { termRef(20) } else { ValueRef::Local { local: 1 } };
+        voRef = if which = 1 { termRef(20) } else { termRef(999) };
+        zRef = if which = 2 { termRef(20) } else { termRef(999) };
+        let emptySteps: List<EncStep> = [];
+        let emptyNotes: List<String> = [];
+        loopEnd = ExecutionEnd::Loop {
+            exit: 3, body: 2, region: [1, 2],
+            checks: [], assumptions: [], measureSteps: [], havoc: [1],
+            relation: ValidatorRelation::Less, left: ValueRef::Local { local: 1 }, right: termRef(999),
+            variant: vRef, variantMode: LoopVariantMode::CountingDown,
+            variantOther: voRef, zero: zRef, variantTest: Option::None, orTests: [],
+        };
+        placed = placeBlockLiterals([EncBlock { id: 1, steps: emptySteps, loopCheckNotes: emptyNotes, sourceMarks: [], sourceStepLimit: 0, end: loopEnd }], &apps);
+        if !placed.ok || size(&placed.blocks) != 1 { return 1; };
+        b = get(&placed.blocks, 0);
+        if size(&b.steps) != 0 || !(b.end is ExecutionEnd::Loop) { return 2; };
+        lp = b.end as ExecutionEnd::Loop;
+        if size(&lp.checks) != 0 || size(&lp.assumptions) != 0 { return 3; };
+        if countLiteralStepsPrefix(&lp.measureSteps) != 7 || size(&lp.measureSteps) != 7 { return 4; };
+        if countLiteralListLits(&lp.measureSteps) != 2 { return 5; };
+    };
+
+    // Scalar-only zero (not in literalApps) stages no literal steps.
+    scalarLoop = ExecutionEnd::Loop {
+        exit: 3, body: 2, region: [1, 2],
+        checks: [], assumptions: [], measureSteps: [], havoc: [1],
+        relation: ValidatorRelation::Less, left: ValueRef::Local { local: 1 }, right: termRef(999),
+        variant: ValueRef::Local { local: 1 }, variantMode: LoopVariantMode::CountingDown,
+        variantOther: termRef(999), zero: termRef(999), variantTest: Option::None, orTests: [],
+    };
+    placedScalar = placeBlockLiterals([EncBlock { id: 1, steps: [], loopCheckNotes: [], sourceMarks: [], sourceStepLimit: 0, end: scalarLoop }], &apps);
+    if !placedScalar.ok || size(&placedScalar.blocks) != 1 { return 6; };
+    bS = get(&placedScalar.blocks, 0);
+    if !(bS.end is ExecutionEnd::Loop) { return 7; };
+    lpS = bS.end as ExecutionEnd::Loop;
+    if size(&lpS.measureSteps) != 0 { return 8; };
+
+    // Aligned noteFromBlocks: 7 literal steps prepended before 2 invariant checks maps step 7 -> inv0, step 8 -> inv1, step 0 -> guard.
+    chkLoop = ExecutionEnd::Loop {
+        exit: 3, body: 2, region: [1, 2],
+        checks: [
+            ExecutionStep::Check { relation: ValidatorRelation::Equal, left: termRef(20), right: termRef(20), quiet: false },
+            ExecutionStep::Check { relation: ValidatorRelation::Equal, left: ValueRef::Local { local: 1 }, right: termRef(999), quiet: false },
+        ],
+        assumptions: [],
+        measureSteps: [],
+        havoc: [1],
+        relation: ValidatorRelation::Less, left: ValueRef::Local { local: 1 }, right: termRef(999),
+        variant: ValueRef::Local { local: 1 }, variantMode: LoopVariantMode::CountingDown,
+        variantOther: termRef(999), zero: termRef(999), variantTest: Option::None, orTests: [],
+    };
+    guardStep = EncStep {
+        step: ExecutionStep::Check { relation: ValidatorRelation::Less, left: ValueRef::Local { local: 1 }, right: termRef(999), quiet: false },
+        note: String::fromStr("guard-check-0"),
+    };
+    placedNotes = placeBlockLiterals([EncBlock { id: 1, steps: [guardStep], loopCheckNotes: [String::fromStr("inv0"), String::fromStr("inv1")], sourceMarks: [], sourceStepLimit: 0, end: chkLoop }], &apps);
+    if !placedNotes.ok || size(&placedNotes.blocks) != 1 { return 9; };
+    n0 = noteFromBlocks(&placedNotes.blocks, 1, 7);
+    n1 = noteFromBlocks(&placedNotes.blocks, 1, 8);
+    ng = noteFromBlocks(&placedNotes.blocks, 1, 0);
+    if !n0.found || !n0.text.contains("the invariant inv0 of the loop") { return 10; };
+    if !n1.found || !n1.text.contains("the invariant inv1 of the loop") { return 11; };
+    if !ng.found || !ng.text.eqStr("guard-check-0") { return 12; };
+
+    // LoopCfg keeps its pure literal header in block.steps and leaves checks/assumptions/measureSteps unprefixed.
+    cfgLoop = ExecutionEnd::LoopCfg {
+        testEntry: 4, exit: 3, body: 2, region: [1, 2, 4],
+        checks: [ExecutionStep::Check { relation: ValidatorRelation::Equal, left: termRef(20), right: termRef(20), quiet: false }],
+        assumptions: [], measureSteps: [], havoc: [1],
+        variant: ValueRef::Local { local: 1 }, variantMode: LoopVariantMode::CountingDown,
+        variantOther: termRef(999), zero: termRef(999),
+    };
+    placedCfg = placeBlockLiterals([EncBlock { id: 1, steps: [], loopCheckNotes: [String::fromStr("c0")], sourceMarks: [], sourceStepLimit: 0, end: cfgLoop }], &apps);
+    if !placedCfg.ok || size(&placedCfg.blocks) != 1 { return 13; };
+    bCfg = get(&placedCfg.blocks, 0);
+    if size(&bCfg.steps) != 7 || !(bCfg.end is ExecutionEnd::LoopCfg) { return 14; };
+    lpC = bCfg.end as ExecutionEnd::LoopCfg;
+    if countLiteralStepsAll(&lpC.checks) != 0 || countLiteralStepsAll(&lpC.assumptions) != 0 || countLiteralStepsAll(&lpC.measureSteps) != 0 { return 15; };
+    return 0;
+};
+
 // 5. Direct wire fast-path ExecutionEnd::Loop canceling-update probe.
 rFast = verifyFastLoopCancelingWire(&validator.value);
 if rFast != 0 { return 110 + rFast; };
+
+// 6. Fast-loop literal placement unit checks (variant/variantOther/zero, scalar zero, note alignment, LoopCfg).
+rLit = verifyFastLoopLiteralPlacement();
+if rLit != 0 { return 130 + rLit; };
 
 return 0;

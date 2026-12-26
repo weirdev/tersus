@@ -1,0 +1,53 @@
+import compiler::os { execMemfdCapture };
+import std::env { argCount };
+import std::io { Seek, SeekFrom, readAll };
+import std::os::linux { Memfd };
+import std::process { Command, Stdio };
+import std::sys::linux { fGetfd, fdCloexec, sysFcntl };
+
+fn contents(file: &mut Memfd, expected: Str) -> Bool writes(file) ~ {
+    if file.seek(SeekFrom::Start { pos: 0 }) is Result::Err { return false; };
+    result = readAll(file, 128);
+    if result is Result::Err { return false; };
+    return String::fromBytes((result as Result::Ok).value).eqStr(expected);
+};
+
+fn checkLaunch(mode: Int, sink: &Memfd) -> Bool ~ {
+    stdoutResult = Memfd::create("observe-test-out", false);
+    if stdoutResult is Result::Err { return false; };
+    stdout = stdoutResult.unwrap();
+    stderrResult = Memfd::create("observe-test-err", false);
+    if stderrResult is Result::Err { return false; };
+    stderr = stderrResult.unwrap();
+    fd = sink.asRawFd();
+    cmd = Command::new(String::fromStr("/bin/bash"))
+        .arg(String::fromStr("-c"))
+        .arg(String::fromStr("printf 'ordinary out\n'; printf 'ordinary err\n' >&2; if [[ $# == 2 && $2 == observe ]]; then printf 'seen\n' >&\"$1\"; else [[ $# == 1 && ! -e /proc/self/fd/$1 ]]; fi"))
+        .arg(String::fromStr("test"))
+        .arg(String::fromInt(fd))
+        .stdin(Stdio::null())
+        .stdout(Stdio::fromRawFd(stdout.asRawFd()))
+        .stderr(Stdio::fromRawFd(stderr.asRawFd()));
+    if mode = 2 { cmd = cmd.stdin(Stdio::fromRawFd(fd)); };
+    status = if mode = 0 { cmd.status() } else { cmd.statusWithObservation(sink, String::fromStr("observe")).status };
+    if status is Result::Err || !(status as Result::Ok).value.success() { return false; };
+    return contents(&mut stdout, "ordinary out\n") && contents(&mut stderr, "ordinary err\n") && sysFcntl(fd, fGetfd(), 0) = fdCloexec();
+};
+
+if argCount() = 1 {
+    args = [String::fromStr("-c"), String::fromStr("test \"$#\" = 0 || exit 9; printf 'ordinary out\n'; printf 'ordinary err\n' >&2"), String::fromStr("test")];
+    (result, observation) = execMemfdCapture(String::fromStr("/bin/bash"), &args, String::new(), false, String::new(), 0);
+    if result.ok && result.code = 0 && result.stdout.eqStr("ordinary out\n") && result.stderr.eqStr("ordinary err\n") && size(&observation.bytes) = 0 { return 0; };
+    return 7;
+};
+
+sinkResult = Memfd::create("observe-test-sink", false);
+if sinkResult is Result::Err { return 1; };
+sink = sinkResult.unwrap();
+if sink.asRawFd() < 3 { return 1; };
+if !checkLaunch(0, &sink) { return 2; };
+if !checkLaunch(1, &sink) { return 3; };
+if !checkLaunch(0, &sink) { return 4; };
+if !checkLaunch(2, &sink) { return 5; };
+if !contents(&mut sink, "seen\n") { return 6; };
+return 0;

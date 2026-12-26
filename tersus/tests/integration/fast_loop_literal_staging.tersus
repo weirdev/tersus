@@ -1,0 +1,447 @@
+// Inspect the placement in unmodified compiler output. The normal CLI supplies
+// the verdict and diagnostic; its verdict coordinate does not carry a phase.
+import std::core::types { Option, Result };
+import std::fs::fs { symlink };
+import data::validator::validator {
+    ExecutionBlock, ExecutionEnd, ExecutionStep, LoopVariantMode,
+    ValidatorBuiltin, WireFunction, decodeWireFunctionStr, emptyWireFunction,
+    isBuiltinFn, wireMaxScopeDepth
+};
+import compiler::os {
+    ensureDir, execMemfd, getEnv, joinPath, listDirectory, readFileAll, writeFileMode
+};
+
+fn fail(msg: String) -> Int ~ {
+    d = msg.printError();
+    d2 = "\n".printError();
+    return 1;
+};
+
+fn parseIntDec(s: &String) -> Int ~ {
+    n = size(&s.bytes);
+    if n = 0 { return 0 - 999; };
+    neg = false;
+    i = 0;
+    if get(&s.bytes, 0) = toByte(45) { neg = true; i = 1; };
+    if i >= n { return 0 - 999; };
+    acc = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
+        c = toInt(get(&s.bytes, i));
+        if c < 48 || c > 57 { return 0 - 999; };
+        acc = acc * 10 + (c - 48);
+        i = i + 1;
+    };
+    if neg { return 0 - acc; };
+    return acc;
+};
+
+fn countLiteralPrefix(steps: &List<ExecutionStep>) -> Int ~ {
+    c = 0;
+    n = size(steps);
+    while c < n [{ affirm c >= 0; affirm c <= n; }] shrinks n - c {
+        if get(steps, c) is ExecutionStep::Literal { c = c + 1; } else { return c; };
+    };
+    return c;
+};
+
+fn countLiteralTotal(steps: &List<ExecutionStep>) -> Int ~ {
+    c = 0;
+    for s in steps {
+        if s is ExecutionStep::Literal { c = c + 1; };
+    };
+    return c;
+};
+
+fn countLiteralBuiltins(steps: &List<ExecutionStep>, op: ValidatorBuiltin) -> Int ~ {
+    c = 0;
+    for s in steps {
+        if s is ExecutionStep::Literal {
+            lit = s as ExecutionStep::Literal;
+            if isBuiltinFn(lit.function, op) { c = c + 1; };
+        };
+    };
+    return c;
+};
+
+fn collectLiteralTerms(steps: &List<ExecutionStep>) -> List<Int> ~ {
+    let out: List<Int> = [];
+    for s in steps {
+        if s is ExecutionStep::Literal {
+            lit = s as ExecutionStep::Literal;
+            if isBuiltinFn(lit.function, ValidatorBuiltin::ListLit) || isBuiltinFn(lit.function, ValidatorBuiltin::ArrayLit) {
+                out.push(lit.result);
+            };
+        };
+    };
+    return out;
+};
+
+fn listHasInt(xs: &List<Int>, target: Int) -> Bool ~ {
+    for x in xs { if x = target { return true; }; };
+    return false;
+};
+
+fn listsShareInt(a: &List<Int>, b: &List<Int>) -> Bool ~ {
+    for x in a {
+        if listHasInt(b, x) { return true; };
+    };
+    return false;
+};
+
+fn initScenarioCache(warm: &String, cache: &String) -> Bool ~ {
+    if !ensureDir(cache) { return false; };
+    entries = listDirectory(warm);
+    if !entries.ok { return false; };
+    for name in &entries.files {
+        if name.endsWith(".o") || name.startsWith("validator-checked-") || name.startsWith("std-cache-") {
+            source = joinPath(warm, name);
+            link = joinPath(cache, name);
+            if symlink(&source, &link) is Result::Err { return false; };
+        };
+    };
+    for name in &entries.dirs {
+        if name.startsWith("std-cache-") {
+            source = joinPath(warm, name);
+            link = joinPath(cache, name);
+            if symlink(&source, &link) is Result::Err { return false; };
+        };
+    };
+    return true;
+};
+
+fn findEncodeReq(dumpDir: &String) -> String ~ {
+    ls = listDirectory(dumpDir);
+    if !ls.ok { return String::new(); };
+    for f in &ls.files {
+        if f.endsWith("_em_validation-encode.req") || f.endsWith("_em_validation-mono-encode.req") {
+            return joinPath(dumpDir, f);
+        };
+    };
+    return String::new();
+};
+
+fn extractEntryFrame(encoded: &String, target: Str<'static>) -> Option<String> ~ {
+    bs = &encoded.bytes;
+    n = size(bs);
+    if !encoded.startsWith("OK ") { return Option::None; };
+    pos = 3;
+    while pos < n && get(bs, pos) != toByte(10) [{ affirm pos >= 0; affirm pos <= n; }] ~ { pos = pos + 1; };
+    if pos >= n { return Option::None; };
+    pos = pos + 1;
+    while pos < n [{ affirm pos >= 0; affirm pos <= n; }] ~ {
+        if pos + 7 > n { return Option::None; };
+        hdr = encoded.sub(pos, pos + 7);
+        if !hdr.same("ENTRY \"") { return Option::None; };
+        nameStart = pos + 7;
+        q = nameStart;
+        while q < n && get(bs, q) != toByte(34) [{ affirm q >= 0; affirm q <= n; }] ~ { q = q + 1; };
+        if q + 2 >= n || get(bs, q + 1) != toByte(32) { return Option::None; };
+        name = encoded.sub(nameStart, q).toString();
+        lenStart = q + 2;
+        nl = lenStart;
+        while nl < n && get(bs, nl) != toByte(10) [{ affirm nl >= 0; affirm nl <= n; }] ~ { nl = nl + 1; };
+        if nl >= n { return Option::None; };
+        lenStr = encoded.sub(lenStart, nl).toString();
+        blen = parseIntDec(&lenStr);
+        payStart = nl + 1;
+        if blen <= 0 || payStart + blen >= n { return Option::None; };
+        if name.eqStr(target) {
+            return Option::Some { value: encoded.sub(payStart, payStart + blen).toString() };
+        };
+        pos = payStart + blen + 1;
+    };
+    return Option::None;
+};
+
+struct ScenarioArtifact {
+    pub ok: Bool,
+    pub err: String,
+    pub cliCode: Int,
+    pub cliStderr: String,
+    pub decoded: WireFunction,
+};
+
+fn runScenario(
+    bin: &String,
+    tmpDir: &String,
+    tag: Str<'static>,
+    src: Str<'static>,
+    fnName: Str<'static>
+) -> ScenarioArtifact ~ {
+    bad = ScenarioArtifact {
+        ok: false, err: String::fromStr("setup"), cliCode: -1, cliStderr: String::new(), decoded: emptyWireFunction(),
+    };
+    caseDir = joinPath(tmpDir, String::fromStr(tag));
+    dumpDir = joinPath(&caseDir, String::fromStr("dump"));
+    warm = joinPath(tmpDir, String::fromStr("warm"));
+    directCache = joinPath(&caseDir, String::fromStr("direct-cache"));
+    dumpCache = joinPath(&caseDir, String::fromStr("dump-cache"));
+    if !ensureDir(&dumpDir) || !initScenarioCache(&warm, &directCache) || !initScenarioCache(&warm, &dumpCache) { return bad; };
+    srcFile = joinPath(&caseDir, String::fromStr("case.tersus"));
+    srcStr = String::fromStr(src);
+    if !writeFileMode(&srcFile, &srcStr, 384) { return bad; };
+
+    // 1. Direct/default transport check (fresh verdicts).
+    emptyIn = String::new();
+    let directArgs: List<String> = [String::fromStr("--cache-dir"), directCache, String::fromStr("check"), clone(srcFile)];
+    directRes = execMemfd(bin, &directArgs, &emptyIn, false);
+    if !directRes.ok { return ScenarioArtifact { err: String::fromStr("direct check exec failed"), ..bad }; };
+
+    // 2. Capture exact compiler-emitted proof MIR via TERSUS_DUMP_PASS_DIR (fresh verdicts).
+    envExe = String::fromStr("/usr/bin/env");
+    dumpEnv = "TERSUS_DUMP_PASS_DIR=".concatString(&dumpDir);
+    let dumpArgs: List<String> = [dumpEnv, clone(bin), String::fromStr("--cache-dir"), dumpCache, String::fromStr("check"), clone(srcFile)];
+    dumpRes = execMemfd(&envExe, &dumpArgs, &emptyIn, false);
+    if !dumpRes.ok { return ScenarioArtifact { err: String::fromStr("dump check exec failed"), ..bad }; };
+    if dumpRes.code != directRes.code || dumpRes.stdout != directRes.stdout || dumpRes.stderr != directRes.stderr {
+        return ScenarioArtifact { err: String::fromStr("direct vs dump-transport mismatch"), ..bad };
+    };
+
+    reqPath = findEncodeReq(&dumpDir);
+    if size(&reqPath.bytes) = 0 {
+        return ScenarioArtifact { err: String::fromStr("missing validation-encode.req dump"), ..bad };
+    };
+
+    // 3. Replay exact request through compiler's own replay-pass em to obtain unmodified wire batch.
+    replayOut = joinPath(&caseDir, String::fromStr("wire.out"));
+    let replayArgs: List<String> = [String::fromStr("replay-pass"), String::fromStr("em"), reqPath, String::fromStr("-o"), clone(replayOut)];
+    replayRes = execMemfd(bin, &replayArgs, &emptyIn, false);
+    if !replayRes.ok || replayRes.code != 0 {
+        return ScenarioArtifact { err: "replay-pass em failed: ".concatString(&replayRes.stderr), ..bad };
+    };
+    wireRead = readFileAll(&replayOut);
+    if !wireRead.ok { return ScenarioArtifact { err: String::fromStr("could not read replay wire"), ..bad }; };
+    wireOpt = extractEntryFrame(&wireRead.value, fnName);
+    if wireOpt is Option::None { return ScenarioArtifact { err: String::fromStr("target function missing from replay wire"), ..bad }; };
+    wireText = (wireOpt as Option::Some).value;
+
+    dec = decodeWireFunctionStr(&wireText, wireMaxScopeDepth());
+    if !dec.ok { return ScenarioArtifact { err: String::fromStr("decodeWireFunctionStr failed"), ..bad }; };
+    return ScenarioArtifact {
+        ok: true,
+        err: String::new(),
+        cliCode: directRes.code,
+        cliStderr: directRes.stderr,
+        decoded: dec.value,
+    };
+};
+
+fn findFastLoopHeader(wf: &WireFunction) -> Int ~ {
+    for blk in &wf.blocks {
+        if blk.end is ExecutionEnd::Loop { return blk.id; };
+    };
+    return -999;
+};
+
+fn findCfgLoopHeader(wf: &WireFunction) -> Int ~ {
+    for blk in &wf.blocks {
+        if blk.end is ExecutionEnd::LoopCfg { return blk.id; };
+    };
+    return -999;
+};
+
+fn blockById(wf: &WireFunction, target: Int) -> Option<ExecutionBlock> ~ {
+    for blk in &wf.blocks {
+        if blk.id = target { return Option::Some { value: clone(blk) }; };
+    };
+    return Option::None;
+};
+
+fn nonHeaderLiteralCount(wf: &WireFunction, hdrId: Int) -> Int ~ {
+    c = 0;
+    for blk in &wf.blocks {
+        if blk.id != hdrId { c = c + countLiteralTotal(&blk.steps); };
+    };
+    return c;
+};
+
+fn matchesOverlapNote(block: &ExecutionBlock, stderr: &String) -> Bool ~ {
+    if !(block.end is ExecutionEnd::Loop) { return false; };
+    lp = block.end as ExecutionEnd::Loop;
+    first = countLiteralPrefix(&lp.checks);
+    start = if first >= 0 { first } else { 0 };
+    i = start;
+    while i >= 0 && i < size(&lp.checks) && i < size(&block.steps) ~ {
+        if (get(&block.steps, i) is ExecutionStep::Check) && (get(&lp.checks, i) is ExecutionStep::Check) {
+            note = "ambiguous fast-loop obligation at block ".concatString(String::fromInt(block.id)).concatStr(", step ").concat(String::fromInt(i)).concatStr(" (guard or invariant)");
+            if stderr.contains(note.asStr()) { return true; };
+        };
+        i = i + 1;
+    };
+    return false;
+};
+
+fn testAll() -> Int ~ {
+    evBin = getEnv(String::fromStr("TERSUS_BIN"));
+    root = getEnv(String::fromStr("TERSUS_LITERAL_TEST_ROOT"));
+    if !evBin.ok || size(&evBin.value.bytes) = 0 || !root.ok || size(&root.value.bytes) = 0 {
+        return fail(String::fromStr("run this fixture with scripts/check-flat-pattern-integration.sh"));
+    };
+    bin = evBin.value;
+    tmpDir = root.value;
+
+    // 1. checks_pass: nested list literal ONLY in fast-loop invariant.
+    s1 = runScenario(&bin, &tmpDir, "checks_pass",
+        "fn f(n: Int) -> Int [{ affirm n >= 0; }] [{ affirm return = 0; }] {\n    i = n;\n    while i > 0 [{\n        affirm i >= 0;\n        affirm size([[17, 23]]) = 1;\n        affirm get(get([[17, 23]], 0), 1) = 23;\n    }] shrinks i {\n        i = i - 1;\n    };\n    return i;\n};\nreturn f(3);\n",
+        "f");
+    if !s1.ok || s1.cliCode != 0 {
+        return fail("checks_pass failed: ".concatString(&s1.err).concatStr(" / ").concat(&s1.cliStderr));
+    };
+    h1 = findFastLoopHeader(&s1.decoded);
+    b1Opt = blockById(&s1.decoded, h1);
+    if h1 < 0 || b1Opt is Option::None { return fail(String::fromStr("checks_pass: no fast Loop header")); };
+    b1 = (b1Opt as Option::Some).value;
+    if !(b1.end is ExecutionEnd::Loop) { return fail(String::fromStr("checks_pass: expected Loop")); };
+    lp1 = b1.end as ExecutionEnd::Loop;
+    if nonHeaderLiteralCount(&s1.decoded, h1) != 0 || countLiteralTotal(&b1.steps) != 0 {
+        return fail(String::fromStr("checks_pass: literal leaked to non-header or guard steps"));
+    };
+    if countLiteralPrefix(&lp1.checks) < 7 || countLiteralBuiltins(&lp1.checks, ValidatorBuiltin::ListLit) != 2 {
+        return fail(String::fromStr("checks_pass: missing transitive nested ListLit prefix in lp.checks"));
+    };
+    if countLiteralPrefix(&lp1.assumptions) < 7 || countLiteralTotal(&lp1.measureSteps) != 0 {
+        return fail(String::fromStr("checks_pass: unexpected assumptions/measureSteps literal counts"));
+    };
+    // 2. The wrong literal invariant retains its specific diagnostic.
+    s2 = runScenario(&bin, &tmpDir, "checks_fail_entry",
+        "fn f(n: Int) -> Int [{ affirm n >= 0; }] [{ affirm return = 0; }] {\n    i = n;\n    while i > 0 [{\n        affirm i >= 0;\n        affirm size([[17, 23]]) = 1;\n        affirm get(get([[17, 23]], 0), 1) = 24;\n    }] shrinks i {\n        i = i - 1;\n    };\n    return i;\n};\nreturn f(3);\n",
+        "f");
+    if !s2.ok || s2.cliCode = 0 {
+        return fail("checks_fail_entry: expected Unproved refusal: ".concatString(&s2.err));
+    };
+    if !s2.cliStderr.contains("the invariant get(get([[17, 23]], 0), 1) = 24 of the loop") {
+        return fail("checks_fail_entry: misaligned note: ".concatString(&s2.cliStderr));
+    };
+    // 3. A body update invalidates the invariant; the diagnostic still names it.
+    s3 = runScenario(&bin, &tmpDir, "checks_fail_latch",
+        "fn f(n: Int) -> Int [{ affirm n >= 0; }] [{ affirm return = 0; }] {\n    i = n;\n    k = 23;\n    while i > 0 [{\n        affirm i >= 0;\n        affirm k = get(get([[17, 23]], 0), 1);\n    }] shrinks i {\n        k = 24;\n        i = i - 1;\n    };\n    return i;\n};\nreturn f(3);\n",
+        "f");
+    if !s3.ok || s3.cliCode = 0 {
+        return fail("checks_fail_latch: expected Unproved refusal: ".concatString(&s3.err));
+    };
+    if !s3.cliStderr.contains("the invariant k = get(get([[17, 23]], 0), 1) of the loop") {
+        return fail("checks_fail_latch: misaligned note: ".concatString(&s3.cliStderr));
+    };
+    // 4. The literal-backed invariant supports a body and exit obligation on k.
+    s4 = runScenario(&bin, &tmpDir, "literal_assumptions",
+        "fn f(n: Int) -> Int [{ affirm n >= 0; }] [{ affirm return = 23; }] {\n    i = n;\n    k = 23;\n    m = 10;\n    while i > 0 [{\n        affirm i >= 0;\n        affirm k = get(get([[17, 23]], 0), 1);\n    }] shrinks i {\n        affirm k = 23;\n        t = k;\n        k = t;\n        if i = 1 { m = 11; };\n        i = i - 1;\n    };\n    affirm k = 23;\n    return k;\n};\nreturn f(3);\n",
+        "f");
+    if !s4.ok || s4.cliCode != 0 {
+        return fail("literal_assumptions failed: ".concatString(&s4.err).concatStr(" / ").concat(&s4.cliStderr));
+    };
+    h4 = findFastLoopHeader(&s4.decoded);
+    b4Opt = blockById(&s4.decoded, h4);
+    if h4 < 0 || b4Opt is Option::None { return fail(String::fromStr("literal_assumptions: no header")); };
+    b4 = (b4Opt as Option::Some).value;
+    if !(b4.end is ExecutionEnd::Loop) { return fail(String::fromStr("literal_assumptions: expected Loop")); };
+    lp4 = b4.end as ExecutionEnd::Loop;
+    if nonHeaderLiteralCount(&s4.decoded, h4) != 0 || countLiteralTotal(&b4.steps) != 0 || countLiteralPrefix(&lp4.assumptions) < 7 {
+        return fail(String::fromStr("literal_assumptions: literal placement violated"));
+    };
+    // 4b. A wrong body obligation still refuses with its own note.
+    s4b = runScenario(&bin, &tmpDir, "assumptions_body_fail",
+        "fn f(n: Int) -> Int [{ affirm n >= 0; }] [{ affirm return = 23; }] {\n    i = n;\n    k = 23;\n    while i > 0 [{\n        affirm i >= 0;\n        affirm k = get(get([[17, 23]], 0), 1);\n    }] shrinks i {\n        affirm k = 24;\n        t = k;\n        k = t;\n        i = i - 1;\n    };\n    return k;\n};\nreturn f(3);\n",
+        "f");
+    if !s4b.ok || s4b.cliCode = 0 {
+        return fail("assumptions_body_fail: expected refusal: ".concatString(&s4b.err));
+    };
+    if !s4b.cliStderr.contains("k = 24") { return fail(s4b.cliStderr); };
+    // 5. measure_down_pass: actual nested literal application FIRST and ONLY used in lp.measureSteps (CountingDown).
+    s5 = runScenario(&bin, &tmpDir, "measure_down_pass",
+        "fn cap(x: Int) -> Int [{ affirm x >= 0; affirm x <= get(get([[17, 23]], 0), 1); }] [{ affirm return = get(get([[17, 23]], 0), 1) - x; }] {\n    return 23 - x;\n};\nfn f(n: Int) -> Int [{ affirm n >= 0; affirm n <= 23; }] [{ affirm return = 23; }] {\n    i = n;\n    while i < 23 [{ affirm i >= 0; affirm i <= 23; }] shrinks cap(i) {\n        i = i + 1;\n    };\n    return i;\n};\nreturn f(0);\n",
+        "f");
+    if !s5.ok || s5.cliCode != 0 {
+        return fail("measure_down_pass failed: ".concatString(&s5.err).concatStr(" / ").concat(&s5.cliStderr));
+    };
+    h5 = findFastLoopHeader(&s5.decoded);
+    b5Opt = blockById(&s5.decoded, h5);
+    if h5 < 0 || b5Opt is Option::None { return fail(String::fromStr("measure_down_pass: no header")); };
+    b5 = (b5Opt as Option::Some).value;
+    if !(b5.end is ExecutionEnd::Loop) { return fail(String::fromStr("measure_down_pass: expected Loop")); };
+    lp5 = b5.end as ExecutionEnd::Loop;
+    if nonHeaderLiteralCount(&s5.decoded, h5) != 0 || countLiteralTotal(&b5.steps) != 0 || countLiteralTotal(&lp5.checks) != 0 || countLiteralTotal(&lp5.assumptions) != 0 {
+        return fail(String::fromStr("measure_down_pass: literal leaked outside measureSteps"));
+    };
+    if countLiteralPrefix(&lp5.measureSteps) < 7 || countLiteralBuiltins(&lp5.measureSteps, ValidatorBuiltin::ListLit) != 2 {
+        return fail(String::fromStr("measure_down_pass: missing transitive literal prefix in measureSteps"));
+    };
+    // 6. measure_up_pass: CountingUp upper-bound measure (evalLoopUpper) with nested literal ONLY in measureSteps.
+    s6 = runScenario(&bin, &tmpDir, "measure_up_pass",
+        "fn upperBound(k: Int) -> Int [{ affirm k >= 0; affirm k <= get(get([[17, 23]], 0), 1); }] [{ affirm return = get(get([[17, 23]], 0), 1); }] {\n    return 23;\n};\nfn f(n: Int) -> Int [{ affirm n >= 0; affirm n <= 23; }] [{ affirm return = 23; }] {\n    i = n;\n    while i < 23 [{ affirm i >= 0; affirm i <= 23; }] shrinks upperBound(0) - i {\n        i = i + 1;\n    };\n    return i;\n};\nreturn f(0);\n",
+        "f");
+    if !s6.ok || s6.cliCode != 0 {
+        return fail("measure_up_pass failed: ".concatString(&s6.err).concatStr(" / ").concat(&s6.cliStderr));
+    };
+    h6 = findFastLoopHeader(&s6.decoded);
+    b6Opt = blockById(&s6.decoded, h6);
+    if h6 < 0 || b6Opt is Option::None { return fail(String::fromStr("measure_up_pass: no header")); };
+    b6 = (b6Opt as Option::Some).value;
+    if !(b6.end is ExecutionEnd::Loop) { return fail(String::fromStr("measure_up_pass: expected Loop")); };
+    lp6 = b6.end as ExecutionEnd::Loop;
+    if !(lp6.variantMode is LoopVariantMode::CountingUp) || countLiteralTotal(&b6.steps) != 0 || countLiteralTotal(&lp6.checks) != 0 || countLiteralPrefix(&lp6.measureSteps) < 7 {
+        return fail(String::fromStr("measure_up_pass: expected CountingUp with literal prefix only in measureSteps"));
+    };
+
+    // 7. The guard owns its array facts; its non-overlapping failure keeps the bounds note.
+    s7 = runScenario(&bin, &tmpDir, "guard_isolation",
+        "fn f(n: Int) -> Int [{ affirm n >= 0; affirm n <= 2; }] [{ affirm return = 2; }] {\n    i = n;\n    while i < get(#[10, 2], 1) [{\n        affirm i >= 0;\n        affirm i <= 2;\n        affirm size([[17, 23]]) = 1;\n    }] shrinks 2 - i {\n        i = i + 1;\n    };\n    return i;\n};\nreturn f(0);\n",
+        "f");
+    if !s7.ok || s7.cliCode != 0 {
+        return fail("guard_isolation failed: ".concatString(&s7.err).concatStr(" / ").concat(&s7.cliStderr));
+    };
+    h7 = findFastLoopHeader(&s7.decoded);
+    b7Opt = blockById(&s7.decoded, h7);
+    if h7 < 0 || b7Opt is Option::None { return fail(String::fromStr("guard_isolation: no header")); };
+    b7 = (b7Opt as Option::Some).value;
+    if !(b7.end is ExecutionEnd::Loop) { return fail(String::fromStr("guard_isolation: expected Loop")); };
+    lp7 = b7.end as ExecutionEnd::Loop;
+    guardLits = collectLiteralTerms(&b7.steps);
+    checkLits = collectLiteralTerms(&lp7.checks);
+    if size(&guardLits) != 1 || size(&checkLits) != 2 || listsShareInt(&guardLits, &checkLits) || countLiteralTotal(&lp7.measureSteps) != 0 {
+        return fail(String::fromStr("guard_isolation: guard and invariant literal sets were not disjoint"));
+    };
+
+    s7b = runScenario(&bin, &tmpDir, "guard_bounds",
+        "fn f(n: Int, k: Int) -> Int [{ affirm n >= 0; affirm n <= 2; affirm k >= 0; }] [{ affirm return = 2; }] {\n    i = n;\n    while i < get(#[10, 2], k) [{\n        affirm i >= 0;\n        affirm i <= 2;\n        affirm size([[17, 23]]) = 1;\n    }] shrinks 2 - i {\n        i = i + 1;\n    };\n    return i;\n};\nreturn f(0, 2);\n",
+        "f");
+    if !s7b.ok || s7b.cliCode = 0 {
+        return fail("guard_bounds: expected refusal: ".concatString(&s7b.err));
+    };
+    if !s7b.cliStderr.contains("index < size(list)") {
+        return fail("guard_bounds: expected guard bounds note, got: ".concatString(&s7b.cliStderr));
+    };
+
+    // A smaller invariant prefix lets the guard bounds obligation share its index.
+    overlap = runScenario(&bin, &tmpDir, "guard_overlap",
+        "fn f(n: Int, k: Int) -> Int [{ affirm n >= 0; affirm n <= 2; affirm k >= 0; }] [{ affirm return = 2; }] {\n    i = n;\n    while i < get(#[10, 2], k) [{\n        affirm i >= 0;\n        affirm i <= 2;\n        affirm size([17]) = 1;\n    }] shrinks 2 - i {\n        i = i + 1;\n    };\n    return i;\n};\nreturn f(0, 2);\n",
+        "f");
+    if !overlap.ok || overlap.cliCode = 0 || overlap.cliStderr.contains("the invariant size([17]) = 1") {
+        return fail("guard_overlap: expected ambiguous refusal: ".concatString(&overlap.err).concatStr(" / ").concat(&overlap.cliStderr));
+    };
+    hOverlap = findFastLoopHeader(&overlap.decoded);
+    bOverlapOpt = blockById(&overlap.decoded, hOverlap);
+    if bOverlapOpt is Option::None { return fail(String::fromStr("guard_overlap: no header")); };
+    bOverlap = (bOverlapOpt as Option::Some).value;
+    if !matchesOverlapNote(&bOverlap, &overlap.cliStderr) { return fail(overlap.cliStderr); };
+
+    // 8. cfg_loop_preserved: ExecutionEnd::LoopCfg keeps its pure literal header in block.steps.
+    s8 = runScenario(&bin, &tmpDir, "cfg_preserved",
+        "fn f(n: Int) -> Int [{ affirm n >= 0; affirm n <= 100; }] [{ affirm return = 0; }] {\n    i = n;\n    while i > 0 && i <= 100 [{\n        affirm i >= 0;\n        affirm i <= 100;\n        affirm size([[17, 23]]) = 1;\n    }] shrinks i {\n        i = i - 1;\n    };\n    return i;\n};\nreturn f(3);\n",
+        "f");
+    if !s8.ok || s8.cliCode != 0 {
+        return fail("cfg_preserved failed: ".concatString(&s8.err).concatStr(" / ").concat(&s8.cliStderr));
+    };
+    h8 = findCfgLoopHeader(&s8.decoded);
+    b8Opt = blockById(&s8.decoded, h8);
+    if h8 < 0 || b8Opt is Option::None { return fail(String::fromStr("cfg_preserved: no LoopCfg header")); };
+    b8 = (b8Opt as Option::Some).value;
+    if !(b8.end is ExecutionEnd::LoopCfg) { return fail(String::fromStr("cfg_preserved: expected LoopCfg")); };
+    lp8 = b8.end as ExecutionEnd::LoopCfg;
+    if countLiteralPrefix(&b8.steps) != size(&b8.steps) || size(&b8.steps) < 7 || countLiteralTotal(&lp8.checks) != 0 || countLiteralTotal(&lp8.assumptions) != 0 || countLiteralTotal(&lp8.measureSteps) != 0 {
+        return fail(String::fromStr("cfg_preserved: LoopCfg pure header was altered"));
+    };
+
+    return 0;
+};
+
+return testAll();
