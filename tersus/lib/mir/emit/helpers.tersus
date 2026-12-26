@@ -2,6 +2,7 @@ import data::codec::codec { Type, wordKindSigned, wordKindBits, floatKindBits, p
 
 import mir::emit::types {
     Ctx,
+    Gen,
     closurePayloadSlot,
     dropKindsIn,
     dropRangeSymbol,
@@ -58,19 +59,19 @@ fn dropRegSliceArgs(baseIdx: Int, count: Int) -> String ~ {
     };
     return out;
 };
-fn fieldsAlignIn(cx: &Ctx, fields: &List<Field>) -> Int ~ {
+fn fieldsAlignIn(g: &mut Gen, cx: &Ctx, fields: &List<Field>) -> Int ~ {
     align = 1;
     for f in fields {
-        l = layoutIn(cx, &f.ty);
+        l = layoutIn(g, cx, &f.ty);
         if l.align > align { align = l.align; };
     };
     return align;
 };
-fn variantDropKindCount(cx: &Ctx, fields: &List<Field>) -> Int ~ {
+fn variantDropKindCount(g: &mut Gen, cx: &Ctx, fields: &List<Field>) -> Int ~ {
     total = 0;
     for f in fields {
-        if needsDropIn(cx, &f.ty) {
-            fks = dropKindsIn(cx, &f.ty);
+        if needsDropIn(g, cx, &f.ty) {
+            fks = dropKindsIn(g, cx, &f.ty);
             total = total +| size(&fks);
         };
     };
@@ -78,7 +79,7 @@ fn variantDropKindCount(cx: &Ctx, fields: &List<Field>) -> Int ~ {
 };
 
 // The lines that free the fields of one variant of a value at %slot, the fields from the byte `start`
-fn dropFieldLines(cx: &Ctx, variantIndex: Int, fields: &List<Field>, start: Int, regOffset: Int) -> List<String> ~ {
+fn dropFieldLines(g: &mut Gen, cx: &Ctx, variantIndex: Int, fields: &List<Field>, start: Int, regOffset: Int) -> List<String> ~ {
     symPrefix = &cx.symbolPrefix;
     types = &cx.types;
     out = noStrings();
@@ -86,9 +87,9 @@ fn dropFieldLines(cx: &Ctx, variantIndex: Int, fields: &List<Field>, start: Int,
     i = 0;
     curReg = regOffset;
     for f in fields {
-        l = layoutIn(cx, &f.ty);
+        l = layoutIn(g, cx, &f.ty);
         offset = roundUp(offset, l.align);
-        if needsDropIn(cx, &f.ty) {
+        if needsDropIn(g, cx, &f.ty) {
             reg = String::new();
             if start +| offset = 0 {
                 reg = String::fromStr("%slot");
@@ -98,7 +99,7 @@ fn dropFieldLines(cx: &Ctx, variantIndex: Int, fields: &List<Field>, start: Int,
                 dg0 = gep.pushStrView("    "); dg1 = gep.pushStr(&reg); dg2 = gep.pushStrView(" = getelementptr i8, ptr %slot, i64 "); dg3 = pushIntDigits(&mut gep, start +| offset);
                 out.push(gep);
             };
-            fks = dropKindsIn(cx, &f.ty);
+            fks = dropKindsIn(g, cx, &f.ty);
             dsym = dropSymbol(symPrefix, types, &f.ty);
             dargs = dropRegSliceArgs(curReg, size(&fks));
             callCap = size(&dsym.bytes) +| size(&reg.bytes) +| size(&dargs.bytes) +| 20;
@@ -125,7 +126,7 @@ fn finishHelperFn(internalize: Bool, sig: &String, body: &List<String>) -> List<
 
 // The function that frees what a value of the type owns: the drop of the type first when it has one, then what its fields
 // or its elements own. It is called only on a value that is whole: the ownership pass drops nothing that was moved out
-fn dropFunctionBodyLines(cx: &Ctx, p: &Program, tbl: &ProgramDropTable, t: &Type) -> List<String> ~ {
+fn dropFunctionBodyLines(g: &mut Gen, cx: &Ctx, p: &Program, tbl: &ProgramDropTable, t: &Type) -> List<String> ~ {
     symPrefix = &cx.symbolPrefix;
     types = &cx.types;
     out = noStrings();
@@ -152,7 +153,7 @@ fn dropFunctionBodyLines(cx: &Ctx, p: &Program, tbl: &ProgramDropTable, t: &Type
         return out;
     };
     if arr.ok {
-        step = layoutIn(cx, &arr.elem).size;
+        step = layoutIn(g, cx, &arr.elem).size;
         out.push(String::fromStr("    br label %ahead"));
         out.push(String::fromStr("ahead:"));
         out.push(String::fromStr("    %ai = phi i64 [0, %entry], [%anext, %abody]"));
@@ -161,7 +162,7 @@ fn dropFunctionBodyLines(cx: &Ctx, p: &Program, tbl: &ProgramDropTable, t: &Type
         out.push(String::fromStr("abody:"));
         out.push("    %aoff = mul i64 %ai, ".thenString(showInt(step)));
         out.push(String::fromStr("    %ap = getelementptr i8, ptr %slot, i64 %aoff"));
-        ek = dropKindsIn(cx, &arr.elem);
+        ek = dropKindsIn(g, cx, &arr.elem);
         out.push("    call void ".thenString(dropSymbol(symPrefix, types, arr.elem)).concatStr("(ptr %ap").then(dropRegSliceArgs(0, size(&ek))).concatStr(")"));
         out.push(String::fromStr("    %anext = add i64 %ai, 1"));
         out.push(String::fromStr("    br label %ahead"));
@@ -173,7 +174,7 @@ fn dropFunctionBodyLines(cx: &Ctx, p: &Program, tbl: &ProgramDropTable, t: &Type
         fields = [];
         es = (t as Type::TTuple).elems;
         for i in 0..size(&es) { fields.push(Field { name: showInt(i), ty: clone(get(&es, i)) }); };
-        for l in dropFieldLines(cx, 0, &fields, 0, 0) { out.push(clone(l)); };
+        for l in dropFieldLines(g, cx, 0, &fields, 0, 0) { out.push(clone(l)); };
         out.push(String::fromStr("    ret void"));
         return out;
     };
@@ -183,7 +184,7 @@ fn dropFunctionBodyLines(cx: &Ctx, p: &Program, tbl: &ProgramDropTable, t: &Type
     isEnumKind = isEnum(types, n.text);
     payload = 1;
     for v in variants {
-        la = fieldsAlignIn(cx, &v.fields);
+        la = fieldsAlignIn(g, cx, &v.fields);
         if la > payload { payload = la; };
     };
     start = 0;
@@ -213,8 +214,8 @@ fn dropFunctionBodyLines(cx: &Ctx, p: &Program, tbl: &ProgramDropTable, t: &Type
         varOff = selfRegCount;
         for v in &variants {
             out.push("v".thenString(showInt(j)).concatStr(":"));
-            for l in dropFieldLines(cx, j, &v.fields, start, varOff) { out.push(clone(l)); };
-            varOff = varOff +| variantDropKindCount(cx, &v.fields);
+            for l in dropFieldLines(g, cx, j, &v.fields, start, varOff) { out.push(clone(l)); };
+            varOff = varOff +| variantDropKindCount(g, cx, &v.fields);
             out.push(String::fromStr("    br label %done"));
             j = j +| 1;
         };
@@ -224,26 +225,26 @@ fn dropFunctionBodyLines(cx: &Ctx, p: &Program, tbl: &ProgramDropTable, t: &Type
     };
     if size(&variants) > 0 {
         v0 = get(&variants, 0);
-        for l in dropFieldLines(cx, 0, &v0.fields, start, selfRegCount) { out.push(clone(l)); };
+        for l in dropFieldLines(g, cx, 0, &v0.fields, start, selfRegCount) { out.push(clone(l)); };
     };
     out.push(String::fromStr("    ret void"));
     return out;
 };
-fn dropFunctionLines(cx: &Ctx, p: &Program, tbl: &ProgramDropTable, t: &Type) -> List<String> ~ {
-    body = dropFunctionBodyLines(cx, p, tbl, t);
+fn dropFunctionLines(g: &mut Gen, cx: &Ctx, p: &Program, tbl: &ProgramDropTable, t: &Type) -> List<String> ~ {
+    body = dropFunctionBodyLines(g, cx, p, tbl, t);
     if size(&body) = 0 { return noStrings(); };
-    kinds = dropKindsIn(cx, t);
+    kinds = dropKindsIn(g, cx, t);
     sig = helperLinkage(cx.internalizeExports).concat(" void ").then(dropSymbol(&cx.symbolPrefix, &cx.types, t)).concatStr("(ptr %slot").then(dropRegParamDecl(&kinds)).concatStr(") nounwind");
     return finishHelperFn(cx.internalizeExports, &sig, &body);
 };
 
 // The function that frees what each of a run of values of the type owns (Addr::dropRange)
-fn dropRangeFunctionLines(cx: &Ctx, t: &Type) -> List<String> ~ {
+fn dropRangeFunctionLines(g: &mut Gen, cx: &Ctx, t: &Type) -> List<String> ~ {
     symPrefix = &cx.symbolPrefix;
     types = &cx.types;
     body = noStrings();
-    step = layoutIn(cx, t).size;
-    kinds = dropKindsIn(cx, t);
+    step = layoutIn(g, cx, t).size;
+    kinds = dropKindsIn(g, cx, t);
     sig = helperLinkage(cx.internalizeExports).concat(" void ").then(dropRangeSymbol(symPrefix, types, t)).concatStr("(ptr %basep, i64 %count").then(dropRegParamDecl(&kinds)).concatStr(") nounwind");
     body.push(String::fromStr("entry:"));
     body.push(String::fromStr("    br label %rhead"));
@@ -262,35 +263,35 @@ fn dropRangeFunctionLines(cx: &Ctx, t: &Type) -> List<String> ~ {
     return finishHelperFn(cx.internalizeExports, &sig, &body);
 };
 
-fn dropOnlyFunctions(cx: &Ctx, p: &Program, closed: &List<Type>) -> List<String> ~ {
+fn dropOnlyFunctions(g: &mut Gen, cx: &Ctx, p: &Program, closed: &List<Type>) -> List<String> ~ {
     symPrefix = &cx.symbolPrefix;
     types = &cx.types;
     tbl = computeProgramDropTable(p);
     out = noStrings();
     seen = HashSet::withCapacity(size(closed));
     for t in closed {
-        if needsDropIn(cx, t) && hasDropHelper(t) {
+        if needsDropIn(g, cx, t) && hasDropHelper(t) {
             sym = dropSymbol(symPrefix, types, t);
             if !HashSet::contains(&seen, &sym) {
                 seen.insert(sym);
-                for l in dropFunctionLines(cx, p, &tbl, t) { out.push(clone(l)); };
+                for l in dropFunctionLines(g, cx, p, &tbl, t) { out.push(clone(l)); };
                 out.push(String::new());
             };
         };
     };
     return out;
 };
-fn dropRangeFunctions(cx: &Ctx, closed: &List<Type>) -> List<String> ~ {
+fn dropRangeFunctions(g: &mut Gen, cx: &Ctx, closed: &List<Type>) -> List<String> ~ {
     symPrefix = &cx.symbolPrefix;
     types = &cx.types;
     out = noStrings();
     seen = HashSet::withCapacity(size(closed));
     for t in closed {
-        if needsDropIn(cx, t) && hasDropHelper(t) {
+        if needsDropIn(g, cx, t) && hasDropHelper(t) {
             sym = dropRangeSymbol(symPrefix, types, t);
             if !HashSet::contains(&seen, &sym) {
                 seen.insert(sym);
-                for l in dropRangeFunctionLines(cx, t) { out.push(clone(l)); };
+                for l in dropRangeFunctionLines(g, cx, t) { out.push(clone(l)); };
                 out.push(String::new());
             };
         };
@@ -358,11 +359,11 @@ fn printCallLines(symPrefix: &String, types: &List<TypeDecl>, tagIn: &String, ty
 };
 
 // The lines of the loop that prints elements (of the type at %<tag>p offsets in %base, their number in %count), between the brackets
-fn printElementsLines(cx: &Ctx, tagIn: &String, elem: &Type) -> List<String> ~ {
+fn printElementsLines(g: &mut Gen, cx: &Ctx, tagIn: &String, elem: &Type) -> List<String> ~ {
     types = &cx.types;
     symPrefix = &cx.symbolPrefix;
     out = noStrings();
-    step = layoutIn(cx, elem).size;
+    step = layoutIn(g, cx, elem).size;
     for l in printTextLines(tagIn.thenStr("o"), String::fromStr("[")) { out.push(clone(l)); };
     out.push("    br label %".thenString(tagIn).concatStr("head"));
     out.push(tagIn.thenStr("head:"));
@@ -449,10 +450,10 @@ fn printDecimalLines(signed: Bool) -> List<String> ~ {
 };
 
 // The offset of each field of a variant (after the tag of an enum)
-fn printFieldStart(cx: &Ctx, variants: &List<Variant>, isEnumKind: Bool) -> Int ~ {
+fn printFieldStart(g: &mut Gen, cx: &Ctx, variants: &List<Variant>, isEnumKind: Bool) -> Int ~ {
     payload = 1;
     for v in variants {
-        la = fieldsAlignIn(cx, &v.fields);
+        la = fieldsAlignIn(g, cx, &v.fields);
         if la > payload { payload = la; };
     };
     if isEnumKind { return roundUp(4, payload); };
@@ -525,7 +526,7 @@ fn printDecimal128Lines(signed: Bool) -> List<String> ~ {
 };
 
 // The function that prints a value of the type
-fn printFunctionBodyLines(cx: &Ctx, t: &Type) -> List<String> ~ {
+fn printFunctionBodyLines(g: &mut Gen, cx: &Ctx, t: &Type) -> List<String> ~ {
     types = &cx.types;
     symPrefix = &cx.symbolPrefix;
     st = &cx.storage;
@@ -582,7 +583,7 @@ fn printFunctionBodyLines(cx: &Ctx, t: &Type) -> List<String> ~ {
     if arr.ok {
         out.push(String::fromStr("    %base = inttoptr i64 %w to ptr"));
         out.push("    %count = add i64 ".thenString(showInt(arr.length)).concatStr(", 0"));
-        for l in printElementsLines(cx, String::fromStr("a"), arr.elem) { out.push(clone(l)); };
+        for l in printElementsLines(g, cx, String::fromStr("a"), arr.elem) { out.push(clone(l)); };
         out.push(String::fromStr("    ret void"));
         return out;
     };
@@ -593,7 +594,7 @@ fn printFunctionBodyLines(cx: &Ctx, t: &Type) -> List<String> ~ {
         offset = 0;
         for i in 0..size(&es) {
             et = get(&es, i);
-            l = layoutIn(cx, et);
+            l = layoutIn(g, cx, et);
             offset = roundUp(offset, l.align);
             if i > 0 {
                 for l2 in printTextLines("ts".thenString(showInt(i)), String::fromStr(", ")) { out.push(clone(l2)); };
@@ -617,7 +618,7 @@ fn printFunctionBodyLines(cx: &Ctx, t: &Type) -> List<String> ~ {
     };
     variants = variantsOf(types, n.text);
     enumKind = isEnum(types, n.text);
-    start = printFieldStart(cx, variants, enumKind);
+    start = printFieldStart(g, cx, variants, enumKind);
     out.push(String::fromStr("    %slot = inttoptr i64 %w to ptr"));
     if size(variants) > 0 && size(get(variants, 0).fields) > 0 && isTrustedStorageDeclName(st, &n.text) {
         fields = get(variants, 0).fields;
@@ -626,7 +627,7 @@ fn printFunctionBodyLines(cx: &Ctx, t: &Type) -> List<String> ~ {
         offset = 0;
         i = 0;
         for f in fields {
-            l = layoutIn(cx, &f.ty);
+            l = layoutIn(g, cx, &f.ty);
             offset = roundUp(offset, l.align);
             if i = 0 { offset0 = start +| offset; };
             if i = 1 { lenOffset = start +| offset; };
@@ -641,7 +642,7 @@ fn printFunctionBodyLines(cx: &Ctx, t: &Type) -> List<String> ~ {
                 out.push(String::fromStr("    %base = load ptr, ptr %addrp"));
                 out.push("    %lenp = getelementptr i8, ptr %slot, i64 ".thenString(showInt(lenOffset)));
                 out.push(String::fromStr("    %count = load i64, ptr %lenp"));
-                for l in printElementsLines(cx, String::fromStr("l"), elem) { out.push(clone(l)); };
+                for l in printElementsLines(g, cx, String::fromStr("l"), elem) { out.push(clone(l)); };
             } else {
                 out.push(String::fromStr("    %eheldp = load ptr, ptr %addrp"));
                 for l in printCallLines(symPrefix, types, String::fromStr("eheld"), elem) { out.push(clone(l)); };
@@ -673,7 +674,7 @@ fn printFunctionBodyLines(cx: &Ctx, t: &Type) -> List<String> ~ {
             offset = 0;
             i = 0;
             for f in v.fields {
-                l = layoutIn(cx, &f.ty);
+                l = layoutIn(g, cx, &f.ty);
                 offset = roundUp(offset, l.align);
                 if i > 0 {
                     for l2 in printTextLines("s".thenString(showInt(j)).concatStr(".").then(showInt(i)), String::fromStr(", ")) { out.push(clone(l2)); };
@@ -694,14 +695,14 @@ fn printFunctionBodyLines(cx: &Ctx, t: &Type) -> List<String> ~ {
     out.push(String::fromStr("    ret void"));
     return out;
 };
-fn printFunctionLines(cx: &Ctx, t: &Type) -> List<String> ~ {
+fn printFunctionLines(g: &mut Gen, cx: &Ctx, t: &Type) -> List<String> ~ {
     sig = helperLinkage(cx.internalizeExports).concat(" void ").then(printSymbol(&cx.symbolPrefix, &cx.types, t)).concatStr("(i64 %w) nounwind");
-    body = printFunctionBodyLines(cx, t);
+    body = printFunctionBodyLines(g, cx, t);
     return finishHelperFn(cx.internalizeExports, &sig, &body);
 };
 
 // A print function for every type the program holds a value of
-fn printFunctions(cx: &Ctx, closed: &List<Type>) -> List<String> ~ {
+fn printFunctions(g: &mut Gen, cx: &Ctx, closed: &List<Type>) -> List<String> ~ {
     symPrefix = &cx.symbolPrefix;
     types = &cx.types;
     out = noStrings();
@@ -710,7 +711,7 @@ fn printFunctions(cx: &Ctx, closed: &List<Type>) -> List<String> ~ {
         sym = printSymbol(symPrefix, types, t);
         if !HashSet::contains(&seen, &sym) {
             seen.insert(sym);
-            for l in printFunctionLines(cx, t) { out.push(clone(l)); };
+            for l in printFunctionLines(g, cx, t) { out.push(clone(l)); };
             out.push(String::new());
         };
     };

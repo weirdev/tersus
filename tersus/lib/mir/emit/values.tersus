@@ -49,7 +49,11 @@ import mir::emit::types {
     resolveAllocLocalWith,
     sequenceElem,
     slotsIn,
-    tupleElemOffset
+    tupleElemOffset,
+    Gen,
+    failG,
+    failGS,
+    newGen
 };
 import mir::reader::reader { Constant, Operand, RefStep, Function };
 import mir::support::support {
@@ -72,39 +76,22 @@ import mir::support::support {
 // Everything the Haskell emits is here: words, values held inline (arrays, structs and enums), Boxes, clones and drops, the calls and returns of each, and the function
 // around its blocks. `bodies` shows the blocks of each function, `ir` is all of the IR.
 
-struct ConstPool { pub symbolPrefix: String, pub defs: HashMap<String, String>, pub lines: List<String> };
+// A static record global: `declKey` names its content, and `line` defines `symbol`, which `defs` maps the key to.
+struct StaticRec { pub declKey: String, pub symbol: String, pub line: String };
+
+impl Clone for StaticRec { };
+// `lines` holds read-only constants; `statics` holds static records in first-use order, kept apart so
+// parallel stripes can share records by key.
+struct ConstPool { pub symbolPrefix: String, pub defs: HashMap<String, String>, pub lines: List<String>, pub statics: List<StaticRec> };
 
 impl Clone for ConstPool { };
 fn emptyConstPoolWithPrefix(symbolPrefix: &String) -> ConstPool [{}] [{}] {
-    return ConstPool { symbolPrefix: clone(symbolPrefix), defs: HashMap::new(), lines: noStrings() };
+    return ConstPool { symbolPrefix: clone(symbolPrefix), defs: HashMap::new(), lines: noStrings(), statics: [] };
 };
 fn emptyConstPool() -> ConstPool [{}] [{}] {
     return emptyConstPoolWithPrefix(String::new());
 };
 
-struct Gen { pub count: Int, pub lines: List<String>, pub types: List<Type>, pub globals: List<String>, pub temps: List<String>, pub error: String, pub owner: String, pub peekPtrs: List<Bool>, pub usedLocals: List<Bool>, pub ssaLocals: List<Bool>, pub ssaVals: List<String>, pub debugLoc: Int };
-
-impl Clone for Gen { };
-fn newGen(owner: &String) -> Gen [{}] [{}] {
-    return Gen { count: 0, lines: noStrings(), types: noTypes(), globals: noStrings(), temps: noStrings(), error: String::new(), owner: clone(owner), peekPtrs: [], usedLocals: [], ssaLocals: [], ssaVals: [], debugLoc: 0 - 1 };
-};
-fn withPeekPtrs(g: Gen, peekPtrs: List<Bool>) -> Gen [{}] [{}] {
-    g.peekPtrs = peekPtrs;
-    return g;
-};
-fn withLocalEmitInfo(g: Gen, usedLocals: List<Bool>, ssaLocals: List<Bool>) -> Gen [{}] [{}] {
-    n = size(&ssaLocals);
-    vals = List::withCapacity(n);
-    i = 0;
-    while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
-        vals.push(String::new());
-        i = i + 1;
-    };
-    g.usedLocals = usedLocals;
-    g.ssaLocals = ssaLocals;
-    g.ssaVals = vals;
-    return g;
-};
 fn isPeekPtr(g: &Gen, l: Int) -> Bool [{}] [{}] {
     return l >= 0 && l < size(&g.peekPtrs) && get(&g.peekPtrs, l);
 };
@@ -135,18 +122,6 @@ fn localAddress(g: &mut Gen, l: Int) -> String ~ {
         return ins(g, "pk", "load ptr, ptr ".thenString(slot(l)));
     };
     return slot(l);
-};
-
-// The first error is the one that is kept
-fn failG(g: &mut Gen, message: &String) -> Int writes(g) [{}] [{}] {
-    if size((*g).error.bytes) > 0 { return 0; };
-    err = clone(message);
-    (*g).error = err;
-    return 0;
-};
-fn failGS(g: &mut Gen, message: &String) -> String writes(g) [{}] [{}] {
-    d = failG(g, message);
-    return String::new();
 };
 
 fn appendDebugLocation(line: &mut String, loc: Int) -> Int writes(line) [{}] [{}] {
@@ -236,22 +211,22 @@ fn descriptor(g: &mut Gen, cx: &Ctx, t: &Type) -> Int ~ {
 // makes itself, which is its `Clone` impl when it has one (which is assumed to be a value that is made of
 // copies of its parts, as the impl the language makes for `impl Clone for T { };` is) and the made function
 // of the type when it does not
-fn needsCloneDispatch(cx: &Ctx, t: &Type) -> Bool ~ {
+fn needsCloneDispatch(g: &mut Gen, cx: &Ctx, t: &Type) -> Bool ~ {
     if !isAggregate(t) { return false; };
-    if ownsIn(cx, t) { return true; };
+    if ownsIn(g, cx, t) { return true; };
     if cloneImplName(cx, t).ok { return true; };
     if t is Type::TTuple {
         es = (t as Type::TTuple).elems;
         for i in 0..size(&es) {
             et = canonical(&cx.types, get(&es, i));
-            if needsCloneDispatch(cx, &et) { return true; };
+            if needsCloneDispatch(g, cx, &et) { return true; };
         };
         return false;
     };
     arr = sizedArray(t);
     if arr.ok {
         et = canonical(&cx.types, arr.elem);
-        return needsCloneDispatch(cx, &et);
+        return needsCloneDispatch(g, cx, &et);
     };
     return false;
 };
@@ -282,25 +257,26 @@ fn emitAllocExtraArgs(g: &mut Gen, f: &Function, ks: &List<String>, l: Int, slot
     return out;
 };
 fn emitDropCallExtraArgs(g: &mut Gen, cx: &Ctx, f: &Function, t: &Type, l: Int) -> String ~ {
-    ks = dropKindsIn(cx, t);
+    ks = dropKindsIn(g, cx, t);
     return emitAllocExtraArgs(g, f, &ks, l, 0, false);
 };
 fn cloneValueAt(g: &mut Gen, cx: &Ctx, f: &Function, t: &Type, to: &String, from: &String, destLocal: Int, slotOffset: Int) -> Int ~ {
     if t is Type::TBoxedClosure { return failG(g, String::fromStr("a boxed closure cannot be cloned")); };
-    if !isAggregate(t) { return copyWords(g, to, from, bytesIn(cx, t)); };
+    if !isAggregate(t) { nBytes = bytesIn(g, cx, t); return copyWords(g, to, from, nBytes); };
     if t is Type::TTuple {
-        if !needsCloneDispatch(cx, t) { return copyWords(g, to, from, bytesIn(cx, t)); };
+        if !needsCloneDispatch(g, cx, t) { nBytes = bytesIn(g, cx, t); return copyWords(g, to, from, nBytes); };
         es = (t as Type::TTuple).elems;
         curSlot = slotOffset;
         for i in 0..size(&es) {
             et = canonical(&cx.types, get(&es, i));
-            off = tupleElemOffset(cx, &es, i);
+            off = tupleElemOffset(g, cx, &es, i);
             toElem = gepConst(g, "td", to, off);
             fromElem = gepConst(g, "ts", from, off);
-            if needsCloneDispatch(cx, &et) {
+            if needsCloneDispatch(g, cx, &et) {
                 dc = cloneValueAt(g, cx, f, &et, &toElem, &fromElem, destLocal, curSlot);
             } else {
-                dc = copyWords(g, &toElem, &fromElem, bytesIn(cx, &et));
+                nBytes = bytesIn(g, cx, &et);
+                dc = copyWords(g, &toElem, &fromElem, nBytes);
             };
             if isAggregate(&et) { curSlot = curSlot +| size(cloneFieldKindsIn(cx, &et)); };
         };
@@ -308,9 +284,9 @@ fn cloneValueAt(g: &mut Gen, cx: &Ctx, f: &Function, t: &Type, to: &String, from
     };
     arr = sizedArray(t);
     if arr.ok {
-        if !needsCloneDispatch(cx, t) { return copyWords(g, to, from, bytesIn(cx, t)); };
+        if !needsCloneDispatch(g, cx, t) { nBytes = bytesIn(g, cx, t); return copyWords(g, to, from, nBytes); };
         if arr.length <= 0 { return 0; };
-        ebytes = bytesIn(cx, &arr.elem);
+        ebytes = bytesIn(g, cx, &arr.elem);
         k = freshLabel(g, "aclone");
         before = k.thenStr(".before");
         header = k.thenStr(".header");
@@ -343,8 +319,8 @@ fn cloneValueAt(g: &mut Gen, cx: &Ctx, f: &Function, t: &Type, to: &String, from
     if implName.ok {
         iks = cloneImplKindsIn(cx, &implName.text);
         extra = emitAllocExtraArgs(g, f, &iks, destLocal, slotOffset, true);
-        if isRegAggregate(cx, t) {
-            rt = regAggregateText(cx, t);
+        if isRegAggregate(g, cx, t) {
+            rt = regAggregateText(g, cx, t);
             argText = "ptr ".thenString(from);
             if !cloneTakesPtr(cx, &implName.text) {
                 ca = ins(g, "ca", "load ".thenString(&rt).concatStr(", ptr ").then(from));
@@ -355,7 +331,7 @@ fn cloneValueAt(g: &mut Gen, cx: &Ctx, f: &Function, t: &Type, to: &String, from
         };
         return emit(g, "call void ".thenString(functionSymbolIn(cx, &implName.text)).concatStr("(ptr ").then(to).concatStr(", ptr ").then(from).then(&extra).concatStr(")"));
     };
-    if !ownsIn(cx, t) { return copyWords(g, to, from, bytesIn(cx, t)); };
+    if !ownsIn(g, cx, t) { nBytes = bytesIn(g, cx, t); return copyWords(g, to, from, nBytes); };
     return failG(g, String::fromStr("missing checked Clone impl: structural clone.* helpers are retired"));
 };
 
@@ -365,7 +341,7 @@ fn cloneValue(g: &mut Gen, cx: &Ctx, f: &Function, t: &Type, to: &String, from: 
 
 // Frees what the value a local holds owns (nothing, if it holds none)
 fn dropSlot(g: &mut Gen, cx: &Ctx, f: &Function, t: &Type, l: Int) -> Int ~ {
-    if !ownsIn(cx, t) { return 0; };
+    if !ownsIn(g, cx, t) { return 0; };
     dd = descriptor(g, cx, t);
     dExtra = emitDropCallExtraArgs(g, cx, f, t, l);
     return emit(g, "call void ".thenString(dropSymbol(&cx.symbolPrefix, &cx.types, t)).concatStr("(ptr ").then(slot(l)).then(&dExtra).concatStr(")"));
@@ -451,7 +427,7 @@ fn loadAt(g: &mut Gen, t: &Type, p: &String) -> String writes(g) [{}] [{}] {
 // A slot of a struct or an enum value, at a byte offset
 fn storeSlot(g: &mut Gen, cx: &Ctx, t: &Type, object: &String, offset: Int, value: &String) -> Int ~ {
     p = gepConst(g, "p", object, offset);
-    if isAggregate(t) { return copyWords(g, p, value, bytesIn(cx, t)); };
+    if isAggregate(t) { nBytes = bytesIn(g, cx, t); return copyWords(g, p, value, nBytes); };
     return storeAt(g, t, p, value);
 };
 fn loadSlot(g: &mut Gen, t: &Type, object: &String, offset: Int) -> String writes(g) [{}] [{}] {
@@ -629,18 +605,18 @@ fn staticConstInit(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, ty: &Type, c: &C
     if c is Constant::CInt {
         mt = memoryType(ty);
         vt = mt.concat(" ").then(showInt((c as Constant::CInt).n));
-        return StaticInitOut { tyText: mt.toString(), valText: vt, bytes: bytesIn(cx, ty) };
+        return StaticInitOut { tyText: mt.toString(), valText: vt, bytes: bytesIn(g, cx, ty) };
     };
     if c is Constant::CBigInt {
         mt = memoryType(ty);
         vt = mt.concat(" ").then(&(c as Constant::CBigInt).text);
-        return StaticInitOut { tyText: mt.toString(), valText: vt, bytes: bytesIn(cx, ty) };
+        return StaticInitOut { tyText: mt.toString(), valText: vt, bytes: bytesIn(g, cx, ty) };
     };
     if c is Constant::CFloat {
         cf = c as Constant::CFloat;
         mt = memoryType(ty);
         vt = mt.concat(" ").then(floatConstExpr(cf.kind, cf.bits));
-        return StaticInitOut { tyText: mt.toString(), valText: vt, bytes: bytesIn(cx, ty) };
+        return StaticInitOut { tyText: mt.toString(), valText: vt, bytes: bytesIn(g, cx, ty) };
     };
     if c is Constant::CBool {
         bv = if (c as Constant::CBool).b { "i8 1" } else { "i8 0" };
@@ -658,7 +634,7 @@ fn staticConstInit(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, ty: &Type, c: &C
     if c is Constant::CArray {
         items = (c as Constant::CArray).items;
         elemTy = arrayElement(ty);
-        elemSize = bytesIn(cx, &elemTy);
+        elemSize = bytesIn(g, cx, &elemTy);
         tyParts = noStrings();
         valParts = noStrings();
         pos = 0;
@@ -672,7 +648,7 @@ fn staticConstInit(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, ty: &Type, c: &C
             };
             if elemSize > sub.bytes { dP = staticPadPart(elemSize -| sub.bytes, &mut tyParts, &mut valParts); pos = pos +| (elemSize -| sub.bytes); };
         };
-        total = bytesIn(cx, ty);
+        total = bytesIn(g, cx, ty);
         if total > pos { dP2 = staticPadPart(total -| pos, &mut tyParts, &mut valParts); pos = total; };
         if size(&tyParts) = 0 {
             return StaticInitOut { tyText: String::new(), valText: String::new(), bytes: 0 };
@@ -710,7 +686,7 @@ fn staticConstInit(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, ty: &Type, c: &C
         sub = staticConstInit(g, pool, cx, &(*field).ty, &get(cd.values, j));
         if size((*g).error.bytes) > 0 { return StaticInitOut { tyText: String::new(), valText: String::new(), bytes: 0 }; };
         if sub.bytes > 0 {
-            off = fieldOffset(cx, ctor, fi);
+            off = fieldOffset(g, cx, ctor, fi);
             if off > pos {
                 dPad = staticPadPart(off -| pos, &mut tyParts, &mut valParts);
                 pos = off;
@@ -721,7 +697,7 @@ fn staticConstInit(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, ty: &Type, c: &C
         };
         fi = fi + 1;
     };
-    total = bytesIn(cx, ty);
+    total = bytesIn(g, cx, ty);
     if total > pos {
         dTail = staticPadPart(total -| pos, &mut tyParts, &mut valParts);
         pos = total;
@@ -736,7 +712,7 @@ fn staticConstInit(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, ty: &Type, c: &C
 fn constantStaticRecord(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, ty: &Type, c: &Constant) -> String ~ {
     init = staticConstInit(g, pool, cx, ty, c);
     if size((*g).error.bytes) > 0 { return String::new(); };
-    al = layoutIn(cx, ty).align;
+    al = layoutIn(g, cx, ty).align;
     if al < 1 { al = 1; };
     valText = if init.bytes = 0 { String::fromStr("[1 x i8] zeroinitializer") } else { init.valText };
     tyKey = if ty is Type::TNamed { typeNamedKey(ty) } else { String::new() };
@@ -751,10 +727,51 @@ fn constantStaticRecord(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, ty: &Type, 
     k = globalWith(&cx.symbolPrefix, "static.rec.", &h);
     // Omit unnamed_addr so distinct static records keep address significance.
     line = k.thenStr(" = private constant ").then(&valText).concatStr(", align ").then(showInt(al));
-    pool.defs.insert(declKey, clone(k));
-    pool.lines.push(clone(line));
+    pool.defs.insert(clone(declKey), clone(k));
+    pool.statics.push(StaticRec { declKey: declKey, symbol: clone(k), line: clone(line) });
     (*g).globals.push(line);
     return k;
+};
+
+// Adds static records made by another pool: the first record for a key wins, and the symbol it defines
+// is what `defs` gives later lookups. The same key with a different line, or the same symbol for a
+// different key, is a symbol collision.
+fn mergeStaticRecs(pool: &mut ConstPool, recs: &List<StaticRec>) -> Result<Int, String> ~ {
+    let byKey: HashMap<String, Int> = HashMap::withCapacity(size(&pool.statics) + size(recs));
+    let bySymbol: HashMap<String, Int> = HashMap::withCapacity(size(&pool.statics) + size(recs));
+    for i in 0..size(&pool.statics) {
+        byKey.insertIfAbsent(clone(get(&pool.statics, i).declKey), i);
+        bySymbol.insertIfAbsent(clone(get(&pool.statics, i).symbol), i);
+    };
+    for r in recs {
+        at = byKey.lookupIndex(&r.declKey);
+        if at >= 0 {
+            prev = *byKey.valueRefAt(at);
+            if prev < 0 || prev >= size(&pool.statics) || get(&pool.statics, prev).line != r.line {
+                return Result::Err { error: "static.rec global symbol collision for ".concatString(&r.symbol) };
+            };
+        } else {
+            if bySymbol.lookupIndex(&r.symbol) >= 0 {
+                return Result::Err { error: "static.rec global symbol collision for ".concatString(&r.symbol) };
+            };
+            byKey.insert(clone(r.declKey), size(&pool.statics));
+            bySymbol.insert(clone(r.symbol), size(&pool.statics));
+            pool.defs.insertIfAbsent(clone(r.declKey), clone(r.symbol));
+            pool.statics.push(clone(r));
+        };
+    };
+    return Result::Ok { value: 0 };
+};
+
+// Records of one pool share a symbol only on a hash collision between different keys.
+fn staticRecCollision(recs: &List<StaticRec>) -> String ~ {
+    let bySymbol: HashMap<String, Int> = HashMap::withCapacity(size(recs));
+    for i in 0..size(recs) {
+        sym = &get(recs, i).symbol;
+        if bySymbol.lookupIndex(sym) >= 0 { return "static.rec global symbol collision for ".concatString(sym); };
+        bySymbol.insert(clone(*sym), i);
+    };
+    return String::new();
 };
 
 // Writes a constant into the words at an address, of the type that it is
@@ -778,7 +795,8 @@ fn writeConstant(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, ty: &Type, at: &St
         if !flatConstantFits(ty, c) { return failG(g, flatConstantError()); };
         elementTy = arrayElement(ty);
         from = constantWords(g, pool, &elementTy, (c as Constant::CArray).items);
-        return copyWords(g, at, from, bytesIn(cx, ty));
+        nBytes = bytesIn(g, cx, ty);
+        return copyWords(g, at, from, nBytes);
     };
     if !(c is Constant::CData) { return failG(g, String::fromStr("A constant of the wrong type")); };
     name = (c as Constant::CData).name;
@@ -793,7 +811,7 @@ fn writeConstant(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, ty: &Type, at: &St
         field = &get((*ctor).fields, i);
         j = fieldIndex2(names, &(*field).name);
         if j < 0 || j >= size(values) { return failG(g, "A field is missing: ".thenString(name).concatStr(".").then(&(*field).name)); };
-        offset = fieldOffset(cx, ctor, i);
+        offset = fieldOffset(g, cx, ctor, i);
         p = gepConst(g, "p", at, offset);
         dw = writeConstant(g, pool, cx, &(*field).ty, p, &get(values, j));
         i = i + 1;
@@ -809,7 +827,9 @@ fn constantAggregate(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, ty: &Type, c: 
         elementTy = arrayElement(ty);
         return constantWords(g, pool, &elementTy, (c as Constant::CArray).items);
     };
-    room = entryTemp(g, slotsIn(cx, ty), layoutIn(cx, ty).align);
+    nSlots = slotsIn(g, cx, ty);
+    lay = layoutIn(g, cx, ty);
+    room = entryTemp(g, nSlots, lay.align);
     dw = writeConstant(g, pool, cx, ty, &room, c);
     return room;
 };
@@ -973,21 +993,22 @@ fn elementValue(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, eleme
 
 // Frees what an element owns, before another is written over it; its handles start at `slotOffset` of the holder's tags
 fn dropElement(g: &mut Gen, cx: &Ctx, f: &Function, elementTy: &Type, base: &String, index: &String, holderLocal: Int, slotOffset: Int) -> Int ~ {
-    if !ownsIn(cx, elementTy) { return 0; };
-    bytes = bytesIn(cx, elementTy);
+    if !ownsIn(g, cx, elementTy) { return 0; };
+    bytes = bytesIn(g, cx, elementTy);
     p = elementAddress(g, base, index, bytes);
     dd = descriptor(g, cx, elementTy);
-    ks = dropKindsIn(cx, elementTy);
+    ks = dropKindsIn(g, cx, elementTy);
     dExtra = emitAllocExtraArgs(g, f, &ks, holderLocal, slotOffset, false);
     return emit(g, "call void ".thenString(dropSymbol(&cx.symbolPrefix, &cx.types, elementTy)).concatStr("(ptr ").then(&p).then(&dExtra).concatStr(")"));
 };
 // A box's drop takes its own handles before its elements' handles
-fn boxedElementSlot(cx: &Ctx, boxTy: &Type, elementTy: &Type) -> Int ~ {
-    n = size(dropKindsIn(cx, boxTy)) - size(dropKindsIn(cx, elementTy));
+fn boxedElementSlot(g: &mut Gen, cx: &Ctx, boxTy: &Type, elementTy: &Type) -> Int ~ {
+    boxKinds = size(dropKindsIn(g, cx, boxTy));
+    n = boxKinds - size(dropKindsIn(g, cx, elementTy));
     return if n > 0 { n } else { 0 };
 };
 fn writeElement(g: &mut Gen, cx: &Ctx, elementTy: &Type, base: &String, index: &String, value: &String) -> Int ~ {
-    bytes = bytesIn(cx, elementTy);
+    bytes = bytesIn(g, cx, elementTy);
     p = elementAddress(g, base, index, bytes);
     if isAggregate(elementTy) { return copyWords(g, p, value, bytes); };
     return storeAt(g, elementTy, p, value);
@@ -1061,7 +1082,8 @@ fn placeAddress(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, root:
             ctor = &get(cx.ctors, ki);
             j = fieldIndex(&(*ctor).fields, fieldName);
             if j < 0 || j >= size(&(*ctor).fields) { return failGS(g, "Variant ".thenString(&ctorName).concatStr(" has no field ").then(&fieldName)); };
-            at = gepConst(g, "p", &at, fieldOffset(cx, ctor, j));
+            fieldOff = fieldOffset(g, cx, ctor, j);
+            at = gepConst(g, "p", &at, fieldOff);
             ty = clone((*(&get((*ctor).fields, j))).ty);
         };
         if step is RefStep::TupleIndex {
@@ -1075,7 +1097,8 @@ fn placeAddress(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, root:
             if !(ty is Type::TTuple) { return failGS(g, String::fromStr("Tuple index on non-tuple")); };
             es = (ty as Type::TTuple).elems;
             if idx < 0 || idx >= size(&es) { return failGS(g, "Tuple has no part ".thenString(showInt(idx))); };
-            at = gepConst(g, "p", &at, tupleElemOffset(cx, &es, idx));
+            elemOff = tupleElemOffset(g, cx, &es, idx);
+            at = gepConst(g, "p", &at, elemOff);
             ty = clone(get(&es, idx));
         };
         if step is RefStep::Index {
@@ -1098,7 +1121,8 @@ fn placeAddress(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, root:
             if !elem.ok { return failGS(g, String::fromStr("A reference to an element of this is not made by native code")); };
             index = operandValue(g, pool, cx, f, Type::TInt, o);
             base = if loadAddr { ins(g, "a", "load ptr, ptr ".thenString(&at)) } else { at };
-            at = elementAddress(g, base, index, bytesIn(cx, elem.ty));
+            nBytes = bytesIn(g, cx, elem.ty);
+            at = elementAddress(g, base, index, nBytes);
             ty = clone(elem.ty);
         };
         i = i + 1;

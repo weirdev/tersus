@@ -1,6 +1,5 @@
 import std::core::storage { listPopValue };
 import std::core::types { Option, Result };
-import std::map::map { HashMap, findEntryMap };
 import std::sync::parallel { parallel };
 
 import data::codec::codec {
@@ -36,6 +35,7 @@ import mir::emit::functions { emitBody, emitFunction, emitFunctionWithDebug, ext
 import mir::emit::helpers { dropOnlyFunctions, dropRangeFunctions, printFunctions };
 import mir::emit::types {
     Ctx,
+    Gen,
     allocaAlign,
     bytesIn,
     closeTypes,
@@ -49,24 +49,25 @@ import mir::emit::types {
     onceTrampolineSymbol,
     isRegAggregate,
     layoutIn,
-    layoutOf,
     llvmType,
     needsDrop,
+    newGen,
     noTypes,
     printSymbol,
     regAggregateText,
     resultStruct,
     sigIndex,
     slotsIn,
-    slotsOf,
     threadTrampolineSymbol,
     workerJobPayloadOffset
 };
 import mir::emit::values {
-    Gen,
+    StaticRec,
     emptyConstPool,
     emptyConstPoolWithPrefix,
+    mergeStaticRecs,
     operandLocalType,
+    staticRecCollision,
     appendDebugLocation
 };
 import mir::opt::opt { optimizeProgram, optimizeProgramWithLocations };
@@ -254,7 +255,8 @@ fn wrapMain(entrySymbol: &String, body: &List<String>, dbg: &mut DebugInfo) -> L
     out.push(String::fromStr("; @tersus-fn-end"));
     return out;
 };
-fn entryPoint(types: &List<TypeDecl>, p: &Program, main: &Function, symPrefix: &String, entrySymbol: &String, mainSym: &String, dbg: &mut DebugInfo) -> EmitResult ~ {
+fn entryPoint(cx: &Ctx, p: &Program, main: &Function, symPrefix: &String, entrySymbol: &String, mainSym: &String, dbg: &mut DebugInfo) -> EmitResult ~ {
+    types = &cx.types;
     if !main.hasReturn {
         body = noStrings();
         body.push("call void ".thenString(mainSym).concatStr("()"));
@@ -267,7 +269,11 @@ fn entryPoint(types: &List<TypeDecl>, p: &Program, main: &Function, symPrefix: &
     body = noStrings();
     // a value held inline (an array, a struct, an enum) is made in a frame, so the program is given room for it, and prints it (and frees what it owns) from there
     if isAggregate(ty) {
-        body.push("%out = alloca [".thenString(showInt(slotsOf(types, ty))).concatStr(" x i64]").concatStr(allocaAlign(layoutOf(types, ty).align)));
+        lg = newGen(main.name);
+        slots = slotsIn(&mut lg, cx, ty);
+        outAlign = layoutIn(&mut lg, cx, ty).align;
+        if size(&lg.error.bytes) > 0 { return failedEntry(lg.error); };
+        body.push("%out = alloca [".thenString(showInt(slots)).concatStr(" x i64]").concatStr(allocaAlign(outAlign)));
         body.push("%ok = call i1 ".thenString(mainSym).concatStr("(ptr %out)"));
         body.push(String::fromStr("br i1 %ok, label %print, label %done"));
         body.push(String::fromStr("print:"));
@@ -444,7 +450,7 @@ fn llvmTypeTextOrEmpty(t: &Type) -> Str<'static> ~ {
     if r is Result::Ok { return (r as Result::Ok).value; };
     return "";
 };
-fn emitThreadTrampoline(cx: &Ctx, callee: &String) -> List<String> ~ {
+fn emitThreadTrampoline(g: &mut Gen, cx: &Ctx, callee: &String) -> List<String> ~ {
     idx = sigIndex(cx, callee);
     if idx < 0 || idx >= size(cx.sigs) { return noStrings(); };
     sig = get(cx.sigs, idx);
@@ -464,15 +470,15 @@ fn emitThreadTrampoline(cx: &Ctx, callee: &String) -> List<String> ~ {
     } else {
         argTy = get(sig.params, 0);
         argIsPtr = size(sig.ptrs) > 0 && get(sig.ptrs, 0);
-        if isRegAggregate(cx, argTy) && !argIsPtr {
-            rt = regAggregateText(cx, argTy);
+        if isRegAggregate(g, cx, argTy) && !argIsPtr {
+            rt = regAggregateText(g, cx, argTy);
             out.push("    %aval = load ".thenString(&rt).concatStr(", ptr %payload"));
             out.push(String::fromStr("    call void @tersus_addr_free(ptr %job)"));
             argText = rt.concatStr(" %aval");
         } else if isAggregate(argTy) {
-            ns = slotsIn(cx, argTy);
-            nb = bytesIn(cx, argTy);
-            out.push("    %abuf = alloca [".thenString(showInt(ns)).concatStr(" x i64]").concatStr(allocaAlign(layoutIn(cx, argTy).align)));
+            ns = slotsIn(g, cx, argTy);
+            nb = bytesIn(g, cx, argTy);
+            out.push("    %abuf = alloca [".thenString(showInt(ns)).concatStr(" x i64]").concatStr(allocaAlign(layoutIn(g, cx, argTy).align)));
             if nb > 0 {
                 out.push("    call void @llvm.memcpy.p0.p0.i64(ptr %abuf, ptr %payload, i64 ".thenString(showInt(nb)).concatStr(", i1 false)"));
             };
@@ -483,7 +489,7 @@ fn emitThreadTrampoline(cx: &Ctx, callee: &String) -> List<String> ~ {
             out.push("    %aval = load ".concat(at).concatStr(", ptr %payload"));
             out.push(String::fromStr("    call void @tersus_addr_free(ptr %job)"));
             if argIsPtr {
-                out.push("    %abuf = alloca ".concat(at).concatStr(allocaAlign(layoutIn(cx, argTy).align)));
+                out.push("    %abuf = alloca ".concat(at).concatStr(allocaAlign(layoutIn(g, cx, argTy).align)));
                 out.push("    store ".concat(at).concatStr(" %aval, ptr %abuf"));
                 argText = String::fromStr("ptr %abuf");
             } else {
@@ -493,8 +499,8 @@ fn emitThreadTrampoline(cx: &Ctx, callee: &String) -> List<String> ~ {
     };
     if !sig.hasReturn {
         out.push("    call void ".thenString(&target).concatStr("(").then(&argText).concatStr(")"));
-    } else if isRegAggregate(cx, sig.returns) {
-        rt = regAggregateText(cx, sig.returns);
+    } else if isRegAggregate(g, cx, sig.returns) {
+        rt = regAggregateText(g, cx, sig.returns);
         out.push("    %rv = call ".thenString(&rt).concatStr(" ").then(&target).concatStr("(").then(&argText).concatStr(")"));
         out.push("    store ".thenString(&rt).concatStr(" %rv, ptr %slot"));
     } else if isAggregate(sig.returns) {
@@ -530,17 +536,17 @@ fn collectOnceTrampCalleesFn(f: &Function, acc: List<String>) -> List<String> ~ 
     };
     return out;
 };
-fn emitOnceTrampoline(cx: &Ctx, callee: &String) -> List<String> ~ {
+fn emitOnceTrampoline(g: &mut Gen, cx: &Ctx, callee: &String) -> List<String> ~ {
     idx = sigIndex(cx, callee);
     if idx < 0 || idx >= size(cx.sigs) { return noStrings(); };
     sig = get(cx.sigs, idx);
     if size(sig.params) = 0 { return noStrings(); };
     target = functionSymbolIn(cx, callee);
     tramp = onceTrampolineSymbol(&cx.symbolPrefix, callee);
-    sret = sig.hasReturn && isAggregate(sig.returns) && !isRegAggregate(cx, sig.returns);
+    sret = sig.hasReturn && isAggregate(sig.returns) && !isRegAggregate(g, cx, sig.returns);
     retTy = String::fromStr("void");
     if sig.hasReturn && !sret {
-        if isRegAggregate(cx, sig.returns) { retTy = regAggregateText(cx, sig.returns); }
+        if isRegAggregate(g, cx, sig.returns) { retTy = regAggregateText(g, cx, sig.returns); }
         else { retTy = llvmTypeTextOrEmpty(sig.returns).toString(); };
     };
     hdrParams = noStrings();
@@ -561,8 +567,8 @@ fn emitOnceTrampoline(cx: &Ctx, callee: &String) -> List<String> ~ {
         if isPtr {
             restHdr.push("ptr ".thenString(&pname));
             restFwd.push("ptr ".thenString(&pname));
-        } else if isRegAggregate(cx, pty) {
-            rt = regAggregateText(cx, pty);
+        } else if isRegAggregate(g, cx, pty) {
+            rt = regAggregateText(g, cx, pty);
             restHdr.push(rt.thenStr(" ").then(&pname));
             restFwd.push(rt.concatStr(" ").then(&pname));
         } else {
@@ -578,14 +584,14 @@ fn emitOnceTrampoline(cx: &Ctx, callee: &String) -> List<String> ~ {
     out.push(String::fromStr("entry:"));
     if capIsPtr {
         fwdArgs.push(String::fromStr("ptr %payload"));
-    } else if isRegAggregate(cx, capTy) {
-        rt = regAggregateText(cx, capTy);
+    } else if isRegAggregate(g, cx, capTy) {
+        rt = regAggregateText(g, cx, capTy);
         out.push("    %cval = load ".thenString(&rt).concatStr(", ptr %payload"));
         fwdArgs.push(rt.concatStr(" %cval"));
     } else if isAggregate(capTy) {
-        ns = slotsIn(cx, capTy);
-        nb = bytesIn(cx, capTy);
-        out.push("    %cbuf = alloca [".thenString(showInt(ns)).concatStr(" x i64]").concatStr(allocaAlign(layoutIn(cx, capTy).align)));
+        ns = slotsIn(g, cx, capTy);
+        nb = bytesIn(g, cx, capTy);
+        out.push("    %cbuf = alloca [".thenString(showInt(ns)).concatStr(" x i64]").concatStr(allocaAlign(layoutIn(g, cx, capTy).align)));
         if nb > 0 {
             out.push("    call void @llvm.memcpy.p0.p0.i64(ptr %cbuf, ptr %payload, i64 ".thenString(showInt(nb)).concatStr(", i1 false)"));
         };
@@ -608,23 +614,23 @@ fn emitOnceTrampoline(cx: &Ctx, callee: &String) -> List<String> ~ {
     out.push(String::new());
     return out;
 };
-fn onceTrampolineFunctions(cx: &Ctx, program: &Program) -> List<String> ~ {
+fn onceTrampolineFunctions(g: &mut Gen, cx: &Ctx, program: &Program) -> List<String> ~ {
     keys = noStrings();
     for f in &program.functions { keys = collectOnceTrampCalleesFn(f, keys); };
     keys = collectOnceTrampCalleesFn(&program.entry, keys);
     out = noStrings();
     for k in &keys {
-        for l in emitOnceTrampoline(cx, k) { out.push(clone(l)); };
+        for l in emitOnceTrampoline(g, cx, k) { out.push(clone(l)); };
     };
     return out;
 };
-fn threadTrampolineFunctions(cx: &Ctx, program: &Program) -> List<String> ~ {
+fn threadTrampolineFunctions(g: &mut Gen, cx: &Ctx, program: &Program) -> List<String> ~ {
     keys = noStrings();
     for f in &program.functions { keys = collectTrampCalleesFn(f, keys); };
     keys = collectTrampCalleesFn(&program.entry, keys);
     out = noStrings();
     for k in &keys {
-        for l in emitThreadTrampoline(cx, k) { out.push(clone(l)); };
+        for l in emitThreadTrampoline(g, cx, k) { out.push(clone(l)); };
     };
     return out;
 };
@@ -695,10 +701,11 @@ struct ParallelFnEmit {
     pub ok: Bool,
     pub error: String,
     pub poolLines: List<String>,
+    pub statics: List<StaticRec>,
     pub fnChunks: List<String>
 };
 struct EmitSlot { pub idx: Int, pub chunk: String };
-struct EmitStripeOut { pub ok: Bool, pub errFi: Int, pub error: String, pub poolText: String, pub items: List<EmitSlot> };
+struct EmitStripeOut { pub ok: Bool, pub errFi: Int, pub error: String, pub poolText: String, pub statics: List<StaticRec>, pub items: List<EmitSlot> };
 
 fn emitFunctionsStripe(opt: &Program, cx: &Ctx, opts: &EmitOpts, order: &List<Int>, workers: Int, w: Int) -> EmitStripeOut
     [{ affirm workers > 0; }]
@@ -732,10 +739,10 @@ fn emitFunctionsStripe(opt: &Program, cx: &Ctx, opts: &EmitOpts, order: &List<In
         };
     };
     if hasErr {
-        return EmitStripeOut { ok: false, errFi: bestFi, error: bestErr, poolText: String::new(), items: [] };
+        return EmitStripeOut { ok: false, errFi: bestFi, error: bestErr, poolText: String::new(), statics: [], items: [] };
     };
     pText = if size(&wPool.lines) > 0 { joinLinesNl(&wPool.lines) } else { String::new() };
-    return EmitStripeOut { ok: true, errFi: nFns, error: String::new(), poolText: pText, items: items };
+    return EmitStripeOut { ok: true, errFi: nFns, error: String::new(), poolText: pText, statics: wPool.statics, items: items };
 };
 
 fn scatterEmitSlots(items: List<EmitSlot>, outChunks: &mut List<String>) -> Int ~ {
@@ -766,20 +773,26 @@ fn emitFunctionsParallel(opt: &Program, cx: &Ctx, opts: &EmitOpts) -> ParallelFn
         if !s1.ok && s1.errFi < bestFi { bestFi = s1.errFi; bestErr = s1.error; };
         if !s2.ok && s2.errFi < bestFi { bestFi = s2.errFi; bestErr = s2.error; };
         if !s3.ok && s3.errFi < bestFi { bestFi = s3.errFi; bestErr = s3.error; };
-        return ParallelFnEmit { ok: false, error: bestErr, poolLines: [], fnChunks: [] };
+        return ParallelFnEmit { ok: false, error: bestErr, poolLines: [], statics: [], fnChunks: [] };
     };
     let poolOut: List<String> = [];
     if size(&s0.poolText.bytes) > 0 { poolOut.push(s0.poolText); };
     if size(&s1.poolText.bytes) > 0 { poolOut.push(s1.poolText); };
     if size(&s2.poolText.bytes) > 0 { poolOut.push(s2.poolText); };
     if size(&s3.poolText.bytes) > 0 { poolOut.push(s3.poolText); };
+    // Stripe order, so the first stripe to make a record defines it.
+    let statics: List<StaticRec> = [];
+    for r in &s0.statics { statics.push(clone(r)); };
+    for r in &s1.statics { statics.push(clone(r)); };
+    for r in &s2.statics { statics.push(clone(r)); };
+    for r in &s3.statics { statics.push(clone(r)); };
     let slotChunks: List<String> = [];
     for fi in 0..nFns { slotChunks.push(String::new()); };
     d0 = scatterEmitSlots(s0.items, &mut slotChunks);
     d1 = scatterEmitSlots(s1.items, &mut slotChunks);
     d2 = scatterEmitSlots(s2.items, &mut slotChunks);
     d3 = scatterEmitSlots(s3.items, &mut slotChunks);
-    return ParallelFnEmit { ok: true, error: String::new(), poolLines: poolOut, fnChunks: slotChunks };
+    return ParallelFnEmit { ok: true, error: String::new(), poolLines: poolOut, statics: statics, fnChunks: slotChunks };
 };
 
 fn optimizeOwnedForEmit(program: &Program) -> Program ~ {
@@ -855,6 +868,8 @@ fn assembleOwnedIr(opt: &Program, opts: &EmitOpts) -> EmitResult ~ {
         if par.ok {
             usedParallel = true;
             for pl in &par.poolLines { pool.lines.push(clone(pl)); };
+            merged = mergeStaticRecs(&mut pool, &par.statics);
+            if merged is Result::Err { return failedEntry((merged as Result::Err).error); };
             for fc in &par.fnChunks {
                 if size(&fc.bytes) > 0 {
                     fnLines.push(clone(fc));
@@ -902,59 +917,23 @@ fn assembleOwnedIr(opt: &Program, opts: &EmitOpts) -> EmitResult ~ {
         if !m.ok { return failedEntry(m.error); };
         mLines = m.lines;
         for t in m.types { roots.push(clone(t)); };
-        e = entryPoint(opt.types, opt, opt.entry, &opts.symbolPrefix, &opts.entrySymbol, &mainSym, &mut dbg);
+        e = entryPoint(&cx, opt, opt.entry, &opts.symbolPrefix, &opts.entrySymbol, &mainSym, &mut dbg);
         if !e.ok { return e; };
         eLines = e.lines;
         for t in e.types { roots.push(clone(t)); printRoots.push(clone(t)); };
     };
-    hasStaticRecChunk = false;
-    for chk in &pool.lines {
-        if chk.contains("static.rec.") { hasStaticRecChunk = true; };
-    };
-    if hasStaticRecChunk {
-        let dedupPool: List<String> = [];
-        let seenStaticLines: HashMap<String, String> = HashMap::new();
-        for chunk in &pool.lines {
-            if !chunk.contains("static.rec.") {
-                dedupPool.push(clone(chunk));
-            } else {
-                start = 0;
-                cn = size(&chunk.bytes);
-                while start < cn [{ affirm start >= 0; affirm start <= cn; }] shrinks cn - start {
-                    nl = chunk.find(toByte(10), start);
-                    end = if nl >= 0 && nl < cn { nl } else { cn };
-                    ln = chunk.slice(start, end);
-                    if size(&ln.bytes) > 0 {
-                        eqPos = ln.find(toByte(61), 0);
-                        lhs = if eqPos > 0 { ln.slice(0, eqPos) } else { String::new() };
-                        if lhs.contains("static.rec.") {
-                            prevIdx = findEntryMap(&seenStaticLines, &lhs);
-                            if prevIdx >= 0 {
-                                if *seenStaticLines.valueRefAt(prevIdx) != ln {
-                                    return failedEntry("static.rec global symbol collision for ".concatString(&lhs));
-                                };
-                            } else {
-                                seenStaticLines.insert(lhs, clone(ln));
-                                dedupPool.push(ln);
-                            };
-                        } else {
-                            dedupPool.push(ln);
-                        };
-                    };
-                    start = if nl >= 0 && nl < cn { nl + 1 } else { cn };
-                };
-            };
-        };
-        dPool = mem::replace(&mut pool.lines, dedupPool);
-    };
+    collision = staticRecCollision(&pool.statics);
+    if size(&collision.bytes) > 0 { return failedEntry(collision); };
+    hasPool = size(&pool.lines) > 0 || size(&pool.statics) > 0;
     lines = noStrings();
-    hasHeader = dbg.enabled || size(&declLines) > 0 || size(&externDeclLines) > 0 || size(&pool.lines) > 0;
+    hasHeader = dbg.enabled || size(&declLines) > 0 || size(&externDeclLines) > 0 || hasPool;
     if !opts.runtimeUnit && hasHeader { lines.push(String::fromStr("; @tersus-hdr-begin")); };
     for l in &declLines { lines.push(clone(l)); };
     for l in &externDeclLines { lines.push(clone(l)); };
     if size(&externDeclLines) > 0 { lines.push(String::new()); };
     for l in &pool.lines { lines.push(clone(l)); };
-    if size(&pool.lines) > 0 { lines.push(String::new()); };
+    for r in &pool.statics { lines.push(clone(r.line)); };
+    if hasPool { lines.push(String::new()); };
     // Each split translation unit needs the compile unit and any inline scopes its functions reference.
     dDebug = emitDebugMetadata(&dbg, &mut lines);
     if !opts.runtimeUnit && hasHeader { lines.push(String::fromStr("; @tersus-hdr-end")); };
@@ -966,11 +945,14 @@ fn assembleOwnedIr(opt: &Program, opts: &EmitOpts) -> EmitResult ~ {
     closed = closeTypes(opt.types, roots);
     rangeClosed = closeTypes(opt.types, dropRangeRoots(opt));
     printClosed = closeTypes(opt.types, printRoots);
-    for l in dropOnlyFunctions(&cx, opt, closed) { lines.push(clone(l)); };
-    for l in dropRangeFunctions(&cx, rangeClosed) { lines.push(clone(l)); };
-    for l in printFunctions(&cx, printClosed) { lines.push(clone(l)); };
-    for l in threadTrampolineFunctions(&cx, opt) { lines.push(clone(l)); };
-    for l in onceTrampolineFunctions(&cx, opt) { lines.push(clone(l)); };
+    helperOwner = String::fromStr("helpers");
+    hg = newGen(&helperOwner);
+    for l in dropOnlyFunctions(&mut hg, &cx, opt, closed) { lines.push(clone(l)); };
+    for l in dropRangeFunctions(&mut hg, &cx, rangeClosed) { lines.push(clone(l)); };
+    for l in printFunctions(&mut hg, &cx, printClosed) { lines.push(clone(l)); };
+    for l in threadTrampolineFunctions(&mut hg, &cx, opt) { lines.push(clone(l)); };
+    for l in onceTrampolineFunctions(&mut hg, &cx, opt) { lines.push(clone(l)); };
+    if size(&hg.error.bytes) > 0 { return failedEntry(hg.error); };
     if !opts.runtimeUnit {
         for l in &eLines { lines.push(clone(l)); };
         lines.push(String::new());

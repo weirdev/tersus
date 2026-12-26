@@ -104,6 +104,7 @@ import data::codec::codec {
     decSignedVal,
     pushIntDigits,
     typeAt,
+    renderTypeForName,
     typeNamedKey
 };
 import data::defs::defs { LangItem, defIsLocalCell, langItemTag, langTypeOf, modelTypeOf };
@@ -152,6 +153,7 @@ import data::validator::verdict {
     outcomeToCode,
     parseVerdictInts
 };
+import mir::abi::layout { frameLayoutOf, frameLayouts };
 import mir::abi::nativecalls {
     NativeMode,
     NativeParam,
@@ -166,7 +168,7 @@ import mir::full::full { FullBlock, FullRecord, fullAt };
 import mir::full::read { noFull, noFunction };
 import mir::full::write { outputFull, writeFull, writeProgram };
 import mir::moves::base { buildMoveProgram, lookupFieldInType, mayHoldReference, ownerOfStr };
-import mir::reader::reader { Field, TypeDecl, ghostProgramAt, programAt, typeDeclDefId };
+import mir::reader::reader { Field, TypeDecl, Variant, ghostProgramAt, programAt, typeDeclDefId };
 import mir::verify::verify { verifyProgram };
 import mir::writer::writer { writeProgramWithGhosts };
 
@@ -839,6 +841,77 @@ fn testNativeCallShape() -> String ~ {
     return String::new();
 };
 
+struct FrameCase { pub ty: Type, pub size: Int, pub align: Int, pub error: String };
+impl Clone for FrameCase { };
+fn frameOk(ty: Type, size: Int, align: Int) -> FrameCase ~ {
+    return FrameCase { ty: ty, size: size, align: align, error: String::new() };
+};
+fn frameErr(ty: Type, error: Str<'static>) -> FrameCase ~ {
+    return FrameCase { ty: ty, size: 0, align: 0, error: String::fromStr(error) };
+};
+fn frameNamed(defId: Int, name: Str<'static>) -> Type ~ {
+    return Type::TNamed { defId: defId, base: String::fromStr(name), args: [] };
+};
+fn frameField(name: Str<'static>, ty: Type) -> Field ~ {
+    return Field { name: String::fromStr(name), ty: ty };
+};
+
+// Emitter frame layouts are settled once per program and fail closed: an unknown type or an
+// inline cycle is an error, never a one-word guess, while a cycle through a pointer is fine.
+fn testFrameLayouts() -> String ~ {
+    pair = frameNamed(0, "Pair");
+    loopTy = frameNamed(2, "Loop");
+    types = [
+        TypeDecl::DStruct { defId: 0, name: String::fromStr("Pair"), fields: [frameField("a", Type::TByte), frameField("b", Type::TInt)] },
+        TypeDecl::DEnum { defId: 1, name: String::fromStr("E"), variants: [
+            Variant { name: String::fromStr("EA"), fields: [] },
+            Variant { name: String::fromStr("EB"), fields: [frameField("p", clone(pair))] }
+        ] },
+        TypeDecl::DStruct { defId: 2, name: String::fromStr("Loop"), fields: [frameField("next", clone(loopTy))] },
+        TypeDecl::DStruct { defId: 3, name: String::fromStr("Node"), fields: [frameField("next", Type::TAddr { inner: Box::new(frameNamed(3, "Node")) }), frameField("v", Type::TInt)] },
+        TypeDecl::DStruct { defId: 4, name: String::fromStr("Lost"), fields: [frameField("x", frameNamed(9, "Missing"))] },
+        TypeDecl::DStruct { defId: 5, name: String::fromStr("Outer"), fields: [frameField("l", clone(loopTy))] }
+    ];
+    let index: HashMap<String, Int> = HashMap::new();
+    names = [
+        String::fromStr("Pair"),
+        String::fromStr("E"),
+        String::fromStr("Loop"),
+        String::fromStr("Node"),
+        String::fromStr("Lost"),
+        String::fromStr("Outer"),
+    ];
+    for i in 0..size(&names) { index.insertIfAbsent(clone(get(&names, i)), i); };
+    fl = frameLayouts(&types, &index);
+    cases = [
+        frameOk(clone(pair), 16, 8),
+        frameOk(frameNamed(1, "E"), 24, 8),
+        frameOk(Type::TVariant { name: String::fromStr("EB") }, 24, 8),
+        frameOk(frameNamed(3, "Node"), 16, 8),
+        frameOk(Type::TTuple { elems: [Type::TByte, clone(pair)] }, 24, 8),
+        frameOk(Type::TUninit { inner: Box::new(clone(pair)) }, 16, 8),
+        frameOk(Type::TBlock { inner: Box::new(clone(pair)), region: Region::RSystem }, 0, 1),
+        frameOk(Type::TArray { elem: Box::new(clone(pair)), size: Size::SConst { n: 3 } }, 48, 8),
+        frameErr(clone(loopTy), "Recursive inline native layout"),
+        frameErr(frameNamed(5, "Outer"), "Recursive inline native layout"),
+        frameErr(frameNamed(4, "Lost"), "Unresolved type in native layout"),
+        frameErr(frameNamed(9, "Missing"), "Unresolved type in native layout"),
+        frameErr(Type::TVariant { name: String::fromStr("Nope") }, "Unresolved type in native layout")
+    ];
+    for c in &cases {
+        r = frameLayoutOf(&index, &fl, &c.ty);
+        if size(&c.error.bytes) > 0 {
+            if !(r is Result::Err) || !(r as Result::Err).error.contains(c.error.asStr()) {
+                return "frame layout must fail closed for ".concatString(renderTypeForName(&c.ty, 32));
+            };
+        } else {
+            if r is Result::Err { return "frame layout failed for a well-formed type: ".concatString((r as Result::Err).error); };
+            l = (r as Result::Ok).value;
+            if l.size != c.size || l.align != c.align { return "frame layout changed for ".concatString(renderTypeForName(&c.ty, 32)); };
+        };
+    };
+    return String::new();
+};
 fn testNativeLayoutSafety() -> String ~ {
     maxBytes = 9223372036854775807;
     almostMaxWords = Type::TArray { elem: Box::new(Type::TInt), size: Size::SConst { n: 1152921504606846975 } };
@@ -1233,6 +1306,8 @@ fn testAll() -> Int ~ {
     if size(&frameLayoutErr.bytes) > 0 { return fail(&frameLayoutErr); };
     abiGraphErr = testNativeGraphLayout();
     if size(&abiGraphErr.bytes) > 0 { return fail(&abiGraphErr); };
+    frameTableErr = testFrameLayouts();
+    if size(&frameTableErr.bytes) > 0 { return fail(&frameTableErr); };
     abiKeyErr = testNativeTruncatedKey();
     if size(&abiKeyErr.bytes) > 0 { return fail(&abiKeyErr); };
     abiLifetimeErr = testNativeLifetimeArg();
