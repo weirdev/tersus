@@ -1,11 +1,12 @@
 import std::core::types { Option };
-import data::ast::ast { AstNode };
+import data::ast::ast { AstNode, AstValidation, AstProof };
 import data::codec::codec { GenericArg, Interface, ParamKind, Region, Size, Token, Type, WordKind, closureModeWord, wordKindSigned, wordKindName, wordKindWire, wordKindTag, paramKindText, pushIntDigits, pushQuotedBytes, tokenize, boxedClosureKey, renderRegionForName, Lifetime, renderLifetimeForName, renderInterfaceForName, FloatKind, floatKindIsRaw, floatKindName, floatKindWire, floatKindTag };
 import data::meta::meta { LocalKind, FnKind, MirAttr, FnMeta, Span, defaultFnMeta, mirModelAttr };
 import data::defs::defs { DefEntry, FnTraitKind, LangItem, ModelKind, langTypeOf, modelTypeOf };
 import elaborate::out { quotedName };
+import elaborate::records { listItems, nameText, nodeIn };
 import elaborate::calls { BoundCallInfo };
-import elaborate::state { TyKind, isNonTypeKind, DeclAttr, fnContractSuffix, fnNameWithContract, intText };
+import elaborate::state { TyKind, isNonTypeKind, DeclAttr, fnContractSuffix, fnNameWithContract, intText, parseIntCount };
 
 struct LangProviders {
     pub listName: String,
@@ -211,8 +212,8 @@ impl Clone for PackLoopRec { };
 // A finished function, its blocks numbered from the entry
 struct LFn {
     pub name: String, pub meta: FnMeta, pub params: List<Int>, pub hasReturns: Bool, pub returns: Int, pub locals: List<LDecl>, pub sizes: List<String>, pub typeParams: List<String>,
-    pub borrowed: List<Int>, pub mutBorrowed: List<Int>, pub from: List<Int>, pub blocks: List<LBlock>,
-    pub requires: Int, pub ensures: Int, pub term: Int, pub loops: List<LoopRec>, pub hasLoopSyntax: Bool, pub env: Int, pub writes: List<String>, pub mutParams: List<String>, pub specFrom: List<String>
+    pub borrowed: List<Int>, pub mutBorrowed: List<Int>, pub from: List<Int>, pub fromThrough: List<Int>, pub blocks: List<LBlock>,
+    pub requires: Int, pub ensures: Int, pub term: Int, pub loops: List<LoopRec>, pub hasLoopSyntax: Bool, pub env: Int, pub writes: List<String>, pub mutParams: List<String>, pub specFrom: List<String>, pub specFromThrough: List<String>
 };
 impl Clone for LFn { };
 
@@ -1021,6 +1022,264 @@ fn claim(ls: LowSt) -> LowSt ~ {
     t = get(ls.elab, ls.nextElab);
     next = ls.nextElab + 1;
     ls.ty = t; ls.nextElab = next; return ls;
+};
+struct FromThroughRes { pub specEntries: List<String>, pub locals: List<Int> };
+struct LTyScan { pub hasScoped: Bool, pub hasMutRef: Bool, pub hasProj: Bool, pub hasGeneric: Bool, pub namedLts: List<String>, pub typeParams: List<String> };
+fn validationsHaveOutlives(src: &List<AstNode>, vs: Int) -> Bool ~ {
+    for vid in listItems(src, vs) {
+        vn = nodeIn(src, vid);
+        if vn is AstNode::Validation {
+            vv = (vn as AstNode::Validation).value;
+            if vv is AstValidation::ProofAssert {
+                pn = nodeIn(src, (vv as AstValidation::ProofAssert).p);
+                if pn is AstNode::Proof {
+                    pv = (pn as AstNode::Proof).value;
+                    if pv is AstProof::FApp {
+                        hn = nodeIn(src, (pv as AstProof::FApp).f);
+                        if hn is AstNode::Proof {
+                            hv = (hn as AstNode::Proof).value;
+                            if hv is AstProof::ATerm {
+                                op = nameText(src, (hv as AstProof::ATerm).n);
+                                if op.eqStr("$outlives") || op.eqStr("$ty_outlives") { return true; };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return false;
+};
+fn scanLTyTokens(ls: &LowSt, t: Int) -> LTyScan ~ {
+    hasScoped = false;
+    hasMutRef = false;
+    hasProj = false;
+    hasGeneric = false;
+    namedLts = [];
+    typeParams = [];
+    if t < 0 || t >= size(&ls.tys) { return LTyScan { hasScoped: false, hasMutRef: false, hasProj: false, hasGeneric: false, namedLts: [], typeParams: [] }; };
+    tokP = tokenize(tyText(ls, t));
+    if tokP.out is Option::None { return LTyScan { hasScoped: false, hasMutRef: false, hasProj: false, hasGeneric: false, namedLts: [], typeParams: [] }; };
+    toks = (tokP.out as Option::Some).value;
+    n = size(&toks);
+    i = 0;
+    while i < n [{ affirm i >= 0; }] ~ {
+        tok = &get(toks, i);
+        if !(*tok).quoted {
+            w = (*tok).text.asStr();
+            if w.same("ref") || w.same("lscoped") { hasScoped = true; }
+            else if w.same("mutref") { hasScoped = true; hasMutRef = true; }
+            else if w.same("lmutref") || w.same("lref") || w.same("lparam") {
+                if w.same("lmutref") { hasMutRef = true; };
+                if i + 1 < n {
+                    nt = &get(toks, i + 1);
+                    if (*nt).quoted && !(*nt).text.eqStr("'static") && !hasText(&namedLts, &(*nt).text) {
+                        namedLts.push(clone((*nt).text));
+                    };
+                };
+            } else if w.same("proj") {
+                hasProj = true;
+                hasGeneric = true;
+            } else if w.same("param") {
+                hasGeneric = true;
+                if i + 1 < n {
+                    nt = &get(toks, i + 1);
+                    if (*nt).quoted && !hasText(&typeParams, &(*nt).text) { typeParams.push(clone((*nt).text)); };
+                };
+            } else if w.same("named") {
+                if i + 1 < n {
+                    nt = &get(toks, i + 1);
+                    if (*nt).quoted && (*nt).text.eqStr("Self") && !hasText(&typeParams, &(*nt).text) {
+                        typeParams.push(String::fromStr("Self"));
+                    };
+                };
+            };
+        };
+        i = i + 1;
+    };
+    return LTyScan { hasScoped: hasScoped, hasMutRef: hasMutRef, hasProj: hasProj, hasGeneric: hasGeneric, namedLts: namedLts, typeParams: typeParams };
+};
+fn ltyOuterNamedLt(ls: &LowSt, t: Int) -> String ~ {
+    if t < 0 || t >= size(&ls.tys) { return String::new(); };
+    tokP = tokenize(tyText(ls, t));
+    if tokP.out is Option::None { return String::new(); };
+    toks = (tokP.out as Option::Some).value;
+    if size(&toks) >= 2 && !get(&toks, 0).quoted && get(&toks, 1).quoted {
+        w0 = get(&toks, 0).text.asStr();
+        if w0.same("lref") || w0.same("lmutref") { return clone(get(&toks, 1).text); };
+    };
+    return String::new();
+};
+fn listsIntersectText(a: &List<String>, b: &List<String>) -> Bool ~ {
+    for x in a { if hasText(b, x) { return true; }; };
+    return false;
+};
+fn joinWithText<'a>(xs: &List<String>, sep: Str<'a>) -> String ~ {
+    out = String::new();
+    for i in 0..size(xs) {
+        if i > 0 { d0 = out.pushStrView(sep); };
+        xi = get(xs, i);
+        d1 = out.pushStr(&xi);
+    };
+    return out;
+};
+fn genericFormalLifetimes(line: &String) -> List<String> ~ {
+    out = [];
+    tokP = tokenize(clone(*line));
+    if tokP.out is Option::None { return out; };
+    toks = (tokP.out as Option::Some).value;
+    n = size(&toks);
+    if n < 3 || get(&toks, 0).quoted || !get(&toks, 0).text.eqStr("generic") { return out; };
+    pCount = parseIntCount(clone(get(&toks, 2).text));
+    if pCount <= 0 { return out; };
+    idx = 3;
+    pi = 0;
+    while pi < pCount && idx + 1 < n [{ affirm pi >= 0; affirm idx >= 0; }] ~ {
+        if get(&toks, idx).quoted && !get(&toks, idx + 1).quoted && get(&toks, idx + 1).text.eqStr("lifetime") {
+            out.push(clone(get(&toks, idx).text));
+        };
+        idx = idx + 2;
+        pi = pi + 1;
+    };
+    return out;
+};
+fn mapFormalLts(formalLts: &List<String>, actualLts: &List<String>, fieldLts: &List<String>) -> Option<List<String>> ~ {
+    mapped = [];
+    for fl in fieldLts {
+        found = false;
+        k = 0;
+        while k < size(formalLts) && k < size(actualLts) [{ affirm k >= 0; }] ~ {
+            if get(formalLts, k) = fl {
+                act = get(actualLts, k);
+                if !hasText(&mapped, &act) { mapped.push(clone(act)); };
+                found = true;
+            };
+            k = k + 1;
+        };
+        if !found { return Option::None; };
+    };
+    return Option::Some { value: mapped };
+};
+fn extractNamedLifetimeArgs(ls: &LowSt, args: &List<Int>) -> Option<List<String>> ~ {
+    out = [];
+    ai = 0;
+    while ai < size(args) [{ affirm ai >= 0; }] ~ {
+        aId = get(*args, ai);
+        if aId >= 0 && aId < size(&ls.tys) && get(&ls.tys, aId).kind = TyKind::LifetimeScoped {
+            aTokP = tokenize(tyText(ls, aId));
+            if aTokP.out is Option::None { return Option::None; };
+            aToks = (aTokP.out as Option::Some).value;
+            if size(&aToks) >= 3 && !get(&aToks, 1).quoted && get(&aToks, 1).text.eqStr("lparam") && get(&aToks, 2).quoted {
+                out.push(clone(get(&aToks, 2).text));
+            } else {
+                return Option::None;
+            };
+        };
+        ai = ai + 1;
+    };
+    return Option::Some { value: out };
+};
+fn matchMultiLifetimeFields(ls: &LowSt, fNames: &List<String>, fTypes: &List<Int>, formalLts: &List<String>, actualLts: &List<String>, retLts: &List<String>) -> Option<List<String>> ~ {
+    matchedFields = [];
+    fi = 0;
+    while fi < size(fNames) && fi < size(fTypes) [{ affirm fi >= 0; }] ~ {
+        fScan = scanLTyTokens(ls, get(*fTypes, fi));
+        if fScan.hasGeneric {
+            matchedFields.push(clone(get(*fNames, fi)));
+        } else if size(&fScan.namedLts) > 0 {
+            mOpt = mapFormalLts(formalLts, actualLts, &fScan.namedLts);
+            if mOpt is Option::None { return Option::None; };
+            if listsIntersectText(&(mOpt as Option::Some).value, retLts) {
+                matchedFields.push(clone(get(*fNames, fi)));
+            };
+        };
+        fi = fi + 1;
+    };
+    return Option::Some { value: matchedFields };
+};
+fn selectMultiLifetimeFields(ls: &LowSt, innerTy: Int, retLts: &List<String>, hasLtOutlives: Bool, pName: String) -> String ~ {
+    if hasLtOutlives || innerTy < 0 || innerTy >= size(&ls.tys) { return pName; };
+    inLw = &get(ls.tys, innerTy);
+    if (*inLw).kind != TyKind::Named { return pName; };
+    baseNm = lwBaseName(&(*inLw).name);
+    gIdx = ls.generics.lookupIndex(&baseNm);
+    fnIdx = ls.structFieldNames.lookupIndex(&baseNm);
+    ftIdx = ls.genericFields.lookupIndex(&baseNm);
+    if gIdx < 0 || fnIdx < 0 || ftIdx < 0 || gIdx >= ls.generics.size() || fnIdx >= ls.structFieldNames.size() || ftIdx >= ls.genericFields.size() { return pName; };
+    formalLts = genericFormalLifetimes(&(*ls.generics.valueRefAt(gIdx)).line);
+    if size(&formalLts) < 2 { return pName; };
+    actualOpt = extractNamedLifetimeArgs(ls, &(*inLw).args);
+    if actualOpt is Option::None { return pName; };
+    actualLts = (actualOpt as Option::Some).value;
+    if size(&actualLts) != size(&formalLts) { return pName; };
+    fNamesRef = ls.structFieldNames.valueRefAt(fnIdx);
+    fTypesRef = ls.genericFields.valueRefAt(ftIdx);
+    nNames = size(fNamesRef);
+    if nNames != size(fTypesRef) { return pName; };
+    mfOpt = matchMultiLifetimeFields(ls, fNamesRef, fTypesRef, &formalLts, &actualLts, retLts);
+    if mfOpt is Option::None { return pName; };
+    matchedFields = (mfOpt as Option::Some).value;
+    if size(&matchedFields) > 0 && size(&matchedFields) < nNames {
+        return lwCat3(pName, String::fromStr(":"), joinWithText(&matchedFields, ","));
+    };
+    return pName;
+};
+fn computeFromThrough(ls: &LowSt, isTraitImpl: Bool, hasLtOutlives: Bool, params: &List<String>, ptys: &List<Int>, rty: Int, explicitFroms: &List<String>, bParams: &List<Int>) -> FromThroughRes ~ {
+    if rty < 0 || rty >= size(&ls.tys) || size(params) = 0 { return FromThroughRes { specEntries: [], locals: [] }; };
+    rk0 = get(&ls.tys, rty).kind;
+    if rk0 = TyKind::Int || rk0 = TyKind::Byte || rk0 = TyKind::Bool || rk0 = TyKind::Word || rk0 = TyKind::Float {
+        return FromThroughRes { specEntries: [], locals: [] };
+    };
+    hasRefP0 = false;
+    for pi0 in 0..size(ptys) {
+        pt0 = get(ptys, pi0);
+        if pt0 >= 0 && pt0 < size(&ls.tys) && isRefTy(ls, pt0) { hasRefP0 = true; break; };
+    };
+    if !hasRefP0 { return FromThroughRes { specEntries: [], locals: [] }; };
+    retScan = scanLTyTokens(ls, rty);
+    if retScan.hasMutRef || retScan.hasScoped { return FromThroughRes { specEntries: [], locals: [] }; };
+    if size(&retScan.namedLts) = 0 && !retScan.hasGeneric { return FromThroughRes { specEntries: [], locals: [] }; };
+    specEntries = [];
+    locals = [];
+    i = 0;
+    while i < size(params) && i < size(ptys) [{ affirm i >= 0; }] ~ {
+        pt = get(ptys, i);
+        pName = get(params, i);
+        if pt >= 0 && pt < size(&ls.tys) && isRefTy(ls, pt) {
+            outerLt = ltyOuterNamedLt(ls, pt);
+            tiedToOuter = size(&outerLt.bytes) > 0;
+            ptLw = &get(ls.tys, pt);
+            innerTy = intAt(&(*ptLw).args, 0);
+            if !tiedToOuter && innerTy >= 0 && innerTy < size(&ls.tys) {
+                inScan = scanLTyTokens(ls, innerTy);
+                if !inScan.hasMutRef {
+                    addedParam = false;
+                    if size(&retScan.namedLts) > 0 {
+                        allowedByFrom = size(explicitFroms) = 0 || hasText(explicitFroms, &pName);
+                        matchesLt = listsIntersectText(&inScan.namedLts, &retScan.namedLts) || (retScan.hasGeneric && listsIntersectText(&inScan.typeParams, &retScan.typeParams));
+                        if allowedByFrom && matchesLt {
+                            entry = if !retScan.hasGeneric && size(&inScan.namedLts) > size(&retScan.namedLts) {
+                                selectMultiLifetimeFields(ls, innerTy, &retScan.namedLts, hasLtOutlives, clone(pName))
+                            } else {
+                                clone(pName)
+                            };
+                            specEntries.push(entry);
+                            locals.push(intAt(bParams, i));
+                            addedParam = true;
+                        };
+                    };
+                    if !addedParam && isMutRefTy(ls, pt) && (retScan.hasProj || (retScan.hasGeneric && isTraitImpl)) {
+                        if listsIntersectText(&inScan.typeParams, &retScan.typeParams) {
+                            specEntries.push(clone(pName));
+                            locals.push(intAt(bParams, i));
+                        };
+                    };
+                };
+            };
+        };
+        i = i + 1;
+    };
+    return FromThroughRes { specEntries: specEntries, locals: locals };
 };
 fn isRefTy(ls: &LowSt, t: Int) -> Bool ~ { k = lwKind(ls, t); return k = TyKind::Ref || k = TyKind::MutRef; };
 fn isMutRefTy(ls: &LowSt, t: Int) -> Bool ~ { return lwKind(ls, t) = TyKind::MutRef; };

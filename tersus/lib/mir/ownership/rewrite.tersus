@@ -1433,21 +1433,24 @@ fn viewFieldTag(rv: &Rvalue, src: Int) -> String ~ {
     return String::new();
 };
 
-struct OwnerWalkItem { pub local: Int, pub followRefs: Bool };
+struct OwnerWalkItem { pub local: Int, pub followRefs: Bool, pub throughOnly: Bool };
 impl Clone for OwnerWalkItem { };
 fn viewOwnersAll(p: &Program, ix: &OwnIndex, f: &Function, info: &LocalInfo, sources: &List<Alias>, view: Int, includeAssignProj: Bool) -> List<ViewOwner> ~ {
     out = [];
     seen = singleton(view);
     seenRef = if boolAt(&info.isRefType, view) { singleton(view) } else { [] };
-    todo = [OwnerWalkItem { local: view, followRefs: boolAt(&info.isRefType, view) }];
+    todo = [OwnerWalkItem { local: view, followRefs: boolAt(&info.isRefType, view), throughOnly: false }];
     while size(todo) > 0 ~ {
         item = clone(get(&todo, size(todo) - 1));
         todo.pop();
         l = item.local;
         followRefs = item.followRefs;
+        isThroughStep = item.throughOnly;
         found = [];
         foundRef = [];
-        for a in sources { if a.local = l && a.source >= 0 { found.push(a.source); }; };
+        if !isThroughStep {
+            for a in sources { if a.local = l && a.source >= 0 { found.push(a.source); }; };
+        };
         lPos = intAtDef(&info.pos, l, 0 - 1);
         lIsAddr = lPos >= 0 && lPos < size(&f.locals) && get(&f.locals, lPos).ty is Type::TAddr;
         lKind = if lPos >= 0 && lPos < size(&f.locals) { get(&f.locals, lPos).kind } else { LocalKind::Temp };
@@ -1459,12 +1462,18 @@ fn viewOwnersAll(p: &Program, ix: &OwnIndex, f: &Function, info: &LocalInfo, sou
                     rv = (st as Statement::Assign).rv;
                     if rv is Rvalue::Borrow {
                         br = rv as Rvalue::Borrow;
-                        if lIsActualRef || followRefs { found.push(br.root); foundRef.push(br.root); };
+                        if !isThroughStep && (lIsActualRef || followRefs) { found.push(br.root); foundRef.push(br.root); };
                     };
                     if lIsRef {
                         for ro in roles(&rv) {
                             r = operandLocal(&ro.operand);
-                            if r >= 0 && (boolAt(&info.needsDrop, r) || boolAt(&info.isInteriorMut, r) || boolAt(&info.isRefType, r)) { found.push(r); foundRef.push(r); };
+                            if r >= 0 {
+                                if isThroughStep {
+                                    if boolAt(&info.isRefType, r) { found.push(r); foundRef.push(r); };
+                                } else if boolAt(&info.needsDrop, r) || boolAt(&info.isInteriorMut, r) || boolAt(&info.isRefType, r) {
+                                    found.push(r); foundRef.push(r);
+                                };
+                            };
                         };
                         if rv is Rvalue::ListOp {
                             lo = rv as Rvalue::ListOp;
@@ -1516,11 +1525,47 @@ fn viewOwnersAll(p: &Program, ix: &OwnIndex, f: &Function, info: &LocalInfo, sou
             if b.term is Terminator::Call && (b.term as Terminator::Call).dest = l {
                 c = b.term as Terminator::Call;
                 if lIsRef || (includeAssignProj && isBoxUnboxCallee(p, ix, &c.callee)) {
-                    for o in &c.args {
-                        r = operandLocal(o);
-                        if r >= 0 && (boolAt(&info.needsDrop, r) || boolAt(&info.isInteriorMut, r) || boolAt(&info.isRefType, r)) {
-                            found.push(r);
-                            if lIsRef { foundRef.push(r); };
+                    let ftParams: List<Int> = [];
+                    let cParams: List<Int> = [];
+                    if c.callee is Operand::Const && (c.callee as Operand::Const).value is Constant::CFn {
+                        cname = ((c.callee as Operand::Const).value as Constant::CFn).name;
+                        cfi = HashMap::lookup(&ix.fnIdx, cname, 0 - 1);
+                        if cfi >= 0 && cfi < size(p.functions) {
+                            tfn = &get(p.functions, cfi);
+                            ftParams = clone((*tfn).fromThrough);
+                            cParams = clone((*tfn).params);
+                        };
+                    };
+                    for ai in 0..size(&c.args) {
+                        isThroughArg = ai < size(&cParams) && intSetHas(&ftParams, get(&cParams, ai));
+                        r = operandLocal(get(&c.args, ai));
+                        if r >= 0 {
+                            if isThroughArg {
+                                if boolAt(&info.isRef, r) {
+                                    for bt in &f.blocks {
+                                        for stt in &bt.stmts {
+                                            if stt is Statement::Assign && (stt as Statement::Assign).local = r {
+                                                rvt = (stt as Statement::Assign).rv;
+                                                if rvt is Rvalue::Borrow {
+                                                    ownR = (rvt as Rvalue::Borrow).root;
+                                                    if ownR >= 0 && !intSetHas(&seen, ownR) {
+                                                        seen = intSetAdd(&seen, ownR);
+                                                        seenRef = intSetAdd(&seenRef, ownR);
+                                                        todo.push(OwnerWalkItem { local: ownR, followRefs: true, throughOnly: true });
+                                                    };
+                                                };
+                                            };
+                                        };
+                                    };
+                                } else if !intSetHas(&seen, r) {
+                                    seen = intSetAdd(&seen, r);
+                                    seenRef = intSetAdd(&seenRef, r);
+                                    todo.push(OwnerWalkItem { local: r, followRefs: true, throughOnly: true });
+                                };
+                            } else if boolAt(&info.needsDrop, r) || boolAt(&info.isInteriorMut, r) || boolAt(&info.isRefType, r) {
+                                found.push(r);
+                                if lIsRef { foundRef.push(r); };
+                            };
                         };
                     };
                 };
@@ -1548,10 +1593,10 @@ fn viewOwnersAll(p: &Program, ix: &OwnIndex, f: &Function, info: &LocalInfo, sou
                 }; };
                 if widen { field = String::new(); };
                 out.push(ViewOwner { local: src, field: field });
-                todo.push(OwnerWalkItem { local: src, followRefs: nextFollow });
+                todo.push(OwnerWalkItem { local: src, followRefs: nextFollow, throughOnly: false });
             } else if nextFollow && !intSetHas(&seenRef, src) {
                 seenRef = intSetAdd(&seenRef, src);
-                todo.push(OwnerWalkItem { local: src, followRefs: true });
+                todo.push(OwnerWalkItem { local: src, followRefs: true, throughOnly: false });
             };
         };
     };
@@ -1893,6 +1938,45 @@ fn seqIndexOf(p: &Program, ix: &OwnIndex, cx: &Context, local: Int) -> SeqIndexA
 fn reachesOwner(cx: &Context, block: Int, index: Int, l: Int, owners: &List<ViewOwner>) -> Int ~ {
     if l < 0 { return 0 - 1; };
     if ownerIn(owners, l) { return l; };
+    if boolAt(&cx.info.isMutRef, l) {
+        // If `l` is solely a `&mut` borrow of a non-`mayHoldMutRef` local `root` (e.g. `&mut it`
+        // for a read-only borrowing iterator), mutating through `l` can only disturb `root`, never
+        // a backing owner reached through a shared reference field of `root`.
+        onlySimpleRoot = true;
+        simpleRoots = [];
+        for b in &cx.function.blocks {
+            for st in &b.stmts {
+                if st is Statement::Assign && (st as Statement::Assign).local = l {
+                    rv = (st as Statement::Assign).rv;
+                    if rv is Rvalue::Borrow && (rv as Rvalue::Borrow).mutable {
+                        br = (rv as Rvalue::Borrow).root;
+                        if br >= 0 && !boolAt(&cx.info.mayHoldMutRef, br) {
+                            simpleRoots.push(br);
+                        } else {
+                            onlySimpleRoot = false;
+                        };
+                    } else {
+                        onlySimpleRoot = false;
+                    };
+                };
+            };
+            if b.term is Terminator::Call && (b.term as Terminator::Call).dest = l { onlySimpleRoot = false; };
+        };
+        if onlySimpleRoot && size(&simpleRoots) > 0 {
+            for sr in &simpleRoots {
+                if ownerIn(owners, sr) { return sr; };
+                for o in owners {
+                    if reaches(&cx.loans, &cx.info, block, index, sr, o.local, false) { return o.local; };
+                };
+            };
+            return 0 - 1;
+        };
+    } else if !boolAt(&cx.info.mayHoldMutRef, l) {
+        for o in owners {
+            if reaches(&cx.loans, &cx.info, block, index, l, o.local, false) { return o.local; };
+        };
+        return 0 - 1;
+    };
     for o in owners {
         if reaches(&cx.loans, &cx.info, block, index, l, o.local, true) { return o.local; };
     };
@@ -2177,7 +2261,7 @@ fn insertOwnership(p: &Program) -> OwnedProgram ~ {
         outFns.push(Function {
             defId: 0 - 1, name: String::new(), meta: clone(entry.function.meta),
             params: [], hasReturn: false, returns: Type::TInt,
-            sizeParams: [], typeParams: [], borrowed: [], mutBorrowed: [], from: [],
+            sizeParams: [], typeParams: [], borrowed: [], mutBorrowed: [], from: [], fromThrough: [],
             locals: [], blocks: []
         });
     };

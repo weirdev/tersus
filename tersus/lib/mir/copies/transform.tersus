@@ -167,6 +167,76 @@ fn transformLoopWithExtra(program: &FullProgram, own: &CopyCx, extra: List<CopyB
     row = transformEnv(program, &lc, constants, &payloads.row, []);
     return ProofRow { row: row, arena: payloads.arena };
 };
+fn isRefLocalTokens(ts: &List<Token>) -> Bool ~ {
+    tyAt = if wordIs(ts, 3, "some") { 5 } else { 4 };
+    if tyAt >= size(ts) { return false; };
+    return wordIs(ts, tyAt, "ref") || wordIs(ts, tyAt, "sref") || wordIs(ts, tyAt, "lref") || wordIs(ts, tyAt, "mutref") || wordIs(ts, tyAt, "lmutref");
+};
+fn collapseBorrowLocalTypes(blocks: &List<WrittenBlock>, locals: List<FullRecord>) -> List<FullRecord> ~ {
+    let refLocals: HashSet<Int> = HashSet::new();
+    for li0 in 0..size(&locals) {
+        r0 = &get(locals, li0);
+        if isRefLocalTokens(&(*r0).tokens) {
+            id0 = integerAt(&(*r0).tokens, 1).unwrapOr(0 - 1);
+            if id0 >= 0 { refLocals.insert(id0); };
+        };
+    };
+    if refLocals.size() = 0 { return locals; };
+    let borrowDests: HashSet<Int> = HashSet::new();
+    let otherDests: HashSet<Int> = HashSet::new();
+    for wb in blocks {
+        for row in &wb.block.lines {
+            if size(row) >= 3 && (wordIs(row, 0, "assign") || wordIs(row, 0, "peek")) {
+                dOpt = integerAt(row, 1);
+                if dOpt is Option::Some {
+                    did = (dOpt as Option::Some).value;
+                    if wordIs(row, 0, "assign") && size(row) = 5 && wordIs(row, 2, "borrow") && numberAt(row, 4) = 0 {
+                        sOpt = integerAt(row, 3);
+                        if (sOpt is Option::Some) && refLocals.contains(&(sOpt as Option::Some).value) {
+                            borrowDests.insert(did);
+                        } else {
+                            otherDests.insert(did);
+                        };
+                    } else {
+                        otherDests.insert(did);
+                    };
+                };
+            } else if size(row) >= 5 && wordIs(row, 0, "call") {
+                cdOpt = integerAt(row, size(row) - 2);
+                if cdOpt is Option::Some { otherDests.insert((cdOpt as Option::Some).value); };
+            };
+        };
+    };
+    if borrowDests.size() = 0 { return locals; };
+    li = 0;
+    while li < size(&locals) [{ affirm li >= 0; }] ~ {
+        recRef = &get(locals, li);
+        lid = integerAt(&(*recRef).tokens, 1).unwrapOr(0 - 1);
+        if borrowDests.contains(&lid) && !otherDests.contains(&lid) {
+            ts = &(*recRef).tokens;
+            tyAt = if wordIs(ts, 3, "some") { 5 } else { 4 };
+            n = size(ts);
+            if tyAt + 1 < n && (wordIs(ts, tyAt, "ref") || wordIs(ts, tyAt, "sref") || (wordIs(ts, tyAt, "lref") && tyAt + 2 < n)) {
+                innerAt = if wordIs(ts, tyAt, "lref") { tyAt + 2 } else { tyAt + 1 };
+                skip = if innerAt < n && (wordIs(ts, innerAt, "ref") || wordIs(ts, innerAt, "mutref") || wordIs(ts, innerAt, "sref")) { 1 }
+                       else if innerAt + 1 < n && (wordIs(ts, innerAt, "lref") || wordIs(ts, innerAt, "lmutref")) { 2 }
+                       else { 0 };
+                if skip > 0 && innerAt + skip < n {
+                    nt = List::withCapacity(n - skip);
+                    k = 0;
+                    while k < innerAt [{ affirm k >= 0; affirm k <= innerAt; }] ~ { nt.push(clone(get(*ts, k))); k = k + 1; };
+                    k2 = innerAt + skip;
+                    while k2 < n [{ affirm k2 >= 0; affirm k2 <= n; }] ~ { nt.push(clone(get(*ts, k2))); k2 = k2 + 1; };
+                    recDefId = (*recRef).defId;
+                    recName = clone((*recRef).name);
+                    locals.set(li, FullRecord { defId: recDefId, name: recName, tokens: nt });
+                };
+            };
+        };
+        li = li + 1;
+    };
+    return locals;
+};
 fn transformFunction(program: &FullProgram, cx: &CopyCx, fun: FullFunction, arena: List<AstNode>) -> CopiedFunction ~ {
     originalName = textAt(&fun.header, 1);
     if HashMap::contains(&cx.lifted, &originalName) {
@@ -293,6 +363,7 @@ fn transformFunctionWith(program: &FullProgram, own: &CopyCx, fun: FullFunction,
     env = transformEnv(program, own, &constants, &fun.env, []);
     locals = body.locals;
     for d in &st.locals { locals.push(clone(d)); };
+    locals = collapseBorrowLocalTypes(&blocks, locals);
     header = renameVariantTokens(copiedHeader(program, &fun, own, returns, sizesAt, typesAt, true), &renames);
     baseMeta = clone(fun.meta);
     outAttrs = baseMeta.attrs;
