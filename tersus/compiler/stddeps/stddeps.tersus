@@ -6,16 +6,24 @@ import data::ast::ast {
     AstTermination, AstValidation, AstValidations, AstValue, AstValueFields, AstValues
 };
 import data::codec::codec {
-    GenericArg, Region, Token, Type, floatKindName, fnClausesAt, primitiveFromWireStr, primitiveName
+    GenericArg, Interface, Region, Token, Type, floatKindName, fnClausesAt, primitiveFromWireStr, primitiveName
 };
-import data::defs::defs { DefEntry, DefKind, defAllIndexMap, defBaseDef, logicalModulePath };
+import data::defs::defs {
+    DefEntry,
+    DefKind,
+    LangItem,
+    defAllIndexMap,
+    defBaseDef,
+    defByLangItem,
+    parseRegionAllocCall
+};
 import data::reader::reader { nameValue };
 import mir::full::full { FullFunction, FullProgram, FullRecord };
 import mir::full::records { loopInvariant, loopTermination, envEnd, nodeAt, statementAt };
 import mir::full::tokens {
     argEnd, constantEnd, genericParamsEnd, integerAt, intsEnd, isClosureTypeTag,
     isPrimitiveTypeTag, isWrapperTypeTag, namesEnd, numberAt, operandEnd, quotedAt,
-    stepsEnd, textStrAt, typeEnd, wordIs
+    stepsEnd, textAt, textStrAt, typeEnd, wordIs
 };
 import mir::reachability::prune { fieldTypeStarts, localTypeStart };
 
@@ -67,48 +75,22 @@ fn joinDelimList(xs: &List<String>, sep: &String) -> String ~ {
     return out;
 };
 
-fn trimSpacesStr<'a>(s: Str<'a>) -> Str<'a> from s ~ {
-    n = s.bytes.len;
-    lo = 0;
-    while lo < n && toInt(s.get(lo)) = 32
-        [{ affirm lo >= 0; affirm lo <= n; affirm n = s.bytes.len; }]
-        shrinks n - lo
-    {
-        lo = lo + 1;
-    };
-    hi = n;
-    while hi > lo && toInt(s.get(hi - 1)) = 32
-        [{ affirm hi >= lo; affirm hi <= n; affirm n = s.bytes.len; }]
-        shrinks hi - lo
-    {
-        hi = hi - 1;
-    };
-    return s.sub(lo, hi);
+// Std ownership is resolved only through DefTable entries: the program's own, then the std module index built from each
+// std unit's DefTable. A required symbol that neither resolves is counted in `missing`, and the caller then links the
+// untrimmed prelude closure. Names inside proof payloads (`proofNames`) also name locals, binders and builtins, so an
+// unresolved one is not std's: every std definition a proof can name is in the index.
+struct StdModScan {
+    pub mods: HashSet<String>,
+    pub missing: Int,
+    pub proofNames: Bool,
+    // The program's Allocator lang item, which a region's allocator call (`<@a as Allocator>::free`) names.
+    pub allocDef: Int,
+    pub allocTrait: String
 };
 
-fn isSymbolAtomByte(b: Int) -> Bool ~ {
-    return (b >= 65 && b <= 90)
-        || (b >= 97 && b <= 122)
-        || (b >= 48 && b <= 57)
-        || b = 95 || b = 36 || b = 47 || b = 39;
-};
-
-// Minimal path-prefix fallback for synthetic MIR records without DefTable entries (`defId < 0`).
-fn stdModFromDefPathStr<'a>(s: Str<'a>) -> Option<Str<'a>> from s ~ {
-    n = s.bytes.len;
-    if n < 6 || !s.startsWith("std$") { return Option::None; };
-    d1 = s.find(toByte(36), 4);
-    if d1 >= n { return Option::None; };
-    d2 = s.find(toByte(36), d1 + 1);
-    if d2 < n - 1 {
-        return Option::Some { value: s.sub(4, d1) };
-    };
-    return Option::None;
-};
-
-fn recordSingleDefStdMods(d: &DefEntry, idx: &StdModIndex, out: &mut HashSet<String>) -> Int ~ {
-    if d.pkg.eqStr("std") && idx.stdMods.contains(&d.modu) {
-        out.insertBorrowed(&d.modu);
+fn recordDefModsOf(d: &DefEntry, idx: &StdModIndex, out: &mut HashSet<String>) -> Int ~ {
+    if d.pkg.eqStr("std") && HashSet::contains(&idx.stdMods, &d.modu) {
+        out.insert(d.modu.clone());
     };
     cn = d.canonicalName.asStr();
     d1 = recordExtraSymMods(idx, cn, out);
@@ -117,125 +99,100 @@ fn recordSingleDefStdMods(d: &DefEntry, idx: &StdModIndex, out: &mut HashSet<Str
 };
 
 fn recordDefEdges(defs: &List<DefEntry>, d: &DefEntry, idx: &StdModIndex, out: &mut HashSet<String>) -> Int ~ {
-    d0 = recordSingleDefStdMods(d, idx, out);
+    d0 = recordDefModsOf(d, idx, out);
     if d.owner >= 0 && d.owner < size(defs) {
-        d2 = recordSingleDefStdMods(get(defs, d.owner), idx, out);
+        d2 = recordDefModsOf(get(defs, d.owner), idx, out);
     };
     if d.traitDef >= 0 && d.traitDef < size(defs) {
-        d3 = recordSingleDefStdMods(get(defs, d.traitDef), idx, out);
+        d3 = recordDefModsOf(get(defs, d.traitDef), idx, out);
     };
     if d.targetDef >= 0 && d.targetDef < size(defs) {
         td = get(defs, d.targetDef);
-        d4 = recordSingleDefStdMods(td, idx, out);
+        d4 = recordDefModsOf(td, idx, out);
         if td.owner >= 0 && td.owner < size(defs) {
-            d5 = recordSingleDefStdMods(get(defs, td.owner), idx, out);
+            d5 = recordDefModsOf(get(defs, td.owner), idx, out);
         };
         if td.traitDef >= 0 && td.traitDef < size(defs) {
-            d6 = recordSingleDefStdMods(get(defs, td.traitDef), idx, out);
+            d6 = recordDefModsOf(get(defs, td.traitDef), idx, out);
         };
     };
     return 0;
 };
 
-fn recordDefIdStdMods(defs: &List<DefEntry>, defId: Int, idx: &StdModIndex, out: &mut HashSet<String>) -> Int ~ {
+fn recordDefIdStdMods(defs: &List<DefEntry>, defId: Int, idx: &StdModIndex, out: &mut StdModScan) -> Int ~ {
     if defId < 0 || defId >= size(defs) { return 0; };
     d = get(defs, defId);
-    d0 = recordDefEdges(defs, d, idx, out);
+    d0 = recordDefEdges(defs, d, idx, &mut out.mods);
     baseId = defBaseDef(defs, defId);
     if baseId >= 0 && baseId < size(defs) && baseId != defId {
-        d1 = recordDefEdges(defs, get(defs, baseId), idx, out);
+        d1 = recordDefEdges(defs, get(defs, baseId), idx, &mut out.mods);
     };
     return 0;
 };
 
-fn isStdOwnedDef(defs: &List<DefEntry>, defId: Int, depth: Int) -> Bool ~ {
-    if depth > 8 || defId < 0 || defId >= size(defs) { return false; };
-    d = get(defs, defId);
-    if d.pkg.eqStr("std") { return true; };
+fn defInStd(defs: &List<DefEntry>, defId: Int) -> Bool ~ {
+    if defId < 0 || defId >= size(defs) { return false; };
+    if get(defs, defId).pkg.eqStr("std") { return true; };
     bd = defBaseDef(defs, defId);
-    if bd >= 0 && bd < size(defs) && get(defs, bd).pkg.eqStr("std") { return true; };
-    if d.kind != DefKind::Other {
-        if size(&d.pkg.bytes) > 0 { return false; };
-        if d.kind = DefKind::TraitImpl || d.kind = DefKind::TraitCheck || d.kind = DefKind::TraitStub {
-            ownId = d.owner;
-            trId = d.traitDef;
-            if bd >= 0 && bd < size(defs) {
-                b = get(defs, bd);
-                if ownId < 0 { ownId = b.owner; };
-                if trId < 0 { trId = b.traitDef; };
-            };
-            if ownId >= 0 && trId >= 0 {
-                return isStdOwnedDef(defs, ownId, depth +| 1) && isStdOwnedDef(defs, trId, depth +| 1);
-            };
+    return bd >= 0 && bd < size(defs) && get(defs, bd).pkg.eqStr("std");
+};
+
+// A trait impl (or its check/stub) declared outside std is std-owned only when both its owner and trait are std's.
+fn isStdOwnedDef(defs: &List<DefEntry>, defId: Int) -> Bool ~ {
+    if defId < 0 || defId >= size(defs) { return false; };
+    if defInStd(defs, defId) { return true; };
+    d = get(defs, defId);
+    if size(&d.pkg.bytes) > 0 { return false; };
+    if d.kind = DefKind::TraitImpl || d.kind = DefKind::TraitCheck || d.kind = DefKind::TraitStub {
+        ownId = d.owner;
+        trId = d.traitDef;
+        bd = defBaseDef(defs, defId);
+        if bd >= 0 && bd < size(defs) {
+            b = get(defs, bd);
+            if ownId < 0 { ownId = b.owner; };
+            if trId < 0 { trId = b.traitDef; };
         };
+        return defInStd(defs, ownId) && defInStd(defs, trId);
     };
     return false;
 };
 
-fn recordStdPathModStr<'a>(idx: &StdModIndex, atom: Str<'a>, out: &mut HashSet<String>) -> Int ~ {
-    modOpt = stdModFromDefPathStr(atom);
-    if modOpt is Option::Some {
-        mv = (modOpt as Option::Some).value;
-        if mv.find(toByte(47), 0) < mv.bytes.len {
-            logical = logicalModulePath(mv.toString());
-            if idx.stdMods.contains(&logical) { dIns = out.insert(logical); };
-        } else if idx.stdMods.contains(&mv) {
-            dIns = out.insertBorrowed(&mv);
-        };
-    };
-    return 0;
+// DefTable entry of a symbol, or -1. `DefKind::Other` rows carry no ownership edges, so they do not resolve.
+fn symbolDefId(p: &FullProgram, defIdx: &HashMap<String, Int>, sym: &String) -> Int ~ {
+    ei = defIdx.lookupIndex(sym);
+    if ei < 0 { return 0 - 1; };
+    did = *defIdx.valueRefAt(ei);
+    if did < 0 || did >= size(&p.defs) || get(&p.defs, did).kind = DefKind::Other { return 0 - 1; };
+    return did;
 };
 
-fn recordAtomStdModsStr<'a>(
+fn recordSymbolStdModsIn(
     p: &FullProgram,
     defIdx: &HashMap<String, Int>,
     idx: &StdModIndex,
-    atom: Str<'a>,
-    out: &mut HashSet<String>
+    sym: &String,
+    out: &mut StdModScan,
+    required: Bool
 ) -> Int ~ {
-    if atom.isEmpty() || toInt(atom.get(0)) = 39 { return 0; };
-    d0 = recordExtraSymMods(idx, atom, out);
-    d1 = recordImplOwnerMods(idx, atom, out);
-    ei = defIdx.lookupIndex(&atom);
-    if ei >= 0 {
-        d2 = recordDefIdStdMods(&p.defs, *defIdx.valueRefAt(ei), idx, out);
+    if size(&sym.bytes) = 0 { return 0; };
+    indexed = HashMap::contains(&idx.extraSymMods, sym) || HashMap::contains(&idx.implOwnerMods, sym);
+    d0 = recordExtraSymMods(idx, sym.asStr(), &mut out.mods);
+    d1 = recordImplOwnerMods(idx, sym.asStr(), &mut out.mods);
+    did = symbolDefId(p, defIdx, sym);
+    if did >= 0 {
+        return recordDefIdStdMods(&p.defs, did, idx, out);
     };
-    d3 = recordStdPathModStr(idx, atom, out);
-    eqOpt = atom.stripPrefix("$exact_eq$");
-    if eqOpt is Option::Some {
-        sub = (eqOpt as Option::Some).value;
-        if !sub.isEmpty() {
-            d4 = recordAtomStdModsStr(p, defIdx, idx, sub, out);
-        };
+    mi = idx.defMods.lookupIndex(sym);
+    if mi >= 0 {
+        modu = idx.defMods.valueRefAt(mi);
+        if HashSet::contains(&idx.stdMods, modu) { out.mods.insertBorrowed(modu); };
+        return 0;
     };
-    return 0;
-};
-
-fn recordFallbackAtomsStr<'a>(
-    p: &FullProgram,
-    defIdx: &HashMap<String, Int>,
-    idx: &StdModIndex,
-    s: Str<'a>,
-    out: &mut HashSet<String>
-) -> Int ~ {
-    n = s.bytes.len;
-    i = 0;
-    while i < n [{ affirm i >= 0; affirm i <= n; affirm n = s.bytes.len; }] shrinks n - i {
-        if isSymbolAtomByte(toInt(s.get(i))) {
-            start = i;
-            i = i + 1;
-            while i < n && isSymbolAtomByte(toInt(s.get(i)))
-                [{ affirm start >= 0; affirm i > start; affirm i <= n; affirm n = s.bytes.len; }]
-                shrinks n - i
-            {
-                i = i + 1;
-            };
-            atom = s.sub(start, i);
-            d = recordAtomStdModsStr(p, defIdx, idx, atom, out);
-        } else {
-            i = i + 1;
-        };
+    allocDef = out.allocDef;
+    if !indexed && allocDef >= 0 && parseRegionAllocCall(&out.allocTrait, sym).ok {
+        return recordDefIdStdMods(&p.defs, allocDef, idx, out);
     };
+    if !indexed && required { out.missing = out.missing +| 1; };
     return 0;
 };
 
@@ -243,152 +200,46 @@ fn recordSymbolStdMods<'a>(
     p: &FullProgram,
     defIdx: &HashMap<String, Int>,
     idx: &StdModIndex,
-    sym: Str<'a>,
-    out: &mut HashSet<String>,
-    depth: Int
+    sym: &String,
+    out: &mut StdModScan
 ) -> Int ~ {
-    if depth > 64 || sym.bytes.len = 0 { return 0; };
-    d0 = recordExtraSymMods(idx, sym, out);
-    d1 = recordImplOwnerMods(idx, sym, out);
-    ei = defIdx.lookupIndex(&sym);
-    if ei >= 0 {
-        did = *defIdx.valueRefAt(ei);
-        d2 = recordDefIdStdMods(&p.defs, did, idx, out);
-        if did >= 0 && did < size(&p.defs) && get(&p.defs, did).kind != DefKind::Other {
-            return 0;
-        };
-    };
-    return recordFallbackAtomsStr(p, defIdx, idx, sym, out);
+    required = !out.proofNames;
+    return recordSymbolStdModsIn(p, defIdx, idx, sym, out, required);
 };
 
-fn isStdOwnedAtomFallback<'a>(
+// A constructor or field owner names an instance of a type (`Option<Int>::Some`) that has no DefTable row of its own;
+// the operand's or destination's local type records that type structurally, so this name is not required to resolve.
+fn recordCoveredSymbolStdMods(
     p: &FullProgram,
     defIdx: &HashMap<String, Int>,
     idx: &StdModIndex,
-    s: Str<'a>
-) -> Bool ~ {
-    t = trimSpacesStr(s);
-    n = t.bytes.len;
-    if n = 0 { return false; };
-    end = 0;
-    while end < n && isSymbolAtomByte(toInt(t.get(end)))
-        [{ affirm end >= 0; affirm end <= n; affirm n = t.bytes.len; }]
-        shrinks n - end
-    {
-        end = end + 1;
-    };
-    if end = 0 { return false; };
-    // Conservatively treat generic/compound atoms (e.g. `Trait<UserType>` or `Trait for User`) as non-std-owned
-    // unless the trailing part is only a `::method` or `[...]` suffix.
-    if end < n {
-        nextB = toInt(t.get(end));
-        if nextB != 58 && nextB != 91 { return false; };
-    };
-    head = t.sub(0, end);
-    if idx.extraSymMods.contains(&head) || idx.implOwnerMods.contains(&head) {
-        return true;
-    };
-    ei = defIdx.lookupIndex(&head);
-    if ei >= 0 && isStdOwnedDef(&p.defs, *defIdx.valueRefAt(ei), 0) {
-        return true;
-    };
-    modOpt = stdModFromDefPathStr(head);
-    if modOpt is Option::Some {
-        mv = (modOpt as Option::Some).value;
-        if mv.find(toByte(47), 0) < mv.bytes.len {
-            logical = logicalModulePath(mv.toString());
-            return idx.stdMods.contains(&logical);
-        };
-        return idx.stdMods.contains(&mv);
-    };
-    return false;
+    sym: &String,
+    out: &mut StdModScan
+) -> Int ~ {
+    return recordSymbolStdModsIn(p, defIdx, idx, sym, out, false);
 };
 
-fn findTopLevelForStr<'a>(t: Str<'a>) -> Int ~ {
-    n = t.bytes.len;
-    depthB = 0;
-    i = 0;
-    while i <= n - 5 [{ affirm i >= 0; affirm i <= n; affirm n = t.bytes.len; }] shrinks n - i {
-        b = toInt(t.get(i));
-        if b = 60 || b = 91 || b = 40 { depthB = depthB +| 1; }
-        else if (b = 62 || b = 93 || b = 41) && depthB > 0 { depthB = depthB - 1; }
-        else if depthB = 0 && b = 32 && t.sub(i, i + 5).same(" for ") { return i; };
-        i = i + 1;
-    };
-    return 0 - 1;
-};
-
-fn isStdOwnedSymbol<'a>(
+// An owner that does not resolve is treated as user-owned, so its parts are scanned (and must resolve) instead.
+fn isStdOwnedSymbol(
     p: &FullProgram,
     defIdx: &HashMap<String, Int>,
     idx: &StdModIndex,
-    sym: Str<'a>,
-    depth: Int
+    sym: &String
 ) -> Bool ~ {
-    if depth > 64 || sym.bytes.len = 0 { return false; };
-    if idx.extraSymMods.contains(&sym) || idx.implOwnerMods.contains(&sym) {
+    if size(&sym.bytes) = 0 { return false; };
+    if HashMap::contains(&idx.extraSymMods, sym) || HashMap::contains(&idx.implOwnerMods, sym) {
         return true;
     };
-    ei = defIdx.lookupIndex(&sym);
-    if ei >= 0 {
-        did = *defIdx.valueRefAt(ei);
-        if did >= 0 && did < size(&p.defs) && get(&p.defs, did).kind != DefKind::Other {
-            return isStdOwnedDef(&p.defs, did, 0);
-        };
-    };
-    // Minimal fallback for synthetic MIR records without DefTable entries (`defId < 0`).
-    t = trimSpacesStr(sym);
-    n = t.bytes.len;
-    if n = 0 { return false; };
-    if toInt(t.get(0)) = 60 {
-        depthB = 0;
-        close = 0 - 1;
-        asPos = 0 - 1;
-        i = 0;
-        while i < n && close < 0
-            [{ affirm i >= 0; affirm i <= n; affirm n = t.bytes.len; }]
-            shrinks n - i
-        {
-            b = toInt(t.get(i));
-            if b = 60 { depthB = depthB +| 1; }
-            else if b = 62 && depthB > 0 {
-                depthB = depthB - 1;
-                if depthB = 0 { close = i; };
-            } else if depthB = 1 && asPos < 0 && n - i >= 4 && t.sub(i, i + 4).same(" as ") {
-                asPos = i;
-            };
-            i = i + 1;
-        };
-        if close > 1 && close < n {
-            if asPos > 1 && asPos <= close - 4 {
-                lhs = t.sub(1, asPos);
-                rhs = t.sub(asPos + 4, close);
-                return isStdOwnedAtomFallback(p, defIdx, idx, lhs)
-                    && isStdOwnedAtomFallback(p, defIdx, idx, rhs);
-            };
-            inner = t.sub(1, close);
-            return isStdOwnedAtomFallback(p, defIdx, idx, inner);
-        };
-        return false;
-    };
-    forPos = findTopLevelForStr(t);
-    if forPos > 0 && forPos < n - 5 {
-        traitPart = t.sub(0, forPos);
-        ownerPart = t.sub(forPos + 5, n);
-        return isStdOwnedAtomFallback(p, defIdx, idx, traitPart)
-            && isStdOwnedAtomFallback(p, defIdx, idx, ownerPart);
-    };
-    return isStdOwnedAtomFallback(p, defIdx, idx, t);
+    did = symbolDefId(p, defIdx, sym);
+    if did >= 0 { return isStdOwnedDef(&p.defs, did); };
+    return idx.defMods.contains(sym);
 };
 
 fn isStdRecord(p: &FullProgram, defIdx: &HashMap<String, Int>, idx: &StdModIndex, r: &FullRecord) -> Bool ~ {
-    if r.defId >= 0 && r.defId < size(&p.defs) {
-        d = get(&p.defs, r.defId);
-        if d.kind != DefKind::Other {
-            return isStdOwnedDef(&p.defs, r.defId, 0);
-        };
+    if r.defId >= 0 && r.defId < size(&p.defs) && get(&p.defs, r.defId).kind != DefKind::Other {
+        return isStdOwnedDef(&p.defs, r.defId);
     };
-    return isStdOwnedSymbol(p, defIdx, idx, r.name.asStr(), 0);
+    return isStdOwnedSymbol(p, defIdx, idx, &r.name);
 };
 
 fn collectRegionStdMods(
@@ -397,11 +248,46 @@ fn collectRegionStdMods(
     idx: &StdModIndex,
     ts: &List<Token>,
     pos: Int,
-    out: &mut HashSet<String>
+    out: &mut StdModScan
 ) -> Int ~ {
     if wordIs(ts, pos, "rkind") && quotedAt(ts, pos +| 1) {
-        rName = textStrAt(ts, pos +| 1);
-        return recordSymbolStdMods(p, defIdx, idx, rName, out, 0);
+        rName = textAt(ts, pos +| 1);
+        return recordSymbolStdMods(p, defIdx, idx, &rName, out);
+    };
+    return 0;
+};
+
+// `itrait TRAIT na TYPE* ne (NAME TYPE)*`: the trait, its type arguments, and its associated-type bindings.
+fn collectInterfaceStdMods(
+    p: &FullProgram,
+    defIdx: &HashMap<String, Int>,
+    idx: &StdModIndex,
+    ts: &List<Token>,
+    pos: Int,
+    out: &mut StdModScan
+) -> Int ~ {
+    if !wordIs(ts, pos, "itrait") || !quotedAt(ts, pos +| 1) { return 0; };
+    trName = textAt(ts, pos +| 1);
+    dTr = recordSymbolStdMods(p, defIdx, idx, &trName, out);
+    na = numberAt(ts, pos +| 2);
+    if na < 0 { return 0; };
+    at = pos +| 3;
+    for i in 0..na {
+        if at < 0 || at >= size(ts) { return 0; };
+        dt = collectTypeStdMods(p, defIdx, idx, ts, at, out);
+        next = typeEnd(ts, at);
+        if next <= at { return 0; };
+        at = next;
+    };
+    ne = numberAt(ts, at);
+    if ne < 0 { return 0; };
+    at = at +| 1;
+    for i in 0..ne {
+        if !quotedAt(ts, at) { return 0; };
+        de = collectTypeStdMods(p, defIdx, idx, ts, at +| 1, out);
+        next = typeEnd(ts, at +| 1);
+        if next <= at +| 1 { return 0; };
+        at = next;
     };
     return 0;
 };
@@ -413,7 +299,7 @@ fn collectArgsStdMods(
     ts: &List<Token>,
     pos: Int,
     n: Int,
-    out: &mut HashSet<String>
+    out: &mut StdModScan
 ) -> Int ~ {
     if pos < 0 || n < 0 { return 0 - 1; };
     at = pos;
@@ -425,6 +311,8 @@ fn collectArgsStdMods(
             ds = collectSizeStdMods(p, defIdx, idx, ts, at + 1, out);
         } else if wordIs(ts, at, "region") {
             dr = collectRegionStdMods(p, defIdx, idx, ts, at + 1, out);
+        } else if wordIs(ts, at, "interface") {
+            di = collectInterfaceStdMods(p, defIdx, idx, ts, at + 1, out);
         };
         next = argEnd(ts, at);
         if next <= at { return 0 - 1; };
@@ -439,14 +327,14 @@ fn collectSizeStdMods(
     idx: &StdModIndex,
     ts: &List<Token>,
     pos: Int,
-    out: &mut HashSet<String>
+    out: &mut StdModScan
 ) -> Int ~ {
     if pos < 0 || pos >= size(ts) || !wordIs(ts, pos, "sassoc") { return 0; };
     dSelf = collectTypeStdMods(p, defIdx, idx, ts, pos + 1, out);
     se = typeEnd(ts, pos + 1);
     if se <= pos + 1 || se >= size(ts) - 2 { return 0; };
-    trText = textStrAt(ts, se);
-    dTr = recordSymbolStdMods(p, defIdx, idx, trText, out, 0);
+    trText = textAt(ts, se);
+    dTr = recordSymbolStdMods(p, defIdx, idx, &trText, out);
     tdOpt = integerAt(ts, se + 1);
     if tdOpt is Option::Some {
         dTd = recordDefIdStdMods(&p.defs, (tdOpt as Option::Some).value, idx, out);
@@ -460,15 +348,29 @@ fn collectFnClauseListStdMods(
     defIdx: &HashMap<String, Int>,
     idx: &StdModIndex,
     clauses: &List<List<Token>>,
-    out: &mut HashSet<String>
+    out: &mut StdModScan
+) -> Int ~ {
+    wasProof = out.proofNames;
+    out.proofNames = true;
+    d = collectFnClauseListStdModsIn(p, defIdx, idx, clauses, out);
+    out.proofNames = wasProof;
+    return d;
+};
+
+fn collectFnClauseListStdModsIn(
+    p: &FullProgram,
+    defIdx: &HashMap<String, Int>,
+    idx: &StdModIndex,
+    clauses: &List<List<Token>>,
+    out: &mut StdModScan
 ) -> Int ~ {
     for clause in clauses {
         n = size(clause);
         i = 0;
         while i < n - 1 [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
             if (wordIs(clause, i, "name") || wordIs(clause, i, "fn")) && quotedAt(clause, i + 1) {
-                sym = textStrAt(clause, i + 1);
-                d = recordSymbolStdMods(p, defIdx, idx, sym, out, 0);
+                sym = textAt(clause, i + 1);
+                d = recordSymbolStdMods(p, defIdx, idx, &sym, out);
                 i = i + 2;
             } else {
                 i = i + 1;
@@ -484,7 +386,7 @@ fn collectTypeStdMods(
     idx: &StdModIndex,
     ts: &List<Token>,
     pos: Int,
-    out: &mut HashSet<String>
+    out: &mut StdModScan
 ) -> Int ~ {
     if pos < 0 || pos >= size(ts) || quotedAt(ts, pos) { return 0; };
     w = textStrAt(ts, pos);
@@ -492,17 +394,18 @@ fn collectTypeStdMods(
         prim = primitiveFromWireStr(w);
         if prim is Option::Some {
             pName = primitiveName((prim as Option::Some).value);
-            return recordImplOwnerMods(idx, pName, out);
+            return recordImplOwnerMods(idx, pName, &mut out.mods);
         };
         return 0;
     };
+    // A variant type narrows a value of its enum, whose own type (and so module) the program also has.
     if w.same("variant") {
-        vName = textStrAt(ts, pos + 1);
-        return recordSymbolStdMods(p, defIdx, idx, vName, out, 0);
+        vName = textAt(ts, pos + 1);
+        return recordCoveredSymbolStdMods(p, defIdx, idx, &vName, out);
     };
     if w.same("named") {
-        nName = textStrAt(ts, pos + 1);
-        dName = recordSymbolStdMods(p, defIdx, idx, nName, out, 0);
+        nName = textAt(ts, pos + 1);
+        dName = recordSymbolStdMods(p, defIdx, idx, &nName, out);
         dArgs = collectArgsStdMods(p, defIdx, idx, ts, pos +| 3, numberAt(ts, pos +| 2), out);
         return 0;
     };
@@ -510,8 +413,8 @@ fn collectTypeStdMods(
         dSelf = collectTypeStdMods(p, defIdx, idx, ts, pos + 1, out);
         se = typeEnd(ts, pos + 1);
         if se <= pos + 1 || se >= size(ts) - 2 { return 0; };
-        trText = textStrAt(ts, se);
-        dTr = recordSymbolStdMods(p, defIdx, idx, trText, out, 0);
+        trText = textAt(ts, se);
+        dTr = recordSymbolStdMods(p, defIdx, idx, &trText, out);
         tdOpt = integerAt(ts, se + 1);
         if tdOpt is Option::Some {
             dTd = recordDefIdStdMods(&p.defs, (tdOpt as Option::Some).value, idx, out);
@@ -585,7 +488,7 @@ fn collectTypeStdMods(
         if rAt > pos + 1 { return collectRegionStdMods(p, defIdx, idx, ts, rAt, out); };
         return 0;
     };
-    if w.same("lref") {
+    if w.same("lref") || w.same("lmutref") {
         return collectTypeStdMods(p, defIdx, idx, ts, pos +| 2, out);
     };
     if isWrapperTypeTag(w) {
@@ -600,7 +503,7 @@ fn collectConstStdMods(
     idx: &StdModIndex,
     ts: &List<Token>,
     pos: Int,
-    out: &mut HashSet<String>
+    out: &mut StdModScan
 ) -> Int ~ {
     if pos < 0 || pos >= size(ts) { return 0; };
     if wordIs(ts, pos, "float") && pos + 1 < size(ts) {
@@ -608,20 +511,20 @@ fn collectConstStdMods(
         prim = primitiveFromWireStr(w);
         if prim is Option::Some {
             pName = primitiveName((prim as Option::Some).value);
-            return recordImplOwnerMods(idx, pName, out);
+            return recordImplOwnerMods(idx, pName, &mut out.mods);
         };
         return 0;
     };
     if wordIs(ts, pos, "fn") && quotedAt(ts, pos + 1) {
-        fnSym = textStrAt(ts, pos + 1);
-        return recordSymbolStdMods(p, defIdx, idx, fnSym, out, 0);
+        fnSym = textAt(ts, pos + 1);
+        return recordSymbolStdMods(p, defIdx, idx, &fnSym, out);
     };
     isData = wordIs(ts, pos, "data");
     if !(isData || wordIs(ts, pos, "list") || wordIs(ts, pos, "array")) { return 0; };
     at = pos + 1;
     if isData {
-        ctorSym = textStrAt(ts, at);
-        dCtor = recordSymbolStdMods(p, defIdx, idx, ctorSym, out, 0);
+        ctorSym = textAt(ts, at);
+        dCtor = recordCoveredSymbolStdMods(p, defIdx, idx, &ctorSym, out);
         at = at +| 1;
     };
     n = numberAt(ts, at);
@@ -644,7 +547,7 @@ fn collectOperandStdMods(
     idx: &StdModIndex,
     ts: &List<Token>,
     pos: Int,
-    out: &mut HashSet<String>
+    out: &mut StdModScan
 ) -> Int ~ {
     if wordIs(ts, pos, "const") {
         return collectConstStdMods(p, defIdx, idx, ts, pos +| 1, out);
@@ -659,7 +562,7 @@ fn collectOperandsStdMods(
     ts: &List<Token>,
     pos: Int,
     n: Int,
-    out: &mut HashSet<String>
+    out: &mut StdModScan
 ) -> Int ~ {
     if pos < 0 || n <= 0 { return 0; };
     at = pos;
@@ -679,7 +582,7 @@ fn collectStepsStdMods(
     idx: &StdModIndex,
     ts: &List<Token>,
     pos: Int,
-    out: &mut HashSet<String>
+    out: &mut StdModScan
 ) -> Int ~ {
     n = numberAt(ts, pos);
     if n <= 0 { return 0; };
@@ -687,8 +590,8 @@ fn collectStepsStdMods(
     for i in 0..n {
         if at < 0 || at >= size(ts) { return 0; };
         if wordIs(ts, at, "field") {
-            fOwner = textStrAt(ts, at + 1);
-            dc = recordSymbolStdMods(p, defIdx, idx, fOwner, out, 0);
+            fOwner = textAt(ts, at + 1);
+            dc = recordCoveredSymbolStdMods(p, defIdx, idx, &fOwner, out);
             at = at +| 3;
         } else if wordIs(ts, at, "tupleindex") {
             at = at +| 2;
@@ -710,7 +613,7 @@ fn collectRvalueStdMods(
     idx: &StdModIndex,
     ts: &List<Token>,
     pos: Int,
-    out: &mut HashSet<String>
+    out: &mut StdModScan
 ) -> Int ~ {
     if pos < 0 || pos >= size(ts) || quotedAt(ts, pos) { return 0; };
     w = textStrAt(ts, pos);
@@ -727,8 +630,8 @@ fn collectRvalueStdMods(
         return collectOperandsStdMods(p, defIdx, idx, ts, pos +| 2, numberAt(ts, pos + 1), out);
     };
     if w.same("makedata") {
-        ctorSym = textStrAt(ts, pos + 1);
-        dc = recordSymbolStdMods(p, defIdx, idx, ctorSym, out, 0);
+        ctorSym = textAt(ts, pos + 1);
+        dc = recordCoveredSymbolStdMods(p, defIdx, idx, &ctorSym, out);
         n = numberAt(ts, pos +| 2);
         if n <= 0 { return 0; };
         at = pos +| 3;
@@ -745,14 +648,14 @@ fn collectRvalueStdMods(
         do = collectOperandStdMods(p, defIdx, idx, ts, pos + 1, out);
         at = operandEnd(ts, pos + 1);
         if at >= 0 && quotedAt(ts, at) {
-            ctorSym = textStrAt(ts, at);
-            return recordSymbolStdMods(p, defIdx, idx, ctorSym, out, 0);
+            ctorSym = textAt(ts, at);
+            return recordCoveredSymbolStdMods(p, defIdx, idx, &ctorSym, out);
         };
         return 0;
     };
     if w.same("takefield") {
-        ctorSym = textStrAt(ts, pos +| 2);
-        return recordSymbolStdMods(p, defIdx, idx, ctorSym, out, 0);
+        ctorSym = textAt(ts, pos +| 2);
+        return recordCoveredSymbolStdMods(p, defIdx, idx, &ctorSym, out);
     };
     if w.same("borrow") || w.same("borrowmut") {
         return collectStepsStdMods(p, defIdx, idx, ts, pos +| 2, out);
@@ -761,8 +664,8 @@ fn collectRvalueStdMods(
         do = collectOperandStdMods(p, defIdx, idx, ts, pos + 1, out);
         at = operandEnd(ts, pos + 1);
         if at >= 0 && wordIs(ts, at, "const") && wordIs(ts, at +| 1, "fn") && quotedAt(ts, at +| 2) {
-            fnSym = textStrAt(ts, at +| 2);
-            return recordSymbolStdMods(p, defIdx, idx, fnSym, out, 0);
+            fnSym = textAt(ts, at +| 2);
+            return recordSymbolStdMods(p, defIdx, idx, &fnSym, out);
         };
         return 0;
     };
@@ -774,11 +677,11 @@ fn collectAstRegionStdMods(
     defIdx: &HashMap<String, Int>,
     idx: &StdModIndex,
     rg: &Region,
-    out: &mut HashSet<String>
+    out: &mut StdModScan
 ) -> Int ~ {
     if rg is Region::RKind {
         rn = (rg as Region::RKind).name;
-        return recordSymbolStdMods(p, defIdx, idx, rn.asStr(), out, 0);
+        return recordSymbolStdMods(p, defIdx, idx, &rn, out);
     };
     return 0;
 };
@@ -788,7 +691,7 @@ fn collectAstCodecArgsStdMods(
     defIdx: &HashMap<String, Int>,
     idx: &StdModIndex,
     args: &List<GenericArg<Type>>,
-    out: &mut HashSet<String>,
+    out: &mut StdModScan,
     depth: Int
 ) -> Int ~ {
     for a in args {
@@ -798,6 +701,14 @@ fn collectAstCodecArgsStdMods(
         } else if a is GenericArg::RegionArg {
             ar = (a as GenericArg::RegionArg).rg;
             dr = collectAstRegionStdMods(p, defIdx, idx, &ar, out);
+        } else if a is GenericArg::InterfaceArg {
+            iface = (a as GenericArg::InterfaceArg).iface;
+            if iface is Interface::ITrait {
+                it = iface as Interface::ITrait;
+                dn = recordSymbolStdMods(p, defIdx, idx, &it.name, out);
+                for t in &it.args { da = collectAstCodecTypeStdMods(p, defIdx, idx, t, out, depth +| 1); };
+                for t in &it.eqTypes { de = collectAstCodecTypeStdMods(p, defIdx, idx, t, out, depth +| 1); };
+            };
         };
     };
     return 0;
@@ -808,23 +719,23 @@ fn collectAstCodecTypeStdMods(
     defIdx: &HashMap<String, Int>,
     idx: &StdModIndex,
     ty: &Type,
-    out: &mut HashSet<String>,
+    out: &mut StdModScan,
     depth: Int
 ) -> Int ~ {
     if depth > 64 { return 0; };
     if ty is Type::TNamed {
         tn = ty as Type::TNamed;
         if tn.defId >= 0 { d0 = recordDefIdStdMods(&p.defs, tn.defId, idx, out); };
-        d1 = recordSymbolStdMods(p, defIdx, idx, tn.base.asStr(), out, 0);
+        d1 = recordSymbolStdMods(p, defIdx, idx, &tn.base, out);
         return collectAstCodecArgsStdMods(p, defIdx, idx, &tn.args, out, depth +| 1);
     };
     if ty is Type::TVariant {
         vn = (ty as Type::TVariant).name;
-        return recordSymbolStdMods(p, defIdx, idx, vn.asStr(), out, 0);
+        return recordSymbolStdMods(p, defIdx, idx, &vn, out);
     };
     if ty is Type::TFloat {
         fnm = floatKindName((ty as Type::TFloat).kind);
-        return recordImplOwnerMods(idx, fnm, out);
+        return recordImplOwnerMods(idx, fnm, &mut out.mods);
     };
     if ty is Type::TBlock {
         tb = ty as Type::TBlock;
@@ -882,7 +793,7 @@ fn collectAstCodecTypeStdMods(
         selfTy = Box::unbox(tp.selfTy);
         d0 = collectAstCodecTypeStdMods(p, defIdx, idx, &selfTy, out, depth +| 1);
         if tp.traitDef >= 0 { d1 = recordDefIdStdMods(&p.defs, tp.traitDef, idx, out); };
-        d2 = recordSymbolStdMods(p, defIdx, idx, tp.traitName.asStr(), out, 0);
+        d2 = recordSymbolStdMods(p, defIdx, idx, &tp.traitName, out);
         d3 = collectAstCodecArgsStdMods(p, defIdx, idx, &tp.traitArgs, out, depth +| 1);
         return collectAstCodecArgsStdMods(p, defIdx, idx, &tp.assocArgs, out, depth +| 1);
     };
@@ -894,7 +805,7 @@ fn collectAstArgsStdMods(
     defIdx: &HashMap<String, Int>,
     idx: &StdModIndex,
     root: Int,
-    out: &mut HashSet<String>,
+    out: &mut StdModScan,
     depth: Int
 ) -> Int ~ {
     if depth > 64 { return 0; };
@@ -932,7 +843,7 @@ fn collectAstBuiltinStdMods(
     defIdx: &HashMap<String, Int>,
     idx: &StdModIndex,
     id: Int,
-    out: &mut HashSet<String>,
+    out: &mut StdModScan,
     depth: Int
 ) -> Int ~ {
     if depth > 64 { return 0; };
@@ -942,24 +853,24 @@ fn collectAstBuiltinStdMods(
     if b is AstBuiltin::Ctor {
         c = b as AstBuiltin::Ctor;
         sym = nameValue(&p.arena, c.n);
-        d0 = recordSymbolStdMods(p, defIdx, idx, sym.asStr(), out, 0);
+        d0 = recordSymbolStdMods(p, defIdx, idx, &sym, out);
         return collectAstArgsStdMods(p, defIdx, idx, c.args, out, depth +| 1);
     };
     if b is AstBuiltin::FieldBuiltin {
         sym = nameValue(&p.arena, (b as AstBuiltin::FieldBuiltin).owner);
-        return recordSymbolStdMods(p, defIdx, idx, sym.asStr(), out, 0);
+        return recordSymbolStdMods(p, defIdx, idx, &sym, out);
     };
     if b is AstBuiltin::Is {
         sym = nameValue(&p.arena, (b as AstBuiltin::Is).n);
-        return recordSymbolStdMods(p, defIdx, idx, sym.asStr(), out, 0);
+        return recordSymbolStdMods(p, defIdx, idx, &sym, out);
     };
     if b is AstBuiltin::Project {
         sym = nameValue(&p.arena, (b as AstBuiltin::Project).n);
-        return recordSymbolStdMods(p, defIdx, idx, sym.asStr(), out, 0);
+        return recordSymbolStdMods(p, defIdx, idx, &sym, out);
     };
     if b is AstBuiltin::Cast {
         sym = nameValue(&p.arena, (b as AstBuiltin::Cast).n);
-        return recordSymbolStdMods(p, defIdx, idx, sym.asStr(), out, 0);
+        return recordSymbolStdMods(p, defIdx, idx, &sym, out);
     };
     return 0;
 };
@@ -969,7 +880,7 @@ fn collectAstValueStdMods(
     defIdx: &HashMap<String, Int>,
     idx: &StdModIndex,
     id: Int,
-    out: &mut HashSet<String>,
+    out: &mut StdModScan,
     depth: Int
 ) -> Int ~ {
     if depth > 64 { return 0; };
@@ -978,12 +889,12 @@ fn collectAstValueStdMods(
     v = (n as AstNode::Value).value;
     if v is AstValue::VFnRef {
         sym = nameValue(&p.arena, (v as AstValue::VFnRef).n);
-        return recordSymbolStdMods(p, defIdx, idx, sym.asStr(), out, 0);
+        return recordSymbolStdMods(p, defIdx, idx, &sym, out);
     };
     if v is AstValue::VData {
         vd = v as AstValue::VData;
         sym = nameValue(&p.arena, vd.n);
-        d0 = recordSymbolStdMods(p, defIdx, idx, sym.asStr(), out, 0);
+        d0 = recordSymbolStdMods(p, defIdx, idx, &sym, out);
         at = vd.xs;
         while at >= 0 && at < size(&p.arena) [{}] ~ {
             fnNode = nodeAt(&p.arena, at);
@@ -1014,7 +925,7 @@ fn collectAstValueStdMods(
     };
     if v is AstValue::VFloat {
         fnm = floatKindName((v as AstValue::VFloat).kind);
-        return recordImplOwnerMods(idx, fnm, out);
+        return recordImplOwnerMods(idx, fnm, &mut out.mods);
     };
     if v is AstValue::VFunct {
         vf = v as AstValue::VFunct;
@@ -1037,7 +948,7 @@ fn collectAstProofStdMods(
     defIdx: &HashMap<String, Int>,
     idx: &StdModIndex,
     id: Int,
-    out: &mut HashSet<String>,
+    out: &mut StdModScan,
     depth: Int
 ) -> Int ~ {
     if depth > 64 { return 0; };
@@ -1046,7 +957,7 @@ fn collectAstProofStdMods(
     pr = (n as AstNode::Proof).value;
     if pr is AstProof::ATerm {
         sym = nameValue(&p.arena, (pr as AstProof::ATerm).n);
-        return recordSymbolStdMods(p, defIdx, idx, sym.asStr(), out, 0);
+        return recordSymbolStdMods(p, defIdx, idx, &sym, out);
     };
     if pr is AstProof::CTerm {
         return collectAstValueStdMods(p, defIdx, idx, (pr as AstProof::CTerm).v, out, depth +| 1);
@@ -1077,7 +988,7 @@ fn collectAstProofListStdMods(
     defIdx: &HashMap<String, Int>,
     idx: &StdModIndex,
     root: Int,
-    out: &mut HashSet<String>,
+    out: &mut StdModScan,
     depth: Int
 ) -> Int ~ {
     if depth > 64 { return 0; };
@@ -1099,7 +1010,7 @@ fn collectAstExprListStdMods(
     defIdx: &HashMap<String, Int>,
     idx: &StdModIndex,
     root: Int,
-    out: &mut HashSet<String>,
+    out: &mut StdModScan,
     depth: Int
 ) -> Int ~ {
     if depth > 64 { return 0; };
@@ -1121,7 +1032,7 @@ fn collectAstExprStdMods(
     defIdx: &HashMap<String, Int>,
     idx: &StdModIndex,
     id: Int,
-    out: &mut HashSet<String>,
+    out: &mut StdModScan,
     depth: Int
 ) -> Int ~ {
     if depth > 64 { return 0; };
@@ -1130,7 +1041,7 @@ fn collectAstExprStdMods(
     e = (n as AstNode::Expression).value;
     if e is AstExpression::Var {
         sym = nameValue(&p.arena, (e as AstExpression::Var).n);
-        return recordSymbolStdMods(p, defIdx, idx, sym.asStr(), out, 0);
+        return recordSymbolStdMods(p, defIdx, idx, &sym, out);
     };
     if e is AstExpression::Val {
         return collectAstValueStdMods(p, defIdx, idx, (e as AstExpression::Val).v, out, depth +| 1);
@@ -1197,7 +1108,7 @@ fn collectAstRuleStdMods(
     defIdx: &HashMap<String, Int>,
     idx: &StdModIndex,
     id: Int,
-    out: &mut HashSet<String>,
+    out: &mut StdModScan,
     depth: Int
 ) -> Int ~ {
     if depth > 64 { return 0; };
@@ -1207,7 +1118,7 @@ fn collectAstRuleStdMods(
     if r is AstRule::UserRewrite {
         ur = r as AstRule::UserRewrite;
         sym = nameValue(&p.arena, ur.n);
-        d0 = recordSymbolStdMods(p, defIdx, idx, sym.asStr(), out, 0);
+        d0 = recordSymbolStdMods(p, defIdx, idx, &sym, out);
         return collectAstProofListStdMods(p, defIdx, idx, ur.xs, out, depth +| 1);
     };
     if r is AstRule::Refl { return collectAstProofStdMods(p, defIdx, idx, (r as AstRule::Refl).p, out, depth +| 1); };
@@ -1222,7 +1133,7 @@ fn collectAstValidationStdMods(
     idx: &StdModIndex,
     id: Int,
     full: Bool,
-    out: &mut HashSet<String>,
+    out: &mut StdModScan,
     depth: Int
 ) -> Int ~ {
     if depth > 64 { return 0; };
@@ -1244,7 +1155,7 @@ fn collectAstValidationsStdMods(
     idx: &StdModIndex,
     root: Int,
     full: Bool,
-    out: &mut HashSet<String>,
+    out: &mut StdModScan,
     depth: Int
 ) -> Int ~ {
     if depth > 64 { return 0; };
@@ -1266,7 +1177,7 @@ fn collectAstStatementsStdMods(
     defIdx: &HashMap<String, Int>,
     idx: &StdModIndex,
     root: Int,
-    out: &mut HashSet<String>,
+    out: &mut StdModScan,
     depth: Int
 ) -> Int ~ {
     if depth > 64 { return 0; };
@@ -1288,7 +1199,7 @@ fn collectAstStatementStdMods(
     defIdx: &HashMap<String, Int>,
     idx: &StdModIndex,
     id: Int,
-    out: &mut HashSet<String>,
+    out: &mut StdModScan,
     depth: Int
 ) -> Int ~ {
     if depth > 64 { return 0; };
@@ -1335,7 +1246,22 @@ fn collectAstPayloadStdMods(
     idx: &StdModIndex,
     id: Int,
     full: Bool,
-    out: &mut HashSet<String>
+    out: &mut StdModScan
+) -> Int ~ {
+    wasProof = out.proofNames;
+    out.proofNames = true;
+    d = collectAstPayloadStdModsIn(p, defIdx, idx, id, full, out);
+    out.proofNames = wasProof;
+    return d;
+};
+
+fn collectAstPayloadStdModsIn(
+    p: &FullProgram,
+    defIdx: &HashMap<String, Int>,
+    idx: &StdModIndex,
+    id: Int,
+    full: Bool,
+    out: &mut StdModScan
 ) -> Int ~ {
     s = statementAt(&p.arena, id);
     if s is AstStatement::ValidationStatement {
@@ -1376,7 +1302,7 @@ fn collectAstTerminationStdMods(
     defIdx: &HashMap<String, Int>,
     idx: &StdModIndex,
     tid: Int,
-    out: &mut HashSet<String>,
+    out: &mut StdModScan,
     depth: Int
 ) -> Int ~ {
     if depth > 64 { return 0; };
@@ -1395,7 +1321,21 @@ fn collectTerminationPayloadStdMods(
     defIdx: &HashMap<String, Int>,
     idx: &StdModIndex,
     id: Int,
-    out: &mut HashSet<String>
+    out: &mut StdModScan
+) -> Int ~ {
+    wasProof = out.proofNames;
+    out.proofNames = true;
+    d = collectTerminationPayloadStdModsIn(p, defIdx, idx, id, out);
+    out.proofNames = wasProof;
+    return d;
+};
+
+fn collectTerminationPayloadStdModsIn(
+    p: &FullProgram,
+    defIdx: &HashMap<String, Int>,
+    idx: &StdModIndex,
+    id: Int,
+    out: &mut StdModScan
 ) -> Int ~ {
     stmt = statementAt(&p.arena, id);
     if !(stmt is AstStatement::While) { return 0; };
@@ -1411,7 +1351,7 @@ fn collectLineStdMods(
     defIdx: &HashMap<String, Int>,
     idx: &StdModIndex,
     row: &List<Token>,
-    out: &mut HashSet<String>
+    out: &mut StdModScan
 ) -> Int ~ {
     if size(row) = 0 { return 0; };
     if wordIs(row, 0, "assign") || wordIs(row, 0, "peek") {
@@ -1440,8 +1380,8 @@ fn collectLineStdMods(
         if wordIs(row, 1, "validation") || wordIs(row, 1, "axiom") || wordIs(row, 1, "proof") {
             return collectAstPayloadStdMods(p, defIdx, idx, integerAt(row, pAt).unwrapOr(0), true, out);
         } else if wordIs(row, 1, "function") && quotedAt(row, pAt) {
-            gFn = textStrAt(row, pAt);
-            df = recordSymbolStdMods(p, defIdx, idx, gFn, out, 0);
+            gFn = textAt(row, pAt);
+            df = recordSymbolStdMods(p, defIdx, idx, &gFn, out);
         };
     };
     return 0;
@@ -1452,20 +1392,20 @@ fn collectFnStdMods(
     defIdx: &HashMap<String, Int>,
     idx: &StdModIndex,
     fun: &FullFunction,
-    out: &mut HashSet<String>
+    out: &mut StdModScan
 ) -> Int ~ {
     if fun.defId >= 0 && fun.defId < size(&p.defs) {
         dd = recordDefIdStdMods(&p.defs, fun.defId, idx, out);
     } else if size(&fun.header) > 1 {
-        hName = textStrAt(&fun.header, 1);
-        dn = recordSymbolStdMods(p, defIdx, idx, hName, out, 0);
+        hName = textAt(&fun.header, 1);
+        dn = recordSymbolStdMods(p, defIdx, idx, &hName, out);
     };
     end = intsEnd(&fun.header, 3);
     if end >= 3 && wordIs(&fun.header, end +| 1, "some") {
         dRet = collectTypeStdMods(p, defIdx, idx, &fun.header, end +| 2, out);
     };
     for dt in &fun.meta.dispatchTargets {
-        dDt = recordSymbolStdMods(p, defIdx, idx, dt.asStr(), out, 0);
+        dDt = recordSymbolStdMods(p, defIdx, idx, dt, out);
     };
     dReq = collectAstPayloadStdMods(p, defIdx, idx, integerAt(&fun.spec, 2).unwrapOr(0), false, out);
     dEns = collectAstPayloadStdMods(p, defIdx, idx, integerAt(&fun.spec, 4).unwrapOr(0), false, out);
@@ -1496,7 +1436,7 @@ fn collectGenericFieldTypes(
     defIdx: &HashMap<String, Int>,
     idx: &StdModIndex,
     ts: &List<Token>,
-    out: &mut HashSet<String>
+    out: &mut StdModScan
 ) -> Int ~ {
     at = genericParamsEnd(ts, 2);
     if at < 0 { return 0; };
@@ -1538,7 +1478,7 @@ fn collectBoundedRowStdMods(
     defIdx: &HashMap<String, Int>,
     idx: &StdModIndex,
     ts: &List<Token>,
-    out: &mut HashSet<String>
+    out: &mut StdModScan
 ) -> Int ~ {
     at = namesEnd(ts, 2);
     at = namesEnd(ts, at);
@@ -1552,8 +1492,8 @@ fn collectBoundedRowStdMods(
         at = intsEnd(ts, at);
         if at < 0 || at >= size(ts) - 5 { return 0; };
         if quotedAt(ts, at + 2) {
-            cName = textStrAt(ts, at + 2);
-            dc = recordSymbolStdMods(p, defIdx, idx, cName, out, 0);
+            cName = textAt(ts, at + 2);
+            dc = recordSymbolStdMods(p, defIdx, idx, &cName, out);
         };
         at = at +| 6;
     };
@@ -1572,8 +1512,8 @@ fn typeSpanHasUserOwnedNamed(
     i = lo;
     while i < hi - 1 [{ affirm i >= lo; affirm i <= hi; }] shrinks hi - i {
         if (wordIs(ts, i, "named") || wordIs(ts, i, "variant") || wordIs(ts, i, "rkind")) && quotedAt(ts, i + 1) {
-            nName = textStrAt(ts, i + 1);
-            if !isStdOwnedSymbol(p, defIdx, idx, nName, 0) { return true; };
+            nName = textAt(ts, i + 1);
+            if !isStdOwnedSymbol(p, defIdx, idx, &nName) { return true; };
             i = i + 2;
         } else {
             i = i + 1;
@@ -1582,7 +1522,19 @@ fn typeSpanHasUserOwnedNamed(
     return false;
 };
 
-fn collectProgramStdMods(p: &FullProgram, idx: &StdModIndex, out: &mut HashSet<String>) -> Int ~ {
+// Adds the std modules a finished program references to `out`. False when some reference does not resolve through the
+// DefTable, so the caller must keep the untrimmed prelude closure.
+fn collectProgramStdMods(p: &FullProgram, idx: &StdModIndex, out: &mut HashSet<String>) -> Bool ~ {
+    allocDef = defByLangItem(&p.defs, LangItem::Allocator);
+    allocTrait = if allocDef >= 0 && allocDef < size(&p.defs) { clone(get(&p.defs, allocDef).canonicalName) } else { String::new() };
+    scan = StdModScan { mods: mem::replace(out, HashSet::new()), missing: 0, proofNames: false, allocDef: allocDef, allocTrait: allocTrait };
+    d = scanProgramStdMods(p, idx, &mut scan);
+    missing = scan.missing;
+    *out = scan.mods;
+    return missing = 0;
+};
+
+fn scanProgramStdMods(p: &FullProgram, idx: &StdModIndex, out: &mut StdModScan) -> Int ~ {
     defIdx = defAllIndexMap(&p.defs);
     d0 = collectFnStdMods(p, &defIdx, idx, &p.entry, out);
     for f in &p.functions {
@@ -1616,9 +1568,9 @@ fn collectProgramStdMods(p: &FullProgram, idx: &StdModIndex, out: &mut HashSet<S
             fe = typeEnd(&r.tokens, 2);
             if fe >= 2 && fe <= size(&r.tokens) - 7 {
                 for k in 0..7 {
-                    fnText = textStrAt(&r.tokens, fe + k);
-                    if !fnText.isEmpty() {
-                        df = recordSymbolStdMods(p, &defIdx, idx, fnText, out, 0);
+                    fnText = textAt(&r.tokens, fe + k);
+                    if size(&fnText.bytes) > 0 {
+                        df = recordSymbolStdMods(p, &defIdx, idx, &fnText, out);
                     };
                 };
             };
@@ -1626,19 +1578,19 @@ fn collectProgramStdMods(p: &FullProgram, idx: &StdModIndex, out: &mut HashSet<S
     };
     for r in &p.instances {
         if !wordIs(&r.tokens, 2, "builtin") && quotedAt(&r.tokens, 2) {
-            baseName = textStrAt(&r.tokens, 2);
-            db = recordSymbolStdMods(p, &defIdx, idx, baseName, out, 0);
-            if !isStdOwnedSymbol(p, &defIdx, idx, baseName, 0) {
+            baseName = textAt(&r.tokens, 2);
+            db = recordSymbolStdMods(p, &defIdx, idx, &baseName, out);
+            if !isStdOwnedSymbol(p, &defIdx, idx, &baseName) {
                 da = collectArgsStdMods(p, &defIdx, idx, &r.tokens, 4, numberAt(&r.tokens, 3), out);
             };
         };
     };
     for r in &p.assocTypes {
-        traitName = textStrAt(&r.tokens, 2);
+        traitName = textAt(&r.tokens, 2);
         se = typeEnd(&r.tokens, 4);
         selfUserOwned = se > 4 && typeSpanHasUserOwnedNamed(p, &defIdx, idx, &r.tokens, 4, se);
-        if selfUserOwned || !isStdOwnedSymbol(p, &defIdx, idx, traitName, 0) {
-            dTr = recordSymbolStdMods(p, &defIdx, idx, traitName, out, 0);
+        if selfUserOwned || !isStdOwnedSymbol(p, &defIdx, idx, &traitName) {
+            dTr = recordSymbolStdMods(p, &defIdx, idx, &traitName, out);
             dSelf = collectTypeStdMods(p, &defIdx, idx, &r.tokens, 4, out);
             if se > 4 && se < size(&r.tokens) {
                 if wordIs(&r.tokens, 0, "assocconst") {
