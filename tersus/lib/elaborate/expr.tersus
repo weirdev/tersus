@@ -359,6 +359,7 @@ import elaborate::state {
 import elaborate::traits {
     assocKey,
     boundAsImpl,
+    boundCallableTrait,
     callResolved,
     collectImpliedProjEqs,
     expandImpliedBound,
@@ -535,23 +536,9 @@ fn matchCodecToTy(st: &St, pat: &Type, actual0: Int, tparams: &List<String>, bou
             for a in &ax.args {
                 if !isLifetime(st, a) && !isRegion(st, a) && !isSize(st, a) { actTys.push(a); };
             };
-            if size(&patTys) != size(&actTys) { return false; };
-            for i in 0..size(&patTys) {
-                if i < size(&patTys) && i < size(&actTys) {
-                    if !matchCodecToTy(st, &get(patTys, i), get(&actTys, i), tparams, bound) { return false; };
-                };
-            };
-            return true;
+            return size(&patTys) = size(&actTys) && matchCodecsToTys(st, &patTys, &actTys, tparams, bound);
         },
-        Type::TTuple { elems: elems } => {
-            if ax.kind != TyKind::Tuple || size(elems) != size(&ax.args) { return false; };
-            for i in 0..size(elems) {
-                if i < size(elems) && i < size(&ax.args) {
-                    if !matchCodecToTy(st, &get(elems, i), get(&ax.args, i), tparams, bound) { return false; };
-                };
-            };
-            return true;
-        },
+        Type::TTuple { elems: elems } => { return ax.kind = TyKind::Tuple && size(elems) = size(&ax.args) && matchCodecsToTys(st, elems, &ax.args, tparams, bound); },
         Type::TInt => { return ax.kind = TyKind::Int; },
         Type::TByte => { return ax.kind = TyKind::Byte; },
         Type::TBool => { return ax.kind = TyKind::Bool; },
@@ -559,12 +546,19 @@ fn matchCodecToTy(st: &St, pat: &Type, actual0: Int, tparams: &List<String>, bou
         Type::TFloat { kind: fk } => { return ax.kind = TyKind::Float && floatKindTag(fk) = ax.n; },
         Type::TVariant { name: vn } => { return ax.kind = TyKind::Variant && ax.name = vn; },
         Type::TVar { n: ignoredV } => { return true; },
-        Type::TFn { args: ignoredA, ret: ignoredR } => { return ax.kind = TyKind::Fn; },
-        Type::TFnContract { args: ignoredA2, ret: ignoredR2 } => { return ax.kind = TyKind::Fn; },
-        Type::TBoxedClosure { signature: ignoredS } => { return ax.kind = TyKind::Closure; },
+        Type::TFn { args: fas, ret: fr } => { return ax.kind = TyKind::Fn && size(&ax.args) - 1 = size(fas) && matchCodecsToTys(st, fas, &ax.args, tparams, bound) && matchCodecToTy(st, &*fr, get(&ax.args, size(fas)), tparams, bound); },
+        Type::TFnContract { args: fas2, ret: fr2 } => { return ax.kind = TyKind::Fn && size(&ax.args) - 1 = size(fas2) && matchCodecsToTys(st, fas2, &ax.args, tparams, bound) && matchCodecToTy(st, &*fr2, get(&ax.args, size(fas2)), tparams, bound); },
+        Type::TBoxedClosure { signature: sig } => { return ax.kind = TyKind::Closure && size(&ax.args) > 0 && matchCodecToTy(st, &*sig, get(&ax.args, 0), tparams, bound); },
         Type::TForall { body: ignoredB } => { return ax.kind = TyKind::Forall; },
         Type::TProj { selfTy: ignoredP } => { return true; },
     };
+};
+// Each pattern against the actual type at its position (a function type's parameters precede its result)
+fn matchCodecsToTys(st: &St, pats: &List<Type>, acts: &List<Int>, tparams: &List<String>, bound: &mut List<Int>) -> Bool ~ {
+    for i in 0..size(pats) {
+        if i < size(pats) && i < size(acts) && !matchCodecToTy(st, &get(pats, i), get(acts, i), tparams, bound) { return false; };
+    };
+    return true;
 };
 fn methodCallParts(st: &St, e: Int, cOk: Bool, cHead: Int, cArgs: &List<Int>) -> (String, Int, List<Int>) ~ {
     ex = exprOf(st, e);
@@ -621,16 +615,26 @@ fn fromBridgeMethod(st: &St, mname: &String, extraCount: Int) -> (Bool, String, 
     if mname.eqStr("into") { return (true, fromTr, fromMethod); };
     return (false, String::new(), String::new());
 };
+// The expressions whose values an if, if let, match or block expression gives as its own
+fn resultExprs(st: &St, e: Int) -> List<Int> ~ {
+    out = [];
+    ex = exprOf(st, e);
+    if ex is AstExpression::MatchExpr {
+        for arm in flatArms(&st.nodes, (ex as AstExpression::MatchExpr).arms) { out.push(arm.body); };
+    } else if ex is AstExpression::IfLetExpr {
+        a = ex as AstExpression::IfLetExpr;
+        for arm in flatArms(&st.nodes, a.arm) { out.push(arm.body); };
+        out.push(a.no);
+    } else if ex is AstExpression::IfExpr {
+        a = ex as AstExpression::IfExpr;
+        out.push(a.a); out.push(a.b);
+    } else if ex is AstExpression::BlockExpr { out.push((ex as AstExpression::BlockExpr).e); };
+    return out;
+};
 fn hasDynOrConvertExpr(st: &St, e: Int) -> Bool ~ {
     if isDynRefBorrowExpr(st, e) || isDynRefFromExpr(st, e) || isDynRefMutBorrowExpr(st, e) || isDynRefMutFromExpr(st, e) || isDynBoxExpr(st, e) || isExpectedTraitMethod(st, e) { return true; };
+    for r in resultExprs(st, e) { if hasDynOrConvertExpr(st, r) { return true; }; };
     ex = exprOf(st, e);
-    if ex is AstExpression::IfExpr {
-        ie = ex as AstExpression::IfExpr;
-        return hasDynOrConvertExpr(st, ie.a) || hasDynOrConvertExpr(st, ie.b);
-    };
-    if ex is AstExpression::BlockExpr {
-        return hasDynOrConvertExpr(st, (ex as AstExpression::BlockExpr).e);
-    };
     if ex is AstExpression::TupleLit {
         for tp in listItems(&st.nodes, (ex as AstExpression::TupleLit).xs) {
             if hasDynOrConvertExpr(st, tp) { return true; };
@@ -714,21 +718,11 @@ fn inferArgs(st: St, ft: Int, args: &List<Int>, binders: &List<String>, callee: 
 };
 fn literalContext(st: &St, e: Int) -> Bool ~ {
     if listLiteral(st, e) { return true; };
-    ex = exprOf(st, e);
-    if ex is AstExpression::MatchExpr {
-        for arm in flatArms(&st.nodes, (ex as AstExpression::MatchExpr).arms) { if literalContext(st, arm.body) { return true; }; };
+    rs = resultExprs(st, e);
+    if size(&rs) > 0 {
+        for r in rs { if literalContext(st, r) { return true; }; };
         return false;
     };
-    if ex is AstExpression::IfLetExpr {
-        a = ex as AstExpression::IfLetExpr;
-        for arm in flatArms(&st.nodes, a.arm) { if literalContext(st, arm.body) { return true; }; };
-        return literalContext(st, a.no);
-    };
-    if ex is AstExpression::IfExpr {
-        a = ex as AstExpression::IfExpr;
-        return literalContext(st, a.a) || literalContext(st, a.b);
-    };
-    if ex is AstExpression::BlockExpr { return literalContext(st, (ex as AstExpression::BlockExpr).e); };
     c = callViewOf(st, e);
     if !c.ok || size(&c.args) != 2 { return false; };
     p = builtinPrimAt(st, builtinHead(st, c.head));
@@ -6001,11 +5995,8 @@ fn generalCall(st: St, funct: Int, args: &List<Int>) -> St ~ {
     };
     if innerX.kind = TyKind::Param {
         owner = parameterOwner(&innerX.name);
-        traitName = String::new();
-        for ti in 0..st.traitFns.size() {
-            e = st.traitFns.entryRef(ti);
-            if (fnTraitKindOf(&st, &(*e).key) is Option::Some) && st.implArgs.contains(StrPair { a: (*e).key.asStr(), b: owner.asStr() }) && traitFnNamed(&st, &(*e).value, "call") >= 0 { traitName = clone((*e).key); };
-        };
+        (traitName, pickErr) = boundCallableTrait(&st, &innerX.name, size(args));
+        if size(&pickErr.bytes) > 0 { return typeError(st, pickErr); };
         if size(traitName.bytes) > 0 {
             st = inferAll(st, args);
             if st.status != 0 { return st; };

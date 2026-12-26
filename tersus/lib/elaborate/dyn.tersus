@@ -1202,10 +1202,12 @@ fn dynCollectSlots(st: St, ifaceTy: Int) -> DynSlotsRes ~ {
                                 badReason = catSStr(catStrS("method ", &mname), " returning a reference without from self is not supported dynamically");
                             } else {
                                 st = mayHoldRef(st, rtR);
-                                if st.status = 0 && st.ok {
+                                if st.status != 0 {
+                                    badReason = catStrings(catSStr(catStrS("method ", &mname), " has a result type that cannot be checked dynamically: "), &st.msg);
+                                    st.status = 0; st.msg = String::new();
+                                } else if st.ok {
                                     badReason = catSStr(catStrS("method ", &mname), " returning a borrowed value is not yet supported dynamically");
                                 };
-                                st.status = 0; st.msg = String::new();
                             };
                         };
                         if size(&badReason.bytes) > 0 {
@@ -2492,16 +2494,47 @@ struct DynBfsItem {
 impl Clone for DynBfsItem { };
 
 struct DynMatchEntry {
-    pub traitKey: String,
     pub path: List<Int>,
     pub ifaceTy: Int,
     pub slot: DynSlot
 };
 impl Clone for DynMatchEntry { };
 
-// BFS over direct supertraits to find the `super_<i>` field chain from `subIface` to `supIface`.
-// Returns `(st, true, [])` for identity (`subIface == supIface`), `(st, true, path)` for a strict supertrait,
-// or `(st, false, [])` if no exact supertrait vtable path exists.
+// Every interface reachable from `root` over direct supertraits (`root` first), each with its first BFS `super_<i>` chain.
+// The Bool is false when the 256-interface / depth-16 limit left some reachable supertrait unexplored, so callers fail closed.
+fn dynSuperClosure(st: St, root: Int) -> (St, Bool, List<DynBfsItem>) ~ {
+    let queue: List<DynBfsItem> = [DynBfsItem { ifaceTy: root, path: [] }];
+    let visited: HashSet<String> = HashSet::new();
+    visited.insert(instanceName(&st, root));
+    complete = true;
+    head = 0;
+    while head < size(&queue) && complete [{ affirm head >= 0; }] ~ {
+        cur = get(&queue, head).ifaceTy;
+        curPath = clone(get(&queue, head).path);
+        head = head + 1;
+        (st, sups) = dynDirectSuperIfaces(st, cur);
+        if st.status != 0 { return (st, false, queue); };
+        for si in 0..size(&sups) {
+            nextIf = get(&sups, si);
+            nk = instanceName(&st, nextIf);
+            if !visited.contains(&nk) {
+                if size(&queue) >= 256 || size(&curPath) >= 16 { complete = false; } else {
+                    visited.insert(nk);
+                    nextPath = clone(curPath);
+                    nextPath.push(si);
+                    queue.push(DynBfsItem { ifaceTy: nextIf, path: nextPath });
+                };
+            };
+        };
+    };
+    return (st, complete, queue);
+};
+fn dynSuperLimitMsg(st: &St, ir: Int) -> String ~ {
+    return catSStr(catStrS("cannot resolve this DynRef method or upcast: the supertraits of ", render(st, ir)), " exceed the search limit (256 interfaces, depth 16)");
+};
+
+// The `super_<i>` field chain from `subIface` to `supIface`: `(st, true, [])` for identity, `(st, true, path)` for a strict
+// supertrait, `(st, false, [])` when there is none, or a type error when the search limit cut the search short.
 fn dynFindSuperPath(st: St, subIface: Int, supIface: Int) -> (St, Bool, List<Int>) ~ {
     subR = resolve(&st, subIface);
     supR = resolve(&st, supIface);
@@ -2509,30 +2542,14 @@ fn dynFindSuperPath(st: St, subIface: Int, supIface: Int) -> (St, Bool, List<Int
     if sameTy(&st, subR, supR) { return (st, true, []); };
     st = checkConcreteTraitImplies(st, subR, supR);
     if !st.ok { return (st, false, []); };
-
-    let queue: List<DynBfsItem> = [DynBfsItem { ifaceTy: subR, path: [] }];
-    let visited: HashSet<String> = HashSet::new();
-    visited.insert(instanceName(&st, subR));
-    head = 0;
-    while head < size(&queue) && head < 256 [{ affirm head >= 0; }] ~ {
-        item = clone(get(&queue, head));
-        head = head + 1;
-        if size(&item.path) < 16 {
-            (st, sups) = dynDirectSuperIfaces(st, item.ifaceTy);
-            if st.status != 0 { return (st, false, []); };
-            for si in 0..size(&sups) {
-                nextIf = get(&sups, si);
-                nextPath = clone(item.path);
-                nextPath.push(si);
-                if sameTy(&st, nextIf, supR) {
-                    return (st, true, nextPath);
-                };
-                nk = instanceName(&st, nextIf);
-                if visited.insertBorrowed(&nk) {
-                    queue.push(DynBfsItem { ifaceTy: nextIf, path: nextPath });
-                };
-            };
-        };
+    (st, complete, items) = dynSuperClosure(st, subR);
+    if st.status != 0 { return (st, false, []); };
+    if !complete {
+        msg = dynSuperLimitMsg(&st, subR);
+        return (typeError(st, msg), false, []);
+    };
+    for it in &items {
+        if size(&it.path) > 0 && sameTy(&st, it.ifaceTy, supR) { return (st, true, clone(it.path)); };
     };
     return (st, false, []);
 };
@@ -2958,7 +2975,8 @@ fn dynEnsureRefUpcastImpl(st: St, isMut: Bool, subDynTy: Int, supDynTy: Int, isI
 };
 
 // Resolve `methodName` directly on `ifaceTy` or transitively across supertraits via BFS.
-// Diamond paths reaching the SAME declaring trait are deduplicated; 2 distinct declaring supertraits report ambiguity.
+// Diamond paths reaching the SAME declaring trait are deduplicated; 2 distinct declaring supertraits report ambiguity, as
+// does a search the limit cut short, since an unexplored supertrait could declare the method too.
 fn dynFindMethodPath(st: St, ifaceTy: Int, methodName: &String) -> (St, DynMethodMatch) ~ {
     ir = resolve(&st, ifaceTy);
     res0 = dynCollectSlots(st, ir);
@@ -2979,81 +2997,45 @@ fn dynFindMethodPath(st: St, ifaceTy: Int, methodName: &String) -> (St, DynMetho
         };
     };
 
-    let queue: List<DynBfsItem> = [DynBfsItem { ifaceTy: ir, path: [] }];
-    let visited: HashSet<String> = HashSet::new();
-    visited.insert(instanceName(&st, ir));
-
+    (st, complete, items) = dynSuperClosure(st, ir);
+    if st.status != 0 {
+        return (st, DynMethodMatch { found: false, ambiguous: false, ambigMsg: String::new(), superPath: [], ownerIfaceTy: 0 - 1, slot: dynUnavailableSlot(String::new(), String::new()) });
+    };
     let matches: List<DynMatchEntry> = [];
-    let matchKeys: HashSet<String> = HashSet::new();
-
-    head = 0;
-    while head < size(&queue) && head < 256 [{ affirm head >= 0; }] ~ {
-        item = clone(get(&queue, head));
-        head = head + 1;
-        if size(&item.path) < 16 {
-            (st, sups) = dynDirectSuperIfaces(st, item.ifaceTy);
+    for it in &items {
+        if size(&it.path) > 0 {
+            sRes = dynCollectSlots(st, it.ifaceTy);
+            st = sRes.st;
             if st.status != 0 {
                 return (st, DynMethodMatch { found: false, ambiguous: false, ambigMsg: String::new(), superPath: [], ownerIfaceTy: 0 - 1, slot: dynUnavailableSlot(String::new(), String::new()) });
             };
-            for si in 0..size(&sups) {
-                nextIf = get(&sups, si);
-                nextPath = clone(item.path);
-                nextPath.push(si);
-                nk = instanceName(&st, nextIf);
-                if visited.insertBorrowed(&nk) {
-                    queue.push(DynBfsItem { ifaceTy: nextIf, path: clone(nextPath) });
-                    sRes = dynCollectSlots(st, nextIf);
-                    st = sRes.st;
-                    if st.status != 0 {
-                        return (st, DynMethodMatch { found: false, ambiguous: false, ambigMsg: String::new(), superPath: [], ownerIfaceTy: 0 - 1, slot: dynUnavailableSlot(String::new(), String::new()) });
-                    };
-                    for sl in &sRes.slots {
-                        if sl.name = *methodName {
-                            if matchKeys.insertBorrowed(&nk) {
-                                matches.push(DynMatchEntry { traitKey: clone(nk), path: clone(nextPath), ifaceTy: nextIf, slot: clone(sl) });
-                            };
-                        };
-                    };
+            hit = false;
+            for sl in &sRes.slots {
+                if !hit && sl.name = *methodName {
+                    hit = true;
+                    matches.push(DynMatchEntry { path: clone(it.path), ifaceTy: it.ifaceTy, slot: clone(sl) });
                 };
             };
         };
     };
 
-    if size(&matches) = 0 {
-        return (st, DynMethodMatch {
-            found: false,
-            ambiguous: false,
-            ambigMsg: String::new(),
-            superPath: [],
-            ownerIfaceTy: 0 - 1,
-            slot: dynUnavailableSlot(String::new(), String::new())
-        });
+    if size(&matches) = 1 && complete {
+        m0 = clone(get(&matches, 0));
+        return (st, DynMethodMatch { found: true, ambiguous: false, ambigMsg: String::new(), superPath: m0.path, ownerIfaceTy: m0.ifaceTy, slot: m0.slot });
     };
-    if size(&matches) > 1 {
+    if size(&matches) = 0 && complete {
+        return (st, DynMethodMatch { found: false, ambiguous: false, ambigMsg: String::new(), superPath: [], ownerIfaceTy: 0 - 1, slot: dynUnavailableSlot(String::new(), String::new()) });
+    };
+    msg = dynSuperLimitMsg(&st, ir);
+    if size(&matches) > 1 && complete {
         t0Name = render(&st, get(&matches, 0).ifaceTy);
         t1Name = render(&st, get(&matches, 1).ifaceTy);
         msg = catStrings(
             catSStr(cat3S(catStrS("ambiguous method ", methodName), " on DynRef<", render(&st, ir)), ">: declared by both "),
             cat3S(t0Name, " and ", catSStr(t1Name, "; upcast to a specific supertrait via From::from or into() first"))
         );
-        return (st, DynMethodMatch {
-            found: true,
-            ambiguous: true,
-            ambigMsg: msg,
-            superPath: [],
-            ownerIfaceTy: 0 - 1,
-            slot: dynUnavailableSlot(String::new(), String::new())
-        });
     };
-    m0 = clone(get(&matches, 0));
-    return (st, DynMethodMatch {
-        found: true,
-        ambiguous: false,
-        ambigMsg: String::new(),
-        superPath: m0.path,
-        ownerIfaceTy: m0.ifaceTy,
-        slot: m0.slot
-    });
+    return (st, DynMethodMatch { found: true, ambiguous: true, ambigMsg: msg, superPath: [], ownerIfaceTy: 0 - 1, slot: dynUnavailableSlot(String::new(), String::new()) });
 };
 
 // Forward recv.method(extraArgs...) on DynRef<'a, I> (direct or inherited supertrait method, called strictly
