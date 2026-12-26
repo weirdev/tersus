@@ -54,7 +54,13 @@ import compiler::bootstrap {
     thinLtoJobs
 };
 import compiler::bootstrap::abi { hostedEntryShimIr, runtimeAbiIr };
-import compiler::bootstrap::toolchain { initToolchain };
+import compiler::bootstrap::materialize {
+    CompileSettings,
+    compileIrToObject,
+    compileStagedIr,
+    compileWholeIr
+};
+import compiler::bootstrap::toolchain { cachedObjName, initToolchain };
 import compiler::capture {
     CaptureOpts,
     PkgRoot,
@@ -74,10 +80,14 @@ import compiler::os {
     isFile,
     joinPath,
     monotonicMs,
+    readFileAll,
     removeTree,
+    sha256FileStd,
+    sha256String,
     splitLines,
     startWorker,
     trimAscii,
+    unlinkPath,
     writeFileMode
 };
 import compiler::proof { EncodedFrameSpan, pushBatchHeaderAndView };
@@ -1062,6 +1072,70 @@ fn replyRefuses(text: &String, keep: Bool, expected: &String) -> Bool ~ {
     return !parsed.ok && size(&parsed.units) = 0 && parsed.error = *expected;
 };
 
+fn testObjectCacheHygiene(clangPath: &String, cacheDir: &String) -> String ~ {
+    let o2: List<String> = [String::fromStr("-O2"), String::fromStr("-c")];
+    let o0: List<String> = [String::fromStr("-O0"), String::fromStr("-c")];
+    clangA = String::fromStr("/usr/bin/clang\nclang version 1");
+    clangB = String::fromStr("/usr/bin/clang\nclang version 2");
+    clangC = String::fromStr("/opt/clang\nclang version 1");
+    ir = String::fromStr("ir-sha");
+    base = cachedObjName("runtime-", &clangA, &o2, &ir);
+    if base != cachedObjName("runtime-", &clangA, &o2, &ir) || !base.startsWith("runtime-") || size(&base.bytes) != 26 {
+        return String::fromStr("cached object name is not a stable 16-hex key");
+    };
+    if base = cachedObjName("runtime-", &clangB, &o2, &ir) || base = cachedObjName("runtime-", &clangC, &o2, &ir)
+        || base = cachedObjName("runtime-", &clangA, &o0, &ir) || base = cachedObjName("runtime-", &clangA, &o2, String::fromStr("other")) {
+        return String::fromStr("cached object key ignores clang path, version, flags, or IR");
+    };
+    dir = joinPath(cacheDir, String::fromStr("tmp"));
+    obj = joinPath(&dir, String::fromStr("prog-cache-hygiene.o"));
+    stale = String::fromStr("stale object");
+    if !ensureDir(&dir) || !writeFileMode(&obj, &stale, 420) { return String::fromStr("could not stage stale object"); };
+    ir0 = String::fromStr("define i64 @hygiene() {\n  ret i64 7\n}\n");
+    kept = compileIrToObject(clone(clangPath), clone(ir0), clone(obj), String::fromStr("-O2"), clone(dir));
+    keptRd = readFileAll(&obj);
+    if !kept.ok || !keptRd.ok || keptRd.value != stale { return String::fromStr("cached compile did not reuse its content-keyed object"); };
+    perBuild = CompileSettings { args: [String::fromStr("-O2")], targetAttrs: String::new(), remarks: false };
+    fresh = compileWholeIr(clangPath, clone(ir0), &obj, &perBuild, &dir, false);
+    freshSha = sha256FileStd(&obj);
+    dU = unlinkPath(&obj);
+    if !fresh.ok || !freshSha.ok || freshSha.value = sha256String(&stale) {
+        return "fresh compile reused a stale per-build object: ".concatString(&fresh.error);
+    };
+    return testFailedObjectPublication(&ir0, &dir, &stale);
+};
+
+// A clang that exits 0 without writing its output makes every publication rename fail.
+fn testFailedObjectPublication(ir: &String, dir: &String, stale: &String) -> String ~ {
+    noOutputClang = String::fromStr("/bin/true");
+    missing = joinPath(dir, String::fromStr("prog-unpublished.o"));
+    perBuild = CompileSettings { args: [String::fromStr("-O2")], targetAttrs: String::new(), remarks: false };
+    freshMiss = compileWholeIr(&noOutputClang, clone(ir), &missing, &perBuild, dir, false);
+    cachedMiss = compileIrToObject(clone(noOutputClang), clone(ir), clone(missing), String::fromStr("-O2"), clone(dir));
+    if freshMiss.ok || cachedMiss.ok || isFile(&missing) { return String::fromStr("object compile reported success without publishing"); };
+    staleTmpObj = joinPath(dir, String::fromStr("prog-staletmp.o"));
+    staleTmp = joinPath(dir, String::fromStr("prog-staletmp.o.tmp.hygiene-staletmp"));
+    tmpTag = String::fromStr("hygiene-staletmp");
+    if !writeFileMode(&staleTmp, stale, 420) { return String::fromStr("could not stage stale temporary object"); };
+    staleTmpRes = compileStagedIr(&noOutputClang, ir, &staleTmpObj, &perBuild, dir, &tmpTag, false);
+    if staleTmpRes.ok || isFile(&staleTmpObj) {
+        dS = unlinkPath(&staleTmpObj);
+        return String::fromStr("fresh compile published a stale temporary object");
+    };
+    roDir = joinPath(dir, String::fromStr("readonly-publish"));
+    roObj = joinPath(&roDir, String::fromStr("prog-stale.o"));
+    if !ensureDir(&roDir) || !writeFileMode(&roObj, stale, 420) { return String::fromStr("could not stage read-only object dir"); };
+    let lockArgs: List<String> = [String::fromStr("555"), clone(roDir)];
+    locked = execMemfd(String::fromStr("/bin/chmod"), &lockArgs, String::new(), false);
+    freshRo = compileWholeIr(&noOutputClang, clone(ir), &roObj, &perBuild, dir, false);
+    let unlockArgs: List<String> = [String::fromStr("755"), clone(roDir)];
+    unlocked = execMemfd(String::fromStr("/bin/chmod"), &unlockArgs, String::new(), false);
+    dR = removeTree(&roDir, 2);
+    if !locked.ok || locked.code != 0 || !unlocked.ok || unlocked.code != 0 { return String::fromStr("could not toggle read-only object dir"); };
+    if freshRo.ok { return String::fromStr("fresh compile accepted an existing destination after failed publication"); };
+    return String::new();
+};
+
 fn testReplyBatch(mir: &String, rows: Int, keep: Bool, scenario: &String) -> Int ~ {
     // Pad the first MIR line to exercise the parallel path without a large fixture.
     spaces = String::fromStr(" ");
@@ -1172,6 +1246,8 @@ fn testAll() -> Int ~ {
 
     tc = blockOn(initToolchain(clone(repo), clone(stdRoot), clone(cacheDir)));
     if !tc.ok { return fail("initToolchain failed: ".concatString(&tc.error)); };
+    objCacheErr = testObjectCacheHygiene(&tc.clangPath, &cacheDir);
+    if size(&objCacheErr.bytes) > 0 { return fail(&objCacheErr); };
 
     // 1. Test E0 worker directly: pass verify (valid MIR1 accepted, malformed MIR1 refused)
     e0 = startWorker(&tc.e0Path, false);
