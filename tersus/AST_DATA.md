@@ -601,79 +601,9 @@ a missing native executable is rebuilt through the existing cache lock.
 The pure cached library/program values are read after successful IO bootstrap,
 not used as a mutable-configuration or retry interface.
 
-The frontend's one-shot `__tersus_fe parse` entry reads and writes these
-records through `lib/parser/syntax/request.tersus`. Package loads use the grammar
+The frontend's one-shot `__tersus_fe parse` entry reads one raw-AST request
+through `lib/parser/syntax/request.tersus`; package loads use the grammar
 in-process instead:
-
-```
-tersus-file-parse 1
-decls
-... counted maps and context records ...
-endDecls
-source <UTF-8 byte count>
-<exact source bytes, to EOF>
-```
-
-The seed carries constructors, types, the `Self` name and type, type
-parameters, generics, impl parameters, own-Clone status, location mode, and
-field types. Records require LF terminators; duplicate keys, invalid counts,
-unsupported types, and invalid UTF-8 are rejected.
-
-A successful reply is:
-
-```
-tersus-file 1
-imports <count>
-... import positions, path segments, alias and selected names ...
-decls
-... final declarations ...
-endDecls
-ast
-tersus-ast 2 parsed
-... AST records ...
-root <id>
-```
-
-Callers can decode the AST suffix with `parseAstLines` or `parseAstStr` in
-`lib/data/reader/reader.tersus`. The reader checks the stage and single-use tree
-and rejects trailing records. On success, stdout ends at the AST root with no
-extra `0`.
-A syntax refusal returns `1` and writes its diagnostic to stderr. The runtime
-prints `1\n`; its process exit may still be successful. A nonzero process exit
-is always a tool failure, even when stdout resembles an AST.
-
-The native parser also accepts `tersus-import-prefix 1` and
-`tersus-declaration-names 1` in place of the file request header. Both use
-exactly the same declaration envelope, UTF-8 byte count and EOF checks;
-the host supplies `emptyDecls`. Import-prefix mode reads only the leading
-imports and does not parse the body. Declaration-name mode reads top-level declaration headers, skipping balanced braces,
-quoted strings and line comments without requiring body types or grammar.
-
-Import-prefix replies contain `tersus-imports 1`, followed by the counted
-`imports` section above. Declaration-name replies contain `tersus-names 1`,
-`names <count>`, then one `name <quoted name>` record per name. Enum names
-include the owner and its source-spelled `Owner::Variant` names, in order.
-Both replies end after the last LF-terminated record; extra records are
-rejected. These modes do not change file or AST replies.
-
-The native test fragment interface uses the same declaration/source records
-and file reply, with a different header and one kind record:
-
-```
-tersus-fragment-parse 1
-fragment expression
-... the same decls and counted source ...
-```
-
-`statement` is the other kind. The parser calls its existing expression or
-single-statement entry point and then requires EOF. It does not route a
-fragment through a statement block or add source text. An expression is carried
-in one `Return` AST node for the test helper to unwrap; error and nested AST
-positions still refer to the original source. Trailing semicolons or multiple
-fragments are refused, while trailing whitespace and comments remain valid.
-
-
-The small `tersus-parse 1` interface remains for raw AST tests:
 
 ```
 tersus-parse 1
@@ -682,6 +612,22 @@ tersus-parse 1
 <that many raw bytes>
 ... (per segment)
 ```
+
+A successful reply is the parsed AST:
+
+```
+tersus-ast 2 parsed
+... AST records ...
+root <id>
+```
+
+Callers can decode it with `parseAstLines` or `parseAstStr` in
+`lib/data/reader/reader.tersus`. The reader checks the stage and single-use tree
+and rejects trailing records. On success, stdout ends at the AST root with no
+extra `0`.
+A syntax refusal returns `1` and writes its `line L:C:` diagnostic to stderr.
+The runtime prints `1\n`; its process exit may still be successful. A nonzero
+process exit is always a tool failure, even when stdout resembles an AST.
 
 `Pipeline.validatedSource` and `compileSource` send the source as a `program` load:
 the elaborator probes it for the libraries it calls for, parses it with their
