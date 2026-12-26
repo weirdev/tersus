@@ -2,13 +2,14 @@
 // Metadata/DirEntry/readDir, hardened writeAtomic, and bounded non-following removeDirAll.
 import std::core::types { List, Result, Slice };
 import std::core::ownership { Clone, Copy, Drop };
-import std::core::storage { listAsSlice, listByteSlicePtr, sliceBytePtr, listByteFillFrom, sliceGetByte };
+import std::core::storage { listAsSlice, listByteSlicePtr, sliceBytePtr, listByteFillFrom, listFromEmptyBlock, listSpareCapacity, sliceGetByte };
 import std::word { Byte, toByte, toInt };
 import std::eq { Eq };
 import std::string { String, Str };
 import std::io::io;
 import std::io { IoError, IoErrorKind, SeekFrom, Read, Write, Seek, readAll, writeAll, writeStrView };
 import std::sys::mem { rtWordAddr, slotFsTmpSeq };
+import std::sys::alloc { checkedTryAlloc, isCheckedMode, systemTryAlloc };
 import std::sys::directory { readDirectoryBatch, directoryNameLength };
 import std::sys::linux {
     atFdcwd, atSymlinkNofollow, atRemovedir,
@@ -524,11 +525,73 @@ impl CheckedFile {
 
 // ---------------- One-shot convenience helpers ----------------
 
+fn readFileWithHint(f: &mut File, limit: Int, hint: Int) -> Result<List<Byte>, IoError>
+    writes(f)
+    [{ affirm hint > 0; affirm hint <= limit; }]
+    [{ }] ~
+{
+    // Match the System allocator's heap mode so List can resize and free this buffer.
+    raw = if isCheckedMode() { checkedTryAlloc(hint) } else { systemTryAlloc(hint) };
+    if raw = 0 { return readAll(f, limit); };
+    let addr: Addr<Byte> = Addr::fromInt(raw);
+    // The fallible allocation returned the base of a fresh block, not an offset into one.
+    assume addrBase(addr) = addr;
+    assume addrIdx(addr) = 0;
+    let out: List<Byte> = listFromEmptyBlock(addr, hint, Block::assumeRaw(addr, hint));
+    fd = f.fd;
+    probe = toByte(0);
+    probeAddr = intrinsic::refAddr(&probe);
+    while size(&out) < limit [{ affirm size(out) <= limit; }] ~ {
+        before = size(&out);
+        chunk = limit - before;
+        room = listSpareCapacity(&out);
+        if chunk > room { chunk = room; };
+        if chunk > 16777216 { chunk = 16777216; };
+        if chunk > 0 {
+            (updated, got) = listByteFillFrom(out, chunk,
+                move fn(self, ptr: Int, cap: Int) -> Int ~ => if cap <= 0 { 0 } else { sysRead(fd, ptr, cap) });
+            out = updated;
+            if got < 0 { return Result::Err { error: IoError::fromErrno(got) }; };
+            if got = 0 {
+                if before = 0 { out = []; };
+                break;
+            };
+        } else {
+            // Grow the output only after the separate probe reads a byte.
+            got = sysRead(fd, probeAddr, 1);
+            if got < 0 { return Result::Err { error: IoError::fromErrno(got) }; };
+            if got = 0 { break; };
+            out.push(intrinsic::rawLoadByte(probeAddr));
+        };
+    };
+    return Result::Ok { value: out };
+};
+
+fn readOpenedFile(f: &mut File, limit: Int) -> Result<List<Byte>, IoError>
+    writes(f)
+    [{ affirm limit >= 0; }]
+    [{ }] ~
+{
+    if limit > 4096 {
+        mr = f.metadata();
+        if mr is Result::Ok {
+            md = (mr as Result::Ok).value;
+            if md.fileType = FileType::File && md.size > 4096 {
+                // Bound speculative allocation even when st_size is large or stale.
+                bound = if limit < 16777216 { limit } else { 16777216 };
+                hint = if md.size < bound { md.size } else { bound };
+                return readFileWithHint(f, limit, hint);
+            };
+        };
+    };
+    return readAll(f, limit);
+};
+
 fn read<'a>(path: Str<'a>, limit: Int) -> Result<List<Byte>, IoError> [{ affirm limit >= 0; }] [{ }] ~ {
     fr = File::open(path);
     if fr is Result::Err { return Result::Err { error: (fr as Result::Err).error }; };
     f = fr.unwrap();
-    out = readAll(&mut f, limit);
+    out = readOpenedFile(&mut f, limit);
     dc = f.close();
     return out;
 };
