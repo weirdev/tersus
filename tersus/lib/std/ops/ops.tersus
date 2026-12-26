@@ -1,8 +1,8 @@
-import std::core::types { List, Box, Slice };
+import std::core::types { List, Box, Slice, Option, Result };
 import std::core::storage { sliceGetRef };
 import std::word { toInt };
 import std::core::ownership { Clone };
-import std::eq { Eq, sliceFirstDiff, sliceElemEqAt, arrayFirstDiff, arrayElemEqAt };
+import std::eq { Eq, listElemEqAt, listFirstDiff, sliceFirstDiff, sliceElemEqAt, arrayFirstDiff, arrayElemEqAt };
 
 // The library that every program has when it mentions one of its traits (`Sequence`, `Growable`, `Clone`, `Copy`, `Drop`, `Deref`, `Hash`) or
 // `hashCombine` and does not declare it itself (see Pipeline.parseSource): it is parsed
@@ -67,7 +67,7 @@ impl<T, n> Sequence for Array<T, n> {
 // makes the chains long (still correct, just slow). A struct or an enum gets one by writing
 // `impl Hash for T { fn hash(self: &Self) -> Int { ... }; ghost fn hashEq(self: &Self, other: &Self) -> Int [{ affirm self = other; }] [{ affirm Hash::hash(self) = Hash::hash(other); }] { return 0; }; };`
 // (for `ExactEq` types `{ return 0; }` discharges `hashEq` by congruence), combining the hashes of its fields with `hashCombine`.
-// Int, Byte, Bool, all fixed-width integers, (), tuples up to arity 4, String, and Str have impls already.
+// Int, Byte, Bool, all fixed-width integers, floats, (), tuples up to arity 5, List, Box, Option, Result, Slice, Array, BoxSlice, Cow, String, Str, and CowStr have impls already.
 //
 // The mixing keeps every step in range with `%`: an Int traps on overflow and nothing wraps, so a hash that multiplied freely
 // would stop the program on keys it should hash. hashCombine(h, x) is one step of it (h is a hash so far, x any Int), and a
@@ -415,6 +415,132 @@ impl<T: Hash, n> Hash for Array<T, n> {
         eq = Eq::eq(self, other);
         affirm eq === true;
         d = arrayHashFromEq(self, other, 0, 216613626);
+        return 0;
+    };
+};
+
+ghost fn listHashFrom<T: Hash, a: Alloc>(xs: &List<T, a>, i: Int, acc: Int) -> Int [{
+    affirm i >= 0; affirm i <= size(xs);
+    affirm acc >= 0; affirm acc < 2147483647;
+}] [{
+    affirm return >= 0;
+    affirm return < 2147483647;
+    affirm i = size(xs) => return = acc;
+    affirm i < size(xs) => return = listHashFrom(xs, i + 1, hashCombine(acc, Hash::hash(get(xs, i))));
+}] shrinks size(xs) - i {
+    if i >= size(xs) { return acc; };
+    return listHashFrom(xs, i + 1, hashCombine(acc, Hash::hash(get(xs, i))));
+};
+
+ghost fn lemmaListHashEq<T: Hash, a: Alloc>(xs: &List<T, a>, ys: &List<T, a>, i: Int, acc: Int) -> Int [{
+    affirm size(xs) = size(ys);
+    affirm listFirstDiff(xs, ys) = size(xs);
+    affirm i >= 0; affirm i <= size(xs);
+    affirm acc >= 0; affirm acc < 2147483647;
+}] [{
+    affirm listHashFrom(xs, i, acc) = listHashFrom(ys, i, acc);
+}] shrinks size(xs) - i {
+    if i >= size(xs) {
+        d1 = listHashFrom(xs, i, acc);
+        d2 = listHashFrom(ys, i, acc);
+        return 0;
+    };
+    df = listFirstDiff(xs, ys);
+    de = listElemEqAt(xs, ys, 0, i);
+    dh = Hash::hashEq(get(xs, i), get(ys, i));
+    nextAcc = hashCombine(acc, Hash::hash(get(xs, i)));
+    dRec = lemmaListHashEq(xs, ys, i + 1, nextAcc);
+    d1 = listHashFrom(xs, i, acc);
+    d2 = listHashFrom(ys, i, acc);
+    return 0;
+};
+
+impl<T: Hash, a: Alloc> Hash for List<T, a> {
+    fn hash(self: &Self) -> Int [{ }] [{
+        affirm return >= 0; affirm return < 2147483647;
+        affirm return = hashCombine(listHashFrom(self, 0, 216613626), size(self));
+    }] {
+        h = 216613626;
+        n = self.size();
+        i = 0;
+        while i < n [{
+            affirm i >= 0; affirm i <= n; affirm n = size(self);
+            affirm h >= 0; affirm h < 2147483647;
+            affirm listHashFrom(self, 0, 216613626) = listHashFrom(self, i, h);
+        }] shrinks n - i {
+            ghost dStep = listHashFrom(self, i, h);
+            h = hashCombine(h, self.getRef(i).hash());
+            i = i + 1;
+        };
+        ghost dEnd = listHashFrom(self, n, h);
+        return hashCombine(h, n);
+    };
+    ghost fn hashEq(self: &Self, other: &Self) -> Int [{ affirm self = other; }] [{ affirm Hash::hash(self) = Hash::hash(other); }] {
+        affirm size(self) = size(other);
+        d = lemmaListHashEq(self, other, 0, 216613626);
+        return 0;
+    };
+};
+
+impl<T: Hash, a: Alloc> Hash for Box<T, a> {
+    fn hash(self: &Self) -> Int [{ }] [{
+        affirm return >= 0; affirm return < 2147483647;
+        affirm return = Hash::hash(*self);
+    }] {
+        return (&**self).hash();
+    };
+    ghost fn hashEq(self: &Self, other: &Self) -> Int [{ affirm self = other; }] [{ affirm Hash::hash(self) = Hash::hash(other); }] {
+        d = Hash::hashEq(**self, **other);
+        return 0;
+    };
+};
+
+impl<T: Hash> Hash for Option<T> {
+    fn hash(self: &Self) -> Int [{ }] [{
+        affirm return >= 0; affirm return < 2147483647;
+        affirm self is Option::None => return = 109;
+        affirm self is Option::Some => return = hashCombine(113, Hash::hash((self as Option::Some).value));
+    }] {
+        if self is Option::Some {
+            return hashCombine(113, ((*self) as Option::Some).value.hash());
+        };
+        return 109;
+    };
+    ghost fn hashEq(self: &Self, other: &Self) -> Int [{ affirm self = other; }] [{ affirm Hash::hash(self) = Hash::hash(other); }] {
+        if *self is Option::Some {
+            if *other is Option::Some {
+                d = Hash::hashEq(((*self) as Option::Some).value, ((*other) as Option::Some).value);
+                return 0;
+            };
+            return 0;
+        };
+        return 0;
+    };
+};
+
+impl<T: Hash, E: Hash> Hash for Result<T, E> {
+    fn hash(self: &Self) -> Int [{ }] [{
+        affirm return >= 0; affirm return < 2147483647;
+        affirm self is Result::Ok => return = hashCombine(127, Hash::hash((self as Result::Ok).value));
+        affirm self is Result::Err => return = hashCombine(131, Hash::hash((self as Result::Err).error));
+    }] {
+        if self is Result::Ok {
+            return hashCombine(127, ((*self) as Result::Ok).value.hash());
+        };
+        return hashCombine(131, ((*self) as Result::Err).error.hash());
+    };
+    ghost fn hashEq(self: &Self, other: &Self) -> Int [{ affirm self = other; }] [{ affirm Hash::hash(self) = Hash::hash(other); }] {
+        if *self is Result::Ok {
+            if *other is Result::Ok {
+                d = Hash::hashEq(((*self) as Result::Ok).value, ((*other) as Result::Ok).value);
+                return 0;
+            };
+            return 0;
+        };
+        if *other is Result::Err {
+            d = Hash::hashEq(((*self) as Result::Err).error, ((*other) as Result::Err).error);
+            return 0;
+        };
         return 0;
     };
 };
