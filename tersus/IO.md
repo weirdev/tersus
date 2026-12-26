@@ -10,7 +10,7 @@
 ## Traits
 
 - `Read::read(&mut self, dst: &mut List<Byte>, maxBytes: Int) -> Result<Int, IoError>`: appends `0..=maxBytes` bytes to `dst` and proves `size(*dst) >= old(size(*dst))` and `size(*dst) <= old(size(*dst)) + maxBytes`.
-- `Write::write(&mut self, src: &List<Byte>, off: Int, len: Int) -> Result<Int, IoError>` and `Write::flush(&mut self) -> Result<Int, IoError>`: writes `0..=len` bytes from `src[off..off+len]`.
+- `Write::write<'a>(&mut self, src: Slice<'a, Byte>) -> Result<Int, IoError>` and `Write::flush(&mut self) -> Result<Int, IoError>`: writes `0..=src.len` bytes directly from the borrowed `Slice<'a, Byte>` (using `std::core::storage::sliceBytePtr` for zero-copy syscall-backed writers with no staging buffer).
 - `Seek::seek(&mut self, pos: SeekFrom) -> Result<Int, IoError>`: seeks with `SeekFrom::{Start, Current, End}`.
 
 Trait declarations carry no `~`; syscall-backed implementations and generic loop helpers are openly `~`.
@@ -19,7 +19,7 @@ Trait declarations carry no `~`; syscall-backed implementations and generic loop
 
 - `readAll<R: Read>(r, limit)` (reads up to `limit` bytes)
 - `readExact<R: Read>(r, dst, n)` (`UnexpectedEof` on short stream)
-- `writeAll<W: Write>(w, src)`, `writeSliceAll`, `writeStr` (`WriteZero` on `Ok(0)`)
+- `writeAll<'a, W: Write>(w, src: Slice<'a, Byte>)`, `writeSlice`, `writeStrView`, `writeStr` (`WriteZero` on `Ok(0)`)
 - `copy<R: Read, W: Write>(src, dst, limit)` (copies up to `limit` bytes)
 - `Cursor`: in-memory `Read` + `Write` + `Seek` over `List<Byte>`
 - `BufReader<R: Read>`: buffered `Read`, `readUntil(delim, out, limit)`, `readLine(limit)`
@@ -47,8 +47,8 @@ Trait declarations carry no `~`; syscall-backed implementations and generic loop
 
 ## `std::async::io`
 
-- Poll-based `trait AsyncRead` (`pollRead(self: &mut Self, cx: &mut Context, dst: &mut List<Byte>, maxBytes: Int)`) and `trait AsyncWrite` (`pollWrite`, `pollFlush`), with unconditional growth bounds on `pollRead` matching `std::io::Read`.
-- Adapters: `AsyncCursor`, `AsyncBufReader<R: AsyncRead>`, `AsyncBufWriter<W: AsyncWrite>` (explicit `flushAsync` / `intoInner`).
+- Poll-based `trait AsyncRead` (`pollRead(self: &mut Self, cx: &mut Context, dst: &mut List<Byte>, maxBytes: Int)`) and `trait AsyncWrite` (`pollWrite<'a>(self: &mut Self, cx: &mut Context, src: Slice<'a, Byte>)`, `pollFlush`), with unconditional growth bounds on `pollRead` matching `std::io::Read`.
+- Adapters: `AsyncCursor`, `AsyncBufReader<R: AsyncRead>`, `AsyncBufWriter<W: AsyncWrite>` (explicit `flushAsync` / `intoInner`, lifetime-annotated `getRef<'a>` / `getMut<'a>` `from self`).
 - Owned-stream `Future` combinators: `readChunkAsync`, `readExactAsync` (`UnexpectedEof`), `readAllAsync(r, limit)` (proves `size(out) <= limit`), `writeAllAsync`, `writeStrAsync`, `flushAsync`, `copyAsync(src, dst, limit)`.
 
 ## `std::async::fs`
