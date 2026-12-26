@@ -1,4 +1,5 @@
 import std::core::types { Option };
+import std::core::storage { listReplace };
 import data::codec::codec { Token, Parsed, pushIntDigits };
 import data::ast::ast { AstNode };
 import data::arena::arena { remapNode };
@@ -8,13 +9,13 @@ import mir::full::full { FullProgram, FullFunction, FullRecord, FullBlock, rowIn
 import mir::full::tokens { appendTokens, integerAt, intToken, name, namesEnd, intsEnd, quotedAt, sliceTokens, textAt, typeEnd, word, wordIs };
 import mir::full::records { loopExitSlot, EnvEntry, entryAt, envEnd, envEntries, envTokens, envStart, keyOrder, mapPayloadLine, payloadSlots, replaceEnv, mergeEntries, orderEntries, emptyEntries };
 import mir::full::write { mapFunctionPayloads, mapFunctionEnvRefs, sortFunctions, sortRecords };
-import mir::full::environments { sameEnv, withoutEnv, completeShared };
-import mir::full::read { noFull };
+import mir::full::environments { sameEnv, withoutEnv, completeShared, mapEnvReference };
+import mir::full::read { noFull, noFunction };
 import mir::full::equality { sameAst };
 import mir::mono::tokens { stripAllLifetimesFromName };
 
-struct LinkUnit { pub pkg: String, pub modu: String, pub hasModule: Bool, pub program: FullProgram };
-impl Clone for LinkUnit { };
+struct NormUnit { pub unitIdx: Int, pub arenaBase: Int, pub envBase: Int, pub envLen: Int };
+impl Clone for NormUnit { };
 struct LinkUnitRef {
     pub pkg: String,
     pub modu: String,
@@ -27,16 +28,6 @@ impl Clone for LinkUnitRef { };
 struct Linked { pub ok: Bool, pub message: String, pub program: FullProgram };
 impl Clone for Linked { };
 fn failedLink(message: String) -> Linked ~ { return Linked { ok: false, message: message, program: noFull() }; };
-fn unitName(unit: &LinkUnit) -> String ~ {
-    if unit.hasModule {
-        out = String { bytes: List::withCapacity(size(&unit.pkg.bytes) + size(&unit.modu.bytes) + 2) };
-        d0 = out.pushStr(&unit.pkg);
-        d1 = out.pushStrView("::");
-        d2 = out.pushStr(&unit.modu);
-        return out;
-    };
-    return clone(unit.pkg);
-};
 fn unitRefName(unit: &LinkUnitRef) -> String ~ {
     if unit.hasModule {
         out = String { bytes: List::withCapacity(size(&unit.pkg.bytes) + size(&unit.modu.bytes) + 2) };
@@ -68,7 +59,65 @@ impl LinkUnitRef {
         return fallback;
     };
 };
-fn sameId(a: &LinkUnit, b: &LinkUnit) -> Bool ~ { return a.pkg = b.pkg && a.hasModule = b.hasModule && (!a.hasModule || a.modu = b.modu); };
+fn shiftPayloadLine(row: List<Token>, base: Int) -> List<Token> ~ {
+    if base <= 0 { return row; };
+    slots = payloadSlots(&row);
+    for slot in &slots {
+        id = integerAt(&row, slot);
+        if id is Option::Some && slot >= 0 && slot < size(&row) {
+            v = (id as Option::Some).value;
+            if v >= 0 { row.set(slot, intToken(base + v)); };
+        };
+    };
+    return row;
+};
+fn mergeRowHasPayload(row: &List<Token>) -> Bool ~ {
+    if wordIs(row, 0, "ghost") && (wordIs(row, 1, "validation") || wordIs(row, 1, "axiom") || wordIs(row, 1, "proof")) { return true; };
+    return wordIs(row, 0, "invariant") || wordIs(row, 0, "spec") || wordIs(row, 0, "loop") || wordIs(row, 0, "assumes");
+};
+fn mergeBlockHasPayload(b: &FullBlock) -> Bool ~ {
+    for row in &b.lines { if mergeRowHasPayload(row) { return true; }; };
+    return false;
+};
+fn shiftFunctionPayloads(fun: FullFunction, base: Int) -> FullFunction ~ {
+    if base <= 0 { return fun; };
+    origSpec = mem::replace(&mut fun.spec, []);
+    spec = shiftPayloadLine(origSpec, base);
+    fun.spec = spec;
+    loops = mem::replace(&mut fun.loops, []);
+    nLoops = size(&loops);
+    for li in 0..nLoops [{ affirm size(loops) = nLoops; }] {
+        (loops2, row) = listReplace(loops, li, FullRecord { name: String::new(), defId: 0 - 1, tokens: [] });
+        loops = loops2;
+        origToks = mem::replace(&mut row.tokens, []);
+        newToks = shiftPayloadLine(origToks, base);
+        row.tokens = newToks;
+        loops.set(li, row);
+    };
+    fun.loops = loops;
+    blocks = mem::replace(&mut fun.blocks, []);
+    nBlocks = size(&blocks);
+    for bi in 0..nBlocks [{ affirm size(blocks) = nBlocks; }] {
+        if mergeBlockHasPayload(get(&blocks, bi)) {
+            (blocks2, blk) = listReplace(blocks, bi, FullBlock { id: 0, lines: [] });
+            blocks = blocks2;
+            lines = mem::replace(&mut blk.lines, []);
+            nLines = size(&lines);
+            for ri in 0..nLines [{ affirm size(lines) = nLines; }] {
+                if mergeRowHasPayload(get(&lines, ri)) {
+                    (lines2, row) = listReplace(lines, ri, []);
+                    lines = lines2;
+                    updated = shiftPayloadLine(row, base);
+                    lines.set(ri, updated);
+                };
+            };
+            blk.lines = lines;
+            blocks.set(bi, blk);
+        };
+    };
+    fun.blocks = blocks;
+    return fun;
+};
 fn sameRow(a: &List<Token>, an: &List<AstNode>, b: &List<Token>, bn: &List<AstNode>) -> Bool ~ {
     return sameRowWithEnvs(a, an, b, bn, [], [], true);
 };
@@ -152,14 +201,18 @@ fn renameFunction(fun: FullFunction, renames: &List<EnvEntry>) -> FullFunction ~
 fn completeFunction(fun: FullFunction, mapping: &List<Int>, default: Int, main: Bool) -> FullFunction ~ {
     return mapFunctionEnvRefs(fun, mapping, default, main);
 };
-fn globalsOf(units: &List<LinkUnit>) -> List<EnvEntry> ~ {
+fn globalsOf(cache: &HashMap<String, FullProgram>, ephemeral: &List<FullProgram>, input: &List<LinkUnitRef>, units: &List<NormUnit>) -> List<EnvEntry> ~ {
+    emptyProg = noFull();
     table = HashMap::new();
     for ui in 0..size(units) {
-        unit = &get(*units, ui);
-        for fi in 0..size(&(*unit).program.functions) {
-            fun = &get((*unit).program.functions, fi);
-            n = textAt(&(*fun).header, 1);
-            table.insert(clone(n), [word(String::fromStr("const")), word(String::fromStr("fn")), name(n)]);
+        u = &get(*units, ui);
+        if (*u).unitIdx >= 0 && (*u).unitIdx < size(input) {
+            prog = get(*input, (*u).unitIdx).program(cache, ephemeral, &emptyProg);
+            for fi in 0..size(&(*prog).functions) {
+                fun = &get((*prog).functions, fi);
+                n = textAt(&(*fun).header, 1);
+                table.insert(clone(n), [word(String::fromStr("const")), word(String::fromStr("fn")), name(n)]);
+            };
         };
     };
     out = emptyEntries();
@@ -203,48 +256,62 @@ fn rowsOf<'a>(p: &'a FullProgram, kind: Int) -> &'a List<FullRecord> ~ {
     if kind = 0 { return &p.types; }; if kind = 1 { return &p.generics; }; if kind = 2 { return &p.invariants; }; if kind = 3 { return &p.bounded; };
     if kind = 6 { return &p.ownership; }; if kind = 7 { return &p.ghostTypes; }; if kind = 8 { return &p.ghostFns; }; if kind = 9 { return &p.assocTypes; }; return &p.instances;
 };
-fn mergeRows(what: &String, units: &List<LinkUnit>, arena: &List<AstNode>, kind: Int) -> MergeRows ~ {
+fn mergeRows(what: &String, cache: &HashMap<String, FullProgram>, ephemeral: &List<FullProgram>, input: &List<LinkUnitRef>, units: &List<NormUnit>, arena: &List<AstNode>, kind: Int) -> MergeRows ~ {
+    emptyProg = noFull();
     out = MergeRows { ok: true, message: String::new(), rows: [], origins: [] };
     idx = emptyMergeIdx();
     for ui in 0..size(units) {
-        unit = &get(*units, ui);
-        rows = rowsOf(&(*unit).program, kind);
-        for ri in 0..size(*rows) {
-            if ri < size(*rows) {
-                row = &get(*rows, ri);
-                i = HashMap::lookup(&idx, &(*row).name, 0 - 1);
-                if i >= 0 && i < size(&out.rows) && i < size(&out.origins) {
-                    existing = &get(out.rows, i);
-                    sameDef = sameRow(&(*existing).tokens, arena, &(*row).tokens, arena);
-                    if !sameDef && (kind = 0 || kind = 1) {
-                        aNorm = eraseLifetimeTokensForLink(&(*existing).tokens);
-                        bNorm = eraseLifetimeTokensForLink(&(*row).tokens);
-                        sameDef = sameRow(&aNorm, arena, &bNorm, arena);
-                    };
-                    if !sameDef && kind = 6 && size(&(*existing).tokens) = 9 && size(&(*row).tokens) = 9 {
-                        okOwn = true;
-                        for ti in 0..9 {
-                            et = &get((*existing).tokens, ti);
-                            rt = &get((*row).tokens, ti);
-                            if (*et).quoted != (*rt).quoted { okOwn = false; }
-                            else if ti = 4 || ti = 6 || ti = 8 {
-                                if stripAllLifetimesFromName(&(*et).text) != stripAllLifetimesFromName(&(*rt).text) { okOwn = false; };
-                            } else if (*et).text != (*rt).text {
-                                okOwn = false;
-                            };
+        u = &get(*units, ui);
+        if (*u).unitIdx >= 0 && (*u).unitIdx < size(input) {
+            unitRef = &get(*input, (*u).unitIdx);
+            prog = (*unitRef).program(cache, ephemeral, &emptyProg);
+            rows = rowsOf(prog, kind);
+            for ri in 0..size(*rows) {
+                if ri < size(*rows) {
+                    row = &get(*rows, ri);
+                    i = HashMap::lookup(&idx, &(*row).name, 0 - 1);
+                    if i >= 0 && i < size(&out.rows) && i < size(&out.origins) {
+                        existing = &get(out.rows, i);
+                        sameDef = if kind = 2 && (*u).arenaBase > 0 {
+                            candToks = shiftPayloadLine(clone((*row).tokens), (*u).arenaBase);
+                            sameRow(&(*existing).tokens, arena, &candToks, arena)
+                        } else {
+                            sameRow(&(*existing).tokens, arena, &(*row).tokens, arena)
                         };
-                        sameDef = okOwn;
+                        if !sameDef && (kind = 0 || kind = 1) {
+                            aNorm = eraseLifetimeTokensForLink(&(*existing).tokens);
+                            bNorm = eraseLifetimeTokensForLink(&(*row).tokens);
+                            sameDef = sameRow(&aNorm, arena, &bNorm, arena);
+                        };
+                        if !sameDef && kind = 6 && size(&(*existing).tokens) = 9 && size(&(*row).tokens) = 9 {
+                            okOwn = true;
+                            for ti in 0..9 {
+                                et = &get((*existing).tokens, ti);
+                                rt = &get((*row).tokens, ti);
+                                if (*et).quoted != (*rt).quoted { okOwn = false; }
+                                else if ti = 4 || ti = 6 || ti = 8 {
+                                    if stripAllLifetimesFromName(&(*et).text) != stripAllLifetimesFromName(&(*rt).text) { okOwn = false; };
+                                } else if (*et).text != (*rt).text {
+                                    okOwn = false;
+                                };
+                            };
+                            sameDef = okOwn;
+                        };
+                        if !sameDef {
+                            msg = collision(what, &(*row).name, &get(out.origins, i), unitRefName(unitRef));
+                            out.ok = false;
+                            out.message = msg;
+                            return out;
+                        };
+                    } else {
+                        idx.insert(clone((*row).name), size(&out.rows));
+                        out.origins.push(unitRefName(unitRef));
+                        if kind = 2 && (*u).arenaBase > 0 {
+                            out.rows.push(FullRecord { name: clone((*row).name), defId: (*row).defId, tokens: shiftPayloadLine(clone((*row).tokens), (*u).arenaBase) });
+                        } else {
+                            out.rows.push(clone(*row));
+                        };
                     };
-                    if !sameDef {
-                        msg = collision(what, &(*row).name, &get(out.origins, i), unitName(unit));
-                        out.ok = false;
-                        out.message = msg;
-                        return out;
-                    };
-                } else {
-                    idx.insert(clone((*row).name), size(&out.rows));
-                    out.origins.push(unitName(unit));
-                    out.rows.push(clone(*row));
                 };
             };
         };
@@ -303,36 +370,41 @@ fn pushTokenGroup(groups: &mut HashMap<String, List<List<Token>>>, key: &String,
 };
 // The facts under its bounds of each function with bounds, from the unit that defines it first: another unit that
 // defines it has the same rows, as it has the same bounded record (mergeRows)
-fn mergeBoundedFacts(units: &List<LinkUnit>) -> MergeRows ~ {
+fn mergeBoundedFacts(cache: &HashMap<String, FullProgram>, ephemeral: &List<FullProgram>, input: &List<LinkUnitRef>, units: &List<NormUnit>) -> MergeRows ~ {
+    emptyProg = noFull();
     out = MergeRows { ok: true, message: String::new(), rows: [], origins: [] };
     seenIdx = emptyMergeIdx(); origins = []; keptGroups = [];
     for ui in 0..size(units) {
-        unit = &get(*units, ui);
-        unitGroups = emptyTokenGroups();
-        for ri in 0..size(&(*unit).program.boundedFacts) {
-            r = &get((*unit).program.boundedFacts, ri);
-            dPush = pushTokenGroup(&mut unitGroups, &(*r).name, clone((*r).tokens));
-        };
-        let emptyRows: List<List<Token>> = [];
-        for bi in 0..size(&(*unit).program.bounded) {
-            b = &get((*unit).program.bounded, bi);
-            rowsRef = unitGroups.lookupRefOr(&(*b).name, &emptyRows);
-            found = HashMap::lookup(&seenIdx, &(*b).name, 0 - 1);
-            if found >= 0 && found < size(&origins) && found < size(&keptGroups) {
-                kept = &get(keptGroups, found);
-                if !sameRowSet(kept, rowsRef) {
-                    msg = collision(String::fromStr("function with bounds"), &(*b).name, &get(origins, found), unitName(unit));
-                    out.ok = false;
-                    out.message = msg;
-                    return out;
-                };
-            } else {
-                seenIdx.insert(clone((*b).name), size(&origins));
-                origins.push(unitName(unit));
-                keptGroups.push(clone(*rowsRef));
-                for ti in 0..size(*rowsRef) {
-                    if ti < size(*rowsRef) {
-                        out.rows.push(FullRecord { name: clone((*b).name), defId: 0 - 1, tokens: clone(*(&get(*rowsRef, ti))) });
+        u = &get(*units, ui);
+        if (*u).unitIdx >= 0 && (*u).unitIdx < size(input) {
+            unitRef = &get(*input, (*u).unitIdx);
+            prog = (*unitRef).program(cache, ephemeral, &emptyProg);
+            unitGroups = emptyTokenGroups();
+            for ri in 0..size(&(*prog).boundedFacts) {
+                r = &get((*prog).boundedFacts, ri);
+                dPush = pushTokenGroup(&mut unitGroups, &(*r).name, clone((*r).tokens));
+            };
+            let emptyRows: List<List<Token>> = [];
+            for bi in 0..size(&(*prog).bounded) {
+                b = &get((*prog).bounded, bi);
+                rowsRef = unitGroups.lookupRefOr(&(*b).name, &emptyRows);
+                found = HashMap::lookup(&seenIdx, &(*b).name, 0 - 1);
+                if found >= 0 && found < size(&origins) && found < size(&keptGroups) {
+                    kept = &get(keptGroups, found);
+                    if !sameRowSet(kept, rowsRef) {
+                        msg = collision(String::fromStr("function with bounds"), &(*b).name, &get(origins, found), unitRefName(unitRef));
+                        out.ok = false;
+                        out.message = msg;
+                        return out;
+                    };
+                } else {
+                    seenIdx.insert(clone((*b).name), size(&origins));
+                    origins.push(unitRefName(unitRef));
+                    keptGroups.push(clone(*rowsRef));
+                    for ti in 0..size(*rowsRef) {
+                        if ti < size(*rowsRef) {
+                            out.rows.push(FullRecord { name: clone((*b).name), defId: 0 - 1, tokens: clone(*(&get(*rowsRef, ti))) });
+                        };
                     };
                 };
             };
@@ -342,82 +414,109 @@ fn mergeBoundedFacts(units: &List<LinkUnit>) -> MergeRows ~ {
 };
 struct MergeFns { pub ok: Bool, pub message: String, pub functions: List<FullFunction>, pub renames: List<EnvEntry> };
 impl Clone for MergeFns { };
-fn mergeFunctions(units: &List<LinkUnit>, mapping: &List<Int>, default: Int, arena: &List<AstNode>, shared: &List<List<Token>>) -> MergeFns ~ {
-    out = MergeFns { ok: true, message: String::new(), functions: [], renames: [] }; origins = [];
+fn mergeFunctions(cache: &HashMap<String, FullProgram>, ephemeral: &List<FullProgram>, input: &List<LinkUnitRef>, units: &List<NormUnit>, mapping: &List<Int>, default: Int, arena: &List<AstNode>, shared: &List<List<Token>>, expectedFns: Int) -> MergeFns ~ {
+    emptyProg = noFull();
+    fnCap = if expectedFns > 0 { expectedFns } else { 0 };
+    out = MergeFns { ok: true, message: String::new(), functions: List::withCapacity(fnCap), renames: [] }; origins = [];
     index = emptyMergeIdx();
     externIndex = emptyMergeIdx();
     for ui in 0..size(units) {
-        unit = &get(*units, ui);
-        for fi in 0..size(&(*unit).program.functions) {
-            f = &get((*unit).program.functions, fi);
-            fun = completeFunction(clone(*f), mapping, default, false); n = textAt(&fun.header, 1);
-            if fun.meta.kind = FnKind::ExternFn {
-                sym = clone(fun.meta.externSymbol);
-                ei = HashMap::lookup(&externIndex, &sym, 0 - 1);
-                if ei >= 0 && ei < size(&out.functions) && ei < size(&origins) {
-                    existing = &get(out.functions, ei);
-                    if !sameExtern(existing, &fun, arena) {
-                        display = "extern fn ".concatString(&sym);
-                        return MergeFns { ok: false, message: collision(String::fromStr("function"), &display, &get(origins, ei), unitName(unit)), ..out };
-                    };
-                    existingName = textAt(&(*existing).header, 1);
-                    if n != existingName {
-                        out.renames.push(EnvEntry { name: clone(n), value: [name(existingName)] });
+        u = &get(*units, ui);
+        if (*u).unitIdx >= 0 && (*u).unitIdx < size(input) {
+            unitRef = &get(*input, (*u).unitIdx);
+            prog = (*unitRef).program(cache, ephemeral, &emptyProg);
+            envCap = if (*u).envLen > 0 { (*u).envLen } else { 0 };
+            let unitEnvMap: List<Int> = List::withCapacity(envCap);
+            for ei0 in 0..envCap {
+                gIdx = (*u).envBase + ei0;
+                mapped = if gIdx >= 0 && gIdx < size(mapping) { get(mapping, gIdx) } else { default };
+                unitEnvMap.push(mapped);
+            };
+            for fi in 0..size(&(*prog).functions) {
+                f = &get((*prog).functions, fi);
+                fun = completeFunction(shiftFunctionPayloads(clone(*f), (*u).arenaBase), &unitEnvMap, default, false);
+                n = textAt(&fun.header, 1);
+                if fun.meta.kind = FnKind::ExternFn {
+                    sym = clone(fun.meta.externSymbol);
+                    ei = HashMap::lookup(&externIndex, &sym, 0 - 1);
+                    if ei >= 0 && ei < size(&out.functions) && ei < size(&origins) {
+                        existing = &get(out.functions, ei);
+                        if !sameExtern(existing, &fun, arena) {
+                            display = "extern fn ".concatString(&sym);
+                            return MergeFns { ok: false, message: collision(String::fromStr("function"), &display, &get(origins, ei), unitRefName(unitRef)), functions: [], renames: [] };
+                        };
+                        existingName = textAt(&(*existing).header, 1);
+                        if n != existingName {
+                            out.renames.push(EnvEntry { name: clone(n), value: [name(existingName)] });
+                        };
+                    } else {
+                        i = HashMap::lookup(&index, &n, 0 - 1);
+                        if i >= 0 && i < size(&out.functions) && i < size(&origins) {
+                            display = "extern fn ".concatString(&sym);
+                            return MergeFns { ok: false, message: collision(String::fromStr("function"), &display, &get(origins, i), unitRefName(unitRef)), functions: [], renames: [] };
+                        };
+                        idx = size(&out.functions);
+                        index.insert(clone(n), idx);
+                        externIndex.insert(sym, idx);
+                        origins.push(unitRefName(unitRef)); out.functions.push(fun);
                     };
                 } else {
                     i = HashMap::lookup(&index, &n, 0 - 1);
                     if i >= 0 && i < size(&out.functions) && i < size(&origins) {
-                        display = "extern fn ".concatString(&sym);
-                        return MergeFns { ok: false, message: collision(String::fromStr("function"), &display, &get(origins, i), unitName(unit)), ..out };
+                        existing = &get(out.functions, i);
+                        same = (*existing).meta.kind != FnKind::ExternFn && sameFunction(existing, arena, &fun, arena, shared, shared, true);
+                        if !same {
+                            return MergeFns { ok: false, message: collision(String::fromStr("function"), &n, &get(origins, i), unitRefName(unitRef)), functions: [], renames: [] };
+                        };
+                    } else {
+                        index.insert(clone(n), size(&out.functions));
+                        origins.push(unitRefName(unitRef)); out.functions.push(fun);
                     };
-                    idx = size(&out.functions);
-                    index.insert(clone(n), idx);
-                    externIndex.insert(sym, idx);
-                    origins.push(unitName(unit)); out.functions.push(fun);
-                };
-            } else {
-                i = HashMap::lookup(&index, &n, 0 - 1);
-                if i >= 0 && i < size(&out.functions) && i < size(&origins) {
-                    existing = &get(out.functions, i);
-                    same = (*existing).meta.kind != FnKind::ExternFn && sameFunction(existing, arena, &fun, arena, shared, shared, true);
-                    if !same {
-                        return MergeFns { ok: false, message: collision(String::fromStr("function"), &n, &get(origins, i), unitName(unit)), ..out };
-                    };
-                } else {
-                    index.insert(clone(n), size(&out.functions));
-                    origins.push(unitName(unit)); out.functions.push(fun);
                 };
             };
         };
     };
     return out;
 };
-fn prependGhosts(root: FullFunction, units: &List<LinkUnit>) -> FullFunction ~ {
+fn prependGhosts(root: FullFunction, cache: &HashMap<String, FullProgram>, ephemeral: &List<FullProgram>, input: &List<LinkUnitRef>, units: &List<NormUnit>) -> FullFunction ~ {
+    emptyProg = noFull();
     ghosts = []; count = size(units);
     if count > 0 {
         for i in 0..count - 1 {
             u = &get(*units, i);
-            for bi in 0..size(&(*u).program.entry.blocks) {
-                b = &get((*u).program.entry.blocks, bi);
-                for ri in 0..size(&(*b).lines) {
-                    row = &get((*b).lines, ri);
-                    if wordIs(row, 0, "ghost") { ghosts.push(clone(*row)); };
+            if (*u).unitIdx >= 0 && (*u).unitIdx < size(input) {
+                prog = get(*input, (*u).unitIdx).program(cache, ephemeral, &emptyProg);
+                gEnvCap = if (*u).envLen > 0 { (*u).envLen } else { 0 };
+                let envShift: List<Int> = List::withCapacity(gEnvCap);
+                for ej in 0..gEnvCap { envShift.push((*u).envBase + ej); };
+                for bi in 0..size(&(*prog).entry.blocks) {
+                    b = &get((*prog).entry.blocks, bi);
+                    for ri in 0..size(&(*b).lines) {
+                        row = &get((*b).lines, ri);
+                        if wordIs(row, 0, "ghost") {
+                            shifted = shiftPayloadLine(clone(*row), (*u).arenaBase);
+                            ghosts.push(mapEnvReference(shifted, &envShift, 0 - 1));
+                        };
+                    };
                 };
             };
         };
     };
-    blocks = [];
-    for bi in 0..size(&root.blocks) {
-        b = &get(root.blocks, bi);
-        block = clone(*b);
-        if (*b).id = 0 {
+    if size(&ghosts) = 0 { return root; };
+    blocks = mem::replace(&mut root.blocks, []);
+    nBlocks = size(&blocks);
+    for bi in 0..nBlocks [{ affirm size(blocks) = nBlocks; }] {
+        if get(&blocks, bi).id = 0 {
+            (blocks2, blk) = listReplace(blocks, bi, FullBlock { id: 0, lines: [] });
+            blocks = blocks2;
             rows = clone(ghosts);
-            for ri in 0..size(&(*b).lines) { rows.push(clone(*(&get((*b).lines, ri)))); };
-            block = FullBlock { lines: rows, ..block };
+            for ri in 0..size(&blk.lines) { rows.push(clone(*(&get(blk.lines, ri)))); };
+            blk.lines = rows;
+            blocks.set(bi, blk);
         };
-        blocks.push(block);
     };
-    return FullFunction { blocks: blocks, ..root };
+    root.blocks = blocks;
+    return root;
 };
 fn linkPrograms(cache: &HashMap<String, FullProgram>, ephemeral: &List<FullProgram>, input: &List<LinkUnitRef>) -> Linked ~ {
     if size(input) = 0 { return failedLink(String::fromStr("link error: no modules to link")); };
@@ -453,74 +552,42 @@ fn linkPrograms(cache: &HashMap<String, FullProgram>, ephemeral: &List<FullProgr
             keepIndices.push(ui);
         };
     };
-    nodes = []; shared = []; globalUnits = [];
+    nodes = []; shared = [];
+    let normUnits: List<NormUnit> = List::withCapacity(size(&keepIndices));
     for ki in 0..size(&keepIndices) {
         ui = get(&keepIndices, ki);
         if ui >= 0 && ui < size(input) {
             unit = &get(*input, ui);
             prog = (*unit).program(cache, ephemeral, &emptyProg);
-            shift = []; base = size(&nodes);
-            for i in 0..size(&(*prog).arena) { shift.push(base + i); };
-            for ni in 0..size(&(*prog).arena) {
-                if ni < size(&(*prog).arena) { nodes.push(remapNode(clone(*(&get((*prog).arena, ni))), &shift)); };
+            base = size(&nodes);
+            uArenaLen = size(&(*prog).arena);
+            if base = 0 {
+                for ni in 0..uArenaLen {
+                    if ni < size(&(*prog).arena) { nodes.push(clone(*(&get((*prog).arena, ni)))); };
+                };
+            } else {
+                shift = List::withCapacity(uArenaLen);
+                for i in 0..uArenaLen { shift.push(base + i); };
+                for ni in 0..uArenaLen {
+                    if ni < size(&(*prog).arena) { nodes.push(remapNode(&get((*prog).arena, ni), &shift)); };
+                };
             };
-            envShift = []; envBase = size(&shared);
-            for i in 0..size(&(*prog).shared) { envShift.push(envBase + i); };
-            for si in 0..size(&(*prog).shared) {
+            envBase = size(&shared);
+            uSharedLen = size(&(*prog).shared);
+            for si in 0..uSharedLen {
                 if si < size(&(*prog).shared) { shared.push(clone(*(&get((*prog).shared, si)))); };
             };
-            invs = [];
-            for ii in 0..size(&(*prog).invariants) {
-                if ii < size(&(*prog).invariants) {
-                    row = &get((*prog).invariants, ii);
-                    invs.push(FullRecord { name: clone((*row).name), defId: (*row).defId, tokens: mapPayloadLine(clone((*row).tokens), &shift) });
-                };
-            };
-            fns = [];
-            for fi in 0..size(&(*prog).functions) {
-                if fi < size(&(*prog).functions) {
-                    f0 = mapFunctionPayloads(clone(*(&get((*prog).functions, fi))), &shift);
-                    fns.push(mapFunctionEnvRefs(f0, &envShift, 0 - 1, false));
-                };
-            };
-            tr = [];
-            for ti in 0..size(&(*prog).trailer) {
-                if ti < size(&(*prog).trailer) {
-                    row = &get((*prog).trailer, ti);
-                    tr.push(mapPayloadLine(clone(*row), &shift));
-                };
-            };
-            ent = mapFunctionEnvRefs(mapFunctionPayloads(clone((*prog).entry), &shift), &envShift, 0 - 1, false);
-            p = FullProgram {
-                defs: clone((*prog).defs),
-                types: clone((*prog).types),
-                functions: fns,
-                entry: ent,
-                generics: clone((*prog).generics),
-                invariants: invs,
-                bounded: clone((*prog).bounded),
-                boundedFacts: clone((*prog).boundedFacts),
-                instances: clone((*prog).instances),
-                ghostTypes: clone((*prog).ghostTypes),
-                ghostFns: clone((*prog).ghostFns),
-                assocTypes: clone((*prog).assocTypes),
-                ownedElems: clone((*prog).ownedElems),
-                ownership: clone((*prog).ownership),
-                checked: (*prog).checked,
-                trailer: tr,
-                arena: [],
-                shared: []
-            };
-            globalUnits.push(LinkUnit { pkg: clone((*unit).pkg), modu: clone((*unit).modu), hasModule: (*unit).hasModule, program: p });
+            normUnits.push(NormUnit { unitIdx: ui, arenaBase: base, envBase: envBase, envLen: uSharedLen });
         };
     };
-    return linkNormalized(&globalUnits, nodes, shared);
+    return linkNormalized(cache, ephemeral, input, &normUnits, nodes, shared);
 };
 fn remapDefRef(unitMap: &List<Int>, oldId: Int) -> Int ~ {
     if oldId < 0 || oldId >= size(unitMap) { return 0 - 1; };
     return get(unitMap, oldId);
 };
-fn mergeDefTables(units: &List<LinkUnit>) -> List<DefEntry> ~ {
+fn mergeDefTables(cache: &HashMap<String, FullProgram>, ephemeral: &List<FullProgram>, input: &List<LinkUnitRef>, units: &List<NormUnit>) -> List<DefEntry> ~ {
+    emptyProg = noFull();
     let defs: List<DefEntry> = [];
     let unitMaps: List<List<Int>> = [];
     let externBySym: HashMap<String, Int> = HashMap::new();
@@ -528,66 +595,69 @@ fn mergeDefTables(units: &List<LinkUnit>) -> List<DefEntry> ~ {
     rootIdx = size(units) - 1;
     // Pass 1: assign dense whole-program DefIds in deterministic (unitOrder, defIdx) order.
     for u in 0..size(units) {
-        unit = &get(*units, u);
+        nu = &get(*units, u);
         let umap: List<Int> = [];
-        for d in &(*unit).program.defs {
-            gid = 0 - 1;
-            if d.kind = DefKind::ExternFn && size(&d.externSymbol.bytes) > 0 {
-                gid = HashMap::lookup(&externBySym, &d.externSymbol, 0 - 1);
-            };
-            key = String { bytes: List::withCapacity(size(&d.canonicalName.bytes) + 3) };
-            dk0 = key.pushStr(&d.canonicalName);
-            dk1 = key.pushByte(toByte(35));
-            dk2 = pushIntDigits(&mut key, defKindTag(d.kind));
-            if gid < 0 {
-                gid = HashMap::lookup(&byKey, &key, 0 - 1);
-            };
-            if gid >= 0 && gid < size(&defs) {
-                cur = clone(get(&defs, gid));
-                // Prefer the root unit's Entry metadata, or a definition with a real span/attrs over a stub.
-                preferNew = (d.kind = DefKind::Entry && u = rootIdx)
-                    || (cur.span.line <= 0 && d.span.line > 0);
-                if preferNew {
-                    newLang = if d.langItem is Option::Some { d.langItem } else { cur.langItem };
-                    defs.set(gid, DefEntry {
-                        id: gid,
-                        owner: cur.owner,
-                        traitDef: cur.traitDef,
-                        targetDef: cur.targetDef,
-                        originDef: cur.originDef,
-                        isGhost: cur.isGhost || d.isGhost,
-                        isGeneric: cur.isGeneric || d.isGeneric,
-                        isCovered: cur.isCovered || d.isCovered,
-                        langItem: newLang,
-                        ..clone(d)
-                    });
-                } else {
-                    newAttrs = if size(&cur.attrs) = 0 && size(&d.attrs) > 0 { clone(d.attrs) } else { cur.attrs };
-                    newLang = if cur.langItem is Option::Some { cur.langItem } else { d.langItem };
-                    newPkg = if size(&cur.pkg.bytes) = 0 && size(&d.pkg.bytes) > 0 { clone(d.pkg) } else { cur.pkg };
-                    newModu = if size(&cur.modu.bytes) = 0 && size(&d.modu.bytes) > 0 { clone(d.modu) } else { cur.modu };
-                    newStem = if size(&cur.fileStem.bytes) = 0 && size(&d.fileStem.bytes) > 0 { clone(d.fileStem) } else { cur.fileStem };
-                    defs.set(gid, DefEntry {
-                        pkg: newPkg,
-                        modu: newModu,
-                        fileStem: newStem,
-                        attrs: newAttrs,
-                        isGhost: cur.isGhost || d.isGhost,
-                        isGeneric: cur.isGeneric || d.isGeneric,
-                        isCovered: cur.isCovered || d.isCovered,
-                        langItem: newLang,
-                        ..cur
-                    });
-                };
-                umap.push(gid);
-            } else {
-                gid = size(&defs);
-                defs.push(DefEntry { id: gid, owner: 0 - 1, traitDef: 0 - 1, targetDef: 0 - 1, originDef: 0 - 1, ..clone(d) });
-                byKey.insert(key, gid);
+        if (*nu).unitIdx >= 0 && (*nu).unitIdx < size(input) {
+            prog = get(*input, (*nu).unitIdx).program(cache, ephemeral, &emptyProg);
+            for d in &(*prog).defs {
+                gid = 0 - 1;
                 if d.kind = DefKind::ExternFn && size(&d.externSymbol.bytes) > 0 {
-                    externBySym.insert(clone(d.externSymbol), gid);
+                    gid = HashMap::lookup(&externBySym, &d.externSymbol, 0 - 1);
                 };
-                umap.push(gid);
+                key = String { bytes: List::withCapacity(size(&d.canonicalName.bytes) + 3) };
+                dk0 = key.pushStr(&d.canonicalName);
+                dk1 = key.pushByte(toByte(35));
+                dk2 = pushIntDigits(&mut key, defKindTag(d.kind));
+                if gid < 0 {
+                    gid = HashMap::lookup(&byKey, &key, 0 - 1);
+                };
+                if gid >= 0 && gid < size(&defs) {
+                    cur = clone(get(&defs, gid));
+                    // Prefer the root unit's Entry metadata, or a definition with a real span/attrs over a stub.
+                    preferNew = (d.kind = DefKind::Entry && u = rootIdx)
+                        || (cur.span.line <= 0 && d.span.line > 0);
+                    if preferNew {
+                        newLang = if d.langItem is Option::Some { d.langItem } else { cur.langItem };
+                        defs.set(gid, DefEntry {
+                            id: gid,
+                            owner: cur.owner,
+                            traitDef: cur.traitDef,
+                            targetDef: cur.targetDef,
+                            originDef: cur.originDef,
+                            isGhost: cur.isGhost || d.isGhost,
+                            isGeneric: cur.isGeneric || d.isGeneric,
+                            isCovered: cur.isCovered || d.isCovered,
+                            langItem: newLang,
+                            ..clone(d)
+                        });
+                    } else {
+                        newAttrs = if size(&cur.attrs) = 0 && size(&d.attrs) > 0 { clone(d.attrs) } else { cur.attrs };
+                        newLang = if cur.langItem is Option::Some { cur.langItem } else { d.langItem };
+                        newPkg = if size(&cur.pkg.bytes) = 0 && size(&d.pkg.bytes) > 0 { clone(d.pkg) } else { cur.pkg };
+                        newModu = if size(&cur.modu.bytes) = 0 && size(&d.modu.bytes) > 0 { clone(d.modu) } else { cur.modu };
+                        newStem = if size(&cur.fileStem.bytes) = 0 && size(&d.fileStem.bytes) > 0 { clone(d.fileStem) } else { cur.fileStem };
+                        defs.set(gid, DefEntry {
+                            pkg: newPkg,
+                            modu: newModu,
+                            fileStem: newStem,
+                            attrs: newAttrs,
+                            isGhost: cur.isGhost || d.isGhost,
+                            isGeneric: cur.isGeneric || d.isGeneric,
+                            isCovered: cur.isCovered || d.isCovered,
+                            langItem: newLang,
+                            ..cur
+                        });
+                    };
+                    umap.push(gid);
+                } else {
+                    gid = size(&defs);
+                    defs.push(DefEntry { id: gid, owner: 0 - 1, traitDef: 0 - 1, targetDef: 0 - 1, originDef: 0 - 1, ..clone(d) });
+                    byKey.insert(key, gid);
+                    if d.kind = DefKind::ExternFn && size(&d.externSymbol.bytes) > 0 {
+                        externBySym.insert(clone(d.externSymbol), gid);
+                    };
+                    umap.push(gid);
+                };
             };
         };
         unitMaps.push(umap);
@@ -595,21 +665,24 @@ fn mergeDefTables(units: &List<LinkUnit>) -> List<DefEntry> ~ {
     // Pass 2: remap owner / traitDef / targetDef / originDef across all merged entries into dense 0..M-1.
     for u in 0..size(units) {
         if u < size(&unitMaps) {
-            unit = &get(*units, u);
-            umap = &get(unitMaps, u);
-            for j in 0..size(&(*unit).program.defs) {
-                if j < size(umap) {
-                    d = &get((*unit).program.defs, j);
-                    gid = get(umap, j);
-                    if gid >= 0 && gid < size(&defs) {
-                        curRef = &get(defs, gid);
-                        newOwner = if (*curRef).owner >= 0 { (*curRef).owner } else { remapDefRef(umap, (*d).owner) };
-                        newTrait = if (*curRef).traitDef >= 0 { (*curRef).traitDef } else { remapDefRef(umap, (*d).traitDef) };
-                        newTarget = if (*curRef).targetDef >= 0 { (*curRef).targetDef } else { remapDefRef(umap, (*d).targetDef) };
-                        newOrigin = if (*curRef).originDef >= 0 { (*curRef).originDef } else { remapDefRef(umap, (*d).originDef) };
-                        if newOwner != (*curRef).owner || newTrait != (*curRef).traitDef || newTarget != (*curRef).targetDef || newOrigin != (*curRef).originDef {
-                            cur = clone(*curRef);
-                            defs.set(gid, DefEntry { owner: newOwner, traitDef: newTrait, targetDef: newTarget, originDef: newOrigin, ..cur });
+            nu = &get(*units, u);
+            if (*nu).unitIdx >= 0 && (*nu).unitIdx < size(input) {
+                prog = get(*input, (*nu).unitIdx).program(cache, ephemeral, &emptyProg);
+                umap = &get(unitMaps, u);
+                for j in 0..size(&(*prog).defs) {
+                    if j < size(umap) {
+                        d = &get((*prog).defs, j);
+                        gid = get(umap, j);
+                        if gid >= 0 && gid < size(&defs) {
+                            curRef = &get(defs, gid);
+                            newOwner = if (*curRef).owner >= 0 { (*curRef).owner } else { remapDefRef(umap, (*d).owner) };
+                            newTrait = if (*curRef).traitDef >= 0 { (*curRef).traitDef } else { remapDefRef(umap, (*d).traitDef) };
+                            newTarget = if (*curRef).targetDef >= 0 { (*curRef).targetDef } else { remapDefRef(umap, (*d).targetDef) };
+                            newOrigin = if (*curRef).originDef >= 0 { (*curRef).originDef } else { remapDefRef(umap, (*d).originDef) };
+                            if newOwner != (*curRef).owner || newTrait != (*curRef).traitDef || newTarget != (*curRef).targetDef || newOrigin != (*curRef).originDef {
+                                cur = clone(*curRef);
+                                defs.set(gid, DefEntry { owner: newOwner, traitDef: newTrait, targetDef: newTarget, originDef: newOrigin, ..cur });
+                            };
                         };
                     };
                 };
@@ -619,35 +692,53 @@ fn mergeDefTables(units: &List<LinkUnit>) -> List<DefEntry> ~ {
     return defs;
 };
 fn tagRecordsWithDefs(rows: List<FullRecord>, idx: &HashMap<String, Int>, fallback: &HashMap<String, Int>) -> List<FullRecord> ~ {
-    let out: List<FullRecord> = [];
-    for r in &rows {
+    n = size(&rows);
+    for i in 0..n [{ affirm size(rows) = n; }] {
+        (rows2, r) = listReplace(rows, i, FullRecord { name: String::new(), defId: 0 - 1, tokens: [] });
+        rows = rows2;
         did = HashMap::lookup(idx, &r.name, 0 - 1);
         if did < 0 { did = HashMap::lookup(fallback, &r.name, 0 - 1); };
-        out.push(FullRecord { defId: did, ..clone(r) });
+        r.defId = did;
+        rows.set(i, r);
     };
-    return out;
+    return rows;
 };
 fn tagFunctionWithDefs(fun: FullFunction, fnIdx: &HashMap<String, Int>) -> FullFunction ~ {
     fname = textAt(&fun.header, 1);
     did = HashMap::lookup(fnIdx, &fname, 0 - 1);
-    m = FnMeta { defId: did, ..fun.meta };
-    return FullFunction { defId: did, meta: m, ..fun };
+    fun.defId = did;
+    fun.meta.defId = did;
+    return fun;
+};
+fn tagFunctionsWithDefsInPlace(fns: List<FullFunction>, fnIdx: &HashMap<String, Int>) -> List<FullFunction> ~ {
+    n = size(&fns);
+    for i in 0..n [{ affirm size(fns) = n; }] {
+        (fns2, f) = listReplace(fns, i, noFunction());
+        fns = fns2;
+        f = tagFunctionWithDefs(f, fnIdx);
+        fns.set(i, f);
+    };
+    return fns;
 };
 
-fn mergeTrailerNameRow<'a>(units: &List<LinkUnit>, idx: Int, label: Str<'a>) -> List<Token> ~ {
+fn mergeTrailerNameRow<'a>(cache: &HashMap<String, FullProgram>, ephemeral: &List<FullProgram>, input: &List<LinkUnitRef>, units: &List<NormUnit>, idx: Int, label: Str<'a>) -> List<Token> ~ {
+    emptyProg = noFull();
     seen = HashSet::new();
     raw = [];
     for ui in 0..size(units) {
-        unit = &get(units, ui);
-        if idx >= 0 && idx < size(&(*unit).program.trailer) {
-            row = &get((*unit).program.trailer, idx);
-            if size(row) >= 2 && wordIs(row, 0, label) {
-                for j in 2..size(row) {
-                    tok = &get(*row, j);
-                    nm = &(*tok).text;
-                    if !HashSet::contains(&seen, nm) {
-                        seen.insert(clone(*nm));
-                        raw.push(clone(*nm));
+        u = &get(*units, ui);
+        if (*u).unitIdx >= 0 && (*u).unitIdx < size(input) {
+            prog = get(*input, (*u).unitIdx).program(cache, ephemeral, &emptyProg);
+            if idx >= 0 && idx < size(&(*prog).trailer) {
+                row = &get((*prog).trailer, idx);
+                if size(row) >= 2 && wordIs(row, 0, label) {
+                    for j in 2..size(row) {
+                        tok = &get(*row, j);
+                        nm = &(*tok).text;
+                        if !HashSet::contains(&seen, nm) {
+                            seen.insert(clone(*nm));
+                            raw.push(clone(*nm));
+                        };
                     };
                 };
             };
@@ -665,93 +756,131 @@ fn mergeTrailerNameRow<'a>(units: &List<LinkUnit>, idx: Int, label: Str<'a>) -> 
     return out;
 };
 
-fn mergeTrailer(units: &List<LinkUnit>, rootTrailer: &List<List<Token>>) -> List<List<Token>> ~ {
-    if size(rootTrailer) != 7 { return clone(*rootTrailer); };
+fn mergeTrailer(cache: &HashMap<String, FullProgram>, ephemeral: &List<FullProgram>, input: &List<LinkUnitRef>, units: &List<NormUnit>, rootTrailer: &List<List<Token>>, rootArenaBase: Int) -> List<List<Token>> ~ {
+    if size(rootTrailer) != 7 {
+        tr = [];
+        for ti in 0..size(rootTrailer) {
+            tr.push(shiftPayloadLine(clone(*(&get(*rootTrailer, ti))), rootArenaBase));
+        };
+        return tr;
+    };
     r3 = &get(rootTrailer, 3);
     r4 = &get(rootTrailer, 4);
     r5 = &get(rootTrailer, 5);
     r6 = &get(rootTrailer, 6);
     out = [
-        mergeTrailerNameRow(units, 0, "copies"),
-        mergeTrailerNameRow(units, 1, "linear"),
-        mergeTrailerNameRow(units, 2, "drops"),
-        clone(*r3),
-        clone(*r4),
-        clone(*r5),
-        clone(*r6),
+        mergeTrailerNameRow(cache, ephemeral, input, units, 0, "copies"),
+        mergeTrailerNameRow(cache, ephemeral, input, units, 1, "linear"),
+        mergeTrailerNameRow(cache, ephemeral, input, units, 2, "drops"),
+        shiftPayloadLine(clone(*r3), rootArenaBase),
+        shiftPayloadLine(clone(*r4), rootArenaBase),
+        shiftPayloadLine(clone(*r5), rootArenaBase),
+        shiftPayloadLine(clone(*r6), rootArenaBase),
     ];
     return out;
 };
 
-fn checkCrossUnitLangItems(units: &List<LinkUnit>) -> String ~ {
+fn checkCrossUnitLangItems(cache: &HashMap<String, FullProgram>, ephemeral: &List<FullProgram>, input: &List<LinkUnitRef>, units: &List<NormUnit>) -> String ~ {
+    emptyProg = noFull();
     let byLang: HashMap<Int, String> = HashMap::new();
     let byName: HashMap<String, Int> = HashMap::new();
-    for u in units {
-        for d in &u.program.defs {
-            if d.originDef < 0 && d.langItem is Option::Some {
-                li = (d.langItem as Option::Some).value;
-                t = langItemTag(li);
-                idx = byLang.lookupIndex(&t);
-                if idx >= 0 {
-                    prev = byLang.valueRefAt(idx);
-                    if *prev != d.canonicalName {
-                        aname = langItemAttrName(li);
-                        return "duplicate @lang(\"".concat(aname).concatStr("\") definition: ").concat(prev).concatStr(" and ").concat(&d.canonicalName);
+    for ui in 0..size(units) {
+        u = &get(*units, ui);
+        if (*u).unitIdx >= 0 && (*u).unitIdx < size(input) {
+            prog = get(*input, (*u).unitIdx).program(cache, ephemeral, &emptyProg);
+            for d in &(*prog).defs {
+                if d.originDef < 0 && d.langItem is Option::Some {
+                    li = (d.langItem as Option::Some).value;
+                    t = langItemTag(li);
+                    idx = byLang.lookupIndex(&t);
+                    if idx >= 0 {
+                        prev = byLang.valueRefAt(idx);
+                        if *prev != d.canonicalName {
+                            aname = langItemAttrName(li);
+                            return "duplicate @lang(\"".concat(aname).concatStr("\") definition: ").concat(prev).concatStr(" and ").concat(&d.canonicalName);
+                        };
+                    } else {
+                        byLang.insert(t, clone(d.canonicalName));
                     };
-                } else {
-                    byLang.insert(t, clone(d.canonicalName));
-                };
-                nidx = byName.lookupIndex(&d.canonicalName);
-                if nidx >= 0 {
-                    if *byName.valueRefAt(nidx) != t {
-                        return "conflicting @lang items for ".concatString(&d.canonicalName);
+                    nidx = byName.lookupIndex(&d.canonicalName);
+                    if nidx >= 0 {
+                        if *byName.valueRefAt(nidx) != t {
+                            return "conflicting @lang items for ".concatString(&d.canonicalName);
+                        };
+                    } else {
+                        byName.insert(clone(d.canonicalName), t);
                     };
-                } else {
-                    byName.insert(clone(d.canonicalName), t);
                 };
             };
         };
     };
     return String::new();
 };
-fn linkNormalized(units: &List<LinkUnit>, nodes: List<AstNode>, shared: List<List<Token>>) -> Linked ~ {
-    langErr = checkCrossUnitLangItems(units);
+fn renameFunctionsInPlace(fns: List<FullFunction>, renames: &List<EnvEntry>) -> List<FullFunction> ~ {
+    nMf = size(&fns);
+    for ri in 0..nMf [{ affirm size(fns) = nMf; }] {
+        (fns2, mf) = listReplace(fns, ri, noFunction());
+        fns = fns2;
+        fns.set(ri, renameFunction(mf, renames));
+    };
+    return fns;
+};
+fn buildRootEntry(
+    cache: &HashMap<String, FullProgram>,
+    ephemeral: &List<FullProgram>,
+    input: &List<LinkUnitRef>,
+    units: &List<NormUnit>,
+    rootNu: &NormUnit,
+    root: &FullProgram,
+    mapping: &List<Int>,
+    emptyEnv: Int,
+    renames: &List<EnvEntry>,
+    defFnIdx: &HashMap<String, Int>
+) -> FullFunction ~ {
+    rEnvCap = if (*rootNu).envLen > 0 { (*rootNu).envLen } else { 0 };
+    let rootEnvShift: List<Int> = List::withCapacity(rEnvCap);
+    for rej in 0..rEnvCap { rootEnvShift.push((*rootNu).envBase + rej); };
+    rootEntryNorm = mapFunctionEnvRefs(shiftFunctionPayloads(clone((*root).entry), (*rootNu).arenaBase), &rootEnvShift, 0 - 1, false);
+    entry = completeFunction(prependGhosts(rootEntryNorm, cache, ephemeral, input, units), mapping, emptyEnv, true);
+    if size(renames) > 0 { entry = renameFunction(entry, renames); };
+    return tagFunctionWithDefs(entry, defFnIdx);
+};
+fn linkNormalized(cache: &HashMap<String, FullProgram>, ephemeral: &List<FullProgram>, input: &List<LinkUnitRef>, units: &List<NormUnit>, nodes: List<AstNode>, shared: List<List<Token>>) -> Linked ~ {
+    emptyProg = noFull();
+    langErr = checkCrossUnitLangItems(cache, ephemeral, input, units);
     if size(&langErr.bytes) > 0 { return failedLink(langErr); };
-    mergedDefs = mergeDefTables(units);
+    mergedDefs = mergeDefTables(cache, ephemeral, input, units);
     langRes = buildLangItems(&mergedDefs);
     if !langRes.ok { return failedLink(langRes.msg); };
     defTypeIdx = defTypeIndexMap(&mergedDefs);
     defFnIdx = defFnIndexMap(&mergedDefs);
     defAllIdx = defAllIndexMap(&mergedDefs);
-    types = mergeRows(String::fromStr("type"), units, &nodes, 0); if !types.ok { return failedLink(types.message); };
-    globals = globalsOf(units); completion = completeShared(shared, &globals);
-    functions = mergeFunctions(units, &completion.mapping, completion.empty, &nodes, &completion.tables); if !functions.ok { return failedLink(functions.message); };
+    types = mergeRows(String::fromStr("type"), cache, ephemeral, input, units, &nodes, 0); if !types.ok { return failedLink(types.message); };
+    globals = globalsOf(cache, ephemeral, input, units); completion = completeShared(shared, &globals);
+    functions = mergeFunctions(cache, ephemeral, input, units, &completion.mapping, completion.empty, &nodes, &completion.tables, size(&globals)); if !functions.ok { return failedLink(functions.message); };
     mergedFns = functions.functions;
     mergedShared = completion.tables;
     if size(&functions.renames) > 0 {
-        renamedFns = [];
-        for mf in &mergedFns { renamedFns.push(renameFunction(clone(mf), &functions.renames)); };
-        mergedFns = renamedFns;
+        mergedFns = renameFunctionsInPlace(mergedFns, &functions.renames);
         renamedShared = [];
         for st in &mergedShared { renamedShared.push(renameTokens(clone(st), &functions.renames)); };
         mergedShared = renamedShared;
     };
-    let taggedFns: List<FullFunction> = [];
-    for mf in &mergedFns { taggedFns.push(tagFunctionWithDefs(clone(mf), &defFnIdx)); };
-    generics = mergeRows(String::fromStr("generic struct"), units, &nodes, 1); if !generics.ok { return failedLink(generics.message); };
-    invariants = mergeRows(String::fromStr("invariant"), units, &nodes, 2); if !invariants.ok { return failedLink(invariants.message); };
-    bounded = mergeRows(String::fromStr("function with bounds"), units, &nodes, 3); if !bounded.ok { return failedLink(bounded.message); };
-    instances = mergeRows(String::fromStr("copy"), units, &nodes, 4); if !instances.ok { return failedLink(instances.message); };
-    ownership = mergeRows(String::fromStr("ownership facts of a type"), units, &nodes, 6); if !ownership.ok { return failedLink(ownership.message); };
-    ghostTypes = mergeRows(String::fromStr("ghost type"), units, &nodes, 7); if !ghostTypes.ok { return failedLink(ghostTypes.message); };
-    ghostFns = mergeRows(String::fromStr("ghost function"), units, &nodes, 8); if !ghostFns.ok { return failedLink(ghostFns.message); };
-    assocTypes = mergeRows(String::fromStr("associated type"), units, &nodes, 9); if !assocTypes.ok { return failedLink(assocTypes.message); };
-    boundedFacts = mergeBoundedFacts(&units); if !boundedFacts.ok { return failedLink(boundedFacts.message); };
+    taggedFns = tagFunctionsWithDefsInPlace(mergedFns, &defFnIdx);
+    generics = mergeRows(String::fromStr("generic struct"), cache, ephemeral, input, units, &nodes, 1); if !generics.ok { return failedLink(generics.message); };
+    invariants = mergeRows(String::fromStr("invariant"), cache, ephemeral, input, units, &nodes, 2); if !invariants.ok { return failedLink(invariants.message); };
+    bounded = mergeRows(String::fromStr("function with bounds"), cache, ephemeral, input, units, &nodes, 3); if !bounded.ok { return failedLink(bounded.message); };
+    instances = mergeRows(String::fromStr("copy"), cache, ephemeral, input, units, &nodes, 4); if !instances.ok { return failedLink(instances.message); };
+    ownership = mergeRows(String::fromStr("ownership facts of a type"), cache, ephemeral, input, units, &nodes, 6); if !ownership.ok { return failedLink(ownership.message); };
+    ghostTypes = mergeRows(String::fromStr("ghost type"), cache, ephemeral, input, units, &nodes, 7); if !ghostTypes.ok { return failedLink(ghostTypes.message); };
+    ghostFns = mergeRows(String::fromStr("ghost function"), cache, ephemeral, input, units, &nodes, 8); if !ghostFns.ok { return failedLink(ghostFns.message); };
+    assocTypes = mergeRows(String::fromStr("associated type"), cache, ephemeral, input, units, &nodes, 9); if !assocTypes.ok { return failedLink(assocTypes.message); };
+    boundedFacts = mergeBoundedFacts(cache, ephemeral, input, units); if !boundedFacts.ok { return failedLink(boundedFacts.message); };
     if size(units) = 0 { return failedLink(String::fromStr("link error: no modules to link")); };
-    root = &get(units, size(units) - 1).program;
-    entry = completeFunction(prependGhosts(clone((*root).entry), units), &completion.mapping, completion.empty, true);
-    if size(&functions.renames) > 0 { entry = renameFunction(entry, &functions.renames); };
-    entry = tagFunctionWithDefs(entry, &defFnIdx);
-    mergedTrailer = mergeTrailer(units, &(*root).trailer);
+    rootNu = &get(*units, size(units) - 1);
+    if (*rootNu).unitIdx < 0 || (*rootNu).unitIdx >= size(input) { return failedLink(String::fromStr("link error: no modules to link")); };
+    root = get(*input, (*rootNu).unitIdx).program(cache, ephemeral, &emptyProg);
+    entry = buildRootEntry(cache, ephemeral, input, units, rootNu, root, &completion.mapping, completion.empty, &functions.renames, &defFnIdx);
+    mergedTrailer = mergeTrailer(cache, ephemeral, input, units, &(*root).trailer, (*rootNu).arenaBase);
     return Linked { ok: true, message: String::new(), program: FullProgram { defs: mergedDefs, types: tagRecordsWithDefs(types.rows, &defTypeIdx, &defAllIdx), functions: taggedFns, entry: entry, generics: tagRecordsWithDefs(generics.rows, &defTypeIdx, &defAllIdx), invariants: tagRecordsWithDefs(invariants.rows, &defTypeIdx, &defAllIdx), bounded: tagRecordsWithDefs(bounded.rows, &defFnIdx, &defAllIdx), boundedFacts: tagRecordsWithDefs(boundedFacts.rows, &defFnIdx, &defAllIdx), instances: tagRecordsWithDefs(instances.rows, &defAllIdx, &defAllIdx), ghostTypes: tagRecordsWithDefs(ghostTypes.rows, &defTypeIdx, &defAllIdx), ghostFns: tagRecordsWithDefs(ghostFns.rows, &defFnIdx, &defAllIdx), assocTypes: assocTypes.rows, ownedElems: [], ownership: tagRecordsWithDefs(ownership.rows, &defTypeIdx, &defAllIdx), checked: (*root).checked, trailer: mergedTrailer, arena: nodes, shared: mergedShared } };
 };

@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+"""Verify ghost functions and proof contracts are rejected identically across check/llvm/run/build."""
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+TERSUS = Path(sys.argv[1]).resolve()
+REPO = Path(__file__).resolve().parents[2]
+
+
+BROKEN_GHOST_FN = '''ghost fn badLemma(x: Int) -> Int [{ }] [{ affirm return > x; }] {
+    return x;
+};
+fn main() -> Int [{ }] [{ }] {
+    return 0;
+};
+return main();
+'''
+
+BROKEN_GENERIC_GHOST_FN = '''trait Tag { fn tag(self: &Self) -> Int [{ }] [{ affirm return >= 0; }]; };
+impl Tag for Int { fn tag(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] { return 1; }; };
+ghost fn badGenericLemma<T: Tag>(x: T) -> Int [{ }] [{ affirm return > 10; }] {
+    return x.tag();
+};
+fn useIt(v: Int) -> Int [{ }] [{ }] {
+    affirm badGenericLemma(v) >= 0;
+    return v;
+};
+return useIt(3);
+'''
+
+BROKEN_CONTRACT_WITH_GHOST = '''ghost fn doubleVal(x: Int) -> Int [{ }] [{ affirm return = x + x; }] {
+    return x + x;
+};
+fn broken(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return = doubleVal(x) + 1; }] {
+    return x + x;
+};
+return broken(4);
+'''
+
+VALID_GHOST_AND_CONTRACT = '''trait Tag { fn tag(self: &Self) -> Int [{ }] [{ affirm return >= 0; }]; };
+impl Tag for Int { fn tag(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] { return 2; }; };
+ghost fn goodLemma<T: Tag>(x: T) -> Int [{ }] [{ affirm return >= 0; }] {
+    return x.tag();
+};
+fn doublePos(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return >= x; }] {
+    affirm goodLemma(x) >= 0;
+    return x + x;
+};
+return doublePos(21);
+'''
+
+
+def run_cli(args, env, timeout=120):
+    return subprocess.run(
+        [str(TERSUS), *args],
+        cwd=REPO,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=timeout,
+    )
+
+
+def assert_rejected_all_modes(name, source, tmp, env):
+    src = tmp / f'{name}.tersus'
+    src.write_text(source, encoding='utf-8')
+    out_bin = tmp / f'{name}.bin'
+    cases = [
+        ('check', ['check', str(src)]),
+        ('llvm', ['llvm', str(src)]),
+        ('run', ['run', str(src)]),
+        ('build', ['build', str(src), '-o', str(out_bin)]),
+    ]
+    for mode, args in cases:
+        proc = run_cli(args, env)
+        assert proc.returncode != 0, f'{name} ({mode}) unexpectedly succeeded:\nstdout={proc.stdout}\nstderr={proc.stderr}'
+        assert 'Validation failed' in proc.stderr or 'Could not prove' in proc.stderr, (
+            f'{name} ({mode}) failed without validation error:\nstderr={proc.stderr}'
+        )
+        if mode == 'build':
+            assert not out_bin.exists(), f'{name} (build) wrote output binary despite validation failure'
+
+
+def assert_accepted_all_modes(name, source, expected_stdout, tmp, env):
+    src = tmp / f'{name}.tersus'
+    src.write_text(source, encoding='utf-8')
+    out_bin = tmp / f'{name}.bin'
+
+    p_check = run_cli(['check', str(src)], env)
+    assert p_check.returncode == 0 and p_check.stdout.strip() == 'OK', (p_check.returncode, p_check.stdout, p_check.stderr)
+
+    p_llvm = run_cli(['llvm', str(src)], env)
+    assert p_llvm.returncode == 0 and '@tersus_main' in p_llvm.stdout, (p_llvm.returncode, p_llvm.stderr)
+
+    p_run = run_cli(['run', str(src)], env)
+    assert p_run.returncode == 0 and p_run.stdout.strip() == expected_stdout, (p_run.returncode, p_run.stdout, p_run.stderr)
+
+    p_build = run_cli(['build', str(src), '-o', str(out_bin)], env)
+    assert p_build.returncode == 0 and out_bin.is_file(), (p_build.returncode, p_build.stdout, p_build.stderr)
+    p_exec = subprocess.run([str(out_bin)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
+    assert p_exec.returncode == 0 and p_exec.stdout.strip() == expected_stdout, (p_exec.returncode, p_exec.stdout, p_exec.stderr)
+
+
+def main():
+    env = os.environ.copy()
+    with tempfile.TemporaryDirectory(prefix='tersus-ghost-modes-') as td:
+        tmp = Path(td)
+        assert_rejected_all_modes('broken_ghost_fn', BROKEN_GHOST_FN, tmp, env)
+        assert_rejected_all_modes('broken_generic_ghost_fn', BROKEN_GENERIC_GHOST_FN, tmp, env)
+        assert_rejected_all_modes('broken_contract_with_ghost', BROKEN_CONTRACT_WITH_GHOST, tmp, env)
+        assert_accepted_all_modes('valid_ghost_and_contract', VALID_GHOST_AND_CONTRACT, '42', tmp, env)
+
+    p_driver = run_cli(['llvm', 'lib/validation/driver.tersus'], env, timeout=240)
+    assert p_driver.returncode == 0, f'llvm driver.tersus failed: {p_driver.stderr}'
+    assert 'define ' in p_driver.stdout and '@tersus_main' in p_driver.stdout, 'driver.tersus IR missing @tersus_main'
+    print('ghost_validation_modes: OK')
+
+
+if __name__ == '__main__':
+    main()

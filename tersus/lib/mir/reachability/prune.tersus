@@ -1,4 +1,5 @@
 import std::core::types { Option };
+import std::core::storage { listPopValue, listReplace };
 import data::codec::codec { catStrS, catSStr, Token, Type, catStrings, typeAt, typeNamedKey, primitiveFromWire, primitiveName, stripImplicitRegionArgsStringCow };
 import data::defs::defs { DefKind, LangItem, defAt, defCanonicalName, defBaseName, defFnIndexMap, defNameByLangItem };
 import data::meta::meta { hasMirAttr };
@@ -535,24 +536,118 @@ fn factRefsWith(p: &FullProgram, idx: &ReachIndex, ty: &String) -> List<String> 
         if bv.bytes.len != size(&ty.bytes) { i = hashMapLookupStr(&idx.ownership, bv, 0 - 1); };
     };
     if i >= 0 && i < size(p.ownership) {
-        row = clone(get(&p.ownership, i).tokens);
-        for k in 0..3 { if !textStrAt(&row, 4 + 2 * k).isEmpty() { f = textAt(&row, 4 + 2 * k); if HashMap::contains(&idx.fns, &f) { out.push(f); }; }; };
+        row = &get(p.ownership, i).tokens;
+        for k in 0..3 { if !textStrAt(row, 4 + 2 * k).isEmpty() { f = textAt(row, 4 + 2 * k); if HashMap::contains(&idx.fns, &f) { out.push(f); }; }; };
     };
     return out;
 };
+fn envRowHasDeadFn(row: &List<Token>, at: Int, kept: &HashSet<String>) -> Bool ~ {
+    if at < 0 { return false; };
+    n = numberAt(row, at + 1);
+    if n <= 0 { return false; };
+    pos = at + 2;
+    for i in 0..n [{ affirm pos >= 0; }] {
+        if pos >= size(row) { return false; };
+        end = operandEnd(row, pos + 1);
+        if end < 0 { return false; };
+        if wordIs(row, pos + 1, "const") && wordIs(row, pos + 2, "fn") && pos + 3 < end && pos + 3 < size(row) {
+            if !HashSet::contains(kept, &get(row, pos + 3).text) { return true; };
+        };
+        pos = end;
+    };
+    return false;
+};
 fn scrubEnv(row: List<Token>, kept: &HashSet<String>) -> List<Token> ~ {
-    at = envStart(&row); if at < 0 { return row; }; out = [];
+    at = envStart(&row); if at < 0 { return row; };
+    if !envRowHasDeadFn(&row, at, kept) { return row; };
+    out = [];
     for e in envEntries(&row, at) { if !(wordIs(&e.value, 0, "const") && wordIs(&e.value, 1, "fn") && size(&e.value) > 2 && !HashSet::contains(kept, &get(e.value, 2).text)) { out.push(clone(e)); }; };
     if at >= 0 && at < size(row) { return replaceEnvBase(&row, clone(get(&row, at)), &out); };
     return row;
 };
+fn blockNeedsScrub(b: &FullBlock, kept: &HashSet<String>) -> Bool ~ {
+    for row in &b.lines {
+        if wordIs(row, 0, "ghost") && wordIs(row, 1, "function") {
+            ep = envEnd(row, 2);
+            if !(ep >= 0 && ep < size(row) && HashSet::contains(kept, &get(row, ep).text)) { return true; };
+        };
+        at = envStart(row);
+        if at >= 0 && envRowHasDeadFn(row, at, kept) { return true; };
+    };
+    return false;
+};
+fn scrubBlockInPlace(b: FullBlock, kept: &HashSet<String>) -> FullBlock ~ {
+    hasDrop = false;
+    for row in &b.lines {
+        if wordIs(row, 0, "ghost") && wordIs(row, 1, "function") {
+            ep = envEnd(row, 2);
+            if !(ep >= 0 && ep < size(row) && HashSet::contains(kept, &get(row, ep).text)) { hasDrop = true; };
+        };
+    };
+    if !hasDrop {
+        lines = mem::replace(&mut b.lines, []);
+        nLines = size(&lines);
+        for i in 0..nLines [{ affirm size(lines) = nLines; }] {
+            at = envStart(get(&lines, i));
+            if at >= 0 && envRowHasDeadFn(get(&lines, i), at, kept) {
+                (lines2, row) = listReplace(lines, i, []);
+                lines = lines2;
+                lines.set(i, scrubEnv(row, kept));
+            };
+        };
+        b.lines = lines;
+        return b;
+    };
+    orig = mem::replace(&mut b.lines, []);
+    rev = List::withCapacity(size(&orig));
+    while size(&orig) > 0 [{ affirm size(orig) >= 0; }] shrinks size(orig) {
+        (orig2, row) = listPopValue(orig);
+        orig = orig2;
+        keep = true;
+        if wordIs(&row, 0, "ghost") && wordIs(&row, 1, "function") {
+            ep = envEnd(&row, 2);
+            keep = ep >= 0 && ep < size(&row) && HashSet::contains(kept, &get(row, ep).text);
+        };
+        if keep { rev.push(scrubEnv(row, kept)); };
+    };
+    rows = List::withCapacity(size(&rev));
+    while size(&rev) > 0 [{ affirm size(rev) >= 0; }] shrinks size(rev) {
+        (rev2, r) = listPopValue(rev);
+        rev = rev2;
+        rows.push(r);
+    };
+    b.lines = rows;
+    return b;
+};
 fn scrubFunction(f: FullFunction, allFns: &HashMap<String, Int>, kept: &HashSet<String>) -> FullFunction ~ {
-    loops = []; blocks = [];
-    for r in &f.loops { loops.push(FullRecord { name: clone(r.name), defId: 0 - 1, tokens: scrubEnv(clone(r.tokens), kept) }); };
-    for b in &f.blocks { rows = []; for row in &b.lines {
-        keep = true; if wordIs(row, 0, "ghost") && wordIs(row, 1, "function") { ep = envEnd(row, 2); keep = ep >= 0 && ep < size(row) && HashSet::contains(kept, &get(row, ep).text); };
-        if keep { rows.push(scrubEnv(clone(row), kept)); };
-    }; blocks.push(FullBlock { lines: rows, ..b }); };
+    origEnv = mem::replace(&mut f.env, []);
+    env = scrubEnv(origEnv, kept);
+    f.env = env;
+    loops = mem::replace(&mut f.loops, []);
+    nLoops = size(&loops);
+    for li in 0..nLoops [{ affirm size(loops) = nLoops; }] {
+        lpRef = &get(loops, li);
+        at = envStart(&(*lpRef).tokens);
+        if at >= 0 && envRowHasDeadFn(&(*lpRef).tokens, at, kept) {
+            (loops2, r) = listReplace(loops, li, FullRecord { name: String::new(), defId: 0 - 1, tokens: [] });
+            loops = loops2;
+            origToks = mem::replace(&mut r.tokens, []);
+            r.tokens = scrubEnv(origToks, kept);
+            r.defId = 0 - 1;
+            loops.set(li, r);
+        };
+    };
+    f.loops = loops;
+    blocks = mem::replace(&mut f.blocks, []);
+    nBlocks = size(&blocks);
+    for bi in 0..nBlocks [{ affirm size(blocks) = nBlocks; }] {
+        if blockNeedsScrub(get(&blocks, bi), kept) {
+            (blocks2, blk) = listReplace(blocks, bi, FullBlock { id: 0, lines: [] });
+            blocks = blocks2;
+            blocks.set(bi, scrubBlockInPlace(blk, kept));
+        };
+    };
+    f.blocks = blocks;
     if f.meta.hasDispatch && size(&f.meta.dispatchTargets) > 0 {
         anyDrop = false;
         for t in &f.meta.dispatchTargets { if HashMap::contains(allFns, t) && !HashSet::contains(kept, t) { anyDrop = true; }; };
@@ -562,13 +657,22 @@ fn scrubFunction(f: FullFunction, allFns: &HashMap<String, Int>, kept: &HashSet<
             f.meta.dispatchTargets = dt;
         };
     };
-    return FullFunction { env: scrubEnv(f.env, kept), loops: loops, blocks: blocks, ..f };
+    return f;
 };
-fn keptFunctions(functions: &List<FullFunction>, allFns: &HashMap<String, Int>, kept: &HashSet<String>) -> List<FullFunction> ~ {
-    out = [];
-    for i in 0..size(functions) {
-        f = &get(functions, i);
-        if size(&(*f).header) > 1 && HashSet::contains(kept, &get((*f).header, 1).text) { out.push(scrubFunction(clone(*f), allFns, kept)); };
+fn keptFunctionsOwned(origFns: List<FullFunction>, allFns: &HashMap<String, Int>, kept: &HashSet<String>) -> List<FullFunction> ~ {
+    rev = List::withCapacity(size(&origFns));
+    while size(&origFns) > 0 [{ affirm size(origFns) >= 0; }] shrinks size(origFns) {
+        (orig2, f) = listPopValue(origFns);
+        origFns = orig2;
+        if size(&f.header) > 1 && HashSet::contains(kept, &get(f.header, 1).text) {
+            rev.push(scrubFunction(f, allFns, kept));
+        };
+    };
+    out = List::withCapacity(size(&rev));
+    while size(&rev) > 0 [{ affirm size(rev) >= 0; }] shrinks size(rev) {
+        (rev2, f) = listPopValue(rev);
+        rev = rev2;
+        out.push(f);
     };
     return out;
 };
@@ -1187,15 +1291,40 @@ fn liveRoots(p: &FullProgram) -> LiveRoots ~ {
 fn pruneProgramWithRoots(p: FullProgram, extraFnRoots: &HashSet<String>, extraTypeRoots: &HashSet<String>, includeExports: Bool) -> FullProgram ~ {
     idx = buildReachIndex(&p);
     live = liveRootsWithExtra(&p, &idx, extraFnRoots, extraTypeRoots, includeExports, true); fns = live.functions; types = live.types;
-    functions = keptFunctions(&p.functions, &idx.fns, &fns); decls = []; invariants = [];
-    for r in &p.types { if HashSet::contains(&types, &r.name) { decls.push(clone(r)); }; };
     let baseTypes: HashSet<String> = HashSet::new();
     for ty in types.elements() {
         btIdx = idx.baseOfType.lookupIndex(ty);
         if btIdx >= 0 { baseTypes.insertBorrowed(idx.baseOfType.valueRefAt(btIdx)); }
         else { baseTypes.insertBorrowed(ty); };
     };
-    for r in &p.invariants { if HashSet::contains(&types, &r.name) || HashSet::contains(&baseTypes, &r.name) { invariants.push(clone(r)); }; };
+    origFns = mem::replace(&mut p.functions, []);
+    functions = keptFunctionsOwned(origFns, &idx.fns, &fns);
+    origTypes = mem::replace(&mut p.types, []);
+    revDecls = List::withCapacity(size(&origTypes));
+    while size(&origTypes) > 0 [{ affirm size(origTypes) >= 0; }] shrinks size(origTypes) {
+        (origTypes2, r) = listPopValue(origTypes);
+        origTypes = origTypes2;
+        if HashSet::contains(&types, &r.name) { revDecls.push(r); };
+    };
+    decls = List::withCapacity(size(&revDecls));
+    while size(&revDecls) > 0 [{ affirm size(revDecls) >= 0; }] shrinks size(revDecls) {
+        (revDecls2, r) = listPopValue(revDecls);
+        revDecls = revDecls2;
+        decls.push(r);
+    };
+    origInvs = mem::replace(&mut p.invariants, []);
+    revInvs = List::withCapacity(size(&origInvs));
+    while size(&origInvs) > 0 [{ affirm size(origInvs) >= 0; }] shrinks size(origInvs) {
+        (origInvs2, r) = listPopValue(origInvs);
+        origInvs = origInvs2;
+        if HashSet::contains(&types, &r.name) || HashSet::contains(&baseTypes, &r.name) { revInvs.push(r); };
+    };
+    invariants = List::withCapacity(size(&revInvs));
+    while size(&revInvs) > 0 [{ affirm size(revInvs) >= 0; }] shrinks size(revInvs) {
+        (revInvs2, r) = listPopValue(revInvs);
+        revInvs = revInvs2;
+        invariants.push(r);
+    };
     shared = [];
     for table in &p.shared {
         kept = []; for e in envEntries(table, 0) { if !(wordIs(&e.value, 0, "const") && wordIs(&e.value, 1, "fn") && size(&e.value) > 2 && !HashSet::contains(&fns, &get(e.value, 2).text)) { kept.push(clone(e)); }; };
