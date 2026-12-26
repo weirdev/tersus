@@ -184,7 +184,7 @@ run_rest() {
         for printer in print push; do
             run_zero "$CODEC_BIN" read < "$WORK_TMP/$printer.ast"
         done
-        for suffix in let letplan whilelet whileletplan scalar or guard; do
+        for suffix in let letplan whilelet whileletplan scalar or guard typedint; do
             for printer in print push; do
                 "$CODEC_BIN" "${printer}-${suffix}" > "$WORK_TMP/${printer}-${suffix}.stdout"
                 [[ $(tail -n1 "$WORK_TMP/${printer}-${suffix}.stdout") == 0 ]]

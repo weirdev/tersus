@@ -1,6 +1,6 @@
 import std::core::types { Option };
 import data::ast::ast { AstArgs, AstBody, AstBuiltin, AstExpression, AstNode, AstProof, AstRel, AstStatement, AstValue, AstValueField, AstValueFields, AstValues };
-import data::codec::codec { catStrS, catSStr, IntKind, parseInt };
+import data::codec::codec { catStrS, catSStr, IntKind, parseInt, parseU64, u64ToString };
 import data::intrinsics::intrinsics { AstPrim };
 import elaborate::out { emitIn, emitExpressions, emitName, emitNames, emitProofs, emitVal, emitValidations };
 import elaborate::records { decisionCases, decisionSteps, exprOf, listItems, nameText, nodeIn };
@@ -19,6 +19,8 @@ enum ConstVal {
     CVInt { v: Int },
     CVBool { v: Bool },
     CVByte { v: Int },
+    CVWord { v: Int, kind: IntKind },
+    CVU64 { v: U64, kind: IntKind },
     CVStr { v: String },
     CVTuple { elems: List<ConstVal> },
     CVArray { elems: List<ConstVal> },
@@ -137,12 +139,45 @@ fn ceIntSub(cs: ConstEvalSt, a: Int, b: Int) -> ConstEvalSt ~ {
 };
 fn ceIntMul(cs: ConstEvalSt, a: Int, b: Int) -> ConstEvalSt ~ {
     if a = 0 || b = 0 { csu4 = ConstVal::CVInt { v: 0 }; cs.val = csu4; return cs; };
-    if (a = ConstIntMin && b = 0 - 1) || (b = ConstIntMin && a = 0 - 1) {
-        return ceFail(cs, String::fromStr("integer overflow in const multiplication"));
+    maxI = 9223372036854775807;
+    minI = -9223372036854775808;
+    halfU = 9223372036854775808u64;
+    if a > 0 && b > 0 {
+        if a > maxI / b { return ceFail(cs, String::fromStr("integer overflow in const multiplication")); };
+        csu5 = ConstVal::CVInt { v: a * b }; cs.val = csu5; return cs;
     };
-    prod = a * b;
-    if prod / b != a { return ceFail(cs, String::fromStr("integer overflow in const multiplication")); };
-    csu5 = ConstVal::CVInt { v: prod }; cs.val = csu5; return cs;
+    if a < 0 && b < 0 {
+        if a <= minI || b <= minI { return ceFail(cs, String::fromStr("integer overflow in const multiplication")); };
+        pa = 0 - a;
+        pb = 0 - b;
+        if pb <= 0 || pa > maxI / pb { return ceFail(cs, String::fromStr("integer overflow in const multiplication")); };
+        csu5 = ConstVal::CVInt { v: pa * pb }; cs.val = csu5; return cs;
+    };
+    if a > 0 && b < 0 {
+        if b <= minI {
+            if a = 1 && b = minI { csu5 = ConstVal::CVInt { v: minI }; cs.val = csu5; return cs; };
+            return ceFail(cs, String::fromStr("integer overflow in const multiplication"));
+        };
+        pb = 0 - b;
+        if pb <= 0 { return ceFail(cs, String::fromStr("integer overflow in const multiplication")); };
+        ua = U64::from(a);
+        ub = U64::from(pb);
+        if ub = 0u64 || ua > halfU / ub { return ceFail(cs, String::fromStr("integer overflow in const multiplication")); };
+        csu5 = ConstVal::CVInt { v: a * b }; cs.val = csu5; return cs;
+    };
+    if a < 0 && b > 0 {
+        if a <= minI {
+            if b = 1 && a = minI { csu5 = ConstVal::CVInt { v: minI }; cs.val = csu5; return cs; };
+            return ceFail(cs, String::fromStr("integer overflow in const multiplication"));
+        };
+        pa = 0 - a;
+        if pa <= 0 { return ceFail(cs, String::fromStr("integer overflow in const multiplication")); };
+        ua = U64::from(pa);
+        ub = U64::from(b);
+        if ub = 0u64 || ua > halfU / ub { return ceFail(cs, String::fromStr("integer overflow in const multiplication")); };
+        csu5 = ConstVal::CVInt { v: a * b }; cs.val = csu5; return cs;
+    };
+    return ceFail(cs, String::fromStr("integer overflow in const multiplication"));
 };
 fn ceIntDiv(cs: ConstEvalSt, a: Int, b: Int) -> ConstEvalSt ~ {
     if b = 0 { return ceFail(cs, String::fromStr("division by zero in const expression")); };
@@ -158,6 +193,16 @@ fn ceEq(a: &ConstVal, b: &ConstVal) -> Bool ~ {
     if a is ConstVal::CVInt && b is ConstVal::CVInt { return (a as ConstVal::CVInt).v = (b as ConstVal::CVInt).v; };
     if a is ConstVal::CVBool && b is ConstVal::CVBool { return (a as ConstVal::CVBool).v = (b as ConstVal::CVBool).v; };
     if a is ConstVal::CVByte && b is ConstVal::CVByte { return (a as ConstVal::CVByte).v = (b as ConstVal::CVByte).v; };
+    if a is ConstVal::CVWord && b is ConstVal::CVWord {
+        aw = a as ConstVal::CVWord;
+        bw = b as ConstVal::CVWord;
+        return aw.v = bw.v && aw.kind = bw.kind;
+    };
+    if a is ConstVal::CVU64 && b is ConstVal::CVU64 {
+        au = a as ConstVal::CVU64;
+        bu = b as ConstVal::CVU64;
+        return au.v = bu.v && au.kind = bu.kind;
+    };
     if a is ConstVal::CVStr && b is ConstVal::CVStr { return (a as ConstVal::CVStr).v = (b as ConstVal::CVStr).v; };
     if a is ConstVal::CVTuple && b is ConstVal::CVTuple {
         ta = a as ConstVal::CVTuple;
@@ -195,11 +240,17 @@ fn ceEvalValue(st: &St, cs: ConstEvalSt, vid: Int) -> ConstEvalSt ~ {
     if v is AstValue::VTypedInt {
         vt = v as AstValue::VTypedInt;
         txt = nameText(&st.nodes, vt.n);
+        if vt.kind is IntKind::U64 || vt.kind is IntKind::USize {
+            pu = parseU64(&txt);
+            if pu.out is Option::None { return ceFail(cs, catStrS("invalid typed integer literal in const expression: ", txt)); };
+            csuU = ConstVal::CVU64 { v: (pu.out as Option::Some).value, kind: vt.kind }; cs.val = csuU; return cs;
+        };
         p = parseInt(&txt);
         if p.out is Option::None { return ceFail(cs, catStrS("invalid typed integer literal in const expression: ", txt)); };
         valN = (p.out as Option::Some).value;
         if vt.kind is IntKind::U8 { csu10 = ConstVal::CVByte { v: valN }; cs.val = csu10; return cs; };
-        csu11 = ConstVal::CVInt { v: valN }; cs.val = csu11; return cs;
+        if vt.kind is IntKind::I64 { csu11 = ConstVal::CVInt { v: valN }; cs.val = csu11; return cs; };
+        csuW = ConstVal::CVWord { v: valN, kind: vt.kind }; cs.val = csuW; return cs;
     };
     if v is AstValue::VBool {
         csu12 = ConstVal::CVBool { v: (v as AstValue::VBool).b }; cs.val = csu12; return cs;
@@ -233,6 +284,71 @@ fn ceEvalValue(st: &St, cs: ConstEvalSt, vid: Int) -> ConstEvalSt ~ {
         cs.val = sv; return cs;
     };
     return ceFail(cs, String::fromStr("unsupported literal value in const expression"));
+};
+fn ceWordMin(k: IntKind) -> Int [{ }] [{ }] {
+    match k {
+        IntKind::I8 => { return -128; },
+        IntKind::I16 => { return -32768; },
+        IntKind::I32 => { return -2147483648; },
+        IntKind::ISize => { return -9223372036854775808; },
+        IntKind::U8 => { return 0; },
+        IntKind::U16 => { return 0; },
+        IntKind::U32 => { return 0; },
+        _ => { return -9223372036854775808; },
+    };
+};
+fn ceWordMax(k: IntKind) -> Int [{ }] [{ }] {
+    match k {
+        IntKind::I8 => { return 127; },
+        IntKind::I16 => { return 32767; },
+        IntKind::I32 => { return 2147483647; },
+        IntKind::ISize => { return 9223372036854775807; },
+        IntKind::U8 => { return 255; },
+        IntKind::U16 => { return 65535; },
+        IntKind::U32 => { return 4294967295; },
+        _ => { return 9223372036854775807; },
+    };
+};
+fn ceWordArith(cs: ConstEvalSt, op: &AstPrim, a: Int, b: Int, k: IntKind) -> ConstEvalSt ~ {
+    if *op is AstPrim::Plus { cs = ceIntAdd(cs, a, b); }
+    else if *op is AstPrim::Minus { cs = ceIntSub(cs, a, b); }
+    else if *op is AstPrim::Times { cs = ceIntMul(cs, a, b); }
+    else if *op is AstPrim::Div { cs = ceIntDiv(cs, a, b); }
+    else if *op is AstPrim::Mod { cs = ceIntMod(cs, a, b); }
+    else { return ceFail(cs, String::fromStr("operation is not allowed in const evaluation")); };
+    if ceStopped(&cs) { return cs; };
+    if !(cs.val is ConstVal::CVInt) { return ceFail(cs, String::fromStr("expected integer result in const evaluation")); };
+    rv = (cs.val as ConstVal::CVInt).v;
+    if rv < ceWordMin(k) || rv > ceWordMax(k) {
+        return ceFail(cs, String::fromStr("fixed-width integer overflow in const expression"));
+    };
+    if k is IntKind::U8 { csuB = ConstVal::CVByte { v: rv }; cs.val = csuB; return cs; };
+    csuW = ConstVal::CVWord { v: rv, kind: k }; cs.val = csuW; return cs;
+};
+fn ceU64Arith(cs: ConstEvalSt, op: &AstPrim, a: U64, b: U64, k: IntKind) -> ConstEvalSt ~ {
+    maxU = 18446744073709551615u64;
+    if *op is AstPrim::Plus {
+        if a > maxU - b { return ceFail(cs, String::fromStr("unsigned integer overflow in const addition")); };
+        csuP = ConstVal::CVU64 { v: a + b, kind: k }; cs.val = csuP; return cs;
+    };
+    if *op is AstPrim::Minus {
+        if a < b { return ceFail(cs, String::fromStr("unsigned integer underflow in const subtraction")); };
+        csuM = ConstVal::CVU64 { v: a - b, kind: k }; cs.val = csuM; return cs;
+    };
+    if *op is AstPrim::Times {
+        if a = 0u64 || b = 0u64 { csuZ = ConstVal::CVU64 { v: 0u64, kind: k }; cs.val = csuZ; return cs; };
+        if a > maxU / b { return ceFail(cs, String::fromStr("unsigned integer overflow in const multiplication")); };
+        csuT = ConstVal::CVU64 { v: a *% b, kind: k }; cs.val = csuT; return cs;
+    };
+    if *op is AstPrim::Div {
+        if b = 0u64 { return ceFail(cs, String::fromStr("division by zero in const expression")); };
+        csuD = ConstVal::CVU64 { v: a / b, kind: k }; cs.val = csuD; return cs;
+    };
+    if *op is AstPrim::Mod {
+        if b = 0u64 { return ceFail(cs, String::fromStr("modulo by zero in const expression")); };
+        csuR = ConstVal::CVU64 { v: a % b, kind: k }; cs.val = csuR; return cs;
+    };
+    return ceFail(cs, String::fromStr("operation is not allowed in const evaluation"));
 };
 fn ceEvalPrim(st: &St, cs: ConstEvalSt, op: &AstPrim, argIds: &List<Int>) -> ConstEvalSt ~ {
     if *op is AstPrim::And && size(argIds) = 2 {
@@ -300,6 +416,25 @@ fn ceEvalPrim(st: &St, cs: ConstEvalSt, op: &AstPrim, argIds: &List<Int>) -> Con
         if *op is AstPrim::Div { return ceIntDiv(cs, a, b); };
         if *op is AstPrim::Mod { return ceIntMod(cs, a, b); };
     };
+    if size(&vals) = 2 && get(&vals, 0) is ConstVal::CVByte && get(&vals, 1) is ConstVal::CVByte {
+        a = (get(&vals, 0) as ConstVal::CVByte).v;
+        b = (get(&vals, 1) as ConstVal::CVByte).v;
+        return ceWordArith(cs, op, a, b, IntKind::U8);
+    };
+    if size(&vals) = 2 && get(&vals, 0) is ConstVal::CVWord && get(&vals, 1) is ConstVal::CVWord {
+        aw = get(&vals, 0) as ConstVal::CVWord;
+        bw = get(&vals, 1) as ConstVal::CVWord;
+        if aw.kind = bw.kind {
+            return ceWordArith(cs, op, aw.v, bw.v, aw.kind);
+        };
+    };
+    if size(&vals) = 2 && get(&vals, 0) is ConstVal::CVU64 && get(&vals, 1) is ConstVal::CVU64 {
+        au = get(&vals, 0) as ConstVal::CVU64;
+        bu = get(&vals, 1) as ConstVal::CVU64;
+        if au.kind = bu.kind {
+            return ceU64Arith(cs, op, au.v, bu.v, au.kind);
+        };
+    };
     return ceFail(cs, String::fromStr("operation is not allowed in const evaluation"));
 };
 fn ceEvalRel(cs: ConstEvalSt, rel: AstRel, a: &ConstVal, b: &ConstVal) -> ConstEvalSt ~ {
@@ -320,6 +455,26 @@ fn ceEvalRel(cs: ConstEvalSt, rel: AstRel, a: &ConstVal, b: &ConstVal) -> ConstE
         if rel = AstRel::Gt { csu30 = ConstVal::CVBool { v: ai > bi }; cs.val = csu30; return cs; };
         if rel = AstRel::LtEq { csu31 = ConstVal::CVBool { v: ai <= bi }; cs.val = csu31; return cs; };
         if rel = AstRel::GtEq { csu32 = ConstVal::CVBool { v: ai >= bi }; cs.val = csu32; return cs; };
+    };
+    if a is ConstVal::CVWord && b is ConstVal::CVWord {
+        aw = a as ConstVal::CVWord;
+        bw = b as ConstVal::CVWord;
+        if aw.kind = bw.kind {
+            if rel = AstRel::Lt { csuW2 = ConstVal::CVBool { v: aw.v < bw.v }; cs.val = csuW2; return cs; };
+            if rel = AstRel::Gt { csuW3 = ConstVal::CVBool { v: aw.v > bw.v }; cs.val = csuW3; return cs; };
+            if rel = AstRel::LtEq { csuW4 = ConstVal::CVBool { v: aw.v <= bw.v }; cs.val = csuW4; return cs; };
+            if rel = AstRel::GtEq { csuW5 = ConstVal::CVBool { v: aw.v >= bw.v }; cs.val = csuW5; return cs; };
+        };
+    };
+    if a is ConstVal::CVU64 && b is ConstVal::CVU64 {
+        au = a as ConstVal::CVU64;
+        bu = b as ConstVal::CVU64;
+        if au.kind = bu.kind {
+            if rel = AstRel::Lt { csuU2 = ConstVal::CVBool { v: au.v < bu.v }; cs.val = csuU2; return cs; };
+            if rel = AstRel::Gt { csuU3 = ConstVal::CVBool { v: au.v > bu.v }; cs.val = csuU3; return cs; };
+            if rel = AstRel::LtEq { csuU4 = ConstVal::CVBool { v: au.v <= bu.v }; cs.val = csuU4; return cs; };
+            if rel = AstRel::GtEq { csuU5 = ConstVal::CVBool { v: au.v >= bu.v }; cs.val = csuU5; return cs; };
+        };
     };
     return ceFail(cs, String::fromStr("unsupported comparison in const expression"));
 };
@@ -616,6 +771,30 @@ fn ceEvalExpr(st: &St, cs: ConstEvalSt, eid: Int) -> ConstEvalSt ~ {
                                     if iv < 0 || iv > 255 { return ceFail(cs, String::fromStr("const Byte value out of range (0..255)")); };
                                     csu36 = ConstVal::CVByte { v: iv }; cs.val = csu36; return cs;
                                 };
+                                if tw.signed && tw.bits = 8 {
+                                    if iv < -128 || iv > 127 { return ceFail(cs, String::fromStr("const I8 value out of range (-128..=127)")); };
+                                    csuTw1 = ConstVal::CVWord { v: iv, kind: IntKind::I8 }; cs.val = csuTw1; return cs;
+                                };
+                                if tw.signed && tw.bits = 16 {
+                                    if iv < -32768 || iv > 32767 { return ceFail(cs, String::fromStr("const I16 value out of range (-32768..=32767)")); };
+                                    csuTw2 = ConstVal::CVWord { v: iv, kind: IntKind::I16 }; cs.val = csuTw2; return cs;
+                                };
+                                if tw.signed && tw.bits = 32 {
+                                    if iv < -2147483648 || iv > 2147483647 { return ceFail(cs, String::fromStr("const I32 value out of range")); };
+                                    csuTw3 = ConstVal::CVWord { v: iv, kind: IntKind::I32 }; cs.val = csuTw3; return cs;
+                                };
+                                if !tw.signed && tw.bits = 16 {
+                                    if iv < 0 || iv > 65535 { return ceFail(cs, String::fromStr("const U16 value out of range (0..=65535)")); };
+                                    csuTw4 = ConstVal::CVWord { v: iv, kind: IntKind::U16 }; cs.val = csuTw4; return cs;
+                                };
+                                if !tw.signed && tw.bits = 32 {
+                                    if iv < 0 || iv > 4294967295 { return ceFail(cs, String::fromStr("const U32 value out of range (0..=4294967295)")); };
+                                    csuTw5 = ConstVal::CVWord { v: iv, kind: IntKind::U32 }; cs.val = csuTw5; return cs;
+                                };
+                                if !tw.signed && tw.bits = 64 {
+                                    if iv < 0 { return ceFail(cs, String::fromStr("const U64 value out of range")); };
+                                    csuTw6 = ConstVal::CVU64 { v: U64::from(iv), kind: IntKind::U64 }; cs.val = csuTw6; return cs;
+                                };
                                 csu37 = ConstVal::CVInt { v: iv }; cs.val = csu37; return cs;
                             };
                             if bi is AstBuiltin::FromWord {
@@ -623,6 +802,7 @@ fn ceEvalExpr(st: &St, cs: ConstEvalSt, eid: Int) -> ConstEvalSt ~ {
                                 cs = ceEvalExpr(st, cs, get(&argIds, 0));
                                 if ceStopped(&cs) { return cs; };
                                 if cs.val is ConstVal::CVByte { bv = (cs.val as ConstVal::CVByte).v; csu37b = ConstVal::CVInt { v: bv }; cs.val = csu37b; return cs; };
+                                if cs.val is ConstVal::CVWord { wv = (cs.val as ConstVal::CVWord).v; csuFw2 = ConstVal::CVInt { v: wv }; cs.val = csuFw2; return cs; };
                                 if cs.val is ConstVal::CVInt { return cs; };
                                 return ceFail(cs, String::fromStr("expected word in const fromWord"));
                             };
@@ -751,6 +931,18 @@ fn emitConstValExpr(st: St, cv: &ConstVal) -> St ~ {
         ndEm9 = AstNode::Value { value: AstValue::VTypedInt { n: st.nid, kind: IntKind::U8 } }; dEm9 = emitIn(&mut st, ndEm9);
         ndEm9 = AstNode::Expression { value: AstExpression::Val { v: st.nid } }; dEm9 = emitIn(&mut st, ndEm9); return st;
     };
+    if cv is ConstVal::CVWord {
+        cw = cv as ConstVal::CVWord;
+        dEmW0 = emitName(&mut st, String::fromInt(cw.v));
+        ndEmW = AstNode::Value { value: AstValue::VTypedInt { n: st.nid, kind: cw.kind } }; dEmW = emitIn(&mut st, ndEmW);
+        ndEmW2 = AstNode::Expression { value: AstExpression::Val { v: st.nid } }; dEmW2 = emitIn(&mut st, ndEmW2); return st;
+    };
+    if cv is ConstVal::CVU64 {
+        cu = cv as ConstVal::CVU64;
+        dEmU0 = emitName(&mut st, u64ToString(cu.v));
+        ndEmU = AstNode::Value { value: AstValue::VTypedInt { n: st.nid, kind: cu.kind } }; dEmU = emitIn(&mut st, ndEmU);
+        ndEmU2 = AstNode::Expression { value: AstExpression::Val { v: st.nid } }; dEmU2 = emitIn(&mut st, ndEmU2); return st;
+    };
     if cv is ConstVal::CVStr {
         dP4v3 = emitName(&mut st, clone((cv as ConstVal::CVStr).v));
         ndEm9 = AstNode::Expression { value: AstExpression::StringLit { v: st.nid } }; dEm9 = emitIn(&mut st, ndEm9); return st;
@@ -834,6 +1026,16 @@ fn emitConstValNode(st: St, cv: &ConstVal) -> St ~ {
         dP4v15 = emitName(&mut st, String::fromInt((cv as ConstVal::CVByte).v));
         ndEm9 = AstNode::Value { value: AstValue::VTypedInt { n: st.nid, kind: IntKind::U8 } }; dEm9 = emitIn(&mut st, ndEm9); return st;
     };
+    if cv is ConstVal::CVWord {
+        cw = cv as ConstVal::CVWord;
+        dEmWN0 = emitName(&mut st, String::fromInt(cw.v));
+        ndEmW = AstNode::Value { value: AstValue::VTypedInt { n: st.nid, kind: cw.kind } }; dEmW = emitIn(&mut st, ndEmW); return st;
+    };
+    if cv is ConstVal::CVU64 {
+        cu = cv as ConstVal::CVU64;
+        dEmUN0 = emitName(&mut st, u64ToString(cu.v));
+        ndEmU = AstNode::Value { value: AstValue::VTypedInt { n: st.nid, kind: cu.kind } }; dEmU = emitIn(&mut st, ndEmU); return st;
+    };
     if cv is ConstVal::CVStruct {
         sv = cv as ConstVal::CVStruct;
         ctIdxN = st.ctors.lookupIndex(&sv.owner);
@@ -864,7 +1066,7 @@ fn emitConstValNode(st: St, cv: &ConstVal) -> St ~ {
     return st;
 };
 fn emitConstValProof(st: St, cv: &ConstVal) -> St ~ {
-    if cv is ConstVal::CVInt || cv is ConstVal::CVBool || cv is ConstVal::CVByte {
+    if cv is ConstVal::CVInt || cv is ConstVal::CVBool || cv is ConstVal::CVByte || cv is ConstVal::CVWord || cv is ConstVal::CVU64 {
         st = emitConstValNode(st, cv);
         ndEm9 = AstNode::Proof { value: AstProof::CTerm { v: st.nid } }; dEm9 = emitIn(&mut st, ndEm9); return st;
     };
