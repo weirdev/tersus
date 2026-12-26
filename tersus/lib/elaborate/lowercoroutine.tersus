@@ -1250,49 +1250,123 @@ fn lsNodeAt(ls: &LowSt, src: &List<AstNode>, id: Int) -> AstNode ~ {
     return AstNode::Name { value: AstName::End };
 };
 
-fn lsNameText(ls: &LowSt, src: &List<AstNode>, id: Int) -> String ~ {
+fn lsNodeIdValid(ls: &LowSt, src: &List<AstNode>, id: Int) -> Bool ~ {
+    if id >= 0 && id < ls.pbase && id < size(src) { return true; };
+    pi = id -| ls.pbase;
+    return pi >= 0 && pi < size(&ls.pn);
+};
+
+enum LsListKind { Proofs, Validations, Statements, NameParts, Names };
+impl Clone for LsListKind {
+    fn clone(self: &Self) -> Self [{}] [{ affirm return === self; }] {
+        return *self;
+    };
+};
+impl Copy for LsListKind { };
+
+enum LsLink { End, Cons { head: Int, tail: Int }, Bad };
+impl Clone for LsLink { };
+
+fn lsLinkAt(ls: &LowSt, src: &List<AstNode>, id: Int, kind: LsListKind) -> LsLink ~ {
+    if !lsNodeIdValid(ls, src, id) { return LsLink::Bad; };
+    nd = lsNodeAt(ls, src, id);
+    match kind {
+        LsListKind::Proofs => {
+            if !(nd is AstNode::Proofs) { return LsLink::Bad; };
+            v = (nd as AstNode::Proofs).value;
+            if v is AstProofs::End { return LsLink::End; };
+            c = v as AstProofs::Cons;
+            return LsLink::Cons { head: c.head, tail: c.tail };
+        },
+        LsListKind::Validations => {
+            if !(nd is AstNode::Validations) { return LsLink::Bad; };
+            v = (nd as AstNode::Validations).value;
+            if v is AstValidations::End { return LsLink::End; };
+            c = v as AstValidations::Cons;
+            return LsLink::Cons { head: c.head, tail: c.tail };
+        },
+        LsListKind::Statements => {
+            if !(nd is AstNode::Statements) { return LsLink::Bad; };
+            v = (nd as AstNode::Statements).value;
+            if v is AstStatements::End { return LsLink::End; };
+            c = v as AstStatements::Cons;
+            return LsLink::Cons { head: c.head, tail: c.tail };
+        },
+        LsListKind::NameParts => {
+            if !(nd is AstNode::Name) { return LsLink::Bad; };
+            v = (nd as AstNode::Name).value;
+            if v is AstName::End { return LsLink::End; };
+            return LsLink::Cons { head: id, tail: (v as AstName::Part).tail };
+        },
+        LsListKind::Names => {
+            if !(nd is AstNode::Names) { return LsLink::Bad; };
+            v = (nd as AstNode::Names).value;
+            if v is AstNames::End { return LsLink::End; };
+            c = v as AstNames::Cons;
+            return LsLink::Cons { head: c.head, tail: c.tail };
+        },
+    };
+    return LsLink::Bad;
+};
+
+// Every async proof list is walked to its End link: a dropped guard, argument, or clause would change
+// what the coroutine's contracts claim, so a malformed link or a chain longer than the arena (a cycle)
+// fails lowering instead of yielding a prefix.
+fn lsListItems(ls: &mut LowSt, src: &List<AstNode>, root: Int, kind: LsListKind) -> List<Int> writes(ls) ~ {
+    out = [];
+    bound = size(src) +| size(&ls.pn);
+    cur = root;
+    while size(&out) <= bound ~ {
+        link = lsLinkAt(ls, src, cur, kind);
+        if link is LsLink::End { return out; };
+        if link is LsLink::Bad { return lsListFailed(ls, kind); };
+        c = link as LsLink::Cons;
+        out.push(c.head);
+        cur = c.tail;
+    };
+    return lsListFailed(ls, kind);
+};
+
+fn lsListFailed(ls: &mut LowSt, kind: LsListKind) -> List<Int> writes(ls) ~ {
+    if ls.ok {
+        what = if kind is LsListKind::Proofs { "proof" } else if kind is LsListKind::Validations { "validation" } else if kind is LsListKind::Statements { "statement" } else if kind is LsListKind::Names { "names" } else { "name" };
+        msg = lwCatStr(lwCatStr(String::fromStr("Lowering: async fn contract has a malformed or unterminated "), what), " list");
+        ls.ok = false;
+        ls.msg = msg;
+    };
+    return [];
+};
+
+fn lsNameText(ls: &mut LowSt, src: &List<AstNode>, id: Int) -> String writes(ls) ~ {
     out = String::new();
-    cur = id;
-    steps = 0;
-    while cur >= 0 && steps < 64 [{ affirm steps >= 0; }] ~ {
-        nd = lsNodeAt(ls, src, cur);
-        if !(nd is AstNode::Name) { return out; };
-        nm = (nd as AstNode::Name).value;
-        if nm is AstName::End { return out; };
-        pt = nm as AstName::Part;
-        out = lwCat(out, &pt.text);
-        cur = pt.tail;
-        steps = steps + 1;
+    parts = lsListItems(ls, src, id, LsListKind::NameParts);
+    for pid in &parts {
+        nd = lsNodeAt(ls, src, pid);
+        if nd is AstNode::Name && (nd as AstNode::Name).value is AstName::Part {
+            out = lwCat(out, &((nd as AstNode::Name).value as AstName::Part).text);
+        };
     };
     return out;
 };
 
-fn lsBlockValidationIds(ls: &LowSt, src: &List<AstNode>, payloadId: Int) -> List<Int> ~ {
+fn lsBlockValidationIds(ls: &mut LowSt, src: &List<AstNode>, payloadId: Int) -> List<Int> writes(ls) ~ {
     out = [];
     if payloadId < 0 { return out; };
     nd = lsNodeAt(ls, src, payloadId);
     if !(nd is AstNode::Statement) { return out; };
     st = (nd as AstNode::Statement).value;
     if !(st is AstStatement::Block) { return out; };
-    cur = (st as AstStatement::Block).xs;
-    steps = 0;
-    while cur >= 0 && steps < 256 [{ affirm steps >= 0; }] ~ {
-        lnd = lsNodeAt(ls, src, cur);
-        if !(lnd is AstNode::Statements) { return out; };
-        sv = (lnd as AstNode::Statements).value;
-        if sv is AstStatements::End { return out; };
-        c = sv as AstStatements::Cons;
-        itemNd = lsNodeAt(ls, src, c.head);
+    items = lsListItems(ls, src, (st as AstStatement::Block).xs, LsListKind::Statements);
+    for item in &items {
+        itemNd = lsNodeAt(ls, src, item);
         if itemNd is AstNode::Statement && (itemNd as AstNode::Statement).value is AstStatement::ValidationStatement {
             out.push(((itemNd as AstNode::Statement).value as AstStatement::ValidationStatement).v);
         };
-        cur = c.tail;
-        steps = steps + 1;
     };
     return out;
 };
 
-fn lsHasValidations(ls: &LowSt, src: &List<AstNode>, payloadId: Int) -> Bool ~ {
+fn lsHasValidations(ls: &mut LowSt, src: &List<AstNode>, payloadId: Int) -> Bool writes(ls) ~ {
     vids = lsBlockValidationIds(ls, src, payloadId);
     return size(&vids) > 0;
 };
@@ -1358,44 +1432,18 @@ fn lsForall(ls: &mut LowSt, binderName: &String, guardIds: &List<Int>, bodyId: I
     return lsAddNode(ls, AstNode::Proof { value: AstProof::Forall { n: bn, gs: gs, b: bodyId } });
 };
 
-fn lsProofListIds(ls: &LowSt, src: &List<AstNode>, root: Int) -> List<Int> ~ {
-    out = [];
-    cur = root;
-    steps = 0;
-    while cur >= 0 && steps < 64 [{ affirm steps >= 0; }] ~ {
-        nd = lsNodeAt(ls, src, cur);
-        if !(nd is AstNode::Proofs) { return out; };
-        pv = (nd as AstNode::Proofs).value;
-        if pv is AstProofs::End { return out; };
-        pc = pv as AstProofs::Cons;
-        out.push(pc.head);
-        cur = pc.tail;
-        steps = steps + 1;
-    };
-    return out;
+fn lsProofListIds(ls: &mut LowSt, src: &List<AstNode>, root: Int) -> List<Int> writes(ls) ~ {
+    return lsListItems(ls, src, root, LsListKind::Proofs);
 };
 
-fn lsValidationsListIds(ls: &LowSt, src: &List<AstNode>, root: Int) -> List<Int> ~ {
-    out = [];
-    cur = root;
-    steps = 0;
-    while cur >= 0 && steps < 128 [{ affirm steps >= 0; }] ~ {
-        nd = lsNodeAt(ls, src, cur);
-        if !(nd is AstNode::Validations) { return out; };
-        vv = (nd as AstNode::Validations).value;
-        if vv is AstValidations::End { return out; };
-        vc = vv as AstValidations::Cons;
-        out.push(vc.head);
-        cur = vc.tail;
-        steps = steps + 1;
-    };
-    return out;
+fn lsValidationsListIds(ls: &mut LowSt, src: &List<AstNode>, root: Int) -> List<Int> writes(ls) ~ {
+    return lsListItems(ls, src, root, LsListKind::Validations);
 };
 
 struct LsFlatClause { pub guards: List<Int>, pub body: Int };
 impl Clone for LsFlatClause { };
 
-fn lsIsSimpleCarriedAtom(ls: &LowSt, src: &List<AstNode>, p: Int) -> Bool ~ {
+fn lsIsSimpleCarriedAtom(ls: &mut LowSt, src: &List<AstNode>, p: Int) -> Bool writes(ls) ~ {
     nd = lsNodeAt(ls, src, p);
     if !(nd is AstNode::Proof) { return false; };
     pr = (nd as AstNode::Proof).value;
@@ -1422,7 +1470,7 @@ fn lsIsSimpleCarriedAtom(ls: &LowSt, src: &List<AstNode>, p: Int) -> Bool ~ {
     return false;
 };
 
-fn lsIsSimpleCarriedClause(ls: &LowSt, src: &List<AstNode>, p: Int) -> Bool ~ {
+fn lsIsSimpleCarriedClause(ls: &mut LowSt, src: &List<AstNode>, p: Int) -> Bool writes(ls) ~ {
     nd = lsNodeAt(ls, src, p);
     if !(nd is AstNode::Proof) { return false; };
     pr = (nd as AstNode::Proof).value;
@@ -1449,7 +1497,7 @@ fn lsRewriteStubProof(ls: LowSt, src: &List<AstNode>, p: Int, specName: &String,
     pr = (nd as AstNode::Proof).value;
     match pr {
         AstProof::ATerm { n: n } => {
-            nm = lsNameText(&ls, src, n);
+            nm = lsNameText(&mut ls, src, n);
             for i in 0..size(stubParamNames) {
                 if i < size(mappedOuterNames) && get(stubParamNames, i) = nm {
                     outerNm = get(mappedOuterNames, i);
@@ -1467,7 +1515,7 @@ fn lsRewriteStubProof(ls: LowSt, src: &List<AstNode>, p: Int, specName: &String,
         AstProof::CTerm { v: v } => { ls.id = p; return ls; },
         AstProof::StringLit { v: v } => { ls.id = p; return ls; },
         AstProof::BVar { n: n } => {
-            if outRepl >= 0 && lsNameText(&ls, src, n).eqStr("$out") {
+            if outRepl >= 0 && lsNameText(&mut ls, src, n).eqStr("$out") {
                 ls.id = outRepl;
                 return ls;
             };
@@ -1490,7 +1538,8 @@ fn lsRewriteStubProof(ls: LowSt, src: &List<AstNode>, p: Int, specName: &String,
         },
         AstProof::Forall { n: n, gs: gs, b: b } => {
             gIds = [];
-            for gid in lsProofListIds(&ls, src, gs) {
+            gsIn = lsProofListIds(&mut ls, src, gs);
+            for gid in &gsIn {
                 ls = lsRewriteStubProof(ls, src, gid, specName, specBaseExpr, stubParamNames, mappedOuterNames, mappedIsRef, outRepl);
                 gIds.push(ls.id);
             };
@@ -1501,7 +1550,7 @@ fn lsRewriteStubProof(ls: LowSt, src: &List<AstNode>, p: Int, specName: &String,
             return ls;
         },
         AstProof::FApp { f: f, xs: xs } => {
-            args = lsProofListIds(&ls, src, xs);
+            args = lsProofListIds(&mut ls, src, xs);
             fnd = lsNodeAt(&ls, src, f);
             if size(&args) = 1 && fnd is AstNode::Proof && (fnd as AstNode::Proof).value is AstProof::CTerm {
                 vn = lsNodeAt(&ls, src, ((fnd as AstNode::Proof).value as AstProof::CTerm).v);
@@ -1512,7 +1561,7 @@ fn lsRewriteStubProof(ls: LowSt, src: &List<AstNode>, p: Int, specName: &String,
                         if btn is AstNode::Builtin && (btn as AstNode::Builtin).value is AstBuiltin::Primitive && ((btn as AstNode::Builtin).value as AstBuiltin::Primitive).op is AstPrim::DerefOf {
                             a0nd = lsNodeAt(&ls, src, get(&args, 0));
                             if a0nd is AstNode::Proof && (a0nd as AstNode::Proof).value is AstProof::ATerm {
-                                rnm = lsNameText(&ls, src, ((a0nd as AstNode::Proof).value as AstProof::ATerm).n);
+                                rnm = lsNameText(&mut ls, src, ((a0nd as AstNode::Proof).value as AstProof::ATerm).n);
                                 for i in 0..size(stubParamNames) {
                                     if i < size(mappedOuterNames) && i < size(mappedIsRef) && get(stubParamNames, i) = rnm && get(mappedIsRef, i) {
                                         outerNm = get(mappedOuterNames, i);
@@ -1605,6 +1654,9 @@ fn coroEmitBoundCallAwaitInvs(
     let stubParamNames: List<String> = [];
     let ensVids: List<Int> = [];
     arityOk = false;
+    stubEnsures = 0 - 1;
+    importedOuts = 0 - 1;
+    fromImported = false;
 
     stFnIdx = ls.functions.lookupIndex(&stubName);
     if stFnIdx >= 0 {
@@ -1617,7 +1669,7 @@ fn coroEmitBoundCallAwaitInvs(
                     stubParamNames.push(localDisplayName(&(*stFnRef).locals, sp));
                 };
             };
-            ensVids = lsBlockValidationIds(&ls, src, (*stFnRef).ensures);
+            stubEnsures = (*stFnRef).ensures;
         };
     } else {
         impIdx = importedCoro.stubs.lookupIndex(&stubName);
@@ -1628,10 +1680,16 @@ fn coroEmitBoundCallAwaitInvs(
                 if size(impParams) = size(&cinfo.argLocals) {
                     arityOk = true;
                     stubParamNames = clone(*impParams);
-                    ensVids = lsValidationsListIds(&ls, src, get(&importedCoro.outs, itemIdx));
+                    importedOuts = get(&importedCoro.outs, itemIdx);
+                    fromImported = true;
                 };
             };
         };
+    };
+    if stubEnsures >= 0 {
+        ensVids = lsBlockValidationIds(&mut ls, src, stubEnsures);
+    } else if fromImported {
+        ensVids = lsValidationsListIds(&mut ls, src, importedOuts);
     };
 
     let clauses: List<LsFlatClause> = [];
@@ -1643,8 +1701,8 @@ fn coroEmitBoundCallAwaitInvs(
                 pnd = lsNodeAt(&ls, src, pId);
                 if pnd is AstNode::Proof && (pnd as AstNode::Proof).value is AstProof::Forall {
                     fa = (pnd as AstNode::Proof).value as AstProof::Forall;
-                    if lsNameText(&ls, src, fa.n).eqStr("$out") {
-                        gIds = lsProofListIds(&ls, src, fa.gs);
+                    if lsNameText(&mut ls, src, fa.n).eqStr("$out") {
+                        gIds = lsProofListIds(&mut ls, src, fa.gs);
                         if size(&gIds) >= 1 {
                             let extraGs: List<Int> = [];
                             for gi in 1..size(&gIds) { extraGs.push(get(&gIds, gi)); };
@@ -1676,7 +1734,9 @@ fn coroEmitBoundCallAwaitInvs(
         };
     };
 
-    optSomeName = findOptionSomeName(&ls, optionName);
+    ls = lsRequireOptionProvider(ls, optionName);
+    if !ls.ok { return ls; };
+    optSomeName = lsOptionSomeName(optionName);
 
     // Clause 1: state is AwaitK => (Future::spec((state as AwaitK).fut) is Option::Some) = true
     lsD = lsATerm(&mut ls, String::fromStr("state"));
@@ -1700,13 +1760,13 @@ fn coroEmitBoundCallAwaitInvs(
     let readyPays: List<Int> = [];
     for ci in 0..size(&clauses) {
         cl = &get(clauses, ci);
-        okClause = !lsProofMentionsAny(&ls, src, (*cl).body, &unmappedStubParams);
-        if okClause && lsProofMentionsAny(&ls, src, (*cl).body, &retOnlyNames) { okClause = false; };
+        okClause = !lsProofMentionsAny(&mut ls, src, (*cl).body, &unmappedStubParams);
+        if okClause && lsProofMentionsAny(&mut ls, src, (*cl).body, &retOnlyNames) { okClause = false; };
         for gi in 0..size(&(*cl).guards) {
             if okClause {
                 gId = get(&(*cl).guards, gi);
-                if lsProofMentionsAny(&ls, src, gId, &unmappedStubParams) { okClause = false; };
-                if okClause && lsProofMentionsAny(&ls, src, gId, &retOnlyNames) { okClause = false; };
+                if lsProofMentionsAny(&mut ls, src, gId, &unmappedStubParams) { okClause = false; };
+                if okClause && lsProofMentionsAny(&mut ls, src, gId, &retOnlyNames) { okClause = false; };
             };
         };
         if okClause {
@@ -1742,7 +1802,7 @@ fn coroEmitBoundCallAwaitInvs(
             invAsserts.push(ls.id);
 
             // Carry simple single-definition BoundCall await destination postconditions across subsequent await frames
-            if !hasLoops && size(&(*cl).guards) = 0 && lsIsSimpleCarriedClause(&ls, src, (*cl).body) && siteDest >= 0 && callIdx.singleDef.contains(siteDest) {
+            if !hasLoops && size(&(*cl).guards) = 0 && lsIsSimpleCarriedClause(&mut ls, src, (*cl).body) && siteDest >= 0 && callIdx.singleDef.contains(siteDest) {
                 carriedClause = false;
                 for k2 in 0..size(savedPerAwait) {
                     if k2 != curAwaitIdx {
@@ -1913,7 +1973,7 @@ fn lsRewriteProofForFutureInv(ls: LowSt, src: &List<AstNode>, p: Int, specName: 
     pr = (nd as AstNode::Proof).value;
     match pr {
         AstProof::ATerm { n: n } => {
-            nm = lsNameText(&ls, src, n);
+            nm = lsNameText(&mut ls, src, n);
             for pn in paramNames {
                 if pn = nm {
                     lsD = lsATerm(&mut ls, String::fromStr("spec"));
@@ -1943,20 +2003,10 @@ fn lsRewriteProofForFutureInv(ls: LowSt, src: &List<AstNode>, p: Int, specName: 
         },
         AstProof::Forall { n: n, gs: gs, b: b } => {
             gIds = [];
-            cur = gs;
-            steps = 0;
-            while cur >= 0 && steps < 64 [{ affirm steps >= 0; }] ~ {
-                gnd = lsNodeAt(&ls, src, cur);
-                if !(gnd is AstNode::Proofs) { cur = 0 - 1; } else {
-                    pv = (gnd as AstNode::Proofs).value;
-                    if pv is AstProofs::End { cur = 0 - 1; } else {
-                        pc = pv as AstProofs::Cons;
-                        ls = lsRewriteProofForFutureInv(ls, src, pc.head, specName, paramNames, refNames);
-                        gIds.push(ls.id);
-                        cur = pc.tail;
-                    };
-                };
-                steps = steps + 1;
+            gsIn = lsProofListIds(&mut ls, src, gs);
+            for gid in &gsIn {
+                ls = lsRewriteProofForFutureInv(ls, src, gid, specName, paramNames, refNames);
+                gIds.push(ls.id);
             };
             lsD = lsProofsList(&mut ls, &gIds);
             ngs = ls.id;
@@ -1965,21 +2015,7 @@ fn lsRewriteProofForFutureInv(ls: LowSt, src: &List<AstNode>, p: Int, specName: 
             return ls;
         },
         AstProof::FApp { f: f, xs: xs } => {
-            args = [];
-            cur = xs;
-            steps = 0;
-            while cur >= 0 && steps < 64 [{ affirm steps >= 0; }] ~ {
-                and0 = lsNodeAt(&ls, src, cur);
-                if !(and0 is AstNode::Proofs) { cur = 0 - 1; } else {
-                    pv = (and0 as AstNode::Proofs).value;
-                    if pv is AstProofs::End { cur = 0 - 1; } else {
-                        pc = pv as AstProofs::Cons;
-                        args.push(pc.head);
-                        cur = pc.tail;
-                    };
-                };
-                steps = steps + 1;
-            };
+            args = lsProofListIds(&mut ls, src, xs);
             fnd = lsNodeAt(&ls, src, f);
             if size(&args) = 1 && fnd is AstNode::Proof && (fnd as AstNode::Proof).value is AstProof::CTerm {
                 vn = lsNodeAt(&ls, src, ((fnd as AstNode::Proof).value as AstProof::CTerm).v);
@@ -1990,7 +2026,7 @@ fn lsRewriteProofForFutureInv(ls: LowSt, src: &List<AstNode>, p: Int, specName: 
                         if btn is AstNode::Builtin && (btn as AstNode::Builtin).value is AstBuiltin::Primitive && ((btn as AstNode::Builtin).value as AstBuiltin::Primitive).op is AstPrim::DerefOf {
                             a0nd = lsNodeAt(&ls, src, get(&args, 0));
                             if a0nd is AstNode::Proof && (a0nd as AstNode::Proof).value is AstProof::ATerm {
-                                rnm = lsNameText(&ls, src, ((a0nd as AstNode::Proof).value as AstProof::ATerm).n);
+                                rnm = lsNameText(&mut ls, src, ((a0nd as AstNode::Proof).value as AstProof::ATerm).n);
                                 for rn in refNames {
                                     if rn = rnm {
                                         lsD = lsATerm(&mut ls, String::fromStr("spec"));
@@ -2018,7 +2054,7 @@ fn lsRewriteProofForFutureInv(ls: LowSt, src: &List<AstNode>, p: Int, specName: 
     return ls;
 };
 
-fn lsProofMentionsAny(ls: &LowSt, src: &List<AstNode>, p: Int, names: &List<String>) -> Bool ~ {
+fn lsProofMentionsAny(ls: &mut LowSt, src: &List<AstNode>, p: Int, names: &List<String>) -> Bool writes(ls) ~ {
     if size(names) = 0 { return false; };
     nd = lsNodeAt(ls, src, p);
     if !(nd is AstNode::Proof) { return false; };
@@ -2048,37 +2084,17 @@ fn lsProofMentionsAny(ls: &LowSt, src: &List<AstNode>, p: Int, names: &List<Stri
             return lsProofMentionsAny(ls, src, target, names);
         },
         AstProof::Forall { n: n, gs: gs, b: b } => {
-            cur = gs;
-            steps = 0;
-            while cur >= 0 && steps < 64 [{ affirm steps >= 0; }] ~ {
-                gnd = lsNodeAt(ls, src, cur);
-                if !(gnd is AstNode::Proofs) { cur = 0 - 1; } else {
-                    pv = (gnd as AstNode::Proofs).value;
-                    if pv is AstProofs::End { cur = 0 - 1; } else {
-                        pc = pv as AstProofs::Cons;
-                        if lsProofMentionsAny(ls, src, pc.head, names) { return true; };
-                        cur = pc.tail;
-                    };
-                };
-                steps = steps + 1;
+            guards = lsProofListIds(ls, src, gs);
+            for g in &guards {
+                if lsProofMentionsAny(ls, src, g, names) { return true; };
             };
             return lsProofMentionsAny(ls, src, b, names);
         },
         AstProof::FApp { f: f, xs: xs } => {
             if lsProofMentionsAny(ls, src, f, names) { return true; };
-            cur = xs;
-            steps = 0;
-            while cur >= 0 && steps < 64 [{ affirm steps >= 0; }] ~ {
-                and0 = lsNodeAt(ls, src, cur);
-                if !(and0 is AstNode::Proofs) { cur = 0 - 1; } else {
-                    pv = (and0 as AstNode::Proofs).value;
-                    if pv is AstProofs::End { cur = 0 - 1; } else {
-                        pc = pv as AstProofs::Cons;
-                        if lsProofMentionsAny(ls, src, pc.head, names) { return true; };
-                        cur = pc.tail;
-                    };
-                };
-                steps = steps + 1;
+            args = lsProofListIds(ls, src, xs);
+            for a in &args {
+                if lsProofMentionsAny(ls, src, a, names) { return true; };
             };
             return false;
         },
@@ -2111,13 +2127,14 @@ fn coroBuildSpecPredHoldsIndex(ls: &LowSt, specPredName: &String) -> List<String
     return out;
 };
 
-fn findOptionSomeName(ls: &LowSt, optionName: &String) -> String ~ {
-    if size(&optionName.bytes) > 0 {
-        return lwCatStr(clone(optionName), "::Some");
-    };
-    optStd = String::fromStr("std$core$types$Option");
-    if ls.generics.contains(&optStd) || ls.types.contains(&optStd) { return String::fromStr("std$core$types$Option::Some"); };
-    return String::fromStr("Option::Some");
+// `optionName` is the named type `Future::spec` returns, resolved by the elaborator (`asyncOptionTypeName`).
+fn lsOptionSomeName(optionName: &String) -> String ~ {
+    return lwCatStr(clone(optionName), "::Some");
+};
+
+fn lsRequireOptionProvider(ls: LowSt, optionName: &String) -> LowSt ~ {
+    if size(&optionName.bytes) > 0 { return ls; };
+    return lfail(ls, String::fromStr("Type error: async fn contract needs Future::spec to return a named Option-like type"));
 };
 
 fn coroUnmodifiedOwnedParams(ls: &LowSt, f: &LFn, ownedParams: &List<Int>) -> List<Int> ~ {
@@ -2467,7 +2484,7 @@ fn coroEmitCtor(ls: LowSt, fnName: &String, futName: &String, specName: &String,
     ctorStmts.push(ls.id);
     ctorEns = 0 - 1;
     if hasPost && hasSpec {
-        optSomeName = findOptionSomeName(&ls, optionName);
+        optSomeName = lsOptionSomeName(optionName);
         lsD = lsATerm(&mut ls, specCallName);
         sfHead = ls.id;
         lsD = lsATerm(&mut ls, String::fromStr("return"));
@@ -2776,19 +2793,11 @@ fn lsConstTokenToProof(ls: &mut LowSt, tok: &String) -> Int ~ {
     return 0 - 1;
 };
 
-fn lsNameListTexts(ls: &LowSt, src: &List<AstNode>, root: Int) -> List<String> ~ {
+fn lsNameListTexts(ls: &mut LowSt, src: &List<AstNode>, root: Int) -> List<String> writes(ls) ~ {
     out = [];
-    cur = root;
-    steps = 0;
-    while cur >= 0 && steps < 128 [{ affirm steps >= 0; }] ~ {
-        nd = lsNodeAt(ls, src, cur);
-        if !(nd is AstNode::Names) { return out; };
-        nv = (nd as AstNode::Names).value;
-        if nv is AstNames::End { return out; };
-        nc = nv as AstNames::Cons;
-        out.push(lsNameText(ls, src, nc.head));
-        cur = nc.tail;
-        steps = steps + 1;
+    heads = lsListItems(ls, src, root, LsListKind::Names);
+    for h in &heads {
+        out.push(lsNameText(ls, src, h));
     };
     return out;
 };
@@ -3252,14 +3261,15 @@ fn coroDeriveCallerSpecFn(ls: &mut LowSt, siteCallee: &String, futureProto: &Str
     return specName;
 };
 
-fn coroLookupRegFutSpecFn(ls: &LowSt, src: &List<AstNode>, importedCoro: &ImportedCoroData, callee: &String) -> RegFutSpecLookup ~ {
+fn coroLookupRegFutSpecFn(ls: &mut LowSt, src: &List<AstNode>, importedCoro: &ImportedCoroData, callee: &String) -> RegFutSpecLookup writes(ls) ~ {
     empty = RegFutSpecLookup { found: false, params: [], ptys: [], rty: 0 - 1, typeParams: [], ensVids: [] };
     calleeBase = resolveCoroCalleeBase(ls, callee);
     fIdx = ls.functions.lookupIndex(&calleeBase);
     if fIdx >= 0 && fIdx < ls.functions.size() && !HashSet::contains(&ls.stubs, &calleeBase) {
-        cf = ls.functions.valueRefAt(fIdx);
-        ensVids = lsBlockValidationIds(ls, src, (*cf).ensures);
-        if size(&ensVids) > 0 {
+        cfEnsures = (*ls.functions.valueRefAt(fIdx)).ensures;
+        ensVids = lsBlockValidationIds(ls, src, cfEnsures);
+        if size(&ensVids) > 0 && fIdx < ls.functions.size() {
+            cf = ls.functions.valueRefAt(fIdx);
             params = [];
             ptys = [];
             for pi in 0..size(&(*cf).params) {
@@ -3293,7 +3303,7 @@ fn coroLookupRegFutSpecFn(ls: &LowSt, src: &List<AstNode>, importedCoro: &Import
     return empty;
 };
 
-fn coroIsFutSpecOfReturn(ls: &LowSt, src: &List<AstNode>, pId: Int, futureProto: &String) -> Bool ~ {
+fn coroIsFutSpecOfReturn(ls: &mut LowSt, src: &List<AstNode>, pId: Int, futureProto: &String) -> Bool writes(ls) ~ {
     nd = lsNodeAt(ls, src, pId);
     if !(nd is AstNode::Proof) || !((nd as AstNode::Proof).value is AstProof::FApp) { return false; };
     fa = (nd as AstNode::Proof).value as AstProof::FApp;
@@ -3320,7 +3330,7 @@ fn coroBuiltinOfProof(ls: &LowSt, src: &List<AstNode>, pId: Int) -> Option<AstBu
     return Option::Some { value: (btn as AstNode::Builtin).value };
 };
 
-fn coroExtractFutSpecClause(ls: &LowSt, src: &List<AstNode>, pId: Int, futureProto: &String) -> RegFutClause ~ {
+fn coroExtractFutSpecClause(ls: &mut LowSt, src: &List<AstNode>, pId: Int, futureProto: &String) -> RegFutClause writes(ls) ~ {
     none = RegFutClause { kind: 0, rhsId: 0 - 1, variantName: String::new() };
     nd = lsNodeAt(ls, src, pId);
     if !(nd is AstNode::Proof) || !((nd as AstNode::Proof).value is AstProof::FApp) { return none; };
@@ -3360,7 +3370,7 @@ fn coroExtractFutSpecClause(ls: &LowSt, src: &List<AstNode>, pId: Int, futurePro
     return none;
 };
 
-fn coroProofHasForallOrImplies(ls: &LowSt, src: &List<AstNode>, p: Int, depth: Int) -> Bool ~ {
+fn coroProofHasForallOrImplies(ls: &mut LowSt, src: &List<AstNode>, p: Int, depth: Int) -> Bool writes(ls) ~ {
     if depth > 24 || p < 0 { return false; };
     nd = lsNodeAt(ls, src, p);
     if !(nd is AstNode::Proof) { return false; };
@@ -3479,8 +3489,8 @@ fn coroExpandAsyncCalleeSpecForArg(ls: LowSt, f: &LFn, callIdx: &CoroCallIndex, 
             };
         };
     };
-    if size(&cFlds) != size(&cSpecFields) { ls.id = 0 - 1; return ls; };
-    optSomeName = findOptionSomeName(&ls, optionName);
+    if size(&cFlds) != size(&cSpecFields) || size(&optionName.bytes) = 0 { ls.id = 0 - 1; return ls; };
+    optSomeName = lsOptionSomeName(optionName);
     lsD = lsCtorCall(&mut ls, &cSpecInst, &cFlds, &cArgs);
     specVal = ls.id;
     valFlds = [String::fromStr("value")];
@@ -3494,10 +3504,10 @@ fn coroRewriteRegFutBuiltinProof(ls: LowSt, src: &List<AstNode>, rules: &CoroAss
     lsP = 0;
     match bi {
         AstBuiltin::Ctor { n: n, args: args, fs: fs } => {
-            oldName = lsNameText(&ls, src, n);
+            oldName = lsNameText(&mut ls, src, n);
             sub = coroSubstTypeName(&mut ls, rules, futureProto, &oldName, tySubst, calleeTypeParams, callerTypeParams, 0);
             if !sub.ok { ls.id = 0 - 1; return ls; };
-            fnames = lsNameListTexts(&ls, src, fs);
+            fnames = lsNameListTexts(&mut ls, src, fs);
             lsD = lsAddName(&mut ls, &sub.text);
             cnId = ls.id;
             lsD = lsAddNode(&mut ls, AstNode::Args { value: AstArgs::End });
@@ -3508,7 +3518,7 @@ fn coroRewriteRegFutBuiltinProof(ls: LowSt, src: &List<AstNode>, rules: &CoroAss
             return ls;
         },
         AstBuiltin::Is { n: n } => {
-            oldName = lsNameText(&ls, src, n);
+            oldName = lsNameText(&mut ls, src, n);
             sub = coroSubstTypeName(&mut ls, rules, futureProto, &oldName, tySubst, calleeTypeParams, callerTypeParams, 0);
             if !sub.ok { ls.id = 0 - 1; return ls; };
             lsD = lsAddName(&mut ls, &sub.text);
@@ -3516,7 +3526,7 @@ fn coroRewriteRegFutBuiltinProof(ls: LowSt, src: &List<AstNode>, rules: &CoroAss
             return ls;
         },
         AstBuiltin::Cast { n: n } => {
-            oldName = lsNameText(&ls, src, n);
+            oldName = lsNameText(&mut ls, src, n);
             sub = coroSubstTypeName(&mut ls, rules, futureProto, &oldName, tySubst, calleeTypeParams, callerTypeParams, 0);
             if !sub.ok { ls.id = 0 - 1; return ls; };
             lsD = lsAddName(&mut ls, &sub.text);
@@ -3524,10 +3534,10 @@ fn coroRewriteRegFutBuiltinProof(ls: LowSt, src: &List<AstNode>, rules: &CoroAss
             return ls;
         },
         AstBuiltin::Project { n: n, f: f } => {
-            oldName = lsNameText(&ls, src, n);
+            oldName = lsNameText(&mut ls, src, n);
             sub = coroSubstTypeName(&mut ls, rules, futureProto, &oldName, tySubst, calleeTypeParams, callerTypeParams, 0);
             if !sub.ok { ls.id = 0 - 1; return ls; };
-            fname = lsNameText(&ls, src, f);
+            fname = lsNameText(&mut ls, src, f);
             lsD = lsAddName(&mut ls, &sub.text);
             vnId = ls.id;
             lsD = lsAddName(&mut ls, &fname);
@@ -3536,11 +3546,11 @@ fn coroRewriteRegFutBuiltinProof(ls: LowSt, src: &List<AstNode>, rules: &CoroAss
             return ls;
         },
         AstBuiltin::FieldBuiltin { owner: owner, n: n } => {
-            fname = lsNameText(&ls, src, n);
+            fname = lsNameText(&mut ls, src, n);
             ond = lsNodeAt(&ls, src, owner);
             ownerOpt = 0 - 1;
             if ond is AstNode::OptName && (ond as AstNode::OptName).value is AstOptName::SomeName {
-                oldOwner = lsNameText(&ls, src, ((ond as AstNode::OptName).value as AstOptName::SomeName).n);
+                oldOwner = lsNameText(&mut ls, src, ((ond as AstNode::OptName).value as AstOptName::SomeName).n);
                 sub = coroSubstTypeName(&mut ls, rules, futureProto, &oldOwner, tySubst, calleeTypeParams, callerTypeParams, 0);
                 if !sub.ok { ls.id = 0 - 1; return ls; };
                 lsD = lsAddName(&mut ls, &sub.text);
@@ -3594,7 +3604,7 @@ fn coroRewriteRegFutRhs(
     pr = (nd as AstNode::Proof).value;
     match pr {
         AstProof::ATerm { n: n } => {
-            nm = lsNameText(&ls, src, n);
+            nm = lsNameText(&mut ls, src, n);
             if nm.eqStr("return") { ls.id = 0 - 1; return ls; };
             pi = coroIndexOfText(&entry.params, &nm);
             if pi >= 0 {
@@ -3652,7 +3662,8 @@ fn coroRewriteRegFutRhs(
         },
         AstProof::Forall { n: n, gs: gs, b: b } => {
             gIds = [];
-            for gid in lsProofListIds(&ls, src, gs) {
+            gsIn = lsProofListIds(&mut ls, src, gs);
+            for gid in &gsIn {
                 ls = coroRewriteRegFutRhs(ls, src, rules, importedCoro, f, callIdx, entry, cinfo, tySubst, gid, futureProto, optionName, futInstName, specInstName, hasSpec, forPrePoll, specParams, unmod, refParams, depth);
                 if ls.id < 0 { return ls; };
                 gIds.push(ls.id);
@@ -3661,32 +3672,32 @@ fn coroRewriteRegFutRhs(
             ngs = ls.id;
             ls = coroRewriteRegFutRhs(ls, src, rules, importedCoro, f, callIdx, entry, cinfo, tySubst, b, futureProto, optionName, futInstName, specInstName, hasSpec, forPrePoll, specParams, unmod, refParams, depth);
             if ls.id < 0 { return ls; };
-            bnm = lsNameText(&ls, src, n);
+            bnm = lsNameText(&mut ls, src, n);
             bodyId = ls.id;
             lsD = lsAddName(&mut ls, &bnm);
             lsP = ls.id; lsD = lsAddNode(&mut ls, AstNode::Proof { value: AstProof::Forall { n: lsP, gs: ngs, b: bodyId } });
             return ls;
         },
         AstProof::FApp { f: head, xs: xs } => {
-            args = lsProofListIds(&ls, src, xs);
+            args = lsProofListIds(&mut ls, src, xs);
             // Case 1: Nested combinator arg substitution `Future::spec(argParam)` (R3)
             hnd = lsNodeAt(&ls, src, head);
             if size(&args) = 1 && hnd is AstNode::Proof && (hnd as AstNode::Proof).value is AstProof::ATerm {
-                hnm = lsNameText(&ls, src, ((hnd as AstNode::Proof).value as AstProof::ATerm).n);
+                hnm = lsNameText(&mut ls, src, ((hnd as AstNode::Proof).value as AstProof::ATerm).n);
                 if isFutureSpecFnName(&hnm, futureProto) {
                     argP = get(&args, 0);
                     argParamName = String::new();
                     a0nd = lsNodeAt(&ls, src, argP);
                     if a0nd is AstNode::Proof && (a0nd as AstNode::Proof).value is AstProof::ATerm {
-                        argParamName = lsNameText(&ls, src, ((a0nd as AstNode::Proof).value as AstProof::ATerm).n);
+                        argParamName = lsNameText(&mut ls, src, ((a0nd as AstNode::Proof).value as AstProof::ATerm).n);
                     } else if a0nd is AstNode::Proof && (a0nd as AstNode::Proof).value is AstProof::FApp {
                         afa = (a0nd as AstNode::Proof).value as AstProof::FApp;
                         abi = coroBuiltinOfProof(&ls, src, afa.f);
-                        aargs = lsProofListIds(&ls, src, afa.xs);
+                        aargs = lsProofListIds(&mut ls, src, afa.xs);
                         if size(&aargs) = 1 && abi is Option::Some && (abi as Option::Some).value is AstBuiltin::Primitive && ((abi as Option::Some).value as AstBuiltin::Primitive).op is AstPrim::DerefOf {
                             d0nd = lsNodeAt(&ls, src, get(&aargs, 0));
                             if d0nd is AstNode::Proof && (d0nd as AstNode::Proof).value is AstProof::ATerm {
-                                argParamName = lsNameText(&ls, src, ((d0nd as AstNode::Proof).value as AstProof::ATerm).n);
+                                argParamName = lsNameText(&mut ls, src, ((d0nd as AstNode::Proof).value as AstProof::ATerm).n);
                             };
                         };
                     };
@@ -3703,14 +3714,14 @@ fn coroRewriteRegFutRhs(
                                 ls = coroExpandAsyncCalleeSpecForArg(ls, f, callIdx, &innerCinfo, innerFutTy, futureProto, optionName, futInstName, specInstName, hasSpec, forPrePoll, specParams, unmod, refParams);
                                 if ls.id >= 0 { return ls; };
                                 // Try regular-fn Future constructor inner call
-                                innerEntry = coroLookupRegFutSpecFn(&ls, src, importedCoro, &innerCinfo.callee);
+                                innerEntry = coroLookupRegFutSpecFn(&mut ls, src, importedCoro, &innerCinfo.callee);
                                 if innerEntry.found && size(&innerEntry.params) = size(&innerCinfo.argLocals) {
                                     innerTySubst = coroBuildRegFutTySubst(&ls, f, &innerEntry, &innerCinfo, innerFutTy);
                                     for vi in 0..size(&innerEntry.ensVids) {
                                         vnd = lsNodeAt(&ls, src, get(&innerEntry.ensVids, vi));
                                         if vnd is AstNode::Validation && (vnd as AstNode::Validation).value is AstValidation::ProofAssert {
                                             ipId = ((vnd as AstNode::Validation).value as AstValidation::ProofAssert).p;
-                                            icl = coroExtractFutSpecClause(&ls, src, ipId, futureProto);
+                                            icl = coroExtractFutSpecClause(&mut ls, src, ipId, futureProto);
                                             if icl.kind = 1 && icl.rhsId >= 0 {
                                                 ls = coroRewriteRegFutRhs(ls, src, rules, importedCoro, f, callIdx, &innerEntry, &innerCinfo, &innerTySubst, icl.rhsId, futureProto, optionName, futInstName, specInstName, hasSpec, forPrePoll, specParams, unmod, refParams, depth + 1);
                                                 if ls.id >= 0 { return ls; };
@@ -3731,7 +3742,7 @@ fn coroRewriteRegFutRhs(
             if size(&args) = 1 && hbiOpt is Option::Some && (hbiOpt as Option::Some).value is AstBuiltin::Primitive && ((hbiOpt as Option::Some).value as AstBuiltin::Primitive).op is AstPrim::DerefOf {
                 a0nd = lsNodeAt(&ls, src, get(&args, 0));
                 if a0nd is AstNode::Proof && (a0nd as AstNode::Proof).value is AstProof::ATerm {
-                    rnm = lsNameText(&ls, src, ((a0nd as AstNode::Proof).value as AstProof::ATerm).n);
+                    rnm = lsNameText(&mut ls, src, ((a0nd as AstNode::Proof).value as AstProof::ATerm).n);
                     pi = coroIndexOfText(&entry.params, &rnm);
                     if pi >= 0 && pi < size(&cinfo.argLocals) && hasSpec {
                         alRaw = get(&cinfo.argLocals, pi);
@@ -3761,7 +3772,7 @@ fn coroRewriteRegFutRhs(
     return ls;
 };
 
-fn coroExtractOptionSomeInner(ls: &LowSt, src: &List<AstNode>, pId: Int) -> Int ~ {
+fn coroExtractOptionSomeInner(ls: &mut LowSt, src: &List<AstNode>, pId: Int) -> Int writes(ls) ~ {
     nd = lsNodeAt(ls, src, pId);
     if !(nd is AstNode::Proof) || !((nd as AstNode::Proof).value is AstProof::FApp) { return 0 - 1; };
     fa = (nd as AstNode::Proof).value as AstProof::FApp;
@@ -3949,7 +3960,7 @@ fn coroEmitRegFutAwaitInvs(
 ) -> LowSt writes(invAsserts, prePollPayloadsByAwait, readyPayloadsByAwait, forallAwaitSites) ~ {
     lsD = 0;
     lsP = 0;
-    entry = coroLookupRegFutSpecFn(&ls, src, importedCoro, &cinfo.callee);
+    entry = coroLookupRegFutSpecFn(&mut ls, src, importedCoro, &cinfo.callee);
     if !entry.found || size(&entry.params) != size(&cinfo.argLocals) { return ls; };
     callerSpecFn = coroDeriveCallerSpecFn(&mut ls, siteCallee, futureProto);
     if size(&callerSpecFn.bytes) = 0 { return ls; };
@@ -3960,7 +3971,7 @@ fn coroEmitRegFutAwaitInvs(
         vnd = lsNodeAt(&ls, src, get(&entry.ensVids, vi));
         if vnd is AstNode::Validation && (vnd as AstNode::Validation).value is AstValidation::ProofAssert {
             pId = ((vnd as AstNode::Validation).value as AstValidation::ProofAssert).p;
-            cl = coroExtractFutSpecClause(&ls, src, pId, futureProto);
+            cl = coroExtractFutSpecClause(&mut ls, src, pId, futureProto);
             if cl.kind = 1 && cl.rhsId >= 0 {
                 ls = coroRewriteRegFutRhs(ls, src, rules, importedCoro, f, callIdx, &entry, cinfo, &tySubst, cl.rhsId, futureProto, optionName, futInstName, specInstName, hasSpec, false, specParams, unmod, refParams, 0);
                 invRhs = ls.id;
@@ -3968,7 +3979,7 @@ fn coroEmitRegFutAwaitInvs(
                     ls = coroRewriteRegFutRhs(ls, src, rules, importedCoro, f, callIdx, &entry, cinfo, &tySubst, cl.rhsId, futureProto, optionName, futInstName, specInstName, hasSpec, true, specParams, unmod, refParams, 0);
                     preRhs = ls.id;
                     if preRhs >= 0 {
-                        if coroProofHasForallOrImplies(&ls, src, invRhs, 0) {
+                        if coroProofHasForallOrImplies(&mut ls, src, invRhs, 0) {
                             forallAwaitSites.insert(curAwaitIdx);
                         };
                         // AwaitK struct invariant: state is AwaitK => callerSpecFn((state as AwaitK).fut) === invRhs
@@ -3997,7 +4008,7 @@ fn coroEmitRegFutAwaitInvs(
                         lsP = ls.id; lsD = lsAddNode(&mut ls, AstNode::Statement { value: AstStatement::ValidationStatement { v: lsP } });
                         prePollPays.push(ls.id);
                         // Post-ready ghost affirm: SpecPred::holds(innerSpec, $dst) = true (unfolds nested combinator holds at inlineDepth 0 in rdyB)
-                        innerSpecExpr = coroExtractOptionSomeInner(&ls, src, preRhs);
+                        innerSpecExpr = coroExtractOptionSomeInner(&mut ls, src, preRhs);
                         if innerSpecExpr >= 0 {
                             holdsCall = coroResolveSpecPredHoldsCall(&mut ls, rules, holdsIndex, importedCoro, futureProto, siteFutTy, siteOutTy);
                             if size(&holdsCall.bytes) > 0 {
@@ -4638,7 +4649,7 @@ fn coroEmitPoll(ls: LowSt, callIdx: &CoroCallIndex, readyPayloadsByAwait: &HashM
     pollEns = 0 - 1;
     chkEns = 0 - 1;
     if hasPost && size(&holdsCallName.bytes) > 0 && size(&specCallName.bytes) > 0 {
-        optSomeName = findOptionSomeName(&ls, optionName);
+        optSomeName = lsOptionSomeName(optionName);
         s0a = lsATerm(&mut ls, String::fromStr("self"));
         s0b = lsDeref(&mut ls, s0a);
         curSpecP = lsField(&mut ls, futName, String::fromStr("spec"), s0b);
@@ -6886,7 +6897,7 @@ fn lowerOneCoroutine(ls: LowSt, holdsIndex: &List<String>, assocRules: &CoroAsso
     pollName = lwCat3(lwCat(String::fromStr("<"), &futName), String::fromStr(" as "), lwCat(clone(*futureProto), String::fromStr(">::poll")));
     checkName = lwCat3(lwCat(clone(*futureProto), String::fromStr(" for ")), &futName, String::fromStr("::poll"));
     outputTy = f.returns;
-    hasRawPost = lsHasValidations(&ls, src, f.ensures);
+    hasRawPost = lsHasValidations(&mut ls, src, f.ensures);
     hasSpec = HashMap::contains(&ls.types, &specName) || HashMap::contains(&ls.generics, &specName);
     hasPost = hasSpec && hasRawPost;
 
@@ -6922,6 +6933,10 @@ fn lowerOneCoroutine(ls: LowSt, holdsIndex: &List<String>, assocRules: &CoroAsso
 
     if hasRawPost && !hasSpec {
         return lfail(ls, String::fromStr("Type error: async fn postcondition missing spec type"));
+    };
+    if hasPost {
+        ls = lsRequireOptionProvider(ls, optionName);
+        if !ls.ok { return ls; };
     };
 
     ls = namedType(ls, clone(stateName), clone(genArgTys));
@@ -7162,11 +7177,12 @@ fn lowerOneCoroutine(ls: LowSt, holdsIndex: &List<String>, assocRules: &CoroAsso
             };
         };
         invAsserts = [];
-        for vid in lsBlockValidationIds(&ls, src, f.requires) {
+        reqVids = lsBlockValidationIds(&mut ls, src, f.requires);
+        for vid in &reqVids {
             vnd = lsNodeAt(&ls, src, vid);
             if vnd is AstNode::Validation && (vnd as AstNode::Validation).value is AstValidation::ProofAssert {
                 rawP = ((vnd as AstNode::Validation).value as AstValidation::ProofAssert).p;
-                if !lsProofMentionsAny(&ls, src, rawP, &excludedParamNames) {
+                if !lsProofMentionsAny(&mut ls, src, rawP, &excludedParamNames) {
                     ls = lsRewriteProofForFutureInv(ls, src, rawP, &specInstName, &specParamNames, &specRefNames);
                     lsP = ls.id; lsD = lsProofAssert(&mut ls, lsP);
                     invAsserts.push(ls.id);
@@ -7342,9 +7358,7 @@ fn lowerOneCoroutine(ls: LowSt, holdsIndex: &List<String>, assocRules: &CoroAsso
         };
         specBaseFnName = asyncImplFnName(&futName, futureProto, String::fromStr("spec"));
         if isBoundedFn {
-            optStdBase = String::fromStr("std$core$types$Option");
-            optBase = if size(&optionName.bytes) > 0 { clone(optionName) } else if HashMap::contains(&ls.generics, &optStdBase) || HashMap::contains(&ls.types, &optStdBase) { optStdBase } else { String::fromStr("Option") };
-            ls = namedType(ls, optBase, [specTy]);
+            ls = namedType(ls, clone(optionName), [specTy]);
             optSpecTy = ls.ty;
             ls = simpleType(ls, TyKind::Bool);
             boolTyS = ls.ty;
