@@ -6,7 +6,7 @@
 // The runtime MIR view omits contracts, loop specifications, and proof-only ghost payloads: this
 // pass validates the lowered and owned MIR before LLVM IR emission.
 
-import std::core::types { Option };
+import std::core::types { Option, Result };
 import std::set::set { HashSet };
 import std::sync::parallel { parallel };
 
@@ -34,6 +34,7 @@ import data::defs::defs { defBaseDef, defCanonicalName, defFnIndexMap, defLocalI
 import data::intrinsics::intrinsics { MirBinOp, MirIntrinsic, isListMutationIntrinsic };
 import data::meta::meta { FnKind };
 
+import mir::abi::layout { LayoutGraph, boundedLayoutGraph, boundedLayoutOf };
 import mir::abi::selected { SelectedBinding, selectedFnType, validSelectedBindingShape };
 import mir::reader::reader {
     Field,
@@ -55,16 +56,10 @@ import mir::reader::reader {
     programAt
 };
 import mir::support::support {
-    Layout,
     escaped,
     renderType,
-    declName,
     lookupDecl,
-    sizedArray,
     declaredName,
-    roundUp,
-    wordLayout,
-    simpleLayout,
     variantsOf,
     runtimeTypeKey
 };
@@ -91,83 +86,14 @@ fn global(prefix: &String, name: &String) -> String [{}] [{}] {
 
 // Types
 
-fn layoutOf(types: &List<TypeDecl>, t: &Type) -> Layout ~ {
-    simple = simpleLayout(t);
-    if simple.ok { return simple.layout; };
-    arr = sizedArray(t);
-    if arr.ok {
-        e = layoutOf(types, arr.elem);
-        return Layout { size: arr.length *| e.size, align: e.align };
-    };
-    if t is Type::TTuple {
-        align = 1;
-        end = 0;
-        for e in (t as Type::TTuple).elems {
-            l = layoutOf(types, e);
-            if l.align > align { align = l.align; };
-            end = roundUp(end, l.align) +| l.size;
-        };
-        return Layout { size: roundUp(end, align), align: align };
-    };
-    n = declaredName(types, t);
-    if !n.ok { return wordLayout(); };
-    i = lookupDecl(types, n.text);
-    if i < 0 { return wordLayout(); };
-    r = wordLayout();
-    match get(types, i) {
-        TypeDecl::DStruct { defId: defId, name: name, fields: fields } => {
-            align = 1;
-            end = 0;
-            for f in fields {
-                l = layoutOf(types, f.ty);
-                if l.align > align { align = l.align; };
-                end = roundUp(end, l.align) +| l.size;
-            };
-            r = Layout { size: roundUp(end, align), align: align };
-        },
-        TypeDecl::DEnum { defId: defId, name: name, variants: variants } => {
-            payload = 1;
-            widest = 0;
-            for v in variants {
-                align = 1;
-                end = 0;
-                for f in v.fields {
-                    l = layoutOf(types, f.ty);
-                    if l.align > align { align = l.align; };
-                    end = roundUp(end, l.align) +| l.size;
-                };
-                if align > payload { payload = align; };
-                if roundUp(end, align) > widest { widest = roundUp(end, align); };
-            };
-            start = roundUp(4, payload);
-            align = payload;
-            if align < 4 { align = 4; };
-            r = Layout { size: roundUp(start +| widest, align), align: align };
-        },
-    };
-    return r;
-};
-
-// The layout of a struct of these fields
-fn fieldsLayout(types: &List<TypeDecl>, fields: &List<Field>) -> Layout ~ {
-    align = 1;
-    end = 0;
-    for f in fields {
-        l = layoutOf(types, f.ty);
-        if l.align > align { align = l.align; };
-        end = roundUp(end, l.align) +| l.size;
-    };
-    return Layout { size: roundUp(end, align), align: align };
-};
-
-// The layout of a declared struct or enum
-fn declLayout(types: &List<TypeDecl>, d: &TypeDecl) -> Layout ~ {
-    return layoutOf(types, Type::TNamed { defId: typeDeclDefId(d), base: declName(d), args: [] });
-};
-
 // The 8-byte words of room a value held inline takes in a frame (Mir.slotsOf)
-fn slotsOf(types: &List<TypeDecl>, t: &Type) -> Int ~ {
-    return (layoutOf(types, t).size +| 7) / 8;
+fn slotsOf(types: &List<TypeDecl>, t: &Type, layouts: &mut LayoutGraph) -> Result<Int, String> ~ {
+    l = boundedLayoutOf(types, t, &mut *layouts);
+    if l is Result::Err { return Result::Err { error: (l as Result::Err).error }; };
+    n = (l as Result::Ok).value.size;
+    words = n / 8;
+    if n % 8 != 0 { words = words +| 1; };
+    return Result::Ok { value: words };
 };
 
 // ---- verification ----
@@ -181,7 +107,7 @@ fn noTy() -> TyRes [{}] [{}] {
 
 // Per-function positions are built once and shared by local typing and callee signatures.
 // Preserve the first declaration of duplicate IDs; never put recursive Type values in the index.
-struct FunctionIndex { pub fnCount: Int, pub byName: HashMap<String, Int>, pub selected: List<SelectedBinding>, pub selectedByName: HashMap<String, Int>, pub ctorToDecl: HashMap<String, Int>, pub locals: List<HashMap<Int, Int>>, pub entry: HashMap<Int, Int>, pub hasLocalOpen: Bool, pub defByName: HashMap<String, Int> } invariant
+struct FunctionIndex { pub fnCount: Int, pub byName: HashMap<String, Int>, pub selected: List<SelectedBinding>, pub selectedByName: HashMap<String, Int>, pub ctorToDecl: HashMap<String, Int>, pub locals: List<HashMap<Int, Int>>, pub entry: HashMap<Int, Int>, pub hasLocalOpen: Bool, pub defByName: HashMap<String, Int>, pub frames: List<List<String>>, pub entryFrames: List<String> } invariant
     [{ affirm fnCount >= 0; }];
 fn emptyLocalIndex() -> HashMap<Int, Int> [{}] [{}] {
     return HashMap::new();
@@ -1910,11 +1836,32 @@ fn blockProblemPrefix(fnName: &String, bid: Int) -> String ~ {
     d4 = out.pushStrView(": ");
     return out;
 };
-fn functionProblems(types: &List<TypeDecl>, p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<Int, Int>) -> List<String> ~ {
+// Aligned with `f.locals`; empty where the local fits a frame.
+fn frameProblems(types: &List<TypeDecl>, f: &Function, layouts: &mut LayoutGraph) -> List<String> ~ {
+    out = List::withCapacity(size(&f.locals));
+    for d in &f.locals {
+        m = String::new();
+        slots = slotsOf(types, &d.ty, &mut *layouts);
+        words = 0;
+        if slots is Result::Ok {
+            words = (slots as Result::Ok).value;
+        } else {
+            why = (slots as Result::Err).error;
+            m = fnProblemPrefix(&f.name); d0 = m.pushByte(toByte(95)); d1 = pushIntDigits(&mut m, d.id); d2 = m.pushStrView(" is "); rt = renderType(&d.ty); d3 = m.pushStr(&rt); d4 = m.pushStrView(", which has no frame layout: "); d5 = m.pushStr(&why);
+        };
+        if words > 8192 {
+            m = fnProblemPrefix(&f.name); d0 = m.pushByte(toByte(95)); d1 = pushIntDigits(&mut m, d.id); d2 = m.pushStrView(" is "); rt = renderType(&d.ty); d3 = m.pushStr(&rt); d4 = m.pushStrView(", which takes "); d5 = pushIntDigits(&mut m, words); d6 = m.pushStrView(" words, more than the 8192 that a value held in a frame can have");
+        };
+        out.push(m);
+    };
+    return out;
+};
+fn functionProblems(types: &List<TypeDecl>, p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<Int, Int>, frames: &List<String>) -> List<String> ~ {
     out = [];
     if findBlock(f, 0) < 0 {
         m = fnProblemPrefix(&f.name); dm = m.pushStrView("no entry block bb0"); out.push(m);
     };
+    k = 0;
     for d in &f.locals {
         if isUnknown(&d.ty) {
             m = fnProblemPrefix(&f.name); d0 = m.pushByte(toByte(95)); d1 = pushIntDigits(&mut m, d.id); d2 = m.pushStrView(" has no known type"); out.push(m);
@@ -1922,9 +1869,11 @@ fn functionProblems(types: &List<TypeDecl>, p: &Program, funcs: &FunctionIndex, 
         if size(f.typeParams) = 0 && hasProjection(&d.ty) {
             m = fnProblemPrefix(&f.name); d0 = m.pushByte(toByte(95)); d1 = pushIntDigits(&mut m, d.id); d2 = m.pushStrView(" has unnormalized projection type "); rt = renderType(&d.ty); d3 = m.pushStr(&rt); out.push(m);
         };
-        if d.ty is Type::TArray && slotsOf(types, &d.ty) > 8192 {
-            m = fnProblemPrefix(&f.name); d0 = m.pushByte(toByte(95)); d1 = pushIntDigits(&mut m, d.id); d2 = m.pushStrView(" is "); rt = renderType(&d.ty); d3 = m.pushStr(&rt); d4 = m.pushStrView(", which takes "); d5 = pushIntDigits(&mut m, slotsOf(types, &d.ty)); d6 = m.pushStrView(" words, more than the 8192 that an array held in a frame can have"); out.push(m);
+        if k >= 0 && k < size(frames) {
+            fp = &get(frames, k);
+            if size(&(*fp).bytes) > 0 { out.push(clone(*fp)); };
         };
+        k = k +| 1;
     };
     for pid in &f.params {
         if !declared(locals, pid) {
@@ -2266,11 +2215,11 @@ fn lptVerifyOrder(fns: &List<Function>) -> List<Int> ~ {
 };
 fn verifyProgramSerial(p: &Program, funcs: &FunctionIndex, legacy: Bool, worker: Bool) -> String ~ {
     i = 0;
-    while i < size(p.functions) && i < size(funcs.locals)
+    while i < size(p.functions) && i < size(funcs.locals) && i < size(funcs.frames)
         [{ affirm i >= 0; affirm i <= size(p.functions); affirm i <= size(funcs.locals); }]
         shrinks size(p.functions) - i
     {
-        ps = functionProblems(p.types, p, funcs, &get(p.functions, i), &get(funcs.locals, i));
+        ps = functionProblems(p.types, p, funcs, &get(p.functions, i), &get(funcs.locals, i), &get(funcs.frames, i));
         if size(ps) > 0 { return clone(get(ps, 0)); };
         i = i + 1;
     };
@@ -2301,10 +2250,10 @@ fn verifyStripeHasProblem(p: &Program, funcs: &FunctionIndex, order: &List<Int>,
     for pos in 0..nFns {
         if (pos % workers) = w && pos < size(order) {
             fi = get(order, pos);
-            if fi >= 0 && fi < nFns && fi < size(&funcs.locals) {
+            if fi >= 0 && fi < nFns && fi < size(&funcs.locals) && fi < size(&funcs.frames) {
                 fun = &get(p.functions, fi);
                 loc = &get(funcs.locals, fi);
-                ps = functionProblems(&p.types, p, funcs, fun, loc);
+                ps = functionProblems(&p.types, p, funcs, fun, loc, &get(funcs.frames, fi));
                 if size(&ps) > 0 { return true; };
                 if capturesNeedProvenance(p, fun, loc, legacy, worker) { return true; };
                 if localOpenHasUserDrop(p, funcs, fun, loc) { return true; };
@@ -2318,11 +2267,14 @@ fn verifyProgramWithSelected(p: &Program, selected: &List<SelectedBinding>, lega
     nFnsInit = size(p.functions);
     let byName: HashMap<String, Int> = HashMap::withCapacity(nFnsInit + 1);
     indexes = List::withCapacity(nFnsInit);
+    layouts = boundedLayoutGraph(&p.types);
+    frames = List::withCapacity(nFnsInit);
     i = 0;
     while i < nFnsInit [{ affirm i >= 0; affirm i <= nFnsInit; }] shrinks nFnsInit - i {
         f = &get(p.functions, i);
         byName.insertIfAbsentBorrowed(&(*f).name, i);
         indexes.push(indexLocals(f));
+        frames.push(frameProblems(&p.types, f, &mut layouts));
         i = i + 1;
     };
     byName.insertIfAbsentBorrowed(&p.entry.name, nFnsInit);
@@ -2349,8 +2301,8 @@ fn verifyProgramWithSelected(p: &Program, selected: &List<SelectedBinding>, lega
             defByName.insertIfAbsentBorrowed(&(*de).canonicalName, di);
         };
     };
-    funcs = FunctionIndex { fnCount: nFnsInit + 1, byName: byName, selected: clone(selected), selectedByName: selectedByName, ctorToDecl: ctorToDecl, locals: indexes, entry: indexLocals(&p.entry), hasLocalOpen: hasLocalOpen, defByName: defByName };
-    all = functionProblems(p.types, p, funcs, &p.entry, &funcs.entry);
+    funcs = FunctionIndex { fnCount: nFnsInit + 1, byName: byName, selected: clone(selected), selectedByName: selectedByName, ctorToDecl: ctorToDecl, locals: indexes, entry: indexLocals(&p.entry), hasLocalOpen: hasLocalOpen, defByName: defByName, frames: frames, entryFrames: frameProblems(&p.types, &p.entry, &mut layouts) };
+    all = functionProblems(p.types, p, funcs, &p.entry, &funcs.entry, &funcs.entryFrames);
     if size(all) > 0 { return clone(get(all, 0)); };
     if localOpenHasUserDrop(p, &funcs, &p.entry, &funcs.entry) { return String::fromStr("cannot execute a Drop destructor inside an open local(...) invariant block (must be non-reentrant)"); };
     nFns = size(&p.functions);

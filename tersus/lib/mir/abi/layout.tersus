@@ -36,7 +36,10 @@ enum LayoutVisit { Active, Done { shape: AbiLayout } };
 impl Clone for LayoutVisit { };
 struct LayoutGraph {
     pub checked: Bool,
+    // Lenient resolution like `checked = false`, but overflow and inline cycles fail instead of wrapping or recursing.
+    pub bounded: Bool,
     pub index: HashMap<String, Int>,
+    pub variantOwners: HashMap<String, Int>,
     pub visited: HashMap<Int, LayoutVisit>,
     pub pending: List<Type>,
     pub error: String,
@@ -47,7 +50,40 @@ fn layoutGraph(types: &List<TypeDecl>, checked: Bool) -> LayoutGraph ~ {
     if checked {
         for i in 0..size(types) { index.insertIfAbsent(declName(get(types, i)), i); };
     };
-    return LayoutGraph { checked: checked, index: index, visited: HashMap::new(), pending: [], error: String::new() };
+    return LayoutGraph { checked: checked, bounded: false, index: index, variantOwners: HashMap::new(), visited: HashMap::new(), pending: [], error: String::new() };
+};
+
+// Reusable across queries: only completed layouts are memoized, so a failed walk leaves no entry behind.
+fn boundedLayoutGraph(types: &List<TypeDecl>) -> LayoutGraph ~ {
+    g = layoutGraph(types, true);
+    g.checked = false;
+    g.bounded = true;
+    for di in 0..size(types) {
+        td = &get(*types, di);
+        match td {
+            TypeDecl::DStruct { defId: ud, name: sn, fields: uf } => { },
+            TypeDecl::DEnum { defId: ud, name: un, variants: vs } => {
+                owner = g.index.lookup(un, 0 - 1);
+                for v in vs { g.variantOwners.insertIfAbsentBorrowed(&v.name, owner); };
+            },
+        };
+    };
+    return g;
+};
+
+// Indexed `lookupDecl(declaredName(...))`, keeping `ownerOf`'s struct-first, first-enum resolution.
+fn boundedDeclIndex(types: &List<TypeDecl>, t: &Type, g: &LayoutGraph) -> Int ~ {
+    if t is Type::TVariant {
+        own = g.index.lookup((t as Type::TVariant).name, 0 - 1);
+        if own >= 0 && own < size(types) {
+            d = &get(types, own);
+            if (*d) is TypeDecl::DStruct { return own; };
+        };
+        return g.variantOwners.lookup((t as Type::TVariant).name, 0 - 1);
+    };
+    n = declaredName(types, t);
+    if !n.ok { return 0 - 1; };
+    return g.index.lookup(&n.text, 0 - 1);
 };
 
 fn layoutRoundUp(n: Int, a: Int, checked: Bool) -> Option<Int> ~ {
@@ -130,11 +166,11 @@ fn fieldListLayout(types: &List<TypeDecl>, fields: &List<Field>, g: &mut LayoutG
     for f in fields {
         field = walkLayout(types, &f.ty, &mut *g);
         if field is Option::None { return Option::None; };
-        next = placeLayoutField(&total, (field as Option::Some).value, g.checked);
+        next = placeLayoutField(&total, (field as Option::Some).value, g.checked || g.bounded);
         if next is Option::None { return Option::None; };
         total = (next as Option::Some).value;
     };
-    return finishLayout(total, g.checked);
+    return finishLayout(total, g.checked || g.bounded);
 };
 
 fn nominalLayout(types: &List<TypeDecl>, decl: &TypeDecl, g: &mut LayoutGraph) -> Option<AbiLayout> ~ {
@@ -148,13 +184,32 @@ fn nominalLayout(types: &List<TypeDecl>, decl: &TypeDecl, g: &mut LayoutGraph) -
         if l.layout.size > payload.layout.size { payload.layout.size = l.layout.size; };
         if l.pointers { payload.pointers = true; };
     };
-    start = layoutRoundUp(4, payload.layout.align, g.checked);
+    start = layoutRoundUp(4, payload.layout.align, g.checked || g.bounded);
     if start is Option::None { return Option::None; };
     off = (start as Option::Some).value;
-    if g.checked && payload.layout.size > 9223372036854775807 -| off { return Option::None; };
+    if (g.checked || g.bounded) && payload.layout.size > 9223372036854775807 -| off { return Option::None; };
     payload.layout.size = payload.layout.size +| off;
     if payload.layout.align < 4 { payload.layout.align = 4; };
-    return finishLayout(payload, g.checked);
+    return finishLayout(payload, g.checked || g.bounded);
+};
+
+fn boundedNominalLayout(types: &List<TypeDecl>, t: &Type, i: Int, g: &mut LayoutGraph) -> Option<AbiLayout> ~ {
+    if i < 0 || i >= size(types) { return Option::None; };
+    memo = g.visited.lookupIndex(&i);
+    if memo >= 0 {
+        visit = clone(*g.visited.valueRefAt(memo));
+        if visit is LayoutVisit::Done { return Option::Some { value: (visit as LayoutVisit::Done).shape }; };
+        g.error = "Recursive inline layout: ".concatString(renderType(t));
+        return Option::None;
+    };
+    g.visited.insert(i, LayoutVisit::Active);
+    shape = nominalLayout(types, get(types, i), &mut *g);
+    if shape is Option::Some {
+        g.visited.insert(i, LayoutVisit::Done { shape: clone((shape as Option::Some).value) });
+    } else {
+        dR = g.visited.remove(&i);
+    };
+    return shape;
 };
 
 fn setLayoutVisitAt(m: &mut HashMap<Int, LayoutVisit>, idx: Int, val: LayoutVisit) -> Int writes(m) ~ {
@@ -178,7 +233,7 @@ fn walkLayout(types: &List<TypeDecl>, t: &Type, g: &mut LayoutGraph) -> Option<A
         elem = walkLayout(types, arr.elem, &mut *g);
         if elem is Option::None { return Option::None; };
         e = (elem as Option::Some).value;
-        if g.checked && (arr.length < 0 || (e.layout.size > 0 && arr.length > 9223372036854775807 / e.layout.size)) { return Option::None; };
+        if (g.checked || g.bounded) && (arr.length < 0 || (e.layout.size > 0 && arr.length > 9223372036854775807 / e.layout.size)) { return Option::None; };
         return Option::Some { value: AbiLayout { layout: Layout { size: arr.length *| e.layout.size, align: e.layout.align }, pointers: arr.length > 0 && e.pointers } };
     };
     if t is Type::TTuple {
@@ -186,11 +241,16 @@ fn walkLayout(types: &List<TypeDecl>, t: &Type, g: &mut LayoutGraph) -> Option<A
         for e in (t as Type::TTuple).elems {
             field = walkLayout(types, e, &mut *g);
             if field is Option::None { return Option::None; };
-            next = placeLayoutField(&total, (field as Option::Some).value, g.checked);
+            next = placeLayoutField(&total, (field as Option::Some).value, g.checked || g.bounded);
             if next is Option::None { return Option::None; };
             total = (next as Option::Some).value;
         };
-        return finishLayout(total, g.checked);
+        return finishLayout(total, g.checked || g.bounded);
+    };
+    if g.bounded {
+        i = boundedDeclIndex(types, t, g);
+        if i >= 0 { return boundedNominalLayout(types, t, i, &mut *g); };
+        return Option::Some { value: plainAbiLayout(8, 8) };
     };
     if !g.checked {
         n = declaredName(types, t);
@@ -230,6 +290,15 @@ fn layoutOf(types: &List<TypeDecl>, t: &Type) -> Layout ~ {
     r = walkLayout(types, t, &mut g);
     if r is Option::Some { return (r as Option::Some).value.layout; };
     return wordLayout();
+};
+
+// A frame layout for the verifier: an inline cycle or a size past the Int range is an error.
+fn boundedLayoutOf(types: &List<TypeDecl>, t: &Type, g: &mut LayoutGraph) -> Result<Layout, String> ~ {
+    g.error = String::new();
+    r = walkLayout(types, t, &mut *g);
+    if r is Option::Some { return Result::Ok { value: (r as Option::Some).value.layout }; };
+    if size(&g.error.bytes) > 0 { return Result::Err { error: clone(g.error) }; };
+    return Result::Err { error: "Layout size overflow: ".concatString(renderType(t)) };
 };
 
 fn checkNativeLayout(types: &List<TypeDecl>, t: &Type, g: &mut LayoutGraph) -> Result<AbiLayout, String> ~ {
