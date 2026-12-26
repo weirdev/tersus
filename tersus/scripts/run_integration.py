@@ -72,7 +72,7 @@ def manifest(compiler):
     return [
         Bucket('integration-heavy-a', [
             Lane(2, [native('mir_passes_and_cli', mir, entry_finish=True)]),
-            Lane(2, [python('opt_replay')]),
+            Lane(2, [python('opt_replay'), python('counted_loops')]),
         ]),
         Bucket('integration-heavy-b1', [
             Lane(2, [

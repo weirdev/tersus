@@ -1,0 +1,373 @@
+import std::core::types { Option };
+import data::codec::codec { IntKind, intKindLlvmType, intKindOf, intKindSigned, pushIntDigits };
+import data::intrinsics::intrinsics { MirBinOp, MirIntrinsic };
+import mir::emit::types { Ctx, localTypeOf, sigIndex };
+import mir::emit::operations { emitStatement, rvalue, storeResult };
+import mir::emit::values { ConstPool, Gen, blockLabel, emit, failG, ins, label, loadAt, operandValue, storeAt };
+import mir::support::cfg { boolAt, intAtDef, localSpan, makeBools, makeInts, operandLocal, safeSetBool, safeSetInt };
+import mir::ownership::analysis { buildPredsById };
+import mir::ownership::common { stmtDef, termDef };
+import mir::reader::reader { Constant, Function, MirBlock, Operand, Rvalue, Statement, Terminator, swapRefRoot };
+import mir::support::support { showInt };
+
+struct CountedLoop {
+    pub header: Int,
+    pub body: Int,
+    pub exit: Int,
+    pub latch: Int,
+    pub update: Int,
+    pub test: Int,
+    pub index: Int,
+    pub boundLocal: Int,
+    pub boundLiteral: String,
+    pub kind: IntKind,
+    pub ascending: Bool,
+    pub magnitude: String,
+};
+struct LoopPlans { pub edges: HashMap<Int, Int>, pub plans: List<CountedLoop> };
+fn noLoopPlans() -> LoopPlans ~ { return LoopPlans { edges: HashMap::new(), plans: [] }; };
+
+fn integerText(o: &Operand) -> String ~ {
+    if o is Operand::Const {
+        v = (o as Operand::Const).value;
+        if v is Constant::CInt { return showInt((v as Constant::CInt).n); };
+        if v is Constant::CBigInt { return clone((v as Constant::CBigInt).text); };
+    };
+    return String::new();
+};
+
+fn assignmentRoot(s: &Statement) -> Int ~ {
+    if s is Statement::AssignRef { return (s as Statement::AssignRef).local; };
+    return stmtDef(s);
+};
+
+fn binaryStepMagnitude(rv: &Rvalue, index: Int, kind: IntKind, ascending: Bool) -> String ~ {
+    if !(rv is Rvalue::BinaryOp) { return String::new(); };
+    op = rv as Rvalue::BinaryOp;
+    add = op.op is MirBinOp::Add || op.op is MirBinOp::AddNsw;
+    sub = op.op is MirBinOp::Sub || op.op is MirBinOp::SubNsw;
+    if !add && !sub { return String::new(); };
+    text = if operandLocal(&op.a) = index { integerText(&op.b) }
+        else if add && operandLocal(&op.b) = index { integerText(&op.a) }
+        else { String::new() };
+    neg = text.startsWith("-");
+    if neg && !intKindSigned(kind) { return String::new(); };
+    if (add != neg) != ascending { return String::new(); };
+    mag = if neg && size(&text.bytes) > 1 { text.slice(1, size(&text.bytes)) } else { text };
+    if mag.eqStr("0") { return String::new(); };
+    return mag;
+};
+
+fn assignedStepMagnitude(b: &MirBlock, pos: Int, rv: &Rvalue, index: Int, kind: IntKind, ascending: Bool) -> String ~ {
+    if rv is Rvalue::Use && pos > 0 && pos < size(&b.stmts) {
+        source = rv as Rvalue::Use;
+        tmp = operandLocal(&source.o);
+        prev = &get(b.stmts, pos - 1);
+        if tmp <= 0 || !(*prev is Statement::Assign) { return String::new(); };
+        prior = (*prev) as Statement::Assign;
+        if prior.local != tmp { return String::new(); };
+        return binaryStepMagnitude(&prior.rv, index, kind, ascending);
+    };
+    return binaryStepMagnitude(rv, index, kind, ascending);
+};
+
+fn stepMagnitude(b: &MirBlock, pos: Int, index: Int, kind: IntKind, ascending: Bool) -> String ~ {
+    if pos < 0 || pos >= size(&b.stmts) { return String::new(); };
+    st = &get(b.stmts, pos);
+    if *st is Statement::Assign {
+        sa = (*st) as Statement::Assign;
+        return assignedStepMagnitude(b, pos, &sa.rv, index, kind, ascending);
+    };
+    if *st is Statement::AssignRef {
+        sr = (*st) as Statement::AssignRef;
+        if size(&sr.steps) = 0 { return assignedStepMagnitude(b, pos, &sr.rv, index, kind, ascending); };
+    };
+    return String::new();
+};
+
+fn recurrence(f: &Function, h: &MirBlock, b: &MirBlock, test: Int, iv: &Operand, bound: &Operand, ascending: Bool) -> Option<CountedLoop> ~ {
+    index = operandLocal(iv);
+    boundLocal = operandLocal(bound);
+    if index <= 0 || boundLocal = 0 || boundLocal = index { return Option::None; };
+    literal = if boundLocal < 0 { integerText(bound) } else { String::new() };
+    if boundLocal < 0 && size(&literal.bytes) = 0 { return Option::None; };
+    ty = localTypeOf(f, index);
+    if !ty.ok { return Option::None; };
+    k = intKindOf(&ty.ty);
+    if k is Option::None { return Option::None; };
+    kind = (k as Option::Some).value;
+    if boundLocal >= 0 {
+        other = localTypeOf(f, boundLocal);
+        if !other.ok || other.ty != ty.ty { return Option::None; };
+    };
+    update = -1;
+    for p in 0..size(&b.stmts) {
+        if assignmentRoot(&get(b.stmts, p)) = index { update = p; };
+    };
+    magnitude = stepMagnitude(b, update, index, kind, ascending);
+    if size(&magnitude.bytes) = 0 || !(h.term is Terminator::Switch) { return Option::None; };
+    sw = h.term as Terminator::Switch;
+    return Option::Some { value: CountedLoop {
+        header: h.id, body: sw.yes, exit: sw.no, latch: b.id, update: update, test: test,
+        index: index, boundLocal: boundLocal, boundLiteral: literal, kind: kind, ascending: ascending, magnitude: magnitude,
+    } };
+};
+
+fn candidate(f: &Function, pos: &List<Int>, predCounts: &List<Int>, reads: &List<Int>, b: &MirBlock) -> Option<CountedLoop> ~ {
+    if !(b.term is Terminator::Goto) || size(&b.stmts) = 0 { return Option::None; };
+    header = (b.term as Terminator::Goto).block;
+    // With two predecessors, a reachable header has one entry and one latch.
+    if header <= 0 || header = b.id || intAtDef(predCounts, header, 0) != 2 { return Option::None; };
+    hp = intAtDef(pos, header, -1);
+    if hp < 0 || hp >= size(&f.blocks) { return Option::None; };
+    h = &get(f.blocks, hp);
+    if !((*h).term is Terminator::Switch) || size(&(*h).stmts) != 1 { return Option::None; };
+    sw = (*h).term as Terminator::Switch;
+    test = operandLocal(&sw.cond);
+    if test <= 0 || sw.yes = sw.no || sw.yes = header || sw.no = header || intAtDef(reads, test, 0) != 1 { return Option::None; };
+    st = &get((*h).stmts, 0);
+    if !(*st is Statement::Assign) || ((*st) as Statement::Assign).local != test { return Option::None; };
+    rv = ((*st) as Statement::Assign).rv;
+    if !(rv is Rvalue::BinaryOp) { return Option::None; };
+    cmp = rv as Rvalue::BinaryOp;
+    if !(cmp.op is MirBinOp::Lt || cmp.op is MirBinOp::Gt) { return Option::None; };
+    forward = recurrence(f, h, b, test, &cmp.a, &cmp.b, cmp.op is MirBinOp::Lt);
+    if forward is Option::Some { return forward; };
+    return recurrence(f, h, b, test, &cmp.b, &cmp.a, cmp.op is MirBinOp::Gt);
+};
+
+fn addressedRoot(rv: &Rvalue) -> Int ~ {
+    if rv is Rvalue::Borrow { return (rv as Rvalue::Borrow).root; };
+    if rv is Rvalue::ListOp {
+        list = rv as Rvalue::ListOp;
+        op = list.op;
+        if (op is MirIntrinsic::RefAddr || op is MirIntrinsic::DynRefToAddr || op is MirIntrinsic::CellBorrow
+            || op is MirIntrinsic::CellBorrowMut || op is MirIntrinsic::UninitGet) && size(&list.args) = 1 {
+            return operandLocal(&get(list.args, 0));
+        };
+    };
+    return -1;
+};
+
+fn exposedLocals(cx: &Ctx, f: &Function, span: Int) -> List<Bool> [{ affirm span >= 1; }] ~ {
+    exposed = makeBools(span, false);
+    for l in &f.borrowed { exposed = safeSetBool(exposed, l, true); };
+    for l in &f.mutBorrowed { exposed = safeSetBool(exposed, l, true); };
+    for b in &f.blocks {
+        for s in &b.stmts {
+            root = -1;
+            if s is Statement::Assign {
+                sa = s as Statement::Assign;
+                root = addressedRoot(&sa.rv);
+            } else if s is Statement::Peek {
+                sp = s as Statement::Peek;
+                root = addressedRoot(&sp.rv);
+                exposed = safeSetBool(exposed, sp.local, true);
+            } else if s is Statement::AssignRef {
+                sr = s as Statement::AssignRef;
+                root = addressedRoot(&sr.rv);
+            };
+            if root >= 0 { exposed = safeSetBool(exposed, root, true); };
+            swapped = swapRefRoot(s);
+            if swapped >= 0 { exposed = safeSetBool(exposed, swapped, true); };
+        };
+        if b.term is Terminator::Call {
+            call = b.term as Terminator::Call;
+            si = -1;
+            if call.callee is Operand::Const && (call.callee as Operand::Const).value is Constant::CFn {
+                callee = (call.callee as Operand::Const).value as Constant::CFn;
+                si = sigIndex(cx, &callee.name);
+            };
+            // The native ABI can pass a MIR local by address even without an explicit Borrow.
+            i = 0;
+            for a in &call.args {
+                byAddress = true;
+                if si >= 0 && si < size(&cx.sigs) {
+                    sig = &get(cx.sigs, si);
+                    byAddress = boolAt(&(*sig).ptrs, i);
+                };
+                if byAddress {
+                    l = operandLocal(a);
+                    if l >= 0 { exposed = safeSetBool(exposed, l, true); };
+                };
+                i = i + 1;
+            };
+        };
+    };
+    return exposed;
+};
+
+fn singleUpdate(f: &Function, pos: &List<Int>, preds: &List<List<Int>>, c: &CountedLoop) -> Bool ~ {
+    bound = c.boundLocal;
+    work = [c.latch];
+    let seen: HashSet<Int> = HashSet::new();
+    seen.insert(c.latch);
+    entered = false;
+    p = 0;
+    // Walking predecessors up to the guard proves there is no other way to the latch.
+    while p < size(&work) [{ affirm p >= 0; }] ~ {
+        id = get(&work, p);
+        p = p + 1;
+        if id <= 0 || id = c.exit || id >= size(preds) { return false; };
+        bi = intAtDef(pos, id, -1);
+        if bi < 0 || bi >= size(&f.blocks) { return false; };
+        b = &get(f.blocks, bi);
+        d = termDef(&(*b).term);
+        if d >= 0 && (d = c.index || d = bound) { return false; };
+        for i in 0..size(&(*b).stmts) {
+            w = assignmentRoot(&get((*b).stmts, i));
+            if w >= 0 && (w = bound || (w = c.index && (id != c.latch || i != c.update))) { return false; };
+        };
+        for source in &get(preds, id) {
+            if source = c.header {
+                if id != c.body { return false; };
+                entered = true;
+            } else if !HashSet::contains(&seen, &source) {
+                seen.insert(source);
+                work.push(source);
+            };
+        };
+    };
+    return entered;
+};
+
+fn countedEdges(cx: &Ctx, f: &Function, pos: &List<Int>, predCounts: &List<Int>, reads: &List<Int>, ssa: &List<Bool>, bspan: Int) -> LoopPlans [{ affirm bspan >= 1; }] ~ {
+    let found: List<CountedLoop> = [];
+    let out: HashMap<Int, Int> = HashMap::new();
+    for b in &f.blocks {
+        c = candidate(f, pos, predCounts, reads, b);
+        if c is Option::Some {
+            plan = (c as Option::Some).value;
+            // Only discard an SSA guard. The recurrence and bound must use real slots.
+            if boolAt(ssa, plan.test) && !boolAt(ssa, plan.index) && !boolAt(ssa, plan.boundLocal) { found.push(plan); };
+        };
+    };
+    if size(&found) = 0 { return noLoopPlans(); };
+    exposed = exposedLocals(cx, f, localSpan(&f.locals));
+    preds = buildPredsById(&f.blocks, bspan);
+    let accepted: List<Int> = [];
+    claims = makeInts(bspan, 0);
+    for i in 0..size(&found) {
+        c = &get(found, i);
+        if !boolAt(&exposed, (*c).index) && !boolAt(&exposed, (*c).boundLocal) && !boolAt(&exposed, (*c).test) && singleUpdate(f, pos, &preds, c) {
+            accepted.push(i);
+            claims = safeSetInt(claims, (*c).header, intAtDef(&claims, (*c).header, 0) + 1);
+        };
+    };
+    for i in &accepted {
+        if i < 0 || i >= size(&found) { continue; };
+        c = &get(found, i);
+        // An unreachable header can have two latches and no entry. Neither may claim its guard.
+        if intAtDef(&claims, (*c).header, 0) = 1 {
+            out.insert((*c).header, i);
+            out.insert((*c).latch, i);
+        };
+    };
+    return LoopPlans { edges: out, plans: found };
+};
+
+fn countSlot(header: Int) -> String ~ { return "%loop.remaining.".thenString(showInt(header)); };
+fn boundName(header: Int) -> String ~ { return "%lb.".thenString(showInt(header)); };
+
+fn loopBranch(g: &mut Gen, cond: &String, yes: Int, no: Int, countedEntry: Bool) -> Int ~ {
+    line = String::fromStr("br i1 ");
+    a = line.pushStr(cond);
+    b = line.pushStrView(if countedEntry { ", label %loop.start." } else { ", label %bb" });
+    c = pushIntDigits(&mut line, yes);
+    d = line.pushStrView(", label %bb");
+    e = pushIntDigits(&mut line, no);
+    return emit(g, &line);
+};
+
+fn loopInstr<'a, 'b, 'c>(g: &mut Gen, name: Str<'a>, op: Str<'b>, dt: Str<'c>, x: &String, y: &String) -> String ~ {
+    line = String::fromStr(op);
+    a = line.pushStrView(" ");
+    b = line.pushStrView(dt);
+    c = line.pushStrView(" ");
+    d = line.pushStr(x);
+    e = line.pushStrView(", ");
+    f = line.pushStr(y);
+    return ins(g, name, &line);
+};
+
+fn emitCountedEntry(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, c: &CountedLoop, unit: Bool) -> Int ~ {
+    dt = intKindLlvmType(c.kind);
+    lt = localTypeOf(f, c.index);
+    index = operandValue(g, pool, cx, f, &lt.ty, Operand::Copy { local: c.index });
+    bound = String::new();
+    boundLocal = c.boundLocal;
+    if unit && boundLocal >= 0 {
+        // The private bound's guard load dominates the latch.
+        bound = boundName(c.header);
+        line = clone(bound);
+        a = line.pushStrView(" = load ");
+        b = line.pushStrView(dt);
+        d = line.pushStrView(", ptr %l.");
+        e = pushIntDigits(&mut line, boundLocal);
+        dl = emit(g, &line);
+    } else {
+        bound = if boundLocal >= 0 { operandValue(g, pool, cx, f, &lt.ty, Operand::Copy { local: boundLocal }) } else { clone(c.boundLiteral) };
+    };
+    op = if c.ascending { if intKindSigned(c.kind) { "icmp slt" } else { "icmp ult" } }
+        else { if intKindSigned(c.kind) { "icmp sgt" } else { "icmp ugt" } };
+    test = loopInstr(g, "c", op, dt, &index, &bound);
+    if unit { return loopBranch(g, &test, c.body, c.exit, false); };
+    dg = loopBranch(g, &test, c.header, c.exit, true);
+    de = label(g, "loop.start.".thenString(showInt(c.header)));
+    room = countSlot(c.header);
+    alloc = String::fromStr("    ");
+    aalloc = alloc.pushStr(&room);
+    balloc = alloc.pushStrView(" = alloca ");
+    calloc = alloc.pushStrView(dt);
+    (*g).temps.push(alloc);
+    // Entering a strict range puts distance in 1..2^width-1, even across the signed boundary.
+    distance = if c.ascending { loopInstr(g, "loop.distance", "sub", dt, &bound, &index) }
+        else { loopInstr(g, "loop.distance", "sub", dt, &index, &bound) };
+    one = String::fromStr("1");
+    lessOne = loopInstr(g, "loop.last", "sub", dt, &distance, &one);
+    quotient = loopInstr(g, "loop.quotient", "udiv", dt, &lessOne, &c.magnitude);
+    count = loopInstr(g, "loop.count", "add", dt, &quotient, &one);
+    ds = storeAt(g, &lt.ty, &room, &count);
+    return emit(g, "br label %".thenString(blockLabel(c.body)));
+};
+
+fn emitCountedBlock(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &Function, c: &CountedLoop, b: &MirBlock) -> Int ~ {
+    dl = label(g, blockLabel(b.id));
+    unit = c.magnitude.eqStr("1");
+    if b.id = c.header { return emitCountedEntry(g, pool, cx, f, c, unit); };
+    lt = localTypeOf(f, c.index);
+    nextIndex = String::new();
+    i = 0;
+    for st in &b.stmts {
+        if unit && i = c.update {
+            // Reuse the original store's value, including its checked arithmetic.
+            if st is Statement::Assign {
+                sa = st as Statement::Assign;
+                nextIndex = rvalue(g, pool, cx, f, &lt.ty, &sa.rv);
+            } else if st is Statement::AssignRef {
+                sr = st as Statement::AssignRef;
+                nextIndex = rvalue(g, pool, cx, f, &lt.ty, &sr.rv);
+            } else {
+                return failG(g, String::fromStr("Invalid counted-loop update"));
+            };
+            ds = storeResult(g, cx, entry, f, c.index, &nextIndex);
+        } else {
+            ds = emitStatement(g, pool, cx, entry, f, st);
+        };
+        i = i + 1;
+    };
+    dt = intKindLlvmType(c.kind);
+    if unit {
+        bound = if c.boundLocal >= 0 { boundName(c.header) } else { clone(c.boundLiteral) };
+        more = loopInstr(g, "lc.", "icmp ne", dt, &nextIndex, &bound);
+        return loopBranch(g, &more, c.body, c.exit, false);
+    };
+    room = countSlot(c.header);
+    remaining = loadAt(g, &lt.ty, &room);
+    one = String::fromStr("1");
+    zero = String::fromStr("0");
+    next = loopInstr(g, "loop.next", "sub", dt, &remaining, &one);
+    ds = storeAt(g, &lt.ty, &room, &next);
+    more = loopInstr(g, "loop.more", "icmp ne", dt, &next, &zero);
+    return loopBranch(g, &more, c.body, c.exit, false);
+};
