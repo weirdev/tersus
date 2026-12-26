@@ -166,7 +166,12 @@ written. `InvOpen TARGET BINDERS BODY` is a `local(inv) |ghost st| { ... }` or
 zero-binder `atomic(...) { op }` and binderless `local(...) { op }` forms are
 retired and refused by the parser). Both
 appear only in parser output: `lib/elaborate/invariants.tersus` lowers them
-before anything else reads the program.
+before anything else reads the program. The lowering names the builtins it
+uses by their typed `Builtin` values and the traits its impls implement
+(`Clone`, `Copy`, `Drop`) by `$lang$<Role>` names, which elaboration binds to
+the lang item's single provider once the module's own `@lang` declarations are
+known; neither is a source spelling, so no declaration in the user's module
+can capture them.
 Other list kinds are `Names`,
 `Values`, `Expressions`, `Validations`, `Proofs`, `Fields`, `Variants`,
 `ValueFields`, `Types`, `Args`, `TraitFns` and `Bounds`.
