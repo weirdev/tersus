@@ -1,0 +1,175 @@
+import std::core::types { Option };
+import data::ast::ast { AstBuiltin, AstNode, AstValue };
+import data::codec::codec { pushIntDigits };
+import data::intrinsics::intrinsics { AstPrim };
+import data::validator::validator { ValidatorBuiltin, ValueRef };
+import mir::full::records { splitNodeRef };
+import mir::full::tokens { wordIs };
+import mir::pack::proofs { PackTerm };
+import mir::encode::proofs { proofValue };
+import mir::encode::sequencefacts { proofBuiltin };
+import mir::encode::types { ProgramEnv, splitEnvLookup };
+import mir::encode::wire {
+    BuildState, EncStep, LambdaInfo, LambdaPart, SplitEnv, ValidatorSymbol,
+    applyBuiltinStep, applySymStep, assignStep, assumeStep, freshLocal, internSymbol,
+    literalBigInt, localRef, splitNameValue, splitTermItems, splitTermView, termRef
+};
+
+struct RecipeBuild {
+    pub node: Int,
+    pub parts: List<LambdaPart>,
+    pub captures: List<ValueRef>,
+    pub key: String,
+    pub state: BuildState
+};
+
+fn recipeLeaf(part: LambdaPart, acc: RecipeBuild) -> RecipeBuild ~ {
+    acc.node = size(&acc.parts);
+    acc.parts.push(part);
+    return acc;
+};
+
+fn recipeOf(penv: &ProgramEnv, extra: &List<AstNode>, env: &SplitEnv, index: &String, id: Int, list: Bool, fuel: Int, acc: RecipeBuild) -> RecipeBuild ~ {
+    if fuel <= 0 { acc.node = -1; return acc; };
+    term = splitTermView(&penv.baseArena, extra, id);
+    if term is PackTerm::Bound {
+        n = splitNameValue(&penv.baseArena, extra, (term as PackTerm::Bound).n);
+        if !list && n = index {
+            d = acc.key.pushStrView("i;");
+            return recipeLeaf(LambdaPart::Index, acc);
+        };
+        acc.node = -1;
+        return acc;
+    };
+    if term is PackTerm::Atom {
+        n = splitNameValue(&penv.baseArena, extra, (term as PackTerm::Atom).n);
+        if acc.state.exports.contains(&n) { acc.node = -1; return acc; };
+        bound = splitEnvLookup(&penv.sharedData, env, &n);
+        if !bound.found || !(wordIs(&bound.value, 0, "copy") || (!list && wordIs(&bound.value, 0, "const") && wordIs(&bound.value, 1, "int"))) {
+            acc.node = -1;
+            return acc;
+        };
+        RecipeBuild { node: priorNode, parts: parts, captures: captures, key: key, state: state } = acc;
+        v = proofValue(&bound.value, state);
+        acc = RecipeBuild { node: -1, parts: parts, captures: captures, key: key, state: v.state };
+        if !v.ok { return acc; };
+        pos = size(&acc.captures);
+        acc.captures.push(v.value);
+        d = acc.key.pushStrView(if list { "l;" } else { "a;" });
+        return recipeLeaf(LambdaPart::Capture { pos: pos }, acc);
+    };
+    if !list && term is PackTerm::Constant {
+        val = (term as PackTerm::Constant).v;
+        if val >= 0 && val < size(&penv.baseArena) + size(extra) {
+            node = splitNodeRef(&penv.baseArena, extra, val);
+            if (*node) is AstNode::Value && ((*node) as AstNode::Value).value is AstValue::VInt {
+                digits = splitNameValue(&penv.baseArena, extra, (((*node) as AstNode::Value).value as AstValue::VInt).n);
+                RecipeBuild { node: priorNode, parts: parts, captures: captures, key: key, state: state } = acc;
+                lit = literalBigInt(&digits, state);
+                acc = RecipeBuild { node: -1, parts: parts, captures: captures, key: key, state: lit.state };
+                if !lit.ok { return acc; };
+                d0 = acc.key.pushStrView("c");
+                d1 = pushIntDigits(&mut acc.key, lit.id);
+                d2 = acc.key.pushStrView(";");
+                return recipeLeaf(LambdaPart::Constant { term: lit.id }, acc);
+            };
+        };
+    };
+    if term is PackTerm::Call {
+        call = term as PackTerm::Call;
+        symbol = proofBuiltin(&penv.baseArena, extra, call.f);
+        if symbol.found && symbol.value is AstBuiltin::Primitive {
+            op = (symbol.value as AstBuiltin::Primitive).op;
+            args = splitTermItems(&penv.baseArena, extra, call.xs);
+            if op is AstPrim::DerefOf && size(&args) = 1 {
+                return recipeOf(penv, extra, env, index, get(&args, 0), list, fuel - 1, acc);
+            };
+            if !list && size(&args) = 2 && (op is AstPrim::Get || op is AstPrim::Plus || op is AstPrim::Minus || op is AstPrim::Times) {
+                lhs = recipeOf(penv, extra, env, index, get(&args, 0), op is AstPrim::Get, fuel - 1, acc);
+                if lhs.node < 0 { return lhs; };
+                left = lhs.node;
+                rhs = recipeOf(penv, extra, env, index, get(&args, 1), false, fuel - 1, lhs);
+                if rhs.node < 0 { return rhs; };
+                right = rhs.node;
+                d = rhs.key.pushStrView(if op is AstPrim::Get { "get;" } else if op is AstPrim::Plus { "add;" } else if op is AstPrim::Minus { "sub;" } else { "mul;" });
+                operation = if op is AstPrim::Get { ValidatorBuiltin::Get } else if op is AstPrim::Plus { ValidatorBuiltin::Add } else if op is AstPrim::Minus { ValidatorBuiltin::Sub } else { ValidatorBuiltin::Mul };
+                return recipeLeaf(LambdaPart::Binary { op: operation, left: left, right: right }, rhs);
+            };
+        };
+    };
+    acc.node = -1;
+    return acc;
+};
+
+struct RecipeResult { pub info: Option<LambdaInfo>, pub state: BuildState };
+fn buildRecipe(penv: &ProgramEnv, extra: &List<AstNode>, env: &SplitEnv, index: &String, id: Int, state: BuildState) -> RecipeResult ~ {
+    built = recipeOf(penv, extra, env, index, id, false, 32, RecipeBuild { node: -1, parts: [], captures: [], key: String::new(), state: state });
+    st = built.state;
+    if built.node < 0 { return RecipeResult { info: Option::None, state: st }; };
+    sym = internSymbol(ValidatorSymbol::Lambda { key: built.key.asStr() }, &mut st);
+    return RecipeResult { info: Option::Some { value: LambdaInfo { id: sym, registration: -1, parts: built.parts, captures: built.captures } }, state: st };
+};
+
+struct RecipeTape { pub steps: List<EncStep>, pub value: ValueRef, pub state: BuildState };
+fn applyRecipe(info: &LambdaInfo, steps: List<EncStep>, state: BuildState) -> RecipeTape ~ {
+    fresh = freshLocal(state);
+    steps.push(applySymStep(fresh.id, info.id, clone(info.captures)));
+    return RecipeTape { steps: steps, value: localRef(fresh.id), state: fresh.state };
+};
+
+fn snapshotRecipe(info: LambdaInfo, steps: List<EncStep>, state: BuildState) -> RecipeTape ~ {
+    st = state;
+    captures = [];
+    for r in &info.captures {
+        if r is ValueRef::Local {
+            alloc = freshLocal(st);
+            steps.push(assignStep(alloc.id, r));
+            captures.push(localRef(alloc.id));
+            st = alloc.state;
+        } else {
+            captures.push(r);
+        };
+    };
+    m = info;
+    d = mem::replace(&mut m.captures, captures);
+    applied = applyRecipe(&m, steps, st);
+    if !(applied.value is ValueRef::Local) { return applied; };
+    appLocal = (applied.value as ValueRef::Local).local;
+    m.registration = appLocal;
+    applied.state.lambdas.push(m);
+    return applied;
+};
+
+// This defines only the RHS. Any equality to a real sequence still needs its own range proof.
+fn instantiateRecipe(info: &LambdaInfo, index: ValueRef, steps: List<EncStep>, state: BuildState) -> RecipeTape ~ {
+    applied = applyRecipe(info, steps, state);
+    st = applied.state;
+    steps = applied.steps;
+    values = [];
+    for part in &info.parts {
+        match part {
+            LambdaPart::Index => { values.push(index); },
+            LambdaPart::Capture { pos: p } => {
+                if p < 0 || p >= size(&info.captures) { return RecipeTape { steps: steps, value: termRef(0), state: st }; };
+                values.push(get(&info.captures, p));
+            },
+            LambdaPart::Constant { term: t } => { values.push(termRef(t)); },
+            LambdaPart::Binary { op: op, left: l, right: r } => {
+                n = size(&values);
+                if l < 0 || r < 0 || l >= n || r >= n { return RecipeTape { steps: steps, value: termRef(0), state: st }; };
+                a = get(&values, l);
+                b = get(&values, r);
+                fresh = freshLocal(st);
+                steps.push(applyBuiltinStep(fresh.id, op, [a, b]));
+                values.push(localRef(fresh.id));
+                st = fresh.state;
+            },
+        };
+    };
+    n = size(&values);
+    if n <= 0 { return RecipeTape { steps: steps, value: termRef(0), state: st }; };
+    fresh = freshLocal(st);
+    steps.push(applyBuiltinStep(fresh.id, ValidatorBuiltin::Get, [applied.value, index]));
+    steps.push(assumeStep(0, localRef(fresh.id), get(&values, n - 1)));
+    return RecipeTape { steps: steps, value: localRef(fresh.id), state: fresh.state };
+};

@@ -21,7 +21,7 @@ import mir::encode::lifetimes { LifetimeModel, lifetimeLoopHavocs };
 import mir::encode::contracts { RuleState, appendSteps, calleeEnsuresContractWithDefs, contractClauses, definitionEnvSplit, exprToProof, functionContractWithDefs, substituteProof };
 import mir::encode::notes { maybeNotedProof, maybeWithNote };
 import mir::encode::proofbuilders { mkAssert };
-import mir::encode::proofs { proofCheck, refOperandTokens };
+import mir::encode::proofs { ProofCheckResult, proofCheck, refOperandTokens };
 import mir::encode::quantifiers { assumedForall, assumedImplies };
 import mir::encode::references { RefContext, TypedStepsAcc, bindView, havocOne, keepsShape, loopReboundViews };
 import mir::encode::sequence { applyStep };
@@ -33,7 +33,7 @@ import mir::encode::wire {
     applyBuiltinStep, applySymStep, bindSplitLocal, checkStep, emptySplitEnv, encStep, fieldSymbol,
     fnTableContains, fnTableIndex, freshLocal, internSymbol, isBoxDerefFn, isFnConstTokens, literalInt,
     localRef, operandAt, relOfInt, splitNameValue, splitStatementAt, splitTermItems,
-    splitTermView, stripEncSteps, termRef, validatorSymbol
+    splitTermView, stripEncSteps, termRef, trimRecipes, validatorSymbol
 };
 fn loopType(
     penv: &ProgramEnv,
@@ -1034,7 +1034,15 @@ fn expandDefinitions(base: &List<AstNode>, extra: List<AstNode>, clauses: &List<
 };
 
 struct InvariantAcc { pub ok: Bool, pub extra: List<AstNode>, pub checks: List<EncStep>, pub assumptions: List<EncStep>, pub state: BuildState };
-fn encodeInvariantClause(penv: &ProgramEnv, env: &SplitEnv, clauseId: Int, acc: InvariantAcc) -> InvariantAcc ~ {
+// Entry and latch replay the check tape, not the post-havoc assumptions.
+fn checkInvariant(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, proofId: Int, keep: Int, state: BuildState) -> ProofCheckResult ~ {
+    saved = clone(state.lambdas);
+    d0 = trimRecipes(&mut state, keep);
+    checked = proofCheck(penv, extra, env, proofId, state);
+    d1 = mem::replace(&mut checked.state.lambdas, saved);
+    return checked;
+};
+fn encodeInvariantClause(penv: &ProgramEnv, env: &SplitEnv, clauseId: Int, keep: Int, acc: InvariantAcc) -> InvariantAcc ~ {
     if !acc.ok { return acc; };
     accExtra = acc.extra;
     accChecks = acc.checks;
@@ -1059,7 +1067,7 @@ fn encodeInvariantClause(penv: &ProgramEnv, env: &SplitEnv, clauseId: Int, acc: 
         assExtra = assumed.extra;
         assSteps = assumed.steps;
         assState = assumed.state;
-        checked = proofCheck(penv, assExtra, env, p, assState);
+        checked = checkInvariant(penv, assExtra, env, p, keep, assState);
         if !checked.ok { return InvariantAcc { ok: false, extra: checked.extra, checks: accChecks, assumptions: accAssumptions, state: checked.state }; };
         chkExtra = checked.extra;
         chkSteps = checked.steps;
@@ -1077,7 +1085,7 @@ fn encodeInvariantClause(penv: &ProgramEnv, env: &SplitEnv, clauseId: Int, acc: 
         assExtra = assumed.extra;
         assSteps = assumed.steps;
         assState = assumed.state;
-        checked = proofCheck(penv, assExtra, env, p, assState);
+        checked = checkInvariant(penv, assExtra, env, p, keep, assState);
         if !checked.ok { return InvariantAcc { ok: false, extra: checked.extra, checks: accChecks, assumptions: accAssumptions, state: checked.state }; };
         chkExtra = checked.extra;
         chkSteps = checked.steps;
@@ -1088,7 +1096,7 @@ fn encodeInvariantClause(penv: &ProgramEnv, env: &SplitEnv, clauseId: Int, acc: 
         assumptions = appendSteps(accAssumptions, &assSteps);
         return InvariantAcc { ok: true, extra: chkExtra, checks: checks, assumptions: assumptions, state: chkState };
     };
-    checked = proofCheck(penv, accExtra, env, p, accState);
+    checked = checkInvariant(penv, accExtra, env, p, keep, accState);
     if !checked.ok { return InvariantAcc { ok: false, extra: checked.extra, checks: accChecks, assumptions: accAssumptions, state: checked.state }; };
     chkExtra = checked.extra;
     chkSteps = checked.steps;
@@ -1222,6 +1230,8 @@ fn encodeLoopCore(
     extra: List<AstNode>,
     withCondition: BuildState
 ) -> LoopCore ~ {
+    keep = withCondition.recipeBlockEntry;
+    d0 = trimRecipes(&mut withCondition, keep);
     rIdx = regions.lookupIndex(&blockId);
     let regSet: HashSet<Int> = HashSet::new();
     if rIdx >= 0 {
@@ -1345,6 +1355,8 @@ fn encodeLoopCore(
     if !zr.ok { return rejectedLoopCore(ex2, zr.state); };
     zeroRef = termRef(zr.id);
     b3 = zr.state;
+    // Rank snapshots are defined by measureSteps, after post-havoc assumptions run.
+    dRank = trimRecipes(&mut b3, keep);
 
     heldAcc = TypedStepsAcc { ok: true, extra: ex2, steps: [], state: b3 };
     for l in &heldOnly {
@@ -1383,13 +1395,14 @@ fn encodeLoopCore(
     invEnv = definitionEnvSplit(penv, clone(spec.env), &typeState);
     invAcc = InvariantAcc { ok: true, extra: expExtra, checks: [], assumptions: appendSteps(reboundSteps, &typeStepsOut), state: typeState };
     for cid in &expClauses {
-        invAcc = encodeInvariantClause(penv, &invEnv, cid, invAcc);
+        invAcc = encodeInvariantClause(penv, &invEnv, cid, keep, invAcc);
     };
     if !invAcc.ok { return rejectedLoopCore(invAcc.extra, invAcc.state); };
     invExtra = invAcc.extra;
     invChecks = invAcc.checks;
     invAssumptions = invAcc.assumptions;
     invState = invAcc.state;
+    dR = trimRecipes(&mut invState, keep);
 
     if isMayDiverge && !mayDivergeFn(&penv.baseArena, &invExtra, fnInfo) {
         invChecks.push(checkStep(2, clone(zeroRef), clone(zeroRef)));
@@ -1493,24 +1506,21 @@ fn encodeLoopCfg(
     blockId: Int,
     testEntry: Int,
     spec: &LoopInfo,
+    cfg: &CondCfgInfo,
     extra: List<AstNode>,
     preState: BuildState
 ) -> LoopEncoding ~ {
-    rIdx = regions.lookupIndex(&blockId);
-    emptyReg = HashSet::new();
-    loopRegRef = if rIdx >= 0 { regions.valueRefAt(rIdx) } else { &emptyReg };
-    cfg = analyzeLoopConditionCfg(fnInfo, spec, loopRegRef);
-    if !cfg.ok { return rejectedLoop(extra, preState); };
+    if !(*cfg).ok { return rejectedLoop(extra, preState); };
 
     dummyLocal = if size(&fnInfo.localIds) > 0 { get(&fnInfo.localIds, 0) } else { 0 };
-    core = encodeLoopCore(penv, refs, regions, defAssigned, lifetimes, fnInfo, blockId, spec, &cfg.condBlocks, dummyLocal, extra, preState);
+    core = encodeLoopCore(penv, refs, regions, defAssigned, lifetimes, fnInfo, blockId, spec, &(*cfg).condBlocks, dummyLocal, extra, preState);
     if !core.ok { return rejectedLoop(core.extra, core.state); };
 
     regionWithTest = core.regionSorted;
     regionWithTest.push(testEntry);
     ending = ExecutionEnd::LoopCfg {
         testEntry: testEntry,
-        exit: cfg.exitBlock,
+        exit: (*cfg).exitBlock,
         body: spec.body,
         region: regionWithTest,
         checks: core.checks,

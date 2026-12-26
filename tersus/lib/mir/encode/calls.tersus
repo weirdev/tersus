@@ -21,100 +21,49 @@ import mir::encode::analysis { HeldParam, heldParams, identityResult, intListHas
 import mir::encode::checks { FnConversion, callNamesOf, fnConversions, localTypeOf, reachesNameGraph };
 import mir::encode::composites { TypedSteps, lastSteps, sizeParameterSteps, typeFacts, validOperand };
 import mir::encode::contracts {
-    RuleState, appendSteps, appendTermSteps, applyEntryContractDefs, bindRuleLocal, calleeEnsuresContractWithDefs,
+    RuleState, appendSteps, applyEntryContractDefs, bindRuleLocal, calleeEnsuresContractWithDefs,
     contractClauses, contractSteps, contractStepsWithDefs, exportContractDefs, functionContractWithDefs
 };
 import mir::encode::loops { exprOperand, mayDivergeFn, remapProofCallEnv, terminationAt };
 import mir::encode::notes { maybeWithNote, tagStepsContext };
 import mir::encode::pointersteps { pointerStatement };
 import mir::encode::proofbuilders { mkAssert, mkAtom, mkBool, mkInt, mkPrimApp, mkPrimOp, mkRel };
-import mir::encode::proofs { ProofResult, proofOperand, proofValue, refOperandTokens };
+import mir::encode::proofs { refOperandTokens };
 import mir::encode::references {
     CallProofResult, HeldLocalEntry, HeldOutput, PostLocalEntry, PostOutput, RefContext,
     badCallProof, lookupNamedParamLocal, lookupParamIndex, paramNameLocalsOf, replacePlace
 };
 import mir::encode::sequence { applyStep, firstSteps, getSteps, popSteps, pushSteps, setSteps };
-import mir::encode::sequencefacts { addFreeNames, lambdaNameKey, proofBuiltin };
+import mir::encode::recipes { instantiateRecipe };
+import mir::encode::sequencefacts { proofBuiltin };
 import mir::encode::types {
     BlanketStubSpec, BoxedLoanInfo, ProgramEnv, SharedEnvData, SuffixFnEntry, TypeDeclInfo, TypeTable, baseNameOf, boxContent, boxedLoan, buildTypeTable,
     fieldTypeLookup, fieldsOfRef, fnIsUpdateCapable, holdsRefStored, listElement, listHasString, pushDeclFields, splitEnvLookup, tupleElemTypes, unref, variantFamily
 };
 import mir::encode::variants { argumentVariantRequirement, narrowedValueParam, narrowedVariantType, requireNarrowedProofArgs };
 import mir::encode::wire {
-    ArenaStepsResult, BuildState, CtorFieldId, EncStep, FnInfo, FnTable, LambdaInfo, LocalInfo, SplitEnv, SplitPayload, StepsResult, StorageInfo, ValidatorSymbol,
-    applyBuiltinStep, applySymStep, assignStep, assumeStep, bindSplitEnv, bindSplitLocal, bindSplitOldLocal, buildFnTable, checkStep, emptyFnInfo, emptySplitEnv, encStep,
+    ArenaStepsResult, BuildState, CtorFieldId, EncStep, FnInfo, FnTable, LocalInfo, SplitEnv, SplitPayload, StepsResult, StorageInfo, ValidatorSymbol,
+    applyBuiltinStep, applySymStep, assignStep, assumeStep, bindSplitLocal, bindSplitOldLocal, buildFnTable, checkStep, emptyFnInfo, emptySplitEnv, encStep,
     fnTableContains, fnTableIndex, fresh, freshLocal, havocStep, internSymbol, isBoxDerefFn, isFnConstTokens, isStubInTable,
     literalInt, localRef, operandAt, ownSeenBefore, ownSplitEnv, parseFnInfo, prependCtorFields, sourceSuffix,
     splitAddPayload, splitNameValue, splitTermItems, splitTermView, termRef, validatorSymbol
 };
 
-// ---- Lambda instantiation (SelfHostedMir.hs:618-670, 775-791) ----
-fn lambdaName(base: &List<AstNode>, extra: &List<AstNode>, index: &String, id: Int) -> String ~ {
-    return lambdaNameKey(base, extra, index, id);
-};
-fn lambdaFree(penv: &ProgramEnv, extra: &List<AstNode>, env: &SplitEnv, id: Int) -> List<String> ~ {
-    return addFreeNames(penv, extra, env, id, []);
-};
-
-struct LambdaFreeAcc { pub ok: Bool, pub refs: List<ValueRef>, pub state: BuildState };
-fn addLambdaFreeArg(penv: &ProgramEnv, env: &SplitEnv, varName: &String, acc: LambdaFreeAcc) -> LambdaFreeAcc ~ {
-    if !acc.ok { return acc; };
-    accRefs = acc.refs;
-    accState = acc.state;
-    lu = splitEnvLookup(&penv.sharedData, env, varName);
-    if !lu.found { return LambdaFreeAcc { ok: false, refs: accRefs, state: accState }; };
-    val = proofValue(&lu.value, accState);
-    if !val.ok { return LambdaFreeAcc { ok: false, refs: accRefs, state: val.state }; };
-    p4t0 = accRefs; p4t0.push(val.value); return LambdaFreeAcc { ok: true, refs: p4t0, state: val.state };
-};
-fn lambdaOf(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, index: &String, id: Int, state: BuildState) -> ProofResult ~ {
-    key = lambdaName(&penv.baseArena, &extra, index, id);
-    st = state;
-    lamFnId = internSymbol(ValidatorSymbol::Lambda { key: key.asStr() }, &mut st);
-    freeNames = lambdaFree(penv, &extra, env, id);
-    argAcc = LambdaFreeAcc { ok: true, refs: [], state: st };
-    for varName in &freeNames {
-        argAcc = addLambdaFreeArg(penv, env, varName, argAcc);
-    };
-    if !argAcc.ok { return ProofResult { ok: false, extra: extra, steps: [], value: termRef(0), state: argAcc.state }; };
-    alloc = freshLocal(argAcc.state);
-    local = alloc.id;
-    apply = applySymStep(local, lamFnId, argAcc.refs);
-    return ProofResult { ok: true, extra: extra, steps: [apply], value: localRef(local), state: alloc.state };
-};
-fn instantiateLambda(penv: &ProgramEnv, extra: List<AstNode>, info: &LambdaInfo, kToks: &List<Token>, state: BuildState) -> ArenaStepsResult ~ {
-    sM = lambdaOf(penv, extra, &info.env, &info.param, info.bodyNode, state);
-    if !sM.ok { return ArenaStepsResult { ok: false, extra: sM.extra, steps: [], state: sM.state }; };
-    envWithK = bindSplitEnv(clone(info.env), clone(info.param), clone(kToks));
-    sT = proofOperand(penv, sM.extra, &envWithK, info.bodyNode, sM.state);
-    if !sT.ok { return ArenaStepsResult { ok: false, extra: sT.extra, steps: [], state: sT.state }; };
-    refK = operandAt(kToks, 0, size(kToks), sT.state);
-    if !refK.ok { return ArenaStepsResult { ok: false, extra: sT.extra, steps: [], state: refK.state }; };
-    alloc = freshLocal(refK.state);
-    local = alloc.id;
-    element = applyBuiltinStep(local, ValidatorBuiltin::Get, [sM.value, refK.refVal]);
-    assumed = assumeStep(0, localRef(local), sT.value);
-    p4t1 = appendTermSteps(sM.steps, &sT.steps); p4t1.push(element); p4t1.push(assumed); steps = p4t1;
-    return ArenaStepsResult { ok: true, extra: sT.extra, steps: steps, state: alloc.state };
-};
-fn instantiateOneLambda(penv: &ProgramEnv, info: &LambdaInfo, kToks: &List<Token>, acc: ArenaStepsResult) -> ArenaStepsResult ~ {
-    inst = instantiateLambda(penv, acc.extra, info, kToks, clone(acc.state));
-    if !inst.ok { return ArenaStepsResult { ok: acc.ok, extra: inst.extra, steps: acc.steps, state: acc.state }; };
-    return ArenaStepsResult { ok: true, extra: inst.extra, steps: appendSteps(acc.steps, &inst.steps), state: inst.state };
-};
-fn lambdaInstances(penv: &ProgramEnv, extra: List<AstNode>, kToks: &List<Token>, state: BuildState) -> ArenaStepsResult ~ {
-    if size(&state.lambdas) = 0 { return ArenaStepsResult { ok: true, extra: extra, steps: [], state: state }; };
-    lambdas = clone(state.lambdas);
-    n = size(&lambdas);
-    acc = ArenaStepsResult { ok: true, extra: extra, steps: [], state: state };
-    // Haskell prepends onto buildLambdas and folds head-to-tail (newest first).
-    for i in 0..n {
-        acc = instantiateOneLambda(penv, get(&lambdas, n - 1 - i), kToks, acc);
-    };
-    return acc;
-};
 fn indexInstances(penv: &ProgramEnv, extra: List<AstNode>, kToks: &List<Token>, state: BuildState) -> ArenaStepsResult ~ {
-    return lambdaInstances(penv, extra, kToks, state);
+    if size(&state.lambdas) = 0 { return ArenaStepsResult { ok: true, extra: extra, steps: [], state: state }; };
+    k = operandAt(kToks, 0, size(kToks), state);
+    if !k.ok { return ArenaStepsResult { ok: true, extra: extra, steps: [], state: k.state }; };
+    st = k.state;
+    recipes = mem::replace(&mut st.lambdas, []);
+    steps = [];
+    n = size(&recipes);
+    for i in 0..n {
+        inst = instantiateRecipe(&get(recipes, n - 1 - i), k.refVal, steps, st);
+        steps = inst.steps;
+        st = inst.state;
+    };
+    d = mem::replace(&mut st.lambdas, recipes);
+    return ArenaStepsResult { ok: true, extra: extra, steps: steps, state: st };
 };
 fn tailAfterColon(s: &String) -> String ~ {
     n = size(s.bytes);
