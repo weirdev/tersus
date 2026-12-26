@@ -80,8 +80,7 @@ an execution `RuleContext`.
 `Match SUBJECT ARMS`, `IfLet SUBJECT PATTERN YES NO`, `LetPattern PATTERN SUBJECT`, `LetElse PATTERN SUBJECT OTHERWISE`, and `WhileLet PATTERN SUBJECT VS T XS` are statements.
 `MatchExpr SUBJECT ARMS` and `IfLetExpr SUBJECT ARM NO` are expressions.
 Statement bodies refer to `Statements` lists; expression bodies refer to an
-expression. `IfLetExpr` uses a single `FlatExprArm` (with `FlatExprArmEnd` as its tail) for the success pattern and body. Match lists use `FlatStmtArm PATTERN BODY TAIL`/`FlatStmtArmEnd`
-or `FlatExprArm PATTERN BODY TAIL`/`FlatExprArmEnd`, respectively.
+expression. `IfLetExpr` uses a single `FlatExprArm` (with `FlatExprArmEnd` as its tail) for the success pattern and body (`GuardedExprArm` is refused on `IfLetExpr`). Match lists use `FlatStmtArm PATTERN BODY TAIL`/`GuardedStmtArm PATTERN GUARD BODY TAIL`/`FlatStmtArmEnd` (kind `56`) and `FlatExprArm PATTERN BODY TAIL`/`GuardedExprArm PATTERN GUARD BODY TAIL`/`FlatExprArmEnd` (kind `57`) where `GUARD` is a `parsed`-stage `Expression` (kind `6`).
 
 Pattern nodes (kind `55`, `parsed` stage only):
 - `FlatPattern CTOR BINDINGS LINE COL` holds a constructor name and a list of `FlatBinding FIELD BINDER TAIL LINE COL` records ending in `FlatBindingEnd`.
