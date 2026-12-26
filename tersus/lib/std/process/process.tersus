@@ -6,12 +6,13 @@ import std::word { Byte, toByte, toInt };
 import std::eq { Eq };
 import std::string { String, Str };
 import std::io::io { IoError, IoErrorKind, Read, Write };
+import std::os::linux { Memfd };
 import std::sys::console { rtFlushStdout, rtFlushStderr };
 import std::sys::io { slotEnvp };
 import std::sys::mem { alignUp, rtLoadWord };
 import std::sys::linux {
     sysFork, oRdonly, oWronly, oCloexec, oNonblock,
-    fSetfd, fGetfl, fSetfl, fDupfdCloexec,
+    fGetfd, fSetfd, fdCloexec, fGetfl, fSetfl, fDupfdCloexec,
     atEmptyPath, wNoHang, sigKill, rlimitStack,
     pollIn, pollOut, pollErr, pollHup, pollNval,
     errIntr, errAgain,
@@ -822,6 +823,15 @@ struct Command {
 
 impl Clone for Command { };
 
+struct SyncObservation {
+    fd: Int,
+};
+
+struct ObservationLaunch {
+    pub status: Result<ExitStatus, IoError>,
+    pub pipeSetupFailedBeforeFork: Bool,
+};
+
 fn stdioKindCode(cfg: Stdio) -> Int [{ }] [{ }] {
     // 0 = Inherit, 1 = Null, 2 = Piped, 3 = FromFd
     if cfg is Stdio::Inherit { return 0; };
@@ -950,8 +960,7 @@ impl Command {
         return Self { useStackLimit: true, stackMinBytes: minBytes, ..self };
     };
 
-    // Spawn the child process and return an affine `Child` handle.
-    fn spawn(self: &Self) -> Result<Child, IoError> [{ }] [{ }] ~ {
+    fn spawnImpl(self: &Self, observation: SyncObservation, pipeSetupFailedBeforeFork: &mut Bool) -> Result<Child, IoError> writes(pipeSetupFailedBeforeFork) [{ }] [{ }] ~ {
         // 1. Validate inputs before allocating or forking.
         if self.useExecFd && self.execFd < 0 {
             return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) };
@@ -1084,6 +1093,7 @@ impl Command {
         pipeScratch = mem + scratchOff;
         rcErrPipe = sysPipe2(pipeScratch, oCloexec());
         if rcErrPipe < 0 {
+            *pipeSetupFailedBeforeFork = true;
             dF0 = pageFree(mem, blockSize);
             return Result::Err { error: IoError::fromErrno(rcErrPipe) };
         };
@@ -1100,6 +1110,7 @@ impl Command {
         if inKind = 2 {
             rcP0 = sysPipe2(pipeScratch, oCloexec());
             if rcP0 < 0 {
+                *pipeSetupFailedBeforeFork = true;
                 d0 = closeIfOpen(errPipeR); d1 = closeIfOpen(errPipeW);
                 dF1 = pageFree(mem, blockSize);
                 return Result::Err { error: IoError::fromErrno(rcP0) };
@@ -1110,6 +1121,7 @@ impl Command {
         if outKind = 2 {
             rcP1 = sysPipe2(pipeScratch, oCloexec());
             if rcP1 < 0 {
+                *pipeSetupFailedBeforeFork = true;
                 d0 = closeIfOpen(errPipeR); d1 = closeIfOpen(errPipeW);
                 if inKind = 2 { d2 = closeIfOpen(inChildFd); d3 = closeIfOpen(inParentFd); };
                 dF2 = pageFree(mem, blockSize);
@@ -1121,6 +1133,7 @@ impl Command {
         if errKind = 2 {
             rcP2 = sysPipe2(pipeScratch, oCloexec());
             if rcP2 < 0 {
+                *pipeSetupFailedBeforeFork = true;
                 d0 = closeIfOpen(errPipeR); d1 = closeIfOpen(errPipeW);
                 if inKind = 2 { d2 = closeIfOpen(inChildFd); d3 = closeIfOpen(inParentFd); };
                 if outKind = 2 { d4 = closeIfOpen(outChildFd); d5 = closeIfOpen(outParentFd); };
@@ -1141,6 +1154,7 @@ impl Command {
         hasCwdVal = self.hasCwd;
         useStackVal = self.useStackLimit;
         stackMinVal = self.stackMinBytes;
+        observationFd = observation.fd;
 
         pid = sysFork();
         if pid < 0 {
@@ -1198,6 +1212,12 @@ impl Command {
                 dStk = childRaiseStackLimit(stackMinVal, pipeScratch);
             };
 
+            if observationFd >= 3 {
+                if sysFcntl(observationFd, fSetfd(), 0) < 0 {
+                    // Without the sink, exec the same command without the observation argument.
+                    dObs = intrinsic::rawStoreInt(mem + nArgs * 8, 0);
+                };
+            };
             if useExecFdVal {
                 rExA = sysExecveat(cExecFd, mem + emptyOff, mem, envpVal, atEmptyPath());
                 dR7 = childReportErrno(cErrW, rExA, pipeScratch);
@@ -1271,12 +1291,34 @@ impl Command {
         };
     };
 
+    // Spawn the child process and return an affine `Child` handle.
+    fn spawn(self: &Self) -> Result<Child, IoError> [{ }] [{ }] ~ {
+        pipeSetupFailedBeforeFork = false;
+        return self.spawnImpl(SyncObservation { fd: 0 - 1 }, &mut pipeSetupFailedBeforeFork);
+    };
+
     // Spawn the command, wait for completion, and return its ExitStatus.
     fn status(self: &Self) -> Result<ExitStatus, IoError> [{ }] [{ }] ~ {
         cr = self.spawn();
         if cr is Result::Err { return Result::Err { error: (cr as Result::Err).error }; };
         c = cr.unwrap();
         return c.wait();
+    };
+
+    fn statusWithObservation(self: &Self, sink: &Memfd, argument: &String) -> ObservationLaunch [{ }] [{ }] ~ {
+        fd = sink.asRawFd();
+        if fd < 3 || (self.useExecFd && fd = self.execFd) || fd = stdioRawFd(self.stdinCfg) || fd = stdioRawFd(self.stdoutCfg) || fd = stdioRawFd(self.stderrCfg) || size(&argument.bytes) = 0 || hasNulByte(argument) {
+            return ObservationLaunch { status: self.status(), pipeSetupFailedBeforeFork: false };
+        };
+        if sysFcntl(fd, fGetfd(), 0) != fdCloexec() { return ObservationLaunch { status: self.status(), pipeSetupFailedBeforeFork: false }; };
+        observed = self.clone().arg(argument);
+        pipeSetupFailedBeforeFork = false;
+        cr = observed.spawnImpl(SyncObservation { fd: fd }, &mut pipeSetupFailedBeforeFork);
+        if cr is Result::Err {
+            return ObservationLaunch { status: Result::Err { error: (cr as Result::Err).error }, pipeSetupFailedBeforeFork: pipeSetupFailedBeforeFork };
+        };
+        c = cr.unwrap();
+        return ObservationLaunch { status: c.wait(), pipeSetupFailedBeforeFork: false };
     };
 
     // Spawn with piped stdout/stderr (and /dev/null stdin unless explicitly configured),

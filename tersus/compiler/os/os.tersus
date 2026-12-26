@@ -599,17 +599,17 @@ fn execOutFromStatus(st: ExitStatus, stdout: String, stderr: String) -> ExecOut 
     return ExecOut { ok: true, exitedZero: st.success(), code: code, stdout: stdout, stderr: stderr };
 };
 
-fn execMemfdInDir(exe: &String, args: &List<String>, stdinText: &String, raiseStack: Bool, workDir: &String) -> ExecOut ~ {
+fn execMemfdCapture(exe: &String, args: &List<String>, stdinText: &String, raiseStack: Bool, workDir: &String, observeAt: Int) -> (ExecOut, String) ~ {
     bad = ExecOut { ok: false, exitedZero: false, code: 0 - 1, stdout: String::new(), stderr: String::new() };
     let inHold: Option<Memfd> = Option::None;
     inCfg = Stdio::null();
     if size(&stdinText.bytes) > 0 {
-        let Result::Ok { value: inM } = Memfd::fromString("t-stdin", stdinText, false) else { return bad; };
+        let Result::Ok { value: inM } = Memfd::fromString("t-stdin", stdinText, false) else { return (bad, String::new()); };
         inCfg = Stdio::fromRawFd(inM.asRawFd());
         inHold = Option::Some { value: inM };
     };
-    let Result::Ok { value: outM } = Memfd::create("t-out", false) else { return bad; };
-    let Result::Ok { value: errM } = Memfd::create("t-err", false) else { return bad; };
+    let Result::Ok { value: outM } = Memfd::create("t-out", false) else { return (bad, String::new()); };
+    let Result::Ok { value: errM } = Memfd::create("t-err", false) else { return (bad, String::new()); };
     cmd = Command::new(exe)
         .args(args)
         .currentDir(workDir)
@@ -617,17 +617,53 @@ fn execMemfdInDir(exe: &String, args: &List<String>, stdinText: &String, raiseSt
         .stdout(Stdio::fromRawFd(outM.asRawFd()))
         .stderr(Stdio::fromRawFd(errM.asRawFd()))
         .raiseStackLimit(raiseStack);
-    let Result::Ok { value: st } = cmd.status() else { return bad; };
-    let (Result::Ok { value: outLen }, Result::Ok { value: errLen }) = (outM.len(), errM.len()) else { return bad; };
-    if outLen > 134217728 || errLen > 16777216 { return bad; };
+    let observation: Option<Memfd> = Option::None;
+    sr = if observeAt >= 0 {
+        made = Memfd::create("t-validator-observation", false);
+        if made is Result::Ok {
+            sink = made.unwrap();
+            request = String::fromInt(sink.asRawFd()).concatStr(" ").concat(String::fromInt(observeAt));
+            launch = cmd.statusWithObservation(&sink, &request);
+            if launch.pipeSetupFailedBeforeFork {
+                disposed = sink.close();
+                cmd.status()
+            } else {
+                observation = Option::Some { value: sink };
+                launch.status
+            }
+        } else { cmd.status() }
+    } else { cmd.status() };
+    let Result::Ok { value: st } = sr else { return (bad, String::new()); };
+    let (Result::Ok { value: outLen }, Result::Ok { value: errLen }) = (outM.len(), errM.len()) else { return (bad, String::new()); };
+    if outLen > 134217728 || errLen > 16777216 { return (bad, String::new()); };
     if (outM.seek(SeekFrom::Start { pos: 0 }) is Result::Err) || (errM.seek(SeekFrom::Start { pos: 0 }) is Result::Err) {
-        return bad;
+        return (bad, String::new());
     };
     outRead = readAll(&mut outM, 134217728);
-    let Result::Ok { value: outBytes } = outRead else { return bad; };
+    let Result::Ok { value: outBytes } = outRead else { return (bad, String::new()); };
     errRead = readAll(&mut errM, 16777216);
-    let Result::Ok { value: errBytes } = errRead else { return bad; };
-    return execOutFromStatus(st, String::fromBytes(outBytes), String::fromBytes(errBytes));
+    let Result::Ok { value: errBytes } = errRead else { return (bad, String::new()); };
+    execOut = execOutFromStatus(st, String::fromBytes(outBytes), String::fromBytes(errBytes));
+    if !execOut.ok { return (execOut, String::new()); };
+    observed = String::new();
+    if observation is Option::Some {
+        sink = (observation as Option::Some).value;
+        length = sink.len();
+        if length is Result::Ok {
+            n = (length as Result::Ok).value;
+            if n > 0 && n <= 128 {
+                bytes = [];
+                read = sink.readAt(0, &mut bytes, n);
+                if read is Result::Ok && size(&bytes) = n { observed = String::fromBytes(bytes); };
+            };
+        };
+    };
+    return (execOut, observed);
+};
+
+fn execMemfdInDir(exe: &String, args: &List<String>, stdinText: &String, raiseStack: Bool, workDir: &String) -> ExecOut ~ {
+    (result, ignored) = execMemfdCapture(exe, args, stdinText, raiseStack, workDir, -1);
+    return result;
 };
 
 // One-shot execution with memfd stdin/stdout/stderr: zero temp files, zero pipe deadlocks.

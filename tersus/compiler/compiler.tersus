@@ -40,7 +40,7 @@ import compiler::elf { AuditResult, auditElfPath };
 import compiler::os {
     ExecOut, ReadBytes, Sha256DigestBuf, Worker, absPath,
     countNewlines, dirName, emptyWorkerImage,
-    ensureDir, execMemfd, getCwd, getEnvStr, getExePath, isDir, isFile,
+    ensureDir, execMemfd, execMemfdCapture, getCwd, getEnvStr, getExePath, isDir, isFile,
     joinPath, joinPathStr, listPackageDirectory, monotonicMs, readFileAll,
     removeTree, renamePath, sameFileOrDir, sha256BufFinish, sha256BufMaybeFlush, sha256BufNew, sha256FileStd, sha256Str, sha256String,
     sortStrings, splitLines, startWorker, trimAscii, trimAsciiStr,
@@ -2222,6 +2222,81 @@ fn framePayloadSha256(frames: &List<EncodedFrame>, fi: Int) -> String ~ {
     return sha256String(&(*f).payload);
 };
 
+fn observationPhaseName(code: Int) -> String ~ {
+    if code = 0 { return String::fromStr("passed"); };
+    if code = 1 { return String::fromStr("entry-refused"); };
+    if code = 2 { return String::fromStr("rank-start-refused"); };
+    if code = 3 { return String::fromStr("latch-bound-refused"); };
+    if code = 4 { return String::fromStr("latch-decrease-refused"); };
+    if code = 5 { return String::fromStr("other-refusal"); };
+    if code = 6 { return String::fromStr("latch-check-refused"); };
+    if code = 7 { return String::fromStr("passed-guard-binding-restored"); };
+    if code = 8 { return String::fromStr("passed-after-candidate-drop"); };
+    if code = 9 { return String::fromStr("passed-guard-binding-restored-after-candidate-drop"); };
+    return String::new();
+};
+
+fn renderObservation(observation: &String, index: Int, bo: &BatchOutcome) -> String ~ {
+    if bo.kind is BatchKind::ExecError { return String::new(); };
+    bytes = &observation.bytes;
+    if size(bytes) != 8 { return String::new(); };
+    if toInt(get(bytes, 0)) != 1 || toInt(get(bytes, 1)) != index { return String::new(); };
+    high = toInt(get(bytes, 5));
+    path = toInt(get(bytes, 6));
+    phase = toInt(get(bytes, 7));
+    valid = bo.kind is BatchKind::Valid;
+    passed = phase = 0 || phase >= 7;
+    if high > 127 || path > 1 || phase > 9 || (path = 1 && phase >= 7) || passed != valid || (!valid && bo.failLocalIdx != index) { return String::new(); };
+    header = toInt(get(bytes, 2)) + 256 * toInt(get(bytes, 3)) + 65536 * toInt(get(bytes, 4)) + 16777216 * high;
+    return String::fromInt(index).concatStr(" ").concat(String::fromInt(header))
+        .concatStr(if path = 1 { " cfg " } else { " fast " }).concat(observationPhaseName(phase)).concatStr("\n");
+};
+
+fn runValidatorChunkEvalObserved(
+    valPath: &String,
+    valHash16: &String,
+    cacheDir: &String,
+    batchId: Int,
+    chunk: &List<EncodedFrame>,
+    observeLogical: Bool
+) -> BatchOutcome ~ {
+    names = collectChunkFrameNames(chunk);
+    batch = packFramesBatch(chunk);
+    let noArgs: List<String> = [];
+    observeAt = -1;
+    matches = 0;
+    watch = getEnvStr("TERSUS_TEST_LOOP_OBSERVATION");
+    if observeLogical && size(&cacheDir.bytes) > 0 && watch.ok && size(&watch.value.bytes) > 0 {
+        for i in 0..size(chunk) {
+            if get(chunk, i).name = watch.value {
+                observeAt = i;
+                matches = matches + 1;
+            };
+        };
+    };
+    (vRes, observation) = if matches = 1 {
+        execMemfdCapture(valPath, &noArgs, &batch, true, String::new(), observeAt)
+    } else {
+        (execMemfd(valPath, &noArgs, &batch, true), String::new())
+    };
+    bo = evaluateValidatorExec(batchId, size(chunk), &names, &vRes);
+    if matches = 1 && vRes.ok && vRes.exitedZero && vRes.code = 0 && size(&observation.bytes) > 0 {
+        rendered = renderObservation(&observation, observeAt, &bo);
+        if size(&rendered.bytes) > 0 {
+            indexPrefix = String::fromInt(observeAt).concatStr(" ");
+            sinkName = "test-loop-observation-".concatString(String::fromInt(id()));
+            sink = joinPath(cacheDir, &sinkName);
+            if isFile(&sink) {
+                written = writeFileAtomic(&sink, String::fromStr("duplicate\n"), 384);
+            } else {
+                prefix = valHash16.clone().concatStr(" ").concat(indexPrefix);
+                written = writeFileAtomic(&sink, prefix.concat(rendered), 384);
+            };
+        };
+    };
+    return bo;
+};
+
 fn lptFrameOrder(frames: &List<EncodedFrame>) -> List<Int> ~ {
     total = size(frames);
     let order: List<Int> = [];
@@ -2345,9 +2420,12 @@ fn formatReconciledFailure(rec: &ReconcileResult, e0: &Worker, mono: Bool, viewM
 
 fn runValidatorSerialBatches(
     valPath: &String,
+    valHash16: &String,
+    cacheDir: &String,
     uncachedIn: List<EncodedFrame>,
     uncachedHashesIn: List<String>,
-    batches: &List<ScheduledBatch>
+    batches: &List<ScheduledBatch>,
+    observeLogical: Bool
 ) -> (ReconcileResult, List<List<String>>) ~ {
     uncached = uncachedIn;
     uncachedHashes = uncachedHashesIn;
@@ -2358,7 +2436,11 @@ fn runValidatorSerialBatches(
         if bi < size(batches) {
             b = &get(*batches, bi);
             (subF, subH) = buildBatchSlice(&mut uncached, &mut uncachedHashes, &(*b).ordinals);
-            bo = runValidatorChunkEval(valPath, (*b).batchId, &subF);
+            bo = if nChunks = 1 && observeLogical {
+                runValidatorChunkEvalObserved(valPath, valHash16, cacheDir, (*b).batchId, &subF, true)
+            } else {
+                runValidatorChunkEval(valPath, (*b).batchId, &subF)
+            };
             batchHashes.push(subH);
             outcomes.push(bo);
         };
@@ -2517,6 +2599,7 @@ fn traceValidatorFrame<'a>(ordinal: Int, name: Str<'a>, payloadSize: Int, hash: 
 
 fn runValidatorFrames(
     valPath: &String,
+    valHash16: &String,
     verdictNs: &String,
     cacheDir: &String,
     framesIn: List<EncodedFrame>,
@@ -2527,7 +2610,8 @@ fn runValidatorFrames(
     mono: Bool,
     viewMir: &String,
     hasFallback: Bool,
-    fallbackProg: &FullProgram
+    fallbackProg: &FullProgram,
+    observeLogical: Bool
 ) -> StatusOut ~ {
     frames = framesIn;
     let uncached: List<EncodedFrame> = [];
@@ -2566,7 +2650,7 @@ fn runValidatorFrames(
         batches = buildSerialSchedule(total, 24);
         sc = verifyBatchSchedule(total, &batches);
         if !sc.ok { return statusErr(sc.error); };
-        (rec, batchHashes) = runValidatorSerialBatches(valPath, uncached, uncachedHashes, &batches);
+        (rec, batchHashes) = runValidatorSerialBatches(valPath, valHash16, cacheDir, uncached, uncachedHashes, &batches, useCache && observeLogical);
         if prof { dLog = profileValidatorBatches("typed", nf, total, 1, &batchHashes, &rec, traceKeys); };
         if useCache {
             dPub = publishReconciledMarkers(cacheDir, verdictNs, &batchHashes, &rec.validBatchIds);
@@ -2986,7 +3070,7 @@ fn validateLinkedProgram(e0: &Worker, val: &ValInfo, cacheDir: &String, linked: 
                     return ProofOut { ok: false, error: String::fromStr("malformed validation encoder OK header") };
                 };
                 sFrames = directEntriesToFrames(seResp.entries);
-                runValidatorFrames(&val.path, &val.verdictNs, cacheDir, sFrames, useFrameCache, prof, traceKeys, e0, true, &sMirRes.value, false, &linked.linkedProg)
+                runValidatorFrames(&val.path, &val.hash16, &val.verdictNs, cacheDir, sFrames, useFrameCache, prof, traceKeys, e0, true, &sMirRes.value, false, &linked.linkedProg, false)
             } else {
                 sN = size(&sMirRes.value.bytes);
                 sCap = if sN <= 9223372036854775730 { sN + 64 } else { sN };
@@ -3048,7 +3132,7 @@ fn validateLinkedProgram(e0: &Worker, val: &ValInfo, cacheDir: &String, linked: 
             rawFrames = directEntriesToFrames(eResp.entries);
             tRun = monotonicMs();
             framesToCheck = filterBridgeFrames(rawFrames, &physBridges);
-            vc0 = runValidatorFrames(&val.path, &val.verdictNs, cacheDir, framesToCheck, useFrameCache, prof, traceKeys, e0, prep.mono, &viewMirRes.value, true, &linked.linkedProg);
+            vc0 = runValidatorFrames(&val.path, &val.hash16, &val.verdictNs, cacheDir, framesToCheck, useFrameCache, prof, traceKeys, e0, prep.mono, &viewMirRes.value, true, &linked.linkedProg, true);
             dpRun = profLog(prof, "val_run", tRun);
             vc0
         } else {

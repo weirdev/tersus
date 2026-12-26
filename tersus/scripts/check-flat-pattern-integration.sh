@@ -2,11 +2,15 @@
 # Same entrypoint for the flat-patterns CI buckets (--part=a / --part=b) and local runs (--part=all).
 set -euo pipefail
 repo=$(cd -- "$(dirname -- "$0")/.." && pwd)
-
 part="all"
+d3_only=0
 compiler_arg=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --d3-observation-only)
+            d3_only=1
+            shift
+            ;;
         --part=*)
             part="${1#--part=}"
             shift
@@ -78,6 +82,22 @@ fi
 # Always ensure the current compiler's certified validator and std-cache are warm.
 "$compiler" check examples/hello.tersus
 
+run_d3_observation() (
+    set -euo pipefail
+    export TERSUS_VAL_WORKERS=2
+    local flavor fixture="$repo/tests/integration/validator_observation_launch.tersus"
+    local binary="$WORK_TMP/d3-launcher"
+    local -a mode_flags
+    for flavor in checked fast; do
+        mode_flags=()
+        if [[ "$flavor" == checked ]]; then mode_flags=(--freestanding-checked); fi
+        "$compiler" -O1 --package-root "compiler=$repo/compiler" "${mode_flags[@]}" build "$fixture" -o "$binary"
+        run_zero "$binary"
+        run_zero bash -c 'ulimit -n 7; exec "$1" pressure' _ "$binary"
+    done
+    python3 "$repo/tests/integration/d3_observation.py" "$compiler" "$repo" "$WORK_TMP"
+)
+
 # Probe which validator+encoder namespace this compiler selects, without relying on mtimes.
 shopt -s nullglob
 PROBE_CACHE="$WORK_TMP/val-probe"
@@ -129,6 +149,11 @@ run_zero() {
         return 1
     fi
 }
+
+if [[ "$d3_only" -eq 1 ]]; then
+    run_d3_observation
+    exit
+fi
 
 run_proj() {
     local workers="$1"
@@ -222,6 +247,18 @@ run_loop() {
         run_zero "$compiler" -O1 --package-root data="$PWD/lib/data" --package-root mir="$PWD/lib/mir" \
             --freestanding-checked run tests/integration/loop_exit_metadata.tersus
         python3 tests/integration/loop_exit_metadata.py "$compiler"
+        D3_ROOT=$(mktemp -d "$WORK_TMP/d3.XXXXXX")
+        mkdir "$D3_ROOT/warm"
+        # The fixture creates verdict caches beneath D3_ROOT; reuse only build inputs.
+        for entry in "$TERSUS_CACHE_DIR"/*.o "$TERSUS_CACHE_DIR"/std-cache-* "$TERSUS_CACHE_DIR"/validator-checked-*; do
+            cp -aL --reflink=auto -- "$entry" "$D3_ROOT/warm/"
+        done
+        # Do not inherit a transport override. The fixture forces only its second run to dump.
+        unset TERSUS_DUMP_PASS_DIR TERSUS_INPROC_WORKERS
+        TERSUS_BIN="$compiler" TERSUS_LITERAL_TEST_ROOT="$D3_ROOT" TERSUS_CACHE_DIR="$D3_ROOT/warm" \
+            run_zero "$compiler" -O1 --package-root data="$PWD/lib/data" \
+            --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/fast_loop_literal_staging.tersus
+        run_d3_observation
     ) > "$WORK_TMP/loop.log" 2>&1
 }
 
