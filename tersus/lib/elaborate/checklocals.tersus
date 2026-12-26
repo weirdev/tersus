@@ -30,7 +30,49 @@ fn scopeNameIn(st: &mut St, n: Int) -> Int ~ {
     };
     (*st).nid = n; return n;
 };
+fn emitPatItemListIn(st: &mut St, scoped: &List<Int>) -> Int ~ {
+    tail = emitIn(st, AstNode::PatItemEnd);
+    at = size(scoped) - 1;
+    while at >= 0 [{ affirm at < size(scoped); affirm at >= -1; }] shrinks at + 1 {
+        tail = emitIn(st, AstNode::PatItem { pattern: get(scoped, at), tail: tail });
+        at = at - 1;
+    };
+    return tail;
+};
 fn scopeFlatPatternIn(st: &mut St, id: Int) -> Int ~ {
+    nd = nodeIn(&(*st).nodes, id);
+    if nd is AstNode::FlatPattern {
+        pat = nd as AstNode::FlatPattern;
+        bs = flatBindings(&(*st).nodes, id);
+        fresh = List::withCapacity(size(&bs));
+        for bi in &bs {
+            bnd = nodeIn(&(*st).nodes, bi);
+            if !(bnd is AstNode::FlatBinding) { return failIn(st, String::fromStr("malformed flat binding")); };
+            b = bnd as AstNode::FlatBinding;
+            old = nameText(&(*st).nodes, b.binder);
+            name = catStrings(catSStr(catStrS("$local ", intText((*st).next)), " "), clone(old));
+            (*st).next = (*st).next + 1;
+            nid = emitNameIn(st, name);
+            fresh.push(nid);
+            (*st).localNames.insert(old, nid);
+        };
+        tail = emitIn(st, AstNode::FlatBindingEnd);
+        at = size(&bs) - 1;
+        while at >= 0 ~ {
+            if at >= size(&bs) || at >= size(&fresh) { return failIn(st, String::fromStr("malformed flat binding count")); };
+            bnd = nodeIn(&(*st).nodes, get(&bs, at));
+            if !(bnd is AstNode::FlatBinding) { return failIn(st, String::fromStr("malformed flat binding")); };
+            b = bnd as AstNode::FlatBinding;
+            tail = emitIn(st, AstNode::FlatBinding { field: b.field, binder: get(&fresh, at), tail: tail, line: b.line, col: b.col });
+            at = at - 1;
+        };
+        return emitIn(st, AstNode::FlatPattern { ctor: pat.ctor, bindings: tail, line: pat.line, col: pat.col });
+    };
+    let boundHere: HashMap<String, Int> = HashMap::new();
+    let emptyReuse: HashMap<String, Int> = HashMap::new();
+    return scopeFlatPatternRecIn(st, id, &mut boundHere, &emptyReuse);
+};
+fn scopeFlatPatternRecIn(st: &mut St, id: Int, boundHere: &mut HashMap<String, Int>, reuseMap: &HashMap<String, Int>) -> Int ~ {
     nd = nodeIn(&(*st).nodes, id);
     if nd is AstNode::PatWild || nd is AstNode::PatBool || nd is AstNode::PatInt || nd is AstNode::PatIntRange {
         (*st).nid = id; return id;
@@ -38,27 +80,60 @@ fn scopeFlatPatternIn(st: &mut St, id: Int) -> Int ~ {
     if nd is AstNode::PatBind {
         pb = nd as AstNode::PatBind;
         old = nameText(&(*st).nodes, pb.name);
+        ri = (*reuseMap).lookupIndex(&old);
+        if ri >= 0 && (*boundHere).lookupIndex(&old) < 0 {
+            sharedNid = *(*reuseMap).valueRefAt(ri);
+            (*boundHere).insert(clone(old), sharedNid);
+            (*st).localNames.insert(old, sharedNid);
+            return emitIn(st, AstNode::PatBind { name: sharedNid, line: pb.line, col: pb.col });
+        };
         name = catStrings(catSStr(catStrS("$local ", intText((*st).next)), " "), clone(old));
         (*st).next = (*st).next + 1;
         nid = emitNameIn(st, name);
+        if (*boundHere).lookupIndex(&old) < 0 { (*boundHere).insert(clone(old), nid); };
         (*st).localNames.insert(old, nid);
         return emitIn(st, AstNode::PatBind { name: nid, line: pb.line, col: pb.col });
+    };
+    if nd is AstNode::PatOr {
+        po = nd as AstNode::PatOr;
+        alts = patItems(&(*st).nodes, po.items);
+        if size(&alts) < 2 { return failIn(st, String::fromStr("malformed or-pattern")); };
+        outerLocals = clone((*st).localNames);
+        let scoped: List<Int> = List::withCapacity(size(&alts));
+        let alt0Bound: HashMap<String, Int> = HashMap::new();
+        p0 = scopeFlatPatternRecIn(st, get(&alts, 0), &mut alt0Bound, reuseMap);
+        if (*st).status != 0 { return 0; };
+        scoped.push(p0);
+        for ai in 1..size(&alts) {
+            (*st).localNames = clone(outerLocals);
+            let altKBound: HashMap<String, Int> = HashMap::new();
+            pk = scopeFlatPatternRecIn(st, get(&alts, ai), &mut altKBound, &alt0Bound);
+            if (*st).status != 0 { return 0; };
+            scoped.push(pk);
+        };
+        (*st).localNames = outerLocals;
+        for bi in 0..alt0Bound.size() {
+            if bi < alt0Bound.size() {
+                e = alt0Bound.entryRef(bi);
+                k = clone((*e).key);
+                v = (*e).value;
+                if (*boundHere).lookupIndex(&k) < 0 { (*boundHere).insert(clone(k), v); };
+                (*st).localNames.insert(k, v);
+            };
+        };
+        tail = emitPatItemListIn(st, &scoped);
+        return emitIn(st, AstNode::PatOr { items: tail, line: po.line, col: po.col });
     };
     if nd is AstNode::PatTuple {
         pt = nd as AstNode::PatTuple;
         items = patItems(&(*st).nodes, pt.items);
         let scoped: List<Int> = List::withCapacity(size(&items));
         for ii in 0..size(&items) {
-            pid = scopeFlatPatternIn(st, get(&items, ii));
+            pid = scopeFlatPatternRecIn(st, get(&items, ii), boundHere, reuseMap);
             if (*st).status != 0 { return 0; };
             scoped.push(pid);
         };
-        tail = emitIn(st, AstNode::PatItemEnd);
-        at = size(&scoped) - 1;
-        while at >= 0 [{ affirm at < size(scoped); affirm at >= -1; }] shrinks at + 1 {
-            tail = emitIn(st, AstNode::PatItem { pattern: get(&scoped, at), tail: tail });
-            at = at - 1;
-        };
+        tail = emitPatItemListIn(st, &scoped);
         return emitIn(st, AstNode::PatTuple { items: tail, line: pt.line, col: pt.col });
     };
     if nd is AstNode::PatCtor {
@@ -69,7 +144,7 @@ fn scopeFlatPatternIn(st: &mut St, id: Int) -> Int ~ {
             fnd = nodeIn(&(*st).nodes, get(&fs, fi));
             if !(fnd is AstNode::PatField) { return failIn(st, String::fromStr("malformed field pattern")); };
             f = fnd as AstNode::PatField;
-            pid = scopeFlatPatternIn(st, f.pattern);
+            pid = scopeFlatPatternRecIn(st, f.pattern, boundHere, reuseMap);
             if (*st).status != 0 { return 0; };
             scopedPats.push(pid);
         };
@@ -85,35 +160,7 @@ fn scopeFlatPatternIn(st: &mut St, id: Int) -> Int ~ {
         };
         return emitIn(st, AstNode::PatCtor { ctor: pc.ctor, fields: tail, hasRest: pc.hasRest, line: pc.line, col: pc.col });
     };
-    if !(nd is AstNode::FlatPattern) { return failIn(st, String::fromStr("malformed flat pattern")); };
-    pat = nd as AstNode::FlatPattern;
-    ctor = pat.ctor;
-    line = pat.line;
-    col = pat.col;
-    bs = flatBindings(&(*st).nodes, id);
-    fresh = List::withCapacity(size(&bs));
-    for bi in &bs {
-        nd = nodeIn(&(*st).nodes, bi);
-        if !(nd is AstNode::FlatBinding) { return failIn(st, String::fromStr("malformed flat binding")); };
-        b = nd as AstNode::FlatBinding;
-        old = nameText(&(*st).nodes, b.binder);
-        name = catStrings(catSStr(catStrS("$local ", intText((*st).next)), " "), clone(old));
-        (*st).next = (*st).next + 1;
-        nid = emitNameIn(st, name);
-        fresh.push(nid);
-        (*st).localNames.insert(old, nid);
-    };
-    tail = emitIn(st, AstNode::FlatBindingEnd);
-    at = size(&bs) - 1;
-    while at >= 0 ~ {
-        if at >= size(&bs) || at >= size(&fresh) { return failIn(st, String::fromStr("malformed flat binding count")); };
-        nd = nodeIn(&(*st).nodes, get(&bs, at));
-        if !(nd is AstNode::FlatBinding) { return failIn(st, String::fromStr("malformed flat binding")); };
-        b = nd as AstNode::FlatBinding;
-        tail = emitIn(st, AstNode::FlatBinding { field: b.field, binder: get(&fresh, at), tail: tail, line: b.line, col: b.col });
-        at = at - 1;
-    };
-    return emitIn(st, AstNode::FlatPattern { ctor: ctor, bindings: tail, line: line, col: col });
+    return failIn(st, String::fromStr("malformed flat pattern"));
 };
 fn scopeFlatArmsIn(st: &mut St, arms: Int, valueForm: Bool) -> Int ~ {
     scoped = [];
