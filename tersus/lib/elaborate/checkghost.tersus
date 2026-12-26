@@ -94,6 +94,7 @@ fn isGhostCodecTy(st: &St, t: &Type, depth: Int) -> Bool ~ {
     };
     return false;
 };
+const GhostLoopMaxPasses: Int = 100;
 enum GhostShape {
     Leaf { ghostVal: Bool, ghostTy: Bool },
     Tuple { elems: List<GhostShape> },
@@ -567,31 +568,26 @@ fn checkGhostStmtsWith(st: &St, inGhostFn: Bool, retTy: Int, stmts: &List<Int>, 
             (varShapes, ignoredNChg) = mergeOuterShapes(varShapes, &nr.varShapes, &nr.shadowed);
         } else if stmt is AstStatement::While {
             a = stmt as AstStatement::While;
-            cr = checkGhostExpr(st, inGhostFn, retTy, a.e, gVars, rVars, varShapes);
-            if size(&cr.err.bytes) > 0 { return cr; };
-            gVars = cr.gVars;
-            rVars = cr.rVars;
-            varShapes = cr.varShapes;
-            if !inGhostFn && cr.isGhost {
-                return gErr(String::fromStr("a ghost value cannot control runtime branching"), gVars, rVars, varShapes);
-            };
             wxs = listItems(&st.nodes, a.xs);
-            br = checkGhostStmtsWith(st, inGhostFn, retTy, &wxs, clone(gVars), clone(rVars), clone(varShapes));
-            if size(&br.err.bytes) > 0 { return br; };
-            (varShapes, wChanged) = mergeOuterShapes(varShapes, &br.varShapes, &br.shadowed);
-            if wChanged {
-                cr2 = checkGhostExpr(st, inGhostFn, retTy, a.e, gVars, rVars, varShapes);
-                if size(&cr2.err.bytes) > 0 { return cr2; };
-                gVars = cr2.gVars;
-                rVars = cr2.rVars;
-                varShapes = cr2.varShapes;
-                if !inGhostFn && cr2.isGhost {
+            // The guard runs on every iteration, so its effects feed the back edge just like the body's.
+            wHeader = mem::replace(&mut varShapes, HashMap::new());
+            wPass = 0;
+            wChanged = true;
+            while wChanged && wPass < GhostLoopMaxPasses [{ affirm wPass >= 0; }] shrinks GhostLoopMaxPasses - wPass {
+                cr = checkGhostExpr(st, inGhostFn, retTy, a.e, gVars, rVars, clone(wHeader));
+                if size(&cr.err.bytes) > 0 { return cr; };
+                gVars = cr.gVars;
+                rVars = cr.rVars;
+                varShapes = cr.varShapes;
+                if !inGhostFn && cr.isGhost {
                     return gErr(String::fromStr("a ghost value cannot control runtime branching"), gVars, rVars, varShapes);
                 };
-                br2 = checkGhostStmtsWith(st, inGhostFn, retTy, &wxs, clone(gVars), clone(rVars), clone(varShapes));
-                if size(&br2.err.bytes) > 0 { return br2; };
-                (varShapes, ignoredW2) = mergeOuterShapes(varShapes, &br2.varShapes, &br2.shadowed);
+                br = checkGhostStmtsWith(st, inGhostFn, retTy, &wxs, clone(gVars), clone(rVars), clone(varShapes));
+                if size(&br.err.bytes) > 0 { return br; };
+                (wHeader, wChanged) = mergeOuterShapes(wHeader, &br.varShapes, &br.shadowed);
+                wPass = wPass + 1;
             };
+            if wChanged { return ghostLoopNoFixedPoint(gVars, rVars, varShapes); };
         } else if stmt is AstStatement::LoopStep {
             step = [(stmt as AstStatement::LoopStep).s];
             sr = checkGhostStmtsWith(st, inGhostFn, retTy, &step, gVars, rVars, varShapes);
@@ -607,14 +603,15 @@ fn checkGhostStmtsWith(st: &St, inGhostFn: Bool, retTy: Int, stmts: &List<Int>, 
             (varShapes, ignoredWithChg) = mergeOuterShapes(varShapes, &br.varShapes, &br.shadowed);
         } else if stmt is AstStatement::PackLoop {
             body = listItems(&st.nodes, (stmt as AstStatement::PackLoop).xs);
-            br = checkGhostStmtsWith(st, inGhostFn, retTy, &body, clone(gVars), clone(rVars), clone(varShapes));
-            if size(&br.err.bytes) > 0 { return br; };
-            (varShapes, pChanged) = mergeOuterShapes(varShapes, &br.varShapes, &br.shadowed);
-            if pChanged {
-                br2 = checkGhostStmtsWith(st, inGhostFn, retTy, &body, clone(gVars), clone(rVars), clone(varShapes));
-                if size(&br2.err.bytes) > 0 { return br2; };
-                (varShapes, ignoredP2) = mergeOuterShapes(varShapes, &br2.varShapes, &br2.shadowed);
+            pPass = 0;
+            pChanged = true;
+            while pChanged && pPass < GhostLoopMaxPasses [{ affirm pPass >= 0; }] shrinks GhostLoopMaxPasses - pPass {
+                br = checkGhostStmtsWith(st, inGhostFn, retTy, &body, clone(gVars), clone(rVars), clone(varShapes));
+                if size(&br.err.bytes) > 0 { return br; };
+                (varShapes, pChanged) = mergeOuterShapes(varShapes, &br.varShapes, &br.shadowed);
+                pPass = pPass + 1;
             };
+            if pChanged { return ghostLoopNoFixedPoint(gVars, rVars, varShapes); };
         } else if stmt is AstStatement::MatchPlan {
             mp = stmt as AstStatement::MatchPlan;
             pr = checkGhostMatchPlan(st, inGhostFn, retTy, mp.setup, mp.plan, clone(gVars), clone(rVars), clone(varShapes));
@@ -659,7 +656,7 @@ fn checkGhostStmtsWith(st: &St, inGhostFn: Bool, retTy: Int, stmts: &List<Int>, 
             wxs = listItems(&st.nodes, wl.xs);
             wlPass = 0;
             wlMore = true;
-            while wlPass < 2 && wlMore [{ affirm wlPass >= 0; }] shrinks 2 - wlPass {
+            while wlMore && wlPass < GhostLoopMaxPasses [{ affirm wlPass >= 0; }] shrinks GhostLoopMaxPasses - wlPass {
                 pr = checkGhostMatchPlan(st, inGhostFn, retTy, wl.setup, wl.plan, clone(gVars), clone(rVars), clone(varShapes));
                 if size(&pr.err.bytes) > 0 { return pr; };
                 bdr = checkGhostStmtsWith(st, inGhostFn, retTy, &bxs, pr.gVars, pr.rVars, pr.varShapes);
@@ -669,9 +666,17 @@ fn checkGhostStmtsWith(st: &St, inGhostFn: Bool, retTy: Int, stmts: &List<Int>, 
                 (varShapes, wlMore) = mergeOuterShapes(varShapes, &br.varShapes, &br.shadowed);
                 wlPass = wlPass + 1;
             };
+            if wlMore { return ghostLoopNoFixedPoint(gVars, rVars, varShapes); };
+            // The loop exits after its subject is evaluated once more on the settled header.
+            xr = checkGhostMatchPlan(st, inGhostFn, retTy, wl.setup, wl.plan, clone(gVars), clone(rVars), clone(varShapes));
+            if size(&xr.err.bytes) > 0 { return xr; };
+            (varShapes, ignoredWlExit) = mergeOuterShapes(varShapes, &xr.varShapes, &xr.shadowed);
         };
     };
     return GhostRes { err: String::new(), isGhost: false, shape: gsLeaf(false), gVars: gVars, rVars: rVars, varShapes: varShapes, shadowed: shadowed };
+};
+fn ghostLoopNoFixedPoint(gVars: HashSet<String>, rVars: HashSet<String>, varShapes: HashMap<String, GhostShape>) -> GhostRes ~ {
+    return gErr(String::fromStr("ghost shapes of this loop do not reach a bounded fixed point"), gVars, rVars, varShapes);
 };
 fn unionShadowed(into: &mut HashSet<String>, from: &HashSet<String>) -> Int writes(into) ~ {
     for i in 0..from.size() { (*into).insertBorrowed(from.elementRef(i)); };
