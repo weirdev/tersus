@@ -1,3 +1,4 @@
+import std::bitset::bitset { BitSet };
 import data::ast::ast { AstAssocConstraint, AstAttr, AstAttrArg, AstAttrs, AstBounds, AstEntries, AstEntry, AstExpression, AstInterface, AstNode, AstOptExpr, AstOptName, AstOptNames, AstOptTermination, AstOptType, AstProofs, AstSignature, AstStatement, AstStatements, AstTraitFn, AstTraitFns, AstValidations, AstValue, AstWherePred, AstWherePreds };
 import data::codec::codec { catStrS, catSStr, GenericArg, Region, Type, catStrings, isRegionParamName };
 import data::meta::meta { Span, localExternSymbol };
@@ -70,8 +71,8 @@ fn computeImplicitRegions(st: St, stmts: &List<Int>) -> St ~ {
                     omits = false;
                     for tc in &tycs { if codecTypeOmitsRegion(&st, tc) { omits = true; }; };
                     if omits {
-                        st.implicitRegions.insert(clone(name));
-                        st.predeclared.insert(clone(name));
+                        st.implicitRegions.insertBorrowed(&name);
+                        st.predeclared.insertBorrowed(&name);
                         fnames = fieldNames(&st.nodes, sd.fs);
                         ps2 = clone(params); ps2.push(String::fromStr("@$r"));
                         st.generics.insert(clone(name), structGeneric(clone(ps2), clone(fnames), []));
@@ -107,8 +108,8 @@ fn computeImplicitRegions(st: St, stmts: &List<Int>) -> St ~ {
                         };
                     };
                     if omits {
-                        st.implicitRegions.insert(clone(name));
-                        st.predeclared.insert(clone(name));
+                        st.implicitRegions.insertBorrowed(&name);
+                        st.predeclared.insertBorrowed(&name);
                         st.generics.insert(clone(name), enumGeneric([String::fromStr("@$r")], clone(vNames), clone(vFNames), []));
                         outerReg = st.currentRegion;
                         st = rParam(st, String::fromStr("$r"));
@@ -143,8 +144,8 @@ fn computeImplicitRegions(st: St, stmts: &List<Int>) -> St ~ {
                         };
                     };
                     if omits {
-                        st.implicitRegions.insert(clone(name));
-                        st.predeclared.insert(clone(name));
+                        st.implicitRegions.insertBorrowed(&name);
+                        st.predeclared.insertBorrowed(&name);
                         ps2 = clone(params); ps2.push(String::fromStr("@$r"));
                         st.generics.insert(clone(name), enumGeneric(clone(ps2), clone(vNames), clone(vFNames), []));
                         outerReg = st.currentRegion;
@@ -353,7 +354,7 @@ fn predeclareOwn(st: St, stmts: &List<Int>) -> St ~ {
                             };
                         };
                     };
-                    st.traits.insert(clone(name)); st.traitFns.insert(clone(name), traitFnIds); st.traitParams.insert(clone(name), traitParamNames); st.traitSupers.insert(clone(name), traitSuperRefs);
+                    st.traits.insertBorrowed(&name); st.traitFns.insert(clone(name), traitFnIds); st.traitParams.insert(clone(name), traitParamNames); st.traitSupers.insert(clone(name), traitSuperRefs);
                     if size(&tas) > 0 { st.traitAssocTypes.insert(clone(name), tas); };
                     if size(&tcs) > 0 { st.traitAssocConsts.insert(clone(name), tcs); };
                     st.predeclared.insert(name);
@@ -384,7 +385,7 @@ fn heldBases(t: &Type) -> List<String> ~ {
     return [];
 };
 
-struct Search { pub visited: List<String>, pub cycle: List<String>, pub found: Bool };
+struct Search { pub visited: BitSet, pub onStack: BitSet, pub cycle: List<String>, pub found: Bool };
 impl Clone for Search { };
 
 // None of the module's own types holds itself by value (checkOwnFinite)
@@ -444,10 +445,19 @@ fn checkOwnFinite(st: St, stmts: &List<Int>) -> St ~ {
         };
         sweep = sweep + 1;
     };
-    search = Search { visited: [], cycle: [], found: false };
-    start = [String::new()];
+    let nameToIdx: HashMap<String, Int> = HashMap::withCapacity(size(&names));
+    for ni in 0..size(&names) {
+        nameToIdx.insertIfAbsentBorrowed(&get(names, ni), ni);
+    };
+    search = Search { visited: BitSet::withCapacity(size(&names)), onStack: BitSet::withCapacity(size(&names)), cycle: [], found: false };
+    let stack: List<Int> = [];
     for k in sortTexts(clone(names)) {
-        if !search.found { search = holdsCycle(&names, &held, search, &start, clone(k)); };
+        if !search.found {
+            ki = nameToIdx.lookupIndex(&k);
+            if ki >= 0 {
+                search = holdsCycle(&names, &nameToIdx, &held, search, &mut stack, *nameToIdx.valueRefAt(ki));
+            };
+        };
     };
     if search.found {
         return typeError(st, catSStr(catStrings(catSStr(firstText(&search.cycle), " holds itself by value, so it would have no size: hold the recursion in a Box (cycle: "), joinWith(&search.cycle, " -> ")), ")"));
@@ -455,28 +465,43 @@ fn checkOwnFinite(st: St, stmts: &List<Int>) -> St ~ {
     return st;
 };
 
-// The depth-first search of findCycle: a node on the stack again closes a cycle (stack starts with a placeholder "")
-fn holdsCycle(names: &List<String>, held: &List<List<String>>, search: Search, stack: &List<String>, node: String) -> Search ~ {
-    path = [];
-    i = 1;
-    while i < size(stack) [{ affirm i >= 1; }] shrinks size(stack) - i { path.push(clone(get(stack, i))); i = i + 1; };
-    at = indexIn(&path, &node);
-    if at >= 0 {
+// The depth-first search of findCycle: a node on the stack again closes a cycle.
+fn holdsCycle(names: &List<String>, nameToIdx: &HashMap<String, Int>, held: &List<List<String>>, search: Search, stack: &mut List<Int>, nodeIdx: Int) -> Search ~ {
+    if nodeIdx < 0 || nodeIdx >= size(names) { return search; };
+    if search.onStack.contains(nodeIdx) {
+        at = 0;
+        while at < size(stack) && get(stack, at) != nodeIdx [{ affirm at >= 0; affirm at <= size(*stack); }] shrinks size(*stack) - at {
+            at = at + 1;
+        };
         cycle = [];
         j = at;
-        while j < size(path) [{ affirm j >= 0; }] shrinks size(path) - j { cycle.push(clone(get(path, j))); j = j + 1; };
-        p4t0 = cycle; p4t0.push(node); search.cycle = p4t0; search.found = true; return search;
+        while j < size(stack) [{ affirm j >= 0; affirm j <= size(*stack); }] shrinks size(*stack) - j {
+            idx = get(stack, j);
+            if idx >= 0 && idx < size(names) { cycle.push(clone(get(names, idx))); };
+            j = j + 1;
+        };
+        cycle.push(clone(get(names, nodeIdx)));
+        search.cycle = cycle;
+        search.found = true;
+        return search;
     };
-    if indexIn(&search.visited, &node) >= 0 { return search; };
-    search.visited.push(clone(node)); out = search;
-    next = clone(stack); next.push(clone(node));
-    k = indexIn(names, &node);
-    if k < 0 || k >= size(held) { return out; };
-    for target in get(held, k) {
-        if !out.found && indexIn(names, &target) >= 0 {
-            out = holdsCycle(names, held, out, &next, clone(target));
+    if search.visited.contains(nodeIdx) { return search; };
+    search.visited.insert(nodeIdx);
+    search.onStack.insert(nodeIdx);
+    stack.push(nodeIdx);
+    out = search;
+    if nodeIdx < size(held) {
+        for target in get(held, nodeIdx) {
+            if !out.found {
+                ti = nameToIdx.lookupIndex(&target);
+                if ti >= 0 {
+                    out = holdsCycle(names, nameToIdx, held, out, stack, *nameToIdx.valueRefAt(ti));
+                };
+            };
         };
     };
+    if size(stack) > 0 { dPop = stack.pop(); };
+    out.onStack.remove(nodeIdx);
     return out;
 };
 
@@ -919,13 +944,11 @@ fn implSections(st: St, sc: &Scope, elaborated: &List<Int>) -> St ~ {
 // st.outs the nodes of the module's linear types, drops, axioms, proofs, externs, templates and their companions
 fn nameSections(st: St, sc: &Scope, elaborated: &List<Int>) -> St ~ {
     linearNames = [];
-    for i in 0..st.linearTypes.size() {
-        if i < st.linearTypes.size() { n = st.linearTypes.elementRef(i); if typeVisible(sc, n) { linearNames.push(clone(*n)); }; };
+    for i in 0..st.linearTypes.size() { n = st.linearTypes.elementRef(i); if typeVisible(sc, n) { linearNames.push(clone(*n)); };
     };
     st = emitSortedNames(st, &linearNames); out = [st.nid];
     drops = [];
-    for i in 0..st.drops.size() {
-        if i < st.drops.size() { n = st.drops.elementRef(i); if typeVisible(sc, n) { drops.push(clone(*n)); }; };
+    for i in 0..st.drops.size() { n = st.drops.elementRef(i); if typeVisible(sc, n) { drops.push(clone(*n)); };
     };
     st = emitSortedNames(st, &drops); out.push(st.nid);
     st = statementSections(st, elaborated);
@@ -933,17 +956,14 @@ fn nameSections(st: St, sc: &Scope, elaborated: &List<Int>) -> St ~ {
     st = templatesSection(st, sc); out.push(st.nid);
     st = companionsSection(st, sc); out.push(st.nid);
     ghostTypeNames = [];
-    for i in 0..st.ghostTypes.size() {
-        if i < st.ghostTypes.size() { n = st.ghostTypes.elementRef(i); if typeVisible(sc, n) { ghostTypeNames.push(clone(*n)); }; };
+    for i in 0..st.ghostTypes.size() { n = st.ghostTypes.elementRef(i); if typeVisible(sc, n) { ghostTypeNames.push(clone(*n)); };
     };
     st = emitSortedNames(st, &ghostTypeNames); out.push(st.nid);
     ghostFnNames = [];
     for i in 0..st.ghostFns.size() {
-        if i < st.ghostFns.size() {
-            n = st.ghostFns.elementRef(i);
-            if inModule(sc, n) || HashMap::contains(&st.fns, n) || HashMap::contains(&st.templates, n) {
-                ghostFnNames.push(clone(*n));
-            };
+        n = st.ghostFns.elementRef(i);
+        if inModule(sc, n) || HashMap::contains(&st.fns, n) || HashMap::contains(&st.templates, n) {
+            ghostFnNames.push(clone(*n));
         };
     };
     st = emitSortedNames(st, &ghostFnNames); out.push(st.nid);
@@ -1029,18 +1049,16 @@ fn ownNamesOf(st: &St, original: &List<Int>) -> List<String> ~ {
         if (stmt is AstStatement::TraitDef) { ownNames.push(nameText(&st.nodes, (stmt as AstStatement::TraitDef).n)); };
     };
     for ai in 0..st.declAttrs.size() {
-        if ai < st.declAttrs.size() {
-            e = st.declAttrs.entryRef(ai);
-            hasA = false;
-            for j in 0..size(&(*e).value) { if j < size(&(*e).value) && get((*e).value, j).name.eqStr("$async") { hasA = true; }; };
-            if hasA {
-                fnFut = asyncFutureName(&(*e).key);
-                if indexIn(&ownNames, &fnFut) < 0 { ownNames.push(fnFut); };
-                fnSt = asyncStateName(&(*e).key);
-                if indexIn(&ownNames, &fnSt) < 0 { ownNames.push(fnSt); };
-                fnSp = asyncSpecName(&(*e).key);
-                if indexIn(&ownNames, &fnSp) < 0 { ownNames.push(fnSp); };
-            };
+        e = st.declAttrs.entryRef(ai);
+        hasA = false;
+        for j in 0..size(&(*e).value) { if j < size(&(*e).value) && get((*e).value, j).name.eqStr("$async") { hasA = true; }; };
+        if hasA {
+            fnFut = asyncFutureName(&(*e).key);
+            if indexIn(&ownNames, &fnFut) < 0 { ownNames.push(fnFut); };
+            fnSt = asyncStateName(&(*e).key);
+            if indexIn(&ownNames, &fnSt) < 0 { ownNames.push(fnSt); };
+            fnSp = asyncSpecName(&(*e).key);
+            if indexIn(&ownNames, &fnSp) < 0 { ownNames.push(fnSp); };
         };
     };
     return ownNames;
@@ -1496,11 +1514,9 @@ fn copiesOf(st: &St, sc: &Scope, elaborated: &List<Int>) -> List<String> ~ {
         if (stmt is AstStatement::CopyDef) { copies.push(nameText(&st.nodes, (stmt as AstStatement::CopyDef).n)); };
     };
     for ii in 0..st.impls.size() {
-        if ii < st.impls.size() {
-            k = st.impls.elementRef(ii);
-            if protocolIs(st, "Copy", &(*k).0) && indexIn(&copies, &(*k).1) < 0 {
-                if implHere(sc, &(*k).0, &(*k).1) { copies.push(clone((*k).1)); };
-            };
+        k = st.impls.elementRef(ii);
+        if protocolIs(st, "Copy", &(*k).0) && indexIn(&copies, &(*k).1) < 0 {
+            if implHere(sc, &(*k).0, &(*k).1) { copies.push(clone((*k).1)); };
         };
     };
     return copies;
@@ -1842,8 +1858,7 @@ fn defsSection(st: St, sc: &Scope, pkg: &String, modu: &String, hasModule: Bool,
             isGen = size(namesText(&st.nodes, sd.ps)) > 0;
             kind = if HashSet::contains(&st.defState.closureStructs, &name) { DefKind::ClosureStruct } else { DefKind::Struct };
             key = catStrings(clone(name), catStrS("#", String::fromInt(defKindTag(kind))));
-            if !HashSet::contains(&seen, &key) {
-                seen.insert(key);
+            if seen.insertBorrowed(&key) {
                 p = splitDefPath(&name, pkg, &modStr, String::new());
                 spIdx1 = st.declSpans.lookupIndex(&name);
                 sp = if spIdx1 >= 0 { *st.declSpans.valueRefAt(spIdx1) } else { Span { line: 0, col: 0 } };
@@ -1855,8 +1870,7 @@ fn defsSection(st: St, sc: &Scope, pkg: &String, modu: &String, hasModule: Bool,
             ed = stmt as AstStatement::EnumDef;
             name = nameText(&st.nodes, ed.n);
             key = catSStr(clone(name), "#5");
-            if !HashSet::contains(&seen, &key) {
-                seen.insert(key);
+            if seen.insertBorrowed(&key) {
                 p = splitDefPath(&name, pkg, &modStr, String::new());
                 spIdx2 = st.declSpans.lookupIndex(&name);
                 sp = if spIdx2 >= 0 { *st.declSpans.valueRefAt(spIdx2) } else { Span { line: 0, col: 0 } };
@@ -1868,8 +1882,7 @@ fn defsSection(st: St, sc: &Scope, pkg: &String, modu: &String, hasModule: Bool,
                 if vnode is AstNode::Variant {
                     vname = nameText(&st.nodes, (vnode as AstNode::Variant).value.n);
                     vkey = catSStr(clone(vname), "#6");
-                    if !HashSet::contains(&seen, &vkey) {
-                        seen.insert(vkey);
+                    if seen.insertBorrowed(&vkey) {
                         vp = splitDefPath(&vname, pkg, &modStr, String::new());
                         drafts.push(IfaceDefDraft { kind: DefKind::Variant, canonicalName: clone(vname), displayName: vp.displayName, pkg: vp.pkg, modu: vp.modu, fileStem: vp.fileStem, span: Span { line: 0, col: 0 }, ownerName: clone(name), traitName: String::new(), targetName: String::new(), externSymbol: String::new(), isGhost: HashSet::contains(&st.ghostTypes, &name), isGeneric: false, fnTraitKind: Option::None });
                     };
@@ -1880,8 +1893,7 @@ fn defsSection(st: St, sc: &Scope, pkg: &String, modu: &String, hasModule: Bool,
             ged = stmt as AstStatement::GenericEnumDef;
             name = nameText(&st.nodes, ged.n);
             key = catSStr(clone(name), "#5");
-            if !HashSet::contains(&seen, &key) {
-                seen.insert(key);
+            if seen.insertBorrowed(&key) {
                 p = splitDefPath(&name, pkg, &modStr, String::new());
                 spIdx3 = st.declSpans.lookupIndex(&name);
                 sp = if spIdx3 >= 0 { *st.declSpans.valueRefAt(spIdx3) } else { Span { line: 0, col: 0 } };
@@ -1893,8 +1905,7 @@ fn defsSection(st: St, sc: &Scope, pkg: &String, modu: &String, hasModule: Bool,
                 if vnode is AstNode::Variant {
                     vname = nameText(&st.nodes, (vnode as AstNode::Variant).value.n);
                     vkey = catSStr(clone(vname), "#6");
-                    if !HashSet::contains(&seen, &vkey) {
-                        seen.insert(vkey);
+                    if seen.insertBorrowed(&vkey) {
                         vp = splitDefPath(&vname, pkg, &modStr, String::new());
                         drafts.push(IfaceDefDraft { kind: DefKind::Variant, canonicalName: clone(vname), displayName: vp.displayName, pkg: vp.pkg, modu: vp.modu, fileStem: vp.fileStem, span: Span { line: 0, col: 0 }, ownerName: clone(name), traitName: String::new(), targetName: String::new(), externSymbol: String::new(), isGhost: HashSet::contains(&st.ghostTypes, &name), isGeneric: true, fnTraitKind: Option::None });
                     };
@@ -1911,8 +1922,7 @@ fn defsSection(st: St, sc: &Scope, pkg: &String, modu: &String, hasModule: Bool,
             name = nameText(&st.nodes, td.n);
             tkind = if td.fnKind is Option::Some { DefKind::FnTrait } else { DefKind::Trait };
             tkey = catStrings(clone(name), catStrS("#", String::fromInt(defKindTag(tkind))));
-            if !HashSet::contains(&seen, &tkey) {
-                seen.insert(tkey);
+            if seen.insertBorrowed(&tkey) {
                 p = splitDefPath(&name, pkg, &modStr, String::new());
                 spIdx4 = st.declSpans.lookupIndex(&name);
                 sp = if spIdx4 >= 0 { *st.declSpans.valueRefAt(spIdx4) } else { Span { line: 0, col: 0 } };
@@ -1924,8 +1934,7 @@ fn defsSection(st: St, sc: &Scope, pkg: &String, modu: &String, hasModule: Bool,
                     mname = nameText(&st.nodes, (fnode as AstNode::TraitFn).value.n);
                     mcan = catStrings(catSStr(clone(name), "::"), clone(mname));
                     mkey = catSStr(clone(mcan), "#8");
-                    if !HashSet::contains(&seen, &mkey) {
-                        seen.insert(mkey);
+                    if seen.insertBorrowed(&mkey) {
                         drafts.push(IfaceDefDraft { kind: DefKind::TraitMethod, canonicalName: mcan, displayName: mname, pkg: clone(pkg), modu: clone(modStr), fileStem: String::new(), span: Span { line: 0, col: 0 }, ownerName: String::new(), traitName: clone(name), targetName: String::new(), externSymbol: String::new(), isGhost: false, isGeneric: false, fnTraitKind: Option::None });
                     };
                 };
@@ -1949,8 +1958,7 @@ fn defsSection(st: St, sc: &Scope, pkg: &String, modu: &String, hasModule: Bool,
         else if HashSet::contains(&st.defState.traitImplFns, fname) { fkind = DefKind::TraitImpl; }
         else if HashSet::contains(&st.defState.closureThunks, fname) { fkind = DefKind::ClosureThunk; };
         fkey = catStrings(clone(fname), catStrS("#", String::fromInt(defKindTag(fkind))));
-        if !HashSet::contains(&seen, &fkey) {
-            seen.insert(fkey);
+        if seen.insertBorrowed(&fkey) {
             p = splitDefPath(fname, pkg, &modStr, String::new());
             spIdxF = st.declSpans.lookupIndex(fname);
             sp = if spIdxF >= 0 { *st.declSpans.valueRefAt(spIdxF) } else { Span { line: 0, col: 0 } };
@@ -1973,7 +1981,7 @@ fn defsSection(st: St, sc: &Scope, pkg: &String, modu: &String, hasModule: Bool,
     sorted = sortDrafts(drafts);
     let idxMap: HashMap<String, Int> = HashMap::withCapacity(size(&sorted));
     for i in 0..size(&sorted) {
-        idxMap.insertIfAbsent(clone(get(&sorted, i).canonicalName), i);
+        idxMap.insertIfAbsentBorrowed(&get(sorted, i).canonicalName, i);
     };
     let nodes: List<Int> = [];
     for i in 0..size(&sorted) {

@@ -138,12 +138,6 @@ fn bufToString(buf: Int, len: Int) -> String [{ affirm len >= 0; }] [{ }] ~ {
     };
     return String::fromBytes(bs);
 };
-fn strSlice(s: &String, start: Int, end: Int) -> String ~ {
-    n = size(&s.bytes);
-    a = if start < 0 { 0 } else { if start > n { n } else { start } };
-    b = if end < a { a } else { if end > n { n } else { end } };
-    return s.slice(a, b);
-};
 fn splitLines(text: &String) -> List<String> ~ {
     let out: List<String> = [];
     n = size(&text.bytes);
@@ -949,6 +943,32 @@ fn parseSmallDec(bs: &List<Byte>, from: Int, to: Int) -> Int ~ {
     return val;
 };
 
+fn findWorkerStdoutEndRaw(buf: Int, n: Int) -> Int ~ {
+    if buf = 0 || n < 3 || toInt(intrinsic::rawLoadByte(buf + n - 1)) != 10 { return 0 - 1; };
+    // scan back up to 12 bytes for 0x1e
+    i = n - 2;
+    limit = if n > 14 { n - 14 } else { 0 };
+    while i >= limit [{ affirm i >= 0; affirm i < n; }] shrinks i - limit + 1 {
+        if toInt(intrinsic::rawLoadByte(buf + i)) = 30 {
+            return i;
+        };
+        if i = limit { return 0 - 1; };
+        i = i - 1;
+    };
+    return 0 - 1;
+};
+
+fn parseSmallDecRaw(buf: Int, from: Int, to: Int) -> Int ~ {
+    if buf = 0 || from < 0 || from >= to { return 0 - 1; };
+    val = 0;
+    for i in from..to {
+        c = toInt(intrinsic::rawLoadByte(buf + i));
+        if c < 48 || c > 57 { return 0 - 1; };
+        val = val * 10 + (c - 48);
+    };
+    return val;
+};
+
 fn poisonInprocMailbox(mb: Int) -> Int ~ {
     if mb != 0 {
         stateAddr = mb + ioCtxOffState();
@@ -995,27 +1015,30 @@ fn callInprocWorkerRaw(w: &Worker, reqBytes: &String) -> ExecOut ~ {
     outLen = intrinsic::rawLoadInt(mb + ioCtxOffOutLen());
     errBuf = intrinsic::rawLoadInt(mb + ioCtxOffErrBuf());
     errLen = intrinsic::rawLoadInt(mb + ioCtxOffErrLen());
-    outStr = copyRawBufToString(outBuf, outLen);
-    errStr = copyRawBufToString(errBuf, errLen);
-    // Reclaim large response capture buffers (>1 MiB) immediately after copying out.
-    dFb = freeMailboxBuffers(mb, 1048576);
-    mark = findWorkerStdoutEnd(&outStr.bytes);
-    if mark < 0 || mark > size(&outStr.bytes) {
+    mark = findWorkerStdoutEndRaw(outBuf, outLen);
+    if mark < 0 || mark > outLen {
+        dFb1 = freeMailboxBuffers(mb, 1048576);
         dP1 = poisonInprocMailbox(mb);
         return bad;
     };
-    code = parseSmallDec(&outStr.bytes, mark + 1, size(&outStr.bytes) - 1);
+    code = parseSmallDecRaw(outBuf, mark + 1, outLen - 1);
     if code < 0 {
+        dFb2 = freeMailboxBuffers(mb, 1048576);
         dP2 = poisonInprocMailbox(mb);
         return bad;
     };
-    eLen = size(&errStr.bytes);
-    if eLen < 2 || toInt(get(&errStr.bytes, eLen - 2)) != 30 || toInt(get(&errStr.bytes, eLen - 1)) != 10 {
+    if errBuf = 0 || errLen < 2
+        || toInt(intrinsic::rawLoadByte(errBuf + errLen - 2)) != 30
+        || toInt(intrinsic::rawLoadByte(errBuf + errLen - 1)) != 10
+    {
+        dFb3 = freeMailboxBuffers(mb, 1048576);
         dP3 = poisonInprocMailbox(mb);
         return bad;
     };
-    outStr = outStr.slice(0, mark);
-    errStr = errStr.slice(0, eLen - 2);
+    outStr = copyRawBufToString(outBuf, mark);
+    errStr = copyRawBufToString(errBuf, errLen - 2);
+    // Reclaim large response capture buffers (>1 MiB) immediately after copying out.
+    dFb = freeMailboxBuffers(mb, 1048576);
     return ExecOut { ok: true, exitedZero: code = 0, code: code, signaled: false, stdout: outStr, stderr: errStr };
 };
 
