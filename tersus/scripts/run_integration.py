@@ -127,6 +127,14 @@ def manifest(compiler):
                 *both('alloc_reclaim_freestanding', entry_finish=True),
                 *both('inproc_workers'),
                 *both('os_linux_freestanding'),
+                Suite('validator_observation_launcher', [
+                    'bash', 'tests/integration/check_validator_observation_launcher.sh',
+                    compiler, str(ROOT), os.environ.get('RUNNER_TEMP') or tempfile.gettempdir(),
+                ]),
+                Suite('loop_observation', [
+                    'python3', '-O', 'tests/integration/loop_observation.py',
+                    compiler, str(ROOT), os.environ.get('RUNNER_TEMP') or tempfile.gettempdir(),
+                ]),
             ]),
         ]),
     ]
