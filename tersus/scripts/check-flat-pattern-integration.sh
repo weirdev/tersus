@@ -184,7 +184,7 @@ run_rest() {
         for printer in print push; do
             run_zero "$CODEC_BIN" read < "$WORK_TMP/$printer.ast"
         done
-        for suffix in let letplan whilelet whileletplan scalar or guard typedint str; do
+        for suffix in let letplan whilelet whileletplan scalar or guard typedint str at; do
             for printer in print push; do
                 "$CODEC_BIN" "${printer}-${suffix}" > "$WORK_TMP/${printer}-${suffix}.stdout"
                 [[ $(tail -n1 "$WORK_TMP/${printer}-${suffix}.stdout") == 0 ]]
@@ -285,6 +285,7 @@ run_pat() {
         "$compiler" --freestanding-checked test --filter seq_owning_view tests/corpus/patterns.tests
         "$compiler" --freestanding-checked test --filter guard_owning_view tests/corpus/patterns.tests
         "$compiler" --freestanding-checked test --filter str_pattern_owning_view tests/corpus/patterns.tests
+        "$compiler" --freestanding-checked test --filter at_owning_view tests/corpus/patterns.tests
     ) > "$WORK_TMP/pat.log" 2>&1
 }
 
