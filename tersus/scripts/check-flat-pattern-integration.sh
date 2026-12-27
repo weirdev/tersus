@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Same entrypoint for the flat-patterns CI buckets (--part=a / --part=b) and local runs (--part=all).
+# Same entrypoint for the flat-patterns CI buckets (--part=a / --part=b / --part=c) and local runs (--part=all).
 set -euo pipefail
 repo=$(cd -- "$(dirname -- "$0")/.." && pwd)
 part="all"
@@ -17,7 +17,7 @@ while [[ $# -gt 0 ]]; do
             ;;
         --part)
             if [[ $# -lt 2 ]]; then
-                printf 'missing value for --part (expected all, a, or b)\n' >&2
+                printf 'missing value for --part (expected all, a, b, or c)\n' >&2
                 exit 2
             fi
             part="$2"
@@ -49,9 +49,9 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 case "$part" in
-    all|a|b) ;;
+    all|a|b|c) ;;
     *)
-        printf 'invalid --part value: %s (expected all, a, or b)\n' "$part" >&2
+        printf 'invalid --part value: %s (expected all, a, b, or c)\n' "$part" >&2
         exit 2
         ;;
 esac
@@ -236,7 +236,7 @@ run_rest() {
     ) > "$WORK_TMP/rest.log" 2>&1
 }
 
-run_loop() {
+run_loop_meta() {
     local workers="$1"
     (
         set -euo pipefail
@@ -247,6 +247,15 @@ run_loop() {
         run_zero "$compiler" -O1 --package-root data="$PWD/lib/data" --package-root mir="$PWD/lib/mir" \
             --freestanding-checked run tests/integration/loop_exit_metadata.tersus
         python3 tests/integration/loop_exit_metadata.py "$compiler"
+    ) > "$WORK_TMP/loop_meta.log" 2>&1
+}
+
+run_loop_d3() {
+    local workers="$1"
+    (
+        set -euo pipefail
+        export TERSUS_VALIDATOR_BIN="$VAL_BIN"
+        export TERSUS_VAL_WORKERS="$workers"
         D3_ROOT=$(mktemp -d "$WORK_TMP/d3.XXXXXX")
         mkdir "$D3_ROOT/warm"
         # The fixture creates verdict caches beneath D3_ROOT; reuse only build inputs.
@@ -259,7 +268,7 @@ run_loop() {
             run_zero "$compiler" -O1 --package-root data="$PWD/lib/data" \
             --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/fast_loop_literal_staging.tersus
         run_d3_observation
-    ) > "$WORK_TMP/loop.log" 2>&1
+    ) > "$WORK_TMP/loop_d3.log" 2>&1
 }
 
 run_pat() {
@@ -284,16 +293,19 @@ case "$part" in
     all)
         run_proj 2 & p_proj=$!
         run_rest 1 & p_rest=$!
-        run_loop 2 & p_loop=$!
+        run_loop_meta 1 & p_loop_meta=$!
+        run_loop_d3 1 & p_loop_d3=$!
         run_pat 1 & p_pat=$!
         wait "$p_proj" || fail=1
         wait "$p_rest" || fail=1
-        wait "$p_loop" || fail=1
+        wait "$p_loop_meta" || fail=1
+        wait "$p_loop_d3" || fail=1
         wait "$p_pat" || fail=1
         cat "$WORK_TMP/rest.log"
         cat "$WORK_TMP/pat.log"
         cat "$WORK_TMP/proj.log"
-        cat "$WORK_TMP/loop.log"
+        cat "$WORK_TMP/loop_meta.log"
+        cat "$WORK_TMP/loop_d3.log"
         ;;
     a)
         run_proj 3 & p_proj=$!
@@ -305,11 +317,16 @@ case "$part" in
         ;;
     b)
         run_rest 2 & p_rest=$!
-        run_loop 2 & p_loop=$!
+        run_loop_meta 2 & p_loop_meta=$!
         wait "$p_rest" || fail=1
-        wait "$p_loop" || fail=1
+        wait "$p_loop_meta" || fail=1
         cat "$WORK_TMP/rest.log"
-        cat "$WORK_TMP/loop.log"
+        cat "$WORK_TMP/loop_meta.log"
+        ;;
+    c)
+        run_loop_d3 2 & p_loop_d3=$!
+        wait "$p_loop_d3" || fail=1
+        cat "$WORK_TMP/loop_d3.log"
         ;;
 esac
 exit "$fail"
