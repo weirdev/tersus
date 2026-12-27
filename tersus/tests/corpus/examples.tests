@@ -5816,3 +5816,444 @@ bumped = bumpWrap(&mut w2);
 return classifyTag(Tag::A { v: 5 }) + classifyTag(Tag::B { v: 12 }) + takeWrap(w1) + b2 + bumped + sumCountdown(5) + extractOrZero(Option::Some { value: 20 }) + px + py + pair.0;
 
 END
+
+CASE examples/async_file_copy.tersus
+KIND run-eq
+EXPECT 21
+ASYNC_FILE_COPY_OK
+0
+
+SOURCE 19812
+// Copy a regular, unchanged file to a new path using two reusable buffers.
+// Usage: tersus run examples/async_file_copy.tersus SOURCE NEW_DESTINATION
+// No arguments run the deterministic two-worker fixture, including canceled waiters and short I/O.
+//
+// Positioned I/O lets the two lanes complete in either order. Each lane waits
+// for its write before borrowing its buffer again; one slow lane never gates
+// the other's next chunk. There are two 64 KiB payload allocations, not two
+// allocations per chunk. The kernel still copies bytes through user space.
+//
+// Safe Rust could use FileExt::{read_at, write_at} in spawn_blocking with owned
+// Vec<u8>s and a bounded channel or a drop guard for recycling. Rust's moves and
+// Send/Sync protect the handoff; here the slot's Block and CAS prove exclusive
+// access to its storage. Neither design makes the scheduler or kernel lock-free.
+import std::arc { Arc };
+import std::async::blocking { BlockingFuture, spawnBlocking };
+import std::async::combinators { join2, select2, Either };
+import std::async::fs { AsyncFile, SharedFd, readSharedAt, writeSharedAt, asyncOpenOn, asyncCreateNewOn, readDir, writeString, readToString, createDir, removeDirAll };
+import std::async::locks { AsyncOnceCell };
+import std::core::storage { listWithCapacity, listClear, listGetRef };
+import std::env { arg };
+import std::process { id };
+import std::async::block { blockOn };
+import std::future::future { ready };
+import std::io::io { IoError, IoErrorKind };
+import std::pool { FixedThreadPool };
+import std::sync::channel { MpmcRing, RecvResult, SendResult, mpmcRingNew, mpmcRingPut, mpmcRingTake, mpmcRingDrainFree };
+import std::sys::linux { sIfmt, sIfreg };
+
+fn chunkBytes() -> Int [{ }] [{ affirm return = 65536; }] { return 65536; };
+
+// One slot per lane. The landed atomic-invariant ring uses CAS to guard a
+// short critical section instead of an OS mutex. No guard spans I/O or await;
+// a successful take leaves None behind while the worker owns the buffer.
+struct EmptyBuffer { bytes: List<Byte> } invariant [{ affirm size(bytes) = 0; }];
+
+struct CopySlot {
+    ring: MpmcRing<EmptyBuffer>,
+} invariant [{ affirm ring.cap = 1; }];
+
+impl Drop for CopySlot {
+    fn drop(self: Self) -> Int {
+        // The worker's Arc keeps the slot live until the buffer has been returned.
+        return mpmcRingDrainFree(&self.ring);
+    };
+};
+
+fn restoreBuffer(slot: &CopySlot, bytes: List<Byte>) -> Int [{ }] [{ }] ~ {
+    buf = EmptyBuffer { bytes: listClear(bytes) };
+    while true [{ }] ~ {
+        sent = mpmcRingPut(&slot.ring, 0, buf);
+        if sent is SendResult::Sent { return 0; };
+        buf = (sent as SendResult::Closed).value;
+    };
+    return 0;
+};
+
+fn newSlot() -> Arc<CopySlot> [{ }] [{ }] ~ {
+    let ring: MpmcRing<EmptyBuffer> = mpmcRingNew(1);
+    s = CopySlot { ring: ring };
+    let buf: List<Byte> = listWithCapacity(chunkBytes());
+    added = restoreBuffer(&s, buf);
+    return Arc::new(s);
+};
+
+fn takeBuffer(slot: &CopySlot) -> Option<EmptyBuffer> [{ }] [{ }] {
+    fetched = mpmcRingTake(&slot.ring, 0);
+    if fetched is RecvResult::Value { return Option::Some { value: (fetched as RecvResult::Value).value }; };
+    return Option::None;
+};
+
+struct CopyGate {
+    entered: AsyncOnceCell<Int>,
+    release: AsyncOnceCell<Int>,
+};
+
+fn transferLimit(left: Int, cap: Int) -> Int [{ affirm left > 0; affirm cap > 0; }] [{
+    affirm return > 0; affirm return <= left;
+}] {
+    if left < cap { return left; };
+    return cap;
+};
+
+fn fillChunk(file: &SharedFd, off: Int, total: Int, capPerCall: Int, bytes: &mut List<Byte>) -> Result<Int, IoError>
+    writes(bytes) [{ affirm size(*bytes) = 0; }] [{
+        affirm return is Result::Ok => (return as Result::Ok).value = total;
+        affirm return is Result::Ok => size(*bytes) = total;
+    }] ~
+{
+    if off < 0 || total < 0 || total > chunkBytes() || off > 9223372036854775807 - total || capPerCall <= 0 {
+        return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) };
+    };
+    done = 0;
+    while done < total [{
+        affirm done >= 0; affirm done <= total;
+        affirm size(*bytes) = done;
+    }] ~ {
+        ask = transferLimit(total - done, capPerCall);
+        r = readSharedAt(file, off + done, bytes, ask);
+        if r is Result::Err { return r; };
+        n = (r as Result::Ok).value;
+        if n = 0 { return Result::Err { error: IoError::new(IoErrorKind::UnexpectedEof) }; };
+        done = done + n;
+    };
+    return Result::Ok { value: done };
+};
+
+enum WriteStop { Never, ErrorAfterFirst, ZeroAfterFirst };
+impl Clone for WriteStop { };
+impl Copy for WriteStop { };
+
+fn writeChunkPart(file: &SharedFd, off: Int, bytes: &List<Byte>, done: Int, count: Int, stop: WriteStop) -> Result<Int, IoError> [{
+    affirm off >= 0; affirm done >= 0; affirm count >= 0; affirm count <= size(bytes) - done;
+}] [{
+    affirm return is Result::Ok => (return as Result::Ok).value >= 0;
+    affirm return is Result::Ok => (return as Result::Ok).value <= count;
+}] ~ {
+    if done > 0 && stop is WriteStop::ErrorAfterFirst { return Result::Err { error: IoError::new(IoErrorKind::BrokenPipe) }; };
+    if done > 0 && stop is WriteStop::ZeroAfterFirst { return Result::Ok { value: 0 }; };
+    return writeSharedAt(file, off, bytes, done, count);
+};
+
+fn flushChunk(file: &SharedFd, off: Int, capPerCall: Int, bytes: &List<Byte>, stop: WriteStop) -> Result<Int, IoError> [{ }] [{
+    affirm return is Result::Ok => (return as Result::Ok).value = size(bytes);
+}] ~ {
+    total = size(bytes);
+    if off < 0 || off > 9223372036854775807 - total || capPerCall <= 0 {
+        return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) };
+    };
+    done = 0;
+    while done < total [{ affirm done >= 0; affirm done <= total; }] ~ {
+        ask = transferLimit(total - done, capPerCall);
+        r = writeChunkPart(file, off + done, bytes, done, ask, stop);
+        if r is Result::Err { return r; };
+        n = (r as Result::Ok).value;
+        if n = 0 { return Result::Err { error: IoError::new(IoErrorKind::WriteZero) }; };
+        done = done + n;
+    };
+    return Result::Ok { value: done };
+};
+
+struct CopyProbe {
+    gate: Option<CopyGate>,
+    stop: WriteStop,
+};
+
+fn bufferIdentity(bytes: &List<Byte>) -> Int [{ }] [{ }] {
+    if size(bytes) = 0 { return 0; };
+    return intrinsic::refAddr(listGetRef(bytes, 0));
+};
+
+struct ChunkDone {
+    status: Result<Int, IoError>,
+    address: Int,
+};
+
+fn pauseIfGated(gate: Option<CopyGate>, address: Int) -> Int [{ }] [{ }] ~ {
+    if gate is Option::Some {
+        g = (gate as Option::Some).value;
+        signaled = g.entered.set(address);
+        return blockOn(g.release.wait());
+    };
+    return 0;
+};
+
+fn workerCopyChunk(src: SharedFd, dst: SharedFd, off: Int, len: Int, capPerCall: Int,
+                  owner: Arc<CopySlot>, probe: Option<CopyProbe>) -> ChunkDone [{ }] [{
+    affirm return.status is Result::Ok => (return.status as Result::Ok).value = len;
+}] ~
+{
+    // Acquire in the worker: a rejected job never checks out a buffer.
+    loan = takeBuffer(&*owner);
+    if loan is Option::None {
+        if probe is Option::Some {
+            d = pauseIfGated((probe as Option::Some).value.gate, 0);
+        };
+        return ChunkDone { status: Result::Err { error: IoError::new(IoErrorKind::Other) }, address: 0 };
+    };
+    EmptyBuffer { bytes: bytes } = (loan as Option::Some).value;
+    read = fillChunk(&src, off, len, capPerCall, &mut bytes);
+    address = 0;
+    stop = WriteStop::Never;
+    if probe is Option::Some {
+        p = (probe as Option::Some).value;
+        address = bufferIdentity(&bytes);
+        released = pauseIfGated(p.gate, address);
+        stop = p.stop;
+    };
+    if read is Result::Err {
+        recycled = restoreBuffer(&*owner, bytes);
+        return ChunkDone { status: read, address: address };
+    };
+    status = flushChunk(&dst, off, capPerCall, &bytes, stop);
+    recycled = restoreBuffer(&*owner, bytes);
+    return ChunkDone { status: status, address: address };
+};
+
+fn submitChunk(pool: &FixedThreadPool, src: SharedFd, dst: SharedFd, off: Int, len: Int, capPerCall: Int,
+               slot: &Arc<CopySlot>, probe: Option<CopyProbe>) -> BlockingFuture<ChunkDone> [{ }] [{ }] ~
+{
+    owner = slot.clone();
+    return spawnBlocking(pool, move fn(self) -> ChunkDone ~ => workerCopyChunk(src, dst, off, len, capPerCall, owner, probe));
+};
+
+struct CopyLane {
+    handle: Arc<CopySlot>,
+    pool: Arc<FixedThreadPool>,
+    src: SharedFd,
+    dst: SharedFd,
+};
+
+impl CopyLane {
+    fn nextChunk(self: &Self, off: Int, len: Int, capPerCall: Int) -> BlockingFuture<ChunkDone> [{ }] [{ }] ~ {
+        return submitChunk(&*self.pool, self.src.share(), self.dst.share(), off, len, capPerCall, &self.handle, Option::None);
+    };
+
+    async fn run(self: Self, first: Int, end: Int, capPerCall: Int) -> Result<Int, IoError> ~
+    {
+        off = first;
+        while off < end [{ affirm off >= 0; }] ~ {
+            len = if end - off < chunkBytes() { end - off } else { chunkBytes() };
+            got = await self.nextChunk(off, len, capPerCall);
+            if got is Result::Err { return Result::Err { error: IoError::new(IoErrorKind::BrokenPipe) }; };
+            status = (got as Result::Ok).value.status;
+            if status is Result::Err { return status; };
+            // Only queue another chunk once this lane's buffer has been returned.
+            if end - off <= 2 * chunkBytes() { return Result::Ok { value: 0 }; };
+            off = off + 2 * chunkBytes();
+        };
+        return Result::Ok { value: 0 };
+    };
+};
+
+fn copyPaths(pool: &Arc<FixedThreadPool>, source: String, destination: String, capPerCall: Int) -> Result<Int, IoError> [{ }] [{ }] ~ {
+    opened = blockOn(asyncOpenOn(&**pool, source));
+    if opened is Result::Err { return Result::Err { error: (opened as Result::Err).error }; };
+    src = (opened as Result::Ok).value;
+    meta = blockOn(src.metadata());
+    if meta is Result::Err { return Result::Err { error: (meta as Result::Err).error }; };
+    m = (meta as Result::Ok).value;
+    if intrinsic::bitAnd(m.mode, sIfmt()) != sIfreg() || m.size < 0 {
+        return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) };
+    };
+    // Refuse existing destinations (including aliases of the source). An I/O failure
+    // after creation can leave a partial destination; this is not an atomic replacement.
+    created = blockOn(asyncCreateNewOn(&**pool, destination));
+    if created is Result::Err { return Result::Err { error: (created as Result::Err).error }; };
+    dst = (created as Result::Ok).value;
+    a = CopyLane { handle: newSlot(), pool: pool.clone(), src: src.shareFd(), dst: dst.shareFd() };
+    b = CopyLane { handle: newSlot(), pool: pool.clone(), src: src.shareFd(), dst: dst.shareFd() };
+    (left, right) = blockOn(join2(a.run(0, m.size, capPerCall), b.run(chunkBytes(), m.size, capPerCall)));
+    dc = blockOn(dst.close());
+    sc = blockOn(src.close());
+    if left is Result::Err { return left; };
+    if right is Result::Err { return right; };
+    if dc is Result::Err { return dc; };
+    if sc is Result::Err { return sc; };
+    return Result::Ok { value: m.size };
+};
+
+fn countFds() -> Int [{ }] [{ }] ~ {
+    path = "/proc/self/fd".toString();
+    entries = blockOn(readDir(path));
+    if entries is Result::Err { return 0 - 1; };
+    return size(&(entries as Result::Ok).value);
+};
+
+fn readyAddress(job: BlockingFuture<ChunkDone>, expected: Int) -> Int [{ }] [{ }] ~ {
+    r = blockOn(job);
+    if r is Result::Err { return 0; };
+    done = (r as Result::Ok).value;
+    if done.status is Result::Err || (done.status as Result::Ok).value != expected { return 0; };
+    return done.address;
+};
+
+fn delayedRound(pool: &FixedThreadPool, src: &AsyncFile, dst: &AsyncFile, a: &Arc<CopySlot>, b: &Arc<CopySlot>, cancel: Bool)
+    -> (Int, Int) [{ }] [{ }] ~
+{
+    let entered: AsyncOnceCell<Int> = AsyncOnceCell::new();
+    let release: AsyncOnceCell<Int> = AsyncOnceCell::new();
+    gate = CopyGate { entered: entered.clone(), release: release.clone() };
+    slowProbe = CopyProbe { gate: Option::Some { value: gate }, stop: WriteStop::Never };
+    slow = submitChunk(pool, src.shareFd(), dst.shareFd(), 0, 8, 3, a, Option::Some { value: slowProbe });
+    slowPtr = blockOn(entered.wait());
+    fastProbe = CopyProbe { gate: Option::None, stop: WriteStop::Never };
+    fast = submitChunk(pool, src.shareFd(), dst.shareFd(), 8, 8, 3, b, Option::Some { value: fastProbe });
+    fastPtr = readyAddress(fast, 8);
+    bothDistinct = slowPtr != 0 && fastPtr != 0 && slowPtr != fastPtr;
+    if cancel {
+        chose = blockOn(select2(slow, ready(1)));
+        stillLeased = takeBuffer(&**a) is Option::None;
+        d = release.set(1);
+        if chose is Either::Right && stillLeased && bothDistinct { return (slowPtr, fastPtr); };
+        return (0, 0);
+    };
+    d = release.set(1);
+    p = readyAddress(slow, 8);
+    if bothDistinct && p = slowPtr { return (slowPtr, fastPtr); };
+    return (0, 0);
+};
+
+fn occupyWorker(pool: &FixedThreadPool, entered: AsyncOnceCell<Int>, release: AsyncOnceCell<Int>) -> BlockingFuture<Int> [{ }] [{ }] ~ {
+    return spawnBlocking(pool, move fn(self) -> Int ~ {
+        signal = entered.set(1);
+        return blockOn(release.wait());
+    });
+};
+
+fn queuedRound(pool: &FixedThreadPool, src: &AsyncFile, dst: &AsyncFile, slot: &Arc<CopySlot>, expected: Int) -> Bool [{ }] [{ }] ~ {
+    let first: AsyncOnceCell<Int> = AsyncOnceCell::new();
+    let second: AsyncOnceCell<Int> = AsyncOnceCell::new();
+    let releaseWorkers: AsyncOnceCell<Int> = AsyncOnceCell::new();
+    a = occupyWorker(pool, first.clone(), releaseWorkers.clone());
+    b = occupyWorker(pool, second.clone(), releaseWorkers.clone());
+    d1 = blockOn(first.wait());
+    d2 = blockOn(second.wait());
+
+    let entered: AsyncOnceCell<Int> = AsyncOnceCell::new();
+    let release: AsyncOnceCell<Int> = AsyncOnceCell::new();
+    gate = CopyGate { entered: entered.clone(), release: release.clone() };
+    probe = CopyProbe { gate: Option::Some { value: gate }, stop: WriteStop::Never };
+    queued = submitChunk(pool, src.shareFd(), dst.shareFd(), 0, 8, 3, slot, Option::Some { value: probe });
+    chosen = blockOn(select2(queued, ready(1)));
+    awake = releaseWorkers.set(1);
+    aDone = blockOn(a);
+    bDone = blockOn(b);
+    // Dropping the queued waiter does not prevent entry under spawnBlocking.
+    ptr = blockOn(entered.wait());
+    leased = takeBuffer(&**slot) is Option::None;
+    proceed = release.set(1);
+    return chosen is Either::Right && aDone is Result::Ok && bDone is Result::Ok && ptr = expected && leased;
+};
+
+fn verifyRecycled(slot: &Arc<CopySlot>, src: &AsyncFile, expected: Int) -> Bool [{ }] [{ }] ~ {
+    returned = takeBuffer(&**slot);
+    if returned is Option::None { return false; };
+    // The first checkout must be empty and the second must find no second buffer.
+    EmptyBuffer { bytes: bytes } = (returned as Option::Some).value;
+    once = takeBuffer(&**slot) is Option::None;
+    fd = src.shareFd();
+    r = readSharedAt(&fd, 0, &mut bytes, 1);
+    ptr = bufferIdentity(&bytes);
+    recycled = restoreBuffer(&**slot, bytes);
+    return once && r is Result::Ok && (r as Result::Ok).value = 1 && ptr = expected;
+};
+
+fn outputMatches(path: String, expected: &String) -> Bool [{ }] [{ }] ~ {
+    actual = blockOn(readToString(path, 32));
+    return actual is Result::Ok && (actual as Result::Ok).value = *expected;
+};
+
+fn partialRound(pool: &FixedThreadPool, src: &AsyncFile, slot: &Arc<CopySlot>, addr: Int, path: String,
+                off: Int, stop: WriteStop, kind: IoErrorKind, expected: &String) -> Bool [{ }] [{ }] ~
+{
+    r = blockOn(asyncCreateNewOn(pool, clone(path)));
+    if r is Result::Err { return false; };
+    dst = (r as Result::Ok).value;
+    probe = CopyProbe { gate: Option::None, stop: stop };
+    result = blockOn(submitChunk(pool, src.shareFd(), dst.shareFd(), off, 8, 3, slot, Option::Some { value: probe }));
+    closed = blockOn(dst.close());
+    if result is Result::Err || closed is Result::Err { return false; };
+    done = (result as Result::Ok).value;
+    return done.address = addr && done.status is Result::Err && (done.status as Result::Err).error.kind = kind
+        && verifyRecycled(slot, src, addr) && outputMatches(path, expected);
+};
+
+fn exerciseCopy(root: &String) -> Int [{ }] [{ }] ~ {
+    input = clone(root).concatStr("/source");
+    output = clone(root).concatStr("/out");
+    canceled = clone(root).concatStr("/canceled");
+    queued = clone(root).concatStr("/queued");
+    expected = "0123456789ABCDEF".toString();
+    if blockOn(writeString(clone(input), clone(expected))) is Result::Err { return 1; };
+    pool = FixedThreadPool::new(2, 2);
+    sr = blockOn(asyncOpenOn(&pool, input));
+    dr = blockOn(asyncCreateNewOn(&pool, clone(output)));
+    canceledR = blockOn(asyncCreateNewOn(&pool, clone(canceled)));
+    queuedR = blockOn(asyncCreateNewOn(&pool, clone(queued)));
+    if sr is Result::Err || dr is Result::Err || canceledR is Result::Err || queuedR is Result::Err { return 2; };
+    src = (sr as Result::Ok).value;
+    dst = (dr as Result::Ok).value;
+    canceledDst = (canceledR as Result::Ok).value;
+    queuedDst = (queuedR as Result::Ok).value;
+    a = newSlot();
+    b = newSlot();
+    (pA, pB) = delayedRound(&pool, &src, &dst, &a, &b, false);
+    if blockOn(dst.close()) is Result::Err || pA = 0 || !outputMatches(output, &expected) { return 3; };
+    (pCancel, pFastAgain) = delayedRound(&pool, &src, &canceledDst, &a, &b, true);
+    // Each destination is fresh, so the canceled worker must actually write its bytes.
+    cancelClosed = blockOn(canceledDst.close());
+    if cancelClosed is Result::Err || pA != pCancel || pB != pFastAgain || !outputMatches(canceled, &expected) { return 4; };
+    queuedDidRun = queuedRound(&pool, &src, &queuedDst, &a, pA);
+    // Closing waits for the worker's last destination guard, after it has returned the slot.
+    queuedClosed = blockOn(queuedDst.close());
+    queuedExpected = "01234567".toString();
+    empty = "".toString();
+    prefix = "012".toString();
+    if queuedClosed is Result::Err || !queuedDidRun || !outputMatches(queued, &queuedExpected) || !verifyRecycled(&a, &src, pA) { return 5; };
+
+    if !partialRound(&pool, &src, &a, pA, clone(root).concatStr("/read-eof"), 14, WriteStop::Never, IoErrorKind::UnexpectedEof, &empty) { return 6; };
+    if !partialRound(&pool, &src, &a, pA, clone(root).concatStr("/write-error"), 0, WriteStop::ErrorAfterFirst, IoErrorKind::BrokenPipe, &prefix) { return 7; };
+    if !partialRound(&pool, &src, &a, pA, clone(root).concatStr("/write-zero"), 0, WriteStop::ZeroAfterFirst, IoErrorKind::WriteZero, &prefix) { return 8; };
+    if pool.shutdown() is Result::Err || blockOn(src.close()) is Result::Err { return 9; };
+    return 0;
+};
+
+fn selfTest() -> Int [{ }] [{ }] ~ {
+    fds = countFds();
+    root = "/tmp/tersus_async_file_copy_".concatString(String::fromInt(id()));
+    // createDir is exclusive; never clean up a directory we did not create.
+    if fds < 0 || blockOn(createDir(clone(root))) is Result::Err { return 10; };
+    r = exerciseCopy(&root);
+    clean = blockOn(removeDirAll(root));
+    if r != 0 { return r; };
+    if clean is Result::Err || countFds() != fds { return 11; };
+    d = "ASYNC_FILE_COPY_OK\n".print();
+    return 0;
+};
+
+src = arg(0);
+if src is Option::None { return selfTest(); };
+dst = arg(1);
+if src is Option::None || dst is Option::None || arg(2) is Option::Some {
+    d = "usage: async_file_copy SOURCE NEW_DESTINATION\n".print();
+    return 2;
+};
+pool = Arc::new(FixedThreadPool::new(2, 2));
+r = copyPaths(&pool, (src as Option::Some).value, (dst as Option::Some).value, chunkBytes());
+if r is Result::Err {
+    d = "async copy failed\n".print();
+    return 1;
+};
+return 0;
+END

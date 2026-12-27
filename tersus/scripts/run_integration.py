@@ -123,6 +123,7 @@ def manifest(compiler):
                 native('positioned_io_freestanding', expect_marker='POSITIONED_IO_OK'),
                 Suite('owned-blocking', ['bash', 'scripts/check-owned-blocking-integration.sh', compiler]),
                 native('async_fs_freestanding', expect_marker='ASYNC_FS_FREESTANDING_OK'),
+                Suite('async_file_copy_cli', ['bash', 'tests/integration/async_file_copy_cli.sh', compiler]),
                 *both('os_threads'),
                 native('os_threads_posix', checked=False, opt=False),
                 *both('native_threads'),
