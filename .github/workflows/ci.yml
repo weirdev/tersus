@@ -144,7 +144,7 @@ jobs:
         with:
           path: |
             ~/.cache/tersus-native/tersus-*
-            ~/.cache/tersus-native/validator-*
+            ~/.cache/tersus-native/validator-checked-*
             ~/.cache/tersus-native/std-cache-*
             ~/.cache/tersus-native/*.o
           key: native-base-v5-${{ runner.os }}-${{ steps.toolchain.outputs.clang_hash }}-${{ hashFiles('tersus/bootstrap/build.sh', 'tersus/bootstrap/entry_fast.ll', 'tersus/bootstrap/*.sha256', 'tersus/lib/validation/**', 'tersus/lib/data/**', 'tersus/lib/std/**') }}
@@ -155,7 +155,7 @@ jobs:
         with:
           path: |
             ~/.cache/tersus-native/tersus-*
-            ~/.cache/tersus-native/validator-*
+            ~/.cache/tersus-native/validator-checked-*
             ~/.cache/tersus-native/std-cache-*
             ~/.cache/tersus-native/*.o
           key: native-base-v5-${{ runner.os }}-${{ steps.toolchain.outputs.clang_hash }}-${{ hashFiles('tersus/bootstrap/build.sh', 'tersus/bootstrap/entry_fast.ll', 'tersus/bootstrap/*.sha256', 'tersus/lib/validation/**', 'tersus/lib/data/**', 'tersus/lib/std/**') }}
@@ -180,9 +180,9 @@ jobs:
             sh bootstrap/build.sh "$PWD/tersus"
             cp "$PWD/tersus" "$cached_bin.tmp.$$" && mv "$cached_bin.tmp.$$" "$cached_bin"
           fi
-          # Pre-warm runtime/entry objects, std-cache-v2-*, validator-checked-*, and validator-proof-checked-* ONCE.
+          # Pre-warm runtime/entry objects, std-cache-v2-*, and validator-checked-* ONCE.
+          # (validator-proof-checked-* is warmed only on the two non-critical-path jobs that use it.)
           ./tersus check examples/hello.tersus
-          ./tersus proof explain examples/hello.tersus --at 7:1 --json >/dev/null
           rm -rf "$TERSUS_CACHE_DIR"/verdicts-* "$TERSUS_CACHE_DIR"/tmp
           stage=/tmp/native-stage
           rm -rf "$stage" /tmp/native-prepared
@@ -190,16 +190,14 @@ jobs:
           cp -a "$PWD/tersus" "$stage/tersus"
           cp -a "$TERSUS_RUNTIME_SEED_FILE" "$stage/runtime.ll"
           shopt -s nullglob
-          for entry in "$TERSUS_CACHE_DIR"/*.o "$TERSUS_CACHE_DIR"/validator-* "$TERSUS_CACHE_DIR"/std-cache-*; do
+          for entry in "$TERSUS_CACHE_DIR"/*.o "$TERSUS_CACHE_DIR"/validator-checked-* "$TERSUS_CACHE_DIR"/std-cache-*; do
             cp -a "$entry" "$stage/cache/"
           done
           objs=( "$stage/cache"/*.o )
           val_certs=( "$stage/cache"/validator-checked-*.cert )
-          proof_certs=( "$stage/cache"/validator-proof-checked-*.cert )
           std_ready=( "$stage/cache"/std-cache-v2-*/READY )
           test "${#objs[@]}" -gt 0
           test "${#val_certs[@]}" -gt 0
-          test "${#proof_certs[@]}" -gt 0
           test "${#std_ready[@]}" -gt 0
           tar -cf /tmp/native-prepared/native-prepared.tar -C "$stage" .
           ls -lh /tmp/native-prepared/native-prepared.tar
@@ -329,15 +327,32 @@ jobs:
           done
           exit "$fail"
 
-      - name: Run native integration (compiler & MIR A)
+      - name: Run native integration (compiler & MIR A, 2-way parallel)
         if: ${{ matrix.shard == 'integration-heavy-a' }}
         run: |
-          set -euxo pipefail
-          export TERSUS_VAL_WORKERS=4
+          set -euo pipefail
           ./tersus check examples/hello.tersus
-          ./tersus -O1 --package-root data="$PWD/lib/data" --package-root mir="$PWD/lib/mir" --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/mir_passes_and_cli.tersus
-          ./tersus -O1 --package-root data="$PWD/lib/data" --package-root mir="$PWD/lib/mir" --package-root compiler="$PWD/compiler" run tests/integration/native_interfaces.tersus
-          python3 tests/integration/worker_wire.py ./tersus
+          (
+            set -euxo pipefail
+            export TERSUS_VAL_WORKERS=2
+            ./tersus -O1 --package-root data="$PWD/lib/data" --package-root mir="$PWD/lib/mir" --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/mir_passes_and_cli.tersus
+          ) > /tmp/int-a1.log 2>&1 &
+          p1=$!
+          (
+            set -euxo pipefail
+            export TERSUS_VAL_WORKERS=2
+            ./tersus -O1 --package-root data="$PWD/lib/data" --package-root mir="$PWD/lib/mir" --package-root compiler="$PWD/compiler" run tests/integration/native_interfaces.tersus
+            python3 tests/integration/worker_wire.py ./tersus
+          ) > /tmp/int-a2.log 2>&1 &
+          p2=$!
+          fail=0
+          wait "$p1" || fail=1
+          wait "$p2" || fail=1
+          for b in 1 2; do
+            echo "=== integration-heavy-a bucket ${b}/2 ==="
+            cat "/tmp/int-a${b}.log"
+          done
+          exit "$fail"
 
       - name: Run native integration (compiler & MIR B, 2-way parallel)
         if: ${{ matrix.shard == 'integration-heavy-b' }}
@@ -370,30 +385,36 @@ jobs:
           done
           exit "$fail"
 
-      - name: Run native integration (proof helper & provenance, 2-way parallel)
+      - name: Run native integration (proof helper, provenance & D3 observation, 3-way parallel)
         if: ${{ matrix.shard == 'integration-proof-helper' }}
         run: |
           set -euo pipefail
           ./tersus check examples/hello.tersus
-          # Pre-warm the diagnostic validator (validator-proof-checked-*) once at 4 workers before forking both buckets.
+          # Pre-warm the diagnostic validator (validator-proof-checked-*) once at 4 workers before forking.
           ./tersus proof explain examples/hello.tersus --at 7:1 --json >/dev/null
           (
             set -euo pipefail
-            TERSUS_VAL_WORKERS=2 python3 tests/integration/validation_sites.py ./tersus
-            TERSUS_VAL_WORKERS=2 python3 tests/integration/proofedit_overlay.py ./tersus
+            TERSUS_VAL_WORKERS=1 python3 tests/integration/validation_sites.py ./tersus
+            TERSUS_VAL_WORKERS=1 python3 tests/integration/proofedit_overlay.py ./tersus
           ) > /tmp/int-ph1.log 2>&1 &
           p1=$!
           (
             set -euo pipefail
-            TERSUS_VAL_WORKERS=2 python3 tests/integration/proof_entry_provenance.py ./tersus
-            TERSUS_VAL_WORKERS=2 python3 tests/integration/proof_helper.py ./tersus
+            TERSUS_VAL_WORKERS=1 python3 tests/integration/proof_entry_provenance.py ./tersus
+            TERSUS_VAL_WORKERS=1 python3 tests/integration/proof_helper.py ./tersus
           ) > /tmp/int-ph2.log 2>&1 &
           p2=$!
+          (
+            set -euo pipefail
+            bash scripts/check-flat-pattern-integration.sh --part=c ./tersus
+          ) > /tmp/int-ph3.log 2>&1 &
+          p3=$!
           fail=0
           wait "$p1" || fail=1
           wait "$p2" || fail=1
-          for b in 1 2; do
-            echo "=== integration-proof-helper bucket ${b}/2 ==="
+          wait "$p3" || fail=1
+          for b in 1 2 3; do
+            echo "=== integration-proof-helper bucket ${b}/3 ==="
             cat "/tmp/int-ph${b}.log"
           done
           exit "$fail"
@@ -422,26 +443,43 @@ jobs:
           ./tersus check examples/hello.tersus
           bash scripts/check-flat-pattern-integration.sh --part=b ./tersus
 
-      - name: Run native integration (runtime & perf A)
+      - name: Run native integration (runtime & perf A, 2-way parallel)
         if: ${{ matrix.shard == 'integration-runtime-a' }}
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
-          export TERSUS_VAL_WORKERS=4
           ./tersus check examples/hello.tersus
-          python3 scripts/perf_guard.py check-alloc ./tersus
-          ./tersus -O1 --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/cache_and_seed_refusal.tersus
-          ./tersus -O1 --freestanding-checked run tests/integration/parallel_passes_regression.tersus
-          ./tersus -O1 --freestanding-checked run tests/integration/mt_alloc_cache.tersus
-          ./tersus run tests/integration/mt_alloc_cache.tersus
-          python3 tests/integration/alloc_attribution.py ./tersus
-          ./tersus -O1 --freestanding-checked run tests/integration/alloc_reclaim_freestanding.tersus
-          ./tersus run tests/integration/alloc_reclaim_freestanding.tersus
-          ./tersus -O1 --freestanding-checked run tests/integration/inproc_workers.tersus
-          ./tersus run tests/integration/inproc_workers.tersus
-          ./tersus -O1 --freestanding-checked run tests/integration/os_linux_freestanding.tersus
-          ./tersus run tests/integration/os_linux_freestanding.tersus
+          (
+            set -euo pipefail
+            export TERSUS_VAL_WORKERS=2
+            ./tersus -O1 --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/cache_and_seed_refusal.tersus
+          ) > /tmp/int-ra1.log 2>&1 &
+          p1=$!
+          (
+            set -euo pipefail
+            export TERSUS_VAL_WORKERS=2
+            python3 scripts/perf_guard.py check-alloc ./tersus
+            ./tersus -O1 --freestanding-checked run tests/integration/parallel_passes_regression.tersus
+            ./tersus -O1 --freestanding-checked run tests/integration/mt_alloc_cache.tersus
+            ./tersus run tests/integration/mt_alloc_cache.tersus
+            python3 tests/integration/alloc_attribution.py ./tersus
+            ./tersus -O1 --freestanding-checked run tests/integration/alloc_reclaim_freestanding.tersus
+            ./tersus run tests/integration/alloc_reclaim_freestanding.tersus
+            ./tersus -O1 --freestanding-checked run tests/integration/inproc_workers.tersus
+            ./tersus run tests/integration/inproc_workers.tersus
+            ./tersus -O1 --freestanding-checked run tests/integration/os_linux_freestanding.tersus
+            ./tersus run tests/integration/os_linux_freestanding.tersus
+          ) > /tmp/int-ra2.log 2>&1 &
+          p2=$!
+          fail=0
+          wait "$p1" || fail=1
+          wait "$p2" || fail=1
+          for b in 1 2; do
+            echo "=== integration-runtime-a bucket ${b}/2 ==="
+            cat "/tmp/int-ra${b}.log"
+          done
+          if [ "$fail" -ne 0 ]; then exit "$fail"; fi
           if [ -n "$BASE_SHA" ]; then
             git fetch --no-tags --depth=1 origin "$BASE_SHA"
             python3 scripts/perf_guard.py lint --base "$BASE_SHA" --strict-base
