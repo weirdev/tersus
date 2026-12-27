@@ -28,8 +28,8 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual([b.name for b in self.buckets], shards)
         self.assertEqual(len(shards), len(set(shards)))
         parallel = {
-            'integration-heavy-a': [2, 2], 'integration-heavy-b': [2, 2],
-            'integration-proof-helper': [1, 1, 4], 'integration-runtime-a': [2, 2],
+            'integration-heavy-b1': [2, 2], 'integration-heavy-b2': [2, 2],
+            'integration-proof-helper': [1, 1, 4], 'integration-runtime-b': [2, 2],
         }
         self.assertEqual([b.name for b in self.buckets if b.warm_proof], ['integration-proof-helper'])
         for bucket in self.buckets:
@@ -52,25 +52,31 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(files, direct | delegated | helpers | manual)
         self.assertTrue(direct.isdisjoint(delegated | helpers | manual))
         parts = [s.argv[2] for s in self.suites if s.argv[1] == 'scripts/check-flat-pattern-integration.sh']
-        self.assertEqual(parts, ['--part=c', '--part=a', '--part=b'])
+        self.assertEqual(parts, ['--part=c', '--part=a', '--part=b1', '--part=b2'])
 
     def test_parallel_lanes_and_checks(self):
         buckets = {b.name: b for b in self.buckets}
         heavy_a = buckets['integration-heavy-a']
-        heavy_b = buckets['integration-heavy-b']
+        heavy_b1 = buckets['integration-heavy-b1']
+        heavy_b2 = buckets['integration-heavy-b2']
         proof_cache = buckets['integration-proof-cache']
-        runtime = buckets['integration-runtime-a']
+        runtime_a = buckets['integration-runtime-a']
+        runtime_b = buckets['integration-runtime-b']
         self.assertEqual([[s.name for s in lane.suites] for lane in heavy_a.lanes], [
-            ['mir_passes_and_cli:checked'], ['native_interfaces:fast', 'worker_wire'],
+            ['mir_passes_and_cli:checked'],
         ])
-        payloads = heavy_b.lanes[0].suites
-        self.assertEqual([s.name for s in payloads[-3:]],
-                         ['raw-task-source', 'protected_payloads', 'protected_payload_units:checked'])
-        self.assertEqual(payloads[-3].argv[1:], ['scripts/update_raw_task_source.py', '--check'])
+        self.assertEqual([s.name for s in heavy_b1.lanes[0].suites],
+                         ['worker_pack_origins:checked', 'check_pack_origins', 'raw-task-source'])
+        self.assertEqual(heavy_b1.lanes[0].suites[-1].argv[1:], ['scripts/update_raw_task_source.py', '--check'])
+        self.assertEqual([s.name for s in heavy_b1.lanes[1].suites],
+                         ['protected_payloads', 'protected_payload_units:checked'])
+        self.assertEqual([[s.name for s in lane.suites] for lane in heavy_b2.lanes], [
+            ['opt_replay'], ['clone_elision', 'native_interfaces:fast', 'worker_wire'],
+        ])
         self.assertEqual([s.name for s in proof_cache.lanes[0].suites],
                          ['proof_program_cache', 'ghost_validation_modes'])
-        self.assertEqual([s.name for s in runtime.lanes[0].suites], ['cache_and_seed_refusal:checked'])
-        self.assertEqual(runtime.lanes[1].suites[0].argv[1:3], ['scripts/perf_guard.py', 'check-alloc'])
+        self.assertEqual([s.name for s in runtime_a.lanes[0].suites], ['cache_and_seed_refusal:checked'])
+        self.assertEqual(runtime_b.lanes[1].suites[0].argv[1:3], ['scripts/perf_guard.py', 'check-alloc'])
 
     def test_checked_and_fast_variants(self):
         native = [s for s in self.suites if s.argv[0] == './tersus']
@@ -187,12 +193,12 @@ if sys.argv[1] == os.environ.get('FAIL'):
             with self.subTest(output=output):
                 result = self.run_cli('pool_freestanding', stdout=output, stderr='0\n')
                 self.assertEqual(result.returncode, 1, result.stderr)
-                self.assertIn('Expected final stdout line', result.stderr)
-                self.assertTrue(result.stdout.endswith(output))
+                self.assertIn('Expected final stdout line', result.stdout)
+                self.assertIn(output + 'Expected final stdout line', result.stdout)
         result = self.run_cli('os_threads:fast', stdout='message\n0\n', stderr='diagnostic\n')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(result.stdout.endswith('message\n0\n'))
-        self.assertEqual(result.stderr, 'diagnostic\n')
+        self.assertIn('message\n0\n', result.stdout)
+        self.assertIn('diagnostic\n', result.stdout)
 
     def test_entry_finish_uses_exit_status_and_replays_lane_logs(self):
         result = self.run_cli('worker_pack_origins', stdout='', stderr='worker diagnostic\n')
@@ -241,10 +247,14 @@ if sys.argv[1] == os.environ.get('FAIL'):
         self.assertNotIn('bucket 1/3', result.stdout)
 
     def test_fail_fast_and_missing_compiler(self):
-        result = self.run_cli('os_threads', fail='-O1')
+        result = self.run_cli('mir_passes_and_cli', fail='-O1')
         self.assertEqual(result.returncode, 9)
-        self.assertIn('FAILED: os_threads:checked', result.stderr)
+        self.assertIn('FAILED: mir_passes_and_cli:checked', result.stderr)
         self.assertEqual(len(self.calls()), 2)
+        result = self.run_cli('os_threads', fail='-O1')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('FAILED: os_threads:checked', result.stdout)
+        self.assertEqual(len(self.calls()), 4)
         self.compiler.unlink()
         result = self.run_cli('os_threads:fast')
         self.assertNotEqual(result.returncode, 0)

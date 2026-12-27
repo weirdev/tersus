@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Same entrypoint for the flat-patterns CI buckets (--part=a / --part=b / --part=c) and local runs (--part=all).
+# Same entrypoint for the flat-patterns CI buckets (--part=a / --part=b / --part=b1 / --part=b2 / --part=c) and local runs (--part=all).
 set -euo pipefail
 repo=$(cd -- "$(dirname -- "$0")/.." && pwd)
 part="all"
@@ -17,7 +17,7 @@ while [[ $# -gt 0 ]]; do
             ;;
         --part)
             if [[ $# -lt 2 ]]; then
-                printf 'missing value for --part (expected all, a, b, or c)\n' >&2
+                printf 'missing value for --part (expected all, a, b, b1, b2, or c)\n' >&2
                 exit 2
             fi
             part="$2"
@@ -49,9 +49,9 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 case "$part" in
-    all|a|b|c) ;;
+    all|a|b|b1|b2|c) ;;
     *)
-        printf 'invalid --part value: %s (expected all, a, b, or c)\n' "$part" >&2
+        printf 'invalid --part value: %s (expected all, a, b, b1, b2, or c)\n' "$part" >&2
         exit 2
         ;;
 esac
@@ -322,6 +322,16 @@ case "$part" in
         wait "$p_rest" || fail=1
         wait "$p_loop_meta" || fail=1
         cat "$WORK_TMP/rest.log"
+        cat "$WORK_TMP/loop_meta.log"
+        ;;
+    b1)
+        run_rest 4 & p_rest=$!
+        wait "$p_rest" || fail=1
+        cat "$WORK_TMP/rest.log"
+        ;;
+    b2)
+        run_loop_meta 4 & p_loop_meta=$!
+        wait "$p_loop_meta" || fail=1
         cat "$WORK_TMP/loop_meta.log"
         ;;
     c)
