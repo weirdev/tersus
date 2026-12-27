@@ -64,6 +64,7 @@ class ManifestTest(unittest.TestCase):
         heavy_b1 = buckets['integration-heavy-b1']
         heavy_b2 = buckets['integration-heavy-b2']
         proof_cache = buckets['integration-proof-cache']
+        patterns_b2 = buckets['integration-patterns-b2']
         runtime_a = buckets['integration-runtime-a']
         runtime_b = buckets['integration-runtime-b']
         self.assertEqual([[s.name for s in lane.suites] for lane in heavy_a.lanes], [
@@ -83,8 +84,11 @@ class ManifestTest(unittest.TestCase):
         ])
         self.assertEqual([s.name for s in proof_cache.lanes[0].suites],
                          ['proof_program_cache', 'ghost_validation_modes'])
+        self.assertEqual([s.name for s in patterns_b2.lanes[0].suites], ['flat-patterns-b2'])
         self.assertEqual([s.name for s in runtime_a.lanes[0].suites], ['cache_and_seed_refusal:checked'])
         self.assertEqual(runtime_b.lanes[1].suites[0].argv[1:3], ['scripts/perf_guard.py', 'check-alloc'])
+        self.assertEqual([s.name for s in runtime_b.lanes[1].suites[-2:]],
+                         ['validator_observation_launcher', 'loop_observation'])
 
     def test_checked_and_fast_variants(self):
         native = [s for s in self.suites if s.argv[0] == './tersus']
