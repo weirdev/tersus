@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run D4d reachable legal controls, observational-equivalence probes, and 3 isolated negative controls."""
+"""Run D4d/S3 reachable legal controls, observational-equivalence probes, and 6 isolated negative controls."""
 import os
 import subprocess
 import sys
@@ -102,10 +102,61 @@ def main() -> int:
             print(nc3_out, file=sys.stderr)
             return 1
 
+    # 5. Negative Control 4 (S3 isolated): mutate finishScoped (turn Malformed into Ok) keeping its spec unchanged.
+    with tempfile.TemporaryDirectory(prefix="tersus-val-s3-nc4-") as td:
+        val_pkg, entry = make_pkg_dir(Path(td), val_src, fixture, copy_files={"execution.tersus"})
+        ep = val_pkg / "execution.tersus"
+        esrc = ep.read_text(encoding="utf-8")
+        needle4 = "    if outcome is StepOutcome::Malformed {\n        out = StepOutcome::Malformed { step: i };"
+        repl4 = "    if outcome is StepOutcome::Malformed {\n        out = StepOutcome::Ok;"
+        assert needle4 in esrc
+        ep.write_text(esrc.replace(needle4, repl4, 1), encoding="utf-8")
+        nc4 = run_cmd(base_cmd + ["--package-root", f"validation={val_pkg}", "check", str(entry)])
+        nc4_out = (nc4.stdout + nc4.stderr).strip()
+        if nc4.returncode == 0 or "Could not prove" not in nc4_out or "finishScoped" not in nc4_out or "[output contract" not in nc4_out:
+            print("FAIL: NC4 did not fail as expected:", file=sys.stderr)
+            print(nc4_out, file=sys.stderr)
+            return 1
+
+    # 6. Negative Control 5 (S3 isolated): mutate scopedRunFor's Malformed return to Ok keeping its spec unchanged.
+    with tempfile.TemporaryDirectory(prefix="tersus-val-s3-nc5-") as td:
+        val_pkg, entry = make_pkg_dir(Path(td), val_src, fixture, copy_files={"execution.tersus"})
+        ep = val_pkg / "execution.tersus"
+        esrc = ep.read_text(encoding="utf-8")
+        needle5 = "        affirm res.result.outcome is StepOutcome::Malformed;\n        return res;"
+        repl5 = "        affirm res.result.outcome is StepOutcome::Malformed;\n        outBad = StepOutcome::Ok;\n        if outBad is StepOutcome::Unreachable { affirm false; };\n        return StepsRun { result: ExecutionResult { outcome: outBad, state: res.result.state }, index: res.index };"
+        assert needle5 in esrc
+        ep.write_text(esrc.replace(needle5, repl5, 1), encoding="utf-8")
+        nc5 = run_cmd(base_cmd + ["--package-root", f"validation={val_pkg}", "check", str(entry)])
+        nc5_out = (nc5.stdout + nc5.stderr).strip()
+        if nc5.returncode == 0 or "Could not prove" not in nc5_out or "StepOutcome::Malformed" not in nc5_out or "scopedRunFor" not in nc5_out or "[output contract" not in nc5_out:
+            print("FAIL: NC5 did not fail as expected:", file=sys.stderr)
+            print(nc5_out, file=sys.stderr)
+            return 1
+
+    # 7. Negative Control 6 (S3 isolated): mutate runOnTrunk (return Ok instead of executeIndexed's outcome) keeping its spec unchanged.
+    with tempfile.TemporaryDirectory(prefix="tersus-val-s3-nc6-") as td:
+        val_pkg, entry = make_pkg_dir(Path(td), val_src, fixture, copy_files={"flow.tersus"})
+        fp = val_pkg / "flow.tersus"
+        fsrc = fp.read_text(encoding="utf-8")
+        needle6 = "    return TrunkRun { trunk: Trunk { state: ran, index: after, trail: trail, saved: saved }, outcome: outcome };"
+        repl6 = "    return TrunkRun { trunk: Trunk { state: ran, index: after, trail: trail, saved: saved }, outcome: StepOutcome::Ok };"
+        assert needle6 in fsrc
+        fp.write_text(fsrc.replace(needle6, repl6, 1), encoding="utf-8")
+        nc6 = run_cmd(base_cmd + ["--package-root", f"validation={val_pkg}", "check", str(entry)])
+        nc6_out = (nc6.stdout + nc6.stderr).strip()
+        if nc6.returncode == 0 or "Could not prove" not in nc6_out or "runOnTrunk" not in nc6_out or "[output contract" not in nc6_out:
+            print("FAIL: NC6 did not fail as expected:", file=sys.stderr)
+            print(nc6_out, file=sys.stderr)
+            return 1
+
     print("VALIDATION_D4D_SCOPE_INDEX_OK")
     print(f"NEG_CTRL1: {nc1_out}")
     print(f"NEG_CTRL2: {nc2_out}")
     print(f"NEG_CTRL3: {nc3_out}")
+    print(f"NEG_CTRL4: {nc4_out}")
+    print(f"NEG_CTRL5: {nc5_out}")
+    print(f"NEG_CTRL6: {nc6_out}")
     return 0
 
 

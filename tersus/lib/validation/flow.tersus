@@ -147,7 +147,9 @@ fn stepOutcomeToValidation(outcome: StepOutcome, block: Int, useStep: Bool) -> V
     return ValidationOutcome::Valid;
 };
 
-fn runOnTrunk(trunk: Trunk, steps: &List<ExecutionStep>) -> TrunkRun {
+fn runOnTrunk(trunk: Trunk, steps: &List<ExecutionStep>) -> TrunkRun [{ }] [{
+    affirm return.outcome === executeIndexed(trunk.state, trunk.index, steps).result.outcome;
+}] {
     Trunk { state: state, index: index, trail: trail, saved: saved } = trunk;
     ghost sbq = IntKeyQuery { key: 0 };
     trail = localsBeforeFor(trail, &state.locals, steps, &sbq);
@@ -803,27 +805,23 @@ fn deliverEnd(blocks: &HashMap<Int, ExecutionBlock>, frame: &LoopFrame, end: &Ex
         value = resolveOn(work.trunk, branch.value);
         trueValue = resolveOn(work.trunk, branch.trueValue);
         falseValue = resolveOn(work.trunk, branch.falseValue);
-        if value is ValueLookup::Found {
-            if trueValue is ValueLookup::Found {
-                if falseValue is ValueLookup::Found {
-                    term = (value as ValueLookup::Found).term;
-                    yesLiteral = (trueValue as ValueLookup::Found).term;
-                    noLiteral = (falseValue as ValueLookup::Found).term;
-                    Opened { work: rest, trunk: trunk } = opened(work);
-                    trunk = extendedTrunk(trunk);
-                    if checkInSlices(trunk.state.context, trunk.index, ValidatorRelation::Equal, term, yesLiteral).holds {
-                        yesTrunk = decidedTrunk(trunk, term, yesLiteral);
-                        top = arrivalAtTop(yesTrunk);
-                        return routeNew(blocks, frame, branch.yes, top, withTrunk(rest, yesTrunk));
-                    };
-                    if checkInSlices(trunk.state.context, trunk.index, ValidatorRelation::Equal, term, noLiteral).holds {
-                        noTrunk = decidedTrunk(trunk, term, noLiteral);
-                        top = arrivalAtTop(noTrunk);
-                        return routeNew(blocks, frame, branch.no, top, withTrunk(rest, noTrunk));
-                    };
-                    return forkArms(blocks, frame, withTrunk(rest, trunk), id, branch.yes, [ExecutionStep::Assume { relation: ValidatorRelation::Equal, left: ValueRef::Term { term: term }, right: ValueRef::Term { term: yesLiteral } }], branch.no, [ExecutionStep::Assume { relation: ValidatorRelation::Equal, left: ValueRef::Term { term: term }, right: ValueRef::Term { term: noLiteral } }], false);
-                };
+        if value is ValueLookup::Found && trueValue is ValueLookup::Found && falseValue is ValueLookup::Found {
+            term = (value as ValueLookup::Found).term;
+            yesLiteral = (trueValue as ValueLookup::Found).term;
+            noLiteral = (falseValue as ValueLookup::Found).term;
+            Opened { work: rest, trunk: trunk } = opened(work);
+            trunk = extendedTrunk(trunk);
+            if checkInSlices(trunk.state.context, trunk.index, ValidatorRelation::Equal, term, yesLiteral).holds {
+                yesTrunk = decidedTrunk(trunk, term, yesLiteral);
+                top = arrivalAtTop(yesTrunk);
+                return routeNew(blocks, frame, branch.yes, top, withTrunk(rest, yesTrunk));
             };
+            if checkInSlices(trunk.state.context, trunk.index, ValidatorRelation::Equal, term, noLiteral).holds {
+                noTrunk = decidedTrunk(trunk, term, noLiteral);
+                top = arrivalAtTop(noTrunk);
+                return routeNew(blocks, frame, branch.no, top, withTrunk(rest, noTrunk));
+            };
+            return forkArms(blocks, frame, withTrunk(rest, trunk), id, branch.yes, [ExecutionStep::Assume { relation: ValidatorRelation::Equal, left: ValueRef::Term { term: term }, right: ValueRef::Term { term: yesLiteral } }], branch.no, [ExecutionStep::Assume { relation: ValidatorRelation::Equal, left: ValueRef::Term { term: term }, right: ValueRef::Term { term: noLiteral } }], false);
         };
         return settleWith(work, ValidationOutcome::Malformed { block: id, step: -1 }, id);
     };
@@ -1223,95 +1221,74 @@ fn sweepLoop(blocks: &HashMap<Int, ExecutionBlock>, partners: &MultiMap<Int, Int
     id = (*block).id;
     merged = mergeTaken(counted(work, 0, size(taken) - 1), taken);
     if merged.settled { return merged; };
+    isLoop = (*block).end is ExecutionEnd::Loop;
+    if !isLoop && !((*block).end is ExecutionEnd::LoopCfg) {
+        return settleWith(merged, ValidationOutcome::Malformed { block: id, step: -1 }, id);
+    };
+    Opened { work: looping, trunk: trunk } = opened(merged);
+    entry = [];
+    loopExit = 0;
+    loopRegion = [];
+    loopHavoc = [];
     if (*block).end is ExecutionEnd::Loop {
         loop = (*block).end as ExecutionEnd::Loop;
-        Opened { work: looping, trunk: trunk } = opened(merged);
         entry = trunkMark(trunk);
         TrunkRun { trunk: checked, outcome: entryOutcome } = runOnTrunk(trunk, loop.checks);
         if outcomeFailed(entryOutcome) { return settleWith(withTrunk(looping, checked), stepOutcomeToValidation(entryOutcome, id, true), id); };
         TrunkRun { trunk: before, outcome: beforeOutcome } = runOnTrunk(rewindTrunk(checked, entry), (*block).steps);
         if outcomeFailed(beforeOutcome) { return settleWith(withTrunk(looping, before), stepOutcomeToValidation(beforeOutcome, id, true), id); };
         trunk = extendedTrunk(rewindTrunk(before, entry));
-        if measure <= 0 { return settleWith(withTrunk(looping, trunk), ValidationOutcome::InvalidGraph { block: id }, id); };
-        mentions = loopMentions(blocks, loop.region);
-        inferred = inferLoopCandidateGoals(trunk.state, trunk.index, loop.havoc, mentions, partners);
-        survivors = clone(inferred);
-        finished = false;
-        failed = false;
-        failure = ExecutionFlowResult { outcome: ValidationOutcome::Malformed { block: id, step: -1 }, state: emptyState() };
-        for attempt in 0..size(inferred) + 2 {
-            if finished = false && failed = false {
-                LoopRound { swept: swept, exits: exits } = loopRound(blocks, partners, frame, block, rewindTrunk(trunk, entry), candidateSteps(survivors), total, measure - 1);
-                SweepResult { result: result, dropped: dropped, exits: none, bodyArrivals: ignoredBody, arrivals: arrivals, merges: merges, trunk: after } = swept;
-                trunk = after;
-                looping = counted(looping, arrivals, merges);
-                if size(dropped) > 0 {
-                    survivors = withoutCandidates(survivors, dropped);
-                } else {
-                    if result.outcome is ValidationOutcome::Valid {
-                        leaving = withTrunk(looping, trunk);
-                        first = size(leaving.waiting);
-                        for exit in exits { leaving = stored(leaving, clone(exit)); };
-                        for k in 0..size(exits) { leaving = routeStored(blocks, frame, loop.exit, first + k, leaving); };
-                        return leaving;
-                    } else {
-                        if size(survivors) = 0 {
-                            failed = true;
-                            failure = result;
-                        };
-                        survivors = [];
-                    };
-                };
-            };
-        };
-        if failed { return settleWith(withTrunk(looping, trunk), failure.outcome, id); };
-        return settleWith(withTrunk(looping, trunk), ValidationOutcome::Malformed { block: id, step: -1 }, id);
-    };
-    if (*block).end is ExecutionEnd::LoopCfg {
+        loopExit = loop.exit;
+        loopRegion = clone(loop.region);
+        loopHavoc = clone(loop.havoc);
+    } else if (*block).end is ExecutionEnd::LoopCfg {
         loop = (*block).end as ExecutionEnd::LoopCfg;
-        Opened { work: looping, trunk: trunk } = opened(merged);
         TrunkRun { trunk: withLits, outcome: litsOutcome } = runOnTrunk(trunk, (*block).steps);
         if outcomeFailed(litsOutcome) { return settleWith(withTrunk(looping, withLits), stepOutcomeToValidation(litsOutcome, id, false), id); };
         entry = trunkMark(withLits);
         TrunkRun { trunk: checked, outcome: entryOutcome } = runOnTrunk(withLits, loop.checks);
         if outcomeFailed(entryOutcome) { return settleWith(withTrunk(looping, checked), stepOutcomeToValidation(entryOutcome, id, true), id); };
         trunk = extendedTrunk(rewindTrunk(checked, entry));
-        if measure <= 0 { return settleWith(withTrunk(looping, trunk), ValidationOutcome::InvalidGraph { block: id }, id); };
-        mentions = loopMentions(blocks, loop.region);
-        inferred = inferLoopCandidateGoals(trunk.state, trunk.index, loop.havoc, mentions, partners);
-        survivors = clone(inferred);
-        finished = false;
-        failed = false;
-        failure = ExecutionFlowResult { outcome: ValidationOutcome::Malformed { block: id, step: -1 }, state: emptyState() };
-        for attempt in 0..size(inferred) + 2 {
-            if finished = false && failed = false {
-                LoopRound { swept: swept, exits: exits } = loopCfgRound(blocks, partners, frame, block, rewindTrunk(trunk, entry), candidateSteps(survivors), total, measure - 1);
-                SweepResult { result: result, dropped: dropped, exits: none, bodyArrivals: ignoredBody, arrivals: arrivals, merges: merges, trunk: after } = swept;
-                trunk = after;
-                looping = counted(looping, arrivals, merges);
-                if size(dropped) > 0 {
-                    survivors = withoutCandidates(survivors, dropped);
-                } else {
-                    if result.outcome is ValidationOutcome::Valid {
-                        leaving = withTrunk(looping, trunk);
-                        first = size(leaving.waiting);
-                        for exit in exits { leaving = stored(leaving, clone(exit)); };
-                        for k in 0..size(exits) { leaving = routeStored(blocks, frame, loop.exit, first + k, leaving); };
-                        return leaving;
-                    } else {
-                        if size(survivors) = 0 {
-                            failed = true;
-                            failure = result;
-                        };
-                        survivors = [];
-                    };
+        loopExit = loop.exit;
+        loopRegion = clone(loop.region);
+        loopHavoc = clone(loop.havoc);
+    };
+    if measure <= 0 { return settleWith(withTrunk(looping, trunk), ValidationOutcome::InvalidGraph { block: id }, id); };
+    mentions = loopMentions(blocks, &loopRegion);
+    inferred = inferLoopCandidateGoals(trunk.state, trunk.index, &loopHavoc, mentions, partners);
+    survivors = clone(inferred);
+    failed = false;
+    failure = ExecutionFlowResult { outcome: ValidationOutcome::Malformed { block: id, step: -1 }, state: emptyState() };
+    for attempt in 0..size(inferred) + 2 {
+        if failed = false {
+            round = if isLoop {
+                loopRound(blocks, partners, frame, block, rewindTrunk(trunk, entry), candidateSteps(survivors), total, measure - 1)
+            } else {
+                loopCfgRound(blocks, partners, frame, block, rewindTrunk(trunk, entry), candidateSteps(survivors), total, measure - 1)
+            };
+            LoopRound { swept: swept, exits: exits } = round;
+            SweepResult { result: result, dropped: dropped, exits: none, bodyArrivals: ignoredBody, arrivals: arrivals, merges: merges, trunk: after } = swept;
+            trunk = after;
+            looping = counted(looping, arrivals, merges);
+            if size(dropped) > 0 {
+                survivors = withoutCandidates(survivors, dropped);
+            } else if result.outcome is ValidationOutcome::Valid {
+                leaving = withTrunk(looping, trunk);
+                first = size(leaving.waiting);
+                for exit in exits { leaving = stored(leaving, clone(exit)); };
+                for k in 0..size(exits) { leaving = routeStored(blocks, frame, loopExit, first + k, leaving); };
+                return leaving;
+            } else {
+                if size(survivors) = 0 {
+                    failed = true;
+                    failure = result;
                 };
+                survivors = [];
             };
         };
-        if failed { return settleWith(withTrunk(looping, trunk), failure.outcome, id); };
-        return settleWith(withTrunk(looping, trunk), ValidationOutcome::Malformed { block: id, step: -1 }, id);
     };
-    return settleWith(merged, ValidationOutcome::Malformed { block: id, step: -1 }, id);
+    if failed { return settleWith(withTrunk(looping, trunk), failure.outcome, id); };
+    return settleWith(withTrunk(looping, trunk), ValidationOutcome::Malformed { block: id, step: -1 }, id);
 };
 
 fn firstPendingKey(first: &HashMap<Int, Int>) -> Option<Int> {
@@ -1402,17 +1379,15 @@ fn sweepSuccessors(blocks: &HashMap<Int, ExecutionBlock>, id: Int) -> List<Int> 
     if p5i199 >= 0 {
         block = blocks.valueRefAt(p5i199);
         end = (*block).end;
-        if end is ExecutionEnd::Jump { raw.push((end as ExecutionEnd::Jump).target); };
-        if end is ExecutionEnd::Branch {
+        if end is ExecutionEnd::Jump { raw.push((end as ExecutionEnd::Jump).target); }
+        else if end is ExecutionEnd::Branch {
             branch = end as ExecutionEnd::Branch;
             raw.push(branch.yes); raw.push(branch.no);
-        };
-        if end is ExecutionEnd::BooleanBranch {
+        } else if end is ExecutionEnd::BooleanBranch {
             branch = end as ExecutionEnd::BooleanBranch;
             raw = testTargets(blocks, branch.yes, branch.no);
-        };
-        if end is ExecutionEnd::Loop { raw.push((end as ExecutionEnd::Loop).exit); };
-        if end is ExecutionEnd::LoopCfg { raw.push((end as ExecutionEnd::LoopCfg).exit); };
+        } else if end is ExecutionEnd::Loop { raw.push((end as ExecutionEnd::Loop).exit); }
+        else if end is ExecutionEnd::LoopCfg { raw.push((end as ExecutionEnd::LoopCfg).exit); };
     };
     out = [];
     for position in 0..size(raw) {
@@ -1477,37 +1452,32 @@ fn sweepGraphFault(blocks: &HashMap<Int, ExecutionBlock>, frame: &LoopFrame, rea
         if p5i200 >= 0 {
             block = blocks.valueRefAt(p5i200);
             end = (*block).end;
+            hasInner = false;
+            inner = [];
             if end is ExecutionEnd::Loop {
-                inner = (end as ExecutionEnd::Loop).region;
-                if active.contains(id) { return GraphFault::ActiveLoopHeader; };
-                if containsBlock(inner, id) = false { return GraphFault::HeaderOutsideRegion; };
-                for innerPosition in 0..size(inner) {
-                    member = get(inner, innerPosition);
-                    if blocks.contains(member) = false { return GraphFault::MissingRegionMember; };
-                    if active.contains(member) { return GraphFault::ActiveLoopMember; };
-                    if member != id {
-                        if reachedSet.contains(member) { return GraphFault::InnerRegionReached; };
-                    };
-                };
-            };
-            if end is ExecutionEnd::LoopCfg {
+                inner = clone((end as ExecutionEnd::Loop).region);
+                hasInner = true;
+            } else if end is ExecutionEnd::LoopCfg {
                 cfg = end as ExecutionEnd::LoopCfg;
-                inner = cfg.region;
+                inner = clone(cfg.region);
+                hasInner = true;
                 if active.contains(id) { return GraphFault::ActiveLoopHeader; };
-                if containsBlock(inner, id) = false { return GraphFault::HeaderOutsideRegion; };
-                if containsBlock(inner, cfg.testEntry) = false { return GraphFault::TestEntryOutsideRegion; };
+                if containsBlock(&inner, id) = false { return GraphFault::HeaderOutsideRegion; };
+                if containsBlock(&inner, cfg.testEntry) = false { return GraphFault::TestEntryOutsideRegion; };
                 if cfg.testEntry = id || cfg.body = id || cfg.exit = id || cfg.body = cfg.exit || cfg.testEntry = cfg.body || cfg.testEntry = cfg.exit { return GraphFault::InvalidLoopCfgTargets; };
                 if blocks.contains(cfg.body) = false || blocks.contains(cfg.exit) = false { return GraphFault::MissingLoopCfgTarget; };
                 for hsi in 0..size((*block).steps) {
                     if !(get((*block).steps, hsi) is ExecutionStep::Literal) { return GraphFault::LoopCfgNonLiteralStep; };
                 };
-                for innerPosition in 0..size(inner) {
-                    member = get(inner, innerPosition);
+            };
+            if hasInner {
+                if active.contains(id) { return GraphFault::ActiveLoopHeader; };
+                if containsBlock(&inner, id) = false { return GraphFault::HeaderOutsideRegion; };
+                for innerPosition in 0..size(&inner) {
+                    member = get(&inner, innerPosition);
                     if blocks.contains(member) = false { return GraphFault::MissingRegionMember; };
                     if active.contains(member) { return GraphFault::ActiveLoopMember; };
-                    if member != id {
-                        if reachedSet.contains(member) { return GraphFault::InnerRegionReached; };
-                    };
+                    if member != id && reachedSet.contains(member) { return GraphFault::InnerRegionReached; };
                 };
             };
         } else { return GraphFault::MissingBlock; };
@@ -1580,16 +1550,11 @@ fn loopMeasureTerms(trunk: &Trunk, variant: ValueRef, variantOther: ValueRef, ze
     old = resolveOn(trunk, variant);
     other = resolveOn(trunk, variantOther);
     zeroValue = resolveOn(trunk, zero);
-    if old is ValueLookup::Found {
-        if other is ValueLookup::Found {
-            if zeroValue is ValueLookup::Found {
-                zeroTerm = (zeroValue as ValueLookup::Found).term;
-                known = valueNear(trunk.state.context, trunk.index, zeroTerm);
-                if known is IntegerLookup::Found {
-                    if !viIsZero((known as IntegerLookup::Found).value) { return missing; };
-                    return LoopEntryTerms { found: true, prior: (old as ValueLookup::Found).term, priorOther: (other as ValueLookup::Found).term, zero: zeroTerm };
-                };
-            };
+    if old is ValueLookup::Found && other is ValueLookup::Found && zeroValue is ValueLookup::Found {
+        zeroTerm = (zeroValue as ValueLookup::Found).term;
+        known = valueNear(trunk.state.context, trunk.index, zeroTerm);
+        if known is IntegerLookup::Found && viIsZero((known as IntegerLookup::Found).value) {
+            return LoopEntryTerms { found: true, prior: (old as ValueLookup::Found).term, priorOther: (other as ValueLookup::Found).term, zero: zeroTerm };
         };
     };
     return missing;
@@ -1641,159 +1606,120 @@ fn fnMaxTerm(f: ValidatorFn, hi: Int) -> Int {
     return hi;
 };
 
-fn refMaxTerm(ref: &ValueRef, hi: Int) -> Int {
-    if ref is ValueRef::Term {
+fn refMaxId(ref: &ValueRef, hi: Int, forLocal: Bool) -> Int {
+    if forLocal {
+        if ref is ValueRef::Local {
+            loc = (ref as ValueRef::Local).local;
+            if loc > hi { return loc; };
+        };
+    } else if ref is ValueRef::Term {
         term = (ref as ValueRef::Term).term;
         if term > hi { return term; };
     };
     return hi;
 };
 
-fn refsMaxTerm(refs: &List<ValueRef>, hi: Int) -> Int {
+fn refsMaxId(refs: &List<ValueRef>, hi: Int, forLocal: Bool) -> Int {
     top = hi;
-    for r in refs { top = refMaxTerm(r, top); };
+    for r in refs { top = refMaxId(r, top, forLocal); };
     return top;
 };
 
-fn stepsMaxTerm(steps: &List<ExecutionStep>, hi: Int, depth: Int) -> Int [{ affirm depth >= 0; }] [{ }] shrinks depth {
+fn stepsMaxId(steps: &List<ExecutionStep>, hi: Int, depth: Int, forLocal: Bool) -> Int [{ affirm depth >= 0; }] [{ }] shrinks depth {
     top = hi;
     for step in steps {
-        if step is ExecutionStep::Assign { top = refMaxTerm((step as ExecutionStep::Assign).value, top); };
-        if step is ExecutionStep::Apply {
-            apply = step as ExecutionStep::Apply;
-            top = refsMaxTerm(apply.arguments, fnMaxTerm(apply.function, maxInt(apply.result, top)));
+        if step is ExecutionStep::Assign {
+            s = step as ExecutionStep::Assign;
+            if forLocal { top = maxInt(s.local, top); };
+            top = refMaxId(s.value, top, forLocal);
+        } else if step is ExecutionStep::Apply {
+            s = step as ExecutionStep::Apply;
+            top = if forLocal { maxInt(s.local, top) } else { fnMaxTerm(s.function, maxInt(s.result, top)) };
+            top = refsMaxId(s.arguments, top, forLocal);
+        } else if step is ExecutionStep::ApplyFresh {
+            s = step as ExecutionStep::ApplyFresh;
+            top = if forLocal { maxInt(s.local, top) } else { fnMaxTerm(s.function, top) };
+            top = refsMaxId(s.arguments, top, forLocal);
+        } else if step is ExecutionStep::Literal {
+            s = step as ExecutionStep::Literal;
+            if !forLocal { top = fnMaxTerm(s.function, maxInt(s.result, top)); };
+            top = refsMaxId(s.arguments, top, forLocal);
+        } else if step is ExecutionStep::Push {
+            s = step as ExecutionStep::Push;
+            if forLocal { top = maxInt(s.local, top); };
+            top = refMaxId(s.list, refMaxId(s.value, refMaxId(s.zero, top, forLocal), forLocal), forLocal);
+        } else if step is ExecutionStep::Last {
+            s = step as ExecutionStep::Last;
+            if forLocal { top = maxInt(s.local, top); };
+            top = refMaxId(s.list, refMaxId(s.zero, top, forLocal), forLocal);
+        } else if step is ExecutionStep::Set {
+            s = step as ExecutionStep::Set;
+            if forLocal { top = maxInt(s.local, top); };
+            top = refMaxId(s.list, refMaxId(s.index, refMaxId(s.value, top, forLocal), forLocal), forLocal);
+        } else if step is ExecutionStep::Pop {
+            s = step as ExecutionStep::Pop;
+            if forLocal { top = maxInt(s.local, top); };
+            top = refMaxId(s.list, top, forLocal);
+        } else if step is ExecutionStep::NewArray {
+            s = step as ExecutionStep::NewArray;
+            if forLocal { top = maxInt(s.local, top); };
+            top = refMaxId(s.length, refMaxId(s.value, top, forLocal), forLocal);
+        } else if step is ExecutionStep::Havoc {
+            if forLocal { top = maxInt((step as ExecutionStep::Havoc).local, top); };
+        } else if step is ExecutionStep::RequireDefined {
+            top = refMaxId((step as ExecutionStep::RequireDefined).value, top, forLocal);
+        } else if step is ExecutionStep::Check {
+            s = step as ExecutionStep::Check;
+            top = refMaxId(s.left, refMaxId(s.right, top, forLocal), forLocal);
+        } else if step is ExecutionStep::Assume {
+            s = step as ExecutionStep::Assume;
+            top = refMaxId(s.left, refMaxId(s.right, top, forLocal), forLocal);
+        } else if step is ExecutionStep::AssumeVariant {
+            top = refMaxId((step as ExecutionStep::AssumeVariant).object, top, forLocal);
+        } else if step is ExecutionStep::RequireVariant {
+            top = refMaxId((step as ExecutionStep::RequireVariant).object, top, forLocal);
+        } else if step is ExecutionStep::CheckWithin {
+            s = step as ExecutionStep::CheckWithin;
+            top = refMaxId(s.inner, refMaxId(s.outer, top, forLocal), forLocal);
+        } else if step is ExecutionStep::AssumeForall {
+            for node in (step as ExecutionStep::AssumeForall).template.nodes {
+                if !forLocal { top = fnMaxTerm(node.function, top); };
+                top = refMaxId(node.value, top, forLocal);
+            };
+        } else if step is ExecutionStep::Scoped && depth > 0 {
+            top = stepsMaxId((step as ExecutionStep::Scoped).steps, top, depth - 1, forLocal);
         };
-        if step is ExecutionStep::ApplyFresh {
-            fresh = step as ExecutionStep::ApplyFresh;
-            top = refsMaxTerm(fresh.arguments, fnMaxTerm(fresh.function, top));
-        };
-        if step is ExecutionStep::Literal {
-            literal = step as ExecutionStep::Literal;
-            top = refsMaxTerm(literal.arguments, fnMaxTerm(literal.function, maxInt(literal.result, top)));
-        };
-        if step is ExecutionStep::Push { pushed = step as ExecutionStep::Push; top = refMaxTerm(pushed.list, refMaxTerm(pushed.value, refMaxTerm(pushed.zero, top))); };
-        if step is ExecutionStep::Last { last = step as ExecutionStep::Last; top = refMaxTerm(last.list, refMaxTerm(last.zero, top)); };
-        if step is ExecutionStep::Set { update = step as ExecutionStep::Set; top = refMaxTerm(update.list, refMaxTerm(update.index, refMaxTerm(update.value, top))); };
-        if step is ExecutionStep::Pop { top = refMaxTerm((step as ExecutionStep::Pop).list, top); };
-        if step is ExecutionStep::NewArray { array = step as ExecutionStep::NewArray; top = refMaxTerm(array.length, refMaxTerm(array.value, top)); };
-        if step is ExecutionStep::RequireDefined { top = refMaxTerm((step as ExecutionStep::RequireDefined).value, top); };
-        if step is ExecutionStep::Check { check = step as ExecutionStep::Check; top = refMaxTerm(check.left, refMaxTerm(check.right, top)); };
-        if step is ExecutionStep::Assume { assumed = step as ExecutionStep::Assume; top = refMaxTerm(assumed.left, refMaxTerm(assumed.right, top)); };
-        if step is ExecutionStep::AssumeVariant { top = refMaxTerm((step as ExecutionStep::AssumeVariant).object, top); };
-        if step is ExecutionStep::RequireVariant { top = refMaxTerm((step as ExecutionStep::RequireVariant).object, top); };
-        if step is ExecutionStep::CheckWithin { within = step as ExecutionStep::CheckWithin; top = refMaxTerm(within.inner, refMaxTerm(within.outer, top)); };
-        if step is ExecutionStep::AssumeForall {
-            for node in (step as ExecutionStep::AssumeForall).template.nodes { top = refMaxTerm(node.value, fnMaxTerm(node.function, top)); };
-        };
-        if step is ExecutionStep::Scoped && depth > 0 { top = stepsMaxTerm((step as ExecutionStep::Scoped).steps, top, depth - 1); };
     };
     return top;
 };
 
-fn endMaxTerm(end: &ExecutionEnd, hi: Int) -> Int {
+fn endMaxId(end: &ExecutionEnd, hi: Int, forLocal: Bool) -> Int {
     top = hi;
     if end is ExecutionEnd::Branch {
         branch = end as ExecutionEnd::Branch;
-        top = stepsMaxTerm(branch.noSteps, stepsMaxTerm(branch.yesSteps, top, maxScopeDepth()), maxScopeDepth());
-    };
-    if end is ExecutionEnd::BooleanBranch {
+        top = stepsMaxId(branch.noSteps, stepsMaxId(branch.yesSteps, top, maxScopeDepth(), forLocal), maxScopeDepth(), forLocal);
+    } else if end is ExecutionEnd::BooleanBranch {
         branch = end as ExecutionEnd::BooleanBranch;
-        top = refMaxTerm(branch.value, refMaxTerm(branch.trueValue, refMaxTerm(branch.falseValue, top)));
-    };
-    if end is ExecutionEnd::Loop {
+        top = refMaxId(branch.value, refMaxId(branch.trueValue, refMaxId(branch.falseValue, top, forLocal), forLocal), forLocal);
+    } else if end is ExecutionEnd::Loop {
         header = end as ExecutionEnd::Loop;
-        top = stepsMaxTerm(header.measureSteps, stepsMaxTerm(header.assumptions, stepsMaxTerm(header.checks, top, maxScopeDepth()), maxScopeDepth()), maxScopeDepth());
-        top = refMaxTerm(header.left, refMaxTerm(header.right, refMaxTerm(header.variant, refMaxTerm(header.variantOther, top))));
-        top = refMaxTerm(header.zero, top);
-        if header.variantTest is Option::Some { top = refMaxTerm((header.variantTest as Option::Some).value.object, top); };
-        for orTest in header.orTests { top = refMaxTerm(orTest.left, refMaxTerm(orTest.right, top)); };
-    };
-    if end is ExecutionEnd::LoopCfg {
+        if forLocal { for h in header.havoc { top = maxInt(h, top); }; };
+        top = stepsMaxId(header.measureSteps, stepsMaxId(header.assumptions, stepsMaxId(header.checks, top, maxScopeDepth(), forLocal), maxScopeDepth(), forLocal), maxScopeDepth(), forLocal);
+        top = refMaxId(header.zero, refMaxId(header.left, refMaxId(header.right, refMaxId(header.variant, refMaxId(header.variantOther, top, forLocal), forLocal), forLocal), forLocal), forLocal);
+        if header.variantTest is Option::Some { top = refMaxId((header.variantTest as Option::Some).value.object, top, forLocal); };
+        for orTest in header.orTests { top = refMaxId(orTest.left, refMaxId(orTest.right, top, forLocal), forLocal); };
+    } else if end is ExecutionEnd::LoopCfg {
         header = end as ExecutionEnd::LoopCfg;
-        top = stepsMaxTerm(header.measureSteps, stepsMaxTerm(header.assumptions, stepsMaxTerm(header.checks, top, maxScopeDepth()), maxScopeDepth()), maxScopeDepth());
-        top = refMaxTerm(header.zero, refMaxTerm(header.variant, refMaxTerm(header.variantOther, top)));
+        if forLocal { for h in header.havoc { top = maxInt(h, top); }; };
+        top = stepsMaxId(header.measureSteps, stepsMaxId(header.assumptions, stepsMaxId(header.checks, top, maxScopeDepth(), forLocal), maxScopeDepth(), forLocal), maxScopeDepth(), forLocal);
+        top = refMaxId(header.zero, refMaxId(header.variant, refMaxId(header.variantOther, top, forLocal), forLocal), forLocal);
     };
     return top;
 };
 
-fn blocksMaxTerm(blocks: &List<ExecutionBlock>, hi: Int) -> Int {
+fn blocksMaxId(blocks: &List<ExecutionBlock>, hi: Int, forLocal: Bool) -> Int {
     top = hi;
-    for block in blocks { top = endMaxTerm(block.end, stepsMaxTerm(block.steps, top, maxScopeDepth())); };
-    return top;
-};
-
-fn refMaxLocal(ref: &ValueRef, hi: Int) -> Int {
-    if ref is ValueRef::Local {
-        loc = (ref as ValueRef::Local).local;
-        if loc > hi { return loc; };
-    };
-    return hi;
-};
-
-fn refsMaxLocal(refs: &List<ValueRef>, hi: Int) -> Int {
-    top = hi;
-    for r in refs { top = refMaxLocal(r, top); };
-    return top;
-};
-
-fn stepsMaxLocal(steps: &List<ExecutionStep>, hi: Int, depth: Int) -> Int [{ affirm depth >= 0; }] [{ }] shrinks depth {
-    top = hi;
-    for step in steps {
-        if step is ExecutionStep::Assign { s = step as ExecutionStep::Assign; top = refMaxLocal(s.value, maxInt(s.local, top)); };
-        if step is ExecutionStep::Apply { s = step as ExecutionStep::Apply; top = refsMaxLocal(s.arguments, maxInt(s.local, top)); };
-        if step is ExecutionStep::ApplyFresh { s = step as ExecutionStep::ApplyFresh; top = refsMaxLocal(s.arguments, maxInt(s.local, top)); };
-        if step is ExecutionStep::Literal { s = step as ExecutionStep::Literal; top = refsMaxLocal(s.arguments, top); };
-        if step is ExecutionStep::Push { s = step as ExecutionStep::Push; top = refMaxLocal(s.list, refMaxLocal(s.value, refMaxLocal(s.zero, maxInt(s.local, top)))); };
-        if step is ExecutionStep::Last { s = step as ExecutionStep::Last; top = refMaxLocal(s.list, refMaxLocal(s.zero, maxInt(s.local, top))); };
-        if step is ExecutionStep::Set { s = step as ExecutionStep::Set; top = refMaxLocal(s.list, refMaxLocal(s.index, refMaxLocal(s.value, maxInt(s.local, top)))); };
-        if step is ExecutionStep::Pop { s = step as ExecutionStep::Pop; top = refMaxLocal(s.list, maxInt(s.local, top)); };
-        if step is ExecutionStep::NewArray { s = step as ExecutionStep::NewArray; top = refMaxLocal(s.length, refMaxLocal(s.value, maxInt(s.local, top))); };
-        if step is ExecutionStep::Havoc { top = maxInt((step as ExecutionStep::Havoc).local, top); };
-        if step is ExecutionStep::RequireDefined { top = refMaxLocal((step as ExecutionStep::RequireDefined).value, top); };
-        if step is ExecutionStep::Check { s = step as ExecutionStep::Check; top = refMaxLocal(s.left, refMaxLocal(s.right, top)); };
-        if step is ExecutionStep::Assume { s = step as ExecutionStep::Assume; top = refMaxLocal(s.left, refMaxLocal(s.right, top)); };
-        if step is ExecutionStep::AssumeVariant { top = refMaxLocal((step as ExecutionStep::AssumeVariant).object, top); };
-        if step is ExecutionStep::RequireVariant { top = refMaxLocal((step as ExecutionStep::RequireVariant).object, top); };
-        if step is ExecutionStep::CheckWithin { s = step as ExecutionStep::CheckWithin; top = refMaxLocal(s.inner, refMaxLocal(s.outer, top)); };
-        if step is ExecutionStep::AssumeForall {
-            for node in (step as ExecutionStep::AssumeForall).template.nodes { top = refMaxLocal(node.value, top); };
-        };
-        if step is ExecutionStep::Scoped && depth > 0 { top = stepsMaxLocal((step as ExecutionStep::Scoped).steps, top, depth - 1); };
-    };
-    return top;
-};
-
-fn endMaxLocal(end: &ExecutionEnd, hi: Int) -> Int {
-    top = hi;
-    if end is ExecutionEnd::Branch {
-        branch = end as ExecutionEnd::Branch;
-        top = stepsMaxLocal(branch.noSteps, stepsMaxLocal(branch.yesSteps, top, maxScopeDepth()), maxScopeDepth());
-    };
-    if end is ExecutionEnd::BooleanBranch {
-        branch = end as ExecutionEnd::BooleanBranch;
-        top = refMaxLocal(branch.value, refMaxLocal(branch.trueValue, refMaxLocal(branch.falseValue, top)));
-    };
-    if end is ExecutionEnd::Loop {
-        header = end as ExecutionEnd::Loop;
-        for h in header.havoc { top = maxInt(h, top); };
-        top = stepsMaxLocal(header.measureSteps, stepsMaxLocal(header.assumptions, stepsMaxLocal(header.checks, top, maxScopeDepth()), maxScopeDepth()), maxScopeDepth());
-        top = refMaxLocal(header.left, refMaxLocal(header.right, refMaxLocal(header.variant, refMaxLocal(header.variantOther, top))));
-        top = refMaxLocal(header.zero, top);
-        if header.variantTest is Option::Some { top = refMaxLocal((header.variantTest as Option::Some).value.object, top); };
-        for orTest in header.orTests { top = refMaxLocal(orTest.left, refMaxLocal(orTest.right, top)); };
-    };
-    if end is ExecutionEnd::LoopCfg {
-        header = end as ExecutionEnd::LoopCfg;
-        for h in header.havoc { top = maxInt(h, top); };
-        top = stepsMaxLocal(header.measureSteps, stepsMaxLocal(header.assumptions, stepsMaxLocal(header.checks, top, maxScopeDepth()), maxScopeDepth()), maxScopeDepth());
-        top = refMaxLocal(header.zero, refMaxLocal(header.variant, refMaxLocal(header.variantOther, top)));
-    };
-    return top;
-};
-
-fn blocksMaxLocal(blocks: &List<ExecutionBlock>, hi: Int) -> Int {
-    top = hi;
-    for block in blocks { top = endMaxLocal(block.end, stepsMaxLocal(block.steps, top, maxScopeDepth())); };
+    for block in blocks { top = endMaxId(block.end, stepsMaxId(block.steps, top, maxScopeDepth(), forLocal), forLocal); };
     return top;
 };
 
@@ -1818,7 +1744,7 @@ fn sweepExecution(blocks: &List<ExecutionBlock>, entry: Int, initial: &Execution
         prior: 0,
         priorOther: 0,
     };
-    maxTerm = blocksMaxTerm(blocks, maxTermInUse(initial));
+    maxTerm = blocksMaxId(blocks, maxTermInUse(initial), false);
     hostLimit = maxInt(initial.alloc.hostLimit, maxTerm + 1);
     if hostLimit < 0 { hostLimit = 0; };
     nextTerm = maxInt(initial.alloc.nextTerm, hostLimit);
@@ -1830,7 +1756,7 @@ fn sweepExecution(blocks: &List<ExecutionBlock>, entry: Int, initial: &Execution
         if k > maxLoc { maxLoc = k; };
         ei = ei + 1;
     };
-    maxLoc = blocksMaxLocal(blocks, maxLoc);
+    maxLoc = blocksMaxId(blocks, maxLoc, true);
     localLimit = maxInt(initial.localLimit, maxLoc + 1);
     if localLimit < 0 { localLimit = 0; };
     start = clone(initial);
