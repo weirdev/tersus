@@ -1,0 +1,256 @@
+"""Check CI coverage and exercise the integration runner without a compiler."""
+
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+import run_integration as runner
+
+
+class ManifestTest(unittest.TestCase):
+    def setUp(self):
+        self.buckets = runner.manifest('./tersus')
+        self.suites = [s for b in self.buckets for lane in b.lanes for s in lane.suites]
+
+    def test_ci_buckets(self):
+        workflow = (runner.ROOT.parent / '.github/workflows/ci.yml').read_text()
+        shards = re.findall(r'^\s*- shard: (integration-\S+)$', workflow, re.MULTILINE)
+        self.assertEqual([b.name for b in self.buckets], shards)
+        self.assertEqual(len(shards), len(set(shards)))
+        parallel = {
+            'integration-heavy-a': [2, 2], 'integration-heavy-b': [2, 2],
+            'integration-proof-helper': [1, 1, 4], 'integration-runtime-a': [2, 2],
+        }
+        self.assertEqual([b.name for b in self.buckets if b.warm_proof], ['integration-proof-helper'])
+        for bucket in self.buckets:
+            self.assertTrue(all(lane.suites for lane in bucket.lanes), bucket.name)
+            self.assertEqual([lane.workers for lane in bucket.lanes], parallel.get(bucket.name, [4]), bucket.name)
+        self.assertEqual(len(self.suites), len({s.name for s in self.suites}))
+        self.assertEqual(len(self.suites), len({tuple(s.argv) for s in self.suites}))
+
+    def test_every_integration_file_has_an_owner(self):
+        direct = {Path(arg).name for s in self.suites for arg in s.argv
+                  if arg.startswith('tests/integration/')}
+        shell = (runner.ROOT / 'scripts/check-flat-pattern-integration.sh').read_text()
+        delegated = set(re.findall(r'tests/integration/([\w.]+)', shell))
+        helpers = {'alloc_attribution.tersus', 'proofedit_overlay.tersus', 'loop_exit_readback.tersus'}
+        manual = {
+            'f0_lower_arena.tersus', 'f0_lower_arena.expected.mir',  # check-f0-lower-arena.sh
+            'handoff_spawn_failure.py',  # strace/prlimit on an already-built MIR fixture
+        }
+        files = {p.name for p in (runner.ROOT / 'tests/integration').iterdir() if p.is_file()}
+        self.assertEqual(files, direct | delegated | helpers | manual)
+        self.assertTrue(direct.isdisjoint(delegated | helpers | manual))
+        parts = [s.argv[2] for s in self.suites if s.argv[1] == 'scripts/check-flat-pattern-integration.sh']
+        self.assertEqual(parts, ['--part=c', '--part=a', '--part=b'])
+
+    def test_parallel_lanes_and_checks(self):
+        buckets = {b.name: b for b in self.buckets}
+        heavy_a = buckets['integration-heavy-a']
+        heavy_b = buckets['integration-heavy-b']
+        proof_cache = buckets['integration-proof-cache']
+        runtime = buckets['integration-runtime-a']
+        self.assertEqual([[s.name for s in lane.suites] for lane in heavy_a.lanes], [
+            ['mir_passes_and_cli:checked'], ['native_interfaces:fast', 'worker_wire'],
+        ])
+        payloads = heavy_b.lanes[0].suites
+        self.assertEqual([s.name for s in payloads[-3:]],
+                         ['raw-task-source', 'protected_payloads', 'protected_payload_units:checked'])
+        self.assertEqual(payloads[-3].argv[1:], ['scripts/update_raw_task_source.py', '--check'])
+        self.assertEqual([s.name for s in proof_cache.lanes[0].suites],
+                         ['proof_program_cache', 'ghost_validation_modes'])
+        self.assertEqual([s.name for s in runtime.lanes[0].suites], ['cache_and_seed_refusal:checked'])
+        self.assertEqual(runtime.lanes[1].suites[0].argv[1:3], ['scripts/perf_guard.py', 'check-alloc'])
+
+    def test_checked_and_fast_variants(self):
+        native = [s for s in self.suites if s.argv[0] == './tersus']
+        checked = {s.name.split(':')[0] for s in native if '--freestanding-checked' in s.argv}
+        fast = {s.name.split(':')[0] for s in native if '--freestanding-checked' not in s.argv}
+        self.assertEqual(checked & fast, {
+            'mt_alloc_cache', 'alloc_reclaim_freestanding', 'inproc_workers', 'os_linux_freestanding',
+            'process_freestanding', 'timers_freestanding', 'env_time_freestanding',
+            'os_threads', 'native_threads',
+        })
+        self.assertEqual(fast - checked, {'native_interfaces', 'os_threads_posix'})
+        for suite in native:
+            self.assertEqual('-O1' in suite.argv,
+                             suite.name.endswith(':checked') or suite.name == 'native_interfaces:fast')
+
+    def test_result_contract_matches_each_fixture_entry(self):
+        for suite in self.suites:
+            if suite.argv[0] != './tersus':
+                self.assertFalse(suite.expect_zero_line, suite.name)
+                continue
+            source = runner.ROOT / suite.argv[suite.argv.index('run') + 1]
+            entry = source.read_text().rstrip().splitlines()[-1]
+            if suite.expect_zero_line:
+                self.assertRegex(entry, r'^return (0|rc|testAll\(\));$', suite.name)
+            else:
+                self.assertEqual(entry, 'rtEntryFinish(testAll());', suite.name)
+
+    def test_parallel_failure_stops_only_its_lane(self):
+        bucket, = runner.select(self.buckets, 'integration-proof-helper', [])
+        barrier = threading.Barrier(3, timeout=5)
+        calls = []
+
+        def invoke(argv, env, log=None, *, quiet=False, expect_zero_line=False):
+            name = argv[2] if argv[0] == 'bash' else Path(argv[1]).stem
+            calls.append((name, env['TERSUS_VAL_WORKERS'], quiet))
+            if log:
+                print(name, file=log)
+            if name in ('validation_sites', 'proof_entry_provenance', '--part=c'):
+                barrier.wait()
+            return 7 if name == 'validation_sites' else 0
+
+        with patch.object(runner, 'invoke', invoke), io.TextIOWrapper(io.BytesIO()) as output:
+            with redirect_stdout(output):
+                status = runner.run_bucket(bucket, './tersus', {'TERSUS_VAL_WORKERS': '4'})
+            output.flush()
+            log = output.buffer.getvalue()
+        self.assertNotEqual(status, 0)
+        self.assertEqual(calls[:2], [('check', '4', False), ('proof', '4', True)])
+        self.assertCountEqual(calls[2:], [
+            ('validation_sites', '1', False), ('proof_entry_provenance', '1', False),
+            ('proof_helper', '1', False), ('--part=c', '4', False),
+        ])
+        self.assertLess(log.index(b'FAILED: validation_sites'), log.index(b'proof_entry_provenance'))
+        self.assertLess(log.index(b'proof_helper'), log.index(b'--part=c'))
+
+
+class RunnerTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix='integration test ')
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        (self.root / 'scripts').mkdir()
+        self.script = self.root / 'scripts/run_integration.py'
+        shutil.copyfile(runner.__file__, self.script)
+        self.compiler = self.root / 'fake compiler'
+        self.compiler.write_text('''#!/usr/bin/env python3
+import json, os, sys
+with open('calls', 'a') as f:
+    print(json.dumps([sys.argv[1:], os.environ['TERSUS_VAL_WORKERS'],
+                      os.environ['TERSUS_ROOT'], os.environ['TERSUS_BIN']]), file=f)
+if 'run' in sys.argv:
+    sys.stdout.write(os.environ['FIXTURE_STDOUT'])
+    sys.stderr.write(os.environ['FIXTURE_STDERR'])
+if sys.argv[1] == os.environ.get('FAIL'):
+    sys.exit(9)
+''')
+        self.compiler.chmod(0o755)
+
+    def run_cli(self, *args, fail='', stdout='0\n', stderr='', use_fake=True):
+        cmd = [sys.executable, str(self.script)]
+        if use_fake:
+            cmd.extend(['--compiler', str(self.compiler)])
+        env = dict(os.environ, FAIL=fail, FIXTURE_STDOUT=stdout, FIXTURE_STDERR=stderr, PYTHONOPTIMIZE='1')
+        return subprocess.run([*cmd, *args], env=env, capture_output=True, text=True, timeout=10)
+
+    def calls(self):
+        return [json.loads(line) for line in (self.root / 'calls').read_text().splitlines()]
+
+    def test_list_and_invalid_selections_never_execute(self):
+        listed = self.run_cli('--list', 'env_time_freestanding')
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertEqual(len(listed.stdout.splitlines()), 2)
+        self.assertIn("alpha '' beta", listed.stdout)
+        for args in [('--bucket', 'missing'), ('os_threads', 'typo'), ('os_threads:typo',),
+                     ('--bucket', 'integration-heavy-a', 'os_threads')]:
+            with self.subTest(args=args):
+                result = self.run_cli(*args)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn('unknown', result.stderr)
+        self.assertFalse((self.root / 'calls').exists())
+
+    def test_blank_repeated_and_abbreviated_options_are_rejected(self):
+        for args in [('--compiler', ''), ('--compiler= \t',),
+                     ('--compiler', 'missing', '--compiler', str(self.compiler)),
+                     ('--bucket=typo', '--bucket', 'integration-heavy-a'),
+                     ('--comp', str(self.compiler)), ('--buck', 'integration-heavy-a'), ('--li',)]:
+            with self.subTest(args=args):
+                result = self.run_cli(*args, '--list', use_fake=False)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertFalse(result.stdout)
+
+    def test_ordinary_return_requires_a_zero_line_on_stdout(self):
+        for output in ('', 'OK\n', '0\n1\n', '10\n', '0 \n', '0\n\n'):
+            with self.subTest(output=output):
+                result = self.run_cli('pool_freestanding', stdout=output, stderr='0\n')
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn('Expected final stdout line', result.stderr)
+                self.assertTrue(result.stdout.endswith(output))
+        result = self.run_cli('os_threads:fast', stdout='message\n0\n', stderr='diagnostic\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(result.stdout.endswith('message\n0\n'))
+        self.assertEqual(result.stderr, 'diagnostic\n')
+
+    def test_entry_finish_uses_exit_status_and_replays_lane_logs(self):
+        result = self.run_cli('worker_pack_origins', stdout='', stderr='worker diagnostic\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('worker diagnostic', result.stdout)
+        result = self.run_cli('native_interfaces', stdout='0\n', fail='-O1')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('FAILED: native_interfaces:fast (status 9)', result.stdout)
+
+    def test_runtime_lane_separates_stdout_from_stderr_and_replays_both(self):
+        result = self.run_cli('mt_alloc_cache', stdout='diagnostic\n7\n', stderr='0\n')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('bucket 2/2', result.stdout)
+        self.assertIn('diagnostic\n7\n', result.stdout)
+        self.assertIn('\n0\n', result.stdout)
+        self.assertIn('FAILED: mt_alloc_cache:checked', result.stdout)
+        self.assertEqual(len(self.calls()), 2)
+        self.assertEqual(self.calls()[1][1], '2')
+
+    def test_python_child_runs_with_assertions(self):
+        scripts = self.root / 'tests/integration'
+        scripts.mkdir(parents=True)
+        (scripts / 'worker_wire.py').write_text(
+            "import os, sys\nsys.exit(0 if __debug__ and 'PYTHONOPTIMIZE' not in os.environ else 4)\n")
+        result = self.run_cli('worker_wire')
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_argv_and_selection_order(self):
+        result = self.run_cli('env_time_freestanding:fast', 'env_time_freestanding', 'worker_pack_origins')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        warm, worker, warm_again, checked, fast = self.calls()
+        self.assertEqual(warm, [['check', 'examples/hello.tersus'], '4', str(self.root), str(self.compiler)])
+        self.assertEqual(warm_again, warm)
+        self.assertEqual(worker[1], '2')
+        self.assertEqual(worker[0][-1], str(self.compiler))
+        self.assertEqual(worker[0][1:7], ['--package-root', f'data={self.root}/lib/data',
+                                          '--package-root', f'mir={self.root}/lib/mir',
+                                          '--package-root', f'compiler={self.root}/compiler'])
+        self.assertEqual(checked[0][-3:], ['alpha', '', 'beta'])
+        self.assertEqual(fast[0][-2:], ['one', 'two'])
+
+    def test_proof_warmup_failure_prevents_all_lanes(self):
+        result = self.run_cli('--bucket', 'integration-proof-helper', fail='proof')
+        self.assertEqual(result.returncode, 9, result.stderr)
+        self.assertEqual([call[0][0] for call in self.calls()], ['check', 'proof'])
+        self.assertNotIn('bucket 1/3', result.stdout)
+
+    def test_fail_fast_and_missing_compiler(self):
+        result = self.run_cli('os_threads', fail='-O1')
+        self.assertEqual(result.returncode, 9)
+        self.assertIn('FAILED: os_threads:checked', result.stderr)
+        self.assertEqual(len(self.calls()), 2)
+        self.compiler.unlink()
+        result = self.run_cli('os_threads:fast')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(str(self.compiler), result.stderr)
+        self.assertNotIn('Traceback', result.stderr)
+
+
+if __name__ == '__main__':
+    unittest.main()

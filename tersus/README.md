@@ -19,22 +19,58 @@ seeds (`bootstrap/tersus.sha256` for `tersus.ll`, `bootstrap/runtime.sha256` for
 sh bootstrap/build.sh ./tersus
 ```
 
-Run the native test suite (4,090 corpus cases in `tests/corpus/*.tests` plus
-5 native integration suites in `tests/integration/*.tersus`):
+From `tersus/` on Linux x86-64, run the validator self-check, the corpus
+(`tests/corpus/*.tests`), and the CI integration suites:
 
 ```sh
 ./tersus validate-self
 ./tersus test tests/corpus
-./tersus --freestanding-checked run tests/integration/freestanding_sys.tersus
-./tersus --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/elf_audit_test.tersus
-./tersus --package-root data="$PWD/lib/data" --package-root parser="$PWD/lib/parser" --freestanding-checked run tests/integration/parser_unicode.tersus
-./tersus --package-root data="$PWD/lib/data" --package-root mir="$PWD/lib/mir" --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/mir_passes_and_cli.tersus
-./tersus --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/cache_and_seed_refusal.tersus
+python3 scripts/run_integration.py
 ```
 
-Use `./tersus test --shard k/n tests/corpus` to shard the corpus across CI
-runners, and `./tersus bootstrap --parallel --check-fixpoints` to rebuild and
-verify the unified stage-1/stage-2 fixpoints (`T1 == T2`, `R1 == R2`).
+Keep `TERSUS_RUNTIME_SEED_FILE` exported if `runtime.ll` is outside `bootstrap/`.
+Use `--compiler PATH` to test another binary. The runner sets `TERSUS_ROOT` and
+`TERSUS_BIN` for child processes and inherits `TERSUS_CACHE_DIR` if set.
+
+[`scripts/run_integration.py`](scripts/run_integration.py) defines the 48 top-level
+invocations in eight CI buckets, including the allocation and raw-task source
+checks and all three parts of the flat-pattern script. List them without a
+compiler, select one or more exact names, or replay a GitHub Actions bucket:
+
+```sh
+python3 scripts/run_integration.py --list
+python3 scripts/run_integration.py os_threads worker_wire
+python3 scripts/run_integration.py os_threads:checked
+python3 scripts/run_integration.py --bucket integration-proof-helper
+```
+
+A bare name runs all its variants in manifest order. Use `:checked` or `:fast`
+for one variant. Unknown names, blank paths and repeated `--compiler` or `--bucket`
+options fail before any tests run.
+
+Every command must exit successfully. For 19 native invocations, `tersus run`
+prints the fixture's return value, so the last stdout line must also be exactly
+`0`. The other 12 native invocations call `rtEntryFinish` and signal failure
+through the exit status. The runner unsets `PYTHONOPTIMIZE` so Python assertions
+remain active, including in scripts launched by the flat-pattern checks.
+
+Local runs take one bucket at a time. Each bucket warms the validator with
+four workers. Heavy A, heavy B and runtime A then split into two parallel lanes
+of two workers each. The proof-helper bucket warms the diagnostic validator
+before starting its three lanes: two single-worker Python lanes and flat-pattern
+part C, which inherits four workers for setup and uses two for D3. The other
+buckets run serially at the top level. A failure stops its lane; the runner
+waits for the others and prints all lane logs before exiting. CI runs the
+zero-Haskell check and base-relative performance lint separately.
+
+Add new CI suites to `manifest()` and run `python3 -B scripts/test_run_integration.py`
+to check coverage and runner behavior without a compiler. The F0 lower-arena
+check and the handoff spawn-failure probe remain manual (see [PERFORMANCE.md](PERFORMANCE.md)
+and [handoff_spawn_failure.py](tests/integration/handoff_spawn_failure.py)).
+
+Use `./tersus test --shard k/n tests/corpus` to shard the corpus, and
+`./tersus bootstrap --parallel --check-fixpoints` to rebuild and verify the
+unified stage-1/stage-2 fixpoints (`T1 == T2`, `R1 == R2`).
 
 Across a proof-MIR schema change, use one-stage emission rather than the
 mixed-generation `--check-fixpoints` invocation. From the new source tree,
@@ -539,7 +575,7 @@ Next steps, roughly in priority order:
     6. Borrowed `&T`, for parameters only, so a read-only function costs no copy (done: `TRef`, which only a parameter of a function has, is its type in the function and cannot be assigned there; `fnBorrowed` marks the parameters in the MIR, the ownership pass lends them without a move or a clone and clones what the function takes of one, and native code reads the caller's words where they are)
     7. `List<T>` rebuilt on `Box<Array<T>>`, with `first`, `last`, `get` and `set` as functions of a trait that arrays and lists implement instead of the overload of the checker. In order: (a) arrays of any element type (done: `arrayElement`; an element that owns something is cloned into each slot by `array(n, x)`, dropped when `set` replaces it, and moved, cloned and freed with the array; a literal `#[...]` is still Int, Bool and arrays of them), (b) type parameters for functions and structs, monomorphized like the sizes (done for functions and structs: `TParam`, a capital name between the `<>` of a `fn`, `TForall` with the sizes and the types, `Signature` and `Function.fnTypeParams`; the checker instantiates them with new unknowns that the arguments decide, and `MirMono` makes a copy for each list of types by matching the types of the parameters with those of the arguments and of the result; a struct with types and sizes is a struct of its own for each list of them, which the type carries structurally (`Arg` in `TNamed`; `instanceName` renders a name only where one is needed), so `Vec<List<Int>, 3>` is declared like `Packet<4>` and renamed by `MirMono` in each copy), (c) the rebuilt list and the trait (done: `Vec<T>` and the traits `Sequence<E>` and `Growable<E>` as a library, see LANGUAGE.md, and one function over any of them with a bound, step 21; and the list of native code is a library struct: `lib/std/lists/lists.tersus` defines `StdList<T>` (a `Box<Array<T>>` and a count, with an invariant) and `stdListNew`/`stdListPush`/`stdListSet`, validated on its own with the contracts of a list (`get` gives what `set` put, `push` adds one and keeps the others), and `MirLists.lowerLists` puts it in the place of every `List<T>` of a validated program before ownership, monomorphization and the emitter, which no longer have lists (the C runtime has no list, only a struct named `StdList` that it prints and compares as one). What it took: `functions in contracts`, `struct invariants`, `traits with types`, `impl<T>`, the prelude (which keeps the traits `Sequence` and `Growable`; `Vec` is the example `examples/vec.tersus`, and a list has its methods and `pop`), `Array::empty()` (an array of no elements, so an empty list needs no element) and reading an element out of a `StdList` where it is, so the part-that-is-only-read optimization is kept. What is not changed: the checker, the validator, the proof engine and the executor still know the builtin `List<T>` (its facts and its `size`, `get`, `set`, `push`, `first` and `last` as overloads), so the proofs about lists are as they were; moving them to the `Sequence` trait means giving the trait the `forall` facts of lists and making the proof engine instantiate them for calls of the trait's functions, which is the part that remains)
 
-Running (from this (tersus/) directory):
+Historical Haskell commands (retired; see [Build and Tests](#build-and-tests) for current instructions):
     0. stack run -- run examples/basics.tersus
     1. stack run -- check <file>
     2. stack run -- mir <file>
