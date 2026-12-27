@@ -15,6 +15,19 @@ impl<Out> SpecPred<Out> for TrivialSpec<Out> {
     };
 };
 
+// Optional-spec predicate helper used by combinator reverse `holds` contracts to avoid
+// duplicating nested `SpecPred::holds` expansions across None/Some case splits.
+pub ghost fn optSpecHolds<T, S: SpecPred<T>>(sp: &Option<S>, out: T) -> Bool [{ }] [{
+    affirm return = true => sp is Option::Some => SpecPred::holds((sp as Option::Some).value, out) = true;
+    affirm !(sp is Option::Some) => return = true;
+    affirm sp is Option::Some => SpecPred::holds((sp as Option::Some).value, out) = true => return = true;
+}] {
+    if sp is Option::Some {
+        return SpecPred::holds(&(sp as Option::Some).value, out);
+    };
+    return true;
+};
+
 // Asynchronous computation that resolves to a value of type `Self::Output`.
 // Movable futures take `self: &mut Self` directly without `Pin`.
 @lang("future")
@@ -31,23 +44,65 @@ trait Future where Self::Spec: SpecPred<Self::Output> {
 };
 
 // Leaf future that resolves immediately on its first poll and returns `Pending` thereafter.
-struct Ready<T> {
-    value: Option<T>,
+pub ghost struct ReadySpec<T> {
+    pub expected: T,
 };
 
-fn ready<T>(value: T) -> Ready<T> [{ }] [{ }] {
-    return Ready<T> { value: Option::Some { value: value } };
+impl<T> SpecPred<T> for ReadySpec<T> {
+    ghost fn holds(self: &Self, out: T) -> Bool [{ }] [{
+        affirm out === self.expected => return = true;
+        affirm return = true => out === self.expected;
+    }] {
+        return out === self.expected;
+    };
+};
+
+enum Ready<T> {
+    Value { value: T },
+    Done { spec: ReadySpec<T> },
+};
+
+ghost fn snapshotReady<T>(r: &Ready<T>) -> ReadySpec<T> [{
+    affirm r is Ready::Value;
+}] [{
+    affirm return === ReadySpec<T> { expected: (r as Ready::Value).value };
+}] {
+    return ReadySpec<T> { expected: (r as Ready::Value).value };
 };
 
 impl<T> Future for Ready<T> {
     type Output = T;
-    fn poll(self: &mut Self, cx: &mut Context) -> Poll<T> writes(self) [{ }] [{ }] {
-        taken = mem::replace(&mut (*self).value, Option::None);
+    type Spec = ReadySpec<T>;
+    ghost fn spec(self: &Self) -> Option<ReadySpec<T>> [{ }] [{
+        affirm self is Ready::Value => return === Option::Some { value: ReadySpec<T> { expected: (self as Ready::Value).value } };
+        affirm self is Ready::Done => return === Option::Some { value: (self as Ready::Done).spec };
+    }] {
+        if self is Ready::Value {
+            return Option::Some { value: ReadySpec<T> { expected: (self as Ready::Value).value } };
+        };
+        return Option::Some { value: (self as Ready::Done).spec };
+    };
+    fn poll(self: &mut Self, cx: &mut Context) -> Poll<T> writes(self) [{ }] [{
+        affirm Future::spec(*self) === old(Future::spec(*self));
+        affirm return is Poll::Ready => Future::spec(*self) is Option::Some => SpecPred::holds((Future::spec(*self) as Option::Some).value, (return as Poll::Ready).value) = true;
+    }] {
+        if *self is Ready::Done {
+            return Poll::Pending;
+        };
+        ghost sp = snapshotReady(&*self);
+        taken = mem::replace(self, Ready::Done { spec: sp });
         return match taken {
-            Option::Some { value: v } => Poll::Ready { value: v },
-            Option::None => Poll::Pending,
+            Ready::Value { value: v } => Poll::Ready { value: v },
+            Ready::Done { spec: _ } => Poll::Pending,
         };
     };
+};
+
+fn ready<T>(value: T) -> Ready<T> [{ }] [{
+    affirm Future::spec(return) === Option::Some { value: ReadySpec<T> { expected: value } };
+}] {
+    ghost sp = ReadySpec<T> { expected: value };
+    return Ready::Value { value: value };
 };
 
 // Leaf future that never resolves.
