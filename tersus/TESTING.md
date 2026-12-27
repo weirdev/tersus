@@ -77,3 +77,31 @@ under `/tmp` with mode 0700 (subject to umask) and retries name collisions.
 normal scope exit, `TempDir` recursively removes the tree without following
 symlinks. Cleanup errors fail the test. Immediate process exits, including
 `fail` and `skip`, bypass cleanup.
+
+## Checking allocations
+
+```tersus
+import std::testing { Checked, StatsAlloc, expectEqual, expectNoLeaks, expectAllocationCount, expectAllocationBudget };
+
+ck = Checked::new();
+with ck {
+    box = Box::new(41);
+    expectEqual(41, Box::unbox(box));
+};
+expectNoLeaks(&ck);
+
+stats = StatsAlloc::new();
+with stats {
+    box = Box::new(42);
+    expectEqual(42, Box::unbox(box));
+};
+expectAllocationCount(&stats, 1);
+expectAllocationBudget(&stats, 2);
+```
+
+`Checked` and `StatsAlloc` are re-exports from `std::alloc`. Check for leaks
+after the region's owners have dropped. `Checked` also checks on drop.
+`allocationCount(&stats)` counts calls to allocate **and** resize through
+that instance, excluding frees. `expectAllocationCount` checks the exact
+count; `expectAllocationBudget` checks an inclusive upper bound. Use a fresh
+instance to isolate an operation. The budget is a check, not a memory cap.
