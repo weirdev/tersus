@@ -95,6 +95,31 @@ conditions when comparing reports. Each target run has a 30-minute timeout.
 Missing measurements or build/run failures fail instead of reporting zero.
 The test drives both sides of a branch and checks the threshold failure.
 
+### Opt-in mutation tests
+
+```sh
+python3 -B scripts/testing/mutations.py                  # list only
+python3 -B scripts/testing/mutations.py --run compiler   # CLI and lexer
+python3 -B scripts/testing/mutations.py --run validator  # validator wire verdicts
+python3 -B scripts/testing/test_mutations.py             # harness checks
+```
+
+`--run all` runs both groups serially. Use Python 3.10+ and absolute paths for
+`TERSUS_CLANG` and `TERSUS_RUNTIME_SEED_FILE` if set. Each invocation uses a
+private cache and builds checked programs from temporary source copies. The CLI
+probe imports the argument parser without the executable entry. The lexer runs
+`parser_unicode.tersus`. The validator driver receives proved, unproved and
+malformed wire inputs. A mutant never replaces the compiler or the validator
+that certifies builds. This tests specific modules, not a mutated bootstrap.
+
+Each unmodified baseline and equivalent edit must pass. A fault counts as
+killed only for its expected change in exit status and output, with every other
+probe unchanged. The score excludes controls. Exit 0 means every fault was
+killed (or list-only mode), 1 means a fault survived, and 2 means an invalid
+run: source drift, broken control, build failure, timeout, crash or unexpected
+output. Fix invalid runs before interpreting a score. A fresh cache and the
+repeated builds take several minutes.
+
 ### Debugging proofs
 
 Use [`tersus proof`](PROOF_HELPER.md) to see why an obligation failed or what facts
