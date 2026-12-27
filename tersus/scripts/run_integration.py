@@ -79,13 +79,7 @@ def manifest(compiler):
             ]),
         ]),
         Bucket('integration-heavy-b2', [
-            Lane(2, [native('mir_passes_cli_subproc', mir, entry_finish=True)]),
-            Lane(2, [
-                python('direct_loop_guards'),
-                python('clone_elision'),
-                native('native_interfaces', mir, checked=False, entry_finish=True),
-                python('worker_wire'),
-            ]),
+            Lane(4, [native('mir_passes_cli_subproc', mir, entry_finish=True)]),
         ]),
         Bucket('integration-proof-helper', [
             Lane(1, [python('validation_sites'), python('proofedit_overlay')]),
@@ -103,7 +97,12 @@ def manifest(compiler):
         ]),
         Bucket('integration-patterns-b2', [Lane(4, [patterns('b2')])]),
         Bucket('integration-runtime-a', [
-            Lane(4, [native('cache_and_seed_refusal', ('compiler',), entry_finish=True)]),
+            Lane(2, [native('cache_and_seed_refusal', ('compiler',), entry_finish=True)]),
+            Lane(2, [
+                python('direct_loop_guards'),
+                python('clone_elision'),
+                python('worker_wire'),
+            ]),
         ]),
         Bucket('integration-runtime-b', [
             Lane(2, [
@@ -119,6 +118,7 @@ def manifest(compiler):
                 *both('native_threads'),
                 native('parser_unicode', ('data', 'parser'), entry_finish=True),
                 native('elf_audit_test', ('compiler',), entry_finish=True),
+                native('native_interfaces', mir, checked=False, entry_finish=True),
             ]),
             Lane(2, [
                 Suite('check-alloc', ['python3', 'scripts/perf_guard.py', 'check-alloc', compiler]),
