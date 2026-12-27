@@ -167,6 +167,10 @@ Every value is a number of words today, so every block is aligned to a word. Whe
 
 ### Failure
 
+[`std::testing::FailingAllocator`](TESTING.md#injecting-allocation-failures)
+lets tests inject failures in fallible byte operations. It does not implement
+`Allocator`: an `alloc` call cannot return a missing block.
+
 Every allocation made through a region ends the program with `Out of memory` when it fails, as today. An allocator that can be expected to fail also has `fn tryAlloc<T>(self: &Self, n: Int) -> Option<(Addr<T>, ghost Block<T, Self>)>`, which is called by name. A context that can fail would make every function that allocates return a failure, and that is not part of this design.
 
 ## Native code
