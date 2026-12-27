@@ -44,7 +44,10 @@ class ManifestTest(unittest.TestCase):
                   if arg.startswith('tests/integration/')}
         shell = (runner.ROOT / 'scripts/check-flat-pattern-integration.sh').read_text()
         delegated = set(re.findall(r'tests/integration/([\w.]+)', shell))
-        helpers = {'alloc_attribution.tersus', 'proofedit_overlay.tersus', 'loop_exit_readback.tersus'}
+        helpers = {
+            'alloc_attribution.tersus', 'inspect_direct_guard.tersus',
+            'proofedit_overlay.tersus', 'loop_exit_readback.tersus',
+        }
         manual = {
             'f0_lower_arena.tersus', 'f0_lower_arena.expected.mir',  # check-f0-lower-arena.sh
             'handoff_spawn_failure.py',  # strace/prlimit on an already-built MIR fixture
@@ -76,7 +79,7 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual([s.name for s in heavy_b1.lanes[1].suites],
                          ['protected_payloads', 'protected_payload_units:checked'])
         self.assertEqual([[s.name for s in lane.suites] for lane in heavy_b2.lanes], [
-            ['opt_replay'], ['clone_elision', 'native_interfaces:fast', 'worker_wire'],
+            ['opt_replay'], ['direct_loop_guards', 'clone_elision', 'native_interfaces:fast', 'worker_wire'],
         ])
         self.assertEqual([s.name for s in proof_cache.lanes[0].suites],
                          ['proof_program_cache', 'ghost_validation_modes'])
