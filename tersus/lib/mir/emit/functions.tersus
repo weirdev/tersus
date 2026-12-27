@@ -1,7 +1,7 @@
 import std::core::types { Option, Result };
 import data::meta::meta { exportSymbolOfAttrs };
 import mir::emit::types { Ctx, bytesIn, constructedType, ctorAt, ctorIndex, dropSelfInPlace, externSymbolOf, functionSymbolIn, hasInt, helperLinkage, isRegAggregate, layoutIn, llvmType, localTypeOf, mangleFnSymbol, needsDropIn, noBools, noTypes, ownsIn, refTargetOf, regAggregateText, resultStruct, sharedType, sigIndex, slotsIn, typeHasInteriorMut };
-import mir::emit::values { ConstPool, Gen, blockLabel, copyWords, dataBase, emit, entryTemp, failG, ins, isPeekPtr, label, loadAt, localAddress, memcpyText, newGen, operandLocalType, operandValue, slot, typeText, withPeekPtrs, zeroOf };
+import mir::emit::values { ConstPool, Gen, blockLabel, copyWords, dataBase, emit, entryTemp, failG, ins, isPeekPtr, label, loadAt, localAddress, memcpyText, newGen, operandLocalType, operandValue, slot, typeText, withLocalEmitInfo, withPeekPtrs, zeroOf };
 import mir::emit::operations { emitStatement, storeResult };
 import mir::support::support { Res, noStrings, showInt, joinWith, isAggregate };
 import mir::ownership::common { boolAt, intAtDef, localSpan, makeBools, makeInts, successors };
@@ -300,20 +300,6 @@ fn blockPredCounts(f: &Function, bspan: Int) -> List<Int> [{ affirm bspan >= 1; 
     };
     return preds;
 };
-fn localReadCounts(f: &Function, span: Int) -> List<Int> [{ affirm span >= 1; }] [{ }] ~ {
-    reads = makeInts(span, 0);
-    for b in &f.blocks {
-        for st in &b.stmts {
-            for rl in stmtReadLocals(st) {
-                reads = safeSetInt(reads, rl, intAtDef(&reads, rl, 0) + 1);
-            };
-        };
-        for rl in termReadLocals(&b.term) {
-            reads = safeSetInt(reads, rl, intAtDef(&reads, rl, 0) + 1);
-        };
-    };
-    return reads;
-};
 fn tagSwitchEnumLocal(cx: &Ctx, rreads: &List<Int>, b: &MirBlock) -> Int ~ {
     if !(b.term is Terminator::Switch) || size(b.stmts) = 0 { return 0 - 1; };
     sw = b.term as Terminator::Switch;
@@ -433,15 +419,197 @@ fn computePeekPtrLocals(cx: &Ctx, f: &Function) -> List<Bool> ~ {
     return out;
 };
 
+struct LocalEmitInfo { pub usedLocals: List<Bool>, pub ssaLocals: List<Bool>, pub readCounts: List<Int> };
+
+fn emitOperandLocalId(o: &Operand) -> Int [{ }] [{ }] {
+    if o is Operand::Copy { return (o as Operand::Copy).local; };
+    if o is Operand::Move { return (o as Operand::Move).local; };
+    return 0 - 1;
+};
+
+fn isOperandPointerIntrinsic(op: MirIntrinsic) -> Bool [{ }] [{ }] {
+    return (op is MirIntrinsic::RefAddr)
+        || (op is MirIntrinsic::DynRefToAddr)
+        || (op is MirIntrinsic::CellBorrow)
+        || (op is MirIntrinsic::CellBorrowMut)
+        || (op is MirIntrinsic::CellIntoInner);
+};
+
+fn disqualifyRvalueAddressTaken(rv: &Rvalue, isRef: &List<Bool>, span: Int, used: &mut List<Bool>, ssaOk: &mut List<Bool>) -> Int writes(used, ssaOk) ~ {
+    if rv is Rvalue::Borrow {
+        rl = (rv as Rvalue::Borrow).root;
+        if rl >= 0 && rl < span {
+            if rl < size(used) { (*used).set(rl, true); };
+            if !boolAt(isRef, rl) && rl < size(ssaOk) { (*ssaOk).set(rl, false); };
+        };
+    } else if rv is Rvalue::TakeField {
+        tl = (rv as Rvalue::TakeField).local;
+        if tl >= 0 && tl < span {
+            if tl < size(used) { (*used).set(tl, true); };
+            if tl < size(ssaOk) { (*ssaOk).set(tl, false); };
+        };
+    } else if rv is Rvalue::TakeTupleIndex {
+        tl = (rv as Rvalue::TakeTupleIndex).local;
+        if tl >= 0 && tl < span {
+            if tl < size(used) { (*used).set(tl, true); };
+            if tl < size(ssaOk) { (*ssaOk).set(tl, false); };
+        };
+    } else if rv is Rvalue::PackClosure {
+        el = emitOperandLocalId(&(rv as Rvalue::PackClosure).env);
+        if el >= 0 && el < span && el < size(ssaOk) { (*ssaOk).set(el, false); };
+    } else if rv is Rvalue::Deref {
+        dl = emitOperandLocalId(&(rv as Rvalue::Deref).o);
+        if dl >= 0 && dl < span && !boolAt(isRef, dl) && dl < size(ssaOk) { (*ssaOk).set(dl, false); };
+    } else if rv is Rvalue::ListOp {
+        lo = rv as Rvalue::ListOp;
+        if size(&lo.args) > 0 && isOperandPointerIntrinsic(lo.op) {
+            al = emitOperandLocalId(get(&lo.args, 0));
+            if al >= 0 && al < span && !boolAt(isRef, al) && al < size(ssaOk) { (*ssaOk).set(al, false); };
+        };
+    };
+    return 0;
+};
+
+// Identify referenced locals (to omit dead entry allocas), single-block SSA scalar locals
+// (non-aggregate, non-param, non-return, address-untaken locals defined once via Statement::Assign
+// and read only within the same basic block after that definition — emitting zero alloca/store/load),
+// and per-local read counts (reused by switch-chain lowering to avoid a second full-function walk).
+fn computeLocalEmitInfo(cx: &Ctx, f: &Function, peekPtrs: &List<Bool>) -> LocalEmitInfo ~ {
+    span = localSpan(&f.locals);
+    if span <= 0 {
+        return LocalEmitInfo { usedLocals: [], ssaLocals: [], readCounts: [] };
+    };
+    used = makeBools(span, false);
+    ssaOk = makeBools(span, false);
+    isRef = makeBools(span, false);
+    readCounts = makeInts(span, 0);
+    defCount = makeInts(span, 0);
+    defBlock = makeInts(span, 0 - 1);
+    if span > 0 { used = safeSetBool(used, 0, true); };
+    for d in &f.locals {
+        if d.id >= 0 && d.id < span {
+            if d.ty is Type::TRef || d.ty is Type::TMutRef {
+                isRef = safeSetBool(isRef, d.id, true);
+            };
+            if d.id > 0 && !isAggregate(&d.ty) && !boolAt(peekPtrs, d.id) {
+                ssaOk = safeSetBool(ssaOk, d.id, true);
+            };
+        };
+    };
+    for p in &f.params {
+        if p >= 0 && p < span {
+            used = safeSetBool(used, p, true);
+            ssaOk = safeSetBool(ssaOk, p, false);
+        };
+    };
+    bi = 0;
+    while bi < size(&f.blocks) [{ affirm bi >= 0; affirm bi <= size(f.blocks); }] shrinks size(f.blocks) - bi {
+        b = &get(f.blocks, bi);
+        for st in &(*b).stmts {
+            // Check reads before the statement's own write so self-reads before def are disqualified.
+            for r in stmtReadLocals(st) {
+                if r >= 0 && r < span {
+                    used = safeSetBool(used, r, true);
+                    readCounts = safeSetInt(readCounts, r, intAtDef(&readCounts, r, 0) + 1);
+                    if intAtDef(&defCount, r, 0) = 0 || intAtDef(&defBlock, r, 0 - 1) != bi {
+                        ssaOk = safeSetBool(ssaOk, r, false);
+                    };
+                };
+            };
+            sr = swapRefRoot(st);
+            if sr >= 0 && sr < span {
+                used = safeSetBool(used, sr, true);
+                ssaOk = safeSetBool(ssaOk, sr, false);
+            };
+            if st is Statement::Assign {
+                sa = st as Statement::Assign;
+                d = sa.local;
+                if d >= 0 && d < span {
+                    used = safeSetBool(used, d, true);
+                    cnt = intAtDef(&defCount, d, 0) + 1;
+                    defCount = safeSetInt(defCount, d, cnt);
+                    if cnt = 1 {
+                        defBlock = safeSetInt(defBlock, d, bi);
+                    } else {
+                        ssaOk = safeSetBool(ssaOk, d, false);
+                    };
+                };
+                dq = disqualifyRvalueAddressTaken(&sa.rv, &isRef, span, &mut used, &mut ssaOk);
+            } else if st is Statement::Peek {
+                sp = st as Statement::Peek;
+                d = sp.local;
+                if d >= 0 && d < span { used = safeSetBool(used, d, true); ssaOk = safeSetBool(ssaOk, d, false); };
+                dq = disqualifyRvalueAddressTaken(&sp.rv, &isRef, span, &mut used, &mut ssaOk);
+            } else if st is Statement::AssignRef {
+                sar = st as Statement::AssignRef;
+                d = sar.local;
+                if d >= 0 && d < span { used = safeSetBool(used, d, true); ssaOk = safeSetBool(ssaOk, d, false); };
+                dq = disqualifyRvalueAddressTaken(&sar.rv, &isRef, span, &mut used, &mut ssaOk);
+            } else if st is Statement::Drop {
+                d = (st as Statement::Drop).local;
+                if d >= 0 && d < span { used = safeSetBool(used, d, true); ssaOk = safeSetBool(ssaOk, d, false); };
+            } else if st is Statement::Dissolve {
+                d = (st as Statement::Dissolve).local;
+                if d >= 0 && d < span { used = safeSetBool(used, d, true); ssaOk = safeSetBool(ssaOk, d, false); };
+            };
+        };
+        for r in termReadLocals(&(*b).term) {
+            if r >= 0 && r < span {
+                used = safeSetBool(used, r, true);
+                readCounts = safeSetInt(readCounts, r, intAtDef(&readCounts, r, 0) + 1);
+                if intAtDef(&defCount, r, 0) = 0 || intAtDef(&defBlock, r, 0 - 1) != bi {
+                    ssaOk = safeSetBool(ssaOk, r, false);
+                };
+            };
+        };
+        if (*b).term is Terminator::Call {
+            tc = (*b).term as Terminator::Call;
+            if tc.dest >= 0 && tc.dest < span {
+                used = safeSetBool(used, tc.dest, true);
+                ssaOk = safeSetBool(ssaOk, tc.dest, false);
+            };
+            sigIdx = 0 - 1;
+            if tc.callee is Operand::Const {
+                cv = (tc.callee as Operand::Const).value;
+                if cv is Constant::CFn {
+                    sigIdx = sigIndex(cx, &(cv as Constant::CFn).name);
+                };
+            };
+            ai = 0;
+            while ai < size(&tc.args) [{ affirm ai >= 0; affirm ai <= size(tc.args); }] shrinks size(tc.args) - ai {
+                al = emitOperandLocalId(get(&tc.args, ai));
+                if al >= 0 && al < span && !boolAt(&isRef, al) {
+                    passedByPtr = true;
+                    if sigIdx >= 0 && sigIdx < size(&cx.sigs) {
+                        sigRef = &get(cx.sigs, sigIdx);
+                        passedByPtr = ai < size(&(*sigRef).ptrs) && get(&(*sigRef).ptrs, ai);
+                    };
+                    if passedByPtr { ssaOk = safeSetBool(ssaOk, al, false); };
+                };
+                ai = ai + 1;
+            };
+        };
+        bi = bi + 1;
+    };
+    ssaOut = makeBools(span, false);
+    for i in 1..span {
+        if boolAt(&ssaOk, i) && intAtDef(&defCount, i, 0) = 1 {
+            ssaOut = safeSetBool(ssaOut, i, true);
+        };
+    };
+    return LocalEmitInfo { usedLocals: used, ssaLocals: ssaOut, readCounts: readCounts };
+};
+
 // The lines of the blocks of a function, lowering 3+ IsVariant chains on the same enum local to LLVM `switch i32`
 fn emitBody(cx: &Ctx, entry: Bool, f: &Function, pool: &mut ConstPool) -> Gen ~ {
-    g = withPeekPtrs(newGen(f.name), computePeekPtrLocals(cx, f));
+    peekPtrs = computePeekPtrLocals(cx, f);
+    linfo = computeLocalEmitInfo(cx, f, &peekPtrs);
+    g = withLocalEmitInfo(withPeekPtrs(newGen(f.name), peekPtrs), linfo.usedLocals, linfo.ssaLocals);
     if size(f.blocks) = 0 { return g; };
-    span = localSpan(&f.locals);
     bspan = blockSpan(&f.blocks);
     bpos = blockPosMap(&f.blocks, bspan);
     preds = blockPredCounts(f, bspan);
-    rreads = localReadCounts(f, span);
+    rreads = linfo.readCounts;
 
     tagEnum = makeInts(bspan, 0 - 1);
     for b in &f.blocks {
@@ -823,7 +991,7 @@ fn emitFunction(cx: &Ctx, entry: Bool, symbol: &String, f: &Function, pool: &mut
     j = 0;
     while j < size(f.locals) && j < size(localTexts) [{ affirm j >= 0; affirm j <= size(f.locals); affirm j <= size(localTexts); }] ~ {
         d = get(f.locals, j);
-        if !lentInline(cx, f, d.id) && !(directRet && d.id = 0) {
+        if boolAt(&body.usedLocals, d.id) && !boolAt(&body.ssaLocals, d.id) && !lentInline(cx, f, d.id) && !(directRet && d.id = 0) {
             if boolAt(&body.peekPtrs, d.id) {
                 lines.push("    ".thenString(slot(d.id)).concatStr(" = alloca ptr"));
             } else {

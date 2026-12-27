@@ -24,18 +24,50 @@ fn emptyConstPool() -> ConstPool [{ }] [{ }] {
     return emptyConstPoolWithPrefix(String::new());
 };
 
-struct Gen { pub count: Int, pub lines: List<String>, pub types: List<Type>, pub globals: List<String>, pub temps: List<String>, pub error: String, pub owner: String, pub hasOverflow: Bool, pub peekPtrs: List<Bool> };
+struct Gen { pub count: Int, pub lines: List<String>, pub types: List<Type>, pub globals: List<String>, pub temps: List<String>, pub error: String, pub owner: String, pub hasOverflow: Bool, pub peekPtrs: List<Bool>, pub usedLocals: List<Bool>, pub ssaLocals: List<Bool>, pub ssaVals: List<String> };
 
 impl Clone for Gen { };
 fn newGen(owner: &String) -> Gen [{ }] [{ }] {
-    return Gen { count: 0, lines: noStrings(), types: noTypes(), globals: noStrings(), temps: noStrings(), error: String::new(), owner: clone(owner), hasOverflow: false, peekPtrs: [] };
+    return Gen { count: 0, lines: noStrings(), types: noTypes(), globals: noStrings(), temps: noStrings(), error: String::new(), owner: clone(owner), hasOverflow: false, peekPtrs: [], usedLocals: [], ssaLocals: [], ssaVals: [] };
 };
 fn withPeekPtrs(g: Gen, peekPtrs: List<Bool>) -> Gen [{ }] [{ }] {
     g.peekPtrs = peekPtrs;
     return g;
 };
+fn withLocalEmitInfo(g: Gen, usedLocals: List<Bool>, ssaLocals: List<Bool>) -> Gen [{ }] [{ }] {
+    n = size(&ssaLocals);
+    vals = List::withCapacity(n);
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
+        vals.push(String::new());
+        i = i + 1;
+    };
+    g.usedLocals = usedLocals;
+    g.ssaLocals = ssaLocals;
+    g.ssaVals = vals;
+    return g;
+};
 fn isPeekPtr(g: &Gen, l: Int) -> Bool [{ }] [{ }] {
     return l >= 0 && l < size(&g.peekPtrs) && get(&g.peekPtrs, l);
+};
+fn isSsaLocal(g: &Gen, l: Int) -> Bool [{ }] [{ }] {
+    return l >= 0 && l < size(&g.ssaLocals) && get(&g.ssaLocals, l);
+};
+fn ssaStore(g: &mut Gen, l: Int, val: String) -> Int writes(g) [{ }] [{ }] {
+    if l >= 0 && l < size(&(*g).ssaVals) {
+        (*g).ssaVals.set(l, val);
+    };
+    return 0;
+};
+fn ssaLoad(g: &Gen, l: Int) -> String [{ }] [{ }] {
+    if l >= 0 && l < size(&g.ssaVals) {
+        return clone(get(&g.ssaVals, l));
+    };
+    return String::new();
+};
+fn gepConst<'a>(g: &mut Gen, base: Str<'a>, ptrName: &String, offset: Int) -> String writes(g) [{ }] [{ }] {
+    if offset = 0 { return clone(*ptrName); };
+    return ins(g, base, "getelementptr i8, ptr ".thenString(ptrName).concatStr(", i64 ").then(showInt(offset)));
 };
 fn localAddress(g: &mut Gen, l: Int) -> String ~ {
     if isPeekPtr(g, l) {
@@ -153,6 +185,9 @@ fn emitAllocExtraArgs(g: &mut Gen, f: &Function, ks: &List<String>, l: Int, slot
     while ki < size(ks) [{ affirm ki >= 0; }] shrinks size(ks) - ki {
         aid = resolveAllocLocalWith(f, l, slotOffset + ki, get(ks, ki), forClone);
         if aid >= 0 {
+            if aid < size(&(*g).usedLocals) {
+                (*g).usedLocals.set(aid, true);
+            };
             addr = localAddress(g, aid);
             out.pushStrView(", ptr ");
             out.pushStr(&addr);
@@ -177,8 +212,8 @@ fn cloneValueAt(g: &mut Gen, cx: &Ctx, f: &Function, t: &Type, to: &String, from
         for i in 0..size(&es) {
             et = canonical(&cx.types, get(&es, i));
             off = tupleElemOffset(cx, &es, i);
-            toElem = ins(g, "td", "getelementptr i8, ptr ".thenString(to).concatStr(", i64 ").then(showInt(off)));
-            fromElem = ins(g, "ts", "getelementptr i8, ptr ".thenString(from).concatStr(", i64 ").then(showInt(off)));
+            toElem = gepConst(g, "td", to, off);
+            fromElem = gepConst(g, "ts", from, off);
             if needsCloneDispatch(cx, &et) {
                 dc = cloneValueAt(g, cx, f, &et, &toElem, &fromElem, destLocal, curSlot);
             } else {
@@ -332,12 +367,12 @@ fn loadAt(g: &mut Gen, t: &Type, p: &String) -> String writes(g) [{ }] [{ }] {
 
 // A slot of a struct or an enum value, at a byte offset
 fn storeSlot(g: &mut Gen, cx: &Ctx, t: &Type, object: &String, offset: Int, value: &String) -> Int ~ {
-    p = ins(g, "p", "getelementptr i8, ptr ".thenString(object).concatStr(", i64 ").then(showInt(offset)));
+    p = gepConst(g, "p", object, offset);
     if isAggregate(t) { return copyWords(g, p, value, bytesIn(cx, t)); };
     return storeAt(g, t, p, value);
 };
 fn loadSlot(g: &mut Gen, t: &Type, object: &String, offset: Int) -> String writes(g) [{ }] [{ }] {
-    p = ins(g, "p", "getelementptr i8, ptr ".thenString(object).concatStr(", i64 ").then(showInt(offset)));
+    p = gepConst(g, "p", object, offset);
     return loadAt(g, t, p);
 };
 
@@ -647,7 +682,7 @@ fn writeConstant(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, ty: &Type, at: &St
         j = fieldIndex2(names, &(*field).name);
         if j < 0 || j >= size(values) { return failG(g, "A field is missing: ".thenString(name).concatStr(".").then(&(*field).name)); };
         offset = fieldOffset(cx, ctor, i);
-        p = ins(g, "p", "getelementptr i8, ptr ".thenString(at).concatStr(", i64 ").then(showInt(offset)));
+        p = gepConst(g, "p", at, offset);
         dw = writeConstant(g, pool, cx, &(*field).ty, p, &get(values, j));
         i = i + 1;
     };
@@ -721,6 +756,7 @@ fn operandValue(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, ty: &
         if moved { return operandAddress(g, pool, cx, f, lt.ty, o); };
         return localAddress(g, l);
     };
+    if isSsaLocal(g, l) { return ssaLoad(g, l); };
     return ins(g, "v", "load ".thenString(&t).concatStr(", ptr ").then(slot(l)));
 };
 
@@ -740,11 +776,18 @@ fn dataBase(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, ty: &Type
     lt = localTypeOf(f, l);
     if !lt.ok { return failGS(g, "Undeclared local ".thenString(showInt(l))); };
     // (a Box of the library is the address of what it holds, as a Box is: lib/std/core/types.tersus; its own field is read from it)
-    at = localAddress(g, l);
     curTy = clone(lt.ty);
+    at = String::new();
     if curTy is Type::TRef || curTy is Type::TMutRef {
-        at = ins(g, "b", "load ptr, ptr ".thenString(&at));
+        if isSsaLocal(g, l) {
+            at = ssaLoad(g, l);
+        } else {
+            la = localAddress(g, l);
+            at = ins(g, "b", "load ptr, ptr ".thenString(&la));
+        };
         curTy = refTargetOf(&curTy);
+    } else {
+        at = localAddress(g, l);
     };
     if !derefAddrElem(cx, ty).ok {
         h = derefAddrElem(cx, &curTy);
@@ -790,16 +833,22 @@ fn arrayPtr(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, elementTy
     if o is Operand::Copy { l = (o as Operand::Copy).local; };
     if o is Operand::Move { l = (o as Operand::Move).local; };
     if !lt.ok { return failGS(g, "Undeclared local ".thenString(showInt(l))); };
-    slotAddr = localAddress(g, l);
-    if isListLayout(cx, &lt.ty) || isDerefArray(cx, &lt.ty) { return ins(g, "a", "load ptr, ptr ".thenString(&slotAddr)); };
     if lt.ty is Type::TRef || lt.ty is Type::TMutRef {
-        at = ins(g, "a", "load ptr, ptr ".thenString(&slotAddr));
+        at = String::new();
+        if isSsaLocal(g, l) {
+            at = ssaLoad(g, l);
+        } else {
+            la = localAddress(g, l);
+            at = ins(g, "a", "load ptr, ptr ".thenString(&la));
+        };
         inner = Type::TInt;
         if lt.ty is Type::TRef { inner = Box::unbox((lt.ty as Type::TRef).inner); }
         else if lt.ty is Type::TMutRef { inner = Box::unbox((lt.ty as Type::TMutRef).inner); };
         if isListLayout(cx, &inner) || isDerefArray(cx, &inner) { return ins(g, "a", "load ptr, ptr ".thenString(&at)); };
         return at;
     };
+    slotAddr = localAddress(g, l);
+    if isListLayout(cx, &lt.ty) || isDerefArray(cx, &lt.ty) { return ins(g, "a", "load ptr, ptr ".thenString(&slotAddr)); };
     return slotAddr;
 };
 
@@ -857,12 +906,19 @@ fn lastIndex(g: &mut Gen, count: &String) -> String writes(g) [{ }] [{ }] {
 fn placeAddress(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, root: Int, steps: &List<RefStep>) -> String ~ {
     lt = localTypeOf(f, root);
     if !lt.ok { return failGS(g, "Undeclared local ".thenString(showInt(root))); };
-    at = localAddress(g, root);
     ty = clone(lt.ty);
+    at = String::new();
     // (the root may itself be a reference: a reborrow is to what the reference is to)
     if ty is Type::TRef || ty is Type::TMutRef {
-        at = ins(g, "p", "load ptr, ptr ".thenString(&at));
+        if isSsaLocal(g, root) {
+            at = ssaLoad(g, root);
+        } else {
+            la = localAddress(g, root);
+            at = ins(g, "p", "load ptr, ptr ".thenString(&la));
+        };
         ty = refTargetOf(lt.ty);
+    } else {
+        at = localAddress(g, root);
     };
     i = 0;
     while i < size(steps) [{ affirm i >= 0; affirm i <= size(steps); }] ~ {
@@ -886,7 +942,7 @@ fn placeAddress(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, root:
             ctor = &get(cx.ctors, ki);
             j = fieldIndex(&(*ctor).fields, fieldName);
             if j < 0 || j >= size(&(*ctor).fields) { return failGS(g, "Variant ".thenString(&ctorName).concatStr(" has no field ").then(&fieldName)); };
-            at = ins(g, "p", "getelementptr i8, ptr ".thenString(&at).concatStr(", i64 ").then(showInt(fieldOffset(cx, ctor, j))));
+            at = gepConst(g, "p", &at, fieldOffset(cx, ctor, j));
             ty = clone((*(&get((*ctor).fields, j))).ty);
         };
         if step is RefStep::TupleIndex {
@@ -900,7 +956,7 @@ fn placeAddress(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, root:
             if !(ty is Type::TTuple) { return failGS(g, String::fromStr("Tuple index on non-tuple")); };
             es = (ty as Type::TTuple).elems;
             if idx < 0 || idx >= size(&es) { return failGS(g, "Tuple has no part ".thenString(showInt(idx))); };
-            at = ins(g, "p", "getelementptr i8, ptr ".thenString(&at).concatStr(", i64 ").then(showInt(tupleElemOffset(cx, &es, idx))));
+            at = gepConst(g, "p", &at, tupleElemOffset(cx, &es, idx));
             ty = clone(get(&es, idx));
         };
         if step is RefStep::Index {
