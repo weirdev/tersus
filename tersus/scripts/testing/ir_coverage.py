@@ -173,6 +173,47 @@ def measure(args, tmp):
     return result
 
 
+def validate_workload(parser, args):
+    # The native CLI ignores extra sources, bad shards and missing test paths.
+    # Reject requests that would measure something other than the named work.
+    if args.program:
+        if args.program == Path('-') or not args.program.is_file():
+            parser.error('--program requires a source file, not stdin')
+        if args.stdin and (args.stdin == Path('-') or not args.stdin.is_file()):
+            parser.error('--stdin requires a file of program input')
+        return
+    if args.package_root or args.stdin:
+        parser.error('--package-root and --stdin require --program')
+    if not args.arguments or args.arguments[0] not in ('test', 'check', 'llvm'):
+        parser.error('compiler coverage requires -- test/check/llvm ...')
+    cmd, *rest = args.arguments
+    if cmd != 'test':
+        if len(rest) != 1 or rest[0] == '-' or not Path(rest[0]).is_file():
+            parser.error(f'{cmd} requires exactly one source file, not stdin')
+        return
+    seen = set()
+    tokens = iter(rest)
+    for token in tokens:
+        if token in ('--filter', '--shard'):
+            value = next(tokens, '')
+            if token in seen or not value.strip() or value.startswith('-'):
+                parser.error(f'expected one nonempty value for {token}, supplied once')
+            seen.add(token)
+            if token == '--shard':
+                if not re.fullmatch(r'[0-9]{1,12}/[0-9]{1,12}', value):
+                    parser.error('expected --shard K/N (up to 12 decimal digits each)')
+                k, n = map(int, value.split('/'))
+                if not 1 <= k <= n:
+                    parser.error('expected 1 <= K <= N for --shard K/N')
+        else:
+            if not token or token.startswith('-'):
+                parser.error(f'invalid test argument: {token!r}')
+            path = Path(token)
+            files = path.iterdir() if path.is_dir() else [path]
+            if not any(p.name.endswith(('.tests', '.tersus')) and p.is_file() for p in files):
+                parser.error(f'no test files at {token!r}')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--compiler', type=Path, default=ROOT / 'tersus')
@@ -184,8 +225,7 @@ def main():
     args = parser.parse_args()
     if not 0 <= args.min_block_percent <= 100:
         parser.error('expected a percentage from 0 to 100')
-    if not args.program and (args.package_root or not args.arguments or args.arguments[0] not in ('test', 'check', 'llvm')):
-        parser.error('compiler coverage requires -- test/check/llvm ...; --package-root requires --program')
+    validate_workload(parser, args)
     with tempfile.TemporaryDirectory(prefix='tersus-coverage-') as directory:
         result = measure(args, Path(directory))
     percent = 100 * result['blocks_hit'] / result['blocks_total']
