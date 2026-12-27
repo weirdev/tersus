@@ -1,9 +1,10 @@
 import validation::context { analyzeContext, contextDifferent, knownNonnegativeWith, signFacts };
 import std::interner::interner { Interner };
+import std::map::map { findEntryMap };
 import std::multimap::multimap { MultiMap };
 import validation::linear { linearEntails };
 import data::validator::validator { ApplicationTerm, ConstantKind, ConstantTerm, ConstructorField, DifferenceFact, DisequalityFact, EqualityFact, ExecutionState, ForallTemplate, LimitHints, OrderFact, TermAllocator, ValidatorBuiltin, ValidatorContext, ValidatorFn, ValueRef, VariantFact, fnBuiltin, isBuiltinFn, isHostTerm, isMintedTerm, noLimitHints, sameConstantKind, sameValidatorFn };
-import validation::model { Arrival, ContextAnalysis, FactIndex, HullLinks, Instantiated, MergePair, Minted, NormalizedSide, RawFacts, SignFacts, SplitResult, StateMergeLookup, Trunk, UnionFind, ValidatorGoal, ValueLookup, WriteOf };
+import validation::model { Arrival, ContextAnalysis, FactIndex, HullLinks, Instantiated, MergePair, Minted, NormalizedSide, RawFacts, SignFacts, SplitResult, StateMergeLookup, Trunk, UnionFind, ValidatorGoal, ValueLookup, WriteOf, firstBadHullLink, hullLinkOk, lemmaHullAppendAfter, lemmaHullPopIsolated, lemmaHullPopLinked, lemmaHullPushIsolated };
 import validation::relations { applicationAt, emptyIntMap, intAt, maxInt, minInt, sameIn, ufFind, ufUnion };
 import validation::saturation { withInstances };
 import validation::sequenceFacts { sizeTermOf };
@@ -534,18 +535,16 @@ fn factPositions<T: JoinedFact>(facts: &List<T>) -> MultiMap<Int, Int> {
 fn holdsFact<T: JoinedFact>(facts: &List<T>, byKey: &MultiMap<Int, Int>, fact: &T) -> Bool {
     key = JoinedFact::joinKey(fact);
     cur = byKey.headIndex(&key);
-    limit = byKey.totalValues();
-    nextLen = size(byKey.nextList());
-    steps = 0;
-    while cur >= 0 && cur < limit && steps < limit [{
-        affirm steps >= 0; affirm steps <= limit;
-    }] shrinks limit - steps {
+    lim = byKey.totalValues();
+    while cur >= 0 [{
+        affirm cur >= 0 - 1;
+        affirm cur < lim;
+    }] shrinks cur + 1 {
         candidate = *byKey.valueRefAt(cur);
         if candidate >= 0 && candidate < size(facts) {
             if JoinedFact::sameFact(fact, get(facts, candidate)) { return true; };
         };
-        if cur < nextLen { cur = byKey.nextIndex(cur); } else { cur = -1; };
-        steps = steps + 1;
+        cur = byKey.nextIndex(cur);
     };
     return false;
 };
@@ -567,18 +566,16 @@ fn commonFacts<T: JoinedFact + Clone>(left: &List<T>, right: &List<T>) -> List<T
             lKey = JoinedFact::joinKey(lFact);
             already = false;
             cur = kept.headIndex(&lKey);
-            limit = kept.totalValues();
-            nextLen = size(kept.nextList());
-            steps = 0;
-            while cur >= 0 && cur < limit && steps < limit && already = false [{
-                affirm steps >= 0; affirm steps <= limit;
-            }] shrinks limit - steps {
+            lim = kept.totalValues();
+            while cur >= 0 && already = false [{
+                affirm cur >= 0 - 1;
+                affirm cur < lim;
+            }] shrinks cur + 1 {
                 earlier = *kept.valueRefAt(cur);
                 if earlier >= 0 && earlier < size(left) {
                     if JoinedFact::sameFact(lFact, get(left, earlier)) { already = true; };
                 };
-                if cur < nextLen { cur = kept.nextIndex(cur); } else { cur = -1; };
-                steps = steps + 1;
+                cur = kept.nextIndex(cur);
             };
             if already = false {
                 kept.insert(lKey, lPosition);
@@ -859,10 +856,10 @@ fn mergeArrivals(trunk: &Trunk, left: Arrival, right: Arrival) -> Arrival {
     for c in merged.constants { known.insert(c.id); };
     ValidatorContext { equalities: equalities, applications: applications, constants: constants, orders: orders, different: different, variants: variants, fieldFunctions: fieldFunctions, constructorFunctions: constructorFunctions, constructorFields: constructorFields, differences: differences } = merged;
     for c in leftSide.context.constants {
-        if isHostTerm(alloc.hostLimit, c.id) && known.contains(c.id) = false && trunk.index.constantAt.contains(c.id) = false { constants.push(clone(c)); known.insert(c.id); };
+        if isHostTerm(alloc.hostLimit, c.id) && trunk.index.constantAt.contains(c.id) = false && known.insert(c.id) { constants.push(clone(c)); };
     };
     for c in rightSide.context.constants {
-        if isHostTerm(alloc.hostLimit, c.id) && known.contains(c.id) = false && trunk.index.constantAt.contains(c.id) = false { constants.push(clone(c)); known.insert(c.id); };
+        if isHostTerm(alloc.hostLimit, c.id) && trunk.index.constantAt.contains(c.id) = false && known.insert(c.id) { constants.push(clone(c)); };
     };
     suffix = ValidatorContext { equalities: equalities, applications: applications, constants: constants, orders: orders, different: different, variants: variants, fieldFunctions: fieldFunctions, constructorFunctions: constructorFunctions, constructorFields: constructorFields, differences: differences };
     keptFacts = keptRawFacts(rightSide, suffix, keptRawFacts(leftSide, suffix, HashSet::new()));
@@ -905,78 +902,90 @@ fn idSmall(v: Int) -> Bool {
 fn hullEdgeKey(a: Int, b: Int) -> Int { return a * 4294967296 + b; };
 
 fn noLinks() -> HullLinks {
-    return HullLinks { first: emptyIntMap(), last: emptyIntMap(), next: [], prev: [], items: [] };
+    nx = [];
+    pr = [];
+    ghost b = firstBadHullLink(&nx, &pr);
+    return HullLinks { first: emptyIntMap(), last: emptyIntMap(), next: nx, prev: pr, items: [] };
 };
 
 fn linkAppend(links: HullLinks, key: Int, item: Int) -> HullLinks {
-    position = size(links.items);
-    tail = links.last.lookup(key, -1);
-    if tail >= 0 && tail < size(links.next) {
-        links.next.set(tail, position);
+    HullLinks { first: first, last: last, next: next, prev: prev, items: items } = links;
+    position = size(items);
+    ghost oldNext = clone(next);
+    ghost oldPrev = clone(prev);
+    li = findEntryMap(&last, &key);
+    if li >= 0 {
+        tail = *last.valueRefAt(li);
+        if tail >= 0 && tail < position && get(&next, tail) = 0 - 1 {
+            next.set(tail, position);
+            next.push(0 - 1);
+            prev.push(tail);
+            items.push(item);
+            last.replaceAt(li, key, position);
+            ghost d = lemmaHullAppendAfter(&oldNext, &oldPrev, &next, &prev, tail);
+            return HullLinks { first: first, last: last, next: next, prev: prev, items: items };
+        };
+        first.insert(key, position);
+        last.replaceAt(li, key, position);
     } else {
-        links.first.insert(key, position);
-        tail = -1;
+        first.insert(key, position);
+        last.insertAbsent(key, position);
     };
-    links.last.insert(key, position);
-    links.next.push(-1);
-    links.prev.push(tail);
-    links.items.push(item);
-    return links;
+    next.push(0 - 1);
+    prev.push(0 - 1);
+    items.push(item);
+    ghost d = lemmaHullPushIsolated(&oldNext, &oldPrev, &next, &prev);
+    return HullLinks { first: first, last: last, next: next, prev: prev, items: items };
 };
 
 fn linkAppendMut(links: &mut HullLinks, key: Int, item: Int) -> Int writes(links) [{ }] [{ }] {
-    position = size((*links).items);
-    tail = (*links).last.lookup(key, -1);
-    if tail >= 0 && tail < size((*links).next) {
-        (*links).next.set(tail, position);
-    } else {
-        (*links).first.insert(key, position);
-        tail = -1;
-    };
-    (*links).last.insert(key, position);
-    (*links).next.push(-1);
-    (*links).prev.push(tail);
-    (*links).items.push(item);
+    cur = mem::replace(links, noLinks());
+    *links = linkAppend(cur, key, item);
     return 0;
 };
-
-struct LinkPop { pub links: HullLinks, pub ok: Bool };
 
 // The links without their newest item, which must be the key's last and be
 // item (ok is false, and nothing is taken, when it is not)
 fn linkPopMut(links: &mut HullLinks, key: Int, item: Int) -> Bool writes(links) [{ }] [{ }] {
     position = size((*links).items) - 1;
-    if position < 0 || (*links).last.lookup(key, -1) != position || intAt(&(*links).items, position, -1) != item || size((*links).next) != size((*links).items) || size((*links).prev) != size((*links).items) {
+    if position < 0 { return false; };
+    li0 = findEntryMap(&(*links).last, &key);
+    if li0 < 0 || *(*links).last.valueRefAt(li0) != position || get(&(*links).items, position) != item {
         return false;
     };
-    before = intAt(&(*links).prev, position, -1);
-    if before >= 0 && before < size((*links).next) {
-        (*links).next.set(before, -1);
-        (*links).last.insert(key, before);
+    cur = mem::replace(links, noLinks());
+    HullLinks { first: first, last: last, next: next, prev: prev, items: items } = cur;
+    ghost okP = hullLinkOk(&next, &prev, position);
+    ghost oldNext = clone(next);
+    ghost oldPrev = clone(prev);
+    before = get(&prev, position);
+    if before >= 0 {
+        next.set(before, 0 - 1);
+        ghost midNext = clone(next);
+        next.pop();
+        prev.pop();
+        items.pop();
+        last.replaceAt(li0, key, before);
+        ghost d = lemmaHullPopLinked(&oldNext, &midNext, &oldPrev, &next, &prev, before);
     } else {
-        (*links).first.remove(key);
-        (*links).last.remove(key);
+        first.remove(&key);
+        last.remove(&key);
+        next.pop();
+        prev.pop();
+        items.pop();
+        ghost d = lemmaHullPopIsolated(&oldNext, &oldPrev, &next, &prev);
     };
-    if size((*links).next) > 0 { (*links).next.pop(); };
-    if size((*links).prev) > 0 { (*links).prev.pop(); };
-    if size((*links).items) > 0 { (*links).items.pop(); };
+    *links = HullLinks { first: first, last: last, next: next, prev: prev, items: items };
     return true;
-};
-
-fn linkPop(links: HullLinks, key: Int, item: Int) -> LinkPop {
-    ok = linkPopMut(&mut links, key, item);
-    return LinkPop { links: links, ok: ok };
 };
 
 fn linkedItems(links: &HullLinks, key: Int) -> List<Int> {
     taken = [];
-    at = links.first.lookup(key, -1);
-    walked = 0;
     linkCount = size(links.items);
-    while at >= 0 && at < size(links.items) && walked < linkCount [{ affirm walked >= 0; affirm walked <= linkCount; }] shrinks linkCount - walked {
+    at = links.firstIndex(key);
+    while at < linkCount [{ affirm at >= 0; affirm at <= linkCount; }] shrinks linkCount - at {
         taken.push(get(links.items, at));
-        at = intAt(links.next, at, -1);
-        walked = walked + 1;
+        at = links.nextIndex(at);
     };
     return taken;
 };
@@ -993,10 +1002,10 @@ fn hullIndex(context: &ValidatorContext, alloc: TermAllocator, pairs: &List<Merg
         c = get(context.constants, position);
         if (c.kind is ConstantKind::IntConst) && viIsSmall(&c.value) && hullSmall(viAsSmall(&c.value)) {
             cv = viAsSmall(&c.value);
-            p5i205 = firstOfValue.lookupIndex(cv);
+            p5i205 = findEntryMap(&firstOfValue, &cv);
             if p5i205 >= 0 {
-                UnionFind { parent: parent, weight: weight } = ufUnion(parent, weight, clone(*firstOfValue.valueRefAt(p5i205)), c.id);
-            } else { firstOfValue.insert(cv, c.id); };
+                UnionFind { parent: parent, weight: weight } = ufUnion(parent, weight, *firstOfValue.valueRefAt(p5i205), c.id);
+            } else { firstOfValue.insertAbsent(cv, c.id); };
         };
     };
     values = HashMap::withCapacity(size(context.constants));
@@ -1027,19 +1036,22 @@ fn hullIndex(context: &ValidatorContext, alloc: TermAllocator, pairs: &List<Merg
         p5i206 = values.lookupIndex(s);
         if p5i206 >= 0 {
             v = *values.valueRefAt(p5i206) + step;
-            li = lows.lookupIndex(&g);
-            if li < 0 || v > *lows.valueRefAt(li) { lows.insert(g, v); };
+            li = findEntryMap(&lows, &g);
+            if li < 0 { lows.insertAbsent(g, v); }
+            else if v > *lows.valueRefAt(li) { lows.replaceAt(li, g, v); };
         };
         p5i207 = values.lookupIndex(g);
         if p5i207 >= 0 {
             v = *values.valueRefAt(p5i207) - step;
-            hiIdx = highs.lookupIndex(&s);
-            if hiIdx < 0 || v < *highs.valueRefAt(hiIdx) { highs.insert(s, v); };
+            hiIdx = findEntryMap(&highs, &s);
+            if hiIdx < 0 { highs.insertAbsent(s, v); }
+            else if v < *highs.valueRefAt(hiIdx) { highs.replaceAt(hiIdx, s, v); };
         };
         if idSmall(s) && idSmall(g) {
             key = hullEdgeKey(s, g);
-            ei = edges.lookupIndex(&key);
-            if ei < 0 || 0 - step < *edges.valueRefAt(ei) { edges.insert(key, 0 - step); };
+            ei = findEntryMap(&edges, &key);
+            if ei < 0 { edges.insertAbsent(key, 0 - step); }
+            else if 0 - step < *edges.valueRefAt(ei) { edges.replaceAt(ei, key, 0 - step); };
         };
     };
     for position in 0..size(context.differences) {
@@ -1049,8 +1061,9 @@ fn hullIndex(context: &ValidatorContext, alloc: TermAllocator, pairs: &List<Merg
         if idSmall(l) && idSmall(r) && viIsSmall(&d.bound) && hullSmall(viAsSmall(&d.bound)) {
             db = viAsSmall(&d.bound);
             key = hullEdgeKey(l, r);
-            ei = edges.lookupIndex(&key);
-            if ei < 0 || db < *edges.valueRefAt(ei) { edges.insert(key, db); };
+            ei = findEntryMap(&edges, &key);
+            if ei < 0 { edges.insertAbsent(key, db); }
+            else if db < *edges.valueRefAt(ei) { edges.replaceAt(ei, key, db); };
         };
     };
     names = HashMap::withCapacity(size(pairs));
@@ -1092,7 +1105,7 @@ fn hullReach(index: &HullIndex, context: &ValidatorContext, dropped: &List<Int>)
     queue = [];
     for position in 0..size(dropped) {
         k = ufFind(index.parent, get(dropped, position));
-        if reached.contains(k) = false { reached.insert(k); queue.push(k); };
+        if reached.insert(k) { queue.push(k); };
     };
     head = 0;
     bound = size(queue) + size(users.items) + 1;
@@ -1100,13 +1113,11 @@ fn hullReach(index: &HullIndex, context: &ValidatorContext, dropped: &List<Int>)
     while head < size(queue) && head < bound [{ affirm head >= 0; affirm head <= bound; }] shrinks bound - head {
         k = get(queue, head);
         head = head + 1;
-        at = users.first.lookup(k, -1);
-        walked = 0;
-        while at >= 0 && at < size(users.items) && walked < linkCount [{ affirm walked >= 0; affirm walked <= linkCount; }] shrinks linkCount - walked {
+        at = users.firstIndex(k);
+        while at < linkCount [{ affirm at >= 0; affirm at <= linkCount; }] shrinks linkCount - at {
             owner = get(users.items, at);
-            if reached.contains(owner) = false { reached.insert(owner); queue.push(owner); };
-            at = intAt(users.next, at, -1);
-            walked = walked + 1;
+            if reached.insert(owner) { queue.push(owner); };
+            at = users.nextIndex(at);
         };
     };
     return reached;
@@ -1394,13 +1405,11 @@ fn hullCandidates(li: &HullIndex, lf: &HullForm, ri: &HullIndex, rf: &HullForm, 
     candidates = [];
     for j in 0..size(lf.leaves) { if lf.coeffs.lookup(get(lf.leaves, j), 0) = 1 { candidates.push(hullName(li, intAt(lf.leafTerms, j, 0))); }; };
     for j in 0..size(rf.leaves) { if rf.coeffs.lookup(get(rf.leaves, j), 0) = 1 { candidates.push(hullName(ri, intAt(rf.leafTerms, j, 0))); }; };
-    at = links.first.lookup(owner, -1);
-    walked = 0;
     linkCount = size(links.items);
-    while at >= 0 && at < size(links.items) && walked < linkCount [{ affirm walked >= 0; affirm walked <= linkCount; }] shrinks linkCount - walked {
+    at = links.firstIndex(owner);
+    while at < linkCount [{ affirm at >= 0; affirm at <= linkCount; }] shrinks linkCount - at {
         candidates.push(get(links.items, at));
-        at = intAt(links.next, at, -1);
-        walked = walked + 1;
+        at = links.nextIndex(at);
     };
     return candidates;
 };
@@ -1422,8 +1431,7 @@ fn hullPairFacts(facts: HullFacts, values: &HashMap<Int, Int>, li: &HullIndex, l
     for position in 0..size(candidates) {
         m = get(candidates, position);
         leftReading = sideReading(pairs, byJoined, true, m);
-        if done.contains(m) = false && li.values.contains(ufFind(li.parent, leftReading)) = false {
-            done.insert(m);
+        if li.values.contains(ufFind(li.parent, leftReading)) = false && done.insert(m) {
             result = hullDifferenceFacts(result, hullResidual(li, lf, leftReading), hullResidual(ri, rf, sideReading(pairs, byJoined, false, m)), m, joined);
         };
     };
@@ -1525,7 +1533,7 @@ fn addDifferenceHull(merged: ValidatorContext, alloc: TermAllocator, dropped: &L
         c = get(merged.constants, position);
         if (c.kind is ConstantKind::IntConst) && viIsSmall(&c.value) {
             cv = viAsSmall(&c.value);
-            if constantOf.contains(cv) = false { constantOf.insert(cv, c.id); };
+            constantOf.insertIfAbsent(cv, c.id);
         };
     };
     canMint = alloc.nextTerm < hullMintTermLimit();

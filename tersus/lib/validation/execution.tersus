@@ -521,7 +521,22 @@ fn scopedAssumedSeeds(state: &ExecutionState, steps: &List<ExecutionStep>, limit
 fn unreachableInSlices(state: &ExecutionState, index: &FactIndex, seeds: &List<Int>) -> Bool {
     if size(seeds) = 0 { return false; };
     probe = get(seeds, 0);
-    return goalInSlices(state.context, index, seeds, ValidatorGoal::Less { left: probe, right: probe }, Option::None).holds;
+    if goalInSlices(state.context, index, seeds, ValidatorGoal::Less { left: probe, right: probe }, Option::None).holds { return true; };
+    if size(state.templates) > 0 {
+        satProbe = probe;
+        foundNonConst = false;
+        for si in 0..size(seeds) {
+            if foundNonConst = false {
+                cand = get(seeds, si);
+                if !index.constantAt.contains(cand) {
+                    satProbe = cand;
+                    foundNonConst = true;
+                };
+            };
+        };
+        return proveRelation(state, index, ValidatorRelation::Less, satProbe, satProbe, false).holds;
+    };
+    return false;
 };
 
 fn scopedRun(state: ExecutionState, index: FactIndex, steps: &List<ExecutionStep>, i: Int, depth: Int) -> StepsRun [{ affirm depth >= 0; }] [{ }] shrinks 2 * depth + 2 {
@@ -935,10 +950,9 @@ fn sameIntArgs(a: &List<Int>, b: &List<Int>) -> Bool {
 fn lookupExistingApp(context: &ValidatorContext, index: &FactIndex, function: &ValidatorFn, args: &List<Int>) -> ValueLookup {
     if size(args) > 0 {
         firstArg = get(args, 0);
-        at = index.applications.first.lookup(firstArg, -1);
-        walked = 0;
         linkCount = size(index.applications.items);
-        while at >= 0 && at < size(index.applications.items) && walked < linkCount [{ affirm walked >= 0; affirm walked <= linkCount; }] shrinks linkCount - walked {
+        at = index.applications.firstIndex(firstArg);
+        while at < linkCount [{ affirm at >= 0; affirm at <= linkCount; }] shrinks linkCount - at {
             p = get(index.applications.items, at);
             if p >= 0 && p < size(context.applications) {
                 app = get(context.applications, p);
@@ -946,8 +960,7 @@ fn lookupExistingApp(context: &ValidatorContext, index: &FactIndex, function: &V
                     return ValueLookup::Found { term: app.id };
                 };
             };
-            at = intAt(index.applications.next, at, -1);
-            walked = walked + 1;
+            at = index.applications.nextIndex(at);
         };
         return ValueLookup::Missing;
     };
@@ -991,23 +1004,22 @@ fn markTemplateSides(template: &ForallTemplate) -> TemplateSides {
     return TemplateSides { inBody: inBody, inGuard: inGuard };
 };
 
-struct ResolvedTemplateNodes { pub ok: Bool, pub terms: List<Int>, pub has: List<Bool> };
+struct ResolvedTemplateNodes { pub ok: Bool, pub terms: List<Int>, pub has: BitSet };
 
-fn resolveTemplateNodes(state: &ExecutionState, index: &FactIndex, t: &ForallTemplate, inBody: &BitSet) -> ResolvedTemplateNodes [{ }] [{ affirm size(return.terms) = size(t.nodes); affirm size(return.has) = size(t.nodes); }] {
+fn resolveTemplateNodes(state: &ExecutionState, index: &FactIndex, t: &ForallTemplate, inBody: &BitSet) -> ResolvedTemplateNodes [{ }] [{ affirm size(return.terms) = size(t.nodes); }] {
     n = size(t.nodes);
-    nodeTerm = [];
-    nodeHas = [];
+    nodeTerm = List::withCapacity(n);
+    nodeHas = BitSet::withCapacity(n);
     allOk = true;
-    for ni in 0..n [{ affirm size(nodeTerm) = ni; affirm size(nodeHas) = ni; }] {
+    for ni in 0..n [{ affirm size(nodeTerm) = ni; }] {
         node = get(t.nodes, ni);
         term = 0;
-        has = false;
         if allOk {
             if node.kind is TemplateNodeKind::Value {
                 v = resolveValue(state, node.value);
                 if v is ValueLookup::Found {
                     term = (v as ValueLookup::Found).term;
-                    has = true;
+                    dHas = nodeHas.insert(ni);
                 } else {
                     allOk = false;
                 };
@@ -1016,7 +1028,7 @@ fn resolveTemplateNodes(state: &ExecutionState, index: &FactIndex, t: &ForallTem
                 argsOk = true;
                 for ai in 0..size(node.arguments) {
                     arg = get(node.arguments, ai);
-                    if arg >= 0 && arg < ni && get(nodeHas, arg) {
+                    if arg >= 0 && arg < ni && nodeHas.contains(arg) {
                         args.push(get(nodeTerm, arg));
                     } else {
                         argsOk = false;
@@ -1026,21 +1038,20 @@ fn resolveTemplateNodes(state: &ExecutionState, index: &FactIndex, t: &ForallTem
                     foundApp = lookupExistingApp(state.context, index, node.function, args);
                     if foundApp is ValueLookup::Found {
                         term = (foundApp as ValueLookup::Found).term;
-                        has = true;
+                        dHas = nodeHas.insert(ni);
                     };
                 };
             };
         };
         nodeTerm.push(term);
-        nodeHas.push(has);
     };
     return ResolvedTemplateNodes { ok: allOk, terms: nodeTerm, has: nodeHas };
 };
 
-fn templateBodyRelevant(index: &FactIndex, known: &HashSet<Int>, inBody: &BitSet, terms: &List<Int>, has: &List<Bool>) -> Bool [{ affirm size(terms) = size(has); }] [{ }] {
+fn templateBodyRelevant(index: &FactIndex, known: &HashSet<Int>, inBody: &BitSet, terms: &List<Int>, has: &BitSet) -> Bool {
     n = size(terms);
     for ni in 0..n {
-        if inBody.contains(ni) && get(has, ni) {
+        if inBody.contains(ni) && has.contains(ni) {
             term = get(terms, ni);
             if known.contains(term) && !index.constantAt.contains(term) {
                 return true;
@@ -1058,7 +1069,7 @@ fn hasAnyZeroBinderTemplate(templates: &List<ForallTemplate>) -> Bool {
     return false;
 };
 
-struct ZeroBinderCandidate { pub tplIdx: Int, pub sides: TemplateSides, pub terms: List<Int>, pub has: List<Bool> };
+struct ZeroBinderCandidate { pub tplIdx: Int, pub sides: TemplateSides, pub terms: List<Int>, pub has: BitSet };
 struct ZeroBinderCandidates { pub items: List<ZeroBinderCandidate>, pub capped: Bool };
 
 fn collectZeroBinderCandidates(state: &ExecutionState, index: &FactIndex) -> ZeroBinderCandidates {
@@ -1112,22 +1123,21 @@ fn templateGuardSeeds(state: &ExecutionState, index: &FactIndex, chainedWalk: &G
             for ci in 0..size(candidates) {
                 if size(seeds) < 32 && fired.contains(ci) = false {
                     cand = get(candidates, ci);
-                    if cand.tplIdx >= 0 && cand.tplIdx < size(state.templates) && size(cand.terms) = size(cand.has) {
+                    if cand.tplIdx >= 0 && cand.tplIdx < size(state.templates) {
                         if templateBodyRelevant(index, known, cand.sides.inBody, cand.terms, cand.has) {
                             dFired = fired.insert(ci);
                             t = get(state.templates, cand.tplIdx);
                             n = size(t.nodes);
                             for ni in 0..n {
-                                if ni < size(cand.terms) && ni < size(cand.has) {
-                                    if (cand.sides.inGuard.contains(ni) || cand.sides.inBody.contains(ni)) && get(cand.has, ni) {
+                                if ni < size(cand.terms) {
+                                    if (cand.sides.inGuard.contains(ni) || cand.sides.inBody.contains(ni)) && cand.has.contains(ni) {
                                         node = get(t.nodes, ni);
                                         if node.kind is TemplateNodeKind::Value {
                                             term = get(cand.terms, ni);
                                             if index.constantAt.contains(term) {
                                                 if !chainedWalk.reached.contains(term) && constSet.insert(term) { constSeeds.push(term); };
                                             } else if size(seeds) < 32 {
-                                                if !known.contains(term) {
-                                                    dK = known.insert(term);
+                                                if known.insert(term) {
                                                     if seedSet.insert(term) {
                                                         seeds.push(term);
                                                         added = added + 1;
