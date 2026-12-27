@@ -44,8 +44,11 @@ class ManifestTest(unittest.TestCase):
     def test_every_integration_file_has_an_owner(self):
         direct = {Path(arg).name for s in self.suites for arg in s.argv
                   if arg.startswith('tests/integration/')}
-        shell = (runner.ROOT / 'scripts/check-flat-pattern-integration.sh').read_text()
-        delegated = set(re.findall(r'tests/integration/([\w.]+)', shell))
+        delegated = set()
+        for script in ('scripts/check-flat-pattern-integration.sh',
+                       'scripts/check-owned-blocking-integration.sh'):
+            shell = (runner.ROOT / script).read_text()
+            delegated.update(re.findall(r'tests/integration/([\w.]+)(?![\w./])', shell))
         helpers = {
             'alloc_attribution.tersus', 'inspect_direct_guard.tersus',
             'proofedit_overlay.tersus', 'loop_exit_readback.tersus',
@@ -126,7 +129,7 @@ class ManifestTest(unittest.TestCase):
         barrier = threading.Barrier(3, timeout=5)
         calls = []
 
-        def invoke(argv, env, log=None, *, quiet=False, expect_zero_line=False):
+        def invoke(argv, env, log=None, *, quiet=False, expect_zero_line=False, expect_marker=None):
             name = argv[2] if argv[0] == 'bash' else Path(argv[1]).stem
             calls.append((name, env['TERSUS_VAL_WORKERS'], quiet))
             if log:
@@ -216,6 +219,16 @@ if sys.argv[1] == os.environ.get('FAIL'):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('message\n0\n', result.stdout)
         self.assertIn('diagnostic\n', result.stdout)
+
+    def test_checked_marker_requires_exact_marker_and_zero(self):
+        for output in ('', '0\n', 'WRONG_OK\n0\n', 'prefix\nPOSITIONED_IO_OK\n0\n', 'POSITIONED_IO_OK\n0\n\n'):
+            with self.subTest(output=output):
+                result = self.run_cli('positioned_io_freestanding', stdout=output)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("Expected stdout to be exactly 'POSITIONED_IO_OK' followed by 0", result.stdout)
+        result = self.run_cli('positioned_io_freestanding', stdout='POSITIONED_IO_OK\n0\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('POSITIONED_IO_OK\n0\n', result.stdout)
 
     def test_entry_finish_uses_exit_status_and_replays_lane_logs(self):
         result = self.run_cli('worker_pack_origins', stdout='', stderr='worker diagnostic\n')

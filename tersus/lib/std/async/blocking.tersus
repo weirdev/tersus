@@ -5,7 +5,7 @@ import std::core::types { Option, Result };
 import std::core::ownership { Drop, NoRef };
 import std::arc { Arc };
 import std::sync::locks { Mutex };
-import std::pool { PoolError, ThreadPool };
+import std::pool { DefaultIoPool, FixedThreadPool, InlinePool, PoolError, ThreadPool };
 import std::task::task { Poll, Waker, Context };
 import std::future::future { Future };
 import std::async::waiter { wakeOption };
@@ -153,4 +153,189 @@ fn spawnBlocking<P: ThreadPool, F: Fn(self) -> T + NoRef, T: NoRef>(pool: &P, f:
         finished: false,
         immediateErr: Option::None,
     };
+};
+
+// Unlike ThreadPool, this closed dispatch only invokes or discards jobs outside pool locks.
+enum OwnedBlockingPool<'a> {
+    Default { pool: &'a DefaultIoPool },
+    Fixed { pool: &'a FixedThreadPool },
+    Inline { pool: &'a InlinePool },
+};
+
+// Keep run-only resources concrete so the worker's capture is checked before erasure.
+trait OwnedBlockingWork<B, R> {
+    fn runOwned(self: Self, input: B) -> R [{ }] [{ }] ~;
+};
+
+struct OwnedBlockingJob<B, W> {
+    input: B,
+    work: W,
+};
+
+enum OwnedBlockingPhase<B, W, R> {
+    Queued { job: OwnedBlockingJob<B, W> },
+    Discarded { input: B },
+    Running,
+    Ready { result: Result<R, (B, PoolError)> },
+    Gone,
+};
+
+struct OwnedBlockingState<B, W, R> {
+    phase: OwnedBlockingPhase<B, W, R>,
+    waker: Option<Waker>,
+};
+
+struct OwnedBlockingSender<B, W, R> {
+    inner: Arc<Mutex<OwnedBlockingState<B, W, R>>>,
+};
+
+// A separate scope makes destruction complete before a reentrant wake.
+fn releaseOwnedBlockingValue<T>(value: T) -> Int [{ }] [{ }] ~ {
+    return 0;
+};
+
+impl<B, W, R> Drop for OwnedBlockingSender<B, W, R> {
+    fn drop(self: Self) -> Int ~ {
+        g = (*self.inner).lockVal();
+        if g.value.phase is OwnedBlockingPhase::Queued {
+            phase = mem::replace(&mut g.value.phase, OwnedBlockingPhase::Gone);
+            OwnedBlockingJob { input: input, work: work } = (phase as OwnedBlockingPhase::Queued).job;
+            g.value.phase = OwnedBlockingPhase::Discarded { input: input };
+            w = mem::replace(&mut g.value.waker, Option::None);
+            dU = g.unlock();
+            dWork = releaseOwnedBlockingValue(work);
+            return wakeOption(w);
+        };
+        dU = g.unlock();
+        return 0;
+    };
+};
+
+impl<B, W: OwnedBlockingWork<B, R>, R> OwnedBlockingSender<B, W, R> {
+    fn run(self: Self) -> Int [{ }] [{ }] ~ {
+        OwnedBlockingSender { inner: inner } = self;
+        g = (*inner).lockVal();
+        if !(g.value.phase is OwnedBlockingPhase::Queued) {
+            dU = g.unlock();
+            return 0;
+        };
+        phase = mem::replace(&mut g.value.phase, OwnedBlockingPhase::Running);
+        dU = g.unlock();
+        OwnedBlockingJob { input: input, work: work } = (phase as OwnedBlockingPhase::Queued).job;
+        result = work.runOwned(input);
+
+        done = (*inner).lockVal();
+        if done.value.phase is OwnedBlockingPhase::Running {
+            done.value.phase = OwnedBlockingPhase::Ready { result: Result::Ok { value: result } };
+            w = mem::replace(&mut done.value.waker, Option::None);
+            dU = done.unlock();
+            return wakeOption(w);
+        };
+        dU = done.unlock();
+        return releaseOwnedBlockingValue(result);
+    };
+};
+
+// An execute error only wins if the worker has not claimed the input.
+fn reconcileOwnedBlocking<B, W, R>(inner: &Mutex<OwnedBlockingState<B, W, R>>, er: Result<Int, PoolError>) -> Int [{ }] [{ }] ~ {
+    if er is Result::Ok { return 0; };
+    error = (er as Result::Err).error;
+    g = inner.lockVal();
+    if g.value.phase is OwnedBlockingPhase::Queued {
+        phase = mem::replace(&mut g.value.phase, OwnedBlockingPhase::Gone);
+        OwnedBlockingJob { input: input, work: work } = (phase as OwnedBlockingPhase::Queued).job;
+        g.value.phase = OwnedBlockingPhase::Ready { result: Result::Err { error: (input, error) } };
+        dU = g.unlock();
+        return releaseOwnedBlockingValue(work);
+    };
+    if g.value.phase is OwnedBlockingPhase::Discarded {
+        phase = mem::replace(&mut g.value.phase, OwnedBlockingPhase::Gone);
+        discarded = phase as OwnedBlockingPhase::Discarded;
+        g.value.phase = OwnedBlockingPhase::Ready { result: Result::Err { error: (discarded.input, error) } };
+    };
+    dU = g.unlock();
+    return 0;
+};
+
+struct OwnedBlockingFuture<B, W, R> {
+    inner: Option<Arc<Mutex<OwnedBlockingState<B, W, R>>>>,
+};
+
+impl<B, W, R> Drop for OwnedBlockingFuture<B, W, R> {
+    fn drop(self: Self) -> Int ~ {
+        match self.inner {
+            Option::Some { value: inner } => {
+                g = (*inner).lockVal();
+                phase = mem::replace(&mut g.value.phase, OwnedBlockingPhase::Gone);
+                w = mem::replace(&mut g.value.waker, Option::None);
+                dU = g.unlock();
+                dPhase = releaseOwnedBlockingValue(phase);
+                dW = releaseOwnedBlockingValue(w);
+            },
+            Option::None => { },
+        };
+        return 0;
+    };
+};
+
+impl<B: NoRef, W: NoRef, R: NoRef> Future for OwnedBlockingFuture<B, W, R> {
+    type Output = Result<R, (B, PoolError)>;
+    fn poll(self: &mut Self, cx: &mut Context) -> Poll<Result<R, (B, PoolError)>> [{ }] [{ }] ~ {
+        if self.inner is Option::None { return Poll::Pending; };
+        proposed = cx.cloneWaker();
+        innerOpt = mem::replace(&mut self.inner, Option::None);
+        match innerOpt {
+            Option::Some { value: inner } => {
+                g = (*inner).lockVal();
+                if g.value.phase is OwnedBlockingPhase::Ready {
+                    phase = mem::replace(&mut g.value.phase, OwnedBlockingPhase::Gone);
+                    w = mem::replace(&mut g.value.waker, Option::None);
+                    dU = g.unlock();
+                    return Poll::Ready { value: (phase as OwnedBlockingPhase::Ready).result };
+                };
+                if g.value.phase is OwnedBlockingPhase::Discarded {
+                    phase = mem::replace(&mut g.value.phase, OwnedBlockingPhase::Gone);
+                    w = mem::replace(&mut g.value.waker, Option::None);
+                    dU = g.unlock();
+                    input = (phase as OwnedBlockingPhase::Discarded).input;
+                    return Poll::Ready { value: Result::Err { error: (input, PoolError::Shutdown) } };
+                };
+                displaced = mem::replace(&mut g.value.waker, Option::Some { value: proposed });
+                dU = g.unlock();
+                self.inner = Option::Some { value: inner };
+            },
+            Option::None => { },
+        };
+        return Poll::Pending;
+    };
+};
+
+fn spawnBlockingOwnedWith<'a, B: NoRef, W: OwnedBlockingWork<B, R> + NoRef, R: NoRef>(pool: OwnedBlockingPool<'a>, input: B, work: W) -> OwnedBlockingFuture<B, W, R> [{ }] [{ }] ~ {
+    inner = Arc::new(Mutex::new(OwnedBlockingState<B, W, R> {
+        phase: OwnedBlockingPhase::Queued { job: OwnedBlockingJob<B, W> { input: input, work: work } },
+        waker: Option::None,
+    }));
+    sender = OwnedBlockingSender<B, W, R> { inner: inner.clone() };
+    let task: ClosureOnce<fn() -> Int> = move fn(self) -> Int ~ {
+        return sender.run();
+    };
+    er = match pool {
+        OwnedBlockingPool::Default { pool: p } => p.execute(task),
+        OwnedBlockingPool::Fixed { pool: p } => p.execute(task),
+        OwnedBlockingPool::Inline { pool: p } => p.execute(task),
+    };
+    d = reconcileOwnedBlocking(&*inner, er);
+    return OwnedBlockingFuture<B, W, R> { inner: Option::Some { value: inner } };
+};
+
+fn spawnBlockingOwned<B: NoRef, W: OwnedBlockingWork<B, R> + NoRef, R: NoRef>(pool: &DefaultIoPool, input: B, work: W) -> OwnedBlockingFuture<B, W, R> [{ }] [{ }] ~ {
+    return spawnBlockingOwnedWith(OwnedBlockingPool::Default { pool: &*pool }, input, work);
+};
+
+fn spawnBlockingOwnedOnFixed<B: NoRef, W: OwnedBlockingWork<B, R> + NoRef, R: NoRef>(pool: &FixedThreadPool, input: B, work: W) -> OwnedBlockingFuture<B, W, R> [{ }] [{ }] ~ {
+    return spawnBlockingOwnedWith(OwnedBlockingPool::Fixed { pool: &*pool }, input, work);
+};
+
+fn spawnBlockingOwnedInline<B: NoRef, W: OwnedBlockingWork<B, R> + NoRef, R: NoRef>(pool: &InlinePool, input: B, work: W) -> OwnedBlockingFuture<B, W, R> [{ }] [{ }] ~ {
+    return spawnBlockingOwnedWith(OwnedBlockingPool::Inline { pool: &*pool }, input, work);
 };

@@ -20,6 +20,7 @@ class Suite(NamedTuple):
     name: str
     argv: list[str]
     expect_zero_line: bool = False
+    expect_marker: str | None = None
 
 
 class Lane(NamedTuple):
@@ -36,7 +37,7 @@ class Bucket(NamedTuple):
 def manifest(compiler):
     mir = ('data', 'mir', 'compiler')
 
-    def native(name, packages=(), args=(), *, checked=True, opt=True, entry_finish=False):
+    def native(name, packages=(), args=(), *, checked=True, opt=True, entry_finish=False, expect_marker=None):
         argv = [compiler]
         if opt:
             argv.append('-O1')
@@ -47,7 +48,12 @@ def manifest(compiler):
             argv.append('--freestanding-checked')
         argv.extend(['run', f'tests/integration/{name}.tersus', *args])
         # `run` prints a normal Int return; rtEntryFinish exits with it instead.
-        return Suite(name + (':checked' if checked else ':fast'), argv, expect_zero_line=not entry_finish)
+        return Suite(
+            name + (':checked' if checked else ':fast'),
+            argv,
+            expect_zero_line=not entry_finish,
+            expect_marker=expect_marker,
+        )
 
     def both(name, checked_args=(), fast_args=(), *, entry_finish=False):
         return (native(name, args=checked_args, entry_finish=entry_finish),
@@ -114,7 +120,9 @@ def manifest(compiler):
                 native('pool_freestanding'),
                 native('thread_launch_failure'),
                 python('thread_launch_ir'),
-                native('async_fs_freestanding'),
+                native('positioned_io_freestanding', expect_marker='POSITIONED_IO_OK'),
+                Suite('owned-blocking', ['bash', 'scripts/check-owned-blocking-integration.sh', compiler]),
+                native('async_fs_freestanding', expect_marker='ASYNC_FS_FREESTANDING_OK'),
                 *both('os_threads'),
                 native('os_threads_posix', checked=False, opt=False),
                 *both('native_threads'),
@@ -167,7 +175,20 @@ def select(buckets, bucket_name, names):
     return result
 
 
-def replay_zero_line(source, output):
+def replay_stdout(source, output, *, expect_marker=None):
+    if expect_marker is not None:
+        expected = f'{expect_marker}\n0\n'.encode()
+        seen = bytearray()
+        overflow = False
+        while chunk := source.read1(65536):
+            output.write(chunk)
+            output.flush()
+            if not overflow:
+                if len(seen) + len(chunk) > len(expected):
+                    overflow = True
+                else:
+                    seen.extend(chunk)
+        return not overflow and bytes(seen) == expected
     # Only the last three bytes are needed to distinguish a line of its own from e.g. 10.
     tail = b''
     while chunk := source.read1(65536):
@@ -178,23 +199,28 @@ def replay_zero_line(source, output):
     return last == b'0' or last.endswith(b'\n0')
 
 
-def invoke(argv, env, log=None, *, quiet=False, expect_zero_line=False):
+def invoke(argv, env, log=None, *, quiet=False, expect_zero_line=False, expect_marker=None):
     print('+', shlex.join(argv), file=log, flush=True)
     stdout = subprocess.DEVNULL if quiet else log
+    check_stdout = expect_zero_line or expect_marker is not None
     try:
         with subprocess.Popen(
             argv, cwd=ROOT, env=env,
             stdin=subprocess.DEVNULL if log else None,
-            stdout=subprocess.PIPE if expect_zero_line else stdout,
+            stdout=subprocess.PIPE if check_stdout else stdout,
             stderr=log,
         ) as child:
-            valid = not expect_zero_line or replay_zero_line(child.stdout, (log or sys.stdout).buffer)
+            valid = not check_stdout or replay_stdout(
+                child.stdout, (log or sys.stdout).buffer, expect_marker=expect_marker)
             status = child.wait()
     except OSError as exc:
         print(f'{argv[0]}: {exc}', file=log or sys.stderr, flush=True)
         return 1
     if not status and not valid:
-        print('Expected final stdout line to be exactly 0', file=log or sys.stderr, flush=True)
+        msg = (f'Expected stdout to be exactly {expect_marker!r} followed by 0'
+               if expect_marker is not None
+               else 'Expected final stdout line to be exactly 0')
+        print(msg, file=log or sys.stderr, flush=True)
         return 1
     return status
 
@@ -202,7 +228,11 @@ def invoke(argv, env, log=None, *, quiet=False, expect_zero_line=False):
 def run_lane(lane, env, log=None):
     env = dict(env, TERSUS_VAL_WORKERS=str(lane.workers))
     for suite in lane.suites:
-        status = invoke(suite.argv, env, log, expect_zero_line=suite.expect_zero_line)
+        status = invoke(
+            suite.argv, env, log,
+            expect_zero_line=suite.expect_zero_line,
+            expect_marker=suite.expect_marker,
+        )
         if status:
             print(f'FAILED: {suite.name} (status {status})', file=log or sys.stderr, flush=True)
             return status
