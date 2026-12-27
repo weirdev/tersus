@@ -1,7 +1,7 @@
 import data::codec::codec { Token, isRegionParamName };
 import std::core::storage { listPopValue };
 import data::ast::ast { AstNode };
-import data::defs::defs { LangItem, defCanonicalName };
+import data::defs::defs { DefKind, LangItem, defCanonicalName };
 import data::meta::meta { FnMeta };
 import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord, normalizeProjTypeWithSys };
 import mir::full::read { noFunction };
@@ -53,14 +53,20 @@ fn localTypeOf(fun: &FullFunction, id: Int) -> List<Token> ~ {
 };
 fn functionConstants(cx: &CopyCx, header: &List<Token>, sizesAt: Int) -> HashMap<Int,String> ~ {
     params = numberAt(header, 3); sizes = numberAt(header, sizesAt);
-    first = params - sizes;
-    if first < 0 { first = 0; };
     out = HashMap::new();
-    if sizes < 0 { return out; };
+    if sizes <= 0 { return out; };
+    realSizes = [];
     for i in 0..sizes {
+        sp = textStrAt(header, sizesAt + 1 + i);
+        if !sp.startsWith("@") && !sp.startsWith("'") { realSizes.push(sp.toString()); };
+    };
+    nReal = size(&realSizes);
+    first = params - nReal;
+    if first < 0 { first = 0; };
+    for i in 0..nReal {
         if first + i < params {
-            parameter = textAt(header, sizesAt + 1 + i);
-            at = bindingAt(&cx.sizes, &parameter);
+            parameter = get(&realSizes, i);
+            at = bindingAt(&cx.sizes, parameter);
             if at >= 0 && at < size(cx.sizes) {
                 b = get(&cx.sizes, at);
                 out.insert(integerAt(header, 4 + first + i).unwrapOr(0), textAt(&b.tokens, 1));
@@ -122,8 +128,12 @@ fn functionOperand(n: String) -> List<Token> ~ { return [word(String::fromStr("c
 fn operandWith(constants: &HashMap<Int,String>, value: &List<Token>) -> List<Token> ~ {
     id = operandLocal(value, 0);
     if id is Option::Some {
-        decimal = HashMap::lookup(constants, (id as Option::Some).value, String::new());
-        if !decimal.eqStr("") { return constInt(decimal); };
+        iv = (id as Option::Some).value;
+        cIdx = constants.lookupIndex(&iv);
+        if cIdx >= 0 {
+            decimal = constants.valueRefAt(cIdx);
+            if !(*decimal).eqStr("") { return constInt(clone(*decimal)); };
+        };
     };
     return clone(value);
 };
@@ -238,8 +248,8 @@ fn collapseBorrowLocalTypes(blocks: &List<WrittenBlock>, locals: List<FullRecord
     return locals;
 };
 fn transformFunction(program: &FullProgram, cx: &CopyCx, fun: FullFunction, arena: List<AstNode>) -> CopiedFunction ~ {
-    originalName = textAt(&fun.header, 1);
-    if HashMap::contains(&cx.lifted, &originalName) {
+    originalName = textStrAt(&fun.header, 1);
+    if cx.lifted.contains(&originalName) {
         returns = intsEnd(&fun.header, 3);
         end = returns + 2;
         if wordIs(&fun.header, returns + 1, "some") { end = typeEnd(&fun.header, end); };
@@ -281,8 +291,9 @@ fn transformFunctionWith(program: &FullProgram, own: &CopyCx, fun: FullFunction,
             if !own.copy.eqStr("") && opaqueType(program, own, &ty, 0) {
                 opaqueIds.push(id);
             };
-            extra = HashMap::lookup(&own.localTypes, id, []);
-            if size(extra) > 0 {
+            ltIdx = own.localTypes.lookupIndex(&id);
+            if ltIdx >= 0 && size(own.localTypes.valueRefAt(ltIdx)) > 0 {
+                extra = clone(*own.localTypes.valueRefAt(ltIdx));
                 for bi in 0..size(&own.types) {
                     if bi < size(&own.types) { extra.push(clone(get(&own.types, bi))); };
                 };
@@ -323,11 +334,12 @@ fn transformFunctionWith(program: &FullProgram, own: &CopyCx, fun: FullFunction,
     for i in &bOrder {
         if i >= 0 && i < size(fun.blocks) {
             b = get(&fun.blocks, i);
-            extra = HashMap::lookup(&own.blockTypes, b.id, []);
-            if size(extra) = 0 {
+            btIdx = own.blockTypes.lookupIndex(&b.id);
+            if btIdx < 0 || size(own.blockTypes.valueRefAt(btIdx)) = 0 {
                 result = transformBlock(program, own, &renames, &constants, &fun, &body, b, blocks, arena, &mut st);
                 blocks = result.blocks; arena = result.arena;
             } else {
+                extra = clone(*own.blockTypes.valueRefAt(btIdx));
                 result = transformBlockWithExtra(program, own, extra, &constants, &fun, &body, b, blocks, arena, &mut st);
                 blocks = result.blocks; arena = result.arena;
             };
@@ -553,19 +565,25 @@ fn fnHasLocal0(fun: &FullFunction) -> Bool ~ {
     };
     return false;
 };
-fn headerHasAnySizeParams(header: &List<Token>) -> Bool ~ {
-    cRet = intsEnd(header, 3);
-    cEnd = cRet + 2;
-    if wordIs(header, cRet + 1, "some") { cEnd = typeEnd(header, cEnd); };
-    return numberAt(header, cEnd + 1) > 0;
-};
-fn fnHasUnspecializedParams(header: &List<Token>) -> Bool ~ {
+fn realIntSizeParamCount(header: &List<Token>) -> Int ~ {
     cRet = intsEnd(header, 3);
     cEnd = cRet + 2;
     if wordIs(header, cRet + 1, "some") { cEnd = typeEnd(header, cEnd); };
     cSizesAt = cEnd + 1;
-    if numberAt(header, cSizesAt) > 0 { return true; };
-    cTps = namesEnd(header, cSizesAt) + 1;
+    cnt = numberAt(header, cSizesAt);
+    if cnt <= 0 { return 0; };
+    real = 0;
+    for si in 0..cnt {
+        sp = textStrAt(header, cSizesAt + 1 + si);
+        if !sp.startsWith("@") && !sp.startsWith("'") { real = real + 1; };
+    };
+    return real;
+};
+fn headerHasTypeParams(header: &List<Token>) -> Bool ~ {
+    cRet = intsEnd(header, 3);
+    cEnd = cRet + 2;
+    if wordIs(header, cRet + 1, "some") { cEnd = typeEnd(header, cEnd); };
+    cTps = namesEnd(header, cEnd + 1) + 1;
     return numberAt(header, cTps) > 0;
 };
 fn copyTypeParamsOfHeader(header: &List<Token>) -> List<String> ~ {
@@ -624,7 +642,168 @@ fn tySafeForSpecSubstAt(ty: &List<Token>, at: Int, end: Int, depth: Int) -> Bool
 fn isForbiddenBoundTraitArgByte(b: Int) -> Bool ~ {
     return b <= 32 || b = 36 || b = 38 || b = 39 || b = 40 || b = 41 || b = 42 || b = 44 || b = 46 || b = 58 || b = 60 || b = 62 || b = 63 || b = 64 || b = 91 || b = 93;
 };
-fn validateGhostTraitSpec(own: &CopyCx, traitName: &String, selfTy: &List<Token>) -> Bool ~ {
+fn isForbiddenBoundTraitBaseByte(b: Int) -> Bool ~ {
+    return b <= 32 || b = 38 || b = 39 || b = 40 || b = 41 || b = 42 || b = 44 || b = 46 || b = 58 || b = 60 || b = 62 || b = 63 || b = 64 || b = 91 || b = 93;
+};
+fn trimTraitArgView<'a>(s: Str<'a>) -> Str<'a> from s ~ {
+    n = s.bytes.len;
+    lo = 0;
+    while lo < n && s.get(lo) = toByte(32) [{ affirm lo >= 0; affirm lo <= n; }] shrinks n - lo { lo = lo + 1; };
+    hi = n;
+    while hi > lo && s.get(hi - 1) = toByte(32) [{ affirm hi >= lo; affirm hi <= n; }] shrinks hi - lo { hi = hi - 1; };
+    return s.sub(lo, hi);
+};
+fn isNumericPrimAtom<'a>(s: Str<'a>) -> Bool ~ {
+    n = s.bytes.len;
+    if n < 2 || n > 6 { return false; };
+    b0 = toInt(s.get(0));
+    if b0 = 105 { return s.same("i8") || s.same("i16") || s.same("i32") || s.same("i128") || s.same("isize"); };
+    if b0 = 117 { return s.same("u16") || s.same("u32") || s.same("u64") || s.same("u128") || s.same("usize"); };
+    if b0 = 102 { return s.same("f32") || s.same("f64"); };
+    if b0 = 114 { return s.same("rawf32") || s.same("rawf64"); };
+    return false;
+};
+fn pushWordTok<'a>(out: &mut List<Token>, w: Str<'a>) -> Int ~ {
+    (*out).push(word(w.toString()));
+    return 0;
+};
+fn isValidGhostTraitBaseAtom<'a>(s: Str<'a>, isComposite: Bool) -> Bool ~ {
+    n = s.bytes.len;
+    if n = 0 { return false; };
+    b0 = toInt(s.get(0));
+    if b0 = 36 || (b0 >= 48 && b0 <= 57) { return false; };
+    if s.same("Array") || s.same("Addr") || s.same("Block") || s.same("Uninit") { return false; };
+    for ci in 0..n {
+        if isForbiddenBoundTraitBaseByte(toInt(s.get(ci))) { return false; };
+    };
+    if !isComposite {
+        if s.same("Int") || s.same("Byte") || s.same("Bool") || isNumericPrimAtom(s) {
+            return true;
+        };
+    };
+    lastDollar = 0 - 1;
+    for ci in 0..n {
+        if s.get(ci) = toByte(36) { lastDollar = ci; };
+    };
+    if lastDollar >= 0 {
+        if lastDollar + 1 >= n { return false; };
+        if !((b0 >= 65 && b0 <= 90) || (b0 >= 97 && b0 <= 122)) { return false; };
+        seg0 = toInt(s.get(lastDollar + 1));
+        return seg0 >= 65 && seg0 <= 90;
+    };
+    return b0 >= 65 && b0 <= 90;
+};
+fn headerHasSizeParamName<'a>(header: &List<Token>, nm: Str<'a>) -> Bool ~ {
+    cRet = intsEnd(header, 3);
+    cEnd = cRet + 2;
+    if wordIs(header, cRet + 1, "some") { cEnd = typeEnd(header, cEnd); };
+    cSizesAt = cEnd + 1;
+    cnt = numberAt(header, cSizesAt);
+    if cnt <= 0 { return false; };
+    for si in 0..cnt {
+        if textStrAt(header, cSizesAt + 1 + si).same(nm) { return true; };
+    };
+    return false;
+};
+fn splitBalancedTraitArgs<'a>(s: Str<'a>) -> Option<List<Int>> ~ {
+    n = s.bytes.len;
+    if n = 0 { return Option::None; };
+    let out: List<Int> = [];
+    depth = 0;
+    start = 0;
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; affirm start >= 0; affirm start <= i; }] shrinks n - i {
+        b = toInt(s.get(i));
+        if b = 60 || b = 40 { depth = depth + 1; }
+        else if b = 62 || b = 41 {
+            if depth <= 0 { return Option::None; };
+            depth = depth - 1;
+        } else if b = 44 && depth = 0 {
+            lo = start;
+            while lo < i && s.get(lo) = toByte(32) [{ affirm lo >= start; affirm lo <= i; }] shrinks i - lo { lo = lo + 1; };
+            hi = i;
+            while hi > lo && s.get(hi - 1) = toByte(32) [{ affirm hi >= lo; affirm hi <= i; }] shrinks hi - lo { hi = hi - 1; };
+            if hi <= lo { return Option::None; };
+            out.push(lo);
+            out.push(hi);
+            start = i + 1;
+        };
+        i = i + 1;
+    };
+    if depth != 0 { return Option::None; };
+    lo = start;
+    while lo < n && s.get(lo) = toByte(32) [{ affirm lo >= start; affirm lo <= n; }] shrinks n - lo { lo = lo + 1; };
+    hi = n;
+    while hi > lo && s.get(hi - 1) = toByte(32) [{ affirm hi >= lo; affirm hi <= n; }] shrinks hi - lo { hi = hi - 1; };
+    if hi <= lo { return Option::None; };
+    out.push(lo);
+    out.push(hi);
+    return Option::Some { value: out };
+};
+fn validateGhostTraitAtom<'a>(own: &CopyCx, headerIn: &List<Token>, atom: Str<'a>, depth: Int) -> Bool ~ {
+    if depth <= 0 { return false; };
+    s = trimTraitArgView(atom);
+    n = s.bytes.len;
+    if n = 0 { return false; };
+    if n > 5 && s.startsWith("&mut ") {
+        return validateGhostTraitAtom(own, headerIn, s.sub(5, n), depth - 1);
+    };
+    if n > 1 && s.get(0) = toByte(38) {
+        inner = s.sub(1, n);
+        if inner.bytes.len = 0 || inner.get(0) = toByte(39) { return false; };
+        return validateGhostTraitAtom(own, headerIn, inner, depth - 1);
+    };
+    if n >= 2 && s.get(0) = toByte(40) && s.get(n - 1) = toByte(41) {
+        spansOpt = splitBalancedTraitArgs(s.sub(1, n - 1));
+        if spansOpt is Option::None { return false; };
+        spans = (spansOpt as Option::Some).value;
+        np = size(&spans) / 2;
+        if np < 2 { return false; };
+        inner = s.sub(1, n - 1);
+        for k in 0..np {
+            lo = get(&spans, k * 2);
+            hi = get(&spans, k * 2 + 1);
+            if lo < 0 || lo >= hi || hi > inner.bytes.len { return false; };
+            if !validateGhostTraitAtom(own, headerIn, inner.sub(lo, hi), depth - 1) { return false; };
+        };
+        return true;
+    };
+    if s.get(0) = toByte(39) {
+        if n < 2 { return false; };
+        for ci in 1..n {
+            if isForbiddenBoundTraitArgByte(toInt(s.get(ci))) { return false; };
+        };
+        argView = s.sub(1, n);
+        aIdx = copyLookupIndex(&own.types, argView);
+        if aIdx < 0 || aIdx >= size(&own.types) { return false; };
+        argTy = &get(own.types, aIdx).tokens;
+        return tySafeForSpecSubstAt(argTy, 0, size(argTy), 14);
+    };
+    lt = s.find(toByte(60), 0);
+    if lt >= n {
+        if !isValidGhostTraitBaseAtom(s, false) { return false; };
+        if copyLookupIndex(&own.types, s) >= 0 || copyLookupIndex(&own.sizes, s) >= 0 || headerHasSizeParamName(headerIn, s) { return false; };
+        return true;
+    };
+    if lt <= 0 || lt + 2 >= n || s.get(n - 1) != toByte(62) { return false; };
+    base = s.sub(0, lt);
+    if !isValidGhostTraitBaseAtom(base, true) { return false; };
+    if copyLookupIndex(&own.types, base) >= 0 || copyLookupIndex(&own.sizes, base) >= 0 || headerHasSizeParamName(headerIn, base) { return false; };
+    inner = s.sub(lt + 1, n - 1);
+    spansOpt = splitBalancedTraitArgs(inner);
+    if spansOpt is Option::None { return false; };
+    spans = (spansOpt as Option::Some).value;
+    np = size(&spans) / 2;
+    if np < 1 { return false; };
+    for k in 0..np {
+        lo = get(&spans, k * 2);
+        hi = get(&spans, k * 2 + 1);
+        if lo < 0 || lo >= hi || hi > inner.bytes.len { return false; };
+        if !validateGhostTraitAtom(own, headerIn, inner.sub(lo, hi), depth - 1) { return false; };
+    };
+    return true;
+};
+fn validateGhostTraitSpec(own: &CopyCx, headerIn: &List<Token>, traitName: &String, selfTy: &List<Token>) -> Bool ~ {
     n = size(&traitName.bytes);
     if n = 0 { return false; };
     lt = traitName.find(toByte(60), 0);
@@ -632,40 +811,123 @@ fn validateGhostTraitSpec(own: &CopyCx, traitName: &String, selfTy: &List<Token>
     if lt <= 0 || lt + 2 >= n || get(&traitName.bytes, n - 1) != toByte(62) { return false; };
     if traitName.sub(0, lt).contains(">") { return false; };
     if !tySafeForSpecSubstAt(selfTy, 0, size(selfTy), 14) { return false; };
-    pos = lt + 1;
-    end = n - 1;
-    argCount = 0;
-    while pos <= end [{ affirm pos >= lt + 1; affirm pos <= end + 1; }] shrinks (end + 1) - pos {
-        comma = pos;
-        while comma < end && get(&traitName.bytes, comma) != toByte(44) [{ affirm comma >= pos; affirm comma <= end; }] shrinks end - comma {
-            comma = comma + 1;
-        };
-        lo = pos;
-        while lo < comma && get(&traitName.bytes, lo) = toByte(32) [{ affirm lo >= pos; affirm lo <= comma; }] shrinks comma - lo {
-            lo = lo + 1;
-        };
-        hi = comma;
-        while hi > lo && get(&traitName.bytes, hi - 1) = toByte(32) [{ affirm hi >= lo; affirm hi <= comma; }] shrinks hi - lo {
-            hi = hi - 1;
-        };
-        if hi - lo < 2 || get(&traitName.bytes, lo) != toByte(39) { return false; };
-        for ci in lo + 1..hi {
-            if isForbiddenBoundTraitArgByte(toInt(get(&traitName.bytes, ci))) { return false; };
-        };
-        argView = traitName.sub(lo + 1, hi);
-        aIdx = copyLookupIndex(&own.types, argView);
-        if aIdx < 0 || aIdx >= size(&own.types) { return false; };
-        argTy = &get(own.types, aIdx).tokens;
-        if !tySafeForSpecSubstAt(argTy, 0, size(argTy), 14) { return false; };
-        argCount = argCount + 1;
-        if comma = end {
-            pos = end + 1;
-        } else {
-            pos = comma + 1;
-            if pos = end { return false; };
-        };
+    inner = traitName.sub(lt + 1, n - 1);
+    spansOpt = splitBalancedTraitArgs(inner);
+    if spansOpt is Option::None { return false; };
+    spans = (spansOpt as Option::Some).value;
+    np = size(&spans) / 2;
+    if np < 1 { return false; };
+    for k in 0..np {
+        lo = get(&spans, k * 2);
+        hi = get(&spans, k * 2 + 1);
+        if lo < 0 || lo >= hi || hi > inner.bytes.len { return false; };
+        if !validateGhostTraitAtom(own, headerIn, inner.sub(lo, hi), 14) { return false; };
     };
-    return argCount > 0;
+    return true;
+};
+fn substGhostTraitAtomToTokens<'a>(own: &CopyCx, atom: Str<'a>, out: &mut List<Token>, depth: Int) -> Bool ~ {
+    if depth <= 0 { return false; };
+    s = trimTraitArgView(atom);
+    n = s.bytes.len;
+    if n = 0 { return false; };
+    if s.same("Int") { d0 = pushWordTok(out, "int"); return true; };
+    if s.same("Byte") { d0 = pushWordTok(out, "byte"); return true; };
+    if s.same("Bool") { d0 = pushWordTok(out, "bool"); return true; };
+    if s.same("Addr") { d0 = pushWordTok(out, "addr"); return true; };
+    if isNumericPrimAtom(s) {
+        d0 = pushWordTok(out, s);
+        return true;
+    };
+    if n > 5 && s.startsWith("&mut ") {
+        d0 = pushWordTok(out, "mutref");
+        return substGhostTraitAtomToTokens(own, s.sub(5, n), out, depth - 1);
+    };
+    if n > 1 && s.get(0) = toByte(38) {
+        d0 = pushWordTok(out, "ref");
+        return substGhostTraitAtomToTokens(own, s.sub(1, n), out, depth - 1);
+    };
+    if n >= 2 && s.get(0) = toByte(40) && s.get(n - 1) = toByte(41) {
+        inner = s.sub(1, n - 1);
+        spansOpt = splitBalancedTraitArgs(inner);
+        if spansOpt is Option::None { return false; };
+        spans = (spansOpt as Option::Some).value;
+        np = size(&spans) / 2;
+        if np < 2 { return false; };
+        d0 = pushWordTok(out, "tuple");
+        out.push(intToken(np));
+        for k in 0..np {
+            lo = get(&spans, k * 2);
+            hi = get(&spans, k * 2 + 1);
+            if lo < 0 || lo >= hi || hi > inner.bytes.len { return false; };
+            if !substGhostTraitAtomToTokens(own, inner.sub(lo, hi), out, depth - 1) { return false; };
+        };
+        return true;
+    };
+    if s.get(0) = toByte(39) && n >= 2 {
+        aIdx = copyLookupIndex(&own.types, s.sub(1, n));
+        if aIdx < 0 || aIdx >= size(&own.types) { return false; };
+        for tok in &get(own.types, aIdx).tokens { out.push(clone(tok)); };
+        return true;
+    };
+    lt = s.find(toByte(60), 0);
+    if lt < n {
+        if lt <= 0 || lt + 2 >= n || s.get(n - 1) != toByte(62) { return false; };
+        base = s.sub(0, lt);
+        inner = s.sub(lt + 1, n - 1);
+        spansOpt = splitBalancedTraitArgs(inner);
+        if spansOpt is Option::None { return false; };
+        spans = (spansOpt as Option::Some).value;
+        np = size(&spans) / 2;
+        if np < 1 { return false; };
+        d0 = pushWordTok(out, "named");
+        out.push(name(base.toString()));
+        out.push(intToken(np));
+        for k in 0..np {
+            lo = get(&spans, k * 2);
+            hi = get(&spans, k * 2 + 1);
+            if lo < 0 || lo >= hi || hi > inner.bytes.len { return false; };
+            d1 = pushWordTok(out, "type");
+            if !substGhostTraitAtomToTokens(own, inner.sub(lo, hi), out, depth - 1) { return false; };
+        };
+        return true;
+    };
+    d0 = pushWordTok(out, "named");
+    out.push(name(s.toString()));
+    out.push(intToken(0));
+    return true;
+};
+fn normKeyTyForGhostCheck(program: &FullProgram, sysAlloc: &String, ty: &List<Token>) -> List<Token> ~ {
+    if size(&program.assocTypes) > 0 {
+        return stripRegionsInKeyTyOwned(normalizeProjTypeWithSys(ty, &program.assocTypes, sysAlloc, 64));
+    };
+    return stripRegionsInKeyTy(ty);
+};
+fn ghostDefaultTraitNeedValid(program: &FullProgram, library: &HashSet<String>, own: &CopyCx, traitName: &String, tmplParams: &List<String>, ty: &List<Token>, need: &CopyNeed) -> Bool ~ {
+    if !HashSet::contains(library, &need.key.function) { return false; };
+    if size(tmplParams) = 0 || !get(tmplParams, 0).eqStr("Self") || size(tmplParams) != size(&need.key.types) { return false; };
+    baseTy = unref(ty);
+    expectedSelf = normKeyTyForGhostCheck(program, (*own.sh).sysAlloc, &baseTy);
+    if expectedSelf != get(&need.key.types, 0) { return false; };
+    n = size(&traitName.bytes);
+    lt = traitName.find(toByte(60), 0);
+    if lt >= n { return size(tmplParams) = 1; };
+    if lt <= 0 || lt + 2 >= n || get(&traitName.bytes, n - 1) != toByte(62) { return false; };
+    inner = traitName.sub(lt + 1, n - 1);
+    spansOpt = splitBalancedTraitArgs(inner);
+    if spansOpt is Option::None { return false; };
+    spans = (spansOpt as Option::Some).value;
+    np = size(&spans) / 2;
+    if size(tmplParams) != 1 + np { return false; };
+    for k in 0..np {
+        lo = get(&spans, k * 2);
+        hi = get(&spans, k * 2 + 1);
+        if lo < 0 || lo >= hi || hi > inner.bytes.len { return false; };
+        let argToks: List<Token> = [];
+        if !substGhostTraitAtomToTokens(own, inner.sub(lo, hi), &mut argToks, 14) { return false; };
+        expectedArg = normKeyTyForGhostCheck(program, (*own.sh).sysAlloc, &argToks);
+        if expectedArg != get(&need.key.types, 1 + k) { return false; };
+    };
+    return true;
 };
 // Without call arguments, only accept generic parameterized impls whose type parameters are uniquely determined by `self`.
 fn ghostParamTraitNeedMatchesSelf(program: &FullProgram, sysAlloc: &String, tmpl: &FullFunction, tmplParams: &List<String>, ty: &List<Token>, need: &CopyNeed) -> Bool ~ {
@@ -715,8 +977,75 @@ fn ghostParamTraitNeedMatchesSelf(program: &FullProgram, sysAlloc: &String, tmpl
     };
     return true;
 };
+fn headerHasTrailingSizeParamId(header: &List<Token>, lid: Int) -> Bool ~ {
+    pCount = numberAt(header, 3);
+    realSz = realIntSizeParamCount(header);
+    if pCount <= 0 || realSz <= 0 || realSz > pCount { return false; };
+    start = pCount - realSz;
+    for pi in start..pCount {
+        pid = integerAt(header, 4 + pi);
+        if pid is Option::Some && (pid as Option::Some).value = lid { return true; };
+    };
+    return false;
+};
+fn validGhostExtraSizeOps(extras: &List<List<Token>>, headerIn: &List<Token>) -> Bool ~ {
+    for op in extras {
+        isConstInt = size(op) = 3 && wordIs(op, 0, "const") && wordIs(op, 1, "int");
+        isKeptCopy = false;
+        if size(op) = 2 && wordIs(op, 0, "copy") {
+            lidOpt = integerAt(op, 1);
+            if lidOpt is Option::Some {
+                isKeptCopy = headerHasTrailingSizeParamId(headerIn, (lidOpt as Option::Some).value);
+            };
+        };
+        if !isConstInt && !isKeptCopy { return false; };
+    };
+    return true;
+};
+fn ghostCalleeDedupKey(cname: &String, extras: &List<List<Token>>) -> String ~ {
+    out = clone(*cname);
+    for op in extras {
+        d0 = out.pushByte(toByte(124));
+        for tok in op {
+            d1 = out.pushByte(toByte(32));
+            d2 = out.pushStr(&tok.text);
+        };
+    };
+    return out;
+};
+fn resolveGhostTraitCheckCall(own: &CopyCx, fun: &FullFunction, headerIn: &List<Token>, implKey: CopyKey, implCopyName: String) -> Option<ResolvedGhostCalls> ~ {
+    if !fnHasLocal0(fun) { return Option::None; };
+    returns = intsEnd(headerIn, 3);
+    end = returns + 2;
+    if wordIs(headerIn, returns + 1, "some") { end = typeEnd(headerIn, end); };
+    constants = functionConstants(own, headerIn, end + 1);
+    pCount = numberAt(headerIn, 3);
+    realSz = realIntSizeParamCount(headerIn);
+    if realSz < 0 || realSz > pCount { return Option::None; };
+    let extras: List<List<Token>> = [];
+    if realSz > 0 {
+        start = pCount - realSz;
+        for pi in start..pCount {
+            pidOpt = integerAt(headerIn, 4 + pi);
+            if pidOpt is Option::None { return Option::None; };
+            pid = (pidOpt as Option::Some).value;
+            cIdx = constants.lookupIndex(&pid);
+            if cIdx >= 0 && !(*constants.valueRefAt(cIdx)).eqStr("") {
+                extras.push(constInt(clone(*constants.valueRefAt(cIdx))));
+            } else {
+                extras.push(copyOperand(pid));
+            };
+        };
+    };
+    let noArgs: List<List<Token>> = [];
+    blocks = [
+        FullBlock { id: 0, lines: [callRow(functionOperand(implCopyName), &noArgs, &extras, 0, 1)] },
+        FullBlock { id: 1, lines: [[word(String::fromStr("unreachable"))]] }
+    ];
+    return Option::Some { value: ResolvedGhostCalls { blocks: blocks, needs: [CopyNeed { key: implKey, chain: clone(own.chain) }], dispatch: [] } };
+};
 // Resolves all forwarded body bound calls before touching the AST arena so fallback never moves or mutates arena.
-fn resolveGhostBoundCalls(program: &FullProgram, fnIndexMap: &HashMap<String, Int>, own: &CopyCx, fun: &FullFunction, headerIn: &List<Token>, bodyBoundCalls: &List<ForwardedBoundCall>) -> Option<ResolvedGhostCalls> ~ {
+fn resolveGhostBoundCalls(program: &FullProgram, library: &HashSet<String>, fnIndexMap: &HashMap<String, Int>, own: &CopyCx, fun: &FullFunction, headerIn: &List<Token>, bodyBoundCalls: &List<ForwardedBoundCall>) -> Option<ResolvedGhostCalls> ~ {
     returns = intsEnd(headerIn, 3);
     end = returns + 2;
     if wordIs(headerIn, returns + 1, "some") { end = typeEnd(headerIn, end); };
@@ -731,7 +1060,7 @@ fn resolveGhostBoundCalls(program: &FullProgram, fnIndexMap: &HashMap<String, In
         for bc in bodyBoundCalls {
             ty = copyLookup(&own.types, &bc.rootParam);
             if size(&ty) = 0 { return Option::None; };
-            if !validateGhostTraitSpec(own, &bc.traitName, &ty) { return Option::None; };
+            if !validateGhostTraitSpec(own, headerIn, &bc.traitName, &ty) { return Option::None; };
             hasAngle = bc.traitName.contains("<");
             baseTrait = traitBaseOf(&bc.traitName);
             if copyRoleIs(program, LangItem::Clone, &baseTrait) && bc.method.eqStr("clone") && isReference(&ty) {
@@ -741,38 +1070,48 @@ fn resolveGhostBoundCalls(program: &FullProgram, fnIndexMap: &HashMap<String, In
             if !res.error.eqStr("") { return Option::None; };
             if res.target is CopyTarget::Named {
                 named = res.target as CopyTarget::Named;
-                if size(&named.extras) > 0 { return Option::None; };
+                if size(&named.extras) > 0 && !validGhostExtraSizeOps(&named.extras, headerIn) { return Option::None; };
                 cname = clone(named.name);
-                if isTrivialPrimitiveEqLaw(&cname) && size(&res.needs) = 0 && size(&res.dispatch) = 0 {
+                if isTrivialPrimitiveEqLaw(&cname) && size(&res.needs) = 0 && size(&res.dispatch) = 0 && size(&named.extras) = 0 {
                     // Leaf `return 0;` primitive Eq law helper (pure/total counterpart of InlineEq).
                 } else {
                     ci = HashMap::lookup(fnIndexMap, &cname, 0 - 1);
                     if ci >= 0 && ci < size(&program.functions) {
                         if hasAngle && size(&res.needs) > 0 { return Option::None; };
-                        if fnHasUnspecializedParams(&get(program.functions, ci).header) { return Option::None; };
+                        calleeFn = &get(program.functions, ci);
+                        calleeHdr = &(*calleeFn).header;
+                        if headerHasTypeParams(calleeHdr) { return Option::None; };
+                        if size(&named.extras) != realIntSizeParamCount(calleeHdr) { return Option::None; };
                     } else {
                         if size(&res.needs) != 1 { return Option::None; };
                         need0 = get(&res.needs, 0);
                         tci = HashMap::lookup(fnIndexMap, &need0.key.function, 0 - 1);
                         if tci < 0 || tci >= size(&program.functions) { return Option::None; };
                         tmpl = get(&program.functions, tci);
-                        if headerHasAnySizeParams(&tmpl.header) { return Option::None; };
+                        if size(&named.extras) != realIntSizeParamCount(&tmpl.header) { return Option::None; };
                         tmplParams = copyTypeParamsOfHeader(&tmpl.header);
                         if size(&tmplParams) != size(&need0.key.types) { return Option::None; };
                         for tp in &tmplParams {
                             if tp.startsWith("..") { return Option::None; };
                         };
-                        if hasAngle && !ghostParamTraitNeedMatchesSelf(program, (*own.sh).sysAlloc, tmpl, &tmplParams, &ty, need0) { return Option::None; };
-                        tph = plainCopyHeader((*own.sh).regArity, tmpl, &tmplParams, &need0.key);
-                        if tph.headerChanged { return Option::None; };
+                        if need0.key.function.contains("::$default::") {
+                            if !ghostDefaultTraitNeedValid(program, library, own, &bc.traitName, &tmplParams, &ty, need0) { return Option::None; };
+                        } else if hasAngle {
+                            if !ghostParamTraitNeedMatchesSelf(program, (*own.sh).sysAlloc, tmpl, &tmplParams, &ty, need0) { return Option::None; };
+                        };
                     };
                     for nd in &res.needs { st.needs.push(clone(nd)); };
                     dRd0 = recordDispatch(&mut st, &res.dispatch);
                     stub = if bc.stubDef >= 0 { defCanonicalName((*own.sh).defs, bc.stubDef) } else { baseTrait.concatStr(" for $Self::").concat(&bc.method) };
                     oneEdge = [DispatchEdge { stub: stub, callee: clone(cname) }];
                     dRd1 = recordDispatch(&mut st, &oneEdge);
-                    if seenCallees.insertBorrowed(&cname) {
-                        blocks.push(FullBlock { id: bid, lines: [callRow(functionOperand(clone(cname)), &noArgs, &noArgs, 0, bid + 1)] });
+                    isNewCallee = if size(&named.extras) = 0 {
+                        seenCallees.insertBorrowed(&cname)
+                    } else {
+                        seenCallees.insert(ghostCalleeDedupKey(&cname, &named.extras))
+                    };
+                    if isNewCallee {
+                        blocks.push(FullBlock { id: bid, lines: [callRow(functionOperand(clone(cname)), &noArgs, &named.extras, 0, bid + 1)] });
                         bid = bid + 1;
                     };
                 };
@@ -1054,7 +1393,11 @@ fn transformEnv(program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int,Stri
     return replaceEnvFast(row, mergeEntries(opaque, &entries));
 };
 fn copyContextName(cx: &CopyCx) -> String ~ { return clone(cx.copy); };
-fn liftedCopyName(cx: &CopyCx, n: &String) -> String ~ { return HashMap::lookup(&cx.lifted, n, String::new()); };
+fn liftedCopyName(cx: &CopyCx, n: &String) -> String ~ {
+    lIdx = cx.lifted.lookupIndex(n);
+    if lIdx >= 0 { return clone(*cx.lifted.valueRefAt(lIdx)); };
+    return String::new();
+};
 fn contextType(cx: &CopyCx, n: &String) -> List<Token> ~ { return copyLookup(&cx.types, n); };
 
 struct CopyRowCx { pub fun: &FullFunction, pub bindings: &CopyCx, pub renames: &HashMap<String,String>, pub constants: &HashMap<Int,String> };
@@ -1150,9 +1493,12 @@ fn transformGhost(program: &FullProgram, cx: &CopyRowCx, row: List<Token>, arena
     if wordIs(&row, 1, "function") {
         at = envEnd(&row, 2);
         if at >= 0 && at < size(row) {
-            n = textAt(&row, at);
-            lifted = liftedCopyName(cx.bindings, &n);
-            if !lifted.eqStr("") { row.set(at, name(lifted)); };
+            n = textStrAt(&row, at);
+            lIdx = (*cx.bindings).lifted.lookupIndex(&n);
+            if lIdx >= 0 {
+                lifted = (*cx.bindings).lifted.valueRefAt(lIdx);
+                if !(*lifted).eqStr("") { row.set(at, name(clone(*lifted))); };
+            };
         };
         return ProofRow { row: row, arena: arena };
     };

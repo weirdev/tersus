@@ -1,5 +1,6 @@
 import std::core::types { Option };
 import std::core::storage { listPopValue, listReplace };
+import std::map { findEntryMap };
 import data::ast::ast { AstNode, AstStatement, AstValidation };
 import data::codec::codec { Token, parseInt, utf8Point, isRegionParamName, isLifetimeParamName, isInterfaceParamName, pushIntDigits, stripImplicitRegionArgsStringCow };
 import data::intrinsics::intrinsics { mirIntrinsicFromWord, isWorldReaderIntrinsic };
@@ -8,8 +9,8 @@ import data::defs::defs { DefEntry, DefKind, LangItem, defAt, defCanonicalName, 
 import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord, fnIndex, normalizeProjTypeWithSys, rowIndex };
 import mir::full::read { fieldsEnd, noFunction };
 import mir::full::environments { baseIndex, functionEntry };
-import mir::full::records { EnvEntry, beforeText, envEnd, envNamesOrdered, envStart, keyOrder, orderEntries, payloadSlots, replaceEnv, statementAt };
-import mir::full::tokens { appendTokens, appendTokensInto, integerAt, intToken, interfaceEnd, intsEnd, isRootPackParamAt, isSharedRefAt, lifetimeEnd, name, namesEnd, numberAt, operandEnd, quotedAt, refInnerAt, refPrefixLen, regionEnd, sizeEnd, sliceTokens, textAt, textStrAt, typeEnd, word, wordIs };
+import mir::full::records { EnvEntry, beforeText, envEnd, envEntries, envNamesOrdered, envStart, keyOrder, mergeEntries, orderEntries, payloadSlots, replaceEnv, statementAt };
+import mir::full::tokens { appendTokens, appendTokensInto, integerAt, intToken, interfaceEnd, intsEnd, isRootPackParamAt, isSharedRefAt, lifetimeEnd, name, namesEnd, numberAt, operandEnd, quotedAt, refInnerAt, refPrefixLen, regionEnd, sizeEnd, sliceTokens, textAt, textStrAt, tokenLine, typeEnd, word, wordIs };
 import mir::instances::complete { completeInstances, namedInLocals, namedInType, namedInFields, namedInEnum, instantiateFields };
 import mir::instances::names { instanceNameAt };
 import mir::mono::tokens { MonoBinding, stripAllLifetimesFromName };
@@ -20,7 +21,7 @@ import mir::pack::expand { expandPack };
 import mir::pack::numbers { decimalFits };
 import mir::copies::keys { CloneBoundFn, CopyBinding, CopyInstance, CopyKey, boundCallOf, traitBaseOf, companionCheckOf, concreteKey, copyKeyId, instanceAt, instanceAtIndexed, instanceIndexMap, instanceListIndexMap, nameOf, renderCopyType, typeBigness, withPackBoundCallDefs };
 import mir::copies::keys { CopiesResult, CopyAncestor, CopyCx, CopyMade, CopyNeed, CopyShared, DispatchEdge, appendDispatch, blanketIndexKey, copyFind };
-import mir::copies::transform { ForwardedBoundCall, ResolvedGhostCalls, isForbiddenBoundTraitArgByte, plainCopyHeader, resolveGhostBoundCalls, trailingRegionGenericArity, transformFunction, transformGhostContractFunction };
+import mir::copies::transform { ForwardedBoundCall, ResolvedGhostCalls, headerHasSizeParamName, isForbiddenBoundTraitArgByte, isValidGhostTraitBaseAtom, plainCopyHeader, resolveGhostBoundCalls, resolveGhostTraitCheckCall, splitBalancedTraitArgs, trailingRegionGenericArity, transformFunction, transformGhostContractFunction, trimTraitArgView };
 import mir::copies::finish { finishCopies, finishIndex, retained, usedNames };
 import mir::copies::frame { frameRefusal, frameRefusalLocals };
 import mir::copies::keys { copyGround, copyMentionsPack, sameCopyType };
@@ -30,7 +31,7 @@ import mir::reachability::prune { ReachIndex, buildReachIndex, liveRootsWith, ty
 import mir::mono::functions { MonoKey, monoGeneric, monoSection, monoInstantiateWith, monoRedirectCall, monoKeyCompare, monoReturn };
 
 struct ForwardedFact { pub factIdx: Int, pub rootShape: List<Token> };
-struct GhostElideInfo { pub canElide: Bool, pub bodyBoundCalls: List<ForwardedBoundCall>, pub extraFacts: List<ForwardedFact> };
+struct GhostElideInfo { pub canElide: Bool, pub hasUnmappedEdge: Bool, pub traitCheckImpl: String, pub traitCheckImplDef: Int, pub bodyBoundCalls: List<ForwardedBoundCall>, pub extraFacts: List<ForwardedFact> };
 struct CopySources { pub functions: HashMap<String, Int>, pub bounded: HashMap<String, Int>, pub order: List<String>, pub boundCalls: HashMap<String, Int>, pub checkForImpl: HashMap<String, String>, pub fnDefs: HashMap<String, Int>, pub ghostFns: HashSet<String>, pub lifted: HashSet<String>, pub boundedFactIdxs: HashMap<String, List<Int>>, pub traitImplFns: List<Int>, pub traitDefs: HashMap<String, Int>, pub blanketFns: HashMap<String, List<Int>>, pub sysAlloc: String, pub boxName: String, pub regArity: HashMap<String, Int>, pub cloneBoundFns: HashMap<String, CloneBoundFn>, pub ownershipClone: HashMap<String, String>, pub variantOwners: HashMap<String, String>, pub fnSigTypes: HashMap<String, List<List<Token>>>, pub cloneProvider: String };
 struct CopyBuild { pub done: HashSet<String>, pub facts: List<FullRecord>, pub factIdx: HashMap<String, Int>, pub made: List<CopyMade>, pub dispatch: List<DispatchEdge>, pub arena: List<AstNode>, pub elideCache: HashMap<String, GhostElideInfo>, pub ngCache: HashSet<String>, pub error: String };
 struct RecordableOwner { pub owner: String, pub needs: List<CopyNeed> };
@@ -481,12 +482,21 @@ fn blanketWireTraitMethod(n: &String, traitDefs: &HashMap<String, Int>) -> (Int,
     td = HashMap::lookup(traitDefs, &baseTrait, 0 - 1);
     return (td, method);
 };
-fn pushBoundedFactIdx(m: &mut HashMap<String, List<Int>>, k: &String, fi: Int) -> Int ~ {
-    bfIdx = (*m).lookupIndex(k);
-    if bfIdx >= 0 {
+fn pushIntBucket(m: &mut HashMap<String, List<Int>>, k: &String, fi: Int) -> Int ~ {
+    bfIdx = findEntryMap(m, k);
+    if bfIdx >= 0 && bfIdx < (*m).size() {
         (*(*m).valueMutAt(bfIdx)).push(fi);
     } else {
-        (*m).insert(clone(k), [fi]);
+        (*m).insert(clone(*k), [fi]);
+    };
+    return 0;
+};
+fn pushIntBucketOwned(m: &mut HashMap<String, List<Int>>, k: String, fi: Int) -> Int ~ {
+    bfIdx = findEntryMap(m, &k);
+    if bfIdx >= 0 && bfIdx < (*m).size() {
+        (*(*m).valueMutAt(bfIdx)).push(fi);
+    } else {
+        (*m).insert(k, [fi]);
     };
     return 0;
 };
@@ -779,13 +789,7 @@ fn copySources(program: &FullProgram) -> CopySources ~ {
             };
             if size(&bMethod.bytes) > 0 {
                 bKey = blanketIndexKey(bTraitDef, &bMethod);
-                bIdx = blanketFns.lookupIndex(&bKey);
-                if bIdx >= 0 && bIdx < blanketFns.size() {
-                    bucket = blanketFns.valueMutAt(bIdx);
-                    (*bucket).push(i);
-                } else {
-                    blanketFns.insert(bKey, [i]);
-                };
+                dBk = pushIntBucketOwned(&mut blanketFns, bKey, i);
             };
         };
         names.push(clone(n)); functions.insertIfAbsent(n, i);
@@ -801,7 +805,7 @@ fn copySources(program: &FullProgram) -> CopySources ~ {
     let boundedFactIdxs: HashMap<String, List<Int>> = HashMap::new();
     for fi in 0..size(&program.boundedFacts) {
         bfRec = &get(program.boundedFacts, fi);
-        dBf = pushBoundedFactIdx(&mut boundedFactIdxs, &(*bfRec).name, fi);
+        dBf = pushIntBucket(&mut boundedFactIdxs, &(*bfRec).name, fi);
     };
     dSn = sortStringsInPlace(&mut names);
     boundCalls = defBoundCallMap(&program.defs);
@@ -933,6 +937,10 @@ fn copyUsedAfter(made: &List<CopyMade>, always: &HashSet<String>) -> HashSet<Str
 };
 fn stringListHas(xs: &List<String>, x: &String) -> Bool ~ {
     for s in xs { if s = x { return true; }; };
+    return false;
+};
+fn stringListHasStr<'a>(xs: &List<String>, x: Str<'a>) -> Bool ~ {
+    for s in xs { if s.eqStr(x) { return true; }; };
     return false;
 };
 fn isPackTupleTyTok(ty: &List<Token>) -> Option<String> ~ {
@@ -1324,20 +1332,6 @@ fn failedCopyStep(program: &FullProgram, error: String) -> CopyStep ~ {
 fn emptyElideCache() -> HashMap<String, GhostElideInfo> ~ { return HashMap::new(); };
 struct ElideFrame { pub fnName: String, pub paramMap: HashMap<String, String>, pub inProof: Bool, pub isRoot: Bool };
 struct ElideEdge { pub fromFn: String, pub toFn: String, pub unmapped: Bool };
-fn fnHasIntSizeParams(header: &List<Token>) -> Bool ~ {
-    cRet = intsEnd(header, 3);
-    cEnd = cRet + 2;
-    if wordIs(header, cRet + 1, "some") { cEnd = typeEnd(header, cEnd); };
-    cSizesAt = cEnd + 1;
-    cSzCnt = numberAt(header, cSizesAt);
-    if cSzCnt > 0 {
-        for si in 0..cSzCnt {
-            sp = textAt(header, cSizesAt + 1 + si);
-            if !isRegionParamName(&sp) && !isLifetimeParamName(&sp) { return true; };
-        };
-    };
-    return false;
-};
 fn invTransitiveGenerics(program: &FullProgram, sources: &CopySources, instMap: &HashMap<String, Int>, arena: &List<AstNode>, invByGeneric: &HashMap<String, FullRecord>) -> HashSet<String> ~ {
     let out: HashSet<String> = HashSet::new();
     if HashMap::size(invByGeneric) = 0 { return out; };
@@ -1374,12 +1368,20 @@ fn invTransitiveGenerics(program: &FullProgram, sources: &CopySources, instMap: 
     };
     return out;
 };
-fn typeRangeDisqualifiesElision(ts: &List<Token>, start: Int, end: Int, invGenerics: &HashSet<String>) -> Bool ~ {
+fn typeRangeDisqualifiesElision(ts: &List<Token>, start: Int, end: Int, invGenerics: &HashSet<String>, boundedSizes: &List<String>) -> Bool ~ {
     n = size(ts);
     lim = if end < n { end } else { n };
     if start < 0 || start >= lim { return false; };
     for i in start..lim {
-        if wordIs(ts, i, "array") { return true; };
+        if wordIs(ts, i, "array") {
+            szAt = typeEnd(ts, i + 1);
+            okSym = false;
+            if szAt >= i + 1 && szAt + 1 < lim && wordIs(ts, szAt, "p") {
+                szN = textStrAt(ts, szAt + 1);
+                okSym = !stringListHasStr(boundedSizes, szN);
+            };
+            if !okSym { return true; };
+        };
         if wordIs(ts, i, "named") && i + 1 < lim && HashSet::contains(invGenerics, &get(ts, i + 1).text) {
             return true;
         };
@@ -1472,7 +1474,81 @@ fn isPureReadStdModel(program: &FullProgram, sources: &CopySources, tname: &Stri
         || m.eqStr("seqLast") || m.eqStr("seqLastRef")
         || m.eqStr("sliceFromSeq") || m.eqStr("sliceGet") || m.eqStr("sliceGetRef");
 };
-fn remapBoundTraitSpec(traitName: &String, curParams: &List<String>, curParamMap: &HashMap<String, String>) -> Option<String> ~ {
+fn remapBoundTraitAtom<'a>(atom: Str<'a>, curHeader: &List<Token>, curParams: &List<String>, curParamMap: &HashMap<String, String>, out: &mut String, depth: Int) -> Bool ~ {
+    if depth <= 0 { return false; };
+    s = trimTraitArgView(atom);
+    n = s.bytes.len;
+    if n = 0 { return false; };
+    if n > 5 && s.startsWith("&mut ") {
+        d0 = (*out).pushStrView("&mut ");
+        return remapBoundTraitAtom(s.sub(5, n), curHeader, curParams, curParamMap, out, depth - 1);
+    };
+    if n > 1 && s.get(0) = toByte(38) {
+        inner = s.sub(1, n);
+        if inner.bytes.len = 0 || inner.get(0) = toByte(39) { return false; };
+        d0 = (*out).pushByte(toByte(38));
+        return remapBoundTraitAtom(inner, curHeader, curParams, curParamMap, out, depth - 1);
+    };
+    if n >= 2 && s.get(0) = toByte(40) && s.get(n - 1) = toByte(41) {
+        inner = s.sub(1, n - 1);
+        spansOpt = splitBalancedTraitArgs(inner);
+        if spansOpt is Option::None { return false; };
+        spans = (spansOpt as Option::Some).value;
+        np = size(&spans) / 2;
+        if np < 2 { return false; };
+        d0 = (*out).pushByte(toByte(40));
+        for k in 0..np {
+            if k > 0 { ds = (*out).pushStrView(", "); };
+            lo = get(&spans, k * 2);
+            hi = get(&spans, k * 2 + 1);
+            if lo < 0 || lo >= hi || hi > inner.bytes.len { return false; };
+            if !remapBoundTraitAtom(inner.sub(lo, hi), curHeader, curParams, curParamMap, out, depth - 1) { return false; };
+        };
+        d1 = (*out).pushByte(toByte(41));
+        return true;
+    };
+    if s.get(0) = toByte(39) {
+        if n < 2 { return false; };
+        for ci in 1..n {
+            if isForbiddenBoundTraitArgByte(toInt(s.get(ci))) { return false; };
+        };
+        pView = s.sub(1, n);
+        if !stringListHasStr(curParams, pView) { return false; };
+        pIdx = curParamMap.lookupIndex(&pView);
+        if pIdx < 0 { return false; };
+        d0 = (*out).pushByte(toByte(39));
+        d1 = (*out).pushStr(curParamMap.valueRefAt(pIdx));
+        return true;
+    };
+    lt = s.find(toByte(60), 0);
+    if lt >= n {
+        if !isValidGhostTraitBaseAtom(s, false) { return false; };
+        if stringListHasStr(curParams, s) || headerHasSizeParamName(curHeader, s) { return false; };
+        d0 = (*out).pushStrView(s);
+        return true;
+    };
+    if lt <= 0 || lt + 2 >= n || s.get(n - 1) != toByte(62) { return false; };
+    base = s.sub(0, lt);
+    if !isValidGhostTraitBaseAtom(base, true) || stringListHasStr(curParams, base) || headerHasSizeParamName(curHeader, base) { return false; };
+    inner = s.sub(lt + 1, n - 1);
+    spansOpt = splitBalancedTraitArgs(inner);
+    if spansOpt is Option::None { return false; };
+    spans = (spansOpt as Option::Some).value;
+    np = size(&spans) / 2;
+    if np < 1 { return false; };
+    d0 = (*out).pushStrView(base);
+    d1 = (*out).pushByte(toByte(60));
+    for k in 0..np {
+        if k > 0 { ds = (*out).pushStrView(", "); };
+        lo = get(&spans, k * 2);
+        hi = get(&spans, k * 2 + 1);
+        if lo < 0 || lo >= hi || hi > inner.bytes.len { return false; };
+        if !remapBoundTraitAtom(inner.sub(lo, hi), curHeader, curParams, curParamMap, out, depth - 1) { return false; };
+    };
+    d2 = (*out).pushByte(toByte(62));
+    return true;
+};
+fn remapBoundTraitSpec(traitName: &String, curHeader: &List<Token>, curParams: &List<String>, curParamMap: &HashMap<String, String>) -> Option<String> ~ {
     n = size(&traitName.bytes);
     if n = 0 { return Option::None; };
     lt = traitName.find(toByte(60), 0);
@@ -1483,46 +1559,22 @@ fn remapBoundTraitSpec(traitName: &String, curParams: &List<String>, curParamMap
     if lt <= 0 || lt + 2 >= n || get(&traitName.bytes, n - 1) != toByte(62) { return Option::None; };
     base = traitName.sub(0, lt);
     if base.contains(">") { return Option::None; };
+    inner = traitName.sub(lt + 1, n - 1);
+    spansOpt = splitBalancedTraitArgs(inner);
+    if spansOpt is Option::None { return Option::None; };
+    spans = (spansOpt as Option::Some).value;
+    np = size(&spans) / 2;
+    if np < 1 { return Option::None; };
     out = String { bytes: List::withCapacity(n) };
     d0 = out.pushStrView(base);
     d1 = out.pushByte(toByte(60));
-    pos = lt + 1;
-    end = n - 1;
-    argCount = 0;
-    while pos <= end [{ affirm pos >= lt + 1; affirm pos <= end + 1; }] shrinks (end + 1) - pos {
-        comma = pos;
-        while comma < end && get(&traitName.bytes, comma) != toByte(44) [{ affirm comma >= pos; affirm comma <= end; }] shrinks end - comma {
-            comma = comma + 1;
-        };
-        lo = pos;
-        while lo < comma && get(&traitName.bytes, lo) = toByte(32) [{ affirm lo >= pos; affirm lo <= comma; }] shrinks comma - lo {
-            lo = lo + 1;
-        };
-        hi = comma;
-        while hi > lo && get(&traitName.bytes, hi - 1) = toByte(32) [{ affirm hi >= lo; affirm hi <= comma; }] shrinks hi - lo {
-            hi = hi - 1;
-        };
-        // Bound trait specs from traitSpecOf/typeNameText render bare type params as `'Name`.
-        if hi - lo < 2 || get(&traitName.bytes, lo) != toByte(39) { return Option::None; };
-        for ci in lo + 1..hi {
-            if isForbiddenBoundTraitArgByte(toInt(get(&traitName.bytes, ci))) { return Option::None; };
-        };
-        pName = traitName.slice(lo + 1, hi);
-        if !stringListHas(curParams, &pName) { return Option::None; };
-        pIdx = curParamMap.lookupIndex(&pName);
-        if pIdx < 0 { return Option::None; };
-        if argCount > 0 { d2 = out.pushStrView(", "); };
-        d3 = out.pushByte(toByte(39));
-        d4 = out.pushStr(curParamMap.valueRefAt(pIdx));
-        argCount = argCount + 1;
-        if comma = end {
-            pos = end + 1;
-        } else {
-            pos = comma + 1;
-            if pos = end { return Option::None; };
-        };
+    for k in 0..np {
+        if k > 0 { d2 = out.pushStrView(", "); };
+        lo = get(&spans, k * 2);
+        hi = get(&spans, k * 2 + 1);
+        if lo < 0 || lo >= hi || hi > inner.bytes.len { return Option::None; };
+        if !remapBoundTraitAtom(inner.sub(lo, hi), curHeader, curParams, curParamMap, &mut out, 14) { return Option::None; };
     };
-    if argCount = 0 { return Option::None; };
     d5 = out.pushByte(toByte(62));
     return Option::Some { value: out };
 };
@@ -1532,6 +1584,7 @@ fn elideAddTarget(
     instMap: &HashMap<String, Int>,
     ngCache: &HashSet<String>,
     curFnName: &String,
+    curHeader: &List<Token>,
     curParams: &List<String>,
     curParamMap: &HashMap<String, String>,
     tname: &String,
@@ -1549,7 +1602,7 @@ fn elideAddTarget(
         if !stringListHas(curParams, &bv.param) { return false; };
         pIdx = curParamMap.lookupIndex(&bv.param);
         if pIdx < 0 { return false; };
-        remappedTraitOpt = remapBoundTraitSpec(&bv.traitName, curParams, curParamMap);
+        remappedTraitOpt = remapBoundTraitSpec(&bv.traitName, curHeader, curParams, curParamMap);
         if remappedTraitOpt is Option::None { return false; };
         remappedTrait = (remappedTraitOpt as Option::Some).value;
         rp = curParamMap.valueRefAt(pIdx);
@@ -1573,7 +1626,9 @@ fn elideAddTarget(
         };
         typeArgs = [];
         for arg in &iv.args {
-            if wordIs(arg, 0, "size") { return false; };
+            if wordIs(arg, 0, "size") {
+                if !(size(arg) = 3 && (wordIs(arg, 1, "c") || wordIs(arg, 1, "p"))) { return false; };
+            };
             if wordIs(arg, 0, "type") { typeArgs.push(clone(arg)); };
         };
         if size(&typeArgs) != size(&cParams) { return false; };
@@ -1614,6 +1669,7 @@ fn analyzeProofRow(
     row: &List<Token>,
     curEnvFns: &HashMap<String, String>,
     curFnName: &String,
+    curHeader: &List<Token>,
     curParams: &List<String>,
     curParamMap: &HashMap<String, String>,
     pending: &mut List<ElideFrame>,
@@ -1643,12 +1699,12 @@ fn analyzeProofRow(
     for ni in 0..pns.size() {
         if ni < pns.size() {
             nm = pns.elementRef(ni);
-            if !elideAddTarget(program, sources, instMap, ngCache, curFnName, curParams, curParamMap, nm, true, false, pending, edges, seenBodyBc, bodyBoundCalls, proofBcKeys) {
+            if !elideAddTarget(program, sources, instMap, ngCache, curFnName, curHeader, curParams, curParamMap, nm, true, false, pending, edges, seenBodyBc, bodyBoundCalls, proofBcKeys) {
                 return false;
             };
             eIdx = curEnvFns.lookupIndex(nm);
             if eIdx >= 0 {
-                if !elideAddTarget(program, sources, instMap, ngCache, curFnName, curParams, curParamMap, curEnvFns.valueRefAt(eIdx), true, true, pending, edges, seenBodyBc, bodyBoundCalls, proofBcKeys) {
+                if !elideAddTarget(program, sources, instMap, ngCache, curFnName, curHeader, curParams, curParamMap, curEnvFns.valueRefAt(eIdx), true, true, pending, edges, seenBodyBc, bodyBoundCalls, proofBcKeys) {
                     return false;
                 };
             };
@@ -1665,7 +1721,7 @@ fn analyzeProofRow(
                     if eend > eat + 1 {
                         if eat < size(row) && HashSet::contains(&pns, &get(row, eat).text) && eend = eat + 4 && wordIs(row, eat + 1, "const") && wordIs(row, eat + 2, "fn") {
                             tn = textAt(row, eat + 3);
-                            if !elideAddTarget(program, sources, instMap, ngCache, curFnName, curParams, curParamMap, &tn, true, true, pending, edges, seenBodyBc, bodyBoundCalls, proofBcKeys) {
+                            if !elideAddTarget(program, sources, instMap, ngCache, curFnName, curHeader, curParams, curParamMap, &tn, true, true, pending, edges, seenBodyBc, bodyBoundCalls, proofBcKeys) {
                                 return false;
                             };
                         };
@@ -1706,6 +1762,13 @@ fn remapFactShape(shape: &List<Token>, paramMap: &HashMap<String, String>) -> Op
     };
     return Option::Some { value: out };
 };
+fn shapeHasSizeParam(shape: &List<Token>) -> Bool ~ {
+    n = size(shape);
+    for i in 0..n {
+        if wordIs(shape, i, "p") && i > 0 && i + 1 < n { return true; };
+    };
+    return false;
+};
 fn analyzeCalleeFacts(
     program: &FullProgram,
     sources: &CopySources,
@@ -1713,7 +1776,7 @@ fn analyzeCalleeFacts(
     curFnName: &String,
     fun: &FullFunction,
     curParamMap: &HashMap<String, String>,
-    fkey: &String,
+    curBoundedSizes: &List<String>,
     seenExtraFacts: &mut HashSet<String>,
     extraFacts: &mut List<ForwardedFact>
 ) -> Bool ~ {
@@ -1731,6 +1794,7 @@ fn analyzeCalleeFacts(
                 if fEnd <= 2 { return false; };
                 fShape = sliceTokens(fts, 2, fEnd);
                 if !copyMentionsPack(&fShape) {
+                    if size(curBoundedSizes) > 0 && shapeHasSizeParam(&fShape) { return false; };
                     if !factTypeOccurs(fun, &fShape) { return false; };
                     for role in 0..3 {
                         rc = textStrAt(fts, fEnd + 2 + 2 * role);
@@ -1742,9 +1806,10 @@ fn analyzeCalleeFacts(
                     };
                     remapped = remapFactShape(&fShape, curParamMap);
                     if remapped is Option::None { return false; };
-                    efKey = String::fromInt(factI).concatStr("|").concat(fkey);
+                    rShape = (remapped as Option::Some).value;
+                    efKey = String::fromInt(factI).concatStr("|").concat(tokenLine(&rShape));
                     if seenExtraFacts.insert(efKey) {
-                        extraFacts.push(ForwardedFact { factIdx: factI, rootShape: (remapped as Option::Some).value });
+                        extraFacts.push(ForwardedFact { factIdx: factI, rootShape: rShape });
                     };
                 };
             };
@@ -1753,15 +1818,176 @@ fn analyzeCalleeFacts(
     return true;
 };
 fn noElideInfo() -> GhostElideInfo ~ {
-    return GhostElideInfo { canElide: false, bodyBoundCalls: [], extraFacts: [] };
+    return GhostElideInfo { canElide: false, hasUnmappedEdge: false, traitCheckImpl: String::new(), traitCheckImplDef: 0 - 1, bodyBoundCalls: [], extraFacts: [] };
 };
-fn analyzeGhostBodyElision(
+fn traitCheckSimpleWrapperTarget(
     program: &FullProgram,
+    library: &HashSet<String>,
     sources: &CopySources,
     instMap: &HashMap<String, Int>,
     arena: &List<AstNode>,
     retainedSet: &HashSet<String>,
     invGenerics: &HashSet<String>,
+    fnName: &String,
+    fun: &FullFunction,
+    curParams: &List<String>
+) -> Int ~ {
+    if !HashSet::contains(library, fnName) || !HashSet::contains(&sources.ghostFns, fnName) || !HashSet::contains(retainedSet, fnName) {
+        return 0 - 1;
+    };
+    if size(&fun.loops) > 0 || hasMayDiverge(fun, arena) || fnHasDisqualifyingModelAttr(fun, true) {
+        return 0 - 1;
+    };
+    tcDid = if fun.defId >= 0 { fun.defId } else { HashMap::lookup(&sources.fnDefs, fnName, 0 - 1) };
+    if tcDid < 0 || tcDid >= size(&program.defs) { return 0 - 1; };
+    kd = defAt(&program.defs, tcDid);
+    if kd.kind != DefKind::TraitCheck || kd.targetDef < 0 || kd.targetDef >= size(&program.defs) { return 0 - 1; };
+    implName = defCanonicalName(&program.defs, kd.targetDef);
+    if size(&implName.bytes) = 0 || !HashSet::contains(library, &implName) || !HashSet::contains(&sources.ghostFns, &implName) {
+        return 0 - 1;
+    };
+    implFi = HashMap::lookup(&sources.functions, &implName, 0 - 1);
+    if implFi < 0 || implFi >= size(&program.functions) { return 0 - 1; };
+    implFn = get(&program.functions, implFi);
+    if fnHasDisqualifyingModelAttr(implFn, true) || hasMayDiverge(implFn, arena) { return 0 - 1; };
+    implBi = HashMap::lookup(&sources.bounded, &implName, 0 - 1);
+    tcBi = HashMap::lookup(&sources.bounded, fnName, 0 - 1);
+    if implBi < 0 || implBi >= size(&program.bounded) || tcBi < 0 || tcBi >= size(&program.bounded) || !HashSet::contains(retainedSet, &implName) {
+        return 0 - 1;
+    };
+    if size(copyTypeParams(implFn)) != size(curParams) { return 0 - 1; };
+    tcRec = &get(program.bounded, tcBi);
+    imRec = &get(program.bounded, implBi);
+    if size(boundedLifted(tcRec)) > 0 || size(boundedLifted(imRec)) > 0 { return 0 - 1; };
+    tcSz = copyNamesAt(&(*tcRec).tokens, 2);
+    imSz = copyNamesAt(&(*imRec).tokens, 2);
+    if size(&tcSz) != size(&imSz) { return 0 - 1; };
+    let rootKeptLocals: HashSet<Int> = HashSet::new();
+    rootKeptLocals.insert(0);
+    pCount = numberAt(&fun.header, 3);
+    if pCount > 0 {
+        for pi in 0..pCount {
+            pid = integerAt(&fun.header, 4 + pi);
+            if pid is Option::Some { rootKeptLocals.insert((pid as Option::Some).value); };
+        };
+    };
+    for d in &fun.locals {
+        lid = integerAt(&d.tokens, 1).unwrapOr(0);
+        if !HashSet::contains(&rootKeptLocals, &lid) {
+            lStart = if wordIs(&d.tokens, 3, "some") { 5 } else { 4 };
+            if typeRangeDisqualifiesElision(&d.tokens, lStart, size(&d.tokens), invGenerics, &tcSz) { return 0 - 1; };
+        };
+    };
+    callCount = 0;
+    for b in &fun.blocks {
+        for row in &b.lines {
+            w0 = textStrAt(row, 0);
+            if w0.same("assumes") || w0.same("assignref") || w0.same("ghost") { return 0 - 1; };
+            if w0.same("assign") || w0.same("peek") {
+                if wordIs(row, 2, "packclosure") || wordIs(row, 2, "clone") || rowHasConstFnFrom(row, 2) { return 0 - 1; };
+                if wordIs(row, 2, "listop") && size(row) > 3 {
+                    opw = textStrAt(row, 3);
+                    if opw.same("blockCast") || opw.same("swapRef") || opw.same("spawnTask") { return 0 - 1; };
+                    opOpt = mirIntrinsicFromWord(&get(row, 3).text);
+                    if opOpt is Option::Some && isWorldReaderIntrinsic((opOpt as Option::Some).value, true) { return 0 - 1; };
+                };
+            } else if w0.same("call") {
+                if !(wordIs(row, 1, "const") && wordIs(row, 2, "fn")) || size(row) < 5 || rowHasConstFnFrom(row, 5) { return 0 - 1; };
+                callee = textAt(row, 3);
+                instOpt = instanceAtIndexed(program, instMap, &callee);
+                if instOpt is Option::None { return 0 - 1; };
+                iv = (instOpt as Option::Some).value;
+                if iv.isBuiltin || iv.function != implName { return 0 - 1; };
+                tArgs = [];
+                for arg in &iv.args {
+                    if wordIs(arg, 0, "size") {
+                        if !(size(arg) = 3 && (wordIs(arg, 1, "c") || wordIs(arg, 1, "p"))) { return 0 - 1; };
+                    };
+                    if wordIs(arg, 0, "type") { tArgs.push(clone(arg)); };
+                };
+                if size(&tArgs) != size(curParams) { return 0 - 1; };
+                for ai in 0..size(curParams) {
+                    arg = get(&tArgs, ai);
+                    if !(wordIs(arg, 0, "type") && size(arg) = 4 && wordIs(arg, 1, "param") && wordIs(arg, 3, "type") && textStrAt(arg, 2).sameString(get(curParams, ai))) {
+                        return 0 - 1;
+                    };
+                };
+                callCount = callCount + 1;
+            } else if rowHasConstFnFrom(row, 1) {
+                return 0 - 1;
+            };
+        };
+    };
+    if callCount != 1 { return 0 - 1; };
+    return kd.targetDef;
+};
+fn tryMemoizedElideCallee(
+    elideCache: &HashMap<String, GhostElideInfo>,
+    fnName: &String,
+    curHeader: &List<Token>,
+    curParams: &List<String>,
+    curParamMap: &HashMap<String, String>,
+    inProof: Bool,
+    seenBodyBc: &mut HashSet<String>,
+    bodyBoundCalls: &mut List<ForwardedBoundCall>,
+    proofBcKeys: &mut HashSet<String>,
+    seenExtraFacts: &mut HashSet<String>,
+    extraFacts: &mut List<ForwardedFact>
+) -> Bool ~ {
+    ceIdx = elideCache.lookupIndex(fnName);
+    if ceIdx < 0 { return false; };
+    cached = elideCache.valueRefAt(ceIdx);
+    if !(*cached).canElide || (*cached).hasUnmappedEdge || size(&(*cached).traitCheckImpl.bytes) > 0 { return false; };
+    for cp in curParams {
+        if curParamMap.lookupIndex(cp) < 0 { return false; };
+    };
+    for ef in &(*cached).extraFacts {
+        if remapFactShape(&ef.rootShape, curParamMap) is Option::None { return false; };
+    };
+    for bc in &(*cached).bodyBoundCalls {
+        if curParamMap.lookupIndex(&bc.rootParam) < 0 { return false; };
+        if remapBoundTraitSpec(&bc.traitName, curHeader, curParams, curParamMap) is Option::None { return false; };
+    };
+    for ef in &(*cached).extraFacts {
+        rfOpt = remapFactShape(&ef.rootShape, curParamMap);
+        if rfOpt is Option::Some {
+            rShape = (rfOpt as Option::Some).value;
+            efKey = String::fromInt(ef.factIdx).concatStr("|").concat(tokenLine(&rShape));
+            if (*seenExtraFacts).insert(efKey) {
+                (*extraFacts).push(ForwardedFact { factIdx: ef.factIdx, rootShape: rShape });
+            };
+        };
+    };
+    for bc in &(*cached).bodyBoundCalls {
+        rpIdx = curParamMap.lookupIndex(&bc.rootParam);
+        rtOpt = remapBoundTraitSpec(&bc.traitName, curHeader, curParams, curParamMap);
+        if rpIdx >= 0 && rtOpt is Option::Some {
+            rp = curParamMap.valueRefAt(rpIdx);
+            rt = (rtOpt as Option::Some).value;
+            bck = elideBoundCallKey(rp, &rt, &bc.method);
+            if inProof {
+                (*proofBcKeys).insert(bck);
+            } else if (*seenBodyBc).insert(bck) {
+                (*bodyBoundCalls).push(ForwardedBoundCall {
+                    rootParam: clone(*rp),
+                    traitName: rt,
+                    method: clone(bc.method),
+                    stubDef: bc.stubDef
+                });
+            };
+        };
+    };
+    return true;
+};
+fn analyzeGhostBodyElision(
+    program: &FullProgram,
+    library: &HashSet<String>,
+    sources: &CopySources,
+    instMap: &HashMap<String, Int>,
+    arena: &List<AstNode>,
+    retainedSet: &HashSet<String>,
+    invGenerics: &HashSet<String>,
+    elideCache: &HashMap<String, GhostElideInfo>,
     root: &String,
     ngCache: &mut HashSet<String>
 ) -> GhostElideInfo ~ {
@@ -1775,6 +2001,11 @@ fn analyzeGhostBodyElision(
         if rp.startsWith("..") { return noElideInfo(); };
         rootParamMap.insert(clone(rp), clone(rp));
     };
+    if rootFn.meta.kind = FnKind::TraitCheck {
+        tcImplDef = traitCheckSimpleWrapperTarget(program, library, sources, instMap, arena, retainedSet, invGenerics, root, rootFn, &rootParams);
+        if tcImplDef < 0 { return noElideInfo(); };
+        return GhostElideInfo { canElide: true, hasUnmappedEdge: false, traitCheckImpl: defCanonicalName(&program.defs, tcImplDef), traitCheckImplDef: tcImplDef, bodyBoundCalls: [], extraFacts: [] };
+    };
     let visited: HashSet<String> = HashSet::new();
     let visitedFns: HashSet<String> = HashSet::new();
     let tainted: HashSet<String> = HashSet::new();
@@ -1785,6 +2016,8 @@ fn analyzeGhostBodyElision(
     let extraFacts: List<ForwardedFact> = [];
     let seenExtraFacts: HashSet<String> = HashSet::new();
     let edges: List<ElideEdge> = [];
+    checkedEdges = 0;
+    anyUnmappedEdge = false;
     let pending: List<ElideFrame> = [ElideFrame { fnName: clone(*root), paramMap: rootParamMap, inProof: false, isRoot: true }];
     visits = 0;
     while size(&pending) > 0 ~ {
@@ -1801,22 +2034,25 @@ fn analyzeGhostBodyElision(
                 tainted.insertBorrowed(&frame.fnName);
             };
             visits = visits + 1;
-            if visits > 64 { return noElideInfo(); };
+            if visits > 1024 { return noElideInfo(); };
             if fun.meta.kind = FnKind::TraitStub || fun.meta.kind = FnKind::TraitCheck || fun.meta.kind = FnKind::ExternFn || defIsTraitStub(&program.defs, fun.defId) || fnHasDisqualifyingModelAttr(fun, frame.isRoot) {
                 return noElideInfo();
             };
-            if fnHasIntSizeParams(&fun.header) || hasMayDiverge(fun, arena) {
+            if hasMayDiverge(fun, arena) {
                 return noElideInfo();
             };
-            if !frame.isRoot {
-                if !analyzeCalleeFacts(program, sources, instMap, &frame.fnName, fun, &frame.paramMap, &fkey, &mut seenExtraFacts, &mut extraFacts) {
-                    return noElideInfo();
-                };
-            };
+            let curBoundedSizes: List<String> = [];
             cbi = HashMap::lookup(&sources.bounded, &frame.fnName, 0 - 1);
             if cbi >= 0 && cbi < size(&program.bounded) {
                 cbr = get(&program.bounded, cbi);
-                if size(copyNamesAt(&cbr.tokens, 2)) > 0 || size(boundedLifted(cbr)) > 0 { return noElideInfo(); };
+                if size(boundedLifted(cbr)) > 0 { return noElideInfo(); };
+                if numberAt(&cbr.tokens, 2) > 0 { curBoundedSizes = copyNamesAt(&cbr.tokens, 2); };
+            };
+            if size(&curBoundedSizes) > 0 { tainted.insertBorrowed(&frame.fnName); };
+            if !frame.isRoot {
+                if !analyzeCalleeFacts(program, sources, instMap, &frame.fnName, fun, &frame.paramMap, &curBoundedSizes, &mut seenExtraFacts, &mut extraFacts) {
+                    return noElideInfo();
+                };
             };
             let curEnvFns: HashMap<String, String> = HashMap::new();
             let rootKeptLocals: HashSet<Int> = HashSet::new();
@@ -1855,56 +2091,71 @@ fn analyzeGhostBodyElision(
                 lid = integerAt(&d.tokens, 1).unwrapOr(0);
                 if !frame.isRoot || !HashSet::contains(&rootKeptLocals, &lid) {
                     lStart = if wordIs(&d.tokens, 3, "some") { 5 } else { 4 };
-                    if typeRangeDisqualifiesElision(&d.tokens, lStart, size(&d.tokens), invGenerics) { return noElideInfo(); };
+                    if typeRangeDisqualifiesElision(&d.tokens, lStart, size(&d.tokens), invGenerics, &curBoundedSizes) { return noElideInfo(); };
                 };
             };
             if !frame.isRoot {
                 retAt = intsEnd(&fun.header, 3) + 1;
                 if wordIs(&fun.header, retAt, "some") {
                     retEnd = typeEnd(&fun.header, retAt + 1);
-                    if typeRangeDisqualifiesElision(&fun.header, retAt + 1, retEnd, invGenerics) { return noElideInfo(); };
+                    if typeRangeDisqualifiesElision(&fun.header, retAt + 1, retEnd, invGenerics, &curBoundedSizes) { return noElideInfo(); };
                 };
-                if !analyzeProofRow(program, sources, instMap, arena, ngCache, &fun.spec, &curEnvFns, &frame.fnName, &curParams, &frame.paramMap, &mut pending, &mut edges, &mut seenBodyBc, &mut bodyBoundCalls, &mut proofBcKeys) {
+                if !analyzeProofRow(program, sources, instMap, arena, ngCache, &fun.spec, &curEnvFns, &frame.fnName, &fun.header, &curParams, &frame.paramMap, &mut pending, &mut edges, &mut seenBodyBc, &mut bodyBoundCalls, &mut proofBcKeys) {
                     return noElideInfo();
                 };
-            };
-            for lp in &fun.loops {
-                if !analyzeProofRow(program, sources, instMap, arena, ngCache, &lp.tokens, &curEnvFns, &frame.fnName, &curParams, &frame.paramMap, &mut pending, &mut edges, &mut seenBodyBc, &mut bodyBoundCalls, &mut proofBcKeys) {
-                    return noElideInfo();
+                while checkedEdges < size(&edges) [{ affirm checkedEdges >= 0; }] shrinks size(&edges) - checkedEdges {
+                    if get(&edges, checkedEdges).unmapped { anyUnmappedEdge = true; };
+                    checkedEdges = checkedEdges + 1;
                 };
             };
-            for b in &fun.blocks {
-                for row in &b.lines {
-                    w0 = textStrAt(row, 0);
-                    if w0.same("assumes") || w0.same("assignref") { return noElideInfo(); };
-                    if w0.same("ghost") {
-                        if wordIs(row, 1, "axiom") || wordIs(row, 1, "proof") || wordIs(row, 1, "function") { return noElideInfo(); };
-                        if wordIs(row, 1, "validation") {
-                            if !analyzeProofRow(program, sources, instMap, arena, ngCache, row, &curEnvFns, &frame.fnName, &curParams, &frame.paramMap, &mut pending, &mut edges, &mut seenBodyBc, &mut bodyBoundCalls, &mut proofBcKeys) {
-                                return noElideInfo();
-                            };
-                        };
-                    } else if w0.same("assign") || w0.same("peek") {
-                        if wordIs(row, 2, "packclosure") || wordIs(row, 2, "clone") { return noElideInfo(); };
-                        if wordIs(row, 2, "listop") && size(row) > 3 {
-                            opw = textStrAt(row, 3);
-                            if opw.same("blockCast") || opw.same("swapRef") || opw.same("spawnTask") { return noElideInfo(); };
-                            opOpt = mirIntrinsicFromWord(&get(row, 3).text);
-                            if opOpt is Option::Some && isWorldReaderIntrinsic((opOpt as Option::Some).value, true) { return noElideInfo(); };
-                        };
-                        if rowHasConstFnFrom(row, 2) { return noElideInfo(); };
-                    } else if w0.same("switch") {
-                        if rowHasConstFnFrom(row, 1) { return noElideInfo(); };
-                    } else if w0.same("call") {
-                        if !(wordIs(row, 1, "const") && wordIs(row, 2, "fn")) || size(row) < 5 { return noElideInfo(); };
-                        if rowHasConstFnFrom(row, 5) { return noElideInfo(); };
-                        callee = textAt(row, 3);
-                        if !elideAddTarget(program, sources, instMap, ngCache, &frame.fnName, &curParams, &frame.paramMap, &callee, frame.inProof, true, &mut pending, &mut edges, &mut seenBodyBc, &mut bodyBoundCalls, &mut proofBcKeys) {
-                            return noElideInfo();
-                        };
-                    } else if rowHasConstFnFrom(row, 1) {
+            skipBody = false;
+            if !frame.isRoot && !anyUnmappedEdge {
+                skipBody = tryMemoizedElideCallee(elideCache, &frame.fnName, &fun.header, &curParams, &frame.paramMap, frame.inProof, &mut seenBodyBc, &mut bodyBoundCalls, &mut proofBcKeys, &mut seenExtraFacts, &mut extraFacts);
+            };
+            if skipBody { tainted.insertBorrowed(&frame.fnName); };
+            if !skipBody {
+                for lp in &fun.loops {
+                    if !analyzeProofRow(program, sources, instMap, arena, ngCache, &lp.tokens, &curEnvFns, &frame.fnName, &fun.header, &curParams, &frame.paramMap, &mut pending, &mut edges, &mut seenBodyBc, &mut bodyBoundCalls, &mut proofBcKeys) {
                         return noElideInfo();
                     };
+                };
+                for b in &fun.blocks {
+                    for row in &b.lines {
+                        w0 = textStrAt(row, 0);
+                        if w0.same("assumes") || w0.same("assignref") { return noElideInfo(); };
+                        if w0.same("ghost") {
+                            if wordIs(row, 1, "axiom") || wordIs(row, 1, "proof") || wordIs(row, 1, "function") { return noElideInfo(); };
+                            if wordIs(row, 1, "validation") {
+                                if !analyzeProofRow(program, sources, instMap, arena, ngCache, row, &curEnvFns, &frame.fnName, &fun.header, &curParams, &frame.paramMap, &mut pending, &mut edges, &mut seenBodyBc, &mut bodyBoundCalls, &mut proofBcKeys) {
+                                    return noElideInfo();
+                                };
+                            };
+                        } else if w0.same("assign") || w0.same("peek") {
+                            if wordIs(row, 2, "packclosure") || wordIs(row, 2, "clone") { return noElideInfo(); };
+                            if wordIs(row, 2, "listop") && size(row) > 3 {
+                                opw = textStrAt(row, 3);
+                                if opw.same("blockCast") || opw.same("swapRef") || opw.same("spawnTask") { return noElideInfo(); };
+                                opOpt = mirIntrinsicFromWord(&get(row, 3).text);
+                                if opOpt is Option::Some && isWorldReaderIntrinsic((opOpt as Option::Some).value, true) { return noElideInfo(); };
+                            };
+                            if rowHasConstFnFrom(row, 2) { return noElideInfo(); };
+                        } else if w0.same("switch") {
+                            if rowHasConstFnFrom(row, 1) { return noElideInfo(); };
+                        } else if w0.same("call") {
+                            if !(wordIs(row, 1, "const") && wordIs(row, 2, "fn")) || size(row) < 5 { return noElideInfo(); };
+                            if rowHasConstFnFrom(row, 5) { return noElideInfo(); };
+                            callee = textAt(row, 3);
+                            if !elideAddTarget(program, sources, instMap, ngCache, &frame.fnName, &fun.header, &curParams, &frame.paramMap, &callee, frame.inProof, true, &mut pending, &mut edges, &mut seenBodyBc, &mut bodyBoundCalls, &mut proofBcKeys) {
+                                return noElideInfo();
+                            };
+                        } else if rowHasConstFnFrom(row, 1) {
+                            return noElideInfo();
+                        };
+                    };
+                };
+                while checkedEdges < size(&edges) [{ affirm checkedEdges >= 0; }] shrinks size(&edges) - checkedEdges {
+                    if get(&edges, checkedEdges).unmapped { anyUnmappedEdge = true; };
+                    checkedEdges = checkedEdges + 1;
                 };
             };
         };
@@ -1934,7 +2185,7 @@ fn analyzeGhostBodyElision(
             };
         };
     };
-    return GhostElideInfo { canElide: true, bodyBoundCalls: bodyBoundCalls, extraFacts: extraFacts };
+    return GhostElideInfo { canElide: true, hasUnmappedEdge: anyUnmappedEdge, traitCheckImpl: String::new(), traitCheckImplDef: 0 - 1, bodyBoundCalls: bodyBoundCalls, extraFacts: extraFacts };
 };
 fn appendExtraFacts(program: &FullProgram, cx: &CopyCx, extraFacts: &List<ForwardedFact>, factRows: List<FullRecord>) -> List<FullRecord> ~ {
     for ef in extraFacts {
@@ -1980,13 +2231,26 @@ fn finishGhostElided(
             needs.push(CopyNeed { key: CopyKey { defId: HashMap::lookup(&sources.fnDefs, &cn, 0 - 1), function: cn, ..clone(*key) }, chain: clone(cx.chain) });
         };
     };
+    implCopyName = String::new();
+    origDefId = if key.defId >= 0 { key.defId } else { HashMap::lookup(&sources.fnDefs, &key.function, 0 - 1) };
+    if origDefId >= 0 && origDefId < size(&program.defs) {
+        kd = defAt(&program.defs, origDefId);
+        if kd.kind = DefKind::TraitCheck && kd.targetDef >= 0 {
+            origImplName = defCanonicalName(&program.defs, kd.targetDef);
+            if size(&origImplName.bytes) > 0 {
+                implKey = CopyKey { defId: kd.targetDef, function: clone(origImplName), types: clone(key.types), sizes: clone(key.sizes) };
+                implCopyName = nameOf((*cx.sh).named, &implKey);
+            };
+        };
+    };
     facts = copyBodyFacts(program, sources, cx, key, lifted, needs);
     if !facts.error.eqStr("") { return failedCopyStep(program, facts.error); };
     factRows = appendExtraFacts(program, cx, &elideInfo.extraFacts, facts.rows);
-    return CopyStep { facts: factRows, made: CopyMade { generic: clone(key.function), implCopyName: String::new(), fun: copied.fun, lifted: [], liftedOrigNames: [] }, needs: facts.needs, dispatch: copied.dispatch, arena: copied.arena, error: String::new() };
+    return CopyStep { facts: factRows, made: CopyMade { generic: clone(key.function), implCopyName: implCopyName, fun: copied.fun, lifted: [], liftedOrigNames: [] }, needs: facts.needs, dispatch: copied.dispatch, arena: copied.arena, error: String::new() };
 };
 fn copyOneElidedWithCx(
     program: &FullProgram,
+    library: &HashSet<String>,
     sources: &CopySources,
     elideInfo: &GhostElideInfo,
     generic: &FullFunction,
@@ -1997,8 +2261,15 @@ fn copyOneElidedWithCx(
     header: List<Token>,
     arena: List<AstNode>
 ) -> CopyStep ~ {
+    isTc = size(&elideInfo.traitCheckImpl.bytes) > 0;
     if headerChanged {
-        resolvedCalls = resolveGhostBoundCalls(program, &sources.functions, cx, generic, &header, &elideInfo.bodyBoundCalls);
+        resolvedCalls = if isTc {
+            implKey = CopyKey { defId: elideInfo.traitCheckImplDef, function: clone(elideInfo.traitCheckImpl), types: clone(key.types), sizes: clone(key.sizes) };
+            implCopy = nameOf((*cx.sh).named, &implKey);
+            resolveGhostTraitCheckCall(cx, generic, &header, implKey, implCopy)
+        } else {
+            resolveGhostBoundCalls(program, library, &sources.functions, cx, generic, &header, &elideInfo.bodyBoundCalls)
+        };
         if resolvedCalls is Option::Some {
             return finishGhostElided(program, sources, elideInfo, generic, key, lifted, cx, &header, arena, (resolvedCalls as Option::Some).value);
         };
@@ -2006,7 +2277,13 @@ fn copyOneElidedWithCx(
         bodyFun.header = header;
         return transformCopyFamily(program, program, sources, cx, key, lifted, bodyFun, arena);
     };
-    resolvedCalls = resolveGhostBoundCalls(program, &sources.functions, cx, generic, &generic.header, &elideInfo.bodyBoundCalls);
+    resolvedCalls = if isTc {
+        implKey = CopyKey { defId: elideInfo.traitCheckImplDef, function: clone(elideInfo.traitCheckImpl), types: clone(key.types), sizes: clone(key.sizes) };
+        implCopy = nameOf((*cx.sh).named, &implKey);
+        resolveGhostTraitCheckCall(cx, generic, &generic.header, implKey, implCopy)
+    } else {
+        resolveGhostBoundCalls(program, library, &sources.functions, cx, generic, &generic.header, &elideInfo.bodyBoundCalls)
+    };
     if resolvedCalls is Option::Some {
         return finishGhostElided(program, sources, elideInfo, generic, key, lifted, cx, &generic.header, arena, (resolvedCalls as Option::Some).value);
     };
@@ -2014,6 +2291,7 @@ fn copyOneElidedWithCx(
 };
 fn copyOneElided(
     program: &FullProgram,
+    library: &HashSet<String>,
     sources: &CopySources,
     named: &HashMap<String, String>,
     instMap: &HashMap<String, Int>,
@@ -2037,7 +2315,7 @@ fn copyOneElided(
         sysAlloc: &sources.sysAlloc, boxName: &sources.boxName, regArity: &sources.regArity, cloneBoundFns: &sources.cloneBoundFns, ownershipClone: &sources.ownershipClone, variantOwners: &sources.variantOwners, fnSigTypes: &sources.fnSigTypes, cloneProvider: &sources.cloneProvider
     };
     ghostCx = CopyCx { sh: &ghostSh, types: ph.types, sizes: sizeArgs, lifted: HashMap::new(), copy: copy, chain: chain, blockTypes: HashMap::new(), localTypes: HashMap::new() };
-    return copyOneElidedWithCx(program, sources, elideInfo, generic, key, lifted, &ghostCx, ph.headerChanged, ph.header, arena);
+    return copyOneElidedWithCx(program, library, sources, elideInfo, generic, key, lifted, &ghostCx, ph.headerChanged, ph.header, arena);
 };
 fn copyOne(program: &FullProgram, library: &HashSet<String>, sources: &CopySources, named: &HashMap<String, String>, instMap: &HashMap<String, Int>, retainedSet: &HashSet<String>, invGenerics: &HashSet<String>, need: &CopyNeed, arena: List<AstNode>, elideCache: &mut HashMap<String, GhostElideInfo>, ngCache: &mut HashSet<String>) -> CopyStep ~ {
     key = clone(need.key); f = &key.function; copy = nameOf(named, &key);
@@ -2064,17 +2342,17 @@ fn copyOne(program: &FullProgram, library: &HashSet<String>, sources: &CopySourc
     for i in 0..ns { sizeArgs.push(CopyBinding { name: clone(get(&sizes, i)), tokens: [word(String::fromStr("c")), word(clone(get(&key.sizes, i)))] }); };
     p4t0 = clone((*need).chain); p4t0.push(CopyAncestor { function: clone(*f), bigness: bigness }); chain = p4t0;
     if size(packs) = 0 && size(&lifted) = 0 && HashSet::contains(library, f) && HashSet::contains(&sources.ghostFns, f) && HashSet::contains(retainedSet, f) {
-        eIdx = elideCache.lookupIndex(f);
+        eIdx = findEntryMap(elideCache, f);
         if eIdx < 0 {
-            info = analyzeGhostBodyElision(program, sources, instMap, &arena, retainedSet, invGenerics, f, ngCache);
+            info = analyzeGhostBodyElision(program, library, sources, instMap, &arena, retainedSet, invGenerics, elideCache, f, ngCache);
             if info.canElide {
-                step = copyOneElided(program, sources, named, instMap, &info, generic, &params, &key, &lifted, sizeArgs, copy, chain, arena);
-                elideCache.insert(clone(*f), info);
+                step = copyOneElided(program, library, sources, named, instMap, &info, generic, &params, &key, &lifted, sizeArgs, copy, chain, arena);
+                elideCache.insertAbsent(clone(*f), info);
                 return step;
             };
-            elideCache.insert(clone(*f), info);
+            elideCache.insertAbsent(clone(*f), info);
         } else if (*elideCache.valueRefAt(eIdx)).canElide {
-            return copyOneElided(program, sources, named, instMap, elideCache.valueRefAt(eIdx), generic, &params, &key, &lifted, sizeArgs, copy, chain, arena);
+            return copyOneElided(program, library, sources, named, instMap, elideCache.valueRefAt(eIdx), generic, &params, &key, &lifted, sizeArgs, copy, chain, arena);
         };
     };
     body = if size(packs) >= 1 {
@@ -2322,9 +2600,10 @@ fn recordableOwners(program: &FullProgram, sources: &CopySources) -> List<Record
     for row in &program.ownership {
         needs = [];
         for role in 0..3 {
-            callee = textAt(&row.tokens, 4 + 2 * role);
-            if !callee.eqStr("") && !HashMap::contains(&sources.functions, &callee) {
-                record = instanceAt(program, &callee);
+            callee = textStrAt(&row.tokens, 4 + 2 * role);
+            if !callee.isEmpty() && !sources.functions.contains(&callee) {
+                calleeStr = callee.toString();
+                record = instanceAt(program, &calleeStr);
                 if record is Option::Some {
                     rv = (record as Option::Some).value;
                     if HashMap::contains(&sources.bounded, &rv.function) && HashMap::contains(&sources.functions, &rv.function) {
