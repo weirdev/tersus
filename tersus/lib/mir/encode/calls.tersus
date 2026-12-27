@@ -43,7 +43,7 @@ import mir::encode::types {
 import mir::encode::variants { argumentVariantRequirement, narrowedValueParam, narrowedVariantType, requireNarrowedProofArgs };
 import mir::encode::wire {
     ArenaStepsResult, BuildState, CtorFieldId, EncStep, FnInfo, FnTable, LambdaInfo, LocalInfo, SplitEnv, SplitPayload, StepsResult, StorageInfo, ValidatorSymbol,
-    applyBuiltinStep, applySymStep, assignStep, assumeStep, bindSplitEnv, bindSplitLocal, bindSplitOldLocal, buildFnTable, checkStep, emptyFnInfo, emptySplitEnv, encStep,
+    applyBuiltinStep, applySymStep, assignStep, assumeStep, bindSplitEnv, bindSplitLocal, bindSplitOldLocal, buildFnTable, checkStep, effectiveModelTag, emptyFnInfo, emptySplitEnv, encStep,
     fnTableContains, fnTableIndex, fresh, freshLocal, havocStep, internSymbol, isBoxDerefFn, isFnConstTokens, isStubInTable,
     literalInt, localRef, mayDivergeInBase, operandAt, ownSeenBefore, ownSplitEnv, parseFnInfo, prependCtorFields, sourceSuffix,
     splitAddPayload, splitNameValue, splitTermItems, splitTermView, termRef, validatorSymbol
@@ -2072,8 +2072,9 @@ fn maybeHeldRequiresDefs(
 };
 
 struct ReaderTagStep { pub ok: Bool, pub argRefs: List<ValueRef>, pub state: BuildState };
-fn maybeTagReaderCall(penv: &ProgramEnv, calleeName: &String, argRefs: List<ValueRef>, state: BuildState) -> ReaderTagStep ~ {
-    if !penv.readers.contains(calleeName) {
+fn maybeTagReaderCall(penv: &ProgramEnv, physical: Bool, calleeName: &String, vSym: &String, argRefs: List<ValueRef>, state: BuildState) -> ReaderTagStep ~ {
+    readerSet = if physical { &penv.physReaders } else { &penv.readers };
+    if !readerSet.contains(calleeName) && !readerSet.contains(vSym) {
         return ReaderTagStep { ok: true, argRefs: argRefs, state: state };
     };
     tag = fresh(state);
@@ -2192,7 +2193,8 @@ fn directCall(
     snapLocals = snap.locals;
     snapRefs = snap.refs;
 
-    if !snapState.physical && size(&snapRefs) = 1 && isBoxDerefFn(&penv.storage, validatorSymbol(&penv.checkToImpl, &callee.name)) {
+    vSym = validatorSymbol(&penv.checkToImpl, &callee.name);
+    if !snapState.physical && size(&snapRefs) = 1 && !penv.hardWorldReaders.contains(&callee.name) && !penv.hardWorldReaders.contains(&vSym) && isBoxDerefFn(&penv.storage, &vSym) {
         snapSteps.push(assignStep(dest, get(&snapRefs, 0)));
         return CallProofResult {
             ok: true,
@@ -2293,14 +2295,19 @@ fn directCall(
     // 8. Named function symbol, world-reader tag, and result step (Assign vs ApplyFresh).
     exactEqRes = maybeExactEqSteps(caller, dest, &snapRefs, expState);
     stCall = exactEqRes.state;
-    vSym = validatorSymbol(&penv.checkToImpl, &callee.name);
     namedId = internSymbol(ValidatorSymbol::Call { name: vSym.asStr() }, &mut stCall);
-    tagged = maybeTagReaderCall(penv, &callee.name, snapRefs, stCall);
+    tagged = maybeTagReaderCall(penv, stCall.physical, &callee.name, &vSym, snapRefs, stCall);
     if !tagged.ok { return badCallProof(expExtra, tagged.state); };
     argRefs = tagged.argRefs;
     afterCall = tagged.state;
     resultStep = applySymStep(dest, namedId, argRefs);
-    if size(&callee.specFrom) = 1 {
+    readerSet = if afterCall.physical { &penv.physReaders } else { &penv.readers };
+    if size(&callee.specFrom) = 1
+        && !readerSet.contains(&callee.name)
+        && !readerSet.contains(&vSym)
+        && !penv.staticRefFns.contains(&callee.name)
+        && !penv.staticRefFns.contains(&vSym)
+        && callee.meta.kind != FnKind::ExternFn {
         fromName = get(&callee.specFrom, 0);
         fromLoc = lookupNamedParamLocal(&pNameLocals, fromName);
         if fromLoc is Option::Some {
@@ -2685,16 +2692,16 @@ fn callProof(
         if fi >= 0 && fi < size(&penv.functions.items) && get(penv.functions.items, fi).meta.kind != FnKind::BuiltinWrapper {
             calleeFn = &get(penv.functions.items, fi);
             if !state.physical {
-                mtag = mirModelAttr(&(*calleeFn).meta.attrs);
-                if size(&mtag.bytes) = 0 && isBoxDerefFn(&penv.storage, validatorSymbol(&penv.checkToImpl, &(*calleeFn).name)) {
-                    mtag = String::fromStr("boxDeref");
-                };
-                if size(&mtag.bytes) > 0 && !mtag.eqStr("physicalBridge") {
-                    // Model shortcuts do not use the ordinary argument snapshots.
-                    for p in &(*calleeFn).params {
-                        if narrowedValueParam(calleeFn, p) is Option::Some { return badCallProof(extra, state); };
+                mtag = effectiveModelTag(&penv.storage, &penv.checkToImpl, calleeFn);
+                if size(&mtag.bytes) > 0 && !mtag.eqStr("physicalBridge") && !penv.hardWorldReaders.contains(&(*calleeFn).name) {
+                    vSymM = validatorSymbol(&penv.checkToImpl, &(*calleeFn).name);
+                    if !penv.hardWorldReaders.contains(&vSymM) {
+                        // Model shortcuts do not use the ordinary argument snapshots.
+                        for p in &(*calleeFn).params {
+                            if narrowedValueParam(calleeFn, p) is Option::Some { return badCallProof(extra, state); };
+                        };
+                        return modelCallProof(penv, caller, calleeFn, &mtag, &args, (dest as Option::Some).value, (target as Option::Some).value, extra, state);
                     };
-                    return modelCallProof(penv, caller, calleeFn, &mtag, &args, (dest as Option::Some).value, (target as Option::Some).value, extra, state);
                 };
             };
             rec = reachesNameGraph(&penv.callGraph, caller, &cname, &caller.name);

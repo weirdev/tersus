@@ -11,19 +11,19 @@ import data::meta::meta { LocalKind, FnKind, hasMirModelAttr, mirModelAttr };
 import mir::full::full { FullBlock, FullProgram };
 import mir::full::records { splitNodeRef, EnvEntry, entryAt };
 import mir::pack::proofs { PackTerm, ghostValidationAt };
-import mir::full::tokens { textAt, textStrAt, wordIs, numberAt, integerAt, sliceTokens, typeEnd, operandEnd, rvalueEnd, stepsEnd, word, name, intToken, constantEnd, decimalText };
+import mir::full::tokens { argEnd, textAt, textStrAt, wordIs, numberAt, integerAt, sliceTokens, typeEnd, operandEnd, rvalueEnd, stepsEnd, word, name, intToken, constantEnd, decimalText };
 import mir::instances::names { instanceNameAt };
-import data::defs::defs { DefEntry, defIsFnTrait, defTrait };
+import data::defs::defs { DefEntry, defImplNameForCheckNameMap, defIsFnTrait, defIsGhost, defTrait, parseRegionAllocCall };
 import mir::copies::keys { sameTokens, copyFind };
 import mir::ownership::common { sortedOrder, intAt };
 import mir::encode::wire {
-    StorageInfo, FnInfo, FnTable, LocalInfo, LoopInfo, SplitEnv, constKeyAt, fnTableContains, fnTableIndex, fnTableIndexStr,
-    isFnConstTokens, lookupSplitOldLocal, mayDivergeInBase, parseFnInfo, splitEnvOf, splitListItems, splitNameValue, splitStatementAt,
+    StorageInfo, FnInfo, FnTable, LocalInfo, LoopInfo, SplitEnv, buildFnTable, constKeyAt, effectiveModelTag, fnTableContains, fnTableIndex, fnTableIndexStr,
+    isFnConstTokens, isModelBoxNameStr, isModelSequenceNameStr, isModelSliceNameStr, lookupSplitOldLocal, mayDivergeInBase, parseFnInfo, protocolStorageOf, splitEnvOf, splitListItems, splitNameValue, splitStatementAt,
     splitTermItems, splitTermView, splitValidationAt, splitWithoutAscription
 };
 import mir::encode::types {
     SharedEnvData, TypeTable, TypeDeclInfo, FieldSpec, FieldStep,
-    buildSharedEnvData, splitEnvLookup, typeKey,
+    baseNameOf, baseNameViewStr, buildSharedEnvData, buildTypeTableFiltered, splitEnvLookup, typeKey,
     referenceType, isMutRef, unref, scalarType, listElement, boxContent,
     fieldsOfRef, fieldTypeLookup, fieldPaths, holdsInteriorMut, holdsMutRef, holdsRef, holdsRefStored,
     tupleElemTypes, typeContainsReferences, listHasString
@@ -910,12 +910,15 @@ fn identityCallSourceFor(storage: &StorageInfo, table: &TypeTable, callee: &FnIn
     if !wordIs(arg, 0, "copy") { return absent; };
     return operandLocalTok(arg);
 };
-fn identityCallSource(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, fnInfo: &FnInfo, call: &ParsedCall) -> Option<Int> ~ {
+fn identityCallSource(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, staticRefFns: &HashSet<String>, fnInfo: &FnInfo, call: &ParsedCall) -> Option<Int> ~ {
     let absent: Option<Int> = Option::None;
     if !call.isCall || !call.isDirectFn { return absent; };
+    if staticRefFns.contains(&call.calleeName) { return absent; };
     fi = fnTableIndex(fns, &call.calleeName);
     if fi < 0 || fi >= size(&fns.items) { return absent; };
-    return identityCallSourceFor(storage, table, &get(fns.items, fi), call);
+    callee = &get(fns.items, fi);
+    if (*callee).meta.kind = FnKind::ExternFn { return absent; };
+    return identityCallSourceFor(storage, table, callee, call);
 };
 fn fnHasBorrowStmt(fnInfo: &FnInfo) -> Bool ~ {
     for blk in &fnInfo.blocks {
@@ -966,7 +969,7 @@ fn fnHasTrackedLocal(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo) 
 };
 
 // Matches SelfHostedMir.borrowsAgreed
-fn borrowsAgreed(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, fnInfo: &FnInfo) -> BorrowsAgreedResult ~ {
+fn borrowsAgreed(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, staticRefFns: &HashSet<String>, fnInfo: &FnInfo) -> BorrowsAgreedResult ~ {
     if !fnHasBorrowStmt(fnInfo) {
         return BorrowsAgreedResult { known: HashMap::new(), knownKeys: [], conflicted: HashSet::new() };
     };
@@ -990,7 +993,7 @@ fn borrowsAgreed(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, fnInfo
                 };
             };
             call = parseCallTerm(get(&blk.lines, n - 1));
-            src = identityCallSource(storage, table, fns, fnInfo, &call);
+            src = identityCallSource(storage, table, fns, staticRefFns, fnInfo, &call);
             if (src is Option::Some) { edges.push(BorrowEdge { dest: call.dest, src: (src as Option::Some).value }); };
         };
     };
@@ -1068,7 +1071,7 @@ fn addBorrowSource(sources: HashMap<Int, List<BorrowSource>>, dest: Int, src: Bo
     };
     return sources;
 };
-fn borrowSources(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, fnInfo: &FnInfo) -> HashMap<Int, List<BorrowSource>> ~ {
+fn borrowSources(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, staticRefFns: &HashSet<String>, fnInfo: &FnInfo) -> HashMap<Int, List<BorrowSource>> ~ {
     let sources: HashMap<Int, List<BorrowSource>> = HashMap::new();
     for blk in &fnInfo.blocks {
         n = size(&blk.lines);
@@ -1083,7 +1086,7 @@ fn borrowSources(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, fnInfo
             };
             call = parseCallTerm(get(&blk.lines, n - 1));
             if call.isCall {
-                arg = identityCallSource(storage, table, fns, fnInfo, &call);
+                arg = identityCallSource(storage, table, fns, staticRefFns, fnInfo, &call);
                 src = BorrowSource::Unfollowed;
                 if (arg is Option::Some) { src = BorrowSource::FromLocal { local: (arg as Option::Some).value }; };
                 sources = addBorrowSource(sources, call.dest, src);
@@ -1132,6 +1135,7 @@ fn trackedBorrowsFromAgreed(
     storage: &StorageInfo,
     table: &TypeTable,
     fns: &FnTable,
+    staticRefFns: &HashSet<String>,
     fnInfo: &FnInfo,
     known: HashMap<Int, PlaceVal>,
     knownKeys: &List<Int>
@@ -1139,15 +1143,15 @@ fn trackedBorrowsFromAgreed(
     if size(knownKeys) = 0 {
         return TrackedBorrows { places: known, keys: [] };
     };
-    sources = borrowSources(storage, table, fns, fnInfo);
+    sources = borrowSources(storage, table, fns, staticRefFns, fnInfo);
     keys = [];
     order = sortedOrder(knownKeys);
     for i in &order { keys.push(intAt(knownKeys, i)); };
     return pruneTrackedBorrows(&sources, &fnInfo.params, TrackedBorrows { places: known, keys: keys });
 };
-fn trackedBorrows(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, fnInfo: &FnInfo) -> TrackedBorrows ~ {
-    agreed = borrowsAgreed(storage, table, fns, fnInfo);
-    return trackedBorrowsFromAgreed(storage, table, fns, fnInfo, agreed.known, &agreed.knownKeys);
+fn trackedBorrows(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, staticRefFns: &HashSet<String>, fnInfo: &FnInfo) -> TrackedBorrows ~ {
+    agreed = borrowsAgreed(storage, table, fns, staticRefFns, fnInfo);
+    return trackedBorrowsFromAgreed(storage, table, fns, staticRefFns, fnInfo, agreed.known, &agreed.knownKeys);
 };
 
 // Matches SelfHostedMir.resolveRef
@@ -1368,14 +1372,14 @@ fn classifyAliasLocal(
 };
 
 struct AliasWithConflicted { pub alias: AliasEffects, pub conflicted: HashSet<Int> };
-fn aliasingOfWithConflicted(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, fnInfo: &FnInfo) -> AliasWithConflicted ~ {
+fn aliasingOfWithConflicted(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, staticRefFns: &HashSet<String>, fnInfo: &FnInfo) -> AliasWithConflicted ~ {
     hasBorrow = fnHasBorrowStmt(fnInfo);
     agreed = BorrowsAgreedResult { known: HashMap::new(), knownKeys: [], conflicted: HashSet::new() };
-    if hasBorrow { agreed = borrowsAgreed(storage, table, fns, fnInfo); };
+    if hasBorrow { agreed = borrowsAgreed(storage, table, fns, staticRefFns, fnInfo); };
     agreedKnown = agreed.known;
     agreedKeys = agreed.knownKeys;
     conflicted = agreed.conflicted;
-    borrows = trackedBorrowsFromAgreed(storage, table, fns, fnInfo, agreedKnown, &agreedKeys);
+    borrows = trackedBorrowsFromAgreed(storage, table, fns, staticRefFns, fnInfo, agreedKnown, &agreedKeys);
     sets = AliasLocalSets { unplaced: HashSet::new(), refRoots: HashSet::new(), holders: HashSet::new() };
     for l in &fnInfo.localIds {
         p5i41 = fnInfo.locals.lookupIndex(l);
@@ -1451,8 +1455,8 @@ fn aliasingOfWithConflicted(storage: &StorageInfo, table: &TypeTable, fns: &FnTa
     };
     return AliasWithConflicted { alias: AliasEffects { callChanges: callChanges, ..alias }, conflicted: conflicted };
 };
-fn aliasingOf(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, fnInfo: &FnInfo) -> AliasEffects ~ {
-    return aliasingOfWithConflicted(storage, table, fns, fnInfo).alias;
+fn aliasingOf(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, staticRefFns: &HashSet<String>, fnInfo: &FnInfo) -> AliasEffects ~ {
+    return aliasingOfWithConflicted(storage, table, fns, staticRefFns, fnInfo).alias;
 };
 
 // Matches SelfHostedMir.definitelyAssigned
@@ -2540,10 +2544,13 @@ fn candidateExactPoint(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo
     if size(&unique) = 1 { return unique; };
     return [];
 };
-fn candidateCallPoints(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo, places: &CandidatePlacesState, callee: &FnInfo, args: &List<List<Token>>) -> List<CandidatePoint> ~ {
+fn candidateCallPoints(storage: &StorageInfo, table: &TypeTable, staticRefFns: &HashSet<String>, fnInfo: &FnInfo, places: &CandidatePlacesState, callee: &FnInfo, args: &List<List<Token>>) -> List<CandidatePoint> ~ {
     sources = candidateSources(callee, args);
-    exact = candidateExactPoint(storage, table, fnInfo, places, callee, &sources);
-    if size(&exact) > 0 { return exact; };
+    mayStaticRef = staticRefFns.contains(&callee.name) || callee.meta.kind = FnKind::ExternFn;
+    if !mayStaticRef {
+        exact = candidateExactPoint(storage, table, fnInfo, places, callee, &sources);
+        if size(&exact) > 0 { return exact; };
+    };
     points = [];
     for source in &sources {
         bounded = candidateBounded(fnInfo, places, source.localId);
@@ -2551,7 +2558,7 @@ fn candidateCallPoints(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo
             points.push(CandidatePoint { root: source.localId, known: false, path: [] });
         } else {
             for point in &bounded {
-                if source.scalarIdentity { points.push(clone(point)); }
+                if !mayStaticRef && source.scalarIdentity { points.push(clone(point)); }
                 else { points.push(CandidatePoint { root: point.root, known: false, path: [] }); };
             };
         };
@@ -2910,8 +2917,8 @@ fn candidateInvalidateParam(
     fallback = computeCalleeParamMutSummary(callee, param);
     return candidateInvalidateParamWithSummary(storage, table, fnInfo, state, &roots, &leaves.leaves, unknown, &fallback);
 };
-fn candidateApplyCall(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo, state: CandidatePlacesState, calleeIdx: Int, callee: &FnInfo, call: &ParsedCall, mutSummaries: &HashMap<Int, CalleeParamMutSummary>) -> CandidatePlacesState ~ {
-    points = candidateCallPoints(storage, table, fnInfo, &state, callee, &call.args);
+fn candidateApplyCall(storage: &StorageInfo, table: &TypeTable, staticRefFns: &HashSet<String>, fnInfo: &FnInfo, state: CandidatePlacesState, calleeIdx: Int, callee: &FnInfo, call: &ParsedCall, mutSummaries: &HashMap<Int, CalleeParamMutSummary>) -> CandidatePlacesState ~ {
+    points = candidateCallPoints(storage, table, staticRefFns, fnInfo, &state, callee, &call.args);
     unknown = candidateCallUnknown(fnInfo, &state, &call.args);
     places = state;
     for i in 0..size(&callee.params) {
@@ -2928,26 +2935,26 @@ fn candidateApplyCall(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo,
     };
     return places;
 };
-fn candidateTransferCall(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, fnInfo: &FnInfo, state: CandidatePlacesState, call: &ParsedCall, mutSummaries: &HashMap<Int, CalleeParamMutSummary>) -> CandidatePlacesState ~ {
+fn candidateTransferCall(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, staticRefFns: &HashSet<String>, fnInfo: &FnInfo, state: CandidatePlacesState, call: &ParsedCall, mutSummaries: &HashMap<Int, CalleeParamMutSummary>) -> CandidatePlacesState ~ {
     if !call.isCall || !call.isDirectFn { return state; };
     fi = fnTableIndex(fns, &call.calleeName);
     if fi < 0 || fi >= size(&fns.items) { return state; };
-    return candidateApplyCall(storage, table, fnInfo, state, fi, &get(fns.items, fi), call, mutSummaries);
+    return candidateApplyCall(storage, table, staticRefFns, fnInfo, state, fi, &get(fns.items, fi), call, mutSummaries);
 };
-fn candidateRound(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, fnInfo: &FnInfo) -> CandidatePassResult ~ {
+fn candidateRound(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, staticRefFns: &HashSet<String>, fnInfo: &FnInfo) -> CandidatePassResult ~ {
     sweep = candidateStatementSweep(storage, table, fns, fnInfo);
     if !sweep.ok { return sweep; };
     mutSummaries = buildCalleeMutSummaries(storage, table, fns, fnInfo);
-    return CandidatePassResult { ok: true, places: candidateCallSweep(storage, table, fns, fnInfo, sweep.places, &mutSummaries) };
+    return CandidatePassResult { ok: true, places: candidateCallSweep(storage, table, fns, staticRefFns, fnInfo, sweep.places, &mutSummaries) };
 };
-fn candidateCallSweep(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, fnInfo: &FnInfo, state: CandidatePlacesState, mutSummaries: &HashMap<Int, CalleeParamMutSummary>) -> CandidatePlacesState ~ {
+fn candidateCallSweep(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, staticRefFns: &HashSet<String>, fnInfo: &FnInfo, state: CandidatePlacesState, mutSummaries: &HashMap<Int, CalleeParamMutSummary>) -> CandidatePlacesState ~ {
     places = state;
     for index in candidateBlockOrder(fnInfo) {
         if index >= 0 && index < size(&fnInfo.blocks) {
             blk = get(&fnInfo.blocks, index);
             term = blockTermLine(blk);
             call = parseCallTerm(&term);
-            places = candidateTransferCall(storage, table, fns, fnInfo, places, &call, mutSummaries);
+            places = candidateTransferCall(storage, table, fns, staticRefFns, fnInfo, places, &call, mutSummaries);
         };
     };
     return places;
@@ -3287,7 +3294,7 @@ fn fnCallsMutBorrowedRefs(storage: &StorageInfo, table: &TypeTable, fns: &FnTabl
     };
     return false;
 };
-fn candidatePlaces(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, fnInfo: &FnInfo) -> CandidatePassResult ~ {
+fn candidatePlaces(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, staticRefFns: &HashSet<String>, fnInfo: &FnInfo) -> CandidatePassResult ~ {
     if !fnHasTrackedLocal(storage, table, fnInfo) && !fnHasBorrowOrAssignRef(fnInfo) && !fnCallsMutBorrowedRefs(storage, table, fns, fnInfo) {
         for param in &fnInfo.params {
             if !fnInfo.locals.contains(param) { return candidateRefusal(); };
@@ -3303,7 +3310,7 @@ fn candidatePlaces(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, fnIn
     places = seed.places;
     for count in 0..101 {
         stmt = candidateStatementsFrom(storage, table, fnInfo, clone(places));
-        round = candidateCallSweep(storage, table, fns, fnInfo, stmt, &mutSummaries);
+        round = candidateCallSweep(storage, table, fns, staticRefFns, fnInfo, stmt, &mutSummaries);
         next = candidateCanonicalize(&round, &unstable);
         for ni in 0..next.targets.size() { if ni < next.targets.size() { entry = next.targets.entryRef(ni); if !candidatePathsFit(&(*entry).value) { return candidateRefusal(); }; }; };
         for row in &next.members { if !candidatePathsFit(&row.points) { return candidateRefusal(); }; };
@@ -3528,17 +3535,223 @@ fn isWorldWriterIntrinsic(op: MirIntrinsic) -> Bool [{ }] [{ }] {
         || op is MirIntrinsic::CellBorrowMut
         || op is MirIntrinsic::CellReplace;
 };
-fn readsStatement(includeAlloc: Bool, line: &List<Token>) -> Bool ~ {
+fn statementReadTier(line: &List<Token>) -> Int ~ {
     rvPos = statementRvaluePos(line);
-    if rvPos < 0 || !wordIs(line, rvPos, "listop") || rvPos + 1 >= size(line) { return false; };
+    if rvPos < 0 || !wordIs(line, rvPos, "listop") || rvPos + 1 >= size(line) { return 0; };
     op = mirIntrinsicFromWord(&get(line, rvPos + 1).text);
     if op is Option::Some {
         opv = (op as Option::Some).value;
-        if isWorldReaderIntrinsic(opv, includeAlloc) { return true; };
-        if !includeAlloc && isWorldWriterIntrinsic(opv) { return true; };
-        return false;
+        if isWorldReaderIntrinsic(opv, false) || isWorldWriterIntrinsic(opv) { return 2; };
+        if isWorldReaderIntrinsic(opv, true) { return 1; };
+    };
+    return 0;
+};
+fn buildDropByOwner(prog: &FullProgram) -> HashMap<String, String> ~ {
+    let out: HashMap<String, String> = HashMap::new();
+    for rec in &prog.ownership {
+        if size(&rec.tokens) >= 5 {
+            df = textAt(&rec.tokens, 4);
+            if size(&df.bytes) > 0 { out.insert(clone(rec.name), df); };
+        };
+    };
+    return out;
+};
+fn collectDeclOwnershipFns(table: &TypeTable, byOwner: &HashMap<String, String>, ownerKey: &String, seenTys: &mut HashSet<String>, seenFns: &mut HashSet<String>, out: &mut List<String>) -> Int ~ {
+    di = table.decls.lookupIndex(ownerKey);
+    if di < 0 {
+        baseKey = baseNameOf(ownerKey);
+        if baseKey != ownerKey {
+            di = table.decls.lookupIndex(&baseKey);
+        };
+    };
+    if di < 0 || di >= table.decls.size() { return 0; };
+    decl = table.decls.valueRefAt(di);
+    if (*decl).isStruct {
+        for fi in 0..size(&(*decl).structFields) {
+            if fi < size(&(*decl).structFields) {
+                sf = &get((*decl).structFields, fi);
+                d2 = collectOwnershipFnsInType(table, byOwner, &(*sf).ty, seenTys, seenFns, out);
+            };
+        };
+    } else {
+        for vi in 0..size(&(*decl).enumVariants) {
+            if vi < size(&(*decl).enumVariants) {
+                ev = &get((*decl).enumVariants, vi);
+                for fi in 0..size(&(*ev).fields) {
+                    if fi < size(&(*ev).fields) {
+                        sf = &get((*ev).fields, fi);
+                        d3 = collectOwnershipFnsInType(table, byOwner, &(*sf).ty, seenTys, seenFns, out);
+                    };
+                };
+            };
+        };
+    };
+    return 0;
+};
+fn collectOwnershipFnsInType(table: &TypeTable, byOwner: &HashMap<String, String>, ty: &List<Token>, seenTys: &mut HashSet<String>, seenFns: &mut HashSet<String>, out: &mut List<String>) -> Int ~ {
+    if size(ty) = 0 { return 0; };
+    if wordIs(ty, 0, "ref") || wordIs(ty, 0, "mutref") || wordIs(ty, 0, "sref") || wordIs(ty, 0, "lref") || wordIs(ty, 0, "lmutref") || wordIs(ty, 0, "addr") || wordIs(ty, 0, "block") || wordIs(ty, 0, "blockr") || wordIs(ty, 0, "fn") || wordIs(ty, 0, "fnc") {
+        return 0;
+    };
+    if wordIs(ty, 0, "tuple") {
+        n = numberAt(ty, 1);
+        at = 2;
+        if n > 0 {
+            for i in 0..n {
+                end = typeEnd(ty, at);
+                if end > at {
+                    et = sliceTokens(ty, at, end);
+                    d0 = collectOwnershipFnsInType(table, byOwner, &et, seenTys, seenFns, out);
+                    at = end;
+                };
+            };
+        };
+        return 0;
+    };
+    if wordIs(ty, 0, "array") || wordIs(ty, 0, "uninit") {
+        end = typeEnd(ty, 1);
+        if end > 1 {
+            et = sliceTokens(ty, 1, end);
+            d0 = collectOwnershipFnsInType(table, byOwner, &et, seenTys, seenFns, out);
+        };
+        return 0;
+    };
+    if wordIs(ty, 0, "named") {
+        ownerKey = instanceNameAt(ty, 0);
+        if !seenTys.insertBorrowed(&ownerKey) { return 0; };
+        cfIdx = byOwner.lookupIndex(&ownerKey);
+        if cfIdx < 0 {
+            baseKey = baseNameOf(&ownerKey);
+            if baseKey != ownerKey {
+                cfIdx = byOwner.lookupIndex(&baseKey);
+            };
+        };
+        if cfIdx >= 0 {
+            cfRef = byOwner.valueRefAt(cfIdx);
+            if size(&(*cfRef).bytes) > 0 && seenFns.insertBorrowed(cfRef) {
+                out.push(clone(*cfRef));
+            };
+        };
+        n = numberAt(ty, 2);
+        at = 3;
+        if n > 0 {
+            for i in 0..n {
+                if wordIs(ty, at, "type") {
+                    end = typeEnd(ty, at + 1);
+                    if end > at + 1 {
+                        et = sliceTokens(ty, at + 1, end);
+                        d1 = collectOwnershipFnsInType(table, byOwner, &et, seenTys, seenFns, out);
+                    };
+                };
+                at = argEnd(ty, at);
+            };
+        };
+        return collectDeclOwnershipFns(table, byOwner, &ownerKey, seenTys, seenFns, out);
+    };
+    return 0;
+};
+fn fnTouchesModelStruct(storage: &StorageInfo, fnInfo: &FnInfo) -> Bool ~ {
+    if size(&storage.seqNames) = 0 && size(&storage.boxNames) = 0 && size(&storage.listName.bytes) = 0 && size(&storage.boxName.bytes) = 0 { return false; };
+    for blk in &fnInfo.blocks {
+        for row in &blk.lines {
+            if wordIs(row, 0, "assign") || wordIs(row, 0, "peek") {
+                if wordIs(row, 2, "makedata") {
+                    bn = baseNameViewStr(textStrAt(row, 3));
+                    if isModelSequenceNameStr(storage, bn) || isModelBoxNameStr(storage, bn) || isModelSliceNameStr(storage, bn) {
+                        return true;
+                    };
+                } else if wordIs(row, 2, "readfield") {
+                    oe = operandEnd(row, 3);
+                    fnField = textStrAt(row, oe + 1);
+                    bn = baseNameViewStr(textStrAt(row, oe));
+                    if isModelSequenceNameStr(storage, bn) || isModelBoxNameStr(storage, bn) || (isModelSliceNameStr(storage, bn) && !fnField.same("len")) {
+                        return true;
+                    };
+                } else if wordIs(row, 2, "takefield") {
+                    bn = baseNameViewStr(textStrAt(row, 4));
+                    if isModelSequenceNameStr(storage, bn) || isModelBoxNameStr(storage, bn) || isModelSliceNameStr(storage, bn) {
+                        return true;
+                    };
+                };
+            };
+        };
     };
     return false;
+};
+fn fnIsPhysical(storage: &StorageInfo, modelClosure: &HashSet<String>, physical: Bool, fnInfo: &FnInfo) -> Bool ~ {
+    if physical { return true; };
+    if modelClosure.contains(&fnInfo.name) || hasMirModelAttr(&fnInfo.meta.attrs) { return true; };
+    return fnTouchesModelStruct(storage, fnInfo);
+};
+fn modelClosureNames(storage: &StorageInfo, checkToImpl: &HashMap<String, String>, allFns: &FnTable) -> HashSet<String> ~ {
+    let closure: HashSet<String> = HashSet::new();
+    let work: List<String> = [];
+    for fnInfo in &allFns.items {
+        mtag = effectiveModelTag(storage, checkToImpl, fnInfo);
+        if size(&mtag.bytes) > 0 {
+            closure.insertBorrowed(&fnInfo.name);
+            work.push(clone(fnInfo.name));
+        };
+    };
+    while size(&work) > 0 ~ {
+        cur = clone(get(&work, size(&work) - 1));
+        work.pop();
+        fi = fnTableIndex(allFns, &cur);
+        if fi >= 0 && fi < size(&allFns.items) {
+            f = get(&allFns.items, fi);
+            for blk in &f.blocks {
+                for row in &blk.lines {
+                    if wordIs(row, 0, "call") && wordIs(row, 1, "const") && wordIs(row, 2, "fn") {
+                        cn = textStrAt(row, 3);
+                        if !closure.contains(&cn) && fnTableIndexStr(allFns, cn) >= 0 {
+                            closure.insertBorrowed(&cn);
+                            work.push(cn.toString());
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return closure;
+};
+enum ModelTag {
+    None,
+    PhysicalBridge,
+    LogicalModel
+};
+impl Clone for ModelTag { };
+impl Copy for ModelTag { };
+impl Eq for ModelTag { };
+fn modelTagOfStr(mtag: &String) -> ModelTag [{ }] [{ }] {
+    if size(&mtag.bytes) = 0 { return ModelTag::None; };
+    if mtag.eqStr("physicalBridge") { return ModelTag::PhysicalBridge; };
+    return ModelTag::LogicalModel;
+};
+fn isLogicalAllocBarrier(tag: ModelTag, inHardWorld: Bool) -> Bool [{ }] [{
+    affirm inHardWorld === true => return === false;
+    affirm tag === ModelTag::PhysicalBridge => return === false;
+    affirm tag === ModelTag::None => return === false;
+    affirm inHardWorld === false => tag === ModelTag::LogicalModel => return === true;
+}] {
+    if inHardWorld { return false; };
+    match tag {
+        ModelTag::None => { return false; },
+        ModelTag::PhysicalBridge => { return false; },
+        ModelTag::LogicalModel => { return true; },
+    };
+};
+fn fnIsLogicalAllocBarrier(
+    storage: &StorageInfo,
+    checkToImpl: &HashMap<String, String>,
+    hardWorldReaders: &HashSet<String>,
+    fnInfo: &FnInfo
+) -> Bool [{ }] [{
+    affirm HashSet::contains(hardWorldReaders, fnInfo.name) === true => return === false;
+}] ~ {
+    inHard = hardWorldReaders.contains(&fnInfo.name);
+    mtag = effectiveModelTag(storage, checkToImpl, fnInfo);
+    tag = modelTagOfStr(&mtag);
+    return isLogicalAllocBarrier(tag, inHard);
 };
 fn collectConstantFns(ts: &List<Token>, at: Int, out: List<String>) -> List<String> ~ {
     if at < 0 || at >= size(ts) { return out; };
@@ -3628,41 +3841,123 @@ fn unknownDispatch(defs: &List<DefEntry>, info: &FnInfo, dispatch: &DispatchEnvI
     return false;
 };
 
+fn tokensHaveStaticRef(ts: &List<Token>) -> Bool ~ {
+    for t in ts {
+        if !t.quoted && t.text.eqStr("sref") { return true; };
+    };
+    return false;
+};
+fn fnHasStaticRefType(info: &FnInfo) -> Bool ~ {
+    if info.hasReturn && tokensHaveStaticRef(&info.retType) { return true; };
+    for lid in &info.localIds {
+        li = info.locals.lookupIndex(&lid);
+        if li >= 0 && tokensHaveStaticRef(&(*info.locals.valueRefAt(li)).ty) { return true; };
+    };
+    return false;
+};
+fn statementHasStaticRef(line: &List<Token>) -> Bool ~ {
+    rvPos = statementRvaluePos(line);
+    return rvPos >= 0 && wordIs(line, rvPos, "listop") && rvPos + 1 < size(line) && wordIs(line, rvPos + 1, "staticRef");
+};
+
 struct WorldReaderNode { pub name: String, pub deps: List<String> };
-struct WorldReadersAcc { pub known: HashSet<String>, pub nodes: List<WorldReaderNode> };
+struct WorldReadersAcc { pub hardKnown: HashSet<String>, pub allocOnly: HashSet<String>, pub staticRefKnown: HashSet<String>, pub nodes: List<WorldReaderNode> };
+struct ReaderSets {
+    pub hardWorldReaders: HashSet<String>,
+    pub logicalReaders: HashSet<String>,
+    pub physReaders: HashSet<String>,
+    pub staticRefFns: HashSet<String>
+};
 fn addWorldReaderInfo(
     defs: &List<DefEntry>,
-    sharedData: &List<SharedEnvData>,
+    storage: &StorageInfo,
+    table: &TypeTable,
+    checkToImpl: &HashMap<String, String>,
+    dropByOwner: &HashMap<String, String>,
     fnNames: &HashSet<String>,
-    includeAlloc: Bool,
     info: &FnInfo,
     acc: WorldReadersAcc
 ) -> WorldReadersAcc ~ {
     dispatch = dispatchEnvOf(info);
-    direct = unknownDispatch(defs, info, &dispatch, fnNames) || (!includeAlloc && info.meta.kind = FnKind::ExternFn);
-    if !direct {
+    hardDirect = unknownDispatch(defs, info, &dispatch, fnNames) || info.meta.kind = FnKind::ExternFn;
+    allocDirect = hardDirect;
+    staticRefDirect = hardDirect || fnHasStaticRefType(info);
+    hasAllocTrait = size(&storage.allocTraitName.bytes) > 0;
+    if !hardDirect || !staticRefDirect {
         for blk in &info.blocks {
             n = size(&blk.lines);
             if n > 0 {
                 term = get(&blk.lines, n - 1);
-                if wordIs(term, 0, "call") && !(wordIs(term, 1, "const") && wordIs(term, 2, "fn")) {
-                    direct = true;
+                if wordIs(term, 0, "call") {
+                    if !(wordIs(term, 1, "const") && wordIs(term, 2, "fn")) {
+                        hardDirect = true;
+                        allocDirect = true;
+                        staticRefDirect = true;
+                    } else if !allocDirect && hasAllocTrait && size(term) > 3 {
+                        cn = textStrAt(term, 3);
+                        if cn.startsWith("<@") {
+                            cnStr = cn.toString();
+                            rac = parseRegionAllocCall(&storage.allocTraitName, &cnStr);
+                            if rac.ok && (rac.method.eqStr("alloc") || rac.method.eqStr("resize")) {
+                                allocDirect = true;
+                            };
+                        };
+                    };
                 };
-                if !direct {
+                if !hardDirect || !staticRefDirect {
                     for i in 0..n - 1 {
-                        if readsStatement(includeAlloc, get(&blk.lines, i)) { direct = true; };
+                        line = get(&blk.lines, i);
+                        if !hardDirect {
+                            tier = statementReadTier(line);
+                            if tier = 2 {
+                                hardDirect = true;
+                                allocDirect = true;
+                            } else if tier = 1 {
+                                allocDirect = true;
+                            };
+                        };
+                        if !staticRefDirect && statementHasStaticRef(line) {
+                            staticRefDirect = true;
+                        };
                     };
                 };
             };
         };
     };
-    if direct {
-        acc.known.insertBorrowed(&info.name);
+    if hardDirect {
+        acc.hardKnown.insertBorrowed(&info.name);
+    };
+    if staticRefDirect {
+        acc.staticRefKnown.insertBorrowed(&info.name);
+    };
+    if hardDirect && staticRefDirect {
         return acc;
+    };
+    if !hardDirect && allocDirect {
+        acc.allocOnly.insertBorrowed(&info.name);
     };
     deps = functionsNamed(info);
     for target in &dispatch.targets { deps.push(clone(target)); };
-    acc.nodes.push(WorldReaderNode { name: clone(info.name), deps: deps }); p4t10 = mem::replace(&mut acc.nodes, []); return WorldReadersAcc { known: acc.known, nodes: p4t10 };
+    ci = checkToImpl.lookupIndex(&info.name);
+    if ci >= 0 {
+        vSym = checkToImpl.valueRefAt(ci);
+        if *vSym != info.name {
+            deps.push(clone(*vSym));
+        };
+    };
+    if dropByOwner.size() > 0 && !defIsGhost(defs, info.meta.defId) {
+        let seenDropTys: HashSet<String> = HashSet::new();
+        let seenDropFns: HashSet<String> = HashSet::new();
+        for lid in &info.localIds {
+            if !intListHas(&info.borrowed, lid) || intListHas(&info.mutBorrowed, lid) {
+                li = info.locals.lookupIndex(&lid);
+                if li >= 0 {
+                    dDrop = collectOwnershipFnsInType(table, dropByOwner, &(*info.locals.valueRefAt(li)).ty, &mut seenDropTys, &mut seenDropFns, &mut deps);
+                };
+            };
+        };
+    };
+    acc.nodes.push(WorldReaderNode { name: clone(info.name), deps: deps }); p4t10 = mem::replace(&mut acc.nodes, []); return WorldReadersAcc { hardKnown: acc.hardKnown, allocOnly: acc.allocOnly, staticRefKnown: acc.staticRefKnown, nodes: p4t10 };
 };
 fn closeWorldReaders(initKnown: HashSet<String>, nodes: &List<WorldReaderNode>) -> HashSet<String> ~ {
     known = initKnown;
@@ -3684,44 +3979,119 @@ fn closeWorldReaders(initKnown: HashSet<String>, nodes: &List<WorldReaderNode>) 
     };
     return known;
 };
-fn worldReadersByInfos(defs: &List<DefEntry>, sharedData: &List<SharedEnvData>, infos: &List<FnInfo>, includeAlloc: Bool) -> HashSet<String> ~ {
-    let fnNames: HashSet<String> = HashSet::new();
-    for info in infos {
-        fnNames.insertBorrowed(&info.name);
+fn closeLogicalReaders(
+    initKnown: HashSet<String>,
+    nodes: &List<WorldReaderNode>,
+    barriers: &HashSet<String>,
+    physFns: &HashSet<String>
+) -> HashSet<String> ~ {
+    known = initKnown;
+    changed = true;
+    while changed ~ {
+        changed = false;
+        for node in nodes {
+            if !known.contains(&node.name) && !barriers.contains(&node.name) && !physFns.contains(&node.name) {
+                reached = false;
+                for dep in &node.deps {
+                    if !barriers.contains(dep) && known.contains(dep) { reached = true; };
+                };
+                if reached {
+                    known.insertBorrowed(&node.name);
+                    changed = true;
+                };
+            };
+        };
     };
-    acc = WorldReadersAcc { known: HashSet::new(), nodes: [] };
-    for info in infos {
-        acc = addWorldReaderInfo(defs, sharedData, &fnNames, includeAlloc, info, acc);
-    };
-    return closeWorldReaders(acc.known, &acc.nodes);
+    return known;
 };
-fn worldReadersByMap(defs: &List<DefEntry>, sharedData: &List<SharedEnvData>, fns: &FnTable, names: &List<String>, includeAlloc: Bool) -> HashSet<String> ~ {
+fn computeReaderSets(
+    defs: &List<DefEntry>,
+    storage: &StorageInfo,
+    table: &TypeTable,
+    checkToImpl: &HashMap<String, String>,
+    dropByOwner: &HashMap<String, String>,
+    modelClosure: &HashSet<String>,
+    fns: &FnTable,
+    names: &List<String>
+) -> ReaderSets ~ {
     let fnNames: HashSet<String> = HashSet::new();
     for name in names {
         if fnTableContains(fns, name) { fnNames.insertBorrowed(name); };
     };
-    acc = WorldReadersAcc { known: HashSet::new(), nodes: [] };
+    acc = WorldReadersAcc { hardKnown: HashSet::new(), allocOnly: HashSet::new(), staticRefKnown: HashSet::new(), nodes: [] };
     for name in names {
         fi = fnTableIndex(fns, name);
         if fi >= 0 && fi < size(&fns.items) {
-            acc = addWorldReaderInfo(defs, sharedData, &fnNames, includeAlloc, &get(fns.items, fi), acc);
+            acc = addWorldReaderInfo(defs, storage, table, checkToImpl, dropByOwner, &fnNames, &get(fns.items, fi), acc);
         };
     };
-    return closeWorldReaders(acc.known, &acc.nodes);
-};
-fn worldReadersBy(prog: &FullProgram, includeAlloc: Bool) -> HashSet<String> ~ {
-    infos = [];
-    for f in &prog.functions {
-        infos.push(parseFnInfo(f));
+    physInit = clone(acc.hardKnown);
+    for i in 0..acc.allocOnly.size() {
+        if i < acc.allocOnly.size() {
+            physInit.insertBorrowed(acc.allocOnly.elementRef(i));
+        };
     };
-    sharedData = buildSharedEnvData(&prog.shared);
-    return worldReadersByInfos(&prog.defs, &sharedData, &infos, includeAlloc);
+    hardWorldReaders = closeWorldReaders(acc.hardKnown, &acc.nodes);
+    physReaders = closeWorldReaders(physInit, &acc.nodes);
+    staticRefFns = closeWorldReaders(acc.staticRefKnown, &acc.nodes);
+
+    let barriers: HashSet<String> = HashSet::new();
+    let physFns: HashSet<String> = HashSet::new();
+    for name in names {
+        fi = fnTableIndex(fns, name);
+        if fi >= 0 && fi < size(&fns.items) {
+            info = &get(fns.items, fi);
+            if fnIsLogicalAllocBarrier(storage, checkToImpl, &hardWorldReaders, info) {
+                barriers.insertBorrowed(&(*info).name);
+            };
+            if fnIsPhysical(storage, modelClosure, false, info) {
+                physFns.insertBorrowed(&(*info).name);
+            };
+        };
+    };
+    logicalInit = clone(hardWorldReaders);
+    for i in 0..acc.allocOnly.size() {
+        if i < acc.allocOnly.size() {
+            nm = acc.allocOnly.elementRef(i);
+            if !barriers.contains(nm) {
+                logicalInit.insertBorrowed(nm);
+            };
+        };
+    };
+    for i in 0..physReaders.size() {
+        if i < physReaders.size() {
+            nm = physReaders.elementRef(i);
+            if physFns.contains(nm) && !barriers.contains(nm) {
+                logicalInit.insertBorrowed(nm);
+            };
+        };
+    };
+    logicalReaders = closeLogicalReaders(logicalInit, &acc.nodes, &barriers, &physFns);
+    return ReaderSets {
+        hardWorldReaders: hardWorldReaders,
+        logicalReaders: logicalReaders,
+        physReaders: physReaders,
+        staticRefFns: staticRefFns
+    };
+};
+fn readerSetsOf(prog: &FullProgram) -> ReaderSets ~ {
+    storage = protocolStorageOf(prog);
+    table = buildTypeTableFiltered(prog, &storage, false);
+    allFns = buildFnTable(&prog.functions);
+    checkToImpl = defImplNameForCheckNameMap(&prog.defs);
+    dropByOwner = buildDropByOwner(prog);
+    modelClosure = modelClosureNames(&storage, &checkToImpl, &allFns);
+    names = [];
+    for i in 0..size(&allFns.items) {
+        names.push(clone((*(&get(allFns.items, i))).name));
+    };
+    return computeReaderSets(&prog.defs, &storage, &table, &checkToImpl, &dropByOwner, &modelClosure, &allFns, &names);
 };
 fn readersOfInput(prog: &FullProgram) -> HashSet<String> ~ {
-    return worldReadersBy(prog, true);
+    return readerSetsOf(prog).logicalReaders;
 };
 fn inputReadersOf(prog: &FullProgram) -> HashSet<String> ~ {
-    return worldReadersBy(prog, false);
+    return readerSetsOf(prog).logicalReaders;
 };
 fn fnInfoHasMutRefParam(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo) -> Bool ~ {
     for p in &fnInfo.params {

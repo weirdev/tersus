@@ -14,13 +14,13 @@ import mir::full::full { FullProgram };
 import mir::full::records { EnvEntry, beforeText, envEnd, nodeRef };
 import mir::full::tokens { argEnd, intToken, integerAt, isClosureTypeTag, isRefTag, isSharedRefAt, namesEnd, numberAt, operandEnd, sliceTokens, textAt, textStrAt, typeEnd, unwrapRefTokens, word, wordIs };
 import mir::instances::names { instanceNameAt };
-import mir::encode::analysis { intListHas, mutRefParamFnsOf, nonEmptyInvariants, swapRefRootTok, worldReadersByMap };
+import mir::encode::analysis { buildDropByOwner, computeReaderSets, fnIsPhysical, fnTouchesModelStruct, intListHas, modelClosureNames, mutRefParamFnsOf, nonEmptyInvariants, swapRefRootTok };
 import mir::encode::calls { boxedLoanRef, uniqueSuffixFn, conversionBefore, conversionWitness, fnContractSpec, fnValueSignature, fnValueType, mentionsParameter, sameConversion };
-import mir::encode::checks { FnConversion, buildCallGraph, buildCloneByOwner, buildDropByOwner, checkProgramDynSlotCalls, fnConversions, indirectCycleWithMain, indirectCycleWithMainClones, localTypeOf };
+import mir::encode::checks { FnConversion, buildCallGraph, buildCloneByOwner, checkProgramDynSlotCalls, fnConversions, indirectCycleWithMain, indirectCycleWithMainClones, localTypeOf };
 import mir::encode::composites { buildInvariantsMap, buildInvariantsMapFiltered };
 import mir::encode::contracts { RuleState, collectRules, contractClauses, genericClauses };
 import mir::encode::loops { mayDivergeFn };
-import mir::encode::models { addCanonicalModelInvariants, modelClosureNames, validateProgramModels };
+import mir::encode::models { addCanonicalModelInvariants, validateProgramModels };
 import mir::encode::notes { NoteResult, noteFromBlocks };
 import mir::pack::proofs { ghostValidationAt };
 import mir::encode::scalarblocks { FunctionWireEncoding, encodeFunctionWire };
@@ -172,39 +172,6 @@ fn isStdLibBuiltinName(name: &String) -> Bool ~ {
     if p is Option::Some && isStdLibBuiltinPrim((p as Option::Some).value) { return true; };
     return name.eqStr("+") || name.eqStr("-") || name.eqStr("*") || name.eqStr("/") || name.eqStr("%")
         || name.eqStr("=") || name.eqStr("!=") || name.eqStr("<") || name.eqStr(">") || name.eqStr("<=") || name.eqStr(">=");
-};
-fn fnTouchesModelStruct(storage: &StorageInfo, fnInfo: &FnInfo) -> Bool ~ {
-    if size(&storage.seqNames) = 0 && size(&storage.boxNames) = 0 && size(&storage.listName.bytes) = 0 && size(&storage.boxName.bytes) = 0 { return false; };
-    for blk in &fnInfo.blocks {
-        for row in &blk.lines {
-            if wordIs(row, 0, "assign") || wordIs(row, 0, "peek") {
-                if wordIs(row, 2, "makedata") {
-                    bn = baseNameViewStr(textStrAt(row, 3));
-                    if isModelSequenceNameStr(storage, bn) || isModelBoxNameStr(storage, bn) || isModelSliceNameStr(storage, bn) {
-                        return true;
-                    };
-                } else if wordIs(row, 2, "readfield") {
-                    oe = operandEnd(row, 3);
-                    fnField = textStrAt(row, oe + 1);
-                    bn = baseNameViewStr(textStrAt(row, oe));
-                    if isModelSequenceNameStr(storage, bn) || isModelBoxNameStr(storage, bn) || (isModelSliceNameStr(storage, bn) && !fnField.same("len")) {
-                        return true;
-                    };
-                } else if wordIs(row, 2, "takefield") {
-                    bn = baseNameViewStr(textStrAt(row, 4));
-                    if isModelSequenceNameStr(storage, bn) || isModelBoxNameStr(storage, bn) || isModelSliceNameStr(storage, bn) {
-                        return true;
-                    };
-                };
-            };
-        };
-    };
-    return false;
-};
-fn fnIsPhysical(storage: &StorageInfo, modelClosure: &HashSet<String>, physical: Bool, fnInfo: &FnInfo) -> Bool ~ {
-    if physical { return true; };
-    if modelClosure.contains(&fnInfo.name) || hasMirModelAttr(&fnInfo.meta.attrs) { return true; };
-    return fnTouchesModelStruct(storage, fnInfo);
 };
 fn narrowedIndirectSignature(fnInfo: &FnInfo, local: Int) -> Bool ~ {
     ti = fnInfo.locals.lookupIndex(&local);
@@ -944,8 +911,9 @@ fn encodeProgramCore(prog: &FullProgram, physical: Bool, keepNotes: Bool) -> Cor
 
     // 13. Encode validated functions, conversion witnesses, main, and proof rules
     sharedData = buildSharedEnvData(&prog.shared);
-    worldReaders = worldReadersByMap(&prog.defs, &sharedData, &allFns, &sortedFnNames, true);
-    inputReaders = worldReadersByMap(&prog.defs, &sharedData, &allFns, &sortedFnNames, false);
+    readerSets = computeReaderSets(&prog.defs, &storage, &table, &checkToImpl, &dropByOwner, &modelClosure, &allFns, &sortedFnNames);
+    logicalReaders = readerSets.logicalReaders;
+    inputReaders = clone(logicalReaders);
     callGraph = buildCallGraph(prog, &allFns, &sortedFnNames);
 
     baseArena = clone(prog.arena);
@@ -970,8 +938,11 @@ fn encodeProgramCore(prog: &FullProgram, physical: Bool, keepNotes: Bool) -> Cor
         callGraph: callGraph,
         rules: registry.rules,
         sharedData: sharedData,
-        readers: worldReaders,
+        hardWorldReaders: readerSets.hardWorldReaders,
+        readers: logicalReaders,
         inputReaders: inputReaders,
+        physReaders: readerSets.physReaders,
+        staticRefFns: readerSets.staticRefFns,
         mutRefParamFns: mutRefParamFns,
         storage: storage,
         table: table,

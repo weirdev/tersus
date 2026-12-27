@@ -16,9 +16,9 @@ import mir::full::full { FullBlock, FullFunction, FullProgram };
 import mir::full::tokens { integerAt, intToken, isRefAt, operandEnd, quotedAt, sliceTokens, textAt, textStrAt, word, wordIs };
 import mir::pack::proofs { PackTerm, ghostValidationAt };
 import mir::encode::analysis {
-    LocalBlockLiveness, aliasingOfWithConflicted, candidateModelled, candidatePlaces,
-    definitelyAssigned, invariantParents, loopRegions,
-    parseCallTerm, parseRefSteps, predecessorEdges, resolveRef, swapRefRootTok, validationLivenessWithFlag, worldReadersByMap, mutRefParamFnsOf
+    LocalBlockLiveness, aliasingOfWithConflicted, buildDropByOwner, candidateModelled, candidatePlaces,
+    computeReaderSets, definitelyAssigned, invariantParents, loopRegions, modelClosureNames,
+    parseCallTerm, parseRefSteps, predecessorEdges, resolveRef, swapRefRootTok, validationLivenessWithFlag, mutRefParamFnsOf
 };
 import mir::encode::calls {
     TermInfo, applyIndexInstances, callProof, dedupOperands, entryVariantSteps, proofIndexes
@@ -41,7 +41,7 @@ import mir::encode::loops {
     CondEntry, LoopEncoding, VariantTestInfo, canUseFastLoop, compareRel, encodeLoop,
     encodeLoopCfg, noVariantTestInfo, variantTestIn
 };
-import mir::encode::models { effectiveModelTag, modelPostClauses, modelPreClauses };
+import mir::encode::models { modelPostClauses, modelPreClauses };
 import mir::encode::notes { maybeNotedProof, tagStepsContext };
 import mir::encode::pointersteps { pointerStatement };
 import mir::encode::proofs { proofCheck, proofOperand };
@@ -58,7 +58,7 @@ import mir::encode::variants { variantFamily, variantPredicate };
 import mir::encode::wire {
     ArenaStepsResult, BuildState, EncBlock, EncStep, FnInfo, FnTable, LoopInfo, ProofRule, RefResult,
     SplitEnv, StepsResult, StorageInfo, ValidatorSymbol,
-    applyBuiltinStep, applySymStep, assignStep, assumeStep, buildFnTable, checkStep, contextWithApps,
+    applyBuiltinStep, applySymStep, assignStep, assumeStep, buildFnTable, checkStep, contextWithApps, effectiveModelTag,
     emptyBuildWithLocals, encStep, fresh, freshLocal, havocStep, internSymbol, isModelBoxName, isModelSequenceName, isModelSliceName,
     literalBigInt, literalBool, literalFloat, literalInt, localRef, maxLocalLimit, operandAt, parseFnInfo, protocolStorageOf,
     serializeFunction, splitEnvOf, splitNameValue, splitTermView, splitValidationAt, termRef
@@ -1767,9 +1767,9 @@ fn buildScalarContextFrom(
     info: &FnInfo
 ) -> BuildCtxResult ~ {
     preds = predecessorEdges(info);
-    awc = aliasingOfWithConflicted(&penv.storage, &penv.table, &penv.functions, info);
+    awc = aliasingOfWithConflicted(&penv.storage, &penv.table, &penv.functions, &penv.staticRefFns, info);
     alias = awc.alias;
-    candidates = candidatePlaces(&penv.storage, &penv.table, &penv.functions, info);
+    candidates = candidatePlaces(&penv.storage, &penv.table, &penv.functions, &penv.staticRefFns, info);
     modelled = candidateModelled(&awc.conflicted, &candidates);
     parentsOfLocals = invariantParents(prog, &penv.storage, &penv.table, &penv.functions, info);
     trackLive = alias.unplaced.size() > 0 || alias.escaped.size() > 0 || size(&candidates.places.members) > 0 || fnHasLifetimeRebind(penv, info);
@@ -2017,8 +2017,12 @@ fn encodeScalarFnInfo(prog: &FullProgram, extra: List<AstNode>, rules: HashMap<S
         fnNames.push(clone(fi.name));
     };
     sharedData = buildSharedEnvData(&prog.shared);
-    worldReaders = worldReadersByMap(&prog.defs, &sharedData, &allFns, &fnNames, true);
-    inputReaders = worldReadersByMap(&prog.defs, &sharedData, &allFns, &fnNames, false);
+    checkToImpl = defImplNameForCheckNameMap(&prog.defs);
+    dropByOwner = buildDropByOwner(prog);
+    modelClosure = modelClosureNames(&storage, &checkToImpl, &allFns);
+    readerSets = computeReaderSets(&prog.defs, &storage, &table, &checkToImpl, &dropByOwner, &modelClosure, &allFns, &fnNames);
+    logicalReaders = readerSets.logicalReaders;
+    inputReaders = clone(logicalReaders);
     callGraph = buildCallGraph(prog, &allFns, &fnNames);
     baseArena = clone(prog.arena);
     for node in &extra { baseArena.push(clone(node)); };
@@ -2032,13 +2036,16 @@ fn encodeScalarFnInfo(prog: &FullProgram, extra: List<AstNode>, rules: HashMap<S
         callGraph: callGraph,
         rules: rules,
         sharedData: sharedData,
-        readers: worldReaders,
+        hardWorldReaders: readerSets.hardWorldReaders,
+        readers: logicalReaders,
         inputReaders: inputReaders,
+        physReaders: readerSets.physReaders,
+        staticRefFns: readerSets.staticRefFns,
         mutRefParamFns: mutRefParamFns,
         storage: storage,
         table: table,
         invariants: invs.clauses,
-        checkToImpl: defImplNameForCheckNameMap(&prog.defs),
+        checkToImpl: checkToImpl,
         stubBlankets: stubBlankets,
         genericStructParams: genStructParams,
         instanceTargets: buildInstanceTargets(prog)
