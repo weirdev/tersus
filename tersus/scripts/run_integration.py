@@ -101,7 +101,10 @@ def manifest(compiler):
             Lane(2, [patterns('b1')]),
             Lane(2, [native('mir_passes_and_cli_p2', mir, entry_finish=True)]),
         ]),
-        Bucket('integration-patterns-b2', [Lane(4, [patterns('b2')])]),
+        Bucket('integration-patterns-b2', [
+            Lane(2, [patterns('b2')]),
+            Lane(2, [Suite('check_max_flow_certificate', ['bash', 'tests/integration/check_max_flow_certificate.sh', compiler])]),
+        ]),
         Bucket('integration-runtime-a', [
             Lane(2, [native('cache_and_seed_refusal', ('compiler',), entry_finish=True)]),
             Lane(2, [

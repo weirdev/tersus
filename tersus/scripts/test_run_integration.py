@@ -31,7 +31,7 @@ class ManifestTest(unittest.TestCase):
             'integration-heavy-a': [2, 2],
             'integration-heavy-b1': [2, 2],
             'integration-proof-helper': [1, 1, 4],
-            'integration-patterns-b1': [2, 2],
+            'integration-patterns-b1': [2, 2], 'integration-patterns-b2': [2, 2],
             'integration-runtime-a': [2, 2], 'integration-runtime-b': [2, 2],
         }
         self.assertEqual([b.name for b in self.buckets if b.warm_proof], ['integration-proof-helper'])
@@ -89,7 +89,9 @@ class ManifestTest(unittest.TestCase):
         ])
         self.assertEqual([s.name for s in proof_cache.lanes[0].suites],
                          ['proof_program_cache', 'ghost_validation_modes'])
-        self.assertEqual([s.name for s in patterns_b2.lanes[0].suites], ['flat-patterns-b2'])
+        self.assertEqual([[s.name for s in lane.suites] for lane in patterns_b2.lanes], [
+            ['flat-patterns-b2'], ['check_max_flow_certificate'],
+        ])
         self.assertEqual([[s.name for s in lane.suites] for lane in runtime_a.lanes], [
             ['cache_and_seed_refusal:checked'], ['direct_loop_guards', 'clone_elision', 'worker_wire'],
         ])
