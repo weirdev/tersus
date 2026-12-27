@@ -105,3 +105,40 @@ EOF
 grep -E '^function "\$genfn\$[^"]*" params 1 1 returns some int sizeparams 0 typeparams 0 ' "$tmp/d3_imported.mir"
 grep -F 'call const fn "d3pkg$lib$ops$evalScore[Item]" 1 ' "$tmp/d3_imported.mir"
 grep -F 'function "d3pkg$lib$ops$evalScore[Item]" ' "$tmp/d3_imported.mir"
+
+# D4 MIR boundary trace: (a) opaque type metadata on DefEntry, (b) producer packs witness into
+# carrier at every return arm, (c) consumer keeps carrier identity without witness substitution,
+# and (d) carrier is excluded from `copies` even when witness is Copy.
+cat > "$tmp/d4_rpit_mir.tersus" <<'EOF'
+trait Stepper {
+    type Item;
+    const STEP: Int;
+    fn peek(self: &Self) -> Self::Item;
+};
+struct Counter { v: Int };
+impl Clone for Counter { };
+impl Copy for Counter { };
+impl Stepper for Counter {
+    type Item = Int;
+    const STEP: Int = 3;
+    fn peek(self: &Self) -> Int { return self.v; };
+};
+fn makeCounter(flag: Bool) -> impl Stepper<Item = Int, STEP = 3> {
+    if flag { return Counter { v: 10 }; } else { return Counter { v: 20 }; };
+};
+fn useOpaque<T: Stepper<Item = Int>>(s: &T) -> Int { return s.peek() + T::STEP; };
+c = makeCounter(true);
+return c.peek() + useOpaque(&c);
+EOF
+"$compiler" mir "$tmp/d4_rpit_mir.tersus" > "$tmp/d4_rpit.mir"
+grep -E '^def [0-9]+ struct "makeCounter\$Opaque" .* opaque$' "$tmp/d4_rpit.mir"
+grep -F 'struct "makeCounter$Opaque" 1 "$inner" named "Counter" 0' "$tmp/d4_rpit.mir"
+grep -E '^function "makeCounter" params 1 1 returns some named "makeCounter\$Opaque" 0 sizeparams 0 typeparams 0 ' "$tmp/d4_rpit.mir"
+test "$(grep -c -F 'assign 0 makedata "makeCounter$Opaque" 1 "$inner" ' "$tmp/d4_rpit.mir")" -eq 2
+grep -F 'local 1 user some "c" named "makeCounter$Opaque" 0' "$tmp/d4_rpit.mir"
+grep -F 'call const fn "<makeCounter$Opaque as Stepper>::peek" ' "$tmp/d4_rpit.mir"
+grep -F 'call const fn "useOpaque[makeCounter$Opaque]" ' "$tmp/d4_rpit.mir"
+if grep -E '^copies .*"makeCounter\$Opaque"' "$tmp/d4_rpit.mir"; then
+    echo "unexpected: makeCounter\$Opaque leaked into copies!" >&2
+    exit 1
+fi

@@ -6,6 +6,7 @@ import data::codec::codec { catStrS, catSStr, Lifetime, Parsed, Token, Type, cat
 import data::reader::reader { parseAstLines, readAstRecords, readRecord, readRecords };
 import data::prof::prof { profIsEnabled, profStart, profEnd };
 import elaborate::asyncfn { attrsHaveAsync, isAsyncDecl, preRegisterAsyncFn, preRegisterAsyncFnWith };
+import elaborate::opaque { opaqueCarrierName };
 import elaborate::traits { asyncSpecPredSpec, implFunctionName, implFunctionPart, inherentTargetName, sameImplPattern, traitStructuralOwner, verifyImplWitnesses };
 import elaborate::state { resolve, tyAt, isTypeName, isRegion, isSizeArgument, isLifetime, floatNameOfTy, isWordTypeName, isFloatTypeName, stripSizeSuffix, isInherentOrigin, splitAssocTraitOrigin, recordSizedOwnerIn };
 import elaborate::builtintable { defaultBuiltinTable };
@@ -20,9 +21,9 @@ import elaborate::out { emit, emitStatements, emitTypes, hexText, pushTypeTokenT
 import elaborate::records { codecTypeAt, codecTypesAt, fieldCodecTypes, fieldNames, fieldPubs, fromCodec, fromCodecs, functionTypeFrom, listItems, nameText, namesText, nativeFn, nodeIn, sigData, signatureOf, superTraitRefs };
 import elaborate::refs { putRefResult, refResultIndex, traitResultFrom };
 import data::meta::meta { Span };
-import data::defs::defs { DefEntry, DefKind, FnTraitKind, defKindFromTag, defKindTag, defKindIsFn, defFlagsGhost, defFlagsGeneric, defFlagsCovered, defFlagsFnKind, defFlagsLangItem, wireRoles };
+import data::defs::defs { DefEntry, DefKind, FnTraitKind, defKindFromTag, defKindTag, defKindIsFn, defFlagsGhost, defFlagsGeneric, defFlagsCovered, defFlagsOpaque, defFlagsFnKind, defFlagsLangItem, wireRoles };
 import elaborate::consteval { ConstVal, evalConstExpr };
-import elaborate::state { TyKind, Way, ConstInfo, CtorInfo, DefState, FnSig, Generic, ImplArgs, ImplHeader, ImplWitness, HeaderScope, ImportedFnMeta, emptyHeaderScope, emptyImplHeaders, ImplAssocConst, ImplAssocType, ProjEq, St, TE, Template, TraitAssocConst, TraitAssocType, allTrueFlags, collectLifetimesInTy, drainPendingOutlives, emptyDefState, enumGeneric, genericHasTrailingRegion, headOwnerOfTy, indexIn, intText, kindOf, noBoundedParts, noConstInfo, noGeneric, noPackTuples, notModelled, oneScope, protocolName, rParam, structGeneric, structGenericWith };
+import elaborate::state { TyKind, Way, ConstInfo, CtorInfo, DefState, FnSig, Generic, ImplArgs, ImplHeader, ImplWitness, HeaderScope, ImportedFnMeta, emptyHeaderScope, emptyImplHeaders, ImplAssocConst, ImplAssocType, ProjEq, St, TE, Template, TraitAssocConst, TraitAssocType, allTrueFlags, collectLifetimesInTy, drainPendingOutlives, emptyDefState, enumGeneric, fnTy, genericHasTrailingRegion, headOwnerOfTy, indexIn, intText, kindOf, namedTy, noBoundedParts, noConstInfo, noGeneric, noPackTuples, notModelled, oneScope, protocolName, rParam, structGeneric, structGenericWith };
 import data::codec::codec { isLifetimeParamName, isRegionParamName, regionParamBase, tupleOwnerKey };
 import data::reader::reader { before, entriesAre };
 import elaborate::wire { wireComplete, wireOwnLangBindings, wireEntries, wireLoad, wireOwnerBindings, wireValidateBindings, wireWrapInterface };
@@ -571,9 +572,13 @@ fn loadInterface(st: St, iface: &AstProgram, base: Int, collectBindings: Bool) -
                     isGhost: defFlagsGhost(de.flags),
                     isGeneric: defFlagsGeneric(de.flags),
                     isCovered: defFlagsCovered(de.flags),
+                    isOpaque: defFlagsOpaque(de.flags),
                     fnTraitKind: fnKindVal,
                     langItem: defFlagsLangItem(de.flags),
                 });
+                if defFlagsOpaque(de.flags) {
+                    st.implHeaders.opaque.carriers.insert(clone(nameText(nodes, de.canonical)));
+                };
             };
         };
     };
@@ -1231,7 +1236,31 @@ fn gatherSignatures(st: St, stmts: &List<Int>) -> St ~ {
             isAsync = attrsHaveAsync(&st.nodes, ad.attrs);
             stmt = stmtOf(st, ad.s);
         };
-        if stmt is AstStatement::Assign {
+        if stmt is AstStatement::OpaqueReturnDef {
+            od = stmt as AstStatement::OpaqueReturnDef;
+            ostmt = stmtOf(st, od.s);
+            if ostmt is AstStatement::Assign {
+                oa = ostmt as AstStatement::Assign;
+                ov = functionValue(st, oa.e);
+                oname = nameText(&st.nodes, oa.n);
+                if ov >= 0 && !isClosureValue(&st, ov) && !HashMap::contains(&st.stdNames, &oname) && !HashMap::contains(&st.ghostNames, &oname) {
+                    oval = nativeFn(&st.nodes, ov);
+                    st = fnSigOfSystemRegion(st, oval.ps, oval.sig);
+                    if st.status != 0 { return st; };
+                    ofs = clone(st.fnSig);
+                    if size(&ofs.sizes) = 0 && size(&ofs.types) = 0 {
+                        ocName = opaqueCarrierName(&oname);
+                        st = namedTy(st, clone(ocName), []);
+                        ocTy = st.ty;
+                        st.types.insertIfAbsent(clone(ocName), [clone(ocName)]);
+                        st.ownTypes.insert(clone(ocName));
+                        st.implHeaders.opaque.carriers.insert(ocName);
+                        st = fnTy(st, clone(ofs.ptys), ocTy);
+                        gathered.insert(oname, st.ty);
+                    };
+                };
+            };
+        } else if stmt is AstStatement::Assign {
             a = stmt as AstStatement::Assign;
             v = functionValue(st, a.e);
             name = nameText(&st.nodes, a.n);
@@ -1587,7 +1616,8 @@ fn unitAnswer(st: &St, out: AstProgram, iface: AstProgram, facts: AstProgram, ex
         rawCellName: protocolName(st, "RawCell"),
         cellPermName: protocolName(st, "CellPerm"),
         bulkFreeName: bfProto,
-        bulkFreeTypes: sortTexts(bfTypes)
+        bulkFreeTypes: sortTexts(bfTypes),
+        opaqueCarriers: clone(st.implHeaders.opaque.carriers)
     };
     return Answer { status: st.status, msg: clone(st.msg), out: out, iface: iface, facts: facts, extracting: extracting, providers: providers, templateFacts: clone(st.templateFacts), ordinaryFrames: clone(st.ordinaryFrames), unitKey: clone(st.unitKey), unitMeta: unitMetaOf(st, importedImpls), lowered: 0, mir: noMir(String::new()) };
 };

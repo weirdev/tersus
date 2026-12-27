@@ -1,0 +1,1486 @@
+import std::core::types { Option };
+import std::map::map { HashMap };
+import std::set::set { HashSet };
+import data::ast::ast { AstArg, AstArgs, AstAssocConstraint, AstBody, AstBounds, AstNode, AstOptName, AstSignature, AstStatement, AstValidations, AstValue, AstWherePred, AstWherePreds };
+import data::codec::codec { Type, catStrS, catSStr, catStrings };
+import data::intrinsics::intrinsics { AstPrim };
+import data::meta::meta { Span };
+import elaborate::asyncfn { asyncNoFacts, asyncSanitizeName, asyncTypeIsLinear, emitPrivateFields, isHiddenAsyncAssocName, traitMethodIsAsync };
+import elaborate::calls { assignVar, bindIn, bindInner, head, pushScope };
+import elaborate::check { bindOldParams, checkStatements, checkValidations, checkWriteTargets, fnSigOfSystemRegion, fnTypeOf, functionValue, isLoanCarryingHandleTy, resolveTermination, stmtOf };
+import elaborate::checkghost { checkGhostStmts, isGhostTy };
+import elaborate::consteval { ConstVal, emitConstValExpr, evalConstExpr };
+import elaborate::core { checkType, holdsRef, unrefOf };
+import elaborate::derive { dFieldExpr, dPrimExpr };
+import elaborate::expr { findImplAssocConstVal, inferExpr };
+import elaborate::out { emitCall, emitIn, emitLifetime, emitName, emitNames, emitProofs, emitRegion, emitSize, emitStatements, emitType, emitTypes, emitVal, emitVar };
+import elaborate::proofs { rewriteOldStatements };
+import elaborate::records { codecTypeAt, codecTypesAt, fromCodec, fromCodecs, listItems, nameText, nativeFn, nodeIn, signatureOf };
+import elaborate::refs { putOrigins, parameterContents };
+import elaborate::state { BoundInfo, ConstEq, CtorInfo, FnSig, ProjEq, Scopes, St, TE, TraitAssocConst, Ty, TyKind, addTyIn, drainPendingOutlives, expect, freshVar, headOwnerOfTy, instanceName, isLifetime, isNonTypeKind, isRegion, isSize, kindOf, namedTy, normalizeTy, oneScope, projTy, protocolIs, refLifetimeOf, render, resolve, sameTy, sizeConst, typeError, zonk };
+import elaborate::traits { argListOf, boundsOf, checkBound, checkBoundTrait, checkImplDefWithWhere, implFunctionName, isBuiltinHeadOnlyTrait, substSelfAs, substTraitArgs, traitFnOf, traitSpecOf };
+
+fn opaqueCarrierName(fnName: &String) -> String ~ {
+    return catSStr(asyncSanitizeName(fnName), "$Opaque");
+};
+
+fn isForbiddenOpaqueTrait(st: &St, tname: &String) -> Bool ~ {
+    return isBuiltinHeadOnlyTrait(st, tname) || protocolIs(st, "NoRef", tname);
+};
+
+struct OpaqueTraitEntry {
+    pub name: String,
+    pub args: List<Int>,
+    pub spec: String,
+    pub directSupers: List<String>,
+};
+impl Clone for OpaqueTraitEntry { };
+
+struct OpaqueAssocTypeEq {
+    pub traitName: String,
+    pub traitSpec: String,
+    pub assocName: String,
+    pub rhsTy: Int,
+};
+impl Clone for OpaqueAssocTypeEq { };
+
+struct OpaqueAssocConstEq {
+    pub traitName: String,
+    pub traitSpec: String,
+    pub constName: String,
+    pub cty: Int,
+    pub val: ConstVal,
+    pub valNode: Int,
+};
+impl Clone for OpaqueAssocConstEq { };
+
+struct OpaqueBoundPlan {
+    pub closure: List<OpaqueTraitEntry>,
+    pub assocTypes: List<OpaqueAssocTypeEq>,
+    pub assocConsts: List<OpaqueAssocConstEq>,
+};
+impl Clone for OpaqueBoundPlan { };
+
+fn sameConstVal(a: &ConstVal, b: &ConstVal) -> Bool ~ {
+    if (*a) is ConstVal::CVInt && (*b) is ConstVal::CVInt {
+        return ((*a) as ConstVal::CVInt).v = ((*b) as ConstVal::CVInt).v;
+    };
+    if (*a) is ConstVal::CVBool && (*b) is ConstVal::CVBool {
+        return ((*a) as ConstVal::CVBool).v = ((*b) as ConstVal::CVBool).v;
+    };
+    if (*a) is ConstVal::CVByte && (*b) is ConstVal::CVByte {
+        return ((*a) as ConstVal::CVByte).v = ((*b) as ConstVal::CVByte).v;
+    };
+    if (*a) is ConstVal::CVStr && (*b) is ConstVal::CVStr {
+        return ((*a) as ConstVal::CVStr).v = ((*b) as ConstVal::CVStr).v;
+    };
+    if (*a) is ConstVal::CVTuple && (*b) is ConstVal::CVTuple {
+        ta = (*a) as ConstVal::CVTuple;
+        tb = (*b) as ConstVal::CVTuple;
+        if size(&ta.elems) != size(&tb.elems) { return false; };
+        for i in 0..size(&ta.elems) {
+            if !sameConstVal(&get(ta.elems, i), &get(tb.elems, i)) { return false; };
+        };
+        return true;
+    };
+    if (*a) is ConstVal::CVArray && (*b) is ConstVal::CVArray {
+        aa = (*a) as ConstVal::CVArray;
+        ab = (*b) as ConstVal::CVArray;
+        if size(&aa.elems) != size(&ab.elems) { return false; };
+        for i in 0..size(&aa.elems) {
+            if !sameConstVal(&get(aa.elems, i), &get(ab.elems, i)) { return false; };
+        };
+        return true;
+    };
+    if (*a) is ConstVal::CVStruct && (*b) is ConstVal::CVStruct {
+        sa = (*a) as ConstVal::CVStruct;
+        sb = (*b) as ConstVal::CVStruct;
+        if sa.owner != sb.owner || size(&sa.fields) != size(&sb.fields) { return false; };
+        for i in 0..size(&sa.fields) {
+            if !sameConstVal(&get(sa.fields, i), &get(sb.fields, i)) { return false; };
+        };
+        return true;
+    };
+    return false;
+};
+
+fn tyIsConcreteForOpaque(st: &St, t0: Int, depth: Int) -> Bool ~ {
+    if depth <= 0 { return false; };
+    t = resolve(st, t0);
+    if t < 0 || t >= size(&st.tys) { return false; };
+    x = &get(st.tys, t);
+    k = (*x).kind;
+    if k = TyKind::Var || k = TyKind::Param || k = TyKind::SizeVar || k = TyKind::SizeParam || k = TyKind::Proj || k = TyKind::SizeAssoc || k = TyKind::RegionVar || k = TyKind::LifetimeVar {
+        return false;
+    };
+    for i in 0..size(&(*x).args) {
+        a = get(&(*x).args, i);
+        if !tyIsConcreteForOpaque(st, a, depth - 1) { return false; };
+    };
+    return true;
+};
+
+fn tyMentionsNamed(st: &St, t0: Int, target: &String, depth: Int) -> Bool ~ {
+    if depth <= 0 { return false; };
+    t = resolve(st, t0);
+    if t < 0 || t >= size(&st.tys) { return false; };
+    x = &get(st.tys, t);
+    if (*x).kind = TyKind::Named && (*x).name = *target { return true; };
+    for i in 0..size(&(*x).args) {
+        a = get(&(*x).args, i);
+        if !isNonTypeKind(kindOf(st, a)) && tyMentionsNamed(st, a, target, depth - 1) { return true; };
+    };
+    return false;
+};
+
+fn tyMentionsSelfParam(st: &St, t0: Int, depth: Int) -> Bool ~ {
+    if depth <= 0 { return false; };
+    t = resolve(st, t0);
+    if t < 0 || t >= size(&st.tys) { return false; };
+    x = &get(st.tys, t);
+    if ((*x).kind = TyKind::Param || (*x).kind = TyKind::Named) && (*x).name.eqStr("Self") {
+        return true;
+    };
+    for i in 0..size(&(*x).args) {
+        a = get(&(*x).args, i);
+        if !isNonTypeKind(kindOf(st, a)) && tyMentionsSelfParam(st, a, depth - 1) { return true; };
+    };
+    return false;
+};
+
+// 0 = not a Self receiver; 1 = Self; 2 = &Self; 3 = &mut Self
+fn selfReceiverMode(st: &St, t0: Int) -> Int ~ {
+    t = resolve(st, t0);
+    if t < 0 || t >= size(&st.tys) { return 0; };
+    x = &get(st.tys, t);
+    if ((*x).kind = TyKind::Param || (*x).kind = TyKind::Named) && (*x).name.eqStr("Self") {
+        return 1;
+    };
+    if ((*x).kind = TyKind::Ref || (*x).kind = TyKind::MutRef) && size(&(*x).args) > 0 {
+        inner = resolve(st, get(&(*x).args, 0));
+        if inner >= 0 && inner < size(&st.tys) {
+            ix = &get(st.tys, inner);
+            if ((*ix).kind = TyKind::Param || (*ix).kind = TyKind::Named) && (*ix).name.eqStr("Self") {
+                return if (*x).kind = TyKind::MutRef { 3 } else { 2 };
+            };
+        };
+    };
+    return 0;
+};
+
+fn emitArgListNodes(st: St, args: &List<Int>) -> St ~ {
+    let argNodes: List<Int> = [];
+    for i in 0..size(args) {
+        a = get(*args, i);
+        if isSize(&st, a) {
+            st = emitSize(st, a);
+            aNid = st.nid;
+            dEm = emitIn(&mut st, AstNode::Arg { value: AstArg::ArgSize { s: aNid } });
+        } else if isRegion(&st, a) {
+            st = emitRegion(st, a);
+            aNid = st.nid;
+            dEm = emitIn(&mut st, AstNode::Arg { value: AstArg::ArgRegion { r: aNid } });
+        } else if isLifetime(&st, a) {
+            st = emitLifetime(st, a);
+            aNid = st.nid;
+            dEm = emitIn(&mut st, AstNode::Arg { value: AstArg::ArgLifetime { l: aNid } });
+        } else {
+            st = emitType(st, a);
+            aNid = st.nid;
+            dEm = emitIn(&mut st, AstNode::Arg { value: AstArg::ArgType { t: aNid } });
+        };
+        argNodes.push(st.nid);
+    };
+    dEnd = emitIn(&mut st, AstNode::Args { value: AstArgs::End });
+    tail = st.nid;
+    j = size(&argNodes) - 1;
+    while j >= 0 [{ affirm j < size(argNodes); }] shrinks j + 1 {
+        dCons = emitIn(&mut st, AstNode::Args { value: AstArgs::Cons { head: get(&argNodes, j), tail: tail } });
+        tail = st.nid;
+        j = j - 1;
+    };
+    st.nid = tail;
+    return st;
+};
+
+fn findClosureEntryBySpec(closure: &List<OpaqueTraitEntry>, trSpec: &String) -> Int ~ {
+    for i in 0..size(closure) {
+        if get(*closure, i).spec = *trSpec { return i; };
+    };
+    return 0 - 1;
+};
+
+fn traitDirectlyDeclaresAssocType(st: &St, trName: &String, assocName: &String) -> Bool ~ {
+    taIdx = st.traitAssocTypes.lookupIndex(trName);
+    if taIdx >= 0 {
+        taRef = st.traitAssocTypes.valueRefAt(taIdx);
+        for ti in 0..size(taRef) {
+            ta = &get(*taRef, ti);
+            if !isHiddenAsyncAssocName(&(*ta).name) && (*ta).name = *assocName {
+                return true;
+            };
+        };
+    };
+    return false;
+};
+
+fn traitDirectlyDeclaresAssocConst(st: &St, trName: &String, constName: &String) -> Bool ~ {
+    tcIdx = st.traitAssocConsts.lookupIndex(trName);
+    if tcIdx >= 0 {
+        tcRef = st.traitAssocConsts.valueRefAt(tcIdx);
+        for ti in 0..size(tcRef) {
+            if get(*tcRef, ti).name = *constName { return true; };
+        };
+    };
+    return false;
+};
+
+fn findItemSpecInClosure(
+    st: &St,
+    closure: &List<OpaqueTraitEntry>,
+    curSpec: &String,
+    itemName: &String,
+    isConst: Bool,
+    depth: Int
+) -> String ~ {
+    if depth <= 0 { return String::new(); };
+    idx = findClosureEntryBySpec(closure, curSpec);
+    if idx < 0 || idx >= size(closure) { return String::new(); };
+    ent = &get(*closure, idx);
+    if isConst {
+        if traitDirectlyDeclaresAssocConst(st, &(*ent).name, itemName) { return clone((*ent).spec); };
+    } else {
+        if traitDirectlyDeclaresAssocType(st, &(*ent).name, itemName) { return clone((*ent).spec); };
+    };
+    found = String::new();
+    for si in 0..size(&(*ent).directSupers) {
+        supSpec = &get((*ent).directSupers, si);
+        sub = findItemSpecInClosure(st, closure, supSpec, itemName, isConst, depth - 1);
+        if size(&sub.bytes) > 0 {
+            if sub.eqStr("$ambig") { return sub; };
+            if size(&found.bytes) = 0 { found = sub; }
+            else if found != sub { return String::fromStr("$ambig"); };
+        };
+    };
+    return found;
+};
+
+fn collectEntryClosureSpecs(closure: &List<OpaqueTraitEntry>, rootSpec: &String) -> HashSet<String> ~ {
+    let out: HashSet<String> = HashSet::new();
+    let work: List<String> = [clone(*rootSpec)];
+    wi = 0;
+    while wi < size(&work) [{ affirm wi >= 0; }] ~ {
+        cur = clone(get(&work, wi));
+        wi = wi + 1;
+        if !HashSet::contains(&out, &cur) {
+            out.insert(clone(cur));
+            idx = findClosureEntryBySpec(closure, &cur);
+            if idx >= 0 && idx < size(closure) {
+                ds = &get(*closure, idx).directSupers;
+                for di in 0..size(ds) {
+                    sup = &get(*ds, di);
+                    if !HashSet::contains(&out, sup) { work.push(clone(*sup)); };
+                };
+            };
+        };
+    };
+    return out;
+};
+
+fn buildSelfProjEqsForEntry(
+    st: St,
+    selfParamTy: Int,
+    entry: &OpaqueTraitEntry,
+    closure: &List<OpaqueTraitEntry>,
+    assocTypes: &List<OpaqueAssocTypeEq>
+) -> (St, List<ProjEq>) ~ {
+    scopeSpecs = collectEntryClosureSpecs(closure, &(*entry).spec);
+    let out: List<ProjEq> = [];
+    // Pass 1: emit all qualified `<Self as Trait<Args>>::Assoc` equations before shorthand `Self::Assoc`.
+    for ai in 0..size(assocTypes) {
+        ae = &get(*assocTypes, ai);
+        if HashSet::contains(&scopeSpecs, &(*ae).traitSpec) {
+            eIdxA = findClosureEntryBySpec(closure, &(*ae).traitSpec);
+            let tArgsA: List<Int> = if eIdxA >= 0 && eIdxA < size(closure) { clone(get(*closure, eIdxA).args) } else { [] };
+            st = projTy(st, selfParamTy, clone((*ae).traitName), 0 - 1, tArgsA, clone((*ae).assocName), []);
+            out.push(ProjEq { lhs: st.ty, rhs: (*ae).rhsTy });
+        };
+    };
+    // Pass 2: emit unambiguous shorthand `Self::Assoc` equations afterwards so they never shadow qualified supertrait lookups.
+    for ai in 0..size(assocTypes) {
+        ae = &get(*assocTypes, ai);
+        if HashSet::contains(&scopeSpecs, &(*ae).traitSpec) {
+            shSpec = findItemSpecInClosure(&st, closure, &(*entry).spec, &(*ae).assocName, false, 32);
+            if shSpec = (*ae).traitSpec {
+                st = projTy(st, selfParamTy, String::new(), 0 - 1, [], clone((*ae).assocName), []);
+                out.push(ProjEq { lhs: st.ty, rhs: (*ae).rhsTy });
+            };
+        };
+    };
+    return (st, out);
+};
+
+fn buildSelfConstEqsForEntry(
+    st: St,
+    selfParamTy: Int,
+    entry: &OpaqueTraitEntry,
+    closure: &List<OpaqueTraitEntry>,
+    assocConsts: &List<OpaqueAssocConstEq>
+) -> (St, List<ConstEq>) ~ {
+    scopeSpecs = collectEntryClosureSpecs(closure, &(*entry).spec);
+    let out: List<ConstEq> = [];
+    // Pass 1: emit all qualified `<Self as Trait<Args>>::CONST = SizeConst(val)` equations first.
+    for ci in 0..size(assocConsts) {
+        ce = &get(*assocConsts, ci);
+        if HashSet::contains(&scopeSpecs, &(*ce).traitSpec) && (*ce).val is ConstVal::CVInt {
+            iv = ((*ce).val as ConstVal::CVInt).v;
+            if iv >= 0 {
+                eIdxC = findClosureEntryBySpec(closure, &(*ce).traitSpec);
+                let cArgs: List<Int> = [selfParamTy];
+                if eIdxC >= 0 && eIdxC < size(closure) {
+                    tArgsC = &get(*closure, eIdxC).args;
+                    for ti in 0..size(tArgsC) { cArgs.push(get(*tArgsC, ti)); };
+                };
+                dAtC = addTyIn(&mut st, Ty { kind: TyKind::SizeAssoc, name: clone((*ce).constName), args: cArgs, n: 0 - 1, flag: false, sizes: [], types: [clone((*ce).traitName)] });
+                cLhs = st.ty;
+                st = sizeConst(st, iv);
+                out.push(ConstEq { lhs: cLhs, rhs: st.ty });
+                st.hasProjections = true;
+            };
+        };
+    };
+    // Pass 2: emit unambiguous shorthand `Self::CONST = SizeConst(val)` equations afterwards.
+    for ci in 0..size(assocConsts) {
+        ce = &get(*assocConsts, ci);
+        if HashSet::contains(&scopeSpecs, &(*ce).traitSpec) && (*ce).val is ConstVal::CVInt {
+            iv = ((*ce).val as ConstVal::CVInt).v;
+            if iv >= 0 {
+                shSpec = findItemSpecInClosure(&st, closure, &(*entry).spec, &(*ce).constName, true, 32);
+                if shSpec = (*ce).traitSpec {
+                    dAtS = addTyIn(&mut st, Ty { kind: TyKind::SizeAssoc, name: clone((*ce).constName), args: [selfParamTy], n: 0 - 1, flag: false, sizes: [], types: [String::new()] });
+                    sLhs = st.ty;
+                    st = sizeConst(st, iv);
+                    out.push(ConstEq { lhs: sLhs, rhs: st.ty });
+                    st.hasProjections = true;
+                };
+            };
+        };
+    };
+    return (st, out);
+};
+
+fn findAssocTypeEq(eqs: &List<OpaqueAssocTypeEq>, traitSpec: &String, assocName: &String) -> Int ~ {
+    for i in 0..size(eqs) {
+        e = &get(*eqs, i);
+        if (*e).traitSpec = *traitSpec && (*e).assocName = *assocName { return i; };
+    };
+    return 0 - 1;
+};
+
+fn findAssocConstEq(eqs: &List<OpaqueAssocConstEq>, traitSpec: &String, constName: &String) -> Int ~ {
+    for i in 0..size(eqs) {
+        e = &get(*eqs, i);
+        if (*e).traitSpec = *traitSpec && (*e).constName = *constName { return i; };
+    };
+    return 0 - 1;
+};
+
+fn recordAssocTypeEq(
+    st: St,
+    eqs: &mut List<OpaqueAssocTypeEq>,
+    traitName: &String,
+    traitSpec: &String,
+    assocName: &String,
+    rhsTy: Int
+) -> St ~ {
+    idx = findAssocTypeEq(eqs, traitSpec, assocName);
+    if idx >= 0 && idx < size(eqs) {
+        prev = get(*eqs, idx).rhsTy;
+        if !sameTy(&st, prev, rhsTy) {
+            return typeError(st, catStrings(catSStr(catStrS("conflicting associated type equality for ", clone(*traitSpec)), "::"), catStrings(clone(*assocName), catStrS(": ", catStrings(render(&st, prev), catStrS(" vs ", render(&st, rhsTy)))))));
+        };
+        return st;
+    };
+    eqs.push(OpaqueAssocTypeEq {
+        traitName: clone(*traitName),
+        traitSpec: clone(*traitSpec),
+        assocName: clone(*assocName),
+        rhsTy: rhsTy,
+    });
+    return st;
+};
+
+fn recordAssocConstEq(
+    st: St,
+    eqs: &mut List<OpaqueAssocConstEq>,
+    traitName: &String,
+    traitSpec: &String,
+    constName: &String,
+    cty: Int,
+    val: ConstVal,
+    valNode: Int
+) -> St ~ {
+    idx = findAssocConstEq(eqs, traitSpec, constName);
+    if idx >= 0 && idx < size(eqs) {
+        prev = &get(*eqs, idx);
+        if !sameConstVal(&(*prev).val, &val) {
+            return typeError(st, catStrings(catSStr(catStrS("conflicting associated constant equality for ", clone(*traitSpec)), "::"), clone(*constName)));
+        };
+        return st;
+    };
+    eqs.push(OpaqueAssocConstEq {
+        traitName: clone(*traitName),
+        traitSpec: clone(*traitSpec),
+        constName: clone(*constName),
+        cty: cty,
+        val: val,
+        valNode: valNode,
+    });
+    return st;
+};
+
+fn lookupTraitAssocConstDecl(st: &St, trName: &String, constName: &String) -> (Bool, TraitAssocConst) ~ {
+    tcIdx = st.traitAssocConsts.lookupIndex(trName);
+    if tcIdx >= 0 {
+        tcs = st.traitAssocConsts.valueRefAt(tcIdx);
+        for i in 0..size(tcs) {
+            tc = &get(*tcs, i);
+            if (*tc).name = *constName { return (true, clone(*tc)); };
+        };
+    };
+    return (false, TraitAssocConst { name: String::new(), tyNode: 0 - 1, insNode: 0 - 1, hasDefault: false, defaultExprNode: 0 - 1 });
+};
+
+fn collectOpaqueSuperClosure(
+    st: St,
+    rootName: &String,
+    curName: &String,
+    curArgs: &List<Int>,
+    visited: &mut HashSet<String>,
+    closure: &mut List<OpaqueTraitEntry>,
+    superConstraintEdges: &mut List<(String, String, Int, List<String>, List<Int>)>,
+    depth: Int
+) -> St ~ {
+    if depth <= 0 {
+        return typeError(st, catStrS("supertrait hierarchy too deep for impl ", clone(*rootName)));
+    };
+    if isForbiddenOpaqueTrait(&st, curName) {
+        if *curName = *rootName {
+            return typeError(st, catSStr(catStrS("impl Trait return bound cannot use forbidden trait ", clone(*curName)), ""));
+        };
+        return typeError(st, catStrings(catSStr(catStrS("impl Trait return bound ", clone(*rootName)), " transitively requires forbidden trait "), clone(*curName)));
+    };
+    curSpec = traitSpecOf(&st, curName, curArgs);
+    if HashSet::contains(visited, &curSpec) { return st; };
+    visited.insert(clone(curSpec));
+    curParams = HashMap::lookup(&st.traitParams, curName, []);
+    let directSupers: List<String> = [];
+    // Visit declared supertraits (`trait Sub: Super<...>`)
+    tsIdx = st.traitSupers.lookupIndex(curName);
+    if tsIdx >= 0 {
+        sups = clone(*st.traitSupers.valueRefAt(tsIdx));
+        for si in 0..size(&sups) {
+            sup = &get(sups, si);
+            st = argListOf(st, (*sup).argsNode);
+            if st.status != 0 { return st; };
+            rawSupArgs = clone(st.te.types);
+            let subArgs: List<Int> = [];
+            for ai in 0..size(&rawSupArgs) {
+                st = substTraitArgs(st, &curParams, curArgs, get(&rawSupArgs, ai));
+                if st.status != 0 { return st; };
+                if tyMentionsSelfParam(&st, st.ty, 16) {
+                    return typeError(st, catStrings(catSStr(catStrS("impl Trait return bound ", clone(*rootName)), " has supertrait argument mentioning Self: "), clone((*sup).name)));
+                };
+                subArgs.push(st.ty);
+            };
+            supSpec = traitSpecOf(&st, &(*sup).name, &subArgs);
+            directSupers.push(clone(supSpec));
+            if (*sup).csNode >= 0 && size(listItems(&st.nodes, (*sup).csNode)) > 0 {
+                superConstraintEdges.push((clone((*sup).name), clone(supSpec), (*sup).csNode, clone(curParams), clone(*curArgs)));
+            };
+            st = collectOpaqueSuperClosure(st, rootName, &(*sup).name, &subArgs, visited, closure, superConstraintEdges, depth - 1);
+            if st.status != 0 { return st; };
+        };
+    };
+    // Also check `where Self: Super<...>` predicates in `st.traitWhere` (including parameterized supertraits).
+    wh = HashMap::lookup(&st.traitWhere, curName, 0 - 1);
+    if wh >= 0 {
+        pids = listItems(&st.nodes, wh);
+        for pi in 0..size(&pids) {
+            pnode = nodeIn(&st.nodes, get(&pids, pi));
+            if pnode is AstNode::WherePred {
+                wp = (pnode as AstNode::WherePred).value;
+                if wp is AstWherePred::TypeBound {
+                    tb = wp as AstWherePred::TypeBound;
+                    tn = nodeIn(&st.nodes, tb.ty);
+                    isSelf = false;
+                    if tn is AstNode::Type {
+                        tv = (tn as AstNode::Type).value;
+                        if tv is Type::TNamed && (tv as Type::TNamed).base.eqStr("Self") { isSelf = true; };
+                        if tv is Type::TParam && (tv as Type::TParam).name.eqStr("Self") { isSelf = true; };
+                    };
+                    if isSelf {
+                        wbids = listItems(&st.nodes, tb.bs);
+                        for wbi in 0..size(&wbids) {
+                            wbn = nodeIn(&st.nodes, get(&wbids, wbi));
+                            if wbn is AstNode::Bound {
+                                wbd = (wbn as AstNode::Bound).value;
+                                wn = nameText(&st.nodes, wbd.n);
+                                if isForbiddenOpaqueTrait(&st, &wn) {
+                                    return typeError(st, catStrings(catSStr(catStrS("impl Trait return bound ", clone(*rootName)), " transitively requires forbidden trait "), clone(wn)));
+                                };
+                                wtycs = codecTypesAt(&st.nodes, wbd.ts);
+                                st = fromCodecs(st, &wtycs);
+                                if st.status != 0 { return st; };
+                                rawWArgs = clone(st.te.types);
+                                let subWArgs: List<Int> = [];
+                                for ai in 0..size(&rawWArgs) {
+                                    st = substTraitArgs(st, &curParams, curArgs, get(&rawWArgs, ai));
+                                    if st.status != 0 { return st; };
+                                    if tyMentionsSelfParam(&st, st.ty, 16) {
+                                        return typeError(st, catStrings(catSStr(catStrS("impl Trait return bound ", clone(*rootName)), " has supertrait argument mentioning Self: "), clone(wn)));
+                                    };
+                                    subWArgs.push(st.ty);
+                                };
+                                wSpec = traitSpecOf(&st, &wn, &subWArgs);
+                                directSupers.push(clone(wSpec));
+                                if wbd.cs >= 0 && size(listItems(&st.nodes, wbd.cs)) > 0 {
+                                    superConstraintEdges.push((clone(wn), clone(wSpec), wbd.cs, clone(curParams), clone(*curArgs)));
+                                };
+                                st = collectOpaqueSuperClosure(st, rootName, &wn, &subWArgs, visited, closure, superConstraintEdges, depth - 1);
+                                if st.status != 0 { return st; };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    // Post-order push so every supertrait precedes every subtrait in `closure`.
+    closure.push(OpaqueTraitEntry {
+        name: clone(*curName),
+        args: clone(*curArgs),
+        spec: curSpec,
+        directSupers: directSupers,
+    });
+    return st;
+};
+
+fn processOpaqueAssocConstraints(
+    st: St,
+    ownerTraitName: &String,
+    ownerTraitSpec: &String,
+    csNode: Int,
+    subParams: &List<String>,
+    subArgs: &List<Int>,
+    closure: &List<OpaqueTraitEntry>,
+    assocTypes: &mut List<OpaqueAssocTypeEq>,
+    assocConsts: &mut List<OpaqueAssocConstEq>
+) -> St ~ {
+    cids = listItems(&st.nodes, csNode);
+    for ci in 0..size(&cids) {
+        cnod = nodeIn(&st.nodes, get(&cids, ci));
+        if cnod is AstNode::AssocConstraint {
+            ac = (cnod as AstNode::AssocConstraint).value;
+            match ac {
+                AstAssocConstraint::TypeBound { n: an, bs: bsNode } => {
+                    aname = nameText(&st.nodes, an);
+                    return typeError(st, catStrings(catSStr(catStrS("impl Trait return bound cannot use associated type bound on ", aname), "; specify an explicit equality "), catStrS("for ", clone(*ownerTraitSpec))));
+                },
+                AstAssocConstraint::TypeEq { n: an, ty: rhsNode } => {
+                    assocName = nameText(&st.nodes, an);
+                    defSpec = findItemSpecInClosure(&st, closure, ownerTraitSpec, &assocName, false, 32);
+                    if defSpec.eqStr("$ambig") {
+                        return typeError(st, catStrings(catSStr(catStrS("ambiguous associated type ", assocName), " in impl "), clone(*ownerTraitSpec)));
+                    };
+                    if size(&defSpec.bytes) = 0 {
+                        return typeError(st, catStrings(catSStr(catStrS("trait ", clone(*ownerTraitName)), " has no associated type "), assocName));
+                    };
+                    eIdx = findClosureEntryBySpec(closure, &defSpec);
+                    if eIdx < 0 || eIdx >= size(closure) {
+                        return typeError(st, catStrings(catSStr(catStrS("associated type ", assocName), " belongs to trait not in bound closure: "), defSpec));
+                    };
+                    ent = &get(*closure, eIdx);
+                    rhsC = codecTypeAt(&st.nodes, rhsNode);
+                    st = fromCodec(st, &rhsC);
+                    if st.status != 0 { return st; };
+                    if size(subParams) > 0 {
+                        st = substTraitArgs(st, subParams, subArgs, st.ty);
+                        if st.status != 0 { return st; };
+                    };
+                    rhsTy = st.ty;
+                    st = checkType(st, rhsTy);
+                    if st.status != 0 { return st; };
+                    st = normalizeTy(st, rhsTy);
+                    if st.status != 0 { return st; };
+                    rhsTy = st.ty;
+                    if !tyIsConcreteForOpaque(&st, rhsTy, 32) {
+                        return typeError(st, catStrings(catSStr(catStrS("associated type equality ", assocName), " in impl Trait must be a concrete type, got "), render(&st, rhsTy)));
+                    };
+                    st = recordAssocTypeEq(st, assocTypes, &(*ent).name, &(*ent).spec, &assocName, rhsTy);
+                    if st.status != 0 { return st; };
+                },
+                AstAssocConstraint::ConstEq { n: an, e: eNode } => {
+                    constName = nameText(&st.nodes, an);
+                    defSpecC = findItemSpecInClosure(&st, closure, ownerTraitSpec, &constName, true, 32);
+                    if defSpecC.eqStr("$ambig") {
+                        return typeError(st, catStrings(catSStr(catStrS("ambiguous associated constant ", constName), " in impl "), clone(*ownerTraitSpec)));
+                    };
+                    if size(&defSpecC.bytes) = 0 {
+                        return typeError(st, catStrings(catSStr(catStrS("trait ", clone(*ownerTraitName)), " has no associated constant "), constName));
+                    };
+                    eIdxC = findClosureEntryBySpec(closure, &defSpecC);
+                    if eIdxC < 0 || eIdxC >= size(closure) {
+                        return typeError(st, catStrings(catSStr(catStrS("associated constant ", constName), " belongs to trait not in bound closure: "), defSpecC));
+                    };
+                    entC = &get(*closure, eIdxC);
+                    (hasDeclC, tcDecl) = lookupTraitAssocConstDecl(&st, &(*entC).name, &constName);
+                    if !hasDeclC || tcDecl.tyNode < 0 {
+                        return typeError(st, catStrings(catSStr(catStrS("trait ", clone((*entC).name)), " has no associated constant "), constName));
+                    };
+                    tcParams = HashMap::lookup(&st.traitParams, &(*entC).name, []);
+                    tcC = codecTypeAt(&st.nodes, tcDecl.tyNode);
+                    st = fromCodec(st, &tcC);
+                    if st.status != 0 { return st; };
+                    st = substTraitArgs(st, &tcParams, &(*entC).args, st.ty);
+                    if st.status != 0 { return st; };
+                    cty = st.ty;
+                    st = checkType(st, cty);
+                    if st.status != 0 { return st; };
+                    st = normalizeTy(st, cty);
+                    if st.status != 0 { return st; };
+                    cty = st.ty;
+                    st = inferExpr(st, eNode);
+                    if st.status != 0 { return st; };
+                    texpr = clone(st.te);
+                    st = expect(st, catStrS("associated constant ", clone(constName)), cty, head(&texpr.types));
+                    if st.status != 0 { return st; };
+                    ev = evalConstExpr(&st, texpr.node);
+                    if !ev.ok {
+                        return typeError(st, catStrings(catSStr(catStrS("associated constant ", constName), " in impl Trait must be a compile-time constant: "), ev.err));
+                    };
+                    st = emitConstValExpr(st, &ev.val);
+                    valNode = st.nid;
+                    st = recordAssocConstEq(st, assocConsts, &(*entC).name, &(*entC).spec, &constName, cty, ev.val, valNode);
+                    if st.status != 0 { return st; };
+                },
+            };
+        };
+    };
+    return st;
+};
+
+fn buildOpaqueBoundPlan(st: St, fnName: &String, bsNode: Int) -> (St, OpaqueBoundPlan) ~ {
+    emptyPlan = OpaqueBoundPlan { closure: [], assocTypes: [], assocConsts: [] };
+    bids = listItems(&st.nodes, bsNode);
+    if size(&bids) = 0 {
+        return (typeError(st, catStrS("impl Trait return type on ", catSStr(clone(*fnName), " requires at least one trait bound"))), emptyPlan);
+    };
+    let visited: HashSet<String> = HashSet::new();
+    let closure: List<OpaqueTraitEntry> = [];
+    let assocTypes: List<OpaqueAssocTypeEq> = [];
+    let assocConsts: List<OpaqueAssocConstEq> = [];
+    let declaredBounds: List<(String, String, Int)> = [];
+    let superConstraintEdges: List<(String, String, Int, List<String>, List<Int>)> = [];
+
+    for bi in 0..size(&bids) {
+        bnod = nodeIn(&st.nodes, get(&bids, bi));
+        if !(bnod is AstNode::Bound) {
+            return (typeError(st, String::fromStr("invalid trait bound in impl Trait return type")), emptyPlan);
+        };
+        bd = (bnod as AstNode::Bound).value;
+        trName = nameText(&st.nodes, bd.n);
+        if !HashSet::contains(&st.traits, &trName) {
+            return (typeError(st, catSStr(catStrS("unknown trait ", trName), " in impl Trait return type")), emptyPlan);
+        };
+        tycs = codecTypesAt(&st.nodes, bd.ts);
+        st = fromCodecs(st, &tycs);
+        if st.status != 0 { return (st, emptyPlan); };
+        bArgs = clone(st.te.types);
+        for ai in 0..size(&bArgs) {
+            a = get(&bArgs, ai);
+            st = checkType(st, a);
+            if st.status != 0 { return (st, emptyPlan); };
+            if !tyIsConcreteForOpaque(&st, a, 32) {
+                return (typeError(st, catStrings(catSStr(catStrS("trait argument in impl ", clone(trName)), " must be concrete, got "), render(&st, a))), emptyPlan);
+            };
+        };
+        bInfo = BoundInfo { p: String::fromStr("$opaque"), n: clone(trName), ts: clone(bArgs), fnKind: Option::None };
+        st = checkBoundTrait(st, &bInfo, String::new(), catStrS(" in return type of ", clone(*fnName)), catStrS(" in return type of ", clone(*fnName)));
+        if st.status != 0 { return (st, emptyPlan); };
+        trSpec = traitSpecOf(&st, &trName, &bArgs);
+        declaredBounds.push((clone(trName), trSpec, bd.cs));
+        st = collectOpaqueSuperClosure(st, &trName, &trName, &bArgs, &mut visited, &mut closure, &mut superConstraintEdges, 32);
+        if st.status != 0 { return (st, emptyPlan); };
+    };
+
+    // Process explicit associated equalities from supertrait headers first, then user-declared bounds.
+    for ei in 0..size(&superConstraintEdges) {
+        edge = &get(superConstraintEdges, ei);
+        st = processOpaqueAssocConstraints(st, &(*edge).0, &(*edge).1, (*edge).2, &(*edge).3, &(*edge).4, &closure, &mut assocTypes, &mut assocConsts);
+        if st.status != 0 { return (st, emptyPlan); };
+    };
+    let emptyNames: List<String> = [];
+    let emptyTys: List<Int> = [];
+    for di in 0..size(&declaredBounds) {
+        db = &get(declaredBounds, di);
+        st = processOpaqueAssocConstraints(st, &(*db).0, &(*db).1, (*db).2, &emptyNames, &emptyTys, &closure, &mut assocTypes, &mut assocConsts);
+        if st.status != 0 { return (st, emptyPlan); };
+    };
+
+    // Self parameter used to validate method signatures per trait entry with entry-scoped projection equations.
+    dAtS = addTyIn(&mut st, Ty { kind: TyKind::Param, name: String::fromStr("Self"), args: [], n: 0, flag: false, sizes: [], types: [] });
+    selfParamTy = st.ty;
+
+    // Validate every trait in the transitive closure:
+    // (a) all associated types have explicit public equalities & satisfy their declared bounds;
+    // (b) all associated constants have explicit public equalities;
+    // (c) all methods use Self only as receiver (&Self, &mut Self, or Self), and reject async/ghost/generic methods.
+    for ci in 0..size(&closure) {
+        ent = &get(closure, ci);
+        taIdx = st.traitAssocTypes.lookupIndex(&(*ent).name);
+        if taIdx >= 0 {
+            tas = clone(*st.traitAssocTypes.valueRefAt(taIdx));
+            for ti in 0..size(&tas) {
+                ta = &get(tas, ti);
+                if !isHiddenAsyncAssocName(&(*ta).name) {
+                    if size(&(*ta).gatParams) > 0 {
+                        return (typeError(st, catStrings(catSStr(catStrS("generic associated type ", clone((*ent).name)), "::"), catSStr(clone((*ta).name), " is not supported in impl Trait return types"))), emptyPlan);
+                    };
+                    eqIdx = findAssocTypeEq(&assocTypes, &(*ent).spec, &(*ta).name);
+                    if eqIdx < 0 || eqIdx >= size(&assocTypes) {
+                        return (typeError(st, catStrings(catSStr(catStrS("impl Trait return bound ", clone((*ent).spec)), " must specify associated type "), clone((*ta).name))), emptyPlan);
+                    };
+                    rhsTy = get(&assocTypes, eqIdx).rhsTy;
+                    if (*ta).boundsNode >= 0 && size(listItems(&st.nodes, (*ta).boundsNode)) > 0 {
+                        st = boundsOf(st, (*ta).boundsNode);
+                        if st.status != 0 { return (st, emptyPlan); };
+                        taBs = clone(st.boundsOut);
+                        for tbi in 0..size(&taBs) {
+                            st = checkBound(st, fnName, &emptyNames, &emptyTys, &emptyNames, &emptyTys, &get(taBs, tbi), rhsTy);
+                            if st.status != 0 { return (st, emptyPlan); };
+                        };
+                    };
+                };
+            };
+        };
+        tcIdx = st.traitAssocConsts.lookupIndex(&(*ent).name);
+        if tcIdx >= 0 {
+            tcs = clone(*st.traitAssocConsts.valueRefAt(tcIdx));
+            for ti in 0..size(&tcs) {
+                tc = &get(tcs, ti);
+                ceIdx = findAssocConstEq(&assocConsts, &(*ent).spec, &(*tc).name);
+                if ceIdx < 0 {
+                    return (typeError(st, catStrings(catSStr(catStrS("impl Trait return bound ", clone((*ent).spec)), " must specify associated constant "), clone((*tc).name))), emptyPlan);
+                };
+            };
+        };
+        tfIdx = st.traitFns.lookupIndex(&(*ent).name);
+        if tfIdx >= 0 {
+            tfIds = clone(*st.traitFns.valueRefAt(tfIdx));
+            tparams = HashMap::lookup(&st.traitParams, &(*ent).name, []);
+            (st, selfProjEqs) = buildSelfProjEqsForEntry(st, selfParamTy, ent, &closure, &assocTypes);
+            (st, selfConstEqs) = buildSelfConstEqsForEntry(st, selfParamTy, ent, &closure, &assocConsts);
+            outerPE = clone(st.projEqs);
+            outerCE = clone(st.constEqs);
+            outerAB = clone(st.activeBounds);
+            for pe in &selfProjEqs { st.projEqs.push(clone(pe)); };
+            for ce in &selfConstEqs { st.constEqs.push(clone(ce)); };
+            entryAB = [BoundInfo { p: String::fromStr("Self"), n: clone((*ent).name), ts: clone((*ent).args), fnKind: Option::None }];
+            st.activeBounds = entryAB;
+            for fi in 0..size(&tfIds) {
+                tf = traitFnOf(&st, get(&tfIds, fi));
+                mname = nameText(&st.nodes, tf.n);
+                if traitMethodIsAsync(&st, &(*ent).name, &mname) {
+                    st.projEqs = outerPE;
+                    st.constEqs = outerCE;
+                    st.activeBounds = outerAB;
+                    return (typeError(st, catStrings(catSStr(catStrS("async trait method ", clone((*ent).name)), "::"), catSStr(mname, " is not supported in impl Trait return types"))), emptyPlan);
+                };
+                if tf.isGhost {
+                    st.projEqs = outerPE;
+                    st.constEqs = outerCE;
+                    st.activeBounds = outerAB;
+                    return (typeError(st, catStrings(catSStr(catStrS("ghost trait method ", clone((*ent).name)), "::"), catSStr(mname, " is not supported in impl Trait return types"))), emptyPlan);
+                };
+                st = fnSigOfSystemRegion(st, tf.ps, tf.sig);
+                if st.status != 0 { st.projEqs = outerPE; st.constEqs = outerCE; st.activeBounds = outerAB; return (st, emptyPlan); };
+                mfs = clone(st.fnSig);
+                if size(&mfs.types) > 0 || size(&mfs.sizes) > 0 || size(listItems(&st.nodes, tf.wh)) > 0 {
+                    st.projEqs = outerPE;
+                    st.constEqs = outerCE;
+                    st.activeBounds = outerAB;
+                    return (typeError(st, catStrings(catSStr(catStrS("generic trait method ", clone((*ent).name)), "::"), catSStr(mname, " is not supported in impl Trait return types"))), emptyPlan);
+                };
+                // Check method parameters: Self may appear ONLY as receiver in param 0.
+                for pi in 0..size(&mfs.ptys) {
+                    st = substTraitArgs(st, &tparams, &(*ent).args, get(&mfs.ptys, pi));
+                    st = substSelfAs(st, String::fromStr("Self"), selfParamTy, st.ty);
+                    st = normalizeTy(st, st.ty);
+                    if st.status != 0 { st.projEqs = outerPE; st.constEqs = outerCE; st.activeBounds = outerAB; return (st, emptyPlan); };
+                    pty = st.ty;
+                    if pi = 0 {
+                        if selfReceiverMode(&st, pty) = 0 && tyMentionsSelfParam(&st, pty, 32) {
+                            st.projEqs = outerPE;
+                            st.constEqs = outerCE;
+                            st.activeBounds = outerAB;
+                            return (typeError(st, catStrings(catSStr(catStrS("impl Trait method ", clone((*ent).name)), "::"), catSStr(mname, " may only use Self as receiver (self: &Self, self: &mut Self, or self: Self)"))), emptyPlan);
+                        };
+                    } else if tyMentionsSelfParam(&st, pty, 32) {
+                        st.projEqs = outerPE;
+                        st.constEqs = outerCE;
+                        st.activeBounds = outerAB;
+                        return (typeError(st, catStrings(catSStr(catStrS("impl Trait method ", clone((*ent).name)), "::"), catSStr(mname, " may only use Self as receiver (self: &Self, self: &mut Self, or self: Self)"))), emptyPlan);
+                    };
+                };
+                st = substTraitArgs(st, &tparams, &(*ent).args, mfs.rty);
+                st = substSelfAs(st, String::fromStr("Self"), selfParamTy, st.ty);
+                st = normalizeTy(st, st.ty);
+                if st.status != 0 { st.projEqs = outerPE; st.constEqs = outerCE; st.activeBounds = outerAB; return (st, emptyPlan); };
+                if tyMentionsSelfParam(&st, st.ty, 32) {
+                    st.projEqs = outerPE;
+                    st.constEqs = outerCE;
+                    st.activeBounds = outerAB;
+                    return (typeError(st, catStrings(catSStr(catStrS("impl Trait method ", clone((*ent).name)), "::"), catSStr(mname, " cannot return Self in impl Trait"))), emptyPlan);
+                };
+            };
+            st.projEqs = outerPE;
+            st.constEqs = outerCE;
+            st.activeBounds = outerAB;
+        };
+    };
+
+    return (st, OpaqueBoundPlan { closure: closure, assocTypes: assocTypes, assocConsts: assocConsts });
+};
+
+fn buildForwardingImplDef(
+    st: St,
+    carrierName: &String,
+    carrierTy: Int,
+    witnessTy: Int,
+    entry: &OpaqueTraitEntry,
+    plan: &OpaqueBoundPlan
+) -> St ~ {
+    let items: List<Int> = [];
+    // 1. Associated type definitions for this trait
+    taIdx = st.traitAssocTypes.lookupIndex(&(*entry).name);
+    if taIdx >= 0 {
+        tas = clone(*st.traitAssocTypes.valueRefAt(taIdx));
+        for ti in 0..size(&tas) {
+            ta = &get(tas, ti);
+            if !isHiddenAsyncAssocName(&(*ta).name) {
+                eqIdx = findAssocTypeEq(&plan.assocTypes, &(*entry).spec, &(*ta).name);
+                if eqIdx >= 0 && eqIdx < size(&plan.assocTypes) {
+                    rhsTy = get(&plan.assocTypes, eqIdx).rhsTy;
+                    st = emitName(st, clone((*ta).name));
+                    anNode = st.nid;
+                    let noPs: List<String> = [];
+                    st = emitNames(st, &noPs);
+                    psNode = st.nid;
+                    dWh = emitIn(&mut st, AstNode::WherePreds { value: AstWherePreds::End });
+                    whNode = st.nid;
+                    st = emitType(st, rhsTy);
+                    tyNode = st.nid;
+                    dItd = emitIn(&mut st, AstNode::Statement { value: AstStatement::ImplTypeDef { n: anNode, ps: psNode, wh: whNode, ty: tyNode } });
+                    items.push(st.nid);
+                };
+            };
+        };
+    };
+    // 2. Associated constant definitions for this trait
+    tcIdx = st.traitAssocConsts.lookupIndex(&(*entry).name);
+    if tcIdx >= 0 {
+        tcs = clone(*st.traitAssocConsts.valueRefAt(tcIdx));
+        for ti in 0..size(&tcs) {
+            tc = &get(tcs, ti);
+            ceIdx = findAssocConstEq(&plan.assocConsts, &(*entry).spec, &(*tc).name);
+            if ceIdx >= 0 && ceIdx < size(&plan.assocConsts) {
+                ce = &get(plan.assocConsts, ceIdx);
+                st = emitName(st, clone((*tc).name));
+                cnNode = st.nid;
+                st = emitType(st, (*ce).cty);
+                ctyNode = st.nid;
+                dIcd = emitIn(&mut st, AstNode::Statement { value: AstStatement::ImplConstDef { n: cnNode, ty: ctyNode, e: (*ce).valNode } });
+                items.push(st.nid);
+            };
+        };
+    };
+    // 3. Forwarding methods (strictly using the trait's own contracts & termination!)
+    tfIdx = st.traitFns.lookupIndex(&(*entry).name);
+    if tfIdx >= 0 {
+        tfIds = clone(*st.traitFns.valueRefAt(tfIdx));
+        tparams = HashMap::lookup(&st.traitParams, &(*entry).name, []);
+        witnessDisp = if kindOf(&st, witnessTy) = TyKind::Named { instanceName(&st, witnessTy) } else { render(&st, witnessTy) };
+        dAtS = addTyIn(&mut st, Ty { kind: TyKind::Param, name: String::fromStr("Self"), args: [], n: 0, flag: false, sizes: [], types: [] });
+        selfParamTy = st.ty;
+        (st, selfProjEqs) = buildSelfProjEqsForEntry(st, selfParamTy, entry, &plan.closure, &plan.assocTypes);
+        (st, selfConstEqs) = buildSelfConstEqsForEntry(st, selfParamTy, entry, &plan.closure, &plan.assocConsts);
+        outerPE = clone(st.projEqs);
+        outerCE = clone(st.constEqs);
+        outerAB = clone(st.activeBounds);
+        for pe in &selfProjEqs { st.projEqs.push(clone(pe)); };
+        for ce in &selfConstEqs { st.constEqs.push(clone(ce)); };
+        entryAB = [BoundInfo { p: String::fromStr("Self"), n: clone((*entry).name), ts: clone((*entry).args), fnKind: Option::None }];
+        st.activeBounds = entryAB;
+        for fi in 0..size(&tfIds) {
+            tf = traitFnOf(&st, get(&tfIds, fi));
+            mname = nameText(&st.nodes, tf.n);
+            st = fnSigOfSystemRegion(st, tf.ps, tf.sig);
+            if st.status != 0 { st.projEqs = outerPE; st.constEqs = outerCE; st.activeBounds = outerAB; return st; };
+            mfs = clone(st.fnSig);
+            let fwdPtys: List<Int> = [];
+            let callArgs: List<Int> = [];
+            for pi in 0..size(&mfs.ptys) {
+                rawP = get(&mfs.ptys, pi);
+                st = substTraitArgs(st, &tparams, &(*entry).args, rawP);
+                st = substSelfAs(st, String::fromStr("Self"), selfParamTy, st.ty);
+                st = normalizeTy(st, st.ty);
+                if st.status != 0 { st.projEqs = outerPE; st.constEqs = outerCE; st.activeBounds = outerAB; return st; };
+                pWithSelf = st.ty;
+                recvMode = if pi = 0 { selfReceiverMode(&st, pWithSelf) } else { 0 };
+                st = substSelfAs(st, String::fromStr("Self"), carrierTy, pWithSelf);
+                st = normalizeTy(st, st.ty);
+                if st.status != 0 { st.projEqs = outerPE; st.constEqs = outerCE; st.activeBounds = outerAB; return st; };
+                fwdPty = st.ty;
+                fwdPtys.push(fwdPty);
+                pname = if pi < size(&mfs.params) { clone(get(&mfs.params, pi)) } else { String::new() };
+                if recvMode = 1 {
+                    st = emitVar(st, pname);
+                    st = dFieldExpr(st, st.nid, String::fromStr("$inner"));
+                    callArgs.push(st.nid);
+                } else if recvMode = 2 {
+                    st = emitVar(st, pname);
+                    st = dFieldExpr(st, st.nid, String::fromStr("$inner"));
+                    st = dPrimExpr(st, AstPrim::BorrowOf, [String::fromStr("place")], [st.nid]);
+                    callArgs.push(st.nid);
+                } else if recvMode = 3 {
+                    st = emitVar(st, pname);
+                    st = dFieldExpr(st, st.nid, String::fromStr("$inner"));
+                    st = dPrimExpr(st, AstPrim::BorrowMutOf, [String::fromStr("place")], [st.nid]);
+                    callArgs.push(st.nid);
+                } else {
+                    pk = kindOf(&st, fwdPty);
+                    st = emitVar(st, pname);
+                    if pk = TyKind::MutRef {
+                        st = dPrimExpr(st, AstPrim::BorrowMutOf, [String::fromStr("place")], [st.nid]);
+                    } else if pk = TyKind::Ref {
+                        st = dPrimExpr(st, AstPrim::BorrowOf, [String::fromStr("place")], [st.nid]);
+                    };
+                    callArgs.push(st.nid);
+                };
+            };
+            st = substTraitArgs(st, &tparams, &(*entry).args, mfs.rty);
+            st = substSelfAs(st, String::fromStr("Self"), selfParamTy, st.ty);
+            st = normalizeTy(st, st.ty);
+            if st.status != 0 { st.projEqs = outerPE; st.constEqs = outerCE; st.activeBounds = outerAB; return st; };
+            st = substSelfAs(st, String::fromStr("Self"), carrierTy, st.ty);
+            st = normalizeTy(st, st.ty);
+            if st.status != 0 { st.projEqs = outerPE; st.constEqs = outerCE; st.activeBounds = outerAB; return st; };
+            fwdRty = st.ty;
+
+            // Emit call `<Witness as TraitSpec>::m(callArgs...)`
+            targetCallee = implFunctionName(&witnessDisp, &(*entry).spec, &mname);
+            st = emitVar(st, targetCallee);
+            st = emitCall(st, st.nid, &callArgs);
+            callNid = st.nid;
+            dRet = emitIn(&mut st, AstNode::Statement { value: AstStatement::Return { e: callNid } });
+            bodyStmts = [st.nid];
+            st = emitStatements(st, &bodyStmts);
+            bodyNode = st.nid;
+
+            st = emitTypes(st, &fwdPtys);
+            tsNode = st.nid;
+            st = emitType(st, fwdRty);
+            retNode = st.nid;
+            st = emitNames(st, &mfs.sizes);
+            ssNode = st.nid;
+            st = emitNames(st, &mfs.types);
+            tpsNode = st.nid;
+            st = emitNames(st, &mfs.writes);
+            wsNode = st.nid;
+            st = emitNames(st, &mfs.froms);
+            fsNode = st.nid;
+            dSig = emitIn(&mut st, AstNode::Signature { value: AstSignature { ts: tsNode, ret: retNode, ss: ssNode, ps: tpsNode, ws: wsNode, fs: fsNode } });
+            sigNode = st.nid;
+            dBody = emitIn(&mut st, AstNode::Body { value: AstBody::NativeFunct { sig: sigNode, term: tf.term, stmts: bodyNode } });
+            fnBodyNode = st.nid;
+            let noProofs: List<Int> = [];
+            st = emitProofs(st, &noProofs);
+            exNode = st.nid;
+            dVf = emitIn(&mut st, AstNode::Value { value: AstValue::VFunct { ps: tf.ps, ins: tf.ins, outs: tf.outs, body: fnBodyNode, exports: exNode } });
+            st = emitVal(st, st.nid);
+            valExprNode = st.nid;
+            implFnNm = implFunctionName(carrierName, &(*entry).spec, &mname);
+            st = emitName(st, implFnNm);
+            fnNameNode = st.nid;
+            dAsg = emitIn(&mut st, AstNode::Statement { value: AstStatement::Assign { n: fnNameNode, e: valExprNode } });
+            items.push(st.nid);
+        };
+        st.projEqs = outerPE;
+        st.constEqs = outerCE;
+        st.activeBounds = outerAB;
+    };
+
+    st = emitName(st, clone((*entry).name));
+    trNameNode = st.nid;
+    dOptTr = emitIn(&mut st, AstNode::OptName { value: AstOptName::SomeName { n: trNameNode } });
+    traitOptNode = st.nid;
+    st = emitArgListNodes(st, &(*entry).args);
+    argsNode = st.nid;
+    st = emitName(st, clone(*carrierName));
+    ownNameNode = st.nid;
+    st = emitType(st, carrierTy);
+    ownTyNode = st.nid;
+    dBs = emitIn(&mut st, AstNode::Bounds { value: AstBounds::End });
+    bsNode = st.nid;
+    st = emitStatements(st, &items);
+    xsNode = st.nid;
+    return checkImplDefWithWhere(st, true, traitOptNode, argsNode, ownNameNode, ownTyNode, bsNode, xsNode, 0 - 1);
+};
+
+fn checkOpaqueReturnFn(st: St, top: Bool, bsNode: Int, sNode: Int) -> St ~ {
+    if !top {
+        return typeError(st, String::fromStr("impl Trait return types are only supported on top-level named functions"));
+    };
+    innerStmt = stmtOf(&st, sNode);
+    if !(innerStmt is AstStatement::Assign) {
+        return typeError(st, String::fromStr("impl Trait return type must wrap a named function definition"));
+    };
+    a = innerStmt as AstStatement::Assign;
+    v = functionValue(&st, a.e);
+    if v < 0 {
+        return typeError(st, String::fromStr("impl Trait return type must wrap a named function definition"));
+    };
+    fnName = nameText(&st.nodes, a.n);
+    if HashMap::contains(&st.templates, &fnName) {
+        return typeError(st, catSStr(clone(fnName), " is already defined"));
+    };
+    if HashSet::contains(&st.ghostFns, &fnName) {
+        return typeError(st, String::fromStr("ghost fn cannot return impl Trait"));
+    };
+    if HashSet::contains(&st.constFns, &fnName) {
+        return typeError(st, String::fromStr("const fn cannot return impl Trait"));
+    };
+
+    value = nativeFn(&st.nodes, v);
+    st = fnSigOfSystemRegion(st, value.ps, value.sig);
+    if st.status != 0 { return st; };
+    fs0 = clone(st.fnSig);
+    if size(&fs0.types) > 0 || size(&fs0.sizes) > 0 {
+        return typeError(st, String::fromStr("generic functions returning impl Trait are not yet supported"));
+    };
+    if size(&fs0.froms) > 0 {
+        return typeError(st, String::fromStr("functions returning impl Trait cannot return a borrowed reference (remove from)"));
+    };
+
+    // 1. Validate admissible bounds (transitively), explicit associated equalities, and Self-receiver-only methods.
+    (st, plan) = buildOpaqueBoundPlan(st, &fnName, bsNode);
+    if st.status != 0 { return st; };
+
+    // 2. Reserve the abstract carrier type and abstract function signature FIRST.
+    carrierName = opaqueCarrierName(&fnName);
+    st = namedTy(st, clone(carrierName), []);
+    carrierTy = st.ty;
+    st.types.insert(clone(carrierName), [clone(carrierName)]);
+    st.ownTypes.insert(clone(carrierName));
+    st.implHeaders.opaque.carriers.insert(clone(carrierName));
+
+    pubFs = FnSig {
+        params: clone(fs0.params),
+        ptys: clone(fs0.ptys),
+        rty: carrierTy,
+        sizes: [],
+        types: [],
+        writes: clone(fs0.writes),
+        froms: [],
+    };
+    st = fnTypeOf(st, &pubFs);
+    pubFnT = st.ty;
+    st.fns.insert(clone(fnName), pubFnT);
+    st = assignVar(st, &fnName, pubFnT);
+    if st.status != 0 { return st; };
+
+    // 3. Check parameter types, preconditions, termination, and body with ONE producer-local witness slot.
+    if st.curLine > 0 { st.declSpans.insertIfAbsent(clone(fnName), Span { line: st.curLine, col: st.curCol }); };
+    st = freshVar(st);
+    witnessVar = st.ty;
+
+    outerDefChecking = st.defChecking;
+    outerOldParams = clone(st.oldParams);
+    outerSizes = clone(st.sizeScope);
+    outerTypes = clone(st.typeScope);
+    outerRegions = clone(st.regionScope);
+    outerRegion = st.currentRegion;
+    outerActive = clone(st.activeLocals);
+    outerWithTargets = clone(st.withTargets);
+    outerParamLifetimes = clone(st.paramLifetimes);
+    outerPendingLt = clone(st.pendingLtOutlives);
+    outerPendingTy = clone(st.pendingTyOutlives);
+    outerWithLocals = clone(st.withLocals);
+    outerEscaped = clone(st.escapedLocals);
+    outerCurrent = clone(st.current);
+    outerReadOnly = clone(st.readOnly);
+    outerMut = clone(st.mutParams);
+    outerWrites = clone(st.writes);
+    outerAliasNames = clone(st.aliasNames);
+    outerAliasPlaces = clone(st.aliasPlaces);
+    outerResultFrom = clone(st.resultFrom);
+    outerParams = clone(st.params);
+    outerOriginNames = clone(st.originNames);
+    outerOriginRoots = clone(st.originRoots);
+    outerRet = st.ret;
+    outerOpaqueCarrier = clone(st.implHeaders.opaque.retCarrier);
+    outerOpaqueTy = st.implHeaders.opaque.retTy;
+    outerOpaqueCount = st.implHeaders.opaque.retCount;
+
+    st.defChecking = false;
+    st.oldParams = HashMap::new();
+    st.sizeScope = [];
+    st.typeScope = [];
+    st.regionScope = [String::fromStr("ctx")];
+    st.activeLocals = [];
+    st.withTargets = [];
+    st.withLocals = [];
+    st.escapedLocals = HashMap::new();
+    st.pendingLtOutlives = [];
+    st.pendingTyOutlives = [];
+    st.current = clone(fnName);
+
+    for p in &pubFs.ptys {
+        st = checkType(st, p);
+        if st.status != 0 { return st; };
+    };
+    if size(&pubFs.params) != size(&pubFs.ptys) {
+        return typeError(st, catStrS("parameter/type arity mismatch in ", fnName));
+    };
+
+    let readOnly: List<String> = [];
+    let mutParams: List<String> = [];
+    let fnParamLts: HashMap<String, Int> = HashMap::new();
+    for pi in 0..size(&pubFs.params) {
+        if pi < size(&pubFs.ptys) {
+            pt0 = get(&pubFs.ptys, pi);
+            pk = kindOf(&st, pt0);
+            if pk = TyKind::Ref { readOnly.push(clone(get(&pubFs.params, pi))); };
+            if pk = TyKind::MutRef { mutParams.push(clone(get(&pubFs.params, pi))); };
+            if pk = TyKind::Ref || pk = TyKind::MutRef {
+                plt0 = refLifetimeOf(&st, pt0);
+                if plt0 >= 0 { fnParamLts.insert(clone(get(&pubFs.params, pi)), plt0); };
+            };
+        };
+    };
+    st.paramLifetimes = fnParamLts;
+    st.readOnly = clone(readOnly);
+    st.mutParams = clone(mutParams);
+    st.writes = clone(pubFs.writes);
+    st.aliasNames = [];
+    st.aliasPlaces = [];
+    st.resultFrom = [];
+    st.params = clone(pubFs.params);
+    st.originNames = [];
+    st.originRoots = [];
+
+    for pi in 0..size(&pubFs.params) {
+        if pi < size(&pubFs.ptys) {
+            ty = get(&pubFs.ptys, pi);
+            st = holdsRef(st, ty);
+            if st.status != 0 { return st; };
+            if st.ok {
+                param = get(&pubFs.params, pi);
+                root = clone(param);
+                k = kindOf(&st, ty);
+                if k != TyKind::Ref && k != TyKind::MutRef { root = parameterContents(&param); };
+                st = putOrigins(st, &param, [root]);
+            };
+        };
+    };
+    st = checkWriteTargets(st, &fnName, &pubFs.params, &pubFs.ptys, &pubFs.writes);
+    if st.status != 0 { return st; };
+
+    paramScope = oneScope();
+    for pi in 0..size(&pubFs.params) {
+        if pi < size(&pubFs.ptys) {
+            paramScope = bindIn(paramScope, &get(pubFs.params, pi), unrefOf(&st, get(&pubFs.ptys, pi)));
+        };
+    };
+    outerScopes = mem::replace(&mut st.scopes, clone(paramScope));
+
+    // Check preconditions and termination before body.
+    st.ret = carrierTy;
+    st = checkValidations(st, value.ins);
+    if st.status != 0 { return st; };
+    insNode = st.nid;
+    st = resolveTermination(st, value.term);
+    if st.status != 0 { return st; };
+    termNode = st.nid;
+
+    // Check body with producer-local witness slot + packing into `<fnName>$Opaque`.
+    st.scopes = clone(paramScope);
+    st = pushScope(st);
+    st.ret = witnessVar;
+    st.implHeaders.opaque.retCarrier = clone(carrierName);
+    st.implHeaders.opaque.retTy = carrierTy;
+    st.implHeaders.opaque.retCount = 0;
+    bodyStmts = listItems(&st.nodes, value.stmts);
+    st = checkStatements(st, false, &bodyStmts);
+    if st.status = 0 {
+        st = drainPendingOutlives(st);
+    };
+    bodyRetCount = st.implHeaders.opaque.retCount;
+    bodyTE = clone(st.te);
+    st.implHeaders.opaque.retCarrier = outerOpaqueCarrier;
+    st.implHeaders.opaque.retTy = outerOpaqueTy;
+    st.implHeaders.opaque.retCount = outerOpaqueCount;
+
+    // Restore outer function checking state before solving witness and emitting struct/impls
+    // (including on error so outer pending outlives lists are never lost).
+    st.sizeScope = outerSizes;
+    st.typeScope = outerTypes;
+    st.regionScope = outerRegions;
+    st.paramLifetimes = outerParamLifetimes;
+    st.pendingLtOutlives = outerPendingLt;
+    st.pendingTyOutlives = outerPendingTy;
+    st.currentRegion = outerRegion;
+    st.activeLocals = outerActive;
+    st.withTargets = outerWithTargets;
+    st.withLocals = outerWithLocals;
+    st.escapedLocals = outerEscaped;
+    st.current = outerCurrent;
+    st.ret = outerRet;
+    st.scopes = outerScopes;
+    st.oldParams = outerOldParams;
+    st.readOnly = outerReadOnly;
+    st.mutParams = outerMut;
+    st.writes = outerWrites;
+    st.aliasNames = outerAliasNames;
+    st.aliasPlaces = outerAliasPlaces;
+    st.resultFrom = outerResultFrom;
+    st.params = outerParams;
+    st.originNames = outerOriginNames;
+    st.originRoots = outerOriginRoots;
+    st.defChecking = outerDefChecking;
+    if st.status != 0 { return st; };
+
+    return finishOpaqueReturnFn(st, &fnName, a.n, v, &carrierName, carrierTy, witnessVar, bodyRetCount, &plan, &pubFs, &paramScope, &readOnly, &mutParams, insNode, termNode, &bodyTE);
+};
+
+fn validateOpaqueWitness(
+    st: St,
+    fnName: &String,
+    carrierName: &String,
+    witnessVar: Int,
+    bodyRetCount: Int,
+    plan: &OpaqueBoundPlan
+) -> (St, Int) ~ {
+    if bodyRetCount <= 0 {
+        return (typeError(st, catSStr(catStrS("cannot infer opaque return type of ", clone(*fnName)), ": function has no return expression")), 0 - 1);
+    };
+    st = zonk(st, witnessVar);
+    st = normalizeTy(st, st.ty);
+    if st.status != 0 { return (st, 0 - 1); };
+    witnessTy = st.ty;
+    if !tyIsConcreteForOpaque(&st, witnessTy, 32) {
+        return (typeError(st, catStrings(catSStr(catStrS("opaque return type of ", clone(*fnName)), " did not resolve to a concrete type: "), render(&st, witnessTy))), 0 - 1);
+    };
+    if tyMentionsNamed(&st, witnessTy, carrierName, 32) {
+        return (typeError(st, catSStr(catStrS("opaque return type of ", clone(*fnName)), " cannot contain itself as its concrete witness")), 0 - 1);
+    };
+    wk = kindOf(&st, witnessTy);
+    if wk = TyKind::Ref || wk = TyKind::MutRef {
+        return (typeError(st, catStrings(catSStr(catStrS("impl Trait return witness of ", clone(*fnName)), " cannot be a borrowed reference: "), render(&st, witnessTy))), 0 - 1);
+    };
+    st = holdsRef(st, witnessTy);
+    if st.status != 0 { return (st, 0 - 1); };
+    if st.ok || isLoanCarryingHandleTy(&st, witnessTy) {
+        return (typeError(st, catStrings(catSStr(catStrS("impl Trait return witness of ", clone(*fnName)), " cannot contain borrowed references: "), render(&st, witnessTy))), 0 - 1);
+    };
+    if asyncTypeIsLinear(&st, witnessTy) {
+        return (typeError(st, catStrings(catSStr(catStrS("impl Trait return witness of ", clone(*fnName)), " cannot be a linear or permission type: "), render(&st, witnessTy))), 0 - 1);
+    };
+    if isGhostTy(&st, witnessTy) {
+        return (typeError(st, catStrings(catSStr(catStrS("impl Trait return witness of ", clone(*fnName)), " cannot be a ghost type: "), render(&st, witnessTy))), 0 - 1);
+    };
+
+    // Check witness satisfies all declared bounds & transitive supertraits.
+    let noNames: List<String> = [];
+    let noTys: List<Int> = [];
+    for ci in 0..size(&plan.closure) {
+        ent = &get(plan.closure, ci);
+        bCheck = BoundInfo { p: String::fromStr("return"), n: clone((*ent).name), ts: clone((*ent).args), fnKind: Option::None };
+        st = checkBound(st, fnName, &noNames, &noTys, &noNames, &noTys, &bCheck, witnessTy);
+        if st.status != 0 { return (st, 0 - 1); };
+    };
+    // Check witness satisfies all explicit associated type equalities.
+    for ai in 0..size(&plan.assocTypes) {
+        ae = &get(plan.assocTypes, ai);
+        eIdxA = findClosureEntryBySpec(&plan.closure, &(*ae).traitSpec);
+        let tArgsA: List<Int> = if eIdxA >= 0 && eIdxA < size(&plan.closure) { clone(get(&plan.closure, eIdxA).args) } else { [] };
+        st = projTy(st, witnessTy, clone((*ae).traitName), 0 - 1, tArgsA, clone((*ae).assocName), []);
+        st = normalizeTy(st, st.ty);
+        if st.status != 0 { return (st, 0 - 1); };
+        actualAssocTy = st.ty;
+        if kindOf(&st, actualAssocTy) = TyKind::Proj || !sameTy(&st, actualAssocTy, (*ae).rhsTy) {
+            return (typeError(st, catStrings(catSStr(catStrS("opaque witness ", render(&st, witnessTy)), " has "), catStrings(catSStr(catStrings(catSStr(clone((*ae).traitSpec), "::"), clone((*ae).assocName)), " = "), catStrings(render(&st, actualAssocTy), catStrS(", expected ", render(&st, (*ae).rhsTy)))))), 0 - 1);
+        };
+    };
+    // Check witness satisfies all explicit associated constant equalities.
+    wHead = headOwnerOfTy(&st, witnessTy);
+    for ci in 0..size(&plan.assocConsts) {
+        ce = &get(plan.assocConsts, ci);
+        (st, cStatus, cHitTy, cHitVal) = findImplAssocConstVal(st, &(*ce).traitSpec, witnessTy, &wHead, &(*ce).constName);
+        if st.status != 0 { return (st, 0 - 1); };
+        if cStatus = 0 {
+            bHead = String::fromStr("$blanket");
+            (st, cStatus, cHitTy, cHitVal) = findImplAssocConstVal(st, &(*ce).traitSpec, witnessTy, &bHead, &(*ce).constName);
+            if st.status != 0 { return (st, 0 - 1); };
+        };
+        if cStatus != 1 || cHitVal < 0 {
+            return (typeError(st, catStrings(catSStr(catStrS("opaque witness ", render(&st, witnessTy)), " does not provide associated constant "), catStrings(catSStr(clone((*ce).traitSpec), "::"), clone((*ce).constName)))), 0 - 1);
+        };
+        evW = evalConstExpr(&st, cHitVal);
+        if !evW.ok || !sameConstVal(&evW.val, &(*ce).val) {
+            return (typeError(st, catStrings(catSStr(catStrS("opaque witness ", render(&st, witnessTy)), " has mismatched associated constant "), catStrings(catSStr(clone((*ce).traitSpec), "::"), clone((*ce).constName)))), 0 - 1);
+        };
+    };
+    return (st, witnessTy);
+};
+
+fn finishOpaqueReturnFn(
+    st: St,
+    fnName: &String,
+    fnNameNode: Int,
+    v: Int,
+    carrierName: &String,
+    carrierTy: Int,
+    witnessVar: Int,
+    bodyRetCount: Int,
+    plan: &OpaqueBoundPlan,
+    pubFs: &FnSig,
+    paramScope: &Scopes,
+    readOnly: &List<String>,
+    mutParams: &List<String>,
+    insNode: Int,
+    termNode: Int,
+    bodyTE: &TE
+) -> St ~ {
+    (st, witnessTy) = validateOpaqueWitness(st, fnName, carrierName, witnessVar, bodyRetCount, plan);
+    if st.status != 0 { return st; };
+
+    // 5. Emit and register the compiler-private opaque carrier struct (OUT of st.copies!).
+    let noNames: List<String> = [];
+    st = emitName(st, clone(*carrierName));
+    cNameNode = st.nid;
+    st = emitNames(st, &noNames);
+    cPsNode = st.nid;
+    innerFieldNames = [String::fromStr("$inner")];
+    innerFieldTys = [witnessTy];
+    st = emitPrivateFields(st, &innerFieldNames, &innerFieldTys);
+    cFsNode = st.nid;
+    dVs = emitIn(&mut st, AstNode::Validations { value: AstValidations::End });
+    cVsNode = st.nid;
+    dSd = emitIn(&mut st, AstNode::Statement { value: AstStatement::StructDef { n: cNameNode, ps: cPsNode, fs: cFsNode, vs: cVsNode } });
+    carrierStructNode = st.nid;
+
+    st.types.insert(clone(*carrierName), [clone(*carrierName)]);
+    st.ctors.insert(clone(*carrierName), CtorInfo {
+        owner: clone(*carrierName),
+        ownerTy: carrierTy,
+        names: [String::fromStr("$inner")],
+        types: [witnessTy],
+        pubFlags: [false],
+        imported: false,
+    });
+    st.ownTypes.insert(clone(*carrierName));
+    st.implHeaders.opaque.carriers.insert(clone(*carrierName));
+    st.wireOwnership.insert(clone(*carrierName), asyncNoFacts());
+    st.storeCache = HashMap::new();
+
+    // 6. Emit and check forwarding impls ONLY for declared bounds & admissible transitive supertraits
+    //    in topological supertrait-first order, preserving trait contracts (never witness-only postconditions).
+    let allOuts: List<Int> = [carrierStructNode];
+    let allTypes: List<Int> = [];
+    for ci in 0..size(&plan.closure) {
+        ent = &get(plan.closure, ci);
+        st = buildForwardingImplDef(st, carrierName, carrierTy, witnessTy, ent, plan);
+        if st.status != 0 { return st; };
+        for oi in 0..size(&st.outs) { allOuts.push(get(&st.outs, oi)); };
+        for ti in 0..size(&st.te.types) { allTypes.push(get(&st.te.types, ti)); };
+    };
+
+    // 7. Check public postconditions (`outs`) against the ABSTRACT return type `<fnName>$Opaque` (NOT witness!).
+    value = nativeFn(&st.nodes, v);
+    outerScopes2 = mem::replace(&mut st.scopes, clone(*paramScope));
+    outerOld2 = mem::replace(&mut st.oldParams, HashMap::new());
+    outerRet2 = st.ret;
+    outerCur2 = clone(st.current);
+    outerReadOnly2 = clone(st.readOnly);
+    outerMut2 = clone(st.mutParams);
+    outerWrites2 = clone(st.writes);
+    outerParams2 = clone(st.params);
+    st.current = clone(*fnName);
+    st.ret = carrierTy;
+    st.readOnly = clone(*readOnly);
+    st.mutParams = clone(*mutParams);
+    st.writes = clone(pubFs.writes);
+    st.params = clone(pubFs.params);
+    st = bindOldParams(st, &pubFs.params, &pubFs.ptys);
+    st = bindInner(st, String::fromStr("return"), carrierTy);
+    st = rewriteOldStatements(st, value.outs);
+    outsOld = st.nid;
+    st = checkValidations(st, outsOld);
+    outsNode = st.nid;
+    st.scopes = outerScopes2;
+    st.oldParams = outerOld2;
+    st.ret = outerRet2;
+    st.current = outerCur2;
+    st.readOnly = outerReadOnly2;
+    st.mutParams = outerMut2;
+    st.writes = outerWrites2;
+    st.params = outerParams2;
+    if st.status != 0 { return st; };
+
+    // 8. Check ghost hygiene on the producer body if ghost items exist in scope.
+    if st.ghostTypes.size() > 0 || st.ghostFns.size() > 0 {
+        gVars = HashSet::new();
+        rVars = HashSet::new();
+        for pi in 0..size(&pubFs.params) {
+            if pi < size(&pubFs.ptys) {
+                if isGhostTy(&st, get(&pubFs.ptys, pi)) {
+                    gVars.insert(clone(get(&pubFs.params, pi)));
+                } else {
+                    rVars.insert(clone(get(&pubFs.params, pi)));
+                };
+            };
+        };
+        bodyNodesG = listItems(&st.nodes, bodyTE.node);
+        gRes = checkGhostStmts(&st, false, false, &bodyNodesG, gVars, rVars);
+        if size(&gRes.err.bytes) > 0 { return typeError(st, gRes.err); };
+    };
+
+    // 9. Emit the final checked producer function with concrete return type `<fnName>$Opaque`.
+    sig0 = signatureOf(&st.nodes, value.sig);
+    st = emitTypes(st, &pubFs.ptys);
+    tsNodeF = st.nid;
+    st = emitType(st, carrierTy);
+    retNodeF = st.nid;
+    st = emitNames(st, &noNames);
+    ssNodeF = st.nid;
+    st = emitNames(st, &noNames);
+    fsNodeF = st.nid;
+    dSigF = emitIn(&mut st, AstNode::Signature { value: AstSignature { ts: tsNodeF, ret: retNodeF, ss: ssNodeF, ps: sig0.ps, ws: sig0.ws, fs: fsNodeF } });
+    sigNodeF = st.nid;
+    dBodyF = emitIn(&mut st, AstNode::Body { value: AstBody::NativeFunct { sig: sigNodeF, term: termNode, stmts: bodyTE.node } });
+    bodyNidF = st.nid;
+    dVfF = emitIn(&mut st, AstNode::Value { value: AstValue::VFunct { ps: value.ps, ins: insNode, outs: outsNode, body: bodyNidF, exports: value.exports } });
+    st = emitVal(st, st.nid);
+    valNidF = st.nid;
+    dAsgF = emitIn(&mut st, AstNode::Statement { value: AstStatement::Assign { n: fnNameNode, e: valNidF } });
+    fnAssignNode = st.nid;
+
+    allOuts.push(fnAssignNode);
+    for bti in 0..size(&bodyTE.types) { allTypes.push(get(&bodyTE.types, bti)); };
+    st.outs = allOuts;
+    st.te = TE { node: fnAssignNode, types: allTypes };
+    st.sigNode = sigNodeF;
+    return st;
+};

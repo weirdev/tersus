@@ -108,7 +108,7 @@ struct IdPair { pub a: Int, pub b: Int };
 impl Clone for IdPair { };
 struct MatchHead { pub scrutinee: Int };
 impl Clone for MatchHead { };
-struct HeaderOut { pub names: List<String>, pub types: List<Type>, pub ret: Type, pub ins: List<Int>, pub outs: List<Int>, pub writes: List<String>, pub froms: List<String> };
+struct HeaderOut { pub names: List<String>, pub types: List<Type>, pub ret: Type, pub opaqueBounds: List<Int>, pub ins: List<Int>, pub outs: List<Int>, pub writes: List<String>, pub froms: List<String> };
 impl Clone for HeaderOut { };
 struct ParamOut { pub names: List<String>, pub types: List<Type> };
 impl Clone for ParamOut { };
@@ -4807,10 +4807,13 @@ fn parameters(sourceText: &lex::LexedSource, st: St, allowSelf: Bool) -> Res<Par
     return ok(s, ParamOut { names: names, types: tys });
 };
 fn functHeader(sourceText: &lex::LexedSource, st: St) -> Res<HeaderOut> ~ {
-    return functHeaderWithSelf(sourceText, st, st.hasSelf);
+    return functHeaderWithOpts(sourceText, st, st.hasSelf, false);
 };
 fn functHeaderWithSelf(sourceText: &lex::LexedSource, st: St, allowSelf: Bool) -> Res<HeaderOut> ~ {
-    empty = HeaderOut { names: [], types: [], ret: Type::TInt, ins: [], outs: [], writes: [], froms: [] };
+    return functHeaderWithOpts(sourceText, st, allowSelf, false);
+};
+fn functHeaderWithOpts(sourceText: &lex::LexedSource, st: St, allowSelf: Bool, allowOpaqueReturn: Bool) -> Res<HeaderOut> ~ {
+    empty = HeaderOut { names: [], types: [], ret: Type::TInt, opaqueBounds: [], ins: [], outs: [], writes: [], froms: [] };
     s = st;
     if !atKind(sourceText, s, lex::TokenKind::LParen) { return fail(s, String::fromStr("expected (")); };
     ps = parameters(sourceText, s, allowSelf); Res { st: resultPartspsState, out: resultPartspsOk } = ps;
@@ -4825,11 +4828,27 @@ fn functHeaderWithSelf(sourceText: &lex::LexedSource, st: St, allowSelf: Bool) -
         retGhostly = true;
         s = rgState;
     };
-    rt = typeBeforeContract(sourceText, s); Res { st: resultPartsrtState, out: resultPartsrtOk } = rt;
-    if resultPartsrtOk is Option::None { return Res<HeaderOut> { st: resultPartsrtState, out: Option::None }; };
-    resultPartsrtValue = (resultPartsrtOk as Option::Some).value;
-    if retGhostly && !ghostTypeOf(clone(resultPartsrtValue)) { return fail(resultPartsrtState, String::fromStr("ghost is written before a type that is a permission or a ghost type")); };
-    s = resultPartsrtState;
+    let opaqueBounds: List<Int> = [];
+    resultPartsrtValue = Type::TInt;
+    if atKind(sourceText, &s, lex::TokenKind::KwImpl) {
+        if !allowOpaqueReturn {
+            return fail(s, String::fromStr("impl Trait is only supported as the return type of a named function"));
+        };
+        if retGhostly {
+            return fail(s, String::fromStr("ghost cannot be combined with impl Trait return type"));
+        };
+        s.pos = s.pos + 1;
+        ob = parseTraitBoundList(sourceText, s, String::fromStr("$opaque")); Res { st: obState, out: obOk } = ob;
+        if obOk is Option::None { return Res<HeaderOut> { st: obState, out: Option::None }; };
+        opaqueBounds = (obOk as Option::Some).value;
+        s = obState;
+    } else {
+        rt = typeBeforeContract(sourceText, s); Res { st: resultPartsrtState, out: resultPartsrtOk } = rt;
+        if resultPartsrtOk is Option::None { return Res<HeaderOut> { st: resultPartsrtState, out: Option::None }; };
+        resultPartsrtValue = (resultPartsrtOk as Option::Some).value;
+        if retGhostly && !ghostTypeOf(clone(resultPartsrtValue)) { return fail(resultPartsrtState, String::fromStr("ghost is written before a type that is a permission or a ghost type")); };
+        s = resultPartsrtState;
+    };
     writes = [];
     wk = eatContextual(sourceText, s, "writes"); Res { st: resultPartswkState, out: resultPartswkOk } = wk;
     resultPartswkValue = (resultPartswkOk as Option::Some).value;
@@ -4883,7 +4902,7 @@ fn functHeaderWithSelf(sourceText: &lex::LexedSource, st: St, allowSelf: Bool) -
     if resultPartsoutsOk is Option::None { return Res<HeaderOut> { st: resultPartsoutsState, out: Option::None }; };
     resultPartsoutsValue = (resultPartsoutsOk as Option::Some).value;
     s = resultPartsoutsState;
-    return ok(s, HeaderOut { names: resultPartspsValue.names, types: resultPartspsValue.types, ret: resultPartsrtValue, ins: resultPartsinsValue, outs: resultPartsoutsValue, writes: writes, froms: froms });
+    return ok(s, HeaderOut { names: resultPartspsValue.names, types: resultPartspsValue.types, ret: resultPartsrtValue, opaqueBounds: opaqueBounds, ins: resultPartsinsValue, outs: resultPartsoutsValue, writes: writes, froms: froms });
 };
 fn writePlace(sourceText: &lex::LexedSource, st: St) -> Res<String> ~ {
     v = parseVariable(sourceText, st); Res { st: resultPartsvState, out: resultPartsvOk } = v;
@@ -5084,6 +5103,22 @@ fn makeAsyncAttr(st: St) -> Res<Int> ~ {
     if anOk is Option::None { return Res<Int> { st: anState, out: Option::None }; };
     return emit(anState, AstNode::Attr { value: AstAttr { n: (anOk as Option::Some).value, arg: AstAttrArg::NoArg } });
 };
+fn stmtIsOpaqueReturn(st: &St, id: Int) -> Bool ~ {
+    cur = id;
+    steps = 0;
+    while steps < 8 ~ {
+        steps = steps + 1;
+        n = nodeAt(st, cur);
+        if !(n is AstNode::Statement) { return false; };
+        v = (n as AstNode::Statement).value;
+        if v is AstStatement::OpaqueReturnDef { return true; };
+        if v is AstStatement::AttrDef { cur = (v as AstStatement::AttrDef).s; }
+        else if v is AstStatement::WhereDef { cur = (v as AstStatement::WhereDef).s; }
+        else if v is AstStatement::BoundedDef { cur = (v as AstStatement::BoundedDef).s; }
+        else { return false; };
+    };
+    return false;
+};
 fn statements(sourceText: &lex::LexedSource, st: St) -> Res<List<Int>> ~ {
     s = st;
     if atImportKeyword(sourceText, s) || (atKind(sourceText, &s, lex::TokenKind::KwPub) && atKindAt(sourceText, &s, 1, lex::TokenKind::KwImport)) {
@@ -5117,10 +5152,12 @@ fn statements(sourceText: &lex::LexedSource, st: St) -> Res<List<Int>> ~ {
         if wOk is Option::None { return Res<List<Int>> { st: wState, out: Option::None }; };
         return ok(wState, [(wOk as Option::Some).value]);
     };
+    isAsyncDecl = false;
     if atKind(sourceText, &s, lex::TokenKind::KwAsync) {
         if !atKindAt(sourceText, &s, 1, lex::TokenKind::KwFn) {
             return fail(s, String::fromStr("async can only be written before fn"));
         };
+        isAsyncDecl = true;
         s.pos = s.pos + 1;
         aa = makeAsyncAttr(s); Res { st: aaState, out: aaOk } = aa;
         if aaOk is Option::None { return Res<List<Int>> { st: aaState, out: Option::None }; };
@@ -5130,6 +5167,10 @@ fn statements(sourceText: &lex::LexedSource, st: St) -> Res<List<Int>> ~ {
     res = statementsAfterReturn(sourceText, s); Res { st: resState, out: resOk } = res;
     if resOk is Option::None { return Res<List<Int>> { st: resState, out: Option::None }; };
     stmts = (resOk as Option::Some).value;
+    if size(&stmts) > 0 && stmtIsOpaqueReturn(&resState, get(&stmts, 0)) {
+        if isAsyncDecl { return fail(resState, String::fromStr("async fn cannot return impl Trait")); };
+        if isPubDecl { return fail(resState, String::fromStr("pub functions returning impl Trait are not yet supported")); };
+    };
     if size(attrIds) = 0 { return ok(resState, stmts); };
     if size(stmts) = 0 { return fail(resState, String::fromStr("attributes can only be written on declarations")); };
     al = attrsList(resState, &attrIds); Res { st: alState, out: alOk } = al;
@@ -6280,6 +6321,7 @@ fn linearStatements(sourceText: &lex::LexedSource, st: St) -> Res<List<Int>> ~ {
             AstStatement::ImplConstDef { n: a } => { isStruct = false; },
             AstStatement::ConstDef { n: a } => { isStruct = false; },
             AstStatement::ConstFnDef { n: a } => { isStruct = false; },
+            AstStatement::OpaqueReturnDef { bs: a, s: b } => { isStruct = false; },
         };
     };
     if !isStruct { return fail(s, String::fromStr("linear is written before a struct or an enum")); };
@@ -6314,6 +6356,7 @@ fn ghostStatements(sourceText: &lex::LexedSource, st: St) -> Res<List<Int>> ~ {
         d = functStatement(sourceText, s); Res { st: dState, out: dOk } = d;
         if dOk is Option::None { return Res<List<Int>> { st: dState, out: Option::None }; };
         dVal = (dOk as Option::Some).value;
+        if stmtIsOpaqueReturn(&dState, dVal) { return fail(dState, String::fromStr("ghost fn cannot return impl Trait")); };
         assignParts = statementAssignParts(dState, dVal);
         if size(assignParts) != 2 { return fail(dState, String::fromStr("ghost fn must declare a named function")); };
         fname = nameText(dState, get(assignParts, 0));
@@ -8711,6 +8754,7 @@ fn constFnStatements(sourceText: &lex::LexedSource, st: St) -> Res<List<Int>> ~ 
     if fOk is Option::None { return Res<List<Int>> { st: fState, out: Option::None }; };
     fnId = (fOk as Option::Some).value;
     s = fState;
+    if stmtIsOpaqueReturn(&s, fnId) { return fail(s, String::fromStr("const fn cannot return impl Trait")); };
     innerId = fnId;
     innerNode = nodeAt(&s, innerId);
     if innerNode is AstNode::Statement && (innerNode as AstNode::Statement).value is AstStatement::WhereDef {
@@ -9885,7 +9929,7 @@ fn functStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     allSizes = clone(sizes);
     for p in implSizes { allSizes.push(clone(p)); };
     s = St { typeParams: clone(allTypes), ..s };
-    h = functHeader(sourceText, s); Res { st: resultPartshState, out: resultPartshOk } = h;
+    h = functHeaderWithOpts(sourceText, s, s.hasSelf, !s.hasSelf); Res { st: resultPartshState, out: resultPartshOk } = h;
     if resultPartshOk is Option::None { return Res<Int> { st: resultPartshState, out: Option::None }; };
     resultPartshValue = (resultPartshOk as Option::Some).value;
     s = resultPartshState;
@@ -9933,11 +9977,19 @@ fn functStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     allNames = clone(resultPartshValue.names);
     allTypesList = clone(resultPartshValue.types);
     for sz in allSizes { if !isRegionParamName(&sz) && !isLifetimeParamName(&sz) { allNames.push(clone(sz)); allTypesList.push(Type::TInt); }; };
-    header2 = HeaderOut { names: allNames, types: allTypesList, ret: resultPartshValue.ret, ins: resultPartshValue.ins, outs: resultPartshValue.outs, writes: resultPartshValue.writes, froms: resultPartshValue.froms };
+    header2 = HeaderOut { names: allNames, types: allTypesList, ret: resultPartshValue.ret, opaqueBounds: clone(resultPartshValue.opaqueBounds), ins: resultPartshValue.ins, outs: resultPartshValue.outs, writes: resultPartshValue.writes, froms: resultPartshValue.froms };
     assign = functAssignFull(s, var, header2, resultPartstermValue, resultPartsbodyValue, allSizes, allTypes); Res { st: resultPartsassignState, out: resultPartsassignOk } = assign;
     if resultPartsassignOk is Option::None { return Res<Int> { st: resultPartsassignState, out: resultPartsassignOk }; };
     resultPartsassignValue = (resultPartsassignOk as Option::Some).value;
     s = resultPartsassignState;
+    if size(&resultPartshValue.opaqueBounds) > 0 {
+        if size(&allTypes) > 0 || size(&allSizes) > 0 || size(&fnWhereIds) > 0 {
+            return fail(s, String::fromStr("generic functions returning impl Trait are not yet supported"));
+        };
+        obl = boundsList(s, &resultPartshValue.opaqueBounds); Res { st: oblState, out: oblOk } = obl;
+        if oblOk is Option::None { return Res<Int> { st: oblState, out: Option::None }; };
+        return stmtNode(oblState, AstStatement::OpaqueReturnDef { bs: (oblOk as Option::Some).value, s: resultPartsassignValue });
+    };
     olFnR = genParamOutlivesPreds(s, &gps); Res { st: olFnS, out: olFnO } = olFnR;
     if olFnO is Option::None { return Res<Int> { st: olFnS, out: Option::None }; };
     s = olFnS;
@@ -10649,6 +10701,12 @@ fn renameImplStmt(st: St, id: Int, typeName: &String, hasTrait: Bool, trt: &Stri
         if r.out is Option::None { return r; };
         return stmtNode(r.st, AstStatement::BoundedDef { bs: bd.bs, s: (r.out as Option::Some).value });
     };
+    if v is AstStatement::OpaqueReturnDef {
+        od = v as AstStatement::OpaqueReturnDef;
+        r = renameImplStmt(st, od.s, typeName, hasTrait, trt);
+        if r.out is Option::None { return r; };
+        return stmtNode(r.st, AstStatement::OpaqueReturnDef { bs: od.bs, s: (r.out as Option::Some).value });
+    };
     if v is AstStatement::Assign {
         asg = v as AstStatement::Assign;
         var = nameText(st, asg.n);
@@ -10711,6 +10769,7 @@ fn statementAssignParts(st: &St, id: Int) -> List<Int> ~ {
             AstStatement::ImplConstDef { n: a } => { out = []; },
             AstStatement::ConstDef { n: a } => { out = []; },
             AstStatement::ConstFnDef { n: a } => { out = []; },
+            AstStatement::OpaqueReturnDef { bs: a, s: b } => { return statementAssignParts(st, b); },
         };
         return out;
     };

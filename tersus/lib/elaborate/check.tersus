@@ -11,7 +11,8 @@ import elaborate::builtins { isMutatingBuiltin };
 import elaborate::calls { assignVar, bindIn, bindInner, bodyFunction, coerce, head, headKey, lookupVar, popScope, pushScope, scopeLookup, teHead, typedChild, withType };
 import elaborate::checkghost { checkGhostStmts, isGhostTy };
 import elaborate::core { baseNameOf, checkFieldType, checkFinite, checkType, ctorInfo, declareTypeWith, enforceFieldPrivacy, ensureInstance, firstPrivateField, holdsRef, noCtor, readField, registerCtors, unrefOf, fieldOf, isFieldPrivate, splitVariantName, typeCtors };
-import elaborate::expr { derefExpr, freshElementType, inferAssignLhs, inferExpected, inferExpr, packIndexFolds, derefProviderCall, derefTarget, variantView, unwrapVariantOwnerTy, emitVariantBuiltinValue };
+import elaborate::expr { derefExpr, freshElementType, inferAssignLhs, inferExpected, inferExpr, packIndexFolds, derefProviderCall, derefTarget, variantView, unwrapVariantOwnerTy, emitVariantBuiltinValue, emitCtorValue, typed };
+import elaborate::opaque { checkOpaqueReturnFn };
 import elaborate::out { emit, emitIn, emitName, emitNames, emitProofs, emitStatements, emitType, emitTypes, emitVal, emitValidations, emitBuiltinCall, emitCall, emitVar };
 import elaborate::proofs { inferProof, rewriteOldStatements, synthesizeGhostReturnEnsures };
 import elaborate::records { codecTypeAt, codecTypesAt, exprOf, fieldCodecTypes, fieldNames, fromCodec, fromCodecs, isVar, listItems, nameText, namesText, nativeFn, nodeIn, signatureOf, superTraitRefs, varName, mentionsVariable, FlatArmView, flatArms, flatBindings };
@@ -78,6 +79,7 @@ fn attrTargetName(nodes: &List<AstNode>, s: Int) -> String ~ {
     if stmt is AstStatement::AttrDef { return attrTargetName(nodes, (stmt as AstStatement::AttrDef).s); };
     if stmt is AstStatement::WhereDef { return attrTargetName(nodes, (stmt as AstStatement::WhereDef).s); };
     if stmt is AstStatement::BoundedDef { return attrTargetName(nodes, (stmt as AstStatement::BoundedDef).s); };
+    if stmt is AstStatement::OpaqueReturnDef { return attrTargetName(nodes, (stmt as AstStatement::OpaqueReturnDef).s); };
     if stmt is AstStatement::StructDef { return nameText(nodes, (stmt as AstStatement::StructDef).n); };
     if stmt is AstStatement::EnumDef { return nameText(nodes, (stmt as AstStatement::EnumDef).n); };
     if stmt is AstStatement::GenericEnumDef { return nameText(nodes, (stmt as AstStatement::GenericEnumDef).n); };
@@ -194,6 +196,13 @@ fn checkItem(st: St, top: Bool, s: Int) -> St ~ {
         if !(innerStmt is AstStatement::ImplDef) && !(innerStmt is AstStatement::TraitDef) && !(innerStmt is AstStatement::BoundedDef) && !(innerStmt is AstStatement::PredDef) {
             outs = clone(st.outs);
             if size(&outs) > 0 {
+                if innerStmt is AstStatement::OpaqueReturnDef {
+                    lastIdx = size(&outs) - 1;
+                    lastOut = get(&outs, lastIdx);
+                    dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::AttrDef { attrs: ad.attrs, s: lastOut } });
+                    outs.set(lastIdx, st.nid);
+                    st.outs = outs; return st;
+                };
                 firstOut = get(&outs, 0);
                 dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::AttrDef { attrs: ad.attrs, s: firstOut } });
                 outs.set(0, st.nid);
@@ -228,6 +237,10 @@ fn checkItem(st: St, top: Bool, s: Int) -> St ~ {
         if !top { return fail(st, String::fromStr("Type error: a trait can only be defined at the top of the program")); };
         td = stmt as AstStatement::TraitDef;
         return checkTrait(st, nameText(&st.nodes, td.n), namesText(&st.nodes, td.ps), superTraitRefs(&st.nodes, td.supers, 0), listItems(&st.nodes, td.fs), listItems(&st.nodes, td.items), td.fnKind, 0 - 1);
+    };
+    if stmt is AstStatement::OpaqueReturnDef {
+        od = stmt as AstStatement::OpaqueReturnDef;
+        return checkOpaqueReturnFn(st, top, od.bs, od.s);
     };
     if stmt is AstStatement::WhereDef {
         if !top { return fail(st, String::fromStr("Type error: where clauses can only be written on top-level declarations")); };
@@ -544,6 +557,7 @@ fn checkStatement(st: St, top: Bool, s: Int) -> St ~ {
         AstStatement::ImplConstDef { n: n, ty: ty, e: e } => { return fail(st, String::fromStr("Type error: associated constant impls are parsed but not yet supported in elaboration (Phase 5)")); },
         AstStatement::ConstDef { n: n, ty: ty, e: e, isPub: isPub } => { return fail(st, String::fromStr("Type error: const declarations are parsed but not yet supported in elaboration (Phase 5)")); },
         AstStatement::ConstFnDef { n: n } => { return fail(st, String::fromStr("Type error: const fn declarations are parsed but not yet supported in elaboration (Phase 5)")); },
+        AstStatement::OpaqueReturnDef { bs: bs, s: inner } => { return fail(st, String::fromStr("Type error: impl Trait return types are only supported on top-level named functions")); },
     };
     return st;
 };
@@ -884,6 +898,19 @@ fn checkStatementReturn(st: St, s: Int, e: Int) -> St ~ {
                 };
                 return typeError(st, catStrS("returned pack tuple starts at index ", catSStr(retLo, " instead of 0")));
             };
+        };
+        if st.implHeaders.opaque.retTy >= 0 {
+            st.implHeaders.opaque.retCount = st.implHeaders.opaque.retCount + 1;
+            let emptyCtorArgs: List<Int> = [];
+            innerFields = [String::fromStr("$inner")];
+            st = emitCtorValue(st, clone(st.implHeaders.opaque.retCarrier), &emptyCtorArgs, &innerFields);
+            st = emitVal(st, st.nid);
+            packCallee = st.nid;
+            packArgs = [texpr.node];
+            st = emitCall(st, packCallee, &packArgs);
+            packInferred = [texpr];
+            st = typed(st, st.nid, st.implHeaders.opaque.retTy, &packInferred);
+            texpr = clone(st.te);
         };
         dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::Return { e: texpr.node } });
         p9v10 = TE { node: st.nid, types: texpr.types }; st.te = p9v10; return st;
@@ -2613,6 +2640,12 @@ fn checkFunction(st: St, name: &String, fs: FnSig, ins: Int, outs: Int, term: In
     st = checkWriteTargets(st, name, &params, &ptys, &writes);
     if st.status != 0 { return st; };
     outerRet = st.ret;
+    outerOpaqueCarrier = clone(st.implHeaders.opaque.retCarrier);
+    outerOpaqueTy = st.implHeaders.opaque.retTy;
+    outerOpaqueCount = st.implHeaders.opaque.retCount;
+    st.implHeaders.opaque.retCarrier = String::new();
+    st.implHeaders.opaque.retTy = 0 - 1;
+    st.implHeaders.opaque.retCount = 0;
     paramScope = oneScope();
     i = 0;
     while i < size(params) && i < size(ptys) [{ affirm i >= 0; }] ~ {
@@ -2690,7 +2723,7 @@ fn checkFunction(st: St, name: &String, fs: FnSig, ins: Int, outs: Int, term: In
     if size(realSizes) + size(types) > 0 {
         if st.templates.contains(name) || !bodyFunction(&st, name) { st.genericBodies.insert(clone(name), [bodyStart, size(st.tys)]); } else { st.genericNested.push(bodyStart); st.genericNested.push(size(st.tys)); };
     };
-    st.sizeScope = outerSizes; st.typeScope = outerTypes; st.regionScope = outerRegions; st.paramLifetimes = outerParamLifetimes; st.pendingLtOutlives = outerPendingLt; st.pendingTyOutlives = outerPendingTy; st.currentRegion = outerRegion; st.activeLocals = outerActive; st.withTargets = outerWithTargets; st.withLocals = outerWithLocals; st.escapedLocals = outerEscaped; st.current = outerCurrent; st.ret = outerRet; st.scopes = outerScopes; st.oldParams = outerOldParams; st.readOnly = outerReadOnly; st.mutParams = outerMut; st.writes = outerWrites; st.aliasNames = outerAliasNames; st.aliasPlaces = outerAliasPlaces; st.resultFrom = outerResultFrom; st.params = outerParams; st.originNames = outerOriginNames; st.originRoots = outerOriginRoots; st.pack = outerPack; st.packType = outerPackType; st.packLent = outerPackLent; st.packTuples = outerPackTuples; st.packIndexNames = outerPackIndexNames; st.packIndexTypes = outerPackIndexTypes; st.packElements = outerPackElements; st.packElementTexts = outerPackElementTexts;
+    st.sizeScope = outerSizes; st.typeScope = outerTypes; st.regionScope = outerRegions; st.paramLifetimes = outerParamLifetimes; st.pendingLtOutlives = outerPendingLt; st.pendingTyOutlives = outerPendingTy; st.currentRegion = outerRegion; st.activeLocals = outerActive; st.withTargets = outerWithTargets; st.withLocals = outerWithLocals; st.escapedLocals = outerEscaped; st.current = outerCurrent; st.ret = outerRet; st.implHeaders.opaque.retCarrier = outerOpaqueCarrier; st.implHeaders.opaque.retTy = outerOpaqueTy; st.implHeaders.opaque.retCount = outerOpaqueCount; st.scopes = outerScopes; st.oldParams = outerOldParams; st.readOnly = outerReadOnly; st.mutParams = outerMut; st.writes = outerWrites; st.aliasNames = outerAliasNames; st.aliasPlaces = outerAliasPlaces; st.resultFrom = outerResultFrom; st.params = outerParams; st.originNames = outerOriginNames; st.originRoots = outerOriginRoots; st.pack = outerPack; st.packType = outerPackType; st.packLent = outerPackLent; st.packTuples = outerPackTuples; st.packIndexNames = outerPackIndexNames; st.packIndexTypes = outerPackIndexTypes; st.packElements = outerPackElements; st.packElementTexts = outerPackElementTexts;
     stu58 = [insNode, outsNode, termNode, bodyTE.node]; st.outs = stu58; st.te = bodyTE; st.names = from; return st;
 };
 fn proofExpression(st: &St, e: Int) -> Bool ~ {
