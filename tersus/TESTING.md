@@ -31,3 +31,25 @@ to stderr and exits **1**. `skip("reason");` writes `SKIP: reason` and exits
 Both exits flush the standard streams and end the entire process immediately,
 without running pending drops. Read the executable's status, not a printed
 return value or a compiler command's status.
+
+## Comparing text, slices and floats
+
+```tersus
+import std::testing { expectEqualStrings, expectEqualSlices, expectApprox };
+
+text = String::fromStr("hello");
+expectEqualStrings("hello", text.asStr());
+a = [1, 2];
+b = [1, 2, 3];
+expectEqualSlices(a.asSlice(), b.asSlice().sub(0, 2));
+expectApprox(1.0, 0.75, 0.25);
+```
+
+Pass the expected value first. The string check compares `Str` byte by byte
+and reports the first differing offset and decimal byte values. The slice
+check compares borrowed elements with `Eq` and reports the first differing
+index and both lengths. For a prefix, both checks report the first missing
+position and both lengths. Positions start at zero.
+
+`expectApprox` accepts an inclusive absolute `F64` tolerance. The tolerance
+must be finite and nonnegative. An infinity only matches itself.
