@@ -1,9 +1,16 @@
-import validation::context { unionOf };
+import std::map::map { Entry, mapEntryOf };
+import validation::context { unionOf, unionOfVal };
 import std::multimap::multimap { MultiMap };
-import validation::differences { canonicalDifferencesIn, canonicalHasDifference, emptyValuation, mkSmallCap };
+import validation::differences {
+    GraphProofUnit, GraphValuation, SmallGraphCap,
+    canonicalDifferencesIn, canonicalHasDifference, classesOk, emptyValuation,
+    entriesValOk, firstBadClassEntry, firstBadEq, firstBadRep, graphOk,
+    lemmaCanonicalDiffsGraphOk, lemmaCanonicalInVal, lemmaClassUpdateOk, lemmaSmallGraphToGraphOk, mkSmallCap, smallGraphOk,
+    snapEntriesView, valAt
+};
 import data::validator::validator { ApplicationTerm, ConstantTerm, ConstructorField, DifferenceFact, DisequalityFact, EqualityFact, OrderFact, ValInt, ValidatorBuiltin, ValidatorFn, isBuiltinFn, sameConstantKind, sameValidatorBuiltin, validatorBuiltinToTag };
 import validation::model { ClosureRound, Representative, UnionFind };
-import validation::valint { viEq, viHashKey, viIsNeg, viSmall };
+import validation::valint { ghostIsSmall, lemmaSmallCanonical, viAsSmall, viCanonical, viEq, viHashKey, viIsNeg, viMathVal, viSmall };
 
 
 
@@ -53,35 +60,119 @@ fn hasEquality(facts: &List<EqualityFact>, left: Int, right: Int) -> Bool {
     return containsValue(reachable, right);
 };
 
-fn representativeOf(reps: &List<Representative>, term: Int) -> Int {
-    for rPosition in 0..size(reps) {
-        r = get(reps, rPosition);
-        if r.term = term { return r.rep; };
+ghost fn firstRepMatch(reps: &List<Representative>, term: Int) -> Int [{ }] [{
+    affirm return >= 0 && return <= size(reps);
+    affirm return < size(reps) => get(reps, return).term = term;
+    affirm forall j in 0..return: get(reps, j).term != term;
+}] {
+    i = 0;
+    while i < size(reps) [{
+        affirm i >= 0 && i <= size(reps);
+        affirm forall j in 0..i: get(reps, j).term != term;
+    }] shrinks size(reps) - i {
+        if get(reps, i).term = term { return i; };
+        i = i + 1;
     };
+    return size(reps);
+};
+
+fn representativeOf(reps: &List<Representative>, term: Int) -> Int [{ }] [{
+    affirm firstRepMatch(reps, term) < size(reps) => return = get(reps, firstRepMatch(reps, term)).rep;
+    affirm firstRepMatch(reps, term) = size(reps) => return = term;
+}] {
+    for rPosition in 0..size(reps) [{
+        affirm forall j in 0..rPosition: get(reps, j).term != term;
+    }] {
+        r = get(reps, rPosition);
+        if r.term = term {
+            ghost fm = firstRepMatch(reps, term);
+            return r.rep;
+        };
+    };
+    ghost fm = firstRepMatch(reps, term);
     return term;
 };
 
+ghost fn ghostSnapReps(xs: &List<Representative>) -> List<Representative> [{ }] [{ affirm return === *xs; }] {
+    return clone(*xs);
+};
+
+ghost fn ghostAfterRepPush(
+    facts: &List<EqualityFact>,
+    classes: &HashMap<Int, Int>,
+    oldReps: &List<Representative>,
+    reps: &List<Representative>,
+    v: &GraphValuation,
+    term: Int
+) -> GraphProofUnit [{
+    affirm size(reps) = size(oldReps) + 1;
+    affirm get(reps, size(oldReps)).term = term && get(reps, size(oldReps)).rep = canonicalIn(classes, term);
+    affirm forall j in 0..size(oldReps): get(reps, j) === get(oldReps, j);
+    affirm firstBadEq(facts, v) = size(facts) => classesOk(classes, v) = 1 && firstBadRep(oldReps, v) = size(oldReps);
+}] [{
+    affirm firstBadEq(facts, v) = size(facts) => firstBadRep(reps, v) = size(reps);
+}] {
+    if firstBadEq(facts, v) = size(facts) {
+        dl = lemmaCanonicalInVal(classes, v, term);
+        k = firstBadRep(reps, v);
+        if k < size(reps) {
+            if k = size(oldReps) {
+                affirm valAt(v, get(reps, k).rep) = valAt(v, get(reps, k).term);
+            } else {
+                fo = firstBadRep(oldReps, v);
+                affirm get(reps, k) === get(oldReps, k);
+                affirm valAt(v, get(reps, k).rep) = valAt(v, get(reps, k).term);
+            };
+            affirm valAt(v, get(reps, k).rep) != valAt(v, get(reps, k).term);
+            return GraphProofUnit { };
+        };
+        affirm k = size(reps);
+        return GraphProofUnit { };
+    };
+    return GraphProofUnit { };
+};
+
+fn pushRepIfNew(
+    seen: &mut HashSet<Int>,
+    reps: &mut List<Representative>,
+    facts: &List<EqualityFact>,
+    classes: &HashMap<Int, Int>,
+    term: Int,
+    ghost v: &GraphValuation
+) -> Int writes(seen, reps) [{
+    affirm firstBadEq(facts, v) = size(facts) => classesOk(classes, v) = 1 && firstBadRep(*reps, v) = size(*reps);
+}] [{
+    affirm firstBadEq(facts, v) = size(facts) => firstBadRep(*reps, v) = size(*reps);
+}] {
+    if (*seen).insert(term) {
+        ghost oldReps = ghostSnapReps(reps);
+        c = canonicalIn(classes, term);
+        (*reps).push(Representative { term: term, rep: c });
+        ghost d = ghostAfterRepPush(facts, classes, &oldReps, reps, v, term);
+        return 1;
+    };
+    return 0;
+};
+
 // A term no equality mentions is its own representative.
-fn equalityRepresentatives(facts: &List<EqualityFact>) -> List<Representative> {
-    classes = leastClasses(facts);
-    reps = List::withCapacity(size(facts));
+fn equalityRepresentativesVal(facts: &List<EqualityFact>, ghost v: &GraphValuation) -> List<Representative> [{ }] [{
+    affirm firstBadEq(facts, v) = size(facts) => firstBadRep(return, v) = size(return);
+}] {
+    classes = leastClassesVal(facts, v);
+    let reps: List<Representative> = List::withCapacity(size(facts));
+    ghost k0 = firstBadRep(&reps, v);
     seen = HashSet::withCapacity(size(facts));
-    for factPosition in 0..size(facts) {
+    for factPosition in 0..size(facts) [{
+        affirm firstBadEq(facts, v) = size(facts) => classesOk(classes, v) = 1;
+        affirm firstBadEq(facts, v) = size(facts) => firstBadRep(reps, v) = size(reps);
+    }] {
         fact = get(facts, factPosition);
-        if seen.insert(fact.left) {
-            reps.push(Representative { term: fact.left, rep: canonicalIn(classes, fact.left) });
-        };
-        if seen.insert(fact.right) {
-            reps.push(Representative { term: fact.right, rep: canonicalIn(classes, fact.right) });
-        };
+        d1 = pushRepIfNew(&mut seen, &mut reps, facts, &classes, fact.left, v);
+        d2 = pushRepIfNew(&mut seen, &mut reps, facts, &classes, fact.right, v);
     };
     return reps;
 };
 
-// Reachability keeps separate sets for paths with and without a strict edge.
-// Equalities act as zero-length edges. A path of at most twice the number of
-// comparisons suffices in the two-state graph, so two complete scans per round
-// reach a fixed point without trusting a program-supplied termination bound.
 fn hasOrder(equalities: &List<EqualityFact>, orders: &List<OrderFact>, left: Int, right: Int, strict: Bool) -> Bool {
     return hasOrderIn(leastClasses(equalities), orders, left, right, strict);
 };
@@ -217,12 +308,21 @@ fn equalArguments(classes: &HashMap<Int, Int>, a: &List<Int>, b: &List<Int>) -> 
     return true;
 };
 
-fn ufFind(parent: &HashMap<Int, Int>, term: Int) -> Int {
+fn ufFindVal(parent: &HashMap<Int, Int>, term: Int, ghost v: &GraphValuation) -> Int [{ }] [{
+    affirm classesOk(parent, v) = 1 => valAt(v, return) = valAt(v, term);
+}] {
     current = term;
-    for step in 0..64 {
+    for step in 0..64 [{
+        affirm classesOk(parent, v) = 1 => valAt(v, current) = valAt(v, term);
+    }] {
+        ghost es = parent.entriesView();
+        ghost du = parent.lemmaEntryUniqueView(&current);
         p5i210 = parent.lookupIndex(current);
         if p5i210 >= 0 {
             next = clone(*parent.valueRefAt(p5i210));
+            ghost co = classesOk(parent, v);
+            ghost eo = entriesValOk(&es, v);
+            ghost f = firstBadClassEntry(&es, v);
             if next = current { return current; };
             current = next;
         } else { return current; };
@@ -230,24 +330,56 @@ fn ufFind(parent: &HashMap<Int, Int>, term: Int) -> Int {
     return current;
 };
 
-fn ufUnion(given: HashMap<Int, Int>, weights: HashMap<Int, Int>, a: Int, b: Int) -> UnionFind {
+fn ufFind(parent: &HashMap<Int, Int>, term: Int) -> Int {
+    ghost v = emptyValuation();
+    return ufFindVal(parent, term, &v);
+};
+
+fn classMapInsert(m: &mut HashMap<Int, Int>, key: Int, val: Int, onlyIfAbsent: Bool, ghost v: &GraphValuation) -> Bool writes(m) [{ }] [{
+    affirm classesOk(old(*m), v) = 1 && valAt(v, val) = valAt(v, key) => classesOk(*m, v) = 1;
+}] {
+    ghost d0 = (*m).lemmaEntryUniqueView(&key);
+    ghost esPre = snapEntriesView(m);
+    ghost dOk0 = classesOk(m, v);
+    ghost me = mapEntryOf(&esPre.entries, &key);
+    if (*m).contains(&key) {
+        if onlyIfAbsent { return false; };
+        res = (*m).replaceExisting(key, val);
+        ghost dPost = (*m).lemmaEntryUniqueView(&key);
+        ghost dOk = lemmaClassUpdateOk(&esPre.entries, m, v, me, key, val);
+        return res;
+    };
+    res = (*m).insert(key, val);
+    ghost dPost = (*m).lemmaEntryUniqueView(&key);
+    ghost dOk = lemmaClassUpdateOk(&esPre.entries, m, v, me, key, val);
+    return res;
+};
+
+fn ufUnionVal(given: HashMap<Int, Int>, weights: HashMap<Int, Int>, a: Int, b: Int, ghost v: &GraphValuation) -> UnionFind [{ }] [{
+    affirm classesOk(given, v) = 1 && valAt(v, a) = valAt(v, b) => classesOk(return.parent, v) = 1;
+}] {
     parent = given;
     weight = weights;
-    ra = ufFind(parent, a);
-    rb = ufFind(parent, b);
+    ra = ufFindVal(&parent, a, v);
+    rb = ufFindVal(&parent, b, v);
     if ra = rb { return UnionFind { parent: parent, weight: weight }; };
     wa = weight.lookup(ra, 1);
     wb = weight.lookup(rb, 1);
     if wa < wb {
-        parent.insert(ra, rb);
-        parent.insertIfAbsent(rb, rb);
         weight.insert(rb, wa + wb);
-    } else {
-        parent.insert(rb, ra);
-        parent.insertIfAbsent(ra, ra);
-        weight.insert(ra, wa + wb);
+        d1 = classMapInsert(&mut parent, ra, rb, false, v);
+        d2 = classMapInsert(&mut parent, rb, rb, true, v);
+        return UnionFind { parent: parent, weight: weight };
     };
+    weight.insert(ra, wa + wb);
+    d1 = classMapInsert(&mut parent, rb, ra, false, v);
+    d2 = classMapInsert(&mut parent, ra, ra, true, v);
     return UnionFind { parent: parent, weight: weight };
+};
+
+fn ufUnion(given: HashMap<Int, Int>, weights: HashMap<Int, Int>, a: Int, b: Int) -> UnionFind {
+    ghost v = emptyValuation();
+    return ufUnionVal(given, weights, a, b, &v);
 };
 
 fn hashStep(h: Int, x: Int) -> Int [{ }] [{ affirm return >= 0; affirm return < 2147483647; }] {
@@ -505,8 +637,12 @@ fn minInt(a: Int, b: Int) -> Int {
     return b;
 };
 
-fn intAt(xs: &List<Int>, i: Int, fallback: Int) -> Int {
-    if i >= 0 && i < size(xs) { return get(xs, i); };
+fn intAt(xs: &List<Int>, i: Int, fallback: Int) -> Int [{ }] [{
+    affirm i >= 0 && i < size(xs) => return = get(xs, i);
+    affirm i < 0 => return = fallback;
+    affirm i >= size(xs) => return = fallback;
+}] {
+    if i >= 0 { if i < size(xs) { return get(xs, i); }; };
     return fallback;
 };
 
@@ -594,34 +730,125 @@ fn entailsApplicationDisequality(equalities: &List<EqualityFact>, terms: &List<A
     return false;
 };
 
+ghost fn ghostEmptyClassesOk(m: &HashMap<Int, Int>, v: &GraphValuation) -> GraphProofUnit [{
+    affirm size(HashMap::entriesView(m)) = 0;
+}] [{
+    affirm classesOk(m, v) = 1;
+}] {
+    z0 = 0;
+    d = m.lemmaEntryUniqueView(&z0);
+    es = m.entriesView();
+    f = firstBadClassEntry(&es, v);
+    eo = entriesValOk(&es, v);
+    ok = classesOk(m, v);
+    return GraphProofUnit { };
+};
+
+ghost fn ghostNoteEqAt(known: &List<EqualityFact>, pos: Int, v: &GraphValuation) -> GraphProofUnit [{
+    affirm pos >= 0 && pos < size(known);
+}] [{
+    affirm firstBadEq(known, v) = size(known) => valAt(v, get(known, pos).left) = valAt(v, get(known, pos).right);
+}] {
+    if firstBadEq(known, v) = size(known) {
+        f = firstBadEq(known, v);
+    };
+    return GraphProofUnit { };
+};
+
+fn leastStepInsert(
+    least: &mut HashMap<Int, Int>,
+    uf: &HashMap<Int, Int>,
+    known: &List<EqualityFact>,
+    fPosition: Int,
+    r: Int,
+    ghost v: &GraphValuation
+) -> Bool writes(least) [{
+    affirm fPosition >= 0 && fPosition < size(known);
+    affirm firstBadEq(known, v) = size(known) => classesOk(uf, v) = 1 && classesOk(*least, v) = 1 && valAt(v, r) = valAt(v, get(known, fPosition).left);
+}] [{
+    affirm firstBadEq(known, v) = size(known) => classesOk(*least, v) = 1;
+}] {
+    f = get(known, fPosition);
+    ghost dEq = ghostNoteEqAt(known, fPosition, v);
+    m0 = canonicalIn(least, r);
+    ghost dValM = lemmaCanonicalInVal(least, v, r);
+    if f.left < m0 {
+        if f.right < f.left { return classMapInsert(least, r, f.right, false, v); };
+        return classMapInsert(least, r, f.left, false, v);
+    };
+    if f.right < m0 { return classMapInsert(least, r, f.right, false, v); };
+    return classMapInsert(least, r, m0, false, v);
+};
+
+fn classStepInsert(
+    classes: &mut HashMap<Int, Int>,
+    least: &HashMap<Int, Int>,
+    known: &List<EqualityFact>,
+    fPosition: Int,
+    r: Int,
+    ghost v: &GraphValuation
+) -> Bool writes(classes) [{
+    affirm fPosition >= 0 && fPosition < size(known);
+    affirm firstBadEq(known, v) = size(known) => classesOk(least, v) = 1 && classesOk(*classes, v) = 1 && valAt(v, r) = valAt(v, get(known, fPosition).left);
+}] [{
+    affirm firstBadEq(known, v) = size(known) => classesOk(*classes, v) = 1;
+}] {
+    f = get(known, fPosition);
+    ghost dEq = ghostNoteEqAt(known, fPosition, v);
+    m = canonicalIn(least, r);
+    ghost dValM = lemmaCanonicalInVal(least, v, r);
+    d1 = classMapInsert(classes, f.left, m, false, v);
+    return classMapInsert(classes, f.right, m, false, v);
+};
+
 // Each term of the facts, mapped to the least member of its class (a term
 // of no fact is its own class)
-fn leastClasses(known: &List<EqualityFact>) -> HashMap<Int, Int> {
+fn leastClassesVal(known: &List<EqualityFact>, ghost v: &GraphValuation) -> HashMap<Int, Int> [{ }] [{
+    affirm firstBadEq(known, v) = size(known) => classesOk(return, v) = 1;
+}] {
     n = size(known);
-    if n = 0 { return HashMap::new(); };
-    uf = unionOf(known);
-    least = HashMap::withCapacity(n);
-    roots = List::withCapacity(n);
-    for fPosition in 0..n {
-        f = get(known, fPosition);
-        r = ufFind(uf, f.left);
-        roots.push(r);
-        m = least.lookup(r, r);
-        if f.left < m { m = f.left; };
-        if f.right < m { m = f.right; };
-        least.insert(r, m);
+    if n = 0 {
+        let empty: HashMap<Int, Int> = HashMap::new();
+        ghost es0 = empty.entriesView();
+        ghost d0 = ghostEmptyClassesOk(&empty, v);
+        return empty;
     };
-    classes = HashMap::withCapacity(n * 2);
-    for fPosition in 0..n {
+    uf = unionOfVal(known, v);
+    let least: HashMap<Int, Int> = HashMap::withCapacity(n);
+    ghost esL0 = least.entriesView();
+    ghost dL0 = ghostEmptyClassesOk(&least, v);
+    let roots: List<Int> = List::withCapacity(n);
+    for fPosition in 0..n [{
+        affirm size(roots) = fPosition;
+        affirm firstBadEq(known, v) = size(known) => classesOk(uf, v) = 1;
+        affirm firstBadEq(known, v) = size(known) => classesOk(least, v) = 1;
+        affirm forall j in 0..fPosition where firstBadEq(known, v) = size(known): valAt(v, get(roots, j)) = valAt(v, get(known, j).left);
+    }] {
+        f = get(known, fPosition);
+        r = ufFindVal(&uf, f.left, v);
+        roots.push(r);
+        dIns = leastStepInsert(&mut least, &uf, known, fPosition, r, v);
+    };
+    let classes: HashMap<Int, Int> = HashMap::withCapacity(n * 2);
+    ghost esC0 = classes.entriesView();
+    ghost dC0 = ghostEmptyClassesOk(&classes, v);
+    for fPosition in 0..n [{
+        affirm size(roots) = n;
+        affirm firstBadEq(known, v) = size(known) => classesOk(least, v) = 1;
+        affirm firstBadEq(known, v) = size(known) => classesOk(classes, v) = 1;
+        affirm forall j in 0..n where firstBadEq(known, v) = size(known): valAt(v, get(roots, j)) = valAt(v, get(known, j).left);
+    }] {
         if fPosition < size(roots) {
-            f = get(known, fPosition);
             r = get(roots, fPosition);
-            m = least.lookup(r, r);
-            classes.insert(f.left, m);
-            classes.insert(f.right, m);
+            dIns = classStepInsert(&mut classes, &least, known, fPosition, r, v);
         };
     };
     return classes;
+};
+
+fn leastClasses(known: &List<EqualityFact>) -> HashMap<Int, Int> {
+    ghost v = emptyValuation();
+    return leastClassesVal(known, &v);
 };
 
 // Whether two terms are in one class of a map from each term to the least
@@ -632,21 +859,89 @@ fn sameIn(classes: &HashMap<Int, Int>, left: Int, right: Int) -> Bool {
     return canonicalIn(classes, left) = canonicalIn(classes, right);
 };
 
-fn hasDifferenceInVal(classes: &HashMap<Int, Int>, facts: &List<DifferenceFact>, left: Int, right: Int, bound: &ValInt) -> Bool {
+ghost fn ghostLiftClassResult(
+    classes: &HashMap<Int, Int>,
+    facts: &List<DifferenceFact>,
+    edges: &List<DifferenceFact>,
+    left: Int,
+    right: Int,
+    bound: &ValInt,
+    res: Bool,
+    isRefl: Bool,
+    v: &GraphValuation,
+    cap: &SmallGraphCap
+) -> GraphProofUnit [{
+    affirm isRefl === true => canonicalIn(classes, left) = canonicalIn(classes, right) && viIsNeg(bound) === false;
+    affirm isRefl === false => size(edges) = size(facts);
+    affirm forall j in 0..size(facts) where isRefl === false: get(edges, j).bound === get(facts, j).bound;
+    affirm forall j in 0..size(facts) where isRefl === false: get(edges, j).left = canonicalIn(classes, get(facts, j).left);
+    affirm forall j in 0..size(facts) where isRefl === false: get(edges, j).right = canonicalIn(classes, get(facts, j).right);
+    affirm isRefl === false && graphOk(edges, v) = 1 && viCanonical(bound) = 1 && res === true => valAt(v, canonicalIn(classes, left)) - valAt(v, canonicalIn(classes, right)) <= viMathVal(bound);
+    affirm isRefl === false && smallGraphOk(edges, v, cap) = 1 && ghostIsSmall(bound) === true && res === true => valAt(v, canonicalIn(classes, left)) - valAt(v, canonicalIn(classes, right)) <= viAsSmall(bound);
+}] [{
+    affirm classesOk(classes, v) = 1 && graphOk(facts, v) = 1 && viCanonical(bound) = 1 && res === true => valAt(v, left) - valAt(v, right) <= viMathVal(bound);
+    affirm classesOk(classes, v) = 1 && smallGraphOk(facts, v, cap) = 1 && ghostIsSmall(bound) === true && res === true => valAt(v, left) - valAt(v, right) <= viAsSmall(bound);
+}] {
+    if isRefl {
+        if classesOk(classes, v) = 1 {
+            dl = lemmaCanonicalInVal(classes, v, left);
+            dr = lemmaCanonicalInVal(classes, v, right);
+            affirm valAt(v, left) = valAt(v, right);
+            if viCanonical(bound) = 1 {
+                neg = viIsNeg(bound);
+                affirm viMathVal(bound) >= 0;
+                if ghostIsSmall(bound) { affirm viAsSmall(bound) >= 0; return GraphProofUnit { }; };
+                return GraphProofUnit { };
+            };
+            if ghostIsSmall(bound) { neg2 = viIsNeg(bound); affirm viAsSmall(bound) >= 0; return GraphProofUnit { }; };
+        };
+        return GraphProofUnit { };
+    };
+    if classesOk(classes, v) = 1 {
+        dl = lemmaCanonicalInVal(classes, v, left);
+        dr = lemmaCanonicalInVal(classes, v, right);
+        db = lemmaSmallCanonical(bound);
+        if graphOk(facts, v) = 1 { dg = lemmaCanonicalDiffsGraphOk(classes, facts, edges, v); return GraphProofUnit { }; };
+        if smallGraphOk(facts, v, cap) = 1 { dsm = lemmaSmallGraphToGraphOk(facts, v, cap); dg = lemmaCanonicalDiffsGraphOk(classes, facts, edges, v); return GraphProofUnit { }; };
+    };
+    return GraphProofUnit { };
+};
+
+fn hasDifferenceInVal(
+    classes: &HashMap<Int, Int>,
+    facts: &List<DifferenceFact>,
+    left: Int,
+    right: Int,
+    bound: &ValInt,
+    ghost v: &GraphValuation,
+    ghost cap: &SmallGraphCap
+) -> Bool [{ }] [{
+    affirm classesOk(classes, v) = 1 && graphOk(facts, v) = 1 && viCanonical(bound) = 1 && return === true => valAt(v, left) - valAt(v, right) <= viMathVal(bound);
+    affirm classesOk(classes, v) = 1 && smallGraphOk(facts, v, cap) = 1 && ghostIsSmall(bound) === true && return === true => valAt(v, left) - valAt(v, right) <= viAsSmall(bound);
+}] {
     cl = canonicalIn(classes, left);
     cr = canonicalIn(classes, right);
-    if cl = cr && viIsNeg(bound) = false { return true; };
+    if cl = cr && !viIsNeg(bound) {
+        ghost dRefl = ghostLiftClassResult(classes, facts, facts, left, right, bound, true, true, v, cap);
+        return true;
+    };
     if size(facts) = 0 { return false; };
-    ghost v = emptyValuation();
-    ghost cap = mkSmallCap(0);
-    return canonicalHasDifference(canonicalDifferencesIn(classes, facts), cl, cr, bound, &v, &cap);
+    edges = canonicalDifferencesIn(classes, facts);
+    res = canonicalHasDifference(&edges, cl, cr, bound, v, cap);
+    ghost dLift = ghostLiftClassResult(classes, facts, &edges, left, right, bound, res, false, v, cap);
+    return res;
 };
 
 fn hasDifferenceIn(classes: &HashMap<Int, Int>, facts: &List<DifferenceFact>, left: Int, right: Int, bound: Int) -> Bool {
     b = viSmall(bound);
-    return hasDifferenceInVal(classes, facts, left, right, &b);
+    ghost v = emptyValuation();
+    ghost cap = mkSmallCap(0);
+    return hasDifferenceInVal(classes, facts, left, right, &b, &v, &cap);
 };
 
-fn canonicalIn(classes: &HashMap<Int, Int>, term: Int) -> Int {
+fn canonicalIn(classes: &HashMap<Int, Int>, term: Int) -> Int [{ }] [{
+    affirm mapEntryOf(HashMap::entriesView(classes), term) < size(HashMap::entriesView(classes)) => return = get(HashMap::entriesView(classes), mapEntryOf(HashMap::entriesView(classes), term)).value;
+    affirm mapEntryOf(HashMap::entriesView(classes), term) = size(HashMap::entriesView(classes)) => return = term;
+}] {
     return classes.lookup(term, term);
 };

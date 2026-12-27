@@ -136,6 +136,8 @@ p_proj=$!
     done
     run_zero "$compiler" -O1 --package-root data="$PWD/lib/data" --package-root validation="$VAL_MODS" \
         --freestanding-checked run tests/integration/difference_valuation_invariant.tersus
+    run_zero "$compiler" -O1 --package-root data="$PWD/lib/data" --package-root validation="$VAL_MODS" \
+        --freestanding-checked run tests/integration/validation_d6_open_edges.tersus
 ) > "$WORK_TMP/rest.log" 2>&1 &
 p_rest=$!
 
