@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run reachable legal controls and 5 isolated negative controls for D3c + D3d (loopInference.tersus & flow.tersus)."""
+"""Run reachable legal controls and 7 isolated negative controls for D3c + D3d + S2 (loopInference.tersus & flow.tersus)."""
 import os
 import subprocess
 import sys
@@ -100,20 +100,20 @@ def main() -> int:
             print(out3, file=sys.stderr)
             return 1
 
-    # 5. Negative Control 4 (D3d decideLoopVariant ranking bypass: returning Valid in CountingDown without checking ok1)
-    with tempfile.TemporaryDirectory(prefix="tersus-val-d3cd-neg4-") as td:
+    # 5. Negative Control 4 (S2 checkLoopVariant ranking mutation: Less -> AtMost directly in CountingDown)
+    with tempfile.TemporaryDirectory(prefix="tersus-val-s2-neg4-") as td:
         val_pkg, entry = setup_workspace(Path(td), fixture)
         fl_link = val_pkg / "flow.tersus"
         fl_src = (TERSUS_DIR / "lib" / "validation" / "flow.tersus").read_text(encoding="utf-8")
-        needle4 = "    if mode is LoopVariantMode::CountingDown {\n        if ok1 { return ValidationOutcome::Valid; };"
-        replacement4 = "    if mode is LoopVariantMode::CountingDown {\n        return ValidationOutcome::Valid;"
+        needle4 = "            r0 = trunkProvesRelation(trunk, ValidatorRelation::Less, nextTerm, frame.prior);"
+        replacement4 = "            r0 = trunkProvesRelation(trunk, ValidatorRelation::AtMost, nextTerm, frame.prior);"
         assert needle4 in fl_src
         fl_link.unlink()
         fl_link.write_text(fl_src.replace(needle4, replacement4, 1), encoding="utf-8")
         neg4 = run_tersus(tersus_bin, ["check", str(entry)])
         out4 = (neg4.stdout + neg4.stderr).strip()
-        if neg4.returncode == 0 or "Could not prove:" not in out4 or "decideLoopVariant" not in out4 or "[output contract]" not in out4:
-            print("FAIL: negative control 4 did not fail on decideLoopVariant output contract:", file=sys.stderr)
+        if neg4.returncode == 0 or "Could not prove:" not in out4 or "checkLoopVariant" not in out4 or "[output contract]" not in out4:
+            print("FAIL: negative control 4 did not fail on checkLoopVariant output contract:", file=sys.stderr)
             print(out4, file=sys.stderr)
             return 1
 
@@ -134,12 +134,58 @@ def main() -> int:
             print(out5, file=sys.stderr)
             return 1
 
+    # 7. Negative Control 6 (S2 loopMeasureTerms dropping viIsZero check)
+    with tempfile.TemporaryDirectory(prefix="tersus-val-s2-neg6-") as td:
+        val_pkg, entry = setup_workspace(Path(td), fixture)
+        fl_link = val_pkg / "flow.tersus"
+        fl_src = (TERSUS_DIR / "lib" / "validation" / "flow.tersus").read_text(encoding="utf-8")
+        needle6 = (
+            "                if known is IntegerLookup::Found {\n"
+            "                    if viIsZero(&(known as IntegerLookup::Found).value) {\n"
+            "                        return LoopEntryTerms { found: true, prior: (old as ValueLookup::Found).term, priorOther: (other as ValueLookup::Found).term, zero: zeroTerm };\n"
+            "                    };\n"
+            "                };"
+        )
+        replacement6 = (
+            "                if known is IntegerLookup::Found {\n"
+            "                    return LoopEntryTerms { found: true, prior: (old as ValueLookup::Found).term, priorOther: (other as ValueLookup::Found).term, zero: zeroTerm };\n"
+            "                };"
+        )
+        assert needle6 in fl_src
+        fl_link.unlink()
+        fl_link.write_text(fl_src.replace(needle6, replacement6, 1), encoding="utf-8")
+        neg6 = run_tersus(tersus_bin, ["check", str(entry)])
+        out6 = (neg6.stdout + neg6.stderr).strip()
+        if neg6.returncode == 0 or "Could not prove:" not in out6 or "loopMeasureTerms" not in out6 or "[output contract]" not in out6:
+            print("FAIL: negative control 6 did not fail on loopMeasureTerms output contract:", file=sys.stderr)
+            print(out6, file=sys.stderr)
+            return 1
+
+    # 8. Negative Control 7 (S2 loopBodyUnreachable stopping after arm 0: while i < n -> while i < 1)
+    with tempfile.TemporaryDirectory(prefix="tersus-val-s2-neg7-") as td:
+        val_pkg, entry = setup_workspace(Path(td), fixture)
+        fl_link = val_pkg / "flow.tersus"
+        fl_src = (TERSUS_DIR / "lib" / "validation" / "flow.tersus").read_text(encoding="utf-8")
+        needle7 = "    while i < n [{"
+        replacement7 = "    while i < 1 [{"
+        assert needle7 in fl_src
+        fl_link.unlink()
+        fl_link.write_text(fl_src.replace(needle7, replacement7, 1), encoding="utf-8")
+        neg7 = run_tersus(tersus_bin, ["check", str(entry)])
+        out7 = (neg7.stdout + neg7.stderr).strip()
+        if neg7.returncode == 0 or "Could not prove:" not in out7 or "loopBodyUnreachable" not in out7 or "[output contract]" not in out7:
+            print("FAIL: negative control 7 did not fail on loopBodyUnreachable output contract:", file=sys.stderr)
+            print(out7, file=sys.stderr)
+            return 1
+
     print("VALIDATION_LOOP_INFERENCE_LAWS_OK")
     print(f"NEG_CTRL1: {out1}")
     print(f"NEG_CTRL2: {out2}")
     print(f"NEG_CTRL3: {out3}")
     print(f"NEG_CTRL4: {out4}")
     print(f"NEG_CTRL5: {out5}")
+    print(f"NEG_CTRL6: {out6}")
+    print(f"NEG_CTRL7: {out7}")
     return 0
 
 

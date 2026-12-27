@@ -1,19 +1,23 @@
 import validation::context { CandStepQuery, IntKeyQuery };
 import validation::execution { executeScratchOneFor, localGoal, quietSpec, quietStep };
-import validation::flow { loopRetryNext, stepRange, validateExecution };
+import validation::flow {
+    allArmsUnreachable, checkLoopVariant, loopBodyUnreachable, loopMeasureTerms, loopRetryNext,
+    resolveOn, runLoopTestArm, runOnTrunk, stepRange, trunkAfterArms, trunkHolds, trunkMark,
+    trunkProvesRelation, validateExecution
+};
 import validation::joins { emptyContext };
 import validation::loopInference {
     candAssumesTotal, candChecksTotal, candidateStepsFor, computeMaxLocalFor, keptCount,
     makeConstBoundGoal, stateConstant, stateConstantPos, withConstant, withoutCandidatesFor
 };
-import validation::model { InferGoal, InferSubject, ValidatorGoal, ValueLookup };
+import validation::model { InferGoal, InferSubject, IntegerLookup, LoopFrame, Trunk, ValidatorGoal, ValueLookup };
 import validation::relations { containsValue, emptyIntMap, listHasInt };
 import validation::state { bindLocal, lookupLocal, noTemplates, resolveValue };
-import validation::validation { indexFacts, noFactIndex };
-import validation::valint { viSmall };
+import validation::validation { indexFacts, noFactIndex, valueNear };
+import validation::valint { viIsZero, viSmall };
 import data::validator::validator {
     ConstantKind, ConstantTerm, EqualityFact, ExecutionBlock, ExecutionEnd,
-    ExecutionState, ExecutionStep, LoopVariantMode, OrderFact, StepOutcome,
+    ExecutionState, ExecutionStep, LoopTest, LoopVariantMode, OrderFact, StepOutcome,
     TermAllocator, ValidationOutcome, ValidatorBuiltin, ValidatorContext,
     ValidatorRelation, ValueRef, fnBuiltin, fnSymbol, noLimitHints
 };
@@ -493,10 +497,116 @@ fn verifyLoopExecutionControls() -> Int {
     return 0;
 };
 
+// --- Symbolic S2 theorem: direct solver-core postconditions on checkLoopVariant, loopMeasureTerms, loopBodyUnreachable ---
+
+fn verifySymbolicLoopVariant(trunk: Trunk, frame: &LoopFrame) -> ValidationOutcome {
+    next = resolveOn(&trunk, frame.variant);
+    other = resolveOn(&trunk, frame.variantOther);
+    res = checkLoopVariant(trunk, frame);
+    if res.outcome is ValidationOutcome::Valid {
+        if frame.variantMode is LoopVariantMode::CountingDown {
+            if next is ValueLookup::Found {
+                affirm trunkProvesRelation(trunk, ValidatorRelation::Less, (next as ValueLookup::Found).term, frame.prior).holds === true;
+            };
+        };
+        if frame.variantMode is LoopVariantMode::CountingUp {
+            if next is ValueLookup::Found && other is ValueLookup::Found {
+                affirm trunkProvesRelation(trunk, ValidatorRelation::Equal, (other as ValueLookup::Found).term, frame.priorOther).holds === true;
+                affirm trunkProvesRelation(trunkProvesRelation(trunk, ValidatorRelation::Equal, (other as ValueLookup::Found).term, frame.priorOther).trunk, ValidatorRelation::Less, frame.prior, (next as ValueLookup::Found).term).holds === true;
+            };
+        };
+        if frame.variantMode is LoopVariantMode::StructuralParts {
+            if next is ValueLookup::Found {
+                affirm trunkHolds(trunk, ValidatorGoal::Within { inner: (next as ValueLookup::Found).term, outer: frame.prior }).holds === true;
+                affirm trunkProvesRelation(trunkHolds(trunk, ValidatorGoal::Within { inner: (next as ValueLookup::Found).term, outer: frame.prior }).trunk, ValidatorRelation::Different, (next as ValueLookup::Found).term, frame.prior).holds === true;
+            };
+        };
+    };
+    return res.outcome;
+};
+
+fn verifySymbolicMeasureTerms(trunk: &Trunk, variant: ValueRef, variantOther: ValueRef, zero: ValueRef) -> Bool {
+    terms = loopMeasureTerms(trunk, variant, variantOther, zero);
+    if terms.found {
+        known = valueNear(&trunk.state.context, &trunk.index, terms.zero);
+        if known is IntegerLookup::Found {
+            affirm viIsZero((known as IntegerLookup::Found).value) === true;
+        };
+    };
+    return terms.found;
+};
+
+fn verifySymbolicUnreachable(trunk: Trunk, tests: &List<LoopTest>) -> Bool {
+    ans = loopBodyUnreachable(trunk, tests);
+    if ans.holds {
+        affirm size(tests) > 0;
+        affirm allArmsUnreachable(trunk, trunkMark(trunk), tests, size(tests)) === true;
+        affirm allArmsUnreachable(trunk, trunkMark(trunk), tests, size(tests) - 1) === true;
+    };
+    return ans.holds;
+};
+
+fn makeVariantFrame(mode: LoopVariantMode, varRef: ValueRef, otherRef: ValueRef, prior: Int, priorOther: Int) -> LoopFrame {
+    return LoopFrame {
+        header: Option::Some { value: 0 },
+        exit: Option::Some { value: 1 },
+        bodyStop: Option::None,
+        forbid: Option::None,
+        active: [0],
+        region: [0],
+        checks: [],
+        measureSteps: [],
+        candChecks: [],
+        candEnds: [],
+        variant: varRef,
+        variantMode: mode,
+        variantOther: otherRef,
+        prior: prior,
+        priorOther: priorOther,
+    };
+};
+
+fn makeTrunkFromState(st: ExecutionState) -> Trunk {
+    idx = indexFacts(noFactIndex(), &st.context);
+    return Trunk { state: st, index: idx, trail: [], saved: [] };
+};
+
+fn verifySolverCoreControls() -> Int {
+    st = makeBaseState();
+    tMeasure = makeTrunkFromState(clone(st));
+    if !verifySymbolicMeasureTerms(&tMeasure, ValueRef::Local { local: 0 }, ValueRef::Term { term: 10 }, ValueRef::Term { term: 10 }) { return 40; };
+
+    fDown = makeVariantFrame(LoopVariantMode::CountingDown, ValueRef::Local { local: 1 }, ValueRef::Term { term: 10 }, 11, 10);
+    oD = verifySymbolicLoopVariant(makeTrunkFromState(clone(st)), &fDown);
+    if !(oD is ValidationOutcome::Valid) { return 41; };
+
+    fUp = makeVariantFrame(LoopVariantMode::CountingUp, ValueRef::Local { local: 0 }, ValueRef::Term { term: 10 }, 10, 10);
+    oU = verifySymbolicLoopVariant(makeTrunkFromState(clone(st)), &fUp);
+    if !(oU is ValidationOutcome::Valid) { return 42; };
+
+    stStruct = clone(st);
+    stStruct.context.fieldFunctions.push(100);
+    tStruct0 = makeTrunkFromState(stStruct);
+    stepField = [ExecutionStep::ApplyFresh { local: 1, function: fnSymbol(100), arguments: [ValueRef::Local { local: 0 }] }];
+    tStruct = runOnTrunk(tStruct0, &stepField).trunk;
+    fStruct = makeVariantFrame(LoopVariantMode::StructuralParts, ValueRef::Local { local: 1 }, ValueRef::Term { term: 10 }, 11, 10);
+    oS = verifySymbolicLoopVariant(tStruct, &fStruct);
+    if !(oS is ValidationOutcome::Valid) { return 43; };
+
+    contradictoryTests = [
+        LoopTest { relation: ValidatorRelation::Less, left: ValueRef::Term { term: 11 }, right: ValueRef::Term { term: 10 } },
+        LoopTest { relation: ValidatorRelation::Equal, left: ValueRef::Term { term: 11 }, right: ValueRef::Term { term: 10 } },
+    ];
+    if !verifySymbolicUnreachable(makeTrunkFromState(st), &contradictoryTests) { return 44; };
+    return 0;
+};
+
 r1 = verifyDirectConstAndScratchControl();
 if r1 != 0 { return r1; };
 r2 = verifyFilterAndRetryControl();
 if r2 != 0 { return r2; };
 r3 = verifyLoopExecutionControls();
 if r3 != 0 { return r3; };
+r4 = verifySolverCoreControls();
+if r4 != 0 { return r4; };
 return 0;
