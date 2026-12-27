@@ -120,6 +120,56 @@ fn resolveBorrowRoot(borrows: &HashMap<Int, Int>, start: Int) -> Int ~ {
     return cur;
 };
 
+fn scanMakedataEscapes(ts: &List<Token>, mutRefLocals: &HashSet<Int>, borrows: &HashMap<Int, Int>, out: List<Int>) -> List<Int> ~ {
+    res = out;
+    if size(ts) > 4 {
+        for ti in 4..size(ts) {
+            if (tokWord(ts, ti, "copy") || tokWord(ts, ti, "move")) && ti + 1 < size(ts) {
+                aOpt = tokInt(ts, ti + 1);
+                if aOpt is Option::Some && mutRefLocals.contains(&(aOpt as Option::Some).value) {
+                    res = pushUniq(res, resolveBorrowRoot(borrows, (aOpt as Option::Some).value));
+                };
+            };
+        };
+    };
+    return res;
+};
+
+fn scanCallEscapes(ts: &List<Token>, mutRefLocals: &HashSet<Int>, borrows: &HashMap<Int, Int>, out: List<Int>) -> List<Int> ~ {
+    res = out;
+    ce0 = skipOperand(ts, 1);
+    ac0Opt = tokInt(ts, ce0);
+    if ac0Opt is Option::Some {
+        ac0 = (ac0Opt as Option::Some).value;
+        p0 = ce0 + 1;
+        let cArgLocs: List<Int> = [];
+        if ac0 > 0 {
+            for ai in 0..ac0 {
+                if tokWord(ts, p0, "copy") || tokWord(ts, p0, "move") {
+                    alOpt = tokInt(ts, p0 + 1);
+                    if alOpt is Option::Some { cArgLocs.push((alOpt as Option::Some).value); };
+                };
+                p0 = skipOperand(ts, p0);
+            };
+        };
+        d0Opt = tokInt(ts, p0);
+        if d0Opt is Option::Some && mutRefLocals.contains(&(d0Opt as Option::Some).value) {
+            for al in &cArgLocs {
+                if mutRefLocals.contains(&al) {
+                    res = pushUniq(res, resolveBorrowRoot(borrows, al));
+                };
+            };
+        };
+    };
+    return res;
+};
+
+fn pushAllUniq(xs: List<Int>, ys: &List<Int>) -> List<Int> ~ {
+    res = xs;
+    for y in ys { res = pushUniq(res, y); };
+    return res;
+};
+
 // Derive loop effect expectations directly from fixed raw MIR lines, completely independent
 // of mir::encode's loop.havoc, regionSorted, and alias.callChanges.
 fn deriveIndepLoopExpect<'a>(lines: &List<String>, fnName: Str<'a>) -> IndepLoopExpect ~ {
@@ -202,6 +252,8 @@ fn deriveIndepLoopExpect<'a>(lines: &List<String>, fnName: Str<'a>) -> IndepLoop
     let borrows: HashMap<Int, Int> = HashMap::new();
     let preLoopUserLocals: List<Int> = [];
     let preLoopViews: List<Int> = [];
+    let mutRefLocals: HashSet<Int> = HashSet::new();
+    let escapedMutRoots: List<Int> = [];
     let userLocals: HashSet<Int> = HashSet::new();
     for line in lines {
         toksOpt = tokenizeMir(line).out;
@@ -213,9 +265,19 @@ fn deriveIndepLoopExpect<'a>(lines: &List<String>, fnName: Str<'a>) -> IndepLoop
             } else if inTarget && tokWord(&ts, 0, "end") {
                 inTarget = false;
                 curBlk = -1;
-            } else if inTarget && tokWord(&ts, 0, "local") && size(&ts) >= 3 && tokWord(&ts, 2, "user") {
+            } else if inTarget && tokWord(&ts, 0, "local") && size(&ts) >= 3 {
                 lidOpt = tokInt(&ts, 1);
-                if lidOpt is Option::Some { userLocals.insert((lidOpt as Option::Some).value); };
+                if lidOpt is Option::Some {
+                    lidVal = (lidOpt as Option::Some).value;
+                    if tokWord(&ts, 2, "user") { userLocals.insert(lidVal); };
+                    if size(&ts) > 3 {
+                        for ti in 3..size(&ts) {
+                            if tokWord(&ts, ti, "mutref") || tokWord(&ts, ti, "lmutref") {
+                                mutRefLocals.insert(lidVal);
+                            };
+                        };
+                    };
+                };
             } else if inTarget && tokWord(&ts, 0, "loop") && size(&ts) >= 4 {
                 hOpt = tokInt(&ts, 1);
                 bOpt = tokInt(&ts, 3);
@@ -240,12 +302,24 @@ fn deriveIndepLoopExpect<'a>(lines: &List<String>, fnName: Str<'a>) -> IndepLoop
                         borrows.insert(dv, rv);
                         if curBlk = 0 { preLoopViews = pushUniq(preLoopViews, dv); };
                     };
-                } else if curBlk = 0 && tokWord(&ts, 0, "assign") {
+                } else if tokWord(&ts, 0, "assign") && tokWord(&ts, 2, "makedata") {
+                    escapedMutRoots = scanMakedataEscapes(&ts, &mutRefLocals, &borrows, escapedMutRoots);
+                    if curBlk < header {
+                        dOpt = tokInt(&ts, 1);
+                        if dOpt is Option::Some {
+                            dv = (dOpt as Option::Some).value;
+                            if userLocals.contains(&dv) { preLoopUserLocals = pushUniq(preLoopUserLocals, dv); };
+                        };
+                    };
+                } else if curBlk < header && tokWord(&ts, 0, "assign") {
                     dOpt = tokInt(&ts, 1);
                     if dOpt is Option::Some {
                         dv = (dOpt as Option::Some).value;
                         if userLocals.contains(&dv) { preLoopUserLocals = pushUniq(preLoopUserLocals, dv); };
                     };
+                };
+                if curBlk < header && tokWord(&ts, 0, "call") {
+                    escapedMutRoots = scanCallEscapes(&ts, &mutRefLocals, &borrows, escapedMutRoots);
                 };
                 // Collect raw CFG edges for independent back-edge region walk.
                 let succs: List<Int> = [];
@@ -273,7 +347,7 @@ fn deriveIndepLoopExpect<'a>(lines: &List<String>, fnName: Str<'a>) -> IndepLoop
                 };
                 for s in &succs {
                     dPm = pushIntMap(&mut predMap, s, curBlk);
-                    if header >= 0 && s = header && curBlk != 0 { backSources = pushUniq(backSources, curBlk); };
+                    if header >= 0 && s = header && curBlk >= header { backSources = pushUniq(backSources, curBlk); };
                 };
             };
         };
@@ -319,9 +393,13 @@ fn deriveIndepLoopExpect<'a>(lines: &List<String>, fnName: Str<'a>) -> IndepLoop
                 } else if tokWord(&row, 0, "assignref") {
                     rOpt = tokInt(&row, 1);
                     if rOpt is Option::Some {
-                        root = resolveBorrowRoot(&borrows, (rOpt as Option::Some).value);
+                        rv = (rOpt as Option::Some).value;
+                        root = resolveBorrowRoot(&borrows, rv);
                         affected = pushUniq(affected, root);
                         if bId = header { condUpdates = pushUniq(condUpdates, root); };
+                        if !borrows.contains(&rv) {
+                            affected = pushAllUniq(affected, &escapedMutRoots);
+                        };
                     };
                 } else if tokWord(&row, 0, "call") {
                     ce = skipOperand(&row, 1);
@@ -359,6 +437,15 @@ fn deriveIndepLoopExpect<'a>(lines: &List<String>, fnName: Str<'a>) -> IndepLoop
                                     };
                                 };
                             };
+                            affected = pushAllUniq(affected, &escapedMutRoots);
+                        } else if tokWord(&row, 1, "copy") {
+                            clOpt = tokInt(&row, 2);
+                            if clOpt is Option::Some && mutRefLocals.contains(&(clOpt as Option::Some).value) {
+                                root = resolveBorrowRoot(&borrows, (clOpt as Option::Some).value);
+                                affected = pushUniq(affected, root);
+                                callRoots.push(CallRootExpect { blockId: bId, root: root });
+                            };
+                            affected = pushAllUniq(affected, &escapedMutRoots);
                         };
                     };
                 };
@@ -874,6 +961,43 @@ fn baseMirLines() -> List<String> ~ {
     return splitLines(&s);
 };
 
+fn aliasCompletenessMirLines() -> List<String> ~ {
+    s = String::new();
+    d = s.pushStrView("tersus-mir 3\ndefs 23\ndef 0 closure_struct \"$closure$2135\" \"2135\" \"\" \"\" \"closure\" 0 0 -1 -1 -1 \"\" 0 0 0 0\ndef 1 fn \"$closure$2135$body\" \"body\" \"\" \"closure\" \"2135\" 25 5 -1 -1 -1 \"\" 0 0 0 0\ndef 2 fn \"<$param Self as Op>::apply\" \"<$param Self as Op>::apply\" \"\" \"\" \"\" 0 0 -1 -1 12 \"\" 0 0 0 0\ndef 3 bound_call \"<$param Self as Op>::apply\" \"apply\" \"Self\" \"Op\" \"\" 0 0 -1 9 10 \"\" 0 0 0 0\ndef 4 fn \"<$param T as Op>::apply\" \"<$param T as Op>::apply\" \"\" \"\" \"\" 0 0 -1 -1 12 \"\" 0 0 0 0\ndef 5 bound_call \"<$param T as Op>::apply\" \"apply\" \"T\" \"Op\" \"\" 0 0 -1 9 10 \"\" 0 0 0 0\ndef 6 trait_impl \"<Inc as Op>::apply\" \"<Inc as Op>::apply\" \"\" \"\" \"\" 16 1 8 9 12 \"\" 0 0 0 0\ndef 7 struct \"Holder\" \"Holder\" \"\" \"\" \"\" 0 0 -1 -1 -1 \"\" 0 1 0 0\ndef 8 struct \"Inc\" \"Inc\" \"\" \"\" \"\" 0 0 -1 -1 -1 \"\" 0 0 0 0\n");
+    d = s.pushStrView("def 9 trait \"Op\" \"Op\" \"\" \"\" \"\" 0 0 -1 -1 -1 \"\" 0 0 0 0\ndef 10 trait_stub \"Op for $Self::apply\" \"Op for $Self::apply\" \"\" \"\" \"\" 73 1 -1 9 12 \"\" 0 1 0 0\ndef 11 trait_check \"Op for Inc::apply\" \"Op for Inc::apply\" \"\" \"\" \"\" 19 9 8 9 6 \"\" 0 0 0 0\ndef 12 trait_method \"Op::apply\" \"apply\" \"\" \"\" \"\" 0 0 -1 9 -1 \"\" 0 0 0 0\ndef 13 struct \"Pair\" \"Pair\" \"\" \"\" \"\" 0 0 -1 -1 -1 \"\" 0 0 0 0\ndef 14 fn \"bumpH\" \"bumpH\" \"\" \"\" \"\" 4 1 -1 -1 -1 \"\" 0 1 0 0\ndef 15 fn \"escapedHolderLoop\" \"escapedHolderLoop\" \"\" \"\" \"\" 48 1 -1 -1 -1 \"\" 0 0 0 0\ndef 16 fn \"indirectClosureLoop\" \"indirectClosureLoop\" \"\" \"\" \"\" 22 1 -1 -1 -1 \"\" 0 0 0 0\ndef 17 entry \"main\" \"main\" \"\" \"\" \"\" 0 0 -1 -1 -1 \"\" 0 0 0 0\ndef 18 fn \"obs\" \"obs\" \"\" \"\" \"\" 3 1 -1 -1 -1 \"\" 0 0 0 0\n");
+    d = s.pushStrView("def 19 fn \"pick\" \"pick\" \"\" \"\" \"\" 8 1 -1 -1 -1 \"\" 0 1 0 0\ndef 20 fn \"traitDispatchLoop\" \"traitDispatchLoop\" \"\" \"\" \"\" 73 1 -1 -1 -1 \"\" 0 1 0 0\ndef 21 fn \"traitDispatchLoop[Inc]\" \"traitDispatchLoop\" \"\" \"\" \"\" 73 1 -1 -1 -1 \"\" 0 0 0 0 origin 20\ndef 22 fn \"unplacedMutRefLoop\" \"unplacedMutRefLoop\" \"\" \"\" \"\" 59 1 -1 -1 -1 \"\" 0 0 0 0\nstruct \"$closure$2135\" 1 \"count\" int\nstruct \"Holder\" 1 \"r\" mutref int\nstruct \"Inc\" 0\nstruct \"Pair\" 2 \"a\" int \"b\" int\ngeneric \"Holder\" 1 \"'a\" lifetime 1 \"r\" lmutref \"'a\" int\nownership 6\nowned \"$closure$2135\" \"\" \"\" \"\" \"\" \"\" \"\" \"\"\nowned \"Holder\" \"\" \"\" \"\" \"\" \"\" \"\" \"\"\nowned \"Holder<'_>\" \"\" \"\" \"\" \"\" \"\" \"\" \"\"\nowned \"Holder<'a>\" \"\" \"\" \"\" \"\" \"\" \"\" \"\"\nowned \"Inc\" \"\" \"\" \"\" \"\" \"\" \"\" \"\"\n");
+    d = s.pushStrView("owned \"Pair\" \"\" \"\" \"\" \"\" \"\" \"\" \"\"\nshared 12 \"$closure$2135$body\" const fn \"$closure$2135$body\" \"<Inc as Op>::apply\" const fn \"<Inc as Op>::apply\" \"Op for $Self::apply\" const fn \"Op for $Self::apply\" \"Op for Inc::apply\" const fn \"Op for Inc::apply\" \"bumpH\" const fn \"bumpH\" \"escapedHolderLoop\" const fn \"escapedHolderLoop\" \"indirectClosureLoop\" const fn \"indirectClosureLoop\" \"obs\" const fn \"obs\" \"pick\" const fn \"pick\" \"traitDispatchLoop\" const fn \"traitDispatchLoop\" \"traitDispatchLoop[Inc]\" const fn \"traitDispatchLoop[Inc]\" \"unplacedMutRefLoop\" const fn \"unplacedMutRefLoop\"\nfunction \"$closure$2135$body\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 1 1 mutborrowed 1 1 from 0\nfnmeta kind fn span 25 5 extern none flags 0 0 attrs 0\n");
+    d = s.pushStrView("spec requires 0 ensures 1 termination none writes 0 mutparams 1 \"self\" from 0\nenv 0 1 \"self\" copy 1\nlocal 0 return none int\nlocal 1 user some \"self\" named \"$closure$2135\" 0\nlocal 2 temp none int\nlocal 3 temp none int\nblock 0\nassign 2 readfield copy 1 \"$closure$2135\" \"count\"\nassign 3 binary add copy 2 const int 1\nassignref 1 1 field \"$closure$2135\" \"count\" use copy 3\nassign 0 readfield copy 1 \"$closure$2135\" \"count\"\nreturn\nend\nfunction \"<Inc as Op>::apply\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 1 1 mutborrowed 1 1 from 0\nfnmeta kind trait_impl span 16 1 extern none flags 0 0 attrs 0\nspec requires 2 ensures 3 termination none writes 0 mutparams 1 \"x\" from 0\nenv 0 1 \"x\" copy 1\nlocal 0 return none int\nlocal 1 user some \"x\" int\nlocal 2 temp none int\nlocal 3 temp none int\nblock 0\nassign 2 deref copy 1\n");
+    d = s.pushStrView("assign 3 binary add copy 2 const int 1\nassignref 1 0 use copy 3\nassign 0 use const int 0\nreturn\nend\nfunction \"Op for $Self::apply\" params 1 1 returns some int sizeparams 0 typeparams 1 \"Self\" borrowed 1 1 mutborrowed 1 1 from 0\nfnmeta kind trait_stub span 73 1 extern none flags 0 0 attrs 0 dispatch 1 \"Op for Inc::apply\" def 10\nspec requires 4 ensures 5 termination none writes 0 mutparams 1 \"x\" from 0\nenv 0 1 \"x\" copy 1\nlocal 0 return none int\nlocal 1 user some \"x\" int\nlocal 2 temp none mutref int\nblock 0\nassign 2 borrowmut 1 0\ncall const fn \"Op for $Self::apply\" 1 copy 2 0 1\nblock 1\nreturn\nend\nfunction \"Op for Inc::apply\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 1 1 mutborrowed 1 1 from 0\nfnmeta kind trait_check span 19 9 extern none flags 0 0 attrs 0\nspec requires 6 ensures 7 termination none writes 0 mutparams 1 \"x\" from 0\n");
+    d = s.pushStrView("env 0 1 \"x\" copy 1\nlocal 0 return none int\nlocal 1 user some \"x\" int\nlocal 2 temp none mutref int\nblock 0\nassign 2 borrowmut 1 0\ncall const fn \"<Inc as Op>::apply\" 1 copy 2 0 1\nblock 1\nreturn\nend\nfunction \"bumpH\" params 1 1 returns some int sizeparams 1 \"'a\" typeparams 0 borrowed 1 1 mutborrowed 1 1 from 0\nfnmeta kind fn span 4 1 extern none flags 0 0 attrs 0\nspec requires 8 ensures 9 termination none writes 1 \"h\" mutparams 1 \"h\" from 0\nenv 0 1 \"h\" copy 1\nlocal 0 return none int\nlocal 1 user some \"h\" named \"Holder\" 1 lifetime lparam \"'a\"\nlocal 2 temp none lmutref \"'a\" int\nlocal 3 temp none int\nlocal 4 temp none int\nlocal 5 temp none lmutref \"'a\" int\nblock 0\nassign 2 readfield copy 1 \"Holder<'a>\" \"r\"\nassign 3 deref copy 2\nassign 4 binary add copy 3 const int 1\nassign 5 readfield copy 1 \"Holder<'a>\" \"r\"\nassignref 5 0 use copy 4\n");
+    d = s.pushStrView("assign 0 use const int 0\nreturn\nend\nfunction \"escapedHolderLoop\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind fn span 48 1 extern none flags 0 0 attrs 0\nspec requires 10 ensures 11 termination none writes 0 mutparams 0 from 0\nenv 0 1 \"start\" copy 1\nlocal 0 return none int\nlocal 1 user some \"start\" int\nlocal 2 user some \"n\" int\nlocal 3 user some \"p\" named \"Pair\" 0\nlocal 4 temp none mutref int\nlocal 5 user some \"h\" named \"Holder\" 1 lifetime lscoped\nlocal 6 temp none bool\nlocal 7 temp none mutref named \"Holder\" 1 lifetime lscoped\nlocal 8 user some \"d\" int\nloop 1 body 2 invariant 12 termination 13 env 0 4 \"h\" copy 5 \"n\" copy 2 \"p\" copy 3 \"start\" copy 1\nblock 0\nassign 2 use copy 1\nassign 3 makedata \"Pair\" 2 \"a\" const int 20 \"b\" const int 20\nassign 4 borrowmut 3 1 field \"Pair\" \"a\"\n");
+    d = s.pushStrView("assign 5 makedata \"Holder<'_>\" 1 \"r\" copy 4\ngoto 1\nblock 1\nassign 6 binary gt copy 2 const int 0\nswitch copy 6 2 4\nblock 2\nassign 7 borrowmut 5 0\ncall const fn \"bumpH\" 1 copy 7 8 3\nblock 3\nassign 2 binary sub copy 2 const int 1\ngoto 1\nblock 4\nghost validation 0 4 \"h\" copy 5 \"n\" copy 2 \"p\" copy 3 \"start\" copy 1 14\nassign 0 readfield copy 3 \"Pair\" \"b\"\nreturn\nend\nfunction \"indirectClosureLoop\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind fn span 22 1 extern none flags 0 0 attrs 0\nspec requires 15 ensures 16 termination none writes 0 mutparams 0 from 0\nenv 0 1 \"start\" copy 1\nlocal 0 return none int\nlocal 1 user some \"start\" int\nlocal 2 user some \"n\" int\nlocal 3 user some \"count\" int\nlocal 4 temp none named \"$closure$2135\" 0\nlocal 5 user some \"f\" closuremut fn 0 int\n");
+    d = s.pushStrView("local 6 temp none ref closuremut fn 0 int\nlocal 7 user some \"a\" int\nlocal 8 user some \"s\" int\nlocal 9 temp none bool\nlocal 10 temp none mutref closuremut fn 0 int\nlocal 11 user some \"d\" int\nlocal 12 temp none ref closuremut fn 0 int\nlocal 13 user some \"b\" int\nlocal 14 temp none int\nlocal 15 user some \"stale\" int\nloop 2 body 3 invariant 17 termination 18 env 0 6 \"$local 0 f\" copy 5 \"a\" copy 7 \"count\" copy 3 \"n\" copy 2 \"s\" copy 8 \"start\" copy 1\nblock 0\nassign 2 use copy 1\nassign 3 use const int 0\nassign 4 makedata \"$closure$2135\" 1 \"count\" copy 3\nassign 5 packclosure move 4 const fn \"$closure$2135$body\"\nassign 6 borrow 5 0\ncall const fn \"obs\" 1 copy 6 7 1\nblock 1\nassign 8 use const int 42\ngoto 2\nblock 2\nassign 9 binary gt copy 2 const int 0\nswitch copy 9 3 5\nblock 3\nassign 10 borrowmut 5 0\ncall copy 10 0 11 4\nblock 4\n");
+    d = s.pushStrView("assign 2 binary sub copy 2 const int 1\ngoto 2\nblock 5\nassign 12 borrow 5 0\ncall const fn \"obs\" 1 copy 12 13 6\nblock 6\nassign 14 binary sub copy 13 copy 7\nassign 15 binary add const int 42 copy 14\nghost validation 0 8 \"$local 0 f\" copy 5 \"a\" copy 7 \"b\" copy 13 \"count\" copy 3 \"n\" copy 2 \"s\" copy 8 \"stale\" copy 15 \"start\" copy 1 19\nassign 0 use copy 8\nreturn\nend\nfunction \"obs\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 1 1\nfnmeta kind fn span 3 1 extern none flags 0 0 attrs 0\nspec requires 20 ensures 21 termination none writes 0 mutparams 0 from 0\nenv 0 1 \"f\" copy 1\nlocal 0 return none int\nlocal 1 user some \"f\" closuremut fn 0 int\nblock 0\nassign 0 use const int 0\nreturn\nend\nfunction \"pick\" params 3 1 2 3 returns some lmutref \"'a\" int sizeparams 1 \"'a\" typeparams 0 borrowed 2 1 2 mutborrowed 2 1 2 from 2 1 2\n");
+    d = s.pushStrView("fnmeta kind fn span 8 1 extern none flags 0 0 attrs 0\nspec requires 22 ensures 23 termination none writes 0 mutparams 2 \"a\" \"b\" from 2 \"a\" \"b\"\nenv 0 3 \"a\" copy 1 \"b\" copy 2 \"c\" copy 3\nlocal 0 return none lmutref \"'a\" int\nlocal 1 user some \"a\" int\nlocal 2 user some \"b\" int\nlocal 3 user some \"c\" bool\nblock 0\nswitch copy 3 1 2\nblock 1\nassign 0 borrowmut 1 0\nreturn\nblock 2\ngoto 3\nblock 3\nassign 0 borrowmut 2 0\nreturn\nend\nfunction \"traitDispatchLoop\" params 2 1 2 returns some int sizeparams 0 typeparams 1 \"T\" borrowed 1 1\nfnmeta kind fn span 73 1 extern none flags 1 0 attrs 0 def 20\nspec requires 24 ensures 25 termination none writes 0 mutparams 0 from 0\nenv 0 2 \"start\" copy 2 \"tag\" copy 1\nlocal 0 return none int\nlocal 1 user some \"tag\" param \"T\" type\nlocal 2 user some \"start\" int\nlocal 3 user some \"n\" int\n");
+    d = s.pushStrView("local 4 user some \"x\" int\nlocal 5 user some \"s\" int\nlocal 6 temp none bool\nlocal 7 temp none mutref int\nlocal 8 user some \"d\" int\nloop 1 body 2 invariant 26 termination 27 env 0 5 \"n\" copy 3 \"s\" copy 5 \"start\" copy 2 \"tag\" copy 1 \"x\" copy 4\nblock 0\nassign 3 use copy 2\nassign 4 use const int 42\nassign 5 use const int 42\ngoto 1\nblock 1\nassign 6 binary gt copy 3 const int 0\nswitch copy 6 2 4\nblock 2\nassign 7 borrowmut 4 0\ncall const fn \"Op for $Self::apply\" 1 copy 7 8 3\nblock 3\nassign 3 binary sub copy 3 const int 1\ngoto 1\nblock 4\nghost validation 0 5 \"n\" copy 3 \"s\" copy 5 \"start\" copy 2 \"tag\" copy 1 \"x\" copy 4 28\nassign 0 use copy 5\nreturn\nend\nfunction \"traitDispatchLoop[Inc]\" params 2 1 2 returns some int sizeparams 0 typeparams 0 borrowed 1 1\nfnmeta kind fn span 73 1 extern none flags 0 1 attrs 0 opaque 1 1 copy def 21\n");
+    d = s.pushStrView("spec requires 29 ensures 30 termination none writes 0 mutparams 0 from 0\nenv 0 2 \"start\" copy 2 \"tag\" copy 1\nlocal 0 return none int\nlocal 1 user some \"tag\" named \"Inc\" 0\nlocal 2 user some \"start\" int\nlocal 3 user some \"n\" int\nlocal 4 user some \"x\" int\nlocal 5 user some \"s\" int\nlocal 6 temp none bool\nlocal 7 temp none mutref int\nlocal 8 user some \"d\" int\nloop 1 body 2 invariant 31 termination 32 env 0 5 \"n\" copy 3 \"s\" copy 5 \"start\" copy 2 \"tag\" copy 1 \"x\" copy 4\nblock 0\nassign 3 use copy 2\nassign 4 use const int 42\nassign 5 use const int 42\ngoto 1\nblock 1\nassign 6 binary gt copy 3 const int 0\nswitch copy 6 2 4\nblock 2\nassign 7 borrowmut 4 0\ncall const fn \"Op for Inc::apply\" 1 copy 7 8 3\nblock 3\nassign 3 binary sub copy 3 const int 1\ngoto 1\nblock 4\n");
+    d = s.pushStrView("ghost validation 0 5 \"n\" copy 3 \"s\" copy 5 \"start\" copy 2 \"tag\" copy 1 \"x\" copy 4 33\nassign 0 use copy 5\nreturn\nend\nfunction \"unplacedMutRefLoop\" params 2 1 2 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind fn span 59 1 extern none flags 0 0 attrs 0\nspec requires 34 ensures 35 termination none writes 0 mutparams 0 from 0\nenv 0 2 \"c\" copy 2 \"start\" copy 1\nlocal 0 return none int\nlocal 1 user some \"start\" int\nlocal 2 user some \"c\" bool\nlocal 3 user some \"n\" int\nlocal 4 user some \"a\" int\nlocal 5 user some \"b\" int\nlocal 6 user some \"s\" int\nlocal 7 temp none mutref int\nlocal 8 temp none mutref int\nlocal 9 user some \"r\" mutref int\nlocal 10 temp none bool\nlocal 11 temp none int\nlocal 12 temp none int\n");
+    d = s.pushStrView("loop 2 body 3 invariant 36 termination 37 env 0 7 \"a\" copy 4 \"b\" copy 5 \"c\" copy 2 \"n\" copy 3 \"r\" copy 9 \"s\" copy 6 \"start\" copy 1\nblock 0\nassign 3 use copy 1\nassign 4 use const int 42\nassign 5 use const int 42\nassign 6 use const int 42\nassign 7 borrowmut 4 0\nassign 8 borrowmut 5 0\ncall const fn \"pick\" 3 copy 7 copy 8 copy 2 9 1\nblock 1\ngoto 2\nblock 2\nassign 10 binary gt copy 3 const int 0\nswitch copy 10 3 4\nblock 3\nassign 11 deref copy 9\nassign 12 binary add copy 11 const int 1\nassignref 9 0 use copy 12\nassign 3 binary sub copy 3 const int 1\ngoto 2\nblock 4\nghost validation 0 7 \"a\" copy 4 \"b\" copy 5 \"c\" copy 2 \"n\" copy 3 \"r\" copy 9 \"s\" copy 6 \"start\" copy 1 38\nassign 0 use copy 6\nreturn\nend\nmain \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 0 0 extern none flags 0 0 attrs 0\n");
+    d = s.pushStrView("spec requires 39 ensures 40 termination none writes 0 mutparams 0 from 0\nenv 0 0\nlocal 0 return none int\nlocal 1 user some \"inc\" named \"Inc\" 0\nlocal 2 temp none int\nlocal 3 temp none ref named \"Inc\" 0\nlocal 4 temp none int\nlocal 5 temp none int\nlocal 6 temp none int\nlocal 7 temp none int\nlocal 8 temp none int\nblock 0\nghost function 0 0 \"Op for $Self::apply\" \"Op for $Self::apply\" true\nghost function 0 0 \"traitDispatchLoop\" \"traitDispatchLoop\" true\nghost function 0 0 \"traitDispatchLoop[Inc]\" \"traitDispatchLoop[Inc]\" true\nghost function 0 0 \"obs\" \"obs\" true\nghost function 0 0 \"bumpH\" \"bumpH\" true\nghost function 0 0 \"pick\" \"pick\" true\nghost function 0 0 \"<Inc as Op>::apply\" \"<Inc as Op>::apply\" true\nghost function 0 0 \"Op for Inc::apply\" \"Op for Inc::apply\" true\nghost function 0 0 \"indirectClosureLoop\" \"indirectClosureLoop\" true\n");
+    d = s.pushStrView("ghost function 0 0 \"escapedHolderLoop\" \"escapedHolderLoop\" true\nghost function 0 0 \"unplacedMutRefLoop\" \"unplacedMutRefLoop\" true\nassign 1 makedata \"Inc\" 0\nghost function 0 1 \"inc\" copy 1 \"$closure$2135$body\" \"$closure$2135$body\" true\ncall const fn \"indirectClosureLoop\" 1 const int 0 2 1\nblock 1\nassign 3 borrow 1 0\ncall const fn \"traitDispatchLoop[Inc]\" 2 copy 3 const int 0 4 2\nblock 2\nassign 5 binary add copy 2 copy 4\ncall const fn \"escapedHolderLoop\" 1 const int 0 6 3\nblock 3\nassign 7 binary add copy 5 copy 6\ncall const fn \"unplacedMutRefLoop\" 2 const int 0 const bool true 8 4\nblock 4\nassign 0 binary add copy 7 copy 8\nreturn\nend\ncopies 0\nlinear 0\ndrops 0\nstubs 3 \"<$param Self as Op>::apply\" \"<$param T as Op>::apply\" \"traitDispatchLoop[Inc]\"\n");
+    d = s.pushStrView("declared 18 \"$closure$2135\" \"$closure$2135$body\" \"<$param Self as Op>::apply\" \"<$param T as Op>::apply\" \"<Inc as Op>::apply\" \"Holder\" \"Inc\" \"Op for $Self::apply\" \"Op for Inc::apply\" \"Pair\" \"bumpH\" \"escapedHolderLoop\" \"indirectClosureLoop\" \"obs\" \"pick\" \"traitDispatchLoop\" \"traitDispatchLoop[Inc]\" \"unplacedMutRefLoop\"\nnested 0\nassumes 0\ndata 730\ntersus-ast 2 mir\nStatementsEnd\nStatementsEnd\nBlock 1\nStatementsCons 2 0\nStatementsEnd\nBlock 4\nStatementsCons 5 3\nNamesEnd\nNameEnd\nNamePart \"b\" 8\nNamesCons 9 7\nNameEnd\nNamePart \"a\" 11\nNamesCons 12 10\nValidationsEnd\nValidationsEnd\nRel Eq\nBuiltinFunct 16\nProofsEnd\nVFunct 13 14 15 17 18\nCTerm 19\nProofsEnd\nNameEnd\nNamePart \"42\" 22\nVInt 23\nCTerm 24\nProofsCons 25 21\nNameEnd\nNamePart \"s\" 27\nATerm 28\nProofsCons 29 26\nFApp 20 30\nProofAssert 31\nValidationStatement 32\n");
+    d = s.pushStrView("StatementsCons 33 6\nVBool true\nVal 35\nValidationsEnd\nNameEnd\nNamePart \"n\" 38\nVar 39\nCounting 40\nSomeTermination 41\nStatementsEnd\nWhile 36 37 42 43\nStatementsCons 44 34\nStatementsEnd\nNamesEnd\nNameEnd\nNamePart \"b\" 48\nNamesCons 49 47\nNameEnd\nNamePart \"a\" 51\nNamesCons 52 50\nValidationsEnd\nValidationsEnd\nRel GtEq\nBuiltinFunct 56\nProofsEnd\nVFunct 53 54 55 57 58\nCTerm 59\nProofsEnd\nNameEnd\nNamePart \"0\" 62\nVInt 63\nCTerm 64\nProofsCons 65 61\nNameEnd\nNamePart \"n\" 67\nATerm 68\nProofsCons 69 66\nFApp 60 70\nProofAssert 71\nValidationStatement 72\nStatementsCons 73 46\nBlock 74\nStatementsCons 75 45\nStatementsEnd\nNamesEnd\nNameEnd\nNamePart \"b\" 79\nNamesCons 80 78\nNameEnd\nNamePart \"a\" 82\nNamesCons 83 81\nValidationsEnd\nValidationsEnd\nRel Eq\nBuiltinFunct 87\nProofsEnd\nVFunct 84 85 86 88 89\nCTerm 90\nProofsEnd\nNameEnd\nNamePart \"42\" 93\n");
+    d = s.pushStrView("VInt 94\nCTerm 95\nProofsCons 96 92\nNameEnd\nNamePart \"return\" 98\nATerm 99\nProofsCons 100 97\nFApp 91 101\nProofAssert 102\nValidationStatement 103\nStatementsCons 104 77\nBlock 105\nStatementsCons 106 76\nStatementsEnd\nNamesEnd\nNameEnd\nNamePart \"b\" 110\nNamesCons 111 109\nNameEnd\nNamePart \"a\" 113\nNamesCons 114 112\nValidationsEnd\nValidationsEnd\nRel GtEq\nBuiltinFunct 118\nProofsEnd\nVFunct 115 116 117 119 120\nCTerm 121\nProofsEnd\nNameEnd\nNamePart \"0\" 124\nVInt 125\nCTerm 126\nProofsCons 127 123\nNameEnd\nNamePart \"start\" 129\nATerm 130\nProofsCons 131 128\nFApp 122 132\nProofAssert 133\nValidationStatement 134\nStatementsCons 135 108\nBlock 136\nStatementsCons 137 107\nNamesEnd\nNameEnd\nNamePart \"b\" 140\nNamesCons 141 139\nNameEnd\nNamePart \"a\" 143\nNamesCons 144 142\nValidationsEnd\nValidationsEnd\nRel Eq\nBuiltinFunct 148\nProofsEnd\n");
+    d = s.pushStrView("VFunct 145 146 147 149 150\nCTerm 151\nProofsEnd\nNameEnd\nNamePart \"42\" 154\nVInt 155\nCTerm 156\nProofsCons 157 153\nNameEnd\nNamePart \"s\" 159\nATerm 160\nProofsCons 161 158\nFApp 152 162\nProofAssert 163\nValidationStatement 164\nStatementsCons 165 138\nVBool true\nVal 167\nValidationsEnd\nNameEnd\nNamePart \"n\" 170\nVar 171\nCounting 172\nSomeTermination 173\nStatementsEnd\nWhile 168 169 174 175\nStatementsCons 176 166\nStatementsEnd\nNamesEnd\nNameEnd\nNamePart \"b\" 180\nNamesCons 181 179\nNameEnd\nNamePart \"a\" 183\nNamesCons 184 182\nValidationsEnd\nValidationsEnd\nRel GtEq\nBuiltinFunct 188\nProofsEnd\nVFunct 185 186 187 189 190\nCTerm 191\nProofsEnd\nNameEnd\nNamePart \"0\" 194\nVInt 195\nCTerm 196\nProofsCons 197 193\nNameEnd\nNamePart \"n\" 199\nATerm 200\nProofsCons 201 198\nFApp 192 202\nProofAssert 203\nValidationStatement 204\nStatementsCons 205 178\nBlock 206\n");
+    d = s.pushStrView("StatementsCons 207 177\nStatementsEnd\nNamesEnd\nNameEnd\nNamePart \"b\" 211\nNamesCons 212 210\nNameEnd\nNamePart \"a\" 214\nNamesCons 215 213\nValidationsEnd\nValidationsEnd\nRel Eq\nBuiltinFunct 219\nProofsEnd\nVFunct 216 217 218 220 221\nCTerm 222\nProofsEnd\nNameEnd\nNamePart \"42\" 225\nVInt 226\nCTerm 227\nProofsCons 228 224\nNameEnd\nNamePart \"return\" 230\nATerm 231\nProofsCons 232 229\nFApp 223 233\nProofAssert 234\nValidationStatement 235\nStatementsCons 236 209\nBlock 237\nStatementsCons 238 208\nStatementsEnd\nNamesEnd\nNameEnd\nNamePart \"b\" 242\nNamesCons 243 241\nNameEnd\nNamePart \"a\" 245\nNamesCons 246 244\nValidationsEnd\nValidationsEnd\nRel GtEq\nBuiltinFunct 250\nProofsEnd\nVFunct 247 248 249 251 252\nCTerm 253\nProofsEnd\nNameEnd\nNamePart \"0\" 256\nVInt 257\nCTerm 258\nProofsCons 259 255\nNameEnd\nNamePart \"start\" 261\nATerm 262\nProofsCons 263 260\n");
+    d = s.pushStrView("FApp 254 264\nProofAssert 265\nValidationStatement 266\nStatementsCons 267 240\nBlock 268\nStatementsCons 269 239\nNamesEnd\nNameEnd\nNamePart \"b\" 272\nNamesCons 273 271\nNameEnd\nNamePart \"a\" 275\nNamesCons 276 274\nValidationsEnd\nValidationsEnd\nRel Eq\nBuiltinFunct 280\nProofsEnd\nVFunct 277 278 279 281 282\nCTerm 283\nProofsEnd\nNameEnd\nNamePart \"42\" 286\nVInt 287\nCTerm 288\nProofsCons 289 285\nNameEnd\nNamePart \"s\" 291\nATerm 292\nProofsCons 293 290\nFApp 284 294\nProofAssert 295\nValidationStatement 296\nStatementsCons 297 270\nVBool true\nVal 299\nValidationsEnd\nNameEnd\nNamePart \"n\" 302\nVar 303\nCounting 304\nSomeTermination 305\nStatementsEnd\nWhile 300 301 306 307\nStatementsCons 308 298\nStatementsEnd\nNamesEnd\nNameEnd\nNamePart \"b\" 312\nNamesCons 313 311\nNameEnd\nNamePart \"a\" 315\nNamesCons 316 314\nValidationsEnd\nValidationsEnd\nRel GtEq\n");
+    d = s.pushStrView("BuiltinFunct 320\nProofsEnd\nVFunct 317 318 319 321 322\nCTerm 323\nProofsEnd\nNameEnd\nNamePart \"0\" 326\nVInt 327\nCTerm 328\nProofsCons 329 325\nNameEnd\nNamePart \"n\" 331\nATerm 332\nProofsCons 333 330\nFApp 324 334\nProofAssert 335\nValidationStatement 336\nStatementsCons 337 310\nBlock 338\nStatementsCons 339 309\nStatementsEnd\nNamesEnd\nNameEnd\nNamePart \"b\" 343\nNamesCons 344 342\nNameEnd\nNamePart \"a\" 346\nNamesCons 347 345\nValidationsEnd\nValidationsEnd\nRel Eq\nBuiltinFunct 351\nProofsEnd\nVFunct 348 349 350 352 353\nCTerm 354\nProofsEnd\nNameEnd\nNamePart \"42\" 357\nVInt 358\nCTerm 359\nProofsCons 360 356\nNameEnd\nNamePart \"return\" 362\nATerm 363\nProofsCons 364 361\nFApp 355 365\nProofAssert 366\nValidationStatement 367\nStatementsCons 368 341\nBlock 369\nStatementsCons 370 340\nStatementsEnd\nNamesEnd\nNameEnd\nNamePart \"b\" 374\nNamesCons 375 373\nNameEnd\n");
+    d = s.pushStrView("NamePart \"a\" 377\nNamesCons 378 376\nValidationsEnd\nValidationsEnd\nRel GtEq\nBuiltinFunct 382\nProofsEnd\nVFunct 379 380 381 383 384\nCTerm 385\nProofsEnd\nNameEnd\nNamePart \"0\" 388\nVInt 389\nCTerm 390\nProofsCons 391 387\nNameEnd\nNamePart \"start\" 393\nATerm 394\nProofsCons 395 392\nFApp 386 396\nProofAssert 397\nValidationStatement 398\nStatementsCons 399 372\nBlock 400\nStatementsCons 401 371\nStatementsEnd\nBlock 403\nStatementsCons 404 402\nStatementsEnd\nBlock 406\nStatementsCons 407 405\nStatementsEnd\nBlock 409\nStatementsCons 410 408\nStatementsEnd\nBlock 412\nStatementsCons 413 411\nNamesEnd\nNameEnd\nNamePart \"b\" 416\nNamesCons 417 415\nNameEnd\nNamePart \"a\" 419\nNamesCons 420 418\nValidationsEnd\nValidationsEnd\nRel Eq\nBuiltinFunct 424\nProofsEnd\nVFunct 421 422 423 425 426\nCTerm 427\nProofsEnd\nNameEnd\nNamePart \"42\" 430\nVInt 431\nCTerm 432\n");
+    d = s.pushStrView("ProofsCons 433 429\nNameEnd\nNamePart \"s\" 435\nATerm 436\nProofsCons 437 434\nFApp 428 438\nProofAssert 439\nValidationStatement 440\nStatementsCons 441 414\nVBool true\nVal 443\nValidationsEnd\nNameEnd\nNamePart \"n\" 446\nVar 447\nCounting 448\nSomeTermination 449\nStatementsEnd\nWhile 444 445 450 451\nStatementsCons 452 442\nStatementsEnd\nNamesEnd\nNameEnd\nNamePart \"b\" 456\nNamesCons 457 455\nNameEnd\nNamePart \"a\" 459\nNamesCons 460 458\nValidationsEnd\nValidationsEnd\nRel GtEq\nBuiltinFunct 464\nProofsEnd\nVFunct 461 462 463 465 466\nCTerm 467\nProofsEnd\nNameEnd\nNamePart \"0\" 470\nVInt 471\nCTerm 472\nProofsCons 473 469\nNameEnd\nNamePart \"n\" 475\nATerm 476\nProofsCons 477 474\nFApp 468 478\nProofAssert 479\nValidationStatement 480\nStatementsCons 481 454\nBlock 482\nStatementsCons 483 453\nStatementsEnd\nNamesEnd\nNameEnd\nNamePart \"b\" 487\nNamesCons 488 486\n");
+    d = s.pushStrView("NameEnd\nNamePart \"a\" 490\nNamesCons 491 489\nValidationsEnd\nValidationsEnd\nRel Eq\nBuiltinFunct 495\nProofsEnd\nVFunct 492 493 494 496 497\nCTerm 498\nProofsEnd\nNameEnd\nNamePart \"42\" 501\nVInt 502\nCTerm 503\nProofsCons 504 500\nNameEnd\nNamePart \"return\" 506\nATerm 507\nProofsCons 508 505\nFApp 499 509\nProofAssert 510\nValidationStatement 511\nStatementsCons 512 485\nBlock 513\nStatementsCons 514 484\nStatementsEnd\nNamesEnd\nNameEnd\nNamePart \"b\" 518\nNamesCons 519 517\nNameEnd\nNamePart \"a\" 521\nNamesCons 522 520\nValidationsEnd\nValidationsEnd\nRel GtEq\nBuiltinFunct 526\nProofsEnd\nVFunct 523 524 525 527 528\nCTerm 529\nProofsEnd\nNameEnd\nNamePart \"0\" 532\nVInt 533\nCTerm 534\nProofsCons 535 531\nNameEnd\nNamePart \"start\" 537\nATerm 538\nProofsCons 539 536\nFApp 530 540\nProofAssert 541\nValidationStatement 542\nStatementsCons 543 516\nBlock 544\n");
+    d = s.pushStrView("StatementsCons 545 515\nNamesEnd\nNameEnd\nNamePart \"b\" 548\nNamesCons 549 547\nNameEnd\nNamePart \"a\" 551\nNamesCons 552 550\nValidationsEnd\nValidationsEnd\nRel Eq\nBuiltinFunct 556\nProofsEnd\nVFunct 553 554 555 557 558\nCTerm 559\nProofsEnd\nNameEnd\nNamePart \"20\" 562\nVInt 563\nCTerm 564\nProofsCons 565 561\nNamesEnd\nNameEnd\nNamePart \"struct\" 568\nNamesCons 569 567\nValidationsEnd\nValidationsEnd\nNameEnd\nNamePart \"Pair\" 573\nSomeName 574\nNameEnd\nNamePart \"b\" 576\nFieldBuiltin 575 577\nBuiltinFunct 578\nProofsEnd\nVFunct 570 571 572 579 580\nCTerm 581\nProofsEnd\nNameEnd\nNamePart \"p\" 584\nATerm 585\nProofsCons 586 583\nFApp 582 587\nProofsCons 588 566\nFApp 560 589\nProofAssert 590\nValidationStatement 591\nStatementsCons 592 546\nVBool true\nVal 594\nValidationsEnd\nNameEnd\nNamePart \"n\" 597\nVar 598\nCounting 599\nSomeTermination 600\nStatementsEnd\n");
+    d = s.pushStrView("While 595 596 601 602\nStatementsCons 603 593\nStatementsEnd\nNamesEnd\nNameEnd\nNamePart \"b\" 607\nNamesCons 608 606\nNameEnd\nNamePart \"a\" 610\nNamesCons 611 609\nValidationsEnd\nValidationsEnd\nRel GtEq\nBuiltinFunct 615\nProofsEnd\nVFunct 612 613 614 616 617\nCTerm 618\nProofsEnd\nNameEnd\nNamePart \"0\" 621\nVInt 622\nCTerm 623\nProofsCons 624 620\nNameEnd\nNamePart \"n\" 626\nATerm 627\nProofsCons 628 625\nFApp 619 629\nProofAssert 630\nValidationStatement 631\nStatementsCons 632 605\nBlock 633\nStatementsCons 634 604\nStatementsEnd\nNamesEnd\nNameEnd\nNamePart \"b\" 638\nNamesCons 639 637\nNameEnd\nNamePart \"a\" 641\nNamesCons 642 640\nValidationsEnd\nValidationsEnd\nRel Eq\nBuiltinFunct 646\nProofsEnd\nVFunct 643 644 645 647 648\nCTerm 649\nProofsEnd\nNameEnd\nNamePart \"20\" 652\nVInt 653\nCTerm 654\nProofsCons 655 651\nNameEnd\nNamePart \"return\" 657\nATerm 658\n");
+    d = s.pushStrView("ProofsCons 659 656\nFApp 650 660\nProofAssert 661\nValidationStatement 662\nStatementsCons 663 636\nBlock 664\nStatementsCons 665 635\nStatementsEnd\nNamesEnd\nNameEnd\nNamePart \"b\" 669\nNamesCons 670 668\nNameEnd\nNamePart \"a\" 672\nNamesCons 673 671\nValidationsEnd\nValidationsEnd\nRel GtEq\nBuiltinFunct 677\nProofsEnd\nVFunct 674 675 676 678 679\nCTerm 680\nProofsEnd\nNameEnd\nNamePart \"0\" 683\nVInt 684\nCTerm 685\nProofsCons 686 682\nNameEnd\nNamePart \"start\" 688\nATerm 689\nProofsCons 690 687\nFApp 681 691\nProofAssert 692\nValidationStatement 693\nStatementsCons 694 667\nBlock 695\nStatementsCons 696 666\nStatementsEnd\nBlock 698\nStatementsCons 699 697\nStatementsEnd\nBlock 701\nStatementsCons 702 700\nStatementsEnd\nBlock 704\nStatementsCons 705 703\nStatementsEnd\nBlock 707\nStatementsCons 708 706\nStatementsEnd\nBlock 710\nStatementsCons 711 709\nStatementsEnd\n");
+    d = s.pushStrView("Block 713\nStatementsCons 714 712\nStatementsEnd\nBlock 716\nStatementsCons 717 715\nStatementsEnd\nBlock 719\nStatementsCons 720 718\nStatementsEnd\nBlock 722\nStatementsCons 723 721\nStatementsEnd\nBlock 725\nStatementsCons 726 724\nroot 727");
+    return splitLines(&s);
+};
+
 validator = getEnv(String::fromStr("TERSUS_VALIDATOR_BIN"));
 if !validator.ok { return 12; };
 base = baseMirLines();
@@ -996,5 +1120,63 @@ for mode in 0..9 {
     if rc != 0 { return 190 + mode * 5 + rc; };
 };
 if verifyFastLoopCancelingWire(&validator.value) != 0 { return 240; };
+
+// 7. Independent raw-MIR alias-completeness cutpoint controls:
+//    indirect ClosureMut call, generic trait-dispatch &mut call, escaped Holder<&mut>,
+//    and returned unplaced &mut inside loops (baseline, frame mutators, exact negative exit verdicts).
+aliasMir = aliasCompletenessMirLines();
+aliasFns = [
+    String::fromStr("indirectClosureLoop"),
+    String::fromStr("traitDispatchLoop"),
+    String::fromStr("escapedHolderLoop"),
+    String::fromStr("unplacedMutRefLoop"),
+];
+for afi in 0..size(&aliasFns) {
+    afName = get(&aliasFns, afi);
+    aExp = deriveIndepLoopExpect(&aliasMir, afName.asStr());
+    if !aExp.ok { return 250 + afi; };
+    aWire = encodeMirFn(&aliasMir, afName.asStr());
+    if size(&aWire.bytes) = 0 { return 260 + afi; };
+    aDec = decodeWireFunctionStr(&aWire, wireMaxScopeDepth());
+    if !aDec.ok { return 270 + afi; };
+    aIc = checkWireIndep(&aDec.value, &aExp);
+    if aIc != 0 { return 280 + afi * 10 + aIc; };
+    aVerdict = runWireVerdict(&aWire, &validator.value);
+    if !aVerdict.eqStr("0 0 -1 -1 -1") { d = aVerdict.printError(); return 320 + afi; };
+};
+
+// 7a. Frame mutators on `indirectClosureLoop` (closure root local 5, calling block 3):
+//     omitting root 5 from loop.havoc -> caught (fault 1); stripping block 3 write to 5 -> caught (fault 5).
+expInd = deriveIndepLoopExpect(&aliasMir, "indirectClosureLoop");
+wireInd = encodeMirFn(&aliasMir, "indirectClosureLoop");
+decInd = decodeWireFunctionStr(&wireInd, wireMaxScopeDepth());
+if !decInd.ok { return 330; };
+mutIndHav = omitFastLoopHavoc(&decInd.value, expInd.header, 5);
+if checkWireIndep(&mutIndHav, &expInd) != 1 { return 331; };
+mutIndBody = omitBlockWrites(&decInd.value, 3, 5);
+if checkWireIndep(&mutIndBody, &expInd) != 5 { return 332; };
+
+// 7b. Frame mutators on `traitDispatchLoop` (mutated root local 4, calling block 2):
+//     omitting root 4 from loop.havoc -> caught (fault 1); stripping block 2 write to 4 -> caught (fault 5).
+expTrait = deriveIndepLoopExpect(&aliasMir, "traitDispatchLoop");
+wireTrait = encodeMirFn(&aliasMir, "traitDispatchLoop");
+decTrait = decodeWireFunctionStr(&wireTrait, wireMaxScopeDepth());
+if !decTrait.ok { return 333; };
+mutTraitHav = omitFastLoopHavoc(&decTrait.value, expTrait.header, 4);
+if checkWireIndep(&mutTraitHav, &expTrait) != 1 { return 334; };
+mutTraitBody = omitBlockWrites(&decTrait.value, 2, 4);
+if checkWireIndep(&mutTraitBody, &expTrait) != 5 { return 335; };
+
+// 7c. Exact negative exit verdicts proving stale pre-loop values are rejected:
+badInd = mutateExitReturn(&aliasMir, "indirectClosureLoop", "assign 0 use copy 8", "assign 0 use copy 15");
+if verifyMirFnExact(&badInd, "indirectClosureLoop", "1 0 6 5 0", &validator.value) != 0 { return 340; };
+badTrait = mutateExitReturn(&aliasMir, "traitDispatchLoop", "assign 0 use copy 5", "assign 0 use copy 4");
+if verifyMirFnExact(&badTrait, "traitDispatchLoop", "1 0 4 3 0", &validator.value) != 0 { return 341; };
+badEsc = mutateExitReturn(&aliasMir, "escapedHolderLoop", "assign 0 readfield copy 3 \"Pair\" \"b\"", "assign 0 readfield copy 3 \"Pair\" \"a\"");
+if verifyMirFnExact(&badEsc, "escapedHolderLoop", "1 0 4 4 0", &validator.value) != 0 { return 342; };
+badUnpA = mutateExitReturn(&aliasMir, "unplacedMutRefLoop", "assign 0 use copy 6", "assign 0 use copy 4");
+if verifyMirFnExact(&badUnpA, "unplacedMutRefLoop", "1 0 4 3 0", &validator.value) != 0 { return 343; };
+badUnpB = mutateExitReturn(&aliasMir, "unplacedMutRefLoop", "assign 0 use copy 6", "assign 0 use copy 5");
+if verifyMirFnExact(&badUnpB, "unplacedMutRefLoop", "1 0 4 3 0", &validator.value) != 0 { return 344; };
 
 return 0;

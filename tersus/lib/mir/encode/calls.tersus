@@ -17,7 +17,7 @@ import mir::copies::keys { copyFind, sameTokens };
 import mir::instances::names { instanceNameAt };
 import mir::pack::proofs { PackTerm };
 import mir::encode::analysis {
-    HeldParam, heldParams, identityResult, intListHas, nonEmptyInvariants, operandLocalTok
+    HeldParam, heldParams, identityResult, intListHas, nonEmptyInvariants, operandLocalTok, paramIsMutAt
 };
 import mir::encode::checks { FnConversion, callNamesOf, fnConversions, localTypeOf, reachesNameGraph };
 import mir::encode::composites { TypedSteps, lastSteps, sizeParameterSteps, typeFacts, validOperand };
@@ -38,7 +38,7 @@ import mir::encode::sequence { applyStep, firstSteps, getSteps, popSteps, pushSt
 import mir::encode::sequencefacts { addFreeNames, lambdaNameKey, proofBuiltin };
 import mir::encode::types {
     BlanketStubSpec, BoxedLoanInfo, ProgramEnv, SharedEnvData, SuffixFnEntry, TypeDeclInfo, TypeTable, baseNameOf, boxContent, boxedLoan, buildTypeTable,
-    fieldTypeLookup, fieldsOfRef, holdsRefStored, listElement, listHasString, pushDeclFields, splitEnvLookup, tupleElemTypes, unref, variantFamily
+    fieldTypeLookup, fieldsOfRef, holdsRefStored, isMutRef, listElement, listHasString, pushDeclFields, splitEnvLookup, tupleElemTypes, unref, variantFamily
 };
 import mir::encode::variants { argumentVariantRequirement, narrowedValueParam, narrowedVariantType, requireNarrowedProofArgs };
 import mir::encode::wire {
@@ -527,11 +527,14 @@ fn boxedLoanRef(ty: &List<Token>) -> BoxedLoanInfo ~ {
             return BoxedLoanInfo { found: true, mode: ClosureMode::Ref, signature: sliceTokens(ty, ia + 1, size(ty)) };
         };
     };
-    if wordIs(ty, 0, "mutref") && wordIs(ty, 1, "closure") {
-        return BoxedLoanInfo { found: true, mode: ClosureMode::Ref, signature: sliceTokens(ty, 2, size(ty)) };
-    };
-    if wordIs(ty, 0, "mutref") && wordIs(ty, 1, "closuremut") {
-        return BoxedLoanInfo { found: true, mode: ClosureMode::Mut, signature: sliceTokens(ty, 2, size(ty)) };
+    if isMutRef(ty) {
+        ia = refInnerAt(ty, 0);
+        if wordIs(ty, ia, "closure") {
+            return BoxedLoanInfo { found: true, mode: ClosureMode::Ref, signature: sliceTokens(ty, ia + 1, size(ty)) };
+        };
+        if wordIs(ty, ia, "closuremut") {
+            return BoxedLoanInfo { found: true, mode: ClosureMode::Mut, signature: sliceTokens(ty, ia + 1, size(ty)) };
+        };
     };
     owner = boxedLoan(ty);
     if owner.found && closureModeConsumes(owner.mode) { return owner; };
@@ -803,7 +806,7 @@ fn fnValueSignature(base: &List<AstNode>, storage: &StorageInfo, table: &TypeTab
     };
     checkPerm = [clone(info.result)];
     for a in &info.args {
-        if wordIs(a, 0, "mutref") || mentionsParameter(a) { return badFnValueSig(extra); };
+        if isMutRef(a) || mentionsParameter(a) { return badFnValueSig(extra); };
         ua = unref(a);
         if holdsRefStored(storage, table, &ua) { return badFnValueSig(extra); };
         checkPerm.push(ua);
@@ -861,6 +864,18 @@ fn snapshotOperand(arg: &List<Token>, narrowed: Option<String>, snap: CallSnapsh
         return CallSnapshots { ok: true, state: state, steps: steps, locals: locals, refs: refs };
     };
     return CallSnapshots { ok: true, state: state, steps: steps, locals: locals, refs: refs };
+};
+struct IndirectMutHavoc { pub state: BuildState, pub steps: List<EncStep>, pub postLocal: Int };
+fn pushIndirectMutReceiverHavoc(steps: List<EncStep>, state: BuildState) -> IndirectMutHavoc [{ }] [{
+    affirm size(return.steps) = size(steps) + 1;
+    affirm get(return.steps, size(steps)).step === ExecutionStep::Havoc { local: state.nextTempLocal };
+    affirm return.postLocal = state.nextTempLocal;
+    affirm return.state.nextTempLocal = state.nextTempLocal + 1;
+}] {
+    alloc = freshLocal(state);
+    postLocal = alloc.id;
+    steps.push(havocStep(postLocal));
+    return IndirectMutHavoc { state: alloc.state, steps: steps, postLocal: postLocal };
 };
 fn indirectCall(
     penv: &ProgramEnv,
@@ -934,10 +949,18 @@ fn indirectCall(
     steps = appendSteps(steps, &snapSteps);
     steps = appendSteps(steps, &chkSteps);
     steps.push(havocStep(dest));
+    let mutPosts: List<PostOutput> = [];
+    outState = postState;
+    if bl.found && bl.mode = ClosureMode::Mut {
+        mh = pushIndirectMutReceiverHavoc(steps, outState);
+        steps = mh.steps;
+        outState = mh.state;
+        mutPosts.push(PostOutput { paramIdx: 0 - 1, name: String::new(), refVal: localRef(mh.postLocal) });
+    };
     steps = appendSteps(steps, &postSteps);
     return CallProofResult {
-        ok: true, extra: postExtra, steps: steps, posts: [], heldPosts: [],
-        state: postState, dest: dest, target: target, isDirect: false, calleeName: String::new(), args: []
+        ok: true, extra: postExtra, steps: steps, posts: mutPosts, heldPosts: [],
+        state: outState, dest: dest, target: target, isDirect: false, calleeName: String::new(), args: []
     };
 };
 
@@ -1860,10 +1883,11 @@ fn remapCalleeEnv(penv: &ProgramEnv, callee: &FnInfo, saved: &List<Int>) -> Spli
 };
 
 struct MutPostAcc { pub state: BuildState, pub steps: List<EncStep>, pub entries: List<PostLocalEntry> };
-fn pushMutPostEntry(acc: MutPostAcc, name: String, snapLocal: Int) -> MutPostAcc [{ }] [{
+fn pushMutPostEntry(acc: MutPostAcc, paramIdx: Int, name: String, snapLocal: Int) -> MutPostAcc [{ }] [{
     affirm size(return.steps) = size(acc.steps) + 1;
     affirm size(return.entries) = size(acc.entries) + 1;
     affirm get(return.steps, size(acc.steps)).step === ExecutionStep::Havoc { local: acc.state.nextTempLocal };
+    affirm get(return.entries, size(acc.entries)).paramIdx = paramIdx;
     affirm get(return.entries, size(acc.entries)).postLocal = acc.state.nextTempLocal;
     affirm get(return.entries, size(acc.entries)).snapLocal = snapLocal;
     affirm return.state.nextTempLocal = acc.state.nextTempLocal + 1;
@@ -1871,7 +1895,7 @@ fn pushMutPostEntry(acc: MutPostAcc, name: String, snapLocal: Int) -> MutPostAcc
     alloc = freshLocal(acc.state);
     postLocal = alloc.id;
     acc.steps.push(havocStep(postLocal)); p4t7 = mem::replace(&mut acc.steps, []);
-    acc.entries.push(PostLocalEntry { name: name, postLocal: postLocal, snapLocal: snapLocal }); p4t8 = mem::replace(&mut acc.entries, []);
+    acc.entries.push(PostLocalEntry { paramIdx: paramIdx, name: name, postLocal: postLocal, snapLocal: snapLocal }); p4t8 = mem::replace(&mut acc.entries, []);
     return MutPostAcc {
         state: alloc.state,
         steps: p4t7,
@@ -1884,15 +1908,17 @@ fn addMutPost(callee: &FnInfo, snapLocals: &List<Int>, idx: Int, acc: MutPostAcc
     affirm size(return.entries) = size(acc.entries) + (size(return.steps) - size(acc.steps));
     affirm return.state.nextTempLocal = acc.state.nextTempLocal + (size(return.steps) - size(acc.steps));
 }] ~ {
-    if idx < 0 || idx >= size(&callee.params) { return acc; };
+    if idx < 0 || idx >= size(&callee.params) || !paramIsMutAt(callee, idx) { return acc; };
     p = get(&callee.params, idx);
     lIdx = callee.locals.lookupIndex(&p);
-    if lIdx < 0 { return acc; };
-    d = callee.locals.valueRefAt(lIdx);
-    if !(*d).hasName || !listHasString(&callee.specMutParams, &(*d).name) { return acc; };
+    pname = String::new();
+    if lIdx >= 0 {
+        d = callee.locals.valueRefAt(lIdx);
+        if (*d).hasName { pname = clone((*d).name); };
+    };
     snapLocal = p;
     if idx < size(snapLocals) { snapLocal = get(snapLocals, idx); };
-    return pushMutPostEntry(acc, clone((*d).name), snapLocal);
+    return pushMutPostEntry(acc, idx, pname, snapLocal);
 };
 
 struct HeldPostAcc { pub ok: Bool, pub extra: List<AstNode>, pub state: BuildState, pub steps: List<EncStep>, pub entries: List<HeldLocalEntry> };
@@ -2162,8 +2188,10 @@ fn directCall(
     // 7. Postconditions & exported definitions (SelfHostedMir.hs:1948-1958).
     postEnv = env;
     for pe in &postEntries {
-        postEnv = bindSplitOldLocal(postEnv, clone(pe.name), pe.snapLocal);
-        postEnv = bindSplitLocal(postEnv, clone(pe.name), pe.postLocal);
+        if size(&pe.name.bytes) > 0 {
+            postEnv = bindSplitOldLocal(postEnv, clone(pe.name), pe.snapLocal);
+            postEnv = bindSplitLocal(postEnv, clone(pe.name), pe.postLocal);
+        };
     };
     for he in &heldEntries {
         postEnv = bindSplitLocal(postEnv, clone(he.name), he.holderLocal);
@@ -2236,7 +2264,7 @@ fn directCall(
 
     postsOut = [];
     for pe in &postEntries {
-        postsOut.push(PostOutput { name: clone(pe.name), refVal: localRef(pe.postLocal) });
+        postsOut.push(PostOutput { paramIdx: pe.paramIdx, name: clone(pe.name), refVal: localRef(pe.postLocal) });
     };
     heldOut = [];
     for he in &heldEntries {
@@ -2519,7 +2547,7 @@ fn modelCallProof(
         steps.push(assignStep(dest, termRef(zero.id)));
         return CallProofResult {
             ok: true, extra: extra, steps: steps,
-            posts: [PostOutput { name: p0Name, refVal: localRef(postLocal) }],
+            posts: [PostOutput { paramIdx: 0, name: p0Name, refVal: localRef(postLocal) }],
             heldPosts: [], state: zero.state, dest: dest, target: target,
             isDirect: true, calleeName: clone(callee.name), args: clone(args)
         };

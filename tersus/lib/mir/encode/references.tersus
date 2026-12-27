@@ -8,7 +8,7 @@ import data::meta::meta { FnKind, mirModelAttr };
 import mir::pack::proofs { PackTerm };
 import data::validator::validator { ExecutionStep, ValidatorBuiltin, ValidatorFn, ValueRef, fnBuiltin, fnSymbol };
 import mir::full::records { splitNodeRef };
-import mir::full::tokens { argEnd, integerAt, intToken, isRefAt, isSharedRefAt, name, numberAt, operandEnd, sliceTokens, textAt, textStrAt, typeEnd, unwrapRefTokens, word, wordIs };
+import mir::full::tokens { argEnd, integerAt, intToken, isClosureTypeAt, isRefAt, isSharedRefAt, name, numberAt, operandEnd, sliceTokens, textAt, textStrAt, typeEnd, unwrapRefTokens, word, wordIs };
 import mir::instances::names { instanceNameAt };
 import mir::ownership::common { intAt, sortedOrder };
 import mir::encode::analysis {
@@ -69,10 +69,10 @@ struct AltWritesResult { pub ok: Bool, pub extra: List<AstNode>, pub steps: List
 
 struct HeldArgAcc { pub ok: Bool, pub extra: List<AstNode>, pub steps: List<EncStep>, pub checked: List<Int>, pub state: BuildState };
 
-struct PostLocalEntry { pub name: String, pub postLocal: Int, pub snapLocal: Int };
+struct PostLocalEntry { pub paramIdx: Int, pub name: String, pub postLocal: Int, pub snapLocal: Int };
 impl Clone for PostLocalEntry { };
 
-struct PostOutput { pub name: String, pub refVal: ValueRef };
+struct PostOutput { pub paramIdx: Int, pub name: String, pub refVal: ValueRef };
 
 struct HeldLocalEntry { pub name: String, pub holderLocal: Int, pub path: List<RefStepVal>, pub value: ValueRef };
 
@@ -820,7 +820,7 @@ fn invariantFree(penv: &ProgramEnv, startTy: &List<Token>) -> Bool ~ {
             work.push(unwrapRefTokens(&ty));
         } else if wordIs(&ty, 0, "uninit") {
             work.push(sliceTokens(&ty, 1, size(&ty)));
-        } else if wordIs(&ty, 0, "fn") {
+        } else if wordIs(&ty, 0, "fn") || wordIs(&ty, 0, "fnc") || isClosureTypeAt(&ty, 0) {
             // invariant-free
         } else if wordIs(&ty, 0, "array") {
             end = typeEnd(&ty, 1);
@@ -1697,7 +1697,7 @@ fn checkedWhenStale(penv: &ProgramEnv, ctx: &RefContext, fnInfo: &FnInfo, hasDef
 fn keepsShape(alias: &AliasEffects, local: Int) -> Bool ~ {
     if alias.refRoots.contains(&local) { return false; };
     epIdx = alias.escapedPaths.lookupIndex(&local);
-    if epIdx < 0 { return true; };
+    if epIdx < 0 { return !alias.mutEscaped.contains(&local); };
     return !hasNullPath(alias.escapedPaths.valueRefAt(epIdx));
 };
 fn equalUnder(fnVal: ValidatorFn, oldVal: ValueRef, newVal: ValueRef, b0: BuildState) -> StepsResult ~ {
@@ -2830,35 +2830,33 @@ fn applyVersionArgs(
             p5i74 = callee.locals.lookupIndex(&param);
             if p5i74 >= 0 {
                 d = clone(*callee.locals.valueRefAt(p5i74));
-                if d.hasName {
-                    foundPost = false;
-                    postRef = termRef(0);
-                    for po in posts {
-                        if !foundPost && po.name = d.name {
-                            foundPost = true;
-                            postRef = po.refVal;
+                foundPost = false;
+                postRef = termRef(0);
+                for po in posts {
+                    if !foundPost && (po.paramIdx = i || (po.paramIdx < 0 && d.hasName && po.name = d.name)) {
+                        foundPost = true;
+                        postRef = po.refVal;
+                    };
+                };
+                if foundPost {
+                    loc = operandLocalTok(get(args, i));
+                    if (loc is Option::None) { return badHeldArg(curExtra, curState); };
+                    locId = (loc as Option::Some).value;
+                    reqState = requiring(ctx, locId, curState);
+                    let emptyPath: List<RefStepVal> = [];
+                    wr = writeVia(penv, ctx, fnInfo, hasDefined, defined, locId, &emptyPath, postRef, curExtra, reqState);
+                    if !wr.ok { return badHeldArg(wr.extra, wr.state); };
+                    ctV = completeTargets(ctx, locId);
+                    if ctV.ok && size(&ctV.points) = 1 {
+                        ptV = get(&ctV.points, 0);
+                        skipCellV = isCellInnerMutRef(penv, fnInfo, locId) && (isRawCellOrPermLocal(penv, fnInfo, ptV.root) || (size(&ptV.steps) = 0 && isCellOrPermLocal(penv, fnInfo, ptV.root)));
+                        if !skipCellV && size(&ptV.steps) = 0 {
+                            checked = pushUniqueInt(checked, ptV.root);
                         };
                     };
-                    if foundPost {
-                        loc = operandLocalTok(get(args, i));
-                        if (loc is Option::None) { return badHeldArg(curExtra, curState); };
-                        locId = (loc as Option::Some).value;
-                        reqState = requiring(ctx, locId, curState);
-                        let emptyPath: List<RefStepVal> = [];
-                        wr = writeVia(penv, ctx, fnInfo, hasDefined, defined, locId, &emptyPath, postRef, curExtra, reqState);
-                        if !wr.ok { return badHeldArg(wr.extra, wr.state); };
-                        ctV = completeTargets(ctx, locId);
-                        if ctV.ok && size(&ctV.points) = 1 {
-                            ptV = get(&ctV.points, 0);
-                            skipCellV = isCellInnerMutRef(penv, fnInfo, locId) && (isRawCellOrPermLocal(penv, fnInfo, ptV.root) || (size(&ptV.steps) = 0 && isCellOrPermLocal(penv, fnInfo, ptV.root)));
-                            if !skipCellV && size(&ptV.steps) = 0 {
-                                checked = pushUniqueInt(checked, ptV.root);
-                            };
-                        };
-                        steps = appendSteps(steps, &wr.steps);
-                        curExtra = wr.extra;
-                        curState = wr.state;
-                    };
+                    steps = appendSteps(steps, &wr.steps);
+                    curExtra = wr.extra;
+                    curState = wr.state;
                 };
             };
         };
@@ -2974,7 +2972,11 @@ fn applyHeldArgs(
     return acc;
 };
 
-// Complete non-loop Call terminator effects after callProof (mutParams, heldParams, callStale, typeSteps, afterChange, resultPlace).
+// Complete non-loop Call terminator effects after callProof (mutParams, indirect ClosureMut receiver,
+// heldParams, heldStale, typeSteps, afterChange, resultPlace). Straight-line calls use `heldStale`
+// (holder-triggered) because direct `&mut` parameters are handled by `applyVersionArgs -> writeVia`,
+// indirect `ClosureMut` receivers are updated via `writeVia` below, and boxed closures / `fnValueSignature`
+// reject reference captures and `&mut`/ref-holding arguments.
 fn finishCallEffects(
     penv: &ProgramEnv,
     ctx: &RefContext,
@@ -3014,6 +3016,20 @@ fn finishCallEffects(
             curExtra = heldRes.extra;
             curState = heldRes.state;
         };
+    } else if !callIsDirect && size(&callPosts) > 0 {
+        parsedRecvCall = parseCallTerm(row);
+        recvLocOpt = operandLocalTok(&parsedRecvCall.calleeOp);
+        if recvLocOpt is Option::None { return badTypedSteps(curExtra, curState); };
+        recvLocId = (recvLocOpt as Option::Some).value;
+        reqRecvState = requiring(ctx, recvLocId, curState);
+        let emptyRecvPath: List<RefStepVal> = [];
+        wrRecv = writeVia(penv, ctx, caller, hasDefined, defined, recvLocId, &emptyRecvPath, get(&callPosts, 0).refVal, curExtra, reqRecvState);
+        if !wrRecv.ok { return badTypedSteps(wrRecv.extra, wrRecv.state); };
+        postSteps = wrRecv.steps;
+        wtRecv = writeTarget(&ctx.alias, recvLocId);
+        if wtRecv.placed && size(&wtRecv.place.steps) = 0 { checked = pushUniqueInt(checked, wtRecv.place.root); };
+        curExtra = wrRecv.extra;
+        curState = wrRecv.state;
     };
     if ctx.alias.holders.size() = 0 && ctx.alias.escaped.size() = 0 && ctx.alias.unplaced.size() = 0
         && size(&ctx.alias.borrows.keys) = 0 && size(&ctx.candidates.places.members) = 0 && ctx.candidates.places.targets.size() = 0 {
@@ -3057,11 +3073,14 @@ fn finishCallEffects(
                 };
                 if intListHas(&(*calleeM).mutBorrowed, pM) {
                     inPostsM = false;
-                    if (*calleeM).locals.contains(&pM) {
+                    for poM in &callPosts {
+                        if poM.paramIdx = iM { inPostsM = true; };
+                    };
+                    if !inPostsM && (*calleeM).locals.contains(&pM) {
                         dM = (*calleeM).locals.lookupRef(&pM);
                         if (*dM).hasName {
                             for poM in &callPosts {
-                                if poM.name = (*dM).name { inPostsM = true; };
+                                if poM.paramIdx < 0 && poM.name = (*dM).name { inPostsM = true; };
                             };
                         };
                     };
