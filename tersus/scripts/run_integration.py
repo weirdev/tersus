@@ -64,7 +64,8 @@ def manifest(compiler):
     # Lanes run concurrently; each lane runs its suites in order.
     return [
         Bucket('integration-heavy-a', [
-            Lane(4, [native('mir_passes_and_cli', mir, entry_finish=True)]),
+            Lane(2, [native('mir_passes_and_cli', mir, entry_finish=True)]),
+            Lane(2, [python('opt_replay')]),
         ]),
         Bucket('integration-heavy-b1', [
             Lane(2, [
@@ -78,7 +79,7 @@ def manifest(compiler):
             ]),
         ]),
         Bucket('integration-heavy-b2', [
-            Lane(2, [python('opt_replay')]),
+            Lane(2, [native('mir_passes_cli_subproc', mir, entry_finish=True)]),
             Lane(2, [
                 python('direct_loop_guards'),
                 python('clone_elision'),

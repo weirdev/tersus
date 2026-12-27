@@ -1,0 +1,1536 @@
+import std::process { id };
+import std::sys::exit { rtEntryFinish };
+import std::io { Cursor };
+import data::ast::ast { AstName, AstNode, AstProof, AstProofs };
+import data::codec::codec { Token, pushIntDigits };
+import mir::abi::nativecalls { NativeMode, NativeParam, NativePass, NativeValueShape, nativeCallShape };
+import data::defs::defs { DefEntry, DefKind, FnTraitKind, LangItem, defBaseAttrArg, defBaseDef, defFlagsCovered, defFlagsFnKind, defFlagsGeneric, defFlagsGhost, defFlagsLangItem, defFlagsPackFull, defIdByName, defLocalInvariantGenRole, defNameByLangItem, emptyDefEntry, emptyLangItems, langItemCount, langItemFromTag, langItemRoleName, wireRoles };
+import data::intrinsics::intrinsics { MirIntrinsic, isGhostIntrinsic, mirIntrinsicFromWord, mirIntrinsicWord };
+import data::meta::meta { FnKind, MirAttr, defaultFnMeta };
+import data::reader::reader { parseAstLines, tokenizeMir };
+import mir::full::full { FullFunction, FullProgram, FullRecord, fullAt, normalizeProjTypeWithSys };
+import mir::full::read { noFull, noFunction };
+import mir::full::records { EnvEntry };
+import mir::full::tokens { namedBoxAt, textAt, textStrAt, tokenLine, wordIs };
+import mir::full::write { outputFull, writeFull };
+import mir::mono::mono { monomorphize };
+import mir::mono::types { monoBuildDropCtx, monoDropSlotTag, monoEraseGenerics };
+import mir::encode::types { ruleProgramEnv };
+import mir::copies::worklist { makeCopiesWithPolicy };
+import mir::reachability::prune { buildReachIndex, listImage, storageImagesWith };
+import mir::encode::wire { emptyBuildWithLocals, isSliceFromSeqFn, isSliceGetFn, ownSplitEnv, protocolStorageOf };
+import mir::encode::proofs { proofUserFnCall };
+import mir::encode::sequencefacts { binaryProof };
+import mir::opt::arith { isNonNegModelSlot };
+import mir::reader::reader { Constant, MirBlock, Operand, Terminator, programAt };
+import mir::verify::verify { verifyProgram };
+import mir::moves::moves { checkSpawns };
+import compiler::backend { completeErasedInstancesProgram, isValidatorOnlyFnWithDefs };
+import data::validator::validator { ExecutionStep, ValidatorBuiltin, ValueRef, isBuiltinFn };
+import compiler::os { ExecOut, Worker, callE0Worker, ensureDir, execMemfd, getCwd, getEnv, isFile, joinPath, monotonicMs, readFileAll, removeTree, splitLines, startWorker, trimAscii, writeFileMode };
+import std::async::block { blockOn };
+import compiler::bootstrap::toolchain { initToolchain };
+
+fn replaceFirst(hay: &String, needle: &String, rep: &String) -> String ~ {
+    hn = size(&hay.bytes);
+    nn = size(&needle.bytes);
+    if nn = 0 || nn > hn { return clone(hay); };
+    i = 0;
+    while i + nn <= hn [{ affirm i >= 0; affirm i + nn <= hn + 1; }] ~ {
+        if hay.slice(i, i + nn) = *needle {
+            head = hay.slice(0, i);
+            tail = hay.slice(i + nn, hn);
+            return head.concat(rep).concat(&tail);
+        };
+        i = i + 1;
+    };
+    return clone(hay);
+};
+
+fn fail(msg: &String) -> Int ~ {
+    d1 = "FAIL mir_passes_cli_subproc: ".printError();
+    d2 = msg.printError();
+    d3 = "\n".printError();
+    return 1;
+};
+fn findRepo() -> String ~ {
+    ev = getEnv(String::fromStr("TERSUS_ROOT"));
+    if ev.ok && size(&ev.value.bytes) > 0 { return ev.value; };
+    cwd = getCwd();
+    if cwd.ok {
+        cand = joinPath(&cwd.value, String::fromStr("bootstrap/tersus.sha256"));
+        if isFile(&cand) { return cwd.value; };
+        sub = joinPath(&cwd.value, String::fromStr("tersus/bootstrap/tersus.sha256"));
+        if isFile(&sub) { return joinPath(&cwd.value, String::fromStr("tersus")); };
+    };
+    return String::fromStr(".");
+};
+fn mirRow<'a>(line: Str<'a>) -> List<Token> ~ {
+    s = line.toString();
+    tok = tokenizeMir(&s);
+    if tok.out is Option::Some { return (tok.out as Option::Some).value; };
+    return [];
+};
+
+fn callE0Pass<'a>(e0: &Worker, hdr: Str<'a>, body: &String) -> ExecOut ~ {
+    req = hdr.toString().concat(body);
+    return callE0Worker(e0, &req);
+};
+
+fn testStorageRoles(e0: &Worker) -> String ~ {
+    // 1. Coincidental { addr: Addr<Int>, len: Int, cap: Int } without @model(sequence)/@lang("list_literal")
+    //    must be rejected by BOTH pass verify AND pass emit for StaticList and Borrow [Index].
+    coincStatic = String::fromStr("tersus-mir 1\ndefs 2\ndef 0 struct \"FakeList\" \"FakeList\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0\ndef 1 entry \"main\" \"main\" \"\" \"\" \"\" 2 1 -1 -1 -1 \"\" 0 0 0 0\nstruct \"FakeList\" 3 \"addr\" addr int \"len\" int \"cap\" int\nownership 1\nowned \"FakeList\" \"\" \"\" \"\" \"\" \"\" \"\" \"\"\nmain \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 2 1 extern none flags 0 0 attrs 0 def 1\nlocal 0 return none int\nlocal 1 temp none named \"FakeList\" 0\nblock 0\nassign 1 listop staticList 1 const array 1 int 7\nassign 0 readfield copy 1 \"FakeList\" \"len\"\nreturn\nend\n");
+    vCS = callE0Pass(e0, "pass verify\n", &coincStatic);
+    eCS = callE0Pass(e0, "pass emit\n", &coincStatic);
+    if !vCS.ok || vCS.code = 0 || vCS.stderr.contains("not the MIR") || !eCS.ok || eCS.code = 0 || eCS.stderr.contains("not the MIR") {
+        return "coincidental (Addr,Int,Int) struct was not refused for StaticList by both verify and emit: ".concatString(&vCS.stderr).concatStr(" / ").concat(&eCS.stderr);
+    };
+
+    coincIdx = String::fromStr("tersus-mir 1\ndefs 2\ndef 0 struct \"FakeList\" \"FakeList\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0\ndef 1 entry \"main\" \"main\" \"\" \"\" \"\" 2 1 -1 -1 -1 \"\" 0 0 0 0\nstruct \"FakeList\" 3 \"addr\" addr int \"len\" int \"cap\" int\nownership 1\nowned \"FakeList\" \"\" \"\" \"\" \"\" \"\" \"\" \"\"\nmain \"main\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 2 1 extern none flags 0 0 attrs 0 def 1\nlocal 0 return none int\nlocal 1 user some \"x\" named \"FakeList\" 0\nlocal 2 temp none ref int\nblock 0\nassign 2 borrow 1 1 index const int 0\nassign 0 deref copy 2\nreturn\nend\n");
+    vCI = callE0Pass(e0, "pass verify\n", &coincIdx);
+    eCI = callE0Pass(e0, "pass emit\n", &coincIdx);
+    if !vCI.ok || vCI.code = 0 || vCI.stderr.contains("not the MIR") || !eCI.ok || eCI.code = 0 || eCI.stderr.contains("not the MIR") {
+        return "coincidental (Addr,Int,Int) struct was not refused for Borrow[Index] by both verify and emit: ".concatString(&vCI.stderr).concatStr(" / ").concat(&eCI.stderr);
+    };
+
+    // 2. @model(sequence) with extra 4th runtime field fails exact physical layout in both verify and emit
+    extraSeq = String::fromStr("tersus-mir 1\ndefs 2\ndef 0 struct \"ExtraSeq\" \"ExtraSeq\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 1 \"model\" ident \"sequence\"\ndef 1 entry \"main\" \"main\" \"\" \"\" \"\" 2 1 -1 -1 -1 \"\" 0 0 0 0\nstruct \"ExtraSeq\" 4 \"addr\" addr int \"len\" int \"cap\" int \"extra\" int\nownership 1\nowned \"ExtraSeq\" \"\" \"\" \"\" \"\" \"\" \"\" \"\"\nmain \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 2 1 extern none flags 0 0 attrs 0 def 1\nlocal 0 return none int\nlocal 1 temp none named \"ExtraSeq\" 0\nblock 0\nassign 1 listop staticList 1 const array 1 int 7\nassign 0 readfield copy 1 \"ExtraSeq\" \"len\"\nreturn\nend\n");
+    vES = callE0Pass(e0, "pass verify\n", &extraSeq);
+    eES = callE0Pass(e0, "pass emit\n", &extraSeq);
+    if !vES.ok || vES.code = 0 || vES.stderr.contains("not the MIR") || !eES.ok || eES.code = 0 || eES.stderr.contains("not the MIR") {
+        return "@model(sequence) with extra field was not refused by both verify and emit: ".concatString(&vES.stderr).concatStr(" / ").concat(&eES.stderr);
+    };
+
+    // 3. Valid @model(sequence) with exact (Addr,Int,Int) passes BOTH verify and emit
+    goodSeq = String::fromStr("tersus-mir 1\ndefs 2\ndef 0 struct \"GoodSeq\" \"GoodSeq\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 1 \"model\" ident \"sequence\"\ndef 1 entry \"main\" \"main\" \"\" \"\" \"\" 2 1 -1 -1 -1 \"\" 0 0 0 0\nstruct \"GoodSeq\" 3 \"addr\" addr int \"len\" int \"cap\" int\nownership 1\nowned \"GoodSeq\" \"\" \"\" \"\" \"\" \"\" \"\" \"\"\nmain \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 2 1 extern none flags 0 0 attrs 0 def 1\nlocal 0 return none int\nlocal 1 temp none named \"GoodSeq\" 0\nlocal 2 temp none ref int\nblock 0\nassign 1 listop staticList 1 const array 1 int 9\nassign 2 borrow 1 1 index const int 0\nassign 0 deref copy 2\nreturn\nend\n");
+    vGS = callE0Pass(e0, "pass verify\n", &goodSeq);
+    eGS = callE0Pass(e0, "pass emit\n", &goodSeq);
+    if !vGS.ok || vGS.code != 0 || !eGS.ok || eGS.code != 0 {
+        return "valid @model(sequence) failed verify or emit: ".concatString(&vGS.stderr).concatStr(" / ").concat(&eGS.stderr);
+    };
+
+    // 4. Wrong allocator region (missing concrete instantiated decl MyBox<Array<Int, 2>, Arena> when only MyBox<Array<Int, 2>> is declared)
+    //    must be rejected by BOTH verify and emit (no unchecked first-type-arg fallback).
+    wrongRegBox = String::fromStr("tersus-mir 1\ndefs 3\ndef 0 struct \"MyBox\" \"MyBox\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 1 0 1 \"model\" ident \"box\"\ndef 1 struct \"MyBox<Array<Int, 2>>\" \"MyBox\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0 origin 0\ndef 2 entry \"main\" \"main\" \"\" \"\" \"\" 2 1 -1 -1 -1 \"\" 0 0 0 0\nstruct \"MyBox<Array<Int, 2>>\" 1 \"addr\" addr array int c 2\nownership 1\nowned \"MyBox<Array<Int, 2>>\" \"\" \"\" \"\" \"\" \"\" \"\" \"\"\nmain \"main\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 2 1 extern none flags 0 0 attrs 0 def 2\nlocal 0 return none int\nlocal 1 user some \"b\" named \"MyBox\" 2 type array int c 2 region rkind \"Arena\"\nlocal 2 temp none ref int\nblock 0\nassign 2 borrow 1 1 index const int 0\nassign 0 deref copy 2\nreturn\nend\n");
+    vWB = callE0Pass(e0, "pass verify\n", &wrongRegBox);
+    eWB = callE0Pass(e0, "pass emit\n", &wrongRegBox);
+    if !vWB.ok || vWB.code = 0 || vWB.stderr.contains("not the MIR") || !eWB.ok || eWB.code = 0 || eWB.stderr.contains("not the MIR") {
+        return "missing concrete region instantiation MyBox<Array<Int, 2>, Arena> was not refused by both verify and emit: ".concatString(&vWB.stderr).concatStr(" / ").concat(&eWB.stderr);
+    };
+
+    // 5. Ordinary single-Addr Deref + Drop wrapper:
+    //    (a) deref projection succeeds in BOTH verify and emit;
+    //    (b) ordinary Deref + Drop wrapper does NOT bypass Drop in moves (disturbed view is refused).
+    customDerefMir = String::fromStr("tersus-mir 1\ndefs 5\ndef 0 struct \"Inner\" \"Inner\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0\ndef 1 struct \"Wrap\" \"Wrap\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0\ndef 2 trait \"Deref\" \"Deref\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0 lang deref\ndef 3 trait_impl \"<Wrap as Deref>::deref\" \"deref\" \"\" \"\" \"\" 1 1 1 2 -1 \"\" 0 0 0 0\ndef 4 entry \"main\" \"main\" \"\" \"\" \"\" 2 1 -1 -1 -1 \"\" 0 0 0 0\nstruct \"Inner\" 1 \"x\" int\nstruct \"Wrap\" 1 \"addr\" addr named \"Inner\" 0\nownership 2\nowned \"Inner\" \"\" \"\" \"\" \"\" \"\" \"\" \"\"\nowned \"Wrap\" \"\" \"\" \"\" \"\" \"\" \"\" \"\"\nmain \"main\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 2 1 extern none flags 0 0 attrs 0 def 4\nlocal 0 return none int\nlocal 1 user some \"w\" named \"Wrap\" 0\nblock 0\nassign 0 readfield copy 1 \"Inner\" \"x\"\nreturn\nend\n");
+    vCD = callE0Pass(e0, "pass verify\n", &customDerefMir);
+    eCD = callE0Pass(e0, "pass emit\n", &customDerefMir);
+    if !vCD.ok || vCD.code != 0 || !eCD.ok || eCD.code != 0 {
+        return "ordinary single-Addr Deref wrapper failed verify or emit: ".concatString(&vCD.stderr).concatStr(" / ").concat(&eCD.stderr);
+    };
+
+    // Disturbed view into a custom Deref + Drop wrapper must be refused by moves!
+    mvWire = String::fromStr("program 47\ntersus-mir 4\ndefs 7\ndef 0 struct \"WrapDrop\" \"WrapDrop\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0\ndef 1 struct \"Holder\" \"Holder\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0\ndef 2 trait \"Deref\" \"Deref\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0 lang deref\ndef 3 trait \"Drop\" \"Drop\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0 lang drop\ndef 4 trait_impl \"<WrapDrop as Deref>::deref\" \"deref\" \"\" \"\" \"\" 1 1 0 2 -1 \"\" 0 0 0 0\ndef 5 trait_impl \"<WrapDrop as Drop>::drop\" \"drop\" \"\" \"\" \"\" 1 1 0 3 -1 \"\" 0 0 0 0\ndef 6 entry \"main\" \"main\" \"\" \"\" \"\" 2 1 -1 -1 -1 \"\" 0 0 0 0\nstruct \"WrapDrop\" 1 \"addr\" addr int\nstruct \"Holder\" 1 \"w\" named \"WrapDrop\" 0\nownership 2\nowned \"WrapDrop\" \"\" \"Drop\" \"<WrapDrop as Drop>::drop\" \"\" \"\" \"Deref\" \"<WrapDrop as Deref>::deref\"\nowned \"Holder\" \"\" \"\" \"\" \"\" \"\" \"\" \"\"\nmain \"main\" params 2 1 2 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 2 1 extern none flags 0 0 attrs 0 def 6\nspec requires 0 ensures 1 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none int\nlocal 1 user some \"h\" named \"Holder\" 0\nlocal 2 user some \"h2\" named \"Holder\" 0\nlocal 3 temp none named \"WrapDrop\" 0\nlocal 4 temp none int\nblock 0\nassign 3 readfield copy 1 \"Holder\" \"w\"\nassign 1 use copy 2\nassign 4 deref copy 3\nassign 0 use copy 4\nreturn\nend\ncopies 0\nlinear 0\ndrops 1 \"WrapDrop\"\nstubs 0\ndeclared 0\nnested 0\nassumes 0\ndata 9\ntersus-ast 2 mir\nStatementsEnd\nStatementsEnd\nBlock 1\nStatementsCons 2 0\nStatementsEnd\nBlock 4\nStatementsCons 5 3\nroot 6\n");
+    mvRes = callE0Pass(e0, "pass moves\n", &mvWire);
+    if !mvRes.ok || mvRes.code = 0 || !mvRes.stderr.contains("holds a value with a drop") {
+        return "moves did not refuse disturbed view into ordinary Deref + Drop wrapper: ".concatString(&mvRes.stderr);
+    };
+
+    // 6. Normalized DefId registration in pass mono:
+    //    (a) MySeq<Item, ctx> only -> registers DefEntry for MySeq<Item> with originDef = MySeq root
+    //    (b) Existing MySeq<Item> metadata preserved verbatim in BOTH declaration orders
+    //    (c) Conflicting origins refused in BOTH declaration orders
+    monoBodyTail = String::fromStr("ownership 0\nshared 1 \"id\" const fn \"id\"\nfunction \"id\" params 1 1 returns some param \"T\" type sizeparams 0 typeparams 1 \"T\" borrowed 0\nfnmeta kind fn span 1 1 extern none flags 0 0 attrs 0\nspec requires 0 ensures 1 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none param \"T\" type\nlocal 1 user some \"x\" param \"T\" type\nblock 0\nassign 0 use copy 1\nreturn\nend\nmain \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 0 0 extern none flags 0 0 attrs 0\nspec requires 2 ensures 3 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none int\nlocal 1 temp none int\nblock 0\ncall const fn \"id\" 1 const int 1 1 1\nblock 1\nassign 0 use copy 1\nreturn\nend\ncopies 0\nlinear 0\ndrops 0\nstubs 0\ndeclared 1 \"id\"\nnested 0\nassumes 0\ndata 15\ntersus-ast 2 mir\nStatementsEnd\nStatementsEnd\nBlock 1\nStatementsCons 2 0\nStatementsEnd\nBlock 4\nStatementsCons 5 3\nStatementsEnd\nBlock 7\nStatementsCons 8 6\nStatementsEnd\nBlock 10\nStatementsCons 11 9\nroot 12\n");
+    mAWire = String::fromStr("tersus-mir 4\ndefs 2\ndef 0 struct \"MySeq\" \"MySeq\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 1 0 1 \"model\" ident \"sequence\"\ndef 1 struct \"MySeq<Item, ctx>\" \"MySeq\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0 origin 0\nstruct \"MySeq<Item, ctx>\" 3 \"addr\" addr int \"len\" int \"cap\" int\n").concat(&monoBodyTail);
+    mA = callE0Pass(e0, "pass mono\n", &mAWire);
+    if !mA.ok || mA.code != 0 { return "pass mono failed on MySeq<Item, ctx>: ".concatString(&mA.stderr); };
+    if !mA.stdout.contains("def 2 struct \"MySeq<Item>\" \"MySeq\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 1 \"model\" ident \"sequence\" origin 0") {
+        return String::fromStr("pass mono did not register normalized DefId for MySeq<Item> with origin 0");
+    };
+
+    // (b) Existing same-origin DefEntry metadata (span 42 7) preserved verbatim in BOTH orders
+    bDefsHdr = String::fromStr("tersus-mir 4\ndefs 3\ndef 0 struct \"MySeq\" \"MySeq\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 1 0 1 \"model\" ident \"sequence\"\ndef 1 struct \"MySeq<Item, ctx>\" \"MySeq\" \"\" \"\" \"\" 9 1 -1 -1 -1 \"\" 0 0 0 0 origin 0\ndef 2 struct \"MySeq<Item>\" \"MySeq\" \"\" \"\" \"\" 42 7 -1 -1 -1 \"\" 0 0 0 0 origin 0\n");
+    mB1Wire = clone(bDefsHdr).concatStr("struct \"MySeq<Item>\" 3 \"addr\" addr int \"len\" int \"cap\" int\nstruct \"MySeq<Item, ctx>\" 3 \"addr\" addr int \"len\" int \"cap\" int\n").concat(&monoBodyTail);
+    mB2Wire = clone(bDefsHdr).concatStr("struct \"MySeq<Item, ctx>\" 3 \"addr\" addr int \"len\" int \"cap\" int\nstruct \"MySeq<Item>\" 3 \"addr\" addr int \"len\" int \"cap\" int\n").concat(&monoBodyTail);
+    mB1 = callE0Pass(e0, "pass mono\n", &mB1Wire);
+    mB2 = callE0Pass(e0, "pass mono\n", &mB2Wire);
+    if !mB1.ok || mB1.code != 0 || !mB2.ok || mB2.code != 0 {
+        return "pass mono failed on same-origin duplicate orders: ".concatString(&mB1.stderr).concatStr(" / ").concat(&mB2.stderr);
+    };
+    if !mB1.stdout.contains("def 2 struct \"MySeq<Item>\" \"MySeq\" \"\" \"\" \"\" 42 7")
+        || !mB2.stdout.contains("def 2 struct \"MySeq<Item>\" \"MySeq\" \"\" \"\" \"\" 42 7") {
+        return String::fromStr("pass mono did not preserve existing same-origin DefEntry metadata verbatim across both orders");
+    };
+
+    // (c) Conflicting origins refused in BOTH orders
+    cDefsHdr = String::fromStr("tersus-mir 4\ndefs 4\ndef 0 struct \"RootA\" \"RootA\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 1 0 0\ndef 1 struct \"RootB\" \"RootB\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 1 0 0\ndef 2 struct \"Dup<Item, ctx>\" \"Dup\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0 origin 0\ndef 3 struct \"Dup<Item>\" \"Dup\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0 origin 1\n");
+    mC1Wire = clone(cDefsHdr).concatStr("struct \"Dup<Item>\" 1 \"x\" int\nstruct \"Dup<Item, ctx>\" 1 \"x\" int\n").concat(&monoBodyTail);
+    mC2Wire = clone(cDefsHdr).concatStr("struct \"Dup<Item, ctx>\" 1 \"x\" int\nstruct \"Dup<Item>\" 1 \"x\" int\n").concat(&monoBodyTail);
+    mC1 = callE0Pass(e0, "pass mono\n", &mC1Wire);
+    mC2 = callE0Pass(e0, "pass mono\n", &mC2Wire);
+    if !mC1.ok || mC1.code = 0 || !mC1.stderr.contains("conflicting originDef") || !mC2.ok || mC2.code = 0 || !mC2.stderr.contains("conflicting originDef") {
+        return String::fromStr("pass mono did not refuse conflicting originDef across both declaration orders");
+    };
+
+    return String::new();
+};
+
+fn tokenizeMirText(src: &String) -> List<List<Token>> ~ {
+    lines = splitLines(src);
+    let rows: List<List<Token>> = [];
+    for l in &lines {
+        tk = tokenizeMir(l);
+        if tk.out is Option::Some { rows.push((tk.out as Option::Some).value); };
+    };
+    return rows;
+};
+
+
+fn testLocalInvariantVerifierMeta(e0: &Worker) -> String ~ {
+    expectedErr = String::fromStr("cannot execute a Drop destructor inside an open local(...) invariant block (must be non-reentrant)");
+    baseDef = emptyDefEntry();
+    unitDefs = [
+        DefEntry {
+            id: 0,
+            kind: DefKind::Fn,
+            canonicalName: String::fromStr("gateEnter"),
+            displayName: String::fromStr("gateEnter"),
+            attrs: [MirAttr { name: String::fromStr("$localInvariantGen"), hasArg: true, arg: String::fromStr("open"), isStr: false }],
+            ..clone(baseDef)
+        },
+        DefEntry {
+            id: 1,
+            kind: DefKind::Fn,
+            canonicalName: String::fromStr("gateEnter[Int]"),
+            displayName: String::fromStr("gateEnter"),
+            originDef: 0,
+            attrs: [],
+            ..clone(baseDef)
+        },
+        DefEntry {
+            id: 2,
+            kind: DefKind::Fn,
+            canonicalName: String::fromStr("gateExit"),
+            displayName: String::fromStr("gateExit"),
+            attrs: [MirAttr { name: String::fromStr("$localInvariantGen"), hasArg: true, arg: String::fromStr("close"), isStr: false }],
+            ..clone(baseDef)
+        },
+        DefEntry {
+            id: 3,
+            kind: DefKind::Fn,
+            canonicalName: String::fromStr("Fake::localOpenInternal"),
+            displayName: String::fromStr("localOpenInternal"),
+            attrs: [],
+            ..clone(baseDef)
+        }
+    ];
+    if !defBaseAttrArg(&unitDefs, 0, "$localInvariantGen").eqStr("open")
+        || !defLocalInvariantGenRole(&unitDefs, 0).eqStr("open")
+        || !defLocalInvariantGenRole(&unitDefs, 1).eqStr("open")
+        || !defLocalInvariantGenRole(&unitDefs, 2).eqStr("close")
+        || !defLocalInvariantGenRole(&unitDefs, 3).eqStr("")
+        || !defLocalInvariantGenRole(&unitDefs, 0 - 1).eqStr("")
+        || !defLocalInvariantGenRole(&unitDefs, 99).eqStr("") {
+        return String::fromStr("defBaseAttrArg / defLocalInvariantGenRole mismatch");
+    };
+    nGateEnter = String::fromStr("gateEnter");
+    nGateEnterInt = String::fromStr("gateEnter[Int]");
+    nFakeOpen = String::fromStr("Fake::localOpenInternal");
+    nMissing = String::fromStr("missing");
+    if defIdByName(&unitDefs, &nGateEnter) != 0
+        || defIdByName(&unitDefs, &nGateEnterInt) != 1
+        || defIdByName(&unitDefs, &nFakeOpen) != 3
+        || defIdByName(&unitDefs, &nMissing) != 0 - 1 {
+        return String::fromStr("defIdByName mismatch");
+    };
+
+    // 1. Non-standard @localInvariantGen(open) followed by user Drop -> rejected with exact stderr
+    openDropMir = String::fromStr("tersus-mir 1\ndefs 6\ndef 0 struct \"Res\" \"Res\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0\ndef 1 trait \"Drop\" \"Drop\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0 lang drop\ndef 2 trait_impl \"<Res as Drop>::drop\" \"drop\" \"\" \"\" \"\" 1 1 0 1 -1 \"\" 0 0 0 0\ndef 3 fn \"gateEnter\" \"gateEnter\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 1 \"$localInvariantGen\" ident \"open\"\ndef 4 fn \"gateExit\" \"gateExit\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 1 \"$localInvariantGen\" ident \"close\"\ndef 5 entry \"main\" \"main\" \"\" \"\" \"\" 2 1 -1 -1 -1 \"\" 0 0 0 0\nstruct \"Res\" 1 \"x\" int\nownership 1\nowned \"Res\" \"\" \"Drop\" \"<Res as Drop>::drop\" \"\" \"\" \"\" \"\"\nfunction \"<Res as Drop>::drop\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind trait_impl span 1 1 extern none flags 0 0 attrs 0 def 2\nlocal 0 return none int\nlocal 1 user some \"self\" named \"Res\" 0\nblock 0\nassign 0 use const int 0\nreturn\nend\nfunction \"gateEnter\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind fn span 1 1 extern none flags 0 0 attrs 1 \"$localInvariantGen\" ident \"open\" def 3\nlocal 0 return none int\nblock 0\nassign 0 use const int 0\nreturn\nend\nfunction \"gateExit\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind fn span 1 1 extern none flags 0 0 attrs 1 \"$localInvariantGen\" ident \"close\" def 4\nlocal 0 return none int\nblock 0\nassign 0 use const int 0\nreturn\nend\nmain \"main\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 2 1 extern none flags 0 0 attrs 0 def 5\nlocal 0 return none int\nlocal 1 user some \"r\" named \"Res\" 0\nlocal 2 temp none int\nblock 0\ncall const fn \"gateEnter\" 0 2 1\nblock 1\ndrop 1\nassign 0 use const int 0\nreturn\nend\n");
+    vOpenDrop = callE0Pass(e0, "pass verify\n", &openDropMir);
+    if !vOpenDrop.ok || vOpenDrop.code = 0 || trimAscii(&vOpenDrop.stderr) != expectedErr {
+        return "verifier did not reject Drop inside non-standard @localInvariantGen(open): ".concatString(&vOpenDrop.stderr);
+    };
+
+    // 2. Non-standard @localInvariantGen(open) closed by non-standard @localInvariantGen(close) before Drop -> accepted
+    oldDropBlk = String::fromStr("block 1\ndrop 1\nassign 0 use const int 0\nreturn\n");
+    newCloseBlk = String::fromStr("block 1\ncall const fn \"gateExit\" 0 2 2\nblock 2\ndrop 1\nassign 0 use const int 0\nreturn\n");
+    openCloseDropMir = replaceFirst(&openDropMir, &oldDropBlk, &newCloseBlk);
+    vOpenClose = callE0Pass(e0, "pass verify\n", &openCloseDropMir);
+    if !vOpenClose.ok || vOpenClose.code != 0 || !trimAscii(&vOpenClose.stdout).eqStr("OK") {
+        return "verifier rejected Drop after non-standard @localInvariantGen(close): ".concatString(&vOpenClose.stderr);
+    };
+
+    // 3. Monomorphized/copied callee inheriting @localInvariantGen(open) via originDef -> rejected with exact stderr
+    monoOpenMir = String::fromStr("tersus-mir 1\ndefs 6\ndef 0 struct \"Res\" \"Res\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0\ndef 1 trait \"Drop\" \"Drop\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0 lang drop\ndef 2 trait_impl \"<Res as Drop>::drop\" \"drop\" \"\" \"\" \"\" 1 1 0 1 -1 \"\" 0 0 0 0\ndef 3 fn \"gateEnter\" \"gateEnter\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 1 0 1 \"$localInvariantGen\" ident \"open\"\ndef 4 fn \"gateEnter[Int]\" \"gateEnter\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0 origin 3\ndef 5 entry \"main\" \"main\" \"\" \"\" \"\" 2 1 -1 -1 -1 \"\" 0 0 0 0\nstruct \"Res\" 1 \"x\" int\nownership 1\nowned \"Res\" \"\" \"Drop\" \"<Res as Drop>::drop\" \"\" \"\" \"\" \"\"\nfunction \"<Res as Drop>::drop\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind trait_impl span 1 1 extern none flags 0 0 attrs 0 def 2\nlocal 0 return none int\nlocal 1 user some \"self\" named \"Res\" 0\nblock 0\nassign 0 use const int 0\nreturn\nend\nfunction \"gateEnter[Int]\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind fn span 1 1 extern none flags 0 0 attrs 0 def 4\nlocal 0 return none int\nblock 0\nassign 0 use const int 0\nreturn\nend\nmain \"main\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 2 1 extern none flags 0 0 attrs 0 def 5\nlocal 0 return none int\nlocal 1 user some \"r\" named \"Res\" 0\nlocal 2 temp none int\nblock 0\ncall const fn \"gateEnter[Int]\" 0 2 1\nblock 1\ndrop 1\nassign 0 use const int 0\nreturn\nend\n");
+    vMonoOpen = callE0Pass(e0, "pass verify\n", &monoOpenMir);
+    if !vMonoOpen.ok || vMonoOpen.code = 0 || trimAscii(&vMonoOpen.stderr) != expectedErr {
+        return "verifier did not follow originDef for @localInvariantGen(open): ".concatString(&vMonoOpen.stderr);
+    };
+
+    // 4. Forged ::localOpenInternal WITHOUT @localInvariantGen(open) must NOT be treated as an open call
+    forgedOpenMir = String::fromStr("tersus-mir 1\ndefs 5\ndef 0 struct \"Res\" \"Res\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0\ndef 1 trait \"Drop\" \"Drop\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0 lang drop\ndef 2 trait_impl \"<Res as Drop>::drop\" \"drop\" \"\" \"\" \"\" 1 1 0 1 -1 \"\" 0 0 0 0\ndef 3 fn \"Fake::localOpenInternal\" \"localOpenInternal\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0\ndef 4 entry \"main\" \"main\" \"\" \"\" \"\" 2 1 -1 -1 -1 \"\" 0 0 0 0\nstruct \"Res\" 1 \"x\" int\nownership 1\nowned \"Res\" \"\" \"Drop\" \"<Res as Drop>::drop\" \"\" \"\" \"\" \"\"\nfunction \"<Res as Drop>::drop\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind trait_impl span 1 1 extern none flags 0 0 attrs 0 def 2\nlocal 0 return none int\nlocal 1 user some \"self\" named \"Res\" 0\nblock 0\nassign 0 use const int 0\nreturn\nend\nfunction \"Fake::localOpenInternal\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind fn span 1 1 extern none flags 0 0 attrs 0 def 3\nlocal 0 return none int\nblock 0\nassign 0 use const int 0\nreturn\nend\nmain \"main\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 2 1 extern none flags 0 0 attrs 0 def 4\nlocal 0 return none int\nlocal 1 user some \"r\" named \"Res\" 0\nlocal 2 temp none int\nblock 0\ncall const fn \"Fake::localOpenInternal\" 0 2 1\nblock 1\ndrop 1\nassign 0 use const int 0\nreturn\nend\n");
+    vForgedOpen = callE0Pass(e0, "pass verify\n", &forgedOpenMir);
+    if !vForgedOpen.ok || vForgedOpen.code != 0 || !trimAscii(&vForgedOpen.stdout).eqStr("OK") || size(&vForgedOpen.stderr.bytes) != 0 {
+        return "verifier falsely treated forged ::localOpenInternal without @localInvariantGen(open) as open: ".concatString(&vForgedOpen.stderr);
+    };
+
+    // 5. Forged ::localCloseInternal WITHOUT @localInvariantGen(close) inside real @localInvariantGen(open) must NOT close the block
+    forgedCloseMir = String::fromStr("tersus-mir 1\ndefs 6\ndef 0 struct \"Res\" \"Res\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0\ndef 1 trait \"Drop\" \"Drop\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0 lang drop\ndef 2 trait_impl \"<Res as Drop>::drop\" \"drop\" \"\" \"\" \"\" 1 1 0 1 -1 \"\" 0 0 0 0\ndef 3 fn \"gateEnter\" \"gateEnter\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 1 \"$localInvariantGen\" ident \"open\"\ndef 4 fn \"Fake::localCloseInternal\" \"localCloseInternal\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0\ndef 5 entry \"main\" \"main\" \"\" \"\" \"\" 2 1 -1 -1 -1 \"\" 0 0 0 0\nstruct \"Res\" 1 \"x\" int\nownership 1\nowned \"Res\" \"\" \"Drop\" \"<Res as Drop>::drop\" \"\" \"\" \"\" \"\"\nfunction \"<Res as Drop>::drop\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind trait_impl span 1 1 extern none flags 0 0 attrs 0 def 2\nlocal 0 return none int\nlocal 1 user some \"self\" named \"Res\" 0\nblock 0\nassign 0 use const int 0\nreturn\nend\nfunction \"gateEnter\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind fn span 1 1 extern none flags 0 0 attrs 1 \"$localInvariantGen\" ident \"open\" def 3\nlocal 0 return none int\nblock 0\nassign 0 use const int 0\nreturn\nend\nfunction \"Fake::localCloseInternal\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind fn span 1 1 extern none flags 0 0 attrs 0 def 4\nlocal 0 return none int\nblock 0\nassign 0 use const int 0\nreturn\nend\nmain \"main\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 2 1 extern none flags 0 0 attrs 0 def 5\nlocal 0 return none int\nlocal 1 user some \"r\" named \"Res\" 0\nlocal 2 temp none int\nblock 0\ncall const fn \"gateEnter\" 0 2 1\nblock 1\ncall const fn \"Fake::localCloseInternal\" 0 2 2\nblock 2\ndrop 1\nassign 0 use const int 0\nreturn\nend\n");
+    vForgedClose = callE0Pass(e0, "pass verify\n", &forgedCloseMir);
+    if !vForgedClose.ok || vForgedClose.code = 0 || trimAscii(&vForgedClose.stderr) != expectedErr {
+        return "verifier allowed forged ::localCloseInternal without @localInvariantGen(close) to close invariant block: ".concatString(&vForgedClose.stderr);
+    };
+
+    // 6. Out-of-range and missing defId fallback via DefTable name index in verifyProgram
+    openRows = tokenizeMirText(&openDropMir);
+    pParsed = programAt(&openRows);
+    if pParsed.out is Option::None { return String::fromStr("programAt failed on openDropMir"); };
+    pMissing = clone((pParsed.out as Option::Some).value);
+    if size(&pMissing.entry.blocks) = 0 { return String::fromStr("openDropMir has no entry blocks"); };
+    b0 = clone(get(&pMissing.entry.blocks, 0));
+    b0Missing = MirBlock {
+        id: b0.id,
+        stmts: clone(b0.stmts),
+        term: Terminator::Call { callee: Operand::Const { value: Constant::CFn { defId: 0 - 1, name: String::fromStr("gateEnter") } }, args: [], dest: 2, next: 1 }
+    };
+    pMissing.entry.blocks.set(0, b0Missing);
+    if verifyProgram(&pMissing) != expectedErr {
+        return String::fromStr("verifyProgram failed defId=-1 fallback lookup for @localInvariantGen(open)");
+    };
+    pOor = clone(pMissing);
+    if size(&pOor.entry.blocks) = 0 { return String::fromStr("pOor has no entry blocks"); };
+    b0Oor = MirBlock {
+        id: b0.id,
+        stmts: b0.stmts,
+        term: Terminator::Call { callee: Operand::Const { value: Constant::CFn { defId: 9999, name: String::fromStr("gateEnter") } }, args: [], dest: 2, next: 1 }
+    };
+    pOor.entry.blocks.set(0, b0Oor);
+    if verifyProgram(&pOor) != expectedErr {
+        return String::fromStr("verifyProgram failed out-of-range defId=9999 fallback lookup for @localInvariantGen(open)");
+    };
+
+    return String::new();
+};
+
+fn checkMonoDefIds(outProg: &FullProgram) -> String ~ {
+    foundPair = false;
+    foundMaybe = false;
+    foundBorrow = false;
+    for ti in 0..size(&outProg.types) {
+        trec = &get(outProg.types, ti);
+        if (*trec).defId < 0 || (*trec).defId >= size(&outProg.defs) {
+            return "M13: monomorphized TypeDecl missing defId: ".concatString(&(*trec).name);
+        };
+        tdef = &get(outProg.defs, (*trec).defId);
+        if (*tdef).canonicalName != (*trec).name {
+            return "M13: TypeDecl defId canonicalName mismatch for ".concatString(&(*trec).name);
+        };
+        if (*trec).name.eqStr("Pair<Int>") {
+            foundPair = true;
+            if (*tdef).originDef < 0 || defBaseDef(&outProg.defs, (*trec).defId) != 0 {
+                return String::fromStr("M13: Pair<Int> originDef does not trace to Pair (def 0)");
+            };
+        } else if (*trec).name.eqStr("Maybe<Int>") {
+            foundMaybe = true;
+            if (*tdef).originDef < 0 || defBaseDef(&outProg.defs, (*trec).defId) != 1 {
+                return String::fromStr("M13: Maybe<Int> originDef does not trace to Maybe (def 1)");
+            };
+        } else if (*trec).name.eqStr("BorrowWrap<Int>") {
+            foundBorrow = true;
+            if (*tdef).originDef < 0 || defBaseDef(&outProg.defs, (*trec).defId) != 2 {
+                return String::fromStr("M13: BorrowWrap<Int> originDef does not trace to BorrowWrap (def 2)");
+            };
+        };
+    };
+    if !foundPair || !foundMaybe || !foundBorrow {
+        return String::fromStr("M13: pass mono output did not contain all expected monomorphized TypeDecls");
+    };
+    foundMakeAll = false;
+    foundIdVal = false;
+    for fi in 0..size(&outProg.functions) {
+        f = &get(outProg.functions, fi);
+        fname = if size(&(*f).header) > 1 { clone(get(&(*f).header, 1).text) } else { String::new() };
+        if (*f).defId < 0 || (*f).meta.defId != (*f).defId || (*f).defId >= size(&outProg.defs) {
+            return "M13: monomorphized Function missing valid defId: ".concatString(&fname);
+        };
+        fdef = &get(outProg.defs, (*f).defId);
+        if (*fdef).canonicalName != fname {
+            return "M13: Function defId canonicalName mismatch for ".concatString(&fname);
+        };
+        if fname.eqStr("makeAll<Int>") {
+            foundMakeAll = true;
+            if (*fdef).originDef < 0 || defBaseDef(&outProg.defs, (*f).defId) != 3 {
+                return String::fromStr("M13: makeAll<Int> originDef does not trace to makeAll (def 3)");
+            };
+        } else if fname.eqStr("idVal<Int>") {
+            foundIdVal = true;
+            if (*fdef).originDef < 0 || defBaseDef(&outProg.defs, (*f).defId) != 4 {
+                return String::fromStr("M13: idVal<Int> originDef does not trace to idVal (def 4)");
+            };
+        };
+    };
+    if !foundMakeAll || !foundIdVal {
+        return String::fromStr("M13: pass mono output did not contain all expected monomorphized Functions");
+    };
+    return String::new();
+};
+
+fn testPhase16c(e0: &Worker) -> String ~ {
+    // 1. C6: wireRoles, emptyLangItems, and LangItem flag round-trip; codes >= 32 decode to None without modulo-32 wraparound
+    roles = wireRoles();
+    if size(&roles) != langItemCount() {
+        return String::fromStr("C6: wireRoles() length mismatch");
+    };
+    eli = emptyLangItems();
+    if size(&eli.defs) != langItemCount() {
+        return String::fromStr("C6: emptyLangItems() length mismatch");
+    };
+    for tag in 0..langItemCount() {
+        liOpt = langItemFromTag(tag);
+        if liOpt is Option::None { return String::fromStr("C6: langItemFromTag returned None for valid tag"); };
+        li = (liOpt as Option::Some).value;
+        rname = langItemRoleName(li);
+        if !get(&roles, tag).same(rname) {
+            return String::fromStr("C6: wireRoles() entry mismatch");
+        };
+        if get(&eli.defs, tag) != 0 - 1 {
+            return String::fromStr("C6: emptyLangItems() entry was not -1");
+        };
+        packed = defFlagsPackFull(true, false, true, Option::Some { value: FnTraitKind::FnMut }, Option::Some { value: li });
+        if !defFlagsGhost(packed) || defFlagsGeneric(packed) || !defFlagsCovered(packed) {
+            return String::fromStr("C6: defFlagsPackFull bool bit mismatch");
+        };
+        fk = defFlagsFnKind(packed);
+        if !(fk is Option::Some) || (fk as Option::Some).value != FnTraitKind::FnMut {
+            return String::fromStr("C6: defFlagsFnKind round-trip mismatch");
+        };
+        gotLi = defFlagsLangItem(packed);
+        if !(gotLi is Option::Some) || (gotLi as Option::Some).value != li {
+            return String::fromStr("C6: defFlagsLangItem round-trip mismatch");
+        };
+    };
+    for code in 32..65 {
+        if defFlagsLangItem(code * 64) is Option::Some || defFlagsLangItem(code * 64 + 7 + 16) is Option::Some {
+            return String::fromStr("C6: defFlagsLangItem wrapped around modulo 32 for code >= 32");
+        };
+    };
+
+    // 2. M13: every monomorphized TypeDecl (struct, enum, lifetime-stripped) and Function produced by pass mono
+    //    carries a valid defId >= 0 with originDef tracing to its generic base DefEntry.
+    monoWire = String::fromStr("tersus-mir 4\ndefs 7\ndef 0 struct \"Pair\" \"Pair\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 1 0 0\ndef 1 enum \"Maybe\" \"Maybe\" \"\" \"\" \"\" 2 1 -1 -1 -1 \"\" 0 1 0 0\ndef 2 struct \"BorrowWrap\" \"BorrowWrap\" \"\" \"\" \"\" 3 1 -1 -1 -1 \"\" 0 1 0 0\ndef 3 fn \"makeAll\" \"makeAll\" \"\" \"\" \"\" 4 1 -1 -1 -1 \"\" 0 1 0 0\ndef 4 fn \"idVal\" \"idVal\" \"\" \"\" \"\" 5 1 -1 -1 -1 \"\" 0 1 0 0\ndef 5 entry \"main\" \"main\" \"\" \"\" \"\" 6 1 -1 -1 -1 \"\" 0 0 0 0\ndef 6 struct \"BorrowWrap<'a, Int>\" \"BorrowWrap\" \"\" \"\" \"\" 3 1 -1 -1 -1 \"\" 0 0 0 0 origin 2\nstruct \"BorrowWrap<'a, Int>\" 1 \"val\" lref \"'a\" int\ngeneric \"Pair\" 1 \"T\" type 2 \"a\" param \"T\" type \"b\" int\ngenericenum \"Maybe\" 1 \"T\" type 2 \"Maybe::None\" 0 \"Maybe::Some\" 1 \"value\" param \"T\" type\ngeneric \"BorrowWrap\" 2 \"'a\" lifetime \"T\" type 1 \"val\" lref \"'a\" param \"T\" type\nownership 0\nshared 2 \"idVal\" const fn \"idVal\" \"makeAll\" const fn \"makeAll\"\nfunction \"makeAll\" params 1 1 returns some int sizeparams 1 \"'a\" typeparams 1 \"T\" borrowed 0\nfnmeta kind fn span 4 1 extern none flags 0 1 attrs 0 def 3\nspec requires 0 ensures 1 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none int\nlocal 1 user some \"x\" param \"T\" type\nlocal 2 temp none named \"Pair\" 1 type param \"T\" type\nlocal 3 temp none named \"Maybe\" 1 type param \"T\" type\nlocal 4 temp none named \"BorrowWrap\" 2 lifetime lparam \"'a\" type param \"T\" type\nblock 0\nassign 0 use const int 1\nreturn\nend\nfunction \"idVal\" params 1 1 returns some param \"T\" type sizeparams 0 typeparams 1 \"T\" borrowed 0\nfnmeta kind fn span 5 1 extern none flags 0 1 attrs 0 def 4\nspec requires 2 ensures 3 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none param \"T\" type\nlocal 1 user some \"x\" param \"T\" type\nblock 0\nassign 0 use copy 1\nreturn\nend\nmain \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 6 1 extern none flags 0 0 attrs 0 def 5\nspec requires 4 ensures 5 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none int\nlocal 1 temp none int\nlocal 2 temp none int\nblock 0\ncall const fn \"makeAll\" 1 const int 7 1 1\nblock 1\ncall const fn \"idVal\" 1 copy 1 2 2\nblock 2\nassign 0 use copy 2\nreturn\nend\ncopies 0\nlinear 0\ndrops 0\nstubs 0\ndeclared 2 \"makeAll\" \"idVal\"\nnested 0\nassumes 0\ndata 21\ntersus-ast 2 mir\nStatementsEnd\nStatementsEnd\nBlock 1\nStatementsCons 2 0\nStatementsEnd\nBlock 4\nStatementsCons 5 3\nStatementsEnd\nBlock 7\nStatementsCons 8 6\nStatementsEnd\nBlock 10\nStatementsCons 11 9\nStatementsEnd\nBlock 13\nStatementsCons 14 12\nStatementsEnd\nBlock 16\nStatementsCons 17 15\nroot 18\n");
+    // Check direct in-memory monomorphize() output before serialization
+    inRows = tokenizeMirText(&monoWire);
+    inParsed = fullAt(&inRows);
+    if inParsed.out is Option::None {
+        return String::fromStr("M13: fullAt failed to parse monoWire input");
+    };
+    inMem = monomorphize((inParsed.out as Option::Some).value);
+    if !inMem.ok {
+        return "M13: in-memory monomorphize failed: ".concatString(&inMem.error);
+    };
+    inMemErr = checkMonoDefIds(&inMem.program);
+    if size(&inMemErr.bytes) > 0 { return inMemErr; };
+
+    // Check serialized E0 pass mono output as well
+    mRes = callE0Pass(e0, "pass mono\n", &monoWire);
+    if !mRes.ok || mRes.code != 0 {
+        return "M13: pass mono failed on generic struct/enum/lifetime/fn test: ".concatString(&mRes.stderr);
+    };
+    mRows = tokenizeMirText(&mRes.stdout);
+    mParsed = fullAt(&mRows);
+    if mParsed.out is Option::None {
+        return String::fromStr("M13: fullAt failed to parse pass mono output");
+    };
+    outProg = (mParsed.out as Option::Some).value;
+    wireErr = checkMonoDefIds(&outProg);
+    if size(&wireErr.bytes) > 0 { return wireErr; };
+
+    // 2b. M13: conflicting lifetime-origin deduplication refused in BOTH declaration orders (types and functions)
+    ltConflictTypeTail = String::fromStr("ownership 0\nmain \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 1 1 extern none flags 0 0 attrs 0 def 4\nspec requires 0 ensures 1 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none int\nblock 0\nassign 0 use const int 0\nreturn\nend\ncopies 0\nlinear 0\ndrops 0\nstubs 0\ndeclared 0\nnested 0\nassumes 0\ndata 9\ntersus-ast 2 mir\nStatementsEnd\nStatementsEnd\nBlock 1\nStatementsCons 2 0\nStatementsEnd\nBlock 4\nStatementsCons 5 3\nroot 6\n");
+    ltConflictTypeHdr = String::fromStr("tersus-mir 4\ndefs 5\ndef 0 struct \"RootA\" \"RootA\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 1 0 0\ndef 1 struct \"RootB\" \"RootB\" \"\" \"\" \"\" 2 1 -1 -1 -1 \"\" 0 1 0 0\ndef 2 struct \"Dup<'a, Int>\" \"Dup\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0 origin 0\ndef 3 struct \"Dup<Int>\" \"Dup\" \"\" \"\" \"\" 2 1 -1 -1 -1 \"\" 0 0 0 0 origin 1\ndef 4 entry \"main\" \"main\" \"\" \"\" \"\" 3 1 -1 -1 -1 \"\" 0 0 0 0\n");
+    ltTypeOrd1 = clone(ltConflictTypeHdr).concatStr("struct \"Dup<Int>\" 1 \"x\" ref int\nstruct \"Dup<'a, Int>\" 1 \"x\" lref \"'a\" int\n").concat(&ltConflictTypeTail);
+    ltTypeOrd2 = clone(ltConflictTypeHdr).concatStr("struct \"Dup<'a, Int>\" 1 \"x\" lref \"'a\" int\nstruct \"Dup<Int>\" 1 \"x\" ref int\n").concat(&ltConflictTypeTail);
+    ltT1 = callE0Pass(e0, "pass mono\n", &ltTypeOrd1);
+    ltT2 = callE0Pass(e0, "pass mono\n", &ltTypeOrd2);
+    if !ltT1.ok || ltT1.code = 0 || !ltT1.stderr.contains("conflicting originDef") || !ltT2.ok || ltT2.code = 0 || !ltT2.stderr.contains("conflicting originDef") {
+        return "M13: pass mono did not refuse conflicting lifetime-stripped type originDef in both orders: ".concatString(&ltT1.stderr).concatStr(" / ").concat(&ltT2.stderr);
+    };
+
+    ltConflictFnHdr = String::fromStr("tersus-mir 4\ndefs 5\ndef 0 fn \"fnA\" \"fnA\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 1 0 0\ndef 1 fn \"fnB\" \"fnB\" \"\" \"\" \"\" 2 1 -1 -1 -1 \"\" 0 1 0 0\ndef 2 fn \"f<'a, Int>\" \"f\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0 origin 0\ndef 3 fn \"f<Int>\" \"f\" \"\" \"\" \"\" 2 1 -1 -1 -1 \"\" 0 0 0 0 origin 1\ndef 4 entry \"main\" \"main\" \"\" \"\" \"\" 3 1 -1 -1 -1 \"\" 0 0 0 0\nownership 0\n");
+    ltFnA = String::fromStr("function \"f<'a, Int>\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind fn span 1 1 extern none flags 0 0 attrs 0 def 2\nspec requires 0 ensures 1 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none int\nlocal 1 user some \"x\" lref \"'a\" int\nblock 0\nassign 0 use const int 0\nreturn\nend\n");
+    ltFnB = String::fromStr("function \"f<Int>\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind fn span 2 1 extern none flags 0 0 attrs 0 def 3\nspec requires 2 ensures 3 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none int\nlocal 1 user some \"x\" ref int\nblock 0\nassign 0 use const int 0\nreturn\nend\n");
+    ltFnTail = String::fromStr("main \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 3 1 extern none flags 0 0 attrs 0 def 4\nspec requires 4 ensures 5 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none int\nblock 0\nassign 0 use const int 0\nreturn\nend\ncopies 0\nlinear 0\ndrops 0\nstubs 0\ndeclared 2 \"f<'a, Int>\" \"f<Int>\"\nnested 0\nassumes 0\ndata 21\ntersus-ast 2 mir\nStatementsEnd\nStatementsEnd\nBlock 1\nStatementsCons 2 0\nStatementsEnd\nBlock 4\nStatementsCons 5 3\nStatementsEnd\nBlock 7\nStatementsCons 8 6\nStatementsEnd\nBlock 10\nStatementsCons 11 9\nStatementsEnd\nBlock 13\nStatementsCons 14 12\nStatementsEnd\nBlock 16\nStatementsCons 17 15\nroot 18\n");
+    ltFnOrd1 = clone(ltConflictFnHdr).concat(&ltFnA).concat(&ltFnB).concat(&ltFnTail);
+    ltFnOrd2 = clone(ltConflictFnHdr).concat(&ltFnB).concat(&ltFnA).concat(&ltFnTail);
+    ltF1 = callE0Pass(e0, "pass mono\n", &ltFnOrd1);
+    ltF2 = callE0Pass(e0, "pass mono\n", &ltFnOrd2);
+    if !ltF1.ok || ltF1.code = 0 || !ltF1.stderr.contains("conflicting originDef") || !ltF2.ok || ltF2.code = 0 || !ltF2.stderr.contains("conflicting originDef") {
+        return "M13: pass mono did not refuse conflicting lifetime-stripped function originDef in both orders: ".concatString(&ltF1.stderr).concatStr(" / ").concat(&ltF2.stderr);
+    };
+
+    // 2c. M13: same-origin lifetime-stripped functions deduplicate when equivalent and fail closed when incompatible (both orders)
+    ltSameFnHdr = String::fromStr("tersus-mir 4\ndefs 4\ndef 0 fn \"fnA\" \"fnA\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 1 0 0\ndef 1 fn \"f<'a, Int>\" \"f\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0 origin 0\ndef 2 fn \"f<Int>\" \"f\" \"\" \"\" \"\" 2 1 -1 -1 -1 \"\" 0 0 0 0 origin 0\ndef 3 entry \"main\" \"main\" \"\" \"\" \"\" 3 1 -1 -1 -1 \"\" 0 0 0 0\nownership 0\n");
+    ltSameFnA = String::fromStr("function \"f<'a, Int>\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind fn span 1 1 extern none flags 0 0 attrs 0 def 1\nspec requires 0 ensures 1 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none int\nlocal 1 user some \"x\" lref \"'a\" int\nblock 0\nassign 0 use const int 7\nreturn\nend\n");
+    ltSameFnB = String::fromStr("function \"f<Int>\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind fn span 2 1 extern none flags 0 0 attrs 0 def 2\nspec requires 2 ensures 3 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none int\nlocal 1 user some \"x\" ref int\nblock 0\nassign 0 use const int 7\nreturn\nend\n");
+    ltSameFnDiffB = String::fromStr("function \"f<Int>\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind fn span 2 1 extern none flags 0 0 attrs 0 def 2\nspec requires 2 ensures 3 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none int\nlocal 1 user some \"x\" ref int\nblock 0\nassign 0 use const int 9\nreturn\nend\n");
+    ltSameFnTail = replaceFirst(&ltFnTail, String::fromStr("def 4"), String::fromStr("def 3"));
+    ltSameOrd1 = clone(ltSameFnHdr).concat(&ltSameFnA).concat(&ltSameFnB).concat(&ltSameFnTail);
+    ltSameOrd2 = clone(ltSameFnHdr).concat(&ltSameFnB).concat(&ltSameFnA).concat(&ltSameFnTail);
+    ltS1 = callE0Pass(e0, "pass mono\n", &ltSameOrd1);
+    ltS2 = callE0Pass(e0, "pass mono\n", &ltSameOrd2);
+    if !ltS1.ok || ltS1.code != 0 || !ltS2.ok || ltS2.code != 0 {
+        return "M13: pass mono failed on same-origin identical lifetime-stripped functions: ".concatString(&ltS1.stderr).concatStr(" / ").concat(&ltS2.stderr);
+    };
+    ltS1Rows = tokenizeMirText(&ltS1.stdout);
+    ltS1Parsed = fullAt(&ltS1Rows);
+    ltS2Rows = tokenizeMirText(&ltS2.stdout);
+    ltS2Parsed = fullAt(&ltS2Rows);
+    if ltS1Parsed.out is Option::None || ltS2Parsed.out is Option::None {
+        return String::fromStr("M13: fullAt failed on deduplicated same-origin lifetime-stripped functions");
+    };
+    if size(&(ltS1Parsed.out as Option::Some).value.functions) != 1 || size(&(ltS2Parsed.out as Option::Some).value.functions) != 1 {
+        return String::fromStr("M13: pass mono did not deduplicate identical same-origin lifetime-stripped functions");
+    };
+    ltDiffOrd1 = clone(ltSameFnHdr).concat(&ltSameFnA).concat(&ltSameFnDiffB).concat(&ltSameFnTail);
+    ltDiffOrd2 = clone(ltSameFnHdr).concat(&ltSameFnDiffB).concat(&ltSameFnA).concat(&ltSameFnTail);
+    ltD1 = callE0Pass(e0, "pass mono\n", &ltDiffOrd1);
+    ltD2 = callE0Pass(e0, "pass mono\n", &ltDiffOrd2);
+    if !ltD1.ok || ltD1.code = 0 || !ltD1.stderr.contains("incompatible duplicate normalized function") || !ltD2.ok || ltD2.code = 0 || !ltD2.stderr.contains("incompatible duplicate normalized function") {
+        return "M13: pass mono did not reject incompatible duplicate same-origin normalized functions in both orders: ".concatString(&ltD1.stderr).concatStr(" / ").concat(&ltD2.stderr);
+    };
+
+    // 2d. M13: direct in-memory monomorphize() dedup of untagged f<Int> (defId=-1) + tagged f<'a, Int> (origin 0)
+    //     preserves valid defId >= 0 and meta.defId == defId on the kept f<Int> in BOTH declaration orders
+    ltUntagHdr = String::fromStr("tersus-mir 4\ndefs 3\ndef 0 fn \"fnA\" \"fnA\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 1 0 0\ndef 1 fn \"f<'a, Int>\" \"f\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0 origin 0\ndef 2 entry \"main\" \"main\" \"\" \"\" \"\" 3 1 -1 -1 -1 \"\" 0 0 0 0\nownership 0\n");
+    ltUntagB = String::fromStr("function \"f<Int>\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind fn span 2 1 extern none flags 0 0 attrs 0\nspec requires 2 ensures 3 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none int\nlocal 1 user some \"x\" ref int\nblock 0\nassign 0 use const int 7\nreturn\nend\n");
+    ltUntagTail = replaceFirst(&ltFnTail, String::fromStr("def 4"), String::fromStr("def 2"));
+    ltUntagOrd1 = clone(ltUntagHdr).concat(&ltUntagB).concat(&ltSameFnA).concat(&ltUntagTail);
+    ltUntagOrd2 = clone(ltUntagHdr).concat(&ltSameFnA).concat(&ltUntagB).concat(&ltUntagTail);
+    u1Rows = tokenizeMirText(&ltUntagOrd1);
+    u1Parsed = fullAt(&u1Rows);
+    u2Rows = tokenizeMirText(&ltUntagOrd2);
+    u2Parsed = fullAt(&u2Rows);
+    if u1Parsed.out is Option::None || u2Parsed.out is Option::None {
+        return String::fromStr("M13: fullAt failed on untagged/tagged lifetime dedup test inputs");
+    };
+    u1Res = monomorphize((u1Parsed.out as Option::Some).value);
+    u2Res = monomorphize((u2Parsed.out as Option::Some).value);
+    if !u1Res.ok || !u2Res.ok || size(&u1Res.program.functions) != 1 || size(&u2Res.program.functions) != 1 {
+        return "M13: in-memory monomorphize failed untagged+tagged dedup: ".concatString(&u1Res.error).concatStr(" / ").concat(&u2Res.error);
+    };
+    u1Kept = &get(u1Res.program.functions, 0);
+    u2Kept = &get(u2Res.program.functions, 0);
+    if (*u1Kept).defId < 0 || (*u1Kept).meta.defId != (*u1Kept).defId || defBaseDef(&u1Res.program.defs, (*u1Kept).defId) != 0
+        || (*u2Kept).defId < 0 || (*u2Kept).meta.defId != (*u2Kept).defId || defBaseDef(&u2Res.program.defs, (*u2Kept).defId) != 0 {
+        return String::fromStr("M13: kept f<Int> lost valid defId/originDef after untagged+tagged dedup");
+    };
+
+    // 3. M4: forged ::localCloseInternal WITHOUT @localInvariantGen(close) is NOT treated as a close hook in moves,
+    //    whereas a genuine @localInvariantGen(close) hook IS recognized regardless of name.
+    forgedMovesBody = String::fromStr("tersus-mir 4\ndefs 4\ndef 0 struct \"Inv\" \"Inv\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 1 \"$localInvariant\" none\ndef 1 struct \"GhostSt\" \"GhostSt\" \"\" \"\" \"\" 2 1 -1 -1 -1 \"\" 1 0 0 0\ndef 2 fn \"Inv::localCloseInternal\" \"localCloseInternal\" \"\" \"\" \"\" 3 1 0 -1 -1 \"\" 0 0 0 0\ndef 3 entry \"main\" \"main\" \"\" \"\" \"\" 4 1 -1 -1 -1 \"\" 0 0 0 0\nstruct \"Inv\" 1 \"v\" int\nstruct \"GhostSt\" 1 \"b\" block int\nownership 2\nowned \"Inv\" \"\" \"\" \"\" \"\" \"\" \"\" \"\"\nowned \"GhostSt\" \"\" \"\" \"\" \"\" \"\" \"\" \"\"\nfunction \"Inv::localCloseInternal\" params 2 1 2 returns some named \"GhostSt\" 0 sizeparams 0 typeparams 0 borrowed 1 1\nfnmeta kind fn span 3 1 extern none flags 0 0 attrs 0 def 2\nspec requires 0 ensures 1 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none named \"GhostSt\" 0\nlocal 1 user some \"r\" ref named \"GhostSt\" 0\nlocal 2 user some \"st\" named \"GhostSt\" 0\nblock 0\nassign 0 use move 2\nreturn\nend\nmain \"main\" params 1 1 returns some named \"GhostSt\" 0 sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 4 1 extern none flags 0 0 attrs 0 def 3\nspec requires 2 ensures 3 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none named \"GhostSt\" 0\nlocal 1 user some \"st\" named \"GhostSt\" 0\nlocal 2 temp none ref named \"GhostSt\" 0\nblock 0\nassign 2 borrow 1 0\ncall const fn \"Inv::localCloseInternal\" 2 copy 2 move 1 0 1\nblock 1\nreturn\nend\ncopies 0\nlinear 1 \"GhostSt\"\ndrops 0\nstubs 0\ndeclared 1 \"Inv::localCloseInternal\"\nnested 0\nassumes 0\ndata 15\ntersus-ast 2 mir\nStatementsEnd\nStatementsEnd\nBlock 1\nStatementsCons 2 0\nStatementsEnd\nBlock 4\nStatementsCons 5 3\nStatementsEnd\nBlock 7\nStatementsCons 8 6\nStatementsEnd\nBlock 10\nStatementsCons 11 9\nroot 12\n");
+    fls = splitLines(&forgedMovesBody);
+    forgedLines = size(&fls);
+    forgedMovesWire = "program ".concatString(String::fromInt(forgedLines)).concatStr("\n").concat(&forgedMovesBody);
+    mvForged = callE0Pass(e0, "pass moves\n", &forgedMovesWire);
+    if !mvForged.ok || mvForged.code = 0 || !mvForged.stderr.contains("lent to this call and moved by it too") {
+        return "M4: pass moves falsely treated forged Inv::localCloseInternal without @localInvariantGen(close) as a close hook: ".concatString(&mvForged.stderr);
+    };
+
+    genuineDefOld = String::fromStr("def 2 fn \"Inv::localCloseInternal\" \"localCloseInternal\" \"\" \"\" \"\" 3 1 0 -1 -1 \"\" 0 0 0 0");
+    genuineDefNew = String::fromStr("def 2 fn \"gateClose\" \"gateClose\" \"\" \"\" \"\" 3 1 -1 -1 -1 \"\" 0 0 0 1 \"$localInvariantGen\" ident \"close\"");
+    genuineFnOld = String::fromStr("function \"Inv::localCloseInternal\"");
+    genuineFnNew = String::fromStr("function \"gateClose\"");
+    genuineMetaOld = String::fromStr("fnmeta kind fn span 3 1 extern none flags 0 0 attrs 0 def 2");
+    genuineMetaNew = String::fromStr("fnmeta kind fn span 3 1 extern none flags 0 0 attrs 1 \"$localInvariantGen\" ident \"close\" def 2");
+    genuineCallOld = String::fromStr("call const fn \"Inv::localCloseInternal\"");
+    genuineCallNew = String::fromStr("call const fn \"gateClose\"");
+    genuineDeclOld = String::fromStr("declared 1 \"Inv::localCloseInternal\"");
+    genuineDeclNew = String::fromStr("declared 1 \"gateClose\"");
+    genuineBody = replaceFirst(&forgedMovesBody, &genuineDefOld, &genuineDefNew);
+    genuineBody = replaceFirst(&genuineBody, &genuineFnOld, &genuineFnNew);
+    genuineBody = replaceFirst(&genuineBody, &genuineMetaOld, &genuineMetaNew);
+    genuineBody = replaceFirst(&genuineBody, &genuineCallOld, &genuineCallNew);
+    genuineBody = replaceFirst(&genuineBody, &genuineDeclOld, &genuineDeclNew);
+    gls = splitLines(&genuineBody);
+    genuineLines = size(&gls);
+    genuineMovesWire = "program ".concatString(String::fromInt(genuineLines)).concatStr("\n").concat(&genuineBody);
+    mvGenuine = callE0Pass(e0, "pass moves\n", &genuineMovesWire);
+    if !mvGenuine.ok || mvGenuine.code != 0 {
+        return "M4: pass moves rejected genuine @localInvariantGen(close) hook gateClose: ".concatString(&mvGenuine.stderr);
+    };
+
+    // 3b. M4: separate unmarked gateClose<Int> with its own DefEntry must NOT inherit gateClose's close exemption by spelling
+    unmarkedSpecBody = String::fromStr("tersus-mir 4\ndefs 5\ndef 0 struct \"Inv\" \"Inv\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 1 \"$localInvariant\" none\ndef 1 struct \"GhostSt\" \"GhostSt\" \"\" \"\" \"\" 2 1 -1 -1 -1 \"\" 1 0 0 0\ndef 2 fn \"gateClose\" \"gateClose\" \"\" \"\" \"\" 3 1 -1 -1 -1 \"\" 0 0 0 1 \"$localInvariantGen\" ident \"close\"\ndef 3 fn \"gateClose<Int>\" \"gateClose<Int>\" \"\" \"\" \"\" 4 1 -1 -1 -1 \"\" 0 0 0 0\ndef 4 entry \"main\" \"main\" \"\" \"\" \"\" 5 1 -1 -1 -1 \"\" 0 0 0 0\nstruct \"Inv\" 1 \"v\" int\nstruct \"GhostSt\" 1 \"b\" block int\nownership 2\nowned \"Inv\" \"\" \"\" \"\" \"\" \"\" \"\" \"\"\nowned \"GhostSt\" \"\" \"\" \"\" \"\" \"\" \"\" \"\"\nfunction \"gateClose\" params 2 1 2 returns some named \"GhostSt\" 0 sizeparams 0 typeparams 0 borrowed 1 1\nfnmeta kind fn span 3 1 extern none flags 0 0 attrs 1 \"$localInvariantGen\" ident \"close\" def 2\nspec requires 0 ensures 1 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none named \"GhostSt\" 0\nlocal 1 user some \"r\" ref named \"GhostSt\" 0\nlocal 2 user some \"st\" named \"GhostSt\" 0\nblock 0\nassign 0 use move 2\nreturn\nend\nfunction \"gateClose<Int>\" params 2 1 2 returns some named \"GhostSt\" 0 sizeparams 0 typeparams 0 borrowed 1 1\nfnmeta kind fn span 4 1 extern none flags 0 0 attrs 0 def 3\nspec requires 2 ensures 3 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none named \"GhostSt\" 0\nlocal 1 user some \"r\" ref named \"GhostSt\" 0\nlocal 2 user some \"st\" named \"GhostSt\" 0\nblock 0\nassign 0 use move 2\nreturn\nend\nmain \"main\" params 1 1 returns some named \"GhostSt\" 0 sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 5 1 extern none flags 0 0 attrs 0 def 4\nspec requires 4 ensures 5 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none named \"GhostSt\" 0\nlocal 1 user some \"st\" named \"GhostSt\" 0\nlocal 2 temp none ref named \"GhostSt\" 0\nblock 0\nassign 2 borrow 1 0\ncall const fn \"gateClose<Int>\" 2 copy 2 move 1 0 1\nblock 1\nreturn\nend\ncopies 0\nlinear 1 \"GhostSt\"\ndrops 0\nstubs 0\ndeclared 2 \"gateClose\" \"gateClose<Int>\"\nnested 0\nassumes 0\ndata 21\ntersus-ast 2 mir\nStatementsEnd\nStatementsEnd\nBlock 1\nStatementsCons 2 0\nStatementsEnd\nBlock 4\nStatementsCons 5 3\nStatementsEnd\nBlock 7\nStatementsCons 8 6\nStatementsEnd\nBlock 10\nStatementsCons 11 9\nStatementsEnd\nBlock 13\nStatementsCons 14 12\nStatementsEnd\nBlock 16\nStatementsCons 17 15\nroot 18\n");
+    uls = splitLines(&unmarkedSpecBody);
+    unmarkedSpecLines = size(&uls);
+    unmarkedSpecWire = "program ".concatString(String::fromInt(unmarkedSpecLines)).concatStr("\n").concat(&unmarkedSpecBody);
+    mvUnmarkedSpec = callE0Pass(e0, "pass moves\n", &unmarkedSpecWire);
+    if !mvUnmarkedSpec.ok || mvUnmarkedSpec.code = 0 || !mvUnmarkedSpec.stderr.contains("lent to this call and moved by it too") {
+        return "M4: pass moves allowed unmarked gateClose<Int> to inherit gateClose close exemption by spelling: ".concatString(&mvUnmarkedSpec.stderr);
+    };
+
+    // 3c. M4: untagged gateClose<Int> with NO DefEntry at all (and no instances link) must NOT inherit gateClose's exemption by spelling
+    untaggedSpecBody = String::fromStr("tersus-mir 4\ndefs 4\ndef 0 struct \"Inv\" \"Inv\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 1 \"$localInvariant\" none\ndef 1 struct \"GhostSt\" \"GhostSt\" \"\" \"\" \"\" 2 1 -1 -1 -1 \"\" 1 0 0 0\ndef 2 fn \"gateClose\" \"gateClose\" \"\" \"\" \"\" 3 1 -1 -1 -1 \"\" 0 0 0 1 \"$localInvariantGen\" ident \"close\"\ndef 3 entry \"main\" \"main\" \"\" \"\" \"\" 5 1 -1 -1 -1 \"\" 0 0 0 0\nstruct \"Inv\" 1 \"v\" int\nstruct \"GhostSt\" 1 \"b\" block int\nownership 2\nowned \"Inv\" \"\" \"\" \"\" \"\" \"\" \"\" \"\"\nowned \"GhostSt\" \"\" \"\" \"\" \"\" \"\" \"\" \"\"\nfunction \"gateClose\" params 2 1 2 returns some named \"GhostSt\" 0 sizeparams 0 typeparams 0 borrowed 1 1\nfnmeta kind fn span 3 1 extern none flags 0 0 attrs 1 \"$localInvariantGen\" ident \"close\" def 2\nspec requires 0 ensures 1 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none named \"GhostSt\" 0\nlocal 1 user some \"r\" ref named \"GhostSt\" 0\nlocal 2 user some \"st\" named \"GhostSt\" 0\nblock 0\nassign 0 use move 2\nreturn\nend\nfunction \"gateClose<Int>\" params 2 1 2 returns some named \"GhostSt\" 0 sizeparams 0 typeparams 0 borrowed 1 1\nfnmeta kind fn span 4 1 extern none flags 0 0 attrs 0\nspec requires 2 ensures 3 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none named \"GhostSt\" 0\nlocal 1 user some \"r\" ref named \"GhostSt\" 0\nlocal 2 user some \"st\" named \"GhostSt\" 0\nblock 0\nassign 0 use move 2\nreturn\nend\nmain \"main\" params 1 1 returns some named \"GhostSt\" 0 sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 5 1 extern none flags 0 0 attrs 0 def 3\nspec requires 4 ensures 5 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none named \"GhostSt\" 0\nlocal 1 user some \"st\" named \"GhostSt\" 0\nlocal 2 temp none ref named \"GhostSt\" 0\nblock 0\nassign 2 borrow 1 0\ncall const fn \"gateClose<Int>\" 2 copy 2 move 1 0 1\nblock 1\nreturn\nend\ncopies 0\nlinear 1 \"GhostSt\"\ndrops 0\nstubs 0\ndeclared 2 \"gateClose\" \"gateClose<Int>\"\nnested 0\nassumes 0\ndata 21\ntersus-ast 2 mir\nStatementsEnd\nStatementsEnd\nBlock 1\nStatementsCons 2 0\nStatementsEnd\nBlock 4\nStatementsCons 5 3\nStatementsEnd\nBlock 7\nStatementsCons 8 6\nStatementsEnd\nBlock 10\nStatementsCons 11 9\nStatementsEnd\nBlock 13\nStatementsCons 14 12\nStatementsEnd\nBlock 16\nStatementsCons 17 15\nroot 18\n");
+    utls = splitLines(&untaggedSpecBody);
+    untaggedSpecLines = size(&utls);
+    untaggedSpecWire = "program ".concatString(String::fromInt(untaggedSpecLines)).concatStr("\n").concat(&untaggedSpecBody);
+    mvUntaggedSpec = callE0Pass(e0, "pass moves\n", &untaggedSpecWire);
+    if !mvUntaggedSpec.ok || mvUntaggedSpec.code = 0 || !mvUntaggedSpec.stderr.contains("lent to this call and moved by it too") {
+        return "M4: pass moves allowed untagged gateClose<Int> (no DefEntry) to inherit gateClose close exemption by spelling: ".concatString(&mvUntaggedSpec.stderr);
+    };
+
+    return String::new();
+};
+
+fn testPhase17a(e0: &Worker) -> String ~ {
+    baseDef = emptyDefEntry();
+
+    // 1. M1: @model(sliceFromSeq) / @model(sliceGet) work on renamed non-std$core$storage$ fns
+    //    in encode (proofUserFnCall + sequencefacts::binaryProof), and untagged legacy names do not match.
+    sliceProg = noFull();
+    sliceProg.defs = [
+        DefEntry {
+            id: 0, kind: DefKind::Fn,
+            canonicalName: String::fromStr("custom$pkg$toView"),
+            displayName: String::fromStr("toView"),
+            attrs: [MirAttr { name: String::fromStr("model"), hasArg: true, arg: String::fromStr("sliceFromSeq"), isStr: false }],
+            ..clone(baseDef)
+        },
+        DefEntry {
+            id: 1, kind: DefKind::Fn,
+            canonicalName: String::fromStr("custom$pkg$readElem"),
+            displayName: String::fromStr("readElem"),
+            attrs: [MirAttr { name: String::fromStr("model"), hasArg: true, arg: String::fromStr("sliceGet"), isStr: false }],
+            ..clone(baseDef)
+        },
+        DefEntry {
+            id: 2, kind: DefKind::Fn,
+            canonicalName: String::fromStr("custom$pkg$readElem<Int>"),
+            displayName: String::fromStr("readElem"),
+            originDef: 1,
+            ..clone(baseDef)
+        },
+        DefEntry {
+            id: 3, kind: DefKind::Fn,
+            canonicalName: String::fromStr("std$core$storage$listAsSlice"),
+            displayName: String::fromStr("listAsSlice"),
+            ..clone(baseDef)
+        },
+        DefEntry {
+            id: 4, kind: DefKind::Fn,
+            canonicalName: String::fromStr("std$core$storage$sliceGetByte"),
+            displayName: String::fromStr("sliceGetByte"),
+            ..clone(baseDef)
+        }
+    ];
+    stSlice = protocolStorageOf(&sliceProg);
+    sToView = String::fromStr("custom$pkg$toView");
+    sToViewInt = String::fromStr("custom$pkg$toView<Int>");
+    sReadElem = String::fromStr("custom$pkg$readElem");
+    sReadElemInt = String::fromStr("custom$pkg$readElem<Int>");
+    sLegView = String::fromStr("std$core$storage$listAsSlice");
+    sLegGet = String::fromStr("std$core$storage$sliceGetByte");
+    if !isSliceFromSeqFn(&stSlice, &sToView)
+        || !isSliceFromSeqFn(&stSlice, &sToViewInt)
+        || !isSliceGetFn(&stSlice, &sReadElem)
+        || !isSliceGetFn(&stSlice, &sReadElemInt) {
+        return String::fromStr("Phase17a M1: @model(sliceFromSeq)/(sliceGet) did not match renamed fns");
+    };
+    if isSliceFromSeqFn(&stSlice, &sLegView)
+        || isSliceGetFn(&stSlice, &sLegGet) {
+        return String::fromStr("Phase17a M1: untagged std$core$storage$ names falsely matched without @model");
+    };
+
+    encArena = [
+        AstNode::Name { value: AstName::End },
+        AstNode::Name { value: AstName::Part { text: String::fromStr("xs"), tail: 0 } },
+        AstNode::Proof { value: AstProof::ATerm { n: 1 } },
+        AstNode::Name { value: AstName::Part { text: String::fromStr("i"), tail: 0 } },
+        AstNode::Proof { value: AstProof::ATerm { n: 3 } },
+        AstNode::Name { value: AstName::Part { text: String::fromStr("readElem"), tail: 0 } },
+        AstNode::Proof { value: AstProof::ATerm { n: 5 } },
+        AstNode::Proofs { value: AstProofs::End },
+        AstNode::Proofs { value: AstProofs::Cons { head: 4, tail: 7 } },
+        AstNode::Proofs { value: AstProofs::Cons { head: 2, tail: 8 } },
+        AstNode::Proof { value: AstProof::FApp { f: 6, xs: 9 } },
+        AstNode::Name { value: AstName::Part { text: String::fromStr("std$core$storage$sliceGetByte"), tail: 0 } },
+        AstNode::Proof { value: AstProof::ATerm { n: 11 } },
+        AstNode::Proof { value: AstProof::FApp { f: 12, xs: 9 } }
+    ];
+    let penv = ruleProgramEnv(encArena, HashMap::new());
+    penv.storage = stSlice;
+    splitEnv = ownSplitEnv([
+        EnvEntry { name: String::fromStr("xs"), value: mirRow("copy 1") },
+        EnvEntry { name: String::fromStr("i"), value: mirRow("copy 2") },
+        EnvEntry { name: String::fromStr("readElem"), value: mirRow("const fn \"custom$pkg$readElem<Int>\"") },
+        EnvEntry { name: String::fromStr("toView"), value: mirRow("const fn \"custom$pkg$toView<Int>\"") }
+    ]);
+    let noExtra: List<AstNode> = [];
+    bpRenamed = binaryProof(&penv, &splitEnv, &noExtra, 10, true);
+    if !bpRenamed.primitive.eqStr("Get") || size(&bpRenamed.args) != 2 {
+        return String::fromStr("Phase17a M1: binaryProof did not recognize renamed @model(sliceGet) fn");
+    };
+    bpPhys = binaryProof(&penv, &splitEnv, &noExtra, 10, false);
+    if bpPhys.primitive.eqStr("Get") {
+        return String::fromStr("Phase17a M1: binaryProof matched @model(sliceGet) in physical mode");
+    };
+    bpLegacy = binaryProof(&penv, &splitEnv, &noExtra, 13, true);
+    if bpLegacy.primitive.eqStr("Get") {
+        return String::fromStr("Phase17a M1: binaryProof matched untagged std$core$storage$sliceGetByte");
+    };
+
+    bState0 = emptyBuildWithLocals(10);
+    viewIds = [2];
+    viewRes = proofUserFnCall(&penv, [], &splitEnv, &sToViewInt, &viewIds, bState0);
+    if !viewRes.ok || size(&viewRes.steps) != 0 || !(viewRes.value is ValueRef::Local) || (viewRes.value as ValueRef::Local).local != 1 {
+        return String::fromStr("Phase17a M1: proofUserFnCall did not fold renamed @model(sliceFromSeq) to arg operand");
+    };
+    getIds = [2, 4];
+    getRes = proofUserFnCall(&penv, [], &splitEnv, &sReadElemInt, &getIds, emptyBuildWithLocals(10));
+    if !getRes.ok || size(&getRes.steps) != 1 || !(get(&getRes.steps, 0).step is ExecutionStep::ApplyFresh)
+        || !isBuiltinFn((get(&getRes.steps, 0).step as ExecutionStep::ApplyFresh).function, ValidatorBuiltin::Get) {
+        return String::fromStr("Phase17a M1: proofUserFnCall did not lower renamed @model(sliceGet) to ValidatorBuiltin::Get");
+    };
+    legRes = proofUserFnCall(&penv, [], &splitEnv, &sLegGet, &getIds, emptyBuildWithLocals(10));
+    if legRes.ok && size(&legRes.steps) > 0 && (get(&legRes.steps, 0).step is ExecutionStep::ApplyFresh)
+        && isBuiltinFn((get(&legRes.steps, 0).step as ExecutionStep::ApplyFresh).function, ValidatorBuiltin::Get) {
+        return String::fromStr("Phase17a M1: proofUserFnCall falsely lowered untagged std$core$storage$sliceGetByte to Get");
+    };
+
+    // 2. M6: 2-arg Box<Array<Int, 4>, System> and Box<Array<Int, 4>, Arena> recognized by
+    //    namedBoxAt and listImage / storageImagesWith (reachability/prune),
+    //    and malformed/truncated Box token sequences are rejected.
+    myBoxName = String::fromStr("MyBox");
+    myListName = String::fromStr("MyList");
+    box1 = mirRow("named \"MyBox\" 1 type array int c 4");
+    box2Sys = mirRow("named \"MyBox\" 2 type array int c 4 region rsys");
+    box2Arena = mirRow("named \"MyBox\" 2 type array int c 4 region rkind \"Arena\"");
+    box2Bad = mirRow("named \"MyBox\" 2 type array int c 4 type int");
+    boxTrunc1 = mirRow("named \"MyBox\" 1 type");
+    boxTruncArr = mirRow("named \"MyBox\" 1 type array int");
+    boxTruncReg = mirRow("named \"MyBox\" 2 type array int c 4 region");
+    boxTruncRegKind = mirRow("named \"MyBox\" 2 type array int c 4 region rkind");
+    if namedBoxAt(&box1, 0, &myBoxName) != 4
+        || namedBoxAt(&box2Sys, 0, &myBoxName) != 4
+        || namedBoxAt(&box2Arena, 0, &myBoxName) != 4
+        || namedBoxAt(&box2Bad, 0, &myBoxName) >= 0
+        || namedBoxAt(&boxTrunc1, 0, &myBoxName) >= 0
+        || namedBoxAt(&boxTruncArr, 0, &myBoxName) >= 0
+        || namedBoxAt(&boxTruncReg, 0, &myBoxName) >= 0
+        || namedBoxAt(&boxTruncRegKind, 0, &myBoxName) >= 0 {
+        return String::fromStr("Phase17a M6: namedBoxAt mismatch on 1-arg / 2-arg region / malformed Box");
+    };
+    if listImage(&box1, 0, &myListName, &myBoxName) != mirRow("named \"MyList\" 1 type int")
+        || listImage(&box2Sys, 0, &myListName, &myBoxName) != mirRow("named \"MyList\" 2 type int region rsys")
+        || listImage(&box2Arena, 0, &myListName, &myBoxName) != mirRow("named \"MyList\" 2 type int region rkind \"Arena\"")
+        || listImage(&box2Bad, 0, &myListName, &myBoxName) != box2Bad {
+        return String::fromStr("Phase17a M6: listImage failed on 2-arg region-parameterized Box<Array<Int, 4>, r>");
+    };
+    reachProg = noFull();
+    reachProg.defs = [
+        DefEntry { id: 0, kind: DefKind::Struct, canonicalName: clone(myListName), displayName: clone(myListName), langItem: Option::Some { value: LangItem::ListLiteral }, ..clone(baseDef) },
+        DefEntry { id: 1, kind: DefKind::Struct, canonicalName: clone(myBoxName), displayName: clone(myBoxName), langItem: Option::Some { value: LangItem::Box }, ..clone(baseDef) }
+    ];
+    rIdx = buildReachIndex(&reachProg);
+    imgsSys = storageImagesWith(&rIdx, &box2Sys, 0);
+    hasMyListInt = false;
+    for nm in &imgsSys { if nm.eqStr("MyList<Int>") { hasMyListInt = true; }; };
+    if !hasMyListInt {
+        return String::fromStr("Phase17a M6: storageImagesWith did not keep MyList<Int> for Box<Array<Int, 4>, System>");
+    };
+    imgsArena = storageImagesWith(&rIdx, &box2Arena, 0);
+    hasMyListArena = false;
+    for nm in &imgsArena { if nm.eqStr("MyList<Int, Arena>") { hasMyListArena = true; }; };
+    if !hasMyListArena {
+        return String::fromStr("Phase17a M6: storageImagesWith did not keep MyList<Int, Arena> for Box<Array<Int, 4>, Arena>");
+    };
+
+    // 3a. M3 unit check: Region-parameterized non-List container (real `generic` syntax, 2-field MySlab<T, r>
+    //     with Block<T, r>) in mono/types propagates element clone region without (Addr, Int, Int) layout,
+    //     while coincidental FakeTriple with (Addr, Int, Int) and no Block does not.
+    rawGens = [
+        FullRecord { name: String::fromStr("MySlab"), defId: 0, tokens: mirRow("generic \"MySlab\" 2 \"T\" type \"@r\" region 3 \"ptr\" addr param \"T\" type \"count\" int \"blk\" blockr param \"T\" type rparam \"r\"") },
+        FullRecord { name: String::fromStr("FakeTriple"), defId: 1, tokens: mirRow("generic \"FakeTriple\" 1 \"T\" type 3 \"p\" addr param \"T\" type \"a\" int \"b\" int") },
+        FullRecord { name: String::fromStr("Item"), defId: 2, tokens: mirRow("generic \"Item\" 1 \"@r\" region 1 \"x\" int") }
+    ];
+    erasedGens = monoEraseGenerics(&rawGens);
+    let emptyRecs: List<FullRecord> = [];
+    let emptyDefs: List<DefEntry> = [];
+    itemCloneFn = FullFunction {
+        defId: 0 - 1,
+        header: mirRow("function \"<Item as Clone>::clone\" params 1 1 returns some named \"Item\" 1 region rparam \"r\" sizeparams 1 \"@r\" typeparams 0 borrowed 0"),
+        meta: defaultFnMeta(FnKind::TraitImpl),
+        spec: [], env: [],
+        locals: [
+            FullRecord { name: String::fromStr("0"), defId: 0 - 1, tokens: mirRow("local 0 return none named \"Item\" 1 region rparam \"r\"") },
+            FullRecord { name: String::fromStr("1"), defId: 0 - 1, tokens: mirRow("local 1 user some \"self\" named \"Item\" 1 region rparam \"r\"") }
+        ],
+        loops: [], blocks: []
+    };
+    genFns = [itemCloneFn];
+    let genFnIdx: HashMap<String, Int> = HashMap::new();
+    genFnIdx.insert(String::fromStr("<Item as Clone>::clone"), 0);
+    ownRows = [
+        FullRecord { name: String::fromStr("Item"), defId: 2, tokens: mirRow("owned \"Item\" \"\" \"\" \"\" \"Clone\" \"<Item as Clone>::clone\" \"\" \"\"") }
+    ];
+    let emptySkip: HashSet<String> = HashSet::new();
+    let emptyTrailer: List<List<Token>> = [];
+    dCtx = monoBuildDropCtx(&emptyDefs, &erasedGens, &emptyRecs, &rawGens, &emptyRecs, &emptyRecs, &ownRows, &genFns, &genFnIdx, &emptySkip, &emptyTrailer);
+    fLocs = [
+        FullRecord { name: String::fromStr("1"), defId: 0 - 1, tokens: mirRow("local 1 user some \"ar1\" named \"Arena\" 0") },
+        FullRecord { name: String::fromStr("2"), defId: 0 - 1, tokens: mirRow("local 2 user some \"ar2\" named \"Arena\" 0") }
+    ];
+    slabLocal = mirRow("local 3 user some \"s\" named \"MySlab\" 2 type named \"Item\" 1 region rlocal 1 \"ar1\" region rlocal 2 \"ar2\"");
+    fakeLocal = mirRow("local 4 user some \"f\" named \"FakeTriple\" 1 type named \"Item\" 1 region rlocal 1 \"ar1\"");
+    fnCaller = String::fromStr("main");
+    noBase = String::new();
+    slabTag = monoDropSlotTag(&slabLocal, &fLocs, &dCtx, &fnCaller, &noBase);
+    if !slabTag.eqStr("~ar1") {
+        return "Phase17a M3: MySlab<Item<ar1>, ar2> did not propagate ~ar1 via Block<T, r>, got: ".concatString(&slabTag);
+    };
+    fakeTag = monoDropSlotTag(&fakeLocal, &fLocs, &dCtx, &fnCaller, &noBase);
+    if !fakeTag.eqStr("") {
+        return "Phase17a M3: FakeTriple (Addr,Int,Int) without Block falsely propagated clone region: ".concatString(&fakeTag);
+    };
+
+    // 3b. M3 end-to-end erasure -> wire -> mono regression:
+    //     Pass MySlab<Item<ar1>, ar2> + MySlab<Int, ar2> (real `generic` syntax + pure bulk-free Drop on MySlab +
+    //     non-elidable Drop/Clone on Item + two same-kind BulkFree Arena handles ar1/ar2) through
+    //     completeErasedInstancesProgram (scrubs Block<T, r>!) -> writeFull -> fullAt -> monomorphize.
+    //     Verify: (i) blockr is scrubbed from generics, (ii) genericownedelem survives wire round-trip,
+    //     (iii) mono tags s1 as "s1@ar2~ar1" (drop NOT elided + clone region ar1 preserved) and s2 as "s2" (drop elided).
+    e2eSlabWire = String::fromStr("tersus-mir 4\ndefs 12\ndef 0 trait \"Alloc\" \"Alloc\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0 lang allocator\ndef 1 trait \"BulkFree\" \"BulkFree\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0 lang bulk_free\ndef 2 struct \"Arena\" \"Arena\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0\ndef 3 trait_impl \"<Arena as BulkFree>::marker\" \"marker\" \"\" \"\" \"\" 1 1 2 1 -1 \"\" 0 0 0 0\ndef 4 trait_impl \"<Arena as Alloc>::free\" \"free\" \"\" \"\" \"\" 1 1 2 0 -1 \"\" 0 0 0 0\ndef 5 struct \"MySlab\" \"MySlab\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 1 0 0\ndef 6 struct \"Item\" \"Item\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 1 0 0\ndef 7 fn \"<MySlab as Drop>::drop\" \"drop\" \"\" \"\" \"\" 1 1 5 -1 -1 \"\" 0 1 0 0\ndef 8 fn \"<Item as Drop>::drop\" \"drop\" \"\" \"\" \"\" 1 1 6 -1 -1 \"\" 0 1 0 0\ndef 9 fn \"<Item as Clone>::clone\" \"clone\" \"\" \"\" \"\" 1 1 6 -1 -1 \"\" 0 1 0 0\ndef 10 entry \"main\" \"main\" \"\" \"\" \"\" 2 1 -1 -1 -1 \"\" 0 0 0 0\ndef 11 struct \"FakeTriple\" \"FakeTriple\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 1 0 0\nstruct \"Arena\" 1 \"id\" int\ngeneric \"FakeTriple\" 1 \"T\" type 3 \"p\" addr param \"T\" type \"a\" int \"b\" int\ngeneric \"Item\" 1 \"@r\" region 1 \"x\" int\ngeneric \"MySlab\" 2 \"T\" type \"@r\" region 3 \"ptr\" addr param \"T\" type \"count\" int \"blk\" blockr param \"T\" type rparam \"r\"\nownership 4\nowned \"Arena\" \"\" \"\" \"\" \"\" \"\" \"\" \"\"\nowned \"FakeTriple\" \"\" \"\" \"\" \"\" \"\" \"\" \"\"\nowned \"Item\" \"\" \"Drop\" \"<Item as Drop>::drop\" \"Clone\" \"<Item as Clone>::clone\" \"\" \"\"\nowned \"MySlab\" \"\" \"Drop\" \"<MySlab as Drop>::drop\" \"\" \"\" \"\" \"\"\nfunction \"<Arena as Alloc>::free\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind trait_impl span 1 1 extern none flags 0 0 attrs 0 def 4\nspec requires 0 ensures 1 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none int\nlocal 1 user some \"p\" int\nblock 0\nassign 0 use const int 0\nreturn\nend\nfunction \"<Item as Clone>::clone\" params 1 1 returns some named \"Item\" 1 region rparam \"r\" sizeparams 1 \"@r\" typeparams 0 borrowed 0\nfnmeta kind fn span 1 1 extern none flags 0 0 attrs 0 def 9\nspec requires 2 ensures 3 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none named \"Item\" 1 region rparam \"r\"\nlocal 1 user some \"self\" named \"Item\" 1 region rparam \"r\"\nblock 0\nassign 0 use copy 1\nreturn\nend\nfunction \"<Item as Drop>::drop\" params 1 1 returns some int sizeparams 1 \"@r\" typeparams 0 borrowed 0\nfnmeta kind fn span 1 1 extern none flags 0 0 attrs 0 def 8\nspec requires 4 ensures 5 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none int\nlocal 1 user some \"self\" named \"Item\" 1 region rparam \"r\"\nblock 0\nassign 0 use const int 1\nreturn\nend\nfunction \"<MySlab as Drop>::drop\" params 1 1 returns some int sizeparams 1 \"@r\" typeparams 1 \"T\" borrowed 0\nfnmeta kind fn span 1 1 extern none flags 0 0 attrs 0 def 7\nspec requires 6 ensures 7 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none int\nlocal 1 user some \"self\" named \"MySlab\" 2 type param \"T\" type region rparam \"r\"\nblock 0\ncall const fn \"<@r as Alloc>::free\" 1 const int 0 0 1\nblock 1\nreturn\nend\nmain \"main\" params 2 1 2 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 2 1 extern none flags 0 0 attrs 0 def 10\nspec requires 8 ensures 9 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none int\nlocal 1 user some \"ar1\" named \"Arena\" 0\nlocal 2 user some \"ar2\" named \"Arena\" 0\nlocal 3 user some \"s1\" named \"MySlab\" 2 type named \"Item\" 1 region rlocal 1 \"ar1\" region rlocal 2 \"ar2\"\nlocal 4 user some \"s2\" named \"MySlab\" 2 type int region rlocal 2 \"ar2\"\nlocal 5 user some \"ft\" named \"FakeTriple\" 1 type named \"Item\" 1 region rlocal 1 \"ar1\"\nblock 0\nassign 0 use const int 0\nreturn\nend\ncopies 0\nlinear 0\ndrops 0\nstubs 0\ndeclared 0\nnested 0\nassumes 0\ndata 33\ntersus-ast 2 mir\nStatementsEnd\nStatementsEnd\nBlock 1\nStatementsCons 2 0\nStatementsEnd\nBlock 4\nStatementsCons 5 3\nStatementsEnd\nBlock 7\nStatementsCons 8 6\nStatementsEnd\nBlock 10\nStatementsCons 11 9\nStatementsEnd\nBlock 13\nStatementsCons 14 12\nStatementsEnd\nBlock 16\nStatementsCons 17 15\nStatementsEnd\nBlock 19\nStatementsCons 20 18\nStatementsEnd\nBlock 22\nStatementsCons 23 21\nStatementsEnd\nBlock 25\nStatementsCons 26 24\nStatementsEnd\nBlock 28\nStatementsCons 29 27\nroot 30\n");
+    e2eRows = tokenizeMirText(&e2eSlabWire);
+    e2eParsed = fullAt(&e2eRows);
+    if e2eParsed.out is Option::None { return String::fromStr("Phase17a M3 e2e: fullAt failed on e2eSlabWire"); };
+    e2eScrubbed = completeErasedInstancesProgram((e2eParsed.out as Option::Some).value);
+    if size(&e2eScrubbed.ownedElems) != 1 || !get(&e2eScrubbed.ownedElems, 0).name.eqStr("MySlab") {
+        return String::fromStr("Phase17a M3 e2e: completeErasedInstancesProgram did not preserve ownedElems for MySlab");
+    };
+    e2eCur = Cursor::new([]);
+    e2eOut = outputFull(&e2eScrubbed);
+    e2eWr = writeFull(&mut e2eCur, &e2eOut);
+    if e2eWr is Result::Err { return String::fromStr("Phase17a M3 e2e: writeFull failed on scrubbed program"); };
+    e2eText = String::fromBytes(e2eCur.intoInner());
+    if e2eText.contains("blockr") || !e2eText.contains("genericownedelem \"MySlab\"") {
+        return String::fromStr("Phase17a M3 e2e: scrubbed wire did not strip blockr or preserve genericownedelem");
+    };
+    e2eRtRows = tokenizeMirText(&e2eText);
+    e2eRtParsed = fullAt(&e2eRtRows);
+    if e2eRtParsed.out is Option::None { return String::fromStr("Phase17a M3 e2e: fullAt failed on round-tripped genericownedelem wire"); };
+    e2eMono = monomorphize((e2eRtParsed.out as Option::Some).value);
+    if !e2eMono.ok { return "Phase17a M3 e2e: monomorphize failed: ".concatString(&e2eMono.error); };
+    s1TagFound = String::new();
+    s2TagFound = String::new();
+    ftTagFound = String::new();
+    for lr in &e2eMono.program.entry.locals {
+        if wordIs(&lr.tokens, 1, "3") && wordIs(&lr.tokens, 3, "some") { s1TagFound = textAt(&lr.tokens, 4); };
+        if wordIs(&lr.tokens, 1, "4") && wordIs(&lr.tokens, 3, "some") { s2TagFound = textAt(&lr.tokens, 4); };
+        if wordIs(&lr.tokens, 1, "5") && wordIs(&lr.tokens, 3, "some") { ftTagFound = textAt(&lr.tokens, 4); };
+    };
+    if !s1TagFound.eqStr("s1@ar2~ar1") {
+        return "Phase17a M3 e2e: expected s1@ar2~ar1 after backend erasure + mono, got: ".concatString(&s1TagFound);
+    };
+    if !s2TagFound.eqStr("s2") {
+        return "Phase17a M3 e2e: expected s2 (elided pure bulk-free drop), got: ".concatString(&s2TagFound);
+    };
+    if !ftTagFound.eqStr("ft") {
+        return "Phase17a M3 e2e: expected untagged ft for coincidental FakeTriple, got: ".concatString(&ftTagFound);
+    };
+
+    // 4. M1 (SystemAllocator via DefTable in normalizeProjTypeWithSys) + M15 (opt/arith structural slots)
+    sysDefs = [
+        DefEntry { id: 0, kind: DefKind::Struct, canonicalName: String::fromStr("MySysAlloc"), displayName: String::fromStr("MySysAlloc"), langItem: Option::Some { value: LangItem::SystemAllocator }, ..clone(baseDef) }
+    ];
+    mySysName = defNameByLangItem(&sysDefs, LangItem::SystemAllocator);
+    gatAssoc = [
+        FullRecord { name: String::fromStr("F|Tr|Slab"), defId: 0 - 1, tokens: mirRow("assoctypegat \"F|Tr|Slab\" \"Tr\" \"Slab\" named \"F\" 0 1 \"@a\" named \"MyList\" 2 type int region rparam \"a\"") }
+    ];
+    projMySys = mirRow("proj named \"F\" 0 \"Tr\" -1 0 \"Slab\" 1 type named \"MySysAlloc\" 0");
+    normMySys = normalizeProjTypeWithSys(&projMySys, &gatAssoc, &mySysName, 64);
+    if normMySys != mirRow("named \"MyList\" 2 type int region rsys") {
+        return String::fromStr("Phase17a M1: normalizeProjTypeWithSys did not match LangItem::SystemAllocator");
+    };
+    projUntaggedSys = mirRow("proj named \"F\" 0 \"Tr\" -1 0 \"Slab\" 1 type named \"System\" 0");
+    normUntagged = normalizeProjTypeWithSys(&projUntaggedSys, &gatAssoc, &mySysName, 64);
+    if normUntagged = mirRow("named \"MyList\" 2 type int region rsys") {
+        return String::fromStr("Phase17a M1: normalizeProjTypeWithSys falsely matched untagged System");
+    };
+
+    // M15 opt/arith: model-valid @model(sequence) (addr, len, cap, blk) and @model(slice) (addr, len, blk) get
+    // non-negative ranges by structural runtime slot (ignoring ghost Block/&Block), while untagged FakeSeq does not.
+    optModelMir = String::fromStr("tersus-mir 1\ndefs 4\ndef 0 struct \"MySeq\" \"MySeq\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 1 \"model\" ident \"sequence\"\ndef 1 struct \"MySlice\" \"MySlice\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 1 \"model\" ident \"slice\"\ndef 2 struct \"FakeSeq\" \"FakeSeq\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0\ndef 3 entry \"main\" \"main\" \"\" \"\" \"\" 2 1 -1 -1 -1 \"\" 0 0 0 0\nstruct \"MySeq\" 4 \"addr\" addr int \"len\" int \"cap\" int \"blk\" block int\nstruct \"MySlice\" 3 \"addr\" addr int \"len\" int \"blk\" ref block int\nstruct \"FakeSeq\" 3 \"addr\" addr int \"len\" int \"cap\" int\nownership 3\nowned \"MySeq\" \"\" \"\" \"\" \"\" \"\" \"\" \"\"\nowned \"MySlice\" \"\" \"\" \"\" \"\" \"\" \"\" \"\"\nowned \"FakeSeq\" \"\" \"\" \"\" \"\" \"\" \"\" \"\"\nmain \"main\" params 2 1 2 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 2 1 extern none flags 0 0 attrs 0 def 3\nlocal 0 return none int\nlocal 1 user some \"s\" named \"MySeq\" 0\nlocal 2 user some \"v\" named \"MySlice\" 0\nlocal 3 temp none int\nlocal 4 temp none int\nlocal 5 temp none int\nblock 0\nassign 3 readfield copy 1 \"MySeq\" \"len\"\nassign 4 readfield copy 2 \"MySlice\" \"len\"\nassign 5 binary sub copy 3 copy 4\nassign 0 use copy 5\nreturn\nend\n");
+    optRows = tokenizeMirText(&optModelMir);
+    optParsed = programAt(&optRows);
+    if optParsed.out is Option::None { return String::fromStr("Phase17a M15: programAt failed on optModelMir"); };
+    optProg = (optParsed.out as Option::Some).value;
+    nMySeq = String::fromStr("MySeq");
+    nMySlice = String::fromStr("MySlice");
+    nFakeSeq = String::fromStr("FakeSeq");
+    fAddr = String::fromStr("addr");
+    fLen = String::fromStr("len");
+    fCap = String::fromStr("cap");
+    fBlk = String::fromStr("blk");
+    if !isNonNegModelSlot(&optProg, &nMySeq, &fLen)
+        || !isNonNegModelSlot(&optProg, &nMySeq, &fCap)
+        || isNonNegModelSlot(&optProg, &nMySeq, &fAddr)
+        || isNonNegModelSlot(&optProg, &nMySeq, &fBlk)
+        || !isNonNegModelSlot(&optProg, &nMySlice, &fLen)
+        || isNonNegModelSlot(&optProg, &nMySlice, &fAddr)
+        || isNonNegModelSlot(&optProg, &nMySlice, &fBlk)
+        || isNonNegModelSlot(&optProg, &nFakeSeq, &fLen)
+        || isNonNegModelSlot(&optProg, &nFakeSeq, &fCap) {
+        return String::fromStr("Phase17a M15: isNonNegModelSlot mismatch on @model(sequence)/@model(slice) vs FakeSeq");
+    };
+    optEmitMir = String::fromStr("tersus-mir 1\ndefs 3\ndef 0 struct \"MySeq\" \"MySeq\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 1 \"model\" ident \"sequence\"\ndef 1 struct \"MySlice\" \"MySlice\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 1 \"model\" ident \"slice\"\ndef 2 entry \"main\" \"main\" \"\" \"\" \"\" 2 1 -1 -1 -1 \"\" 0 0 0 0\nstruct \"MySeq\" 3 \"addr\" addr int \"len\" int \"cap\" int\nstruct \"MySlice\" 2 \"addr\" addr int \"len\" int\nownership 2\nowned \"MySeq\" \"\" \"\" \"\" \"\" \"\" \"\" \"\"\nowned \"MySlice\" \"\" \"\" \"\" \"\" \"\" \"\" \"\"\nmain \"main\" params 2 1 2 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 2 1 extern none flags 0 0 attrs 0 def 2\nlocal 0 return none int\nlocal 1 user some \"s\" named \"MySeq\" 0\nlocal 2 user some \"v\" named \"MySlice\" 0\nlocal 3 temp none int\nlocal 4 temp none int\nlocal 5 temp none int\nblock 0\nassign 3 readfield copy 1 \"MySeq\" \"len\"\nassign 4 readfield copy 2 \"MySlice\" \"len\"\nassign 5 binary sub copy 3 copy 4\nassign 0 use copy 5\nreturn\nend\n");
+    optVerRes = callE0Pass(e0, "pass verify\n", &optEmitMir);
+    if !optVerRes.ok || optVerRes.code != 0 {
+        return "Phase17a M15: pass verify failed on optEmitMir: ".concatString(&optVerRes.stderr);
+    };
+    optEmitRes = callE0Pass(e0, "pass emit\n", &optEmitMir);
+    if !optEmitRes.ok || optEmitRes.code != 0 || !optEmitRes.stdout.contains("sub nsw i64") || optEmitRes.stdout.contains("call {i64, i1} @llvm.ssub.with.overflow") {
+        return "Phase17a M15: pass emit did not optimize @model(sequence)/@model(slice) sub to sub nsw: ".concatString(&optEmitRes.stderr);
+    };
+
+    return String::new();
+};
+
+fn testSendClosureOnceMir(e0: &Worker, bin: &String) -> String ~ {
+    forward = String::fromStr("tersus-mir 1\nstorage \"\" \"\"\nownership 0\nfunction \"forwardJob\" params 1 1 returns some sendclosureonce fn 0 int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind fn span 1 1 extern none flags 0 0 attrs 0\nlocal 0 return none sendclosureonce fn 0 int\nlocal 1 user some \"job\" sendclosureonce fn 0 int\nblock 0\nassign 0 use move 1\nreturn\nend\nmain \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 1 1 extern none flags 0 0 attrs 0\nlocal 0 return none int\nblock 0\nassign 0 use const int 0\nreturn\nend\n");
+    valid = callE0Pass(e0, "pass verify\n", &forward);
+    if !valid.ok || valid.code != 0 {
+        return "MIR verify refused a same-mode worker box move: ".concatString(&valid.stderr);
+    };
+    mixed = replaceFirst(&forward, String::fromStr("\"job\" sendclosureonce"), String::fromStr("\"job\" closureonce"));
+    invalid = callE0Pass(e0, "pass verify\n", &mixed);
+    if !invalid.ok || invalid.code != 1 || !invalid.stderr.contains("is ill typed") {
+        return "MIR verify did not reject the mode mismatch: ".concatString(&invalid.stderr);
+    };
+
+    dupe = replaceFirst(&forward, String::fromStr("local 1 user some \"job\" sendclosureonce fn 0 int"), String::fromStr("local 1 user some \"job\" sendclosureonce fn 0 int\nlocal 1 temp none int"));
+    for passHdr in ["pass verify\n", "pass emit\n"] {
+        dup = callE0Pass(e0, passHdr, &dupe);
+        if !dup.ok || dup.code = 0 || !dup.stderr.contains("duplicate local id") {
+            return "duplicate MIR local did not fail at ingress: ".concatString(&dup.stderr);
+        };
+    };
+
+    erased = String::fromStr("tersus-mir 1\nstorage \"\" \"\"\nownership 0\nfunction \"runJob\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind fn span 1 1 extern none flags 0 0 attrs 0\nlocal 0 return none int\nlocal 1 user some \"capture\" int\nblock 0\nassign 0 use copy 1\nreturn\nend\nmain \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 1 1 extern none flags 0 0 attrs 0\nlocal 0 return none int\nlocal 1 temp none int\nlocal 2 temp none sendclosureonce fn 0 int\nblock 0\nassign 1 use const int 0\nassign 2 packclosure move 1 const fn \"runJob\"\nassign 0 use const int 0\nreturn\nend\n");
+    plain = replaceFirst(&erased, String::fromStr("sendclosureonce"), String::fromStr("closureonce"));
+    legacy = callE0Pass(e0, "pass verify\n", &plain);
+    unqualified = callE0Pass(e0, "pass verify\n", &erased);
+    if !legacy.ok || legacy.code != 0 || !unqualified.ok || unqualified.code != 2 || !unqualified.stderr.contains("boxed capture effects require source provenance") {
+        return "MIR verify did not distinguish an unqualified worker pack from an ordinary pack: ".concatString(&legacy.stderr).concat(&unqualified.stderr);
+    };
+
+    bareEmit = callE0Pass(e0, "pass emit\n", &erased);
+    if !bareEmit.ok || bareEmit.code = 0 || !bareEmit.stderr.contains("boxed capture effects require source provenance") {
+        return "bare MIR emit admitted a worker pack without a capture check: ".concatString(&bareEmit.stderr);
+    };
+
+    bodiesArgs = [String::fromStr("__tersus_em"), String::fromStr("bodies")];
+    bareBodies = execMemfd(bin, &bodiesArgs, &erased, true);
+    if !bareBodies.ok || !trimAscii(&bareBodies.stdout).eqStr("1") || !bareBodies.stderr.contains("boxed capture effects require source provenance") {
+        return "bare MIR bodies admitted a worker pack without a capture check: ".concatString(&bareBodies.stderr);
+    };
+    for placement in ["peek 2 packclosure", "assignref 2 0 packclosure"] {
+        invalidPlacement = replaceFirst(&erased, String::fromStr("assign 2 packclosure"), placement.toString());
+        misplaced = callE0Pass(e0, "pass emit\n", &invalidPlacement);
+        if !misplaced.ok || misplaced.code = 0 || !misplaced.stderr.contains("packclosure needs an assignment to a local") {
+            return "bare MIR emit failed to reject misplaced pack: ".concatString(&misplaced.stderr);
+        };
+    };
+
+    pack = String::fromStr("tersus-mir 4\nownership 0\nshared 1 \"pick\" const fn \"pick\"\nfunction \"pick\" params 2 1 2 returns some param \"T\" type sizeparams 0 typeparams 1 \"T\" borrowed 0\nfnmeta kind fn span 1 1 extern none flags 0 0 attrs 0\nspec requires 0 ensures 1 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none param \"T\" type\nlocal 1 user some \"capture\" int\nlocal 2 user some \"value\" param \"T\" type\nblock 0\nassign 0 use move 2\nreturn\nend\nmain \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 0 0 extern none flags 0 0 attrs 0\nspec requires 2 ensures 3 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none int\nlocal 1 temp none int\nlocal 2 temp none sendclosureonce fn 1 bool bool\nblock 0\nassign 1 use const int 0\nassign 2 packclosure move 1 const fn \"pick\"\nassign 0 use const int 0\nreturn\nend\ncopies 0\nlinear 0\ndrops 0\nstubs 0\ndeclared 1 \"pick\"\nnested 0\nassumes 0\ndata 15\ntersus-ast 2 mir\nStatementsEnd\nStatementsEnd\nBlock 1\nStatementsCons 2 0\nStatementsEnd\nBlock 4\nStatementsCons 5 3\nStatementsEnd\nBlock 7\nStatementsCons 8 6\nStatementsEnd\nBlock 10\nStatementsCons 11 9\nroot 12\n");
+    // T occurs in the boxed signature but not the environment. Int would not distinguish a fallback.
+    mono = callE0Pass(e0, "pass mono\n", &pack);
+    if !mono.ok || mono.code != 0 || !mono.stdout.contains("packclosure move 1 const fn \"pick<Bool>\"") {
+        return "Runtime mono did not resolve the thunk from the worker signature: ".concatString(&mono.stderr);
+    };
+    framing = "program ".concatString(String::fromInt(size(splitLines(&pack)))).concatStr("\n");
+    valHdr = "pass validation-mono\n".concatString(&framing);
+    valView = valHdr.asStr();
+    val = callE0Pass(e0, valView, &pack);
+    if !val.ok || val.code != 0 || !val.stdout.contains("packclosure move 1 const fn \"pick<Bool>\"") {
+        return "Validation mono did not resolve the thunk from the worker signature: ".concatString(&val.stderr);
+    };
+
+    unresolved = replaceFirst(&pack, String::fromStr("local 1 temp none int"), String::fromStr("local 1 temp none param \"Missing\" type"));
+    checkHdr = "pass check-spawns\n".concatString(&framing);
+    checkView = checkHdr.asStr();
+    linkedDupe = replaceFirst(&pack, String::fromStr("local 1 temp none int"), String::fromStr("local 1 temp none int\nlocal 1 temp none bool"));
+    dupeHdr = "pass check-spawns\nprogram ".concatString(String::fromInt(size(splitLines(&linkedDupe)))).concatStr("\n");
+    dupeView = dupeHdr.asStr();
+    badLinkedDupe = callE0Pass(e0, dupeView, &linkedDupe);
+    if !badLinkedDupe.ok || badLinkedDupe.code = 0 || !badLinkedDupe.stderr.contains("moves pass could not read proof MIR") {
+        return "linked MIR text parser did not reject duplicate local records: ".concatString(&badLinkedDupe.stderr);
+    };
+    let packRows: List<List<Token>> = [];
+    for line in splitLines(&pack) { packRows.push(mirRow(line.asStr())); };
+    parsedPack = fullAt(&packRows);
+    if parsedPack.out is Option::None { return String::fromStr("could not parse direct linked MIR fixture"); };
+    directPack = clone((parsedPack.out as Option::Some).value);
+    directPack.entry.locals.push(FullRecord { name: String::fromStr("1"), defId: 0 - 1, tokens: mirRow("local 1 temp none bool") });
+    directDupe = checkSpawns(directPack);
+    if directDupe.ok || !directDupe.error.eqStr("duplicate local id") {
+        return "linked typed MIR did not reject duplicate local IDs: ".concatString(&directDupe.error);
+    };
+    refused = callE0Pass(e0, checkView, &unresolved);
+    if !refused.ok || refused.code = 0 || !refused.stderr.contains("SendClosureOnce capture type is unresolved") {
+        return "Linked MIR accepted an unresolved concrete worker capture: ".concatString(&refused.stderr);
+    };
+    symbolicSize = replaceFirst(&pack, String::fromStr("local 1 temp none int"), String::fromStr("local 1 temp none array int p \"N\""));
+    badSize = callE0Pass(e0, checkView, &symbolicSize);
+    if !badSize.ok || badSize.code = 0 || !badSize.stderr.contains("SendClosureOnce capture type is unresolved") {
+        return "Linked MIR accepted unresolved capture size: ".concatString(&badSize.stderr);
+    };
+    symbolicRegion = replaceFirst(&pack, String::fromStr("local 1 temp none int"), String::fromStr("local 1 temp none blockr int rparam \"R\""));
+    badRegion = callE0Pass(e0, checkView, &symbolicRegion);
+    if !badRegion.ok || badRegion.code = 0 || !badRegion.stderr.contains("SendClosureOnce capture type is unresolved") {
+        return "Linked MIR accepted unresolved capture region: ".concatString(&badRegion.stderr);
+    };
+    symbolicDest = replaceFirst(&pack, String::fromStr("sendclosureonce fn 1 bool bool"), String::fromStr("param \"Target\" type"));
+    badDest = callE0Pass(e0, checkView, &symbolicDest);
+    if !badDest.ok || badDest.code = 0 || !badDest.stderr.contains("packclosure destination does not declare its closure mode") {
+        return "Linked MIR accepted unresolved pack destination: ".concatString(&badDest.stderr);
+    };
+    badFused = callE0Pass(e0, "pass mono-ownership-emit verify-pack\n", &unresolved);
+    if !badFused.ok || badFused.code = 0 || !badFused.stderr.contains("SendClosureOnce capture type is unresolved") {
+        return "Fused verification did not require a resolved worker capture: ".concatString(&badFused.stderr);
+    };
+
+    nominal = replaceFirst(&pack, String::fromStr("ownership 0"), String::fromStr("struct \"Capture\" 1 \"value\" int\nownership 0"));
+    nominal = replaceFirst(&nominal, String::fromStr("local 1 temp none int"), String::fromStr("local 1 temp none named \"Capture\" 0"));
+    absentDef = callE0Pass(e0, "pass mono-ownership-emit verify-pack\n", &nominal);
+    if !absentDef.ok || absentDef.code = 0 || !absentDef.stderr.contains("SendClosureOnce capture requires definition evidence") {
+        return "Fused verification treated a field layout as capture definition evidence: ".concatString(&absentDef.stderr);
+    };
+
+    source = String::fromStr("let job: SendClosureOnce<fn() -> Int> = move fn(self) -> Int => 42; return job();\n");
+    checked = execMemfd(bin, [String::fromStr("check"), String::fromStr("-")], &source, true);
+    if !checked.ok || checked.code != 0 || !checked.stdout.eqStr("OK\n") {
+        return "source-backed check refused a concrete worker pack: ".concatString(&checked.stderr);
+    };
+    for cmd in ["owned", "mir"] {
+        args = [cmd.toString(), String::fromStr("-")];
+        cli = execMemfd(bin, &args, &source, true);
+        if !cli.ok || cli.code != 0 || !cli.stdout.contains("sendclosureonce") || !cli.stdout.contains("packclosure") {
+            return "source-backed ".concatString(cmd.toString()).concatStr(" did not print qualified owned MIR: ").concat(&cli.stderr);
+        };
+    };
+    return String::new();
+};
+
+fn nativeDirect(v: &NativeValueShape, llvm: Str<'static>) -> Bool ~ {
+    return v.pass is NativePass::Direct && (v.pass as NativePass::Direct).llvm.eqStr(llvm);
+};
+
+fn testLegacyNativeCalls(tool: &String, repo: &String) -> String ~ {
+    fixture = joinPath(repo, String::fromStr("tests/fixtures/native_call_shape.tersus"));
+    llvmArgs = [String::fromStr("--freestanding-checked"), String::fromStr("llvm"), clone(fixture)];
+    ir = execMemfd(tool, &llvmArgs, String::new(), true);
+    if !ir.ok || ir.code != 0 { return "legacy ABI llvm failed: ".concatString(&ir.stderr); };
+    expected = [
+        "define hidden [2 x i64] @\"fn.pair\"([2 x i64] ",
+        "define hidden { ptr, i64, i64 } @\"fn.keepList\"({ ptr, i64, i64 } ",
+        "define hidden ptr @\"fn.head\"(ptr readonly nonnull dereferenceable(24) align 8 ",
+        "define hidden i64 @\"fn.update\"(ptr noalias nonnull dereferenceable(8) align 8 ",
+        "call i64 @\"fn.scalar\"(i64 1, i1 true)",
+        "call { ptr, i64, i64 } @\"fn.keepList\"({ ptr, i64, i64 } "
+    ];
+    for header in &expected {
+        if !ir.stdout.contains(header) { return "legacy ABI LLVM missing: ".concat(header); };
+    };
+    scalarDef = false;
+    wideDef = false;
+    tinyDef = false;
+    emptyDef = false;
+    wideCall = false;
+    for line in splitLines(&ir.stdout) {
+        if line.startsWith("define hidden i64 @\"fn.scalar\"(i64 noundef ") && line.contains(", i1 noundef ") { scalarDef = true; };
+        if line.startsWith("define hidden void @\"fn.wide\"(ptr noalias writeonly nonnull dereferenceable(32) align 8 ")
+            && line.contains(", ptr readonly nonnull dereferenceable(32) align 8 ") { wideDef = true; };
+        if line.startsWith("define hidden void @\"fn.tiny\"(ptr noalias writeonly nonnull dereferenceable(1) align 1 ")
+            && line.contains(", ptr readonly nonnull dereferenceable(1) align 1 ") { tinyDef = true; };
+        if line.startsWith("define hidden void @\"fn.empty\"(ptr noalias writeonly nonnull ")
+            && line.contains(", ptr readonly nonnull ") && !line.contains("dereferenceable") { emptyDef = true; };
+        if line.contains("call void @\"fn.wide\"(ptr ") && line.contains(", ptr ") { wideCall = true; };
+    };
+    if !scalarDef || !wideDef || !tinyDef || !emptyDef || !wideCall {
+        return String::fromStr("legacy ABI scalar or indirect definition/call mismatch");
+    };
+    mirArgs = [String::fromStr("owned"), clone(fixture)];
+    erased = execMemfd(tool, &mirArgs, String::new(), true);
+    if !erased.ok || erased.code != 0 { return "legacy ABI erased MIR failed: ".concatString(&erased.stderr); };
+    parsed = programAt(tokenizeMirText(&erased.stdout));
+    if parsed.out is Option::None { return String::fromStr("legacy ABI erased MIR could not be read"); };
+    p = (parsed.out as Option::Some).value;
+    foundList = false;
+    for f in &p.functions {
+        if f.name.eqStr("keepList") {
+            foundList = true;
+            if size(f.params) != 1 { return String::fromStr("legacy ABI erased keepList must have one parameter"); };
+            id = get(f.params, 0);
+            let params: List<NativeParam> = [];
+            for local in &f.locals {
+                if local.id = id { params.push(NativeParam { ty: clone(local.ty), mode: NativeMode::Owned }); };
+            };
+            if size(&params) != 1 { return String::fromStr("legacy ABI erased MIR lost the keepList parameter local"); };
+            classified = nativeCallShape(&p.types, &params, Option::Some { value: clone(f.returns) });
+            if classified is Result::Err { return (classified as Result::Err).error; };
+            shape = (classified as Result::Ok).value;
+            if size(&shape.params) != 1 || !nativeDirect(get(&shape.params, 0), "{ ptr, i64, i64 }") || !(shape.result is Option::Some) {
+                return String::fromStr("erased List<Int> must pass directly without losing its pointer");
+            };
+            value = (shape.result as Option::Some).value;
+            if !nativeDirect(&value, "{ ptr, i64, i64 }") { return String::fromStr("erased List<Int> must return directly without losing its pointer"); };
+        };
+    };
+    if !foundList { return String::fromStr("legacy ABI erased MIR lost keepList"); };
+    runArgs = [String::fromStr("--freestanding-checked"), String::fromStr("run"), fixture];
+    run = execMemfd(tool, &runArgs, String::new(), true);
+    if !run.ok || run.code != 0 || !run.stdout.eqStr("605\n") {
+        return "legacy ABI runtime expected 605: ".concatString(&run.stdout).concat(&run.stderr);
+    };
+    return String::new();
+};
+fn buildInterfaceAstLines(nFields: Int) -> List<String> ~ {
+    let lines: List<String> = [String::fromStr("tersus-ast 2 interface")];
+    i = 0;
+    while i < nFields [{ affirm i >= 0; }] shrinks nFields - i {
+        if i = 0 {
+            lines.push(String::fromStr("NameEnd"));
+        } else if i = 1 {
+            lines.push(String::fromStr("NoName"));
+        } else if i = 13 || i = 14 || i = 15 || i = 18 || i = 21 || i = 22 {
+            lines.push(String::fromStr("NamesEnd"));
+        } else if i = 16 || i = 17 {
+            lines.push(String::fromStr("StatementsEnd"));
+        } else {
+            lines.push(String::fromStr("EntriesEnd"));
+        };
+        i = i + 1;
+    };
+    ifaceRow = String::fromStr("Interface");
+    j = 0;
+    while j < nFields [{ affirm j >= 0; }] shrinks nFields - j {
+        d0 = ifaceRow.pushByte(toByte(32));
+        s = String::fromInt(j);
+        d1 = ifaceRow.pushStr(&s);
+        j = j + 1;
+    };
+    lines.push(ifaceRow);
+    lines.push(String::fromStr("EntriesEnd"));
+    lines.push(String::fromStr("EntriesEnd"));
+    ownRow = String::fromStr("OwnershipInterface ")
+        .concat(String::fromInt(nFields))
+        .concatStr(" ")
+        .concat(String::fromInt(nFields + 1))
+        .concatStr(" ")
+        .concat(String::fromInt(nFields + 2));
+    lines.push(ownRow);
+    lines.push(String::fromStr("root ").concat(String::fromInt(nFields + 3)));
+    return lines;
+};
+
+// `tersus assumptions` lists the user's own assumptions: the entry module's, another module's of its package, another
+// package's and those of a package that is only named std, and none of the installed (trusted) std's.
+fn runAssumptions(binPath: &String, globals: List<String>, target: String, stdin: &String) -> ExecOut ~ {
+    args = globals;
+    args.push(String::fromStr("assumptions"));
+    args.push(target);
+    return execMemfd(binPath, &args, stdin, false);
+};
+// The `line L:C: Block::assumeRaw` lines of a source whose Block::assumeRaw calls each sit in a statement of its own line
+fn assumeRawLines(text: &String) -> String ~ {
+    out = String::new();
+    lines = splitLines(text);
+    for i in 0..size(&lines) {
+        ln = &get(lines, i);
+        if (*ln).contains("Block::assumeRaw(") {
+            col = 1;
+            indent = true;
+            for j in 0..size(&(*ln).bytes) {
+                if indent && toInt(get(&(*ln).bytes, j)) = 32 { col = col + 1; } else { indent = false; };
+            };
+            d0 = out.pushStrView("line ");
+            d1 = pushIntDigits(&mut out, i + 1);
+            d2 = out.pushStrView(":");
+            d3 = pushIntDigits(&mut out, col);
+            d4 = out.pushStrView(": Block::assumeRaw\n");
+        };
+    };
+    return out;
+};
+fn testUserAssumptions(binPath: &String, repo: &String, cacheDir: &String, workBase: &String) -> String ~ {
+    base = [String::fromStr("--repo-root"), clone(repo), String::fromStr("--cache-dir"), clone(cacheDir)];
+    rootSrc = String::fromStr("fn positive(n: Int) -> Int [{ }] [{ affirm return > 0; }] ~ {\n    if n > 0 { return n; };\n    assume false;\n    return 1;\n};\nx = positive(3);\nassume x = 3;\nreturn x;\n");
+    rRoot = runAssumptions(binPath, clone(base), String::fromStr("-"), &rootSrc);
+    if !rRoot.ok || rRoot.code != 0 || !rRoot.stdout.eqStr("line 3:5: assume\nline 7:1: assume\n") {
+        return "tersus assumptions did not list the entry module's assumes: ".concatString(&rRoot.stdout).concatStr(" / ").concat(&rRoot.stderr);
+    };
+
+    pidText = String::fromInt(id());
+    tsText = String::fromInt(monotonicMs());
+    dir = joinPath(workBase, "user-assumptions-".concatString(&pidText).concatStr("-").concat(&tsText));
+    appDir = joinPath(&dir, String::fromStr("app"));
+    utilDir = joinPath(&appDir, String::fromStr("util"));
+    vendorDir = joinPath(&dir, String::fromStr("vendor"));
+    fakeStdDir = joinPath(&dir, String::fromStr("fakestd"));
+    fakeFooDir = joinPath(&fakeStdDir, String::fromStr("foo"));
+    for d in [clone(dir), clone(appDir), clone(utilDir), clone(vendorDir), clone(fakeStdDir), clone(fakeFooDir)] { dD = ensureDir(&d); };
+    dW0 = writeFileMode(joinPath(&appDir, String::fromStr("package.tersus")), String::new(), 420);
+    dW1 = writeFileMode(joinPath(&utilDir, String::fromStr("util.tersus")), String::fromStr("axiom halfIsSmall(n) [{ affirm n >= 0; }] [{ affirm n / 2 <= n; }];\npub fn half(n: Int) -> Int [{ }] [{ affirm return >= 0; }] ~ {\n    assume n >= 0;\n    return n / 2;\n};\n"), 420);
+    dW2 = writeFileMode(joinPath(&vendorDir, String::fromStr("package.tersus")), String::new(), 420);
+    dW3 = writeFileMode(joinPath(&vendorDir, String::fromStr("vendor.tersus")), String::fromStr("pub fn positive(n: Int) -> Int [{ }] [{ affirm return > 0; }] ~ {\n    if n > 0 { return n; };\n    assume false;\n    return 1;\n};\n"), 420);
+    mainPath = joinPath(&appDir, String::fromStr("main.tersus"));
+    dW4 = writeFileMode(&mainPath, String::fromStr("import app::util { half };\nimport vendor { positive };\naxiom isFour(x) [{ }] [{ affirm x = 4; }];\nx = half(8);\nassume x = 4 && x > 0;\nreturn positive(x);\n"), 420);
+    dW5 = writeFileMode(joinPath(&fakeStdDir, String::fromStr("package.tersus")), String::fromStr("noPrelude = true;\n"), 420);
+    dW6 = writeFileMode(joinPath(&fakeFooDir, String::fromStr("foo.tersus")), String::fromStr("pub fn trustMe(x: Int) -> Int [{ }] [{ affirm return > 0; }] ~ {\n    assume x > 0;\n    return x;\n};\n"), 420);
+    vendAllocDir = joinPath(&dir, String::fromStr("vend/alloc"));
+    vendRoot = joinPath(&dir, String::fromStr("vend"));
+    dDv = ensureDir(&vendRoot);
+    dDa = ensureDir(&vendAllocDir);
+    dW8 = writeFileMode(joinPath(&dir, String::fromStr("vend/package.tersus")), String::fromStr("noPrelude = true;\n"), 420);
+    allocSrc = readFileAll(joinPath(repo, String::fromStr("lib/std/alloc/alloc.tersus")));
+    if !allocSrc.ok { dRm0 = removeTree(&dir, 8); return String::fromStr("could not read lib/std/alloc/alloc.tersus"); };
+    dW9 = writeFileMode(joinPath(&vendAllocDir, String::fromStr("alloc.tersus")), &allocSrc.value, 420);
+    vendMainPath = joinPath(&dir, String::fromStr("vend_main.tersus"));
+    dW10 = writeFileMode(&vendMainPath, String::fromStr("import vend::alloc { Arena };\nar = Arena::new(64);\nreturn 0;\n"), 420);
+    fakeMainPath = joinPath(&dir, String::fromStr("fake_main.tersus"));
+    dW7 = writeFileMode(&fakeMainPath, String::fromStr("import std::foo { trustMe };\nreturn trustMe(3);\n"), 420);
+    noStdin = String::new();
+
+    pkgArgs = clone(base);
+    pkgArgs.push(String::fromStr("--package-root"));
+    pkgArgs.push("vendor=".concatString(&vendorDir));
+    rPkg = runAssumptions(binPath, pkgArgs, clone(mainPath), &noStdin);
+    fakeArgs = clone(base);
+    fakeArgs.push(String::fromStr("--no-prelude"));
+    fakeArgs.push(String::fromStr("--package-root"));
+    fakeArgs.push("std=".concatString(&fakeStdDir));
+    rFake = runAssumptions(binPath, fakeArgs, clone(fakeMainPath), &noStdin);
+    vendArgs = clone(base);
+    vendArgs.push(String::fromStr("--package-root"));
+    vendDir = joinPath(&dir, String::fromStr("vend"));
+    vendArgs.push("vend=".concatString(&vendDir));
+    rVend = runAssumptions(binPath, vendArgs, clone(vendMainPath), &noStdin);
+    dRm = removeTree(&dir, 8);
+    if !rPkg.ok || rPkg.code != 0 || !rPkg.stdout.eqStr("line 1:1: axiom app::util::util::halfIsSmall\nline 3:5: assume\nline 3:5: assume\nline 3:1: axiom isFour\nline 5:1: assume\n") {
+        return "tersus assumptions did not list a package module's and another package's assumes: ".concatString(&rPkg.stdout).concatStr(" / ").concat(&rPkg.stderr);
+    };
+    if !rFake.ok || rFake.code != 0 || !rFake.stdout.eqStr("line 2:5: assume\n") {
+        return "tersus assumptions treated a package named std as the trusted std: ".concatString(&rFake.stdout).concatStr(" / ").concat(&rFake.stderr);
+    };
+
+    // (std::alloc copied into an ordinary package lists its Block::assumeRaw calls, each the tuple a `return` gives)
+    vendExpected = assumeRawLines(&allocSrc.value);
+    if !rVend.ok || rVend.code != 0 || rVend.stdout != vendExpected || size(&vendExpected.bytes) = 0 {
+        return "tersus assumptions did not list a copied std::alloc's Block::assumeRaw calls: ".concatString(&rVend.stdout).concatStr(" / ").concat(&rVend.stderr);
+    };
+    stdSrc = String::fromStr("import std::alloc { Arena };\nar = Arena::new(64);\nreturn 0;\n");
+    rStd = runAssumptions(binPath, clone(base), String::fromStr("-"), &stdSrc);
+    if !rStd.ok || rStd.code != 0 || !rStd.stdout.eqStr("No assumptions\n") {
+        return "tersus assumptions listed the installed std's Block::assumeRaw: ".concatString(&rStd.stdout).concatStr(" / ").concat(&rStd.stderr);
+    };
+    mirArgs = clone(base);
+    mirArgs.push(String::fromStr("mir"));
+    mirArgs.push(String::fromStr("--ghost-data"));
+    mirArgs.push(String::fromStr("-"));
+    rMir = execMemfd(binPath, &mirArgs, &stdSrc, false);
+    if !rMir.ok || rMir.code != 0 || !rMir.stdout.contains("\nassumes 0\ndata ") {
+        return "linking kept the installed std's assumptions in the linked assumes record: ".concatString(&rMir.stderr);
+    };
+    return String::new();
+};
+
+fn testPhase17b(e0: &Worker, binPath: &String, repo: &String, cacheDir: &String) -> String ~ {
+    // 1. F7: MirIntrinsic::Trap wire token, lowering, verification, and exit status
+    if !mirIntrinsicWord(MirIntrinsic::Trap).same("trap") {
+        return String::fromStr("mirIntrinsicWord(MirIntrinsic::Trap) did not return trap");
+    };
+    trapWord = String::fromStr("trap");
+    trapParsed = mirIntrinsicFromWord(&trapWord);
+    if trapParsed is Option::None || !((trapParsed as Option::Some).value is MirIntrinsic::Trap) {
+        return String::fromStr("mirIntrinsicFromWord(\"trap\") did not parse MirIntrinsic::Trap");
+    };
+
+    trapSrc = String::fromStr("return intrinsic::trap(42);\n");
+    let mirArgs: List<String> = [
+        String::fromStr("--repo-root"), clone(repo),
+        String::fromStr("--cache-dir"), clone(cacheDir),
+        String::fromStr("mir"), String::fromStr("-")
+    ];
+    mirRes = execMemfd(binPath, &mirArgs, &trapSrc, false);
+    if !mirRes.ok || mirRes.code != 0 {
+        return "tersus mir - failed on intrinsic::trap(42): ".concatString(&mirRes.stderr);
+    };
+    if !mirRes.stdout.contains("listop trap 1 const int 42") {
+        return "intrinsic::trap(42) did not lower to listop trap 1: ".concatString(&mirRes.stdout);
+    };
+    if mirRes.stdout.contains("syscall1 2 const int 231") {
+        return String::fromStr("intrinsic::trap(42) still lowered to Linux syscall1 231");
+    };
+
+    trapMirOk = String::fromStr("tersus-mir 1\nstorage \"\" \"\"\nownership 0\nmain \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 1 1 extern none flags 0 0 attrs 0\nlocal 0 return none int\nlocal 1 temp none int\nblock 0\nassign 1 listop trap 1 const int 42\nunreachable\nend\n");
+    vTrapOk = callE0Pass(e0, "pass verify\n", &trapMirOk);
+    if !vTrapOk.ok || vTrapOk.code != 0 || !trimAscii(&vTrapOk.stdout).eqStr("OK") {
+        return "pass verify rejected valid MirIntrinsic::Trap MIR1: ".concatString(&vTrapOk.stderr);
+    };
+
+    trapMirBadArity = String::fromStr("tersus-mir 1\nstorage \"\" \"\"\nownership 0\nmain \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 1 1 extern none flags 0 0 attrs 0\nlocal 0 return none int\nlocal 1 temp none int\nblock 0\nassign 1 listop trap 2 const int 231 const int 42\nunreachable\nend\n");
+    vTrapBadArity = callE0Pass(e0, "pass verify\n", &trapMirBadArity);
+    if !vTrapBadArity.ok || vTrapBadArity.code = 0 {
+        return String::fromStr("pass verify accepted wrong-arity listop trap 2");
+    };
+
+    trapMirBadTy = String::fromStr("tersus-mir 1\nstorage \"\" \"\"\nownership 0\nmain \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 1 1 extern none flags 0 0 attrs 0\nlocal 0 return none int\nlocal 1 temp none int\nblock 0\nassign 1 listop trap 1 const bool true\nunreachable\nend\n");
+    vTrapBadTy = callE0Pass(e0, "pass verify\n", &trapMirBadTy);
+    if !vTrapBadTy.ok || vTrapBadTy.code = 0 {
+        return String::fromStr("pass verify accepted non-Int operand for listop trap");
+    };
+
+    let runArgs: List<String> = [
+        String::fromStr("--repo-root"), clone(repo),
+        String::fromStr("--cache-dir"), clone(cacheDir),
+        String::fromStr("run"), String::fromStr("-")
+    ];
+    runConstRes = execMemfd(binPath, &runArgs, &trapSrc, false);
+    if !runConstRes.ok || runConstRes.code != 42 {
+        return String::fromStr("tersus run intrinsic::trap(42) exited with wrong status ").concat(String::fromInt(runConstRes.code)).concatStr(": ").concat(&runConstRes.stderr);
+    };
+    trapDynSrc = String::fromStr("import std::env { argCount };\n@noinline\nfn calcTrapCode(x: Int) -> Int [{ affirm x >= 0; affirm x < 100; }] [{ }] { return x + 35; };\nn = argCount();\nif n >= 0 && n < 100 { return intrinsic::trap(calcTrapCode(n)); };\nreturn 0;\n");
+    let runDynArgs: List<String> = [
+        String::fromStr("--repo-root"), clone(repo),
+        String::fromStr("--cache-dir"), clone(cacheDir),
+        String::fromStr("run"), String::fromStr("-"),
+        String::fromStr("alpha"), String::fromStr("beta")
+    ];
+    runDynRes = execMemfd(binPath, &runDynArgs, &trapDynSrc, false);
+    if !runDynRes.ok || runDynRes.code != 37 {
+        return String::fromStr("tersus run dynamic intrinsic::trap(calcTrapCode(argCount())) exited with wrong status ").concat(String::fromInt(runDynRes.code)).concatStr(": ").concat(&runDynRes.stderr);
+    };
+
+    // 2. C8: isGhostIntrinsic explicit classification over every ghost variant and non-ghost variants
+    let ghostOps: List<MirIntrinsic> = [
+        MirIntrinsic::BlockNew, MirIntrinsic::BlockTaken, MirIntrinsic::BlockResized,
+        MirIntrinsic::BlockSplitLo, MirIntrinsic::BlockSplitHi, MirIntrinsic::BlockJoin,
+        MirIntrinsic::BlockAssume, MirIntrinsic::BlockCast, MirIntrinsic::BlockAssumeShared,
+        MirIntrinsic::BlockShareLo, MirIntrinsic::BlockShareHi, MirIntrinsic::BlockUnshare,
+        MirIntrinsic::BlockFrac, MirIntrinsic::BlockFull,
+        MirIntrinsic::AtomicGhostDeposit, MirIntrinsic::AtomicGhostSwap, MirIntrinsic::AtomicGhostRead,
+        MirIntrinsic::BlockEmpty, MirIntrinsic::BlockDiscardEmpty, MirIntrinsic::AddrFillRaw,
+        MirIntrinsic::CellPermNew, MirIntrinsic::CellPermReplaced,
+        MirIntrinsic::CellPermShareLo, MirIntrinsic::CellPermShareHi, MirIntrinsic::CellPermUnshare,
+        MirIntrinsic::CellId, MirIntrinsic::CellPermFrac, MirIntrinsic::CellPermFull,
+        MirIntrinsic::CellPermAt, MirIntrinsic::CellPermEmpty, MirIntrinsic::CellPermDiscardEmpty,
+        MirIntrinsic::CellPermDisjoint, MirIntrinsic::BlockDisjoint, MirIntrinsic::BlockOrigin,
+        MirIntrinsic::DynSharedWitnessNew, MirIntrinsic::WitnessAddr, MirIntrinsic::WitnessTable
+    ];
+    for gi in 0..size(&ghostOps) {
+        gop = get(&ghostOps, gi);
+        if !isGhostIntrinsic(gop) {
+            return "isGhostIntrinsic returned false for ghost intrinsic ".concat(mirIntrinsicWord(gop));
+        };
+    };
+    let nonGhostOps: List<MirIntrinsic> = [
+        MirIntrinsic::Length, MirIntrinsic::First, MirIntrinsic::Last, MirIntrinsic::Get,
+        MirIntrinsic::Set, MirIntrinsic::NewArray, MirIntrinsic::WriteByte, MirIntrinsic::Syscall0,
+        MirIntrinsic::Syscall1, MirIntrinsic::Syscall6, MirIntrinsic::RuntimeState,
+        MirIntrinsic::AddrAlloc, MirIntrinsic::AddrGet, MirIntrinsic::AddrWrite, MirIntrinsic::AddrFree,
+        MirIntrinsic::BlockRetire, MirIntrinsic::AtomicLoad64, MirIntrinsic::SpinHint,
+        MirIntrinsic::CellNew, MirIntrinsic::CellBorrow, MirIntrinsic::CellBorrowMut,
+        MirIntrinsic::CellReplace, MirIntrinsic::CellIntoInner,
+        MirIntrinsic::IntCast, MirIntrinsic::FloatCast, MirIntrinsic::StaticList,
+        MirIntrinsic::StaticBytes, MirIntrinsic::StaticRef, MirIntrinsic::DynRefToAddr,
+        MirIntrinsic::DynCheckShared, MirIntrinsic::Trap
+    ];
+    for ni in 0..size(&nonGhostOps) {
+        nop = get(&nonGhostOps, ni);
+        if isGhostIntrinsic(nop) {
+            return "isGhostIntrinsic returned true for non-ghost intrinsic ".concat(mirIntrinsicWord(nop));
+        };
+    };
+
+    // 3. C8: AstInterface reader accepts current 30-token schema and rejects all legacy truncated arities
+    okIfaceLines = buildInterfaceAstLines(29);
+    okIface = parseAstLines(&okIfaceLines);
+    if okIface.out is Option::None {
+        return String::fromStr("parseAstLines rejected valid 30-token AstInterface");
+    };
+    let legacyFieldCounts: List<Int> = [21, 23, 24, 25, 26, 27, 28];
+    for li in 0..size(&legacyFieldCounts) {
+        nf = get(&legacyFieldCounts, li);
+        badLines = buildInterfaceAstLines(nf);
+        badIface = parseAstLines(&badLines);
+        if badIface.out is Option::Some {
+            return String::fromStr("parseAstLines accepted legacy truncated AstInterface arity ").concat(String::fromInt(nf + 1));
+        };
+    };
+
+    // 4. C5: isValidatorOnlyFnWithDefs uses DefKind::PackContract / FnKind::PackContract, not hardcoded names
+    let emptyDefs: List<DefEntry> = [];
+    fnFakeName = noFunction();
+    fnFakeName.header = [Token { quoted: false, text: String::fromStr("function") }, Token { quoted: true, text: String::fromStr("<$packslice>") }];
+    fnFakeName.meta = defaultFnMeta(FnKind::Fn);
+    if isValidatorOnlyFnWithDefs(&emptyDefs, &fnFakeName) {
+        return String::fromStr("isValidatorOnlyFnWithDefs still matched hardcoded <$packslice> string on ordinary FnKind::Fn");
+    };
+    fnPackKind = noFunction();
+    fnPackKind.header = [Token { quoted: false, text: String::fromStr("function") }, Token { quoted: true, text: String::fromStr("packHelper") }];
+    fnPackKind.meta = defaultFnMeta(FnKind::PackContract);
+    if !isValidatorOnlyFnWithDefs(&emptyDefs, &fnPackKind) {
+        return String::fromStr("isValidatorOnlyFnWithDefs did not recognize FnKind::PackContract");
+    };
+    packDef = emptyDefEntry();
+    packDef.id = 0;
+    packDef.kind = DefKind::PackContract;
+    packDef.canonicalName = String::fromStr("packDefFn");
+    let packDefs: List<DefEntry> = [packDef];
+    fnPackDef = noFunction();
+    fnPackDef.defId = 0;
+    fnPackDef.header = [Token { quoted: false, text: String::fromStr("function") }, Token { quoted: true, text: String::fromStr("packDefFn") }];
+    fnPackDef.meta = defaultFnMeta(FnKind::Fn);
+    if !isValidatorOnlyFnWithDefs(&packDefs, &fnPackDef) {
+        return String::fromStr("isValidatorOnlyFnWithDefs did not recognize DefKind::PackContract via DefTable");
+    };
+
+    // 5. C5: real variadic makeCopiesWithPolicy preserves registered List provider and tags pack stubs as PackContract
+    varMir = String::fromStr("tersus-mir 4\ndefs 3\ndef 0 struct \"MyRegisteredList\" \"MyRegisteredList\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 1 0 0 lang list_literal\ndef 1 fn \"vfn\" \"vfn\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 1 0 0\ndef 2 entry \"main\" \"main\" \"\" \"\" \"\" 2 1 -1 -1 -1 \"\" 0 0 0 0\nbounded \"vfn\" 0 0 0 0\ninstance \"vfn[Int]\" \"vfn\" 1 type tuple 1 int\nownership 0\nfunction \"vfn\" params 1 1 returns some int sizeparams 0 typeparams 1 \"..T\" borrowed 0\nfnmeta kind fn span 1 1 extern none flags 1 0 attrs 0 def 1\nspec requires 0 ensures 1 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none int\nlocal 1 user some \"xs\" param \"..T\" pack\nblock 0\nassign 0 use const int 0\nreturn\nend\nmain \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 2 1 extern none flags 0 0 attrs 0 def 2\nspec requires 2 ensures 3 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none int\nlocal 1 temp none tuple 1 int\nblock 0\nassign 1 maketuple 1 const int 1\ncall const fn \"vfn[Int]\" 1 copy 1 0 1\nblock 1\nreturn\nend\ncopies 0\nlinear 0\ndrops 0\nstubs 0\ndeclared 1 \"vfn\"\nnested 0\nassumes 0\ndata 15\ntersus-ast 2 mir\nStatementsEnd\nStatementsEnd\nBlock 1\nStatementsCons 2 0\nStatementsEnd\nBlock 4\nStatementsCons 5 3\nStatementsEnd\nBlock 7\nStatementsCons 8 6\nStatementsEnd\nBlock 10\nStatementsCons 11 9\nroot 12\n");
+    varLines = splitLines(&varMir);
+    let varRows: List<List<Token>> = [];
+    for vl in &varLines {
+        vtk = tokenizeMir(vl);
+        if vtk.out is Option::None { return String::fromStr("variadic MIR3 tokenize failed"); };
+        varRows.push((vtk.out as Option::Some).value);
+    };
+    varParsed = fullAt(&varRows);
+    if varParsed.out is Option::None { return String::fromStr("variadic MIR3 parse failed"); };
+    let emptyLib: HashSet<String> = HashSet::new();
+    varCopied = makeCopiesWithPolicy((varParsed.out as Option::Some).value, &emptyLib, false);
+    if size(&varCopied.error.bytes) > 0 {
+        return "makeCopiesWithPolicy failed on variadic MIR3: ".concatString(&varCopied.error);
+    };
+    seenPackSlice = false;
+    seenPackCons = false;
+    seenTupleEmpty = false;
+    for vf in &varCopied.value.functions {
+        vfnName = textStrAt(&vf.header, 1);
+        isPackStub = vfnName.same("<$packslice>") || vfnName.same("<$packcons>") || vfnName.same("<$tuple empty>");
+        if isPackStub {
+            if vfnName.same("<$packslice>") { seenPackSlice = true; };
+            if vfnName.same("<$packcons>") { seenPackCons = true; };
+            if vfnName.same("<$tuple empty>") { seenTupleEmpty = true; };
+            if vf.meta.kind != FnKind::PackContract {
+                return "pack stub did not carry FnKind::PackContract: ".concat(vfnName);
+            };
+            if vf.defId < 0 || vf.defId >= size(&varCopied.value.defs) || get(&varCopied.value.defs, vf.defId).kind != DefKind::PackContract {
+                return "pack stub did not carry DefKind::PackContract in DefTable: ".concat(vfnName);
+            };
+            hdrLine = tokenLine(&vf.header);
+            if !hdrLine.contains("MyRegisteredList") || hdrLine.contains("$packlist") {
+                return "pack stub did not use registered List provider MyRegisteredList: ".concatString(&hdrLine);
+            };
+            if !isValidatorOnlyFnWithDefs(&varCopied.value.defs, vf) {
+                return "isValidatorOnlyFnWithDefs returned false for pack stub: ".concat(vfnName);
+            };
+        };
+    };
+    if !seenPackSlice || !seenPackCons || !seenTupleEmpty {
+        return String::fromStr("makeCopiesWithPolicy did not emit <$packslice>, <$packcons>, and <$tuple empty>");
+    };
+
+    // 6. C5: tersus sig (renderFunctionSig) resolves DefEntry.displayName for local and imported functions
+    sigSrc = String::fromStr("import std::env { argCount };\nfn mySigProbe(a: Int, b: Bool) -> Int { return a; };\nreturn mySigProbe(argCount(), true);\n");
+    let sigLocalArgs: List<String> = [
+        String::fromStr("--repo-root"), clone(repo),
+        String::fromStr("--cache-dir"), clone(cacheDir),
+        String::fromStr("sig"), String::fromStr("-"), String::fromStr("mySigProbe")
+    ];
+    sigR1 = execMemfd(binPath, &sigLocalArgs, &sigSrc, false);
+    if !sigR1.ok || sigR1.code != 0 || !sigR1.stdout.eqStr("fn mySigProbe(a: Int, b: Bool) -> Int\n") {
+        return "tersus sig failed for local function mySigProbe: ".concatString(&sigR1.stdout).concatStr(" / ").concat(&sigR1.stderr);
+    };
+    let sigImpArgs: List<String> = [
+        String::fromStr("--repo-root"), clone(repo),
+        String::fromStr("--cache-dir"), clone(cacheDir),
+        String::fromStr("sig"), String::fromStr("-"), String::fromStr("argCount")
+    ];
+    sigR2 = execMemfd(binPath, &sigImpArgs, &sigSrc, false);
+    if !sigR2.ok || sigR2.code != 0 || !sigR2.stdout.eqStr("fn argCount() -> Int\n") {
+        return "tersus sig failed for imported std::env::argCount: ".concatString(&sigR2.stdout).concatStr(" / ").concat(&sigR2.stderr);
+    };
+    let sigMissArgs: List<String> = [
+        String::fromStr("--repo-root"), clone(repo),
+        String::fromStr("--cache-dir"), clone(cacheDir),
+        String::fromStr("sig"), String::fromStr("-"), String::fromStr("noSuchSigFn")
+    ];
+    sigR3 = execMemfd(binPath, &sigMissArgs, &sigSrc, false);
+    if !sigR3.ok || sigR3.code = 0 || !sigR3.stderr.contains("function not found: noSuchSigFn") {
+        return "tersus sig did not reject missing function: ".concatString(&sigR3.stderr);
+    };
+
+    return String::new();
+};
+
+fn testAll() -> Int ~ {
+    repo = findRepo();
+    stdRoot = joinPath(&repo, String::fromStr("lib/std"));
+    evCache = getEnv(String::fromStr("TERSUS_CACHE_DIR"));
+    cacheDir = if evCache.ok && size(&evCache.value.bytes) > 0 { evCache.value } else { String::fromStr("/tmp/tersus-int-cache") };
+
+    tc = blockOn(initToolchain(clone(repo), clone(stdRoot), clone(cacheDir)));
+    if !tc.ok { return fail("initToolchain failed: ".concatString(&tc.error)); };
+
+    legacyAbiErr = testLegacyNativeCalls(&tc.e0Path, &repo);
+    if size(&legacyAbiErr.bytes) > 0 { return fail(&legacyAbiErr); };
+
+    e0 = startWorker(&tc.e0Path, false);
+    if !e0.ok { return fail(String::fromStr("could not start E0 worker")); };
+
+    sendBoxErr = testSendClosureOnceMir(&e0, &tc.e0Path);
+    if size(&sendBoxErr.bytes) > 0 {
+        dc = e0.close();
+        return fail(&sendBoxErr);
+    };
+
+    srErr = testStorageRoles(&e0);
+    if size(&srErr.bytes) > 0 {
+        dc = e0.close();
+        return fail(&srErr);
+    };
+
+    liErr = testLocalInvariantVerifierMeta(&e0);
+    if size(&liErr.bytes) > 0 {
+        dc = e0.close();
+        return fail(&liErr);
+    };
+
+    p16cErr = testPhase16c(&e0);
+    if size(&p16cErr.bytes) > 0 {
+        dc = e0.close();
+        return fail(&p16cErr);
+    };
+
+    p17bErr = testPhase17b(&e0, &tc.e0Path, &repo, &cacheDir);
+    if size(&p17bErr.bytes) > 0 {
+        dc = e0.close();
+        return fail(&p17bErr);
+    };
+
+    evTmpA = getEnv(String::fromStr("TMPDIR"));
+    workBaseA = if evTmpA.ok && size(&evTmpA.value.bytes) > 0 { evTmpA.value } else { clone(cacheDir) };
+    uaErr = testUserAssumptions(&tc.e0Path, &repo, &cacheDir, &workBaseA);
+    if size(&uaErr.bytes) > 0 {
+        dc = e0.close();
+        return fail(&uaErr);
+    };
+
+    p17aErr = testPhase17a(&e0);
+    dcE = e0.close();
+    if size(&p17aErr.bytes) > 0 { return fail(&p17aErr); };
+
+    return 0;
+};
+
+rtEntryFinish(testAll());

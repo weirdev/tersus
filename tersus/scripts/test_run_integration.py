@@ -28,6 +28,7 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual([b.name for b in self.buckets], shards)
         self.assertEqual(len(shards), len(set(shards)))
         parallel = {
+            'integration-heavy-a': [2, 2],
             'integration-heavy-b1': [2, 2], 'integration-heavy-b2': [2, 2],
             'integration-proof-helper': [1, 1, 4],
             'integration-patterns-b1': [2, 2], 'integration-runtime-b': [2, 2],
@@ -68,7 +69,7 @@ class ManifestTest(unittest.TestCase):
         runtime_a = buckets['integration-runtime-a']
         runtime_b = buckets['integration-runtime-b']
         self.assertEqual([[s.name for s in lane.suites] for lane in heavy_a.lanes], [
-            ['mir_passes_and_cli:checked'],
+            ['mir_passes_and_cli:checked'], ['opt_replay'],
         ])
         patterns_b1 = buckets['integration-patterns-b1']
         self.assertEqual([[s.name for s in lane.suites] for lane in patterns_b1.lanes], [
@@ -80,7 +81,7 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual([s.name for s in heavy_b1.lanes[1].suites],
                          ['protected_payloads', 'protected_payload_units:checked'])
         self.assertEqual([[s.name for s in lane.suites] for lane in heavy_b2.lanes], [
-            ['opt_replay'], ['direct_loop_guards', 'clone_elision', 'native_interfaces:fast', 'worker_wire'],
+            ['mir_passes_cli_subproc:checked'], ['direct_loop_guards', 'clone_elision', 'native_interfaces:fast', 'worker_wire'],
         ])
         self.assertEqual([s.name for s in proof_cache.lanes[0].suites],
                          ['proof_program_cache', 'ghost_validation_modes'])
@@ -259,9 +260,9 @@ if sys.argv[1] == os.environ.get('FAIL'):
         self.assertNotIn('bucket 1/3', result.stdout)
 
     def test_fail_fast_and_missing_compiler(self):
-        result = self.run_cli('mir_passes_and_cli', fail='-O1')
+        result = self.run_cli('cache_and_seed_refusal', fail='-O1')
         self.assertEqual(result.returncode, 9)
-        self.assertIn('FAILED: mir_passes_and_cli:checked', result.stderr)
+        self.assertIn('FAILED: cache_and_seed_refusal:checked', result.stderr)
         self.assertEqual(len(self.calls()), 2)
         result = self.run_cli('os_threads', fail='-O1')
         self.assertEqual(result.returncode, 1)
