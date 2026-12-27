@@ -1,5 +1,8 @@
 import std::core::types { Option };
-import std::map::map { HashMap };
+import std::bitset::bitset { BitSet };
+import std::interner::interner { Interner };
+import std::multimap::multimap { MultiMap };
+import std::map::map { HashMap, findEntryMap };
 import std::set::set { HashSet };
 import data::codec::codec { Token, utf8Point, parseInt, pushIntDigits };
 import data::ast::ast { AstNode, AstStatement, AstValidation };
@@ -19,7 +22,7 @@ import mir::analysis::rows {
 };
 import mir::analysis::liveness {
     LocalLiveTransfer, LocalBlockLiveness, addLocalUse, localRvalueUses, localStmtTransfer,
-    localLiveBlock, solveLocalLiveness
+    localLiveBlock, solveLocalLiveness, bitSetToIdSet
 };
 import mir::encode::wire {
     StorageInfo, FnInfo, FnTable, LocalInfo, LoopInfo, SplitEnv, constKeyAt, fnTableContains, fnTableIndex, fnTableIndexStr,
@@ -89,62 +92,7 @@ fn pushUniqueInt(xs: List<Int>, v: Int) -> List<Int> ~ {
     if intListHas(&xs, v) { return xs; };
     xs.push(v); return xs;
 };
-struct DenseLocals { pub ids: List<Int>, pub index: HashMap<Int, Int> };
-fn makeBoolList(n: Int, val: Bool) -> List<Bool> ~ {
-    out = [];
-    if n > 0 {
-        for i in 0..n { out.push(val); };
-    };
-    return out;
-};
-fn setBoolAt(bits: List<Bool>, idx: Int, val: Bool) -> List<Bool> ~ {
-    if idx >= 0 && idx < size(&bits) { bits.set(idx, val); return bits; };
-    return bits;
-};
-fn addDenseLocal(id: Int, acc: DenseLocals) -> DenseLocals ~ {
-    accIds = acc.ids;
-    accIndex = acc.index;
-    if accIndex.contains(&id) { return DenseLocals { ids: accIds, index: accIndex }; };
-    idx = size(&accIds);
-    accIndex.insert(id, idx);
-    p4t0 = accIds; p4t0.push(id); return DenseLocals { ids: p4t0, index: accIndex };
-};
-fn applyDenseGen(bits: List<Bool>, gen: &List<Int>) -> List<Bool> ~ {
-    for li in gen {
-        if li >= 0 && li < size(&bits) { bits.set(li, true); };
-    };
-    return bits;
-};
-fn intersectBoolLists(acc: List<Bool>, other: &List<Bool>, limit: Int) -> List<Bool> ~ {
-    n = size(&acc);
-    if n = 0 { return acc; };
-    for k in 0..n {
-        if k < size(&acc) {
-            keep = get(&acc, k) && k < limit && k < size(other) && get(other, k);
-            if get(&acc, k) != keep { acc.set(k, keep); };
-        };
-    };
-    return acc;
-};
-fn boolListsDiffer(a: &List<Bool>, b: &List<Bool>) -> Bool ~ {
-    na = size(a);
-    if na != size(b) { return true; };
-    for k in 0..na {
-        if get(a, k) != get(b, k) { return true; };
-    };
-    return false;
-};
-fn boolListToSet(bits: &List<Bool>, allIds: &List<Int>) -> HashSet<Int> ~ {
-    let out: HashSet<Int> = HashSet::new();
-    n = size(bits);
-    m = size(allIds);
-    for li in 0..n {
-        if li < m && get(bits, li) {
-            out.insert(get(allIds, li));
-        };
-    };
-    return out;
-};
+
 struct ValidationUses { pub ok: Bool, pub observed: Bool, pub locals: List<Int> };
 fn noValidationUses() -> ValidationUses ~ {
     return ValidationUses { ok: true, observed: false, locals: [] };
@@ -338,6 +286,16 @@ fn validationLiveness(prog: &FullProgram, storage: &StorageInfo, table: &TypeTab
 };
 
 // Matches SelfHostedMir.predecessorEdges
+fn incIntMap(counts: &mut HashMap<Int, Int>, t: Int) -> Int ~ {
+    ci = findEntryMap(&*counts, &t);
+    if ci >= 0 {
+        cp = (*counts).valueMutAt(ci);
+        *cp = *cp + 1;
+    } else {
+        (*counts).insert(t, 1);
+    };
+    return 0;
+};
 fn predecessorEdges(fnInfo: &FnInfo) -> HashMap<Int, Int> ~ {
     let counts: HashMap<Int, Int> = HashMap::new();
     counts.insert(0, 1);
@@ -345,8 +303,7 @@ fn predecessorEdges(fnInfo: &FnInfo) -> HashMap<Int, Int> ~ {
         term = blockTermLine(blk);
         succs = termSuccessors(&term);
         for t in &succs {
-            prev = counts.lookup(t, 0);
-            counts.insert(t, prev + 1);
+            dC = incIntMap(&mut counts, t);
         };
     };
     return counts;
@@ -360,8 +317,7 @@ struct DfsState {
     pub edges: List<BlockEdge>
 };
 fn loopDfs(succMap: &HashMap<Int, List<Int>>, active: HashSet<Int>, st: DfsState, b: Int) -> DfsState ~ {
-    if HashSet::contains(&st.seen, &b) { return st; };
-    st.seen.insert(b);
+    if !st.seen.insert(b) { return st; };
     cur = st;
     nextActive = active; nextActive.insert(b);
     sIdx = succMap.lookupIndex(&b);
@@ -383,7 +339,7 @@ fn loopDfs(succMap: &HashMap<Int, List<Int>>, active: HashSet<Int>, st: DfsState
 
 // Matches SelfHostedMir.loopRegions
 fn pushIntMapEntry(m: &mut HashMap<Int, List<Int>>, k: Int, v: Int) -> Int ~ {
-    idx = m.lookupIndex(&k);
+    idx = findEntryMap(&*m, &k);
     if idx >= 0 {
         (*m.valueMutAt(idx)).push(v);
     } else {
@@ -392,7 +348,7 @@ fn pushIntMapEntry(m: &mut HashMap<Int, List<Int>>, k: Int, v: Int) -> Int ~ {
     return 0;
 };
 fn pushPlaceUnique(placesMap: &mut HashMap<Int, List<PlaceVal>>, placeKeys: &mut List<Int>, dest: Int, place: &PlaceVal) -> Int ~ {
-    pmIdx = placesMap.lookupIndex(&dest);
+    pmIdx = findEntryMap(&*placesMap, &dest);
     if pmIdx >= 0 {
         cur = placesMap.valueMutAt(pmIdx);
         has = false;
@@ -400,52 +356,49 @@ fn pushPlaceUnique(placesMap: &mut HashMap<Int, List<PlaceVal>>, placeKeys: &mut
         if !has { (*cur).push(clone(place)); };
     } else {
         (*placeKeys).push(dest);
-        placesMap.insert(dest, [clone(place)]);
+        placesMap.insertAbsent(dest, [clone(place)]);
     };
     return 0;
 };
 fn pushEscapedPath(escapedPaths: &mut HashMap<Int, List<List<RefStepVal>>>, root: Int, path: List<RefStepVal>) -> Int ~ {
-    epIdx = escapedPaths.lookupIndex(&root);
+    epIdx = findEntryMap(&*escapedPaths, &root);
     if epIdx >= 0 {
         (*escapedPaths.valueMutAt(epIdx)).push(path);
     } else {
-        escapedPaths.insert(root, [path]);
+        escapedPaths.insertAbsent(root, [path]);
     };
     return 0;
 };
 fn loopRegions(fnInfo: &FnInfo) -> HashMap<Int, HashSet<Int>> ~ {
     nBlks = size(&fnInfo.blocks);
     let succMap: HashMap<Int, List<Int>> = HashMap::withCapacity(nBlks);
-    let predMap: HashMap<Int, List<Int>> = HashMap::withCapacity(nBlks);
+    let predMap: MultiMap<Int, Int> = MultiMap::withCapacity(nBlks);
     for blk in &fnInfo.blocks {
         term = blockTermLine(blk);
         succs = termSuccessors(&term);
-        succMap.insert(blk.id, clone(succs));
         for t in &succs {
-            dPm = pushIntMapEntry(&mut predMap, t, blk.id);
+            predMap.insert(t, blk.id);
         };
+        succMap.insert(blk.id, succs);
     };
     dfsRes = loopDfs(&succMap, HashSet::new(), DfsState { seen: HashSet::new(), edges: [] }, 0);
-    let backSources: HashMap<Int, List<Int>> = HashMap::new();
+    let backSources: MultiMap<Int, Int> = MultiMap::new();
     for e in &dfsRes.edges {
-        dBs = pushIntMapEntry(&mut backSources, e.to, e.from);
+        backSources.insert(e.to, e.from);
     };
     let regions: HashMap<Int, HashSet<Int>> = HashMap::withCapacity(size(&fnInfo.loops));
     for lp in &fnInfo.loops {
         hdr = lp.header;
         reg = HashSet::new(); reg.insert(hdr);
-        work = backSources.lookup(&hdr, emptyIntList());
+        work = backSources.valuesOf(&hdr);
         while size(&work) > 0 ~ {
             b = get(&work, size(&work) - 1);
             work.pop();
-            if !HashSet::contains(&reg, &b) {
-                reg.insert(b);
-                pIdx = predMap.lookupIndex(&b);
-                if pIdx >= 0 {
-                    pRef = predMap.valueRefAt(pIdx);
-                    for pi in 0..size(pRef) {
-                        if pi < size(pRef) { work.push(get(*pRef, pi)); };
-                    };
+            if reg.insert(b) {
+                pCur = predMap.headIndex(&b);
+                while pCur >= 0 && pCur < predMap.totalValues() ~ {
+                    work.push(*predMap.valueRefAt(pCur));
+                    pCur = predMap.nextIndex(pCur);
                 };
             };
         };
@@ -558,7 +511,8 @@ fn localInfoIsTracked(storage: &StorageInfo, table: &TypeTable, d: &LocalInfo) -
 };
 fn fnHasTrackedLocal(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo) -> Bool ~ {
     for lid in &fnInfo.localIds {
-        if fnInfo.locals.contains(lid) && localInfoIsTracked(storage, table, fnInfo.locals.lookupRef(lid)) {
+        li = fnInfo.locals.lookupIndex(&lid);
+        if li >= 0 && localInfoIsTracked(storage, table, fnInfo.locals.valueRefAt(li)) {
             return true;
         };
     };
@@ -1079,6 +1033,77 @@ fn aliasingOf(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, fnInfo: &
 };
 
 // Matches SelfHostedMir.definitelyAssigned
+fn intersectPredOuts(preds: &MultiMap<Int, Int>, outs: &List<BitSet>, allTrue: &BitSet, pCur: Int) -> BitSet ~ {
+    if pCur < 0 || pCur >= preds.totalValues() { return BitSet::new(); };
+    p0 = *preds.valueRefAt(pCur);
+    if p0 < 0 || p0 >= size(outs) { return BitSet::new(); };
+    newIn = clone(get(outs, p0));
+    pNxt = preds.nextIndex(pCur);
+    if pNxt >= 0 {
+        newIn.intersectWith(allTrue);
+        while pNxt >= 0 && pNxt < preds.totalValues() ~ {
+            pj = *preds.valueRefAt(pNxt);
+            if pj >= 0 && pj < size(outs) {
+                newIn.intersectWith(get(outs, pj));
+            };
+            pNxt = preds.nextIndex(pNxt);
+        };
+    };
+    return newIn;
+};
+fn solveDefAssigned(
+    bCount: Int,
+    gens: &List<BitSet>,
+    succs: &List<List<Int>>,
+    preds: &MultiMap<Int, Int>,
+    allTrue: &BitSet,
+    isEntry: &BitSet,
+    insInit: List<BitSet>,
+    outsInit: List<BitSet>
+) -> List<BitSet> [{ affirm bCount >= 0; }] [{ }] ~ {
+    ins = insInit;
+    outs = outsInit;
+    inQueue = BitSet::withCapacity(bCount);
+    queue = [];
+    for r in 0..bCount {
+        bi = bCount - 1 - r;
+        if bi >= 0 && !isEntry.contains(bi) && preds.containsKey(&bi) {
+            inQueue.insert(bi);
+            queue.push(bi);
+        };
+    };
+    while size(&queue) > 0 ~ {
+        bi = intAt(&queue, size(&queue) - 1);
+        queue.pop();
+        inQueue.remove(bi);
+        if bi >= 0 && bi < bCount && bi < size(&ins) && bi < size(&outs) && bi < size(gens) {
+            pCur = preds.headIndex(&bi);
+            if pCur >= 0 {
+                p0 = *preds.valueRefAt(pCur);
+                if p0 >= 0 && p0 < size(&outs) {
+                    newIn = intersectPredOuts(preds, &outs, allTrue, pCur);
+                    if newIn != get(&ins, bi) {
+                        newOut = clone(newIn);
+                        newOut.unionWith(get(gens, bi));
+                        outChanged = newOut != get(&outs, bi);
+                        ins.set(bi, newIn);
+                        if outChanged {
+                            outs.set(bi, newOut);
+                            if bi < size(succs) {
+                                for ti in get(succs, bi) {
+                                    if ti >= 0 && !isEntry.contains(ti) && inQueue.insert(ti) {
+                                        queue.push(ti);
+                                    };
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return ins;
+};
 fn definitelyAssigned(borrows: &HashMap<Int, PlaceVal>, fnInfo: &FnInfo) -> HashMap<Int, HashSet<Int>> ~ {
     bCount = size(&fnInfo.blocks);
     if bCount = 0 { return HashMap::new(); };
@@ -1087,13 +1112,13 @@ fn definitelyAssigned(borrows: &HashMap<Int, PlaceVal>, fnInfo: &FnInfo) -> Hash
         blockIdx.insert(get(&fnInfo.blocks, bi).id, bi);
     };
 
-    locals = DenseLocals { ids: [], index: HashMap::new() };
+    let locals: Interner<Int> = Interner::withCapacity(size(&fnInfo.localIds) + size(&fnInfo.params));
     for lid in &fnInfo.localIds {
-        locals = addDenseLocal(lid, locals);
+        dLid = locals.intern(lid);
     };
-    numLocalIds = size(&locals.ids);
+    numLocalIds = locals.size();
     for p in &fnInfo.params {
-        locals = addDenseLocal(p, locals);
+        dP = locals.intern(p);
     };
 
     rawGens = [];
@@ -1106,52 +1131,45 @@ fn definitelyAssigned(borrows: &HashMap<Int, PlaceVal>, fnInfo: &FnInfo) -> Hash
                 line = get(&blk.lines, si);
                 if wordIs(line, 0, "assign") {
                     v = integerAt(line, 1).unwrapOr(0);
-                    locals = addDenseLocal(v, locals);
-                    g.push(v);
+                    dV = locals.intern(v);
+                    g.push(dV);
                     sr = swapRefRootTok(line);
                     if sr is Option::Some {
                         sv = resolveRef(borrows, (sr as Option::Some).value).root;
-                        locals = addDenseLocal(sv, locals);
-                        g.push(sv);
+                        dSv = locals.intern(sv);
+                        g.push(dSv);
                     };
                 } else if wordIs(line, 0, "assignref") {
                     r = integerAt(line, 1).unwrapOr(0);
                     v = resolveRef(borrows, r).root;
-                    locals = addDenseLocal(v, locals);
-                    g.push(v);
+                    dV2 = locals.intern(v);
+                    g.push(dV2);
                 };
             };
             call = parseCallTerm(get(&blk.lines, n - 1));
             if call.isCall {
-                locals = addDenseLocal(call.dest, locals);
-                g.push(call.dest);
+                dC = locals.intern(call.dest);
+                g.push(dC);
             };
         };
         rawGens.push(g);
     };
 
-    allIds = locals.ids;
-    localIdx = locals.index;
-    lCount = size(&allIds);
+    lCount = locals.size();
 
-    gens = [];
+    let gens: List<BitSet> = List::withCapacity(bCount);
     for bi in 0..bCount {
-        dg = [];
+        dg = BitSet::withCapacity(lCount);
         if bi < size(&rawGens) {
-            for v in get(&rawGens, bi) {
-                p5i42 = localIdx.lookupIndex(&v);
-                if p5i42 >= 0 {
-                    li = clone(*localIdx.valueRefAt(p5i42));
-                    if li >= 0 && li < lCount { dg.push(li); };
-                };
+            for li in get(&rawGens, bi) {
+                if li >= 0 && li < lCount { dg.insert(li); };
             };
         };
         gens.push(dg);
     };
 
     succs = [];
-    preds = [];
-    for bi in 0..bCount { preds.push(emptyIntList()); };
+    let preds: MultiMap<Int, Int> = MultiMap::withCapacity(bCount);
     for bi in 0..bCount {
         blk = get(&fnInfo.blocks, bi);
         term = blockTermLine(blk);
@@ -1160,103 +1178,54 @@ fn definitelyAssigned(borrows: &HashMap<Int, PlaceVal>, fnInfo: &FnInfo) -> Hash
         for t in &ts {
             p5i43 = blockIdx.lookupIndex(&t);
             if p5i43 >= 0 {
-                ti = clone(*blockIdx.valueRefAt(p5i43));
+                ti = *blockIdx.valueRefAt(p5i43);
                 if ti >= 0 && ti < bCount {
                     sList.push(ti);
-                    if ti < size(&preds) {
-                        ps = clone(get(&preds, ti));
-                        p4t9 = ps; p4t9.push(bi); preds.set(ti, p4t9);
-                    };
+                    preds.insert(ti, bi);
                 };
             };
         };
         succs.push(sList);
     };
 
-    allTrue = makeBoolList(lCount, false);
+    allTrue = BitSet::withCapacity(lCount);
     if numLocalIds > 0 {
         for li in 0..numLocalIds {
-            allTrue = setBoolAt(allTrue, li, true);
+            allTrue.insert(li);
         };
     };
-    paramBits = makeBoolList(lCount, false);
+    paramBits = BitSet::withCapacity(lCount);
     for p in &fnInfo.params {
-        p5i44 = localIdx.lookupIndex(&p);
-        if p5i44 >= 0 {
-            paramBits = setBoolAt(paramBits, clone(*localIdx.valueRefAt(p5i44)), true);
+        pi = locals.lookup(&p);
+        if pi >= 0 {
+            paramBits.insert(pi);
         };
     };
 
-    ins = [];
-    outs = [];
-    isEntry = makeBoolList(bCount, false);
+    let ins: List<BitSet> = List::withCapacity(bCount);
+    let outs: List<BitSet> = List::withCapacity(bCount);
+    isEntry = BitSet::withCapacity(bCount);
     for bi in 0..bCount {
         blk = get(&fnInfo.blocks, bi);
         inBits = clone(allTrue);
         if blk.id = 0 {
             inBits = clone(paramBits);
-            isEntry = setBoolAt(isEntry, bi, true);
+            isEntry.insert(bi);
         };
         outBits = clone(inBits);
-        if bi < size(&gens) { outBits = applyDenseGen(outBits, get(&gens, bi)); };
+        if bi < size(&gens) { outBits.unionWith(get(&gens, bi)); };
         ins.push(inBits);
         outs.push(outBits);
     };
 
-    inQueue = makeBoolList(bCount, false);
-    queue = [];
-    for r in 0..bCount {
-        bi = bCount - 1 - r;
-        if bi >= 0 && bi < size(&isEntry) && !get(&isEntry, bi) && bi < size(&preds) && size(get(&preds, bi)) > 0 {
-            inQueue = setBoolAt(inQueue, bi, true);
-            queue.push(bi);
-        };
-    };
+    ins = solveDefAssigned(bCount, &gens, &succs, &preds, &allTrue, &isEntry, ins, outs);
 
-    while size(&queue) > 0 ~ {
-        bi = intAt(&queue, size(&queue) - 1);
-        queue.pop();
-        inQueue = setBoolAt(inQueue, bi, false);
-        if bi >= 0 && bi < bCount && bi < size(&preds) && bi < size(&ins) && bi < size(&outs) && bi < size(&gens) {
-            ps = get(&preds, bi);
-            if size(ps) > 0 {
-                p0 = get(ps, 0);
-                if p0 >= 0 && p0 < size(&outs) {
-                    newIn = clone(get(&outs, p0));
-                    if size(ps) > 1 {
-                        for pi in 1..size(ps) {
-                            pj = get(ps, pi);
-                            if pj >= 0 && pj < size(&outs) {
-                                newIn = intersectBoolLists(newIn, get(&outs, pj), numLocalIds);
-                            };
-                        };
-                    };
-                    if boolListsDiffer(&newIn, get(&ins, bi)) {
-                        newOut = applyDenseGen(clone(newIn), get(&gens, bi));
-                        outChanged = boolListsDiffer(&newOut, get(&outs, bi));
-                        ins.set(bi, newIn);
-                        if outChanged {
-                            outs.set(bi, newOut);
-                            if bi < size(&succs) {
-                                for ti in get(&succs, bi) {
-                                    if ti >= 0 && ti < size(&isEntry) && !get(&isEntry, ti) && ti < size(&inQueue) && !get(&inQueue, ti) {
-                                        inQueue.set(ti, true);
-                                        queue.push(ti);
-                                    };
-                                };
-                            };
-                        };
-                    };
-                };
-            };
-        };
-    };
-
-    let result: HashMap<Int, HashSet<Int>> = HashMap::new();
+    allIds = locals.itemList();
+    let result: HashMap<Int, HashSet<Int>> = HashMap::withCapacity(bCount);
     for bi in 0..bCount {
         blk = get(&fnInfo.blocks, bi);
         if bi < size(&ins) {
-            result.insert(blk.id, boolListToSet(get(&ins, bi), &allIds));
+            result.insert(blk.id, bitSetToIdSet(get(&ins, bi), allIds));
         };
     };
     return result;
@@ -1752,7 +1721,9 @@ fn candidateIsRef(fnInfo: &FnInfo, local: Int) -> Bool ~ {
 };
 fn candidateRoots(fnInfo: &FnInfo, places: &CandidatePlacesState, source: Int) -> List<CandidatePoint> ~ {
     if !candidateIsRef(fnInfo, source) { return [CandidatePoint { root: source, known: true, path: [] }]; };
-    return places.targets.lookup(&source, []);
+    ti = places.targets.lookupIndex(&source);
+    if ti >= 0 { return clone(*places.targets.valueRefAt(ti)); };
+    return [];
 };
 fn appendCandidatePoints(out: List<CandidatePoint>, points: &List<CandidatePoint>) -> List<CandidatePoint> ~ {
     result = out;
@@ -1920,7 +1891,8 @@ fn candidateTransferConstruct(storage: &StorageInfo, table: &TypeTable, fnInfo: 
     before = clone(places.members);
     if wordIs(row, 2, "maketuple") {
         ets = [];
-        if fnInfo.locals.contains(&dest) { ets = tupleElemTypes(&(*fnInfo.locals.lookupRef(&dest)).ty); };
+        dlIdx = fnInfo.locals.lookupIndex(&dest);
+        if dlIdx >= 0 { ets = tupleElemTypes(&(*fnInfo.locals.valueRefAt(dlIdx)).ty); };
         at = 4;
         count = numberAt(row, 3);
         if count > 0 {
@@ -3009,8 +2981,9 @@ fn unionIntSets(target: HashSet<Int>, add: &HashSet<Int>) -> HashSet<Int> ~ {
     return out;
 };
 fn invariantParentsOf(parents: &HashMap<Int, HashSet<Int>>, local: Int) -> HashSet<Int> ~ {
-    let empty: HashSet<Int> = HashSet::new();
-    return parents.lookup(&local, empty);
+    pi = parents.lookupIndex(&local);
+    if pi >= 0 { return clone(*parents.valueRefAt(pi)); };
+    return HashSet::new();
 };
 fn invariantOwner(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo, parents: &HashMap<Int, HashSet<Int>>, local: Int) -> HashSet<Int> ~ {
     out = invariantParentsOf(parents, local);
@@ -3019,7 +2992,7 @@ fn invariantOwner(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo, par
 };
 fn invariantPut(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo, parents: HashMap<Int, HashSet<Int>>, dest: Int, sources: HashSet<Int>) -> HashMap<Int, HashSet<Int>> ~ {
     if !invariantTracked(storage, table, fnInfo, dest) { return parents; };
-    pIdx = parents.lookupIndex(&dest);
+    pIdx = findEntryMap(&parents, &dest);
     if pIdx >= 0 {
         cur = parents.valueMutAt(pIdx);
         for i in 0..sources.size() {

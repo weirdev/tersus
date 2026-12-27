@@ -1,5 +1,6 @@
 import std::core::types { Option };
 import std::core::storage { listPopValue, listReplace };
+import std::bitset::bitset { BitSet };
 import data::codec::codec { catStrS, catSStr, Token, Type, catStrings, typeAt, typeNamedKey, primitiveFromWire, primitiveName, stripImplicitRegionArgsStringCow };
 import data::defs::defs { DefKind, LangItem, defAt, defCanonicalName, defBaseName, defFnIndexMap, defNameByLangItem };
 import data::meta::meta { hasMirAttr };
@@ -500,11 +501,12 @@ fn pruneBaseView(ty: &String) -> Str from ty ~ {
 // A kept type keeps its impls and its base's impls that are not copies: a copy of a base's impl for another instance is
 // kept by what calls it, or by that instance's facts
 fn implRefsWith(idx: &ReachIndex, ty: &String) -> List<String> ~ {
-    out = HashMap::lookup(&idx.exactImpls, ty, []);
+    ei = idx.exactImpls.lookupIndex(ty);
+    out = if ei >= 0 { clone(*idx.exactImpls.valueRefAt(ei)) } else { [] };
     stripped = stripImplicitRegionArgsStringCow(ty, false, false);
     if stripped.isOwned() {
         sv = stripped.asStr();
-        si = hashMapLookupIndexStr(&idx.exactImpls, sv);
+        si = idx.exactImpls.lookupIndex(&sv);
         if si >= 0 {
             out = addTexts(out, idx.exactImpls.valueRefAt(si));
         };
@@ -517,7 +519,7 @@ fn implRefsWith(idx: &ReachIndex, ty: &String) -> List<String> ~ {
         return out;
     };
     bv = pruneBaseView(ty);
-    mi = hashMapLookupIndexStr(&idx.baseImpls, bv);
+    mi = idx.baseImpls.lookupIndex(&bv);
     if mi >= 0 { return addTexts(out, idx.baseImpls.valueRefAt(mi)); };
     return out;
 };
@@ -528,16 +530,16 @@ fn factRefsWith(p: &FullProgram, idx: &ReachIndex, ty: &String) -> List<String> 
         stripped = stripImplicitRegionArgsStringCow(ty, false, false);
         if stripped.isOwned() {
             sv = stripped.asStr();
-            i = hashMapLookupStr(&idx.ownership, sv, 0 - 1);
+            i = idx.ownership.lookup(&sv, 0 - 1);
         };
     };
     if i < 0 {
         bv = pruneBaseView(ty);
-        if bv.bytes.len != size(&ty.bytes) { i = hashMapLookupStr(&idx.ownership, bv, 0 - 1); };
+        if bv.bytes.len != size(&ty.bytes) { i = idx.ownership.lookup(&bv, 0 - 1); };
     };
     if i >= 0 && i < size(p.ownership) {
         row = &get(p.ownership, i).tokens;
-        for k in 0..3 { if !textStrAt(row, 4 + 2 * k).isEmpty() { f = textAt(row, 4 + 2 * k); if HashMap::contains(&idx.fns, &f) { out.push(f); }; }; };
+        for k in 0..3 { fv = textStrAt(row, 4 + 2 * k); if !fv.isEmpty() && idx.fns.contains(&fv) { out.push(fv.toString()); }; };
     };
     return out;
 };
@@ -1144,15 +1146,12 @@ struct WorkQueue { pub seen: HashSet<String>, pub items: List<String> };
 // reference costs an array probe instead of a string hash, an insert and two clones. Every name
 // that reaches this queue resolves to a function index (functionRefsWith, implRefsWith,
 // factRefsWith and the invariant refs all filter on idx.fns), so no name is lost by indexing.
-struct FnQueue { pub seen: List<Bool>, pub items: List<Int> };
-fn enqueueFns(q: FnQueue, ns: &List<Int>) -> FnQueue ~ {
+struct FnQueue { pub seen: BitSet, pub items: List<Int> };
+fn enqueueFns(q: FnQueue, ns: &List<Int>, limit: Int) -> FnQueue ~ {
     for k in ns {
         i = k;
-        if i >= 0 && i < size(&q.seen) {
-            if !get(&q.seen, i) {
-                q.seen.set(i, true);
-                q.items.push(i);
-            };
+        if i >= 0 && i < limit && q.seen.insert(i) {
+            q.items.push(i);
         };
     };
     return q;
@@ -1165,15 +1164,15 @@ fn enqueueNames(q: WorkQueue, ns: &List<String>) -> WorkQueue ~ {
     };
     return q;
 };
-fn liveFunctionNames(p: &FullProgram, seen: &List<Bool>) -> HashSet<String> ~ {
-    let out: HashSet<String> = HashSet::new();
-    n = size(*seen); if n > size(&p.functions) { n = size(&p.functions); };
-    for i in 0..n { if get(seen, i) { fnm = textStrAt(&(*(&get(p.functions, i))).header, 1); out.insertBorrowed(&fnm); }; };
-    return out;
-};
-fn unseenFunctions(n: Int) -> List<Bool> ~ {
-    out = [];
-    if n > 0 { for i in 0..n { out.push(false); }; };
+fn liveFunctionNames(p: &FullProgram, seen: &BitSet) -> HashSet<String> ~ {
+    let out: HashSet<String> = HashSet::withCapacity(seen.size());
+    n = size(&p.functions);
+    for i in seen.toList() {
+        if i >= 0 && i < n {
+            fnm = textStrAt(&(*(&get(p.functions, i))).header, 1);
+            out.insertBorrowed(&fnm);
+        };
+    };
     return out;
 };
 fn enqueueInvariantProofTypes(p: &FullProgram, idx: &ReachIndex, state: &String, seen: &mut HashSet<String>, q: WorkQueue) -> WorkQueue writes(seen) ~ {
@@ -1215,15 +1214,19 @@ fn liveRootsWithExtra(p: &FullProgram, idx: &ReachIndex, extraFnRoots: &HashSet<
             entryFns.push(i);
         };
     };
-    fnQ = enqueueFns(FnQueue { seen: unseenFunctions(nFns), items: [] }, &entryFns);
+    fnQ = enqueueFns(FnQueue { seen: BitSet::withCapacity(nFns), items: [] }, &entryFns, nFns);
     entryTys = reachableFunctionTypesWith(idx, &p.entry);
     entryImgs = functionImagesWith(idx, &p.entry);
     entryConsts = constantRootsWith(p, idx, &p.entry);
     tyQ = enqueueNames(WorkQueue { seen: HashSet::new(), items: [] }, &entryTys);
     tyQ = enqueueNames(tyQ, &entryImgs);
     tyQ = enqueueNames(tyQ, &entryConsts);
-    extraTys = extraTypeRoots.elements();
-    if size(&extraTys) > 0 { tyQ = enqueueNames(tyQ, &extraTys); };
+    for ei in 0..extraTypeRoots.size() {
+        if ei < extraTypeRoots.size() {
+            en = extraTypeRoots.elementRef(ei);
+            if tyQ.seen.insertBorrowed(en) { tyQ.items.push(clone(*en)); };
+        };
+    };
     fi = 0; ti = 0;
     more = fi < size(&fnQ.items) || ti < size(&tyQ.items);
     while more [{ affirm fi >= 0; affirm ti >= 0; affirm nFns = size(p.functions); affirm nInvs = size(p.invariants); affirm nTypes = size(p.types); }] ~ {
@@ -1235,7 +1238,7 @@ fn liveRootsWithExtra(p: &FullProgram, idx: &ReachIndex, extraFnRoots: &HashSet<
                 fTys = reachableFunctionTypesWith(idx, fun);
                 fImgs = functionImagesWith(idx, fun);
                 fConsts = constantRootsWith(p, idx, fun);
-                fnQ = enqueueFns(fnQ, &fRefs);
+                fnQ = enqueueFns(fnQ, &fRefs, nFns);
                 tyQ = enqueueNames(tyQ, &fTys);
                 tyQ = enqueueNames(tyQ, &fImgs);
                 tyQ = enqueueNames(tyQ, &fConsts);
@@ -1258,13 +1261,13 @@ fn liveRootsWithExtra(p: &FullProgram, idx: &ReachIndex, extraFnRoots: &HashSet<
             fcRefs = factRefsWith(p, idx, &n);
             iIdx = addKeptIndices([], &iRefs, idx);
             fcIdx = addKeptIndices([], &fcRefs, idx);
-            fnQ = enqueueFns(fnQ, &iIdx);
-            fnQ = enqueueFns(fnQ, &fcIdx);
+            fnQ = enqueueFns(fnQ, &iIdx, nFns);
+            fnQ = enqueueFns(fnQ, &fcIdx, nFns);
             i = HashMap::lookup(&idx.invariants, &n, 0 - 1);
             if i >= 0 && i < nInvs {
                 refs = payloadRefs(&p.arena, integerAt(&get(p.invariants, i).tokens, 2).unwrapOr(0), true);
                 invIdx = addKeptIndices([], &refs, idx);
-                fnQ = enqueueFns(fnQ, &invIdx);
+                fnQ = enqueueFns(fnQ, &invIdx, nFns);
             };
             i = HashMap::lookup(&idx.types, &n, 0 - 1);
             if i >= 0 && i < nTypes {
@@ -1292,10 +1295,13 @@ fn pruneProgramWithRoots(p: FullProgram, extraFnRoots: &HashSet<String>, extraTy
     idx = buildReachIndex(&p);
     live = liveRootsWithExtra(&p, &idx, extraFnRoots, extraTypeRoots, includeExports, true); fns = live.functions; types = live.types;
     let baseTypes: HashSet<String> = HashSet::new();
-    for ty in types.elements() {
-        btIdx = idx.baseOfType.lookupIndex(ty);
-        if btIdx >= 0 { baseTypes.insertBorrowed(idx.baseOfType.valueRefAt(btIdx)); }
-        else { baseTypes.insertBorrowed(ty); };
+    for ti in 0..types.size() {
+        if ti < types.size() {
+            ty = types.elementRef(ti);
+            btIdx = idx.baseOfType.lookupIndex(ty);
+            if btIdx >= 0 { baseTypes.insertBorrowed(idx.baseOfType.valueRefAt(btIdx)); }
+            else { baseTypes.insertBorrowed(ty); };
+        };
     };
     origFns = mem::replace(&mut p.functions, []);
     functions = keptFunctionsOwned(origFns, &idx.fns, &fns);
