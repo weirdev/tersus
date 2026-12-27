@@ -1,8 +1,9 @@
 import std::core::types { Option };
-import data::ast::ast { AstArgs, AstBody, AstBuiltin, AstExpression, AstNode, AstProof, AstRel, AstStatement, AstValue, AstValueField, AstValueFields, AstValues };
-import data::codec::codec { catStrS, catSStr, IntKind, parseInt, parseU64, u64ToString };
+import std::word { toByte, toInt };
+import data::ast::ast { AstArg, AstArgs, AstBody, AstBuiltin, AstExpression, AstNode, AstProof, AstRel, AstStatement, AstValue, AstValueField, AstValueFields, AstValues };
+import data::codec::codec { catStrS, catSStr, IntKind, Lifetime, parseInt, parseU64, u64ToString };
 import data::intrinsics::intrinsics { AstPrim };
-import elaborate::out { emitIn, emitExpressions, emitName, emitNames, emitProofs, emitVal, emitValidations };
+import elaborate::out { emitBuiltinCall, emitIn, emitExpressions, emitName, emitNames, emitProofs, emitVal, emitValidations };
 import elaborate::records { decisionCases, decisionSteps, exprOf, listItems, nameText, nodeIn };
 import elaborate::state { St };
 
@@ -355,6 +356,66 @@ fn ceU64Arith(cs: ConstEvalSt, op: &AstPrim, a: U64, b: U64, k: IntKind) -> Cons
         _ => { return ceFail(cs, String::fromStr("operation is not allowed in const evaluation")); },
     };
 };
+fn ceCalleeMatches(callee: &String, base: Str<'static>) -> Bool [{ }] [{ }] {
+    if (*callee).eqStr(base) { return true; };
+    blen = base.bytes.len;
+    if size(&(*callee).bytes) > blen && (*callee).startsWith(base) && get(&(*callee).bytes, blen) = 60u8 {
+        return true;
+    };
+    return false;
+};
+fn ceBytesFromVal(v: &ConstVal) -> Option<String> ~ {
+    if *v is ConstVal::CVStr {
+        return Option::Some { value: clone(((*v) as ConstVal::CVStr).v) };
+    };
+    if *v is ConstVal::CVArray {
+        av = (*v) as ConstVal::CVArray;
+        let bs: List<Byte> = List::withCapacity(size(&av.elems));
+        for i in 0..size(&av.elems) {
+            e = &get(av.elems, i);
+            if *e is ConstVal::CVByte {
+                bv = ((*e) as ConstVal::CVByte).v;
+                if bv < 0 || bv > 255 { return Option::None; };
+                bs.push(toByte(bv));
+            } else if *e is ConstVal::CVInt {
+                bv = ((*e) as ConstVal::CVInt).v;
+                if bv < 0 || bv > 255 { return Option::None; };
+                bs.push(toByte(bv));
+            } else {
+                return Option::None;
+            };
+        };
+        return Option::Some { value: String { bytes: bs } };
+    };
+    if *v is ConstVal::CVStruct {
+        sv = (*v) as ConstVal::CVStruct;
+        if size(&sv.fields) = 1 {
+            return ceBytesFromVal(&get(sv.fields, 0));
+        };
+    };
+    return Option::None;
+};
+fn ceBytesFromVList(st: &St, vid: Int) -> Option<String> ~ {
+    nd = nodeIn(&st.nodes, vid);
+    if !(nd is AstNode::Value) { return Option::None; };
+    v = (nd as AstNode::Value).value;
+    if !(v is AstValue::VList) { return Option::None; };
+    items = listItems(&st.nodes, (v as AstValue::VList).xs);
+    let bs: List<Byte> = List::withCapacity(size(&items));
+    for i in 0..size(&items) {
+        en = nodeIn(&st.nodes, get(&items, i));
+        if !(en is AstNode::Value) { return Option::None; };
+        ev = (en as AstNode::Value).value;
+        if !(ev is AstValue::VInt) { return Option::None; };
+        txt = nameText(&st.nodes, (ev as AstValue::VInt).n);
+        p = parseInt(&txt);
+        if p.out is Option::None { return Option::None; };
+        bv = (p.out as Option::Some).value;
+        if bv < 0 || bv > 255 { return Option::None; };
+        bs.push(toByte(bv));
+    };
+    return Option::Some { value: String { bytes: bs } };
+};
 fn ceEvalPrim(st: &St, cs: ConstEvalSt, op: &AstPrim, argIds: &List<Int>) -> ConstEvalSt ~ {
     if *op is AstPrim::And && size(argIds) = 2 {
         cs = ceEvalExpr(st, cs, get(argIds, 0));
@@ -402,15 +463,40 @@ fn ceEvalPrim(st: &St, cs: ConstEvalSt, op: &AstPrim, argIds: &List<Int>) -> Con
         };
         csu20 = ConstVal::CVArray { elems: elems }; cs.val = csu20; return cs;
     };
+    if *op is AstPrim::StaticBytes && size(&vals) = 1 {
+        bs = ceBytesFromVal(&get(vals, 0));
+        if bs is Option::None { return ceFail(cs, String::fromStr("invalid StaticBytes literal in const expression")); };
+        csuSb = ConstVal::CVStr { v: (bs as Option::Some).value }; cs.val = csuSb; return cs;
+    };
+    if *op is AstPrim::BytesFrom && size(&vals) = 1 {
+        bs = ceBytesFromVal(&get(vals, 0));
+        if bs is Option::None { return ceFail(cs, String::fromStr("invalid BytesFrom literal in const expression")); };
+        bstr = (bs as Option::Some).value;
+        let elems: List<ConstVal> = List::withCapacity(size(&bstr.bytes));
+        for bi in 0..size(&bstr.bytes) {
+            elems.push(ConstVal::CVByte { v: toInt(get(&bstr.bytes, bi)) });
+        };
+        csuBf = ConstVal::CVArray { elems: elems }; cs.val = csuBf; return cs;
+    };
     if *op is AstPrim::Get && size(&vals) = 2 && get(&vals, 0) is ConstVal::CVArray && get(&vals, 1) is ConstVal::CVInt {
         arr0 = clone(get(&vals, 0)) as ConstVal::CVArray;
         idx = (get(&vals, 1) as ConstVal::CVInt).v;
         if idx < 0 || idx >= size(&arr0.elems) { return ceFail(cs, String::fromStr("const array index out of bounds")); };
         csu21 = clone(get(&arr0.elems, idx)); cs.val = csu21; return cs;
     };
+    if *op is AstPrim::Get && size(&vals) = 2 && get(&vals, 0) is ConstVal::CVStr && get(&vals, 1) is ConstVal::CVInt {
+        s0 = (get(&vals, 0) as ConstVal::CVStr).v;
+        idx = (get(&vals, 1) as ConstVal::CVInt).v;
+        if idx < 0 || idx >= size(&s0.bytes) { return ceFail(cs, String::fromStr("const string index out of bounds")); };
+        csuSg = ConstVal::CVByte { v: toInt(get(&s0.bytes, idx)) }; cs.val = csuSg; return cs;
+    };
     if *op is AstPrim::Size && size(&vals) = 1 && get(&vals, 0) is ConstVal::CVArray {
         arr0 = clone(get(&vals, 0)) as ConstVal::CVArray;
         csu22 = ConstVal::CVInt { v: size(&arr0.elems) }; cs.val = csu22; return cs;
+    };
+    if *op is AstPrim::Size && size(&vals) = 1 && get(&vals, 0) is ConstVal::CVStr {
+        s0 = (get(&vals, 0) as ConstVal::CVStr).v;
+        csuSs = ConstVal::CVInt { v: size(&s0.bytes) }; cs.val = csuSs; return cs;
     };
     if size(&vals) = 2 && get(&vals, 0) is ConstVal::CVInt && get(&vals, 1) is ConstVal::CVInt {
         a = (get(&vals, 0) as ConstVal::CVInt).v;
@@ -747,11 +833,30 @@ fn ceEvalBuiltinCall(st: &St, cs: ConstEvalSt, bi: &AstBuiltin, argIds: &List<In
             if size(argIds) != 1 { return ceFail(cs, String::fromStr("field read expects 1 argument in const expression")); };
             cs = ceEvalExpr(st, cs, get(argIds, 0));
             if ceStopped(&cs) { return cs; };
+            fname = nameText(&st.nodes, fn0);
+            if cs.val is ConstVal::CVStr && fname.eqStr("len") {
+                sLen = size(&(cs.val as ConstVal::CVStr).v.bytes);
+                csuFl = ConstVal::CVInt { v: sLen }; cs.val = csuFl; return cs;
+            };
             if !(cs.val is ConstVal::CVStruct) { return ceFail(cs, String::fromStr("field read on non-struct in const expression")); };
             sv = clone(cs.val) as ConstVal::CVStruct;
-            fname = nameText(&st.nodes, fn0);
             ctIdx = st.ctors.lookupIndex(&sv.owner);
-            if ctIdx < 0 { return ceFail(cs, catStrS("unknown constructor in const field read: ", sv.owner)); };
+            if ctIdx < 0 {
+                gIdx = st.generics.lookupIndex(&sv.owner);
+                if gIdx >= 0 {
+                    gRef = st.generics.valueRefAt(gIdx);
+                    fidx = 0 - 1;
+                    fi = 0;
+                    while fi < size(&(*gRef).names) [{ affirm fi >= 0; }] shrinks size((*gRef).names) - fi {
+                        if get(&(*gRef).names, fi) = fname { fidx = fi; };
+                        fi = fi + 1;
+                    };
+                    if fidx >= 0 && fidx < size(&sv.fields) {
+                        csuG = clone(get(&sv.fields, fidx)); cs.val = csuG; return cs;
+                    };
+                };
+                return ceFail(cs, catStrS("unknown constructor in const field read: ", sv.owner));
+            };
             ciRef = st.ctors.valueRefAt(ctIdx);
             fidx = 0 - 1;
             fi = 0;
@@ -784,6 +889,50 @@ fn ceEvalBuiltinCall(st: &St, cs: ConstEvalSt, bi: &AstBuiltin, argIds: &List<In
     };
 };
 fn ceEvalConstFnCall(st: &St, cs: ConstEvalSt, callee: String, argIds: &List<Int>) -> ConstEvalSt ~ {
+    if ceCalleeMatches(&callee, "std$core$storage$sliceGetByte") && size(argIds) = 2 {
+        cs = ceEvalExpr(st, cs, get(argIds, 0));
+        if ceStopped(&cs) { return cs; };
+        sVal = clone(cs.val);
+        cs = ceEvalExpr(st, cs, get(argIds, 1));
+        if ceStopped(&cs) { return cs; };
+        if !(cs.val is ConstVal::CVInt) { return ceFail(cs, String::fromStr("expected Int index in const sliceGetByte")); };
+        idx = (cs.val as ConstVal::CVInt).v;
+        bs = ceBytesFromVal(&sVal);
+        if bs is Option::None { return ceFail(cs, String::fromStr("expected byte slice in const sliceGetByte")); };
+        bstr = (bs as Option::Some).value;
+        if idx < 0 || idx >= size(&bstr.bytes) { return ceFail(cs, String::fromStr("const sliceGetByte index out of bounds")); };
+        csuGb = ConstVal::CVByte { v: toInt(get(&bstr.bytes, idx)) }; cs.val = csuGb; return cs;
+    };
+    if (ceCalleeMatches(&callee, "<std$string$string$Str>::same") || ceCalleeMatches(&callee, "<std$string$string$String>::eqStr")) && size(argIds) = 2 {
+        cs = ceEvalExpr(st, cs, get(argIds, 0));
+        if ceStopped(&cs) { return cs; };
+        v0 = clone(cs.val);
+        cs = ceEvalExpr(st, cs, get(argIds, 1));
+        if ceStopped(&cs) { return cs; };
+        v1 = clone(cs.val);
+        b0 = ceBytesFromVal(&v0);
+        b1 = ceBytesFromVal(&v1);
+        if b0 is Option::None || b1 is Option::None { return ceFail(cs, String::fromStr("expected string in const string equality")); };
+        eqRes = (b0 as Option::Some).value = (b1 as Option::Some).value;
+        csuEq = ConstVal::CVBool { v: eqRes }; cs.val = csuEq; return cs;
+    };
+    if ceCalleeMatches(&callee, "<std$string$string$String>::fromStr") && size(argIds) = 1 {
+        cs = ceEvalExpr(st, cs, get(argIds, 0));
+        if ceStopped(&cs) { return cs; };
+        bs = ceBytesFromVal(&cs.val);
+        if bs is Option::None { return ceFail(cs, String::fromStr("expected Str in const String::fromStr")); };
+        bstr = (bs as Option::Some).value;
+        let elems: List<ConstVal> = List::withCapacity(size(&bstr.bytes));
+        for bi in 0..size(&bstr.bytes) {
+            elems.push(ConstVal::CVByte { v: toInt(get(&bstr.bytes, bi)) });
+        };
+        csuFs = ConstVal::CVStruct { owner: String::fromStr("std$string$string$String"), fields: [ConstVal::CVArray { elems: elems }] };
+        cs.val = csuFs; return cs;
+    };
+    if ceCalleeMatches(&callee, "<std$string$string$String>::new") && size(argIds) = 0 {
+        csuSn = ConstVal::CVStruct { owner: String::fromStr("std$string$string$String"), fields: [ConstVal::CVArray { elems: [] }] };
+        cs.val = csuSn; return cs;
+    };
     defIdx = st.constFnDefs.lookupIndex(&callee);
     if !HashSet::contains(&st.constFns, &callee) || defIdx < 0 {
         return ceFail(cs, catSStr(catStrS("cannot call non-const function ", callee), " in a const expression"));
@@ -824,6 +973,10 @@ fn ceEvalExpr(st: &St, cs: ConstEvalSt, eid: Int) -> ConstEvalSt ~ {
     match ex {
         AstExpression::Val { v: v } => { return ceEvalValue(st, cs, v); },
         AstExpression::StringLit { v: v } => {
+            bs = ceBytesFromVList(st, v);
+            if bs is Option::Some {
+                csu33 = ConstVal::CVStr { v: (bs as Option::Some).value }; cs.val = csu33; return cs;
+            };
             s = nameText(&st.nodes, v);
             csu33 = ConstVal::CVStr { v: s }; cs.val = csu33; return cs;
         },
@@ -917,6 +1070,22 @@ fn evalConstExpr(st: &St, eid: Int) -> ConstEvalSt ~ {
     return result;
 };
 
+fn emitConstByteVList(st: &mut St, s: &String) -> Int writes(st) ~ {
+    let vIds: List<Int> = List::withCapacity(size(&(*s).bytes));
+    for i in 0..size(&(*s).bytes) {
+        nid = emitName(st, String::fromInt(toInt(get(&(*s).bytes, i))));
+        vid = emitIn(st, AstNode::Value { value: AstValue::VInt { n: nid } });
+        vIds.push(vid);
+    };
+    tail = emitIn(st, AstNode::Values { value: AstValues::End });
+    j = size(&vIds) - 1;
+    while j >= 0 [{ affirm j < size(vIds); affirm j >= -1; }] shrinks j + 1 {
+        tail = emitIn(st, AstNode::Values { value: AstValues::Cons { head: get(&vIds, j), tail: tail } });
+        j = j - 1;
+    };
+    return emitIn(st, AstNode::Value { value: AstValue::VList { xs: tail } });
+};
+
 // Emit an AST literal expression representing a `ConstVal`.
 fn emitConstValExpr(st: St, cv: &ConstVal) -> St ~ {
     if cv is ConstVal::CVInt {
@@ -946,8 +1115,11 @@ fn emitConstValExpr(st: St, cv: &ConstVal) -> St ~ {
         ndEmU2 = AstNode::Expression { value: AstExpression::Val { v: st.nid } }; dEmU2 = emitIn(&mut st, ndEmU2); return st;
     };
     if cv is ConstVal::CVStr {
-        dP4v3 = emitName(&mut st, clone((cv as ConstVal::CVStr).v));
-        ndEm9 = AstNode::Expression { value: AstExpression::StringLit { v: st.nid } }; dEm9 = emitIn(&mut st, ndEm9); return st;
+        lv = emitConstByteVList(&mut st, &(cv as ConstVal::CVStr).v);
+        lvExpr = emitVal(&mut st, lv);
+        bytesArgs = [lvExpr];
+        dSb = emitBuiltinCall(&mut st, "StaticBytes", &bytesArgs);
+        return st;
     };
     if cv is ConstVal::CVTuple {
         tv = cv as ConstVal::CVTuple;
@@ -980,7 +1152,12 @@ fn emitConstValExpr(st: St, cv: &ConstVal) -> St ~ {
     if cv is ConstVal::CVStruct {
         sv = cv as ConstVal::CVStruct;
         ctIdxE = st.ctors.lookupIndex(&sv.owner);
-        ciNames = if ctIdxE >= 0 { clone((*st.ctors.valueRefAt(ctIdxE)).names) } else { clone(st.ctor.names) };
+        ciNames = if ctIdxE >= 0 {
+            clone((*st.ctors.valueRefAt(ctIdxE)).names)
+        } else {
+            gIdxE = st.generics.lookupIndex(&sv.owner);
+            if gIdxE >= 0 { clone((*st.generics.valueRefAt(gIdxE)).names) } else { clone(st.ctor.names) }
+        };
         fieldExprs = [];
         i = 0;
         while i < size(&sv.fields) && i < size(&ciNames) [{ affirm i >= 0; }] shrinks size(sv.fields) - i {
@@ -989,12 +1166,17 @@ fn emitConstValExpr(st: St, cv: &ConstVal) -> St ~ {
             i = i + 1;
         };
         dEm9 = emitIn(&mut st, AstNode::Args { value: AstArgs::End });
-        emptyArgs = st.nid;
+        argsNode = st.nid;
+        if sv.owner.eqStr("std$string$string$Str") && size(&sv.fields) = 1 && get(&sv.fields, 0) is ConstVal::CVStr {
+            ltId = emitIn(&mut st, AstNode::Lifetime { value: Lifetime::LStatic });
+            argId = emitIn(&mut st, AstNode::Arg { value: AstArg::ArgLifetime { l: ltId } });
+            argsNode = emitIn(&mut st, AstNode::Args { value: AstArgs::Cons { head: argId, tail: argsNode } });
+        };
         dP4v5 = emitName(&mut st, clone(sv.owner));
         nameNode = st.nid;
         dP4v6 = emitNames(&mut st, &ciNames);
         fsNode = st.nid;
-        dEm9 = emitIn(&mut st, AstNode::Builtin { value: AstBuiltin::Ctor { n: nameNode, args: emptyArgs, fs: fsNode } });
+        dEm9 = emitIn(&mut st, AstNode::Builtin { value: AstBuiltin::Ctor { n: nameNode, args: argsNode, fs: fsNode } });
         ctorB = st.nid;
         dEm9 = emitIn(&mut st, AstNode::Body { value: AstBody::BuiltinFunct { b: ctorB } });
         ctorBody = st.nid;
