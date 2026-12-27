@@ -1,5 +1,6 @@
 import std::core::types { Option };
-import std::map::map { HashMap };
+import std::bitset::bitset { BitSet };
+import std::map::map { HashMap, findEntryMap };
 import std::set::set { HashSet };
 import data::codec::codec { Token };
 import data::meta::meta { LocalKind };
@@ -288,16 +289,16 @@ fn takeTermUses(term: &List<Token>, rel: &HashSet<Int>) -> List<String> ~ {
 };
 fn addKeySetStrings(dst: &mut HashMap<Int, HashSet<String>>, k: Int, items: &List<String>) -> Bool ~ {
     changed = false;
-    di = (*dst).lookupIndex(&k);
+    di = findEntryMap(&*dst, &k);
     if di >= 0 {
         cur = (*dst).valueMutAt(di);
         for s in items {
-            if !(*cur).contains(s) { (*cur).insert(clone(s)); changed = true; };
+            if (*cur).insertBorrowed(s) { changed = true; };
         };
     } else if size(items) > 0 {
         let cur: HashSet<String> = HashSet::new();
         for s in items {
-            if !cur.contains(s) { cur.insert(clone(s)); changed = true; };
+            if cur.insertBorrowed(s) { changed = true; };
         };
         if changed { (*dst).insert(k, cur); };
     };
@@ -662,19 +663,19 @@ fn buildBlockAsVarSrc(blk: &FullBlock, cx: &FnCx) -> BlockAsVar ~ {
     return BlockAsVar { hasAny: true, src: src, validFrom: validFrom, validUntil: validUntil, fused: HashSet::new() };
 };
 
-fn markTermCastUsesBad(term: &List<Token>, castBlock: &HashMap<Int, Int>, badFused: &mut HashSet<Int>) -> Int ~ {
+fn markTermCastUsesBad(term: &List<Token>, castBlock: &HashMap<Int, Int>, badFused: &mut BitSet) -> Int ~ {
     if wordIs(term, 0, "call") {
         call = parseCallTerm(term);
         oc = operandLocalTok(&call.calleeOp);
         if oc is Option::Some {
             cl = (oc as Option::Some).value;
-            if castBlock.contains(&cl) { (*badFused).insert(cl); };
+            if cl >= 0 && castBlock.contains(&cl) { (*badFused).insert(cl); };
         };
         for a in &call.args {
             oa = operandLocalTok(a);
             if oa is Option::Some {
                 al = (oa as Option::Some).value;
-                if castBlock.contains(&al) { (*badFused).insert(al); };
+                if al >= 0 && castBlock.contains(&al) { (*badFused).insert(al); };
             };
         };
         return 0;
@@ -688,9 +689,31 @@ fn markTermCastUsesBad(term: &List<Token>, castBlock: &HashMap<Int, Int>, badFus
         os = operandLocalAt(term, 1);
         if os is Option::Some {
             sl = (os as Option::Some).value;
-            if castBlock.contains(&sl) { (*badFused).insert(sl); };
+            if sl >= 0 && castBlock.contains(&sl) { (*badFused).insert(sl); };
         };
         return 0;
+    };
+    return 0;
+};
+
+fn setBavFused(out: &mut HashMap<Int, BlockAsVar>, oi: Int, fusedSet: HashSet<Int>) -> Int writes(out) ~ {
+    if oi >= 0 && oi < (*out).size() {
+        bav = (*out).valueMutAt(oi);
+        (*bav).fused = fusedSet;
+    };
+    return 0;
+};
+fn pushWatcher(wHead: &mut HashMap<Int, Int>, wVal: &mut List<Int>, wNext: &mut List<Int>, brRoot: Int, d: Int) -> Int writes(wHead, wVal, wNext) ~ {
+    wIdx = size(&(*wVal));
+    (*wVal).push(d);
+    whi = findEntryMap(&*wHead, &brRoot);
+    if whi >= 0 {
+        curH = (*wHead).valueMutAt(whi);
+        (*wNext).push(*curH);
+        *curH = wIdx;
+    } else {
+        (*wNext).push(0 - 1);
+        (*wHead).insert(brRoot, wIdx);
     };
     return 0;
 };
@@ -708,7 +731,7 @@ fn buildFnBlockAsVar(fnInfo: &FnInfo, cx: &FnCx) -> HashMap<Int, BlockAsVar> ~ {
     };
     if castBlock.size() = 0 { return out; };
     // One O(N) pass: any cast temp used outside an active in-block readfield/tupleindex/isvariant is not fused.
-    let badFused: HashSet<Int> = HashSet::new();
+    badFused = BitSet::new();
     for blk in &fnInfo.blocks {
         n = size(&blk.lines);
         if n > 0 {
@@ -733,32 +756,32 @@ fn buildFnBlockAsVar(fnInfo: &FnInfo, cx: &FnCx) -> HashMap<Int, BlockAsVar> ~ {
                                             okHere = false;
                                         };
                                     };
-                                    if !okHere { badFused.insert(lv); };
+                                    if !okHere && lv >= 0 { badFused.insert(lv); };
                                 };
                             };
                         } else {
                             if tag.same("borrow") || tag.same("borrowmut") {
                                 br = integerAt(row, 3).unwrapOr(0 - 1);
-                                if castBlock.contains(&br) { badFused.insert(br); };
+                                if br >= 0 && castBlock.contains(&br) { badFused.insert(br); };
                             };
                             for op in rvalueOperands(row, 2) {
                                 ol2 = operandLocalTok(&op);
                                 if ol2 is Option::Some {
                                     lv2 = (ol2 as Option::Some).value;
-                                    if castBlock.contains(&lv2) { badFused.insert(lv2); };
+                                    if lv2 >= 0 && castBlock.contains(&lv2) { badFused.insert(lv2); };
                                 };
                             };
                         };
                     } else if wordIs(row, 0, "assignref") {
                         ar = integerAt(row, 1).unwrapOr(0 - 1);
-                        if castBlock.contains(&ar) { badFused.insert(ar); };
+                        if ar >= 0 && castBlock.contains(&ar) { badFused.insert(ar); };
                         pr = parseRefSteps(row, 2);
                         for s in &pr.steps {
                             if s is RefStepVal::RefIndex {
                                 ol3 = operandLocalTok((s as RefStepVal::RefIndex).op);
                                 if ol3 is Option::Some {
                                     lv3 = (ol3 as Option::Some).value;
-                                    if castBlock.contains(&lv3) { badFused.insert(lv3); };
+                                    if lv3 >= 0 && castBlock.contains(&lv3) { badFused.insert(lv3); };
                                 };
                             };
                         };
@@ -766,7 +789,7 @@ fn buildFnBlockAsVar(fnInfo: &FnInfo, cx: &FnCx) -> HashMap<Int, BlockAsVar> ~ {
                             ol4 = operandLocalTok(&op);
                             if ol4 is Option::Some {
                                 lv4 = (ol4 as Option::Some).value;
-                                if castBlock.contains(&lv4) { badFused.insert(lv4); };
+                                if lv4 >= 0 && castBlock.contains(&lv4) { badFused.insert(lv4); };
                             };
                         };
                     };
@@ -785,18 +808,10 @@ fn buildFnBlockAsVar(fnInfo: &FnInfo, cx: &FnCx) -> HashMap<Int, BlockAsVar> ~ {
             cks = (*bavRef).src.keys();
             for cki in 0..size(&cks) {
                 ck = get(&cks, cki);
-                if !badFused.contains(&ck) { fusedSet.insert(ck); };
+                if !badFused.contains(ck) { fusedSet.insert(ck); };
             };
             if fusedSet.size() > 0 {
-                // Rebuild entry with populated fused set (only once per block with fused casts).
-                newBav = BlockAsVar {
-                    hasAny: true,
-                    src: clone((*bavRef).src),
-                    validFrom: clone((*bavRef).validFrom),
-                    validUntil: clone((*bavRef).validUntil),
-                    fused: fusedSet
-                };
-                out.insert(bid, newBav);
+                dFused = setBavFused(&mut out, oi, fusedSet);
             };
         };
     };
@@ -931,11 +946,7 @@ fn collectTakeCandidates(
                     if tag.same("borrow") || tag.same("borrowmut") {
                         brRoot = integerAt(row, 3).unwrapOr(0 - 1);
                         if brRoot >= 0 {
-                            prevW = wHead.lookup(&brRoot, 0 - 1);
-                            wIdx = size(&wVal);
-                            wVal.push(d);
-                            wNext.push(prevW);
-                            wHead.insert(brRoot, wIdx);
+                            dW = pushWatcher(&mut wHead, &mut wVal, &mut wNext, brRoot, d);
                         };
                     };
                 };
