@@ -53,3 +53,27 @@ position and both lengths. Positions start at zero.
 
 `expectApprox` accepts an inclusive absolute `F64` tolerance. The tolerance
 must be finite and nonnegative. An infinity only matches itself.
+
+## Temporary directories
+
+```tersus
+import std::testing { tempDir, expectOk, fail };
+import std::fs { writeStr };
+
+created = tempDir();
+if created is Result::Ok {
+    dir = created.unwrap();
+    path = "{}/input".format(dir.path().asStr());
+    written = writeStr(path.asStr(), "fixture");
+    expectOk(&written);
+} else {
+    fail("could not create fixture directory");
+};
+```
+
+`tempDir()` returns `Result<TempDir, IoError>`. It creates a new directory
+under `/tmp` with mode 0700 (subject to umask) and retries name collisions.
+`dir.path()` borrows its path. Keep the owner in scope while using it. On
+normal scope exit, `TempDir` recursively removes the tree without following
+symlinks. Cleanup errors fail the test. Immediate process exits, including
+`fail` and `skip`, bypass cleanup.
