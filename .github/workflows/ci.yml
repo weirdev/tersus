@@ -5,6 +5,9 @@ on:
     branches: [master]
   pull_request:
     types: [opened, synchronize, reopened, unlabeled]
+  schedule:
+    - cron: '0 */3 * * *'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -15,8 +18,8 @@ permissions:
 # CI cleanly under this group rather than emitting an all-skipped run that would shadow
 # a real run's `CI` status check.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'push' && 'warm' || 'verify' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
 jobs:
   prepare:
@@ -41,8 +44,8 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
-          # Fail-closed default: run cold bootstrap on non-pull_request events
-          # (e.g. push), empty/unexpected diffs, or any git failure.
+          # Fail-closed default: run cold bootstrap on schedule/workflow_dispatch,
+          # empty/unexpected diffs, or any git failure (`push` skips downstream jobs).
           needs_bootstrap=true
           if [ "$EVENT_NAME" = "pull_request" ]; then
             diff_base=""
@@ -84,6 +87,8 @@ jobs:
             else
               echo "Could not resolve PR base commit; failing closed with needs_bootstrap=true."
             fi
+          elif [ "$EVENT_NAME" = "push" ]; then
+            echo "Master push event; warming prepare caches only (downstream jobs skipped)."
           else
             echo "Non-pull_request event ($EVENT_NAME); running cold bootstrap."
           fi
@@ -98,15 +103,15 @@ jobs:
           clang_hash=$(sha256sum /usr/bin/clang | cut -c1-16)
           echo "clang_hash=${clang_hash}" >> "$GITHUB_OUTPUT"
 
-      - name: Cache verified bootstrap seeds (master push)
-        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+      - name: Cache verified bootstrap seeds (master)
+        if: ${{ github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
         uses: actions/cache@v4
         with:
           path: ~/.cache/tersus-seeds
           key: seeds-v2-${{ runner.os }}-${{ hashFiles('tersus/bootstrap/*.sha256') }}
 
       - name: Restore verified bootstrap seeds (read-only on PR)
-        if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/master') }}
+        if: ${{ !(github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')) }}
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/tersus-seeds
@@ -138,9 +143,9 @@ jobs:
           fetch_seed runtime
           fetch_seed tersus
 
-      - name: Cache compiled freestanding compiler binary (master push)
+      - name: Cache compiled freestanding compiler binary (master)
         id: compiler_cache_push
-        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+        if: ${{ github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
         uses: actions/cache@v4
         with:
           path: ~/.cache/tersus-native/tersus-*
@@ -148,14 +153,14 @@ jobs:
 
       - name: Restore compiled freestanding compiler binary (read-only on PR)
         id: compiler_cache_pr
-        if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/master') }}
+        if: ${{ !(github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')) }}
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/tersus-native/tersus-*
           key: native-compiler-v1-${{ runner.os }}-${{ steps.toolchain.outputs.clang_hash }}-${{ hashFiles('tersus/bootstrap/build.sh', 'tersus/bootstrap/entry_fast.ll', 'tersus/bootstrap/*.sha256') }}
 
-      - name: Cache ThinLTO objects for unit-incremental compiler builds (master push)
-        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && steps.compiler_cache_push.outputs.cache-hit != 'true' }}
+      - name: Cache ThinLTO objects for unit-incremental compiler builds (master)
+        if: ${{ github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && steps.compiler_cache_push.outputs.cache-hit != 'true' }}
         uses: actions/cache@v4
         with:
           path: ~/.cache/tersus-thinlto
@@ -164,7 +169,7 @@ jobs:
             native-thinlto-v1-${{ runner.os }}-${{ steps.toolchain.outputs.clang_hash }}-
 
       - name: Restore ThinLTO objects for unit-incremental compiler builds (read-only on PR)
-        if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/master') && steps.compiler_cache_pr.outputs.cache-hit != 'true' }}
+        if: ${{ !(github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')) && steps.compiler_cache_pr.outputs.cache-hit != 'true' }}
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/tersus-thinlto
@@ -172,8 +177,8 @@ jobs:
           restore-keys: |
             native-thinlto-v1-${{ runner.os }}-${{ steps.toolchain.outputs.clang_hash }}-
 
-      - name: Cache warmed validators and std-cache (master push)
-        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+      - name: Cache warmed validators and std-cache (master)
+        if: ${{ github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
         uses: actions/cache@v4
         with:
           path: |
@@ -183,7 +188,7 @@ jobs:
           key: native-base-v6-${{ runner.os }}-${{ steps.toolchain.outputs.clang_hash }}-${{ hashFiles('tersus/bootstrap/build.sh', 'tersus/bootstrap/entry_fast.ll', 'tersus/bootstrap/*.sha256', 'tersus/lib/validation/**', 'tersus/lib/data/**', 'tersus/lib/std/**') }}
 
       - name: Restore warmed validators and std-cache (read-only on PR)
-        if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/master') }}
+        if: ${{ !(github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')) }}
         uses: actions/cache/restore@v4
         with:
           path: |
@@ -217,25 +222,28 @@ jobs:
           # (validator-proof-checked-* is warmed only on the two non-critical-path jobs that use it.)
           ./tersus check examples/hello.tersus
           rm -rf "$TERSUS_CACHE_DIR"/verdicts-* "$TERSUS_CACHE_DIR"/tmp
-          stage=/tmp/native-stage
-          rm -rf "$stage" /tmp/native-prepared
-          mkdir -p "$stage/cache" /tmp/native-prepared
-          cp -a "$PWD/tersus" "$stage/tersus"
-          cp -a "$TERSUS_RUNTIME_SEED_FILE" "$stage/runtime.ll"
           shopt -s nullglob
-          for entry in "$TERSUS_CACHE_DIR"/*.o "$TERSUS_CACHE_DIR"/validator-checked-* "$TERSUS_CACHE_DIR"/std-cache-*; do
-            cp -a "$entry" "$stage/cache/"
-          done
-          objs=( "$stage/cache"/*.o )
-          val_certs=( "$stage/cache"/validator-checked-*.cert )
-          std_ready=( "$stage/cache"/std-cache-v2-*/READY )
+          objs=( "$TERSUS_CACHE_DIR"/*.o )
+          val_certs=( "$TERSUS_CACHE_DIR"/validator-checked-*.cert )
+          std_ready=( "$TERSUS_CACHE_DIR"/std-cache-v2-*/READY )
           test "${#objs[@]}" -gt 0
           test "${#val_certs[@]}" -gt 0
           test "${#std_ready[@]}" -gt 0
-          tar -cf /tmp/native-prepared/native-prepared.tar -C "$stage" .
-          ls -lh /tmp/native-prepared/native-prepared.tar
+          if [ "${{ github.event_name }}" != "push" ]; then
+            stage=/tmp/native-stage
+            rm -rf "$stage" /tmp/native-prepared
+            mkdir -p "$stage/cache" /tmp/native-prepared
+            cp -a "$PWD/tersus" "$stage/tersus"
+            cp -a "$TERSUS_RUNTIME_SEED_FILE" "$stage/runtime.ll"
+            for entry in "$TERSUS_CACHE_DIR"/*.o "$TERSUS_CACHE_DIR"/validator-checked-* "$TERSUS_CACHE_DIR"/std-cache-*; do
+              cp -a "$entry" "$stage/cache/"
+            done
+            tar -cf /tmp/native-prepared/native-prepared.tar -C "$stage" .
+            ls -lh /tmp/native-prepared/native-prepared.tar
+          fi
 
       - name: Upload prepared compiler & warm cache artifact
+        if: ${{ github.event_name != 'push' }}
         uses: actions/upload-artifact@v4
         with:
           name: native-prepared
@@ -246,6 +254,7 @@ jobs:
   native:
     name: ${{ matrix.label || format('Native tests ({0}/7)', matrix.shard) }}
     needs: [prepare]
+    if: ${{ github.event_name != 'push' }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -265,7 +274,7 @@ jobs:
           - shard: integration-patterns-a
             label: Native integration (flat patterns A)
           - shard: integration-patterns-b1
-            label: Native integration (flat patterns B1)
+            label: Native integration (flat patterns B1 & MIR p2)
           - shard: integration-patterns-b2
             label: Native integration (flat patterns B2)
           - shard: integration-runtime-a
@@ -320,26 +329,26 @@ jobs:
             echo "TERSUS_VAL_WORKERS=4"
           } >> "$GITHUB_ENV"
 
-      - name: Cache compiled verdicts per shard (master push)
-        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+      - name: Cache compiled verdicts per shard (master schedule/dispatch)
+        if: ${{ github.ref == 'refs/heads/master' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
         uses: actions/cache@v4
         with:
           path: ~/.cache/tersus-native/verdicts-*
-          key: native-verdicts-v5-${{ runner.os }}-${{ startsWith(matrix.shard, 'integration-') && matrix.shard || format('corpus7-{0}', matrix.shard) }}-${{ hashFiles('tersus/bootstrap/*.sha256', 'tersus/lib/**', 'tersus/compiler/**') }}
+          key: native-verdicts-v5-${{ runner.os }}-${{ startsWith(matrix.shard, 'integration-') && matrix.shard || format('corpus7-{0}', matrix.shard) }}-${{ startsWith(matrix.shard, 'integration-') && hashFiles('tersus/bootstrap/*.sha256', 'tersus/lib/**', 'tersus/compiler/**', 'tersus/tests/integration/**', 'tersus/scripts/run_integration.py') || hashFiles('tersus/bootstrap/*.sha256', 'tersus/lib/**', 'tersus/compiler/**') }}
           restore-keys: |
             native-verdicts-v5-${{ runner.os }}-${{ startsWith(matrix.shard, 'integration-') && matrix.shard || format('corpus7-{0}', matrix.shard) }}-
 
       - name: Restore compiled verdicts per shard (read-only on PR)
-        if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/master') }}
+        if: ${{ !(github.ref == 'refs/heads/master' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')) }}
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/tersus-native/verdicts-*
-          key: native-verdicts-v5-${{ runner.os }}-${{ startsWith(matrix.shard, 'integration-') && matrix.shard || format('corpus7-{0}', matrix.shard) }}-${{ hashFiles('tersus/bootstrap/*.sha256', 'tersus/lib/**', 'tersus/compiler/**') }}
+          key: native-verdicts-v5-${{ runner.os }}-${{ startsWith(matrix.shard, 'integration-') && matrix.shard || format('corpus7-{0}', matrix.shard) }}-${{ startsWith(matrix.shard, 'integration-') && hashFiles('tersus/bootstrap/*.sha256', 'tersus/lib/**', 'tersus/compiler/**', 'tersus/tests/integration/**', 'tersus/scripts/run_integration.py') || hashFiles('tersus/bootstrap/*.sha256', 'tersus/lib/**', 'tersus/compiler/**') }}
           restore-keys: |
             native-verdicts-v5-${{ runner.os }}-${{ startsWith(matrix.shard, 'integration-') && matrix.shard || format('corpus7-{0}', matrix.shard) }}-
 
-      - name: Forget restored verdicts on master push
-        if: ${{ startsWith(matrix.shard, 'integration-') && github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+      - name: Forget restored verdicts on master schedule/dispatch
+        if: ${{ startsWith(matrix.shard, 'integration-') && github.ref == 'refs/heads/master' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
         run: rm -rf ~/.cache/tersus-native/verdicts-*
 
       - name: Run native corpus shard (4 parallel sub-shards of 28 per runner)
@@ -388,7 +397,7 @@ jobs:
   bootstrap-units:
     name: ${{ matrix.label }}
     needs: [prepare]
-    if: ${{ needs.prepare.outputs.needs_bootstrap == 'true' }}
+    if: ${{ github.event_name != 'push' && needs.prepare.outputs.needs_bootstrap == 'true' }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -440,8 +449,8 @@ jobs:
             echo "TERSUS_VAL_WORKERS=4"
           } >> "$GITHUB_ENV"
 
-      - name: Cache compiled verdicts per shard (master push)
-        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+      - name: Cache compiled verdicts per shard (master schedule/dispatch)
+        if: ${{ github.ref == 'refs/heads/master' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
         uses: actions/cache@v4
         with:
           path: ~/.cache/tersus-native/verdicts-*
@@ -450,7 +459,7 @@ jobs:
             native-verdicts-v5-${{ runner.os }}-bootstrap-${{ matrix.unit }}-
 
       - name: Restore compiled verdicts per shard (read-only on PR)
-        if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/master') }}
+        if: ${{ !(github.ref == 'refs/heads/master' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')) }}
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/tersus-native/verdicts-*
@@ -458,8 +467,8 @@ jobs:
           restore-keys: |
             native-verdicts-v5-${{ runner.os }}-bootstrap-${{ matrix.unit }}-
 
-      - name: Forget restored verdicts on master push
-        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+      - name: Forget restored verdicts on master schedule/dispatch
+        if: ${{ github.ref == 'refs/heads/master' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
         run: rm -rf ~/.cache/tersus-native/verdicts-*
 
       - name: Emit bootstrap unit IR in parallel across 3 runners
@@ -496,7 +505,7 @@ jobs:
     name: Cold bootstrap fixpoint (C1+F1+E1 == T0, R1 == R0)
     runs-on: ubuntu-latest
     needs: [prepare, bootstrap-units]
-    if: ${{ needs.prepare.outputs.needs_bootstrap == 'true' }}
+    if: ${{ github.event_name != 'push' && needs.prepare.outputs.needs_bootstrap == 'true' }}
     timeout-minutes: 10
     defaults:
       run:
@@ -541,6 +550,7 @@ jobs:
     steps:
       - name: Require prepare, all native jobs, and required bootstrap jobs to succeed
         env:
+          EVENT_NAME: ${{ github.event_name }}
           PREPARE_RESULT: ${{ needs.prepare.result }}
           NATIVE_RESULT: ${{ needs.native.result }}
           NEEDS_BOOTSTRAP: ${{ needs.prepare.outputs.needs_bootstrap }}
@@ -548,8 +558,15 @@ jobs:
           BOOTSTRAP_VERIFY_RESULT: ${{ needs.bootstrap-verify.result }}
         run: |
           set -euo pipefail
-          echo "prepare=$PREPARE_RESULT native=$NATIVE_RESULT needs_bootstrap=$NEEDS_BOOTSTRAP bootstrap-units=$BOOTSTRAP_UNITS_RESULT bootstrap-verify=$BOOTSTRAP_VERIFY_RESULT"
+          echo "event=$EVENT_NAME prepare=$PREPARE_RESULT native=$NATIVE_RESULT needs_bootstrap=$NEEDS_BOOTSTRAP bootstrap-units=$BOOTSTRAP_UNITS_RESULT bootstrap-verify=$BOOTSTRAP_VERIFY_RESULT"
           test "$PREPARE_RESULT" = "success"
+          if [ "$EVENT_NAME" = "push" ]; then
+            # Master push warms prepare caches only (prepare + ci-pass) so back-to-back PRs never queue behind a redundant 20-runner post-merge sweep; scheduled/dispatch master runs verify and refresh verdict caches.
+            test "$NATIVE_RESULT" = "skipped"
+            test "$BOOTSTRAP_UNITS_RESULT" = "skipped"
+            test "$BOOTSTRAP_VERIFY_RESULT" = "skipped"
+            exit 0
+          fi
           test "$NATIVE_RESULT" = "success"
           if [ "$NEEDS_BOOTSTRAP" = "true" ]; then
             test "$BOOTSTRAP_UNITS_RESULT" = "success"

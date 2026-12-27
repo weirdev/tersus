@@ -95,7 +95,10 @@ def manifest(compiler):
             Lane(4, [python('proof_program_cache'), python('ghost_validation_modes')]),
         ]),
         Bucket('integration-patterns-a', [Lane(4, [patterns('a')])]),
-        Bucket('integration-patterns-b1', [Lane(4, [patterns('b1')])]),
+        Bucket('integration-patterns-b1', [
+            Lane(2, [patterns('b1')]),
+            Lane(2, [native('mir_passes_and_cli_p2', mir, entry_finish=True)]),
+        ]),
         Bucket('integration-patterns-b2', [Lane(4, [patterns('b2')])]),
         Bucket('integration-runtime-a', [
             Lane(4, [native('cache_and_seed_refusal', ('compiler',), entry_finish=True)]),
