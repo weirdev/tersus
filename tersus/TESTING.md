@@ -77,10 +77,12 @@ if created is Result::Ok {
 
 `tempDir()` returns `Result<TempDir, IoError>`. It creates a new directory
 under `/tmp` with mode 0700 (subject to umask) and retries name collisions.
-`dir.path()` borrows its path. Keep the owner in scope while using it. On
-normal scope exit, `TempDir` recursively removes the tree without following
-symlinks. Cleanup errors fail the test. Immediate process exits, including
-`fail` and `skip`, bypass cleanup.
+`dir.path()` borrows its path. Keep the owner in scope while using it. Do
+not rename, remove or replace the root: cleanup uses its original path and
+would remove a replacement. When the owner drops in the creating process,
+`TempDir` recursively removes the tree without following symlinks. A forked
+child does not remove its parent's fixture. Cleanup errors fail the test.
+Immediate process exits, including `fail` and `skip`, bypass cleanup.
 
 ## Checking allocations
 
