@@ -1,0 +1,229 @@
+import std::property { Property, Op, Failure };
+import std::alloc { Checked };
+import std::async::waiter { WaitQueue };
+import std::task::task { Waker, Context, RawWaker, RawWakerVTable };
+import std::atomic::atomic { AtomicInt, Ordering, rmw64Add };
+import std::async::channel { AsyncChannel };
+import std::sync::channel { TrySendResult, TryRecvResult };
+import std::future::future { pollOnce };
+import std::sys::linux { sysExit };
+
+// Replay the history for each key, including keys displaced by a removal.
+fn expectedAt(ops: &List<Op>, end: Int, key: Int) -> (Bool, Int)
+    [{ affirm end >= 0; affirm end <= size(ops); }] [{ }] {
+    present = false;
+    value = -1;
+    for j in 0..end {
+        op = get(ops, j);
+        if op.value % 24 = key {
+            if op.kind = 0 { present = true; value = op.value; }
+            else if op.kind = 1 {
+                if !present { present = true; value = j; };
+            } else { present = false; value = -1; };
+        };
+    };
+    return (present, value);
+};
+
+fn mapModel(ops: &List<Op>) -> Bool {
+    let m: HashMap<Int, Int> = HashMap::new();
+    for i in 0..size(ops) {
+        op = get(ops, i);
+        key = op.value % 24;
+        (has, oldValue) = expectedAt(ops, i, key);
+        if op.kind = 0 {
+            if m.insert(key, op.value) = has { return false; };
+        } else if op.kind = 1 {
+            if m.insertIfAbsent(key, i) = has { return false; };
+        } else {
+            if m.remove(key) != has { return false; };
+        };
+        countKeys = 0;
+        for k in 0..24 {
+            (present, value) = expectedAt(ops, i + 1, k);
+            fallback = if value = i { i + 1 } else { i };
+            expected = if present { value } else { fallback };
+            if m.contains(k) != present || m.lookup(k, fallback) != expected { return false; };
+            if present { countKeys = countKeys + 1; };
+        };
+        if m.size() != countKeys { return false; };
+    };
+    return true;
+};
+
+// Rank by counting smaller elements and earlier ties, independent of either sort.
+fn sortModel(xs: &List<Int>) -> Bool {
+    merged = sortBy(xs, fn(a, b) => *a < *b);
+    heap = clone(*xs);
+    d = sortIntsInPlace(&mut heap);
+    if merged != heap { return false; };
+    for i in 0..size(xs) {
+        x = get(xs, i);
+        rank = 0;
+        for j in 0..size(xs) {
+            y = get(xs, j);
+            if y < x || (y = x && j < i) { rank = rank + 1; };
+        };
+        if rank < 0 || rank >= size(&merged) || get(merged, rank) != x { return false; };
+    };
+    return true;
+};
+
+fn lastShared(slots: Int, n: Int) -> Int [{ affirm slots >= 2; affirm n >= 2; }] [{
+    affirm return >= 1; affirm return < slots; affirm return < n;
+}] {
+    if n < slots { return n - 1; };
+    return slots - 1;
+};
+
+// Check both ends of the retained prefix while a second block is live.
+fn allocatorModel(ops: &List<Op>) -> Bool ~ {
+    ck = Checked::new();
+    ok = true;
+    slots = 2;
+    for i in 0..size(ops) [{ affirm slots >= 2; }] {
+        op = get(ops, i);
+        n = 2 + op.value % 32;
+        with ck {
+            (p, b) = ck.alloc(slots);
+            b = Addr::write(p, 0, op.value, b);
+            ok = ok && ck.liveCount() = 1 && ck.liveBytes() = 8 * slots;
+            (q, temp) = ck.alloc(1);
+            temp = Addr::write(q, 0, i, temp);
+            last = lastShared(slots, n);
+            marker = if op.value = 101 { 102 } else { 101 };
+            b = Addr::write(p, last, marker, b);
+            (p, b) = ck.resize(p, n, b);
+            ok = ok && Addr::get(p, last, b) = marker;
+            b = Addr::dropValue(p, last, b);
+            ok = ok && ck.liveCount() = 2 && ck.liveBytes() = (n + 1) * 8;
+            ok = ok && Addr::get(p, 0, b) = op.value && Addr::get(q, 0, temp) = i;
+            b = Addr::dropValue(p, 0, b);
+            temp = Addr::dropValue(q, 0, temp);
+            if op.kind = 0 {
+                freed = ck.free(p, b);
+                ok = ok && ck.liveCount() = 1 && ck.liveBytes() = 8;
+                freed = ck.free(q, temp);
+            } else {
+                freed = ck.free(q, temp);
+                ok = ok && ck.liveCount() = 1 && ck.liveBytes() = n * 8;
+                freed = ck.free(p, b);
+            };
+        };
+        if !ok || ck.liveCount() != 0 || ck.liveBytes() != 0 { return false; };
+        slots = n;
+    };
+    return true;
+};
+
+// Drive actual async registrations and cancellations without threads or timing.
+fn cancellationModel(ops: &List<Op>) -> Bool {
+    q = WaitQueue::new();
+    let fifo: List<Int> = [];
+    for i in 0..size(ops) {
+        op = get(ops, i);
+        id = 1 + op.value % 8;
+        exists = false;
+        for j in 0..size(&fifo) { if get(fifo, j) = id { exists = true; }; };
+        if op.kind = 0 {
+            if q.registerKind(id, id, Waker::noop()) != id { return false; };
+            if !exists { fifo.push(id); };
+        } else if op.kind = 1 {
+            if q.cancel(id) != exists { return false; };
+            fifo = filter(&fifo, fn(x: &Int) => *x != id);
+        } else {
+            popped = q.popOne() is Option::Some;
+            if popped != (size(&fifo) > 0) { return false; };
+            if size(&fifo) > 0 { fifo = List::sliceCopy(&fifo, 1, size(&fifo)); };
+        };
+        if q.len() != size(&fifo) { return false; };
+        if size(&fifo) > 0 && q.frontKind() != get(fifo, 0) { return false; };
+        for j in 0..size(&fifo) { if !q.contains(get(fifo, j)) { return false; }; };
+    };
+    return true;
+};
+
+fn ignoreWake(data: Addr<Byte>) -> Int { return 0; };
+fn recordWake(data: Addr<Byte>) -> Int {
+    return rmw64Add(Addr::toInt(data), 1, Ordering::SeqCst);
+};
+
+// The test owns both counters until after the channel and all its waiters drop.
+fn recordingContext(addr: Int) -> Context {
+    return Context::fromWaker(Waker::fromRaw(RawWaker {
+        data: Addr::fromInt(addr),
+        vtable: RawWakerVTable { tag: 101, cloneFn: ignoreWake, wakeFn: recordWake,
+            wakeByRefFn: recordWake, dropFn: ignoreWake },
+    }));
+};
+
+fn cancelPending<T>(future: T) -> Int ~ { return 0; };
+
+fn checkHandoff<T>(head: T, tail: T, first: &AtomicInt, second: &AtomicInt, before: Int, wakes: Int) -> Bool ~ {
+    if first.load(Ordering::SeqCst) != wakes || second.load(Ordering::SeqCst) != before { return false; };
+    d = cancelPending(head);
+    if second.load(Ordering::SeqCst) != wakes { return false; };
+    d = cancelPending(tail);
+    return first.load(Ordering::SeqCst) = wakes && second.load(Ordering::SeqCst) = wakes;
+};
+
+// A queued cancellation must be silent. A notified head must wake the second
+// waiter on drop, before the test polls or makes any further progress.
+fn channelModel(ops: &List<Op>) -> Bool ~ {
+    first = AtomicInt::new(0);
+    second = AtomicInt::new(0);
+    cx = recordingContext(first.rawAddr());
+    next = recordingContext(second.rawAddr());
+    let ch: AsyncChannel<Int> = AsyncChannel::bounded(1);
+    wakes = 0;
+    full = false;
+    saved = 0;
+    for i in 0..size(ops) {
+        op = get(ops, i);
+        before = wakes;
+        if full {
+            head = ch.send(op.value);
+            tail = ch.send(i);
+            if !pollOnce(&mut head, &mut cx).isPending() || !pollOnce(&mut tail, &mut next).isPending() { return false; };
+            if op.kind != 0 {
+                got = ch.tryRecv();
+                if !(got is TryRecvResult::Value) { return false; };
+                if (got as TryRecvResult::Value).value != saved { return false; };
+                full = false;
+                wakes = wakes + 1;
+            };
+            if !checkHandoff(head, tail, &first, &second, before, wakes) { return false; };
+        } else {
+            head = ch.recv();
+            tail = ch.recv();
+            if !pollOnce(&mut head, &mut cx).isPending() || !pollOnce(&mut tail, &mut next).isPending() { return false; };
+            if op.kind != 0 {
+                if !(ch.trySend(op.value) is TrySendResult::Sent) { return false; };
+                full = true;
+                saved = op.value;
+                wakes = wakes + 1;
+            };
+            if !checkHandoff(head, tail, &first, &second, before, wakes) { return false; };
+        };
+        if ch.isFull() != full { return false; };
+    };
+    if ch.close() != 0 { return false; };
+    last = ch.tryRecv();
+    if !full { return last is TryRecvResult::Closed; };
+    return last is TryRecvResult::Value && (last as TryRecvResult::Value).value = saved;
+};
+
+fn verify<'a>(name: Str<'a>, result: Option<Failure>) -> Int ~ {
+    if let Option::Some { value: failure } = result {
+        d = "{}: {}\n".format(name, failure.describe()).printError();
+        return sysExit(1);
+    };
+    return 0;
+};
+
+a = verify("HashMap", Property::new(41, 24).operations(48, 3, fn(ops: &List<Op>) => mapModel(ops)));
+b = verify("sort", Property::new(42, 32).lists(40, fn(xs: &List<Int>) => sortModel(xs)));
+c = verify("allocator", Property::new(43, 12).operations(24, 2, fn(ops: &List<Op>) -> Bool ~ => allocatorModel(ops)));
+d = verify("cancel", Property::new(44, 24).operations(48, 3, fn(ops: &List<Op>) => cancellationModel(ops)));
+e = verify("channel", Property::new(45, 12).operations(24, 2, fn(ops: &List<Op>) -> Bool ~ => channelModel(ops)));
+return 0;

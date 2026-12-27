@@ -1,0 +1,177 @@
+pub import std::property::generator { Generator, Op };
+import std::core::types { List, Option };
+import std::core::clone { map };
+import std::string { String, Str, Format };
+
+struct Property {
+    seed: Int,
+    cases: Int,
+} invariant [{ affirm cases > 0; }];
+
+struct Failure {
+    pub seed: Int,
+    pub index: Int,
+    pub caseSeed: Int,
+    pub minimal: List<Op>,
+    scalar: Bool,
+    trace: Bool,
+};
+
+impl Failure {
+    fn describe(self: &Self) -> String {
+        out = "seed={} index={} caseSeed={} minimal=".format(self.seed, self.index, self.caseSeed);
+        if !self.scalar { d = "[".formatInto(&mut out); };
+        for i in 0..size(&self.minimal) {
+            op = get(self.minimal, i);
+            if i > 0 { d = ", ".formatInto(&mut out); };
+            if self.trace { d = "({}, {})".formatInto(&mut out, op.kind, op.value); }
+            else { d = "{}".formatInto(&mut out, op.value); };
+        };
+        if !self.scalar { d = "]".formatInto(&mut out); };
+        return out;
+    };
+};
+
+trait Predicate {
+    fn passes(self: &Self, ops: &List<Op>) -> Bool;
+};
+
+struct Scalar<F> { func: F };
+struct Collection<F> { func: F };
+struct Trace<F> { func: F };
+
+impl<F: Fn(&self, Int) -> Bool> Predicate for Scalar<F> {
+    fn passes(self: &Self, ops: &List<Op>) -> Bool {
+        if size(ops) != 1 { return false; };
+        f = &self.func;
+        return f(get(ops, 0).value);
+    };
+};
+
+impl<F: Fn(&self, &List<Int>) -> Bool> Predicate for Collection<F> {
+    fn passes(self: &Self, ops: &List<Op>) -> Bool {
+        xs = map(ops, fn(op: &Op) => op.value);
+        f = &self.func;
+        return f(&xs);
+    };
+};
+
+impl<F: Fn(&self, &List<Op>) -> Bool> Predicate for Trace<F> {
+    fn passes(self: &Self, ops: &List<Op>) -> Bool {
+        f = &self.func;
+        return f(ops);
+    };
+};
+
+fn without(ops: &List<Op>, start: Int, width: Int) -> List<Op> {
+    out = [];
+    for i in 0..size(ops) {
+        if i < start || i - start >= width { out.push(get(ops, i)); };
+    };
+    return out;
+};
+
+fn sample(caseSeed: Int, maxLen: Int, kinds: Int, scalar: Bool) -> List<Op>
+    [{ affirm maxLen >= 0; affirm kinds >= 0; }] [{ }] {
+    g = Generator::new(caseSeed);
+    if scalar { return [Op { kind: 0, value: g.integer() }]; };
+    if kinds = 0 {
+        xs = g.integers(maxLen);
+        return map(&xs, fn(x: &Int) => Op { kind: 0, value: *x });
+    };
+    return g.operations(maxLen, kinds);
+};
+
+// Try whole chunks before individual deletions. A deletion shifts the next chunk into place.
+fn deleteChunks<F: Predicate>(test: &F, input: List<Op>) -> List<Op> ~ {
+    best = input;
+    width = size(&best);
+    while width > 0 ~ {
+        i = 0;
+        while i < size(&best) ~ {
+            candidate = without(&best, i, width);
+            if !test.passes(&candidate) { best = candidate; }
+            else { i = i + width; };
+        };
+        width = width / 2;
+    };
+    return best;
+};
+
+// Keep a failing endpoint. Never negate the input: it can be INT64_MIN.
+fn reduceField<F: Predicate>(test: &F, ops: &mut List<Op>, i: Int, kind: Bool) -> Bool writes(ops)
+    [{ affirm i >= 0; affirm i < size(*ops); }] [{ affirm size(*ops) = old(size(*ops)); }] ~ {
+    op = get(*ops, i);
+    original = if kind { op.kind } else { op.value };
+    if original = 0 { return false; };
+    bad = original;
+    good = 0;
+    probe = 0;
+    while true [{ affirm i >= 0; affirm i < size(*ops); }] ~ {
+        if kind { op.kind = probe; } else { op.value = probe; };
+        (*ops).set(i, op);
+        if test.passes(&*ops) { good = probe; } else { bad = probe; };
+        if bad = 0 || bad - good = 1 || bad - good = -1 { break; };
+        probe = good + (bad - good) / 2;
+    };
+    if kind { op.kind = bad; } else { op.value = bad; };
+    (*ops).set(i, op);
+    return bad != original;
+};
+
+fn shrink<F: Predicate>(test: &F, input: List<Op>, scalar: Bool) -> List<Op> ~ {
+    best = input;
+    changed = true;
+    while changed ~ {
+        n = size(&best);
+        if !scalar { best = deleteChunks(test, best); };
+        changed = size(&best) < n;
+        len = size(&best);
+        for i in 0..len [{ affirm size(best) = len; }] {
+            k = reduceField(test, &mut best, i, true);
+            v = reduceField(test, &mut best, i, false);
+            changed = changed || k || v;
+        };
+    };
+    return best;
+};
+
+impl Property {
+    fn new(seed: Int, cases: Int) -> Self [{ affirm cases > 0; }] [{ }] {
+        return Property { seed: seed, cases: cases };
+    };
+
+    fn replay(caseSeed: Int) -> Self { return Property::new(caseSeed, 1); };
+
+    fn check<F: Predicate>(self: &Self, maxLen: Int, kinds: Int, scalar: Bool, test: &F) -> Option<Failure>
+        [{ affirm maxLen >= 0; affirm kinds >= 0; }] [{ }] ~ {
+        seeds = Generator::new(self.seed);
+        caseSeed = self.seed;
+        for i in 0..self.cases {
+            ops = sample(caseSeed, maxLen, kinds, scalar);
+            if !test.passes(&ops) {
+                best = shrink(test, ops, scalar);
+                failure = Failure { seed: self.seed, index: i, caseSeed: caseSeed, minimal: best,
+                    scalar: scalar, trace: kinds > 0 };
+                return Option::Some { value: failure };
+            };
+            // Separate the case stream from the draws within each case.
+            caseSeed = intrinsic::bitXor(seeds.next(), -1);
+        };
+        return Option::None;
+    };
+
+    fn integers<F: Fn(&self, Int) -> Bool>(self: &Self, test: F) -> Option<Failure> ~ {
+        return self.check(1, 0, true, Scalar { func: test });
+    };
+
+    fn lists<F: Fn(&self, &List<Int>) -> Bool>(self: &Self, maxLen: Int, test: F) -> Option<Failure>
+        [{ affirm maxLen >= 0; }] [{ }] ~ {
+        return self.check(maxLen, 0, false, Collection { func: test });
+    };
+
+    fn operations<F: Fn(&self, &List<Op>) -> Bool>(self: &Self, maxLen: Int, kinds: Int, test: F) -> Option<Failure>
+        [{ affirm maxLen >= 0; affirm kinds > 0; }] [{ }] ~ {
+        return self.check(maxLen, kinds, false, Trace { func: test });
+    };
+};
