@@ -5,7 +5,7 @@ import std::core::ownership { Clone, Copy };
 import std::eq::eq { Eq };
 import std::ops { Hash, hashCombine };
 import std::task::task { Poll, Context };
-import std::future::future { Future, SpecPred };
+import std::future::future { Future, SpecPred, optSpecHolds };
 
 // ---- YieldNow ----
 
@@ -54,6 +54,42 @@ fn yieldNow() -> YieldNow [{ }] [{
 
 // ---- Join2 ----
 
+pub ghost struct Join2Spec<SA, SB> {
+    pub a: Option<SA>,
+    pub b: Option<SB>,
+};
+
+impl<A, B, SA: SpecPred<A>, SB: SpecPred<B>> SpecPred<(A, B)> for Join2Spec<SA, SB> {
+    ghost fn holds(self: &Self, out: (A, B)) -> Bool [{ }] [{
+        affirm optSpecHolds(self.a, out.0) = true && optSpecHolds(self.b, out.1) = true => return = true;
+        affirm return = true => self.a is Option::Some => SpecPred::holds((self.a as Option::Some).value, out.0) = true;
+        affirm return = true => self.b is Option::Some => SpecPred::holds((self.b as Option::Some).value, out.1) = true;
+    }] {
+        if !optSpecHolds(&self.a, out.0) { return false; };
+        return optSpecHolds(&self.b, out.1);
+    };
+};
+
+ghost fn proveJoin2Holds<A, B, SA: SpecPred<A>, SB: SpecPred<B>>(
+    s: &Join2Spec<SA, SB>,
+    out: &(A, B)
+) -> Int [{
+    affirm s.a is Option::Some => SpecPred::holds((s.a as Option::Some).value, (*out).0) = true;
+    affirm s.b is Option::Some => SpecPred::holds((s.b as Option::Some).value, (*out).1) = true;
+}] [{
+    affirm SpecPred::holds(*s, *out) = true;
+}] {
+    ha = optSpecHolds(&s.a, (*out).0);
+    hb = optSpecHolds(&s.b, (*out).1);
+    ok = SpecPred::holds(s, *out);
+    if s.a is Option::Some {
+        if s.b is Option::Some { return 0; };
+        return 0;
+    };
+    if s.b is Option::Some { return 0; };
+    return 0;
+};
+
 // Drives two futures concurrently on the same task until both resolve, dropping each
 // inner future as soon as it finishes so held resources release promptly.
 struct Join2<FA: Future, FB: Future> {
@@ -62,19 +98,17 @@ struct Join2<FA: Future, FB: Future> {
     outA: Option<FA::Output>,
     outB: Option<FB::Output>,
     turn: Int,
-};
+    ghost spec: Join2Spec<FA::Spec, FB::Spec>,
+} invariant [{
+    affirm futA is Option::Some => Future::spec((futA as Option::Some).value) === spec.a;
+    affirm futB is Option::Some => Future::spec((futB as Option::Some).value) === spec.b;
+    affirm outA is Option::Some => spec.a is Option::Some => SpecPred::holds((spec.a as Option::Some).value, (outA as Option::Some).value) = true;
+    affirm outB is Option::Some => spec.b is Option::Some => SpecPred::holds((spec.b as Option::Some).value, (outB as Option::Some).value) = true;
+}];
 
-fn join2<FA: Future, FB: Future>(a: FA, b: FB) -> Join2<FA, FB> [{ }] [{ }] {
-    return Join2<FA, FB> {
-        futA: Option::Some { value: a },
-        futB: Option::Some { value: b },
-        outA: Option::None,
-        outB: Option::None,
-        turn: 0,
-    };
-};
-
-fn pollJoinArmA<FA: Future, FB: Future>(st: &mut Join2<FA, FB>, cx: &mut Context) -> Int [{ }] [{ }] {
+fn pollJoinArmA<FA: Future, FB: Future>(st: &mut Join2<FA, FB>, cx: &mut Context) -> Int [{ }] [{
+    affirm (*st).spec === old((*st).spec);
+}] {
     aOpt = mem::replace(&mut (*st).futA, Option::None);
     match aOpt {
         Option::Some { value: fa } => {
@@ -94,7 +128,9 @@ fn pollJoinArmA<FA: Future, FB: Future>(st: &mut Join2<FA, FB>, cx: &mut Context
     return 0;
 };
 
-fn pollJoinArmB<FA: Future, FB: Future>(st: &mut Join2<FA, FB>, cx: &mut Context) -> Int [{ }] [{ }] {
+fn pollJoinArmB<FA: Future, FB: Future>(st: &mut Join2<FA, FB>, cx: &mut Context) -> Int [{ }] [{
+    affirm (*st).spec === old((*st).spec);
+}] {
     bOpt = mem::replace(&mut (*st).futB, Option::None);
     match bOpt {
         Option::Some { value: fb } => {
@@ -116,7 +152,16 @@ fn pollJoinArmB<FA: Future, FB: Future>(st: &mut Join2<FA, FB>, cx: &mut Context
 
 impl<FA: Future, FB: Future> Future for Join2<FA, FB> {
     type Output = (FA::Output, FB::Output);
-    fn poll(self: &mut Self, cx: &mut Context) -> Poll<(FA::Output, FB::Output)> [{ }] [{ }] {
+    type Spec = Join2Spec<FA::Spec, FB::Spec>;
+    ghost fn spec(self: &Self) -> Option<Join2Spec<FA::Spec, FB::Spec>> [{ }] [{
+        affirm return === Option::Some { value: self.spec };
+    }] {
+        return Option::Some { value: self.spec };
+    };
+    fn poll(self: &mut Self, cx: &mut Context) -> Poll<(FA::Output, FB::Output)> [{ }] [{
+        affirm Future::spec(*self) === old(Future::spec(*self));
+        affirm return is Poll::Ready => Future::spec(*self) is Option::Some => SpecPred::holds((Future::spec(*self) as Option::Some).value, (return as Poll::Ready).value) = true;
+    }] {
         firstA = (*self).turn % 2 = 0;
         (*self).turn = (*self).turn + 1;
         if firstA {
@@ -129,15 +174,41 @@ impl<FA: Future, FB: Future> Future for Join2<FA, FB> {
         if (*self).outA is Option::Some && (*self).outB is Option::Some {
             aVal = mem::replace(&mut (*self).outA, Option::None);
             bVal = mem::replace(&mut (*self).outB, Option::None);
-            return match aVal {
-                Option::Some { value: va } => match bVal {
-                    Option::Some { value: vb } => Poll::Ready { value: (va, vb) },
-                    Option::None => Poll::Pending,
+            match aVal {
+                Option::Some { value: va } => {
+                    match bVal {
+                        Option::Some { value: vb } => {
+                            pair = (va, vb);
+                            ghost d = proveJoin2Holds(&(*self).spec, &pair);
+                            return Poll::Ready { value: pair };
+                        },
+                        Option::None => { return Poll::Pending; },
+                    };
                 },
-                Option::None => Poll::Pending,
+                Option::None => { return Poll::Pending; },
             };
         };
         return Poll::Pending;
+    };
+};
+
+ghost fn mkJoin2Spec<FA: Future, FB: Future>(a: &FA, b: &FB) -> Join2Spec<FA::Spec, FB::Spec> [{ }] [{
+    affirm return === Join2Spec<FA::Spec, FB::Spec> { a: Future::spec(*a), b: Future::spec(*b) };
+}] {
+    return Join2Spec<FA::Spec, FB::Spec> { a: Future::spec(a), b: Future::spec(b) };
+};
+
+fn join2<FA: Future, FB: Future>(a: FA, b: FB) -> Join2<FA, FB> [{ }] [{
+    affirm Future::spec(return) === Option::Some { value: Join2Spec<FA::Spec, FB::Spec> { a: Future::spec(a), b: Future::spec(b) } };
+}] {
+    ghost sp = mkJoin2Spec(&a, &b);
+    return Join2<FA, FB> {
+        futA: Option::Some { value: a },
+        futB: Option::Some { value: b },
+        outA: Option::None,
+        outB: Option::None,
+        turn: 0,
+        spec: sp,
     };
 };
 
@@ -197,67 +268,122 @@ impl<A, B> Either<A, B> {
     };
 };
 
+pub ghost struct Select2Spec<SA, SB> {
+    pub a: Option<SA>,
+    pub b: Option<SB>,
+};
+
+impl<A, B, SA: SpecPred<A>, SB: SpecPred<B>> SpecPred<Either<A, B>> for Select2Spec<SA, SB> {
+    ghost fn holds(self: &Self, out: Either<A, B>) -> Bool [{ }] [{
+        affirm out is Either::Left && optSpecHolds(self.a, (out as Either::Left).value) = true => return = true;
+        affirm out is Either::Right && optSpecHolds(self.b, (out as Either::Right).value) = true => return = true;
+        affirm return = true => out is Either::Left => self.a is Option::Some => SpecPred::holds((self.a as Option::Some).value, (out as Either::Left).value) = true;
+        affirm return = true => out is Either::Right => self.b is Option::Some => SpecPred::holds((self.b as Option::Some).value, (out as Either::Right).value) = true;
+    }] {
+        if out is Either::Left {
+            return optSpecHolds(&self.a, (out as Either::Left).value);
+        };
+        return optSpecHolds(&self.b, (out as Either::Right).value);
+    };
+};
+
+ghost fn proveSelect2Holds<A, B, SA: SpecPred<A>, SB: SpecPred<B>>(
+    s: &Select2Spec<SA, SB>,
+    out: &Either<A, B>
+) -> Int [{
+    affirm *out is Either::Left => s.a is Option::Some => SpecPred::holds((s.a as Option::Some).value, (*out as Either::Left).value) = true;
+    affirm *out is Either::Right => s.b is Option::Some => SpecPred::holds((s.b as Option::Some).value, (*out as Either::Right).value) = true;
+}] [{
+    affirm SpecPred::holds(*s, *out) = true;
+}] {
+    if *out is Either::Left {
+        ha = optSpecHolds(&s.a, ((*out) as Either::Left).value);
+        ok = SpecPred::holds(s, *out);
+        if s.a is Option::Some { return 0; };
+        return 0;
+    };
+    hb = optSpecHolds(&s.b, ((*out) as Either::Right).value);
+    ok = SpecPred::holds(s, *out);
+    if s.b is Option::Some { return 0; };
+    return 0;
+};
+
 // Races two futures fairly on the same task; as soon as one resolves, the losing future is
 // dropped immediately (triggering its cancellation Drop before Ready is returned).
 struct Select2<FA: Future, FB: Future> {
     futA: Option<FA>,
     futB: Option<FB>,
     turn: Int,
-};
+    ghost spec: Select2Spec<FA::Spec, FB::Spec>,
+} invariant [{
+    affirm futA is Option::Some => Future::spec((futA as Option::Some).value) === spec.a;
+    affirm futB is Option::Some => Future::spec((futB as Option::Some).value) === spec.b;
+}];
 
-fn select2<FA: Future, FB: Future>(a: FA, b: FB) -> Select2<FA, FB> [{ }] [{ }] {
-    return Select2<FA, FB> {
-        futA: Option::Some { value: a },
-        futB: Option::Some { value: b },
-        turn: 0,
-    };
-};
-
-fn pollSelectArmA<FA: Future, FB: Future>(st: &mut Select2<FA, FB>, cx: &mut Context) -> Poll<Either<FA::Output, FB::Output>> [{ }] [{ }] {
+fn pollSelectArmA<FA: Future, FB: Future>(st: &mut Select2<FA, FB>, cx: &mut Context) -> Poll<Either<FA::Output, FB::Output>> [{ }] [{
+    affirm (*st).spec === old((*st).spec);
+    affirm return is Poll::Ready => SpecPred::holds((*st).spec, (return as Poll::Ready).value) = true;
+}] {
     aOpt = mem::replace(&mut (*st).futA, Option::None);
-    return match aOpt {
+    match aOpt {
         Option::Some { value: fa } => {
             f = fa;
             rf = &mut f;
             match rf.poll(&mut *cx) {
                 Poll::Ready { value: v } => {
                     (*st).futB = Option::None;
-                    Poll::Ready { value: Either::Left { value: v } }
+                    let ev: Either<FA::Output, FB::Output> = Either::Left { value: v };
+                    ghost d = proveSelect2Holds(&(*st).spec, &ev);
+                    return Poll::Ready { value: ev };
                 },
                 Poll::Pending => {
                     (*st).futA = Option::Some { value: f };
-                    Poll::Pending
+                    return Poll::Pending;
                 },
-            }
+            };
         },
-        Option::None => Poll::Pending,
+        Option::None => { return Poll::Pending; },
     };
 };
 
-fn pollSelectArmB<FA: Future, FB: Future>(st: &mut Select2<FA, FB>, cx: &mut Context) -> Poll<Either<FA::Output, FB::Output>> [{ }] [{ }] {
+fn pollSelectArmB<FA: Future, FB: Future>(st: &mut Select2<FA, FB>, cx: &mut Context) -> Poll<Either<FA::Output, FB::Output>> [{ }] [{
+    affirm (*st).spec === old((*st).spec);
+    affirm return is Poll::Ready => SpecPred::holds((*st).spec, (return as Poll::Ready).value) = true;
+}] {
     bOpt = mem::replace(&mut (*st).futB, Option::None);
-    return match bOpt {
+    match bOpt {
         Option::Some { value: fb } => {
             f = fb;
             rf = &mut f;
             match rf.poll(&mut *cx) {
                 Poll::Ready { value: v } => {
                     (*st).futA = Option::None;
-                    Poll::Ready { value: Either::Right { value: v } }
+                    let ev: Either<FA::Output, FB::Output> = Either::Right { value: v };
+                    ghost d = proveSelect2Holds(&(*st).spec, &ev);
+                    return Poll::Ready { value: ev };
                 },
                 Poll::Pending => {
                     (*st).futB = Option::Some { value: f };
-                    Poll::Pending
+                    return Poll::Pending;
                 },
-            }
+            };
         },
-        Option::None => Poll::Pending,
+        Option::None => { return Poll::Pending; },
     };
 };
 
 impl<FA: Future, FB: Future> Future for Select2<FA, FB> {
     type Output = Either<FA::Output, FB::Output>;
-    fn poll(self: &mut Self, cx: &mut Context) -> Poll<Either<FA::Output, FB::Output>> [{ }] [{ }] {
+    type Spec = Select2Spec<FA::Spec, FB::Spec>;
+    ghost fn spec(self: &Self) -> Option<Select2Spec<FA::Spec, FB::Spec>> [{ }] [{
+        affirm return === Option::Some { value: self.spec };
+    }] {
+        return Option::Some { value: self.spec };
+    };
+    fn poll(self: &mut Self, cx: &mut Context) -> Poll<Either<FA::Output, FB::Output>> [{ }] [{
+        affirm Future::spec(*self) === old(Future::spec(*self));
+        affirm return is Poll::Ready => Future::spec(*self) is Option::Some => SpecPred::holds((Future::spec(*self) as Option::Some).value, (return as Poll::Ready).value) = true;
+    }] {
         firstA = (*self).turn % 2 = 0;
         (*self).turn = (*self).turn + 1;
         if firstA {
@@ -268,5 +394,23 @@ impl<FA: Future, FB: Future> Future for Select2<FA, FB> {
         rB = pollSelectArmB(&mut *self, &mut *cx);
         if rB is Poll::Ready { return rB; };
         return pollSelectArmA(&mut *self, &mut *cx);
+    };
+};
+
+ghost fn mkSelect2Spec<FA: Future, FB: Future>(a: &FA, b: &FB) -> Select2Spec<FA::Spec, FB::Spec> [{ }] [{
+    affirm return === Select2Spec<FA::Spec, FB::Spec> { a: Future::spec(*a), b: Future::spec(*b) };
+}] {
+    return Select2Spec<FA::Spec, FB::Spec> { a: Future::spec(a), b: Future::spec(b) };
+};
+
+fn select2<FA: Future, FB: Future>(a: FA, b: FB) -> Select2<FA, FB> [{ }] [{
+    affirm Future::spec(return) === Option::Some { value: Select2Spec<FA::Spec, FB::Spec> { a: Future::spec(a), b: Future::spec(b) } };
+}] {
+    ghost sp = mkSelect2Spec(&a, &b);
+    return Select2<FA, FB> {
+        futA: Option::Some { value: a },
+        futB: Option::Some { value: b },
+        turn: 0,
+        spec: sp,
     };
 };

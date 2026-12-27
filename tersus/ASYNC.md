@@ -187,10 +187,11 @@ Omitting `writes(...)` on `trait Future` defaults to `writes(self, cx)`, letting
 
 #### Starter leaf futures and drivers
 
-- **`Ready<T>` and `ready(value)`**: wraps `value: Option<T>`. First poll uses `mem::replace(&mut (*self).value, Option::None)` to move `v` out with zero cloning and zero heap allocation, returning `Poll::Ready { value: v }`; subsequent polls see `Option::None` and return `Poll::Pending`.
+- **`Ready<T>`, `ReadySpec<T>`, and `ready(value)`**: invariant-free enum `Ready<T> { Value { value: T }, Done { spec: ReadySpec<T> } }` with `ReadySpec<T>` (`pub expected: T`) and `SpecPred<T>` (`holds(self, out) <=> out === self.expected`). First poll snapshots `ReadySpec<T>` via `snapshotReady(&*self)` and uses `mem::replace(self, Ready::Done { spec: sp })` to move `v` out with zero cloning and zero heap allocation (erased `spec` keeps `Ready::Done` zero-sized), returning `Poll::Ready { value: v }`; subsequent polls see `Ready::Done` and return `Poll::Pending` while preserving `Future::spec(*self)`. Because `ready(value)` snapshots `value` into `ReadySpec<T>` before moving it into `Ready::Value`, `T` must be non-linear and free of interior mutability (`RefCell`/`RawCell`/`&mut` are rejected fail-closed).
 - **`Pending<T>` and `pending()`**: empty generic struct `struct Pending<T> { };` whose `poll` always returns `Poll::Pending`.
 - **`PollFn<T, F>` and `pollFn(f)`**: wraps a stateful `F: Fn(&mut self, &mut Context) -> Poll<T>` closure as a `Future` with `type Output = T;`.
 - **`pollOnce<F: Future>(f: &mut F, cx: &mut Context) -> Poll<F::Output>`**: single non-blocking poll step (terminating, usable from non-`~` callers and tests).
+- **Combinator specifications (`Join2Spec<SA, SB>`, `Select2Spec<SA, SB>`, `TimeoutSpec<S>`)**: `Join2<FA, FB>`, `Select2<FA, FB>`, and `Timeout<F>` each store a single erased `ghost spec` field carrying their inner future `Option<Spec>`s and implement `Future::Spec` + bidirectional `SpecPred` via `optSpecHolds`, struct invariants, and borrowed ghost proof lemmas (`proveJoin2Holds`, `proveSelect2Holds`, `proveTimeoutHolds`) so postconditions compose cleanly across `blockOn(join2(...))`, `blockOn(select2(...))`, and `blockOn(timeout(...))`.
 
 ### `std::async::block` (`lib/std/async/block.tersus`, re-exported by `std::async::waiter`)
 
@@ -350,4 +351,4 @@ Once conditional output contracts (roadmap step 16: `affirm return is Poll::Read
 `std::async::timer` provides non-blocking `Sleep` and `Timeout<F>` futures backed by a single lazily-started futex timer daemon thread (torn down cleanly before leak checking at process exit in `std::sys::exit`):
 
 - `sleep(dur: Duration) -> Sleep` and `sleepUntil(deadline: Instant) -> Sleep`: affine `Future<Output = Int>` with `Drop` cancellation, `deadline()`, `isElapsed()`, and `reset(newDeadline)`. Zero-duration sleeps resolve immediately without spawning the timer daemon.
-- `timeout<F: Future>(dur: Duration, fut: F) -> Timeout<F>` and `timeoutAt<F: Future>(deadline: Instant, fut: F) -> Timeout<F>`: `Future<Output = Result<F::Output, Elapsed>>` that polls `fut` first (so an already-ready future succeeds even with `Duration::zero()`), drops `fut` promptly on `Elapsed`, and cancels `Sleep` on `Ok`.
+- `timeout<F: Future>(dur: Duration, fut: F) -> Timeout<F>` and `timeoutAt<F: Future>(deadline: Instant, fut: F) -> Timeout<F>`: `Future<Output = Result<F::Output, Elapsed>>` with `type Spec = TimeoutSpec<F::Spec>` (`SpecPred<Result<F::Output, Elapsed>>`, propagating `F::Spec` on `Result::Ok` and allowing `Result::Err(Elapsed)`) that polls `fut` first (so an already-ready future succeeds even with `Duration::zero()`), drops `fut` promptly on `Elapsed`, and cancels `Sleep` on `Ok`.

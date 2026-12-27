@@ -15,7 +15,7 @@ import std::sync::channel { MpmcChannel, MpmcRing, RecvResult, SendResult };
 import std::sync::park { defaultBackend };
 import std::thread { JoinHandle };
 import std::task::task { Poll, Waker, Context };
-import std::future::future { Future };
+import std::future::future { Future, SpecPred, optSpecHolds };
 import std::async::waiter { wakeAllWakers };
 
 // Error returned by Timeout<F> when the deadline elapses before the inner future resolves.
@@ -413,16 +413,61 @@ fn sleep(dur: Duration) -> Sleep [{ }] [{ }] {
 
 // ---------------- Timeout<F> Combinator ----------------
 
+pub ghost struct TimeoutSpec<S> {
+    pub inner: Option<S>,
+};
+
+impl<T, S: SpecPred<T>> SpecPred<Result<T, Elapsed>> for TimeoutSpec<S> {
+    ghost fn holds(self: &Self, out: Result<T, Elapsed>) -> Bool [{ }] [{
+        affirm out is Result::Err => return = true;
+        affirm out is Result::Ok && optSpecHolds(self.inner, (out as Result::Ok).value) = true => return = true;
+        affirm return = true => out is Result::Ok => self.inner is Option::Some => SpecPred::holds((self.inner as Option::Some).value, (out as Result::Ok).value) = true;
+    }] {
+        if out is Result::Err { return true; };
+        return optSpecHolds(&self.inner, (out as Result::Ok).value);
+    };
+};
+
+ghost fn proveTimeoutHolds<T, S: SpecPred<T>>(
+    s: &TimeoutSpec<S>,
+    out: &Result<T, Elapsed>
+) -> Int [{
+    affirm *out is Result::Ok => s.inner is Option::Some => SpecPred::holds((s.inner as Option::Some).value, (*out as Result::Ok).value) = true;
+}] [{
+    affirm SpecPred::holds(*s, *out) = true;
+}] {
+    if *out is Result::Err {
+        ok = SpecPred::holds(s, *out);
+        return 0;
+    };
+    hi = optSpecHolds(&s.inner, ((*out) as Result::Ok).value);
+    ok = SpecPred::holds(s, *out);
+    if s.inner is Option::Some { return 0; };
+    return 0;
+};
+
 // Races inner future `F` against `Sleep`, polling `F` first so an already-ready future
 // succeeds even with Duration::zero(). Drops `F` cleanly on expiry and cancels `Sleep` on Ok.
 struct Timeout<F: Future> {
     inner: Option<F>,
     timer: Sleep,
-};
+    ghost spec: TimeoutSpec<F::Spec>,
+} invariant [{
+    affirm inner is Option::Some => Future::spec((inner as Option::Some).value) === spec.inner;
+}];
 
 impl<F: Future> Future for Timeout<F> {
     type Output = Result<F::Output, Elapsed>;
-    fn poll(self: &mut Self, cx: &mut Context) -> Poll<Result<F::Output, Elapsed>> [{ }] [{ }] ~ {
+    type Spec = TimeoutSpec<F::Spec>;
+    ghost fn spec(self: &Self) -> Option<TimeoutSpec<F::Spec>> [{ }] [{
+        affirm return === Option::Some { value: self.spec };
+    }] {
+        return Option::Some { value: self.spec };
+    };
+    fn poll(self: &mut Self, cx: &mut Context) -> Poll<Result<F::Output, Elapsed>> [{ }] [{
+        affirm Future::spec(*self) === old(Future::spec(*self));
+        affirm return is Poll::Ready => Future::spec(*self) is Option::Some => SpecPred::holds((Future::spec(*self) as Option::Some).value, (return as Poll::Ready).value) = true;
+    }] ~ {
         taken = mem::replace(&mut (*self).inner, Option::None);
         match taken {
             Option::Some { value: f0 } => {
@@ -431,7 +476,9 @@ impl<F: Future> Future for Timeout<F> {
                 match rf.poll(&mut *cx) {
                     Poll::Ready { value: v } => {
                         dCancel = (*self).timer.cancelNow();
-                        return Poll::Ready { value: Result::Ok { value: v } };
+                        let okRes: Result<F::Output, Elapsed> = Result::Ok { value: v };
+                        ghost dOk = proveTimeoutHolds(&(*self).spec, &okRes);
+                        return Poll::Ready { value: okRes };
                     },
                     Poll::Pending => {
                         (*self).inner = Option::Some { value: f };
@@ -447,7 +494,9 @@ impl<F: Future> Future for Timeout<F> {
             Poll::Ready { value: ignored } => {
                 // Drop inner future promptly once deadline has elapsed.
                 dDrop = mem::replace(&mut (*self).inner, Option::None);
-                return Poll::Ready { value: Result::Err { error: Elapsed {} } };
+                let errRes: Result<F::Output, Elapsed> = Result::Err { error: Elapsed {} };
+                ghost dErr = proveTimeoutHolds(&(*self).spec, &errRes);
+                return Poll::Ready { value: errRes };
             },
             Poll::Pending => {
                 return Poll::Pending;
@@ -456,10 +505,22 @@ impl<F: Future> Future for Timeout<F> {
     };
 };
 
-fn timeoutAt<F: Future>(deadline: Instant, fut: F) -> Timeout<F> [{ }] [{ }] {
-    return Timeout<F> { inner: Option::Some { value: fut }, timer: sleepUntil(deadline) };
+ghost fn mkTimeoutSpec<F: Future>(fut: &F) -> TimeoutSpec<F::Spec> [{ }] [{
+    affirm return === TimeoutSpec<F::Spec> { inner: Future::spec(*fut) };
+}] {
+    return TimeoutSpec<F::Spec> { inner: Future::spec(fut) };
 };
 
-fn timeout<F: Future>(dur: Duration, fut: F) -> Timeout<F> [{ }] [{ }] {
-    return Timeout<F> { inner: Option::Some { value: fut }, timer: sleep(dur) };
+fn timeoutAt<F: Future>(deadline: Instant, fut: F) -> Timeout<F> [{ }] [{
+    affirm Future::spec(return) === Option::Some { value: TimeoutSpec<F::Spec> { inner: Future::spec(fut) } };
+}] {
+    ghost sp = mkTimeoutSpec(&fut);
+    return Timeout<F> { inner: Option::Some { value: fut }, timer: sleepUntil(deadline), spec: sp };
+};
+
+fn timeout<F: Future>(dur: Duration, fut: F) -> Timeout<F> [{ }] [{
+    affirm Future::spec(return) === Option::Some { value: TimeoutSpec<F::Spec> { inner: Future::spec(fut) } };
+}] {
+    ghost sp = mkTimeoutSpec(&fut);
+    return Timeout<F> { inner: Option::Some { value: fut }, timer: sleep(dur), spec: sp };
 };
