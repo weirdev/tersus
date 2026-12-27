@@ -32,9 +32,11 @@ Keep `TERSUS_RUNTIME_SEED_FILE` exported if `runtime.ll` is outside `bootstrap/`
 Use `--compiler PATH` to test another binary. The runner sets `TERSUS_ROOT` and
 `TERSUS_BIN` for child processes and inherits `TERSUS_CACHE_DIR` if set.
 
-[`scripts/run_integration.py`](scripts/run_integration.py) defines the 49 top-level
-invocations in eight CI buckets, including the allocation and raw-task source
-checks, all three parts of the flat-pattern script, and the impl-header script. List them without a
+See [Property tests](tests/PROPERTY.md) for seeded generators, failure replay,
+shrinking, and stateful model checks with `std::property`.
+
+[`scripts/run_integration.py`](scripts/run_integration.py) defines the CI buckets,
+including the checked `property_models` suite. List the commands without a
 compiler, select one or more exact names, or replay a GitHub Actions bucket:
 
 ```sh
@@ -48,15 +50,15 @@ A bare name runs all its variants in manifest order. Use `:checked` or `:fast`
 for one variant. Unknown names, blank paths and repeated `--compiler` or `--bucket`
 options fail before any tests run.
 
-Every command must exit successfully. For 19 native invocations, `tersus run`
-prints the fixture's return value, so the last stdout line must also be exactly
-`0`. The other 12 native invocations call `rtEntryFinish` and signal failure
-through the exit status. The runner unsets `PYTHONOPTIMIZE` so Python assertions
+Every command must exit successfully. When `tersus run` prints the fixture's
+return value, as it does for `property_models`, the last stdout line must also
+be exactly `0`. Fixtures that call `rtEntryFinish` signal failure through the
+exit status. The runner unsets `PYTHONOPTIMIZE` so Python assertions
 remain active, including in scripts launched by the flat-pattern checks.
 
 Local runs take one bucket at a time. Each bucket warms the validator with
-four workers. Heavy A, heavy B and runtime A then split into two parallel lanes
-of two workers each. The proof-helper bucket warms the diagnostic validator
+four workers. Heavy A, heavy B1, patterns B1 and B2, and both runtime buckets
+then split into two parallel lanes of two workers each. The proof-helper bucket warms the diagnostic validator
 before starting its three lanes: two single-worker Python lanes and flat-pattern
 part C, which inherits four workers for setup and uses two for D3. The other
 buckets run serially at the top level. A failure stops its lane; the runner
