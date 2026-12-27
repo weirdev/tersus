@@ -22,15 +22,19 @@ These are runtime checks. A successful check returns `0` and prints nothing.
 It does not prove the condition. For example, `expectSome(&item);` does not
 justify `item.unwrap()`. Use `match` or `if item is Option::Some` when you
 need the payload. `expectOk`, `expectErr`, `expectSome` and `expectNone`
-borrow their arguments. `expectEqual` and `expectNotEqual` take values by
-value and use `Eq`, including user implementations.
+borrow their arguments. `expectEqual` and `expectNotEqual` borrow both
+operands and use `Eq`, including user implementations. You can keep using
+both values after the check without cloning them.
 
 Run each test in its own process. `fail("reason");` writes `FAIL: reason`
 to stderr and exits **1**. `skip("reason");` writes `SKIP: reason` and exits
 **77**. Each message ends in a newline. A failed expectation calls `fail`.
 Both exits flush the standard streams and end the entire process immediately,
 without running pending drops. Read the executable's status, not a printed
-return value or a compiler command's status.
+return value or a compiler command's status. In this revision `tersus test`
+counts any nonzero `.tersus` or `run-eq` exit as failure, including 77.
+A `run-fail` case can check the diagnostic but does not distinguish exit
+codes. The skip convention is for runners that inspect the executable status.
 
 ## Comparing text, slices and floats
 

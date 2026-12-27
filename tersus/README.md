@@ -8,6 +8,9 @@ freestanding programs (`REPLACING_HASKELL.md`).
 
 ## Build and Tests
 
+For runtime checks, temporary directories and allocation tests, see
+[`std::testing`](TESTING.md) or run `./tersus run examples/testing.tersus`.
+
 Cold-build the freestanding native `tersus` compiler from the two verified LLVM IR
 seeds (`bootstrap/tersus.sha256` for `tersus.ll`, `bootstrap/runtime.sha256` for
 `runtime.ll`) and `clang`:

@@ -1797,6 +1797,10 @@ The check runs on the program after it is checked and lowered and before it is v
 
 ## Validation Statements
 
+For a runtime check, use [`std::testing`](TESTING.md). `expect(x > 0);`
+checks the current value when the program runs. It gives the validator no
+proof of `x > 0`, so it cannot replace an `affirm` or a branch guard.
+
 Validation statements are ordinary statements syntactically, but they are used by the validator rather than by concrete evaluation. Concrete evaluation skips them.
 
 ### `affirm`
