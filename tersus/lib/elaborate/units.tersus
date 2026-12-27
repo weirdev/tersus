@@ -1,5 +1,6 @@
 import std::alloc { Arena };
 import std::arc { Arc };
+import std::bitset::bitset { BitSet };
 import std::core::types { Option };
 import std::core::storage { listReplace };
 import std::sync::channel { MpmcChannel, RecvResult };
@@ -341,7 +342,7 @@ fn uniqueKeys(t: &Ifaces, keys: &List<String>) -> List<String> ~ {
     seen = HashSet::new();
     for k in keys {
         id = idOfKey(t, k);
-        if !HashSet::contains(&seen, &id) { seen.insert(id); out.push(clone(k)); };
+        if seen.insertBorrowed(&id) { out.push(clone(k)); };
     };
     return out;
 };
@@ -351,7 +352,7 @@ fn uniqueContexts(t: &Ifaces, contexts: &List<List<String>>) -> List<List<String
     for c in contexts {
         leader = String::new();
         if size(c) > 0 { leader = idOfKey(t, &get(c, 0)); };
-        if !HashSet::contains(&seen, &leader) { seen.insert(leader); out.push(clone(c)); };
+        if seen.insertBorrowed(&leader) { out.push(clone(c)); };
     };
     return out;
 };
@@ -427,12 +428,11 @@ fn feModuleWeight(pm: &PMod) -> Int ~ {
 
 fn buildUnitForModule(ls: &LS, t: &Ifaces, seen: &HashMap<String, AstProgram>, wire: &Wire, id: &ModId, pm: &PMod, depKeys: &List<String>, defining: &List<List<String>>, trustedStd: Bool) -> Unit ~ {
     seenDef = HashSet::new();
-    for k in depKeys { seenDef.insert(clone(k)); };
+    for k in depKeys { seenDef.insertBorrowed(&k); };
     uniqueDefKeys = [];
     for ctx in defining {
         for k in ctx {
-            if !HashSet::contains(&seenDef, k) {
-                seenDef.insert(clone(k));
+            if seenDef.insertBorrowed(k) {
                 uniqueDefKeys.push(clone(k));
             };
         };
@@ -535,13 +535,12 @@ fn fePrecomputeDag(ls: &LS, snap: &Snap, catalog: &Catalog, cachedStd: Bool) -> 
         isCachedStd.push(isC);
         cacheIdx.push(ci);
         // Deduplicate intra-order dependency indices so inDegree matches unique reverse edges.
-        let seenEdge: HashSet<Int> = HashSet::new();
+        seenEdge = BitSet::withCapacity(nOrd);
         deg = 0;
         for dep in &dList {
             dk = modKey(dep);
             di = HashMap::lookup(&modIdx, &dk, 0 - 1);
-            if di >= 0 && di < nOrd && di != oi && !HashSet::contains(&seenEdge, &di) {
-                seenEdge.insert(di);
+            if di >= 0 && di < nOrd && di != oi && seenEdge.insert(di) {
                 deg = deg + 1;
                 edgeFrom.push(di);
                 edgeTo.push(oi);
@@ -778,8 +777,8 @@ fn feDrainCachedStd(
     inDegree: &mut List<Int>,
     readyCached: &mut List<Int>,
     readyUncached: &mut List<Int>,
-    started: &mut List<Bool>,
-    done: &mut List<Bool>,
+    started: &mut BitSet,
+    done: &mut BitSet,
     savedStatus: &mut List<Int>
 ) -> Int ~ {
     drained = 0;
@@ -787,7 +786,7 @@ fn feDrainCachedStd(
         lastPos = size(readyCached) - 1;
         oi = get(readyCached, lastPos);
         dPop = readyCached.pop();
-        if oi >= 0 && oi < size(done) && oi < size(started) && oi < size(&ls.order) && oi < size(&dag.deps) && oi < size(&dag.cacheIdx) && !get(done, oi) && !get(started, oi) {
+        if oi >= 0 && oi < size(&ls.order) && oi < size(&dag.deps) && oi < size(&dag.cacheIdx) && !done.contains(oi) && !started.contains(oi) {
             ci = get(&dag.cacheIdx, oi);
             if ci >= 0 && ci < size(catalog.libs) {
                 id = &get(ls.order, oi);
@@ -812,8 +811,8 @@ fn feDrainCachedStd(
                 cIdx = size(compiled);
                 compiled.push(Comp { id: clone(*id), key: own, contexts: uniqueContexts(t, &contexts) });
                 compiledIdx.insert(modKey(id), cIdx);
-                started.set(oi, true);
-                done.set(oi, true);
+                started.insert(oi);
+                done.insert(oi);
                 if oi < size(savedStatus) { savedStatus.set(oi, 0); };
                 drained = drained + 1;
                 dU = feUnlockDependents(oi, dag, inDegree, readyCached, readyUncached);
@@ -834,36 +833,36 @@ fn feApplyWaveResult(
     inDegree: &mut List<Int>,
     readyCached: &mut List<Int>,
     readyUncached: &mut List<Int>,
-    done: &mut List<Bool>,
+    done: &mut BitSet,
     savedStatus: &mut List<Int>,
     savedWave: &mut List<FeWaveOut>,
     remaining: Int
 ) -> Int ~ {
     oi = w.oi;
-    if oi < 0 || oi >= size(&ls.order) || oi >= size(done) || oi >= size(savedStatus) || oi >= size(savedWave) {
+    if oi < 0 || oi >= size(&ls.order) || oi >= size(savedStatus) || oi >= size(savedWave) {
         return remaining;
     };
     if w.answer is Option::None {
-        done.set(oi, true);
+        done.insert(oi);
         savedStatus.set(oi, 0 - 1);
         savedWave.set(oi, w);
         return if remaining > 0 { remaining - 1 } else { 0 };
     };
     st = (w.answer as Option::Some).value.status;
     if st < 0 {
-        done.set(oi, true);
+        done.insert(oi);
         savedStatus.set(oi, 0 - 1);
         savedWave.set(oi, w);
         return if remaining > 0 { remaining - 1 } else { 0 };
     };
     if st != 0 {
-        done.set(oi, true);
+        done.insert(oi);
         savedStatus.set(oi, 1);
         savedWave.set(oi, w);
         return if remaining > 0 { remaining - 1 } else { 0 };
     };
     dRec = feRecordOkModule(ls, dag, t, compiled, compiledIdx, oi, Arc::clone(&(w.answer as Option::Some).value.iface));
-    done.set(oi, true);
+    done.insert(oi);
     savedStatus.set(oi, 0);
     savedWave.set(oi, w);
     dU = feUnlockDependents(oi, dag, inDegree, readyCached, readyUncached);
@@ -883,7 +882,7 @@ fn feFlushPrefixAnswers(
     validIfaces: &mut HashSet<String>,
     reqValid: &mut HashSet<String>,
     prof: Bool,
-    done: &List<Bool>,
+    done: &BitSet,
     savedStatus: &List<Int>,
     savedWave: &mut List<FeWaveOut>,
     mirArIn: Arena
@@ -891,7 +890,7 @@ fn feFlushPrefixAnswers(
     mirAr = mirArIn;
     if printedUntil < 0 { return (0, 0, mirAr); };
     p = printedUntil;
-    flushing = p >= 0 && p < nOrd && p < size(done) && get(done, p);
+    flushing = p >= 0 && p < nOrd && done.contains(p);
     while flushing [{ affirm p >= 0; }] ~ {
         stP = if p < size(savedStatus) { get(savedStatus, p) } else { 0 };
         if stP < 0 { return (p, 0 - 1, mirAr); };
@@ -920,7 +919,7 @@ fn feFlushPrefixAnswers(
             };
         };
         p = p + 1;
-        flushing = p >= 0 && p < nOrd && p < size(done) && get(done, p);
+        flushing = p >= 0 && p < nOrd && done.contains(p);
     };
     return (p, 0, mirAr);
 };
@@ -1013,13 +1012,13 @@ fn feFlushPreLowered(
     nOrd: Int,
     ls: &LS,
     t: &Ifaces,
-    done: &List<Bool>,
+    done: &BitSet,
     savedStatus: &List<Int>,
     savedWave: &mut List<FeWaveOut>
 ) -> (Int, Int) ~ {
     if printedUntil < 0 { return (0, 0); };
     p = printedUntil;
-    flushing = p >= 0 && p < nOrd && p < size(done) && get(done, p);
+    flushing = p >= 0 && p < nOrd && done.contains(p);
     while flushing ~ {
         stP = if p < size(savedStatus) { get(savedStatus, p) } else { 0 };
         if stP < 0 { return (p, 0 - 1); };
@@ -1041,7 +1040,7 @@ fn feFlushPreLowered(
             };
         };
         p = p + 1;
-        flushing = p >= 0 && p < nOrd && p < size(done) && get(done, p);
+        flushing = p >= 0 && p < nOrd && done.contains(p);
     };
     return (p, 0);
 };
@@ -1060,8 +1059,8 @@ fn feRunDagCoord(
     inDegreeIn: List<Int>,
     readyCachedIn: List<Int>,
     readyUncachedIn: List<Int>,
-    startedIn: List<Bool>,
-    doneIn: List<Bool>,
+    startedIn: BitSet,
+    doneIn: BitSet,
     savedStatusIn: List<Int>,
     savedWaveIn: List<FeWaveOut>,
     printedUntilIn: Int,
@@ -1104,8 +1103,7 @@ fn feRunDagCoord(
             dispatching = inFlight < 4 && size(&readyUncached) > 0;
             while dispatching ~ {
                 bi = fePopHeaviestReady(&mut readyUncached, &dag.weights);
-                if bi >= 0 && bi < size(&started) && bi < size(&ls.order) && bi < size(&dag.deps) && !get(&started, bi) {
-                    started.set(bi, true);
+                if bi >= 0 && bi < size(&ls.order) && bi < size(&dag.deps) && started.insert(bi) {
                     task = feMakeWorkTask(ls, dag, &compiled, &compiledIdx, &t, &catalog.seen, wire, bi);
                     dSend = workCh.send(task);
                     inFlight = inFlight + 1;
@@ -1119,12 +1117,12 @@ fn feRunDagCoord(
                 } else {
                     oi = 0 - 1;
                     for fi in 0..nOrd {
-                        if oi < 0 && fi < size(&done) && !get(&done, fi) && fi < size(&started) && !get(&started, fi) { oi = fi; };
+                        if oi < 0 && !done.contains(fi) && !started.contains(fi) { oi = fi; };
                     };
-                    if oi < 0 || oi >= size(&started) || oi >= size(&ls.order) || oi >= size(&dag.deps) {
+                    if oi < 0 || oi >= size(&ls.order) || oi >= size(&dag.deps) {
                         aborted = true;
                     } else {
-                        started.set(oi, true);
+                        started.insert(oi);
                         task = feMakeWorkTask(ls, dag, &compiled, &compiledIdx, &t, &catalog.seen, wire, oi);
                         dSend2 = workCh.send(task);
                         inFlight = inFlight + 1;
@@ -1184,8 +1182,8 @@ fn feRunPool5(
     inDegree: List<Int>,
     readyCached: List<Int>,
     readyUncached: List<Int>,
-    started: List<Bool>,
-    done: List<Bool>,
+    started: BitSet,
+    done: BitSet,
     savedStatus: List<Int>,
     savedWave: List<FeWaveOut>,
     printedUntil: Int,
@@ -1240,13 +1238,11 @@ fn answerPackageReturningLs(loaded: Loaded, snap: &Snap, table: &AstProgram, tab
     let inDegree: List<Int> = clone(dag.inDegree);
     let readyCached: List<Int> = [];
     let readyUncached: List<Int> = [];
-    let done: List<Bool> = [];
-    let started: List<Bool> = [];
+    done = BitSet::withCapacity(nOrd);
+    started = BitSet::withCapacity(nOrd);
     let savedStatus: List<Int> = [];
     let savedWave: List<FeWaveOut> = [];
     for oi in 0..nOrd {
-        done.push(false);
-        started.push(false);
         savedStatus.push(2);
         savedWave.push(emptyFeWaveOut());
         if oi < size(&inDegree) && get(&inDegree, oi) = 0 {
@@ -1286,11 +1282,11 @@ fn answerPackageReturningLs(loaded: Loaded, snap: &Snap, table: &AstProgram, tab
             oi = if nReady > 0 { fePopSmallestReady(&mut readyUncached) } else { 0 - 1 };
             if oi < 0 {
                 for fi in 0..nOrd {
-                    if oi < 0 && fi < size(&done) && !get(&done, fi) { oi = fi; };
+                    if oi < 0 && !done.contains(fi) { oi = fi; };
                 };
             };
             if oi < 0 { "end\n".print(); return (0, ls); };
-            if oi < size(&started) { started.set(oi, true); };
+            started.insert(oi);
             w0 = feElaborateOne(&ls, &dag, &compiled, &compiledIdx, &t, &catalog.seen, wire, table, &pkg, oi, prof, false);
             remaining = feApplyWaveResult(w0, &ls, &dag, &mut t, &mut compiled, &mut compiledIdx, &mut inDegree, &mut readyCached, &mut readyUncached, &mut done, &mut savedStatus, &mut savedWave, remaining);
         } else {

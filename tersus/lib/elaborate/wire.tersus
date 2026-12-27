@@ -1,4 +1,5 @@
 import std::core::types { Option };
+import std::map { findEntryMap };
 import data::ast::ast { AstEntries, AstEntry, AstInterface, AstNode, AstStatement, AstExpression, AstProgram };
 import data::codec::codec { Lifetime, Type, catStrS, catSStr, catStrings, isInterfaceParamName, isLifetimeParamName, isRegionParamName, pushIntDigits, pushQuotedBytes };
 import data::defs::defs { LangItem, langItemAttrName, langItemFromAttrName, langItemFromRoleName, langItemIsEnum, langItemIsType, langItemRoleName, modelKindFromWord, modelKindIsStruct, wireOwnershipRole };
@@ -62,9 +63,12 @@ fn wireLoadOneOwnership(st: St, iface: &AstProgram, e: Int) -> St ~ {
     entry = entryValue as AstEntry::NamesEntry;
     owner = nameText(&iface.nodes, entry.n);
     facts = transportNames(&iface.nodes, entry.ns);
-    woIdx = st.wireOwnership.lookupIndex(&owner);
-    if woIdx >= 0 && *st.wireOwnership.valueRefAt(woIdx) != facts { return notModelled(st, catStrS("conflicting checked ownership for ", &owner)); };
-    st.wireOwnership.insert(owner, facts);
+    woIdx = findEntryMap(&st.wireOwnership, &owner);
+    if woIdx >= 0 {
+        if *st.wireOwnership.valueRefAt(woIdx) != facts { return notModelled(st, catStrS("conflicting checked ownership for ", &owner)); };
+    } else {
+        st.wireOwnership.insertAbsent(owner, facts);
+    };
     return st;
 };
 fn wireLoad(st: St, iface: &AstProgram, root: &AstNode, collectBindings: Bool) -> St ~ {
@@ -86,16 +90,14 @@ fn wireLoad(st: St, iface: &AstProgram, root: &AstNode, collectBindings: Bool) -
 fn wireValidateBindings(st: St) -> St ~ {
     err = String::new();
     for wi in 0..st.wireProtocols.size() {
-        if wi < st.wireProtocols.size() {
-            e = st.wireProtocols.entryRef(wi);
-            if size(&(*e).value) > 1 && size(&err.bytes) = 0 {
-                li = langItemFromRoleName(&(*e).key);
-                if li is Option::Some {
-                    aname = langItemAttrName((li as Option::Some).value).toString();
-                    err = catStrings(catSStr(catStrings(catSStr(catStrS("conflicting ", &(*e).key), " providers (duplicate @lang(\""), &aname), "\")): "), joinWith(&(*e).value, ", "));
-                } else {
-                    err = catStrings(catSStr(catStrS("conflicting ", &(*e).key), " providers: "), joinWith(&(*e).value, ", "));
-                };
+        e = st.wireProtocols.entryRef(wi);
+        if size(&(*e).value) > 1 && size(&err.bytes) = 0 {
+            li = langItemFromRoleName(&(*e).key);
+            if li is Option::Some {
+                aname = langItemAttrName((li as Option::Some).value).toString();
+                err = catStrings(catSStr(catStrings(catSStr(catStrS("conflicting ", &(*e).key), " providers (duplicate @lang(\""), &aname), "\")): "), joinWith(&(*e).value, ", "));
+            } else {
+                err = catStrings(catSStr(catStrS("conflicting ", &(*e).key), " providers: "), joinWith(&(*e).value, ", "));
             };
         };
     };
@@ -306,16 +308,15 @@ fn wireOwnLangBindings(st: St, stmts: &List<Int>) -> St ~ {
                         target = nameText(&st.nodes, (stmt as AstStatement::TraitDef).n);
                     };
                     role = langItemRoleName(li).toString();
-                    wpIdx1 = st.wireProtocols.lookupIndex(&role);
+                    wpIdx1 = findEntryMap(&st.wireProtocols, &role);
                     if wpIdx1 >= 0 {
-                        prevRef = st.wireProtocols.valueRefAt(wpIdx1);
-                        if indexIn(prevRef, &target) < 0 {
-                            nextPrev = clone(*prevRef);
-                            nextPrev.push(target);
-                            dWp = setMapStringListAt(&mut st.wireProtocols, wpIdx1, sortTexts(nextPrev));
+                        prevMut = st.wireProtocols.valueMutAt(wpIdx1);
+                        if indexIn(prevMut, &target) < 0 {
+                            prevMut.push(target);
+                            dSort = sortStringsInPlace(prevMut);
                         };
                     } else {
-                        st.wireProtocols.insert(role, [target]);
+                        st.wireProtocols.insertAbsent(role, [target]);
                     };
                 } else if a.name.eqStr("model") {
                     if a.argKind = 0 {
@@ -479,21 +480,32 @@ fn wireDefaulted(st: St, t: Int) -> St ~ {
     };
     ty.args = args; dAt9 = addTyIn(&mut st, ty); return st;
 };
+fn mergeWireBaseFactsAt(m: &mut HashMap<String, List<String>>, idx: Int, candidate: &List<String>) -> Bool writes(m) ~ {
+    if idx < 0 || idx >= m.size() || size(candidate) != 7 { return false; };
+    factsMut = m.valueMutAt(idx);
+    if size(factsMut) != 7 { return false; };
+    for slot in 0..7 [{ affirm size(*factsMut) = 7; affirm size(*candidate) = 7; }] {
+        if size(get(factsMut, slot).bytes) = 0 && size(get(candidate, slot).bytes) > 0 { factsMut.set(slot, clone(get(candidate, slot))); };
+    };
+    return true;
+};
 fn wireComplete(st: St) -> St ~ {
     original = takeTE(&mut st);
     checked = clone(st.wireOwnership);
     bases = [];
-    for ti in 0..st.types.size() { if ti < st.types.size() { bases.push(clone((*st.types.entryRef(ti)).key)); }; };
-    for gi in 0..st.generics.size() { if gi < st.generics.size() { e = st.generics.entryRef(gi); if !st.types.contains(&(*e).key) { bases.push(clone((*e).key)); }; }; };
+    for ti in 0..st.types.size() { bases.push(clone((*st.types.entryRef(ti)).key)); };
+    for gi in 0..st.generics.size() { e = st.generics.entryRef(gi); if !st.types.contains(&(*e).key) { bases.push(clone((*e).key)); }; };
     for owner in &bases {
         candidate = wireBaseFacts(&st, owner);
-        woIdx = st.wireOwnership.lookupIndex(owner);
-        facts = if woIdx >= 0 { clone(*st.wireOwnership.valueRefAt(woIdx)) } else { wireNoFacts() };
-        if size(facts) != 7 { return notModelled(st, String::fromStr("ownership facts must have seven names")); };
-        for slot in 0..7 [{ affirm size(facts) = 7; affirm size(candidate) = 7; }] {
-            if size(get(facts, slot).bytes) = 0 && size(get(candidate, slot).bytes) > 0 { facts.set(slot, clone(get(candidate, slot))); };
+        if size(&candidate) != 7 { return notModelled(st, String::fromStr("ownership facts must have seven names")); };
+        woIdx = findEntryMap(&st.wireOwnership, owner);
+        if woIdx >= 0 {
+            if !mergeWireBaseFactsAt(&mut st.wireOwnership, woIdx, &candidate) {
+                return notModelled(st, String::fromStr("ownership facts must have seven names"));
+            };
+        } else {
+            st.wireOwnership.insertAbsent(clone(owner), candidate);
         };
-        st.wireOwnership.insert(clone(owner), facts);
     };
     st = wireInstantiations(st);
     if st.status != 0 { return st; };
@@ -530,8 +542,7 @@ fn wireComplete(st: St) -> St ~ {
                 ty = tyAt(&st, t);
             };
             owner = rawInstanceName(&st, t);
-            if !seen.contains(&owner) && !checked.contains(&owner) {
-                seen.insert(clone(owner));
+            if !checked.contains(&owner) && seen.insertBorrowed(&owner) {
                 st = wireFactsOf(st, t);
                 if st.status != 0 { return st; };
                 wNames = takeNames(&mut st);
@@ -586,8 +597,7 @@ fn wireInstantiations(st: St) -> St ~ {
                 texts = [];
                 for v in &values { texts.push(typeTokenText(&st, v)); };
                 key = catStrings(catSStr(clone(c.callee), " "), joinWith(&texts, ";"));
-                if !framesSeen.contains(&key) {
-                    framesSeen.insert(clone(key));
+                if framesSeen.insertBorrowed(&key) {
                     // (a frame is of sizes that are known numbers: a copy is made of nothing else)
                     known = true;
                     q = 0;
@@ -625,10 +635,8 @@ fn wireInstantiations(st: St) -> St ~ {
                     // (a generic function in the body has its own parameters, which the outer one's are not)
                     inner = clone(st.genericNested);
                     for gi in 0..st.genericBodies.size() {
-                        if gi < st.genericBodies.size() {
-                            e = st.genericBodies.entryRef(gi);
-                            if (*e).key != c.callee && size(&(*e).value) = 2 && get(&(*e).value, 0) >= rStart && get(&(*e).value, 1) <= rEnd { inner.push(get(&(*e).value, 0)); inner.push(get(&(*e).value, 1)); };
-                        };
+                        e = st.genericBodies.entryRef(gi);
+                        if (*e).key != c.callee && size(&(*e).value) = 2 && get(&(*e).value, 0) >= rStart && get(&(*e).value, 1) <= rEnd { inner.push(get(&(*e).value, 0)); inner.push(get(&(*e).value, 1)); };
                     };
                     t = rStart;
                     rangeEnd = rEnd;
@@ -846,9 +854,7 @@ fn wireUnknownIn(st: &St, t: Int) -> Bool ~ {
 };
 fn wireEntries(st: St, values: &HashMap<String, List<String>>) -> St ~ {
     keys = [];
-    for vi in 0..values.size() {
-        if vi < values.size() { keys.push(clone((*values.entryRef(vi)).key)); };
-    };
+    for vi in 0..values.size() { keys.push(clone((*values.entryRef(vi)).key)); };
     entries = [];
     for key in sortTexts(keys) {
         dP4v8 = emitName(&mut st, clone(key));
