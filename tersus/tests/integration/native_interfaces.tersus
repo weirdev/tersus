@@ -1,0 +1,1058 @@
+import std::core::types { Option, Result };
+import std::sys::exit { rtEntryFinish };
+import data::arena::arena { compactArenaRoots, intAtOr, remapNode };
+import data::ast::ast {
+    AstBody, AstBuiltin, AstEntry, AstExpression, AstExpressions, AstName, AstNames, AstNode,
+    AstOptTermination, AstProgram, AstProof, AstProofs, AstRel, AstSignature, AstStatement,
+    AstStatements, AstTermination, AstValidation, AstValidations, AstValue
+};
+import data::codec::codec { IntKind, Lifetime, Type, WordKind };
+import data::defs::defs { DefEntry };
+import data::intrinsics::intrinsics { AstPrim };
+import data::reader::reader { nameValue, parseAstLines };
+import compiler::capture { CaptureOpts, PkgRoot, captureSourceTextSync };
+import compiler::handoff { ElaboratedUnit, parsePackageReplyTextWithIface };
+import compiler::nativeabi::interfaces {
+    CheckedInterface, CheckedParam, CheckedParamBinding, NativeProjectionUnit, ProjectedInterface,
+    checkCallerContractEncoding, checkContractEncoding, checkContractEncodingWithExpected,
+    checkProviderContractEncoding, checkedDigest, checkedFingerprint, loadNativeProjectionUnit,
+    nativeFingerprint, projectNativeInterface, verifySourceEntryCorrespondence
+};
+import compiler::os { ExecOut, Worker, callF0Worker, execMemfd, getEnvStr, joinPath, startWorker };
+import mir::abi::nativecalls { NativeMode, NativePass };
+import mir::encode::wire { parseFnInfo };
+import mir::full::full { FullFunction, fnIndex };
+
+fn fail(message: &Str<'static>) -> Int ~ {
+    d0 = "FAIL native_interfaces: ".printError();
+    d1 = message.printError();
+    d2 = "\n".printError();
+    return 1;
+};
+
+fn lowerUnit(w: &Worker, opts: &CaptureOpts, input: &Str<'static>, pkg: &Str<'static>, modu: &Str<'static>) -> Result<NativeProjectionUnit, String> ~ {
+    cap = captureSourceTextSync(opts, input.toString());
+    if !cap.ok { return Result::Err { error: cap.error }; };
+    return loadNativeProjectionUnit(w, &cap.request, pkg, modu);
+};
+
+fn lowerRawUnit(w: &Worker, opts: &CaptureOpts, input: &Str<'static>, pkg: &Str<'static>, modu: &Str<'static>) -> Result<ElaboratedUnit, String> ~ {
+    cap = captureSourceTextSync(opts, input.toString());
+    if !cap.ok { return Result::Err { error: cap.error }; };
+    reply = callF0Worker(w, &cap.request);
+    if !reply.ok || reply.code != 0 { return Result::Err { error: reply.stderr }; };
+    parsed = parsePackageReplyTextWithIface(&reply.stdout, true);
+    if !parsed.ok { return Result::Err { error: parsed.error }; };
+    for unit in &parsed.units {
+        if unit.pkg.eqStr(pkg) && unit.sub.eqStr(modu) {
+            return Result::Ok { value: clone(unit) };
+        };
+    };
+    return Result::Err { error: String::fromStr("raw F0 unit not found") };
+};
+
+fn project(unit: &NativeProjectionUnit, name: &Str<'static>) -> Result<ProjectedInterface, String> ~ {
+    declaration = "provider$numbers$api$".toString().concatStr(name);
+    symbol = String::fromStr("native_export");
+    runtime = String::fromStr("test-runtime");
+    return projectNativeInterface(unit, &declaration, &symbol, &runtime);
+};
+
+fn describeError(r: &Result<ProjectedInterface, String>, expect: &Str<'static>) -> Bool ~ {
+    if !(r is Result::Err) { return false; };
+    err = r as Result::Err;
+    return err.error.eqStr(expect);
+};
+
+fn errContains(r: Result<ProjectedInterface, String>, sub: &Str<'static>) -> Bool ~ {
+    if !(r is Result::Err) { return false; };
+    return (r as Result::Err).error.contains(*sub);
+};
+
+fn digestErrContains(r: Result<String, String>, sub: &Str<'static>) -> Bool ~ {
+    if !(r is Result::Err) { return false; };
+    return (r as Result::Err).error.contains(*sub);
+};
+
+fn unitErrContains(r: Result<(), String>, sub: &Str<'static>) -> Bool ~ {
+    if !(r is Result::Err) { return false; };
+    return (r as Result::Err).error.contains(*sub);
+};
+
+fn reportError(r: &Result<ProjectedInterface, String>) -> Int ~ {
+    if !(r is Result::Err) { return 0; };
+    err = r as Result::Err;
+    d0 = err.error.printError();
+    return "\n".printError();
+};
+
+fn reportDigestError(r: &Result<String, String>) -> Int ~ {
+    if !(r is Result::Err) { return 0; };
+    d0 = (r as Result::Err).error.printError();
+    return "\n".printError();
+};
+
+fn requireDigest(c: &CheckedInterface) -> Result<String, String> ~ {
+    r = checkedDigest(c);
+    fp = checkedFingerprint(c);
+    if r is Result::Ok {
+        if !(fp is Option::Some) || (fp as Option::Some).value != (r as Result::Ok).value {
+            return Result::Err { error: String::fromStr("checkedFingerprint disagreed with checkedDigest Ok") };
+        };
+    } else if fp is Option::Some {
+        return Result::Err { error: String::fromStr("checkedFingerprint returned Some on checkedDigest Err") };
+    };
+    return r;
+};
+
+fn requireDigestOwned(c: CheckedInterface) -> Result<String, String> ~ {
+    return requireDigest(&c);
+};
+
+fn compareContracts(base: &NativeProjectionUnit, variant: &NativeProjectionUnit, name: &Str<'static>, same: Bool) -> Bool ~ {
+    a = project(base, name);
+    b = project(variant, name);
+    if a is Result::Err { d0 = reportError(&a); return false; };
+    if b is Result::Err { d0 = reportError(&b); return false; };
+    av = (a as Result::Ok).value;
+    bv = (b as Result::Ok).value;
+    da = requireDigest(&av.checked);
+    db = requireDigest(&bv.checked);
+    if da is Result::Err { d0 = reportDigestError(&da); return false; };
+    if db is Result::Err { d0 = reportDigestError(&db); return false; };
+    x = av.expectation;
+    y = bv.expectation;
+    if (da as Result::Ok).value != x.contractFingerprint || (db as Result::Ok).value != y.contractFingerprint {
+        return false;
+    };
+    return x.declaration = y.declaration && (x.contractFingerprint = y.contractFingerprint) = same && x.nativeFingerprint = y.nativeFingerprint;
+};
+
+fn renameNode(node: AstNode, oldName: &Str<'static>, newName: &Str<'static>) -> AstNode ~ {
+    if node is AstNode::Name && (node as AstNode::Name).value is AstName::Part {
+        part = (node as AstNode::Name).value as AstName::Part;
+        if part.text.eqStr(oldName) { return AstNode::Name { value: AstName::Part { text: newName.toString(), tail: part.tail } }; };
+    };
+    return node;
+};
+
+fn pushNameString(arena: &mut List<AstNode>, text: String) -> Int writes(arena) ~ {
+    endId = size(arena);
+    arena.push(AstNode::Name { value: AstName::End });
+    id = size(arena);
+    arena.push(AstNode::Name { value: AstName::Part { text: text, tail: endId } });
+    return id;
+};
+
+fn pushName(arena: &mut List<AstNode>, text: &Str<'static>) -> Int writes(arena) ~ {
+    return pushNameString(arena, text.toString());
+};
+
+fn pushNames(arena: &mut List<AstNode>, names: List<String>) -> Int writes(arena) ~ {
+    tail = size(arena);
+    arena.push(AstNode::Names { value: AstNames::End });
+    i = size(&names);
+    while i > 0 ~ {
+        i = i - 1;
+        if i >= 0 && i < size(&names) {
+            nId = pushNameString(arena, clone(get(&names, i)));
+            consId = size(arena);
+            arena.push(AstNode::Names { value: AstNames::Cons { head: nId, tail: tail } });
+            tail = consId;
+        };
+    };
+    return tail;
+};
+
+fn pushBuiltinHead(arena: &mut List<AstNode>, bi: AstBuiltin, arity: Int, asProof: Bool) -> Int writes(arena) ~ {
+    let pNames: List<String> = [];
+    if arity >= 1 { pNames.push(String::fromStr("a")); };
+    if arity >= 2 { pNames.push(String::fromStr("b")); };
+    psId = pushNames(arena, pNames);
+    insId = size(arena); arena.push(AstNode::Validations { value: AstValidations::End });
+    outsId = size(arena); arena.push(AstNode::Validations { value: AstValidations::End });
+    expId = size(arena); arena.push(AstNode::Proofs { value: AstProofs::End });
+    biId = size(arena); arena.push(AstNode::Builtin { value: bi });
+    bodyId = size(arena); arena.push(AstNode::Body { value: AstBody::BuiltinFunct { b: biId } });
+    valId = size(arena); arena.push(AstNode::Value { value: AstValue::VFunct { ps: psId, ins: insId, outs: outsId, body: bodyId, exports: expId } });
+    outId = size(arena);
+    if asProof {
+        arena.push(AstNode::Proof { value: AstProof::CTerm { v: valId } });
+    } else {
+        arena.push(AstNode::Expression { value: AstExpression::Val { v: valId } });
+    };
+    return outId;
+};
+
+fn pushProofs2(arena: &mut List<AstNode>, a: Int, b: Int) -> Int writes(arena) ~ {
+    endId = size(arena); arena.push(AstNode::Proofs { value: AstProofs::End });
+    c1 = size(arena); arena.push(AstNode::Proofs { value: AstProofs::Cons { head: b, tail: endId } });
+    c0 = size(arena); arena.push(AstNode::Proofs { value: AstProofs::Cons { head: a, tail: c1 } });
+    return c0;
+};
+
+fn pushExprs2(arena: &mut List<AstNode>, a: Int, b: Int) -> Int writes(arena) ~ {
+    endId = size(arena); arena.push(AstNode::Expressions { value: AstExpressions::End });
+    c1 = size(arena); arena.push(AstNode::Expressions { value: AstExpressions::Cons { head: b, tail: endId } });
+    c0 = size(arena); arena.push(AstNode::Expressions { value: AstExpressions::Cons { head: a, tail: c1 } });
+    return c0;
+};
+
+fn pushClauseBlock(arena: &mut List<AstNode>, valIds: List<Int>) -> Int writes(arena) ~ {
+    tail = size(arena); arena.push(AstNode::Statements { value: AstStatements::End });
+    i = size(&valIds);
+    while i > 0 ~ {
+        i = i - 1;
+        if i >= 0 && i < size(&valIds) {
+            stId = size(arena);
+            arena.push(AstNode::Statement { value: AstStatement::ValidationStatement { v: get(&valIds, i) } });
+            cId = size(arena);
+            arena.push(AstNode::Statements { value: AstStatements::Cons { head: stId, tail: tail } });
+            tail = cId;
+        };
+    };
+    blkId = size(arena);
+    arena.push(AstNode::Statement { value: AstStatement::Block { xs: tail } });
+    return blkId;
+};
+
+fn makeSyntheticChecked(decl: String, params: List<CheckedParam>, result: Type, arena: List<AstNode>, req: Int, ens: Int) -> CheckedInterface ~ {
+    let bindings: List<CheckedParamBinding> = [];
+    for i in 0..size(&params) {
+        bindings.push(CheckedParamBinding { name: clone(get(&params, i).name), param: i });
+    };
+    return CheckedInterface {
+        declaration: decl,
+        params: params,
+        result: result,
+        from: [],
+        writes: [],
+        bindings: bindings,
+        arena: arena,
+        requiresNode: req,
+        ensuresNode: ens,
+        terminationNode: -1,
+    };
+};
+
+fn makeTypedIntChecked(lit: &Str<'static>, kind: IntKind, paramTy: Type) -> CheckedInterface ~ {
+    let arena: List<AstNode> = [];
+    xName = pushName(&mut arena, "x");
+    xAtom = size(&arena); arena.push(AstNode::Proof { value: AstProof::ATerm { n: xName } });
+    litName = pushName(&mut arena, lit);
+    litVal = size(&arena); arena.push(AstNode::Value { value: AstValue::VTypedInt { n: litName, kind: kind } });
+    litTerm = size(&arena); arena.push(AstNode::Proof { value: AstProof::CTerm { v: litVal } });
+    eqHead = pushBuiltinHead(&mut arena, AstBuiltin::Rel { r: AstRel::Eq }, 2, true);
+    eqArgs = pushProofs2(&mut arena, xAtom, litTerm);
+    eqApp = size(&arena); arena.push(AstNode::Proof { value: AstProof::FApp { f: eqHead, xs: eqArgs } });
+    valNode = size(&arena); arena.push(AstNode::Validation { value: AstValidation::ProofAssert { p: eqApp } });
+    req = pushClauseBlock(&mut arena, [valNode]);
+    ens = pushClauseBlock(&mut arena, []);
+    return makeSyntheticChecked(
+        String::fromStr("provider$numbers$api$litCheck"),
+        [CheckedParam { local: 1, name: String::fromStr("x"), ty: clone(paramTy), mode: NativeMode::Owned }],
+        paramTy,
+        arena,
+        req,
+        ens
+    );
+};
+
+fn makeUntypedIntChecked(lit: &Str<'static>) -> CheckedInterface ~ {
+    let arena: List<AstNode> = [];
+    xName = pushName(&mut arena, "x");
+    xAtom = size(&arena); arena.push(AstNode::Proof { value: AstProof::ATerm { n: xName } });
+    litName = pushName(&mut arena, lit);
+    litVal = size(&arena); arena.push(AstNode::Value { value: AstValue::VInt { n: litName } });
+    litTerm = size(&arena); arena.push(AstNode::Proof { value: AstProof::CTerm { v: litVal } });
+    eqHead = pushBuiltinHead(&mut arena, AstBuiltin::Rel { r: AstRel::Eq }, 2, true);
+    eqArgs = pushProofs2(&mut arena, xAtom, litTerm);
+    eqApp = size(&arena); arena.push(AstNode::Proof { value: AstProof::FApp { f: eqHead, xs: eqArgs } });
+    valNode = size(&arena); arena.push(AstNode::Validation { value: AstValidation::ProofAssert { p: eqApp } });
+    req = pushClauseBlock(&mut arena, [valNode]);
+    ens = pushClauseBlock(&mut arena, []);
+    return makeSyntheticChecked(
+        String::fromStr("provider$numbers$api$untypedLit"),
+        [CheckedParam { local: 1, name: String::fromStr("x"), ty: Type::TInt, mode: NativeMode::Owned }],
+        Type::TInt,
+        arena,
+        req,
+        ens
+    );
+};
+
+fn makeDoublingDagChecked(levels: Int) -> CheckedInterface [{ affirm levels >= 0; }] [{ }] ~ {
+    let arena: List<AstNode> = [];
+    xName = pushName(&mut arena, "x");
+    cur = size(&arena); arena.push(AstNode::Proof { value: AstProof::ATerm { n: xName } });
+    plusHead = pushBuiltinHead(&mut arena, AstBuiltin::Primitive { op: AstPrim::Plus }, 2, true);
+    for step in 0..levels {
+        args = pushProofs2(&mut arena, cur, cur);
+        nextId = size(&arena);
+        arena.push(AstNode::Proof { value: AstProof::FApp { f: plusHead, xs: args } });
+        cur = nextId;
+    };
+    zeroName = pushName(&mut arena, "0");
+    zeroVal = size(&arena); arena.push(AstNode::Value { value: AstValue::VInt { n: zeroName } });
+    zeroTerm = size(&arena); arena.push(AstNode::Proof { value: AstProof::CTerm { v: zeroVal } });
+    geHead = pushBuiltinHead(&mut arena, AstBuiltin::Rel { r: AstRel::GtEq }, 2, true);
+    geArgs = pushProofs2(&mut arena, cur, zeroTerm);
+    geApp = size(&arena); arena.push(AstNode::Proof { value: AstProof::FApp { f: geHead, xs: geArgs } });
+    valNode = size(&arena); arena.push(AstNode::Validation { value: AstValidation::ProofAssert { p: geApp } });
+    req = pushClauseBlock(&mut arena, [valNode]);
+    ens = pushClauseBlock(&mut arena, []);
+    return makeSyntheticChecked(
+        String::fromStr("provider$numbers$api$dag"),
+        [CheckedParam { local: 1, name: String::fromStr("x"), ty: Type::TInt, mode: NativeMode::Owned }],
+        Type::TInt,
+        arena,
+        req,
+        ens
+    );
+};
+
+fn makeDoublingDefineChainChecked(levels: Int) -> CheckedInterface [{ affirm levels >= 0; }] [{ }] ~ {
+    let arena: List<AstNode> = [];
+    plusHead = pushBuiltinHead(&mut arena, AstBuiltin::Primitive { op: AstPrim::Plus }, 2, false);
+    let clauses: List<Int> = [];
+    prevName = String::fromStr("x");
+    for step in 0..levels {
+        pId = pushNameString(&mut arena, clone(prevName));
+        v0 = size(&arena); arena.push(AstNode::Expression { value: AstExpression::Var { n: pId } });
+        v1 = size(&arena); arena.push(AstNode::Expression { value: AstExpression::Var { n: pId } });
+        args = pushExprs2(&mut arena, v0, v1);
+        rhs = size(&arena); arena.push(AstNode::Expression { value: AstExpression::F { f: plusHead, xs: args } });
+        stepStr = String::fromInt(step);
+        curName = "d".toString().concat(&stepStr);
+        curNameId = pushNameString(&mut arena, clone(curName));
+        defNode = size(&arena); arena.push(AstNode::Validation { value: AstValidation::AssignProofVar { n: curNameId, e: rhs } });
+        clauses.push(defNode);
+        prevName = curName;
+    };
+    lastId = pushNameString(&mut arena, prevName);
+    lastAtom = size(&arena); arena.push(AstNode::Proof { value: AstProof::ATerm { n: lastId } });
+    zeroName = pushName(&mut arena, "0");
+    zeroVal = size(&arena); arena.push(AstNode::Value { value: AstValue::VInt { n: zeroName } });
+    zeroTerm = size(&arena); arena.push(AstNode::Proof { value: AstProof::CTerm { v: zeroVal } });
+    geHead = pushBuiltinHead(&mut arena, AstBuiltin::Rel { r: AstRel::GtEq }, 2, true);
+    geArgs = pushProofs2(&mut arena, lastAtom, zeroTerm);
+    geApp = size(&arena); arena.push(AstNode::Proof { value: AstProof::FApp { f: geHead, xs: geArgs } });
+    valNode = size(&arena); arena.push(AstNode::Validation { value: AstValidation::ProofAssert { p: geApp } });
+    clauses.push(valNode);
+    req = pushClauseBlock(&mut arena, clauses);
+    ens = pushClauseBlock(&mut arena, []);
+    return makeSyntheticChecked(
+        String::fromStr("provider$numbers$api$defChain"),
+        [CheckedParam { local: 1, name: String::fromStr("x"), ty: Type::TInt, mode: NativeMode::Owned }],
+        Type::TInt,
+        arena,
+        req,
+        ens
+    );
+};
+
+fn buildRawCheckedForEncoding(raw: &ElaboratedUnit, name: &Str<'static>, params: List<CheckedParam>, result: Type) -> Result<CheckedInterface, String> ~ {
+    decl = "provider$numbers$api$".toString().concatStr(name);
+    i = fnIndex(&raw.program.functions, &decl);
+    if i < 0 || i >= size(&raw.program.functions) { return Result::Err { error: String::fromStr("raw fn missing") }; };
+    f = &get(raw.program.functions, i);
+    contractRows = FullFunction { defId: (*f).defId, header: [], meta: clone((*f).meta), spec: clone((*f).spec), env: clone((*f).env), locals: [], loops: [], blocks: [] };
+    spec = parseFnInfo(&contractRows);
+    compact = compactArenaRoots(&raw.program.arena, [spec.requiresNode, spec.ensuresNode]);
+    req = intAtOr(&compact.map, spec.requiresNode, -1);
+    ens = intAtOr(&compact.map, spec.ensuresNode, -1);
+    if req < 0 || ens < 0 { return Result::Err { error: String::fromStr("could not compact raw roots") }; };
+    return Result::Ok { value: makeSyntheticChecked(decl, params, result, compact.program.nodes, req, ens) };
+};
+
+fn runCliCheck(bin: &String, root: &String, cacheDir: &String, code: &Str<'static>) -> ExecOut ~ {
+    let args: List<String> = [
+        String::fromStr("--repo-root"), clone(root),
+    ];
+    if size(&cacheDir.bytes) > 0 {
+        args.push(String::fromStr("--cache-dir"));
+        args.push(clone(cacheDir));
+    };
+    args.push(String::fromStr("--no-prelude"));
+    args.push(String::fromStr("check"));
+    args.push(String::fromStr("-"));
+    src = code.toString();
+    return execMemfd(bin, &args, &src, true);
+};
+
+fn findDef(raw: &ElaboratedUnit, name: &Str<'static>) -> Option<DefEntry> ~ {
+    decl = "provider$numbers$api$".toString().concatStr(name);
+    for d in &raw.program.defs {
+        if d.canonicalName = decl { return Option::Some { value: clone(d) }; };
+    };
+    return Option::None;
+};
+
+fn findSourceEntryIndex(ast: &AstProgram, decl: &String) -> Int ~ {
+    for i in 0..size(&ast.nodes) {
+        node = get(&ast.nodes, i);
+        if node is AstNode::Entry && (node as AstNode::Entry).value is AstEntry::FunctionEntry {
+            fe = (node as AstNode::Entry).value as AstEntry::FunctionEntry;
+            if nameValue(&ast.nodes, fe.n) = *decl { return i; };
+        };
+    };
+    return -1;
+};
+
+fn cloneChecked(c: &CheckedInterface) -> CheckedInterface ~ {
+    let ps: List<CheckedParam> = [];
+    for p in &c.params {
+        m = if p.mode is NativeMode::Update { NativeMode::Update } else if p.mode is NativeMode::Shared { NativeMode::Shared } else { NativeMode::Owned };
+        ps.push(CheckedParam { local: p.local, name: clone(p.name), ty: clone(p.ty), mode: m });
+    };
+    let bs: List<CheckedParamBinding> = [];
+    for b in &c.bindings {
+        bs.push(CheckedParamBinding { name: clone(b.name), param: b.param });
+    };
+    return CheckedInterface {
+        declaration: clone(c.declaration),
+        params: ps,
+        result: clone(c.result),
+        from: clone(c.from),
+        writes: clone(c.writes),
+        bindings: bs,
+        arena: clone(c.arena),
+        requiresNode: c.requiresNode,
+        ensuresNode: c.ensuresNode,
+        terminationNode: c.terminationNode,
+    };
+};
+
+fn setNodeSafe(nodes: &mut List<AstNode>, idx: Int, value: AstNode) -> Bool writes(nodes) ~ {
+    if idx < 0 || idx >= size(nodes) { return false; };
+    nodes.set(idx, value);
+    return true;
+};
+
+fn testBaselineAndOrigins(u: &NativeProjectionUnit, v: &NativeProjectionUnit, scopedUnit: &NativeProjectionUnit) -> Int ~ {
+    leftRes = project(u, "pickLeft");
+    rightRes = project(u, "pickRight");
+    if leftRes is Result::Err { d0 = reportError(&leftRes); return fail("could not project real lowered pickLeft"); };
+    if rightRes is Result::Err { d0 = reportError(&rightRes); return fail("could not project real lowered pickRight"); };
+    left = (leftRes as Result::Ok).value;
+    right = (rightRes as Result::Ok).value;
+    if left.checked.from != [0] || right.checked.from != [1] || left.checked.terminationNode < 0 || right.checked.terminationNode < 0 || size(&left.checked.params) != 2 {
+        return fail("lowered borrow origins and wrapped termination must survive projection");
+    };
+    p = get(&left.checked.params, 0);
+    if !(p.ty is Type::TInt) || !(p.mode is NativeMode::Shared) { return fail("borrowed locals carry their referent type and separate mode"); };
+    if size(&left.native.shape.params) != 2 || !(get(&left.native.shape.params, 0).pass is NativePass::Shared) || !(get(&left.native.shape.params, 1).pass is NativePass::Shared) {
+        return fail("shared reference parameters must classify as NativePass::Shared");
+    };
+
+    originCheck = cloneChecked(&left.checked);
+    originCheck.from = [2];
+    if requireDigest(&originCheck) is Result::Ok { return fail("an out-of-range origin must not produce a hash"); };
+    originCheck.from = [-1];
+    if requireDigest(&originCheck) is Result::Ok { return fail("a negative origin must not produce a hash"); };
+    originCheck.from = [0];
+    originCheck.result = Type::TRef { inner: Box::new(Type::TBool), lt: Lifetime::LScoped };
+    if !digestErrContains(requireDigest(&originCheck), "invalid result borrow origin or referent type") {
+        return fail("mutating pickLeft result from &Int to &Bool must fail origin type compatibility");
+    };
+    originCheck.result = clone(left.checked.result);
+    originCheck.bindings = [CheckedParamBinding { name: String::fromStr("a"), param: 0 }, CheckedParamBinding { name: String::fromStr("a"), param: 0 }];
+    if requireDigest(&originCheck) is Result::Ok { return fail("duplicate binding leaving a slot unbound must refuse hashing"); };
+
+    baseRes = project(u, "checked");
+    aliasRes = project(v, "checked");
+    if baseRes is Result::Err { d0 = reportError(&baseRes); return fail("could not project the real ordered contract"); };
+    if aliasRes is Result::Err { d0 = reportError(&aliasRes); return fail("could not project aliased use of that contract"); };
+    a = (baseRes as Result::Ok).value;
+    b = (aliasRes as Result::Ok).value;
+    if size(&a.native.shape.params) != 1 || !(get(&a.native.shape.params, 0).pass is NativePass::Direct) {
+        return fail("owned Int parameter must classify as NativePass::Direct");
+    };
+    if a.expectation.contractFingerprint != b.expectation.contractFingerprint || a.expectation.nativeFingerprint != b.expectation.nativeFingerprint {
+        return fail("alias imports must preserve both fingerprints");
+    };
+    aDigest = requireDigest(&a.checked);
+    if aDigest is Result::Err || (aDigest as Result::Ok).value != a.expectation.contractFingerprint || nativeFingerprint(&a.native) != a.expectation.nativeFingerprint {
+        return fail("the stored records must reproduce the expectation");
+    };
+
+    renamed = cloneChecked(&b.checked);
+    let shifted: List<AstNode> = [AstNode::Name { value: AstName::End }];
+    let offsets: List<Int> = [];
+    for i in 0..size(&renamed.arena) { offsets.push(i + 1); };
+    for node in &renamed.arena { shifted.push(renameNode(remapNode(node, &offsets), "x", "arg")); };
+    renamed.arena = shifted;
+    renamed.requiresNode = renamed.requiresNode + 1;
+    renamed.ensuresNode = renamed.ensuresNode + 1;
+    if size(&renamed.params) != 1 { return fail("expected one parameter to alpha-rename"); };
+    local = get(&renamed.params, 0).local;
+    renamed.params = [CheckedParam { local: local, name: String::fromStr("arg"), ty: Type::TInt, mode: NativeMode::Owned }];
+    renamed.bindings = [CheckedParamBinding { name: String::fromStr("arg"), param: 0 }];
+    renamedDigest = requireDigest(&renamed);
+    if renamedDigest is Result::Err || (renamedDigest as Result::Ok).value != a.expectation.contractFingerprint {
+        return fail("arena numbering and parameter binder names must not affect the contract fingerprint");
+    };
+
+    let exported: List<AstNode> = [];
+    for node in &renamed.arena { exported.push(renameNode(clone(node), "floor", "minimum")); };
+    renamed.arena = exported;
+    exportedDigest = requireDigest(&renamed);
+    if exportedDigest is Result::Err || (exportedDigest as Result::Ok).value = a.expectation.contractFingerprint {
+        return fail("renaming an exported proof definition must change the checked fingerprint");
+    };
+
+    changed = cloneChecked(&a.checked);
+    changed.writes = [0];
+    if requireDigest(&changed) is Result::Ok { return fail("an owned parameter must not be hashed as an update write"); };
+    changed.writes = [];
+    for i in 0..size(&changed.arena) {
+        if i < size(&changed.arena) {
+            n = clone(get(&changed.arena, i));
+            if n is AstNode::Name && (n as AstNode::Name).value is AstName::Part {
+                part = (n as AstNode::Name).value as AstName::Part;
+                if part.text.eqStr("0") {
+                    dS0 = setNodeSafe(&mut changed.arena, i, AstNode::Name { value: AstName::Part { text: String::fromStr("1"), tail: part.tail } });
+                };
+            };
+        };
+    };
+    changedDigest = requireDigest(&changed);
+    if changedDigest is Result::Err || (changedDigest as Result::Ok).value = a.expectation.contractFingerprint {
+        return fail("changing a precondition must change its fingerprint");
+    };
+
+    tail = size(&changed.arena);
+    changed.arena.push(AstNode::Name { value: AstName::End });
+    unknown = size(&changed.arena);
+    changed.arena.push(AstNode::Name { value: AstName::Part { text: String::fromStr("missingProofName"), tail: tail } });
+    changedAtom = false;
+    for i in 0..size(&changed.arena) {
+        if i < size(&changed.arena) {
+            node = clone(get(&changed.arena, i));
+            if node is AstNode::Proof && (node as AstNode::Proof).value is AstProof::ATerm {
+                atom = (node as AstNode::Proof).value as AstProof::ATerm;
+                if nameValue(&changed.arena, atom.n).eqStr("floor") {
+                    dS1 = setNodeSafe(&mut changed.arena, i, AstNode::Proof { value: AstProof::ATerm { n: unknown } });
+                    changedAtom = true;
+                };
+            };
+        };
+    };
+    if !changedAtom || requireDigest(&changed) is Result::Ok {
+        return fail("a valid parameter environment must not hide an unresolved proof atom");
+    };
+
+    reservedParam = cloneChecked(&a.checked);
+    reservedParam.params = [CheckedParam { local: 1, name: String::fromStr("return"), ty: Type::TInt, mode: NativeMode::Owned }];
+    reservedParam.bindings = [CheckedParamBinding { name: String::fromStr("return"), param: 0 }];
+    if requireDigest(&reservedParam) is Result::Ok { return fail("reserved parameter name `return` must be rejected"); };
+
+    oldRes = project(u, "keep");
+    if oldRes is Result::Err { d0 = reportError(&oldRes); return fail("could not project an update scalar snapshot"); };
+    oldProj = (oldRes as Result::Ok).value;
+    if size(&oldProj.native.shape.params) != 1 || !(get(&oldProj.native.shape.params, 0).pass is NativePass::Update) {
+        return fail("update parameter must classify as NativePass::Update");
+    };
+    oldCheck = cloneChecked(&oldProj.checked);
+    if oldCheck.writes != [0] { return fail("declared scalar write must survive projection"); };
+    oldCheck.writes = [0, 0];
+    if requireDigest(&oldCheck) is Result::Ok { return fail("duplicate writes slots must be refused"); };
+    oldCheck.writes = [1];
+    if requireDigest(&oldCheck) is Result::Ok { return fail("an out-of-range write must not produce a hash"); };
+    oldCheck.writes = [0];
+    oldCheck.requiresNode = oldCheck.ensuresNode;
+    if requireDigest(&oldCheck) is Result::Ok { return fail("entry snapshots must not be accepted in a precondition"); };
+
+    pairRes = project(u, "keepPair");
+    if pairRes is Result::Err { d0 = reportError(&pairRes); return fail("could not project the two-update contract"); };
+    pair = (pairRes as Result::Ok).value.checked;
+    if size(&pair.params) != 2 { return fail("expected two update parameters"); };
+    xLoc = get(&pair.params, 0).local;
+    yLoc = get(&pair.params, 1).local;
+    pair.params = [
+        CheckedParam { local: xLoc, name: String::fromStr("y"), ty: Type::TInt, mode: NativeMode::Update },
+        CheckedParam { local: yLoc, name: String::fromStr("x"), ty: Type::TInt, mode: NativeMode::Update },
+    ];
+    if requireDigest(&pair) is Result::Ok { return fail("swapping update parameter names without their bound slots must refuse hashing"); };
+
+    if !compareContracts(u, scopedUnit, "defined", true) { return fail("renaming the source parameter must not rename its exported proof binding"); };
+    if !compareContracts(u, scopedUnit, "sub", true) { return fail("alpha-renaming noncommutative parameters across units must keep the same checked hash"); };
+    if !compareContracts(u, scopedUnit, "checked", false) { return fail("an ensures change at the same symbol must change only the checked hash"); };
+    if !compareContracts(u, scopedUnit, "pickLeft", false) { return fail("a from change at the same symbol must change only the checked hash"); };
+    if !compareContracts(u, scopedUnit, "pickRight", false) { return fail("a termination change at the same symbol must change only the checked hash"); };
+    if !compareContracts(u, scopedUnit, "keepPair", false) { return fail("a writes change at the same symbol must change only the checked hash"); };
+    return 0;
+};
+
+fn testSourceCorrespondence(u: &NativeProjectionUnit, rawU: &ElaboratedUnit) -> Int ~ {
+    parsedSrc = parseAstLines(&rawU.ifaceLines);
+    if parsedSrc.out is Option::None { return fail("could not parse source AstInterface"); };
+    srcAst = (parsedSrc.out as Option::Some).value;
+    subRes = project(u, "sub");
+    leftRes = project(u, "pickLeft");
+    if subRes is Result::Err { d0 = reportError(&subRes); return fail("could not project sub"); };
+    if leftRes is Result::Err { d0 = reportError(&leftRes); return fail("could not project pickLeft"); };
+    subProj = (subRes as Result::Ok).value;
+    leftProj = (leftRes as Result::Ok).value;
+    subDefOpt = findDef(rawU, "sub");
+    leftDefOpt = findDef(rawU, "pickLeft");
+    if subDefOpt is Option::None || leftDefOpt is Option::None { return fail("missing DefEntry for source correspondence tests"); };
+    subDef = (subDefOpt as Option::Some).value;
+    leftDef = (leftDefOpt as Option::Some).value;
+
+    if verifySourceEntryCorrespondence(&srcAst, &subDef, &subProj.checked) is Result::Err {
+        return fail("matching source FunctionEntry must pass correspondence");
+    };
+    subIdx = findSourceEntryIndex(&srcAst, &subDef.canonicalName);
+    leftIdx = findSourceEntryIndex(&srcAst, &leftDef.canonicalName);
+    if subIdx < 0 || subIdx >= size(&srcAst.nodes) || leftIdx < 0 || leftIdx >= size(&srcAst.nodes) {
+        return fail("could not locate FunctionEntry in source AstProgram");
+    };
+    subNode = get(&srcAst.nodes, subIdx);
+    leftNode = get(&srcAst.nodes, leftIdx);
+    if !(subNode is AstNode::Entry) || !((subNode as AstNode::Entry).value is AstEntry::FunctionEntry) { return fail("unexpected sub entry node"); };
+    if !(leftNode is AstNode::Entry) || !((leftNode as AstNode::Entry).value is AstEntry::FunctionEntry) { return fail("unexpected left entry node"); };
+    subFe = (subNode as AstNode::Entry).value as AstEntry::FunctionEntry;
+    leftFe = (leftNode as AstNode::Entry).value as AstEntry::FunctionEntry;
+
+    // One-sided swap of same-typed parameters (a, b) -> (b, a) in noncommutative contract.
+    swappedAst = clone(srcAst);
+    swappedPs = pushNames(&mut swappedAst.nodes, [String::fromStr("b"), String::fromStr("a")]);
+    if !setNodeSafe(&mut swappedAst.nodes, subIdx, AstNode::Entry {
+        value: AstEntry::FunctionEntry { n: subFe.n, ps: swappedPs, sig: subFe.sig, ins: subFe.ins, outs: subFe.outs, term: subFe.term, exports: subFe.exports }
+    }) { return fail("setNodeSafe failed on swappedAst"); };
+    if !unitErrContains(verifySourceEntryCorrespondence(&swappedAst, &subDef, &subProj.checked), "contract clauses differ") {
+        return fail("one-sided parameter swap in noncommutative contract must be refused");
+    };
+
+    // Removed `~` on pickLeft.
+    noDivAst = clone(srcAst);
+    noTermId = size(&noDivAst.nodes);
+    noDivAst.nodes.push(AstNode::OptTermination { value: AstOptTermination::NoTermination });
+    if !setNodeSafe(&mut noDivAst.nodes, leftIdx, AstNode::Entry {
+        value: AstEntry::FunctionEntry { n: leftFe.n, ps: leftFe.ps, sig: leftFe.sig, ins: leftFe.ins, outs: leftFe.outs, term: noTermId, exports: leftFe.exports }
+    }) { return fail("setNodeSafe failed on noDivAst"); };
+    if !unitErrContains(verifySourceEntryCorrespondence(&noDivAst, &leftDef, &leftProj.checked), "termination differ") {
+        return fail("removing `~` on one side must be refused");
+    };
+
+    // Added `~` on sub.
+    addDivAst = clone(srcAst);
+    mdId = size(&addDivAst.nodes);
+    addDivAst.nodes.push(AstNode::Termination { value: AstTermination::MayDiverge });
+    someTermId = size(&addDivAst.nodes);
+    addDivAst.nodes.push(AstNode::OptTermination { value: AstOptTermination::SomeTermination { t: mdId } });
+    if !setNodeSafe(&mut addDivAst.nodes, subIdx, AstNode::Entry {
+        value: AstEntry::FunctionEntry { n: subFe.n, ps: subFe.ps, sig: subFe.sig, ins: subFe.ins, outs: subFe.outs, term: someTermId, exports: subFe.exports }
+    }) { return fail("setNodeSafe failed on addDivAst"); };
+    if !unitErrContains(verifySourceEntryCorrespondence(&addDivAst, &subDef, &subProj.checked), "termination differ") {
+        return fail("adding `~` on one side must be refused");
+    };
+
+    // Altered assertion in source (`a > b` -> `a >= b`).
+    alteredAst = clone(srcAst);
+    alteredGt = false;
+    for i in 0..size(&alteredAst.nodes) {
+        if i < size(&alteredAst.nodes) {
+            nd = get(&alteredAst.nodes, i);
+            if nd is AstNode::Builtin && (nd as AstNode::Builtin).value is AstBuiltin::Rel && ((nd as AstNode::Builtin).value as AstBuiltin::Rel).r is AstRel::Gt {
+                dAlt = setNodeSafe(&mut alteredAst.nodes, i, AstNode::Builtin { value: AstBuiltin::Rel { r: AstRel::GtEq } });
+                alteredGt = true;
+            };
+        };
+    };
+    if !alteredGt || !unitErrContains(verifySourceEntryCorrespondence(&alteredAst, &subDef, &subProj.checked), "contract clauses differ") {
+        return fail("altering a source assertion must be refused");
+    };
+
+    // Unsupported source metadata: non-empty exports and non-empty sig.ss.
+    metaExpAst = clone(srcAst);
+    mkName = pushName(&mut metaExpAst.nodes, "$closure");
+    mkAtom = size(&metaExpAst.nodes); metaExpAst.nodes.push(AstNode::Proof { value: AstProof::ATerm { n: mkName } });
+    mkEnd = size(&metaExpAst.nodes); metaExpAst.nodes.push(AstNode::Proofs { value: AstProofs::End });
+    mkCons = size(&metaExpAst.nodes); metaExpAst.nodes.push(AstNode::Proofs { value: AstProofs::Cons { head: mkAtom, tail: mkEnd } });
+    if !setNodeSafe(&mut metaExpAst.nodes, subIdx, AstNode::Entry {
+        value: AstEntry::FunctionEntry { n: subFe.n, ps: subFe.ps, sig: subFe.sig, ins: subFe.ins, outs: subFe.outs, term: subFe.term, exports: mkCons }
+    }) { return fail("setNodeSafe failed on metaExpAst"); };
+    if !unitErrContains(verifySourceEntryCorrespondence(&metaExpAst, &subDef, &subProj.checked), "exports metadata") {
+        return fail("non-empty source exports metadata must be refused");
+    };
+
+    metaSsAst = clone(srcAst);
+    if subFe.sig < 0 || subFe.sig >= size(&metaSsAst.nodes) || !(get(&metaSsAst.nodes, subFe.sig) is AstNode::Signature) {
+        return fail("unexpected sub signature node");
+    };
+    subSig = (get(&metaSsAst.nodes, subFe.sig) as AstNode::Signature).value;
+    extraSs = pushNames(&mut metaSsAst.nodes, [String::fromStr("N")]);
+    if !setNodeSafe(&mut metaSsAst.nodes, subFe.sig, AstNode::Signature {
+        value: AstSignature { ts: subSig.ts, ret: subSig.ret, ss: extraSs, ps: subSig.ps, ws: subSig.ws, fs: subSig.fs }
+    }) { return fail("setNodeSafe failed on metaSsAst"); };
+    if !unitErrContains(verifySourceEntryCorrespondence(&metaSsAst, &subDef, &subProj.checked), "size parameters") {
+        return fail("non-empty source size parameters must be refused");
+    };
+
+    // Consistent one-sided alpha rename `(a, b) -> (p_alpha, q_alpha)` MUST PASS.
+    alphaAst = clone(srcAst);
+    for i in 0..size(&alphaAst.nodes) {
+        if i < size(&alphaAst.nodes) {
+            nd = clone(get(&alphaAst.nodes, i));
+            nd = renameNode(nd, "a", "p_alpha");
+            nd = renameNode(nd, "b", "q_alpha");
+            dAlp = setNodeSafe(&mut alphaAst.nodes, i, nd);
+        };
+    };
+    if verifySourceEntryCorrespondence(&alphaAst, &subDef, &subProj.checked) is Result::Err {
+        return fail("consistent alpha rename of source FunctionEntry must pass correspondence");
+    };
+
+    if !errContains(project(u, "shrinksFn"), "unsupported termination mode") {
+        return fail("shrinks termination must be refused rather than silently dropped");
+    };
+    return 0;
+};
+
+fn testPreflightAndBounds(u: &NativeProjectionUnit) -> Int ~ {
+    limRes = project(u, "limits128");
+    if limRes is Result::Err { d0 = reportError(&limRes); return fail("boundary 128-bit literals (i128 min/max, u128 max) must project"); };
+
+    if requireDigestOwned(makeTypedIntChecked("255", IntKind::U8, Type::TByte)) is Result::Err {
+        return fail("255u8 control literal must pass checkedDigest");
+    };
+    if !digestErrContains(requireDigestOwned(makeTypedIntChecked("256", IntKind::U8, Type::TByte)), "out of range") {
+        return fail("256u8 must be rejected by typed integer range preflight");
+    };
+    if !digestErrContains(requireDigestOwned(makeTypedIntChecked("-1", IntKind::U32, Type::TWord { kind: WordKind::U32 })), "out of range") {
+        return fail("-1u32 must be rejected by typed integer range preflight");
+    };
+    if requireDigestOwned(makeTypedIntChecked("-170141183460469231731687303715884105728", IntKind::I128, Type::TWord { kind: WordKind::I128 })) is Result::Err {
+        return fail("i128 min boundary literal must pass");
+    };
+    if requireDigestOwned(makeTypedIntChecked("170141183460469231731687303715884105727", IntKind::I128, Type::TWord { kind: WordKind::I128 })) is Result::Err {
+        return fail("i128 max boundary literal must pass");
+    };
+    if requireDigestOwned(makeTypedIntChecked("340282366920938463463374607431768211455", IntKind::U128, Type::TWord { kind: WordKind::U128 })) is Result::Err {
+        return fail("u128 max boundary literal must pass");
+    };
+    if !digestErrContains(requireDigestOwned(makeTypedIntChecked("-170141183460469231731687303715884105729", IntKind::I128, Type::TWord { kind: WordKind::I128 })), "out of range") {
+        return fail("i128 min - 1 must be rejected");
+    };
+    if !digestErrContains(requireDigestOwned(makeTypedIntChecked("170141183460469231731687303715884105728", IntKind::I128, Type::TWord { kind: WordKind::I128 })), "out of range") {
+        return fail("i128 max + 1 must be rejected");
+    };
+    if !digestErrContains(requireDigestOwned(makeTypedIntChecked("340282366920938463463374607431768211456", IntKind::U128, Type::TWord { kind: WordKind::U128 })), "out of range") {
+        return fail("u128 max + 1 must be rejected");
+    };
+    if !digestErrContains(requireDigestOwned(makeTypedIntChecked("-1", IntKind::U128, Type::TWord { kind: WordKind::U128 })), "out of range") {
+        return fail("-1u128 must be rejected");
+    };
+    if !digestErrContains(requireDigestOwned(makeUntypedIntChecked("01")), "non-canonical") {
+        return fail("non-canonical leading-zero decimal `01` must be rejected");
+    };
+    if !digestErrContains(requireDigestOwned(makeUntypedIntChecked("-0")), "non-canonical") {
+        return fail("non-canonical `-0` must be rejected");
+    };
+
+    if !digestErrContains(requireDigestOwned(makeDoublingDagChecked(20)), "expanded work exceeds limit") {
+        return fail("doubling raw shared-expression DAG without define must be rejected before serialization");
+    };
+    if !digestErrContains(requireDigestOwned(makeDoublingDefineChainChecked(16)), "expanded work exceeds limit") {
+        return fail("doubling define chain must be rejected before serialization");
+    };
+    if requireDigestOwned(makeDoublingDagChecked(3)) is Result::Err {
+        return fail("small shared-expression DAG control must pass");
+    };
+    if requireDigestOwned(makeDoublingDefineChainChecked(3)) is Result::Err {
+        return fail("small define chain control must pass");
+    };
+
+    let cycStmtArena: List<AstNode> = [
+        AstNode::Statements { value: AstStatements::Cons { head: 2, tail: 0 } },
+        AstNode::Statement { value: AstStatement::Block { xs: 0 } },
+        AstNode::Statement { value: AstStatement::ValidationStatement { v: 3 } },
+        AstNode::Validation { value: AstValidation::ProofAssert { p: 4 } },
+        AstNode::Proof { value: AstProof::CTerm { v: 5 } },
+        AstNode::Value { value: AstValue::VBool { b: true } },
+        AstNode::Statements { value: AstStatements::End },
+        AstNode::Statement { value: AstStatement::Block { xs: 6 } },
+    ];
+    cycStmt = makeSyntheticChecked(String::fromStr("provider$numbers$api$cycStmt"), [], Type::TInt, cycStmtArena, 1, 7);
+    if !digestErrContains(requireDigest(&cycStmt), "cyclic statement chain") {
+        return fail("cyclic statement chain must be rejected cleanly");
+    };
+
+    let cycArgArena: List<AstNode> = [];
+    eqH = pushBuiltinHead(&mut cycArgArena, AstBuiltin::Rel { r: AstRel::Eq }, 2, true);
+    btV = size(&cycArgArena); cycArgArena.push(AstNode::Value { value: AstValue::VBool { b: true } });
+    btP = size(&cycArgArena); cycArgArena.push(AstNode::Proof { value: AstProof::CTerm { v: btV } });
+    cycP = size(&cycArgArena);
+    cycArgArena.push(AstNode::Proofs { value: AstProofs::Cons { head: btP, tail: cycP } });
+    cycApp = size(&cycArgArena); cycArgArena.push(AstNode::Proof { value: AstProof::FApp { f: eqH, xs: cycP } });
+    cycVal = size(&cycArgArena); cycArgArena.push(AstNode::Validation { value: AstValidation::ProofAssert { p: cycApp } });
+    cycReq = pushClauseBlock(&mut cycArgArena, [cycVal]);
+    cycEns = pushClauseBlock(&mut cycArgArena, []);
+    cycArg = makeSyntheticChecked(String::fromStr("provider$numbers$api$cycArg"), [], Type::TInt, cycArgArena, cycReq, cycEns);
+    if !digestErrContains(requireDigest(&cycArg), "cyclic argument chain") {
+        return fail("cyclic Proofs argument chain must be rejected cleanly");
+    };
+
+    let cycExprArena: List<AstNode> = [];
+    plH = pushBuiltinHead(&mut cycExprArena, AstBuiltin::Primitive { op: AstPrim::Plus }, 2, false);
+    zN = pushName(&mut cycExprArena, "0");
+    zV = size(&cycExprArena); cycExprArena.push(AstNode::Value { value: AstValue::VInt { n: zN } });
+    zE = size(&cycExprArena); cycExprArena.push(AstNode::Expression { value: AstExpression::Val { v: zV } });
+    cycE = size(&cycExprArena);
+    cycExprArena.push(AstNode::Expressions { value: AstExpressions::Cons { head: zE, tail: cycE } });
+    cycF = size(&cycExprArena); cycExprArena.push(AstNode::Expression { value: AstExpression::F { f: plH, xs: cycE } });
+    dN = pushName(&mut cycExprArena, "d");
+    dV = size(&cycExprArena); cycExprArena.push(AstNode::Validation { value: AstValidation::AssignProofVar { n: dN, e: cycF } });
+    ceReq = pushClauseBlock(&mut cycExprArena, [dV]);
+    ceEns = pushClauseBlock(&mut cycExprArena, []);
+    cycExpr = makeSyntheticChecked(String::fromStr("provider$numbers$api$cycExpr"), [], Type::TInt, cycExprArena, ceReq, ceEns);
+    if !digestErrContains(requireDigest(&cycExpr), "cyclic argument chain") {
+        return fail("cyclic Expressions argument chain must be rejected cleanly");
+    };
+
+    let intAssertArena: List<AstNode> = [];
+    ixN = pushName(&mut intAssertArena, "x");
+    ixP = size(&intAssertArena); intAssertArena.push(AstNode::Proof { value: AstProof::ATerm { n: ixN } });
+    ixV = size(&intAssertArena); intAssertArena.push(AstNode::Validation { value: AstValidation::ProofAssert { p: ixP } });
+    ixReq = pushClauseBlock(&mut intAssertArena, [ixV]);
+    ixEns = pushClauseBlock(&mut intAssertArena, []);
+    intAssert = makeSyntheticChecked(
+        String::fromStr("provider$numbers$api$intAssert"),
+        [CheckedParam { local: 1, name: String::fromStr("x"), ty: Type::TInt, mode: NativeMode::Owned }],
+        Type::TInt,
+        intAssertArena,
+        ixReq,
+        ixEns
+    );
+    if !digestErrContains(requireDigest(&intAssert), "must have Bool sort") {
+        return fail("integer assertion `affirm x;` must be rejected by sort preflight");
+    };
+    if !errContains(project(u, "ownedDeref"), "cannot dereference an owned scalar") {
+        return fail("dereference of an owned scalar must be rejected by sort preflight");
+    };
+
+    badBuiltin = makeUntypedIntChecked("1");
+    mutatedBuiltin = false;
+    origLen = size(&badBuiltin.arena);
+    for i in 0..origLen {
+        if i < size(&badBuiltin.arena) {
+            nd = get(&badBuiltin.arena, i);
+            if nd is AstNode::Value && (nd as AstNode::Value).value is AstValue::VFunct {
+                vf = (nd as AstNode::Value).value as AstValue::VFunct;
+                wrongPs = pushNames(&mut badBuiltin.arena, [String::fromStr("onlyOne")]);
+                dMb = setNodeSafe(&mut badBuiltin.arena, i, AstNode::Value { value: AstValue::VFunct { ps: wrongPs, ins: vf.ins, outs: vf.outs, body: vf.body, exports: vf.exports } });
+                mutatedBuiltin = true;
+            };
+        };
+    };
+    if !mutatedBuiltin || !digestErrContains(requireDigest(&badBuiltin), "non-canonical builtin VFunct") {
+        return fail("non-canonical builtin VFunct payload must be rejected");
+    };
+    return 0;
+};
+
+fn testTwoRoleEncodingAndCli(u: &NativeProjectionUnit, rawU: &ElaboratedUnit, bin: &String, root: &String, cliCache: &String) -> Int ~ {
+    if !errContains(project(u, "shadows"), "shadowing proof definition") { return fail("define colliding with parameter must refuse"); };
+    if !errContains(project(u, "combined"), "unsupported contract primitive") { return fail("Boolean || in define must refuse"); };
+    if !errContains(project(u, "bitProof"), "unsupported contract primitive") { return fail("float ops over integer bits must refuse"); };
+    if !errContains(project(u, "impDiv"), "implication is deferred") { return fail("implication with division must refuse"); };
+    if !errContains(project(u, "impMod"), "implication is deferred") { return fail("implication with remainder must refuse"); };
+    if project(u, "divAssert") is Result::Err { return fail("division and remainder in affirm must remain accepted"); };
+    if !errContains(project(u, "divDef"), "partial division or remainder is deferred") { return fail("division in define must refuse"); };
+    if !errContains(project(u, "modDef"), "partial division or remainder is deferred") { return fail("remainder in define must refuse"); };
+    if !errContains(project(u, "takeOld"), "input definition cannot depend on an update parameter") { return fail("direct update-dependent input define must refuse"); };
+    if !errContains(project(u, "takeOldChain"), "input definition cannot depend on an update parameter") { return fail("transitively update-dependent input define must refuse"); };
+    if !errContains(project(u, "quantFn"), "quantifier is deferred") { return fail("quantifier must refuse"); };
+    if !errContains(project(u, "rewriteFn"), "unsupported contract clause") { return fail("rewrite clause must refuse"); };
+
+    bareRes = project(u, "bareFlag");
+    if !describeError(&bareRes, "native interface: provider requires encoding failed") {
+        d0 = reportError(&bareRes);
+        return fail("bare `affirm *flag;` must fail inside the real D1v encoder (provider requires)");
+    };
+    bareEnsRes = project(u, "bareFlagEns");
+    if !describeError(&bareEnsRes, "native interface: provider ensures encoding failed") {
+        d0 = reportError(&bareEnsRes);
+        return fail("bare `affirm *flag;` in ensures must fail inside the real D1v encoder (provider ensures)");
+    };
+    if project(u, "eqFlag") is Result::Err { return fail("`affirm *flag = true;` must pass both preflight and real D1v two-role encoding"); };
+    if project(u, "defFlag") is Result::Err { return fail("`define v = *flag; affirm v;` must pass with real D1v.3 encoder parity"); };
+    if project(u, "defFlagEq") is Result::Err { return fail("`define v = *flag; affirm v = true;` must pass"); };
+
+    baseRes = project(u, "checked");
+    if baseRes is Result::Err { return fail("could not project checked for export check"); };
+    a = (baseRes as Result::Ok).value;
+    let missingReqDefs: List<String> = [String::fromStr("floor"), String::fromStr("missingExport")];
+    let noDefs: List<String> = [];
+    if !unitErrContains(checkContractEncodingWithExpected(&a.checked, &missingReqDefs, &noDefs), "provider requires missing exported definition") {
+        return fail("missing expected export must fail provider export check");
+    };
+    if !unitErrContains(checkCallerContractEncoding(&a.checked, &missingReqDefs, &noDefs), "caller requires missing exported definition") {
+        return fail("missing expected export must fail caller export check");
+    };
+    if checkContractEncoding(&a.checked) is Result::Err {
+        return fail("valid contract must pass standalone checkContractEncoding");
+    };
+
+    reqImpRaw = buildRawCheckedForEncoding(
+        rawU,
+        "reqRoleImp",
+        [
+            CheckedParam { local: 1, name: String::fromStr("flag"), ty: Type::TBool, mode: NativeMode::Shared },
+            CheckedParam { local: 2, name: String::fromStr("x"), ty: Type::TInt, mode: NativeMode::Owned },
+        ],
+        Type::TInt
+    );
+    if reqImpRaw is Result::Err { return fail("could not build raw reqRoleImp checked record"); };
+    reqImpC = (reqImpRaw as Result::Ok).value;
+    if checkProviderContractEncoding(&reqImpC, &noDefs, &noDefs) is Result::Err {
+        return fail("reqRoleImp (`*flag => x >= 0` in requires) should pass provider assume-mode encoding");
+    };
+    if !unitErrContains(checkCallerContractEncoding(&reqImpC, &noDefs, &noDefs), "caller requires encoding failed") {
+        return fail("reqRoleImp must fail specifically at caller requires encoding");
+    };
+
+    ensImpRaw = buildRawCheckedForEncoding(
+        rawU,
+        "ensRoleImp",
+        [
+            CheckedParam { local: 1, name: String::fromStr("flag"), ty: Type::TBool, mode: NativeMode::Shared },
+            CheckedParam { local: 2, name: String::fromStr("x"), ty: Type::TInt, mode: NativeMode::Owned },
+        ],
+        Type::TInt
+    );
+    if ensImpRaw is Result::Err { return fail("could not build raw ensRoleImp checked record"); };
+    ensImpC = (ensImpRaw as Result::Ok).value;
+    if !unitErrContains(checkProviderContractEncoding(&ensImpC, &noDefs, &noDefs), "provider ensures encoding failed") {
+        return fail("ensRoleImp must fail specifically at provider ensures encoding");
+    };
+    if checkCallerContractEncoding(&ensImpC, &noDefs, &noDefs) is Result::Err {
+        return fail("ensRoleImp (`*flag => x >= 0` in ensures) should pass caller assume-mode encoding");
+    };
+
+    bareRaw = buildRawCheckedForEncoding(
+        rawU,
+        "bareFlag",
+        [CheckedParam { local: 1, name: String::fromStr("flag"), ty: Type::TBool, mode: NativeMode::Shared }],
+        Type::TBool
+    );
+    if bareRaw is Result::Err { return fail("could not build raw bareFlag checked record"); };
+    bareC = (bareRaw as Result::Ok).value;
+    if !unitErrContains(checkCallerContractEncoding(&bareC, &noDefs, &noDefs), "caller requires encoding failed") {
+        return fail("bareFlag must also fail at caller requires encoding");
+    };
+
+    falseRes = project(u, "falsePost");
+    if falseRes is Result::Err { d0 = reportError(&falseRes); return fail("encodable-but-false postcondition must still project cleanly"); };
+
+    cliBare = runCliCheck(bin, root, cliCache, "fn bareFlag(flag: &Bool) -> Bool [{ affirm *flag; }] [{ }] { return *flag; }; return 0;\n");
+    if !cliBare.ok || cliBare.exitedZero {
+        return fail("ordinary CLI check must reject bare `affirm *flag;`");
+    };
+    cliEq = runCliCheck(bin, root, cliCache, "fn eqFlag(flag: &Bool) -> Bool [{ affirm *flag = true; }] [{ affirm return = true; }] { return *flag; }; b = true; r = eqFlag(&b); affirm r = true; return 0;\n");
+    if !cliEq.ok || !cliEq.exitedZero {
+        return fail("ordinary CLI check must accept isolated provider+caller for `*flag = true`");
+    };
+    cliDef = runCliCheck(bin, root, cliCache, "fn defFlag(flag: &Bool) -> Bool [{ define v = *flag; affirm v; }] [{ affirm v; }] { return *flag; }; b = true; r = defFlag(&b); affirm v; return 0;\n");
+    if !cliDef.ok || !cliDef.exitedZero {
+        return fail("ordinary CLI check must accept isolated provider+caller for `define v = *flag; affirm v;` (D1v.3 encoder parity)");
+    };
+    cliOld = runCliCheck(bin, root, cliCache, "fn keep(x: &mut Int) -> Int writes(x) [{ }] [{ affirm *x = old(*x); }] { return *x; }; a = 7; r = keep(&mut a); affirm a = 7; return 0;\n");
+    if !cliOld.ok || !cliOld.exitedZero {
+        return fail("ordinary CLI check must accept isolated provider+caller for `old(*x)`");
+    };
+    cliFalse = runCliCheck(bin, root, cliCache, "fn falsePost(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return > x; }] { return x; }; return 0;\n");
+    if !cliFalse.ok || cliFalse.exitedZero || !cliFalse.stderr.contains("Could not prove") {
+        return fail("ordinary CLI check must reject encodable-but-false postcondition with `Could not prove`");
+    };
+    return 0;
+};
+
+fn testSignatureAndWidth(u: &NativeProjectionUnit, scopedUnit: &NativeProjectionUnit, stubUnit: &NativeProjectionUnit) -> Int ~ {
+    staticRes = project(u, "staticArg");
+    if !describeError(&staticRes, "native interface: unsupported lifetime or parameter mismatch") { d0 = reportError(&staticRes); return fail("static input lifetime must not be erased into the scoped record"); };
+    nominal = project(u, "nominal");
+    if !describeError(&nominal, "native interface: nominal parameter requires source visibility evidence") { d0 = reportError(&nominal); return fail("nominal signatures require source visibility evidence and are not admitted in this slice"); };
+    scopedRes = project(scopedUnit, "staticArg");
+    if scopedRes is Result::Err { d0 = reportError(&scopedRes); return fail("only the paired scoped source may authorize this same-name declaration"); };
+    floatRes = project(u, "floated");
+    if !describeError(&floatRes, "native interface: floating-point parameter is not supported") { d0 = reportError(&floatRes); return fail("float signatures must refuse until bit constants are normalized"); };
+    stubRes = project(stubUnit, "checked");
+    if !describeError(&stubRes, "native interface: selected declaration is a source stub") { d0 = reportError(&stubRes); return fail("a real F0 import stub must not become a checked candidate"); };
+
+    baseRes = project(u, "checked");
+    signedRes = project(u, "signed");
+    unsignedRes = project(u, "unsigned");
+    if baseRes is Result::Err || signedRes is Result::Err || unsignedRes is Result::Err { return fail("could not project checked/I32/U32"); };
+    a = (baseRes as Result::Ok).value;
+    signed = (signedRes as Result::Ok).value;
+    unsigned = (unsignedRes as Result::Ok).value;
+    unsigned.native.declaration = clone(signed.native.declaration);
+    unsigned.checked.declaration = clone(signed.checked.declaration);
+    unsignedDigest = requireDigest(&unsigned.checked);
+    signedDigest = requireDigest(&signed.checked);
+    if unsignedDigest is Result::Err || signedDigest is Result::Err {
+        return fail("both I32 and U32 rehashes must succeed before comparing fingerprints");
+    };
+    if nativeFingerprint(&unsigned.native) != nativeFingerprint(&signed.native) || (unsignedDigest as Result::Ok).value = (signedDigest as Result::Ok).value {
+        return fail("the same machine shape must not conflate I32 and U32 proof types");
+    };
+
+    wide = a.native;
+    wide.declaration = clone(signed.native.declaration);
+    if nativeFingerprint(&wide) = nativeFingerprint(&signed.native) {
+        return fail("a machine width change at the same identity must change the native fingerprint");
+    };
+    return 0;
+};
+
+fn testAll() -> Int ~ {
+    root = getEnvStr("TERSUS_ROOT");
+    bin = getEnvStr("TERSUS_BIN");
+    if !root.ok || !bin.ok { return fail("TERSUS_ROOT and TERSUS_BIN must point at the fixture checkout and compiler"); };
+    cacheEnv = getEnvStr("TERSUS_CACHE_DIR");
+    cliCache = if cacheEnv.ok { cacheEnv.value } else { String::new() };
+
+    worker = startWorker(&bin.value, true);
+    if !worker.ok { return fail("could not start F0"); };
+    stdRoot = joinPath(&root.value, String::fromStr("lib/std"));
+    provider = joinPath(&root.value, String::fromStr("tests/fixtures/native_interfaces/provider"));
+    opts = CaptureOpts { noPrelude: true, stdRoot: stdRoot, pkgRoots: [PkgRoot { name: String::fromStr("provider"), path: provider }], catalog: String::new() };
+    base = lowerUnit(&worker, &opts, "import provider::numbers::api { checked }; return checked(42);", "provider", "numbers");
+    alias = lowerUnit(&worker, &opts, "import provider::numbers as n; return n::api::checked(42);", "provider", "numbers");
+    stub = lowerUnit(&worker, &opts, "import provider::numbers::api { checked }; return checked(42);", "", "");
+    rawProvider = lowerRawUnit(&worker, &opts, "import provider::numbers::api { checked }; return checked(42);", "provider", "numbers");
+    scopedPath = joinPath(&root.value, String::fromStr("tests/fixtures/native_interfaces/provider_scoped"));
+    scopeOpts = CaptureOpts { noPrelude: true, stdRoot: clone(opts.stdRoot), pkgRoots: [PkgRoot { name: String::fromStr("provider"), path: scopedPath }], catalog: String::new() };
+    scoped = lowerUnit(&worker, &scopeOpts, "import provider::numbers::api { staticArg }; return 42;", "provider", "numbers");
+    done = worker.close();
+
+    if base is Result::Err { detail = (base as Result::Err).error; d0 = detail.printError(); return fail("could not lower provider"); };
+    if alias is Result::Err { detail = (alias as Result::Err).error; d0 = detail.printError(); return fail("could not lower aliased provider"); };
+    if stub is Result::Err { detail = (stub as Result::Err).error; d0 = detail.printError(); return fail("could not lower consumer stub"); };
+    if rawProvider is Result::Err { detail = (rawProvider as Result::Err).error; d0 = detail.printError(); return fail("could not lower raw provider"); };
+    if scoped is Result::Err { detail = (scoped as Result::Err).error; d0 = detail.printError(); return fail("could not lower scoped-lifetime provider"); };
+    u = (base as Result::Ok).value;
+    v = (alias as Result::Ok).value;
+    stubUnit = (stub as Result::Ok).value;
+    rawU = (rawProvider as Result::Ok).value;
+    scopedUnit = (scoped as Result::Ok).value;
+
+    r1 = testBaselineAndOrigins(&u, &v, &scopedUnit);
+    if r1 != 0 { return r1; };
+    r2 = testSourceCorrespondence(&u, &rawU);
+    if r2 != 0 { return r2; };
+    r3 = testPreflightAndBounds(&u);
+    if r3 != 0 { return r3; };
+    r4 = testTwoRoleEncodingAndCli(&u, &rawU, &bin.value, &root.value, &cliCache);
+    if r4 != 0 { return r4; };
+    r5 = testSignatureAndWidth(&u, &scopedUnit, &stubUnit);
+    if r5 != 0 { return r5; };
+
+    d0 = "native interface projection OK\n".print();
+    return 0;
+};
+
+rtEntryFinish(testAll());
