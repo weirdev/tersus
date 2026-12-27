@@ -57,10 +57,11 @@ suite runs the production request replay in `tests/integration/opt_replay.py`,
 including its real-rewrite check, traps and intentional nontermination cases.
 The backend suite needs a hosted C toolchain. It compares checked static and
 hosted builds of deterministic programs against the same byte-exact oracle,
-using a live `abs` call to select hosting and checking the ELF interpreter.
-The codec suite parses those sources without imported declarations and checks
-canonical AST bytes through buffered and streaming readers and writers. It
-also requires rejection of invalid source, bad wire and a different valid AST.
+using a live `labs` call to select hosting and checking the ELF interpreter.
+The codec suite parses those sources without imported declarations. It checks
+one AST writer against a hand-written wire fixture, compares printed and buffered
+bytes including the final newline, and reads the wire from both a buffer and
+stdin. It rejects invalid source, bad wire and a valid AST with a changed name.
 These are selected cases, not a claim that arbitrary programs are portable.
 A missing toolchain, unexpected timeout, compiler refusal or mismatch fails the run.
 
