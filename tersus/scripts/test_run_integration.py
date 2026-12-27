@@ -29,9 +29,10 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(len(shards), len(set(shards)))
         parallel = {
             'integration-heavy-a': [2, 2],
-            'integration-heavy-b1': [2, 2], 'integration-heavy-b2': [2, 2],
+            'integration-heavy-b1': [2, 2],
             'integration-proof-helper': [1, 1, 4],
-            'integration-patterns-b1': [2, 2], 'integration-runtime-b': [2, 2],
+            'integration-patterns-b1': [2, 2],
+            'integration-runtime-a': [2, 2], 'integration-runtime-b': [2, 2],
         }
         self.assertEqual([b.name for b in self.buckets if b.warm_proof], ['integration-proof-helper'])
         for bucket in self.buckets:
@@ -81,12 +82,15 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual([s.name for s in heavy_b1.lanes[1].suites],
                          ['protected_payloads', 'protected_payload_units:checked'])
         self.assertEqual([[s.name for s in lane.suites] for lane in heavy_b2.lanes], [
-            ['mir_passes_cli_subproc:checked'], ['direct_loop_guards', 'clone_elision', 'native_interfaces:fast', 'worker_wire'],
+            ['mir_passes_cli_subproc:checked'],
         ])
         self.assertEqual([s.name for s in proof_cache.lanes[0].suites],
                          ['proof_program_cache', 'ghost_validation_modes'])
         self.assertEqual([s.name for s in patterns_b2.lanes[0].suites], ['flat-patterns-b2'])
-        self.assertEqual([s.name for s in runtime_a.lanes[0].suites], ['cache_and_seed_refusal:checked'])
+        self.assertEqual([[s.name for s in lane.suites] for lane in runtime_a.lanes], [
+            ['cache_and_seed_refusal:checked'], ['direct_loop_guards', 'clone_elision', 'worker_wire'],
+        ])
+        self.assertEqual(runtime_b.lanes[0].suites[-1].name, 'native_interfaces:fast')
         self.assertEqual(runtime_b.lanes[1].suites[0].argv[1:3], ['scripts/perf_guard.py', 'check-alloc'])
         self.assertEqual([s.name for s in runtime_b.lanes[1].suites[-2:]],
                          ['validator_observation_launcher', 'loop_observation'])
@@ -260,9 +264,9 @@ if sys.argv[1] == os.environ.get('FAIL'):
         self.assertNotIn('bucket 1/3', result.stdout)
 
     def test_fail_fast_and_missing_compiler(self):
-        result = self.run_cli('cache_and_seed_refusal', fail='-O1')
+        result = self.run_cli('mir_passes_cli_subproc', fail='-O1')
         self.assertEqual(result.returncode, 9)
-        self.assertIn('FAILED: cache_and_seed_refusal:checked', result.stderr)
+        self.assertIn('FAILED: mir_passes_cli_subproc:checked', result.stderr)
         self.assertEqual(len(self.calls()), 2)
         result = self.run_cli('os_threads', fail='-O1')
         self.assertEqual(result.returncode, 1)
