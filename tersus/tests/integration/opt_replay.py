@@ -80,7 +80,7 @@ def check_borrow_work(stderr, expected):
         assert lines == [prefix + fields], (expected, lines)
 
 
-def exercise(tersus, clang, root):
+def exercise(tersus, clang, root, *, extra_cases=()):
     env = os.environ.copy()
     env.pop('TERSUS_DUMP_PASS_DIR', None)
     env.pop('TERSUS_INPROC_WORKERS', None)
@@ -179,6 +179,8 @@ def exercise(tersus, clang, root):
     kind, expected, source = corpus_case('copies.tests', 'testCopies / peeks / immutable borrow of projection across owner overwrite stays sound')
     assert kind == b'KIND run-eq'
     compare('alias', source, expected)
+    for name, source, expected in extra_cases:
+        compare('extra-' + name, source, expected)
     compare('clone', PURE.encode(), b'3\n', changed=True)
     compare('effects', EFFECT.encode(), b'CBAA3\n')
     compare('pack', PACK.encode(), b'41\n', pack=True)

@@ -47,6 +47,23 @@ against the runtime pin, and run fresh `validate-self` before pinning the
 new compiler. A fresh pinned build still needs the normal same-schema
 fixpoint check.
 
+### Developer tests
+
+On Linux x86-64, with Python 3.10+ and the same absolute seed paths and Clang
+as the cold build, run `python3 -B scripts/testing/differential.py ./tersus`.
+Use `--suite optimizer`,
+`--suite backends` or `--suite codec` to run just one comparison. The optimizer
+suite runs the production request replay in `tests/integration/opt_replay.py`,
+including its real-rewrite check, traps and intentional nontermination cases.
+The backend suite needs a hosted C toolchain. It compares checked static and
+hosted builds of deterministic programs against the same byte-exact oracle,
+using a live `abs` call to select hosting and checking the ELF interpreter.
+The codec suite parses those sources without imported declarations and checks
+canonical AST bytes through buffered and streaming readers and writers. It
+also requires rejection of invalid source, bad wire and a different valid AST.
+These are selected cases, not a claim that arbitrary programs are portable.
+A missing toolchain, unexpected timeout, compiler refusal or mismatch fails the run.
+
 ### Debugging proofs
 
 Use [`tersus proof`](PROOF_HELPER.md) to see why an obligation failed or what facts
