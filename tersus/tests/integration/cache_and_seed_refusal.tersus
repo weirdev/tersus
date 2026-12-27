@@ -4,11 +4,12 @@ import std::os::linux { Memfd };
 import std::pool { FixedThreadPool, ThreadPool };
 import std::process { Command, ExitStatus, Stdio, id };
 import std::sync::channel { MpmcChannel, RecvResult };
+import std::sync::parallel { parallel };
 import std::sys::exit { rtEntryFinish };
 import compiler::elf { AuditResult, auditElfPath };
 import compiler::os {
     DirListing, ExecOut, MaybeString, ReadBytes, WorkerImage,
-    ensureDir, execMemfd, execOutFromStatus, getCwd, getEnv, isDir, isFile, joinPath, joinPathStr,
+    absPath, ensureDir, execMemfd, execOutFromStatus, getCwd, getEnv, isDir, isFile, joinPath, joinPathStr,
     listDirectory, monotonicMs, readFileAll, removeTree, sha256FileStd,
     splitLines, trimAscii, unlinkPath, writeFileMode
 };
@@ -540,13 +541,42 @@ fn batchSummaryMatches<'a>(stderr: &String, prefix: Str<'a>, hasRefusal: Bool) -
     return false;
 };
 
-fn testEndToEndCacheAndCert(bin: &String, tmpDir: &String) -> String ~ {
+fn seedPrebuiltBuildInputs(srcCache: &String, dstCache: &String, includeEntryFastObj: Bool) -> Int ~ {
+    absSrc = absPath(srcCache);
+    ls = listDirectory(&absSrc);
+    if !ls.ok { return 0; };
+    for f in &ls.files {
+        isRtObj = f.startsWith("runtime-") && f.endsWith(".o");
+        isEfObj = includeEntryFastObj && (f.startsWith("entry-fast-") || f.startsWith("entry-checked-flag-")) && f.endsWith(".o");
+        if isRtObj || isEfObj {
+            srcP = joinPath(&absSrc, f);
+            dstP = joinPath(dstCache, f);
+            if isFile(&srcP) && !isFile(&dstP) {
+                dSym = symlink(&srcP, &dstP);
+            };
+        };
+    };
+    for d in &ls.dirs {
+        if d.startsWith("std-cache-") {
+            srcD = joinPath(&absSrc, d);
+            readyP = joinPathStr(&srcD, "READY");
+            dstD = joinPath(dstCache, d);
+            if isFile(&readyP) && !isDir(&dstD) {
+                dSymD = symlink(&srcD, &dstD);
+            };
+        };
+    };
+    return 0;
+};
+
+fn testEndToEndCacheAndCert(bin: &String, cacheDir: &String, tmpDir: &String) -> String ~ {
     binShaR = sha256FileStd(bin);
     if !binShaR.ok { return String::fromStr("could not hash TERSUS_BIN"); };
     binSha = binShaR.value;
 
     certCache = joinPath(tmpDir, String::fromStr("cert-cache"));
     if !ensureDir(&certCache) { return String::fromStr("could not create cert-cache dir"); };
+    dSeedCert = seedPrebuiltBuildInputs(cacheDir, &certCache, true);
 
     // 1. validate-self writes checks-v5 cert, preserves VALIDATOR_SELF_CHECK_OK <hash16>,
     //    and skips verdict cache (no verdicts-v2-* dir created).
@@ -881,6 +911,59 @@ fn testEndToEndCacheAndCert(bin: &String, tmpDir: &String) -> String ~ {
     return String::new();
 };
 
+fn testS2EntryFastInvalidation(bin: &String, cacheDir: &String, tmpDir: &String, repoDir: &String, realLib: &String) -> String ~ {
+    fakeRepo = joinPathStr(tmpDir, "s2-repo");
+    fakeBoot = joinPathStr(&fakeRepo, "bootstrap");
+    valCache = joinPathStr(tmpDir, "s2-cache");
+    if !ensureDir(&fakeBoot) || !ensureDir(&valCache) {
+        return String::fromStr("could not create S2 fake repo/cache dirs");
+    };
+    fakeLib = joinPathStr(&fakeRepo, "lib");
+    if symlink(realLib, &fakeLib) is Result::Err {
+        return String::fromStr("could not symlink lib into S2 fake repo");
+    };
+    realBoot = joinPathStr(repoDir, "bootstrap");
+    fakeEf = joinPathStr(&fakeBoot, "entry_fast.ll");
+    if !copyFile(joinPathStr(&realBoot, "tersus.sha256"), joinPathStr(&fakeBoot, "tersus.sha256"))
+        || !copyFile(joinPathStr(&realBoot, "runtime.sha256"), joinPathStr(&fakeBoot, "runtime.sha256"))
+        || !copyFile(joinPathStr(&realBoot, "entry_fast.ll"), &fakeEf) {
+        return String::fromStr("could not copy bootstrap files into S2 fake repo");
+    };
+    realRtSeed = joinPathStr(&realBoot, "runtime.ll");
+    if isFile(&realRtSeed) {
+        dSymRt = symlink(&realRtSeed, joinPathStr(&fakeBoot, "runtime.ll"));
+    };
+    // Pre-seed runtime-*.o and ready std-cache-* (never entry-fast-*.o or validator-*) so S2 tests entry_fast.ll invalidation without rebuilding stdlib/runtime.
+    dSeedS2 = seedPrebuiltBuildInputs(cacheDir, &valCache, false);
+    s2Src = String::fromStr("return 1;\n");
+    let aS2: List<String> = [
+        String::fromStr("--repo-root"), fakeRepo.clone(),
+        String::fromStr("--cache-dir"), valCache.clone(),
+        String::fromStr("check"), String::fromStr("-")
+    ];
+    rS2a = execMemfd(bin, &aS2, &s2Src, false);
+    if !rS2a.ok || rS2a.code != 0 || !trimAscii(&rS2a.stdout).eqStr("OK") {
+        return "S2 initial validator check failed: ".concatString(&rS2a.stderr);
+    };
+    certs1 = countValCerts(&valCache);
+    if size(&certs1) != 1 {
+        return String::fromStr("S2 expected exactly 1 validator cert after first check");
+    };
+    efOrig = readFileAll(&fakeEf);
+    if !efOrig.ok || !writeFileMode(&fakeEf, efOrig.value.concatStr("\n; s2-entry-fast-cache-invalidation\n"), 384) {
+        return String::fromStr("S2 could not update fake entry_fast.ll");
+    };
+    rS2b = execMemfd(bin, &aS2, &s2Src, false);
+    if !rS2b.ok || rS2b.code != 0 || !trimAscii(&rS2b.stdout).eqStr("OK") {
+        return "S2 post-edit validator check failed: ".concatString(&rS2b.stderr);
+    };
+    certs2 = countValCerts(&valCache);
+    if size(&certs2) != 2 {
+        return String::fromStr("S2 editing entry_fast.ll did not invalidate validator cache");
+    };
+    return String::new();
+};
+
 fn testAll() -> Int ~ {
     evBin = getEnv(String::fromStr("TERSUS_BIN"));
     if !evBin.ok || size(&evBin.value.bytes) = 0 {
@@ -1043,79 +1126,25 @@ fn testAll() -> Int ~ {
         return fail("selected invalid UTF-8 was not refused: ".concatString(&r9.stderr));
     };
 
-    // 9. End-to-end verdict cache, certificate policy, 16 vs 17 frames, and cross-encoder isolation.
-    e2eErr = testEndToEndCacheAndCert(&bin, &tmpDir);
+    // 9. Run end-to-end cert/verdict cache checks and S2 entry_fast.ll invalidation in parallel
+    //    (disjoint cert-cache vs s2-repo/s2-cache subdirectories under tmpDir).
+    repoDir = findRepoDir();
+    realLib = joinPathStr(&repoDir, "lib");
+    (e2eErr, s2Err) = parallel(
+        fn(self) -> String ~ => testEndToEndCacheAndCert(&bin, &cacheDir, &tmpDir),
+        fn(self) -> String ~ => testS2EntryFastInvalidation(&bin, &cacheDir, &tmpDir, &repoDir, &realLib)
+    );
+    if size(&e2eErr.bytes) > 0 && size(&s2Err.bytes) > 0 {
+        dr = removeTree(&tmpDir, 8);
+        return fail(e2eErr.concatStr(" | ").concat(&s2Err));
+    };
     if size(&e2eErr.bytes) > 0 {
         dr = removeTree(&tmpDir, 8);
         return fail(&e2eErr);
     };
-
-    // 9. Phase 16b S2: editing bootstrap/entry_fast.ll must invalidate the validator cache
-    repoDir = findRepoDir();
-    fakeRepo = joinPathStr(&tmpDir, "s2-repo");
-    fakeBoot = joinPathStr(&fakeRepo, "bootstrap");
-    valCache = joinPathStr(&tmpDir, "s2-cache");
-    if !ensureDir(&fakeBoot) || !ensureDir(&valCache) {
+    if size(&s2Err.bytes) > 0 {
         dr = removeTree(&tmpDir, 8);
-        return fail(String::fromStr("could not create S2 fake repo/cache dirs"));
-    };
-    realLib = joinPathStr(&repoDir, "lib");
-    fakeLib = joinPathStr(&fakeRepo, "lib");
-    if symlink(&realLib, &fakeLib) is Result::Err {
-        dr = removeTree(&tmpDir, 8);
-        return fail(String::fromStr("could not symlink lib into S2 fake repo"));
-    };
-    realBoot = joinPathStr(&repoDir, "bootstrap");
-    fakeEf = joinPathStr(&fakeBoot, "entry_fast.ll");
-    if !copyFile(joinPathStr(&realBoot, "tersus.sha256"), joinPathStr(&fakeBoot, "tersus.sha256"))
-        || !copyFile(joinPathStr(&realBoot, "runtime.sha256"), joinPathStr(&fakeBoot, "runtime.sha256"))
-        || !copyFile(joinPathStr(&realBoot, "entry_fast.ll"), &fakeEf) {
-        dr = removeTree(&tmpDir, 8);
-        return fail(String::fromStr("could not copy bootstrap files into S2 fake repo"));
-    };
-    realRtSeed = joinPathStr(&realBoot, "runtime.ll");
-    if isFile(&realRtSeed) {
-        dSymRt = symlink(&realRtSeed, joinPathStr(&fakeBoot, "runtime.ll"));
-    };
-    // Pre-populate runtime-*.o from cacheDir when available so initToolchain works without runtime.ll
-    cacheLs = listDirectory(&cacheDir);
-    if cacheLs.ok {
-        for cf in &cacheLs.files {
-            if cf.startsWith("runtime-") && cf.endsWith(".o") {
-                dCpRt = copyFile(joinPath(&cacheDir, cf), joinPath(&valCache, cf));
-            };
-        };
-    };
-    s2Src = String::fromStr("return 1;\n");
-    let aS2: List<String> = [
-        String::fromStr("--repo-root"), fakeRepo.clone(),
-        String::fromStr("--cache-dir"), valCache.clone(),
-        String::fromStr("check"), String::fromStr("-")
-    ];
-    rS2a = execMemfd(&bin, &aS2, &s2Src, false);
-    if !rS2a.ok || rS2a.code != 0 || !trimAscii(&rS2a.stdout).eqStr("OK") {
-        dr = removeTree(&tmpDir, 8);
-        return fail("S2 initial validator check failed: ".concatString(&rS2a.stderr));
-    };
-    certs1 = countValCerts(&valCache);
-    if size(&certs1) != 1 {
-        dr = removeTree(&tmpDir, 8);
-        return fail(String::fromStr("S2 expected exactly 1 validator cert after first check"));
-    };
-    efOrig = readFileAll(&fakeEf);
-    if !efOrig.ok || !writeFileMode(&fakeEf, efOrig.value.concatStr("\n; s2-entry-fast-cache-invalidation\n"), 384) {
-        dr = removeTree(&tmpDir, 8);
-        return fail(String::fromStr("S2 could not update fake entry_fast.ll"));
-    };
-    rS2b = execMemfd(&bin, &aS2, &s2Src, false);
-    if !rS2b.ok || rS2b.code != 0 || !trimAscii(&rS2b.stdout).eqStr("OK") {
-        dr = removeTree(&tmpDir, 8);
-        return fail("S2 post-edit validator check failed: ".concatString(&rS2b.stderr));
-    };
-    certs2 = countValCerts(&valCache);
-    if size(&certs2) != 2 {
-        dr = removeTree(&tmpDir, 8);
-        return fail(String::fromStr("S2 editing entry_fast.ll did not invalidate validator cache"));
+        return fail(&s2Err);
     };
 
     // 10. Phase 16b S1: local std/sys/runtime.tersus spoof rejected; --package-root std=... honored; symlinked --std-root trusted

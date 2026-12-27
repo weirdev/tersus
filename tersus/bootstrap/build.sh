@@ -5,7 +5,15 @@ set -eu
 
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 CLANG=${TERSUS_CLANG:-clang}
+case "$CLANG" in
+    /*) ;;
+    */*) CLANG="$PWD/$CLANG" ;;
+esac
 OUT=${1:-"$HERE/../tersus"}
+case "$OUT" in
+    /*) OUT_ABS="$OUT" ;;
+    *) OUT_ABS="$PWD/$OUT" ;;
+esac
 TERSUS_SEED=${TERSUS_SEED_FILE:-"$HERE/tersus.ll"}
 RUNTIME_SEED=${TERSUS_RUNTIME_SEED_FILE:-"$HERE/runtime.ll"}
 
@@ -115,8 +123,8 @@ else
             for (i = 1; i <= nfuncs; i++) ord[i] = i
             for (gap = int(nfuncs / 2); gap > 0; gap = int(gap / 2)) {
                 for (i = gap + 1; i <= nfuncs; i++) {
-                    v = ord[i]; vl = lines_of[v]; j = i
-                    while (j > gap && lines_of[ord[j - gap]] < vl) {
+                    v = ord[i]; vl = lines_of[v]; vd = decls[v]; j = i
+                    while (j > gap && (lines_of[ord[j - gap]] < vl || (lines_of[ord[j - gap]] == vl && decls[ord[j - gap]] > vd))) {
                         ord[j] = ord[j - gap]
                         j -= gap
                     }
@@ -127,16 +135,49 @@ else
                 chunk_lines[c] = 0
                 cf[c] = sprintf("%s/chunk_%02d.ll", outdir, c)
             }
+            for (u = 0; u < 3; u++) unit_lines[u] = 0
+            for (i = 1; i <= nfuncs; i++) {
+                d = decls[i]
+                if (index(d, "@\"f1_") > 0 || index(d, "@f1_") > 0 || index(d, "@__tersus_unit_frontend") > 0 || index(d, "@__tersus_unit_f0_") > 0) u = 1
+                else if (index(d, "@\"e1_") > 0 || index(d, "@e1_") > 0 || index(d, "@__tersus_unit_emitter") > 0 || index(d, "@__tersus_unit_e0_") > 0) u = 2
+                else u = 0
+                fn_unit[i] = u
+                unit_lines[u] += lines_of[i]
+            }
+            tot_u = unit_lines[0] + unit_lines[1] + unit_lines[2]
+            unit_split = (N >= 6 && unit_lines[0] > 0 && unit_lines[1] > 0 && unit_lines[2] > 0)
+            if (unit_split) {
+                uc0 = int((N * unit_lines[0]) / tot_u + 0.5); if (uc0 < 1) uc0 = 1
+                uc1 = int((N * unit_lines[1]) / tot_u + 0.5); if (uc1 < 1) uc1 = 1
+                while (uc0 + uc1 > N - 1) {
+                    if (uc1 > uc0) uc1--; else uc0--
+                }
+                uc2 = N - uc0 - uc1
+                ustart[0] = 0; uend[0] = uc0
+                ustart[1] = uc0; uend[1] = uc0 + uc1
+                ustart[2] = uc0 + uc1; uend[2] = N
+            } else {
+                for (u = 0; u < 3; u++) { ustart[u] = 0; uend[u] = N }
+            }
+            for (u = 0; u < 3; u++) {
+                for (c = ustart[u]; c < uend[u]; c++) chunk_unit[c] = u
+            }
             for (k = 1; k <= nfuncs; k++) {
                 i = ord[k]
-                best = 0
-                for (c = 1; c < N; c++) if (chunk_lines[c] < chunk_lines[best]) best = c
+                u = fn_unit[i]
+                best = ustart[u]
+                for (c = ustart[u] + 1; c < uend[u]; c++) if (chunk_lines[c] < chunk_lines[best]) best = c
                 fn_chunk[i] = best
                 chunk_lines[best] += lines_of[i]
             }
             for (c = 0; c < N; c++) {
+                cu = chunk_unit[c]
                 for (i = 1; i <= nfuncs; i++) {
-                    if (fn_chunk[i] != c && decls[i] != "") printf "%s\n", decls[i] > cf[c]
+                    if (fn_chunk[i] != c && decls[i] != "") {
+                        if (!unit_split || fn_unit[i] == cu || (cu == 0 && index(decls[i], "@__tersus_unit_") > 0)) {
+                            printf "%s\n", decls[i] > cf[c]
+                        }
+                    }
                 }
                 printf "\n" > cf[c]
             }
@@ -150,6 +191,20 @@ else
             line = $0
             if (prof == 1 && line == "attributes #0 = { nounwind }") {
                 line = "attributes #0 = { nounwind \"frame-pointer\"=\"all\" }"
+            }
+            if (unit_split) {
+                if (index(line, "@\"c1_") == 1 || index(line, "@c1_") == 1) {
+                    for (c = ustart[0]; c < uend[0]; c++) printf "%s\n", line > cf[c]
+                    next
+                }
+                if (index(line, "@\"f1_") == 1 || index(line, "@f1_") == 1) {
+                    for (c = ustart[1]; c < uend[1]; c++) printf "%s\n", line > cf[c]
+                    next
+                }
+                if (index(line, "@\"e1_") == 1 || index(line, "@e1_") == 1) {
+                    for (c = ustart[2]; c < uend[2]; c++) printf "%s\n", line > cf[c]
+                    next
+                }
             }
             for (c = 0; c < N; c++) printf "%s\n", line > cf[c]
             next
@@ -179,7 +234,7 @@ else
     active_n=0
     for f in "$TMP/chunks"/chunk_*.ll; do
         if [ "$use_thinlto" -eq 1 ]; then
-            "$CLANG" -O0 -Xclang -disable-O0-optnone $PROFILE_CFLAGS -flto=thin -ffreestanding -fno-builtin -Wno-override-module -c "$f" -o "${f%.ll}.o" &
+            (CDPATH= cd -- "$TMP/chunks" && "$CLANG" -O0 -Xclang -disable-O0-optnone $PROFILE_CFLAGS -flto=thin -ffreestanding -fno-builtin -Wno-override-module -c "$(basename "$f")" -o "$(basename "${f%.ll}.o")") &
         else
             "$CLANG" -O2 $PROFILE_CFLAGS -ffreestanding -fno-builtin -Wno-override-module -c "$f" -o "${f%.ll}.o" &
         fi
@@ -212,8 +267,20 @@ else
                 fi
                 ;;
         esac
-        "$CLANG" -fuse-ld=lld -flto=thin "-Wl,--thinlto-jobs=$THINLTO_JOBS" -nostdlib -static \
-            -o "$OUT.tmp.$$" "$TMP/chunks"/chunk_*.o "$TMP/runtime.o" "$TMP/entry.o"
+        if [ -n "${TERSUS_THINLTO_CACHE_DIR:-}" ]; then
+            case "$TERSUS_THINLTO_CACHE_DIR" in
+                /*) THINLTO_CACHE_ABS="$TERSUS_THINLTO_CACHE_DIR" ;;
+                *) THINLTO_CACHE_ABS="$PWD/$TERSUS_THINLTO_CACHE_DIR" ;;
+            esac
+            mkdir -p "$THINLTO_CACHE_ABS"
+            (CDPATH= cd -- "$TMP" && "$CLANG" -fuse-ld=lld -flto=thin "-Wl,--thinlto-jobs=$THINLTO_JOBS" \
+                -Xlinker "--thinlto-cache-dir=$THINLTO_CACHE_ABS" \
+                -Xlinker "--thinlto-cache-policy=cache_size_bytes=128m:prune_interval=0s" \
+                -nostdlib -static -o "$OUT_ABS.tmp.$$" chunks/chunk_*.o runtime.o entry.o)
+        else
+            (CDPATH= cd -- "$TMP" && "$CLANG" -fuse-ld=lld -flto=thin "-Wl,--thinlto-jobs=$THINLTO_JOBS" \
+                -nostdlib -static -o "$OUT_ABS.tmp.$$" chunks/chunk_*.o runtime.o entry.o)
+        fi
     else
         "$CLANG" -nostdlib -static \
             -o "$OUT.tmp.$$" "$TMP/chunks"/chunk_*.o "$TMP/runtime.o" "$TMP/entry.o"

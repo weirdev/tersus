@@ -64,19 +64,26 @@ def manifest(compiler):
     # Lanes run concurrently; each lane runs its suites in order.
     return [
         Bucket('integration-heavy-a', [
-            Lane(2, [native('mir_passes_and_cli', mir, entry_finish=True)]),
-            Lane(2, [native('native_interfaces', mir, checked=False, entry_finish=True),
-                     python('worker_wire')]),
+            Lane(4, [native('mir_passes_and_cli', mir, entry_finish=True)]),
         ]),
-        Bucket('integration-heavy-b', [
+        Bucket('integration-heavy-b1', [
             Lane(2, [
                 native('worker_pack_origins', mir, (compiler,), entry_finish=True),
                 python('check_pack_origins'),
                 Suite('raw-task-source', ['python3', 'scripts/update_raw_task_source.py', '--check']),
+            ]),
+            Lane(2, [
                 python('protected_payloads'),
                 native('protected_payload_units', ('data', 'mir'), entry_finish=True),
             ]),
-            Lane(2, [python('clone_elision'), python('opt_replay')]),
+        ]),
+        Bucket('integration-heavy-b2', [
+            Lane(2, [python('opt_replay')]),
+            Lane(2, [
+                python('clone_elision'),
+                native('native_interfaces', mir, checked=False, entry_finish=True),
+                python('worker_wire'),
+            ]),
         ]),
         Bucket('integration-proof-helper', [
             Lane(1, [python('validation_sites'), python('proofedit_overlay')]),
@@ -88,21 +95,13 @@ def manifest(compiler):
             Lane(4, [python('proof_program_cache'), python('ghost_validation_modes')]),
         ]),
         Bucket('integration-patterns-a', [Lane(4, [patterns('a')])]),
-        Bucket('integration-patterns-b', [Lane(4, [patterns('b')])]),
+        Bucket('integration-patterns-b1', [Lane(4, [patterns('b1')])]),
+        Bucket('integration-patterns-b2', [Lane(4, [patterns('b2')])]),
         Bucket('integration-runtime-a', [
-            Lane(2, [native('cache_and_seed_refusal', ('compiler',), entry_finish=True)]),
-            Lane(2, [
-                Suite('check-alloc', ['python3', 'scripts/perf_guard.py', 'check-alloc', compiler]),
-                native('parallel_passes_regression'),
-                *both('mt_alloc_cache'),
-                python('alloc_attribution'),
-                *both('alloc_reclaim_freestanding', entry_finish=True),
-                *both('inproc_workers'),
-                *both('os_linux_freestanding'),
-            ]),
+            Lane(4, [native('cache_and_seed_refusal', ('compiler',), entry_finish=True)]),
         ]),
         Bucket('integration-runtime-b', [
-            Lane(4, [
+            Lane(2, [
                 *both('process_freestanding', entry_finish=True),
                 *both('timers_freestanding'),
                 native('freestanding_sys', entry_finish=True),
@@ -115,6 +114,15 @@ def manifest(compiler):
                 *both('native_threads'),
                 native('parser_unicode', ('data', 'parser'), entry_finish=True),
                 native('elf_audit_test', ('compiler',), entry_finish=True),
+            ]),
+            Lane(2, [
+                Suite('check-alloc', ['python3', 'scripts/perf_guard.py', 'check-alloc', compiler]),
+                native('parallel_passes_regression'),
+                *both('mt_alloc_cache'),
+                python('alloc_attribution'),
+                *both('alloc_reclaim_freestanding', entry_finish=True),
+                *both('inproc_workers'),
+                *both('os_linux_freestanding'),
             ]),
         ]),
     ]
