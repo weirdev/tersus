@@ -105,3 +105,36 @@ after the region's owners have dropped. `Checked` also checks on drop.
 that instance, excluding frees. `expectAllocationCount` checks the exact
 count; `expectAllocationBudget` checks an inclusive upper bound. Use a fresh
 instance to isolate an operation. The budget is a check, not a memory cap.
+
+## Injecting allocation failures
+
+```tersus
+import std::testing { FailingAllocator, expect, expectEqual, fail };
+
+allocator = FailingAllocator::new(1);
+owned = allocator.tryAlloc(8);
+if owned is Option::Some {
+    buffer = owned.unwrap();
+    expect(!allocator.tryResize(&mut buffer, 64));
+    expectEqual(8, buffer.size());
+    expect(allocator.tryResize(&mut buffer, 64));
+} else {
+    fail("first allocation failed");
+};
+```
+
+`FailingAllocator::new(index)` fails exactly the zero-based attempt named
+by `index`. A negative index disables injection. Each instance counts its
+own `tryAlloc` and `tryResize` calls, including failed attempts. `attempts()`
+reads the count. For a custom fallible operation, `shouldFail()` consumes
+one attempt and returns whether to take its failure path.
+
+`tryAlloc(bytes)` returns `Option<TestBuffer>`. `tryResize` returns false
+on failure, leaving the buffer intact. Both operations also propagate real
+allocation failures. `TestBuffer` frees its storage on drop. Its `address()`
+is a raw byte address, invalid after a successful resize or drop. The storage
+starts uninitialized.
+
+This is an explicit adapter for fallible system allocations. It doesn't
+intercept `with` regions or change `Allocator.alloc`, which must return a
+whole block or terminate the process.
