@@ -29,7 +29,8 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(len(shards), len(set(shards)))
         parallel = {
             'integration-heavy-b1': [2, 2], 'integration-heavy-b2': [2, 2],
-            'integration-proof-helper': [1, 1, 4], 'integration-runtime-b': [2, 2],
+            'integration-proof-helper': [1, 1, 4],
+            'integration-patterns-b1': [2, 2], 'integration-runtime-b': [2, 2],
         }
         self.assertEqual([b.name for b in self.buckets if b.warm_proof], ['integration-proof-helper'])
         for bucket in self.buckets:
@@ -64,6 +65,10 @@ class ManifestTest(unittest.TestCase):
         runtime_b = buckets['integration-runtime-b']
         self.assertEqual([[s.name for s in lane.suites] for lane in heavy_a.lanes], [
             ['mir_passes_and_cli:checked'],
+        ])
+        patterns_b1 = buckets['integration-patterns-b1']
+        self.assertEqual([[s.name for s in lane.suites] for lane in patterns_b1.lanes], [
+            ['flat-patterns-b1'], ['mir_passes_and_cli_p2:checked'],
         ])
         self.assertEqual([s.name for s in heavy_b1.lanes[0].suites],
                          ['worker_pack_origins:checked', 'check_pack_origins', 'raw-task-source'])
