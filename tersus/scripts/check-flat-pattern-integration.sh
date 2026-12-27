@@ -281,6 +281,7 @@ run_pat() {
         "$compiler" --freestanding-checked test --filter structural_owning_view tests/corpus/patterns.tests
         "$compiler" --freestanding-checked test --filter let_else_owning_view tests/corpus/patterns.tests
         "$compiler" --freestanding-checked test --filter while_let_owning_view tests/corpus/patterns.tests
+        "$compiler" --freestanding-checked test --filter while_let_async_drop tests/corpus/patterns.tests
         "$compiler" --freestanding-checked test --filter or_pattern_owning_view tests/corpus/patterns.tests
         "$compiler" --freestanding-checked test --filter seq_owning_view tests/corpus/patterns.tests
         "$compiler" --freestanding-checked test --filter guard_owning_view tests/corpus/patterns.tests

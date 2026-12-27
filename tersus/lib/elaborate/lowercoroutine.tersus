@@ -415,7 +415,7 @@ fn isLinearLTyGo(ls: &LowSt, t: Int, seen: HashSet<String>) -> LinearCheck ~ {
             x = (xr as Option::Some).value;
             for i in 0..size(&(*x).args) {
                 a = intAt(&(*x).args, i);
-                if lwKind(ls, a) != TyKind::SizeConst {
+                if !isNonTypeTyKind(lwKind(ls, a)) {
                     r = isLinearLTyGo(ls, a, seen);
                     seen = r.seen;
                     if r.found { return LinearCheck { found: true, seen: seen }; };
@@ -452,6 +452,41 @@ fn isLinearLTyGo(ls: &LowSt, t: Int, seen: HashSet<String>) -> LinearCheck ~ {
                 r = isLinearLTyGo(ls, intAt(&(*x).args, i), seen);
                 seen = r.seen;
                 if r.found { return LinearCheck { found: true, seen: seen }; };
+            };
+        };
+    };
+    if k = TyKind::Variant {
+        xr = ltyRef(ls, t);
+        if xr is Option::Some {
+            x = (xr as Option::Some).value;
+            nm = clone((*x).forName);
+            base = baseVariantCtorName(&nm);
+            fullOwner = enumOwnerName(&nm);
+            if HashSet::contains(&ls.linears, &nm) || HashSet::contains(&ls.linears, &base) || (size(&fullOwner.bytes) > 0 && HashSet::contains(&ls.linears, &fullOwner)) {
+                return LinearCheck { found: true, seen: seen };
+            };
+            if !HashSet::contains(&seen, &nm) {
+                seen.insert(clone(nm));
+                for i in 0..size(&(*x).args) {
+                    a = intAt(&(*x).args, i);
+                    if !isNonTypeTyKind(lwKind(ls, a)) {
+                        r = isLinearLTyGo(ls, a, seen);
+                        seen = r.seen;
+                        if r.found { return LinearCheck { found: true, seen: seen }; };
+                    };
+                };
+                vfIdx = ls.variantFields.lookupIndex(&nm);
+                if vfIdx >= 0 {
+                    r = isLinearFieldList(ls, ls.variantFields.valueRefAt(vfIdx), seen);
+                    seen = r.seen;
+                    if r.found { return LinearCheck { found: true, seen: seen }; };
+                };
+                ownerTy = findNamedLTyByInstance(ls, &fullOwner);
+                if ownerTy >= 0 {
+                    r = isLinearLTyGo(ls, ownerTy, seen);
+                    seen = r.seen;
+                    if r.found { return LinearCheck { found: true, seen: seen }; };
+                };
             };
         };
     };
@@ -811,621 +846,18 @@ fn soleUserDropFieldCount(ls: &LowSt, rootTy: Int, ctorName: &String) -> Int ~ {
     if tfIdx >= 0 {
         return countUserDropFields(ls, ls.typeFields.valueRefAt(tfIdx), true);
     };
-    return 2;
-};
-struct CoroTakeInfo {
-    pub defCounts: List<Int>,
-    pub borrowedLocals: HashSet<Int>,
-    pub projectionLocals: HashSet<Int>,
-    pub derivedFrom: HashMap<Int, List<Int>>,
-    pub tupleProjSrc: HashMap<Int, Int>,
-    pub tupleProjIdx: HashMap<Int, Int>,
-};
-fn pushDerivedEdge(derived: &mut HashMap<Int, List<Int>>, src: Int, dst: Int) -> Int ~ {
-    if src < 0 || dst < 0 || src = dst { return 0; };
-    idx = (*derived).lookupIndex(&src);
-    if idx >= 0 {
-        cur = clone(*(*derived).valueRefAt(idx));
-        cur = pushUniqueInt(cur, dst);
-        (*derived).insert(src, cur);
-    } else {
-        (*derived).insert(src, [dst]);
-    };
-    return 0;
-};
-fn linkMutRefArgs(ls: &LowSt, f: &LFn, reads: &List<Int>, derivedFrom: &mut HashMap<Int, List<Int>>) -> Int ~ {
-    for mLoc in reads {
-        if mLoc >= 0 && typeMayCarryMutRefL(ls, localTyAt(&f.locals, mLoc)) {
-            for other in reads {
-                if other >= 0 && other != mLoc {
-                    oTy = localTyAt(&f.locals, other);
-                    if typeMayCarryRefL(ls, oTy) || typeMayHaveUserDropL(ls, oTy) {
-                        dM = pushDerivedEdge(derivedFrom, other, mLoc);
-                    };
-                };
-            };
-        };
-    };
-    return 0;
-};
-fn recordTakeInfoStmt(ls: &LowSt, f: &LFn, st: &Stmt, rw: &ReadWrite, borrowedLocals: &mut HashSet<Int>, projectionLocals: &mut HashSet<Int>, derivedFrom: &mut HashMap<Int, List<Int>>, tupleProjSrc: &mut HashMap<Int, Int>, tupleProjIdx: &mut HashMap<Int, Int>) -> Int ~ {
-    match &st.kind {
-        LStmt::AssignRefUse { root: root, steps: steps, op: o } => {
-            for opLoc in &rw.reads {
-                dAr = pushDerivedEdge(derivedFrom, opLoc, root);
-                if typeMayCarryMutRefL(ls, localTyAt(&f.locals, opLoc)) {
-                    dArRev = pushDerivedEdge(derivedFrom, root, opLoc);
-                };
-            };
-            return 0;
-        },
-        LStmt::AssignRefListOp { root: root, steps: steps, opName: opName, ops: ops } => {
-            for opLoc in &rw.reads {
-                dAr2 = pushDerivedEdge(derivedFrom, opLoc, root);
-                if typeMayCarryMutRefL(ls, localTyAt(&f.locals, opLoc)) {
-                    dArRev2 = pushDerivedEdge(derivedFrom, root, opLoc);
-                };
-            };
-            dLmR = linkMutRefArgs(ls, f, &rw.reads, derivedFrom);
-            return 0;
-        },
-        LStmt::Assign { dest: dst, rv: rv, needsResolve: nr } => {
-            isListProj = false;
-            match &rv {
-                LRv::Borrow { root: root, steps: steps, mutable: m } => {
-                    if root >= 0 { dB = (*borrowedLocals).insert(root); };
-                },
-                LRv::AsVariant { op: o, variant: v } => {
-                    if dst >= 0 { dPa = (*projectionLocals).insert(dst); };
-                },
-                LRv::Unary { opName: opName, op: o } => {
-                    if opName.eqStr("deref") && dst >= 0 { dPd = (*projectionLocals).insert(dst); };
-                },
-                LRv::ReadField { op: o, name: nm, field: fld } => {
-                    if dst >= 0 && dst < size(&f.locals) && !(get(&f.locals, dst).kind is LocalKind::Destructure) {
-                        dPf = (*projectionLocals).insert(dst);
-                    };
-                },
-                LRv::TupleIndex { op: o, index: tIdx } => {
-                    if dst >= 0 && dst < size(&f.locals) && !(get(&f.locals, dst).kind is LocalKind::Destructure) {
-                        dPt = (*projectionLocals).insert(dst);
-                    };
-                    if dst >= 0 && (o.k = 0 || o.k = 1) && o.l >= 0 && tIdx >= 0 {
-                        dTs = (*tupleProjSrc).insert(dst, o.l);
-                        dTi = (*tupleProjIdx).insert(dst, tIdx);
-                    };
-                },
-                LRv::ListOp { opName: opName, ops: ops } => {
-                    if isProjectionListOp(&opName) {
-                        isListProj = true;
-                        if dst >= 0 { dPl = (*projectionLocals).insert(dst); };
-                    };
-                    dLm = linkMutRefArgs(ls, f, &rw.reads, derivedFrom);
-                },
-                LRv::Use { op: o } => { },
-                LRv::MakeData { name: n, fields: fs, ops: ops } => { },
-                LRv::Binary { opName: opName, a: a, b: b } => { },
-                LRv::MakeTuple { ops: ops } => { },
-                LRv::IsVariant { op: o, variant: v } => { },
-                LRv::PackClosure { capture: capture, thunk: thunk } => { },
-            };
-            if dst >= 0 {
-                dstTy = localTyAt(&f.locals, dst);
-                dstIsMutRef = typeMayCarryMutRefL(ls, dstTy);
-                if isListProj || typeMayCarryRefL(ls, dstTy) || typeMayHaveUserDropL(ls, dstTy) {
-                    for opLoc in &rw.reads {
-                        dFwd = pushDerivedEdge(derivedFrom, opLoc, dst);
-                        if dstIsMutRef { dRev = pushDerivedEdge(derivedFrom, dst, opLoc); };
-                    };
-                };
-            };
-            return 0;
-        },
-        LStmt::ScopeEnd { guardLocal: g, locals: lcs } => { return 0; },
-        LStmt::Ghost { kind: k, env: e, pay: p, text: tx } => { return 0; },
-        LStmt::Await { fut: fut, dest: d, futTy: ft, callee: c, pollTy: pt, outTy: ot } => { return 0; },
-    };
-    return 0;
-};
-fn incDefCount(counts: &mut List<Int>, loc: Int) -> Int ~ {
-    if loc >= 0 && loc < size(counts) {
-        prev = get(counts, loc);
-        (*counts).set(loc, prev + 1);
-    };
-    return 0;
-};
-fn collectCoroTakeInfo(ls: &LowSt, f: &LFn) -> CoroTakeInfo ~ {
-    let defCounts: List<Int> = List::withCapacity(size(&f.locals));
-    for i in 0..size(&f.locals) { defCounts.push(0); };
-    for p in &f.params { dP0 = incDefCount(&mut defCounts, p); };
-    let borrowedLocals: HashSet<Int> = HashSet::new();
-    for bLoc in &f.borrowed { borrowedLocals.insert(bLoc); };
-    for mbLoc in &f.mutBorrowed { borrowedLocals.insert(mbLoc); };
-    let projectionLocals: HashSet<Int> = HashSet::new();
-    let derivedFrom: HashMap<Int, List<Int>> = HashMap::new();
-    let tupleProjSrc: HashMap<Int, Int> = HashMap::new();
-    let tupleProjIdx: HashMap<Int, Int> = HashMap::new();
-    for b in 0..size(f.blocks) {
-        blk = get(&f.blocks, b);
-        if blk.present {
-            for sid in &blk.stmts {
-                if sid >= 0 && sid < size(ls.stmts) {
-                    st = get(&ls.stmts, sid);
-                    rw = scanStmtRW(&st);
-                    for w in &rw.writes { dW0 = incDefCount(&mut defCounts, w); };
-                    dRec = recordTakeInfoStmt(ls, f, &st, &rw, &mut borrowedLocals, &mut projectionLocals, &mut derivedFrom, &mut tupleProjSrc, &mut tupleProjIdx);
-                };
-            };
-            trw = scanTermRW(ls, &blk.term);
-            for w in &trw.writes { dW1 = incDefCount(&mut defCounts, w); };
-            if blk.term.k = 2 {
-                if size(&trw.writes) > 0 {
-                    callDest = get(&trw.writes, 0);
-                    if callDest >= 0 {
-                        cdTy = localTyAt(&f.locals, callDest);
-                        cdIsMutRef = typeMayCarryMutRefL(ls, cdTy);
-                        if typeMayCarryRefL(ls, cdTy) || typeMayHaveUserDropL(ls, cdTy) {
-                            for argLoc in &trw.reads {
-                                dC0 = pushDerivedEdge(&mut derivedFrom, argLoc, callDest);
-                                if cdIsMutRef { dC1 = pushDerivedEdge(&mut derivedFrom, callDest, argLoc); };
-                            };
-                        };
-                    };
-                };
-                dCm = linkMutRefArgs(ls, f, &trw.reads, &mut derivedFrom);
-            };
-            if blk.term.k = 5 && blk.term.y >= 0 && blk.term.y < size(ls.stmts) {
-                dW2 = incDefCount(&mut defCounts, awaitSiteAt(ls, blk.term.y).dest);
-            };
-        };
-    };
-    return CoroTakeInfo {
-        defCounts: defCounts,
-        borrowedLocals: borrowedLocals,
-        projectionLocals: projectionLocals,
-        derivedFrom: derivedFrom,
-        tupleProjSrc: tupleProjSrc,
-        tupleProjIdx: tupleProjIdx,
-    };
-};
-fn defCountAt(counts: &List<Int>, loc: Int) -> Int ~ {
-    if loc >= 0 && loc < size(counts) { return get(counts, loc); };
-    return 0;
-};
-fn resolveAsVarRoot(roots: &HashMap<Int, Int>, loc: Int) -> Int ~ {
-    ri = roots.lookupIndex(&loc);
-    if ri >= 0 { return *roots.valueRefAt(ri); };
-    return loc;
-};
-fn isPeekScrutineeLocal(locals: &List<LDecl>, loc: Int) -> Bool ~ {
-    if loc < 0 || loc >= size(locals) { return false; };
-    d = get(locals, loc);
-    return d.present && (d.kind is LocalKind::MatchScrutinee || d.kind is LocalKind::ForLoopSource);
-};
-fn isNamedTakeDst(locals: &List<LDecl>, loc: Int) -> Bool ~ {
-    if loc < 0 || loc >= size(locals) { return false; };
-    d = get(locals, loc);
-    if !d.present || !d.hasName { return false; };
-    if d.kind is LocalKind::Temp || d.kind is LocalKind::MatchScrutinee || d.kind is LocalKind::ForLoopSource { return false; };
-    return true;
-};
-fn isSiblingNonDropTupleIndex(ls: &LowSt, f: &LFn, s: &Stmt, root: Int, movedTupleIdx: Int) -> Bool ~ {
-    if movedTupleIdx < 0 { return false; };
-    match &s.kind {
-        LStmt::Assign { dest: dst2, rv: rv, needsResolve: nr } => {
-            match &rv {
-                LRv::TupleIndex { op: o, index: idx2 } => {
-                    if (o.k = 0 || o.k = 1) && o.l = root && idx2 >= 0 && idx2 != movedTupleIdx && dst2 >= 0 {
-                        return !typeMayHaveUserDropL(ls, localTyAt(&f.locals, dst2));
-                    };
-                    return false;
-                },
-                LRv::Use { op: o } => { return false; },
-                LRv::MakeData { name: n, fields: fs, ops: ops } => { return false; },
-                LRv::ReadField { op: o, name: nm, field: fld } => { return false; },
-                LRv::Borrow { root: r, steps: stp, mutable: m } => { return false; },
-                LRv::Unary { opName: opName, op: o } => { return false; },
-                LRv::Binary { opName: opName, a: a, b: b } => { return false; },
-                LRv::ListOp { opName: opName, ops: ops } => { return false; },
-                LRv::MakeTuple { ops: ops } => { return false; },
-                LRv::IsVariant { op: o, variant: v } => { return false; },
-                LRv::AsVariant { op: o, variant: v } => { return false; },
-                LRv::PackClosure { capture: c, thunk: th } => { return false; },
-            };
-        },
-        LStmt::AssignRefUse { root: r, steps: stp, op: o } => { return false; },
-        LStmt::AssignRefListOp { root: r, steps: stp, opName: opName, ops: ops } => { return false; },
-        LStmt::ScopeEnd { guardLocal: g, locals: lcs } => { return false; },
-        LStmt::Ghost { kind: k, env: e, pay: p, text: tx } => { return false; },
-        LStmt::Await { fut: fut, dest: d, futTy: ft, callee: c, pollTy: pt, outTy: ot } => { return false; },
-    };
-    return false;
-};
-fn collectDerivedWatchSet(ls: &LowSt, f: &LFn, ti: &CoroTakeInfo, root: Int, skipDst: Int, movedTupleIdx: Int) -> List<Int> ~ {
-    let watch: List<Int> = [root];
-    let seen: HashSet<Int> = HashSet::new();
-    seen.insert(root);
-    at = 0;
-    while at < size(&watch) [{ affirm at >= 0; }] ~ {
-        u = get(&watch, at);
-        at = at + 1;
-        di = ti.derivedFrom.lookupIndex(&u);
-        if di >= 0 {
-            nexts = ti.derivedFrom.valueRefAt(di);
-            for k in 0..size(nexts) {
-                if k < size(nexts) {
-                    v = get(*nexts, k);
-                    if v != skipDst && !seen.contains(&v) {
-                        skipSibling = false;
-                        if movedTupleIdx >= 0 && u = root && defCountAt(&ti.defCounts, v) = 1 {
-                            tsIdx = ti.tupleProjSrc.lookupIndex(&v);
-                            tiIdx = ti.tupleProjIdx.lookupIndex(&v);
-                            if tsIdx >= 0 && tiIdx >= 0 && *ti.tupleProjSrc.valueRefAt(tsIdx) = root && *ti.tupleProjIdx.valueRefAt(tiIdx) != movedTupleIdx {
-                                vty = localTyAt(&f.locals, v);
-                                if !typeMayHaveUserDropL(ls, vty) && !typeMayCarryRefL(ls, vty) { skipSibling = true; };
-                            };
-                        };
-                        if !skipSibling {
-                            seen.insert(v);
-                            watch.push(v);
-                        };
-                    };
-                };
-            };
-        };
-    };
-    return watch;
-};
-fn rootOrDerivedLiveAfterStmt(ls: &LowSt, f: &LFn, liveIn: &List<List<Int>>, ti: &CoroTakeInfo, b: Int, si: Int, root: Int, dst: Int, movedTupleIdx: Int) -> Bool ~ {
-    if b < 0 || b >= size(f.blocks) || si < 0 { return true; };
-    active = collectDerivedWatchSet(ls, f, ti, root, dst, movedTupleIdx);
-    blk = get(&f.blocks, b);
-    nStmts = size(&blk.stmts);
-    j = si + 1;
-    while j < nStmts [{ affirm j >= 0; }] shrinks nStmts - j {
-        if j < size(&blk.stmts) {
-            sid = get(&blk.stmts, j);
-            if sid >= 0 && sid < size(ls.stmts) {
-                st = get(&ls.stmts, sid);
-                rw = scanStmtRW(&st);
-                for v in &active {
-                    if hasInt(&rw.reads, v) {
-                        if !(v = root && isSiblingNonDropTupleIndex(ls, f, &st, root, movedTupleIdx)) {
-                            return true;
-                        };
-                    };
-                };
-                for w in &rw.writes { active = withoutInt(active, w); };
-                if size(&active) = 0 { return false; };
-            };
-        };
-        j = j + 1;
-    };
-    trw = scanTermRW(ls, &blk.term);
-    for v in &active {
-        if hasInt(&trw.reads, v) { return true; };
-    };
-    for w in &trw.writes { active = withoutInt(active, w); };
-    if size(&active) = 0 { return false; };
-    t = blk.term;
-    succs = [];
-    if t.k = 0 || t.k = 2 || t.k = 5 { succs.push(t.x); };
-    if t.k = 1 { succs.push(t.x); succs.push(t.y); };
-    for s in &succs {
-        inS = intsAt(liveIn, s);
-        for v in &active {
-            skipDest = t.k = 5 && t.y >= 0 && t.y < size(ls.stmts) && v = awaitSiteAt(ls, t.y).dest;
-            if !skipDest && hasInt(&inS, v) { return true; };
-        };
-    };
-    return false;
-};
-fn canTakeSoleDropField(ls: &LowSt, f: &LFn, liveIn: &List<List<Int>>, ti: &CoroTakeInfo, b: Int, si: Int, root: Int, dst: Int, ctorName: &String, movedTupleIdx: Int) -> Bool ~ {
-    if dst < 0 || root < 0 || !isNamedTakeDst(&f.locals, dst) { return false; };
-    if defCountAt(&ti.defCounts, dst) != 1 { return false; };
-    if ti.borrowedLocals.contains(&root) || ti.projectionLocals.contains(&root) { return false; };
-    rootTy = localTyAt(&f.locals, root);
-    rk = lwKind(ls, rootTy);
-    if rk = TyKind::Ref || rk = TyKind::MutRef { return false; };
-    dstTy = localTyAt(&f.locals, dst);
-    if hasDirectUserDropL(ls, rootTy) || !typeMayHaveUserDropL(ls, dstTy) { return false; };
-    if soleUserDropFieldCount(ls, rootTy, ctorName) != 1 { return false; };
-    return !rootOrDerivedLiveAfterStmt(ls, f, liveIn, ti, b, si, root, dst, movedTupleIdx);
-};
-fn invalidateBlockAsVar(blockAsVar: &mut HashMap<Int, Int>, written: Int) -> Int ~ {
-    keys = (*blockAsVar).keys();
-    let toDrop: List<Int> = [];
-    for ki in 0..size(&keys) {
-        if ki < size(&keys) {
-            k = get(&keys, ki);
-            idx = (*blockAsVar).lookupIndex(&k);
-            if idx >= 0 {
-                v = *(*blockAsVar).valueRefAt(idx);
-                if k = written || v = written { toDrop.push(k); };
-            };
-        };
-    };
-    for k in &toDrop { (*blockAsVar).remove(&k); };
-    return 0;
-};
-fn recordBlockAsVar(blockAsVar: &mut HashMap<Int, Int>, defCounts: &List<Int>, s: &Stmt) -> Int ~ {
-    match &s.kind {
-        LStmt::Assign { dest: dst, rv: rv, needsResolve: nr } => {
-            match &rv {
-                LRv::AsVariant { op: o, variant: v } => {
-                    if o.k = 0 && dst >= 0 && o.l >= 0 && dst != o.l && defCountAt(defCounts, dst) = 1 {
-                        dIns = (*blockAsVar).insert(dst, o.l);
-                    };
-                    return 0;
-                },
-                LRv::Use { op: o } => { return 0; },
-                LRv::MakeData { name: n, fields: fs, ops: ops } => { return 0; },
-                LRv::ReadField { op: o, name: nm, field: fld } => { return 0; },
-                LRv::Borrow { root: r, steps: stp, mutable: m } => { return 0; },
-                LRv::Unary { opName: opName, op: o } => { return 0; },
-                LRv::Binary { opName: opName, a: a, b: b } => { return 0; },
-                LRv::ListOp { opName: opName, ops: ops } => { return 0; },
-                LRv::MakeTuple { ops: ops } => { return 0; },
-                LRv::TupleIndex { op: o, index: idx } => { return 0; },
-                LRv::IsVariant { op: o, variant: v } => { return 0; },
-                LRv::PackClosure { capture: c, thunk: th } => { return 0; },
-            };
-        },
-        LStmt::AssignRefUse { root: r, steps: stp, op: o } => { return 0; },
-        LStmt::AssignRefListOp { root: r, steps: stp, opName: opName, ops: ops } => { return 0; },
-        LStmt::ScopeEnd { guardLocal: g, locals: lcs } => { return 0; },
-        LStmt::Ghost { kind: k, env: e, pay: p, text: tx } => { return 0; },
-        LStmt::Await { fut: fut, dest: d, futTy: ft, callee: c, pollTy: pt, outTy: ot } => { return 0; },
-    };
-    return 0;
-};
-fn rootOrDerivedLiveAfterTerm(ls: &LowSt, f: &LFn, liveIn: &List<List<Int>>, ti: &CoroTakeInfo, t: &Term, root: Int, skipDst: Int) -> Bool ~ {
-    active = collectDerivedWatchSet(ls, f, ti, root, skipDst, 0 - 1);
-    succs = [];
-    if t.k = 0 || t.k = 2 || t.k = 5 { succs.push(t.x); };
-    if t.k = 1 { succs.push(t.x); succs.push(t.y); };
-    for s in &succs {
-        inS = intsAt(liveIn, s);
-        for v in &active {
-            if hasInt(&inS, v) { return true; };
-        };
-    };
-    return false;
-};
-fn scanStmtConsumes(ls: &LowSt, f: &LFn, liveIn: &List<List<Int>>, ti: &CoroTakeInfo, blockAsVar: &HashMap<Int, Int>, b: Int, si: Int, s: &Stmt) -> List<Int> ~ {
-    out = [];
-    match &s.kind {
-        LStmt::ScopeEnd { guardLocal: g, locals: lcs } => {
-            for v in &lcs { out = pushUniqueInt(out, v); };
-            return out;
-        },
-        LStmt::Assign { dest: dst, rv: rv, needsResolve: nr } => {
-            match &rv {
-                LRv::MakeData { name: n, fields: fs, ops: ops } => {
-                    return pushOpsReads(out, &ops);
-                },
-                LRv::Use { op: o } => {
-                    if isPeekScrutineeLocal(&f.locals, dst) { return out; };
-                    return pushOpRead(out, &o);
-                },
-                LRv::ReadField { op: o, name: nm, field: fld } => {
-                    if (o.k = 0 || o.k = 1) && o.l >= 0 {
-                        root = resolveAsVarRoot(blockAsVar, o.l);
-                        if canTakeSoleDropField(ls, f, liveIn, ti, b, si, root, dst, &nm, 0 - 1) {
-                            out = pushUniqueInt(out, root);
-                        };
-                    };
-                    return out;
-                },
-                LRv::TupleIndex { op: o, index: tIdx } => {
-                    if (o.k = 0 || o.k = 1) && o.l >= 0 && tIdx >= 0 {
-                        root = resolveAsVarRoot(blockAsVar, o.l);
-                        emptyCtor = String::new();
-                        if canTakeSoleDropField(ls, f, liveIn, ti, b, si, root, dst, &emptyCtor, tIdx) {
-                            out = pushUniqueInt(out, root);
-                        };
-                    };
-                    return out;
-                },
-                LRv::ListOp { opName: opName, ops: ops } => {
-                    cIdx = listopConsumedArgIdx(&opName);
-                    if cIdx >= 0 && cIdx < size(&ops) {
-                        ao = &get(ops, cIdx);
-                        if ((*ao).k = 0 || (*ao).k = 1) && (*ao).l >= 0 {
-                            out = pushUniqueInt(out, (*ao).l);
-                        };
-                    };
-                    return out;
-                },
-                LRv::Borrow { root: r, steps: stp, mutable: m } => { return out; },
-                LRv::Unary { opName: opName, op: o } => { return out; },
-                LRv::Binary { opName: opName, a: a, b: b } => { return out; },
-                LRv::MakeTuple { ops: ops } => { return out; },
-                LRv::IsVariant { op: o, variant: v } => { return out; },
-                LRv::AsVariant { op: o, variant: v } => { return out; },
-                LRv::PackClosure { capture: c, thunk: th } => { return out; },
-            };
-        },
-        LStmt::AssignRefUse { root: r, steps: stp, op: o } => { return out; },
-        LStmt::AssignRefListOp { root: r, steps: stp, opName: opName, ops: ops } => { return out; },
-        LStmt::Ghost { kind: k, env: e, pay: p, text: tx } => { return out; },
-        LStmt::Await { fut: fut, dest: d, futTy: ft, callee: c, pollTy: pt, outTy: ot } => { return out; },
-    };
-    return out;
-};
-fn scanTermConsumes(ls: &LowSt, f: &LFn, liveIn: &List<List<Int>>, ti: &CoroTakeInfo, t: &Term) -> List<Int> ~ {
-    out = [];
-    if t.k != 2 { return out; };
-    isUnbox = isBoxUnboxCallee(ls, &t.op);
-    nArgs = size(&t.args);
-    for ai in 0..nArgs {
-        ao = &get(t.args, ai);
-        if ((*ao).k = 0 || (*ao).k = 1) && (*ao).l >= 0 {
-            if calleeArgIsByValue(ls, f, &t.op, ai) {
-                v = (*ao).l;
-                if isUnbox && ai = 0 {
-                    if !ti.borrowedLocals.contains(&v) && !ti.projectionLocals.contains(&v) && !rootOrDerivedLiveAfterTerm(ls, f, liveIn, ti, t, v, t.dest) {
-                        out = pushUniqueInt(out, v);
-                    };
-                } else {
-                    out = pushUniqueInt(out, v);
-                };
-            };
-        };
-    };
-    return out;
-};
-fn coroComputeMayDefBefore(ls: &LowSt, f: &LFn, liveIn: &List<List<Int>>) -> List<List<Int>> ~ {
-    numBlocks = size(f.blocks);
-    takeInfo = collectCoroTakeInfo(ls, f);
-    let defIn: List<List<Int>> = [];
-    let defOut: List<List<Int>> = [];
-    for b in 0..numBlocks {
-        if b = 0 {
-            init = [];
-            for p in &f.params { init = pushUniqueInt(init, p); };
-            defIn.push(init);
+    baseNm = lwBaseName(&nm);
+    gfIdx = ls.genericFields.lookupIndex(&baseNm);
+    if gfIdx >= 0 {
+        xrG = ltyRef(ls, rootTy);
+        gfAllow = if xrG is Option::Some && size(&(*(xrG as Option::Some).value).args) > 0 {
+            typePropArgList(ls, &(*(xrG as Option::Some).value).args, 0, true, HashSet::new()).found
         } else {
-            defIn.push([]);
+            true
         };
-        defOut.push([]);
+        return countUserDropFields(ls, ls.genericFields.valueRefAt(gfIdx), gfAllow);
     };
-    changed = true;
-    while changed ~ {
-        changed = false;
-        for b in 0..numBlocks {
-            if b < size(f.blocks) {
-                blk = get(&f.blocks, b);
-                cur = intsAt(&defIn, b);
-                if blk.present {
-                    let blockAsVar: HashMap<Int, Int> = HashMap::new();
-                    for si in 0..size(&blk.stmts) {
-                        if si < size(&blk.stmts) {
-                            sid = get(&blk.stmts, si);
-                            if sid >= 0 && sid < size(ls.stmts) {
-                                st = get(&ls.stmts, sid);
-                                consumed = scanStmtConsumes(ls, f, liveIn, &takeInfo, &blockAsVar, b, si, &st);
-                                for c in &consumed { cur = withoutInt(cur, c); };
-                                rw = scanStmtRW(&st);
-                                for w in &rw.writes {
-                                    cur = pushUniqueInt(cur, w);
-                                    dInv = invalidateBlockAsVar(&mut blockAsVar, w);
-                                };
-                                dAv = recordBlockAsVar(&mut blockAsVar, &takeInfo.defCounts, &st);
-                            };
-                        };
-                    };
-                    prevOut = intsAt(&defOut, b);
-                    if size(&cur) != size(&prevOut) {
-                        if b < size(&defOut) { defOut.set(b, clone(cur)); };
-                        changed = true;
-                    };
-                    afterTerm = clone(cur);
-                    tCons = scanTermConsumes(ls, f, liveIn, &takeInfo, &blk.term);
-                    for c in &tCons { afterTerm = withoutInt(afterTerm, c); };
-                    trw = scanTermRW(ls, &blk.term);
-                    for w in &trw.writes { afterTerm = pushUniqueInt(afterTerm, w); };
-                    t = blk.term;
-                    if t.k = 5 && t.y >= 0 && t.y < size(ls.stmts) {
-                        siteT = awaitSiteAt(ls, t.y);
-                        afterTerm = withoutInt(afterTerm, siteT.fut);
-                        afterTerm = pushUniqueInt(afterTerm, siteT.dest);
-                    };
-                    succs = [];
-                    if t.k = 0 || t.k = 2 || t.k = 5 { succs.push(t.x); };
-                    if t.k = 1 { succs.push(t.x); succs.push(t.y); };
-                    for s in &succs {
-                        if s >= 0 && s < size(&defIn) {
-                            sIn = intsAt(&defIn, s);
-                            oldLen = size(&sIn);
-                            for v in &afterTerm { sIn = pushUniqueInt(sIn, v); };
-                            if size(&sIn) != oldLen {
-                                defIn.set(s, sIn);
-                                changed = true;
-                            };
-                        };
-                    };
-                };
-            };
-        };
-    };
-    return defOut;
-};
-fn coroComputeScopeEndReachable(ls: &LowSt, f: &LFn) -> List<List<Int>> ~ {
-    numBlocks = size(f.blocks);
-    let seIn: List<List<Int>> = [];
-    let seOut: List<List<Int>> = [];
-    for b in 0..numBlocks {
-        seIn.push([]);
-        seOut.push([]);
-    };
-    changed = true;
-    while changed ~ {
-        changed = false;
-        b = numBlocks - 1;
-        while b >= 0 ~ {
-            if b < size(f.blocks) {
-                blk = get(&f.blocks, b);
-                outSet = [];
-                if blk.present {
-                    t = blk.term;
-                    if t.k = 3 && (size(&f.loops) > 0 || f.hasLoopSyntax) && size(&f.locals) > 1 {
-                        for v in 1..size(&f.locals) {
-                            if localPresentAt(&f.locals, v) { outSet = pushUniqueInt(outSet, v); };
-                        };
-                    };
-                    succs = [];
-                    if t.k = 0 || t.k = 2 || t.k = 5 { succs.push(t.x); };
-                    if t.k = 1 { succs.push(t.x); succs.push(t.y); };
-                    for s in &succs {
-                        inS = intsAt(&seIn, s);
-                        for v in &inS {
-                            skipDest = false;
-                            if t.k = 5 && t.y >= 0 && t.y < size(ls.stmts) {
-                                if v = awaitSiteAt(ls, t.y).dest { skipDest = true; };
-                            };
-                            if !skipDest { outSet = pushUniqueInt(outSet, v); };
-                        };
-                    };
-                };
-                prevOut = intsAt(&seOut, b);
-                if size(&outSet) != size(&prevOut) {
-                    if b < size(&seOut) { seOut.set(b, clone(outSet)); };
-                    changed = true;
-                };
-                inSet = clone(outSet);
-                if blk.present {
-                    j = size(&blk.stmts) - 1;
-                    while j >= 0 ~ {
-                        if j < size(&blk.stmts) {
-                            sid = get(&blk.stmts, j);
-                            if sid >= 0 && sid < size(ls.stmts) {
-                                st = get(&ls.stmts, sid);
-                                match &st.kind {
-                                    LStmt::ScopeEnd { guardLocal: g, locals: lcs } => {
-                                        for v in &lcs { inSet = pushUniqueInt(inSet, v); };
-                                    },
-                                    LStmt::Assign { dest: d, rv: rv, needsResolve: nr } => { },
-                                    LStmt::AssignRefUse { root: r, steps: stp, op: o } => { },
-                                    LStmt::AssignRefListOp { root: r, steps: stp, opName: opName, ops: ops } => { },
-                                    LStmt::Ghost { kind: k, env: e, pay: p, text: tx } => { },
-                                    LStmt::Await { fut: fut, dest: d, futTy: ft, callee: c, pollTy: pt, outTy: ot } => { },
-                                };
-                            };
-                        };
-                        j = j - 1;
-                    };
-                };
-                prevIn = intsAt(&seIn, b);
-                if size(&inSet) != size(&prevIn) {
-                    if b < size(&seIn) { seIn.set(b, inSet); };
-                    changed = true;
-                };
-            };
-            b = b - 1;
-        };
-    };
-    return seIn;
+    return 2;
 };
 fn mentionsFutureGo(ls: &LowSt, t: Int, futName: &String, seen: HashSet<String>) -> LinearCheck ~ {
     if t < 0 || t >= size(ls.tys) { return LinearCheck { found: false, seen: seen }; };
@@ -3441,14 +2873,12 @@ fn coroEmitPoll(ls: LowSt, callIdx: &CoroCallIndex, readyPayloadsByAwait: &HashM
 
         pndStmts = [];
         repackL = size(&pollLocals); pollLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: stateTy, hasName: false, name: String::new() });
-        avFields = [];
-        avOps = [];
+        avFields = [String::fromStr("fut")];
+        avOps = [copyOp(site.fut)];
         for v in &saved {
             avFields.push(lwCat(String::fromStr("l"), intText(v)));
             avOps.push(copyOp(v));
         };
-        avFields.push(String::fromStr("fut"));
-        avOps.push(copyOp(site.fut));
         ls = addAssignLRv(ls, repackL, LRv::MakeData { name: clone(avName), fields: avFields, ops: avOps });
         pndStmts.push(ls.id);
         ls = addLStmt(ls, assignRefUseStmt(selfL, [coroFieldStep(clone(*futName), String::fromStr("state"))], copyOp(repackL)));
@@ -3500,14 +2930,12 @@ fn coroEmitPoll(ls: LowSt, callIdx: &CoroCallIndex, readyPayloadsByAwait: &HashM
 
             pndStmts2 = [];
             repackL2 = size(&pollLocals); pollLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: stateTy, hasName: false, name: String::new() });
-            avFields2 = [];
-            avOps2 = [];
+            avFields2 = [String::fromStr("fut")];
+            avOps2 = [copyOp(site.fut)];
             for v in &saved {
                 avFields2.push(lwCat(String::fromStr("l"), intText(v)));
                 avOps2.push(copyOp(v));
             };
-            avFields2.push(String::fromStr("fut"));
-            avOps2.push(copyOp(site.fut));
             ls = addAssignLRv(ls, repackL2, LRv::MakeData { name: clone(avName), fields: avFields2, ops: avOps2 });
             pndStmts2.push(ls.id);
             ls = addLStmt(ls, assignRefUseStmt(selfL, [coroFieldStep(clone(*futName), String::fromStr("state"))], copyOp(repackL2)));
@@ -3833,10 +3261,1946 @@ fn pushCoroGenericParamHeader(out: &mut String, params: &List<String>) -> Int ~ 
     };
     return 0;
 };
+fn isClosureOnceTy(ls: &LowSt, t: Int) -> Bool ~ {
+    if t < 0 || t >= size(ls.tys) { return false; };
+    if lwKind(ls, t) != TyKind::Closure { return false; };
+    xr = ltyRef(ls, t);
+    if xr is Option::None { return false; };
+    return (*(xr as Option::Some).value).n = 0;
+};
+fn coroListOpConsumesArg(op: &String, idx: Int) -> Bool ~ {
+    if op.eqStr("push") && idx = 1 { return true; };
+    if op.eqStr("set") && idx = 2 { return true; };
+    if op.eqStr("replace") && idx = 2 { return true; };
+    if op.eqStr("swapRef") && idx = 1 { return true; };
+    if op.eqStr("fromList") && idx = 0 { return true; };
+    if op.eqStr("spawnTask") && idx = 1 { return true; };
+    if op.eqStr("list") || op.eqStr("array") { return true; };
+    return false;
+};
+fn isPeekScrutineeLocal(locals: &List<LDecl>, loc: Int) -> Bool ~ {
+    if loc < 0 || loc >= size(locals) { return false; };
+    d = get(locals, loc);
+    return d.present && (d.kind is LocalKind::MatchScrutinee || d.kind is LocalKind::ForLoopSource);
+};
+fn opLocalIfRead(o: &Op) -> Int ~ {
+    if o.k = 0 || o.k = 1 { return o.l; };
+    return 0 - 1;
+};
+fn coroRvConsumedLocals(rv: &LRv) -> List<Int> ~ {
+    let out: List<Int> = [];
+    match rv {
+        LRv::Use { op: o } => {
+            l = opLocalIfRead(&o);
+            if l >= 0 { out.push(l); };
+            return out;
+        },
+        LRv::MakeData { name: nm, fields: fs, ops: ops } => {
+            for i in 0..size(&ops) {
+                l = opLocalIfRead(&get(ops, i));
+                if l >= 0 { out = pushUniqueInt(out, l); };
+            };
+            return out;
+        },
+        LRv::MakeTuple { ops: ops } => {
+            for i in 0..size(&ops) {
+                l = opLocalIfRead(&get(ops, i));
+                if l >= 0 { out = pushUniqueInt(out, l); };
+            };
+            return out;
+        },
+        LRv::ListOp { opName: opName, ops: ops } => {
+            for i in 0..size(&ops) {
+                if coroListOpConsumesArg(&opName, i) {
+                    l = opLocalIfRead(&get(ops, i));
+                    if l >= 0 { out = pushUniqueInt(out, l); };
+                };
+            };
+            return out;
+        },
+        LRv::PackClosure { capture: capture, thunk: thunk } => {
+            if capture >= 0 { out.push(capture); };
+            return out;
+        },
+        LRv::ReadField { op: o, name: nm, field: fld } => { return out; },
+        LRv::Borrow { root: r, steps: stp, mutable: m } => { return out; },
+        LRv::Unary { opName: opName, op: o } => { return out; },
+        LRv::Binary { opName: opName, a: a, b: b } => { return out; },
+        LRv::TupleIndex { op: o, index: idx } => { return out; },
+        LRv::IsVariant { op: o, variant: v } => { return out; },
+        LRv::AsVariant { op: o, variant: v } => { return out; },
+    };
+    return out;
+};
+fn boolListAt(xs: &List<Bool>, i: Int) -> Bool ~ {
+    if i >= 0 && i < size(xs) { return get(xs, i); };
+    return false;
+};
+fn setBoolList(xs: &mut List<Bool>, i: Int, v: Bool) -> Int ~ {
+    if i >= 0 && i < size(xs) { (*xs).set(i, v); };
+    return 0;
+};
+fn incIntList(xs: &mut List<Int>, i: Int) -> Int ~ {
+    if i >= 0 && i < size(xs) {
+        cur = get(xs, i);
+        (*xs).set(i, cur + 1);
+    };
+    return 0;
+};
+fn pushEdgeMap(m: &mut HashMap<Int, List<Int>>, k: Int, v: Int) -> Int ~ {
+    if k < 0 || v < 0 || k = v { return 0; };
+    idx = (*m).lookupIndex(&k);
+    if idx >= 0 {
+        cur = clone(*(*m).valueRefAt(idx));
+        cur = pushUniqueInt(cur, v);
+        (*m).insert(k, cur);
+    } else {
+        (*m).insert(k, [v]);
+    };
+    return 0;
+};
+fn stmtAssignedLocal(st: &Stmt) -> Int ~ {
+    match &st.kind {
+        LStmt::Assign { dest: d, rv: rv, needsResolve: nr } => { return d; },
+        LStmt::AssignRefUse { root: r, steps: stp, op: o } => { return 0 - 1; },
+        LStmt::AssignRefListOp { root: r, steps: stp, opName: opName, ops: ops } => { return 0 - 1; },
+        LStmt::ScopeEnd { guardLocal: g, locals: lcs } => { return 0 - 1; },
+        LStmt::Ghost { kind: k, env: e, pay: p, text: tx } => { return 0 - 1; },
+        LStmt::Await { fut: fut, dest: d, futTy: ft, callee: c, pollTy: pt, outTy: ot } => { return 0 - 1; },
+    };
+    return 0 - 1;
+};
+fn stmtDissolveLocal(st: &Stmt) -> Int ~ {
+    match &st.kind {
+        LStmt::Ghost { kind: k, env: e, pay: p, text: tx } => {
+            if k = 5 && size(&tx.bytes) > 0 { return parseNonNegInt(&tx); };
+            return 0 - 1;
+        },
+        LStmt::Assign { dest: d, rv: rv, needsResolve: nr } => { return 0 - 1; },
+        LStmt::AssignRefUse { root: r, steps: stp, op: o } => { return 0 - 1; },
+        LStmt::AssignRefListOp { root: r, steps: stp, opName: opName, ops: ops } => { return 0 - 1; },
+        LStmt::ScopeEnd { guardLocal: g, locals: lcs } => { return 0 - 1; },
+        LStmt::Await { fut: fut, dest: d, futTy: ft, callee: c, pollTy: pt, outTy: ot } => { return 0 - 1; },
+    };
+    return 0 - 1;
+};
+fn scanScopeEndLocals(st: &Stmt) -> List<Int> ~ {
+    match &st.kind {
+        LStmt::ScopeEnd { guardLocal: g, locals: lcs } => { return clone(lcs); },
+        LStmt::Assign { dest: d, rv: rv, needsResolve: nr } => { return []; },
+        LStmt::AssignRefUse { root: r, steps: stp, op: o } => { return []; },
+        LStmt::AssignRefListOp { root: r, steps: stp, opName: opName, ops: ops } => { return []; },
+        LStmt::Ghost { kind: k, env: e, pay: p, text: tx } => { return []; },
+        LStmt::Await { fut: fut, dest: d, futTy: ft, callee: c, pollTy: pt, outTy: ot } => { return []; },
+    };
+    return [];
+};
+fn canCarryRefKind(ls: &LowSt, ty: Int) -> Bool ~ {
+    if ty < 0 || ty >= size(ls.tys) { return false; };
+    return !isScalarNonRefKind(lwKind(ls, ty));
+};
+struct CoroOwnPreInfo {
+    pub isViewLocal: List<Bool>,
+    pub boxUnboxConsumes: HashSet<Int>,
+    pub defCounts: List<Int>,
+    pub directBorrows: HashMap<Int, List<Int>>,
+    pub refFlow: HashMap<Int, List<Int>>,
+    pub projOut: HashMap<Int, List<Int>>,
+};
+fn hasLiveBorrowDerived(directBorrows: &HashMap<Int, List<Int>>, refFlow: &HashMap<Int, List<Int>>, nextLive: &List<Int>, root: Int) -> Bool ~ {
+    bi = directBorrows.lookupIndex(&root);
+    if bi < 0 { return false; };
+    let seen: HashSet<Int> = HashSet::new();
+    let work: List<Int> = [];
+    starts = directBorrows.valueRefAt(bi);
+    for si in 0..size(starts) {
+        if si < size(starts) {
+            w0 = get(*starts, si);
+            if hasInt(nextLive, w0) { return true; };
+            if !seen.contains(&w0) {
+                seen.insert(w0);
+                work.push(w0);
+            };
+        };
+    };
+    at = 0;
+    while at < size(&work) [{ affirm at >= 0; }] ~ {
+        u = get(&work, at);
+        at = at + 1;
+        di = refFlow.lookupIndex(&u);
+        if di >= 0 {
+            nexts = refFlow.valueRefAt(di);
+            for k in 0..size(nexts) {
+                if k < size(nexts) {
+                    w = get(*nexts, k);
+                    if hasInt(nextLive, w) { return true; };
+                    if !seen.contains(&w) {
+                        seen.insert(w);
+                        work.push(w);
+                    };
+                };
+            };
+        };
+        bi2 = directBorrows.lookupIndex(&u);
+        if bi2 >= 0 {
+            nexts2 = directBorrows.valueRefAt(bi2);
+            for k in 0..size(nexts2) {
+                if k < size(nexts2) {
+                    w = get(*nexts2, k);
+                    if hasInt(nextLive, w) { return true; };
+                    if !seen.contains(&w) {
+                        seen.insert(w);
+                        work.push(w);
+                    };
+                };
+            };
+        };
+    };
+    return false;
+};
+fn hasLiveProjView(projOut: &HashMap<Int, List<Int>>, nextLive: &List<Int>, root: Int, excludeDst: Int) -> Bool ~ {
+    pi = projOut.lookupIndex(&root);
+    if pi < 0 { return false; };
+    let seen: HashSet<Int> = HashSet::new();
+    let work: List<Int> = [];
+    starts = projOut.valueRefAt(pi);
+    for si in 0..size(starts) {
+        if si < size(starts) {
+            w0 = get(*starts, si);
+            if w0 != excludeDst {
+                if hasInt(nextLive, w0) { return true; };
+                if !seen.contains(&w0) {
+                    seen.insert(w0);
+                    work.push(w0);
+                };
+            };
+        };
+    };
+    at = 0;
+    while at < size(&work) [{ affirm at >= 0; }] ~ {
+        u = get(&work, at);
+        at = at + 1;
+        di = projOut.lookupIndex(&u);
+        if di >= 0 {
+            nexts = projOut.valueRefAt(di);
+            for k in 0..size(nexts) {
+                if k < size(nexts) {
+                    w = get(*nexts, k);
+                    if w != excludeDst {
+                        if hasInt(nextLive, w) { return true; };
+                        if !seen.contains(&w) {
+                            seen.insert(w);
+                            work.push(w);
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return false;
+};
+fn stmtReadsOtherFieldOnly(st: &Stmt, root: Int, fieldTok: &String) -> Bool ~ {
+    if size(&fieldTok.bytes) = 0 { return false; };
+    match &st.kind {
+        LStmt::Assign { dest: d, rv: rv, needsResolve: nr } => {
+            match &rv {
+                LRv::ReadField { op: o, name: nm, field: fld } => {
+                    return opLocalIfRead(&o) = root && fld != *fieldTok;
+                },
+                LRv::TupleIndex { op: o, index: idx } => {
+                    return opLocalIfRead(&o) = root && intText(idx) != *fieldTok;
+                },
+                LRv::Use { op: o } => { return false; },
+                LRv::MakeData { name: nm, fields: fs, ops: ops } => { return false; },
+                LRv::Borrow { root: r, steps: stp, mutable: m } => { return false; },
+                LRv::Unary { opName: opName, op: o } => { return false; },
+                LRv::Binary { opName: opName, a: a, b: b } => { return false; },
+                LRv::ListOp { opName: opName, ops: ops } => { return false; },
+                LRv::MakeTuple { ops: ops } => { return false; },
+                LRv::IsVariant { op: o, variant: v } => { return false; },
+                LRv::AsVariant { op: o, variant: v } => { return false; },
+                LRv::PackClosure { capture: c, thunk: th } => { return false; },
+            };
+        },
+        LStmt::AssignRefUse { root: r, steps: stp, op: o } => { return false; },
+        LStmt::AssignRefListOp { root: r, steps: stp, opName: opName, ops: ops } => { return false; },
+        LStmt::ScopeEnd { guardLocal: g, locals: lcs } => { return false; },
+        LStmt::Ghost { kind: k, env: e, pay: p, text: tx } => { return false; },
+        LStmt::Await { fut: fut, dest: d, futTy: ft, callee: c, pollTy: pt, outTy: ot } => { return false; },
+    };
+    return false;
+};
+fn coroRootLiveAfterStmtEx(ls: &LowSt, f: &LFn, liveIn: &List<List<Int>>, directBorrows: &HashMap<Int, List<Int>>, refFlow: &HashMap<Int, List<Int>>, projOut: &HashMap<Int, List<Int>>, b: Int, stmtPos: Int, root: Int, fieldTok: &String, excludeDst: Int) -> Bool ~ {
+    if b < 0 || b >= size(&f.blocks) { return false; };
+    blk = get(&f.blocks, b);
+    if !blk.present { return false; };
+    let afterLive: List<Int> = [];
+    si = if stmtPos >= 0 { stmtPos + 1 } else { 0 };
+    while si < size(&blk.stmts) [{ affirm si >= 0; }] shrinks size(&blk.stmts) - si {
+        sid = get(&blk.stmts, si);
+        if sid >= 0 && sid < size(&ls.stmts) {
+            st = get(&ls.stmts, sid);
+            rw = scanStmtRW(&st);
+            for r in &rw.reads { afterLive = pushUniqueInt(afterLive, r); };
+            if hasInt(&rw.reads, root) && !stmtReadsOtherFieldOnly(&st, root, fieldTok) {
+                return true;
+            };
+            if hasInt(&rw.writes, root) {
+                return hasLiveBorrowDerived(directBorrows, refFlow, &afterLive, root) || hasLiveProjView(projOut, &afterLive, root, excludeDst);
+            };
+        };
+        si = si + 1;
+    };
+    trw = scanTermRW(ls, &blk.term);
+    for r in &trw.reads { afterLive = pushUniqueInt(afterLive, r); };
+    if hasInt(&trw.reads, root) { return true; };
+    if hasInt(&trw.writes, root) {
+        return hasLiveBorrowDerived(directBorrows, refFlow, &afterLive, root) || hasLiveProjView(projOut, &afterLive, root, excludeDst);
+    };
+    t = blk.term;
+    if t.k = 0 || t.k = 2 || t.k = 5 {
+        nl = intsAt(liveIn, t.x);
+        if hasInt(&nl, root) { return true; };
+        for v in &nl { afterLive = pushUniqueInt(afterLive, v); };
+    } else if t.k = 1 {
+        nlX = intsAt(liveIn, t.x);
+        if hasInt(&nlX, root) { return true; };
+        for v in &nlX { afterLive = pushUniqueInt(afterLive, v); };
+        nlY = intsAt(liveIn, t.y);
+        if hasInt(&nlY, root) { return true; };
+        for v in &nlY { afterLive = pushUniqueInt(afterLive, v); };
+    };
+    return hasLiveBorrowDerived(directBorrows, refFlow, &afterLive, root) || hasLiveProjView(projOut, &afterLive, root, excludeDst);
+};
+fn localTouchesAncestors(loc: Int, ancestors: &HashSet<Int>, ancList: &List<Int>, directBorrows: &HashMap<Int, List<Int>>, refFlow: &HashMap<Int, List<Int>>) -> Bool ~ {
+    if loc < 0 { return false; };
+    if ancestors.contains(&loc) { return true; };
+    single = [loc];
+    for ai in 0..size(ancList) {
+        a = get(ancList, ai);
+        if hasLiveBorrowDerived(directBorrows, refFlow, &single, a) { return true; };
+    };
+    return false;
+};
+fn stmtDisturbsAncestors(f: &LFn, st: &Stmt, ancestors: &HashSet<Int>, ancList: &List<Int>, directBorrows: &HashMap<Int, List<Int>>, refFlow: &HashMap<Int, List<Int>>) -> Bool ~ {
+    match &st.kind {
+        LStmt::ScopeEnd { guardLocal: g, locals: lcs } => {
+            for l in &lcs { if ancestors.contains(&l) { return true; }; };
+            return false;
+        },
+        LStmt::Ghost { kind: k, env: e, pay: p, text: tx } => {
+            if k = 5 && size(&tx.bytes) > 0 {
+                dl = parseNonNegInt(&tx);
+                return ancestors.contains(&dl);
+            };
+            return false;
+        },
+        LStmt::AssignRefUse { root: dstAr, steps: stp, op: o } => {
+            if localTouchesAncestors(dstAr, ancestors, ancList, directBorrows, refFlow) { return true; };
+            c = opLocalIfRead(&o);
+            return c >= 0 && ancestors.contains(&c);
+        },
+        LStmt::AssignRefListOp { root: dstAr, steps: stp, opName: opName, ops: ops } => {
+            if localTouchesAncestors(dstAr, ancestors, ancList, directBorrows, refFlow) { return true; };
+            for i in 0..size(&ops) {
+                if coroListOpConsumesArg(&opName, i) {
+                    c = opLocalIfRead(&get(ops, i));
+                    if c >= 0 && ancestors.contains(&c) { return true; };
+                };
+            };
+            return false;
+        },
+        LStmt::Assign { dest: dst, rv: rv, needsResolve: nr } => {
+            if ancestors.contains(&dst) { return true; };
+            match &rv {
+                LRv::Borrow { root: srcB, steps: stp, mutable: mutable } => {
+                    if mutable { return localTouchesAncestors(srcB, ancestors, ancList, directBorrows, refFlow); };
+                    return false;
+                },
+                LRv::ListOp { opName: opName, ops: ops } => {
+                    if opName.eqStr("swapRef") {
+                        for i in 0..size(&ops) {
+                            r = opLocalIfRead(&get(ops, i));
+                            if r >= 0 && localTouchesAncestors(r, ancestors, ancList, directBorrows, refFlow) { return true; };
+                        };
+                    };
+                    cons = coroRvConsumedLocals(&rv);
+                    for c in &cons { if ancestors.contains(&c) { return true; }; };
+                    return false;
+                },
+                LRv::Use { op: o } => {
+                    if isPeekScrutineeLocal(&f.locals, dst) { return false; };
+                    c = opLocalIfRead(&o);
+                    return c >= 0 && ancestors.contains(&c);
+                },
+                LRv::MakeData { name: nm, fields: fs, ops: ops } => {
+                    cons = coroRvConsumedLocals(&rv);
+                    for c in &cons { if ancestors.contains(&c) { return true; }; };
+                    return false;
+                },
+                LRv::MakeTuple { ops: ops } => {
+                    cons = coroRvConsumedLocals(&rv);
+                    for c in &cons { if ancestors.contains(&c) { return true; }; };
+                    return false;
+                },
+                LRv::PackClosure { capture: capture, thunk: thunk } => {
+                    return capture >= 0 && ancestors.contains(&capture);
+                },
+                LRv::ReadField { op: o, name: nm, field: fld } => { return false; },
+                LRv::Unary { opName: opName, op: o } => { return false; },
+                LRv::Binary { opName: opName, a: a, b: b } => { return false; },
+                LRv::TupleIndex { op: o, index: idx } => { return false; },
+                LRv::IsVariant { op: o, variant: v } => { return false; },
+                LRv::AsVariant { op: o, variant: v } => { return false; },
+            };
+        },
+        LStmt::Await { fut: fut, dest: d, futTy: ft, callee: c, pollTy: pt, outTy: ot } => { return false; },
+    };
+    return false;
+};
+fn termDisturbsAncestors(ls: &LowSt, f: &LFn, b: Int, t: &Term, ancestors: &HashSet<Int>, ancList: &List<Int>, directBorrows: &HashMap<Int, List<Int>>, refFlow: &HashMap<Int, List<Int>>, boxUnboxConsumes: &HashSet<Int>) -> Bool ~ {
+    if t.k = 2 {
+        if ancestors.contains(&t.dest) { return true; };
+        fnLoc = opLocalIfRead(&t.op);
+        if fnLoc >= 0 {
+            if isClosureOnceTy(ls, localTyAt(&f.locals, fnLoc)) && ancestors.contains(&fnLoc) { return true; };
+            fnTy = localTyAt(&f.locals, fnLoc);
+            if typeMayCarryMutRefL(ls, fnTy) && localTouchesAncestors(fnLoc, ancestors, ancList, directBorrows, refFlow) {
+                return true;
+            };
+        };
+        isUnbox = isBoxUnboxCallee(ls, &t.op);
+        for ai in 0..size(&t.args) {
+            v = opLocalIfRead(&get(t.args, ai));
+            if v >= 0 {
+                if ancestors.contains(&v) && calleeArgIsByValue(ls, f, &t.op, ai) {
+                    if !isUnbox || ai != 0 || boxUnboxConsumes.contains(&b) { return true; };
+                };
+                vTy = localTyAt(&f.locals, v);
+                if typeMayCarryMutRefL(ls, vTy) && (!isUnbox || ai != 0) && localTouchesAncestors(v, ancestors, ancList, directBorrows, refFlow) {
+                    return true;
+                };
+            };
+        };
+    } else if t.k = 5 && t.y >= 0 && t.y < size(&ls.stmts) {
+        site = awaitSiteAt(ls, t.y);
+        if ancestors.contains(&site.dest) || ancestors.contains(&site.fut) { return true; };
+    };
+    return false;
+};
+fn anyIntInList(haystack: &List<Int>, needles: &List<Int>) -> Bool ~ {
+    for i in 0..size(needles) {
+        if hasInt(haystack, get(needles, i)) { return true; };
+    };
+    return false;
+};
+fn coroViewUndisturbed(ls: &LowSt, f: &LFn, liveIn: &List<List<Int>>, projSrc: &HashMap<Int, List<Int>>, projOut: &HashMap<Int, List<Int>>, borrowTarget: &HashMap<Int, List<Int>>, directBorrows: &HashMap<Int, List<Int>>, refFlow: &HashMap<Int, List<Int>>, revRefFlow: &HashMap<Int, List<Int>>, boxUnboxConsumes: &HashSet<Int>, dst: Int) -> Bool ~ {
+    let ancestors: HashSet<Int> = HashSet::new();
+    let ancList: List<Int> = [];
+    pi0 = projSrc.lookupIndex(&dst);
+    if pi0 < 0 { return true; };
+    srcs0 = projSrc.valueRefAt(pi0);
+    for si in 0..size(srcs0) {
+        if si < size(srcs0) {
+            s0 = get(*srcs0, si);
+            if s0 >= 0 && s0 != dst && !ancestors.contains(&s0) {
+                ancestors.insert(s0);
+                ancList.push(s0);
+            };
+        };
+    };
+    ai = 0;
+    while ai < size(&ancList) [{ affirm ai >= 0; }] ~ {
+        u = get(&ancList, ai);
+        ai = ai + 1;
+        piU = projSrc.lookupIndex(&u);
+        if piU >= 0 {
+            srcsU = projSrc.valueRefAt(piU);
+            for k in 0..size(srcsU) {
+                if k < size(srcsU) {
+                    w = get(*srcsU, k);
+                    if w >= 0 && w != dst && !ancestors.contains(&w) {
+                        ancestors.insert(w);
+                        ancList.push(w);
+                    };
+                };
+            };
+        };
+        btU = borrowTarget.lookupIndex(&u);
+        if btU >= 0 {
+            tgtsU = borrowTarget.valueRefAt(btU);
+            for k in 0..size(tgtsU) {
+                if k < size(tgtsU) {
+                    w = get(*tgtsU, k);
+                    if w >= 0 && w != dst && !ancestors.contains(&w) {
+                        ancestors.insert(w);
+                        ancList.push(w);
+                    };
+                };
+            };
+        };
+        rrU = revRefFlow.lookupIndex(&u);
+        if rrU >= 0 {
+            tgtsR = revRefFlow.valueRefAt(rrU);
+            for k in 0..size(tgtsR) {
+                if k < size(tgtsR) {
+                    w = get(*tgtsR, k);
+                    if w >= 0 && w != dst && !ancestors.contains(&w) {
+                        ancestors.insert(w);
+                        ancList.push(w);
+                    };
+                };
+            };
+        };
+    };
+    if size(&ancList) = 0 { return true; };
+
+    let deps: HashSet<Int> = HashSet::new();
+    let depList: List<Int> = [dst];
+    deps.insert(dst);
+    di = 0;
+    while di < size(&depList) [{ affirm di >= 0; }] ~ {
+        u = get(&depList, di);
+        di = di + 1;
+        poU = projOut.lookupIndex(&u);
+        if poU >= 0 {
+            ns = projOut.valueRefAt(poU);
+            for k in 0..size(ns) {
+                if k < size(ns) {
+                    w = get(*ns, k);
+                    if w >= 0 && !deps.contains(&w) { deps.insert(w); depList.push(w); };
+                };
+            };
+        };
+        dbU = directBorrows.lookupIndex(&u);
+        if dbU >= 0 {
+            ns = directBorrows.valueRefAt(dbU);
+            for k in 0..size(ns) {
+                if k < size(ns) {
+                    w = get(*ns, k);
+                    if w >= 0 && !deps.contains(&w) { deps.insert(w); depList.push(w); };
+                };
+            };
+        };
+        rfU = refFlow.lookupIndex(&u);
+        if rfU >= 0 {
+            ns = refFlow.valueRefAt(rfU);
+            for k in 0..size(ns) {
+                if k < size(ns) {
+                    w = get(*ns, k);
+                    if w >= 0 && !deps.contains(&w) { deps.insert(w); depList.push(w); };
+                };
+            };
+        };
+    };
+
+    defB = 0 - 1;
+    defIdx = 0 - 1;
+    defByCall = false;
+    defCnt = 0;
+    for b in 0..size(&f.blocks) {
+        blk = get(&f.blocks, b);
+        if blk.present {
+            for si in 0..size(&blk.stmts) {
+                sid = get(&blk.stmts, si);
+                if sid >= 0 && sid < size(&ls.stmts) {
+                    st = get(&ls.stmts, sid);
+                    if stmtAssignedLocal(&st) = dst {
+                        defB = b;
+                        defIdx = si;
+                        defCnt = defCnt + 1;
+                    };
+                };
+            };
+            if blk.term.k = 2 && blk.term.dest = dst {
+                defB = b;
+                defIdx = size(&blk.stmts);
+                defByCall = true;
+                defCnt = defCnt + 1;
+            };
+            if blk.term.k = 5 && blk.term.y >= 0 && blk.term.y < size(&ls.stmts) && awaitSiteAt(ls, blk.term.y).dest = dst {
+                defCnt = defCnt + 2;
+            };
+        };
+    };
+    if defCnt != 1 || defB < 0 || defB >= size(&f.blocks) { return false; };
+
+    for b in 0..size(&f.blocks) {
+        blk = get(&f.blocks, b);
+        if blk.present {
+            isDefStmtBlk = (b = defB && !defByCall);
+            liB = intsAt(liveIn, b);
+            liveAtEntry = anyIntInList(&liB, &depList);
+            if isDefStmtBlk || liveAtEntry {
+                t = blk.term;
+                liveOutDst = false;
+                if t.k = 0 || t.k = 2 || t.k = 5 {
+                    liX = intsAt(liveIn, t.x);
+                    if anyIntInList(&liX, &depList) { liveOutDst = true; };
+                } else if t.k = 1 {
+                    liX = intsAt(liveIn, t.x);
+                    liY = intsAt(liveIn, t.y);
+                    if anyIntInList(&liX, &depList) || anyIntInList(&liY, &depList) { liveOutDst = true; };
+                };
+                startIdx = if isDefStmtBlk && defIdx >= 0 { defIdx + 1 } else { 0 };
+                endIdx = 0 - 1;
+                trw = scanTermRW(ls, &t);
+                termReadsAnyDep = anyIntInList(&trw.reads, &depList);
+                checkTerm = liveOutDst || termReadsAnyDep;
+                if checkTerm {
+                    endIdx = size(&blk.stmts) - 1;
+                } else {
+                    si = startIdx;
+                    while si < size(&blk.stmts) [{ affirm si >= 0; }] shrinks size(&blk.stmts) - si {
+                        sid = get(&blk.stmts, si);
+                        if sid >= 0 && sid < size(&ls.stmts) {
+                            st = get(&ls.stmts, sid);
+                            rw = scanStmtRW(&st);
+                            if anyIntInList(&rw.reads, &depList) { endIdx = si; };
+                        };
+                        si = si + 1;
+                    };
+                };
+                ci = startIdx;
+                while ci <= endIdx && ci < size(&blk.stmts) [{ affirm ci >= 0; }] shrinks size(&blk.stmts) - ci {
+                    sid = get(&blk.stmts, ci);
+                    if sid >= 0 && sid < size(&ls.stmts) {
+                        st = get(&ls.stmts, sid);
+                        if stmtDisturbsAncestors(f, &st, &ancestors, &ancList, directBorrows, refFlow) { return false; };
+                    };
+                    ci = ci + 1;
+                };
+                if checkTerm && termDisturbsAncestors(ls, f, b, &t, &ancestors, &ancList, directBorrows, refFlow, boxUnboxConsumes) { return false; };
+            };
+        };
+    };
+    return true;
+};
+fn resolveAsVarRoot(roots: &HashMap<Int, Int>, loc: Int) -> Int ~ {
+    ri = roots.lookupIndex(&loc);
+    if ri >= 0 { return *roots.valueRefAt(ri); };
+    return loc;
+};
+fn invalidateBlockAsVar(blockAsVar: &mut HashMap<Int, Int>, written: Int) -> Int ~ {
+    keys = (*blockAsVar).keys();
+    let toDrop: List<Int> = [];
+    for ki in 0..size(&keys) {
+        if ki < size(&keys) {
+            k = get(&keys, ki);
+            idx = (*blockAsVar).lookupIndex(&k);
+            if idx >= 0 {
+                v = *(*blockAsVar).valueRefAt(idx);
+                if k = written || v = written { toDrop.push(k); };
+            };
+        };
+    };
+    for k in &toDrop { (*blockAsVar).remove(&k); };
+    return 0;
+};
+fn collectCoroOwnPreInfo(ls: &LowSt, f: &LFn, liveIn: &List<List<Int>>, awaits: &List<CoroAwait>) -> CoroOwnPreInfo ~ {
+    nLoc = size(&f.locals);
+    let hasNonProjDef: List<Bool> = List::withCapacity(nLoc);
+    let notView: List<Bool> = List::withCapacity(nLoc);
+    let defCounts: List<Int> = List::withCapacity(nLoc);
+    let projectedLocals: HashSet<Int> = HashSet::new();
+    let rawProjectedLocals: HashSet<Int> = HashSet::new();
+    for i in 0..nLoc {
+        hasNonProjDef.push(false);
+        notView.push(false);
+        defCounts.push(0);
+    };
+    if nLoc > 0 { dZ = setBoolList(&mut hasNonProjDef, 0, true); };
+    for p in &f.params {
+        dP = setBoolList(&mut hasNonProjDef, p, true);
+        dPc = incIntList(&mut defCounts, p);
+    };
+    let paramBorrowed: HashSet<Int> = HashSet::new();
+    for bLoc in &f.borrowed { paramBorrowed.insert(bLoc); };
+    for mbLoc in &f.mutBorrowed { paramBorrowed.insert(mbLoc); };
+    let directBorrows: HashMap<Int, List<Int>> = HashMap::new();
+    let borrowTarget: HashMap<Int, List<Int>> = HashMap::new();
+    let mutBorrowTarget: HashMap<Int, List<Int>> = HashMap::new();
+    let arWriteSrcs: List<Int> = [];
+    let arWriteDsts: List<Int> = [];
+    let refFlow: HashMap<Int, List<Int>> = HashMap::new();
+    let revRefFlow: HashMap<Int, List<Int>> = HashMap::new();
+    let projSrc: HashMap<Int, List<Int>> = HashMap::new();
+    let projOut: HashMap<Int, List<Int>> = HashMap::new();
+    for k in 0..size(awaits) {
+        ca = coroAwaitAt(awaits, k);
+        nl = intsAt(liveIn, ca.nextBlock);
+        for v in &nl { dL = setBoolList(&mut notView, v, true); };
+    };
+    for lpi in 0..size(&f.loops) {
+        hl = intsAt(liveIn, get(&f.loops, lpi).header);
+        for v in &hl { dL2 = setBoolList(&mut notView, v, true); };
+    };
+    // Pass 1: record defs, mutations, consumptions, projections, and borrow derivations.
+    for b in 0..size(&f.blocks) {
+        blk = get(&f.blocks, b);
+        if blk.present {
+            for sid in &blk.stmts {
+                if sid >= 0 && sid < size(&ls.stmts) {
+                    st = get(&ls.stmts, sid);
+                    match &st.kind {
+                        LStmt::Ghost { kind: k, env: e, pay: p, text: tx } => {
+                            if k = 5 && size(&tx.bytes) > 0 {
+                                dD = setBoolList(&mut notView, parseNonNegInt(&tx), true);
+                            };
+                        },
+                        LStmt::AssignRefUse { root: dstAr, steps: stp, op: o } => {
+                            dArNv = setBoolList(&mut notView, dstAr, true);
+                            c = opLocalIfRead(&o);
+                            if c >= 0 {
+                                dC = setBoolList(&mut notView, c, true);
+                                if canCarryRefKind(ls, localTyAt(&f.locals, dstAr)) {
+                                    dBdAr = pushEdgeMap(&mut refFlow, c, dstAr);
+                                    dRrAr = pushEdgeMap(&mut revRefFlow, dstAr, c);
+                                };
+                                if dstAr >= 0 {
+                                    arWriteSrcs.push(c);
+                                    arWriteDsts.push(dstAr);
+                                };
+                            };
+                        },
+                        LStmt::AssignRefListOp { root: dstAr, steps: stp, opName: opName, ops: ops } => {
+                            dArNv = setBoolList(&mut notView, dstAr, true);
+                            dstArCanRef = canCarryRefKind(ls, localTyAt(&f.locals, dstAr));
+                            for i in 0..size(&ops) {
+                                if coroListOpConsumesArg(&opName, i) {
+                                    c = opLocalIfRead(&get(ops, i));
+                                    if c >= 0 {
+                                        dC = setBoolList(&mut notView, c, true);
+                                        if dstArCanRef {
+                                            dBdAr = pushEdgeMap(&mut refFlow, c, dstAr);
+                                            dRrAr = pushEdgeMap(&mut revRefFlow, dstAr, c);
+                                        };
+                                        if dstAr >= 0 {
+                                            arWriteSrcs.push(c);
+                                            arWriteDsts.push(dstAr);
+                                        };
+                                    };
+                                };
+                            };
+                        },
+                        LStmt::Assign { dest: dst, rv: rv, needsResolve: nr } => {
+                            dDc = incIntList(&mut defCounts, dst);
+                            dstCanRef = canCarryRefKind(ls, localTyAt(&f.locals, dst));
+                            match &rv {
+                                LRv::Borrow { root: srcB, steps: stp, mutable: mutable } => {
+                                    if srcB >= 0 && dst >= 0 && dstCanRef {
+                                        dBd0 = pushEdgeMap(&mut directBorrows, srcB, dst);
+                                        dRfB = pushEdgeMap(&mut refFlow, srcB, dst);
+                                        dRrB = pushEdgeMap(&mut revRefFlow, dst, srcB);
+                                        dBt0 = pushEdgeMap(&mut borrowTarget, dst, srcB);
+                                    };
+                                    if mutable && srcB >= 0 {
+                                        dBmNv = setBoolList(&mut notView, srcB, true);
+                                        if dst >= 0 { dMbt = pushEdgeMap(&mut mutBorrowTarget, dst, srcB); };
+                                    };
+                                    dNp0 = setBoolList(&mut hasNonProjDef, dst, true);
+                                },
+                                LRv::ReadField { op: o, name: nm, field: fld } => {
+                                    if dst >= 0 { rawProjectedLocals.insert(dst); };
+                                    srcP = opLocalIfRead(&o);
+                                    if srcP >= 0 {
+                                        dPs = pushEdgeMap(&mut projSrc, dst, srcP);
+                                        dPo = pushEdgeMap(&mut projOut, srcP, dst);
+                                        if dstCanRef && dst >= 0 {
+                                            dRfP = pushEdgeMap(&mut refFlow, srcP, dst);
+                                            dRrP = pushEdgeMap(&mut revRefFlow, dst, srcP);
+                                        };
+                                    };
+                                },
+                                LRv::TupleIndex { op: o, index: idx } => {
+                                    if dst >= 0 { rawProjectedLocals.insert(dst); };
+                                    srcP = opLocalIfRead(&o);
+                                    if srcP >= 0 {
+                                        dPs = pushEdgeMap(&mut projSrc, dst, srcP);
+                                        dPo = pushEdgeMap(&mut projOut, srcP, dst);
+                                        if dstCanRef && dst >= 0 {
+                                            dRfP = pushEdgeMap(&mut refFlow, srcP, dst);
+                                            dRrP = pushEdgeMap(&mut revRefFlow, dst, srcP);
+                                        };
+                                    };
+                                },
+                                LRv::AsVariant { op: o, variant: v } => {
+                                    if dst >= 0 { rawProjectedLocals.insert(dst); };
+                                    srcP = opLocalIfRead(&o);
+                                    if srcP >= 0 {
+                                        dPs = pushEdgeMap(&mut projSrc, dst, srcP);
+                                        dPo = pushEdgeMap(&mut projOut, srcP, dst);
+                                        if dstCanRef && dst >= 0 {
+                                            dRfP = pushEdgeMap(&mut refFlow, srcP, dst);
+                                            dRrP = pushEdgeMap(&mut revRefFlow, dst, srcP);
+                                        };
+                                    };
+                                },
+                                LRv::Unary { opName: opName, op: o } => {
+                                    if opName.eqStr("deref") {
+                                        if dst >= 0 { rawProjectedLocals.insert(dst); };
+                                        srcP = opLocalIfRead(&o);
+                                        if srcP >= 0 {
+                                            dPs = pushEdgeMap(&mut projSrc, dst, srcP);
+                                            dPo = pushEdgeMap(&mut projOut, srcP, dst);
+                                            if dstCanRef && dst >= 0 {
+                                                dRfP = pushEdgeMap(&mut refFlow, srcP, dst);
+                                                dRrP = pushEdgeMap(&mut revRefFlow, dst, srcP);
+                                            };
+                                        };
+                                    } else {
+                                        dNpU = setBoolList(&mut hasNonProjDef, dst, true);
+                                        if dstCanRef && dst >= 0 {
+                                            rwSt = scanStmtRW(&st);
+                                            for rSt in &rwSt.reads {
+                                                dBdU = pushEdgeMap(&mut refFlow, rSt, dst);
+                                                dRrU = pushEdgeMap(&mut revRefFlow, dst, rSt);
+                                            };
+                                        };
+                                    };
+                                },
+                                LRv::ListOp { opName: opName, ops: ops } => {
+                                    if dstCanRef && dst >= 0 {
+                                        rwSt = scanStmtRW(&st);
+                                        for rSt in &rwSt.reads {
+                                            dBdL = pushEdgeMap(&mut refFlow, rSt, dst);
+                                            dRrL = pushEdgeMap(&mut revRefFlow, dst, rSt);
+                                        };
+                                    };
+                                    if isProjectionListOp(&opName) {
+                                        if dst >= 0 { rawProjectedLocals.insert(dst); };
+                                        if size(&ops) > 0 {
+                                            srcP2 = opLocalIfRead(&get(ops, 0));
+                                            if srcP2 >= 0 {
+                                                dPs2 = pushEdgeMap(&mut projSrc, dst, srcP2);
+                                                dPo2 = pushEdgeMap(&mut projOut, srcP2, dst);
+                                            };
+                                        };
+                                    } else {
+                                        dNpL = setBoolList(&mut hasNonProjDef, dst, true);
+                                        consL = coroRvConsumedLocals(&rv);
+                                        for c in &consL { dCL = setBoolList(&mut notView, c, true); };
+                                    };
+                                },
+                                LRv::Use { op: o } => {
+                                    if dstCanRef && dst >= 0 {
+                                        rSt = opLocalIfRead(&o);
+                                        if rSt >= 0 {
+                                            dBdU2 = pushEdgeMap(&mut refFlow, rSt, dst);
+                                            dRrU2 = pushEdgeMap(&mut revRefFlow, dst, rSt);
+                                        };
+                                    };
+                                    if isPeekScrutineeLocal(&f.locals, dst) {
+                                        srcS = opLocalIfRead(&o);
+                                        if srcS >= 0 {
+                                            dPsS = pushEdgeMap(&mut projSrc, dst, srcS);
+                                            dPoS = pushEdgeMap(&mut projOut, srcS, dst);
+                                        };
+                                    } else {
+                                        dNpU2 = setBoolList(&mut hasNonProjDef, dst, true);
+                                        c = opLocalIfRead(&o);
+                                        if c >= 0 { dCU2 = setBoolList(&mut notView, c, true); };
+                                    };
+                                },
+                                LRv::MakeData { name: nm, fields: fs, ops: ops } => {
+                                    dNp1 = setBoolList(&mut hasNonProjDef, dst, true);
+                                    if dstCanRef && dst >= 0 {
+                                        rwSt = scanStmtRW(&st);
+                                        for rSt in &rwSt.reads {
+                                            dBdM = pushEdgeMap(&mut refFlow, rSt, dst);
+                                            dRrM = pushEdgeMap(&mut revRefFlow, dst, rSt);
+                                        };
+                                    };
+                                    cons2 = coroRvConsumedLocals(&rv);
+                                    for c in &cons2 { dC2 = setBoolList(&mut notView, c, true); };
+                                },
+                                LRv::MakeTuple { ops: ops } => {
+                                    dNp1 = setBoolList(&mut hasNonProjDef, dst, true);
+                                    if dstCanRef && dst >= 0 {
+                                        rwSt = scanStmtRW(&st);
+                                        for rSt in &rwSt.reads {
+                                            dBdT = pushEdgeMap(&mut refFlow, rSt, dst);
+                                            dRrT = pushEdgeMap(&mut revRefFlow, dst, rSt);
+                                        };
+                                    };
+                                    cons2 = coroRvConsumedLocals(&rv);
+                                    for c in &cons2 { dC2 = setBoolList(&mut notView, c, true); };
+                                },
+                                LRv::PackClosure { capture: capture, thunk: thunk } => {
+                                    dNp1 = setBoolList(&mut hasNonProjDef, dst, true);
+                                    if dstCanRef && dst >= 0 && capture >= 0 {
+                                        dBdPc = pushEdgeMap(&mut refFlow, capture, dst);
+                                        dRrPc = pushEdgeMap(&mut revRefFlow, dst, capture);
+                                    };
+                                    if capture >= 0 { dCPc = setBoolList(&mut notView, capture, true); };
+                                },
+                                LRv::Binary { opName: opName, a: a, b: b } => {
+                                    dNp1 = setBoolList(&mut hasNonProjDef, dst, true);
+                                },
+                                LRv::IsVariant { op: o, variant: v } => {
+                                    dNp1 = setBoolList(&mut hasNonProjDef, dst, true);
+                                },
+                            };
+                        },
+                        LStmt::ScopeEnd { guardLocal: g, locals: lcs } => { },
+                        LStmt::Await { fut: fut, dest: d, futTy: ft, callee: c, pollTy: pt, outTy: ot } => { },
+                    };
+                };
+            };
+            t0 = blk.term;
+            if t0.k = 2 {
+                dCdC = incIntList(&mut defCounts, t0.dest);
+                if t0.dest >= 0 && canCarryRefKind(ls, localTyAt(&f.locals, t0.dest)) {
+                    trw0 = scanTermRW(ls, &t0);
+                    for r0 in &trw0.reads {
+                        dBdC = pushEdgeMap(&mut refFlow, r0, t0.dest);
+                        dRrC = pushEdgeMap(&mut revRefFlow, t0.dest, r0);
+                    };
+                };
+            } else if t0.k = 5 && t0.y >= 0 && t0.y < size(&ls.stmts) {
+                dAdC = incIntList(&mut defCounts, awaitSiteAt(ls, t0.y).dest);
+            };
+        };
+    };
+    for i in 0..nLoc {
+        if rawProjectedLocals.contains(&i) && intAt(&defCounts, i) = 1 { projectedLocals.insert(i); };
+    };
+    arChanged = true;
+    while arChanged ~ {
+        arChanged = false;
+        for ari in 0..size(&arWriteSrcs) {
+            if ari < size(&arWriteDsts) {
+                cSrc = get(&arWriteSrcs, ari);
+                pDst = get(&arWriteDsts, ari);
+                let mSeen: HashSet<Int> = HashSet::new();
+                let mWork: List<Int> = [pDst];
+                mSeen.insert(pDst);
+                mi = 0;
+                while mi < size(&mWork) [{ affirm mi >= 0; }] ~ {
+                    u = get(&mWork, mi);
+                    mi = mi + 1;
+                    ti = mutBorrowTarget.lookupIndex(&u);
+                    if ti >= 0 {
+                        tgts = mutBorrowTarget.valueRefAt(ti);
+                        for k in 0..size(tgts) {
+                            if k < size(tgts) {
+                                h = get(*tgts, k);
+                                if h != cSrc && canCarryRefKind(ls, localTyAt(&f.locals, h)) {
+                                    rfIdx0 = refFlow.lookupIndex(&cSrc);
+                                    already = rfIdx0 >= 0 && hasInt(refFlow.valueRefAt(rfIdx0), h);
+                                    if !already {
+                                        dArH = pushEdgeMap(&mut refFlow, cSrc, h);
+                                        dRrH = pushEdgeMap(&mut revRefFlow, h, cSrc);
+                                        arChanged = true;
+                                    };
+                                };
+                                if !mSeen.contains(&h) {
+                                    mSeen.insert(h);
+                                    mWork.push(h);
+                                };
+                            };
+                        };
+                    };
+                    ri = revRefFlow.lookupIndex(&u);
+                    if ri >= 0 {
+                        tgtsR = clone(*revRefFlow.valueRefAt(ri));
+                        for k in 0..size(&tgtsR) {
+                            if k < size(&tgtsR) {
+                                h = get(&tgtsR, k);
+                                if h != cSrc && canCarryRefKind(ls, localTyAt(&f.locals, h)) {
+                                    rfIdx1 = refFlow.lookupIndex(&cSrc);
+                                    already2 = rfIdx1 >= 0 && hasInt(refFlow.valueRefAt(rfIdx1), h);
+                                    if !already2 {
+                                        dArH2 = pushEdgeMap(&mut refFlow, cSrc, h);
+                                        dRrH2 = pushEdgeMap(&mut revRefFlow, h, cSrc);
+                                        arChanged = true;
+                                    };
+                                };
+                                if !mSeen.contains(&h) {
+                                    mSeen.insert(h);
+                                    mWork.push(h);
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    // Pass 2: classify Call / Await terminators using live-borrow check for Box::unbox.
+    let boxUnboxConsumes: HashSet<Int> = HashSet::new();
+    for b in 0..size(&f.blocks) {
+        blk = get(&f.blocks, b);
+        if blk.present {
+            t = blk.term;
+            if t.k = 2 {
+                fnLoc = opLocalIfRead(&t.op);
+                if fnLoc >= 0 && isClosureOnceTy(ls, localTyAt(&f.locals, fnLoc)) {
+                    dCl = setBoolList(&mut notView, fnLoc, true);
+                };
+                isUnbox = isBoxUnboxCallee(ls, &t.op);
+                unboxConsumed = false;
+                for ai in 0..size(&t.args) {
+                    v = opLocalIfRead(&get(t.args, ai));
+                    if v >= 0 && calleeArgIsByValue(ls, f, &t.op, ai) {
+                        if isUnbox && ai = 0 {
+                            nextLive = intsAt(liveIn, t.x);
+                            notConsumable = paramBorrowed.contains(&v) || projectedLocals.contains(&v) || hasInt(&nextLive, v) || hasLiveBorrowDerived(&directBorrows, &refFlow, &nextLive, v);
+                            if !notConsumable {
+                                boxUnboxConsumes.insert(b);
+                                unboxConsumed = true;
+                                dU0 = setBoolList(&mut notView, v, true);
+                            } else {
+                                dU1 = pushEdgeMap(&mut projSrc, t.dest, v);
+                                dUo = pushEdgeMap(&mut projOut, v, t.dest);
+                            };
+                        } else {
+                            dA0 = setBoolList(&mut notView, v, true);
+                        };
+                    };
+                };
+                if !isUnbox || unboxConsumed {
+                    dCd = setBoolList(&mut hasNonProjDef, t.dest, true);
+                };
+            } else if t.k = 5 && t.y >= 0 && t.y < size(&ls.stmts) {
+                site = awaitSiteAt(ls, t.y);
+                dAf = setBoolList(&mut notView, site.fut, true);
+                dAd = setBoolList(&mut hasNonProjDef, site.dest, true);
+            };
+        };
+    };
+    // Pass 3: iterate MirOwnership::takesField priority to a fixed point tracking isTaken.
+    let isTaken: HashSet<Int> = HashSet::new();
+    changedP3 = true;
+    while changedP3 ~ {
+        changedP3 = false;
+        for b in 0..size(&f.blocks) {
+            blk = get(&f.blocks, b);
+            if blk.present {
+                let blockAsVarP: HashMap<Int, Int> = HashMap::new();
+                for si in 0..size(&blk.stmts) {
+                    sid = get(&blk.stmts, si);
+                    if sid >= 0 && sid < size(&ls.stmts) {
+                        st = get(&ls.stmts, sid);
+                        match &st.kind {
+                            LStmt::ScopeEnd { guardLocal: g, locals: lcs } => {
+                                for l in &lcs { dInvSe = invalidateBlockAsVar(&mut blockAsVarP, l); };
+                            },
+                            LStmt::Ghost { kind: k, env: e, pay: p, text: tx } => {
+                                if k = 5 && size(&tx.bytes) > 0 {
+                                    dInvDs = invalidateBlockAsVar(&mut blockAsVarP, parseNonNegInt(&tx));
+                                };
+                            },
+                            LStmt::Assign { dest: dst, rv: rv, needsResolve: nr } => {
+                                if dst > 0 && dst < size(&f.locals) && intAt(&defCounts, dst) = 1 && !isTaken.contains(&dst) && !boolListAt(&hasNonProjDef, dst) {
+                                    decl = get(&f.locals, dst);
+                                    isAnonTemp = (decl.kind is LocalKind::Temp) && !decl.hasName;
+                                    if !isAnonTemp && !isPeekScrutineeLocal(&f.locals, dst) && typeMayHaveUserDropL(ls, decl.ty) {
+                                        src = 0 - 1;
+                                        fldNm = String::new();
+                                        isTakeShape = false;
+                                        match &rv {
+                                            LRv::ReadField { op: o, name: nm, field: fld } => {
+                                                if o.k = 0 { src = o.l; fldNm = clone(fld); isTakeShape = true; };
+                                            },
+                                            LRv::TupleIndex { op: o, index: idx } => {
+                                                if o.k = 0 { src = o.l; fldNm = intText(idx); isTakeShape = true; };
+                                            },
+                                            LRv::Use { op: o } => { },
+                                            LRv::MakeData { name: nm, fields: fs, ops: ops } => { },
+                                            LRv::Borrow { root: r, steps: stp, mutable: m } => { },
+                                            LRv::Unary { opName: opName, op: o } => { },
+                                            LRv::Binary { opName: opName, a: a, b: b } => { },
+                                            LRv::ListOp { opName: opName, ops: ops } => { },
+                                            LRv::MakeTuple { ops: ops } => { },
+                                            LRv::IsVariant { op: o, variant: v } => { },
+                                            LRv::AsVariant { op: o, variant: v } => { },
+                                            LRv::PackClosure { capture: c, thunk: th } => { },
+                                        };
+                                        if isTakeShape && src >= 0 {
+                                            root = resolveAsVarRoot(&blockAsVarP, src);
+                                            rootTy = localTyAt(&f.locals, root);
+                                            rk = lwKind(ls, rootTy);
+                                            rootOkProj = !projectedLocals.contains(&root) || isTaken.contains(&root);
+                                            if root >= 0 && !paramBorrowed.contains(&root) && rk != TyKind::Ref && rk != TyKind::MutRef && rootOkProj && !isPeekScrutineeLocal(&f.locals, root) && !hasDirectUserDropL(ls, rootTy) {
+                                                if !coroRootLiveAfterStmtEx(ls, f, liveIn, &directBorrows, &refFlow, &projOut, b, si, root, &fldNm, dst) {
+                                                    dTkNv = setBoolList(&mut notView, dst, true);
+                                                    isTaken.insert(dst);
+                                                    changedP3 = true;
+                                                };
+                                            };
+                                        };
+                                    };
+                                };
+                                dInvP = invalidateBlockAsVar(&mut blockAsVarP, dst);
+                                match &rv {
+                                    LRv::AsVariant { op: o, variant: v } => {
+                                        if o.k = 0 && dst >= 0 && intAt(&defCounts, dst) = 1 && o.l >= 0 && dst != o.l {
+                                            rAv = resolveAsVarRoot(&blockAsVarP, o.l);
+                                            dInsP = blockAsVarP.insert(dst, rAv);
+                                        };
+                                    },
+                                    LRv::Use { op: o } => { },
+                                    LRv::MakeData { name: nm, fields: fs, ops: ops } => { },
+                                    LRv::ReadField { op: o, name: nm, field: fld } => { },
+                                    LRv::Borrow { root: r, steps: stp, mutable: m } => { },
+                                    LRv::Unary { opName: opName, op: o } => { },
+                                    LRv::Binary { opName: opName, a: a, b: b } => { },
+                                    LRv::ListOp { opName: opName, ops: ops } => { },
+                                    LRv::MakeTuple { ops: ops } => { },
+                                    LRv::TupleIndex { op: o, index: idx } => { },
+                                    LRv::IsVariant { op: o, variant: v } => { },
+                                    LRv::PackClosure { capture: c, thunk: th } => { },
+                                };
+                            },
+                            LStmt::AssignRefUse { root: r, steps: stp, op: o } => { },
+                            LStmt::AssignRefListOp { root: r, steps: stp, opName: opName, ops: ops } => { },
+                            LStmt::Await { fut: fut, dest: d, futTy: ft, callee: c, pollTy: pt, outTy: ot } => { },
+                        };
+                    };
+                };
+            };
+        };
+    };
+    // Pass 4: verify every candidate view's transitive ancestors are undisturbed across viewDependents(dst)'s live window.
+    for dst in 0..nLoc {
+        if !boolListAt(&notView, dst) && !boolListAt(&hasNonProjDef, dst) && intAt(&defCounts, dst) = 1 && projSrc.lookupIndex(&dst) >= 0 {
+            if !coroViewUndisturbed(ls, f, liveIn, &projSrc, &projOut, &borrowTarget, &directBorrows, &refFlow, &revRefFlow, &boxUnboxConsumes, dst) {
+                dUd = setBoolList(&mut notView, dst, true);
+            };
+        };
+    };
+    // Propagate non-view status upward through asvariant / MatchScrutinee / ForLoopSource chains.
+    changed = true;
+    while changed ~ {
+        changed = false;
+        for dst in 0..nLoc {
+            if boolListAt(&notView, dst) || boolListAt(&hasNonProjDef, dst) {
+                pi = projSrc.lookupIndex(&dst);
+                if pi >= 0 {
+                    srcs = projSrc.valueRefAt(pi);
+                    for si in 0..size(srcs) {
+                        if si < size(srcs) {
+                            s = get(*srcs, si);
+                            if s >= 0 && s < nLoc && !boolListAt(&notView, s) && (isPeekScrutineeLocal(&f.locals, s) || projSrc.lookupIndex(&s) >= 0) {
+                                if typeMayHaveUserDropL(ls, localTyAt(&f.locals, dst)) {
+                                    dPr = setBoolList(&mut notView, s, true);
+                                    changed = true;
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    let isViewLocal: List<Bool> = List::withCapacity(nLoc);
+    for i in 0..nLoc {
+        isViewLocal.push(!boolListAt(&hasNonProjDef, i) && !boolListAt(&notView, i) && intAt(&defCounts, i) = 1);
+    };
+    return CoroOwnPreInfo { isViewLocal: isViewLocal, boxUnboxConsumes: boxUnboxConsumes, defCounts: defCounts, directBorrows: directBorrows, refFlow: refFlow, projOut: projOut };
+};
+fn joinCoroOwn(a: Int, b: Int) -> Int ~ {
+    if a = b { return a; };
+    if a = 3 || b = 3 { return 3; };
+    return 2;
+};
+fn ownAt(xs: &List<Int>, loc: Int) -> Int ~ {
+    if loc >= 0 && loc < size(xs) { return get(xs, loc); };
+    return 0;
+};
+fn setOwnAt(xs: &mut List<Int>, loc: Int, v: Int) -> Int ~ {
+    if loc >= 0 && loc < size(xs) { (*xs).set(loc, v); };
+    return 0;
+};
+fn coroTransferStmtOwn(ls: &LowSt, f: &LFn, liveIn: &List<List<Int>>, b: Int, stmtPos: Int, pre: &CoroOwnPreInfo, blockAsVar: &mut HashMap<Int, Int>, cur: &mut List<Int>, st: &Stmt) -> Int ~ {
+    match &st.kind {
+        LStmt::ScopeEnd { guardLocal: g, locals: lcs } => {
+            for l in &lcs { dE = setOwnAt(cur, l, 0); dI = invalidateBlockAsVar(blockAsVar, l); };
+            return 0;
+        },
+        LStmt::Ghost { kind: k, env: e, pay: p, text: tx } => {
+            if k = 5 && size(&tx.bytes) > 0 {
+                dl = parseNonNegInt(&tx);
+                dE = setOwnAt(cur, dl, 0);
+                dI = invalidateBlockAsVar(blockAsVar, dl);
+            };
+            return 0;
+        },
+        LStmt::AssignRefUse { root: dstAr, steps: stp, op: o } => {
+            c = opLocalIfRead(&o);
+            if c >= 0 { dE = setOwnAt(cur, c, 0); };
+            return 0;
+        },
+        LStmt::AssignRefListOp { root: dstAr, steps: stp, opName: opName, ops: ops } => {
+            for i in 0..size(&ops) {
+                if coroListOpConsumesArg(&opName, i) {
+                    c = opLocalIfRead(&get(ops, i));
+                    if c >= 0 { dE = setOwnAt(cur, c, 0); };
+                };
+            };
+            return 0;
+        },
+        LStmt::Assign { dest: dst, rv: rv, needsResolve: nr } => {
+            isAliasProj = false;
+            match &rv {
+                LRv::ReadField { op: o, name: nm, field: fld } => {
+                    src = opLocalIfRead(&o);
+                    dstTy = localTyAt(&f.locals, dst);
+                    if src >= 0 && !boolListAt(&pre.isViewLocal, dst) && typeMayHaveUserDropL(ls, dstTy) {
+                        root = resolveAsVarRoot(blockAsVar, src);
+                        rState = ownAt(cur, root);
+                        rootTy = localTyAt(&f.locals, root);
+                        if rState = 1 && !hasDirectUserDropL(ls, rootTy) {
+                            if soleUserDropFieldCount(ls, rootTy, &nm) = 1 {
+                                if !coroRootLiveAfterStmtEx(ls, f, liveIn, &pre.directBorrows, &pre.refFlow, &pre.projOut, b, stmtPos, root, &fld, dst) {
+                                    dR0 = setOwnAt(cur, root, 0);
+                                };
+                            } else {
+                                dR1 = setOwnAt(cur, root, 3);
+                            };
+                        } else if rState = 2 {
+                            dR2 = setOwnAt(cur, root, 3);
+                        };
+                    };
+                },
+                LRv::TupleIndex { op: o, index: idx } => {
+                    src = opLocalIfRead(&o);
+                    dstTy = localTyAt(&f.locals, dst);
+                    if src >= 0 && !boolListAt(&pre.isViewLocal, dst) && typeMayHaveUserDropL(ls, dstTy) {
+                        root = resolveAsVarRoot(blockAsVar, src);
+                        rState = ownAt(cur, root);
+                        rootTy = localTyAt(&f.locals, root);
+                        emptyCtor = String::new();
+                        tiField = intText(idx);
+                        if rState = 1 && !hasDirectUserDropL(ls, rootTy) {
+                            if soleUserDropFieldCount(ls, rootTy, &emptyCtor) = 1 {
+                                if !coroRootLiveAfterStmtEx(ls, f, liveIn, &pre.directBorrows, &pre.refFlow, &pre.projOut, b, stmtPos, root, &tiField, dst) {
+                                    dR0 = setOwnAt(cur, root, 0);
+                                };
+                            } else {
+                                dR1 = setOwnAt(cur, root, 3);
+                            };
+                        } else if rState = 2 {
+                            dR2 = setOwnAt(cur, root, 3);
+                        };
+                    };
+                },
+                LRv::AsVariant { op: o, variant: v } => { isAliasProj = true; },
+                LRv::Unary { opName: opName, op: o } => {
+                    if opName.eqStr("deref") { isAliasProj = true; };
+                },
+                LRv::ListOp { opName: opName, ops: ops } => {
+                    if isProjectionListOp(&opName) {
+                        isAliasProj = true;
+                    } else {
+                        consL = coroRvConsumedLocals(&rv);
+                        for c in &consL { dE = setOwnAt(cur, c, 0); };
+                    };
+                },
+                LRv::Use { op: o } => {
+                    if !(isPeekScrutineeLocal(&f.locals, dst) && boolListAt(&pre.isViewLocal, dst)) {
+                        c = opLocalIfRead(&o);
+                        if c >= 0 { dE = setOwnAt(cur, c, 0); };
+                    };
+                },
+                LRv::MakeData { name: nm, fields: fs, ops: ops } => {
+                    cons = coroRvConsumedLocals(&rv);
+                    for c in &cons { dE = setOwnAt(cur, c, 0); };
+                },
+                LRv::MakeTuple { ops: ops } => {
+                    cons = coroRvConsumedLocals(&rv);
+                    for c in &cons { dE = setOwnAt(cur, c, 0); };
+                },
+                LRv::PackClosure { capture: capture, thunk: thunk } => {
+                    if capture >= 0 { dE = setOwnAt(cur, capture, 0); };
+                },
+                LRv::Borrow { root: r, steps: stp, mutable: m } => { },
+                LRv::Binary { opName: opName, a: a, b: b } => { },
+                LRv::IsVariant { op: o, variant: v } => { },
+            };
+            if dst > 0 {
+                if !isAliasProj && !boolListAt(&pre.isViewLocal, dst) && typeMayHaveUserDropL(ls, localTyAt(&f.locals, dst)) {
+                    dDef = setOwnAt(cur, dst, 1);
+                } else {
+                    dDef0 = setOwnAt(cur, dst, 0);
+                };
+                dInv = invalidateBlockAsVar(blockAsVar, dst);
+            };
+            match &rv {
+                LRv::AsVariant { op: o, variant: v } => {
+                    if o.k = 0 && dst >= 0 && dst < size(&pre.defCounts) && get(&pre.defCounts, dst) = 1 && o.l >= 0 && dst != o.l {
+                        root = resolveAsVarRoot(blockAsVar, o.l);
+                        dIns = (*blockAsVar).insert(dst, root);
+                    };
+                },
+                LRv::Use { op: o } => { },
+                LRv::MakeData { name: nm, fields: fs, ops: ops } => { },
+                LRv::ReadField { op: o, name: nm, field: fld } => { },
+                LRv::Borrow { root: r, steps: stp, mutable: m } => { },
+                LRv::Unary { opName: opName, op: o } => { },
+                LRv::Binary { opName: opName, a: a, b: b } => { },
+                LRv::ListOp { opName: opName, ops: ops } => { },
+                LRv::MakeTuple { ops: ops } => { },
+                LRv::TupleIndex { op: o, index: idx } => { },
+                LRv::IsVariant { op: o, variant: v } => { },
+                LRv::PackClosure { capture: c, thunk: th } => { },
+            };
+            return 0;
+        },
+        LStmt::Await { fut: fut, dest: d, futTy: ft, callee: c, pollTy: pt, outTy: ot } => { return 0; },
+    };
+    return 0;
+};
+fn coroTransferTermOwn(ls: &LowSt, f: &LFn, pre: &CoroOwnPreInfo, b: Int, cur: &mut List<Int>, t: &Term) -> Int ~ {
+    if t.k = 2 {
+        fnLoc = opLocalIfRead(&t.op);
+        if fnLoc >= 0 && isClosureOnceTy(ls, localTyAt(&f.locals, fnLoc)) {
+            dC = setOwnAt(cur, fnLoc, 0);
+        };
+        isUnbox = isBoxUnboxCallee(ls, &t.op);
+        for ai in 0..size(&t.args) {
+            v = opLocalIfRead(&get(t.args, ai));
+            if v >= 0 && calleeArgIsByValue(ls, f, &t.op, ai) {
+                if !isUnbox || ai != 0 || pre.boxUnboxConsumes.contains(&b) {
+                    dA = setOwnAt(cur, v, 0);
+                };
+            };
+        };
+        if t.dest > 0 {
+            if !boolListAt(&pre.isViewLocal, t.dest) && typeMayHaveUserDropL(ls, localTyAt(&f.locals, t.dest)) {
+                dD = setOwnAt(cur, t.dest, 1);
+            } else {
+                dD0 = setOwnAt(cur, t.dest, 0);
+            };
+        };
+    } else if t.k = 5 && t.y >= 0 && t.y < size(&ls.stmts) {
+        site = awaitSiteAt(ls, t.y);
+        dF = setOwnAt(cur, site.fut, 0);
+        if site.dest > 0 {
+            if !boolListAt(&pre.isViewLocal, site.dest) && typeMayHaveUserDropL(ls, localTyAt(&f.locals, site.dest)) {
+                dAd = setOwnAt(cur, site.dest, 1);
+            } else {
+                dAd0 = setOwnAt(cur, site.dest, 0);
+            };
+        };
+    };
+    return 0;
+};
+struct CoroOwnResult {
+    pub reachable: List<Bool>,
+    pub ownIn: List<List<Int>>,
+    pub ownOut: List<List<Int>>,
+    pub ownAfterTerm: List<List<Int>>,
+};
+fn zeroOwnVec(nLoc: Int) -> List<Int> ~ {
+    if nLoc <= 0 { return []; };
+    let v: List<Int> = List::withCapacity(nLoc);
+    for i in 0..nLoc { v.push(0); };
+    return v;
+};
+fn coroComputeOwnState(ls: &LowSt, f: &LFn, liveIn: &List<List<Int>>, pre: &CoroOwnPreInfo) -> CoroOwnResult ~ {
+    numBlocks = size(&f.blocks);
+    nLoc = size(&f.locals);
+    let ownIn: List<List<Int>> = [];
+    let ownOut: List<List<Int>> = [];
+    let ownAfterTerm: List<List<Int>> = [];
+    let reachable: List<Bool> = [];
+    for b in 0..numBlocks {
+        ownIn.push(zeroOwnVec(nLoc));
+        ownOut.push(zeroOwnVec(nLoc));
+        ownAfterTerm.push(zeroOwnVec(nLoc));
+        reachable.push(false);
+    };
+    if numBlocks > 0 && 0 < size(&f.blocks) && 0 < size(&reachable) && 0 < size(&ownIn) && get(&f.blocks, 0).present {
+        reachable.set(0, true);
+        init0 = zeroOwnVec(nLoc);
+        for p in &f.params {
+            if !hasInt(&f.borrowed, p) && !hasInt(&f.mutBorrowed, p) && typeMayHaveUserDropL(ls, localTyAt(&f.locals, p)) {
+                dP = setOwnAt(&mut init0, p, 1);
+            };
+        };
+        ownIn.set(0, init0);
+    };
+    changed = true;
+    while changed ~ {
+        changed = false;
+        for b in 0..numBlocks {
+            if boolListAt(&reachable, b) && b < size(&f.blocks) && b < size(&ownIn) && b < size(&ownOut) && b < size(&ownAfterTerm) {
+                blk = get(&f.blocks, b);
+                if blk.present {
+                    cur = clone(get(&ownIn, b));
+                    let blockAsVar: HashMap<Int, Int> = HashMap::new();
+                    for si in 0..size(&blk.stmts) {
+                        sid = get(&blk.stmts, si);
+                        if sid >= 0 && sid < size(&ls.stmts) {
+                            st = get(&ls.stmts, sid);
+                            dS = coroTransferStmtOwn(ls, f, liveIn, b, si, pre, &mut blockAsVar, &mut cur, &st);
+                        };
+                    };
+                    ownOut.set(b, clone(cur));
+                    afterT = clone(cur);
+                    dT = coroTransferTermOwn(ls, f, pre, b, &mut afterT, &blk.term);
+                    ownAfterTerm.set(b, clone(afterT));
+                    t = blk.term;
+                    let succs: List<Int> = [];
+                    if t.k = 0 || t.k = 2 || t.k = 5 { succs.push(t.x); };
+                    if t.k = 1 { succs.push(t.x); succs.push(t.y); };
+                    for s in &succs {
+                        if s >= 0 && s < numBlocks && s < size(&ownIn) && s < size(&reachable) {
+                            if !boolListAt(&reachable, s) {
+                                reachable.set(s, true);
+                                ownIn.set(s, clone(afterT));
+                                changed = true;
+                            } else {
+                                prevS = get(&ownIn, s);
+                                let joined: List<Int> = List::withCapacity(nLoc);
+                                diff = false;
+                                for i in 0..nLoc {
+                                    ov = ownAt(&prevS, i);
+                                    nv = joinCoroOwn(ov, ownAt(&afterT, i));
+                                    if nv != ov { diff = true; };
+                                    joined.push(nv);
+                                };
+                                if diff {
+                                    ownIn.set(s, joined);
+                                    changed = true;
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return CoroOwnResult { reachable: reachable, ownIn: ownIn, ownOut: ownOut, ownAfterTerm: ownAfterTerm };
+};
+fn findCoroOptionBase(ls: &LowSt, optionName: &String) -> String ~ {
+    if size(&optionName.bytes) > 0 { return clone(*optionName); };
+    gkeys = ls.generics.keys();
+    for i in 0..size(&gkeys) {
+        if i < size(&gkeys) {
+            k = &get(gkeys, i);
+            if (*k).eqStr("std$core$types$Option") { return clone(*k); };
+        };
+    };
+    return String::new();
+};
+struct CoroEdgeResult {
+    pub ls: LowSt,
+    pub f: LFn,
+    pub target: Int,
+};
+fn coroMaybeEdgeBlock(ls: LowSt, f: LFn, srcVec: &List<Int>, ownIn: &List<List<Int>>, target: Int, maybeLocals: &List<Int>, optLocals: &List<Int>, optNoneNames: &List<String>, optSomeNames: &List<String>) -> CoroEdgeResult ~ {
+    if target < 0 || target >= size(ownIn) { return CoroEdgeResult { ls: ls, f: f, target: target }; };
+    dstVec = get(ownIn, target);
+    let stmts: List<Int> = [];
+    for mi in 0..size(maybeLocals) {
+        if mi < size(optLocals) && mi < size(optNoneNames) && mi < size(optSomeNames) {
+            v = get(maybeLocals, mi);
+            optL = get(optLocals, mi);
+            ss = ownAt(srcVec, v);
+            ds = ownAt(&dstVec, v);
+            if ds = 2 && ss != 2 {
+                if ss = 1 {
+                    ls = addAssignLRv(ls, optL, LRv::MakeData { name: clone(get(optSomeNames, mi)), fields: [String::fromStr("value")], ops: [copyOp(v)] });
+                    stmts.push(ls.id);
+                } else {
+                    ls = addAssignLRv(ls, optL, LRv::MakeData { name: clone(get(optNoneNames, mi)), fields: [], ops: [] });
+                    stmts.push(ls.id);
+                };
+            };
+        };
+    };
+    if size(&stmts) = 0 { return CoroEdgeResult { ls: ls, f: f, target: target }; };
+    edgeB = size(&f.blocks);
+    f.blocks.push(LBlock { present: true, stmts: stmts, term: gotoTerm(target) });
+    return CoroEdgeResult { ls: ls, f: f, target: edgeB };
+};
+struct CoroMaybeResult {
+    pub ls: LowSt,
+    pub f: LFn,
+    pub optOrigLocal: HashMap<Int, Int>,
+};
+fn coroLowerMaybeOwned(ls: LowSt, f: LFn, optBase: &String, liveIn: &List<List<Int>>, pre: &CoroOwnPreInfo, own: &CoroOwnResult, maybeLocals: &List<Int>) -> CoroMaybeResult ~ {
+    let optOrigLocal: HashMap<Int, Int> = HashMap::new();
+    if size(maybeLocals) = 0 { return CoroMaybeResult { ls: ls, f: f, optOrigLocal: optOrigLocal }; };
+    let optLocals: List<Int> = [];
+    let optNoneNames: List<String> = [];
+    let optSomeNames: List<String> = [];
+    for mi in 0..size(maybeLocals) {
+        v = get(maybeLocals, mi);
+        vty = localTyAt(&f.locals, v);
+        ls = namedType(ls, clone(*optBase), [vty]);
+        optTy = ls.ty;
+        optInstName = typeNameOf(&ls, optTy);
+        optNoneInst = lwCat(clone(optInstName), String::fromStr("::None"));
+        optSomeInst = lwCat(clone(optInstName), String::fromStr("::Some"));
+        optLocal = size(&f.locals);
+        f.locals.push(LDecl { kind: LocalKind::Temp, present: true, ty: optTy, hasName: false, name: String::new() });
+        optLocals.push(optLocal);
+        optOrigLocal.insert(optLocal, v);
+        optNoneNames.push(optNoneInst);
+        optSomeNames.push(optSomeInst);
+    };
+    origBlocks = size(&f.blocks);
+    for b in 0..origBlocks {
+        if b < size(&f.blocks) && b < size(&own.ownIn) && b < size(&own.ownAfterTerm) && boolListAt(&own.reachable, b) {
+            blk = clone(get(&f.blocks, b));
+            if blk.present {
+                cur = clone(get(&own.ownIn, b));
+                let blockAsVar: HashMap<Int, Int> = HashMap::new();
+                let newStmts: List<Int> = [];
+                for si in 0..size(&blk.stmts) {
+                    sid = get(&blk.stmts, si);
+                    if sid >= 0 && sid < size(&ls.stmts) {
+                        st = clone(get(&ls.stmts, sid));
+                        dst = stmtAssignedLocal(&st);
+                        if dst > 0 && ownAt(&cur, dst) = 2 {
+                            for mi in 0..size(maybeLocals) {
+                                if mi < size(&optLocals) && get(maybeLocals, mi) = dst {
+                                    ls = addLStmt(ls, Stmt { kind: LStmt::ScopeEnd { guardLocal: 0 - 1, locals: [get(&optLocals, mi)] }, readsPack: false, packLocal: 0 - 1 });
+                                    newStmts.push(ls.id);
+                                };
+                            };
+                        };
+                        match &st.kind {
+                            LStmt::ScopeEnd { guardLocal: g, locals: lcs } => {
+                                let outSe: List<Int> = [];
+                                changedSe = false;
+                                for l in &lcs {
+                                    outSe.push(l);
+                                    for mi in 0..size(maybeLocals) {
+                                        if mi < size(&optLocals) && get(maybeLocals, mi) = l {
+                                            outSe.push(get(&optLocals, mi));
+                                            changedSe = true;
+                                        };
+                                    };
+                                };
+                                if changedSe {
+                                    ls = addLStmt(ls, Stmt { kind: LStmt::ScopeEnd { guardLocal: g, locals: outSe }, readsPack: false, packLocal: 0 - 1 });
+                                    newStmts.push(ls.id);
+                                } else {
+                                    newStmts.push(sid);
+                                };
+                            },
+                            LStmt::Assign { dest: d, rv: rv, needsResolve: nr } => { newStmts.push(sid); },
+                            LStmt::AssignRefUse { root: r, steps: stp, op: o } => { newStmts.push(sid); },
+                            LStmt::AssignRefListOp { root: r, steps: stp, opName: opName, ops: ops } => { newStmts.push(sid); },
+                            LStmt::Ghost { kind: k, env: e, pay: p, text: tx } => { newStmts.push(sid); },
+                            LStmt::Await { fut: fut, dest: d, futTy: ft, callee: c, pollTy: pt, outTy: ot } => { newStmts.push(sid); },
+                        };
+                        dTr = coroTransferStmtOwn(&ls, &f, liveIn, b, si, pre, &mut blockAsVar, &mut cur, &st);
+                    };
+                };
+                cdest = if blk.term.k = 2 { blk.term.dest } else { 0 - 1 };
+                if cdest < 0 && blk.term.k = 5 && blk.term.y >= 0 && blk.term.y < size(&ls.stmts) {
+                    cdest = awaitSiteAt(&ls, blk.term.y).dest;
+                };
+                if cdest > 0 && ownAt(&cur, cdest) = 2 {
+                    for mi in 0..size(maybeLocals) {
+                        if mi < size(&optLocals) && get(maybeLocals, mi) = cdest {
+                            ls = addLStmt(ls, Stmt { kind: LStmt::ScopeEnd { guardLocal: 0 - 1, locals: [get(&optLocals, mi)] }, readsPack: false, packLocal: 0 - 1 });
+                            newStmts.push(ls.id);
+                        };
+                    };
+                };
+                newTerm = clone(blk.term);
+                afterB = get(&own.ownAfterTerm, b);
+                if newTerm.k = 0 || newTerm.k = 2 || newTerm.k = 5 {
+                    er = coroMaybeEdgeBlock(ls, f, &afterB, &own.ownIn, newTerm.x, maybeLocals, &optLocals, &optNoneNames, &optSomeNames);
+                    ls = er.ls; f = er.f; newTerm.x = er.target;
+                } else if newTerm.k = 1 {
+                    erX = coroMaybeEdgeBlock(ls, f, &afterB, &own.ownIn, newTerm.x, maybeLocals, &optLocals, &optNoneNames, &optSomeNames);
+                    ls = erX.ls; f = erX.f; newTerm.x = erX.target;
+                    erY = coroMaybeEdgeBlock(ls, f, &afterB, &own.ownIn, newTerm.y, maybeLocals, &optLocals, &optNoneNames, &optSomeNames);
+                    ls = erY.ls; f = erY.f; newTerm.y = erY.target;
+                };
+                if b < size(&f.blocks) {
+                    f.blocks.set(b, LBlock { present: true, stmts: newStmts, term: newTerm });
+                };
+            };
+        };
+    };
+    return CoroMaybeResult { ls: ls, f: f, optOrigLocal: optOrigLocal };
+};
+struct CoroMaybeScan {
+    pub ok: Bool,
+    pub msg: String,
+    pub maybeLocals: List<Int>,
+};
+fn coroCollectMaybeDropLocals(ls: &LowSt, f: &LFn, refParams: &List<Int>, liveIn: &List<List<Int>>, awaits: &List<CoroAwait>, own: &CoroOwnResult) -> CoroMaybeScan ~ {
+    let maybeLocals: List<Int> = [];
+    nLoc = size(&f.locals);
+    for k in 0..size(awaits) {
+        ca = coroAwaitAt(awaits, k);
+        if ca.blockId >= 0 && ca.blockId < size(&own.ownOut) && boolListAt(&own.reachable, ca.blockId) && ca.siteIdx >= 0 && ca.siteIdx < size(&ls.stmts) {
+            site = awaitSiteAt(ls, ca.siteIdx);
+            nextLive = intsAt(liveIn, ca.nextBlock);
+            outVec = get(&own.ownOut, ca.blockId);
+            v = 1;
+            while v < nLoc [{ affirm v >= 1; }] shrinks nLoc - v {
+                if v != site.dest && v != site.fut && !hasInt(refParams, v) && localPresentAt(&f.locals, v) {
+                    st = ownAt(&outVec, v);
+                    if st = 3 {
+                        return CoroMaybeScan { ok: false, msg: lwCat3(String::fromStr("Type error: partially moved Drop value "), localDisplayName(&f.locals, v), String::fromStr(" cannot be held across await")), maybeLocals: [] };
+                    } else if st = 2 && !hasInt(&nextLive, v) {
+                        maybeLocals = pushUniqueInt(maybeLocals, v);
+                    };
+                };
+                v = v + 1;
+            };
+        };
+    };
+    if size(awaits) > 0 {
+        for lpi in 0..size(&f.loops) {
+            lh = get(&f.loops, lpi).header;
+            if lh >= 0 && lh < size(&own.ownIn) && boolListAt(&own.reachable, lh) {
+                hdrLive = intsAt(liveIn, lh);
+                inVec = get(&own.ownIn, lh);
+                v = 1;
+                while v < nLoc [{ affirm v >= 1; }] shrinks nLoc - v {
+                    if !hasInt(refParams, v) && localPresentAt(&f.locals, v) {
+                        st = ownAt(&inVec, v);
+                        if st = 3 {
+                            return CoroMaybeScan { ok: false, msg: lwCat3(String::fromStr("Type error: partially moved Drop value "), localDisplayName(&f.locals, v), String::fromStr(" cannot be held across await")), maybeLocals: [] };
+                        } else if st = 2 && !hasInt(&hdrLive, v) {
+                            maybeLocals = pushUniqueInt(maybeLocals, v);
+                        };
+                    };
+                    v = v + 1;
+                };
+            };
+        };
+    };
+    return CoroMaybeScan { ok: true, msg: String::new(), maybeLocals: maybeLocals };
+};
+struct CoroSavedAppend {
+    pub ok: Bool,
+    pub msg: String,
+    pub saved: List<Int>,
+};
+fn coroAppendOwnedDropLocals(ls: &LowSt, f: &LFn, refParams: &List<Int>, skipA: Int, skipB: Int, ownVec: &List<Int>, saved0: List<Int>) -> CoroSavedAppend ~ {
+    saved = saved0;
+    nLoc = size(&f.locals);
+    v = 1;
+    while v < nLoc [{ affirm v >= 1; }] shrinks nLoc - v {
+        if v != skipA && v != skipB && !hasInt(refParams, v) && localPresentAt(&f.locals, v) {
+            st = ownAt(ownVec, v);
+            if st = 3 {
+                return CoroSavedAppend { ok: false, msg: lwCat3(String::fromStr("Type error: partially moved Drop value "), localDisplayName(&f.locals, v), String::fromStr(" cannot be held across await")), saved: [] };
+            } else if !hasInt(&saved, v) {
+                if st = 1 {
+                    vty = localTyAt(&f.locals, v);
+                    if isLinearLTy(ls, vty) {
+                        return CoroSavedAppend { ok: false, msg: lwCat3(String::fromStr("Type error: linear value "), localDisplayName(&f.locals, v), String::fromStr(" cannot be held across await")), saved: [] };
+                    };
+                    saved.push(v);
+                } else if st = 2 {
+                    return CoroSavedAppend { ok: false, msg: lwCat3(String::fromStr("Type error: owned Drop value "), localDisplayName(&f.locals, v), String::fromStr(" cannot be held across await")), saved: [] };
+                };
+            };
+        };
+        v = v + 1;
+    };
+    return CoroSavedAppend { ok: true, msg: String::new(), saved: saved };
+};
+fn coroComputeInitRank(ls: &LowSt, f: &LFn) -> List<Int> ~ {
+    nLoc = size(&f.locals);
+    let initRank: List<Int> = List::withCapacity(nLoc);
+    for i in 0..nLoc { initRank.push(0 - 1); };
+    nextRank = 0;
+    for p in &f.params {
+        if p >= 0 && p < size(&initRank) && get(&initRank, p) < 0 {
+            initRank.set(p, nextRank);
+            nextRank = nextRank + 1;
+        };
+    };
+    nBlk = size(&f.blocks);
+    let loopDepth: List<Int> = List::withCapacity(nBlk);
+    let preds: List<List<Int>> = List::withCapacity(nBlk);
+    for bi in 0..nBlk {
+        loopDepth.push(0);
+        preds.push([]);
+    };
+    for b in 0..nBlk {
+        blk = get(&f.blocks, b);
+        if blk.present {
+            t = blk.term;
+            if t.k = 0 || t.k = 1 || t.k = 2 || t.k = 5 {
+                if t.x >= 0 && t.x < size(&preds) {
+                    px = pushUniqueInt(clone(get(&preds, t.x)), b);
+                    preds.set(t.x, px);
+                };
+            };
+            if t.k = 1 && t.y >= 0 && t.y < size(&preds) {
+                py = pushUniqueInt(clone(get(&preds, t.y)), b);
+                preds.set(t.y, py);
+            };
+        };
+    };
+    for lpi in 0..size(&f.loops) {
+        lp = get(&f.loops, lpi);
+        if lp.header >= 0 && lp.header < nBlk && lp.body >= 0 && lp.body < nBlk {
+            let reachB: List<Bool> = List::withCapacity(nBlk);
+            for bi in 0..nBlk { reachB.push(false); };
+            let fWork: List<Int> = [lp.body];
+            reachB.set(lp.body, true);
+            fi = 0;
+            while fi < size(&fWork) [{ affirm fi >= 0; }] ~ {
+                u = get(&fWork, fi);
+                fi = fi + 1;
+                if u >= 0 && u < size(&f.blocks) {
+                    tu = get(&f.blocks, u).term;
+                    if tu.k = 0 || tu.k = 1 || tu.k = 2 || tu.k = 5 {
+                        if tu.x >= 0 && tu.x < size(&reachB) && tu.x != lp.header && !get(&reachB, tu.x) {
+                            reachB.set(tu.x, true);
+                            fWork.push(tu.x);
+                        };
+                    };
+                    if tu.k = 1 && tu.y >= 0 && tu.y < size(&reachB) && tu.y != lp.header && !get(&reachB, tu.y) {
+                        reachB.set(tu.y, true);
+                        fWork.push(tu.y);
+                    };
+                };
+            };
+            let inLoop: List<Bool> = List::withCapacity(nBlk);
+            for bi in 0..nBlk { inLoop.push(false); };
+            inLoop.set(lp.header, true);
+            let rWork: List<Int> = [];
+            if !get(&inLoop, lp.body) {
+                inLoop.set(lp.body, true);
+                rWork.push(lp.body);
+            };
+            if lp.header < size(&preds) {
+                hPreds = get(&preds, lp.header);
+                for pi in 0..size(&hPreds) {
+                    p = get(&hPreds, pi);
+                    if p >= 0 && p < size(&reachB) && p < size(&inLoop) && get(&reachB, p) && !get(&inLoop, p) {
+                        inLoop.set(p, true);
+                        rWork.push(p);
+                    };
+                };
+            };
+            rwi = 0;
+            while rwi < size(&rWork) [{ affirm rwi >= 0; }] ~ {
+                u = get(&rWork, rwi);
+                rwi = rwi + 1;
+                if u >= 0 && u < size(&preds) {
+                    uPreds = get(&preds, u);
+                    for pi in 0..size(&uPreds) {
+                        p = get(&uPreds, pi);
+                        if p >= 0 && p < size(&inLoop) && !get(&inLoop, p) {
+                            inLoop.set(p, true);
+                            rWork.push(p);
+                        };
+                    };
+                };
+            };
+            for bi in 0..nBlk {
+                if bi < size(&inLoop) && bi < size(&loopDepth) && get(&inLoop, bi) {
+                    curD = get(&loopDepth, bi);
+                    loopDepth.set(bi, curD + 1);
+                };
+            };
+        };
+    };
+    let visited: List<Bool> = List::withCapacity(nBlk);
+    for bi in 0..nBlk { visited.push(false); };
+    let stackBlk: List<Int> = [];
+    let stackIdx: List<Int> = [];
+    let postorder: List<Int> = [];
+    if nBlk > 0 && get(&f.blocks, 0).present {
+        visited.set(0, true);
+        stackBlk.push(0);
+        stackIdx.push(0);
+    };
+    while size(&stackBlk) > 0 && size(&stackBlk) = size(&stackIdx) ~ {
+        top = size(&stackBlk) - 1;
+        b = get(&stackBlk, top);
+        idx = get(&stackIdx, top);
+        if idx = 0 {
+            stackIdx.set(top, 1);
+            if b >= 0 && b < size(&f.blocks) {
+                t = get(&f.blocks, b).term;
+                if t.k = 1 {
+                    dX = intAt(&loopDepth, t.x);
+                    dY = intAt(&loopDepth, t.y);
+                    firstS = if dX < dY { t.x } else { t.y };
+                    if firstS >= 0 && firstS < size(&visited) && firstS < size(&f.blocks) && !get(&visited, firstS) && get(&f.blocks, firstS).present {
+                        visited.set(firstS, true);
+                        stackBlk.push(firstS);
+                        stackIdx.push(0);
+                    };
+                } else if t.k = 0 || t.k = 2 || t.k = 5 {
+                    if t.x >= 0 && t.x < size(&visited) && t.x < size(&f.blocks) && !get(&visited, t.x) && get(&f.blocks, t.x).present {
+                        visited.set(t.x, true);
+                        stackBlk.push(t.x);
+                        stackIdx.push(0);
+                    };
+                };
+            };
+        } else if idx = 1 {
+            stackIdx.set(top, 2);
+            if b >= 0 && b < size(&f.blocks) {
+                t = get(&f.blocks, b).term;
+                if t.k = 1 {
+                    dX = intAt(&loopDepth, t.x);
+                    dY = intAt(&loopDepth, t.y);
+                    secondS = if dX < dY { t.y } else { t.x };
+                    if secondS >= 0 && secondS < size(&visited) && secondS < size(&f.blocks) && !get(&visited, secondS) && get(&f.blocks, secondS).present {
+                        visited.set(secondS, true);
+                        stackBlk.push(secondS);
+                        stackIdx.push(0);
+                    };
+                };
+            };
+        } else {
+            dPb = stackBlk.pop();
+            dPi = stackIdx.pop();
+            postorder.push(b);
+        };
+    };
+    ri = size(&postorder) - 1;
+    while ri >= 0 [{ affirm ri < size(postorder); }] shrinks ri + 1 {
+        b = get(&postorder, ri);
+        if b >= 0 && b < size(&f.blocks) {
+            blk = get(&f.blocks, b);
+            if blk.present {
+                for sid in &blk.stmts {
+                    if sid >= 0 && sid < size(&ls.stmts) {
+                        st = get(&ls.stmts, sid);
+                        d = stmtAssignedLocal(&st);
+                        if d > 0 && d < size(&initRank) && get(&initRank, d) < 0 {
+                            initRank.set(d, nextRank);
+                            nextRank = nextRank + 1;
+                        };
+                    };
+                };
+                cd = if blk.term.k = 2 { blk.term.dest } else { 0 - 1 };
+                if cd < 0 && blk.term.k = 5 && blk.term.y >= 0 && blk.term.y < size(&ls.stmts) {
+                    cd = awaitSiteAt(ls, blk.term.y).dest;
+                };
+                if cd > 0 && cd < size(&initRank) && get(&initRank, cd) < 0 {
+                    initRank.set(cd, nextRank);
+                    nextRank = nextRank + 1;
+                };
+            };
+        };
+        ri = ri - 1;
+    };
+    for i in 0..size(&initRank) {
+        if get(&initRank, i) < 0 { initRank.set(i, 1000000 + i); };
+    };
+    return initRank;
+};
+fn lifoKeyOf(initRank: &List<Int>, optOrigLocal: &HashMap<Int, Int>, v: Int) -> Int ~ {
+    orig = v;
+    idx = optOrigLocal.lookupIndex(&v);
+    if idx >= 0 { orig = *optOrigLocal.valueRefAt(idx); };
+    if orig >= 0 && orig < size(initRank) { return get(initRank, orig); };
+    return 1000000 + orig;
+};
+fn sortIntsLifo(xs: List<Int>, initRank: &List<Int>, optOrigLocal: &HashMap<Int, Int>) -> List<Int> ~ {
+    let out: List<Int> = [];
+    for v in &xs {
+        kv = lifoKeyOf(initRank, optOrigLocal, v);
+        let next: List<Int> = [];
+        inserted = false;
+        for cur in &out {
+            kc = lifoKeyOf(initRank, optOrigLocal, cur);
+            if !inserted && (kv > kc || (kv = kc && v > cur)) { next.push(v); inserted = true; };
+            next.push(cur);
+        };
+        if !inserted { next.push(v); };
+        out = next;
+    };
+    return out;
+};
+fn reverseInts(xs: &List<Int>) -> List<Int> ~ {
+    let out: List<Int> = [];
+    i = size(xs) - 1;
+    while i >= 0 [{ affirm i < size(xs); }] shrinks i + 1 {
+        out.push(get(xs, i));
+        i = i - 1;
+    };
+    return out;
+};
+struct CoroDropOrderResult {
+    pub ls: LowSt,
+    pub f: LFn,
+};
+fn coroNormalizeDropOrder(ls: LowSt, f: LFn, pre: &CoroOwnPreInfo, initRank: &List<Int>, optOrigLocal: &HashMap<Int, Int>, hasMaybe: Bool) -> CoroDropOrderResult ~ {
+    nLoc = size(&f.locals);
+    let retDropLocs: List<Int> = [];
+    i = 1;
+    while i < nLoc [{ affirm i >= 1; }] shrinks nLoc - i {
+        if localPresentAt(&f.locals, i) && !hasInt(&f.borrowed, i) && !hasInt(&f.mutBorrowed, i) && !boolListAt(&pre.isViewLocal, i) && typeMayHaveUserDropL(&ls, localTyAt(&f.locals, i)) {
+            retDropLocs.push(i);
+        };
+        i = i + 1;
+    };
+    sortedRet = sortIntsLifo(retDropLocs, initRank, optOrigLocal);
+    needRetScopeEnd = hasMaybe;
+    if !needRetScopeEnd && size(&sortedRet) >= 2 {
+        ri = 0;
+        while ri + 1 < size(&sortedRet) [{ affirm ri >= 0; }] shrinks size(&sortedRet) - ri {
+            if get(&sortedRet, ri) < get(&sortedRet, ri + 1) { needRetScopeEnd = true; };
+            ri = ri + 1;
+        };
+    };
+    numBlocks = size(&f.blocks);
+    for b in 0..numBlocks {
+        if b < size(&f.blocks) {
+            blk = clone(get(&f.blocks, b));
+            if blk.present {
+                let newStmts: List<Int> = [];
+                changedBlk = false;
+                for sid in &blk.stmts {
+                    if sid >= 0 && sid < size(&ls.stmts) {
+                        st = get(&ls.stmts, sid);
+                        match &st.kind {
+                            LStmt::ScopeEnd { guardLocal: g, locals: lcs } => {
+                                if size(&lcs) >= 2 {
+                                    sortedSe = sortIntsLifo(clone(lcs), initRank, optOrigLocal);
+                                    if sortedSe != lcs {
+                                        ls = addLStmt(ls, Stmt { kind: LStmt::ScopeEnd { guardLocal: g, locals: sortedSe }, readsPack: false, packLocal: 0 - 1 });
+                                        newStmts.push(ls.id);
+                                        changedBlk = true;
+                                    } else {
+                                        newStmts.push(sid);
+                                    };
+                                } else {
+                                    newStmts.push(sid);
+                                };
+                            },
+                            LStmt::Assign { dest: d, rv: rv, needsResolve: nr } => { newStmts.push(sid); },
+                            LStmt::AssignRefUse { root: r, steps: stp, op: o } => { newStmts.push(sid); },
+                            LStmt::AssignRefListOp { root: r, steps: stp, opName: opName, ops: ops } => { newStmts.push(sid); },
+                            LStmt::Ghost { kind: k, env: e, pay: p, text: tx } => { newStmts.push(sid); },
+                            LStmt::Await { fut: fut, dest: d, futTy: ft, callee: c, pollTy: pt, outTy: ot } => { newStmts.push(sid); },
+                        };
+                    };
+                };
+                if blk.term.k = 3 && needRetScopeEnd && size(&sortedRet) > 0 {
+                    ls = addLStmt(ls, Stmt { kind: LStmt::ScopeEnd { guardLocal: 0 - 1, locals: clone(sortedRet) }, readsPack: false, packLocal: 0 - 1 });
+                    newStmts.push(ls.id);
+                    changedBlk = true;
+                };
+                if changedBlk {
+                    f.blocks.set(b, LBlock { present: true, stmts: newStmts, term: blk.term });
+                };
+            };
+        };
+    };
+    return CoroDropOrderResult { ls: ls, f: f };
+};
+
 fn collectCoroSavedVars(
     ls: &LowSt, f: &LFn, fnName: &String, futName: &String,
     awaits: &List<CoroAwait>, refParams: &List<Int>,
-    liveIn: &List<List<Int>>, mayDefBefore: &List<List<Int>>, scopeEndReachable: &List<List<Int>>,
+    liveIn: &List<List<Int>>, own: &CoroOwnResult,
+    initRank: &List<Int>, optOrigLocal: &HashMap<Int, Int>,
     savedPerAwait: &mut List<List<Int>>, loopHeaders: &mut List<Int>, savedPerLoop: &mut List<List<Int>>
 ) -> String ~ {
     numAwaits = size(awaits);
@@ -3865,18 +5229,13 @@ fn collectCoroSavedVars(
                 saved.push(v);
             };
         };
-        defHere = intsAt(mayDefBefore, ca.blockId);
-        seNext = intsAt(scopeEndReachable, ca.nextBlock);
-        for di in 0..size(&defHere) {
-            v = get(&defHere, di);
-            if v > 0 && v != site.dest && v != site.fut && !hasInt(refParams, v) && !hasInt(&saved, v) && hasInt(&seNext, v) && localPresentAt(&f.locals, v) {
-                vty = localTyAt(&f.locals, v);
-                if typeMayHaveUserDropL(ls, vty) {
-                    return lwCat3(String::fromStr("Type error: owned Drop value "), localDisplayName(&f.locals, v), String::fromStr(" cannot be held across await"));
-                };
-            };
+        if ca.blockId >= 0 && ca.blockId < size(&own.ownOut) && boolListAt(&own.reachable, ca.blockId) {
+            outVec = get(&own.ownOut, ca.blockId);
+            ap = coroAppendOwnedDropLocals(ls, f, refParams, site.dest, site.fut, &outVec, saved);
+            if !ap.ok { return ap.msg; };
+            saved = ap.saved;
         };
-        (*savedPerAwait).push(sortInts(saved));
+        (*savedPerAwait).push(sortIntsLifo(saved, initRank, optOrigLocal));
     };
     if numAwaits > 0 && size(&f.loops) > 0 {
         for lpi in 0..size(&f.loops) {
@@ -3899,7 +5258,13 @@ fn collectCoroSavedVars(
                         savedL.push(v);
                     };
                 };
-                (*savedPerLoop).push(sortInts(savedL));
+                if (*lp).header >= 0 && (*lp).header < size(&own.ownIn) && boolListAt(&own.reachable, (*lp).header) {
+                    inVec = get(&own.ownIn, (*lp).header);
+                    apL = coroAppendOwnedDropLocals(ls, f, refParams, 0 - 1, 0 - 1, &inVec, savedL);
+                    if !apL.ok { return apL.msg; };
+                    savedL = apL.saved;
+                };
+                (*savedPerLoop).push(sortIntsLifo(savedL, initRank, optOrigLocal));
             };
         };
     };
@@ -4001,14 +5366,43 @@ fn lowerOneCoroutine(ls: LowSt, holdsIndex: &HashMap<String, String>, importedTr
     };
     numAwaits = size(&awaits);
 
+    initRank = coroComputeInitRank(&ls, &f);
     liveIn = coroComputeLiveIn(&ls, &f);
-    mayDefBefore = coroComputeMayDefBefore(&ls, &f, &liveIn);
-    scopeEndReachable = coroComputeScopeEndReachable(&ls, &f);
+    ownPre = collectCoroOwnPreInfo(&ls, &f, &liveIn, &awaits);
+    ownState = coroComputeOwnState(&ls, &f, &liveIn, &ownPre);
+    maybeScan = coroCollectMaybeDropLocals(&ls, &f, &refParams, &liveIn, &awaits, &ownState);
+    if !maybeScan.ok { return lfail(ls, maybeScan.msg); };
+    let optOrigLocal: HashMap<Int, Int> = HashMap::new();
+    hasMaybe = size(&maybeScan.maybeLocals) > 0;
+    if hasMaybe {
+        optBase = findCoroOptionBase(&ls, optionName);
+        if size(&optBase.bytes) = 0 {
+            return lfail(ls, lwCat3(String::fromStr("Type error: owned Drop value "), localDisplayName(&f.locals, get(&maybeScan.maybeLocals, 0)), String::fromStr(" cannot be held across await")));
+        };
+        mr = coroLowerMaybeOwned(ls, f, &optBase, &liveIn, &ownPre, &ownState, &maybeScan.maybeLocals);
+        ls = mr.ls;
+        f = mr.f;
+        optOrigLocal = mr.optOrigLocal;
+        awaits = [];
+        for b2 in 0..size(&f.blocks) {
+            blk2 = &get(f.blocks, b2);
+            if (*blk2).present && (*blk2).term.k = 5 {
+                awaits.push(CoroAwait { blockId: b2, siteIdx: (*blk2).term.y, nextBlock: (*blk2).term.x });
+            };
+        };
+        numAwaits = size(&awaits);
+        liveIn = coroComputeLiveIn(&ls, &f);
+        ownPre = collectCoroOwnPreInfo(&ls, &f, &liveIn, &awaits);
+        ownState = coroComputeOwnState(&ls, &f, &liveIn, &ownPre);
+    };
+    dor = coroNormalizeDropOrder(ls, f, &ownPre, &initRank, &optOrigLocal, hasMaybe);
+    ls = dor.ls;
+    f = dor.f;
 
     let savedPerAwait: List<List<Int>> = [];
     let loopHeaders: List<Int> = [];
     let savedPerLoop: List<List<Int>> = [];
-    coroSavedErr = collectCoroSavedVars(&ls, &f, &fnName, &futName, &awaits, &refParams, &liveIn, &mayDefBefore, &scopeEndReachable, &mut savedPerAwait, &mut loopHeaders, &mut savedPerLoop);
+    coroSavedErr = collectCoroSavedVars(&ls, &f, &fnName, &futName, &awaits, &refParams, &liveIn, &ownState, &initRank, &optOrigLocal, &mut savedPerAwait, &mut loopHeaders, &mut savedPerLoop);
     if size(&coroSavedErr.bytes) > 0 { return lfail(ls, coroSavedErr); };
 
     declStartVariant = lwCat(clone(stateName), String::fromStr("::Start"));
@@ -4027,9 +5421,10 @@ fn lowerOneCoroutine(ls: LowSt, holdsIndex: &HashMap<String, String>, importedTr
     de3 = enumLine.pushByte(toByte(32));
     de4 = pushQuotedBytes(&mut enumLine, &declStartVariant);
     de5 = enumLine.pushByte(toByte(32));
-    de6 = pushIntDigits(&mut enumLine, size(&ownedParams));
-    for oi in 0..size(&ownedParams) {
-        p = get(&ownedParams, oi);
+    revOwnedParams = reverseInts(&ownedParams);
+    de6 = pushIntDigits(&mut enumLine, size(&revOwnedParams));
+    for oi in 0..size(&revOwnedParams) {
+        p = get(&revOwnedParams, oi);
         pty = localTyAt(&f.locals, p);
         allStateFieldTys.push(pty);
         dp0 = enumLine.pushStrView(" \"p");
@@ -4050,6 +5445,9 @@ fn lowerOneCoroutine(ls: LowSt, holdsIndex: &HashMap<String, String>, importedTr
         dk2 = enumLine.pushByte(toByte(32));
         dk3 = pushIntDigits(&mut enumLine, size(&saved) + 1);
         variantNames.push(avName);
+        allStateFieldTys.push(site.futTy);
+        dk4 = enumLine.pushStrView(" \"fut\" ");
+        dk5 = pushTyText(&mut enumLine, &ls, site.futTy);
         for si in 0..size(&saved) {
             v = get(&saved, si);
             vty = localTyAt(&f.locals, v);
@@ -4059,9 +5457,6 @@ fn lowerOneCoroutine(ls: LowSt, holdsIndex: &HashMap<String, String>, importedTr
             dv2 = enumLine.pushStrView("\" ");
             dv3 = pushTyText(&mut enumLine, &ls, vty);
         };
-        allStateFieldTys.push(site.futTy);
-        dk4 = enumLine.pushStrView(" \"fut\" ");
-        dk5 = pushTyText(&mut enumLine, &ls, site.futTy);
     };
     for li in 0..size(&loopHeaders) {
         savedL = intsAt(&savedPerLoop, li);
@@ -4379,8 +5774,8 @@ fn lowerOneCoroutine(ls: LowSt, holdsIndex: &HashMap<String, String>, importedTr
         };
     };
 
-    ls = coroEmitCtor(ls, &fnName, &futInstName, &specInstName, &specCallName, optionName, &startInstVariant, futTy, stateTy, specTy, hasSpec, hasPost, &f, &ownedParams, &specParams, &refParams, &refFieldTys);
-    ls = coroEmitPoll(ls, &callIdx, &readyPayloadsByAwait, futureProto, optionName, &futName, &futInstName, &specInstName, &specCallName, &holdsCallName, &stateInstName, &pollName, &startInstVariant, &doneInstVariant, futTy, stateTy, specTy, ctxTy, pollRetTy, outputTy, hasSpec, hasPost, &f, &ownedParams, &specParams, &unmod, &refParams, &refFieldTys, &awaits, &savedPerAwait, &loopHeaders, &savedPerLoop, isBoundedFn);
+    ls = coroEmitCtor(ls, &fnName, &futInstName, &specInstName, &specCallName, optionName, &startInstVariant, futTy, stateTy, specTy, hasSpec, hasPost, &f, &revOwnedParams, &specParams, &refParams, &refFieldTys);
+    ls = coroEmitPoll(ls, &callIdx, &readyPayloadsByAwait, futureProto, optionName, &futName, &futInstName, &specInstName, &specCallName, &holdsCallName, &stateInstName, &pollName, &startInstVariant, &doneInstVariant, futTy, stateTy, specTy, ctxTy, pollRetTy, outputTy, hasSpec, hasPost, &f, &revOwnedParams, &specParams, &unmod, &refParams, &refFieldTys, &awaits, &savedPerAwait, &loopHeaders, &savedPerLoop, isBoundedFn);
     if isBoundedFn {
         bIdx = ls.bounded.lookupIndex(&fnName);
         bSizes = if bIdx >= 0 { clone((*ls.bounded.valueRefAt(bIdx)).sizes) } else { [] };
