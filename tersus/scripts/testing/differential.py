@@ -19,9 +19,9 @@ CORPUS = {
     'field': ('field_mutation.tests', 'field_mutation / nested struct 3 levels'),
     'tuple': ('field_mutation.tests', 'field_mutation / tuple owning list mutation'),
 }
-# Like os_threads_posix, retain a live foreign call to select the hosted shim.
-HOSTED = b'''extern fn abs(x: Int) -> Int [{ }] [{ affirm return >= 0; }];
-if abs(0 - 3) != 3 { writeByte(33u8); };
+# Linux x86-64 C long matches Int. Keep the foreign call live to select hosting.
+HOSTED = b'''extern fn labs(x: Int) -> Int [{ }] [{ affirm return >= 0; }];
+if labs(0 - 3) != 3 { writeByte(33u8); };
 '''
 
 
@@ -74,17 +74,32 @@ def codec(compiler, tmp):
     run([compiler, '--freestanding-checked', '--package-root', f'data={ROOT}/lib/data',
          '--package-root', f'parser={ROOT}/lib/parser', 'build',
          'tests/developer/parse_codec.tersus', '-o', exe])
-    for name, source, _ in examples():
-        wire, err = run([exe, source])
-        if err or not wire.startswith(b'tersus-ast 2 parsed\n') or b'\nroot ' not in wire:
+    # An idempotent but lossy writer could otherwise fool both readers.
+    golden = b'''tersus-ast 2 parsed
+StatementsEnd
+NameEnd
+NamePart "sentinel" 1
+Var 2
+Return 3
+StatementsCons 4 0
+root 5
+'''
+    fixture = b'return sentinel;'
+    for name, source, _ in [*examples(), ('name', fixture, None)]:
+        wire, err = run([exe, source, 'buffer'])
+        if err or not wire.startswith(b'tersus-ast 2 parsed\n') or b'\nroot ' not in wire or not wire.endswith(b'\n'):
             raise RuntimeError(f'{name}: unexpected parser output: {wire[:120]!r}, {err!r}')
+        if source == fixture and wire != golden:
+            raise RuntimeError(f'expected {golden!r}, got {wire!r}')
+        if run([exe, source, 'print']) != (wire, b''):
+            raise RuntimeError(f'{name}: printAst bytes differ from the buffer')
         if run([exe, source, 'read'], wire) != (b'', b''):
             raise RuntimeError(f'{name}: unexpected output from streaming reader')
         print(f'{name}: parse / AST buffer / stream agree', flush=True)
-    # A reader ignoring stdin or merely accepting any valid AST must fail here.
-    run([exe, b'return 42;', 'read'], wire, status=6)
-    run([exe, b'return 42;', 'read'], b'not an AST\n', status=5)
-    run([exe, b'return (;'], status=2)
+    # Same tree shape, different identifier: a reader must preserve the name.
+    run([exe, fixture, 'read'], golden.replace(b'sentinel', b'other'), status=6)
+    run([exe, fixture, 'read'], b'not an AST\n', status=5)
+    run([exe, b'return (;', 'buffer'], status=2)
 
 
 def main():
