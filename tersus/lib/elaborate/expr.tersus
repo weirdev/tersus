@@ -401,16 +401,18 @@ fn sameTypeIgnoringLifetimes(st: &St, a0: Int, b0: Int, depth: Int) -> Bool ~ {
     xa = tyAt(st, a);
     xb = tyAt(st, b);
     if xa.kind != xb.kind { return false; };
-    if xa.kind = TyKind::Int || xa.kind = TyKind::Byte || xa.kind = TyKind::Bool { return true; };
-    if xa.kind = TyKind::Word || xa.kind = TyKind::Float { return xa.flag = xb.flag && xa.n = xb.n; };
-    if xa.kind = TyKind::Ref || xa.kind = TyKind::MutRef {
-        if size(&xa.args) = 0 || size(&xb.args) = 0 { return false; };
-        return sameTypeIgnoringLifetimes(st, nth(&xa.args, 0), nth(&xb.args, 0), depth + 1);
+    match xa.kind {
+        TyKind::Int | TyKind::Byte | TyKind::Bool | TyKind::LifetimeScoped | TyKind::LifetimeStatic | TyKind::LifetimeParam | TyKind::LifetimeVar => { return true; },
+        TyKind::Word | TyKind::Float => { return xa.flag = xb.flag && xa.n = xb.n; },
+        TyKind::Ref | TyKind::MutRef => {
+            if size(&xa.args) = 0 || size(&xb.args) = 0 { return false; };
+            return sameTypeIgnoringLifetimes(st, nth(&xa.args, 0), nth(&xb.args, 0), depth + 1);
+        },
+        TyKind::RegionLocal => { return xa.name = xb.name && xa.n = xb.n; },
+        TyKind::Param | TyKind::Variant | TyKind::SizeParam | TyKind::RegionSystem | TyKind::RegionParam => { return xa.name = xb.name; },
+        TyKind::SizeConst => { return xa.n = xb.n; },
+        _ => { },
     };
-    if xa.kind = TyKind::RegionLocal { return xa.name = xb.name && xa.n = xb.n; };
-    if xa.kind = TyKind::Param || xa.kind = TyKind::Variant || xa.kind = TyKind::SizeParam || xa.kind = TyKind::RegionSystem || xa.kind = TyKind::RegionParam { return xa.name = xb.name; };
-    if xa.kind = TyKind::SizeConst { return xa.n = xb.n; };
-    if isLifetimeKind(xa.kind) { return true; };
     if xa.name != xb.name || size(&xa.args) != size(&xb.args) { return false; };
     if xa.kind = TyKind::Proj && xa.types != xb.types { return false; };
     for i in 0..size(&xa.args) {
@@ -456,8 +458,15 @@ fn tyContainsMutRef(st: &St, t0: Int, depth: Int) -> Bool ~ {
     if depth > 16 || t0 < 0 { return true; };
     r = resolve(st, t0);
     x = tyAt(st, r);
-    if x.kind = TyKind::MutRef { return true; };
-    if x.kind = TyKind::Int || x.kind = TyKind::Byte || x.kind = TyKind::Bool || x.kind = TyKind::Word || x.kind = TyKind::Addr || x.kind = TyKind::Param || x.kind = TyKind::Forall || x.kind = TyKind::Fn || x.kind = TyKind::Closure || x.kind = TyKind::Float || isNonTypeKind(x.kind) { return false; };
+    match x.kind {
+        TyKind::MutRef => { return true; },
+        TyKind::Int | TyKind::Byte | TyKind::Bool | TyKind::Word | TyKind::Addr | TyKind::Param | TyKind::Forall | TyKind::Fn | TyKind::Closure | TyKind::Float
+        | TyKind::SizeConst | TyKind::SizeParam | TyKind::SizeVar | TyKind::SizeAssoc
+        | TyKind::RegionSystem | TyKind::RegionParam | TyKind::RegionLocal | TyKind::RegionVar | TyKind::RegionKind
+        | TyKind::LifetimeScoped | TyKind::LifetimeStatic | TyKind::LifetimeParam | TyKind::LifetimeVar
+        | TyKind::IfaceParam | TyKind::IfaceTrait | TyKind::IfaceVar => { return false; },
+        _ => { },
+    };
     for a in &x.args {
         if !isNonTypeKind(kindOf(st, a)) && tyContainsMutRef(st, a, depth + 1) { return true; };
     };
@@ -477,6 +486,139 @@ fn tyContainsMutRef(st: &St, t0: Int, depth: Int) -> Bool ~ {
     };
     return false;
 };
+fn resolveRebindTarget(st: St, srcTy: Int, tyNode: Int) -> St ~ {
+    tc = codecTypeAt(&st.nodes, tyNode);
+    wanted = 0 - 1;
+    err = String::new();
+    // Handle `r as 'b` single-lifetime shorthand (`$lt_only<'b>`)
+    if tc is Type::TNamed && (tc as Type::TNamed).base.eqStr("$lt_only") {
+        ltArgs = (tc as Type::TNamed).args;
+        if size(&ltArgs) != 1 { err = String::fromStr("invalid lifetime rebind target"); }
+        else {
+            ltArg0 = get(&ltArgs, 0);
+            if !(ltArg0 is GenericArg::LifetimeArg) { err = String::fromStr("invalid lifetime rebind target"); }
+            else {
+                ltC = (ltArg0 as GenericArg::LifetimeArg).lt;
+                if ltC is Lifetime::LStatic { st = lStatic(st); }
+                else if ltC is Lifetime::LParam { st = lParam(st, clone((ltC as Lifetime::LParam).name)); }
+                else { err = String::fromStr("cannot rebind to anonymous lifetime '_"); };
+                if size(&err.bytes) = 0 {
+                    newLt = st.ty;
+                    sx = tyAt(&st, resolve(&st, srcTy));
+                    if sx.kind = TyKind::MutRef && size(&sx.args) >= 1 {
+                        if ltC is Lifetime::LStatic { err = String::fromStr("&mut references do not support 'static lifetimes"); }
+                        else {
+                            dAtRM = addTyIn(&mut st, Ty { kind: TyKind::MutRef, name: String::new(), args: [nth(&sx.args, 0), newLt], n: 0, flag: false, sizes: [], types: [] });
+                            wanted = st.ty;
+                        };
+                    } else if sx.kind = TyKind::Ref && size(&sx.args) >= 1 {
+                        dAtR = addTyIn(&mut st, Ty { kind: TyKind::Ref, name: String::new(), args: [nth(&sx.args, 0), newLt], n: 0, flag: false, sizes: [], types: [] });
+                        wanted = st.ty;
+                    } else if sx.kind = TyKind::Named || sx.kind = TyKind::Proj {
+                        ltCount = 0;
+                        ltPos = 0 - 1;
+                        for ai in 0..size(&sx.args) {
+                            if isLifetime(&st, get(&sx.args, ai)) { ltCount = ltCount + 1; ltPos = ai; };
+                        };
+                        if ltCount != 1 {
+                            err = catSStr(catStrS("cannot use shorthand `as 'lt` on ", render(&st, srcTy)), ": write the full target type (e.g. `as PairView<'c, 'd>`)");
+                        } else {
+                            let newArgs: List<Int> = [];
+                            for ai2 in 0..size(&sx.args) {
+                                if ai2 = ltPos { newArgs.push(newLt); } else { newArgs.push(get(&sx.args, ai2)); };
+                            };
+                            sx.args = newArgs;
+                            dAtR2 = addTyIn(&mut st, sx);
+                            wanted = st.ty;
+                        };
+                    } else {
+                        err = catStrS("lifetime rebind requires a reference or lifetime-carrying view type, got ", render(&st, srcTy));
+                    };
+                };
+            };
+        };
+    } else if tc is Type::TRef {
+        trRef = tc as Type::TRef;
+        trInner = Box::unbox(clone(trRef.inner));
+        if trInner is Type::TNamed && (trInner as Type::TNamed).base.eqStr("$infer") {
+            sxI = tyAt(&st, resolve(&st, srcTy));
+            if sxI.kind != TyKind::Ref || size(&sxI.args) < 1 {
+                err = catStrS("cannot rebind non-shared-reference value to `&'lt _`, got ", render(&st, srcTy));
+            } else {
+                ltCI = trRef.lt;
+                if ltCI is Lifetime::LStatic { st = lStatic(st); }
+                else if ltCI is Lifetime::LParam { st = lParam(st, clone((ltCI as Lifetime::LParam).name)); }
+                else { err = String::fromStr("cannot rebind to anonymous lifetime '_"); };
+                if size(&err.bytes) = 0 {
+                    ltTyI = st.ty;
+                    innerArgI = nth(&sxI.args, 0);
+                    dAtRI = addTyIn(&mut st, Ty { kind: TyKind::Ref, name: String::new(), args: [innerArgI, ltTyI], n: 0, flag: false, sizes: [], types: [] });
+                    wanted = st.ty;
+                };
+            };
+        } else {
+            wanted = fromCodec(&mut st, &tc);
+        };
+    } else if tc is Type::TMutRef {
+        tmRef = tc as Type::TMutRef;
+        if tmRef.lt is Lifetime::LStatic {
+            err = String::fromStr("&mut references do not support 'static lifetimes");
+        } else {
+            tmInner = Box::unbox(clone(tmRef.inner));
+            if tmInner is Type::TNamed && (tmInner as Type::TNamed).base.eqStr("$infer") {
+                sxIM = tyAt(&st, resolve(&st, srcTy));
+                if sxIM.kind != TyKind::MutRef || size(&sxIM.args) < 1 {
+                    err = catStrS("cannot rebind non-mutable-reference value to `&'lt mut _`, got ", render(&st, srcTy));
+                } else {
+                    ltCIM = tmRef.lt;
+                    if ltCIM is Lifetime::LParam { st = lParam(st, clone((ltCIM as Lifetime::LParam).name)); }
+                    else { err = String::fromStr("cannot rebind &mut to anonymous lifetime '_"); };
+                    if size(&err.bytes) = 0 {
+                        ltTyIM = st.ty;
+                        innerArgIM = nth(&sxIM.args, 0);
+                        dAtRIM = addTyIn(&mut st, Ty { kind: TyKind::MutRef, name: String::new(), args: [innerArgIM, ltTyIM], n: 0, flag: false, sizes: [], types: [] });
+                        wanted = st.ty;
+                    };
+                };
+            } else {
+                wanted = fromCodec(&mut st, &tc);
+            };
+        };
+    } else {
+        wanted = fromCodec(&mut st, &tc);
+    };
+    if size(&err.bytes) > 0 { return typeError(st, err); };
+    st.ty = wanted;
+    return st;
+};
+fn validateRebindTarget(st: &St, srcTy: Int, wanted: Int) -> String ~ {
+    srcX0 = tyAt(st, resolve(st, srcTy));
+    wantX0 = tyAt(st, resolve(st, wanted));
+    isTopMutRebind = srcX0.kind = TyKind::MutRef && wantX0.kind = TyKind::MutRef && size(&srcX0.args) >= 1 && size(&wantX0.args) >= 1;
+    if isTopMutRebind {
+        if tyContainsMutRef(st, nth(&srcX0.args, 0), 0) || tyContainsMutRef(st, nth(&wantX0.args, 0), 0) {
+            return String::fromStr("nested mutable lifetime rebinding is not supported");
+        };
+    } else if tyContainsMutRef(st, srcTy, 0) || tyContainsMutRef(st, wanted, 0) {
+        return String::fromStr("mutable lifetime rebinding inside compound types is not supported; rebind a top-level `&'a mut T` directly");
+    };
+    if tyHasScopedLifetime(st, wanted, 0) {
+        return String::fromStr("cannot rebind to anonymous lifetime '_; write an explicit named lifetime or 'static");
+    };
+    usedTargetLts = collectLifetimesInTy(st, wanted, [], 0);
+    for ult in &usedTargetLts {
+        if !ult.eqStr("'static") && indexIn(&st.lifetimeScope, ult) < 0 {
+            return catStrS("undeclared lifetime in lifetime rebind: ", clone(ult));
+        };
+    };
+    if !sameTypeIgnoringLifetimes(st, srcTy, wanted, 0) {
+        return catStrings(catStrings(catStrS("lifetime rebind target ", render(st, wanted)), catStrS(" does not match source type ", render(st, srcTy))), String::fromStr(" (only lifetimes may change)"));
+    };
+    if !rebindTargetCovariantOk(st, srcTy, wanted, 0) {
+        return catStrS("lifetime rebind target is not covariant in its rebound lifetime(s): ", render(st, wanted));
+    };
+    return String::new();
+};
 fn inferRebind(st: St, innerExpr: Int, tyNode: Int) -> St ~ {
     st = inferExpr(st, innerExpr);
     if st.status != 0 { return st; };
@@ -487,92 +629,9 @@ fn inferRebind(st: St, innerExpr: Int, tyNode: Int) -> St ~ {
         if st.status != 0 { return st; };
         srcTy = st.ty;
     };
-    tc = codecTypeAt(&st.nodes, tyNode);
-    wanted = 0 - 1;
-    // Handle `r as 'b` single-lifetime shorthand (`$lt_only<'b>`)
-    if tc is Type::TNamed && (tc as Type::TNamed).base.eqStr("$lt_only") {
-        ltArgs = (tc as Type::TNamed).args;
-        if size(&ltArgs) != 1 { return typeError(st, String::fromStr("invalid lifetime rebind target")); };
-        ltArg0 = get(&ltArgs, 0);
-        if !(ltArg0 is GenericArg::LifetimeArg) { return typeError(st, String::fromStr("invalid lifetime rebind target")); };
-        ltC = (ltArg0 as GenericArg::LifetimeArg).lt;
-        if ltC is Lifetime::LStatic { st = lStatic(st); }
-        else if ltC is Lifetime::LParam { st = lParam(st, clone((ltC as Lifetime::LParam).name)); }
-        else { return typeError(st, String::fromStr("cannot rebind to anonymous lifetime '_")); };
-        newLt = st.ty;
-        sx = tyAt(&st, resolve(&st, srcTy));
-        if sx.kind = TyKind::MutRef && size(&sx.args) >= 1 {
-            if ltC is Lifetime::LStatic {
-                return typeError(st, String::fromStr("&mut references do not support 'static lifetimes"));
-            };
-            dAtRM = addTyIn(&mut st, Ty { kind: TyKind::MutRef, name: String::new(), args: [nth(&sx.args, 0), newLt], n: 0, flag: false, sizes: [], types: [] });
-            wanted = st.ty;
-        } else if sx.kind = TyKind::Ref && size(&sx.args) >= 1 {
-            dAtR = addTyIn(&mut st, Ty { kind: TyKind::Ref, name: String::new(), args: [nth(&sx.args, 0), newLt], n: 0, flag: false, sizes: [], types: [] });
-            wanted = st.ty;
-        } else if sx.kind = TyKind::Named || sx.kind = TyKind::Proj {
-            ltCount = 0;
-            ltPos = 0 - 1;
-            for ai in 0..size(&sx.args) {
-                if isLifetime(&st, get(&sx.args, ai)) { ltCount = ltCount + 1; ltPos = ai; };
-            };
-            if ltCount != 1 {
-                return typeError(st, catSStr(catStrS("cannot use shorthand `as 'lt` on ", render(&st, srcTy)), ": write the full target type (e.g. `as PairView<'c, 'd>`)"));
-            };
-            let newArgs: List<Int> = [];
-            for ai2 in 0..size(&sx.args) {
-                if ai2 = ltPos { newArgs.push(newLt); } else { newArgs.push(get(&sx.args, ai2)); };
-            };
-            dAtR2 = addTyIn(&mut st, Ty { args: newArgs, ..sx });
-            wanted = st.ty;
-        } else {
-            return typeError(st, catStrS("lifetime rebind requires a reference or lifetime-carrying view type, got ", render(&st, srcTy)));
-        };
-    } else if tc is Type::TRef {
-        trRef = tc as Type::TRef;
-        trInner = Box::unbox(clone(trRef.inner));
-        if trInner is Type::TNamed && (trInner as Type::TNamed).base.eqStr("$infer") {
-            // Handle `r as &'b _` wildcard inner-type inference
-            sxI = tyAt(&st, resolve(&st, srcTy));
-            if sxI.kind != TyKind::Ref || size(&sxI.args) < 1 {
-                return typeError(st, catStrS("cannot rebind non-shared-reference value to `&'lt _`, got ", render(&st, srcTy)));
-            };
-            ltCI = trRef.lt;
-            if ltCI is Lifetime::LStatic { st = lStatic(st); }
-            else if ltCI is Lifetime::LParam { st = lParam(st, clone((ltCI as Lifetime::LParam).name)); }
-            else { return typeError(st, String::fromStr("cannot rebind to anonymous lifetime '_")); };
-            ltTyI = st.ty;
-            innerArgI = nth(&sxI.args, 0);
-            dAtRI = addTyIn(&mut st, Ty { kind: TyKind::Ref, name: String::new(), args: [innerArgI, ltTyI], n: 0, flag: false, sizes: [], types: [] });
-            wanted = st.ty;
-        } else {
-            wanted = fromCodec(&mut st, &tc);
-        };
-    } else if tc is Type::TMutRef {
-        tmRef = tc as Type::TMutRef;
-        if tmRef.lt is Lifetime::LStatic {
-            return typeError(st, String::fromStr("&mut references do not support 'static lifetimes"));
-        };
-        tmInner = Box::unbox(clone(tmRef.inner));
-        if tmInner is Type::TNamed && (tmInner as Type::TNamed).base.eqStr("$infer") {
-            // Handle `r as &'b mut _` wildcard inner-type inference
-            sxIM = tyAt(&st, resolve(&st, srcTy));
-            if sxIM.kind != TyKind::MutRef || size(&sxIM.args) < 1 {
-                return typeError(st, catStrS("cannot rebind non-mutable-reference value to `&'lt mut _`, got ", render(&st, srcTy)));
-            };
-            ltCIM = tmRef.lt;
-            if ltCIM is Lifetime::LParam { st = lParam(st, clone((ltCIM as Lifetime::LParam).name)); }
-            else { return typeError(st, String::fromStr("cannot rebind &mut to anonymous lifetime '_")); };
-            ltTyIM = st.ty;
-            innerArgIM = nth(&sxIM.args, 0);
-            dAtRIM = addTyIn(&mut st, Ty { kind: TyKind::MutRef, name: String::new(), args: [innerArgIM, ltTyIM], n: 0, flag: false, sizes: [], types: [] });
-            wanted = st.ty;
-        } else {
-            wanted = fromCodec(&mut st, &tc);
-        };
-    } else {
-        wanted = fromCodec(&mut st, &tc);
-    };
+    st = resolveRebindTarget(st, srcTy, tyNode);
+    if st.status != 0 { return st; };
+    wanted = st.ty;
     st = checkType(st, wanted);
     if st.status != 0 { return st; };
     if st.hasProjections {
@@ -580,31 +639,8 @@ fn inferRebind(st: St, innerExpr: Int, tyNode: Int) -> St ~ {
         if st.status != 0 { return st; };
         wanted = st.ty;
     };
-    srcX0 = tyAt(&st, resolve(&st, srcTy));
-    wantX0 = tyAt(&st, resolve(&st, wanted));
-    isTopMutRebind = srcX0.kind = TyKind::MutRef && wantX0.kind = TyKind::MutRef && size(&srcX0.args) >= 1 && size(&wantX0.args) >= 1;
-    if isTopMutRebind {
-        if tyContainsMutRef(&st, nth(&srcX0.args, 0), 0) || tyContainsMutRef(&st, nth(&wantX0.args, 0), 0) {
-            return typeError(st, String::fromStr("nested mutable lifetime rebinding is not supported"));
-        };
-    } else if tyContainsMutRef(&st, srcTy, 0) || tyContainsMutRef(&st, wanted, 0) {
-        return typeError(st, String::fromStr("mutable lifetime rebinding inside compound types is not supported; rebind a top-level `&'a mut T` directly"));
-    };
-    if tyHasScopedLifetime(&st, wanted, 0) {
-        return typeError(st, String::fromStr("cannot rebind to anonymous lifetime '_; write an explicit named lifetime or 'static"));
-    };
-    usedTargetLts = collectLifetimesInTy(&st, wanted, [], 0);
-    for ult in &usedTargetLts {
-        if !ult.eqStr("'static") && indexIn(&st.lifetimeScope, ult) < 0 {
-            return typeError(st, catStrS("undeclared lifetime in lifetime rebind: ", clone(ult)));
-        };
-    };
-    if !sameTypeIgnoringLifetimes(&st, srcTy, wanted, 0) {
-        return typeError(st, catStrings(catStrings(catStrS("lifetime rebind target ", render(&st, wanted)), catStrS(" does not match source type ", render(&st, srcTy))), String::fromStr(" (only lifetimes may change)")));
-    };
-    if !rebindTargetCovariantOk(&st, srcTy, wanted, 0) {
-        return typeError(st, catStrS("lifetime rebind target is not covariant in its rebound lifetime(s): ", render(&st, wanted)));
-    };
+    rebindErr = validateRebindTarget(&st, srcTy, wanted);
+    if size(&rebindErr.bytes) > 0 { return typeError(st, rebindErr); };
     slotRes = expandPhysicalRefSlotsTopMut(&st, wanted);
     if !slotRes.ok || size(&slotRes.slots) = 0 {
         return typeError(st, catStrS("lifetime rebind is not supported for this type layout (requires 1..4 covariant shared reference/view slots or a top-level `&'a mut T`): ", render(&st, wanted)));
@@ -1951,7 +1987,7 @@ fn substResultPackTy(st: St, t: Int, results: &List<String>, suffix: &String) ->
         newArgs.push(st.ty);
     };
     if !changed { return withTy(st, r); };
-    dAt9 = addTyIn(&mut st, Ty { args: newArgs, ..x }); return st;
+    x.args = newArgs; dAt9 = addTyIn(&mut st, x); return st;
 };
 fn elementTypeNamedAs(st: St, name: String, text: String) -> St ~ {
     dAt9 = addTyIn(&mut st, Ty { kind: TyKind::Param, name: clone(name), args: [], n: 0, flag: false, sizes: [], types: [] });
@@ -2942,20 +2978,23 @@ fn permissionType(st: St, key: &String, t0: Int) -> St ~ {
     dP4v62 = zonk(&mut st, inner);
     inner = st.ty;
     ik = kindOf(st, inner);
-    if ik = TyKind::Block { st.ok = true; return st; };
-    if ik = TyKind::Uninit { stu5 = key.eqStr("BlockFilled") || key.eqStr("BlockContents"); st.ok = stu5; return st; };
-    if ik = TyKind::Named {
-        nm = tyAt(st, inner).name;
-        if protocolIs(&st, "CellPerm", &nm) {
-            stu6 = key.eqStr("CellId") || key.eqStr("BlockFrac") || key.eqStr("BlockFull") || key.eqStr("BlockContents"); st.ok = stu6; return st;
-        };
-        if protocolIs(&st, "RawCell", &nm) {
-            stu7 = key.eqStr("CellId"); st.ok = stu7; return st;
-        };
-        dw = protocolName(&st, "DynSharedWitness");
-        if size(dw.bytes) > 0 && nm = dw {
-            stu8 = key.eqStr("WitnessAddr") || key.eqStr("WitnessTable"); st.ok = stu8; return st;
-        };
+    match ik {
+        TyKind::Block => { st.ok = true; return st; },
+        TyKind::Uninit => { stu5 = key.eqStr("BlockFilled") || key.eqStr("BlockContents"); st.ok = stu5; return st; },
+        TyKind::Named => {
+            nm = tyAt(st, inner).name;
+            if protocolIs(&st, "CellPerm", &nm) {
+                stu6 = key.eqStr("CellId") || key.eqStr("BlockFrac") || key.eqStr("BlockFull") || key.eqStr("BlockContents"); st.ok = stu6; return st;
+            };
+            if protocolIs(&st, "RawCell", &nm) {
+                stu7 = key.eqStr("CellId"); st.ok = stu7; return st;
+            };
+            dw = protocolName(&st, "DynSharedWitness");
+            if size(dw.bytes) > 0 && nm = dw {
+                stu8 = key.eqStr("WitnessAddr") || key.eqStr("WitnessTable"); st.ok = stu8; return st;
+            };
+        },
+        _ => { },
     };
     st.ok = false; return st;
 };
@@ -4151,11 +4190,14 @@ fn derefOwner(st: St, t0: Int) -> St ~ {
 };
 fn mentionsRegionParam(st: &St, t: Int) -> Bool ~ {
     x = tyAt(st, resolve(st, t));
-    if x.kind = TyKind::RegionParam { return true; };
-    if x.kind = TyKind::Named || x.kind = TyKind::Array || x.kind = TyKind::Fn || x.kind = TyKind::Tuple || x.kind = TyKind::Addr || x.kind = TyKind::Block || x.kind = TyKind::Uninit || x.kind = TyKind::Ref || x.kind = TyKind::MutRef {
-        for a in x.args { if mentionsRegionParam(st, a) { return true; }; };
+    match x.kind {
+        TyKind::RegionParam => { return true; },
+        TyKind::Named | TyKind::Array | TyKind::Fn | TyKind::Tuple | TyKind::Addr | TyKind::Block | TyKind::Uninit | TyKind::Ref | TyKind::MutRef => {
+            for a in x.args { if mentionsRegionParam(st, a) { return true; }; };
+            return false;
+        },
+        _ => { return false; },
     };
-    return false;
 };
 fn invariantCtorError(st: &St, base: &String) -> String ~ {
     if typeHasLocalInvAttr(st, base) {
@@ -4414,7 +4456,7 @@ fn rebrandSelfRegion(st: St, t: Int, reg: Int) -> St ~ {
         };
     };
     if !changed { return withTy(st, r); };
-    dAt9 = addTyIn(&mut st, Ty { args: args, ..x }); return st;
+    x.args = args; dAt9 = addTyIn(&mut st, x); return st;
 };
 fn regionMethodCall(st: St, rname: String, method: String, args: &List<Int>) -> St ~ {
     allocTrait = protocolName(&st, "Allocator");
@@ -4868,18 +4910,20 @@ fn cloneCall(st: St, args: &List<Int>) -> St ~ {
     dP4v164 = zonk(&mut st, xt);
     xtz = st.ty;
     k = kindOf(st, xtz);
-    if k = TyKind::Block { st = requireMarker(st, String::fromStr("Clone"), xt); st.te = x; return st; };
-    if k = TyKind::Uninit {
-        st = ownsHeap(st, argAt(st, xtz, 0));
-        if st.status != 0 { return st; };
-        if st.ok { st = requireMarker(st, String::fromStr("Clone"), xt); st.te = x; return st; };
-        return cloneWrap(st, x, xt);
-    };
-    // (a word, an address, a function and a reference are their own copy)
-    if k = TyKind::Int || k = TyKind::Byte || k = TyKind::Bool || k = TyKind::Word || k = TyKind::Addr || k = TyKind::Fn || k = TyKind::Ref || k = TyKind::MutRef || k = TyKind::Float { st.te = x; return st; };
-    if k = TyKind::Named {
-        dwProvC = protocolName(&st, "DynSharedWitness");
-        if size(&dwProvC.bytes) > 0 && tyAt(&st, xtz).name = dwProvC { st.te = x; return st; };
+    match k {
+        TyKind::Block => { st = requireMarker(st, String::fromStr("Clone"), xt); st.te = x; return st; },
+        TyKind::Uninit => {
+            st = ownsHeap(st, argAt(st, xtz, 0));
+            if st.status != 0 { return st; };
+            if st.ok { st = requireMarker(st, String::fromStr("Clone"), xt); st.te = x; return st; };
+            return cloneWrap(st, x, xt);
+        },
+        TyKind::Int | TyKind::Byte | TyKind::Bool | TyKind::Word | TyKind::Addr | TyKind::Fn | TyKind::Ref | TyKind::MutRef | TyKind::Float => { st.te = x; return st; },
+        TyKind::Named => {
+            dwProvC = protocolName(&st, "DynSharedWitness");
+            if size(&dwProvC.bytes) > 0 && tyAt(&st, xtz).name = dwProvC { st.te = x; return st; };
+        },
+        _ => { },
     };
     if k = TyKind::Param || k = TyKind::Var || mentionsParameter(st, xtz) {
         uncloned = unclonedParameter(&st, xtz);
@@ -5914,12 +5958,15 @@ fn isExpanding(st: &St, scope: &List<String>, t: Int) -> Bool ~ {
 };
 fn usesParam(st: &St, scope: &List<String>, t: Int) -> Bool ~ {
     x = tyAt(st, resolve(st, t));
-    if x.kind = TyKind::Param { return indexIn(scope, &x.name) >= 0; };
-    if x.kind = TyKind::Array { return usesParam(st, scope, nth(&x.args, 0)); };
-    if x.kind = TyKind::Named || x.kind = TyKind::Fn || x.kind = TyKind::Tuple || x.kind = TyKind::Addr || x.kind = TyKind::Block || x.kind = TyKind::Uninit || x.kind = TyKind::Ref || x.kind = TyKind::MutRef {
-        for a in x.args { if !isSize(st, a) && usesParam(st, scope, a) { return true; }; };
+    match x.kind {
+        TyKind::Param => { return indexIn(scope, &x.name) >= 0; },
+        TyKind::Array => { return usesParam(st, scope, nth(&x.args, 0)); },
+        TyKind::Named | TyKind::Fn | TyKind::Tuple | TyKind::Addr | TyKind::Block | TyKind::Uninit | TyKind::Ref | TyKind::MutRef => {
+            for a in x.args { if !isSize(st, a) && usesParam(st, scope, a) { return true; }; };
+            return false;
+        },
+        _ => { return false; },
     };
-    return false;
 };
 fn isCloneImplFn(st: &St, name: &String) -> Bool ~ {
     cloneProto = protocolStr(st, "Clone");
@@ -5956,77 +6003,81 @@ fn implementsMarkerIn(st: St, marker: String, t0: Int, seen: &HashSet<String>) -
     dP4v213 = zonk(&mut st, t0);
     t = st.ty;
     x = tyAt(st, t);
-    if x.kind = TyKind::Int || x.kind = TyKind::Byte || x.kind = TyKind::Bool || x.kind = TyKind::Word || x.kind = TyKind::Fn || x.kind = TyKind::Var || x.kind = TyKind::Addr || x.kind = TyKind::Float { st.ok = true; return st; };
-    if x.kind = TyKind::Ref && (cloning || protocolIs(&st, "Copy", &marker)) { st.ok = true; return st; };
-    if x.kind = TyKind::Named && (cloning || protocolIs(&st, "Copy", &marker)) {
-        dwProvM = protocolName(&st, "DynSharedWitness");
-        if size(&dwProvM.bytes) > 0 && x.name = dwProvM { st.ok = true; return st; };
-    };
-    if x.kind = TyKind::Ref { return implementsMarkerIn(st, marker, nth(&x.args, 0), seen); };
-    if x.kind = TyKind::Param && cloning && st.defChecking {
-        allClone = parametersClone(&st, t);
-        st.ok = allClone; return st;
-    };
-    if x.kind = TyKind::Param {
-        if st.defChecking {
-            po = parameterOwner(&x.name);
-            if st.impls.contains(StrPair { a: marker.asStr(), b: po.asStr() }) { st.ok = true; return st; };
-        };
-        if !st.defChecking {
-            for ab in &st.activeBounds {
-                if ab.p = x.name && (ab.n = marker || (cloning && protocolIs(&st, "Copy", &ab.n))) { st.ok = true; return st; };
+    match x.kind {
+        TyKind::Int | TyKind::Byte | TyKind::Bool | TyKind::Word | TyKind::Fn | TyKind::Var | TyKind::Addr | TyKind::Float => { st.ok = true; return st; },
+        TyKind::Ref => {
+            if cloning || protocolIs(&st, "Copy", &marker) { st.ok = true; return st; };
+            return implementsMarkerIn(st, marker, nth(&x.args, 0), seen);
+        },
+        TyKind::Param => {
+            if cloning && st.defChecking {
+                allClone = parametersClone(&st, t);
+                st.ok = allClone; return st;
             };
-        };
-        st.ok = false; return st;
-    };
-    if x.kind = TyKind::Proj {
-        pk = projOwnerKey(&st, t);
-        if st.defChecking && st.impls.contains(StrPair { a: marker.asStr(), b: pk.asStr() }) { st.ok = true; return st; };
-        if !st.defChecking {
-            for ab in &st.activeBounds {
-                if ab.p = pk && (ab.n = marker || (cloning && protocolIs(&st, "Copy", &ab.n))) { st.ok = true; return st; };
+            if st.defChecking {
+                po = parameterOwner(&x.name);
+                if st.impls.contains(StrPair { a: marker.asStr(), b: po.asStr() }) { st.ok = true; return st; };
             };
-        };
-        st.ok = false; return st;
-    };
-    if x.kind = TyKind::Array { return implementsMarkerIn(st, marker, nth(&x.args, 0), seen); };
-    if x.kind = TyKind::Block { st.ok = false; return st; };
-    if x.kind = TyKind::Uninit {
-        st = ownsHeap(st, nth(&x.args, 0));
-        if st.ok { st.ok = false; return st; };
-        return implementsMarkerIn(st, marker, nth(&x.args, 0), seen);
-    };
-    if x.kind = TyKind::Named && x.name.eqStr("Self") { st.ok = cloning; return st; };
-    if x.kind = TyKind::Tuple {
-        for a in x.args {
-            st = implementsMarkerIn(st, clone(marker), a, seen);
-            if !st.ok { return st; };
-        };
-        st.ok = true; return st;
-    };
-    if x.kind = TyKind::Named {
-        st = ensureInstance(st, t);
-        if st.status != 0 { return st; };
-        return declaredMarker(st, marker, seen, t, instanceName(st, t));
-    };
-    if x.kind = TyKind::Variant {
-        owner = String::new();
-        ownerTy = 0 - 1;
-        crIm = ctorInfoRef(&st, &x.name);
-        if crIm is Option::Some {
-            ciIm = (crIm as Option::Some).value;
-            owner = clone((*ciIm).owner);
-            ownerTy = (*ciIm).ownerTy;
-        } else {
-            st = ctorInfo(st, &x.name);
+            if !st.defChecking {
+                for ab in &st.activeBounds {
+                    if ab.p = x.name && (ab.n = marker || (cloning && protocolIs(&st, "Copy", &ab.n))) { st.ok = true; return st; };
+                };
+            };
+            st.ok = false; return st;
+        },
+        TyKind::Proj => {
+            pk = projOwnerKey(&st, t);
+            if st.defChecking && st.impls.contains(StrPair { a: marker.asStr(), b: pk.asStr() }) { st.ok = true; return st; };
+            if !st.defChecking {
+                for ab in &st.activeBounds {
+                    if ab.p = pk && (ab.n = marker || (cloning && protocolIs(&st, "Copy", &ab.n))) { st.ok = true; return st; };
+                };
+            };
+            st.ok = false; return st;
+        },
+        TyKind::Array => { return implementsMarkerIn(st, marker, nth(&x.args, 0), seen); },
+        TyKind::Block => { st.ok = false; return st; },
+        TyKind::Uninit => {
+            st = ownsHeap(st, nth(&x.args, 0));
+            if st.ok { st.ok = false; return st; };
+            return implementsMarkerIn(st, marker, nth(&x.args, 0), seen);
+        },
+        TyKind::Tuple => {
+            for a in x.args {
+                st = implementsMarkerIn(st, clone(marker), a, seen);
+                if !st.ok { return st; };
+            };
+            st.ok = true; return st;
+        },
+        TyKind::Named => {
+            if cloning || protocolIs(&st, "Copy", &marker) {
+                dwProvM = protocolName(&st, "DynSharedWitness");
+                if size(&dwProvM.bytes) > 0 && x.name = dwProvM { st.ok = true; return st; };
+            };
+            if x.name.eqStr("Self") { st.ok = cloning; return st; };
+            st = ensureInstance(st, t);
             if st.status != 0 { return st; };
-            owner = clone(st.ctor.owner);
-            ownerTy = st.ctor.ownerTy;
-        };
-        if ownerTy < 0 { st = namedTy(st, clone(owner), []); ownerTy = st.ty; };
-        return declaredMarker(st, marker, seen, ownerTy, owner);
+            return declaredMarker(st, marker, seen, t, instanceName(st, t));
+        },
+        TyKind::Variant => {
+            owner = String::new();
+            ownerTy = 0 - 1;
+            crIm = ctorInfoRef(&st, &x.name);
+            if crIm is Option::Some {
+                ciIm = (crIm as Option::Some).value;
+                owner = clone((*ciIm).owner);
+                ownerTy = (*ciIm).ownerTy;
+            } else {
+                st = ctorInfo(st, &x.name);
+                if st.status != 0 { return st; };
+                owner = clone(st.ctor.owner);
+                ownerTy = st.ctor.ownerTy;
+            };
+            if ownerTy < 0 { st = namedTy(st, clone(owner), []); ownerTy = st.ty; };
+            return declaredMarker(st, marker, seen, ownerTy, owner);
+        },
+        _ => { st.ok = false; return st; },
     };
-    st.ok = false; return st;
 };
 fn declaredMarker(st: St, marker: String, seen: &HashSet<String>, ownerTy: Int, name: String) -> St ~ {
     base = baseNameOf(&name);
