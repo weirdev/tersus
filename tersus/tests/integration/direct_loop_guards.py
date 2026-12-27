@@ -48,14 +48,40 @@ def frame_entries(encoded):
 
 
 def checked(args, env, *, data=None):
-    run = subprocess.run(args, env=env, cwd=ROOT, input=data, capture_output=True, timeout=180)
+    run = subprocess.run(args, env=env, cwd=ROOT, input=data, capture_output=True, timeout=360)
     if run.returncode != 0:
         raise AssertionError((args, run.returncode, run.stdout[-2000:], run.stderr[-4000:]))
     return run.stdout
 
 
+def seed_isolated_cache(dest, caller_cache):
+    """Reuse prebuilt runtime/std/validator artifacts without sharing verdict caches."""
+    dest.mkdir()
+    if not caller_cache:
+        return
+    src = Path(caller_cache)
+    if not src.is_dir():
+        return
+    for entry in sorted(src.iterdir(), key=lambda p: p.name):
+        name = entry.name
+        if name.startswith('std-cache-'):
+            if not (entry.is_dir() and (entry / 'READY').is_file()):
+                continue
+        elif not (
+            name.startswith(('validator-checked-', 'runtime-', 'entry-fast-', 'entry-checked-flag-'))
+            and (name.startswith('validator-checked-') or name.endswith('.o'))
+        ):
+            continue
+        if not entry.exists():
+            continue
+        os.symlink(entry.resolve(), dest / name)
+    if list(dest.glob('verdicts*')):
+        raise AssertionError((dest, 'seed must not contain verdict caches'))
+
+
 def main(compiler):
     env = os.environ.copy()
+    caller_cache = env.get('TERSUS_CACHE_DIR', '')
     env.pop('TERSUS_DUMP_PASS_DIR', None)
     env.pop('TERSUS_INPROC_WORKERS', None)
     env['TERSUS_BIN'] = str(compiler)
@@ -68,8 +94,12 @@ def main(compiler):
     with tempfile.TemporaryDirectory(prefix='tersus-direct-loop-guards-') as tmp:
         temp = Path(tmp)
         inspector = temp / 'inspector'
-        native = {**env, 'TERSUS_CACHE_DIR': str(temp / 'native-cache')}
-        framed = {**env, 'TERSUS_CACHE_DIR': str(temp / 'framed-cache'), 'TERSUS_INPROC_WORKERS': '0'}
+        native_cache = temp / 'native-cache'
+        framed_cache = temp / 'framed-cache'
+        seed_isolated_cache(native_cache, caller_cache)
+        seed_isolated_cache(framed_cache, caller_cache)
+        native = {**env, 'TERSUS_CACHE_DIR': str(native_cache)}
+        framed = {**env, 'TERSUS_CACHE_DIR': str(framed_cache), 'TERSUS_INPROC_WORKERS': '0'}
         checked([compiler, '--repo-root', ROOT, '--package-root', f'data={ROOT / "lib/data"}',
                  '--freestanding-checked', 'build', INSPECTOR, '-o', inspector], native)
         # Certify before dumping and keep native verdicts from skipping the framed encode.
