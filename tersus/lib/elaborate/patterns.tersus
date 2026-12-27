@@ -386,6 +386,104 @@ fn patOutOfRangeError(text: &String, k: IntKind) -> String ~ {
     return catStrings(catSStr(catStrS("pattern literal ", clone(*text)), " is out of range for "), catStrings(intKindName(k).toString(), dom));
 };
 
+struct ScalarPatOut { pub ok: Bool, pub lo: Int, pub hi: Int, pub kind: IntKind, pub isGhost: Bool, pub err: String, pub isInternal: Bool };
+fn validateScalarIntPat(
+    st: &St, t: Int, slotGhost: Bool, inGhostFn: Bool,
+    loText: &String, hiText: &String, isRange: Bool, isInclusive: Bool,
+    hasExplicitKind: Bool, explicitKindTag: Int
+) -> ScalarPatOut ~ {
+    failOut = ScalarPatOut { ok: false, lo: 0, hi: 0, kind: IntKind::I64, isGhost: false, err: String::new(), isInternal: false };
+    ty = tyAt(st, t);
+    scrutKindOpt = intKindOfTy(&ty);
+    if scrutKindOpt is Option::None {
+        patLabel = if hasExplicitKind {
+            ekO = intKindFromTag(explicitKindTag);
+            if ekO is Option::Some { intKindName((ekO as Option::Some).value).toString() } else { String::fromStr("Int") }
+        } else { String::fromStr("Int") };
+        failOut.err = if isRange {
+            catStrings(catSStr(catStrS("cannot match ", patLabel), " range pattern against "), render(st, t))
+        } else {
+            catStrings(catSStr(catStrS("cannot match ", patLabel), " pattern against "), render(st, t))
+        };
+        return failOut;
+    };
+    scrutKind = (scrutKindOpt as Option::Some).value;
+    if !isSupportedPatIntKind(scrutKind) {
+        failOut.err = catStrS("128-bit integer patterns are not supported for ", intKindName(scrutKind).toString());
+        return failOut;
+    };
+    if hasExplicitKind {
+        ekOpt = intKindFromTag(explicitKindTag);
+        if ekOpt is Option::None {
+            failOut.err = String::fromStr("invalid integer pattern kind tag");
+            failOut.isInternal = true;
+            return failOut;
+        };
+        ek = (ekOpt as Option::Some).value;
+        if !isSupportedPatIntKind(ek) {
+            failOut.err = catStrS("128-bit integer patterns are not supported for ", intKindName(ek).toString());
+            return failOut;
+        };
+        if ek != scrutKind {
+            failOut.err = if isRange {
+                catStrings(catSStr(catStrS("cannot match ", intKindName(ek).toString()), " range pattern against "), render(st, t))
+            } else {
+                catStrings(catSStr(catStrS("cannot match ", intKindName(ek).toString()), " pattern against "), render(st, t))
+            };
+            return failOut;
+        };
+    };
+    if !decimalInIntKindRange(loText, scrutKind) {
+        failOut.err = patOutOfRangeError(loText, scrutKind); return failOut;
+    };
+    if isRange && !decimalInIntKindRange(hiText, scrutKind) {
+        failOut.err = patOutOfRangeError(hiText, scrutKind); return failOut;
+    };
+    loOrd = 0;
+    hiOrd = 0;
+    if isUnsigned64Kind(scrutKind) {
+        loU = parseU64(loText);
+        if loU.out is Option::None { failOut.err = patOutOfRangeError(loText, scrutKind); return failOut; };
+        loOrd = u64ToOrdInt((loU.out as Option::Some).value);
+        if isRange {
+            hiU = parseU64(hiText);
+            if hiU.out is Option::None { failOut.err = patOutOfRangeError(hiText, scrutKind); return failOut; };
+            hiOrd = u64ToOrdInt((hiU.out as Option::Some).value);
+        } else { hiOrd = loOrd; };
+    } else {
+        loP = parseInt(loText);
+        if loP.out is Option::None { failOut.err = patOutOfRangeError(loText, scrutKind); return failOut; };
+        loOrd = (loP.out as Option::Some).value;
+        if isRange {
+            hiP = parseInt(hiText);
+            if hiP.out is Option::None { failOut.err = patOutOfRangeError(hiText, scrutKind); return failOut; };
+            hiOrd = (hiP.out as Option::Some).value;
+        } else { hiOrd = loOrd; };
+    };
+    cLo = loOrd;
+    cHi = hiOrd;
+    if isRange {
+        if isInclusive {
+            if loOrd > hiOrd {
+                failOut.err = catStrings(catSStr(catStrS("empty or inverted inclusive range pattern ", clone(*loText)), "..="), clone(*hiText));
+                return failOut;
+            };
+        } else {
+            if loOrd >= hiOrd {
+                failOut.err = String::fromStr("empty or inverted integer range pattern (expected lo < hi in lo..hi)");
+                return failOut;
+            };
+            cHi = hiOrd - 1;
+        };
+    };
+    hereGhost = slotGhost || isGhostTy(st, t);
+    if hereGhost && !inGhostFn {
+        failOut.err = String::fromStr("a ghost value cannot control runtime branching");
+        return failOut;
+    };
+    return ScalarPatOut { ok: true, lo: cLo, hi: cHi, kind: scrutKind, isGhost: hereGhost, err: String::new(), isInternal: false };
+};
+
 fn elaborateScalarIntPat(
     st: St, pool: &mut List<TPat>, rawSlotTy: Int, slotGhost: Bool, inGhostFn: Bool,
     loText: &String, hiText: &String, isRange: Bool, isInclusive: Bool,
@@ -397,108 +495,15 @@ fn elaborateScalarIntPat(
     st = resolveSlotType(st, rawSlotTy, 3, &empty);
     if st.status != 0 { st.nid = -1; return st; };
     t = st.ty;
-    ty = tyAt(&st, t);
-    scrutKindOpt = intKindOfTy(&ty);
-    if scrutKindOpt is Option::None {
-        patLabel = if hasExplicitKind {
-            ekO = intKindFromTag(explicitKindTag);
-            if ekO is Option::Some { intKindName((ekO as Option::Some).value).toString() } else { String::fromStr("Int") }
-        } else { String::fromStr("Int") };
-        msg = if isRange {
-            catStrings(catSStr(catStrS("cannot match ", patLabel), " range pattern against "), render(&st, t))
-        } else {
-            catStrings(catSStr(catStrS("cannot match ", patLabel), " pattern against "), render(&st, t))
-        };
-        st = typeError(st, msg); st.nid = -1; return st;
-    };
-    scrutKind = (scrutKindOpt as Option::Some).value;
-    if !isSupportedPatIntKind(scrutKind) {
-        st = typeError(st, catStrS("128-bit integer patterns are not supported for ", intKindName(scrutKind).toString()));
-        st.nid = -1; return st;
-    };
-    if hasExplicitKind {
-        ekOpt = intKindFromTag(explicitKindTag);
-        if ekOpt is Option::None {
-            st = fail(st, String::fromStr("invalid integer pattern kind tag"));
-            st.nid = -1; return st;
-        };
-        ek = (ekOpt as Option::Some).value;
-        if !isSupportedPatIntKind(ek) {
-            st = typeError(st, catStrS("128-bit integer patterns are not supported for ", intKindName(ek).toString()));
-            st.nid = -1; return st;
-        };
-        if ek != scrutKind {
-            msg = if isRange {
-                catStrings(catSStr(catStrS("cannot match ", intKindName(ek).toString()), " range pattern against "), render(&st, t))
-            } else {
-                catStrings(catSStr(catStrS("cannot match ", intKindName(ek).toString()), " pattern against "), render(&st, t))
-            };
-            st = typeError(st, msg); st.nid = -1; return st;
-        };
-    };
-    if !decimalInIntKindRange(loText, scrutKind) {
-        st = typeError(st, patOutOfRangeError(loText, scrutKind)); st.nid = -1; return st;
-    };
-    if isRange && !decimalInIntKindRange(hiText, scrutKind) {
-        st = typeError(st, patOutOfRangeError(hiText, scrutKind)); st.nid = -1; return st;
-    };
-    loOrd = 0;
-    hiOrd = 0;
-    if isUnsigned64Kind(scrutKind) {
-        loU = parseU64(loText);
-        if loU.out is Option::None {
-            st = typeError(st, patOutOfRangeError(loText, scrutKind)); st.nid = -1; return st;
-        };
-        loOrd = u64ToOrdInt((loU.out as Option::Some).value);
-        if isRange {
-            hiU = parseU64(hiText);
-            if hiU.out is Option::None {
-                st = typeError(st, patOutOfRangeError(hiText, scrutKind)); st.nid = -1; return st;
-            };
-            hiOrd = u64ToOrdInt((hiU.out as Option::Some).value);
-        } else {
-            hiOrd = loOrd;
-        };
-    } else {
-        loP = parseInt(loText);
-        if loP.out is Option::None {
-            st = typeError(st, patOutOfRangeError(loText, scrutKind)); st.nid = -1; return st;
-        };
-        loOrd = (loP.out as Option::Some).value;
-        if isRange {
-            hiP = parseInt(hiText);
-            if hiP.out is Option::None {
-                st = typeError(st, patOutOfRangeError(hiText, scrutKind)); st.nid = -1; return st;
-            };
-            hiOrd = (hiP.out as Option::Some).value;
-        } else {
-            hiOrd = loOrd;
-        };
-    };
-    cLo = loOrd;
-    cHi = hiOrd;
-    if isRange {
-        if isInclusive {
-            if loOrd > hiOrd {
-                st = typeError(st, catStrings(catSStr(catStrS("empty or inverted inclusive range pattern ", clone(*loText)), "..="), clone(*hiText)));
-                st.nid = -1; return st;
-            };
-        } else {
-            if loOrd >= hiOrd {
-                st = typeError(st, String::fromStr("empty or inverted integer range pattern (expected lo < hi in lo..hi)"));
-                st.nid = -1; return st;
-            };
-            cHi = hiOrd - 1;
-        };
-    };
-    hereGhost = slotGhost || isGhostTy(&st, t);
-    if hereGhost && !inGhostFn {
-        st = typeError(st, String::fromStr("a ghost value cannot control runtime branching"));
-        st.nid = -1; return st;
+    res = validateScalarIntPat(&st, t, slotGhost, inGhostFn, loText, hiText, isRange, isInclusive, hasExplicitKind, explicitKindTag);
+    if !res.ok {
+        st = if res.isInternal { fail(st, res.err) } else { typeError(st, res.err) };
+        st.nid = -1;
+        return st;
     };
     st.curLine = oldLine; st.curCol = oldCol;
     idx = size(pool);
-    (*pool).push(TPat::IntRange { lo: cLo, hi: cHi, kind: scrutKind, isPoint: !isRange, isGhost: hereGhost, line: line, col: col });
+    (*pool).push(TPat::IntRange { lo: res.lo, hi: res.hi, kind: res.kind, isPoint: !isRange, isGhost: res.isGhost, line: line, col: col });
     st.nid = idx;
     return st;
 };
@@ -2746,12 +2751,19 @@ fn mkSeqSubStep(lo: Int, hi: Int, seqKind: Int, lenVar: String, ty: Int) -> Slot
 };
 
 fn slotMatchesKind(uxKind: TyKind, uxName: &String, wantKind: Int, targetBase: &String) -> Bool ~ {
-    if wantKind = 1 { return uxKind = TyKind::Tuple; };
-    if wantKind = 0 { return uxKind = TyKind::Named && (size(&targetBase.bytes) = 0 || *uxName = *targetBase); };
-    if wantKind = 2 { return uxKind = TyKind::Bool; };
-    if wantKind = 3 { return uxKind = TyKind::Int || uxKind = TyKind::Byte || uxKind = TyKind::Word; };
-    if wantKind = 4 { return uxKind = TyKind::Array || (uxKind = TyKind::Named && (uxName.eqStr("std$core$types$Slice") || uxName.eqStr("Slice") || uxName.eqStr("std$core$types$List") || uxName.eqStr("List"))); };
-    return false;
+    match wantKind {
+        0 => { return uxKind = TyKind::Named && (size(&targetBase.bytes) = 0 || *uxName = *targetBase); },
+        1 => { return uxKind = TyKind::Tuple; },
+        2 => { return uxKind = TyKind::Bool; },
+        3 => {
+            match uxKind {
+                TyKind::Int | TyKind::Byte | TyKind::Word => { return true; },
+                _ => { return false; },
+            };
+        },
+        4 => { return uxKind = TyKind::Array || (uxKind = TyKind::Named && (uxName.eqStr("std$core$types$Slice") || uxName.eqStr("Slice") || uxName.eqStr("std$core$types$List") || uxName.eqStr("List"))); },
+        _ => { return false; },
+    };
 };
 
 fn setSlotAnchor(st: &St, cur: &mut SlotState, path: String, varName: String, clearOwned: Bool) -> Int ~ {
@@ -3638,69 +3650,59 @@ fn isGuardCloneGetterAllowlisted(callee: &String) -> Bool ~ {
 // Copy/ref/byte-returning imported stdlib functions (element-cloning getters are handled separately).
 fn isGuardStdReadOnlyAllowlisted(callee: &String) -> Bool ~ {
     base = stripGuardGenericSuffix(callee);
-    if base.eqStr("<std$core$types$Box as std$core$ownership$Deref>::deref")
-        || base.eqStr("<std$rc$rc$Rc as std$core$ownership$Deref>::deref")
-        || base.eqStr("<std$arc$arc$Arc as std$core$ownership$Deref>::deref") {
-        return true;
-    };
-    if base.eqStr("<std$string$string$String>::len")
-        || base.eqStr("<std$string$string$String>::size")
-        || base.eqStr("<std$string$string$String>::isEmpty")
-        || base.eqStr("<std$string$string$String>::eqStr")
-        || base.eqStr("<std$string$string$String>::startsWith")
-        || base.eqStr("<std$string$string$String>::endsWith")
-        || base.eqStr("<std$string$string$String>::get")
-        || base.eqStr("<std$string$string$String>::asStr")
-        || base.eqStr("<std$string$string$String>::same")
-        || base.eqStr("<std$string$string$String as std$eq$Eq>::eq")
-        || base.eqStr("<std$string$string$String as std$ops$ops$Sequence>::size")
-        || base.eqStr("<std$string$string$String as std$ops$ops$Sequence>::get")
-        || base.eqStr("<std$string$string$Str>::len")
-        || base.eqStr("<std$string$string$Str>::size")
-        || base.eqStr("<std$string$string$Str>::isEmpty")
-        || base.eqStr("<std$string$string$Str>::same")
-        || base.eqStr("<std$string$string$Str>::get")
-        || base.eqStr("<std$string$string$Str>::startsWith")
-        || base.eqStr("<std$string$string$Str>::endsWith")
-        || base.eqStr("<std$string$string$Str as std$eq$Eq>::eq")
-        || base.eqStr("<std$string$string$Str as std$ops$ops$Sequence>::size")
-        || base.eqStr("<std$string$string$Str as std$ops$ops$Sequence>::get")
-        || base.eqStr("<std$string$string$CowStr>::len")
-        || base.eqStr("<std$string$string$CowStr>::size")
-        || base.eqStr("<std$string$string$CowStr>::isEmpty")
-        || base.eqStr("<std$string$string$CowStr>::asStr") {
-        return true;
-    };
-    if base.eqStr("<std$core$types$Option>::isSome")
-        || base.eqStr("<std$core$types$Option>::isNone")
-        || base.eqStr("<std$core$types$Result>::isOk")
-        || base.eqStr("<std$core$types$Result>::isErr") {
-        return true;
-    };
-    if base.eqStr("<std$core$types$Slice>::len")
-        || base.eqStr("<std$core$types$Slice>::isEmpty")
-        || base.eqStr("<std$core$types$Slice>::getByte")
-        || base.eqStr("<std$core$types$Slice as std$ops$ops$Sequence>::size")
-        || base.eqStr("<std$core$types$List>::len")
-        || base.eqStr("<std$core$types$List>::isEmpty")
-        || base.eqStr("<std$core$types$List as std$ops$ops$Sequence>::size")
-        || base.eqStr("std$core$storage$listLen")
-        || base.eqStr("std$core$storage$sliceGetByte")
-        || base.eqStr("std$core$storage$sliceSub")
-        || base.eqStr("std$core$storage$listAsSlice")
-        || base.eqStr("std$core$storage$sliceGetRef")
-        || base.eqStr("std$core$storage$sliceGetRefVal") {
-        return true;
-    };
-    if base.eqStr("<std$cell$cell$Cell>::get")
-        || base.eqStr("<std$atomic$atomic$AtomicInt>::load")
-        || base.eqStr("<std$atomic$atomic$AtomicU32>::load")
-        || base.eqStr("<std$atomic$atomic$AtomicBool>::load")
-        || base.eqStr("std$word$word$toInt")
-        || base.eqStr("std$word$word$toByte") {
-        return true;
-    };
-    return false;
+    v = base.asStr();
+    return v.same("<std$core$types$Box as std$core$ownership$Deref>::deref")
+        || v.same("<std$rc$rc$Rc as std$core$ownership$Deref>::deref")
+        || v.same("<std$arc$arc$Arc as std$core$ownership$Deref>::deref")
+        || v.same("<std$string$string$String>::len")
+        || v.same("<std$string$string$String>::size")
+        || v.same("<std$string$string$String>::isEmpty")
+        || v.same("<std$string$string$String>::eqStr")
+        || v.same("<std$string$string$String>::startsWith")
+        || v.same("<std$string$string$String>::endsWith")
+        || v.same("<std$string$string$String>::get")
+        || v.same("<std$string$string$String>::asStr")
+        || v.same("<std$string$string$String>::same")
+        || v.same("<std$string$string$String as std$eq$Eq>::eq")
+        || v.same("<std$string$string$String as std$ops$ops$Sequence>::size")
+        || v.same("<std$string$string$String as std$ops$ops$Sequence>::get")
+        || v.same("<std$string$string$Str>::len")
+        || v.same("<std$string$string$Str>::size")
+        || v.same("<std$string$string$Str>::isEmpty")
+        || v.same("<std$string$string$Str>::same")
+        || v.same("<std$string$string$Str>::get")
+        || v.same("<std$string$string$Str>::startsWith")
+        || v.same("<std$string$string$Str>::endsWith")
+        || v.same("<std$string$string$Str as std$eq$Eq>::eq")
+        || v.same("<std$string$string$Str as std$ops$ops$Sequence>::size")
+        || v.same("<std$string$string$Str as std$ops$ops$Sequence>::get")
+        || v.same("<std$string$string$CowStr>::len")
+        || v.same("<std$string$string$CowStr>::size")
+        || v.same("<std$string$string$CowStr>::isEmpty")
+        || v.same("<std$string$string$CowStr>::asStr")
+        || v.same("<std$core$types$Option>::isSome")
+        || v.same("<std$core$types$Option>::isNone")
+        || v.same("<std$core$types$Result>::isOk")
+        || v.same("<std$core$types$Result>::isErr")
+        || v.same("<std$core$types$Slice>::len")
+        || v.same("<std$core$types$Slice>::isEmpty")
+        || v.same("<std$core$types$Slice>::getByte")
+        || v.same("<std$core$types$Slice as std$ops$ops$Sequence>::size")
+        || v.same("<std$core$types$List>::len")
+        || v.same("<std$core$types$List>::isEmpty")
+        || v.same("<std$core$types$List as std$ops$ops$Sequence>::size")
+        || v.same("std$core$storage$listLen")
+        || v.same("std$core$storage$sliceGetByte")
+        || v.same("std$core$storage$sliceSub")
+        || v.same("std$core$storage$listAsSlice")
+        || v.same("std$core$storage$sliceGetRef")
+        || v.same("std$core$storage$sliceGetRefVal")
+        || v.same("<std$cell$cell$Cell>::get")
+        || v.same("<std$atomic$atomic$AtomicInt>::load")
+        || v.same("<std$atomic$atomic$AtomicU32>::load")
+        || v.same("<std$atomic$atomic$AtomicBool>::load")
+        || v.same("std$word$word$toInt")
+        || v.same("std$word$word$toByte");
 };
 
 fn isAsyncFnForGuard(st: &St, name: &String) -> Bool ~ {
@@ -3728,22 +3730,19 @@ fn isMutatingOrConsumingFnTrait(st: &St, callee: &String) -> Bool ~ {
 };
 
 fn guardAllowedBuiltin(key: &String) -> Bool ~ {
-    if key.eqStr("And") || key.eqStr("Or") || key.eqStr("Not") || key.eqStr("Within") { return true; };
-    if key.startsWith("Rel ") { return true; };
-    if key.eqStr("Plus") || key.eqStr("Minus") || key.eqStr("Times") || key.eqStr("Div") || key.eqStr("Mod") { return true; };
-    if key.eqStr("WrapAdd") || key.eqStr("WrapSub") || key.eqStr("WrapMul") || key.eqStr("WrapNeg") { return true; };
-    if key.eqStr("SatAdd") || key.eqStr("SatSub") || key.eqStr("SatMul") { return true; };
-    if key.eqStr("BitAnd") || key.eqStr("BitOr") || key.eqStr("BitXor") || key.eqStr("BitNot") { return true; };
-    if key.eqStr("Shl") || key.eqStr("Lshr") || key.eqStr("Shr") { return true; };
-    if key.eqStr("Ctlz") || key.eqStr("Cttz") || key.eqStr("Ctpop") || key.eqStr("Bswap") || key.eqStr("Rotl") || key.eqStr("Rotr") { return true; };
-    if key.eqStr("Field") || key.eqStr("Is") || key.eqStr("Project") || key.eqStr("Cast") || key.eqStr("Ctor") { return true; };
-    if key.eqStr("BorrowOf") || key.eqStr("DerefOf") || key.eqStr("Size") || key.eqStr("First") || key.eqStr("Last") || key.eqStr("Get") { return true; };
-    if key.eqStr("StaticBytes") || key.eqStr("Unsize") { return true; };
-    if key.startsWith("Cast") || key.startsWith("BitCast") || key.startsWith("Float") { return true; };
-    n = size(&key.bytes);
-    if n > 7 && key.slice(n - 7, n).eqStr(" ToWord") { return true; };
-    if n > 9 && key.slice(n - 9, n).eqStr(" FromWord") { return true; };
-    return false;
+    v = key.asStr();
+    return v.same("And") || v.same("Or") || v.same("Not") || v.same("Within")
+        || v.startsWith("Rel ") || v.startsWith("Cast") || v.startsWith("BitCast") || v.startsWith("Float")
+        || v.same("Plus") || v.same("Minus") || v.same("Times") || v.same("Div") || v.same("Mod")
+        || v.same("WrapAdd") || v.same("WrapSub") || v.same("WrapMul") || v.same("WrapNeg")
+        || v.same("SatAdd") || v.same("SatSub") || v.same("SatMul")
+        || v.same("BitAnd") || v.same("BitOr") || v.same("BitXor") || v.same("BitNot")
+        || v.same("Shl") || v.same("Lshr") || v.same("Shr")
+        || v.same("Ctlz") || v.same("Cttz") || v.same("Ctpop") || v.same("Bswap") || v.same("Rotl") || v.same("Rotr")
+        || v.same("Field") || v.same("Is") || v.same("Project") || v.same("Cast") || v.same("Ctor")
+        || v.same("BorrowOf") || v.same("DerefOf") || v.same("Size") || v.same("First") || v.same("Last") || v.same("Get")
+        || v.same("StaticBytes") || v.same("Unsize")
+        || v.endsWith(" ToWord") || v.endsWith(" FromWord");
 };
 
 fn ctorNameOfHead(st: &St, headExpr: Int) -> String ~ {
@@ -3910,6 +3909,74 @@ fn checkGuardStmt(st: St, db: &mut DagBuild, s: Int, types: &List<Int>, idx: &mu
     return typeError(st, String::fromStr("match guard must be read-only and cannot contain this statement"));
 };
 
+// Returns: 0 = user/template call (paramKinds filled), 1 = stdName builtin ok, 2 = error message in .1.
+fn checkGuardCallSig(st: &St, c: &GuardCall, paramKinds: &mut List<TyKind>) -> (Int, String) ~ {
+    if size(&c.callee.bytes) = 0 { return (2, String::fromStr("match guard cannot perform indirect or unsupported calls")); };
+    if c.callee.eqStr("$await") { return (2, String::fromStr("match guard cannot contain await")); };
+    if isGuardLocalCallee(st, &c.callee) {
+        return (2, catSStr(catStrS("match guard cannot call indirect or local function value '", stripLocalPrefix(&c.callee)), "'"));
+    };
+    ii = st.defState.importedDefs.lookupIndex(&c.callee);
+    if ii >= 0 {
+        entry = st.defState.importedDefs.valueRefAt(ii);
+        if (*entry).kind = DefKind::ExternFn || size(&(*entry).externSymbol.bytes) > 0 {
+            return (2, catSStr(catStrS("match guard cannot call extern function '", clone(c.callee)), "'"));
+        };
+    };
+    if isAsyncFnForGuard(st, &c.callee) {
+        return (2, catSStr(catStrS("match guard cannot call async function '", clone(c.callee)), "'"));
+    };
+    if isMutatingOrConsumingFnTrait(st, &c.callee) {
+        return (2, String::fromStr("match guard cannot call a mutating or consuming closure"));
+    };
+    fi = st.fns.lookupIndex(&c.callee);
+    if fi >= 0 {
+        ft = resolve(st, *st.fns.valueRefAt(fi));
+        fx = tyAt(st, ft);
+        if fx.kind = TyKind::Forall && size(&fx.args) > 0 {
+            ft = resolve(st, get(&fx.args, 0));
+            fx = tyAt(st, ft);
+        };
+        if fx.kind != TyKind::Fn {
+            return (2, catSStr(catStrS("match guard cannot call unsupported function '", stripLocalPrefix(&c.callee)), "'"));
+        };
+        nParams = if size(&fx.args) > 0 { size(&fx.args) - 1 } else { 0 };
+        for pi in 0..nParams {
+            pk = kindOf(st, resolve(st, get(&fx.args, pi)));
+            if pk = TyKind::MutRef {
+                return (2, catSStr(catStrS("match guard cannot call function with &mut parameter '", stripLocalPrefix(&c.callee)), "'"));
+            };
+            (*paramKinds).push(pk);
+        };
+        return (0, String::new());
+    };
+    si = st.stdNames.lookupIndex(&c.callee);
+    if si >= 0 {
+        bIdx = *st.stdNames.valueRefAt(si);
+        if bIdx >= 0 && bIdx < size(&st.builtinKinds) {
+            bKey = clone(get(&st.builtinKinds, bIdx));
+            if !guardAllowedBuiltin(&bKey) {
+                return (2, catSStr(catStrS("match guard cannot perform effectful or unsupported operation '", bKey), "'"));
+            };
+            return (1, String::new());
+        };
+    };
+    baseName = stripGuardGenericSuffix(&c.callee);
+    ti = st.templates.lookupIndex(&baseName);
+    if ti < 0 {
+        return (2, catSStr(catStrS("match guard cannot call indirect or unsupported function '", stripLocalPrefix(&c.callee)), "'"));
+    };
+    tmPtys = clone((*st.templates.valueRefAt(ti)).ptys);
+    for pi in 0..size(&tmPtys) {
+        pk = kindOf(st, resolve(st, get(&tmPtys, pi)));
+        if pk = TyKind::MutRef {
+            return (2, catSStr(catStrS("match guard cannot call function with &mut parameter '", stripLocalPrefix(&c.callee)), "'"));
+        };
+        (*paramKinds).push(pk);
+    };
+    return (0, String::new());
+};
+
 // Inline guard check during elaboration: enforces read-only syntax/builtins, local/parameter shadowing,
 // &mut parameter bans, and non-Copy move bans. Transitive callee, Drop, Clone, and closure purity run
 // post-elaboration in `verifyMatchGuardsPostElab` once all elaborated bodies exist.
@@ -4017,80 +4084,16 @@ fn checkGuardExpr(st: St, db: &mut DagBuild, e: Int, types: &List<Int>, idx: &mu
             };
             return st;
         };
-        if size(&c.callee.bytes) = 0 {
-            return typeError(st, String::fromStr("match guard cannot perform indirect or unsupported calls"));
-        };
-        if c.callee.eqStr("$await") {
-            return typeError(st, String::fromStr("match guard cannot contain await"));
-        };
-        // Local/parameter scope MUST be checked BEFORE global st.fns so a fn-typed parameter/local
-        // shadowing a pure global function is always rejected as an indirect call.
-        if isGuardLocalCallee(&st, &c.callee) {
-            return typeError(st, catSStr(catStrS("match guard cannot call indirect or local function value '", stripLocalPrefix(&c.callee)), "'"));
-        };
-        ii = st.defState.importedDefs.lookupIndex(&c.callee);
-        if ii >= 0 {
-            entry = st.defState.importedDefs.valueRefAt(ii);
-            if (*entry).kind = DefKind::ExternFn || size(&(*entry).externSymbol.bytes) > 0 {
-                return typeError(st, catSStr(catStrS("match guard cannot call extern function '", clone(c.callee)), "'"));
-            };
-        };
-        if isAsyncFnForGuard(&st, &c.callee) {
-            return typeError(st, catSStr(catStrS("match guard cannot call async function '", clone(c.callee)), "'"));
-        };
-        if isMutatingOrConsumingFnTrait(&st, &c.callee) {
-            return typeError(st, String::fromStr("match guard cannot call a mutating or consuming closure"));
-        };
-        fi = st.fns.lookupIndex(&c.callee);
         let paramKinds: List<TyKind> = [];
-        if fi >= 0 {
-            ft = resolve(&st, *st.fns.valueRefAt(fi));
-            fx = tyAt(&st, ft);
-            if fx.kind = TyKind::Forall && size(&fx.args) > 0 {
-                ft = resolve(&st, get(&fx.args, 0));
-                fx = tyAt(&st, ft);
+        (sigMode, sigErr) = checkGuardCallSig(&st, &c, &mut paramKinds);
+        if sigMode = 2 { return typeError(st, sigErr); };
+        if sigMode = 1 {
+            for ai in 0..size(&c.args) {
+                a = get(&c.args, ai);
+                st = checkGuardExpr(st, db, a, types, idx, guardLocals);
+                if st.status != 0 { return st; };
             };
-            if fx.kind != TyKind::Fn {
-                return typeError(st, catSStr(catStrS("match guard cannot call unsupported function '", stripLocalPrefix(&c.callee)), "'"));
-            };
-            nParams = if size(&fx.args) > 0 { size(&fx.args) - 1 } else { 0 };
-            for pi in 0..nParams {
-                pk = kindOf(&st, resolve(&st, get(&fx.args, pi)));
-                if pk = TyKind::MutRef {
-                    return typeError(st, catSStr(catStrS("match guard cannot call function with &mut parameter '", stripLocalPrefix(&c.callee)), "'"));
-                };
-                paramKinds.push(pk);
-            };
-        } else {
-            si = st.stdNames.lookupIndex(&c.callee);
-            if si >= 0 {
-                bIdx = *st.stdNames.valueRefAt(si);
-                if bIdx >= 0 && bIdx < size(&st.builtinKinds) {
-                    bKey = clone(get(&st.builtinKinds, bIdx));
-                    if !guardAllowedBuiltin(&bKey) {
-                        return typeError(st, catSStr(catStrS("match guard cannot perform effectful or unsupported operation '", bKey), "'"));
-                    };
-                    for ai in 0..size(&c.args) {
-                        a = get(&c.args, ai);
-                        st = checkGuardExpr(st, db, a, types, idx, guardLocals);
-                        if st.status != 0 { return st; };
-                    };
-                    return st;
-                };
-            };
-            baseName = stripGuardGenericSuffix(&c.callee);
-            ti = st.templates.lookupIndex(&baseName);
-            if ti < 0 {
-                return typeError(st, catSStr(catStrS("match guard cannot call indirect or unsupported function '", stripLocalPrefix(&c.callee)), "'"));
-            };
-            tmPtys = clone((*st.templates.valueRefAt(ti)).ptys);
-            for pi in 0..size(&tmPtys) {
-                pk = kindOf(&st, resolve(&st, get(&tmPtys, pi)));
-                if pk = TyKind::MutRef {
-                    return typeError(st, catSStr(catStrS("match guard cannot call function with &mut parameter '", stripLocalPrefix(&c.callee)), "'"));
-                };
-                paramKinds.push(pk);
-            };
+            return st;
         };
         for ai in 0..size(&c.args) {
             a = get(&c.args, ai);
@@ -4460,15 +4463,29 @@ fn isPostExternFn(st: &St, gcx: &GuardPostCtx, name: &String) -> Bool ~ {
 };
 
 fn isGuardDropTrivialKind(k: TyKind) -> Bool [{ }] [{ }] {
-    return k = TyKind::Int || k = TyKind::Byte || k = TyKind::Bool || k = TyKind::Word
-        || k = TyKind::Addr || k = TyKind::Block || k = TyKind::Uninit
-        || k = TyKind::Ref || k = TyKind::MutRef
-        || k = TyKind::Forall || k = TyKind::Fn || k = TyKind::Float
-        || isNonTypeKind(k) || k = TyKind::ValueError || k = TyKind::Dynamic || k = TyKind::Invalid;
+    match k {
+        TyKind::Int | TyKind::Byte | TyKind::Bool | TyKind::Word
+        | TyKind::Addr | TyKind::Block | TyKind::Uninit
+        | TyKind::Ref | TyKind::MutRef
+        | TyKind::Forall | TyKind::Fn | TyKind::Float
+        | TyKind::SizeConst | TyKind::SizeParam | TyKind::SizeVar | TyKind::SizeAssoc
+        | TyKind::RegionSystem | TyKind::RegionParam | TyKind::RegionLocal | TyKind::RegionVar | TyKind::RegionKind
+        | TyKind::LifetimeScoped | TyKind::LifetimeStatic | TyKind::LifetimeParam | TyKind::LifetimeVar
+        | TyKind::IfaceParam | TyKind::IfaceTrait | TyKind::IfaceVar
+        | TyKind::ValueError | TyKind::Dynamic | TyKind::Invalid => { return true; },
+        _ => { return false; },
+    };
 };
 
 fn isGuardValueTypeArgKind(k: TyKind) -> Bool [{ }] [{ }] {
-    return !isNonTypeKind(k) && k != TyKind::ValueError && k != TyKind::Dynamic && k != TyKind::Invalid;
+    match k {
+        TyKind::SizeConst | TyKind::SizeParam | TyKind::SizeVar | TyKind::SizeAssoc
+        | TyKind::RegionSystem | TyKind::RegionParam | TyKind::RegionLocal | TyKind::RegionVar | TyKind::RegionKind
+        | TyKind::LifetimeScoped | TyKind::LifetimeStatic | TyKind::LifetimeParam | TyKind::LifetimeVar
+        | TyKind::IfaceParam | TyKind::IfaceTrait | TyKind::IfaceVar
+        | TyKind::ValueError | TyKind::Dynamic | TyKind::Invalid => { return false; },
+        _ => { return true; },
+    };
 };
 
 fn checkGuardTypeDropPure(st: St, gcx: &mut GuardPostCtx, t0: Int, dropSeen: &mut HashSet<String>, callSeen: &mut HashSet<String>, mainTypes: &List<Int>, genTypes: &List<Int>) -> St ~ {
