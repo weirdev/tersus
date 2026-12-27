@@ -1,18 +1,18 @@
+import std::core::storage { listPopValue };
 import std::core::types { Option };
 import std::map::map { HashMap };
-import std::multimap::multimap { MultiMap };
 import std::set::set { HashSet };
 import data::ast::ast { AstBuiltin, AstExpression, AstNode, AstOptName, AstOptTermination, AstStatement, AstTermination, AstValidation, AstValue };
 import data::intrinsics::intrinsics { AstPrim };
 import data::codec::codec { Token };
-import data::validator::validator { ExecutionEnd, ExecutionStep, LoopTest, LoopVariantMode, LoopVariantTest, ValidatorBuiltin, ValidatorFn, ValidatorRelation, ValueRef, fnBuiltin, fnSymbol };
+import data::validator::validator { ExecutionEnd, ExecutionStep, LoopVariantMode, ValidatorBuiltin, ValidatorFn, ValidatorRelation, ValueRef, fnBuiltin, fnSymbol };
 import mir::full::full { FullBlock };
-import mir::full::records { splitNodeRef, EnvEntry, entryAt };
+import mir::full::records { LexicalExit, splitNodeRef, EnvEntry, entryAt };
 import mir::full::tokens { integerAt, intToken, operandEnd, quotedAt, sliceTokens, textAt, textStrAt, word, wordIs };
 import mir::pack::proofs { PackTerm };
-import mir::analysis::rows { blockTermLine, operandLocalTok, parseCallTerm, termSuccessors };
+import mir::analysis::rows { blockTermLine, operandLocalTok, parseCallTerm };
 import mir::encode::analysis {
-    AliasEffects, HeldParam, heldParams, intListHas, pushUniqueInt, resolveRef, staleAfter,
+    AliasEffects, HeldParam, heldParams, intListHas, pushIntMapEntry, pushUniqueInt, resolveRef, staleAfter,
     swapRefRootTok, writeReach
 };
 import mir::encode::checks { localTypeOf };
@@ -84,45 +84,6 @@ fn mayDivergeFn(base: &List<AstNode>, extra: &List<AstNode>, info: &FnInfo) -> B
 
 struct CondEntry { pub relation: Int, pub leftLocal: Int, pub rightLocal: Int };
 impl Clone for CondEntry { };
-
-struct VariantTest { pub found: Bool, pub object: List<Token>, pub variant: String };
-fn variantTestIn(block: &FullBlock, local: Int) -> VariantTest ~ {
-    bad = VariantTest { found: false, object: [], variant: String::new() };
-    n = size(&block.lines);
-    if n <= 1 { return bad; };
-    lastIdx = 0 - 1;
-    for i in 0..n - 1 {
-        row = get(&block.lines, i);
-        if wordIs(row, 0, "assign") {
-            d = integerAt(row, 1);
-            if d is Option::Some && (d as Option::Some).value = local { lastIdx = i; };
-        };
-    };
-    if lastIdx < 0 || lastIdx >= n - 1 { return bad; };
-    for i in lastIdx + 1..n - 1 {
-        row = get(&block.lines, i);
-        if wordIs(row, 0, "assignref") || swapRefRootTok(row) is Option::Some { return bad; };
-    };
-    chosen = get(&block.lines, lastIdx);
-    if size(chosen) != 6 || !wordIs(chosen, 2, "isvariant") || !wordIs(chosen, 3, "copy") || !quotedAt(chosen, 5) {
-        return bad;
-    };
-    obj = integerAt(chosen, 4);
-    if obj is Option::None { return bad; };
-    for i in lastIdx + 1..n - 1 {
-        row = get(&block.lines, i);
-        if wordIs(row, 0, "assign") {
-            d = integerAt(row, 1);
-            if d is Option::Some && (d as Option::Some).value = (obj as Option::Some).value { return bad; };
-        };
-    };
-    return VariantTest { found: true, object: sliceTokens(chosen, 3, 5), variant: textAt(chosen, 5) };
-};
-
-struct VariantTestInfo { pub found: Bool, pub object: ValueRef, pub familyId: Int, pub constructorId: Int };
-fn noVariantTestInfo() -> VariantTestInfo ~ {
-    return VariantTestInfo { found: false, object: termRef(0), familyId: 0 - 1, constructorId: 0 - 1 };
-};
 
 struct ExprResult { pub ok: Bool, pub extra: List<AstNode>, pub steps: List<EncStep>, pub value: ValueRef, pub state: BuildState };
 struct ExprArgs { pub ok: Bool, pub extra: List<AstNode>, pub steps: List<EncStep>, pub values: List<ValueRef>, pub state: BuildState };
@@ -516,344 +477,211 @@ fn blockIndexById(fnInfo: &FnInfo, id: Int) -> Int ~ {
     return 0 - 1;
 };
 
-struct RawOrTest { pub relation: Int, pub leftToks: List<Token>, pub rightToks: List<Token> };
-impl Clone for RawOrTest { };
-
-struct OrChainResult { pub ok: Bool, pub exitBlock: Int, pub tests: List<RawOrTest> };
-fn orChainOf(fnInfo: &FnInfo, yes: Int, start: Int) -> OrChainResult ~ {
-    let seen: HashSet<Int> = HashSet::new();
-    tests = [];
-    cur = start;
-    active = true;
-    while active ~ {
-        if seen.contains(&cur) { return OrChainResult { ok: false, exitBlock: cur, tests: [] }; };
-        blkIdx = blockIndexById(fnInfo, cur);
-        if blkIdx < 0 || blkIdx >= size(&fnInfo.blocks) {
-            active = false;
-        } else {
-            blk = get(&fnInfo.blocks, blkIdx);
-            if size(&blk.lines) != 2 {
-                active = false;
-            } else {
-                l0 = get(&blk.lines, 0);
-                l1 = get(&blk.lines, 1);
-                cond = integerAt(l0, 1);
-                op = textStrAt(l0, 3);
-                rel = compareRel(op);
-                aEnd = operandEnd(l0, 4);
-                cEnd = operandEnd(l0, aEnd);
-                cond2 = integerAt(l1, 2);
-                y2 = integerAt(l1, 3);
-                n2 = integerAt(l1, 4);
-                matched = wordIs(l0, 0, "assign") && cond is Option::Some && wordIs(l0, 2, "binary") && rel >= 0
-                    && aEnd > 4 && cEnd = size(l0)
-                    && size(l1) = 5 && wordIs(l1, 0, "switch") && wordIs(l1, 1, "copy")
-                    && cond2 is Option::Some && y2 is Option::Some && n2 is Option::Some && (cond as Option::Some).value = (cond2 as Option::Some).value && (y2 as Option::Some).value = yes;
-                if matched && n2 is Option::Some {
-                    seen.insert(cur);
-                    tests.push(RawOrTest { relation: rel, leftToks: sliceTokens(l0, 4, aEnd), rightToks: sliceTokens(l0, aEnd, cEnd) });
-                    cur = (n2 as Option::Some).value;
-                } else {
-                    active = false;
-                };
-            };
+struct GuardBlock { pub targets: List<Int>, pub isGoto: Bool, pub isDone: Bool };
+struct LoopGuardGraph {
+    pub blocks: HashMap<Int, GuardBlock>,
+    pub predecessors: HashMap<Int, List<Int>>,
+    pub headers: HashSet<Int>,
+};
+fn loopGuardGraph(fnInfo: &FnInfo) -> LoopGuardGraph ~ {
+    let blocks: HashMap<Int, GuardBlock> = HashMap::new();
+    let predecessors: HashMap<Int, List<Int>> = HashMap::new();
+    let headers: HashSet<Int> = HashSet::new();
+    if size(&fnInfo.loops) > 0 {
+        for lp in &fnInfo.loops { headers.insert(lp.header); };
+        for blk in &fnInfo.blocks {
+            term = blockTermLine(blk);
+            edges = guardSuccessors(&term);
+            for to in &edges { added = pushIntMapEntry(&mut predecessors, to, blk.id); };
+            isDone = size(&term) = 1 && (wordIs(&term, 0, "return") || wordIs(&term, 0, "unreachable"));
+            blocks.insert(blk.id, GuardBlock { targets: edges, isGoto: wordIs(&term, 0, "goto"), isDone: isDone });
         };
     };
-    return OrChainResult { ok: true, exitBlock: cur, tests: tests };
+    return LoopGuardGraph { blocks: blocks, predecessors: predecessors, headers: headers };
 };
+
 struct CondCfgInfo { pub ok: Bool, pub exitBlock: Int, pub condBlocks: List<Int> };
 fn badCondCfg() -> CondCfgInfo ~ {
     return CondCfgInfo { ok: false, exitBlock: 0 - 1, condBlocks: [] };
 };
-fn seedForwardReach(
-    succMap: &HashMap<Int, List<Int>>,
-    blockSet: &HashSet<Int>,
-    otherHeaders: &HashSet<Int>,
-    loopReg: &HashSet<Int>,
-    headerId: Int,
-    bodyId: Int,
-    seed: Int
-) -> List<Int> ~ {
+fn guardSuccessors(term: &List<Token>) -> List<Int> ~ {
+    if size(term) = 2 && wordIs(term, 0, "goto") {
+        to = integerAt(term, 1);
+        if to is Option::Some { return [(to as Option::Some).value]; };
+    } else if wordIs(term, 0, "switch") {
+        end = operandEnd(term, 1);
+        if end + 2 = size(term) {
+            yes = integerAt(term, end);
+            no = integerAt(term, end + 1);
+            if yes is Option::Some && no is Option::Some {
+                return [(yes as Option::Some).value, (no as Option::Some).value];
+            };
+        };
+    } else if size(term) >= 4 && wordIs(term, 0, "call") {
+        to = integerAt(term, size(term) - 1);
+        if to is Option::Some { return [(to as Option::Some).value]; };
+    };
+    return [];
+};
+fn guardBodyPredecessors(graph: &LoopGuardGraph, header: Int, body: Int) -> Option<HashSet<Int>> ~ {
+    // Cut the owning header: a path through it starts a new guard evaluation.
     let seen: HashSet<Int> = HashSet::new();
-    let order: List<Int> = [];
-    if !blockSet.contains(&seed) || seed = headerId || seed = bodyId || loopReg.contains(&seed) {
-        return [];
-    };
-    seen.insert(seed);
-    order.push(seed);
-    at = 0;
-    while at < size(&order) [{ affirm at >= 0; }] ~ {
-        u = get(&order, at);
-        at = at + 1;
-        if !otherHeaders.contains(&u) {
-            si = succMap.lookupIndex(&u);
-            if si >= 0 {
-                sRef = succMap.valueRefAt(si);
-                for k in 0..size(sRef) {
-                    if k < size(sRef) {
-                        t = get(*sRef, k);
-                        if t = headerId || t = bodyId || loopReg.contains(&t) { return []; };
-                        if blockSet.contains(&t) && !seen.contains(&t) {
-                            seen.insert(t);
-                            order.push(t);
-                        };
-                    };
-                };
-            };
-        };
-    };
-    return order;
-};
-fn seedIsDirectReturn(fnInfo: &FnInfo, blockId: Int) -> Bool ~ {
-    bi = blockIndexById(fnInfo, blockId);
-    if bi < 0 || bi >= size(&fnInfo.blocks) { return false; };
-    term = blockTermLine(&get(fnInfo.blocks, bi));
-    return wordIs(&term, 0, "return") || wordIs(&term, 0, "unreachable");
-};
-fn seedIsPureReturn(
-    fnInfo: &FnInfo,
-    succMap: &HashMap<Int, List<Int>>,
-    blockSet: &HashSet<Int>,
-    otherHeaders: &HashSet<Int>,
-    loopReg: &HashSet<Int>,
-    headerId: Int,
-    bodyId: Int,
-    seed: Int
-) -> Bool ~ {
-    if !blockSet.contains(&seed) || seed = headerId || seed = bodyId || loopReg.contains(&seed) || otherHeaders.contains(&seed) {
-        return false;
-    };
-    let seen: HashSet<Int> = HashSet::new();
-    let order: List<Int> = [seed];
-    seen.insert(seed);
-    at = 0;
-    while at < size(&order) [{ affirm at >= 0; }] ~ {
-        u = get(&order, at);
-        at = at + 1;
-        si = succMap.lookupIndex(&u);
-        hasSucc = false;
-        if si >= 0 {
-            sRef = succMap.valueRefAt(si);
-            if size(sRef) > 0 {
-                hasSucc = true;
-                for k in 0..size(sRef) {
-                    if k < size(sRef) {
-                        t = get(*sRef, k);
-                        if t = headerId || t = bodyId || loopReg.contains(&t) || otherHeaders.contains(&t) || !blockSet.contains(&t) {
-                            return false;
-                        };
-                        if !seen.contains(&t) {
-                            seen.insert(t);
-                            order.push(t);
-                        };
-                    };
-                };
-            };
-        };
-        if !hasSucc && !seedIsDirectReturn(fnInfo, u) { return false; };
-    };
-    return true;
-};
-fn commonExitBlock(
-    succMap: &HashMap<Int, List<Int>>,
-    blockSet: &HashSet<Int>,
-    otherHeaders: &HashSet<Int>,
-    loopReg: &HashSet<Int>,
-    headerId: Int,
-    bodyId: Int,
-    seeds: &List<Int>
-) -> Int ~ {
-    if size(seeds) = 0 { return 0 - 1; };
-    if size(seeds) = 1 { return get(seeds, 0); };
-    firstOrder = seedForwardReach(succMap, blockSet, otherHeaders, loopReg, headerId, bodyId, get(seeds, 0));
-    if size(&firstOrder) = 0 { return 0 - 1; };
-    let common: HashSet<Int> = HashSet::new();
-    for x in &firstOrder { common.insert(x); };
-    for si in 1..size(seeds) {
-        if si < size(seeds) {
-            ord = seedForwardReach(succMap, blockSet, otherHeaders, loopReg, headerId, bodyId, get(seeds, si));
-            if size(&ord) = 0 { return 0 - 1; };
-            let ordSet: HashSet<Int> = HashSet::new();
-            for x in &ord { ordSet.insert(x); };
-            let nextCommon: HashSet<Int> = HashSet::new();
-            for x in &firstOrder {
-                if common.contains(&x) && ordSet.contains(&x) { nextCommon.insert(x); };
-            };
-            common = nextCommon;
-        };
-    };
-    for x in &firstOrder {
-        if common.contains(&x) { return x; };
-    };
-    return 0 - 1;
-};
-fn analyzeLoopConditionCfg(fnInfo: &FnInfo, spec: &LoopInfo, loopReg: &HashSet<Int>) -> CondCfgInfo ~ {
-    headerId = spec.header;
-    bodyId = spec.body;
-    if headerId = bodyId { return badCondCfg(); };
-    nBlks = size(&fnInfo.blocks);
-    let blockSet: HashSet<Int> = HashSet::withCapacity(nBlks);
-    let succMap: HashMap<Int, List<Int>> = HashMap::withCapacity(nBlks);
-    for blk in &fnInfo.blocks {
-        blockSet.insert(blk.id);
-        term = blockTermLine(blk);
-        rawSuccs = termSuccessors(&term);
-        dedup = [];
-        for t in &rawSuccs { dedup = pushUniqueInt(dedup, t); };
-        succMap.insert(blk.id, dedup);
-    };
-    if !blockSet.contains(&headerId) || !blockSet.contains(&bodyId) { return badCondCfg(); };
-    let otherHeaders: HashSet<Int> = HashSet::new();
-    for lp in &fnInfo.loops {
-        if lp.header != headerId { otherHeaders.insert(lp.header); };
-    };
-    let fwd: HashSet<Int> = HashSet::new();
-    let predInFwd: MultiMap<Int, Int> = MultiMap::new();
-    fwd.insert(headerId);
-    let work: List<Int> = [headerId];
+    seen.insert(body);
+    work = [body];
     while size(&work) > 0 ~ {
-        u = get(&work, size(&work) - 1);
-        work.pop();
-        si = succMap.lookupIndex(&u);
-        if si >= 0 {
-            sRef = succMap.valueRefAt(si);
-            for k in 0..size(sRef) {
-                if k < size(sRef) {
-                    t = get(*sRef, k);
-                    predInFwd.insert(t, u);
-                    if t != bodyId && t != headerId && blockSet.contains(&t) && !otherHeaders.contains(&t) && !fwd.contains(&t) {
-                        fwd.insert(t);
-                        work.push(t);
-                    };
-                };
+        (rest, u) = listPopValue(work);
+        work = rest;
+        p = graph.predecessors.lookupIndex(&u);
+        if p >= 0 {
+            preds = graph.predecessors.valueRefAt(p);
+            for predIndex in 0..size(preds) {
+                if predIndex < 0 || predIndex >= size(preds) { return Option::None; };
+                v = get(preds, predIndex);
+                if v != header && seen.insert(v) { work.push(v); };
             };
         };
     };
-    let canReachBody: HashSet<Int> = HashSet::new();
-    let bWork: List<Int> = [];
-    pCur = predInFwd.headIndex(&bodyId);
-    while pCur >= 0 && pCur < size(predInFwd.valueList()) && pCur < size(predInFwd.nextList()) ~ {
-        bWork.push(*predInFwd.valueRefAt(pCur));
-        pCur = predInFwd.nextIndex(pCur);
-    };
-    while size(&bWork) > 0 ~ {
-        u = get(&bWork, size(&bWork) - 1);
-        bWork.pop();
-        if fwd.contains(&u) && !canReachBody.contains(&u) {
-            canReachBody.insert(u);
-            qCur = predInFwd.headIndex(&u);
-            while qCur >= 0 && qCur < size(predInFwd.valueList()) && qCur < size(predInFwd.nextList()) ~ {
-                bWork.push(*predInFwd.valueRefAt(qCur));
-                qCur = predInFwd.nextIndex(qCur);
-            };
-        };
-    };
-    if !canReachBody.contains(&headerId) {
-        hsi = succMap.lookupIndex(&headerId);
-        if hsi >= 0 {
-            hSuccsRef = succMap.valueRefAt(hsi);
-            if size(hSuccsRef) = 1 && 0 < size(hSuccsRef) {
-                ex = get(*hSuccsRef, 0);
-                if ex != headerId && ex != bodyId && blockSet.contains(&ex) && !loopReg.contains(&ex) {
-                    return CondCfgInfo { ok: true, exitBlock: ex, condBlocks: [headerId] };
-                };
-            };
-        };
-        return badCondCfg();
-    };
-    condSorted = sortedInts(&canReachBody);
-    for u in &condSorted {
-        if otherHeaders.contains(&u) { return badCondCfg(); };
-    };
-    exitSeeds = [];
-    for u in &condSorted {
-        si = succMap.lookupIndex(&u);
-        if si >= 0 {
-            sRef = succMap.valueRefAt(si);
-            for k in 0..size(sRef) {
-                if k < size(sRef) {
-                    t = get(*sRef, k);
-                    if t != bodyId && t != headerId && !canReachBody.contains(&t) {
-                        if !blockSet.contains(&t) || loopReg.contains(&t) { return badCondCfg(); };
-                        exitSeeds = pushUniqueInt(exitSeeds, t);
-                    };
-                };
-            };
-        };
-    };
-    if size(&exitSeeds) = 0 { return badCondCfg(); };
-    if size(&exitSeeds) = 1 {
-        return CondCfgInfo { ok: true, exitBlock: get(&exitSeeds, 0), condBlocks: condSorted };
-    };
-    chosen = commonExitBlock(&succMap, &blockSet, &otherHeaders, loopReg, headerId, bodyId, &exitSeeds);
-    if chosen < 0 {
-        let nonPureRet: List<Int> = [];
-        let nonDirectRet: List<Int> = [];
-        for s in &exitSeeds {
-            if !seedIsPureReturn(fnInfo, &succMap, &blockSet, &otherHeaders, loopReg, headerId, bodyId, s) {
-                nonPureRet.push(s);
-            };
-            if !seedIsDirectReturn(fnInfo, s) {
-                nonDirectRet.push(s);
-            };
-        };
-        if size(&nonPureRet) > 0 {
-            chosen = commonExitBlock(&succMap, &blockSet, &otherHeaders, loopReg, headerId, bodyId, &nonPureRet);
-        } else if size(&nonDirectRet) > 0 {
-            chosen = commonExitBlock(&succMap, &blockSet, &otherHeaders, loopReg, headerId, bodyId, &nonDirectRet);
-            if chosen < 0 { chosen = get(&nonDirectRet, 0); };
-        };
-    };
-    if chosen < 0 || chosen = headerId || chosen = bodyId || loopReg.contains(&chosen) { return badCondCfg(); };
-    return CondCfgInfo { ok: true, exitBlock: chosen, condBlocks: condSorted };
+    return Option::Some { value: seen };
 };
-fn canUseFastLoop(
-    fnInfo: &FnInfo,
-    regions: &HashMap<Int, HashSet<Int>>,
-    defAssigned: &HashMap<Int, HashSet<Int>>,
-    spec: &LoopInfo,
-    block: &FullBlock
-) -> Bool ~ {
+fn guardHasOnlyHeaderPredecessor(graph: &LoopGuardGraph, header: Int, body: Int) -> Bool ~ {
+    p = graph.predecessors.lookupIndex(&body);
+    if p < 0 { return false; };
+    preds = graph.predecessors.valueRefAt(p);
+    for predIndex in 0..size(preds) {
+        if predIndex < 0 || predIndex >= size(preds) { return false; };
+        if get(preds, predIndex) != header { return false; };
+    };
+    return size(preds) > 0;
+};
+fn analyzeLoopConditionCfg(graph: &LoopGuardGraph, spec: &LoopInfo, loopReg: &HashSet<Int>) -> CondCfgInfo ~ {
+    header = spec.header;
+    body = spec.body;
+    lex = spec.lexicalExit;
+    if !(lex is LexicalExit::Block) { return badCondCfg(); };
+    exit = (lex as LexicalExit::Block).id;
+    if header = body || body = 0 || exit = header || exit = body || loopReg.contains(&exit) { return badCondCfg(); };
+    if !graph.blocks.contains(&header) || !graph.blocks.contains(&body) || !graph.blocks.contains(&exit) { return badCondCfg(); };
+    reaching = guardBodyPredecessors(graph, header, body);
+    if reaching is Option::None || (reaching as Option::Some).value.contains(&exit) { return badCondCfg(); };
+    let seen: HashSet<Int> = HashSet::new();
+    let incoming: HashMap<Int, Int> = HashMap::new();
+    seen.insert(header);
+    nodes = [header];
+    exitEdge = false;
+    bodyEdge = false;
+    work = [header];
+    while size(&work) > 0 ~ {
+        (nextWork, u) = listPopValue(work);
+        work = nextWork;
+        pos = graph.blocks.lookupIndex(&u);
+        if pos < 0 { return badCondCfg(); };
+        blk = graph.blocks.valueRefAt(pos);
+        targets = &(*blk).targets;
+        if size(targets) = 0 && !(*blk).isDone { return badCondCfg(); };
+        for edgeIndex in 0..size(targets) {
+            if edgeIndex < 0 || edgeIndex >= size(targets) { return badCondCfg(); };
+            v = get(targets, edgeIndex);
+            if v = header || !graph.blocks.contains(&v) { return badCondCfg(); };
+            if v = body { bodyEdge = true; }
+            else if v = exit { exitEdge = true; }
+            else {
+                if graph.headers.contains(&v) { return badCondCfg(); };
+                if seen.insert(v) { nodes.push(v); work.push(v); };
+                count = incoming.lookup(&v, 0);
+                incoming.insert(v, count + 1);
+            };
+        };
+    };
+    // Retain the existing single jump out of a constant-false loop; there is no body arrival.
+    if !exitEdge || (!bodyEdge && size(&nodes) != 1) { return badCondCfg(); };
+    if !bodyEdge {
+        h = graph.blocks.lookupIndex(&header);
+        if h < 0 || !(*graph.blocks.valueRefAt(h)).isGoto { return badCondCfg(); };
+    };
+    // The two counts use the same edge table. A larger incoming count
+    // there would mean that another phase can enter an internal guard block.
+    for nodeIndex in 0..size(&nodes) {
+        if nodeIndex < 0 || nodeIndex >= size(&nodes) { return badCondCfg(); };
+        v = get(&nodes, nodeIndex);
+        if v != header {
+            p = graph.predecessors.lookupIndex(&v);
+            if p < 0 { return badCondCfg(); };
+            preds = graph.predecessors.valueRefAt(p);
+            if size(preds) != incoming.lookup(&v, 0) { return badCondCfg(); };
+        };
+    };
+    ready = [header];
+    visited = 0;
+    while size(&ready) > 0 ~ {
+        (nextReady, u) = listPopValue(ready);
+        ready = nextReady;
+        visited = visited + 1;
+        pos = graph.blocks.lookupIndex(&u);
+        if pos < 0 { return badCondCfg(); };
+        blk = graph.blocks.valueRefAt(pos);
+        targets = &(*blk).targets;
+        for edgeIndex in 0..size(targets) {
+            if edgeIndex < 0 || edgeIndex >= size(targets) { return badCondCfg(); };
+            v = get(targets, edgeIndex);
+            if seen.contains(&v) {
+                rem = incoming.lookup(&v, 0);
+                if rem = 1 { ready.push(v); };
+                incoming.insert(v, rem - 1);
+            };
+        };
+    };
+    if size(&nodes) != visited { return badCondCfg(); };
+    return CondCfgInfo { ok: true, exitBlock: exit, condBlocks: nodes };
+};
+
+fn fastGuardRows(defAssigned: &HashMap<Int, HashSet<Int>>, block: &FullBlock) -> Bool ~ {
     n = size(&block.lines);
-    if n = 0 { return false; };
-    term = get(&block.lines, n - 1);
-    if !wordIs(term, 0, "switch") { return false; };
-    end = operandEnd(term, 1);
-    if end + 2 != size(term) { return false; };
-    yesOpt = integerAt(term, end);
-    noOpt = integerAt(term, end + 1);
-    if yesOpt is Option::None || noOpt is Option::None { return false; };
-    yes = (yesOpt as Option::Some).value;
-    no = (noOpt as Option::Some).value;
-    if yes = block.id || no = block.id || no = yes { return false; };
-    isDirectBody = yes = spec.body;
-    isNegBody = !isDirectBody && n = 1 && wordIs(term, 1, "copy") && no = spec.body;
-    if !isDirectBody && !isNegBody { return false; };
+    if n <= 1 { return true; };
     daIdx = defAssigned.lookupIndex(&block.id);
     emptyDef = HashSet::new();
     defRef = if daIdx >= 0 { defAssigned.valueRefAt(daIdx) } else { &emptyDef };
-    if n > 1 {
-        for i in 0..n - 1 {
-            row = get(&block.lines, i);
-            if wordIs(row, 0, "assignref") { return false; };
-            if wordIs(row, 0, "ghost") && wordIs(row, 1, "validation") { return false; };
-            if wordIs(row, 0, "assign") {
-                if swapRefRootTok(row) is Option::Some { return false; };
-                d = integerAt(row, 1);
-                if d is Option::None || defRef.contains(&(d as Option::Some).value) { return false; };
-                if wordIs(row, 2, "binary") && (wordIs(row, 3, "div") || wordIs(row, 3, "mod")) { return false; };
-            };
+    for i in 0..n - 1 {
+        row = get(&block.lines, i);
+        if wordIs(row, 0, "assignref") { return false; };
+        if wordIs(row, 0, "ghost") && wordIs(row, 1, "validation") { return false; };
+        if wordIs(row, 0, "assign") {
+            if swapRefRootTok(row) is Option::Some { return false; };
+            d = integerAt(row, 1);
+            if d is Option::None || defRef.contains(&(d as Option::Some).value) { return false; };
+            if wordIs(row, 2, "binary") && (wordIs(row, 3, "div") || wordIs(row, 3, "mod")) { return false; };
         };
     };
-    effYes = if isDirectBody { yes } else { no };
-    effNo = if isDirectBody { no } else { yes };
-    orChain = orChainOf(fnInfo, effYes, effNo);
-    if !orChain.ok { return false; };
-    exitBlk = orChain.exitBlock;
-    if exitBlk = block.id || exitBlk = spec.body { return false; };
-    rIdx = regions.lookupIndex(&block.id);
-    if rIdx >= 0 && regions.valueRefAt(rIdx).contains(&exitBlk) { return false; };
     return true;
+};
+fn directLoopExit(spec: &LoopInfo, block: &FullBlock) -> Int ~ {
+    n = size(&block.lines);
+    if n = 0 { return 0 - 1; };
+    term = get(&block.lines, n - 1);
+    if !wordIs(term, 0, "switch") { return 0 - 1; };
+    edges = guardSuccessors(term);
+    if size(&edges) != 2 { return 0 - 1; };
+    yes = get(&edges, 0);
+    no = get(&edges, 1);
+    if yes = no || yes = spec.header || no = spec.header { return 0 - 1; };
+    if yes = spec.body { return no; };
+    if no = spec.body && n = 1 && wordIs(term, 1, "copy") { return yes; };
+    return 0 - 1;
+};
+fn canUseFastLoop(
+    graph: &LoopGuardGraph,
+    regions: &HashMap<Int, HashSet<Int>>,
+    spec: &LoopInfo,
+    opposite: Int
+) -> Bool ~ {
+    lex = spec.lexicalExit;
+    if !(lex is LexicalExit::Block) || (lex as LexicalExit::Block).id != opposite { return false; };
+    if opposite < 0 || spec.body = 0 || !graph.blocks.contains(&opposite) || !graph.blocks.contains(&spec.body) { return false; };
+    rIdx = regions.lookupIndex(&spec.header);
+    if rIdx >= 0 && regions.valueRefAt(rIdx).contains(&opposite) { return false; };
+    if guardHasOnlyHeaderPredecessor(graph, spec.header, spec.body) { return true; };
+    reaching = guardBodyPredecessors(graph, spec.header, spec.body);
+    if reaching is Option::None { return false; };
+    return !(reaching as Option::Some).value.contains(&opposite);
 };
 fn sortedInts(set: &HashSet<Int>) -> List<Int> ~ {
     n = set.size();
@@ -1111,18 +939,6 @@ fn encodeInvariantClause(penv: &ProgramEnv, env: &SplitEnv, clauseId: Int, keep:
     checks = appendSteps(accChecks, &chkSteps); checks.push(notedCheck);
     assumptions = appendSteps(accAssumptions, &chkSteps); assumptions.push(assumption);
     return InvariantAcc { ok: true, extra: chkExtra, checks: checks, assumptions: assumptions, state: chkState };
-};
-
-struct OrTestsAcc { pub ok: Bool, pub values: List<LoopTest>, pub state: BuildState };
-fn encodeOneOrTest(raw: &RawOrTest, acc: OrTestsAcc) -> OrTestsAcc ~ {
-    if !acc.ok { return acc; };
-    lref = operandAt(&raw.leftToks, 0, size(&raw.leftToks), acc.state);
-    if !lref.ok { return OrTestsAcc { ok: false, values: acc.values, state: lref.state }; };
-    rref = operandAt(&raw.rightToks, 0, size(&raw.rightToks), lref.state);
-    if !rref.ok { return OrTestsAcc { ok: false, values: acc.values, state: rref.state }; };
-    nr = normalRelation(raw.relation, lref.refVal, rref.refVal);
-    item = LoopTest { relation: nr.relation, left: nr.left, right: nr.right };
-    acc.values.push(item); p4t8 = mem::replace(&mut acc.values, []); return OrTestsAcc { ok: true, values: p4t8, state: rref.state };
 };
 
 struct GenVariantResult { pub ok: Bool, pub hasGenVariant: Bool, pub steps: List<EncStep>, pub refVal: ValueRef, pub extra: List<AstNode>, pub state: BuildState };
@@ -1445,39 +1261,18 @@ fn encodeLoop(
     rel: Int,
     leftRef: ValueRef,
     rightRef: ValueRef,
-    variantInfo: VariantTestInfo,
     extra: List<AstNode>,
     withCondition: BuildState
 ) -> LoopEncoding ~ {
-    orChain = orChainOf(fnInfo, yes, no);
-    if !orChain.ok { return rejectedLoop(extra, withCondition); };
-    exitBlock = orChain.exitBlock;
     if yes != spec.body || yes = blockId || no = blockId || no = yes { return rejectedLoop(extra, withCondition); };
 
     let noCondBlocks: List<Int> = [];
     core = encodeLoopCore(penv, refs, regions, defAssigned, lifetimes, fnInfo, blockId, spec, &noCondBlocks, dummyLocal, extra, withCondition);
     if !core.ok { return rejectedLoop(core.extra, core.state); };
 
-    orAcc = OrTestsAcc { ok: true, values: [], state: core.state };
-    for rawTest in &orChain.tests {
-        orAcc = encodeOneOrTest(rawTest, orAcc);
-    };
-    if !orAcc.ok { return rejectedLoop(core.extra, orAcc.state); };
-
     norm = normalRelation(rel, leftRef, rightRef);
-    let vTest: Option<LoopVariantTest> = Option::None;
-    if variantInfo.found {
-        vTest = Option::Some {
-            value: LoopVariantTest {
-                object: variantInfo.object,
-                family: variantInfo.familyId,
-                constructor: variantInfo.constructorId,
-            },
-        };
-    };
-
     ending = ExecutionEnd::Loop {
-        exit: exitBlock,
+        exit: no,
         body: yes,
         region: core.regionSorted,
         checks: core.checks,
@@ -1491,10 +1286,10 @@ fn encodeLoop(
         variantMode: core.effectiveMode,
         variantOther: core.upperRef,
         zero: core.zeroRef,
-        variantTest: vTest,
-        orTests: orAcc.values,
+        variantTest: Option::None,
+        orTests: [],
     };
-    return LoopEncoding { ok: true, extra: core.extra, checkNotes: core.checkNotes, ending: ending, state: orAcc.state };
+    return LoopEncoding { ok: true, extra: core.extra, checkNotes: core.checkNotes, ending: ending, state: core.state };
 };
 fn encodeLoopCfg(
     penv: &ProgramEnv,

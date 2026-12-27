@@ -80,6 +80,7 @@ def manifest(compiler):
         Bucket('integration-heavy-b2', [
             Lane(2, [python('opt_replay')]),
             Lane(2, [
+                python('direct_loop_guards'),
                 python('clone_elision'),
                 native('native_interfaces', mir, checked=False, entry_finish=True),
                 python('worker_wire'),
