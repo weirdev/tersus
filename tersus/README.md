@@ -74,9 +74,12 @@ python3 -B scripts/testing/test_ir_coverage.py
 
 Run from `tersus/` on Linux x86-64 with the verified cold-build inputs. The
 first command measures the pinned compiler, not unbootstrapped source edits.
-`check` and `llvm` also work after `--`. The second measures a freestanding
-program emitted from current source. Supply a validator wire batch as `batch.txt`
-(or use a different program, with program arguments after `--`). Use deterministic,
+`check` and `llvm` after `--` each take exactly one source file. For `test`,
+use existing test files or directories (default `tests/corpus`), optionally
+with one `--filter TEXT` and one `--shard K/N` (1-based). The second command
+measures a freestanding program emitted from current source. Source stdin (`-`)
+is unsupported. `--stdin FILE` supplies runtime input only with `--program`;
+pass program arguments after `--`. Use deterministic,
 repeatable inputs: the tool runs the workload **twice**. Both executions must
 succeed with matching stdout and stderr, ignoring only native test elapsed times.
 An empty test selection fails. Leave timing and profiling diagnostics off.
@@ -85,9 +88,10 @@ The tool instruments temporary LLVM IR and links it at `-O0`. It counts distinct
 entries and numbered `bbN` blocks in emitted `fn.` symbols, including compiler
 unit prefixes, generic instances and library code. Threads mark a shared bitmap.
 The JSON includes the IR digest, hit and total counts, and each symbol's missed
-blocks. This is not source-line or branch coverage. It excludes separate binaries
-(such as the compiler's validator), runtime and entry shims, synthesized helpers
-outside `fn.`, and code pruned before emission. Compiler runs first check
+blocks. This is not source-line or branch coverage. It excludes top-level
+statements in `@tersus_main`, separate binaries (such as the compiler's
+validator), runtime and entry shims, helpers outside `fn.`, and code pruned
+before emission. Compiler runs first check
 `examples/hello.tersus` and clear the bitmap so a cold validator build doesn't
 count toward the tests. This can take several minutes. Use the same IR and cache
 conditions when comparing reports. Each target run has a 30-minute timeout.

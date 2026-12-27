@@ -26,6 +26,25 @@ class CoverageTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             cov.test_output(b'Summary: 0 passed, 0 failed (1s)\n')
 
+    def test_invalid_workloads_fail_before_compilation(self):
+        source = str(cov.ROOT / 'examples/hello.tersus')
+        for args in (['--program', '-'], ['--', 'check', '-'], ['--', 'llvm', '-'],
+                     ['--', 'check', source, source], ['--', 'llvm'],
+                     ['--stdin', source, '--', 'check', source],
+                     ['--', 'test', '--shard', '0/16'], ['--', 'test', '--shard', '3/2'],
+                     ['--', 'test', '--shard', '1/1000000000000'],
+                     ['--', 'test', '--shard', 'a/b'], ['--', 'test', '--filter'],
+                     ['--', 'test', '--filter', ''], ['--', 'test', '--filter', '--shard', '1/2'],
+                     ['--', 'test', '--filter', 'one', '--filter', 'two'],
+                     ['--', 'test', '--unknown'], ['--', 'test', source, source + '.missing'],
+                     ['--', 'test', str(cov.ROOT / 'README.md')]):
+            with self.subTest(args=args):
+                proc = subprocess.run([sys.executable, cov.__file__, *args], input=b'return 42;',
+                                      capture_output=True, timeout=10)
+                self.assertEqual(proc.returncode, 2, proc.stderr)
+                self.assertEqual(proc.stdout, b'')
+                self.assertIn(b'error:', proc.stderr)
+
     def test_opposite_paths_and_threshold(self):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / 'branch.tersus'
@@ -34,9 +53,14 @@ class CoverageTest(unittest.TestCase):
 fn withArg() -> Int { writeByte(65u8); return 1; };
 @noinline
 fn withoutArg() -> Int { writeByte(66u8); return 2; };
-if argCount() = 0 { return withoutArg(); };
-return withArg();
+@noinline
+fn choose(n: Int) -> Int {
+    if n = 0 { return withoutArg(); };
+    return withArg();
+};
+return choose(argCount());
 ''')
+            missed = []
             for args, threshold in [([], '0'), (['x'], '100')]:
                 proc = subprocess.run([sys.executable, cov.__file__, '--program', source,
                                        '--min-block-percent', threshold, '--', *args],
@@ -50,8 +74,14 @@ return withArg();
                     self.assertEqual(row['called'], called)
                     self.assertGreater(row['blocks'], 0)
                     self.assertEqual(len(row['missed']) < row['blocks'], called)
+                branch = report['symbols']['fn.choose']
+                self.assertTrue(branch['called'])
+                self.assertLess(len(branch['missed']), branch['blocks'])
+                missed.append(set(branch['missed']))
                 self.assertGreater(report['blocks_hit'], 0)
                 self.assertLess(report['blocks_hit'], report['blocks_total'])
+            self.assertTrue(missed[0] - missed[1], missed)
+            self.assertTrue(missed[1] - missed[0], missed)
 
 
 if __name__ == '__main__':
