@@ -64,6 +64,37 @@ also requires rejection of invalid source, bad wire and a different valid AST.
 These are selected cases, not a claim that arbitrary programs are portable.
 A missing toolchain, unexpected timeout, compiler refusal or mismatch fails the run.
 
+### Execution coverage
+
+```sh
+python3 -B scripts/testing/ir_coverage.py -- test --filter 'field_mutation / basic struct field' tests/corpus/field_mutation.tests > compiler.json
+python3 -B scripts/testing/ir_coverage.py --program lib/validation/driver.tersus --package-root data="$PWD/lib/data" --stdin batch.txt > validator.json
+python3 -B scripts/testing/test_ir_coverage.py
+```
+
+Run from `tersus/` on Linux x86-64 with the verified cold-build inputs. The
+first command measures the pinned compiler, not unbootstrapped source edits.
+`check` and `llvm` also work after `--`. The second measures a freestanding
+program emitted from current source. Supply a validator wire batch as `batch.txt`
+(or use a different program, with program arguments after `--`). Use deterministic,
+repeatable inputs: the tool runs the workload **twice**. Both executions must
+succeed with matching stdout and stderr, ignoring only native test elapsed times.
+An empty test selection fails. Leave timing and profiling diagnostics off.
+
+The tool instruments temporary LLVM IR and links it at `-O0`. It counts distinct
+entries and numbered `bbN` blocks in emitted `fn.` symbols, including compiler
+unit prefixes, generic instances and library code. Threads mark a shared bitmap.
+The JSON includes the IR digest, hit and total counts, and each symbol's missed
+blocks. This is not source-line or branch coverage. It excludes separate binaries
+(such as the compiler's validator), runtime and entry shims, synthesized helpers
+outside `fn.`, and code pruned before emission. Compiler runs first check
+`examples/hello.tersus` and clear the bitmap so a cold validator build doesn't
+count toward the tests. This can take several minutes. Use the same IR and cache
+conditions when comparing reports. Each target run has a 30-minute timeout.
+`--min-block-percent N` fails below N after printing the report.
+Missing measurements or build/run failures fail instead of reporting zero.
+The test drives both sides of a branch and checks the threshold failure.
+
 ### Debugging proofs
 
 Use [`tersus proof`](PROOF_HELPER.md) to see why an obligation failed or what facts
