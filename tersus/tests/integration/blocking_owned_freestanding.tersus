@@ -1,0 +1,118 @@
+// Native coverage through the public owned bridge and built-in pools.
+import std::arc { Arc };
+import std::atomic::atomic { AtomicInt, Ordering };
+import std::async::pool { OwnedBlockingFuture, OwnedBlockingWork, spawnBlockingOwned, spawnBlockingOwnedInline, spawnBlockingOwnedOnFixed };
+import std::future::future { Future };
+import std::async::block { blockOn };
+import std::pool { InlinePool, FixedThreadPool, ioThreadPool };
+import std::sync::channel { MpmcChannel, RecvResult, SendResult };
+import std::task::task { Context, Poll, Waker };
+
+struct OwnedProbe {
+    value: Int,
+    drops: Arc<AtomicInt>,
+};
+
+impl Drop for OwnedProbe {
+    fn drop(self: Self) -> Int {
+        d = (*self.drops).fetchAdd(1, Ordering::AcqRel);
+        return 0;
+    };
+};
+
+struct InlineWork { held: OwnedProbe };
+impl OwnedBlockingWork<OwnedProbe, OwnedProbe> for InlineWork {
+    fn runOwned(self: Self, input: OwnedProbe) -> OwnedProbe [{ }] [{ }] ~ {
+        if self.held.value != 29 { d = intrinsic::trap(1); };
+        return input;
+    };
+};
+
+struct GatedWork { entered: MpmcChannel<Int>, gate: MpmcChannel<Int> };
+impl OwnedBlockingWork<OwnedProbe, OwnedProbe> for GatedWork {
+    fn runOwned(self: Self, input: OwnedProbe) -> OwnedProbe [{ }] [{ }] ~ {
+        e = self.entered.send(1);
+        g = self.gate.recv();
+        return input;
+    };
+};
+
+struct QueuedWork { held: OwnedProbe, calls: Arc<AtomicInt> };
+impl OwnedBlockingWork<OwnedProbe, OwnedProbe> for QueuedWork {
+    fn runOwned(self: Self, input: OwnedProbe) -> OwnedProbe [{ }] [{ }] ~ {
+        d = (*self.calls).fetchAdd(1, Ordering::Relaxed);
+        return input;
+    };
+};
+
+struct DefaultWork { };
+impl OwnedBlockingWork<String, String> for DefaultWork {
+    fn runOwned(self: Self, input: String) -> String [{ }] [{ }] ~ { return input; };
+};
+
+fn discardProbe(value: OwnedProbe) -> Int ~ { return 0; };
+fn discardProbeFuture<W>(value: OwnedBlockingFuture<OwnedProbe, W, OwnedProbe>) -> Int ~ { return 0; };
+
+fn checkInline() -> Bool ~ {
+    drops = Arc::new(AtomicInt::new(0));
+    input = OwnedProbe { value: 13, drops: drops.clone() };
+    held = OwnedProbe { value: 29, drops: drops.clone() };
+    pool = InlinePool::new();
+    let f: OwnedBlockingFuture<OwnedProbe, InlineWork, OwnedProbe> = spawnBlockingOwnedInline(&pool, input, InlineWork { held: held });
+    // The ready output stays in the future, but the work has already been disposed of.
+    if (*drops).load(Ordering::Acquire) != 1 { return false; };
+    cx = Context::fromWaker(Waker::noop());
+    p = f.poll(&mut cx);
+    if !(p is Poll::Ready) { return false; };
+    result = (p as Poll::Ready).value;
+    if !(result is Result::Ok) { return false; };
+    output = (result as Result::Ok).value;
+    if output.value != 13 { return false; };
+    d = discardProbe(output);
+    again = f.poll(&mut cx);
+    return again is Poll::Pending && (*drops).load(Ordering::Acquire) = 2;
+};
+
+fn checkRunningDrop() -> Bool ~ {
+    drops = Arc::new(AtomicInt::new(0));
+    let entered: MpmcChannel<Int> = MpmcChannel::bounded(1);
+    let gate: MpmcChannel<Int> = MpmcChannel::bounded(1);
+    pool = FixedThreadPool::new(1, 1);
+    input = OwnedProbe { value: 79, drops: drops.clone() };
+    f = spawnBlockingOwnedOnFixed(&pool, input, GatedWork { entered: entered.share(), gate: gate.share() });
+    started = entered.recv();
+    cx = Context::fromWaker(Waker::noop());
+    pending = f.poll(&mut cx) is Poll::Pending;
+    d = discardProbeFuture(f);
+    retained = (*drops).load(Ordering::Acquire) = 0;
+
+    queuedDrops = Arc::new(AtomicInt::new(0));
+    queuedCalls = Arc::new(AtomicInt::new(0));
+    queued = spawnBlockingOwnedOnFixed(&pool, OwnedProbe { value: 80, drops: queuedDrops.clone() }, QueuedWork {
+        held: OwnedProbe { value: 81, drops: queuedDrops.clone() }, calls: queuedCalls.clone(),
+    });
+    dq = discardProbeFuture(queued);
+    revoked = (*queuedDrops).load(Ordering::Acquire) = 2;
+
+    released = gate.send(1);
+    joined = pool.shutdown();
+    return started is RecvResult::Value && pending && retained && released is SendResult::Sent
+        && joined is Result::Ok && (*drops).load(Ordering::Acquire) = 1
+        && revoked && (*queuedDrops).load(Ordering::Acquire) = 2 && (*queuedCalls).load(Ordering::Acquire) = 0;
+};
+
+fn checkDefault() -> Bool ~ {
+    pool = ioThreadPool();
+    let f: OwnedBlockingFuture<String, DefaultWork, String> = spawnBlockingOwned(&pool, String::fromStr("default-owned"), DefaultWork { });
+    r = blockOn(f);
+    return match r {
+        Result::Ok { value: v } => v.eqStr("default-owned"),
+        Result::Err { error: e } => false,
+    };
+};
+
+if !checkInline() { return 1; };
+if !checkRunningDrop() { return 2; };
+if !checkDefault() { return 3; };
+"BLOCKING_OWNED_FREESTANDING_OK\n".print();
+return 0;

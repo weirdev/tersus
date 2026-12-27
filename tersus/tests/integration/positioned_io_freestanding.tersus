@@ -1,0 +1,86 @@
+// A held descriptor and caller-owned storage across a single positioned syscall.
+import std::async::fs { AsyncFile, SharedFd, readSharedAt, writeSharedAt, positionedWriteResult, createDir, removeDirAll };
+import std::core::storage { listWithCapacity, listByteSlicePtr, listByteFillFrom };
+import std::async::block { blockOn };
+import std::io::io { IoError, IoErrorKind };
+import std::process { id };
+
+fn okCount(r: Result<Int, IoError>, n: Int) -> Bool [{ }] [{ }] {
+    return r is Result::Ok && (r as Result::Ok).value = n;
+};
+
+fn errorCode(r: Result<Int, IoError>, code: Int) -> Bool [{ }] [{ }] {
+    return r is Result::Err && (r as Result::Err).error.osCode = code;
+};
+
+fn checkRead(reader: &SharedFd, writer: &SharedFd) -> Int [{ }] [{ }] ~ {
+    let buf: List<Byte> = listWithCapacity(16);
+    buf.push(toByte(33));
+    ptr = listByteSlicePtr(&buf, 0, 1);
+    r = readSharedAt(reader, 0, &mut buf, 8);
+    // The result bound and exact append length are checked facts.
+    if r is Result::Ok {
+        affirm (r as Result::Ok).value <= 8;
+        affirm size(buf) = 1 + (r as Result::Ok).value;
+    };
+    if !okCount(r, 2) || listByteSlicePtr(&buf, 0, 1) != ptr { return 10; };
+    if !String { bytes: clone(buf) }.eqStr("!ab") { return 11; };
+    if !okCount(readSharedAt(reader, 2, &mut buf, 5), 0) { return 12; };
+    (buf, zero) = listByteFillFrom(buf, 0, fn(ptr: Int, cap: Int) -> Int => 0 - 9);
+    if zero != 0 { return 13; };
+    if !errorCode(readSharedAt(writer, 0, &mut buf, 5), 9) { return 14; };
+    (buf, bad) = listByteFillFrom(buf, 5, move fn(self, offered: Int, cap: Int) -> Int {
+        // Report an invalid count without touching memory; also catch bounce buffers.
+        if offered != ptr + 3 || cap != 5 { return 0 - 9; };
+        return 6;
+    });
+    if bad != 0 - 5 || listByteSlicePtr(&buf, 0, 1) != ptr || !String { bytes: buf }.eqStr("!ab") { return 15; };
+
+    return checkReadFailure(writer);
+};
+
+fn checkReadFailure(writer: &SharedFd) -> Int [{ }] [{ }] ~ {
+    let full: List<Byte> = listWithCapacity(1);
+    full.push(toByte(63));
+    failed = readSharedAt(writer, 0, &mut full, 12);
+    if !errorCode(failed, 9) || !String { bytes: full }.eqStr("?") { return 16; };
+    return 0;
+};
+
+fn checkWrite(writer: &SharedFd) -> Int [{ }] [{ }] ~ {
+    let src: List<Byte> = [toByte(33), toByte(97), toByte(98), toByte(63)];
+    short = positionedWriteResult(1, 2);
+    if short is Result::Ok { affirm (short as Result::Ok).value <= 2; };
+    if !okCount(short, 1) { return 20; };
+    if !okCount(positionedWriteResult(0, 2), 0) { return 21; };
+    oversized = positionedWriteResult(3, 2);
+    if oversized is Result::Ok || (oversized as Result::Err).error.kind != IoErrorKind::Other { return 22; };
+    if !okCount(writeSharedAt(writer, 0, &src, 4, 0), 0) { return 23; };
+    if !okCount(writeSharedAt(writer, 0, &src, 1, 2), 2) { return 24; };
+    if !String { bytes: src }.eqStr("!ab?") { return 25; };
+    return 0;
+};
+
+fn exercise(path: &String) -> Int [{ }] [{ }] ~ {
+    w = blockOn(AsyncFile::createNew(clone(*path)));
+    if w is Result::Err { return 1; };
+    writer = (w as Result::Ok).value;
+    wg = writer.shareFd();
+    ws = checkWrite(&wg);
+    if ws != 0 { return ws; };
+    r = blockOn(AsyncFile::open(clone(*path)));
+    if r is Result::Err { return 2; };
+    reader = (r as Result::Ok).value;
+    rg = reader.shareFd();
+    return checkRead(&rg, &wg);
+};
+
+root = "/tmp/tersus_positioned_io_".concatString(String::fromInt(id()));
+if blockOn(createDir(clone(root))) is Result::Err { return 4; };
+path = clone(root).concatStr("/file");
+status = exercise(&path);
+removed = blockOn(removeDirAll(root));
+if status != 0 { return status; };
+if removed is Result::Err { return 3; };
+printed = "POSITIONED_IO_OK\n".print();
+return 0;

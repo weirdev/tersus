@@ -1,10 +1,9 @@
-// Asynchronous filesystem IO: ABA-safe SharedFd, positioned AsyncFile (default ioThreadPool()
-// and explicit *On<P: ThreadPool> entry points), cancellable AsyncCloseFuture, sequential
-// AsyncFileStream (AsyncRead + AsyncWrite + seek), and one-shot async fs helpers.
+// Asynchronous filesystem IO: ABA-safe SharedFd, positioned AsyncFile,
+// cancellable AsyncCloseFuture, sequential AsyncFileStream, and one-shot async fs helpers.
 import std::core::types { List, Option, Result };
 import std::string { String };
-import std::core::ownership { Clone, Copy, Drop, NoRef };
-import std::core::storage { listByteSlicePtr, listByteFillFrom };
+import std::core::ownership { Clone, Copy, Drop, NoRef, System };
+import std::core::storage { listByteSlicePtr, listByteFillFrom, listGet };
 import std::arc { Arc };
 import std::atomic::atomic { AtomicInt, Ordering, load64Ord, rmw64Sub };
 import std::sync::locks { Mutex };
@@ -17,8 +16,11 @@ import std::sys::alloc { rtAllocBytes, rtFreePtr };
 import std::io::io { IoErrorKind, IoError, SeekFrom };
 import std::fs::fs;
 import std::fs::fs { Metadata, DirEntry, makeCPath, cpathPtr, parseStatBuf };
-import std::pool { PoolError, ThreadPool, DefaultIoPool, ioThreadPool };
-import std::async::blocking { BlockingFuture, spawnBlocking };
+import std::pool { PoolError, ThreadPool, InlinePool, FixedThreadPool, ioThreadPool };
+import std::async::blocking {
+    BlockingFuture, spawnBlocking,
+    OwnedBlockingFuture, OwnedBlockingWork, spawnBlockingOwned, spawnBlockingOwnedOnFixed, spawnBlockingOwnedInline
+};
 import std::async::io { AsyncRead, AsyncWrite };
 import std::async::waiter {
     WaiterEntry, WaitQueue, wqNew, wqRegister, wqCancel, wqDrainAll, wakeAllEntries
@@ -156,6 +158,81 @@ impl<V: NoRef> Future for AsyncIoFuture<V>  {
     };
 };
 
+// The buffer is returned on scheduling and syscall errors as well as success.
+struct BufferedIoResult {
+    pub buffer: List<Byte, System>,
+    pub outcome: Result<Int, IoError>,
+};
+
+// Fix the buffer's allocator for cross-thread transfer. The bridge carries only these bytes.
+struct BufferedIoInput {
+    bytes: List<Byte, System>,
+};
+
+struct BufferedIoFuture {
+    inner: OwnedBlockingFuture<BufferedIoInput, BufferedIoWork, BufferedIoResult>,
+};
+
+impl Future for BufferedIoFuture {
+    type Output = BufferedIoResult;
+    fn poll(self: &mut Self, cx: &mut Context) -> Poll<BufferedIoResult> writes(self, cx) [{ }] [{ }] ~ {
+        pr = self.inner.poll(cx);
+        return match pr {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready { value: r } => {
+                match r {
+                    Result::Ok { value: done } => Poll::Ready { value: done },
+                    Result::Err { error: rejected } => {
+                        (input, pe) = rejected;
+                        Poll::Ready {
+                            value: BufferedIoResult { buffer: input.bytes, outcome: Result::Err { error: mapPoolIoErr(pe) } },
+                        }
+                    },
+                }
+            },
+        };
+    };
+};
+
+enum BufferedIoOp {
+    Read { maxBytes: Int },
+    Write { offInBuf: Int, len: Int },
+};
+
+// Only the bytes are returnable input; dropping the work releases the fd.
+struct BufferedIoWork {
+    fd: SharedFd,
+    off: Int,
+    op: BufferedIoOp,
+} invariant [{
+    affirm off >= 0;
+    affirm op is BufferedIoOp::Read => (op as BufferedIoOp::Read).maxBytes >= 0;
+    affirm op is BufferedIoOp::Write => (op as BufferedIoOp::Write).offInBuf >= 0;
+    affirm op is BufferedIoOp::Write => (op as BufferedIoOp::Write).len >= 0;
+}];
+
+impl OwnedBlockingWork<BufferedIoInput, BufferedIoResult> for BufferedIoWork {
+    fn runOwned(self: Self, input: BufferedIoInput) -> BufferedIoResult [{ }] [{ }] ~ {
+        buf = input.bytes;
+        return match self.op {
+            BufferedIoOp::Read { maxBytes: maxBytes } => {
+                bytes = buf;
+                r = readSharedAt(&self.fd, self.off, &mut bytes, maxBytes);
+                BufferedIoResult { buffer: bytes, outcome: r }
+            },
+            BufferedIoOp::Write { offInBuf: offInBuf, len: len } => {
+                // The generic bridge does not carry the submission-time relation to the input length.
+                n = size(&buf);
+                if offInBuf > n || len > n - offInBuf {
+                    return BufferedIoResult { buffer: buf, outcome: Result::Err { error: IoError::new(IoErrorKind::InvalidInput) } };
+                };
+                r = writeSharedAt(&self.fd, self.off, &buf, offInBuf, len);
+                BufferedIoResult { buffer: buf, outcome: r }
+            },
+        };
+    };
+};
+
 // ---------------- Low-level worker syscalls (always holding SharedFd guard!) ----------------
 
 fn workerOpenPath(path: String, flags: Int, mode: Int) -> Result<AsyncFile, IoError> [{ }] [{ }] ~ {
@@ -173,76 +250,61 @@ fn workerOpenPath(path: String, flags: Int, mode: Int) -> Result<AsyncFile, IoEr
     return Result::Ok { value: AsyncFile { sfd: sharedFdNew(fd) } };
 };
 
-fn workerReadAt(guard: SharedFd, off: Int, maxBytes: Int) -> Result<List<Byte>, IoError> [{ }] [{ }] ~ {
-    let out: List<Byte> = [];
-    if off < 0 || maxBytes < 0 { return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) }; };
-    if maxBytes = 0 { return Result::Ok { value: out }; };
+// One positioned operation under the caller's descriptor guard.
+fn readSharedAt(guard: &SharedFd, off: Int, dst: &mut List<Byte>, maxBytes: Int) -> Result<Int, IoError> writes(dst) [{
+    affirm off >= 0; affirm maxBytes >= 0;
+}] [{
+    affirm return is Result::Ok => (return as Result::Ok).value >= 0;
+    affirm return is Result::Ok => (return as Result::Ok).value <= maxBytes;
+    affirm return is Result::Ok => size(*dst) = old(size(*dst)) + (return as Result::Ok).value;
+    affirm return is Result::Err => size(*dst) = old(size(*dst));
+    affirm size(*dst) >= old(size(*dst));
+    affirm forall j in 0..old(size(*dst)): listGet(*dst, j) === old(listGet(*dst, j));
+}] ~ {
     fd = guard.fd();
-    (out, n) = listByteFillFrom(out, maxBytes, move fn(self, ptr: Int, cap: Int) -> Int ~ {
-        if cap <= 0 || off < 0 { return 0; };
-        r = sysPread(fd, ptr, cap, off);
-        while r = errIntr() [{ }] ~ {
-            r = sysPread(fd, ptr, cap, off);
-        };
-        return r;
+    cur = mem::replace(dst, []);
+    (updated, n) = listByteFillFrom(cur, maxBytes, move fn(self, ptr: Int, cap: Int) -> Int ~ {
+        if cap < 0 || off < 0 { return 0 - 22; };
+        return sysPread(fd, ptr, cap, off);
     });
-    if n < 0 {
-        return Result::Err { error: IoError::fromErrno(0 - n) };
-    };
+    *dst = updated;
+    if n < 0 { return Result::Err { error: IoError::fromErrno(0 - n) }; };
+    return Result::Ok { value: n };
+};
+
+fn writeSharedAt(guard: &SharedFd, off: Int, data: &List<Byte>, offInBuf: Int, len: Int) -> Result<Int, IoError> [{
+    affirm off >= 0; affirm offInBuf >= 0; affirm len >= 0; affirm len <= size(data) - offInBuf;
+}] [{
+    affirm return is Result::Ok => (return as Result::Ok).value >= 0;
+    affirm return is Result::Ok => (return as Result::Ok).value <= len;
+}] ~ {
+    if len = 0 { return Result::Ok { value: 0 }; };
+    ptr = listByteSlicePtr(data, offInBuf, len);
+    return positionedWriteResult(sysPwrite(guard.fd(), ptr, len, off), len);
+};
+
+fn positionedWriteResult(n: Int, len: Int) -> Result<Int, IoError> [{ }] [{
+    affirm return is Result::Ok => (return as Result::Ok).value >= 0;
+    affirm return is Result::Ok => (return as Result::Ok).value <= len;
+}] {
+    if isSysError(n) { return Result::Err { error: IoError::fromErrno(0 - n) }; };
+    if n < 0 || n > len { return Result::Err { error: IoError::new(IoErrorKind::Other) }; };
+    return Result::Ok { value: n };
+};
+
+fn workerReadAt(guard: SharedFd, off: Int, maxBytes: Int) -> Result<List<Byte>, IoError> [{ }] [{ }] ~ {
+    if off < 0 || maxBytes < 0 { return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) }; };
+    let out: List<Byte> = [];
+    r = readSharedAt(&guard, off, &mut out, maxBytes);
+    if r is Result::Err { return Result::Err { error: (r as Result::Err).error }; };
     return Result::Ok { value: out };
 };
 
-fn workerReadAtBuf(guard: SharedFd, off: Int, buf: List<Byte>, maxBytes: Int) -> Result<(List<Byte>, Int), IoError> [{ }] [{ }] ~ {
-    out = buf;
-    if off < 0 || maxBytes < 0 { return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) }; };
-    if maxBytes = 0 { return Result::Ok { value: (out, 0) }; };
-    fd = guard.fd();
-    (out, n) = listByteFillFrom(out, maxBytes, move fn(self, ptr: Int, cap: Int) -> Int ~ {
-        if cap <= 0 || off < 0 { return 0; };
-        r = sysPread(fd, ptr, cap, off);
-        while r = errIntr() [{ }] ~ {
-            r = sysPread(fd, ptr, cap, off);
-        };
-        return r;
-    });
-    if n < 0 {
-        return Result::Err { error: IoError::fromErrno(0 - n) };
-    };
-    return Result::Ok { value: (out, n) };
-};
-
 fn workerWriteAt(guard: SharedFd, off: Int, data: List<Byte>, offInBuf: Int, len: Int) -> Result<Int, IoError> [{ }] [{ }] ~ {
-    if off < 0 || offInBuf < 0 || len < 0 || offInBuf + len > size(&data) {
+    if off < 0 || offInBuf < 0 || len < 0 || len > size(&data) - offInBuf {
         return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) };
     };
-    if len = 0 { return Result::Ok { value: 0 }; };
-    fd = guard.fd();
-    ptr = listByteSlicePtr(&data, offInBuf, len);
-    r = sysPwrite(fd, ptr, len, off);
-    while r = errIntr() [{ }] ~ {
-        r = sysPwrite(fd, ptr, len, off);
-    };
-    if isSysError(r) {
-        return Result::Err { error: IoError::fromErrno(0 - r) };
-    };
-    return Result::Ok { value: r };
-};
-
-fn workerWriteAtBuf(guard: SharedFd, off: Int, data: List<Byte>, offInBuf: Int, len: Int) -> Result<(List<Byte>, Int), IoError> [{ }] [{ }] ~ {
-    if off < 0 || offInBuf < 0 || len < 0 || offInBuf + len > size(&data) {
-        return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) };
-    };
-    if len = 0 { return Result::Ok { value: (data, 0) }; };
-    fd = guard.fd();
-    ptr = listByteSlicePtr(&data, offInBuf, len);
-    r = sysPwrite(fd, ptr, len, off);
-    while r = errIntr() [{ }] ~ {
-        r = sysPwrite(fd, ptr, len, off);
-    };
-    if isSysError(r) {
-        return Result::Err { error: IoError::fromErrno(0 - r) };
-    };
-    return Result::Ok { value: (data, r) };
+    return writeSharedAt(&guard, off, &data, offInBuf, len);
 };
 
 fn workerAppendWrite(guard: SharedFd, data: List<Byte>, offInBuf: Int, len: Int) -> Result<Int, IoError> [{ }] [{ }] ~ {
@@ -522,12 +584,20 @@ fn asyncReadAtOn<P: ThreadPool>(pool: &P, fd: SharedFd, off: Int, maxBytes: Int)
     };
 };
 
-fn asyncReadAtBufOn<P: ThreadPool>(pool: &P, fd: SharedFd, off: Int, buf: List<Byte>, maxBytes: Int) -> AsyncIoFuture<(List<Byte>, Int)>
+fn asyncReadAtBufOn(pool: &FixedThreadPool, fd: SharedFd, off: Int, buf: List<Byte, System>, maxBytes: Int) -> BufferedIoFuture
     [{ affirm off >= 0; affirm maxBytes >= 0; }] [{ }] ~
 {
-    return AsyncIoFuture<(List<Byte>, Int)> {
-        inner: spawnBlocking(pool, move fn(self) -> Result<(List<Byte>, Int), IoError> ~ => workerReadAtBuf(fd, off, buf, maxBytes)),
-    };
+    work = BufferedIoWork { fd: fd, off: off, op: BufferedIoOp::Read { maxBytes: maxBytes } };
+    inner = spawnBlockingOwnedOnFixed(pool, BufferedIoInput { bytes: buf }, work);
+    return BufferedIoFuture { inner: inner };
+};
+
+fn asyncReadAtBufOnInline(pool: &InlinePool, fd: SharedFd, off: Int, buf: List<Byte, System>, maxBytes: Int) -> BufferedIoFuture
+    [{ affirm off >= 0; affirm maxBytes >= 0; }] [{ }] ~
+{
+    work = BufferedIoWork { fd: fd, off: off, op: BufferedIoOp::Read { maxBytes: maxBytes } };
+    inner = spawnBlockingOwnedInline(pool, BufferedIoInput { bytes: buf }, work);
+    return BufferedIoFuture { inner: inner };
 };
 
 fn asyncWriteAtOn<P: ThreadPool>(pool: &P, fd: SharedFd, off: Int, data: List<Byte>) -> AsyncIoFuture<Int>
@@ -541,12 +611,20 @@ fn asyncWriteAtOn<P: ThreadPool>(pool: &P, fd: SharedFd, off: Int, data: List<By
     };
 };
 
-fn asyncWriteAtBufOn<P: ThreadPool>(pool: &P, fd: SharedFd, off: Int, data: List<Byte>, offInBuf: Int, len: Int) -> AsyncIoFuture<(List<Byte>, Int)>
-    [{ affirm off >= 0; affirm offInBuf >= 0; affirm len >= 0; affirm offInBuf + len <= size(data); }] [{ }] ~
+fn asyncWriteAtBufOn(pool: &FixedThreadPool, fd: SharedFd, off: Int, data: List<Byte, System>, offInBuf: Int, len: Int) -> BufferedIoFuture
+    [{ affirm off >= 0; affirm offInBuf >= 0; affirm len >= 0; affirm offInBuf <= size(data); affirm len <= size(data) - offInBuf; }] [{ }] ~
 {
-    return AsyncIoFuture<(List<Byte>, Int)> {
-        inner: spawnBlocking(pool, move fn(self) -> Result<(List<Byte>, Int), IoError> ~ => workerWriteAtBuf(fd, off, data, offInBuf, len)),
-    };
+    work = BufferedIoWork { fd: fd, off: off, op: BufferedIoOp::Write { offInBuf: offInBuf, len: len } };
+    inner = spawnBlockingOwnedOnFixed(pool, BufferedIoInput { bytes: data }, work);
+    return BufferedIoFuture { inner: inner };
+};
+
+fn asyncWriteAtBufOnInline(pool: &InlinePool, fd: SharedFd, off: Int, data: List<Byte, System>, offInBuf: Int, len: Int) -> BufferedIoFuture
+    [{ affirm off >= 0; affirm offInBuf >= 0; affirm len >= 0; affirm offInBuf <= size(data); affirm len <= size(data) - offInBuf; }] [{ }] ~
+{
+    work = BufferedIoWork { fd: fd, off: off, op: BufferedIoOp::Write { offInBuf: offInBuf, len: len } };
+    inner = spawnBlockingOwnedInline(pool, BufferedIoInput { bytes: data }, work);
+    return BufferedIoFuture { inner: inner };
 };
 
 fn asyncAppendWriteOn<P: ThreadPool>(pool: &P, fd: SharedFd, data: List<Byte>) -> AsyncIoFuture<Int> [{ }] [{ }] ~ {
@@ -594,16 +672,24 @@ fn asyncCreateNewDefault(path: String) -> AsyncIoFuture<AsyncFile> [{ }] [{ }] ~
 fn asyncReadAtDefault(f: &AsyncFile, off: Int, maxBytes: Int) -> AsyncIoFuture<List<Byte>> [{ affirm off >= 0; affirm maxBytes >= 0; }] [{ }] ~ {
     p = ioThreadPool(); return asyncReadAtOn(&p, f.sfd.share(), off, maxBytes);
 };
-fn asyncReadAtBufDefault(f: &AsyncFile, off: Int, buf: List<Byte>, maxBytes: Int) -> AsyncIoFuture<(List<Byte>, Int)> [{ affirm off >= 0; affirm maxBytes >= 0; }] [{ }] ~ {
-    p = ioThreadPool(); return asyncReadAtBufOn(&p, f.sfd.share(), off, buf, maxBytes);
+fn asyncReadAtBufDefault(f: &AsyncFile, off: Int, buf: List<Byte, System>, maxBytes: Int) -> BufferedIoFuture
+    [{ affirm off >= 0; affirm maxBytes >= 0; }] [{ }] ~
+{
+    p = ioThreadPool();
+    work = BufferedIoWork { fd: f.sfd.share(), off: off, op: BufferedIoOp::Read { maxBytes: maxBytes } };
+    inner = spawnBlockingOwned(&p, BufferedIoInput { bytes: buf }, work);
+    return BufferedIoFuture { inner: inner };
 };
 fn asyncWriteAtDefault(f: &AsyncFile, off: Int, data: List<Byte>) -> AsyncIoFuture<Int> [{ affirm off >= 0; }] [{ }] ~ {
     p = ioThreadPool(); return asyncWriteAtOn(&p, f.sfd.share(), off, data);
 };
-fn asyncWriteAtBufDefault(f: &AsyncFile, off: Int, data: List<Byte>, offInBuf: Int, len: Int) -> AsyncIoFuture<(List<Byte>, Int)>
-    [{ affirm off >= 0; affirm offInBuf >= 0; affirm len >= 0; affirm offInBuf + len <= size(data); }] [{ }] ~
+fn asyncWriteAtBufDefault(f: &AsyncFile, off: Int, data: List<Byte, System>, offInBuf: Int, len: Int) -> BufferedIoFuture
+    [{ affirm off >= 0; affirm offInBuf >= 0; affirm len >= 0; affirm offInBuf <= size(data); affirm len <= size(data) - offInBuf; }] [{ }] ~
 {
-    p = ioThreadPool(); return asyncWriteAtBufOn(&p, f.sfd.share(), off, data, offInBuf, len);
+    p = ioThreadPool();
+    work = BufferedIoWork { fd: f.sfd.share(), off: off, op: BufferedIoOp::Write { offInBuf: offInBuf, len: len } };
+    inner = spawnBlockingOwned(&p, BufferedIoInput { bytes: data }, work);
+    return BufferedIoFuture { inner: inner };
 };
 fn asyncAppendWriteDefault(f: &AsyncFile, data: List<Byte>) -> AsyncIoFuture<Int> [{ }] [{ }] ~ {
     p = ioThreadPool(); return asyncAppendWriteOn(&p, f.sfd.share(), data);
@@ -628,14 +714,14 @@ impl AsyncFile {
     fn readAt(self: &Self, off: Int, maxBytes: Int) -> AsyncIoFuture<List<Byte>> [{ affirm off >= 0; affirm maxBytes >= 0; }] [{ }] ~ {
         return asyncReadAtDefault(self, off, maxBytes);
     };
-    fn readAtBuf(self: &Self, off: Int, buf: List<Byte>, maxBytes: Int) -> AsyncIoFuture<(List<Byte>, Int)> [{ affirm off >= 0; affirm maxBytes >= 0; }] [{ }] ~ {
+    fn readAtBuf(self: &Self, off: Int, buf: List<Byte, System>, maxBytes: Int) -> BufferedIoFuture [{ affirm off >= 0; affirm maxBytes >= 0; }] [{ }] ~ {
         return asyncReadAtBufDefault(self, off, buf, maxBytes);
     };
     fn writeAt(self: &Self, off: Int, data: List<Byte>) -> AsyncIoFuture<Int> [{ affirm off >= 0; }] [{ }] ~ {
         return asyncWriteAtDefault(self, off, data);
     };
-    fn writeAtBuf(self: &Self, off: Int, data: List<Byte>, offInBuf: Int, len: Int) -> AsyncIoFuture<(List<Byte>, Int)>
-        [{ affirm off >= 0; affirm offInBuf >= 0; affirm len >= 0; affirm offInBuf + len <= size(data); }] [{ }] ~
+    fn writeAtBuf(self: &Self, off: Int, data: List<Byte, System>, offInBuf: Int, len: Int) -> BufferedIoFuture
+        [{ affirm off >= 0; affirm offInBuf >= 0; affirm len >= 0; affirm offInBuf <= size(data); affirm len <= size(data) - offInBuf; }] [{ }] ~
     {
         return asyncWriteAtBufDefault(self, off, data, offInBuf, len);
     };

@@ -5,8 +5,13 @@
 // one-shot async fs helpers, zero memory leaks under --freestanding-checked, and
 // exact /proc/self/fd conservation (fdsAfter == fdsBefore).
 import std::process { id };
+import std::core::storage { listByteSlicePtr, listWithCapacity };
 import std::io::io { IoErrorKind };
-import std::pool { FixedThreadPool };
+import std::pool { FixedThreadPool, InlinePool, ThreadPool };
+import std::sync::channel { MpmcChannel };
+import std::sync::thread { ThreadBackend, defaultThreadBackend };
+import std::task::task { Context, Poll, Waker };
+import std::future::future { Future };
 import std::async::block { blockOn };
 import std::async::combinators { join2 };
 import std::async::io {
@@ -16,6 +21,7 @@ import std::async::io {
 import std::async::fs {
     AsyncFile, AsyncOpenOptions, AsyncFileStream,
     asyncCreateOn, asyncOpenOn, asyncWriteAtOn, asyncReadAtOn, asyncOptionsOpen,
+    asyncReadAtBufOn, asyncWriteAtBufOnInline,
     read, readToString, write, writeString, writeAtomic, rename, removeFile,
     createDirAll, removeDirAll, readDir, metadata, exists
 };
@@ -30,6 +36,55 @@ fn testCancelledClose(path: String) -> Int [{ }] [{ }] ~ {
     let droppedClose = (f3r as Result::Ok).value.close();
     // droppedClose drops cleanly on return from this function (unpolled!) -> SharedFd::drop closes fd!
     return 0;
+};
+
+fn testBufferedClose(path: String) -> Int [{ }] [{ }] ~ {
+    r = blockOn(AsyncFile::open(path));
+    if r is Result::Err { return 1; };
+    f = (r as Result::Ok).value;
+    with System {
+        ip = InlinePool::new();
+        let data: List<Byte, System> = [toByte(33)];
+        addr = listByteSlicePtr(&data, 0, 1);
+        failed = asyncWriteAtBufOnInline(&ip, f.shareFd(), 0, data, 0, 1);
+
+        if defaultThreadBackend() is ThreadBackend::InlineSequential {
+            if blockOn(f.close()) is Result::Err { return 2; };
+        } else {
+            pool = FixedThreadPool::new(1, 2);
+            let gate: MpmcChannel<Int> = MpmcChannel::bounded(1);
+            workerGate = gate.share();
+            let hold: ClosureOnce<fn() -> Int> = move fn(self) -> Int ~ {
+                rGate = workerGate.recv();
+                return 0;
+            };
+            if pool.execute(hold) is Result::Err { d = pool.shutdown(); return 3; };
+            let buf: List<Byte, System> = listWithCapacity(16);
+            buf.push(toByte(33));
+            readAddr = listByteSlicePtr(&buf, 0, 1);
+            queued = asyncReadAtBufOn(&pool, f.shareFd(), 18, buf, 8);
+            closing = f.close();
+            cx = Context::fromWaker(Waker::noop());
+            step = closing.poll(&mut cx);
+            dGate = gate.close();
+            if step is Poll::Ready { d = pool.shutdown(); return 4; };
+            // The close must finish after the read, without polling the read future.
+            closed = blockOn(closing);
+            shut = pool.shutdown();
+            if closed is Result::Err || shut is Result::Err { return 5; };
+            got = blockOn(queued);
+            if got.outcome.unwrapOr(0 - 1) != 2 { return 6; };
+            if listByteSlicePtr(&got.buffer, 0, 1) != readAddr { return 7; };
+            if !String { bytes: got.buffer }.eqStr("!89") { return 8; };
+        };
+
+        afterClose = blockOn(failed);
+        if afterClose.outcome is Result::Ok { return 9; };
+        if (afterClose.outcome as Result::Err).error.osCode != 9 { return 10; };
+        if listByteSlicePtr(&afterClose.buffer, 0, 1) != addr { return 11; };
+        if size(&afterClose.buffer) != 1 || get(&afterClose.buffer, 0) != toByte(33) { return 12; };
+        return 0;
+    };
 };
 
 fdsBefore = countOpenFds();
@@ -64,6 +119,7 @@ if blockOn(f2.close()) is Result::Err { d2 = blockOn(removeDirAll(root)); return
 
 // 2. Cancelled AsyncCloseFuture (dropped without polling) still closes fd cleanly via SharedFd!
 if testCancelledClose(clone(p1)) != 0 { d2 = blockOn(removeDirAll(root)); return 12; };
+if testBufferedClose(clone(p1)) != 0 { d2 = blockOn(removeDirAll(root)); return 35; };
 
 // 3. Explicit custom FixedThreadPool (*On API)
 customPool = FixedThreadPool::new(2, 8);

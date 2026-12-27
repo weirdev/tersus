@@ -196,6 +196,14 @@ Omitting `writes(...)` on `trait Future` defaults to `writes(self, cx)`, letting
 
 - **`ParkerSlot`, `Parker`, and `blockOn<F: Future>(f: F) -> F::Output ~`**: real single-task executor backed by `std::sync::park` (`waitWord` / `wakeOne` over `LinuxFutex` or `PortableSpin`) and `std::atomic` (`AtomicInt` state word + refcount). `blockOn` allocates a small parker state, constructs a real parking `Waker`, polls `f`, and parks on the atomic word whenever `poll` returns `Poll::Pending` until a cloned `Waker` wakes it (including from another `Thread`), freeing the parker state once both `blockOn` and all cloned wakers have dropped. Kept in `std::async::block` (rather than `std::future`) so `std::prelude` does not transitively pull in `std::atomic`, `std::sync`, `std::sys`, `std::arc`, or `std::time`.
 
+#### Owned input on a blocking pool
+
+Use `std::async::pool::spawnBlockingOwned(&ioThreadPool(), input, work)` when a scheduling failure must return owned input. Implement `OwnedBlockingWork<B, R>` for the type that owns the run-only resources. Its `runOwned(self, input)` consumes both. Keep resources that must be released before completion out of `R`.
+
+`OwnedBlockingFuture<B, W, R>` returns `Ok(result)` once the worker claims and finishes the job, or `Err((input, poolError))` if the worker never claims it. A job discarded after acceptance reports `Shutdown`; a rejected job keeps the actual pool error. Dropping the future revokes a queued job or discards its eventual result if it is already running. It neither returns input nor interrupts a running worker.
+
+Use `spawnBlockingOwnedOnFixed` for `FixedThreadPool` and `spawnBlockingOwnedInline` for `InlinePool`, or choose among these three concrete pools with `OwnedBlockingPool` and `spawnBlockingOwnedWith`. These pool paths release queue locks before invoking a dequeued job, executing a full-queue fallback, or disposing of a rejected job. The queue's final release has exclusive ownership of any jobs left in its ring. Other pool implementations cannot use the owned API: `ThreadPool` does not require this lock boundary. Ordinary `spawnBlocking` is unchanged.
+
 ---
 
 ## Design rationale: where Tersus diverges from Rust
