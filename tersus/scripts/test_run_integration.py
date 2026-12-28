@@ -33,6 +33,7 @@ class ManifestTest(unittest.TestCase):
             'integration-proof-helper': [1, 1, 4],
             'integration-patterns-b1': [2, 2], 'integration-patterns-b2': [2, 2],
             'integration-runtime-a': [2, 2], 'integration-runtime-b': [2, 2],
+            'integration-native-build': [1],
         }
         self.assertEqual([b.name for b in self.buckets if b.warm_proof], ['integration-proof-helper'])
         for bucket in self.buckets:
@@ -74,6 +75,8 @@ class ManifestTest(unittest.TestCase):
         patterns_b2 = buckets['integration-patterns-b2']
         runtime_a = buckets['integration-runtime-a']
         runtime_b = buckets['integration-runtime-b']
+        native_build = buckets['integration-native-build']
+        self.assertEqual([s.name for s in native_build.lanes[0].suites], ['native_build_options'])
         self.assertEqual([[s.name for s in lane.suites] for lane in heavy_a.lanes], [
             ['mir_passes_and_cli:checked'], ['opt_replay'],
         ])

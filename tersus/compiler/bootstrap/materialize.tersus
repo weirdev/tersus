@@ -4,15 +4,43 @@ import std::sync::channel { MpmcChannel, RecvResult };
 import std::process { id };
 import std::os::linux { SealedMemfd };
 import compiler::bootstrap::bootstrap { Toolchain, joinWrapStr };
-import compiler::bootstrap::toolchain { profileBuildEnabled };
+import compiler::bootstrap::abi { checkedFlagOverrideIr, hostedEntryShimIr };
+import compiler::bootstrap::toolchain { loadVerifiedRuntime, profileBuildEnabled };
 import compiler::elf { AuditResult, auditElfPath, auditElfSealedMemfd };
 import compiler::os {
     ExecOut, MaybeString, StatusOut, dirName, ensureDir,
     execMemfd,
     getEnvStr, isFile, joinPath, joinPathStr, monotonicMs,
-    renamePath, statusErr, statusOk,
+    readFileAll, renamePath, statusErr, statusOk,
     unlinkPath,
-    writeFileAtomic, writeFileMode
+    writeFileMode
+};
+
+struct BuildOptions {
+    pub optLevel: String,
+    pub lto: String,
+    pub cpu: String,
+    pub report: Bool
+};
+impl Clone for BuildOptions { };
+
+fn defaultBuildOptions(optLevel: String) -> BuildOptions ~ {
+    return BuildOptions { optLevel: optLevel, lto: String::fromStr("auto"), cpu: String::new(), report: false };
+};
+
+fn runClang(clangPath: &String, args: &List<String>, report: Bool) -> ExecOut ~ {
+    if report {
+        let trace: List<String> = [String::fromStr("-###")];
+        trace = appendStrings(trace, args);
+        resolved = execMemfd(clangPath, &trace, String::new(), false);
+        d0 = resolved.stderr.printError();
+    };
+    res = execMemfd(clangPath, args, String::new(), false);
+    if report && res.ok && res.code = 0 {
+        d1 = res.stdout.printError();
+        d2 = res.stderr.printError();
+    };
+    return res;
 };
 
 fn makeTag() -> String ~ {
@@ -41,11 +69,7 @@ fn attrGroupDefault() -> Str<'static> [{ }] [{ }] {
     return "attributes #0 = { nounwind }";
 };
 
-fn attrGroupFramePointerAll() -> Str<'static> [{ }] [{ }] {
-    return "attributes #0 = { nounwind \"frame-pointer\"=\"all\" }";
-};
-
-fn injectFramePointerAll(ir: &String) -> String ~ {
+fn injectCodegenAttrs(ir: &String, targetAttrs: &String, profBuild: Bool) -> String ~ {
     needle = attrGroupDefault();
     nLen = needle.bytes.len;
     n = size(&ir.bytes);
@@ -57,14 +81,18 @@ fn injectFramePointerAll(ir: &String) -> String ~ {
         endPos = pos + nLen;
         atEnd = endPos = n || toInt(get(&ir.bytes, endPos)) = 10;
         if atStart && atEnd {
-            rep = attrGroupFramePointerAll();
-            cap = if n <= 9223372036854775807 - rep.bytes.len { n + rep.bytes.len - nLen } else { n };
+            rep = String::fromStr("attributes #0 = { nounwind");
+            if profBuild { dP = rep.pushStrView(" \"frame-pointer\"=\"all\""); };
+            dT = rep.pushStr(targetAttrs);
+            dEnd = rep.pushStrView(" }");
+            repLen = size(&rep.bytes);
+            cap = if n <= 9223372036854775807 - repLen { n + repLen - nLen } else { n };
             if cap < 0 { cap = 0; };
             out = String { bytes: List::withCapacity(cap) };
             head = ir.sub(0, pos);
             tail = ir.sub(endPos, n);
             d0 = out.pushStrView(head);
-            d1 = out.pushStrView(rep);
+            d1 = out.pushStr(&rep);
             d2 = out.pushStrView(tail);
             return out;
         };
@@ -73,83 +101,25 @@ fn injectFramePointerAll(ir: &String) -> String ~ {
     return clone(ir);
 };
 
+struct CompileSettings { pub args: List<String>, pub targetAttrs: String };
+impl Clone for CompileSettings { };
+
 fn compileIrToObject(clangPath: String, ir: String, objPath: String, optLevel: String, tmpDir: String) -> StatusOut ~ {
     if isFile(&objPath) { return statusOk(objPath); };
-    if !ensureDir(&tmpDir) { return statusErr("could not create temp dir: ".concatString(&tmpDir)); };
-    parent = dirName(&objPath);
-    if !ensureDir(&parent) { return statusErr("could not create object dir: ".concatString(&parent)); };
-    tag = makeTag();
-    irName = joinWrapStr("ir-", &tag, ".ll");
-    irTmp = joinPath(&tmpDir, &irName);
-    objTmp = tmpSuffixed(&objPath, &tag);
-    profBuild = profileBuildEnabled();
-    irBase = if ir.startsWith("source_filename =") { ir } else { "source_filename = \"tersus_ir.ll\"\n".concatString(&ir) };
-    irToWrite = if profBuild { injectFramePointerAll(&irBase) } else { irBase };
-    if !writeFileMode(&irTmp, &irToWrite, 384) {
-        return statusErr("could not stage IR file: ".concatString(&irTmp));
-    };
-    let args: List<String> = [];
-    args.push(optLevel);
-    if profBuild {
-        args.push(String::fromStr("-g1"));
-    };
-    args.push(String::fromStr("-ffreestanding"));
-    args.push(String::fromStr("-fno-builtin"));
-    args.push(String::fromStr("-Wno-override-module"));
-    args.push(String::fromStr("-c"));
-    args.push(String::fromStr("-o"));
-    args.push(clone(objTmp));
-    args.push(clone(irTmp));
-    res = execMemfd(&clangPath, &args, String::new(), false);
-    d0 = unlinkPath(&irTmp);
-    if !res.ok || res.code != 0 {
-        d1 = unlinkPath(&objTmp);
-        return statusErr("clang object compile failed: ".concatString(&res.stderr));
-    };
-    if !renamePath(&objTmp, &objPath) {
-        d2 = unlinkPath(&objTmp);
-        if !isFile(&objPath) { return statusErr("could not publish object: ".concatString(&objPath)); };
-    };
-    return statusOk(objPath);
+    settings = CompileSettings { args: [optLevel], targetAttrs: String::new() };
+    return compileWholeIr(&clangPath, ir, &objPath, &settings, &tmpDir, false);
 };
+
+fn compileWholeIr(clangPath: &String, ir: String, objPath: &String, settings: &CompileSettings, tmpDir: &String, report: Bool) -> StatusOut ~ {
+    irBase = if ir.startsWith("source_filename =") { ir } else { "source_filename = \"tersus_ir.ll\"\n".concatString(&ir) };
+    tag = makeTag();
+    return compileStagedIr(clangPath, &irBase, objPath, settings, tmpDir, &tag, report);
+};
+
 fn appendStrings(dst: List<String>, src: &List<String>) -> List<String> ~ {
     out = dst;
     for s in src { out.push(s.clone()); };
     return out;
-};
-fn linkFreestandingObjects(clangPath: String, objs: List<String>, outPath: String, hosted: Bool, tmpDir: String) -> StatusOut ~ {
-    parent = dirName(&outPath);
-    if !ensureDir(&parent) || !ensureDir(&tmpDir) { return statusErr(String::fromStr("could not create output dir")); };
-    tag = makeTag();
-    exeTmp = tmpSuffixed(&outPath, &tag);
-    let args: List<String> = [];
-    if !hosted {
-        args.push(String::fromStr("-nostdlib"));
-        args.push(String::fromStr("-static"));
-        args.push(String::fromStr("-Wl,--build-id=none"));
-    } else {
-        args.push(String::fromStr("-pthread"));
-    };
-    args.push(String::fromStr("-o"));
-    args.push(clone(exeTmp));
-    args = appendStrings(args, &objs);
-    res = execMemfd(&clangPath, &args, String::new(), false);
-    if !res.ok || res.code != 0 {
-        d0 = unlinkPath(&exeTmp);
-        return statusErr("clang link failed: ".concatString(&res.stderr));
-    };
-    if !hosted {
-        aud = auditElfPath(&exeTmp);
-        if !aud.ok {
-            d1 = unlinkPath(&exeTmp);
-            return statusErr("freestanding ELF audit failed: ".concatString(&aud.error));
-        };
-    };
-    if !renamePath(&exeTmp, &outPath) {
-        d2 = unlinkPath(&exeTmp);
-        return statusErr("could not move linked executable to ".concatString(&outPath));
-    };
-    return statusOk(outPath);
 };
 fn clangSupportsLld(clangPath: &String) -> Bool ~ {
     let args: List<String> = [String::fromStr("-fuse-ld=lld"), String::fromStr("-Wl,--version")];
@@ -157,8 +127,7 @@ fn clangSupportsLld(clangPath: &String) -> Bool ~ {
     return res.ok && res.code = 0;
 };
 
-// Worker-thread clang compile for one split IR chunk using a unique chunkTag.
-fn compileIrChunkOnWorker(clangPath: &String, ir: &String, objPath: &String, optLevel: &String, extraFlag: &String, tmpDir: &String, chunkTag: &String) -> StatusOut ~ {
+fn compileStagedIr(clangPath: &String, ir: &String, objPath: &String, settings: &CompileSettings, tmpDir: &String, chunkTag: &String, report: Bool) -> StatusOut ~ {
     if isFile(objPath) { return statusOk(clone(objPath)); };
     if !ensureDir(tmpDir) { return statusErr("could not create temp dir: ".concatString(tmpDir)); };
     parent = dirName(objPath);
@@ -167,28 +136,17 @@ fn compileIrChunkOnWorker(clangPath: &String, ir: &String, objPath: &String, opt
     irTmp = joinPath(tmpDir, &irName);
     objTmp = tmpSuffixed(objPath, chunkTag);
     profBuild = profileBuildEnabled();
-    stagedOk = if profBuild {
-        irProf = injectFramePointerAll(ir);
-        writeFileMode(&irTmp, &irProf, 384)
+    stagedOk = if profBuild || size(&settings.targetAttrs.bytes) > 0 {
+        irWithAttrs = injectCodegenAttrs(ir, &settings.targetAttrs, profBuild);
+        writeFileMode(&irTmp, &irWithAttrs, 384)
     } else {
         writeFileMode(&irTmp, ir, 384)
     };
     if !stagedOk {
         return statusErr("could not stage IR file: ".concatString(&irTmp));
     };
-    let args: List<String> = [];
-    if extraFlag.eqStr("-flto=thin") && !optLevel.eqStr("-O0") {
-        // Single-pass ThinLTO: emit bitcode at -O0 without optnone so ld.lld runs -O2 once in parallel.
-        args.push(String::fromStr("-O0"));
-        args.push(String::fromStr("-Xclang"));
-        args.push(String::fromStr("-disable-O0-optnone"));
-        if profBuild { args.push(String::fromStr("-g1")); };
-        args.push(String::fromStr("-flto=thin"));
-    } else {
-        args.push(optLevel.clone());
-        if profBuild { args.push(String::fromStr("-g1")); };
-        if size(&extraFlag.bytes) > 0 { args.push(extraFlag.clone()); };
-    };
+    args = appendStrings([], &settings.args);
+    if profBuild { args.push(String::fromStr("-g1")); };
     args.push(String::fromStr("-ffreestanding"));
     args.push(String::fromStr("-fno-builtin"));
     args.push(String::fromStr("-Wno-override-module"));
@@ -196,7 +154,7 @@ fn compileIrChunkOnWorker(clangPath: &String, ir: &String, objPath: &String, opt
     args.push(String::fromStr("-o"));
     args.push(clone(objTmp));
     args.push(clone(irTmp));
-    res = execMemfd(clangPath, &args, String::new(), false);
+    res = runClang(clangPath, &args, report);
     d0 = unlinkPath(&irTmp);
     if !res.ok || res.code != 0 {
         d1 = unlinkPath(&objTmp);
@@ -213,6 +171,7 @@ struct ChunkWork {
     pub ir: String,
     pub objPath: String,
     pub chunkTag: String,
+    pub report: Bool
 };
 
 struct ChunkResult {
@@ -234,8 +193,7 @@ fn takeChunkString(xs: &mut List<String>, idx: Int) -> String writes(xs) ~ {
 
 fn runChunkThreadWorker(
     clangPath: &String,
-    optLevel: &String,
-    ltoFlag: &String,
+    settings: &CompileSettings,
     tmpDir: &String,
     workCh: MpmcChannel<ChunkWork>,
     resCh: MpmcChannel<ChunkResult>
@@ -245,7 +203,7 @@ fn runChunkThreadWorker(
         wr = workCh.recv();
         if wr is RecvResult::Value {
             item = (wr as RecvResult::Value).value;
-            cRes = compileIrChunkOnWorker(clangPath, &item.ir, &item.objPath, optLevel, ltoFlag, tmpDir, &item.chunkTag);
+            cRes = compileStagedIr(clangPath, &item.ir, &item.objPath, settings, tmpDir, &item.chunkTag, item.report);
             dS = resCh.send(ChunkResult { ok: cRes.ok, error: cRes.error, workerDone: false });
         } else {
             going = false;
@@ -258,14 +216,13 @@ fn runChunkThreadWorker(
 fn submitChunkWorker(
     pool: &FixedThreadPool,
     wClang: String,
-    wOpt: String,
-    wLto: String,
+    wSettings: CompileSettings,
     wTmp: String,
     wIn: MpmcChannel<ChunkWork>,
     wOut: MpmcChannel<ChunkResult>
 ) -> Bool ~ {
     let task: ClosureOnce<fn() -> Int> = move fn(self) -> Int ~ {
-        return runChunkThreadWorker(&wClang, &wOpt, &wLto, &wTmp, wIn, wOut);
+        return runChunkThreadWorker(&wClang, &wSettings, &wTmp, wIn, wOut);
     };
     return pool.execute(task) is Result::Ok;
 };
@@ -274,10 +231,10 @@ fn compileChunksParallel(
     clangPath: &String,
     chunksIn: List<String>,
     objPaths: &List<String>,
-    optLevel: &String,
-    ltoFlag: &String,
+    settings: &CompileSettings,
     tmpDir: &String,
-    tag: &String
+    tag: &String,
+    report: Bool
 ) -> StatusOut ~ {
     chunks = chunksIn;
     nCh = size(&chunks);
@@ -293,7 +250,7 @@ fn compileChunksParallel(
             dT1 = chunkTag.pushByte(toByte(45));
             dT2 = Format::writeTo(ci, &mut chunkTag);
             ir = takeChunkString(&mut chunks, ci);
-            dP = workCh.send(ChunkWork { ir: ir, objPath: clone(get(objPaths, ci)), chunkTag: chunkTag });
+            dP = workCh.send(ChunkWork { ir: ir, objPath: clone(get(objPaths, ci)), chunkTag: chunkTag, report: report && ci = 0 });
             pushed = pushed + 1;
         };
         ci = ci + 1;
@@ -304,14 +261,14 @@ fn compileChunksParallel(
     pool = FixedThreadPool::new(nCh, nCh);
     launched = 0;
     for w in 0..nCh {
-        if submitChunkWorker(&pool, clangPath.clone(), optLevel.clone(), ltoFlag.clone(), tmpDir.clone(), workCh.share(), resCh.share()) {
+        if submitChunkWorker(&pool, clangPath.clone(), clone(*settings), tmpDir.clone(), workCh.share(), resCh.share()) {
             launched = launched + 1;
         };
     };
     if launched = 0 {
         dSh0 = pool.shutdown();
         while let RecvResult::Value { value: item } = workCh.recv() ~ {
-            cRes = compileIrChunkOnWorker(clangPath, &item.ir, &item.objPath, optLevel, ltoFlag, tmpDir, &item.chunkTag);
+            cRes = compileStagedIr(clangPath, &item.ir, &item.objPath, settings, tmpDir, &item.chunkTag, item.report);
             if !cRes.ok { return cRes; };
         };
         return statusOk(String::new());
@@ -364,19 +321,13 @@ fn thinLtoJobs() -> Int ~ {
     return 8;
 };
 
-fn linkFreestandingObjectsWithLto(clangPath: String, objs: List<String>, outPath: String, hosted: Bool, useThinLto: Bool, tmpDir: String) -> StatusOut ~ {
+fn linkObjects(clangPath: &String, objs: &List<String>, outPath: String, hosted: Bool, flags: &List<String>, tmpDir: &String, report: Bool) -> StatusOut ~ {
     parent = dirName(&outPath);
-    if !ensureDir(&parent) || !ensureDir(&tmpDir) { return statusErr(String::fromStr("could not create output dir")); };
+    if !ensureDir(&parent) || !ensureDir(tmpDir) { return statusErr(String::fromStr("could not create output dir")); };
     tag = makeTag();
     exeTmp = tmpSuffixed(&outPath, &tag);
-    let args: List<String> = [];
-    if useThinLto {
-        args.push(String::fromStr("-fuse-ld=lld"));
-        args.push(String::fromStr("-flto=thin"));
-        ltoArg = String::fromStr("-Wl,--thinlto-jobs=");
-        dJ = Format::writeTo(thinLtoJobs(), &mut ltoArg);
-        args.push(ltoArg);
-    };
+    args = appendStrings([], flags);
+    if report { args.push(String::fromStr("-Wl,-v")); };
     if !hosted {
         args.push(String::fromStr("-nostdlib"));
         args.push(String::fromStr("-static"));
@@ -386,8 +337,8 @@ fn linkFreestandingObjectsWithLto(clangPath: String, objs: List<String>, outPath
     };
     args.push(String::fromStr("-o"));
     args.push(clone(exeTmp));
-    args = appendStrings(args, &objs);
-    res = execMemfd(&clangPath, &args, String::new(), false);
+    args = appendStrings(args, objs);
+    res = runClang(clangPath, &args, report);
     if !res.ok || res.code != 0 {
         d0 = unlinkPath(&exeTmp);
         return statusErr("clang link failed: ".concatString(&res.stderr));
@@ -603,61 +554,175 @@ fn appendEntryObjects(objs: List<String>, tc: &Toolchain, hosted: Bool, checked:
     return res;
 };
 
-fn materializeExecutable(tc: &Toolchain, ir: String, outPath: String, hosted: Bool, checked: Bool, optLevel: String) -> StatusOut ~ {
-    tmpDir = joinPathStr(&tc.cacheDir, "tmp");
+fn appendCpuFlags(argsIn: List<String>, cpu: &String) -> List<String> ~ {
+    args = argsIn;
+    if cpu.eqStr("generic") {
+        args.push(String::fromStr("-march=x86-64"));
+        args.push(String::fromStr("-mtune=generic"));
+    } else if size(&cpu.bytes) > 0 {
+        args.push("-march=".concatString(cpu));
+    };
+    return args;
+};
 
-    // Large IR (> 2 MiB): split into LPT-balanced chunks and compile in parallel with clang.
-    // Use ThinLTO only at -O2; at -O0/-O1 compile chunks directly in parallel without LTO.
-    if size(&ir.bytes) > 2097152 {
-        useThinLto = optLevel.eqStr("-O2") && tc.supportsLld();
-        targetChunks = if useThinLto { 12 } else { 8 };
-        chunks = splitIrIntoChunks(&ir, targetChunks);
-        nCh = size(&chunks);
-        if nCh > 1 {
-            ltoFlag = if useThinLto { String::fromStr("-flto=thin") } else { String::new() };
-            tag = makeTag();
-            let objPaths: List<String> = [];
-            for ci in 0..nCh {
-                cName = String::new();
-                dC0 = cName.pushStrView("prog-");
-                dC1 = cName.pushStr(&tag);
-                dC2 = cName.pushByte(toByte(45));
-                dC3 = Format::writeTo(ci, &mut cName);
-                dC4 = cName.pushStrView(".o");
-                objPaths.push(joinPath(&tmpDir, &cName));
-            };
-            parRes = compileChunksParallel(&tc.clangPath, chunks, &objPaths, &optLevel, &ltoFlag, &tmpDir, &tag);
-            if !parRes.ok {
-                nu = size(&objPaths);
-                ui = 0;
-                while ui < nu ~ {
-                    if ui >= 0 && ui < size(&objPaths) { dU = unlinkPath(&get(objPaths, ui)); };
-                    ui = ui + 1;
-                };
-                return parRes;
-            };
-            objs = appendStrings([], &objPaths);
-            objs.push(tc.runtimeObj.clone());
-            objs = appendEntryObjects(objs, tc, hosted, checked);
-            lRes = linkFreestandingObjectsWithLto(tc.clangPath.clone(), objs, outPath, hosted, useThinLto, tmpDir);
-            nu = size(&objPaths);
-            ui = 0;
-            while ui < nu ~ {
-                if ui >= 0 && ui < size(&objPaths) { dU = unlinkPath(&get(objPaths, ui)); };
-                ui = ui + 1;
-            };
-            return lRes;
+fn appendTargetAttr<'a>(ir: &String, key: Str<'a>, attrs: &mut String) -> Bool ~ {
+    index = ir.findStr(key, 0);
+    if index < 0 || index + key.bytes.len > size(&ir.bytes) { return false; };
+    start = index + key.bytes.len;
+    end = ir.find(toByte(34), start);
+    if end >= size(&ir.bytes) { return false; };
+    d0 = attrs.pushByte(toByte(32));
+    d1 = attrs.pushStrView(ir.sub(index, end + 1));
+    return true;
+};
+
+fn resolveTargetAttrs(clangPath: &String, cpu: &String) -> StatusOut ~ {
+    // Clang does not serialize driver CPU/features into bitcode compiled from textual IR.
+    let args: List<String> = [String::fromStr("-ffreestanding"), String::fromStr("-S"), String::fromStr("-emit-llvm"), String::fromStr("-x"), String::fromStr("c"), String::fromStr("-"), String::fromStr("-o"), String::fromStr("-")];
+    args = appendCpuFlags(args, cpu);
+    res = execMemfd(clangPath, &args, String::fromStr("int tersus_target_probe(void) { return 0; }\n"), false);
+    if !res.ok || res.code != 0 { return statusErr("could not resolve Clang target: ".concatString(&res.stderr)); };
+    attrs = String::new();
+    hasCpu = appendTargetAttr(&res.stdout, "\"target-cpu\"=\"", &mut attrs);
+    hasFeatures = appendTargetAttr(&res.stdout, "\"target-features\"=\"", &mut attrs);
+    dTune = appendTargetAttr(&res.stdout, "\"tune-cpu\"=\"", &mut attrs);
+    if !hasCpu || !hasFeatures { return statusErr(String::fromStr("Clang did not report target CPU and features")); };
+    return statusOk(attrs);
+};
+
+fn buildSupportObjects(tc: &Toolchain, objs: &mut List<String>, settings: &CompileSettings, tmpDir: &String, tag: &String, hosted: Bool, checked: Bool, report: Bool) -> StatusOut ~ {
+    rt = loadVerifiedRuntime(&tc.repoDir);
+    if !rt.ok { return rt; };
+    let units: List<String> = [rt.value];
+    if hosted {
+        units.push(hostedEntryShimIr(checked));
+    } else {
+        entryFile = joinPathStr(&tc.repoDir, "bootstrap/entry_fast.ll");
+        entry = readFileAll(&entryFile);
+        if !entry.ok { return statusErr("could not read freestanding entry shim: ".concatString(&entryFile)); };
+        units.push(entry.value);
+        if checked { units.push(checkedFlagOverrideIr().toString()); };
+    };
+    for i in 0..size(&units) {
+        name = joinWrapStr("support-", tag, "-");
+        dN = Format::writeTo(i, &mut name);
+        dO = name.pushStrView(".o");
+        obj = joinPath(tmpDir, &name);
+        objs.push(obj.clone());
+        res = compileWholeIr(&tc.clangPath, takeChunkString(&mut units, i), &obj, settings, tmpDir, report && i = 0);
+        if !res.ok { return res; };
+    };
+    return statusOk(String::new());
+};
+
+fn removeBuildObjects(objs: &List<String>) -> Int ~ {
+    for obj in objs { d = unlinkPath(obj); };
+    return 0;
+};
+
+fn materializeExecutable(tc: &Toolchain, ir: String, outPath: String, hosted: Bool, checked: Bool, optLevel: String) -> StatusOut ~ {
+    opts = defaultBuildOptions(optLevel);
+    return materializeBuild(tc, ir, outPath, hosted, checked, &opts);
+};
+
+fn materializeBuild(tc: &Toolchain, ir: String, outPath: String, hosted: Bool, checked: Bool, opts: &BuildOptions) -> StatusOut ~ {
+    tmpDir = joinPathStr(&tc.cacheDir, "tmp");
+    large = size(&ir.bytes) > 2097152;
+    explicitThin = opts.lto.eqStr("thin");
+    autoCandidate = large && opts.optLevel.eqStr("-O2") && opts.lto.eqStr("auto");
+    lld = (explicitThin || autoCandidate) && tc.supportsLld();
+    if explicitThin && !lld {
+        return statusErr(String::fromStr("--lto=thin requires a Clang driver with working LLD; refusing to fall back"));
+    };
+    chunks = if large { splitIrIntoChunks(&ir, if lld { 12 } else { 8 }) } else { [ir] };
+    nCh = size(&chunks);
+    autoThin = autoCandidate && lld && nCh > 1;
+    thin = explicitThin || autoThin;
+
+    progFlags = if autoThin {
+        // Keep the legacy split -O2 path's single optimization pass in LLD.
+        [String::fromStr("-O0"), String::fromStr("-Xclang"), String::fromStr("-disable-O0-optnone")]
+    } else { [opts.optLevel.clone()] };
+    if thin { progFlags.push(String::fromStr("-flto=thin")); };
+    if opts.lto.eqStr("off") { progFlags.push(String::fromStr("-fno-lto")); };
+    progFlags = appendCpuFlags(progFlags, &opts.cpu);
+    targetAttrs = String::new();
+    if explicitThin || size(&opts.cpu.bytes) > 0 {
+        target = resolveTargetAttrs(&tc.clangPath, &opts.cpu);
+        if !target.ok { return target; };
+        targetAttrs = target.value;
+    };
+    program = CompileSettings { args: progFlags, targetAttrs: targetAttrs };
+
+    let linkFlags: List<String> = [];
+    if thin {
+        linkFlags.push(String::fromStr("-fuse-ld=lld"));
+        linkFlags.push(String::fromStr("-flto=thin"));
+        jobs = String::fromStr("-Wl,--thinlto-jobs=");
+        dJ = Format::writeTo(thinLtoJobs(), &mut jobs);
+        linkFlags.push(jobs);
+        if explicitThin {
+            linkFlags.push(opts.optLevel.clone());
+            linkFlags.push("-Wl,--lto".concatString(&opts.optLevel));
+            // The assembler's call from _start is invisible to ThinLTO.
+            if !hosted { linkFlags.push(String::fromStr("-Wl,-u,tersus_entry_thunk")); };
         };
+    } else if opts.lto.eqStr("off") {
+        linkFlags.push(String::fromStr("-fno-lto"));
+    };
+    linkFlags = appendCpuFlags(linkFlags, &opts.cpu);
+
+    if opts.report {
+        dMode = if explicitThin { "tersus: explicit ThinLTO\n".printError() }
+            else if autoThin { "tersus: automatic ThinLTO (link optimization: LLD default O2)\n".printError() }
+            else if autoCandidate && !lld { "tersus: no LTO (automatic ThinLTO unavailable: no working LLD)\n".printError() }
+            else if autoCandidate { "tersus: no LTO (IR could not be split for automatic ThinLTO)\n".printError() }
+            else { "tersus: no LTO\n".printError() };
+        if size(&program.targetAttrs.bytes) > 0 {
+            dTarget = "tersus: LLVM function target attributes:".thenString(&program.targetAttrs).concatStr("\n").printError();
+        };
+        dReport = "tersus: resolved Clang compile commands and linker command/version follow\n".printError();
     };
 
     tag = makeTag();
-    progName = joinWrapStr("prog-", &tag, ".o");
-    progObj = joinPath(&tmpDir, &progName);
-    cRes = compileIrToObject(tc.clangPath.clone(), ir, clone(progObj), optLevel, clone(tmpDir));
-    if !cRes.ok { return cRes; };
-    let objs: List<String> = [clone(progObj), tc.runtimeObj.clone()];
-    objs = appendEntryObjects(objs, tc, hosted, checked);
-    lRes = linkFreestandingObjects(tc.clangPath.clone(), objs, outPath, hosted, tmpDir);
-    d0 = unlinkPath(&progObj);
-    return lRes;
+    let objPaths: List<String> = [];
+    for ci in 0..nCh {
+        cName = joinWrapStr("prog-", &tag, "-");
+        dC2 = Format::writeTo(ci, &mut cName);
+        dC3 = cName.pushStrView(".o");
+        objPaths.push(joinPath(&tmpDir, &cName));
+    };
+    compiled = if nCh > 1 {
+        compileChunksParallel(&tc.clangPath, chunks, &objPaths, &program, &tmpDir, &tag, opts.report)
+    } else if nCh = 1 && size(&objPaths) > 0 {
+        obj = clone(get(&objPaths, 0));
+        compileWholeIr(&tc.clangPath, takeChunkString(&mut chunks, 0), &obj, &program, &tmpDir, opts.report)
+    } else { statusErr(String::fromStr("no program IR to compile")) };
+    if !compiled.ok {
+        dClean = removeBuildObjects(&objPaths);
+        return compiled;
+    };
+
+    freshSupport = explicitThin || opts.lto.eqStr("off") || opts.optLevel.eqStr("-O3") || size(&opts.cpu.bytes) > 0 || opts.report;
+    if freshSupport {
+        supportSettings = if explicitThin { program } else {
+            supportOpt = if opts.optLevel.eqStr("-O3") { "-O3" } else { "-O2" };
+            supportArgs = appendCpuFlags([supportOpt.toString()], &opts.cpu);
+            if opts.lto.eqStr("off") { supportArgs.push(String::fromStr("-fno-lto")); };
+            CompileSettings { args: supportArgs, targetAttrs: program.targetAttrs }
+        };
+        support = buildSupportObjects(tc, &mut objPaths, &supportSettings, &tmpDir, &tag, hosted, checked, opts.report);
+        if !support.ok {
+            dClean = removeBuildObjects(&objPaths);
+            return support;
+        };
+    };
+    objs = appendStrings([], &objPaths);
+    if !freshSupport {
+        objs.push(tc.runtimeObj.clone());
+        objs = appendEntryObjects(objs, tc, hosted, checked);
+    };
+    linked = linkObjects(&tc.clangPath, &objs, outPath, hosted, &linkFlags, &tmpDir, opts.report);
+    dClean = removeBuildObjects(&objPaths);
+    return linked;
 };
