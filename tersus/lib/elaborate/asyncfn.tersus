@@ -2,7 +2,7 @@ import data::ast::ast { AstArg, AstArgs, AstAssocConstraint, AstAssocConstraints
 import data::codec::codec { GenericArg, Type, catStrS, catSStr, catStrings, isLifetimeParamName, isRegionParamName, regionParamBase };
 import data::defs::defs { DefKind };
 import data::intrinsics::intrinsics { AstPrim };
-import elaborate::core { isDroppable };
+import elaborate::core { holdsRef, isDroppable };
 import elaborate::out { emit, emitIn, emitName, emitNames, emitType, emitTypes, emitVar };
 import elaborate::records { childRefs, codecInterface, codecLifetime, codecRegion, codecSize, codecTypeAt, fromCodec, listItems, nameText, nativeFn, nodeIn, signatureOf };
 import elaborate::refs { putRefResult };
@@ -200,7 +200,10 @@ fn asyncTypeHasLocalInv(st: &St, name: &String) -> Bool ~ {
     if daIdx >= 0 {
         daRef = st.declAttrs.valueRefAt(daIdx);
         for ai in 0..size(daRef) {
-            if ai < size(daRef) && get(*daRef, ai).name.eqStr("localInvariant") { return true; };
+            if ai < size(daRef) {
+                anm = &get(*daRef, ai).name;
+                if (*anm).eqStr("localInvariant") || (*anm).eqStr("atomicInvariant") || (*anm).eqStr("sharedMutable") { return true; };
+            };
         };
     };
     return false;
@@ -563,27 +566,204 @@ fn asyncBodyAwaitForwardedParams(nodes: &List<AstNode>, bodyNode: Int) -> HashSe
     return out;
 };
 
+fn asyncFieldNameOfVal(nodes: &List<AstNode>, valId: Int) -> String ~ {
+    vnd = nodeIn(nodes, valId);
+    if vnd is AstNode::Value && (vnd as AstNode::Value).value is AstValue::VFunct {
+        bd = nodeIn(nodes, ((vnd as AstNode::Value).value as AstValue::VFunct).body);
+        if bd is AstNode::Body && (bd as AstNode::Body).value is AstBody::BuiltinFunct {
+            bn = nodeIn(nodes, ((bd as AstNode::Body).value as AstBody::BuiltinFunct).b);
+            if bn is AstNode::Builtin && (bn as AstNode::Builtin).value is AstBuiltin::FieldBuiltin {
+                return nameText(nodes, ((bn as AstNode::Builtin).value as AstBuiltin::FieldBuiltin).n);
+            };
+        };
+    };
+    return String::new();
+};
+fn asyncCollectLinearObsGo(nodes: &List<AstNode>, id: Int, linearParamSet: &HashSet<String>, out: &mut List<(String, String)>, depth: Int) -> Int writes(out) ~ {
+    if id < 0 || depth > 48 { return 0; };
+    nd = nodeIn(nodes, id);
+    if nd is AstNode::Proof {
+        pr = (nd as AstNode::Proof).value;
+        match pr {
+            AstProof::FApp { f: f, xs: xs } => {
+                fnd = nodeIn(nodes, f);
+                xsList = listItems(nodes, xs);
+                if fnd is AstNode::Proof && (fnd as AstNode::Proof).value is AstProof::CTerm && size(&xsList) = 1 {
+                    fNm = asyncFieldNameOfVal(nodes, ((fnd as AstNode::Proof).value as AstProof::CTerm).v);
+                    if size(&fNm.bytes) > 0 {
+                        argNd = nodeIn(nodes, get(&xsList, 0));
+                        if argNd is AstNode::Proof && (argNd as AstNode::Proof).value is AstProof::ATerm {
+                            pnm = nameText(nodes, ((argNd as AstNode::Proof).value as AstProof::ATerm).n);
+                            if HashSet::contains(linearParamSet, &pnm) {
+                                dup = false;
+                                for ei in 0..size(out) {
+                                    e = &get(*out, ei);
+                                    if (*e).0 = pnm && (*e).1 = fNm { dup = true; };
+                                };
+                                if !dup { (*out).push((pnm, fNm)); };
+                                return 0;
+                            };
+                        };
+                    };
+                };
+                d1 = asyncCollectLinearObsGo(nodes, f, linearParamSet, out, depth + 1);
+                for x in &xsList { d2 = asyncCollectLinearObsGo(nodes, x, linearParamSet, out, depth + 1); };
+                return 0;
+            },
+            AstProof::Implies { lhs: l, rhs: r } => {
+                d1 = asyncCollectLinearObsGo(nodes, l, linearParamSet, out, depth + 1);
+                return asyncCollectLinearObsGo(nodes, r, linearParamSet, out, depth + 1);
+            },
+            AstProof::Forall { n: bn, gs: gs, b: b } => {
+                bnm = nameText(nodes, bn);
+                if HashSet::contains(linearParamSet, &bnm) {
+                    let shadowSet: HashSet<String> = clone(*linearParamSet);
+                    shadowSet.remove(&bnm);
+                    for g in listItems(nodes, gs) { d1 = asyncCollectLinearObsGo(nodes, g, &shadowSet, out, depth + 1); };
+                    return asyncCollectLinearObsGo(nodes, b, &shadowSet, out, depth + 1);
+                };
+                for g in listItems(nodes, gs) { d1 = asyncCollectLinearObsGo(nodes, g, linearParamSet, out, depth + 1); };
+                return asyncCollectLinearObsGo(nodes, b, linearParamSet, out, depth + 1);
+            },
+            AstProof::TupleIndex { target: tgt } => {
+                return asyncCollectLinearObsGo(nodes, tgt, linearParamSet, out, depth + 1);
+            },
+            _ => { return 0; },
+        };
+    };
+    return 0;
+};
+fn asyncObsTypeIsCopy(st: &St, ty: Int, depth: Int) -> Bool ~ {
+    if depth <= 0 { return false; };
+    r = resolve(st, ty);
+    if r < 0 || r >= size(&st.tys) { return false; };
+    x = &get(st.tys, r);
+    k = (*x).kind;
+    if k = TyKind::Int || k = TyKind::Byte || k = TyKind::Bool || k = TyKind::Word || k = TyKind::Float || k = TyKind::Addr { return true; };
+    if k = TyKind::Named {
+        copyP = protocolName(st, "Copy");
+        copyPair = (clone(copyP), clone((*x).name));
+        if size(&copyP.bytes) > 0 && st.impls.contains(&copyPair) {
+            instCopyNm = instanceName(st, r);
+            cCopyIdx = st.ctors.lookupIndex(&instCopyNm);
+            if cCopyIdx < 0 { cCopyIdx = st.ctors.lookupIndex(&(*x).name); };
+            if cCopyIdx >= 0 {
+                ciCopy = st.ctors.valueRefAt(cCopyIdx);
+                for fti in 0..size(&(*ciCopy).types) {
+                    if !asyncObsTypeIsCopy(st, get(&(*ciCopy).types, fti), depth - 1) { return false; };
+                };
+            };
+            for a in &(*x).args {
+                ak = kindOf(st, a);
+                if ak = TyKind::LifetimeStatic || ak = TyKind::LifetimeScoped || ak = TyKind::LifetimeParam || ak = TyKind::LifetimeVar { return false; };
+                if !isSizeKind(ak) && ak != TyKind::RegionParam && ak != TyKind::RegionVar && ak != TyKind::RegionSystem {
+                    if !asyncObsTypeIsCopy(st, a, depth - 1) { return false; };
+                };
+            };
+            return true;
+        };
+    };
+    if k = TyKind::Tuple {
+        for a in &(*x).args { if !asyncObsTypeIsCopy(st, a, depth - 1) { return false; }; };
+        return true;
+    };
+    return false;
+};
+fn asyncLinearObsFieldTy(st: &St, ownerTy: Int, fieldName: &String) -> Int ~ {
+    r = resolve(st, ownerTy);
+    if r < 0 || r >= size(&st.tys) { return 0 - 1; };
+    x = &get(st.tys, r);
+    if (*x).kind != TyKind::Named { return 0 - 1; };
+    instNm = instanceName(st, r);
+    cIdx = st.ctors.lookupIndex(&instNm);
+    if cIdx < 0 { cIdx = st.ctors.lookupIndex(&(*x).name); };
+    if cIdx >= 0 {
+        ci = st.ctors.valueRefAt(cIdx);
+        for fi in 0..size(&(*ci).names) {
+            if fi < size(&(*ci).types) && get(&(*ci).names, fi) = *fieldName {
+                return get(&(*ci).types, fi);
+            };
+        };
+    };
+    gIdx = st.generics.lookupIndex(&(*x).name);
+    if gIdx >= 0 {
+        g = st.generics.valueRefAt(gIdx);
+        if !(*g).isEnum {
+            for fi in 0..size(&(*g).names) {
+                if fi < size(&(*g).types) && get(&(*g).names, fi) = *fieldName {
+                    rawFt = resolve(st, get(&(*g).types, fi));
+                    if rawFt >= 0 && rawFt < size(&st.tys) && get(st.tys, rawFt).kind = TyKind::Param {
+                        pnmG = &get(st.tys, rawFt).name;
+                        for piG in 0..size(&(*g).params) {
+                            if piG < size(&(*x).args) && get(&(*g).params, piG) = *pnmG {
+                                return get(&(*x).args, piG);
+                            };
+                        };
+                    };
+                    return rawFt;
+                };
+            };
+        };
+    };
+    return 0 - 1;
+};
 fn asyncSpecFields(st: &St, params: &List<String>, ptys: &List<Int>, insNode: Int, outsNode: Int, bodyNode: Int) -> AsyncSpecFields ~ {
     mentioned = asyncContractMentionedParams(&st.nodes, insNode, outsNode);
     forwarded = asyncBodyAwaitForwardedParams(&st.nodes, bodyNode);
     let names: List<String> = [];
     let types: List<Int> = [];
+    let linParamSet: HashSet<String> = HashSet::new();
+    let linParamTys: HashMap<String, Int> = HashMap::new();
     i = 0;
     while i < size(params) && i < size(ptys) [{ affirm i >= 0; }] shrinks size(params) - i {
         pnm = &get(*params, i);
         r = resolve(st, get(ptys, i));
         ft = r;
+        isRefP = false;
         if r >= 0 && r < size(&st.tys) {
             x = &get(st.tys, r);
-            if (*x).kind = TyKind::Ref && size(&(*x).args) > 0 { ft = nth(&(*x).args, 0); };
+            if (*x).kind = TyKind::Ref && size(&(*x).args) > 0 {
+                ft = nth(&(*x).args, 0);
+                isRefP = true;
+            };
         };
         inContract = HashSet::contains(&mentioned, pnm);
         inForwarded = !inContract && HashSet::contains(&forwarded, pnm) && asyncTypeIsConcrete(st, ft) && !asyncTypeHasInteriorMut(st, ft);
-        if (inContract || inForwarded) && !asyncTypeIsLinear(st, ft) {
+        isLinP = asyncTypeIsLinear(st, ft);
+        if (inContract || inForwarded) && !isLinP {
             names.push(clone(*pnm));
             types.push(ft);
+        } else if inContract && isLinP && !isRefP {
+            linParamSet.insert(clone(*pnm));
+            linParamTys.insert(clone(*pnm), ft);
         };
         i = i + 1;
+    };
+    if linParamSet.size() > 0 {
+        let obsPairs: List<(String, String)> = [];
+        for vid in listItems(&st.nodes, insNode) {
+            vnd = nodeIn(&st.nodes, vid);
+            if vnd is AstNode::Validation && (vnd as AstNode::Validation).value is AstValidation::ProofAssert {
+                dO1 = asyncCollectLinearObsGo(&st.nodes, ((vnd as AstNode::Validation).value as AstValidation::ProofAssert).p, &linParamSet, &mut obsPairs, 0);
+            };
+        };
+        for vid in listItems(&st.nodes, outsNode) {
+            vnd = nodeIn(&st.nodes, vid);
+            if vnd is AstNode::Validation && (vnd as AstNode::Validation).value is AstValidation::ProofAssert {
+                dO2 = asyncCollectLinearObsGo(&st.nodes, ((vnd as AstNode::Validation).value as AstValidation::ProofAssert).p, &linParamSet, &mut obsPairs, 0);
+            };
+        };
+        for oi in 0..size(&obsPairs) {
+            op = &get(obsPairs, oi);
+            pTyIdx = linParamTys.lookupIndex(&(*op).0);
+            if pTyIdx >= 0 {
+                fTy = asyncLinearObsFieldTy(st, *linParamTys.valueRefAt(pTyIdx), &(*op).1);
+                if fTy >= 0 && asyncObsTypeIsCopy(st, fTy, 8) && !asyncTypeIsLinear(st, fTy) && !asyncTypeHasInteriorMut(st, fTy) {
+                    names.push(catStrings(catSStr(clone((*op).0), "$"), clone((*op).1)));
+                    types.push(fTy);
+                };
+            };
+        };
     };
     return AsyncSpecFields { names: names, types: types };
 };
@@ -760,7 +940,8 @@ fn asyncDefaultSpecTy(st: St, futureProto: &String, outputTy: Int) -> St ~ {
     return st;
 };
 
-fn asyncBlockOnName(st: &St, futureProto: &String) -> String ~ {
+fn asyncBlockOnNameFor(st: &St, futureProto: &String, isLinear: Bool) -> String ~ {
+    wantDisp = if isLinear { String::fromStr("blockOnLinear") } else { String::fromStr("blockOn") };
     if size(&futureProto.bytes) > 0 {
         fpIdx = st.defState.importedDefs.lookupIndex(futureProto);
         if fpIdx >= 0 {
@@ -771,7 +952,7 @@ fn asyncBlockOnName(st: &St, futureProto: &String) -> String ~ {
                 if di < st.defState.importedDefs.size() {
                     e = st.defState.importedDefs.entryRef(di);
                     de = &(*e).value;
-                    if (*de).kind = DefKind::Fn && (*de).owner < 0 && (*de).displayName.eqStr("blockOn") && (*de).pkg = futPkg && (*de).modu = futModu {
+                    if (*de).kind = DefKind::Fn && (*de).owner < 0 && (*de).displayName = wantDisp && (*de).pkg = futPkg && (*de).modu = futModu {
                         cand = &(*e).key;
                         if HashMap::contains(&st.templates, cand) || HashMap::contains(&st.fns, cand) {
                             return clone(*cand);
@@ -781,12 +962,28 @@ fn asyncBlockOnName(st: &St, futureProto: &String) -> String ~ {
             };
         };
     };
-    return String::fromStr("blockOn");
+    return wantDisp;
 };
-
-fn asyncOptionTypeName(st: &St) -> String ~ {
-    futureProto = protocolName(st, "Future");
-    tfIdx = st.traitFns.lookupIndex(&futureProto);
+fn asyncBlockOnName(st: &St, futureProto: &String) -> String ~ {
+    return asyncBlockOnNameFor(st, futureProto, false);
+};
+fn asyncProtoHasSpec(st: &St, futureProto: &String) -> Bool ~ {
+    if size(&futureProto.bytes) = 0 { return false; };
+    tfIdx = st.traitFns.lookupIndex(futureProto);
+    if tfIdx < 0 { return false; };
+    fns = st.traitFns.valueRefAt(tfIdx);
+    for fi in 0..size(fns) {
+        if fi < size(fns) {
+            fnode = nodeIn(&st.nodes, get(*fns, fi));
+            if fnode is AstNode::TraitFn && nameText(&st.nodes, (fnode as AstNode::TraitFn).value.n).eqStr("spec") {
+                return true;
+            };
+        };
+    };
+    return false;
+};
+fn asyncOptionTypeNameFor(st: &St, futureProto: &String) -> String ~ {
+    tfIdx = st.traitFns.lookupIndex(futureProto);
     if tfIdx >= 0 {
         fns = st.traitFns.valueRefAt(tfIdx);
         for fi in 0..size(fns) {
@@ -806,6 +1003,13 @@ fn asyncOptionTypeName(st: &St) -> String ~ {
         };
     };
     return String::fromStr("Option");
+};
+fn asyncOptionTypeName(st: &St) -> String ~ {
+    fp = protocolName(st, "Future");
+    r = asyncOptionTypeNameFor(st, &fp);
+    if !r.eqStr("Option") { return r; };
+    lfp = protocolName(st, "LinearFuture");
+    return asyncOptionTypeNameFor(st, &lfp);
 };
 fn attrsHaveAsync(nodes: &List<AstNode>, attrsNode: Int) -> Bool ~ {
     if attrsNode < 0 { return false; };
@@ -1111,12 +1315,13 @@ fn preRegisterAsyncFnWithBoundsFull(
     if st.trialLent { st.status = 0 - 2; return st; };
     if checkOwnedDrop { st.checkedAsyncFnSeen = true; };
     isLinear = isLinearAsyncDecl(&st, &name);
-    if isLinear && (hasSpec || hasPost) {
-        return typeError(st, catStrS("contracts (requires/ensures) on linear async fn ", catSStr(clone(name), " are not yet supported")));
-    };
     futName = asyncFutureName(&name);
     specName = asyncSpecName(&name);
     futureProto = if isLinear { protocolName(&st, "LinearFuture") } else { protocolName(&st, "Future") };
+    protoHasSpec = asyncProtoHasSpec(&st, &futureProto);
+    if isLinear && (hasSpec || hasPost) && !protoHasSpec {
+        return typeError(st, catStrS("contracts (requires/ensures) on linear async fn ", catSStr(clone(name), " require a LinearFuture provider with Spec/spec")));
+    };
     pollProto = if isLinear { protocolName(&st, "LinearPoll") } else { protocolName(&st, "Poll") };
     ctxProto = protocolName(&st, "Context");
     if size(&futureProto.bytes) = 0 || size(&pollProto.bytes) = 0 || size(&ctxProto.bytes) = 0 {
@@ -1158,6 +1363,16 @@ fn preRegisterAsyncFnWithBoundsFull(
                 scopedRefParams.push(clone(get(&fs.params, i)));
             };
         } else {
+            savedTsHr = clone(st.typeScope);
+            for tpHr in &fs.types {
+                if indexIn(&st.typeScope, &tpHr) < 0 { st.typeScope.push(clone(tpHr)); };
+            };
+            st = holdsRef(st, pt);
+            hasOwnedRefP = st.ok;
+            st.typeScope = savedTsHr;
+            if hasOwnedRefP {
+                scopedRefParams.push(clone(get(&fs.params, i)));
+            };
             if checkOwnedDrop && !isLinear {
                 outerRelA = clone(st.relaxedDropParams);
                 outerAbA = clone(st.activeBounds);
@@ -1291,7 +1506,7 @@ fn preRegisterAsyncFnWithBoundsFull(
     };
 
     specAssocTy = 0 - 1;
-    if !isLinear {
+    if !isLinear || protoHasSpec {
         if effHasPost && effHasSpec && size(&specPredSpec.bytes) > 0 {
             specAssocTy = specTy;
         } else {
@@ -1343,7 +1558,7 @@ fn preRegisterAsyncFnWithBoundsFull(
     let existingAssoc: List<String> = if aIdx >= 0 { clone(*st.assoc.valueRefAt(aIdx)) } else { [] };
     if indexIn(&existingAssoc, &futureProto) < 0 { existingAssoc.push(clone(futureProto)); };
     st.assoc.insert(assocK, existingAssoc);
-    if !isLinear {
+    if !isLinear || protoHasSpec {
         assocKSpec = catSStr(clone(futName), " spec");
         asIdx = st.assoc.lookupIndex(&assocKSpec);
         let existingAssocSpec: List<String> = if asIdx >= 0 { clone(*st.assoc.valueRefAt(asIdx)) } else { [] };
@@ -1351,7 +1566,7 @@ fn preRegisterAsyncFnWithBoundsFull(
         st.assoc.insert(assocKSpec, existingAssocSpec);
     };
 
-    if !isLinear && effHasPost && effHasSpec && size(&specPredSpec.bytes) > 0 {
+    if (!isLinear || protoHasSpec) && effHasPost && effHasSpec && size(&specPredSpec.bytes) > 0 {
         specPredBase = asyncSpecPredBase(&st, &futureProto);
         dP4v13 = emitType(&mut st, specTy);
         specTyNode = st.nid;

@@ -1170,13 +1170,31 @@ fn knownCallee(st: &MoveState, callee: &List<Token>) -> Option<String> ~ {
     return Option::None;
 };
 
-struct SourceArg { pub op: List<Token>, pub borrowed: Bool };
+struct SourceArg { pub op: List<Token>, pub borrowed: Bool, pub carriedOnly: Bool };
 impl Clone for SourceArg { };
 fn resultFromArgs(mp: &MoveProgram, st: &MoveState, callee: &List<Token>, args: &List<List<Token>>) -> List<SourceArg> ~ {
     kc = knownCallee(st, callee);
     if kc is Option::None { return []; };
     kcName = (kc as Option::Some).value;
     fi = fnTableIndex(&mp.fns, &kcName);
+    if size(args) = 2 {
+        brPos = 0;
+        while brPos < size(&kcName.bytes) && toInt(get(&kcName.bytes, brPos)) != 91 [{ affirm brPos >= 0; }] shrinks size(kcName.bytes) - brPos {
+            brPos = brPos + 1;
+        };
+        kcBase = if brPos < size(&kcName.bytes) { kcName.slice(0, brPos) } else { clone(kcName) };
+        if HashSet::contains(&mp.futurePollFns, &kcBase) {
+            if fi < 0 || fi >= size(&mp.fns.items) {
+                isRefSelfB = HashSet::contains(&mp.futurePollBoundCalls, &kcBase);
+                return [SourceArg { op: clone(get(args, 0)), borrowed: isRefSelfB, carriedOnly: true }];
+            };
+            f0 = &get(mp.fns.items, fi);
+            if size(&(*f0).specFrom) = 0 {
+                isRefSelf = size(&(*f0).params) > 0 && (intListContains(&(*f0).borrowed, get(&(*f0).params, 0)) || intListContains(&(*f0).mutBorrowed, get(&(*f0).params, 0)));
+                return [SourceArg { op: clone(get(args, 0)), borrowed: isRefSelf, carriedOnly: true }];
+            };
+        };
+    };
     if fi < 0 || fi >= size(&mp.fns.items) { return []; };
     f = &get(mp.fns.items, fi);
     out = [];
@@ -1187,11 +1205,28 @@ fn resultFromArgs(mp: &MoveProgram, st: &MoveState, callee: &List<Token>, args: 
             d = (*f).locals.valueRefAt(p5i144);
             if (*d).hasName && listHasString(&(*f).specFrom, &(*d).name) && i < size(args) {
                 isRefParam = intListContains(&(*f).borrowed, p) || intListContains(&(*f).mutBorrowed, p);
-                out.push(SourceArg { op: clone(get(args, i)), borrowed: isRefParam });
+                out.push(SourceArg { op: clone(get(args, i)), borrowed: isRefParam, carriedOnly: false });
             };
         };
     };
     return out;
+};
+fn pushCarriedLoansForRoot(st: &MoveState, flSorted: &List<FieldLoanEntry>, r: Int, includeDirectLoan: Bool, raw: &mut List<Place>) -> Int writes(raw) ~ {
+    if includeDirectLoan {
+        lIdx = st.loans.lookupIndex(&r);
+        if lIdx >= 0 { (*raw).push(clone((*st.loans.valueRefAt(lIdx)).place)); };
+    };
+    eIdx = st.extraLoans.lookupIndex(&r);
+    if eIdx >= 0 {
+        xs = st.extraLoans.valueRefAt(eIdx);
+        for xi in 0..size(xs) { if xi < size(xs) { (*raw).push(clone(*(&get(*xs, xi)))); }; };
+    };
+    for fe in flSorted {
+        if fe.local = r {
+            for p in &fe.places { (*raw).push(clone(p)); };
+        };
+    };
+    return 0;
 };
 fn resultSourcePlaces(st: &MoveState, sources: &List<SourceArg>) -> List<Place> ~ {
     flSorted = sortedFieldLoanEntries(st);
@@ -1200,21 +1235,44 @@ fn resultSourcePlaces(st: &MoveState, sources: &List<SourceArg>) -> List<Place> 
         ol = operandLocalTok(&s.op);
         if (ol is Option::Some) {
             l = (ol as Option::Some).value;
-            p5i145 = st.loans.lookupIndex(&l);
-            if p5i145 >= 0 {
-                raw.push(clone((*st.loans.valueRefAt(p5i145)).place));
-            } else if s.borrowed {
-                for p in mayPlacesOf(st, l) { raw.push(clone(p)); };
-            };
-            p5i146 = st.extraLoans.lookupIndex(&l);
-            if p5i146 >= 0 {
-                xs = st.extraLoans.valueRefAt(p5i146);
-                for xi in 0..size(xs) { if xi < size(xs) { raw.push(clone(*(&get(*xs, xi)))); }; };
-            };
-            for fe in &flSorted {
-                if fe.local = l {
-                    for p in &fe.places { raw.push(clone(p)); };
+            if s.carriedOnly {
+                if !s.borrowed {
+                    // Owned LinearFuture::pollLinear(self, &cx): forward all loans carried by self (including if self itself is &T).
+                    dC0 = pushCarriedLoansForRoot(st, &flSorted, l, true, &mut raw);
+                } else {
+                    // Borrowed Future::poll(&mut self, &cx): forward loans carried inside every possible referent of l (single, branch-joined extraLoans, or param mayPlaces), without creating a fresh borrow of the caller's temporary stack slot.
+                    let roots: List<Int> = [];
+                    lIdx = st.loans.lookupIndex(&l);
+                    if lIdx >= 0 {
+                        roots.push((*st.loans.valueRefAt(lIdx)).place.root);
+                        eIdx = st.extraLoans.lookupIndex(&l);
+                        if eIdx >= 0 {
+                            xs = st.extraLoans.valueRefAt(eIdx);
+                            for xi in 0..size(xs) {
+                                if xi < size(xs) {
+                                    rr = get(xs, xi).root;
+                                    if !intListContains(&roots, rr) { roots.push(rr); };
+                                };
+                            };
+                        };
+                    } else {
+                        for mpL in mayPlacesOf(st, l) {
+                            if !intListContains(&roots, mpL.root) { roots.push(mpL.root); };
+                        };
+                        if size(&roots) = 0 { roots.push(l); };
+                    };
+                    for rr in &roots {
+                        dC1 = pushCarriedLoansForRoot(st, &flSorted, rr, true, &mut raw);
+                    };
                 };
+            } else {
+                p5i145 = st.loans.lookupIndex(&l);
+                if p5i145 >= 0 {
+                    raw.push(clone((*st.loans.valueRefAt(p5i145)).place));
+                } else if s.borrowed {
+                    for p in mayPlacesOf(st, l) { raw.push(clone(p)); };
+                };
+                dC2 = pushCarriedLoansForRoot(st, &flSorted, l, false, &mut raw);
             };
         };
     };
@@ -1561,6 +1619,7 @@ fn genericCallee(mp: &MoveProgram, callName: &Option<String>) -> Bool ~ {
 fn storingCallee(mp: &MoveProgram, cache: &MoveCache, callName: &Option<String>) -> Bool ~ {
     if callName is Option::None { return true; };
     cn = (callName as Option::Some).value;
+    if HashSet::contains(&mp.futurePollFns, &cn) { return false; };
     p5i157 = mp.instances.lookupIndex(&cn);
     if p5i157 >= 0 {
         inst = mp.instances.valueRefAt(p5i157);
