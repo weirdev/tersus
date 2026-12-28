@@ -1,13 +1,14 @@
 import validation::context { analyzeContext, contextDifferent, knownNonnegativeWith, signFacts };
 import std::interner::interner { Interner };
+import std::map { Entry, findEntryMap, firstKeyMatch, hashMapEntries };
 import std::multimap::multimap { MultiMap };
 import validation::linear { linearEntails };
-import data::validator::validator { ApplicationTerm, ConstantKind, ConstantTerm, ConstructorField, DifferenceFact, DisequalityFact, EqualityFact, ExecutionState, ForallTemplate, LimitHints, OrderFact, TermAllocator, ValidatorBuiltin, ValidatorContext, ValidatorFn, ValueRef, VariantFact, fnBuiltin, isBuiltinFn, isHostTerm, isMintedTerm, noLimitHints, sameConstantKind, sameValidatorFn };
+import data::validator::validator { ApplicationTerm, ConstantKind, ConstantTerm, ConstructorField, DifferenceFact, DisequalityFact, EqualityFact, ExecutionState, ForallTemplate, LimitHints, OrderFact, TermAllocator, ValInt, ValidatorBuiltin, ValidatorContext, ValidatorFn, ValueRef, VariantFact, fnBuiltin, isBuiltinFn, isHostTerm, isMintedTerm, noLimitHints, sameConstantKind, sameValidatorFn };
 import validation::model { Arrival, ContextAnalysis, FactIndex, HullLinks, Instantiated, MergePair, Minted, NormalizedSide, RawFacts, SignFacts, SplitResult, StateMergeLookup, Trunk, UnionFind, ValidatorGoal, ValueLookup, WriteOf };
 import validation::relations { applicationAt, emptyIntMap, intAt, maxInt, minInt, sameIn, ufFind, ufUnion };
 import validation::saturation { withInstances };
 import validation::sequenceFacts { sizeTermOf };
-import validation::state { bindLocal, commonTemplates, emptyMergePairs, goalSides, lookupLocal, noTemplates };
+import validation::state { commonTemplates, emptyMergePairs, firstBadTemplateSubset, goalSides, lookupLocal, noTemplates };
 import validation::validation { entailsGoal, goalSlice, noFactIndex };
 import validation::execution { firstRung };
 import validation::valint { viAsSmall, viEq, viIsSmall, viSmall };
@@ -234,64 +235,174 @@ fn mint(state: ExecutionState) -> Minted {
     return Minted { state: state, term: term };
 };
 
-fn freshAlloc(state: &ExecutionState, alloc: TermAllocator) -> TermAllocator {
+fn freshAlloc(state: &ExecutionState, alloc: TermAllocator) -> TermAllocator [{ }] [{
+    affirm return.hostLimit >= state.alloc.hostLimit;
+    affirm return.hostLimit >= alloc.hostLimit;
+    affirm return.nextTerm >= state.alloc.nextTerm;
+    affirm return.nextTerm >= alloc.nextTerm;
+    affirm return.nextTerm >= return.hostLimit;
+    affirm return.nextTerm > maxTermInUse(state);
+}] {
     hi = maxInt(maxInt(maxTermInUse(state) + 1, state.alloc.nextTerm), alloc.nextTerm);
     hl = maxInt(state.alloc.hostLimit, alloc.hostLimit);
     if hi < hl { hi = hl; };
     return TermAllocator { hostLimit: hl, nextTerm: hi };
 };
 
-fn maxTermInUse(state: &ExecutionState) -> Int {
+fn maxLocalsTerm(locals: &HashMap<Int, Int>) -> Int [{ }] [{
+    affirm return >= 0;
+    affirm forall j in 0..size(hashMapEntries(locals)): get(hashMapEntries(locals), j).value <= return;
+}] {
     hi = 0;
-    locEntries = state.locals.entryList();
-    for ei in 0..size(locEntries) {
-        v = get(locEntries, ei).value;
+    ghost locEs = hashMapEntries(locals);
+    nLocs = locals.size();
+    ei = 0;
+    while ei < nLocs [{
+        affirm ei >= 0; affirm ei <= nLocs;
+        affirm hi >= 0;
+        affirm forall j in 0..ei: get(hashMapEntries(locals), j).value <= hi;
+    }] shrinks nLocs - ei {
+        v = (*locals.entryRef(ei)).value;
         if v > hi { hi = v; };
+        ei = ei + 1;
     };
-    for factPosition in 0..size(state.context.equalities) {
-        fact = get(state.context.equalities, factPosition);
+    return hi;
+};
+
+fn maxContextEdges(ctx: &ValidatorContext, init: Int) -> Int [{ }] [{
+    affirm return >= init;
+    affirm forall j in 0..size(ctx.equalities): get(ctx.equalities, j).left <= return;
+    affirm forall j in 0..size(ctx.equalities): get(ctx.equalities, j).right <= return;
+    affirm forall j in 0..size(ctx.different): get(ctx.different, j).left <= return;
+    affirm forall j in 0..size(ctx.different): get(ctx.different, j).right <= return;
+    affirm forall j in 0..size(ctx.orders): get(ctx.orders, j).smaller <= return;
+    affirm forall j in 0..size(ctx.orders): get(ctx.orders, j).greater <= return;
+    affirm forall j in 0..size(ctx.differences): get(ctx.differences, j).left <= return;
+    affirm forall j in 0..size(ctx.differences): get(ctx.differences, j).right <= return;
+}] {
+    hi = init;
+    for factPosition in 0..size(ctx.equalities) [{
+        affirm hi >= init;
+        affirm forall j in 0..factPosition: get(ctx.equalities, j).left <= hi;
+        affirm forall j in 0..factPosition: get(ctx.equalities, j).right <= hi;
+    }] {
+        fact = get(ctx.equalities, factPosition);
         if fact.left > hi { hi = fact.left; };
         if fact.right > hi { hi = fact.right; };
     };
-    for factPosition in 0..size(state.context.different) {
-        fact = get(state.context.different, factPosition);
+    ghost hiEq = hi;
+    for factPosition in 0..size(ctx.different) [{
+        affirm hi >= hiEq;
+        affirm forall j in 0..factPosition: get(ctx.different, j).left <= hi;
+        affirm forall j in 0..factPosition: get(ctx.different, j).right <= hi;
+    }] {
+        fact = get(ctx.different, factPosition);
         if fact.left > hi { hi = fact.left; };
         if fact.right > hi { hi = fact.right; };
     };
-    for factPosition in 0..size(state.context.orders) {
-        fact = get(state.context.orders, factPosition);
+    ghost hiDiff = hi;
+    for factPosition in 0..size(ctx.orders) [{
+        affirm hi >= hiDiff;
+        affirm forall j in 0..factPosition: get(ctx.orders, j).smaller <= hi;
+        affirm forall j in 0..factPosition: get(ctx.orders, j).greater <= hi;
+    }] {
+        fact = get(ctx.orders, factPosition);
         if fact.smaller > hi { hi = fact.smaller; };
         if fact.greater > hi { hi = fact.greater; };
     };
-    for factPosition in 0..size(state.context.differences) {
-        diffFact = &get(state.context.differences, factPosition);
+    ghost hiOrd = hi;
+    for factPosition in 0..size(ctx.differences) [{
+        affirm hi >= hiOrd;
+        affirm forall j in 0..factPosition: get(ctx.differences, j).left <= hi;
+        affirm forall j in 0..factPosition: get(ctx.differences, j).right <= hi;
+    }] {
+        diffFact = &get(ctx.differences, factPosition);
         if (*diffFact).left > hi { hi = (*diffFact).left; };
         if (*diffFact).right > hi { hi = (*diffFact).right; };
     };
-    for vPosition in 0..size(state.context.variants) {
-        object = get(state.context.variants, vPosition).object;
+    return hi;
+};
+
+fn maxContextDecls(ctx: &ValidatorContext, init: Int) -> Int [{ }] [{
+    affirm return >= init;
+    affirm forall j in 0..size(ctx.variants): get(ctx.variants, j).object <= return;
+    affirm forall j in 0..size(ctx.constants): get(ctx.constants, j).id <= return;
+    affirm forall j in 0..size(ctx.fieldFunctions): get(ctx.fieldFunctions, j) <= return;
+    affirm forall j in 0..size(ctx.constructorFunctions): get(ctx.constructorFunctions, j) <= return;
+    affirm forall j in 0..size(ctx.constructorFields): get(ctx.constructorFields, j).constructor <= return;
+    affirm forall j in 0..size(ctx.constructorFields): get(ctx.constructorFields, j).field <= return;
+}] {
+    hi = init;
+    for vPosition in 0..size(ctx.variants) [{
+        affirm hi >= init;
+        affirm forall j in 0..vPosition: get(ctx.variants, j).object <= hi;
+    }] {
+        object = get(ctx.variants, vPosition).object;
         if object > hi { hi = object; };
     };
-    for cPosition in 0..size(state.context.constants) {
-        id = get(state.context.constants, cPosition).id;
+    ghost hiVar = hi;
+    for cPosition in 0..size(ctx.constants) [{
+        affirm hi >= hiVar;
+        affirm forall j in 0..cPosition: get(ctx.constants, j).id <= hi;
+    }] {
+        id = get(ctx.constants, cPosition).id;
         if id > hi { hi = id; };
     };
-    for appPosition in 0..size(state.context.applications) {
-        id = get(state.context.applications, appPosition).id;
+    ghost hiConst = hi;
+    for fPosition in 0..size(ctx.fieldFunctions) [{
+        affirm hi >= hiConst;
+        affirm forall j in 0..fPosition: get(ctx.fieldFunctions, j) <= hi;
+    }] {
+        ff = get(ctx.fieldFunctions, fPosition);
+        if ff > hi { hi = ff; };
+    };
+    ghost hiFF = hi;
+    for cPosition in 0..size(ctx.constructorFunctions) [{
+        affirm hi >= hiFF;
+        affirm forall j in 0..cPosition: get(ctx.constructorFunctions, j) <= hi;
+    }] {
+        cf = get(ctx.constructorFunctions, cPosition);
+        if cf > hi { hi = cf; };
+    };
+    ghost hiCF = hi;
+    for cfPosition in 0..size(ctx.constructorFields) [{
+        affirm hi >= hiCF;
+        affirm forall j in 0..cfPosition: get(ctx.constructorFields, j).constructor <= hi;
+        affirm forall j in 0..cfPosition: get(ctx.constructorFields, j).field <= hi;
+    }] {
+        cf = get(ctx.constructorFields, cfPosition);
+        if cf.constructor > hi { hi = cf.constructor; };
+        if cf.field > hi { hi = cf.field; };
+    };
+    return hi;
+};
+
+fn maxAppsAndTemplates(apps: &List<ApplicationTerm>, templates: &List<ForallTemplate>, init: Int) -> Int [{ }] [{
+    affirm return >= init;
+    affirm forall j in 0..size(apps): get(apps, j).id <= return;
+}] {
+    hi = init;
+    for appPosition in 0..size(apps) [{
+        affirm hi >= init;
+        affirm forall j in 0..appPosition: get(apps, j).id <= hi;
+    }] {
+        id = get(apps, appPosition).id;
         if id > hi { hi = id; };
-        function = get(state.context.applications, appPosition).function;
+        function = get(apps, appPosition).function;
         if function is ValidatorFn::Symbol {
             sid = (function as ValidatorFn::Symbol).id;
             if sid > hi { hi = sid; };
         };
-        count = size(get(state.context.applications, appPosition).arguments);
-        for k in 0..count {
-            a = intAt(get(state.context.applications, appPosition).arguments, k, 0);
+        count = size(get(apps, appPosition).arguments);
+        ghost hiApp = hi;
+        for k in 0..count [{ affirm hi >= hiApp; }] {
+            a = intAt(get(apps, appPosition).arguments, k, 0);
             if a > hi { hi = a; };
         };
     };
-    for template in state.templates {
-        for node in template.nodes {
+    ghost hiApps = hi;
+    for template in templates [{ affirm hi >= hiApps; }] {
+        for node in template.nodes [{ affirm hi >= hiApps; }] {
             if node.function is ValidatorFn::Symbol {
                 sid = (node.function as ValidatorFn::Symbol).id;
                 if sid > hi { hi = sid; };
@@ -305,18 +416,51 @@ fn maxTermInUse(state: &ExecutionState) -> Int {
     return hi;
 };
 
+fn maxTermInUse(state: &ExecutionState) -> Int [{ }] [{
+    affirm return >= 0;
+    affirm forall j in 0..size(hashMapEntries(state.locals)): get(hashMapEntries(state.locals), j).value <= return;
+    affirm forall j in 0..size(state.context.equalities): get(state.context.equalities, j).left <= return;
+    affirm forall j in 0..size(state.context.equalities): get(state.context.equalities, j).right <= return;
+    affirm forall j in 0..size(state.context.different): get(state.context.different, j).left <= return;
+    affirm forall j in 0..size(state.context.different): get(state.context.different, j).right <= return;
+    affirm forall j in 0..size(state.context.orders): get(state.context.orders, j).smaller <= return;
+    affirm forall j in 0..size(state.context.orders): get(state.context.orders, j).greater <= return;
+    affirm forall j in 0..size(state.context.differences): get(state.context.differences, j).left <= return;
+    affirm forall j in 0..size(state.context.differences): get(state.context.differences, j).right <= return;
+    affirm forall j in 0..size(state.context.variants): get(state.context.variants, j).object <= return;
+    affirm forall j in 0..size(state.context.constants): get(state.context.constants, j).id <= return;
+    affirm forall j in 0..size(state.context.fieldFunctions): get(state.context.fieldFunctions, j) <= return;
+    affirm forall j in 0..size(state.context.constructorFunctions): get(state.context.constructorFunctions, j) <= return;
+    affirm forall j in 0..size(state.context.constructorFields): get(state.context.constructorFields, j).constructor <= return;
+    affirm forall j in 0..size(state.context.constructorFields): get(state.context.constructorFields, j).field <= return;
+    affirm forall j in 0..size(state.context.applications): get(state.context.applications, j).id <= return;
+}] {
+    hi = maxLocalsTerm(&state.locals);
+    hi = maxContextEdges(&state.context, hi);
+    hi = maxContextDecls(&state.context, hi);
+    return maxAppsAndTemplates(&state.context.applications, &state.templates, hi);
+};
+
 fn sameConstructorField(a: &ConstructorField, b: &ConstructorField) -> Bool {
     return a.constructor = b.constructor && a.field = b.field && a.index = b.index;
 };
 
-fn mergeTerm(joined: &HashMap<Int, Int>, ambiguous: &HashSet<Int>, term: Int) -> ValueLookup {
+fn mergeTerm(joined: &HashMap<Int, Int>, ambiguous: &HashSet<Int>, term: Int) -> ValueLookup [{ }] [{
+    affirm return is ValueLookup::Found => firstKeyMatch(hashMapEntries(joined), term) < size(hashMapEntries(joined)) => (return as ValueLookup::Found).term = get(hashMapEntries(joined), firstKeyMatch(hashMapEntries(joined), term)).value;
+    affirm return is ValueLookup::Found => firstKeyMatch(hashMapEntries(joined), term) = size(hashMapEntries(joined)) => (return as ValueLookup::Found).term = term;
+}] {
     if ambiguous.contains(term) { return ValueLookup::Missing; };
-    p5i202 = joined.lookupIndex(term);
+    ghost e = hashMapEntries(joined);
+    p5i202 = findEntryMap(joined, &term);
     if p5i202 >= 0 { return ValueLookup::Found { term: clone(*joined.valueRefAt(p5i202)) }; };
     return ValueLookup::Found { term: term };
 };
 
-fn normalizedContext(context: &ValidatorContext, alloc: TermAllocator, pairs: &List<MergePair>, leftSide: Bool, raw: &RawFacts) -> NormalizedSide {
+fn normalizedContext(context: &ValidatorContext, alloc: TermAllocator, pairs: &List<MergePair>, leftSide: Bool, raw: &RawFacts) -> NormalizedSide [{ }] [{
+    affirm return.context.fieldFunctions === context.fieldFunctions;
+    affirm return.context.constructorFunctions === context.constructorFunctions;
+    affirm return.context.constructorFields === context.constructorFields;
+}] {
     joined = emptyIntMap();
     ambiguous = HashSet::new();
     kept = HashSet::new();
@@ -482,6 +626,67 @@ trait JoinedFact {
     fn sameFact(self: &Self, other: &Self) -> Bool [{ }] [{ }];
 };
 
+trait FactSeq {
+    type Item;
+    ghost fn exactIdx(self: &Self, target: &Self::Item) -> Int [{ }] [{ }];
+    ghost fn matchIdx(self: &Self, target: &Self::Item) -> Int [{ }] [{ }];
+    ghost fn firstBadSubset(self: &Self, left: &Self, right: &Self) -> Int [{ }] [{ }];
+};
+
+impl<T: JoinedFact> FactSeq for List<T> {
+    type Item = T;
+    ghost fn exactIdx(self: &Self, target: &T) -> Int [{ }] [{
+        affirm return >= 0;
+        affirm return <= size(self);
+        affirm return < size(self) => get(self, return) === target;
+        affirm forall j in 0..return: get(self, j) !== target;
+    }] {
+        i = 0;
+        while i < size(self) [{
+            affirm i >= 0; affirm i <= size(self);
+            affirm forall j in 0..i: get(self, j) !== target;
+        }] shrinks size(self) - i {
+            if get(self, i) === target { return i; };
+            i = i + 1;
+        };
+        return size(self);
+    };
+    ghost fn matchIdx(self: &Self, target: &T) -> Int [{ }] [{
+        affirm return >= 0;
+        affirm return <= size(self);
+        affirm return < size(self) => JoinedFact::sameFact(target, get(self, return)) === true;
+        affirm forall j in 0..return: JoinedFact::sameFact(target, get(self, j)) === false;
+    }] {
+        i = 0;
+        while i < size(self) [{
+            affirm i >= 0; affirm i <= size(self);
+            affirm forall j in 0..i: JoinedFact::sameFact(target, get(self, j)) === false;
+        }] shrinks size(self) - i {
+            if JoinedFact::sameFact(target, get(self, i)) { return i; };
+            i = i + 1;
+        };
+        return size(self);
+    };
+    ghost fn firstBadSubset(self: &Self, left: &Self, right: &Self) -> Int [{ }] [{
+        affirm return >= 0;
+        affirm return <= size(self);
+        affirm return < size(self) => FactSeq::exactIdx(left, get(self, return)) < size(left) => FactSeq::matchIdx(right, get(self, return)) = size(right);
+        affirm forall k in 0..return: FactSeq::exactIdx(left, get(self, k)) < size(left);
+        affirm forall k in 0..return: FactSeq::matchIdx(right, get(self, k)) < size(right);
+    }] {
+        i = 0;
+        while i < size(self) [{
+            affirm i >= 0; affirm i <= size(self);
+            affirm forall k in 0..i: FactSeq::exactIdx(left, get(self, k)) < size(left);
+            affirm forall k in 0..i: FactSeq::matchIdx(right, get(self, k)) < size(right);
+        }] shrinks size(self) - i {
+            if FactSeq::exactIdx(left, get(self, i)) >= size(left) || FactSeq::matchIdx(right, get(self, i)) >= size(right) { return i; };
+            i = i + 1;
+        };
+        return size(self);
+    };
+};
+
 impl JoinedFact for EqualityFact {
     fn joinKey(self: &Self) -> Int [{ }] [{ }] { return minInt(self.left, self.right); };
     fn sameFact(self: &Self, other: &Self) -> Bool [{ }] [{ }] { return sameEquality(self, other); };
@@ -522,6 +727,116 @@ impl JoinedFact for DifferenceFact {
     fn sameFact(self: &Self, other: &Self) -> Bool [{ }] [{ }] { return self.left = other.left && self.right = other.right && viEq(&self.bound, &other.bound); };
 };
 
+ghost fn lemmaExactMatchAt<T: JoinedFact>(xs: &List<T>, pos: Int) -> Int [{
+    affirm pos >= 0;
+    affirm pos < size(xs);
+}] [{
+    affirm FactSeq::exactIdx(xs, get(xs, pos)) < size(xs);
+}] {
+    m = FactSeq::exactIdx(xs, &get(xs, pos));
+    if m > pos {
+        affirm get(xs, pos) !== get(xs, pos);
+        return 0;
+    };
+    return 0;
+};
+
+ghost fn lemmaFactMatchAt<T: JoinedFact>(facts: &List<T>, target: &T, pos: Int) -> Int [{
+    affirm pos >= 0;
+    affirm pos < size(facts);
+    affirm JoinedFact::sameFact(target, get(facts, pos)) === true;
+}] [{
+    affirm FactSeq::matchIdx(facts, target) < size(facts);
+}] {
+    m = FactSeq::matchIdx(facts, target);
+    if m > pos {
+        affirm JoinedFact::sameFact(target, get(facts, pos)) === false;
+        return 0;
+    };
+    return 0;
+};
+
+ghost fn firstIntMatch(xs: &List<Int>, target: Int) -> Int [{ }] [{
+    affirm return >= 0;
+    affirm return <= size(xs);
+    affirm return < size(xs) => get(xs, return) = target;
+    affirm forall j in 0..return: get(xs, j) != target;
+}] {
+    i = 0;
+    while i < size(xs) [{
+        affirm i >= 0; affirm i <= size(xs);
+        affirm forall j in 0..i: get(xs, j) != target;
+    }] shrinks size(xs) - i {
+        if get(xs, i) = target { return i; };
+        i = i + 1;
+    };
+    return size(xs);
+};
+
+ghost fn lemmaIntMatchAt(xs: &List<Int>, target: Int, pos: Int) -> Int [{
+    affirm pos >= 0;
+    affirm pos < size(xs);
+    affirm get(xs, pos) = target;
+}] [{
+    affirm firstIntMatch(xs, target) < size(xs);
+}] {
+    m = firstIntMatch(xs, target);
+    if m > pos {
+        affirm get(xs, pos) != target;
+        return 0;
+    };
+    return 0;
+};
+
+ghost fn lemmaFactSubsetOk<T: JoinedFact>(left: &List<T>, right: &List<T>, out: &List<T>) -> Int [{
+    affirm forall k in 0..size(out): FactSeq::exactIdx(left, get(out, k)) < size(left);
+    affirm forall k in 0..size(out): FactSeq::matchIdx(right, get(out, k)) < size(right);
+}] [{
+    affirm FactSeq::firstBadSubset(out, left, right) = size(out);
+}] {
+    fb = FactSeq::firstBadSubset(out, left, right);
+    if fb < size(out) {
+        affirm FactSeq::exactIdx(left, get(out, fb)) < size(left);
+        affirm FactSeq::matchIdx(right, get(out, fb)) < size(right);
+        return 0;
+    };
+    return 0;
+};
+
+ghost fn firstBadIntSubset(left: &List<Int>, right: &List<Int>, out: &List<Int>) -> Int [{ }] [{
+    affirm return >= 0;
+    affirm return <= size(out);
+    affirm return < size(out) => firstIntMatch(left, get(out, return)) < size(left) => firstIntMatch(right, get(out, return)) = size(right);
+    affirm forall k in 0..return: firstIntMatch(left, get(out, k)) < size(left);
+    affirm forall k in 0..return: firstIntMatch(right, get(out, k)) < size(right);
+}] {
+    i = 0;
+    while i < size(out) [{
+        affirm i >= 0; affirm i <= size(out);
+        affirm forall k in 0..i: firstIntMatch(left, get(out, k)) < size(left);
+        affirm forall k in 0..i: firstIntMatch(right, get(out, k)) < size(right);
+    }] shrinks size(out) - i {
+        if firstIntMatch(left, get(out, i)) >= size(left) || firstIntMatch(right, get(out, i)) >= size(right) { return i; };
+        i = i + 1;
+    };
+    return size(out);
+};
+
+ghost fn lemmaIntSubsetOk(left: &List<Int>, right: &List<Int>, out: &List<Int>) -> Int [{
+    affirm forall k in 0..size(out): firstIntMatch(left, get(out, k)) < size(left);
+    affirm forall k in 0..size(out): firstIntMatch(right, get(out, k)) < size(right);
+}] [{
+    affirm firstBadIntSubset(left, right, out) = size(out);
+}] {
+    fb = firstBadIntSubset(left, right, out);
+    if fb < size(out) {
+        affirm firstIntMatch(left, get(out, fb)) < size(left);
+        affirm firstIntMatch(right, get(out, fb)) < size(right);
+        return 0;
+    };
+    return 0;
+};
+
 fn factPositions<T: JoinedFact>(facts: &List<T>) -> MultiMap<Int, Int> {
     byKey = MultiMap::withCapacity(size(facts));
     for position in 0..size(facts) {
@@ -531,7 +846,10 @@ fn factPositions<T: JoinedFact>(facts: &List<T>) -> MultiMap<Int, Int> {
     return byKey;
 };
 
-fn holdsFact<T: JoinedFact>(facts: &List<T>, byKey: &MultiMap<Int, Int>, fact: &T) -> Bool {
+fn holdsFact<T: JoinedFact>(facts: &List<T>, byKey: &MultiMap<Int, Int>, fact: &T) -> Bool [{ }] [{
+    affirm return === true => FactSeq::matchIdx(facts, fact) < size(facts);
+    affirm size(facts) = 0 => return === false;
+}] {
     key = JoinedFact::joinKey(fact);
     cur = byKey.headIndex(&key);
     limit = byKey.totalValues();
@@ -542,7 +860,10 @@ fn holdsFact<T: JoinedFact>(facts: &List<T>, byKey: &MultiMap<Int, Int>, fact: &
     }] shrinks limit - steps {
         candidate = *byKey.valueRefAt(cur);
         if candidate >= 0 && candidate < size(facts) {
-            if JoinedFact::sameFact(fact, get(facts, candidate)) { return true; };
+            if JoinedFact::sameFact(fact, get(facts, candidate)) {
+                ghost d = lemmaFactMatchAt(facts, fact, candidate);
+                return true;
+            };
         };
         if cur < nextLen { cur = byKey.nextIndex(cur); } else { cur = -1; };
         steps = steps + 1;
@@ -554,14 +875,28 @@ fn holdsFact<T: JoinedFact>(facts: &List<T>, byKey: &MultiMap<Int, Int>, fact: &
 // each side was kept four times, and the copies multiplied with every join
 // after it.) The facts of right are found by their key, not by a walk over
 // all of them for each fact of left.
-fn commonFacts<T: JoinedFact + Clone>(left: &List<T>, right: &List<T>) -> List<T> {
-    if size(left) = 0 || size(right) = 0 { return []; };
+fn commonFacts<T: JoinedFact + Clone>(left: &List<T>, right: &List<T>) -> List<T> [{ }] [{
+    affirm size(return) <= size(left);
+    affirm size(left) = 0 => size(return) = 0;
+    affirm size(right) = 0 => size(return) = 0;
+    affirm FactSeq::firstBadSubset(return, left, right) = size(return);
+}] {
+    if size(left) = 0 || size(right) = 0 {
+        empty = [];
+        ghost fb0 = FactSeq::firstBadSubset(&empty, left, right);
+        affirm fb0 = 0;
+        return empty;
+    };
     cap = size(left);
     if size(right) < cap { cap = size(right); };
     common = List::withCapacity(cap);
     byKey = factPositions(right);
     let kept: MultiMap<Int, Int> = MultiMap::withCapacity(cap);
-    for lPosition in 0..size(left) {
+    for lPosition in 0..size(left) [{
+        affirm size(common) <= lPosition;
+        affirm forall k in 0..size(common): FactSeq::exactIdx(left, get(common, k)) < size(left);
+        affirm forall k in 0..size(common): FactSeq::matchIdx(right, get(common, k)) < size(right);
+    }] {
         lFact = get(left, lPosition);
         if holdsFact(right, &byKey, lFact) {
             lKey = JoinedFact::joinKey(lFact);
@@ -582,10 +917,12 @@ fn commonFacts<T: JoinedFact + Clone>(left: &List<T>, right: &List<T>) -> List<T
             };
             if already = false {
                 kept.insert(lKey, lPosition);
+                ghost dL = lemmaExactMatchAt(left, lPosition);
                 common.push(clone(lFact));
             };
         };
     };
+    ghost dOk = lemmaFactSubsetOk(left, right, &common);
     return common;
 };
 
@@ -618,15 +955,62 @@ fn keptRawFacts(side: &NormalizedSide, merged: &ValidatorContext, kept: HashSet<
     return keptOrigins(side.context.variants, merged.variants, side.origins, first, kept);
 };
 
-fn commonContext(left: &ValidatorContext, right: &ValidatorContext) -> ValidatorContext {
-    fieldFunctions = [];
-    rightFields = HashSet::new();
-    for function in right.fieldFunctions { rightFields.insert(function); };
-    for function in left.fieldFunctions { if rightFields.contains(function) { fieldFunctions.push(function); }; };
-    constructorFunctions = [];
-    rightConstructors = HashSet::new();
-    for function in right.constructorFunctions { rightConstructors.insert(function); };
-    for function in left.constructorFunctions { if rightConstructors.contains(function) { constructorFunctions.push(function); }; };
+fn intersectIntList(left: &List<Int>, right: &List<Int>) -> List<Int> [{ }] [{
+    affirm size(return) <= size(left);
+    affirm size(left) = 0 => size(return) = 0;
+    affirm size(right) = 0 => size(return) = 0;
+    affirm firstBadIntSubset(left, right, return) = size(return);
+}] {
+    out = [];
+    if size(left) = 0 || size(right) = 0 {
+        ghost fb0 = firstBadIntSubset(left, right, &out);
+        affirm fb0 = 0;
+        return out;
+    };
+    rightMap = emptyIntMap();
+    for rPos in 0..size(right) [{
+        affirm forall j in 0..size(hashMapEntries(rightMap)): firstIntMatch(right, get(hashMapEntries(rightMap), j).key) < size(right);
+    }] {
+        f = get(right, rPos);
+        if findEntryMap(&rightMap, &f) < 0 {
+            ghost dR = lemmaIntMatchAt(right, f, rPos);
+            ghost e0 = hashMapEntries(&rightMap);
+            rightMap.insertAbsent(f, 1);
+            ghost e1 = hashMapEntries(&rightMap);
+        };
+    };
+    for lPos in 0..size(left) [{
+        affirm size(out) <= lPos;
+        affirm forall k in 0..size(out): firstIntMatch(left, get(out, k)) < size(left);
+        affirm forall k in 0..size(out): firstIntMatch(right, get(out, k)) < size(right);
+    }] {
+        f = get(left, lPos);
+        idx = findEntryMap(&rightMap, &f);
+        if idx >= 0 {
+            ghost dL = lemmaIntMatchAt(left, f, lPos);
+            ghost e = hashMapEntries(&rightMap);
+            affirm get(e, idx).key = f;
+            out.push(f);
+        };
+    };
+    ghost dOk = lemmaIntSubsetOk(left, right, &out);
+    return out;
+};
+
+fn commonContext(left: &ValidatorContext, right: &ValidatorContext) -> ValidatorContext [{ }] [{
+    affirm FactSeq::firstBadSubset(return.equalities, left.equalities, right.equalities) = size(return.equalities);
+    affirm FactSeq::firstBadSubset(return.applications, left.applications, right.applications) = size(return.applications);
+    affirm FactSeq::firstBadSubset(return.constants, left.constants, right.constants) = size(return.constants);
+    affirm FactSeq::firstBadSubset(return.orders, left.orders, right.orders) = size(return.orders);
+    affirm FactSeq::firstBadSubset(return.different, left.different, right.different) = size(return.different);
+    affirm FactSeq::firstBadSubset(return.variants, left.variants, right.variants) = size(return.variants);
+    affirm FactSeq::firstBadSubset(return.constructorFields, left.constructorFields, right.constructorFields) = size(return.constructorFields);
+    affirm FactSeq::firstBadSubset(return.differences, left.differences, right.differences) = size(return.differences);
+    affirm firstBadIntSubset(left.fieldFunctions, right.fieldFunctions, return.fieldFunctions) = size(return.fieldFunctions);
+    affirm firstBadIntSubset(left.constructorFunctions, right.constructorFunctions, return.constructorFunctions) = size(return.constructorFunctions);
+}] {
+    fieldFunctions = intersectIntList(left.fieldFunctions, right.fieldFunctions);
+    constructorFunctions = intersectIntList(left.constructorFunctions, right.constructorFunctions);
     return ValidatorContext { equalities: commonFacts(left.equalities, right.equalities), applications: commonFacts(left.applications, right.applications), constants: commonFacts(left.constants, right.constants), orders: commonFacts(left.orders, right.orders), different: commonFacts(left.different, right.different), variants: commonFacts(left.variants, right.variants), fieldFunctions: fieldFunctions, constructorFunctions: constructorFunctions, constructorFields: commonFacts(left.constructorFields, right.constructorFields), differences: commonFacts(left.differences, right.differences) };
 };
 
@@ -648,13 +1032,15 @@ fn constantTermWithValue(context: &ValidatorContext, value: Int) -> ValueLookup 
 //   1. every joined term is fresh at or above alloc.nextTerm of both sides;
 //   2. every joined term has one source on each side (pairs are keyed by
 //      both sources);
-//   3. a host term id (< hostLimit) has one value in both states: the constants either
-//      side states of one are kept, and a local both sides bind to one keeps
-//      it unpaired. The caller must not merge states in which a block that
-//      makes host-numbered terms ran more than once.
-// A template is kept by id: the host registers each with one id and content
-// that speaks only of captured locals and literals. A term with two joined
-// images on a side is dropped from that side, which costs precision only.
+//   3. a host term id (< hostLimit) has one value in both states: a local both
+//      sides bind to one keeps it unpaired, and constants are kept only when
+//      both sides state the same constant (never promoted from one branch).
+//      The caller must not merge states in which a block that makes
+//      host-numbered terms ran more than once.
+// A template is kept only when both sides hold a template with the same id and
+// structurally identical nodes, guards, and body (sameTemplate). A term with
+// two joined images on a side is dropped from that side, which costs precision
+// only.
 // A local both sides bind to the same minted id keeps it. Bounds of the
 // joined terms come from addDifferenceHull, which asks no solver.
 //
@@ -680,108 +1066,654 @@ fn constantTermWithValue(context: &ValidatorContext, value: Int) -> ValueLookup 
 // minted id mean something different on each side; a merge keeps only what
 // both sides state of it; and two arms' facts meet in one state only through
 // a merge.
-fn sideTerm(overlay: &HashMap<Int, Int>, trunkLocals: &HashMap<Int, Int>, local: Int) -> ValueLookup {
-    p5i204 = overlay.lookupIndex(local);
+fn sideTerm(overlay: &HashMap<Int, Int>, trunkLocals: &HashMap<Int, Int>, local: Int) -> ValueLookup [{ }] [{
+    affirm firstKeyMatch(hashMapEntries(overlay), local) < size(hashMapEntries(overlay)) => return === ValueLookup::Found { term: get(hashMapEntries(overlay), firstKeyMatch(hashMapEntries(overlay), local)).value };
+    affirm firstKeyMatch(hashMapEntries(overlay), local) = size(hashMapEntries(overlay)) => firstKeyMatch(hashMapEntries(trunkLocals), local) < size(hashMapEntries(trunkLocals)) => return === ValueLookup::Found { term: get(hashMapEntries(trunkLocals), firstKeyMatch(hashMapEntries(trunkLocals), local)).value };
+    affirm firstKeyMatch(hashMapEntries(overlay), local) = size(hashMapEntries(overlay)) => firstKeyMatch(hashMapEntries(trunkLocals), local) = size(hashMapEntries(trunkLocals)) => return === ValueLookup::Missing;
+}] {
+    ghost e = hashMapEntries(overlay);
+    p5i204 = findEntryMap(overlay, &local);
     if p5i204 >= 0 { return ValueLookup::Found { term: clone(*overlay.valueRefAt(p5i204)) }; };
     return lookupLocal(trunkLocals, local);
 };
 
 struct LocalsJoin { pub locals: HashMap<Int, Int>, pub pairs: List<MergePair>, pub byLeft: HullLinks, pub alloc: TermAllocator };
 
-fn pairOf(join: &LocalsJoin, left: Int, right: Int) -> ValueLookup {
-    for position in linkedItems(join.byLeft, left) {
-        if position >= 0 && position < size(join.pairs) {
-            if get(join.pairs, position).right = right { return ValueLookup::Found { term: get(join.pairs, position).joined }; };
+ghost fn firstPairExact(pairs: &List<MergePair>, left: Int, right: Int, joined: Int) -> Int [{ }] [{
+    affirm return >= 0;
+    affirm return <= size(pairs);
+    affirm return < size(pairs) => get(pairs, return).left = left;
+    affirm return < size(pairs) => get(pairs, return).right = right;
+    affirm return < size(pairs) => get(pairs, return).joined = joined;
+    affirm forall j where j >= 0, j < return, get(pairs, j).left = left, get(pairs, j).right = right: get(pairs, j).joined != joined;
+}] {
+    i = 0;
+    while i < size(pairs) [{
+        affirm i >= 0; affirm i <= size(pairs);
+        affirm forall j where j >= 0, j < i, get(pairs, j).left = left, get(pairs, j).right = right: get(pairs, j).joined != joined;
+    }] shrinks size(pairs) - i {
+        p = get(pairs, i);
+        if p.left = left && p.right = right && p.joined = joined { return i; };
+        i = i + 1;
+    };
+    return size(pairs);
+};
+
+ghost fn lemmaPairExactAt(pairs: &List<MergePair>, left: Int, right: Int, joined: Int, pos: Int) -> Int [{
+    affirm pos >= 0;
+    affirm pos < size(pairs);
+    affirm get(pairs, pos).left = left;
+    affirm get(pairs, pos).right = right;
+    affirm get(pairs, pos).joined = joined;
+}] [{
+    affirm firstPairExact(pairs, left, right, joined) < size(pairs);
+}] {
+    m = firstPairExact(pairs, left, right, joined);
+    if m > pos {
+        affirm get(pairs, pos).joined != joined;
+        return 0;
+    };
+    return 0;
+};
+
+ghost fn firstEntryKV(es: &List<Entry<Int, Int>>, k: Int, v: Int) -> Int [{ }] [{
+    affirm return >= 0;
+    affirm return <= size(es);
+    affirm return < size(es) => get(es, return).key = k;
+    affirm return < size(es) => get(es, return).value = v;
+    affirm forall j where j >= 0, j < return, get(es, j).key = k: get(es, j).value != v;
+}] {
+    i = 0;
+    while i < size(es) [{
+        affirm i >= 0; affirm i <= size(es);
+        affirm forall j where j >= 0, j < i, get(es, j).key = k: get(es, j).value != v;
+    }] shrinks size(es) - i {
+        e = get(es, i);
+        if e.key = k && e.value = v { return i; };
+        i = i + 1;
+    };
+    return size(es);
+};
+
+ghost fn lemmaEntryKVAt(es: &List<Entry<Int, Int>>, k: Int, v: Int, pos: Int) -> Int [{
+    affirm pos >= 0;
+    affirm pos < size(es);
+    affirm get(es, pos).key = k;
+    affirm get(es, pos).value = v;
+}] [{
+    affirm firstEntryKV(es, k, v) < size(es);
+    affirm firstKeyMatch(es, k) < size(es);
+}] {
+    m = firstEntryKV(es, k, v);
+    if m > pos {
+        affirm get(es, pos).value != v;
+        return 0;
+    };
+    fk = firstKeyMatch(es, &k);
+    if fk > pos {
+        ek = get(es, pos).key;
+        affirm ek = k;
+        affirm ek != k;
+        return 0;
+    };
+    return 0;
+};
+
+ghost fn sideDefined(overlay: &HashMap<Int, Int>, trunkLocals: &HashMap<Int, Int>, k: Int) -> Bool [{ }] [{
+    affirm return === true => sideTerm(overlay, trunkLocals, k) !== ValueLookup::Missing;
+    affirm sideTerm(overlay, trunkLocals, k) === ValueLookup::Missing => return === false;
+    affirm sideTerm(overlay, trunkLocals, k) !== ValueLookup::Missing => return === true;
+}] {
+    if sideTerm(overlay, trunkLocals, k) is ValueLookup::Missing { return false; };
+    return true;
+};
+
+ghost fn sideHasKV(overlay: &HashMap<Int, Int>, trunkLocals: &HashMap<Int, Int>, k: Int, v: Int) -> Bool [{ }] [{
+    affirm return === true => sideDefined(overlay, trunkLocals, k) === true;
+    affirm firstEntryKV(hashMapEntries(overlay), k, v) < size(hashMapEntries(overlay)) => return === true;
+    affirm firstKeyMatch(hashMapEntries(overlay), k) = size(hashMapEntries(overlay)) => lookupLocal(trunkLocals, k) === ValueLookup::Found { term: v } => return === true;
+    affirm return === true => firstKeyMatch(hashMapEntries(overlay), k) = size(hashMapEntries(overlay)) => lookupLocal(trunkLocals, k) === ValueLookup::Found { term: v };
+    affirm return === true => lookupLocal(trunkLocals, k) === ValueLookup::Missing => firstEntryKV(hashMapEntries(overlay), k, v) < size(hashMapEntries(overlay));
+}] {
+    oe = hashMapEntries(overlay);
+    if firstEntryKV(oe, k, v) < overlay.size() {
+        p = firstEntryKV(oe, k, v);
+        d = lemmaEntryKVAt(oe, k, v, p);
+        sd = sideDefined(overlay, trunkLocals, k);
+        affirm sd === true;
+        return true;
+    };
+    if firstKeyMatch(oe, &k) = overlay.size() {
+        lk = lookupLocal(trunkLocals, k);
+        if lk is ValueLookup::Found {
+            if (lk as ValueLookup::Found).term = v {
+                sd = sideDefined(overlay, trunkLocals, k);
+                affirm sd === true;
+                return true;
+            };
+        };
+    };
+    return false;
+};
+
+ghost fn lemmaSideHasFromTerm(overlay: &HashMap<Int, Int>, trunkLocals: &HashMap<Int, Int>, k: Int, v: Int) -> Int [{
+    affirm sideTerm(overlay, trunkLocals, k) === ValueLookup::Found { term: v };
+}] [{
+    affirm sideHasKV(overlay, trunkLocals, k, v) === true;
+}] {
+    oe = hashMapEntries(overlay);
+    fk = firstKeyMatch(oe, &k);
+    st = sideTerm(overlay, trunkLocals, k);
+    if fk < overlay.size() {
+        affirm get(hashMapEntries(overlay), fk).value = v;
+        d = lemmaEntryKVAt(oe, k, v, fk);
+        ok1 = sideHasKV(overlay, trunkLocals, k, v);
+        affirm ok1 === true;
+        return 0;
+    };
+    te = hashMapEntries(trunkLocals);
+    ft = firstKeyMatch(te, &k);
+    lk = lookupLocal(trunkLocals, k);
+    affirm ft < size(hashMapEntries(trunkLocals));
+    affirm lk === ValueLookup::Found { term: v };
+    ok2 = sideHasKV(overlay, trunkLocals, k, v);
+    affirm ok2 === true;
+    return 0;
+};
+
+ghost fn localPhiBound(trunkLocals: &HashMap<Int, Int>, left: &HashMap<Int, Int>, right: &HashMap<Int, Int>, baseNext: Int, k: Int, j: Int) -> Bool [{ }] [{
+    affirm return === true => sideDefined(left, trunkLocals, k) === true;
+    affirm return === true => sideDefined(right, trunkLocals, k) === true;
+    affirm return === true => j < baseNext => sideHasKV(left, trunkLocals, k, j) === true;
+    affirm return === true => j < baseNext => sideHasKV(right, trunkLocals, k, j) === true;
+    affirm sideDefined(left, trunkLocals, k) === true => sideDefined(right, trunkLocals, k) === true => j >= baseNext => return === true;
+    affirm sideHasKV(left, trunkLocals, k, j) === true => sideHasKV(right, trunkLocals, k, j) === true => return === true;
+}] {
+    dL = sideDefined(left, trunkLocals, k);
+    if dL {
+        dR = sideDefined(right, trunkLocals, k);
+        if dR {
+            if j >= baseNext { return true; };
+            hL = sideHasKV(left, trunkLocals, k, j);
+            if hL {
+                hR = sideHasKV(right, trunkLocals, k, j);
+                if hR { return true; };
+                return false;
+            };
+            return false;
+        };
+        hR = sideHasKV(right, trunkLocals, k, j);
+        if hR {
+            affirm dR === true;
+            return false;
+        };
+        return false;
+    };
+    hL = sideHasKV(left, trunkLocals, k, j);
+    if hL {
+        affirm dL === true;
+        return false;
+    };
+    return false;
+};
+
+fn pairOfIn(pairs: &List<MergePair>, byLeft: &HullLinks, left: Int, right: Int) -> ValueLookup [{ }] [{
+    affirm return is ValueLookup::Found => firstPairExact(pairs, left, right, (return as ValueLookup::Found).term) < size(pairs);
+}] {
+    for position in linkedItems(byLeft, left) {
+        if position >= 0 && position < size(pairs) {
+            p = get(pairs, position);
+            if p.left = left && p.right = right {
+                ghost d = lemmaPairExactAt(pairs, left, right, p.joined, position);
+                return ValueLookup::Found { term: p.joined };
+            };
         };
     };
     return ValueLookup::Missing;
 };
 
-fn withMergePair(join: LocalsJoin, pair: MergePair) -> LocalsJoin {
+fn pairOf(join: &LocalsJoin, left: Int, right: Int) -> ValueLookup [{ }] [{
+    affirm return is ValueLookup::Found => firstPairExact(join.pairs, left, right, (return as ValueLookup::Found).term) < size(join.pairs);
+}] {
+    return pairOfIn(&join.pairs, &join.byLeft, left, right);
+};
+
+fn withMergePair(join: LocalsJoin, pair: MergePair) -> LocalsJoin [{ }] [{
+    affirm return.locals === join.locals;
+    affirm return.alloc === join.alloc;
+    affirm size(return.pairs) = size(join.pairs) + 1;
+    affirm forall i in 0..size(join.pairs): get(return.pairs, i) === get(join.pairs, i);
+    affirm get(return.pairs, size(join.pairs)) === pair;
+}] {
     LocalsJoin { locals: locals, pairs: pairs, byLeft: byLeft, alloc: alloc } = join;
     byLeft = linkAppend(byLeft, pair.left, size(pairs));
     p4t8 = pairs; p4t8.push(pair); return LocalsJoin { locals: locals, pairs: p4t8, byLeft: byLeft, alloc: alloc };
 };
 
-fn withJoinedLocal(join: LocalsJoin, local: Int, term: Int) -> LocalsJoin {
-    LocalsJoin { locals: locals, pairs: pairs, byLeft: byLeft, alloc: alloc } = join;
-    return LocalsJoin { locals: bindLocal(locals, local, term), pairs: pairs, byLeft: byLeft, alloc: alloc };
-};
-
-fn joinLocal(join: LocalsJoin, local: Int, leftTerm: Int, rightTerm: Int) -> LocalsJoin {
-    if isHostTerm(join.alloc.hostLimit, leftTerm) && leftTerm = rightTerm { return withJoinedLocal(join, local, leftTerm); };
-    if leftTerm = rightTerm {
-        kept = withJoinedLocal(join, local, leftTerm);
-        if pairOf(kept, leftTerm, leftTerm) is ValueLookup::Missing {
-            return withMergePair(kept, MergePair { left: leftTerm, right: leftTerm, joined: leftTerm });
-        };
-        return kept;
-    };
-    known = pairOf(join, leftTerm, rightTerm);
-    if known is ValueLookup::Found { return withJoinedLocal(join, local, (known as ValueLookup::Found).term); };
-    joined = join.alloc.nextTerm;
-    nextAlloc = TermAllocator { hostLimit: join.alloc.hostLimit, nextTerm: joined + 1 };
-    LocalsJoin { locals: locals, pairs: pairs, byLeft: byLeft, alloc: oldAlloc } = join;
-    return withMergePair(LocalsJoin { locals: bindLocal(locals, local, joined), pairs: pairs, byLeft: byLeft, alloc: nextAlloc }, MergePair { left: leftTerm, right: rightTerm, joined: joined });
-};
-
-fn withPrefixTerm(join: LocalsJoin, prefix: &FactIndex, term: Int) -> LocalsJoin {
-    if isMintedTerm(join.alloc.hostLimit, term) && prefix.weights.lookup(term, 0) > 0 && pairOf(join, term, term) is ValueLookup::Missing {
+fn withPrefixTerm(join: LocalsJoin, prefix: &FactIndex, term: Int) -> LocalsJoin [{ }] [{
+    affirm return.locals === join.locals;
+    affirm return.alloc === join.alloc;
+    affirm size(return.pairs) >= size(join.pairs);
+    affirm size(return.pairs) <= size(join.pairs) + 1;
+    affirm forall i in 0..size(join.pairs): get(return.pairs, i) === get(join.pairs, i);
+    affirm size(return.pairs) > size(join.pairs) => get(return.pairs, size(join.pairs)) === MergePair { left: term, right: term, joined: term };
+    affirm size(return.pairs) > size(join.pairs) => term >= join.alloc.hostLimit;
+}] {
+    if term >= join.alloc.hostLimit && prefix.weights.lookup(term, 0) > 0 && pairOf(join, term, term) is ValueLookup::Missing {
         return withMergePair(join, MergePair { left: term, right: term, joined: term });
     };
     return join;
 };
 
-fn joinOverlays(trunkLocals: &HashMap<Int, Int>, prefix: &FactIndex, left: &HashMap<Int, Int>, right: &HashMap<Int, Int>, alloc: TermAllocator) -> LocalsJoin {
-    join = LocalsJoin { locals: emptyIntMap(), pairs: emptyMergePairs(), byLeft: noLinks(), alloc: alloc };
+ghost fn pairEntryOk(p: &MergePair, hostLimit: Int, baseNext: Int, curNext: Int) -> Bool [{ }] [{
+    affirm return === true => p.joined >= hostLimit;
+    affirm return === true => p.left != p.right => p.joined >= baseNext;
+    affirm return === true => p.left != p.right => p.joined < curNext;
+    affirm return === true => p.left = p.right => p.joined = p.left;
+    affirm p.joined >= hostLimit => p.left = p.right => p.joined = p.left => return === true;
+    affirm p.joined >= hostLimit => p.left != p.right => p.joined >= baseNext => p.joined < curNext => return === true;
+}] {
+    if p.joined < hostLimit { return false; };
+    if p.left = p.right { return p.joined = p.left; };
+    if p.joined < baseNext { return false; };
+    return p.joined < curNext;
+};
+
+ghost fn lemmaPairJoinedGe(pairs: &List<MergePair>, hostLimit: Int, baseNext: Int, curNext: Int, l: Int, r: Int, j: Int) -> Int [{
+    affirm l != r;
+    affirm firstPairExact(pairs, l, r, j) < size(pairs);
+    affirm forall p in 0..size(pairs): pairEntryOk(get(pairs, p), hostLimit, baseNext, curNext) === true;
+}] [{
+    affirm j >= baseNext;
+    affirm j < curNext;
+}] {
+    m = firstPairExact(pairs, l, r, j);
+    ok = pairEntryOk(get(pairs, m), hostLimit, baseNext, curNext);
+    affirm ok === true;
+    return 0;
+};
+
+ghost fn lemmaPairsStepOk(pairs: &List<MergePair>, oldLen: Int, hostLimit: Int, baseNext: Int, oldNext: Int, newNext: Int) -> Int [{
+    affirm oldLen >= 0;
+    affirm oldLen <= size(pairs);
+    affirm size(pairs) <= oldLen + 1;
+    affirm newNext >= oldNext;
+    affirm forall p in 0..oldLen: pairEntryOk(get(pairs, p), hostLimit, baseNext, oldNext) === true;
+    affirm size(pairs) > oldLen => pairEntryOk(get(pairs, oldLen), hostLimit, baseNext, newNext) === true;
+}] [{
+    affirm forall p in 0..size(pairs): pairEntryOk(get(pairs, p), hostLimit, baseNext, newNext) === true;
+}] {
+    n = size(pairs);
+    i = 0;
+    while i < n [{
+        affirm i >= 0; affirm i <= n;
+        affirm forall p in 0..i: pairEntryOk(get(pairs, p), hostLimit, baseNext, newNext) === true;
+    }] shrinks n - i {
+        if i < oldLen {
+            ok0 = pairEntryOk(get(pairs, i), hostLimit, baseNext, oldNext);
+            affirm ok0 === true;
+            ok1 = pairEntryOk(get(pairs, i), hostLimit, baseNext, newNext);
+            affirm ok1 === true;
+        };
+        i = i + 1;
+    };
+    return 0;
+};
+
+ghost fn firstBadPair(pairs: &List<MergePair>, hostLimit: Int, baseNext: Int, curNext: Int) -> Int [{ }] [{
+    affirm return >= 0;
+    affirm return <= size(pairs);
+    affirm return < size(pairs) => pairEntryOk(get(pairs, return), hostLimit, baseNext, curNext) === false;
+    affirm forall p in 0..return: pairEntryOk(get(pairs, p), hostLimit, baseNext, curNext) === true;
+}] {
+    i = 0;
+    while i < size(pairs) [{
+        affirm i >= 0; affirm i <= size(pairs);
+        affirm forall p in 0..i: pairEntryOk(get(pairs, p), hostLimit, baseNext, curNext) === true;
+    }] shrinks size(pairs) - i {
+        if pairEntryOk(get(pairs, i), hostLimit, baseNext, curNext) {
+            i = i + 1;
+        } else {
+            return i;
+        };
+    };
+    return size(pairs);
+};
+
+ghost fn firstBadLocalPhi(trunkLocals: &HashMap<Int, Int>, left: &HashMap<Int, Int>, right: &HashMap<Int, Int>, baseNext: Int, es: &List<Entry<Int, Int>>) -> Int [{ }] [{
+    affirm return >= 0;
+    affirm return <= size(es);
+    affirm return < size(es) => localPhiBound(trunkLocals, left, right, baseNext, get(es, return).key, get(es, return).value) === false;
+    affirm forall e in 0..return: localPhiBound(trunkLocals, left, right, baseNext, get(es, e).key, get(es, e).value) === true;
+}] {
+    n = size(es);
+    i = 0;
+    while i < n [{
+        affirm i >= 0; affirm i <= n;
+        affirm forall e in 0..i: localPhiBound(trunkLocals, left, right, baseNext, get(es, e).key, get(es, e).value) === true;
+    }] shrinks n - i {
+        eb = get(es, i);
+        if localPhiBound(trunkLocals, left, right, baseNext, eb.key, eb.value) {
+            i = i + 1;
+        } else {
+            return i;
+        };
+    };
+    return n;
+};
+
+ghost fn localPhiOkAt(trunkLocals: &HashMap<Int, Int>, left: &HashMap<Int, Int>, right: &HashMap<Int, Int>, baseNext: Int, es: &List<Entry<Int, Int>>, i: Int) -> Int [{
+    affirm i >= 0; affirm i < size(es);
+    affirm firstBadLocalPhi(trunkLocals, left, right, baseNext, es) = size(es);
+}] [{
+    affirm return = 0;
+    affirm localPhiBound(trunkLocals, left, right, baseNext, get(es, i).key, get(es, i).value) === true;
+}] {
+    d = firstBadLocalPhi(trunkLocals, left, right, baseNext, es);
+    return 0;
+};
+
+ghost fn lemmaPushLocalPhi(trunkLocals: &HashMap<Int, Int>, left: &HashMap<Int, Int>, right: &HashMap<Int, Int>, baseNext: Int, es: &List<Entry<Int, Int>>, n0: Int, bk: Int, newVal: Int) -> Int [{
+    affirm n0 >= 0;
+    affirm size(es) = n0 + 1;
+    affirm get(es, n0).key = bk;
+    affirm get(es, n0).value = newVal;
+    affirm localPhiBound(trunkLocals, left, right, baseNext, bk, newVal) === true;
+    affirm firstBadLocalPhi(trunkLocals, left, right, baseNext, pop(es)) = n0;
+}] [{
+    affirm firstBadLocalPhi(trunkLocals, left, right, baseNext, es) = size(es);
+}] {
+    fb = firstBadLocalPhi(trunkLocals, left, right, baseNext, es);
+    if fb < n0 {
+        affirm size(pop(es)) = n0;
+        affirm get(pop(es), fb) === get(es, fb);
+        affirm localPhiOkAt(trunkLocals, left, right, baseNext, pop(es), fb) = 0;
+        return 0;
+    };
+    return 0;
+};
+
+ghost fn lemmaCheckNewPair(pairs: &List<MergePair>, oldLen: Int, hostLimit: Int, baseNext: Int, oldNext: Int, newNext: Int, lt: Int, rt: Int) -> Int [{
+    affirm oldLen >= 0;
+    affirm oldLen <= size(pairs);
+    affirm size(pairs) <= oldLen + 1;
+    affirm oldNext >= baseNext;
+    affirm newNext >= oldNext;
+    affirm size(pairs) > oldLen => get(pairs, oldLen).left = lt;
+    affirm size(pairs) > oldLen => get(pairs, oldLen).right = rt;
+    affirm size(pairs) > oldLen => get(pairs, oldLen).joined >= hostLimit;
+    affirm size(pairs) > oldLen => lt = rt => get(pairs, oldLen).joined = lt;
+    affirm size(pairs) > oldLen => lt != rt => get(pairs, oldLen).joined = oldNext;
+    affirm size(pairs) > oldLen => lt != rt => get(pairs, oldLen).joined < newNext;
+}] [{
+    affirm size(pairs) > oldLen => pairEntryOk(get(pairs, oldLen), hostLimit, baseNext, newNext) === true;
+}] {
+    if size(pairs) > oldLen {
+        p = get(pairs, oldLen);
+        ok = pairEntryOk(p, hostLimit, baseNext, newNext);
+        if lt = rt {
+            affirm ok === true;
+            return 0;
+        };
+        affirm p.joined >= baseNext;
+        affirm p.joined < newNext;
+        affirm ok === true;
+    };
+    return 0;
+};
+
+ghost fn lemmaPhiFromVal(trunkLocals: &HashMap<Int, Int>, left: &HashMap<Int, Int>, right: &HashMap<Int, Int>, baseNext: Int, bk: Int, lt: Int, rt: Int, newVal: Int) -> Int [{
+    affirm sideHasKV(left, trunkLocals, bk, lt) === true;
+    affirm sideHasKV(right, trunkLocals, bk, rt) === true;
+    affirm lt = rt => newVal = lt;
+    affirm lt != rt => newVal >= baseNext;
+}] [{
+    affirm localPhiBound(trunkLocals, left, right, baseNext, bk, newVal) === true;
+}] {
+    if lt = rt {
+        affirm newVal = lt;
+        affirm newVal = rt;
+        ok = localPhiBound(trunkLocals, left, right, baseNext, bk, newVal);
+        affirm ok === true;
+        return 0;
+    };
+    affirm newVal >= baseNext;
+    hL = sideHasKV(left, trunkLocals, bk, lt);
+    hR = sideHasKV(right, trunkLocals, bk, rt);
+    affirm hL === true;
+    affirm hR === true;
+    dL = sideDefined(left, trunkLocals, bk);
+    dR = sideDefined(right, trunkLocals, bk);
+    affirm dL === true;
+    affirm dR === true;
+    ok = localPhiBound(trunkLocals, left, right, baseNext, bk, newVal);
+    affirm ok === true;
+    return 0;
+};
+
+struct PairJoinStep { pub term: Int, pub pairs: List<MergePair>, pub byLeft: HullLinks, pub alloc: TermAllocator };
+
+fn joinPairTerm(pairs: List<MergePair>, byLeft: HullLinks, alloc: TermAllocator, lt: Int, rt: Int, baseNext: Int) -> PairJoinStep [{
+    affirm alloc.nextTerm >= alloc.hostLimit;
+    affirm alloc.nextTerm >= baseNext;
+    affirm firstBadPair(pairs, alloc.hostLimit, baseNext, alloc.nextTerm) = size(pairs);
+}] [{
+    affirm return.alloc.hostLimit = alloc.hostLimit;
+    affirm return.alloc.nextTerm >= alloc.nextTerm;
+    affirm lt = rt => return.term = lt;
+    affirm lt != rt => return.term >= baseNext;
+    affirm firstBadPair(return.pairs, alloc.hostLimit, baseNext, return.alloc.nextTerm) = size(return.pairs);
+}] {
+    ghost oldLen = size(pairs);
+    ghost oldNext = alloc.nextTerm;
+    ghost hl = alloc.hostLimit;
+    ghost unpP = firstBadPair(&pairs, hl, baseNext, oldNext);
+    if lt = rt {
+        if lt < alloc.hostLimit { return PairJoinStep { term: lt, pairs: pairs, byLeft: byLeft, alloc: alloc }; };
+        if pairOfIn(&pairs, &byLeft, lt, lt) is ValueLookup::Missing {
+            byLeft = linkAppend(byLeft, lt, size(pairs));
+            pairs.push(MergePair { left: lt, right: lt, joined: lt });
+            ghost dNewP = lemmaCheckNewPair(&pairs, oldLen, hl, baseNext, oldNext, alloc.nextTerm, lt, rt);
+            ghost dP = lemmaPairsStepOk(&pairs, oldLen, hl, baseNext, oldNext, alloc.nextTerm);
+            ghost fbP = firstBadPair(&pairs, hl, baseNext, alloc.nextTerm);
+            affirm fbP = size(pairs);
+            return PairJoinStep { term: lt, pairs: pairs, byLeft: byLeft, alloc: alloc };
+        };
+        return PairJoinStep { term: lt, pairs: pairs, byLeft: byLeft, alloc: alloc };
+    };
+    known = pairOfIn(&pairs, &byLeft, lt, rt);
+    if known is ValueLookup::Found {
+        kt = (known as ValueLookup::Found).term;
+        ghost dJ = lemmaPairJoinedGe(&pairs, hl, baseNext, alloc.nextTerm, lt, rt, kt);
+        return PairJoinStep { term: kt, pairs: pairs, byLeft: byLeft, alloc: alloc };
+    };
+    joined = alloc.nextTerm;
+    nextAlloc = TermAllocator { hostLimit: alloc.hostLimit, nextTerm: joined + 1 };
+    byLeft = linkAppend(byLeft, lt, size(pairs));
+    pairs.push(MergePair { left: lt, right: rt, joined: joined });
+    ghost dNewP2 = lemmaCheckNewPair(&pairs, oldLen, hl, baseNext, oldNext, nextAlloc.nextTerm, lt, rt);
+    ghost dP2 = lemmaPairsStepOk(&pairs, oldLen, hl, baseNext, oldNext, nextAlloc.nextTerm);
+    ghost fbP2 = firstBadPair(&pairs, hl, baseNext, nextAlloc.nextTerm);
+    affirm fbP2 = size(pairs);
+    return PairJoinStep { term: joined, pairs: pairs, byLeft: byLeft, alloc: nextAlloc };
+};
+
+fn joinOverlayBinding(join: LocalsJoin, bk: Int, lt: Int, rt: Int, trunkLocals: &HashMap<Int, Int>, left: &HashMap<Int, Int>, right: &HashMap<Int, Int>, baseNext: Int) -> LocalsJoin [{
+    affirm join.alloc.nextTerm >= join.alloc.hostLimit;
+    affirm join.alloc.nextTerm >= baseNext;
+    affirm sideHasKV(left, trunkLocals, bk, lt) === true;
+    affirm sideHasKV(right, trunkLocals, bk, rt) === true;
+    affirm firstBadPair(join.pairs, join.alloc.hostLimit, baseNext, join.alloc.nextTerm) = size(join.pairs);
+    affirm firstBadLocalPhi(trunkLocals, left, right, baseNext, hashMapEntries(join.locals)) = size(hashMapEntries(join.locals));
+}] [{
+    affirm return.alloc.hostLimit = join.alloc.hostLimit;
+    affirm return.alloc.nextTerm >= join.alloc.nextTerm;
+    affirm firstBadPair(return.pairs, join.alloc.hostLimit, baseNext, return.alloc.nextTerm) = size(return.pairs);
+    affirm firstBadLocalPhi(trunkLocals, left, right, baseNext, hashMapEntries(return.locals)) = size(hashMapEntries(return.locals));
+}] {
+    LocalsJoin { locals: locals, pairs: pairs, byLeft: byLeft, alloc: alloc } = join;
+    PairJoinStep { term: newVal, pairs: outPairs, byLeft: outByLeft, alloc: outAlloc } = joinPairTerm(pairs, byLeft, alloc, lt, rt, baseNext);
+    ghost dPhi = lemmaPhiFromVal(trunkLocals, left, right, baseNext, bk, lt, rt, newVal);
+    ghost e0 = hashMapEntries(&locals);
+    idx = findEntryMap(&locals, &bk);
+    if idx >= 0 {
+        ghost unpL = firstBadLocalPhi(trunkLocals, left, right, baseNext, e0);
+        locals.replaceAt(idx, bk, newVal);
+        ghost e1 = hashMapEntries(&locals);
+        ghost fb = firstBadLocalPhi(trunkLocals, left, right, baseNext, e1);
+        affirm fb = size(hashMapEntries(locals));
+        return LocalsJoin { locals: locals, pairs: outPairs, byLeft: outByLeft, alloc: outAlloc };
+    };
+    ghost n0 = locals.size();
+    locals.insertAbsent(bk, newVal);
+    ghost e2 = hashMapEntries(&locals);
+    affirm size(e2) = n0 + 1;
+    affirm get(e2, n0).key = bk;
+    affirm get(e2, n0).value = newVal;
+    ghost dPush = lemmaPushLocalPhi(trunkLocals, left, right, baseNext, e2, n0, bk, newVal);
+    return LocalsJoin { locals: locals, pairs: outPairs, byLeft: outByLeft, alloc: outAlloc };
+};
+
+fn withPrefixChecked(join: LocalsJoin, prefix: &FactIndex, term: Int, baseNext: Int) -> LocalsJoin [{
+    affirm join.alloc.nextTerm >= join.alloc.hostLimit;
+    affirm join.alloc.nextTerm >= baseNext;
+    affirm firstBadPair(join.pairs, join.alloc.hostLimit, baseNext, join.alloc.nextTerm) = size(join.pairs);
+}] [{
+    affirm return.locals === join.locals;
+    affirm return.alloc === join.alloc;
+    affirm firstBadPair(return.pairs, join.alloc.hostLimit, baseNext, join.alloc.nextTerm) = size(return.pairs);
+}] {
+    ghost l0 = size(join.pairs);
+    ghost hl = join.alloc.hostLimit;
+    ghost nt = join.alloc.nextTerm;
+    ghost unp = firstBadPair(&join.pairs, hl, baseNext, nt);
+    out = withPrefixTerm(join, prefix, term);
+    ghost d = lemmaPairsStepOk(&out.pairs, l0, hl, baseNext, nt, nt);
+    ghost fb = firstBadPair(&out.pairs, hl, baseNext, nt);
+    affirm fb = size(out.pairs);
+    return out;
+};
+
+fn withPrefixPair(join: LocalsJoin, prefix: &FactIndex, term: Int, other: ValueLookup, baseNext: Int) -> LocalsJoin [{
+    affirm join.alloc.nextTerm >= join.alloc.hostLimit;
+    affirm join.alloc.nextTerm >= baseNext;
+    affirm firstBadPair(join.pairs, join.alloc.hostLimit, baseNext, join.alloc.nextTerm) = size(join.pairs);
+}] [{
+    affirm return.locals === join.locals;
+    affirm return.alloc === join.alloc;
+    affirm firstBadPair(return.pairs, join.alloc.hostLimit, baseNext, join.alloc.nextTerm) = size(return.pairs);
+}] {
+    out = withPrefixChecked(join, prefix, term, baseNext);
+    if other is ValueLookup::Found {
+        return withPrefixChecked(out, prefix, (other as ValueLookup::Found).term, baseNext);
+    };
+    return out;
+};
+
+fn seedPrefixTerms(trunkLocals: &HashMap<Int, Int>, prefix: &FactIndex, left: &HashMap<Int, Int>, right: &HashMap<Int, Int>, alloc: TermAllocator) -> LocalsJoin [{
+    affirm alloc.nextTerm >= alloc.hostLimit;
+}] [{
+    affirm return.alloc === alloc;
+    affirm size(hashMapEntries(return.locals)) = 0;
+    affirm firstBadPair(return.pairs, alloc.hostLimit, alloc.nextTerm, alloc.nextTerm) = size(return.pairs);
+}] {
+    em = emptyIntMap();
+    ep = emptyMergePairs();
+    ghost fbP0 = firstBadPair(&ep, alloc.hostLimit, alloc.nextTerm, alloc.nextTerm);
+    affirm fbP0 = 0;
+    join = LocalsJoin { locals: em, pairs: ep, byLeft: noLinks(), alloc: alloc };
     nLeft = left.size();
     nRight = right.size();
     i = 0;
-    while i < nLeft [{ affirm i >= 0; affirm i <= nLeft; }] shrinks nLeft - i {
+    while i < nLeft [{
+        affirm i >= 0; affirm i <= nLeft;
+        affirm join.alloc === alloc;
+        affirm size(hashMapEntries(join.locals)) = 0;
+        affirm firstBadPair(join.pairs, alloc.hostLimit, alloc.nextTerm, alloc.nextTerm) = size(join.pairs);
+    }] shrinks nLeft - i {
         binding = left.entryRef(i);
         bk = (*binding).key;
         bv = (*binding).value;
-        join = withPrefixTerm(join, prefix, bv);
-        other = sideTerm(right, trunkLocals, bk);
-        if other is ValueLookup::Found { join = withPrefixTerm(join, prefix, (other as ValueLookup::Found).term); };
+        join = withPrefixPair(join, prefix, bv, sideTerm(right, trunkLocals, bk), alloc.nextTerm);
         i = i + 1;
     };
     i = 0;
-    while i < nRight [{ affirm i >= 0; affirm i <= nRight; }] shrinks nRight - i {
+    while i < nRight [{
+        affirm i >= 0; affirm i <= nRight;
+        affirm join.alloc === alloc;
+        affirm size(hashMapEntries(join.locals)) = 0;
+        affirm firstBadPair(join.pairs, alloc.hostLimit, alloc.nextTerm, alloc.nextTerm) = size(join.pairs);
+    }] shrinks nRight - i {
         binding = right.entryRef(i);
         bk = (*binding).key;
         bv = (*binding).value;
-        join = withPrefixTerm(join, prefix, bv);
-        mine = sideTerm(left, trunkLocals, bk);
-        if mine is ValueLookup::Found { join = withPrefixTerm(join, prefix, (mine as ValueLookup::Found).term); };
-        i = i + 1;
-    };
-    i = 0;
-    while i < nLeft [{ affirm i >= 0; affirm i <= nLeft; }] shrinks nLeft - i {
-        binding = left.entryRef(i);
-        bk = (*binding).key;
-        bv = (*binding).value;
-        other = sideTerm(right, trunkLocals, bk);
-        if other is ValueLookup::Found { join = joinLocal(join, bk, bv, (other as ValueLookup::Found).term); };
-        i = i + 1;
-    };
-    i = 0;
-    while i < nRight [{ affirm i >= 0; affirm i <= nRight; }] shrinks nRight - i {
-        binding = right.entryRef(i);
-        bk = (*binding).key;
-        bv = (*binding).value;
-        if left.contains(bk) = false {
-            mine = lookupLocal(trunkLocals, bk);
-            if mine is ValueLookup::Found { join = joinLocal(join, bk, (mine as ValueLookup::Found).term, bv); };
-        };
+        join = withPrefixPair(join, prefix, bv, sideTerm(left, trunkLocals, bk), alloc.nextTerm);
         i = i + 1;
     };
     return join;
 };
 
-fn effectiveTemplates(arrival: &Arrival, trunkTemplates: &List<ForallTemplate>) -> List<ForallTemplate> {
-    if arrival.ownTemplates { return clone(arrival.templates); };
-    return clone(trunkTemplates);
+fn joinOverlays(trunkLocals: &HashMap<Int, Int>, prefix: &FactIndex, left: &HashMap<Int, Int>, right: &HashMap<Int, Int>, alloc: TermAllocator) -> LocalsJoin [{
+    affirm alloc.nextTerm >= alloc.hostLimit;
+}] [{
+    affirm return.alloc.hostLimit = alloc.hostLimit;
+    affirm return.alloc.nextTerm >= alloc.nextTerm;
+    affirm firstBadPair(return.pairs, alloc.hostLimit, alloc.nextTerm, return.alloc.nextTerm) = size(return.pairs);
+    affirm firstBadLocalPhi(trunkLocals, left, right, alloc.nextTerm, hashMapEntries(return.locals)) = size(hashMapEntries(return.locals));
+}] {
+    join = seedPrefixTerms(trunkLocals, prefix, left, right, alloc);
+    ghost fbL0 = firstBadLocalPhi(trunkLocals, left, right, alloc.nextTerm, hashMapEntries(&join.locals));
+    affirm fbL0 = 0;
+    nLeft = left.size();
+    nRight = right.size();
+    i = 0;
+    while i < nLeft [{
+        affirm i >= 0; affirm i <= nLeft;
+        affirm join.alloc.hostLimit = alloc.hostLimit;
+        affirm join.alloc.nextTerm >= alloc.nextTerm;
+        affirm firstBadPair(join.pairs, alloc.hostLimit, alloc.nextTerm, join.alloc.nextTerm) = size(join.pairs);
+        affirm firstBadLocalPhi(trunkLocals, left, right, alloc.nextTerm, hashMapEntries(join.locals)) = size(hashMapEntries(join.locals));
+    }] shrinks nLeft - i {
+        binding = left.entryRef(i);
+        bk = (*binding).key;
+        bv = (*binding).value;
+        other = sideTerm(right, trunkLocals, bk);
+        if other is ValueLookup::Found {
+            rt = (other as ValueLookup::Found).term;
+            ghost dL = lemmaEntryKVAt(hashMapEntries(left), bk, bv, i);
+            ghost hL = sideHasKV(left, trunkLocals, bk, bv);
+            affirm hL === true;
+            ghost dR = lemmaSideHasFromTerm(right, trunkLocals, bk, rt);
+            join = joinOverlayBinding(join, bk, bv, rt, trunkLocals, left, right, alloc.nextTerm);
+        };
+        i = i + 1;
+    };
+    i = 0;
+    while i < nRight [{
+        affirm i >= 0; affirm i <= nRight;
+        affirm join.alloc.hostLimit = alloc.hostLimit;
+        affirm join.alloc.nextTerm >= alloc.nextTerm;
+        affirm firstBadPair(join.pairs, alloc.hostLimit, alloc.nextTerm, join.alloc.nextTerm) = size(join.pairs);
+        affirm firstBadLocalPhi(trunkLocals, left, right, alloc.nextTerm, hashMapEntries(join.locals)) = size(hashMapEntries(join.locals));
+    }] shrinks nRight - i {
+        binding = right.entryRef(i);
+        bk = (*binding).key;
+        bv = (*binding).value;
+        if findEntryMap(left, &bk) < 0 {
+            mine = lookupLocal(trunkLocals, bk);
+            if mine is ValueLookup::Found {
+                lt = (mine as ValueLookup::Found).term;
+                ghost hL = sideHasKV(left, trunkLocals, bk, lt);
+                affirm hL === true;
+                ghost dR = lemmaEntryKVAt(hashMapEntries(right), bk, bv, i);
+                ghost hR = sideHasKV(right, trunkLocals, bk, bv);
+                affirm hR === true;
+                join = joinOverlayBinding(join, bk, lt, bv, trunkLocals, left, right, alloc.nextTerm);
+            };
+        };
+        i = i + 1;
+    };
+    return join;
 };
 
 // The sources, then every term the suffix mentions, each once
@@ -825,7 +1757,13 @@ fn pairSources(pairs: &List<MergePair>, leftSide: Bool) -> List<Int> {
     return sources;
 };
 
-fn mergeAlloc(a: TermAllocator, b: TermAllocator) -> TermAllocator {
+fn mergeAlloc(a: TermAllocator, b: TermAllocator) -> TermAllocator [{ }] [{
+    affirm return.hostLimit >= a.hostLimit;
+    affirm return.hostLimit >= b.hostLimit;
+    affirm return.nextTerm >= a.nextTerm;
+    affirm return.nextTerm >= b.nextTerm;
+    affirm return.nextTerm >= return.hostLimit;
+}] {
     hl = maxInt(a.hostLimit, b.hostLimit);
     nt = maxInt(a.nextTerm, b.nextTerm);
     if nt < hl { nt = hl; };
@@ -843,31 +1781,77 @@ fn collectOverlayValues(into: HashSet<Int>, overlay: &HashMap<Int, Int>) -> Hash
     return into;
 };
 
-fn mergeArrivals(trunk: &Trunk, left: Arrival, right: Arrival) -> Arrival {
+fn boolOr(a: Bool, b: Bool) -> Bool [{ }] [{
+    affirm a === true => return === true;
+    affirm b === true => return === true;
+    affirm a === false => b === false => return === false;
+}] {
+    if a { return true; };
+    return b;
+};
+
+fn mergeTemplatesFor(own: Bool, left: &Arrival, right: &Arrival, trunkTemplates: &List<ForallTemplate>) -> List<ForallTemplate> [{ }] [{
+    affirm own === true => left.ownTemplates === true => right.ownTemplates === true => firstBadTemplateSubset(left.templates, right.templates, return) = size(return);
+    affirm own === true => left.ownTemplates === true => right.ownTemplates === false => firstBadTemplateSubset(left.templates, trunkTemplates, return) = size(return);
+    affirm own === true => left.ownTemplates === false => right.ownTemplates === true => firstBadTemplateSubset(trunkTemplates, right.templates, return) = size(return);
+    affirm own === true => left.ownTemplates === false => right.ownTemplates === false => firstBadTemplateSubset(trunkTemplates, trunkTemplates, return) = size(return);
+    affirm own === false => size(return) = 0;
+}] {
+    if own {
+        if left.ownTemplates {
+            if right.ownTemplates { return commonTemplates(&left.templates, &right.templates); };
+            return commonTemplates(&left.templates, trunkTemplates);
+        };
+        if right.ownTemplates { return commonTemplates(trunkTemplates, &right.templates); };
+        return commonTemplates(trunkTemplates, trunkTemplates);
+    };
+    return noTemplates();
+};
+
+fn mergeArrivalSuffix(trunk: &Trunk, leftSuffix: &ValidatorContext, rightSuffix: &ValidatorContext, leftOverlay: &HashMap<Int, Int>, rightOverlay: &HashMap<Int, Int>, locals: &HashMap<Int, Int>, pairs: &List<MergePair>, alloc: TermAllocator) -> Hulled [{ }] [{
+    affirm return.alloc.hostLimit = alloc.hostLimit;
+    affirm return.alloc.nextTerm >= alloc.nextTerm;
+    affirm firstBadIntSubset(leftSuffix.fieldFunctions, rightSuffix.fieldFunctions, return.context.fieldFunctions) = size(return.context.fieldFunctions);
+    affirm firstBadIntSubset(leftSuffix.constructorFunctions, rightSuffix.constructorFunctions, return.context.constructorFunctions) = size(return.context.constructorFunctions);
+    affirm FactSeq::firstBadSubset(return.context.constructorFields, leftSuffix.constructorFields, rightSuffix.constructorFields) = size(return.context.constructorFields);
+}] {
+    noRaw = RawFacts { terms: [], starts: [], definitions: HashSet::new() };
+    leftSide = normalizedContext(leftSuffix, alloc, pairs, true, noRaw);
+    rightSide = normalizedContext(rightSuffix, alloc, pairs, false, leftSide.raw);
+    suffix = commonContext(leftSide.context, rightSide.context);
+    keptFacts = keptRawFacts(rightSide, suffix, keptRawFacts(leftSide, suffix, HashSet::new()));
+    named = collectOverlayValues(collectOverlayValues(collectOverlayValues(HashSet::withCapacity(locals.size()), leftOverlay), rightOverlay), locals);
+    return addDifferenceHull(suffix, alloc, droppedDefinitions(rightSide.raw, keptFacts), pairs, hullSide(trunk, leftSuffix, pairSources(pairs, true)), hullSide(trunk, rightSuffix, pairSources(pairs, false)), named, trunk.index.valueAt);
+};
+
+// Caller guarantees `trunk.state.alloc`, `left.alloc`, and `right.alloc` sit above
+// every term minted in their respective contexts (enforced on function entry by
+// `flow.tersus` via `maxTermInUse` and monotonically preserved across steps).
+fn mergeArrivals(trunk: &Trunk, left: Arrival, right: Arrival) -> Arrival [{ }] [{
+    affirm return.alloc.hostLimit >= left.alloc.hostLimit;
+    affirm return.alloc.hostLimit >= right.alloc.hostLimit;
+    affirm return.alloc.nextTerm >= left.alloc.nextTerm;
+    affirm return.alloc.nextTerm >= right.alloc.nextTerm;
+    affirm return.alloc.nextTerm >= return.alloc.hostLimit;
+    affirm return.localLimit = maxInt(left.localLimit, right.localLimit);
+    affirm left.ownTemplates === true => return.ownTemplates === true;
+    affirm right.ownTemplates === true => return.ownTemplates === true;
+    affirm left.ownTemplates === false => right.ownTemplates === false => return.ownTemplates === false;
+    affirm return.ownTemplates === true => left.ownTemplates === true => right.ownTemplates === true => firstBadTemplateSubset(left.templates, right.templates, return.templates) = size(return.templates);
+    affirm return.ownTemplates === true => left.ownTemplates === true => right.ownTemplates === false => firstBadTemplateSubset(left.templates, trunk.state.templates, return.templates) = size(return.templates);
+    affirm return.ownTemplates === true => left.ownTemplates === false => right.ownTemplates === true => firstBadTemplateSubset(trunk.state.templates, right.templates, return.templates) = size(return.templates);
+    affirm firstBadIntSubset(left.suffix.fieldFunctions, right.suffix.fieldFunctions, return.suffix.fieldFunctions) = size(return.suffix.fieldFunctions);
+    affirm firstBadIntSubset(left.suffix.constructorFunctions, right.suffix.constructorFunctions, return.suffix.constructorFunctions) = size(return.suffix.constructorFunctions);
+    affirm FactSeq::firstBadSubset(return.suffix.constructorFields, left.suffix.constructorFields, right.suffix.constructorFields) = size(return.suffix.constructorFields);
+    affirm firstBadLocalPhi(trunk.state.locals, left.overlay, right.overlay, mergeAlloc(left.alloc, right.alloc).nextTerm, hashMapEntries(return.overlay)) = size(hashMapEntries(return.overlay));
+}] {
     baseAlloc = mergeAlloc(left.alloc, right.alloc);
     mergedLocalLimit = maxInt(left.localLimit, right.localLimit);
     join = joinOverlays(trunk.state.locals, trunk.index, left.overlay, right.overlay, baseAlloc);
     LocalsJoin { locals: locals, pairs: pairs, byLeft: byLeft, alloc: alloc } = join;
-    noRaw = RawFacts { terms: [], starts: [], definitions: HashSet::new() };
-    leftSide = normalizedContext(left.suffix, alloc, pairs, true, noRaw);
-    rightSide = normalizedContext(right.suffix, alloc, pairs, false, leftSide.raw);
-    ownTemplates = left.ownTemplates || right.ownTemplates;
-    templates = noTemplates();
-    if ownTemplates { templates = commonTemplates(effectiveTemplates(left, trunk.state.templates), effectiveTemplates(right, trunk.state.templates)); };
-    merged = commonContext(leftSide.context, rightSide.context);
-    known = HashSet::new();
-    for c in merged.constants { known.insert(c.id); };
-    ValidatorContext { equalities: equalities, applications: applications, constants: constants, orders: orders, different: different, variants: variants, fieldFunctions: fieldFunctions, constructorFunctions: constructorFunctions, constructorFields: constructorFields, differences: differences } = merged;
-    for c in leftSide.context.constants {
-        if isHostTerm(alloc.hostLimit, c.id) && known.contains(c.id) = false && trunk.index.constantAt.contains(c.id) = false { constants.push(clone(c)); known.insert(c.id); };
-    };
-    for c in rightSide.context.constants {
-        if isHostTerm(alloc.hostLimit, c.id) && known.contains(c.id) = false && trunk.index.constantAt.contains(c.id) = false { constants.push(clone(c)); known.insert(c.id); };
-    };
-    suffix = ValidatorContext { equalities: equalities, applications: applications, constants: constants, orders: orders, different: different, variants: variants, fieldFunctions: fieldFunctions, constructorFunctions: constructorFunctions, constructorFields: constructorFields, differences: differences };
-    keptFacts = keptRawFacts(rightSide, suffix, keptRawFacts(leftSide, suffix, HashSet::new()));
-    named = collectOverlayValues(collectOverlayValues(collectOverlayValues(HashSet::withCapacity(locals.size()), &left.overlay), &right.overlay), &locals);
-    hulled = addDifferenceHull(suffix, alloc, droppedDefinitions(rightSide.raw, keptFacts), pairs, hullSide(trunk, left.suffix, pairSources(pairs, true)), hullSide(trunk, right.suffix, pairSources(pairs, false)), named, trunk.index.valueAt);
+    hulled = mergeArrivalSuffix(trunk, &left.suffix, &right.suffix, &left.overlay, &right.overlay, &locals, &pairs, alloc);
+    ownTemplates = boolOr(left.ownTemplates, right.ownTemplates);
+    templates = mergeTemplatesFor(ownTemplates, &left, &right, &trunk.state.templates);
     return Arrival { mark: clone(left.mark), suffix: hulled.context, overlay: locals, ownTemplates: ownTemplates, templates: templates, alloc: hulled.alloc, localLimit: mergedLocalLimit };
 };
 
@@ -875,15 +1859,207 @@ fn emptyContext() -> ValidatorContext {
     return ValidatorContext { equalities: [], applications: [], constants: [], orders: [], different: [], variants: [], fieldFunctions: [], constructorFunctions: [], constructorFields: [], differences: [] };
 };
 
-fn mergeStates(left: &ExecutionState, right: &ExecutionState) -> StateMergeLookup {
-    baseAlloc = mergeAlloc(left.alloc, right.alloc);
+ghost fn stateLocalPhiOk(leftLocals: &HashMap<Int, Int>, rightLocals: &HashMap<Int, Int>, leftMax: Int, rightMax: Int, k: Int, j: Int) -> Bool [{ }] [{
+    affirm return === true => firstKeyMatch(hashMapEntries(leftLocals), k) < size(hashMapEntries(leftLocals));
+    affirm return === true => firstKeyMatch(hashMapEntries(rightLocals), k) < size(hashMapEntries(rightLocals));
+    affirm return === true => j <= leftMax => firstEntryKV(hashMapEntries(leftLocals), k, j) < size(hashMapEntries(leftLocals));
+    affirm return === true => j <= leftMax => firstEntryKV(hashMapEntries(rightLocals), k, j) < size(hashMapEntries(rightLocals));
+    affirm return === true => j <= rightMax => firstEntryKV(hashMapEntries(leftLocals), k, j) < size(hashMapEntries(leftLocals));
+    affirm return === true => j <= rightMax => firstEntryKV(hashMapEntries(rightLocals), k, j) < size(hashMapEntries(rightLocals));
+    affirm firstKeyMatch(hashMapEntries(leftLocals), k) < size(hashMapEntries(leftLocals)) => firstKeyMatch(hashMapEntries(rightLocals), k) < size(hashMapEntries(rightLocals)) => j > leftMax => j > rightMax => return === true;
+    affirm firstKeyMatch(hashMapEntries(leftLocals), k) < size(hashMapEntries(leftLocals)) => firstKeyMatch(hashMapEntries(rightLocals), k) < size(hashMapEntries(rightLocals)) => firstEntryKV(hashMapEntries(leftLocals), k, j) < size(hashMapEntries(leftLocals)) => firstEntryKV(hashMapEntries(rightLocals), k, j) < size(hashMapEntries(rightLocals)) => return === true;
+}] {
+    le = hashMapEntries(leftLocals);
+    re = hashMapEntries(rightLocals);
+    li = firstKeyMatch(le, &k);
+    ri = firstKeyMatch(re, &k);
+    if li >= leftLocals.size() { return false; };
+    if ri >= rightLocals.size() { return false; };
+    if firstEntryKV(le, k, j) < leftLocals.size() {
+        if firstEntryKV(re, k, j) < rightLocals.size() { return true; };
+        if j > leftMax {
+            if j > rightMax { return true; };
+        };
+        return false;
+    };
+    if j > leftMax {
+        if j > rightMax { return true; };
+    };
+    return false;
+};
+
+ghost fn lemmaEmptySideFound(emptyLocals: &HashMap<Int, Int>, overlay: &HashMap<Int, Int>, k: Int) -> Int [{
+    affirm size(hashMapEntries(emptyLocals)) = 0;
+    affirm sideDefined(overlay, emptyLocals, k) === true;
+}] [{
+    affirm firstKeyMatch(hashMapEntries(overlay), k) < size(hashMapEntries(overlay));
+}] {
+    sd = sideDefined(overlay, emptyLocals, k);
+    affirm sd === true;
+    ee = hashMapEntries(emptyLocals);
+    fe = firstKeyMatch(ee, &k);
+    affirm fe = 0;
+    oe = hashMapEntries(overlay);
+    fo = firstKeyMatch(oe, &k);
+    st = sideTerm(overlay, emptyLocals, k);
+    affirm fo < size(hashMapEntries(overlay));
+    return 0;
+};
+
+ghost fn lemmaEmptySideKV(emptyLocals: &HashMap<Int, Int>, overlay: &HashMap<Int, Int>, k: Int, v: Int) -> Int [{
+    affirm size(hashMapEntries(emptyLocals)) = 0;
+    affirm sideHasKV(overlay, emptyLocals, k, v) === true;
+}] [{
+    affirm firstEntryKV(hashMapEntries(overlay), k, v) < size(hashMapEntries(overlay));
+}] {
+    ee = hashMapEntries(emptyLocals);
+    fe = firstKeyMatch(ee, &k);
+    affirm fe = 0;
+    lk = lookupLocal(emptyLocals, k);
+    affirm lk === ValueLookup::Missing;
+    h = sideHasKV(overlay, emptyLocals, k, v);
+    affirm firstEntryKV(hashMapEntries(overlay), k, v) < size(hashMapEntries(overlay));
+    return 0;
+};
+
+ghost fn lemmaOneStatePhi(emptyLocals: &HashMap<Int, Int>, leftLocals: &HashMap<Int, Int>, rightLocals: &HashMap<Int, Int>, leftMax: Int, rightMax: Int, baseNext: Int, k: Int, j: Int) -> Int [{
+    affirm size(hashMapEntries(emptyLocals)) = 0;
+    affirm baseNext > leftMax;
+    affirm baseNext > rightMax;
+    affirm localPhiBound(emptyLocals, leftLocals, rightLocals, baseNext, k, j) === true;
+}] [{
+    affirm stateLocalPhiOk(leftLocals, rightLocals, leftMax, rightMax, k, j) === true;
+}] {
+    lb = localPhiBound(emptyLocals, leftLocals, rightLocals, baseNext, k, j);
+    affirm lb === true;
+    dL = lemmaEmptySideFound(emptyLocals, leftLocals, k);
+    dR = lemmaEmptySideFound(emptyLocals, rightLocals, k);
+    if j < baseNext {
+        kL = lemmaEmptySideKV(emptyLocals, leftLocals, k, j);
+        kR = lemmaEmptySideKV(emptyLocals, rightLocals, k, j);
+        ok1 = stateLocalPhiOk(leftLocals, rightLocals, leftMax, rightMax, k, j);
+        affirm ok1 === true;
+        return 0;
+    };
+    affirm j > leftMax;
+    affirm j > rightMax;
+    ok2 = stateLocalPhiOk(leftLocals, rightLocals, leftMax, rightMax, k, j);
+    affirm ok2 === true;
+    return 0;
+};
+
+ghost fn firstBadStatePhi(leftLocals: &HashMap<Int, Int>, rightLocals: &HashMap<Int, Int>, leftMax: Int, rightMax: Int, joined: &HashMap<Int, Int>) -> Int [{ }] [{
+    affirm return >= 0;
+    affirm return <= size(hashMapEntries(joined));
+    affirm return < size(hashMapEntries(joined)) => stateLocalPhiOk(leftLocals, rightLocals, leftMax, rightMax, get(hashMapEntries(joined), return).key, get(hashMapEntries(joined), return).value) === false;
+    affirm forall e in 0..return: stateLocalPhiOk(leftLocals, rightLocals, leftMax, rightMax, get(hashMapEntries(joined), e).key, get(hashMapEntries(joined), e).value) === true;
+}] {
+    es = hashMapEntries(joined);
+    n = joined.size();
+    i = 0;
+    while i < n [{
+        affirm i >= 0; affirm i <= n;
+        affirm forall e in 0..i: stateLocalPhiOk(leftLocals, rightLocals, leftMax, rightMax, get(hashMapEntries(joined), e).key, get(hashMapEntries(joined), e).value) === true;
+    }] shrinks n - i {
+        eb = joined.entryRef(i);
+        if stateLocalPhiOk(leftLocals, rightLocals, leftMax, rightMax, (*eb).key, (*eb).value) {
+            i = i + 1;
+        } else {
+            return i;
+        };
+    };
+    return n;
+};
+
+ghost fn lemmaStatePhiFromArrival(emptyLocals: &HashMap<Int, Int>, leftLocals: &HashMap<Int, Int>, rightLocals: &HashMap<Int, Int>, leftMax: Int, rightMax: Int, joined: &HashMap<Int, Int>, baseNext: Int) -> Int [{
+    affirm size(hashMapEntries(emptyLocals)) = 0;
+    affirm baseNext > leftMax;
+    affirm baseNext > rightMax;
+    affirm firstBadLocalPhi(emptyLocals, leftLocals, rightLocals, baseNext, hashMapEntries(joined)) = size(hashMapEntries(joined));
+}] [{
+    affirm firstBadStatePhi(leftLocals, rightLocals, leftMax, rightMax, joined) = size(hashMapEntries(joined));
+}] {
+    es = hashMapEntries(joined);
+    unp = firstBadLocalPhi(emptyLocals, leftLocals, rightLocals, baseNext, es);
+    fb = firstBadStatePhi(leftLocals, rightLocals, leftMax, rightMax, joined);
+    if fb < joined.size() {
+        eb = joined.entryRef(fb);
+        d = lemmaOneStatePhi(emptyLocals, leftLocals, rightLocals, leftMax, rightMax, baseNext, (*eb).key, (*eb).value);
+        return 0;
+    };
+    return 0;
+};
+
+fn freshPairAlloc(left: &ExecutionState, right: &ExecutionState) -> TermAllocator [{ }] [{
+    affirm return.hostLimit >= left.alloc.hostLimit;
+    affirm return.hostLimit >= right.alloc.hostLimit;
+    affirm return.nextTerm >= left.alloc.nextTerm;
+    affirm return.nextTerm >= right.alloc.nextTerm;
+    affirm return.nextTerm >= return.hostLimit;
+    affirm return.nextTerm > maxTermInUse(left);
+    affirm return.nextTerm > maxTermInUse(right);
+}] {
+    return freshAlloc(left, freshAlloc(right, mergeAlloc(left.alloc, right.alloc)));
+};
+
+fn mergeStates(left: &ExecutionState, right: &ExecutionState) -> StateMergeLookup [{ }] [{
+    affirm return is StateMergeLookup::Found;
+    affirm (return as StateMergeLookup::Found).state.alloc.hostLimit >= left.alloc.hostLimit;
+    affirm (return as StateMergeLookup::Found).state.alloc.hostLimit >= right.alloc.hostLimit;
+    affirm (return as StateMergeLookup::Found).state.alloc.nextTerm > maxTermInUse(left);
+    affirm (return as StateMergeLookup::Found).state.alloc.nextTerm > maxTermInUse(right);
+    affirm (return as StateMergeLookup::Found).state.localLimit = maxInt(left.localLimit, right.localLimit);
+    affirm firstBadTemplateSubset(left.templates, right.templates, (return as StateMergeLookup::Found).state.templates) = size((return as StateMergeLookup::Found).state.templates);
+    affirm firstBadIntSubset(left.context.fieldFunctions, right.context.fieldFunctions, (return as StateMergeLookup::Found).state.context.fieldFunctions) = size((return as StateMergeLookup::Found).state.context.fieldFunctions);
+    affirm firstBadIntSubset(left.context.constructorFunctions, right.context.constructorFunctions, (return as StateMergeLookup::Found).state.context.constructorFunctions) = size((return as StateMergeLookup::Found).state.context.constructorFunctions);
+    affirm FactSeq::firstBadSubset((return as StateMergeLookup::Found).state.context.constructorFields, left.context.constructorFields, right.context.constructorFields) = size((return as StateMergeLookup::Found).state.context.constructorFields);
+    affirm firstBadStatePhi(left.locals, right.locals, maxTermInUse(left), maxTermInUse(right), (return as StateMergeLookup::Found).state.locals) = size(hashMapEntries((return as StateMergeLookup::Found).state.locals));
+}] {
+    baseAlloc = freshPairAlloc(left, right);
     mergedLocalLimit = maxInt(left.localLimit, right.localLimit);
-    empty = Trunk { state: ExecutionState { context: emptyContext(), locals: emptyIntMap(), templates: noTemplates(), alloc: baseAlloc, localLimit: mergedLocalLimit }, index: noFactIndex(), trail: [], saved: [] };
+    emptyLocs = emptyIntMap();
+    emptyState = ExecutionState { context: emptyContext(), locals: emptyLocs, templates: noTemplates(), alloc: baseAlloc, localLimit: mergedLocalLimit };
+    empty = Trunk { state: emptyState, index: noFactIndex(), trail: [], saved: [] };
+    affirm size(hashMapEntries(empty.state.locals)) = 0;
     mark = [0, 0, 0, 0, 0, 0, 0, 0];
-    leftArrival = Arrival { mark: clone(mark), suffix: clone(left.context), overlay: clone(left.locals), ownTemplates: true, templates: clone(left.templates), alloc: left.alloc, localLimit: left.localLimit };
-    rightArrival = Arrival { mark: mark, suffix: clone(right.context), overlay: clone(right.locals), ownTemplates: true, templates: clone(right.templates), alloc: right.alloc, localLimit: right.localLimit };
+    lOverlay = clone(left.locals);
+    rOverlay = clone(right.locals);
+    leftArrival = Arrival { mark: clone(mark), suffix: clone(left.context), overlay: lOverlay, ownTemplates: true, templates: clone(left.templates), alloc: baseAlloc, localLimit: left.localLimit };
+    rightArrival = Arrival { mark: mark, suffix: clone(right.context), overlay: rOverlay, ownTemplates: true, templates: clone(right.templates), alloc: baseAlloc, localLimit: right.localLimit };
+    affirm leftArrival.templates === left.templates;
+    affirm rightArrival.templates === right.templates;
+    affirm leftArrival.suffix === left.context;
+    affirm rightArrival.suffix === right.context;
+    affirm leftArrival.overlay === left.locals;
+    affirm rightArrival.overlay === right.locals;
+    affirm leftArrival.alloc === baseAlloc;
+    affirm rightArrival.alloc === baseAlloc;
+    ghost b2 = mergeAlloc(leftArrival.alloc, rightArrival.alloc);
     merged = mergeArrivals(empty, leftArrival, rightArrival);
+    affirm merged.ownTemplates === true;
+    affirm firstBadIntSubset(left.context.fieldFunctions, right.context.fieldFunctions, merged.suffix.fieldFunctions) = size(merged.suffix.fieldFunctions);
+    affirm firstBadIntSubset(left.context.constructorFunctions, right.context.constructorFunctions, merged.suffix.constructorFunctions) = size(merged.suffix.constructorFunctions);
+    affirm FactSeq::firstBadSubset(merged.suffix.constructorFields, left.context.constructorFields, right.context.constructorFields) = size(merged.suffix.constructorFields);
+    ghost dPhi = lemmaStatePhiFromArrival(&empty.state.locals, &left.locals, &right.locals, maxTermInUse(left), maxTermInUse(right), &merged.overlay, b2.nextTerm);
     return StateMergeLookup::Found { state: ExecutionState { context: merged.suffix, locals: merged.overlay, templates: merged.templates, alloc: merged.alloc, localLimit: merged.localLimit } };
+};
+
+fn mergeOptionalStates(left: &StateMergeLookup, right: &StateMergeLookup) -> StateMergeLookup [{ }] [{
+    affirm left is StateMergeLookup::Missing => right is StateMergeLookup::Missing => return is StateMergeLookup::Missing;
+    affirm left is StateMergeLookup::Missing => right is StateMergeLookup::Found => return === *right;
+    affirm left is StateMergeLookup::Found => right is StateMergeLookup::Missing => return === *left;
+    affirm left is StateMergeLookup::Found => right is StateMergeLookup::Found => return is StateMergeLookup::Found;
+    affirm left is StateMergeLookup::Found => right is StateMergeLookup::Found => (return as StateMergeLookup::Found).state.alloc.nextTerm > maxTermInUse((left as StateMergeLookup::Found).state);
+    affirm left is StateMergeLookup::Found => right is StateMergeLookup::Found => (return as StateMergeLookup::Found).state.alloc.nextTerm > maxTermInUse((right as StateMergeLookup::Found).state);
+    affirm left is StateMergeLookup::Found => right is StateMergeLookup::Found => firstBadTemplateSubset((left as StateMergeLookup::Found).state.templates, (right as StateMergeLookup::Found).state.templates, (return as StateMergeLookup::Found).state.templates) = size((return as StateMergeLookup::Found).state.templates);
+    affirm left is StateMergeLookup::Found => right is StateMergeLookup::Found => firstBadIntSubset((left as StateMergeLookup::Found).state.context.fieldFunctions, (right as StateMergeLookup::Found).state.context.fieldFunctions, (return as StateMergeLookup::Found).state.context.fieldFunctions) = size((return as StateMergeLookup::Found).state.context.fieldFunctions);
+    affirm left is StateMergeLookup::Found => right is StateMergeLookup::Found => firstBadIntSubset((left as StateMergeLookup::Found).state.context.constructorFunctions, (right as StateMergeLookup::Found).state.context.constructorFunctions, (return as StateMergeLookup::Found).state.context.constructorFunctions) = size((return as StateMergeLookup::Found).state.context.constructorFunctions);
+    affirm left is StateMergeLookup::Found => right is StateMergeLookup::Found => FactSeq::firstBadSubset((return as StateMergeLookup::Found).state.context.constructorFields, (left as StateMergeLookup::Found).state.context.constructorFields, (right as StateMergeLookup::Found).state.context.constructorFields) = size((return as StateMergeLookup::Found).state.context.constructorFields);
+    affirm left is StateMergeLookup::Found => right is StateMergeLookup::Found => firstBadStatePhi((left as StateMergeLookup::Found).state.locals, (right as StateMergeLookup::Found).state.locals, maxTermInUse((left as StateMergeLookup::Found).state), maxTermInUse((right as StateMergeLookup::Found).state), (return as StateMergeLookup::Found).state.locals) = size(hashMapEntries((return as StateMergeLookup::Found).state.locals));
+}] {
+    if left is StateMergeLookup::Missing { return clone(right); };
+    if right is StateMergeLookup::Missing { return clone(left); };
+    return mergeStates(&(left as StateMergeLookup::Found).state, &(right as StateMergeLookup::Found).state);
 };
 
 struct HullIndex { pub parent: HashMap<Int, Int>, pub values: HashMap<Int, Int>, pub defs: HashMap<Int, Int>, pub lows: HashMap<Int, Int>, pub highs: HashMap<Int, Int>, pub edges: HashMap<Int, Int>, pub names: HashMap<Int, Int>, pub anyNames: HashMap<Int, Int>, pub alloc: TermAllocator };
@@ -1230,12 +2406,55 @@ fn hullForm(index: &HullIndex, context: &ValidatorContext, root: Int, named: &Ha
     return HullForm { coeffs: coeffs, leaves: leaves, leafTerms: leafTerms, constant: constant, valid: valid, lo: lo, hi: hi, unknownLo: unknownLo, unknownHi: unknownHi, partLo: partLo, partHi: partHi, single: single, singleCount: singleCount, root: ufFind(index.parent, root), seen: seen };
 };
 
-fn hullTighter(a: &HullBound, b: &HullBound) -> HullBound {
-    lo = a.lo;
-    if b.hasLo && (a.hasLo = false || b.lo > a.lo) { lo = b.lo; };
-    hi = a.hi;
-    if b.hasHi && (a.hasHi = false || b.hi < a.hi) { hi = b.hi; };
-    return HullBound { hasLo: a.hasLo || b.hasLo, lo: lo, hasHi: a.hasHi || b.hasHi, hi: hi };
+fn tighterLo(a: &HullBound, b: &HullBound) -> Int [{ }] [{
+    affirm a.hasLo === true => return >= a.lo;
+    affirm b.hasLo === true => return >= b.lo;
+    affirm a.hasLo === true => b.hasLo === false => return = a.lo;
+    affirm a.hasLo === false => b.hasLo === true => return = b.lo;
+}] {
+    if b.hasLo {
+        if a.hasLo {
+            if b.lo > a.lo { return b.lo; };
+            return a.lo;
+        };
+        return b.lo;
+    };
+    return a.lo;
+};
+
+fn tighterHi(a: &HullBound, b: &HullBound) -> Int [{ }] [{
+    affirm a.hasHi === true => return <= a.hi;
+    affirm b.hasHi === true => return <= b.hi;
+    affirm a.hasHi === true => b.hasHi === false => return = a.hi;
+    affirm a.hasHi === false => b.hasHi === true => return = b.hi;
+}] {
+    if b.hasHi {
+        if a.hasHi {
+            if b.hi < a.hi { return b.hi; };
+            return a.hi;
+        };
+        return b.hi;
+    };
+    return a.hi;
+};
+
+fn hullTighter(a: &HullBound, b: &HullBound) -> HullBound [{ }] [{
+    affirm a.hasLo === true => return.hasLo === true;
+    affirm b.hasLo === true => return.hasLo === true;
+    affirm a.hasLo === false => b.hasLo === false => return.hasLo === false;
+    affirm a.hasHi === true => return.hasHi === true;
+    affirm b.hasHi === true => return.hasHi === true;
+    affirm a.hasHi === false => b.hasHi === false => return.hasHi === false;
+    affirm a.hasLo === true => return.lo >= a.lo;
+    affirm b.hasLo === true => return.lo >= b.lo;
+    affirm a.hasLo === true => b.hasLo === false => return.lo = a.lo;
+    affirm a.hasLo === false => b.hasLo === true => return.lo = b.lo;
+    affirm a.hasHi === true => return.hi <= a.hi;
+    affirm b.hasHi === true => return.hi <= b.hi;
+    affirm a.hasHi === true => b.hasHi === false => return.hi = a.hi;
+    affirm a.hasHi === false => b.hasHi === true => return.hi = b.hi;
+}] {
+    return HullBound { hasLo: boolOr(a.hasLo, b.hasLo), lo: tighterLo(a, b), hasHi: boolOr(a.hasHi, b.hasHi), hi: tighterHi(a, b) };
 };
 
 // Bounds of root - m on one side, m read as `reading` there: the root's own
@@ -1348,7 +2567,24 @@ struct HullFacts { pub orders: List<OrderFact>, pub differences: List<Difference
 // value <= joined (or joined <= value) against the merged constant of that
 // value (the suffix's, else the prefix's), minted when there is none and
 // minting is allowed, else omitted
-fn hullRangeFact(facts: HullFacts, values: &HashMap<Int, Int>, value: Int, joined: Int, low: Bool) -> HullFacts {
+fn hullRangeFact(facts: HullFacts, values: &HashMap<Int, Int>, value: Int, joined: Int, low: Bool) -> HullFacts [{ }] [{
+    affirm return.canMint === facts.canMint;
+    affirm return.next >= facts.next;
+    affirm return.next <= facts.next + 1;
+    affirm size(return.orders) >= size(facts.orders);
+    affirm size(return.orders) <= size(facts.orders) + 1;
+    affirm return.differences === facts.differences;
+    affirm return.applications === facts.applications;
+    affirm return.equalities === facts.equalities;
+    affirm size(return.constants) >= size(facts.constants);
+    affirm size(return.constants) <= size(facts.constants) + 1;
+    affirm size(return.constants) > size(facts.constants) => get(return.constants, size(facts.constants)).id = facts.next;
+    affirm size(return.constants) > size(facts.constants) => return.next = facts.next + 1;
+    affirm size(return.orders) > size(facts.orders) => low === true => get(return.orders, size(facts.orders)).greater = joined;
+    affirm size(return.orders) > size(facts.orders) => low === true => get(return.orders, size(facts.orders)).strict === false;
+    affirm size(return.orders) > size(facts.orders) => low === false => get(return.orders, size(facts.orders)).smaller = joined;
+    affirm size(return.orders) > size(facts.orders) => low === false => get(return.orders, size(facts.orders)).strict === false;
+}] {
     HullFacts { orders: orders, differences: differences, constants: constants, applications: applications, equalities: equalities, constantOf: constantOf, next: next, canMint: canMint } = facts;
     ci = constantOf.lookupIndex(&value);
     present = ci >= 0;
@@ -1360,32 +2596,311 @@ fn hullRangeFact(facts: HullFacts, values: &HashMap<Int, Int>, value: Int, joine
             bound = *values.valueRefAt(vi);
         };
     };
-    if present = false && canMint {
+    if present = false {
+        if canMint = false {
+            return HullFacts { orders: orders, differences: differences, constants: constants, applications: applications, equalities: equalities, constantOf: constantOf, next: next, canMint: canMint };
+        };
         constantOf.insert(value, next);
         constants.push(ConstantTerm { id: next, kind: ConstantKind::IntConst, value: viSmall(value) });
         bound = next;
         next = next + 1;
-        present = true;
+        if low {
+            orders.push(OrderFact { smaller: bound, greater: joined, strict: false });
+            return HullFacts { orders: orders, differences: differences, constants: constants, applications: applications, equalities: equalities, constantOf: constantOf, next: next, canMint: canMint };
+        };
+        orders.push(OrderFact { smaller: joined, greater: bound, strict: false });
+        return HullFacts { orders: orders, differences: differences, constants: constants, applications: applications, equalities: equalities, constantOf: constantOf, next: next, canMint: canMint };
     };
-    if present {
-        if low { orders.push(OrderFact { smaller: bound, greater: joined, strict: false }); } else { orders.push(OrderFact { smaller: joined, greater: bound, strict: false }); };
+    if low {
+        orders.push(OrderFact { smaller: bound, greater: joined, strict: false });
+        return HullFacts { orders: orders, differences: differences, constants: constants, applications: applications, equalities: equalities, constantOf: constantOf, next: next, canMint: canMint };
     };
+    orders.push(OrderFact { smaller: joined, greater: bound, strict: false });
     return HullFacts { orders: orders, differences: differences, constants: constants, applications: applications, equalities: equalities, constantOf: constantOf, next: next, canMint: canMint };
 };
 
+ghost fn diffOrderLoSound(o: &OrderFact, m: Int, joined: Int, b: &HullBound) -> Bool [{ }] [{
+    affirm return === true => o.smaller = m;
+    affirm return === true => o.greater = joined;
+    affirm return === true => b.hasLo === true;
+    affirm return === true => o.strict === true => b.lo >= 1;
+    affirm return === true => o.strict === false => b.lo >= 0;
+    affirm o.smaller = m => o.greater = joined => o.strict === true => b.hasLo === true => b.lo >= 1 => return === true;
+    affirm o.smaller = m => o.greater = joined => o.strict === false => b.hasLo === true => b.lo >= 0 => return === true;
+}] {
+    if o.smaller != m { return false; };
+    if o.greater != joined { return false; };
+    if b.hasLo {
+        if o.strict { return b.lo >= 1; };
+        return b.lo >= 0;
+    };
+    return false;
+};
+
+ghost fn diffOrderHiSound(o: &OrderFact, m: Int, joined: Int, b: &HullBound) -> Bool [{ }] [{
+    affirm return === true => o.smaller = joined;
+    affirm return === true => o.greater = m;
+    affirm return === true => b.hasHi === true;
+    affirm return === true => o.strict === true => b.hi <= 0 - 1;
+    affirm return === true => o.strict === false => b.hi <= 0;
+    affirm o.smaller = joined => o.greater = m => o.strict === true => b.hasHi === true => b.hi <= 0 - 1 => return === true;
+    affirm o.smaller = joined => o.greater = m => o.strict === false => b.hasHi === true => b.hi <= 0 => return === true;
+}] {
+    if o.smaller != joined { return false; };
+    if o.greater != m { return false; };
+    if b.hasHi {
+        if o.strict { return b.hi <= 0 - 1; };
+        return b.hi <= 0;
+    };
+    return false;
+};
+
+ghost fn diffOrderSound(o: &OrderFact, m: Int, joined: Int, b: &HullBound) -> Bool [{ }] [{
+    affirm return === true => b.hasLo === false => b.hasHi === true;
+    affirm return === true => b.hasLo === false => o.smaller = joined;
+    affirm return === true => b.hasLo === false => o.greater = m;
+    affirm return === true => b.hasLo === false => o.strict === true => b.hi <= 0 - 1;
+    affirm return === true => b.hasLo === false => o.strict === false => b.hi <= 0;
+    affirm return === true => b.hasHi === false => b.hasLo === true;
+    affirm return === true => b.hasHi === false => o.smaller = m;
+    affirm return === true => b.hasHi === false => o.greater = joined;
+    affirm return === true => b.hasHi === false => o.strict === true => b.lo >= 1;
+    affirm return === true => b.hasHi === false => o.strict === false => b.lo >= 0;
+    affirm return === true => o.smaller != o.greater => o.smaller = m => b.hasLo === true;
+    affirm return === true => o.smaller != o.greater => o.smaller = m => o.strict === true => b.lo >= 1;
+    affirm return === true => o.smaller != o.greater => o.smaller = m => o.strict === false => b.lo >= 0;
+    affirm return === true => o.smaller != o.greater => o.smaller = joined => b.hasHi === true;
+    affirm return === true => o.smaller != o.greater => o.smaller = joined => o.strict === true => b.hi <= 0 - 1;
+    affirm return === true => o.smaller != o.greater => o.smaller = joined => o.strict === false => b.hi <= 0;
+    affirm o.smaller = m => o.greater = joined => o.strict === true => b.hasLo === true => b.lo >= 1 => return === true;
+    affirm o.smaller = m => o.greater = joined => o.strict === false => b.hasLo === true => b.lo >= 0 => return === true;
+    affirm o.smaller = joined => o.greater = m => o.strict === true => b.hasHi === true => b.hi <= 0 - 1 => return === true;
+    affirm o.smaller = joined => o.greater = m => o.strict === false => b.hasHi === true => b.hi <= 0 => return === true;
+}] {
+    if diffOrderLoSound(o, m, joined, b) { return true; };
+    return diffOrderHiSound(o, m, joined, b);
+};
+
+ghost fn valIntIsSmall(x: &ValInt) -> Bool [{ }] [{
+    affirm x is ValInt::Small => return === true;
+    affirm return === true => x is ValInt::Small;
+}] {
+    if x is ValInt::Small { return true; };
+    return false;
+};
+
+ghost fn valIntSmallV(x: &ValInt) -> Int [{ }] [{
+    affirm x is ValInt::Small => return = (x as ValInt::Small).v;
+}] {
+    if x is ValInt::Small { return (x as ValInt::Small).v; };
+    return 0;
+};
+
+ghost fn diffFactLoSound(d: &DifferenceFact, m: Int, joined: Int, b: &HullBound) -> Bool [{ }] [{
+    affirm return === true => d.left = m;
+    affirm return === true => d.right = joined;
+    affirm return === true => b.hasLo === true;
+    affirm return === true => valIntIsSmall(d.bound) === true;
+    affirm return === true => valIntSmallV(d.bound) >= 0 - b.lo;
+    affirm d.left = m => d.right = joined => valIntIsSmall(d.bound) === true => b.hasLo === true => valIntSmallV(d.bound) >= 0 - b.lo => return === true;
+}] {
+    if valIntIsSmall(&d.bound) {
+        bv = valIntSmallV(&d.bound);
+        if d.left != m { return false; };
+        if d.right != joined { return false; };
+        if b.hasLo { return bv >= 0 - b.lo; };
+        return false;
+    };
+    return false;
+};
+
+ghost fn diffFactHiSound(d: &DifferenceFact, m: Int, joined: Int, b: &HullBound) -> Bool [{ }] [{
+    affirm return === true => d.left = joined;
+    affirm return === true => d.right = m;
+    affirm return === true => b.hasHi === true;
+    affirm return === true => valIntIsSmall(d.bound) === true;
+    affirm return === true => valIntSmallV(d.bound) >= b.hi;
+    affirm d.left = joined => d.right = m => valIntIsSmall(d.bound) === true => b.hasHi === true => valIntSmallV(d.bound) >= b.hi => return === true;
+}] {
+    if valIntIsSmall(&d.bound) {
+        bv = valIntSmallV(&d.bound);
+        if d.left != joined { return false; };
+        if d.right != m { return false; };
+        if b.hasHi { return bv >= b.hi; };
+        return false;
+    };
+    return false;
+};
+
+ghost fn diffFactSound(d: &DifferenceFact, m: Int, joined: Int, b: &HullBound) -> Bool [{ }] [{
+    affirm return === true => valIntIsSmall(d.bound) === true;
+    affirm return === true => b.hasLo === false => b.hasHi === true;
+    affirm return === true => b.hasLo === false => d.left = joined;
+    affirm return === true => b.hasLo === false => d.right = m;
+    affirm return === true => b.hasLo === false => valIntSmallV(d.bound) >= b.hi;
+    affirm return === true => b.hasHi === false => b.hasLo === true;
+    affirm return === true => b.hasHi === false => d.left = m;
+    affirm return === true => b.hasHi === false => d.right = joined;
+    affirm return === true => b.hasHi === false => valIntSmallV(d.bound) >= 0 - b.lo;
+    affirm return === true => d.left != d.right => d.left = m => b.hasLo === true;
+    affirm return === true => d.left != d.right => d.left = m => valIntSmallV(d.bound) >= 0 - b.lo;
+    affirm return === true => d.left != d.right => d.left = joined => b.hasHi === true;
+    affirm return === true => d.left != d.right => d.left = joined => valIntSmallV(d.bound) >= b.hi;
+    affirm d.left = m => d.right = joined => valIntIsSmall(d.bound) === true => b.hasLo === true => valIntSmallV(d.bound) >= 0 - b.lo => return === true;
+    affirm d.left = joined => d.right = m => valIntIsSmall(d.bound) === true => b.hasHi === true => valIntSmallV(d.bound) >= b.hi => return === true;
+}] {
+    if diffFactLoSound(d, m, joined, b) { return true; };
+    return diffFactHiSound(d, m, joined, b);
+};
+
+ghost fn lemmaDiffLoSound(m: Int, joined: Int, v: Int, b: &HullBound) -> Int [{
+    affirm b.hasLo === true;
+    affirm v >= 0 - b.lo;
+}] [{
+    affirm diffFactSound(DifferenceFact { left: m, right: joined, bound: ValInt::Small { v: v } }, m, joined, b) === true;
+}] {
+    d = DifferenceFact { left: m, right: joined, bound: ValInt::Small { v: v } };
+    s = valIntIsSmall(&d.bound);
+    sv = valIntSmallV(&d.bound);
+    affirm s === true;
+    affirm sv = v;
+    ok = diffFactSound(&d, m, joined, b);
+    affirm ok === true;
+    return 0;
+};
+
+ghost fn lemmaDiffHiSound(m: Int, joined: Int, v: Int, b: &HullBound) -> Int [{
+    affirm b.hasHi === true;
+    affirm v >= b.hi;
+}] [{
+    affirm diffFactSound(DifferenceFact { left: joined, right: m, bound: ValInt::Small { v: v } }, m, joined, b) === true;
+}] {
+    d = DifferenceFact { left: joined, right: m, bound: ValInt::Small { v: v } };
+    s = valIntIsSmall(&d.bound);
+    sv = valIntSmallV(&d.bound);
+    affirm s === true;
+    affirm sv = v;
+    ok = diffFactSound(&d, m, joined, b);
+    affirm ok === true;
+    return 0;
+};
+
+fn hullDiffLo(facts: HullFacts, lb: &HullBound, rb: &HullBound, m: Int, joined: Int) -> HullFacts [{ }] [{
+    affirm return.canMint === facts.canMint;
+    affirm return.next = facts.next;
+    affirm return.constants === facts.constants;
+    affirm return.applications === facts.applications;
+    affirm return.equalities === facts.equalities;
+    affirm size(return.orders) >= size(facts.orders);
+    affirm size(return.differences) >= size(facts.differences);
+    affirm lb.hasLo === false => size(return.orders) = size(facts.orders);
+    affirm lb.hasLo === false => size(return.differences) = size(facts.differences);
+    affirm rb.hasLo === false => size(return.orders) = size(facts.orders);
+    affirm rb.hasLo === false => size(return.differences) = size(facts.differences);
+    affirm forall k in 0..size(facts.orders): get(return.orders, k) === get(facts.orders, k);
+    affirm forall k in 0..size(facts.differences): get(return.differences, k) === get(facts.differences, k);
+    affirm forall k in size(facts.orders)..size(return.orders): diffOrderSound(get(return.orders, k), m, joined, lb) === true;
+    affirm forall k in size(facts.orders)..size(return.orders): diffOrderSound(get(return.orders, k), m, joined, rb) === true;
+    affirm forall k in size(facts.differences)..size(return.differences): diffFactSound(get(return.differences, k), m, joined, lb) === true;
+    affirm forall k in size(facts.differences)..size(return.differences): diffFactSound(get(return.differences, k), m, joined, rb) === true;
+}] {
+    if lb.hasLo {
+        if rb.hasLo {
+            HullFacts { orders: orders, differences: differences, constants: constants, applications: applications, equalities: equalities, constantOf: constantOf, next: next, canMint: canMint } = facts;
+            lo = minInt(lb.lo, rb.lo);
+            if lo >= 1 {
+                o = OrderFact { smaller: m, greater: joined, strict: true };
+                ghost dL = diffOrderSound(&o, m, joined, lb);
+                ghost dR = diffOrderSound(&o, m, joined, rb);
+                orders.push(o);
+                return HullFacts { orders: orders, differences: differences, constants: constants, applications: applications, equalities: equalities, constantOf: constantOf, next: next, canMint: canMint };
+            };
+            if lo >= 0 {
+                o = OrderFact { smaller: m, greater: joined, strict: false };
+                ghost dL = diffOrderSound(&o, m, joined, lb);
+                ghost dR = diffOrderSound(&o, m, joined, rb);
+                orders.push(o);
+                return HullFacts { orders: orders, differences: differences, constants: constants, applications: applications, equalities: equalities, constantOf: constantOf, next: next, canMint: canMint };
+            };
+            d = DifferenceFact { left: m, right: joined, bound: ValInt::Small { v: 0 - lo } };
+            ghost dL = lemmaDiffLoSound(m, joined, 0 - lo, lb);
+            ghost dR = lemmaDiffLoSound(m, joined, 0 - lo, rb);
+            differences.push(d);
+            return HullFacts { orders: orders, differences: differences, constants: constants, applications: applications, equalities: equalities, constantOf: constantOf, next: next, canMint: canMint };
+        };
+    };
+    return facts;
+};
+
+fn hullDiffHi(facts: HullFacts, lb: &HullBound, rb: &HullBound, m: Int, joined: Int) -> HullFacts [{ }] [{
+    affirm return.canMint === facts.canMint;
+    affirm return.next = facts.next;
+    affirm return.constants === facts.constants;
+    affirm return.applications === facts.applications;
+    affirm return.equalities === facts.equalities;
+    affirm size(return.orders) >= size(facts.orders);
+    affirm size(return.differences) >= size(facts.differences);
+    affirm lb.hasHi === false => size(return.orders) = size(facts.orders);
+    affirm lb.hasHi === false => size(return.differences) = size(facts.differences);
+    affirm rb.hasHi === false => size(return.orders) = size(facts.orders);
+    affirm rb.hasHi === false => size(return.differences) = size(facts.differences);
+    affirm forall k in 0..size(facts.orders): get(return.orders, k) === get(facts.orders, k);
+    affirm forall k in 0..size(facts.differences): get(return.differences, k) === get(facts.differences, k);
+    affirm forall k in size(facts.orders)..size(return.orders): diffOrderSound(get(return.orders, k), m, joined, lb) === true;
+    affirm forall k in size(facts.orders)..size(return.orders): diffOrderSound(get(return.orders, k), m, joined, rb) === true;
+    affirm forall k in size(facts.differences)..size(return.differences): diffFactSound(get(return.differences, k), m, joined, lb) === true;
+    affirm forall k in size(facts.differences)..size(return.differences): diffFactSound(get(return.differences, k), m, joined, rb) === true;
+}] {
+    if lb.hasHi {
+        if rb.hasHi {
+            HullFacts { orders: orders, differences: differences, constants: constants, applications: applications, equalities: equalities, constantOf: constantOf, next: next, canMint: canMint } = facts;
+            hi = maxInt(lb.hi, rb.hi);
+            if hi <= -1 {
+                o = OrderFact { smaller: joined, greater: m, strict: true };
+                ghost dL = diffOrderSound(&o, m, joined, lb);
+                ghost dR = diffOrderSound(&o, m, joined, rb);
+                orders.push(o);
+                return HullFacts { orders: orders, differences: differences, constants: constants, applications: applications, equalities: equalities, constantOf: constantOf, next: next, canMint: canMint };
+            };
+            if hi <= 0 {
+                o = OrderFact { smaller: joined, greater: m, strict: false };
+                ghost dL = diffOrderSound(&o, m, joined, lb);
+                ghost dR = diffOrderSound(&o, m, joined, rb);
+                orders.push(o);
+                return HullFacts { orders: orders, differences: differences, constants: constants, applications: applications, equalities: equalities, constantOf: constantOf, next: next, canMint: canMint };
+            };
+            d = DifferenceFact { left: joined, right: m, bound: ValInt::Small { v: hi } };
+            ghost dL = lemmaDiffHiSound(m, joined, hi, lb);
+            ghost dR = lemmaDiffHiSound(m, joined, hi, rb);
+            differences.push(d);
+            return HullFacts { orders: orders, differences: differences, constants: constants, applications: applications, equalities: equalities, constantOf: constantOf, next: next, canMint: canMint };
+        };
+    };
+    return facts;
+};
+
 // The looser of the two sides' bounds of joined - m, where both sides have it
-fn hullDifferenceFacts(facts: HullFacts, lb: &HullBound, rb: &HullBound, m: Int, joined: Int) -> HullFacts {
-    HullFacts { orders: orders, differences: differences, constants: constants, applications: applications, equalities: equalities, constantOf: constantOf, next: next, canMint: canMint } = facts;
-    if lb.hasLo && rb.hasLo {
-        lo = minInt(lb.lo, rb.lo);
-        if lo >= 1 { orders.push(OrderFact { smaller: m, greater: joined, strict: true }); } else if lo >= 0 { orders.push(OrderFact { smaller: m, greater: joined, strict: false }); } else { differences.push(DifferenceFact { left: m, right: joined, bound: viSmall(0 - lo) }); };
-    };
-    if lb.hasHi && rb.hasHi {
-        hi = lb.hi;
-        if rb.hi > hi { hi = rb.hi; };
-        if hi <= -1 { orders.push(OrderFact { smaller: joined, greater: m, strict: true }); } else if hi <= 0 { orders.push(OrderFact { smaller: joined, greater: m, strict: false }); } else { differences.push(DifferenceFact { left: joined, right: m, bound: viSmall(hi) }); };
-    };
-    return HullFacts { orders: orders, differences: differences, constants: constants, applications: applications, equalities: equalities, constantOf: constantOf, next: next, canMint: canMint };
+fn hullDifferenceFacts(facts: HullFacts, lb: &HullBound, rb: &HullBound, m: Int, joined: Int) -> HullFacts [{ }] [{
+    affirm return.canMint === facts.canMint;
+    affirm return.next = facts.next;
+    affirm return.constants === facts.constants;
+    affirm return.applications === facts.applications;
+    affirm return.equalities === facts.equalities;
+    affirm size(return.orders) >= size(facts.orders);
+    affirm size(return.differences) >= size(facts.differences);
+    affirm lb.hasLo === false => lb.hasHi === false => size(return.orders) = size(facts.orders);
+    affirm lb.hasLo === false => lb.hasHi === false => size(return.differences) = size(facts.differences);
+    affirm rb.hasLo === false => rb.hasHi === false => size(return.orders) = size(facts.orders);
+    affirm rb.hasLo === false => rb.hasHi === false => size(return.differences) = size(facts.differences);
+    affirm forall k in 0..size(facts.orders): get(return.orders, k) === get(facts.orders, k);
+    affirm forall k in 0..size(facts.differences): get(return.differences, k) === get(facts.differences, k);
+    affirm forall k in size(facts.orders)..size(return.orders): diffOrderSound(get(return.orders, k), m, joined, lb) === true;
+    affirm forall k in size(facts.orders)..size(return.orders): diffOrderSound(get(return.orders, k), m, joined, rb) === true;
+    affirm forall k in size(facts.differences)..size(return.differences): diffFactSound(get(return.differences, k), m, joined, lb) === true;
+    affirm forall k in size(facts.differences)..size(return.differences): diffFactSound(get(return.differences, k), m, joined, rb) === true;
+}] {
+    mid = hullDiffLo(facts, lb, rb, m, joined);
+    return hullDiffHi(mid, lb, rb, m, joined);
 };
 
 // The coefficient-1 leaves of both forms, then the root-edge candidates the
@@ -1433,11 +2948,17 @@ fn hullPairFacts(facts: HullFacts, values: &HashMap<Int, Int>, li: &HullIndex, l
 // Two pairs whose constant values trade places keep their sum, found by the
 // opposite difference in one pass; the total must already be a merged
 // constant
-fn hullSums(facts: HullFacts, values: &HashMap<Int, Int>, li: &HullIndex, ri: &HullIndex, selected: &List<MergePair>) -> HullFacts {
+fn hullSums(facts: HullFacts, values: &HashMap<Int, Int>, li: &HullIndex, ri: &HullIndex, selected: &List<MergePair>) -> HullFacts [{ }] [{
+    affirm return.canMint === facts.canMint;
+    affirm return.next >= facts.next;
+    affirm return.orders === facts.orders;
+    affirm return.differences === facts.differences;
+    affirm return.constants === facts.constants;
+}] {
     HullFacts { orders: orders, differences: differences, constants: constants, applications: applications, equalities: equalities, constantOf: constantOf, next: next, canMint: canMint } = facts;
     byDelta = emptyIntMap();
     sums = 0;
-    for i in 0..size(selected) {
+    for i in 0..size(selected) [{ affirm next >= facts.next; }] {
         p = get(selected, i);
         a = ufFind(li.parent, p.left);
         c = ufFind(ri.parent, p.right);
@@ -1504,7 +3025,17 @@ fn hullSelected(pairs: &List<MergePair>, li: &HullIndex, ri: &HullIndex, lreach:
 // is the merged facts' own, else the prefix's (values), else minted.
 struct Hulled { pub context: ValidatorContext, pub alloc: TermAllocator };
 
-fn addDifferenceHull(merged: ValidatorContext, alloc: TermAllocator, dropped: &List<Int>, pairs: &List<MergePair>, left: &ValidatorContext, right: &ValidatorContext, named: &HashSet<Int>, values: &HashMap<Int, Int>) -> Hulled {
+fn addDifferenceHull(merged: ValidatorContext, alloc: TermAllocator, dropped: &List<Int>, pairs: &List<MergePair>, left: &ValidatorContext, right: &ValidatorContext, named: &HashSet<Int>, values: &HashMap<Int, Int>) -> Hulled [{ }] [{
+    affirm return.alloc.hostLimit = alloc.hostLimit;
+    affirm return.alloc.nextTerm >= alloc.nextTerm;
+    affirm size(pairs) = 0 => return.context === merged;
+    affirm size(pairs) = 0 => return.alloc === alloc;
+    affirm return.context.different === merged.different;
+    affirm return.context.variants === merged.variants;
+    affirm return.context.fieldFunctions === merged.fieldFunctions;
+    affirm return.context.constructorFunctions === merged.constructorFunctions;
+    affirm return.context.constructorFields === merged.constructorFields;
+}] {
     if size(pairs) = 0 { return Hulled { context: merged, alloc: alloc }; };
     li = hullIndex(left, alloc, pairs, true);
     ri = hullIndex(right, alloc, pairs, false);

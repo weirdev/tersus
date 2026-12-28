@@ -233,6 +233,106 @@ run_rest() {
             printf 'expected bounded MIR block count in fourWay (1..16), found %s\n' "$or_fourway_blocks" >&2
             exit 1
         fi
+        # Verify formal CFG branch-join soundness integration suite + negative controls.
+        run_zero "$compiler" -O1 --freestanding-checked run tests/integration/validation_joins_soundness.tersus
+        for neg_prog in \
+            'fn f(c: Bool) -> Int [{ }] [{ affirm return = 1; }] { x = 0; if c { x = 1; } else { x = 2; }; return x; }; return 0;' \
+            'fn f(c: Bool, a: Int) -> Int [{ }] [{ affirm return >= 10; }] { if c { if a < 10 { return 10; }; } else { }; return a; }; return 0;' \
+            'enum E { A { v: Int }, B }; fn f(c: Bool) -> Int { e = E::B; if c { e = E::A { v: 1 }; } else { e = E::B; }; affirm e is E::A; return 0; }; return 0;' \
+            'fn f(c: Bool, xs: &List<Int>) -> Int [{ affirm size(xs) = 1; }] [{ affirm return >= 5; }] { if c { if get(xs, 0) < 5 { return 5; }; } else { }; return get(xs, 0); }; return 0;'
+        do
+            set +e
+            neg_out=$(printf '%s\n' "$neg_prog" | "$compiler" check - 2>&1)
+            neg_rc=$?
+            set -e
+            if [[ "$neg_rc" -ne 1 ]] || ! printf '%s\n' "$neg_out" | grep -Fq 'Validation failed: Could not prove:'; then
+                printf 'expected validator refusal (rc=1, Validation failed: Could not prove:) for %s; got rc=%s:\n%s\n' "$neg_prog" "$neg_rc" "$neg_out" >&2
+                exit 1
+            fi
+        done
+        # Wire-level Bug #1, Bug #2, and Bug #3 discriminating controls directly against $VAL_BIN:
+        #   Bug #1: colliding ForallTemplate id with different bodies across branches must be rejected after join; identical bodies must pass.
+        #   Bug #2: host-term ConstantTerm (< hostLimit) on left only (conflicting constant, conflicting equality, or unconstrained right) must be rejected after join; matching constants must pass.
+        #   Bug #3: stale termLimit=0 with live terms and field/constructor function IDs must mint a strictly fresh phi term without colliding.
+        python3 - "$VAL_BIN" <<'PY'
+import subprocess, sys
+val_bin = sys.argv[1]
+def run_val(nums):
+    return subprocess.check_output([val_bin], input=(" ".join(map(str, nums)) + "\n").encode()).decode().strip().splitlines()[0]
+def assert_valid(res, label):
+    parts = res.split()
+    assert len(parts) >= 4 and parts[0] == "0", f"{label}: expected Valid (code 0), got: {res}"
+def assert_unproved(res, label, block="40", step="0"):
+    parts = res.split()
+    assert len(parts) >= 4 and parts[0] == "1" and parts[2] == block and parts[3] == step, (
+        f"{label}: expected Unproved at block {block} step {step}, got: {res}"
+    )
+
+# Bug #1: 0-binder ForallTemplate (2 Value nodes, 0 guards, body Equal(0, 1))
+def tpl0(tid, lhs, rhs):
+    return [16, tid, 2, 1, 0, 0, 1, lhs, 0, 1, 0, 0, 1, rhs, 0, 0, 0, 0, 1]
+ctx_tpl = [2, 1, 1, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+def join_tpl(t_left, t_right):
+    b10 = [10, 0, 2, 20, 30, 0, 0]
+    b20 = [20, 1, *t_left, 1, 40]
+    b30 = [30, 1, *t_right, 1, 40]
+    b40 = [40, 1, 11, 0, 1, 1, 1, 2, 0, 2, 50, 60, 0, 0]
+    b50 = [50, 0, 1, 70]
+    b60 = [60, 0, 1, 70]
+    b70 = [70, 1, 11, 0, 1, 1, 1, 2, 0, 0]
+    return [1, 10, *ctx_tpl, 0, 100, 0, 7, *b10, *b20, *b30, *b40, *b50, *b60, *b70]
+assert_valid(run_val(join_tpl(tpl0(7, 1, 2), tpl0(7, 1, 2))), "Bug#1 pos")
+assert_unproved(run_val(join_tpl(tpl0(7, 1, 2), tpl0(7, 3, 4))), "Bug#1 neg L/R")
+assert_unproved(run_val(join_tpl(tpl0(7, 3, 4), tpl0(7, 1, 2))), "Bug#1 neg R/L")
+
+# Bug #2: host term 3 (< hostLimit=100) folded to 42 on left vs matching / conflicting constant / conflicting equality / unconstrained right
+consts = [5, 10, 0, 0, 40, 11, 0, 0, 2, 12, 0, 0, 90, 13, 0, 0, 9, 14, 0, 0, 42]
+ctx_const = [0, 0, *consts, 0, 0, 0, 0, 0, 0, 0]
+def lit_add(res, a, b):
+    return [3, res, 0, 0, 2, 1, a, 1, b]
+def assume_eq(a, b):
+    return [12, 0, 1, a, 1, b]
+def join_const(l_steps, r_steps):
+    b10 = [10, 0, 2, 20, 30, 0, 0]
+    b20 = [20, len(l_steps), *(v for s in l_steps for v in s), 1, 40]
+    b30 = [30, len(r_steps), *(v for s in r_steps for v in s), 1, 40]
+    b40 = [40, 1, 11, 0, 1, 3, 1, 14, 0, 2, 50, 60, 0, 0]
+    b50 = [50, 0, 1, 70]
+    b60 = [60, 0, 1, 70]
+    b70 = [70, 1, 11, 0, 1, 3, 1, 14, 0, 0]
+    return [1, 10, *ctx_const, 0, 100, 0, 7, *b10, *b20, *b30, *b40, *b50, *b60, *b70]
+assert_valid(run_val(join_const([lit_add(3, 10, 11)], [lit_add(3, 10, 11)])), "Bug#2 pos")
+assert_unproved(run_val(join_const([lit_add(3, 10, 11)], [lit_add(3, 12, 13)])), "Bug#2 conflicting constant")
+assert_unproved(run_val(join_const([lit_add(3, 10, 11)], [assume_eq(3, 12)])), "Bug#2 conflicting equality")
+assert_unproved(run_val(join_const([lit_add(3, 10, 11)], [])), "Bug#2 unconstrained right")
+
+# Bug #3: stale termLimit=0 with live terms (1=42, 2=99) and field/constructor IDs (50, 60)
+# Left assigns local 0 := term 1, right assigns local 0 := term 2; joined phi for local 0 must not collide with 1, 2, or 50.
+ctx_stale = [
+    0, 0,
+    2, 1, 0, 0, 42, 2, 0, 0, 99,  # constants: 1=42, 2=99
+    0, 0, 0,
+    1, 50,                        # fieldFunctions: [50]
+    1, 60,                        # constructorFunctions: [60]
+    1, 60, 50, 0,                 # constructorFields: [(60, 50, 0)]
+    0
+]
+def join_stale(check_steps):
+    b10 = [10, 0, 2, 20, 30, 0, 0]
+    b20 = [20, 1, 0, 0, 1, 1, 1, 40]   # Assign(local 0, Term 1)
+    b30 = [30, 1, 0, 0, 1, 2, 1, 40]   # Assign(local 0, Term 2)
+    b40 = [40, len(check_steps), *(v for s in check_steps for v in s), 2, 50, 60, 0, 0]
+    b50 = [50, 0, 1, 70]
+    b60 = [60, 0, 1, 70]
+    b70 = [70, 0, 0]
+    return [1, 10, *ctx_stale, 0, 0, 0, 7, *b10, *b20, *b30, *b40, *b50, *b60, *b70]
+# Positive: 42 <= local 0 <= 99 (AtMost=3: term 1 <= local 0, local 0 <= term 2)
+assert_valid(run_val(join_stale([[11, 3, 1, 1, 0, 0, 0], [11, 3, 0, 0, 1, 2, 0]])), "Bug#3 pos hull")
+# Negatives: joined phi for local 0 must NOT equal term 1, term 2, or fieldFunction 50
+assert_unproved(run_val(join_stale([[11, 0, 0, 0, 1, 1, 0]])), "Bug#3 no collision with term 1")
+assert_unproved(run_val(join_stale([[11, 0, 0, 0, 1, 2, 0]])), "Bug#3 no collision with term 2")
+assert_unproved(run_val(join_stale([[11, 0, 0, 0, 1, 50, 0]])), "Bug#3 no collision with fieldFn 50")
+PY
     ) > "$WORK_TMP/rest.log" 2>&1
 }
 

@@ -1,0 +1,330 @@
+// Formal CFG branch-join soundness integration tests (V2: validator-joins-soundness).
+// Exercises production join paths in lib/validation/joins.tersus and state.tersus:
+//   1. Context fact intersections (equalities, disequalities, orders, differences,
+//      scalar ranges, swapped sums, variant tags, sequence facts, quantified forall facts).
+//   2. Unreachable-branch asymmetry (dead left, dead right, both dead, both live).
+//   3. Phi / local-binding correspondence (same value, one-side update, two-side update,
+//      shared pair congruence, nested diamonds, loops with internal branch joins).
+
+enum Tag {
+    Empty,
+    Known { v: Int },
+    Tagged { k: Int, v: Int },
+};
+
+// 1a. Equality, disequality, order, and difference-bound intersection across branches.
+fn joinScalarFacts(cond: Bool, a: Int, b: Int) -> Int [{
+    affirm a >= 0;
+    affirm b >= 0;
+}] [{
+    affirm return >= 2;
+    affirm return <= 10;
+}] {
+    x = 0;
+    y = 0;
+    if cond {
+        x = 2;
+        y = x + 3;
+    } else {
+        x = 10;
+        y = x + 3;
+    };
+    // Both branches establish 2 <= x <= 10 and y - x = 3 (difference hull + range hull).
+    affirm x >= 2;
+    affirm x <= 10;
+    affirm y >= x + 3;
+    affirm y <= x + 3;
+    return x;
+};
+
+// 1b. Swapped-sum preservation across branches (hullSums) and shared-pair congruence.
+fn joinSwappedSumAndSharedPair(cond: Bool) -> Int [{ }] [{
+    affirm return = 10;
+}] {
+    a = 0;
+    b = 0;
+    c = 0;
+    if cond {
+        a = 3;
+        b = 7;
+        c = 3;
+    } else {
+        a = 8;
+        b = 2;
+        c = 8;
+    };
+    // a and c took the exact same (3, 8) pair -> share one phi term (a = c).
+    affirm a = c;
+    // a + b = 10 on both branches (3 + 7 = 10, 8 + 2 = 10).
+    affirm a + b = 10;
+    return a + b;
+};
+
+// 1c. Disequality and strict-order intersection across branches.
+fn joinDisequalityAndStrictOrder(cond: Bool, x: Int, y: Int) -> Int [{
+    affirm x < y;
+}] [{
+    affirm return > 0;
+}] {
+    z = 0;
+    if cond {
+        z = y - x;
+    } else {
+        z = (y - x) + 5;
+    };
+    // Both branches guarantee z >= y - x >= 1, so z > 0 and z != 0.
+    affirm z >= 1;
+    affirm z != 0;
+    return z;
+};
+
+// 1d. Variant-tag intersection across branches: shared variant tag survives join.
+fn joinSharedVariantTag(cond: Bool, a: Int, b: Int) -> Int [{
+    affirm a >= 1;
+    affirm b >= 1;
+}] [{
+    affirm return >= 1;
+}] {
+    t = Tag::Empty;
+    if cond {
+        t = Tag::Known { v: a };
+    } else {
+        t = Tag::Known { v: b };
+    };
+    // Both branches construct Tag::Known -> variant fact survives the CFG join.
+    affirm t is Tag::Known;
+    k = t as Tag::Known;
+    if k.v >= 1 { return k.v; };
+    return 1;
+};
+
+// 1e. Differing variant tags across branches drop the variant tag cleanly (must match).
+fn joinDifferingVariantTags(cond: Bool, a: Int) -> Int [{
+    affirm a >= 0;
+}] [{
+    affirm return >= 0;
+}] {
+    t = Tag::Empty;
+    if cond {
+        t = Tag::Known { v: a };
+    } else {
+        t = Tag::Tagged { k: 1, v: a + 2 };
+    };
+    match t {
+        Tag::Empty => { return 0; },
+        Tag::Known { v: v } => { if v >= 0 { return v; }; return 0; },
+        Tag::Tagged { k: k, v: v } => { if v >= 0 { return v; }; return 0; },
+    };
+};
+
+// 1f. Sequence facts (List size + element bounds) and quantified forall intersection across branches.
+fn joinSequenceAndForallFacts(cond: Bool, xs: &List<Int>, n: Int) -> Int [{
+    affirm n >= 1;
+    affirm size(xs) = n;
+    affirm forall i in 0..n: get(xs, i) >= 0;
+}] [{
+    affirm return >= 0;
+}] {
+    idx = 0;
+    if cond {
+        affirm idx < n;
+    } else {
+        idx = n - 1;
+    };
+    // Quantified forall fact from trunk + phi bounds 0 <= idx < n survive the join.
+    affirm idx >= 0;
+    affirm idx < n;
+    v = get(xs, idx);
+    affirm v >= 0;
+    return v;
+};
+
+// Helper that checks all elements >= 5 so a branch can establish a quantified forall without a precondition.
+fn checkAllAtLeast5(xs: &List<Int>, n: Int) -> Bool [{
+    affirm n >= 0;
+    affirm size(xs) = n;
+}] [{
+    affirm forall i where i >= 0, i < n, return === true: get(xs, i) >= 5;
+}] {
+    i = 0;
+    while i < n [{
+        affirm i >= 0;
+        affirm i <= n;
+        affirm forall j in 0..i: get(xs, j) >= 5;
+    }] shrinks n - i {
+        if get(xs, i) < 5 { return false; };
+        i = i + 1;
+    };
+    return true;
+};
+
+// 1g. Quantified forall NOT in precondition: `ok` guards the forall, both branches
+// independently establish `ok === true`, and after the join `get(xs, idx)` instantiates it.
+fn joinBothBranchForall(cond: Bool, xs: &List<Int>, n: Int, idx: Int) -> Int [{
+    affirm n >= 1;
+    affirm size(xs) = n;
+    affirm idx >= 0;
+    affirm idx < n;
+}] [{
+    affirm return >= 5;
+}] {
+    ok = checkAllAtLeast5(xs, n);
+    tag = 0;
+    if cond {
+        if !ok { return 5; };
+        tag = 1;
+    } else {
+        if !ok { return 5; };
+        tag = 2;
+    };
+    affirm tag >= 1;
+    affirm tag <= 2;
+    v = get(xs, idx);
+    affirm v >= 5;
+    return v;
+};
+
+// 2a. Unreachable-branch asymmetry: dead left branch preserves right branch's exact facts.
+fn joinDeadLeftBranch(x: Int) -> Int [{
+    affirm x >= 10;
+}] [{
+    affirm return = x + 7;
+}] {
+    r = 0;
+    if x < 0 {
+        // Unreachable: x >= 10 contradicts x < 0.
+        r = -999;
+    } else {
+        r = x + 7;
+    };
+    affirm r = x + 7;
+    return r;
+};
+
+// 2b. Unreachable-branch asymmetry: dead right branch preserves left branch's exact facts.
+fn joinDeadRightBranch(x: Int) -> Int [{
+    affirm x >= 10;
+}] [{
+    affirm return = x + 3;
+}] {
+    r = 0;
+    if x >= 5 {
+        r = x + 3;
+    } else {
+        // Unreachable: x >= 10 contradicts x < 5.
+        r = -999;
+    };
+    affirm r = x + 3;
+    return r;
+};
+
+// 2c. Unreachable-branch asymmetry: both branches unreachable proves postcondition vacuously.
+fn joinBothBranchesDead(x: Int) -> Int [{
+    affirm x >= 10;
+    affirm x <= 5;
+}] [{
+    affirm return = 42;
+}] {
+    r = 0;
+    if x = 7 {
+        r = 1;
+    } else {
+        r = 2;
+    };
+    return r;
+};
+
+// 3a. Phi correspondence: one-sided local update relates old and new values soundly.
+fn joinOneSidedLocalUpdate(cond: Bool, x: Int) -> Int [{
+    affirm x >= 0;
+}] [{
+    affirm return >= x;
+    affirm return <= x + 4;
+}] {
+    y = x;
+    if cond {
+        y = x + 4;
+    };
+    affirm y >= x;
+    affirm y <= x + 4;
+    return y;
+};
+
+// 3b. Nested diamond CFG joins + loop with internal branch joins.
+fn joinNestedDiamondsAndLoop(n: Int) -> Int [{
+    affirm n >= 0;
+}] [{
+    affirm return >= n;
+    affirm return <= 3 * n;
+}] {
+    acc = 0;
+    i = 0;
+    while i < n [{
+        affirm i >= 0;
+        affirm i <= n;
+        affirm acc >= i;
+        affirm acc <= 3 * i;
+    }] shrinks n - i {
+        step = 0;
+        if i % 3 = 0 {
+            step = 1;
+        } else if i % 3 = 1 {
+            step = 2;
+        } else {
+            step = 3;
+        };
+        affirm step >= 1;
+        affirm step <= 3;
+        acc = acc + step;
+        i = i + 1;
+    };
+    return acc;
+};
+
+// ---- Runtime execution checks across all positive and boundary paths ----
+
+if joinScalarFacts(true, 1, 2) != 2 { return 1; };
+if joinScalarFacts(false, 1, 2) != 10 { return 2; };
+if joinSwappedSumAndSharedPair(true) != 10 { return 3; };
+if joinSwappedSumAndSharedPair(false) != 10 { return 4; };
+if joinDisequalityAndStrictOrder(true, 3, 8) != 5 { return 5; };
+if joinDisequalityAndStrictOrder(false, 3, 8) != 10 { return 6; };
+if joinSharedVariantTag(true, 4, 9) != 4 { return 7; };
+if joinSharedVariantTag(false, 4, 9) != 9 { return 8; };
+if joinDifferingVariantTags(true, 5) != 5 { return 9; };
+if joinDifferingVariantTags(false, 5) != 7 { return 10; };
+
+fn makeBoundedList(a: Int, b: Int, c: Int, lo: Int) -> List<Int> [{
+    affirm a >= lo;
+    affirm b >= lo;
+    affirm c >= lo;
+}] [{
+    affirm size(return) = 3;
+    affirm forall i in 0..3: get(return, i) >= lo;
+    affirm get(return, 0) = a;
+    affirm get(return, 2) = c;
+}] {
+    out = [];
+    out.push(a);
+    out.push(b);
+    out.push(c);
+    return out;
+};
+
+xs = makeBoundedList(5, 7, 11, 5);
+if joinSequenceAndForallFacts(true, &xs, 3) != 5 { return 11; };
+if joinSequenceAndForallFacts(false, &xs, 3) != 11 { return 12; };
+if joinBothBranchForall(true, &xs, 3, 0) != 5 { return 13; };
+if joinBothBranchForall(false, &xs, 3, 2) != 11 { return 14; };
+lowXs = [1, 7, 11];
+if joinBothBranchForall(true, &lowXs, 3, 0) != 5 { return 21; };
+if joinBothBranchForall(false, &lowXs, 3, 2) != 5 { return 22; };
+
+if joinDeadLeftBranch(10) != 17 { return 15; };
+if joinDeadRightBranch(10) != 13 { return 16; };
+if joinOneSidedLocalUpdate(true, 6) != 10 { return 17; };
+if joinOneSidedLocalUpdate(false, 6) != 6 { return 18; };
+if joinNestedDiamondsAndLoop(0) != 0 { return 19; };
+if joinNestedDiamondsAndLoop(6) != 12 { return 20; };
+
+return 0;
