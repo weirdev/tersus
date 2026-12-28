@@ -144,6 +144,10 @@ comment spacing. It preserves layouts outside those rules; `fmt --check` is not
 a syntax or type check. A file named `package.tersus` uses the compiler's package
 marker grammar and leaves marker fields and module order unchanged.
 
+Pull request CI checks each added, modified, or renamed `.tersus` file. Run
+`./tersus fmt --write path.tersus` before committing. Deleted files and embedded
+source in byte-counted `.tests` fixtures are not part of the check.
+
 ### Developer tests
 
 On Linux x86-64, with Python 3.10+ and the same absolute seed paths and Clang

@@ -151,6 +151,7 @@ def manifest(compiler):
                 *both('native_threads'),
                 native('parser_unicode', ('data', 'parser'), entry_finish=True),
                 python('formatter_cli'),
+                python('check_format'),
                 native('elf_audit_test', ('compiler',), entry_finish=True),
                 native('native_interfaces', mir, checked=False, entry_finish=True),
                 native('selected_imports', mir, checked=False, entry_finish=True),
