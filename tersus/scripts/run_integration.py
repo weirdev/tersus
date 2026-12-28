@@ -59,8 +59,9 @@ def manifest(compiler):
         return (native(name, args=checked_args, entry_finish=entry_finish),
                 native(name, args=fast_args, checked=False, opt=False, entry_finish=entry_finish))
 
-    def python(name):
-        return Suite(name, ['python3', f'tests/integration/{name}.py', compiler])
+    def python(name, *, env=()):
+        argv = ['env', *env] if env else []
+        return Suite(name, [*argv, 'python3', f'tests/integration/{name}.py', compiler])
 
     def patterns(part):
         return Suite(f'flat-patterns-{part}', [
@@ -158,7 +159,11 @@ def manifest(compiler):
                 ]),
             ]),
         ]),
-        Bucket('integration-native-build', [Lane(1, [python('native_build_options')])]),
+        Bucket('integration-native-build', [Lane(1, [
+            python('native_build_options'),
+            python('profile_build', env=('TERSUS_THINLTO_JOBS=2',)),
+            python('profile_entry', env=('TERSUS_THINLTO_JOBS=2',)),
+        ])]),
     ]
 
 

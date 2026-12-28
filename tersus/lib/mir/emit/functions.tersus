@@ -1,7 +1,8 @@
 import std::core::types { Option, Result };
 import data::meta::meta { exportSymbolOfAttrs };
 import mir::emit::types { Ctx, allocaAlign, bytesIn, closurePayloadSlot, constructedType, ctorAt, ctorIndex, derefAddrElem, dropSelfInPlace, externSymbolOf, functionSymbolIn, hasInt, helperLinkage, isRegAggregate, layoutIn, llvmType, localTypeOf, mangleFnSymbol, needsDropIn, noBools, noTypes, ownsIn, refTargetOf, regAggregateText, resultStruct, sharedType, sigIndex, slotsIn, typeHasInteriorMut };
-import mir::emit::values { ConstPool, Gen, blockLabel, copyWords, dataBase, emit, entryTemp, failG, ins, isPeekPtr, label, loadAt, localAddress, memcpyText, needsCloneDispatch, newGen, operandLocalType, operandValue, slot, typeText, withLocalEmitInfo, withPeekPtrs, zeroOf };
+import mir::emit::debug { DebugInfo, debugFunction, debugLocation, debugSourceLocation, flushDebugLocations, newDebugInfo, pushDebugInt };
+import mir::emit::values { ConstPool, Gen, appendDebugLocation, blockLabel, copyWords, dataBase, emit, entryTemp, failG, ins, isPeekPtr, label, loadAt, localAddress, memcpyText, needsCloneDispatch, newGen, operandLocalType, operandValue, slot, typeText, withLocalEmitInfo, withPeekPtrs, zeroOf };
 import mir::emit::operations { emitStatement, storeResult };
 import mir::support::support { Res, noStrings, showInt, joinWith, isAggregate };
 import mir::ownership::common { boolAt, intAtDef, localSpan, makeBools, makeInts, successors };
@@ -79,6 +80,49 @@ fn returnSlotDirect(entry: Bool, f: &Function) -> Bool ~ {
 fn call(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &Function, target: &String, argTypes: &List<Type>, ptrs: &List<Bool>, returnType: &Type, args: &List<Operand>, dest: Int, next: Int, receiver: &String) -> Int ~ {
     return callWithFree(g, pool, cx, entry, f, target, argTypes, ptrs, returnType, args, dest, next, receiver, String::new());
 };
+fn llvmCallText<'a>(ret: Str<'a>, target: &String, arguments: &List<String>) -> String ~ {
+    text = String::fromStr("call ");
+    d0 = text.pushStrView(ret);
+    d1 = text.pushStrView(" ");
+    d2 = text.pushStr(target);
+    d3 = text.pushStrView("(");
+    for i in 0..size(arguments) {
+        if i > 0 { dSep = text.pushStrView(", "); };
+        dArg = text.pushStr(get(arguments, i));
+    };
+    d4 = text.pushStrView(")");
+    return text;
+};
+
+fn llvmStoreText<'a>(prefix: Str<'a>, ty: &String, value: &String, addr: &String) -> String ~ {
+    text = String::fromStr(prefix);
+    d0 = text.pushStr(ty);
+    d1 = text.pushStrView(" ");
+    d2 = text.pushStr(value);
+    d3 = text.pushStrView(", ptr ");
+    d4 = text.pushStr(addr);
+    return text;
+};
+
+fn llvmLoadText(ty: &String, addr: &String) -> String ~ {
+    text = String::fromStr("load ");
+    d0 = text.pushStr(ty);
+    d1 = text.pushStrView(", ptr ");
+    d2 = text.pushStr(addr);
+    return text;
+};
+
+fn finishCall(g: &mut Gen, freeEnv: &String, markReturned: Bool, next: Int) -> Int ~ {
+    if size(freeEnv.bytes) > 0 {
+        text = String::fromStr("call void @tersus_box_free(ptr ");
+        d0 = text.pushStr(freeEnv);
+        d1 = text.pushStrView(")");
+        df = emit(g, text);
+    };
+    if markReturned { dr = emit(g, String::fromStr("store i1 true, ptr %returned")); };
+    return emit(g, "br label %".thenString(blockLabel(next)));
+};
+
 fn callWithFree(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &Function, target: &String, argTypes: &List<Type>, ptrs: &List<Bool>, returnType: &Type, args: &List<Operand>, dest: Int, next: Int, receiver: &String, freeEnv: &String) -> Int ~ {
     values = noStrings();
     i = 0;
@@ -102,7 +146,7 @@ fn callWithFree(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &Fu
                 } else {
                     room = entryTemp(g, slotsIn(cx, wanted), layoutIn(cx, wanted).align);
                     text = typeText(g, wanted);
-                    ds = emit(g, "store ".thenString(&text).concatStr(" ").then(&v).concatStr(", ptr ").then(&room));
+                    ds = emit(g, llvmStoreText("store ", &text, &v, &room));
                     argVal = room;
                 };
             };
@@ -111,14 +155,14 @@ fn callWithFree(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &Fu
             if !isAggregate(wanted) {
                 argVal = loadAt(g, wanted, &address);
             } else if isRegAggregate(cx, wanted) {
-                argVal = ins(g, "rv", "load ".thenString(regAggregateText(cx, wanted)).concatStr(", ptr ").then(&address));
+                argVal = ins(g, "rv", llvmLoadText(regAggregateText(cx, wanted), &address));
             } else {
                 argVal = address;
             };
         } else {
             v = operandValue(g, pool, cx, f, wanted, argument);
             if isRegAggregate(cx, wanted) {
-                argVal = ins(g, "rv", "load ".thenString(regAggregateText(cx, wanted)).concatStr(", ptr ").then(&v));
+                argVal = ins(g, "rv", llvmLoadText(regAggregateText(cx, wanted), &v));
             } else {
                 argVal = v;
             };
@@ -143,11 +187,9 @@ fn callWithFree(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &Fu
     result = typeText(g, returnType);
     if isRegAggregate(cx, returnType) {
         rt = regAggregateText(cx, returnType);
-        rv = ins(g, "c", "call ".thenString(&rt).concatStr(" ").then(target).concatStr("(").then(joinWith(", ", arguments)).concatStr(")"));
-        d0 = emit(g, "store ".thenString(&rt).concatStr(" ").then(&rv).concatStr(", ptr ").then(slot(dest)));
-        if size(freeEnv.bytes) > 0 { df = emit(g, "call void @tersus_box_free(ptr ".thenString(freeEnv).concatStr(")")); };
-        if entry && dest = 0 { dr = emit(g, String::fromStr("store i1 true, ptr %returned")); };
-        return emit(g, "br label %".thenString(blockLabel(next)));
+        rv = ins(g, "c", llvmCallText(rt.asStr(), target, &arguments));
+        d0 = emit(g, llvmStoreText("store ", &rt, &rv, slot(dest)));
+        return finishCall(g, freeEnv, entry && dest = 0, next);
     };
     if isAggregate(returnType) {
         // Only route sret through a scratch temp when an argument could alias `dest`:
@@ -166,22 +208,19 @@ fn callWithFree(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &Fu
             all = noStrings();
             all.push("ptr ".thenString(&room));
             for a in arguments { all.push(clone(a)); };
-            d0 = emit(g, "call void ".thenString(target).concatStr("(").then(joinWith(", ", all)).concatStr(")"));
+            d0 = emit(g, llvmCallText("void", target, &all));
             d1 = copyWords(g, slot(dest), &room, bytesIn(cx, returnType));
         } else {
             all = noStrings();
             all.push("ptr ".thenString(slot(dest)));
             for a in arguments { all.push(clone(a)); };
-            d0 = emit(g, "call void ".thenString(target).concatStr("(").then(joinWith(", ", all)).concatStr(")"));
+            d0 = emit(g, llvmCallText("void", target, &all));
         };
-        if size(freeEnv.bytes) > 0 { df = emit(g, "call void @tersus_box_free(ptr ".thenString(freeEnv).concatStr(")")); };
-        if entry && dest = 0 { dr = emit(g, String::fromStr("store i1 true, ptr %returned")); };
-        return emit(g, "br label %".thenString(blockLabel(next)));
+        return finishCall(g, freeEnv, entry && dest = 0, next);
     };
-    value = ins(g, "c", "call ".thenString(&result).concatStr(" ").then(target).concatStr("(").then(joinWith(", ", arguments)).concatStr(")"));
+    value = ins(g, "c", llvmCallText(result.asStr(), target, &arguments));
     ds = storeResult(g, cx, entry, f, dest, &value);
-    if size(freeEnv.bytes) > 0 { df = emit(g, "call void @tersus_box_free(ptr ".thenString(freeEnv).concatStr(")")); };
-    return emit(g, "br label %".thenString(blockLabel(next)));
+    return finishCall(g, freeEnv, false, next);
 };
 fn emitTerminator(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &Function, t: &Terminator) -> Int ~ {
     if t is Terminator::Goto { return emit(g, "br label %".thenString(blockLabel((t as Terminator::Goto).block))); };
@@ -263,7 +302,7 @@ fn emitTerminator(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &
     if isAggregate(ty) {
         if !entry && isRegAggregate(cx, ty) {
             rt = regAggregateText(cx, ty);
-            v = ins(g, "v", "load ".thenString(&rt).concatStr(", ptr ").then(slot(0)));
+            v = ins(g, "v", llvmLoadText(&rt, slot(0)));
             return emit(g, "ret ".thenString(&rt).concatStr(" ").then(&v));
         };
         if returnSlotDirect(entry, f) { return emit(g, String::fromStr("ret void")); };
@@ -275,7 +314,7 @@ fn emitTerminator(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &
         return emit(g, String::fromStr("ret void"));
     };
     tt = typeText(g, ty);
-    v = ins(g, "v", "load ".thenString(&tt).concatStr(", ptr ").then(slot(0)));
+    v = ins(g, "v", llvmLoadText(&tt, slot(0)));
     if entry {
         returned = ins(g, "f", String::fromStr("load i1, ptr %returned"));
         result = resultStruct(tt.asStr());
@@ -285,9 +324,19 @@ fn emitTerminator(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &
     };
     return emit(g, "ret ".thenString(&tt).concatStr(" ").then(&v));
 };
-fn emitBlock(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &Function, b: &MirBlock) -> Int ~ {
+fn emitLocatedStatement(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &Function, st: &Statement, dbg: &mut DebugInfo, scope: Int) -> Int ~ {
+    if st is Statement::Source {
+        if scope >= 0 {
+            g.debugLoc = debugSourceLocation(dbg, &cx.defs, scope, (st as Statement::Source).loc);
+        };
+        return 0;
+    };
+    return emitStatement(g, pool, cx, entry, f, st);
+};
+fn emitBlock(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &Function, b: &MirBlock, dbg: &mut DebugInfo, scope: Int, unknown: Int) -> Int ~ {
     dl = label(g, blockLabel(b.id));
-    for st in &b.stmts { ds = emitStatement(g, pool, cx, entry, f, st); };
+    g.debugLoc = unknown;
+    for st in &b.stmts { ds = emitLocatedStatement(g, pool, cx, entry, f, st, dbg, scope); };
     return emitTerminator(g, pool, cx, entry, f, &b.term);
 };
 fn blockPredCounts(f: &Function, bspan: Int) -> List<Int> [{ affirm bspan >= 1; }] [{ }] ~ {
@@ -299,6 +348,16 @@ fn blockPredCounts(f: &Function, bspan: Int) -> List<Int> [{ affirm bspan >= 1; 
         };
     };
     return preds;
+};
+fn onlyExecutableStmt(b: &MirBlock) -> Int ~ {
+    found = 0 - 1;
+    for i in 0..size(&b.stmts) {
+        if !(get(&b.stmts, i) is Statement::Source) {
+            if found >= 0 { return 0 - 1; };
+            found = i;
+        };
+    };
+    return found;
 };
 fn tagSwitchEnumLocal(cx: &Ctx, rreads: &List<Int>, b: &MirBlock) -> Int ~ {
     if !(b.term is Terminator::Switch) || size(b.stmts) = 0 { return 0 - 1; };
@@ -602,6 +661,10 @@ fn computeLocalEmitInfo(cx: &Ctx, f: &Function, peekPtrs: &List<Bool>) -> LocalE
 
 // The lines of the blocks of a function, lowering 3+ IsVariant chains on the same enum local to LLVM `switch i32`
 fn emitBody(cx: &Ctx, entry: Bool, f: &Function, pool: &mut ConstPool) -> Gen ~ {
+    dbg = newDebugInfo(String::new());
+    return emitBodyWithDebug(cx, entry, f, pool, &mut dbg, 0 - 1, 0 - 1);
+};
+fn emitBodyWithDebug(cx: &Ctx, entry: Bool, f: &Function, pool: &mut ConstPool, dbg: &mut DebugInfo, scope: Int, unknown: Int) -> Gen ~ {
     peekPtrs = computePeekPtrLocals(cx, f);
     linfo = computeLocalEmitInfo(cx, f, &peekPtrs);
     g = withLocalEmitInfo(withPeekPtrs(newGen(f.name), peekPtrs), linfo.usedLocals, linfo.ssaLocals);
@@ -624,7 +687,7 @@ fn emitBody(cx: &Ctx, entry: Bool, f: &Function, pool: &mut ConstPool) -> Gen ~ 
             nxt = (b.term as Terminator::Switch).no;
             if nxt > 0 && nxt < bspan && intAtDef(&preds, nxt, 0) = 1 && intAtDef(&tagEnum, nxt, 0 - 1) = el {
                 ni = intAtDef(&bpos, nxt, 0 - 1);
-                if ni >= 0 && ni < size(f.blocks) && size(&(*(&get(f.blocks, ni))).stmts) = 1 {
+                if ni >= 0 && ni < size(f.blocks) && onlyExecutableStmt(get(f.blocks, ni)) >= 0 {
                     isMid = safeSetBool(isMid, nxt, true);
                 };
             };
@@ -648,8 +711,9 @@ fn emitBody(cx: &Ctx, entry: Bool, f: &Function, pool: &mut ConstPool) -> Gen ~ 
                         ni = intAtDef(&bpos, cur, 0 - 1);
                         if ni >= 0 && ni < size(f.blocks) {
                             nb = &get(f.blocks, ni);
-                            if size(&(*nb).stmts) = 1 && (*nb).term is Terminator::Switch {
-                                stn = get(&(*nb).stmts, 0);
+                            niStmt = onlyExecutableStmt(nb);
+                            if niStmt >= 0 && niStmt < size(&(*nb).stmts) && (*nb).term is Terminator::Switch {
+                                stn = get(&(*nb).stmts, niStmt);
                                 if stn is Statement::Assign && (stn as Statement::Assign).rv is Rvalue::IsVariant {
                                     kn = ctorIndex(cx, &((stn as Statement::Assign).rv as Rvalue::IsVariant).name);
                                     if kn >= 0 && kn < size(&cx.ctors) {
@@ -691,8 +755,9 @@ fn emitBody(cx: &Ctx, entry: Bool, f: &Function, pool: &mut ConstPool) -> Gen ~ 
                             ni = intAtDef(&bpos, cur, 0 - 1);
                             if ni >= 0 && ni < size(f.blocks) {
                                 nb = &get(f.blocks, ni);
-                                if size(&(*nb).stmts) = 1 && (*nb).term is Terminator::Switch {
-                                    stn = get(&(*nb).stmts, 0);
+                                niStmt = onlyExecutableStmt(nb);
+                                if niStmt >= 0 && niStmt < size(&(*nb).stmts) && (*nb).term is Terminator::Switch {
+                                    stn = get(&(*nb).stmts, niStmt);
                                     if stn is Statement::Assign && (stn as Statement::Assign).rv is Rvalue::IsVariant {
                                         kn = ctorIndex(cx, &((stn as Statement::Assign).rv as Rvalue::IsVariant).name);
                                         if kn >= 0 && kn < size(&cx.ctors) {
@@ -710,8 +775,9 @@ fn emitBody(cx: &Ctx, entry: Bool, f: &Function, pool: &mut ConstPool) -> Gen ~ 
                         };
                         if size(armTags) >= 3 {
                             dl = label(&mut g, blockLabel(b.id));
+                            g.debugLoc = unknown;
                             for i in 0..(size(b.stmts) - 1) {
-                                ds = emitStatement(&mut g, pool, cx, entry, f, get(&b.stmts, i));
+                                ds = emitLocatedStatement(&mut g, pool, cx, entry, f, get(&b.stmts, i), dbg, scope);
                             };
                             base = dataBase(&mut g, pool, cx, f, constructedType(cx, vname0), Operand::Copy { local: el });
                             tagVal = ins(&mut g, "t", "load i32, ptr ".thenString(&base));
@@ -730,7 +796,7 @@ fn emitBody(cx: &Ctx, entry: Bool, f: &Function, pool: &mut ConstPool) -> Gen ~ 
                     };
                 };
             };
-            if !emittedSwitch { db = emitBlock(&mut g, pool, cx, entry, f, b); };
+            if !emittedSwitch { db = emitBlock(&mut g, pool, cx, entry, f, b, dbg, scope, unknown); };
         };
     };
     return g;
@@ -907,6 +973,22 @@ fn fnUsesRefAddr(f: &Function) -> Bool ~ {
     return false;
 };
 fn emitFunction(cx: &Ctx, entry: Bool, symbol: &String, f: &Function, pool: &mut ConstPool, inlineGlobals: Bool) -> FnOut ~ {
+    dbg = newDebugInfo(String::new());
+    return emitFunctionWithDebug(cx, entry, symbol, f, pool, inlineGlobals, &mut dbg);
+};
+fn appendArgSlot<'a>(textIn: String, prefix: Str<'a>, id: Int) -> String ~ {
+    text = textIn;
+    d0 = pushDebugInt(&mut text, prefix, id);
+    return text;
+};
+
+fn llvmParamStore(ty: &String, id: Int) -> String ~ {
+    value = String::new();
+    d0 = pushDebugInt(&mut value, "%p.", id);
+    return llvmStoreText("    store ", ty, &value, slot(id));
+};
+
+fn emitFunctionWithDebug(cx: &Ctx, entry: Bool, symbol: &String, f: &Function, pool: &mut ConstPool, inlineGlobals: Bool, dbg: &mut DebugInfo) -> FnOut ~ {
     ptexts = noStrings();
     for p in f.params {
         lt = localTypeOf(f, p);
@@ -939,7 +1021,9 @@ fn emitFunction(cx: &Ctx, entry: Bool, symbol: &String, f: &Function, pool: &mut
         if !r.ok { return failedInFn(f, &r.text); };
         localTexts.push(r.text);
     };
-    body = emitBody(cx, entry, f, pool);
+    scope = debugFunction(dbg, &cx.defs, entry, symbol, f);
+    unknown = if scope >= 0 { debugLocation(dbg, scope, 0, 0, 0 - 1) } else { 0 - 1 };
+    body = emitBodyWithDebug(cx, entry, f, pool, dbg, scope, unknown);
     if size(body.error.bytes) > 0 { return failedInFn(f, &body.error); };
     // a parameter that is lent and held inline is the caller's words, which the function reads where they are: it has no room of its own
     directRet = returnsSret && returnSlotDirect(entry, f);
@@ -954,27 +1038,27 @@ fn emitFunction(cx: &Ctx, entry: Bool, symbol: &String, f: &Function, pool: &mut
         p = get(f.params, i);
         lt = localTypeOf(f, p);
         if hasInt(f.mutBorrowed, p) {
-            if lt.ok { params.push(ptrParamAttrs(cx, lt.ty, "noalias").concatStr(" ").then(slot(p))); }
+            if lt.ok { params.push(appendArgSlot(ptrParamAttrs(cx, lt.ty, "noalias"), " %l.", p)); }
             else { params.push("ptr noalias nonnull ".thenString(slot(p))); };
         } else if dropSelfInPlace(cx, f, p) {
-            if lt.ok { params.push(ptrParamAttrs(cx, lt.ty, "").concatStr(" ").then(slot(p))); }
+            if lt.ok { params.push(appendArgSlot(ptrParamAttrs(cx, lt.ty, ""), " %l.", p)); }
             else { params.push("ptr nonnull ".thenString(slot(p))); };
         } else if hasInt(f.borrowed, p) {
             noReadonly = usesRefAddr || (lt.ok && isInteriorMutRefType(cx, &lt.ty));
             extra = if noReadonly { "" } else { "readonly" };
-            if lt.ok { params.push(ptrParamAttrs(cx, lt.ty, extra).concatStr(" ").then(slot(p))); }
+            if lt.ok { params.push(appendArgSlot(ptrParamAttrs(cx, lt.ty, extra), " %l.", p)); }
             else if noReadonly { params.push("ptr nonnull ".thenString(slot(p))); }
             else { params.push("ptr readonly nonnull ".thenString(slot(p))); };
         } else {
             if lt.ok && isRegAggregate(cx, lt.ty) {
-                params.push(regAggregateText(cx, lt.ty).concatStr(" %p.").then(showInt(p)));
+                params.push(appendArgSlot(regAggregateText(cx, lt.ty), " %p.", p));
             } else if lt.ok && isAggregate(lt.ty) {
-                params.push(ptrParamAttrs(cx, lt.ty, "readonly").concatStr(" %p.").then(showInt(p)));
+                params.push(appendArgSlot(ptrParamAttrs(cx, lt.ty, "readonly"), " %p.", p));
             } else if lt.ok && (lt.ty is Type::TRef || lt.ty is Type::TMutRef) {
                 extra = if lt.ty is Type::TMutRef { "noalias" } else if usesRefAddr || isInteriorMutRefType(cx, &lt.ty) { "" } else { "readonly" };
-                params.push(ptrParamAttrs(cx, lt.ty, extra).concatStr(" %p.").then(showInt(p)));
+                params.push(appendArgSlot(ptrParamAttrs(cx, lt.ty, extra), " %p.", p));
             } else {
-                params.push(get(ptexts, i).thenStr(" noundef %p.").then(showInt(p)));
+                params.push(appendArgSlot(clone(get(ptexts, i)), " noundef %p.", p));
             };
         };
         i = i + 1;
@@ -1007,8 +1091,19 @@ fn emitFunction(cx: &Ctx, entry: Bool, symbol: &String, f: &Function, pool: &mut
     hasExportSym = exportSymbolOfAttrs(&f.meta.attrs) is Option::Some;
     linkage = if hasExportSym || (hasExport && !cx.internalizeExports) { "" } else { helperLinkage(cx.internalizeExports) };
     sig = if !linkage.isEmpty() { linkage.concat(" ") } else { String::new() };
-    sig = sig.then(&returnType).concatStr(" ").then(symbol).concatStr("(").then(joinWith(", ", params)).concatStr(") ").then(&fnAttrs);
-    header = "define ".thenString(&sig).concatStr(" #0 {");
+    dRet = sig.pushStr(&returnType);
+    dSep = sig.pushStrView(" ");
+    dSym = sig.pushStr(symbol);
+    dOpen = sig.pushStrView("(");
+    joinedParams = joinWith(", ", params);
+    dParams = sig.pushStr(&joinedParams);
+    dClose = sig.pushStrView(") ");
+    dAttrs = sig.pushStr(&fnAttrs);
+    header = String::fromStr("define ");
+    dSig = header.pushStr(&sig);
+    dGroup = header.pushStrView(" #0");
+    if scope >= 0 { dScope = pushDebugInt(&mut header, " !dbg !", scope); };
+    dBrace = header.pushStrView(" {");
     lines = noStrings();
     if inlineGlobals {
         for l in body.globals { lines.push(clone(l)); };
@@ -1039,15 +1134,15 @@ fn emitFunction(cx: &Ctx, entry: Bool, symbol: &String, f: &Function, pool: &mut
         if lt.ok {
             if !lentInline(cx, f, p) {
                 if isRegAggregate(cx, lt.ty) {
-                    lines.push("    store ".thenString(regAggregateText(cx, lt.ty)).concatStr(" %p.").then(showInt(p)).concatStr(", ptr ").then(slot(p)));
+                    lines.push(llvmParamStore(regAggregateText(cx, lt.ty), p));
                 } else if isAggregate(lt.ty) {
                     lines.push("    ".thenString(memcpyText(slot(p), "%p.".thenString(showInt(p)), bytesIn(cx, lt.ty))));
                 } else {
-                    lines.push("    store ".thenString(get(ptexts, k)).concatStr(" %p.").then(showInt(p)).concatStr(", ptr ").then(slot(p)));
+                    lines.push(llvmParamStore(get(ptexts, k), p));
                 };
             };
         } else {
-            lines.push("    store ".thenString(get(ptexts, k)).concatStr(" %p.").then(showInt(p)).concatStr(", ptr ").then(slot(p)));
+            lines.push(llvmParamStore(get(ptexts, k), p));
         };
         k = k + 1;
     };
@@ -1062,10 +1157,13 @@ fn emitFunction(cx: &Ctx, entry: Bool, symbol: &String, f: &Function, pool: &mut
     for l in body.lines { lines.push(clone(l)); };
     if body.hasOverflow {
         lines.push(String::fromStr("overflow:"));
-        lines.push(String::fromStr("    call void @tersus_overflow()"));
+        overflow = String::fromStr("    call void @tersus_overflow()");
+        dOverflow = appendDebugLocation(&mut overflow, unknown);
+        lines.push(overflow);
         lines.push(String::fromStr("    unreachable"));
     };
     lines.push(String::fromStr("}"));
+    dDebug = flushDebugLocations(dbg, &mut lines);
     if !cx.internalizeExports {
         lines.push(String::fromStr("; @tersus-fn-end"));
     };

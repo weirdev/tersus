@@ -5,15 +5,16 @@ import std::sync::parallel { parallel };
 import mir::emit::types { Ctx, allocaAlign, bytesIn, closeTypes, contextOf, contextOfWithOpts, dropSymbol, functionSymbolIn, globalWith, helperLinkage, mangleFnSymbol, onceTrampolineSymbol, isRegAggregate, layoutIn, layoutOf, llvmType, needsDrop, noTypes, printSymbol, regAggregateText, resultStruct, sigIndex, slotsIn, slotsOf, threadTrampolineSymbol, workerJobPayloadOffset };
 import data::defs::defs { DefKind, defAt };
 import data::meta::meta { FnKind, exportSymbolOfAttrs, isRuntimeExportOwner, isRuntimeProvidedAttrs, isRuntimeProvidedSymbol };
-import mir::emit::values { Gen, emptyConstPool, emptyConstPoolWithPrefix, operandLocalType };
-import mir::emit::functions { emitBody, emitFunction, externDeclaration };
+import mir::emit::values { Gen, emptyConstPool, emptyConstPoolWithPrefix, operandLocalType, appendDebugLocation };
+import mir::emit::debug { DebugInfo, debugEntryWrapper, debugLocation, newDebugInfo, emitDebugMetadata, flushDebugLocations };
+import mir::emit::functions { emitBody, emitFunction, emitFunctionWithDebug, externDeclaration };
 import mir::emit::helpers { dropFunctions, dropOnlyFunctions, dropRangeFunctions, printFunctions };
 import mir::support::support { noStrings, showInt, joinWith, renderType, isAggregate, runtimeTypeKey };
 import data::codec::codec { closureModeConsumes, Type, intKindOf, intKindBits, intKindSigned, intKindLlvmType, floatKindOf, floatKindBits };
 import data::intrinsics::intrinsics { MirIntrinsic };
 import data::prof::prof { profIsEnabled, profStart, profEnd };
 import mir::reader::reader { Constant, Operand, TypeDecl, Function, Program, Statement, Rvalue };
-import mir::opt::opt { optimizeProgram };
+import mir::opt::opt { optimizeProgram, optimizeProgramWithLocations };
 
 // Keep this before emit.tersus in file order so its derived Clone is available to EmitWireOpts.
 // Structured LLVM emission options: symbol prefixing for multi-unit seeds, custom entry symbol,
@@ -24,7 +25,8 @@ struct EmitOpts {
     pub externalRtState: Bool,
     pub omitDecls: Bool,
     pub runtimeUnit: Bool,
-    pub trustedStd: Bool
+    pub trustedStd: Bool,
+    pub profileSource: String
 };
 
 impl Clone for EmitOpts { };
@@ -35,7 +37,8 @@ fn defaultEmitOpts() -> EmitOpts [{ }] [{ }] {
         externalRtState: false,
         omitDecls: false,
         runtimeUnit: false,
-        trustedStd: false
+        trustedStd: false,
+        profileSource: String::new()
     };
 };
 
@@ -173,7 +176,7 @@ fn failedEntry(message: &String) -> EmitResult [{ }] [{ }] {
 };
 
 // The lines of the body of `main` (or custom entry symbol), with the indentation (a label has none)
-fn wrapMain(entrySymbol: &String, body: &List<String>) -> List<String> [{ }] [{ }] {
+fn wrapMain(entrySymbol: &String, body: &List<String>, dbg: &mut DebugInfo) -> List<String> ~ {
     out = noStrings();
     sig = String::fromStr("i32 @main(i32 %argc, ptr %argv) nounwind");
     if size(&entrySymbol.bytes) > 0 && !entrySymbol.eqStr("main") && !entrySymbol.eqStr("@main") {
@@ -181,25 +184,34 @@ fn wrapMain(entrySymbol: &String, body: &List<String>) -> List<String> [{ }] [{ 
         sig = "hidden i32 @".thenString(&sym).concatStr("(i32 %argc, ptr %argv) nounwind");
     };
     out.push("; @tersus-fn declare ".thenString(&sig));
-    out.push("define ".thenString(&sig).concatStr(" #0 {"));
-    out.push(String::fromStr("    call void @tersus_init(i32 %argc, ptr %argv)"));
+    scope = debugEntryWrapper(dbg);
+    head = if scope >= 0 { "define ".thenString(&sig).concatStr(" #0 !dbg !").then(showInt(scope)).concatStr(" {") }
+        else { "define ".thenString(&sig).concatStr(" #0 {") };
+    loc = if scope >= 0 { debugLocation(dbg, scope, 0, 0, 0 - 1) } else { 0 - 1 };
+    out.push(head);
+    init = String::fromStr("    call void @tersus_init(i32 %argc, ptr %argv)");
+    dt = appendDebugLocation(&mut init, loc);
+    out.push(init);
     for l in body {
         if size(l.bytes) > 0 && get(l.bytes, size(l.bytes) - 1) = toByte(58) {
             out.push(clone(l));
         } else {
-            out.push("    ".thenString(l));
+            text = "    ".thenString(l);
+            dt2 = appendDebugLocation(&mut text, loc);
+            out.push(text);
         };
     };
     out.push(String::fromStr("}"));
+    dd = flushDebugLocations(dbg, &mut out);
     out.push(String::fromStr("; @tersus-fn-end"));
     return out;
 };
-fn entryPoint(types: &List<TypeDecl>, p: &Program, main: &Function, symPrefix: &String, entrySymbol: &String, mainSym: &String) -> EmitResult ~ {
+fn entryPoint(types: &List<TypeDecl>, p: &Program, main: &Function, symPrefix: &String, entrySymbol: &String, mainSym: &String, dbg: &mut DebugInfo) -> EmitResult ~ {
     if !main.hasReturn {
         body = noStrings();
         body.push("call void ".thenString(mainSym).concatStr("()"));
         body.push(String::fromStr("ret i32 0"));
-        return EmitResult { ok: true, error: String::new(), hosted: false, lines: wrapMain(entrySymbol, body), types: noTypes() };
+        return EmitResult { ok: true, error: String::new(), hosted: false, lines: wrapMain(entrySymbol, body, dbg), types: noTypes() };
     };
     ty = main.returns;
     roots = noTypes();
@@ -220,7 +232,7 @@ fn entryPoint(types: &List<TypeDecl>, p: &Program, main: &Function, symPrefix: &
         body.push(String::fromStr("br label %done"));
         body.push(String::fromStr("done:"));
         body.push(String::fromStr("ret i32 0"));
-        return EmitResult { ok: true, error: String::new(), hosted: false, lines: wrapMain(entrySymbol, body), types: roots };
+        return EmitResult { ok: true, error: String::new(), hosted: false, lines: wrapMain(entrySymbol, body, dbg), types: roots };
     };
     t = llvmType(ty);
     if t is Result::Err { return failedEntry((t as Result::Err).error); };
@@ -276,7 +288,7 @@ fn entryPoint(types: &List<TypeDecl>, p: &Program, main: &Function, symPrefix: &
     body.push(String::fromStr("br label %done"));
     body.push(String::fromStr("done:"));
     body.push(String::fromStr("ret i32 0"));
-    return EmitResult { ok: true, error: String::new(), hosted: false, lines: wrapMain(entrySymbol, body), types: roots };
+    return EmitResult { ok: true, error: String::new(), hosted: false, lines: wrapMain(entrySymbol, body, dbg), types: roots };
 };
 
 // What the code of a function gives, as lines: the globals the code needs, the rooms for the values it builds, the code, and the types it makes a function for (the
@@ -720,7 +732,7 @@ fn optimizeOwnedForEmit(program: &Program) -> Program ~ {
     return optimized;
 };
 fn irWithOpts(program: &Program, opts: &EmitOpts) -> EmitResult ~ {
-    optimized = optimizeOwnedForEmit(program);
+    optimized = if size(&opts.profileSource.bytes) = 0 { optimizeOwnedForEmit(program) } else { optimizeProgramWithLocations(clone(program), true) };
     return assembleOwnedIr(&optimized, opts);
 };
 
@@ -778,8 +790,9 @@ fn assembleOwnedIr(opt: &Program, opts: &EmitOpts) -> EmitResult ~ {
             };
         };
     };
+    dbg = newDebugInfo(&opts.profileSource);
     usedParallel = false;
-    if size(&opt.functions) >= 64 {
+    if !dbg.enabled && size(&opt.functions) >= 64 {
         par = emitFunctionsParallel(opt, &cx, opts);
         if par.ok {
             usedParallel = true;
@@ -812,7 +825,7 @@ fn assembleOwnedIr(opt: &Program, opts: &EmitOpts) -> EmitResult ~ {
         for fi in 0..size(&opt.functions) {
             f = &get(opt.functions, fi);
             if (*f).meta.kind != FnKind::ExternFn && !isSkippedRuntimeExport(opts, f) {
-                r = emitFunction(&cx, false, mangleFnSymbol(&opts.symbolPrefix, &opt.defs, f), f, &mut pool, false);
+                r = emitFunctionWithDebug(&cx, false, mangleFnSymbol(&opts.symbolPrefix, &opt.defs, f), f, &mut pool, false, &mut dbg);
                 if !r.ok { return failedEntry(r.error); };
                 for l in &r.lines { fnLines.push(clone(l)); };
                 fnLines.push(String::new());
@@ -827,11 +840,11 @@ fn assembleOwnedIr(opt: &Program, opts: &EmitOpts) -> EmitResult ~ {
     eLines = noStrings();
     printRoots = noTypes();
     if !opts.runtimeUnit {
-        m = emitFunction(&cx, true, &mainSym, opt.entry, &mut pool, false);
+        m = emitFunctionWithDebug(&cx, true, &mainSym, opt.entry, &mut pool, false, &mut dbg);
         if !m.ok { return failedEntry(m.error); };
         mLines = m.lines;
         for t in m.types { roots.push(clone(t)); };
-        e = entryPoint(opt.types, opt, opt.entry, &opts.symbolPrefix, &opts.entrySymbol, &mainSym);
+        e = entryPoint(opt.types, opt, opt.entry, &opts.symbolPrefix, &opts.entrySymbol, &mainSym, &mut dbg);
         if !e.ok { return e; };
         eLines = e.lines;
         for t in e.types { roots.push(clone(t)); printRoots.push(clone(t)); };
@@ -877,13 +890,15 @@ fn assembleOwnedIr(opt: &Program, opts: &EmitOpts) -> EmitResult ~ {
         dPool = mem::replace(&mut pool.lines, dedupPool);
     };
     lines = noStrings();
-    hasHeader = size(&declLines) > 0 || size(&externDeclLines) > 0 || size(&pool.lines) > 0;
+    hasHeader = dbg.enabled || size(&declLines) > 0 || size(&externDeclLines) > 0 || size(&pool.lines) > 0;
     if !opts.runtimeUnit && hasHeader { lines.push(String::fromStr("; @tersus-hdr-begin")); };
     for l in &declLines { lines.push(clone(l)); };
     for l in &externDeclLines { lines.push(clone(l)); };
     if size(&externDeclLines) > 0 { lines.push(String::new()); };
     for l in &pool.lines { lines.push(clone(l)); };
     if size(&pool.lines) > 0 { lines.push(String::new()); };
+    // Each split translation unit needs the compile unit and any inline scopes its functions reference.
+    dDebug = emitDebugMetadata(&dbg, &mut lines);
     if !opts.runtimeUnit && hasHeader { lines.push(String::fromStr("; @tersus-hdr-end")); };
     for l in &fnLines { lines.push(clone(l)); };
     if !opts.runtimeUnit {
@@ -913,7 +928,8 @@ fn ir(programIn: &Program) -> EmitResult ~ {
 // The IR so far: the declarations, the made functions of the types of the locals and what they contain, and the entry point
 fn outline(program: &Program) -> EmitResult ~ {
     opts = defaultEmitOpts();
-    entry = entryPoint(program.types, program, program.entry, String::new(), String::new(), String::fromStr("@tersus_main"));
+    dbg = newDebugInfo(String::new());
+    entry = entryPoint(program.types, program, program.entry, String::new(), String::new(), String::fromStr("@tersus_main"), &mut dbg);
     if !entry.ok { return entry; };
     roots = noTypes();
     for f in &program.functions {

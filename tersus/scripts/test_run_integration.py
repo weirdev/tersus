@@ -76,7 +76,12 @@ class ManifestTest(unittest.TestCase):
         runtime_a = buckets['integration-runtime-a']
         runtime_b = buckets['integration-runtime-b']
         native_build = buckets['integration-native-build']
-        self.assertEqual([s.name for s in native_build.lanes[0].suites], ['native_build_options'])
+        build_suites = native_build.lanes[0].suites
+        self.assertEqual([s.name for s in build_suites], ['native_build_options', 'profile_build', 'profile_entry'])
+        for suite in build_suites[1:]:
+            self.assertEqual(suite.argv, [
+                'env', 'TERSUS_THINLTO_JOBS=2', 'python3', f'tests/integration/{suite.name}.py', './tersus',
+            ])
         self.assertEqual([[s.name for s in lane.suites] for lane in heavy_a.lanes], [
             ['mir_passes_and_cli:checked'], ['opt_replay'],
         ])

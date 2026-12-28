@@ -8,8 +8,8 @@ import compiler::bootstrap::abi { checkedFlagOverrideIr, hostedEntryShimIr };
 import compiler::bootstrap::toolchain { loadVerifiedRuntime, profileBuildEnabled };
 import compiler::elf { AuditResult, auditElfPath, auditElfSealedMemfd };
 import compiler::os {
-    ExecOut, MaybeString, StatusOut, dirName, ensureDir,
-    execMemfd,
+    MaybeString, StatusOut, dirName, ensureDir,
+    execMemfd, execToStderr,
     getEnvStr, isFile, joinPath, joinPathStr, monotonicMs,
     readFileAll, renamePath, statusErr, statusOk,
     unlinkPath,
@@ -20,27 +20,40 @@ struct BuildOptions {
     pub optLevel: String,
     pub lto: String,
     pub cpu: String,
+    pub remarks: String,
     pub report: Bool
 };
 impl Clone for BuildOptions { };
 
 fn defaultBuildOptions(optLevel: String) -> BuildOptions ~ {
-    return BuildOptions { optLevel: optLevel, lto: String::fromStr("auto"), cpu: String::new(), report: false };
+    return BuildOptions { optLevel: optLevel, lto: String::fromStr("auto"), cpu: String::new(), remarks: String::new(), report: false };
 };
 
-fn runClang(clangPath: &String, args: &List<String>, report: Bool) -> ExecOut ~ {
+fn runClang<'a>(clangPath: &String, args: &List<String>, report: Bool, remarks: Bool, failure: Str<'a>) -> StatusOut ~ {
     if report {
         let trace: List<String> = [String::fromStr("-###")];
         trace = appendStrings(trace, args);
-        resolved = execMemfd(clangPath, &trace, String::new(), false);
-        d0 = resolved.stderr.printError();
+        resolved = execToStderr(clangPath, &trace);
     };
-    res = execMemfd(clangPath, args, String::new(), false);
-    if report && res.ok && res.code = 0 {
-        d1 = res.stdout.printError();
-        d2 = res.stderr.printError();
+    if !report && !remarks {
+        res = execMemfd(clangPath, args, String::new(), false);
+        if !res.ok || res.code != 0 {
+            return statusErr(failure.toString().concatStr(": ").concat(&res.stderr));
+        };
+        return statusOk(String::new());
     };
-    return res;
+    // Large remark streams must not go through the bounded protocol capture.
+    code = execToStderr(clangPath, args);
+    if code = 0 { return statusOk(String::new()); };
+    error = failure.toString();
+    if code < 0 {
+        d0 = error.pushStrView(": could not execute Clang or collect its status");
+    } else {
+        d1 = error.pushStrView(" (exit status ");
+        d2 = Format::writeTo(code, &mut error);
+        d3 = error.pushStrView(")");
+    };
+    return statusErr(error);
 };
 
 fn makeTag() -> String ~ {
@@ -101,12 +114,12 @@ fn injectCodegenAttrs(ir: &String, targetAttrs: &String, profBuild: Bool) -> Str
     return clone(ir);
 };
 
-struct CompileSettings { pub args: List<String>, pub targetAttrs: String };
+struct CompileSettings { pub args: List<String>, pub targetAttrs: String, pub remarks: Bool };
 impl Clone for CompileSettings { };
 
 fn compileIrToObject(clangPath: String, ir: String, objPath: String, optLevel: String, tmpDir: String) -> StatusOut ~ {
     if isFile(&objPath) { return statusOk(objPath); };
-    settings = CompileSettings { args: [optLevel], targetAttrs: String::new() };
+    settings = CompileSettings { args: [optLevel], targetAttrs: String::new(), remarks: false };
     return compileWholeIr(&clangPath, ir, &objPath, &settings, &tmpDir, false);
 };
 
@@ -154,11 +167,11 @@ fn compileStagedIr(clangPath: &String, ir: &String, objPath: &String, settings: 
     args.push(String::fromStr("-o"));
     args.push(clone(objTmp));
     args.push(clone(irTmp));
-    res = runClang(clangPath, &args, report);
+    compiled = runClang(clangPath, &args, report, settings.remarks, "clang object compile failed");
     d0 = unlinkPath(&irTmp);
-    if !res.ok || res.code != 0 {
+    if !compiled.ok {
         d1 = unlinkPath(&objTmp);
-        return statusErr("clang object compile failed: ".concatString(&res.stderr));
+        return compiled;
     };
     if !renamePath(&objTmp, objPath) {
         d2 = unlinkPath(&objTmp);
@@ -321,7 +334,7 @@ fn thinLtoJobs() -> Int ~ {
     return 8;
 };
 
-fn linkObjects(clangPath: &String, objs: &List<String>, outPath: String, hosted: Bool, flags: &List<String>, tmpDir: &String, report: Bool) -> StatusOut ~ {
+fn linkObjects(clangPath: &String, objs: &List<String>, outPath: String, hosted: Bool, flags: &List<String>, tmpDir: &String, report: Bool, remarks: Bool) -> StatusOut ~ {
     parent = dirName(&outPath);
     if !ensureDir(&parent) || !ensureDir(tmpDir) { return statusErr(String::fromStr("could not create output dir")); };
     tag = makeTag();
@@ -338,10 +351,10 @@ fn linkObjects(clangPath: &String, objs: &List<String>, outPath: String, hosted:
     args.push(String::fromStr("-o"));
     args.push(clone(exeTmp));
     args = appendStrings(args, objs);
-    res = runClang(clangPath, &args, report);
-    if !res.ok || res.code != 0 {
+    linked = runClang(clangPath, &args, report, remarks, "clang link failed");
+    if !linked.ok {
         d0 = unlinkPath(&exeTmp);
-        return statusErr("clang link failed: ".concatString(&res.stderr));
+        return linked;
     };
     if !hosted {
         aud = auditElfPath(&exeTmp);
@@ -590,6 +603,15 @@ fn resolveTargetAttrs(clangPath: &String, cpu: &String) -> StatusOut ~ {
     return statusOk(attrs);
 };
 
+fn appendLtoRemarkFlag<'a>(argsIn: List<String>, prefix: Str<'a>, pattern: &String) -> List<String> ~ {
+    args = argsIn;
+    args.push(String::fromStr("-Xlinker"));
+    args.push(String::fromStr("-mllvm"));
+    args.push(String::fromStr("-Xlinker"));
+    args.push(prefix.concatString(pattern));
+    return args;
+};
+
 fn buildSupportObjects(tc: &Toolchain, objs: &mut List<String>, settings: &CompileSettings, tmpDir: &String, tag: &String, hosted: Bool, checked: Bool, report: Bool) -> StatusOut ~ {
     rt = loadVerifiedRuntime(&tc.repoDir);
     if !rt.ok { return rt; };
@@ -652,7 +674,13 @@ fn materializeBuild(tc: &Toolchain, ir: String, outPath: String, hosted: Bool, c
         if !target.ok { return target; };
         targetAttrs = target.value;
     };
-    program = CompileSettings { args: progFlags, targetAttrs: targetAttrs };
+    wantRemarks = size(&opts.remarks.bytes) > 0;
+    if wantRemarks {
+        progFlags.push("-Rpass=".concatString(&opts.remarks));
+        progFlags.push("-Rpass-missed=".concatString(&opts.remarks));
+        progFlags.push("-Rpass-analysis=".concatString(&opts.remarks));
+    };
+    program = CompileSettings { args: progFlags, targetAttrs: targetAttrs, remarks: wantRemarks };
 
     let linkFlags: List<String> = [];
     if thin {
@@ -661,6 +689,11 @@ fn materializeBuild(tc: &Toolchain, ir: String, outPath: String, hosted: Bool, c
         jobs = String::fromStr("-Wl,--thinlto-jobs=");
         dJ = Format::writeTo(thinLtoJobs(), &mut jobs);
         linkFlags.push(jobs);
+        if wantRemarks {
+            linkFlags = appendLtoRemarkFlag(linkFlags, "-pass-remarks=", &opts.remarks);
+            linkFlags = appendLtoRemarkFlag(linkFlags, "-pass-remarks-missed=", &opts.remarks);
+            linkFlags = appendLtoRemarkFlag(linkFlags, "-pass-remarks-analysis=", &opts.remarks);
+        };
         if explicitThin {
             linkFlags.push(opts.optLevel.clone());
             linkFlags.push("-Wl,--lto".concatString(&opts.optLevel));
@@ -705,12 +738,11 @@ fn materializeBuild(tc: &Toolchain, ir: String, outPath: String, hosted: Bool, c
 
     freshSupport = explicitThin || opts.lto.eqStr("off") || opts.optLevel.eqStr("-O3") || size(&opts.cpu.bytes) > 0 || opts.report;
     if freshSupport {
-        supportSettings = if explicitThin { program } else {
-            supportOpt = if opts.optLevel.eqStr("-O3") { "-O3" } else { "-O2" };
-            supportArgs = appendCpuFlags([supportOpt.toString()], &opts.cpu);
-            if opts.lto.eqStr("off") { supportArgs.push(String::fromStr("-fno-lto")); };
-            CompileSettings { args: supportArgs, targetAttrs: program.targetAttrs }
-        };
+        supportOpt = if explicitThin || opts.optLevel.eqStr("-O3") { opts.optLevel.clone() } else { String::fromStr("-O2") };
+        supportArgs = appendCpuFlags([supportOpt], &opts.cpu);
+        if explicitThin { supportArgs.push(String::fromStr("-flto=thin")); };
+        if opts.lto.eqStr("off") { supportArgs.push(String::fromStr("-fno-lto")); };
+        supportSettings = CompileSettings { args: supportArgs, targetAttrs: program.targetAttrs, remarks: false };
         support = buildSupportObjects(tc, &mut objPaths, &supportSettings, &tmpDir, &tag, hosted, checked, opts.report);
         if !support.ok {
             dClean = removeBuildObjects(&objPaths);
@@ -722,7 +754,7 @@ fn materializeBuild(tc: &Toolchain, ir: String, outPath: String, hosted: Bool, c
         objs.push(tc.runtimeObj.clone());
         objs = appendEntryObjects(objs, tc, hosted, checked);
     };
-    linked = linkObjects(&tc.clangPath, &objs, outPath, hosted, &linkFlags, &tmpDir, opts.report);
+    linked = linkObjects(&tc.clangPath, &objs, outPath, hosted, &linkFlags, &tmpDir, opts.report, wantRemarks);
     dClean = removeBuildObjects(&objPaths);
     return linked;
 };

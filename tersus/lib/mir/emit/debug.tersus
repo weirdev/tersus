@@ -1,0 +1,171 @@
+import mir::support::support { escaped };
+import data::defs::defs { DefEntry, defAt, defBaseDef };
+import data::meta::meta { mirAttrArg };
+import mir::reader::reader { Function, SourceLoc };
+
+struct DebugInfo {
+    pub enabled: Bool,
+    pub unknownScopes: HashSet<Int>,
+    pub primary: String,
+    pub nextId: Int,
+    pub rows: List<String>,
+    pub functionRows: List<String>,
+    pub files: HashMap<String, Int>,
+    pub scopes: HashMap<Int, Int>,
+    pub locations: HashMap<String, Int>,
+};
+
+fn pushDebugInt<'a>(out: &mut String, prefix: Str<'a>, value: Int) -> Int ~ {
+    n = out.pushStrView(prefix);
+    return n +% Format::writeTo(value, out);
+};
+
+fn debugNode<'a>(d: &mut DebugInfo, text: Str<'a>, shared: Bool) -> Int ~ {
+    id = d.nextId;
+    d.nextId = id + 1;
+    row = String::new();
+    dId = pushDebugInt(&mut row, "!", id);
+    dEq = row.pushStrView(" = ");
+    dText = row.pushStrView(text);
+    if shared { d.rows.push(row); } else { d.functionRows.push(row); };
+    return id;
+};
+
+fn llvmMetadataString(s: &String) -> String [{ }] [{ }] {
+    out = String::fromStr("\"");
+    text = escaped(s);
+    d0 = out.pushStr(&text);
+    d1 = out.pushStrView("\"");
+    return out;
+};
+
+fn debugFile(d: &mut DebugInfo, file: &String) -> Int ~ {
+    i = d.files.lookupIndex(file);
+    if i >= 0 { return *d.files.valueRefAt(i); };
+    quotedFile = llvmMetadataString(file);
+    node = String::fromStr("!DIFile(filename: ");
+    d0 = node.pushStr(&quotedFile);
+    d1 = node.pushStrView(", directory: \"\")");
+    id = debugNode(d, node.asStr(), true);
+    d.files.insert(clone(file), id);
+    return id;
+};
+
+fn newDebugInfo(primary: &String) -> DebugInfo ~ {
+    d = DebugInfo { enabled: size(&primary.bytes) > 0, unknownScopes: HashSet::new(), primary: clone(primary), nextId: 0, rows: [], functionRows: [], files: HashMap::new(), scopes: HashMap::new(), locations: HashMap::new() };
+    if d.enabled {
+        debugNode(&mut d, "distinct !DICompileUnit(language: 32768, file: !5, producer: \"Tersus\", isOptimized: true, runtimeVersion: 0, emissionKind: LineTablesOnly)", true);
+        debugNode(&mut d, "!{i32 2, !\"Debug Info Version\", i32 3}", true);
+        debugNode(&mut d, "!{i32 2, !\"Dwarf Version\", i32 4}", true);
+        debugNode(&mut d, "!DISubroutineType(types: !4)", true);
+        debugNode(&mut d, "!{}", true);
+        debugFile(&mut d, primary);
+    };
+    return d;
+};
+
+fn debugPath(def: &DefEntry) -> String ~ {
+    path = mirAttrArg(&def.attrs, "$profilePath");
+    if size(&path.bytes) = 0 || path.startsWith("/") { return String::fromStr("<unknown>"); };
+    if path.eqStr("<source>") { return String::fromStr("<stdin>"); };
+    return path;
+};
+
+fn debugSubprogram(d: &mut DebugInfo, file: &String, name: &String, linkage: &String, line: Int) -> Int ~ {
+    fileId = debugFile(d, file);
+    known = !file.eqStr("<unknown>");
+    shown = if known && line >= 0 && line <= 16777215 { line } else { 0 };
+    quotedName = llvmMetadataString(name);
+    sig = String::fromStr("distinct !DISubprogram(name: ");
+    dName = sig.pushStr(&quotedName);
+    if size(&linkage.bytes) > 0 {
+        dL0 = sig.pushStrView(", linkageName: ");
+        dL1 = sig.pushStr(linkage);
+    };
+    dScope = pushDebugInt(&mut sig, ", scope: !", fileId);
+    dFile = pushDebugInt(&mut sig, ", file: !", fileId);
+    dLine = pushDebugInt(&mut sig, ", line: ", shown);
+    dScopeLine = pushDebugInt(&mut sig, ", type: !3, scopeLine: ", shown);
+    dTail = sig.pushStrView(", spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !0)");
+    scope = debugNode(d, sig.asStr(), true);
+    if !known { d.unknownScopes.insert(scope); };
+    return scope;
+};
+
+fn debugFunction(d: &mut DebugInfo, defs: &List<DefEntry>, entry: Bool, symbol: &String, f: &Function) -> Int ~ {
+    if !d.enabled { return 0 - 1; };
+    def = defAt(defs, defBaseDef(defs, f.defId));
+    file = if entry { clone(d.primary) } else { debugPath(&def) };
+    name = if entry { String::fromStr("main") } else if size(&def.displayName.bytes) = 0 { clone(f.name) } else { clone(def.displayName) };
+    n = size(&symbol.bytes);
+    linkage = if n <= 1 { String::new() } else {
+        spelling = symbol.slice(1, n);
+        if spelling.startsWith("\"") { spelling } else { llvmMetadataString(&spelling) }
+    };
+    return debugSubprogram(d, &file, &name, &linkage, f.meta.spanLine);
+};
+
+// A line-zero wrapper scope retains user locations when LLVM inlines the source entry.
+fn debugEntryWrapper(d: &mut DebugInfo) -> Int ~ {
+    if !d.enabled { return 0 - 1; };
+    file = clone(d.primary);
+    return debugSubprogram(d, &file, String::fromStr("<entry>"), String::fromStr("\"main\""), 0);
+};
+
+fn debugLocation(d: &mut DebugInfo, scope: Int, sourceLine: Int, sourceCol: Int, inlinedAt: Int) -> Int ~ {
+    known = !d.unknownScopes.contains(&scope);
+    line = if known { sourceLine } else { 0 };
+    col = if known { sourceCol } else { 0 };
+    key = String::new();
+    kScope = Format::writeTo(scope, &mut key);
+    kLine = pushDebugInt(&mut key, ":", line);
+    kCol = pushDebugInt(&mut key, ":", col);
+    kInline = pushDebugInt(&mut key, ":", inlinedAt);
+    i = d.locations.lookupIndex(&key);
+    if i >= 0 { return *d.locations.valueRefAt(i); };
+    node = String::new();
+    dLine = pushDebugInt(&mut node, "!DILocation(line: ", line);
+    dCol = pushDebugInt(&mut node, ", column: ", col);
+    dScope = pushDebugInt(&mut node, ", scope: !", scope);
+    if inlinedAt >= 0 { dInline = pushDebugInt(&mut node, ", inlinedAt: !", inlinedAt); };
+    dEnd = node.pushStrView(")");
+    id = debugNode(d, node.asStr(), false);
+    d.locations.insert(key, id);
+    return id;
+};
+
+fn debugSourceLocation(d: &mut DebugInfo, defs: &List<DefEntry>, scope: Int, loc: SourceLoc) -> Int ~ {
+    if loc.inlineDef < 0 { return debugLocation(d, scope, loc.line, loc.col, 0 - 1); };
+    i = d.scopes.lookupIndex(&loc.inlineDef);
+    inlineScope = 0 - 1;
+    if i >= 0 {
+        inlineScope = *d.scopes.valueRefAt(i);
+    } else {
+        def = defAt(defs, defBaseDef(defs, loc.inlineDef));
+        file = debugPath(&def);
+        inlineScope = debugSubprogram(d, &file, &def.displayName, String::new(), def.span.line);
+        d.scopes.insert(loc.inlineDef, inlineScope);
+    };
+    site = debugLocation(d, scope, loc.callLine, loc.callCol, 0 - 1);
+    return debugLocation(d, inlineScope, loc.line, loc.col, site);
+};
+
+// Location trees only refer to scopes in the shared header and to nodes in
+// their own function chunk. The splitter need not duplicate them.
+fn flushDebugLocations(d: &mut DebugInfo, lines: &mut List<String>) -> Int ~ {
+    if d.enabled {
+        rows = mem::replace(&mut d.functionRows, []);
+        for row in &rows { lines.push(clone(row)); };
+        locations = mem::replace(&mut d.locations, HashMap::new());
+    };
+    return 0;
+};
+
+fn emitDebugMetadata(d: &DebugInfo, lines: &mut List<String>) -> Int ~ {
+    if d.enabled {
+        lines.push(String::fromStr("!llvm.dbg.cu = !{!0}"));
+        lines.push(String::fromStr("!llvm.module.flags = !{!1, !2}"));
+        for row in &d.rows { lines.push(clone(row)); };
+    };
+    return 0;
+};
