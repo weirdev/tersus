@@ -2,7 +2,7 @@ import data::ast::ast { AstAttr, AstAttrArg, AstAttrs, AstBounds, AstEntries, As
 import data::codec::codec { catStrS, catSStr, GenericArg, Region, Type, catStrings, isRegionParamName };
 import data::meta::meta { Span, localExternSymbol };
 import data::defs::defs { DefKind, FnTraitKind, LangItem, canonicalModulePath, defKindTag, defFlagsPackFull, langItemFromAttrName, splitDefPath };
-import elaborate::asyncfn { asyncAssocFutureName, asyncFutureCtxByRef, asyncFutureName, asyncImplFnName, asyncSpecName, asyncStateName, emitAsyncAssocBoundsNode, emitAsyncStateStub, isAsyncDecl, isHiddenAsyncAssocName };
+import elaborate::asyncfn { asyncAssocFutureName, asyncFutureCtxByRef, asyncFutureName, asyncImplFnName, asyncSpecName, asyncStateName, emitAsyncAssocBoundsNode, emitAsyncAssocBoundsNodeWithMode, emitAsyncStateStub, isAsyncDecl, isHiddenAsyncAssocName, isLinearAsyncDecl };
 import elaborate::check { functionValue, stmtOf };
 import elaborate::core { baseNameOf };
 import elaborate::out { emit, emitIn, emitName, emitNames, emitStatements, emitType, emitTypes, emitValidations };
@@ -291,6 +291,7 @@ fn predeclareOwn(st: St, stmts: &List<Int>) -> St ~ {
                     };
                     if size(&attrNodesPre) > 0 {
                         let preAsyncMs: List<String> = [];
+                        let preAsyncLinMs: List<String> = [];
                         for aiPre in 0..size(&attrNodesPre) {
                             aIdsPre = listItems(&st.nodes, get(&attrNodesPre, aiPre));
                             for ajPre in 0..size(&aIdsPre) {
@@ -300,24 +301,31 @@ fn predeclareOwn(st: St, stmts: &List<Int>) -> St ~ {
                                     if nameText(&st.nodes, avPre.n).eqStr("$asyncMethod") && avPre.arg is AstAttrArg::StrArg {
                                         preAsyncMs.push(nameText(&st.nodes, (avPre.arg as AstAttrArg::StrArg).v));
                                     };
+                                    if nameText(&st.nodes, avPre.n).eqStr("$asyncLinearMethod") && avPre.arg is AstAttrArg::StrArg {
+                                        preAsyncLinMs.push(nameText(&st.nodes, (avPre.arg as AstAttrArg::StrArg).v));
+                                    };
                                 };
                             };
                         };
                         if size(&preAsyncMs) > 0 {
                             futProtoPre = protocolName(&st, "Future");
-                            if size(&futProtoPre.bytes) > 0 {
+                            lfProtoPre = protocolName(&st, "LinearFuture");
+                            if size(&futProtoPre.bytes) > 0 || size(&lfProtoPre.bytes) > 0 {
                                 for fiPre in 0..size(&traitFnIds) {
                                     fnodPre = nodeIn(&st.nodes, get(&traitFnIds, fiPre));
                                     if fnodPre is AstNode::TraitFn {
                                         tfPre = (fnodPre as AstNode::TraitFn).value;
                                         mNamePre = nameText(&st.nodes, tfPre.n);
                                         if indexIn(&preAsyncMs, &mNamePre) >= 0 {
+                                            isLinPreM = indexIn(&preAsyncLinMs, &mNamePre) >= 0;
+                                            chosenPreProto = if isLinPreM { clone(lfProtoPre) } else { clone(futProtoPre) };
+                                            if size(&chosenPreProto.bytes) > 0 {
                                             aFutNamePre = asyncAssocFutureName(&mNamePre);
                                             tfSigPre = signatureOf(&st.nodes, tfPre.sig);
                                             tfPreTps = namesText(&st.nodes, tfSigPre.ps);
                                             tfPreSzs = namesText(&st.nodes, tfSigPre.ss);
                                             if size(&tfPreTps) = 0 && size(&tfPreSzs) = 0 {
-                                                st = emitAsyncAssocBoundsNode(st, &aFutNamePre, &futProtoPre, tfSigPre.ret);
+                                                st = emitAsyncAssocBoundsNodeWithMode(st, &aFutNamePre, &chosenPreProto, tfSigPre.ret, isLinPreM);
                                                 bsNodePre = st.nid;
                                                 dEm9 = emitIn(&mut st, AstNode::WherePreds { value: AstWherePreds::End });
                                                 whNodePre = st.nid;
@@ -338,6 +346,7 @@ fn predeclareOwn(st: St, stmts: &List<Int>) -> St ~ {
                                                     defTyNodePre = st.nid;
                                                 };
                                                 tas.push(TraitAssocType { name: aFutNamePre, gatParams: [], boundsNode: bsNodePre, whereNode: whNodePre, hasDefault: hasDefPre, defaultTyNode: defTyNodePre });
+                                            };
                                             };
                                         };
                                     };
@@ -1242,17 +1251,22 @@ fn functionsSection(st: St, sc: &Scope, elaborated: &List<Int>) -> St ~ {
                         dEm9 = emitIn(&mut st, AstNode::OptTermination { value: AstOptTermination::NoTermination });
                         fnTermNode = st.nid;
 
-                        fProto = protocolName(&st, "Future");
-                        pProto = protocolName(&st, "Poll");
+                        isLinEx = isLinearAsyncDecl(&st, &name);
+                        fProto = if isLinEx { protocolName(&st, "LinearFuture") } else { protocolName(&st, "Future") };
+                        pProto = if isLinEx { protocolName(&st, "LinearPoll") } else { protocolName(&st, "Poll") };
                         cProto = protocolName(&st, "Context");
                         if size(fProto.bytes) > 0 && size(pProto.bytes) > 0 && size(cProto.bytes) > 0 {
-                            pollNameA = asyncImplFnName(&futNameA, &fProto, String::fromStr("poll"));
-                            chkNameA = catSStr(catStrings(catSStr(clone(fProto), " for "), clone(futNameA)), "::poll");
-                            dAt9 = addTyIn(&mut st, Ty { kind: TyKind::MutRef, name: String::new(), args: [futTyA], n: 0, flag: false, sizes: [], types: [] });
-                            selfMutA = st.ty;
+                            pollMethEx = if isLinEx { String::fromStr("pollLinear") } else { String::fromStr("poll") };
+                            pollNameA = asyncImplFnName(&futNameA, &fProto, clone(pollMethEx));
+                            chkNameA = catStrings(catSStr(catStrings(catSStr(clone(fProto), " for "), clone(futNameA)), "::"), clone(pollMethEx));
+                            selfMutA = futTyA;
+                            if !isLinEx {
+                                dAt9 = addTyIn(&mut st, Ty { kind: TyKind::MutRef, name: String::new(), args: [futTyA], n: 0, flag: false, sizes: [], types: [] });
+                                selfMutA = st.ty;
+                            };
                             st = namedTy(st, clone(cProto), []);
                             ctxTyA = st.ty;
-                            ctxByRefEx = asyncFutureCtxByRef(&st, &fProto);
+                            ctxByRefEx = if isLinEx { true } else { asyncFutureCtxByRef(&st, &fProto) };
                             dAt9 = addTyIn(&mut st, Ty { kind: if ctxByRefEx { TyKind::Ref } else { TyKind::MutRef }, name: String::new(), args: [ctxTyA], n: 0, flag: false, sizes: [], types: [] });
                             ctxMutA = st.ty;
                             pollFnTyA = HashMap::lookup(&st.fns, &pollNameA, 0 - 1);
@@ -1272,7 +1286,11 @@ fn functionsSection(st: St, sc: &Scope, elaborated: &List<Int>) -> St ~ {
                             noNamesA = [];
                             dP4v42 = emitNames(&mut st, &noNamesA);
                             emptyNsA = st.nid;
-                            wNamesA = if ctxByRefEx { [String::fromStr("self")] } else { clone(pNamesA) };
+                            let wNamesA: List<String> = if isLinEx {
+                                if ctxByRefEx { [] } else { [String::fromStr("cx")] }
+                            } else {
+                                if ctxByRefEx { [String::fromStr("self")] } else { clone(pNamesA) }
+                            };
                             dP4v43 = emitNames(&mut st, &wNamesA);
                             writesNsA = st.nid;
                             dEm9 = emitIn(&mut st, AstNode::Signature { value: AstSignature { ts: pollTsNode, ret: pollRetNode, ss: emptyNsA, ps: emptyNsA, ws: writesNsA, fs: emptyNsA } });

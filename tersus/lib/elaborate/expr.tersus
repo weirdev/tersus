@@ -4,7 +4,7 @@ import data::intrinsics::intrinsics { AstPrim, astPrimFromWord, astPrimCastTarge
 import data::codec::codec { ClosureMode, closureModeTag, GenericArg, Type, catStrS, catSStr, IntKind, Lifetime, catStrings, intKindBits, isInterfaceParamName, isRegionParamName, isLifetimeParamName, floatKindBits, floatKindIsRaw, floatKindToRaw, floatKindFromRaw, floatKindTag, wordKindTag };
 import data::defs::defs { DefKind, FnTraitKind, regionAllocCallName, wireOwnershipRole };
 import elaborate::asyncblocks { synthesizeAsyncBlock };
-import elaborate::asyncfn { asyncFutureCtxByRef, isAsyncDecl };
+import elaborate::asyncfn { asyncFutureCtxByRef, isAsyncDecl, isLinearAsyncDecl };
 import elaborate::builtins { builtinAt, builtinIndexStr, builtinKey, builtinOfIndex, builtinOfValue, builtinPrimAt, builtinRelAt, isLookThroughBuiltin, relKeyStr, substitute };
 import elaborate::calls { OuterLtConstraint, solveCallOuterLifetimes, namedCovariantInLifetimeIdx, scopeLookup, argContext, argsOfFn, bodyFunction, builtinHead, builtinIndexType, builtinRecord, checkCall, coerce, ctorArgTypes, emitIntValue, head, headPrim, inScope, inScopeStr, instantiateGenerics, intLiteral, keyType, lookupVar, popScope, pushScope, sizeArgument, teHead, typedChild, valueType, withResultType };
 import elaborate::check { checkStatements, emitProofAssertPair, expandPhysicalRefSlots, expandPhysicalRefSlotsTopMut, fnSigOf, mentionsParameter, FlatSubjectResult, flatCoverage, flatExpressionArm, flatExpressionChain, flatMatchDemand, flatPatternExpr, FlatArmCtor, flatVariant, prepareFlatSubject, stabilizeFlatSubject };
@@ -3548,7 +3548,8 @@ fn borrowTypedPlace(st: St, mutable: Bool, place: Int, placeT: TE) -> St ~ {
     return typed(st, st.nid, t, &parts);
 };
 
-// await expr: checks that expr implements Future<T>, resolves its poll callee, and emits $await(expr, pollCallee)
+// await expr: resolves operand once, chooses borrowed Future::poll vs consuming LinearFuture::pollLinear
+// from trait evidence (not droppability), and emits $await(expr, pollCallee)
 fn awaitCall(st: St, inner: Int) -> St ~ {
     if !isAsyncDecl(&st, &st.current) {
         return typeError(st, String::fromStr("await can only be used inside an async fn"));
@@ -3564,16 +3565,46 @@ fn awaitCall(st: St, inner: Int) -> St ~ {
     futTy = st.ty;
     futureProto = protocolName(&st, "Future");
     pollProto = protocolName(&st, "Poll");
+    lfProto = protocolName(&st, "LinearFuture");
+    lpProto = protocolName(&st, "LinearPoll");
     ctxProto = protocolName(&st, "Context");
-    if size(futureProto.bytes) = 0 || size(pollProto.bytes) = 0 || size(ctxProto.bytes) = 0 {
-        return typeError(st, String::fromStr("await requires std::future::Future, std::task::Poll, and std::task::Context"));
+    if size(ctxProto.bytes) = 0 || ((size(futureProto.bytes) = 0 || size(pollProto.bytes) = 0) && (size(lfProto.bytes) = 0 || size(lpProto.bytes) = 0)) {
+        return typeError(st, String::fromStr("await requires std::future::Future/LinearFuture, std::task::Poll/LinearPoll, and std::task::Context"));
     };
-    st = traitArguments(st, clone(futureProto), futTy);
-    if st.status != 0 { return st; };
-    if !st.ok {
-        return typeError(st, catSStr(render(st, futTy), " does not implement Future"));
+    useLinear = false;
+    chosenProto = String::new();
+    if size(futureProto.bytes) > 0 {
+        st = traitArguments(st, clone(futureProto), futTy);
+        if st.status != 0 { return st; };
+        if st.ok {
+            if size(pollProto.bytes) = 0 {
+                return typeError(st, String::fromStr("await on Future requires std::task::Poll"));
+            };
+            chosenProto = clone(futureProto);
+        };
     };
-    st = projTy(st, futTy, clone(futureProto), 0 - 1, [], String::fromStr("Output"), []);
+    if size(chosenProto.bytes) = 0 && size(lfProto.bytes) > 0 {
+        st = traitArguments(st, clone(lfProto), futTy);
+        if st.status != 0 { return st; };
+        if st.ok {
+            if size(lpProto.bytes) = 0 {
+                return typeError(st, String::fromStr("await on LinearFuture requires std::task::LinearPoll"));
+            };
+            useLinear = true;
+            chosenProto = clone(lfProto);
+        };
+    };
+    if size(chosenProto.bytes) = 0 {
+        return typeError(st, catSStr(render(st, futTy), " does not implement Future or LinearFuture"));
+    };
+    if useLinear && !isLinearAsyncDecl(&st, &st.current) {
+        st = isDroppable(st, futTy);
+        if st.status != 0 { return st; };
+        if !st.ok {
+            return typeError(st, catStrings(catStrS("cannot await linear future of type ", render(&st, futTy)), String::fromStr(" inside an affine async fn (use linear async fn)")));
+        };
+    };
+    st = projTy(st, futTy, clone(chosenProto), 0 - 1, [], String::fromStr("Output"), []);
     st = normalizeTy(st, st.ty);
     if st.status != 0 { return st; };
     outTy = st.ty;
@@ -3594,36 +3625,52 @@ fn awaitCall(st: St, inner: Int) -> St ~ {
     } else if st.defChecking && fx.kind = TyKind::Proj {
         owner = projOwnerKey(&st, futTy);
     } else {
-        return typeError(st, catSStr(render(st, futTy), " does not implement Future<T>"));
+        return typeError(st, catSStr(render(st, futTy), " does not implement Future or LinearFuture"));
     };
-    futureSpecs = implSpecsOf(&st, &futureProto, &owner);
-    futureSpec = if size(&futureSpecs) > 0 { clone(get(&futureSpecs, 0)) } else { clone(futureProto) };
-    pollFn = implFunctionNameStr(&owner, &futureSpec, "poll");
-    dAt9 = addTyIn(&mut st, Ty { kind: TyKind::MutRef, name: String::new(), args: [futTy], n: 0, flag: false, sizes: [], types: [] });
-    selfMutTy = st.ty;
+    protoSpecs = implSpecsOf(&st, &chosenProto, &owner);
+    protoSpec = if size(&protoSpecs) > 0 { clone(get(&protoSpecs, 0)) } else { clone(chosenProto) };
+    pollFn = implFunctionNameStr(&owner, &protoSpec, if useLinear { "pollLinear" } else { "poll" });
+    selfArgTy = futTy;
+    if !useLinear {
+        dAt9 = addTyIn(&mut st, Ty { kind: TyKind::MutRef, name: String::new(), args: [futTy], n: 0, flag: false, sizes: [], types: [] });
+        selfArgTy = st.ty;
+    };
     st = namedTy(st, clone(ctxProto), []);
     ctxTy = st.ty;
-    ctxByRefA = asyncFutureCtxByRef(&st, &futureProto);
+    ctxByRefA = if useLinear { true } else { asyncFutureCtxByRef(&st, &chosenProto) };
+    if isLinearAsyncDecl(&st, &st.current) && !ctxByRefA {
+        return typeError(st, String::fromStr("cannot await a &mut Context Future inside a &Context linear async fn"));
+    };
     dAt9 = addTyIn(&mut st, Ty { kind: if ctxByRefA { TyKind::Ref } else { TyKind::MutRef }, name: String::new(), args: [ctxTy], n: 0, flag: false, sizes: [], types: [] });
-    ctxMutTy = st.ty;
+    ctxArgTy = st.ty;
     dP4v98 = emitVar(&mut st, String::fromStr("$awaitSelf"));
     selfDummy = st.nid;
     dP4v99 = emitVar(&mut st, String::fromStr("$awaitCx"));
     cxDummy = st.nid;
-    dummyArgs = [TE { node: selfDummy, types: [selfMutTy] }, TE { node: cxDummy, types: [ctxMutTy] }];
+    dummyArgs = [TE { node: selfDummy, types: [selfArgTy] }, TE { node: cxDummy, types: [ctxArgTy] }];
     st = callResolved(st, pollFn, &dummyArgs);
     if st.status != 0 { return st; };
     callNode = st.te.node;
     pollRetTy = teHead(&st.te);
+    dP4v97r = zonk(&mut st, pollRetTy);
+    if st.hasProjections {
+        st = normalizeTy(st, st.ty);
+        if st.status != 0 { return st; };
+    };
+    pollRetNorm = st.ty;
+    st = namedTy(st, if useLinear { clone(lpProto) } else { clone(pollProto) }, if useLinear { [outTy, futTy] } else { [outTy] });
+    expectedPollRet = st.ty;
+    st = expect(st, if useLinear { String::fromStr("LinearFuture::pollLinear return type") } else { String::fromStr("Future::poll return type") }, expectedPollRet, pollRetNorm);
+    if st.status != 0 { return st; };
     resolvedCallee = String::new();
     cxExpr = exprOf(&st, callNode);
     if cxExpr is AstExpression::F {
         resolvedCallee = varName(&st, (cxExpr as AstExpression::F).f);
     };
     if size(resolvedCallee.bytes) = 0 {
-        return typeError(st, catStrS("could not resolve Future::poll for ", render(st, futTy)));
+        return typeError(st, catStrS(if useLinear { "could not resolve LinearFuture::pollLinear for " } else { "could not resolve Future::poll for " }, render(st, futTy)));
     };
-    st = fnTy(st, [selfMutTy, ctxMutTy], pollRetTy);
+    st = fnTy(st, [selfArgTy, ctxArgTy], pollRetTy);
     pollFnTy = st.ty;
     dP4v100 = emitVar(&mut st, resolvedCallee);
     calleeNode = st.nid;
