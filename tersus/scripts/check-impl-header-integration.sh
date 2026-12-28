@@ -227,3 +227,77 @@ grep -E '^def [0-9]+ struct "d5drop\$api\$api\$makeRes\$Opaque" .* opaque$' "$tm
 grep -F 'struct "d5drop$internal$internal$Resource" 1 "k" int' "$tmp/d5_rpit_drop.mir"
 grep -F 'owned "d5drop$internal$internal$Resource" "" "std$core$ownership$Drop" "<d5drop$internal$internal$Resource as std$core$ownership$Drop>::drop"' "$tmp/d5_rpit_drop.mir"
 grep -F 'function "<d5drop$internal$internal$Resource as std$core$ownership$Drop>::drop" ' "$tmp/d5_rpit_drop.mir"
+
+# D6 cross-module generic & inherent method MIR boundary trace:
+# (a) monomorphized generic opaque carriers carry `def ... opaque` (`origin` pointing to generic carrier def),
+# (b) private witness layout and Drop (for both witness and captured type argument T) are retained,
+# (c) generic consumer calls forwarding/check wrappers without substituting the private witness,
+# and (d) generic opaque carriers stay excluded from `copies` even when instantiated with Copy types (Int/Bool).
+mkdir -p "$tmp/d6pkg/tr" "$tmp/d6pkg/api" "$tmp/d6pkg/mid"
+: > "$tmp/d6pkg/package.tersus"
+cat > "$tmp/d6pkg/tr/tr.tersus" <<'EOF'
+pub trait Show { fn show(self: &Self) -> Int; };
+pub trait Stepper {
+    type Out;
+    fn read(self: &Self) -> Int;
+};
+EOF
+cat > "$tmp/d6pkg/api/api.tersus" <<'EOF'
+import d6pkg::tr { Show, Stepper };
+struct CopyWrap<T> { val: T };
+impl<T: Show> Stepper for CopyWrap<T> {
+    type Out = T;
+    fn read(self: &Self) -> Int { return self.val.show(); };
+};
+struct DropWrap<T> { val: T, k: Int };
+impl<T> Drop for DropWrap<T> { fn drop(self: Self) -> Int { return 0; }; };
+impl<T: Show> Stepper for DropWrap<T> {
+    type Out = T;
+    fn read(self: &Self) -> Int { return self.val.show() + self.k; };
+};
+pub fn makeWrap<T: Show + NoRef>(x: T) -> impl Stepper<Out = T> {
+    return CopyWrap { val: x };
+};
+pub struct Holder<T> { pub v: T };
+impl<T: Show + NoRef> Holder<T> {
+    pub fn intoStep(self: Self) -> impl Stepper<Out = T> {
+        return DropWrap { val: self.v, k: 1 };
+    };
+};
+EOF
+cat > "$tmp/d6pkg/mid/mid.tersus" <<'EOF'
+import d6pkg::tr { Stepper };
+pub fn useStep<X: Stepper>(x: &X) -> Int { return x.read(); };
+EOF
+cat > "$tmp/d6pkg/main.tersus" <<'EOF'
+import d6pkg::tr { Show, Stepper };
+import d6pkg::api { makeWrap, Holder };
+import d6pkg::mid { useStep };
+struct Loud { tag: Int };
+impl Drop for Loud { fn drop(self: Self) -> Int { return 0; }; };
+impl Show for Loud { fn show(self: &Self) -> Int { return self.tag; }; };
+impl Show for Int { fn show(self: &Self) -> Int { return *self; }; };
+a = makeWrap(10);
+b = makeWrap(Loud { tag: 20 });
+h = Holder { v: 30 };
+c = h.intoStep();
+return useStep(&a) + useStep(&b) + useStep(&c);
+EOF
+TERSUS_INPROC_WORKERS=0 "$compiler" --package-root "d6pkg=$tmp/d6pkg" mir "$tmp/d6pkg/main.tersus" > "$tmp/d6_rpit_cross.mir"
+grep -E '^def [0-9]+ struct "d6pkg\$api\$api\$makeWrap\$Opaque" .* opaque$' "$tmp/d6_rpit_cross.mir"
+grep -E '^def [0-9]+ struct "d6pkg\$api\$api\$makeWrap\$Opaque<Int>" .* origin [0-9]+ opaque$' "$tmp/d6_rpit_cross.mir"
+grep -E '^def [0-9]+ struct "d6pkg\$api\$api\$makeWrap\$Opaque<Loud>" .* origin [0-9]+ opaque$' "$tmp/d6_rpit_cross.mir"
+grep -E '^def [0-9]+ struct "\$d6pkg\$api\$api\$Holder\$\$\$intoStep\$Opaque" .* opaque$' "$tmp/d6_rpit_cross.mir"
+grep -E '^def [0-9]+ struct "\$d6pkg\$api\$api\$Holder\$\$\$intoStep\$Opaque<Int>" .* origin [0-9]+ opaque$' "$tmp/d6_rpit_cross.mir"
+grep -F 'struct "d6pkg$api$api$makeWrap$Opaque<Int>" 1 "$inner" named "d6pkg$api$api$CopyWrap" 1 type int' "$tmp/d6_rpit_cross.mir"
+grep -F 'struct "d6pkg$api$api$makeWrap$Opaque<Loud>" 1 "$inner" named "d6pkg$api$api$CopyWrap" 1 type named "Loud" 0' "$tmp/d6_rpit_cross.mir"
+grep -F 'struct "$d6pkg$api$api$Holder$$$intoStep$Opaque<Int>" 1 "$inner" named "d6pkg$api$api$DropWrap" 1 type int' "$tmp/d6_rpit_cross.mir"
+grep -F 'owned "Loud" "" "std$core$ownership$Drop" "<Loud as std$core$ownership$Drop>::drop"' "$tmp/d6_rpit_cross.mir"
+grep -F 'owned "d6pkg$api$api$DropWrap<Int>" "" "std$core$ownership$Drop" "<d6pkg$api$api$DropWrap as std$core$ownership$Drop>::drop<Int>"' "$tmp/d6_rpit_cross.mir"
+grep -F 'function "<d6pkg$api$api$DropWrap as std$core$ownership$Drop>::drop<Int>" ' "$tmp/d6_rpit_cross.mir"
+grep -F 'call const fn "d6pkg$mid$mid$useStep[d6pkg$api$api$makeWrap$Opaque<Int>]" ' "$tmp/d6_rpit_cross.mir"
+grep -F 'call const fn "d6pkg$mid$mid$useStep[$d6pkg$api$api$Holder$$$intoStep$Opaque<Int>]" ' "$tmp/d6_rpit_cross.mir"
+if grep -E '^copies .*(makeWrap\$Opaque|intoStep\$Opaque)' "$tmp/d6_rpit_cross.mir"; then
+    echo "unexpected: D6 generic opaque carrier leaked into copies!" >&2
+    exit 1
+fi

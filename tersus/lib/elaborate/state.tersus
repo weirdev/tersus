@@ -2,7 +2,7 @@ import std::core::types { Option };
 import data::ast::ast { AstBounds, AstName, AstNode, AstWherePred, AstWherePreds };
 import data::meta::meta { Span };
 import data::defs::defs { DefEntry, FnTraitKind };
-import data::codec::codec { catStrS, catSStr, FnContract, Token, Region, Type, WordKind, IntKind, wordKindFromName, wordKindSigned, wordKindBits, wordKindName, wordKindTag, wordKindFromTag, wordKindToIntKind, wordSpecName, intKindBits, primitiveFromName, catStrings, countAt, fnClausesAt, namesAt, parseInt, pushIntDigits, pushQuotedBytes, quoteName, renderFnClauses, tokenize, boxedClosureKey, boxedClosureInSpan, isRegionParamName, regionParamBase, tupleOwnerKey, FloatKind, floatKindFromName, floatKindIsRaw, floatKindName, floatKindTag, floatKindFromTag };
+import data::codec::codec { catStrS, catSStr, FnContract, Token, Region, Type, WordKind, IntKind, wordKindFromName, wordKindSigned, wordKindBits, wordKindName, wordKindTag, wordKindFromTag, wordKindToIntKind, wordSpecName, intKindBits, primitiveFromName, catStrings, countAt, fnClausesAt, namesAt, parseInt, pushIntDigits, pushQuotedBytes, quoteName, renderFnClauses, tokenize, boxedClosureKey, boxedClosureInSpan, isLifetimeParamName, isRegionParamName, regionParamBase, tupleOwnerKey, FloatKind, floatKindFromName, floatKindIsRaw, floatKindName, floatKindTag, floatKindFromTag };
 import elaborate::out { typeTokenText };
 import elaborate::calls { BoundCallInfo, teHead };
 
@@ -256,13 +256,48 @@ struct DeferredImplBody {
 };
 impl Clone for DeferredImplBody { };
 
+struct PendingOpaqueProducer {
+    pub fnName: String,
+    pub fnNameNode: Int,
+    pub valNode: Int,
+    pub opaqueBsNode: Int,
+    pub carrierName: String,
+    pub carrierTy: Int,
+    pub genParams: List<String>,
+    pub genArgs: List<Int>,
+    pub genTypes: List<String>,
+    pub genSizes: List<String>,
+    pub pubSizes: List<String>,
+    pub params: List<String>,
+    pub ptys: List<Int>,
+    pub writes: List<String>,
+    pub bounds: List<BoundInfo>,
+    pub projEqs: List<ProjEq>,
+    pub constEqs: List<ConstEq>,
+    pub boundsNode: Int,
+    pub whereNode: Int,
+    pub selfName: String,
+    pub selfType: Int,
+    pub lexicalSelfTy: Int,
+    pub lexicalImplTrait: String,
+    pub curLine: Int,
+    pub curCol: Int,
+    pub isGeneric: Bool,
+    pub isMethod: Bool,
+    pub attrNode: Int,
+};
+impl Clone for PendingOpaqueProducer { };
+
 struct OpaqueRetState {
     pub carriers: HashSet<String>,
     pub preRegistered: HashSet<String>,
     pub deferImplBodies: Bool,
     pub deferredImplBodies: List<DeferredImplBody>,
     pub deferredEqOwners: HashSet<String>,
+    pub deferredInherentOpaques: List<PendingOpaqueProducer>,
+    pub pendingGenericProducers: List<PendingOpaqueProducer>,
     pub retCarrier: String,
+    pub retCarrierArgs: List<Int>,
     pub retTy: Int,
     pub retCount: Int,
 };
@@ -274,7 +309,10 @@ fn emptyOpaqueRetState() -> OpaqueRetState ~ {
         deferImplBodies: false,
         deferredImplBodies: [],
         deferredEqOwners: HashSet::new(),
+        deferredInherentOpaques: [],
+        pendingGenericProducers: [],
         retCarrier: String::new(),
+        retCarrierArgs: [],
         retTy: 0 - 1,
         retCount: 0,
     };
@@ -2644,6 +2682,185 @@ fn specsSatisfyTraitInState(st: St, trName: &String, owner: &String, r: Int, wan
     };
     return (st, false);
 };
+fn typeSatisfiesNoRefInState(st: St, trName: &String, t0: Int, sysReg: Int, seen: &mut HashSet<String>, depth: Int, stack: &List<String>, fuel: Int) -> (St, Bool) ~ {
+    if depth <= 0 || t0 < 0 { return (st, false); };
+    r = resolve(&st, t0);
+    if r < 0 || r >= size(&st.tys) { return (st, false); };
+    x = clone(get(&st.tys, r));
+    k = x.kind;
+    if k = TyKind::Int || k = TyKind::Byte || k = TyKind::Bool || k = TyKind::Word || k = TyKind::Float || k = TyKind::Addr || k = TyKind::Forall || k = TyKind::Fn || k = TyKind::Closure {
+        return (st, true);
+    };
+    if k = TyKind::Ref {
+        if isStaticRefTy(&st, r) && size(&x.args) > 0 {
+            return typeSatisfiesNoRefInState(st, trName, get(&x.args, 0), sysReg, seen, depth - 1, stack, fuel);
+        };
+        return (st, false);
+    };
+    if k = TyKind::MutRef || k = TyKind::Var { return (st, false); };
+    if k = TyKind::Param {
+        for ai in 0..size(&st.activeBounds) {
+            if ai < size(&st.activeBounds) {
+                ab = &get(st.activeBounds, ai);
+                if (*ab).p = x.name && (protocolIs(&st, "NoRef", &(*ab).n) || traitHasSuperInState(&st, &(*ab).n, trName, 8)) {
+                    return (st, true);
+                };
+            };
+        };
+        pOwn = parameterOwner(&x.name);
+        if st.defChecking && HashSet::contains(&st.impls, (clone(*trName), pOwn)) {
+            return (st, true);
+        };
+        return (st, false);
+    };
+    if k = TyKind::Proj {
+        okKey = projOwnerKey(&st, r);
+        for ai in 0..size(&st.activeBounds) {
+            if ai < size(&st.activeBounds) {
+                ab = &get(st.activeBounds, ai);
+                if (*ab).p = okKey && (protocolIs(&st, "NoRef", &(*ab).n) || traitHasSuperInState(&st, &(*ab).n, trName, 8)) {
+                    return (st, true);
+                };
+            };
+        };
+        if st.defChecking && HashSet::contains(&st.impls, (clone(*trName), okKey)) {
+            return (st, true);
+        };
+        (st, normOk, normR) = tryNormalizeInState(st, r, stack, fuel - 1);
+        if normOk && normR != r {
+            return typeSatisfiesNoRefInState(st, trName, normR, sysReg, seen, depth - 1, stack, fuel - 1);
+        };
+        return (st, false);
+    };
+    if k = TyKind::Array || k = TyKind::Block || k = TyKind::Uninit || isStorageTy(&st, r) {
+        if size(&x.args) > 0 {
+            return typeSatisfiesNoRefInState(st, trName, get(&x.args, 0), sysReg, seen, depth - 1, stack, fuel);
+        };
+        return (st, false);
+    };
+    if k = TyKind::Tuple {
+        for i in 0..size(&x.args) {
+            (st, okE) = typeSatisfiesNoRefInState(st, trName, get(&x.args, i), sysReg, seen, depth - 1, stack, fuel);
+            if !okE { return (st, false); };
+        };
+        return (st, true);
+    };
+    if k = TyKind::Named {
+        if x.name.eqStr("Self") {
+            for ai in 0..size(&st.activeBounds) {
+                if ai < size(&st.activeBounds) {
+                    ab = &get(st.activeBounds, ai);
+                    if (*ab).p.eqStr("Self") && (protocolIs(&st, "NoRef", &(*ab).n) || traitHasSuperInState(&st, &(*ab).n, trName, 8)) {
+                        return (st, true);
+                    };
+                };
+            };
+            selfNameS = String::fromStr("Self");
+            selfOwn = parameterOwner(&selfNameS);
+            if st.defChecking && HashSet::contains(&st.impls, (clone(*trName), selfOwn)) {
+                return (st, true);
+            };
+            return (st, false);
+        };
+        if st.implHeaders.opaque.carriers.contains(&x.name) {
+            return (st, true);
+        };
+        inst = instanceName(&st, r);
+        if HashSet::contains(seen, &inst) { return (st, true); };
+        seen.insert(clone(inst));
+        tIdx = st.types.lookupIndex(&inst);
+        if tIdx < 0 && size(&x.args) = 0 { tIdx = st.types.lookupIndex(&x.name); };
+        if tIdx >= 0 {
+            vNames = clone(*st.types.valueRefAt(tIdx));
+            for vi in 0..size(&vNames) {
+                vn = &get(vNames, vi);
+                cIdx = st.ctors.lookupIndex(vn);
+                if cIdx >= 0 {
+                    fts = clone((*st.ctors.valueRefAt(cIdx)).types);
+                    for fi in 0..size(&fts) {
+                        (st, okF) = typeSatisfiesNoRefInState(st, trName, get(&fts, fi), sysReg, seen, depth - 1, stack, fuel);
+                        if !okF { return (st, false); };
+                    };
+                };
+            };
+            return (st, true);
+        };
+        gIdx = st.generics.lookupIndex(&x.name);
+        if gIdx >= 0 {
+            g = clone(*st.generics.valueRefAt(gIdx));
+            let subNames: List<String> = [];
+            let subVals: List<Int> = [];
+            pi = 0;
+            while pi < size(&g.params) [{ affirm pi >= 0; }] ~ {
+                gp = &get(g.params, pi);
+                if pi < size(&x.args) {
+                    argTy = get(&x.args, pi);
+                    if isRegionParamName(gp) {
+                        rb = regionParamBase(gp);
+                        subNames.push(patBindKey(TyKind::RegionParam, &rb));
+                        subVals.push(argTy);
+                    } else if isLifetimeParamName(gp) {
+                        subNames.push(patBindKey(TyKind::LifetimeParam, gp));
+                        subVals.push(argTy);
+                    } else {
+                        pkG = if isTypeName(gp) { TyKind::Param } else { TyKind::SizeParam };
+                        subNames.push(patBindKey(pkG, gp));
+                        subVals.push(argTy);
+                    };
+                } else if isRegionParamName(gp) {
+                    rb = regionParamBase(gp);
+                    subNames.push(patBindKey(TyKind::RegionParam, &rb));
+                    subVals.push(sysReg);
+                };
+                pi = pi + 1;
+            };
+            if g.isEnum {
+                for vi in 0..size(&g.variantFieldTypes) {
+                    vfts = &get(g.variantFieldTypes, vi);
+                    for fi in 0..size(vfts) {
+                        st = substAssocTy(st, get(*vfts, fi), &subNames, &subVals);
+                        (st, okF) = typeSatisfiesNoRefInState(st, trName, st.ty, sysReg, seen, depth - 1, stack, fuel);
+                        if !okF { return (st, false); };
+                    };
+                };
+            } else {
+                for fi in 0..size(&g.types) {
+                    st = substAssocTy(st, get(&g.types, fi), &subNames, &subVals);
+                    (st, okF) = typeSatisfiesNoRefInState(st, trName, st.ty, sysReg, seen, depth - 1, stack, fuel);
+                    if !okF { return (st, false); };
+                };
+            };
+            return (st, true);
+        };
+        return (st, false);
+    };
+    if k = TyKind::Variant {
+        cIdx = st.ctors.lookupIndex(&x.name);
+        if cIdx >= 0 {
+            owner = clone((*st.ctors.valueRefAt(cIdx)).owner);
+            if HashSet::contains(seen, &owner) { return (st, true); };
+            seen.insert(clone(owner));
+            tIdx = st.types.lookupIndex(&owner);
+            if tIdx >= 0 {
+                vNames = clone(*st.types.valueRefAt(tIdx));
+                for vi in 0..size(&vNames) {
+                    vn = &get(vNames, vi);
+                    vcIdx = st.ctors.lookupIndex(vn);
+                    if vcIdx >= 0 {
+                        fts = clone((*st.ctors.valueRefAt(vcIdx)).types);
+                        for fi in 0..size(&fts) {
+                            (st, okF) = typeSatisfiesNoRefInState(st, trName, get(&fts, fi), sysReg, seen, depth - 1, stack, fuel);
+                            if !okF { return (st, false); };
+                        };
+                    };
+                };
+                return (st, true);
+            };
+        };
+        return (st, false);
+    };
+    return (st, false);
+};
 fn typeSatisfiesTraitInState(st: St, trName: &String, t: Int, wantedArgs: &List<Int>, sysReg: Int, scopedLt: Int, depth: Int, stack: &List<String>, fuel: Int) -> (St, Bool) ~ {
     if depth <= 0 { return (st, false); };
     r = resolve(&st, t);
@@ -2651,6 +2868,10 @@ fn typeSatisfiesTraitInState(st: St, trName: &String, t: Int, wantedArgs: &List<
     tk = (*(&get(st.tys, r))).kind;
     tFlag = (*(&get(st.tys, r))).flag;
     if tk = TyKind::Var { return (st, false); };
+    if size(wantedArgs) = 0 && protocolIs(&st, "NoRef", trName) {
+        let seenNR: HashSet<String> = HashSet::new();
+        return typeSatisfiesNoRefInState(st, trName, r, sysReg, &mut seenNR, 32, stack, fuel);
+    };
     isPrimWord = tk = TyKind::Int || tk = TyKind::Byte || tk = TyKind::Bool || tk = TyKind::Word;
     isPrimFloat = tk = TyKind::Float;
     if size(wantedArgs) = 0 {

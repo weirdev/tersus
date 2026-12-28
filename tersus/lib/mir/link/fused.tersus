@@ -1,14 +1,315 @@
 import std::core::types { Option };
 import data::codec::codec { Token };
+import data::defs::defs { DefKind, defIsOpaque };
 import data::prof::prof { profIsEnabled, profStart, profEnd };
 import mir::copies::worklist { makeCopiesWithPolicy };
-import mir::full::full { FullProgram, fullAt, printFull };
-import mir::full::tokens { integerAt, textAt, wordIs, quotedAt };
-import mir::full::read { noFull };
+import mir::full::full { FullFunction, FullProgram, FullRecord, fullAt, printFull };
+import mir::full::read { fieldsEnd, noFull };
+import mir::full::tokens { argEnd, integerAt, isPrimitiveTypeTag, numberAt, quotedAt, textAt, textStrAt, typeEnd, wordIs };
 import mir::full::write { compactProgramArena };
-import mir::instances::complete { completeInstances };
+import mir::instances::complete { completeInstances, initialNamed, namedInLocals };
+import mir::instances::names { instanceNameAt, renderCopyType };
 import mir::link::merge { LinkUnitRef, linkPrograms };
+import mir::mono::functions { monoReturn };
+import mir::mono::tokens { monoLastColons, stripLifetimeFromName };
+import mir::mono::types { monoFields };
 import mir::reachability::prune { pruneProgramWithRoots };
+import mir::validationmono::mono { generic, monomorphizeForValidation };
+
+fn mirTypeBaseName(s: &String) -> String ~ {
+    lt = s.find(toByte(60), 0);
+    if lt > 0 && lt < size(&s.bytes) { return s.slice(0, lt); };
+    return clone(*s);
+};
+
+fn mirVariantOwnerName(s: &String) -> String ~ {
+    pos = monoLastColons(s);
+    if pos > 0 && pos < size(&s.bytes) { return s.slice(0, pos); };
+    return clone(*s);
+};
+
+fn isMirStdlibSealedHandle(ghostSet: &HashSet<String>, base: &String, inst: &String) -> Bool ~ {
+    return base.startsWith("std$")
+        && !HashSet::contains(ghostSet, base)
+        && !HashSet::contains(ghostSet, inst);
+};
+
+fn mirTypeContainsGhost(
+    program: &FullProgram,
+    ghostSet: &HashSet<String>,
+    typeMap: &HashMap<String, Int>,
+    genericMap: &HashMap<String, Int>,
+    ts: &List<Token>,
+    at: Int,
+    seen: &mut HashSet<String>,
+    depth: Int
+) -> Bool ~ {
+    if at < 0 || at >= size(ts) { return false; };
+    if depth <= 0 { return true; };
+    tag = textStrAt(ts, at);
+    if isPrimitiveTypeTag(&tag) || tag.same("param") || tag.same("var") || tag.same("addr") { return false; };
+    if tag.same("ref") || tag.same("sref") || tag.same("mutref") || tag.same("array") || tag.same("block") || tag.same("blockr") || tag.same("uninit") {
+        return mirTypeContainsGhost(program, ghostSet, typeMap, genericMap, ts, at + 1, seen, depth - 1);
+    };
+    if tag.same("lref") || tag.same("lmutref") {
+        return mirTypeContainsGhost(program, ghostSet, typeMap, genericMap, ts, at + 2, seen, depth - 1);
+    };
+    if tag.same("tuple") {
+        n = numberAt(ts, at + 1);
+        if n <= 0 { return false; };
+        p = at + 2;
+        for i in 0..n {
+            if mirTypeContainsGhost(program, ghostSet, typeMap, genericMap, ts, p, seen, depth - 1) { return true; };
+            p = typeEnd(ts, p);
+        };
+        return false;
+    };
+    if tag.same("variant") {
+        vn = textAt(ts, at + 1);
+        own = mirVariantOwnerName(&vn);
+        ownBase = mirTypeBaseName(&own);
+        if HashSet::contains(ghostSet, &own) || HashSet::contains(ghostSet, &ownBase) { return true; };
+        if HashSet::contains(seen, &vn) { return false; };
+        seen.insert(clone(vn));
+        tIdx = typeMap.lookupIndex(&own);
+        matchVn = clone(vn);
+        if tIdx < 0 && own.contains("'") {
+            sOwn = stripLifetimeFromName(&own);
+            tIdx = typeMap.lookupIndex(&sOwn);
+            if tIdx >= 0 { matchVn = stripLifetimeFromName(&vn); };
+        };
+        if tIdx >= 0 {
+            recIdx = *typeMap.valueRefAt(tIdx);
+            if recIdx >= 0 && recIdx < size(&program.types) {
+                rts = &(*(&get(program.types, recIdx))).tokens;
+                if wordIs(rts, 0, "enum") {
+                    nVars = numberAt(rts, 2);
+                    vp = 3;
+                    if nVars > 0 {
+                        for vi in 0..nVars {
+                            if textStrAt(rts, vp).sameString(&matchVn) {
+                                for fd in monoFields(rts, vp + 2, numberAt(rts, vp + 1)) {
+                                    if mirTypeContainsGhost(program, ghostSet, typeMap, genericMap, &fd.tokens, 0, seen, depth - 1) { return true; };
+                                };
+                                return false;
+                            };
+                            vp = fieldsEnd(rts, vp + 1);
+                        };
+                    };
+                };
+            };
+            return false;
+        };
+        gIdx = genericMap.lookupIndex(&ownBase);
+        if gIdx >= 0 {
+            gRecIdx = *genericMap.valueRefAt(gIdx);
+            if gRecIdx >= 0 && gRecIdx < size(&program.generics) {
+                gts = &(*(&get(program.generics, gRecIdx))).tokens;
+                nP = numberAt(gts, 2);
+                if nP >= 0 && wordIs(gts, 0, "genericenum") {
+                    pos = monoLastColons(&vn);
+                    baseVn = clone(vn);
+                    if pos > 0 && pos < size(&vn.bytes) {
+                        suf = vn.slice(pos, size(&vn.bytes));
+                        baseVn = clone(ownBase).concat(&suf);
+                    };
+                    bodyAt = 3 + 2 * nP;
+                    nVars = numberAt(gts, bodyAt);
+                    vp = bodyAt + 1;
+                    if nVars > 0 {
+                        for vi in 0..nVars {
+                            if textStrAt(gts, vp).sameString(&baseVn) {
+                                for fd in monoFields(gts, vp + 2, numberAt(gts, vp + 1)) {
+                                    if mirTypeContainsGhost(program, ghostSet, typeMap, genericMap, &fd.tokens, 0, seen, depth - 1) { return true; };
+                                };
+                                return false;
+                            };
+                            vp = fieldsEnd(gts, vp + 1);
+                        };
+                    };
+                };
+            };
+        };
+        return false;
+    };
+    if tag.same("named") {
+        base = textAt(ts, at + 1);
+        n = numberAt(ts, at + 2);
+        inst = instanceNameAt(ts, at);
+        if HashSet::contains(ghostSet, &base) || HashSet::contains(ghostSet, &inst) { return true; };
+        if HashSet::contains(seen, &inst) { return false; };
+        seen.insert(clone(inst));
+        p = at + 3;
+        if n > 0 {
+            for i in 0..n {
+                if p >= 0 && p < size(ts) {
+                    if wordIs(ts, p, "type") {
+                        if mirTypeContainsGhost(program, ghostSet, typeMap, genericMap, ts, p + 1, seen, depth - 1) { return true; };
+                        p = typeEnd(ts, p + 1);
+                    } else {
+                        p = argEnd(ts, p);
+                    };
+                };
+            };
+        };
+        // Stdlib Drop containers and sealed non-Drop handles encapsulate private invariant/obligation proofs.
+        if isMirStdlibSealedHandle(ghostSet, &base, &inst) { return false; };
+        tIdx = typeMap.lookupIndex(&inst);
+        if tIdx < 0 && n <= 0 { tIdx = typeMap.lookupIndex(&base); };
+        if tIdx >= 0 {
+            recIdx = *typeMap.valueRefAt(tIdx);
+            if recIdx >= 0 && recIdx < size(&program.types) {
+                rts = &(*(&get(program.types, recIdx))).tokens;
+                if wordIs(rts, 0, "struct") {
+                    for fd in monoFields(rts, 3, numberAt(rts, 2)) {
+                        if mirTypeContainsGhost(program, ghostSet, typeMap, genericMap, &fd.tokens, 0, seen, depth - 1) { return true; };
+                    };
+                } else if wordIs(rts, 0, "enum") {
+                    vn = numberAt(rts, 2);
+                    vp = 3;
+                    if vn > 0 {
+                        for vi in 0..vn {
+                            for fd in monoFields(rts, vp + 2, numberAt(rts, vp + 1)) {
+                                if mirTypeContainsGhost(program, ghostSet, typeMap, genericMap, &fd.tokens, 0, seen, depth - 1) { return true; };
+                            };
+                            vp = fieldsEnd(rts, vp + 1);
+                        };
+                    };
+                };
+            };
+            return false;
+        };
+        gIdx = genericMap.lookupIndex(&base);
+        if gIdx >= 0 {
+            gRecIdx = *genericMap.valueRefAt(gIdx);
+            if gRecIdx >= 0 && gRecIdx < size(&program.generics) {
+                gts = &(*(&get(program.generics, gRecIdx))).tokens;
+                nP = numberAt(gts, 2);
+                if nP >= 0 {
+                    bodyAt = 3 + 2 * nP;
+                    if wordIs(gts, 0, "generic") || wordIs(gts, 0, "genericstruct") {
+                        for fd in monoFields(gts, bodyAt + 1, numberAt(gts, bodyAt)) {
+                            if mirTypeContainsGhost(program, ghostSet, typeMap, genericMap, &fd.tokens, 0, seen, depth - 1) { return true; };
+                        };
+                    } else if wordIs(gts, 0, "genericenum") {
+                        vn = numberAt(gts, bodyAt);
+                        vp = bodyAt + 1;
+                        if vn > 0 {
+                            for vi in 0..vn {
+                                for fd in monoFields(gts, vp + 2, numberAt(gts, vp + 1)) {
+                                    if mirTypeContainsGhost(program, ghostSet, typeMap, genericMap, &fd.tokens, 0, seen, depth - 1) { return true; };
+                                };
+                                vp = fieldsEnd(gts, vp + 1);
+                            };
+                        };
+                    };
+                };
+            };
+        };
+        return false;
+    };
+    return false;
+};
+
+fn checkOpaqueGhostInProg(
+    prog: &FullProgram,
+    opaqueBases: &HashSet<String>,
+    ghostSet: &HashSet<String>
+) -> String ~ {
+    let typeMap: HashMap<String, Int> = HashMap::withCapacity(size(&prog.types));
+    for ti in 0..size(&prog.types) {
+        r = &get(prog.types, ti);
+        typeMap.insert(clone((*r).name), ti);
+    };
+    let genericMap: HashMap<String, Int> = HashMap::withCapacity(size(&prog.generics));
+    for gi in 0..size(&prog.generics) {
+        g = &get(prog.generics, gi);
+        genericMap.insert(clone((*g).name), gi);
+    };
+    occs = initialNamed(prog);
+    for oi in 0..size(&occs) {
+        occ = &get(occs, oi);
+        ts = &(*occ).tokens;
+        if wordIs(ts, 0, "named") {
+            base = textAt(ts, 1);
+            if HashSet::contains(opaqueBases, &base) {
+                n = numberAt(ts, 2);
+                p = 3;
+                if n > 0 {
+                    for ai in 0..n {
+                        if p >= 0 && p < size(ts) {
+                            if wordIs(ts, p, "type") {
+                                let seen: HashSet<String> = HashSet::new();
+                                if mirTypeContainsGhost(prog, ghostSet, &typeMap, &genericMap, ts, p + 1, &mut seen, 64) {
+                                    argDisp = renderCopyType(ts, p + 1, false);
+                                    return String::fromStr("opaque type ").concat(&base).concatStr(" instantiated with ").concat(&argDisp).concatStr(", which is a ghost type and cannot instantiate an impl Trait producer");
+                                };
+                                p = typeEnd(ts, p + 1);
+                            } else {
+                                p = argEnd(ts, p);
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return String::new();
+};
+
+fn hasGenericFnMentioningOpaque(prog: &FullProgram, opaqueBases: &HashSet<String>) -> Bool ~ {
+    for fi in 0..size(&prog.functions) {
+        f = &get(prog.functions, fi);
+        if generic(f) {
+            retTs = monoReturn(f);
+            if wordIs(&retTs, 0, "named") {
+                rb = textAt(&retTs, 1);
+                if HashSet::contains(opaqueBases, &rb) { return true; };
+            };
+            locOccs = namedInLocals(f, []);
+            for li in 0..size(&locOccs) {
+                lo = &get(locOccs, li);
+                if wordIs(&(*lo).tokens, 0, "named") {
+                    lb = textAt(&(*lo).tokens, 1);
+                    if HashSet::contains(opaqueBases, &lb) { return true; };
+                };
+            };
+        };
+    };
+    return false;
+};
+
+fn checkOpaqueGhostInstantiations(prog: &FullProgram) -> String ~ {
+    let opaqueBases: HashSet<String> = HashSet::new();
+    for di in 0..size(&prog.defs) {
+        if defIsOpaque(&prog.defs, di) {
+            dn = &(*(&get(prog.defs, di))).canonicalName;
+            opaqueBases.insert(mirTypeBaseName(dn));
+        };
+    };
+    if opaqueBases.size() = 0 { return String::new(); };
+    let ghostSet: HashSet<String> = HashSet::new();
+    for gi in 0..size(&prog.ghostTypes) {
+        gn = &(*(&get(prog.ghostTypes, gi))).name;
+        ghostSet.insert(clone(*gn));
+        ghostSet.insert(mirTypeBaseName(gn));
+    };
+    for di in 0..size(&prog.defs) {
+        d = &get(prog.defs, di);
+        if (*d).isGhost && ((*d).kind = DefKind::Struct || (*d).kind = DefKind::Enum) {
+            ghostSet.insert(clone((*d).canonicalName));
+            ghostSet.insert(mirTypeBaseName(&(*d).canonicalName));
+        };
+    };
+    if ghostSet.size() = 0 { return String::new(); };
+    err1 = checkOpaqueGhostInProg(prog, &opaqueBases, &ghostSet);
+    if !err1.eqStr("") { return err1; };
+    if hasGenericFnMentioningOpaque(prog, &opaqueBases) {
+        monoP = monomorphizeForValidation(clone(*prog));
+        return checkOpaqueGhostInProg(&monoP, &opaqueBases, &ghostSet);
+    };
+    return String::new();
+};
 fn runFusedUnits(
     lines: &List<List<Token>>,
     at: Int,
@@ -98,6 +399,8 @@ fn fusedLinkReply(library: &HashSet<String>, recording: Bool, merged: FullProgra
     copies = makeCopiesWithPolicy(program, library, recording);
     dpCop = profEnd(String::fromStr("PROF:E0"), String::fromStr("link_copies"), &spCop);
     if !copies.error.eqStr("") { return "Validation failed: ".concatString(&copies.error); };
+    opErr = checkOpaqueGhostInstantiations(&copies.value);
+    if !opErr.eqStr("") { return "Validation failed: ".concatString(&opErr); };
     spRen = profStart(prof);
     printFull(&copies.value);
     dpRen = profEnd(String::fromStr("PROF:E0"), String::fromStr("link_render"), &spRen);
@@ -113,6 +416,8 @@ fn fusedLinkReplyPruned(library: &HashSet<String>, recording: Bool, merged: Full
     spPr = profStart(prof);
     pruned = pruneProgramWithRoots(copies.value, userFnRoots, userTypeRoots, false);
     dpPr = profEnd(String::fromStr("PROF:E0"), String::fromStr("link_prune"), &spPr);
+    opErrP = checkOpaqueGhostInstantiations(&pruned);
+    if !opErrP.eqStr("") { return "Validation failed: ".concatString(&opErrP); };
     spRen = profStart(prof);
     printFull(&pruned);
     dpRen = profEnd(String::fromStr("PROF:E0"), String::fromStr("link_render"), &spRen);
@@ -137,6 +442,8 @@ fn standaloneReply(lines: &List<List<Token>>) -> String ~ {
     if 2 + (n as Option::Some).value != size(lines) { return String::fromStr("the copies request has trailing data"); };
     copies = makeCopiesWithPolicy((parsed.out as Option::Some).value, &library, recording);
     if !copies.error.eqStr("") { return copies.error; };
+    opErrS = checkOpaqueGhostInstantiations(&copies.value);
+    if !opErrS.eqStr("") { return opErrS; };
     printFull(&copies.value);
     return String::new();
 };
@@ -227,6 +534,8 @@ fn runFusedUnitsDirect(
         spPr = profStart(prof);
         pruned = pruneProgramWithRoots(copies.value, &userFnRoots, &userTypeRoots, false);
         dpPr = profEnd(String::fromStr("PROF:E0"), String::fromStr("link_prune"), &spPr);
+        opErrD = checkOpaqueGhostInstantiations(&pruned);
+        if !opErrD.eqStr("") { return FusedLinkDirect { ok: false, error: "Validation failed: ".concatString(&opErrD), program: noFull() }; };
         return FusedLinkDirect { ok: true, error: String::new(), program: compactProgramArena(pruned) };
     };
     spCop2 = profStart(prof);
@@ -234,5 +543,7 @@ fn runFusedUnitsDirect(
     copies2 = makeCopiesWithPolicy(program2, &library, recording);
     dpCop2 = profEnd(String::fromStr("PROF:E0"), String::fromStr("link_copies"), &spCop2);
     if !copies2.error.eqStr("") { return FusedLinkDirect { ok: false, error: "Validation failed: ".concatString(&copies2.error), program: noFull() }; };
+    opErrD2 = checkOpaqueGhostInstantiations(&copies2.value);
+    if !opErrD2.eqStr("") { return FusedLinkDirect { ok: false, error: "Validation failed: ".concatString(&opErrD2), program: noFull() }; };
     return FusedLinkDirect { ok: true, error: String::new(), program: compactProgramArena(copies2.value) };
 };

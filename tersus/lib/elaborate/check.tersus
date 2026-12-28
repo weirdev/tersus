@@ -12,7 +12,7 @@ import elaborate::calls { assignVar, bindIn, bindInner, bodyFunction, coerce, he
 import elaborate::checkghost { checkGhostStmts, isGhostTy };
 import elaborate::core { baseNameOf, checkFieldType, checkFinite, checkType, ctorInfo, declareTypeWith, enforceFieldPrivacy, ensureInstance, firstPrivateField, holdsRef, noCtor, readField, registerCtors, unrefOf, fieldOf, isFieldPrivate, splitVariantName, typeCtors };
 import elaborate::expr { derefExpr, freshElementType, inferAssignLhs, inferExpected, inferExpr, packIndexFolds, derefProviderCall, derefTarget, variantView, unwrapVariantOwnerTy, emitVariantBuiltinValue, emitCtorValue, typed };
-import elaborate::opaque { checkOpaqueReturnFn, collectOpaqueFnNames, preRegisterOpaqueDefs, stmtMentionsAnyName, unwrapOpaqueAttrStmt };
+import elaborate::opaque { checkOpaqueReturnFn, collectOpaqueFnNames, flushDeferredInherentOpaques, preRegisterOpaqueDefs, registerFreeOpaqueFn, stmtMentionsAnyName, unwrapOpaqueAttrStmt };
 import elaborate::out { emit, emitIn, emitName, emitNames, emitProofs, emitStatements, emitType, emitTypes, emitVal, emitValidations, emitBuiltinCall, emitCall, emitVar };
 import elaborate::proofs { inferProof, rewriteOldStatements, synthesizeGhostReturnEnsures };
 import elaborate::records { codecTypeAt, codecTypesAt, exprOf, fieldCodecTypes, fieldNames, fromCodec, fromCodecs, isVar, listItems, nameText, namesText, nativeFn, nodeIn, signatureOf, superTraitRefs, varName, mentionsVariable, FlatArmView, flatArms, flatBindings };
@@ -31,7 +31,7 @@ fn isWhereWrappedTemplate(st: &St, s: Int) -> Bool ~ {
     if stmt is AstStatement::WhereDef {
         inner = stmtOf(st, (stmt as AstStatement::WhereDef).s);
         if inner is AstStatement::AttrDef { inner = stmtOf(st, (inner as AstStatement::AttrDef).s); };
-        return (inner is AstStatement::Assign) || (inner is AstStatement::BoundedDef);
+        return (inner is AstStatement::Assign) || (inner is AstStatement::BoundedDef) || (inner is AstStatement::OpaqueReturnDef);
     };
     return false;
 };
@@ -118,7 +118,7 @@ fn checkStatements(st: St, top: Bool, stmts: &List<Int>) -> St ~ {
     };
     for si in 0..size(stmts) {
         s = get(stmts, si);
-        if top && !st.trialRound && (size(&pendingOpaque) > 0 || size(&st.implHeaders.opaque.deferredImplBodies) > 0) {
+        if top && !st.trialRound && (size(&pendingOpaque) > 0 || size(&st.implHeaders.opaque.deferredImplBodies) > 0 || size(&st.implHeaders.opaque.deferredInherentOpaques) > 0) {
             uStmt = unwrapOpaqueAttrStmt(&st, s);
             isImpl = uStmt is AstStatement::ImplDef;
             isOpaque = uStmt is AstStatement::OpaqueReturnDef;
@@ -160,6 +160,12 @@ fn checkStatements(st: St, top: Bool, stmts: &List<Int>) -> St ~ {
                 if size(&pendingOpaque) > 0 {
                     (st, pendingOpaque, pendingOpaqueNames, opaqueVer) = refreshPendingOpaque(st, pendingOpaque, pendingOpaqueNames, opaqueVer);
                 };
+                if size(&st.implHeaders.opaque.deferredInherentOpaques) > 0 {
+                    (st, iOuts, iTys) = flushDeferredInherentOpaques(st);
+                    if st.status != 0 { return st; };
+                    for io in &iOuts { out.push(io); };
+                    for it in &iTys { types.push(it); };
+                };
                 if size(&st.implHeaders.opaque.deferredImplBodies) > 0 {
                     (st, fOuts, fTys) = flushDeferredImplBodies(st);
                     if st.status != 0 { return st; };
@@ -177,6 +183,15 @@ fn checkStatements(st: St, top: Bool, stmts: &List<Int>) -> St ~ {
         if st.status != 0 { return st; };
         for o in &st.outs { out.push(o); };
         for t in &st.te.types { types.push(t); };
+    };
+    if top && size(&st.implHeaders.opaque.deferredInherentOpaques) > 0 {
+        if size(&pendingOpaque) > 0 {
+            (st, pendingOpaque) = preRegisterOpaqueDefs(st, &pendingOpaque);
+        };
+        (st, iOutsEnd, iTysEnd) = flushDeferredInherentOpaques(st);
+        if st.status != 0 { return st; };
+        for io in &iOutsEnd { out.push(io); };
+        for it in &iTysEnd { types.push(it); };
     };
     if top && size(&st.implHeaders.opaque.deferredImplBodies) > 0 {
         if size(&pendingOpaque) > 0 {
@@ -383,7 +398,7 @@ fn checkItem(st: St, top: Bool, s: Int) -> St ~ {
     };
     if stmt is AstStatement::OpaqueReturnDef {
         od = stmt as AstStatement::OpaqueReturnDef;
-        return checkOpaqueReturnFn(st, top, od.bs, od.s);
+        return registerFreeOpaqueFn(st, top, od.bs, od.s, [], [], [], 0 - 1, 0 - 1);
     };
     if stmt is AstStatement::WhereDef {
         if !top { return fail(st, String::fromStr("Type error: where clauses can only be written on top-level declarations")); };
@@ -454,6 +469,26 @@ fn checkItem(st: St, top: Bool, s: Int) -> St ~ {
         if inner is AstStatement::BoundedDef {
             bd = inner as AstStatement::BoundedDef;
             inner2 = stmtOf(st, bd.s);
+            if inner2 is AstStatement::OpaqueReturnDef {
+                od2 = inner2 as AstStatement::OpaqueReturnDef;
+                st = boundsWithEqsOf(st, bd.bs);
+                if st.status != 0 { return st; };
+                boundsO = clone(st.boundsOut);
+                eqsO = clone(st.projEqsOut);
+                ceqsO = clone(st.constEqsOut);
+                outerABO = clone(st.activeBounds);
+                st.activeBounds = clone(boundsO);
+                st = wherePredsOf(st, wd.wh);
+                st.activeBounds = outerABO;
+                if st.status != 0 { return st; };
+                wBoundsO = clone(st.boundsOut);
+                for wb in &wBoundsO { boundsO.push(clone(wb)); };
+                for we in &st.projEqsOut { eqsO.push(clone(we)); };
+                for wc in &st.constEqsOut { ceqsO.push(clone(wc)); };
+                st = boundsNodeFromInfos(st, bd.bs, &wBoundsO);
+                mergedBsO = st.nid;
+                return registerFreeOpaqueFn(st, top, od2.bs, od2.s, boundsO, eqsO, ceqsO, mergedBsO, wd.wh);
+            };
             if inner2 is AstStatement::Assign {
                 a = inner2 as AstStatement::Assign;
                 v = functionValue(st, a.e);
@@ -489,6 +524,17 @@ fn checkItem(st: St, top: Bool, s: Int) -> St ~ {
                     stu11 = []; st.outs = stu11; stu12 = TE { node: 0 - 1, types: [] }; st.te = stu12; return st;
                 };
             };
+        };
+        if inner is AstStatement::OpaqueReturnDef {
+            odW = inner as AstStatement::OpaqueReturnDef;
+            st = wherePredsOf(st, wd.wh);
+            if st.status != 0 { return st; };
+            wBoundsO2 = clone(st.boundsOut);
+            wEqsO2 = clone(st.projEqsOut);
+            wConstEqsO2 = clone(st.constEqsOut);
+            st = boundsNodeFromInfos(st, 0 - 1, &wBoundsO2);
+            mergedBsO2 = st.nid;
+            return registerFreeOpaqueFn(st, top, odW.bs, odW.s, wBoundsO2, wEqsO2, wConstEqsO2, mergedBsO2, wd.wh);
         };
         if inner is AstStatement::Assign {
             a = inner as AstStatement::Assign;
@@ -532,6 +578,12 @@ fn checkItem(st: St, top: Bool, s: Int) -> St ~ {
     if stmt is AstStatement::BoundedDef {
         bd = stmt as AstStatement::BoundedDef;
         inner = stmtOf(st, bd.s);
+        if inner is AstStatement::OpaqueReturnDef {
+            odB = inner as AstStatement::OpaqueReturnDef;
+            st = boundsWithEqsOf(st, bd.bs);
+            if st.status != 0 { return st; };
+            return registerFreeOpaqueFn(st, top, odB.bs, odB.s, clone(st.boundsOut), clone(st.projEqsOut), clone(st.constEqsOut), bd.bs, 0 - 1);
+        };
         if inner is AstStatement::Assign {
             a = inner as AstStatement::Assign;
             v = functionValue(st, a.e);
@@ -1044,9 +1096,9 @@ fn checkStatementReturn(st: St, s: Int, e: Int) -> St ~ {
         };
         if st.implHeaders.opaque.retTy >= 0 {
             st.implHeaders.opaque.retCount = st.implHeaders.opaque.retCount + 1;
-            let emptyCtorArgs: List<Int> = [];
+            ctorArgsOpq = clone(st.implHeaders.opaque.retCarrierArgs);
             innerFields = [String::fromStr("$inner")];
-            st = emitCtorValue(st, clone(st.implHeaders.opaque.retCarrier), &emptyCtorArgs, &innerFields);
+            st = emitCtorValue(st, clone(st.implHeaders.opaque.retCarrier), &ctorArgsOpq, &innerFields);
             st = emitVal(st, st.nid);
             packCallee = st.nid;
             packArgs = [texpr.node];
@@ -2784,9 +2836,12 @@ fn checkFunction(st: St, name: &String, fs: FnSig, ins: Int, outs: Int, term: In
     if st.status != 0 { return st; };
     outerRet = st.ret;
     outerOpaqueCarrier = clone(st.implHeaders.opaque.retCarrier);
+    outerOpaqueCarrierArgs = clone(st.implHeaders.opaque.retCarrierArgs);
     outerOpaqueTy = st.implHeaders.opaque.retTy;
     outerOpaqueCount = st.implHeaders.opaque.retCount;
     st.implHeaders.opaque.retCarrier = String::new();
+    let emptyOpqFnArgs: List<Int> = [];
+    st.implHeaders.opaque.retCarrierArgs = emptyOpqFnArgs;
     st.implHeaders.opaque.retTy = 0 - 1;
     st.implHeaders.opaque.retCount = 0;
     paramScope = oneScope();
@@ -2866,7 +2921,7 @@ fn checkFunction(st: St, name: &String, fs: FnSig, ins: Int, outs: Int, term: In
     if size(realSizes) + size(types) > 0 {
         if st.templates.contains(name) || !bodyFunction(&st, name) { st.genericBodies.insert(clone(name), [bodyStart, size(st.tys)]); } else { st.genericNested.push(bodyStart); st.genericNested.push(size(st.tys)); };
     };
-    st.sizeScope = outerSizes; st.typeScope = outerTypes; st.regionScope = outerRegions; st.paramLifetimes = outerParamLifetimes; st.pendingLtOutlives = outerPendingLt; st.pendingTyOutlives = outerPendingTy; st.currentRegion = outerRegion; st.activeLocals = outerActive; st.withTargets = outerWithTargets; st.withLocals = outerWithLocals; st.escapedLocals = outerEscaped; st.current = outerCurrent; st.ret = outerRet; st.implHeaders.opaque.retCarrier = outerOpaqueCarrier; st.implHeaders.opaque.retTy = outerOpaqueTy; st.implHeaders.opaque.retCount = outerOpaqueCount; st.scopes = outerScopes; st.oldParams = outerOldParams; st.readOnly = outerReadOnly; st.mutParams = outerMut; st.writes = outerWrites; st.aliasNames = outerAliasNames; st.aliasPlaces = outerAliasPlaces; st.resultFrom = outerResultFrom; st.params = outerParams; st.originNames = outerOriginNames; st.originRoots = outerOriginRoots; st.pack = outerPack; st.packType = outerPackType; st.packLent = outerPackLent; st.packTuples = outerPackTuples; st.packIndexNames = outerPackIndexNames; st.packIndexTypes = outerPackIndexTypes; st.packElements = outerPackElements; st.packElementTexts = outerPackElementTexts;
+    st.sizeScope = outerSizes; st.typeScope = outerTypes; st.regionScope = outerRegions; st.paramLifetimes = outerParamLifetimes; st.pendingLtOutlives = outerPendingLt; st.pendingTyOutlives = outerPendingTy; st.currentRegion = outerRegion; st.activeLocals = outerActive; st.withTargets = outerWithTargets; st.withLocals = outerWithLocals; st.escapedLocals = outerEscaped; st.current = outerCurrent; st.ret = outerRet; st.implHeaders.opaque.retCarrier = outerOpaqueCarrier; st.implHeaders.opaque.retCarrierArgs = outerOpaqueCarrierArgs; st.implHeaders.opaque.retTy = outerOpaqueTy; st.implHeaders.opaque.retCount = outerOpaqueCount; st.scopes = outerScopes; st.oldParams = outerOldParams; st.readOnly = outerReadOnly; st.mutParams = outerMut; st.writes = outerWrites; st.aliasNames = outerAliasNames; st.aliasPlaces = outerAliasPlaces; st.resultFrom = outerResultFrom; st.params = outerParams; st.originNames = outerOriginNames; st.originRoots = outerOriginRoots; st.pack = outerPack; st.packType = outerPackType; st.packLent = outerPackLent; st.packTuples = outerPackTuples; st.packIndexNames = outerPackIndexNames; st.packIndexTypes = outerPackIndexTypes; st.packElements = outerPackElements; st.packElementTexts = outerPackElementTexts;
     stu58 = [insNode, outsNode, termNode, bodyTE.node]; st.outs = stu58; st.te = bodyTE; st.names = from; return st;
 };
 fn proofExpression(st: &St, e: Int) -> Bool ~ {

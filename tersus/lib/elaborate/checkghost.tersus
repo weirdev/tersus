@@ -5,7 +5,7 @@ import elaborate::calls { headKey, scopeLookup };
 import elaborate::check { functionValue, indexOfByte, stmtOf };
 import elaborate::records { codecTypeAt, exprOf, listItems, nameText, nodeIn };
 import elaborate::refs { derefRoot };
-import elaborate::state { St, TyKind, instanceName, nth, protocolName, resolve, tyAt };
+import elaborate::state { St, TyKind, instanceName, isNonTypeKind, kindOf, nth, protocolName, resolve, tyAt };
 import elaborate::traits { implSpecsOf, pairKey };
 
 fn isGhostTyAt(st: &St, t: Int, depth: Int) -> Bool ~ {
@@ -52,6 +52,99 @@ fn isGhostTyAt(st: &St, t: Int, depth: Int) -> Bool ~ {
 };
 fn isGhostTy(st: &St, t: Int) -> Bool ~ {
     return isGhostTyAt(st, t, 0);
+};
+fn isStdlibSealedHandle(st: &St, base: &String, inst: &String) -> Bool ~ {
+    return base.startsWith("std$")
+        && !HashSet::contains(&st.ghostTypes, base)
+        && !HashSet::contains(&st.ghostTypes, inst);
+};
+fn tyContainsGhostGo(st: &St, t0: Int, seen: &mut HashSet<String>, depth: Int) -> Bool writes(seen) ~ {
+    if t0 < 0 { return false; };
+    if depth <= 0 { return true; };
+    t = resolve(st, t0);
+    if t < 0 || t >= size(&st.tys) { return false; };
+    x = &get(st.tys, t);
+    k = (*x).kind;
+    if k = TyKind::Ref || k = TyKind::MutRef || k = TyKind::Array || k = TyKind::Block || k = TyKind::Uninit {
+        if size(&(*x).args) > 0 { return tyContainsGhostGo(st, get(&(*x).args, 0), seen, depth - 1); };
+        return false;
+    };
+    if k = TyKind::Tuple || k = TyKind::Closure {
+        for i in 0..size(&(*x).args) {
+            if i < size(&(*x).args) && tyContainsGhostGo(st, get(&(*x).args, i), seen, depth - 1) { return true; };
+        };
+        return false;
+    };
+    if k = TyKind::Variant {
+        cIdx = st.ctors.lookupIndex(&(*x).name);
+        if cIdx >= 0 && cIdx < st.ctors.size() {
+            ci = st.ctors.valueRefAt(cIdx);
+            if HashSet::contains(&st.ghostTypes, &(*ci).owner) { return true; };
+            if HashSet::contains(seen, &(*x).name) { return false; };
+            seen.insert(clone((*x).name));
+            for fi in 0..size(&(*ci).types) {
+                if fi < size(&(*ci).types) && tyContainsGhostGo(st, get(&(*ci).types, fi), seen, depth - 1) { return true; };
+            };
+        };
+        return false;
+    };
+    if k = TyKind::Named {
+        base = &(*x).name;
+        inst = instanceName(st, t);
+        if HashSet::contains(&st.ghostTypes, base) || HashSet::contains(&st.ghostTypes, &inst) { return true; };
+        if HashSet::contains(seen, &inst) { return false; };
+        seen.insert(clone(inst));
+        for ai in 0..size(&(*x).args) {
+            if ai < size(&(*x).args) {
+                a = get(&(*x).args, ai);
+                if !isNonTypeKind(kindOf(st, a)) && tyContainsGhostGo(st, a, seen, depth - 1) { return true; };
+            };
+        };
+        // Stdlib Drop containers and sealed non-Drop handles encapsulate private invariant/obligation proofs.
+        if isStdlibSealedHandle(st, base, &inst) { return false; };
+        tIdx = st.types.lookupIndex(&inst);
+        if tIdx < 0 && size(&(*x).args) = 0 { tIdx = st.types.lookupIndex(base); };
+        if tIdx >= 0 && tIdx < st.types.size() {
+            vNames = st.types.valueRefAt(tIdx);
+            for vi in 0..size(vNames) {
+                if vi < size(vNames) {
+                    vn = &get(*vNames, vi);
+                    cIdx = st.ctors.lookupIndex(vn);
+                    if cIdx >= 0 && cIdx < st.ctors.size() {
+                        fts = &(*st.ctors.valueRefAt(cIdx)).types;
+                        for fi in 0..size(fts) {
+                            if fi < size(fts) && tyContainsGhostGo(st, get(*fts, fi), seen, depth - 1) { return true; };
+                        };
+                    };
+                };
+            };
+        } else {
+            gIdx = st.generics.lookupIndex(base);
+            if gIdx >= 0 && gIdx < st.generics.size() {
+                g = st.generics.valueRefAt(gIdx);
+                if (*g).isEnum {
+                    for vi in 0..size(&(*g).variantFieldTypes) {
+                        if vi < size(&(*g).variantFieldTypes) {
+                            vfts = &get((*g).variantFieldTypes, vi);
+                            for fi in 0..size(vfts) {
+                                if fi < size(vfts) && tyContainsGhostGo(st, get(*vfts, fi), seen, depth - 1) { return true; };
+                            };
+                        };
+                    };
+                } else {
+                    for fi in 0..size(&(*g).types) {
+                        if fi < size(&(*g).types) && tyContainsGhostGo(st, get(&(*g).types, fi), seen, depth - 1) { return true; };
+                    };
+                };
+            };
+        };
+        return false;
+    };
+    return false;
+};
+fn tyContainsGhost(st: &St, t: Int) -> Bool ~ {
+    seen = HashSet::new();
+    return tyContainsGhostGo(st, t, &mut seen, 64);
 };
 fn isImpureGhostKey(k: &String) -> Bool ~ {
     p = astPrimFromWord(k);

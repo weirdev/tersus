@@ -9866,6 +9866,9 @@ fn packListHas(xs: &List<String>, x: &String) -> Bool ~ {
     return false;
 };
 fn functStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
+    return functStatementWith(sourceText, st, !st.hasSelf);
+};
+fn functStatementWith(sourceText: &lex::LexedSource, st: St, allowOpaqueReturn: Bool) -> Res<Int> ~ {
     k = eatKind(sourceText, st, lex::TokenKind::KwFn); Res { st: resultPartskState, out: resultPartskOk } = k;
     s = resultPartskState;
     v = parseVariable(sourceText, s); Res { st: resultPartsvState, out: resultPartsvOk } = v;
@@ -9928,7 +9931,7 @@ fn functStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     allSizes = clone(sizes);
     for p in implSizes { allSizes.push(clone(p)); };
     s = St { typeParams: clone(allTypes), ..s };
-    h = functHeaderWithOpts(sourceText, s, s.hasSelf, !s.hasSelf); Res { st: resultPartshState, out: resultPartshOk } = h;
+    h = functHeaderWithOpts(sourceText, s, s.hasSelf, allowOpaqueReturn); Res { st: resultPartshState, out: resultPartshOk } = h;
     if resultPartshOk is Option::None { return Res<Int> { st: resultPartshState, out: Option::None }; };
     resultPartshValue = (resultPartshOk as Option::Some).value;
     s = resultPartshState;
@@ -9976,18 +9979,40 @@ fn functStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     allNames = clone(resultPartshValue.names);
     allTypesList = clone(resultPartshValue.types);
     for sz in allSizes { if !isRegionParamName(&sz) && !isLifetimeParamName(&sz) { allNames.push(clone(sz)); allTypesList.push(Type::TInt); }; };
+    hasFroms = size(&resultPartshValue.froms) > 0;
     header2 = HeaderOut { names: allNames, types: allTypesList, ret: resultPartshValue.ret, opaqueBounds: clone(resultPartshValue.opaqueBounds), ins: resultPartshValue.ins, outs: resultPartshValue.outs, writes: resultPartshValue.writes, froms: resultPartshValue.froms };
     assign = functAssignFull(s, var, header2, resultPartstermValue, resultPartsbodyValue, allSizes, allTypes); Res { st: resultPartsassignState, out: resultPartsassignOk } = assign;
     if resultPartsassignOk is Option::None { return Res<Int> { st: resultPartsassignState, out: resultPartsassignOk }; };
     resultPartsassignValue = (resultPartsassignOk as Option::Some).value;
     s = resultPartsassignState;
+    wrappedStmt = resultPartsassignValue;
     if size(&resultPartshValue.opaqueBounds) > 0 {
-        if size(&allTypes) > 0 || size(&allSizes) > 0 || size(&fnWhereIds) > 0 {
-            return fail(s, String::fromStr("generic functions returning impl Trait are not yet supported"));
+        if size(&packName.bytes) > 0 {
+            return fail(s, String::fromStr("variadic functions cannot return impl Trait"));
+        };
+        for tp in &allTypes {
+            if isPackName(tp) {
+                return fail(s, String::fromStr("variadic functions cannot return impl Trait"));
+            };
+        };
+        for sz in &allSizes {
+            if isLifetimeParamName(sz) {
+                return fail(s, String::fromStr("functions returning impl Trait cannot have explicit lifetime parameters"));
+            };
+            if isRegionParamName(sz) {
+                return fail(s, String::fromStr("functions returning impl Trait cannot have region or allocator parameters"));
+            };
+        };
+        if hasFroms {
+            return fail(s, String::fromStr("functions returning impl Trait cannot return a borrowed reference (remove from)"));
         };
         obl = boundsList(s, &resultPartshValue.opaqueBounds); Res { st: oblState, out: oblOk } = obl;
         if oblOk is Option::None { return Res<Int> { st: oblState, out: Option::None }; };
-        return stmtNode(oblState, AstStatement::OpaqueReturnDef { bs: (oblOk as Option::Some).value, s: resultPartsassignValue });
+        opSt = stmtNode(oblState, AstStatement::OpaqueReturnDef { bs: (oblOk as Option::Some).value, s: resultPartsassignValue });
+        Res { st: opState, out: opOk } = opSt;
+        if opOk is Option::None { return Res<Int> { st: opState, out: Option::None }; };
+        s = opState;
+        wrappedStmt = (opOk as Option::Some).value;
     };
     olFnR = genParamOutlivesPreds(s, &gps); Res { st: olFnS, out: olFnO } = olFnR;
     if olFnO is Option::None { return Res<Int> { st: olFnS, out: Option::None }; };
@@ -9995,7 +10020,7 @@ fn functStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     for olP in (olFnO as Option::Some).value { fnWhereIds.push(olP); };
     hasBounds = false;
     for gp in gps { if size(gp.boundTraits) > 0 { hasBounds = true; }; };
-    if !hasBounds && size(packName.bytes) = 0 { return wrapWithWhere(s, &fnWhereIds, resultPartsassignValue); };
+    if !hasBounds && size(packName.bytes) = 0 { return wrapWithWhere(s, &fnWhereIds, wrappedStmt); };
     bIds = boundsNodes(s, gps); Res { st: resultPartsbIdsState, out: resultPartsbIdsOk } = bIds;
     if resultPartsbIdsOk is Option::None { return Res<Int> { st: resultPartsbIdsState, out: Option::None }; };
     resultPartsbIdsValue = (resultPartsbIdsOk as Option::Some).value;
@@ -10003,7 +10028,7 @@ fn functStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     bl = boundsList(s, resultPartsbIdsValue); Res { st: resultPartsblState, out: resultPartsblOk } = bl;
     if resultPartsblOk is Option::None { return Res<Int> { st: resultPartsblState, out: resultPartsblOk }; };
     resultPartsblValue = (resultPartsblOk as Option::Some).value;
-    bd = stmtNode(resultPartsblState, AstStatement::BoundedDef { bs: resultPartsblValue, s: resultPartsassignValue });
+    bd = stmtNode(resultPartsblState, AstStatement::BoundedDef { bs: resultPartsblValue, s: wrappedStmt });
     Res { st: bdState, out: bdOk } = bd;
     if bdOk is Option::None { return Res<Int> { st: bdState, out: Option::None }; };
     return wrapWithWhere(bdState, &fnWhereIds, (bdOk as Option::Some).value);
@@ -10532,8 +10557,10 @@ fn implStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
                 isConstMethod = true;
                 s.pos = s.pos + 1;
             };
+            isAsyncMethod = false;
             if atKind(sourceText, &s, lex::TokenKind::KwAsync) {
                 if !atKindAt(sourceText, &s, 1, lex::TokenKind::KwFn) { return fail(s, String::fromStr("async can only be written before fn")); };
+                isAsyncMethod = true;
                 s.pos = s.pos + 1;
                 aa = makeAsyncAttr(s); Res { st: aaState, out: aaOk } = aa;
                 if aaOk is Option::None { return Res<Int> { st: aaState, out: Option::None }; };
@@ -10551,6 +10578,11 @@ fn implStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
             if resultPartsdOk is Option::None { return Res<Int> { st: resultPartsdState, out: Option::None }; };
             resultPartsdValue = (resultPartsdOk as Option::Some).value;
             s = resultPartsdState;
+            if stmtIsOpaqueReturn(&s, resultPartsdValue) {
+                if isAsyncMethod { return fail(s, String::fromStr("async fn cannot return impl Trait")); };
+                if isGhostMethod { return fail(s, String::fromStr("ghost fn cannot return impl Trait")); };
+                if isConstMethod { return fail(s, String::fromStr("const fn cannot return impl Trait")); };
+            };
             emittedMethod = resultPartsdValue;
             if size(methodAttrs) > 0 {
                 mal = attrsList(s, &methodAttrs); Res { st: malState, out: malOk } = mal;
@@ -10719,7 +10751,7 @@ fn renameImplStmt(st: St, id: Int, typeName: &String, hasTrait: Bool, trt: &Stri
     return Res<Int> { st: st, out: Option::Some { value: id } };
 };
 fn implFunction(sourceText: &lex::LexedSource, st: St, typeName: &String, hasTrait: Bool, trt: &String) -> Res<Int> ~ {
-    d = functStatement(sourceText, st); Res { st: resultPartsdState, out: resultPartsdOk } = d;
+    d = functStatementWith(sourceText, st, !hasTrait); Res { st: resultPartsdState, out: resultPartsdOk } = d;
     if resultPartsdOk is Option::None { return Res<Int> { st: resultPartsdState, out: resultPartsdOk }; };
     resultPartsdValue = (resultPartsdOk as Option::Some).value;
     return renameImplStmt(resultPartsdState, resultPartsdValue, typeName, hasTrait, trt);
