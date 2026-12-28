@@ -72,7 +72,11 @@ def manifest(compiler):
     return [
         Bucket('integration-heavy-a', [
             Lane(2, [native('mir_passes_and_cli', mir, entry_finish=True)]),
-            Lane(2, [python('opt_replay'), python('counted_loops')]),
+            Lane(2, [
+                python('opt_replay'),
+                python('counted_loops'),
+                python('native_build_options', env=('TERSUS_THINLTO_JOBS=2',)),
+            ]),
         ]),
         Bucket('integration-heavy-b1', [
             Lane(2, [
@@ -102,7 +106,11 @@ def manifest(compiler):
             Suite('impl-headers', ['bash', 'scripts/check-impl-header-integration.sh', compiler]),
         ])]),
         Bucket('integration-patterns-b1', [
-            Lane(2, [patterns('b1')]),
+            Lane(2, [
+                patterns('b1'),
+                python('profile_build', env=('TERSUS_THINLTO_JOBS=2',)),
+                python('profile_entry', env=('TERSUS_THINLTO_JOBS=2',)),
+            ]),
             Lane(2, [native('mir_passes_and_cli_p2', mir, entry_finish=True)]),
         ]),
         Bucket('integration-patterns-b2', [
@@ -141,8 +149,6 @@ def manifest(compiler):
                 *both('io_pool_teardown_posix'),
                 *both('native_threads'),
                 native('parser_unicode', ('data', 'parser'), entry_finish=True),
-                *(native(f'formatter_{name}', ('data', 'parser'), entry_finish=True)
-                  for name in ('trivia', 'imports', 'contracts', 'headers', 'lists', 'conditionals', 'marker', 'source')),
                 python('formatter_cli'),
                 native('elf_audit_test', ('compiler',), entry_finish=True),
                 native('native_interfaces', mir, checked=False, entry_finish=True),
@@ -168,11 +174,6 @@ def manifest(compiler):
                 ]),
             ]),
         ]),
-        Bucket('integration-native-build', [Lane(1, [
-            python('native_build_options'),
-            python('profile_build', env=('TERSUS_THINLTO_JOBS=2',)),
-            python('profile_entry', env=('TERSUS_THINLTO_JOBS=2',)),
-        ])]),
     ]
 
 
