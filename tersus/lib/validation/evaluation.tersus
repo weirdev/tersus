@@ -6,12 +6,22 @@ import validation::execution { firstRung };
 import validation::linear { linearEntails };
 import data::validator::validator { isFloatBuiltin, ApplicationTerm, ConstantKind, ConstantTerm, DifferenceFact, EqualityFact, ExecutionState, OrderFact, ValInt, ValidatorBuiltin, ValidatorContext, ValidatorFn, fnBuiltin, isBuiltinFn };
 import validation::model { FactIndex, IntegerLookup, Minted, ValueLookup };
-import validation::relations { hasDifferenceIn, hasOrderIn, intAt, leastClasses, sameIn, ufFind };
+import validation::relations { closedDisequality, hasDifferenceIn, hasOrderIn, intAt, leastClasses, sameIn, ufFind };
 import validation::validation { linkedWithin, nearApplications, nearFacts, rungFacts, termOfValue, valueNear };
 import validation::valint { viAdd, viAsSmall, viEq, viFloorDiv, viFloorMod, viGt, viIsNeg, viIsNonNeg, viIsPos, viIsSmall, viIsZero, viLt, viMul, viNeg, viNegOne, viOne, viSmall, viSub, viZero };
 
 // For result = base + offset, record both exact difference bounds.
-fn addOffsetFacts(context: ValidatorContext, result: Int, base: Int, offset: &ValInt) -> ValidatorContext {
+fn addOffsetFacts(context: ValidatorContext, result: Int, base: Int, offset: &ValInt) -> ValidatorContext [{ }] [{
+    affirm size(return.differences) = size(context.differences) + 2;
+    affirm get(return.differences, size(context.differences)).left = result;
+    affirm get(return.differences, size(context.differences)).right = base;
+    affirm get(return.differences, size(context.differences) + 1).left = base;
+    affirm get(return.differences, size(context.differences) + 1).right = result;
+    affirm size(return.equalities) = size(context.equalities);
+    affirm size(return.orders) = size(context.orders);
+    affirm size(return.constants) = size(context.constants);
+    affirm size(return.applications) = size(context.applications);
+}] {
     context.differences.push(DifferenceFact { left: result, right: base, bound: clone(offset) });
     context.differences.push(DifferenceFact { left: base, right: result, bound: viNeg(offset) });
     return context;
@@ -23,6 +33,43 @@ fn withZero(index: &FactIndex, seeds: List<Int>) -> List<Int> {
     zero = termOfValue(index, 0);
     if zero is ValueLookup::Found { seeds.push((zero as ValueLookup::Found).term); return seeds; };
     return seeds;
+};
+
+// Check 0 <= at and at <= boundTerm + upperDelta (e.g. upperDelta = -1 for 0 <= at < boundTerm).
+fn indexInLengthBounds(state: &ValidatorContext, index: &FactIndex, at: Int, boundTerm: Int, upperDelta: Int) -> Bool [{ affirm upperDelta >= -2; affirm upperDelta <= -1; }] [{ }] {
+    near = nearFacts(state, index, withZero(index, [at, boundTerm]));
+    classes = leastClasses(semanticFacts(near.equalities, near.applications, near.constants));
+    length = integerValueIn(classes, near.constants, boundTerm);
+    position = integerValueIn(classes, near.constants, at);
+    if length is IntegerLookup::Found && position is IntegerLookup::Found {
+        n = (length as IntegerLookup::Found).value;
+        i = (position as IntegerLookup::Found).value;
+        if upperDelta = -1 {
+            if viIsNonNeg(&i) && viLt(&i, &n) { return true; };
+        } else {
+            oneV = viOne();
+            nPrev = viSub(&n, &oneV);
+            if viIsNonNeg(&i) && viLt(&i, &nPrev) { return true; };
+        };
+    };
+    orders = refinedOrders(classes, constantOrders(near.orders, near.constants), near.different);
+    differences = constantDifferences(near.constants, comparisonDifferences(orders, near.differences));
+    below = hasDifferenceIn(classes, differences, at, boundTerm, upperDelta);
+    if below = false { below = linearEntails(near, at, boundTerm, upperDelta); };
+    if below && knownNonnegativeWith(near, signFacts(near), at) { return true; };
+    return false;
+};
+
+fn indexInListSizeBounds(state: &ValidatorContext, index: &FactIndex, list: Int, at: Int, upperDelta: Int) -> Bool [{ affirm upperDelta >= -2; affirm upperDelta <= -1; }] [{ }] {
+    sized = nearApplications(state, index, list);
+    for lengthApp in &sized.applications {
+        if isBuiltinFn(lengthApp.function, ValidatorBuiltin::Size) {
+            if size(lengthApp.arguments) = 1 && sized.terms.contains(get(lengthApp.arguments, 0)) {
+                if indexInLengthBounds(state, index, at, lengthApp.id, upperDelta) { return true; };
+            };
+        };
+    };
+    return false;
 };
 
 // A recorded read can be traced through a sequence operation when its index
@@ -46,12 +93,17 @@ fn readThroughSequence(context: ValidatorContext, index: &FactIndex, result: Int
             if moved = false && made.terms.contains(app.id) {
                 if isBuiltinFn(app.function, ValidatorBuiltin::NewArray) {
                     if size(app.arguments) = 2 {
-                        fact = EqualityFact { left: result, right: get(app.arguments, 1) };
-                        state.equalities.push(fact); return state;
+                        // Proof get carries no bounds check, so Get(NewArray(len, val), at) = val
+                        // only holds when 0 <= at < len (otherwise extensional empty arrays break soundness).
+                        if indexInLengthBounds(&state, index, at, get(app.arguments, 0), -1) {
+                            fact = EqualityFact { left: result, right: get(app.arguments, 1) };
+                            state.equalities.push(fact); return state;
+                        };
                     };
                 };
                 if isBuiltinFn(app.function, ValidatorBuiltin::Set) {
                     if size(app.arguments) = 3 {
+                        original = get(app.arguments, 0);
                         changed = get(app.arguments, 1);
                         near = nearFacts(state, index, [at, changed]);
                         classes = leastClasses(semanticFacts(near.equalities, near.applications, near.constants));
@@ -65,26 +117,21 @@ fn readThroughSequence(context: ValidatorContext, index: &FactIndex, result: Int
                             state = contextWithConstant(state, ConstantTerm { id: at, kind: ConstantKind::IntConst, value: clone((a as IntegerLookup::Found).value) });
                             atStated = true;
                         };
-                        if a is IntegerLookup::Found {
-                            if b is IntegerLookup::Found {
-                                if !viEq((a as IntegerLookup::Found).value, (b as IntegerLookup::Found).value) {
-                                    current = get(app.arguments, 0);
-                                    moved = true;
-                                };
+                        distinct = false;
+                        if a is IntegerLookup::Found && b is IntegerLookup::Found {
+                            if !viEq((a as IntegerLookup::Found).value, (b as IntegerLookup::Found).value) { distinct = true; };
+                        };
+                        if distinct = false {
+                            for d in near.different {
+                                if sameIn(classes, d.left, at) && sameIn(classes, d.right, changed) { distinct = true; };
+                                if sameIn(classes, d.left, changed) && sameIn(classes, d.right, at) { distinct = true; };
                             };
                         };
-                        if moved = false {
-                            distinct = false;
-                            for d in near.different {
-                                if sameIn(classes, d.left, at) {
-                                    if sameIn(classes, d.right, changed) { distinct = true; };
-                                };
-                                if sameIn(classes, d.left, changed) {
-                                    if sameIn(classes, d.right, at) { distinct = true; };
-                                };
-                            };
-                            if distinct {
-                                current = get(app.arguments, 0);
+                        if distinct {
+                            // Every valid Set(original, changed, val) has 0 <= changed < size(original),
+                            // so 0 <= at < changed implies 0 <= at < size(original) without chasing Size.
+                            if indexInLengthBounds(&state, index, at, changed, -1) || indexInListSizeBounds(&state, index, current, at, -1) || indexInListSizeBounds(&state, index, original, at, -1) {
+                                current = original;
                                 moved = true;
                             };
                         };
@@ -95,61 +142,9 @@ fn readThroughSequence(context: ValidatorContext, index: &FactIndex, result: Int
                         original = get(app.arguments, 0);
                         // Guard Pop identically to Push: proof get carries no bounds check, so
                         // Get(Pop(b), at) only steps to Get(b, at) when 0 <= at < size(Pop(b)).
-                        sizedCur = nearApplications(state, index, current);
-                        for lengthApp in &sizedCur.applications {
-                            if moved = false && isBuiltinFn(lengthApp.function, ValidatorBuiltin::Size) {
-                                if size(lengthApp.arguments) = 1 && sizedCur.terms.contains(get(lengthApp.arguments, 0)) {
-                                    near = nearFacts(state, index, withZero(index, [at, lengthApp.id]));
-                                    classes = leastClasses(semanticFacts(near.equalities, near.applications, near.constants));
-                                    length = integerValueIn(classes, near.constants, lengthApp.id);
-                                    position = integerValueIn(classes, near.constants, at);
-                                    if length is IntegerLookup::Found && position is IntegerLookup::Found {
-                                        n = (length as IntegerLookup::Found).value;
-                                        i = (position as IntegerLookup::Found).value;
-                                        if viIsNonNeg(&i) && viLt(&i, &n) { current = original; moved = true; };
-                                    };
-                                    if moved = false {
-                                        orders = refinedOrders(classes, constantOrders(near.orders, near.constants), near.different);
-                                        differences = constantDifferences(near.constants, comparisonDifferences(orders, near.differences));
-                                        below = hasDifferenceIn(classes, differences, at, lengthApp.id, -1);
-                                        if below = false { below = linearEntails(near, at, lengthApp.id, -1); };
-                                        if below && knownNonnegativeWith(near, signFacts(near), at) {
-                                            current = original;
-                                            moved = true;
-                                        };
-                                    };
-                                };
-                            };
-                        };
-                        if moved = false {
-                            sizedOrig = nearApplications(state, index, original);
-                            for lengthApp in &sizedOrig.applications {
-                                if moved = false && isBuiltinFn(lengthApp.function, ValidatorBuiltin::Size) {
-                                    if size(lengthApp.arguments) = 1 && sizedOrig.terms.contains(get(lengthApp.arguments, 0)) {
-                                        near = nearFacts(state, index, withZero(index, [at, lengthApp.id]));
-                                        classes = leastClasses(semanticFacts(near.equalities, near.applications, near.constants));
-                                        length = integerValueIn(classes, near.constants, lengthApp.id);
-                                        position = integerValueIn(classes, near.constants, at);
-                                        if length is IntegerLookup::Found && position is IntegerLookup::Found {
-                                            n = (length as IntegerLookup::Found).value;
-                                            i = (position as IntegerLookup::Found).value;
-                                            oneV = viOne();
-                                            nPrev = viSub(&n, &oneV);
-                                            if viIsNonNeg(&i) && viLt(&i, &nPrev) { current = original; moved = true; };
-                                        };
-                                        if moved = false {
-                                            orders = refinedOrders(classes, constantOrders(near.orders, near.constants), near.different);
-                                            differences = constantDifferences(near.constants, comparisonDifferences(orders, near.differences));
-                                            below = hasDifferenceIn(classes, differences, at, lengthApp.id, -2);
-                                            if below = false { below = linearEntails(near, at, lengthApp.id, -2); };
-                                            if below && knownNonnegativeWith(near, signFacts(near), at) {
-                                                current = original;
-                                                moved = true;
-                                            };
-                                        };
-                                    };
-                                };
-                            };
+                        if indexInListSizeBounds(&state, index, current, at, -1) || indexInListSizeBounds(&state, index, original, at, -2) {
+                            current = original;
+                            moved = true;
                         };
                     };
                 };
@@ -238,7 +233,55 @@ fn addSumOrders(context: ValidatorContext, index: &FactIndex, result: Int, a: In
     context.orders = facts;
     return context;
 };
-fn addScaleOrders(context: ValidatorContext, index: &FactIndex, result: Int, operand: Int, factor: &ValInt) -> ValidatorContext {
+fn pushOrderIf(facts: List<OrderFact>, cond: Bool, smaller: Int, greater: Int, strict: Bool) -> List<OrderFact> [{ }] [{
+    affirm cond = false => size(return) = size(facts);
+    affirm cond = true => size(return) = size(facts) + 1;
+    affirm size(return) >= size(facts);
+    affirm size(return) <= size(facts) + 1;
+}] {
+    if cond {
+        facts.push(OrderFact { smaller: smaller, greater: greater, strict: strict });
+        return facts;
+    };
+    return facts;
+};
+
+fn pushScaleOrders(facts: List<OrderFact>, z: Int, result: Int, operand: Int, factor: &ValInt, nonnegative: Bool, positive: Bool, nonpositive: Bool, negative: Bool) -> List<OrderFact> [{ }] [{
+    affirm viIsZero(factor) = true => size(return) = size(facts);
+    affirm size(return) >= size(facts);
+    affirm size(return) <= size(facts) + 8;
+}] {
+    if viIsZero(factor) { return facts; };
+    one = viOne();
+    if viIsPos(factor) {
+        facts = pushOrderIf(facts, nonnegative, z, result, false);
+        facts = pushOrderIf(facts, positive, z, result, true);
+        facts = pushOrderIf(facts, nonpositive, result, z, false);
+        facts = pushOrderIf(facts, negative, result, z, true);
+        if viGt(factor, &one) {
+            facts = pushOrderIf(facts, nonnegative, operand, result, false);
+            facts = pushOrderIf(facts, positive, operand, result, true);
+            facts = pushOrderIf(facts, nonpositive, result, operand, false);
+            facts = pushOrderIf(facts, negative, result, operand, true);
+            return facts;
+        };
+        return facts;
+    };
+    if viIsNeg(factor) {
+        facts = pushOrderIf(facts, nonnegative, result, z, false);
+        facts = pushOrderIf(facts, positive, result, z, true);
+        facts = pushOrderIf(facts, nonpositive, z, result, false);
+        facts = pushOrderIf(facts, negative, z, result, true);
+        facts = pushOrderIf(facts, nonnegative, result, operand, false);
+        facts = pushOrderIf(facts, positive, result, operand, true);
+        facts = pushOrderIf(facts, nonpositive, operand, result, false);
+        facts = pushOrderIf(facts, negative, operand, result, true);
+        return facts;
+    };
+    return facts;
+};
+
+fn addScaleOrders(context: ValidatorContext, index: &FactIndex, result: Int, operand: Int, factor: &ValInt) -> ValidatorContext [{ }] [{ }] {
     zero = termOfValue(index, 0);
     near = nearFacts(context, index, withZero(index, [operand]));
     z = 0;
@@ -252,29 +295,7 @@ fn addScaleOrders(context: ValidatorContext, index: &FactIndex, result: Int, ope
     nonpositive = hasOrderIn(equalitiesClasses, orders, operand, z, false);
     negative = hasOrderIn(equalitiesClasses, orders, operand, z, true);
     facts = mem::replace(&mut context.orders, []);
-    one = viOne();
-    if viIsPos(factor) {
-        if nonnegative { facts.push(OrderFact { smaller: z, greater: result, strict: false }); };
-        if positive { facts.push(OrderFact { smaller: z, greater: result, strict: true }); };
-        if nonpositive { facts.push(OrderFact { smaller: result, greater: z, strict: false }); };
-        if negative { facts.push(OrderFact { smaller: result, greater: z, strict: true }); };
-        if viGt(factor, &one) {
-            if nonnegative { facts.push(OrderFact { smaller: operand, greater: result, strict: false }); };
-            if positive { facts.push(OrderFact { smaller: operand, greater: result, strict: true }); };
-            if nonpositive { facts.push(OrderFact { smaller: result, greater: operand, strict: false }); };
-            if negative { facts.push(OrderFact { smaller: result, greater: operand, strict: true }); };
-        };
-    } else {
-        if nonnegative { facts.push(OrderFact { smaller: result, greater: z, strict: false }); };
-        if positive { facts.push(OrderFact { smaller: result, greater: z, strict: true }); };
-        if nonpositive { facts.push(OrderFact { smaller: z, greater: result, strict: false }); };
-        if negative { facts.push(OrderFact { smaller: z, greater: result, strict: true }); };
-        if nonnegative { facts.push(OrderFact { smaller: result, greater: operand, strict: false }); };
-        if positive { facts.push(OrderFact { smaller: result, greater: operand, strict: true }); };
-        if nonpositive { facts.push(OrderFact { smaller: operand, greater: result, strict: false }); };
-        if negative { facts.push(OrderFact { smaller: operand, greater: result, strict: true }); };
-    };
-    context.orders = facts;
+    context.orders = pushScaleOrders(facts, z, result, operand, factor, nonnegative, positive, nonpositive, negative);
     return context;
 };
 
@@ -314,7 +335,13 @@ fn termConstBounds(classes: &HashMap<Int, Int>, orders: &List<OrderFact>, consta
     };
     return TermBounds { hasLo: hasLo, lo: lo, hasHi: hasHi, hi: hi };
 };
-fn pushIntervalDiffs(diffs: List<DifferenceFact>, result: Int, z: Int, lo: &ValInt, hi: &ValInt) -> List<DifferenceFact> {
+fn pushIntervalDiffs(diffs: List<DifferenceFact>, result: Int, z: Int, lo: &ValInt, hi: &ValInt) -> List<DifferenceFact> [{ }] [{
+    affirm size(return) = size(diffs) + 2;
+    affirm get(return, size(diffs)).left = result;
+    affirm get(return, size(diffs)).right = z;
+    affirm get(return, size(diffs) + 1).left = z;
+    affirm get(return, size(diffs) + 1).right = result;
+}] {
     out = diffs;
     out.push(DifferenceFact { left: result, right: z, bound: clone(hi) });
     out.push(DifferenceFact { left: z, right: result, bound: viNeg(lo) });
@@ -347,6 +374,39 @@ fn addIntervalMulBounds(context: ValidatorContext, index: &FactIndex, result: In
     return context;
 };
 
+fn pushRemainderOrders(facts: List<OrderFact>, z: Int, result: Int, divisor: Int, positiveDivisor: Bool, negativeDivisor: Bool) -> List<OrderFact> [{ }] [{
+    affirm positiveDivisor = false => negativeDivisor = false => size(return) = size(facts);
+    affirm positiveDivisor = true => negativeDivisor = false => size(return) = size(facts) + 2;
+    affirm positiveDivisor = true => negativeDivisor = false => get(return, size(facts)).smaller = z;
+    affirm positiveDivisor = true => negativeDivisor = false => get(return, size(facts)).greater = result;
+    affirm positiveDivisor = true => negativeDivisor = false => get(return, size(facts)).strict = false;
+    affirm positiveDivisor = true => negativeDivisor = false => get(return, size(facts) + 1).smaller = result;
+    affirm positiveDivisor = true => negativeDivisor = false => get(return, size(facts) + 1).greater = divisor;
+    affirm positiveDivisor = true => negativeDivisor = false => get(return, size(facts) + 1).strict = true;
+    affirm positiveDivisor = false => negativeDivisor = true => size(return) = size(facts) + 2;
+    affirm positiveDivisor = false => negativeDivisor = true => get(return, size(facts)).smaller = result;
+    affirm positiveDivisor = false => negativeDivisor = true => get(return, size(facts)).greater = z;
+    affirm positiveDivisor = false => negativeDivisor = true => get(return, size(facts)).strict = false;
+    affirm positiveDivisor = false => negativeDivisor = true => get(return, size(facts) + 1).smaller = divisor;
+    affirm positiveDivisor = false => negativeDivisor = true => get(return, size(facts) + 1).greater = result;
+    affirm positiveDivisor = false => negativeDivisor = true => get(return, size(facts) + 1).strict = true;
+}] {
+    if !positiveDivisor {
+        if !negativeDivisor { return facts; };
+        facts.push(OrderFact { smaller: result, greater: z, strict: false });
+        facts.push(OrderFact { smaller: divisor, greater: result, strict: true });
+        return facts;
+    };
+    facts.push(OrderFact { smaller: z, greater: result, strict: false });
+    facts.push(OrderFact { smaller: result, greater: divisor, strict: true });
+    if negativeDivisor {
+        facts.push(OrderFact { smaller: result, greater: z, strict: false });
+        facts.push(OrderFact { smaller: divisor, greater: result, strict: true });
+        return facts;
+    };
+    return facts;
+};
+
 // Integer remainder has the sign of its divisor and is strictly inside its
 // magnitude, even when the dividend is symbolic.
 fn addRemainderOrders(context: ValidatorContext, index: &FactIndex, result: Int, divisor: Int) -> ValidatorContext {
@@ -361,22 +421,41 @@ fn addRemainderOrders(context: ValidatorContext, index: &FactIndex, result: Int,
     positiveDivisor = hasOrderIn(equalitiesClasses, orders, z, divisor, true);
     negativeDivisor = hasOrderIn(equalitiesClasses, orders, divisor, z, true);
     facts = mem::replace(&mut context.orders, []);
-    if positiveDivisor {
-        facts.push(OrderFact { smaller: z, greater: result, strict: false });
-        facts.push(OrderFact { smaller: result, greater: divisor, strict: true });
-    };
-    if negativeDivisor {
-        facts.push(OrderFact { smaller: result, greater: z, strict: false });
-        facts.push(OrderFact { smaller: divisor, greater: result, strict: true });
-    };
+    facts = pushRemainderOrders(facts, z, result, divisor, positiveDivisor, negativeDivisor);
     diffs = mem::replace(&mut context.differences, []);
-    bd = termConstBounds(&equalitiesClasses, &orders, &near.constants, divisor);
-    if bd.hasLo && bd.hasHi && !viIsPos(&bd.lo) && !viIsNeg(&bd.hi) {
-        diffs = pushIntervalDiffs(diffs, result, z, &bd.lo, &bd.hi);
+    nonzeroDivisor = positiveDivisor || negativeDivisor || closedDisequality(&equalitiesClasses, &orders, &near.different, divisor, z);
+    if nonzeroDivisor {
+        bd = termConstBounds(&equalitiesClasses, &orders, &near.constants, divisor);
+        if bd.hasLo && bd.hasHi && !viIsPos(&bd.lo) && !viIsNeg(&bd.hi) {
+            diffs = pushIntervalDiffs(diffs, result, z, &bd.lo, &bd.hi);
+        };
     };
     context.orders = facts;
     context.differences = diffs;
     return context;
+};
+
+fn pushDivisionOrders(facts: List<OrderFact>, z: Int, result: Int, dividend: Int, positiveDivisor: Bool, negativeDivisor: Bool, nonnegativeDividend: Bool, nonpositiveDividend: Bool) -> List<OrderFact> [{ }] [{
+    affirm positiveDivisor = false => negativeDivisor = false => size(return) = size(facts);
+    affirm size(return) >= size(facts);
+    affirm size(return) <= size(facts) + 6;
+}] {
+    if !positiveDivisor {
+        if !negativeDivisor { return facts; };
+        facts = pushOrderIf(facts, nonnegativeDividend, result, z, false);
+        facts = pushOrderIf(facts, nonpositiveDividend, z, result, false);
+        return facts;
+    };
+    facts = pushOrderIf(facts, nonnegativeDividend, z, result, false);
+    facts = pushOrderIf(facts, nonnegativeDividend, result, dividend, false);
+    facts = pushOrderIf(facts, nonpositiveDividend, dividend, result, false);
+    facts = pushOrderIf(facts, nonpositiveDividend, result, z, false);
+    if negativeDivisor {
+        facts = pushOrderIf(facts, nonnegativeDividend, result, z, false);
+        facts = pushOrderIf(facts, nonpositiveDividend, z, result, false);
+        return facts;
+    };
+    return facts;
 };
 
 // Integer division by a proved positive divisor stays between the dividend
@@ -396,15 +475,8 @@ fn addDivisionOrders(context: ValidatorContext, index: &FactIndex, result: Int, 
     nonpositiveDividend = hasOrderIn(equalitiesClasses, orders, dividend, z, false);
     facts = mem::replace(&mut context.orders, []);
     diffs = mem::replace(&mut context.differences, []);
+    facts = pushDivisionOrders(facts, z, result, dividend, positiveDivisor, negativeDivisor, nonnegativeDividend, nonpositiveDividend);
     if positiveDivisor {
-        if nonnegativeDividend {
-            facts.push(OrderFact { smaller: z, greater: result, strict: false });
-            facts.push(OrderFact { smaller: result, greater: dividend, strict: false });
-        };
-        if nonpositiveDividend {
-            facts.push(OrderFact { smaller: dividend, greater: result, strict: false });
-            facts.push(OrderFact { smaller: result, greater: z, strict: false });
-        };
         ba = termConstBounds(&equalitiesClasses, &orders, &near.constants, dividend);
         if ba.hasLo && ba.hasHi {
             loQ = if viIsNeg(&ba.lo) { ba.lo } else { viZero() };
@@ -413,8 +485,6 @@ fn addDivisionOrders(context: ValidatorContext, index: &FactIndex, result: Int, 
         };
     };
     if negativeDivisor {
-        if nonnegativeDividend { facts.push(OrderFact { smaller: result, greater: z, strict: false }); };
-        if nonpositiveDividend { facts.push(OrderFact { smaller: z, greater: result, strict: false }); };
         ba = termConstBounds(&equalitiesClasses, &orders, &near.constants, dividend);
         bb = termConstBounds(&equalitiesClasses, &orders, &near.constants, divisor);
         if ba.hasLo && ba.hasHi && bb.hasLo && bb.hasHi && viIsNeg(&bb.hi) && viIsNeg(&bb.lo) {
@@ -478,13 +548,26 @@ fn evalListSize(context: &ValidatorContext, classes: &HashMap<Int, Int>, list: I
             };
         };
     };
+    if isBuiltinFn(app.function, ValidatorBuiltin::Set) {
+        if depth <= 0 { return IntegerLookup::Missing; };
+        if size(app.arguments) = 3 { return evalListSize(context, classes, get(app.arguments, 0), depth - 1); };
+    };
     if isBuiltinFn(app.function, ValidatorBuiltin::NewArray) {
         if depth <= 0 { return IntegerLookup::Missing; };
-        if size(app.arguments) = 2 { return evalTermValue(context, classes, get(app.arguments, 0), depth - 1); };
+        if size(app.arguments) = 2 {
+            lenRes = evalTermValue(context, classes, get(app.arguments, 0), depth - 1);
+            if lenRes is IntegerLookup::Found {
+                lv = (lenRes as IntegerLookup::Found).value;
+                if viIsNonNeg(&lv) { return IntegerLookup::Found { value: lv }; };
+            };
+        };
     };
     return IntegerLookup::Missing;
 };
-fn evalListGet(context: &ValidatorContext, classes: &HashMap<Int, Int>, list: Int, index: &ValInt, depth: Int) -> IntegerLookup [{ affirm depth >= 0; }] [{ }] shrinks 2 * depth + 1 {
+fn evalListGet(context: &ValidatorContext, classes: &HashMap<Int, Int>, list: Int, index: &ValInt, depth: Int) -> IntegerLookup [{ affirm depth >= 0; }] [{
+    affirm viIsNonNeg(index) = false => return is IntegerLookup::Missing;
+}] shrinks 2 * depth + 1 {
+    if !viIsNonNeg(index) { return IntegerLookup::Missing; };
     appOpt = evalApplication(context, list);
     if appOpt is Option::None { return IntegerLookup::Missing; };
     app = (appOpt as Option::Some).value;
@@ -508,14 +591,21 @@ fn evalListGet(context: &ValidatorContext, classes: &HashMap<Int, Int>, list: In
             innerSize = evalListSize(context, classes, get(app.arguments, 0), depth - 1);
             if innerSize is IntegerLookup::Found {
                 iv = (innerSize as IntegerLookup::Found).value;
-                if viEq(index, &iv) { return evalTermValue(context, classes, get(app.arguments, 1), depth - 1); };
-                if viLt(index, &iv) { return evalListGet(context, classes, get(app.arguments, 0), index, depth - 1); };
+                if viIsNonNeg(&iv) {
+                    if viEq(index, &iv) { return evalTermValue(context, classes, get(app.arguments, 1), depth - 1); };
+                    if viLt(index, &iv) { return evalListGet(context, classes, get(app.arguments, 0), index, depth - 1); };
+                };
             };
         };
     };
     if isBuiltinFn(app.function, ValidatorBuiltin::Set) {
         if depth <= 0 { return IntegerLookup::Missing; };
         if size(app.arguments) = 3 {
+            innerSize = evalListSize(context, classes, get(app.arguments, 0), depth - 1);
+            if innerSize is IntegerLookup::Found {
+                iv = (innerSize as IntegerLookup::Found).value;
+                if !viLt(index, &iv) { return IntegerLookup::Missing; };
+            };
             changed = evalTermValue(context, classes, get(app.arguments, 1), depth - 1);
             if changed is IntegerLookup::Found {
                 cv = (changed as IntegerLookup::Found).value;
@@ -640,6 +730,48 @@ fn recordEvaluatedSizeIn(state: ExecutionState, index: &FactIndex, near: &Valida
     };
     return state;
 };
+fn pushBitAndOrders(orders: List<OrderFact>, z: Int, result: Int, a: Int, b: Int, nonnegA: Bool, nonnegB: Bool) -> List<OrderFact> [{ }] [{
+    affirm nonnegA = false => nonnegB = false => size(return) = size(orders);
+    affirm nonnegA = true => nonnegB = false => size(return) = size(orders) + 2;
+    affirm nonnegA = true => nonnegB = false => get(return, size(orders)).smaller = z;
+    affirm nonnegA = true => nonnegB = false => get(return, size(orders)).greater = result;
+    affirm nonnegA = true => nonnegB = false => get(return, size(orders)).strict = false;
+    affirm nonnegA = true => nonnegB = false => get(return, size(orders) + 1).smaller = result;
+    affirm nonnegA = true => nonnegB = false => get(return, size(orders) + 1).greater = a;
+    affirm nonnegA = true => nonnegB = false => get(return, size(orders) + 1).strict = false;
+    affirm nonnegA = false => nonnegB = true => size(return) = size(orders) + 2;
+    affirm nonnegA = false => nonnegB = true => get(return, size(orders)).smaller = z;
+    affirm nonnegA = false => nonnegB = true => get(return, size(orders)).greater = result;
+    affirm nonnegA = false => nonnegB = true => get(return, size(orders)).strict = false;
+    affirm nonnegA = false => nonnegB = true => get(return, size(orders) + 1).smaller = result;
+    affirm nonnegA = false => nonnegB = true => get(return, size(orders) + 1).greater = b;
+    affirm nonnegA = false => nonnegB = true => get(return, size(orders) + 1).strict = false;
+    affirm nonnegA = true => nonnegB = true => size(return) = size(orders) + 3;
+    affirm nonnegA = true => nonnegB = true => get(return, size(orders)).smaller = z;
+    affirm nonnegA = true => nonnegB = true => get(return, size(orders)).greater = result;
+    affirm nonnegA = true => nonnegB = true => get(return, size(orders)).strict = false;
+    affirm nonnegA = true => nonnegB = true => get(return, size(orders) + 1).smaller = result;
+    affirm nonnegA = true => nonnegB = true => get(return, size(orders) + 1).greater = a;
+    affirm nonnegA = true => nonnegB = true => get(return, size(orders) + 1).strict = false;
+    affirm nonnegA = true => nonnegB = true => get(return, size(orders) + 2).smaller = result;
+    affirm nonnegA = true => nonnegB = true => get(return, size(orders) + 2).greater = b;
+    affirm nonnegA = true => nonnegB = true => get(return, size(orders) + 2).strict = false;
+}] {
+    if !nonnegA {
+        if !nonnegB { return orders; };
+        orders.push(OrderFact { smaller: z, greater: result, strict: false });
+        orders.push(OrderFact { smaller: result, greater: b, strict: false });
+        return orders;
+    };
+    orders.push(OrderFact { smaller: z, greater: result, strict: false });
+    orders.push(OrderFact { smaller: result, greater: a, strict: false });
+    if nonnegB {
+        orders.push(OrderFact { smaller: result, greater: b, strict: false });
+        return orders;
+    };
+    return orders;
+};
+
 fn bitAndBounds(context: ValidatorContext, index: &FactIndex, result: Int, a: Int, b: Int) -> ValidatorContext {
     zero = termOfValue(index, 0);
     if !(zero is ValueLookup::Found) { return context; };
@@ -648,11 +780,70 @@ fn bitAndBounds(context: ValidatorContext, index: &FactIndex, result: Int, a: In
     signs = signFacts(&near);
     nonnegativeA = knownNonnegativeWith(&near, &signs, a);
     nonnegativeB = knownNonnegativeWith(&near, &signs, b);
-    if !nonnegativeA && !nonnegativeB { return context; };
-    context.orders.push(OrderFact { smaller: z, greater: result, strict: false });
-    if nonnegativeA { context.orders.push(OrderFact { smaller: result, greater: a, strict: false }); };
-    if nonnegativeB { context.orders.push(OrderFact { smaller: result, greater: b, strict: false }); };
+    prev = mem::replace(&mut context.orders, []);
+    context.orders = pushBitAndOrders(prev, z, result, a, b, nonnegativeA, nonnegativeB);
     return context;
+};
+
+// Erased mathematical soundness lemmas for arithmetic, bitwise/shift, signed overflow, and sequence rules.
+ghost fn lemmaDivModSound(a: Int, d: Int) -> Int [{
+    affirm d != 0;
+    affirm a >= -9223372036854775807;
+}] [{
+    affirm d > 0 => a % d >= 0;
+    affirm d > 0 => a % d < d;
+    affirm d < 0 => a % d <= 0;
+    affirm d < 0 => a % d > d;
+    affirm a >= 0 => a < 8 => a % 8 = a;
+    affirm d > 0 => a >= 0 => a / d >= 0;
+    affirm d > 0 => a >= 0 => a / d <= a;
+    affirm d > 0 => a <= 0 => a / d <= 0;
+    affirm d > 0 => a <= 0 => a / d >= a;
+    affirm d < 0 => a >= 0 => a / d <= 0;
+    affirm d < 0 => a <= 0 => a / d >= 0;
+}] {
+    return 0;
+};
+
+ghost fn lemmaBitAndSound(a: Int, b: Int) -> Int [{ }] [{
+    affirm a >= 0 => intrinsic::bitAnd(a, b) >= 0;
+    affirm a >= 0 => intrinsic::bitAnd(a, b) <= a;
+    affirm b >= 0 => intrinsic::bitAnd(a, b) >= 0;
+    affirm b >= 0 => intrinsic::bitAnd(a, b) <= b;
+}] {
+    return 0;
+};
+
+ghost fn lemmaSignedOverflowBounds(a: Int, b: Int) -> Int [{ }] [{
+    affirm b > 0 => a <= 9223372036854775807 - b => a + b <= 9223372036854775807;
+    affirm b < 0 => a >= -9223372036854775808 - b => a + b >= -9223372036854775808;
+    affirm b > 0 => a >= -9223372036854775808 + b => a - b >= -9223372036854775808;
+    affirm b < 0 => a <= 9223372036854775807 + b => a - b <= 9223372036854775807;
+    affirm a > -9223372036854775808 => 0 - a <= 9223372036854775807;
+}] {
+    return 0;
+};
+
+ghost fn lemmaSequenceRewriteAxioms(s: List<Int>, i: Int, j: Int, v: Int) -> Int [{
+    affirm i >= 0;
+    affirm i < size(s);
+    affirm j >= 0;
+    affirm j < size(s);
+    affirm i != j;
+}] [{
+    affirm return = 0;
+}] {
+    origLen = size(&s);
+    origJ = get(&s, j);
+    s.set(i, v);
+    affirm size(s) = origLen;
+    affirm get(s, i) = v;
+    affirm get(s, j) = origJ;
+    s.push(v);
+    affirm size(s) = origLen + 1;
+    affirm get(s, origLen) = v;
+    affirm get(s, j) = origJ;
+    return 0;
 };
 
 fn builtinFacts(context: ValidatorContext, index: &FactIndex, function: ValidatorFn, result: Int, args: &List<Int>) -> ValidatorContext {
@@ -733,18 +924,17 @@ fn builtinFacts(context: ValidatorContext, index: &FactIndex, function: Validato
         bv = valueNear(context, index, b);
         if bv is IntegerLookup::Found {
             divisor = (bv as IntegerLookup::Found).value;
+            if viIsZero(&divisor) { return context; };
             if viEq(&divisor, &one) {
                 context.equalities.push(EqualityFact { left: result, right: a }); return context;
             };
-            if !viIsZero(&divisor) {
-                av = valueNear(context, index, a);
-                if av is IntegerLookup::Found {
-                    dividend = (av as IntegerLookup::Found).value;
-                    constant = ConstantTerm { id: result, kind: ConstantKind::IntConst, value: viFloorDiv(&dividend, &divisor) };
-                    context.constants.push(constant); return context;
-                };
-                return addDivisionOrders(context, index, result, a, b);
+            av = valueNear(context, index, a);
+            if av is IntegerLookup::Found {
+                dividend = (av as IntegerLookup::Found).value;
+                constant = ConstantTerm { id: result, kind: ConstantKind::IntConst, value: viFloorDiv(&dividend, &divisor) };
+                context.constants.push(constant); return context;
             };
+            return addDivisionOrders(context, index, result, a, b);
         };
         return addDivisionOrders(context, index, result, a, b);
     };
@@ -752,15 +942,14 @@ fn builtinFacts(context: ValidatorContext, index: &FactIndex, function: Validato
         bv = valueNear(context, index, b);
         if bv is IntegerLookup::Found {
             divisor = (bv as IntegerLookup::Found).value;
-            if !viIsZero(&divisor) {
-                av = valueNear(context, index, a);
-                if av is IntegerLookup::Found {
-                    dividend = (av as IntegerLookup::Found).value;
-                    constant = ConstantTerm { id: result, kind: ConstantKind::IntConst, value: viFloorMod(&dividend, &divisor) };
-                    context.constants.push(constant); return context;
-                };
-                return addRemainderOrders(context, index, result, b);
+            if viIsZero(&divisor) { return context; };
+            av = valueNear(context, index, a);
+            if av is IntegerLookup::Found {
+                dividend = (av as IntegerLookup::Found).value;
+                constant = ConstantTerm { id: result, kind: ConstantKind::IntConst, value: viFloorMod(&dividend, &divisor) };
+                context.constants.push(constant); return context;
             };
+            return addRemainderOrders(context, index, result, b);
         };
         return addRemainderOrders(context, index, result, b);
     };

@@ -3,7 +3,7 @@ import validation::differences { canonicalDifferences, canonicalHasDifference };
 import validation::evaluation { addSumOrders, builtinFacts };
 import validation::execution { assumeBooleanFact, assumeRelation, existingApplication, localGoal, matchedTemplateLimit, saturationInstanceLimit };
 import validation::joins { constantTermWithValue, freshAlloc };
-import data::validator::validator { ApplicationTerm, DisequalityFact, ExecutionState, ForallTemplate, TemplateNodeKind, TermAllocator, ValidatorBuiltin, ValidatorContext, ValidatorFn, ValidatorRelation, emptyValidatorContext, fnBuiltin, isBuiltinFn };
+import data::validator::validator { ApplicationTerm, DisequalityFact, ExecutionState, ForallTemplate, TemplateNode, TemplateNodeKind, TermAllocator, ValidatorBuiltin, ValidatorContext, ValidatorFn, ValidatorRelation, emptyValidatorContext, fnBuiltin, isBuiltinFn };
 import validation::model { BlockedGuard, ClosedFacts, DoneKey, Instantiated, IntegerLookup, NodeTerms, RoundResult, SatInstance, SatProof, SatWork, Saturated, Saturation, StateTerm, TermRelation, ValueLookup };
 import validation::relations { boolAt, containsValue, emptyIntMap, equalityRepresentatives, intAt, representativeOf };
 import validation::state { booleanCheck, resolveValue };
@@ -39,18 +39,130 @@ fn keyDone(keys: &List<DoneKey>, closed: &ClosedFacts, kind: Int, owner: Int, in
     return false;
 };
 
-fn templateDepends(template: &ForallTemplate) -> List<Bool> {
-    result = [];
-    for nodePosition in 0..size(template.nodes) {
-        node = get(template.nodes, nodePosition);
-        d = false;
-        if node.kind is TemplateNodeKind::Index { d = true; };
-        if node.kind is TemplateNodeKind::Call {
-            for aPosition in 0..size(node.arguments) {
-                a = get(node.arguments, aPosition);
-                if a >= 0 && a < size(result) { if get(result, a) { d = true; }; };
-            };
-        };
+struct GuardCheckResult { pub failing: Int, pub passed: Int, pub missing: TermRelation };
+
+fn templateRelationsInBounds(template: &ForallTemplate) -> Bool [{ }] [{
+    affirm return = true => template.body.left >= 0;
+    affirm return = true => template.body.left < size(template.nodes);
+    affirm return = true => template.body.right >= 0;
+    affirm return = true => template.body.right < size(template.nodes);
+    affirm forall g where return = true, g >= 0, g < size(template.guards): get(template.guards, g).left >= 0;
+    affirm forall g where return = true, g >= 0, g < size(template.guards): get(template.guards, g).left < size(template.nodes);
+    affirm forall g where return = true, g >= 0, g < size(template.guards): get(template.guards, g).right >= 0;
+    affirm forall g where return = true, g >= 0, g < size(template.guards): get(template.guards, g).right < size(template.nodes);
+}] {
+    n = size(template.nodes);
+    if template.body.left < 0 || template.body.left >= n { return false; };
+    if template.body.right < 0 || template.body.right >= n { return false; };
+    for g in 0..size(template.guards) [{
+        affirm g >= 0;
+        affirm g <= size(template.guards);
+        affirm forall j in 0..g: get(template.guards, j).left >= 0;
+        affirm forall j in 0..g: get(template.guards, j).left < n;
+        affirm forall j in 0..g: get(template.guards, j).right >= 0;
+        affirm forall j in 0..g: get(template.guards, j).right < n;
+    }] {
+        gr = get(template.guards, g);
+        if gr.left < 0 || gr.left >= n || gr.right < 0 || gr.right >= n { return false; };
+    };
+    return true;
+};
+
+fn firstBadCallArg(node: &TemplateNode, pos: Int) -> Int [{ }] [{
+    affirm return >= 0 - 1;
+    affirm return <= size(node.arguments);
+    affirm pos < 0 => return = 0 - 1;
+    affirm return = 0 - 1 => pos < 0;
+    affirm return >= 0 => pos >= 0;
+    affirm forall a where return = size(node.arguments), node.kind is TemplateNodeKind::Call, a >= 0, a < size(node.arguments): get(node.arguments, a) >= 0;
+    affirm forall a where return = size(node.arguments), node.kind is TemplateNodeKind::Call, a >= 0, a < size(node.arguments): get(node.arguments, a) < pos;
+}] {
+    if pos < 0 { return 0 - 1; };
+    if !(node.kind is TemplateNodeKind::Call) { return size(node.arguments); };
+    for a in 0..size(node.arguments) [{
+        affirm a >= 0;
+        affirm a <= size(node.arguments);
+        affirm forall j in 0..a: get(node.arguments, j) >= 0;
+        affirm forall j in 0..a: get(node.arguments, j) < pos;
+    }] {
+        arg = get(node.arguments, a);
+        if arg < 0 || arg >= pos { return a; };
+    };
+    return size(node.arguments);
+};
+
+fn templateWellFormed(template: &ForallTemplate) -> Bool [{ }] [{
+    affirm return = true => template.body.left >= 0;
+    affirm return = true => template.body.left < size(template.nodes);
+    affirm return = true => template.body.right >= 0;
+    affirm return = true => template.body.right < size(template.nodes);
+    affirm forall g where return = true, g >= 0, g < size(template.guards): get(template.guards, g).left >= 0;
+    affirm forall g where return = true, g >= 0, g < size(template.guards): get(template.guards, g).left < size(template.nodes);
+    affirm forall g where return = true, g >= 0, g < size(template.guards): get(template.guards, g).right >= 0;
+    affirm forall g where return = true, g >= 0, g < size(template.guards): get(template.guards, g).right < size(template.nodes);
+    affirm forall i where return = true, i >= 0, i < size(template.nodes): firstBadCallArg(get(template.nodes, i), i) = size(get(template.nodes, i).arguments);
+}] {
+    for i in 0..size(template.nodes) [{
+        affirm i >= 0;
+        affirm i <= size(template.nodes);
+        affirm forall j in 0..i: firstBadCallArg(get(template.nodes, j), j) = size(get(template.nodes, j).arguments);
+    }] {
+        node = get(template.nodes, i);
+        if firstBadCallArg(node, i) != size(node.arguments) { return false; };
+    };
+    if !templateRelationsInBounds(template) { return false; };
+    return true;
+};
+
+fn nodeKindTag(node: &TemplateNode) -> Int [{ }] [{
+    affirm return >= 0;
+    affirm return <= 2;
+    affirm return = 0 => node.kind is TemplateNodeKind::Index;
+    affirm return = 1 => node.kind is TemplateNodeKind::Value;
+    affirm return = 2 => node.kind is TemplateNodeKind::Call;
+    affirm node.kind is TemplateNodeKind::Index => return = 0;
+    affirm node.kind is TemplateNodeKind::Value => return = 1;
+    affirm node.kind is TemplateNodeKind::Call => return = 2;
+}] {
+    match node.kind {
+        TemplateNodeKind::Index => { return 0; },
+        TemplateNodeKind::Value => { return 1; },
+        TemplateNodeKind::Call => { return 2; },
+    };
+};
+
+fn callNodeDepends(node: &TemplateNode, prev: &List<Bool>) -> Bool [{ }] [{ }] {
+    for aPosition in 0..size(node.arguments) {
+        a = get(node.arguments, aPosition);
+        if a >= 0 && a < size(prev) { if get(prev, a) { return true; }; };
+    };
+    return false;
+};
+
+fn nodeDepends(node: &TemplateNode, prev: &List<Bool>) -> Bool [{ }] [{
+    affirm nodeKindTag(node) = 0 => return = true;
+    affirm nodeKindTag(node) = 1 => return = false;
+}] {
+    k = nodeKindTag(node);
+    if k = 0 { return true; };
+    if k = 1 { return false; };
+    return callNodeDepends(node, prev);
+};
+
+fn templateDepends(template: &ForallTemplate) -> List<Bool> [{ }] [{
+    affirm size(return) = size(template.nodes);
+    affirm forall i where i >= 0, i < size(template.nodes), nodeKindTag(get(template.nodes, i)) = 0: get(return, i) = true;
+    affirm forall i where i >= 0, i < size(template.nodes), nodeKindTag(get(template.nodes, i)) = 1: get(return, i) = false;
+}] {
+    let result: List<Bool> = [];
+    for nodePosition in 0..size(template.nodes) [{
+        affirm nodePosition >= 0;
+        affirm nodePosition <= size(template.nodes);
+        affirm size(result) = nodePosition;
+        affirm forall j where j >= 0, j < nodePosition, nodeKindTag(get(template.nodes, j)) = 0: get(result, j) = true;
+        affirm forall j where j >= 0, j < nodePosition, nodeKindTag(get(template.nodes, j)) = 1: get(result, j) = false;
+    }] {
+        d = nodeDepends(get(template.nodes, nodePosition), &result);
         result.push(d);
     };
     return result;
@@ -72,40 +184,157 @@ fn applicationTerm(given: &ExecutionState, function: ValidatorFn, args: List<Int
     return StateTerm { state: state, term: next, created: true, alloc: nextAlloc };
 };
 
-fn templateTerms(state: &ExecutionState, template: &ForallTemplate, index: Int, given: &List<Int>, depends: &List<Bool>, dependent: Bool, alloc: TermAllocator, births: &HashMap<Int, Int>, generation: Int) -> NodeTerms {
+struct EvalNodeOut { pub state: ExecutionState, pub term: Int, pub found: Bool, pub alloc: TermAllocator, pub births: HashMap<Int, Int> };
+
+fn evalTemplateNode(current: ExecutionState, template: &ForallTemplate, i: Int, index: Int, given: &List<Int>, depends: &List<Bool>, dependent: Bool, terms: &List<Int>, found0: Bool, counter: TermAllocator, born: HashMap<Int, Int>, generation: Int) -> EvalNodeOut [{
+    affirm i >= 0;
+    affirm i < size(template.nodes);
+    affirm size(depends) = size(template.nodes);
+    affirm size(terms) = i;
+    affirm dependent = true => size(given) = size(template.nodes);
+}] [{
+    affirm dependent = true => get(depends, i) = false => return.term = get(given, i);
+    affirm dependent = true => get(depends, i) = true => nodeKindTag(get(template.nodes, i)) = 0 => return.term = index;
+}] {
+    node = get(template.nodes, i);
+    dep = get(depends, i);
+    if dep != dependent {
+        if dependent {
+            return EvalNodeOut { state: current, term: get(given, i), found: found0, alloc: counter, births: born };
+        };
+        return EvalNodeOut { state: current, term: 0, found: found0, alloc: counter, births: born };
+    };
+    k = nodeKindTag(node);
+    if k = 0 {
+        return EvalNodeOut { state: current, term: index, found: found0, alloc: counter, births: born };
+    };
+    if k = 1 {
+        v = resolveValue(&current, node.value);
+        if v is ValueLookup::Found {
+            return EvalNodeOut { state: current, term: (v as ValueLookup::Found).term, found: found0, alloc: counter, births: born };
+        };
+        return EvalNodeOut { state: current, term: 0, found: false, alloc: counter, births: born };
+    };
+    if (node.kind is TemplateNodeKind::Call) && found0 {
+        found = found0;
+        args = [];
+        for a in node.arguments { if a >= 0 && a < size(terms) { args.push(get(terms, a)); } else { found = false; }; };
+        if found {
+            made = applicationTerm(&current, node.function, args, counter);
+            if made.created { born.insert(made.term, generation); };
+            return EvalNodeOut { state: made.state, term: made.term, found: true, alloc: made.alloc, births: born };
+        };
+        return EvalNodeOut { state: current, term: 0, found: false, alloc: counter, births: born };
+    };
+    return EvalNodeOut { state: current, term: 0, found: found0, alloc: counter, births: born };
+};
+
+fn templateTerms(state: &ExecutionState, template: &ForallTemplate, index: Int, given: &List<Int>, depends: &List<Bool>, dependent: Bool, alloc: TermAllocator, births: &HashMap<Int, Int>, generation: Int) -> NodeTerms [{
+    affirm size(depends) = size(template.nodes);
+    affirm dependent = true => size(given) = size(template.nodes);
+}] [{
+    affirm size(return.terms) = size(template.nodes);
+    affirm forall i where dependent = true, i >= 0, i < size(template.nodes), get(depends, i) = false: get(return.terms, i) = get(given, i);
+    affirm forall i where dependent = true, i >= 0, i < size(template.nodes), get(depends, i) = true, nodeKindTag(get(template.nodes, i)) = 0: get(return.terms, i) = index;
+}] {
     current = clone(state);
     counter = alloc;
     born = clone(births);
-    terms = [];
+    let terms: List<Int> = [];
     found = true;
-    for i in 0..size(template.nodes) {
-        node = get(template.nodes, i);
-        term = 0;
-        if boolAt(depends, i, false) = dependent {
-            if node.kind is TemplateNodeKind::Index { term = index; };
-            if node.kind is TemplateNodeKind::Value {
-                v = resolveValue(current, node.value);
-                if v is ValueLookup::Found { term = (v as ValueLookup::Found).term; } else { found = false; };
-            };
-            if (node.kind is TemplateNodeKind::Call) && found {
-                args = [];
-                for a in node.arguments { if a >= 0 && a < size(terms) { args.push(get(terms, a)); } else { found = false; }; };
-                if found {
-                    made = applicationTerm(current, node.function, args, counter);
-                    current = made.state;
-                    counter = made.alloc;
-                    term = made.term;
-                    if made.created { born.insert(term, generation); };
-                };
-            };
-        } else {
-            if dependent {
-                if i < size(given) { term = get(given, i); } else { found = false; };
-            };
-        };
+    for i in 0..size(template.nodes) [{
+        affirm i >= 0;
+        affirm i <= size(template.nodes);
+        affirm size(terms) = i;
+        affirm forall j where dependent = true, j >= 0, j < i, get(depends, j) = false: get(terms, j) = get(given, j);
+        affirm forall j where dependent = true, j >= 0, j < i, get(depends, j) = true, nodeKindTag(get(template.nodes, j)) = 0: get(terms, j) = index;
+    }] {
+        EvalNodeOut { state: nextState, term: term, found: nextFound, alloc: nextAlloc, births: nextBorn } = evalTemplateNode(current, template, i, index, given, depends, dependent, &terms, found, counter, born, generation);
+        current = nextState;
+        found = nextFound;
+        counter = nextAlloc;
+        born = nextBorn;
         terms.push(term);
     };
     return NodeTerms { state: current, terms: terms, found: found, alloc: counter, births: born };
+};
+
+fn checkInstanceGuards(closed: &ClosedFacts, guards: &List<TermRelation>) -> GuardCheckResult [{ }] [{
+    affirm return.failing >= 0;
+    affirm return.failing <= 2;
+    affirm return.passed >= 0;
+    affirm return.passed <= size(guards);
+    affirm return.failing = 0 => return.passed = size(guards);
+    affirm return.passed = size(guards) => return.failing = 0;
+    affirm return.passed < size(guards) => return.failing >= 1;
+}] {
+    failing = 0;
+    passed = 0;
+    missing = TermRelation { relation: ValidatorRelation::Equal, left: 0, right: 0 };
+    for i in 0..size(guards) [{
+        affirm i >= 0;
+        affirm i <= size(guards);
+        affirm failing >= 0;
+        affirm failing <= 2;
+        affirm passed >= 0;
+        affirm passed <= i;
+        affirm failing = 0 => passed = i;
+        affirm passed = i => failing = 0;
+    }] {
+        if failing = 0 {
+            gr = get(guards, i);
+            if closedHoldsRel(closed, gr) {
+                passed = passed + 1;
+            } else {
+                failing = 1;
+                missing = clone(gr);
+            };
+        } else if failing = 1 {
+            gr = get(guards, i);
+            if !closedHoldsRel(closed, gr) {
+                failing = 2;
+            };
+        };
+    };
+    return GuardCheckResult { failing: failing, passed: passed, missing: missing };
+};
+
+fn rangeFactInstance(kind: Int, owner: Int, k: Int, lo: Int, rangeIndex: Int, hi: Int, lhsRead: Int, rhsRead: Int) -> SatInstance [{ }] [{
+    affirm size(return.guards) = 2;
+    affirm get(return.guards, 0).relation is ValidatorRelation::AtMost;
+    affirm get(return.guards, 0).left = lo;
+    affirm get(return.guards, 0).right = rangeIndex;
+    affirm get(return.guards, 1).relation is ValidatorRelation::Less;
+    affirm get(return.guards, 1).left = rangeIndex;
+    affirm get(return.guards, 1).right = hi;
+    affirm return.body.relation is ValidatorRelation::Equal;
+    affirm return.body.left = lhsRead;
+    affirm return.body.right = rhsRead;
+}] {
+    guards = [TermRelation { relation: ValidatorRelation::AtMost, left: lo, right: rangeIndex }, TermRelation { relation: ValidatorRelation::Less, left: rangeIndex, right: hi }];
+    return SatInstance { key: DoneKey { kind: kind, owner: owner, index: k }, guards: guards, body: TermRelation { relation: ValidatorRelation::Equal, left: lhsRead, right: rhsRead } };
+};
+
+fn frameInstance(owner: Int, k: Int, zeroTerm: Int, sizeTerm: Int, isSet: Bool, setIdx: Int, lhsRead: Int, rhsRead: Int) -> SatInstance [{ }] [{
+    affirm isSet = false => size(return.guards) = 2;
+    affirm isSet = true => size(return.guards) = 3;
+    affirm size(return.guards) >= 2;
+    affirm get(return.guards, 0).relation is ValidatorRelation::AtMost;
+    affirm get(return.guards, 0).left = zeroTerm;
+    affirm get(return.guards, 0).right = k;
+    affirm get(return.guards, 1).relation is ValidatorRelation::Less;
+    affirm get(return.guards, 1).left = k;
+    affirm get(return.guards, 1).right = sizeTerm;
+    affirm isSet = true => get(return.guards, 2).relation is ValidatorRelation::Different;
+    affirm isSet = true => get(return.guards, 2).left = k;
+    affirm isSet = true => get(return.guards, 2).right = setIdx;
+    affirm return.body.relation is ValidatorRelation::Equal;
+    affirm return.body.left = lhsRead;
+    affirm return.body.right = rhsRead;
+}] {
+    guards = [TermRelation { relation: ValidatorRelation::AtMost, left: zeroTerm, right: k }, TermRelation { relation: ValidatorRelation::Less, left: k, right: sizeTerm }];
+    if isSet { guards.push(TermRelation { relation: ValidatorRelation::Different, left: k, right: setIdx }); };
+    return SatInstance { key: DoneKey { kind: 1, owner: owner, index: k }, guards: guards, body: TermRelation { relation: ValidatorRelation::Equal, left: lhsRead, right: rhsRead } };
 };
 
 fn saturationRound(given: &Saturation, alloc0: TermAllocator) -> RoundResult {
@@ -139,15 +368,9 @@ fn saturationRound(given: &Saturation, alloc0: TermAllocator) -> RoundResult {
     blocked = noBlocked();
     for instPosition in 0..size(instances) {
         inst = get(instances, instPosition);
-        failing = 0;
-        missing = TermRelation { relation: ValidatorRelation::Equal, left: 0, right: 0 };
-        for grPosition in 0..size(inst.guards) {
-            gr = get(inst.guards, grPosition);
-            if failing < 2 {
-                if closedHolds(closed, gr.relation, gr.left, gr.right) = false { failing = failing + 1; missing = clone(gr); };
-            };
-        };
-        if failing = 0 {
+        gc = checkInstanceGuards(&closed, &inst.guards);
+        if gc.failing = 0 {
+            affirm gc.passed = size(inst.guards);
             context = assumeRelation(context, inst.body.relation, inst.body.left, inst.body.right);
             if inst.body.relation is ValidatorRelation::Equal {
                 facts = indexFacts(noFactIndex(), context);
@@ -156,9 +379,9 @@ fn saturationRound(given: &Saturation, alloc0: TermAllocator) -> RoundResult {
             done.push(clone(inst.key));
             accepted = accepted + 1;
         };
-        if failing = 1 && missing.left != missing.right {
-            if sameClass(closed, missing.left, missing.right) = false {
-                blocked.push(BlockedGuard { relation: missing.relation, left: missing.left, right: missing.right, index: inst.key.index });
+        if gc.failing = 1 && gc.missing.left != gc.missing.right {
+            if sameClass(closed, gc.missing.left, gc.missing.right) = false {
+                blocked.push(BlockedGuard { relation: gc.missing.relation, left: gc.missing.left, right: gc.missing.right, index: inst.key.index });
             };
         };
     };
@@ -168,11 +391,33 @@ fn saturationRound(given: &Saturation, alloc0: TermAllocator) -> RoundResult {
     return RoundResult { saturation: next, accepted: accepted, instancesCapped: instancesCapped, templatesCapped: templatesCapped };
 };
 
-fn templateUsesIndex(template: &ForallTemplate, depends: &List<Bool>) -> Bool {
-    if boolAt(depends, template.body.left, false) || boolAt(depends, template.body.right, false) { return true; };
-    for grPosition in 0..size(template.guards) {
+fn depFlag(depends: &List<Bool>, idx: Int) -> Bool [{ }] [{
+    affirm return = false => idx >= 0 => idx < size(depends) => get(depends, idx) = false;
+}] {
+    if idx < 0 { return false; };
+    if idx >= size(depends) { return false; };
+    return get(depends, idx);
+};
+
+fn templateUsesIndex(template: &ForallTemplate, depends: &List<Bool>) -> Bool [{
+    affirm size(depends) = size(template.nodes);
+}] [{
+    affirm return = false => template.body.left >= 0 => template.body.left < size(depends) => get(depends, template.body.left) = false;
+    affirm return = false => template.body.right >= 0 => template.body.right < size(depends) => get(depends, template.body.right) = false;
+    affirm forall g where return = false, g >= 0, g < size(template.guards), get(template.guards, g).left >= 0, get(template.guards, g).left < size(depends): get(depends, get(template.guards, g).left) = false;
+    affirm forall g where return = false, g >= 0, g < size(template.guards), get(template.guards, g).right >= 0, get(template.guards, g).right < size(depends): get(depends, get(template.guards, g).right) = false;
+}] {
+    if depFlag(depends, template.body.left) { return true; };
+    if depFlag(depends, template.body.right) { return true; };
+    for grPosition in 0..size(template.guards) [{
+        affirm grPosition >= 0;
+        affirm grPosition <= size(template.guards);
+        affirm forall j where j >= 0, j < grPosition, get(template.guards, j).left >= 0, get(template.guards, j).left < size(depends): get(depends, get(template.guards, j).left) = false;
+        affirm forall j where j >= 0, j < grPosition, get(template.guards, j).right >= 0, get(template.guards, j).right < size(depends): get(depends, get(template.guards, j).right) = false;
+    }] {
         gr = get(template.guards, grPosition);
-        if boolAt(depends, gr.left, false) || boolAt(depends, gr.right, false) { return true; };
+        if depFlag(depends, gr.left) { return true; };
+        if depFlag(depends, gr.right) { return true; };
     };
     return false;
 };
@@ -202,42 +447,109 @@ fn guardReachableNodes(template: &ForallTemplate) -> List<Bool> {
     return reach;
 };
 
-fn buildTemplateInstance(template: &ForallTemplate, terms: &List<Int>, index: Int) -> SatInstance {
-    guards = [];
-    for grPosition in 0..size(template.guards) {
+fn buildTemplateInstance(template: &ForallTemplate, terms: &List<Int>, index: Int) -> SatInstance [{
+    affirm size(terms) = size(template.nodes);
+    affirm template.body.left >= 0;
+    affirm template.body.left < size(template.nodes);
+    affirm template.body.right >= 0;
+    affirm template.body.right < size(template.nodes);
+    affirm forall g in 0..size(template.guards): get(template.guards, g).left >= 0;
+    affirm forall g in 0..size(template.guards): get(template.guards, g).left < size(template.nodes);
+    affirm forall g in 0..size(template.guards): get(template.guards, g).right >= 0;
+    affirm forall g in 0..size(template.guards): get(template.guards, g).right < size(template.nodes);
+}] [{
+    affirm return.key.kind = 0;
+    affirm return.key.owner = template.id;
+    affirm return.key.index = index;
+    affirm size(return.guards) = size(template.guards);
+    affirm forall g in 0..size(template.guards): get(return.guards, g).relation === get(template.guards, g).relation;
+    affirm forall g in 0..size(template.guards): get(return.guards, g).left = get(terms, get(template.guards, g).left);
+    affirm forall g in 0..size(template.guards): get(return.guards, g).right = get(terms, get(template.guards, g).right);
+    affirm return.body.relation === template.body.relation;
+    affirm return.body.left = get(terms, template.body.left);
+    affirm return.body.right = get(terms, template.body.right);
+}] {
+    let guards: List<TermRelation> = [];
+    for grPosition in 0..size(template.guards) [{
+        affirm grPosition >= 0;
+        affirm grPosition <= size(template.guards);
+        affirm size(guards) = grPosition;
+        affirm forall j in 0..grPosition: get(guards, j).relation === get(template.guards, j).relation;
+        affirm forall j in 0..grPosition: get(guards, j).left = get(terms, get(template.guards, j).left);
+        affirm forall j in 0..grPosition: get(guards, j).right = get(terms, get(template.guards, j).right);
+    }] {
         gr = get(template.guards, grPosition);
-        guards.push(TermRelation { relation: gr.relation, left: intAt(terms, gr.left, 0), right: intAt(terms, gr.right, 0) });
+        guards.push(TermRelation { relation: gr.relation, left: get(terms, gr.left), right: get(terms, gr.right) });
     };
-    return SatInstance { key: DoneKey { kind: 0, owner: template.id, index: index }, guards: guards, body: TermRelation { relation: template.body.relation, left: intAt(terms, template.body.left, 0), right: intAt(terms, template.body.right, 0) } };
+    return SatInstance { key: DoneKey { kind: 0, owner: template.id, index: index }, guards: guards, body: TermRelation { relation: template.body.relation, left: get(terms, template.body.left), right: get(terms, template.body.right) } };
 };
 
-fn symTriggerIdxPos(template: &ForallTemplate, depends: &List<Bool>, args: &List<Int>) -> Int {
+fn symTriggerIdxPos(template: &ForallTemplate, depends: &List<Bool>, args: &List<Int>) -> Int [{
+    affirm size(depends) = size(template.nodes);
+}] [{
+    affirm return >= -1;
+    affirm return < size(args);
+    affirm return >= 0 => get(args, return) >= 0;
+    affirm return >= 0 => get(args, return) < size(template.nodes);
+    affirm return >= 0 => nodeKindTag(get(template.nodes, get(args, return))) = 0;
+    affirm forall j where return >= 0, j >= 0, j < size(args), j != return: get(args, j) >= 0;
+    affirm forall j where return >= 0, j >= 0, j < size(args), j != return: get(args, j) < size(depends);
+    affirm forall j where return >= 0, j >= 0, j < size(args), j != return: get(depends, get(args, j)) = false;
+}] {
     idxPos = -1;
-    for argPos in 0..size(args) {
+    for argPos in 0..size(args) [{
+        affirm argPos >= 0;
+        affirm argPos <= size(args);
+        affirm idxPos >= -1;
+        affirm idxPos < argPos;
+        affirm idxPos >= 0 => get(args, idxPos) >= 0;
+        affirm idxPos >= 0 => get(args, idxPos) < size(template.nodes);
+        affirm idxPos >= 0 => nodeKindTag(get(template.nodes, get(args, idxPos))) = 0;
+        affirm forall j where j >= 0, j < argPos, j != idxPos: get(args, j) >= 0;
+        affirm forall j where j >= 0, j < argPos, j != idxPos: get(args, j) < size(depends);
+        affirm forall j where j >= 0, j < argPos, j != idxPos: get(depends, get(args, j)) = false;
+    }] {
         argNode = get(args, argPos);
-        isIdx = argNode >= 0 && argNode < size(template.nodes) && (get(template.nodes, argNode).kind is TemplateNodeKind::Index);
-        if isIdx {
+        if argNode < 0 || argNode >= size(template.nodes) { return -1; };
+        if nodeKindTag(get(template.nodes, argNode)) = 0 {
             if idxPos >= 0 { return -1; };
             idxPos = argPos;
-        } else if boolAt(depends, argNode, true) {
+        } else if get(depends, argNode) {
             return -1;
         };
     };
     return idxPos;
 };
 
-fn symArgsMatch(start: &ClosedFacts, freeTerms: &List<Int>, nodeArgs: &List<Int>, appArgs: &List<Int>, idxPos: Int) -> Bool {
-    for argPos in 0..size(nodeArgs) {
+fn symArgsMatch(start: &ClosedFacts, freeTerms: &List<Int>, nodeArgs: &List<Int>, appArgs: &List<Int>, idxPos: Int) -> Bool [{ }] [{
+    affirm forall argPos where return = true, argPos >= 0, argPos < size(nodeArgs), argPos != idxPos: sameClass(start, intAt(appArgs, argPos, 0), intAt(freeTerms, get(nodeArgs, argPos), 0)) = true;
+}] {
+    for argPos in 0..size(nodeArgs) [{
+        affirm argPos >= 0;
+        affirm argPos <= size(nodeArgs);
+        affirm forall j where j >= 0, j < argPos, j != idxPos: sameClass(start, intAt(appArgs, j, 0), intAt(freeTerms, get(nodeArgs, j), 0)) = true;
+    }] {
         if argPos != idxPos {
             ft = intAt(freeTerms, get(nodeArgs, argPos), 0);
             at = intAt(appArgs, argPos, 0);
-            if at != ft && sameClass(start, at, ft) = false { return false; };
+            if !sameClass(start, at, ft) { return false; };
         };
     };
     return true;
 };
 
-fn instantiateTemplateAt(sat: SatWork, start: &ClosedFacts, template: &ForallTemplate, freeTerms: &List<Int>, depends: &List<Bool>, done: &List<DoneKey>, k: Int) -> SatWork {
+fn instantiateTemplateAt(sat: SatWork, start: &ClosedFacts, template: &ForallTemplate, freeTerms: &List<Int>, depends: &List<Bool>, done: &List<DoneKey>, k: Int) -> SatWork [{
+    affirm size(depends) = size(template.nodes);
+    affirm size(freeTerms) = size(template.nodes);
+    affirm template.body.left >= 0;
+    affirm template.body.left < size(template.nodes);
+    affirm template.body.right >= 0;
+    affirm template.body.right < size(template.nodes);
+    affirm forall g in 0..size(template.guards): get(template.guards, g).left >= 0;
+    affirm forall g in 0..size(template.guards): get(template.guards, g).left < size(template.nodes);
+    affirm forall g in 0..size(template.guards): get(template.guards, g).right >= 0;
+    affirm forall g in 0..size(template.guards): get(template.guards, g).right < size(template.nodes);
+}] [{ }] {
     if keyDone(done, start, 0, template.id, k) = false && keyDone(sat.pending, start, 0, template.id, k) = false {
         if size(sat.instances) >= saturationInstanceLimit() {
             sat.instancesCapped = true;
@@ -254,7 +566,9 @@ fn instantiateTemplateAt(sat: SatWork, start: &ClosedFacts, template: &ForallTem
 
 // Index terms at which an index-using template fires: reads of its free list, and
 // guard-reachable symbol applications that differ from its call only in the Index argument.
-fn templateTriggers(template: &ForallTemplate, depends: &List<Bool>, freeTerms: &List<Int>, start: &ClosedFacts, gets: &List<ApplicationTerm>, symApps: &List<ApplicationTerm>, births: &HashMap<Int, Int>) -> List<Int> {
+fn templateTriggers(template: &ForallTemplate, depends: &List<Bool>, freeTerms: &List<Int>, start: &ClosedFacts, gets: &List<ApplicationTerm>, symApps: &List<ApplicationTerm>, births: &HashMap<Int, Int>) -> List<Int> [{
+    affirm size(depends) = size(template.nodes);
+}] [{ }] {
     triggers = [];
     guardReachable = guardReachableNodes(template);
     for i in 0..size(template.nodes) {
@@ -289,7 +603,10 @@ fn templateTriggers(template: &ForallTemplate, depends: &List<Bool>, freeTerms: 
 
 // Whether a template skipped at a cap would have produced an instance: the probe's
 // term state is discarded, so skipping stays free of side effects.
-fn templateWouldInstantiate(state: &ExecutionState, template: &ForallTemplate, depends: &List<Bool>, start: &ClosedFacts, gets: &List<ApplicationTerm>, symApps: &List<ApplicationTerm>, done: &List<DoneKey>, pending: &List<DoneKey>, alloc: TermAllocator, births: &HashMap<Int, Int>) -> Bool {
+fn templateWouldInstantiate(state: &ExecutionState, template: &ForallTemplate, depends: &List<Bool>, start: &ClosedFacts, gets: &List<ApplicationTerm>, symApps: &List<ApplicationTerm>, done: &List<DoneKey>, pending: &List<DoneKey>, alloc: TermAllocator, births: &HashMap<Int, Int>) -> Bool [{
+    affirm size(depends) = size(template.nodes);
+}] [{ }] {
+    if templateWellFormed(template) = false { return false; };
     free = templateTerms(state, template, 0, [], depends, false, alloc, births, 0);
     if free.found = false { return false; };
     if templateUsesIndex(template, depends) = false {
@@ -308,34 +625,36 @@ fn saturateTemplates(sat: SatWork, start: &ClosedFacts, gets: &List<ApplicationT
     for back in 0..count {
         if sat.instancesCapped = false && sat.templatesCapped = false {
             template = clone(get(templates, count - 1 - back));
-            depends = templateDepends(template);
-            atTemplateCap = matchedTemplates >= matchedTemplateLimit();
-            atInstanceCap = size(sat.instances) >= saturationInstanceLimit();
-            if atTemplateCap || atInstanceCap {
-                if templateWouldInstantiate(sat.state, template, depends, start, gets, symApps, done, sat.pending, sat.alloc, sat.births) {
-                    sat.templatesCapped = atTemplateCap;
-                    sat.instancesCapped = atInstanceCap;
-                };
-            } else {
-                NodeTerms { state: freeState, terms: freeTerms, found: freeFound, alloc: freeAlloc, births: freeBirths } = templateTerms(sat.state, template, 0, [], depends, false, sat.alloc, sat.births, 0);
-                sat.state = freeState; sat.alloc = freeAlloc; sat.births = freeBirths;
-                if freeFound {
-                    if templateUsesIndex(template, depends) = false {
-                        // Use index = -1 (not 0) so zero-binder keys and blocked guards never collide with real term ID 0.
-                        if keyDone(done, start, 0, template.id, -1) = false && keyDone(sat.pending, start, 0, template.id, -1) = false {
-                            matchedTemplates = matchedTemplates + 1;
-                            sat.pending.push(DoneKey { kind: 0, owner: template.id, index: -1 });
-                            sat.instances.push(buildTemplateInstance(template, freeTerms, -1));
-                        };
-                    } else {
-                        templateMatched = false;
-                        for k in templateTriggers(template, depends, &freeTerms, start, gets, symApps, &sat.births) {
-                            if sat.instancesCapped = false {
-                                if size(sat.instances) < saturationInstanceLimit() { templateMatched = true; };
-                                sat = instantiateTemplateAt(sat, start, template, freeTerms, depends, done, k);
+            if templateWellFormed(&template) {
+                depends = templateDepends(&template);
+                atTemplateCap = matchedTemplates >= matchedTemplateLimit();
+                atInstanceCap = size(sat.instances) >= saturationInstanceLimit();
+                if atTemplateCap || atInstanceCap {
+                    if templateWouldInstantiate(sat.state, &template, &depends, start, gets, symApps, done, sat.pending, sat.alloc, sat.births) {
+                        sat.templatesCapped = atTemplateCap;
+                        sat.instancesCapped = atInstanceCap;
+                    };
+                } else {
+                    NodeTerms { state: freeState, terms: freeTerms, found: freeFound, alloc: freeAlloc, births: freeBirths } = templateTerms(sat.state, &template, 0, [], &depends, false, sat.alloc, sat.births, 0);
+                    sat.state = freeState; sat.alloc = freeAlloc; sat.births = freeBirths;
+                    if freeFound {
+                        if templateUsesIndex(&template, &depends) = false {
+                            // Use index = -1 (not 0) so zero-binder keys and blocked guards never collide with real term ID 0.
+                            if keyDone(done, start, 0, template.id, -1) = false && keyDone(sat.pending, start, 0, template.id, -1) = false {
+                                matchedTemplates = matchedTemplates + 1;
+                                sat.pending.push(DoneKey { kind: 0, owner: template.id, index: -1 });
+                                sat.instances.push(buildTemplateInstance(&template, &freeTerms, -1));
                             };
+                        } else {
+                            templateMatched = false;
+                            for k in templateTriggers(&template, &depends, &freeTerms, start, gets, symApps, &sat.births) {
+                                if sat.instancesCapped = false {
+                                    if size(sat.instances) < saturationInstanceLimit() { templateMatched = true; };
+                                    sat = instantiateTemplateAt(sat, start, &template, &freeTerms, &depends, done, k);
+                                };
+                            };
+                            if templateMatched { matchedTemplates = matchedTemplates + 1; };
                         };
-                        if templateMatched { matchedTemplates = matchedTemplates + 1; };
                     };
                 };
             };
@@ -398,8 +717,7 @@ fn saturateRangeFacts(sat: SatWork, start: &ClosedFacts, gets: &List<Application
                             if read.created { births.insert(readTerm, generation); };
                             alloc = read.alloc;
                             state = read.state;
-                            guards = [TermRelation { relation: ValidatorRelation::AtMost, left: lo, right: rangeIndex }, TermRelation { relation: ValidatorRelation::Less, left: rangeIndex, right: hi }];
-                            instances.push(SatInstance { key: DoneKey { kind: 2 + side, owner: fact.id, index: k }, guards: guards, body: TermRelation { relation: ValidatorRelation::Equal, left: g.id, right: readTerm } });
+                            instances.push(rangeFactInstance(2 + side, fact.id, k, lo, rangeIndex, hi, g.id, readTerm));
                         };
                     };
                 };
@@ -444,9 +762,7 @@ fn saturateFrames(sat: SatWork, start: &ClosedFacts, gets: &List<ApplicationTerm
                         if read.created { births.insert(readTerm, generation); };
                         alloc = read.alloc;
                         state = read.state;
-                        guards = [TermRelation { relation: ValidatorRelation::AtMost, left: z, right: k }, TermRelation { relation: ValidatorRelation::Less, left: k, right: sizeTerm }];
-                        if isBuiltinFn(w.function, ValidatorBuiltin::Set) { guards.push(TermRelation { relation: ValidatorRelation::Different, left: k, right: intAt(w.arguments, 1, 0) }); };
-                        instances.push(SatInstance { key: DoneKey { kind: 1, owner: w.id, index: k }, guards: guards, body: TermRelation { relation: ValidatorRelation::Equal, left: g.id, right: readTerm } });
+                        instances.push(frameInstance(w.id, k, z, sizeTerm, isBuiltinFn(w.function, ValidatorBuiltin::Set), intAt(w.arguments, 1, 0), g.id, readTerm));
                     };
                 };
             };
@@ -464,7 +780,9 @@ fn closedFacts(context: &ValidatorContext) -> ClosedFacts {
     return ClosedFacts { contradictory: analysis.contradictory, reps: reps, edges: edges, different: different };
 };
 
-fn sameClass(closed: &ClosedFacts, left: Int, right: Int) -> Bool {
+fn sameClass(closed: &ClosedFacts, left: Int, right: Int) -> Bool [{ }] [{
+    affirm left = right => return = true;
+}] {
     if left = right { return true; };
     return representativeOf(closed.reps, left) = representativeOf(closed.reps, right);
 };
@@ -474,27 +792,43 @@ fn closedDifference(closed: &ClosedFacts, left: Int, right: Int, bound: Int) -> 
     return canonicalHasDifference(closed.edges, representativeOf(closed.reps, left), representativeOf(closed.reps, right), &b);
 };
 
-fn closedHolds(closed: &ClosedFacts, relation: ValidatorRelation, left: Int, right: Int) -> Bool {
+fn closedHoldsRel(closed: &ClosedFacts, gr: &TermRelation) -> Bool [{ }] [{
+    affirm closed.contradictory = true => return = true;
+    affirm gr.relation is ValidatorRelation::Equal => gr.left = gr.right => return = true;
+    affirm gr.relation is ValidatorRelation::Equal => sameClass(closed, gr.left, gr.right) = true => return = true;
+}] {
     if closed.contradictory { return true; };
-    if relation is ValidatorRelation::Equal {
-        if sameClass(closed, left, right) { return true; };
-        if closedDifference(closed, left, right, 0) { return closedDifference(closed, right, left, 0); };
-        return false;
+    match gr.relation {
+        ValidatorRelation::Equal => {
+            if gr.left = gr.right { return true; };
+            if sameClass(closed, gr.left, gr.right) { return true; };
+            if closedDifference(closed, gr.left, gr.right, 0) { return closedDifference(closed, gr.right, gr.left, 0); };
+            return false;
+        },
+        ValidatorRelation::Less => {
+            return closedDifference(closed, gr.left, gr.right, -1);
+        },
+        ValidatorRelation::AtMost => {
+            return closedDifference(closed, gr.left, gr.right, 0);
+        },
+        ValidatorRelation::Different => {
+            if closedDifference(closed, gr.left, gr.right, -1) { return true; };
+            if closedDifference(closed, gr.right, gr.left, -1) { return true; };
+            l = representativeOf(closed.reps, gr.left);
+            r = representativeOf(closed.reps, gr.right);
+            for dPosition in 0..size(closed.different) {
+                d = get(closed.different, dPosition);
+                if d.left = l && d.right = r { return true; };
+                if d.left = r && d.right = l { return true; };
+            };
+            return false;
+        },
     };
-    if relation is ValidatorRelation::Different {
-        if closedDifference(closed, left, right, -1) { return true; };
-        if closedDifference(closed, right, left, -1) { return true; };
-        l = representativeOf(closed.reps, left);
-        r = representativeOf(closed.reps, right);
-        for dPosition in 0..size(closed.different) {
-            d = get(closed.different, dPosition);
-            if d.left = l && d.right = r { return true; };
-            if d.left = r && d.right = l { return true; };
-        };
-        return false;
-    };
-    if relation is ValidatorRelation::Less { return closedDifference(closed, left, right, -1); };
-    return closedDifference(closed, left, right, 0);
+};
+
+fn closedHolds(closed: &ClosedFacts, relation: ValidatorRelation, left: Int, right: Int) -> Bool [{ }] [{ }] {
+    tr = TermRelation { relation: relation, left: left, right: right };
+    return closedHoldsRel(closed, &tr);
 };
 
 fn withInstances(state: &ExecutionState, context: ValidatorContext, alloc: TermAllocator) -> Instantiated {

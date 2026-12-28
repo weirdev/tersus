@@ -1,8 +1,8 @@
 import validation::context { analyzeContext, contextEqual, integerValue, integerValueIn, knownNonnegativeWith, signFacts };
 import validation::linear { linearEntails, linearEntailsIn };
-import data::validator::validator { ApplicationTerm, ConstantKind, EqualityFact, OrderFact, ValidatorBuiltin, ValidatorContext, isBuiltinFn };
+import data::validator::validator { ApplicationTerm, ConstantKind, ConstantTerm, EqualityFact, OrderFact, ValidatorBuiltin, ValidatorContext, isBuiltinFn };
 import validation::model { ContextAnalysis, FactLists, GetFact, IntegerLookup, SizeFact, ValueLookup };
-import validation::relations { hasDifferenceIn, sameIn };
+import validation::relations { hasDifferenceIn, sameIn, ufFind };
 import validation::validation { forallInstanceEqualities };
 import validation::valint { viAdd, viAsSmall, viEq, viFloorMod, viIsPos, viIsSmall, viIsZero };
 
@@ -47,7 +47,14 @@ enum QuantifiedSeqFact {
 impl Clone for QuantifiedSeqFact { };
 impl Copy for QuantifiedSeqFact { };
 
-fn parseQuantifiedSeqFact(app: &ApplicationTerm) -> QuantifiedSeqFact {
+fn parseQuantifiedSeqFact(app: &ApplicationTerm) -> QuantifiedSeqFact [{ }] [{
+    affirm return is QuantifiedSeqFact::EqRange => isBuiltinFn(app.function, ValidatorBuiltin::ForallEqRange) = true;
+    affirm return is QuantifiedSeqFact::EqRange => size(app.arguments) = 5;
+    affirm return is QuantifiedSeqFact::EqConst => isBuiltinFn(app.function, ValidatorBuiltin::ForallEqConst) = true;
+    affirm return is QuantifiedSeqFact::EqConst => size(app.arguments) = 5;
+    affirm return is QuantifiedSeqFact::Shift => isBuiltinFn(app.function, ValidatorBuiltin::ForallShift) = true;
+    affirm return is QuantifiedSeqFact::Shift => size(app.arguments) = 7;
+}] {
     if isBuiltinFn(app.function, ValidatorBuiltin::ForallEqRange) && size(&app.arguments) = 5 {
         return QuantifiedSeqFact::EqRange {
             fact: ForallEqRangeFact {
@@ -229,7 +236,18 @@ fn listsOfFact(context: &ValidatorContext, classes: &HashMap<Int, Int>, leftSeq:
     return FactLists { same: same, pushed: pushed, inner: inner };
 };
 
-fn sumOfEqual(context: &ValidatorContext, classes: &HashMap<Int, Int>, term: Int, base: Int, other: Int) -> Bool {
+fn isZeroConstIn(classes: &HashMap<Int, Int>, constants: &List<ConstantTerm>, term: Int) -> Bool [{ }] [{ }] {
+    r = ufFind(classes, term);
+    for cPosition in 0..size(constants) {
+        c = get(constants, cPosition);
+        if (c.kind is ConstantKind::IntConst) && ufFind(classes, c.id) = r {
+            return viIsZero(&c.value);
+        };
+    };
+    return false;
+};
+
+fn sumOfEqual(context: &ValidatorContext, classes: &HashMap<Int, Int>, term: Int, base: Int, other: Int) -> Bool [{ }] [{ }] {
     for sumPosition in 0..size(context.applications) {
         sum = get(context.applications, sumPosition);
         if isBuiltinFn(sum.function, ValidatorBuiltin::Add) && size(sum.arguments) = 2 {
@@ -365,16 +383,7 @@ fn forallPairInRange(context: &ValidatorContext, analysis: &ContextAnalysis, lef
     if below = false { below = linearEntailsIn(context, analysis.classes, j, hi, -1); };
     if below {
         if lists.pushed {
-            st = sizeTermOf(context, analysis.classes, lists.inner);
-            if st.found {
-                // The read of the push holds of the list pushed to only at an
-                // index that list has, and the fact's own lower bound can be
-                // below zero, so being under the length is only half of it.
-                if knownNonnegativeWith(context, signFacts(context), lg.at) {
-                    if hasDifferenceIn(analysis.classes, differences, lg.at, st.term, -1) { return true; };
-                    if linearEntailsIn(context, analysis.classes, lg.at, st.term, -1) { return true; };
-                };
-            };
+            if pushReadInBounds(context, analysis, lists.inner, lg.at) { return true; };
         } else { return true; };
     };
     atMost = hasDifferenceIn(analysis.classes, differences, j, hi, 0);
@@ -406,21 +415,24 @@ fn forallPairAtEnd(context: &ValidatorContext, left: Int, right: Int, aSeq: Int,
 };
 
 // The two lists of a forall fact over all of both, from 0, of one size: equal lists
-fn forallPairWhole(context: &ValidatorContext, analysis: &ContextAnalysis, left: Int, right: Int, a: Int, b: Int, lo: Int, hi: Int, base: Int) -> Bool {
+fn forallPairWhole(context: &ValidatorContext, analysis: &ContextAnalysis, left: Int, right: Int, a: Int, b: Int, lo: Int, hi: Int, base: Int) -> Bool [{ }] [{
+    affirm return = true => sizeTermOf(context, analysis.classes, a).found = true;
+    affirm return = true => sizeTermOf(context, analysis.classes, b).found = true;
+    affirm return = true => isZeroConstIn(analysis.classes, context.constants, lo) = true;
+    affirm return = true => isZeroConstIn(analysis.classes, context.constants, base) = true;
+    affirm return = true => sameIn(analysis.classes, hi, sizeTermOf(context, analysis.classes, a).term) = true;
+}] {
     equalities = analysis.equalities;
     listPair = (sameIn(analysis.classes, left, a) && sameIn(analysis.classes, right, b)) || (sameIn(analysis.classes, left, b) && sameIn(analysis.classes, right, a));
-    if listPair = false { return false; };
+    if !listPair { return false; };
     sa = sizeTermOf(context, analysis.classes, a);
     sb = sizeTermOf(context, analysis.classes, b);
-    if sa.found = false || sb.found = false { return false; };
-    if contextEqual(analysis.classes, analysis.differences, sa.term, sb.term) = false { return false; };
-    loValue = integerValueIn(analysis.classes, context.constants, lo);
-    baseValue = integerValueIn(analysis.classes, context.constants, base);
-    if loValue is IntegerLookup::Found {
-        if baseValue is IntegerLookup::Found {
-            if viIsZero((loValue as IntegerLookup::Found).value) && viIsZero((baseValue as IntegerLookup::Found).value) {
-                return sameIn(analysis.classes, hi, sa.term);
-            };
+    if !sa.found { return false; };
+    if !sb.found { return false; };
+    if !contextEqual(analysis.classes, analysis.differences, sa.term, sb.term) { return false; };
+    if isZeroConstIn(analysis.classes, context.constants, lo) {
+        if isZeroConstIn(analysis.classes, context.constants, base) {
+            return sameIn(analysis.classes, hi, sa.term);
         };
     };
     return false;
@@ -524,6 +536,47 @@ fn getCoveredByEqualRange(context: &ValidatorContext, classes: &HashMap<Int, Int
     return false;
 };
 
+fn pushReadInBoundsWith(context: &ValidatorContext, analysis: &ContextAnalysis, list: Int, at: Int, atNonneg: Bool) -> Bool [{ }] [{
+    affirm return = true => atNonneg = true;
+    affirm return = true => sizeTermOf(context, analysis.classes, list).found = true;
+}] {
+    if !atNonneg { return false; };
+    st = sizeTermOf(context, analysis.classes, list);
+    if st.found {
+        if hasDifferenceIn(analysis.classes, analysis.differences, at, st.term, -1) { return true; };
+        if linearEntailsIn(context, analysis.classes, at, st.term, -1) { return true; };
+    };
+    return false;
+};
+
+fn pushReadInBounds(context: &ValidatorContext, analysis: &ContextAnalysis, list: Int, at: Int) -> Bool [{ }] [{
+    affirm return = true => sizeTermOf(context, analysis.classes, list).found = true;
+}] {
+    // The read of a push holds of the inner list only at an index that list has:
+    // both 0 <= at and at < size(inner).
+    return pushReadInBoundsWith(context, analysis, list, at, knownNonnegativeWith(context, signFacts(context), at));
+};
+
+fn resolveBaseIndex(context: &ValidatorContext, classes: &HashMap<Int, Int>, at: Int, base: Int) -> SizeFact [{ }] [{
+    affirm return.found = true => return.term != at => sumOfEqual(context, classes, at, base, return.term) = true;
+    affirm return.found = true => sumOfEqual(context, classes, at, base, return.term) = false => return.term = at;
+    affirm return.found = true => sumOfEqual(context, classes, at, base, return.term) = false => isZeroConstIn(classes, context.constants, base) = true;
+}] {
+    if isZeroConstIn(classes, context.constants, base) { return SizeFact { term: at, found: true }; };
+    for sumPosition in 0..size(context.applications) {
+        sum = get(context.applications, sumPosition);
+        if isBuiltinFn(sum.function, ValidatorBuiltin::Add) && size(sum.arguments) = 2 {
+            if sameIn(classes, sum.id, at) {
+                a0 = get(sum.arguments, 0);
+                a1 = get(sum.arguments, 1);
+                if sameIn(classes, a0, base) && sumOfEqual(context, classes, at, base, a1) { return SizeFact { term: a1, found: true }; };
+                if sameIn(classes, a1, base) && sumOfEqual(context, classes, at, base, a0) { return SizeFact { term: a0, found: true }; };
+            };
+        };
+    };
+    return SizeFact { term: 0, found: false };
+};
+
 fn constantOverList(context: &ValidatorContext, analysis: &ContextAnalysis, seq: Int, at: Int, otherTerm: Int) -> Bool {
     equalities = analysis.equalities;
     differences = analysis.differences;
@@ -534,8 +587,11 @@ fn constantOverList(context: &ValidatorContext, analysis: &ContextAnalysis, seq:
             cf = (qf as QuantifiedSeqFact::EqConst).fact;
             if sameIn(analysis.classes, seq, cf.seq) {
                 if sameIn(analysis.classes, otherTerm, cf.value) {
-                    if hasDifferenceIn(analysis.classes, differences, cf.lo, at, 0) {
-                        if hasDifferenceIn(analysis.classes, differences, at, cf.hi, -1) { return true; };
+                    idx = resolveBaseIndex(context, analysis.classes, at, cf.base);
+                    if idx.found {
+                        if hasDifferenceIn(analysis.classes, differences, cf.lo, idx.term, 0) {
+                            if hasDifferenceIn(analysis.classes, differences, idx.term, cf.hi, -1) { return true; };
+                        };
                     };
                 };
             };
@@ -569,22 +625,24 @@ fn setGetSide(context: &ValidatorContext, analysis: &ContextAnalysis, getTerm: I
                                 ltContext = clone(context); ltContext.orders.push(OrderFact { smaller: gf.at, greater: idx, strict: true });
                                 ltAnalysis = analyzeContext(ltContext);
                                 if ltAnalysis.contradictory { return true; };
-                                if constantOverList(ltContext, ltAnalysis, inner, gf.at, otherTerm) { return true; };
-                                for factPosition in 0..size(ltContext.applications) {
-                                    fact = &get(ltContext.applications, factPosition);
-                                    qf = parseQuantifiedSeqFact(fact);
-                                    if qf is QuantifiedSeqFact::EqRange {
-                                        rf = (qf as QuantifiedSeqFact::EqRange).fact;
-                                        bv = integerValue(ltContext, rf.base);
-                                        if bv is IntegerLookup::Found {
-                                            if viIsZero((bv as IntegerLookup::Found).value) {
-                                                if linearEntails(ltContext, rf.lo, gf.at, 0) {
-                                                    if linearEntails(ltContext, gf.at, rf.hi, -1) {
-                                                        if sameIn(ltAnalysis.classes, inner, rf.a) {
-                                                            if constantOverList(ltContext, ltAnalysis, rf.b, gf.at, otherTerm) { return true; };
-                                                        };
-                                                        if sameIn(ltAnalysis.classes, inner, rf.b) {
-                                                            if constantOverList(ltContext, ltAnalysis, rf.a, gf.at, otherTerm) { return true; };
+                                if knownNonnegativeWith(ltContext, signFacts(ltContext), gf.at) {
+                                    if constantOverList(ltContext, ltAnalysis, inner, gf.at, otherTerm) { return true; };
+                                    for factPosition in 0..size(ltContext.applications) {
+                                        fact = &get(ltContext.applications, factPosition);
+                                        qf = parseQuantifiedSeqFact(fact);
+                                        if qf is QuantifiedSeqFact::EqRange {
+                                            rf = (qf as QuantifiedSeqFact::EqRange).fact;
+                                            bv = integerValue(ltContext, rf.base);
+                                            if bv is IntegerLookup::Found {
+                                                if viIsZero((bv as IntegerLookup::Found).value) {
+                                                    if linearEntails(ltContext, rf.lo, gf.at, 0) {
+                                                        if linearEntails(ltContext, gf.at, rf.hi, -1) {
+                                                            if sameIn(ltAnalysis.classes, inner, rf.a) {
+                                                                if constantOverList(ltContext, ltAnalysis, rf.b, gf.at, otherTerm) { return true; };
+                                                            };
+                                                            if sameIn(ltAnalysis.classes, inner, rf.b) {
+                                                                if constantOverList(ltContext, ltAnalysis, rf.a, gf.at, otherTerm) { return true; };
+                                                            };
                                                         };
                                                     };
                                                 };
@@ -685,26 +743,9 @@ fn forallConstantSideFor(context: &ValidatorContext, analysis: &ContextAnalysis,
             cf = (qf as QuantifiedSeqFact::EqConst).fact;
             if sameIn(analysis.classes, gf.seq, cf.seq) {
                 if sameIn(analysis.classes, otherTerm, cf.value) {
-                    j = gf.at;
-                    jFound = false;
-                    bv = integerValueIn(analysis.classes, context.constants, cf.base);
-                    if bv is IntegerLookup::Found {
-                        if viIsZero((bv as IntegerLookup::Found).value) { jFound = true; };
-                    };
-                    if jFound = false {
-                        for sumPosition in 0..size(context.applications) {
-                            sum = get(context.applications, sumPosition);
-                            if isBuiltinFn(sum.function, ValidatorBuiltin::Add) {
-                                if size(sum.arguments) = 2 {
-                                    if sameIn(analysis.classes, sum.id, gf.at) {
-                                        if sameIn(analysis.classes, get(sum.arguments, 0), cf.base) { j = get(sum.arguments, 1); jFound = true; };
-                                        if sameIn(analysis.classes, get(sum.arguments, 1), cf.base) { j = get(sum.arguments, 0); jFound = true; };
-                                    };
-                                };
-                            };
-                        };
-                    };
-                    if jFound {
+                    idx = resolveBaseIndex(context, analysis.classes, gf.at, cf.base);
+                    if idx.found {
+                        j = idx.term;
                         if hasDifferenceIn(analysis.classes, differences, cf.lo, j, 0) {
                             below = hasDifferenceIn(analysis.classes, differences, j, cf.hi, -1);
                             if below = false { below = linearEntailsIn(context, analysis.classes, j, cf.hi, -1); };
@@ -769,21 +810,7 @@ fn readListOf(context: &ValidatorContext, classes: &HashMap<Int, Int>, seq: Int,
 };
 
 fn indexPastBase(context: &ValidatorContext, classes: &HashMap<Int, Int>, at: Int, base: Int) -> SizeFact {
-    bv = integerValue(context, base);
-    if bv is IntegerLookup::Found {
-        if viIsZero((bv as IntegerLookup::Found).value) { return SizeFact { term: at, found: true }; };
-    };
-    result = SizeFact { term: at, found: false };
-    for sumPosition in 0..size(context.applications) {
-        sum = get(context.applications, sumPosition);
-        if isBuiltinFn(sum.function, ValidatorBuiltin::Add) && size(sum.arguments) = 2 {
-            if sameIn(classes, sum.id, at) {
-                if sameIn(classes, get(sum.arguments, 0), base) { result = SizeFact { term: get(sum.arguments, 1), found: true }; };
-                if sameIn(classes, get(sum.arguments, 1), base) { result = SizeFact { term: get(sum.arguments, 0), found: true }; };
-            };
-        };
-    };
-    return result;
+    return resolveBaseIndex(context, classes, at, base);
 };
 
 fn readTermAt(context: &ValidatorContext, classes: &HashMap<Int, Int>, list: Int, index: Int) -> SizeFact {
@@ -797,7 +824,9 @@ fn readTermAt(context: &ValidatorContext, classes: &HashMap<Int, Int>, list: Int
     return result;
 };
 
-fn shiftedRead(context: &ValidatorContext, classes: &HashMap<Int, Int>, exprTerm: Int, read: Int, delta: Int, mode: Int) -> Bool {
+fn shiftedRead(context: &ValidatorContext, classes: &HashMap<Int, Int>, exprTerm: Int, read: Int, delta: Int, mode: Int) -> Bool [{ }] [{
+    affirm mode != 0 => mode != 1 => return = false;
+}] {
     for eappPosition in 0..size(context.applications) {
         eapp = get(context.applications, eappPosition);
         if sameIn(classes, eapp.id, exprTerm) && size(eapp.arguments) = 2 {
@@ -837,11 +866,7 @@ fn forallShiftFromFact(context: &ValidatorContext, analysis: &ContextAnalysis, g
     if below = false { below = linearEntailsIn(context, analysis.classes, j, sf.hi, -1); };
     if below {
         if listOf = 2 {
-            st = sizeTermOf(context, analysis.classes, sf.a);
-            if st.found {
-                if hasDifferenceIn(analysis.classes, differences, gf.at, st.term, -1) { return true; };
-                if linearEntailsIn(context, analysis.classes, gf.at, st.term, -1) { return true; };
-            };
+            if pushReadInBounds(context, analysis, sf.a, gf.at) { return true; };
         } else { return true; };
     };
     atMost = hasDifferenceIn(analysis.classes, differences, j, sf.hi, 0);

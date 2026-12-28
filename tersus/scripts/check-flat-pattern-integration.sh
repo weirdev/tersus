@@ -233,6 +233,72 @@ run_rest() {
             printf 'expected bounded MIR block count in fourWay (1..16), found %s\n' "$or_fourway_blocks" >&2
             exit 1
         fi
+        # V3 validator soundness: quantifier instantiation, sequence rewrites, and arithmetic/bitwise/div-mod rules.
+        run_zero "$compiler" -O1 --freestanding-checked run tests/integration/validation_quantifiers_rewrites.tersus
+        # Negative controls for V3 soundness bug fixes: every unsound program must fail validation.
+        cat <<'EOF' > "$WORK_TMP/v3_neg_const_base.tersus"
+fn badConstBase(a: List<Int>) -> Int [{ affirm size(a) = 8; affirm get(a, 0) = 0; affirm forall j in 0..3: get(a, 5 + j) = 42; }] [{ affirm return = 42; }] {
+    b = clone(a); b.set(2, 42); x = get(&b, 0); affirm x = 42; return x;
+};
+return 0;
+EOF
+        cat <<'EOF' > "$WORK_TMP/v3_neg_newarray_oob.tersus"
+fn badNewArrayOob(u: Int, v: Int) -> Int [{ affirm u = 42; affirm v = 99; }] [{ affirm return = 99; }] {
+    a = array(0, u); b = array(0, v); affirm forall j in 0..0: get(a, j) = get(b, j); affirm a = b; affirm get(a, 0) = u; affirm get(b, 0) = v; affirm get(a, 0) = get(b, 0); affirm u = v; return u;
+};
+return 0;
+EOF
+        cat <<'EOF' > "$WORK_TMP/v3_neg_set_oob.tersus"
+fn badSetOob(s: List<Int>, t: List<Int>, u: Int, v: Int) -> Int [{ affirm size(s) = 1; affirm size(t) = 1; affirm get(s, 0) = 10; affirm get(t, 0) = 20; affirm u = 100; affirm v = 200; affirm get(s, -1) = u; affirm get(t, -1) = v; }] [{ affirm return = 200; }] {
+    s2 = clone(s); s2.set(0, 20); affirm forall j in 0..1: get(s2, j) = get(t, j); affirm s2 = t; affirm get(s2, -1) = get(s, -1); affirm get(s2, -1) = get(t, -1); affirm u = v; return u;
+};
+return 0;
+EOF
+        cat <<'EOF' > "$WORK_TMP/v3_neg_forall_oob.tersus"
+fn badForallGuard(xs: &List<Int>) -> Int [{ affirm size(xs) = 6; affirm forall j in 2..5: get(xs, j) = 7; }] [{ affirm return = 7; }] {
+    return get(xs, 1);
+};
+return 0;
+EOF
+        cat <<'EOF' > "$WORK_TMP/v3_neg_mod_zero_interval.tersus"
+fn badModZeroInterval(a: Int, d: Int, r: Int) -> Int [{ affirm d >= -5; affirm d <= 5; affirm a % d = r; }] [{ affirm return >= -5; }] {
+    return r;
+};
+return 0;
+EOF
+        cat <<'EOF' > "$WORK_TMP/v3_neg_mod_const_zero.tersus"
+fn badModConstZero(a: Int, r: Int) -> Int [{ affirm a % 0 = r; }] [{ affirm return = 0; }] {
+    return r;
+};
+return 0;
+EOF
+        cat <<'EOF' > "$WORK_TMP/v3_neg_shift_push_neg.tersus"
+fn badShiftPushNeg(a: List<Int>, b: List<Int>, k: Int, d: Int) -> Int [{
+    affirm size(a) = 3;
+    affirm size(b) = 3;
+    affirm k >= -2;
+    affirm k < 0;
+    affirm forall j in -2..3: get(a, j) = get(b, j) + d;
+}] [{ affirm return = 0; }] {
+    p = clone(a);
+    affirm p = a;
+    p.push(99);
+    affirm get(p, k) = get(b, k) + d;
+    return 0;
+};
+return 0;
+EOF
+        for neg in v3_neg_const_base v3_neg_newarray_oob v3_neg_set_oob v3_neg_forall_oob v3_neg_mod_zero_interval v3_neg_mod_const_zero v3_neg_shift_push_neg; do
+            if "$compiler" check "$WORK_TMP/${neg}.tersus" >"$WORK_TMP/${neg}.out" 2>"$WORK_TMP/${neg}.err"; then
+                printf 'expected V3 negative control to fail validation: %s\n' "$neg" >&2
+                exit 1
+            fi
+            if ! grep -q 'Validation failed:' "$WORK_TMP/${neg}.err"; then
+                printf 'expected Validation failed: diagnostic for %s, got:\n' "$neg" >&2
+                cat "$WORK_TMP/${neg}.err" >&2
+                exit 1
+            fi
+        done
     ) > "$WORK_TMP/rest.log" 2>&1
 }
 
