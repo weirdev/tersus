@@ -114,6 +114,36 @@ The options below apply to the output program and its linked support objects. Th
 - `--target-cpu=generic` selects baseline x86-64. Use `native` for the build host or give a Clang CPU name such as `x86-64-v3`. An explicit CPU applies to the program, runtime, and entry. With no CPU option, the driver chooses the target.
 - `--build-info` prints Clang's version and resolved commands (including target triple, CPU and features), the linker's command and version, and any reason automatic ThinLTO was not used. It rebuilds the support objects so the report includes their actual toolchain. To reproduce a build on a different host, set `TERSUS_CLANG` to the absolute path of the same Clang version and use `generic` or a named CPU rather than `native`.
 
+### Formatting source
+
+```sh
+./tersus fmt example.tersus         # print formatted source; leave the file alone
+./tersus fmt --check example.tersus # exit 1 if the file needs formatting
+./tersus fmt --write example.tersus # replace the file only if it changes
+./tersus fmt --package myapp - < example.tersus
+```
+
+`fmt` reads one file or stdin (`-`), up to 16 MiB, without loading the
+compiler toolchain. For files, the nearest enclosing `package.tersus`
+identifies the package by its directory name. For stdin, pass `--package`
+to group imports from that package; otherwise the input is treated as
+standalone. `--check` and `--write` are mutually exclusive; `--write` needs
+a regular file, not a symlink or stdin.
+
+If the formatter cannot safely handle the input, it reports a skip on stderr
+and exits 1. It prints the original bytes in the default mode and never
+replaces a skipped file. `--write` stages the output next to the original
+and preserves its read, write, and execute permissions when replacing it. It
+rechecks the original contents just before renaming; this is a best-effort
+check, not a lock against simultaneous saves.
+
+The formatter sorts and wraps imports, lays out recognized proof clauses and
+list literals, breaks long `where` and `impl` headers, compacts short `if`
+expressions, splits supported same-line statements, and normalizes trailing
+comment spacing. It preserves layouts outside those rules; `fmt --check` is not
+a syntax or type check. A file named `package.tersus` uses the compiler's package
+marker grammar and leaves marker fields and module order unchanged.
+
 ### Developer tests
 
 On Linux x86-64, with Python 3.10+ and the same absolute seed paths and Clang

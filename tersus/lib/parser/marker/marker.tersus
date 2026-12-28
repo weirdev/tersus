@@ -1,0 +1,123 @@
+import data::codec::codec { catSStr, catStrS, catStrings };
+
+struct CommentGap { pub start: Int, pub end: Int };
+struct MarkerConfig { pub noPrelude: Bool, pub coreModules: List<String>, pub commentGaps: List<CommentGap> };
+struct MarkerError { pub line: Int, pub col: Int, pub unexpectedByte: Int, pub asCharacter: Bool, pub expecting: String };
+struct Cursor { pub pos: Int, pub line: Int, pub col: Int, pub commentGaps: List<CommentGap> };
+
+fn parseMarker(text: &String) -> Result<MarkerConfig, MarkerError> ~ {
+    t = skipSpace(text, Cursor { pos: 0, line: 1, col: 1, commentGaps: [] });
+    noPrelude = false;
+    hasPrelude = false;
+    hasCore = false;
+    coreModules = [];
+    while t.pos < size(text.bytes) ~ {
+        word = wordAtCursor(text, t.pos);
+        preludeField = word.eqStr("noPrelude");
+        if !preludeField && !word.eqStr("core") {
+            return markerError(text, &t, size(word.bytes) = 0, String::fromStr("expecting \"noPrelude\", \"core\" or end of input"));
+        };
+        if preludeField && hasPrelude { return markerError(text, &t, false, String::fromStr("noPrelude is given twice")); };
+        if !preludeField && hasCore { return markerError(text, &t, false, String::fromStr("core is given twice")); };
+        t = advance(text, t, size(word.bytes));
+        startPos = t.pos;
+        t = skipSpace(text, t);
+        if byteAt(text, t.pos) != 61 {
+            return markerError(text, &t, false, afterKeyword(t.pos = startPos, &word, String::fromStr("\"=\"")));
+        };
+        t = skipSpace(text, advance(text, t, 1));
+        if preludeField {
+            hasPrelude = true;
+            value = wordAtCursor(text, t.pos);
+            if !value.eqStr("true") && !value.eqStr("false") {
+                return markerError(text, &t, false, String::fromStr("expecting \"true\" or \"false\""));
+            };
+            noPrelude = value.eqStr("true");
+            t = skipSpace(text, advance(text, t, size(value.bytes)));
+        } else {
+            hasCore = true;
+            scanningMods = true;
+            while scanningMods ~ {
+                mname = wordAtCursor(text, t.pos);
+                if size(mname.bytes) = 0 { return markerError(text, &t, false, String::fromStr("expecting a module name")); };
+                t = skipSpace(text, advance(text, t, size(mname.bytes)));
+                while byteAt(text, t.pos) = 58 && byteAt(text, t.pos + 1) = 58 ~ {
+                    t = skipSpace(text, advance(text, t, 2));
+                    piece = wordAtCursor(text, t.pos);
+                    if size(piece.bytes) = 0 { return markerError(text, &t, false, String::fromStr("expecting a module name")); };
+                    t = skipSpace(text, advance(text, t, size(piece.bytes)));
+                    mname = catStrings(catSStr(&mname, "::"), &piece);
+                };
+                if !hasModule(&coreModules, &mname) { coreModules.push(mname); };
+                if byteAt(text, t.pos) = 44 { t = skipSpace(text, advance(text, t, 1)); } else { scanningMods = false; };
+            };
+        };
+        if byteAt(text, t.pos) != 59 { return markerError(text, &t, false, String::fromStr("expecting \";\"")); };
+        t = skipSpace(text, advance(text, t, 1));
+    };
+    return Result::Ok { value: MarkerConfig { noPrelude: noPrelude, coreModules: coreModules, commentGaps: t.commentGaps } };
+};
+
+fn hasModule(modules: &List<String>, name: &String) -> Bool ~ {
+    for moduleName in modules { if moduleName = name { return true; }; };
+    return false;
+};
+
+fn wordAtCursor(text: &String, pos: Int) -> String ~ {
+    first = byteAt(text, pos);
+    if !((first >= 65 && first <= 90) || (first >= 97 && first <= 122) || first = 95) { return String::new(); };
+    out = [];
+    p = pos;
+    if p < 0 || p >= size(text.bytes) { return String::new(); };
+    while p >= 0 && p < size(text.bytes) && identByte(toInt(get(&text.bytes, p))) [{ affirm p >= 0; affirm p <= size(text.bytes); }] shrinks size(text.bytes) - p {
+        out.push(get(&text.bytes, p));
+        p = p + 1;
+    };
+    return String { bytes: out };
+};
+
+fn afterKeyword(glued: Bool, word: &String, expected: &String) -> String ~ {
+    if !glued { return catStrS("expecting ", expected); };
+    return catStrings(catSStr(catStrS("expecting end of \"", word), "\" or "), expected);
+};
+
+fn byteAt(text: &String, pos: Int) -> Int ~ {
+    if pos < 0 || pos >= size(text.bytes) { return -1; };
+    return toInt(get(&text.bytes, pos));
+};
+
+fn advance(text: &String, t: Cursor, n: Int) -> Cursor ~ {
+    if n <= 0 { return t; };
+    for i in 0..n {
+        c = byteAt(text, t.pos);
+        t.pos = t.pos + 1;
+        if c = 10 { t.line = t.line + 1; t.col = 1; }
+        else if c = 9 { t.col = t.col + 8 - (t.col - 1) % 8; }
+        else if c < 128 || c >= 192 { t.col = t.col + 1; };
+    };
+    return t;
+};
+
+fn skipSpace(text: &String, t: Cursor) -> Cursor ~ {
+    start = t.pos;
+    trailing = start > 0;
+    going = true;
+    while going ~ {
+        c = byteAt(text, t.pos);
+        if c = 32 || c = 9 || c = 10 || c = 13 || c = 11 || c = 12 {
+            if c != 32 && c != 9 { trailing = false; };
+            t = advance(text, t, 1);
+        } else if c = 47 && byteAt(text, t.pos + 1) = 47 {
+            if trailing { t.commentGaps.push(CommentGap { start: start, end: t.pos }); };
+            trailing = false;
+            while byteAt(text, t.pos) >= 0 && byteAt(text, t.pos) != 10 ~ { t = advance(text, t, 1); };
+        } else { going = false; };
+    };
+    return t;
+};
+
+fn identByte(c: Int) -> Bool ~ { return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c = 95 || c = 39; };
+
+fn markerError(text: &String, t: &Cursor, asCharacter: Bool, expecting: String) -> Result<MarkerConfig, MarkerError> ~ {
+    return Result::Err { error: MarkerError { line: t.line, col: t.col, unexpectedByte: byteAt(text, t.pos), asCharacter: asCharacter, expecting: expecting } };
+};

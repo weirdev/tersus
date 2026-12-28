@@ -9,6 +9,7 @@ import elaborate::rewrite { functValue, nameEnd, statementOf };
 import elaborate::snapshot { Dir, Snap, pathBaseName, canonicalRoot, dirNameOf, fileStem, hasFile, hasSuffix, joinPath, normalizePath, packageRootOf, readFile, showText, stemOf };
 import elaborate::state { indexIn, intText, joinWith };
 import elaborate::sourceprovider { SourceProvider, prepareSourceImport, prepareSourceRoot, readSource, sourceDirectory, sourceHasMarker, sourceMarker, sourceReadError, wireSourceProvider };
+import parser::marker::marker { MarkerError, parseMarker };
 import parser::syntax::syntax as ps;
 
 struct FE { pub name: String, pub stem: String, pub path: String };
@@ -52,7 +53,6 @@ struct EnsureR { pub ls: LS, pub ok: Bool, pub msg: String, pub layout: Layout }
 struct RR { pub ls: LS, pub ri: RImp, pub hasDep: Bool, pub dep: ModId };
 struct Reading { pub level: Int, pub target: ModId, pub hasFile: Bool, pub file: String, pub hasSymbol: Bool, pub symbol: String };
 impl Clone for Reading { };
-struct Cursor { pub text: String, pub pos: Int, pub line: Int, pub col: Int };
 
 // The package loader (Modules.hs), over the snapshot the host captured: package discovery, the module graph, each
 // module's files parsed in process with the declarations its imports and its package give it, and the imports resolved
@@ -220,7 +220,13 @@ fn packageNoPrelude(provider: &SourceProvider, snap: &Snap, root: &String) -> Co
     marker = joinPath(root, String::fromStr("package.tersus"));
     read = sourceMarker(provider, snap, root);
     if !read.ok { return Config { ok: false, msg: cat(String::fromStr("package marker not found: "), &marker), noPrelude: false, coreModules: [] }; };
-    return markerConfig(&marker, &read.text);
+    config = parseMarker(&read.text);
+    if config is Result::Err {
+        error = (config as Result::Err).error;
+        return markerConfigError(&marker, &error);
+    };
+    parsed = (config as Result::Ok).value;
+    return Config { ok: true, msg: String::new(), noPrelude: parsed.noPrelude, coreModules: parsed.coreModules };
 };
 
 // ---- the loader's state and helpers ----
@@ -1482,132 +1488,13 @@ fn dependenciesOf(ls: &LS, pm: &PMod) -> List<ModId> ~ {
     return deps;
 };
 
-// ---- the marker configuration (thin package.tersus: `noPrelude` and optional `core` roots) ----
-fn markerConfig(marker: &String, text: &String) -> Config ~ {
-    t = skipSpace(Cursor { text: clone(text), pos: 0, line: 1, col: 1 });
-    noPrelude = false;
-    prelude = false;
-    hasCore = false;
-    coreModules = [];
-    while !atEndOf(&t) ~ {
-        start = Cursor { text: clone(t.text), pos: t.pos, line: t.line, col: t.col };
-        word = wordAtCursor(&t);
-        if size(word.bytes) = 0 { return configError(marker, &t, true, String::fromStr("expecting \"noPrelude\", \"core\" or end of input")); };
-        if word.eqStr("noPrelude") {
-            if prelude { return configError(marker, &start, false, String::fromStr("noPrelude is given twice")); };
-            prelude = true;
-            t = advance(t, 9);
-            startPos = t.pos;
-            t = skipSpace(t);
-            glued = t.pos = startPos;
-            if byteAtCursor(&t) != 61 { return configError(marker, &t, false, afterKeyword(glued, String::fromStr("noPrelude"), String::fromStr("\"=\""))); };
-            t = skipSpace(advance(t, 1));
-            value = wordAtCursor(&t);
-            if !value.eqStr("true") && !value.eqStr("false") { return configError(marker, &t, false, String::fromStr("expecting \"true\" or \"false\"")); };
-            t = advance(t, size(value.bytes));
-            noPrelude = value.eqStr("true");
-            t = skipSpace(t);
-            if byteAtCursor(&t) != 59 { return configError(marker, &t, false, String::fromStr("expecting \";\"")); };
-        } else if word.eqStr("core") {
-            if hasCore { return configError(marker, &start, false, String::fromStr("core is given twice")); };
-            hasCore = true;
-            t = advance(t, 4);
-            startPos = t.pos;
-            t = skipSpace(t);
-            glued = t.pos = startPos;
-            if byteAtCursor(&t) != 61 { return configError(marker, &t, false, afterKeyword(glued, String::fromStr("core"), String::fromStr("\"=\""))); };
-            t = skipSpace(advance(t, 1));
-            scanningMods = true;
-            while scanningMods ~ {
-                mname = wordAtCursor(&t);
-                if size(mname.bytes) = 0 { return configError(marker, &t, false, String::fromStr("expecting a module name")); };
-                t = skipSpace(advance(t, size(mname.bytes)));
-                while startsAt(&t, String::fromStr("::")) ~ {
-                    t = skipSpace(advance(t, 2));
-                    piece = wordAtCursor(&t);
-                    if size(piece.bytes) = 0 { return configError(marker, &t, false, String::fromStr("expecting a module name")); };
-                    t = skipSpace(advance(t, size(piece.bytes)));
-                    mname = cat(catSStr(&mname, "::"), &piece);
-                };
-                if indexIn(&coreModules, &mname) < 0 { coreModules.push(mname); };
-                if byteAtCursor(&t) = 44 { t = skipSpace(advance(t, 1)); } else { scanningMods = false; };
-            };
-            if byteAtCursor(&t) != 59 { return configError(marker, &t, false, String::fromStr("expecting \";\"")); };
-        } else {
-            return configError(marker, &start, false, String::fromStr("expecting \"noPrelude\", \"core\" or end of input"));
-        };
-        t = skipSpace(advance(t, 1));
-    };
-    return Config { ok: true, msg: String::new(), noPrelude: noPrelude, coreModules: coreModules };
-};
-
-// The identifier at the cursor, or "" (a letter or underscore, then letters, digits, underscores and primes)
-fn wordAtCursor(t: &Cursor) -> String ~ {
-    first = byteAtCursor(t);
-    if !((first >= 65 && first <= 90) || (first >= 97 && first <= 122) || first = 95) { return String::new(); };
-    out = [];
-    p = t.pos;
-    if p < 0 || p >= size(t.text.bytes) { return String::new(); };
-    while p >= 0 && p < size(t.text.bytes) && identByte(toInt(get(&t.text.bytes, p))) [{ affirm p >= 0; affirm p <= size(t.text.bytes); }] shrinks size(t.text.bytes) - p {
-        out.push(get(&t.text.bytes, p));
-        p = p + 1;
-    };
-    return String { bytes: out };
-};
-fn afterKeyword(glued: Bool, word: &String, expected: &String) -> String ~ {
-    if !glued { return catStrS("expecting ", expected); };
-    return catStrings(catSStr(catStrS("expecting end of \"", word), "\" or "), expected);
-};
-fn startsAt(t: &Cursor, w: &String) -> Bool ~ {
-    if t.pos < 0 { return false; };
-    n = size(w.bytes);
-    for i in 0..n {
-        p = t.pos + i;
-        if p >= size(t.text.bytes) || toInt(get(&t.text.bytes, p)) != toInt(get(&w.bytes, i)) { return false; };
-    };
-    return true;
-};
-fn byteAtCursor(t: &Cursor) -> Int ~ {
-    if t.pos < 0 || t.pos >= size(t.text.bytes) { return 0 - 1; };
-    return toInt(get(&t.text.bytes, t.pos));
-};
-fn atEndOf(t: &Cursor) -> Bool ~ { return t.pos >= size(t.text.bytes); };
-fn advance(t: Cursor, n: Int) -> Cursor ~ {
-    if n <= 0 { return t; };
-    for i in 0..n {
-        c = byteAtCursor(&t);
-        t.pos = t.pos + 1;
-        if c = 10 { t.line = t.line + 1; t.col = 1; }
-        else if c = 9 { t.col = t.col + 8 - (t.col - 1) % 8; }
-        else if c >= 128 && c < 192 { }
-        else { t.col = t.col + 1; };
-    };
-    return t;
-};
-fn skipSpace(t: Cursor) -> Cursor ~ {
-    going = true;
-    while going ~ {
-        c = byteAtCursor(&t);
-        if c = 32 || c = 9 || c = 10 || c = 13 || c = 11 || c = 12 { t = advance(t, 1); }
-        else if c = 47 && t.pos >= 0 && t.pos + 1 < size(t.text.bytes) && toInt(get(&t.text.bytes, t.pos + 1)) = 47 {
-            while byteAtCursor(&t) >= 0 && byteAtCursor(&t) != 10 ~ { t = advance(t, 1); };
-        } else { going = false; };
-    };
-    return t;
-};
-fn identByte(c: Int) -> Bool ~ { return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c = 95 || c = 39; };
-
-// (Haskell's show of the character: a keyword's end or the end of the input was expected; of a one-character string:
-// a symbol was)
-fn configError(marker: &String, t: &Cursor, asCharacter: Bool, expecting: &String) -> Config ~ {
-    return configErrorAt(marker, t, byteAtCursor(t), asCharacter, expecting);
-};
-fn configErrorAt(marker: &String, t: &Cursor, c: Int, asCharacter: Bool, expecting: &String) -> Config ~ {
-    msg = cat(cat(cat(cat(cat(String::fromStr("package configuration: "), showText(marker)), String::fromStr(" (line ")), intText(t.line)), String::fromStr(", column ")), intText(t.col));
+fn markerConfigError(marker: &String, err: &MarkerError) -> Config ~ {
+    msg = cat(cat(cat(cat(cat(String::fromStr("package configuration: "), showText(marker)), String::fromStr(" (line ")), intText(err.line)), String::fromStr(", column ")), intText(err.col));
+    c = err.unexpectedByte;
     unexpected = String::fromStr("end of input");
     if c >= 0 && c < 256 {
         unexpected = showText(String { bytes: [toByte(c)] });
-        if asCharacter {
+        if err.asCharacter {
             quoted = [toByte(39)];
             if c = 39 { quoted.push(toByte(92)); quoted.push(toByte(39)); }
             else if c = 34 { quoted.push(toByte(34)); }
@@ -1619,5 +1506,5 @@ fn configErrorAt(marker: &String, t: &Cursor, c: Int, asCharacter: Bool, expecti
         };
     };
     msg = cat(cat(cat(&msg, String::fromStr("):\nunexpected ")), &unexpected), String::fromStr("\n"));
-    return Config { ok: false, msg: cat(&msg, expecting), noPrelude: false, coreModules: [] };
+    return Config { ok: false, msg: cat(&msg, &err.expecting), noPrelude: false, coreModules: [] };
 };
