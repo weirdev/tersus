@@ -185,7 +185,7 @@ def exercise(tersus, clang, root, *, extra_cases=()):
     compare('effects', EFFECT.encode(), b'CBAA3\n')
     compare('pack', PACK.encode(), b'41\n', pack=True)
     kind, expected, source = corpus_case('clone_elision.tests', 'Clone elision preserves checked overflow in a helper')
-    assert kind == b'KIND runtime-fail'
+    assert kind == b'KIND run-trap'
     compare('trap', source, expected, trap=True)
     compare('nonreturn', NONRETURN.encode(), b'', nonreturn=True)
     compare('borrow-noop', b'return 42;\n', b'42\n', borrow_work=(1, 0, 0, 0))

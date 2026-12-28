@@ -13,7 +13,7 @@ import mir::full::read { noFull };
 import mir::full::tokens { integerAt, quotedAt, textAt, textStrAt, wordIs };
 import mir::full::write { compactProgramArena };
 import compiler::elf { auditElfPath };
-import compiler::os { Worker, countNewlines, emptyWorkerImage, ensureDir, execMemfd, execMemfdCapture, getEnvStr, isFile, joinPath, joinPathStr, monotonicMs, readFileAll, renamePath, sha256FileStd, sha256Str, sha256String, trimAsciiStr, unlinkPath, writeFileAtomic, callE0Worker, StatusOut, parseNonNegInt, statusErr, statusOk };
+import compiler::os { Worker, countNewlines, emptyWorkerImage, ensureDir, execMemfd, execMemfdCapture, getEnvStr, isFile, joinPath, joinPathStr, monotonicMs, readFileAll, renamePath, sha256FileStd, sha256Str, sha256String, trimAsciiStr, unlinkPath, writeFileAtomic, callE0Worker, StatusOut, parseNonNegInt, statusErr, statusOk, statusRefused };
 import compiler::capture { CaptureOpts, PkgRoot, buildStdSnapshot, captureOverlay, captureFileEntryWithRoots, captureSourceTextFromSnap };
 import compiler::proof { EncodedFrame, EncodedFrameSpan, extractModelStorage, packFramesBatch, packFrameViewsBatch, parseEncodedFrames, prepareProofView };
 import compiler::proofbatch { BatchKind, BatchOutcome, ReconcileResult, ScheduledBatch, buildScheduledBatches, buildSerialSchedule, canReusePreEncodeCache, canReuseVerdictCache, computeVerdictNs, evaluateValidatorExec, evaluateValidatorExecRaw, publishReconciledMarkers, reconcileBatchOutcomes, verdictDirName, verdictMarkerPath, verifyBatchSchedule };
@@ -24,6 +24,7 @@ import compiler::pipeline { LinkOut, callE0Direct, captureFullMir, elaborateAndL
 
 struct ProofOut {
     pub ok: Bool,
+    pub refused: Bool,
     pub error: String
 };
 impl Clone for ProofOut { };
@@ -236,6 +237,7 @@ fn fetchFailureNote(e0: &Worker, mono: Bool, viewMir: &String, frameName: &Strin
     if res.ok && res.code = 0 && size(&res.stdout.bytes) > 0 {
         rv = res.stdout.asStr();
         raw = trimAsciiStr(rv);
+        if raw.same("NONE") { return formatRefusalWithNote(false, String::new(), frameName, outcome); };
         if let Option::Some { value: tv } = tokenizeMirStr(raw).out {
             if size(&tv) = 2 && wordIs(&tv, 0, "NOTE") && quotedAt(&tv, 1) {
                 noteText = textAt(&tv, 1);
@@ -243,7 +245,7 @@ fn fetchFailureNote(e0: &Worker, mono: Bool, viewMir: &String, frameName: &Strin
             };
         };
     };
-    return formatRefusalWithNote(false, String::new(), frameName, outcome);
+    return String::new();
 };
 
 struct ValChunkWork {
@@ -511,7 +513,8 @@ fn formatReconciledFailureWith(rec: &ReconcileResult, e0: &Worker, mono: Bool, v
         } else {
             fetchFailureNote(e0, mono, viewMir, &rec.refusalFailName, outcome)
         };
-        return statusErr("Validation failed: ".concatString(&note));
+        if size(&note.bytes) = 0 { return statusErr(String::fromStr("validation note worker failed or returned malformed output")); };
+        return statusRefused("Validation failed: ".concatString(&note));
     };
     return statusErr(String::fromStr("Validation failed: validator batch reconciliation failed"));
 };
@@ -688,6 +691,7 @@ fn traceValidatorFrame<'a>(ordinal: Int, name: Str<'a>, payloadSize: Int, hash: 
 
 struct ValFramesDetailedOut {
     pub ok: Bool,
+    pub refused: Bool,
     pub error: String,
     pub uncachedFrames: Int,
     pub usedPool: Bool,
@@ -741,14 +745,14 @@ fn runValidatorFramesDetailed(
             emptyRec = reconcileBatchOutcomes(0, []);
             dLog = profileValidatorBatches("typed", nf, 0, 0, [], &emptyRec, traceKeys);
         };
-        return ValFramesDetailedOut { ok: true, error: String::new(), uncachedFrames: 0, usedPool: false, noteReplayed: false };
+        return ValFramesDetailedOut { ok: true, refused: false, error: String::new(), uncachedFrames: 0, usedPool: false, noteReplayed: false };
     };
 
     if total <= 16 {
         batches = buildSerialSchedule(total, 24);
         sc = verifyBatchSchedule(total, &batches);
         if !sc.ok {
-            return ValFramesDetailedOut { ok: false, error: sc.error, uncachedFrames: total, usedPool: false, noteReplayed: false };
+            return ValFramesDetailedOut { ok: false, refused: false, error: sc.error, uncachedFrames: total, usedPool: false, noteReplayed: false };
         };
         (rec, batchHashes) = runValidatorSerialBatches(valPath, valHash16, cacheDir, uncached, uncachedHashes, &batches, useCache && observeLogical);
         if prof { dLog = profileValidatorBatches("typed", nf, total, 1, &batchHashes, &rec, traceKeys); };
@@ -758,9 +762,9 @@ fn runValidatorFramesDetailed(
         if !rec.ok {
             failOut = formatReconciledFailureWith(&rec, e0, mono, viewMir, hasFallback, fallbackProg, allowNoteReplay);
             replayed = allowNoteReplay && !rec.hasExecError && rec.hasRefusal;
-            return ValFramesDetailedOut { ok: false, error: failOut.error, uncachedFrames: total, usedPool: false, noteReplayed: replayed };
+            return ValFramesDetailedOut { ok: false, refused: failOut.refused, error: failOut.error, uncachedFrames: total, usedPool: false, noteReplayed: replayed };
         };
-        return ValFramesDetailedOut { ok: true, error: String::new(), uncachedFrames: total, usedPool: false, noteReplayed: false };
+        return ValFramesDetailedOut { ok: true, refused: false, error: String::new(), uncachedFrames: total, usedPool: false, noteReplayed: false };
     };
 
     workers = 4;
@@ -774,7 +778,7 @@ fn runValidatorFramesDetailed(
     batches = buildScheduledBatches(&order, &cStarts, &cEnds);
     sc = verifyBatchSchedule(total, &batches);
     if !sc.ok {
-        return ValFramesDetailedOut { ok: false, error: sc.error, uncachedFrames: total, usedPool: true, noteReplayed: false };
+        return ValFramesDetailedOut { ok: false, refused: false, error: sc.error, uncachedFrames: total, usedPool: true, noteReplayed: false };
     };
     (rec, batchHashes) = runValidatorPoolBatches(valPath, uncached, uncachedHashes, &batches, workers);
     if prof { dLog = profileValidatorBatches("typed", nf, total, workers, &batchHashes, &rec, traceKeys); };
@@ -784,9 +788,9 @@ fn runValidatorFramesDetailed(
     if !rec.ok {
         failOut = formatReconciledFailureWith(&rec, e0, mono, viewMir, hasFallback, fallbackProg, allowNoteReplay);
         replayed = allowNoteReplay && !rec.hasExecError && rec.hasRefusal;
-        return ValFramesDetailedOut { ok: false, error: failOut.error, uncachedFrames: total, usedPool: true, noteReplayed: replayed };
+        return ValFramesDetailedOut { ok: false, refused: failOut.refused, error: failOut.error, uncachedFrames: total, usedPool: true, noteReplayed: replayed };
     };
-    return ValFramesDetailedOut { ok: true, error: String::new(), uncachedFrames: total, usedPool: true, noteReplayed: false };
+    return ValFramesDetailedOut { ok: true, refused: false, error: String::new(), uncachedFrames: total, usedPool: true, noteReplayed: false };
 };
 
 fn runValidatorFrames(
@@ -806,6 +810,7 @@ fn runValidatorFrames(
     observeLogical: Bool
 ) -> StatusOut ~ {
     d = runValidatorFramesDetailed(valPath, valHash16, verdictNs, cacheDir, framesIn, useCache, prof, traceKeys, e0, mono, viewMir, hasFallback, fallbackProg, observeLogical, true);
+    if d.refused { return statusRefused(d.error); };
     if !d.ok { return statusErr(d.error); };
     return statusOk(if d.usedPool { String::fromStr("parallel-ok") } else { String::fromStr("serial-ok") });
 };
@@ -1149,6 +1154,7 @@ fn storePreEncodeMarker(cacheDir: &String, verdictNs: &String, marker: &String) 
 
 struct ProofDetailedOut {
     pub ok: Bool,
+    pub refused: Bool,
     pub error: String,
     pub uncachedFrames: Int,
     pub usedPool: Bool,
@@ -1156,7 +1162,11 @@ struct ProofDetailedOut {
 };
 
 fn proofDetailedErr(msg: String) -> ProofDetailedOut ~ {
-    return ProofDetailedOut { ok: false, error: msg, uncachedFrames: 0, usedPool: false, noteReplayed: false };
+    return proofDetailedFailure(false, msg);
+};
+
+fn proofDetailedFailure(refused: Bool, msg: String) -> ProofDetailedOut ~ {
+    return ProofDetailedOut { ok: false, refused: refused, error: msg, uncachedFrames: 0, usedPool: false, noteReplayed: false };
 };
 
 fn validateLinkedProgramDetailed(e0: &Worker, val: &ValInfo, cacheDir: &String, linked: &LinkOut, skipCache: Bool) -> ProofDetailedOut ~ {
@@ -1269,7 +1279,7 @@ fn validateLinkedProgramDetailed(e0: &Worker, val: &ValInfo, cacheDir: &String, 
                 } else {
                     String::fromStr("Validation failed: emitter worker failed during validation-encode")
                 };
-                return proofDetailedErr(eMsg2);
+                return proofDetailedFailure(eResp.code = 1 && size(&eResp.error.bytes) > 0, eMsg2);
             };
             if size(&eResp.entries) = 0 {
                 return proofDetailedErr(String::fromStr("malformed validation encoder OK header"));
@@ -1282,6 +1292,7 @@ fn validateLinkedProgramDetailed(e0: &Worker, val: &ValInfo, cacheDir: &String, 
             if !vCheck.ok {
                 return ProofDetailedOut {
                     ok: false,
+                    refused: vCheck.refused,
                     error: vCheck.error,
                     uncachedFrames: vCheck.uncachedFrames,
                     usedPool: vCheck.usedPool,
@@ -1291,6 +1302,7 @@ fn validateLinkedProgramDetailed(e0: &Worker, val: &ValInfo, cacheDir: &String, 
             dWrV = storePreEncodeMarker(cacheDir, &val.verdictNs, &progMark);
             return ProofDetailedOut {
                 ok: true,
+                refused: false,
                 error: String::new(),
                 uncachedFrames: vCheck.uncachedFrames,
                 usedPool: vCheck.usedPool,
@@ -1309,25 +1321,25 @@ fn validateLinkedProgramDetailed(e0: &Worker, val: &ValInfo, cacheDir: &String, 
             encV = enc.value.asStr();
             batch = parseEncodedFrames(encV);
             dpEnc = profLog(prof, "val_encode", tEnc);
-            if !batch.ok { return proofDetailedErr(batch.error); };
+            if !batch.ok { return proofDetailedFailure(batch.refused, batch.error); };
             tRun = monotonicMs();
             keptIdx = filterBridgeFrameIndices(encV, &batch.spans, &physBridges);
             vc1 = runValidatorFrameViews(&val.path, &val.verdictNs, cacheDir, encV, &batch.spans, &keptIdx, useFrameCache, prof, traceKeys, e0, prep.mono, &viewMirRes.value);
             dpRun = profLog(prof, "val_run", tRun);
-            if !vc1.ok { return proofDetailedErr(vc1.error); };
+            if !vc1.ok { return proofDetailedFailure(vc1.refused, vc1.error); };
             dWrV = storePreEncodeMarker(cacheDir, &val.verdictNs, &progMark);
-            return ProofDetailedOut { ok: true, error: String::new(), uncachedFrames: 0, usedPool: false, noteReplayed: false };
+            return ProofDetailedOut { ok: true, refused: false, error: String::new(), uncachedFrames: 0, usedPool: false, noteReplayed: false };
         };
     } else {
         dpHitV = profLog(prof, "val_prog_cache_hit", tSer);
     };
 
-    return ProofDetailedOut { ok: true, error: String::new(), uncachedFrames: 0, usedPool: false, noteReplayed: false };
+    return ProofDetailedOut { ok: true, refused: false, error: String::new(), uncachedFrames: 0, usedPool: false, noteReplayed: false };
 };
 
 fn validateLinkedProgram(e0: &Worker, val: &ValInfo, cacheDir: &String, linked: &LinkOut, skipCache: Bool) -> ProofOut ~ {
     d = validateLinkedProgramDetailed(e0, val, cacheDir, linked, skipCache);
-    return ProofOut { ok: d.ok, error: d.error };
+    return ProofOut { ok: d.ok, refused: d.refused, error: d.error };
 };
 
 // REQ-008: Build the validator from lib/validation/ and prove ALL THREE fresh sides before caching or trusting it.

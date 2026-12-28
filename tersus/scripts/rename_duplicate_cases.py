@@ -21,9 +21,9 @@ def headers(data):
         while (field := src.readline()) not in (b"END\n", b"END"):
             if field.startswith(b"KIND "):
                 kind = field[5:].rstrip(b"\n")
-            elif field == b"OPT no-prelude\n" or field.startswith(b"EXIT "):
+            elif field == b"OPT no-prelude\n":
                 continue
-            elif field.startswith((b"OPT arg ", b"EXPECT ", b"STDIN ", b"SOURCE ", b"FILE ", b"DATA ")):
+            elif field.startswith((b"OPT arg ", b"EXPECT ", b"STDERR ", b"STDIN ", b"SOURCE ", b"FILE ", b"DATA ")):
                 n = int(field.rsplit(b" ", 1)[1])
                 if n < 0 or len(src.read(n)) != n:
                     raise ValueError(f"bad blob in {name!r}")

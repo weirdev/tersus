@@ -1,25 +1,23 @@
 # `.tests` corpus format
 
-One file per group under `corpus/`. A file is a sequence of cases; a line
-starting with `#` before the first `CASE` is a comment and nothing else in the
-file is.
-
-Every blob is **length-prefixed in bytes** and followed by exactly one newline
-that is *not* part of the blob, so a source containing `END`, `SOURCE`, CRLF,
-NUL or any UTF-8 is carried losslessly with no escaping.
+A suite is a sequence of cases. Blank lines and `#` comments may appear between
+cases. Blob lengths count **bytes**, not characters. Follow each blob with one
+newline that is not part of the blob. This lets a source contain `END`, CRLF,
+NUL or UTF-8 without escaping.
 
 ```
 CASE <name>                       one line, free text
-KIND <kind>                       one line
-OPT <flag>                        optional, repeatable
+KIND <kind>
+OPT no-prelude                    optional
 OPT arg <n>                       optional, repeatable: a program argument
 <n bytes>
-EXPECT <n>                        optional
+EXPECT <n>                        see table below
 <n bytes>
-EXIT <status>                     optional, runtime-fail only: decimal 1..255, no blob
+STDERR <n>                        optional, run-exit only
+<n bytes>
 STDIN <n>                         optional
 <n bytes>
-FILE <relative path> <n>          optional, repeatable (package cases)
+FILE <relative path> <n>          repeatable (package cases)
 <n bytes>
 DATA <relative path> <n>          optional, repeatable: a file on disk before the run
 <n bytes>
@@ -27,10 +25,6 @@ SOURCE <n>                        single-file cases
 <n bytes>
 END
 ```
-
-Reading it needs no escaping logic: read a line, split on the first space,
-if the keyword takes a blob read the decimal byte count, read that many bytes,
-then discard one newline.
 
 ## Discovery and selection
 
@@ -78,55 +72,107 @@ computed by the runner. Without `--write` the script checks for duplicates.
 
 ## Kinds
 
-| kind | what the runner does | verdict |
+| Kind | Required result | `EXPECT` |
 |---|---|---|
-| `check-pass` | `tersus check <entry>` | exit 0 and stdout `OK` |
-| `check-fail` | `tersus check <entry>` | non-zero exit, and `EXPECT` (when present) is a substring of stderr |
-| `run-eq` | `tersus run <entry> <args>` | exit 0 and stdout equals `EXPECT` exactly |
-| `run-fail` | `tersus run <entry> <args>` | fails at any stage (capture, elaboration, validation, backend, build, or the program itself), and `EXPECT` (when present) is a substring of that stage's error or the program's stderr |
-| `runtime-fail` | `tersus run <entry> <args>` | every stage through launch succeeds, the program exits non-zero, `EXPECT` (when present) is a substring of its stderr, and, when `EXIT` is present, the program exited normally (not killed by a signal) with that status |
-| `assumptions-eq` | `tersus assumptions <entry>` | stdout equals `EXPECT` |
-| `pkg-check-pass` / `pkg-check-fail` / `pkg-run-eq` / `pkg-assumptions-eq` | the same, over the `FILE` tree with `app/main.tersus` as the entry | as above |
-
-Use `runtime-fail` for a program that must compile and then fail while it
-runs; `run-fail` also passes when compilation fails, so it is for errors
-caught before the program starts. A `runtime-fail` case needs a non-empty
-`EXPECT`, an `EXIT`, or both, and an empty `EXPECT` is refused: a trap that
-prints nothing (`intrinsic::trap(n)` exits with status `n`) is pinned with
-`EXIT n`. `EXIT` matches only a normal exit, so `EXIT 139` does not match a
-program killed by `SIGSEGV`. `DATA`, `STDIN`, and `OPT arg` apply to `run-eq` and `runtime-fail`
-alike.
-
-The runner builds programs in checked mode (`--freestanding-checked`) only
-when `tersus test` itself is given `--freestanding-checked`; otherwise, as in
-CI, cases run unchecked.
+| `check-pass` | Check, prove and check erasure | Not needed |
+| `parse-fail` | Parser rejects the source | Diagnostic substring |
+| `check-fail` | Parsing succeeds; resolution, type checking, moves, linking or spawn checks reject it | Diagnostic substring |
+| `proof-fail` | Checking succeeds; the proof encoder rejects the program or the validator returns a refusal | Diagnostic substring |
+| `build-fail` | Proof succeeds; code generation rejects the program, e.g. a cast at erasure, an implicit copy at ownership or a verifier rejection | Diagnostic substring |
+| `run-trap` | The program runs and reports a runtime error (evaluation failure with status 1 or memory check with status 99) | Substring of the final diagnostic line only, excluding the newline |
+| `run-exit` | The program runs and exits normally with a specific nonzero status, without a runtime error report | Decimal exit code, 1–255; optional `STDERR` requires a nonblank substring of stderr too |
+| `run-eq` | Exit 0 | Exact stdout, including newlines |
+| `assumptions-eq` | Render assumptions after linking | Exact output |
 
 Each case needs exactly one recognized `KIND`. Single-file cases require a
-`SOURCE` field. Package cases require a `FILE` named `app/main.tersus` or
-`main.tersus`. Discovery checks these fields even for unselected cases.
-An out-of-range `EXIT` is always a discovery error. The runner checks whether
-`EXIT` applies to the chosen kind and whether a `runtime-fail` expectation is
-present and nonempty when it runs that case. Those are test failures (exit 1),
-not discovery errors, so they do not prevent listing or running other cases.
+`SOURCE` field. Prefix the kind with `pkg-` to use the `FILE` tree instead.
+For example, `pkg-assumptions-eq` compares the package's assumptions with
+`EXPECT`. The entry is `app/main.tersus`, falling back to `main.tersus`.
+Discovery checks these fields and the failure expectations even for unselected
+cases. A missing diagnostic or an invalid exit code is a discovery error
+(exit 2), not a failed test (exit 1).
 
 ## Options
 
-| option | meaning |
-|---|---|
-| `no-prelude` | pass `--no-prelude` before the command |
-| `arg <n>` | append this argument after the entry file |
+Use `OPT no-prelude` to disable the prelude. `OPT arg` and `STDIN` supply the
+program's arguments and input for `run-eq`, `run-trap` and `run-exit`.
+Corpus programs run unchecked by default, including in CI. Pass
+`--freestanding-checked` before `test` to enable checked execution.
 
-`STDIN` is written to the program's standard input. `DATA` files are written
-into the directory the program runs in before it starts (the files it reads),
-and `FILE` holds the sources of a package case; both are byte-exact, so a
-file of all 256 byte values round-trips.
+Every corpus program runs in a fresh working directory, including programs
+without `DATA`. Each `DATA` blob supplies one file in that directory. Use
+relative paths without `..` components for `DATA` and `FILE`. The runner removes
+the directory after execution. This isolates relative files between cases;
+it isn't a sandbox for arbitrary program I/O. Standalone `.tersus` integration
+programs still run in the caller's working directory.
+
+## Migrating negative cases
+
+Replace `run-fail` and `runtime-fail` with the specific kind from the table.
+For a normal nonzero exit, move the decimal status from `EXIT` into an `EXPECT`
+blob and any expected stderr text from `EXPECT` into `STDERR`. The `EXIT` field
+is no longer accepted. For a runtime diagnostic, use `run-trap` instead.
+Keep the `CASE` name unchanged, including any historical `[run-fail NN]` suffix.
+
+For compiler errors, choose the first stage that should reject the program.
+`check-fail` no longer includes syntax, proof or erasure failures.
+The runner stops when the requested compiler stage
+succeeds. It cannot pass a case by finding the expected words in another
+stage's error. A diagnostic must be nonblank; a bare `Validation failed`,
+`Could not prove`, `Parse error` or `Type error` is not enough. Prefer the
+actual obligation or the specific type mismatch.
+
+```
+CASE false upper bound
+KIND proof-fail
+EXPECT 22
+Could not prove: x < 4
+SOURCE 20
+x = 5; affirm x < 4;
+END
+CASE explicit exit
+KIND run-exit
+EXPECT 2
+77
+STDERR 4
+SKIP
+SOURCE 79
+import std::process { exit }; "SKIP: no fixture".printError(); return exit(77);
+END
+```
+
+`intrinsic::trap(101)` and `intrinsic::trap(102)` terminate silently via
+`exit_group`; use `run-exit` with `101` or `102`. A signal is not a normal
+exit with code `128 + signal`. For diagnostic traps such as integer overflow,
+use `run-trap` with `Integer overflow`, not `run-exit` with `1`.
+
+The runner recognizes these exact final stderr lines, terminated by `\n`:
+
+- Exit 1: `Evaluation failed: Integer overflow` or `Evaluation failed: Out of memory`.
+- Exit 99: `Memory check failed: ` followed by `buffer overflow`,
+  `a value that was freed is grown`,
+  `a value is freed twice, or what is freed is not a value`, or
+  `<n> values were not freed` (`n` is a positive decimal of up to 12 digits).
+
+The record must start at the beginning of stderr or immediately after `\n`.
+If it follows unterminated output such as `progress`, **neither** `run-trap`
+nor `run-exit` passes. The exception is a line consisting of `FAIL: ` and an
+exit-1 record, which the runner treats as an ordinary `std::testing::fail`
+exit. All other normal nonzero exits use `run-exit`. The runner sees only
+stderr and the exit status: a program can print an identical line and exit
+with the corresponding code, or print just `FAIL: ` before a real overflow.
+Those cases are indistinguishable. End progress messages with a newline.
+
+Capture, staging, malformed worker replies, unavailable workers, validator
+execution errors, clang/linker failures, executable audit, launch, capture of
+output and cleanup errors fail the test. No kind expects a harness failure.
+`build-fail` tests compiler refusals, not a broken host toolchain.
 
 ## What `run-eq` expects
 
-A freestanding `tersus run` prints what the program wrote, then the value it
-returned rendered as `Cli.renderValue` / `MirEval.renderMirValue` render it,
-then one newline — and prints nothing at all when the program wrote nothing
-and returned nothing:
+A freestanding program prints what it wrote, then its return value and a
+newline. If it wrote nothing and returned nothing, use `EXPECT 0` with an empty
+blob. Return values print as follows:
 
 | value | printed |
 |---|---|
@@ -141,3 +187,11 @@ and returned nothing:
 | function | `<function>` |
 
 So `EXPECT` for `run-eq` is the whole stdout including that final newline.
+
+## Runner regressions
+
+Run from `tersus/` with a compiler rebuilt from this source:
+
+```sh
+python3 scripts/run_integration.py failure_stages failure_workers mir_passes_and_cli_p2
+```

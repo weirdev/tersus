@@ -21,9 +21,9 @@ import mir::ownership::refwrites { expandRefWrites };
 import mir::reachability::prune { pruneProgram };
 import mir::reader::reader { ghostProgramAt };
 import mir::writer::writer { writeProgramWithGhosts };
-import compiler::os { ExecOut, Sha256DigestBuf, Worker, absPath, countNewlines, ensureDir, getEnvStr, getExePath, isDir, isFile, joinPath, joinPathStr, monotonicMs, sha256BufFinish, sha256BufMaybeFlush, sha256BufNew, sha256FileStd, startWorker, trimAscii, trimAsciiStr, writeFileAtomic, callF0Worker, callE0Worker, StatusOut, parseNonNegInt, statusErr, statusOk };
+import compiler::os { ExecOut, Sha256DigestBuf, Worker, absPath, countNewlines, ensureDir, getEnvStr, getExePath, isDir, isFile, joinPath, joinPathStr, monotonicMs, sha256BufFinish, sha256BufMaybeFlush, sha256BufNew, sha256FileStd, startWorker, trimAscii, trimAsciiStr, writeFileAtomic, callF0Worker, callE0Worker, StatusOut, parseNonNegInt, statusErr, statusOk, statusRefused };
 import compiler::capture { CaptureOpts, buildStdSnapshot, captureStdInventory, quoteWire };
-import compiler::handoff { ElaboratedUnit, parsePackageReplyHeader, parsePackageReplyNextBatch, parsePackageReplyText, parsePackageReplyTextWithIface };
+import compiler::handoff { moveRefusal, preferFinishError, settledFinishError, ElaboratedUnit, parsePackageReplyHeader, parsePackageReplyNextBatch, parsePackageReplyText, parsePackageReplyTextWithIface };
 import compiler::receipt { LinkUnit, captureLinkReceiptExpect, checkLinkReceiptExpect, extractLangItems, programHasPackClosure };
 import compiler::backend { ParsedMir12, checkEraseScope, checkVerifyScope, completeErasedInstancesProgram, emitMirForEraseTo, emitMirForOwnershipTo, emitMirForVerifyTo, emitOwnedMir1ForEmitterTo, hasAnyGenericFn, hasExpandableWrites, hasExpandableWritesFn, mergeErasedProgram, parseMir12Text, parsedMir12Err, restoreMonoOwnershipText, restoreOwnershipProgram, withoutGenericProgram };
 import compiler::backend::wire { keepSourceLocations };
@@ -32,6 +32,7 @@ import compiler::stdcache { ParsedFull, StdLibCache, WorkerCacheState, assembleS
 
 struct LinkOut {
     pub ok: Bool,
+    pub refused: Bool,
     pub error: String,
     pub linkedMir: String,
     pub linkedProg: FullProgram,
@@ -40,8 +41,9 @@ struct LinkOut {
     pub coreMir: String
 };
 impl Clone for LinkOut { };
-fn linkErr(msg: String) -> LinkOut ~ {
-    return LinkOut { ok: false, error: msg, linkedMir: String::new(), linkedProg: noFull(), hasCore: false, coreProg: noFull(), coreMir: String::new() };
+fn linkErr(msg: String) -> LinkOut ~ { return linkFailure(false, msg); };
+fn linkFailure(refused: Bool, msg: String) -> LinkOut ~ {
+    return LinkOut { refused: refused, ok: false, error: msg, linkedMir: String::new(), linkedProg: noFull(), hasCore: false, coreProg: noFull(), coreMir: String::new() };
 };
 fn profEnabled() -> Bool ~ {
     ev = getEnvStr("TERSUS_PROFILE");
@@ -284,6 +286,34 @@ fn captureEmitPrep(p: &FullProgram) -> StatusOut ~ {
     };
     return statusOk(String::fromBytes(cur.intoInner()));
 };
+// The framed E0 protocol also uses status 1 for malformed requests. Only
+// source-level diagnostics from the relevant pass count as refusals.
+fn isBuildRefusal(code: Int, msg: &String) -> Bool ~ {
+    if code = 1 { return msg.startsWith("the ownership tool refused ownership: in ") || msg.startsWith("Type error: "); };
+    // Fused emit reserves 2 for verification refusals, 3 for emitter failures.
+    return code = 2 && size(&msg.bytes) > 0;
+};
+fn isLinkRefusal(msg: &String) -> Bool ~ {
+    // The copy pass runs during linking, before the validator, despite its prefix.
+    return msg.startsWith("Validation failed: Type error: ") || msg.startsWith("Validation failed: recursive cycle involving ");
+};
+fn emitterDiagnostic(stderr: &String) -> String ~ {
+    if !stderr.contains("[PROF:E0] ") { return trimAscii(stderr); };
+    lines = Lines::new();
+    text = stderr.asStr();
+    msg = String::new();
+    while lines.pos < text.bytes.len ~ {
+        line = lines.nextLine(text);
+        if line.startsWith("[PROF:E0] ") {
+            dProf = line.printError();
+            dNl = "\n".printError();
+        } else {
+            if size(&msg.bytes) > 0 { dBreak = msg.pushByte(toByte(10)); };
+            dLine = msg.pushStrView(line);
+        };
+    };
+    return trimAscii(&msg);
+};
 fn runE0<'a>(e0: &Worker, body: &String, label: Str<'a>) -> StatusOut ~ {
     dd = maybeDumpPass("em", label, body);
     return runE0WithoutDump(e0, body, label);
@@ -292,7 +322,15 @@ fn runE0WithoutDump<'a>(e0: &Worker, body: &String, label: Str<'a>) -> StatusOut
     res = callE0Worker(e0, body);
     if !res.ok { return statusErr("emitter worker failed during ".concat(label)); };
     if res.code != 0 {
-        if size(&res.stderr.bytes) > 0 { return statusErr(trimAscii(&res.stderr)); };
+        if size(&res.stderr.bytes) > 0 {
+            msg = emitterDiagnostic(&res.stderr);
+            if label.same("mono-ownership-emit") && isBuildRefusal(res.code, &msg) { return statusRefused(msg); };
+            if res.code = 1 && label.same("link") && isLinkRefusal(&msg) { return statusRefused(msg); };
+            if res.code = 1 && label.same("check-spawns") && (msg.startsWith("Move error: ") || msg.startsWith("Type error: ")) { return statusRefused(msg); };
+            if res.code = 1 && label.same("erase") && msg.startsWith("in ") && msg.contains(": Block::cast from ") { return statusRefused(msg); };
+            if label.same("finish-lowered") && res.code != 1 { return statusErr("unexpected emitter worker status: ".concatString(&msg)); };
+            return statusErr(msg);
+        };
         errMsg = String { bytes: List::withCapacity(28 + label.bytes.len) };
         dE0 = errMsg.pushStrView("emitter pass ");
         dE1 = errMsg.pushStrView(label);
@@ -375,6 +413,7 @@ fn callE0Direct(req: E0DirectReq) -> E0DirectResp ~ {
     (rem, resBox) = listPopValue(boxList);
     E0DirectPair { req: unusedReq, resp: resp } = Box::unbox(resBox);
     if !resp.ok && size(&resp.error.bytes) = 0 {
+        resp.code = 0 - 1;
         resp.error = String::fromStr("direct E0 entry unavailable");
     };
     if e0OpcodeShouldTrimHeap(op) {
@@ -503,7 +542,8 @@ fn runFinishThreadWorker(exePath: &String, useDirectE0: Bool, workCh: MpmcChanne
     };
     cw = startWorker(exePath, false);
     if !cw.ok {
-        // Do not drain or poison workCh so other healthy workers can still process all units.
+        doneMsg.ok = false;
+        doneMsg.error = String::fromStr("could not start finish-lowered worker");
         dDone0 = resCh.send(doneMsg);
         return 1;
     };
@@ -619,57 +659,35 @@ fn runFinishUnitsPool(e0: &Worker, units: &mut List<ElaboratedUnit>, workers: In
         return FinishUnitsOut { ok: true, error: String::new(), mirs: out, progs: emptyP, hasProgs: false };
     };
 
-    allOk = true;
     firstErr = String::new();
     activeWorkers = launched;
     received = 0;
+    let seen: List<Bool> = [];
+    for i in 0..nUnits { seen.push(false); };
     while activeWorkers > 0 [{ affirm activeWorkers >= 0; affirm received >= 0; }] ~ {
-        match resCh.recv() {
-            RecvResult::Value { value: it } => {
-                if it.workerDone {
-                    activeWorkers = activeWorkers - 1;
-                } else {
-                    received = received + 1;
-                    if !it.ok {
-                        if allOk {
-                            allOk = false;
-                            firstErr = if size(&it.error.bytes) > 0 { it.error } else { String::fromStr("finish-lowered worker failed") };
-                        };
-                    } else if useDirect {
-                        if it.idx >= 0 && it.idx < size(&outP) { outP.set(it.idx, it.prog); };
-                    } else if it.idx >= 0 && it.idx < size(&out) {
-                        out.set(it.idx, it.mir);
-                    };
-                };
-            },
-            RecvResult::Closed => {
-                if allOk {
-                    allOk = false;
-                    firstErr = String::fromStr("finish-lowered channel closed unexpectedly");
-                };
-                activeWorkers = 0;
-            },
+        rr = resCh.recv();
+        if rr is RecvResult::Value {
+            it = (rr as RecvResult::Value).value;
+            if !it.ok { firstErr = preferFinishError(firstErr, it.error); };
+            if it.workerDone {
+                activeWorkers = activeWorkers - 1;
+            } else if it.idx < 0 || it.idx >= size(&seen) || get(&seen, it.idx) {
+                firstErr = String::fromStr("invalid or duplicate finish-lowered result");
+            } else {
+                seen.set(it.idx, true);
+                received = received + 1;
+                if it.ok && useDirect && it.idx >= 0 && it.idx < size(&outP) { outP.set(it.idx, it.prog); };
+                if it.ok && !useDirect && it.idx >= 0 && it.idx < size(&out) { out.set(it.idx, it.mir); };
+            };
+        } else {
+            firstErr = String::fromStr("finish-lowered channel closed unexpectedly");
+            activeWorkers = 0;
         };
     };
     dSh = pool.shutdown();
-    if !allOk {
+    firstErr = settledFinishError(firstErr, received, pushed);
+    if size(&firstErr.bytes) > 0 {
         return FinishUnitsOut { ok: false, error: firstErr, mirs: empty, progs: emptyP, hasProgs: false };
-    };
-    if received < pushed {
-        if useDirect {
-            dr1 = drainDirectFinishWork(&workCh, &mut outP);
-            if !dr1.ok { return FinishUnitsOut { ok: false, error: dr1.error, mirs: empty, progs: emptyP, hasProgs: false }; };
-            if received + dr1.drained < pushed {
-                return FinishUnitsOut { ok: false, error: String::fromStr("finish-lowered worker stopped early"), mirs: empty, progs: emptyP, hasProgs: false };
-            };
-            return FinishUnitsOut { ok: true, error: String::new(), mirs: empty, progs: outP, hasProgs: true };
-        };
-        drT1 = drainTextFinishWork(e0, &workCh, &mut out);
-        if !drT1.ok { return FinishUnitsOut { ok: false, error: drT1.error, mirs: empty, progs: emptyP, hasProgs: false }; };
-        if received + drT1.drained < pushed {
-            return FinishUnitsOut { ok: false, error: String::fromStr("finish-lowered worker stopped early"), mirs: empty, progs: emptyP, hasProgs: false };
-        };
-        return FinishUnitsOut { ok: true, error: String::new(), mirs: out, progs: emptyP, hasProgs: false };
     };
     if useDirect {
         return FinishUnitsOut { ok: true, error: String::new(), mirs: empty, progs: outP, hasProgs: true };
@@ -1072,18 +1090,18 @@ fn finishLinkAndCheckSync(
         t3D = monotonicMs();
         lResp = callE0Direct(e0ReqUnits(dirUnits, libCount, true, pruneLibsD));
         dp4D = profLog(prof, "e0_link", t3D);
-        if !lResp.ok { return linkErr(lResp.error); };
+        if !lResp.ok { return linkFailure(lResp.code = 1 && isLinkRefusal(&lResp.error), lResp.error); };
         t5D = monotonicMs();
         rcptD = checkLinkReceiptExpect(&exp, libCount, lResp.program);
         dp6D = profLog(prof, "link_receipt", t5D);
         if !rcptD.ok { return linkErr(rcptD.error); };
         t6D = monotonicMs();
         spResp = callE0Direct(e0ReqProgram(e0OpcodeInt(E0Opcode::CheckSpawns), rcptD.program));
-        if !spResp.ok { return linkErr(spResp.error); };
+        if !spResp.ok { return linkFailure(spResp.code = 1 && (spResp.error.startsWith("Move error: ") || spResp.error.startsWith("Type error: ")), spResp.error); };
         linkedProgD = spResp.program;
         dp7D = profLog(prof, "check_spawns", t6D);
         return LinkOut {
-            ok: true, error: String::new(),
+            refused: false, ok: true, error: String::new(),
             linkedMir: String::new(),
             linkedProg: linkedProgD,
             hasCore: hasCore,
@@ -1140,7 +1158,7 @@ fn finishLinkAndCheckSync(
     linked = runE0(e0, &linkReq, "link");
     linkReq = String::new();
     dp4 = profLog(prof, "e0_link", t3);
-    if !linked.ok { return linkErr(linked.error); };
+    if !linked.ok { return linkFailure(linked.refused, linked.error); };
     t4 = monotonicMs();
     lp = parseFullText(&linked.value);
     dp5 = profLog(prof, "link_parse", t4);
@@ -1152,10 +1170,10 @@ fn finishLinkAndCheckSync(
     t6 = monotonicMs();
     spReq = buildCheckSpawnsReq(&linked.value);
     sp = runE0(e0, &spReq, "check-spawns");
-    if !sp.ok { return linkErr(sp.error); };
+    if !sp.ok { return linkFailure(sp.refused, sp.error); };
     dp7 = profLog(prof, "check_spawns", t6);
     return LinkOut {
-        ok: true, error: String::new(),
+        refused: false, ok: true, error: String::new(),
         linkedMir: linked.value,
         linkedProg: rcpt.program,
         hasCore: hasCore,
@@ -1198,7 +1216,7 @@ fn elaborateAndLinkWithPositions(f0: &Worker, e0: &Worker, req: String, hasCompi
     if !isDirectF0 && useStd {
         dMark = markF0StdLoaded(ws);
     };
-    if f0Res.code != 0 && size(&f0Res.stdout.bytes) = 0 {
+    if f0Res.code != 0 {
         msg = if size(&f0Res.stderr.bytes) > 0 { trimAscii(&f0Res.stderr) } else { String::fromStr("elaborator exited nonzero") };
         return linkErr(msg);
     };
@@ -1213,7 +1231,7 @@ fn elaborateAndLinkWithPositions(f0: &Worker, e0: &Worker, req: String, hasCompi
         streamDone = false;
         while !streamDone ~ {
             bOut = parsePackageReplyNextBatch(&f0Res.stdout, rPos, false);
-            if !bOut.ok { return linkErr(bOut.error); };
+            if !bOut.ok { return linkFailure(bOut.refused, bOut.error); };
             rPos = bOut.nextPos;
             streamDone = bOut.done;
             bUnits = bOut.units;
@@ -1223,7 +1241,7 @@ fn elaborateAndLinkWithPositions(f0: &Worker, e0: &Worker, req: String, hasCompi
                 } else {
                     finishUnitsParallel(e0, &mut bUnits)
                 };
-                if !bFin.ok { return linkErr(bFin.error); };
+                if !bFin.ok { return linkFailure(moveRefusal(&bFin.error), bFin.error); };
                 bProgs = bFin.progs;
                 let revBP: List<FullProgram> = List::withCapacity(size(&bProgs));
                 while size(&bProgs) > 0 [{ affirm size(bProgs) >= 0; }] shrinks size(bProgs) {
@@ -1260,7 +1278,7 @@ fn elaborateAndLinkWithPositions(f0: &Worker, e0: &Worker, req: String, hasCompi
         f0Res = ExecOut { ok: true, exitedZero: true, code: 0, signaled: false, stdout: String::new(), stderr: String::new() };
         dTrim1 = systemTrimHeap();
         dp1 = profLog(prof, "f0_parse", t1);
-        if !parsed.ok { return linkErr(parsed.error); };
+        if !parsed.ok { return linkFailure(parsed.refused, parsed.error); };
         nParsed = size(&parsed.units);
         if nParsed = 0 { return linkErr(String::fromStr("elaborator returned zero units")); };
         tFin = monotonicMs();
@@ -1270,7 +1288,7 @@ fn elaborateAndLinkWithPositions(f0: &Worker, e0: &Worker, req: String, hasCompi
             finishUnitsParallel(e0, &mut parsed.units)
         };
         dp2b = profLog(prof, "finish_lowered_e0", tFin);
-        if !finAll.ok { return linkErr(finAll.error); };
+        if !finAll.ok { return linkFailure(moveRefusal(&finAll.error), finAll.error); };
         parsedUnits = parsed.units;
     };
 
@@ -1328,17 +1346,17 @@ fn requestErase(e0: &Worker, prog: &FullProgram) -> StatusOut ~ {
     return runE0(e0, &prep.value, "erase");
 };
 // Only the parsed reply needs to survive into the merge.
-fn readEraseReply(e0: &Worker, prog: &FullProgram) -> ParsedMir12 ~ {
+fn readEraseReply(e0: &Worker, prog: &FullProgram) -> (Bool, ParsedMir12) ~ {
     er = requestErase(e0, prog);
-    if !er.ok { return parsedMir12Err(er.error.asStr()); };
-    return parseMir12Text(&er.value, "1");
+    if !er.ok { return (er.refused, parsedMir12Err(er.error.asStr())); };
+    return (false, parseMir12Text(&er.value, "1"));
 };
 fn eraseProgram(e0: &Worker, prog: FullProgram) -> ParsedFull ~ {
-    parsedEr = readEraseReply(e0, &prog);
-    if !parsedEr.ok { return parsedFullErr(parsedEr.error); };
+    (refused, parsedEr) = readEraseReply(e0, &prog);
+    if !parsedEr.ok { return ParsedFull { refused: refused, ok: false, error: parsedEr.error, program: noFull() }; };
     merged = mergeErasedProgram(prog, &parsedEr);
     if !merged.ok { return parsedFullErr(merged.error); };
-    return ParsedFull { ok: true, error: String::new(), program: merged.program };
+    return ParsedFull { refused: false, ok: true, error: String::new(), program: merged.program };
 };
 fn spliceExpandedFns(origFns: &List<FullFunction>, expanded: &List<FullFunction>) -> List<FullFunction> ~ {
     nExp = size(expanded);
@@ -1396,7 +1414,7 @@ fn expandRefWritesInProc(prog: FullProgram) -> ParsedFull ~ {
     outProg = prog;
     outProg.functions = outFns;
     outProg.entry = rest.program.entry;
-    return ParsedFull { ok: true, error: String::new(), program: outProg };
+    return ParsedFull { refused: false, ok: true, error: String::new(), program: outProg };
 };
 fn lowerRuntimeStorage(e0: &Worker, prog: FullProgram, skipGeneralErase: Bool) -> ParsedFull ~ {
     prof = profEnabled();
@@ -1410,7 +1428,7 @@ fn lowerRuntimeStorage(e0: &Worker, prog: FullProgram, skipGeneralErase: Bool) -
         t1 = monotonicMs();
         er = eraseProgram(e0, cur);
         dp1 = profLog(prof, "lower_erase", t1);
-        if !er.ok { return parsedFullErr(er.error); };
+        if !er.ok { return er; };
         t2 = monotonicMs();
         cur = pruneProgram(er.program);
         dp2 = profLog(prof, "lower_prune1", t2);
@@ -1434,7 +1452,7 @@ fn lowerRuntimeStorage(e0: &Worker, prog: FullProgram, skipGeneralErase: Bool) -
     t4 = monotonicMs();
     cur = completeErasedInstancesProgram(cur);
     dp4 = profLog(prof, "lower_complete", t4);
-    return ParsedFull { ok: true, error: String::new(), program: cur };
+    return ParsedFull { refused: false, ok: true, error: String::new(), program: cur };
 };
 
 struct PostStorage {
@@ -1471,13 +1489,15 @@ fn traceTextPackOrigins(e0: &Worker, text: &String, source: &Option<Box<FullProg
 
 struct EmitOut {
     pub ok: Bool,
+    pub refused: Bool,
     pub error: String,
     pub ir: String,
     pub hosted: Bool
 };
 impl Clone for EmitOut { };
-fn emitErr(msg: String) -> EmitOut ~ {
-    return EmitOut { ok: false, error: msg, ir: String::new(), hosted: false };
+fn emitErr(msg: String) -> EmitOut ~ { return emitFailure(false, msg); };
+fn emitFailure(refused: Bool, msg: String) -> EmitOut ~ {
+    return EmitOut { refused: refused, ok: false, error: msg, ir: String::new(), hosted: false };
 };
 fn formatEmitWireOpts(opts: &EmitUnitOpts) -> String ~ {
     out = String { bytes: List::withCapacity(128) };
@@ -1506,11 +1526,11 @@ fn parseEmitReply(raw: &String) -> EmitOut ~ {
     hdr = raw.sub(0, nl);
     if hdr.same("tersus-emit 1 hosted 0") {
         body = raw.sub(nl + 1, size(&raw.bytes)).toString();
-        return EmitOut { ok: true, error: String::new(), ir: body, hosted: false };
+        return EmitOut { refused: false, ok: true, error: String::new(), ir: body, hosted: false };
     };
     if hdr.same("tersus-emit 1 hosted 1") {
         body = raw.sub(nl + 1, size(&raw.bytes)).toString();
-        return EmitOut { ok: true, error: String::new(), ir: body, hosted: true };
+        return EmitOut { refused: false, ok: true, error: String::new(), ir: body, hosted: true };
     };
     return emitErr("emitter worker returned unexpected emit metadata header: ".concat(hdr));
 };
@@ -1523,7 +1543,7 @@ fn lowerAndEmitFusedWithOpts(e0: &Worker, prog: FullProgram, skipGeneralErase: B
     post = lowerToPostStorage(e0, input, skipGeneralErase);
     linked = post.linkedForReplay;
     runtime = post.runtime;
-    if !runtime.ok { return emitErr(runtime.error); };
+    if !runtime.ok { return emitFailure(runtime.refused, runtime.error); };
     cur = runtime.program;
     tSer = monotonicMs();
     why2 = checkEraseScope(&cur);
@@ -1555,9 +1575,9 @@ fn lowerAndEmitFusedWithOpts(e0: &Worker, prog: FullProgram, skipGeneralErase: B
             opts.entrySymbol.clone()
         ));
         dpE0 = profLog(prof, "emit_mono_own_ir", tE0);
-        if !feResp.ok { return emitErr(feResp.error); };
+        if !feResp.ok { return emitFailure(isBuildRefusal(feResp.code, &feResp.error), feResp.error); };
         if size(&originTrace.bytes) > 0 { dOrigins = originTrace.printError(); };
-        return EmitOut { ok: true, error: String::new(), ir: feResp.text, hosted: feResp.hosted };
+        return EmitOut { refused: false, ok: true, error: String::new(), ir: feResp.text, hosted: feResp.hosted };
     };
     m = captureFullMir(&cur);
     if !m.ok { return emitErr(m.error); };
@@ -1579,7 +1599,7 @@ fn lowerAndEmitFusedWithOpts(e0: &Worker, prog: FullProgram, skipGeneralErase: B
     tE0 = monotonicMs();
     out = runE0(e0, &req, "mono-ownership-emit");
     dpE0 = profLog(prof, "emit_mono_own_ir", tE0);
-    if !out.ok { return emitErr(out.error); };
+    if !out.ok { return emitFailure(out.refused, out.error); };
     dOrigins = traceTextPackOrigins(e0, &m.value, &linked);
     return parseEmitReply(&out.value);
 };

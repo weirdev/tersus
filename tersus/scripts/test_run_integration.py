@@ -103,7 +103,8 @@ class ManifestTest(unittest.TestCase):
             ['flat-patterns-b2'], ['check_max_flow_certificate'],
         ])
         self.assertEqual([[s.name for s in lane.suites] for lane in runtime_a.lanes], [
-            ['cache_and_seed_refusal:checked'], ['direct_loop_guards', 'clone_elision', 'worker_wire'],
+            ['cache_and_seed_refusal:checked', 'failure_workers:checked'],
+            ['failure_stages', 'direct_loop_guards', 'clone_elision', 'worker_wire'],
         ])
         self.assertEqual([s.name for s in runtime_b.lanes[0].suites[-2:]],
                          ['native_interfaces:fast', 'selected_imports:fast'])
