@@ -1,46 +1,17 @@
 import std::bitset::bitset { BitSet };
 import std::map { findEntryMap };
 import data::codec::codec { Token };
-import data::reader::reader { tokenizeMirStr };
 import data::intrinsics::intrinsics { isGhostIntrinsic, mirIntrinsicFromWord };
 import data::meta::meta { MirAttr };
-import data::defs::defs { DefEntry, defTypeIndexMap, defAllIndexMap, defFnIndexMap, defHasAttr };
-import mir::copies::keys { sameTokens };
-import mir::erase::erase { GhostIndex, buildGhostStructs, eraseDecls, eraseFunctionHeader, eraseTypeIn, indexLocals, isGhostFnName, plainDecls, plainType };
-import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord, extractOwnedElemRecords, fullFunctionHasDuplicateLocal, functionHasSendPack };
+import data::defs::defs { defHasAttr };
+import mir::erase::receipt { checkErasure, ghostRecordSet };
+import mir::full::runtimewire { ErasureProjection };
+import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord, extractOwnedElemRecords };
 import mir::full::environments { replaceEnvBase };
 import mir::full::records { EnvEntry, envEnd, envEntries, envStart, envTokens, orderEntries };
 import mir::full::tokens { intToken, integerAt, numberAt, quotedAt, refPrefixLen, textAt, textStrAt, typeEnd, word, wordIs };
-import mir::full::write { sortRecords };
-import mir::mono::functions { monoGeneric };
-import mir::reader::reader { LocalDecl, ProgramMeta, TypeDecl, declAt, functionAt, headerAt, localDeclAt, noProgram, resolveParsedDeclsDefIds, resolveFunctionDefIds, resolveTypeDefIds, typeDeclDefId, typeDeclName };
-import mir::writer::writer { pushDecl, pushFunctionHeader, pushLocal };
-import compiler::backend::wire { BackendResult, ParsedMir12, backendErr, emptyTrailer, localTypeStart, pushFnMir };
+import compiler::backend::wire { BackendResult, ParsedMir12, backendErr, emptyTrailer, localTypeStart };
 
-struct DeclList { pub ok: Bool, pub decls: List<TypeDecl> };
-impl Clone for DeclList { };
-fn declsOfRecords(records: &List<FullRecord>) -> DeclList ~ {
-    let out: List<TypeDecl> = [];
-    for r in records {
-        let Option::Some { value: dVal } = declAt(&r.tokens).out else {
-            return DeclList { ok: false, decls: [] };
-        };
-        out.push(dVal);
-    };
-    return DeclList { ok: true, decls: out };
-};
-fn sameDecl(a: &TypeDecl, b: &TypeDecl) -> Bool ~ {
-    expected = String::new();
-    actual = String::new();
-    d0 = pushDecl(&mut expected, a, true);
-    d1 = pushDecl(&mut actual, b, true);
-    return expected = actual;
-};
-fn ghostRecordSet(recs: &List<FullRecord>) -> HashSet<String> ~ {
-    let out: HashSet<String> = HashSet::withCapacity(size(recs));
-    for r in recs { out.insertBorrowed(&r.name); };
-    return out;
-};
 fn isGhostNameInStr<'a>(set: &HashSet<String>, name: Str<'a>) -> Bool ~ {
     if set.contains(&name) { return true; };
     i = name.find(toByte(60), 0);
@@ -52,32 +23,6 @@ fn isGhostNameIn(set: &HashSet<String>, name: &String) -> Bool ~ {
     return isGhostNameInStr(set, nv);
 };
 
-// Reuse the shared eraser's declaration projection as the sole authority for licensed changes.
-fn licensedTypes(origDefs: &List<DefEntry>, origTypes: &List<FullRecord>, origGhostTypes: &List<FullRecord>, replyTypes: &List<FullRecord>) -> Result<List<FullRecord>, String> ~ {
-    origDecls = declsOfRecords(origTypes);
-    if !origDecls.ok { return Result::Err { error: String::fromStr("split backend: unreadable original type declarations") }; };
-    replyDecls = declsOfRecords(replyTypes);
-    if !replyDecls.ok { return Result::Err { error: String::fromStr("split backend: unreadable erased type declarations") }; };
-    meta = noProgram().meta;
-    meta.ghostTypes = ghostRecordSet(origGhostTypes);
-    resolvedOrig = resolveParsedDeclsDefIds(origDefs, origDecls.decls);
-    projected = eraseDecls(origDefs, &meta, &resolvedOrig);
-    expected = plainDecls(&projected);
-    if size(&expected) != size(&replyDecls.decls) || size(&expected) != size(replyTypes) {
-        return Result::Err { error: String::fromStr("the eraser changed the type declarations") };
-    };
-    let retained: List<FullRecord> = List::withCapacity(size(&expected));
-    for i in 0..size(&expected) [{ affirm size(expected) = size(replyDecls.decls); affirm size(expected) = size(replyTypes); }] {
-        source = &get(expected, i);
-        if !sameDecl(source, get(&replyDecls.decls, i)) {
-            return Result::Err { error: String::fromStr("the eraser changed the type declarations") };
-        };
-        row = &get(*replyTypes, i);
-        // The eraser's reply table cannot change the origin of a retained declaration.
-        retained.push(FullRecord { name: typeDeclName(source), defId: typeDeclDefId(source), tokens: clone((*row).tokens) });
-    };
-    return Result::Ok { value: retained };
-};
 fn isGhostTokenTypeAt(ghostStructs: &HashSet<String>, row: &List<Token>, pos: Int, depth: Int) -> Bool ~ {
     if depth > 16 || pos < 0 || pos >= size(row) { return false; };
     pref = refPrefixLen(row, pos);
@@ -476,207 +421,28 @@ fn scrubGenericRecord(ghostStructs: &HashSet<String>, rec: &FullRecord) -> FullR
     for t in &keptFieldToks { outToks.push(clone(t)); };
     return FullRecord { name: clone(rec.name), defId: rec.defId, tokens: outToks };
 };
-struct WorkerErasureTypes {
-    pub meta: ProgramMeta,
-    pub ghosts: GhostIndex,
-    pub types: HashMap<String, Int>,
-    pub all: HashMap<String, Int>,
-    pub functions: HashMap<String, Int>
-};
-fn workerErasureTypes(p: &FullProgram, types: &List<FullRecord>) -> Option<WorkerErasureTypes> ~ {
-    decls = declsOfRecords(types);
-    if !decls.ok { return Option::None; };
-    resolved = resolveParsedDeclsDefIds(&p.defs, decls.decls);
-    meta = noProgram().meta;
-    meta.ghostTypes = ghostRecordSet(&p.ghostTypes);
-    meta.ghostFns = ghostRecordSet(&p.ghostFns);
-    index = buildGhostStructs(&p.defs, &meta, &resolved);
-    return Option::Some { value: WorkerErasureTypes {
-        meta: meta, ghosts: index, types: defTypeIndexMap(&p.defs), all: defAllIndexMap(&p.defs), functions: defFnIndexMap(&p.defs)
-    } };
-};
-fn workerErasureLocals(f: &FullFunction) -> HashMap<Int, Int> ~ {
-    let out: HashMap<Int, Int> = HashMap::withCapacity(size(&f.locals));
-    for i in 0..size(&f.locals) {
-        rec = &get(f.locals, i);
-        id = integerAt(&(*rec).tokens, 1).unwrapOr(0 - 1);
-        if id >= 0 { out.insert(id, i); };
-    };
-    return out;
-};
-struct WorkerErasureSite { pub block: Int, pub ordinal: Int, pub operation: List<Token> };
-fn workerErasureSites(f: &FullFunction, locals: &HashMap<Int, Int>) -> Option<List<WorkerErasureSite>> ~ {
-    sites = [];
-    let blocks: HashSet<Int> = HashSet::withCapacity(size(&f.blocks));
-    for b in &f.blocks {
-        if !blocks.insert(b.id) { return Option::None; };
-        ordinal = 0;
-        for row in &b.lines {
-            if !wordIs(row, 0, "assign") || !wordIs(row, 2, "packclosure") { continue; };
-            id = integerAt(row, 1).unwrapOr(0 - 1);
-            at = locals.lookup(&id, 0 - 1);
-            if at >= 0 && at < size(&f.locals) {
-                rec = &get(f.locals, at);
-                dst = &(*rec).tokens;
-                if wordIs(dst, localTypeStart(dst), "sendclosureonce") {
-                    sites.push(WorkerErasureSite { block: b.id, ordinal: ordinal, operation: clone(row) });
-                    ordinal = ordinal + 1;
-                };
-            };
-        };
-    };
-    d = sortByInPlace(&mut sites, fn(a: &WorkerErasureSite, b: &WorkerErasureSite) -> Bool {
-        return (*a).block < (*b).block || ((*a).block = (*b).block && (*a).ordinal < (*b).ordinal);
-    });
-    return Option::Some { value: sites };
-};
-fn workerLocalProjectionMatches(defs: &List<DefEntry>, types: &WorkerErasureTypes, source: &List<Token>, erased: &List<Token>) -> Bool ~ {
-    let Option::Some { value: LocalDecl { id, kind, named, name, ty } } = localDeclAt(source).out else { return false; };
-    resolved = resolveTypeDefIds(ty, &types.types, &types.all, 64);
-    projected = eraseTypeIn(defs, &types.meta, &types.ghosts, &resolved, 0);
-    expected = LocalDecl { id: id, kind: kind, named: named, name: name, ty: plainType(&projected) };
-    let Option::Some { value: actual } = localDeclAt(erased).out else { return false; };
-    expectedLine = String::new();
-    actualLine = String::new();
-    d0 = pushLocal(&mut expectedLine, &expected, true);
-    d1 = pushLocal(&mut actualLine, &actual, true);
-    return expectedLine = actualLine;
-};
-fn erasureFnDefId(fnDefs: &HashMap<String, Int>, f: &FullFunction, name: &String) -> Int ~ {
-    // Direct E0 can leave the ID in the DefTable until the eraser reads the function.
-    return if f.meta.defId >= 0 { f.meta.defId } else { fnDefs.lookup(name, 0 - 1) };
-};
-fn workerErasureHeaderMatches(defs: &List<DefEntry>, types: &WorkerErasureTypes, source: &FullFunction, erased: &FullFunction, isMain: Bool) -> Bool ~ {
-    fname = textAt(&source.header, 1);
-    expectedDef = erasureFnDefId(&types.functions, source, &fname);
-    if expectedDef != erased.defId { return false; };
-    // Read the same function body the eraser sees so ghost-local taint also projects the header.
-    buf = String::new();
-    d = pushFnMir(&mut buf, source, isMain, 1);
-    text = buf.asStr();
-    lines = Lines::new();
-    rows = [];
-    while lines.pos < text.bytes.len ~ {
-        let Option::Some { value: row } = tokenizeMirStr(lines.nextLine(text)).out else { return false; };
-        rows.push(row);
-    };
-    if size(&rows) = 0 { return false; };
-    let Option::Some { value: input } = functionAt(&rows, 0, true).out else { return false; };
-    typed = resolveFunctionDefIds(input, &types.types, &types.functions, &types.all);
-    locals = indexLocals(defs, &types.meta, &types.ghosts, &typed);
-    expected = eraseFunctionHeader(defs, &types.meta, &types.ghosts, &typed, &locals);
-    if expected.hasReturn { ret = plainType(&expected.returns); expected.returns = ret; };
-    let Option::Some { value: actual } = headerAt(&erased.header).out else { return false; };
-    kind = if isMain { "main" } else { "function" };
-    expectedLine = String::new();
-    actualLine = String::new();
-    d0 = pushFunctionHeader(&mut expectedLine, kind, &expected, true);
-    d1 = pushFunctionHeader(&mut actualLine, kind, &actual, true);
-    return expectedLine = actualLine;
-};
-fn concreteWorkerErasureMatches(defs: &List<DefEntry>, view: &Option<WorkerErasureTypes>, source: &FullFunction, erased: &FullFunction, isMain: Bool, thunks: &mut HashSet<String>) -> Bool writes(thunks) ~ {
-    if monoGeneric(source) { return true; };
-    if !functionHasSendPack(source) { return !functionHasSendPack(erased); };
-    if !((*view) is Option::Some) { return false; };
-    types = &((*view) as Option::Some).value;
-    if fullFunctionHasDuplicateLocal(source) || fullFunctionHasDuplicateLocal(erased) { return false; };
-    if !workerErasureHeaderMatches(defs, types, source, erased, isMain) { return false; };
-    srcLocals = workerErasureLocals(source);
-    dstLocals = workerErasureLocals(erased);
-    let Option::Some { value: before } = workerErasureSites(source, &srcLocals) else { return false; };
-    let Option::Some { value: after } = workerErasureSites(erased, &dstLocals) else { return false; };
-    if size(&before) = 0 || size(&before) != size(&after) { return false; };
-    for i in 0..size(&before) {
-        if i >= size(&after) { return false; };
-        a = &get(before, i);
-        b = &get(after, i);
-        if (*a).block != (*b).block || !sameTokens(&(*a).operation, &(*b).operation) || !wordIs(&(*a).operation, 3, "move") { return false; };
-        if size(&(*a).operation) != 8 || !wordIs(&(*a).operation, 5, "const") || !wordIs(&(*a).operation, 6, "fn") || !quotedAt(&(*a).operation, 7) { return false; };
-        thunks.insert(textAt(&(*a).operation, 7));
-        for pos in [1, 4] {
-            id = integerAt(&(*a).operation, pos).unwrapOr(0 - 1);
-            src = srcLocals.lookup(&id, 0 - 1);
-            dst = dstLocals.lookup(&id, 0 - 1);
-            if src < 0 || src >= size(&source.locals) || dst < 0 || dst >= size(&erased.locals) { return false; };
-            srcRec = &get(source.locals, src);
-            dstRec = &get(erased.locals, dst);
-            if !workerLocalProjectionMatches(defs, types, &(*srcRec).tokens, &(*dstRec).tokens) { return false; };
-        };
-    };
-    return true;
-};
-fn mergeErasedProgram(orig: FullProgram, erased: &ParsedMir12) -> BackendResult ~ {
-    gTypeSet = ghostRecordSet(&orig.ghostTypes);
-    meta = noProgram().meta;
-    meta.ghostFns = ghostRecordSet(&orig.ghostFns);
-    fnDefs = defFnIndexMap(&orig.defs);
-    let keptFnIndex: HashMap<String, Int> = HashMap::withCapacity(size(&orig.functions));
-    hasConcreteWorker = !monoGeneric(&orig.entry) && functionHasSendPack(&orig.entry);
-    for fi in 0..size(&orig.functions) {
-        of = get(&orig.functions, fi);
-        name = textAt(&of.header, 1);
-        id = erasureFnDefId(&fnDefs, of, &name);
-        if !isGhostFnName(&orig.defs, &meta, id, &name) {
-            if !keptFnIndex.insertIfAbsentBorrowed(&name, fi) {
-                return backendErr(String::fromStr("the eraser input declares a kept function twice"));
-            };
-            if !hasConcreteWorker && !monoGeneric(of) && functionHasSendPack(of) { hasConcreteWorker = true; };
-        };
-    };
-    if size(&erased.functions) != keptFnIndex.size() {
-        return backendErr(String::fromStr("the eraser changed the function set"));
-    };
-    eEntryName = textStrAt(&erased.entry.header, 1);
-    oEntryName = textStrAt(&orig.entry.header, 1);
-    if !eEntryName.same(oEntryName) {
-        return backendErr(String::fromStr("the eraser changed the entry function"));
-    };
-    // Hardening from erased-types-check: only eraser-projected type changes are licensed.
-    sortedOrigTypes = sortRecords(clone(orig.types));
-    checkedTypes = licensedTypes(&orig.defs, &sortedOrigTypes, &orig.ghostTypes, &erased.types);
-    if checkedTypes is Result::Err { return backendErr((checkedTypes as Result::Err).error); };
-    retainedTypes = (checkedTypes as Result::Ok).value;
-    workerTypes = if hasConcreteWorker { workerErasureTypes(&orig, &sortedOrigTypes) } else { Option::None };
-    let workerThunks: HashSet<String> = HashSet::new();
-    if !concreteWorkerErasureMatches(&orig.defs, &workerTypes, &orig.entry, &erased.entry, true, &mut workerThunks) {
-        return backendErr(String::fromStr("the eraser changed a concrete worker pack binding"));
-    };
 
+fn mergeErasedProgram(orig: FullProgram, erased: &ParsedMir12) -> BackendResult ~ {
+    checked = checkErasure(&orig, erased);
+    if checked is Result::Err { return backendErr((checked as Result::Err).error); };
+    return mergeCheckedErasure(orig, erased, (checked as Result::Ok).value);
+};
+fn mergeCheckedErasure(orig: FullProgram, erased: &ParsedMir12, projection: ErasureProjection) -> BackendResult ~ {
+    gTypeSet = ghostRecordSet(&orig.ghostTypes);
     sharedHasLocals = BitSet::withCapacity(size(&orig.shared));
     for ti in 0..size(&orig.shared) {
         ents = envEntries(get(&orig.shared, ti), 0);
         if envEntriesHaveLocals(&ents) { sharedHasLocals.insert(ti); };
     };
     ghostStructs = buildGhostStructNames(&orig.types, &orig.ghostTypes);
-    usedOrig = BitSet::withCapacity(size(&orig.functions));
     let fnsOut: List<FullFunction> = List::withCapacity(size(&erased.functions));
-    for ef in &erased.functions {
-        fname = textStrAt(&ef.header, 1);
-        oi = keptFnIndex.lookup(&fname, 0 - 1);
-        if oi < 0 || oi >= size(&orig.functions) {
-            return backendErr(String::fromStr("the eraser changed the function set"));
-        };
-        if !usedOrig.insert(oi) {
-            return backendErr(String::fromStr("the eraser returned one original function twice"));
-        };
+    for i in 0..size(&erased.functions) {
+        if i >= size(&projection.sources) { return backendErr(String::fromStr("missing erasure source")); };
+        oi = get(&projection.sources, i);
+        if oi < 0 || oi >= size(&orig.functions) { return backendErr(String::fromStr("invalid erasure source")); };
         of = get(&orig.functions, oi);
-        // Keep the source capture check bound to the same pack in the real erase reply.
-        if !concreteWorkerErasureMatches(&orig.defs, &workerTypes, of, ef, false, &mut workerThunks) {
-            return backendErr(String::fromStr("the eraser changed a concrete worker pack binding"));
-        };
+        ef = get(&erased.functions, i);
         fnsOut.push(mergeFnErasedBitSet(&ghostStructs, &orig.shared, &sharedHasLocals, of, ef));
-    };
-    if workerThunks.size() > 0 && workerTypes is Option::Some {
-        types = &(workerTypes as Option::Some).value;
-        for ef in &erased.functions {
-            fname = textStrAt(&ef.header, 1);
-            if workerThunks.contains(&fname) {
-                oi = keptFnIndex.lookup(&fname, 0 - 1);
-                if oi < 0 || oi >= size(&orig.functions) || !workerErasureHeaderMatches(&orig.defs, types, get(&orig.functions, oi), ef, false) {
-                    return backendErr(String::fromStr("the eraser changed a worker pack thunk header"));
-                };
-            };
-        };
     };
     mainOut = mergeFnErasedBitSet(&ghostStructs, &orig.shared, &sharedHasLocals, &orig.entry, &erased.entry);
     let nonGhostOrigTypes: List<FullRecord> = [];
@@ -711,7 +477,7 @@ fn mergeErasedProgram(orig: FullProgram, erased: &ParsedMir12) -> BackendResult 
     };
     merged = FullProgram {
         defs: mergedDefs,
-        types: retainedTypes, generics: scrubbedGenerics, invariants: [], bounded: [], boundedFacts: [], instances: [],
+        types: projection.types, generics: scrubbedGenerics, invariants: [], bounded: [], boundedFacts: [], instances: [],
         ghostTypes: [], ghostFns: [], assocTypes: [],
         ownedElems: preservedOwnedElems,
         ownership: orig.ownership, checked: orig.checked,

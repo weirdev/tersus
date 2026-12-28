@@ -12,20 +12,15 @@ import data::defs::defs { pushDefs };
 import data::meta::meta { pushFnMeta };
 import data::prof::prof { profAllocIsEnabled };
 import mir::full::full { FullFunction, FullProgram, FullRecord, programHasSendPack };
-import mir::full::handoff { E0DirectUnit, E0DirectReq, E0DirectResp, E0DirectPair, emptyE0DirectResp, e0ReqCheckOwnership, e0ReqProgram, e0ReqUnits, e0ReqEmit };
+import mir::full::handoff { CheckedErasure, E0DirectUnit, E0DirectReq, E0DirectResp, E0DirectPair, emptyE0DirectResp, e0ReqCheckOwnership, e0ReqProgram, e0ReqUnits, e0ReqEmit };
 import mir::full::read { noFull };
 import mir::full::tokens { name, pushTokenLine, textAt, textStrAt, tokenLine, word };
 import mir::full::write { outputFull, writeFull };
-import mir::ownership::mono { ownershipRows };
-import mir::ownership::refwrites { expandRefWrites };
-import mir::reachability::prune { pruneProgram };
-import mir::reader::reader { ghostProgramAt };
-import mir::writer::writer { writeProgramWithGhosts };
 import compiler::os { ExecOut, Sha256DigestBuf, Worker, absPath, countNewlines, ensureDir, getEnvStr, getExePath, isDir, isFile, joinPath, joinPathStr, monotonicMs, sha256BufFinish, sha256BufMaybeFlush, sha256BufNew, sha256FileStd, startWorker, trimAscii, trimAsciiStr, writeFileAtomic, callF0Worker, callE0Worker, StatusOut, parseNonNegInt, statusErr, statusOk, statusRefused };
 import compiler::capture { CaptureOpts, buildStdSnapshot, captureStdInventory, quoteWire };
 import compiler::handoff { moveRefusal, preferFinishError, settledFinishError, ElaboratedUnit, parsePackageReplyHeader, parsePackageReplyNextBatch, parsePackageReplyText, parsePackageReplyTextWithIface };
 import compiler::receipt { LinkUnit, captureLinkReceiptExpect, checkLinkReceiptExpect, extractLangItems, programHasPackClosure };
-import compiler::backend { ParsedMir12, checkEraseScope, checkVerifyScope, completeErasedInstancesProgram, emitMirForEraseTo, emitMirForOwnershipTo, emitMirForVerifyTo, emitOwnedMir1ForEmitterTo, hasAnyGenericFn, hasExpandableWrites, hasExpandableWritesFn, mergeErasedProgram, parseMir12Text, parsedMir12Err, restoreMonoOwnershipText, restoreOwnershipProgram, withoutGenericProgram };
+import compiler::backend { ParsedMir12, checkEraseScope, checkVerifyScope, completeErasedInstancesProgram, emitMirForEraseTo, emitMirForOwnershipTo, emitMirForVerifyTo, emitOwnedMir1ForEmitterTo, hasAnyGenericFn, hasExpandableWrites, hasExpandableWritesFn, mergeCheckedErasure, parseMir12Text, parsedMir12Err, restoreMonoOwnershipText, restoreOwnershipProgram, withoutGenericProgram };
 import compiler::backend::wire { keepSourceLocations };
 import compiler::bootstrap { EmitUnitOpts, Toolchain, defaultEmitUnitOpts };
 import compiler::stdcache { ParsedFull, StdLibCache, WorkerCacheState, assembleStdCacheFiles, closeNeededStdCell, collectProgramStdModsCell, emptyStdCache, emptyWorkerCache, filterStdUnitsWithIface, findFirstUnloadedStdIdxCell, hasWordStdMod, hashDirTree, isStdCacheReady, loadStdCacheFromDisk, markF0StdLoaded, mergeCachedStdUnitsCell, parseFullText, parsedFullErr, preloadNeededStd, stdCacheDirName, stdCacheDisabled, stdCatalogModules };
@@ -131,6 +126,9 @@ enum E0Opcode {
     FusedEmit,
     PackOriginReplay,
     CheckOwnership,
+    CheckErasure,
+    ExpandRefWrites,
+    Prune,
 };
 impl Clone for E0Opcode { };
 impl Copy for E0Opcode { };
@@ -145,6 +143,9 @@ fn e0OpcodeInt(op: E0Opcode) -> Int [{ }] [{ }] {
         E0Opcode::FusedEmit => { return 6; },
         E0Opcode::PackOriginReplay => { return 7; },
         E0Opcode::CheckOwnership => { return 8; },
+        E0Opcode::CheckErasure => { return 9; },
+        E0Opcode::ExpandRefWrites => { return 10; },
+        E0Opcode::Prune => { return 11; },
     };
 };
 
@@ -1354,7 +1355,14 @@ fn readEraseReply(e0: &Worker, prog: &FullProgram) -> (Bool, ParsedMir12) ~ {
 fn eraseProgram(e0: &Worker, prog: FullProgram) -> ParsedFull ~ {
     (refused, parsedEr) = readEraseReply(e0, &prog);
     if !parsedEr.ok { return ParsedFull { refused: refused, ok: false, error: parsedEr.error, program: noFull() }; };
-    merged = mergeErasedProgram(prog, &parsedEr);
+    // The worker can be a different binary. Check its reply only with our own linked eraser.
+    req = e0ReqProgram(e0OpcodeInt(E0Opcode::CheckErasure), prog);
+    req.erasure = Option::Some { value: Box::new(parsedEr) };
+    resp = callE0Direct(req);
+    if !resp.ok { return parsedFullErr(resp.error); };
+    if resp.erasure is Option::None { return parsedFullErr(String::fromStr("missing erasure check")); };
+    CheckedErasure { reply: reply, projection: projection } = Box::unbox((resp.erasure as Option::Some).value);
+    merged = mergeCheckedErasure(resp.program, &reply, projection);
     if !merged.ok { return parsedFullErr(merged.error); };
     return ParsedFull { refused: false, ok: true, error: String::new(), program: merged.program };
 };
@@ -1396,19 +1404,11 @@ fn expandRefWritesInProc(prog: FullProgram) -> ParsedFull ~ {
     subProg.shared = clone(prog.shared);
     subProg.functions = subFns;
     subProg.entry = clone(prog.entry);
-    let meta: List<List<Token>> = [];
-    receipt = outputFull(&subProg);
-    let Option::Some { value: rtProg } = ghostProgramAt(ownershipRows(&receipt, &meta)).out else {
-        return parsedFullErr(String::fromStr("the ownership input is not the MIR as data"));
-    };
-    expandedProg = expandRefWrites(rtProg);
-    cur = Cursor::new([]);
-    wr = writeProgramWithGhosts(&mut cur, &expandedProg);
-    if wr is Result::Err { return parsedFullErr(String::fromStr("could not serialize expanded MIR12")); };
-    expText = String::fromBytes(cur.intoInner());
-    parsedExp = parseMir12Text(&expText, "2");
+    resp = callE0Direct(e0ReqProgram(e0OpcodeInt(E0Opcode::ExpandRefWrites), subProg));
+    if !resp.ok { return parsedFullErr(resp.error); };
+    parsedExp = parseMir12Text(&resp.text, "2");
     if !parsedExp.ok { return parsedFullErr(parsedExp.error); };
-    rest = restoreOwnershipProgram(subProg, &parsedExp);
+    rest = restoreOwnershipProgram(resp.program, &parsedExp);
     if !rest.ok { return parsedFullErr(rest.error); };
     outFns = spliceExpandedFns(&prog.functions, &rest.program.functions);
     outProg = prog;
@@ -1429,14 +1429,13 @@ fn lowerRuntimeStorage(e0: &Worker, prog: FullProgram, skipGeneralErase: Bool) -
         er = eraseProgram(e0, cur);
         dp1 = profLog(prof, "lower_erase", t1);
         if !er.ok { return er; };
-        t2 = monotonicMs();
-        cur = pruneProgram(er.program);
-        dp2 = profLog(prof, "lower_prune1", t2);
-    } else {
-        t2 = monotonicMs();
-        cur = pruneProgram(cur);
-        dp2 = profLog(prof, "lower_prune1", t2);
+        cur = er.program;
     };
+    t2 = monotonicMs();
+    pruned = callE0Direct(e0ReqProgram(e0OpcodeInt(E0Opcode::Prune), cur));
+    dp2 = profLog(prof, "lower_prune1", t2);
+    if !pruned.ok { return parsedFullErr(pruned.error); };
+    cur = pruned.program;
 
     // Expandable writes (in-process: cur is already pruned above)
     t3 = monotonicMs();
@@ -1663,8 +1662,9 @@ fn lowerToOwnedMir1(e0: &Worker, prog: FullProgram, skipGeneralErase: Bool) -> S
     };
 
     // Final prune + owned MIR 1 for emitter
-    finalPr = pruneProgram(cur);
-    return captureEmitPrep(&finalPr);
+    finalPr = callE0Direct(e0ReqProgram(e0OpcodeInt(E0Opcode::Prune), cur));
+    if !finalPr.ok { return statusErr(finalPr.error); };
+    return captureEmitPrep(&finalPr.program);
 };
 fn emitLlvmFromOwned(e0: &Worker, ownedMir1: &String) -> StatusOut ~ {
     return runE0(e0, ownedMir1, "emit");
