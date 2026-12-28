@@ -3,7 +3,7 @@ import data::ast::ast { AstArg, AstAssocConstraint, AstAttrArg, AstBody, AstBuil
 import data::codec::codec { catStrS, catSStr, GenericArg, Interface, isInterfaceParamName, Parsed, Region, Size, Type, boxedClosureKeyOfType, catStrings, renderInterfaceForName, renderRegionForName, renderSizeForName, renderTypeForName, renderLifetimeForName };
 import elaborate::core { baseNameOf };
 import elaborate::records { flatArms, flatBindings, listItems, nameText, nativeFn, nodeIn };
-import elaborate::check { indexOfByte };
+import elaborate::check { indexOfByte, proofLifetimeOpKind };
 import data::defs::defs { LangItem, ModelKind, canonicalModulePath, langTypeOf, modelTypeOf };
 import elaborate::resolve { Maps, PFile, Pkg, colonsAt, mapsFor, noMaps, startsWithByte };
 import elaborate::state { indexIn, joinWith };
@@ -14,7 +14,7 @@ import elaborate::traits { implFunctionName, implFunctionNameStr, implFunctionPa
 struct Canon { pub on: Bool, pub locals: HashSet<String>, pub prefix: String };
 impl Clone for Canon { };
 
-struct Rw { pub nodes: List<AstNode>, pub m: Maps, pub cn: Canon, pub bound: HashSet<String>, pub params: HashSet<String>, pub ok: Bool, pub msg: String };
+struct Rw { pub nodes: List<AstNode>, pub m: Maps, pub cn: Canon, pub bound: HashSet<String>, pub params: HashSet<String>, pub stripProofs: Bool, pub ghostFns: HashSet<String>, pub ok: Bool, pub msg: String };
 fn rwFail(rw: Rw, msg: String) -> Rw ~ {
     if !rw.ok { return rw; };
     rw.ok = false; rw.msg = msg; return rw;
@@ -1271,7 +1271,8 @@ fn rwImplMethod(rw: Rw, s: Int, rwOwner: &String, rwTrait: &String) -> Rw ~ {
             part = implFunctionPart(&name);
             full = implFunctionNameStr(rwOwner, rwTrait, part);
             rw = setNameAt(rw, a.n, clone(full));
-            rw = rwFunct(rw, v);
+            skipBody = rw.stripProofs && HashSet::contains(&rw.ghostFns, &full);
+            rw = rwFunctWithSkip(rw, v, skipBody);
             return bind(rw, full);
         };
     };
@@ -1306,6 +1307,20 @@ fn rwImpl(rw: Rw, stmt: &AstStatement) -> Rw ~ {
     rwOwner = nameText(&rw.nodes, a.n);
     rw = rwTypeAt(rw, a.ty);
     rw = rwBoundsAt(rw, a.bs);
+    for s in listItems(&rw.nodes, a.xs) {
+        if rw.stripProofs {
+            ms = statementOf(&rw.nodes, s);
+            if ms is AstStatement::AttrDef { ms = statementOf(&rw.nodes, (ms as AstStatement::AttrDef).s); };
+            if ms is AstStatement::GhostFnDef {
+                gn = (ms as AstStatement::GhostFnDef).n;
+                gname = nameText(&rw.nodes, gn);
+                if startsWithByte(&gname, 60) {
+                    gpart = implFunctionPart(&gname);
+                    rw.ghostFns.insert(implFunctionNameStr(&rwOwner, &rwTraitSpec, gpart));
+                };
+            };
+        };
+    };
     for s in listItems(&rw.nodes, a.xs) { rw = rwImplMethod(rw, s, &rwOwner, &rwTraitSpec); };
     return rw;
 };
@@ -1322,9 +1337,12 @@ fn rwDefinition(rw: Rw, stmt: &AstStatement) -> Rw ~ {
         if v < 0 { rw = rwExpr(rw, a.e); return bind(rw, name); };
         x = implFull(&rw.m, &name);
         rw = setTxtAt(rw, a.n, x);
-        rw = rwFunct(rw, v);
-        return bind(rw, nameText(&rw.nodes, a.n));
+        finalName = nameText(&rw.nodes, a.n);
+        skipBody = rw.stripProofs && HashSet::contains(&rw.ghostFns, &finalName);
+        rw = rwFunctWithSkip(rw, v, skipBody);
+        return bind(rw, finalName);
     };
+    if rw.stripProofs { return rw; };
     bound = clone(rw.bound);
     if stmt is AstStatement::AxiomDef {
         a = stmt as AstStatement::AxiomDef;
@@ -1519,6 +1537,9 @@ fn rwControl(rw: Rw, stmt: &AstStatement) -> Rw ~ {
 
 // (the type parameters of a function's signature are not in scope in its termination measure)
 fn rwFunct(rw: Rw, v: Int) -> Rw ~ {
+    return rwFunctWithSkip(rw, v, false);
+};
+fn rwFunctWithSkip(rw: Rw, v: Int, skipBody: Bool) -> Rw ~ {
     node = nodeIn(&rw.nodes, v);
     if !(node is AstNode::Value) || !((node as AstNode::Value).value is AstValue::VFunct) { return rw; };
     f = (node as AstNode::Value).value as AstValue::VFunct;
@@ -1527,13 +1548,15 @@ fn rwFunct(rw: Rw, v: Int) -> Rw ~ {
     rw = bindNames(rw, f.ps);
     inner = clone(rw.bound);
     rw = rwValidations(rw, f.ins);
-    rwu6 = clone(inner); rw.bound = rwu6;
-    rw = rwValidations(rw, f.outs);
+    if !rw.stripProofs {
+        rwu6 = clone(inner); rw.bound = rwu6;
+        rw = rwValidations(rw, f.outs);
+    };
     rw.bound = inner;
     body = nodeIn(&rw.nodes, f.body);
     if body is AstNode::Body && (body as AstNode::Body).value is AstBody::NativeFunct {
         b = (body as AstNode::Body).value as AstBody::NativeFunct;
-        rw = rwTermination(rw, b.term);
+        if !rw.stripProofs { rw = rwTermination(rw, b.term); };
         sig = nodeIn(&rw.nodes, b.sig);
         if sig is AstNode::Signature {
             s = (sig as AstNode::Signature).value;
@@ -1543,7 +1566,7 @@ fn rwFunct(rw: Rw, v: Int) -> Rw ~ {
             rw = withParams(rw, &sizes);
         };
         rw = rwSignatureAt(rw, b.sig);
-        rw = rwStatements(rw, b.stmts);
+        if !skipBody { rw = rwStatements(rw, b.stmts); };
     };
     if body is AstNode::Body && (body as AstNode::Body).value is AstBody::BuiltinFunct { rw = rwBuiltin(rw, ((body as AstNode::Body).value as AstBody::BuiltinFunct).b); };
     rw.bound = bound; rw.params = params; return rw;
@@ -1686,12 +1709,23 @@ fn rwCtorBuiltin(rw: Rw, b: Int) -> Rw ~ {
     };
     return setNameAt(rw, c.n, full);
 };
+fn rwValidationNeeded(nodes: &List<AstNode>, v: Int) -> Bool ~ {
+    node = nodeIn(nodes, v);
+    if !(node is AstNode::Validation) { return false; };
+    x = (node as AstNode::Validation).value;
+    if !(x is AstValidation::ProofAssert) { return false; };
+    k = proofLifetimeOpKind(nodes, (x as AstValidation::ProofAssert).p);
+    return k = 1 || k = 2 || k = 3 || k = 4;
+};
 fn rwValidations(rw: Rw, list: Int) -> Rw ~ {
-    for v in listItems(&rw.nodes, list) { rw = rwValidation(rw, v); };
+    for v in listItems(&rw.nodes, list) {
+        if !rw.stripProofs || rwValidationNeeded(&rw.nodes, v) { rw = rwValidation(rw, v); };
+    };
     return rw;
 };
 fn rwValidation(rw: Rw, v: Int) -> Rw ~ {
     if !rw.ok { return rw; };
+    if rw.stripProofs && !rwValidationNeeded(&rw.nodes, v) { return rw; };
     node = nodeIn(&rw.nodes, v);
     if !(node is AstNode::Validation) { return rw; };
     x = (node as AstNode::Validation).value;
@@ -2047,6 +2081,7 @@ fn rwValue(rw: Rw, v: Int) -> Rw ~ {
     return rw;
 };
 fn rwTermination(rw: Rw, t: Int) -> Rw ~ {
+    if rw.stripProofs { return rw; };
     node = nodeIn(&rw.nodes, t);
     if !(node is AstNode::OptTermination) || !((node as AstNode::OptTermination).value is AstOptTermination::SomeTermination) { return rw; };
     term = nodeIn(&rw.nodes, ((node as AstNode::OptTermination).value as AstOptTermination::SomeTermination).t);
@@ -2060,7 +2095,10 @@ fn rwTermination(rw: Rw, t: Int) -> Rw ~ {
 
 struct Prepared { pub nodes: List<AstNode>, pub stmts: List<Int>, pub ok: Bool, pub msg: String };
 fn prepareModule(nodes: List<AstNode>, p: &Pkg, key: &String, roots: &List<Int>) -> Prepared ~ {
-    rw = Rw { nodes: nodes, m: noMaps(), cn: Canon { on: false, locals: HashSet::new(), prefix: String::new() }, bound: HashSet::new(), params: HashSet::new(), ok: true, msg: String::new() };
+    return prepareModuleWithStrip(nodes, p, key, roots, false);
+};
+fn prepareModuleWithStrip(nodes: List<AstNode>, p: &Pkg, key: &String, roots: &List<Int>, stripProofs: Bool) -> Prepared ~ {
+    rw = Rw { nodes: nodes, m: noMaps(), cn: Canon { on: false, locals: HashSet::new(), prefix: String::new() }, bound: HashSet::new(), params: HashSet::new(), stripProofs: stripProofs, ghostFns: HashSet::new(), ok: true, msg: String::new() };
     all = [];
     k = 0;
     i = 0;
@@ -2094,6 +2132,15 @@ fn prepareFile(rw: Rw, p: &Pkg, f: &PFile, index: Int, ids: &List<Int>) -> Rw ~ 
     m = mapsFor(p, f);
     if size(m.msg.bytes) > 0 { return rwFail(rw, m.msg); };
     rw.m = m; rwu8 = Canon { on: false, locals: HashSet::new(), prefix: String::new() }; rw.cn = rwu8; rwu9 = HashSet::new(); rw.bound = rwu9; rwu10 = HashSet::new(); rw.params = rwu10;
+    if rw.stripProofs {
+        for s0 in ids {
+            st0 = statementOf(&rw.nodes, s0);
+            if st0 is AstStatement::AttrDef { st0 = statementOf(&rw.nodes, (st0 as AstStatement::AttrDef).s); };
+            if st0 is AstStatement::GhostFnDef {
+                rw.ghostFns.insert(nameText(&rw.nodes, (st0 as AstStatement::GhostFnDef).n));
+            };
+        };
+    };
     for s in ids { rw = rwStatement(rw, s); };
     return rw;
 };
