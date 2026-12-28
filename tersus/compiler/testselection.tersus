@@ -1,0 +1,188 @@
+import std::fs { File };
+import compiler::os { absPath, isDir, isFile, joinPath, joinPathStr, listDirectory, parseNonNegIntStr, pathIdentity, sortStrings };
+import compiler::testrunner { TestCase, loadCorpusFile };
+
+struct TestOptions {
+    pub listOnly: Bool,
+    pub allowEmpty: Bool,
+    pub shard: Int,
+    pub total: Int,
+    pub filter: String,
+    pub exact: String,
+    pub skips: List<String>,
+    pub paths: List<String>
+};
+
+fn parseTestOptions(argv: &List<String>, opts: &mut TestOptions) -> String writes(opts) ~ {
+    n = size(argv);
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; }] ~ {
+        a = get(argv, i);
+        i = i + 1;
+        if a.eqStr("--list") && !opts.listOnly {
+            opts.listOnly = true;
+        } else if a.eqStr("--allow-empty") && !opts.allowEmpty {
+            opts.allowEmpty = true;
+        } else if a.eqStr("--shard") || a.eqStr("--filter") || a.eqStr("--exact") || a.eqStr("--skip") {
+            if i >= n { return "missing value for ".concatString(a); };
+            v = get(argv, i);
+            if v.startsWith("-") || v.asStr().trim().isEmpty() { return "missing or invalid value for ".concatString(a); };
+            i = i + 1;
+            if a.eqStr("--shard") {
+                if opts.shard != 0 { return "duplicate --shard".toString(); };
+                end = size(&v.bytes);
+                slash = v.find(toByte(47), 0);
+                if slash > 0 && slash < end {
+                    k = parseNonNegIntStr(v.sub(0, slash));
+                    count = parseNonNegIntStr(v.sub(slash + 1, end));
+                    if k.ok && count.ok && k.value >= 1 && k.value <= count.value {
+                        opts.shard = k.value;
+                        opts.total = count.value;
+                    };
+                };
+                if opts.shard = 0 { return "invalid --shard (expected 1 <= k <= n in k/n): ".concatString(v); };
+            } else if a.eqStr("--skip") {
+                opts.skips.push(clone(v));
+            } else if size(&opts.filter.bytes) > 0 || size(&opts.exact.bytes) > 0 {
+                return "use only one --filter or --exact".toString();
+            } else if a.eqStr("--filter") {
+                opts.filter = clone(v);
+            } else {
+                opts.exact = clone(v);
+            };
+        } else if a.startsWith("-") {
+            return "unknown or duplicate option: ".concatString(a);
+        } else if a.asStr().trim().isEmpty() {
+            return "empty test path".toString();
+        } else {
+            opts.paths.push(clone(a));
+        };
+    };
+    return String::new();
+};
+
+// The index belongs to the complete discovery order, never to the filtered subset.
+fn selectedTest(opts: &TestOptions, id: &String, legacyName: &String, index: Int) -> Bool ~ {
+    if opts.total <= 0 || index % opts.total != opts.shard - 1 { return false; };
+    if size(&opts.exact.bytes) > 0 && !id.eqStr(opts.exact.asStr()) { return false; };
+    if size(&opts.filter.bytes) > 0 && !legacyName.contains(opts.filter.asStr()) { return false; };
+    for skip in &opts.skips {
+        if id.contains(skip.asStr()) { return false; };
+    };
+    return true;
+};
+
+fn testFile(path: &String) -> Bool ~ {
+    return path.endsWith(".tests") || path.endsWith(".tersus");
+};
+
+fn collectTestPaths(inputs: &List<String>, files: &mut List<String>) -> String writes(files) ~ {
+    for input in inputs {
+        path = absPath(input);
+        // Lexical normalization must not turn missing/../valid into a valid input,
+        // or change which file a symlink followed by .. refers to.
+        raw = pathIdentity(input);
+        clean = pathIdentity(&path);
+        if !raw.ok || !clean.ok || raw.dev != clean.dev || raw.ino != clean.ino {
+            return "invalid test path: ".concatString(input);
+        };
+        if isDir(&path) {
+            listing = listDirectory(&path);
+            if !listing.ok { return "cannot list test directory: ".concatString(&path); };
+            before = size(files);
+            for name in &listing.files {
+                if testFile(name) { files.push(joinPath(&path, name)); };
+            };
+            if before = size(files) { return "no .tests or .tersus files in: ".concatString(&path); };
+        } else if testFile(&path) {
+            files.push(path);
+        } else {
+            return "expected .tests or .tersus file: ".concatString(input);
+        };
+    };
+    return String::new();
+};
+
+fn testPathId(path: &String, prefix: &String) -> String ~ {
+    if let Option::Some { value: rel } = path.asStr().stripPrefix(prefix.asStr()) {
+        if rel.startsWith("-") { return "./".concat(rel); };
+        return rel.toString();
+    };
+    return clone(path);
+};
+
+fn validIdPart(text: &String) -> Bool ~ {
+    if text.asStr().trim().isEmpty() { return false; };
+    for b in &text.bytes {
+        if toInt(b) < 32 || toInt(b) = 127 { return false; };
+    };
+    return true;
+};
+
+struct TestPick { pub id: String, pub localIndex: Int, pub globalIndex: Int };
+struct TestGroup { pub path: String, pub cases: List<TestCase>, pub picks: List<TestPick> };
+
+// Keep parsed cases so execution cannot drift from the checked inventory.
+fn discoverTests(root: &String, opts: &TestOptions, groups: &mut List<TestGroup>) -> String writes(groups) ~ {
+    let files: List<String> = [];
+    err = collectTestPaths(&opts.paths, &mut files);
+    if size(&err.bytes) > 0 { return err; };
+    sorted = sortStrings(files);
+    prefix = if root.endsWith("/") { clone(root) } else { clone(root).concatStr("/") };
+    let seen: HashSet<String> = HashSet::new();
+    index = 0;
+    for path in &sorted {
+        ident = pathIdentity(path);
+        if !ident.ok || !isFile(path) { return "not a regular test file: ".concatString(path); };
+        key = String::fromInt(ident.dev).concatStr(":").concat(String::fromInt(ident.ino));
+        if !seen.insert(key) { return "duplicate test file: ".concatString(path); };
+        base = testPathId(path, &prefix);
+        if !validIdPart(&base) || base.contains("::") { return "invalid test ID path: ".concatString(path); };
+        let picks: List<TestPick> = [];
+        let cases: List<TestCase> = [];
+        if path.endsWith(".tests") {
+            corp = loadCorpusFile(path);
+            if !corp.ok { return clone(path).concatStr(": ").concat(&corp.error); };
+            if size(&corp.cases) = 0 { return "empty corpus file: ".concatString(path); };
+            let names: HashSet<String> = HashSet::withCapacity(size(&corp.cases));
+            for ci in 0..size(&corp.cases) {
+                c = get(&corp.cases, ci);
+                if !validIdPart(&c.name) { return "invalid CASE name in ".concatString(path); };
+                id = clone(base).concatStr("::").concat(&c.name);
+                if !names.insertBorrowed(&c.name) { return "duplicate test ID: ".concatString(&id); };
+                if selectedTest(opts, &id, &c.name, index) {
+                    picks.push(TestPick { id: id, localIndex: ci, globalIndex: index });
+                };
+                index = index + 1;
+            };
+            cases = corp.cases;
+        } else {
+            if File::open(path.asStr()) is Result::Err { return "unreadable test file: ".concatString(path); };
+            if selectedTest(opts, &base, path, index) {
+                picks.push(TestPick { id: base, localIndex: 0, globalIndex: index });
+            };
+            index = index + 1;
+        };
+        if size(&picks) > 0 { groups.push(TestGroup { path: clone(path), cases: cases, picks: picks }); };
+    };
+    if size(groups) = 0 && !opts.allowEmpty { return "no tests selected (use --allow-empty to permit this)".toString(); };
+    return String::new();
+};
+
+fn prepareTests(root: &String, argv: &List<String>, groups: &mut List<TestGroup>) -> Result<Bool, String> writes(groups) ~ {
+    opts = TestOptions { listOnly: false, allowEmpty: false, shard: 0, total: 1, filter: String::new(), exact: String::new(), skips: [], paths: [] };
+    parseError = parseTestOptions(argv, &mut opts);
+    if size(&parseError.bytes) > 0 { return Result::Err { error: parseError }; };
+    if opts.shard = 0 { opts.shard = 1; };
+    if size(&opts.paths) = 0 { opts.paths.push(joinPathStr(root, "tests/corpus")); };
+    err = discoverTests(root, &opts, groups);
+    if size(&err.bytes) > 0 { return Result::Err { error: err }; };
+    if opts.listOnly {
+        for group in groups {
+            for pick in &group.picks { pick.id.print(); "\n".print(); };
+        };
+    } else if size(groups) = 0 {
+        "Summary: 0 passed, 0 failed (0s)\n".print();
+    };
+    return Result::Ok { value: !opts.listOnly && size(groups) > 0 };
+};

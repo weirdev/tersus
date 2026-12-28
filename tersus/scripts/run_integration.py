@@ -145,6 +145,7 @@ def manifest(compiler):
                 Suite('check-alloc', ['python3', 'scripts/perf_guard.py', 'check-alloc', compiler]),
                 native('parallel_passes_regression'),
                 native('property_models'),
+                python('test_selection'),
                 *both('mt_alloc_cache'),
                 python('alloc_attribution'),
                 *both('alloc_reclaim_freestanding', entry_finish=True),

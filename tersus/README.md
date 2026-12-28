@@ -70,8 +70,19 @@ to check coverage and runner behavior without a compiler. The F0 lower-arena
 check and the handoff spawn-failure probe remain manual (see [PERFORMANCE.md](PERFORMANCE.md)
 and [handoff_spawn_failure.py](tests/integration/handoff_spawn_failure.py)).
 
-Use `./tersus test --shard k/n tests/corpus` to shard the corpus, and
-`./tersus bootstrap --parallel --check-fixpoints` to rebuild and verify the
+Use `./tersus test --list` to see the IDs a command would run, then `--exact` to rerun one:
+
+```sh
+./tersus test --list --filter testEvalIf tests/corpus/basics.tests
+./tersus test --exact 'tests/corpus/basics.tests::testControlFlow / testEvalIf [run-eq 01]'
+./tersus test --shard 1/2 --skip testControlFlow tests/corpus
+python3 scripts/run_integration.py test_selection
+```
+
+See [test discovery and selection](tests/FORMAT.md#discovery-and-selection) for
+how paths, filters, skips and shards interact.
+
+Use `./tersus bootstrap --parallel --check-fixpoints` to rebuild and verify the
 unified stage-1/stage-2 fixpoints (`T1 == T2`, `R1 == R2`).
 
 Across a proof-MIR schema change, use one-stage emission rather than the
