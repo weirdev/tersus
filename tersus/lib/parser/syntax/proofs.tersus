@@ -41,6 +41,7 @@ import parser::syntax::arena {
     emit,
     putName,
     proofsList,
+    validationsList,
     valuesList,
     valueFieldsList,
     optNameNode,
@@ -79,6 +80,7 @@ import parser::syntax::syntax {
     qualifiedName,
     relationOpAt,
     restore,
+    srcLineCol,
     stringBytes,
     valueNode,
     withPos,
@@ -1422,6 +1424,9 @@ fn splitAffirm(st: St, validationId: Int) -> Res<List<Int>> ~ {
             AstValidation::Rewrite { r: a } => { isAssert = false; },
             AstValidation::AssignProofVar { n: a, e: b } => { isAssert = false; },
             AstValidation::Assume { p: a } => { isAssert = false; },
+            AstValidation::ProofBy { p: a, body: b } => { isAssert = false; },
+            AstValidation::ProofIf { cond: a, yes: b, no: c } => { isAssert = false; },
+            AstValidation::ProofMark { line: a, col: b } => { isAssert = false; },
         };
     };
     if !isAssert { return ok(st, [validationId]); };
@@ -1573,7 +1578,132 @@ fn expandPred(st: St, q: Int, depth: Int) -> Res<List<Int>> ~ {
     singleValue = (singleOk as Option::Some).value;
     return ok(singleState, [singleValue]);
 };
+fn proofHasForallOrImplies(st: &St, id: Int) -> Bool ~ {
+    n = nodeAt(st, id);
+    if !(n is AstNode::Proof) { return false; };
+    v = (n as AstNode::Proof).value;
+    match v {
+        AstProof::Forall { n: a, gs: b, b: c } => { return true; },
+        AstProof::Implies { lhs: l, rhs: r } => { return true; },
+        AstProof::TupleIndex { target: t, index: idx } => { return proofHasForallOrImplies(st, t); },
+        AstProof::FApp { f: f, xs: xs } => {
+            if proofHasForallOrImplies(st, f) { return true; };
+            for x in proofListIds(st, xs) { if proofHasForallOrImplies(st, x) { return true; }; };
+            return false;
+        },
+        _ => { return false; },
+    };
+};
+fn proofByIf(sourceText: &lex::LexedSource, st: St, depth: Int) -> Res<Int> ~ {
+    s = st;
+    k = eatKind(sourceText, s, lex::TokenKind::KwIf); Res { st: kState, out: kOk } = k;
+    s = kState;
+    if atKind(sourceText, &s, lex::TokenKind::KwLet) {
+        return failStr(s, "`if let` is not allowed inside a proof block (`by { ... }`); use boolean proof conditions");
+    };
+    c = parseProof(sourceText, s); Res { st: cState, out: cOk } = c;
+    if cOk is Option::None { return Res<Int> { st: cState, out: Option::None }; };
+    condId = (cOk as Option::Some).value;
+    s = cState;
+    if proofHasForallOrImplies(&s, condId) {
+        return failStr(s, "quantifiers and implications are not supported in proof-block `if` conditions");
+    };
+    y = proofByBlock(sourceText, s, depth); Res { st: yState, out: yOk } = y;
+    if yOk is Option::None { return Res<Int> { st: yState, out: Option::None }; };
+    yesId = (yOk as Option::Some).value;
+    s = yState;
+    if !atKind(sourceText, &s, lex::TokenKind::KwElse) {
+        return failStr(s, "`if` inside a proof block (`by { ... }`) requires an exhaustive `else` branch");
+    };
+    s.pos = s.pos + 1;
+    noId = 0;
+    if atKind(sourceText, &s, lex::TokenKind::KwIf) {
+        lc = srcLineCol(sourceText, &s, s.pos);
+        mRes = validationNode(s, AstValidation::ProofMark { line: get(&lc, 0), col: get(&lc, 1) }); Res { st: mState, out: mOk } = mRes;
+        if mOk is Option::None { return Res<Int> { st: mState, out: Option::None }; };
+        s = mState;
+        ei = proofByIf(sourceText, s, depth); Res { st: eiState, out: eiOk } = ei;
+        if eiOk is Option::None { return Res<Int> { st: eiState, out: Option::None }; };
+        s = eiState;
+        nl = validationsList(s, [(mOk as Option::Some).value, (eiOk as Option::Some).value]); Res { st: nlState, out: nlOk } = nl;
+        if nlOk is Option::None { return Res<Int> { st: nlState, out: Option::None }; };
+        s = nlState;
+        noId = (nlOk as Option::Some).value;
+    } else {
+        nb = proofByBlock(sourceText, s, depth); Res { st: nbState, out: nbOk } = nb;
+        if nbOk is Option::None { return Res<Int> { st: nbState, out: Option::None }; };
+        s = nbState;
+        noId = (nbOk as Option::Some).value;
+    };
+    return validationNode(s, AstValidation::ProofIf { cond: condId, yes: yesId, no: noId });
+};
+fn proofByBlock(sourceText: &lex::LexedSource, st: St, depth: Int) -> Res<Int> ~ {
+    s = st;
+    if depth > 8 { return failStr(s, "scoped proof block (`by { ... }`) nesting depth exceeds limit (8)"); };
+    if !atKind(sourceText, &s, lex::TokenKind::LBrace) { return failStr(s, "expected `{` to start proof block"); };
+    s.pos = s.pos + 1;
+    out = [];
+    loop = true;
+    while loop ~ {
+        while atKind(sourceText, &s, lex::TokenKind::Semi) ~ { s.pos = s.pos + 1; };
+        if atKind(sourceText, &s, lex::TokenKind::RBrace) {
+            s.pos = s.pos + 1;
+            loop = false;
+        } else {
+            lc = srcLineCol(sourceText, &s, s.pos);
+            mRes = validationNode(s, AstValidation::ProofMark { line: get(&lc, 0), col: get(&lc, 1) }); Res { st: mState, out: mOk } = mRes;
+            if mOk is Option::None { return Res<Int> { st: mState, out: Option::None }; };
+            s = mState;
+            out.push((mOk as Option::Some).value);
+            if atKind(sourceText, &s, lex::TokenKind::KwDefine) {
+                v = validationStatementEx(sourceText, s, false, depth); Res { st: vState, out: vOk } = v;
+                if vOk is Option::None { return Res<Int> { st: vState, out: Option::None }; };
+                s = vState;
+                out.push((vOk as Option::Some).value);
+                if !atKind(sourceText, &s, lex::TokenKind::Semi) { return failStr(s, "expected `;` after `define` in proof block"); };
+                s.pos = s.pos + 1;
+            } else if atKind(sourceText, &s, lex::TokenKind::KwAffirm) {
+                v = validationStatementEx(sourceText, s, true, depth + 1); Res { st: vState, out: vOk } = v;
+                if vOk is Option::None { return Res<Int> { st: vState, out: Option::None }; };
+                s = vState;
+                sp = splitAffirm(s, (vOk as Option::Some).value); Res { st: spState, out: spOk } = sp;
+                if spOk is Option::None { return Res<Int> { st: spState, out: Option::None }; };
+                s = spState;
+                for x in (spOk as Option::Some).value { out.push(x); };
+                if !atKind(sourceText, &s, lex::TokenKind::Semi) { return failStr(s, "expected `;` after `affirm` in proof block"); };
+                s.pos = s.pos + 1;
+            } else if atKind(sourceText, &s, lex::TokenKind::KwIf) {
+                iv = proofByIf(sourceText, s, depth); Res { st: ivState, out: ivOk } = iv;
+                if ivOk is Option::None { return Res<Int> { st: ivState, out: Option::None }; };
+                s = ivState;
+                out.push((ivOk as Option::Some).value);
+                if atKind(sourceText, &s, lex::TokenKind::Semi) { s.pos = s.pos + 1; };
+            } else if atKind(sourceText, &s, lex::TokenKind::KwAssume) || atKind(sourceText, &s, lex::TokenKind::KwAxiom) {
+                return failStr(s, "`assume`/`axiom` is not allowed inside a proof block (`by { ... }`)");
+            } else if atKind(sourceText, &s, lex::TokenKind::KwReturn) || atKind(sourceText, &s, lex::TokenKind::KwBreak) || atKind(sourceText, &s, lex::TokenKind::KwContinue) {
+                return failStr(s, "early exit (`return`/`break`/`continue`) is not allowed inside a proof block (`by { ... }`)");
+            } else if atKind(sourceText, &s, lex::TokenKind::KwWhile) || atKind(sourceText, &s, lex::TokenKind::KwFor) {
+                return failStr(s, "loops (`while`/`for`) are not allowed inside a proof block (`by { ... }`)");
+            } else if atKind(sourceText, &s, lex::TokenKind::KwGhost) {
+                return failStr(s, "`ghost` statements and lemma calls are not allowed inside a proof block (`by { ... }`); use `define`, `affirm`, and exhaustive `if`/`else`");
+            } else if atKind(sourceText, &s, lex::TokenKind::KwLet) {
+                return failStr(s, "`let` bindings are not allowed inside a proof block (`by { ... }`); use `define`");
+            } else if atKind(sourceText, &s, lex::TokenKind::KwRewrite) {
+                return failStr(s, "`rewrite` is not allowed inside a proof block (`by { ... }`)");
+            } else {
+                return failStr(s, "only `define`, `affirm`, and exhaustive `if`/`else` are allowed inside a proof block (`by { ... }`)");
+            };
+        };
+    };
+    return validationsList(s, &out);
+};
 fn validationStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
+    return validationStatementEx(sourceText, st, false, 0);
+};
+fn validationStatementAllowBy(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
+    return validationStatementEx(sourceText, st, true, 0);
+};
+fn validationStatementEx(sourceText: &lex::LexedSource, st: St, allowBy: Bool, depth: Int) -> Res<Int> ~ {
     s = st;
     if atKind(sourceText, s, lex::TokenKind::KwRewrite) {
         k = eatKind(sourceText, s, lex::TokenKind::KwRewrite); Res { st: resultPartskState, out: resultPartskOk } = k;
@@ -1645,6 +1775,18 @@ fn validationStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
         if resultPartspOk is Option::None { return Res<Int> { st: resultPartspState, out: resultPartspOk }; };
         resultPartspValue = (resultPartspOk as Option::Some).value;
         s = resultPartspState;
+        if atContextual(sourceText, &s, "by") {
+            if !allowBy {
+                return failStr(s, "scoped proof blocks (`by { ... }`) are only allowed on `affirm` statements inside function bodies");
+            };
+            if mentionsConnective(&s, resultPartspValue) {
+                return failStr(s, "a proof block target cannot use `||` or `&&` (state a single goal or separate `affirm ... by { ... };` statements)");
+            };
+            s.pos = s.pos + 1;
+            bodyRes = proofByBlock(sourceText, s, depth); Res { st: bodyState, out: bodyOk } = bodyRes;
+            if bodyOk is Option::None { return Res<Int> { st: bodyState, out: Option::None }; };
+            return validationNode(bodyState, AstValidation::ProofBy { p: resultPartspValue, body: (bodyOk as Option::Some).value });
+        };
         return validationNode(s, AstValidation::ProofAssert { p: resultPartspValue });
     };
     if atKind(sourceText, s, lex::TokenKind::KwDefine) {

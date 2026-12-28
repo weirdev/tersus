@@ -444,15 +444,26 @@ fn proofWith(v: &AstValidation, p: Int) -> AstValidation ~ {
     if v is AstValidation::ProofAssert { return AstValidation::ProofAssert { p: p }; };
     return AstValidation::Assume { p: p };
 };
-fn renameValidationPayload(arena: List<AstNode>, id: Int, targets: &HashMap<String, String>, uses: &HashMap<String, String>) -> PackPayload ~ {
-    node = nodeAt(&arena, validationAt(&arena, id));
-    if !(node is AstNode::Validation) { return keepPayload(arena, id); };
+fn renameValidationChain(arena: List<AstNode>, chainId: Int, targets: &HashMap<String, String>, uses: &HashMap<String, String>) -> PackPayload ~ {
+    node = nodeAt(&arena, chainId);
+    if !(node is AstNode::Validations) { return keepPayload(arena, chainId); };
+    vs = (node as AstNode::Validations).value;
+    if !(vs is AstValidations::Cons) { return keepPayload(arena, chainId); };
+    c = vs as AstValidations::Cons;
+    rh = renameValidationNode(arena, c.head, targets, uses);
+    rt = renameValidationChain(rh.arena, c.tail, targets, uses);
+    if rh.id = c.head && rt.id = c.tail { return keepPayload(rt.arena, chainId); };
+    return addPayload(rt.arena, AstNode::Validations { value: AstValidations::Cons { head: rh.id, tail: rt.id } });
+};
+pub fn renameValidationNode(arena: List<AstNode>, valId: Int, targets: &HashMap<String, String>, uses: &HashMap<String, String>) -> PackPayload ~ {
+    node = nodeAt(&arena, valId);
+    if !(node is AstNode::Validation) { return keepPayload(arena, valId); };
     v = (node as AstNode::Validation).value;
     p = proofOf(&v);
     if p >= 0 {
         r = rewriteVariables(arena, p, true, uses, false, String::new(), String::new());
-        if r.id = p { return keepPayload(r.arena, id); };
-        return addValidation(r.arena, proofWith(&v, r.id));
+        if r.id = p { return keepPayload(r.arena, valId); };
+        return addPayload(r.arena, AstNode::Validation { value: proofWith(&v, r.id) });
     };
     if v is AstValidation::AssignProofVar {
         d = v as AstValidation::AssignProofVar;
@@ -460,11 +471,38 @@ fn renameValidationPayload(arena: List<AstNode>, id: Int, targets: &HashMap<Stri
         ti = targets.lookupIndex(&old);
         r = rewriteVariables(arena, d.e, false, uses, false, String::new(), String::new());
         if ti < 0 || old = *targets.valueRefAt(ti) {
-            if d.e = r.id { return keepPayload(r.arena, id); };
-            return addValidation(r.arena, AstValidation::AssignProofVar { n: d.n, e: r.id });
+            if d.e = r.id { return keepPayload(r.arena, valId); };
+            return addPayload(r.arena, AstNode::Validation { value: AstValidation::AssignProofVar { n: d.n, e: r.id } });
         };
         e = r.id; n = addName(r.arena, clone(*targets.valueRefAt(ti)));
-        return addValidation(n.arena, AstValidation::AssignProofVar { n: n.id, e: e });
+        return addPayload(n.arena, AstNode::Validation { value: AstValidation::AssignProofVar { n: n.id, e: e } });
+    };
+    if v is AstValidation::ProofBy {
+        pb = v as AstValidation::ProofBy;
+        rp = rewriteVariables(arena, pb.p, true, uses, false, String::new(), String::new());
+        rb = renameValidationChain(rp.arena, pb.body, targets, uses);
+        if rp.id = pb.p && rb.id = pb.body { return keepPayload(rb.arena, valId); };
+        return addPayload(rb.arena, AstNode::Validation { value: AstValidation::ProofBy { p: rp.id, body: rb.id } });
+    };
+    if v is AstValidation::ProofIf {
+        pi = v as AstValidation::ProofIf;
+        rc = rewriteVariables(arena, pi.cond, true, uses, false, String::new(), String::new());
+        ry = renameValidationChain(rc.arena, pi.yes, targets, uses);
+        rn = renameValidationChain(ry.arena, pi.no, targets, uses);
+        if rc.id = pi.cond && ry.id = pi.yes && rn.id = pi.no { return keepPayload(rn.arena, valId); };
+        return addPayload(rn.arena, AstNode::Validation { value: AstValidation::ProofIf { cond: rc.id, yes: ry.id, no: rn.id } });
+    };
+    return keepPayload(arena, valId);
+};
+fn renameValidationPayload(arena: List<AstNode>, id: Int, targets: &HashMap<String, String>, uses: &HashMap<String, String>) -> PackPayload ~ {
+    valId = validationAt(&arena, id);
+    node = nodeAt(&arena, valId);
+    if !(node is AstNode::Validation) { return keepPayload(arena, id); };
+    v = (node as AstNode::Validation).value;
+    if !(v is AstValidation::Rewrite) {
+        r = renameValidationNode(arena, valId, targets, uses);
+        if r.id = valId { return keepPayload(r.arena, id); };
+        return addPayload(r.arena, AstNode::Statement { value: AstStatement::ValidationStatement { v: r.id } });
     };
     if v is AstValidation::Rewrite {
         node = nodeAt(&arena, (v as AstValidation::Rewrite).r);
@@ -1067,7 +1105,7 @@ fn globalDefines(x: ProofContext, arena: List<AstNode>, blocks: &List<FullBlock>
                 n = nameValue(&arena, d.n);
                 if HashSet::contains(&seen, &n) { defines.remove(&n); }
                 else {
-                    x = ProofContext { names: namesIn(row, known), ..x };
+                    x.names = namesIn(row, known);
                     r = defineIndex(&x, arena, d.e);
                     if r.error = decimalInvariantError() { return PackDefines { arena: r.arena, defines: defines, error: r.error }; };
                     if !r.outside.eqStr("") { defines.insert(clone(n), r.outside); };
@@ -1098,7 +1136,8 @@ fn walkProofBlock(x: ProofContext, arena: List<AstNode>, lines: &List<List<Token
                     return PackProofBlock { arena: arena, lines: [], error: String::fromStr("internal compiler error: a pack copy has an invalid validation row") };
                 };
                 n = proofDefineName(&arena, row);
-                x = ProofContext { names: namesIn(row, known), place: clone(place), ..x };
+                x.names = namesIn(row, known);
+                x.place = clone(place);
                 w = rewriteValidation(&x, arena, id);
                 if !w.error.eqStr("") { return PackProofBlock { arena: w.arena, lines: [], error: w.error }; };
                 for i in &w.items {
@@ -1112,11 +1151,9 @@ fn walkProofBlock(x: ProofContext, arena: List<AstNode>, lines: &List<List<Token
                         r = defineIndex(&x, arena, (v as AstValidation::AssignProofVar).e);
                         if r.error = decimalInvariantError() { return PackProofBlock { arena: r.arena, lines: [], error: r.error }; };
                         arena = r.arena;
-                        defines = x.defines;
                         nv = (n.out as Option::Some).value;
-                        if r.outside.eqStr("") { defines.remove(&nv); }
-                        else { defines.insert((n.out as Option::Some).value, r.outside); };
-                        x = ProofContext { defines: defines, ..x };
+                        if r.outside.eqStr("") { x.defines.remove(&nv); }
+                        else { x.defines.insert(nv, r.outside); };
                     };
                 };
             };
@@ -1137,10 +1174,10 @@ fn packProofs(defs: &List<DefEntry>, fun: FullFunction, arena: List<AstNode>, kn
     additions = mergeEntries(&requires.entries, &ensures.entries);
     p4t4 = clone(fun.spec); p4t4.set(2, intToken(requires.id)); p4t4.set(4, intToken(ensures.id)); spec = p4t4;
     env = replaceProofEnv(&fun.env, &additions, false);
-    x = ProofContext { place: String::new(), ..x };
+    x.place = String::new();
     globals = globalDefines(clone(x), ensures.arena, &fun.blocks, known);
     if !globals.error.eqStr("") { return PackProofResult { fun: fun, arena: globals.arena, error: globals.error }; };
-    x = ProofContext { defines: globals.defines, ..x }; arena = globals.arena;
+    x.defines = globals.defines; arena = globals.arena;
     loopKeys = []; for l in &fun.loops { loopKeys.push(textAt(&l.tokens, loopHeaderSlot())); };
     loops = [];
     for i in keyOrder(&loopKeys, true) {
@@ -1151,7 +1188,8 @@ fn packProofs(defs: &List<DefEntry>, fun: FullFunction, arena: List<AstNode>, kn
         if size(l.tokens) <= loopInvariantSlot() {
             return PackProofResult { fun: fun, arena: arena, error: String::fromStr("internal compiler error: a pack copy has an incomplete loop specification") };
         };
-        context = ProofContext { names: namesIn(&l.tokens, known), ..clone(x) };
+        context = clone(x);
+        context.names = namesIn(&l.tokens, known);
         r = validationBlock(&context, arena, loopInvariant(&l.tokens));
         if !r.error.eqStr("") { return PackProofResult { fun: fun, arena: r.arena, error: r.error }; };
         row = setLoopInvariant(clone(l.tokens), r.id);
@@ -1170,5 +1208,6 @@ fn packProofs(defs: &List<DefEntry>, fun: FullFunction, arena: List<AstNode>, kn
         blocks.push(FullBlock { id: b.id, lines: r.lines });
         arena = r.arena;
     };
-    return PackProofResult { fun: FullFunction { spec: spec, env: env, loops: loops, blocks: blocks, ..fun }, arena: arena, error: String::new() };
+    fun.spec = spec; fun.env = env; fun.loops = loops; fun.blocks = blocks;
+    return PackProofResult { fun: fun, arena: arena, error: String::new() };
 };

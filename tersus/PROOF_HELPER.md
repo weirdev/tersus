@@ -53,7 +53,10 @@ status as well as the top-level status: `mapped` means a location was found,
 not that validation reached it. `unproved` means no proof was found, not that
 the goal is false. A previous failure can prevent a later statement from being
 reached. Scoped obligations, synthetic loop checks, and source locations that
-do not survive lowering can have partial or no coverage.
+do not survive lowering can have partial or no coverage. Failed obligations
+inside `affirm ... by { ... };` proof blocks (including `define`, `affirm`,
+and `if` condition definedness checks) retain their inner source line and
+column mappings in both `tersus check` and `tersus proof explain`.
 
 ## Try a larger search
 

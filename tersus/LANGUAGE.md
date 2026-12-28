@@ -2145,6 +2145,34 @@ When an `affirm` (or a contract check) cannot be proved, the error shows the fai
 Validation failed: Could not prove: size(xs) > 0 (in main)
 ```
 
+#### Scoped proof blocks (`affirm ... by { ... };`)
+
+A function-body `affirm` may carry a scoped proof block `by { ... }` (standalone or pointwise quantified):
+
+```tersus
+affirm P by {
+    define step = ...;
+    affirm Q;
+};
+
+affirm forall i in lo..hi: P(i) by {
+    if i < split {
+        affirm P(i);
+    } else {
+        affirm P(i);
+    };
+};
+
+affirm forall i in lo..hi where G(i): P(i) by {
+    ...
+};
+```
+
+- Inside `by { ... }`, only local `define x = expr;` (pure proof expressions), `affirm Q;` (including bounded nested `affirm ... by { ... };`), and exhaustive `if cond { ... } else { ... };` (including `else if ... else` chains) are allowed. Statement-level calls, `ghost` bindings, `let`, mutation, `&mut`, permission consumption, `assume`/`axiom`, loops, early exits (`return`/`break`/`continue`), and `if` without `else` are rejected.
+- Every `get`/`at` read, divisor, enum projection (`as`), and pure ghost call precondition inside `define`, `affirm`, and `if cond` is checked under the facts available at that point before any branch outcome is assumed. For `forall ... by`, outer range bounds are checked before introducing the arbitrary index `i` and checking guards in order.
+- Sibling `then`/`else` branches rewind validator state between branches so branch-local definitions and facts never leak across branches. Every reachable leaf branch must establish the target (`P` or `P(i)`).
+- On block exit, all inner locals, definitions, facts, templates, variants, and recipes are restored; only `P` (or the stated universal) escapes into the outer scope. Scoped proof blocks are ghost-only and emit zero runtime instructions.
+
 ### `forall`
 
 `forall` states a fact about every index in a range, for use in `affirm`, contracts and loop invariants. The validator can both prove and use a `forall`. Evaluation ignores it like any validation statement.

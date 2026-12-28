@@ -28,7 +28,9 @@ import mir::pack::proofs {
     addValidationBlock,
     keepPayload,
     proofOf,
+    renameValidationNode,
     renameValidationPayload,
+    rewriteVariables,
     termItems,
     termView,
     unaryRuleTerm,
@@ -78,6 +80,17 @@ fn namesInValidationNode(out: HashSet<String>, arena: &List<AstNode>, valId: Int
     p = proofOf(&v);
     if p >= 0 { return namesInTerm(out, arena, p, mode, false); };
     if v is AstValidation::AssignProofVar { return namesInTerm(out, arena, (v as AstValidation::AssignProofVar).e, mode, true); };
+    if v is AstValidation::ProofBy {
+        pb = v as AstValidation::ProofBy;
+        out = namesInTerm(out, arena, pb.p, mode, false);
+        return namesInValidationsChain(out, arena, pb.body, mode);
+    };
+    if v is AstValidation::ProofIf {
+        pi = v as AstValidation::ProofIf;
+        out = namesInTerm(out, arena, pi.cond, mode, false);
+        out = namesInValidationsChain(out, arena, pi.yes, mode);
+        return namesInValidationsChain(out, arena, pi.no, mode);
+    };
     if v is AstValidation::Rewrite {
         n = nodeAt(arena, (v as AstValidation::Rewrite).r);
         if !(n is AstNode::Rule) { return out; };
@@ -212,18 +225,59 @@ fn renameExpression(arena: List<AstNode>, id: Int, uses: &HashMap<String, String
     return keepPayload(arena, id);
 };
 fn emptyStringMap() -> HashMap<String,String> ~ { return HashMap::new(); };
-fn nameValidation(arena: List<AstNode>, id: Int, uses: &HashMap<String, String>) -> PackPayload ~ {
-    n = validationNode(&arena, id);
+fn nameValidationChain(arena: List<AstNode>, chainId: Int, uses: &HashMap<String, String>) -> PackPayload ~ {
+    n = nodeAt(&arena, chainId);
+    if !(n is AstNode::Validations) { return keepPayload(arena, chainId); };
+    vs = (n as AstNode::Validations).value;
+    if !(vs is AstValidations::Cons) { return keepPayload(arena, chainId); };
+    c = vs as AstValidations::Cons;
+    rh = nameValidationNode(arena, c.head, uses);
+    rt = nameValidationChain(rh.arena, c.tail, uses);
+    if rh.id = c.head && rt.id = c.tail { return keepPayload(rt.arena, chainId); };
+    return addPayload(rt.arena, AstNode::Validations { value: AstValidations::Cons { head: rh.id, tail: rt.id } });
+};
+fn nameValidationNode(arena: List<AstNode>, valId: Int, uses: &HashMap<String, String>) -> PackPayload ~ {
+    n = nodeAt(&arena, valId);
     if n is AstNode::Validation {
         v = (n as AstNode::Validation).value;
         if v is AstValidation::AssignProofVar {
             a = v as AstValidation::AssignProofVar; r = renameExpression(arena, a.e, uses);
-            if r.id = a.e { return keepPayload(r.arena, id); };
-            return addValidation(r.arena, AstValidation::AssignProofVar { n: a.n, e: r.id });
+            if r.id = a.e { return keepPayload(r.arena, valId); };
+            return addPayload(r.arena, AstNode::Validation { value: AstValidation::AssignProofVar { n: a.n, e: r.id } });
+        };
+        if v is AstValidation::ProofBy {
+            pb = v as AstValidation::ProofBy;
+            rp = rewriteVariables(arena, pb.p, true, uses, false, String::new(), String::new());
+            rb = nameValidationChain(rp.arena, pb.body, uses);
+            if rp.id = pb.p && rb.id = pb.body { return keepPayload(rb.arena, valId); };
+            return addPayload(rb.arena, AstNode::Validation { value: AstValidation::ProofBy { p: rp.id, body: rb.id } });
+        };
+        if v is AstValidation::ProofIf {
+            pi = v as AstValidation::ProofIf;
+            rc = rewriteVariables(arena, pi.cond, true, uses, false, String::new(), String::new());
+            ry = nameValidationChain(rc.arena, pi.yes, uses);
+            rn = nameValidationChain(ry.arena, pi.no, uses);
+            if rc.id = pi.cond && ry.id = pi.yes && rn.id = pi.no { return keepPayload(rn.arena, valId); };
+            return addPayload(rn.arena, AstNode::Validation { value: AstValidation::ProofIf { cond: rc.id, yes: ry.id, no: rn.id } });
+        };
+        if v is AstValidation::ProofMark { return keepPayload(arena, valId); };
+        if !(v is AstValidation::Rewrite) {
+            empty = emptyStringMap();
+            return renameValidationNode(arena, valId, &empty, uses);
         };
     };
-    empty = emptyStringMap();
-    return renameValidationPayload(arena, id, &empty, uses);
+    return keepPayload(arena, valId);
+};
+fn nameValidation(arena: List<AstNode>, id: Int, uses: &HashMap<String, String>) -> PackPayload ~ {
+    valId = validationAt(&arena, id);
+    n = nodeAt(&arena, valId);
+    if n is AstNode::Validation && (n as AstNode::Validation).value is AstValidation::Rewrite {
+        empty = emptyStringMap();
+        return renameValidationPayload(arena, id, &empty, uses);
+    };
+    r = nameValidationNode(arena, valId, uses);
+    if r.id = valId { return keepPayload(r.arena, id); };
+    return addPayload(r.arena, AstNode::Statement { value: AstStatement::ValidationStatement { v: r.id } });
 };
 fn nameMeasure(arena: List<AstNode>, id: Int, uses: &HashMap<String, String>) -> PackPayload ~ {
     opt = nodeAt(&arena, id);

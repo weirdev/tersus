@@ -1,9 +1,10 @@
+import std::core::storage { listReplace };
 import std::core::types { Option };
 import std::map::map { HashMap };
 import std::multimap::multimap { MultiMap };
 import std::set::set { HashSet };
 
-import data::ast::ast { AstNode, AstValidation, AstBuiltin, AstValue };
+import data::ast::ast { AstNode, AstRel, AstValidation, AstBuiltin, AstValue };
 import data::codec::codec {
     dynTypeTag,
     Token,
@@ -25,7 +26,7 @@ import data::intrinsics::intrinsics { isGhostIntrinsic, mirIntrinsicFromStr, Ast
 import data::meta::meta { FnKind, LocalKind, Span };
 import data::reader::reader { nodeRefs };
 import data::validator::validator {
-    ExecutionEnd, ExecutionStep, LocalBindingPair, ValidatorBuiltin, ValidatorContext, ValidatorFn, ValueRef,
+    ExecutionEnd, ExecutionStep, LocalBindingPair, ValidatorBuiltin, ValidatorContext, ValidatorFn, ValidatorRelation, ValueRef,
     emptyValidatorContext, fnBuiltin, fnSymbol, isBuiltinFn, isComparisonBuiltin, wireMaxScopeDepth
 };
 
@@ -40,6 +41,7 @@ import mir::analysis::fninfo {
     isModelSequenceName,
     isModelSliceName,
     maxLocalLimit,
+    prependSplitEnv,
     splitEnvOf
 };
 import mir::analysis::liveness {
@@ -56,7 +58,7 @@ import mir::encode::analysis {
     predecessorEdges, resolveRef, swapRefRootTok, validationLivenessWithFlag
 };
 import mir::encode::calls {
-    TermInfo, applyIndexInstances, callProof, dedupOperands, entryVariantSteps, proofIndexes
+    TermInfo, applyIndexInstances, callProof, dedupOperands, entryVariantSteps, indexInstances, proofIndexes
 };
 import mir::encode::checks { localTypeOf };
 import mir::encode::composites {
@@ -79,8 +81,15 @@ import mir::encode::loops {
 import mir::encode::models { effectiveModelTag, modelPostClauses, modelPreClauses };
 import mir::encode::notes { maybeNotedProof, tagStepsContext };
 import mir::encode::pointersteps { pointerStatement };
-import mir::encode::proofs { proofCheck, proofOperand };
+import mir::encode::proofs {
+    checkForallGuard,
+    isVariantProofName,
+    proofCheck,
+    proofOperand,
+    proofValue
+};
 import mir::encode::quantifiers { assumedForall, assumedImplies };
+import mir::encode::recipes { buildRecipe, instantiateRecipe };
 import mir::encode::references {
     DeferredInvMap, ReassignedParam, RefContext, afterChange, checkDeferredInvariants, computeDeferredInvEntry,
     deferredInvBlockIndex, deferredInvTouchedByCall, encodeAssignRefStatement,
@@ -88,6 +97,7 @@ import mir::encode::references {
     finishCallEffects, reassignedParamsWith, returnContractEnv, sortedUniqueIntList
 };
 import mir::encode::sequence { applyStep };
+import mir::encode::sequencefacts { lambdaSequenceFact, proofBuiltin };
 import mir::encode::types {
     ProgramEnv,
     lookupInvariantClauses,
@@ -96,13 +106,19 @@ import mir::encode::types {
     recordTempTypeFromHint,
     splitEnvHas
 };
-import mir::encode::variants { variantPredicate };
+import mir::encode::variants {
+    assumeVariantPredSteps,
+    variantFamily,
+    variantPredicate,
+    variantRequirement
+};
 import mir::encode::wire {
     ArenaStepsResult,
     BuildState,
     EncBlock,
     EncStep,
     LambdaInfo,
+    ProofDiagState,
     RefResult,
     SourceMark,
     StepsResult,
@@ -111,6 +127,7 @@ import mir::encode::wire {
     applySymStep,
     assignStep,
     assumeStep,
+    assumeStepRel,
     checkStep,
     copyProofValueMeta,
     contextWithApps,
@@ -130,9 +147,15 @@ import mir::encode::wire {
     literalInt,
     localRef,
     operandAt,
+    scalarRelOfProof,
+    splitConjuncts,
+    splitImpliesParts,
     splitNameValue,
+    splitTermItems,
     splitTermView,
     splitValidationAt,
+    splitValidationItems,
+    stripEncSteps,
     termRef,
     trimRecipes
 };
@@ -605,9 +628,9 @@ fn constIntOperand(row: &List<Token>, start: Int, end: Int) -> ConstInt ~ {
 struct ListOpArgs { pub ok: Bool, pub state: BuildState, pub at: Int };
 fn evalOneListOpArg(row: &List<Token>, acc: ListOpArgs) -> ListOpArgs ~ {
     end = operandEnd(row, acc.at);
-    if end <= acc.at || !validOperand(row, acc.at, end) { return ListOpArgs { ok: false, ..acc }; };
+    if end <= acc.at || !validOperand(row, acc.at, end) { acc.ok = false; return acc; };
     arg = operandAt(row, acc.at, end, acc.state);
-    if !arg.ok { return ListOpArgs { ok: false, state: arg.state, ..acc }; };
+    if !arg.ok { return ListOpArgs { ok: false, state: arg.state, at: acc.at }; };
     return ListOpArgs { ok: true, state: arg.state, at: end };
 };
 fn evalListOpArgs(row: &List<Token>, start: Int, argc: Int, state: BuildState) -> ListOpArgs ~ {
@@ -618,7 +641,7 @@ fn evalListOpArgs(row: &List<Token>, start: Int, argc: Int, state: BuildState) -
             if !acc.ok { return acc; };
         };
     };
-    if acc.at != size(row) { return ListOpArgs { ok: false, ..acc }; };
+    if acc.at != size(row) { acc.ok = false; return acc; };
     return acc;
 };
 fn isHavocSystemOp(op: &String) -> Bool ~ {
@@ -757,7 +780,8 @@ fn scalarIntBinNoCheckOp(fnInfo: &FnInfo, op: &String, dest: Int, row: &List<Tok
 };
 fn scalarIntUnaryOp(fnInfo: &FnInfo, op: &String, dest: Int, row: &List<Token>, argc: Int, acc: StepsResult) -> StepsResult ~ {
     if argc != 1 || operandEnd(row, 5) != size(row) || !validOperand(row, 5, size(row)) {
-        return StepsResult { ok: false, ..acc };
+        acc.ok = false;
+        return acc;
     };
     srcKind = Option::None;
     if wordIs(row, 5, "copy") || wordIs(row, 5, "move") {
@@ -770,7 +794,7 @@ fn scalarIntUnaryOp(fnInfo: &FnInfo, op: &String, dest: Int, row: &List<Token>, 
     stOp = acc.state;
     calledId = internSymbol(ValidatorSymbol::Op { name: opKey.asStr() }, &mut stOp);
     val = operandAt(row, 5, size(row), stOp);
-    if !val.ok { return StepsResult { ok: false, state: val.state, ..acc }; };
+    if !val.ok { return StepsResult { ok: false, steps: acc.steps, state: val.state }; };
     acc.steps.push(applySymStep(dest, calledId, [val.refVal])); p4tUn = mem::replace(&mut acc.steps, []); steps = p4tUn;
     if isBitCount {
         srcBits = 128;
@@ -1384,7 +1408,7 @@ fn scalarAssignment(
         if acc.state.keepNotes && size(row) >= 4 {
             ln = integerAt(row, size(row) - 2);
             if ln is Option::Some {
-                dCl = mem::replace(&mut acc.state.currentLine, (ln as Option::Some).value);
+                dCl = mem::replace(&mut acc.state.proofDiag.currentLine, (ln as Option::Some).value);
                 return acc;
             };
         };
@@ -1400,9 +1424,9 @@ fn scalarAssignment(
         ar = encodeAssignRefStatement(penv, &ctx.refs, fnInfo, row, acc.extra, acc.state);
         return BlockSteps { ok: ar.ok, extra: ar.extra, steps: appendSteps(acc.steps, &ar.steps), state: ar.state, conditions: acc.conditions };
     };
-    if !wordIs(row, 0, "assign") { return BlockSteps { ok: false, ..acc }; };
+    if !wordIs(row, 0, "assign") { acc.ok = false; return acc; };
     dest = integerAt(row, 1);
-    if dest is Option::None || !fnInfo.locals.contains((dest as Option::Some).value) { return BlockSteps { ok: false, ..acc }; };
+    if dest is Option::None || !fnInfo.locals.contains((dest as Option::Some).value) { acc.ok = false; return acc; };
     destId = (dest as Option::Some).value;
     if size(&acc.state.lits.deferredInv.movedDrop) > 0 {
         dMv = defListRemove(&mut acc.state.lits.deferredInv.movedDrop, destId);
@@ -1904,9 +1928,11 @@ fn afterBlockStatement(
     return acc;
 };
 fn tagLineSteps(acc: BlockSteps, startLen: Int) -> BlockSteps ~ {
-    if !acc.state.keepNotes || acc.state.currentLine <= 0 { return acc; };
-    ctxText = "line ".concatString(String::fromInt(acc.state.currentLine));
-    return BlockSteps { steps: tagStepsContext(true, acc.steps, startLen, &ctxText), ..acc };
+    if !acc.state.keepNotes || acc.state.proofDiag.currentLine <= 0 { return acc; };
+    ctxText = "line ".concatString(String::fromInt(acc.state.proofDiag.currentLine));
+    steps = mem::replace(&mut acc.steps, []);
+    acc.steps = tagStepsContext(true, steps, startLen, &ctxText);
+    return acc;
 };
 fn runBlockStatementNoLive(
     penv: &ProgramEnv,
@@ -2016,6 +2042,822 @@ fn attachSourceMarks(marks: List<SourceMark>, bodySteps: Int, terminator: &List<
     enc.value.sourceMarks = marks;
     return enc;
 };
+struct ProofByMatch { pub found: Bool, pub proofId: Int, pub bodyId: Int };
+fn proofByAtRow(base: &List<AstNode>, extra: &List<AstNode>, row: &List<Token>) -> ProofByMatch ~ {
+    none = ProofByMatch { found: false, proofId: 0 - 1, bodyId: 0 - 1 };
+    if !wordIs(row, 0, "ghost") || !wordIs(row, 1, "validation") { return none; };
+    payload = ghostValidationAt(row);
+    vid = splitValidationAt(base, extra, payload);
+    if vid < 0 || vid >= size(base) + size(extra) { return none; };
+    node = splitNodeRef(base, extra, vid);
+    if !((*node) is AstNode::Validation) { return none; };
+    v = &(((*node) as AstNode::Validation).value);
+    if !((*v) is AstValidation::ProofBy) { return none; };
+    pb = (*v) as AstValidation::ProofBy;
+    return ProofByMatch { found: true, proofId: pb.p, bodyId: pb.body };
+};
+fn proofMentionsName(base: &List<AstNode>, extra: &List<AstNode>, id: Int, name: &String) -> Bool ~ {
+    t = splitTermView(base, extra, id);
+    match t {
+        PackTerm::Atom { n } => { return splitNameValue(base, extra, n) = *name; },
+        PackTerm::Bound { n } => { return splitNameValue(base, extra, n) = *name; },
+        PackTerm::Old { n } => { return splitNameValue(base, extra, n) = *name; },
+        PackTerm::TupleIndex { target, index: _ } => { return proofMentionsName(base, extra, target, name); },
+        PackTerm::Implies { lhs, rhs } => { return proofMentionsName(base, extra, lhs, name) || proofMentionsName(base, extra, rhs, name); },
+        PackTerm::Quantifier { n, gs, b } => {
+            if splitNameValue(base, extra, n) = *name { return false; };
+            for g in splitTermItems(base, extra, gs) { if proofMentionsName(base, extra, g, name) { return true; }; };
+            return proofMentionsName(base, extra, b, name);
+        },
+        PackTerm::Call { f, xs } => {
+            if proofMentionsName(base, extra, f, name) { return true; };
+            for a in splitTermItems(base, extra, xs) { if proofMentionsName(base, extra, a, name) { return true; }; };
+            return false;
+        },
+        _ => { return false; },
+    };
+};
+fn tagProofStepsLine(keepNotes: Bool, steps: List<EncStep>, startLen: Int, line: Int) -> List<EncStep> ~ {
+    if !keepNotes || line <= 0 { return steps; };
+    ctxText = "line ".concatString(String::fromInt(line));
+    return tagStepsContext(true, steps, startLen, &ctxText);
+};
+fn finishProofBlock(id: Int, steps: List<EncStep>, marks: List<SourceMark>, ending: ExecutionEnd, trackSource: Bool) -> EncBlock ~ {
+    limit = if trackSource { size(&steps) } else { 0 };
+    return EncBlock { id: id, steps: steps, loopCheckNotes: [], sourceMarks: marks, sourceStepLimit: limit, end: ending };
+};
+fn hasMoreProofStmts(base: &List<AstNode>, extra: &List<AstNode>, items: &List<Int>, fromIdx: Int) -> Bool ~ {
+    i = if fromIdx < 0 { 0 } else { fromIdx };
+    n = size(items);
+    if i > n { return false; };
+    while i < n [{ affirm i >= 0; affirm i <= n; affirm n = size(items); }] shrinks n - i {
+        vid = get(items, i);
+        if vid >= 0 && vid < size(base) + size(extra) {
+            nd = splitNodeRef(base, extra, vid);
+            if (*nd) is AstNode::Validation && !(((*nd) as AstNode::Validation).value is AstValidation::ProofMark) {
+                return true;
+            };
+        };
+        i = i + 1;
+    };
+    return false;
+};
+struct ProofCondExits {
+    pub ok: Bool,
+    pub extra: List<AstNode>,
+    pub state: BuildState,
+    pub yesBlocks: List<Int>,
+    pub noBlocks: List<Int>,
+};
+fn encodeProofCondAtomic(
+    penv: &ProgramEnv,
+    env: &SplitEnv,
+    condId: Int,
+    curBlockId: Int,
+    curStepsIn: List<EncStep>,
+    curMarksIn: List<SourceMark>,
+    curSpan: Span,
+    trackSource: Bool,
+    extraIn: List<AstNode>,
+    stateIn: BuildState,
+    nextSynth: &mut Int,
+    extraBlocks: &mut List<EncBlock>
+) -> ProofCondExits writes(nextSynth, extraBlocks) ~ {
+    curSteps = curStepsIn;
+    curMarks = curMarksIn;
+    extra = extraIn;
+    state = stateIn;
+    ok = false;
+    let yesBlocks: List<Int> = [];
+    let noBlocks: List<Int> = [];
+    if trackSource && curSpan.line > 0 {
+        curMarks.push(SourceMark { span: curSpan, step: size(&curSteps), statementStart: true });
+    };
+    startLen = size(&curSteps);
+    sr = scalarRelOfProof(&penv.baseArena, &extra, condId);
+    handled = false;
+    if sr.found {
+        handled = true;
+        left = proofOperand(penv, extra, env, sr.lhs, state);
+        extra = left.extra;
+        state = left.state;
+        if left.ok {
+            right = proofOperand(penv, extra, env, sr.rhs, state);
+            extra = right.extra;
+            state = right.state;
+            if right.ok {
+                curSteps = appendSteps(curSteps, &left.steps);
+                curSteps = appendSteps(curSteps, &right.steps);
+                curSteps = tagProofStepsLine(state.keepNotes, curSteps, startLen, curSpan.line);
+                lv = left.value;
+                rv = right.value;
+                yesRel = ValidatorRelation::Equal;
+                yesL = lv;
+                yesR = rv;
+                noRel = ValidatorRelation::Different;
+                noL = lv;
+                noR = rv;
+                match sr.rel {
+                    AstRel::Eq | AstRel::Identity => {
+                        yesRel = ValidatorRelation::Equal; yesL = lv; yesR = rv;
+                        noRel = ValidatorRelation::Different; noL = lv; noR = rv;
+                    },
+                    AstRel::NotEq | AstRel::NotIdentity => {
+                        yesRel = ValidatorRelation::Different; yesL = lv; yesR = rv;
+                        noRel = ValidatorRelation::Equal; noL = lv; noR = rv;
+                    },
+                    AstRel::Lt => {
+                        yesRel = ValidatorRelation::Less; yesL = lv; yesR = rv;
+                        noRel = ValidatorRelation::AtMost; noL = rv; noR = lv;
+                    },
+                    AstRel::LtEq => {
+                        yesRel = ValidatorRelation::AtMost; yesL = lv; yesR = rv;
+                        noRel = ValidatorRelation::Less; noL = rv; noR = lv;
+                    },
+                    AstRel::Gt => {
+                        yesRel = ValidatorRelation::Less; yesL = rv; yesR = lv;
+                        noRel = ValidatorRelation::AtMost; noL = lv; noR = rv;
+                    },
+                    AstRel::GtEq => {
+                        yesRel = ValidatorRelation::AtMost; yesL = rv; yesR = lv;
+                        noRel = ValidatorRelation::Less; noL = lv; noR = rv;
+                    },
+                };
+                yesId = *nextSynth;
+                noId = yesId +| 1;
+                *nextSynth = yesId +| 2;
+                ending = ExecutionEnd::Branch {
+                    yes: yesId,
+                    no: noId,
+                    yesSteps: [ExecutionStep::Assume { relation: yesRel, left: yesL, right: yesR }],
+                    noSteps: [ExecutionStep::Assume { relation: noRel, left: noL, right: noR }]
+                };
+                extraBlocks.push(finishProofBlock(curBlockId, curSteps, curMarks, ending, trackSource));
+                curSteps = [];
+                curMarks = [];
+                yesBlocks.push(yesId);
+                noBlocks.push(noId);
+                ok = true;
+            };
+        };
+    };
+    if !handled {
+        vname = isVariantProofName(&penv.baseArena, &extra, condId);
+        if size(&vname.bytes) > 0 {
+            p = splitTermView(&penv.baseArena, &extra, condId);
+            if p is PackTerm::Call {
+                cArgs = splitTermItems(&penv.baseArena, &extra, (p as PackTerm::Call).xs);
+                if size(&cArgs) = 1 {
+                    handled = true;
+                    object = proofOperand(penv, extra, env, get(&cArgs, 0), state);
+                    extra = object.extra;
+                    state = object.state;
+                    if object.ok {
+                        curSteps = appendSteps(curSteps, &object.steps);
+                        curSteps = tagProofStepsLine(state.keepNotes, curSteps, startLen, curSpan.line);
+                        req = variantRequirement(&vname, object.value, state);
+                        state = req.state;
+                        if req.value.step is ExecutionStep::RequireVariant {
+                            rv = req.value.step as ExecutionStep::RequireVariant;
+                            let yesSteps: List<ExecutionStep> = [ExecutionStep::AssumeVariant { object: rv.object, family: rv.family, constructor: rv.constructor, matches: true }];
+                            let noSteps: List<ExecutionStep> = [ExecutionStep::AssumeVariant { object: rv.object, family: rv.family, constructor: rv.constructor, matches: false }];
+                            vpYes = assumeVariantPredSteps(&vname, rv.object, true, state);
+                            state = vpYes.state;
+                            if vpYes.ok {
+                                for ps in &vpYes.steps { yesSteps.push(clone(ps.step)); };
+                                vpNo = assumeVariantPredSteps(&vname, rv.object, false, state);
+                                state = vpNo.state;
+                                if vpNo.ok {
+                                    for ps in &vpNo.steps { noSteps.push(clone(ps.step)); };
+                                    yesId = *nextSynth;
+                                    noId = yesId +| 1;
+                                    *nextSynth = yesId +| 2;
+                                    ending = ExecutionEnd::Branch { yes: yesId, no: noId, yesSteps: yesSteps, noSteps: noSteps };
+                                    extraBlocks.push(finishProofBlock(curBlockId, curSteps, curMarks, ending, trackSource));
+                                    curSteps = [];
+                                    curMarks = [];
+                                    yesBlocks.push(yesId);
+                                    noBlocks.push(noId);
+                                    ok = true;
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    if !handled {
+        val = proofOperand(penv, extra, env, condId, state);
+        extra = val.extra;
+        state = val.state;
+        if val.ok {
+            curSteps = appendSteps(curSteps, &val.steps);
+            curSteps = tagProofStepsLine(state.keepNotes, curSteps, startLen, curSpan.line);
+            tr = proofValue([word(String::fromStr("const")), word(String::fromStr("bool")), word(String::fromStr("true"))], state);
+            state = tr.state;
+            if tr.ok {
+                fa = proofValue([word(String::fromStr("const")), word(String::fromStr("bool")), word(String::fromStr("false"))], state);
+                state = fa.state;
+                if fa.ok {
+                    yesId = *nextSynth;
+                    noId = yesId +| 1;
+                    *nextSynth = yesId +| 2;
+                    ending = ExecutionEnd::BooleanBranch { yes: yesId, no: noId, value: val.value, trueValue: tr.value, falseValue: fa.value };
+                    extraBlocks.push(finishProofBlock(curBlockId, curSteps, curMarks, ending, trackSource));
+                    yesBlocks.push(yesId);
+                    noBlocks.push(noId);
+                    ok = true;
+                };
+            };
+        };
+    };
+    return ProofCondExits { ok: ok, extra: extra, state: state, yesBlocks: yesBlocks, noBlocks: noBlocks };
+};
+fn encodeProofCondPaths(
+    penv: &ProgramEnv,
+    env: &SplitEnv,
+    condId: Int,
+    curBlockId: Int,
+    curSteps: List<EncStep>,
+    curMarks: List<SourceMark>,
+    curSpan: Span,
+    trackSource: Bool,
+    extra: List<AstNode>,
+    state: BuildState,
+    nextSynth: &mut Int,
+    extraBlocks: &mut List<EncBlock>,
+    depth: Int
+) -> ProofCondExits writes(nextSynth, extraBlocks) ~ {
+    if depth > 16 { return ProofCondExits { ok: false, extra: extra, state: state, yesBlocks: [], noBlocks: [] }; };
+    p = splitTermView(&penv.baseArena, &extra, condId);
+    if p is PackTerm::Call {
+        call = p as PackTerm::Call;
+        sym = proofBuiltin(&penv.baseArena, &extra, call.f);
+        if sym.found && sym.value is AstBuiltin::Primitive {
+            op = (sym.value as AstBuiltin::Primitive).op;
+            args = splitTermItems(&penv.baseArena, &extra, call.xs);
+            if op is AstPrim::Not && size(&args) = 1 {
+                inner = encodeProofCondPaths(penv, env, get(&args, 0), curBlockId, curSteps, curMarks, curSpan, trackSource, extra, state, nextSynth, extraBlocks, depth +| 1);
+                if !inner.ok { return inner; };
+                return ProofCondExits { ok: true, extra: inner.extra, state: inner.state, yesBlocks: inner.noBlocks, noBlocks: inner.yesBlocks };
+            };
+            if (op is AstPrim::And || op is AstPrim::Or) && size(&args) = 2 {
+                isAnd = op is AstPrim::And;
+                arg0 = get(&args, 0);
+                arg1 = get(&args, 1);
+                lhs = encodeProofCondPaths(penv, env, arg0, curBlockId, curSteps, curMarks, curSpan, trackSource, extra, state, nextSynth, extraBlocks, depth +| 1);
+                if !lhs.ok { return lhs; };
+                let allYes: List<Int> = [];
+                let allNo: List<Int> = [];
+                let contBlocks: List<Int> = [];
+                if isAnd {
+                    allNo = lhs.noBlocks;
+                    contBlocks = lhs.yesBlocks;
+                } else {
+                    allYes = lhs.yesBlocks;
+                    contBlocks = lhs.noBlocks;
+                };
+                ex = lhs.extra;
+                st = lhs.state;
+                okComb = true;
+                for cb in &contBlocks {
+                    if okComb {
+                        if size(&allYes) +| size(&allNo) >= 32 {
+                            okComb = false;
+                        } else {
+                            rhs = encodeProofCondPaths(penv, env, arg1, cb, [], [], curSpan, trackSource, ex, st, nextSynth, extraBlocks, depth +| 1);
+                            ex = rhs.extra;
+                            st = rhs.state;
+                            if !rhs.ok {
+                                okComb = false;
+                            } else {
+                                for idY in &rhs.yesBlocks { allYes.push(idY); };
+                                for idN in &rhs.noBlocks { allNo.push(idN); };
+                            };
+                        };
+                    };
+                };
+                return ProofCondExits { ok: okComb, extra: ex, state: st, yesBlocks: allYes, noBlocks: allNo };
+            };
+        };
+    };
+    return encodeProofCondAtomic(penv, env, condId, curBlockId, curSteps, curMarks, curSpan, trackSource, extra, state, nextSynth, extraBlocks);
+};
+struct ProofByRun {
+    pub ok: Bool,
+    pub extra: List<AstNode>,
+    pub state: BuildState,
+};
+fn emitProofByGoalLeaf(
+    penv: &ProgramEnv,
+    goalEnv: &SplitEnv,
+    goalIds: &List<Int>,
+    curBlockId: Int,
+    curStepsIn: List<EncStep>,
+    curMarksIn: List<SourceMark>,
+    outerSpan: Span,
+    trackSource: Bool,
+    extraIn: List<AstNode>,
+    stateIn: BuildState,
+    extraBlocks: &mut List<EncBlock>
+) -> ProofByRun writes(extraBlocks) ~ {
+    curSteps = curStepsIn;
+    curMarks = curMarksIn;
+    extra = extraIn;
+    state = stateIn;
+    ok = true;
+    for gid in goalIds {
+        if ok {
+            if trackSource && outerSpan.line > 0 {
+                curMarks.push(SourceMark { span: outerSpan, step: size(&curSteps), statementStart: true });
+            };
+            startLen = size(&curSteps);
+            rawIdxs = proofIndexes(penv, &extra, goalEnv, gid);
+            idxs = dedupOperands(&rawIdxs);
+            inst = applyIndexInstances(penv, &idxs, ArenaStepsResult { ok: true, extra: extra, steps: curSteps, state: state });
+            extra = inst.extra;
+            state = inst.state;
+            curSteps = inst.steps;
+            if !inst.ok {
+                ok = false;
+            } else {
+                checked = proofCheck(penv, extra, goalEnv, gid, state);
+                extra = checked.extra;
+                state = checked.state;
+                if !checked.ok {
+                    ok = false;
+                } else {
+                    noted = maybeNotedProof(state.keepNotes, &penv.baseArena, &extra, gid, checked.value);
+                    curSteps = appendSteps(curSteps, &checked.steps);
+                    curSteps.push(noted);
+                    curSteps = tagProofStepsLine(state.keepNotes, curSteps, startLen, outerSpan.line);
+                };
+            };
+        };
+    };
+    if ok {
+        extraBlocks.push(finishProofBlock(curBlockId, curSteps, curMarks, ExecutionEnd::Done, trackSource));
+    };
+    return ProofByRun { ok: ok, extra: extra, state: state };
+};
+fn encodeProofByStmts(
+    penv: &ProgramEnv,
+    innerBaseEnv: &SplitEnv,
+    goalEnv: &SplitEnv,
+    goalIds: &List<Int>,
+    bodyId: Int,
+    curBlockIdIn: Int,
+    curStepsIn: List<EncStep>,
+    curMarksIn: List<SourceMark>,
+    outerSpan: Span,
+    curSpanIn: Span,
+    joinId: Int,
+    trackSource: Bool,
+    extraIn: List<AstNode>,
+    stateIn: BuildState,
+    nextSynth: &mut Int,
+    extraBlocks: &mut List<EncBlock>,
+    leafBudget: &mut Int
+) -> ProofByRun writes(nextSynth, extraBlocks, leafBudget) ~ {
+    items = splitValidationItems(&penv.baseArena, &extraIn, bodyId);
+    curBlockId = curBlockIdIn;
+    curSteps = curStepsIn;
+    curMarks = curMarksIn;
+    curSpan = curSpanIn;
+    extra = extraIn;
+    state = stateIn;
+    ok = true;
+    done = false;
+    nItems = size(&items);
+    idx = 0;
+    while ok && !done && idx < nItems
+        [{ affirm idx >= 0; affirm idx <= nItems; affirm nItems = size(items); }] ~ {
+        vid = get(&items, idx);
+        if vid < 0 || vid >= size(&penv.baseArena) + size(&extra) {
+            ok = false;
+        } else {
+            node = splitNodeRef(&penv.baseArena, &extra, vid);
+            if !((*node) is AstNode::Validation) {
+                ok = false;
+            } else {
+                clause = clone(((*node) as AstNode::Validation).value);
+                if clause is AstValidation::ProofMark {
+                    pm = clause as AstValidation::ProofMark;
+                    curSpan = Span { line: pm.line, col: pm.col };
+                    dCl = mem::replace(&mut state.proofDiag.currentLine, pm.line);
+                    if trackSource && pm.line > 0 {
+                        curMarks.push(SourceMark { span: curSpan, step: size(&curSteps), statementStart: true });
+                    };
+                } else if clause is AstValidation::AssignProofVar {
+                    binding = clause as AstValidation::AssignProofVar;
+                    startLen = size(&curSteps);
+                    envNow = definitionEnvSplit(penv, clone(*innerBaseEnv), &state);
+                    converted = exprToProof(&penv.baseArena, extra, binding.e);
+                    extra = converted.extra;
+                    if !converted.ok {
+                        ok = false;
+                    } else {
+                        res = blockDefinition(penv, &envNow, binding.n, converted.id, ArenaStepsResult { ok: true, extra: extra, steps: curSteps, state: state });
+                        extra = res.extra;
+                        state = res.state;
+                        curSteps = res.steps;
+                        if !res.ok {
+                            ok = false;
+                        } else {
+                            rawIdxs = proofIndexes(penv, &extra, &envNow, converted.id);
+                            idxs = dedupOperands(&rawIdxs);
+                            inst = applyIndexInstances(penv, &idxs, ArenaStepsResult { ok: true, extra: extra, steps: curSteps, state: state });
+                            extra = inst.extra;
+                            state = inst.state;
+                            curSteps = inst.steps;
+                            if !inst.ok {
+                                ok = false;
+                            } else {
+                                curSteps = tagProofStepsLine(state.keepNotes, curSteps, startLen, curSpan.line);
+                            };
+                        };
+                    };
+                } else if clause is AstValidation::ProofAssert {
+                    qId = (clause as AstValidation::ProofAssert).p;
+                    startLen = size(&curSteps);
+                    envNow = definitionEnvSplit(penv, clone(*innerBaseEnv), &state);
+                    rawIdxs = proofIndexes(penv, &extra, &envNow, qId);
+                    idxs = dedupOperands(&rawIdxs);
+                    inst = applyIndexInstances(penv, &idxs, ArenaStepsResult { ok: true, extra: extra, steps: curSteps, state: state });
+                    extra = inst.extra;
+                    state = inst.state;
+                    curSteps = inst.steps;
+                    if !inst.ok {
+                        ok = false;
+                    } else {
+                        checked = proofCheck(penv, extra, &envNow, qId, state);
+                        extra = checked.extra;
+                        state = checked.state;
+                        if !checked.ok {
+                            ok = false;
+                        } else {
+                            noted = maybeNotedProof(state.keepNotes, &penv.baseArena, &extra, qId, checked.value);
+                            curSteps = appendSteps(curSteps, &checked.steps);
+                            curSteps.push(noted);
+                            curSteps = tagProofStepsLine(state.keepNotes, curSteps, startLen, curSpan.line);
+                            term = splitTermView(&penv.baseArena, &extra, qId);
+                            if term is PackTerm::Quantifier {
+                                q = term as PackTerm::Quantifier;
+                                kept = assumedForall(penv, extra, &envNow, q.n, q.gs, q.b, state);
+                                extra = kept.extra;
+                                state = kept.state;
+                                if kept.ok { curSteps = appendSteps(curSteps, &kept.steps); };
+                            } else if term is PackTerm::Implies {
+                                imp = term as PackTerm::Implies;
+                                kept = assumedImplies(penv, extra, &envNow, imp.lhs, imp.rhs, state);
+                                extra = kept.extra;
+                                state = kept.state;
+                                if kept.ok { curSteps = appendSteps(curSteps, &kept.steps); };
+                            };
+                        };
+                    };
+                } else if clause is AstValidation::ProofBy {
+                    pb = clause as AstValidation::ProofBy;
+                    envNow = definitionEnvSplit(penv, clone(*innerBaseEnv), &state);
+                    subEntryId = *nextSynth;
+                    subAfterId = subEntryId +| 1;
+                    *nextSynth = subEntryId +| 2;
+                    extraBlocks.push(finishProofBlock(curBlockId, curSteps, curMarks, ExecutionEnd::Branch { yes: subEntryId, no: subAfterId, yesSteps: [], noSteps: [] }, trackSource));
+                    subRun = encodeProofBySubCfg(penv, &envNow, pb.p, pb.body, subEntryId, curSpan, trackSource, extra, state, nextSynth, extraBlocks, leafBudget);
+                    extra = subRun.extra;
+                    state = subRun.state;
+                    curSteps = [];
+                    curMarks = [];
+                    if !subRun.ok {
+                        ok = false;
+                    } else {
+                        savedStrictN = mem::replace(&mut state.proofDiag.strictReadChecks, false);
+                        assumed = ruleAssertion(penv, true, pb.p, RuleState { ok: true, extra: extra, steps: [], state: state, env: envNow, nextLocal: 0 });
+                        extra = assumed.extra;
+                        state = assumed.state;
+                        dRestStrictN = mem::replace(&mut state.proofDiag.strictReadChecks, savedStrictN);
+                        if !assumed.ok {
+                            ok = false;
+                        } else {
+                            curBlockId = subAfterId;
+                            curSteps = assumed.steps;
+                        };
+                    };
+                } else if clause is AstValidation::ProofIf {
+                    pif = clause as AstValidation::ProofIf;
+                    envNow = definitionEnvSplit(penv, clone(*innerBaseEnv), &state);
+                    moreAfter = hasMoreProofStmts(&penv.baseArena, &extra, &items, idx +| 1);
+                    subJoin = if moreAfter {
+                        j = *nextSynth;
+                        *nextSynth = j +| 1;
+                        j
+                    } else {
+                        joinId
+                    };
+                    savedExportsIf = clone(state.exports);
+                    savedLambdasIf = size(&state.lambdas);
+                    condRes = encodeProofCondPaths(penv, &envNow, pif.cond, curBlockId, curSteps, curMarks, curSpan, trackSource, extra, state, nextSynth, extraBlocks, 0);
+                    extra = condRes.extra;
+                    state = condRes.state;
+                    curSteps = [];
+                    curMarks = [];
+                    if !condRes.ok {
+                        ok = false;
+                    } else {
+                        for yb in &condRes.yesBlocks {
+                            if ok {
+                                if *leafBudget <= 0 {
+                                    ok = false;
+                                } else {
+                                    *leafBudget = *leafBudget - 1;
+                                    dE1 = mem::replace(&mut state.exports, clone(savedExportsIf));
+                                    dL1 = trimRecipes(&mut state, savedLambdasIf);
+                                    yr = encodeProofByStmts(penv, innerBaseEnv, goalEnv, goalIds, pif.yes, yb, [], [], outerSpan, curSpan, subJoin, trackSource, extra, state, nextSynth, extraBlocks, leafBudget);
+                                    extra = yr.extra;
+                                    state = yr.state;
+                                    if !yr.ok { ok = false; };
+                                };
+                            };
+                        };
+                        for nb in &condRes.noBlocks {
+                            if ok {
+                                if *leafBudget <= 0 {
+                                    ok = false;
+                                } else {
+                                    *leafBudget = *leafBudget - 1;
+                                    dE2 = mem::replace(&mut state.exports, clone(savedExportsIf));
+                                    dL2 = trimRecipes(&mut state, savedLambdasIf);
+                                    nr = encodeProofByStmts(penv, innerBaseEnv, goalEnv, goalIds, pif.no, nb, [], [], outerSpan, curSpan, subJoin, trackSource, extra, state, nextSynth, extraBlocks, leafBudget);
+                                    extra = nr.extra;
+                                    state = nr.state;
+                                    if !nr.ok { ok = false; };
+                                };
+                            };
+                        };
+                        dE3 = mem::replace(&mut state.exports, savedExportsIf);
+                        dL3 = trimRecipes(&mut state, savedLambdasIf);
+                        if ok {
+                            if !moreAfter {
+                                done = true;
+                            } else {
+                                curBlockId = subJoin;
+                            };
+                        };
+                    };
+                } else {
+                    ok = false;
+                };
+            };
+        };
+        idx = idx + 1;
+    };
+    if !ok || done {
+        return ProofByRun { ok: ok, extra: extra, state: state };
+    };
+    if joinId >= 0 {
+        extraBlocks.push(finishProofBlock(curBlockId, curSteps, curMarks, ExecutionEnd::Jump { target: joinId }, trackSource));
+        return ProofByRun { ok: true, extra: extra, state: state };
+    };
+    return emitProofByGoalLeaf(penv, goalEnv, goalIds, curBlockId, curSteps, curMarks, outerSpan, trackSource, extra, state, extraBlocks);
+};
+fn encodeProofBySubCfg(
+    penv: &ProgramEnv,
+    outerEnv: &SplitEnv,
+    proofId: Int,
+    bodyId: Int,
+    entryBlockId: Int,
+    outerSpan: Span,
+    trackSource: Bool,
+    extraIn: List<AstNode>,
+    stateIn: BuildState,
+    nextSynth: &mut Int,
+    extraBlocks: &mut List<EncBlock>,
+    leafBudget: &mut Int
+) -> ProofByRun writes(nextSynth, extraBlocks, leafBudget) ~ {
+    savedExports = clone(stateIn.exports);
+    savedLambdas = size(&stateIn.lambdas);
+    savedDiag = stateIn.proofDiag;
+    state = stateIn;
+    dS1 = mem::replace(&mut state.proofDiag, ProofDiagState { currentLine: outerSpan.line, strictReadChecks: true });
+    extra = extraIn;
+    ok = true;
+    let initSteps: List<EncStep> = [];
+    let initMarks: List<SourceMark> = [];
+    if trackSource && outerSpan.line > 0 {
+        initMarks.push(SourceMark { span: outerSpan, step: 0, statementStart: true });
+    };
+    goalEnv = clone(*outerEnv);
+    let goalIds: List<Int> = [proofId];
+    pt = splitTermView(&penv.baseArena, &extra, proofId);
+    if pt is PackTerm::Quantifier {
+        q = pt as PackTerm::Quantifier;
+        indexName = splitNameValue(&penv.baseArena, &extra, q.n);
+        guardIds = splitTermItems(&penv.baseArena, &extra, q.gs);
+        for gId in &guardIds {
+            if ok {
+                sr = scalarRelOfProof(&penv.baseArena, &extra, gId);
+                if sr.found {
+                    lhsT = splitTermView(&penv.baseArena, &extra, sr.lhs);
+                    if lhsT is PackTerm::Atom && splitNameValue(&penv.baseArena, &extra, (lhsT as PackTerm::Atom).n) = indexName && !proofMentionsName(&penv.baseArena, &extra, sr.rhs, &indexName) {
+                        bStart = size(&initSteps);
+                        bnd = proofOperand(penv, extra, outerEnv, sr.rhs, state);
+                        extra = bnd.extra;
+                        state = bnd.state;
+                        if !bnd.ok {
+                            ok = false;
+                        } else {
+                            initSteps = appendSteps(initSteps, &bnd.steps);
+                            initSteps = tagProofStepsLine(state.keepNotes, initSteps, bStart, outerSpan.line);
+                        };
+                    };
+                };
+            };
+        };
+        if ok {
+            allocated = freshLocal(state);
+            local = allocated.id;
+            state = allocated.state;
+            kToks = [word(String::fromStr("copy")), intToken(local)];
+            boundEnv = prependSplitEnv(outerEnv, clone(indexName), clone(kToks));
+            initSteps.push(havocStep(local));
+            let prefix: ArenaStepsResult = ArenaStepsResult { ok: true, extra: extra, steps: initSteps, state: state };
+            for gId in &guardIds {
+                if prefix.ok {
+                    gStart = size(&prefix.steps);
+                    prefix = checkForallGuard(penv, &boundEnv, gId, prefix);
+                    if prefix.ok {
+                        pSteps = mem::replace(&mut prefix.steps, []);
+                        dTs = mem::replace(&mut prefix.steps, tagProofStepsLine(prefix.state.keepNotes, pSteps, gStart, outerSpan.line));
+                    };
+                };
+            };
+            ok = prefix.ok;
+            extra = prefix.extra;
+            state = prefix.state;
+            initSteps = prefix.steps;
+            if ok {
+                inst = indexInstances(penv, extra, &kToks, state);
+                initSteps = appendSteps(initSteps, &inst.steps);
+                extra = inst.extra;
+                state = inst.state;
+                fact = lambdaSequenceFact(penv, outerEnv, &extra, &guardIds, q.b, &indexName, !state.physical, state.isGeneric);
+                if fact.found {
+                    recipe = buildRecipe(penv, &extra, outerEnv, &indexName, fact.expr, state);
+                    state = recipe.state;
+                    if recipe.info is Option::Some {
+                        info = (recipe.info as Option::Some).value;
+                        localRhs = instantiateRecipe(&info, localRef(local), initSteps, state);
+                        initSteps = localRhs.steps;
+                        state = localRhs.state;
+                    };
+                };
+                goalEnv = boundEnv;
+                goalIds = [q.b];
+            };
+        };
+    } else if pt is PackTerm::Implies {
+        imp = splitImpliesParts(&penv.baseArena, &extra, (pt as PackTerm::Implies).lhs, (pt as PackTerm::Implies).rhs);
+        let prefix: ArenaStepsResult = ArenaStepsResult { ok: true, extra: extra, steps: initSteps, state: state };
+        for gId in &imp.guards {
+            if prefix.ok {
+                gStart = size(&prefix.steps);
+                prefix = checkForallGuard(penv, outerEnv, gId, prefix);
+                if prefix.ok {
+                    pStepsI = mem::replace(&mut prefix.steps, []);
+                    dTsI = mem::replace(&mut prefix.steps, tagProofStepsLine(prefix.state.keepNotes, pStepsI, gStart, outerSpan.line));
+                };
+            };
+        };
+        ok = prefix.ok;
+        initSteps = prefix.steps;
+        extra = prefix.extra;
+        state = prefix.state;
+        if ok {
+            goalIds = splitConjuncts(&penv.baseArena, &extra, imp.body, []);
+        };
+    };
+    if ok {
+        innerBaseEnv = clone(goalEnv);
+        run = encodeProofByStmts(penv, &innerBaseEnv, &goalEnv, &goalIds, bodyId, entryBlockId, initSteps, initMarks, outerSpan, outerSpan, 0 - 1, trackSource, extra, state, nextSynth, extraBlocks, leafBudget);
+        ok = run.ok;
+        extra = run.extra;
+        state = run.state;
+    };
+    dRE2 = mem::replace(&mut state.exports, savedExports);
+    dRL2 = trimRecipes(&mut state, savedLambdas);
+    dRD2 = mem::replace(&mut state.proofDiag, savedDiag);
+    return ProofByRun { ok: ok, extra: extra, state: state };
+};
+fn appendSynthRegionIds(reg: &mut List<Int>, synthOwner: &HashMap<Int, Int>) -> Int writes(reg) ~ {
+    for si in 0..synthOwner.size() {
+        ent = synthOwner.entryRef(si);
+        sId = (*ent).key;
+        oId = (*ent).value;
+        if intListHas(reg, oId) && !intListHas(reg, sId) {
+            reg.push(sId);
+        };
+    };
+    return 0;
+};
+fn extendLoopRegionsForSynth(blocksIn: List<EncBlock>, synthOwner: &HashMap<Int, Int>) -> List<EncBlock> ~ {
+    nS = synthOwner.size();
+    if nS = 0 { return blocksIn; };
+    blocks = blocksIn;
+    nB = size(&blocks);
+    bi = 0;
+    while bi < nB [{ affirm bi >= 0; affirm bi <= nB; affirm nB = size(blocks); }] shrinks nB - bi {
+        isLoop = get(&blocks, bi).end is ExecutionEnd::Loop || get(&blocks, bi).end is ExecutionEnd::LoopCfg;
+        if isLoop {
+            (blocks2, blk) = listReplace(blocks, bi, blockWire(0 - 1, [], ExecutionEnd::Done));
+            oldEnd = mem::replace(&mut blk.end, ExecutionEnd::Done);
+            newEnd = match oldEnd {
+                ExecutionEnd::Loop { exit, body, region, checks, assumptions, measureSteps, havoc, relation, left, right, variant, variantMode, variantOther, zero, variantTest, orTests } => {
+                    reg = region;
+                    dA = appendSynthRegionIds(&mut reg, synthOwner);
+                    ExecutionEnd::Loop {
+                        exit: exit, body: body, region: reg, checks: checks, assumptions: assumptions,
+                        measureSteps: measureSteps, havoc: havoc, relation: relation, left: left, right: right,
+                        variant: variant, variantMode: variantMode, variantOther: variantOther, zero: zero,
+                        variantTest: variantTest, orTests: orTests
+                    }
+                },
+                ExecutionEnd::LoopCfg { testEntry, exit, body, region, checks, assumptions, measureSteps, havoc, variant, variantMode, variantOther, zero } => {
+                    reg = region;
+                    dA = appendSynthRegionIds(&mut reg, synthOwner);
+                    ExecutionEnd::LoopCfg {
+                        testEntry: testEntry, exit: exit, body: body, region: reg, checks: checks,
+                        assumptions: assumptions, measureSteps: measureSteps, havoc: havoc,
+                        variant: variant, variantMode: variantMode, variantOther: variantOther, zero: zero
+                    }
+                },
+                other => other,
+            };
+            blk.end = newEnd;
+            (blocks3, ignored) = listReplace(blocks2, bi, blk);
+            blocks = blocks3;
+        };
+        bi = bi + 1;
+    };
+    return blocks;
+};
+struct ProofBySplitOut {
+    pub curEmitId: Int,
+    pub marks: List<SourceMark>,
+    pub acc: BlockSteps,
+    pub blocks: List<EncBlock>,
+    pub nextSynth: Int,
+};
+fn runProofByRow(
+    penv: &ProgramEnv,
+    row: &List<Token>,
+    proofId: Int,
+    bodyId: Int,
+    curEmitId: Int,
+    trackSource: Bool,
+    marksIn: List<SourceMark>,
+    accIn: BlockSteps,
+    nextSynthIn: Int,
+    blocksIn: List<EncBlock>
+) -> ProofBySplitOut ~ {
+    if !accIn.ok { return ProofBySplitOut { curEmitId: curEmitId, marks: marksIn, acc: accIn, blocks: blocksIn, nextSynth: nextSynthIn }; };
+    nextSynth = nextSynthIn;
+    blocks = blocksIn;
+    outerSpan = if size(&marksIn) > 0 {
+        get(&marksIn, size(&marksIn) - 1).span
+    } else {
+        Span { line: accIn.state.proofDiag.currentLine, col: 0 }
+    };
+    outerEnv = definitionEnvSplit(penv, splitEnvOf(row), &accIn.state);
+    proofEntryId = nextSynth;
+    afterId = proofEntryId +| 1;
+    nextSynth = proofEntryId +| 2;
+    blocks.push(finishProofBlock(curEmitId, accIn.steps, marksIn, ExecutionEnd::Branch { yes: proofEntryId, no: afterId, yesSteps: [], noSteps: [] }, trackSource));
+    leafBudget = 64;
+    sub = encodeProofBySubCfg(penv, &outerEnv, proofId, bodyId, proofEntryId, outerSpan, trackSource, accIn.extra, accIn.state, &mut nextSynth, &mut blocks, &mut leafBudget);
+    if !sub.ok {
+        return ProofBySplitOut {
+            curEmitId: afterId,
+            marks: [],
+            acc: BlockSteps { ok: false, extra: sub.extra, steps: [], state: sub.state, conditions: accIn.conditions },
+            blocks: blocks,
+            nextSynth: nextSynth
+        };
+    };
+    assumed = ruleAssertion(penv, true, proofId, RuleState { ok: true, extra: sub.extra, steps: [], state: sub.state, env: outerEnv, nextLocal: 0 });
+    return ProofBySplitOut {
+        curEmitId: afterId,
+        marks: [],
+        acc: BlockSteps { ok: assumed.ok, extra: assumed.extra, steps: assumed.steps, state: assumed.state, conditions: accIn.conditions },
+        blocks: blocks,
+        nextSynth: nextSynth
+    };
+};
+struct ScalarBlockOut {
+    pub enc: BlockEncoding,
+    pub blocks: List<EncBlock>,
+    pub nextSynth: Int,
+};
 fn scalarBlockWithLive(
     penv: &ProgramEnv,
     ctx: &ScalarContext,
@@ -2025,24 +2867,39 @@ fn scalarBlockWithLive(
     emitId: Int,
     isFastLoop: Bool,
     blkLive: &LocalBlockLiveness,
-    acc0: BlockSteps
-) -> BlockEncoding ~ {
+    acc0: BlockSteps,
+    nextSynthIn: Int,
+    blocksIn: List<EncBlock>
+) -> ScalarBlockOut ~ {
     n = size(&block.lines);
-    if n = 0 { return rejectedBlock(acc0.extra, acc0.state); };
+    if n = 0 { return ScalarBlockOut { enc: rejectedBlock(acc0.extra, acc0.state), blocks: blocksIn, nextSynth: nextSynthIn }; };
     let marks: List<SourceMark> = [];
     trackSource = tracksSourceMarks(fnInfo, block.id, emitId, isFastLoop, &acc0.state);
+    curEmitId = emitId;
+    nextSynth = nextSynthIn;
+    outBlocks = blocksIn;
     acc = acc0;
     if n > 1 {
-        for i in 0..n - 1 {
+        for i in 0..n - 1 [{ affirm n = size(block.lines); }] {
             row = get(&block.lines, i);
             if trackSource { recordSourceMark(row, size(&acc.steps), &mut marks); };
-            acc = runBlockStatement(penv, ctx, fnInfo, blkLive, block.id, i, row, acc);
+            pb = if !isFastLoop { proofByAtRow(&penv.baseArena, &acc.extra, row) } else { ProofByMatch { found: false, proofId: 0 - 1, bodyId: 0 - 1 } };
+            if pb.found {
+                sp = runProofByRow(penv, row, pb.proofId, pb.bodyId, curEmitId, trackSource, marks, acc, nextSynth, outBlocks);
+                curEmitId = sp.curEmitId;
+                marks = sp.marks;
+                acc = sp.acc;
+                outBlocks = sp.blocks;
+                nextSynth = sp.nextSynth;
+            } else {
+                acc = runBlockStatement(penv, ctx, fnInfo, blkLive, block.id, i, row, acc);
+            };
         };
     };
     bodySteps = size(&acc.steps);
     terminator = get(&block.lines, n - 1);
-    encoded = finishScalarBlockAcc(penv, ctx, fnInfo, termInfo, block, emitId, isFastLoop, terminator, true, &blkLive.liveOut, acc);
-    return attachSourceMarks(marks, bodySteps, terminator, encoded);
+    encoded = finishScalarBlockAcc(penv, ctx, fnInfo, termInfo, block, curEmitId, isFastLoop, terminator, true, &blkLive.liveOut, acc);
+    return ScalarBlockOut { enc: attachSourceMarks(marks, bodySteps, terminator, encoded), blocks: outBlocks, nextSynth: nextSynth };
 };
 fn loadBlockDeferredInv(ctx: &ScalarContext, blockId: Int, state: &mut BuildState) -> Int ~ {
     if ctx.deferredInv.hasAny {
@@ -2068,10 +2925,12 @@ fn scalarBlock(
     emitId: Int,
     isFastLoop: Bool,
     extra: List<AstNode>,
-    state: BuildState
-) -> BlockEncoding ~ {
+    state: BuildState,
+    nextSynthIn: Int,
+    blocksIn: List<EncBlock>
+) -> ScalarBlockOut ~ {
     n = size(&block.lines);
-    if n = 0 || block.id < 0 { return rejectedBlock(extra, state); };
+    if n = 0 || block.id < 0 { return ScalarBlockOut { enc: rejectedBlock(extra, state), blocks: blocksIn, nextSynth: nextSynthIn }; };
     let emptyConds: HashMap<Int, CondEntry> = HashMap::new();
     initState = state;
     dR = mem::replace(&mut initState.recipeBlockEntry, size(&initState.lambdas));
@@ -2086,25 +2945,38 @@ fn scalarBlock(
     if ctx.trackLive {
         p5i75 = ctx.liveness.lookupIndex(&block.id);
         if p5i75 >= 0 {
-            return scalarBlockWithLive(penv, ctx, fnInfo, termInfo, block, emitId, isFastLoop, ctx.liveness.valueRefAt(p5i75), acc);
+            return scalarBlockWithLive(penv, ctx, fnInfo, termInfo, block, emitId, isFastLoop, ctx.liveness.valueRefAt(p5i75), acc, nextSynthIn, blocksIn);
         };
         emptyLive = LocalBlockLiveness { afters: [], liveOut: HashSet::new() };
-        return scalarBlockWithLive(penv, ctx, fnInfo, termInfo, block, emitId, isFastLoop, &emptyLive, acc);
+        return scalarBlockWithLive(penv, ctx, fnInfo, termInfo, block, emitId, isFastLoop, &emptyLive, acc, nextSynthIn, blocksIn);
     };
     let marks: List<SourceMark> = [];
     trackSource = tracksSourceMarks(fnInfo, block.id, emitId, isFastLoop, &acc.state);
+    curEmitId = emitId;
+    nextSynth = nextSynthIn;
+    outBlocks = blocksIn;
     if n > 1 {
-        for i in 0..n - 1 {
+        for i in 0..n - 1 [{ affirm n = size(block.lines); }] {
             row = get(&block.lines, i);
             if trackSource { recordSourceMark(row, size(&acc.steps), &mut marks); };
-            acc = runBlockStatementNoLive(penv, ctx, fnInfo, block.id, i, row, acc);
+            pb = if !isFastLoop { proofByAtRow(&penv.baseArena, &acc.extra, row) } else { ProofByMatch { found: false, proofId: 0 - 1, bodyId: 0 - 1 } };
+            if pb.found {
+                sp = runProofByRow(penv, row, pb.proofId, pb.bodyId, curEmitId, trackSource, marks, acc, nextSynth, outBlocks);
+                curEmitId = sp.curEmitId;
+                marks = sp.marks;
+                acc = sp.acc;
+                outBlocks = sp.blocks;
+                nextSynth = sp.nextSynth;
+            } else {
+                acc = runBlockStatementNoLive(penv, ctx, fnInfo, block.id, i, row, acc);
+            };
         };
     };
     bodySteps = size(&acc.steps);
     terminator = get(&block.lines, n - 1);
     let noLiveOut: HashSet<Int> = HashSet::new();
-    encoded = finishScalarBlockAcc(penv, ctx, fnInfo, termInfo, block, emitId, isFastLoop, terminator, false, &noLiveOut, acc);
-    return attachSourceMarks(marks, bodySteps, terminator, encoded);
+    encoded = finishScalarBlockAcc(penv, ctx, fnInfo, termInfo, block, curEmitId, isFastLoop, terminator, false, &noLiveOut, acc);
+    return ScalarBlockOut { enc: attachSourceMarks(marks, bodySteps, terminator, encoded), blocks: outBlocks, nextSynth: nextSynth };
 };
 fn startsLifetimeDiamond(ctx: &ScalarContext, blockId: Int) -> Bool ~ {
     for diamond in &ctx.lifetimes.diamonds {
@@ -2122,34 +2994,41 @@ fn appendScalarBlock(
     acc: ScalarBlocksAcc
 ) -> ScalarBlocksAcc ~ {
     if !acc.ok { return acc; };
+    nextSynth = acc.nextSynthBlock;
+    outBlocks = acc.blocks;
     loopIdx = loopIndexAt(fnInfo, block.id);
     if loopIdx >= 0 && loopIdx < size(&fnInfo.loops) {
         spec = get(&fnInfo.loops, loopIdx);
         if condition is Option::Some {
             cfg = &((condition as Option::Some).value);
-            testId = acc.nextSynthBlock;
+            testId = nextSynth;
             nextSynth = testId +| 1;
             preLoop = acc.state;
             dLd2 = loadBlockDeferredInv(ctx, block.id, &mut preLoop);
             dR = mem::replace(&mut preLoop.recipeBlockEntry, size(&preLoop.lambdas));
             loopRes = encodeLoopCfg(penv, &ctx.refs, &ctx.regions, &ctx.defAssigned, &ctx.lifetimes, &ctx.deferredInv, fnInfo, block.id, testId, &spec, cfg, acc.extra, preLoop);
             if !loopRes.ok {
-                return ScalarBlocksAcc { ok: false, extra: loopRes.extra, blocks: acc.blocks, state: loopRes.state, nextSynthBlock: nextSynth };
+                return ScalarBlocksAcc { ok: false, extra: loopRes.extra, blocks: outBlocks, state: loopRes.state, nextSynthBlock: nextSynth };
             };
             hdrBlk = blockWireLoop(block.id, [], loopRes.checkNotes, loopRes.ending);
-            testEnc = scalarBlock(penv, ctx, fnInfo, termInfo, block, testId, false, loopRes.extra, loopRes.state);
-            acc.blocks.push(hdrBlk);
-            acc.blocks.push(testEnc.value);
-            p4t17c = mem::replace(&mut acc.blocks, []);
-            return ScalarBlocksAcc { ok: testEnc.ok, extra: testEnc.extra, blocks: p4t17c, state: testEnc.state, nextSynthBlock: nextSynth };
+            outBlocks.push(hdrBlk);
+            resC = scalarBlock(penv, ctx, fnInfo, termInfo, block, testId, false, loopRes.extra, loopRes.state, nextSynth, outBlocks);
+            ScalarBlockOut { enc: encC, blocks: blksC, nextSynth: nsC } = resC;
+            BlockEncoding { ok: okC, extra: exC, value: valC, state: stC } = encC;
+            blksC.push(valC);
+            return ScalarBlocksAcc { ok: okC, extra: exC, blocks: blksC, state: stC, nextSynthBlock: nsC };
         };
-        encodedFast = scalarBlock(penv, ctx, fnInfo, termInfo, block, block.id, true, acc.extra, acc.state);
-        acc.blocks.push(encodedFast.value); p4t17f = mem::replace(&mut acc.blocks, []);
-        return ScalarBlocksAcc { ok: encodedFast.ok, extra: encodedFast.extra, blocks: p4t17f, state: encodedFast.state, nextSynthBlock: acc.nextSynthBlock };
+        resF = scalarBlock(penv, ctx, fnInfo, termInfo, block, block.id, true, acc.extra, acc.state, nextSynth, outBlocks);
+        ScalarBlockOut { enc: encF, blocks: blksF, nextSynth: nsF } = resF;
+        BlockEncoding { ok: okF, extra: exF, value: valF, state: stF } = encF;
+        blksF.push(valF);
+        return ScalarBlocksAcc { ok: okF, extra: exF, blocks: blksF, state: stF, nextSynthBlock: nsF };
     };
-    encoded = scalarBlock(penv, ctx, fnInfo, termInfo, block, block.id, false, acc.extra, acc.state);
-    acc.blocks.push(encoded.value); p4t17 = mem::replace(&mut acc.blocks, []);
-    return ScalarBlocksAcc { ok: encoded.ok, extra: encoded.extra, blocks: p4t17, state: encoded.state, nextSynthBlock: acc.nextSynthBlock };
+    res = scalarBlock(penv, ctx, fnInfo, termInfo, block, block.id, false, acc.extra, acc.state, nextSynth, outBlocks);
+    ScalarBlockOut { enc: encN, blocks: blks, nextSynth: nsN } = res;
+    BlockEncoding { ok: okN, extra: exN, value: valN, state: stN } = encN;
+    blks.push(valN);
+    return ScalarBlocksAcc { ok: okN, extra: exN, blocks: blks, state: stN, nextSynthBlock: nsN };
 };
 fn isContainerConstant(row: &List<Token>, pos: Int) -> Bool ~ {
     return wordIs(row, pos, "const") && (wordIs(row, pos +| 1, "list") || wordIs(row, pos +| 1, "array"));
@@ -2795,6 +3674,7 @@ fn appendRecipeBlocks(penv: &ProgramEnv, ctx: &ScalarContext, info: &FnInfo, ter
         outgoing.insert(-1, initialRecipes);
         incoming = recipePredecessors(info);
     };
+    let synthOwner: HashMap<Int, Int> = HashMap::new();
     for block in &info.blocks {
         id = block.id;
         condition = selectRecipeCondition(ctx, info, block);
@@ -2813,7 +3693,18 @@ fn appendRecipeBlocks(penv: &ProgramEnv, ctx: &ScalarContext, info: &FnInfo, ter
         };
         firstNew = acc.state.nextTempLocal;
         testId = acc.nextSynthBlock;
+        beforeBlks = size(&acc.blocks);
         acc = appendScalarBlock(penv, ctx, info, termInfo, block, &condition, acc);
+        expectedAdd = if condition is Option::Some { 2 } else { 1 };
+        afterBlks = size(&acc.blocks);
+        if afterBlks > beforeBlks && afterBlks - beforeBlks > expectedAdd {
+            for bi in beforeBlks..afterBlks {
+                ebId = get(&acc.blocks, bi).id;
+                if ebId != id && !(condition is Option::Some && ebId = testId) {
+                    synthOwner.insert(ebId, id);
+                };
+            };
+        };
         recipes = mem::replace(&mut acc.state.lambdas, []);
         if size(&recipes) > 0 {
             retained = emittedLastRecipes(recipes, &acc.blocks, firstNew);
@@ -2830,6 +3721,10 @@ fn appendRecipeBlocks(penv: &ProgramEnv, ctx: &ScalarContext, info: &FnInfo, ter
             normal = headerOutgoingRecipes(retained, guardIncoming.lookupRefOr(&id, &noRecipes), firstNew, relocated);
             if size(&normal) > 0 { outgoing.insert(id, normal); };
         };
+    };
+    if acc.ok && synthOwner.size() > 0 {
+        curBlocks = mem::replace(&mut acc.blocks, []);
+        dExt = mem::replace(&mut acc.blocks, extendLoopRegionsForSynth(curBlocks, &synthOwner));
     };
     if acc.ok && !singleSnapshotWrites(&acc.blocks, &replaySnapshots) { acc.ok = false; };
     return acc;
