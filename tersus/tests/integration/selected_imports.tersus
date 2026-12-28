@@ -1,0 +1,1633 @@
+import std::core::types { Option, Result };
+import std::io::io { SeekFrom, readAll };
+import std::os::linux { Memfd };
+import std::process { Command, Stdio, id };
+import std::set::set { HashSet };
+import std::sys::exit { rtEntryFinish };
+import data::ast::ast {
+    AstBody, AstBuiltin, AstExpression, AstExpressions, AstName, AstNames, AstNode, AstOptTermination, AstProgram, AstProof,
+    AstProofs, AstRel, AstStatement, AstStatements, AstTermination, AstValidation, AstValidations, AstValue, pushAst
+};
+import data::codec::codec { Token, Type, pushIntDigits, pushQuotedBytes, pushType };
+import data::defs::defs { DefEntry, DefKind, emptyDefEntry };
+import data::meta::meta { FnKind, FnMeta, defaultFnMeta };
+import data::validator::validator { ExecutionStep, decodeWireFunctionStr };
+import mir::abi::nativecalls { NativeMode };
+import mir::abi::selected { SelectedBinding, SelectedImport, SelectedParam, SelectedParamBinding };
+import mir::copies::termination { divergingCopies, hasMayDiverge };
+import mir::encode::program { encodeProgram };
+import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord };
+import mir::full::read { noFull };
+import mir::full::selected { bindSelectedImports };
+import mir::full::tokens { intToken, name, word };
+import compiler::capture { CaptureOpts, PkgRoot, captureFileEntrySync };
+import compiler::nativeabi::interfaces {
+    ImportExpectation, loadNativeProjectionUnit, loadNativeProjectionUnitWithSelected,
+    projectNativeInterface, toSelectedImport
+};
+import compiler::os {
+    ExecOut, ensureDir, execOutFromStatus, getEnvStr, joinPath, readFileAll, removeTree,
+    startWorker, writeFileMode
+};
+
+fn fail(msg: &Str<'static>) -> Int ~ {
+    d0 = "FAIL selected_imports: ".printError();
+    d1 = msg.printError();
+    d2 = "\n".printError();
+    return 1;
+};
+
+fn failDetail(msg: &Str<'static>, out: &ExecOut) -> Int ~ {
+    d0 = fail(msg);
+    d1 = "--- stdout ---\n".printError();
+    d2 = out.stdout.printError();
+    d3 = "--- stderr ---\n".printError();
+    d4 = out.stderr.printError();
+    return 1;
+};
+
+fn writeStr<'a>(path: &String, text: &Str<'a>) -> Bool ~ {
+    return writeFileMode(path, text.toString(), 420);
+};
+fn writeString(path: &String, text: String) -> Bool ~ {
+    return writeFileMode(path, text, 420);
+};
+
+fn modeWireStr(m: &NativeMode) -> Str<'static> ~ {
+    if (*m) is NativeMode::Shared { return "shared"; };
+    if (*m) is NativeMode::Update { return "update"; };
+    return "owned";
+};
+
+fn countNewlines(s: &String) -> Int ~ {
+    c = 0;
+    for b in &s.bytes {
+        if b = toByte(10) { c = c + 1; };
+    };
+    return c;
+};
+
+fn appendSelectedRecord(buf: &mut String, imp: &SelectedImport, ex: &ImportExpectation) -> Int ~ {
+    astNodes = clone(imp.arena);
+    tailS = size(&astNodes);
+    astNodes.push(AstNode::Statements { value: AstStatements::End });
+    if imp.terminationNode >= 0 {
+        tCons = size(&astNodes);
+        astNodes.push(AstNode::Statements { value: AstStatements::Cons { head: imp.terminationNode, tail: tailS } });
+        tailS = tCons;
+    };
+    c1 = size(&astNodes);
+    astNodes.push(AstNode::Statements { value: AstStatements::Cons { head: imp.ensuresNode, tail: tailS } });
+    rootId = size(&astNodes);
+    astNodes.push(AstNode::Statements { value: AstStatements::Cons { head: imp.requiresNode, tail: c1 } });
+    astProg = AstProgram { stage: String::fromStr("mir"), nodes: astNodes, root: rootId };
+    astText = String::new();
+    dA = pushAst(&mut astText, &astProg);
+    nArena = countNewlines(&astText);
+    d0 = buf.pushStrView("SEL ");
+    d1 = pushQuotedBytes(buf, &imp.declaration);
+    d2 = buf.pushByte(toByte(32));
+    d3 = pushQuotedBytes(buf, &ex.contractFingerprint);
+    d4 = buf.pushByte(toByte(32));
+    d5 = pushQuotedBytes(buf, &ex.nativeFingerprint);
+    d6 = buf.pushStrView(if imp.readsWorld { " 1 " } else { " 0 " });
+    d7 = buf.pushStrView(if imp.readsInput { "1 " } else { "0 " });
+    d8 = pushIntDigits(buf, imp.requiresNode);
+    d9 = buf.pushByte(toByte(32));
+    d10 = pushIntDigits(buf, imp.ensuresNode);
+    d11 = buf.pushByte(toByte(32));
+    d12 = pushIntDigits(buf, imp.terminationNode);
+    d13 = buf.pushByte(toByte(32));
+    d14 = pushIntDigits(buf, size(&imp.params));
+    d15 = buf.pushByte(toByte(32));
+    d16 = pushIntDigits(buf, size(&imp.from));
+    d17 = buf.pushByte(toByte(32));
+    d18 = pushIntDigits(buf, size(&imp.writes));
+    d19 = buf.pushByte(toByte(32));
+    d20 = pushIntDigits(buf, size(&imp.bindings));
+    d21 = buf.pushByte(toByte(32));
+    d22 = pushIntDigits(buf, nArena);
+    d23 = buf.pushByte(toByte(10));
+    for p in &imp.params {
+        dp0 = buf.pushStrView("PARAM ");
+        dp1 = pushIntDigits(buf, p.local);
+        dp2 = buf.pushByte(toByte(32));
+        dp3 = pushQuotedBytes(buf, &p.name);
+        dp4 = buf.pushByte(toByte(32));
+        dp5 = buf.pushStrView(modeWireStr(&p.mode));
+        dp6 = buf.pushByte(toByte(32));
+        dp7 = pushType(buf, &p.ty);
+        dp8 = buf.pushByte(toByte(10));
+    };
+    dr0 = buf.pushStrView("RESULT ");
+    dr1 = pushType(buf, &imp.result);
+    dr2 = buf.pushByte(toByte(10));
+    df0 = buf.pushStrView("FROM");
+    for fi in &imp.from {
+        df1 = buf.pushByte(toByte(32));
+        df2 = pushIntDigits(buf, fi);
+    };
+    df3 = buf.pushByte(toByte(10));
+    dw0 = buf.pushStrView("WRITES");
+    for wi in &imp.writes {
+        dw1 = buf.pushByte(toByte(32));
+        dw2 = pushIntDigits(buf, wi);
+    };
+    dw3 = buf.pushByte(toByte(10));
+    for b in &imp.bindings {
+        db0 = buf.pushStrView("BIND ");
+        db1 = pushQuotedBytes(buf, &b.name);
+        db2 = buf.pushByte(toByte(32));
+        db3 = pushIntDigits(buf, b.param);
+        db4 = buf.pushByte(toByte(10));
+    };
+    da0 = buf.pushStr(&astText);
+    return 0;
+};
+
+fn runCmdWithEnv(exe: &String, args: &List<String>, envK: &Str<'static>, envV: &String) -> ExecOut ~ {
+    bad = ExecOut { ok: false, exitedZero: false, code: 0 - 1, signaled: false, stdout: String::new(), stderr: String::new() };
+    let fwdArgs: List<String> = [];
+    let pkgRoots: List<PkgRoot> = [];
+    let selects: List<String> = [];
+    let dropSelects: HashSet<String> = HashSet::new();
+    repoRoot = String::new();
+    noPrelude = false;
+    providerEntry = String::new();
+    providerPkg = String::new();
+    providerMod = String::new();
+    consumerEntry = String::new();
+    consumerPkg = String::new();
+    consumerMod = String::new();
+    projectWrapper = String::new();
+    nArgs = size(args);
+    ai = 0;
+    while ai < nArgs ~ {
+        a = get(args, ai);
+        if a.eqStr("--no-prelude") {
+            noPrelude = true;
+            fwdArgs.push(clone(a));
+            ai = ai + 1;
+        } else if a.eqStr("--repo-root") && ai + 1 < nArgs {
+            repoRoot = get(args, ai + 1).clone();
+            fwdArgs.push(clone(a));
+            fwdArgs.push(clone(repoRoot));
+            ai = ai + 2;
+        } else if a.eqStr("--package-root") && ai + 1 < nArgs {
+            spec = get(args, ai + 1);
+            eq = spec.find(toByte(61), 0);
+            if eq > 0 && eq + 1 < size(&spec.bytes) {
+                pkgRoots.push(PkgRoot { name: spec.sub(0, eq).toString(), path: spec.sub(eq + 1, size(&spec.bytes)).toString() });
+            };
+            fwdArgs.push(clone(a));
+            fwdArgs.push(clone(spec));
+            ai = ai + 2;
+        } else if a.eqStr("--provider-entry") && ai + 1 < nArgs {
+            providerEntry = get(args, ai + 1).clone();
+            ai = ai + 2;
+        } else if a.eqStr("--provider-pkg") && ai + 1 < nArgs {
+            providerPkg = get(args, ai + 1).clone();
+            fwdArgs.push(clone(a));
+            fwdArgs.push(clone(providerPkg));
+            ai = ai + 2;
+        } else if a.eqStr("--provider-mod") && ai + 1 < nArgs {
+            providerMod = get(args, ai + 1).clone();
+            ai = ai + 2;
+        } else if a.eqStr("--select") && ai + 1 < nArgs {
+            selects.push(get(args, ai + 1).clone());
+            ai = ai + 2;
+        } else if a.eqStr("--drop-select") && ai + 1 < nArgs {
+            dDecl = get(args, ai + 1);
+            dropSelects.insert(clone(dDecl));
+            fwdArgs.push(clone(a));
+            fwdArgs.push(clone(dDecl));
+            ai = ai + 2;
+        } else if a.eqStr("--consumer") && ai + 1 < nArgs {
+            consumerEntry = get(args, ai + 1).clone();
+            fwdArgs.push(clone(a));
+            fwdArgs.push(clone(consumerEntry));
+            ai = ai + 2;
+        } else if a.eqStr("--consumer-pkg") && ai + 1 < nArgs {
+            consumerPkg = get(args, ai + 1).clone();
+            ai = ai + 2;
+        } else if a.eqStr("--consumer-mod") && ai + 1 < nArgs {
+            consumerMod = get(args, ai + 1).clone();
+            ai = ai + 2;
+        } else if a.eqStr("--project-wrapper") && ai + 1 < nArgs {
+            projectWrapper = get(args, ai + 1).clone();
+            ai = ai + 2;
+        } else {
+            fwdArgs.push(clone(a));
+            ai = ai + 1;
+        };
+    };
+
+    wrapperPrefix = String::new();
+    if size(&providerEntry.bytes) > 0 && size(&selects) > 0 {
+        f0 = startWorker(exe, true);
+        if !f0.ok {
+            return ExecOut { ok: true, exitedZero: false, code: 1, signaled: false, stdout: String::fromStr("STAGE=project\nERROR=could not start F0 worker\n"), stderr: String::new() };
+        };
+        stdRoot = joinPath(joinPath(&repoRoot, String::fromStr("lib")), String::fromStr("std"));
+        provOpts = CaptureOpts { noPrelude: noPrelude, stdRoot: clone(stdRoot), pkgRoots: clone(pkgRoots), catalog: String::new() };
+        provCap = captureFileEntrySync(&provOpts, &providerEntry);
+        if !provCap.ok {
+            dc0 = f0.close();
+            return ExecOut { ok: true, exitedZero: false, code: 1, signaled: false, stdout: "STAGE=project\nERROR=".toString().concat(&provCap.error).concatStr("\n"), stderr: provCap.error };
+        };
+        pPkg = providerPkg.asStr();
+        pMod = providerMod.asStr();
+        pUnitRes = loadNativeProjectionUnit(&f0, &provCap.request, &pPkg, &pMod);
+        if pUnitRes is Result::Err {
+            dc1 = f0.close();
+            err = (pUnitRes as Result::Err).error;
+            return ExecOut { ok: true, exitedZero: false, code: 1, signaled: false, stdout: "STAGE=project\nERROR=".toString().concat(&err).concatStr("\n"), stderr: err };
+        };
+        pUnit = (pUnitRes as Result::Ok).value;
+        sym = String::fromStr("native_export");
+        rt = String::fromStr("selected-check-rt");
+        selBuf = String::new();
+        let activeSel: List<SelectedImport> = [];
+        for decl in &selects {
+            projRes = projectNativeInterface(&pUnit, decl, &sym, &rt);
+            if projRes is Result::Err {
+                dc2 = f0.close();
+                err = (projRes as Result::Err).error;
+                return ExecOut { ok: true, exitedZero: false, code: 1, signaled: false, stdout: "STAGE=project\nERROR=".toString().concat(&err).concatStr("\n"), stderr: err };
+            };
+            proj = (projRes as Result::Ok).value;
+            imp = toSelectedImport(&proj.checked);
+            dRec = appendSelectedRecord(&mut selBuf, &imp, &proj.expectation);
+            if !dropSelects.contains(decl) {
+                activeSel.push(imp);
+            };
+        };
+        pidTag = String::fromInt(id());
+        selPath = "/tmp/tersus-sel-proj-".toString().concat(&pidTag).concatStr(".txt");
+        if !writeString(&selPath, selBuf) {
+            dc3 = f0.close();
+            return ExecOut { ok: true, exitedZero: false, code: 1, signaled: false, stdout: String::fromStr("STAGE=project\nERROR=could not write selected file\n"), stderr: String::new() };
+        };
+        fwdArgs.push(String::fromStr("--selected-file"));
+        fwdArgs.push(selPath);
+
+        if size(&projectWrapper.bytes) > 0 {
+            wOpts = CaptureOpts { noPrelude: noPrelude, stdRoot: clone(stdRoot), pkgRoots: clone(pkgRoots), catalog: String::new() };
+            wCap = captureFileEntrySync(&wOpts, &consumerEntry);
+            if !wCap.ok {
+                dc4 = f0.close();
+                return ExecOut { ok: true, exitedZero: false, code: 1, signaled: false, stdout: "STAGE=project_wrapper\nERROR=".toString().concat(&wCap.error).concatStr("\n"), stderr: wCap.error };
+            };
+            cPkg = consumerPkg.asStr();
+            cMod = consumerMod.asStr();
+            cUnitRes = loadNativeProjectionUnitWithSelected(&f0, &wCap.request, &cPkg, &cMod, &activeSel);
+            if cUnitRes is Result::Err {
+                dc5 = f0.close();
+                err = (cUnitRes as Result::Err).error;
+                return ExecOut { ok: true, exitedZero: false, code: 1, signaled: false, stdout: "STAGE=project_wrapper\nERROR=".toString().concat(&err).concatStr("\n"), stderr: err };
+            };
+            cUnit = (cUnitRes as Result::Ok).value;
+            wSym = String::fromStr("wrapper_export");
+            wRt = String::fromStr("selected-check-rt");
+            wProjRes = projectNativeInterface(&cUnit, &projectWrapper, &wSym, &wRt);
+            if wProjRes is Result::Err {
+                dc6 = f0.close();
+                err = (wProjRes as Result::Err).error;
+                return ExecOut { ok: true, exitedZero: false, code: 1, signaled: false, stdout: "STAGE=project_wrapper\nERROR=".toString().concat(&err).concatStr("\n"), stderr: err };
+            };
+            wProj = (wProjRes as Result::Ok).value;
+            dw0 = wrapperPrefix.pushStrView("WRAPPER_DIGEST=");
+            dw1 = wrapperPrefix.pushStr(&wProj.expectation.contractFingerprint);
+            dw2 = wrapperPrefix.pushStrView("\nWRAPPER_NATIVE=");
+            dw3 = wrapperPrefix.pushStr(&wProj.expectation.nativeFingerprint);
+            dw4 = wrapperPrefix.pushStrView("\nWRAPPER_WORLD=");
+            dw5 = wrapperPrefix.pushStrView(if wProj.checked.readsWorld { "1\nWRAPPER_INPUT=" } else { "0\nWRAPPER_INPUT=" });
+            dw6 = wrapperPrefix.pushStrView(if wProj.checked.readsInput { "1\n" } else { "0\n" });
+        };
+        dcDone = f0.close();
+    };
+
+    outR = Memfd::create("sel-out", false);
+    if outR is Result::Err { return bad; };
+    outM = outR.unwrap();
+    errR = Memfd::create("sel-err", false);
+    if errR is Result::Err { return bad; };
+    errM = errR.unwrap();
+    cmd = Command::new(exe.asStr())
+        .args(&fwdArgs)
+        .stdin(Stdio::null())
+        .stdout(Stdio::fromRawFd(outM.asRawFd()))
+        .stderr(Stdio::fromRawFd(errM.asRawFd()));
+    if envK.bytes.len > 0 {
+        ev = envV.asStr();
+        cmd = cmd.env(*envK, ev);
+    };
+    sr = cmd.status();
+    if sr is Result::Err { return bad; };
+    st = (sr as Result::Ok).value;
+    if (outM.seek(SeekFrom::Start { pos: 0 }) is Result::Err) || (errM.seek(SeekFrom::Start { pos: 0 }) is Result::Err) {
+        return bad;
+    };
+    outRead = readAll(&mut outM, 67108864);
+    errRead = readAll(&mut errM, 16777216);
+    if (outRead is Result::Err) || (errRead is Result::Err) { return bad; };
+    outStr = String::fromBytes((outRead as Result::Ok).value);
+    if size(&wrapperPrefix.bytes) > 0 {
+        dwOut = wrapperPrefix.pushStr(&outStr);
+        outStr = wrapperPrefix;
+    };
+    return execOutFromStatus(st, outStr, String::fromBytes((errRead as Result::Ok).value));
+};
+
+fn runCmd(exe: &String, args: &List<String>) -> ExecOut ~ {
+    return runCmdWithEnv(exe, args, "", String::new());
+};
+
+fn lineValue<'a>(text: &String, prefix: &Str<'a>) -> String ~ {
+    n = size(&text.bytes);
+    pos = 0;
+    while pos < n [{ affirm pos >= 0; affirm pos <= n; }] ~ {
+        nl = text.find(toByte(10), pos);
+        line = text.sub(pos, nl);
+        rest = line.stripPrefix(prefix);
+        if rest is Option::Some {
+            return (rest as Option::Some).value.toString();
+        };
+        pos = if nl < n { nl + 1 } else { n };
+    };
+    return String::new();
+};
+
+fn parseIntOrNeg(s: &String) -> Int ~ {
+    if size(&s.bytes) = 0 { return 0 - 1; };
+    v = 0;
+    for b in &s.bytes {
+        c = toInt(b);
+        if c < 48 || c > 57 { return 0 - 1; };
+        v = v * 10 + (c - 48);
+    };
+    return v;
+};
+
+fn obligationFp(stdout: &String, decl: &Str<'static>, wantNative: Bool) -> String ~ {
+    pref = "UNRESOLVED_OBLIGATION ".toString().concatStr(decl).concatStr(" ");
+    prefView = pref.asStr();
+    rest = lineValue(stdout, &prefView);
+    if size(&rest.bytes) = 0 { return String::new(); };
+    sp = rest.find(toByte(32), 0);
+    if sp <= 0 || sp + 1 >= size(&rest.bytes) { return String::new(); };
+    if wantNative { return rest.sub(sp + 1, size(&rest.bytes)).toString(); };
+    return rest.sub(0, sp).toString();
+};
+
+fn buildMultiFrameConsumer(nHelpers: Int) -> String ~ {
+    out = String::fromStr("import provider::numbers::api { addPos };\n");
+    if nHelpers <= 0 { return out; };
+    for i in 0..nHelpers {
+        iStr = String::fromInt(i);
+        d0 = out.pushStrView("fn h");
+        d1 = out.pushStr(&iStr);
+        d2 = out.pushStrView("(x: Int) -> Int [{ affirm x > 0; }] [{ affirm return = x + 1; }] { return addPos(x); };\n");
+    };
+    d3 = out.pushStrView("fn badCaller() -> Int [{ }] [{ }] { return addPos(0); };\n");
+    d4 = out.pushStrView("s = 0;\n");
+    for i in 0..nHelpers {
+        iStr = String::fromInt(i);
+        d5 = out.pushStrView("s = s + h");
+        d6 = out.pushStr(&iStr);
+        d7 = out.pushStrView("(1);\n");
+    };
+    d8 = out.pushStrView("return s + badCaller();\n");
+    return out;
+};
+
+// Unit check: two-hop divergingCopies seeding from selected ~ import (neither copy marked ~).
+fn testDivergingCopiesTwoHopUnit() -> Int ~ {
+    let arena: List<AstNode> = [];
+    endSt = size(&arena); arena.push(AstNode::Statements { value: AstStatements::End });
+    blkEmpty = size(&arena); arena.push(AstNode::Statement { value: AstStatement::Block { xs: endSt } });
+    // Build a MayDiverge termination payload for selected import.
+    tNode = size(&arena); arena.push(AstNode::Termination { value: AstTermination::MayDiverge });
+    optT = size(&arena); arena.push(AstNode::OptTermination { value: AstOptTermination::SomeTermination { t: tNode } });
+    endV = size(&arena); arena.push(AstNode::Validations { value: AstValidations::End });
+    bVal = size(&arena); arena.push(AstNode::Value { value: AstValue::VBool { b: true } });
+    bExpr = size(&arena); arena.push(AstNode::Expression { value: AstExpression::Val { v: bVal } });
+    termWhile = size(&arena); arena.push(AstNode::Statement { value: AstStatement::While { e: bExpr, vs: endV, t: optT, xs: endSt } });
+
+    sel = SelectedBinding {
+        declaration: String::fromStr("provider$div$api$mayLoop"),
+        params: [SelectedParam { local: 1, name: String::fromStr("x"), ty: Type::TInt, mode: NativeMode::Owned }],
+        result: Type::TInt,
+        from: [],
+        writes: [],
+        bindings: [SelectedParamBinding { name: String::fromStr("x"), param: 0 }],
+        requiresNode: blkEmpty,
+        ensuresNode: blkEmpty,
+        terminationNode: termWhile,
+        readsWorld: false,
+        readsInput: false
+    };
+
+    specNone = [
+        word(String::fromStr("spec")), word(String::fromStr("requires")), intToken(blkEmpty),
+        word(String::fromStr("ensures")), intToken(blkEmpty),
+        word(String::fromStr("termination")), word(String::fromStr("none")),
+        word(String::fromStr("writes")), intToken(0),
+        word(String::fromStr("mutparams")), intToken(0),
+        word(String::fromStr("from")), intToken(0)
+    ];
+    copyMeta = FnMeta { isCopy: true, ..defaultFnMeta(FnKind::Fn) };
+    hop2 = FullFunction {
+        defId: 0 - 1,
+        header: [word(String::fromStr("function")), name(String::fromStr("hop2<Int>"))],
+        meta: clone(copyMeta),
+        spec: clone(specNone),
+        env: [word(String::fromStr("env")), word(String::fromStr("none")), intToken(0)],
+        locals: [],
+        loops: [],
+        blocks: [FullBlock { id: 0, lines: [[word(String::fromStr("call")), word(String::fromStr("const")), word(String::fromStr("fn")), name(String::fromStr("provider$div$api$mayLoop")), intToken(1), word(String::fromStr("copy")), intToken(1), intToken(0), intToken(1)]] }]
+    };
+    hop1 = FullFunction {
+        defId: 0 - 1,
+        header: [word(String::fromStr("function")), name(String::fromStr("hop1<Int>"))],
+        meta: copyMeta,
+        spec: specNone,
+        env: [word(String::fromStr("env")), word(String::fromStr("none")), intToken(0)],
+        locals: [],
+        loops: [],
+        blocks: [FullBlock { id: 0, lines: [[word(String::fromStr("call")), word(String::fromStr("const")), word(String::fromStr("fn")), name(String::fromStr("hop2<Int>")), intToken(1), word(String::fromStr("copy")), intToken(1), intToken(0), intToken(1)]] }]
+    };
+    prog = noFull();
+    prog.arena = arena;
+    prog.functions = [hop2, hop1];
+    prog.selected = [sel];
+    out = divergingCopies(prog);
+    if size(&out.functions) != 2 { return fail("divergingCopies changed function count"); };
+    if !hasMayDiverge(&get(out.functions, 0), &out.arena) {
+        return fail("divergingCopies did not mark hop2<Int> MayDiverge from selected ~ import");
+    };
+    if !hasMayDiverge(&get(out.functions, 1), &out.arena) {
+        return fail("divergingCopies did not mark hop1<Int> MayDiverge across two hops from selected ~ import");
+    };
+    return 0;
+};
+
+fn emptyFnHeader(kindWord: &Str<'static>, fnName: &Str<'static>) -> List<Token> ~ {
+    return [
+        word(kindWord.toString()), name(fnName.toString()),
+        word(String::fromStr("params")), intToken(0),
+        word(String::fromStr("returns")), word(String::fromStr("some")), word(String::fromStr("int")),
+        word(String::fromStr("sizeparams")), intToken(0),
+        word(String::fromStr("typeparams")), intToken(0),
+        word(String::fromStr("borrowed")), intToken(0)
+    ];
+};
+
+fn pushAstName(arena: &mut List<AstNode>, text: &Str<'static>) -> Int writes(arena) ~ {
+    endId = size(arena); arena.push(AstNode::Name { value: AstName::End });
+    id = size(arena); arena.push(AstNode::Name { value: AstName::Part { text: text.toString(), tail: endId } });
+    return id;
+};
+
+fn pushBuiltinProofHead(arena: &mut List<AstNode>, bi: AstBuiltin) -> Int writes(arena) ~ {
+    nEnd = size(arena); arena.push(AstNode::Names { value: AstNames::End });
+    bNm = pushAstName(arena, "b");
+    n1 = size(arena); arena.push(AstNode::Names { value: AstNames::Cons { head: bNm, tail: nEnd } });
+    aNm = pushAstName(arena, "a");
+    psId = size(arena); arena.push(AstNode::Names { value: AstNames::Cons { head: aNm, tail: n1 } });
+    insId = size(arena); arena.push(AstNode::Validations { value: AstValidations::End });
+    outsId = size(arena); arena.push(AstNode::Validations { value: AstValidations::End });
+    expId = size(arena); arena.push(AstNode::Proofs { value: AstProofs::End });
+    biId = size(arena); arena.push(AstNode::Builtin { value: bi });
+    bodyId = size(arena); arena.push(AstNode::Body { value: AstBody::BuiltinFunct { b: biId } });
+    valId = size(arena); arena.push(AstNode::Value { value: AstValue::VFunct { ps: psId, ins: insId, outs: outsId, body: bodyId, exports: expId } });
+    outId = size(arena); arena.push(AstNode::Proof { value: AstProof::CTerm { v: valId } });
+    return outId;
+};
+
+// Unit check: malformed arity call to selected import in proof context is rejected (not silently ok).
+fn testMalformedArityProofUnit() -> Int ~ {
+    let arena: List<AstNode> = [];
+    endSt = size(&arena); arena.push(AstNode::Statements { value: AstStatements::End });
+    blkEmpty = size(&arena); arena.push(AstNode::Statement { value: AstStatement::Block { xs: endSt } });
+    // Build `affirm pos(1, 2) >= 0;` where `pos` takes 1 arg and requires `x > 0`.
+    xNm = pushAstName(&mut arena, "x");
+    xAtom = size(&arena); arena.push(AstNode::Proof { value: AstProof::ATerm { n: xNm } });
+    zNm = pushAstName(&mut arena, "0");
+    zVal = size(&arena); arena.push(AstNode::Value { value: AstValue::VInt { n: zNm } });
+    zTerm = size(&arena); arena.push(AstNode::Proof { value: AstProof::CTerm { v: zVal } });
+    oNm = pushAstName(&mut arena, "1");
+    oVal = size(&arena); arena.push(AstNode::Value { value: AstValue::VInt { n: oNm } });
+    oTerm = size(&arena); arena.push(AstNode::Proof { value: AstProof::CTerm { v: oVal } });
+    tNm = pushAstName(&mut arena, "2");
+    tVal = size(&arena); arena.push(AstNode::Value { value: AstValue::VInt { n: tNm } });
+    tTerm = size(&arena); arena.push(AstNode::Proof { value: AstProof::CTerm { v: tVal } });
+    gtHead = pushBuiltinProofHead(&mut arena, AstBuiltin::Rel { r: AstRel::Gt });
+    pEnd = size(&arena); arena.push(AstNode::Proofs { value: AstProofs::End });
+    r1 = size(&arena); arena.push(AstNode::Proofs { value: AstProofs::Cons { head: zTerm, tail: pEnd } });
+    r0 = size(&arena); arena.push(AstNode::Proofs { value: AstProofs::Cons { head: xAtom, tail: r1 } });
+    xGt0 = size(&arena); arena.push(AstNode::Proof { value: AstProof::FApp { f: gtHead, xs: r0 } });
+    reqVal = size(&arena); arena.push(AstNode::Validation { value: AstValidation::ProofAssert { p: xGt0 } });
+    reqStmt = size(&arena); arena.push(AstNode::Statement { value: AstStatement::ValidationStatement { v: reqVal } });
+    reqCons = size(&arena); arena.push(AstNode::Statements { value: AstStatements::Cons { head: reqStmt, tail: endSt } });
+    reqBlk = size(&arena); arena.push(AstNode::Statement { value: AstStatement::Block { xs: reqCons } });
+
+    // Caller proof: `affirm pos(1, 2) >= 0;` (malformed 2-arg call to 1-arg selected import!)
+    posNm = pushAstName(&mut arena, "pos");
+    posHead = size(&arena); arena.push(AstNode::Proof { value: AstProof::ATerm { n: posNm } });
+    a2 = size(&arena); arena.push(AstNode::Proofs { value: AstProofs::Cons { head: tTerm, tail: pEnd } });
+    a1 = size(&arena); arena.push(AstNode::Proofs { value: AstProofs::Cons { head: oTerm, tail: a2 } });
+    badCall = size(&arena); arena.push(AstNode::Proof { value: AstProof::FApp { f: posHead, xs: a1 } });
+    geHead = pushBuiltinProofHead(&mut arena, AstBuiltin::Rel { r: AstRel::GtEq });
+    c1 = size(&arena); arena.push(AstNode::Proofs { value: AstProofs::Cons { head: zTerm, tail: pEnd } });
+    c0 = size(&arena); arena.push(AstNode::Proofs { value: AstProofs::Cons { head: badCall, tail: c1 } });
+    chkProof = size(&arena); arena.push(AstNode::Proof { value: AstProof::FApp { f: geHead, xs: c0 } });
+    chkVal = size(&arena); arena.push(AstNode::Validation { value: AstValidation::ProofAssert { p: chkProof } });
+    chkStmt = size(&arena); arena.push(AstNode::Statement { value: AstStatement::ValidationStatement { v: chkVal } });
+
+    // Positive control: valid 1-arg `affirm pos(1) >= 0;` encodes cleanly!
+    aOk = size(&arena); arena.push(AstNode::Proofs { value: AstProofs::Cons { head: oTerm, tail: pEnd } });
+    okCall = size(&arena); arena.push(AstNode::Proof { value: AstProof::FApp { f: posHead, xs: aOk } });
+    okC0 = size(&arena); arena.push(AstNode::Proofs { value: AstProofs::Cons { head: okCall, tail: c1 } });
+    okProof = size(&arena); arena.push(AstNode::Proof { value: AstProof::FApp { f: geHead, xs: okC0 } });
+    okVal = size(&arena); arena.push(AstNode::Validation { value: AstValidation::ProofAssert { p: okProof } });
+    okStmt = size(&arena); arena.push(AstNode::Statement { value: AstStatement::ValidationStatement { v: okVal } });
+
+    sel = SelectedBinding {
+        declaration: String::fromStr("provider$numbers$api$pos"),
+        params: [SelectedParam { local: 1, name: String::fromStr("x"), ty: Type::TInt, mode: NativeMode::Owned }],
+        result: Type::TInt,
+        from: [],
+        writes: [],
+        bindings: [SelectedParamBinding { name: String::fromStr("x"), param: 0 }],
+        requiresNode: reqBlk,
+        ensuresNode: blkEmpty,
+        terminationNode: 0 - 1,
+        readsWorld: false,
+        readsInput: false
+    };
+
+    specNone = [
+        word(String::fromStr("spec")), word(String::fromStr("requires")), intToken(blkEmpty),
+        word(String::fromStr("ensures")), intToken(blkEmpty),
+        word(String::fromStr("termination")), word(String::fromStr("none")),
+        word(String::fromStr("writes")), intToken(0),
+        word(String::fromStr("mutparams")), intToken(0),
+        word(String::fromStr("from")), intToken(0)
+    ];
+    entryOk = FullFunction {
+        defId: 0 - 1,
+        header: emptyFnHeader("main", "main"),
+        meta: defaultFnMeta(FnKind::Fn),
+        spec: clone(specNone),
+        env: [word(String::fromStr("env")), word(String::fromStr("none")), intToken(0)],
+        locals: [FullRecord { name: String::fromStr("0"), defId: 0 - 1, tokens: [word(String::fromStr("local")), intToken(0), word(String::fromStr("temp")), word(String::fromStr("none")), word(String::fromStr("int"))] }],
+        loops: [],
+        blocks: [FullBlock { id: 0, lines: [
+            [word(String::fromStr("ghost")), word(String::fromStr("validation")), word(String::fromStr("none")), intToken(1), name(String::fromStr("pos")), word(String::fromStr("const")), word(String::fromStr("fn")), name(String::fromStr("provider$numbers$api$pos")), intToken(okStmt)],
+            [word(String::fromStr("assign")), intToken(0), word(String::fromStr("use")), word(String::fromStr("const")), word(String::fromStr("int")), intToken(0)],
+            [word(String::fromStr("return"))]
+        ] }]
+    };
+    progOk = noFull();
+    progOk.arena = clone(arena);
+    progOk.entry = entryOk;
+    progOk.selected = [clone(sel)];
+    encOk = encodeProgram(&progOk, false);
+    if !encOk.ok {
+        return fail("testMalformedArityProofUnit positive control pos(1) unexpectedly failed encodeProgram");
+    };
+    entry = FullFunction {
+        defId: 0 - 1,
+        header: emptyFnHeader("main", "main"),
+        meta: defaultFnMeta(FnKind::Fn),
+        spec: specNone,
+        env: [word(String::fromStr("env")), word(String::fromStr("none")), intToken(0)],
+        locals: [FullRecord { name: String::fromStr("0"), defId: 0 - 1, tokens: [word(String::fromStr("local")), intToken(0), word(String::fromStr("temp")), word(String::fromStr("none")), word(String::fromStr("int"))] }],
+        loops: [],
+        blocks: [FullBlock { id: 0, lines: [
+            [word(String::fromStr("ghost")), word(String::fromStr("validation")), word(String::fromStr("none")), intToken(1), name(String::fromStr("pos")), word(String::fromStr("const")), word(String::fromStr("fn")), name(String::fromStr("provider$numbers$api$pos")), intToken(chkStmt)],
+            [word(String::fromStr("assign")), intToken(0), word(String::fromStr("use")), word(String::fromStr("const")), word(String::fromStr("int")), intToken(0)],
+            [word(String::fromStr("return"))]
+        ] }]
+    };
+    prog = noFull();
+    prog.arena = arena;
+    prog.entry = entry;
+    prog.selected = [sel];
+    enc = encodeProgram(&prog, false);
+    if enc.ok {
+        return fail("malformed arity proof call pos(1, 2) to 1-arg selected import must be rejected by encodeProgram");
+    };
+    return 0;
+};
+
+// Unit check: out-of-bounds terminationNode must be rejected by bindSelectedImports (not coerced to -1).
+fn testOutOfBoundsTermNodeUnit() -> Int ~ {
+    let arena: List<AstNode> = [];
+    endSt = size(&arena); arena.push(AstNode::Statements { value: AstStatements::End });
+    blkEmpty = size(&arena); arena.push(AstNode::Statement { value: AstStatement::Block { xs: endSt } });
+    badImp = SelectedImport {
+        declaration: String::fromStr("provider$oob$api$bad"),
+        params: [SelectedParam { local: 1, name: String::fromStr("x"), ty: Type::TInt, mode: NativeMode::Owned }],
+        result: Type::TInt,
+        from: [],
+        writes: [],
+        bindings: [SelectedParamBinding { name: String::fromStr("x"), param: 0 }],
+        arena: clone(arena),
+        requiresNode: blkEmpty,
+        ensuresNode: blkEmpty,
+        terminationNode: 99,
+        readsWorld: false,
+        readsInput: false
+    };
+    res = bindSelectedImports(noFull(), [badImp]);
+    if res is Result::Ok {
+        return fail("bindSelectedImports must reject out-of-bounds terminationNode instead of coercing to -1");
+    };
+    err = (res as Result::Err).error;
+    if !err.contains("termination node out of bounds") {
+        return fail("bindSelectedImports error did not mention termination node out of bounds");
+    };
+    negImp = SelectedImport {
+        declaration: String::fromStr("provider$oob$api$neg"),
+        params: [SelectedParam { local: 1, name: String::fromStr("x"), ty: Type::TInt, mode: NativeMode::Owned }],
+        result: Type::TInt,
+        from: [],
+        writes: [],
+        bindings: [SelectedParamBinding { name: String::fromStr("x"), param: 0 }],
+        arena: arena,
+        requiresNode: blkEmpty,
+        ensuresNode: blkEmpty,
+        terminationNode: 0 - 2,
+        readsWorld: false,
+        readsInput: false
+    };
+    negRes = bindSelectedImports(noFull(), [negImp]);
+    if negRes is Result::Ok {
+        return fail("bindSelectedImports must reject terminationNode < -1 instead of coercing to -1");
+    };
+    return 0;
+};
+
+// Unit check: explicit PackTerm::Atom("size") head in assumeMode=true requires clause
+// (`affirm size(pos(0)) = size(pos(0));`) must recurse into call.xs in callsFunction and
+// preserve pos(0)'s mandatory ExecutionStep::Check (0 > 0) instead of dropping it.
+fn testAtomHeadRequiresCheckUnit() -> Int ~ {
+    let arena: List<AstNode> = [];
+    endSt = size(&arena); arena.push(AstNode::Statements { value: AstStatements::End });
+    blkEmpty = size(&arena); arena.push(AstNode::Statement { value: AstStatement::Block { xs: endSt } });
+    // Selected import `pos(x)` requires `x > 0`.
+    xNm = pushAstName(&mut arena, "x");
+    xAtom = size(&arena); arena.push(AstNode::Proof { value: AstProof::ATerm { n: xNm } });
+    zNm = pushAstName(&mut arena, "0");
+    zVal = size(&arena); arena.push(AstNode::Value { value: AstValue::VInt { n: zNm } });
+    zTerm = size(&arena); arena.push(AstNode::Proof { value: AstProof::CTerm { v: zVal } });
+    gtHead = pushBuiltinProofHead(&mut arena, AstBuiltin::Rel { r: AstRel::Gt });
+    pEnd = size(&arena); arena.push(AstNode::Proofs { value: AstProofs::End });
+    r1 = size(&arena); arena.push(AstNode::Proofs { value: AstProofs::Cons { head: zTerm, tail: pEnd } });
+    r0 = size(&arena); arena.push(AstNode::Proofs { value: AstProofs::Cons { head: xAtom, tail: r1 } });
+    xGt0 = size(&arena); arena.push(AstNode::Proof { value: AstProof::FApp { f: gtHead, xs: r0 } });
+    reqVal = size(&arena); arena.push(AstNode::Validation { value: AstValidation::ProofAssert { p: xGt0 } });
+    reqStmt = size(&arena); arena.push(AstNode::Statement { value: AstStatement::ValidationStatement { v: reqVal } });
+    reqCons = size(&arena); arena.push(AstNode::Statements { value: AstStatements::Cons { head: reqStmt, tail: endSt } });
+    posReqBlk = size(&arena); arena.push(AstNode::Statement { value: AstStatement::Block { xs: reqCons } });
+
+    // badAtom requires: `affirm size(pos(0)) = size(pos(0));` with explicit AstProof::ATerm("size") head!
+    posNm = pushAstName(&mut arena, "pos");
+    posHead = size(&arena); arena.push(AstNode::Proof { value: AstProof::ATerm { n: posNm } });
+    a0 = size(&arena); arena.push(AstNode::Proofs { value: AstProofs::Cons { head: zTerm, tail: pEnd } });
+    posCall = size(&arena); arena.push(AstNode::Proof { value: AstProof::FApp { f: posHead, xs: a0 } });
+    sizeNm = pushAstName(&mut arena, "size");
+    sizeHead = size(&arena); arena.push(AstNode::Proof { value: AstProof::ATerm { n: sizeNm } });
+    s0 = size(&arena); arena.push(AstNode::Proofs { value: AstProofs::Cons { head: posCall, tail: pEnd } });
+    sizeCall = size(&arena); arena.push(AstNode::Proof { value: AstProof::FApp { f: sizeHead, xs: s0 } });
+    eqHead = pushBuiltinProofHead(&mut arena, AstBuiltin::Rel { r: AstRel::Eq });
+    e1 = size(&arena); arena.push(AstNode::Proofs { value: AstProofs::Cons { head: sizeCall, tail: pEnd } });
+    e0 = size(&arena); arena.push(AstNode::Proofs { value: AstProofs::Cons { head: sizeCall, tail: e1 } });
+    eqProof = size(&arena); arena.push(AstNode::Proof { value: AstProof::FApp { f: eqHead, xs: e0 } });
+    bReqVal = size(&arena); arena.push(AstNode::Validation { value: AstValidation::ProofAssert { p: eqProof } });
+    bReqStmt = size(&arena); arena.push(AstNode::Statement { value: AstStatement::ValidationStatement { v: bReqVal } });
+    bReqCons = size(&arena); arena.push(AstNode::Statements { value: AstStatements::Cons { head: bReqStmt, tail: endSt } });
+    badReqBlk = size(&arena); arena.push(AstNode::Statement { value: AstStatement::Block { xs: bReqCons } });
+
+    sel = SelectedBinding {
+        declaration: String::fromStr("provider$numbers$api$pos"),
+        params: [SelectedParam { local: 1, name: String::fromStr("x"), ty: Type::TInt, mode: NativeMode::Owned }],
+        result: Type::TInt,
+        from: [],
+        writes: [],
+        bindings: [SelectedParamBinding { name: String::fromStr("x"), param: 0 }],
+        requiresNode: posReqBlk,
+        ensuresNode: blkEmpty,
+        terminationNode: 0 - 1,
+        readsWorld: false,
+        readsInput: false
+    };
+    specNone = [
+        word(String::fromStr("spec")), word(String::fromStr("requires")), intToken(blkEmpty),
+        word(String::fromStr("ensures")), intToken(blkEmpty),
+        word(String::fromStr("termination")), word(String::fromStr("none")),
+        word(String::fromStr("writes")), intToken(0),
+        word(String::fromStr("mutparams")), intToken(0),
+        word(String::fromStr("from")), intToken(0)
+    ];
+    badSpec = [
+        word(String::fromStr("spec")), word(String::fromStr("requires")), intToken(badReqBlk),
+        word(String::fromStr("ensures")), intToken(blkEmpty),
+        word(String::fromStr("termination")), word(String::fromStr("none")),
+        word(String::fromStr("writes")), intToken(0),
+        word(String::fromStr("mutparams")), intToken(0),
+        word(String::fromStr("from")), intToken(0)
+    ];
+    badFn = FullFunction {
+        defId: 0 - 1,
+        header: emptyFnHeader("function", "badAtom"),
+        meta: defaultFnMeta(FnKind::Fn),
+        spec: badSpec,
+        env: [word(String::fromStr("env")), word(String::fromStr("none")), intToken(1), name(String::fromStr("pos")), word(String::fromStr("const")), word(String::fromStr("fn")), name(String::fromStr("provider$numbers$api$pos"))],
+        locals: [FullRecord { name: String::fromStr("0"), defId: 0 - 1, tokens: [word(String::fromStr("local")), intToken(0), word(String::fromStr("temp")), word(String::fromStr("none")), word(String::fromStr("int"))] }],
+        loops: [],
+        blocks: [FullBlock { id: 0, lines: [
+            [word(String::fromStr("assign")), intToken(0), word(String::fromStr("use")), word(String::fromStr("const")), word(String::fromStr("int")), intToken(0)],
+            [word(String::fromStr("return"))]
+        ] }]
+    };
+    entry = FullFunction {
+        defId: 0 - 1,
+        header: emptyFnHeader("main", "main"),
+        meta: defaultFnMeta(FnKind::Fn),
+        spec: specNone,
+        env: [word(String::fromStr("env")), word(String::fromStr("none")), intToken(0)],
+        locals: [FullRecord { name: String::fromStr("0"), defId: 0 - 1, tokens: [word(String::fromStr("local")), intToken(0), word(String::fromStr("temp")), word(String::fromStr("none")), word(String::fromStr("int"))] }],
+        loops: [],
+        blocks: [FullBlock { id: 0, lines: [
+            [word(String::fromStr("ghost")), word(String::fromStr("function")), word(String::fromStr("none")), intToken(0), name(String::fromStr("badAtom")), name(String::fromStr("badAtom")), word(String::fromStr("true"))],
+            [word(String::fromStr("assign")), intToken(0), word(String::fromStr("use")), word(String::fromStr("const")), word(String::fromStr("int")), intToken(0)],
+            [word(String::fromStr("return"))]
+        ] }]
+    };
+    prog = noFull();
+    prog.arena = arena;
+    prog.functions = [badFn];
+    prog.entry = entry;
+    prog.selected = [sel];
+    enc = encodeProgram(&prog, false);
+    if !enc.ok {
+        dE = enc.error.printError();
+        dN = "\n".printError();
+        return fail("testAtomHeadRequiresCheckUnit: encodeProgram unexpectedly failed");
+    };
+    foundBad = false;
+    foundCheck = false;
+    for ent in &enc.entries {
+        if ent.name.eqStr("badAtom") {
+            foundBad = true;
+            dec = decodeWireFunctionStr(&ent.text, 64);
+            if !dec.ok { return fail("testAtomHeadRequiresCheckUnit: could not decode badAtom wire frame"); };
+            for blk in &dec.value.blocks {
+                for st in &blk.steps {
+                    if st is ExecutionStep::Check { foundCheck = true; };
+                };
+            };
+        };
+    };
+    if !foundBad || !foundCheck {
+        return fail("testAtomHeadRequiresCheckUnit: callsFunction dropped pos(0) Check inside PackTerm::Atom(size) requires clause");
+    };
+    return 0;
+};
+
+// Unit check: pruned DefKind::TraitCheck resolving via checkToImpl to a live TraitImpl
+// that calls a selected input-reading import (readsWorld=true, readsInput=true) must be
+// refused in proof context (not allowed because the pruned TraitCheck name is absent from inputReaders).
+fn testPrunedTraitCheckInputReaderUnit() -> Int ~ {
+    let arena: List<AstNode> = [];
+    endSt = size(&arena); arena.push(AstNode::Statements { value: AstStatements::End });
+    blkEmpty = size(&arena); arena.push(AstNode::Statement { value: AstStatement::Block { xs: endSt } });
+    oNm = pushAstName(&mut arena, "1");
+    oVal = size(&arena); arena.push(AstNode::Value { value: AstValue::VInt { n: oNm } });
+    oTerm = size(&arena); arena.push(AstNode::Proof { value: AstProof::CTerm { v: oVal } });
+    zNm = pushAstName(&mut arena, "0");
+    zVal = size(&arena); arena.push(AstNode::Value { value: AstValue::VInt { n: zNm } });
+    zTerm = size(&arena); arena.push(AstNode::Proof { value: AstProof::CTerm { v: zVal } });
+    pEnd = size(&arena); arena.push(AstNode::Proofs { value: AstProofs::End });
+    chkNm = pushAstName(&mut arena, "chkOp");
+    chkHead = size(&arena); arena.push(AstNode::Proof { value: AstProof::ATerm { n: chkNm } });
+    a1 = size(&arena); arena.push(AstNode::Proofs { value: AstProofs::Cons { head: oTerm, tail: pEnd } });
+    chkCall = size(&arena); arena.push(AstNode::Proof { value: AstProof::FApp { f: chkHead, xs: a1 } });
+    geHead = pushBuiltinProofHead(&mut arena, AstBuiltin::Rel { r: AstRel::GtEq });
+    c1 = size(&arena); arena.push(AstNode::Proofs { value: AstProofs::Cons { head: zTerm, tail: pEnd } });
+    c0 = size(&arena); arena.push(AstNode::Proofs { value: AstProofs::Cons { head: chkCall, tail: c1 } });
+    chkProof = size(&arena); arena.push(AstNode::Proof { value: AstProof::FApp { f: geHead, xs: c0 } });
+    chkVal = size(&arena); arena.push(AstNode::Validation { value: AstValidation::ProofAssert { p: chkProof } });
+    chkStmt = size(&arena); arena.push(AstNode::Statement { value: AstStatement::ValidationStatement { v: chkVal } });
+
+    specNone = [
+        word(String::fromStr("spec")), word(String::fromStr("requires")), intToken(blkEmpty),
+        word(String::fromStr("ensures")), intToken(blkEmpty),
+        word(String::fromStr("termination")), word(String::fromStr("none")),
+        word(String::fromStr("writes")), intToken(0),
+        word(String::fromStr("mutparams")), intToken(0),
+        word(String::fromStr("from")), intToken(0)
+    ];
+    dImpl = emptyDefEntry();
+    dImpl.id = 0;
+    dImpl.kind = DefKind::TraitImpl;
+    dImpl.canonicalName = String::fromStr("<MyT as MyTr>::op");
+    dChk = emptyDefEntry();
+    dChk.id = 1;
+    dChk.kind = DefKind::TraitCheck;
+    dChk.canonicalName = String::fromStr("MyTr for MyT::op");
+    dChk.targetDef = 0;
+
+    implFn = FullFunction {
+        defId: 0,
+        header: [
+            word(String::fromStr("function")), name(String::fromStr("<MyT as MyTr>::op")),
+            word(String::fromStr("params")), intToken(1), intToken(1),
+            word(String::fromStr("returns")), word(String::fromStr("some")), word(String::fromStr("int")),
+            word(String::fromStr("sizeparams")), intToken(0),
+            word(String::fromStr("typeparams")), intToken(0),
+            word(String::fromStr("borrowed")), intToken(0)
+        ],
+        meta: defaultFnMeta(FnKind::TraitImpl),
+        spec: clone(specNone),
+        env: [word(String::fromStr("env")), word(String::fromStr("none")), intToken(1), name(String::fromStr("x")), word(String::fromStr("copy")), intToken(1)],
+        locals: [
+            FullRecord { name: String::fromStr("0"), defId: 0 - 1, tokens: [word(String::fromStr("local")), intToken(0), word(String::fromStr("return")), word(String::fromStr("none")), word(String::fromStr("int"))] },
+            FullRecord { name: String::fromStr("1"), defId: 0 - 1, tokens: [word(String::fromStr("local")), intToken(1), word(String::fromStr("user")), word(String::fromStr("some")), name(String::fromStr("x")), word(String::fromStr("int"))] }
+        ],
+        loops: [],
+        blocks: [
+            FullBlock { id: 0, lines: [[word(String::fromStr("call")), word(String::fromStr("const")), word(String::fromStr("fn")), name(String::fromStr("provider$readers$api$op")), intToken(1), word(String::fromStr("copy")), intToken(1), intToken(0), intToken(1)]] },
+            FullBlock { id: 1, lines: [[word(String::fromStr("return"))]] }
+        ]
+    };
+    entry = FullFunction {
+        defId: 0 - 1,
+        header: emptyFnHeader("main", "main"),
+        meta: defaultFnMeta(FnKind::Fn),
+        spec: specNone,
+        env: [word(String::fromStr("env")), word(String::fromStr("none")), intToken(0)],
+        locals: [FullRecord { name: String::fromStr("0"), defId: 0 - 1, tokens: [word(String::fromStr("local")), intToken(0), word(String::fromStr("temp")), word(String::fromStr("none")), word(String::fromStr("int"))] }],
+        loops: [],
+        blocks: [FullBlock { id: 0, lines: [
+            [word(String::fromStr("ghost")), word(String::fromStr("function")), word(String::fromStr("none")), intToken(0), name(String::fromStr("<MyT as MyTr>::op")), name(String::fromStr("<MyT as MyTr>::op")), word(String::fromStr("true"))],
+            [word(String::fromStr("ghost")), word(String::fromStr("validation")), word(String::fromStr("none")), intToken(1), name(String::fromStr("chkOp")), word(String::fromStr("const")), word(String::fromStr("fn")), name(String::fromStr("MyTr for MyT::op")), intToken(chkStmt)],
+            [word(String::fromStr("assign")), intToken(0), word(String::fromStr("use")), word(String::fromStr("const")), word(String::fromStr("int")), intToken(0)],
+            [word(String::fromStr("return"))]
+        ] }]
+    };
+
+    // Positive control: pure selected import -> pruned TraitCheck resolves to pure TraitImpl and encodes cleanly.
+    selPure = SelectedBinding {
+        declaration: String::fromStr("provider$readers$api$op"),
+        params: [SelectedParam { local: 1, name: String::fromStr("x"), ty: Type::TInt, mode: NativeMode::Owned }],
+        result: Type::TInt,
+        from: [],
+        writes: [],
+        bindings: [SelectedParamBinding { name: String::fromStr("x"), param: 0 }],
+        requiresNode: blkEmpty,
+        ensuresNode: blkEmpty,
+        terminationNode: 0 - 1,
+        readsWorld: false,
+        readsInput: false
+    };
+    progPure = noFull();
+    progPure.arena = clone(arena);
+    progPure.defs = [clone(dImpl), clone(dChk)];
+    progPure.functions = [clone(implFn)];
+    progPure.entry = clone(entry);
+    progPure.selected = [selPure];
+    encPure = encodeProgram(&progPure, false);
+    if !encPure.ok {
+        return fail("testPrunedTraitCheckInputReaderUnit positive control (pure) unexpectedly failed");
+    };
+
+    // Negative test: input-reading selected import -> pruned TraitCheck resolves to input-reading TraitImpl and MUST be refused.
+    selInput = SelectedBinding {
+        declaration: String::fromStr("provider$readers$api$op"),
+        params: [SelectedParam { local: 1, name: String::fromStr("x"), ty: Type::TInt, mode: NativeMode::Owned }],
+        result: Type::TInt,
+        from: [],
+        writes: [],
+        bindings: [SelectedParamBinding { name: String::fromStr("x"), param: 0 }],
+        requiresNode: blkEmpty,
+        ensuresNode: blkEmpty,
+        terminationNode: 0 - 1,
+        readsWorld: true,
+        readsInput: true
+    };
+    progInput = noFull();
+    progInput.arena = arena;
+    progInput.defs = [dImpl, dChk];
+    progInput.functions = [implFn];
+    progInput.entry = entry;
+    progInput.selected = [selInput];
+    encInput = encodeProgram(&progInput, false);
+    if encInput.ok {
+        return fail("testPrunedTraitCheckInputReaderUnit: pruned TraitCheck wrapping input-reading TraitImpl must be refused in proof context");
+    };
+    return 0;
+};
+
+fn baseArgs(
+    root: &String,
+    cacheDir: &String,
+    noPrelude: Bool,
+    pkgRoots: &List<String>,
+    extra: &List<String>
+) -> List<String> ~ {
+    let out: List<String> = [
+        String::fromStr("--repo-root"), clone(*root),
+        String::fromStr("--cache-dir"), clone(*cacheDir)
+    ];
+    if noPrelude { out.push(String::fromStr("--no-prelude")); };
+    for pr in pkgRoots {
+        out.push(String::fromStr("--package-root"));
+        out.push(clone(pr));
+    };
+    out.push(String::fromStr("__internal-selected-check"));
+    for a in extra { out.push(clone(a)); };
+    return out;
+};
+
+fn testAll() -> Int ~ {
+    rootEnv = getEnvStr("TERSUS_ROOT");
+    binEnv = getEnvStr("TERSUS_BIN");
+    if !rootEnv.ok || !binEnv.ok {
+        return fail("TERSUS_ROOT and TERSUS_BIN must be set");
+    };
+    root = rootEnv.value;
+    bin = binEnv.value;
+
+    // Unit tests for two-hop divergingCopies, malformed arity admission, and OOB terminationNode.
+    u1 = testDivergingCopiesTwoHopUnit();
+    if u1 != 0 { return u1; };
+    u2 = testMalformedArityProofUnit();
+    if u2 != 0 { return u2; };
+    u3 = testOutOfBoundsTermNodeUnit();
+    if u3 != 0 { return u3; };
+    u4 = testAtomHeadRequiresCheckUnit();
+    if u4 != 0 { return u4; };
+    u5 = testPrunedTraitCheckInputReaderUnit();
+    if u5 != 0 { return u5; };
+
+    pidStr = String::fromInt(id());
+    work = joinPath(String::fromStr("/tmp"), "tersus-sel-int-".toString().concat(&pidStr));
+    dRm0 = removeTree(&work, 8);
+    if !ensureDir(&work) { return fail("could not create temp workspace"); };
+    cacheEnv = getEnvStr("TERSUS_CACHE_DIR");
+    cacheDir = if cacheEnv.ok && size(&cacheEnv.value.bytes) > 0 { cacheEnv.value } else { joinPath(&work, String::fromStr("cache")) };
+    dMkC = ensureDir(&cacheDir);
+
+    // ---- Shared provider package: provider::numbers::api ----
+    provDir = joinPath(&work, String::fromStr("provider"));
+    provNumDir = joinPath(&provDir, String::fromStr("numbers"));
+    d0 = ensureDir(&provNumDir);
+    if !writeStr(joinPath(&provDir, String::fromStr("package.tersus")), "noPrelude = true;\n") { return fail("write provider package"); };
+    provApiPath = joinPath(&provNumDir, String::fromStr("api.tersus"));
+    if !writeString(&provApiPath,
+        String::fromStr("fn addPos(x: Int) -> Int [{ affirm x > 0; }] [{ affirm return = x + 1; }] { return x + 1; };\n")
+        .concatStr("fn bump(x: &mut Int) -> Int writes(x) [{ affirm *x >= 0; }] [{ affirm *x = old(*x) + 1; affirm return = *x; }] { *x = *x + 1; return *x; };\n")
+        .concatStr("fn readRef(x: &Int) -> Int [{ affirm *x >= 0; }] [{ affirm return = *x; }] { return *x; };\n")
+        .concatStr("fn unusedFn(x: Int) -> Int [{ }] [{ affirm return = x; }] { return x; };\n")
+        .concatStr("fn pos(x: Int) -> Int [{ affirm x > 0; }] [{ affirm return = x; }] { return x; };\n")
+        .concatStr("fn helper(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return = x; }] { return x; };\n")
+        .concatStr("fn measureFn(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return = x; }] { return x; };\n")
+        .concatStr("fn mayLoop(x: Int) -> Int [{ }] [{ }] ~ { return x; };\n")
+    ) { return fail("write provider api"); };
+    provEntryPath = joinPath(&work, String::fromStr("prov_entry.tersus"));
+    if !writeStr(&provEntryPath, "import provider::numbers::api { addPos };\nreturn addPos(1);\n") { return fail("write prov entry"); };
+    provRootArg = "provider=".toString().concat(&provDir);
+
+    // ---- Test 1: Minimal consumer (direct E0 + exact unresolved obligations) ----
+    consMinPath = joinPath(&work, String::fromStr("cons_min.tersus"));
+    if !writeString(&consMinPath,
+        String::fromStr("import provider::numbers::api { addPos, bump, readRef, unusedFn };\n")
+        .concatStr("fn runMin() -> Int [{ }] [{ affirm return = 13; }] {\n")
+        .concatStr("    a = addPos(5);\n")
+        .concatStr("    b = 3;\n")
+        .concatStr("    c = bump(&mut b);\n")
+        .concatStr("    d = readRef(&b);\n")
+        .concatStr("    return a + c + d - 1;\n")
+        .concatStr("};\nreturn runMin();\n")
+    ) { return fail("write cons_min"); };
+    res1 = runCmd(&bin, baseArgs(&root, &cacheDir, true, [clone(provRootArg)], [
+        String::fromStr("--provider-entry"), clone(provEntryPath),
+        String::fromStr("--provider-pkg"), String::fromStr("provider"),
+        String::fromStr("--provider-mod"), String::fromStr("numbers"),
+        String::fromStr("--select"), String::fromStr("provider$numbers$api$addPos"),
+        String::fromStr("--select"), String::fromStr("provider$numbers$api$bump"),
+        String::fromStr("--select"), String::fromStr("provider$numbers$api$readRef"),
+        String::fromStr("--select"), String::fromStr("provider$numbers$api$unusedFn"),
+        String::fromStr("--consumer"), clone(consMinPath)
+    ]));
+    if !res1.ok || !res1.exitedZero || !res1.stdout.contains("CHECK_OK") || !res1.stdout.contains("DIRECT_E0=1") || !res1.stdout.contains("NOTE_REPLAY=0") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 1 minimal consumer must pass via same-binary direct E0", &res1);
+    };
+    if size(obligationFp(&res1.stdout, "provider$numbers$api$addPos", false).bytes) != 64
+        || size(obligationFp(&res1.stdout, "provider$numbers$api$bump", false).bytes) != 64
+        || size(obligationFp(&res1.stdout, "provider$numbers$api$readRef", false).bytes) != 64
+        || size(obligationFp(&res1.stdout, "provider$numbers$api$unusedFn", false).bytes) != 0 {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 1 must report exact used unresolved producer obligations only", &res1);
+    };
+
+    // ---- Test 2: Consumer with unrelated generic forcing copies pass ----
+    consGenPath = joinPath(&work, String::fromStr("cons_gen.tersus"));
+    if !writeString(&consGenPath,
+        String::fromStr("import provider::numbers::api { addPos };\n")
+        .concatStr("trait BoxedTag { fn tag(self: &Self) -> Int; };\n")
+        .concatStr("impl BoxedTag for Int { fn tag(self: &Self) -> Int { return *self; }; };\n")
+        .concatStr("fn idGen<T: BoxedTag>(v: &T) -> Int [{ }] [{ }] { return v.tag(); };\n")
+        .concatStr("fn runGen() -> Int [{ }] [{ affirm return = 7; }] {\n")
+        .concatStr("    k = 1;\n")
+        .concatStr("    g = idGen(&k);\n")
+        .concatStr("    r = addPos(5);\n")
+        .concatStr("    affirm addPos(5) = 6;\n")
+        .concatStr("    return r + 1;\n")
+        .concatStr("};\nreturn runGen();\n")
+    ) { return fail("write cons_gen"); };
+    res2 = runCmd(&bin, baseArgs(&root, &cacheDir, true, [clone(provRootArg)], [
+        String::fromStr("--provider-entry"), clone(provEntryPath),
+        String::fromStr("--provider-pkg"), String::fromStr("provider"),
+        String::fromStr("--provider-mod"), String::fromStr("numbers"),
+        String::fromStr("--select"), String::fromStr("provider$numbers$api$addPos"),
+        String::fromStr("--consumer"), clone(consGenPath)
+    ]));
+    if !res2.ok || !res2.exitedZero || !res2.stdout.contains("CHECK_OK") || !res2.stdout.contains("DIRECT_E0=1")
+        || size(obligationFp(&res2.stdout, "provider$numbers$api$addPos", false).bytes) != 64 {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 2 consumer with unrelated generic forcing copies pass must succeed", &res2);
+    };
+
+    // ---- Test 3: Consumer with catalog pruning enabled ----
+    consCatPath = joinPath(&work, String::fromStr("cons_cat.tersus"));
+    if !writeString(&consCatPath,
+        String::fromStr("import provider::numbers::api { addPos, bump, unusedFn };\n")
+        .concatStr("fn runCat() -> Int [{ }] [{ affirm return = 6; }] { return addPos(5); };\n")
+        .concatStr("return runCat();\n")
+    ) { return fail("write cons_cat"); };
+    res3 = runCmd(&bin, baseArgs(&root, &cacheDir, false, [clone(provRootArg)], [
+        String::fromStr("--provider-entry"), clone(provEntryPath),
+        String::fromStr("--provider-pkg"), String::fromStr("provider"),
+        String::fromStr("--provider-mod"), String::fromStr("numbers"),
+        String::fromStr("--select"), String::fromStr("provider$numbers$api$addPos"),
+        String::fromStr("--select"), String::fromStr("provider$numbers$api$bump"),
+        String::fromStr("--select"), String::fromStr("provider$numbers$api$unusedFn"),
+        String::fromStr("--use-catalog"),
+        String::fromStr("--consumer"), clone(consCatPath)
+    ]));
+    if !res3.ok || !res3.exitedZero || !res3.stdout.contains("CHECK_OK") || !res3.stdout.contains("DIRECT_E0=1")
+        || size(obligationFp(&res3.stdout, "provider$numbers$api$addPos", false).bytes) != 64
+        || size(obligationFp(&res3.stdout, "provider$numbers$api$bump", false).bytes) != 0
+        || size(obligationFp(&res3.stdout, "provider$numbers$api$unusedFn", false).bytes) != 0 {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 3 consumer with catalog pruning must pass and drop unused selected bindings", &res3);
+    };
+
+    // ---- Test 4: Malformed selected argument mode rejected by verification ----
+    res4a = runCmd(&bin, baseArgs(&root, &cacheDir, true, [clone(provRootArg)], [
+        String::fromStr("--provider-entry"), clone(provEntryPath),
+        String::fromStr("--provider-pkg"), String::fromStr("provider"),
+        String::fromStr("--provider-mod"), String::fromStr("numbers"),
+        String::fromStr("--select"), String::fromStr("provider$numbers$api$addPos"),
+        String::fromStr("--select"), String::fromStr("provider$numbers$api$bump"),
+        String::fromStr("--select"), String::fromStr("provider$numbers$api$readRef"),
+        String::fromStr("--mutate-mode"), String::fromStr("provider$numbers$api$readRef:0:update"),
+        String::fromStr("--consumer"), clone(consMinPath)
+    ]));
+    if !res4a.ok || res4a.exitedZero || !res4a.stdout.contains("STAGE=ownership_verify") || !res4a.stdout.contains("is not &mut Int") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 4a malformed selected argument mode (shared->update) must be rejected by verification", &res4a);
+    };
+    res4b = runCmd(&bin, baseArgs(&root, &cacheDir, true, [clone(provRootArg)], [
+        String::fromStr("--provider-entry"), clone(provEntryPath),
+        String::fromStr("--provider-pkg"), String::fromStr("provider"),
+        String::fromStr("--provider-mod"), String::fromStr("numbers"),
+        String::fromStr("--select"), String::fromStr("provider$numbers$api$addPos"),
+        String::fromStr("--select"), String::fromStr("provider$numbers$api$bump"),
+        String::fromStr("--select"), String::fromStr("provider$numbers$api$readRef"),
+        String::fromStr("--mutate-mode"), String::fromStr("provider$numbers$api$addPos:0:update"),
+        String::fromStr("--consumer"), clone(consMinPath)
+    ]));
+    if !res4b.ok || res4b.exitedZero || !res4b.stdout.contains("STAGE=ownership_verify") || !res4b.stdout.contains("is not &mut Int") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 4b malformed selected argument mode (owned->update) must be rejected by verification", &res4b);
+    };
+
+    // ---- Test 5: Three reader classes (no,no), (yes,no), (yes,yes) via provider-private helpers & consumer-owned wrappers ----
+    let provDigests: List<String> = [];
+    let provNatives: List<String> = [];
+    let wrapDigests: List<String> = [];
+    let wrapNatives: List<String> = [];
+    for kind in 0..3 {
+        kStr = String::fromInt(kind);
+        rBase = joinPath(&work, "rdr_".toString().concat(&kStr));
+        rProvDir = joinPath(&rBase, String::fromStr("provider"));
+        rProvApiDir = joinPath(&rProvDir, String::fromStr("readers"));
+        rWrapDir = joinPath(&rBase, String::fromStr("wrapper"));
+        dR0 = ensureDir(&rProvApiDir);
+        dR1 = ensureDir(&rWrapDir);
+        provPkgCfg = if kind = 1 { "" } else { "noPrelude = true;\n" };
+        if !writeStr(joinPath(&rProvDir, String::fromStr("package.tersus")), provPkgCfg) { return fail("write rdr prov pkg"); };
+        if !writeStr(joinPath(&rWrapDir, String::fromStr("package.tersus")), "noPrelude = true;\n") { return fail("write rdr wrap pkg"); };
+        provBody = if kind = 0 {
+            String::fromStr("fn privHelper(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return >= 0; }] { return x + 1; };\n")
+            .concatStr("fn op(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return >= 0; }] { return privHelper(x); };\n")
+        } else if kind = 1 {
+            String::fromStr("import std::cell { RawCell };\n")
+            .concatStr("fn privHelper(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return >= 0; }] {\n")
+            .concatStr("    (c, ghost p) = RawCell::new(x);\n")
+            .concatStr("    return c.intoInner(ghost p);\n")
+            .concatStr("};\n")
+            .concatStr("fn op(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return >= 0; }] { return privHelper(x); };\n")
+        } else {
+            String::fromStr("fn privHelper(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return >= 0; }] {\n")
+            .concatStr("    n = argCount();\n")
+            .concatStr("    if n >= 0 { return x + n; };\n")
+            .concatStr("    return x;\n")
+            .concatStr("};\n")
+            .concatStr("fn op(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return >= 0; }] { return privHelper(x); };\n")
+        };
+        if !writeString(joinPath(&rProvApiDir, String::fromStr("api.tersus")), provBody) { return fail("write rdr prov api"); };
+        rProvEntry = joinPath(&rBase, String::fromStr("prov_entry.tersus"));
+        if !writeStr(&rProvEntry, "import provider::readers::api { op };\nreturn op(1);\n") { return fail("write rdr prov entry"); };
+        if !writeString(joinPath(&rWrapDir, String::fromStr("api.tersus")),
+            String::fromStr("import provider::readers::api { op };\n")
+            .concatStr("fn wrap(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return >= 0; }] { return op(x); };\n")
+        ) { return fail("write rdr wrap api"); };
+        rConsBase = joinPath(&rBase, String::fromStr("cons_base.tersus"));
+        if !writeStr(&rConsBase, "import wrapper::api { wrap };\nreturn wrap(5);\n") { return fail("write rdr cons base"); };
+        rConsCong = joinPath(&rBase, String::fromStr("cons_cong.tersus"));
+        if !writeString(&rConsCong,
+            String::fromStr("import wrapper::api { wrap };\n")
+            .concatStr("fn checkCong(x: Int) -> Int [{ affirm x >= 0; }] [{ }] { a = wrap(x); b = wrap(x); affirm a = b; return a; };\n")
+            .concatStr("return checkCong(5);\n")
+        ) { return fail("write rdr cons cong"); };
+        rConsProof = joinPath(&rBase, String::fromStr("cons_proof.tersus"));
+        if !writeString(&rConsProof,
+            String::fromStr("import wrapper::api { wrap };\n")
+            .concatStr("fn checkProof(x: Int) -> Int [{ affirm x >= 0; }] [{ }] { affirm wrap(x) >= 0; return x; };\n")
+            .concatStr("return checkProof(5);\n")
+        ) { return fail("write rdr cons proof"); };
+
+        rRoots = ["provider=".toString().concat(&rProvDir), "wrapper=".toString().concat(&rWrapDir)];
+        baseExtra = [
+            String::fromStr("--provider-entry"), clone(rProvEntry),
+            String::fromStr("--provider-pkg"), String::fromStr("provider"),
+            String::fromStr("--provider-mod"), String::fromStr("readers"),
+            String::fromStr("--select"), String::fromStr("provider$readers$api$op"),
+            String::fromStr("--use-catalog"),
+            String::fromStr("--consumer"), clone(rConsBase),
+            String::fromStr("--consumer-pkg"), String::fromStr("wrapper"),
+            String::fromStr("--consumer-mod"), String::fromStr(""),
+            String::fromStr("--project-wrapper"), String::fromStr("wrapper$api$wrap")
+        ];
+        resBase = runCmd(&bin, baseArgs(&root, &cacheDir, false, &rRoots, &baseExtra));
+        if !resBase.ok || !resBase.exitedZero || !resBase.stdout.contains("CHECK_OK") {
+            dRm = removeTree(&work, 8);
+            return failDetail("Test 5 base reader wrapper check failed", &resBase);
+        };
+        wantW = if kind = 0 { "0" } else { "1" };
+        wantI = if kind = 2 { "1" } else { "0" };
+        gotW = lineValue(&resBase.stdout, "WRAPPER_WORLD=");
+        gotI = lineValue(&resBase.stdout, "WRAPPER_INPUT=");
+        if !gotW.eqStr(wantW) || !gotI.eqStr(wantI) {
+            dRm = removeTree(&work, 8);
+            return failDetail("Test 5 wrapper reader class bits (world, input) mismatch", &resBase);
+        };
+        provDigests.push(obligationFp(&resBase.stdout, "provider$readers$api$op", false));
+        provNatives.push(obligationFp(&resBase.stdout, "provider$readers$api$op", true));
+        wrapDigests.push(lineValue(&resBase.stdout, "WRAPPER_DIGEST="));
+        wrapNatives.push(lineValue(&resBase.stdout, "WRAPPER_NATIVE="));
+
+        // Congruence: passes ONLY for pure (kind=0), fails for alloc-only (kind=1) and input (kind=2).
+        congExtra = [
+            String::fromStr("--provider-entry"), clone(rProvEntry),
+            String::fromStr("--provider-pkg"), String::fromStr("provider"),
+            String::fromStr("--provider-mod"), String::fromStr("readers"),
+            String::fromStr("--select"), String::fromStr("provider$readers$api$op"),
+            String::fromStr("--use-catalog"),
+            String::fromStr("--consumer"), clone(rConsCong)
+        ];
+        resCong = runCmd(&bin, baseArgs(&root, &cacheDir, false, &rRoots, &congExtra));
+        if kind = 0 && (!resCong.ok || !resCong.exitedZero) {
+            dRm = removeTree(&work, 8);
+            return failDetail("Test 5 pure (no,no) wrapper must preserve congruence a = b", &resCong);
+        };
+        if kind != 0 && (!resCong.ok || resCong.exitedZero) {
+            dRm = removeTree(&work, 8);
+            return failDetail("Test 5 alloc-only / input wrapper must reject congruence a = b", &resCong);
+        };
+
+        // Proof-only call: passes for pure (0) and alloc-only (1), fails for input (2).
+        prfExtra = [
+            String::fromStr("--provider-entry"), clone(rProvEntry),
+            String::fromStr("--provider-pkg"), String::fromStr("provider"),
+            String::fromStr("--provider-mod"), String::fromStr("readers"),
+            String::fromStr("--select"), String::fromStr("provider$readers$api$op"),
+            String::fromStr("--use-catalog"),
+            String::fromStr("--consumer"), clone(rConsProof)
+        ];
+        resPrf = runCmd(&bin, baseArgs(&root, &cacheDir, false, &rRoots, &prfExtra));
+        if kind != 2 && (!resPrf.ok || !resPrf.exitedZero) {
+            dRm = removeTree(&work, 8);
+            return failDetail("Test 5 pure / alloc-only wrapper must permit proof-only call", &resPrf);
+        };
+        if kind = 2 && (!resPrf.ok || resPrf.exitedZero) {
+            dRm = removeTree(&work, 8);
+            return failDetail("Test 5 input/world reader (yes,yes) wrapper must refuse proof-only call", &resPrf);
+        };
+    };
+    if size(&provNatives) != 3 || size(&wrapNatives) != 3 || size(&provDigests) != 3 || size(&wrapDigests) != 3 {
+        dRm = removeTree(&work, 8);
+        return fail("Test 5 expected 3 reader-class fingerprints");
+    };
+    if get(&provNatives, 0) != get(&provNatives, 1) || get(&provNatives, 1) != get(&provNatives, 2)
+        || get(&wrapNatives, 0) != get(&wrapNatives, 1) || get(&wrapNatives, 1) != get(&wrapNatives, 2) {
+        dRm = removeTree(&work, 8);
+        return fail("Test 5 nativeFingerprint must remain identical across all three reader classes");
+    };
+    if get(&provDigests, 0) = get(&provDigests, 1) || get(&provDigests, 0) = get(&provDigests, 2) || get(&provDigests, 1) = get(&provDigests, 2)
+        || get(&wrapDigests, 0) = get(&wrapDigests, 1) || get(&wrapDigests, 0) = get(&wrapDigests, 2) || get(&wrapDigests, 1) = get(&wrapDigests, 2) {
+        dRm = removeTree(&work, 8);
+        return fail("Test 5 checkedDigest must distinguish pure, allocation-only, and input/world reader classes on both provider and wrapper");
+    };
+
+    // ---- Test 5b: Provider private generic helper dispatching via trait bound (BoundCall / List::withCapacity) is NOT misclassified pure ----
+    tbBase = joinPath(&work, String::fromStr("rdr_traitbound"));
+    tbProvDir = joinPath(&tbBase, String::fromStr("provider"));
+    tbProvApiDir = joinPath(&tbProvDir, String::fromStr("readers"));
+    tbWrapDir = joinPath(&tbBase, String::fromStr("wrapper"));
+    dTb0 = ensureDir(&tbProvApiDir);
+    dTb1 = ensureDir(&tbWrapDir);
+    if !writeStr(joinPath(&tbProvDir, String::fromStr("package.tersus")), "") { return fail("write tb prov pkg"); };
+    if !writeStr(joinPath(&tbWrapDir, String::fromStr("package.tersus")), "noPrelude = true;\n") { return fail("write tb wrap pkg"); };
+    if !writeString(joinPath(&tbProvApiDir, String::fromStr("api.tersus")),
+        String::fromStr("trait Source { fn readVal(self: &Self, x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return >= 0; }]; };\n")
+        .concatStr("struct ArgSrc {};\n")
+        .concatStr("impl Source for ArgSrc {\n")
+        .concatStr("    fn readVal(self: &Self, x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return >= 0; }] {\n")
+        .concatStr("        n = argCount();\n")
+        .concatStr("        if n >= 0 { return x + n; };\n")
+        .concatStr("        return x;\n")
+        .concatStr("    };\n")
+        .concatStr("};\n")
+        .concatStr("fn runBound<S: Source>(s: &S, x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return >= 0; }] { return s.readVal(x); };\n")
+        .concatStr("fn opBound(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return >= 0; }] { s = ArgSrc {}; return runBound(&s, x); };\n")
+        .concatStr("fn opListCap(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return >= 0; }] { let xs: List<Int> = List::withCapacity(4); return x + size(&xs); };\n")
+    ) { return fail("write tb prov api"); };
+    tbProvEntry = joinPath(&tbBase, String::fromStr("prov_entry.tersus"));
+    if !writeStr(&tbProvEntry, "import provider::readers::api { opBound, opListCap };\nreturn opBound(1) + opListCap(1);\n") { return fail("write tb prov entry"); };
+    if !writeString(joinPath(&tbWrapDir, String::fromStr("api.tersus")),
+        String::fromStr("import provider::readers::api { opBound, opListCap };\n")
+        .concatStr("fn wrapBound(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return >= 0; }] { return opBound(x); };\n")
+        .concatStr("fn wrapListCap(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return >= 0; }] { return opListCap(x); };\n")
+    ) { return fail("write tb wrap api"); };
+    tbCons = joinPath(&tbBase, String::fromStr("cons.tersus"));
+    if !writeStr(&tbCons, "import wrapper::api { wrapBound, wrapListCap };\nreturn wrapBound(2) + wrapListCap(2);\n") { return fail("write tb cons"); };
+    tbRoots = ["provider=".toString().concat(&tbProvDir), "wrapper=".toString().concat(&tbWrapDir)];
+    resTb1 = runCmd(&bin, baseArgs(&root, &cacheDir, false, &tbRoots, [
+        String::fromStr("--provider-entry"), clone(tbProvEntry),
+        String::fromStr("--provider-pkg"), String::fromStr("provider"),
+        String::fromStr("--provider-mod"), String::fromStr("readers"),
+        String::fromStr("--select"), String::fromStr("provider$readers$api$opBound"),
+        String::fromStr("--select"), String::fromStr("provider$readers$api$opListCap"),
+        String::fromStr("--use-catalog"),
+        String::fromStr("--consumer"), clone(tbCons),
+        String::fromStr("--consumer-pkg"), String::fromStr("wrapper"),
+        String::fromStr("--consumer-mod"), String::fromStr(""),
+        String::fromStr("--project-wrapper"), String::fromStr("wrapper$api$wrapBound")
+    ]));
+    if !resTb1.ok || !resTb1.exitedZero || !lineValue(&resTb1.stdout, "WRAPPER_WORLD=").eqStr("1") || !lineValue(&resTb1.stdout, "WRAPPER_INPUT=").eqStr("1") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 5b trait-bound helper calling argCount() must be classified as input/world reader (1, 1), not pure", &resTb1);
+    };
+    resTb2 = runCmd(&bin, baseArgs(&root, &cacheDir, false, &tbRoots, [
+        String::fromStr("--provider-entry"), clone(tbProvEntry),
+        String::fromStr("--provider-pkg"), String::fromStr("provider"),
+        String::fromStr("--provider-mod"), String::fromStr("readers"),
+        String::fromStr("--select"), String::fromStr("provider$readers$api$opBound"),
+        String::fromStr("--select"), String::fromStr("provider$readers$api$opListCap"),
+        String::fromStr("--use-catalog"),
+        String::fromStr("--consumer"), clone(tbCons),
+        String::fromStr("--consumer-pkg"), String::fromStr("wrapper"),
+        String::fromStr("--consumer-mod"), String::fromStr(""),
+        String::fromStr("--project-wrapper"), String::fromStr("wrapper$api$wrapListCap")
+    ]));
+    if !resTb2.ok || !resTb2.exitedZero || !lineValue(&resTb2.stdout, "WRAPPER_WORLD=").eqStr("1") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 5b helper calling List::withCapacity must be classified as a world/alloc reader (world=1), not pure", &resTb2);
+    };
+
+    // ---- Test 6: Terminating consumer calling a two-hop generated copy calling selected ~ import ----
+    consTwoHop = joinPath(&work, String::fromStr("cons_twohop.tersus"));
+    if !writeString(&consTwoHop,
+        String::fromStr("import provider::numbers::api { mayLoop };\n")
+        .concatStr("trait Step { fn step(self: &Self, x: Int) -> Int; };\n")
+        .concatStr("struct D {};\n")
+        .concatStr("impl Step for D { fn step(self: &Self, x: Int) -> Int ~ { return mayLoop(x); }; };\n")
+        .concatStr("fn hop2<T: Step>(t: &T, x: Int) -> Int [{ }] [{ }] { return t.step(x); };\n")
+        .concatStr("fn hop1<T: Step>(t: &T, x: Int) -> Int [{ }] [{ }] { return hop2(t, x); };\n")
+        .concatStr("fn driver() -> Int [{ }] [{ }] { d = D {}; return hop1(&d, 1); };\n")
+        .concatStr("return driver();\n")
+    ) { return fail("write cons_twohop"); };
+    res6 = runCmd(&bin, baseArgs(&root, &cacheDir, true, [clone(provRootArg)], [
+        String::fromStr("--provider-entry"), clone(provEntryPath),
+        String::fromStr("--provider-pkg"), String::fromStr("provider"),
+        String::fromStr("--provider-mod"), String::fromStr("numbers"),
+        String::fromStr("--select"), String::fromStr("provider$numbers$api$mayLoop"),
+        String::fromStr("--consumer"), clone(consTwoHop)
+    ]));
+    if !res6.ok || res6.exitedZero || !res6.stdout.contains("STAGE=validate") || !res6.stdout.contains("(in driver,") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 6 terminating consumer calling two-hop generated copy calling selected ~ import must fail in driver", &res6);
+    };
+
+    // ---- Test 7: x > 0 called with 0 inside nested proof call, forall template context, AND Atom-head call argument ----
+    consNested = joinPath(&work, String::fromStr("cons_nested_proof.tersus"));
+    if !writeString(&consNested,
+        String::fromStr("import provider::numbers::api { pos };\n")
+        .concatStr("fn outer(y: Int) -> Int [{ }] [{ affirm pos(0) = pos(0); affirm return = y; }] { assume 0 > 0; return y; };\n")
+        .concatStr("fn caller() -> Int [{ }] [{ }] { affirm outer(1) >= 0; return 1; };\n")
+        .concatStr("return caller();\n")
+    ) { return fail("write cons_nested"); };
+    res7a = runCmd(&bin, baseArgs(&root, &cacheDir, true, [clone(provRootArg)], [
+        String::fromStr("--provider-entry"), clone(provEntryPath),
+        String::fromStr("--provider-pkg"), String::fromStr("provider"),
+        String::fromStr("--provider-mod"), String::fromStr("numbers"),
+        String::fromStr("--select"), String::fromStr("provider$numbers$api$pos"),
+        String::fromStr("--consumer"), clone(consNested)
+    ]));
+    if !res7a.ok || res7a.exitedZero || !res7a.stdout.contains("STAGE=validate") || !res7a.stdout.contains("(in caller,") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 7a pos(0) inside nested proof call must fail specifically in caller (at inlineDepth >= 1)", &res7a);
+    };
+
+    consForall = joinPath(&work, String::fromStr("cons_forall_tpl.tersus"));
+    if !writeString(&consForall,
+        String::fromStr("import provider::numbers::api { pos };\n")
+        .concatStr("fn tplBad(n: Int) -> Int [{ affirm n > 0; affirm forall i in 0..n: pos(0) > 0; }] [{ }] { return n; };\n")
+        .concatStr("return 0;\n")
+    ) { return fail("write cons_forall"); };
+    res7b = runCmd(&bin, baseArgs(&root, &cacheDir, true, [clone(provRootArg)], [
+        String::fromStr("--provider-entry"), clone(provEntryPath),
+        String::fromStr("--provider-pkg"), String::fromStr("provider"),
+        String::fromStr("--provider-mod"), String::fromStr("numbers"),
+        String::fromStr("--select"), String::fromStr("provider$numbers$api$pos"),
+        String::fromStr("--consumer"), clone(consForall)
+    ]));
+    if !res7b.ok || res7b.exitedZero || !res7b.stdout.contains("STAGE=validate") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 7b pos(0) inside forall template context must be rejected", &res7b);
+    };
+
+    consAtomArg = joinPath(&work, String::fromStr("cons_atom_arg.tersus"));
+    if !writeString(&consAtomArg,
+        String::fromStr("import provider::numbers::api { pos };\n")
+        .concatStr("fn badAtom(xs: &List<Int>) -> Int [{ affirm size(xs) > 0; affirm get(xs, pos(0)) = get(xs, pos(0)); }] [{ }] { return 0; };\n")
+        .concatStr("return 0;\n")
+    ) { return fail("write cons_atom_arg"); };
+    res7c = runCmd(&bin, baseArgs(&root, &cacheDir, false, [clone(provRootArg)], [
+        String::fromStr("--provider-entry"), clone(provEntryPath),
+        String::fromStr("--provider-pkg"), String::fromStr("provider"),
+        String::fromStr("--provider-mod"), String::fromStr("numbers"),
+        String::fromStr("--select"), String::fromStr("provider$numbers$api$pos"),
+        String::fromStr("--use-catalog"),
+        String::fromStr("--consumer"), clone(consAtomArg)
+    ]));
+    if !res7c.ok || res7c.exitedZero || !res7c.stdout.contains("STAGE=validate") || !res7c.stdout.contains("(in badAtom,") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 7c pos(0) inside assumeMode requires with non-call Atom-head builtin get(xs, pos(0)) must be rejected in badAtom", &res7c);
+    };
+
+    // ---- Test 8: Proof-only & shrinks measure imports with selection removed + same-suffix decoy, AND proof-only stub mismatch ----
+    decoyDir = joinPath(&work, String::fromStr("decoy"));
+    dDc = ensureDir(&decoyDir);
+    if !writeStr(joinPath(&decoyDir, String::fromStr("package.tersus")), "noPrelude = true;\n") { return fail("write decoy pkg"); };
+    if !writeString(joinPath(&decoyDir, String::fromStr("alt.tersus")),
+        String::fromStr("fn helper(x: Int) -> Int [{ }] [{ affirm return = x; }] { return x; };\n")
+        .concatStr("fn measureFn(x: Int) -> Int [{ }] [{ affirm return = x; }] { return x; };\n")
+    ) { return fail("write decoy alt"); };
+    decoyRootArg = "decoy=".toString().concat(&decoyDir);
+    bothRoots = [clone(provRootArg), clone(decoyRootArg)];
+
+    consProofOnly = joinPath(&work, String::fromStr("cons_proof_only.tersus"));
+    if !writeString(&consProofOnly,
+        String::fromStr("import provider::numbers::api { helper };\n")
+        .concatStr("import decoy::alt as dec;\n")
+        .concatStr("fn useDecoy() -> Int [{ }] [{ }] { return dec::helper(1); };\n")
+        .concatStr("fn checkHelper(x: Int) -> Int [{ affirm x >= 0; }] [{ }] { affirm helper(x) = helper(x); return x; };\n")
+        .concatStr("return useDecoy() + checkHelper(5);\n")
+    ) { return fail("write cons_proof_only"); };
+    res8aPos = runCmd(&bin, baseArgs(&root, &cacheDir, true, &bothRoots, [
+        String::fromStr("--provider-entry"), clone(provEntryPath),
+        String::fromStr("--provider-pkg"), String::fromStr("provider"),
+        String::fromStr("--provider-mod"), String::fromStr("numbers"),
+        String::fromStr("--select"), String::fromStr("provider$numbers$api$helper"),
+        String::fromStr("--consumer"), clone(consProofOnly)
+    ]));
+    if !res8aPos.ok || !res8aPos.exitedZero || !res8aPos.stdout.contains("CHECK_OK") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 8a positive control for proof-only selected import must pass", &res8aPos);
+    };
+    res8aNeg = runCmd(&bin, baseArgs(&root, &cacheDir, true, &bothRoots, [
+        String::fromStr("--provider-entry"), clone(provEntryPath),
+        String::fromStr("--provider-pkg"), String::fromStr("provider"),
+        String::fromStr("--provider-mod"), String::fromStr("numbers"),
+        String::fromStr("--select"), String::fromStr("provider$numbers$api$helper"),
+        String::fromStr("--drop-select"), String::fromStr("provider$numbers$api$helper"),
+        String::fromStr("--consumer"), clone(consProofOnly)
+    ]));
+    if !res8aNeg.ok || res8aNeg.exitedZero || !res8aNeg.stdout.contains("STAGE=validate")
+        || !res8aNeg.stdout.contains("does not model yet")
+        || !res8aNeg.stdout.contains("UNCACHED_FRAMES=0") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 8a reflexive proof-only import with selection removed + same-suffix decoy must fail encoder admission (UNCACHED_FRAMES=0)", &res8aNeg);
+    };
+
+    consShrinks = joinPath(&work, String::fromStr("cons_shrinks.tersus"));
+    if !writeString(&consShrinks,
+        String::fromStr("import provider::numbers::api { measureFn };\n")
+        .concatStr("import decoy::alt as dec;\n")
+        .concatStr("fn useDecoy() -> Int [{ }] [{ }] { return dec::measureFn(1); };\n")
+        .concatStr("fn countDown(n: Int) -> Int [{ affirm n >= 0; }] [{ }] shrinks n + measureFn(n) - measureFn(n) { if n = 0 { return 0; }; return countDown(n - 1); };\n")
+        .concatStr("return useDecoy() + countDown(3);\n")
+    ) { return fail("write cons_shrinks"); };
+    res8bPos = runCmd(&bin, baseArgs(&root, &cacheDir, true, &bothRoots, [
+        String::fromStr("--provider-entry"), clone(provEntryPath),
+        String::fromStr("--provider-pkg"), String::fromStr("provider"),
+        String::fromStr("--provider-mod"), String::fromStr("numbers"),
+        String::fromStr("--select"), String::fromStr("provider$numbers$api$measureFn"),
+        String::fromStr("--consumer"), clone(consShrinks)
+    ]));
+    if !res8bPos.ok || !res8bPos.exitedZero || !res8bPos.stdout.contains("CHECK_OK") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 8b positive control for shrinks measure selected import must pass", &res8bPos);
+    };
+    res8bNeg = runCmd(&bin, baseArgs(&root, &cacheDir, true, &bothRoots, [
+        String::fromStr("--provider-entry"), clone(provEntryPath),
+        String::fromStr("--provider-pkg"), String::fromStr("provider"),
+        String::fromStr("--provider-mod"), String::fromStr("numbers"),
+        String::fromStr("--select"), String::fromStr("provider$numbers$api$measureFn"),
+        String::fromStr("--drop-select"), String::fromStr("provider$numbers$api$measureFn"),
+        String::fromStr("--consumer"), clone(consShrinks)
+    ]));
+    if !res8bNeg.ok || res8bNeg.exitedZero || !res8bNeg.stdout.contains("STAGE=validate")
+        || !res8bNeg.stdout.contains("does not model yet")
+        || !res8bNeg.stdout.contains("UNCACHED_FRAMES=0") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 8b reflexive shrinks measure import with selection removed + same-suffix decoy must fail encoder admission (UNCACHED_FRAMES=0)", &res8bNeg);
+    };
+
+    // Test 8c: Consumer stub signature mismatch on a proof-only selected import rejected before finishLowered strips stubs.
+    res8c = runCmd(&bin, baseArgs(&root, &cacheDir, true, &bothRoots, [
+        String::fromStr("--provider-entry"), clone(provEntryPath),
+        String::fromStr("--provider-pkg"), String::fromStr("provider"),
+        String::fromStr("--provider-mod"), String::fromStr("numbers"),
+        String::fromStr("--select"), String::fromStr("provider$numbers$api$helper"),
+        String::fromStr("--mutate-import-mode"), String::fromStr("provider$numbers$api$helper:0:shared"),
+        String::fromStr("--consumer"), clone(consProofOnly)
+    ]));
+    if !res8c.ok || res8c.exitedZero || !res8c.stdout.contains("STAGE=bind") || !res8c.stdout.contains("consumer stub signature mismatch") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 8c proof-only selected import stub signature mismatch must be rejected at STAGE=bind", &res8c);
+    };
+
+    // Test 8d: ghost axiom referencing dropped import + live same-suffix decoy with unrelated generic forcing copies pass.
+    consGhostProof = joinPath(&work, String::fromStr("cons_ghost_proof.tersus"));
+    if !writeString(&consGhostProof,
+        String::fromStr("import provider::numbers::api { helper };\n")
+        .concatStr("import decoy::alt as dec;\n")
+        .concatStr("trait BoxTag { fn tag(self: &Self) -> Int; };\n")
+        .concatStr("impl BoxTag for Int { fn tag(self: &Self) -> Int { return *self; }; };\n")
+        .concatStr("fn idGen<T: BoxTag>(v: &T) -> Int [{ }] [{ }] { return v.tag(); };\n")
+        .concatStr("axiom helperRefl(x) [{ affirm x >= 0; }] [{ affirm helper(x) = helper(x); }];\n")
+        .concatStr("fn useAll() -> Int [{ }] [{ }] { k = 5; g = idGen(&k); rewrite helperRefl k; return g + dec::helper(1); };\n")
+        .concatStr("return useAll();\n")
+    ) { return fail("write cons_ghost_proof"); };
+    res8dPos = runCmd(&bin, baseArgs(&root, &cacheDir, true, &bothRoots, [
+        String::fromStr("--provider-entry"), clone(provEntryPath),
+        String::fromStr("--provider-pkg"), String::fromStr("provider"),
+        String::fromStr("--provider-mod"), String::fromStr("numbers"),
+        String::fromStr("--select"), String::fromStr("provider$numbers$api$helper"),
+        String::fromStr("--consumer"), clone(consGhostProof)
+    ]));
+    if !res8dPos.ok || !res8dPos.exitedZero || !res8dPos.stdout.contains("CHECK_OK") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 8d positive control for ghost proof selected import + copies pass must pass", &res8dPos);
+    };
+    res8dNeg = runCmd(&bin, baseArgs(&root, &cacheDir, true, &bothRoots, [
+        String::fromStr("--provider-entry"), clone(provEntryPath),
+        String::fromStr("--provider-pkg"), String::fromStr("provider"),
+        String::fromStr("--provider-mod"), String::fromStr("numbers"),
+        String::fromStr("--select"), String::fromStr("provider$numbers$api$helper"),
+        String::fromStr("--drop-select"), String::fromStr("provider$numbers$api$helper"),
+        String::fromStr("--consumer"), clone(consGhostProof)
+    ]));
+    if !res8dNeg.ok || res8dNeg.exitedZero || !res8dNeg.stdout.contains("STAGE=validate")
+        || !res8dNeg.stdout.contains("does not model yet")
+        || !res8dNeg.stdout.contains("UNCACHED_FRAMES=0") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 8d ghost proof referencing dropped import with live same-suffix decoy under copies pass must fail closed", &res8dNeg);
+    };
+
+    // ---- Test 9: Unsupported transports explicitly refused for non-empty selections ----
+    minArgs = baseArgs(&root, &cacheDir, true, [clone(provRootArg)], [
+        String::fromStr("--provider-entry"), clone(provEntryPath),
+        String::fromStr("--provider-pkg"), String::fromStr("provider"),
+        String::fromStr("--provider-mod"), String::fromStr("numbers"),
+        String::fromStr("--select"), String::fromStr("provider$numbers$api$addPos"),
+        String::fromStr("--select"), String::fromStr("provider$numbers$api$bump"),
+        String::fromStr("--select"), String::fromStr("provider$numbers$api$readRef"),
+        String::fromStr("--consumer"), clone(consMinPath)
+    ]);
+    res9a = runCmdWithEnv(&bin, &minArgs, "TERSUS_INPROC_WORKERS", String::fromStr("0"));
+    if !res9a.ok || res9a.exitedZero || !res9a.stdout.contains("STAGE=transport") || !res9a.stdout.contains("TERSUS_INPROC_WORKERS=0") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 9a TERSUS_INPROC_WORKERS=0 must be explicitly refused for selections", &res9a);
+    };
+    dumpDir = joinPath(&work, String::fromStr("dump"));
+    dMkD = ensureDir(&dumpDir);
+    res9b = runCmdWithEnv(&bin, &minArgs, "TERSUS_DUMP_PASS_DIR", dumpDir);
+    if !res9b.ok || res9b.exitedZero || !res9b.stdout.contains("STAGE=transport") || !res9b.stdout.contains("TERSUS_DUMP_PASS_DIR") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 9b dump mode must be explicitly refused for selections", &res9b);
+    };
+    // Cross-binary refusal: copy TERSUS_BIN to a different path and pass --e0-bin.
+    crossBin = joinPath(&work, String::fromStr("tersus-cross-copy"));
+    binBytes = readFileAll(&bin);
+    if !binBytes.ok || !writeFileMode(&crossBin, &binBytes.value, 493) {
+        dRm = removeTree(&work, 8);
+        return fail("Test 9c could not stage cross-binary copy");
+    };
+    res9c = runCmd(&bin, baseArgs(&root, &cacheDir, true, [clone(provRootArg)], [
+        String::fromStr("--provider-entry"), clone(provEntryPath),
+        String::fromStr("--provider-pkg"), String::fromStr("provider"),
+        String::fromStr("--provider-mod"), String::fromStr("numbers"),
+        String::fromStr("--select"), String::fromStr("provider$numbers$api$addPos"),
+        String::fromStr("--select"), String::fromStr("provider$numbers$api$bump"),
+        String::fromStr("--select"), String::fromStr("provider$numbers$api$readRef"),
+        String::fromStr("--e0-bin"), clone(crossBin),
+        String::fromStr("--consumer"), clone(consMinPath)
+    ]));
+    if !res9c.ok || res9c.exitedZero || !res9c.stdout.contains("STAGE=transport") || !res9c.stdout.contains("cross-binary") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 9c cross-binary E0 must be explicitly refused for selections", &res9c);
+    };
+
+    // ---- Test 10: Failure diagnostics for BOTH <= 16 (serial) and > 16 (pooled) uncached frames ----
+    consSerialFail = joinPath(&work, String::fromStr("cons_serial_fail.tersus"));
+    if !writeFileMode(&consSerialFail, buildMultiFrameConsumer(5), 420) { return fail("write serial fail"); };
+    res10a = runCmd(&bin, baseArgs(&root, &cacheDir, true, [clone(provRootArg)], [
+        String::fromStr("--provider-entry"), clone(provEntryPath),
+        String::fromStr("--provider-pkg"), String::fromStr("provider"),
+        String::fromStr("--provider-mod"), String::fromStr("numbers"),
+        String::fromStr("--select"), String::fromStr("provider$numbers$api$addPos"),
+        String::fromStr("--consumer"), clone(consSerialFail)
+    ]));
+    n10a = parseIntOrNeg(lineValue(&res10a.stdout, "UNCACHED_FRAMES="));
+    if !res10a.ok || res10a.exitedZero || !res10a.stdout.contains("STAGE=validate")
+        || !res10a.stdout.contains("DIRECT_E0=1")
+        || !res10a.stdout.contains("NOTE_REPLAY=0")
+        || !res10a.stdout.contains("USED_POOL=0")
+        || n10a <= 0 || n10a > 16
+        || !res10a.stdout.contains("Could not prove: an obligation could not be proved by the Tersus validator (in badCaller, block ")
+        || !res10a.stdout.contains(", step ")
+        || size(obligationFp(&res10a.stdout, "provider$numbers$api$addPos", false).bytes) != 64 {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 10a <=16 serial failure must preserve exact frame/outcome/location without note replay", &res10a);
+    };
+
+    consPoolFail = joinPath(&work, String::fromStr("cons_pool_fail.tersus"));
+    if !writeFileMode(&consPoolFail, buildMultiFrameConsumer(20), 420) { return fail("write pool fail"); };
+    res10b = runCmd(&bin, baseArgs(&root, &cacheDir, true, [clone(provRootArg)], [
+        String::fromStr("--provider-entry"), clone(provEntryPath),
+        String::fromStr("--provider-pkg"), String::fromStr("provider"),
+        String::fromStr("--provider-mod"), String::fromStr("numbers"),
+        String::fromStr("--select"), String::fromStr("provider$numbers$api$addPos"),
+        String::fromStr("--consumer"), clone(consPoolFail)
+    ]));
+    n10b = parseIntOrNeg(lineValue(&res10b.stdout, "UNCACHED_FRAMES="));
+    if !res10b.ok || res10b.exitedZero || !res10b.stdout.contains("STAGE=validate")
+        || !res10b.stdout.contains("DIRECT_E0=1")
+        || !res10b.stdout.contains("NOTE_REPLAY=0")
+        || !res10b.stdout.contains("USED_POOL=1")
+        || n10b <= 16
+        || !res10b.stdout.contains("Could not prove: an obligation could not be proved by the Tersus validator (in badCaller, block ")
+        || !res10b.stdout.contains(", step ")
+        || size(obligationFp(&res10b.stdout, "provider$numbers$api$addPos", false).bytes) != 64 {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 10b >16 pooled failure must preserve exact frame/outcome/location without note replay", &res10b);
+    };
+
+    dRmEnd = removeTree(&work, 8);
+    "selected imports OK\n".print();
+    return 0;
+};
+
+rtEntryFinish(testAll());

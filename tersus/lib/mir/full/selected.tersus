@@ -1,0 +1,204 @@
+import std::core::types { Option, Result };
+import std::map::map { HashMap };
+import std::set::set { HashSet };
+import data::arena::arena { remapNode };
+import data::ast::ast { AstNode };
+import data::codec::codec { Lifetime, Token, Type };
+import mir::abi::nativecalls { NativeMode };
+import mir::abi::selected { SelectedBinding, SelectedImport, sameNativeMode, validSelectedBinding };
+import mir::full::equality { sameAst };
+import mir::full::full { FullFunction, FullProgram };
+import mir::full::tokens { integerAt, textAt, wordIs };
+import mir::reader::reader { headerAt, localDeclAt };
+
+fn sameSelectedBinding(a: &SelectedBinding, an: &List<AstNode>, b: &SelectedBinding, bn: &List<AstNode>) -> Bool ~ {
+    if a.declaration != b.declaration || a.result != b.result || a.from != b.from || a.writes != b.writes || a.readsWorld != b.readsWorld || a.readsInput != b.readsInput {
+        return false;
+    };
+    if size(&a.params) != size(&b.params) || size(&a.bindings) != size(&b.bindings) { return false; };
+    for i in 0..size(&a.params) {
+        pa = get(&a.params, i);
+        pb = get(&b.params, i);
+        if pa.local != pb.local || pa.name != pb.name || pa.ty != pb.ty || !sameNativeMode(&pa.mode, &pb.mode) {
+            return false;
+        };
+    };
+    for i in 0..size(&a.bindings) {
+        ba = get(&a.bindings, i);
+        bb = get(&b.bindings, i);
+        if ba.name != bb.name || ba.param != bb.param { return false; };
+    };
+    if !sameAst(an, a.requiresNode, bn, b.requiresNode) { return false; };
+    if !sameAst(an, a.ensuresNode, bn, b.ensuresNode) { return false; };
+    if (a.terminationNode >= 0) != (b.terminationNode >= 0) { return false; };
+    if a.terminationNode >= 0 && !sameAst(an, a.terminationNode, bn, b.terminationNode) { return false; };
+    return true;
+};
+
+fn sameSelectedList(a: &List<SelectedBinding>, an: &List<AstNode>, b: &List<SelectedBinding>, bn: &List<AstNode>) -> Bool ~ {
+    if size(a) != size(b) { return false; };
+    for i in 0..size(a) {
+        sa = get(a, i);
+        found = false;
+        for j in 0..size(b) {
+            if !found && sameSelectedBinding(sa, an, get(b, j), bn) { found = true; };
+        };
+        if !found { return false; };
+    };
+    return true;
+};
+
+fn trailerStubSet(trailer: &List<List<Token>>) -> HashSet<String> ~ {
+    let out: HashSet<String> = HashSet::new();
+    if size(trailer) <= 3 { return out; };
+    row = get(trailer, 3);
+    if size(row) > 2 && wordIs(row, 0, "stubs") {
+        for i in 2..size(row) {
+            out.insert(textAt(row, i));
+        };
+    };
+    return out;
+};
+
+fn intListHasSel(xs: &List<Int>, target: Int) -> Bool ~ {
+    for x in xs { if x = target { return true; }; };
+    return false;
+};
+
+fn stubParamTypeMatches(stubTy: &Type, stubMode: &NativeMode, wantTy: &Type) -> Bool ~ {
+    if (*stubMode) is NativeMode::Update {
+        if (*stubTy) is Type::TMutRef {
+            r = (*stubTy) as Type::TMutRef;
+            return r.lt is Lifetime::LScoped && Box::unbox(r.inner) = *wantTy;
+        };
+        return *stubTy = *wantTy;
+    };
+    if (*stubMode) is NativeMode::Shared {
+        if (*stubTy) is Type::TRef {
+            r = (*stubTy) as Type::TRef;
+            return r.lt is Lifetime::LScoped && Box::unbox(r.inner) = *wantTy;
+        };
+        return *stubTy = *wantTy;
+    };
+    return *stubTy = *wantTy;
+};
+
+// Verify that a consumer source stub matches the selected import's parameter count,
+// parameter types, borrow/update modes, and return type before finishLowered strips stubs.
+fn stubMatchesSelectedImport(stubFn: &FullFunction, imp: &SelectedImport) -> Bool ~ {
+    hRes = headerAt(&stubFn.header);
+    if hRes.out is Option::None { return false; };
+    h = (hRes.out as Option::Some).value;
+    if size(&h.sizeParams) != 0 || size(&h.typeParams) != 0 || !h.hasReturn { return false; };
+    if h.returns != imp.result { return false; };
+    nParams = size(&imp.params);
+    if size(&h.params) != nParams { return false; };
+    for j in 0..nParams {
+        local = get(&h.params, j);
+        impParam = get(&imp.params, j);
+        found = false;
+        for row in &stubFn.locals {
+            if !found && integerAt(&row.tokens, 1).unwrapOr(-1) = local {
+                lRes = localDeclAt(&row.tokens);
+                if lRes.out is Option::None { return false; };
+                l = (lRes.out as Option::Some).value;
+                stubMode = if intListHasSel(&h.mutBorrowed, local) { NativeMode::Update }
+                    else if intListHasSel(&h.borrowed, local) { NativeMode::Shared }
+                    else { NativeMode::Owned };
+                if !sameNativeMode(&stubMode, &impParam.mode) || !stubParamTypeMatches(&l.ty, &stubMode, &impParam.ty) {
+                    return false;
+                };
+                found = true;
+            };
+        };
+        if !found { return false; };
+    };
+    if imp.result is Type::TRef || imp.result is Type::TMutRef {
+        if size(&h.from) != size(&imp.from) { return false; };
+        for fi in 0..size(&imp.from) {
+            slot = get(&imp.from, fi);
+            if slot < 0 || slot >= nParams || get(&h.from, fi) != get(&h.params, slot) { return false; };
+        };
+    } else if size(&h.from) != 0 || size(&imp.from) != 0 {
+        return false;
+    };
+    return true;
+};
+
+// Establish selected bindings on a consumer unit BEFORE finishLowered strips stubs.
+// Splices each SelectedImport's AST arena into prog.arena so joint arena compaction
+// and validation encoding see one unified arena.
+fn bindSelectedImports(progIn: FullProgram, imports: &List<SelectedImport>) -> Result<FullProgram, String> ~ {
+    prog = progIn;
+    if size(imports) = 0 { return Result::Ok { value: prog }; };
+    stubs = trailerStubSet(&prog.trailer);
+    let ownedFns: HashSet<String> = HashSet::new();
+    let stubByName: HashMap<String, Int> = HashMap::new();
+    for fi in 0..size(&prog.functions) {
+        f = &get(prog.functions, fi);
+        if size(&(*f).header) > 1 {
+            nm = textAt(&(*f).header, 1);
+            if HashSet::contains(&stubs, &nm) {
+                stubByName.insertIfAbsent(nm, fi);
+            } else {
+                ownedFns.insert(nm);
+            };
+        };
+    };
+    let seenDecl: HashSet<String> = HashSet::new();
+    for s in &prog.selected {
+        seenDecl.insert(clone(s.declaration));
+    };
+    for imp in imports {
+        if size(&imp.declaration.bytes) = 0 {
+            return Result::Err { error: String::fromStr("selected import: empty declaration identity") };
+        };
+        if seenDecl.contains(&imp.declaration) {
+            return Result::Err { error: "selected import: duplicate binding for ".concatString(&imp.declaration) };
+        };
+        if ownedFns.contains(&imp.declaration) {
+            return Result::Err { error: "selected import: collides with owned definition ".concatString(&imp.declaration) };
+        };
+        sIdx = stubByName.lookup(&imp.declaration, 0 - 1);
+        if sIdx >= 0 && sIdx < size(&prog.functions) {
+            if !stubMatchesSelectedImport(&get(prog.functions, sIdx), imp) {
+                return Result::Err { error: "selected import: consumer stub signature mismatch for ".concatString(&imp.declaration) };
+            };
+        };
+        nImp = size(&imp.arena);
+        if imp.requiresNode < 0 || imp.requiresNode >= nImp || imp.ensuresNode < 0 || imp.ensuresNode >= nImp {
+            return Result::Err { error: "selected import: contract node out of bounds for ".concatString(&imp.declaration) };
+        };
+        if imp.terminationNode < (0 - 1) || imp.terminationNode >= nImp {
+            return Result::Err { error: "selected import: termination node out of bounds for ".concatString(&imp.declaration) };
+        };
+        seenDecl.insert(clone(imp.declaration));
+        base = size(&prog.arena);
+        let shift: List<Int> = List::withCapacity(nImp);
+        for k in 0..nImp { shift.push(base + k); };
+        for k in 0..nImp {
+            prog.arena.push(remapNode(clone(*(&get(imp.arena, k))), &shift));
+        };
+        reqId = base + imp.requiresNode;
+        ensId = base + imp.ensuresNode;
+        termId = if imp.terminationNode >= 0 { base + imp.terminationNode } else { 0 - 1 };
+        bound = SelectedBinding {
+            declaration: clone(imp.declaration),
+            params: clone(imp.params),
+            result: clone(imp.result),
+            from: clone(imp.from),
+            writes: clone(imp.writes),
+            bindings: clone(imp.bindings),
+            requiresNode: reqId,
+            ensuresNode: ensId,
+            terminationNode: termId,
+            readsWorld: imp.readsWorld,
+            readsInput: imp.readsInput
+        };
+        if !validSelectedBinding(&bound, size(&prog.arena)) {
+            return Result::Err { error: "selected import: malformed binding for ".concatString(&imp.declaration) };
+        };
+        prog.selected.push(bound);
+    };
+    return Result::Ok { value: prog };
+};

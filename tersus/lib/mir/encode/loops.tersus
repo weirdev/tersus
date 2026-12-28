@@ -15,6 +15,7 @@ import mir::encode::analysis {
     AliasEffects, HeldParam, heldParams, intListHas, pushIntMapEntry, pushUniqueInt, resolveRef, staleAfter,
     swapRefRootTok, writeReach
 };
+import mir::encode::calls { resolveProofFnIndex };
 import mir::encode::checks { localTypeOf };
 import mir::encode::composites { TypedSteps, typeSteps };
 import mir::encode::lifetimes { LifetimeModel, lifetimeLoopHavocs };
@@ -142,13 +143,7 @@ fn exprProofCallFactsFor(penv: &ProgramEnv, callee: &String, fnInfo: &FnInfo, re
     tags = requireNarrowedProofArgs(fnInfo, refs, state);
     tagSteps = tags.steps;
     state = tags.state;
-    if !tags.ok || state.inlineDepth > 0 { return factsResult(tags.ok, extra, tagSteps, state); };
-    argOps = [];
-    for r in refs {
-        tok = refOperandTokens(&state, r);
-        if !tok.found { return factsResult(true, extra, tagSteps, state); };
-        argOps.push(tok.tokens);
-    };
+    if !tags.ok { return factsResult(false, extra, tagSteps, state); };
     realSp = 0;
     for sp in &fnInfo.sizeParams {
         if !(size(&sp.bytes) > 0 && (get(&sp.bytes, 0) = toByte(64) || get(&sp.bytes, 0) = toByte(39))) {
@@ -157,7 +152,26 @@ fn exprProofCallFactsFor(penv: &ProgramEnv, callee: &String, fnInfo: &FnInfo, re
     };
     paramCount = size(&fnInfo.params) - realSp;
     bindCount = if size(refs) = size(&fnInfo.params) { size(&fnInfo.params) } else { paramCount };
-    if (paramCount != size(refs) && size(&fnInfo.params) != size(refs)) || paramCount < 0 || bindCount < 0 { return factsResult(true, extra, tagSteps, state); };
+    if (paramCount != size(refs) && size(&fnInfo.params) != size(refs)) || paramCount < 0 || bindCount < 0 {
+        return factsResult(false, extra, [], state);
+    };
+    reqClauses = contractClauses(&penv.baseArena, &extra, fnInfo.requiresNode);
+    if !reqClauses.ok {
+        return factsResult(false, extra, [], state);
+    };
+    hasMandatoryPre = size(&reqClauses.items) > 0;
+    argOps = [];
+    for r in refs {
+        tok = refOperandTokens(&state, r);
+        if !tok.found {
+            if hasMandatoryPre { return factsResult(false, extra, [], state); };
+            return factsResult(true, extra, tagSteps, state);
+        };
+        argOps.push(tok.tokens);
+    };
+    omitPost = state.inlineDepth > 0;
+    if omitPost && (!hasMandatoryPre || (state.inCalleeEnsures && !fnInfo.isSelected)) { return factsResult(true, extra, tagSteps, state); };
+    if state.inlineDepth >= 8 { return factsResult(false, extra, [], state); };
     let bindings: HashMap<Int, List<Token>> = HashMap::new();
     for i in 0..bindCount {
         if i < size(&argOps) && i < size(&fnInfo.params) {
@@ -172,8 +186,17 @@ fn exprProofCallFactsFor(penv: &ProgramEnv, callee: &String, fnInfo: &FnInfo, re
     if !reqRs.ok {
         return factsResult(false, reqRs.extra, reqRs.steps, withInlineDepth(reqRs.state, savedDepth));
     };
+    if hasMandatoryPre && size(&reqRs.steps) > 0 {
+        reqRs.state.hasProofCallPre = true;
+        if fnInfo.isSelected { reqRs.state.hasSelectedCallPre = true; };
+    };
+    if omitPost {
+        return factsResult(true, reqRs.extra, reqRs.steps, withInlineDepth(reqRs.state, savedDepth));
+    };
+    savedEns = mem::replace(&mut reqRs.state.inCalleeEnsures, true);
     promised = calleeEnsuresContractWithDefs(penv, &required.defs, fnInfo.ensuresNode, RuleState { ok: true, extra: reqRs.extra, steps: reqRs.steps, state: reqRs.state, env: env, nextLocal: 0 });
     promRs = promised.ruleState;
+    dEns = mem::replace(&mut promRs.state.inCalleeEnsures, savedEns);
     if !promRs.ok {
         return factsResult(false, promRs.extra, promRs.steps, withInlineDepth(promRs.state, savedDepth));
     };
@@ -189,9 +212,14 @@ fn exprProofCallFactsFor(penv: &ProgramEnv, callee: &String, fnInfo: &FnInfo, re
     return factsResult(true, pExtra, pSteps, withInlineDepth(pState, savedDepth));
 };
 fn exprProofCallFacts(penv: &ProgramEnv, callee: &String, refs: &List<ValueRef>, resultLocal: Int, extra: List<AstNode>, state: BuildState) -> RuleState ~ {
-    fi = fnTableIndex(&penv.functions, callee);
-    if fi < 0 || fi >= size(&penv.functions.items) { return factsResult(true, extra, [], state); };
-    return exprProofCallFactsFor(penv, callee, &get(penv.functions.items, fi), refs, resultLocal, extra, state);
+    fiDirect = fnTableIndex(&penv.functions, callee);
+    fi = if fiDirect >= 0 { fiDirect } else { resolveProofFnIndex(penv, callee) };
+    if fi < 0 || fi >= size(&penv.functions.items) { return factsResult(false, extra, [], state); };
+    fnInfo = &get(penv.functions.items, fi);
+    if fiDirect >= 0 {
+        return exprProofCallFactsFor(penv, callee, fnInfo, refs, resultLocal, extra, state);
+    };
+    return exprProofCallFactsFor(penv, &(*fnInfo).name, fnInfo, refs, resultLocal, extra, state);
 };
 fn exprApply1(penv: &ProgramEnv, env: &SplitEnv, fnVal: ValidatorFn, argId: Int, extra: List<AstNode>, state: BuildState) -> ExprResult ~ {
     arg = exprOperand(penv, env, argId, extra, state);
@@ -277,7 +305,9 @@ fn exprOperandExpr(penv: &ProgramEnv, env: &SplitEnv, expr: &AstExpression, extr
             if !state.physical && size(&args) = 1 && isBoxDerefFn(&penv.storage, validatorSymbol(&penv.checkToImpl, &callee)) {
                 return exprOperand(penv, env, get(&args, 0), extra, state);
             };
-            if penv.inputReaders.contains(&callee) { return unmodeledExpr(extra, state); };
+            fi = resolveProofFnIndex(penv, &callee);
+            if fi < 0 || fi >= size(&penv.functions.items) { return unmodeledExpr(extra, state); };
+            if penv.inputReaders.contains(&callee) || penv.inputReaders.contains(&get(penv.functions.items, fi).name) { return unmodeledExpr(extra, state); };
             argAcc = ExprArgs { ok: true, extra: extra, steps: [], values: [], state: state };
             for argId in &args {
                 argAcc = evalExprArg(penv, env, argId, argAcc);

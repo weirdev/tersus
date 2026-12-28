@@ -8,7 +8,7 @@ import data::validator::validator {
 import mir::full::records { splitNodeRef, EnvEntry };
 import mir::full::tokens { word, intToken, appendTokens, textAt };
 import mir::pack::proofs { PackTerm };
-import mir::encode::calls { indexInstances, proofCallFacts, resolveProofCallee, uniqueSuffixFn };
+import mir::encode::calls { indexInstances, proofCallFacts, resolveProofCallee, resolveProofFnIndex, uniqueSuffixFn };
 import mir::encode::constants { constantValueTokens, sequenceConstant };
 import mir::encode::notes { maybeWithNote };
 import mir::encode::sequence { applyStep, arraySteps, firstSteps, popSteps, proofLastSteps, pushSteps, setSteps };
@@ -173,10 +173,12 @@ fn proofOperand(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, id: Int
         if (name.eqStr("toByte") || name.eqStr("toInt")) && size(&args) = 1 {
             return proofOperand(penv, extra, env, get(&args, 0), state);
         };
-        uf = uniqueSuffixFn(penv, env, &name);
-        if uf is Option::Some {
-            uv = (uf as Option::Some).value;
-            return proofUserFnCall(penv, extra, env, &uv, &args, state);
+        if !name.contains("$") && !name.contains("::") {
+            uf = uniqueSuffixFn(penv, env, &name);
+            if uf is Option::Some {
+                uv = (uf as Option::Some).value;
+                return proofUserFnCall(penv, extra, env, &uv, &args, state);
+            };
         };
         return unmodeledProof(extra, state);
     };
@@ -321,10 +323,16 @@ fn proofArg(penv: &ProgramEnv, env: &SplitEnv, id: Int, args: ProofArgs) -> Proo
     args.values.push(result.value); p4t2 = mem::replace(&mut args.values, []); return ProofArgs { ok: true, extra: result.extra, steps: steps, values: p4t2, state: result.state };
 };
 fn proofUserFnCall(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, named: &String, ids: &List<Int>, state: BuildState) -> ProofResult ~ {
-    resolved = resolveProofCallee(penv, &state, named);
+    resolved = resolveProofCallee(penv, &state, named, size(ids));
     if resolved is Option::None { return unmodeledProof(extra, state); };
     callee = (resolved as Option::Some).value;
-    if calleeIsUpdateCapable(penv, &callee) { return unmodeledProof(extra, state); };
+    fi0 = resolveProofFnIndex(penv, &callee);
+    isSel0 = fi0 >= 0 && fi0 < size(&penv.functions.items) && get(&penv.functions.items, fi0).isSelected;
+    if calleeIsUpdateCapable(penv, &callee) {
+        stU = state;
+        if !stU.inCalleeEnsures || isSel0 { stU.hardRefusal = true; };
+        return unmodeledProof(extra, stU);
+    };
     implCallee = validatorSymbol(&penv.checkToImpl, &callee);
     if !state.physical && size(ids) = 1 && isBoxDerefFn(&penv.storage, &implCallee) {
         return proofOperand(penv, extra, env, get(ids, 0), state);
@@ -335,7 +343,16 @@ fn proofUserFnCall(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, name
     if !state.physical && size(ids) = 2 && isSliceGetFn(&penv.storage, &implCallee) {
         return binaryOperand(penv, extra, env, ValidatorBuiltin::Get, ids, state);
     };
-    if penv.inputReaders.contains(&callee) { return unmodeledProof(extra, state); };
+    if fi0 < 0 || fi0 >= size(&penv.functions.items) {
+        stM = state;
+        stM.hardRefusal = true;
+        return unmodeledProof(extra, stM);
+    };
+    if penv.inputReaders.contains(&callee) || penv.inputReaders.contains(&get(penv.functions.items, fi0).name) {
+        stR = state;
+        if !stR.inCalleeEnsures || isSel0 { stR.hardRefusal = true; };
+        return unmodeledProof(extra, stR);
+    };
     args = ProofArgs { ok: true, extra: extra, steps: [], values: [], state: state };
     for id in ids {
         args = proofArg(penv, env, id, args);
@@ -566,7 +583,7 @@ fn refOperandTokens(state: &BuildState, refVal: ValueRef) -> RefTokens ~ {
 struct ProofAssumedSteps { pub ok: Bool, pub steps: List<EncStep> };
 fn appendAssumedSteps(out: List<EncStep>, prefix: &List<EncStep>, check: &EncStep) -> ProofAssumedSteps ~ {
     for part in prefix {
-        if part.step is ExecutionStep::ApplyFresh || part.step is ExecutionStep::Assume || part.step is ExecutionStep::Havoc || part.step is ExecutionStep::Assign || part.step is ExecutionStep::AssumeForall {
+        if part.step is ExecutionStep::ApplyFresh || part.step is ExecutionStep::Assume || part.step is ExecutionStep::Havoc || part.step is ExecutionStep::Assign || part.step is ExecutionStep::AssumeForall || part.step is ExecutionStep::Scoped {
             out.push(clone(part));
         } else if !(part.step is ExecutionStep::Check) && !(part.step is ExecutionStep::RequireVariant) {
             return ProofAssumedSteps { ok: false, steps: out };
@@ -1073,7 +1090,7 @@ fn checkForallGuard(penv: &ProgramEnv, env: &SplitEnv, guardId: Int, prefix: Are
     if !checked.ok { return ArenaStepsResult { ok: false, extra: checked.extra, steps: [], state: checked.state }; };
     steps = prefix.steps;
     for s in &checked.steps {
-        if !(s.step is ExecutionStep::ApplyFresh) && !(s.step is ExecutionStep::Assume) && !(s.step is ExecutionStep::Assign) && !(s.step is ExecutionStep::AssumeForall) && !(s.step is ExecutionStep::Check) && !(s.step is ExecutionStep::RequireVariant) {
+        if !(s.step is ExecutionStep::ApplyFresh) && !(s.step is ExecutionStep::Assume) && !(s.step is ExecutionStep::Assign) && !(s.step is ExecutionStep::AssumeForall) && !(s.step is ExecutionStep::Check) && !(s.step is ExecutionStep::RequireVariant) && !(s.step is ExecutionStep::Scoped) {
             return ArenaStepsResult { ok: false, extra: checked.extra, steps: [], state: checked.state };
         };
         steps.push(clone(s));

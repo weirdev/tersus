@@ -10,12 +10,13 @@ import data::codec::codec { Token, closureModeConsumes, quoteName };
 import data::meta::meta { FnKind, hasMirModelAttr };
 import data::defs::defs { DefEntry, defCoroFutureForStateName, defImplNameForCheckNameMap, defIsHiddenAsyncAssoc, defTableHasCoroTypes, defTraitIndexMap, defTypeIndexMap, parseRegionAllocCall };
 import data::validator::validator { ExecutionEnd, LocalBindingPair, ValidatorContext, emptyValidatorContext };
+import mir::abi::selected { validSelectedBinding };
 import mir::full::full { FullProgram };
 import mir::full::records { EnvEntry, beforeText, envEnd, nodeRef };
 import mir::full::tokens { argEnd, intToken, integerAt, isClosureTypeTag, isRefTag, isSharedRefAt, namesEnd, numberAt, operandEnd, sliceTokens, textAt, textStrAt, typeEnd, unwrapRefTokens, word, wordIs };
 import mir::instances::names { instanceNameAt };
-import mir::encode::analysis { intListHas, nonEmptyInvariants, swapRefRootTok, worldReadersByMap };
-import mir::encode::calls { boxedLoanRef, uniqueSuffixFn, conversionBefore, conversionWitness, fnContractSpec, fnValueSignature, fnValueType, mentionsParameter, sameConversion };
+import mir::encode::analysis { intListHas, nonEmptyInvariants, swapRefRootTok, worldReadersByMapWithSelected };
+import mir::encode::calls { boxedLoanRef, uniqueSuffixFn, conversionBefore, conversionWitness, fnContractSpec, fnValueSignature, fnValueType, mentionsParameter, sameConversion, stripBuiltin };
 import mir::encode::checks { FnConversion, buildCallGraph, buildCloneByOwner, buildDropByOwner, checkProgramDynSlotCalls, dynProgramCheckInit, fnConversions, indirectCycleWithMain, indirectCycleWithMainClones, localTypeOf };
 import mir::encode::composites { buildInvariantsMap, buildInvariantsMapFiltered };
 import mir::encode::contracts { RuleState, collectRules, contractClauses, genericClauses, ruleCycleName };
@@ -28,7 +29,7 @@ import mir::encode::types { ProgramEnv, SharedEnvData, TypeDeclInfo, TypeTable, 
 import mir::encode::variants { narrowedValueParam, narrowedVariantType };
 import mir::encode::wire {
     BuildState, EncBlock, FnInfo, FnTable, LocalInfo, ProofRule, StorageInfo, contextOf, emptyBuildWithLocals,
-    buildFnTable, emptyProofRule, fnTableContains, fnTableContainsStr, fnTableIndex, fresh, isBoxDerefFn, isModelBoxName, isModelBoxNameStr, isModelSequenceName, isModelSequenceNameStr, isModelSliceName, isModelSliceNameStr, ownSplitEnv,
+    buildFnTable, buildFnTableWithSelected, emptyProofRule, fnTableContains, fnTableContainsStr, fnTableIndex, fresh, isBoxDerefFn, isModelBoxName, isModelBoxNameStr, isModelSequenceName, isModelSequenceNameStr, isModelSliceName, isModelSliceNameStr, ownSplitEnv,
     parseFnInfo, protocolStorageOf, serializeFunction, SplitEnv, isFnConstTokens, splitEnvOf, validatorSymbol
 };
 
@@ -835,22 +836,26 @@ fn swapRefHoldsRefError(defs: &List<DefEntry>, storage: &StorageInfo, table: &Ty
     };
     return false;
 };
+fn isSupportedDirectBuiltin(cname: &String) -> Bool ~ {
+    stripped = stripBuiltin(cname);
+    return stripped.eqStr("size") || stripped.eqStr("get") || stripped.eqStr("push") || stripped.eqStr("set") || stripped.eqStr("pop") || stripped.eqStr("last") || stripped.eqStr("first");
+};
 fn isMissingDirectCalleeTerm(storage: &StorageInfo, allFns: &FnTable, term: &List<Token>) -> Bool ~ {
     if wordIs(term, 0, "call") && wordIs(term, 1, "const") && wordIs(term, 2, "fn") {
         cname = textAt(term, 3);
         if parseRegionAllocCall(&storage.allocTraitName, &cname).ok { return false; };
-        if !fnTableContains(allFns, &cname) { return true; };
+        if !fnTableContains(allFns, &cname) && !isSupportedDirectBuiltin(&cname) { return true; };
     };
     return false;
 };
-fn hasMissingDirectCallee(storage: &StorageInfo, allFns: &FnTable, fnInfo: &FnInfo) -> Bool ~ {
+fn hasMissingDirectCallee(storage: &StorageInfo, allFns: &FnTable, selectedNames: &HashSet<String>, fnInfo: &FnInfo) -> Bool ~ {
     for blk in &fnInfo.blocks {
         n = size(&blk.lines);
         for si in 0..n {
             row = get(&blk.lines, si);
             if wordIs(row, 0, "assign") && wordIs(row, 2, "listop") && wordIs(row, 3, "spawnTask") && wordIs(row, 5, "const") && wordIs(row, 6, "fn") {
                 cname = textStrAt(row, 7);
-                if !fnTableContainsStr(allFns, cname) { return true; };
+                if !fnTableContainsStr(allFns, cname) || selectedNames.contains(&cname) { return true; };
             };
         };
         if n > 0 {
@@ -992,16 +997,28 @@ fn encodeProgramCore(prog: &FullProgram, physical: Bool, keepNotes: Bool) -> Cor
     if !invs.ok { return coreError(String::fromStr("an axiom or proof rule")); };
 
     mainInfo = parseFnInfo(&prog.entry);
-    allFns = buildFnTable(&prog.functions);
+    ownedFns = buildFnTable(&prog.functions);
+    let selectedNames: HashSet<String> = HashSet::new();
+    arenaLen = size(&prog.arena);
+    for sel in &prog.selected {
+        if !validSelectedBinding(sel, arenaLen) {
+            return coreError("a malformed selected import: ".concatString(&sel.declaration));
+        };
+        if selectedNames.contains(&sel.declaration) || fnTableContains(&ownedFns, &sel.declaration) {
+            return coreError("a conflicting selected import: ".concatString(&sel.declaration));
+        };
+        selectedNames.insertBorrowed(&sel.declaration);
+    };
     checkToImpl = defImplNameForCheckNameMap(&prog.defs);
-    mcheck = validateProgramModels(prog, &storage, &checkToImpl, &allFns);
+    mcheck = validateProgramModels(prog, &storage, &checkToImpl, &ownedFns);
     if !mcheck.ok { return coreError(mcheck.error); };
-    modelClosure = modelClosureNames(&storage, &checkToImpl, &allFns);
+    modelClosure = modelClosureNames(&storage, &checkToImpl, &ownedFns);
     sortedFnNames = [];
-    for i in 0..size(&allFns.items) {
-        sortedFnNames.push(clone((*(&get(allFns.items, i))).name));
+    for i in 0..size(&ownedFns.items) {
+        sortedFnNames.push(clone((*(&get(ownedFns.items, i))).name));
     };
     dSfn = sortStringsInPlace(&mut sortedFnNames);
+    allFns = if size(&prog.selected) > 0 { buildFnTableWithSelected(&prog.functions, &prog.selected) } else { ownedFns };
 
     sortedTypeNames = [];
     for i in 0..size(&prog.types) { sortedTypeNames.push(clone((*(&get(prog.types, i))).name)); };
@@ -1084,11 +1101,14 @@ fn encodeProgramCore(prog: &FullProgram, physical: Bool, keepNotes: Bool) -> Cor
         };
     };
 
-    // 10. call to missing function (in progFunctions)
+    // 10. call to missing function (in progFunctions + main)
+    if hasMissingDirectCallee(&storage, &allFns, &selectedNames, &mainInfo) {
+        return coreError(String::fromStr("a definition of a function that is not there"));
+    };
     for name in &sortedFnNames {
         fi = fnTableIndex(&allFns, name);
         if fi >= 0 && fi < size(&allFns.items) {
-            if hasMissingDirectCallee(&storage, &allFns, &get(allFns.items, fi)) {
+            if hasMissingDirectCallee(&storage, &allFns, &selectedNames, &get(allFns.items, fi)) {
                 return coreError(String::fromStr("a definition of a function that is not there"));
             };
         };
@@ -1162,7 +1182,11 @@ fn encodeProgramCore(prog: &FullProgram, physical: Bool, keepNotes: Bool) -> Cor
 
     wAcc = WitnessAcc { ok: true, error: String::new(), extra: registry.extra, witnesses: [] };
     for i in 0..size(&conversions) {
-        wAcc = addConversionWitness(&prog.arena, &storage, &table, &allFns, i + 1, get(&conversions, i), wAcc);
+        convItem = get(&conversions, i);
+        if selectedNames.contains(&convItem.name) {
+            return coreError("selected import cannot be converted to a function value: ".concatString(&convItem.name));
+        };
+        wAcc = addConversionWitness(&prog.arena, &storage, &table, &allFns, i + 1, convItem, wAcc);
     };
     if !wAcc.ok { return coreError(wAcc.error); };
     witnessExtra = wAcc.extra;
@@ -1170,8 +1194,8 @@ fn encodeProgramCore(prog: &FullProgram, physical: Bool, keepNotes: Bool) -> Cor
 
     // 13. Encode validated functions, conversion witnesses, main, and proof rules
     sharedData = buildSharedEnvData(&prog.shared);
-    worldReaders = worldReadersByMap(&prog.defs, &sharedData, &allFns, &sortedFnNames, true);
-    inputReaders = worldReadersByMap(&prog.defs, &sharedData, &allFns, &sortedFnNames, false);
+    worldReaders = worldReadersByMapWithSelected(&prog.defs, &sharedData, &allFns, &sortedFnNames, &prog.selected, true);
+    inputReaders = worldReadersByMapWithSelected(&prog.defs, &sharedData, &allFns, &sortedFnNames, &prog.selected, false);
     callGraph = buildCallGraph(prog, &allFns, &sortedFnNames);
 
     baseArena = clone(prog.arena);

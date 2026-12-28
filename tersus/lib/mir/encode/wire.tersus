@@ -15,6 +15,8 @@ import data::validator::validator {
     emptyValidatorContext, encodeWireFunctionWithBindings, fnBuiltin, fnSymbol, viSmall, wireMaxScopeDepth
 };
 import data::validator::decimal { viParseDecimalStr };
+import mir::abi::nativecalls { NativeMode };
+import mir::abi::selected { SelectedBinding, selectedResultTokens, selectedScalarTokens };
 import mir::full::environments { baseIndex };
 import mir::full::full { FullProgram, FullFunction, FullRecord, FullBlock };
 import mir::full::records { LexicalExit, loopHeader, loopBody, loopInvariant, loopTermination, loopExit, loopEnvStart, EnvEntry, entryAt, envEntries, envStart, splitNodeRef };
@@ -759,6 +761,10 @@ struct BuildState {
     pub ctorFields: List<CtorFieldId>,
     pub inlineDepth: Int,
     pub inTemplate: Bool,
+    pub hardRefusal: Bool,
+    pub hasProofCallPre: Bool,
+    pub hasSelectedCallPre: Bool,
+    pub inCalleeEnsures: Bool,
     pub exports: HashMap<String, List<Token>>,
     pub lambdas: List<LambdaInfo>,
     pub recipeBlockEntry: Int,
@@ -789,6 +795,10 @@ fn emptyBuildWithLocals(programLocalLimit: Int) -> BuildState ~ {
         ctorFields: [],
         inlineDepth: 0,
         inTemplate: false,
+        hardRefusal: false,
+        hasProofCallPre: false,
+        hasSelectedCallPre: false,
+        inCalleeEnsures: false,
         exports: HashMap::new(),
         lambdas: [],
         recipeBlockEntry: 0,
@@ -1346,7 +1356,8 @@ struct FnInfo {
     pub localIds: List<Int>,
     pub locals: HashMap<Int, LocalInfo>,
     pub loops: List<LoopInfo>,
-    pub blocks: List<FullBlock>
+    pub blocks: List<FullBlock>,
+    pub isSelected: Bool
 };
 impl Clone for BuildState { };
 
@@ -1377,6 +1388,90 @@ fn buildFnTable(fns: &List<FullFunction>) -> FnTable ~ {
         };
     };
     return FnTable { items: items, index: index };
+};
+fn selectedBindingToFnInfo(s: &SelectedBinding) -> FnInfo ~ {
+    let params: List<Int> = [];
+    let borrowed: List<Int> = [];
+    let mutBorrowed: List<Int> = [];
+    let localIds: List<Int> = [];
+    let locals: HashMap<Int, LocalInfo> = HashMap::new();
+    let specMutParams: List<String> = [];
+    for p in &s.params {
+        params.push(p.local);
+        localIds.push(p.local);
+        if p.mode is NativeMode::Shared {
+            borrowed.push(p.local);
+        } else if p.mode is NativeMode::Update {
+            borrowed.push(p.local);
+            mutBorrowed.push(p.local);
+            specMutParams.push(clone(p.name));
+        };
+        locals.insert(p.local, LocalInfo {
+            id: p.local,
+            kind: LocalKind::User,
+            hasName: true,
+            name: clone(p.name),
+            ty: selectedScalarTokens(&p.ty)
+        });
+    };
+    let fromLocals: List<Int> = [];
+    let specFrom: List<String> = [];
+    for slot in &s.from {
+        if slot >= 0 && slot < size(&s.params) {
+            sp = get(&s.params, slot);
+            fromLocals.push(sp.local);
+            specFrom.push(clone(sp.name));
+        };
+    };
+    let specWrites: List<String> = [];
+    for slot in &s.writes {
+        if slot >= 0 && slot < size(&s.params) {
+            specWrites.push(clone(get(&s.params, slot).name));
+        };
+    };
+    let envOwn: List<EnvEntry> = [];
+    for b in &s.bindings {
+        if b.param >= 0 && b.param < size(&s.params) {
+            loc = get(&s.params, b.param).local;
+            envOwn.push(EnvEntry { name: clone(b.name), value: [word(String::fromStr("copy")), intToken(loc)] });
+        };
+    };
+    return FnInfo {
+        name: clone(s.declaration),
+        isMain: false,
+        meta: defaultFnMeta(FnKind::Fn),
+        params: params,
+        hasReturn: true,
+        retType: selectedResultTokens(&s.result),
+        sizeParams: [],
+        typeParams: [],
+        borrowed: borrowed,
+        mutBorrowed: mutBorrowed,
+        fromLocals: fromLocals,
+        fromThroughLocals: [],
+        requiresNode: s.requiresNode,
+        ensuresNode: s.ensuresNode,
+        hasTerm: s.terminationNode >= 0,
+        termNode: s.terminationNode,
+        specWrites: specWrites,
+        specMutParams: specMutParams,
+        specFrom: specFrom,
+        specFromThrough: [],
+        env: ownSplitEnv(envOwn),
+        localIds: localIds,
+        locals: locals,
+        loops: [],
+        blocks: [],
+        isSelected: true
+    };
+};
+fn buildFnTableWithSelected(fns: &List<FullFunction>, selected: &List<SelectedBinding>) -> FnTable ~ {
+    ft = buildFnTable(fns);
+    if size(selected) = 0 { return ft; };
+    for s in selected {
+        ft = insertFnTable(ft, clone(s.declaration), selectedBindingToFnInfo(s));
+    };
+    return ft;
 };
 fn insertFnTable(ft: FnTable, name: String, info: FnInfo) -> FnTable ~ {
     items = ft.items;
@@ -1423,7 +1518,7 @@ fn emptyFnInfo() -> FnInfo ~ {
         sizeParams: [], typeParams: [], borrowed: [], mutBorrowed: [], fromLocals: [], fromThroughLocals: [],
         requiresNode: 0 - 1, ensuresNode: 0 - 1, hasTerm: false, termNode: 0 - 1,
         specWrites: [], specMutParams: [], specFrom: [], specFromThrough: [], env: emptySplitEnv(),
-        localIds: [], locals: HashMap::new(), loops: [], blocks: []
+        localIds: [], locals: HashMap::new(), loops: [], blocks: [], isSelected: false
     };
 };
 
@@ -1603,7 +1698,8 @@ fn parseFnInfo(f: &FullFunction) -> FnInfo ~ {
         localIds: localIds,
         locals: locals,
         loops: loops,
-        blocks: clone(f.blocks)
+        blocks: clone(f.blocks),
+        isSelected: false
     };
 };
 fn storageOf(program: &FullProgram) -> StorageInfo ~ {

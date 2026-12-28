@@ -97,7 +97,8 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual([[s.name for s in lane.suites] for lane in runtime_a.lanes], [
             ['cache_and_seed_refusal:checked'], ['direct_loop_guards', 'clone_elision', 'worker_wire'],
         ])
-        self.assertEqual(runtime_b.lanes[0].suites[-1].name, 'native_interfaces:fast')
+        self.assertEqual([s.name for s in runtime_b.lanes[0].suites[-2:]],
+                         ['native_interfaces:fast', 'selected_imports:fast'])
         self.assertEqual(runtime_b.lanes[1].suites[0].argv[1:3], ['scripts/perf_guard.py', 'check-alloc'])
         self.assertEqual([s.name for s in runtime_b.lanes[1].suites[-2:]],
                          ['validator_observation_launcher', 'loop_observation'])
@@ -111,10 +112,10 @@ class ManifestTest(unittest.TestCase):
             'process_freestanding', 'timers_freestanding', 'env_time_freestanding',
             'os_threads', 'io_pool_teardown_posix', 'native_threads',
         })
-        self.assertEqual(fast - checked, {'native_interfaces', 'os_threads_posix'})
+        self.assertEqual(fast - checked, {'native_interfaces', 'selected_imports', 'os_threads_posix'})
         for suite in native:
             self.assertEqual('-O1' in suite.argv,
-                             suite.name.endswith(':checked') or suite.name == 'native_interfaces:fast')
+                             suite.name.endswith(':checked') or suite.name in ('native_interfaces:fast', 'selected_imports:fast'))
 
     def test_result_contract_matches_each_fixture_entry(self):
         for suite in self.suites:

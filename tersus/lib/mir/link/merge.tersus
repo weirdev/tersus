@@ -6,6 +6,8 @@ import data::ast::ast { AstNode };
 import data::arena::arena { remapNode };
 import data::meta::meta { FnKind, FnMeta, sameFnMeta };
 import data::defs::defs { DefEntry, DefKind, defKindTag, defFnIndexMap, defTypeIndexMap, defAllIndexMap, buildLangItems, langItemTag, langItemAttrName };
+import mir::abi::selected { SelectedBinding, remapSelectedBinding };
+import mir::full::selected { sameSelectedBinding, sameSelectedList };
 import mir::full::full { FullProgram, FullFunction, FullRecord, FullBlock, rowIndex, fnIndex };
 import mir::full::tokens { appendTokens, integerAt, intToken, name, namesEnd, intsEnd, quotedAt, sliceTokens, textAt, textStrAt, typeEnd, word, wordIs };
 import mir::full::records { EnvEntry, assumeCount, assumeMetaAt, assumeTrusted, entryAt, envEnd, envEntries, envTokens, envStart, keyOrder, mapPayloadLine, payloadSlots, replaceEnv, mergeEntries, orderEntries, emptyEntries };
@@ -185,6 +187,7 @@ fn sameProgram(a: &FullProgram, b: &FullProgram) -> Bool ~ {
     if !sameChecked(a, b) { return false; };
     if !sameRecords(&a.types, &a.arena, &b.types, &b.arena) || !sameRecords(&a.generics, &a.arena, &b.generics, &b.arena) || !sameRecords(&a.invariants, &a.arena, &b.invariants, &b.arena) || !sameRecords(&a.bounded, &a.arena, &b.bounded, &b.arena) || !sameRecords(&a.instances, &a.arena, &b.instances, &b.arena) || !sameRecords(&a.assocTypes, &a.arena, &b.assocTypes, &b.arena) || size(a.functions) != size(b.functions) { return false; };
     common = a.shared = b.shared;
+    if !sameSelectedList(&a.selected, &a.arena, &b.selected, &b.arena) { return false; };
     for f in &a.functions { i = fnIndex(&b.functions, textAt(&f.header, 1)); if i < 0 || i >= size(b.functions) || !sameFunction(f, &a.arena, &get(b.functions, i), &b.arena, &a.shared, &b.shared, common) { return false; }; };
     return sameFunction(&a.entry, &a.arena, &b.entry, &b.arena, &a.shared, &b.shared, common);
 };
@@ -226,6 +229,11 @@ fn globalsOf(cache: &HashMap<String, FullProgram>, ephemeral: &List<FullProgram>
                 n = textAt(&(*fun).header, 1);
                 table.insert(clone(n), [word(String::fromStr("const")), word(String::fromStr("fn")), name(n)]);
             };
+            for si in 0..size(&(*prog).selected) {
+                sel = &get((*prog).selected, si);
+                sn = clone((*sel).declaration);
+                table.insert(clone(sn), [word(String::fromStr("const")), word(String::fromStr("fn")), name(sn)]);
+            };
         };
     };
     out = emptyEntries();
@@ -238,6 +246,11 @@ fn completeSpecEnvs(p: FullProgram) -> FullProgram ~ {
         fun = &get(p.functions, fi);
         n = textAt(&(*fun).header, 1);
         globals.push(EnvEntry { name: clone(n), value: [word(String::fromStr("const")), word(String::fromStr("fn")), name(n)] });
+    };
+    for si in 0..size(&p.selected) {
+        sel = &get(p.selected, si);
+        sn = clone((*sel).declaration);
+        globals.push(EnvEntry { name: clone(sn), value: [word(String::fromStr("const")), word(String::fromStr("fn")), name(sn)] });
     };
     globals = orderEntries(globals); functions = [];
     completion = completeShared(clone(p.shared), &globals);
@@ -915,6 +928,52 @@ fn buildRootEntry(
     if size(renames) > 0 { entry = renameFunction(entry, renames); };
     return tagFunctionWithDefs(entry, defFnIdx);
 };
+struct MergeSelected { pub ok: Bool, pub message: String, pub selected: List<SelectedBinding> };
+fn mergeSelectedBindings(
+    cache: &HashMap<String, FullProgram>,
+    ephemeral: &List<FullProgram>,
+    input: &List<LinkUnitRef>,
+    units: &List<NormUnit>,
+    fns: &List<FullFunction>,
+    arena: &List<AstNode>
+) -> MergeSelected ~ {
+    emptyProg = noFull();
+    let fnSet: HashSet<String> = HashSet::new();
+    for fi in 0..size(fns) {
+        f = &get(*fns, fi);
+        if size(&(*f).header) > 1 { fnSet.insert(textAt(&(*f).header, 1)); };
+    };
+    let out: List<SelectedBinding> = [];
+    let idx: HashMap<String, Int> = HashMap::new();
+    for ui in 0..size(units) {
+        u = &get(*units, ui);
+        if (*u).unitIdx >= 0 && (*u).unitIdx < size(input) {
+            prog = get(*input, (*u).unitIdx).program(cache, ephemeral, &emptyProg);
+            nSel = size(&(*prog).selected);
+            if nSel > 0 {
+                uArenaLen = size(&(*prog).arena);
+                let shift: List<Int> = List::withCapacity(uArenaLen);
+                for ai in 0..uArenaLen { shift.push((*u).arenaBase + ai); };
+                for si in 0..nSel {
+                    s = remapSelectedBinding(clone(*(&get((*prog).selected, si))), &shift);
+                    if fnSet.contains(&s.declaration) {
+                        return MergeSelected { ok: false, message: "link error: selected import collides with owned definition ".concatString(&s.declaration), selected: [] };
+                    };
+                    prev = HashMap::lookup(&idx, &s.declaration, 0 - 1);
+                    if prev >= 0 && prev < size(&out) {
+                        if !sameSelectedBinding(&get(out, prev), arena, &s, arena) {
+                            return MergeSelected { ok: false, message: "link error: conflicting selected import ".concatString(&s.declaration), selected: [] };
+                        };
+                    } else {
+                        idx.insert(clone(s.declaration), size(&out));
+                        out.push(s);
+                    };
+                };
+            };
+        };
+    };
+    return MergeSelected { ok: true, message: String::new(), selected: out };
+};
 fn linkNormalized(cache: &HashMap<String, FullProgram>, ephemeral: &List<FullProgram>, input: &List<LinkUnitRef>, units: &List<NormUnit>, nodes: List<AstNode>, shared: List<List<Token>>) -> Linked ~ {
     emptyProg = noFull();
     langErr = checkCrossUnitLangItems(cache, ephemeral, input, units);
@@ -952,5 +1011,7 @@ fn linkNormalized(cache: &HashMap<String, FullProgram>, ephemeral: &List<FullPro
     root = get(*input, (*rootNu).unitIdx).program(cache, ephemeral, &emptyProg);
     entry = buildRootEntry(cache, ephemeral, input, units, rootNu, root, &completion.mapping, completion.empty, &functions.renames, &defFnIdx);
     mergedTrailer = mergeTrailer(cache, ephemeral, input, units, &(*root).trailer, (*rootNu).arenaBase);
-    return Linked { ok: true, message: String::new(), program: FullProgram { defs: mergedDefs, types: tagRecordsWithDefs(types.rows, &defTypeIdx, &defAllIdx), functions: taggedFns, entry: entry, generics: tagRecordsWithDefs(generics.rows, &defTypeIdx, &defAllIdx), invariants: tagRecordsWithDefs(invariants.rows, &defTypeIdx, &defAllIdx), bounded: tagRecordsWithDefs(bounded.rows, &defFnIdx, &defAllIdx), boundedFacts: tagRecordsWithDefs(boundedFacts.rows, &defFnIdx, &defAllIdx), instances: tagRecordsWithDefs(instances.rows, &defAllIdx, &defAllIdx), ghostTypes: tagRecordsWithDefs(ghostTypes.rows, &defTypeIdx, &defAllIdx), ghostFns: tagRecordsWithDefs(ghostFns.rows, &defFnIdx, &defAllIdx), assocTypes: assocTypes.rows, ownedElems: [], ownership: tagRecordsWithDefs(ownership.rows, &defTypeIdx, &defAllIdx), checked: (*root).checked, trailer: mergedTrailer, arena: nodes, shared: mergedShared } };
+    mergedSel = mergeSelectedBindings(cache, ephemeral, input, units, &taggedFns, &nodes);
+    if !mergedSel.ok { return failedLink(mergedSel.message); };
+    return Linked { ok: true, message: String::new(), program: FullProgram { defs: mergedDefs, types: tagRecordsWithDefs(types.rows, &defTypeIdx, &defAllIdx), functions: taggedFns, entry: entry, generics: tagRecordsWithDefs(generics.rows, &defTypeIdx, &defAllIdx), invariants: tagRecordsWithDefs(invariants.rows, &defTypeIdx, &defAllIdx), bounded: tagRecordsWithDefs(bounded.rows, &defFnIdx, &defAllIdx), boundedFacts: tagRecordsWithDefs(boundedFacts.rows, &defFnIdx, &defAllIdx), instances: tagRecordsWithDefs(instances.rows, &defAllIdx, &defAllIdx), ghostTypes: tagRecordsWithDefs(ghostTypes.rows, &defTypeIdx, &defAllIdx), ghostFns: tagRecordsWithDefs(ghostFns.rows, &defFnIdx, &defAllIdx), assocTypes: assocTypes.rows, ownedElems: [], ownership: tagRecordsWithDefs(ownership.rows, &defTypeIdx, &defAllIdx), checked: (*root).checked, trailer: mergedTrailer, arena: nodes, shared: mergedShared, selected: mergedSel.selected } };
 };

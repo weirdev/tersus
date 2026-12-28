@@ -1,0 +1,206 @@
+import std::core::types { Option };
+import std::set::set { HashSet };
+import data::ast::ast { AstNode, AstOptTermination, AstStatement, AstTermination };
+import data::codec::codec { Lifetime, Token, Type, wordKindName };
+import mir::abi::nativecalls { NativeMode };
+
+struct SelectedParam {
+    pub local: Int,
+    pub name: String,
+    pub ty: Type,
+    pub mode: NativeMode
+};
+impl Clone for SelectedParam { };
+
+struct SelectedParamBinding {
+    pub name: String,
+    pub param: Int
+};
+impl Clone for SelectedParamBinding { };
+
+// Standalone selected-import record carrying its own compacted AST arena.
+struct SelectedImport {
+    pub declaration: String,
+    pub params: List<SelectedParam>,
+    pub result: Type,
+    pub from: List<Int>,
+    pub writes: List<Int>,
+    pub bindings: List<SelectedParamBinding>,
+    pub arena: List<AstNode>,
+    pub requiresNode: Int,
+    pub ensuresNode: Int,
+    pub terminationNode: Int,
+    pub readsWorld: Bool,
+    pub readsInput: Bool
+};
+impl Clone for SelectedImport { };
+
+// Program-bound selected import whose contract/termination AST roots live in FullProgram.arena.
+struct SelectedBinding {
+    pub declaration: String,
+    pub params: List<SelectedParam>,
+    pub result: Type,
+    pub from: List<Int>,
+    pub writes: List<Int>,
+    pub bindings: List<SelectedParamBinding>,
+    pub requiresNode: Int,
+    pub ensuresNode: Int,
+    pub terminationNode: Int,
+    pub readsWorld: Bool,
+    pub readsInput: Bool
+};
+impl Clone for SelectedBinding { };
+
+fn selWordTok(text: String) -> Token ~ {
+    return Token { text: text, quoted: false };
+};
+
+fn sameNativeMode(a: &NativeMode, b: &NativeMode) -> Bool ~ {
+    if (*a) is NativeMode::Owned { return (*b) is NativeMode::Owned; };
+    if (*a) is NativeMode::Shared { return (*b) is NativeMode::Shared; };
+    return (*b) is NativeMode::Update;
+};
+
+fn isSelectedScalarType(ty: &Type) -> Bool ~ {
+    return (*ty) is Type::TInt || (*ty) is Type::TBool || (*ty) is Type::TByte || (*ty) is Type::TWord;
+};
+
+fn selectedScalarTokens(ty: &Type) -> List<Token> ~ {
+    if (*ty) is Type::TInt { return [selWordTok(String::fromStr("int"))]; };
+    if (*ty) is Type::TBool { return [selWordTok(String::fromStr("bool"))]; };
+    if (*ty) is Type::TByte { return [selWordTok(String::fromStr("byte"))]; };
+    if (*ty) is Type::TWord {
+        return [selWordTok(wordKindName(((*ty) as Type::TWord).kind).toString())];
+    };
+    return [];
+};
+
+fn selectedResultTokens(ty: &Type) -> List<Token> ~ {
+    if (*ty) is Type::TRef {
+        inner = Box::unbox(((*ty) as Type::TRef).inner);
+        out = [selWordTok(String::fromStr("ref"))];
+        for t in selectedScalarTokens(inner) { out.push(clone(t)); };
+        return out;
+    };
+    if (*ty) is Type::TMutRef {
+        inner = Box::unbox(((*ty) as Type::TMutRef).inner);
+        out = [selWordTok(String::fromStr("mutref"))];
+        for t in selectedScalarTokens(inner) { out.push(clone(t)); };
+        return out;
+    };
+    return selectedScalarTokens(ty);
+};
+
+fn selectedFnType(s: &SelectedBinding) -> Type ~ {
+    let args: List<Type> = [];
+    for p in &s.params {
+        if p.mode is NativeMode::Shared {
+            args.push(Type::TRef { inner: Box::new(clone(p.ty)), lt: Lifetime::LScoped });
+        } else if p.mode is NativeMode::Update {
+            args.push(Type::TMutRef { inner: Box::new(clone(p.ty)), lt: Lifetime::LScoped });
+        } else {
+            args.push(clone(p.ty));
+        };
+    };
+    return Type::TFn { args: args, ret: Box::new(clone(s.result)) };
+};
+
+fn selectedMayDiverge(arena: &List<AstNode>, s: &SelectedBinding) -> Bool ~ {
+    id = s.terminationNode;
+    if id < 0 || id >= size(arena) { return false; };
+    sNode = get(arena, id);
+    if !(sNode is AstNode::Statement) { return false; };
+    stmt = (sNode as AstNode::Statement).value;
+    if !(stmt is AstStatement::While) { return false; };
+    optId = (stmt as AstStatement::While).t;
+    if optId < 0 || optId >= size(arena) { return false; };
+    opt = get(arena, optId);
+    if !(opt is AstNode::OptTermination) { return false; };
+    term = (opt as AstNode::OptTermination).value;
+    if !(term is AstOptTermination::SomeTermination) { return false; };
+    tId = (term as AstOptTermination::SomeTermination).t;
+    if tId < 0 || tId >= size(arena) { return false; };
+    node = get(arena, tId);
+    if node is AstNode::Termination {
+        return (node as AstNode::Termination).value is AstTermination::MayDiverge;
+    };
+    return false;
+};
+
+fn validSelectedResult(params: &List<SelectedParam>, result: &Type, origins: &List<Int>) -> Bool ~ {
+    if !((*result) is Type::TRef) && !((*result) is Type::TMutRef) {
+        return isSelectedScalarType(result) && size(origins) = 0;
+    };
+    if size(origins) != 1 { return false; };
+    slot = get(origins, 0);
+    if slot < 0 || slot >= size(params) { return false; };
+    param = get(params, slot);
+    if (*result) is Type::TRef {
+        ref = (*result) as Type::TRef;
+        if !(ref.lt is Lifetime::LScoped) { return false; };
+        if !(param.mode is NativeMode::Shared) && !(param.mode is NativeMode::Update) { return false; };
+        return isSelectedScalarType(Box::unbox(ref.inner)) && Box::unbox(ref.inner) = param.ty;
+    };
+    if (*result) is Type::TMutRef {
+        ref = (*result) as Type::TMutRef;
+        if !(ref.lt is Lifetime::LScoped) { return false; };
+        if !(param.mode is NativeMode::Update) { return false; };
+        return isSelectedScalarType(Box::unbox(ref.inner)) && Box::unbox(ref.inner) = param.ty;
+    };
+    return false;
+};
+
+fn validSelectedBindingShape(s: &SelectedBinding) -> Bool ~ {
+    if size(&s.declaration.bytes) = 0 { return false; };
+    if s.readsInput && !s.readsWorld { return false; };
+    n = size(&s.params);
+    let seenLocals: HashSet<Int> = HashSet::new();
+    let seenNames: HashSet<String> = HashSet::new();
+    for p in &s.params {
+        if p.local <= 0 || seenLocals.contains(&p.local) { return false; };
+        if size(&p.name.bytes) = 0 || p.name.eqStr("return") || seenNames.contains(&p.name) { return false; };
+        if !isSelectedScalarType(&p.ty) { return false; };
+        seenLocals.insert(p.local);
+        seenNames.insert(clone(p.name));
+    };
+    if !validSelectedResult(&s.params, &s.result, &s.from) { return false; };
+    let seenWrites: HashSet<Int> = HashSet::new();
+    for slot in &s.writes {
+        if slot < 0 || slot >= n || !(get(&s.params, slot).mode is NativeMode::Update) || seenWrites.contains(&slot) {
+            return false;
+        };
+        seenWrites.insert(slot);
+    };
+    if size(&s.bindings) != n { return false; };
+    let seenSlots: HashSet<Int> = HashSet::new();
+    let seenBNames: HashSet<String> = HashSet::new();
+    for b in &s.bindings {
+        if b.param < 0 || b.param >= n || seenSlots.contains(&b.param) || seenBNames.contains(&b.name) { return false; };
+        if get(&s.params, b.param).name != b.name { return false; };
+        seenSlots.insert(b.param);
+        seenBNames.insert(clone(b.name));
+    };
+    return true;
+};
+
+fn validSelectedBinding(s: &SelectedBinding, arenaLen: Int) -> Bool ~ {
+    if !validSelectedBindingShape(s) { return false; };
+    if s.requiresNode < 0 || s.requiresNode >= arenaLen { return false; };
+    if s.ensuresNode < 0 || s.ensuresNode >= arenaLen { return false; };
+    if s.terminationNode < (0 - 1) || s.terminationNode >= arenaLen { return false; };
+    return true;
+};
+
+fn remapSelectedId(id: Int, map: &List<Int>) -> Int ~ {
+    if id < 0 { return 0 - 1; };
+    if id < size(map) { return get(map, id); };
+    return id;
+};
+
+fn remapSelectedBinding(sIn: SelectedBinding, map: &List<Int>) -> SelectedBinding ~ {
+    s = sIn;
+    s.requiresNode = remapSelectedId(s.requiresNode, map);
+    s.ensuresNode = remapSelectedId(s.ensuresNode, map);
+    s.terminationNode = if s.terminationNode >= 0 { remapSelectedId(s.terminationNode, map) } else { 0 - 1 };
+    return s;
+};
