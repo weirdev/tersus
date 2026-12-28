@@ -3,7 +3,7 @@ import data::codec::codec { ClosureMode, closureModeTag, isRegionParamName };
 import data::defs::defs { DefKind, LangItem, langItemRoleName };
 import data::meta::meta { opaqueTransferAttr };
 import elaborate::core { ctorInfoRef, genericRef, instanceFieldsIn, typeCtorsRef };
-import elaborate::state { St, StrPair, TyKind, argAt, argsLen, instanceName, isLifetimeKind, kindOf, nameOf, namedTyIn, normalizeTyIn, parameterOwner, projOwnerKey, protocolIs, rSystemIn, resolve, sameTy, traitHasSuperInState, tyRef, zonk };
+import elaborate::state { St, StrPair, TyKind, argAt, argsLen, indexIn, instanceName, isLifetimeKind, kindOf, nameOf, namedTyIn, normalizeTyIn, parameterOwner, projOwnerKey, protocolIs, rSystemIn, resolve, sameTy, traitHasSuperInState, tyRef, zonk };
 
 enum TransferNeed { Send, Sync, Both };
 impl Clone for TransferNeed { };
@@ -160,20 +160,7 @@ fn transferSeen(st: &St, seen: &List<(Int, TransferNeed)>, ty: Int, need: Transf
 };
 
 fn transferAttrs(st: &St, base: &String) -> (Bool, Bool) ~ {
-    ai = st.declAttrs.lookupIndex(base);
-    if ai < 0 { return (false, false); };
-    if ai >= st.declAttrs.size() { return (true, false); };
-    attrs = st.declAttrs.valueRefAt(ai);
-    shares = false;
-    for i in 0..size(attrs) {
-        if i < size(attrs) {
-            a = &get(*attrs, i);
-            name = &(*a).name;
-            if name.eqStr("notSend") || opaqueTransferAttr(name) { return (true, false); };
-            if name.eqStr("sharesInner") { shares = true; };
-        };
-    };
-    return (false, shares);
+    return transferAttrsRO(st, base, true);
 };
 
 fn transferFieldVerdict(st: &mut St, fields: &List<Int>, need: TransferNeed, seen: &mut List<(Int, TransferNeed)>, fuel: Int) -> TransferVerdict ~ {
@@ -269,4 +256,175 @@ fn transferFields(st: &mut St, ty: Int, base: &String) -> (Bool, List<Int>) writ
         };
     };
     return instanceFieldsIn(st, &params, &args, &fields);
+};
+
+fn transferAttrsRO(st: &St, base: &String, rejectOpaque: Bool) -> (Bool, Bool) ~ {
+    ai = st.declAttrs.lookupIndex(base);
+    if ai < 0 { return (false, false); };
+    if ai >= st.declAttrs.size() { return (true, false); };
+    attrs = st.declAttrs.valueRefAt(ai);
+    shares = false;
+    for i in 0..size(attrs) {
+        if i < size(attrs) {
+            a = &get(*attrs, i);
+            name = &(*a).name;
+            if name.eqStr("notSend") || (rejectOpaque && opaqueTransferAttr(name)) { return (true, false); };
+            if name.eqStr("sharesInner") { shares = true; };
+        };
+    };
+    return (false, shares);
+};
+
+fn transferArgsRO(st: &St, ty: Int, need: TransferNeed, sendBox: Bool, pNames: &List<String>, pArgs: &List<Int>, seen: &mut List<(Int, TransferNeed)>, fuel: Int) -> TransferVerdict ~ {
+    verdict = TransferVerdict::Proved;
+    for i in 0..argsLen(st, ty) {
+        a = argAt(st, ty, i);
+        sub = transferTypeRO(st, a, need, sendBox, pNames, pArgs, seen, fuel);
+        verdict = combineTransfer(verdict, sub);
+        if verdict = TransferVerdict::Refused { return verdict; };
+    };
+    return verdict;
+};
+
+fn transferFieldListRO(st: &St, fields: &List<Int>, need: TransferNeed, sendBox: Bool, pNames: &List<String>, pArgs: &List<Int>, seen: &mut List<(Int, TransferNeed)>, fuel: Int) -> TransferVerdict ~ {
+    verdict = TransferVerdict::Proved;
+    for i in 0..size(fields) {
+        if i < size(fields) {
+            sub = transferTypeRO(st, get(*fields, i), need, sendBox, pNames, pArgs, seen, fuel);
+            verdict = combineTransfer(verdict, sub);
+            if verdict = TransferVerdict::Refused { return verdict; };
+        };
+    };
+    return verdict;
+};
+
+fn transferNamedRO(st: &St, ty: Int, base: &String, need: TransferNeed, sendBox: Bool, pNames: &List<String>, pArgs: &List<Int>, seen: &mut List<(Int, TransferNeed)>, fuel: Int) -> TransferVerdict ~ {
+    if ty >= 0 && transferSeen(st, seen, ty, need) { return TransferVerdict::Proved; };
+    if ty >= 0 { seen.push((ty, need)); };
+    (refuse, shares) = transferAttrsRO(st, base, sendBox || need != TransferNeed::Send);
+    if refuse { return TransferVerdict::Refused; };
+    fieldNeed = if shares { fractionalTransferNeed() } else { need };
+    argNeed = if hasStorageLangItem(st, base, LangItem::CellPerm) { fractionalTransferNeed() } else { fieldNeed };
+    if hasStorageLangItem(st, base, LangItem::RawCell) && need = TransferNeed::Sync { return TransferVerdict::Refused; };
+    verdict = if ty >= 0 { transferArgsRO(st, ty, argNeed, sendBox, pNames, pArgs, seen, fuel) } else { TransferVerdict::Proved };
+    if verdict = TransferVerdict::Refused { return verdict; };
+    name = if ty >= 0 { instanceName(st, ty) } else { clone(*base) };
+    ctors = typeCtorsRef(st, &name);
+    if ctors is Option::Some {
+        (complete, concrete) = transferConcreteFields(st, (ctors as Option::Some).value);
+        if complete {
+            let emptyS: List<String> = [];
+            let emptyI: List<Int> = [];
+            sub = transferFieldListRO(st, &concrete, fieldNeed, sendBox, &emptyS, &emptyI, seen, fuel);
+            return combineTransfer(verdict, sub);
+        };
+    };
+    gen = genericRef(st, base);
+    if !(gen is Option::Some) {
+        return if sendBox { TransferVerdict::Refused } else { TransferVerdict::Deferred };
+    };
+    g = (gen as Option::Some).value;
+    let subArgs: List<Int> = [];
+    if ty >= 0 {
+        for i in 0..argsLen(st, ty) { subArgs.push(argAt(st, ty, i)); };
+    };
+    if (*g).isEnum {
+        if size(&(*g).variantNames) != size(&(*g).variantFieldTypes) {
+            return if sendBox { TransferVerdict::Refused } else { TransferVerdict::Deferred };
+        };
+        for vi in 0..size(&(*g).variantFieldTypes) {
+            if vi < size(&(*g).variantFieldTypes) {
+                vFields = &get((*g).variantFieldTypes, vi);
+                subV = transferFieldListRO(st, vFields, fieldNeed, sendBox, &(*g).params, &subArgs, seen, fuel);
+                verdict = combineTransfer(verdict, subV);
+                if verdict = TransferVerdict::Refused { return verdict; };
+            };
+        };
+        return verdict;
+    };
+    subF = transferFieldListRO(st, &(*g).types, fieldNeed, sendBox, &(*g).params, &subArgs, seen, fuel);
+    return combineTransfer(verdict, subF);
+};
+
+fn transferBoundVerdict(st: &St, key: &String, need: TransferNeed) -> TransferVerdict ~ {
+    if hasTransferBound(st, key, need) { return TransferVerdict::Proved; };
+    return TransferVerdict::Deferred;
+};
+
+fn transferTypeRORoot(st: &St, t: Int, need: TransferNeed, sendBox: Bool, seen: &mut List<(Int, TransferNeed)>, fuel: Int) -> TransferVerdict ~ {
+    let emptyS: List<String> = [];
+    let emptyI: List<Int> = [];
+    return transferTypeRO(st, t, need, sendBox, &emptyS, &emptyI, seen, fuel);
+};
+
+fn transferTypeRO(st: &St, t: Int, need: TransferNeed, sendBox: Bool, pNames: &List<String>, pArgs: &List<Int>, seen: &mut List<(Int, TransferNeed)>, fuel: Int) -> TransferVerdict ~ {
+    if fuel <= 0 { return TransferVerdict::Refused; };
+    if need = TransferNeed::Both {
+        owned = transferTypeRO(st, t, TransferNeed::Send, sendBox, pNames, pArgs, seen, fuel - 1);
+        if owned = TransferVerdict::Refused { return owned; };
+        shared = transferTypeRO(st, t, TransferNeed::Sync, sendBox, pNames, pArgs, seen, fuel - 1);
+        return combineTransfer(owned, shared);
+    };
+    r = resolve(st, t);
+    k = kindOf(st, r);
+    if isLifetimeKind(k) || k = TyKind::SizeConst || k = TyKind::SizeParam || k = TyKind::RegionSystem {
+        return TransferVerdict::Proved;
+    };
+    match k {
+        TyKind::Int | TyKind::Byte | TyKind::Bool | TyKind::Word | TyKind::Float | TyKind::Fn => { return TransferVerdict::Proved; },
+        TyKind::Var | TyKind::RegionVar | TyKind::SizeVar | TyKind::SizeAssoc => { return TransferVerdict::Deferred; },
+        TyKind::RegionParam => {
+            if size(pNames) > 0 {
+                rName = nameOf(st, r);
+                ri = indexIn(pNames, &rName);
+                if ri >= 0 {
+                    if ri < size(pArgs) { return transferTypeRORoot(st, get(*pArgs, ri), need, sendBox, seen, fuel - 1); };
+                    if ri = size(pArgs) && isRegionParamName(&rName) { return TransferVerdict::Proved; };
+                };
+            };
+            return TransferVerdict::Deferred;
+        },
+        TyKind::Param => {
+            key = nameOf(st, r);
+            pi = indexIn(pNames, &key);
+            if pi >= 0 && pi < size(pArgs) { return transferTypeRORoot(st, get(*pArgs, pi), need, sendBox, seen, fuel - 1); };
+            return transferBoundVerdict(st, &key, need);
+        },
+        TyKind::Proj => {
+            key = projOwnerKey(st, r);
+            return transferBoundVerdict(st, &key, need);
+        },
+        TyKind::Closure => {
+            if !sendBox && need = TransferNeed::Send { return TransferVerdict::Proved; };
+            tr = tyRef(st, r);
+            if !(tr is Option::Some) { return TransferVerdict::Refused; };
+            return closureTransferVerdict((*(tr as Option::Some).value).n = closureModeTag(ClosureMode::SendOnce), need);
+        },
+        TyKind::Ref => {
+            return transferTypeRO(st, argAt(st, r, 0), sharedTransferNeed(), sendBox, pNames, pArgs, seen, fuel - 1);
+        },
+        TyKind::Addr | TyKind::Block => { return transferArgsRO(st, r, fractionalTransferNeed(), sendBox, pNames, pArgs, seen, fuel - 1); },
+        TyKind::Tuple | TyKind::Array | TyKind::Uninit | TyKind::Forall => { return transferArgsRO(st, r, need, sendBox, pNames, pArgs, seen, fuel - 1); },
+        TyKind::Variant => {
+            variant = nameOf(st, r);
+            info = ctorInfoRef(st, &variant);
+            if !(info is Option::Some) { return TransferVerdict::Refused; };
+            ctor = (info as Option::Some).value;
+            if (*ctor).ownerTy >= 0 {
+                return transferTypeRO(st, (*ctor).ownerTy, need, sendBox, pNames, pArgs, seen, fuel - 1);
+            };
+            return transferNamedRO(st, 0 - 1, &(*ctor).owner, need, sendBox, pNames, pArgs, seen, fuel - 1);
+        },
+        TyKind::Named => {
+            base = nameOf(st, r);
+            if base.eqStr("Self") { return transferBoundVerdict(st, &base, need); };
+            return transferNamedRO(st, r, &base, need, sendBox, pNames, pArgs, seen, fuel - 1);
+        },
+        _ => { return TransferVerdict::Refused; },
+    };
+};
+
+fn evaluateTransferReadOnly(st: &St, t: Int, need: TransferNeed, sendBox: Bool, fuel: Int) -> TransferVerdict ~ {
+    let seen: List<(Int, TransferNeed)> = [];
+    return transferTypeRORoot(st, t, need, sendBox, &mut seen, fuel);
 };
