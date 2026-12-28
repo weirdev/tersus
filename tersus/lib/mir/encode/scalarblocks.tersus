@@ -1,5 +1,6 @@
 import std::core::types { Option };
 import std::map::map { HashMap };
+import std::multimap::multimap { MultiMap };
 import std::set::set { HashSet };
 
 import data::ast::ast { AstNode, AstValidation, AstBuiltin, AstValue };
@@ -52,7 +53,7 @@ import mir::analysis::types { TypeDeclInfo, TypeTable, baseNameOf, listElement }
 import mir::encode::analysis {
     aliasingOfWithConflicted, candidateModelled, candidatePlaces,
     definitelyAssigned, intListHas, invariantParents, loopRegions,
-    predecessorEdges, pushIntMapEntry, resolveRef, swapRefRootTok, validationLivenessWithFlag
+    predecessorEdges, resolveRef, swapRefRootTok, validationLivenessWithFlag
 };
 import mir::encode::calls {
     TermInfo, applyIndexInstances, callProof, dedupOperands, entryVariantSteps, proofIndexes
@@ -2381,12 +2382,12 @@ fn fnUsesAddrAlgebra(penv: &ProgramEnv, physical: Bool, info: &FnInfo) -> Bool ~
     };
     return false;
 };
-fn recipePredecessors(info: &FnInfo) -> HashMap<Int, List<Int>> ~ {
-    let incoming: HashMap<Int, List<Int>> = HashMap::new();
-    incoming.insert(0, [-1]);
+fn recipePredecessors(info: &FnInfo) -> MultiMap<Int, Int> ~ {
+    let incoming: MultiMap<Int, Int> = MultiMap::withCapacity(size(&info.blocks) + 1);
+    d0 = incoming.insert(0, 0 - 1);
     for block in &info.blocks {
         term = blockTermLine(block);
-        for id in termSuccessors(&term) { d = pushIntMapEntry(&mut incoming, id, block.id); };
+        for id in termSuccessors(&term) { d = incoming.insert(id, block.id); };
     };
     return incoming;
 };
@@ -2417,6 +2418,29 @@ fn incomingRecipes(preds: &List<Int>, outgoing: &HashMap<Int, List<LambdaInfo>>)
     };
     return common;
 };
+fn incomingRecipesFromMap(incoming: &MultiMap<Int, Int>, blockId: Int, outgoing: &HashMap<Int, List<LambdaInfo>>) -> List<LambdaInfo> ~ {
+    let empty: List<LambdaInfo> = [];
+    let common: List<LambdaInfo> = [];
+    firstEdge = true;
+    cur = incoming.headIndex(&blockId);
+    while cur >= 0 && cur < incoming.totalValues() ~ {
+        predId = *incoming.valueRefAt(cur);
+        registered = outgoing.lookupRefOr(&predId, &empty);
+        if firstEdge {
+            common = clone(*registered);
+            firstEdge = false;
+        } else {
+            next = [];
+            for info in &common {
+                if hasRecipe(registered, info.registration) { next.push(clone(info)); };
+            };
+            common = next;
+        };
+        if size(&common) <= 0 { return []; };
+        cur = incoming.nextIndex(cur);
+    };
+    return common;
+};
 
 fn replaySafeRecipe(info: &LambdaInfo, writtenSlots: &List<Int>, firstTemp: Int, nextTemp: Int) -> Bool ~ {
     for capture in &info.captures {
@@ -2430,11 +2454,14 @@ fn replaySafeRecipe(info: &LambdaInfo, writtenSlots: &List<Int>, firstTemp: Int,
     return true;
 };
 
-fn closedReplayPreds(preds: &List<Int>, region: &HashSet<Int>) -> Bool ~ {
+fn closedReplayPreds(incoming: &MultiMap<Int, Int>, blockId: Int, region: &HashSet<Int>) -> Bool ~ {
     hasPred = false;
-    for id in preds {
+    cur = incoming.headIndex(&blockId);
+    while cur >= 0 && cur < incoming.totalValues() ~ {
         hasPred = true;
+        id = *incoming.valueRefAt(cur);
         if !region.contains(&id) { return false; };
+        cur = incoming.nextIndex(cur);
     };
     return hasPred;
 };
@@ -2452,19 +2479,24 @@ fn directRecipeExit(header: &FullBlock, spec: &LoopInfo, region: &HashSet<Int>) 
     if exit < 0 || region.contains(&exit) { return -1; };
     return exit;
 };
-fn childReplayEntry(preds: &List<Int>, parent: &HashSet<Int>, header: Int, latch: Int) -> Int ~ {
-    if size(preds) != 2 { return -1; };
+fn childReplayEntry(incoming: &MultiMap<Int, Int>, parent: &HashSet<Int>, header: Int, latch: Int) -> Int ~ {
+    count = 0;
     entry = -1;
     back = false;
-    for id in preds {
+    cur = incoming.headIndex(&header);
+    while cur >= 0 && cur < incoming.totalValues() ~ {
+        count = count +| 1;
+        id = *incoming.valueRefAt(cur);
         if id = latch { back = true; }
         else if id >= 0 && id != header && parent.contains(&id) { entry = id; };
+        cur = incoming.nextIndex(cur);
     };
+    if count != 2 { return -1; };
     return if back { entry } else { -1 };
 };
 
 // A contained direct child can only replay the already-proven parent copies.
-fn containedRecipeChild(ctx: &ScalarContext, info: &FnInfo, block: &FullBlock, parent: &HashSet<Int>, incoming: &HashMap<Int, List<Int>>, lp: Int) -> Bool ~ {
+fn containedRecipeChild(ctx: &ScalarContext, info: &FnInfo, block: &FullBlock, parent: &HashSet<Int>, incoming: &MultiMap<Int, Int>, lp: Int) -> Bool ~ {
     if lp < 0 || lp >= size(&info.loops) { return false; };
     spec = &get(info.loops, lp);
     childPos = ctx.regions.lookupIndex(&block.id);
@@ -2475,9 +2507,8 @@ fn containedRecipeChild(ctx: &ScalarContext, info: &FnInfo, block: &FullBlock, p
     if !parent.contains(&bodyId) || loopIndexAt(info, bodyId) >= 0 { return false; };
     exit = fastLoopHeaderExit(ctx, info, spec, block);
     if exit < 0 || child.contains(&exit) || !parent.contains(&exit) { return false; };
-    let none: List<Int> = [];
-    if !onlyRecipePredecessor(incoming.lookupRefOr(&bodyId, &none), block.id) { return false; };
-    entry = childReplayEntry(incoming.lookupRefOr(&block.id, &none), parent, block.id, bodyId);
+    if !onlyRecipePredecessor(incoming, bodyId, block.id) { return false; };
+    entry = childReplayEntry(incoming, parent, block.id, bodyId);
     if entry < 0 { return false; };
     pos = blockIndexById(info, bodyId);
     if pos < 0 || pos >= size(&info.blocks) { return false; };
@@ -2486,9 +2517,8 @@ fn containedRecipeChild(ctx: &ScalarContext, info: &FnInfo, block: &FullBlock, p
 };
 
 // Closure, rather than predecessor visitation order, proves replay entry.
-fn closedRecipeReplay(ctx: &ScalarContext, info: &FnInfo, header: Int, region: &HashSet<Int>, incoming: &HashMap<Int, List<Int>>, allowChild: Bool) -> Bool ~ {
+fn closedRecipeReplay(ctx: &ScalarContext, info: &FnInfo, header: Int, region: &HashSet<Int>, incoming: &MultiMap<Int, Int>, allowChild: Bool) -> Bool ~ {
     if region.size() > 64 { return false; };
-    let noPreds: List<Int> = [];
     seenMembers = 0;
     seenHeader = false;
     seenChild = false;
@@ -2499,7 +2529,7 @@ fn closedRecipeReplay(ctx: &ScalarContext, info: &FnInfo, header: Int, region: &
             if id = header {
                 seenHeader = true;
             } else {
-                if !seenHeader || !closedReplayPreds(incoming.lookupRefOr(&id, &noPreds), region) { return false; };
+                if !seenHeader || !closedReplayPreds(incoming, id, region) { return false; };
                 child = loopIndexAt(info, id);
                 if child >= 0 {
                     if !allowChild || seenChild || !containedRecipeChild(ctx, info, block, region, incoming, child) { return false; };
@@ -2515,11 +2545,12 @@ struct RecipeReplay { pub recipes: List<LambdaInfo>, pub members: List<Int> };
 fn noRecipeReplay() -> RecipeReplay ~ { return RecipeReplay { recipes: [], members: [] }; };
 
 fn replayEntryRecipes(
-    ctx: &ScalarContext, info: &FnInfo, header: &FullBlock, preds: &List<Int>,
-    incoming: &HashMap<Int, List<Int>>, outgoing: &HashMap<Int, List<LambdaInfo>>,
+    ctx: &ScalarContext, info: &FnInfo, header: &FullBlock,
+    incoming: &MultiMap<Int, Int>, outgoing: &HashMap<Int, List<LambdaInfo>>,
     firstTemp: Int, nextTemp: Int, condition: &Option<CondCfgInfo>
 ) -> RecipeReplay ~ {
-    if size(preds) < 2 || ctx.lifetimes.enabled { return noRecipeReplay(); };
+    headCur = incoming.headIndex(&header.id);
+    if headCur < 0 || incoming.nextIndex(headCur) < 0 || ctx.lifetimes.enabled { return noRecipeReplay(); };
     lp = loopIndexAt(info, header.id);
     if lp < 0 || lp >= size(&info.loops) { return noRecipeReplay(); };
     r = ctx.regions.lookupIndex(&header.id);
@@ -2538,7 +2569,9 @@ fn replayEntryRecipes(
     if !closedRecipeReplay(ctx, info, header.id, &region, incoming, condition is Option::None) { return noRecipeReplay(); };
     entries = [];
     hasLatch = false;
-    for id in preds {
+    cur = headCur;
+    while cur >= 0 && cur < incoming.totalValues() ~ {
+        id = *incoming.valueRefAt(cur);
         if region.contains(&id) {
             if id = header.id { return noRecipeReplay(); };
             hasLatch = true;
@@ -2546,6 +2579,7 @@ fn replayEntryRecipes(
             if !outgoing.contains(&id) { return noRecipeReplay(); };
             entries.push(id);
         };
+        cur = incoming.nextIndex(cur);
     };
     if !hasLatch || size(&entries) = 0 { return noRecipeReplay(); };
     common = incomingRecipes(&entries, outgoing);
@@ -2691,10 +2725,11 @@ fn selectRecipeCondition(ctx: &ScalarContext, info: &FnInfo, block: &FullBlock) 
     return Option::Some { value: analyzeLoopConditionCfg(&ctx.guardGraph, spec, region) };
 };
 
-fn onlyRecipePredecessor(preds: &List<Int>, expected: Int) -> Bool ~ {
-    if size(preds) != 1 { return false; };
-    for id in preds { if id != expected { return false; }; };
-    return true;
+fn onlyRecipePredecessor(incoming: &MultiMap<Int, Int>, blockId: Int, expected: Int) -> Bool ~ {
+    cur = incoming.headIndex(&blockId);
+    if cur < 0 { return false; };
+    if *incoming.valueRefAt(cur) != expected { return false; };
+    return incoming.nextIndex(cur) < 0;
 };
 
 fn localIs(v: ValueRef, local: Int) -> Bool ~ {
@@ -2719,15 +2754,14 @@ fn isCallRecipe(info: &LambdaInfo, dest: Int, steps: &List<EncStep>) -> Bool ~ {
 struct GuardRecipeEdge { pub target: Int, pub recipes: List<LambdaInfo> };
 fn noGuardRecipes() -> GuardRecipeEdge ~ { return GuardRecipeEdge { target: -1, recipes: [] }; };
 // Do not publish the relocated test's copies on the proof header's edges.
-fn guardRecipeEdge(info: &FnInfo, block: &FullBlock, cfg: &CondCfgInfo, incoming: &HashMap<Int, List<Int>>, emitted: &List<EncBlock>, recipes: &List<LambdaInfo>, testId: Int, firstNew: Int) -> GuardRecipeEdge ~ {
+fn guardRecipeEdge(info: &FnInfo, block: &FullBlock, cfg: &CondCfgInfo, incoming: &MultiMap<Int, Int>, emitted: &List<EncBlock>, recipes: &List<LambdaInfo>, testId: Int, firstNew: Int) -> GuardRecipeEdge ~ {
     if !(*cfg).ok || size(recipes) <= 0 { return noGuardRecipes(); };
     term = blockTermLine(block);
     call = parseCallTerm(&term);
     target = call.nextBlock;
     if !call.isCall || !call.isDirectFn || target = block.id || loopIndexAt(info, target) >= 0 { return noGuardRecipes(); };
     if !intListHas(&(*cfg).condBlocks, target) { return noGuardRecipes(); };
-    let noPreds: List<Int> = [];
-    if !onlyRecipePredecessor(incoming.lookupRefOr(&target, &noPreds), block.id) { return noGuardRecipes(); };
+    if !onlyRecipePredecessor(incoming, target, block.id) { return noGuardRecipes(); };
     n = size(emitted);
     if n <= 0 { return noGuardRecipes(); };
     blk = &get(*emitted, n - 1);
@@ -2753,22 +2787,20 @@ fn appendRecipeBlocks(penv: &ProgramEnv, ctx: &ScalarContext, info: &FnInfo, ter
     let replayed: HashMap<Int, List<LambdaInfo>> = HashMap::new();
     let guardIncoming: HashMap<Int, List<LambdaInfo>> = HashMap::new();
     let noRecipes: List<LambdaInfo> = [];
-    let incoming: HashMap<Int, List<Int>> = HashMap::new();
+    let incoming: MultiMap<Int, Int> = MultiMap::new();
     initial = mem::replace(&mut acc.state.lambdas, []);
     if size(&initial) > 0 {
         initialRecipes = emittedLastRecipes(initial, &acc.blocks, acc.state.programLocalLimit);
         outgoing.insert(-1, initialRecipes);
         incoming = recipePredecessors(info);
     };
-    let noPreds: List<Int> = [];
     for block in &info.blocks {
         id = block.id;
         condition = selectRecipeCondition(ctx, info, block);
-        if incoming.size() > 0 {
-            preds = incoming.lookupRefOr(&id, &noPreds);
-            next = withReplayRecipes(incomingRecipes(preds, &outgoing), replayed.lookupRefOr(&id, &noRecipes));
+        if incoming.totalValues() > 0 {
+            next = withReplayRecipes(incomingRecipesFromMap(&incoming, id, &outgoing), replayed.lookupRefOr(&id, &noRecipes));
             if size(&next) = 0 {
-                replay = replayEntryRecipes(ctx, info, block, preds, &incoming, &outgoing, acc.state.programLocalLimit, acc.state.nextTempLocal, &condition);
+                replay = replayEntryRecipes(ctx, info, block, &incoming, &outgoing, acc.state.programLocalLimit, acc.state.nextTempLocal, &condition);
                 if size(&replay.recipes) > 0 {
                     d0 = storeReplayMembers(&mut replayed, id, &replay.members, &replay.recipes);
                     d1 = protectRecipeCopies(&mut replaySnapshots, &replay.recipes);
@@ -2784,7 +2816,7 @@ fn appendRecipeBlocks(penv: &ProgramEnv, ctx: &ScalarContext, info: &FnInfo, ter
         recipes = mem::replace(&mut acc.state.lambdas, []);
         if size(&recipes) > 0 {
             retained = emittedLastRecipes(recipes, &acc.blocks, firstNew);
-            if incoming.size() = 0 { incoming = recipePredecessors(info); };
+            if incoming.totalValues() = 0 { incoming = recipePredecessors(info); };
             relocated = condition is Option::Some;
             if condition is Option::Some {
                 cfg = &((condition as Option::Some).value);

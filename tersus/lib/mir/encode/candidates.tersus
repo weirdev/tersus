@@ -1,5 +1,5 @@
 import std::core::types { Option };
-import std::map::map { HashMap };
+import std::map::map { HashMap, findEntryMap };
 import std::set::set { HashSet };
 
 import data::codec::codec { Token, utf8Point, parseInt, pushIntDigits };
@@ -135,20 +135,24 @@ fn candidateUpdatesDescribed(storage: &StorageInfo, table: &TypeTable, fnInfo: &
     for i in 0..size(&callee.params) {
         if i >= size(args) { return true; };
         param = get(&callee.params, i);
-        if intListHas(&callee.mutBorrowed, param) && callee.locals.contains(&param) {
-            decl = callee.locals.lookupRef(&param);
+        if intListHas(&callee.mutBorrowed, param) {
+            cIdx = callee.locals.lookupIndex(&param);
+            if cIdx >= 0 {
+                decl = callee.locals.valueRefAt(cIdx);
             inner = unref(&(*decl).ty);
             if size(&callee.typeParams) > 0 {
                 argLoc = operandLocalTok(get(args, i));
                 if argLoc is Option::Some {
                     al = (argLoc as Option::Some).value;
-                    if fnInfo.locals.contains(&al) {
-                        inner = unref(&(*fnInfo.locals.lookupRef(&al)).ty);
+                        alIdx = fnInfo.locals.lookupIndex(&al);
+                        if alIdx >= 0 {
+                            inner = unref(&(*fnInfo.locals.valueRefAt(alIdx)).ty);
                     };
                 };
             };
             if typeContainsReferences(storage, table, &inner) && !referenceLeaves(storage, table, &inner).ok { return false; };
         };
+    };
     };
     return true;
 };
@@ -226,14 +230,13 @@ fn unstableIndexLocals(fnInfo: &FnInfo) -> HashSet<Int> ~ {
                 row = get(&blk.lines, i);
                 if wordIs(row, 0, "assign") {
                     dest = integerAt(row, 1).unwrapOr(0);
-                    if inLoop || HashSet::contains(&seen, &dest) { unstable.insert(dest); };
-                    seen.insert(dest);
+                    wasNew = seen.insert(dest);
+                    if inLoop || !wasNew { unstable.insert(dest); };
                 };
             };
             call = parseCallTerm(get(&blk.lines, n - 1));
             if call.isCall {
-                if HashSet::contains(&seen, &call.dest) { unstable.insert(call.dest); };
-                seen.insert(call.dest);
+                if !seen.insert(call.dest) { unstable.insert(call.dest); };
             };
         };
     };
@@ -543,8 +546,9 @@ fn candidateSeed(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo, held
     for param in &held.params { private.push(param.localId); };
     places = emptyCandidatePlaces();
     for param in &fnInfo.params {
-        if !fnInfo.locals.contains(param) { return CandidatePassResult { ok: false, places: emptyCandidatePlaces() }; };
-        decl = fnInfo.locals.lookupRef(param);
+        pIdx = fnInfo.locals.lookupIndex(&param);
+        if pIdx < 0 { return CandidatePassResult { ok: false, places: emptyCandidatePlaces() }; };
+        decl = fnInfo.locals.valueRefAt(pIdx);
         if referenceType(&(*decl).ty) {
             places.targets.insert(param, [CandidatePoint { root: param, known: false, path: [] }]);
         };
@@ -598,9 +602,11 @@ fn candidateBounded(fnInfo: &FnInfo, places: &CandidatePlacesState, source: Int)
 };
 struct CandidateSource { pub localId: Int, pub scalarIdentity: Bool, pub ownedByValue: Bool };
 fn candidateScalarIdentity(callee: &FnInfo, param: Int) -> Bool ~ {
-    if !callee.hasReturn || !referenceType(&callee.retType) || !callee.locals.contains(&param) { return false; };
+    if !callee.hasReturn || !referenceType(&callee.retType) { return false; };
+    pIdx = callee.locals.lookupIndex(&param);
+    if pIdx < 0 { return false; };
     result = unref(&callee.retType);
-    decl = callee.locals.lookupRef(&param);
+    decl = callee.locals.valueRefAt(pIdx);
     return scalarType(&result) && sameTokens(&result, unref(&(*decl).ty));
 };
 fn candidateSources(callee: &FnInfo, args: &List<List<Token>>) -> List<CandidateSource> ~ {
@@ -619,8 +625,10 @@ fn candidateSources(callee: &FnInfo, args: &List<List<Token>>) -> List<Candidate
     return sources;
 };
 fn candidatePlaceType(table: &TypeTable, fnInfo: &FnInfo, place: &CandidatePoint) -> Option<List<Token>> ~ {
-    if !place.known || !fnInfo.locals.contains(&place.root) { return Option::None; };
-    decl = fnInfo.locals.lookupRef(&place.root);
+    if !place.known { return Option::None; };
+    rIdx = fnInfo.locals.lookupIndex(&place.root);
+    if rIdx < 0 { return Option::None; };
+    decl = fnInfo.locals.valueRefAt(rIdx);
     current = unref(&(*decl).ty);
     for step in &place.path {
         match step {
@@ -717,8 +725,7 @@ fn candidateCallUnknown(fnInfo: &FnInfo, places: &CandidatePlacesState, args: &L
         if (source is Option::Some) {
             bounded = candidateBounded(fnInfo, places, (source as Option::Some).value);
             for point in &bounded {
-                if !HashSet::contains(&roots, &point.root) {
-                    roots.insert(point.root);
+                if roots.insert(point.root) {
                     points.push(CandidatePoint { root: point.root, known: false, path: [] });
                 };
             };
@@ -795,11 +802,13 @@ fn typeMayContainTargetGo(storage: &StorageInfo, table: &TypeTable, seen: List<S
     if wordIs(ty, 0, "named") {
         inst = instanceNameAt(ty, 0);
         base = textAt(ty, 1);
-        key = clone(inst);
-        if !table.decls.contains(&key) && table.decls.contains(&base) { key = clone(base); };
-        di = table.decls.lookupIndex(&key);
+        di = table.decls.lookupIndex(&inst);
         if di >= 0 {
-            return enumMayContainTarget(storage, table, seen, depth, &key, table.decls.valueRefAt(di), targetKey);
+            return enumMayContainTarget(storage, table, seen, depth, &inst, table.decls.valueRefAt(di), targetKey);
+        };
+        di = table.decls.lookupIndex(&base);
+        if di >= 0 {
+            return enumMayContainTarget(storage, table, seen, depth, &base, table.decls.valueRefAt(di), targetKey);
         };
         return true;
     };
@@ -814,14 +823,17 @@ fn candidateUnknownForLeaf(storage: &StorageInfo, table: &TypeTable, fnInfo: &Fn
         pt = &get(unknown, pi);
         if (*pt).root = ownerRoot {
             out.push(clone(*pt));
-        } else if fnInfo.locals.contains(&(*pt).root) {
-            rTy = unref(&(*fnInfo.locals.lookupRef(&(*pt).root)).ty);
+        } else {
+            rIdx = fnInfo.locals.lookupIndex(&(*pt).root);
+            if rIdx >= 0 {
+                rTy = unref(&(*fnInfo.locals.valueRefAt(rIdx)).ty);
             if typeMayContainTargetGo(storage, table, [], 0, &rTy, &targetKey) {
                 out.push(clone(*pt));
             };
         } else {
             out.push(clone(*pt));
         };
+    };
     };
     return out;
 };
@@ -969,19 +981,25 @@ fn buildCalleeMutSummaries(
                             for i in 0..size(&(*callee).params) {
                                 if i < size(&call.args) {
                                     param = get(&(*callee).params, i);
-                                    if param >= 0 && param < 1000000000 && intListHas(&(*callee).mutBorrowed, param) && (*callee).locals.contains(&param) {
+                                    if param >= 0 && param < 1000000000 && intListHas(&(*callee).mutBorrowed, param) {
+                                        pIdx = (*callee).locals.lookupIndex(&param);
+                                        if pIdx >= 0 {
                                         key = calleeParamMutKey(fi, param);
-                                        if !summaries.contains(&key) {
+                                            if findEntryMap(&summaries, &key) < 0 {
                                             source = operandLocalTok(get(&call.args, i));
                                             if source is Option::Some {
-                                                decl = (*callee).locals.lookupRef(&param);
+                                                    decl = (*callee).locals.valueRefAt(pIdx);
                                                 ty = unref(&(*decl).ty);
                                                 sv = (source as Option::Some).value;
-                                                if size(&(*callee).typeParams) > 0 && fnInfo.locals.contains(&sv) {
-                                                    ty = unref(&(*fnInfo.locals.lookupRef(&sv)).ty);
+                                                    if size(&(*callee).typeParams) > 0 {
+                                                        svIdx = fnInfo.locals.lookupIndex(&sv);
+                                                        if svIdx >= 0 {
+                                                            ty = unref(&(*fnInfo.locals.valueRefAt(svIdx)).ty);
+                                                        };
                                                 };
                                                 if typeContainsReferences(storage, table, &ty) {
-                                                    summaries.insert(key, computeCalleeParamMutSummary(callee, param));
+                                                        summaries.insertAbsent(key, computeCalleeParamMutSummary(callee, param));
+                                                    };
                                                 };
                                             };
                                         };
@@ -1035,14 +1053,19 @@ fn candidateInvalidateParam(
     unknown: &List<CandidatePoint>,
     mutSummaries: &HashMap<Int, CalleeParamMutSummary>
 ) -> CandidatePlacesState ~ {
-    if !intListHas(&callee.mutBorrowed, param) || !callee.locals.contains(&param) { return state; };
+    if !intListHas(&callee.mutBorrowed, param) { return state; };
+    pIdx = callee.locals.lookupIndex(&param);
+    if pIdx < 0 { return state; };
     source = operandLocalTok(arg);
     if (source is Option::None) { return state; };
-    decl = callee.locals.lookupRef(&param);
+    decl = callee.locals.valueRefAt(pIdx);
     ty = unref(&(*decl).ty);
     sv = (source as Option::Some).value;
-    if size(&callee.typeParams) > 0 && fnInfo.locals.contains(&sv) {
-        ty = unref(&(*fnInfo.locals.lookupRef(&sv)).ty);
+    if size(&callee.typeParams) > 0 {
+        svIdx = fnInfo.locals.lookupIndex(&sv);
+        if svIdx >= 0 {
+            ty = unref(&(*fnInfo.locals.valueRefAt(svIdx)).ty);
+        };
     };
     if !typeContainsReferences(storage, table, &ty) { return state; };
     leaves = referenceLeaves(storage, table, &ty);
@@ -1058,6 +1081,16 @@ fn candidateInvalidateParam(
     fallback = computeCalleeParamMutSummary(callee, param);
     return candidateInvalidateParamWithSummary(storage, table, fnInfo, state, &roots, &leaves.leaves, unknown, &fallback);
 };
+fn bumpCandCount(m: &mut HashMap<Int, Int>, k: Int) -> Int ~ {
+    idx = findEntryMap(m, &k);
+    if idx >= 0 {
+        vRef = (*m).valueMutAt(idx);
+        *vRef = *vRef +| 1;
+    } else {
+        (*m).insertAbsent(k, 1);
+    };
+    return 0;
+};
 fn calleeReturnsWholeMutHolderFromParam0(
     storage: &StorageInfo,
     table: &TypeTable,
@@ -1068,7 +1101,9 @@ fn calleeReturnsWholeMutHolderFromParam0(
     if !callee.hasReturn || referenceType(&callee.retType) { return false; };
     if size(&callee.params) = 0 || size(&callee.fromLocals) != 1 { return false; };
     p0 = get(&callee.params, 0);
-    if get(&callee.fromLocals, 0) != p0 || !callee.locals.contains(&p0) { return false; };
+    if get(&callee.fromLocals, 0) != p0 { return false; };
+    p0Idx = callee.locals.lookupIndex(&p0);
+    if p0Idx < 0 { return false; };
     retLeaves = referenceLeaves(storage, table, &callee.retType);
     if !retLeaves.ok || size(&retLeaves.leaves) = 0 { return false; };
     lf0 = get(&retLeaves.leaves, 0);
@@ -1077,7 +1112,7 @@ fn calleeReturnsWholeMutHolderFromParam0(
     for lf in &retLeaves.leaves {
         if !isMutRef(&lf.ty) || !sameTokens(unref(&lf.ty), &targetTy) { return false; };
     };
-    p0Ty = &(*callee.locals.lookupRef(&p0)).ty;
+    p0Ty = &(*callee.locals.valueRefAt(p0Idx)).ty;
     p0IsDirectMut = (isMutRef(p0Ty) || intListHas(&callee.mutBorrowed, p0)) && sameTokens(unref(p0Ty), &targetTy);
     p0IsHolder = false;
     if !p0IsDirectMut && !referenceType(p0Ty) && !intListHas(&callee.borrowed, p0) && !intListHas(&callee.mutBorrowed, p0) {
@@ -1097,10 +1132,10 @@ fn calleeReturnsWholeMutHolderFromParam0(
         for line in &blk.lines {
             if wordIs(line, 0, "assign") || (wordIs(line, 0, "peek") && !(wordIs(line, 2, "listop") && wordIs(line, 3, "uninitEmpty"))) {
                 d = integerAt(line, 1).unwrapOr(0 - 1);
-                if d >= 0 { prev = defCounts.lookup(&d, 0); defCounts.insert(d, prev +| 1); };
+                if d >= 0 { dBc = bumpCandCount(&mut defCounts, d); };
             } else if wordIs(line, 0, "call") {
                 pc = parseCallTerm(line);
-                if pc.isCall && pc.dest >= 0 { prev = defCounts.lookup(&pc.dest, 0); defCounts.insert(pc.dest, prev +| 1); };
+                if pc.isCall && pc.dest >= 0 { dBc = bumpCandCount(&mut defCounts, pc.dest); };
             };
         };
     };
@@ -1117,9 +1152,10 @@ fn calleeReturnsWholeMutHolderFromParam0(
                 if wordIs(line, 0, "assign") {
                     dst = integerAt(line, 1).unwrapOr(0 - 1);
                     if dst >= 0 && !intListHas(&callee.params, dst) && defCounts.lookup(&dst, 0) = 1
-                        && !wholeMutLocs.contains(&dst) && !wholeHolderLocs.contains(&dst)
-                        && callee.locals.contains(&dst) {
-                        dstTy = &(*callee.locals.lookupRef(&dst)).ty;
+                        && !wholeMutLocs.contains(&dst) && !wholeHolderLocs.contains(&dst) {
+                        dstIdx = callee.locals.lookupIndex(&dst);
+                        if dstIdx >= 0 {
+                        dstTy = &(*callee.locals.valueRefAt(dstIdx)).ty;
                         if wordIs(line, 2, "borrowmut") {
                             parsed = parseRefSteps(line, 4);
                             src = integerAt(line, 3).unwrapOr(0 - 1);
@@ -1166,8 +1202,9 @@ fn calleeReturnsWholeMutHolderFromParam0(
                                         lo = operandLocalTok(op);
                                         if lo is Option::Some {
                                             lid = (lo as Option::Some).value;
-                                            if callee.locals.contains(&lid) {
-                                                lty = &(*callee.locals.lookupRef(&lid)).ty;
+                                            lIdx = callee.locals.lookupIndex(&lid);
+                                            if lIdx >= 0 {
+                                                lty = &(*callee.locals.valueRefAt(lIdx)).ty;
                                                 if referenceType(lty) || typeContainsReferences(storage, table, lty) {
                                                     resL = resolveRef(&borrows.places, lid);
                                                     okOp = (size(&resL.steps) = 0 && wholeMutLocs.contains(&resL.root))
@@ -1187,6 +1224,7 @@ fn calleeReturnsWholeMutHolderFromParam0(
             };
         };
     };
+    };
     foundDef0 = false;
     for blk in &callee.blocks {
         for line in &blk.lines {
@@ -1204,8 +1242,9 @@ fn calleeReturnsWholeMutHolderFromParam0(
                         lo = operandLocalTok(op);
                         if lo is Option::Some {
                             lid = (lo as Option::Some).value;
-                            if !callee.locals.contains(&lid) { return false; };
-                            lty = &(*callee.locals.lookupRef(&lid)).ty;
+                            lIdx = callee.locals.lookupIndex(&lid);
+                            if lIdx < 0 { return false; };
+                            lty = &(*callee.locals.valueRefAt(lIdx)).ty;
                             if referenceType(lty) || typeContainsReferences(storage, table, lty) {
                                 resL = resolveRef(&borrows.places, lid);
                                 okOp = (size(&resL.steps) = 0 && wholeMutLocs.contains(&resL.root))

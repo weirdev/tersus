@@ -181,19 +181,19 @@ fn buildTypeDeclarations(program: &FullProgram, storage: &StorageInfo, includeMo
             };
         };
         if defKindIsType((*de).kind) && (*de).originDef >= 0 {
-            if findEntryMap(&typeBaseNames, &(*de).canonicalName) < 0 {
-                typeBaseNames.insert(clone((*de).canonicalName), defBaseName(&program.defs, di));
+            if !typeBaseNames.contains(&(*de).canonicalName) {
+                typeBaseNames.insertIfAbsent(clone((*de).canonicalName), defBaseName(&program.defs, di));
             };
         } else if (*de).kind = DefKind::Variant && (*de).owner >= 0 && (*de).owner < size(&program.defs) {
-            if findEntryMap(&variantOwners, &(*de).canonicalName) < 0 {
-                variantOwners.insert(clone((*de).canonicalName), defCanonicalName(&program.defs, (*de).owner));
+            if !variantOwners.contains(&(*de).canonicalName) {
+                variantOwners.insertIfAbsent(clone((*de).canonicalName), defCanonicalName(&program.defs, (*de).owner));
             };
         };
     };
     order = [];
     for rec in &program.generics {
         ts = &rec.tokens;
-        if wordIs(ts, 0, "genericenum") && findEntryMap(&baseEnumDecls, &rec.name) < 0 {
+        if wordIs(ts, 0, "genericenum") && !baseEnumDecls.contains(&rec.name) {
             at = genericParamsEnd(ts, 2);
             if at >= 0 && at < size(ts) {
                 gvarsOpt = parseVariantFieldsList(ts, at);
@@ -208,7 +208,7 @@ fn buildTypeDeclarations(program: &FullProgram, storage: &StorageInfo, includeMo
         tname = rec.name;
         recBase = if rec.defId >= 0 && rec.defId < size(&program.defs) {
             rb = defBaseName(&program.defs, rec.defId);
-            if findEntryMap(&typeBaseNames, &tname) < 0 { typeBaseNames.insert(clone(tname), clone(rb)); };
+            typeBaseNames.insertIfAbsentBorrowed(&tname, clone(rb));
             rb
         } else {
             baseNameOf(&tname)
@@ -227,7 +227,7 @@ fn buildTypeDeclarations(program: &FullProgram, storage: &StorageInfo, includeMo
             if vn > 0 {
             for i in 0..vn {
                 vname = textAt(ts, p);
-                if findEntryMap(&variantOwners, &vname) < 0 { variantOwners.insert(clone(vname), clone(tname)); };
+                variantOwners.insertIfAbsentBorrowed(&vname, clone(tname));
                 pf = parseFieldList(ts, p +| 1);
                 variants.push(VariantSpec { name: vname, fields: pf.fields });
                 p = pf.next;
@@ -654,9 +654,10 @@ fn fieldPathsInside(storage: &StorageInfo, throughRefs: Bool, table: &TypeTable,
     if be is Option::Some { bv = (be as Option::Some).value; seen.insert(k); return fieldPathsSealed(storage, throughRefs, table, target, seen, &bv); };
     if tag.same("named") {
         inst = instanceNameAt(ty, 0);
-        if !table.decls.contains(&inst) { return FieldPathsResult { ok: false, paths: [] }; };
+        dIdx = table.decls.lookupIndex(&inst);
+        if dIdx < 0 { return FieldPathsResult { ok: false, paths: [] }; };
         nextSeen = seen; nextSeen.insert(k);
-        return fieldPathsNamedDecl(storage, throughRefs, table, target, &nextSeen, &inst, table.decls.lookupRef(&inst));
+        return fieldPathsNamedDecl(storage, throughRefs, table, target, &nextSeen, &inst, table.decls.valueRefAt(dIdx));
     };
     if tag.same("variant") {
         vname = textAt(ty, 1);
@@ -933,8 +934,7 @@ fn holdsInteriorMutModeGo(storage: &StorageInfo, table: &TypeTable, ty: &List<To
         dIdx = table.decls.lookupIndex(&inst);
         if dIdx < 0 { dIdx = table.decls.lookupIndex(&base); };
         if dIdx < 0 { return true; };
-        if (*visited).contains(&inst) { return false; };
-        (*visited).insert(inst);
+        if !(*visited).insert(inst) { return false; };
         d = table.decls.valueRefAt(dIdx);
         if (*d).isStruct {
             sfs = &(*d).structFields;
@@ -960,8 +960,7 @@ fn holdsInteriorMutModeGo(storage: &StorageInfo, table: &TypeTable, ty: &List<To
         vname = textAt(ty, 1);
         fr = fieldsOfRef(table, ty);
         if !fr.found { return true; };
-        if (*visited).contains(&vname) { return false; };
-        (*visited).insert(vname);
+        if !(*visited).insert(vname) { return false; };
         for fi in 0..size(fr.fields) {
             if fi < size(fr.fields) && holdsInteriorMutModeGo(storage, table, &get(*fr.fields, fi).ty, visited, depth + 1, mutRefIsMut) { return true; };
         };
@@ -1010,18 +1009,22 @@ fn isDynMutHolderTy(storage: &StorageInfo, table: &TypeTable, startTy: &List<Tok
                     };
                 }; };
                 inst = instanceNameAt(&t, 0);
-                if table.decls.contains(&inst) && !HashSet::contains(&seen, &inst) {
-                    seen.insert(clone(inst));
-                    work = pushDeclFieldsByKey(work, &table.decls, &inst);
-                } else if table.decls.contains(&base) && !HashSet::contains(&seen, &base) {
-                    seen.insert(clone(base));
-                    work = pushDeclFieldsByKey(work, &table.decls, &base);
+                di = table.decls.lookupIndex(&inst);
+                if di >= 0 {
+                    if seen.insert(inst) {
+                        work = pushDeclFields(work, table.decls.valueRefAt(di));
+                    };
+                } else {
+                    bi = table.decls.lookupIndex(&base);
+                    if bi >= 0 && seen.insert(base) {
+                        work = pushDeclFields(work, table.decls.valueRefAt(bi));
+                    };
                 };
             } else if tag.same("variant") {
                 fam = variantFamily(textAt(&t, 1));
-                if table.decls.contains(&fam) && !HashSet::contains(&seen, &fam) {
-                    seen.insert(clone(fam));
-                    work = pushDeclFieldsByKey(work, &table.decls, &fam);
+                fi = table.decls.lookupIndex(&fam);
+                if fi >= 0 && seen.insert(fam) {
+                    work = pushDeclFields(work, table.decls.valueRefAt(fi));
                 };
             } else if tag.same("tuple") {
                 for el in tupleElemTypes(&t) { work.push(clone(el)); };
@@ -1095,10 +1098,8 @@ fn typeContainsRefsWork(
                         };
                         if !hasCached {
                             d = table.decls.valueRefAt(instIdx);
-                            seenKey = clone(inst);
-                            if !(*d).isStruct { seenKey = clone(base); };
-                            if !HashSet::contains(&seen, &seenKey) {
-                                seen.insert(seenKey);
+                            seenKey = if (*d).isStruct { clone(inst) } else { clone(base) };
+                            if seen.insert(seenKey) {
                                 work = pushDeclFields(work, d);
                             };
                         };
@@ -1115,10 +1116,8 @@ fn typeContainsRefsWork(
                             };
                             if !hasCached {
                                 d = table.decls.valueRefAt(baseIdx);
-                                seenKey = clone(inst);
-                                if !(*d).isStruct { seenKey = clone(base); };
-                                if !HashSet::contains(&seen, &seenKey) {
-                                    seen.insert(seenKey);
+                                seenKey = if (*d).isStruct { clone(inst) } else { clone(base) };
+                                if seen.insert(seenKey) {
                                     work = pushDeclFields(work, d);
                                 };
                             };
@@ -1135,11 +1134,10 @@ fn typeContainsRefsWork(
                 } else if tag.same("variant") {
                     fr = fieldsOfRef(table, &t);
                     if !fr.found { return true; };
-                    if !HashSet::contains(&seen, &fr.owner) {
+                    if seen.insert(fr.owner) {
                         for fi in 0..size(*fr.fields) {
                             if fi < size(*fr.fields) { work.push(clone(get(*fr.fields, fi).ty)); };
                         };
-                        seen.insert(fr.owner);
                     };
                 } else if scalarType(&t) || tag.same("fn") || tag.same("fnc") || tag.same("addr") || tag.same("sref") {
                     // reference-free leaf
@@ -1259,45 +1257,54 @@ fn typeMayMutate(storage: &StorageInfo, table: &TypeTable, startTy: &List<Token>
                 work.push(elem);
                 inst = instanceNameAt(&t, 0);
                 base = textAt(&t, 1);
-                if table.decls.contains(&inst) {
-                    if seen.insertBorrowed(&inst) {
-                        work = pushDeclFieldsByKey(work, &table.decls, &inst);
+                di = table.decls.lookupIndex(&inst);
+                if di >= 0 {
+                    if seen.insert(inst) {
+                        work = pushDeclFields(work, table.decls.valueRefAt(di));
                     };
-                } else if table.decls.contains(&base) {
-                    if seen.insertBorrowed(&base) {
-                        work = pushDeclFieldsByKey(work, &table.decls, &base);
+                } else {
+                    bi = table.decls.lookupIndex(&base);
+                    if bi >= 0 && seen.insert(base) {
+                        work = pushDeclFields(work, table.decls.valueRefAt(bi));
                     };
                 };
             } else {
                 inst = instanceNameAt(&t, 0);
                 base = textAt(&t, 1);
-                if table.decls.contains(&inst) {
-                    if seen.insertBorrowed(&inst) {
-                        work = pushDeclFieldsByKey(work, &table.decls, &inst);
+                di = table.decls.lookupIndex(&inst);
+                if di >= 0 {
+                    if seen.insert(inst) {
+                        work = pushDeclFields(work, table.decls.valueRefAt(di));
                     };
-                } else if table.decls.contains(&base) {
+                } else {
+                    bi = table.decls.lookupIndex(&base);
+                    if bi >= 0 {
                     n = numberAt(&t, 2);
                     p = 3;
                     if n > 0 { for i in 0..n {
                         if wordIs(&t, p, "type") { work.push(sliceTokens(&t, p +| 1, typeEnd(&t, p +| 1))); };
                         p = argEnd(&t, p);
                     }; };
-                    if seen.insertBorrowed(&base) {
-                        work = pushDeclFieldsByKey(work, &table.decls, &base);
+                        if seen.insert(base) {
+                            work = pushDeclFields(work, table.decls.valueRefAt(bi));
                     };
-                } else if table.modelElems.contains(&inst) {
-                    work.push(clone(*table.modelElems.lookupRef(&inst)));
-                } else if table.modelElems.contains(&base) {
-                    work.push(clone(*table.modelElems.lookupRef(&base)));
+                    } else {
+                        mi = table.modelElems.lookupIndex(&inst);
+                        if mi < 0 { mi = table.modelElems.lookupIndex(&base); };
+                        if mi >= 0 {
+                            work.push(clone(*table.modelElems.valueRefAt(mi)));
                 } else {
                     return true;
                 };
             };
+                };
+            };
         } else if tag.same("variant") {
             fam = tableVariantFamily(table, textStrAt(&t, 1));
-            if !table.decls.contains(&fam) { return true; };
-            if seen.insertBorrowed(&fam) {
-                work = pushDeclFieldsByKey(work, &table.decls, &fam);
+            fi = table.decls.lookupIndex(&fam);
+            if fi < 0 { return true; };
+            if seen.insert(fam) {
+                work = pushDeclFields(work, table.decls.valueRefAt(fi));
             };
         } else if !(scalarType(&t) || tag.same("fn") || tag.same("fnc") || tag.same("addr") || tag.same("param") || tag.same("iparam") || tag.same("proj")) {
             return true;
