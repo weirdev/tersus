@@ -27,13 +27,21 @@ class ManifestTest(unittest.TestCase):
         shards = re.findall(r'^\s*- shard: (integration-\S+)$', workflow, re.MULTILINE)
         self.assertEqual([b.name for b in self.buckets], shards)
         self.assertEqual(len(shards), len(set(shards)))
+        corpus_match = re.search(r'^\s*shard:\s*\[([^\]]+)\]', workflow, re.MULTILINE)
+        self.assertIsNotNone(corpus_match)
+        corpus_shards = [s.strip() for s in corpus_match.group(1).split(',') if s.strip()]
+        bootstrap_units = len(re.findall(r'^\s*- unit:\s+\S+$', workflow, re.MULTILINE))
+        # GitHub Actions concurrency cap is 20 runners; exceeding it adds multi-minute queue stalls.
+        self.assertLessEqual(
+            len(corpus_shards) + len(shards) + bootstrap_units, 20,
+            f'post-prepare CI runner cap exceeded: {len(corpus_shards)} corpus + {len(shards)} integration + {bootstrap_units} bootstrap > 20',
+        )
         parallel = {
             'integration-heavy-a': [2, 2],
             'integration-heavy-b1': [2, 2],
             'integration-proof-helper': [1, 1, 4],
             'integration-patterns-b1': [2, 2], 'integration-patterns-b2': [2, 2],
             'integration-runtime-a': [2, 2], 'integration-runtime-b': [2, 2],
-            'integration-native-build': [1],
         }
         self.assertEqual([b.name for b in self.buckets if b.warm_proof], ['integration-proof-helper'])
         for bucket in self.buckets:
@@ -59,6 +67,10 @@ class ManifestTest(unittest.TestCase):
             'f0_lower_arena.tersus', 'f0_lower_arena.expected.mir',  # check-f0-lower-arena.sh
             'impl_header_context.tersus',  # check-impl-header-integration.sh --with-context (compiles full lib/elaborate)
             'handoff_spawn_failure.py',  # strace/prlimit on an already-built MIR fixture
+            # check-formatter-integration.sh (offline unit fixtures; CI keeps formatter_cli.py)
+            'formatter_trivia.tersus', 'formatter_imports.tersus', 'formatter_contracts.tersus',
+            'formatter_headers.tersus', 'formatter_lists.tersus', 'formatter_conditionals.tersus',
+            'formatter_marker.tersus', 'formatter_source.tersus',
         }
         files = {p.name for p in (runner.ROOT / 'tests/integration').iterdir() if p.is_file()}
         self.assertEqual(files, direct | delegated | helpers | manual)
@@ -75,19 +87,21 @@ class ManifestTest(unittest.TestCase):
         patterns_b2 = buckets['integration-patterns-b2']
         runtime_a = buckets['integration-runtime-a']
         runtime_b = buckets['integration-runtime-b']
-        native_build = buckets['integration-native-build']
-        build_suites = native_build.lanes[0].suites
-        self.assertEqual([s.name for s in build_suites], ['native_build_options', 'profile_build', 'profile_entry'])
-        for suite in build_suites[1:]:
+        patterns_b1 = buckets['integration-patterns-b1']
+        prof_suites = patterns_b1.lanes[0].suites[1:]
+        self.assertEqual([s.name for s in prof_suites], ['profile_build', 'profile_entry'])
+        for suite in prof_suites:
             self.assertEqual(suite.argv, [
                 'env', 'TERSUS_THINLTO_JOBS=2', 'python3', f'tests/integration/{suite.name}.py', './tersus',
             ])
         self.assertEqual([[s.name for s in lane.suites] for lane in heavy_a.lanes], [
-            ['mir_passes_and_cli:checked'], ['opt_replay', 'counted_loops'],
+            ['mir_passes_and_cli:checked'], ['opt_replay', 'counted_loops', 'native_build_options'],
         ])
-        patterns_b1 = buckets['integration-patterns-b1']
+        self.assertEqual(heavy_a.lanes[1].suites[-1].argv, [
+            'env', 'TERSUS_THINLTO_JOBS=2', 'python3', 'tests/integration/native_build_options.py', './tersus',
+        ])
         self.assertEqual([[s.name for s in lane.suites] for lane in patterns_b1.lanes], [
-            ['flat-patterns-b1'], ['mir_passes_and_cli_p2:checked'],
+            ['flat-patterns-b1', 'profile_build', 'profile_entry'], ['mir_passes_and_cli_p2:checked'],
         ])
         self.assertEqual([s.name for s in heavy_b1.lanes[0].suites],
                          ['worker_pack_origins:checked', 'check_pack_origins', 'raw-task-source'])

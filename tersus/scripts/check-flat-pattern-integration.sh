@@ -333,7 +333,7 @@ case "$part" in
         cat "$WORK_TMP/rest.log"
         ;;
     b2)
-        run_loop_meta 4 & p_loop_meta=$!
+        run_loop_meta "${TERSUS_VAL_WORKERS:-4}" & p_loop_meta=$!
         wait "$p_loop_meta" || fail=1
         cat "$WORK_TMP/loop_meta.log"
         ;;

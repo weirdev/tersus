@@ -45,7 +45,7 @@ return result;
 
 
 def run(args, **kwargs):
-    proc = subprocess.run(args, capture_output=True, text=True, timeout=180, **kwargs)
+    proc = subprocess.run(args, capture_output=True, text=True, timeout=360, **kwargs)
     assert proc.returncode == 0, (args, proc.returncode, proc.stdout, proc.stderr)
     assert 'invalid debug info' not in proc.stderr, proc.stderr
     return proc.stdout
