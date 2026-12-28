@@ -9,6 +9,7 @@ import std::sys::exit { rtEntryFinish };
 import std::io { IoErrorKind, Read, Write, readAll, writeStr };
 import std::env { var };
 import std::fs::fs { File, readDir };
+import std::pool { FixedThreadPool };
 import std::async::block { blockOn };
 import std::async::combinators { join2 };
 import std::process {
@@ -384,6 +385,11 @@ fn testSyncProcess() -> Int ~ {
     return 0;
 };
 
+fn dropUnpolledStatusOn(pool: &FixedThreadPool) -> Int ~ {
+    droppedFut = AsyncCommand::new("/bin/true").statusOn(pool);
+    return 0;
+};
+
 async fn testAsyncProcess() -> Int ~ {
     // 13. Concurrent join2(AsyncCommand::output(), AsyncCommand::output()) + outputBounded
     c1 = AsyncCommand::new("/bin/echo").arg("async-one");
@@ -448,10 +454,16 @@ async fn testAsyncProcess() -> Int ~ {
         return failStr("AsyncChildStdin writeStrAsync after child exit must return Err(BrokenPipe), not SIGPIPE");
     };
 
-    // Drop an unpolled AsyncProcFuture (tests cancellation-safe cleanup without leaks),
-    // then run one quick status() so the pool settles before /proc/self/fd measurement.
-    droppedFut = AsyncCommand::new("/bin/true").status();
-    dSettle = await AsyncCommand::new("/bin/true").status();
+    // Drop an unpolled AsyncProcFuture on a dedicated 1-worker FIFO pool, then await a
+    // sentinel on the same pool and shut it down so the cancelled task has definitely closed
+    // its child/exec-error fds before /proc/self/fd conservation is measured.
+    dropPool = FixedThreadPool::new(1, 4);
+    dDrop = dropUnpolledStatusOn(&dropPool);
+    dSettle = await AsyncCommand::new("/bin/true").statusOn(&dropPool);
+    dShut = dropPool.shutdown();
+    if (dSettle is Result::Err) || (dShut is Result::Err) {
+        return failStr("dropped AsyncProcFuture settle/shutdown failed");
+    };
     return 0;
 };
 
