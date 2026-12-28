@@ -1,7 +1,7 @@
 import std::set::set { HashSet };
 import std::sync::parallel { parallel };
 import data::codec::codec { Token, pushIntDigits, isRegionParamName, regionParamBase };
-import data::meta::meta { LocalKind };
+import data::meta::meta { FnKind, LocalKind };
 import data::defs::defs { DefKind, defBaseDef, defCoroDoneVariantName, defIsCoroState, defIsCoroType, defTableHasCoroTypes };
 import data::prof::prof { profIsEnabled, profWorkerStart, profJoinedStart, profEnd };
 import mir::full::full { FullBlock, FullFunction, FullProgram, programHasSendPack, programHasDuplicateFullLocal };
@@ -10,8 +10,9 @@ import mir::full::tokens { isClosureTypeAt, isClosureTypeTag, argEnd, integerAt,
 import mir::instances::complete { completeInstances };
 import mir::instances::names { instanceNameAt, renderCopyType };
 import mir::mono::functions { monoGeneric, monoSection };
-import mir::mono::mono { monomorphize };
-import mir::moves::base { CaptureTransferIssue, captureTransferIssue, captureDefinitionEvidence, unresolvedCaptureType, MoveProgram, MoveCache, buildMoveProgram, buildMoveCache, ownerOf, ownsHeap, holdsDrop, parameterCopy, mayHoldReference, mayHoldUpdate, mayHoldThreadHandle, mayHoldNonSystemRegion, mayHoldSharedLocalCell, mayHoldNotSend, mayContainLinearGo, mayContainLinearGoWith, localTypeRefOr, isGhostNamedBase, hasRuntimeLinearPart, intListContains };
+import mir::mono::mono { monomorphize, monomorphizeForMoves };
+import mir::mono::tokens { stripLifetimeFromName };
+import mir::moves::base { CaptureTransferIssue, captureTransferIssue, captureDefinitionEvidence, unresolvedCaptureType, MoveProgram, MoveCache, buildMoveProgram, buildMoveCache, baseNameOfStr, ownerOf, ownsHeap, holdsDrop, parameterCopy, mayHoldReference, mayHoldUpdate, mayHoldThreadHandle, mayHoldNonSystemRegion, mayHoldSharedLocalCell, mayHoldNotSend, mayContainLinearGo, mayContainLinearGoWith, localTypeRefOr, isGhostNamedBase, hasRuntimeLinearPart, intListContains };
 import mir::moves::engine { checkFunction };
 import mir::analysis::fninfo { FnInfo, isModelBoxName, isModelSequenceName, parseFnInfo, parseNameList };
 import mir::analysis::types { baseNameOf, listHasString };
@@ -163,11 +164,13 @@ fn checkGhostDeclRuntimeLinear(
     return out;
 };
 
-fn checkMovesExcluding(
+fn checkMovesFiltered(
     copies: &HashSet<String>,
     linearTypes: &HashSet<String>,
     drops: &HashSet<String>,
-    excluded: &HashSet<String>,
+    filterSet: &HashSet<String>,
+    includeOnly: Bool,
+    includeEntry: Bool,
     program: &FullProgram
 ) -> List<String> ~ {
     prof = profIsEnabled();
@@ -184,12 +187,15 @@ fn checkMovesExcluding(
         if idx >= 0 && idx < size(&program.functions) {
             f = &get(program.functions, idx);
             fname = textAt(&(*f).header, 1);
-            if !HashSet::contains(excluded, &fname) {
+            keep = if includeOnly { HashSet::contains(filterSet, &fname) } else { !HashSet::contains(filterSet, &fname) };
+            if keep {
                 fns.push(parseFnInfo(f));
             };
         };
     };
-    fns.push(parseFnInfo(&program.entry));
+    if includeEntry {
+        fns.push(parseFnInfo(&program.entry));
+    };
     dpPf = profEnd(String::fromStr("PROF:E0"), String::fromStr("moves_parse_fns"), &spPf);
     spCache = profWorkerStart(prof);
     cache = buildMoveCache(&mp, copies, linearTypes, drops, &fns);
@@ -217,6 +223,16 @@ fn checkMovesExcluding(
     outP = checkMovesSerial(&mp, &cache, copies, linearTypes, drops, &fns);
     dpChkE = profEnd(String::fromStr("PROF:E0"), String::fromStr("moves_check"), &spChk);
     return outP;
+};
+
+fn checkMovesExcluding(
+    copies: &HashSet<String>,
+    linearTypes: &HashSet<String>,
+    drops: &HashSet<String>,
+    excluded: &HashSet<String>,
+    program: &FullProgram
+) -> List<String> ~ {
+    return checkMovesFiltered(copies, linearTypes, drops, excluded, false, true, program);
 };
 fn blockHasPosition(b: &FullBlock) -> Bool ~ {
     for row in &b.lines {
@@ -847,36 +863,293 @@ fn checkConcreteSendPacks(program: &FullProgram, original: &HashSet<String>) -> 
     checks = checkSpawnsOnProgramWith(program, &mp, true, true, original);
     return formatMoveErrors(&checks.errors, false);
 };
+struct PolyGhostRecheck {
+    pub setA: HashSet<String>,
+    pub setBNames: HashSet<String>,
+    pub setBDefIds: HashSet<Int>,
+    pub setBBaseDefs: HashSet<Int>,
+    pub ghostFns: HashSet<String>
+};
+fn emptyPolyGhostRecheck() -> PolyGhostRecheck ~ {
+    return PolyGhostRecheck {
+        setA: HashSet::new(),
+        setBNames: HashSet::new(),
+        setBDefIds: HashSet::new(),
+        setBBaseDefs: HashSet::new(),
+        ghostFns: HashSet::new()
+    };
+};
+fn fnUsesPolyGhostStruct(f: &FullFunction, polyGhostBases: &HashSet<String>, requireInstantiated: Bool) -> Bool ~ {
+    for li in 0..size(&f.locals) {
+        locToks = &(*(&get(f.locals, li))).tokens;
+        n = size(locToks);
+        start = if wordIs(locToks, 3, "some") { 5 } else { 4 };
+        if start < n {
+            for i in start..n {
+                if i + 1 < n && wordIs(locToks, i, "named") {
+                    nm = textStrAt(locToks, i + 1);
+                    base = baseNameOfStr(nm);
+                    if polyGhostBases.contains(&base) {
+                        if !requireInstantiated || nm.contains("<") || (i + 2 < n && numberAt(locToks, i + 2) > 0) {
+                            return true;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    for bi in 0..size(&f.blocks) {
+        blk = &get(f.blocks, bi);
+        for ri in 0..size(&(*blk).lines) {
+            row = &get((*blk).lines, ri);
+            if wordIs(row, 0, "assign") && size(row) > 3 && wordIs(row, 2, "makedata") {
+                md = textStrAt(row, 3);
+                base = baseNameOfStr(md);
+                if polyGhostBases.contains(&base) && (!requireInstantiated || md.contains("<")) {
+                    return true;
+                };
+            } else if wordIs(row, 0, "assignref") {
+                rn = size(row);
+                if rn > 3 {
+                    for j in 3..rn {
+                        if j + 1 < rn && wordIs(row, j, "makedata") {
+                            md = textStrAt(row, j + 1);
+                            base = baseNameOfStr(md);
+                            if polyGhostBases.contains(&base) && (!requireInstantiated || md.contains("<")) {
+                                return true;
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return false;
+};
+fn typeHasNonAddrPolyParam(tokens: &List<Token>, lo: Int, hi: Int) -> Bool ~ {
+    if lo < 0 || hi <= lo || hi > size(tokens) { return false; };
+    i = lo;
+    while i < hi [{ affirm i >= lo; affirm i <= hi; }] ~ {
+        if wordIs(tokens, i, "addr") {
+            next = typeEnd(tokens, i);
+            if next <= i || next > hi { return true; };
+            i = next;
+        } else if wordIs(tokens, i, "param") || wordIs(tokens, i, "proj") {
+            return true;
+        } else {
+            i = i + 1;
+        };
+    };
+    return false;
+};
+fn genericGhostHasPolyField(tokens: &List<Token>, gCount: Int) -> Bool ~ {
+    fp = 3 + 2 * gCount;
+    tokLen = size(tokens);
+    if fp >= tokLen { return false; };
+    if wordIs(tokens, 0, "genericenum") {
+        vc = numberAt(tokens, fp);
+        if vc <= 0 { return false; };
+        vp = fp + 1;
+        for vi in 0..vc {
+            if vp + 1 >= tokLen { return true; };
+            vfc = numberAt(tokens, vp + 1);
+            if vfc < 0 { return true; };
+            vp = vp + 2;
+            for fi in 0..vfc {
+                if vp + 1 >= tokLen { return true; };
+                end = typeEnd(tokens, vp + 1);
+                if end <= vp + 1 || end > tokLen { return true; };
+                if typeHasNonAddrPolyParam(tokens, vp + 1, end) { return true; };
+                vp = end;
+            };
+        };
+        return false;
+    };
+    fc = numberAt(tokens, fp);
+    if fc <= 0 { return false; };
+    p = fp + 1;
+    for fi in 0..fc {
+        if p + 1 >= tokLen { return true; };
+        end = typeEnd(tokens, p + 1);
+        if end <= p + 1 || end > tokLen { return true; };
+        if typeHasNonAddrPolyParam(tokens, p + 1, end) { return true; };
+        p = end;
+    };
+    return false;
+};
+fn scanPolyGhostRecheck(program: &FullProgram) -> PolyGhostRecheck ~ {
+    if size(&program.generics) = 0 { return emptyPolyGhostRecheck(); };
+    let ghostStructDefs: HashSet<String> = HashSet::new();
+    for di in 0..size(&program.defs) {
+        d = &get(program.defs, di);
+        if (*d).isGhost && ((*d).kind = DefKind::Struct || (*d).kind = DefKind::Enum) && !(*d).canonicalName.endsWith("$Spec") {
+            ghostStructDefs.insert(clone((*d).canonicalName));
+        };
+    };
+    for gti in 0..size(&program.ghostTypes) {
+        gt = &get(program.ghostTypes, gti);
+        if !(*gt).name.endsWith("$Spec") {
+            ghostStructDefs.insert(clone((*gt).name));
+        };
+    };
+    if ghostStructDefs.size() = 0 { return emptyPolyGhostRecheck(); };
+    linearSet = trailerNameSet(&program.trailer, 1);
+    let polyGhostBases: HashSet<String> = HashSet::new();
+    for gi in 0..size(&program.generics) {
+        g = &get(program.generics, gi);
+        if (wordIs(&(*g).tokens, 0, "generic") || wordIs(&(*g).tokens, 0, "genericstruct") || wordIs(&(*g).tokens, 0, "genericenum"))
+            && ghostStructDefs.contains(&(*g).name)
+            && !linearSet.contains(&(*g).name) {
+            gCount = numberAt(&(*g).tokens, 2);
+            if gCount > 0 {
+                hasTypeParam = false;
+                for j in 0..gCount {
+                    if wordIs(&(*g).tokens, 4 + 2 * j, "type") { hasTypeParam = true; };
+                };
+                if hasTypeParam && genericGhostHasPolyField(&(*g).tokens, gCount) {
+                    polyGhostBases.insert(clone((*g).name));
+                };
+            };
+        };
+    };
+    if polyGhostBases.size() = 0 { return emptyPolyGhostRecheck(); };
+    let ghostFns: HashSet<String> = HashSet::new();
+    for gf in &program.ghostFns { ghostFns.insert(clone(gf.name)); };
+    let setA: HashSet<String> = HashSet::new();
+    let setBNames: HashSet<String> = HashSet::new();
+    let setBDefIds: HashSet<Int> = HashSet::new();
+    let setBBaseDefs: HashSet<Int> = HashSet::new();
+    for fi in 0..size(&program.functions) {
+        f = &get(program.functions, fi);
+        fname = textStrAt(&(*f).header, 1);
+        isStub = (*f).meta.kind = FnKind::TraitStub || (*f).meta.kind = FnKind::ExternFn || size(&(*f).blocks) = 0;
+        if !ghostFns.contains(&fname) && !isStub {
+            if monoGeneric(f) {
+                if fnUsesPolyGhostStruct(f, &polyGhostBases, false) {
+                    fnameOwned = fname.toString();
+                    strippedFname = stripLifetimeFromName(&fnameOwned);
+                    setBNames.insert(fnameOwned);
+                    setBNames.insert(strippedFname);
+                    if (*f).defId >= 0 {
+                        setBDefIds.insert((*f).defId);
+                        if !(*f).meta.isCopy && (*f).defId < size(&program.defs) {
+                            setBBaseDefs.insert(defBaseDef(&program.defs, (*f).defId));
+                        };
+                    };
+                };
+            } else if (*f).meta.isCopy {
+                if fnUsesPolyGhostStruct(f, &polyGhostBases, true) {
+                    setA.insert(fname.toString());
+                };
+            };
+        };
+    };
+    return PolyGhostRecheck {
+        setA: setA,
+        setBNames: setBNames,
+        setBDefIds: setBDefIds,
+        setBBaseDefs: setBBaseDefs,
+        ghostFns: ghostFns
+    };
+};
+fn stripTrailingMonoArgs<'a>(s: Str<'a>) -> Str<'a> from s ~ {
+    n = s.bytes.len;
+    if n < 3 || s.get(n - 1) != toByte(62) { return s; };
+    depth = 0;
+    i = n - 1;
+    while i >= 0 [{ affirm i >= 0 - 1; affirm i < n; }] shrinks i + 1 {
+        b = s.get(i);
+        if b = toByte(62) {
+            if !(i > 0 && s.get(i - 1) = toByte(45)) { depth = depth + 1; };
+        } else if b = toByte(60) {
+            depth = depth - 1;
+            if depth = 0 {
+                if i > 0 { return s.sub(0, i); };
+                return s;
+            };
+        };
+        i = i - 1;
+    };
+    return s;
+};
+fn collectPolyGhostMonoTargets(monoProg: &FullProgram, scan: &PolyGhostRecheck) -> HashSet<String> ~ {
+    let out: HashSet<String> = HashSet::new();
+    for fi in 0..size(&monoProg.functions) {
+        mf = &get(monoProg.functions, fi);
+        mfName = textStrAt(&(*mf).header, 1);
+        isStub = (*mf).meta.kind = FnKind::TraitStub || (*mf).meta.kind = FnKind::ExternFn || size(&(*mf).blocks) = 0;
+        if !scan.ghostFns.contains(&mfName) && !isStub && !monoGeneric(mf) {
+            stem = stripTrailingMonoArgs(mfName);
+            matched = scan.setBNames.contains(&mfName) || scan.setBNames.contains(&stem);
+            if !matched && (*mf).defId >= 0 && (*mf).defId < size(&monoProg.defs) {
+                bdef = defBaseDef(&monoProg.defs, (*mf).defId);
+                matched = scan.setBDefIds.contains(&(*mf).defId) || scan.setBBaseDefs.contains(&bdef);
+            };
+            if matched { out.insert(mfName.toString()); };
+        };
+    };
+    return out;
+};
 fn checkSpawns(program: FullProgram) -> MoveCheckResult ~ {
     if programHasDuplicateFullLocal(&program) {
         return MoveCheckResult { ok: false, program: program, error: String::fromStr("duplicate local id") };
     };
     hasCoro = programHasCoroTypes(&program);
     hasSpawn = programHasSpawnOrPack(&program);
-    if !hasCoro && !hasSpawn && !entryMayHoldThreadHandle(&program) {
+    hasEntryThread = entryMayHoldThreadHandle(&program);
+    polyScan = scanPolyGhostRecheck(&program);
+    hasPolyA = polyScan.setA.size() > 0;
+    hasPolyB = polyScan.setBNames.size() > 0;
+    if !hasCoro && !hasSpawn && !hasEntryThread && !hasPolyA && !hasPolyB {
         return MoveCheckResult { ok: true, program: program, error: String::new() };
     };
-    mp = buildMoveProgram(&program);
-    original = captureDefinitionEvidence(&program);
-    checks = checkSpawnsOnProgramWith(&program, &mp, false, false, &original);
-    sendPack = checks.sendPack;
-    errs = checks.errors;
-    if hasCoro {
-        errs = checkCoroStateSafetyWith(&program, &mp, programHasGenericHeader(&program.functions), errs);
+    let errs: List<String> = [];
+    sendPack = false;
+    let original: HashSet<String> = HashSet::new();
+    if hasCoro || hasSpawn || hasEntryThread {
+        mp = buildMoveProgram(&program);
+        original = captureDefinitionEvidence(&program);
+        checks = checkSpawnsOnProgramWith(&program, &mp, false, false, &original);
+        sendPack = checks.sendPack;
+        errs = checks.errors;
+        if hasCoro {
+            errs = checkCoroStateSafetyWith(&program, &mp, programHasGenericHeader(&program.functions), errs);
+        };
+    };
+    // Recheck MirCopies functions that instantiated a polymorphic non-$Spec ghost struct directly
+    // on `program` (preserving lifetimes/payloads and avoiding monomorphize).
+    if size(&errs) = 0 && hasPolyA {
+        copiesA = trailerNameSet(&program.trailer, 0);
+        linearA = trailerNameSet(&program.trailer, 1);
+        dropsA = trailerNameSet(&program.trailer, 2);
+        compA = completeInstances(clone(program));
+        errs = checkMovesFiltered(&copiesA, &linearA, &dropsA, &polyScan.setA, true, false, &compA);
     };
     legacyMono = (hasSpawn || hasCoro) && hasGenericFunctionInMoves(&program.functions);
-    // Only worker boxes add a concrete recheck. Keep the legacy crossing path unchanged.
-    if size(&errs) = 0 && (legacyMono || (sendPack && hasMonoTemplates(&program))) {
-        monoRes = monomorphize(clone(program));
+    needSpawnMono = legacyMono || (sendPack && hasMonoTemplates(&program));
+    // Only worker boxes or unbounded generic functions using poly ghost structs trigger monomorphize.
+    if size(&errs) = 0 && (needSpawnMono || hasPolyB) {
+        monoRes = if hasPolyB { monomorphizeForMoves(clone(program)) } else { monomorphize(clone(program)) };
         if !monoRes.ok {
             return MoveCheckResult { ok: false, program: program, error: monoRes.error };
         };
-        monoProg = if hasCoro { completeInstances(monoRes.program) } else { monoRes.program };
-        mpMono = buildMoveProgram(&monoProg);
-        checksMono = checkSpawnsOnProgramWith(&monoProg, &mpMono, true, !legacyMono, &original);
-        errs = checksMono.errors;
-        if legacyMono && hasCoro {
-            errs = checkCoroStateSafetyWith(&monoProg, &mpMono, false, errs);
+        monoProg = if hasCoro || hasPolyB { completeInstances(monoRes.program) } else { monoRes.program };
+        if needSpawnMono {
+            mpMono = buildMoveProgram(&monoProg);
+            checksMono = checkSpawnsOnProgramWith(&monoProg, &mpMono, true, !legacyMono, &original);
+            errs = checksMono.errors;
+            if legacyMono && hasCoro {
+                errs = checkCoroStateSafetyWith(&monoProg, &mpMono, false, errs);
+            };
+        };
+        if size(&errs) = 0 && hasPolyB {
+            monoTargets = collectPolyGhostMonoTargets(&monoProg, &polyScan);
+            if monoTargets.size() > 0 {
+                copiesB = trailerNameSet(&monoProg.trailer, 0);
+                linearB = trailerNameSet(&monoProg.trailer, 1);
+                dropsB = trailerNameSet(&monoProg.trailer, 2);
+                errs = checkMovesFiltered(&copiesB, &linearB, &dropsB, &monoTargets, true, false, &monoProg);
+            };
         };
     };
     if size(&errs) = 0 {
