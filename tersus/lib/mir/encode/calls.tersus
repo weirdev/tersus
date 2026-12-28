@@ -149,7 +149,12 @@ import mir::encode::types {
     ProgramEnv,
     SharedEnvData,
     SuffixFnEntry,
+    fnHasRealGenericParams,
+    isConcreteProofType,
     isGhostLocalOrFn,
+    paramSourceType,
+    recordTempType,
+    recordTempTypeFromRef,
     splitEnvLookup
 };
 import mir::encode::variants {
@@ -176,6 +181,7 @@ import mir::encode::wire {
     encStep,
     fresh,
     freshLocal,
+    freshLocalIn,
     havocStep,
     internSymbol,
     literalBigInt,
@@ -370,15 +376,11 @@ fn resolveProofCalleeName(penv: &ProgramEnv, isGeneric: Bool, named: &String, ar
     if fnTableContains(&penv.functions, named) { return Option::Some { value: clone(named) }; };
     return Option::None;
 };
-fn resolveProofCallee(penv: &ProgramEnv, state: &BuildState, named: &String, argCount: Int) -> Option<String> ~ {
-    return resolveProofCalleeName(penv, state.isGeneric, named, argCount);
-};
-fn resolveEnvCallee(penv: &ProgramEnv, env: &SplitEnv, isGeneric: Bool, name: &String, argCount: Int) -> Option<String> ~ {
+fn resolveEnvRawCallee(penv: &ProgramEnv, env: &SplitEnv, name: &String) -> Option<String> ~ {
     lu = splitEnvLookup(&penv.sharedData, env, name);
     if lu.found {
         if isFnConstTokens(&lu.value) {
-            target = textAt(&lu.value, 2);
-            return resolveProofCalleeName(penv, isGeneric, &target, argCount);
+            return Option::Some { value: textAt(&lu.value, 2) };
         };
         return Option::None;
     };
@@ -389,11 +391,16 @@ fn resolveEnvCallee(penv: &ProgramEnv, env: &SplitEnv, isGeneric: Bool, name: &S
         if ilu.found && isFnConstTokens(&ilu.value) {
             itarget = textAt(&ilu.value, 2);
         };
-        return resolveProofCalleeName(penv, isGeneric, &itarget, argCount);
+        return Option::Some { value: itarget };
     };
     return Option::None;
 };
-
+fn resolveEnvCallee(penv: &ProgramEnv, env: &SplitEnv, isGeneric: Bool, name: &String, argCount: Int) -> Option<String> ~ {
+    raw = resolveEnvRawCallee(penv, env, name);
+    if raw is Option::None { return Option::None; };
+    target = (raw as Option::Some).value;
+    return resolveProofCalleeName(penv, isGeneric, &target, argCount);
+};
 struct SuffixMatchAcc { pub matches: Int, pub target: String };
 fn scanSuffixBucket(fns: &FnTable, own: &List<EnvEntry>, bucket: &List<SuffixFnEntry>, acc: SuffixMatchAcc) -> SuffixMatchAcc ~ {
     matches = acc.matches;
@@ -1260,69 +1267,31 @@ fn builtinCall(penv: &ProgramEnv, caller: &FnInfo, name: &String, args: &List<Li
     prim = astPrimProofName(name);
     if prim is Option::None { return StepsResult { ok: false, steps: [], state: state }; };
     p = (prim as Option::Some).value;
-    if p is AstPrim::Size {
-        if size(args) != 1 { return StepsResult { ok: false, steps: [], state: state }; };
-        a0 = get(args, 0);
-        val = operandAt(a0, 0, size(a0), state);
-        if !val.ok { return StepsResult { ok: false, steps: [], state: val.state }; };
-        return StepsResult { ok: true, steps: [applyBuiltinStep(dest, ValidatorBuiltin::Size, [val.refVal])], state: val.state };
+    want = if p is AstPrim::Size || p is AstPrim::ListPop || p is AstPrim::Last || p is AstPrim::First { 1 }
+        else if p is AstPrim::Get || p is AstPrim::ListPush { 2 }
+        else if p is AstPrim::ListSet { 3 }
+        else { 0 };
+    if want = 0 || size(args) != want { return StepsResult { ok: false, steps: [], state: state }; };
+    let vals: List<ValueRef> = [];
+    cur = state;
+    for a in args {
+        r = operandAt(a, 0, size(a), cur);
+        if !r.ok { return StepsResult { ok: false, steps: [], state: r.state }; };
+        vals.push(r.refVal);
+        cur = r.state;
     };
-    if p is AstPrim::Get {
-        if size(args) != 2 { return StepsResult { ok: false, steps: [], state: state }; };
-        a0 = get(args, 0);
-        a1 = get(args, 1);
-        listRef = operandAt(a0, 0, size(a0), state);
-        if !listRef.ok { return StepsResult { ok: false, steps: [], state: listRef.state }; };
-        idxRef = operandAt(a1, 0, size(a1), listRef.state);
-        if !idxRef.ok { return StepsResult { ok: false, steps: [], state: idxRef.state }; };
-        return getSteps(dest, listRef.refVal, idxRef.refVal, idxRef.state);
+    if size(&vals) != want { return StepsResult { ok: false, steps: [], state: cur }; };
+    if p is AstPrim::Size && size(&vals) = 1 { return StepsResult { ok: true, steps: [applyBuiltinStep(dest, ValidatorBuiltin::Size, vals)], state: cur }; };
+    if p is AstPrim::Get && size(&vals) = 2 { return getSteps(dest, get(&vals, 0), get(&vals, 1), cur); };
+    if p is AstPrim::ListPush && size(&vals) = 2 {
+        if isGhostLocalOrFn(penv, caller, dest) { return proofPushSteps(dest, get(&vals, 0), get(&vals, 1), cur); };
+        return pushSteps(dest, get(&vals, 0), get(&vals, 1), cur);
     };
-    if p is AstPrim::ListPush {
-        if size(args) != 2 { return StepsResult { ok: false, steps: [], state: state }; };
-        a0 = get(args, 0);
-        a1 = get(args, 1);
-        listRef = operandAt(a0, 0, size(a0), state);
-        if !listRef.ok { return StepsResult { ok: false, steps: [], state: listRef.state }; };
-        valRef = operandAt(a1, 0, size(a1), listRef.state);
-        if !valRef.ok { return StepsResult { ok: false, steps: [], state: valRef.state }; };
-        if isGhostLocalOrFn(penv, caller, dest) { return proofPushSteps(dest, listRef.refVal, valRef.refVal, valRef.state); };
-        return pushSteps(dest, listRef.refVal, valRef.refVal, valRef.state);
-    };
-    if p is AstPrim::ListSet {
-        if size(args) != 3 { return StepsResult { ok: false, steps: [], state: state }; };
-        a0 = get(args, 0);
-        a1 = get(args, 1);
-        a2 = get(args, 2);
-        listRef = operandAt(a0, 0, size(a0), state);
-        if !listRef.ok { return StepsResult { ok: false, steps: [], state: listRef.state }; };
-        idxRef = operandAt(a1, 0, size(a1), listRef.state);
-        if !idxRef.ok { return StepsResult { ok: false, steps: [], state: idxRef.state }; };
-        valRef = operandAt(a2, 0, size(a2), idxRef.state);
-        if !valRef.ok { return StepsResult { ok: false, steps: [], state: valRef.state }; };
-        return setSteps(dest, listRef.refVal, idxRef.refVal, valRef.refVal, valRef.state);
-    };
-    if p is AstPrim::ListPop {
-        if size(args) != 1 { return StepsResult { ok: false, steps: [], state: state }; };
-        a0 = get(args, 0);
-        listRef = operandAt(a0, 0, size(a0), state);
-        if !listRef.ok { return StepsResult { ok: false, steps: [], state: listRef.state }; };
-        return popSteps(dest, listRef.refVal, listRef.state);
-    };
-    if p is AstPrim::Last {
-        if size(args) != 1 { return StepsResult { ok: false, steps: [], state: state }; };
-        a0 = get(args, 0);
-        listRef = operandAt(a0, 0, size(a0), state);
-        if !listRef.ok { return StepsResult { ok: false, steps: [], state: listRef.state }; };
-        return lastSteps(dest, listRef.refVal, listRef.state);
-    };
-    if p is AstPrim::First {
-        if size(args) != 1 { return StepsResult { ok: false, steps: [], state: state }; };
-        a0 = get(args, 0);
-        listRef = operandAt(a0, 0, size(a0), state);
-        if !listRef.ok { return StepsResult { ok: false, steps: [], state: listRef.state }; };
-        return firstSteps(dest, listRef.refVal, listRef.state);
-    };
-    return StepsResult { ok: false, steps: [], state: state };
+    if p is AstPrim::ListSet && size(&vals) = 3 { return setSteps(dest, get(&vals, 0), get(&vals, 1), get(&vals, 2), cur); };
+    if p is AstPrim::ListPop && size(&vals) = 1 { return popSteps(dest, get(&vals, 0), cur); };
+    if p is AstPrim::Last && size(&vals) = 1 { return lastSteps(dest, get(&vals, 0), cur); };
+    if p is AstPrim::First && size(&vals) = 1 { return firstSteps(dest, get(&vals, 0), cur); };
+    return StepsResult { ok: false, steps: [], state: cur };
 };
 
 struct FnClauseTok { pub isWord: Bool, pub text: String };
@@ -1916,7 +1885,7 @@ fn fnValueSignature(base: &List<AstNode>, storage: &StorageInfo, table: &TypeTab
 };
 
 struct CallSnapshots { pub ok: Bool, pub state: BuildState, pub steps: List<EncStep>, pub locals: List<Int>, pub refs: List<ValueRef> };
-fn snapshotOperand(arg: &List<Token>, narrowed: Option<String>, snap: CallSnapshots) -> CallSnapshots ~ {
+fn snapshotOperand(penv: &ProgramEnv, arg: &List<Token>, narrowed: Option<String>, expectedTy: &List<Token>, snap: CallSnapshots) -> CallSnapshots ~ {
     if !snap.ok { return snap; };
     snapState = snap.state;
     steps = snap.steps;
@@ -1929,12 +1898,16 @@ fn snapshotOperand(arg: &List<Token>, narrowed: Option<String>, snap: CallSnapsh
     if !val.ok {
         return CallSnapshots { ok: false, state: val.state, steps: steps, locals: locals, refs: refs };
     };
-    alloc = freshLocal(val.state);
-    local = alloc.id;
+    state = val.state;
+    local = freshLocalIn(&mut state);
+    if size(expectedTy) > 0 {
+        dSt = recordTempType(penv, &mut state, local, expectedTy);
+    } else {
+        dSt = recordTempTypeFromRef(penv, &mut state, local, &val.refVal);
+    };
     steps.push(assignStep(local, val.refVal));
     locals.push(local);
     refs.push(localRef(local));
-    state = alloc.state;
     if narrowed is Option::Some {
         constructor = (narrowed as Option::Some).value;
         req = argumentVariantRequirement(&constructor, localRef(local), state);
@@ -2073,9 +2046,15 @@ fn indirectCall(
     sigEnsures = sig.ensures;
     if !sigOk || size(args) != size(&sigArgs) { return badCallProof(sigExtra, state); };
     snap = CallSnapshots { ok: true, state: state, steps: [], locals: [], refs: [] };
+    let noExpTy: List<Token> = [];
     for i in 0..size(args) {
-        narrowed = narrowedVariantType(get(&sigArgs, i));
-        snap = snapshotOperand(get(args, i), narrowed, snap);
+        sArg = &get(sigArgs, i);
+        narrowed = narrowedVariantType(sArg);
+        if penv.aux.monoByBase.size() > 0 && isConcreteProofType(sArg) {
+            snap = snapshotOperand(penv, get(args, i), narrowed, sArg, snap);
+        } else {
+            snap = snapshotOperand(penv, get(args, i), narrowed, &noExpTy, snap);
+        };
     };
     if !snap.ok { return badCallProof(sigExtra, snap.state); };
     snapState = snap.state;
@@ -2864,9 +2843,9 @@ fn fieldTypeOfStructTokens(penv: &ProgramEnv, objTy: &List<Token>, fld: &String)
     ftOpt = fieldTypeLookup(&(*d).structFields, fld);
     if ftOpt is Option::None { return Option::None; };
     ft = (ftOpt as Option::Some).value;
-    gpIdx = penv.genericStructParams.lookupIndex(&base);
+    gpIdx = penv.aux.genericStructParams.lookupIndex(&base);
     if gpIdx < 0 { return Option::Some { value: ft }; };
-    gParams = penv.genericStructParams.valueRefAt(gpIdx);
+    gParams = penv.aux.genericStructParams.valueRefAt(gpIdx);
     nArgs = numberAt(&uTy, 2);
     if nArgs < 0 { return Option::None; };
     let typeArgs: List<List<Token>> = [];
@@ -3041,10 +3020,10 @@ fn collectBlanketStubMatchesInTerm(
             ti = penv.instanceTargets.lookupIndex(&hname);
             if ti >= 0 { target = clone(*penv.instanceTargets.valueRefAt(ti)); };
         };
-        si = penv.stubBlankets.lookupIndex(&target);
+        si = penv.aux.stubBlankets.lookupIndex(&target);
         if si >= 0 {
             (*seenStubs).insert(clone(target));
-            spec = penv.stubBlankets.valueRefAt(si);
+            spec = penv.aux.stubBlankets.valueRefAt(si);
             if !matchBlanketStubArgs(penv, callee, callSubst, &args, &(*spec).typeParams, &(*spec).paramTys) {
                 (*failedStubs).insert(target);
             };
@@ -3102,7 +3081,7 @@ fn applyCallSiteBlanketStubs(
     dest: Int,
     env: SplitEnv
 ) -> SplitEnv ~ {
-    if size(&caller.typeParams) = 0 || size(&callee.typeParams) = 0 || penv.stubBlankets.size() = 0 {
+    if size(&caller.typeParams) = 0 || size(&callee.typeParams) = 0 || penv.aux.stubBlankets.size() = 0 {
         return env;
     };
     if size(args) != size(&callee.params) { return env; };
@@ -3155,9 +3134,9 @@ fn applyCallSiteBlanketStubs(
         if si < seenStubs.size() {
             stubName = seenStubs.elementRef(si);
             if !failedStubs.contains(stubName) {
-                bi = penv.stubBlankets.lookupIndex(stubName);
+                bi = penv.aux.stubBlankets.lookupIndex(stubName);
                 if bi >= 0 {
-                    bc = clone((*penv.stubBlankets.valueRefAt(bi)).checkName);
+                    bc = clone((*penv.aux.stubBlankets.valueRefAt(bi)).checkName);
                     remapped.push(EnvEntry { name: clone(*stubName), value: [word(String::fromStr("const")), word(String::fromStr("fn")), name(bc)] });
                 };
             };
@@ -3195,12 +3174,14 @@ fn addMutPost(penv: &ProgramEnv, callee: &FnInfo, snapLocals: &List<Int>, idx: I
     if lIdx < 0 { return acc; };
     d = callee.locals.valueRefAt(lIdx);
     if !(*d).hasName || !listHasString(&callee.specMutParams, &(*d).name) { return acc; };
-    alloc = freshLocal(acc.state);
-    postLocal = alloc.id;
+    stAlloc = acc.state;
+    postLocal = freshLocalIn(&mut stAlloc);
+    postTy = paramSourceType(callee, p, &(*d).ty);
+    dPt = recordTempType(penv, &mut stAlloc, postLocal, &postTy);
     snapLocal = p;
     if idx < size(snapLocals) { snapLocal = get(snapLocals, idx); };
     acc.steps.push(havocStep(postLocal)); p4t7 = mem::replace(&mut acc.steps, []);
-    pb = assumeTypeIntAndFieldBounds(penv, &(*d).ty, postLocal, p4t7, markStored(alloc.state, postLocal));
+    pb = assumeTypeIntAndFieldBounds(penv, &(*d).ty, postLocal, p4t7, markStored(stAlloc, postLocal));
     postSteps2 = if pb.ok { pb.steps } else { [] };
     acc.entries.push(PostLocalEntry { name: clone((*d).name), postLocal: postLocal, snapLocal: snapLocal }); p4t8 = mem::replace(&mut acc.entries, []);
     return MutPostAcc {
@@ -3233,16 +3214,19 @@ fn addHeldPost(
         return HeldPostAcc { ok: false, extra: accExtra, state: accState, steps: accSteps, entries: accEntries };
     };
     snapLocal = get(snapLocals, pIdx);
-    valAlloc = freshLocal(accState);
-    valLocal = valAlloc.id;
+    stVal = accState;
+    valLocal = freshLocalIn(&mut stVal);
     valRef = localRef(valLocal);
     innerTy = unref(&h.leaf.ty);
-    tf = typeFacts(penv, callee, valLocal, &innerTy, TypedSteps { ok: true, extra: accExtra, steps: [], state: valAlloc.state });
+    dVt = recordTempType(penv, &mut stVal, valLocal, &innerTy);
+    tf = typeFacts(penv, callee, valLocal, &innerTy, TypedSteps { ok: true, extra: accExtra, steps: [], state: stVal });
     if !tf.ok { return HeldPostAcc { ok: false, extra: tf.extra, state: tf.state, steps: accSteps, entries: accEntries }; };
     reb = replacePlace(true, penv, &(*d).ty, localRef(snapLocal), &h.leaf.path, valRef, tf.extra, tf.state);
     if !reb.ok { return HeldPostAcc { ok: false, extra: reb.extra, state: reb.state, steps: accSteps, entries: accEntries }; };
-    postAlloc = freshLocal(reb.state);
-    postLocal = postAlloc.id;
+    stPost = reb.state;
+    postLocal = freshLocalIn(&mut stPost);
+    hPostTy = paramSourceType(callee, h.localId, &(*d).ty);
+    dHt = recordTempType(penv, &mut stPost, postLocal, &hPostTy);
     steps = accSteps; steps.push(havocStep(valLocal));
     steps = appendSteps(steps, &tf.steps);
     steps = appendSteps(steps, &reb.steps);
@@ -3251,7 +3235,7 @@ fn addHeldPost(
     return HeldPostAcc {
         ok: true,
         extra: reb.extra,
-        state: postAlloc.state,
+        state: stPost,
         steps: steps,
         entries: p4t9
     };
@@ -3334,6 +3318,28 @@ fn maybeExactEqSteps(caller: &FnInfo, dest: Int, snapRefs: &List<ValueRef>, stat
     ];
     return StepsResult { ok: true, steps: steps, state: eqAlloc.state };
 };
+fn snapshotCalleeParam(
+    penv: &ProgramEnv,
+    callee: &FnInfo,
+    concreteCallee: Bool,
+    pId: Int,
+    arg: &List<Token>,
+    narrowed: Option<String>,
+    snap: CallSnapshots
+) -> CallSnapshots ~ {
+    if concreteCallee {
+        pLi = callee.locals.lookupIndex(&pId);
+        if pLi >= 0 {
+            pTy = &(*callee.locals.valueRefAt(pLi)).ty;
+            if isConcreteProofType(pTy) {
+                srcTy = paramSourceType(callee, pId, pTy);
+                return snapshotOperand(penv, arg, narrowed, &srcTy, snap);
+            };
+        };
+    };
+    let noExpTy: List<Token> = [];
+    return snapshotOperand(penv, arg, narrowed, &noExpTy, snap);
+};
 fn directCall(
     penv: &ProgramEnv,
     erasedLocals: &HashSet<Int>,
@@ -3372,10 +3378,12 @@ fn directCall(
     if !held.ok { return badCallProof(extra, state); };
 
     // 1. Snapshot arguments.
+    concreteCallee = penv.aux.monoByBase.size() > 0 && !fnHasRealGenericParams(callee);
     snap = CallSnapshots { ok: true, state: state, steps: [], locals: [], refs: [] };
     for i in 0..size(args) {
-        narrowed = narrowedValueParam(callee, get(&callee.params, i));
-        snap = snapshotOperand(get(args, i), narrowed, snap);
+        pId = get(&callee.params, i);
+        narrowed = narrowedValueParam(callee, pId);
+        snap = snapshotCalleeParam(penv, callee, concreteCallee, pId, get(args, i), narrowed, snap);
     };
     if !snap.ok { return badCallProof(extra, snap.state); };
     snapState = snap.state;
@@ -3466,6 +3474,8 @@ fn directCall(
                     && (listHasString(&callee.specWrites, &(*wd).name) || (size(&callee.specWrites) = 0 && isDynMutHolderTy(&penv.storage, &penv.table, &(*wd).ty))) {
                     wAlloc = freshLocal(vState2);
                     vState2 = wAlloc.state;
+                    wTy = paramSourceType(callee, wp, &(*wd).ty);
+                    dWt = recordTempType(penv, &mut vState2, wAlloc.id, &wTy);
                     byValWriteSteps.push(havocStep(wAlloc.id));
                     postEnv = bindSplitOldLocal(postEnv, clone((*wd).name), get(&snapLocals, wi));
                     postEnv = bindSplitLocal(postEnv, clone((*wd).name), wAlloc.id);

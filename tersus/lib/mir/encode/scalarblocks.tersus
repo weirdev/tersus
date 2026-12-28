@@ -37,6 +37,7 @@ import mir::analysis::fninfo {
     StorageInfo,
     buildFnTable,
     buildFnTableWithSelected,
+    fnTableIndex,
     isModelBoxName,
     isModelSequenceName,
     isModelSliceName,
@@ -93,12 +94,17 @@ import mir::encode::references {
 import mir::encode::sequence { applyStep };
 import mir::encode::types {
     ProgramEnv,
+    ProgramEnvAux,
     buildGenericStructParams,
     buildGhostFnSet,
     buildInstanceTargets,
+    buildMonoByBase,
     buildSharedEnvData,
     buildStubBlanketSpecs,
     lookupInvariantClauses,
+    paramSourceType,
+    recordTempTypeFromHint,
+    refineCheckToImplMono,
     splitEnvHas
 };
 import mir::encode::variants { variantPredicate };
@@ -635,18 +641,21 @@ fn typedIntOpKey(op: &String, kOpt: Option<IntKind>, alwaysTag: Bool) -> String 
     return clone(op);
 };
 fn scalarBitwiseOp(fnInfo: &FnInfo, op: &String, dest: Int, row: &List<Token>, argc: Int, acc: StepsResult) -> StepsResult ~ {
-    if argc != 2 { return StepsResult { ok: false, ..acc }; };
+    if argc != 2 { acc.ok = false; return acc; };
     middle = operandEnd(row, 5);
     end = operandEnd(row, middle);
     if end != size(row) || !validOperand(row, 5, middle) || !validOperand(row, middle, end) {
-        return StepsResult { ok: false, ..acc };
+        acc.ok = false;
+        return acc;
     };
+    steps = acc.steps;
+    lhs = operandAt(row, 5, middle, acc.state);
+    if !lhs.ok { return StepsResult { ok: false, steps: steps, state: lhs.state }; };
+    rhs = operandAt(row, middle, end, lhs.state);
+    if !rhs.ok { return StepsResult { ok: false, steps: steps, state: rhs.state }; };
+    st = rhs.state;
     if op.eqStr("bitAnd") {
-        lhs = operandAt(row, 5, middle, acc.state);
-        if !lhs.ok { return StepsResult { ok: false, state: lhs.state, ..acc }; };
-        rhs = operandAt(row, middle, end, lhs.state);
-        if !rhs.ok { return StepsResult { ok: false, state: rhs.state, ..acc }; };
-        acc.steps.push(applyBuiltinStep(dest, ValidatorBuiltin::BitAnd, [lhs.refVal, rhs.refVal])); p4t3 = mem::replace(&mut acc.steps, []); steps = p4t3;
+        steps.push(applyBuiltinStep(dest, ValidatorBuiltin::BitAnd, [lhs.refVal, rhs.refVal]));
         rk = constIntOperand(row, middle, end);
         lk = constIntOperand(row, 5, middle);
         hasMask = false;
@@ -658,51 +667,47 @@ fn scalarBitwiseOp(fnInfo: &FnInfo, op: &String, dest: Int, row: &List<Token>, a
             hasMask = true;
             maskVal = lk.value;
         };
+        zero = literalInt(0, st);
+        if !zero.ok { return StepsResult { ok: false, steps: steps, state: zero.state }; };
+        st = zero.state;
         if hasMask {
-            zero = literalInt(0, rhs.state);
-            if !zero.ok { return StepsResult { ok: false, steps: steps, state: zero.state }; };
-            maskRef = literalInt(maskVal, zero.state);
+            maskRef = literalInt(maskVal, st);
             if !maskRef.ok { return StepsResult { ok: false, steps: steps, state: maskRef.state }; };
+            st = maskRef.state;
             steps.push(assumeStep(3, termRef(zero.id), localRef(dest)));
             steps.push(assumeStep(3, localRef(dest), termRef(maskRef.id)));
-            return assumeDestIntRange(fnInfo, dest, steps, maskRef.state);
         };
-        zero = literalInt(0, rhs.state);
-        if !zero.ok { return StepsResult { ok: false, steps: steps, state: zero.state }; };
-        return assumeDestIntRange(fnInfo, dest, steps, zero.state);
+        return assumeDestIntRange(fnInfo, dest, steps, st);
     };
     opKey = typedIntOpKey(op, destIntKind(fnInfo, dest), false);
-    stOp = acc.state;
-    calledId = internSymbol(ValidatorSymbol::Op { name: opKey.asStr() }, &mut stOp);
-    lhs = operandAt(row, 5, middle, stOp);
-    if !lhs.ok { return StepsResult { ok: false, state: lhs.state, ..acc }; };
-    rhs = operandAt(row, middle, end, lhs.state);
-    if !rhs.ok { return StepsResult { ok: false, state: rhs.state, ..acc }; };
-    acc.steps.push(applySymStep(dest, calledId, [lhs.refVal, rhs.refVal])); p4t3b = mem::replace(&mut acc.steps, []); steps = p4t3b;
-    return assumeDestIntRange(fnInfo, dest, steps, rhs.state);
+    calledId = internSymbol(ValidatorSymbol::Op { name: opKey.asStr() }, &mut st);
+    steps.push(applySymStep(dest, calledId, [lhs.refVal, rhs.refVal]));
+    return assumeDestIntRange(fnInfo, dest, steps, st);
 };
 fn scalarShiftOp(fnInfo: &FnInfo, op: &String, dest: Int, row: &List<Token>, argc: Int, acc: StepsResult) -> StepsResult ~ {
-    if argc != 2 { return StepsResult { ok: false, ..acc }; };
+    if argc != 2 { acc.ok = false; return acc; };
     middle = operandEnd(row, 5);
     end = operandEnd(row, middle);
     if end != size(row) || !validOperand(row, 5, middle) || !validOperand(row, middle, end) {
-        return StepsResult { ok: false, ..acc };
+        acc.ok = false;
+        return acc;
     };
     width = 64;
     dkOpt = destIntKind(fnInfo, dest);
     if dkOpt is Option::Some { width = intKindBits((dkOpt as Option::Some).value); };
     opKey = typedIntOpKey(op, dkOpt, false);
+    steps = acc.steps;
     stOp = acc.state;
     calledId = internSymbol(ValidatorSymbol::Op { name: opKey.asStr() }, &mut stOp);
     lhs = operandAt(row, 5, middle, stOp);
-    if !lhs.ok { return StepsResult { ok: false, state: lhs.state, ..acc }; };
+    if !lhs.ok { return StepsResult { ok: false, steps: steps, state: lhs.state }; };
     rhs = operandAt(row, middle, end, lhs.state);
-    if !rhs.ok { return StepsResult { ok: false, state: rhs.state, ..acc }; };
+    if !rhs.ok { return StepsResult { ok: false, steps: steps, state: rhs.state }; };
     zero = literalInt(0, rhs.state);
-    if !zero.ok { return StepsResult { ok: false, state: zero.state, ..acc }; };
+    if !zero.ok { return StepsResult { ok: false, steps: steps, state: zero.state }; };
     limit = literalInt(width, zero.state);
-    if !limit.ok { return StepsResult { ok: false, state: limit.state, ..acc }; };
-    acc.steps.push(checkStep(3, termRef(zero.id), clone(rhs.refVal))); p4t4 = mem::replace(&mut acc.steps, []); steps = p4t4;
+    if !limit.ok { return StepsResult { ok: false, steps: steps, state: limit.state }; };
+    steps.push(checkStep(3, termRef(zero.id), clone(rhs.refVal)));
     steps.push(checkStep(2, clone(rhs.refVal), termRef(limit.id)));
     steps.push(applySymStep(dest, calledId, [lhs.refVal, rhs.refVal]));
     if op.eqStr("lshr") {
@@ -714,20 +719,22 @@ fn scalarShiftOp(fnInfo: &FnInfo, op: &String, dest: Int, row: &List<Token>, arg
     return assumeDestIntRange(fnInfo, dest, steps, limit.state);
 };
 fn scalarIntBinNoCheckOp(fnInfo: &FnInfo, op: &String, dest: Int, row: &List<Token>, argc: Int, acc: StepsResult) -> StepsResult ~ {
-    if argc != 2 { return StepsResult { ok: false, ..acc }; };
+    if argc != 2 { acc.ok = false; return acc; };
     middle = operandEnd(row, 5);
     end = operandEnd(row, middle);
     if end != size(row) || !validOperand(row, 5, middle) || !validOperand(row, middle, end) {
-        return StepsResult { ok: false, ..acc };
+        acc.ok = false;
+        return acc;
     };
     opKey = typedIntOpKey(op, destIntKind(fnInfo, dest), true);
+    steps = acc.steps;
     stOp = acc.state;
     calledId = internSymbol(ValidatorSymbol::Op { name: opKey.asStr() }, &mut stOp);
     lhs = operandAt(row, 5, middle, stOp);
-    if !lhs.ok { return StepsResult { ok: false, state: lhs.state, ..acc }; };
+    if !lhs.ok { return StepsResult { ok: false, steps: steps, state: lhs.state }; };
     rhs = operandAt(row, middle, end, lhs.state);
-    if !rhs.ok { return StepsResult { ok: false, state: rhs.state, ..acc }; };
-    acc.steps.push(applySymStep(dest, calledId, [lhs.refVal, rhs.refVal])); p4tWs = mem::replace(&mut acc.steps, []); steps = p4tWs;
+    if !rhs.ok { return StepsResult { ok: false, steps: steps, state: rhs.state }; };
+    steps.push(applySymStep(dest, calledId, [lhs.refVal, rhs.refVal]));
     return assumeDestIntRange(fnInfo, dest, steps, rhs.state);
 };
 fn scalarIntUnaryOp(fnInfo: &FnInfo, op: &String, dest: Int, row: &List<Token>, argc: Int, acc: StepsResult) -> StepsResult ~ {
@@ -1353,8 +1360,8 @@ fn scalarAssignment(
     dest = integerAt(row, 1);
     if dest is Option::None || !fnInfo.locals.contains((dest as Option::Some).value) { return BlockSteps { ok: false, ..acc }; };
     destId = (dest as Option::Some).value;
-    if size(&acc.state.deferredInv.movedDrop) > 0 {
-        dMv = defListRemove(&mut acc.state.deferredInv.movedDrop, destId);
+    if size(&acc.state.lits.deferredInv.movedDrop) > 0 {
+        dMv = defListRemove(&mut acc.state.lits.deferredInv.movedDrop, destId);
     };
     if wordIs(row, 2, "borrow") || wordIs(row, 2, "borrowmut") {
         br = encodeBorrowStatement(penv, fnInfo, destId, row, acc.extra, acc.state);
@@ -1403,9 +1410,9 @@ fn scalarAssignment(
     };
     source = operandAt(row, 3, size(row), comp.state);
     if !source.ok { return BlockSteps { ok: false, extra: comp.extra, steps: comp.steps, state: source.state, conditions: acc.conditions }; };
-    stUse = propagateDeferredInvRef(source.state, destId, &source.refVal);
+    dUse = propagateDeferredInvRef(&mut source.state, destId, &source.refVal);
     assign = assignStep(destId, source.refVal);
-    comp.steps.push(assign); p4t14 = mem::replace(&mut comp.steps, []); result = StepsResult { ok: true, steps: p4t14, state: stUse };
+    comp.steps.push(assign); p4t14 = mem::replace(&mut comp.steps, []); result = StepsResult { ok: true, steps: p4t14, state: source.state };
     conds = acc.conditions; conds.remove(&destId);
     if ctx.refs.modelled && useSourceHasDestIntRange(fnInfo, destId, row, &result.state) {
         return BlockSteps { ok: true, extra: comp.extra, steps: result.steps, state: result.state, conditions: conds };
@@ -1431,8 +1438,8 @@ fn scalarCall(
     accExtra = acc.extra;
     accSteps = acc.steps;
     accState = acc.state;
-    if size(&accState.deferredInv.owners) > 0 {
-        touched = deferredInvTouchedByCall(&ctx.refs, caller, &accState.deferredInv.owners, &accState.deferredInv.locals, row);
+    if size(&accState.lits.deferredInv.owners) > 0 {
+        touched = deferredInvTouchedByCall(&ctx.refs, caller, &accState.lits.deferredInv.owners, &accState.lits.deferredInv.locals, row);
         if size(&touched) > 0 {
             chk = checkDeferredInvariants(penv, caller, &touched, accExtra, accSteps, accState);
             if !chk.ok { return rejectedBlock(chk.extra, chk.state); };
@@ -1449,11 +1456,11 @@ fn scalarCall(
         cmIdx = deferredInvBlockIndex(&ctx.deferredInv, srcBlockId);
         if cmIdx >= 0 && cmIdx < size(&ctx.deferredInv.callMovedLists) {
             for cmLoc in get(&ctx.deferredInv.callMovedLists, cmIdx) {
-                dCm = defListAdd(&mut called.state.deferredInv.movedDrop, cmLoc);
+                dCm = defListAdd(&mut called.state.lits.deferredInv.movedDrop, cmLoc);
             };
         };
-        if size(&called.state.deferredInv.movedDrop) > 0 {
-            dCmD = defListRemove(&mut called.state.deferredInv.movedDrop, called.dest);
+        if size(&called.state.lits.deferredInv.movedDrop) > 0 {
+            dCmD = defListRemove(&mut called.state.lits.deferredInv.movedDrop, called.dest);
         };
     };
     target = called.target;
@@ -1614,9 +1621,9 @@ fn finishScalarBlock(
         if fnInfo.hasReturn && (!fnInfo.isMain || size(&fnInfo.params) != 0) {
             accSteps.push(encStep(ExecutionStep::RequireDefined { value: localRef(0) }));
         };
-        if size(&accState.deferredInv.owners) > 0 || defListHas(&accState.deferredInv.locals, 0) {
-            toCheck = sortedUniqueIntList(&accState.deferredInv.owners);
-            if defListHas(&accState.deferredInv.locals, 0) && !defListHas(&accState.deferredInv.owners, 0) {
+        if size(&accState.lits.deferredInv.owners) > 0 || defListHas(&accState.lits.deferredInv.locals, 0) {
+            toCheck = sortedUniqueIntList(&accState.lits.deferredInv.owners);
+            if defListHas(&accState.lits.deferredInv.locals, 0) && !defListHas(&accState.lits.deferredInv.owners, 0) {
                 toCheck.push(0);
             };
             chk = checkDeferredInvariants(penv, fnInfo, &toCheck, accExtra, accSteps, accState);
@@ -1696,6 +1703,7 @@ fn blockDefinition(penv: &ProgramEnv, env: &SplitEnv, name: Int, proofId: Int, a
     saved = freshLocal(term.state);
     local = saved.id;
     state = copyProofValueMeta(saved.state, &termValue, local);
+    dDt = recordTempTypeFromHint(penv, &mut state, local, &termValue, term.tyHint);
     assign = assignStep(local, termValue);
     state.exports.insert(defName, [word(String::fromStr("copy")), intToken(local)]);
     p4t16 = appendSteps(accSteps, &termSteps); p4t16.push(assign);
@@ -1996,15 +2004,15 @@ fn loadBlockDeferredInv(ctx: &ScalarContext, blockId: Int, state: &mut BuildStat
     if ctx.deferredInv.hasAny {
         sIdx = deferredInvBlockIndex(&ctx.deferredInv, blockId);
         if sIdx >= 0 && sIdx < size(&ctx.deferredInv.ownerLists) && sIdx < size(&ctx.deferredInv.localLists) && sIdx < size(&ctx.deferredInv.movedLists) {
-            (*state).deferredInv.owners = clone(get(&ctx.deferredInv.ownerLists, sIdx));
-            (*state).deferredInv.locals = clone(get(&ctx.deferredInv.localLists, sIdx));
-            (*state).deferredInv.movedDrop = clone(get(&ctx.deferredInv.movedLists, sIdx));
+            (*state).lits.deferredInv.owners = clone(get(&ctx.deferredInv.ownerLists, sIdx));
+            (*state).lits.deferredInv.locals = clone(get(&ctx.deferredInv.localLists, sIdx));
+            (*state).lits.deferredInv.movedDrop = clone(get(&ctx.deferredInv.movedLists, sIdx));
             return 0;
         };
     };
-    if size(&(*state).deferredInv.owners) > 0 { (*state).deferredInv.owners = []; };
-    if size(&(*state).deferredInv.locals) > 0 { (*state).deferredInv.locals = []; };
-    if size(&(*state).deferredInv.movedDrop) > 0 { (*state).deferredInv.movedDrop = []; };
+    if size(&(*state).lits.deferredInv.owners) > 0 { (*state).lits.deferredInv.owners = []; };
+    if size(&(*state).lits.deferredInv.locals) > 0 { (*state).lits.deferredInv.locals = []; };
+    if size(&(*state).lits.deferredInv.movedDrop) > 0 { (*state).lits.deferredInv.movedDrop = []; };
     return 0;
 };
 fn scalarBlock(
@@ -2791,6 +2799,16 @@ fn encodeFunctionWire(
             };
         };
     };
+    curFnIdx = fnTableIndex(&penv.functions, &info.name);
+    initState.lits.currentFnIdx = curFnIdx;
+    if curFnIdx < 0 && penv.aux.monoByBase.size() > 0 {
+        for lid in &info.localIds {
+            li = info.locals.lookupIndex(&lid);
+            if li >= 0 {
+                initState.lits.tempLocalTypes.insert(lid, paramSourceType(info, lid, &(*info.locals.valueRefAt(li)).ty));
+            };
+        };
+    };
     pbind = ParamBindAcc { bindings: [], state: initState };
     for param in &info.params {
         pbind = addParamBinding(param, pbind);
@@ -2861,8 +2879,8 @@ fn encodeFunctionWire(
     accExtra = acc.extra;
     blocks = acc.blocks;
     accState = acc.state;
-    if size(&accState.literalApps) != 0 {
-        placed = placeBlockLiterals(blocks, &accState.literalApps);
+    if size(&accState.lits.apps) != 0 {
+        placed = placeBlockLiterals(blocks, &accState.lits.apps);
         if !placed.ok { return badFunctionWire(accExtra); };
         blocks = placed.blocks;
     };
@@ -2908,6 +2926,8 @@ fn encodeScalarFnInfo(prog: &FullProgram, extra: List<AstNode>, rules: HashMap<S
         };
         if gFlag { ghostFnSet.insert(clone((*fi0).name)); };
     };
+    monoByBase = buildMonoByBase(&fnNames);
+    checkToImpl = refineCheckToImplMono(&allFns, &table, &monoByBase, defImplNameForCheckNameMap(&prog.defs));
     penv = ProgramEnv {
         baseArena: baseArena,
         functions: allFns,
@@ -2921,12 +2941,15 @@ fn encodeScalarFnInfo(prog: &FullProgram, extra: List<AstNode>, rules: HashMap<S
         storage: storage,
         table: table,
         invariants: invs.clauses,
-        checkToImpl: defImplNameForCheckNameMap(&prog.defs),
-        stubBlankets: stubBlankets,
-        genericStructParams: genStructParams,
+        checkToImpl: checkToImpl,
         instanceTargets: buildInstanceTargets(prog),
         ghostFns: ghostFnSet,
-        dropByOwner: buildDropByOwner(prog)
+        aux: ProgramEnvAux {
+            stubBlankets: stubBlankets,
+            genericStructParams: genStructParams,
+            dropByOwner: buildDropByOwner(prog),
+            monoByBase: monoByBase
+        }
     };
     res = encodeFunctionWire(prog, &penv, [], false, false, info);
     if !res.ok { return bad; };

@@ -57,6 +57,7 @@ import mir::encode::calls {
     proofFnInfoPure,
     proofSingleCalleePure,
     resolveEnvCallee,
+    resolveEnvRawCallee,
     resolveProofCalleeName,
     resolveProofFnIndex
 };
@@ -89,19 +90,25 @@ import mir::encode::references {
 };
 import mir::encode::sequence { applyStep };
 import mir::encode::sequencefacts { proofBuiltin };
-import mir::encode::types { ProgramEnv, SharedEnvData, splitEnvHas, splitEnvLookup };
+import mir::encode::types {
+    ProgramEnv, SharedEnvData, borrowOfProofHint, boxDerefProofHint, derefOfProofHint,
+    intKindWireStr, isUntypedIntProofArg, recordBinaryArithTempType, recordFieldTempType, recordFnRetType,
+    recordIntTempType, resolveProofCallee, resolveProofFieldObjType, resolveProofTypeHint, snapshotProofCallFactArgs, splitEnvHas, splitEnvLookup
+};
 import mir::encode::variants { requireNarrowedProofArgs, variantRequirement };
 import mir::encode::wire {
     BuildState,
     EncStep,
     StepsResult,
     ValidatorSymbol,
+    addProofHint,
     applyBuiltinStep,
     applySymStep,
     checkStep,
     encStep,
     fieldSymbol,
     freshLocal,
+    freshLocalIn,
     internSymbol,
     literalInt,
     localRef,
@@ -181,12 +188,14 @@ fn mayDivergeFn(base: &List<AstNode>, extra: &List<AstNode>, info: &FnInfo) -> B
 struct CondEntry { pub relation: Int, pub leftLocal: Int, pub rightLocal: Int };
 impl Clone for CondEntry { };
 
-struct ExprResult { pub ok: Bool, pub extra: List<AstNode>, pub steps: List<EncStep>, pub value: ValueRef, pub state: BuildState };
-struct ExprArgs { pub ok: Bool, pub extra: List<AstNode>, pub steps: List<EncStep>, pub values: List<ValueRef>, pub state: BuildState };
+struct ExprResult { pub ok: Bool, pub extra: List<AstNode>, pub steps: List<EncStep>, pub value: ValueRef, pub tyHint: Int, pub state: BuildState };
 fn unmodeledExpr(extra: List<AstNode>, state: BuildState) -> ExprResult
     [{}]
     [{ affirm return.ok === false; }] ~ {
-    return ExprResult { ok: false, extra: extra, steps: [], value: termRef(0), state: state };
+    return ExprResult { ok: false, extra: extra, steps: [], value: termRef(0), tyHint: 0, state: state };
+};
+fn okExpr(extra: List<AstNode>, steps: List<EncStep>, value: ValueRef, state: BuildState) -> ExprResult ~ {
+    return ExprResult { ok: true, extra: extra, steps: steps, value: value, tyHint: 0, state: state };
 };
 fn withInlineDepth(state: BuildState, depth: Int) -> BuildState ~ {
     dId = mem::replace(&mut state.inlineDepth, depth);
@@ -366,11 +375,12 @@ fn exprProofCallFacts(penv: &ProgramEnv, callee: &String, refs: &List<ValueRef>,
 fn exprApply1(penv: &ProgramEnv, env: &SplitEnv, fnVal: ValidatorFn, argId: Int, extra: List<AstNode>, state: BuildState) -> ExprResult ~ {
     arg = exprOperand(penv, env, argId, extra, state);
     if !arg.ok { return arg; };
-    alloc = freshLocal(arg.state);
-    local = alloc.id;
+    stAlloc = arg.state;
+    local = freshLocalIn(&mut stAlloc);
+    dIt = recordIntTempType(penv, &mut stAlloc, local);
     apply = applyStep(local, fnVal, [arg.value]);
     arg.steps.push(apply); p4t0 = mem::replace(&mut arg.steps, []);
-    return ExprResult { ok: true, extra: arg.extra, steps: p4t0, value: localRef(local), state: alloc.state };
+    return okExpr(arg.extra, p4t0, localRef(local), stAlloc);
 };
 fn exprField(penv: &ProgramEnv, env: &SplitEnv, hasOwner: Bool, owner: &String, field: &String, argId: Int, extra: List<AstNode>, state: BuildState) -> ExprResult ~ {
     arg = exprOperand(penv, env, argId, extra, state);
@@ -378,18 +388,63 @@ fn exprField(penv: &ProgramEnv, env: &SplitEnv, hasOwner: Bool, owner: &String, 
     st = arg.state;
     sym = fieldSymbol(&penv.storage, &st, hasOwner, owner, field);
     calledId = internSymbol(sym, &mut st);
-    alloc = freshLocal(st);
-    local = alloc.id;
-    apply = applySymStep(local, calledId, [arg.value]);
-    arg.steps.push(apply); p4t1 = mem::replace(&mut arg.steps, []);
-    return ExprResult { ok: true, extra: arg.extra, steps: p4t1, value: localRef(local), state: alloc.state };
+    local = freshLocalIn(&mut st);
+    dFt = recordFieldTempType(penv, &mut st, local, &arg.value, arg.tyHint, field);
+    arg.steps.push(applySymStep(local, calledId, [arg.value])); p4t1 = mem::replace(&mut arg.steps, []);
+    return okExpr(arg.extra, p4t1, localRef(local), st);
 };
-fn evalExprArg(penv: &ProgramEnv, env: &SplitEnv, argId: Int, acc: ExprArgs) -> ExprArgs ~ {
-    if !acc.ok { return acc; };
-    r = exprOperand(penv, env, argId, acc.extra, acc.state);
-    if !r.ok { return ExprArgs { ok: false, extra: r.extra, steps: [], values: [], state: r.state }; };
-    acc.values.push(r.value); p4t2 = mem::replace(&mut acc.values, []);
-    return ExprArgs { ok: true, extra: r.extra, steps: appendSteps(acc.steps, &r.steps), values: p4t2, state: r.state };
+fn exprResolvedFnCallArgs(
+    penv: &ProgramEnv,
+    callee: &String,
+    argValues: List<ValueRef>,
+    argTypes: &List<List<Token>>,
+    argOldAmbig: &List<Bool>,
+    argUntyped: &List<Bool>,
+    firstHint: Int,
+    argSteps0: List<EncStep>,
+    extra: List<AstNode>,
+    state: BuildState
+) -> ExprResult
+    [{}]
+    [{
+        affirm return.ok === true => proofCalleeAdmitted(penv, callee) === true;
+        affirm return.ok === true
+            => proofSingleCalleePure(penv, validatorSymbol(penv.checkToImpl, callee)) === true;
+        affirm return.ok === true
+            => fnTableIndex(penv.functions, callee) >= 0
+            => proofSingleCalleePure(penv, callee) === true;
+    }] ~ {
+    if !proofCalleeAdmitted(penv, callee) { return unmodeledExpr(extra, state); };
+    argState = state;
+    argSteps = argSteps0;
+    vSym0 = validatorSymbol(&penv.checkToImpl, callee);
+    if !argState.physical && size(&argValues) = 1 && isBoxDerefFn(&penv.storage, &vSym0) {
+        v0 = clone(get(&argValues, 0));
+        h0 = boxDerefProofHint(penv, &mut argState, &v0, firstHint);
+        return ExprResult { ok: true, extra: extra, steps: argSteps, value: v0, tyHint: h0, state: argState };
+    };
+    vSym = clone(vSym0);
+    vSymChanged = false;
+    if vSym0 != callee {
+        rImpl = resolveProofCallee(penv, &argState, &vSym0, &argValues, argTypes, argOldAmbig, argUntyped);
+        if rImpl is Option::Some {
+            candSym = (rImpl as Option::Some).value;
+            if candSym != vSym0 {
+                vSym = candSym;
+                vSymChanged = true;
+            };
+        };
+    };
+    if vSymChanged && !proofSingleCalleePure(penv, &vSym) { return unmodeledExpr(extra, argState); };
+    namedId = internSymbol(ValidatorSymbol::Call { name: vSym.asStr() }, &mut argState);
+    local = freshLocalIn(&mut argState);
+    dRt = recordFnRetType(penv, &mut argState, local, callee);
+    argSteps.push(applySymStep(local, namedId, clone(argValues)));
+    snappedRefs = snapshotProofCallFactArgs(penv, callee, argValues, argTypes, &mut argSteps, &mut argState);
+    facts = exprProofCallFacts(penv, callee, &snappedRefs, local, extra, argState);
+    if !facts.ok { return unmodeledExpr(facts.extra, facts.state); };
+    steps = appendSteps(argSteps, &facts.steps);
+    return ExprResult { ok: true, extra: facts.extra, steps: steps, value: localRef(local), tyHint: 0, state: facts.state };
 };
 fn exprResolvedFnCall(penv: &ProgramEnv, env: &SplitEnv, callee: &String, args: &List<Int>, extra: List<AstNode>, state: BuildState) -> ExprResult
     [{}]
@@ -404,25 +459,32 @@ fn exprResolvedFnCall(penv: &ProgramEnv, env: &SplitEnv, callee: &String, args: 
     if !proofCalleeAdmitted(penv, callee) { return unmodeledExpr(extra, state); };
     vSym = validatorSymbol(&penv.checkToImpl, callee);
     if !state.physical && size(args) = 1 && isBoxDerefFn(&penv.storage, &vSym) {
-        return exprOperand(penv, env, get(args, 0), extra, state);
+        bd = exprOperand(penv, env, get(args, 0), extra, state);
+        if !bd.ok { return bd; };
+        bd.tyHint = boxDerefProofHint(penv, &mut bd.state, &bd.value, bd.tyHint);
+        return bd;
     };
-    argAcc = ExprArgs { ok: true, extra: extra, steps: [], values: [], state: state };
+    argExtra = extra;
+    argState = state;
+    let argSteps: List<EncStep> = [];
+    let argValues: List<ValueRef> = [];
+    let argTypes: List<List<Token>> = [];
+    let argOldAmbig: List<Bool> = [];
+    let argUntyped: List<Bool> = [];
+    firstHint = 0;
     for argId in args {
-        argAcc = evalExprArg(penv, env, argId, argAcc);
+        ra = exprOperand(penv, env, argId, argExtra, argState);
+        if !ra.ok { return unmodeledExpr(ra.extra, ra.state); };
+        if size(&argValues) = 0 { firstHint = ra.tyHint; };
+        argExtra = ra.extra;
+        argState = ra.state;
+        for s in &ra.steps { argSteps.push(clone(s)); };
+        argTypes.push(resolveProofFieldObjType(penv, &argState, &ra.value, ra.tyHint));
+        argOldAmbig.push(ra.tyHint = 0 - 2);
+        argUntyped.push(isUntypedIntProofArg(&argState, &ra.value, ra.tyHint));
+        argValues.push(ra.value);
     };
-    if !argAcc.ok { return unmodeledExpr(argAcc.extra, argAcc.state); };
-    argExtra = argAcc.extra;
-    argSteps = argAcc.steps;
-    argValues = argAcc.values;
-    argState = argAcc.state;
-    namedId = internSymbol(ValidatorSymbol::Call { name: vSym.asStr() }, &mut argState);
-    alloc = freshLocal(argState);
-    local = alloc.id;
-    apply = applySymStep(local, namedId, clone(argValues));
-    facts = exprProofCallFacts(penv, callee, &argValues, local, argExtra, alloc.state);
-    if !facts.ok { return unmodeledExpr(facts.extra, facts.state); };
-    p4t3 = argSteps; p4t3.push(apply); steps = appendSteps(p4t3, &facts.steps);
-    return ExprResult { ok: true, extra: facts.extra, steps: steps, value: localRef(local), state: facts.state };
+    return exprResolvedFnCallArgs(penv, callee, argValues, &argTypes, &argOldAmbig, &argUntyped, firstHint, argSteps, argExtra, argState);
 };
 fn exprOperandExpr(penv: &ProgramEnv, env: &SplitEnv, expr: &AstExpression, extra: List<AstNode>, state: BuildState) -> ExprResult ~ {
     if (*expr) is AstExpression::Var {
@@ -430,7 +492,7 @@ fn exprOperandExpr(penv: &ProgramEnv, env: &SplitEnv, expr: &AstExpression, extr
         lu = splitEnvLookup(&penv.sharedData, env, &key);
         if !lu.found { return unmodeledExpr(extra, state); };
         v = operandAt(&lu.value, 0, size(&lu.value), state);
-        return ExprResult { ok: v.ok, extra: extra, steps: [], value: v.refVal, state: v.state };
+        return ExprResult { ok: v.ok, extra: extra, steps: [], value: v.refVal, tyHint: 0, state: v.state };
     };
     if (*expr) is AstExpression::Val {
         vId = ((*expr) as AstExpression::Val).v;
@@ -442,13 +504,16 @@ fn exprOperandExpr(penv: &ProgramEnv, env: &SplitEnv, expr: &AstExpression, extr
                 text = splitNameValue(&penv.baseArena, &extra, ((*v) as AstValue::VInt).n);
                 opToks = [word(String::fromStr("const")), word(String::fromStr("int")), word(text)];
                 r = operandAt(&opToks, 0, 3, state);
-                return ExprResult { ok: r.ok, extra: extra, steps: [], value: r.refVal, state: r.state };
+                return ExprResult { ok: r.ok, extra: extra, steps: [], value: r.refVal, tyHint: 0, state: r.state };
             };
             if (*v) is AstValue::VTypedInt {
-                text = splitNameValue(&penv.baseArena, &extra, ((*v) as AstValue::VTypedInt).n);
+                vti = (*v) as AstValue::VTypedInt;
+                text = splitNameValue(&penv.baseArena, &extra, vti.n);
                 opToks = [word(String::fromStr("const")), word(String::fromStr("int")), word(text)];
                 r = operandAt(&opToks, 0, 3, state);
-                return ExprResult { ok: r.ok, extra: extra, steps: [], value: r.refVal, state: r.state };
+                stR = r.state;
+                hint = addProofHint(&mut stR, [word(intKindWireStr(vti.kind).toString())]);
+                return ExprResult { ok: r.ok, extra: extra, steps: [], value: r.refVal, tyHint: hint, state: stR };
             };
             if (*v) is AstValue::VBool {
                 bText = String::fromStr("false");
@@ -459,7 +524,7 @@ fn exprOperandExpr(penv: &ProgramEnv, env: &SplitEnv, expr: &AstExpression, extr
                     word(bText),
                 ];
                 r = operandAt(&opToks, 0, 3, state);
-                return ExprResult { ok: r.ok, extra: extra, steps: [], value: r.refVal, state: r.state };
+                return ExprResult { ok: r.ok, extra: extra, steps: [], value: r.refVal, tyHint: 0, state: r.state };
             };
             return unmodeledExpr(extra, state);
         } else { return unmodeledExpr(extra, state); };
@@ -477,10 +542,36 @@ fn exprOperandExpr(penv: &ProgramEnv, env: &SplitEnv, expr: &AstExpression, extr
     };
     if varNameId >= 0 {
         fname = splitNameValue(&penv.baseArena, &extra, varNameId);
-        resolved = resolveEnvCallee(penv, env, state.isGeneric, &fname, size(&args));
-        if resolved is Option::Some {
+        rawOpt = resolveEnvRawCallee(penv, env, &fname);
+        if rawOpt is Option::Some {
+            rawCallee = (rawOpt as Option::Some).value;
+            if state.isGeneric || !penv.aux.monoByBase.contains(&rawCallee) {
+                return exprResolvedFnCall(penv, env, &rawCallee, &args, extra, state);
+            };
+            argExtra = extra;
+            argState = state;
+            let argSteps: List<EncStep> = [];
+            let argValues: List<ValueRef> = [];
+            let argTypes: List<List<Token>> = [];
+            let argOldAmbig: List<Bool> = [];
+            let argUntyped: List<Bool> = [];
+            firstHint = 0;
+            for argId in &args {
+                ra = exprOperand(penv, env, argId, argExtra, argState);
+                if !ra.ok { return unmodeledExpr(ra.extra, ra.state); };
+                if size(&argValues) = 0 { firstHint = ra.tyHint; };
+                argExtra = ra.extra;
+                argState = ra.state;
+                for s in &ra.steps { argSteps.push(clone(s)); };
+                argTypes.push(resolveProofFieldObjType(penv, &argState, &ra.value, ra.tyHint));
+                argOldAmbig.push(ra.tyHint = 0 - 2);
+                argUntyped.push(isUntypedIntProofArg(&argState, &ra.value, ra.tyHint));
+                argValues.push(ra.value);
+            };
+            resolved = resolveProofCallee(penv, &argState, &rawCallee, &argValues, &argTypes, &argOldAmbig, &argUntyped);
+            if resolved is Option::None { return unmodeledExpr(argExtra, argState); };
             callee = (resolved as Option::Some).value;
-            return exprResolvedFnCall(penv, env, &callee, &args, extra, state);
+            return exprResolvedFnCallArgs(penv, &callee, argValues, &argTypes, &argOldAmbig, &argUntyped, firstHint, argSteps, argExtra, argState);
         };
         if !splitEnvHas(&penv.sharedData, env, &fname) && !penv.instanceTargets.contains(&fname) && fname.eqStr("size") && size(&args) = 1 {
             return exprApply1(penv, env, fnBuiltin(ValidatorBuiltin::Size), get(&args, 0), extra, state);
@@ -494,8 +585,17 @@ fn exprOperandExpr(penv: &ProgramEnv, env: &SplitEnv, expr: &AstExpression, extr
         if pop is AstPrim::Size && size(&args) = 1 {
             return exprApply1(penv, env, fnBuiltin(ValidatorBuiltin::Size), get(&args, 0), extra, state);
         };
-        if (pop is AstPrim::DerefOf || pop is AstPrim::BorrowOf) && size(&args) = 1 {
-            return exprOperand(penv, env, get(&args, 0), extra, state);
+        if pop is AstPrim::BorrowOf && size(&args) = 1 {
+            br = exprOperand(penv, env, get(&args, 0), extra, state);
+            if !br.ok { return br; };
+            br.tyHint = borrowOfProofHint(penv, &mut br.state, &br.value, br.tyHint);
+            return br;
+        };
+        if pop is AstPrim::DerefOf && size(&args) = 1 {
+            dr = exprOperand(penv, env, get(&args, 0), extra, state);
+            if !dr.ok { return dr; };
+            dr.tyHint = derefOfProofHint(penv, &mut dr.state, &dr.value, dr.tyHint);
+            return dr;
         };
         if size(&args) = 2 {
             let opOpt: Option<ValidatorBuiltin> = Option::None;
@@ -507,10 +607,11 @@ fn exprOperandExpr(penv: &ProgramEnv, env: &SplitEnv, expr: &AstExpression, extr
             if !left.ok { return left; };
             right = exprOperand(penv, env, get(&args, 1), left.extra, left.state);
             if !right.ok { return right; };
-            alloc = freshLocal(right.state);
-            local = alloc.id;
+            stAlloc = right.state;
+            local = freshLocalIn(&mut stAlloc);
+            dIt = recordBinaryArithTempType(penv, &mut stAlloc, local, &left.value, left.tyHint, &right.value, right.tyHint);
             p4t4 = appendSteps(left.steps, &right.steps); p4t4.push(applyBuiltinStep(local, (opOpt as Option::Some).value, [left.value, right.value])); steps = p4t4;
-            return ExprResult { ok: true, extra: right.extra, steps: steps, value: localRef(local), state: alloc.state };
+            return okExpr(right.extra, steps, localRef(local), stAlloc);
         };
         return unmodeledExpr(extra, state);
     };
@@ -521,7 +622,7 @@ fn exprOperandExpr(penv: &ProgramEnv, env: &SplitEnv, expr: &AstExpression, extr
         req = variantRequirement(&vname, clone(arg.value), arg.state);
         reqStep = maybeWithNote(req.state.keepNotes, "value is ".concatString(&vname), req.value);
         arg.steps.push(reqStep); p4t5 = mem::replace(&mut arg.steps, []);
-        return ExprResult { ok: true, extra: arg.extra, steps: p4t5, value: arg.value, state: req.state };
+        return ExprResult { ok: true, extra: arg.extra, steps: p4t5, value: arg.value, tyHint: arg.tyHint, state: req.state };
     };
     if sym.value is AstBuiltin::Project && size(&args) = 1 {
         fld = splitNameValue(&penv.baseArena, &extra, (sym.value as AstBuiltin::Project).f);
@@ -1188,8 +1289,8 @@ fn evalLoopUpper(
         return exprOperand(penv, loopEnv, upperExprId, extra, state);
     };
     uz = literalInt(0, state);
-    if !uz.ok { return ExprResult { ok: false, extra: extra, steps: [], value: termRef(0), state: uz.state }; };
-    return ExprResult { ok: true, extra: extra, steps: [], value: termRef(uz.id), state: uz.state };
+    if !uz.ok { return unmodeledExpr(extra, uz.state); };
+    return okExpr(extra, [], termRef(uz.id), uz.state);
 };
 
 struct LoopEncoding { pub ok: Bool, pub extra: List<AstNode>, pub checkNotes: List<String>, pub ending: ExecutionEnd, pub state: BuildState };
@@ -1270,9 +1371,9 @@ fn encodeLoopCore(
             if !intListHas(&havocked, lh) { havocked.push(lh); };
         };
     };
-    if size(&withCondition.deferredInv.owners) > 0 {
+    if size(&withCondition.lits.deferredInv.owners) > 0 {
         for loc in &assigned {
-            if intListHas(&withCondition.deferredInv.owners, loc) { return rejectedLoopCore(extra, withCondition); };
+            if intListHas(&withCondition.lits.deferredInv.owners, loc) { return rejectedLoopCore(extra, withCondition); };
         };
     };
     if (*deferredInv).hasAny {

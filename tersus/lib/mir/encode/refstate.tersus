@@ -72,7 +72,13 @@ import mir::encode::proofs { refOperandTokens };
 import mir::encode::references { observedIgnoringExtractedMutLeaf };
 import mir::encode::sequence { getSteps, setSteps };
 import mir::encode::sequencefacts { proofBuiltin };
-import mir::encode::types { ProgramEnv, invariantSplitEnv, lookupInvariantClauses, splitEnvLookup };
+import mir::encode::types {
+    ProgramEnv,
+    invariantSplitEnv,
+    lookupInvariantClauses,
+    recordTempType,
+    splitEnvLookup
+};
 import mir::encode::variants { isEnumVariantName, variantRequirement };
 import mir::encode::wire {
     BuildState,
@@ -86,6 +92,7 @@ import mir::encode::wire {
     assumeStep,
     defListHas,
     freshLocal,
+    freshLocalIn,
     internSymbol,
     localRef,
     operandAt,
@@ -163,34 +170,29 @@ fn placeRefOf(checked: Bool, rootRef: ValueRef, steps: &List<RefStepVal>, b0: Bu
                     curState = vr.state;
                 };
                 fnId = internSymbol(ValidatorSymbol::Field { name: field.asStr() }, &mut curState);
-                alloc = freshLocal(curState);
-                local = alloc.id;
+                local = freshLocalIn(&mut curState);
                 out.push(applySymStep(local, fnId, [curRef]));
                 curRef = localRef(local);
-                curState = alloc.state;
             },
             RefStepVal::RefTupleIndex { index: idx } => {
                 idxStr = String::fromInt(idx);
                 fnId = internSymbol(ValidatorSymbol::Field { name: idxStr.asStr() }, &mut curState);
-                alloc = freshLocal(curState);
-                local = alloc.id;
+                local = freshLocalIn(&mut curState);
                 out.push(applySymStep(local, fnId, [curRef]));
                 curRef = localRef(local);
-                curState = alloc.state;
             },
             RefStepVal::RefIndex { op: op } => {
                 idxRes = operandAt(op, 0, size(op), curState);
                 if !idxRes.ok { return badPlace(idxRes.state); };
-                alloc = freshLocal(idxRes.state);
-                local = alloc.id;
+                curState = idxRes.state;
+                local = freshLocalIn(&mut curState);
                 if checked {
-                    got = getSteps(local, curRef, idxRes.refVal, alloc.state);
+                    got = getSteps(local, curRef, idxRes.refVal, curState);
                     if !got.ok { return badPlace(got.state); };
                     out = appendSteps(out, &got.steps);
                     curState = got.state;
                 } else {
                     out.push(applyBuiltinStep(local, ValidatorBuiltin::Get, [curRef, idxRes.refVal]));
-                    curState = alloc.state;
                 };
                 curRef = localRef(local);
             },
@@ -310,9 +312,39 @@ fn stepReplaceProject(ctor: &String, fname: &String, newRef: ValueRef, origRef: 
     steps.push(assumeStep(0, pr.value, origRef));
     return StepsResult { ok: true, steps: steps, state: pr.state };
 };
+fn recordStructRefFieldTypes(
+    penv: &ProgramEnv,
+    ctor: &String,
+    fnames: &List<String>,
+    refs: &List<ValueRef>,
+    state: &mut BuildState
+) -> Int ~ {
+    if penv.aux.monoByBase.size() = 0 { return 0; };
+    di = penv.table.decls.lookupIndex(ctor);
+    if di < 0 { return 0; };
+    decl = penv.table.decls.valueRefAt(di);
+    if !(*decl).isStruct { return 0; };
+    for idx in 0..size(fnames) {
+        if idx < size(refs) {
+            rv = get(refs, idx);
+            if rv is ValueRef::Local {
+                loc = (rv as ValueRef::Local).local;
+                if loc >= (*state).programLocalLimit {
+                    fOpt = fieldTypeLookup(&(*decl).structFields, get(fnames, idx));
+                    if fOpt is Option::Some {
+                        fVal = (fOpt as Option::Some).value;
+                        dFt = recordTempType(penv, state, loc, &fVal);
+                    };
+                };
+            };
+        };
+    };
+    return 0;
+};
 fn maybeReplaceInvariants(
     assumeMode: Bool,
     penv: &ProgramEnv,
+    ctor: &String,
     clauses: &List<Int>,
     fnames: &List<String>,
     refs: &List<ValueRef>,
@@ -320,6 +352,7 @@ fn maybeReplaceInvariants(
     state: BuildState
 ) -> TypedStepsAcc ~ {
     if size(clauses) = 0 { return TypedStepsAcc { ok: true, extra: extra, steps: [], state: state }; };
+    dRt = recordStructRefFieldTypes(penv, ctor, fnames, refs, &mut state);
     env = [];
     for idx in 0..size(fnames) {
         if idx < size(refs) {
@@ -339,13 +372,11 @@ fn stepUpdateFieldArg(field: &String, f: &String, rootRef: ValueRef, changed: Va
     };
     stAcc = acc.state;
     fnId = internSymbol(ValidatorSymbol::Field { name: f.asStr() }, &mut stAcc);
-    alloc = freshLocal(stAcc);
-    local = alloc.id;
-    stNext = alloc.state;
+    local = freshLocalIn(&mut stAcc);
     if rootRef is ValueRef::Local {
         rLid = (rootRef as ValueRef::Local).local;
-        if stNext.symbols.storedLocals.contains(&rLid) {
-            isNewStored = stNext.symbols.storedLocals.insert(local);
+        if stAcc.symbols.storedLocals.contains(&rLid) {
+            isNewStored = stAcc.symbols.storedLocals.insert(local);
         };
     };
     acc.steps.push(applySymStep(local, fnId, [rootRef])); p4t4 = mem::replace(&mut acc.steps, []); acc.refs.push(localRef(local)); p4t5 = mem::replace(&mut acc.refs, []);
@@ -353,20 +384,20 @@ fn stepUpdateFieldArg(field: &String, f: &String, rootRef: ValueRef, changed: Va
         ok: true,
         steps: p4t4,
         refs: p4t5,
-        state: stNext
+        state: stAcc
     };
 };
 fn stepUpdateProject(fname: &String, newRef: ValueRef, argRef: ValueRef, acc: StepsResult) -> StepsResult ~ {
     stAcc = acc.state;
     fnId = internSymbol(ValidatorSymbol::Field { name: fname.asStr() }, &mut stAcc);
-    pAlloc = freshLocal(stAcc);
-    pLocal = pAlloc.id;
+    pLocal = freshLocalIn(&mut stAcc);
     acc.steps.push(applySymStep(pLocal, fnId, [newRef])); p4t6 = mem::replace(&mut acc.steps, []); steps = p4t6;
     steps.push(assumeStep(0, localRef(pLocal), argRef));
-    return StepsResult { ok: true, steps: steps, state: pAlloc.state };
+    return StepsResult { ok: true, steps: steps, state: stAcc };
 };
 fn maybeUpdateInvariants(
     penv: &ProgramEnv,
+    ctor: &String,
     clauses: &List<Int>,
     fnames: &List<String>,
     argRefs: &List<ValueRef>,
@@ -374,6 +405,7 @@ fn maybeUpdateInvariants(
     state: BuildState
 ) -> TypedStepsAcc ~ {
     if size(clauses) = 0 { return TypedStepsAcc { ok: true, extra: extra, steps: [], state: state }; };
+    dRt = recordStructRefFieldTypes(penv, ctor, fnames, argRefs, &mut state);
     env = [];
     for idx in 0..size(fnames) {
         if idx < size(argRefs) {
@@ -453,11 +485,10 @@ fn replacePlaceAggregate(
     stFa = fa.state;
     sym = if isTuple { ValidatorSymbol::TupleCtor { arity: tupleArity } } else { ValidatorSymbol::Ctor { name: ctor.asStr() } };
     ctorId = internSymbol(sym, &mut stFa);
-    alloc = freshLocal(stFa);
-    local = alloc.id;
+    local = freshLocalIn(&mut stFa);
     newRef = localRef(local);
     create = applySymStep(local, ctorId, clone(fa.refs));
-    reg = CtorRegAcc { addedCfs: [], state: alloc.state };
+    reg = CtorRegAcc { addedCfs: [], state: stFa };
     for idx in 0..size(names) {
         reg = stepRegisterCtorField(ctorId, get(names, idx), idx, reg);
     };
@@ -479,7 +510,7 @@ fn replacePlaceAggregate(
     };
     base = baseNameOf(ctor);
     clauses = lookupInvariantClauses(penv, ctor, &base);
-    invRes = maybeReplaceInvariants(assumeMode, penv, &clauses, names, &fa.refs, r2.extra, proj.state);
+    invRes = maybeReplaceInvariants(assumeMode, penv, ctor, &clauses, names, &fa.refs, r2.extra, proj.state);
     if !invRes.ok { return badTypedPlace(invRes.extra, invRes.state); };
     allSteps = appendSteps(r1.steps, &r2.steps);
     allSteps = appendSteps(allSteps, &fa.steps);
@@ -576,11 +607,10 @@ fn updateRefOfAggregate(
     stFa = fa.state;
     sym = if isTuple { ValidatorSymbol::TupleCtor { arity: tupleArity } } else { ValidatorSymbol::Ctor { name: ctor.asStr() } };
     ctorId = internSymbol(sym, &mut stFa);
-    alloc = freshLocal(stFa);
-    local = alloc.id;
+    local = freshLocalIn(&mut stFa);
     newRef = localRef(local);
     create = applySymStep(local, ctorId, clone(fa.refs));
-    proj = StepsResult { ok: true, steps: [], state: alloc.state };
+    proj = StepsResult { ok: true, steps: [], state: stFa };
     for idx in 0..size(names) {
         if idx < size(&fa.refs) {
             proj = stepUpdateProject(get(names, idx), newRef, get(&fa.refs, idx), proj);
@@ -598,7 +628,7 @@ fn updateRefOfAggregate(
     invRes = if deferTopInv {
         TypedStepsAcc { ok: true, extra: r2.extra, steps: [], state: proj.state }
     } else {
-        maybeUpdateInvariants(penv, &clauses, names, &fa.refs, r2.extra, proj.state)
+        maybeUpdateInvariants(penv, ctor, &clauses, names, &fa.refs, r2.extra, proj.state)
     };
     if !invRes.ok { return badTypedPlace(invRes.extra, invRes.state); };
     allSteps = appendSteps(r1.steps, &r2.steps);
@@ -800,7 +830,7 @@ fn typeHasDropMode(penv: &ProgramEnv, ty: &List<Token>, seen: &mut HashSet<Strin
         inst = instanceNameAt(ty, 0);
         base = textAt(ty, 1);
         bname = baseNameOf(&base);
-        hasOwnDrop = penv.dropByOwner.contains(&inst) || penv.dropByOwner.contains(&base) || penv.dropByOwner.contains(&bname);
+        hasOwnDrop = penv.aux.dropByOwner.contains(&inst) || penv.aux.dropByOwner.contains(&base) || penv.aux.dropByOwner.contains(&bname);
         isSeqOrBox = isModelSequenceName(&penv.storage, &bname) || isModelBoxName(&penv.storage, &bname);
         if hasOwnDrop && (!conservative || (!isSeqOrBox && !invariantFree(penv, ty))) {
             return true;
@@ -858,7 +888,7 @@ fn typeHasDropMode(penv: &ProgramEnv, ty: &List<Token>, seen: &mut HashSet<Strin
         vname = textAt(ty, 1);
         fam = variantFamily(&vname);
         bfam = baseNameOf(&fam);
-        if (penv.dropByOwner.contains(&fam) || penv.dropByOwner.contains(&bfam)) && (!conservative || !invariantFree(penv, ty)) {
+        if (penv.aux.dropByOwner.contains(&fam) || penv.aux.dropByOwner.contains(&bfam)) && (!conservative || !invariantFree(penv, ty)) {
             return true;
         };
         fr = fieldsOfRef(&penv.table, ty);
@@ -996,7 +1026,7 @@ fn localMustBeObserved(penv: &ProgramEnv, fnInfo: &FnInfo, local: Int) -> Bool ~
 };
 fn localMustBeObservedAt(penv: &ProgramEnv, fnInfo: &FnInfo, b: &BuildState, local: Int) -> Bool ~ {
     if local = 0 || intListHas(&fnInfo.mutBorrowed, local) || paramHoldsMutRef(penv, fnInfo, local) { return true; };
-    if size(&b.deferredInv.movedDrop) > 0 && defListHas(&b.deferredInv.movedDrop, local) { return false; };
+    if size(&b.lits.deferredInv.movedDrop) > 0 && defListHas(&b.lits.deferredInv.movedDrop, local) { return false; };
     return localMustBeObserved(penv, fnInfo, local);
 };
 fn singleNonMutLeafCannotObserveView(penv: &ProgramEnv, fnInfo: &FnInfo, a: Int, b: Int) -> Bool ~ {
@@ -2940,7 +2970,7 @@ fn requiring(penv: &ProgramEnv, ctx: &RefContext, fnInfo: &FnInfo, local: Int, b
             for pi in 0..size(tRef) {
                 if pi < size(tRef) {
                     cand = get(*tRef, pi);
-                    candMoved = size(&b.deferredInv.movedDrop) > 0 && defListHas(&b.deferredInv.movedDrop, cand.root);
+                    candMoved = size(&b.lits.deferredInv.movedDrop) > 0 && defListHas(&b.lits.deferredInv.movedDrop, cand.root);
                     isDeadHolder = (!cand.known && ctx.alias.holders.contains(&cand.root)
                         && (localMutNamed || localHoldsMutRef(penv, fnInfo, cand.root))
                         && !intListHas(&fnInfo.mutBorrowed, cand.root)
@@ -2960,7 +2990,7 @@ fn requiring(penv: &ProgramEnv, ctx: &RefContext, fnInfo: &FnInfo, local: Int, b
     allSeeds = clone(baseRoots);
     for row in &holderRows {
         skipDeadSingleOwnerHolder = false;
-        rowMoved = size(&b.deferredInv.movedDrop) > 0 && defListHas(&b.deferredInv.movedDrop, row.owner);
+        rowMoved = size(&b.lits.deferredInv.movedDrop) > 0 && defListHas(&b.lits.deferredInv.movedDrop, row.owner);
         if !observed(penv, ctx, fnInfo, &b, row.owner) {
             for br in &baseRoots {
                 brTyOpt = localTypeOf(fnInfo, br);
@@ -2997,7 +3027,7 @@ fn requiring(penv: &ProgramEnv, ctx: &RefContext, fnInfo: &FnInfo, local: Int, b
             for pi in 0..(*pSet).size() {
                 if pi < (*pSet).size() {
                     pl = *(*pSet).elementRef(pi);
-                    plMoved = size(&b.deferredInv.movedDrop) > 0 && defListHas(&b.deferredInv.movedDrop, pl);
+                    plMoved = size(&b.lits.deferredInv.movedDrop) > 0 && defListHas(&b.lits.deferredInv.movedDrop, pl);
                     skipDeadExtractedParent = sMutNamed && ctx.alias.holders.contains(&pl)
                         && !observedIgnoringExtractedMutLeaf(penv, ctx, fnInfo, &b, pl);
                     if !skipDeadExtractedParent && (b.live.contains(&pl) || (!plMoved && (localMustBeObservedAt(penv, fnInfo, &b, pl) || (!isTempLocal(fnInfo, pl) && !localHoldsMutRef(penv, fnInfo, pl))))) {

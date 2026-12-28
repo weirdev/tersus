@@ -2,9 +2,20 @@ import std::map::map { HashMap };
 import std::set::set { HashSet };
 
 import data::ast::ast { AstNode };
-import data::codec::codec { Token };
+import data::codec::codec {
+    IntKind,
+    Token,
+    decimalInIntKindRange,
+    intKindFromWireStr,
+    intKindSuffix,
+    isLifetimeParamName,
+    isRegionParamName,
+    wordKindFromSpec,
+    wordKindWire
+};
 import data::defs::defs { DefEntry, DefKind, defAt };
 import data::meta::meta { LocalKind };
+import data::validator::validator { ValueRef };
 
 import mir::analysis::fninfo {
     EnvLookup,
@@ -13,18 +24,57 @@ import mir::analysis::fninfo {
     SplitEnv,
     StorageInfo,
     emptyFnTable,
+    fnTableContains,
     fnTableIndex,
     isFnConstTokens,
+    isIndexedModelFn,
+    isSliceGetFn,
     noStorage,
     ownSplitEnv,
     sourceSuffix
 };
-import mir::analysis::types { emptyTypeTable, listHasString, unref, TypeTable };
-import mir::copies::keys { copyFind };
-import mir::encode::wire { ProofRule };
+import mir::analysis::rows { parseCallTerm };
+import mir::analysis::types {
+    TypeTable,
+    boxContent,
+    emptyTypeTable,
+    fieldTypeLookup,
+    listElement,
+    listHasString,
+    tupleElemTypes,
+    unref
+};
+import mir::copies::keys { copyFind, sameTokens };
+import mir::encode::wire {
+    BuildState,
+    EncStep,
+    ProofRule,
+    addProofHint,
+    assignStep,
+    copyProofValueMetaIn,
+    localRef,
+    validatorSymbol
+};
 import mir::full::full { FullProgram, FullRecord };
 import mir::full::records { EnvEntry, entryAt, envEntries };
-import mir::full::tokens { paramEnd, textAt, wordIs, numberAt };
+import mir::full::tokens {
+    appendTokens,
+    intToken,
+    isRefAt,
+    name,
+    numberAt,
+    paramEnd,
+    quotedAt,
+    refInnerAt,
+    sizeEnd,
+    sliceTokens,
+    textAt,
+    textStrAt,
+    typeEnd,
+    word,
+    wordIs
+};
+import mir::instances::names { instanceNameAt, renderCopyType };
 
 struct SuffixFnEntry { pub name: String, pub target: String };
 impl Clone for SuffixFnEntry { };
@@ -132,6 +182,12 @@ struct BlanketStubSpec {
     pub paramTys: List<List<Token>>
 };
 impl Clone for BlanketStubSpec { };
+struct ProgramEnvAux {
+    pub stubBlankets: HashMap<String, BlanketStubSpec>,
+    pub genericStructParams: HashMap<String, List<String>>,
+    pub dropByOwner: HashMap<String, String>,
+    pub monoByBase: HashMap<String, List<String>>
+};
 struct ProgramEnv {
     pub baseArena: List<AstNode>,
     pub functions: FnTable,
@@ -146,11 +202,9 @@ struct ProgramEnv {
     pub table: TypeTable,
     pub invariants: HashMap<String, List<Int>>,
     pub checkToImpl: HashMap<String, String>,
-    pub stubBlankets: HashMap<String, BlanketStubSpec>,
-    pub genericStructParams: HashMap<String, List<String>>,
     pub instanceTargets: HashMap<String, String>,
     pub ghostFns: HashSet<String>,
-    pub dropByOwner: HashMap<String, String>
+    pub aux: ProgramEnvAux
 };
 fn invariantSplitEnv(penv: &ProgramEnv, own: List<EnvEntry>) -> SplitEnv ~ {
     if size(&penv.sharedData) > 0 {
@@ -329,11 +383,14 @@ fn ruleProgramEnv(baseArena: List<AstNode>, rules: HashMap<String, ProofRule>) -
         table: emptyTypeTable(),
         invariants: HashMap::new(),
         checkToImpl: HashMap::new(),
-        stubBlankets: HashMap::new(),
-        genericStructParams: HashMap::new(),
         instanceTargets: HashMap::new(),
         ghostFns: HashSet::new(),
-        dropByOwner: HashMap::new()
+        aux: ProgramEnvAux {
+            stubBlankets: HashMap::new(),
+            genericStructParams: HashMap::new(),
+            dropByOwner: HashMap::new(),
+            monoByBase: HashMap::new()
+        }
     };
 };
 fn buildGhostFnSet(ghostFns: &List<FullRecord>) -> HashSet<String> ~ {
@@ -348,4 +405,902 @@ fn isGhostLocalOrFn(penv: &ProgramEnv, fnInfo: &FnInfo, local: Int) -> Bool ~ {
         if (*fnInfo.locals.valueRefAt(li)).kind is LocalKind::Ghost { return true; };
     };
     return false;
+};
+// Trailing `<...>` base name for validationmono-specialized functions (handles both `foo<T>`, `<Owner>::bar<T>`, and `fn(...) -> ...` args).
+fn monoBaseName(n: &String) -> Str from n ~ {
+    len = size(&n.bytes);
+    if len < 3 || get(&n.bytes, len - 1) != toByte(62) { return n.sub(0, 0); };
+    prevEnd = get(&n.bytes, len - 2);
+    if prevEnd = toByte(45) || prevEnd = toByte(61) { return n.sub(0, 0); };
+    depth = 0;
+    i = len - 1;
+    start = 0 - 1;
+    while i >= 0 && start < 0
+        [{ affirm i >= 0 - 1; affirm i < len; affirm len = size(n.bytes); }]
+        shrinks i + 1
+    {
+        b = get(&n.bytes, i);
+        if b = toByte(62) {
+            isArrow = i > 0 && (get(&n.bytes, i - 1) = toByte(45) || get(&n.bytes, i - 1) = toByte(61));
+            if !isArrow { depth = depth +| 1; };
+        } else if b = toByte(60) {
+            if depth > 0 {
+                depth = depth -| 1;
+                if depth = 0 { start = i; };
+            };
+        };
+        i = i - 1;
+    };
+    if start > 0 && start < len { return n.sub(0, start); };
+    return n.sub(0, 0);
+};
+
+fn pushMonoBase(out: &mut HashMap<String, List<String>>, k: &String) -> Int ~ {
+    bn = monoBaseName(k);
+    if bn.bytes.len = 0 { return 0; };
+    idx = (*out).lookupIndex(&bn);
+    if idx >= 0 {
+        (*(*out).valueMutAt(idx)).push(clone(k));
+    } else {
+        (*out).insert(bn.toString(), [clone(k)]);
+    };
+    return 0;
+};
+
+fn buildMonoByBase(fnNames: &List<String>) -> HashMap<String, List<String>> ~ {
+    let out: HashMap<String, List<String>> = HashMap::new();
+    for k in fnNames {
+        dP = pushMonoBase(&mut out, k);
+    };
+    return out;
+};
+
+// ProofTypeHint encoded as Copy Int: 0 = Inherit, -1 = Unknown, k > 0 = index (k - 1) in state.lits.hints.
+fn intKindWireStr(k: IntKind) -> Str<'static> [{}] [{}] {
+    if k is IntKind::I64 { return "int"; };
+    if k is IntKind::U8 { return "byte"; };
+    return intKindSuffix(k);
+};
+
+fn wordSpecWireStr(signed: Bool, bits: Int) -> Str<'static> [{}] [{}] {
+    if !signed && bits = 8 { return "byte"; };
+    wk = wordKindFromSpec(signed, bits);
+    if wk is Option::Some { return wordKindWire((wk as Option::Some).value); };
+    return "";
+};
+
+fn intVecContains(xs: &List<Int>, target: Int) -> Bool ~ {
+    for x in xs { if x = target { return true; }; };
+    return false;
+};
+
+fn paramSourceType(fnInfo: &FnInfo, local: Int, rawTy: &List<Token>) -> List<Token> ~ {
+    if intVecContains(&fnInfo.mutBorrowed, local) {
+        return appendTokens([word(String::fromStr("mutref"))], rawTy);
+    };
+    if intVecContains(&fnInfo.borrowed, local) {
+        return appendTokens([word(String::fromStr("ref"))], rawTy);
+    };
+    return clone(rawTy);
+};
+
+fn localTypeInState(penv: &ProgramEnv, state: &BuildState, local: Int) -> List<Token> ~ {
+    ti = state.lits.tempLocalTypes.lookupIndex(&local);
+    if ti >= 0 { return clone(*state.lits.tempLocalTypes.valueRefAt(ti)); };
+    if state.lits.currentFnIdx >= 0 && state.lits.currentFnIdx < size(&penv.functions.items) {
+        fnInfo = &get(penv.functions.items, state.lits.currentFnIdx);
+        li = (*fnInfo).locals.lookupIndex(&local);
+        if li >= 0 { return paramSourceType(fnInfo, local, &(*(*fnInfo).locals.valueRefAt(li)).ty); };
+    };
+    return [];
+};
+
+fn valueRefType(penv: &ProgramEnv, state: &BuildState, val: &ValueRef) -> List<Token> ~ {
+    if (*val) is ValueRef::Local {
+        return localTypeInState(penv, state, ((*val) as ValueRef::Local).local);
+    };
+    if (*val) is ValueRef::Term {
+        tid = ((*val) as ValueRef::Term).term;
+        ti = state.lits.tokens.lookupIndex(&tid);
+        if ti >= 0 {
+            toks = state.lits.tokens.valueRefAt(ti);
+            if wordIs(toks, 0, "const") {
+                if wordIs(toks, 1, "int") { return [word(String::fromStr("int"))]; };
+                if wordIs(toks, 1, "bool") { return [word(String::fromStr("bool"))]; };
+                if wordIs(toks, 1, "float") && size(toks) >= 3 {
+                    return [word(textAt(toks, 2))];
+                };
+            };
+        };
+    };
+    return [];
+};
+
+fn resolveProofTypeHint(penv: &ProgramEnv, state: &BuildState, val: &ValueRef, hint: Int) -> List<Token> ~ {
+    if hint < 0 { return []; };
+    if hint > 0 {
+        hi = hint - 1;
+        if hi < size(&state.lits.hints) {
+            return clone(get(&state.lits.hints, hi));
+        };
+        return [];
+    };
+    return valueRefType(penv, state, val);
+};
+
+fn resolveProofFieldObjType(penv: &ProgramEnv, state: &BuildState, val: &ValueRef, hint: Int) -> List<Token> ~ {
+    if hint = 0 - 2 { return valueRefType(penv, state, val); };
+    return resolveProofTypeHint(penv, state, val, hint);
+};
+
+fn isUntypedIntProofArg(state: &BuildState, val: &ValueRef, hint: Int) -> Bool ~ {
+    if hint != 0 { return false; };
+    dec = untypedIntDecimalOf(state, val);
+    return size(&dec.bytes) > 0;
+};
+
+fn untypedIntDecimalOf(state: &BuildState, val: &ValueRef) -> String ~ {
+    if !((*val) is ValueRef::Term) { return String::new(); };
+    tid = ((*val) as ValueRef::Term).term;
+    ti = state.lits.tokens.lookupIndex(&tid);
+    if ti < 0 { return String::new(); };
+    toks = state.lits.tokens.valueRefAt(ti);
+    if wordIs(toks, 0, "const") && wordIs(toks, 1, "int") && size(toks) >= 3 {
+        return textAt(toks, 2);
+    };
+    return String::new();
+};
+
+fn recordIntTempType(penv: &ProgramEnv, state: &mut BuildState, local: Int) -> Int ~ {
+    if penv.aux.monoByBase.size() = 0 { return 0; };
+    (*state).lits.tempLocalTypes.insert(local, [word(String::fromStr("int"))]);
+    return 0;
+};
+
+fn recordBoolTempType(penv: &ProgramEnv, state: &mut BuildState, local: Int) -> Int ~ {
+    if penv.aux.monoByBase.size() = 0 { return 0; };
+    (*state).lits.tempLocalTypes.insert(local, [word(String::fromStr("bool"))]);
+    return 0;
+};
+
+fn recordTempType(penv: &ProgramEnv, state: &mut BuildState, local: Int, ty: &List<Token>) -> Int ~ {
+    if penv.aux.monoByBase.size() = 0 || size(ty) = 0 { return 0; };
+    (*state).lits.tempLocalTypes.insert(local, clone(ty));
+    return 0;
+};
+
+fn recordTempTypeFromRef(penv: &ProgramEnv, state: &mut BuildState, local: Int, src: &ValueRef) -> Int ~ {
+    if penv.aux.monoByBase.size() = 0 { return 0; };
+    tyVal = valueRefType(penv, state, src);
+    if size(&tyVal) > 0 {
+        (*state).lits.tempLocalTypes.insert(local, tyVal);
+    };
+    return 0;
+};
+
+fn recordTempTypeFromHint(penv: &ProgramEnv, state: &mut BuildState, local: Int, src: &ValueRef, hint: Int) -> Int ~ {
+    if penv.aux.monoByBase.size() = 0 { return 0; };
+    tyVal = resolveProofTypeHint(penv, state, src, hint);
+    if size(&tyVal) > 0 {
+        (*state).lits.tempLocalTypes.insert(local, tyVal);
+    };
+    return 0;
+};
+
+fn isFloatWireType(ty: &List<Token>) -> Bool ~ {
+    return size(ty) = 1 && (wordIs(ty, 0, "f32") || wordIs(ty, 0, "f64") || wordIs(ty, 0, "rawf32") || wordIs(ty, 0, "rawf64"));
+};
+
+fn recordSameOperandTempType(
+    penv: &ProgramEnv,
+    state: &mut BuildState,
+    local: Int,
+    lVal: &ValueRef,
+    lHint: Int,
+    rVal: &ValueRef,
+    rHint: Int
+) -> Int ~ {
+    if penv.aux.monoByBase.size() = 0 { return 0; };
+    lt = resolveProofTypeHint(penv, state, lVal, lHint);
+    rt = resolveProofTypeHint(penv, state, rVal, rHint);
+    if size(&lt) > 0 && size(&rt) > 0 {
+        lk = canonicalProofTypeKey(&penv.table, &lt, true);
+        rk = canonicalProofTypeKey(&penv.table, &rt, true);
+        if size(&lk.bytes) > 0 && lk = rk {
+            (*state).lits.tempLocalTypes.insert(local, lt);
+        } else if isUntypedIntProofArg(state, lVal, lHint) && !isUntypedIntProofArg(state, rVal, rHint) {
+            (*state).lits.tempLocalTypes.insert(local, rt);
+        } else if !isUntypedIntProofArg(state, lVal, lHint) && isUntypedIntProofArg(state, rVal, rHint) {
+            (*state).lits.tempLocalTypes.insert(local, lt);
+        };
+    };
+    return 0;
+};
+
+// Matches checkProofBuiltinCall in lib/elaborate/proofs.tersus: proof `+ - * / %` yields the
+// float operand type when either operand is floating-point, and mathematical `Int` for all integer operands.
+fn recordBinaryArithTempType(
+    penv: &ProgramEnv,
+    state: &mut BuildState,
+    local: Int,
+    lVal: &ValueRef,
+    lHint: Int,
+    rVal: &ValueRef,
+    rHint: Int
+) -> Int ~ {
+    if penv.aux.monoByBase.size() = 0 { return 0; };
+    lt = resolveProofTypeHint(penv, state, lVal, lHint);
+    rt = resolveProofTypeHint(penv, state, rVal, rHint);
+    if isFloatWireType(&lt) {
+        (*state).lits.tempLocalTypes.insert(local, lt);
+    } else if isFloatWireType(&rt) {
+        (*state).lits.tempLocalTypes.insert(local, rt);
+    } else {
+        (*state).lits.tempLocalTypes.insert(local, [word(String::fromStr("int"))]);
+    };
+    return 0;
+};
+
+fn recordFnRetType(penv: &ProgramEnv, state: &mut BuildState, local: Int, callee: &String) -> Int ~ {
+    if penv.aux.monoByBase.size() = 0 { return 0; };
+    fi = fnTableIndex(&penv.functions, callee);
+    if fi >= 0 && fi < size(&penv.functions.items) {
+        cfn = &get(penv.functions.items, fi);
+        if (*cfn).hasReturn && size(&(*cfn).retType) > 0 {
+            (*state).lits.tempLocalTypes.insert(local, clone((*cfn).retType));
+        };
+    };
+    return 0;
+};
+
+fn recordFieldTempTypeFromTy(penv: &ProgramEnv, state: &mut BuildState, local: Int, oVal: &List<Token>, field: &String) -> Int ~ {
+    if penv.aux.monoByBase.size() = 0 || size(oVal) = 0 { return 0; };
+    u = unref(oVal);
+    if !wordIs(&u, 0, "named") { return 0; };
+    inst = instanceNameAt(&u, 0);
+    di = penv.table.decls.lookupIndex(&inst);
+    if di < 0 {
+        base = textAt(&u, 1);
+        di = penv.table.decls.lookupIndex(&base);
+    };
+    if di >= 0 {
+        decl = penv.table.decls.valueRefAt(di);
+        if (*decl).isStruct {
+            fOpt = fieldTypeLookup(&(*decl).structFields, field);
+            if fOpt is Option::Some {
+                (*state).lits.tempLocalTypes.insert(local, (fOpt as Option::Some).value);
+            };
+        };
+    };
+    return 0;
+};
+
+fn recordFieldTempType(penv: &ProgramEnv, state: &mut BuildState, local: Int, objRef: &ValueRef, objHint: Int, field: &String) -> Int ~ {
+    if penv.aux.monoByBase.size() = 0 { return 0; };
+    oVal = resolveProofFieldObjType(penv, state, objRef, objHint);
+    return recordFieldTempTypeFromTy(penv, state, local, &oVal, field);
+};
+
+fn recordTupleElemTempType(penv: &ProgramEnv, state: &mut BuildState, local: Int, objRef: &ValueRef, objHint: Int, index: Int) -> Int ~ {
+    if penv.aux.monoByBase.size() = 0 { return 0; };
+    oVal = resolveProofFieldObjType(penv, state, objRef, objHint);
+    if size(&oVal) = 0 { return 0; };
+    u = unref(&oVal);
+    if !wordIs(&u, 0, "tuple") { return 0; };
+    elems = tupleElemTypes(&u);
+    if index >= 0 && index < size(&elems) {
+        (*state).lits.tempLocalTypes.insert(local, clone(get(&elems, index)));
+    };
+    return 0;
+};
+
+fn recordListElemTempTypeFromTy(penv: &ProgramEnv, state: &mut BuildState, local: Int, lVal: &List<Token>) -> Int ~ {
+    if penv.aux.monoByBase.size() = 0 || size(lVal) = 0 { return 0; };
+    u = unref(lVal);
+    eOpt = listElement(&penv.storage, &u);
+    if eOpt is Option::Some {
+        (*state).lits.tempLocalTypes.insert(local, (eOpt as Option::Some).value);
+    };
+    return 0;
+};
+
+fn recordListElemTempType(penv: &ProgramEnv, state: &mut BuildState, local: Int, listRef: &ValueRef, listHint: Int) -> Int ~ {
+    if penv.aux.monoByBase.size() = 0 { return 0; };
+    lVal = resolveProofTypeHint(penv, state, listRef, listHint);
+    return recordListElemTempTypeFromTy(penv, state, local, &lVal);
+};
+
+fn isSliceGetRefFn(penv: &ProgramEnv, name: &String) -> Bool ~ {
+    fi = fnTableIndex(&penv.functions, name);
+    if fi < 0 {
+        bn = monoBaseName(name);
+        if bn.bytes.len > 0 {
+            bnStr = bn.toString();
+            fi = fnTableIndex(&penv.functions, &bnStr);
+        };
+    };
+    if fi >= 0 && fi < size(&penv.functions.items) {
+        return isRefAt(&get(penv.functions.items, fi).retType, 0);
+    };
+    return !isIndexedModelFn(&penv.storage.sliceGetFns, name) && isSliceGetFn(&penv.storage, name);
+};
+
+fn wrapTempLocalTypeWithRef(penv: &ProgramEnv, state: &mut BuildState, local: Int) -> Int ~ {
+    if penv.aux.monoByBase.size() = 0 { return 0; };
+    ti = (*state).lits.tempLocalTypes.lookupIndex(&local);
+    if ti >= 0 {
+        cur = clone(*(*state).lits.tempLocalTypes.valueRefAt(ti));
+        if size(&cur) > 0 {
+            (*state).lits.tempLocalTypes.insert(local, appendTokens([word(String::fromStr("ref"))], &cur));
+        };
+    };
+    return 0;
+};
+
+// Resolve an enum variant name to its owning enum without truncating module-qualified `::` prefixes.
+fn depthZeroVariantOwner(table: &TypeTable, n: &String) -> String ~ {
+    nv = n.asStr();
+    vi = table.variantOwners.lookupIndex(&nv);
+    if vi >= 0 { return clone(*table.variantOwners.valueRefAt(vi)); };
+    if table.decls.lookupIndex(n) >= 0 { return clone(n); };
+    len = size(&n.bytes);
+    depth = 0;
+    lastColon = 0 - 1;
+    i = 0;
+    while i < len
+        [{ affirm i >= 0; affirm i <= len; affirm len = size(n.bytes); }]
+        shrinks len - i
+    {
+        b = get(&n.bytes, i);
+        if b = toByte(60) { depth = depth +| 1; }
+        else if b = toByte(62) {
+            isArrow = i > 0 && (get(&n.bytes, i - 1) = toByte(45) || get(&n.bytes, i - 1) = toByte(61));
+            if !isArrow && depth > 0 { depth = depth -| 1; };
+        } else if depth = 0 && b = toByte(58) && i + 1 < len && get(&n.bytes, i + 1) = toByte(58) {
+            lastColon = i;
+            i = i + 1;
+        };
+        i = i + 1;
+    };
+    if lastColon >= 0 && lastColon <= len { return n.slice(0, lastColon); };
+    return clone(n);
+};
+
+fn recordCtorTempType(penv: &ProgramEnv, state: &mut BuildState, local: Int, cname: &String) -> Int ~ {
+    if penv.aux.monoByBase.size() = 0 { return 0; };
+    tyName = if penv.table.decls.lookupIndex(cname) >= 0 || penv.table.modelElems.lookupIndex(cname) >= 0 {
+        clone(cname)
+    } else {
+        depthZeroVariantOwner(&penv.table, cname)
+    };
+    (*state).lits.tempLocalTypes.insert(local, [word(String::fromStr("named")), name(tyName), intToken(0)]);
+    return 0;
+};
+
+fn canonicalProofTypeKey(table: &TypeTable, ty: &List<Token>, stripRef: Bool) -> String ~ {
+    n = size(ty);
+    if n = 0 { return String::new(); };
+    at = 0;
+    if stripRef && isRefAt(ty, 0) {
+        at = refInnerAt(ty, 0);
+        if at <= 0 || at >= n { return String::new(); };
+    };
+    if wordIs(ty, at, "variant") && at + 1 < n {
+        vn = textAt(ty, at + 1);
+        return depthZeroVariantOwner(table, &vn);
+    };
+    return renderCopyType(ty, at, true);
+};
+
+fn intLiteralFitsParamType(dec: &String, paramTy: &List<Token>, stripRef: Bool) -> Bool ~ {
+    n = size(paramTy);
+    if n = 0 { return false; };
+    at = 0;
+    if stripRef && isRefAt(paramTy, 0) {
+        at = refInnerAt(paramTy, 0);
+        if at <= 0 || at >= n { return false; };
+    };
+    if quotedAt(paramTy, at) { return false; };
+    kOpt = intKindFromWireStr(textStrAt(paramTy, at));
+    if kOpt is Option::None { return false; };
+    return decimalInIntKindRange(dec, (kOpt as Option::Some).value);
+};
+
+fn collectGenericParamsInTokens(ty: &List<Token>, tps: &mut HashSet<String>, sps: &mut HashSet<String>) -> Bool ~ {
+    found = false;
+    i = 0;
+    n = size(ty);
+    while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
+        if wordIs(ty, i, "param") && i + 1 < n {
+            found = true;
+            (*tps).insert(textAt(ty, i + 1));
+            pe = paramEnd(ty, i);
+            if pe > i && pe <= n { i = pe; } else { i = i + 2; };
+        } else if wordIs(ty, i, "iparam") && i + 1 < n {
+            found = true;
+            (*tps).insert("^".concatString(textAt(ty, i + 1)));
+            i = i + 2;
+        } else if wordIs(ty, i, "p") && i + 1 < n && quotedAt(ty, i + 1) {
+            found = true;
+            (*sps).insert(textAt(ty, i + 1));
+            i = i + 2;
+        } else if wordIs(ty, i, "proj") {
+            found = true;
+            te = typeEnd(ty, i);
+            if te > i && te <= n { i = te; } else { i = n; };
+        } else if wordIs(ty, i, "sassoc") {
+            found = true;
+            se = sizeEnd(ty, i);
+            if se > i && se <= n { i = se; } else { i = n; };
+        } else {
+            i = i + 1;
+        };
+    };
+    return found;
+};
+
+struct TemplateParamCheck { pub ok: Bool, pub paramIsGeneric: List<Bool>, pub paramIsRef: List<Bool> };
+fn checkTemplateParamCoverage(origFn: &FnInfo, nArgs: Int) -> TemplateParamCheck ~ {
+    let realSizes: List<String> = [];
+    for sp in &origFn.sizeParams {
+        if !isRegionParamName(sp) && !isLifetimeParamName(sp) {
+            realSizes.push(clone(sp));
+        };
+    };
+    nVal = size(&origFn.params) - size(&realSizes);
+    if nVal != nArgs || nVal < 0 {
+        return TemplateParamCheck { ok: false, paramIsGeneric: [], paramIsRef: [] };
+    };
+    let seenT: HashSet<String> = HashSet::new();
+    let seenS: HashSet<String> = HashSet::new();
+    let paramGen: List<Bool> = List::withCapacity(nVal);
+    let paramRef: List<Bool> = List::withCapacity(nVal);
+    for i in 0..nVal {
+        if i >= 0 && i < size(&origFn.params) {
+            pid = get(&origFn.params, i);
+            li = origFn.locals.lookupIndex(&pid);
+            if li < 0 {
+                return TemplateParamCheck { ok: false, paramIsGeneric: [], paramIsRef: [] };
+            };
+            origTy = &(*origFn.locals.valueRefAt(li)).ty;
+            isG = collectGenericParamsInTokens(origTy, &mut seenT, &mut seenS);
+            paramGen.push(isG);
+            paramRef.push(isRefAt(origTy, 0) || intVecContains(&origFn.borrowed, pid) || intVecContains(&origFn.mutBorrowed, pid));
+        };
+    };
+    for tp in &origFn.typeParams {
+        if !seenT.contains(tp) { return TemplateParamCheck { ok: false, paramIsGeneric: [], paramIsRef: [] }; };
+    };
+    for sp in &realSizes {
+        if !seenS.contains(sp) { return TemplateParamCheck { ok: false, paramIsGeneric: [], paramIsRef: [] }; };
+    };
+    return TemplateParamCheck { ok: true, paramIsGeneric: paramGen, paramIsRef: paramRef };
+};
+
+fn fallbackProofCallee(penv: &ProgramEnv, named: &String) -> Option<String> ~ {
+    if fnTableContains(&penv.functions, named) { return Option::Some { value: clone(named) }; };
+    return Option::None;
+};
+
+fn peelOneRefType(ty: &List<Token>) -> List<Token> ~ {
+    if !isRefAt(ty, 0) { return []; };
+    inner = refInnerAt(ty, 0);
+    if inner > 0 && inner < size(ty) {
+        return sliceTokens(ty, inner, size(ty));
+    };
+    return [];
+};
+
+fn boxDerefProofHint(penv: &ProgramEnv, state: &mut BuildState, val: &ValueRef, hint: Int) -> Int ~ {
+    inTy = resolveProofTypeHint(penv, state, val, hint);
+    if size(&inTy) > 0 {
+        one = peelOneRefType(&inTy);
+        boxTy = if size(&one) > 0 { one } else { inTy };
+        bOpt = boxContent(&penv.storage, &boxTy);
+        if bOpt is Option::Some {
+            inner = (bOpt as Option::Some).value;
+            return addProofHint(state, appendTokens([word(String::fromStr("ref"))], &inner));
+        };
+    };
+    return 0 - 1;
+};
+
+fn derefOfProofHint(penv: &ProgramEnv, state: &mut BuildState, val: &ValueRef, hint: Int) -> Int ~ {
+    inTy = resolveProofTypeHint(penv, state, val, hint);
+    if size(&inTy) > 0 {
+        one = peelOneRefType(&inTy);
+        if size(&one) > 0 {
+            return addProofHint(state, one);
+        };
+        if !(*state).physical {
+            bOpt = boxContent(&penv.storage, &inTy);
+            if bOpt is Option::Some {
+                return addProofHint(state, (bOpt as Option::Some).value);
+            };
+        };
+    };
+    return 0 - 1;
+};
+
+fn borrowOfProofHint(penv: &ProgramEnv, state: &mut BuildState, val: &ValueRef, hint: Int) -> Int ~ {
+    inTy = resolveProofTypeHint(penv, state, val, hint);
+    if size(&inTy) > 0 {
+        return addProofHint(state, appendTokens([word(String::fromStr("ref"))], &inTy));
+    };
+    return 0 - 1;
+};
+
+fn isConcreteProofType(ty: &List<Token>) -> Bool ~ {
+    if size(ty) = 0 { return false; };
+    let tps: HashSet<String> = HashSet::new();
+    let sps: HashSet<String> = HashSet::new();
+    return !collectGenericParamsInTokens(ty, &mut tps, &mut sps);
+};
+
+fn sliceFromSeqProofHint(penv: &ProgramEnv, state: &mut BuildState, calleeName: &String) -> Int ~ {
+    fi = fnTableIndex(&penv.functions, calleeName);
+    if fi >= 0 && fi < size(&penv.functions.items) {
+        cfn = &get(penv.functions.items, fi);
+        if (*cfn).hasReturn && size(&(*cfn).retType) > 0 {
+            let tps: HashSet<String> = HashSet::new();
+            let sps: HashSet<String> = HashSet::new();
+            if !collectGenericParamsInTokens(&(*cfn).retType, &mut tps, &mut sps) {
+                return addProofHint(state, clone((*cfn).retType));
+            };
+        };
+    };
+    return 0 - 1;
+};
+
+fn fnHasRealGenericParams(cfn: &FnInfo) -> Bool ~ {
+    if size(&cfn.typeParams) > 0 { return true; };
+    for sp in &cfn.sizeParams {
+        if !isRegionParamName(sp) && !isLifetimeParamName(sp) { return true; };
+    };
+    return false;
+};
+
+fn snapshotProofCallFactArgs(
+    penv: &ProgramEnv,
+    callee: &String,
+    values: List<ValueRef>,
+    types: &List<List<Token>>,
+    steps: &mut List<EncStep>,
+    state: &mut BuildState
+) -> List<ValueRef> ~ {
+    if (*state).inTemplate || penv.aux.monoByBase.size() = 0 {
+        return values;
+    };
+    fi = fnTableIndex(&penv.functions, callee);
+    hasConcreteCallee = false;
+    if fi >= 0 && fi < size(&penv.functions.items) {
+        cfn0 = &get(penv.functions.items, fi);
+        hasConcreteCallee = !fnHasRealGenericParams(cfn0) && size(&(*cfn0).params) = size(&values);
+    };
+    let outRefs: List<ValueRef> = List::withCapacity(size(&values));
+    for ai in 0..size(&values) {
+        rv = get(&values, ai);
+        let tVal: List<Token> = [];
+        if hasConcreteCallee && fi >= 0 && fi < size(&penv.functions.items) {
+            cfn = &get(penv.functions.items, fi);
+            if ai >= 0 && ai < size(&(*cfn).params) {
+                pid = get(&(*cfn).params, ai);
+                li = (*cfn).locals.lookupIndex(&pid);
+                if li >= 0 {
+                    tVal = paramSourceType(cfn, pid, &(*(*cfn).locals.valueRefAt(li)).ty);
+                };
+            };
+        } else if ai >= 0 && ai < size(types) {
+            baseTy = clone(get(types, ai));
+            if size(&baseTy) > 0 && !isRefAt(&baseTy, 0) && fi >= 0 && fi < size(&penv.functions.items) {
+                cfn = &get(penv.functions.items, fi);
+                if ai < size(&(*cfn).params) {
+                    tVal = paramSourceType(cfn, get(&(*cfn).params, ai), &baseTy);
+                } else {
+                    tVal = baseTy;
+                };
+            } else {
+                tVal = baseTy;
+            };
+        };
+        rawVal = valueRefType(penv, state, &rv);
+        if size(&tVal) > 0 {
+            needSnap = rv is ValueRef::Term || size(&rawVal) = 0 || !sameTokens(&rawVal, &tVal);
+            if needSnap {
+                snId = (*state).nextTempLocal;
+                (*state).nextTempLocal = snId +| 1;
+                dMeta = copyProofValueMetaIn(state, &rv, snId);
+                dSn = recordTempType(penv, state, snId, &tVal);
+                (*steps).push(assignStep(snId, rv));
+                outRefs.push(localRef(snId));
+            } else {
+                outRefs.push(rv);
+            };
+        } else if size(&rawVal) > 0 {
+            snId = (*state).nextTempLocal;
+            (*state).nextTempLocal = snId +| 1;
+            dMeta = copyProofValueMetaIn(state, &rv, snId);
+            (*steps).push(assignStep(snId, rv));
+            outRefs.push(localRef(snId));
+        } else {
+            outRefs.push(rv);
+        };
+    };
+    return outRefs;
+};
+
+fn candMatchesProofArgs(
+    penv: &ProgramEnv,
+    state: &BuildState,
+    cfn: &FnInfo,
+    argRefs: &List<ValueRef>,
+    argKeys: &List<String>,
+    paramIsRef: &List<Bool>,
+    argUntypedInts: &List<Bool>,
+    allowUntypedLit: Bool
+) -> Bool ~ {
+    nArgs = size(argRefs);
+    if size(&cfn.params) != nArgs || size(argKeys) != nArgs || size(paramIsRef) != nArgs || size(argUntypedInts) != nArgs { return false; };
+    for ai in 0..nArgs {
+        if ai >= 0 && ai < size(argKeys) && ai < size(&cfn.params) && ai < size(paramIsRef) && ai < size(argUntypedInts) && ai < size(argRefs) {
+            ak = &get(*argKeys, ai);
+            if size(&(*ak).bytes) > 0 {
+                pid = get(&cfn.params, ai);
+                li = cfn.locals.lookupIndex(&pid);
+                if li < 0 { return false; };
+                pTy = &(*cfn.locals.valueRefAt(li)).ty;
+                candSrcTy = paramSourceType(cfn, pid, pTy);
+                stripR = get(paramIsRef, ai);
+                pk = canonicalProofTypeKey(&penv.table, &candSrcTy, stripR);
+                if size(&pk.bytes) = 0 { return false; };
+                if *ak != pk {
+                    if allowUntypedLit && get(argUntypedInts, ai) {
+                        dec = untypedIntDecimalOf(state, get(argRefs, ai));
+                        if !intLiteralFitsParamType(&dec, &candSrcTy, stripR) { return false; };
+                    } else {
+                        return false;
+                    };
+                };
+            };
+        };
+    };
+    return true;
+};
+
+fn resolveProofCallee(
+    penv: &ProgramEnv,
+    state: &BuildState,
+    named: &String,
+    argRefs: &List<ValueRef>,
+    argTys: &List<List<Token>>,
+    argOldAmbig: &List<Bool>,
+    argUntypedInts: &List<Bool>
+) -> Option<String> ~ {
+    if state.isGeneric {
+        return Option::Some { value: clone(named) };
+    };
+    ci = penv.aux.monoByBase.lookupIndex(named);
+    if ci < 0 {
+        return Option::Some { value: clone(named) };
+    };
+    cands = penv.aux.monoByBase.valueRefAt(ci);
+    nArgs = size(argRefs);
+    if size(argTys) != nArgs || size(argOldAmbig) != nArgs || size(argUntypedInts) != nArgs {
+        return fallbackProofCallee(penv, named);
+    };
+    origIdx = fnTableIndex(&penv.functions, named);
+    if origIdx < 0 || origIdx >= size(&penv.functions.items) {
+        return fallbackProofCallee(penv, named);
+    };
+    cov = checkTemplateParamCoverage(&get(penv.functions.items, origIdx), nArgs);
+    if !cov.ok { return fallbackProofCallee(penv, named); };
+    paramGen = cov.paramIsGeneric;
+    paramRef = cov.paramIsRef;
+    let argKeys: List<String> = List::withCapacity(nArgs);
+    for ai in 0..nArgs {
+        if ai >= 0 && ai < size(argTys) && ai < size(argOldAmbig) && ai < size(&paramRef) {
+            aVal = &get(*argTys, ai);
+            if size(aVal) > 0 && (!get(argOldAmbig, ai) || get(&paramRef, ai)) {
+                argKeys.push(canonicalProofTypeKey(&penv.table, aVal, get(&paramRef, ai)));
+            } else {
+                argKeys.push(String::new());
+            };
+        };
+    };
+    for ai in 0..nArgs {
+        if ai >= 0 && ai < size(&argKeys) {
+            ak0 = &get(argKeys, ai);
+            if size(&(*ak0).bytes) = 0 && ai < size(&paramGen) && get(&paramGen, ai) {
+                return fallbackProofCallee(penv, named);
+            };
+        };
+    };
+    exactCount = 0;
+    exactMatch = String::new();
+    for cand in cands {
+        fi = fnTableIndex(&penv.functions, cand);
+        if fi >= 0 && fi < size(&penv.functions.items) {
+            if candMatchesProofArgs(penv, state, &get(penv.functions.items, fi), argRefs, &argKeys, &paramRef, argUntypedInts, false) {
+                exactCount = exactCount +| 1;
+                exactMatch = clone(cand);
+            };
+        };
+    };
+    if exactCount = 1 { return Option::Some { value: exactMatch }; };
+    if exactCount = 0 {
+        hasUntypedInt = false;
+        for u in argUntypedInts { if u { hasUntypedInt = true; }; };
+        if hasUntypedInt {
+            litCount = 0;
+            litMatch = String::new();
+            for cand in cands {
+                fi = fnTableIndex(&penv.functions, cand);
+                if fi >= 0 && fi < size(&penv.functions.items) {
+                    if candMatchesProofArgs(penv, state, &get(penv.functions.items, fi), argRefs, &argKeys, &paramRef, argUntypedInts, true) {
+                        litCount = litCount +| 1;
+                        litMatch = clone(cand);
+                    };
+                };
+            };
+            if litCount = 1 { return Option::Some { value: litMatch }; };
+        };
+    };
+    return fallbackProofCallee(penv, named);
+};
+
+// Map a concrete trait_check wrapper to the exact validationmono specialization of its trait_impl,
+// keeping ValidatorSymbol::Call and proofCallFacts aligned across trait_check and direct trait_impl calls.
+fn bodyUniqueMonoCall(functions: &FnTable, cfn: &FnInfo, implBase: &String) -> String ~ {
+    found = String::new();
+    count = 0;
+    for blk in &cfn.blocks {
+        for line in &blk.lines {
+            if wordIs(line, 0, "call") {
+                pc = parseCallTerm(line);
+                if pc.isCall && pc.isDirectFn {
+                    bn = monoBaseName(&pc.calleeName);
+                    if bn.bytes.len > 0 && bn.sameString(implBase) && fnTableContains(functions, &pc.calleeName) {
+                        if count = 0 {
+                            found = pc.calleeName;
+                            count = 1;
+                        } else if found != pc.calleeName {
+                            return String::new();
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return if count = 1 { found } else { String::new() };
+};
+
+fn matchCheckParamsToMonoImpl(
+    functions: &FnTable,
+    table: &TypeTable,
+    cands: &List<String>,
+    origFn: &FnInfo,
+    cfn: &FnInfo
+) -> String ~ {
+    nArgs = size(&cfn.params);
+    cov = checkTemplateParamCoverage(origFn, nArgs);
+    if !cov.ok { return String::new(); };
+    paramGen = cov.paramIsGeneric;
+    paramRef = cov.paramIsRef;
+    let argKeys: List<String> = List::withCapacity(nArgs);
+    for ai in 0..nArgs {
+        if ai >= 0 && ai < size(&cfn.params) && ai < size(&paramRef) {
+            pid = get(&cfn.params, ai);
+            li = cfn.locals.lookupIndex(&pid);
+            if li >= 0 {
+                aSrcTy = paramSourceType(cfn, pid, &(*cfn.locals.valueRefAt(li)).ty);
+                argKeys.push(canonicalProofTypeKey(table, &aSrcTy, get(&paramRef, ai)));
+            } else {
+                argKeys.push(String::new());
+            };
+        };
+    };
+    for ai in 0..nArgs {
+        if ai >= 0 && ai < size(&argKeys) {
+            ak0 = &get(argKeys, ai);
+            if size(&(*ak0).bytes) = 0 && ai < size(&paramGen) && get(&paramGen, ai) {
+                return String::new();
+            };
+        };
+    };
+    exactCount = 0;
+    exactMatch = String::new();
+    for cand in cands {
+        fi = fnTableIndex(functions, cand);
+        if fi >= 0 && fi < size(&functions.items) {
+            candFn = &get(functions.items, fi);
+            if size(&(*candFn).params) = nArgs {
+                okC = true;
+                for ai in 0..nArgs {
+                    if okC && ai >= 0 && ai < size(&argKeys) && ai < size(&(*candFn).params) && ai < size(&paramRef) {
+                        ak = &get(argKeys, ai);
+                        if size(&(*ak).bytes) > 0 {
+                            cpid = get(&(*candFn).params, ai);
+                            cli = (*candFn).locals.lookupIndex(&cpid);
+                            if cli < 0 {
+                                okC = false;
+                            } else {
+                                candSrcTy = paramSourceType(candFn, cpid, &(*(*candFn).locals.valueRefAt(cli)).ty);
+                                pk = canonicalProofTypeKey(table, &candSrcTy, get(&paramRef, ai));
+                                if size(&pk.bytes) = 0 || *ak != pk { okC = false; };
+                            };
+                        };
+                    };
+                };
+                if okC {
+                    exactCount = exactCount +| 1;
+                    exactMatch = clone(cand);
+                };
+            };
+        };
+    };
+    return if exactCount = 1 { exactMatch } else { String::new() };
+};
+
+fn refineCheckToImplMono(
+    functions: &FnTable,
+    table: &TypeTable,
+    monoByBase: &HashMap<String, List<String>>,
+    checkToImpl: HashMap<String, String>
+) -> HashMap<String, String> ~ {
+    if monoByBase.size() = 0 || checkToImpl.size() = 0 { return checkToImpl; };
+    let extraKeys: List<String> = [];
+    let extraVals: List<String> = [];
+    for fi in 0..size(&functions.items) {
+        fnName = &get(functions.items, fi).name;
+        if checkToImpl.lookupIndex(fnName) < 0 {
+            bn = monoBaseName(fnName);
+            if bn.bytes.len > 0 {
+                bi = checkToImpl.lookupIndex(&bn);
+                if bi >= 0 {
+                    extraKeys.push(clone(*fnName));
+                    extraVals.push(clone(*checkToImpl.valueRefAt(bi)));
+                };
+            };
+        };
+    };
+    for ei in 0..size(&extraKeys) {
+        if ei < size(&extraVals) {
+            checkToImpl.insert(clone(get(&extraKeys, ei)), clone(get(&extraVals, ei)));
+        };
+    };
+    let updKeys: List<String> = [];
+    let updVals: List<String> = [];
+    for ci in 0..checkToImpl.size() {
+        if ci < checkToImpl.size() {
+            ent = checkToImpl.entryRef(ci);
+            chkName = &(*ent).key;
+            implName = &(*ent).value;
+            mi = monoByBase.lookupIndex(implName);
+            if mi >= 0 {
+                cfi = fnTableIndex(functions, chkName);
+                if cfi >= 0 && cfi < size(&functions.items) {
+                    cfn = &get(functions.items, cfi);
+                    if !fnHasRealGenericParams(cfn) {
+                        hit = bodyUniqueMonoCall(functions, cfn, implName);
+                        if size(&hit.bytes) = 0 {
+                            origIdx = fnTableIndex(functions, implName);
+                            if origIdx >= 0 && origIdx < size(&functions.items) {
+                                hit = matchCheckParamsToMonoImpl(functions, table, monoByBase.valueRefAt(mi), &get(functions.items, origIdx), cfn);
+                            };
+                        };
+                        if size(&hit.bytes) > 0 {
+                            updKeys.push(clone(*chkName));
+                            updVals.push(hit);
+                        };
+                    };
+                };
+            };
+        };
+    };
+    for ui in 0..size(&updKeys) {
+        if ui < size(&updVals) {
+            checkToImpl.insert(clone(get(&updKeys, ui)), clone(get(&updVals, ui)));
+        };
+    };
+    return checkToImpl;
 };

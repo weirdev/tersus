@@ -1887,14 +1887,51 @@ fn defListRemove(xs: &mut List<Int>, v: Int) -> Int writes(xs) ~ {
     return 0;
 };
 
+struct BuildLiterals {
+    pub ids: HashMap<String, Int>,
+    pub tokens: HashMap<Int, List<Token>>,
+    pub terms: List<ConstantTerm>,
+    pub apps: List<ApplicationTerm>,
+    pub hints: List<List<Token>>,
+    pub deferredInv: DeferredInvState,
+    pub currentFnIdx: Int,
+    pub tempLocalTypes: HashMap<Int, List<Token>>
+};
+fn cloneBuildLiterals(l: &BuildLiterals) -> BuildLiterals ~ {
+    return BuildLiterals {
+        ids: clone(l.ids),
+        tokens: clone(l.tokens),
+        terms: clone(l.terms),
+        apps: clone(l.apps),
+        hints: clone(l.hints),
+        deferredInv: DeferredInvState { owners: clone(l.deferredInv.owners), locals: clone(l.deferredInv.locals), movedDrop: clone(l.deferredInv.movedDrop) },
+        currentFnIdx: l.currentFnIdx,
+        tempLocalTypes: clone(l.tempLocalTypes)
+    };
+};
+fn emptyBuildLiterals() -> BuildLiterals ~ {
+    return BuildLiterals {
+        ids: HashMap::new(),
+        tokens: HashMap::new(),
+        terms: [],
+        apps: [],
+        hints: [],
+        deferredInv: emptyDeferredInvState(),
+        currentFnIdx: 0 - 1,
+        tempLocalTypes: HashMap::new()
+    };
+};
+fn addProofHint(state: &mut BuildState, ty: List<Token>) -> Int ~ {
+    if size(&ty) = 0 { return 0 - 1; };
+    (*state).lits.hints.push(ty);
+    return size(&(*state).lits.hints);
+};
+
 struct BuildState {
     pub nextTerm: Int,
     pub programLocalLimit: Int,
     pub nextTempLocal: Int,
-    pub literalIds: HashMap<String, Int>,
-    pub literalTokens: HashMap<Int, List<Token>>,
-    pub literalTerms: List<ConstantTerm>,
-    pub literalApps: List<ApplicationTerm>,
+    pub lits: BuildLiterals,
     pub symbols: SymbolTable,
     pub ctorFields: List<CtorFieldId>,
     pub inlineDepth: Int,
@@ -1916,35 +1953,34 @@ struct BuildState {
     pub hasLive: Bool,
     pub live: HashSet<Int>,
     pub keepNotes: Bool,
-    pub currentLine: Int,
-    pub deferredInv: DeferredInvState
+    pub currentLine: Int
 };
-fn copyProofValueMeta(state: BuildState, src: &ValueRef, dst: Int) -> BuildState ~ {
-    if !(*src is ValueRef::Local) { return state; };
+fn copyProofValueMetaIn(state: &mut BuildState, src: &ValueRef, dst: Int) -> Int ~ {
+    if !(*src is ValueRef::Local) { return 0; };
     sloc = ((*src) as ValueRef::Local).local;
-    if state.symbols.storedLocals.contains(&sloc) {
-        isNew = state.symbols.storedLocals.insert(dst);
+    if (*state).symbols.storedLocals.contains(&sloc) {
+        isNew = (*state).symbols.storedLocals.insert(dst);
     };
-    seIdx = state.symbols.seqElemTypes.lookupIndex(&sloc);
+    seIdx = (*state).symbols.seqElemTypes.lookupIndex(&sloc);
     if seIdx >= 0 {
-        ety = clone(*state.symbols.seqElemTypes.valueRefAt(seIdx));
-        state.symbols.seqElemTypes.insert(dst, ety);
+        ety = clone(*(*state).symbols.seqElemTypes.valueRefAt(seIdx));
+        (*state).symbols.seqElemTypes.insert(dst, ety);
     };
-    stIdx = state.symbols.structLocalTypes.lookupIndex(&sloc);
+    stIdx = (*state).symbols.structLocalTypes.lookupIndex(&sloc);
     if stIdx >= 0 {
-        sty = clone(*state.symbols.structLocalTypes.valueRefAt(stIdx));
-        state.symbols.structLocalTypes.insert(dst, sty);
+        sty = clone(*(*state).symbols.structLocalTypes.valueRefAt(stIdx));
+        (*state).symbols.structLocalTypes.insert(dst, sty);
     };
     hasSeq = false;
     isExt = false;
-    for ent in &state.symbols.proofSeqs {
+    for ent in &(*state).symbols.proofSeqs {
         if ent.local = sloc {
             hasSeq = true;
             if ent.extracted { isExt = true; };
         };
     };
     if hasSeq {
-        state.symbols.proofSeqs.push(ProofSeqEntry {
+        (*state).symbols.proofSeqs.push(ProofSeqEntry {
             local: dst,
             hasElem: false,
             elem: termRef(0),
@@ -1953,6 +1989,10 @@ fn copyProofValueMeta(state: BuildState, src: &ValueRef, dst: Int) -> BuildState
             extracted: isExt
         });
     };
+    return 0;
+};
+fn copyProofValueMeta(state: BuildState, src: &ValueRef, dst: Int) -> BuildState ~ {
+    dM = copyProofValueMetaIn(&mut state, src, dst);
     return state;
 };
 fn emptyBuildWithLocals(programLocalLimit: Int) -> BuildState ~ {
@@ -1962,10 +2002,7 @@ fn emptyBuildWithLocals(programLocalLimit: Int) -> BuildState ~ {
         nextTerm: 0,
         programLocalLimit: lim,
         nextTempLocal: lim,
-        literalIds: HashMap::new(),
-        literalTokens: HashMap::new(),
-        literalTerms: [],
-        literalApps: [],
+        lits: emptyBuildLiterals(),
         symbols: emptySymbolTable(),
         ctorFields: [],
         inlineDepth: 0,
@@ -1987,12 +2024,16 @@ fn emptyBuildWithLocals(programLocalLimit: Int) -> BuildState ~ {
         hasLive: false,
         live: HashSet::new(),
         keepNotes: false,
-        currentLine: 0,
-        deferredInv: emptyDeferredInvState()
+        currentLine: 0
     };
 };
 fn emptyBuild() -> BuildState ~ {
     return emptyBuildWithLocals(1);
+};
+fn freshLocalIn(b: &mut BuildState) -> Int ~ {
+    i = (*b).nextTempLocal;
+    (*b).nextTempLocal = i +| 1;
+    return i;
 };
 struct IdResult { pub id: Int, pub state: BuildState, pub ok: Bool };
 struct StepsResult { pub steps: List<EncStep>, pub state: BuildState, pub ok: Bool };
@@ -2207,15 +2248,15 @@ fn constKeyAt(ts: &List<Token>, pos: Int, end: Int) -> String ~ {
 fn literalBool(v: Bool, b: BuildState) -> IdResult ~ {
     btext = if v { String::fromStr("true") } else { String::fromStr("false") };
     key = "bool ".concatString(btext);
-    found = b.literalIds.lookup(key, -1);
+    found = b.lits.ids.lookup(key, -1);
     if found >= 0 { return IdResult { id: found, state: b, ok: true }; };
     fRes = fresh(b);
     st = fRes.state;
     bv = if v { 1 } else { 0 };
     entry = ConstantTerm { id: fRes.id, kind: ConstantKind::BoolConst, value: viSmall(bv) };
-    st.literalIds.insert(key, fRes.id);
-    st.literalTokens.insert(fRes.id, [word(String::fromStr("const")), word(String::fromStr("bool")), word(btext)]);
-    st.literalTerms.push(entry);
+    st.lits.ids.insert(key, fRes.id);
+    st.lits.tokens.insert(fRes.id, [word(String::fromStr("const")), word(String::fromStr("bool")), word(btext)]);
+    st.lits.terms.push(entry);
     return IdResult { id: fRes.id, state: st, ok: true };
 };
 fn literalInt(n: Int, b: BuildState) -> IdResult ~ {
@@ -2227,17 +2268,17 @@ fn literalInt(n: Int, b: BuildState) -> IdResult ~ {
     out = pushStr(out, &ns);
     out.push(toByte(59));
     key = String { bytes: out };
-    p5i90 = b.literalIds.lookupIndex(&key);
+    p5i90 = b.lits.ids.lookupIndex(&key);
     if p5i90 >= 0 {
-        return IdResult { id: clone(*b.literalIds.valueRefAt(p5i90)), state: b, ok: true };
+        return IdResult { id: clone(*b.lits.ids.valueRefAt(p5i90)), state: b, ok: true };
     };
     i = b.nextTerm;
     dNt = mem::replace(&mut b.nextTerm, i +| 1);
     entry = ConstantTerm { id: i, kind: ConstantKind::IntConst, value: viSmall(n) };
     toks = [word(String::fromStr("const")), word(String::fromStr("int")), intToken(n)];
-    b.literalIds.insert(key, i);
-    b.literalTokens.insert(i, toks);
-    b.literalTerms.push(entry);
+    b.lits.ids.insert(key, i);
+    b.lits.tokens.insert(i, toks);
+    b.lits.terms.push(entry);
     return IdResult { id: i, state: b, ok: true };
 };
 fn literalBigInt(decimal: &String, b: BuildState) -> IdResult ~ {
@@ -2254,17 +2295,17 @@ fn literalBigInt(decimal: &String, b: BuildState) -> IdResult ~ {
     out = pushStr(out, decimal);
     out.push(toByte(59));
     key = String { bytes: out };
-    pIdx = b.literalIds.lookupIndex(&key);
+    pIdx = b.lits.ids.lookupIndex(&key);
     if pIdx >= 0 {
-        return IdResult { id: clone(*b.literalIds.valueRefAt(pIdx)), state: b, ok: true };
+        return IdResult { id: clone(*b.lits.ids.valueRefAt(pIdx)), state: b, ok: true };
     };
     i = b.nextTerm;
     dNt = mem::replace(&mut b.nextTerm, i +| 1);
     entry = ConstantTerm { id: i, kind: ConstantKind::IntConst, value: (viOpt as Option::Some).value };
     toks = [word(String::fromStr("const")), word(String::fromStr("int")), word(clone(decimal))];
-    b.literalIds.insert(key, i);
-    b.literalTokens.insert(i, toks);
-    b.literalTerms.push(entry);
+    b.lits.ids.insert(key, i);
+    b.lits.tokens.insert(i, toks);
+    b.lits.terms.push(entry);
     return IdResult { id: i, state: b, ok: true };
 };
 fn appendListElemApps(i: Int, ids: &List<Int>, cur0: BuildState) -> IdResult ~ {
@@ -2274,7 +2315,7 @@ fn appendListElemApps(i: Int, ids: &List<Int>, cur0: BuildState) -> IdResult ~ {
         if !idxRes.ok { return idxRes; };
         st = idxRes.state;
         elemApp = ApplicationTerm { id: get(ids, idx), function: fnBuiltin(ValidatorBuiltin::Get), arguments: [i, idxRes.id] };
-        st.literalApps.push(elemApp);
+        st.lits.apps.push(elemApp);
         cur = st;
     };
     return IdResult { id: i, state: cur, ok: true };
@@ -2282,9 +2323,9 @@ fn appendListElemApps(i: Int, ids: &List<Int>, cur0: BuildState) -> IdResult ~ {
 fn literalAt(ts: &List<Token>, at: Int, end: Int, b: BuildState) -> IdResult ~ {
     if at < 0 || end <= at || end > size(ts) { return IdResult { id: 0, state: b, ok: false }; };
     key = constKeyAt(ts, at, end);
-    p5i91 = b.literalIds.lookupIndex(&key);
+    p5i91 = b.lits.ids.lookupIndex(&key);
     if p5i91 >= 0 {
-        return IdResult { id: clone(*b.literalIds.valueRefAt(p5i91)), state: b, ok: true };
+        return IdResult { id: clone(*b.lits.ids.valueRefAt(p5i91)), state: b, ok: true };
     };
     tag = textStrAt(ts, at);
     if tag.same("list") || tag.same("array") {
@@ -2311,20 +2352,20 @@ fn literalAt(ts: &List<Token>, at: Int, end: Int, b: BuildState) -> IdResult ~ {
         cur = fRes.state;
         listApp = ApplicationTerm { id: i, function: fnBuiltin(ctor), arguments: clone(ids) };
         sizeApp = ApplicationTerm { id: lenRes.id, function: fnBuiltin(ValidatorBuiltin::Size), arguments: [i] };
-        cur.literalApps.push(sizeApp);
-        cur.literalApps.push(listApp);
+        cur.lits.apps.push(sizeApp);
+        cur.lits.apps.push(listApp);
         span = sliceTokens(ts, at, end);
         toks = appendTokens([word(String::fromStr("const"))], &span);
-        cur.literalIds.insert(key, i); cur.literalTokens.insert(i, toks);
+        cur.lits.ids.insert(key, i); cur.lits.tokens.insert(i, toks);
         return appendListElemApps(i, &ids, cur);
     };
     if tag.same("fn") || tag.same("data") {
         fRes = fresh(b);
         st = fRes.state;
-        st.literalIds.insert(key, fRes.id);
+        st.lits.ids.insert(key, fRes.id);
         span = sliceTokens(ts, at, end);
         toks = appendTokens([word(String::fromStr("const"))], &span);
-        st.literalTokens.insert(fRes.id, toks);
+        st.lits.tokens.insert(fRes.id, toks);
         return IdResult { id: fRes.id, state: st, ok: true };
     };
     if tag.same("int") {
@@ -2333,9 +2374,9 @@ fn literalAt(ts: &List<Token>, at: Int, end: Int, b: BuildState) -> IdResult ~ {
             fRes = fresh(b);
             st = fRes.state;
             entry = ConstantTerm { id: fRes.id, kind: ConstantKind::IntConst, value: viSmall((parsed as Option::Some).value) };
-            st.literalIds.insert(key, fRes.id);
-            st.literalTokens.insert(fRes.id, [word(String::fromStr("const")), word(String::fromStr("int")), intToken((parsed as Option::Some).value)]);
-            st.literalTerms.push(entry);
+            st.lits.ids.insert(key, fRes.id);
+            st.lits.tokens.insert(fRes.id, [word(String::fromStr("const")), word(String::fromStr("int")), intToken((parsed as Option::Some).value)]);
+            st.lits.terms.push(entry);
             return IdResult { id: fRes.id, state: st, ok: true };
         };
         if at < end - 1 {
@@ -2353,9 +2394,9 @@ fn literalAt(ts: &List<Token>, at: Int, end: Int, b: BuildState) -> IdResult ~ {
         fRes = fresh(b);
         st = fRes.state;
         entry = ConstantTerm { id: fRes.id, kind: ConstantKind::BoolConst, value: viSmall(bv) };
-        st.literalIds.insert(key, fRes.id);
-        st.literalTokens.insert(fRes.id, [word(String::fromStr("const")), word(String::fromStr("bool")), word(btext.toString())]);
-        st.literalTerms.push(entry);
+        st.lits.ids.insert(key, fRes.id);
+        st.lits.tokens.insert(fRes.id, [word(String::fromStr("const")), word(String::fromStr("bool")), word(btext.toString())]);
+        st.lits.terms.push(entry);
         return IdResult { id: fRes.id, state: st, ok: true };
     };
     if tag.same("float") {
@@ -2369,9 +2410,9 @@ fn literalAt(ts: &List<Token>, at: Int, end: Int, b: BuildState) -> IdResult ~ {
         fRes = fresh(b);
         st = fRes.state;
         entry = ConstantTerm { id: fRes.id, kind: ckind, value: viSmall(bv) };
-        st.literalIds.insert(key, fRes.id);
-        st.literalTokens.insert(fRes.id, [word(String::fromStr("const")), word(String::fromStr("float")), word(clone(get(ts, at + 1).text)), intToken(bv)]);
-        st.literalTerms.push(entry);
+        st.lits.ids.insert(key, fRes.id);
+        st.lits.tokens.insert(fRes.id, [word(String::fromStr("const")), word(String::fromStr("float")), word(clone(get(ts, at + 1).text)), intToken(bv)]);
+        st.lits.terms.push(entry);
         return IdResult { id: fRes.id, state: st, ok: true };
     };
     return IdResult { id: 0, state: b, ok: false };
@@ -2388,17 +2429,17 @@ fn literalFloat(is64: Bool, bits: Int, b: BuildState) -> IdResult ~ {
     out = pushStr(out, &bs);
     out.push(toByte(59));
     key = String { bytes: out };
-    p5i91 = b.literalIds.lookupIndex(&key);
+    p5i91 = b.lits.ids.lookupIndex(&key);
     if p5i91 >= 0 {
-        return IdResult { id: clone(*b.literalIds.valueRefAt(p5i91)), state: b, ok: true };
+        return IdResult { id: clone(*b.lits.ids.valueRefAt(p5i91)), state: b, ok: true };
     };
     ckind = if is64 { ConstantKind::F64Const } else { ConstantKind::F32Const };
     fRes = fresh(b);
     st = fRes.state;
     entry = ConstantTerm { id: fRes.id, kind: ckind, value: viSmall(bits) };
-    st.literalIds.insert(key, fRes.id);
-    st.literalTokens.insert(fRes.id, [word(String::fromStr("const")), word(String::fromStr("float")), word(fw), intToken(bits)]);
-    st.literalTerms.push(entry);
+    st.lits.ids.insert(key, fRes.id);
+    st.lits.tokens.insert(fRes.id, [word(String::fromStr("const")), word(String::fromStr("float")), word(fw), intToken(bits)]);
+    st.lits.terms.push(entry);
     return IdResult { id: fRes.id, state: st, ok: true };
 };
 fn constItemEnd(ts: &List<Token>, at: Int) -> Int ~ {
@@ -2464,7 +2505,7 @@ fn reverseInts(items: &List<Int>) -> List<Int> ~ {
     return out;
 };
 fn contextOf(b: &BuildState) -> ValidatorContext ~ {
-    return contextWithApps(b, reverseApps(&b.literalApps));
+    return contextWithApps(b, reverseApps(&b.lits.apps));
 };
 fn contextWithApps(b: &BuildState, apps: List<ApplicationTerm>) -> ValidatorContext ~ {
     cFields = [];
@@ -2474,7 +2515,7 @@ fn contextWithApps(b: &BuildState, apps: List<ApplicationTerm>) -> ValidatorCont
     return ValidatorContext {
         equalities: [],
         applications: apps,
-        constants: reverseConsts(&b.literalTerms),
+        constants: reverseConsts(&b.lits.terms),
         orders: [],
         different: [],
         variants: [],
@@ -2484,36 +2525,33 @@ fn contextWithApps(b: &BuildState, apps: List<ApplicationTerm>) -> ValidatorCont
         differences: [],
     };
 };
-fn cloneBuildState(s: &BuildState) -> BuildState ~ {
+fn cloneBuildState(b: &BuildState) -> BuildState ~ {
     return BuildState {
-        nextTerm: (*s).nextTerm,
-        programLocalLimit: (*s).programLocalLimit,
-        nextTempLocal: (*s).nextTempLocal,
-        literalIds: clone((*s).literalIds),
-        literalTokens: clone((*s).literalTokens),
-        literalTerms: clone((*s).literalTerms),
-        literalApps: clone((*s).literalApps),
-        symbols: clone((*s).symbols),
-        ctorFields: clone((*s).ctorFields),
-        inlineDepth: (*s).inlineDepth,
-        inTemplate: (*s).inTemplate,
-        hardRefusal: (*s).hardRefusal,
-        hasProofCallPre: (*s).hasProofCallPre,
-        hasSelectedCallPre: (*s).hasSelectedCallPre,
-        inCalleeEnsures: (*s).inCalleeEnsures,
-        exports: clone((*s).exports),
-        lambdas: clone((*s).lambdas),
-        recipeBlockEntry: (*s).recipeBlockEntry,
-        keepForalls: (*s).keepForalls,
-        hasDefined: (*s).hasDefined,
-        defined: clone((*s).defined),
-        physical: (*s).physical,
-        useAddrAlgebra: (*s).useAddrAlgebra,
-        isCopy: (*s).isCopy,
-        isGeneric: (*s).isGeneric,
-        hasLive: (*s).hasLive,
-        live: clone((*s).live),
-        keepNotes: (*s).keepNotes,
-        currentLine: (*s).currentLine
+        nextTerm: b.nextTerm,
+        programLocalLimit: b.programLocalLimit,
+        nextTempLocal: b.nextTempLocal,
+        lits: cloneBuildLiterals(&b.lits),
+        symbols: clone(b.symbols),
+        ctorFields: clone(b.ctorFields),
+        inlineDepth: b.inlineDepth,
+        inTemplate: b.inTemplate,
+        hardRefusal: b.hardRefusal,
+        hasProofCallPre: b.hasProofCallPre,
+        hasSelectedCallPre: b.hasSelectedCallPre,
+        inCalleeEnsures: b.inCalleeEnsures,
+        exports: clone(b.exports),
+        lambdas: clone(b.lambdas),
+        recipeBlockEntry: b.recipeBlockEntry,
+        keepForalls: b.keepForalls,
+        hasDefined: b.hasDefined,
+        defined: clone(b.defined),
+        physical: b.physical,
+        useAddrAlgebra: b.useAddrAlgebra,
+        isCopy: b.isCopy,
+        isGeneric: b.isGeneric,
+        hasLive: b.hasLive,
+        live: clone(b.live),
+        keepNotes: b.keepNotes,
+        currentLine: b.currentLine
     };
 };
