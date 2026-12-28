@@ -1,10 +1,12 @@
 import std::core::types { Option, List, Slice };
+import std::core::ownership { Clone, Copy };
 import std::core::storage { listPush, sliceGetRef, sliceSub };
 import std::word { toByte };
+import std::eq { Eq };
 import std::ops { Hash };
 import std::slice { Iter };
 pub import std::slice { ListIntoIter };
-import std::slice { listIntoIterPos, listIntoIterLen, listIntoIterRemaining, listIntoIterAsSlice, listIntoIterNext };
+import std::slice { listIntoIter, listIntoIterPos, listIntoIterLen, listIntoIterRemaining, listIntoIterAt, listIntoIterAsSlice, listIntoIterNext };
 import std::string { Str };
 pub import std::map { Entry };
 import std::map { HashMap };
@@ -1099,5 +1101,533 @@ trait LendingFiniteIterator {
             return Option::None;
         };
         return self.next();
+    };
+};
+
+// Finite iterator with immutable [startIndex, endIndex) bounds, exact currentIndex cursor,
+// and exact element specification itemAt(i). Preserves counted-loop index proof facts.
+trait IndexedIterator: FiniteIterator {
+    ghost fn startIndex(self: &Self) -> Int [{ }] [{ }];
+
+    ghost fn endIndex(self: &Self) -> Int [{ }] [{
+        affirm return >= IndexedIterator::startIndex(self);
+    }];
+
+    ghost fn currentIndex(self: &Self) -> Int [{ }] [{
+        affirm return >= IndexedIterator::startIndex(self);
+        affirm return <= IndexedIterator::endIndex(self);
+        affirm IndexedIterator::endIndex(self) - return = FiniteIterator::remainingBound(self);
+    }];
+
+    ghost fn itemAt(self: &Self, i: Int) -> Self::Item [{
+        affirm i >= IndexedIterator::currentIndex(self);
+        affirm i < IndexedIterator::endIndex(self);
+    }] [{ }];
+
+    fn startIdx(self: &Self) -> Int [{ }] [{
+        affirm return = IndexedIterator::startIndex(self);
+    }];
+
+    fn endIdx(self: &Self) -> Int [{ }] [{
+        affirm return = IndexedIterator::endIndex(self);
+    }];
+
+    fn curIdx(self: &Self) -> Int [{ }] [{
+        affirm return = IndexedIterator::currentIndex(self);
+    }];
+
+    fn exactLen(self: &Self) -> Int [{ }] [{
+        affirm return = IndexedIterator::endIndex(self) - IndexedIterator::startIndex(self);
+        affirm return >= 0;
+    }] {
+        return self.endIdx() - self.startIdx();
+    };
+
+    fn exactRemaining(self: &Self) -> Int [{ }] [{
+        affirm return = IndexedIterator::endIndex(self) - IndexedIterator::currentIndex(self);
+        affirm return = FiniteIterator::remainingBound(self);
+        affirm return >= 0;
+    }] {
+        return self.endIdx() - self.curIdx();
+    };
+
+    fn step(self: &mut Self) -> Option<Self::Item> writes(self) [{ }] [{
+        affirm IndexedIterator::startIndex(*self) = old(IndexedIterator::startIndex(*self));
+        affirm IndexedIterator::endIndex(*self) = old(IndexedIterator::endIndex(*self));
+        affirm return is Option::Some => old(IndexedIterator::currentIndex(*self)) < old(IndexedIterator::endIndex(*self));
+        affirm return is Option::None => old(IndexedIterator::currentIndex(*self)) = old(IndexedIterator::endIndex(*self));
+        affirm return is Option::Some => IndexedIterator::currentIndex(*self) = old(IndexedIterator::currentIndex(*self)) + 1;
+        affirm return is Option::Some => (return as Option::Some).value === IndexedIterator::itemAt(old(*self), old(IndexedIterator::currentIndex(*self)));
+        affirm return is Option::Some => FiniteIterator::remainingBound(*self) = old(FiniteIterator::remainingBound(*self)) - 1;
+        affirm return is Option::None => IndexedIterator::currentIndex(*self) = IndexedIterator::endIndex(*self);
+        affirm return is Option::None => FiniteIterator::remainingBound(*self) = 0;
+    }];
+};
+
+// Consuming conversion into a FiniteIterator (used by owned `for x in src`).
+trait IntoIterator {
+    type Iter: FiniteIterator;
+
+    fn intoIterator(self: Self) -> Self::Iter;
+};
+
+// Shared borrowing conversion into an iterator (used by borrowed `for x in &src`).
+// `: FiniteIterator` bound on GAT `Iter<'a>` is deferred until GAT trait bounds expand in elaboration.
+trait Iterable {
+    type Iter<'a> where Self: 'a;
+
+    fn borrowIter<'a>(self: &'a Self) -> Self::Iter<'a> from self;
+};
+
+// Half-open integer range [start, end). Empty when end <= start; `end - start` traps if > I64_MAX per Int semantics.
+struct Range {
+    pub start: Int,
+    pub end: Int,
+};
+impl Clone for Range { };
+impl Copy for Range { };
+impl Eq for Range { };
+
+struct RangeIter {
+    pub start: Int,
+    pub end: Int,
+    pub cur: Int,
+} invariant [{
+    affirm start <= cur;
+    affirm cur <= end;
+}];
+
+impl Range {
+    fn new(start: Int, end: Int) -> Range [{ }] [{
+        affirm return.start = start;
+        affirm return.end = end;
+    }] {
+        return Range { start: start, end: end };
+    };
+
+    fn len(self: Self) -> Int [{ }] [{
+        affirm return >= 0;
+        affirm self.start <= self.end => return = self.end - self.start;
+        affirm self.end < self.start => return = 0;
+    }] {
+        if self.end < self.start { return 0; };
+        return self.end - self.start;
+    };
+
+    fn isEmpty(self: Self) -> Bool [{ }] [{
+        affirm return = (self.end <= self.start);
+    }] {
+        return self.end <= self.start;
+    };
+
+    fn contains(self: Self, x: Int) -> Bool [{ }] [{
+        affirm return = true => x >= self.start;
+        affirm return = true => x < self.end;
+        affirm x >= self.start && x < self.end => return = true;
+    }] {
+        if x < self.start { return false; };
+        if x >= self.end { return false; };
+        return true;
+    };
+
+    fn iter(self: Self) -> RangeIter [{ }] [{
+        affirm return.start = self.start;
+        affirm return.cur = self.start;
+        affirm self.start <= self.end => return.end = self.end;
+        affirm self.end < self.start => return.end = self.start;
+    }] {
+        hi = if self.end < self.start { self.start } else { self.end };
+        return RangeIter { start: self.start, end: hi, cur: self.start };
+    };
+};
+
+impl FiniteIterator for RangeIter {
+    type Item = Int;
+
+    ghost fn remainingBound(self: &Self) -> Int [{ }] [{
+        affirm return = self.end - self.cur;
+        affirm return >= 0;
+    }] {
+        return self.end - self.cur;
+    };
+
+    fn next(self: &mut Self) -> Option<Int> writes(self) [{ }] [{
+        affirm (*self).start = old((*self).start);
+        affirm (*self).end = old((*self).end);
+        affirm old((*self).cur) < old((*self).end) => return is Option::Some;
+        affirm old((*self).cur) = old((*self).end) => return is Option::None;
+        affirm return is Option::Some => (*self).cur = old((*self).cur) + 1;
+        affirm return is Option::Some => (return as Option::Some).value = old((*self).cur);
+        affirm return is Option::Some => FiniteIterator::remainingBound(*self) = old(FiniteIterator::remainingBound(*self)) - 1;
+        affirm return is Option::None => FiniteIterator::remainingBound(*self) = 0;
+    }] {
+        if (*self).cur >= (*self).end { return Option::None; };
+        v = (*self).cur;
+        (*self).cur = v + 1;
+        return Option::Some { value: v };
+    };
+};
+
+impl IndexedIterator for RangeIter {
+    ghost fn startIndex(self: &Self) -> Int [{ }] [{ affirm return = self.start; }] { return self.start; };
+    ghost fn endIndex(self: &Self) -> Int [{ }] [{ affirm return = self.end; }] { return self.end; };
+    ghost fn currentIndex(self: &Self) -> Int [{ }] [{ affirm return = self.cur; }] { return self.cur; };
+    ghost fn itemAt(self: &Self, i: Int) -> Int [{ affirm i >= self.cur; affirm i < self.end; }] [{ affirm return = i; }] { return i; };
+    fn startIdx(self: &Self) -> Int [{ }] [{ affirm return = self.start; affirm return = IndexedIterator::startIndex(self); }] { return self.start; };
+    fn endIdx(self: &Self) -> Int [{ }] [{ affirm return = self.end; affirm return = IndexedIterator::endIndex(self); }] { return self.end; };
+    fn curIdx(self: &Self) -> Int [{ }] [{ affirm return = self.cur; affirm return = IndexedIterator::currentIndex(self); }] { return self.cur; };
+
+    fn step(self: &mut Self) -> Option<Int> writes(self) [{ }] [{
+        affirm (*self).start = old((*self).start);
+        affirm (*self).end = old((*self).end);
+        affirm IndexedIterator::startIndex(*self) = old(IndexedIterator::startIndex(*self));
+        affirm IndexedIterator::endIndex(*self) = old(IndexedIterator::endIndex(*self));
+        affirm return is Option::Some => old(IndexedIterator::currentIndex(*self)) < old(IndexedIterator::endIndex(*self));
+        affirm return is Option::None => old(IndexedIterator::currentIndex(*self)) = old(IndexedIterator::endIndex(*self));
+        affirm return is Option::Some => (*self).cur = old((*self).cur) + 1;
+        affirm return is Option::Some => (return as Option::Some).value = old((*self).cur);
+        affirm return is Option::Some => IndexedIterator::currentIndex(*self) = old(IndexedIterator::currentIndex(*self)) + 1;
+        affirm return is Option::Some => (return as Option::Some).value === IndexedIterator::itemAt(old(*self), old(IndexedIterator::currentIndex(*self)));
+        affirm return is Option::Some => FiniteIterator::remainingBound(*self) = old(FiniteIterator::remainingBound(*self)) - 1;
+        affirm return is Option::None => (*self).cur = (*self).end;
+        affirm return is Option::None => IndexedIterator::currentIndex(*self) = IndexedIterator::endIndex(*self);
+        affirm return is Option::None => FiniteIterator::remainingBound(*self) = 0;
+    }] {
+        if (*self).cur >= (*self).end { return Option::None; };
+        v = (*self).cur;
+        (*self).cur = v + 1;
+        return Option::Some { value: v };
+    };
+};
+
+struct ArrayIter<T: Clone, n> {
+    pub arr: Array<T, n>,
+    pub pos: Int,
+} invariant [{
+    affirm pos >= 0;
+    affirm pos <= size(arr);
+}];
+
+fn arrayIter<T: Clone, n>(a: Array<T, n>) -> ArrayIter<T, n> [{ }] [{
+    affirm return.pos = 0;
+}] {
+    return ArrayIter { arr: a, pos: 0 };
+};
+
+impl<T: Clone, n> FiniteIterator for ArrayIter<T, n> {
+    type Item = T;
+
+    ghost fn remainingBound(self: &Self) -> Int [{ }] [{
+        affirm return = size(self.arr) - self.pos;
+        affirm return >= 0;
+    }] {
+        return size(self.arr) - self.pos;
+    };
+
+    fn next(self: &mut Self) -> Option<T> writes(self) [{ }] [{
+        affirm old((*self).pos) < size((*self).arr) => return is Option::Some;
+        affirm old((*self).pos) >= size((*self).arr) => return is Option::None;
+        affirm return is Option::Some => (*self).pos = old((*self).pos) + 1;
+        affirm return is Option::Some => FiniteIterator::remainingBound(*self) = old(FiniteIterator::remainingBound(*self)) - 1;
+        affirm return is Option::None => FiniteIterator::remainingBound(*self) = 0;
+    }] {
+        if (*self).pos >= size((*self).arr) { return Option::None; };
+        i = (*self).pos;
+        (*self).pos = i + 1;
+        return Option::Some { value: get((*self).arr, i).clone() };
+    };
+};
+
+impl<T: Clone, n> IndexedIterator for ArrayIter<T, n> {
+    ghost fn startIndex(self: &Self) -> Int [{ }] [{ affirm return = 0; }] { return 0; };
+    ghost fn endIndex(self: &Self) -> Int [{ }] [{ affirm return = size(self.arr); }] { return size(self.arr); };
+    ghost fn currentIndex(self: &Self) -> Int [{ }] [{ affirm return = self.pos; }] { return self.pos; };
+    ghost fn itemAt(self: &Self, i: Int) -> T [{ affirm i >= self.pos; affirm i < size(self.arr); }] [{
+        affirm return === get(self.arr, i);
+    }] {
+        return get(self.arr, i);
+    };
+    fn startIdx(self: &Self) -> Int [{ }] [{ affirm return = 0; affirm return = IndexedIterator::startIndex(self); }] { return 0; };
+    fn endIdx(self: &Self) -> Int [{ }] [{ affirm return = size(self.arr); affirm return = IndexedIterator::endIndex(self); }] { return size(self.arr); };
+    fn curIdx(self: &Self) -> Int [{ }] [{ affirm return = self.pos; affirm return = IndexedIterator::currentIndex(self); }] { return self.pos; };
+
+    fn step(self: &mut Self) -> Option<T> writes(self) [{ }] [{
+        affirm IndexedIterator::startIndex(*self) = old(IndexedIterator::startIndex(*self));
+        affirm IndexedIterator::endIndex(*self) = old(IndexedIterator::endIndex(*self));
+        affirm return is Option::Some => old(IndexedIterator::currentIndex(*self)) < old(IndexedIterator::endIndex(*self));
+        affirm return is Option::None => old(IndexedIterator::currentIndex(*self)) = old(IndexedIterator::endIndex(*self));
+        affirm return is Option::Some => (*self).pos = old((*self).pos) + 1;
+        affirm return is Option::Some => IndexedIterator::currentIndex(*self) = old(IndexedIterator::currentIndex(*self)) + 1;
+        affirm return is Option::Some => (return as Option::Some).value === IndexedIterator::itemAt(old(*self), old(IndexedIterator::currentIndex(*self)));
+        affirm return is Option::Some => FiniteIterator::remainingBound(*self) = old(FiniteIterator::remainingBound(*self)) - 1;
+        affirm return is Option::None => (*self).pos = size((*self).arr);
+        affirm return is Option::None => IndexedIterator::currentIndex(*self) = IndexedIterator::endIndex(*self);
+        affirm return is Option::None => FiniteIterator::remainingBound(*self) = 0;
+    }] {
+        if (*self).pos >= size((*self).arr) { return Option::None; };
+        i = (*self).pos;
+        (*self).pos = i + 1;
+        return Option::Some { value: get((*self).arr, i).clone() };
+    };
+};
+
+impl IndexedIterator for CountUp {
+    ghost fn startIndex(self: &Self) -> Int [{ }] [{ affirm return = 0; }] { return 0; };
+    ghost fn endIndex(self: &Self) -> Int [{ }] [{ affirm return = self.end; }] { return self.end; };
+    ghost fn currentIndex(self: &Self) -> Int [{ }] [{ affirm return = self.pos; }] { return self.pos; };
+    ghost fn itemAt(self: &Self, i: Int) -> Int [{ affirm i >= self.pos; affirm i < self.end; }] [{ affirm return = i; }] { return i; };
+    fn startIdx(self: &Self) -> Int [{ }] [{ affirm return = 0; affirm return = IndexedIterator::startIndex(self); }] { return 0; };
+    fn endIdx(self: &Self) -> Int [{ }] [{ affirm return = self.end; affirm return = IndexedIterator::endIndex(self); }] { return self.end; };
+    fn curIdx(self: &Self) -> Int [{ }] [{ affirm return = self.pos; affirm return = IndexedIterator::currentIndex(self); }] { return self.pos; };
+
+    fn step(self: &mut Self) -> Option<Int> writes(self) [{ }] [{
+        affirm (*self).end = old((*self).end);
+        affirm IndexedIterator::startIndex(*self) = old(IndexedIterator::startIndex(*self));
+        affirm IndexedIterator::endIndex(*self) = old(IndexedIterator::endIndex(*self));
+        affirm return is Option::Some => old(IndexedIterator::currentIndex(*self)) < old(IndexedIterator::endIndex(*self));
+        affirm return is Option::None => old(IndexedIterator::currentIndex(*self)) = old(IndexedIterator::endIndex(*self));
+        affirm return is Option::Some => (*self).pos = old((*self).pos) + 1;
+        affirm return is Option::Some => (return as Option::Some).value = old((*self).pos);
+        affirm return is Option::Some => IndexedIterator::currentIndex(*self) = old(IndexedIterator::currentIndex(*self)) + 1;
+        affirm return is Option::Some => (return as Option::Some).value === IndexedIterator::itemAt(old(*self), old(IndexedIterator::currentIndex(*self)));
+        affirm return is Option::Some => FiniteIterator::remainingBound(*self) = old(FiniteIterator::remainingBound(*self)) - 1;
+        affirm return is Option::None => (*self).pos = (*self).end;
+        affirm return is Option::None => IndexedIterator::currentIndex(*self) = IndexedIterator::endIndex(*self);
+        affirm return is Option::None => FiniteIterator::remainingBound(*self) = 0;
+    }] {
+        if (*self).pos >= (*self).end { return Option::None; };
+        v = (*self).pos;
+        (*self).pos = v + 1;
+        return Option::Some { value: v };
+    };
+};
+
+impl<'a, T> IndexedIterator for Iter<'a, T> where T: 'a {
+    ghost fn startIndex(self: &Self) -> Int [{ }] [{ affirm return = 0; }] { return 0; };
+    ghost fn endIndex(self: &Self) -> Int [{ }] [{ affirm return = self.slice.len; }] { return self.slice.len; };
+    ghost fn currentIndex(self: &Self) -> Int [{ }] [{ affirm return = self.pos; }] { return self.pos; };
+    ghost fn itemAt(self: &Self, i: Int) -> &'a T [{ affirm i >= self.pos; affirm i < self.slice.len; }] [{
+        affirm *return === *sliceGetRef(self.slice, i);
+    }] {
+        return sliceGetRef(&self.slice, i);
+    };
+    fn startIdx(self: &Self) -> Int [{ }] [{ affirm return = 0; affirm return = IndexedIterator::startIndex(self); }] { return 0; };
+    fn endIdx(self: &Self) -> Int [{ }] [{ affirm return = self.slice.len; affirm return = IndexedIterator::endIndex(self); }] { return self.slice.len; };
+    fn curIdx(self: &Self) -> Int [{ }] [{ affirm return = self.pos; affirm return = IndexedIterator::currentIndex(self); }] { return self.pos; };
+
+    fn step(self: &mut Self) -> Option<&'a T> writes(self) [{ }] [{
+        affirm (*self).slice.len = old((*self).slice.len);
+        affirm IndexedIterator::startIndex(*self) = old(IndexedIterator::startIndex(*self));
+        affirm IndexedIterator::endIndex(*self) = old(IndexedIterator::endIndex(*self));
+        affirm return is Option::Some => old(IndexedIterator::currentIndex(*self)) < old(IndexedIterator::endIndex(*self));
+        affirm return is Option::None => old(IndexedIterator::currentIndex(*self)) = old(IndexedIterator::endIndex(*self));
+        affirm return is Option::Some => (*self).pos = old((*self).pos) + 1;
+        affirm return is Option::Some => IndexedIterator::currentIndex(*self) = old(IndexedIterator::currentIndex(*self)) + 1;
+        affirm return is Option::Some => (return as Option::Some).value === IndexedIterator::itemAt(old(*self), old(IndexedIterator::currentIndex(*self)));
+        affirm return is Option::Some => FiniteIterator::remainingBound(*self) = old(FiniteIterator::remainingBound(*self)) - 1;
+        affirm return is Option::None => (*self).pos = (*self).slice.len;
+        affirm return is Option::None => IndexedIterator::currentIndex(*self) = IndexedIterator::endIndex(*self);
+        affirm return is Option::None => FiniteIterator::remainingBound(*self) = 0;
+    }] {
+        if (*self).pos >= (*self).slice.len { return Option::None; };
+        i = (*self).pos;
+        (*self).pos = i + 1;
+        return Option::Some { value: sliceGetRef(&(*self).slice, i) };
+    };
+};
+
+impl<T: Clone, a: Alloc> IndexedIterator for ListIntoIter<T, a> {
+    ghost fn startIndex(self: &Self) -> Int [{ }] [{ affirm return = 0; }] { return 0; };
+    ghost fn endIndex(self: &Self) -> Int [{ }] [{ affirm return = listIntoIterLen(self); }] { return listIntoIterLen(self); };
+    ghost fn currentIndex(self: &Self) -> Int [{ }] [{ affirm return = listIntoIterPos(self); }] { return listIntoIterPos(self); };
+    ghost fn itemAt(self: &Self, i: Int) -> T [{ affirm i >= listIntoIterPos(self); affirm i < listIntoIterLen(self); }] [{
+        affirm return === listIntoIterAt(self, i);
+    }] {
+        return listIntoIterAt(self, i);
+    };
+    fn startIdx(self: &Self) -> Int [{ }] [{ affirm return = 0; affirm return = IndexedIterator::startIndex(self); }] { return 0; };
+    fn endIdx(self: &Self) -> Int [{ }] [{ affirm return = listIntoIterLen(self); affirm return = IndexedIterator::endIndex(self); }] { return listIntoIterLen(self); };
+    fn curIdx(self: &Self) -> Int [{ }] [{ affirm return = listIntoIterPos(self); affirm return = IndexedIterator::currentIndex(self); }] { return listIntoIterPos(self); };
+
+    fn step(self: &mut Self) -> Option<T> writes(self) [{ }] [{
+        affirm listIntoIterLen(*self) = old(listIntoIterLen(*self));
+        affirm IndexedIterator::startIndex(*self) = old(IndexedIterator::startIndex(*self));
+        affirm IndexedIterator::endIndex(*self) = old(IndexedIterator::endIndex(*self));
+        affirm return is Option::Some => old(IndexedIterator::currentIndex(*self)) < old(IndexedIterator::endIndex(*self));
+        affirm return is Option::None => old(IndexedIterator::currentIndex(*self)) = old(IndexedIterator::endIndex(*self));
+        affirm return is Option::Some => listIntoIterPos(*self) = old(listIntoIterPos(*self)) + 1;
+        affirm return is Option::Some => IndexedIterator::currentIndex(*self) = old(IndexedIterator::currentIndex(*self)) + 1;
+        affirm return is Option::Some => (return as Option::Some).value === IndexedIterator::itemAt(old(*self), old(IndexedIterator::currentIndex(*self)));
+        affirm return is Option::Some => FiniteIterator::remainingBound(*self) = old(FiniteIterator::remainingBound(*self)) - 1;
+        affirm return is Option::None => listIntoIterPos(*self) = listIntoIterLen(*self);
+        affirm return is Option::None => IndexedIterator::currentIndex(*self) = IndexedIterator::endIndex(*self);
+        affirm return is Option::None => FiniteIterator::remainingBound(*self) = 0;
+    }] {
+        beforePos = listIntoIterPos(&*self);
+        beforeLen = listIntoIterLen(&*self);
+        ghost beforeIdx = IndexedIterator::currentIndex(&*self);
+        ghost beforeEnd = IndexedIterator::endIndex(&*self);
+        affirm beforeIdx = beforePos;
+        affirm beforeEnd = beforeLen;
+        if beforePos >= beforeLen {
+            ghost b0 = FiniteIterator::remainingBound(&*self);
+            affirm beforePos = beforeLen;
+            affirm b0 = 0;
+            return Option::None;
+        };
+        ghost beforeItem = IndexedIterator::itemAt(&*self, beforeIdx);
+        out = listIntoIterNext(self);
+        if out is Option::Some {
+            affirm (out as Option::Some).value === beforeItem;
+            return out;
+        };
+        ghost b1 = FiniteIterator::remainingBound(&*self);
+        affirm b1 = 0;
+        return out;
+    };
+};
+
+impl<'a, K, V> IndexedIterator for HashMapIter<'a, K, V> where K: 'a, V: 'a {
+    ghost fn startIndex(self: &Self) -> Int [{ }] [{ affirm return = 0; }] { return 0; };
+    ghost fn endIndex(self: &Self) -> Int [{ }] [{ affirm return = self.entries.len; }] { return self.entries.len; };
+    ghost fn currentIndex(self: &Self) -> Int [{ }] [{ affirm return = self.pos; }] { return self.pos; };
+    ghost fn itemAt(self: &Self, i: Int) -> &'a Entry<K, V> [{ affirm i >= self.pos; affirm i < self.entries.len; }] [{
+        affirm *return === *sliceGetRef(self.entries, i);
+    }] {
+        return sliceGetRef(&self.entries, i);
+    };
+    fn startIdx(self: &Self) -> Int [{ }] [{ affirm return = 0; affirm return = IndexedIterator::startIndex(self); }] { return 0; };
+    fn endIdx(self: &Self) -> Int [{ }] [{ affirm return = self.entries.len; affirm return = IndexedIterator::endIndex(self); }] { return self.entries.len; };
+    fn curIdx(self: &Self) -> Int [{ }] [{ affirm return = self.pos; affirm return = IndexedIterator::currentIndex(self); }] { return self.pos; };
+
+    fn step(self: &mut Self) -> Option<&'a Entry<K, V>> writes(self) [{ }] [{
+        affirm (*self).entries.len = old((*self).entries.len);
+        affirm IndexedIterator::startIndex(*self) = old(IndexedIterator::startIndex(*self));
+        affirm IndexedIterator::endIndex(*self) = old(IndexedIterator::endIndex(*self));
+        affirm return is Option::Some => old(IndexedIterator::currentIndex(*self)) < old(IndexedIterator::endIndex(*self));
+        affirm return is Option::None => old(IndexedIterator::currentIndex(*self)) = old(IndexedIterator::endIndex(*self));
+        affirm return is Option::Some => (*self).pos = old((*self).pos) + 1;
+        affirm return is Option::Some => IndexedIterator::currentIndex(*self) = old(IndexedIterator::currentIndex(*self)) + 1;
+        affirm return is Option::Some => (return as Option::Some).value === IndexedIterator::itemAt(old(*self), old(IndexedIterator::currentIndex(*self)));
+        affirm return is Option::Some => FiniteIterator::remainingBound(*self) = old(FiniteIterator::remainingBound(*self)) - 1;
+        affirm return is Option::None => (*self).pos = (*self).entries.len;
+        affirm return is Option::None => IndexedIterator::currentIndex(*self) = IndexedIterator::endIndex(*self);
+        affirm return is Option::None => FiniteIterator::remainingBound(*self) = 0;
+    }] {
+        if (*self).pos >= (*self).entries.len { return Option::None; };
+        i = (*self).pos;
+        (*self).pos = i + 1;
+        return Option::Some { value: sliceGetRef(&(*self).entries, i) };
+    };
+};
+
+impl<'a, K> IndexedIterator for HashSetIter<'a, K> where K: 'a {
+    ghost fn startIndex(self: &Self) -> Int [{ }] [{ affirm return = 0; }] { return 0; };
+    ghost fn endIndex(self: &Self) -> Int [{ }] [{ affirm return = self.keys.len; }] { return self.keys.len; };
+    ghost fn currentIndex(self: &Self) -> Int [{ }] [{ affirm return = self.pos; }] { return self.pos; };
+    ghost fn itemAt(self: &Self, i: Int) -> &'a K [{ affirm i >= self.pos; affirm i < self.keys.len; }] [{
+        affirm *return === *sliceGetRef(self.keys, i);
+    }] {
+        return sliceGetRef(&self.keys, i);
+    };
+    fn startIdx(self: &Self) -> Int [{ }] [{ affirm return = 0; affirm return = IndexedIterator::startIndex(self); }] { return 0; };
+    fn endIdx(self: &Self) -> Int [{ }] [{ affirm return = self.keys.len; affirm return = IndexedIterator::endIndex(self); }] { return self.keys.len; };
+    fn curIdx(self: &Self) -> Int [{ }] [{ affirm return = self.pos; affirm return = IndexedIterator::currentIndex(self); }] { return self.pos; };
+
+    fn step(self: &mut Self) -> Option<&'a K> writes(self) [{ }] [{
+        affirm (*self).keys.len = old((*self).keys.len);
+        affirm IndexedIterator::startIndex(*self) = old(IndexedIterator::startIndex(*self));
+        affirm IndexedIterator::endIndex(*self) = old(IndexedIterator::endIndex(*self));
+        affirm return is Option::Some => old(IndexedIterator::currentIndex(*self)) < old(IndexedIterator::endIndex(*self));
+        affirm return is Option::None => old(IndexedIterator::currentIndex(*self)) = old(IndexedIterator::endIndex(*self));
+        affirm return is Option::Some => (*self).pos = old((*self).pos) + 1;
+        affirm return is Option::Some => IndexedIterator::currentIndex(*self) = old(IndexedIterator::currentIndex(*self)) + 1;
+        affirm return is Option::Some => (return as Option::Some).value === IndexedIterator::itemAt(old(*self), old(IndexedIterator::currentIndex(*self)));
+        affirm return is Option::Some => FiniteIterator::remainingBound(*self) = old(FiniteIterator::remainingBound(*self)) - 1;
+        affirm return is Option::None => (*self).pos = (*self).keys.len;
+        affirm return is Option::None => IndexedIterator::currentIndex(*self) = IndexedIterator::endIndex(*self);
+        affirm return is Option::None => FiniteIterator::remainingBound(*self) = 0;
+    }] {
+        if (*self).pos >= (*self).keys.len { return Option::None; };
+        i = (*self).pos;
+        (*self).pos = i + 1;
+        return Option::Some { value: sliceGetRef(&(*self).keys, i) };
+    };
+};
+
+impl IntoIterator for Range {
+    type Iter = RangeIter;
+
+    fn intoIterator(self: Self) -> RangeIter [{ }] [{
+        affirm return.start = self.start;
+        affirm return.cur = self.start;
+        affirm self.start <= self.end => return.end = self.end;
+        affirm self.end < self.start => return.end = self.start;
+    }] {
+        return self.iter();
+    };
+};
+
+impl<T: Clone, n> IntoIterator for Array<T, n> {
+    type Iter = ArrayIter<T, n>;
+
+    fn intoIterator(self: Self) -> ArrayIter<T, n> [{ }] [{
+        affirm return.pos = 0;
+    }] {
+        return ArrayIter { arr: self, pos: 0 };
+    };
+};
+
+impl<T> IntoIterator for List<T> {
+    type Iter = ListIntoIter<T>;
+
+    fn intoIterator(self: Self) -> ListIntoIter<T> [{ }] [{
+        affirm listIntoIterPos(return) = 0;
+        affirm listIntoIterLen(return) = size(self);
+        affirm listIntoIterRemaining(return) = size(self);
+    }] {
+        return listIntoIter(self);
+    };
+};
+
+impl<'a, T> IntoIterator for Slice<'a, T> where T: 'a {
+    type Iter = Iter<'a, T>;
+
+    fn intoIterator(self: Self) -> Iter<'a, T> from self [{ }] [{
+        affirm return.pos = 0;
+        affirm return.slice.len = self.len;
+    }] {
+        return Iter { slice: self, pos: 0 };
+    };
+};
+
+impl<T> Iterable for List<T> {
+    type Iter<'a> = Iter<'a, T>;
+
+    fn borrowIter<'a>(self: &'a Self) -> Iter<'a, T> from self [{ }] [{
+        affirm return.pos = 0;
+        affirm return.slice.len = size(self);
+    }] {
+        return self.iter();
+    };
+};
+
+impl<K: Hash, V> Iterable for HashMap<K, V> {
+    type Iter<'a> = HashMapIter<'a, K, V>;
+
+    fn borrowIter<'a>(self: &'a Self) -> HashMapIter<'a, K, V> from self [{ }] [{
+        affirm return.pos = 0;
+    }] {
+        return HashMapIter { entries: self.entrySlice(), pos: 0 };
+    };
+};
+
+impl<K: Hash> Iterable for HashSet<K> {
+    type Iter<'a> = HashSetIter<'a, K>;
+
+    fn borrowIter<'a>(self: &'a Self) -> HashSetIter<'a, K> from self [{ }] [{
+        affirm return.pos = 0;
+    }] {
+        return HashSetIter { keys: self.keySlice(), pos: 0 };
     };
 };
