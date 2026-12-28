@@ -1,18 +1,20 @@
 import std::cell { RefCell };
 import mir::full::full { printFull };
+import data::defs::defs { profileRelativePath };
 import compiler::bootstrap { Toolchain, buildAndRunIrWithOpt };
 import compiler::bootstrap::materialize { materializeBuild };
-import compiler::capture { CaptureOpts, captureFileEntrySync, captureStdinSync };
+import compiler::bootstrap::toolchain { profileBuildEnabled };
+import compiler::capture { CaptureOpts, captureFileEntrySync, captureStdinSync, quoteWire };
 import compiler::cliargs { CliArgs };
 import compiler::clioutput { eprintLine, eprintStr, renderAssumptions, renderFunctionSig };
-import compiler::os { Worker, absPath, sha256String, startWorker };
+import compiler::os { Worker, absPath, getCwd, sha256String, startWorker };
 import compiler::pipeline {
     checkPostValidateErase, elaborateAndLinkWithPositions, ensureStdCache,
-    lowerAndEmitFused, lowerToOwnedMir1
+    lowerAndEmitFused, lowerAndEmitProfile, lowerToOwnedMir1
 };
 import compiler::proofassist { runProofCommand };
 import compiler::proofreplay { ReplaySettings, runProofEditCommand };
-import compiler::stdcache { emptyWorkerCache, selectCatalogFromCells };
+import compiler::stdcache { emptyStdCache, emptyWorkerCache, selectCatalogFromCells };
 import compiler::validate { ValInfo, validateLinkedProgram };
 
 fn parseExitCodeDigits(codeStr: &String) -> Int ~ {
@@ -24,11 +26,36 @@ fn parseExitCodeDigits(codeStr: &String) -> Int ~ {
     return code;
 };
 
+fn profileSourcePath(path: &String, cwd: &String) -> String ~ {
+    if path.eqStr("-") { return String::fromStr("<stdin>"); };
+    return profileRelativePath(cwd, absPath(path));
+};
+
+fn withProfilePaths(request: String, cwd: &String, stdRoot: &String) -> String ~ {
+    prefix = "tersus-elaborate 2\nload package\nprotocols 0\n";
+    if !request.startsWith(prefix) { return request; };
+    n = size(&request.bytes);
+    optStart = request.find(toByte(10), prefix.bytes.len);
+    if optStart < 0 || optStart >= n { return request; };
+    afterReserving = request.find(toByte(10), optStart + 1);
+    if afterReserving < 0 || afterReserving >= n { return request; };
+    out = request.slice(0, afterReserving + 1);
+    out.pushStrView("profile-paths ");
+    out.pushStr(quoteWire(cwd));
+    out.pushByte(toByte(32));
+    out.pushStr(quoteWire(absPath(stdRoot)));
+    out.pushByte(toByte(10));
+    out.pushStrView(request.sub(afterReserving + 1, n));
+    return out;
+};
+
 fn runSingleFileCommand(tc: &Toolchain, f0: Worker, e0In: Worker, val: &ValInfo, diagPath: &String, cli: &CliArgs, stdRoot: String) -> Int ~ {
     e0 = e0In;
-    sc = RefCell::new(ensureStdCache(tc, &tc.e0Path, &f0, &e0, false));
+    profile = (cli.cmd.eqStr("build") || cli.cmd.eqStr("llvm")) && profileBuildEnabled();
+    sc = RefCell::new(if profile { emptyStdCache() } else { ensureStdCache(tc, &tc.e0Path, &f0, &e0, false) });
     ws = RefCell::new(emptyWorkerCache());
-    catStr = selectCatalogFromCells(&sc, &ws, cli.noPrelude, &cli.target);
+    // Cached std units have already dropped statement positions.
+    catStr = if profile { String::new() } else { selectCatalogFromCells(&sc, &ws, cli.noPrelude, &cli.target) };
     usedCat = size(&catStr.bytes) > 0;
     opts = CaptureOpts {
         noPrelude: cli.noPrelude,
@@ -46,7 +73,9 @@ fn runSingleFileCommand(tc: &Toolchain, f0: Worker, e0In: Worker, val: &ValInfo,
     isProofQuery = cli.cmd.eqStr("proof");
     proofSnapshot = if isProofQuery { sha256String(&cap.request) } else { String::new() };
     editCapture = if isProofQuery && !cli.proofQuery.action.eqStr("explain") { Option::Some { value: clone(cap) } } else { Option::None };
-    linked = elaborateAndLinkWithPositions(&f0, &e0, cap.request, cap.hasStd, &sc, &ws, usedCat, true, isProofQuery);
+    cwd = if profile { getCwd().value } else { String::new() };
+    req = if profile { withProfilePaths(cap.request, &cwd, &opts.stdRoot) } else { cap.request };
+    linked = elaborateAndLinkWithPositions(&f0, &e0, req, cap.hasStd, &sc, &ws, usedCat, true, isProofQuery || profile);
     if !linked.ok {
         d = eprintLine(&linked.error);
         return 1;
@@ -115,7 +144,9 @@ fn runSingleFileCommand(tc: &Toolchain, f0: Worker, e0In: Worker, val: &ValInfo,
         return 0;
     };
 
-    ir = lowerAndEmitFused(&e0, linked.linkedProg, false, cap.hasStd);
+    ir = if profile {
+        lowerAndEmitProfile(&e0, linked.linkedProg, cap.hasStd, profileSourcePath(&cli.target, &cwd))
+    } else { lowerAndEmitFused(&e0, linked.linkedProg, false, cap.hasStd) };
     dc2 = e0.close();
     if !ir.ok {
         d = eprintLine(&ir.error);

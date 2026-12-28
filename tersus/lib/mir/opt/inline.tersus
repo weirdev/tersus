@@ -1,3 +1,4 @@
+import mir::reader::reader { sourceLoc };
 import data::codec::codec { GenericArg, Interface, Region, Type, typeNamedKey, taggedRegionVarsOf, taggedCloneVarsOf };
 import data::intrinsics::intrinsics { MirIntrinsic };
 import data::meta::meta { FnKind, LocalKind, hasMirAttr };
@@ -559,9 +560,10 @@ fn isInlineCandidate(p: &Program, ix: &OptIndex, nonEmptyDecl: &List<Bool>, cust
     hasCallArgOfBorrowed = false;
     for b in &f.blocks {
         if b.id = 0 { hasZeroBlock = true; };
-        totalStmts = totalStmts + size(b.stmts);
-        if totalStmts > maxStmts { return false; };
         for st in &b.stmts {
+            if st is Statement::Source { continue; };
+            totalStmts = totalStmts + 1;
+            if totalStmts > maxStmts { return false; };
             if st is Statement::Ghost || st is Statement::AssignRef || swapRefRoot(st) >= 0 { return false; };
             if hasBorrowed {
                 sd = stmtDef(st);
@@ -729,6 +731,7 @@ fn shiftStmt(st: &Statement, loff: Int, callee: &Function) -> Statement ~ {
         Statement::Assign { local: d, rv: rv } => { return Statement::Assign { local: d + loff, rv: shiftRvalue(rv, loff, callee) }; },
         Statement::Peek { local: d, rv: rv } => { return Statement::Peek { local: d + loff, rv: shiftRvalue(rv, loff, callee) }; },
         Statement::Drop { local: l } => { return Statement::Drop { local: l + loff }; },
+        Statement::Source { loc: loc } => { return Statement::Source { loc: loc }; },
         Statement::Ghost { id: id } => { return Statement::Ghost { id: id }; },
         Statement::Dissolve { local: l } => { return Statement::Dissolve { local: l + loff }; },
         Statement::ScopeEnd { guard: g, locals: ls } => {
@@ -816,7 +819,7 @@ fn canInlineCallSite(caller: &Function, callerLpos: &List<Int>, callee: &Functio
     };
     return true;
 };
-fn inlineIntoFunction(p: &Program, ix: &OptIndex, caller: Function, candidates: &HashMap<String, Int>) -> Function ~ {
+fn inlineIntoFunction(p: &Program, ix: &OptIndex, caller: Function, candidates: &HashMap<String, Int>, profile: Bool) -> Function ~ {
     if isExternFn(&caller) || size(caller.blocks) = 0 { return caller; };
     hasCand = false;
     for b in &caller.blocks {
@@ -891,9 +894,20 @@ fn inlineIntoFunction(p: &Program, ix: &OptIndex, caller: Function, candidates: 
 
                         // Emit shifted callee blocks
                         retMoves = needsDropFast(p, &ix.own, &(*callee).returns) || interiorMutFast(p, &ix.own, &(*callee).returns);
+                        site = sourceLoc(0, 0);
+                        if profile { for st in &b.stmts { if st is Statement::Source { site = (st as Statement::Source).loc; }; }; };
                         for cb in &(*callee).blocks {
                             cstmts = [];
-                            for st in &cb.stmts { cstmts.push(shiftStmt(st, loff, callee)); };
+                            for st in &cb.stmts {
+                                if st is Statement::Source {
+                                    loc = (st as Statement::Source).loc;
+                                    loc.inlineDef = (*callee).defId;
+                                    loc.callLine = site.line;
+                                    loc.callCol = site.col;
+                                    if loc.inlineDef < 0 { loc = sourceLoc(0, 0); };
+                                    cstmts.push(Statement::Source { loc: loc });
+                                } else { cstmts.push(shiftStmt(st, loff, callee)); };
+                            };
                             cterm = Terminator::Unreachable;
                             match cb.term {
                                 Terminator::Goto { block: t } => { cterm = Terminator::Goto { block: t + boff }; },
@@ -925,7 +939,7 @@ fn inlineIntoFunction(p: &Program, ix: &OptIndex, caller: Function, candidates: 
     if inlinedCount = 0 { return caller; };
     return Function { locals: locals, blocks: sortBlocks(&blocks), ..caller };
 };
-fn inlineSmallFunctions(p: Program, ix: &OptIndex) -> Program ~ {
+fn inlineSmallFunctions(p: Program, ix: &OptIndex, profile: Bool) -> Program ~ {
     if size(&p.functions) = 0 { return p; };
     nonEmptyDecl = computeNonEmptyDecls(&p);
     customAllocDecl = computeCustomAllocDecls(&p);
@@ -939,8 +953,8 @@ fn inlineSmallFunctions(p: Program, ix: &OptIndex) -> Program ~ {
     if candidates.size() = 0 { return p; };
     newFns = [];
     for f in &p.functions {
-        newFns.push(inlineIntoFunction(&p, ix, clone(f), &candidates));
+        newFns.push(inlineIntoFunction(&p, ix, clone(f), &candidates, profile));
     };
-    newEntry = inlineIntoFunction(&p, ix, clone(p.entry), &candidates);
+    newEntry = inlineIntoFunction(&p, ix, clone(p.entry), &candidates, profile);
     return Program { functions: newFns, entry: newEntry, ..p };
 };
