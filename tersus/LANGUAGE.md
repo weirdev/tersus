@@ -1247,7 +1247,7 @@ if x < 4 {
 return label;
 ```
 
-- The condition is any expression that evaluates to a boolean, including one made with `&&`, `||` and `!` (see Connectives); anything else fails evaluation with `Condition must be a boolean`.
+- The condition must have type `Bool`. It can use `&&`, `||` and `!` (see Connectives). The checker rejects nonboolean conditions before execution.
 - Like `fn` definitions and blocks, an `if` statement is ended with `;`.
 - Each branch is a block. Assignments to variables that already exist outside update them, and a variable first assigned inside a branch is local to it. Declare the variable before the `if` (`label = 0;` above) to use it afterwards.
 - `if`, `else`, `let` and `while` are reserved words; `iffy` and `elsewhere` are still ordinary names.

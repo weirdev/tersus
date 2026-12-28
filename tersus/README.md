@@ -80,7 +80,10 @@ python3 scripts/run_integration.py test_selection
 ```
 
 See [test discovery and selection](tests/FORMAT.md#discovery-and-selection) for
-how paths, filters, skips and shards interact.
+how paths, filters, skips and shards interact. Negative cases now name the
+[stage that must fail](tests/FORMAT.md#migrating-negative-cases). Run
+`python3 scripts/run_integration.py failure_stages failure_workers` to check
+how the runner distinguishes compiler refusals, runtime traps and normal exits.
 
 Use `./tersus bootstrap --parallel --check-fixpoints` to rebuild and verify the
 unified stage-1/stage-2 fixpoints (`T1 == T2`, `R1 == R2`).

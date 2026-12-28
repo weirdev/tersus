@@ -126,7 +126,7 @@ def main():
             off, _ = compile_source(off_cache, False, fixture, folder)
             on, sidecar = compile_source(on_cache, True, fixture, folder)
             require(off == on, (name, off, on))
-            if kind == b'check-fail':
+            if kind == b'proof-fail':
                 require(on[0] == 1 and expected in on[1] + on[2], (name, on))
             else:
                 require(kind == b'run-eq' and on[0] == 0, (name, on))

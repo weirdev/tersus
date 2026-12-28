@@ -33,8 +33,9 @@ Both exits flush the standard streams and end the entire process immediately,
 without running pending drops. Read the executable's status, not a printed
 return value or a compiler command's status. In this revision `tersus test`
 counts any nonzero `.tersus` or `run-eq` exit as failure, including 77.
-A `run-fail` case can check the diagnostic but does not distinguish exit
-codes. The skip convention is for runners that inspect the executable status.
+A `run-exit` case checks the exact decimal status in `EXPECT` and can require
+an additional `STDERR` substring. For example, check status `77` and `SKIP:`
+to test the skip helper itself.
 
 ## Comparing text, slices and floats
 

@@ -1,5 +1,5 @@
 import std::core::types { Option };
-import compiler::os { ReadBytes, parseNonNegIntStr, readFileAll };
+import compiler::os { ReadBytes, parseNonNegInt, parseNonNegIntStr, readFileAll };
 
 struct TestFile { pub relPath: String, pub content: String };
 impl Clone for TestFile { };
@@ -11,8 +11,7 @@ struct TestCase {
     pub args: List<String>,
     pub hasExpect: Bool,
     pub expect: String,
-    pub hasExit: Bool,
-    pub exitCode: Int,
+    pub stderrExpect: String,
     pub stdinText: String,
     pub hasSource: Bool,
     pub source: String,
@@ -39,10 +38,76 @@ fn readBlob(text: &String, pos: Int, count: Int) -> LineCursor ~ {
     };
     return LineCursor { ok: true, line: blob, next: after };
 };
+fn meaningfulDiagnostic(text: &String) -> Bool ~ {
+    v = text.asStr().trim();
+    if let Option::Some { value: rest } = v.stripSuffix(":") { v = rest.trimEnd(); };
+    return !v.isEmpty() && !v.same("Validation failed") && !v.same("Could not prove") &&
+        !v.same("Validation failed: Could not prove") && !v.same("Parse error") &&
+        !v.same("does not model yet") && !v.same("the program uses a feature the Tersus validator does not model yet") &&
+        !v.same("Validation failed: the program uses a feature the Tersus validator does not model yet") &&
+        !v.same("Type error") && !v.same("Move error") && !v.same("Lowering failed");
+};
+fn runtimeRecord<'a>(code: Int, line: Str<'a>) -> Bool ~ {
+    if code = 1 { return line.same("Evaluation failed: Integer overflow") || line.same("Evaluation failed: Out of memory"); };
+    if code = 99 {
+        if let Option::Some { value: detail } = line.stripPrefix("Memory check failed: ") {
+            if detail.same("buffer overflow") || detail.same("a value that was freed is grown") ||
+                detail.same("a value is freed twice, or what is freed is not a value") { return true; };
+            if let Option::Some { value: count } = detail.stripSuffix(" values were not freed") {
+                return parseNonNegIntStr(count).value > 0;
+            };
+        };
+    };
+    return false;
+};
+// The runtime flushes pending stderr without adding a line break. A record
+// glued to user text is not reliable evidence of either a trap or a normal exit.
+fn trapDiagnostic(code: Int, stderr: &String, ambiguous: &mut Bool) -> Str writes(ambiguous) from stderr ~ {
+    v = stderr.asStr();
+    n = v.bytes.len;
+    *ambiguous = false;
+    if (code != 1 && code != 99) || n = 0 || !v.endsWith("\n") { return v.sub(0, 0); };
+    i = n - 1;
+    while i > 0 && n - i <= 96 [{ affirm n = v.bytes.len; affirm i >= 0; affirm i < n; }] shrinks i {
+        i = i - 1;
+        if toInt(v.get(i)) = 10 { break; };
+        line = v.sub(i, n - 1);
+        if runtimeRecord(code, line) {
+            if i = 0 || toInt(v.get(i - 1)) = 10 { return line; };
+            // std::testing::fail writes one prefixed line and exits 1.
+            if code = 1 && i >= 6 && v.sub(i - 6, i).same("FAIL: ") && (i = 6 || toInt(v.get(i - 7)) = 10) {
+                return v.sub(0, 0);
+            };
+            *ambiguous = true;
+            return v.sub(0, 0);
+        };
+    };
+    return v.sub(0, 0);
+};
+fn caseKind(c: &TestCase) -> Str from c ~ {
+    v = c.kind.asStr();
+    if let Option::Some { value: rest } = v.stripPrefix("pkg-") { return rest; };
+    return v;
+};
+fn caseError(c: &TestCase) -> String ~ {
+    kind = caseKind(c);
+    if !kind.same("run-exit") && size(&c.stderrExpect.bytes) > 0 { return String::fromStr("STDERR is only valid for run-exit"); };
+    if kind.same("run-exit") {
+        code = parseNonNegInt(&c.expect);
+        if !c.hasExpect || !code.ok || code.value < 1 || code.value > 255 {
+            return String::fromStr("run-exit requires EXPECT with a nonzero exit code (1..255)");
+        };
+    } else if kind.same("parse-fail") || kind.same("check-fail") || kind.same("proof-fail") || kind.same("build-fail") || kind.same("run-trap") {
+        if !c.hasExpect || !meaningfulDiagnostic(&c.expect) { return String::fromStr("failure requires a specific, nonempty EXPECT diagnostic"); };
+    } else if !kind.same("check-pass") && !kind.same("run-eq") && !kind.same("assumptions-eq") {
+        return "unknown test kind: ".concatString(&c.kind);
+    };
+    return String::new();
+};
 fn emptyCase(name: String) -> TestCase ~ {
     return TestCase {
         name: name, kind: String::new(), noPrelude: false, args: [],
-        hasExpect: false, expect: String::new(), hasExit: false, exitCode: 0, stdinText: String::new(),
+        hasExpect: false, expect: String::new(), stderrExpect: String::new(), stdinText: String::new(),
         hasSource: false, source: String::new(), files: [], dataFiles: []
     };
 };
@@ -55,15 +120,6 @@ fn lastSpaceStr<'a>(s: Str<'a>) -> Int ~ {
     };
     return 0 - 1;
 };
-fn caseError(c: &TestCase) -> String ~ {
-    if size(&c.kind.bytes) = 0 { return "missing KIND in ".concatString(&c.name); };
-    if c.kind.eqStr("check-pass") || c.kind.eqStr("check-fail") || c.kind.eqStr("run-eq") ||
-       c.kind.eqStr("run-fail") || c.kind.eqStr("assumptions-eq") || c.kind.eqStr("pkg-check-pass") ||
-       c.kind.eqStr("pkg-check-fail") || c.kind.eqStr("pkg-run-eq") || c.kind.eqStr("pkg-assumptions-eq") ||
-       c.kind.eqStr("runtime-fail") { return String::new(); };
-    return "unknown KIND ".concatString(&c.kind).concatStr(" in ").concat(&c.name);
-};
-
 fn validateCaseSource(c: &TestCase) -> String ~ {
     if c.kind.startsWith("pkg-") {
         for f in &c.files {
@@ -122,7 +178,7 @@ fn parseCorpusText(text: &String) -> ParsedCorpus ~ {
                     kindOpt = line.stripPrefix("KIND ");
                     optArgOpt = line.stripPrefix("OPT arg ");
                     expOpt = line.stripPrefix("EXPECT ");
-                    exitOpt = line.stripPrefix("EXIT ");
+                    errOpt = line.stripPrefix("STDERR ");
                     stdinOpt = line.stripPrefix("STDIN ");
                     srcOpt = line.stripPrefix("SOURCE ");
                     fileOpt = line.stripPrefix("FILE ");
@@ -140,6 +196,7 @@ fn parseCorpusText(text: &String) -> ParsedCorpus ~ {
                         pos = bl.next;
                         tc.args.push(bl.line);
                     } else if expOpt is Option::Some {
+                        if tc.hasExpect { return ParsedCorpus { ok: false, error: "duplicate EXPECT in ".concatString(&tc.name), cases: [] }; };
                         lenView = (expOpt as Option::Some).value;
                         lp = parseNonNegIntStr(lenView);
                         if !lp.ok { return ParsedCorpus { ok: false, error: "bad EXPECT length in ".concatString(&tc.name), cases: [] }; };
@@ -148,11 +205,13 @@ fn parseCorpusText(text: &String) -> ParsedCorpus ~ {
                         pos = bl.next;
                         tc.hasExpect = true;
                         tc.expect = bl.line;
-                    } else if exitOpt is Option::Some {
-                        ep = parseNonNegIntStr((exitOpt as Option::Some).value);
-                        if !ep.ok || ep.value < 1 || ep.value > 255 { return ParsedCorpus { ok: false, error: "EXIT must be a status in 1..255 in ".concatString(&tc.name), cases: [] }; };
-                        tc.hasExit = true;
-                        tc.exitCode = ep.value;
+                    } else if errOpt is Option::Some {
+                        lp = parseNonNegIntStr((errOpt as Option::Some).value);
+                        if !lp.ok || size(&tc.stderrExpect.bytes) > 0 { return ParsedCorpus { ok: false, error: "bad or duplicate STDERR in ".concatString(&tc.name), cases: [] }; };
+                        bl = readBlob(text, pos, lp.value);
+                        if !bl.ok || bl.line.asStr().trim().isEmpty() { return ParsedCorpus { ok: false, error: "truncated or empty STDERR in ".concatString(&tc.name), cases: [] }; };
+                        pos = bl.next;
+                        tc.stderrExpect = bl.line;
                     } else if stdinOpt is Option::Some {
                         lenView = (stdinOpt as Option::Some).value;
                         lp = parseNonNegIntStr(lenView);
