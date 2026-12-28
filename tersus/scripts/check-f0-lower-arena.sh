@@ -23,10 +23,12 @@ status=0
     > "$work/stdout" 2> "$work/stderr" || status=$?
 if (( status != 0 )); then
     printf 'compiler exited %d\n' "$status" >&2
+    cat -- "$work/stderr" >&2
     exit "$status"
 fi
 if [[ -s "$work/stderr" ]]; then
-    printf 'unexpected compiler stderr\n' >&2
+    printf 'unexpected fixture stderr:\n' >&2
+    cat -- "$work/stderr" >&2
     exit 1
 fi
 
