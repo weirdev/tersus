@@ -1,0 +1,566 @@
+import std::cell { RefCell };
+import std::core::types { Option, Result };
+import std::map::map { HashMap };
+import std::set::set { HashSet };
+import data::codec::codec { Token, Type, typeAt };
+import data::reader::reader { parseAstLines, tokenizeStrictStr };
+import mir::abi::nativecalls { NativeMode };
+import mir::abi::selected { SelectedBinding, SelectedImport, SelectedParam, SelectedParamBinding };
+import mir::full::full { FullProgram };
+import mir::full::read { noFull };
+import mir::full::selected { bindSelectedImports };
+import mir::full::tokens { integerAt, textAt, wordIs };
+import mir::reachability::prune { programUsedSelectedNames };
+import compiler::bootstrap { Toolchain };
+import compiler::capture { CaptureOpts, captureFileEntrySync };
+import compiler::cliargs { CliArgs };
+import compiler::clioutput { eprintLine };
+import compiler::compiler {
+    FinishUnitsOut, LinkOut, ParsedFinUnits, ProofDetailedOut, ValInfo,
+    checkOwnershipVerifyDirect, closeNeededStdCell, emptyStdCache, emptyWorkerCache,
+    ensureStdCache, findFirstUnloadedStdIdxCell, finishLinkAndCheckCell, finishUnitsParallel,
+    finishUnitsSeq, isStdCacheReady, mergeCachedStdUnitsCell, parseFinishedUnitsDirect,
+    preloadNeededStd, selectCatalogFromCells, selectedTransportError, validateLinkedProgramDetailed
+};
+import compiler::handoff { ElaboratedUnit, ReplyParseResult, parsePackageReplyText };
+import compiler::os { Worker, callF0Worker, readFileAll, startWorker };
+
+struct SelectedExpectation {
+    pub declaration: String,
+    pub contractFingerprint: String,
+    pub nativeFingerprint: String
+};
+
+struct LoadedSelectedFile {
+    pub ok: Bool,
+    pub error: String,
+    pub imports: List<SelectedImport>,
+    pub expectations: HashMap<String, SelectedExpectation>
+};
+
+struct SelectedCheckCfg {
+    pub ok: Bool,
+    pub error: String,
+    pub selectedFile: String,
+    pub providerPkg: String,
+    pub consumerEntry: String,
+    pub dropSelects: HashSet<String>,
+    pub useCatalog: Bool,
+    pub forcePrune: Bool,
+    pub e0BinOverride: String,
+    pub mutateSpec: String,
+    pub mutateImportSpec: String
+};
+
+fn parseNonNegDigits(s: &String) -> Int ~ {
+    if size(&s.bytes) = 0 { return 0 - 1; };
+    v = 0;
+    for b in &s.bytes {
+        c = toInt(b);
+        if c < 48 || c > 57 { return 0 - 1; };
+        v = v * 10 + (c - 48);
+    };
+    return v;
+};
+
+fn parseNativeModeWord(s: &String) -> Option<NativeMode> ~ {
+    if s.eqStr("owned") { return Option::Some { value: NativeMode::Owned }; };
+    if s.eqStr("shared") { return Option::Some { value: NativeMode::Shared }; };
+    if s.eqStr("update") { return Option::Some { value: NativeMode::Update }; };
+    return Option::None;
+};
+
+fn splitTextLines(text: &String) -> List<String> ~ {
+    let lines: List<String> = [];
+    n = size(&text.bytes);
+    pos = 0;
+    while pos < n ~ {
+        end = pos;
+        while end < n && get(&text.bytes, end) != toByte(10) ~ { end = end + 1; };
+        lines.push(text.sub(pos, end).toString());
+        pos = end + 1;
+    };
+    return lines;
+};
+
+fn loadSelectedErr(msg: &Str<'static>) -> LoadedSelectedFile ~ {
+    return LoadedSelectedFile { ok: false, error: msg.toString(), imports: [], expectations: HashMap::new() };
+};
+
+fn loadSelectedFile(path: &String, dropSelects: &HashSet<String>) -> LoadedSelectedFile ~ {
+    raw = readFileAll(path);
+    if !raw.ok { return loadSelectedErr("could not read --selected-file"); };
+    lines = splitTextLines(&raw.value);
+    nLines = size(&lines);
+    let imports: List<SelectedImport> = [];
+    let expectByDecl: HashMap<String, SelectedExpectation> = HashMap::new();
+    li = 0;
+    while li < nLines [{ affirm li >= 0; }] ~ {
+        ln = get(&lines, li);
+        li = li + 1;
+        if size(&ln.bytes) = 0 {
+        } else {
+            pt = tokenizeStrictStr(ln.asStr());
+            if pt.out is Option::None { return loadSelectedErr("invalid header line in --selected-file"); };
+            ts = (pt.out as Option::Some).value;
+            if size(&ts) != 14 || !wordIs(&ts, 0, "SEL") {
+                return loadSelectedErr("expected SEL header in --selected-file");
+            };
+            decl = textAt(&ts, 1);
+            cFp = textAt(&ts, 2);
+            nFp = textAt(&ts, 3);
+            rWorld = integerAt(&ts, 4).unwrapOr(0) != 0;
+            rInput = integerAt(&ts, 5).unwrapOr(0) != 0;
+            reqId = integerAt(&ts, 6).unwrapOr(0 - 1);
+            ensId = integerAt(&ts, 7).unwrapOr(0 - 1);
+            termId = integerAt(&ts, 8).unwrapOr(0 - 1);
+            nParams = integerAt(&ts, 9).unwrapOr(0 - 1);
+            nFrom = integerAt(&ts, 10).unwrapOr(0 - 1);
+            nWrites = integerAt(&ts, 11).unwrapOr(0 - 1);
+            nBinds = integerAt(&ts, 12).unwrapOr(0 - 1);
+            nArena = integerAt(&ts, 13).unwrapOr(0 - 1);
+            if nParams < 0 || nFrom < 0 || nWrites < 0 || nBinds < 0 || nArena < 0 {
+                return loadSelectedErr("negative count in --selected-file");
+            };
+            let params: List<SelectedParam> = [];
+            for pi in 0..nParams [{ affirm li >= 0; }] {
+                if li >= nLines { return loadSelectedErr("unexpected EOF reading PARAM"); };
+                pLine = get(&lines, li);
+                li = li + 1;
+                pTok = tokenizeStrictStr(pLine.asStr());
+                if pTok.out is Option::None { return loadSelectedErr("invalid PARAM tokens"); };
+                pts = (pTok.out as Option::Some).value;
+                if size(&pts) < 5 || !wordIs(&pts, 0, "PARAM") { return loadSelectedErr("expected PARAM line"); };
+                pLoc = integerAt(&pts, 1).unwrapOr(0 - 1);
+                pName = textAt(&pts, 2);
+                pModeWord = textAt(&pts, 3);
+                pModeOpt = parseNativeModeWord(&pModeWord);
+                if pModeOpt is Option::None { return loadSelectedErr("invalid PARAM mode"); };
+                pTyRes = typeAt(&pts, 4);
+                if pTyRes.out is Option::None { return loadSelectedErr("invalid PARAM type"); };
+                params.push(SelectedParam { local: pLoc, name: pName, ty: (pTyRes.out as Option::Some).value, mode: (pModeOpt as Option::Some).value });
+            };
+            if li >= nLines { return loadSelectedErr("unexpected EOF reading RESULT"); };
+            rLine = get(&lines, li);
+            li = li + 1;
+            rTok = tokenizeStrictStr(rLine.asStr());
+            if rTok.out is Option::None { return loadSelectedErr("invalid RESULT tokens"); };
+            rts = (rTok.out as Option::Some).value;
+            if size(&rts) < 2 || !wordIs(&rts, 0, "RESULT") { return loadSelectedErr("expected RESULT line"); };
+            rTyRes = typeAt(&rts, 1);
+            if rTyRes.out is Option::None { return loadSelectedErr("invalid RESULT type"); };
+            resTy = (rTyRes.out as Option::Some).value;
+
+            if li >= nLines { return loadSelectedErr("unexpected EOF reading FROM"); };
+            fLine = get(&lines, li);
+            li = li + 1;
+            fTok = tokenizeStrictStr(fLine.asStr());
+            if fTok.out is Option::None { return loadSelectedErr("invalid FROM tokens"); };
+            fts = (fTok.out as Option::Some).value;
+            if size(&fts) != 1 + nFrom || !wordIs(&fts, 0, "FROM") { return loadSelectedErr("expected FROM line"); };
+            let froms: List<Int> = [];
+            for fi in 0..nFrom { froms.push(integerAt(&fts, 1 + fi).unwrapOr(0 - 1)); };
+
+            if li >= nLines { return loadSelectedErr("unexpected EOF reading WRITES"); };
+            wLine = get(&lines, li);
+            li = li + 1;
+            wTok = tokenizeStrictStr(wLine.asStr());
+            if wTok.out is Option::None { return loadSelectedErr("invalid WRITES tokens"); };
+            wts = (wTok.out as Option::Some).value;
+            if size(&wts) != 1 + nWrites || !wordIs(&wts, 0, "WRITES") { return loadSelectedErr("expected WRITES line"); };
+            let writes: List<Int> = [];
+            for wi in 0..nWrites { writes.push(integerAt(&wts, 1 + wi).unwrapOr(0 - 1)); };
+
+            let bindings: List<SelectedParamBinding> = [];
+            for bi in 0..nBinds [{ affirm li >= 0; }] {
+                if li >= nLines { return loadSelectedErr("unexpected EOF reading BIND"); };
+                bLine = get(&lines, li);
+                li = li + 1;
+                bTok = tokenizeStrictStr(bLine.asStr());
+                if bTok.out is Option::None { return loadSelectedErr("invalid BIND tokens"); };
+                bts = (bTok.out as Option::Some).value;
+                if size(&bts) != 3 || !wordIs(&bts, 0, "BIND") { return loadSelectedErr("expected BIND line"); };
+                bindings.push(SelectedParamBinding { name: textAt(&bts, 1), param: integerAt(&bts, 2).unwrapOr(0 - 1) });
+            };
+
+            if li + nArena > nLines { return loadSelectedErr("unexpected EOF reading arena"); };
+            let aLines: List<String> = [];
+            for ai in 0..nArena [{ affirm li >= 0; affirm li + nArena - ai <= nLines; }] {
+                aLines.push(clone(get(&lines, li)));
+                li = li + 1;
+            };
+            astRes = parseAstLines(&aLines);
+            if astRes.out is Option::None { return loadSelectedErr("invalid arena in --selected-file"); };
+            ast = (astRes.out as Option::Some).value;
+            if !dropSelects.contains(&decl) {
+                imports.push(SelectedImport {
+                    declaration: clone(decl),
+                    params: params,
+                    result: resTy,
+                    from: froms,
+                    writes: writes,
+                    bindings: bindings,
+                    arena: ast.nodes,
+                    requiresNode: reqId,
+                    ensuresNode: ensId,
+                    terminationNode: termId,
+                    readsWorld: rWorld,
+                    readsInput: rInput
+                });
+                expectByDecl.insert(clone(decl), SelectedExpectation { declaration: decl, contractFingerprint: cFp, nativeFingerprint: nFp });
+            };
+        };
+    };
+    return LoadedSelectedFile { ok: true, error: String::new(), imports: imports, expectations: expectByDecl };
+};
+
+fn parseSelectedCheckArgs(extra: &List<String>) -> SelectedCheckCfg ~ {
+    cfg = SelectedCheckCfg {
+        ok: true,
+        error: String::new(),
+        selectedFile: String::new(),
+        providerPkg: String::new(),
+        consumerEntry: String::new(),
+        dropSelects: HashSet::new(),
+        useCatalog: false,
+        forcePrune: false,
+        e0BinOverride: String::new(),
+        mutateSpec: String::new(),
+        mutateImportSpec: String::new()
+    };
+    n = size(extra);
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; }] ~ {
+        a = get(extra, i);
+        if a.eqStr("--selected-file") && i + 1 < n {
+            cfg.selectedFile = get(extra, i + 1).clone();
+            i = i + 2;
+        } else if a.eqStr("--provider-pkg") && i + 1 < n {
+            cfg.providerPkg = get(extra, i + 1).clone();
+            i = i + 2;
+        } else if a.eqStr("--consumer") && i + 1 < n {
+            cfg.consumerEntry = get(extra, i + 1).clone();
+            i = i + 2;
+        } else if a.eqStr("--drop-select") && i + 1 < n {
+            cfg.dropSelects.insert(get(extra, i + 1).clone());
+            i = i + 2;
+        } else if a.eqStr("--use-catalog") {
+            cfg.useCatalog = true;
+            i = i + 1;
+        } else if a.eqStr("--prune") {
+            cfg.forcePrune = true;
+            i = i + 1;
+        } else if a.eqStr("--e0-bin") && i + 1 < n {
+            cfg.e0BinOverride = get(extra, i + 1).clone();
+            i = i + 2;
+        } else if a.eqStr("--mutate-mode") && i + 1 < n {
+            cfg.mutateSpec = get(extra, i + 1).clone();
+            i = i + 2;
+        } else if a.eqStr("--mutate-import-mode") && i + 1 < n {
+            cfg.mutateImportSpec = get(extra, i + 1).clone();
+            i = i + 2;
+        } else {
+            cfg.ok = false;
+            cfg.error = "unknown internal selected-check option: ".concatString(a);
+            return cfg;
+        };
+    };
+    return cfg;
+};
+
+fn printObligations(used: &HashSet<String>, expectByDecl: &HashMap<String, SelectedExpectation>) -> Int ~ {
+    let decls: List<String> = [];
+    for i in 0..used.size() {
+        if i < used.size() { decls.push(clone(*used.elementRef(i))); };
+    };
+    dSort = sortStringsInPlace(&mut decls);
+    for decl in &decls {
+        idx = expectByDecl.lookupIndex(decl);
+        if idx >= 0 {
+            ex = expectByDecl.valueRefAt(idx);
+            "UNRESOLVED_OBLIGATION ".print();
+            (*ex).declaration.print();
+            " ".print();
+            (*ex).contractFingerprint.print();
+            " ".print();
+            (*ex).nativeFingerprint.print();
+            "\n".print();
+        };
+    };
+    return 0;
+};
+
+fn printMetaLines(directE0: Bool, noteReplayed: Bool, uncachedFrames: Int, usedPool: Bool) -> Int ~ {
+    "DIRECT_E0=".print();
+    if directE0 { "1\n".print(); } else { "0\n".print(); };
+    "NOTE_REPLAY=".print();
+    if noteReplayed { "1\n".print(); } else { "0\n".print(); };
+    "UNCACHED_FRAMES=".print();
+    String::fromInt(uncachedFrames).print();
+    "\n".print();
+    "USED_POOL=".print();
+    if usedPool { "1\n".print(); } else { "0\n".print(); };
+    return 0;
+};
+
+fn failSelectedCheck(
+    stage: &Str<'static>,
+    err: &String,
+    directE0: Bool,
+    noteReplayed: Bool,
+    uncachedFrames: Int,
+    usedPool: Bool,
+    used: &HashSet<String>,
+    expectByDecl: &HashMap<String, SelectedExpectation>
+) -> Int ~ {
+    d0 = printMetaLines(directE0, noteReplayed, uncachedFrames, usedPool);
+    d1 = printObligations(used, expectByDecl);
+    "STAGE=".print(); stage.print(); "\n".print();
+    "ERROR=".print(); err.print(); "\n".print();
+    d2 = eprintLine(err);
+    return 1;
+};
+
+fn applyMutateMode(prog: &mut FullProgram, spec: &String) -> String writes(prog) ~ {
+    if size(&spec.bytes) = 0 { return String::new(); };
+    c1 = spec.find(toByte(58), 0);
+    if c1 <= 0 || c1 + 1 >= size(&spec.bytes) {
+        return String::fromStr("invalid --mutate-mode format (expected decl:idx:mode)");
+    };
+    c2 = spec.find(toByte(58), c1 + 1);
+    if c2 <= c1 + 1 || c2 + 1 >= size(&spec.bytes) {
+        return String::fromStr("invalid --mutate-mode format (expected decl:idx:mode)");
+    };
+    decl = spec.sub(0, c1).toString();
+    idxStr = spec.sub(c1 + 1, c2).toString();
+    modeStr = spec.sub(c2 + 1, size(&spec.bytes)).toString();
+    pIdx = parseNonNegDigits(&idxStr);
+    if pIdx < 0 { return String::fromStr("invalid parameter index in --mutate-mode"); };
+    newModeOpt = parseNativeModeWord(&modeStr);
+    if newModeOpt is Option::None { return String::fromStr("invalid mode in --mutate-mode"); };
+    newMode = (newModeOpt as Option::Some).value;
+    found = false;
+    nSel = size(&(*prog).selected);
+    for si in 0..nSel [{ affirm size((*prog).selected) = nSel; }] {
+        if si < size(&(*prog).selected) {
+            sb = clone(*(&get((*prog).selected, si)));
+            if sb.declaration = decl && pIdx >= 0 && pIdx < size(&sb.params) {
+                p = clone(*(&get(sb.params, pIdx)));
+                sb.params.set(pIdx, SelectedParam { local: p.local, name: p.name, ty: p.ty, mode: clone(newMode) });
+                (*prog).selected.set(si, sb);
+                found = true;
+            };
+        };
+    };
+    if !found { return "could not find selected declaration/param for --mutate-mode: ".concatString(&decl); };
+    return String::new();
+};
+
+fn applyMutateImportMode(importsIn: List<SelectedImport>, spec: &String) -> Result<List<SelectedImport>, String> ~ {
+    imports = importsIn;
+    if size(&spec.bytes) = 0 { return Result::Ok { value: imports }; };
+    c1 = spec.find(toByte(58), 0);
+    if c1 <= 0 || c1 + 1 >= size(&spec.bytes) {
+        return Result::Err { error: String::fromStr("invalid --mutate-import-mode format") };
+    };
+    c2 = spec.find(toByte(58), c1 + 1);
+    if c2 <= c1 + 1 || c2 + 1 >= size(&spec.bytes) {
+        return Result::Err { error: String::fromStr("invalid --mutate-import-mode format") };
+    };
+    decl = spec.sub(0, c1).toString();
+    idxStr = spec.sub(c1 + 1, c2).toString();
+    modeStr = spec.sub(c2 + 1, size(&spec.bytes)).toString();
+    pIdx = parseNonNegDigits(&idxStr);
+    if pIdx < 0 { return Result::Err { error: String::fromStr("invalid param index in --mutate-import-mode") }; };
+    newModeOpt = parseNativeModeWord(&modeStr);
+    if newModeOpt is Option::None { return Result::Err { error: String::fromStr("invalid mode in --mutate-import-mode") }; };
+    newMode = (newModeOpt as Option::Some).value;
+    found = false;
+    nImp = size(&imports);
+    for si in 0..nImp [{ affirm size(imports) = nImp; }] {
+        if si < size(&imports) {
+            imp = clone(*(&get(imports, si)));
+            if imp.declaration = decl && pIdx >= 0 && pIdx < size(&imp.params) {
+                p = clone(*(&get(imp.params, pIdx)));
+                imp.params.set(pIdx, SelectedParam { local: p.local, name: p.name, ty: p.ty, mode: clone(newMode) });
+                imports.set(si, imp);
+                found = true;
+            };
+        };
+    };
+    if !found { return Result::Err { error: "could not find import for --mutate-import-mode: ".concatString(&decl) }; };
+    return Result::Ok { value: imports };
+};
+
+fn runInternalSelectedCheck(tc: &Toolchain, f0: Worker, e0In: Worker, val: &ValInfo, cli: &CliArgs, stdRoot: String) -> Int ~ {
+    e0 = e0In;
+    cfg = parseSelectedCheckArgs(&cli.extraArgs);
+    let emptyUsed: HashSet<String> = HashSet::new();
+    let expectByDecl: HashMap<String, SelectedExpectation> = HashMap::new();
+    if !cfg.ok {
+        return failSelectedCheck("args", &cfg.error, e0.directE0, false, 0, false, &emptyUsed, &expectByDecl);
+    };
+
+    // 1. Load pre-projected selected imports from --selected-file (if specified).
+    let selectedImports: List<SelectedImport> = [];
+    if size(&cfg.selectedFile.bytes) > 0 {
+        loaded = loadSelectedFile(&cfg.selectedFile, &cfg.dropSelects);
+        if !loaded.ok {
+            return failSelectedCheck("project", &loaded.error, e0.directE0, false, 0, false, &emptyUsed, &expectByDecl);
+        };
+        selectedImports = loaded.imports;
+        expectByDecl = loaded.expectations;
+    };
+    if size(&cfg.mutateImportSpec.bytes) > 0 {
+        mImpRes = applyMutateImportMode(selectedImports, &cfg.mutateImportSpec);
+        if mImpRes is Result::Err {
+            err = (mImpRes as Result::Err).error;
+            return failSelectedCheck("bind", &err, e0.directE0, false, 0, false, &emptyUsed, &expectByDecl);
+        };
+        selectedImports = (mImpRes as Result::Ok).value;
+    };
+
+    if size(&cfg.consumerEntry.bytes) = 0 {
+        d0 = printMetaLines(e0.directE0, false, 0, false);
+        "STAGE=ok\nCHECK_OK\n".print();
+        return 0;
+    };
+
+    // Optional override to exercise cross-binary E0 transport refusal.
+    if size(&cfg.e0BinOverride.bytes) > 0 {
+        dcOld = e0.close();
+        e0 = startWorker(&cfg.e0BinOverride, false);
+        if !e0.ok {
+            err = String::fromStr("could not start override E0 worker");
+            return failSelectedCheck("transport", &err, false, false, 0, false, &emptyUsed, &expectByDecl);
+        };
+    };
+
+    // 2. Explicitly refuse unsupported transports whenever selections are non-empty.
+    if size(&selectedImports) > 0 {
+        tErr = selectedTransportError(&e0);
+        if size(&tErr.bytes) > 0 {
+            return failSelectedCheck("transport", &tErr, e0.directE0, false, 0, false, &emptyUsed, &expectByDecl);
+        };
+    };
+
+    // 3. Elaborate consumer via F0 (optionally with std catalog enabled).
+    sc = RefCell::new(if cfg.useCatalog { ensureStdCache(tc, &tc.e0Path, &f0, &e0, false) } else { emptyStdCache() });
+    ws = RefCell::new(emptyWorkerCache());
+    catStr = if cfg.useCatalog { selectCatalogFromCells(&sc, &ws, cli.noPrelude, &cfg.consumerEntry) } else { String::new() };
+    usedCat = cfg.useCatalog && size(&catStr.bytes) > 0;
+    consOpts = CaptureOpts {
+        noPrelude: cli.noPrelude,
+        stdRoot: clone(stdRoot),
+        pkgRoots: clone((*cli).pkgRoots),
+        catalog: catStr
+    };
+    cap = captureFileEntrySync(&consOpts, &cfg.consumerEntry);
+    if !cap.ok {
+        return failSelectedCheck("elaborate", &cap.error, e0.directE0, false, 0, false, &emptyUsed, &expectByDecl);
+    };
+    f0Res = callF0Worker(&f0, &cap.request);
+    dcF0 = f0.close();
+    if !f0Res.ok || (f0Res.code != 0 && size(&f0Res.stdout.bytes) = 0) {
+        err = if size(&f0Res.stderr.bytes) > 0 { f0Res.stderr } else { String::fromStr("elaborator failed") };
+        return failSelectedCheck("elaborate", &err, e0.directE0, false, 0, false, &emptyUsed, &expectByDecl);
+    };
+    parsed = parsePackageReplyText(&f0Res.stdout);
+    if !parsed.ok {
+        return failSelectedCheck("elaborate", &parsed.error, e0.directE0, false, 0, false, &emptyUsed, &expectByDecl);
+    };
+
+    // 4. Drop provider executable units and establish selected bindings BEFORE finishLowered.
+    let consumerUnits: List<ElaboratedUnit> = [];
+    for u in &parsed.units {
+        if !(size(&cfg.providerPkg.bytes) > 0 && u.pkg = cfg.providerPkg) {
+            uCopy = clone(u);
+            if !uCopy.pkg.eqStr("std") && size(&selectedImports) > 0 {
+                prog0 = mem::replace(&mut uCopy.program, noFull());
+                boundRes = bindSelectedImports(prog0, &selectedImports);
+                if boundRes is Result::Err {
+                    err = (boundRes as Result::Err).error;
+                    return failSelectedCheck("bind", &err, e0.directE0, false, 0, false, &emptyUsed, &expectByDecl);
+                };
+                uCopy.program = (boundRes as Result::Ok).value;
+            };
+            consumerUnits.push(uCopy);
+        };
+    };
+    if size(&consumerUnits) = 0 {
+        err = String::fromStr("no consumer units remained after dropping provider package");
+        return failSelectedCheck("elaborate", &err, e0.directE0, false, 0, false, &emptyUsed, &expectByDecl);
+    };
+
+    // 5. Finish consumer units via direct E0 (op 1).
+    finAll = if size(&consumerUnits) < 4 {
+        finishUnitsSeq(&e0, &mut consumerUnits, false)
+    } else {
+        finishUnitsParallel(&e0, &mut consumerUnits)
+    };
+    if !finAll.ok {
+        return failSelectedCheck("finish", &finAll.error, e0.directE0, false, 0, false, &emptyUsed, &expectByDecl);
+    };
+    if !finAll.hasProgs {
+        err = String::fromStr("selected imports require direct E0 finish-lowered");
+        return failSelectedCheck("finish", &err, e0.directE0, false, 0, false, &emptyUsed, &expectByDecl);
+    };
+
+    useStd = usedCat && cap.hasStd && isStdCacheReady(&sc);
+    pf = parseFinishedUnitsDirect(&consumerUnits, finAll.progs, cap.hasStd, useStd, &sc);
+    ParsedFinUnits { ok: pfOk, error: pfError, libUnits: libUnits, libProgs: libProgs, libMirs: libMirs, libKeys: libKeys, userUnits: pfUserUnits, userProgs: pfUserProgs, userMirs: pfUserMirs, hasCore: hasCore, coreProg: coreProg, coreMir: coreMir, returnedStd: pfReturnedStd, neededStd: pfNeededStd } = pf;
+    if !pfOk {
+        return failSelectedCheck("finish", &pfError, e0.directE0, false, 0, false, &emptyUsed, &expectByDecl);
+    };
+    if useStd {
+        neededStd = closeNeededStdCell(&sc, pfNeededStd);
+        unloadedIdx = findFirstUnloadedStdIdxCell(&sc, &neededStd, &pfReturnedStd, true);
+        if unloadedIdx >= 0 {
+            pr = preloadNeededStd(&sc, &neededStd, &pfReturnedStd, true);
+            if !pr.ok {
+                return failSelectedCheck("finish", &pr.error, e0.directE0, false, 0, false, &emptyUsed, &expectByDecl);
+            };
+        };
+        merged = mergeCachedStdUnitsCell(&sc, &neededStd, &pfReturnedStd, libUnits, libProgs, libMirs, libKeys, hasCore, coreProg, coreMir, true);
+        libUnits = merged.libUnits;
+        libProgs = merged.libProgs;
+        libMirs = merged.libMirs;
+        libKeys = merged.libKeys;
+        hasCore = merged.hasCore;
+        coreProg = merged.coreProg;
+        coreMir = merged.coreMir;
+    };
+
+    // 6. Link, copy completion, pruning, and joint arena compaction via direct E0 (op 3 + op 2).
+    linked = finishLinkAndCheckCell(&e0, libUnits, libProgs, libMirs, libKeys, pfUserUnits, pfUserProgs, pfUserMirs, hasCore, coreProg, coreMir, &ws, usedCat || cfg.forcePrune, false);
+    if !linked.ok {
+        return failSelectedCheck("link", &linked.error, e0.directE0, false, 0, false, &emptyUsed, &expectByDecl);
+    };
+
+    usedSel = programUsedSelectedNames(&linked.linkedProg);
+
+    // 7. Validation encoding (direct E0 op 4) + validator (serial <=16 / pooled >16; no ordinary note replay).
+    proved = validateLinkedProgramDetailed(&e0, val, &tc.cacheDir, &linked, true);
+    if !proved.ok {
+        return failSelectedCheck("validate", &proved.error, e0.directE0, proved.noteReplayed, proved.uncachedFrames, proved.usedPool, &usedSel, &expectByDecl);
+    };
+
+    // 8. Check-only ownership + verification stopping before irWithOpts (direct E0 op 8).
+    ownProg = linked.linkedProg;
+    if size(&cfg.mutateSpec.bytes) > 0 {
+        mutErr = applyMutateMode(&mut ownProg, &cfg.mutateSpec);
+        if size(&mutErr.bytes) > 0 {
+            return failSelectedCheck("ownership_verify", &mutErr, e0.directE0, proved.noteReplayed, proved.uncachedFrames, proved.usedPool, &usedSel, &expectByDecl);
+        };
+    };
+    ownChk = checkOwnershipVerifyDirect(&e0, ownProg);
+    dcE0 = e0.close();
+    if !ownChk.ok {
+        return failSelectedCheck("ownership_verify", &ownChk.error, e0.directE0, proved.noteReplayed, proved.uncachedFrames, proved.usedPool, &usedSel, &expectByDecl);
+    };
+
+    dM = printMetaLines(e0.directE0, proved.noteReplayed, proved.uncachedFrames, proved.usedPool);
+    dO = printObligations(&usedSel, &expectByDecl);
+    "STAGE=ok\nCHECK_OK\n".print();
+    return 0;
+};

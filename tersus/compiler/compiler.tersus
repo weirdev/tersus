@@ -22,7 +22,7 @@ import data::reader::reader { tokenizeMirStr };
 import data::validator::validator { LimitHints, ValidationOutcome };
 import data::validator::verdict { parseVerdictInts };
 import mir::full::full { FullFunction, FullProgram, FullRecord, fullAt, printFull, programHasSendPack };
-import mir::full::handoff { E0DirectUnit, E0EncodedEntry, E0DirectReq, E0DirectResp, E0DirectPair, emptyE0DirectResp, e0ReqProgram, e0ReqUnits, e0ReqEncode, e0ReqEmit };
+import mir::full::handoff { E0DirectUnit, E0EncodedEntry, E0DirectReq, E0DirectResp, E0DirectPair, emptyE0DirectResp, e0ReqCheckOwnership, e0ReqProgram, e0ReqUnits, e0ReqEncode, e0ReqEmit };
 import mir::full::read { noFull };
 import mir::full::tokens { integerAt, name, pushTokenLine, quotedAt, regionEnd, sizeEnd, textAt, textStrAt, tokenLine, word, wordIs };
 import mir::full::write { compactProgramArena, outputFull, writeFull };
@@ -35,6 +35,7 @@ import mir::writer::writer { writeProgramWithGhosts };
 import compiler::cliargs { CliArgs, parseCli };
 import compiler::clioutput { eprintLine, eprintStr, failLine, renderAssumptions };
 import compiler::singlefile { runSingleFileCommand };
+import compiler::selectedcheck { runInternalSelectedCheck };
 import compiler::corpus { runTestCommand };
 import compiler::elf { AuditResult, auditElfPath };
 import compiler::os {
@@ -202,6 +203,7 @@ enum E0Opcode {
     ValEncode,
     FusedEmit,
     PackOriginReplay,
+    CheckOwnership,
 };
 impl Clone for E0Opcode { };
 impl Copy for E0Opcode { };
@@ -215,13 +217,15 @@ fn e0OpcodeInt(op: E0Opcode) -> Int [{ }] [{ }] {
         E0Opcode::ValEncode => { return 4; },
         E0Opcode::FusedEmit => { return 6; },
         E0Opcode::PackOriginReplay => { return 7; },
+        E0Opcode::CheckOwnership => { return 8; },
     };
 };
 
 fn e0OpcodeShouldTrimHeap(op: Int) -> Bool [{ }] [{ }] {
     return op = e0OpcodeInt(E0Opcode::LinkMergeCopies)
         || op = e0OpcodeInt(E0Opcode::ValEncode)
-        || op = e0OpcodeInt(E0Opcode::FusedEmit);
+        || op = e0OpcodeInt(E0Opcode::FusedEmit)
+        || op = e0OpcodeInt(E0Opcode::CheckOwnership);
 };
 
 enum ValidatorMode {
@@ -469,6 +473,35 @@ fn callE0Direct(req: E0DirectReq) -> E0DirectResp ~ {
     return resp;
 };
 
+fn selectedTransportError(e0: &Worker) -> String ~ {
+    dumpEnv = getEnvStr("TERSUS_DUMP_PASS_DIR");
+    if dumpEnv.ok && size(&dumpEnv.value.bytes) > 0 {
+        return String::fromStr("selected imports do not support dump mode (TERSUS_DUMP_PASS_DIR)");
+    };
+    inprocEnv = getEnvStr("TERSUS_INPROC_WORKERS");
+    if inprocEnv.ok && inprocEnv.value.eqStr("0") {
+        return String::fromStr("selected imports do not support TERSUS_INPROC_WORKERS=0 (direct E0 required)");
+    };
+    if !e0.directE0 {
+        return String::fromStr("selected imports require same-binary direct E0 dispatch (cross-binary workers are unsupported)");
+    };
+    return String::new();
+};
+
+fn unitsHaveSelected(units: &List<ElaboratedUnit>) -> Bool ~ {
+    for u in units {
+        if size(&u.program.selected) > 0 { return true; };
+    };
+    return false;
+};
+
+fn progsHaveSelected(progs: &List<FullProgram>) -> Bool ~ {
+    for p in progs {
+        if size(&p.selected) > 0 { return true; };
+    };
+    return false;
+};
+
 
 struct FinishUnitsOut { ok: Bool, error: String, mirs: List<String>, progs: List<FullProgram>, hasProgs: Bool };
 
@@ -490,6 +523,12 @@ fn finishUnitsSeq(e0: &Worker, units: &mut List<ElaboratedUnit>, keepPositions: 
     nUnits = size(units);
     let empty: List<String> = [];
     let emptyP: List<FullProgram> = [];
+    if unitsHaveSelected(units) {
+        tErr = selectedTransportError(e0);
+        if size(&tErr.bytes) > 0 {
+            return FinishUnitsOut { ok: false, error: tErr, mirs: empty, progs: emptyP, hasProgs: false };
+        };
+    };
     if e0.directE0 && !keepPositions {
         let outP: List<FullProgram> = List::withCapacity(nUnits);
         for i in 0..nUnits {
@@ -611,6 +650,12 @@ fn runFinishUnitsPool(e0: &Worker, units: &mut List<ElaboratedUnit>, workers: In
     nUnits = size(units);
     let empty: List<String> = [];
     let emptyP: List<FullProgram> = [];
+    if unitsHaveSelected(units) {
+        tErr = selectedTransportError(e0);
+        if size(&tErr.bytes) > 0 {
+            return FinishUnitsOut { ok: false, error: tErr, mirs: empty, progs: emptyP, hasProgs: false };
+        };
+    };
     if nUnits <= 0 || workers <= 1 { return finishUnitsSeq(e0, units, false); };
 
     useDirect = e0.directE0;
@@ -1486,6 +1531,10 @@ fn finishLinkAndCheckSync(
     exp = captureLinkReceiptExpect(&libUnits, &userUnits);
     dumpEnv = getEnvStr("TERSUS_DUMP_PASS_DIR");
     selfContainedDump = dumpEnv.ok && size(&dumpEnv.value.bytes) > 0;
+    if progsHaveSelected(&libProgs) || progsHaveSelected(&userProgs) {
+        tErrL = selectedTransportError(e0);
+        if size(&tErrL.bytes) > 0 { return linkErr(tErrL); };
+    };
     if e0.directE0 && !selfContainedDump && size(&libProgs) = libCount && size(&userProgs) = userCount {
         // Move LinkUnits + FullPrograms into E0DirectUnit in exact [libUnits..., userUnits...] order via listPopValue (zero FullProgram clones).
         let revUnits: List<E0DirectUnit> = List::withCapacity(nUnits);
@@ -2339,7 +2388,7 @@ fn makeReconcileExecError(msg: String) -> ReconcileResult ~ {
     };
 };
 
-fn formatReconciledFailureWith(rec: &ReconcileResult, e0: &Worker, mono: Bool, viewMir: &String, hasFallback: Bool, fallbackProg: &FullProgram) -> StatusOut ~ {
+fn formatReconciledFailureWith(rec: &ReconcileResult, e0: &Worker, mono: Bool, viewMir: &String, hasFallback: Bool, fallbackProg: &FullProgram, allowNoteReplay: Bool) -> StatusOut ~ {
     if rec.hasExecError {
         if size(&rec.execError.bytes) > 0 { return statusErr(rec.execError.clone()); };
         return statusErr(String::fromStr("Validation failed: validator execution failed"));
@@ -2350,7 +2399,9 @@ fn formatReconciledFailureWith(rec: &ReconcileResult, e0: &Worker, mono: Bool, v
             return statusErr(String::fromStr("Validation failed: malformed validator refusal outcome"));
         };
         outcome = (recOpt as Option::Some).value.outcome;
-        note = if size(&viewMir.bytes) = 0 && hasFallback {
+        note = if !allowNoteReplay {
+            formatRefusalWithNote(false, String::new(), &rec.refusalFailName, outcome)
+        } else if size(&viewMir.bytes) = 0 && hasFallback {
             failPrep = prepareProofView(fallbackProg.clone());
             if failPrep.ok {
                 failMir = captureFullMir(&failPrep.view);
@@ -2371,7 +2422,7 @@ fn formatReconciledFailureWith(rec: &ReconcileResult, e0: &Worker, mono: Bool, v
 };
 fn formatReconciledFailure(rec: &ReconcileResult, e0: &Worker, mono: Bool, viewMir: &String) -> StatusOut ~ {
     emptyFallback = noFull();
-    return formatReconciledFailureWith(rec, e0, mono, viewMir, false, &emptyFallback);
+    return formatReconciledFailureWith(rec, e0, mono, viewMir, false, &emptyFallback, true);
 };
 
 fn runValidatorSerialBatches(
@@ -2540,7 +2591,15 @@ fn traceValidatorFrame<'a>(ordinal: Int, name: Str<'a>, payloadSize: Int, hash: 
     return 0;
 };
 
-fn runValidatorFrames(
+struct ValFramesDetailedOut {
+    pub ok: Bool,
+    pub error: String,
+    pub uncachedFrames: Int,
+    pub usedPool: Bool,
+    pub noteReplayed: Bool
+};
+
+fn runValidatorFramesDetailed(
     valPath: &String,
     valHash16: &String,
     verdictNs: &String,
@@ -2554,8 +2613,9 @@ fn runValidatorFrames(
     viewMir: &String,
     hasFallback: Bool,
     fallbackProg: &FullProgram,
-    observeLogical: Bool
-) -> StatusOut ~ {
+    observeLogical: Bool,
+    allowNoteReplay: Bool
+) -> ValFramesDetailedOut ~ {
     frames = framesIn;
     let uncached: List<EncodedFrame> = [];
     let uncachedHashes: List<String> = [];
@@ -2586,22 +2646,26 @@ fn runValidatorFrames(
             emptyRec = reconcileBatchOutcomes(0, []);
             dLog = profileValidatorBatches("typed", nf, 0, 0, [], &emptyRec, traceKeys);
         };
-        return statusOk(String::new());
+        return ValFramesDetailedOut { ok: true, error: String::new(), uncachedFrames: 0, usedPool: false, noteReplayed: false };
     };
 
     if total <= 16 {
         batches = buildSerialSchedule(total, 24);
         sc = verifyBatchSchedule(total, &batches);
-        if !sc.ok { return statusErr(sc.error); };
+        if !sc.ok {
+            return ValFramesDetailedOut { ok: false, error: sc.error, uncachedFrames: total, usedPool: false, noteReplayed: false };
+        };
         (rec, batchHashes) = runValidatorSerialBatches(valPath, valHash16, cacheDir, uncached, uncachedHashes, &batches, useCache && observeLogical);
         if prof { dLog = profileValidatorBatches("typed", nf, total, 1, &batchHashes, &rec, traceKeys); };
         if useCache {
             dPub = publishReconciledMarkers(cacheDir, verdictNs, &batchHashes, &rec.validBatchIds);
         };
         if !rec.ok {
-            return formatReconciledFailureWith(&rec, e0, mono, viewMir, hasFallback, fallbackProg);
+            failOut = formatReconciledFailureWith(&rec, e0, mono, viewMir, hasFallback, fallbackProg, allowNoteReplay);
+            replayed = allowNoteReplay && !rec.hasExecError && rec.hasRefusal;
+            return ValFramesDetailedOut { ok: false, error: failOut.error, uncachedFrames: total, usedPool: false, noteReplayed: replayed };
         };
-        return statusOk(String::fromStr("serial-ok"));
+        return ValFramesDetailedOut { ok: true, error: String::new(), uncachedFrames: total, usedPool: false, noteReplayed: false };
     };
 
     workers = 4;
@@ -2614,16 +2678,41 @@ fn runValidatorFrames(
     (cStarts, cEnds) = buildValidatorWorkQueue(total);
     batches = buildScheduledBatches(&order, &cStarts, &cEnds);
     sc = verifyBatchSchedule(total, &batches);
-    if !sc.ok { return statusErr(sc.error); };
+    if !sc.ok {
+        return ValFramesDetailedOut { ok: false, error: sc.error, uncachedFrames: total, usedPool: true, noteReplayed: false };
+    };
     (rec, batchHashes) = runValidatorPoolBatches(valPath, uncached, uncachedHashes, &batches, workers);
     if prof { dLog = profileValidatorBatches("typed", nf, total, workers, &batchHashes, &rec, traceKeys); };
     if useCache {
         dPub = publishReconciledMarkers(cacheDir, verdictNs, &batchHashes, &rec.validBatchIds);
     };
     if !rec.ok {
-        return formatReconciledFailureWith(&rec, e0, mono, viewMir, hasFallback, fallbackProg);
+        failOut = formatReconciledFailureWith(&rec, e0, mono, viewMir, hasFallback, fallbackProg, allowNoteReplay);
+        replayed = allowNoteReplay && !rec.hasExecError && rec.hasRefusal;
+        return ValFramesDetailedOut { ok: false, error: failOut.error, uncachedFrames: total, usedPool: true, noteReplayed: replayed };
     };
-    return statusOk(String::fromStr("parallel-ok"));
+    return ValFramesDetailedOut { ok: true, error: String::new(), uncachedFrames: total, usedPool: true, noteReplayed: false };
+};
+
+fn runValidatorFrames(
+    valPath: &String,
+    valHash16: &String,
+    verdictNs: &String,
+    cacheDir: &String,
+    framesIn: List<EncodedFrame>,
+    useCache: Bool,
+    prof: Bool,
+    traceKeys: Bool,
+    e0: &Worker,
+    mono: Bool,
+    viewMir: &String,
+    hasFallback: Bool,
+    fallbackProg: &FullProgram,
+    observeLogical: Bool
+) -> StatusOut ~ {
+    d = runValidatorFramesDetailed(valPath, valHash16, verdictNs, cacheDir, framesIn, useCache, prof, traceKeys, e0, mono, viewMir, hasFallback, fallbackProg, observeLogical, true);
+    if !d.ok { return statusErr(d.error); };
+    return statusOk(if d.usedPool { String::fromStr("parallel-ok") } else { String::fromStr("serial-ok") });
 };
 fn extractDataRowsFromMirText(text: &String) -> List<List<Token>> ~ {
     tv = text.asStr();
@@ -2963,19 +3052,36 @@ fn storePreEncodeMarker(cacheDir: &String, verdictNs: &String, marker: &String) 
     return 0;
 };
 
-fn validateLinkedProgram(e0: &Worker, val: &ValInfo, cacheDir: &String, linked: &LinkOut, skipCache: Bool) -> ProofOut ~ {
+struct ProofDetailedOut {
+    pub ok: Bool,
+    pub error: String,
+    pub uncachedFrames: Int,
+    pub usedPool: Bool,
+    pub noteReplayed: Bool
+};
+
+fn proofDetailedErr(msg: String) -> ProofDetailedOut ~ {
+    return ProofDetailedOut { ok: false, error: msg, uncachedFrames: 0, usedPool: false, noteReplayed: false };
+};
+
+fn validateLinkedProgramDetailed(e0: &Worker, val: &ValInfo, cacheDir: &String, linked: &LinkOut, skipCache: Bool) -> ProofDetailedOut ~ {
     if !val.ok {
         msg = if size(&val.error.bytes) > 0 { val.error.clone() } else { String::fromStr("Validation failed: validator is not ready") };
-        return ProofOut { ok: false, error: msg };
+        return proofDetailedErr(msg);
+    };
+    hasSelected = size(&linked.linkedProg.selected) > 0;
+    if hasSelected {
+        tErr = selectedTransportError(e0);
+        if size(&tErr.bytes) > 0 { return proofDetailedErr(tErr); };
     };
     prof = profEnabled();
     traceKeys = if prof {
         testTrace = getEnvStr("TERSUS_TEST_PROOF_CACHE_TRACE");
         testTrace.ok && testTrace.value.eqStr("1")
     } else { false };
-    activeE0 = if skipCache || size(&cacheDir.bytes) = 0 { emptyWorkerImage() } else { e0.exeIdentity() };
-    useFrameCache = activeE0.digest.ok && canReuseVerdictCache(skipCache, cacheDir, &val.verdictNs, &val.e0Sha, &activeE0.digest.value);
-    usePreEncodeCache = canReusePreEncodeCache(useFrameCache, e0.inproc, &activeE0);
+    activeE0 = if skipCache || hasSelected || size(&cacheDir.bytes) = 0 { emptyWorkerImage() } else { e0.exeIdentity() };
+    useFrameCache = !hasSelected && activeE0.digest.ok && canReuseVerdictCache(skipCache, cacheDir, &val.verdictNs, &val.e0Sha, &activeE0.digest.value);
+    usePreEncodeCache = !hasSelected && canReusePreEncodeCache(useFrameCache, e0.inproc, &activeE0);
     transport = if e0.directE0 { "typed-" } else { "framed-" };
     let physBridges: HashSet<String> = HashSet::new();
     coreSelector = String::fromStr("no-core");
@@ -2987,10 +3093,10 @@ fn validateLinkedProgram(e0: &Worker, val: &ValInfo, cacheDir: &String, linked: 
     };
     if linked.hasCore {
         corePrep = extractModelStorage(linked.coreProg.clone());
-        if !corePrep.ok { return ProofOut { ok: false, error: corePrep.error }; };
+        if !corePrep.ok { return proofDetailedErr(corePrep.error); };
         physBridges = collectPhysicalBridges(&corePrep.view.functions);
         sMirRes = captureFullMir(&corePrep.view);
-        if !sMirRes.ok { return ProofOut { ok: false, error: sMirRes.error }; };
+        if !sMirRes.ok { return proofDetailedErr(sMirRes.error); };
         physMark = if usePreEncodeCache {
             coreSelector = sha256String(&sMirRes.value);
             if size(&coreSelector.bytes) = 64 {
@@ -3007,10 +3113,10 @@ fn validateLinkedProgram(e0: &Worker, val: &ValInfo, cacheDir: &String, linked: 
                     } else {
                         String::fromStr("Validation failed: emitter worker failed during validation-mono-encode physical")
                     };
-                    return ProofOut { ok: false, error: eMsg };
+                    return proofDetailedErr(eMsg);
                 };
                 if size(&seResp.entries) = 0 {
-                    return ProofOut { ok: false, error: String::fromStr("malformed validation encoder OK header") };
+                    return proofDetailedErr(String::fromStr("malformed validation encoder OK header"));
                 };
                 sFrames = directEntriesToFrames(seResp.entries);
                 runValidatorFrames(&val.path, &val.hash16, &val.verdictNs, cacheDir, sFrames, useFrameCache, prof, traceKeys, e0, true, &sMirRes.value, false, &linked.linkedProg, false)
@@ -3023,15 +3129,15 @@ fn validateLinkedProgram(e0: &Worker, val: &ValInfo, cacheDir: &String, linked: 
                 dS2 = sEncReq.pushByte(toByte(10));
                 dS3 = sEncReq.pushStr(&sMirRes.value);
                 sEnc = runE0(e0, &sEncReq, "validation-mono-encode physical");
-                if !sEnc.ok { return ProofOut { ok: false, error: "Validation failed: ".concatString(&sEnc.error) }; };
+                if !sEnc.ok { return proofDetailedErr("Validation failed: ".concatString(&sEnc.error)); };
                 sEncV = sEnc.value.asStr();
                 sBatch = parseEncodedFrames(sEncV);
-                if !sBatch.ok { return ProofOut { ok: false, error: sBatch.error }; };
+                if !sBatch.ok { return proofDetailedErr(sBatch.error); };
                 let noBridges: HashSet<String> = HashSet::new();
                 sKept = filterBridgeFrameIndices(sEncV, &sBatch.spans, &noBridges);
                 runValidatorFrameViews(&val.path, &val.verdictNs, cacheDir, sEncV, &sBatch.spans, &sKept, useFrameCache, prof, traceKeys, e0, true, &sMirRes.value)
             };
-            if !sCheck.ok { return ProofOut { ok: false, error: sCheck.error }; };
+            if !sCheck.ok { return proofDetailedErr(sCheck.error); };
             dWrP = storePreEncodeMarker(cacheDir, &val.verdictNs, &physMark);
             dpEncP = profLog(prof, "val_phys_encode", tPhys);
         } else {
@@ -3041,11 +3147,12 @@ fn validateLinkedProgram(e0: &Worker, val: &ValInfo, cacheDir: &String, linked: 
     dpPhys = profLog(prof, "val_phys", tPhys);
 
     prep = prepareProofView(linked.linkedProg.clone());
-    if !prep.ok { return ProofOut { ok: false, error: prep.error }; };
+    if !prep.ok { return proofDetailedErr(prep.error); };
 
+    allowNoteReplay = !hasSelected;
     tSer = monotonicMs();
-    viewMirRes = if !e0.directE0 { captureFullMir(&prep.view) } else { statusOk(String::new()) };
-    if !viewMirRes.ok { return ProofOut { ok: false, error: viewMirRes.error }; };
+    viewMirRes = if !e0.directE0 && !hasSelected { captureFullMir(&prep.view) } else { statusOk(String::new()) };
+    if !viewMirRes.ok { return proofDetailedErr(viewMirRes.error); };
     progMark = if usePreEncodeCache {
         progSha = if e0.directE0 { hashFullProgram(&prep.view) } else { sha256String(&viewMirRes.value) };
         if size(&progSha.bytes) = 64 && (!linked.hasCore || size(&coreSelector.bytes) = 64) {
@@ -3058,7 +3165,7 @@ fn validateLinkedProgram(e0: &Worker, val: &ValInfo, cacheDir: &String, linked: 
     dpSer = profLog(prof, "val_prep_ser_sha", tSer);
     if size(&progMark.bytes) = 0 || !isFile(&progMark) {
         tEnc = monotonicMs();
-        vCheck = if e0.directE0 {
+        if e0.directE0 {
             eResp = callE0Direct(e0ReqEncode(compactProgramArena(prep.view), prep.mono, false));
             dpEnc = profLog(prof, "val_encode", tEnc);
             if !eResp.ok {
@@ -3067,17 +3174,33 @@ fn validateLinkedProgram(e0: &Worker, val: &ValInfo, cacheDir: &String, linked: 
                 } else {
                     String::fromStr("Validation failed: emitter worker failed during validation-encode")
                 };
-                return ProofOut { ok: false, error: eMsg2 };
+                return proofDetailedErr(eMsg2);
             };
             if size(&eResp.entries) = 0 {
-                return ProofOut { ok: false, error: String::fromStr("malformed validation encoder OK header") };
+                return proofDetailedErr(String::fromStr("malformed validation encoder OK header"));
             };
             rawFrames = directEntriesToFrames(eResp.entries);
             tRun = monotonicMs();
             framesToCheck = filterBridgeFrames(rawFrames, &physBridges);
-            vc0 = runValidatorFrames(&val.path, &val.hash16, &val.verdictNs, cacheDir, framesToCheck, useFrameCache, prof, traceKeys, e0, prep.mono, &viewMirRes.value, true, &linked.linkedProg, true);
+            vCheck = runValidatorFramesDetailed(&val.path, &val.hash16, &val.verdictNs, cacheDir, framesToCheck, useFrameCache, prof, traceKeys, e0, prep.mono, &viewMirRes.value, allowNoteReplay, &linked.linkedProg, !hasSelected, allowNoteReplay);
             dpRun = profLog(prof, "val_run", tRun);
-            vc0
+            if !vCheck.ok {
+                return ProofDetailedOut {
+                    ok: false,
+                    error: vCheck.error,
+                    uncachedFrames: vCheck.uncachedFrames,
+                    usedPool: vCheck.usedPool,
+                    noteReplayed: vCheck.noteReplayed
+                };
+            };
+            dWrV = storePreEncodeMarker(cacheDir, &val.verdictNs, &progMark);
+            return ProofDetailedOut {
+                ok: true,
+                error: String::new(),
+                uncachedFrames: vCheck.uncachedFrames,
+                usedPool: vCheck.usedPool,
+                noteReplayed: vCheck.noteReplayed
+            };
         } else {
             vN = size(&viewMirRes.value.bytes);
             vCap = if vN <= 9223372036854775730 { vN + 64 } else { vN };
@@ -3087,24 +3210,29 @@ fn validateLinkedProgram(e0: &Worker, val: &ValInfo, cacheDir: &String, linked: 
             dV2 = encReq.pushByte(toByte(10));
             dV3 = encReq.pushStr(&viewMirRes.value);
             enc = runE0(e0, &encReq, "validation-encode");
-            if !enc.ok { return ProofOut { ok: false, error: "Validation failed: ".concatString(&enc.error) }; };
+            if !enc.ok { return proofDetailedErr("Validation failed: ".concatString(&enc.error)); };
             encV = enc.value.asStr();
             batch = parseEncodedFrames(encV);
             dpEnc = profLog(prof, "val_encode", tEnc);
-            if !batch.ok { return ProofOut { ok: false, error: batch.error }; };
+            if !batch.ok { return proofDetailedErr(batch.error); };
             tRun = monotonicMs();
             keptIdx = filterBridgeFrameIndices(encV, &batch.spans, &physBridges);
             vc1 = runValidatorFrameViews(&val.path, &val.verdictNs, cacheDir, encV, &batch.spans, &keptIdx, useFrameCache, prof, traceKeys, e0, prep.mono, &viewMirRes.value);
             dpRun = profLog(prof, "val_run", tRun);
-            vc1
+            if !vc1.ok { return proofDetailedErr(vc1.error); };
+            dWrV = storePreEncodeMarker(cacheDir, &val.verdictNs, &progMark);
+            return ProofDetailedOut { ok: true, error: String::new(), uncachedFrames: 0, usedPool: false, noteReplayed: false };
         };
-        if !vCheck.ok { return ProofOut { ok: false, error: vCheck.error }; };
-        dWrV = storePreEncodeMarker(cacheDir, &val.verdictNs, &progMark);
     } else {
         dpHitV = profLog(prof, "val_prog_cache_hit", tSer);
     };
 
-    return ProofOut { ok: true, error: String::new() };
+    return ProofDetailedOut { ok: true, error: String::new(), uncachedFrames: 0, usedPool: false, noteReplayed: false };
+};
+
+fn validateLinkedProgram(e0: &Worker, val: &ValInfo, cacheDir: &String, linked: &LinkOut, skipCache: Bool) -> ProofOut ~ {
+    d = validateLinkedProgramDetailed(e0, val, cacheDir, linked, skipCache);
+    return ProofOut { ok: d.ok, error: d.error };
 };
 // Keep the serialized request out of the parser's working set.
 fn requestErase(e0: &Worker, prog: &FullProgram) -> StatusOut ~ {
@@ -3625,6 +3753,21 @@ fn ensureValidatorEntry(tc: &Toolchain, f0: &Worker, e0: &Worker, forceFresh: Bo
         return valErr(String::fromStr("could not write validator certificate"));
     };
     return makeValInfo(valBin, &candSha.value, e0H.value);
+};
+fn checkOwnershipVerifyDirect(e0: &Worker, prog: FullProgram) -> StatusOut ~ {
+    if size(&prog.selected) > 0 {
+        tErr = selectedTransportError(e0);
+        if size(&tErr.bytes) > 0 { return statusErr(tErr); };
+    };
+    post = lowerToPostStorage(e0, prog, true);
+    if !post.runtime.ok { return statusErr(post.runtime.error); };
+    cur = post.runtime.program;
+    why2 = checkEraseScope(&cur);
+    if size(&why2.bytes) > 0 { return statusErr(why2); };
+    vMode = if programHasPackClosure(&cur) { ValidatorMode::VerifyPackPruned } else { ValidatorMode::VerifyPruned };
+    resp = callE0Direct(e0ReqCheckOwnership(cur, validatorModeInt(vMode), true));
+    if !resp.ok { return statusErr(resp.error); };
+    return statusOk(String::new());
 };
 fn checkPostValidateErase(e0: &Worker, prog: FullProgram) -> StatusOut ~ {
     wg = withoutGenericProgram(prog);
@@ -4347,6 +4490,9 @@ fn runMain() -> Int ~ {
         },
         "test" => {
             return runTestCommand(&tc, &f0, &e0, &val, &cli);
+        },
+        "__internal-selected-check" => {
+            return runInternalSelectedCheck(&tc, f0, e0, &val, &cli, stdRoot);
         },
         "proof" => {
             diag = ensureValidatorEntry(&tc, &f0, &e0, false, true);

@@ -7,6 +7,7 @@ import data::intrinsics::intrinsics { MirBinOp, MirIntrinsic, isListMutationIntr
 import mir::verify::intrinsics { listElemOf, single, pairOf, listMutationWhy, listOpWhy };
 import data::meta::meta { FnKind };
 import data::defs::defs { defBaseDef, defCanonicalName, defFnIndexMap, defLocalInvariantGenRole };
+import mir::abi::selected { SelectedBinding, selectedFnType, validSelectedBindingShape };
 
 // The MIR as data, checked for well-formedness by a program in Tersus: what MirVerify checks of a
 // program in the form `tersus mir --data` prints, or a pre-erasure program written by MirData: its
@@ -135,7 +136,7 @@ fn noTy() -> TyRes [{ }] [{ }] {
 
 // Per-function positions are built once and shared by local typing and callee signatures.
 // Preserve the first declaration of duplicate IDs; never put recursive Type values in the index.
-struct FunctionIndex { pub fnCount: Int, pub byName: HashMap<String, Int>, pub ctorToDecl: HashMap<String, Int>, pub locals: List<HashMap<Int, Int>>, pub entry: HashMap<Int, Int>, pub hasLocalOpen: Bool, pub defByName: HashMap<String, Int> } invariant [{ affirm fnCount >= 0; }];
+struct FunctionIndex { pub fnCount: Int, pub byName: HashMap<String, Int>, pub selected: List<SelectedBinding>, pub selectedByName: HashMap<String, Int>, pub ctorToDecl: HashMap<String, Int>, pub locals: List<HashMap<Int, Int>>, pub entry: HashMap<Int, Int>, pub hasLocalOpen: Bool, pub defByName: HashMap<String, Int> } invariant [{ affirm fnCount >= 0; }];
 fn emptyLocalIndex() -> HashMap<Int, Int> [{ }] [{ }] {
     return HashMap::new();
 };
@@ -171,8 +172,13 @@ fn findFunction(funcs: &FunctionIndex, name: &String) -> Int [{ }] [{ affirm ret
     if i >= 0 && i < funcs.fnCount { return i; };
     return 0 - 1;
 };
+fn findSelected(funcs: &FunctionIndex, name: &String) -> Int [{ }] [{ affirm return >= 0 - 1; affirm return < size(funcs.selected); }] {
+    i = funcs.selectedByName.lookup(name, 0 - 1);
+    if i >= 0 && i < size(funcs.selected) { return i; };
+    return 0 - 1;
+};
 fn functionKnown(funcs: &FunctionIndex, name: &String) -> Bool [{ }] [{ }] {
-    return findFunction(funcs, name) >= 0;
+    return findFunction(funcs, name) >= 0 || findSelected(funcs, name) >= 0;
 };
 
 // The declaration that a constructor builds: a struct is its own, a variant its enum's
@@ -531,11 +537,17 @@ fn functionTypeOf(p: &Program, f: &Function, locals: &HashMap<Int, Int>) -> Type
     if size(f.sizeParams) = 0 && size(f.typeParams) = 0 { return base; };
     return Type::TForall { sizes: clone(f.sizeParams), types: clone(f.typeParams), body: Box::new(base) };
 };
-fn functionTypeOfName(p: &Program, funcs: &FunctionIndex, name: &String) -> TyRes [{ }] [{ }] {
+fn functionTypeOfName(p: &Program, funcs: &FunctionIndex, name: &String) -> TyRes ~ {
     i = findFunction(funcs, name);
-    if i < 0 { return noTy(); };
-    if i = size(p.functions) { return TyRes { ok: true, ty: functionTypeOf(p, &p.entry, &funcs.entry) }; };
-    if i >= 0 && i < size(p.functions) && i < size(funcs.locals) { return TyRes { ok: true, ty: functionTypeOf(p, &get(p.functions, i), &get(funcs.locals, i)) }; };
+    if i >= 0 {
+        if i = size(p.functions) { return TyRes { ok: true, ty: functionTypeOf(p, &p.entry, &funcs.entry) }; };
+        if i < size(p.functions) && i < size(funcs.locals) { return TyRes { ok: true, ty: functionTypeOf(p, &get(p.functions, i), &get(funcs.locals, i)) }; };
+        return noTy();
+    };
+    si = findSelected(funcs, name);
+    if si >= 0 && si < size(funcs.selected) {
+        return TyRes { ok: true, ty: selectedFnType(&get(funcs.selected, si)) };
+    };
     return noTy();
 };
 // A constant array is emitted as flat `.rodata` words, which have no room for a constructor or a function
@@ -680,7 +692,7 @@ fn writesNonReference(p: &Program, funcs: &FunctionIndex, f: &Function, locals: 
     if rv is Rvalue::Copy { t = operandTy(p, funcs, f, locals, (rv as Rvalue::Copy).o); };
     return t.ok && !isReferenceType(t.ty) && !(t.ty is Type::TParam);
 };
-fn operandTy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<Int, Int>, o: &Operand) -> TyRes [{ }] [{ }] {
+fn operandTy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<Int, Int>, o: &Operand) -> TyRes ~ {
     r = noTy();
     match o {
         Operand::Copy { local: l } => { r = localTy(f, locals, l); },
@@ -1855,7 +1867,24 @@ fn functionProblems(types: &List<TypeDecl>, p: &Program, funcs: &FunctionIndex, 
                 Statement::ScopeEnd { guard: sg, locals: sls } => { },
                 Statement::AssignRef { local: dl, steps: steps, rv: rv } => { rvOps = rvalueOperands(&rv); },
             };
-            for o in &rvOps { for n in operandFunctions(o) { fnames.push(clone(n)); }; };
+            for o in &rvOps {
+                for n in operandFunctions(o) {
+                    if findSelected(funcs, &n) >= 0 {
+                        m = blockProblemPrefix(&f.name, b.id); d0 = m.pushStrView("selected import cannot be used as a first-class function value: "); d1 = m.pushStr(&n); out.push(m);
+                    };
+                    fnames.push(clone(n));
+                };
+            };
+        };
+        if b.term is Terminator::Call {
+            tc = b.term as Terminator::Call;
+            for ao in &tc.args {
+                for an in operandFunctions(ao) {
+                    if findSelected(funcs, &an) >= 0 {
+                        m = blockProblemPrefix(&f.name, b.id); d0 = m.pushStrView("selected import cannot be used as a first-class function value: "); d1 = m.pushStr(&an); out.push(m);
+                    };
+                };
+            };
         };
         for n in terminatorFunctions(&b.term) { fnames.push(clone(n)); };
         for n in &fnames {
@@ -2160,7 +2189,7 @@ fn verifyStripeHasProblem(p: &Program, funcs: &FunctionIndex, order: &List<Int>,
     };
     return false;
 };
-fn verifyProgramWithCaptureCheck(p: &Program, legacy: Bool, worker: Bool) -> String ~ {
+fn verifyProgramWithSelected(p: &Program, selected: &List<SelectedBinding>, legacy: Bool, worker: Bool) -> String ~ {
     if programHasDuplicateLocal(p) { return String::fromStr("duplicate local id"); };
     nFnsInit = size(p.functions);
     let byName: HashMap<String, Int> = HashMap::withCapacity(nFnsInit + 1);
@@ -2173,6 +2202,17 @@ fn verifyProgramWithCaptureCheck(p: &Program, legacy: Bool, worker: Bool) -> Str
         i = i + 1;
     };
     byName.insertIfAbsentBorrowed(&p.entry.name, nFnsInit);
+    let selectedByName: HashMap<String, Int> = HashMap::new();
+    for si in 0..size(selected) {
+        sb = &get(*selected, si);
+        if !validSelectedBindingShape(sb) {
+            return "malformed selected import: ".concatString(&(*sb).declaration);
+        };
+        if byName.contains(&(*sb).declaration) || selectedByName.contains(&(*sb).declaration) {
+            return "conflicting selected import: ".concatString(&(*sb).declaration);
+        };
+        selectedByName.insert(clone((*sb).declaration), si);
+    };
     ctorToDecl = buildCtorToDecl(&p.types);
     hasLocalOpen = false;
     for di in 0..size(&p.defs) {
@@ -2185,7 +2225,7 @@ fn verifyProgramWithCaptureCheck(p: &Program, legacy: Bool, worker: Bool) -> Str
             defByName.insertIfAbsentBorrowed(&(*de).canonicalName, di);
         };
     };
-    funcs = FunctionIndex { fnCount: nFnsInit + 1, byName: byName, ctorToDecl: ctorToDecl, locals: indexes, entry: indexLocals(&p.entry), hasLocalOpen: hasLocalOpen, defByName: defByName };
+    funcs = FunctionIndex { fnCount: nFnsInit + 1, byName: byName, selected: clone(selected), selectedByName: selectedByName, ctorToDecl: ctorToDecl, locals: indexes, entry: indexLocals(&p.entry), hasLocalOpen: hasLocalOpen, defByName: defByName };
     all = functionProblems(p.types, p, funcs, &p.entry, &funcs.entry);
     if size(all) > 0 { return clone(get(all, 0)); };
     if localOpenHasUserDrop(p, &funcs, &p.entry, &funcs.entry) { return String::fromStr("cannot execute a Drop destructor inside an open local(...) invariant block (must be non-reentrant)"); };
@@ -2202,6 +2242,10 @@ fn verifyProgramWithCaptureCheck(p: &Program, legacy: Bool, worker: Bool) -> Str
     );
     if !e0 && !e1 && !e2 && !e3 && !capturesNeedProvenance(p, &p.entry, &funcs.entry, legacy, worker) { return String::new(); };
     return verifyProgramSerial(p, &funcs, legacy, worker);
+};
+fn verifyProgramWithCaptureCheck(p: &Program, legacy: Bool, worker: Bool) -> String ~ {
+    let emptySel: List<SelectedBinding> = [];
+    return verifyProgramWithSelected(p, &emptySel, legacy, worker);
 };
 fn verifyProgram(p: &Program) -> String ~ {
     return verifyProgramWithCaptureCheck(p, false, false);

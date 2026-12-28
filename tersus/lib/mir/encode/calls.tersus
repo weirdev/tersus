@@ -22,7 +22,7 @@ import mir::encode::checks { FnConversion, callNamesOf, dynProgramCheckInit, fnC
 import mir::encode::composites { TypedSteps, lastSteps, sizeParameterSteps, typeFacts, validOperand };
 import mir::encode::contracts {
     RuleState, appendSteps, applyEntryContractDefs, bindRuleLocal, calleeEnsuresContractWithDefs,
-    contractClauses, contractSteps, contractStepsWithDefs, exportContractDefs, functionContractWithDefs
+    callsFunction, contractClauses, contractSteps, contractStepsWithDefs, exportContractDefs, functionContractWithDefs
 };
 import mir::encode::loops { exprOperand, mayDivergeFn, remapProofCallEnv, terminationAt };
 import mir::encode::notes { maybeWithNote, tagStepsContext };
@@ -168,7 +168,15 @@ fn applyIndexInstances(penv: &ProgramEnv, ops: &List<List<Token>>, acc: ArenaSte
 };
 
 // ---- User function calls inside proof terms (SelfHostedMir.hs:240-274, 818-845) ----
-fn resolveProofCallee(penv: &ProgramEnv, state: &BuildState, named: &String) -> Option<String> ~ {
+fn fnAcceptsArgCount(penv: &ProgramEnv, name: &String, argCount: Int) -> Bool ~ {
+    fi = fnTableIndex(&penv.functions, name);
+    if fi < 0 || fi >= size(&penv.functions.items) { return false; };
+    info = &get(penv.functions.items, fi);
+    nParams = size(&(*info).params);
+    paramCount = nParams - realSizeParamCount(&(*info).sizeParams);
+    return (paramCount = argCount || nParams = argCount) && paramCount >= 0;
+};
+fn resolveProofCallee(penv: &ProgramEnv, state: &BuildState, named: &String, argCount: Int) -> Option<String> ~ {
     if state.isGeneric || copyFind(named, String::fromStr("<"), 0) >= 0 {
         return Option::Some { value: clone(named) };
     };
@@ -180,7 +188,12 @@ fn resolveProofCallee(penv: &ProgramEnv, state: &BuildState, named: &String) -> 
             single = clone(k);
         };
     };
-    if matches = 1 { return Option::Some { value: single }; };
+    if matches = 1 {
+        if fnAcceptsArgCount(penv, &single, argCount) || !fnTableContains(&penv.functions, named) {
+            return Option::Some { value: single };
+        };
+        return Option::Some { value: clone(named) };
+    };
     if matches = 0 { return Option::Some { value: clone(named) }; };
     if fnTableContains(&penv.functions, named) { return Option::Some { value: clone(named) }; };
     return Option::None;
@@ -232,37 +245,80 @@ fn withInlineDepthState(state: BuildState, depth: Int) -> BuildState ~ {
     dId = mem::replace(&mut state.inlineDepth, depth);
     return state;
 };
+fn ensuresHasUserCall(penv: &ProgramEnv, extra: &List<AstNode>, env: &SplitEnv, ensuresNode: Int) -> Bool ~ {
+    clauses = contractClauses(&penv.baseArena, extra, ensuresNode);
+    if !clauses.ok { return true; };
+    for cid in &clauses.items {
+        if cid < 0 || cid >= size(&penv.baseArena) + size(extra) { return true; };
+        n = splitNodeRef(&penv.baseArena, extra, cid);
+        if !((*n) is AstNode::Validation) { return true; };
+        v = &((*n) as AstNode::Validation).value;
+        if !((*v) is AstValidation::ProofAssert) { return true; };
+        if callsFunction(penv, extra, env, ((*v) as AstValidation::ProofAssert).p) { return true; };
+    };
+    return false;
+};
+fn resolveProofFnIndex(penv: &ProgramEnv, callee: &String) -> Int ~ {
+    fi = fnTableIndex(&penv.functions, callee);
+    if fi >= 0 { return fi; };
+    implSym = validatorSymbol(&penv.checkToImpl, callee);
+    if implSym != callee {
+        return fnTableIndex(&penv.functions, &implSym);
+    };
+    return 0 - 1;
+};
+fn failHardProofCall(extra: List<AstNode>, stateIn: BuildState) -> ArenaStepsResult ~ {
+    st = stateIn;
+    st.hardRefusal = true;
+    return ArenaStepsResult { ok: false, extra: extra, steps: [], state: st };
+};
 fn proofCallFactsFor(penv: &ProgramEnv, extra: List<AstNode>, callee: &String, fnInfo: &FnInfo, refs: &List<ValueRef>, resultLocal: Int, state: BuildState) -> ArenaStepsResult ~ {
     if fnIsUpdateCapable(penv, fnInfo) {
+        if !state.inCalleeEnsures || fnInfo.isSelected { return failHardProofCall(extra, state); };
         return ArenaStepsResult { ok: false, extra: extra, steps: [], state: state };
     };
     if fnInfo.hasTerm {
         term = terminationAt(&penv.baseArena, &extra, fnInfo.termNode);
         if term is Option::Some && (term as Option::Some).value is AstTermination::MayDiverge {
-            return ArenaStepsResult { ok: false, extra: extra, steps: [], state: state };
+            return failHardProofCall(extra, state);
         };
     };
     tags = requireNarrowedProofArgs(fnInfo, refs, state);
     tagSteps = tags.steps;
     state = tags.state;
-    if !tags.ok || state.inTemplate {
-        return ArenaStepsResult { ok: tags.ok, extra: extra, steps: tagSteps, state: state };
-    };
-    implName0 = validatorSymbol(&penv.checkToImpl, callee);
-    maxDepth = if implName0 != callee { 2 } else { 1 };
-    if state.inlineDepth >= maxDepth {
-        return ArenaStepsResult { ok: true, extra: extra, steps: tagSteps, state: state };
-    };
-    argOps = [];
-    for r in refs {
-        tok = refOperandTokens(&state, r);
-        if !tok.found { return ArenaStepsResult { ok: true, extra: extra, steps: tagSteps, state: state }; };
-        argOps.push(tok.tokens);
+    if !tags.ok {
+        return failHardProofCall(extra, state);
     };
     paramCount = size(&fnInfo.params) - realSizeParamCount(&fnInfo.sizeParams);
     bindCount = if size(refs) = size(&fnInfo.params) { size(&fnInfo.params) } else { paramCount };
     if (paramCount != size(refs) && size(&fnInfo.params) != size(refs)) || paramCount < 0 || bindCount < 0 {
+        return failHardProofCall(extra, state);
+    };
+    reqClauses = contractClauses(&penv.baseArena, &extra, fnInfo.requiresNode);
+    if !reqClauses.ok {
+        return failHardProofCall(extra, state);
+    };
+    hasMandatoryPre = size(&reqClauses.items) > 0;
+    argOps = [];
+    for r in refs {
+        tok = refOperandTokens(&state, r);
+        if !tok.found {
+            if hasMandatoryPre && !(state.inCalleeEnsures && !fnInfo.isSelected) { return failHardProofCall(extra, state); };
+            return ArenaStepsResult { ok: true, extra: extra, steps: tagSteps, state: state };
+        };
+        argOps.push(tok.tokens);
+    };
+    implName0 = validatorSymbol(&penv.checkToImpl, callee);
+    maxDepth = if implName0 != callee { 2 } else { 1 };
+    if maxDepth = 1 && !state.inTemplate && state.inlineDepth = 1 && fnInfo.isSelected && !ensuresHasUserCall(penv, &extra, &fnInfo.env, fnInfo.ensuresNode) {
+        maxDepth = 2;
+    };
+    omitPost = state.inTemplate || state.inlineDepth >= maxDepth;
+    if omitPost && (!hasMandatoryPre || (state.inCalleeEnsures && !fnInfo.isSelected)) {
         return ArenaStepsResult { ok: true, extra: extra, steps: tagSteps, state: state };
+    };
+    if state.inlineDepth >= 8 {
+        return failHardProofCall(extra, state);
     };
     let bindings: HashMap<Int, List<Token>> = HashMap::new();
     for i in 0..bindCount {
@@ -276,10 +332,19 @@ fn proofCallFactsFor(penv: &ProgramEnv, extra: List<AstNode>, callee: &String, f
     required = functionContractWithDefs(penv, fnInfo.requiresNode, false, RuleState { ok: true, extra: extra, steps: tagSteps, state: deeper, env: clone(env), nextLocal: 0 });
     reqRs = required.ruleState;
     if !reqRs.ok {
-        return ArenaStepsResult { ok: false, extra: reqRs.extra, steps: [], state: withInlineDepthState(reqRs.state, savedDepth) };
+        return failHardProofCall(reqRs.extra, withInlineDepthState(reqRs.state, savedDepth));
     };
+    if hasMandatoryPre && size(&reqRs.steps) > 0 {
+        reqRs.state.hasProofCallPre = true;
+        if fnInfo.isSelected { reqRs.state.hasSelectedCallPre = true; };
+    };
+    if omitPost {
+        return ArenaStepsResult { ok: true, extra: reqRs.extra, steps: reqRs.steps, state: withInlineDepthState(reqRs.state, savedDepth) };
+    };
+    savedEns = mem::replace(&mut reqRs.state.inCalleeEnsures, true);
     promised = calleeEnsuresContractWithDefs(penv, &required.defs, fnInfo.ensuresNode, RuleState { ok: true, extra: reqRs.extra, steps: reqRs.steps, state: reqRs.state, env: env, nextLocal: 0 });
     promRs = promised.ruleState;
+    dEns = mem::replace(&mut promRs.state.inCalleeEnsures, savedEns);
     if !promRs.ok {
         return ArenaStepsResult { ok: false, extra: promRs.extra, steps: [], state: withInlineDepthState(promRs.state, savedDepth) };
     };
@@ -297,11 +362,16 @@ fn proofCallFactsFor(penv: &ProgramEnv, extra: List<AstNode>, callee: &String, f
     return ArenaStepsResult { ok: true, extra: pExtra, steps: pSteps, state: withInlineDepthState(pState, savedDepth) };
 };
 fn proofCallFacts(penv: &ProgramEnv, extra: List<AstNode>, callee: &String, refs: &List<ValueRef>, resultLocal: Int, state: BuildState) -> ArenaStepsResult ~ {
-    fi = fnTableIndex(&penv.functions, callee);
+    fiDirect = fnTableIndex(&penv.functions, callee);
+    fi = if fiDirect >= 0 { fiDirect } else { resolveProofFnIndex(penv, callee) };
     if fi < 0 || fi >= size(&penv.functions.items) {
-        return ArenaStepsResult { ok: true, extra: extra, steps: [], state: state };
+        return failHardProofCall(extra, state);
     };
-    return proofCallFactsFor(penv, extra, callee, &get(penv.functions.items, fi), refs, resultLocal, state);
+    fnInfo = &get(penv.functions.items, fi);
+    if fiDirect >= 0 {
+        return proofCallFactsFor(penv, extra, callee, fnInfo, refs, resultLocal, state);
+    };
+    return proofCallFactsFor(penv, extra, &(*fnInfo).name, fnInfo, refs, resultLocal, state);
 };
 
 // ---- Builtin & indirect calls (SelfHostedMir.hs:1073-1181, 1810-1844) ----
@@ -1374,7 +1444,7 @@ fn dynDropSlotWitness(
         sizeParams: [], typeParams: [], borrowed: [], mutBorrowed: [], fromLocals: [], fromThroughLocals: [],
         requiresNode: dReqBlk.id, ensuresNode: ensId, hasTerm: false, termNode: 0 - 1,
         specWrites: [], specMutParams: [], specFrom: [], specFromThrough: [], env: dropEnv,
-        localIds: [0, 1, 2], locals: dropLocs, loops: [], blocks: dropWitnessBlocks
+        localIds: [0, 1, 2], locals: dropLocs, loops: [], blocks: dropWitnessBlocks, isSelected: false
     };
     return WitnessResult { ok: true, fnInfo: wInfoD, extra: dReqBlk.extra };
 };
@@ -1550,7 +1620,7 @@ fn conversionWitnessFor(
             sizeParams: [], typeParams: [], borrowed: borrowed, mutBorrowed: mutations, fromLocals: fromLocalsW, fromThroughLocals: [],
             requiresNode: reqBlk.id, ensuresNode: ensBlk.id, hasTerm: false, termNode: 0 - 1,
             specWrites: specWritesW, specMutParams: specMut, specFrom: specFromW, specFromThrough: [], env: witnessEnv,
-            localIds: localIds, locals: locs, loops: [], blocks: clone(callee.blocks)
+            localIds: localIds, locals: locs, loops: [], blocks: clone(callee.blocks), isSelected: false
         };
         return WitnessResult { ok: true, fnInfo: wInfo, extra: ensBlk.extra };
     };
@@ -1576,7 +1646,7 @@ fn conversionWitnessFor(
         sizeParams: [], typeParams: [], borrowed: borrowed, mutBorrowed: mutations, fromLocals: fromLocalsW, fromThroughLocals: [],
         requiresNode: reqBlk.id, ensuresNode: ensBlk.id, hasTerm: wHasTerm, termNode: wTermNode,
         specWrites: specWritesW, specMutParams: specMut, specFrom: specFromW, specFromThrough: [], env: witnessEnv,
-        localIds: localIds, locals: locs, loops: [], blocks: blocks
+        localIds: localIds, locals: locs, loops: [], blocks: blocks, isSelected: false
     };
     return WitnessResult { ok: true, fnInfo: wInfo, extra: ensBlk.extra };
 };
@@ -2554,8 +2624,10 @@ fn directCall(
     ensClauses = contractClauses(&penv.baseArena, &vExtra2, callee.ensuresNode);
     if !ensClauses.ok { return badCallProof(vExtra2, vState2); };
     if held.hasSkippedMutHolder && size(&ensClauses.items) > 0 { return badCallProof(vExtra2, vState2); };
+    savedCallEns = mem::replace(&mut vState2.inCalleeEnsures, true);
     ensSec = contractStepsWithDefs(penv, true, &ensClauses.items, RuleState { ok: true, extra: vExtra2, steps: [], state: vState2, env: resultEnv, nextLocal: 0 });
     ensRs = ensSec.ruleState;
+    dCallEns = mem::replace(&mut ensRs.state.inCalleeEnsures, savedCallEns);
     if !ensRs.ok { return badCallProof(ensRs.extra, ensRs.state); };
     expExtra = ensRs.extra;
     expSteps = ensRs.steps;

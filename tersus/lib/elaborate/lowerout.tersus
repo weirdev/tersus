@@ -1,6 +1,7 @@
 import std::alloc { Arena };
 import std::arc { Arc };
 import std::core::storage { listReplace };
+import std::core::types { Option };
 import std::map { findEntryMap };
 import data::ast::ast { rawInvariantNode, rawPatternNode };
 import data::arena::arena { reorderArena, reorderArenaFromRoots };
@@ -96,13 +97,93 @@ fn noteFnRv(used: &mut HashSet<String>, rv: &LRv) -> Int ~ {
         LRv::PackClosure { capture: capture, thunk: thunk } => { return noteFnOp(used, thunk); },
     };
 };
-fn collectReferencedStubs(ls: &LowSt) -> HashSet<String> ~ {
+fn splitAstName(srcNodes: &List<AstNode>, pn: &List<AstNode>, pbase: Int, id: Int) -> String ~ {
+    out = String::new();
+    cur = id;
+    steps = 0;
+    while cur >= 0 && steps < 64 ~ {
+        steps = steps + 1;
+        nOpt = if cur < pbase {
+            if cur < size(srcNodes) { Option::Some { value: &get(*srcNodes, cur) } } else { Option::None }
+        } else {
+            idx = cur - pbase;
+            if idx < size(pn) { Option::Some { value: &get(*pn, idx) } } else { Option::None }
+        };
+        if nOpt is Option::Some {
+            nd = (nOpt as Option::Some).value;
+            if (*nd) is AstNode::Name {
+                nv = &((*nd) as AstNode::Name).value;
+                if (*nv) is AstName::Part {
+                    pt = (*nv) as AstName::Part;
+                    d0 = out.pushStr(&pt.text);
+                    cur = pt.tail;
+                } else { cur = 0 - 1; };
+            } else { cur = 0 - 1; };
+        } else { cur = 0 - 1; };
+    };
+    return out;
+};
+fn noteStubNameCandidate(ls: &LowSt, nm: &String, used: &mut HashSet<String>) -> Int ~ {
+    if size(&nm.bytes) = 0 { return 0; };
+    if ls.stubs.contains(nm) {
+        used.insertBorrowed(nm);
+    };
+    gi = ls.globals.lookupIndex(nm);
+    if gi >= 0 {
+        target = ls.globals.valueRefAt(gi);
+        if ls.stubs.contains(target) {
+            used.insertBorrowed(target);
+        };
+    };
+    return 0;
+};
+fn noteAstStubNames(ls: &LowSt, srcNodes: &List<AstNode>, rootId: Int, seen: &mut HashSet<Int>, stack: &mut List<Int>, used: &mut HashSet<String>) -> Int ~ {
+    if rootId < 0 || !seen.insert(rootId) { return 0; };
+    stack.push(rootId);
+    while size(stack) > 0 ~ {
+        lastIdx = size(stack) - 1;
+        cid = get(stack, lastIdx);
+        dPop = stack.pop();
+        nOpt = if cid < ls.pbase {
+            if cid >= 0 && cid < size(srcNodes) { Option::Some { value: &get(*srcNodes, cid) } } else { Option::None }
+        } else {
+            idx = cid - ls.pbase;
+            if idx >= 0 && idx < size(&ls.pn) { Option::Some { value: &get(ls.pn, idx) } } else { Option::None }
+        };
+        if nOpt is Option::Some {
+            nd = (nOpt as Option::Some).value;
+            if (*nd) is AstNode::Name {
+                nm = splitAstName(srcNodes, &ls.pn, ls.pbase, cid);
+                dNm = noteStubNameCandidate(ls, &nm, used);
+            } else {
+                for ch in nodeRefs(nd) {
+                    if ch >= 0 && seen.insert(ch) { stack.push(ch); };
+                };
+            };
+        };
+    };
+    return 0;
+};
+fn collectReferencedStubs(ls: &LowSt, srcNodes: &List<AstNode>) -> HashSet<String> ~ {
     used = HashSet::new();
+    let seenAst: HashSet<Int> = HashSet::new();
+    let stackAst: List<Int> = [];
+    hasStubs = ls.stubs.size() > 0;
     for fi in 0..ls.functions.size() {
         if fi < ls.functions.size() {
             fe = ls.functions.entryRef(fi);
             if !HashSet::contains(&ls.stubs, &(*fe).key) {
                 f = &(*fe).value;
+                if hasStubs {
+                    dReq = noteAstStubNames(ls, srcNodes, (*f).requires, &mut seenAst, &mut stackAst, &mut used);
+                    dEns = noteAstStubNames(ls, srcNodes, (*f).ensures, &mut seenAst, &mut stackAst, &mut used);
+                    dTrm = noteAstStubNames(ls, srcNodes, (*f).term, &mut seenAst, &mut stackAst, &mut used);
+                    for li in 0..size(&(*f).loops) {
+                        lp = &get((*f).loops, li);
+                        dLi = noteAstStubNames(ls, srcNodes, (*lp).inv, &mut seenAst, &mut stackAst, &mut used);
+                        dLt = noteAstStubNames(ls, srcNodes, (*lp).term, &mut seenAst, &mut stackAst, &mut used);
+                    };
+                };
                 for bi in 0..size(&(*f).blocks) {
                     if bi < size(&(*f).blocks) {
                         blk = &get((*f).blocks, bi);
@@ -116,7 +197,9 @@ fn collectReferencedStubs(ls: &LowSt) -> HashSet<String> ~ {
                                         LStmt::AssignRefUse { root: root, steps: steps, op: op } => { d1 = noteFnSteps(&mut used, steps); d2 = noteFnOp(&mut used, op); },
                                         LStmt::AssignRefListOp { root: root, steps: steps, opName: opName, ops: ops } => { d3 = noteFnSteps(&mut used, steps); d4 = noteFnOps(&mut used, ops); },
                                         LStmt::ScopeEnd { guardLocal: gl, locals: locs } => { },
-                                        LStmt::Ghost { kind: gk, env: ge, pay: gp, text: gt } => { },
+                                        LStmt::Ghost { kind: gk, env: ge, pay: gp, text: gt } => {
+                                            if hasStubs { dGp = noteAstStubNames(ls, srcNodes, gp, &mut seenAst, &mut stackAst, &mut used); };
+                                        },
                                         LStmt::Await { fut: fut, dest: dest, futTy: futTy, callee: callee, pollTy: pollTy, outTy: outTy } => { d5 = noteFnName(&mut used, callee); },
                                     };
                                 };
@@ -126,6 +209,14 @@ fn collectReferencedStubs(ls: &LowSt) -> HashSet<String> ~ {
                         dt1 = noteFnOps(&mut used, &(*blk).term.args);
                     };
                 };
+            };
+        };
+    };
+    if hasStubs {
+        for ii in 0..ls.invariants.size() {
+            if ii < ls.invariants.size() {
+                invId = *ls.invariants.valueRefAt(ii);
+                dInv = noteAstStubNames(ls, srcNodes, invId, &mut seenAst, &mut stackAst, &mut used);
             };
         };
     };
@@ -214,7 +305,7 @@ fn lowerUnitReadyWithSrc(out: &AstProgram, src: Src, table: &AstProgram, provide
     // The empty key is main, emitted separately after the named functions.
     // Prune imported stubs that are never referenced by any non-stub function or instance:
     // MirMoves only inspects stubs called by this module and strips every stub before link_merge.
-    usedStubs = collectReferencedStubs(&ls);
+    usedStubs = collectReferencedStubs(&ls, &src.nodes);
     keptStubs = HashSet::new();
     names = List::withCapacity(ls.fnKeys.size());
     for i in 0..ls.fnKeys.size() {

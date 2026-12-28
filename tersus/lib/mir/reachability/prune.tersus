@@ -7,6 +7,7 @@ import data::meta::meta { hasMirAttr };
 import data::transfer::transfer { opaqueTransferAttr };
 import data::ast::ast { AstNode, AstOptTermination, AstTermination, AstProof, AstExpression, AstValue, AstValidation, AstRule, AstStatement };
 import data::reader::reader { nodeConsPair, nodeKind, nameValue };
+import mir::abi::selected { SelectedBinding };
 import mir::full::full { FullProgram, FullFunction, FullRecord, FullBlock, rowIndex };
 import mir::full::read { noFunction };
 import mir::full::tokens { appendTokens, argEnd, constantEnd, genericParamsEnd, integerAt, interfaceEnd, intsEnd, intToken, isRefAt, isWrapperTypeTag, name, namedBoxAt, numberAt, operandEnd, namesEnd, refInnerAt, runtimeRefs, sizeEnd, sliceTokens, stepsEnd, textAt, textStrAt, typeEnd, wordIs, word, quotedAt };
@@ -559,31 +560,90 @@ fn envRowHasDeadFn(row: &List<Token>, at: Int, kept: &HashSet<String>) -> Bool ~
     };
     return false;
 };
-fn scrubEnv(row: List<Token>, kept: &HashSet<String>) -> List<Token> ~ {
-    at = envStart(&row); if at < 0 { return row; };
-    if !envRowHasDeadFn(&row, at, kept) { return row; };
-    out = [];
-    for e in envEntries(&row, at) { if !(wordIs(&e.value, 0, "const") && wordIs(&e.value, 1, "fn") && size(&e.value) > 2 && !HashSet::contains(kept, &get(e.value, 2).text)) { out.push(clone(e)); }; };
-    if at >= 0 && at < size(row) { return replaceEnvBase(&row, clone(get(&row, at)), &out); };
-    return row;
-};
-fn blockNeedsScrub(b: &FullBlock, kept: &HashSet<String>) -> Bool ~ {
-    for row in &b.lines {
-        if wordIs(row, 0, "ghost") && wordIs(row, 1, "function") {
-            ep = envEnd(row, 2);
-            if !(ep >= 0 && ep < size(row) && HashSet::contains(kept, &get(row, ep).text)) { return true; };
+fn envRowHasMissingFn(row: &List<Token>, at: Int, allFns: &HashMap<String, Int>, kept: &HashSet<String>) -> Bool ~ {
+    if at < 0 { return false; };
+    n = numberAt(row, at + 1);
+    if n <= 0 { return false; };
+    pos = at + 2;
+    for i in 0..n [{ affirm pos >= 0; }] {
+        if pos >= size(row) { return false; };
+        end = operandEnd(row, pos + 1);
+        if end < 0 { return false; };
+        if wordIs(row, pos + 1, "const") && wordIs(row, pos + 2, "fn") && pos + 3 < end && pos + 3 < size(row) {
+            tgt = &get(row, pos + 3).text;
+            if !HashMap::contains(allFns, tgt) && !HashSet::contains(kept, tgt) { return true; };
         };
-        at = envStart(row);
-        if at >= 0 && envRowHasDeadFn(row, at, kept) { return true; };
+        pos = end;
     };
     return false;
 };
-fn scrubBlockInPlace(b: FullBlock, kept: &HashSet<String>) -> FullBlock ~ {
+fn collectRowPayloadNamesInto(nodes: &List<AstNode>, row: &List<Token>, out: &mut HashSet<String>) -> Int writes(out) ~ {
+    if wordIs(row, 0, "spec") {
+        for n in payloadRefs(nodes, integerAt(row, 2).unwrapOr(0), true) { out.insertBorrowed(&n); };
+        for n in payloadRefs(nodes, integerAt(row, 4).unwrapOr(0), true) { out.insertBorrowed(&n); };
+        if !wordIs(row, 6, "none") {
+            tId = integerAt(row, 6);
+            if tId is Option::Some {
+                for n in payloadRefs(nodes, (tId as Option::Some).value, true) { out.insertBorrowed(&n); };
+            };
+        };
+        return 0;
+    };
+    if wordIs(row, 0, "loop") {
+        for n in payloadRefs(nodes, loopInvariant(row), true) { out.insertBorrowed(&n); };
+        ltId = loopTermination(row);
+        if ltId is Option::Some {
+            for n in payloadRefs(nodes, (ltId as Option::Some).value, true) { out.insertBorrowed(&n); };
+        };
+        return 0;
+    };
+    if wordIs(row, 0, "ghost") && (wordIs(row, 1, "validation") || wordIs(row, 1, "axiom") || wordIs(row, 1, "proof")) {
+        for n in payloadRefs(nodes, integerAt(row, envEnd(row, 2)).unwrapOr(0), true) { out.insertBorrowed(&n); };
+        return 0;
+    };
+    return 0;
+};
+fn collectRowPayloadNames(nodes: &List<AstNode>, row: &List<Token>) -> HashSet<String> ~ {
+    let out: HashSet<String> = HashSet::new();
+    d0 = collectRowPayloadNamesInto(nodes, row, &mut out);
+    return out;
+};
+fn scrubEnvWithPayload(row: List<Token>, payloadRow: &List<Token>, arena: &List<AstNode>, allFns: &HashMap<String, Int>, keptTargets: &HashSet<String>) -> List<Token> ~ {
+    at = envStart(&row); if at < 0 { return row; };
+    if !envRowHasDeadFn(&row, at, keptTargets) { return row; };
+    hasMissing = envRowHasMissingFn(&row, at, allFns, keptTargets);
+    let usedNames: HashSet<String> = if hasMissing { collectRowPayloadNames(arena, payloadRow) } else { HashSet::new() };
+    out = [];
+    for e in envEntries(&row, at) {
+        keepEntry = true;
+        if wordIs(&e.value, 0, "const") && wordIs(&e.value, 1, "fn") && size(&e.value) > 2 {
+            tgt = &get(e.value, 2).text;
+            if !HashSet::contains(keptTargets, tgt) {
+                keepEntry = hasMissing && !HashMap::contains(allFns, tgt) && HashSet::contains(&usedNames, &e.name);
+            };
+        };
+        if keepEntry { out.push(clone(e)); };
+    };
+    if at >= 0 && at < size(row) { return replaceEnvBase(&row, clone(get(&row, at)), &out); };
+    return row;
+};
+fn blockNeedsScrub(b: &FullBlock, keptFns: &HashSet<String>, keptTargets: &HashSet<String>) -> Bool ~ {
+    for row in &b.lines {
+        if wordIs(row, 0, "ghost") && wordIs(row, 1, "function") {
+            ep = envEnd(row, 2);
+            if !(ep >= 0 && ep < size(row) && HashSet::contains(keptFns, &get(row, ep).text)) { return true; };
+        };
+        at = envStart(row);
+        if at >= 0 && envRowHasDeadFn(row, at, keptTargets) { return true; };
+    };
+    return false;
+};
+fn scrubBlockInPlace(b: FullBlock, arena: &List<AstNode>, allFns: &HashMap<String, Int>, keptFns: &HashSet<String>, keptTargets: &HashSet<String>) -> FullBlock ~ {
     hasDrop = false;
     for row in &b.lines {
         if wordIs(row, 0, "ghost") && wordIs(row, 1, "function") {
             ep = envEnd(row, 2);
-            if !(ep >= 0 && ep < size(row) && HashSet::contains(kept, &get(row, ep).text)) { hasDrop = true; };
+            if !(ep >= 0 && ep < size(row) && HashSet::contains(keptFns, &get(row, ep).text)) { hasDrop = true; };
         };
     };
     if !hasDrop {
@@ -591,10 +651,11 @@ fn scrubBlockInPlace(b: FullBlock, kept: &HashSet<String>) -> FullBlock ~ {
         nLines = size(&lines);
         for i in 0..nLines [{ affirm size(lines) = nLines; }] {
             at = envStart(get(&lines, i));
-            if at >= 0 && envRowHasDeadFn(get(&lines, i), at, kept) {
+            if at >= 0 && envRowHasDeadFn(get(&lines, i), at, keptTargets) {
                 (lines2, row) = listReplace(lines, i, []);
                 lines = lines2;
-                lines.set(i, scrubEnv(row, kept));
+                let payload: List<Token> = if envRowHasMissingFn(&row, at, allFns, keptTargets) { clone(row) } else { [] };
+                lines.set(i, scrubEnvWithPayload(row, &payload, arena, allFns, keptTargets));
             };
         };
         b.lines = lines;
@@ -608,9 +669,17 @@ fn scrubBlockInPlace(b: FullBlock, kept: &HashSet<String>) -> FullBlock ~ {
         keep = true;
         if wordIs(&row, 0, "ghost") && wordIs(&row, 1, "function") {
             ep = envEnd(&row, 2);
-            keep = ep >= 0 && ep < size(&row) && HashSet::contains(kept, &get(row, ep).text);
+            keep = ep >= 0 && ep < size(&row) && HashSet::contains(keptFns, &get(row, ep).text);
         };
-        if keep { rev.push(scrubEnv(row, kept)); };
+        if keep {
+            at = envStart(&row);
+            if at >= 0 && envRowHasDeadFn(&row, at, keptTargets) {
+                let payload: List<Token> = if envRowHasMissingFn(&row, at, allFns, keptTargets) { clone(row) } else { [] };
+                rev.push(scrubEnvWithPayload(row, &payload, arena, allFns, keptTargets));
+            } else {
+                rev.push(row);
+            };
+        };
     };
     rows = List::withCapacity(size(&rev));
     while size(&rev) > 0 [{ affirm size(rev) >= 0; }] shrinks size(rev) {
@@ -621,20 +690,21 @@ fn scrubBlockInPlace(b: FullBlock, kept: &HashSet<String>) -> FullBlock ~ {
     b.lines = rows;
     return b;
 };
-fn scrubFunction(f: FullFunction, allFns: &HashMap<String, Int>, kept: &HashSet<String>) -> FullFunction ~ {
+fn scrubFunctionWithSelected(f: FullFunction, arena: &List<AstNode>, allFns: &HashMap<String, Int>, keptFns: &HashSet<String>, keptTargets: &HashSet<String>) -> FullFunction ~ {
     origEnv = mem::replace(&mut f.env, []);
-    env = scrubEnv(origEnv, kept);
+    env = scrubEnvWithPayload(origEnv, &f.spec, arena, allFns, keptTargets);
     f.env = env;
     loops = mem::replace(&mut f.loops, []);
     nLoops = size(&loops);
     for li in 0..nLoops [{ affirm size(loops) = nLoops; }] {
         lpRef = &get(loops, li);
         at = envStart(&(*lpRef).tokens);
-        if at >= 0 && envRowHasDeadFn(&(*lpRef).tokens, at, kept) {
+        if at >= 0 && envRowHasDeadFn(&(*lpRef).tokens, at, keptTargets) {
             (loops2, r) = listReplace(loops, li, FullRecord { name: String::new(), defId: 0 - 1, tokens: [] });
             loops = loops2;
             origToks = mem::replace(&mut r.tokens, []);
-            r.tokens = scrubEnv(origToks, kept);
+            let payload: List<Token> = if envRowHasMissingFn(&origToks, at, allFns, keptTargets) { clone(origToks) } else { [] };
+            r.tokens = scrubEnvWithPayload(origToks, &payload, arena, allFns, keptTargets);
             r.defId = 0 - 1;
             loops.set(li, r);
         };
@@ -643,31 +713,31 @@ fn scrubFunction(f: FullFunction, allFns: &HashMap<String, Int>, kept: &HashSet<
     blocks = mem::replace(&mut f.blocks, []);
     nBlocks = size(&blocks);
     for bi in 0..nBlocks [{ affirm size(blocks) = nBlocks; }] {
-        if blockNeedsScrub(get(&blocks, bi), kept) {
+        if blockNeedsScrub(get(&blocks, bi), keptFns, keptTargets) {
             (blocks2, blk) = listReplace(blocks, bi, FullBlock { id: 0, lines: [] });
             blocks = blocks2;
-            blocks.set(bi, scrubBlockInPlace(blk, kept));
+            blocks.set(bi, scrubBlockInPlace(blk, arena, allFns, keptFns, keptTargets));
         };
     };
     f.blocks = blocks;
     if f.meta.hasDispatch && size(&f.meta.dispatchTargets) > 0 {
         anyDrop = false;
-        for t in &f.meta.dispatchTargets { if HashMap::contains(allFns, t) && !HashSet::contains(kept, t) { anyDrop = true; }; };
+        for t in &f.meta.dispatchTargets { if HashMap::contains(allFns, t) && !HashSet::contains(keptFns, t) { anyDrop = true; }; };
         if anyDrop {
             dt = [];
-            for t in &f.meta.dispatchTargets { if !HashMap::contains(allFns, t) || HashSet::contains(kept, t) { dt.push(clone(t)); }; };
+            for t in &f.meta.dispatchTargets { if !HashMap::contains(allFns, t) || HashSet::contains(keptFns, t) { dt.push(clone(t)); }; };
             f.meta.dispatchTargets = dt;
         };
     };
     return f;
 };
-fn keptFunctionsOwned(origFns: List<FullFunction>, allFns: &HashMap<String, Int>, kept: &HashSet<String>) -> List<FullFunction> ~ {
+fn keptFunctionsOwnedWithSelected(origFns: List<FullFunction>, arena: &List<AstNode>, allFns: &HashMap<String, Int>, keptFns: &HashSet<String>, keptTargets: &HashSet<String>) -> List<FullFunction> ~ {
     rev = List::withCapacity(size(&origFns));
     while size(&origFns) > 0 [{ affirm size(origFns) >= 0; }] shrinks size(origFns) {
         (orig2, f) = listPopValue(origFns);
         origFns = orig2;
-        if size(&f.header) > 1 && HashSet::contains(kept, &get(f.header, 1).text) {
-            rev.push(scrubFunction(f, allFns, kept));
+        if size(&f.header) > 1 && HashSet::contains(keptFns, &get(f.header, 1).text) {
+            rev.push(scrubFunctionWithSelected(f, arena, allFns, keptFns, keptTargets));
         };
     };
     out = List::withCapacity(size(&rev));
@@ -677,6 +747,120 @@ fn keptFunctionsOwned(origFns: List<FullFunction>, allFns: &HashMap<String, Int>
         out.push(f);
     };
     return out;
+};
+fn recordSelectedFromNames(
+    names: &HashSet<String>,
+    row: &List<Token>,
+    shared: &List<List<Token>>,
+    selSet: &HashSet<String>,
+    used: &mut HashSet<String>
+) -> Int writes(used) ~ {
+    for i in 0..names.size() {
+        if i < names.size() {
+            nm = names.elementRef(i);
+            if HashSet::contains(selSet, nm) { used.insertBorrowed(nm); };
+        };
+    };
+    at = envStart(row);
+    if at >= 0 {
+        for e in envEntries(row, at) {
+            if HashSet::contains(names, &e.name) && wordIs(&e.value, 0, "const") && wordIs(&e.value, 1, "fn") && size(&e.value) > 2 {
+                tgt = textStrAt(&e.value, 2);
+                if selSet.contains(&tgt) { used.insert(tgt.toString()); };
+            };
+        };
+        if !wordIs(row, at, "none") {
+            sidOpt = integerAt(row, at);
+            if sidOpt is Option::Some {
+                sid = (sidOpt as Option::Some).value;
+                if sid >= 0 && sid < size(shared) {
+                    for e in envEntries(get(shared, sid), 0) {
+                        if HashSet::contains(names, &e.name) && wordIs(&e.value, 0, "const") && wordIs(&e.value, 1, "fn") && size(&e.value) > 2 {
+                            tgt = textStrAt(&e.value, 2);
+                            if selSet.contains(&tgt) { used.insert(tgt.toString()); };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return 0;
+};
+fn collectFnUsedSelected(
+    f: &FullFunction,
+    arena: &List<AstNode>,
+    shared: &List<List<Token>>,
+    selSet: &HashSet<String>,
+    used: &mut HashSet<String>,
+    danglingSharedNames: &mut HashSet<String>,
+    needDangling: Bool
+) -> Int writes(used, danglingSharedNames) ~ {
+    hasSel = selSet.size() > 0;
+    if hasSel {
+        specNames = collectRowPayloadNames(arena, &f.spec);
+        if needDangling {
+            for i in 0..specNames.size() { if i < specNames.size() { danglingSharedNames.insertBorrowed(specNames.elementRef(i)); }; };
+        };
+        d0 = recordSelectedFromNames(&specNames, &f.env, shared, selSet, used);
+    } else if needDangling {
+        d0 = collectRowPayloadNamesInto(arena, &f.spec, danglingSharedNames);
+    };
+    for li in 0..size(&f.loops) {
+        lp = &get(f.loops, li);
+        if hasSel {
+            lpNames = collectRowPayloadNames(arena, &(*lp).tokens);
+            if needDangling {
+                for i in 0..lpNames.size() { if i < lpNames.size() { danglingSharedNames.insertBorrowed(lpNames.elementRef(i)); }; };
+            };
+            d1 = recordSelectedFromNames(&lpNames, &(*lp).tokens, shared, selSet, used);
+        } else if needDangling {
+            d1 = collectRowPayloadNamesInto(arena, &(*lp).tokens, danglingSharedNames);
+        };
+    };
+    for bi in 0..size(&f.blocks) {
+        b = &get(f.blocks, bi);
+        for ri in 0..size(&(*b).lines) {
+            row = &get((*b).lines, ri);
+            if wordIs(row, 0, "ghost") {
+                if wordIs(row, 1, "validation") || wordIs(row, 1, "axiom") || wordIs(row, 1, "proof") {
+                    if hasSel {
+                        gNames = collectRowPayloadNames(arena, row);
+                        if needDangling {
+                            for i in 0..gNames.size() { if i < gNames.size() { danglingSharedNames.insertBorrowed(gNames.elementRef(i)); }; };
+                        };
+                        d2 = recordSelectedFromNames(&gNames, row, shared, selSet, used);
+                    } else if needDangling {
+                        d2 = collectRowPayloadNamesInto(arena, row, danglingSharedNames);
+                    };
+                };
+            } else if hasSel {
+                if wordIs(row, 0, "assign") || wordIs(row, 0, "peek") || wordIs(row, 0, "assignref") || wordIs(row, 0, "call") || wordIs(row, 0, "switch") {
+                    for rn in runtimeRefs(row) {
+                        if HashSet::contains(selSet, &rn) { used.insertBorrowed(&rn); };
+                    };
+                };
+            };
+        };
+    };
+    return 0;
+};
+fn programUsedSelectedNames(p: &FullProgram) -> HashSet<String> ~ {
+    let used: HashSet<String> = HashSet::new();
+    if size(&p.selected) = 0 { return used; };
+    let selSet: HashSet<String> = HashSet::new();
+    for s in &p.selected { selSet.insertBorrowed(&s.declaration); };
+    let unusedDangling: HashSet<String> = HashSet::new();
+    d0 = collectFnUsedSelected(&p.entry, &p.arena, &p.shared, &selSet, &mut used, &mut unusedDangling, false);
+    for fi in 0..size(&p.functions) {
+        d1 = collectFnUsedSelected(&get(p.functions, fi), &p.arena, &p.shared, &selSet, &mut used, &mut unusedDangling, false);
+    };
+    for inv in &p.invariants {
+        refs = payloadRefs(&p.arena, integerAt(&inv.tokens, 2).unwrapOr(0), true);
+        for rn in &refs {
+            if HashSet::contains(&selSet, rn) { used.insertBorrowed(rn); };
+        };
+    };
+    return used;
 };
 struct TypeText { pub text: String, pub end: Int };
 impl Clone for TypeText { };
@@ -1291,6 +1475,60 @@ fn liveRoots(p: &FullProgram) -> LiveRoots ~ {
     idx = buildReachIndex(p);
     return liveRootsWith(p, &idx);
 };
+struct PruneSelectedOut {
+    pub usedSel: HashSet<String>,
+    pub livePayloadNames: HashSet<String>
+};
+fn scrubSharedTables(origShared: List<List<Token>>, allFns: &HashMap<String, Int>, keptTargets: &HashSet<String>, livePayloadNames: &HashSet<String>, needDangling: Bool) -> List<List<Token>> ~ {
+    nShared = size(&origShared);
+    for si in 0..nShared [{ affirm size(origShared) = nShared; }] {
+        if envRowHasDeadFn(get(&origShared, si), 0, keptTargets) {
+            kept = [];
+            for e in envEntries(get(&origShared, si), 0) {
+                keepEntry = true;
+                if wordIs(&e.value, 0, "const") && wordIs(&e.value, 1, "fn") && size(&e.value) > 2 {
+                    tgt = &get(e.value, 2).text;
+                    if !HashSet::contains(keptTargets, tgt) {
+                        keepEntry = needDangling && !HashMap::contains(allFns, tgt) && HashSet::contains(livePayloadNames, &e.name);
+                    };
+                };
+                if keepEntry { kept.push(clone(e)); };
+            };
+            origShared.set(si, envTokens(&kept));
+        };
+    };
+    return origShared;
+};
+fn sharedTablesHaveMissingFn(shared: &List<List<Token>>, allFns: &HashMap<String, Int>, kept: &HashSet<String>) -> Bool ~ {
+    for table in shared {
+        if envRowHasMissingFn(table, 0, allFns, kept) { return true; };
+    };
+    return false;
+};
+fn collectPruneSelected(p: &FullProgram, fns: &HashSet<String>, invariants: &List<FullRecord>, needDangling: Bool) -> PruneSelectedOut ~ {
+    let selSet: HashSet<String> = HashSet::new();
+    for s in &p.selected { selSet.insertBorrowed(&s.declaration); };
+    let usedSel: HashSet<String> = HashSet::new();
+    let livePayloadNames: HashSet<String> = HashSet::new();
+    if selSet.size() = 0 && !needDangling {
+        return PruneSelectedOut { usedSel: usedSel, livePayloadNames: livePayloadNames };
+    };
+    dU0 = collectFnUsedSelected(&p.entry, &p.arena, &p.shared, &selSet, &mut usedSel, &mut livePayloadNames, needDangling);
+    for fi in 0..size(&p.functions) {
+        f = &get(p.functions, fi);
+        if size(&(*f).header) > 1 && HashSet::contains(fns, &get((*f).header, 1).text) {
+            dU1 = collectFnUsedSelected(f, &p.arena, &p.shared, &selSet, &mut usedSel, &mut livePayloadNames, needDangling);
+        };
+    };
+    for inv in invariants {
+        refs = payloadRefs(&p.arena, integerAt(&inv.tokens, 2).unwrapOr(0), true);
+        for rn in &refs {
+            if needDangling { livePayloadNames.insertBorrowed(rn); };
+            if HashSet::contains(&selSet, rn) { usedSel.insertBorrowed(rn); };
+        };
+    };
+    return PruneSelectedOut { usedSel: usedSel, livePayloadNames: livePayloadNames };
+};
 fn pruneProgramWithRoots(p: FullProgram, extraFnRoots: &HashSet<String>, extraTypeRoots: &HashSet<String>, includeExports: Bool) -> FullProgram ~ {
     idx = buildReachIndex(&p);
     live = liveRootsWithExtra(&p, &idx, extraFnRoots, extraTypeRoots, includeExports, true); fns = live.functions; types = live.types;
@@ -1303,8 +1541,6 @@ fn pruneProgramWithRoots(p: FullProgram, extraFnRoots: &HashSet<String>, extraTy
             else { baseTypes.insertBorrowed(ty); };
         };
     };
-    origFns = mem::replace(&mut p.functions, []);
-    functions = keptFunctionsOwned(origFns, &idx.fns, &fns);
     origTypes = mem::replace(&mut p.types, []);
     revDecls = List::withCapacity(size(&origTypes));
     while size(&origTypes) > 0 [{ affirm size(origTypes) >= 0; }] shrinks size(origTypes) {
@@ -1331,17 +1567,30 @@ fn pruneProgramWithRoots(p: FullProgram, extraFnRoots: &HashSet<String>, extraTy
         revInvs = revInvs2;
         invariants.push(r);
     };
-    shared = [];
-    for table in &p.shared {
-        kept = []; for e in envEntries(table, 0) { if !(wordIs(&e.value, 0, "const") && wordIs(&e.value, 1, "fn") && size(&e.value) > 2 && !HashSet::contains(&fns, &get(e.value, 2).text)) { kept.push(clone(e)); }; };
-        shared.push(envTokens(&kept));
+    needDangling = sharedTablesHaveMissingFn(&p.shared, &idx.fns, &fns);
+    ps = collectPruneSelected(&p, &fns, &invariants, needDangling);
+    hasUsedSel = ps.usedSel.size() > 0;
+    let keptTargetsOwned: HashSet<String> = if hasUsedSel { clone(fns) } else { HashSet::new() };
+    if hasUsedSel {
+        for i in 0..ps.usedSel.size() {
+            if i < ps.usedSel.size() { keptTargetsOwned.insertBorrowed(ps.usedSel.elementRef(i)); };
+        };
     };
-    p.shared = shared;
+    keptTargets = if hasUsedSel { &keptTargetsOwned } else { &fns };
+    origFns = mem::replace(&mut p.functions, []);
+    functions = keptFunctionsOwnedWithSelected(origFns, &p.arena, &idx.fns, &fns, keptTargets);
+    let keptSelected: List<SelectedBinding> = [];
+    for s in &p.selected {
+        if HashSet::contains(&ps.usedSel, &s.declaration) { keptSelected.push(clone(s)); };
+    };
+    origShared = mem::replace(&mut p.shared, []);
+    p.shared = scrubSharedTables(origShared, &idx.fns, keptTargets, &ps.livePayloadNames, needDangling);
     p.functions = functions;
     p.types = decls;
     p.invariants = invariants;
+    p.selected = keptSelected;
     ent = mem::replace(&mut p.entry, noFunction());
-    p.entry = scrubFunction(ent, &idx.fns, &fns);
+    p.entry = scrubFunctionWithSelected(ent, &p.arena, &idx.fns, &fns, keptTargets);
     return p;
 };
 fn pruneProgram(p: FullProgram) -> FullProgram ~ {

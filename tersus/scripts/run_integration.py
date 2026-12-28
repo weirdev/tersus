@@ -138,6 +138,7 @@ def manifest(compiler):
                 native('parser_unicode', ('data', 'parser'), entry_finish=True),
                 native('elf_audit_test', ('compiler',), entry_finish=True),
                 native('native_interfaces', mir, checked=False, entry_finish=True),
+                native('selected_imports', mir, checked=False, entry_finish=True),
             ]),
             Lane(2, [
                 Suite('check-alloc', ['python3', 'scripts/perf_guard.py', 'check-alloc', compiler]),

@@ -15,35 +15,172 @@ import data::ast::ast {
     AstSignature, AstValidation
 };
 import data::codec::codec { Lifetime, Token, Type, wordKindName };
-import data::defs::defs { DefEntry, DefKind };
+import data::defs::defs { DefEntry, DefKind, LangItem, defIsFnTrait, defNameByLangItem, defTrait, parseRegionAllocCall };
 import data::meta::meta { FnKind, LocalKind };
 import data::reader::reader { parseAstLines };
 import mir::abi::nativecalls { NativeCallShape, NativeMode, NativeParam, NativePass, NativeValueShape, nativeCallShape };
-import mir::encode::analysis { intListHas };
+import mir::abi::selected { SelectedImport, SelectedParam, SelectedParamBinding };
+import mir::encode::analysis { WorldReaderNode, closeWorldReaders, functionsNamed, intListHas, readsStatement };
 import mir::encode::contracts {
     RuleState, applyEntryContractDefs, calleeEnsuresContractWithDefs, exportContractDefs,
     functionContractWithDefs, functionRequiresContractWithDefs
 };
-import mir::encode::types { ruleProgramEnv };
+import mir::encode::types { baseNameOf, ruleProgramEnv };
 import mir::encode::wire { ProofRule, bindSplitLocal, bindSplitOldLocal, emptyBuildWithLocals, ownSplitEnv, parseFnInfo };
 import mir::full::full { FullFunction, FullProgram, fnIndex };
 import mir::full::records { EnvEntry, entryAt };
-import mir::full::tokens { intToken, integerAt, textStrAt, word, wordIs };
+import mir::full::tokens { intToken, integerAt, textAt, textStrAt, word, wordIs };
 import mir::reader::reader { headerAt, localDeclAt };
 
-struct NativeProjectionUnit { unit: ElaboratedUnit };
+struct NativeProjectionUnit {
+    unit: ElaboratedUnit,
+    worldReaders: HashSet<String>,
+    inputReaders: HashSet<String>
+};
 
-fn loadNativeProjectionUnit(w: &Worker, request: &String, pkg: &Str<'static>, modu: &Str<'static>) -> Result<NativeProjectionUnit, String> ~ {
+fn computeUnitGraphReaders(
+    units: &List<ElaboratedUnit>,
+    selected: &List<SelectedImport>,
+    includeAlloc: Bool
+) -> HashSet<String> ~ {
+    let instanceTargets: HashMap<String, String> = HashMap::new();
+    let boundCalls: HashSet<String> = HashSet::new();
+    let fnNames: HashSet<String> = HashSet::new();
+    let known: HashSet<String> = HashSet::new();
+    allocTraitName = String::new();
+    for s in selected {
+        fnNames.insert(clone(s.declaration));
+        if (includeAlloc && s.readsWorld) || (!includeAlloc && s.readsInput) {
+            known.insert(clone(s.declaration));
+        };
+    };
+    // Pass 1: pre-collect all defined function names, instance targets, BoundCall defs, and Allocator trait name.
+    for u in units {
+        p = &u.program;
+        if size(&allocTraitName.bytes) = 0 {
+            at = defNameByLangItem(&(*p).defs, LangItem::Allocator);
+            if size(&at.bytes) > 0 { allocTraitName = at; };
+        };
+        for rec in &(*p).instances {
+            if wordIs(&rec.tokens, 0, "instance") && size(&rec.tokens) >= 3 {
+                instanceTargets.insertIfAbsent(clone(rec.name), textAt(&rec.tokens, 2));
+            };
+        };
+        for di in 0..size(&(*p).defs) {
+            d = &get((*p).defs, di);
+            if (*d).kind = DefKind::BoundCall && size(&(*d).canonicalName.bytes) > 0 {
+                boundCalls.insert(clone((*d).canonicalName));
+            };
+        };
+        for fi in 0..size(&(*p).functions) {
+            f = &get((*p).functions, fi);
+            if size(&(*f).header) > 1 {
+                fname = textAt(&(*f).header, 1);
+                if !trailerHas(p, "stubs", &fname) { fnNames.insert(fname); };
+            };
+        };
+    };
+    // Pass 2: classify direct readers (failing closed on externs, unknown dispatch, BoundCall, and unresolved callees).
+    let seenFns: HashSet<String> = HashSet::new();
+    let nodes: List<WorldReaderNode> = [];
+    for u in units {
+        p = &u.program;
+        for fi in 0..size(&(*p).functions) {
+            f = &get((*p).functions, fi);
+            if size(&(*f).header) > 1 {
+                fname = textAt(&(*f).header, 1);
+                if !trailerHas(p, "stubs", &fname) && !seenFns.contains(&fname) {
+                    seenFns.insert(clone(fname));
+                    info = parseFnInfo(f);
+                    direct = false;
+                    if info.meta.kind = FnKind::ExternFn || info.meta.hasExtern {
+                        direct = true;
+                    } else if info.meta.kind = FnKind::TraitStub {
+                        if defIsFnTrait(&(*p).defs, defTrait(&(*p).defs, info.meta.defId)) || !info.meta.hasDispatch {
+                            direct = true;
+                        } else {
+                            for target in &info.meta.dispatchTargets {
+                                if !fnNames.contains(target) { direct = true; };
+                            };
+                        };
+                    };
+                    if !direct {
+                        for blk in &info.blocks {
+                            n = size(&blk.lines);
+                            if n > 0 {
+                                term = get(&blk.lines, n - 1);
+                                if wordIs(term, 0, "call") && !(wordIs(term, 1, "const") && wordIs(term, 2, "fn")) {
+                                    direct = true;
+                                };
+                                if !direct {
+                                    for li in 0..n - 1 {
+                                        if readsStatement(includeAlloc, get(&blk.lines, li)) { direct = true; };
+                                    };
+                                };
+                            };
+                        };
+                    };
+                    let deps: List<String> = [];
+                    if !direct {
+                        rawDeps = functionsNamed(&info);
+                        for dep in &rawDeps {
+                            if parseRegionAllocCall(&allocTraitName, dep).ok {
+                                if includeAlloc { direct = true; };
+                            } else if boundCalls.contains(dep) {
+                                direct = true;
+                            } else {
+                                deps.push(clone(dep));
+                                itIdx = instanceTargets.lookupIndex(dep);
+                                resolved = if itIdx >= 0 { clone(*instanceTargets.valueRefAt(itIdx)) } else { clone(dep) };
+                                if itIdx >= 0 { deps.push(clone(resolved)); };
+                                bn = baseNameOf(&resolved);
+                                if bn != resolved { deps.push(clone(bn)); };
+                                if !fnNames.contains(dep) && !fnNames.contains(&resolved) && !fnNames.contains(&bn) {
+                                    direct = true;
+                                };
+                            };
+                        };
+                        for dt in &info.meta.dispatchTargets {
+                            deps.push(clone(dt));
+                            if !fnNames.contains(dt) { direct = true; };
+                        };
+                    };
+                    if direct {
+                        known.insert(fname);
+                    } else {
+                        nodes.push(WorldReaderNode { name: fname, deps: deps });
+                    };
+                };
+            };
+        };
+    };
+    return closeWorldReaders(known, &nodes);
+};
+
+fn loadNativeProjectionUnitWithSelected<'a, 'b>(
+    w: &Worker,
+    request: &String,
+    pkg: &Str<'a>,
+    modu: &Str<'b>,
+    selected: &List<SelectedImport>
+) -> Result<NativeProjectionUnit, String> ~ {
     reply = callF0Worker(w, request);
     if !reply.ok || reply.code != 0 { return Result::Err { error: reply.stderr }; };
     parsed = parsePackageReplyTextWithIface(&reply.stdout, true);
     if !parsed.ok { return Result::Err { error: parsed.error }; };
+    wr = computeUnitGraphReaders(&parsed.units, selected, true);
+    ir = computeUnitGraphReaders(&parsed.units, selected, false);
     for unit in &parsed.units {
         if unit.pkg.eqStr(pkg) && unit.sub.eqStr(modu) {
-            return Result::Ok { value: NativeProjectionUnit { unit: clone(unit) } };
+            return Result::Ok { value: NativeProjectionUnit { unit: clone(unit), worldReaders: wr, inputReaders: ir } };
         };
     };
     return Result::Err { error: String::fromStr("native interface: F0 did not return the selected unit") };
+};
+
+fn loadNativeProjectionUnit<'a, 'b>(w: &Worker, request: &String, pkg: &Str<'a>, modu: &Str<'b>) -> Result<NativeProjectionUnit, String> ~ {
+    let emptySel: List<SelectedImport> = [];
+    return loadNativeProjectionUnitWithSelected(w, request, pkg, modu, &emptySel);
 };
 
 struct CheckedParam { pub local: Int, pub name: String, pub ty: Type, pub mode: NativeMode };
@@ -59,6 +196,8 @@ struct CheckedInterface {
     pub requiresNode: Int,
     pub ensuresNode: Int,
     pub terminationNode: Int,
+    pub readsWorld: Bool,
+    pub readsInput: Bool,
 };
 struct NativeInterface { pub declaration: String, pub symbol: String, pub runtime: String, pub shape: NativeCallShape };
 struct ImportExpectation { pub declaration: String, pub contractFingerprint: String, pub nativeFingerprint: String };
@@ -541,6 +680,11 @@ fn checkedContractData(c: &CheckedInterface) -> Result<CheckedContractData, Stri
     if termRes is Result::Err { return Result::Err { error: (termRes as Result::Err).error }; };
     if (termRes as Result::Ok).value { atom(&mut bytes, "may-diverge"); }
     else { atom(&mut bytes, "terminates"); };
+    if c.readsInput && !c.readsWorld {
+        return ifaceErr("input reader must also be a world reader");
+    };
+    atom(&mut bytes, if c.readsWorld { "reads-world" } else { "no-world-read" });
+    atom(&mut bytes, if c.readsInput { "reads-input" } else { "no-input-read" });
 
     if size(&c.bindings) != n { return ifaceErr("parameter binding count mismatch"); };
     let seenSlots: HashSet<Int> = HashSet::new();
@@ -864,6 +1008,8 @@ fn projectNativeInterface(input: &NativeProjectionUnit, declaration: &String, sy
         requiresNode: req,
         ensuresNode: ens,
         terminationNode: term,
+        readsWorld: input.worldReaders.contains(declaration),
+        readsInput: input.inputReaders.contains(declaration),
     };
 
     srcCheck = verifySourceEntryCorrespondenceWithBytes(&source, d, &checked, &rawPreVal.bytes);
@@ -880,4 +1026,29 @@ fn projectNativeInterface(input: &NativeProjectionUnit, declaration: &String, sy
     if size(&digest.bytes) != 64 || size(&abi.bytes) != 64 { return unsupported("could not hash interface"); };
     expectation = ImportExpectation { declaration: clone(*declaration), contractFingerprint: digest, nativeFingerprint: abi };
     return Result::Ok { value: ProjectedInterface { checked: checked, native: native, expectation: expectation } };
+};
+
+fn toSelectedImport(c: &CheckedInterface) -> SelectedImport ~ {
+    let ps: List<SelectedParam> = [];
+    for p in &c.params {
+        ps.push(SelectedParam { local: p.local, name: clone(p.name), ty: clone(p.ty), mode: cloneMode(&p.mode) });
+    };
+    let bs: List<SelectedParamBinding> = [];
+    for b in &c.bindings {
+        bs.push(SelectedParamBinding { name: clone(b.name), param: b.param });
+    };
+    return SelectedImport {
+        declaration: clone(c.declaration),
+        params: ps,
+        result: clone(c.result),
+        from: clone(c.from),
+        writes: clone(c.writes),
+        bindings: bs,
+        arena: clone(c.arena),
+        requiresNode: c.requiresNode,
+        ensuresNode: c.ensuresNode,
+        terminationNode: c.terminationNode,
+        readsWorld: c.readsWorld,
+        readsInput: c.readsInput
+    };
 };
