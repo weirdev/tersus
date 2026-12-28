@@ -186,6 +186,7 @@ def manifest(compiler):
             Lane(2, [
                 native('cache_and_seed_refusal', ('compiler',), entry_finish=True),
                 python('failure_stages'),
+                python('repr_c'),
                 python('test_reports'),
                 native('test_schedule', ('testrun',)),
                 Suite('test_weights', ['python3', 'tests/integration/test_weights.py']),

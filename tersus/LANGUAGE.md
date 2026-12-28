@@ -116,12 +116,14 @@ Each attribute has one of three forms:
 - `@name("string")` — attribute with a string literal argument
 - `@name(ident)` — attribute with an identifier argument
 
-Attributes are rejected on non-declaration statements (such as assignments or `return`) and are preserved through the AST, exported module interfaces, and `DefTable`.
+Attributes are rejected on non-declaration statements (such as assignments or `return`) and on an associated `const` of an `impl`, and are preserved through the AST, exported module interfaces, and `DefTable`.
 
 **Codegen & linkage attributes.** On functions, the compiler recognizes:
 - `@cold` and `@noinline` (plus `@inline`, `@inline(always)`, `@inline(never)`): preserved through monomorphization and generic copying (`FnMeta.attrs`), respected by the MIR small-function inliner (`lib/mir/opt/inline.tersus`), and emitted as LLVM function attributes (`cold`, `noinline`, `inlinehint`, `alwaysinline`).
 - `@export` and `@export("c_name")`: preserves the function as a root across reachability pruning (`lib/mir/reachability/prune.tersus`, used directly to discover freestanding `std::sys::runtime` entry points for validation and `runtime.ll` emission), prevents interprocedural parameter range narrowing (`lib/mir/opt/arith.tersus`) and read-only borrow promotion (`lib/mir/opt/inline.tersus`), and emits external (`define`) LLVM linkage instead of `define hidden` (or `define internal` in `runtime-unit` mode). Bare `@export` exports under the function's mangled symbol in normal units and internalizes it in `runtime-unit` mode; `@export("c_name")` takes a non-empty string symbol name and exports directly under `@c_name` with external linkage even in `runtime-unit` mode (eliminating hand-written LLVM IR forwarding thunks for signature-matching freestanding runtime entry points in `lib/std/sys/runtime.tersus`). Non-string or empty `@export(...)` arguments are rejected during elaboration.
 - `@runtimeProvided`: takes no arguments, requires a companion named `@export("c_name")` attribute, and is reserved strictly for `std::sys::runtime` from the installed `--std-root` (enforced both during elaboration in `lib/elaborate/check.tersus` and fail-closed against `DefTable` ownership in `lib/mir/emit/assembly.tersus`; a user package shadowing `std` via a local `std/` directory or `--package-root std=...` cannot claim it). In `runtime-unit` emission (`runtime.ll`), `@runtimeProvided` functions are defined normally under their exported symbol (`@tersus_*` or `@__tersus_rt_*`); in normal program units that import `std::sys::runtime`, their bodies are omitted and replaced by external declarations so callers and function-pointer references link cleanly against `runtime.o`. Only the installed `std::sys::runtime` may use `@runtimeProvided` or export a reserved runtime symbol (`tersus_*` or `__tersus_rt_*`). A user function must choose a different export name; matching a runtime symbol does not import its implementation.
+
+**Layout attribute.** `@repr(C)` on a non-generic struct keeps the layout of the same C struct (see Layout). It is the only form of `@repr`: any other argument, and any other declaration, is an error.
 
 **Lang items (`@lang("...")`) and `@model(...)` attributes.** The compiler recognizes `@lang("...")` hooks on top-level `struct`, `enum`, and `trait` declarations:
 - Struct lang items: `@lang("range")` (`Range`), `@lang("list_literal")` (`List`), `@lang("box")` (`Box`), `@lang("string_literal")` (`String`, must be a non-generic struct with a single `List<Byte>` field; an owned string literal can elaborate to it; a borrowed literal has type `Str<'static>`), `@lang("context")` (`Context`), `@lang("system_allocator")` (`System`), `@lang("thread")` (`Thread`), `@lang("os_thread")` (`OsThread`), `@lang("raw_cell")` (`RawCell`), `@lang("cell_perm")` (`CellPerm`), `@lang("dyn_shared_witness")` (zero-field ghost witness struct `<'a, V>` with no invariant, used by `intrinsic::dynSharedErase` and `intrinsic::dynCheckShared`).
@@ -637,7 +639,7 @@ affirm r = 2;
 return (q, r);
 ```
 
-- **A tuple is a first-class built-in product type** (`Type::TTuple(List<Type>)` in the codec and MIR, with positional parts `0`, `1`, ...): it is laid out with C-struct alignment, supports arbitrary arity (with no reserved `TupleN` struct names), is `Copy` when all of its parts are, and is `NoRef` when all of its parts are. Traits may be implemented for tuple types (`impl<A: Eq, B: Eq> Eq for (A, B)`), and the standard library provides `Clone`, `Eq`, and `Hash` for tuples of arity 0 through 4 (`()`, `(A,)`, `(A, B)`, `(A, B, C)`, `(A, B, C, D)`), so tuples can be compared with `=`/`!=` and used directly as `HashMap`/`HashSet` keys. A tuple prints in tuple syntax (`()`, `(3,)`, `(3, 2)`).
+- **A tuple is a first-class built-in product type** (`Type::TTuple(List<Type>)` in the codec and MIR, with positional parts `0`, `1`, ...): it is laid out as a struct is (see Layout), supports arbitrary arity (with no reserved `TupleN` struct names), is `Copy` when all of its parts are, and is `NoRef` when all of its parts are. Traits may be implemented for tuple types (`impl<A: Eq, B: Eq> Eq for (A, B)`), and the standard library provides `Clone`, `Eq`, and `Hash` for tuples of arity 0 through 4 (`()`, `(A,)`, `(A, B)`, `(A, B, C)`, `(A, B, C, D)`), so tuples can be compared with `=`/`!=` and used directly as `HashMap`/`HashSet` keys. A tuple prints in tuple syntax (`()`, `(3,)`, `(3, 2)`).
 - **A part can be `ghost`** (`(Addr<T>, ghost Block<T>)` or `(Int, ghost Held)`): a part that is a permission or a `ghost` type is erased with it (see Addresses and permissions and General ghost types below).
 
 ## General ghost types and ghost functions
@@ -836,7 +838,7 @@ What the validator cannot prove, a program says explicitly:
 | Form | What is taken on trust |
 |---|---|
 | `assume e;` | a fact, which the rest of the path then knows, as after an `affirm` |
-| `Block::assumeRaw(p, n)` | the permission to `n` empty slots at `p`, a whole allocation of its own, for memory the program did not allocate |
+| `Block::assumeRaw(p, n)` | the permission to `n` empty slots at `p`, a whole allocation of its own, for memory the program did not allocate; if C, the kernel or a file fills it, a struct in it must be `@repr(C)` |
 | `Block::assumeShared(p, n)` | the permission to `n` initialized shared-reference slots in an exclusively owned allocation at `p`; each is non-null and aligned, and points to a valid immutable scalar in Tersus’s native layout, separate from the buffer and live for the whole program |
 | `extern fn` | the contract of a function of C, which has no body: `extern fn labs(x: Int) -> Int [{ affirm x > -9223372036854775808; }] [{ affirm return >= 0; }];` |
 | `axiom` | a rule of proof (see Axioms And Proof Rules) |
@@ -854,6 +856,8 @@ b = Addr::write(p, 0, 7, b);
 done = releaseBytes(p, b);
 return x;
 ```
+
+If an address in the signature of an `extern fn` leads, through any `Addr`s and references, to a struct, a tuple or an enum (or an array or an `Uninit` of one), that type must be a `@repr(C)` struct (see Layout): a plain struct is an error, and so is a boxed closure, and `Addr<Byte>` is the type for a handle that only C looks into. A permission in the signature (`Block<T>`, or `&Block<T>` to lend one) says what the memory holds, so its `T` is checked the same way, but nothing can point to a permission. The types of the signature are written out, with no associated type or constant. The check stops there: what an `Addr` field of the struct points to is not checked.
 
 `tersus assumptions <file>` prints the assumptions the user's own code states, each with the line and column of its statement, or `No assumptions`. For the program above:
 
@@ -2859,11 +2863,20 @@ return x.toInt() + h.kind.toInt();                // 12
 
 ## Layout
 
-Native code lays values out as C does, so that memory a program manages by hand can be shared with C (see Addresses and permissions, and `extern fn` in Assumptions):
+Only a `@repr(C)` struct has a layout that a program can rely on. The compiler chooses the layout of every other struct, tuple and enum, and can change it to save space; the rules below for those are what it does today.
 
 - **An `Int`, an address, a function pointer and a `Box` are 8 bytes** on x86-64. `Box<Array<T, N>>` is still one pointer. A borrowed `Slice` or `Str` occupies 16 bytes (address and length). **A `Byte` and a `Bool` are 1 byte** (a `Bool` is 0 or 1), and a fixed-width integer as many as it has bits over 8.
-- **A struct is its fields in the order they are declared**, each at an offset that is a multiple of its alignment (its size, for a number), and its size is rounded up to the largest alignment: `struct Header { kind: U16, flags: Byte, length: I32 }` is 8 bytes, as the same struct of C is.
-- **An enum is a tag, a `U32`, and then the fields of its variant**, laid out as a struct from the first offset after the tag at which every variant's fields can start, with the room of the widest variant. C has no equivalent, so an enum is not given to C by address.
+- **A `@repr(C)` struct is laid out as C lays it out**: its fields in the order they are declared, each at an offset that is a multiple of its alignment (its size, for a number), and its size rounded up to the largest alignment.
+
+  ```tersus
+  @repr(C)
+  struct Header { kind: U16, flags: Byte, length: I32 };     // 8 bytes: offsets 0, 2 and 4
+  ```
+
+  A field is an integer of at most 64 bits, a `Bool` (C's `_Bool`), an `F32` or `F64`, an `Addr<T>` to anything, an array of one or more of these, or another `@repr(C)` struct. Anything else is an error, and so are a struct with no fields, a generic struct, a struct with a `where` clause and a ghost struct. The type of a field is written out: it cannot name an associated type or an associated constant (`<A as Has>::Item`, `Array<Int, A::N>`), even behind an `Addr`.
+- **Memory filled by C, the kernel or a file needs `@repr(C)`**, and so does memory they read, also when the program reaches it through `Block::assumeRaw` or `Addr::cast`. The compiler checks this where it can see it, in the signature of an `extern fn` (see Assumptions). It cannot check a `Block::assumeRaw`, since an allocator uses one with any type.
+- **Any other struct, and a tuple**, has its fields in the order they are declared today, by the same rules.
+- **An enum is a tag, a `U32`, and then the fields of its variant**, laid out as a struct from the first offset after the tag at which every variant's fields can start, with the room of the widest variant. An enum cannot be `@repr(C)`, so it is not given to C by address.
 - **An array is its elements**, each the size of one apart, as in C; the backing storage of a `List<Byte>` (and so of a `String`) uses one byte per element, separate from the list header.
 - **Every place keeps a value's alignment**, up to 16 bytes: heap blocks, frame slots, the capture of a boxed closure (after a 32-byte header) and the argument of a thread job (after a 16-byte header), so an `I128` field is 16-byte aligned wherever its value lives.
 - **Proofs about sequences** use lengths and elements, not byte offsets. The 8192-word limit on a value in a frame still applies (see Size parameters).

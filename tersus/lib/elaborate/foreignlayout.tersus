@@ -1,0 +1,149 @@
+import std::core::types { Option };
+
+import data::ast::ast { AstNode, AstStatement };
+import data::codec::codec { Type, catSStr, catStrS, catStrings, typeToTokensWith, wordKindBits };
+import data::meta::meta { stripLocalPrefix };
+
+import elaborate::common::common { DeclAttr, TyKind };
+import elaborate::core { typeHasDeclAttr };
+import elaborate::elabstate { numberOf, shortTypeName };
+import elaborate::lower::lowerbuild { stmtRef };
+import elaborate::records {
+    codecTypeAt,
+    codecTypesAt,
+    fieldCodecTypes,
+    fieldNames,
+    fromCodecs,
+    listItems,
+    nameText,
+    nativeFn,
+    signatureOf
+};
+import elaborate::rewrite { functValue, statementOf };
+import elaborate::state {
+    St,
+    argAt,
+    kindOf,
+    nameOf,
+    render,
+    tyRef,
+    typeErrorIn,
+    wordKindOfTy
+};
+
+// What is wrong with a `@repr` written on a declaration, or "" when it is `@repr(C)` on a struct that can have it. A
+// `where` clause of a struct without parameters is not checked, so it could give a field another type than it has.
+fn reprError(nodes: &List<AstNode>, attr: &DeclAttr, stmt: &AstStatement, hasWhere: Bool) -> String ~ {
+    if attr.argKind != 2 || !attr.arg.eqStr("C") { return String::fromStr("@repr only accepts @repr(C)"); };
+    if !(stmt is AstStatement::StructDef) { return String::fromStr("@repr(C) can only be applied to a struct"); };
+    sd = stmt as AstStatement::StructDef;
+    if size(listItems(nodes, sd.ps)) > 0 { return String::fromStr("@repr(C) cannot be applied to a generic struct"); };
+    if hasWhere { return String::fromStr("@repr(C) cannot be applied to a struct with a where clause"); };
+    names = fieldNames(nodes, sd.fs);
+    types = fieldCodecTypes(nodes, sd.fs);
+    for i in 0..size(types) {
+        if namesAssociated(get(types, i)) { return namedAssociated(fieldText(nameText(nodes, sd.n), &names, i)); };
+    };
+    return String::new();
+};
+// Whether a type as written names an associated type or constant. What one stands for can depend on an impl that is not
+// checked yet, so the layout C sees has to be written out. The tokens of a type end silently at the depth given.
+fn namesAssociated(t: &Type) -> Bool ~ {
+    for word in typeToTokensWith(t, 1000000000) {
+        if !word.quoted && (word.text.eqStr("proj") || word.text.eqStr("sassoc")) { return true; };
+    };
+    return false;
+};
+fn namedAssociated(subject: &String) -> String ~ {
+    return catSStr(subject, " names an associated type or constant, whose layout C does not share: write the type out");
+};
+fn fieldText(owner: &String, names: &List<String>, i: Int) -> String ~ {
+    name = if i >= 0 && i < size(names) { clone(get(names, i)) } else { String::new() };
+    return catStrings(catSStr(catStrS("field ", name), " of the @repr(C) struct "), shortTypeName(owner));
+};
+fn isReprC(st: &St, t: Int) -> Bool ~ {
+    return kindOf(st, t) = TyKind::Named && typeHasDeclAttr(st, nameOf(st, t), "repr");
+};
+// Whether a value of a type can be a field of a `@repr(C)` struct.
+fn hasCFieldLayout(st: &St, t: Int) -> Bool ~ {
+    match kindOf(st, t) {
+        TyKind::Int | TyKind::Byte | TyKind::Bool | TyKind::Float | TyKind::Addr => { return true; },
+        TyKind::Word => {
+            word = tyRef(st, t);
+            return word is Option::Some && wordKindBits(wordKindOfTy((word as Option::Some).value)) <= 64;
+        },
+        TyKind::Array => {
+            count = argAt(st, t, 1);
+            return kindOf(st, count) = TyKind::SizeConst && numberOf(st, count) > 0 && hasCFieldLayout(st, argAt(st, t, 0));
+        },
+        TyKind::Named => { return isReprC(st, t); },
+        _ => { return false; },
+    };
+};
+fn checkReprCFields(st: &mut St, name: &String, fields: &List<String>, types: &List<Int>) -> Int writes(st) ~ {
+    if st.ghostTypes.contains(name) { return typeErrorIn(st, String::fromStr("@repr(C) cannot be applied to a ghost struct, which has no layout")); };
+    if size(types) = 0 { return typeErrorIn(st, String::fromStr("@repr(C) cannot be applied to a struct with no fields, which C does not have")); };
+    for i in 0..size(types) {
+        if !hasCFieldLayout(st, get(types, i)) {
+            what = catStrings(catSStr(fieldText(name, fields, i), " has type "), render(st, get(types, i)));
+            return typeErrorIn(st, catSStr(what, ": it must be an integer of at most 64 bits, a Bool, a float, an Addr, a non-empty array of these or another @repr(C) struct"));
+        };
+    };
+    return 0;
+};
+// C reads what an address points to: the first type behind the pointers of a type. An array or an `Uninit` has the layout
+// of what it holds.
+fn foreignPointee(st: &St, t: Int) -> Int ~ {
+    match kindOf(st, t) {
+        TyKind::Addr | TyKind::Ref | TyKind::MutRef | TyKind::Uninit => { return foreignPointee(st, argAt(st, t, 0)); },
+        TyKind::Array => {
+            count = argAt(st, t, 1);
+            if kindOf(st, count) = TyKind::SizeConst && numberOf(st, count) >= 0 { return foreignPointee(st, argAt(st, t, 0)); };
+            return t;
+        },
+        _ => { return t; },
+    };
+};
+// Whether C can use a type of an extern fn's signature behind its pointers. A function is the address of its code. A type
+// that is not known to be shared is refused.
+fn isSharedWithC(st: &St, t: Int) -> Bool ~ {
+    match kindOf(st, t) {
+        TyKind::Int | TyKind::Byte | TyKind::Bool | TyKind::Word | TyKind::Float | TyKind::Fn => { return true; },
+        TyKind::Named => { return isReprC(st, t); },
+        _ => { return false; },
+    };
+};
+// A permission is not given to C, but C fills or reads the slots it is for: what they hold is checked as what an address
+// points to is. A parameter lends one as a `&Block`.
+fn sharedByPermission(st: &St, t: Int) -> Int ~ {
+    lent = if kindOf(st, t) = TyKind::Ref { argAt(st, t, 0) } else { t };
+    return if kindOf(st, lent) = TyKind::Block { argAt(st, lent, 0) } else { t };
+};
+fn isExternDef(nodes: &List<AstNode>, s: Int) -> Bool ~ {
+    found = stmtRef(nodes, s);
+    if !(found is Option::Some) { return false; };
+    stmt = (found as Option::Some).value;
+    if *stmt is AstStatement::AttrDef { return isExternDef(nodes, ((*stmt) as AstStatement::AttrDef).s); };
+    return *stmt is AstStatement::ExternDef;
+};
+// The types of an extern fn, whose function the statement `s` defines
+fn checkExternTypes(st: &mut St, s: Int) -> Int writes(st) ~ {
+    stmt = statementOf(&st.nodes, s);
+    if !(stmt is AstStatement::Assign) { return typeErrorIn(st, String::fromStr("internal: an extern fn without its function")); };
+    def = stmt as AstStatement::Assign;
+    owner = catStrS("extern fn ", stripLocalPrefix(nameText(&st.nodes, def.n)));
+    sig = signatureOf(&st.nodes, nativeFn(&st.nodes, functValue(&st.nodes, def.e)).sig);
+    written = codecTypesAt(&st.nodes, sig.ts);
+    written.push(codecTypeAt(&st.nodes, sig.ret));
+    for t in &written {
+        if namesAssociated(t) { return typeErrorIn(st, namedAssociated(owner)); };
+    };
+    for t in fromCodecs(st, &written) {
+        pointee = foreignPointee(st, sharedByPermission(st, t));
+        if !isSharedWithC(st, pointee) {
+            what = catStrings(catSStr(owner, " points to "), render(st, pointee));
+            return typeErrorIn(st, catSStr(what, ", whose layout C does not share: use a @repr(C) struct, or Addr<Byte> for an opaque handle"));
+        };
+    };
+    return 0;
+};
