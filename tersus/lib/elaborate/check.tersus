@@ -12,21 +12,79 @@ import elaborate::calls { assignVar, bindIn, bindInner, bodyFunction, coerce, he
 import elaborate::checkghost { checkGhostStmts, isGhostTy };
 import elaborate::core { baseNameOf, checkFieldType, checkFinite, checkType, ctorInfo, declareTypeWith, enforceFieldPrivacy, ensureInstance, firstPrivateField, holdsRef, noCtor, readField, registerCtors, unrefOf, fieldOf, isFieldPrivate, splitVariantName, typeCtors };
 import elaborate::expr { derefExpr, freshElementType, inferAssignLhs, inferExpected, inferExpr, packIndexFolds, derefProviderCall, derefTarget, variantView, unwrapVariantOwnerTy, emitVariantBuiltinValue, emitCtorValue, typed };
-import elaborate::opaque { checkOpaqueReturnFn };
+import elaborate::opaque { checkOpaqueReturnFn, collectOpaqueFnNames, preRegisterOpaqueDefs, stmtMentionsAnyName, unwrapOpaqueAttrStmt };
 import elaborate::out { emit, emitIn, emitName, emitNames, emitProofs, emitStatements, emitType, emitTypes, emitVal, emitValidations, emitBuiltinCall, emitCall, emitVar };
 import elaborate::proofs { inferProof, rewriteOldStatements, synthesizeGhostReturnEnsures };
 import elaborate::records { codecTypeAt, codecTypesAt, exprOf, fieldCodecTypes, fieldNames, fromCodec, fromCodecs, isVar, listItems, nameText, namesText, nativeFn, nodeIn, signatureOf, superTraitRefs, varName, mentionsVariable, FlatArmView, flatArms, flatBindings };
 import elaborate::refs { assignPlaceForm, declaredOrigin, refsOf, withRefs, derefRoot, derefSteps, exprRefOrigins, expressionPlaces, joinBranchReferences, namedReferences, ownParameterSources, parameterContents, placeSteps, putOrigins, putRefResult, recordAlias, recordOrigins, recordPlaceReferences, resetBranchReferences, resolveRefPlace, resolveRefPlaces, sameReferences, withinWrites, writesTarget, writesText };
 import elaborate::state { TyKind, ConstFnInfo, ConstInfo, CtorInfo, DeclAttr, FnSig, Generic, ImplArgs, emptyImplHeaders, NodeRewrite, PackTupleInfo, Place, St, TE, Template, Ty, activeContextRegion, addTy, addTyIn, collectLifetimesInTy, defaultRegions, drainPendingOutlives, enumGeneric, expect, fail, firstLocalRegionName, fnTy, genericHasTrailingRegion, indexIn, instanceName, intText, isPackTupleTy, isPackTypeName, isRegion, isSize, isTypeName, isWholePackName, joinWith, kindOf, lifetimeNameOutlives, mentionsLocalRegion, noConstInfo, noGeneric, normalizeTy, nth, oneScope, packTupleNodeLo, packTupleVarLo, protocolName, rLocal, rParam, rSystem, rawInstanceName, recordPackTupleVarLo, refLifetimeOf, render, resolve, argAt, copyState, simpleTy, storageShape, structGeneric, tyAt, tyHasScopedLifetime, tyMentionsNamedRegion, typeError, typesChanged, zonk, isLifetime, isStaticRefTy, newCoverageTrialMemo };
-import elaborate::traits { asyncSpecPredSpec, bodyMentionsAsyncTemplate, boundsNodeFromInfos, boundsOf, boundsWithEqsOf, checkBoundTrait, checkImplDef, checkImplDefWithWhere, checkTrait, declareTemplate, emitAsyncSpecDefs, expandImpliedBound, isClosureExpr, isMayDiverge, loadOutlivesFromWhere, pairKey, templateOf, wherePredsOf, implSpecsOf };
+import elaborate::traits { asyncSpecPredSpec, bodyMentionsAsyncTemplate, boundsNodeFromInfos, boundsOf, boundsWithEqsOf, checkBoundTrait, checkImplDef, checkImplDefWithWhere, checkTrait, declareTemplate, emitAsyncSpecDefs, expandImpliedBound, flushDeferredImplBodies, isClosureExpr, isMayDiverge, loadOutlivesFromWhere, pairKey, templateOf, wherePredsOf, implSpecsOf };
 fn stmtOf(st: &St, s: Int) -> AstStatement ~ {
     node = nodeIn(&st.nodes, s);
     if node is AstNode::Statement { return clone((node as AstNode::Statement).value); };
     return AstStatement::Mark { line: 0, col: 0 };
 };
 
+fn isWhereWrappedTemplate(st: &St, s: Int) -> Bool ~ {
+    stmt = stmtOf(st, s);
+    if stmt is AstStatement::AttrDef { return isWhereWrappedTemplate(st, (stmt as AstStatement::AttrDef).s); };
+    if stmt is AstStatement::WhereDef {
+        inner = stmtOf(st, (stmt as AstStatement::WhereDef).s);
+        if inner is AstStatement::AttrDef { inner = stmtOf(st, (inner as AstStatement::AttrDef).s); };
+        return (inner is AstStatement::Assign) || (inner is AstStatement::BoundedDef);
+    };
+    return false;
+};
+
+struct OpaqueDeclVer {
+    pub traits: Int,
+    pub types: Int,
+    pub ctors: Int,
+    pub generics: Int,
+    pub consts: Int,
+    pub constFns: Int,
+    pub impls: Int,
+    pub implAT: Int,
+    pub implAC: Int,
+};
+
+fn refreshPendingOpaque(
+    st: St,
+    pendingOpaque: List<Int>,
+    pendingOpaqueNames: HashSet<String>,
+    ver: OpaqueDeclVer
+) -> (St, List<Int>, HashSet<String>, OpaqueDeclVer) ~ {
+    if ver.traits < 0
+        || st.traits.size() != ver.traits
+        || st.types.size() != ver.types
+        || st.ctors.size() != ver.ctors
+        || st.generics.size() != ver.generics
+        || st.consts.size() != ver.consts
+        || st.constFns.size() != ver.constFns
+        || st.impls.size() != ver.impls
+        || st.implAssocTypes.size() != ver.implAT
+        || st.implAssocConsts.size() != ver.implAC {
+        (st, pendingOpaque) = preRegisterOpaqueDefs(st, &pendingOpaque);
+        pendingOpaqueNames = collectOpaqueFnNames(&st, &pendingOpaque);
+        ver = OpaqueDeclVer {
+            traits: st.traits.size(),
+            types: st.types.size(),
+            ctors: st.ctors.size(),
+            generics: st.generics.size(),
+            consts: st.consts.size(),
+            constFns: st.constFns.size(),
+            impls: st.impls.size(),
+            implAT: st.implAssocTypes.size(),
+            implAC: st.implAssocConsts.size(),
+        };
+    };
+    return (st, pendingOpaque, pendingOpaqueNames, ver);
+};
+
 // Statements: each gives back the statement it stands for (st.nid) and the types of its code (st.te.types)
 fn checkStatements(st: St, top: Bool, stmts: &List<Int>) -> St ~ {
+    let pendingOpaque: List<Int> = [];
+    let constFnNames: HashSet<String> = HashSet::new();
     if top {
         for s0 in stmts {
             st0 = stmtOf(st, s0);
@@ -36,15 +94,100 @@ fn checkStatements(st: St, top: Bool, stmts: &List<Int>) -> St ~ {
             if st0 is AstStatement::GhostFnDef {
                 st.ghostFns.insert(nameText(&st.nodes, (st0 as AstStatement::GhostFnDef).n));
             };
+            u0 = unwrapOpaqueAttrStmt(&st, s0);
+            if u0 is AstStatement::OpaqueReturnDef {
+                pendingOpaque.push(s0);
+            } else if u0 is AstStatement::ConstFnDef {
+                constFnNames.insert(nameText(&st.nodes, (u0 as AstStatement::ConstFnDef).n));
+            };
         };
     };
+    pendingOpaqueNames = if size(&pendingOpaque) > 0 { collectOpaqueFnNames(&st, &pendingOpaque) } else { HashSet::new() };
     out = [];
     types = [];
-    for s in stmts {
+    opaqueVer = OpaqueDeclVer {
+        traits: 0 - 1,
+        types: 0 - 1,
+        ctors: 0 - 1,
+        generics: 0 - 1,
+        consts: 0 - 1,
+        constFns: 0 - 1,
+        impls: 0 - 1,
+        implAT: 0 - 1,
+        implAC: 0 - 1,
+    };
+    for si in 0..size(stmts) {
+        s = get(stmts, si);
+        if top && !st.trialRound && (size(&pendingOpaque) > 0 || size(&st.implHeaders.opaque.deferredImplBodies) > 0) {
+            uStmt = unwrapOpaqueAttrStmt(&st, s);
+            isImpl = uStmt is AstStatement::ImplDef;
+            isOpaque = uStmt is AstStatement::OpaqueReturnDef;
+            isDeclNoFlush = isImpl
+                || uStmt is AstStatement::StructDef
+                || uStmt is AstStatement::EnumDef
+                || uStmt is AstStatement::GenericEnumDef
+                || uStmt is AstStatement::TraitDef
+                || uStmt is AstStatement::ConstDef
+                || uStmt is AstStatement::ConstFnDef
+                || uStmt is AstStatement::BoundedDef
+                || uStmt is AstStatement::PredDef
+                || uStmt is AstStatement::AxiomDef
+                || uStmt is AstStatement::ProofDef
+                || uStmt is AstStatement::ExternDef
+                || uStmt is AstStatement::CopyDef
+                || uStmt is AstStatement::DropDef
+                || uStmt is AstStatement::LinearDef
+                || uStmt is AstStatement::GhostDef
+                || uStmt is AstStatement::GhostFnDef
+                || uStmt is AstStatement::Mark;
+            if !isDeclNoFlush && uStmt is AstStatement::Assign {
+                if isWhereWrappedTemplate(&st, s) {
+                    isDeclNoFlush = true;
+                } else if functionValue(&st, (uStmt as AstStatement::Assign).e) >= 0 {
+                    fnNm = nameText(&st.nodes, (uStmt as AstStatement::Assign).n);
+                    if constFnNames.contains(&fnNm) { isDeclNoFlush = true; };
+                };
+            };
+            if isImpl {
+                st.implHeaders.opaque.deferImplBodies = false;
+                if size(&pendingOpaque) > 0 && stmtMentionsAnyName(&st.nodes, s, &pendingOpaqueNames) {
+                    (st, pendingOpaque, pendingOpaqueNames, opaqueVer) = refreshPendingOpaque(st, pendingOpaque, pendingOpaqueNames, opaqueVer);
+                    if size(&pendingOpaque) > 0 && stmtMentionsAnyName(&st.nodes, s, &pendingOpaqueNames) {
+                        st.implHeaders.opaque.deferImplBodies = true;
+                    };
+                };
+            } else if isOpaque || !isDeclNoFlush {
+                if size(&pendingOpaque) > 0 {
+                    (st, pendingOpaque, pendingOpaqueNames, opaqueVer) = refreshPendingOpaque(st, pendingOpaque, pendingOpaqueNames, opaqueVer);
+                };
+                if size(&st.implHeaders.opaque.deferredImplBodies) > 0 {
+                    (st, fOuts, fTys) = flushDeferredImplBodies(st);
+                    if st.status != 0 { return st; };
+                    for fo in &fOuts { out.push(fo); };
+                    for ft in &fTys { types.push(ft); };
+                } else {
+                    st.implHeaders.opaque.deferImplBodies = false;
+                };
+            };
+        };
         st = checkItem(st, top, s);
+        if top && st.implHeaders.opaque.deferImplBodies {
+            st.implHeaders.opaque.deferImplBodies = false;
+        };
         if st.status != 0 { return st; };
         for o in &st.outs { out.push(o); };
         for t in &st.te.types { types.push(t); };
+    };
+    if top && size(&st.implHeaders.opaque.deferredImplBodies) > 0 {
+        if size(&pendingOpaque) > 0 {
+            (st, pendingOpaque) = preRegisterOpaqueDefs(st, &pendingOpaque);
+        };
+        (st, fOutsEnd, fTysEnd) = flushDeferredImplBodies(st);
+        if st.status != 0 { return st; };
+        for fo in &fOutsEnd { out.push(fo); };
+        for ft in &fTysEnd { types.push(ft); };
+    } else if top && st.implHeaders.opaque.deferImplBodies {
+        st.implHeaders.opaque.deferImplBodies = false;
     };
     if top && (st.ghostTypes.size() > 0 || st.ghostFns.size() > 0) {
         gInit = HashSet::new();

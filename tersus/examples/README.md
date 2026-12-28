@@ -71,6 +71,7 @@ Each program in the top-level directory passes validation, and its concrete eval
 | `array_data.tersus` | An array as a field of a struct, as the fields of the variants of an enum (each as wide as its fields) and as the elements of a list; a function that builds a struct around a new array | returns `45` |
 | `strings.tersus` | String literals (the library struct `String` of UTF-8 bytes, `lib/std/string/string.tersus`): `size` counts bytes (`"caf\u{e9}"` is 5), `concat` and `push`, `get` on a pushed `Byte` proved, a string equal to another, and `total`, a function over any `Sequence<Elem = Byte>`, taking one | returns `980` |
 | `traits.tersus` | A `trait` with contracts, `impl`s for an enum and a struct, `Self`, and the three ways to call a function of a type (`Shape::unit()`, `s.sides()` and `Measure::sides(s)`); an impl that asks for less and promises more than its trait | returns `55` |
+| `opaque_return.tersus` | Return-position `impl Trait` (`fn makeCounter(...) -> impl Stepper<Item = Int, STEP = 5>`): unboxed opaque nominal carrier, two return arms resolving one witness, `&mut Self` calls through a generic consumer, and exactly-once `Drop` on overwrite and scope exit | returns `59` |
 | `files.tersus` | Files: `String::readFile(path, limit)`, `String::fileSize(path)` (or -1) and `s.writeFile(path)` (0, or -1); copies `in.txt` to `out.txt` in capitals, testing that the file is there first | returns the size of the copy, or `-1` when there is no `in.txt` (as in the tests, which run it in a directory without one) |
 | `args.tersus` | Arguments: `argCount()`, `argByte(i, j)` (or -1) and `String::arg(i, limit)`, with a loop over the arguments that ends because the count is not negative (`shrinks n - i`); writes each argument on a line and returns how many there are | returns `0` with no arguments (`tersus run args.tersus one two` writes `one` and `two`) |
 | `bytes.tersus` | The type `Byte` (a whole number from 0 to 255 that is a type of its own): `toByte(x)` (x has to be proved to be in range, here with a clamp function) and `toInt(b)`, a struct of Bytes (`Pixel`), a list of Bytes, and a function whose result is bounded (0 to 765) because every Byte is known to be from 0 to 255 | returns `275020` |
@@ -110,6 +111,23 @@ The files are declarations-only modules, except the entry file, which runs. `tes
 | `modules/figures/figures.tersus` | A module importing `geo`: a whole-module import for its functions, and a selective single-type import (`import modules::geo::shapes::Point;`) used bare for its `Figure` struct |
 | `modules/parity/even.tersus`, `modules/parity/odd.tersus` | A mutually recursive pair inside one module: the two files import each other, and `isEven` / `isOdd` call each other on a smaller number, each saying it shrinks |
 | `modules/units/units.tersus` | Single-file collapse: the `units` module is this one file, so `feetToInches` is named at module level as `units::feetToInches` |
+
+## A package: opaquemodules
+
+`opaquemodules/` demonstrates cross-module return-position `impl Trait` (`pub fn makeStepper(...) -> impl Stepper<Item = Int, STEP = 3>`):
+
+```
+./tersus run examples/opaquemodules/app/main.tersus   # prints 72
+./tersus check examples/opaquemodules/app/main.tersus # prints OK
+```
+
+| File | Shows |
+| --- | --- |
+| `opaquemodules/tr/tr.tersus` | Public `Stepper` trait with associated type `Item`, associated constant `STEP`, and contract-bearing `score` |
+| `opaquemodules/internal/internal.tersus` | Private `SecretCounter` witness with an invariant (`val >= 10`) and `Drop` impl, never re-exported by the public factory |
+| `opaquemodules/factory/factory.tersus` | Public `pub fn makeStepper(hi: Bool) -> impl Stepper<Item = Int, STEP = 3>` exporting only the opaque return interface |
+| `opaquemodules/consumer/consumer.tersus` | Third-module generic consumers (`inspect`, `consume`) bounded on `T: Stepper<Item = Int>` |
+| `opaquemodules/app/main.tersus` | Entry program importing `factory` under two aliases (`f1`, `f2`), exercising reassignment, `List` storage, generic consumption, and exactly-once drop; returns `72` |
 
 ### The safe-access pattern
 

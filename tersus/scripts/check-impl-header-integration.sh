@@ -142,3 +142,88 @@ if grep -E '^copies .*"makeCounter\$Opaque"' "$tmp/d4_rpit.mir"; then
     echo "unexpected: makeCounter\$Opaque leaked into copies!" >&2
     exit 1
 fi
+
+# D5 cross-module MIR boundary trace: (a) opaque DefEntry metadata preserved across export/import/link,
+# (b) private witness layout (and Drop in d5drop below) retained when only the opaque carrier references them,
+# (c) consumer and 3rd-module generic consumer keep carrier identity and call forwarding/check wrappers,
+# and (d) carrier stays excluded from `copies` across modules even when the private witness is Copy.
+mkdir -p "$tmp/d5pkg/tr" "$tmp/d5pkg/internal" "$tmp/d5pkg/api" "$tmp/d5pkg/mid"
+: > "$tmp/d5pkg/package.tersus"
+cat > "$tmp/d5pkg/tr/tr.tersus" <<'EOF'
+pub trait Stepper {
+    type Item;
+    const STEP: Int;
+    fn peek(self: &Self) -> Self::Item;
+};
+EOF
+cat > "$tmp/d5pkg/internal/internal.tersus" <<'EOF'
+import d5pkg::tr { Stepper };
+pub struct Secret { v: Int };
+impl Clone for Secret { };
+impl Copy for Secret { };
+impl Stepper for Secret {
+    type Item = Int;
+    const STEP: Int = 3;
+    fn peek(self: &Self) -> Int { return self.v; };
+};
+pub fn mkSecret(v: Int) -> Secret { return Secret { v: v }; };
+EOF
+cat > "$tmp/d5pkg/api/api.tersus" <<'EOF'
+import d5pkg::tr { Stepper };
+import d5pkg::internal { mkSecret };
+pub fn makeCounter(flag: Bool) -> impl Stepper<Item = Int, STEP = 3> {
+    if flag { return mkSecret(10); } else { return mkSecret(20); };
+};
+EOF
+cat > "$tmp/d5pkg/mid/mid.tersus" <<'EOF'
+import d5pkg::tr { Stepper };
+pub fn useOpaque<T: Stepper<Item = Int>>(s: &T) -> Int { return s.peek() + T::STEP; };
+EOF
+cat > "$tmp/d5pkg/main.tersus" <<'EOF'
+import d5pkg::api { makeCounter };
+import d5pkg::mid { useOpaque };
+c = makeCounter(true);
+return c.peek() + useOpaque(&c);
+EOF
+"$compiler" --package-root "d5pkg=$tmp/d5pkg" mir "$tmp/d5pkg/main.tersus" > "$tmp/d5_rpit_cross.mir"
+grep -E '^def [0-9]+ struct "d5pkg\$api\$api\$makeCounter\$Opaque" .* opaque$' "$tmp/d5_rpit_cross.mir"
+grep -F 'struct "d5pkg$api$api$makeCounter$Opaque" 1 "$inner" named "d5pkg$internal$internal$Secret" 0' "$tmp/d5_rpit_cross.mir"
+grep -F 'struct "d5pkg$internal$internal$Secret" 1 "v" int' "$tmp/d5_rpit_cross.mir"
+grep -E '^function "d5pkg\$api\$api\$makeCounter" params 1 1 returns some named "d5pkg\$api\$api\$makeCounter\$Opaque" 0 sizeparams 0 typeparams 0 ' "$tmp/d5_rpit_cross.mir"
+test "$(grep -c -F 'assign 0 makedata "d5pkg$api$api$makeCounter$Opaque" 1 "$inner" ' "$tmp/d5_rpit_cross.mir")" -eq 2
+grep -F 'local 1 user some "c" named "d5pkg$api$api$makeCounter$Opaque" 0' "$tmp/d5_rpit_cross.mir"
+grep -F 'call const fn "<d5pkg$api$api$makeCounter$Opaque as d5pkg$tr$tr$Stepper>::peek" ' "$tmp/d5_rpit_cross.mir"
+grep -F 'call const fn "d5pkg$mid$mid$useOpaque[d5pkg$api$api$makeCounter$Opaque]" ' "$tmp/d5_rpit_cross.mir"
+grep -F 'call const fn "d5pkg$tr$tr$Stepper for d5pkg$api$api$makeCounter$Opaque::peek" ' "$tmp/d5_rpit_cross.mir"
+if grep -E '^copies .*"d5pkg\$api\$api\$makeCounter\$Opaque"' "$tmp/d5_rpit_cross.mir"; then
+    echo "unexpected: d5pkg\$api\$api\$makeCounter\$Opaque leaked into copies!" >&2
+    exit 1
+fi
+
+mkdir -p "$tmp/d5drop/tr" "$tmp/d5drop/internal" "$tmp/d5drop/api"
+: > "$tmp/d5drop/package.tersus"
+cat > "$tmp/d5drop/tr/tr.tersus" <<'EOF'
+pub trait Tag { fn id(self: &Self) -> Int; };
+EOF
+cat > "$tmp/d5drop/internal/internal.tersus" <<'EOF'
+import d5drop::tr { Tag };
+pub struct Resource { k: Int };
+impl Drop for Resource { fn drop(self: Self) -> Int { return 0; }; };
+impl Tag for Resource { fn id(self: &Self) -> Int { return self.k; }; };
+pub fn mkRes(k: Int) -> Resource { return Resource { k: k }; };
+EOF
+cat > "$tmp/d5drop/api/api.tersus" <<'EOF'
+import d5drop::tr { Tag };
+import d5drop::internal { mkRes };
+pub fn makeRes() -> impl Tag { return mkRes(7); };
+EOF
+cat > "$tmp/d5drop/main.tersus" <<'EOF'
+import d5drop::api { makeRes };
+r = makeRes();
+return 42;
+EOF
+"$compiler" --package-root "d5drop=$tmp/d5drop" mir "$tmp/d5drop/main.tersus" > "$tmp/d5_rpit_drop.mir"
+grep -E '^def [0-9]+ struct "d5drop\$api\$api\$makeRes\$Opaque" .* opaque$' "$tmp/d5_rpit_drop.mir"
+grep -F 'struct "d5drop$internal$internal$Resource" 1 "k" int' "$tmp/d5_rpit_drop.mir"
+grep -F 'owned "d5drop$internal$internal$Resource" "" "std$core$ownership$Drop" "<d5drop$internal$internal$Resource as std$core$ownership$Drop>::drop"' "$tmp/d5_rpit_drop.mir"
+grep -F 'function "<d5drop$internal$internal$Resource as std$core$ownership$Drop>::drop" ' "$tmp/d5_rpit_drop.mir"

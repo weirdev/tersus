@@ -1,7 +1,7 @@
 import std::core::types { Option };
 import std::map::map { HashMap };
 import std::set::set { HashSet };
-import data::ast::ast { AstArg, AstArgs, AstAssocConstraint, AstBody, AstBounds, AstNode, AstOptName, AstSignature, AstStatement, AstValidations, AstValue, AstWherePred, AstWherePreds };
+import data::ast::ast { AstArg, AstArgs, AstAssocConstraint, AstBody, AstBounds, AstExpression, AstNode, AstOptName, AstProof, AstRule, AstSignature, AstStatement, AstValidations, AstValue, AstWherePred, AstWherePreds };
 import data::codec::codec { Type, catStrS, catSStr, catStrings };
 import data::intrinsics::intrinsics { AstPrim };
 import data::meta::meta { Span };
@@ -15,10 +15,10 @@ import elaborate::derive { dFieldExpr, dPrimExpr };
 import elaborate::expr { findImplAssocConstVal, inferExpr };
 import elaborate::out { emitCall, emitIn, emitLifetime, emitName, emitNames, emitProofs, emitRegion, emitSize, emitStatements, emitType, emitTypes, emitVal, emitVar };
 import elaborate::proofs { rewriteOldStatements };
-import elaborate::records { codecTypeAt, codecTypesAt, fromCodec, fromCodecs, listItems, nameText, nativeFn, nodeIn, signatureOf };
-import elaborate::refs { putOrigins, parameterContents };
-import elaborate::state { BoundInfo, ConstEq, CtorInfo, FnSig, ProjEq, Scopes, St, TE, TraitAssocConst, Ty, TyKind, addTyIn, drainPendingOutlives, expect, freshVar, headOwnerOfTy, instanceName, isLifetime, isNonTypeKind, isRegion, isSize, kindOf, namedTy, normalizeTy, oneScope, projTy, protocolIs, refLifetimeOf, render, resolve, sameTy, sizeConst, typeError, zonk };
-import elaborate::traits { argListOf, boundsOf, checkBound, checkBoundTrait, checkImplDefWithWhere, implFunctionName, isBuiltinHeadOnlyTrait, substSelfAs, substTraitArgs, traitFnOf, traitSpecOf };
+import elaborate::records { childRefs, codecTypeAt, codecTypesAt, fromCodec, fromCodecs, listItems, nameText, nativeFn, nodeIn, signatureOf };
+import elaborate::refs { putOrigins, parameterContents, putRefResult };
+import elaborate::state { BoundInfo, ConstEq, CtorInfo, FnSig, ImplArgs, ImplAssocConst, ImplAssocType, ProjEq, Scopes, St, TE, TraitAssocConst, Ty, TyKind, addTyIn, drainPendingOutlives, expect, fnTy, freshVar, headOwnerOfTy, instanceName, intText, isLifetime, isNonTypeKind, isRegion, isSize, kindOf, namedTy, normalizeTy, oneScope, projTy, protocolIs, rawInstanceName, refLifetimeOf, render, resolve, sameTy, sizeConst, storageShape, typeError, zonk };
+import elaborate::traits { addAssoc, argListOf, assocKey, boundsOf, checkBound, checkBoundTrait, checkImplDefWithWhere, implFunctionName, isBuiltinHeadOnlyTrait, pairKey, recordImplSpec, substSelfAs, substTraitArgs, traitFnOf, traitSpecOf };
 
 fn opaqueCarrierName(fnName: &String) -> String ~ {
     return catSStr(asyncSanitizeName(fnName), "$Opaque");
@@ -120,15 +120,97 @@ fn tyIsConcreteForOpaque(st: &St, t0: Int, depth: Int) -> Bool ~ {
     return true;
 };
 
-fn tyMentionsNamed(st: &St, t0: Int, target: &String, depth: Int) -> Bool ~ {
-    if depth <= 0 { return false; };
-    t = resolve(st, t0);
-    if t < 0 || t >= size(&st.tys) { return false; };
-    x = &get(st.tys, t);
-    if (*x).kind = TyKind::Named && (*x).name = *target { return true; };
-    for i in 0..size(&(*x).args) {
-        a = get(&(*x).args, i);
-        if !isNonTypeKind(kindOf(st, a)) && tyMentionsNamed(st, a, target, depth - 1) { return true; };
+fn pushCtorFields(st: &St, nm: &String, work: &mut List<Int>) -> Bool ~ {
+    if st.eqScopeId > 0 {
+        sk = catStrings(catSStr(intText(st.eqScopeId), " "), clone(*nm));
+        scIdx = st.scopedCtors.lookupIndex(&sk);
+        if scIdx >= 0 {
+            sftys = &(*st.scopedCtors.valueRefAt(scIdx)).types;
+            for fi in 0..size(sftys) {
+                if fi < size(sftys) { work.push(get(*sftys, fi)); };
+            };
+            return true;
+        };
+    };
+    cIdx = st.ctors.lookupIndex(nm);
+    if cIdx >= 0 {
+        ftys = &(*st.ctors.valueRefAt(cIdx)).types;
+        for fi in 0..size(ftys) {
+            if fi < size(ftys) { work.push(get(*ftys, fi)); };
+        };
+        return true;
+    };
+    return false;
+};
+
+fn expandAggregateFields(st: &St, nm: &String, visitedNames: &mut HashSet<String>, work: &mut List<Int>) -> Bool ~ {
+    if HashSet::contains(visitedNames, nm) { return true; };
+    cHit = pushCtorFields(st, nm, work);
+    found = cHit;
+    tIdx = st.types.lookupIndex(nm);
+    if tIdx >= 0 {
+        vNames = st.types.valueRefAt(tIdx);
+        if size(vNames) = 0 {
+            found = true;
+        } else {
+            allResolved = true;
+            for vi in 0..size(vNames) {
+                if vi < size(vNames) {
+                    vn = &get(*vNames, vi);
+                    vHit = if *vn = *nm { cHit } else { pushCtorFields(st, vn, work) };
+                    if !vHit { allResolved = false; };
+                };
+            };
+            if allResolved { found = true; };
+        };
+    };
+    if found { visitedNames.insert(clone(*nm)); };
+    return found;
+};
+
+fn tyContainsCarrierTransitively(st: &St, t0: Int, target: &String) -> Bool ~ {
+    let work: List<Int> = [t0];
+    let visitedTys: HashSet<Int> = HashSet::new();
+    let visitedNames: HashSet<String> = HashSet::new();
+    wi = 0;
+    while wi < size(&work) [{ affirm wi >= 0; }] ~ {
+        t = resolve(st, get(&work, wi));
+        wi = wi + 1;
+        if t >= 0 && t < size(&st.tys) && !HashSet::contains(&visitedTys, &t) {
+            visitedTys.insert(t);
+            x = &get(st.tys, t);
+            pushArgs = true;
+            if (*x).kind = TyKind::Fn {
+                pushArgs = false;
+            } else if (*x).kind = TyKind::Named {
+                if (*x).name = *target { return true; };
+                expanded = false;
+                if size(&(*x).args) = 0 {
+                    expanded = expandAggregateFields(st, &(*x).name, &mut visitedNames, &mut work);
+                } else {
+                    rawNm = rawInstanceName(st, t);
+                    expanded = expandAggregateFields(st, &rawNm, &mut visitedNames, &mut work);
+                    if !expanded {
+                        instNm = instanceName(st, t);
+                        if instNm != rawNm {
+                            expanded = expandAggregateFields(st, &instNm, &mut visitedNames, &mut work);
+                        };
+                    };
+                };
+                if expanded && !storageShape(st, t).ok { pushArgs = false; };
+            } else if (*x).kind = TyKind::Variant {
+                if expandAggregateFields(st, &(*x).name, &mut visitedNames, &mut work) { pushArgs = false; };
+            };
+            if pushArgs {
+                nArgs = size(&(*x).args);
+                for i in 0..nArgs {
+                    if i < size(&(*x).args) {
+                        a = get(&(*x).args, i);
+                        if !isNonTypeKind(kindOf(st, a)) { work.push(a); };
+                    };
+                };
+            };
+        };
     };
     return false;
 };
@@ -650,7 +732,17 @@ fn processOpaqueAssocConstraints(
                     st = normalizeTy(st, cty);
                     if st.status != 0 { return st; };
                     cty = st.ty;
+                    outerScopesC = mem::replace(&mut st.scopes, oneScope());
+                    outerAliasNC = mem::replace(&mut st.aliasNames, []);
+                    outerAliasPC = mem::replace(&mut st.aliasPlaces, []);
+                    outerOrigNC = mem::replace(&mut st.originNames, []);
+                    outerOrigRC = mem::replace(&mut st.originRoots, []);
                     st = inferExpr(st, eNode);
+                    st.scopes = outerScopesC;
+                    st.aliasNames = outerAliasNC;
+                    st.aliasPlaces = outerAliasPC;
+                    st.originNames = outerOrigNC;
+                    st.originRoots = outerOrigRC;
                     if st.status != 0 { return st; };
                     texpr = clone(st.te);
                     st = expect(st, catStrS("associated constant ", clone(constName)), cty, head(&texpr.types));
@@ -1038,6 +1130,382 @@ fn buildForwardingImplDef(
     return checkImplDefWithWhere(st, true, traitOptNode, argsNode, ownNameNode, ownTyNode, bsNode, xsNode, 0 - 1);
 };
 
+fn unwrapOpaqueAttrStmt(st: &St, s: Int) -> AstStatement ~ {
+    stmt = stmtOf(st, s);
+    if stmt is AstStatement::AttrDef { return unwrapOpaqueAttrStmt(st, (stmt as AstStatement::AttrDef).s); };
+    if stmt is AstStatement::WhereDef { return unwrapOpaqueAttrStmt(st, (stmt as AstStatement::WhereDef).s); };
+    return stmt;
+};
+
+fn opaqueFnName(st: &St, sid: Int) -> String ~ {
+    stmt = unwrapOpaqueAttrStmt(st, sid);
+    if stmt is AstStatement::OpaqueReturnDef {
+        inner = stmtOf(st, (stmt as AstStatement::OpaqueReturnDef).s);
+        if inner is AstStatement::Assign {
+            return nameText(&st.nodes, (inner as AstStatement::Assign).n);
+        };
+    };
+    return String::new();
+};
+
+fn collectOpaqueFnNames(st: &St, pendingIds: &List<Int>) -> HashSet<String> ~ {
+    let out: HashSet<String> = HashSet::new();
+    for i in 0..size(pendingIds) {
+        nm = opaqueFnName(st, get(*pendingIds, i));
+        if size(&nm.bytes) > 0 { out.insert(nm); };
+    };
+    return out;
+};
+
+fn nodeMentionedNameId(node: &AstNode) -> Int ~ {
+    if (*node) is AstNode::Expression {
+        ev = ((*node) as AstNode::Expression).value;
+        if ev is AstExpression::Var { return (ev as AstExpression::Var).n; };
+    } else if (*node) is AstNode::Value {
+        vv = ((*node) as AstNode::Value).value;
+        if vv is AstValue::VFnRef { return (vv as AstValue::VFnRef).n; };
+    } else if (*node) is AstNode::Proof {
+        pv = ((*node) as AstNode::Proof).value;
+        if pv is AstProof::ATerm { return (pv as AstProof::ATerm).n; };
+        if pv is AstProof::OldTerm { return (pv as AstProof::OldTerm).n; };
+    } else if (*node) is AstNode::Rule {
+        rv = ((*node) as AstNode::Rule).value;
+        if rv is AstRule::Eval { return (rv as AstRule::Eval).n; };
+        if rv is AstRule::UserRewrite { return (rv as AstRule::UserRewrite).n; };
+    };
+    return 0 - 1;
+};
+
+fn stmtMentionsAnyName(nodes: &List<AstNode>, root: Int, names: &HashSet<String>) -> Bool ~ {
+    if names.size() = 0 { return false; };
+    todo = [root];
+    while size(&todo) > 0 ~ {
+        id = get(&todo, size(&todo) - 1);
+        todo.pop();
+        if id >= 0 && id < size(nodes) {
+            node = &get(*nodes, id);
+            if !((*node) is AstNode::Name) {
+                nid = nodeMentionedNameId(node);
+                if nid >= 0 {
+                    nm = nameText(nodes, nid);
+                    if names.contains(&nm) { return true; };
+                };
+                refs = childRefs(node);
+                for ri in 0..size(&refs) {
+                    r = get(&refs, ri);
+                    if r >= 0 && r < id { todo.push(r); };
+                };
+            };
+        };
+    };
+    return false;
+};
+
+fn tyHasUnresolvedSize(st: &St, t0: Int, depth: Int) -> Bool ~ {
+    if depth <= 0 { return false; };
+    t = resolve(st, t0);
+    if t < 0 || t >= size(&st.tys) { return false; };
+    x = &get(st.tys, t);
+    k = (*x).kind;
+    if k = TyKind::SizeParam || k = TyKind::SizeAssoc { return true; };
+    for i in 0..size(&(*x).args) {
+        if tyHasUnresolvedSize(st, get(&(*x).args, i), depth - 1) { return true; };
+    };
+    return false;
+};
+
+// Pre-register an opaque carrier's declared bounds, assoc equalities, and forwarding method
+// signatures before sibling producer bodies are checked, without exposing its concrete witness.
+fn preRegisterOneOpaque(st: St, bsNode: Int, sNode: Int) -> (St, Bool) ~ {
+    innerStmt = stmtOf(&st, sNode);
+    if !(innerStmt is AstStatement::Assign) { return (st, true); };
+    a = innerStmt as AstStatement::Assign;
+    v = functionValue(&st, a.e);
+    if v < 0 { return (st, true); };
+    fnName = nameText(&st.nodes, a.n);
+    if HashMap::contains(&st.templates, &fnName) || HashSet::contains(&st.ghostFns, &fnName) || HashSet::contains(&st.constFns, &fnName)
+        || HashMap::contains(&st.stdNames, &fnName) || HashMap::contains(&st.ghostNames, &fnName) {
+        return (st, true);
+    };
+    carrierName = opaqueCarrierName(&fnName);
+    if st.implHeaders.opaque.preRegistered.contains(&carrierName) || HashMap::contains(&st.ctors, &carrierName) {
+        return (st, true);
+    };
+    value = nativeFn(&st.nodes, v);
+    st = fnSigOfSystemRegion(st, value.ps, value.sig);
+    if st.status != 0 {
+        st.status = 0;
+        st.msg = String::new();
+        return (st, false);
+    };
+    fs0 = clone(st.fnSig);
+    if size(&fs0.types) > 0 || size(&fs0.sizes) > 0 || size(&fs0.froms) > 0 {
+        return (st, true);
+    };
+    let normPtys: List<Int> = [];
+    for pti in 0..size(&fs0.ptys) {
+        p0 = get(&fs0.ptys, pti);
+        st = checkType(st, p0);
+        if st.status != 0 {
+            st.status = 0;
+            st.msg = String::new();
+            return (st, false);
+        };
+        st = normalizeTy(st, p0);
+        if st.status != 0 {
+            st.status = 0;
+            st.msg = String::new();
+            return (st, false);
+        };
+        if tyHasUnresolvedSize(&st, st.ty, 32) {
+            return (st, false);
+        };
+        normPtys.push(st.ty);
+    };
+    (st, plan) = buildOpaqueBoundPlan(st, &fnName, bsNode);
+    if st.status != 0 {
+        st.status = 0;
+        st.msg = String::new();
+        return (st, false);
+    };
+
+    hadPrevFn = HashMap::contains(&st.fns, &fnName);
+    hadPrevType = HashMap::contains(&st.types, &carrierName);
+    hadPrevOwn = HashSet::contains(&st.ownTypes, &carrierName);
+    hadPrevCarrier = HashSet::contains(&st.implHeaders.opaque.carriers, &carrierName);
+    savedRefLen = size(&st.refResultNames);
+
+    st = namedTy(st, clone(carrierName), []);
+    carrierTy = st.ty;
+    st.types.insertIfAbsent(clone(carrierName), [clone(carrierName)]);
+    st.ownTypes.insert(clone(carrierName));
+    st.implHeaders.opaque.carriers.insert(clone(carrierName));
+
+    pubFs = FnSig {
+        params: clone(fs0.params),
+        ptys: normPtys,
+        rty: carrierTy,
+        sizes: [],
+        types: [],
+        writes: clone(fs0.writes),
+        froms: [],
+    };
+    st = fnTypeOf(st, &pubFs);
+    st.fns.insert(clone(fnName), st.ty);
+
+    for ci in 0..size(&plan.closure) {
+        entry = &get(plan.closure, ci);
+        key = pairKey(&(*entry).spec, &carrierName);
+        st = emitType(st, carrierTy);
+        cTyNode = st.nid;
+        st = emitArgListNodes(st, &(*entry).args);
+        aNode = st.nid;
+        st.impls.insert(clone(key));
+        st.implArgs.insert(clone(key), ImplArgs {
+            ty: carrierTy,
+            selfTy: carrierTy,
+            args: clone((*entry).args),
+            tyNode: cTyNode,
+            argsNode: aNode,
+        });
+        st = recordImplSpec(st, &(*entry).name, &(*entry).spec, &carrierName);
+
+        let preAssocs: List<ImplAssocType> = [];
+        for ai in 0..size(&plan.assocTypes) {
+            ae = &get(plan.assocTypes, ai);
+            if (*ae).traitSpec = (*entry).spec {
+                st = emitType(st, (*ae).rhsTy);
+                preAssocs.push(ImplAssocType {
+                    name: clone((*ae).assocName),
+                    gatParams: [],
+                    selfPatTy: carrierTy,
+                    rhsTy: (*ae).rhsTy,
+                    rhsNode: st.nid,
+                });
+            };
+        };
+        if size(&preAssocs) > 0 {
+            st.implAssocTypes.insert(clone(key), preAssocs);
+            st.hasProjections = true;
+        };
+
+        let preConsts: List<ImplAssocConst> = [];
+        for aci in 0..size(&plan.assocConsts) {
+            ce = &get(plan.assocConsts, aci);
+            if (*ce).traitSpec = (*entry).spec {
+                hasI = (*ce).val is ConstVal::CVInt;
+                iv = if hasI { ((*ce).val as ConstVal::CVInt).v } else { 0 };
+                preConsts.push(ImplAssocConst {
+                    name: clone((*ce).constName),
+                    selfPatTy: carrierTy,
+                    ty: (*ce).cty,
+                    valNode: (*ce).valNode,
+                    hasInt: hasI,
+                    intVal: iv,
+                    symSize: 0 - 1,
+                });
+            };
+        };
+        if size(&preConsts) > 0 {
+            st.implAssocConsts.insert(clone(key), preConsts);
+            st.hasProjections = true;
+        };
+
+        tfIdx = st.traitFns.lookupIndex(&(*entry).name);
+        if tfIdx >= 0 {
+            tfIds = clone(*st.traitFns.valueRefAt(tfIdx));
+            tparams = HashMap::lookup(&st.traitParams, &(*entry).name, []);
+            dAtS = addTyIn(&mut st, Ty { kind: TyKind::Param, name: String::fromStr("Self"), args: [], n: 0, flag: false, sizes: [], types: [] });
+            selfParamTy = st.ty;
+            (st, selfProjEqs) = buildSelfProjEqsForEntry(st, selfParamTy, entry, &plan.closure, &plan.assocTypes);
+            (st, selfConstEqs) = buildSelfConstEqsForEntry(st, selfParamTy, entry, &plan.closure, &plan.assocConsts);
+            outerPE = clone(st.projEqs);
+            outerCE = clone(st.constEqs);
+            outerAB = clone(st.activeBounds);
+            for pe in &selfProjEqs { st.projEqs.push(clone(pe)); };
+            for ce in &selfConstEqs { st.constEqs.push(clone(ce)); };
+            entryAB = [BoundInfo { p: String::fromStr("Self"), n: clone((*entry).name), ts: clone((*entry).args), fnKind: Option::None }];
+            st.activeBounds = entryAB;
+            for fi in 0..size(&tfIds) {
+                tf = traitFnOf(&st, get(&tfIds, fi));
+                mname = nameText(&st.nodes, tf.n);
+                st = fnSigOfSystemRegion(st, tf.ps, tf.sig);
+                if st.status != 0 {
+                    st.projEqs = outerPE; st.constEqs = outerCE; st.activeBounds = outerAB;
+                    st.status = 0; st.msg = String::new();
+                    st = rollbackPreRegisteredOpaque(st, &fnName, &carrierName, &plan, hadPrevFn, hadPrevType, hadPrevOwn, hadPrevCarrier, savedRefLen);
+                    return (st, false);
+                };
+                mfs = clone(st.fnSig);
+                let fwdPtys: List<Int> = [];
+                for pi in 0..size(&mfs.ptys) {
+                    rawP = get(&mfs.ptys, pi);
+                    st = substTraitArgs(st, &tparams, &(*entry).args, rawP);
+                    st = substSelfAs(st, String::fromStr("Self"), selfParamTy, st.ty);
+                    st = normalizeTy(st, st.ty);
+                    st = substSelfAs(st, String::fromStr("Self"), carrierTy, st.ty);
+                    st = normalizeTy(st, st.ty);
+                    if st.status != 0 {
+                        st.projEqs = outerPE; st.constEqs = outerCE; st.activeBounds = outerAB;
+                        st.status = 0; st.msg = String::new();
+                        st = rollbackPreRegisteredOpaque(st, &fnName, &carrierName, &plan, hadPrevFn, hadPrevType, hadPrevOwn, hadPrevCarrier, savedRefLen);
+                        return (st, false);
+                    };
+                    fwdPtys.push(st.ty);
+                };
+                st = substTraitArgs(st, &tparams, &(*entry).args, mfs.rty);
+                st = substSelfAs(st, String::fromStr("Self"), selfParamTy, st.ty);
+                st = normalizeTy(st, st.ty);
+                st = substSelfAs(st, String::fromStr("Self"), carrierTy, st.ty);
+                st = normalizeTy(st, st.ty);
+                if st.status != 0 {
+                    st.projEqs = outerPE; st.constEqs = outerCE; st.activeBounds = outerAB;
+                    st.status = 0; st.msg = String::new();
+                    st = rollbackPreRegisteredOpaque(st, &fnName, &carrierName, &plan, hadPrevFn, hadPrevType, hadPrevOwn, hadPrevCarrier, savedRefLen);
+                    return (st, false);
+                };
+                fwdRty = st.ty;
+                implFnNm = implFunctionName(&carrierName, &(*entry).spec, &mname);
+                st = addAssoc(st, &carrierName, &mname, &(*entry).spec);
+                st = fnTy(st, fwdPtys, fwdRty);
+                st.fns.insert(clone(implFnNm), st.ty);
+                if size(&mfs.froms) > 0 {
+                    st = putRefResult(st, clone(implFnNm), clone(mfs.params), clone(mfs.froms));
+                };
+                st.defState.fnOwnerName.insert(clone(implFnNm), clone(carrierName));
+                st.defState.fnMethodName.insert(clone(implFnNm), clone(mname));
+                st.defState.traitImplFns.insert(clone(implFnNm));
+                st.defState.fnTraitName.insert(clone(implFnNm), clone((*entry).name));
+                st.defState.fnTargetName.insert(clone(implFnNm), catStrings(catSStr(clone((*entry).name), "::"), clone(mname)));
+            };
+            st.projEqs = outerPE;
+            st.constEqs = outerCE;
+            st.activeBounds = outerAB;
+        };
+    };
+    st.implHeaders.opaque.preRegistered.insert(clone(carrierName));
+    return (st, true);
+};
+
+fn preRegisterOpaqueDefs(st: St, pendingIds: &List<Int>) -> (St, List<Int>) ~ {
+    let stillPending: List<Int> = [];
+    for i in 0..size(pendingIds) {
+        sid = get(*pendingIds, i);
+        stmt = unwrapOpaqueAttrStmt(&st, sid);
+        if stmt is AstStatement::OpaqueReturnDef {
+            od = stmt as AstStatement::OpaqueReturnDef;
+            (st, done) = preRegisterOneOpaque(st, od.bs, od.s);
+            if !done { stillPending.push(sid); };
+        };
+    };
+    return (st, stillPending);
+};
+
+fn rollbackPreRegisteredOpaque(
+    st: St,
+    fnName: &String,
+    carrierName: &String,
+    plan: &OpaqueBoundPlan,
+    hadPrevFn: Bool,
+    hadPrevType: Bool,
+    hadPrevOwn: Bool,
+    hadPrevCarrier: Bool,
+    savedRefLen: Int
+) -> St ~ {
+    st = erasePreRegisteredOpaqueEntries(st, carrierName, plan);
+    if !hadPrevFn { st.fns.remove(fnName); };
+    if !hadPrevType { st.types.remove(carrierName); };
+    if !hadPrevOwn { st.ownTypes.remove(carrierName); };
+    if !hadPrevCarrier { st.implHeaders.opaque.carriers.remove(carrierName); };
+    while size(&st.refResultNames) > savedRefLen ~ {
+        if size(&st.refResultNames) > 0 { st.refResultNames.pop(); };
+    };
+    while size(&st.refResultParams) > savedRefLen ~ {
+        if size(&st.refResultParams) > 0 { st.refResultParams.pop(); };
+    };
+    while size(&st.refResultFroms) > savedRefLen ~ {
+        if size(&st.refResultFroms) > 0 { st.refResultFroms.pop(); };
+    };
+    return st;
+};
+
+fn erasePreRegisteredOpaqueEntries(st: St, carrierName: &String, plan: &OpaqueBoundPlan) -> St ~ {
+    st.implHeaders.opaque.preRegistered.remove(carrierName);
+    for ci in 0..size(&plan.closure) {
+        ent = &get(plan.closure, ci);
+        key = pairKey(&(*ent).spec, carrierName);
+        st.impls.remove(&key);
+        st.implArgs.remove(&key);
+        st.implAssocTypes.remove(&key);
+        st.implAssocConsts.remove(&key);
+        skey = pairKey(&(*ent).name, carrierName);
+        st.implSpecs.remove(&skey);
+        tfIdx = st.traitFns.lookupIndex(&(*ent).name);
+        if tfIdx >= 0 {
+            tfIds = clone(*st.traitFns.valueRefAt(tfIdx));
+            for fi in 0..size(&tfIds) {
+                tf = traitFnOf(&st, get(&tfIds, fi));
+                mname = nameText(&st.nodes, tf.n);
+                implFnNm = implFunctionName(carrierName, &(*ent).spec, &mname);
+                st.fns.remove(&implFnNm);
+                st.defState.fnOwnerName.remove(&implFnNm);
+                st.defState.fnMethodName.remove(&implFnNm);
+                st.defState.traitImplFns.remove(&implFnNm);
+                st.defState.fnTraitName.remove(&implFnNm);
+                st.defState.fnTargetName.remove(&implFnNm);
+                akey = assocKey(carrierName, &mname);
+                st.assoc.remove(&akey);
+            };
+        };
+    };
+    return st;
+};
+
+fn clearPreRegisteredOpaqueImpls(st: St, carrierName: &String, plan: &OpaqueBoundPlan) -> St ~ {
+    if !st.implHeaders.opaque.preRegistered.contains(carrierName) { return st; };
+    return erasePreRegisteredOpaqueEntries(st, carrierName, plan);
+};
+
 fn checkOpaqueReturnFn(st: St, top: Bool, bsNode: Int, sNode: Int) -> St ~ {
     if !top {
         return typeError(st, String::fromStr("impl Trait return types are only supported on top-level named functions"));
@@ -1282,7 +1750,7 @@ fn validateOpaqueWitness(
     if !tyIsConcreteForOpaque(&st, witnessTy, 32) {
         return (typeError(st, catStrings(catSStr(catStrS("opaque return type of ", clone(*fnName)), " did not resolve to a concrete type: "), render(&st, witnessTy))), 0 - 1);
     };
-    if tyMentionsNamed(&st, witnessTy, carrierName, 32) {
+    if tyContainsCarrierTransitively(&st, witnessTy, carrierName) {
         return (typeError(st, catSStr(catStrS("opaque return type of ", clone(*fnName)), " cannot contain itself as its concrete witness")), 0 - 1);
     };
     wk = kindOf(&st, witnessTy);
@@ -1397,6 +1865,7 @@ fn finishOpaqueReturnFn(
 
     // 6. Emit and check forwarding impls ONLY for declared bounds & admissible transitive supertraits
     //    in topological supertrait-first order, preserving trait contracts (never witness-only postconditions).
+    st = clearPreRegisteredOpaqueImpls(st, carrierName, plan);
     let allOuts: List<Int> = [carrierStructNode];
     let allTypes: List<Int> = [];
     for ci in 0..size(&plan.closure) {
