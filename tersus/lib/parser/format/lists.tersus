@@ -1,0 +1,139 @@
+import parser::format::source { TriviaResult, FormatOutput, closingKind, formatIndentLimit, formatLineAt, formatLineBreak };
+import parser::lexer::lexer { LexedSource, TokenKind, lexSource, tokAt, lineColAtByte };
+import parser::syntax::syntax { newSt, listExpression, valueNode };
+import std::core::types { Option };
+
+struct ListShape { pub close: Int, pub commas: List<Int>, pub safe: Bool };
+
+fn isLayoutSpace(b: Int) -> Bool ~ { return b = 32 || b = 9 || b = 10 || b = 13; };
+
+fn onlyLayoutSpace(text: &String, start: Int, end: Int) -> Bool ~ {
+    if start < 0 || start > end || end > size(text.bytes) { return false; };
+    for i in start..end {
+        if !isLayoutSpace(toInt(get(&text.bytes, i))) { return false; };
+    };
+    return true;
+};
+
+fn lineIndent(text: &String, start: Int) -> Int ~ {
+    if start < 0 || start > size(text.bytes) { return -1; };
+    i = start;
+    while i > 0 [{ affirm i >= 0; affirm i <= start; }] ~ {
+        if start - i > formatIndentLimit() { return -1; };
+        b = toInt(get(&text.bytes, i - 1));
+        if b = 10 { return start - i; };
+        if b != 32 { return -1; };
+        i = i - 1;
+    };
+    return if start <= formatIndentLimit() { start } else { -1 };
+};
+
+fn literalSite(src: &LexedSource, i: Int) -> Int ~ {
+    if i < 1 { return -1; };
+    before = tokAt(src, i - 1);
+    if before.kind is TokenKind::KwReturn { return lineIndent(&src.text, before.start); };
+    if i >= 2 && before.kind is TokenKind::Eq {
+        lhs = tokAt(src, i - 2);
+        if lhs.kind is TokenKind::Ident { return lineIndent(&src.text, lhs.start); };
+    };
+    return -1;
+};
+
+fn listShape(src: &LexedSource, lo: Int) -> ListShape ~ {
+    i = lo + 1;
+    safe = true;
+    depth = 0;
+    commas = [];
+    prevEnd = tokAt(src, lo).end;
+    while i < size(src.tokens) ~ {
+        t = tokAt(src, i);
+        if !onlyLayoutSpace(&src.text, prevEnd, t.start) { safe = false; };
+        if depth = 0 && t.kind is TokenKind::RBracket { return ListShape { close: i, commas: commas, safe: safe }; };
+        if depth = 0 {
+            if t.kind is TokenKind::Comma { commas.push(i); };
+            if t.kind is TokenKind::Lt || t.kind is TokenKind::Gt { safe = false; };
+        };
+        delim = closingKind(t.kind);
+        if delim > 0 { depth = depth + 1; } else if delim < 0 { depth = depth - 1; };
+        if depth < 0 { return ListShape { close: i, commas: [], safe: false }; };
+        prevEnd = t.end;
+        i = i + 1;
+    };
+    return ListShape { close: i, commas: [], safe: false };
+};
+
+fn listPushRange(out: &mut String, text: &String, start: Int, end: Int) -> Int writes(out) ~ {
+    if start < 0 || end < start || end > size(text.bytes) { return 0; };
+    return out.pushStrView(text.sub(start, end));
+};
+
+fn emitItem<'a>(out: &mut FormatOutput, src: &LexedSource, first: Int, last: Int, indent: Int, comma: Bool, eol: Str<'a>) -> Int writes(out) ~ {
+    if first > last { return 0; };
+    out.append(eol);
+    out.spaces(indent);
+    out.range(&src.text, tokAt(src, first).start, tokAt(src, last).end);
+    if comma { out.append(","); };
+    return 1;
+};
+
+fn renderList<'a>(out: &mut FormatOutput, src: &LexedSource, lo: Int, shape: &ListShape, indent: Int, finalComma: Bool, eol: Str<'a>) -> Int writes(out) ~ {
+    out.append("[");
+    first = lo + 1;
+    for comma in &shape.commas {
+        if out.overflow { return 0; };
+        emitItem(out, src, first, comma - 1, indent + 4, true, eol);
+        first = comma + 1;
+    };
+    emitItem(out, src, first, shape.close - 1, indent + 4, finalComma, eol);
+    out.append(eol);
+    out.spaces(indent);
+    return out.append("]");
+};
+
+fn formatLists(text: String) -> TriviaResult ~ {
+    src = lexSource(text);
+    out = FormatOutput::new();
+    copied = 0;
+    depth = 0;
+    proofDepth = 0;
+    i = 0;
+    while i < size(&src.tokens) && !out.overflow ~ {
+        t = tokAt(&src, i);
+        delim = closingKind(t.kind);
+        if delim > 0 { depth = depth + 1; } else if delim < 0 { depth = depth - 1; };
+        if proofDepth > depth { proofDepth = 0; };
+        if t.kind is TokenKind::LBracket {
+            if proofDepth = 0 && tokAt(&src, i + 1).kind is TokenKind::LBrace { proofDepth = depth; };
+            indent = literalSite(&src, i);
+            if indent >= 0 {
+                shape = listShape(&src, i);
+                if shape.safe && shape.close > i + 1 {
+                    close = tokAt(&src, shape.close);
+                    after = tokAt(&src, shape.close + 1);
+                    line = formatLineAt(&src, t.start);
+                    extra = if after.kind is TokenKind::Semi { 1 } else { 0 };
+                    if line != formatLineAt(&src, close.end) || get(lineColAtByte(&src, close.end), 1) - 1 + extra > 100 {
+                        state = newSt();
+                        state.pos = i;
+                        parsed = listExpression(&src, state);
+                        if parsed.out is Option::Some && parsed.st.pos = shape.close + 1 {
+                            scalar = newSt();
+                            scalar.pos = i;
+                            literal = valueNode(&src, scalar);
+                            // Commas affect both callable contract identity and the scalar-list fast path.
+                            finalComma = proofDepth = 0 && !(literal.out is Option::Some && literal.st.pos = shape.close + 1);
+                            out.range(&src.text, copied, t.start);
+                            renderList(&mut out, &src, i, &shape, indent, finalComma, formatLineBreak(&src, line));
+                            copied = close.end;
+                        };
+                    };
+                };
+                i = shape.close - 1;
+            };
+        };
+        i = i + 1;
+    };
+    if copied = 0 { return TriviaResult { text: src.text, supported: true, changed: false }; };
+    out.range(&src.text, copied, size(&src.text.bytes));
+    return out.finish(src.text);
+};

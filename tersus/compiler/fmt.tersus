@@ -1,0 +1,142 @@
+import std::fs { FileType, Metadata, metadata, readToString, splitParentBaseStr, symlinkMetadata, writeAtomicOpen };
+import std::io { stdout, writeStr };
+import std::process { Command, Stdio };
+
+import compiler::capture { findPackageRoot };
+import compiler::cliargs { FmtMode };
+import compiler::clioutput { failLine };
+import compiler::os { absPath, baseName, dirName, readStdinBlocking, renamePath, unlinkPath };
+
+fn writeFormattedFile(path: &String, text: &String, originalText: &String, original: Metadata) -> Bool ~ {
+    v = path.asStr();
+    parts = splitParentBaseStr(v);
+    mode = intrinsic::bitAnd(original.mode, 511);
+    let Result::Ok { value: (f, tmp) } = writeAtomicOpen(v, parts.parent, parts.base, mode) else { return false; };
+    wr = writeStr(&mut f, text);
+    synced = wr is Result::Ok && f.syncAll() is Result::Ok;
+    closed = f.close() is Result::Ok;
+    // Make rename the last fallible step; an error must not report a failed write after replacing the source.
+    if synced && closed {
+        current = symlinkMetadata(path);
+        if current is Result::Ok && (current as Result::Ok).value = original {
+            readBack = readToString(path, size(originalText.bytes) + 1);
+            if readBack is Result::Ok {
+                currentText = (readBack as Result::Ok).value;
+                afterRead = symlinkMetadata(path);
+                if currentText.eqStr(originalText.asStr()) && afterRead is Result::Ok
+                    && (afterRead as Result::Ok).value = original && renamePath(&tmp, path) { return true; };
+            };
+        };
+    };
+    d = unlinkPath(&tmp);
+    return false;
+};
+
+fn printFormattedText(target: &String, text: &String) -> Int ~ {
+    out = stdout();
+    if writeStr(&mut out, text) is Result::Err {
+        d = failLine("fmt: could not write stdout for ", target);
+        return 1;
+    };
+    return 0;
+};
+
+fn skippedFormat(mode: FmtMode, target: &String, text: &String) -> Int ~ {
+    d = failLine("fmt: skipped unsupported source: ", target);
+    if mode is FmtMode::Stdout {
+        dw = printFormattedText(target, text);
+    };
+    return 1;
+};
+
+fn formatInFrontend(marker: Bool, pkg: &String, text: &String) -> Option<String> ~ {
+    kind = if marker { "marker " } else { "source " };
+    header = String::fromStr(kind);
+    pkgLen = String::fromInt(size(&pkg.bytes));
+    textLen = String::fromInt(size(&text.bytes));
+    d0 = header.pushStr(&pkgLen);
+    d1 = header.pushStrView(" ");
+    d2 = header.pushStr(&textLen);
+    d3 = header.pushStrView("\n");
+    exe = String::fromStr("/proc/self/exe");
+    cmd = Command::new(&exe)
+        .argStr("__tersus_fe").argStr("fmt")
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let Result::Ok { value: child } = cmd.spawn() else { return Option::None; };
+    let Option::Some { value: input } = child.takeStdin() else {
+        dWait = child.waitWithOutput();
+        return Option::None;
+    };
+    // The frontend reads through EOF before responding, so these blocking writes cannot deadlock on stdout.
+    sent = writeStr(&mut input, &header) is Result::Ok && writeStr(&mut input, pkg) is Result::Ok && writeStr(&mut input, text) is Result::Ok;
+    closed = input.close() is Result::Ok;
+    let Result::Ok { value: response } = child.waitWithOutput() else { return Option::None; };
+    if !sent || !closed || !response.status.success() { return Option::None; };
+    return Option::Some { value: String::fromBytes(response.stdout) };
+};
+
+fn formatInput(mode: FmtMode, target: &String, pkg: &String, text: String, original: Option<Metadata>) -> Int ~ {
+    result = formatInFrontend(baseName(target).eqStr("package.tersus"), pkg, &text);
+    let Option::Some { value: response } = result else {
+        d = failLine("fmt: frontend failed: ", target);
+        if mode is FmtMode::Stdout { printed = printFormattedText(target, &text); };
+        return 1;
+    };
+    if response.eqStr("s") { return skippedFormat(mode, target, &text); };
+    if response.eqStr("u") {
+        return if mode is FmtMode::Stdout { printFormattedText(target, &text) } else { 0 };
+    };
+    n = size(&response.bytes);
+    // A changed reply carries a trailer written only after the complete body.
+    if n < 2 || !response.startsWith("c") || !response.endsWith("!") {
+        d = failLine("fmt: frontend failed: ", target);
+        if mode is FmtMode::Stdout { printed = printFormattedText(target, &text); };
+        return 1;
+    };
+    if mode is FmtMode::Check {
+        d = failLine("fmt: needs formatting: ", target);
+        return 1;
+    };
+    formatted = response.slice(1, n - 1);
+    if mode is FmtMode::Stdout { return printFormattedText(target, &formatted); };
+    if original is Option::Some && writeFormattedFile(target, &formatted, &text, (original as Option::Some).value) { return 0; };
+    d = failLine("fmt: could not replace file: ", target);
+    return 1;
+};
+
+fn runFormatCommand(mode: FmtMode, target: &String, stdinPackage: &String) -> Int ~ {
+    limit = 16777216;
+    if target.eqStr("-") {
+        rd = readStdinBlocking(limit);
+        if !rd.ok {
+            d = failLine("fmt: could not read standard input: ", target);
+            return 1;
+        };
+        return formatInput(mode, target, stdinPackage, rd.value, Option::None);
+    };
+    md = if mode is FmtMode::Write { symlinkMetadata(target) } else { metadata(target) };
+    let Result::Ok { value: info } = md else {
+        d = failLine("fmt: could not open file: ", target);
+        return 1;
+    };
+    if !(info.fileType is FileType::File) {
+        d = failLine("fmt: expected a regular file: ", target);
+        return 1;
+    };
+    if info.size > limit {
+        d = failLine("fmt: file exceeds 16 MiB: ", target);
+        return 1;
+    };
+    let Result::Ok { value: text } = readToString(target, limit + 1) else {
+        d = failLine("fmt: could not read file: ", target);
+        return 1;
+    };
+    if size(&text.bytes) > limit {
+        d = failLine("fmt: file exceeds 16 MiB: ", target);
+        return 1;
+    };
+    path = absPath(target);
+    root = findPackageRoot(dirName(&path));
+    pkg = if root.ok { baseName(&root.value) } else { String::new() };
+    return formatInput(mode, target, &pkg, text, Option::Some { value: info });
+};

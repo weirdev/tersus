@@ -1,0 +1,82 @@
+import parser::format::conditionals { formatConditionals };
+import parser::format::contracts { formatContracts };
+import parser::format::headers { formatHeaders };
+import parser::format::imports { sortImports };
+import parser::format::lists { formatLists };
+import parser::format::source { TriviaResult, formatByteLimit, formatIndentLimit, formatLineAt, normalizeLexedComments };
+import parser::format::statements { splitStatementLines };
+import parser::lexer::lexer { LexedSource, TokenKind, lexSource, tokAt };
+
+fn skipped(text: String) -> TriviaResult ~ {
+    return TriviaResult { text: text, supported: false, changed: false };
+};
+
+fn importLayoutGrowth(src: &LexedSource) -> Int ~ {
+    growth = 0;
+    i = 0;
+    while i < size(src.tokens) ~ {
+        first = tokAt(src, i);
+        if first.kind is TokenKind::KwPub && tokAt(src, i + 1).kind is TokenKind::KwImport { i = i + 1; }
+        else if !(first.kind is TokenKind::KwImport) { break; };
+        i = i + 1;
+        names = 0;
+        selective = false;
+        while i < size(src.tokens) ~ {
+            kind = tokAt(src, i).kind;
+            if kind is TokenKind::Semi || kind is TokenKind::Eof { break; };
+            if kind is TokenKind::LBrace { selective = true; };
+            if selective && kind is TokenKind::Ident { names = names + 1; };
+            i = i + 1;
+        };
+        // Import sorting can add a separator; a selective import can also copy its indent for every name.
+        growth = growth + 4;
+        line = formatLineAt(src, first.start);
+        if names > 0 && line = formatLineAt(src, tokAt(src, i).end) {
+            indent = first.start;
+            while indent > 0 && indent <= size(&src.text.bytes) && first.start - indent <= formatIndentLimit() ~ {
+                b = toInt(get(&src.text.bytes, indent - 1));
+                if b != 32 && b != 9 && b != 13 { break; };
+                indent = indent - 1;
+            };
+            width = first.start - indent;
+            if width > formatIndentLimit() { return formatByteLimit() + 1; };
+            growth = growth + (names + 1) * (width + 6);
+        };
+        i = i + 1;
+    };
+    return growth;
+};
+
+fn formatOnce(text: String, packageName: &String) -> TriviaResult ~ {
+    src = lexSource(text);
+    importGrowth = importLayoutGrowth(&src);
+    trivia = normalizeLexedComments(src);
+    if !trivia.supported || size(&trivia.text.bytes) + importGrowth > formatByteLimit() { return skipped(trivia.text); };
+    imports = sortImports(trivia.text, packageName);
+    if !imports.supported || size(&imports.text.bytes) > formatByteLimit() { return skipped(imports.text); };
+    statements = splitStatementLines(imports.text);
+    if !statements.supported { return statements; };
+    contracts = formatContracts(statements.text);
+    if !contracts.supported { return contracts; };
+    headers = formatHeaders(contracts.text);
+    if !headers.supported { return headers; };
+    lists = formatLists(headers.text);
+    if !lists.supported { return lists; };
+    return formatConditionals(lists.text);
+};
+
+fn formatSource(text: String, packageName: &String) -> TriviaResult ~ {
+    if size(&text.bytes) > formatByteLimit() { return skipped(text); };
+    first = formatOnce(text.clone(), packageName);
+    if !first.supported { return skipped(text); };
+    if first.text = text { return TriviaResult { text: text, supported: true, changed: false }; };
+    current = first.text;
+    // Compaction can expose a boundary to a rule that already ran. Publish only a fixed point.
+    for pass in 0..7 {
+        next = formatOnce(current.clone(), packageName);
+        if !next.supported { return skipped(text); };
+        if next.text = current { return TriviaResult { text: current, supported: true, changed: true }; };
+        current = next.text;
+    };
+    return skipped(text);
+};

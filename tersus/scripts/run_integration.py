@@ -141,6 +141,9 @@ def manifest(compiler):
                 *both('io_pool_teardown_posix'),
                 *both('native_threads'),
                 native('parser_unicode', ('data', 'parser'), entry_finish=True),
+                *(native(f'formatter_{name}', ('data', 'parser'), entry_finish=True)
+                  for name in ('trivia', 'imports', 'contracts', 'headers', 'lists', 'conditionals', 'marker', 'source')),
+                python('formatter_cli'),
                 native('elf_audit_test', ('compiler',), entry_finish=True),
                 native('native_interfaces', mir, checked=False, entry_finish=True),
                 native('selected_imports', mir, checked=False, entry_finish=True),

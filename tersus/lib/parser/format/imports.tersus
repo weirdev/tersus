@@ -1,0 +1,249 @@
+import std::slice { sortByInPlace };
+import parser::format::lists { onlyLayoutSpace };
+import parser::format::source { TriviaResult };
+import parser::lexer::lexer { LexedSource, TokenKind, lexSource, tokKindAt, tokStartAt, tokEndAt, tokStr };
+import parser::syntax::syntax { FileImport, fileHeadDetailed, newSt };
+
+struct ImportSpan {
+    start: Int, end: Int, group: Int, path: String,
+    indentStart: Int, tokenStart: Int, open: Int, close: Int
+};
+struct ImportLead { start: Int, detached: Bool };
+struct ImportTail { end: Int, sameLine: Bool };
+
+fn importByte(text: &String, at: Int) -> Int ~ {
+    if at < 0 || at >= size(&text.bytes) { return -1; };
+    return toInt(get(&text.bytes, at));
+};
+
+fn importSpace(b: Int) -> Bool { return b = 32 || b = 9 || b = 13; };
+
+fn importLineBreak(text: &String, at: Int) -> Bool ~ {
+    b = importByte(text, at);
+    return b = 10 || (b = 13 && importByte(text, at + 1) = 10);
+};
+
+fn importTail(text: &String, semiEnd: Int, nextToken: Int) -> ImportTail ~ {
+    p = semiEnd;
+    while p < nextToken && importSpace(importByte(text, p)) && !importLineBreak(text, p) ~ {
+        p = p + 1;
+    };
+    if p < nextToken && importByte(text, p) = 47 && importByte(text, p + 1) = 47 {
+        while p < nextToken && !importLineBreak(text, p) ~ { p = p + 1; };
+        return ImportTail { end: p, sameLine: false };
+    };
+    if p < nextToken || p = size(&text.bytes) { return ImportTail { end: p, sameLine: false }; };
+    return ImportTail { end: semiEnd, sameLine: true };
+};
+
+fn importLead(text: &String, gapStart: Int, tokenStart: Int) -> ImportLead ~ {
+    p = gapStart;
+    lineStart = gapStart;
+    firstComment = -1;
+    inComment = false;
+    detached = false;
+    while p < tokenStart ~ {
+        b = importByte(text, p);
+        if b = 10 {
+            if !inComment && firstComment >= 0 {
+                detached = true;
+                firstComment = -1;
+            };
+            lineStart = p + 1;
+            inComment = false;
+        } else if !inComment && b = 47 && importByte(text, p + 1) = 47 {
+            if firstComment < 0 { firstComment = lineStart; };
+            inComment = true;
+        };
+        p = p + 1;
+    };
+    if firstComment >= 0 { return ImportLead { start: firstComment, detached: detached }; };
+    if gapStart > 0 && lineStart = gapStart { lineStart = tokenStart; };
+    return ImportLead { start: lineStart, detached: detached };
+};
+
+fn importBefore(a: &ImportSpan, b: &ImportSpan) -> Bool {
+    if a.group != b.group { return a.group < b.group; };
+    cmp = a.path.cmp(&b.path);
+    if cmp != 0 { return cmp < 0; };
+    return a.start < b.start;
+};
+
+fn sortImportSpans(spans: List<ImportSpan>) -> List<ImportSpan> ~ {
+    sorted = spans;
+    sortByInPlace(&mut sorted, fn(a: &ImportSpan, b: &ImportSpan) -> Bool { return importBefore(a, b); });
+    return sorted;
+};
+
+fn importSeparator(text: &String, end: Int) -> Str<'static> ~ {
+    p = 0;
+    sawLf = false;
+    while p <= end ~ {
+        b = importByte(text, p);
+        if b = 13 && importLineBreak(text, p) { return "\r\n"; };
+        if b = 10 { sawLf = true; };
+        p = p + 1;
+    };
+    if !sawLf {
+        while p < size(&text.bytes) && !importLineBreak(text, p) ~ { p = p + 1; };
+        if importByte(text, p) = 13 { return "\r\n"; };
+    };
+    return "\n";
+};
+
+fn importIndentStart(text: &String, start: Int, tokenStart: Int) -> Int ~ {
+    p = tokenStart;
+    while p > start && importSpace(importByte(text, p - 1)) ~ { p = p - 1; };
+    return p;
+};
+
+fn overlongImportLine(text: &String, start: Int, end: Int) -> Bool ~ {
+    if start > end { return false; };
+    width = 0;
+    for p in start..end {
+        b = importByte(text, p);
+        if b = 10 { return false; };
+        if b = 9 { width = width + 8 - width % 8; }
+        else if b < 128 || b >= 192 { width = width + 1; };
+    };
+    return width > 100;
+};
+
+fn onlyImportSpace(text: &String, start: Int, end: Int) -> Bool ~ {
+    if start > end { return false; };
+    for p in start..end {
+        if !importSpace(importByte(text, p)) { return false; };
+    };
+    return true;
+};
+
+fn selectiveImportOpen(src: &LexedSource, imp: &FileImport, first: Int, close: Int) -> Int ~ {
+    if !imp.hasNames || size(&imp.names) = 0 { return -1; };
+    pubTokens = if imp.isPub { 1 } else { 0 };
+    aliasTokens = if imp.hasAlias { 2 } else { 0 };
+    open = first + pubTokens + 2 * size(&imp.path) + aliasTokens;
+    if close - open != 2 * size(&imp.names) || !(tokKindAt(src, open) is TokenKind::LBrace)
+        || !(tokKindAt(src, close) is TokenKind::RBrace) { return -1; };
+    p = open + 1;
+    prevEnd = tokEndAt(src, open);
+    for name in &imp.names {
+        if p > open + 1 {
+            if !(tokKindAt(src, p) is TokenKind::Comma)
+                || !onlyImportSpace(&src.text, prevEnd, tokStartAt(src, p)) { return -1; };
+            prevEnd = tokEndAt(src, p);
+            p = p + 1;
+        };
+        if !(tokKindAt(src, p) is TokenKind::Ident) || !name.eqStr(tokStr(src, p))
+            || !onlyImportSpace(&src.text, prevEnd, tokStartAt(src, p)) { return -1; };
+        prevEnd = tokEndAt(src, p);
+        p = p + 1;
+    };
+    if !onlyImportSpace(&src.text, prevEnd, tokStartAt(src, close)) { return -1; };
+    return open;
+};
+
+fn pushImportRange(out: &mut String, text: &String, start: Int, end: Int) -> Bool writes(out) ~ {
+    if start < 0 || end < start || end > size(&text.bytes) { return false; };
+    out.pushStrView(text.sub(start, end));
+    return true;
+};
+
+fn appendImport<'a>(out: &mut String, src: &LexedSource, span: &ImportSpan, lineBreak: Str<'a>) -> Bool writes(out) ~ {
+    if span.open < 0 { return pushImportRange(out, &src.text, span.start, span.end); };
+    indentStart = span.indentStart;
+    tokenStart = span.tokenStart;
+    if indentStart < 0 || tokenStart < indentStart || tokenStart > size(&src.text.bytes) { return false; };
+    indent = src.text.sub(indentStart, tokenStart);
+    first = span.open + 1;
+    close = span.close;
+    if first > close { return false; };
+    if !pushImportRange(out, &src.text, span.start, tokEndAt(src, span.open)) { return false; };
+    for p in first..close {
+        if tokKindAt(src, p) is TokenKind::Ident {
+            out.pushStrView(lineBreak);
+            out.pushStrView(indent);
+            out.pushStrView("    ");
+        };
+        if !pushImportRange(out, &src.text, tokStartAt(src, p), tokEndAt(src, p)) { return false; };
+    };
+    out.pushStrView(lineBreak);
+    out.pushStrView(indent);
+    return pushImportRange(out, &src.text, tokStartAt(src, span.close), span.end);
+};
+
+fn unchangedImports(text: String, supported: Bool) -> TriviaResult ~ {
+    return TriviaResult { text: text, supported: supported, changed: false };
+};
+
+fn sortImports(text: String, packageName: &String) -> TriviaResult ~ {
+    src = lexSource(text);
+    parsed = fileHeadDetailed(&src, newSt());
+    let Option::Some { value: imports } = parsed.out else { return unchangedImports(src.text, false); };
+    if size(&imports) = 0 { return unchangedImports(src.text, true); };
+    headEnd = parsed.st.pos;
+
+    spans = [];
+    pos = 0;
+    prefixEnd = 0;
+    suffixStart = 0;
+    bodyOnImportLine = false;
+    for imp in &imports {
+        first = pos;
+        tokenStart = tokStartAt(&src, first);
+        lead = importLead(&src.text, suffixStart, tokenStart);
+        indentStart = importIndentStart(&src.text, lead.start, tokenStart);
+        spanStart = if first = 0 && onlyLayoutSpace(&src.text, 0, lead.start) { indentStart } else { lead.start };
+        if first = 0 { prefixEnd = spanStart; }
+        else if lead.detached { return unchangedImports(src.text, false); };
+
+        // The import grammar contains no semicolon before the declaration terminator.
+        while pos < headEnd && !(tokKindAt(&src, pos) is TokenKind::Semi) ~ { pos = pos + 1; };
+        if pos >= headEnd || size(&imp.path) = 0 { return unchangedImports(src.text, false); };
+        close = pos - 1;
+        semiEnd = tokEndAt(&src, pos);
+        pos = pos + 1;
+        tail = importTail(&src.text, semiEnd, tokStartAt(&src, pos));
+        suffixStart = tail.end;
+        bodyOnImportLine = tail.sameLine;
+
+        root = &get(imp.path, 0);
+        group = if root.eqStr("std") { 0 } else if root.eqStr(packageName.asStr()) { 2 } else { 1 };
+        path = String::new();
+        for segment in &imp.path {
+            if size(&path.bytes) > 0 { path.pushStrView("::"); };
+            path.pushStrView(segment.asStr());
+        };
+        open = if imp.hasNames && overlongImportLine(&src.text, indentStart, semiEnd) {
+            selectiveImportOpen(&src, imp, first, close)
+        } else { -1 };
+        spans.push(ImportSpan {
+            start: spanStart, end: tail.end, group: group, path: path,
+            indentStart: indentStart, tokenStart: tokenStart, open: open, close: close
+        });
+    };
+
+    n = size(&src.text.bytes);
+    if pos != headEnd || prefixEnd < 0 || suffixStart < prefixEnd || suffixStart > n {
+        return unchangedImports(src.text, false);
+    };
+    lineBreak = importSeparator(&src.text, suffixStart);
+    sorted = sortImportSpans(spans);
+    out = String { bytes: List::withCapacity(n) };
+    out.pushStrView(src.text.sub(0, prefixEnd));
+    previous = -1;
+    for span in &sorted {
+        if span.start < prefixEnd || span.end < span.start || span.end > suffixStart || span.end > n {
+            return unchangedImports(src.text, false);
+        };
+        if previous >= 0 {
+            out.pushStrView(lineBreak);
+            if previous != span.group { out.pushStrView(lineBreak); };
+        };
+        if !appendImport(&mut out, &src, span, lineBreak) { return unchangedImports(src.text, false); };
+        previous = span.group;
+    };
+    if bodyOnImportLine && size(&sorted) > 1 { out.pushStrView(lineBreak); };
+    out.pushStrView(src.text.sub(suffixStart, n));
+    if out.eqStr(src.text.asStr()) { return unchangedImports(src.text, true); };
+    return TriviaResult { text: out, supported: true, changed: true };
+};

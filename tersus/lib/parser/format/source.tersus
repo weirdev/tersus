@@ -1,0 +1,162 @@
+import parser::lexer::lexer { LexedSource, TokenKind, lexSource, tokIsText };
+
+struct TriviaResult { pub text: String, pub supported: Bool, pub changed: Bool };
+struct CommentGap { pub start: Int, pub end: Int };
+struct Scan { pub supported: Bool, pub gaps: List<CommentGap> };
+
+fn formatByteLimit() -> Int { return 16777216; };
+fn formatIndentLimit() -> Int { return 100; };
+
+struct FormatOutput { pub text: String, pub overflow: Bool };
+
+impl FormatOutput {
+    fn new() -> Self ~ { return FormatOutput { text: String::new(), overflow: false }; };
+
+    fn append<'a>(self: &mut Self, part: Str<'a>) -> Int writes(self) ~ {
+        if self.overflow { return 0; };
+        if part.bytes.len > formatByteLimit() - size(&self.text.bytes) {
+            self.overflow = true;
+            return 0;
+        };
+        return self.text.pushStrView(part);
+    };
+
+    fn range(self: &mut Self, text: &String, start: Int, end: Int) -> Int writes(self) ~ {
+        if start < 0 || end < start || end > size(text.bytes) { return 0; };
+        return self.append(text.sub(start, end));
+    };
+
+    fn spaces(self: &mut Self, count: Int) -> Int writes(self) ~ {
+        if self.overflow || count <= 0 { return 0; };
+        if count > formatByteLimit() - size(&self.text.bytes) {
+            self.overflow = true;
+            return 0;
+        };
+        for i in 0..count { self.text.pushByte(toByte(32)); };
+        return count;
+    };
+
+    fn finish(self: Self, original: String) -> TriviaResult ~ {
+        if self.overflow { return TriviaResult { text: original, supported: false, changed: false }; };
+        changed = self.text != original;
+        return TriviaResult { text: self.text, supported: true, changed: changed };
+    };
+};
+
+fn formatLineStart(src: &LexedSource, line: Int) -> Int ~ {
+    if line < 0 || line >= size(src.lineStarts) { return size(src.text.bytes); };
+    return get(src.lineStarts, line);
+};
+
+fn formatLineAt(src: &LexedSource, at: Int) -> Int ~ {
+    lo = 0;
+    hi = size(src.lineStarts);
+    while lo + 1 < hi ~ {
+        mid = lo + (hi - lo) / 2;
+        if formatLineStart(src, mid) <= at { lo = mid; } else { hi = mid; };
+    };
+    return lo;
+};
+
+fn formatLineBreak(src: &LexedSource, line: Int) -> Str<'static> ~ {
+    after = if line + 1 < size(src.lineStarts) { line + 1 } else { line };
+    if after > 0 && after < size(src.lineStarts) {
+        at = get(src.lineStarts, after) - 2;
+        if at >= 0 && at < size(src.text.bytes) && toInt(get(&src.text.bytes, at)) = 13 { return "\r\n"; };
+    };
+    return "\n";
+};
+
+fn formatIndentEnd(text: &String, start: Int, stop: Int) -> Int ~ {
+    at = start;
+    while at >= 0 && at < stop && at < size(text.bytes) && at - start <= formatIndentLimit() ~ {
+        b = toInt(get(&text.bytes, at));
+        if b != 32 && b != 9 { break; };
+        at = at + 1;
+    };
+    return at;
+};
+
+fn closingKind(kind: TokenKind) -> Int ~ {
+    if kind is TokenKind::LParen { return 1; };
+    if kind is TokenKind::LBracket { return 2; };
+    if kind is TokenKind::LBrace { return 3; };
+    if kind is TokenKind::RParen { return -1; };
+    if kind is TokenKind::RBracket { return -2; };
+    if kind is TokenKind::RBrace { return -3; };
+    return 0;
+};
+
+fn trailingCommentAt(text: &String, start: Int, end: Int) -> Int ~ {
+    if start < 0 || start > end || end > size(text.bytes) { return -1; };
+    i = start;
+    while i < end ~ {
+        b = toInt(get(&text.bytes, i));
+        if b != 32 && b != 9 {
+            if b = 47 && i + 1 < end && toInt(get(&text.bytes, i + 1)) = 47 { return i; };
+            return -1;
+        };
+        i = i + 1;
+    };
+    return -1;
+};
+
+fn hasCanonicalCommentGap(text: &String, start: Int, end: Int) -> Bool ~ {
+    if start < 0 || end > size(text.bytes) || end - start != 2 { return false; };
+    return toInt(get(&text.bytes, start)) = 32 && toInt(get(&text.bytes, start + 1)) = 32;
+};
+
+fn scanCommentGaps(src: &LexedSource) -> Scan ~ {
+    gaps = [];
+    stack = [];
+    prevEnd = -1;
+    index = 0;
+    for token in &src.tokens {
+        if (token.kind is TokenKind::Unknown && !tokIsText(src, index, "_"))
+            || token.kind is TokenKind::UnterminatedString {
+            return Scan { supported: false, gaps: [] };
+        };
+        closer = closingKind(token.kind);
+        if closer > 0 {
+            if size(&stack) >= 256 { return Scan { supported: false, gaps: [] }; };
+            stack.push(closer);
+        } else if closer < 0 {
+            if size(&stack) = 0 { return Scan { supported: false, gaps: [] }; };
+            if last(&stack) != -closer { return Scan { supported: false, gaps: [] }; };
+            stack.pop();
+        };
+        if prevEnd >= 0 && token.start - prevEnd >= 2 {
+            at = trailingCommentAt(&src.text, prevEnd, token.start);
+            if at >= 0 && !hasCanonicalCommentGap(&src.text, prevEnd, at) {
+                gaps.push(CommentGap { start: prevEnd, end: at });
+            };
+        };
+        prevEnd = token.end;
+        index = index + 1;
+    };
+    return Scan { supported: size(&stack) = 0, gaps: gaps };
+};
+
+fn normalizeTrailingComments(text: String) -> TriviaResult ~ {
+    return normalizeLexedComments(lexSource(text));
+};
+
+fn normalizeLexedComments(src: LexedSource) -> TriviaResult ~ {
+    scan = scanCommentGaps(&src);
+    if !scan.supported || size(&scan.gaps) = 0 {
+        return TriviaResult { text: src.text, supported: scan.supported, changed: false };
+    };
+    length = size(&src.text.bytes);
+    out = FormatOutput::new();
+    offset = 0;
+    for gap in &scan.gaps [{ affirm offset >= 0; affirm offset <= length; }] {
+        if gap.start < offset || gap.end < gap.start || gap.end > length {
+            return TriviaResult { text: src.text, supported: false, changed: false };
+        };
+        out.range(&src.text, offset, gap.start);
+        out.append("  ");
+        offset = gap.end;
+    };
+    out.range(&src.text, offset, length);
+    return out.finish(src.text);
+};
