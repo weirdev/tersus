@@ -55,7 +55,7 @@ Global flags before the subcommand: `--std-root <dir>`, `--package-root <name=di
 - `./tersus assumptions <file|->`: list the user's unproved assumptions (`assume`, `Block::assumeRaw`/`assumeShared`, `axiom`, `extern fn`) with their positions; the installed std's own are not listed.
 - `./tersus validate-self`: rebuild the validator from `lib/validation/driver.tersus` and run a fresh uncached 3-side self-check.
 - `./tersus bootstrap [--check-fixpoints] [--emit-seed <path>] [--parallel] [--emit-unit <compiler|frontend|emitter|runtime> <path>] [--combine-seed <c.ll> <f.ll> <e.ll> <out.ll>]`: rebuild `C1`, `F1`, `E1` from source (optionally in parallel or one unit at a time, including `runtime` for `runtime.ll`), combine into unified `T1` (`tersus.ll`), and optionally write it or verify `T1 == T2` and `R1 == R2`.
-- `./tersus test [--shard k/n] [--filter <substr>] [paths...]`: run `.tests` corpus suites and `.tersus` integration tests over persistent workers.
+- `./tersus test [--list] [--filter <substr> | --exact <id>] [--skip <substr>]... [--shard k/n] [--allow-empty] [paths...]`: list IDs or run `.tests` corpus suites and `.tersus` integration tests. See `tests/FORMAT.md` for selection rules.
 
 ### Self-hosting rebuild
 ```sh

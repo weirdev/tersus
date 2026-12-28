@@ -111,6 +111,12 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual([s.name for s in runtime_b.lanes[1].suites[-2:]],
                          ['validator_observation_launcher', 'loop_observation'])
 
+    def test_selection_uses_requested_compiler_in_runtime_bucket(self):
+        compiler = '/tmp/alternate compiler'
+        bucket, = runner.select(runner.manifest(compiler), 'integration-runtime-b', ['test_selection'])
+        suite, = [s for lane in bucket.lanes for s in lane.suites]
+        self.assertEqual(suite.argv, ['python3', 'tests/integration/test_selection.py', compiler])
+
     def test_checked_and_fast_variants(self):
         native = [s for s in self.suites if s.argv[0] == './tersus']
         checked = {s.name.split(':')[0] for s in native if '--freestanding-checked' in s.argv}
