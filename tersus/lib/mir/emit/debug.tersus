@@ -1,3 +1,5 @@
+import std::map::map { findEntryMap };
+
 import data::defs::defs { DefEntry, defAt, defBaseDef };
 import data::meta::meta { mirAttrArg };
 
@@ -13,7 +15,7 @@ struct DebugInfo {
     pub functionRows: List<String>,
     pub files: HashMap<String, Int>,
     pub scopes: HashMap<Int, Int>,
-    pub locations: HashMap<String, Int>,
+    pub locations: HashMap<(Int, Int, Int, Int), Int>,
 };
 
 fn pushDebugInt<'a>(out: &mut String, prefix: Str<'a>, value: Int) -> Int ~ {
@@ -21,15 +23,20 @@ fn pushDebugInt<'a>(out: &mut String, prefix: Str<'a>, value: Int) -> Int ~ {
     return n +% Format::writeTo(value, out);
 };
 
-fn debugNode<'a>(d: &mut DebugInfo, text: Str<'a>, shared: Bool) -> Int ~ {
-    id = d.nextId;
-    d.nextId = id +| 1;
+fn debugNodeRows<'a>(nextId: &mut Int, target: &mut List<String>, text: Str<'a>) -> Int ~ {
+    id = *nextId;
+    *nextId = id +| 1;
     row = String::new();
     dId = pushDebugInt(&mut row, "!", id);
     dEq = row.pushStrView(" = ");
     dText = row.pushStrView(text);
-    if shared { d.rows.push(row); } else { d.functionRows.push(row); };
+    (*target).push(row);
     return id;
+};
+
+fn debugNode<'a>(d: &mut DebugInfo, text: Str<'a>, shared: Bool) -> Int ~ {
+    if shared { return debugNodeRows(&mut d.nextId, &mut d.rows, text); };
+    return debugNodeRows(&mut d.nextId, &mut d.functionRows, text);
 };
 
 fn llvmMetadataString(s: &String) -> String [{}] [{}] {
@@ -40,16 +47,20 @@ fn llvmMetadataString(s: &String) -> String [{}] [{}] {
     return out;
 };
 
-fn debugFile(d: &mut DebugInfo, file: &String) -> Int ~ {
-    i = d.files.lookupIndex(file);
-    if i >= 0 { return *d.files.valueRefAt(i); };
+fn debugFileIn(nextId: &mut Int, rows: &mut List<String>, files: &mut HashMap<String, Int>, file: &String) -> Int ~ {
+    i = (*files).lookupIndex(file);
+    if i >= 0 { return *(*files).valueRefAt(i); };
     quotedFile = llvmMetadataString(file);
     node = String::fromStr("!DIFile(filename: ");
     d0 = node.pushStr(&quotedFile);
     d1 = node.pushStrView(", directory: \"\")");
-    id = debugNode(d, node.asStr(), true);
-    d.files.insert(clone(file), id);
+    id = debugNodeRows(nextId, rows, node.asStr());
+    (*files).insertIfAbsent(clone(file), id);
     return id;
+};
+
+fn debugFile(d: &mut DebugInfo, file: &String) -> Int ~ {
+    return debugFileIn(&mut d.nextId, &mut d.rows, &mut d.files, file);
 };
 
 fn newDebugInfo(primary: &String) -> DebugInfo ~ {
@@ -72,8 +83,8 @@ fn debugPath(def: &DefEntry) -> String ~ {
     return path;
 };
 
-fn debugSubprogram(d: &mut DebugInfo, file: &String, name: &String, linkage: &String, line: Int) -> Int ~ {
-    fileId = debugFile(d, file);
+fn debugSubprogramIn(nextId: &mut Int, rows: &mut List<String>, files: &mut HashMap<String, Int>, unknownScopes: &mut HashSet<Int>, file: &String, name: &String, linkage: &String, line: Int) -> Int ~ {
+    fileId = debugFileIn(nextId, rows, files, file);
     known = !file.eqStr("<unknown>");
     shown = if known && line >= 0 && line <= 16777215 { line } else { 0 };
     quotedName = llvmMetadataString(name);
@@ -88,9 +99,13 @@ fn debugSubprogram(d: &mut DebugInfo, file: &String, name: &String, linkage: &St
     dLine = pushDebugInt(&mut sig, ", line: ", shown);
     dScopeLine = pushDebugInt(&mut sig, ", type: !3, scopeLine: ", shown);
     dTail = sig.pushStrView(", spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !0)");
-    scope = debugNode(d, sig.asStr(), true);
-    if !known { d.unknownScopes.insert(scope); };
+    scope = debugNodeRows(nextId, rows, sig.asStr());
+    if !known { (*unknownScopes).insert(scope); };
     return scope;
+};
+
+fn debugSubprogram(d: &mut DebugInfo, file: &String, name: &String, linkage: &String, line: Int) -> Int ~ {
+    return debugSubprogramIn(&mut d.nextId, &mut d.rows, &mut d.files, &mut d.unknownScopes, file, name, linkage, line);
 };
 
 fn debugFunction(d: &mut DebugInfo, defs: &List<DefEntry>, entry: Bool, symbol: &String, f: &Function) -> Int ~ {
@@ -117,12 +132,8 @@ fn debugLocation(d: &mut DebugInfo, scope: Int, sourceLine: Int, sourceCol: Int,
     known = !d.unknownScopes.contains(&scope);
     line = if known { sourceLine } else { 0 };
     col = if known { sourceCol } else { 0 };
-    key = String::new();
-    kScope = Format::writeTo(scope, &mut key);
-    kLine = pushDebugInt(&mut key, ":", line);
-    kCol = pushDebugInt(&mut key, ":", col);
-    kInline = pushDebugInt(&mut key, ":", inlinedAt);
-    i = d.locations.lookupIndex(&key);
+    key = (scope, line, col, inlinedAt);
+    i = findEntryMap(&d.locations, &key);
     if i >= 0 { return *d.locations.valueRefAt(i); };
     node = String::new();
     dLine = pushDebugInt(&mut node, "!DILocation(line: ", line);
@@ -130,22 +141,22 @@ fn debugLocation(d: &mut DebugInfo, scope: Int, sourceLine: Int, sourceCol: Int,
     dScope = pushDebugInt(&mut node, ", scope: !", scope);
     if inlinedAt >= 0 { dInline = pushDebugInt(&mut node, ", inlinedAt: !", inlinedAt); };
     dEnd = node.pushStrView(")");
-    id = debugNode(d, node.asStr(), false);
-    d.locations.insert(key, id);
+    id = debugNodeRows(&mut d.nextId, &mut d.functionRows, node.asStr());
+    d.locations.insertAbsent(key, id);
     return id;
 };
 
 fn debugSourceLocation(d: &mut DebugInfo, defs: &List<DefEntry>, scope: Int, loc: SourceLoc) -> Int ~ {
     if loc.inlineDef < 0 { return debugLocation(d, scope, loc.line, loc.col, 0 - 1); };
-    i = d.scopes.lookupIndex(&loc.inlineDef);
+    i = findEntryMap(&d.scopes, &loc.inlineDef);
     inlineScope = 0 - 1;
     if i >= 0 {
         inlineScope = *d.scopes.valueRefAt(i);
     } else {
         def = defAt(defs, defBaseDef(defs, loc.inlineDef));
         file = debugPath(&def);
-        inlineScope = debugSubprogram(d, &file, &def.displayName, String::new(), def.span.line);
-        d.scopes.insert(loc.inlineDef, inlineScope);
+        inlineScope = debugSubprogramIn(&mut d.nextId, &mut d.rows, &mut d.files, &mut d.unknownScopes, &file, &def.displayName, String::new(), def.span.line);
+        d.scopes.insertAbsent(loc.inlineDef, inlineScope);
     };
     site = debugLocation(d, scope, loc.callLine, loc.callCol, 0 - 1);
     return debugLocation(d, inlineScope, loc.line, loc.col, site);
@@ -156,7 +167,11 @@ fn debugSourceLocation(d: &mut DebugInfo, defs: &List<DefEntry>, scope: Int, loc
 fn flushDebugLocations(d: &mut DebugInfo, lines: &mut List<String>) -> Int ~ {
     if d.enabled {
         rows = mem::replace(&mut d.functionRows, []);
-        for row in &rows { lines.push(clone(row)); };
+        for i in 0..size(&rows) {
+            if i < size(&rows) {
+                lines.push(mem::replace(&mut get(rows, i), String::new()));
+            };
+        };
         locations = mem::replace(&mut d.locations, HashMap::new());
     };
     return 0;
