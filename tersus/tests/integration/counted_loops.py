@@ -86,6 +86,34 @@ goto 1''')
     assert b'%lc.' not in text and b'%loop.more' not in text, 'mixed latches claimed a disconnected header'
 
 
+def check_call_destination(compiler):
+    raw = MIR.removeprefix('pass emit\n').format(setup='', mutation='')
+    raw = raw.replace('defs 2\n', 'defs 3\n').replace(
+        'ownership 0\n', 'def 2 fn "newBound" "newBound" "" "" "" 1 1 -1 -1 -1 "" 0 0 0 0\nownership 0\n',
+    )
+    raw = raw.replace('main "main" params', '''function "newBound" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0
+fnmeta kind fn span 1 1 extern none flags 0 0 attrs 0 def 2
+local 0 return none int
+block 0
+assign 0 use const int 1
+return
+end
+main "main" params''')
+    for destination, counted in ((5, True), (2, False)):
+        case = raw.replace('block 2\n', f'block 2\ncall const fn "newBound" 0 {destination} 4\nblock 4\n')
+        text = run(compiler, '__tersus_em', 'bodies', stdin=case.encode()).stdout
+        assert re.search(
+            rb'(%c\d+) = call i64 @"fn\.newBound"\(\)\n    store i64 \1, ptr %l\.' + str(destination).encode() + rb'\b',
+            text,
+        ), 'fixture no longer stores the call result to the selected slot'
+        if counted:
+            assert b'%loop.more' in text, 'call to an unrelated destination suppressed counting'
+        else:
+            assert b'%loop.more' not in text, 'counted a loop whose bound is overwritten by a call result'
+            assert re.search(rb'bb1:\n(?:    [^\n]+\n)*?    (%c\d+) = icmp slt i64 [^\n]+\n    br i1 \1, label %bb2, label %bb3', text)
+            assert re.search(rb'store i64 %[^,\n]+, ptr %l\.1\n    br label %bb1\n', text), 'lost the ordered backedge'
+
+
 def main(compiler):
     cli = (str(Path(compiler).resolve()), '--repo-root', str(REPO))
     ir = run(*cli, 'llvm', SOURCE).stdout.decode()
@@ -132,6 +160,7 @@ def main(compiler):
         refused = run(*cli, 'check', '-', check=False, stdin=unguarded)
         assert refused.returncode != 0 and b'Validation failed' in refused.stdout + refused.stderr, refused
     check_disconnected_latches(cli[0])
+    check_call_destination(cli[0])
     print('Counted-loop LLVM and behavior checks passed')
 
 
