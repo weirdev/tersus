@@ -70,6 +70,9 @@ import mir::encode::types {
     invariantSplitEnv,
     isGhostLocalOrFn,
     lookupInvariantClauses,
+    recordIntTempType,
+    recordListElemTempType,
+    recordTempType,
     splitEnvHas
 };
 import mir::encode::variants {
@@ -103,6 +106,7 @@ import mir::encode::wire {
     encStep,
     fieldSymbol,
     freshLocal,
+    freshLocalIn,
     havocStep,
     internSymbol,
     literalBigInt,
@@ -291,42 +295,22 @@ struct TypedSteps { pub ok: Bool, pub extra: List<AstNode>, pub steps: List<EncS
 fn sizedSteps(local: Int, expectedSize: Int, acc: TypedSteps) -> TypedSteps ~ {
     expected = literalInt(expectedSize, acc.state);
     if !expected.ok { return TypedSteps { ok: false, extra: acc.extra, steps: acc.steps, state: expected.state }; };
-    alloc = freshLocal(expected.state);
-    sizeLocal = alloc.id;
+    st = expected.state;
+    sizeLocal = freshLocalIn(&mut st);
     acc.steps.push(applyBuiltinStep(sizeLocal, ValidatorBuiltin::Size, [localRef(local)])); p4t0 = mem::replace(&mut acc.steps, []); steps = p4t0;
     steps.push(assumeStep(0, localRef(sizeLocal), termRef(expected.id)));
-    return TypedSteps { ok: true, extra: acc.extra, steps: steps, state: alloc.state };
+    return TypedSteps { ok: true, extra: acc.extra, steps: steps, state: st };
 };
 fn sizedByParamSteps(fnInfo: &FnInfo, local: Int, name: &String, acc: TypedSteps) -> TypedSteps ~ {
     found = findSizeParamLocal(fnInfo, name);
     if !found.found { return acc; };
-    alloc = freshLocal(acc.state);
-    sizeLocal = alloc.id;
+    st = acc.state;
+    sizeLocal = freshLocalIn(&mut st);
     acc.steps.push(applyBuiltinStep(sizeLocal, ValidatorBuiltin::Size, [localRef(local)])); p4t1 = mem::replace(&mut acc.steps, []); steps = p4t1;
     steps.push(assumeStep(0, localRef(sizeLocal), localRef(found.local)));
-    return TypedSteps { ok: true, extra: acc.extra, steps: steps, state: alloc.state };
+    return TypedSteps { ok: true, extra: acc.extra, steps: steps, state: st };
 };
 
-struct StructProjAcc { pub steps: List<EncStep>, pub env: List<EnvEntry>, pub fieldIds: List<Int>, pub state: BuildState };
-fn projectStructField(local: Int, field: &String, acc: StructProjAcc) -> StructProjAcc ~ {
-    stAcc = acc.state;
-    fnId = internSymbol(ValidatorSymbol::Field { name: field.asStr() }, &mut stAcc);
-    alloc = freshLocal(stAcc);
-    fieldLocal = alloc.id;
-    stNext = alloc.state;
-    if stNext.symbols.storedLocals.contains(&local) {
-        isNewStored = stNext.symbols.storedLocals.insert(fieldLocal);
-    };
-    apply = applySymStep(fieldLocal, fnId, [localRef(local)]);
-    nextEnv = bindRuleLocal(acc.env, clone(field), fieldLocal);
-    acc.steps.push(apply); p4t2 = mem::replace(&mut acc.steps, []); acc.fieldIds.push(fnId); p4t3 = mem::replace(&mut acc.fieldIds, []);
-    return StructProjAcc {
-        steps: p4t2,
-        env: nextEnv,
-        fieldIds: p4t3,
-        state: stNext
-    };
-};
 fn typeIntKindNonI64(ty: &List<Token>) -> Option<IntKind> ~ {
     if size(ty) != 1 { return Option::None; };
     t0 = get(ty, 0);
@@ -480,69 +464,26 @@ fn assumeStructIntFieldFacts(
     };
     return StepsResult { ok: true, steps: steps, state: st };
 };
-fn structTypeFactsForDecl(
+fn projectStructField(
     penv: &ProgramEnv,
-    inst: &String,
-    clauses: &List<Int>,
-    decl: &TypeDeclInfo,
     local: Int,
-    isParam: Bool,
-    acc: TypedSteps
-) -> TypedSteps ~ {
-    if !decl.isStruct {
-        if size(clauses) = 0 { return acc; };
-        acc.ok = false;
-        return acc;
+    field: &String,
+    fieldTy: &List<Token>,
+    steps: &mut List<EncStep>,
+    env: &mut List<EnvEntry>,
+    fieldIds: &mut List<Int>,
+    state: &mut BuildState
+) -> Int ~ {
+    fnId = internSymbol(ValidatorSymbol::Field { name: field.asStr() }, state);
+    fieldLocal = freshLocalIn(state);
+    if (*state).symbols.storedLocals.contains(&local) {
+        isNewStored = (*state).symbols.storedLocals.insert(fieldLocal);
     };
-    // Zero-field opaque ghost witness structs (SharedWitness, ExclusiveWitness, OwnedWitness, CellPerm, RawCell)
-    // carry hidden logical state queried by uninterpreted accessors (witnessAddr/Table/Type/State, cellPerm*).
-    // Never emit `assume(local = Ctor())` on them or distinct witnesses collapse into one singleton!
-    if size(&decl.structFields) = 0 {
-        bnW = baseNameOf(inst);
-        stW = &penv.storage;
-        isOpaqueW = (size(&(*stW).dynNames.sharedWitness.bytes) > 0 && bnW = (*stW).dynNames.sharedWitness)
-            || (size(&(*stW).dynNames.exclusiveWitness.bytes) > 0 && bnW = (*stW).dynNames.exclusiveWitness)
-            || (size(&(*stW).dynNames.ownedWitness.bytes) > 0 && bnW = (*stW).dynNames.ownedWitness)
-            || (size(&(*stW).cellPermName.bytes) > 0 && bnW = (*stW).cellPermName)
-            || (size(&(*stW).rawCellName.bytes) > 0 && bnW = (*stW).rawCellName);
-        if isOpaqueW && size(clauses) = 0 {
-            return acc;
-        };
-    };
-    proj = StructProjAcc { steps: acc.steps, env: [], fieldIds: [], state: acc.state };
-    for f in &decl.structFields {
-        proj = projectStructField(local, &f.name, proj);
-    };
-    stProj = proj.state;
-    ctorId = internSymbol(ValidatorSymbol::Ctor { name: inst.asStr() }, &mut stProj);
-    alloc = freshLocal(stProj);
-    clocal = alloc.id;
-    argRefs = [];
-    for f in &decl.structFields {
-        idx = entryAt(&proj.env, &f.name);
-        if idx >= 0 && idx < size(&proj.env) {
-            loc = integerAt(&get(proj.env, idx).value, 1);
-            if loc is Option::Some { argRefs.push(localRef((loc as Option::Some).value)); };
-        };
-    };
-    proj.steps.push(applySymStep(clocal, ctorId, argRefs)); p4t4 = mem::replace(&mut proj.steps, []); steps = p4t4;
-    steps.push(assumeStep(0, localRef(local), localRef(clocal)));
-    added = [];
-    for i in 0..size(&proj.fieldIds) {
-        added.push(CtorFieldId { ctor: ctorId, field: get(&proj.fieldIds, i), index: i });
-    };
-    st = alloc.state;
-    nextCtorFields = prependCtorFields(&added, &st.ctorFields);
-    dCf = mem::replace(&mut st.ctorFields, nextCtorFields);
-    fieldIntRes = assumeStructIntFieldFacts(penv, decl, local, &proj.env, true, isParam, structIntBoundsDepth(), steps, st);
-    if !fieldIntRes.ok { return TypedSteps { ok: false, extra: acc.extra, steps: [], state: fieldIntRes.state }; };
-    steps = fieldIntRes.steps;
-    st = fieldIntRes.state;
-    if size(clauses) = 0 {
-        return TypedSteps { ok: true, extra: acc.extra, steps: steps, state: st };
-    };
-    rs = contractSteps(penv, true, clauses, RuleState { ok: true, extra: acc.extra, steps: steps, state: st, env: invariantSplitEnv(penv, proj.env), nextLocal: 0 });
-    return TypedSteps { ok: rs.ok, extra: rs.extra, steps: rs.steps, state: rs.state };
+    dFt = recordTempType(penv, state, fieldLocal, fieldTy);
+    (*steps).push(applySymStep(fieldLocal, fnId, [localRef(local)]));
+    (*env).push(EnvEntry { name: clone(field), value: [word(String::fromStr("copy")), intToken(fieldLocal)] });
+    (*fieldIds).push(fnId);
+    return fieldLocal;
 };
 fn structTypeFacts(
     penv: &ProgramEnv,
@@ -555,17 +496,62 @@ fn structTypeFacts(
     base = textAt(ty, 1);
     inst = instanceNameAt(ty, 0);
     clauses = lookupInvariantClauses(penv, &inst, &base);
-    di1 = penv.table.decls.lookupIndex(&inst);
-    if di1 >= 0 {
-        return structTypeFactsForDecl(penv, &inst, &clauses, penv.table.decls.valueRefAt(di1), local, isParam, acc);
+    di = penv.table.decls.lookupIndex(&inst);
+    if di < 0 { di = penv.table.decls.lookupIndex(&base); };
+    if di < 0 {
+        if size(&clauses) = 0 { return acc; };
+        acc.ok = false;
+        return acc;
     };
-    di2 = penv.table.decls.lookupIndex(&base);
-    if di2 >= 0 {
-        return structTypeFactsForDecl(penv, &inst, &clauses, penv.table.decls.valueRefAt(di2), local, isParam, acc);
+    decl = penv.table.decls.valueRefAt(di);
+    if !(*decl).isStruct {
+        if size(&clauses) = 0 { return acc; };
+        acc.ok = false;
+        return acc;
     };
-    if size(&clauses) = 0 { return acc; };
-    acc.ok = false;
-    return acc;
+    // Zero-field opaque ghost witness structs (SharedWitness, ExclusiveWitness, OwnedWitness, CellPerm, RawCell)
+    // carry hidden logical state queried by uninterpreted accessors (witnessAddr/Table/Type/State, cellPerm*).
+    // Never emit `assume(local = Ctor())` on them or distinct witnesses collapse into one singleton!
+    if size(&(*decl).structFields) = 0 {
+        bnW = baseNameOf(&inst);
+        stW = &penv.storage;
+        isOpaqueW = (size(&(*stW).dynNames.sharedWitness.bytes) > 0 && bnW = (*stW).dynNames.sharedWitness)
+            || (size(&(*stW).dynNames.exclusiveWitness.bytes) > 0 && bnW = (*stW).dynNames.exclusiveWitness)
+            || (size(&(*stW).dynNames.ownedWitness.bytes) > 0 && bnW = (*stW).dynNames.ownedWitness)
+            || (size(&(*stW).cellPermName.bytes) > 0 && bnW = (*stW).cellPermName)
+            || (size(&(*stW).rawCellName.bytes) > 0 && bnW = (*stW).rawCellName);
+        if isOpaqueW && size(&clauses) = 0 {
+            return acc;
+        };
+    };
+    steps = acc.steps;
+    st = acc.state;
+    let pEnv: List<EnvEntry> = [];
+    let pFieldIds: List<Int> = [];
+    let argRefs: List<ValueRef> = [];
+    for f in &(*decl).structFields {
+        floc = projectStructField(penv, local, &f.name, &f.ty, &mut steps, &mut pEnv, &mut pFieldIds, &mut st);
+        argRefs.push(localRef(floc));
+    };
+    ctorId = internSymbol(ValidatorSymbol::Ctor { name: inst.asStr() }, &mut st);
+    clocal = freshLocalIn(&mut st);
+    steps.push(applySymStep(clocal, ctorId, argRefs));
+    steps.push(assumeStep(0, localRef(local), localRef(clocal)));
+    added = [];
+    for i in 0..size(&pFieldIds) {
+        added.push(CtorFieldId { ctor: ctorId, field: get(&pFieldIds, i), index: i });
+    };
+    nextCtorFields = prependCtorFields(&added, &st.ctorFields);
+    dCf = mem::replace(&mut st.ctorFields, nextCtorFields);
+    fieldIntRes = assumeStructIntFieldFacts(penv, decl, local, &pEnv, true, isParam, structIntBoundsDepth(), steps, st);
+    if !fieldIntRes.ok { return TypedSteps { ok: false, extra: acc.extra, steps: [], state: fieldIntRes.state }; };
+    steps = fieldIntRes.steps;
+    st = fieldIntRes.state;
+    if size(&clauses) = 0 {
+        return TypedSteps { ok: true, extra: acc.extra, steps: steps, state: st };
+    };
+    rs = contractSteps(penv, true, &clauses, RuleState { ok: true, extra: acc.extra, steps: steps, state: st, env: invariantSplitEnv(penv, pEnv), nextLocal: 0 });
+    return TypedSteps { ok: rs.ok, extra: rs.extra, steps: rs.steps, state: rs.state };
 };
 fn addElementInvariant(
     penv: &ProgramEnv,
@@ -583,24 +569,24 @@ fn addElementInvariant(
     } else { return acc; };
     if proofHasForall(&penv.baseArena, &acc.extra, proofId) { return acc; };
     savedState = cloneBuildState(&acc.state);
-    mAlloc = freshLocal(acc.state);
-    marker = mAlloc.id;
-    eAlloc = freshLocal(mAlloc.state);
-    elemLocal = eAlloc.id;
-    proj = StructProjAcc {
-        steps: [applyBuiltinStep(elemLocal, ValidatorBuiltin::Get, [localRef(listLocal), localRef(marker)])],
-        env: [],
-        fieldIds: [],
-        state: eAlloc.state
-    };
+    stE = acc.state;
+    marker = freshLocalIn(&mut stE);
+    dMt = recordIntTempType(penv, &mut stE, marker);
+    elemLocal = freshLocalIn(&mut stE);
+    listRefV = localRef(listLocal);
+    dEt = recordListElemTempType(penv, &mut stE, elemLocal, &listRefV, 0);
+    pSteps = [
+        applyBuiltinStep(elemLocal, ValidatorBuiltin::Get, [localRef(listLocal), localRef(marker)]),
+    ];
+    let pEnv: List<EnvEntry> = [];
+    let pFieldIds: List<Int> = [];
     for f in &decl.structFields {
-        proj = projectStructField(elemLocal, &f.name, proj);
+        dP = projectStructField(penv, elemLocal, &f.name, &f.ty, &mut pSteps, &mut pEnv, &mut pFieldIds, &mut stE);
     };
-    fieldEnv = invariantSplitEnv(penv, proj.env);
-    projState = proj.state;
-    prevInTpl = projState.inTemplate;
-    projState.inTemplate = true;
-    checked = proofCheck(penv, acc.extra, &fieldEnv, proofId, projState);
+    fieldEnv = invariantSplitEnv(penv, pEnv);
+    prevInTpl = stE.inTemplate;
+    stE.inTemplate = true;
+    checked = proofCheck(penv, acc.extra, &fieldEnv, proofId, stE);
     chkState = checked.state;
     chkState.inTemplate = prevInTpl;
     if checked.ok && (checked.value.step is ExecutionStep::Check) {
@@ -611,7 +597,7 @@ fn addElementInvariant(
                 checkStep(2, localRef(marker), localRef(sizeLocal)),
                 checked.value,
             ];
-            allApps = appendSteps(proj.steps, &checked.steps);
+            allApps = appendSteps(pSteps, &checked.steps);
             attempt = finishForall(checked.extra, true, marker, [], &checks, &allApps, zero.state);
             attRes = attempt.result;
             if !attempt.omitted && attRes.ok {
@@ -677,11 +663,11 @@ fn typeFacts(
     if size(ty) = 1 && (wordIs(ty, 0, "f32") || wordIs(ty, 0, "f64")) {
         fls = literalBool(false, acc.state);
         if !fls.ok { return TypedSteps { ok: false, extra: acc.extra, steps: acc.steps, state: fls.state }; };
-        nanTmp = freshLocal(fls.state);
-        nanLocal = nanTmp.id;
+        stF = fls.state;
+        nanLocal = freshLocalIn(&mut stF);
         acc.steps.push(applyBuiltinStep(nanLocal, ValidatorBuiltin::FloatIsNan, [localRef(local)])); p4tfn = mem::replace(&mut acc.steps, []); steps = p4tfn;
         steps.push(assumeStep(0, localRef(nanLocal), termRef(fls.id)));
-        return TypedSteps { ok: true, extra: acc.extra, steps: steps, state: nanTmp.state };
+        return TypedSteps { ok: true, extra: acc.extra, steps: steps, state: stF };
     };
     asize = arraySizeInfo(ty);
     if asize.kind = 1 {
@@ -711,48 +697,42 @@ fn typeFacts(
     le = listElement(&penv.storage, ty);
     if le is Option::Some {
         lev = (le as Option::Some).value;
-        alloc = freshLocal(acc.state);
-        sizeLocal = alloc.id;
+        stL = acc.state;
+        sizeLocal = freshLocalIn(&mut stL);
         steps = acc.steps;
         steps.push(applyBuiltinStep(sizeLocal, ValidatorBuiltin::Size, [localRef(local)]));
-        sized = TypedSteps { ok: true, extra: acc.extra, steps: steps, state: alloc.state };
+        sized = TypedSteps { ok: true, extra: acc.extra, steps: steps, state: stL };
         return listElementInvariants(penv, local, sizeLocal, &lev, sized);
     };
     if wordIs(ty, 0, "named") {
         return structTypeFacts(penv, ty, local, isParamLocal(fnInfo, local), acc);
     };
     if wordIs(ty, 0, "tuple") {
-        return tupleTypeFacts(ty, local, acc);
+        return tupleTypeFacts(penv, ty, local, acc);
     };
     return acc;
 };
-fn tupleTypeFacts(ty: &List<Token>, local: Int, acc: TypedSteps) -> TypedSteps ~ {
+fn tupleTypeFacts(penv: &ProgramEnv, ty: &List<Token>, local: Int, acc: TypedSteps) -> TypedSteps ~ {
     n = numberAt(ty, 1);
     if n < 0 { return acc; };
-    proj = StructProjAcc { steps: acc.steps, env: [], fieldIds: [], state: acc.state };
+    let noTy: List<Token> = [];
+    steps = acc.steps;
+    st = acc.state;
+    let pEnv: List<EnvEntry> = [];
+    let pFieldIds: List<Int> = [];
+    let argRefs: List<ValueRef> = [];
     for i in 0..n {
-        proj = projectStructField(local, String::fromInt(i), proj);
+        floc = projectStructField(penv, local, String::fromInt(i), &noTy, &mut steps, &mut pEnv, &mut pFieldIds, &mut st);
+        argRefs.push(localRef(floc));
     };
-    stProj = proj.state;
-    ctorId = internSymbol(ValidatorSymbol::TupleCtor { arity: n }, &mut stProj);
-    alloc = freshLocal(stProj);
-    clocal = alloc.id;
-    argRefs = [];
-    for i in 0..n {
-        fname = String::fromInt(i);
-        idx = entryAt(&proj.env, &fname);
-        if idx >= 0 && idx < size(&proj.env) {
-            loc = integerAt(&get(proj.env, idx).value, 1);
-            if loc is Option::Some { argRefs.push(localRef((loc as Option::Some).value)); };
-        };
-    };
-    proj.steps.push(applySymStep(clocal, ctorId, argRefs)); p4t = mem::replace(&mut proj.steps, []); steps = p4t;
+    ctorId = internSymbol(ValidatorSymbol::TupleCtor { arity: n }, &mut st);
+    clocal = freshLocalIn(&mut st);
+    steps.push(applySymStep(clocal, ctorId, argRefs));
     steps.push(assumeStep(0, localRef(local), localRef(clocal)));
     added = [];
-    for i in 0..size(&proj.fieldIds) {
-        added.push(CtorFieldId { ctor: ctorId, field: get(&proj.fieldIds, i), index: i });
+    for i in 0..size(&pFieldIds) {
+        added.push(CtorFieldId { ctor: ctorId, field: get(&pFieldIds, i), index: i });
     };
-    st = alloc.state;
     nextCfs = prependCtorFields(&added, &st.ctorFields);
     dCf = mem::replace(&mut st.ctorFields, nextCfs);
     return TypedSteps { ok: true, extra: acc.extra, steps: steps, state: st };
@@ -770,7 +750,7 @@ fn typeSteps(
     acc: TypedSteps
 ) -> TypedSteps ~ {
     if !acc.ok { return acc; };
-    if localIsOpaque(fnInfo, local) || defListHas(&acc.state.deferredInv.locals, local) {
+    if localIsOpaque(fnInfo, local) || defListHas(&acc.state.lits.deferredInv.locals, local) {
         ltO = localTypeOf(fnInfo, local);
         if ltO is Option::Some {
             tyO = (ltO as Option::Some).value;
@@ -785,27 +765,6 @@ fn typeSteps(
     return typeFacts(penv, fnInfo, local, &ltTy, acc);
 };
 
-fn checkStructInvariantForDecl(
-    penv: &ProgramEnv,
-    inst: &String,
-    clauses: &List<Int>,
-    decl: &TypeDeclInfo,
-    local: Int,
-    acc: TypedSteps
-) -> TypedSteps ~ {
-    if !acc.ok || size(clauses) = 0 { return acc; };
-    if !decl.isStruct { return TypedSteps { ok: false, extra: acc.extra, steps: acc.steps, state: acc.state }; };
-    proj = StructProjAcc { steps: acc.steps, env: [], fieldIds: [], state: acc.state };
-    for f in &decl.structFields {
-        proj = projectStructField(local, &f.name, proj);
-    };
-    startLen = size(&proj.steps);
-    rs = contractSteps(penv, false, clauses, RuleState { ok: true, extra: acc.extra, steps: proj.steps, state: proj.state, env: invariantSplitEnv(penv, proj.env), nextLocal: 0 });
-    ctxText = "invariant of ".concatString(inst);
-    tagged = tagStepsContext(rs.state.keepNotes, rs.steps, startLen, &ctxText);
-    return TypedSteps { ok: rs.ok, extra: rs.extra, steps: tagged, state: rs.state };
-};
-
 fn checkStructInvariantSteps(
     penv: &ProgramEnv,
     fnInfo: &FnInfo,
@@ -814,7 +773,7 @@ fn checkStructInvariantSteps(
 ) -> TypedSteps ~ {
     if !acc.ok { return acc; };
     lt = localTypeOf(fnInfo, local);
-    if lt is Option::None { return TypedSteps { ok: false, extra: acc.extra, steps: acc.steps, state: acc.state }; };
+    if lt is Option::None { acc.ok = false; return acc; };
     ltVal = (lt as Option::Some).value;
     inner = unref(&ltVal);
     if !wordIs(&inner, 0, "named") { return acc; };
@@ -822,29 +781,37 @@ fn checkStructInvariantSteps(
     inst = instanceNameAt(&inner, 0);
     clauses = lookupInvariantClauses(penv, &inst, &base);
     if size(&clauses) = 0 { return acc; };
-    di1 = penv.table.decls.lookupIndex(&inst);
-    if di1 >= 0 {
-        return checkStructInvariantForDecl(penv, &inst, &clauses, penv.table.decls.valueRefAt(di1), local, acc);
+    di = penv.table.decls.lookupIndex(&inst);
+    if di < 0 { di = penv.table.decls.lookupIndex(&base); };
+    if di < 0 { acc.ok = false; return acc; };
+    decl = penv.table.decls.valueRefAt(di);
+    if !(*decl).isStruct { acc.ok = false; return acc; };
+    steps = acc.steps;
+    st = acc.state;
+    let pEnv: List<EnvEntry> = [];
+    let pFieldIds: List<Int> = [];
+    for f in &(*decl).structFields {
+        dP = projectStructField(penv, local, &f.name, &f.ty, &mut steps, &mut pEnv, &mut pFieldIds, &mut st);
     };
-    di2 = penv.table.decls.lookupIndex(&base);
-    if di2 >= 0 {
-        return checkStructInvariantForDecl(penv, &inst, &clauses, penv.table.decls.valueRefAt(di2), local, acc);
-    };
-    return TypedSteps { ok: false, extra: acc.extra, steps: acc.steps, state: acc.state };
+    startLen = size(&steps);
+    rs = contractSteps(penv, false, &clauses, RuleState { ok: true, extra: acc.extra, steps: steps, state: st, env: invariantSplitEnv(penv, pEnv), nextLocal: 0 });
+    ctxText = "invariant of ".concatString(&inst);
+    tagged = tagStepsContext(rs.state.keepNotes, rs.steps, startLen, &ctxText);
+    return TypedSteps { ok: rs.ok, extra: rs.extra, steps: tagged, state: rs.state };
 };
 
-fn propagateDeferredInvRef(state: BuildState, dest: Int, src: &ValueRef) -> BuildState ~ {
-    if size(&state.deferredInv.locals) = 0 { return state; };
+fn propagateDeferredInvRef(state: &mut BuildState, dest: Int, src: &ValueRef) -> Int ~ {
+    if size(&(*state).lits.deferredInv.locals) = 0 { return 0; };
     isDef = false;
     if (*src) is ValueRef::Local {
-        isDef = defListHas(&state.deferredInv.locals, ((*src) as ValueRef::Local).local);
+        isDef = defListHas(&(*state).lits.deferredInv.locals, ((*src) as ValueRef::Local).local);
     };
     if isDef {
-        d1 = defListAdd(&mut state.deferredInv.locals, dest);
-    } else if !defListHas(&state.deferredInv.owners, dest) {
-        d2 = defListRemove(&mut state.deferredInv.locals, dest);
+        d1 = defListAdd(&mut (*state).lits.deferredInv.locals, dest);
+    } else if !defListHas(&(*state).lits.deferredInv.owners, dest) {
+        d2 = defListRemove(&mut (*state).lits.deferredInv.locals, dest);
     };
-    return state;
+    return 0;
 };
 
 // Composite and sequence statements
@@ -1141,11 +1108,10 @@ fn encodeSequenceListOp(
         if !idxRef.ok { return badComposite(acc.extra, idxRef.state); };
         valRef = operandAt(row, p2, p3, idxRef.state);
         if !valRef.ok { return badComposite(acc.extra, valRef.state); };
-        aOld = freshLocal(valRef.state);
-        oldLocal = aOld.id;
-        aUpd = freshLocal(aOld.state);
-        updLocal = aUpd.id;
-        gRes = getSteps(oldLocal, listRef.refVal, idxRef.refVal, aUpd.state);
+        stR = valRef.state;
+        oldLocal = freshLocalIn(&mut stR);
+        updLocal = freshLocalIn(&mut stR);
+        gRes = getSteps(oldLocal, listRef.refVal, idxRef.refVal, stR);
         if !gRes.ok { return badComposite(acc.extra, gRes.state); };
         sRes = setSteps(updLocal, listRef.refVal, idxRef.refVal, valRef.refVal, gRes.state);
         if !sRes.ok { return badComposite(acc.extra, sRes.state); };
@@ -1184,12 +1150,11 @@ fn encodeSequenceListOp(
         // Haskell always interns literal 1 and allocates size/index temporaries before checking lambdaInstances.
         one = literalInt(1, res.state);
         if !one.ok { return badComposite(acc.extra, one.state); };
-        si = freshLocal(one.state);
-        sizeLocal = si.id;
-        li = freshLocal(si.state);
-        lastIndex = li.id;
+        stOne = one.state;
+        sizeLocal = freshLocalIn(&mut stOne);
+        lastIndex = freshLocalIn(&mut stOne);
         lastToks = [word(String::fromStr("copy")), intToken(lastIndex)];
-        inst = indexInstances(penv, acc.extra, &lastToks, li.state);
+        inst = indexInstances(penv, acc.extra, &lastToks, stOne);
         steps = appendSteps(acc.steps, &res.steps);
         if size(&inst.steps) > 0 {
             steps.push(applyBuiltinStep(sizeLocal, ValidatorBuiltin::Size, [listRefCopy]));
@@ -1310,9 +1275,9 @@ fn encodeCompositeAssignment(
         };
         src = operandAt(row, 3, end, acc.state);
         if !src.ok { return CompositeStmtResult { handled: true, ok: false, extra: acc.extra, steps: acc.steps, state: src.state }; };
-        stProp = propagateDeferredInvRef(src.state, dest, &src.refVal);
+        dProp = propagateDeferredInvRef(&mut src.state, dest, &src.refVal);
         acc.steps.push(assignStep(dest, src.refVal)); p4t14 = mem::replace(&mut acc.steps, []); steps = p4t14;
-        return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: stProp });
+        return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: src.state });
     };
     if wordIs(row, 2, "packclosure") {
         if size(row) != 8 || !wordIs(row, 3, "move") || !wordIs(row, 5, "const") || !wordIs(row, 6, "fn") || !quotedAt(row, 7) {
@@ -1379,12 +1344,12 @@ fn encodeCompositeAssignment(
         vname = textAt(row, opEnd);
         src = operandAt(row, 3, opEnd, acc.state);
         if !src.ok { return CompositeStmtResult { handled: true, ok: false, extra: acc.extra, steps: acc.steps, state: src.state }; };
-        stAv = propagateDeferredInvRef(src.state, dest, &src.refVal);
+        dAv = propagateDeferredInvRef(&mut src.state, dest, &src.refVal);
         acc.steps.push(assignStep(dest, src.refVal)); p4t18 = mem::replace(&mut acc.steps, []); steps = p4t18;
         if !hasDoubleColon(&vname) {
-            return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: stAv });
+            return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: src.state });
         };
-        req = variantRequirement(&vname, localRef(dest), stAv);
+        req = variantRequirement(&vname, localRef(dest), src.state);
         reqStep = maybeWithNote(req.state.keepNotes, "value is ".concatString(&vname), req.value);
         steps.push(reqStep);
         return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: req.state });
