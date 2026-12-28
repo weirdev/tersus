@@ -83,6 +83,21 @@ against the runtime pin, and run fresh `validate-self` before pinning the
 new compiler. A fresh pinned build still needs the normal same-schema
 fixpoint check.
 
+### Optimized native builds
+
+A native build can select Clang's optimization level, LTO, and CPU explicitly:
+
+```sh
+./tersus build app.tersus -o app -O3 --lto=thin --target-cpu=generic --build-info
+```
+
+The options below apply to the output program and its linked support objects. They do not change how Tersus builds its internal validator or bootstraps the compiler.
+
+- `-O0` through `-O3` select the program optimization level. Defaults are unchanged: small programs use non-LTO `-O2`; large, splittable `-O2` programs use ThinLTO if LLD is available. The automatic path emits split bitcode at `-O0` without `optnone` and optimizes it at link time.
+- `--lto=thin` requires LLD and uses the selected optimization level when compiling bitcode and running ThinLTO. It includes the verified runtime and entry shims, even for small programs. `--lto=off` disables LTO; `--lto=auto` keeps the size-based behavior.
+- `--target-cpu=generic` selects baseline x86-64. Use `native` for the build host or give a Clang CPU name such as `x86-64-v3`. An explicit CPU applies to the program, runtime, and entry. With no CPU option, the driver chooses the target.
+- `--build-info` prints Clang's version and resolved commands (including target triple, CPU and features), the linker's command and version, and any reason automatic ThinLTO was not used. It rebuilds the support objects so the report includes their actual toolchain. To reproduce a build on a different host, set `TERSUS_CLANG` to the absolute path of the same Clang version and use `generic` or a named CPU rather than `native`.
+
 ### Developer tests
 
 On Linux x86-64, with Python 3.10+ and the same absolute seed paths and Clang

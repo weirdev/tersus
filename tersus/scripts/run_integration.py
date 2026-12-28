@@ -158,6 +158,7 @@ def manifest(compiler):
                 ]),
             ]),
         ]),
+        Bucket('integration-native-build', [Lane(1, [python('native_build_options')])]),
     ]
 
 
