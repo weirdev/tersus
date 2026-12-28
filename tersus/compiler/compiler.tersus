@@ -47,7 +47,7 @@ import compiler::os {
     unlinkPath, writeFileAtomic,
     writeFileMode, callF0Worker, callE0Worker, startPersistentWorker, raiseSelfStack
 };
-import compiler::capture { CaptureOpts, CaptureOut, PkgRoot, StdSnapshot, buildStdSnapshot, captureFileEntrySync, captureOverlay, captureFileEntryWithRoots, captureFileEntryWithStd, captureSourceTextFromSnap, captureSourceTextSync, captureSourceTextWithStd, captureStdInventory, captureStdinSync, emptyStdSnapshot, findPackageRoot, quoteWire, virtualStdPrefix };
+import compiler::capture { CaptureOpts, CaptureOut, PkgRoot, StdSnapshot, buildStdSnapshot, canonicalSourceCertHash, captureFileEntrySync, captureOverlay, captureFileEntryWithRoots, captureFileEntryWithStd, captureSourceTextFromSnap, captureSourceTextSync, captureSourceTextWithStd, captureStdInventory, captureStdinSync, emptyStdSnapshot, findPackageRoot, quoteWire, virtualStdPrefix };
 import compiler::handoff { ElaboratedUnit, ReplyBatchOut, ReplyParseResult, parsePackageReplyHeader, parsePackageReplyNextBatch, parsePackageReplyText, parsePackageReplyTextWithIface };
 import compiler::receipt { LangItemRow, LinkReceiptExpect, LinkUnit, ReceiptResult, captureLinkReceiptExpect, checkLinkReceipt, checkLinkReceiptExpect, extractLangItems, programHasPackClosure };
 import compiler::stddeps::index { StdModIndex, addStdUnitToIndex, emptyStdModIndex, extractStdUnitReverseDeps };
@@ -55,9 +55,9 @@ import compiler::stddeps::stddeps { collectProgramStdMods, joinDelimList, manife
 import compiler::proof { EncodedBatch, EncodedFrame, EncodedFrameSpan, PrepResult, extractModelStorage, packFramesBatch, packFrameViewsBatch, parseEncodedFrames, prepareProofView };
 import compiler::proofbatch {
     BatchKind, BatchOutcome, ReconcileResult, ScheduledBatch,
-    buildScheduledBatches, buildSerialSchedule, canReusePreEncodeCache, canReuseVerdictCache, computeVerdictNs,
-    evaluateValidatorExec, evaluateValidatorExecRaw, publishReconciledMarkers, reconcileBatchOutcomes,
-    verdictDirName, verdictMarkerPath, verifyBatchSchedule
+    buildScheduledBatches, buildSerialSchedule, canReusePreEncodeCache, canReuseVerdictCache, computeSourceCertKey, computeVerdictNs,
+    evaluateValidatorExec, evaluateValidatorExecRaw, hasValidSourceCert, publishReconciledMarkers, reconcileBatchOutcomes,
+    verdictDirName, verdictMarkerPath, verifyBatchSchedule, writeSourceCert
 };
 import compiler::backend { BackendResult, ParsedMir12, checkEraseScope, checkVerifyScope, completeErasedInstancesProgram, emitMirForEraseTo, emitMirForOwnershipTo, emitMirForVerifyTo, emitOwnedMir1ForEmitterTo, hasAnyGenericFn, hasExpandableWrites, hasExpandableWritesFn, mergeErasedProgram, parseMir12Text, parsedMir12Err, restoreMonoOwnershipText, restoreOwnershipProgram, withoutGenericProgram };
 import compiler::bootstrap::abi { assembleRuntimeCoreIr, combineUnifiedSeed };
@@ -3635,12 +3635,21 @@ fn ensureValidatorEntry(tc: &Toolchain, f0: &Worker, e0: &Worker, forceFresh: Bo
             if certRd.value.startsWith(expectedPrefix.asStr()) {
                 aud = auditElfPath(&valBin);
                 if aud.ok {
-                    return makeValInfo(valBin, &binSha.value, e0H.value);
+                    vInfo = makeValInfo(valBin, &binSha.value, e0H.value);
+                    if !diagnostic && size(&tc.cacheDir.bytes) > 0 {
+                        vContentHash = canonicalSourceCertHash(&capVal);
+                        vCertKey = computeSourceCertKey(&f0H.value, &vInfo.e0Sha, &vInfo.verdictNs, &vContentHash);
+                        if size(&vCertKey.bytes) = 64 && !hasValidSourceCert(&tc.cacheDir, &vInfo.verdictNs, &vCertKey) {
+                            dWvc = writeSourceCert(&tc.cacheDir, &vInfo.verdictNs, &vCertKey);
+                        };
+                    };
+                    return vInfo;
                 };
             };
         };
     };
 
+    valContentHash = if !forceFresh && !diagnostic && size(&tc.cacheDir.bytes) > 0 { canonicalSourceCertHash(&capVal) } else { String::new() };
     valLinked = elaborateAndLink(f0, e0, capVal.request, capVal.hasStd);
     if !valLinked.ok { return valErr("validator link failed: ".concatString(&valLinked.error)); };
     if !valLinked.hasCore { return valErr(String::fromStr("validator link missing std::core")); };
@@ -3684,7 +3693,14 @@ fn ensureValidatorEntry(tc: &Toolchain, f0: &Worker, e0: &Worker, forceFresh: Bo
     if !writeFileAtomic(&certPath, &certBody, 384) {
         return valErr(String::fromStr("could not write validator certificate"));
     };
-    return makeValInfo(valBin, &candSha.value, e0H.value);
+    vInfoFresh = makeValInfo(valBin, &candSha.value, e0H.value);
+    if !forceFresh && !diagnostic && size(&valContentHash.bytes) = 64 && size(&tc.cacheDir.bytes) > 0 {
+        freshCertKey = computeSourceCertKey(&f0H.value, &vInfoFresh.e0Sha, &vInfoFresh.verdictNs, &valContentHash);
+        if size(&freshCertKey.bytes) = 64 {
+            dWfsc = writeSourceCert(&tc.cacheDir, &vInfoFresh.verdictNs, &freshCertKey);
+        };
+    };
+    return vInfoFresh;
 };
 fn checkPostValidateErase(e0: &Worker, prog: FullProgram) -> StatusOut ~ {
     wg = withoutGenericProgram(prog);
