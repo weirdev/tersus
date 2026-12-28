@@ -1,3 +1,5 @@
+import std::map { findEntryMap };
+
 import data::ast::ast {
     AstBody,
     AstBuiltin,
@@ -630,11 +632,16 @@ fn checkGuardExpr(st: St, db: &mut DagBuild, e: Int, types: &List<Int>, idx: &mu
 
 // ---- Post-elaboration transitive guard purity checker (runs after checkDefinitions; +0 B on St) ----
 
+struct FnBodyInfo {
+    pub body: Int,
+    pub typeStart: Int,
+    pub isGen: Bool,
+};
+impl Clone for FnBodyInfo { };
+
 struct GuardPostCtx {
     pub externFns: HashSet<String>,
-    pub fnBodies: HashMap<String, Int>,
-    pub fnTypeStarts: HashMap<String, Int>,
-    pub fnTypeIsGen: HashMap<String, Bool>,
+    pub fnBodies: HashMap<String, FnBodyInfo>,
     pub pureCache: HashMap<String, Bool>,
     pub dropPureCache: HashMap<String, Bool>,
     pub clonePureCache: HashMap<String, Bool>,
@@ -1007,9 +1014,7 @@ fn indexElaboratedStmts(st: &St, stmts: &List<Int>, isGen: Bool, gcx: &mut Guard
                     v = (ex as AstExpression::Val).v;
                     if nativeFn(&st.nodes, v).ok {
                         fname = nameText(&st.nodes, a.n);
-                        (*gcx).fnBodies.insert(clone(fname), v);
-                        (*gcx).fnTypeStarts.insert(clone(fname), offset);
-                        (*gcx).fnTypeIsGen.insert(fname, isGen);
+                        (*gcx).fnBodies.insert(fname, FnBodyInfo { body: v, typeStart: offset, isGen: isGen });
                     };
                 };
             };
@@ -1069,7 +1074,6 @@ fn checkGuardTypeDropPure(st: St, gcx: &mut GuardPostCtx, t0: Int, dropSeen: &mu
         if *(*gcx).dropPureCache.valueRefAt(ci) { return st; };
         return typeErrorSStr(st, catStrS("match guard cannot construct or drop value of type '", key), "' with impure Drop");
     };
-    if (*dropSeen).contains(&key) { return st; };
     if ty.kind = TyKind::Param || ty.kind = TyKind::Var || ty.kind = TyKind::Proj {
         st = implementsMarker(st, String::fromStr("Copy"), t);
         if st.status != 0 { return st; };
@@ -1079,7 +1083,7 @@ fn checkGuardTypeDropPure(st: St, gcx: &mut GuardPostCtx, t0: Int, dropSeen: &mu
         (*gcx).dropPureCache.insert(key, true);
         return st;
     };
-    (*dropSeen).insert(clone(key));
+    if !(*dropSeen).insertBorrowed(&key) { return st; };
     if ty.kind = TyKind::Tuple {
         args = clone(ty.args);
         for a in &args {
@@ -1106,8 +1110,9 @@ fn checkGuardTypeDropPure(st: St, gcx: &mut GuardPostCtx, t0: Int, dropSeen: &mu
         ownerName = clone((*st.ctors.valueRefAt(cti)).owner);
         ownerBase = String::fromStr(baseNameOf(&ownerName));
         ftys = clone((*st.ctors.valueRefAt(cti)).types);
-        if st.drops.contains(&ownerName) || st.drops.contains(&ownerBase) {
-            dropOwner = if st.drops.contains(&ownerName) { clone(ownerName) } else { clone(ownerBase) };
+        hasOwnerDrop = st.drops.contains(&ownerName);
+        if hasOwnerDrop || st.drops.contains(&ownerBase) {
+            dropOwner = if hasOwnerDrop { clone(ownerName) } else { clone(ownerBase) };
             dropProto = protocolName(&st, "Drop");
             dropMethod = String::fromStr("drop");
             dropFn = implFunctionName(&dropOwner, &dropProto, &dropMethod);
@@ -1183,16 +1188,15 @@ fn checkGuardTypeClonePure(st: St, gcx: &mut GuardPostCtx, t0: Int, cloneSeen: &
     if st.status != 0 { return st; };
     if st.ok { return st; };
     key = render(&st, t);
-    ci = (*gcx).clonePureCache.lookupIndex(&key);
+    ci = findEntryMap(&(*gcx).clonePureCache, &key);
     if ci >= 0 {
         if *(*gcx).clonePureCache.valueRefAt(ci) { return st; };
         return typeErrorSStr(st, catStrS("match guard cannot clone value of type '", key), "' with impure Clone");
     };
-    if (*cloneSeen).contains(&key) { return st; };
     if ty.kind = TyKind::Param || ty.kind = TyKind::Var || ty.kind = TyKind::Proj {
         return typeErrorSStr(st, catStrS("match guard cannot clone generic non-Copy type '", key), "'");
     };
-    (*cloneSeen).insert(clone(key));
+    if !(*cloneSeen).insertBorrowed(&key) { return st; };
     if ty.kind = TyKind::Tuple {
         args = clone(ty.args);
         for a in &args {
@@ -1485,12 +1489,11 @@ fn checkPureBodyExpr(st: St, gcx: &mut GuardPostCtx, e: Int, types: &List<Int>, 
 
 fn checkGuardCalleePure(st: St, gcx: &mut GuardPostCtx, callee: &String, callSeen: &mut HashSet<String>, mainTypes: &List<Int>, genTypes: &List<Int>) -> St ~ {
     if st.status != 0 { return st; };
-    ci = (*gcx).pureCache.lookupIndex(callee);
+    ci = findEntryMap(&(*gcx).pureCache, callee);
     if ci >= 0 {
         if *(*gcx).pureCache.valueRefAt(ci) { return st; };
         return typeErrorSStr(st, catStrS("match guard cannot call impure or effectful function '", stripLocalPrefix(callee)), "'");
     };
-    if (*callSeen).contains(callee) { return st; };
     if isPostExternFn(&st, gcx, callee) {
         return typeErrorSStr(st, catStrS("match guard cannot call extern function '", clone(*callee)), "'");
     };
@@ -1520,19 +1523,17 @@ fn checkGuardCalleePure(st: St, gcx: &mut GuardPostCtx, callee: &String, callSee
     // Inspect ONLY elaborated concrete bodies in `gcx.fnBodies` (never parsed bodies or unelaborated templates).
     bi = (*gcx).fnBodies.lookupIndex(callee);
     if bi >= 0 {
-        vNode = *(*gcx).fnBodies.valueRefAt(bi);
-        nf = nativeFn(&st.nodes, vNode);
+        bInfo = *(*gcx).fnBodies.valueRefAt(bi);
+        nf = nativeFn(&st.nodes, bInfo.body);
         if nf.ok {
             if isMayDivergeOpt(&st, nf.term) {
                 return typeErrorSStr(st, catStrS("match guard cannot call potentially non-terminating (~) function '", stripLocalPrefix(callee)), "'");
             };
-            tsIdx = (*gcx).fnTypeStarts.lookupIndex(callee);
-            igIdx = (*gcx).fnTypeIsGen.lookupIndex(callee);
-            bodyStart = if tsIdx >= 0 { *(*gcx).fnTypeStarts.valueRefAt(tsIdx) } else { 0 };
-            isGen = igIdx >= 0 && *(*gcx).fnTypeIsGen.valueRefAt(igIdx);
+            if !(*callSeen).insertBorrowed(callee) { return st; };
+            bodyStart = bInfo.typeStart;
+            isGen = bInfo.isGen;
             let bLocals: HashSet<String> = HashSet::new();
             for pnm in namesText(&st.nodes, nf.ps) { bLocals.insert(clone(pnm)); };
-            (*callSeen).insert(clone(*callee));
             bodyCursor = bodyStart;
             if isGen {
                 st = checkPureBodyStmts(st, gcx, nf.stmts, genTypes, &mut bodyCursor, &mut bLocals, callSeen, mainTypes, genTypes);
@@ -1792,8 +1793,6 @@ fn verifyMatchGuardsPostElab(st: St, mainStmts: &List<Int>, mainTypes: &List<Int
     let gcx = GuardPostCtx {
         externFns: HashSet::new(),
         fnBodies: HashMap::new(),
-        fnTypeStarts: HashMap::new(),
-        fnTypeIsGen: HashMap::new(),
         pureCache: HashMap::new(),
         dropPureCache: HashMap::new(),
         clonePureCache: HashMap::new(),

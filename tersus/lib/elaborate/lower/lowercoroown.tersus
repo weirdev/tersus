@@ -1,4 +1,5 @@
 import std::bitset::bitset { BitSet };
+import std::map { findEntryMap };
 
 import data::meta::meta { LocalKind };
 
@@ -123,13 +124,12 @@ fn coroRvConsumedLocals(rv: &LRv) -> List<Int> ~ {
     };
     return out;
 };
-fn boolListAt(xs: &List<Bool>, i: Int) -> Bool ~ {
-    if i >= 0 && i < size(xs) { return get(xs, i); };
-    return false;
-};
-fn setBoolList(xs: &mut List<Bool>, i: Int, v: Bool) -> Int ~ {
-    if i >= 0 && i < size(xs) { (*xs).set(i, v); };
+fn setBoolList(xs: &mut BitSet, i: Int, v: Bool) -> Int writes(xs) ~ {
+    if i >= 0 && v { (*xs).insert(i); };
     return 0;
+};
+fn boolListAt(xs: &BitSet, i: Int) -> Bool ~ {
+    return xs.contains(i);
 };
 fn incIntList(xs: &mut List<Int>, i: Int) -> Int ~ {
     if i >= 0 && i < size(xs) {
@@ -140,13 +140,12 @@ fn incIntList(xs: &mut List<Int>, i: Int) -> Int ~ {
 };
 fn pushEdgeMap(m: &mut HashMap<Int, List<Int>>, k: Int, v: Int) -> Int ~ {
     if k < 0 || v < 0 || k = v { return 0; };
-    idx = (*m).lookupIndex(&k);
+    idx = findEntryMap(m, &k);
     if idx >= 0 {
-        cur = clone(*(*m).valueRefAt(idx));
-        cur = pushUniqueInt(cur, v);
-        (*m).insert(k, cur);
+        cur = (*m).valueMutAt(idx);
+        if !hasInt(cur, v) { (*cur).push(v); };
     } else {
-        (*m).insert(k, [v]);
+        (*m).insertAbsent(k, [v]);
     };
     return 0;
 };
@@ -180,7 +179,7 @@ fn canCarryRefKind(ls: &LowSt, ty: Int) -> Bool ~ {
     return !isScalarNonRefKind(lwKind(ls, ty));
 };
 struct CoroOwnPreInfo {
-    pub isViewLocal: List<Bool>,
+    pub isViewLocal: BitSet,
     pub boxUnboxConsumes: HashSet<Int>,
     pub defCounts: List<Int>,
     pub directBorrows: HashMap<Int, List<Int>>,
@@ -197,8 +196,7 @@ fn hasLiveBorrowDerived(directBorrows: &HashMap<Int, List<Int>>, refFlow: &HashM
         if si < size(starts) {
             w0 = get(*starts, si);
             if hasInt(nextLive, w0) { return true; };
-            if !seen.contains(&w0) {
-                seen.insert(w0);
+            if seen.insert(w0) {
                 work.push(w0);
             };
         };
@@ -668,16 +666,12 @@ fn resolveAsVarRoot(roots: &HashMap<Int, Int>, loc: Int) -> Int ~ {
     return loc;
 };
 fn invalidateBlockAsVar(blockAsVar: &mut HashMap<Int, Int>, written: Int) -> Int ~ {
-    keys = (*blockAsVar).keys();
+    n = (*blockAsVar).size();
     let toDrop: List<Int> = [];
-    for ki in 0..size(&keys) {
-        if ki < size(&keys) {
-            k = get(&keys, ki);
-            idx = (*blockAsVar).lookupIndex(&k);
-            if idx >= 0 {
-                v = *(*blockAsVar).valueRefAt(idx);
-                if k = written || v = written { toDrop.push(k); };
-            };
+    for i in 0..n {
+        if i < (*blockAsVar).size() {
+            e = (*blockAsVar).entryRef(i);
+            if (*e).key = written || (*e).value = written { toDrop.push((*e).key); };
         };
     };
     for k in &toDrop { (*blockAsVar).remove(&k); };
@@ -685,17 +679,15 @@ fn invalidateBlockAsVar(blockAsVar: &mut HashMap<Int, Int>, written: Int) -> Int
 };
 fn collectCoroOwnPreInfo(ls: &LowSt, f: &LFn, liveIn: &List<BitSet>, awaits: &List<CoroAwait>) -> CoroOwnPreInfo ~ {
     nLoc = size(&f.locals);
-    let hasNonProjDef: List<Bool> = List::withCapacity(nLoc);
-    let notView: List<Bool> = List::withCapacity(nLoc);
+    let hasNonProjDef: BitSet = BitSet::withCapacity(nLoc);
+    let notView: BitSet = BitSet::withCapacity(nLoc);
     let defCounts: List<Int> = List::withCapacity(nLoc);
     let projectedLocals: HashSet<Int> = HashSet::new();
     let rawProjectedLocals: HashSet<Int> = HashSet::new();
     for i in 0..nLoc {
-        hasNonProjDef.push(false);
-        notView.push(false);
         defCounts.push(0);
     };
-    if nLoc > 0 { dZ = setBoolList(&mut hasNonProjDef, 0, true); };
+    if nLoc > 0 { hasNonProjDef.insert(0); };
     for p in &f.params {
         dP = setBoolList(&mut hasNonProjDef, p, true);
         dPc = incIntList(&mut defCounts, p);
@@ -714,12 +706,15 @@ fn collectCoroOwnPreInfo(ls: &LowSt, f: &LFn, liveIn: &List<BitSet>, awaits: &Li
     let projOut: HashMap<Int, List<Int>> = HashMap::new();
     for k in 0..size(awaits) {
         ca = coroAwaitAt(awaits, k);
-        nl = bitSetAt(liveIn, ca.nextBlock);
-        for v in &nl { dL = setBoolList(&mut notView, v, true); };
+        if ca.nextBlock >= 0 && ca.nextBlock < size(liveIn) {
+            dL = notView.unionWith(&get(*liveIn, ca.nextBlock));
+        };
     };
     for lpi in 0..size(&f.loops) {
-        hl = bitSetAt(liveIn, get(&f.loops, lpi).header);
-        for v in &hl { dL2 = setBoolList(&mut notView, v, true); };
+        lh = (*(&get(f.loops, lpi))).header;
+        if lh >= 0 && lh < size(liveIn) {
+            dL2 = notView.unionWith(&get(*liveIn, lh));
+        };
     };
     // Pass 1: record defs, mutations, consumptions, projections, and borrow derivations.
     for b in 0..size(&f.blocks) {
@@ -1180,9 +1175,11 @@ fn collectCoroOwnPreInfo(ls: &LowSt, f: &LFn, liveIn: &List<BitSet>, awaits: &Li
             };
         };
     };
-    let isViewLocal: List<Bool> = List::withCapacity(nLoc);
+    let isViewLocal: BitSet = BitSet::withCapacity(nLoc);
     for i in 0..nLoc {
-        isViewLocal.push(!boolListAt(&hasNonProjDef, i) && !boolListAt(&notView, i) && intAt(&defCounts, i) = 1);
+        if !hasNonProjDef.contains(i) && !notView.contains(i) && intAt(&defCounts, i) = 1 {
+            isViewLocal.insert(i);
+        };
     };
     return CoroOwnPreInfo { isViewLocal: isViewLocal, boxUnboxConsumes: boxUnboxConsumes, defCounts: defCounts, directBorrows: directBorrows, refFlow: refFlow, projOut: projOut };
 };
@@ -1374,7 +1371,7 @@ fn coroTransferTermOwn(ls: &LowSt, f: &LFn, pre: &CoroOwnPreInfo, b: Int, cur: &
     return 0;
 };
 struct CoroOwnResult {
-    pub reachable: List<Bool>,
+    pub reachable: BitSet,
     pub ownIn: List<List<Int>>,
     pub ownOut: List<List<Int>>,
     pub ownAfterTerm: List<List<Int>>,
@@ -1391,15 +1388,14 @@ fn coroComputeOwnState(ls: &LowSt, f: &LFn, liveIn: &List<BitSet>, pre: &CoroOwn
     let ownIn: List<List<Int>> = [];
     let ownOut: List<List<Int>> = [];
     let ownAfterTerm: List<List<Int>> = [];
-    let reachable: List<Bool> = [];
+    let reachable: BitSet = BitSet::withCapacity(numBlocks);
     for b in 0..numBlocks {
         ownIn.push(zeroOwnVec(nLoc));
         ownOut.push(zeroOwnVec(nLoc));
         ownAfterTerm.push(zeroOwnVec(nLoc));
-        reachable.push(false);
     };
-    if numBlocks > 0 && 0 < size(&f.blocks) && 0 < size(&reachable) && 0 < size(&ownIn) && get(&f.blocks, 0).present {
-        reachable.set(0, true);
+    if numBlocks > 0 && 0 < size(&f.blocks) && 0 < size(&ownIn) && get(&f.blocks, 0).present {
+        reachable.insert(0);
         init0 = zeroOwnVec(nLoc);
         for p in &f.params {
             if !hasInt(&f.borrowed, p) && !hasInt(&f.mutBorrowed, p) && typeMayHaveUserDropL(ls, localTyAt(&f.locals, p)) {
@@ -1412,7 +1408,7 @@ fn coroComputeOwnState(ls: &LowSt, f: &LFn, liveIn: &List<BitSet>, pre: &CoroOwn
     while changed ~ {
         changed = false;
         for b in 0..numBlocks {
-            if boolListAt(&reachable, b) && b < size(&f.blocks) && b < size(&ownIn) && b < size(&ownOut) && b < size(&ownAfterTerm) {
+            if reachable.contains(b) && b < size(&f.blocks) && b < size(&ownIn) && b < size(&ownOut) && b < size(&ownAfterTerm) {
                 blk = get(&f.blocks, b);
                 if blk.present {
                     cur = clone(get(&ownIn, b));
@@ -1433,9 +1429,8 @@ fn coroComputeOwnState(ls: &LowSt, f: &LFn, liveIn: &List<BitSet>, pre: &CoroOwn
                     if t.k = 0 || t.k = 2 || t.k = 5 { succs.push(t.x); };
                     if t.k = 1 { succs.push(t.x); succs.push(t.y); };
                     for s in &succs {
-                        if s >= 0 && s < numBlocks && s < size(&ownIn) && s < size(&reachable) {
-                            if !boolListAt(&reachable, s) {
-                                reachable.set(s, true);
+                        if s >= 0 && s < numBlocks && s < size(&ownIn) {
+                            if reachable.insert(s) {
                                 ownIn.set(s, clone(afterT));
                                 changed = true;
                             } else {
