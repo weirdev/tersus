@@ -39,7 +39,7 @@ import mir::encode::calls {
 };
 import mir::encode::composites { bindEnvEntry, typeIntKindBounded };
 import mir::encode::constants { constantValueTokens, sequenceConstant };
-import mir::encode::notes { maybeWithNote };
+import mir::encode::notes { maybeNotedProof, maybeWithNote };
 import mir::encode::recipes { buildRecipe, instantiateRecipe, snapshotRecipe };
 import mir::encode::sequence {
     applyStep,
@@ -1844,14 +1844,31 @@ fn isVariantProofName(base: &List<AstNode>, extra: &List<AstNode>, id: Int) -> S
     if !symbol.found || !(symbol.value is AstBuiltin::Is) { return String::new(); };
     return splitNameValue(base, extra, (symbol.value as AstBuiltin::Is).n);
 };
-fn checkImpliesPart(penv: &ProgramEnv, env: &SplitEnv, partId: Int, acc: ArenaStepsResult) -> ArenaStepsResult ~ {
+fn checkImpliesPart(penv: &ProgramEnv, env: &SplitEnv, partId: Int, notePart: Bool, assumeVarPred: Bool, acc: ArenaStepsResult) -> ArenaStepsResult ~ {
     if !acc.ok { return acc; };
     checked = proofCheck(penv, acc.extra, env, partId, acc.state);
     if !checked.ok { return ArenaStepsResult { ok: false, extra: checked.extra, steps: [], state: checked.state }; };
     steps = acc.steps;
     for s in &checked.steps { steps.push(clone(s)); };
-    steps.push(checked.value);
-    return ArenaStepsResult { ok: true, extra: checked.extra, steps: steps, state: checked.state };
+    isReqVar = false;
+    rvObj = termRef(0);
+    if assumeVarPred && checked.value.step is ExecutionStep::RequireVariant {
+        isReqVar = true;
+        rvObj = (checked.value.step as ExecutionStep::RequireVariant).object;
+    };
+    valStep = if notePart { maybeNotedProof(checked.state.keepNotes, &penv.baseArena, &checked.extra, partId, checked.value) } else { checked.value };
+    steps.push(valStep);
+    outState = checked.state;
+    if isReqVar {
+        vname = isVariantProofName(&penv.baseArena, &checked.extra, partId);
+        if size(&vname.bytes) > 0 {
+            vpred = assumeVariantPredSteps(&vname, rvObj, true, outState);
+            if !vpred.ok { return ArenaStepsResult { ok: false, extra: checked.extra, steps: [], state: vpred.state }; };
+            for ps in &vpred.steps { steps.push(clone(ps)); };
+            outState = vpred.state;
+        };
+    };
+    return ArenaStepsResult { ok: true, extra: checked.extra, steps: steps, state: outState };
 };
 fn checkImplies(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, lhs: Int, rhs: Int, state: BuildState) -> ProofCheckResult
     [{}]
@@ -1867,9 +1884,10 @@ fn checkImplies(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, lhs: In
         if !prefix.ok { return unmodeledCheck(prefix.extra, prefix.state); };
     };
     bodyParts = splitConjuncts(&penv.baseArena, &prefix.extra, imp.body, []);
+    nParts = size(&bodyParts);
     acc = prefix;
-    for partId in &bodyParts {
-        acc = checkImpliesPart(penv, env, partId, acc);
+    for pi in 0..nParts {
+        acc = checkImpliesPart(penv, env, get(&bodyParts, pi), nParts > 1, pi + 1 < nParts, acc);
         if !acc.ok { return unmodeledCheck(acc.extra, acc.state); };
     };
     d = trimRecipes(&mut acc.state, keep);
@@ -1898,23 +1916,34 @@ fn checkForall(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, name: In
     steps = prefix.steps;
     for s in &inst.steps { steps.push(clone(s)); };
     st = inst.state;
-    fact = lambdaSequenceFact(penv, env, &inst.extra, &guardIds, body, &indexName, !st.physical, st.isGeneric);
-    if fact.found {
-        recipe = buildRecipe(penv, &inst.extra, env, &indexName, fact.expr, st);
-        st = recipe.state;
-        if recipe.info is Option::Some {
-            info = (recipe.info as Option::Some).value;
-            localRhs = instantiateRecipe(&info, localRef(local), steps, st);
-            steps = localRhs.steps;
-            st = localRhs.state;
+    bodyParts = splitConjuncts(&penv.baseArena, &inst.extra, body, []);
+    nParts = size(&bodyParts);
+    if nParts <= 1 {
+        fact = lambdaSequenceFact(penv, env, &inst.extra, &guardIds, body, &indexName, !st.physical, st.isGeneric);
+        if fact.found {
+            recipe = buildRecipe(penv, &inst.extra, env, &indexName, fact.expr, st);
+            st = recipe.state;
+            if recipe.info is Option::Some {
+                info = (recipe.info as Option::Some).value;
+                localRhs = instantiateRecipe(&info, localRef(local), steps, st);
+                steps = localRhs.steps;
+                st = localRhs.state;
+            };
         };
+        checked = proofCheck(penv, inst.extra, &bound, body, st);
+        if !checked.ok { return checked; };
+        for s in &checked.steps { steps.push(clone(s)); };
+        steps.push(checked.value);
+        d = trimRecipes(&mut checked.state, keep);
+        return ProofCheckResult { ok: true, extra: checked.extra, steps: [], value: encStep(ExecutionStep::Scoped { steps: stripEncSteps(&steps) }), state: checked.state };
     };
-    checked = proofCheck(penv, inst.extra, &bound, body, st);
-    if !checked.ok { return checked; };
-    for s in &checked.steps { steps.push(clone(s)); };
-    steps.push(checked.value);
-    d = trimRecipes(&mut checked.state, keep);
-    return ProofCheckResult { ok: true, extra: checked.extra, steps: [], value: encStep(ExecutionStep::Scoped { steps: stripEncSteps(&steps) }), state: checked.state };
+    acc = ArenaStepsResult { ok: true, extra: inst.extra, steps: steps, state: st };
+    for pi in 0..nParts {
+        acc = checkImpliesPart(penv, &bound, get(&bodyParts, pi), true, pi + 1 < nParts, acc);
+        if !acc.ok { return unmodeledCheck(acc.extra, acc.state); };
+    };
+    d = trimRecipes(&mut acc.state, keep);
+    return ProofCheckResult { ok: true, extra: acc.extra, steps: [], value: encStep(ExecutionStep::Scoped { steps: stripEncSteps(&acc.steps) }), state: acc.state };
 };
 fn checkForallGuard(penv: &ProgramEnv, env: &SplitEnv, guardId: Int, prefix: ArenaStepsResult) -> ArenaStepsResult ~ {
     checked = proofCheck(penv, prefix.extra, env, guardId, prefix.state);

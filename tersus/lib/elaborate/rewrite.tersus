@@ -1,5 +1,6 @@
 import std::core::types { Option };
 
+import data::arena::arena { reorderArena };
 import data::ast::ast {
     AstArg,
     AstAssocConstraint,
@@ -12,6 +13,7 @@ import data::ast::ast {
     AstOptName,
     AstOptTermination,
     AstOptType,
+    AstProgram,
     AstProof,
     AstRule,
     AstStatement,
@@ -45,10 +47,24 @@ import data::codec::codec {
 };
 import data::defs::defs { LangItem, ModelKind, canonicalModulePath, langTypeOf, modelTypeOf };
 
+import elaborate::builtins { proofBuiltinNames };
 import elaborate::check { indexOfByte };
 import elaborate::core { baseNameOf };
+import elaborate::preds { checkPredValidationsClosed, expandFilePreds };
 import elaborate::records { flatArms, flatBindings, listItems, nameText, nativeFn, nodeIn };
-import elaborate::resolve { Maps, PFile, Pkg, colonsAt, mapsFor, noMaps, startsWithByte };
+import elaborate::resolve {
+    Ins,
+    Maps,
+    PFile,
+    Pkg,
+    ResolvedPred,
+    canonicalFor,
+    colonsAt,
+    insertChecked,
+    mapsFor,
+    noMaps,
+    startsWithByte
+};
 import elaborate::state { indexIn, joinWith, cat3S };
 import elaborate::traits { implFunctionName, implFunctionNameStr, implFunctionPart };
 
@@ -57,7 +73,7 @@ import elaborate::traits { implFunctionName, implFunctionNameStr, implFunctionPa
 struct Canon { pub on: Bool, pub locals: HashSet<String>, pub prefix: String };
 impl Clone for Canon { };
 
-struct Rw { pub headerReceivers: HashMap<Int, Int>, pub nodes: List<AstNode>, pub m: Maps, pub cn: Canon, pub bound: HashSet<String>, pub params: HashSet<String>, pub ok: Bool, pub msg: String };
+struct Rw { pub headerReceivers: HashMap<Int, Int>, pub nodes: List<AstNode>, pub m: Maps, pub cn: Canon, pub bound: HashSet<String>, pub params: HashSet<String>, pub sawPredRef: Bool, pub ok: Bool, pub msg: String };
 fn rwFail(rw: Rw, msg: String) -> Rw ~ {
     if !rw.ok { return rw; };
     rw.ok = false; rw.msg = msg;
@@ -1949,6 +1965,10 @@ fn rwValidation(rw: Rw, v: Int) -> Rw ~ {
         pb = x as AstValidation::ProofBy;
         rw = rwProof(rw, pb.p);
         outer = clone(rw.bound);
+        pNode = nodeIn(&rw.nodes, pb.p);
+        if pNode is AstNode::Proof && ((pNode as AstNode::Proof).value is AstProof::Forall) {
+            rw = bind(rw, nameText(&rw.nodes, ((pNode as AstNode::Proof).value as AstProof::Forall).n));
+        };
         for item in listItems(&rw.nodes, pb.body) { rw = rwValidation(rw, item); };
         rw.bound = outer;
         return rw;
@@ -2022,7 +2042,11 @@ fn rwProofName(rw: Rw, n: Int) -> Rw ~ {
     name = nameText(&rw.nodes, n);
     if HashSet::contains(&rw.bound, &name) { return rw; };
     pIdx = rw.m.proofs.lookupIndex(&name);
-    if pIdx >= 0 { target = clone(*rw.m.proofs.valueRefAt(pIdx)); return setNameAt(rw, n, target); };
+    if pIdx >= 0 {
+        target = clone(*rw.m.proofs.valueRefAt(pIdx));
+        if target.startsWith("$pred$") { rw.sawPredRef = true; };
+        return setNameAt(rw, n, target);
+    };
     if colonsAt(&name) >= 0 && HashMap::contains(&rw.m.potentialFns, &name) { return rwFail(rw, uncovered("function in a proof", &name, &rw.m.potentialFns)); };
     return rw;
 };
@@ -2362,43 +2386,156 @@ fn rwTermination(rw: Rw, t: Int) -> Rw ~ {
     return rw;
 };
 
+fn resolvePredDecl(f: &PFile, m: &Maps, srcNodes: &List<AstNode>, localName: String, params: List<String>, vsId: Int, proofBuiltins: &HashSet<String>) -> ResolvedPred ~ {
+    canon = canonicalFor(f, &localName);
+    if size(&m.msg.bytes) > 0 {
+        return ResolvedPred { canonical: canon, name: localName, params: params, nodes: [], clauses: [], err: clone(m.msg) };
+    };
+    sub = reorderArena(srcNodes, vsId, String::fromStr("pred"));
+    let bound: HashSet<String> = HashSet::new();
+    for param in &params { bound.insertBorrowed(param); };
+    rw = Rw {
+        headerReceivers: HashMap::new(), nodes: sub.nodes, m: clone(*m),
+        cn: Canon { on: false, locals: HashSet::new(), prefix: String::new() },
+        bound: bound, params: HashSet::new(), sawPredRef: false, ok: true, msg: String::new()
+    };
+    rw = rwValidations(rw, sub.root);
+    clauses = listItems(&rw.nodes, sub.root);
+    err = if rw.ok { checkPredValidationsClosed(&rw.nodes, &clauses, &params, &m.proofs, proofBuiltins, &localName) } else { rw.msg };
+    return ResolvedPred { canonical: canon, name: localName, params: params, nodes: rw.nodes, clauses: clauses, err: err };
+};
+
 struct Prepared { pub nodes: List<AstNode>, pub stmts: List<Int>, pub headerReceivers: HashMap<Int, Int>, pub ok: Bool, pub msg: String };
-fn prepareModule(nodes: List<AstNode>, p: &Pkg, key: &String, roots: &List<Int>) -> Prepared ~ {
-    rw = Rw { headerReceivers: HashMap::new(), nodes: nodes, m: noMaps(), cn: Canon { on: false, locals: HashSet::new(), prefix: String::new() }, bound: HashSet::new(), params: HashSet::new(), ok: true, msg: String::new() };
+fn peelTopStmt(nodes: &List<AstNode>, s: Int) -> AstStatement ~ {
+    st = statementOf(nodes, s);
+    peeling = true;
+    while peeling ~ {
+        if st is AstStatement::AttrDef { st = statementOf(nodes, (st as AstStatement::AttrDef).s); }
+        else if st is AstStatement::WhereDef { st = statementOf(nodes, (st as AstStatement::WhereDef).s); }
+        else if st is AstStatement::BoundedDef { st = statementOf(nodes, (st as AstStatement::BoundedDef).s); }
+        else { peeling = false; };
+    };
+    return st;
+};
+@noinline
+fn preparedFail(nodes: List<AstNode>, msg: String) -> Prepared ~ {
+    return Prepared { nodes: nodes, stmts: [], headerReceivers: HashMap::new(), ok: false, msg: msg };
+};
+@noinline
+fn standaloneProofName(nodes: &List<AstNode>, s: Int) -> String ~ {
+    st = peelTopStmt(nodes, s);
+    if st is AstStatement::Assign {
+        a = st as AstStatement::Assign;
+        if functValue(nodes, a.e) >= 0 { return nameText(nodes, a.n); };
+        return String::new();
+    };
+    if st is AstStatement::ConstDef { return nameText(nodes, (st as AstStatement::ConstDef).n); };
+    if st is AstStatement::AxiomDef { return nameText(nodes, (st as AstStatement::AxiomDef).n); };
+    if st is AstStatement::ProofDef { return nameText(nodes, (st as AstStatement::ProofDef).n); };
+    return String::new();
+};
+@noinline
+fn prepareStandalonePreds(table: &AstProgram, nodes: List<AstNode>, roots: &List<Int>, raw: List<Int>) -> Prepared ~ {
+    let pdStmts: List<Int> = [];
+    for s in &raw {
+        if peelTopStmt(&nodes, s) is AstStatement::PredDef { pdStmts.push(s); };
+    };
+    if size(&pdStmts) = 0 {
+        return Prepared { nodes: nodes, stmts: raw, headerReceivers: HashMap::new(), ok: true, msg: String::new() };
+    };
+    proofBuiltins = proofBuiltinNames(table);
+    wProofs = String::fromStr("proof names");
+    proofsIns = Ins { map: HashMap::new(), msg: String::new() };
+    for s in &raw {
+        nm = standaloneProofName(&nodes, s);
+        if size(&nm.bytes) > 0 {
+            proofsIns = insertChecked(proofsIns, &nm, &nm, &wProofs);
+        };
+    };
+    for s in &pdStmts {
+        st = peelTopStmt(&nodes, s);
+        if st is AstStatement::PredDef {
+            nm = nameText(&nodes, (st as AstStatement::PredDef).n);
+            tagged = catStrS("$pred$", clone(nm));
+            proofsIns = insertChecked(proofsIns, &nm, &tagged, &wProofs);
+        };
+    };
+    if size(&proofsIns.msg.bytes) > 0 {
+        return preparedFail(nodes, proofsIns.msg);
+    };
+    m = noMaps();
+    m.proofs = proofsIns.map;
+    entryF = PFile { key: String::new(), pkg: String::new(), modu: String::new(), hasModu: false, stem: String::new(), name: String::new(), profilePath: String::new(), imports: [], entry: true, collapsed: false, prefix: String::new() };
+    let predsList: List<ResolvedPred> = [];
+    for s in &pdStmts {
+        st = peelTopStmt(&nodes, s);
+        if st is AstStatement::PredDef {
+            pd = st as AstStatement::PredDef;
+            predsList.push(resolvePredDecl(&entryF, &m, &nodes, nameText(&nodes, pd.n), namesAt(&nodes, pd.ps), pd.vs, &proofBuiltins));
+        };
+    };
+    rw = Rw { headerReceivers: HashMap::new(), nodes: nodes, m: m, cn: Canon { on: false, locals: HashSet::new(), prefix: String::new() }, bound: HashSet::new(), params: HashSet::new(), sawPredRef: false, ok: true, msg: String::new() };
+    all = [];
+    fresh = 0;
+    for r in roots {
+        rw.sawPredRef = false;
+        rw = rwStatements(rw, r);
+        if !rw.ok { return preparedFail(rw.nodes, rw.msg); };
+        if rw.sawPredRef {
+            pe = expandFilePreds(mem::replace(&mut rw.nodes, []), &predsList, r, fresh);
+            rw.nodes = pe.nodes;
+            fresh = pe.fresh;
+            if !pe.ok { return preparedFail(rw.nodes, pe.msg); };
+        };
+        for s in listItems(&rw.nodes, r) { all.push(s); };
+    };
+    return Prepared { nodes: rw.nodes, stmts: all, headerReceivers: rw.headerReceivers, ok: true, msg: String::new() };
+};
+fn prepareModule(nodes: List<AstNode>, p: &Pkg, key: &String, roots: &List<Int>, keepOrder: Bool) -> Prepared ~ {
+    rw = Rw { headerReceivers: HashMap::new(), nodes: nodes, m: noMaps(), cn: Canon { on: false, locals: HashSet::new(), prefix: String::new() }, bound: HashSet::new(), params: HashSet::new(), sawPredRef: false, ok: true, msg: String::new() };
     all = [];
     k = 0;
     i = 0;
+    fresh = 0;
     for f in &p.files {
         if f.key = clone(key) {
             if k < 0 || k >= size(roots) { return Prepared { nodes: rw.nodes, stmts: [], headerReceivers: HashMap::new(), ok: false, msg: String::fromStr("a module file the request gives no statements for") }; };
-            ids = listItems(&rw.nodes, get(roots, k));
-            rw = prepareFile(rw, p, f, i, &ids);
+            rootId = get(roots, k);
+            rw.sawPredRef = false;
+            rw = prepareFile(rw, p, f, i, rootId);
+            if rw.ok && rw.sawPredRef {
+                pe = expandFilePreds(mem::replace(&mut rw.nodes, []), &p.preds, rootId, fresh);
+                rw.nodes = pe.nodes;
+                fresh = pe.fresh;
+                if !pe.ok { rw = rwFail(rw, pe.msg); };
+            };
             if !rw.ok {
                 loc = cat3S(catStrS("in module ", key), " file ", &f.name);
                 if size(key.bytes) = 0 { loc = catStrS("in file ", &f.name); };
                 return Prepared { nodes: rw.nodes, stmts: [], headerReceivers: HashMap::new(), ok: false, msg: catStrings(loc, catStrS(": ", &rw.msg)) };
             };
-            for s in &ids { all.push(s); };
+            for s in listItems(&rw.nodes, rootId) { all.push(s); };
             k = k +| 1;
         };
         i = i +| 1;
     };
-    ordered = byCategory(&rw.nodes, &all);
+    ordered = if keepOrder { all } else { byCategory(&rw.nodes, &all) };
     orphan = orphanImpl(&rw.nodes, &ordered, key);
     return Prepared { nodes: rw.nodes, stmts: ordered, headerReceivers: rw.headerReceivers, ok: size(orphan.bytes) = 0, msg: orphan };
 };
-fn prepareFile(rw: Rw, p: &Pkg, f: &PFile, index: Int, ids: &List<Int>) -> Rw ~ {
+fn prepareFile(rw: Rw, p: &Pkg, f: &PFile, index: Int, rootId: Int) -> Rw ~ {
+    ids = listItems(&rw.nodes, rootId);
     if !f.entry {
         locals = HashSet::new();
         // (a minted Fn trait keeps its name, as resolve gives it: finishPackage)
         for d in &p.decls { if d.file = index && indexOfByte(&d.local, 60) < 0 && !d.isFnTrait { locals.insertBorrowed(&d.local); }; };
         rwu7 = Canon { on: true, locals: locals, prefix: clone(f.prefix) }; rw.cn = rwu7;
-        for s in ids { rw = canonStatement(rw, s); };
+        for s in &ids { rw = canonStatement(rw, s); };
     };
     m = mapsFor(p, f);
     if size(m.msg.bytes) > 0 { return rwFail(rw, m.msg); };
     rw.m = m; rwu8 = Canon { on: false, locals: HashSet::new(), prefix: String::new() }; rw.cn = rwu8; rwu9 = HashSet::new(); rw.bound = rwu9; rwu10 = HashSet::new(); rw.params = rwu10;
-    for s in ids { rw = rwStatement(rw, s); };
+    rw = rwStatements(rw, rootId);
     return rw;
 };
 fn category(nodes: &List<AstNode>, s: Int) -> Int ~ {
