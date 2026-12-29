@@ -18,7 +18,7 @@ first = packageJob(19);
 second = packageJob(true);
 let entryJob: SendClosureOnce<fn() -> Int> = move fn(self) -> Int => 23;
 extra = entryJob();
-if second() { return first() + extra; };
+if second() { return first() +| extra; };
 return first();
 """
 
@@ -31,29 +31,29 @@ fn lateJob<T>(marker: &T, x: Int) -> SendClosureOnce<fn() -> Int> {
 LATE_SOURCE = LATE_JOB + b"""\
 a = lateJob(true, 19);
 b = lateJob(false, 23);
-return a() + b();
+return a() +| b();
 """
 COALESCED_SOURCE = b"ghost struct Note { value: Int };\n" + LATE_JOB + b"""\
 plain = (19,);
 annotated = (ghost Note { value: 5 }, 23);
 a = lateJob(&plain, 19);
 b = lateJob(&annotated, 23);
-return a() + b();
+return a() +| b();
 """
 TUPLE_SOURCE = LATE_JOB + b"""\
 plain = (19,);
 a = lateJob(&plain, 19);
 b = lateJob(&plain, 23);
-return a() + b();
+return a() +| b();
 """
 UNTYPED_INT_SOURCE = LATE_JOB + b"""\
 a = lateJob(7, 19);
 b = lateJob(8, 23);
-return a() + b();
+return a() +| b();
 """
 
 BOUND_SOURCE = b"""\
-trait Tr<E> { fn w(self: &Self, k: E) -> Int [{ }] [{ affirm return >= 0; }] { return 3; }; }; impl Tr<Int> for Int { }; impl Tr<Bool> for Int { fn w(self: &Self, k: Bool) -> Int [{ }] [{ affirm return >= 0; }] { return 4; }; }; impl Tr<Int> for Bool { fn w(self: &Self, k: Int) -> Int [{ }] [{ affirm return >= 0; }] { return 5; }; }; impl Tr<Bool> for Bool { }; fn f<..T: Tr<Int> + Tr<Bool>>(args: &..T) -> Int { for i in 0..size(args) { define a = Tr::w(get(args, i), 0); define b = Tr::w(get(args, i), true); for c in args { affirm a >= 0; affirm b >= 0; }; }; t = 0; for x in args { t = t * 100 + Tr::w(x, 0) * 10 + Tr::w(x, true); }; return t; }; return f(5, true);
+trait Tr<E> { fn w(self: &Self, k: E) -> Int [{ }] [{ affirm return >= 0; }] { return 3; }; }; impl Tr<Int> for Int { }; impl Tr<Bool> for Int { fn w(self: &Self, k: Bool) -> Int [{ }] [{ affirm return >= 0; }] { return 4; }; }; impl Tr<Int> for Bool { fn w(self: &Self, k: Int) -> Int [{ }] [{ affirm return >= 0; }] { return 5; }; }; impl Tr<Bool> for Bool { }; fn f<..T: Tr<Int> + Tr<Bool>>(args: &..T) -> Int { for i in 0..size(args) { define a = Tr::w(get(args, i), 0); define b = Tr::w(get(args, i), true); for c in args { affirm a >= 0; affirm b >= 0; }; }; t = 0; for x in args { t = t *| 100 +| Tr::w(x, 0) *| 10 +| Tr::w(x, true); }; return t; }; return f(5, true);
 """
 
 PROOF_CALLEES = {

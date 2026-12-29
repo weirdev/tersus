@@ -75,9 +75,9 @@ Block 32
 StatementsCons 33 31
 root 34
 '''
-WIRE = (b'OK 1\nENTRY "main" 105\n-1 \n'
-        b'0 0 2 1 0 0 0 0 0 0 2719 0 0 0 0 0 0 0 0 2 3 2 -1 0 1 0 0 '
-        b'4 0 1 1 0 0 2 0 1 11 2 1 1 0 1 0 0 0 0 2 0 \n')
+WIRE = (b'OK 1\nENTRY "main" 227\n-1 \n'
+        b'0 0 4 3 0 0 0 2 0 1 0 3 0 0 8 1 0 0 -9223372036854775808 0 0 0 2719 0 0 0 0 0 0 0 0 4 3 2 -1 0 1 0 0 '
+        b'10 0 1 1 0 12 3 1 1 0 1 12 2 0 1 1 2 0 2 0 1 12 3 1 1 0 2 12 2 0 2 1 2 11 2 1 3 0 1 0 0 0 0 2 12 3 1 1 0 0 12 2 0 0 1 2 0 \n')
 SITES = b'SITES 1\n'
 TRUNCATED = SITES + b'TRUNCATED\n'
 CAFE = b'"caf\\xC3\\xA9"'
@@ -119,8 +119,8 @@ def exercise(tersus):
     marked = (MIR.replace(b'\nassign 2 ', b'\nghost position none 0 2 1\nassign 2 ')
               .replace(b'\nghost validation ', b'\nghost position none 0 2 8\nghost validation ')
               .replace(b'\nassign 0 ', b'\nghost position none 0 3 1\nassign 0 '))
-    bound = b'SITE "main" 0 2 2 8 "boundary"\n'
-    check = b'SITE "main" 0 2 2 8 "check: x > 0\\x09line 2"\n'
+    bound = b'SITE "main" 0 6 2 8 "boundary"\n'
+    check = b'SITE "main" 0 6 2 8 "check: x > 0\\x09line 2"\n'
     source = b'SOURCE "main" "pkg" "mod" "file"\n'
     identified = marked.replace(b'def 0 entry "main" "main" "" "" ""',
                                 b'def 0 entry "main" "main" "pkg" "mod" "file"')
@@ -142,15 +142,15 @@ def exercise(tersus):
             return proc.stdout
 
         assert e0('encode', MIR) == e0('encode') == WIRE
-        assert e0('note "main" 0 2', MIR) == b'NOTE "x > 0"\n'
-        assert e0('note "main" 0 2') == b'NOTE "x > 0\\x09line 2"\n'
-        assert e0('sites 2 0') == SITES + b'SITE "main" 0 1 2 1 "boundary"\n' + bound + check
+        assert e0('note "main" 0 6', MIR) == b'NOTE "x > 0"\n'
+        assert e0('note "main" 0 6') == b'NOTE "x > 0\\x09line 2"\n'
+        assert e0('sites 2 0') == SITES + b'SITE "main" 0 3 2 1 "boundary"\n' + bound + check
         assert e0('sites 2 8') == SITES + bound + check
         assert e0('sites 2 8', identified) == SITES + source + bound + check
-        assert e0('sites "main" 0 2') == SITES + check
-        assert e0('sites "main" 0 1') == e0('sites "main" -1 0') == SITES
+        assert e0('sites "main" 0 6') == SITES + check
+        assert e0('sites "main" 0 3') == e0('sites "main" -1 0') == SITES
         assert e0('sites 2 7') == e0('sites 99 0') == e0('sites 2 0', MIR) == SITES
-        assert e0('sites 10 65', crowded) == SITES + b'SITE "main" 0 67 10 65 "boundary"\n'
+        assert e0('sites 10 65', crowded) == SITES + b'SITE "main" 0 199 10 65 "boundary"\n'
         assert e0('sites 10 0', crowded) == TRUNCATED
         assert e0('sites 10 0', with_small_frame) == TRUNCATED
         assert e0(f'sites function {CAFE.decode()} 10 0', with_small_frame) == SITES + small_boundary

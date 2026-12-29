@@ -107,7 +107,8 @@ def main(compiler):
         text = body(ir, name)
         assert 'icmp slt i64 ' in text and '%loop.more' not in text and '%lc.' not in text, name
     assert 'add nsw i64' in body(ir, 'unitRange')
-    assert '@llvm.sadd.with.overflow.i64' in body(ir, 'finalUpdate')
+    assert 'add nsw i64' in body(ir, 'finalUpdate')
+    assert '@llvm.sadd.with.overflow' not in ir
 
     with tempfile.TemporaryDirectory(prefix='tersus-counted-loops-') as tmp:
         request = Path(tmp) / 'alias.req'
@@ -126,8 +127,10 @@ def main(compiler):
         binary = Path(tmp) / 'loops'
         run(*cli, 'build', SOURCE, '-o', binary)
         assert run(binary).stdout == b'BBBBBBBBB'
-        overflow = run(binary, 'overflow', check=False)
-        assert overflow.returncode != 0 and b'Integer overflow' in overflow.stdout + overflow.stderr, overflow
+        # Phase 6 retires runtime overflow traps: an unguarded counted step that can overflow is refused at validation time.
+        unguarded = b'fn bad(start: Int, end: Int) -> Int ~ { i = start; while i < end ~ { i = i + 3; }; return i; }; return bad(9223372036854775806, 9223372036854775807);\n'
+        refused = run(*cli, 'check', '-', check=False, stdin=unguarded)
+        assert refused.returncode != 0 and b'Validation failed' in refused.stdout + refused.stderr, refused
     check_disconnected_latches(cli[0])
     print('Counted-loop LLVM and behavior checks passed')
 

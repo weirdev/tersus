@@ -84,7 +84,7 @@ def main(dir_):
         '@noinline\nfn spin() -> Int ~ { return spin(); };', 'ignored = spin();', True,
     ))
     drop = source('drop', program(
-        '@noinline\nfn boom(n: Int) -> Int { return n * 4611686018427387904; };',
+        '@noinline\nfn boom(n: Int) -> Int { return intrinsic::trap(n); };',
         '', drop='return boom(self.num);',
     ))
     indirect = source('indirect', program(

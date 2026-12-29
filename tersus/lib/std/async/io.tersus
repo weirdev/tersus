@@ -82,14 +82,20 @@ impl AsyncCursor {
     };
 
     fn seek(self: &mut Self, pos: SeekFrom) -> Result<Int, IoError> writes(self) [{}] [{}] {
-        target = match pos {
+        base = match pos {
+            SeekFrom::Start { pos: p } => 0,
+            SeekFrom::Current { delta: d } => self.pos,
+            SeekFrom::End { delta: d } => size(&self.data),
+        };
+        delta = match pos {
             SeekFrom::Start { pos: p } => p,
-            SeekFrom::Current { delta: d } => self.pos + d,
-            SeekFrom::End { delta: d } => size(&self.data) + d,
+            SeekFrom::Current { delta: d } => d,
+            SeekFrom::End { delta: d } => d,
         };
-        if target < 0 {
-            return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) };
-        };
+        if base < 0 { return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) }; };
+        if delta > 9223372036854775807 - base { return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) }; };
+        if delta < 0 - base { return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) }; };
+        target = base + delta;
         self.pos = target;
         return Result::Ok { value: target };
     };
@@ -160,15 +166,27 @@ impl AsyncWrite for AsyncCursor {
         if len = 0 {
             return Poll::Ready { value: Result::Ok { value: 0 } };
         };
+        if self.pos > 281474976710656 - len {
+            return Poll::Ready { value: Result::Err { error: IoError::new(IoErrorKind::InvalidInput) } };
+        };
         // Zero-pad if position is past current end
         while size(&self.data) < self.pos
-            [{ affirm self.pos >= 0; }]
+            [{ affirm self.pos >= 0; affirm self.pos <= 281474976710656 - len; }]
             shrinks self.pos - size(self.data)
         {
             self.data.push(toByte(0));
         };
         i = 0;
-        while i < len [{ affirm i >= 0; affirm i <= len; affirm len = src.len; }] shrinks len - i {
+        while i < len
+            [{
+                affirm i >= 0;
+                affirm i <= len;
+                affirm len = src.len;
+                affirm self.pos >= 0;
+                affirm self.pos <= 281474976710656 - len;
+            }]
+            shrinks len - i
+        {
             b = sliceGetByte(&src, i);
             idx = self.pos + i;
             if idx < size(&self.data) {
@@ -359,7 +377,7 @@ impl<W: AsyncWrite> AsyncWrite for AsyncBufWriter<W> {
         };
         // If buffer is full (or would exceed cap), flush buffered bytes first.
         pending = size(&self.buf) - self.flushedPos;
-        if pending > 0 && pending + len > self.cap {
+        if pending > 0 && pending > self.cap - len {
             fl = self.pollFlush(cx);
             match fl {
                 Poll::Pending => { return Poll::Pending; },
@@ -375,7 +393,13 @@ impl<W: AsyncWrite> AsyncWrite for AsyncBufWriter<W> {
         if size(&self.buf) = self.flushedPos && len >= self.cap {
             return self.inner.pollWrite(cx, src);
         };
-        space = self.cap - (size(&self.buf) - self.flushedPos);
+        bl2 = size(&self.buf);
+        fp2 = self.flushedPos;
+        rem2 = 0;
+        if fp2 >= 0 && fp2 <= bl2 { rem2 = bl2 - fp2; };
+        if rem2 < 0 { rem2 = 0; };
+        if rem2 > bl2 { rem2 = bl2; };
+        space = self.cap - rem2;
         take = len;
         if space < take { take = space; };
         if take <= 0 { return Poll::Ready { value: Result::Ok { value: 0 } }; };

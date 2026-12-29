@@ -14,7 +14,7 @@ PROGRAM = '''a = Thread::spawn(move fn(self) -> Int => 41);
 b = Thread::spawn(move fn(self) -> List<Int> => [1, 2]);
 ra = a.join();
 rb = b.join();
-return ra + size(&rb);
+return ra +| size(&rb);
 '''
 TRAP = re.compile(r'call i64 asm sideeffect "syscall", "[^"]*"\(i64 231, i64 103\)')
 

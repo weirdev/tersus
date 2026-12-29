@@ -51,12 +51,9 @@ def main():
     bad_syntax = b'x = ;'
     bad_type = b'return missingName;'
     bad_proof = b'x = 5; affirm x < 4;'
-    overflow = b'return 9223372036854775807 + 1;'
     exit_42 = b'return intrinsic::trap(42);'
     exit_msg = b'import std::process { exit }; "assertion failed".printError(); return exit(77);'
-    fake = b'import std::testing { fail }; return fail("Evaluation failed: Integer overflow");'
-    noisy_overflow = b'"Evaluation failed: Out of memory\\n".printError(); ' + overflow
-    joined_overflow = b'"progress".printError(); ' + overflow
+    fake = b'import std::testing { fail }; return fail("Evaluation failed: Checked allocator: leaked");'
     # F0 lowers the dependency unsuccessfully but still emits the main module.
     dep = b'''import std::future::future { ready };
 linear struct Token { id: Int };
@@ -64,7 +61,7 @@ pub async fn badLinear() -> Int {
     t = Token { id: 1 };
     x = await ready(2);
     Token { id: v } = t;
-    return x + v;
+    return x +| v;
 };
 '''
     main_src = (b'import app::a::a { badLinear }; import std::async::block { blockOn }; '
@@ -79,7 +76,9 @@ pub async fn badLinear() -> Int {
     alloc = (corpus.parent / 'allocators.tests').read_bytes()
     leak_body = alloc.split(b'CASE allocators/checked detects leak on drop\n', 1)[1]
     size, _, source = leak_body.split(b'\nSOURCE ', 1)[1].partition(b'\n')
-    joined_leak = source[:int(size)].replace(b'return leak();', b'"progress".printError(); return leak();')
+    leak_trap = source[:int(size)]
+    noisy_trap = leak_trap.replace(b'return leak();', b'"Evaluation failed: Out of memory\\n".printError(); return leak();')
+    joined_leak = leak_trap.replace(b'return leak();', b'"progress".printError(); return leak();')
     positives = [
         case('internal-name', 'check-fail', b'fn internal(x: Int) -> Int { return x; }; return internal(true);',
              b'argument 1 of internal: expected Int, got Bool'),
@@ -91,9 +90,9 @@ pub async fn badLinear() -> Int {
         case('move', 'check-fail', b'xs = [1]; ys = xs; return size(xs) + size(ys);', b'xs was moved'),
         case('proof', 'proof-fail', bad_proof, b'Could not prove: x < 4'),
         case('build', 'build-fail', bad_build, b'implicit copy'),
-        case('trap', 'run-trap', overflow, b'Integer overflow'),
-        case('noisy-trap', 'run-trap', noisy_overflow, b'Integer overflow'),
-        case('normal-fail', 'run-exit', fake, b'1', extra=blob('STDERR', b'FAIL: Evaluation failed: Integer overflow')),
+        case('trap', 'run-trap', leak_trap, b'not freed'),
+        case('noisy-trap', 'run-trap', noisy_trap, b'not freed'),
+        case('normal-fail', 'run-exit', fake, b'1', extra=blob('STDERR', b'FAIL: Evaluation failed: Checked allocator: leaked')),
         case('exit', 'run-exit', exit_42, b'42'),
         case('exit-message', 'run-exit', exit_msg, b'77', extra=blob('STDERR', b'assertion')),
         case('empty-output', 'run-eq', b'', b''),
@@ -105,8 +104,6 @@ pub async fn badLinear() -> Int {
     ]
     # Match the actual message but ask for the wrong stage, and vice versa.
     negatives = [
-        (case('joined-overflow-exit', 'run-exit', joined_overflow, b'1'), 'ambiguous terminal runtime diagnostic'),
-        (case('joined-overflow-trap', 'run-trap', joined_overflow, b'Integer overflow'), 'ambiguous terminal runtime diagnostic'),
         (case('joined-leak-exit', 'run-exit', joined_leak, b'99'), 'ambiguous terminal runtime diagnostic'),
         (case('joined-leak-trap', 'run-trap', joined_leak, b'not freed'), 'ambiguous terminal runtime diagnostic'),
         (case('parse-as-check', 'check-fail', bad_syntax, b'expected a name'), 'unexpected parse-fail'),
@@ -116,10 +113,10 @@ pub async fn badLinear() -> Int {
         (case('proof-as-build', 'build-fail', bad_proof, b'x < 4'), 'unexpected proof-fail'),
         (case('build-as-trap', 'run-trap', bad_build, b'implicit copy'), 'unexpected build-fail'),
         (case('proof-as-trap', 'run-trap', bad_proof, b'x < 4'), 'unexpected proof-fail'),
-        (case('trap-as-exit', 'run-exit', overflow, b'1'), 'unexpected run-trap'),
+        (case('trap-as-exit', 'run-exit', leak_trap, b'99'), 'unexpected run-trap'),
         (case('exit-as-trap', 'run-trap', exit_42, b'42'), 'program exited 42'),
-        (case('normal-fail-as-trap', 'run-trap', fake, b'Integer overflow'), 'program exited 1'),
-        (case('earlier-stderr', 'run-trap', noisy_overflow, b'Out of memory'), 'expected error containing'),
+        (case('normal-fail-as-trap', 'run-trap', fake, b'Checked allocator'), 'program exited 1'),
+        (case('earlier-stderr', 'run-trap', noisy_trap, b'Out of memory'), 'expected error containing'),
         (case('wrong-stderr', 'run-exit', exit_msg, b'77', extra=blob('STDERR', b'other')), 'expected stderr containing'),
         (case('wrong-code', 'run-exit', exit_msg, b'1', extra=blob('STDERR', b'assertion')), 'program exited 77'),
         (case('wrong-exit', 'run-exit', exit_42, b'4'), 'program exited 42'),
@@ -133,13 +130,13 @@ pub async fn badLinear() -> Int {
     ]
     malformed = [
         (case('legacy', 'run-fail', bad_type, b'missingName'), 'unknown test kind'),
-        (case('legacy-runtime', 'runtime-fail', overflow, b'Integer overflow'), 'unknown test kind'),
+        (case('legacy-runtime', 'runtime-fail', leak_trap, b'not freed'), 'unknown test kind'),
         (case('run-eq with exit', 'run-eq', b'return 42;', b'42\n', extra=b'EXIT 42\n'), 'unknown field'),
         (case('legacy-exit', 'run-exit', exit_42, b'42', extra=b'EXIT 42\n'), 'unknown field'),
         (case('rtf empty expect', 'run-exit', exit_42, b''), 'exit code'),
         (case('rtf neither expect nor exit', 'run-exit', exit_42, None), 'exit code'),
         (case('missing', 'check-fail', bad_type, None), 'nonempty EXPECT'),
-        (case('empty', 'run-trap', overflow, b''), 'nonempty EXPECT'),
+        (case('empty', 'run-trap', leak_trap, b''), 'nonempty EXPECT'),
         (case('blank', 'parse-fail', bad_syntax, b' \t\n'), 'nonempty EXPECT'),
         (case('generic', 'proof-fail', bad_proof, b'Validation failed:'), 'nonempty EXPECT'),
         (case('generic-model', 'proof-fail', bad_proof, b'does not model yet'), 'nonempty EXPECT'),
@@ -149,7 +146,7 @@ pub async fn badLinear() -> Int {
               extra=blob('FILE other.tersus', bad_type)), 'main.tersus'),
         (case('duplicate', 'check-fail', bad_type, b'missingName', extra=blob('EXPECT', b'bad')), 'duplicate EXPECT'),
         (case('empty-stderr', 'run-exit', exit_msg, b'77', extra=blob('STDERR', b'')), 'empty STDERR'),
-        (case('trap-stderr', 'run-trap', overflow, b'Integer overflow', extra=blob('STDERR', b'overflow')), 'only valid for run-exit'),
+        (case('trap-stderr', 'run-trap', leak_trap, b'not freed', extra=blob('STDERR', b'not freed')), 'only valid for run-exit'),
     ]
     with tempfile.TemporaryDirectory() as directory:
         file = Path(directory).resolve() / 'stages.tests'
