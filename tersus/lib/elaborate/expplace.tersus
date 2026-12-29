@@ -29,6 +29,7 @@ import data::intrinsics::intrinsics {
 import elaborate::builtins { builtinOfValue, builtinPrimAt };
 import elaborate::calls {
     namedCovariantInLifetimeIdx,
+    scopeIsDefine,
     scopeLookup,
     builtinHead,
     builtinIndexType,
@@ -125,10 +126,12 @@ import elaborate::state {
     firstText,
     indexIn,
     indexOfByteIn,
+    instanceName,
     intText,
     isBoxTy,
     isListTy,
     isModelSliceStruct,
+    isRegion,
     isSize,
     kindOf,
     listTy,
@@ -147,6 +150,7 @@ import elaborate::state {
     storageShape,
     traitDeclaresAssoc,
     tyAt,
+    tyRef,
     typeError,
     unifyRegion,
     withTy,
@@ -1258,10 +1262,136 @@ fn placeMutatesInvField(st: &St, placeT: &TE, startNode: Int) -> Int ~ {
     };
     return 0;
 };
+fn defineSnapshotBorrowListOk(st: &St, tys: &List<Int>, pNames: &List<String>, pArgs: &List<Int>, seen: &mut HashSet<String>, depth: Int) -> Bool ~ {
+    for i in 0..size(tys) {
+        if i < size(tys) {
+            if !defineSnapshotBorrowTypeOkIn(st, get(*tys, i), pNames, pArgs, seen, depth) { return false; };
+        };
+    };
+    return true;
+};
+fn defineSnapshotBorrowNamedUnsafe(st: &St, name: &String) -> Bool ~ {
+    if name.eqStr("Self") { return true; };
+    if HashSet::contains(&st.linearTypes, name) { return true; };
+    if protocolIs(st, "CellPerm", name) || protocolIs(st, "RawCell", name) || protocolIs(st, "Thread", name)
+        || protocolIs(st, "DynSharedWitness", name) || protocolIs(st, "DynExclusiveWitness", name) || protocolIs(st, "DynOwnedWitness", name) {
+        return true;
+    };
+    if typeHasLocalInvAttr(st, name) || typeHasAtomicInvAttr(st, name)
+        || typeHasLocalInvObsAttr(st, name) || typeHasAtomicInvObsAttr(st, name) {
+        return true;
+    };
+    return false;
+};
+fn defineSnapshotBorrowTypeOkIn(st: &St, t0: Int, pNames: &List<String>, pArgs: &List<Int>, seen: &mut HashSet<String>, depth: Int) -> Bool ~ {
+    if depth > 32 || t0 < 0 { return false; };
+    t = resolve(st, t0);
+    xr = tyRef(st, t);
+    if !(xr is Option::Some) { return false; };
+    x = (xr as Option::Some).value;
+    k = (*x).kind;
+    if k = TyKind::Int || k = TyKind::Byte || k = TyKind::Bool || k = TyKind::Word || k = TyKind::Float {
+        return true;
+    };
+    if k = TyKind::Param {
+        pi = indexIn(pNames, &(*x).name);
+        if pi >= 0 && pi < size(pArgs) {
+            let emptyS: List<String> = [];
+            let emptyI: List<Int> = [];
+            return defineSnapshotBorrowTypeOkIn(st, get(*pArgs, pi), &emptyS, &emptyI, seen, depth +| 1);
+        };
+        return false;
+    };
+    if k = TyKind::Addr || k = TyKind::Array {
+        return size(&(*x).args) > 0 && defineSnapshotBorrowTypeOkIn(st, nth(&(*x).args, 0), pNames, pArgs, seen, depth +| 1);
+    };
+    if k = TyKind::Tuple {
+        return defineSnapshotBorrowListOk(st, &(*x).args, pNames, pArgs, seen, depth +| 1);
+    };
+    if k = TyKind::Named {
+        sh = storageShape(st, t);
+        if sh.ok {
+            return defineSnapshotBorrowTypeOkIn(st, sh.elem, pNames, pArgs, seen, depth +| 1);
+        };
+        if defineSnapshotBorrowNamedUnsafe(st, &(*x).name) { return false; };
+        for ai in 0..size(&(*x).args) {
+            if ai < size(&(*x).args) {
+                a = get(&(*x).args, ai);
+                if isLifetime(st, a) { return false; };
+                if !isSize(st, a) && !isRegion(st, a) {
+                    if !defineSnapshotBorrowTypeOkIn(st, a, pNames, pArgs, seen, depth +| 1) { return false; };
+                };
+            };
+        };
+        n = instanceName(st, t);
+        if HashSet::contains(&st.linearTypes, &n) { return false; };
+        if HashSet::contains(seen, &n) { return true; };
+        seen.insertBorrowed(&n);
+        tIdx = st.types.lookupIndex(&n);
+        if tIdx >= 0 {
+            let emptyS: List<String> = [];
+            let emptyI: List<Int> = [];
+            ctors = st.types.valueRefAt(tIdx);
+            for ci in 0..size(ctors) {
+                if ci < size(ctors) {
+                    cIdx = st.ctors.lookupIndex(&get(*ctors, ci));
+                    if cIdx < 0 { return false; };
+                    if !defineSnapshotBorrowListOk(st, &(*st.ctors.valueRefAt(cIdx)).types, &emptyS, &emptyI, seen, depth +| 1) { return false; };
+                };
+            };
+            return true;
+        };
+        gIdx = st.generics.lookupIndex(&(*x).name);
+        if gIdx >= 0 {
+            g = st.generics.valueRefAt(gIdx);
+            if (*g).isEnum {
+                for vi in 0..size(&(*g).variantFieldTypes) {
+                    if vi < size(&(*g).variantFieldTypes) {
+                        if !defineSnapshotBorrowListOk(st, &get((*g).variantFieldTypes, vi), &(*g).params, &(*x).args, seen, depth +| 1) { return false; };
+                    };
+                };
+                return true;
+            };
+            return defineSnapshotBorrowListOk(st, &(*g).types, &(*g).params, &(*x).args, seen, depth +| 1);
+        };
+        return false;
+    };
+    if k = TyKind::Variant {
+        cIdx = st.ctors.lookupIndex(&(*x).name);
+        if cIdx < 0 { return false; };
+        ci = st.ctors.valueRefAt(cIdx);
+        ownerBase = baseNameOf(&(*ci).owner).toString();
+        if defineSnapshotBorrowNamedUnsafe(st, &ownerBase) || defineSnapshotBorrowNamedUnsafe(st, &(*ci).owner) { return false; };
+        if HashSet::contains(seen, &(*x).name) { return true; };
+        seen.insertBorrowed(&(*x).name);
+        let emptyS: List<String> = [];
+        let emptyI: List<Int> = [];
+        return defineSnapshotBorrowListOk(st, &(*ci).types, &emptyS, &emptyI, seen, depth +| 1);
+    };
+    return false;
+};
+fn defineSnapshotBorrowTypeOk(st: &St, t0: Int) -> Bool ~ {
+    let seen: HashSet<String> = HashSet::new();
+    let emptyS: List<String> = [];
+    let emptyI: List<Int> = [];
+    return defineSnapshotBorrowTypeOkIn(st, t0, &emptyS, &emptyI, &mut seen, 0);
+};
 fn borrowTypedPlace(st: St, mutable: Bool, placeT: TE) -> St ~ {
     dP4v95 = zonk(&mut st, teHead(&placeT));
     ptz = st.ty;
     pk = kindOf(st, ptz);
+    defRoot = placeRoot(st, placeT.node);
+    if size(&defRoot.bytes) > 0 && scopeIsDefine(&st, &defRoot) {
+        if mutable {
+            return typeErrorSStr(st, catStrS("cannot take a mutable borrow (&mut) of define snapshot '", defRoot), "'; define snapshots are read-only logical values");
+        };
+        defRootTy = scopeLookup(&st, &defRoot);
+        dDefZ = zonk(&mut st, defRootTy);
+        defRootTz = st.ty;
+        if !defineSnapshotBorrowTypeOk(&st, defRootTz) || !defineSnapshotBorrowTypeOk(&st, ptz) {
+            return typeErrorSStr(st, catStrS("cannot borrow define snapshot '", defRoot), "': only ref-free, non-linear value types (no references, Block, CellPerm, or linear payloads) may be borrowed");
+        };
+    };
     if pk = TyKind::Ref || pk = TyKind::MutRef { return fail(st, String::fromStr("Type error: a reference to a reference is not in the language: write &*r to borrow what a reference is to")); };
     if mutable {
         invMutKind = placeMutatesInvField(&st, &placeT, placeT.node);

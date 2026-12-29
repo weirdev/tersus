@@ -27,6 +27,7 @@ import data::meta::meta {
     isScopedLocalName,
     localExternSymbol
 };
+import data::reader::reader { nodeConsPair };
 
 import elaborate::common::common {
     asyncFutureName,
@@ -60,6 +61,7 @@ import elaborate::lower::lowerbuild {
     bindName,
     bodyOf,
     constOp,
+    defineBinding,
     definedFunction,
     emitAssign,
     emitStmt,
@@ -94,6 +96,7 @@ import elaborate::lower::lowerbuild {
 };
 import elaborate::lower::lowerexpr {
     finishInto,
+    lentAndDefineNames,
     lentNames,
     lowerCondition,
     lowerLast,
@@ -124,6 +127,7 @@ import elaborate::lower::lowerstate {
     LDecl,
     LFn,
     LRv,
+    Op,
     LStmt,
     LoopRec,
     LoopTarget,
@@ -188,6 +192,13 @@ fn skipStatement(ls: LowSt, src: &List<AstNode>, s: Int) -> LowSt ~ {
     stmt = stmtAt(src, s);
     f = definedFunction(src, clone(stmt));
     if f >= 0 { return skipStatements(ls, src, bodyOf(src, f)); };
+    if stmt is AstStatement::ValidationStatement {
+        vNd = nodeIn(src, (stmt as AstStatement::ValidationStatement).v);
+        if vNd is AstNode::Validation && (vNd as AstNode::Validation).value is AstValidation::AssignProofVar {
+            return claim(ls);
+        };
+        return ls;
+    };
     if stmt is AstStatement::AssignDeref {
         d = stmt as AstStatement::AssignDeref;
         ls = skipExpr(ls, src, d.b);
@@ -389,6 +400,28 @@ fn lowerGhostStatement(ls: LowSt, src: &List<AstNode>, s: Int, stmt: AstStatemen
             };
         };
         if ls.bHasOpen && ls.bHasPlace && validationReadsPack(&ls, src, s) { ls = packReadMark(ls); };
+        if vNd is AstNode::Validation {
+            vv = (vNd as AstNode::Validation).value;
+            if vv is AstValidation::AssignProofVar {
+                apv = vv as AstValidation::AssignProofVar;
+                ls = claim(ls);
+                defTy = ls.ty;
+                ls = ghostHere(ls, 0, s, String::new());
+                defName = nameText(src, apv.n);
+                if hasText(&ls.bBorrowedDefines, &defName) {
+                    existing = lookupBinding(&ls, &defName);
+                    if !existing.found || !existing.b.isLocal || existing.b.isDefine {
+                        ls = newLocalWithKind(ls, LocalKind::Ghost, true, clone(defName), defTy);
+                        snapLoc = ls.root;
+                        let snapOps: List<Op> = [];
+                        snapRv = listRv("defineSnap", &snapOps);
+                        ls = emitAssign(ls, snapLoc, &snapRv);
+                        ls = bindName(ls, defName, defineBinding(snapLoc, defTy));
+                    };
+                };
+                return ls;
+            };
+        };
         return ghostHere(ls, 0, s, String::new());
     };
     if stmt is AstStatement::AxiomDef { return ghostHere(ls, 1, s, String::new()); };
@@ -435,24 +468,36 @@ fn lowerMarker(ls: LowSt, src: &List<AstNode>, stmt: AstStatement) -> LowSt ~ {
 
 // The fields of a Fields list as their data tokens ("f" TYPE)..., after their count
 fn fieldsTokens(ls: LowSt, src: &List<AstNode>, fs: Int) -> LowSt ~ {
-    items = listItems(src, fs);
+    nItems = 0;
+    cCur = fs;
+    while cCur >= 0 && cCur < size(src) [{}] ~ {
+        (ch, ct) = nodeConsPair(&get(*src, cCur));
+        if ch < 0 { cCur = 0 - 1; } else { nItems = nItems +| 1; cCur = ct; };
+    };
     text = String::new();
-    d0 = pushIntDigits(&mut text, size(&items));
+    d0 = pushIntDigits(&mut text, nItems);
     tys = [];
     fnames = [];
-    for f in &items {
-        node = nodeIn(src, f);
-        if node is AstNode::Field {
-            fv = (node as AstNode::Field).value;
-            tyc = codecTypeAt(src, fv.ty);
-            ls = fromCodecTy(ls, &tyc);
-            tys.push(ls.ty);
-            fnm = nameText(src, fv.n);
-            d1 = text.pushByte(toByte(32));
-            d2 = pushQuotedBytes(&mut text, &fnm);
-            d3 = text.pushByte(toByte(32));
-            d4 = pushTyText(&mut text, &ls, ls.ty);
-            fnames.push(fnm);
+    fCur = fs;
+    while fCur >= 0 && fCur < size(src) [{}] ~ {
+        (fh, ft) = nodeConsPair(&get(*src, fCur));
+        if fh < 0 {
+            fCur = 0 - 1;
+        } else {
+            node = nodeIn(src, fh);
+            if node is AstNode::Field {
+                fv = (node as AstNode::Field).value;
+                tyc = codecTypeAt(src, fv.ty);
+                ls = fromCodecTy(ls, &tyc);
+                tys.push(ls.ty);
+                fnm = nameText(src, fv.n);
+                d1 = text.pushByte(toByte(32));
+                d2 = pushQuotedBytes(&mut text, &fnm);
+                d3 = text.pushByte(toByte(32));
+                d4 = pushTyText(&mut text, &ls, ls.ty);
+                fnames.push(fnm);
+            };
+            fCur = ft;
         };
     };
     ls.name = text; ls.tyList = tys; ls.fieldNameList = fnames;
@@ -1289,10 +1334,17 @@ fn lowerPackLoop(ls: LowSt, src: &List<AstNode>, indexName: String, elementName:
 fn readSig(ls: LowSt, src: &List<AstNode>, sigNode: Int) -> LowSt ~ {
     sig = signatureOf(src, sigNode);
     ptys = [];
-    for t in listItems(src, sig.ts) {
-        tyc = codecTypeAt(src, t);
-        ls = fromCodecTy(ls, &tyc);
-        ptys.push(ls.ty);
+    tCur = sig.ts;
+    while tCur >= 0 && tCur < size(src) [{}] ~ {
+        (th, tt) = nodeConsPair(&get(*src, tCur));
+        if th < 0 {
+            tCur = 0 - 1;
+        } else {
+            tyc = codecTypeAt(src, th);
+            ls = fromCodecTy(ls, &tyc);
+            ptys.push(ls.ty);
+            tCur = tt;
+        };
     };
     rtyc = codecTypeAt(src, sig.ret);
     ls = fromCodecTy(ls, &rtyc);
@@ -1304,8 +1356,11 @@ fn readSig(ls: LowSt, src: &List<AstNode>, sigNode: Int) -> LowSt ~ {
 // The type of a function with this signature (ls.ty)
 fn sigType(ls: LowSt, src: &List<AstNode>, sigNode: Int) -> LowSt ~ {
     ls = readSig(ls, src, sigNode);
-    sig = clone(ls.sig);
-    return functionType(ls, clone(sig.sizes), clone(sig.types), clone(sig.ptys), sig.rty);
+    sSizes = clone(ls.sig.sizes);
+    sTypes = clone(ls.sig.types);
+    sPtys = clone(ls.sig.ptys);
+    sRty = ls.sig.rty;
+    return functionType(ls, sSizes, sTypes, sPtys, sRty);
 };
 fn setGlobalTy(ls: LowSt, var: String, t: Int) -> LowSt ~ {
     ls.globalTys.insert(var, t);
@@ -1451,10 +1506,15 @@ fn defineFunction(ls: LowSt, src: &List<AstNode>, var: String, v: Int) -> LowSt 
         rv = useRv(clone(ls.op));
         ls = emitAssign(ls, l, &rv);
     } else {
-        if !atTop { ls = bindName(ls, clone(var), Binding { isLocal: false, local: 0 - 1, ty: fnType0, fname: clone(name) }); };
+        if !atTop { ls = bindName(ls, clone(var), Binding { isLocal: false, isDefine: false, local: 0 - 1, ty: fnType0, fname: clone(name) }); };
     };
     outer = swapBuilder(&mut ls, newBuilder(clone(name), false, true, sig.rty));
-    ls.bMeta = fnMeta; lsu5 = clone(sig.sizes); ls.bSizes = lsu5; lsu6 = clone(sig.types); ls.bTypeParams = lsu6; lsu7 = lentNames(src, listItems(src, parts.stmts)); ls.bLent = lsu7;
+    (lsu7, lsu7d, lsu7Err) = lentAndDefineNames(src, listItems(src, parts.stmts));
+    if size(&lsu7Err.bytes) > 0 {
+        doneErr = swapBuilder(&mut ls, outer);
+        return lfail(ls, lsu7Err);
+    };
+    ls.bMeta = fnMeta; lsu5 = clone(sig.sizes); ls.bSizes = lsu5; lsu6 = clone(sig.types); ls.bTypeParams = lsu6; ls.bLent = lsu7; ls.bBorrowedDefines = lsu7d;
     ls = lowerParams(ls, namesOf(src, parts.params), &sig);
     ls = visibleEnv(ls);
     env = ls.id;
@@ -2084,7 +2144,9 @@ fn lowerProgram(ls: LowSt, src: &List<AstNode>, stmts: &List<Int>, providers: &L
     scan = AssignmentScan { writes: BitSet::new(), definitions: HashMap::new(), functions: true };
     scan = scanStatements(src, stmts, 0 - 1, HashMap::new(), scan);
     lsu9 = scan.writes; ls.assigned = lsu9; lsu10 = scan.definitions; ls.fnBindings = lsu10;
-    lsu11 = lentNames(src, stmts); ls.bLent = lsu11;
+    (lsu11, lsu11d, lsu11Err) = lentAndDefineNames(src, stmts);
+    if size(&lsu11Err.bytes) > 0 { return lfail(ls, lsu11Err); };
+    ls.bLent = lsu11; ls.bBorrowedDefines = lsu11d;
     ls = registerTopLevel(ls, src, stmts, providers);
     for s in stmts { if ls.ok { ls = lowerProgramStatement(ls, src, s); }; };
     if !ls.ok { return ls; };
