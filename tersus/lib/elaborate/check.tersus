@@ -1,6 +1,14 @@
 import std::core::types { Option };
 
-import data::ast::ast { AstBody, AstBounds, AstNode, AstSignature, AstStatement, AstValue };
+import data::ast::ast {
+    AstBody,
+    AstBounds,
+    AstNode,
+    AstSignature,
+    AstStatement,
+    AstValidation,
+    AstValue
+};
 import data::codec::codec {
     catStrS,
     catSStr,
@@ -23,6 +31,7 @@ import elaborate::calls {
     lookupVar,
     popScope,
     pushScope,
+    scopeIsDefine,
     scopeLookup
 };
 pub import elaborate::checkdecls {
@@ -94,8 +103,8 @@ import elaborate::checkfn {
     stmtsUseLifetimeRebind,
     typeMayHaveUserDrop
 };
-import elaborate::checkghost { checkGhostStmts, isGhostTy };
-import elaborate::common::common { TyKind };
+import elaborate::checkghost { checkDefineUsesStmts, checkGhostStmts, isGhostTy };
+import elaborate::common::common { TyKind, nodeIn };
 import elaborate::core {
     baseNameOf,
     checkType,
@@ -370,6 +379,11 @@ fn checkStatements(st: St, top: Bool, stmts: &List<Int>) -> St ~ {
         };
     };
     if top { st.pendingDrops = outerPendingDrops; };
+    if top && st.defState.hasDefine {
+        let topReal: HashSet<String> = HashSet::new();
+        dErr = checkDefineUsesStmts(&st, &out, topReal);
+        if size(&dErr.bytes) > 0 { return typeError(st, dErr); };
+    };
     dP4v1 = emitStatements(&mut st, &out);
     p9v2 = TE { node: st.nid, types: types }; st.te = p9v2;
     return st;
@@ -818,6 +832,9 @@ fn checkStatement(st: St, top: Bool, s: Int) -> St ~ {
         AstStatement::Mark { line: line, col: col } => { st.nid = s; stu19 = TE { node: s, types: [] }; st.te = stu19; st.curLine = line; st.curCol = col; return st; },
         AstStatement::Dissolve { n: n } => {
             name = nameText(&st.nodes, n);
+            if scopeIsDefine(&st, &name) {
+                return typeErrorSStr(st, catStrS("cannot dissolve define snapshot '", name), "'; define snapshots are read-only logical values");
+            };
             st = lookupVar(st, &name);
             if st.status != 0 { return st; };
             pr4a2 = st.ty; dP4v3 = zonk(&mut st, pr4a2);
@@ -918,6 +935,9 @@ fn checkStatementAssign(st: St, top: Bool, n: Int, e: Int) -> St ~ {
     if indexIn(&st.withTargets, &name) >= 0 {
         return typeErrorSStr(st, name, " is lent by its with block and cannot be assigned inside it");
     };
+    if scopeIsDefine(&st, &name) {
+        return typeErrorSStr(st, catStrS("cannot assign to define snapshot '", name), "'; define snapshots are read-only logical values");
+    };
     existing = scopeLookup(st, &name);
     if existing >= 0 && (isDynBoxTy(&st, existing) || isDynRefTy(&st, existing) || isDynRefMutTy(&st, existing) || hasDynOrConvertExpr(&st, e) || listBuilt(&st, e)) {
         st = inferExpected(st, catStrS("assignment to ", name), existing, e, false);
@@ -965,8 +985,13 @@ fn checkStatementAssign(st: St, top: Bool, n: Int, e: Int) -> St ~ {
 fn checkStatementValidationStatement(st: St, v: Int) -> St ~ {
     st = checkValidation(st, v);
     if st.status != 0 { return st; };
-    ndEm9 = AstNode::Statement { value: AstStatement::ValidationStatement { v: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
-    p9v12 = TE { node: st.nid, types: [] }; st.te = p9v12;
+    vNode = st.nid;
+    vTy = st.ty;
+    ndEm9 = AstNode::Statement { value: AstStatement::ValidationStatement { v: vNode } }; dEm9 = emitIn(&mut st, ndEm9);
+    vNd = nodeIn(&st.nodes, vNode);
+    isDef = vNd is AstNode::Validation && (vNd as AstNode::Validation).value is AstValidation::AssignProofVar;
+    p9v12 = if isDef { TE { node: st.nid, types: [vTy] } } else { TE { node: st.nid, types: [] } };
+    st.te = p9v12;
     return st;
 };
 fn checkStatementWith(st: St, target: Int, xs: Int) -> St ~ {
@@ -990,6 +1015,9 @@ fn checkStatementWith(st: St, target: Int, xs: Int) -> St ~ {
         ndEm9 = AstNode::Statement { value: AstStatement::With { target: target, xs: st.te.node } }; dEm9 = emitIn(&mut st, ndEm9);
         p9v19 = TE { node: st.nid, types: types }; st.te = p9v19;
         return st;
+    };
+    if scopeIsDefine(&st, &name) {
+        return typeErrorSStr(st, catStrS("cannot use define snapshot '", name), "' as a with allocator");
     };
     st = lookupVar(st, &name);
     if st.status != 0 { return st; };
@@ -1805,6 +1833,13 @@ fn checkFunctionBody(
         gRes = checkGhostStmts(&st, isGhostFn, rty, &bodyNodes, gVars, rVars);
         if size(&gRes.err.bytes) > 0 { return typeError(st, gRes.err); };
     };
+    if st.defState.hasDefine {
+        let fnReal: HashSet<String> = HashSet::new();
+        for pn in params { fnReal.insertBorrowed(pn); };
+        bodyNodesDef = listItems(&st.nodes, bodyTE.node);
+        dErr = checkDefineUsesStmts(&st, &bodyNodesDef, fnReal);
+        if size(&dErr.bytes) > 0 { return typeError(st, dErr); };
+    };
     if size(realSizes) > 0 || size(types) > 0 {
         if st.templates.contains(name) || !bodyFunction(&st, name) { st.genericBodies.insert(clone(name), [bodyStart, size(st.tys)]); } else { st.genericNested.push(bodyStart); st.genericNested.push(size(st.tys)); };
     };
@@ -1814,6 +1849,8 @@ fn checkFunctionBody(
 fn checkFunction(st: St, name: &String, fs: FnSig, ins: Int, outs: Int, term: Int, body: Int) -> St ~ {
     if st.curLine > 0 { st.declSpans.insertIfAbsent(clone(name), Span { line: st.curLine, col: st.curCol }); };
     outerOldParams = mem::replace(&mut st.contractParams.old, HashMap::new());
+    outerHasDefine = st.defState.hasDefine;
+    st.defState.hasDefine = false;
     FnSig { params: params, ptys: ptys, rty: rty, sizes: sizes, types: types, writes: writes, froms: froms } = fs;
     outerRegion = st.currentRegion;
     outerFnLtOut = clone(st.lifetimeOutlives);
@@ -1974,6 +2011,7 @@ fn checkFunction(st: St, name: &String, fs: FnSig, ins: Int, outs: Int, term: In
     stu55 = clone(paramScope);
     outerScopes = mem::replace(&mut st.scopes, stu55);
     st = checkFunctionBody(st, name, isTopFn, bodyStart, &params, &ptys, rty, &realSizes, &types, &writes, paramScope, ins, outs, term, body);
+    st.defState.hasDefine = outerHasDefine;
     st.sizeScope = outerSizes; st.typeScope = outerTypes; st.regionScope = outerRegions; st.lifetimeScope = outerFnLtScope; st.paramLifetimes = outerParamLifetimes; st.lifetimeOutlives = outerFnLtOut; st.typeOutlives = outerFnTyOut; st.pendingLtOutlives = outerPendingLt; st.pendingTyOutlives = outerPendingTy; st.currentRegion = outerRegion; st.activeLocals = outerActive; st.withTargets = outerWithTargets; st.withLocals = outerWithLocals; st.escapedLocals = outerEscaped; st.current = outerCurrent; st.ret = outerRet; st.scopes = outerScopes; st.contractParams.old = outerOldParams; st.readOnly = outerReadOnly; st.mutParams = outerMut; st.contractParams.mutHolders = outerMutHolders; st.writes = outerWrites; st.aliasNames = outerAliasNames; st.aliasPlaces = outerAliasPlaces; st.resultFrom = outerResultFrom; st.params = outerParams; st.originNames = outerOriginNames; st.originRoots = outerOriginRoots; st.pack = outerPack; st.packType = outerPackType; st.packLent = outerPackLent; st.packTuples = outerPackTuples; st.packIndexNames = outerPackIndexNames; st.packIndexTypes = outerPackIndexTypes; st.packElements = outerPackElements; st.packElementTexts = outerPackElementTexts;
     if st.status = 0 { st.names = from; };
     return st;

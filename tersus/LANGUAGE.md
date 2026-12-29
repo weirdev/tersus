@@ -1934,6 +1934,16 @@ affirm s > 0;
 
 Proof variables are especially useful in function contracts, where they can be exported from input or output validation sections. A contract `define` may not collide with `return`, a function parameter, another non-function binding already in contract scope, or an earlier contract `define` of the same function. Contract `define` clauses are checked in clause order (earlier `affirm` and `rewrite` clauses are in scope; later clauses are not): callers must prove every input `define` well-defined (such as nonzero divisors for `/` and `%`, bounds, and callee preconditions), and providers must prove every output `define` well-defined on every normal return, even when no later `affirm` references that name.
 
+Inside a function body, a `define prev = expr;` snapshot of a ref-free, non-linear value type (no references, `Block<T>`, `CellPerm<T>`, `RawCell<T>`, `linear` types, or nested permission/reference payloads) may be borrowed read-only as `&prev` (or `&prev.field`) directly as an argument to a `ghost fn` call:
+
+```tersus
+define prev = xs;
+xs.set(0, 99);
+lemma(&prev, &xs);
+```
+
+The snapshot `prev` retains its exact pre-mutation logical value and length across subsequent mutations (`set`, `push`), moves, or drops of the runtime owner `xs`, attaches zero loans to `xs`, and erases completely before ownership analysis and LLVM IR emission (emitting zero runtime instructions and zero implicit clones). Mutable borrows (`&mut prev`), assignments to `prev`, passing `prev` by value, capturing `prev` in a closure, passing `&prev` to any non-ghost function, storing `&prev` in a variable or struct, returning `&prev`, and borrowing any `define` snapshot whose type contains a reference, permission, or linear payload are all rejected at compile time.
+
 ### `rewrite`
 
 `rewrite` applies a named proof-engine rewrite rule or a user-defined axiom/proof rule.

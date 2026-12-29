@@ -8,6 +8,7 @@ import data::ast::ast {
     AstOptName,
     AstScheme,
     AstStatement,
+    AstValidation,
     AstValue
 };
 import data::codec::codec { Type, parseInt };
@@ -34,7 +35,15 @@ import elaborate::records {
     nameText,
     nodeIn
 };
-import elaborate::refs { derefRoot };
+import elaborate::refs {
+    callIsCast,
+    callIsField,
+    callIsProject,
+    callPrim,
+    callViewOf,
+    derefRoot,
+    placeRoot
+};
 import elaborate::state {
     StrPair,
     St,
@@ -1345,4 +1354,317 @@ fn checkGhostExpr(st: &St, inGhostFn: Bool, retTy: Int, e: Int, gVars0: HashSet<
         return gOk(false, gVars, rVars, varShapes);
     };
     return gOk(false, gVars0, rVars0, varShapes0);
+};
+
+// --- E6b: strict ghost-only call enforcement for read-only `&prev` borrows of `define` snapshots ---
+fn isAnyGhostFnInSt(st: &St, name: &String) -> Bool ~ {
+    if isGhostFnInSt(st, name) { return true; };
+    lt = indexOfByte(name, 60);
+    if lt > 0 && lt < size(&name.bytes) {
+        base = name.sub(0, lt);
+        return st.ghostFns.contains(&base);
+    };
+    return false;
+};
+fn isDirectGhostCallee(st: &St, fname: &String, realVars: &HashSet<String>) -> Bool ~ {
+    if realVars.contains(fname) { return false; };
+    lt = indexOfByte(fname, 60);
+    if lt > 0 && lt < size(&fname.bytes) {
+        base = fname.sub(0, lt);
+        if realVars.contains(&base) { return false; };
+    };
+    lb = indexOfByte(fname, 91);
+    if lb > 0 && lb < size(&fname.bytes) {
+        baseB = fname.sub(0, lb);
+        if realVars.contains(&baseB) { return false; };
+    };
+    if !isAnyGhostFnInSt(st, fname) { return false; };
+    locTy = scopeLookup(st, fname);
+    if locTy >= 0 {
+        fIdx = st.fns.lookupIndex(fname);
+        if fIdx < 0 || *st.fns.valueRefAt(fIdx) != locTy { return false; };
+    };
+    return true;
+};
+fn checkDefinePlaceExpr(st: &St, e: Int, defVars: &HashSet<String>, realVars: &HashSet<String>) -> String ~ {
+    ex = exprOf(st, e);
+    if ex is AstExpression::Var { return String::new(); };
+    if ex is AstExpression::TupleIndex {
+        return checkDefinePlaceExpr(st, (ex as AstExpression::TupleIndex).target, defVars, realVars);
+    };
+    c = callViewOf(st, e);
+    if c.ok && size(&c.args) >= 1 {
+        if (callIsField(&c) || callIsCast(&c) || callIsProject(&c)) && size(&c.args) = 1 {
+            return checkDefinePlaceExpr(st, get(&c.args, 0), defVars, realVars);
+        };
+        if callPrim(&c, AstPrim::Get) && size(&c.args) = 2 {
+            errIdx = checkDefineUsesExpr(st, get(&c.args, 1), defVars, realVars, false);
+            if size(&errIdx.bytes) > 0 { return errIdx; };
+            return checkDefinePlaceExpr(st, get(&c.args, 0), defVars, realVars);
+        };
+    };
+    root = placeRoot(st, e);
+    return "cannot borrow define snapshot '".concatString(&root).concatStr("' through this place form");
+};
+fn checkDefineUsesExpr(st: &St, e: Int, defVars: &HashSet<String>, realVars: &HashSet<String>, allowDefineBorrow: Bool) -> String ~ {
+    ex = exprOf(st, e);
+    if ex is AstExpression::Ascribed {
+        return checkDefineUsesExpr(st, (ex as AstExpression::Ascribed).e, defVars, realVars, false);
+    };
+    if ex is AstExpression::Rebind {
+        return checkDefineUsesExpr(st, (ex as AstExpression::Rebind).e, defVars, realVars, allowDefineBorrow);
+    };
+    if ex is AstExpression::Var {
+        if defVars.size() > 0 {
+            vn = nameText(&st.nodes, (ex as AstExpression::Var).n);
+            if defVars.contains(&vn) {
+                return "define snapshot '".concatString(&vn).concatStr("' can only be used in proofs or borrowed read-only (&")
+                    .concat(&vn).concatStr(") directly in a ghost function call");
+            };
+        };
+        return String::new();
+    };
+    if ex is AstExpression::Val || ex is AstExpression::StringLit { return String::new(); };
+    if ex is AstExpression::IfExpr {
+        ie = ex as AstExpression::IfExpr;
+        e1 = checkDefineUsesExpr(st, ie.c, defVars, realVars, false);
+        if size(&e1.bytes) > 0 { return e1; };
+        e2 = checkDefineUsesExpr(st, ie.a, defVars, realVars, false);
+        if size(&e2.bytes) > 0 { return e2; };
+        return checkDefineUsesExpr(st, ie.b, defVars, realVars, false);
+    };
+    if ex is AstExpression::BlockExpr {
+        be = ex as AstExpression::BlockExpr;
+        bxs = listItems(&st.nodes, be.xs);
+        (bErr, bDefs, bReals) = checkDefineUsesStmtsAcc(st, &bxs, clone(*defVars), clone(*realVars));
+        if size(&bErr.bytes) > 0 { return bErr; };
+        return checkDefineUsesExpr(st, be.e, &bDefs, &bReals, false);
+    };
+    if ex is AstExpression::MatchPlanExpr {
+        mp = ex as AstExpression::MatchPlanExpr;
+        (pErr, pDefs, pReals) = checkDefineUsesMatchPlan(st, mp.setup, mp.plan, clone(*defVars), clone(*realVars));
+        if size(&pErr.bytes) > 0 { return pErr; };
+        for armExpr in listItems(&st.nodes, mp.arms) {
+            aErr = checkDefineUsesExpr(st, armExpr, &pDefs, &pReals, false);
+            if size(&aErr.bytes) > 0 { return aErr; };
+        };
+        return String::new();
+    };
+    if ex is AstExpression::TupleLit {
+        for a in listItems(&st.nodes, (ex as AstExpression::TupleLit).xs) {
+            ae = checkDefineUsesExpr(st, a, defVars, realVars, false);
+            if size(&ae.bytes) > 0 { return ae; };
+        };
+        return String::new();
+    };
+    if ex is AstExpression::TupleIndex {
+        return checkDefineUsesExpr(st, (ex as AstExpression::TupleIndex).target, defVars, realVars, false);
+    };
+    if ex is AstExpression::F {
+        call = ex as AstExpression::F;
+        args = listItems(&st.nodes, call.xs);
+        if defVars.size() > 0 {
+            cv = callViewOf(st, e);
+            if cv.ok && callPrim(&cv, AstPrim::BorrowOf) && size(&args) = 1 {
+                a0 = get(&args, 0);
+                root = placeRoot(st, a0);
+                if size(&root.bytes) > 0 && defVars.contains(&root) {
+                    if !allowDefineBorrow {
+                        return "borrow of define snapshot '".concatString(&root).concatStr("' is only allowed directly as an argument to a ghost function call");
+                    };
+                    return checkDefinePlaceExpr(st, a0, defVars, realVars);
+                };
+                return checkDefineUsesExpr(st, a0, defVars, realVars, false);
+            };
+        };
+        fex = exprOf(st, call.f);
+        isGhostCall = false;
+        if fex is AstExpression::Var {
+            if defVars.size() > 0 {
+                fname = nameText(&st.nodes, (fex as AstExpression::Var).n);
+                if defVars.contains(&fname) {
+                    return "define snapshot '".concatString(&fname).concatStr("' can only be used in proofs or borrowed read-only (&")
+                        .concat(&fname).concatStr(") directly in a ghost function call");
+                };
+                isGhostCall = isDirectGhostCallee(st, &fname, realVars);
+            };
+        } else if !(fex is AstExpression::Val) {
+            fe = checkDefineUsesExpr(st, call.f, defVars, realVars, false);
+            if size(&fe.bytes) > 0 { return fe; };
+        };
+        for a in &args {
+            ae = checkDefineUsesExpr(st, a, defVars, realVars, isGhostCall);
+            if size(&ae.bytes) > 0 { return ae; };
+        };
+        return String::new();
+    };
+    return String::new();
+};
+fn checkDefineUsesMatchPlan(st: &St, setup: Int, plan: Int, defVars0: HashSet<String>, realVars0: HashSet<String>) -> (String, HashSet<String>, HashSet<String>) ~ {
+    sxs = listItems(&st.nodes, setup);
+    (sErr, defVars, realVars) = checkDefineUsesStmtsAcc(st, &sxs, defVars0, realVars0);
+    if size(&sErr.bytes) > 0 { return (sErr, defVars, realVars); };
+    for sid in decisionSteps(&st.nodes, plan) {
+        snd = nodeIn(&st.nodes, sid);
+        if snd is AstNode::DecisionBind {
+            (bErr, bDefs, bReals) = checkDefineUsesStmtsAcc(st, [(snd as AstNode::DecisionBind).stmt], defVars, realVars);
+            if size(&bErr.bytes) > 0 { return (bErr, bDefs, bReals); };
+            defVars = bDefs;
+            realVars = bReals;
+        } else if snd is AstNode::DecisionSwitch {
+            for cid in decisionCases(&st.nodes, (snd as AstNode::DecisionSwitch).cases) {
+                cnd = nodeIn(&st.nodes, cid);
+                if cnd is AstNode::DecisionCase {
+                    cErr = checkDefineUsesExpr(st, (cnd as AstNode::DecisionCase).test, &defVars, &realVars, false);
+                    if size(&cErr.bytes) > 0 { return (cErr, defVars, realVars); };
+                };
+            };
+        };
+    };
+    return (String::new(), defVars, realVars);
+};
+fn checkDefineUsesStmtsAcc(st: &St, stmts: &List<Int>, defVars0: HashSet<String>, realVars0: HashSet<String>) -> (String, HashSet<String>, HashSet<String>) ~ {
+    defVars = defVars0;
+    realVars = realVars0;
+    for s in stmts {
+        stmt = stmtOf(st, s);
+        if stmt is AstStatement::ValidationStatement {
+            vid = (stmt as AstStatement::ValidationStatement).v;
+            vnd = nodeIn(&st.nodes, vid);
+            if vnd is AstNode::Validation {
+                vv = (vnd as AstNode::Validation).value;
+                if vv is AstValidation::AssignProofVar {
+                    dname = nameText(&st.nodes, (vv as AstValidation::AssignProofVar).n);
+                    if !realVars.contains(&dname) {
+                        defVars.insertBorrowed(&dname);
+                    };
+                };
+            };
+        } else if stmt is AstStatement::GhostFnDef {
+            gname = nameText(&st.nodes, (stmt as AstStatement::GhostFnDef).n);
+            defVars.remove(&gname);
+            realVars.remove(&gname);
+        } else if stmt is AstStatement::Assign {
+            a = stmt as AstStatement::Assign;
+            vname = nameText(&st.nodes, a.n);
+            if functionValue(st, a.e) < 0 {
+                if defVars.contains(&vname) {
+                    return ("cannot assign to define snapshot '".concatString(&vname).concatStr("'; define snapshots are read-only logical values"), defVars, realVars);
+                };
+                err = checkDefineUsesExpr(st, a.e, &defVars, &realVars, false);
+                if size(&err.bytes) > 0 { return (err, defVars, realVars); };
+                realVars.insertBorrowed(&vname);
+            } else {
+                defVars.remove(&vname);
+                realVars.insertBorrowed(&vname);
+            };
+        } else if stmt is AstStatement::Let {
+            a = stmt as AstStatement::Let;
+            err = checkDefineUsesExpr(st, a.e, &defVars, &realVars, false);
+            if size(&err.bytes) > 0 { return (err, defVars, realVars); };
+            vname = nameText(&st.nodes, a.n);
+            defVars.remove(&vname);
+            realVars.insertBorrowed(&vname);
+        } else if stmt is AstStatement::AssignDeref {
+            a = stmt as AstStatement::AssignDeref;
+            e1 = checkDefineUsesExpr(st, a.a, &defVars, &realVars, false);
+            if size(&e1.bytes) > 0 { return (e1, defVars, realVars); };
+            e2 = checkDefineUsesExpr(st, a.b, &defVars, &realVars, false);
+            if size(&e2.bytes) > 0 { return (e2, defVars, realVars); };
+        } else if stmt is AstStatement::Return {
+            err = checkDefineUsesExpr(st, (stmt as AstStatement::Return).e, &defVars, &realVars, false);
+            if size(&err.bytes) > 0 { return (err, defVars, realVars); };
+        } else if stmt is AstStatement::Block {
+            bxs = listItems(&st.nodes, (stmt as AstStatement::Block).xs);
+            (bErr, ignoredBD, ignoredBR) = checkDefineUsesStmtsAcc(st, &bxs, clone(defVars), clone(realVars));
+            if size(&bErr.bytes) > 0 { return (bErr, defVars, realVars); };
+        } else if stmt is AstStatement::With {
+            w = stmt as AstStatement::With;
+            wtarget = nameText(&st.nodes, w.target);
+            if defVars.contains(&wtarget) {
+                return ("cannot use define snapshot '".concatString(&wtarget).concatStr("' as a with allocator"), defVars, realVars);
+            };
+            wxs = listItems(&st.nodes, w.xs);
+            (wErr, ignoredWD, ignoredWR) = checkDefineUsesStmtsAcc(st, &wxs, clone(defVars), clone(realVars));
+            if size(&wErr.bytes) > 0 { return (wErr, defVars, realVars); };
+        } else if stmt is AstStatement::Dissolve {
+            dtarget = nameText(&st.nodes, (stmt as AstStatement::Dissolve).n);
+            if defVars.contains(&dtarget) {
+                return ("cannot dissolve define snapshot '".concatString(&dtarget).concatStr("'; define snapshots are read-only logical values"), defVars, realVars);
+            };
+        } else if stmt is AstStatement::If {
+            a = stmt as AstStatement::If;
+            cErr = checkDefineUsesExpr(st, a.e, &defVars, &realVars, false);
+            if size(&cErr.bytes) > 0 { return (cErr, defVars, realVars); };
+            axs = listItems(&st.nodes, a.a);
+            (yErr, ignoredYD, ignoredYR) = checkDefineUsesStmtsAcc(st, &axs, clone(defVars), clone(realVars));
+            if size(&yErr.bytes) > 0 { return (yErr, defVars, realVars); };
+            bxs = listItems(&st.nodes, a.b);
+            (nErr, ignoredND, ignoredNR) = checkDefineUsesStmtsAcc(st, &bxs, clone(defVars), clone(realVars));
+            if size(&nErr.bytes) > 0 { return (nErr, defVars, realVars); };
+        } else if stmt is AstStatement::While {
+            a = stmt as AstStatement::While;
+            cErr = checkDefineUsesExpr(st, a.e, &defVars, &realVars, false);
+            if size(&cErr.bytes) > 0 { return (cErr, defVars, realVars); };
+            wxs = listItems(&st.nodes, a.xs);
+            (bErr, ignoredBD, ignoredBR) = checkDefineUsesStmtsAcc(st, &wxs, clone(defVars), clone(realVars));
+            if size(&bErr.bytes) > 0 { return (bErr, defVars, realVars); };
+        } else if stmt is AstStatement::LoopStep {
+            (sErr, sDefs, sReals) = checkDefineUsesStmtsAcc(st, [(stmt as AstStatement::LoopStep).s], defVars, realVars);
+            if size(&sErr.bytes) > 0 { return (sErr, sDefs, sReals); };
+            defVars = sDefs;
+            realVars = sReals;
+        } else if stmt is AstStatement::PackLoop {
+            pl = stmt as AstStatement::PackLoop;
+            pDefs = clone(defVars);
+            pReals = clone(realVars);
+            iname = nameText(&st.nodes, pl.i);
+            aname = nameText(&st.nodes, pl.a);
+            pDefs.remove(&iname); pReals.insertBorrowed(&iname);
+            pDefs.remove(&aname); pReals.insertBorrowed(&aname);
+            pxs = listItems(&st.nodes, pl.xs);
+            (pErr, ignoredPD, ignoredPR) = checkDefineUsesStmtsAcc(st, &pxs, pDefs, pReals);
+            if size(&pErr.bytes) > 0 { return (pErr, defVars, realVars); };
+        } else if stmt is AstStatement::MatchPlan {
+            mp = stmt as AstStatement::MatchPlan;
+            (pErr, pDefs, pReals) = checkDefineUsesMatchPlan(st, mp.setup, mp.plan, clone(defVars), clone(realVars));
+            if size(&pErr.bytes) > 0 { return (pErr, defVars, realVars); };
+            for armNode in listItems(&st.nodes, mp.arms) {
+                (aErr, ignoredAD, ignoredAR) = checkDefineUsesStmtsAcc(st, [armNode], clone(pDefs), clone(pReals));
+                if size(&aErr.bytes) > 0 { return (aErr, defVars, realVars); };
+            };
+            if !mp.wrapped {
+                defVars = pDefs;
+                realVars = pReals;
+            };
+        } else if stmt is AstStatement::LetElsePlan {
+            le = stmt as AstStatement::LetElsePlan;
+            (pErr, pDefs, pReals) = checkDefineUsesMatchPlan(st, le.setup, le.plan, clone(defVars), clone(realVars));
+            if size(&pErr.bytes) > 0 { return (pErr, defVars, realVars); };
+            oxs = listItems(&st.nodes, le.otherwise);
+            (oErr, ignoredOD, ignoredOR) = checkDefineUsesStmtsAcc(st, &oxs, clone(pDefs), clone(pReals));
+            if size(&oErr.bytes) > 0 { return (oErr, defVars, realVars); };
+            bxs = listItems(&st.nodes, le.binders);
+            (bErr, bDefs, bReals) = checkDefineUsesStmtsAcc(st, &bxs, pDefs, pReals);
+            if size(&bErr.bytes) > 0 { return (bErr, defVars, realVars); };
+            defVars = bDefs;
+            realVars = bReals;
+        } else if stmt is AstStatement::WhileLetPlan {
+            wl = stmt as AstStatement::WhileLetPlan;
+            (pErr, pDefs, pReals) = checkDefineUsesMatchPlan(st, wl.setup, wl.plan, clone(defVars), clone(realVars));
+            if size(&pErr.bytes) > 0 { return (pErr, defVars, realVars); };
+            bxs = listItems(&st.nodes, wl.binders);
+            (bErr, bDefs, bReals) = checkDefineUsesStmtsAcc(st, &bxs, pDefs, pReals);
+            if size(&bErr.bytes) > 0 { return (bErr, defVars, realVars); };
+            wxs = listItems(&st.nodes, wl.xs);
+            (wErr, ignoredWD, ignoredWR) = checkDefineUsesStmtsAcc(st, &wxs, bDefs, bReals);
+            if size(&wErr.bytes) > 0 { return (wErr, defVars, realVars); };
+        };
+    };
+    return (String::new(), defVars, realVars);
+};
+fn checkDefineUsesStmts(st: &St, stmts: &List<Int>, realParams: HashSet<String>) -> String ~ {
+    let emptyDefs: HashSet<String> = HashSet::new();
+    (err, ignoredD, ignoredR) = checkDefineUsesStmtsAcc(st, stmts, emptyDefs, realParams);
+    return err;
 };
