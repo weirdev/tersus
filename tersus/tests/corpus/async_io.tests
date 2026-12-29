@@ -339,3 +339,140 @@ got = String::fromBytes(br.intoInner().intoInner());
 if got.eqStr("HELLO!!") { return 1; };
 return 0;
 END
+CASE testAsyncFs / positioned-buffer / BufferedIoSpec preserves addr, origin, prefix, and bounds on Ok and Err
+KIND run-eq
+EXPECT 2
+1
+
+SOURCE 5064
+import std::process { id };
+import std::core::storage { listAddr, listBlock, listCap, listPushReserved, listReserve };
+import std::async::block { blockOn };
+import std::async::combinators { Join2Spec, join2 };
+import std::async::fs { AsyncFile, BufferedIoFuture, BufferedIoOp, BufferedIoResult, BufferedIoSpec, bufferedIoPrefixEq, snapshotBufferedIoSpec, asyncReadAtBufOn, asyncWriteAtBufOn, removeFile };
+import std::future::future { Future, SpecPred };
+import std::pool { FixedThreadPool };
+
+fn mkBuf1(capN: Int, b0: Byte) -> List<Byte, System>
+    [{ affirm capN >= 1; }]
+    [{ affirm size(return) = 1; affirm listCap(return) >= capN; }]
+{
+    let empty: List<Byte, System> = [];
+    r = listReserve(empty, capN);
+    return listPushReserved(r, b0);
+};
+
+fn mkPayload3() -> List<Byte, System>
+    [{}]
+    [{ affirm size(return) = 3; affirm listCap(return) >= 8; }]
+{
+    let src0: List<Byte, System> = [];
+    r0 = listReserve(src0, 8);
+    r1 = listPushReserved(r0, toByte(65));
+    r2 = listPushReserved(r1, toByte(66));
+    return listPushReserved(r2, toByte(67));
+};
+
+fn checkWriteOk(pool: &FixedThreadPool, w: &AsyncFile) -> Bool [{}] [{}] ~ {
+    src = mkPayload3();
+    define srcSnap = src;
+    define srcAddr = listAddr(src);
+    define srcOrig = origin(*listBlock(src));
+    wrote = blockOn(asyncWriteAtBufOn(pool, w.shareFd(), 0, src, 0, 3));
+    affirm wrote.buffer === srcSnap;
+    affirm listAddr(wrote.buffer) = srcAddr;
+    affirm origin(*listBlock(wrote.buffer)) = srcOrig;
+    wn = match wrote.outcome {
+        Result::Ok { value: n } => { affirm n >= 0; affirm n <= 3; n },
+        Result::Err { error: _ } => 0 - 1,
+    };
+    return wn = 3;
+};
+
+fn checkReadErr(pool: &FixedThreadPool, w: &AsyncFile) -> Bool [{}] [{}] ~ {
+    errBuf = mkBuf1(8, toByte(33));
+    define errSnap = errBuf;
+    define errAddr = listAddr(errBuf);
+    define errOrig = origin(*listBlock(errBuf));
+    ghost spErr = snapshotBufferedIoSpec(&errBuf, BufferedIoOp::Read { maxBytes: 4 });
+    failed = blockOn(asyncReadAtBufOn(pool, w.shareFd(), 0, errBuf, 4));
+    affirm 4 <= listCap(errSnap) - size(errSnap);
+    affirm listAddr(failed.buffer) = errAddr;
+    affirm origin(*listBlock(failed.buffer)) = errOrig;
+    errOk = match failed.outcome {
+        Result::Ok { value: _ } => false,
+        Result::Err { error: _ } => {
+            affirm size(failed.buffer) = 1;
+            size(&failed.buffer) = 1
+        },
+    };
+    ghost dErr = bufferedIoPrefixEq(&spErr, &failed);
+    affirm at(*listBlock(failed.buffer), 0) === at(*listBlock(errSnap), 0);
+    return errOk;
+};
+
+fn checkWriteAndErr(pool: &FixedThreadPool, w: &AsyncFile) -> Bool [{}] [{}] ~ {
+    return checkWriteOk(pool, w) && checkReadErr(pool, w);
+};
+
+fn joinBothIo(a: BufferedIoFuture, b: BufferedIoFuture) -> (BufferedIoResult, BufferedIoResult)
+    [{}]
+    [{
+        affirm Future::spec(a) is Option::Some
+            => SpecPred::holds((Future::spec(a) as Option::Some).value, return.0) = true;
+        affirm Future::spec(b) is Option::Some
+            => SpecPred::holds((Future::spec(b) as Option::Some).value, return.1) = true;
+    }] ~
+{
+    return blockOn(join2(a, b));
+};
+
+fn checkOneIoRead(ghost sp: &BufferedIoSpec, res: &BufferedIoResult) -> Bool
+    [{
+        affirm sp.op === BufferedIoOp::Read { maxBytes: 2 };
+        affirm size(sp.initial) = 1;
+        affirm 2 <= listCap(sp.initial) - 1;
+        affirm SpecPred::holds(*sp, *res) = true;
+    }]
+    [{}]
+{
+    affirm listAddr(res.buffer) = listAddr(sp.initial);
+    affirm origin(*listBlock(res.buffer)) = origin(*listBlock(sp.initial));
+    return match res.outcome {
+        Result::Ok { value: n } => { affirm n >= 0; affirm n <= 2; n = 2 },
+        Result::Err { error: _ } => false,
+    };
+};
+
+fn checkJoinRead(r: &AsyncFile, b1: List<Byte, System>, b2: List<Byte, System>) -> Bool
+    [{ affirm size(b1) = 1; affirm listCap(b1) >= 8; affirm size(b2) = 1; affirm listCap(b2) >= 8; }]
+    [{}] ~
+{
+    ghost sp1 = snapshotBufferedIoSpec(&b1, BufferedIoOp::Read { maxBytes: 2 });
+    ghost sp2 = snapshotBufferedIoSpec(&b2, BufferedIoOp::Read { maxBytes: 2 });
+    (r1, r2) = joinBothIo(r.readAtBuf(0, b1, 2), r.readAtBuf(1, b2, 2));
+    return checkOneIoRead(&sp1, &r1) && checkOneIoRead(&sp2, &r2);
+};
+
+fn verifyBufferedIoContract() -> Int [{}] [{ affirm return >= 0; affirm return <= 1; }] ~ {
+    p = "/tmp/tersus_t_buffered_e8b_".concatString(String::fromInt(id()));
+    pool = FixedThreadPool::new(2, 8);
+    wr = blockOn(AsyncFile::create(clone(p)));
+    if wr is Result::Err { ds = pool.shutdown(); return 0; };
+    w = (wr as Result::Ok).value;
+    ok1 = checkWriteAndErr(&pool, &w);
+    dcw = blockOn(w.close());
+    rr = blockOn(AsyncFile::open(clone(p)));
+    drm = blockOn(removeFile(p));
+    if rr is Result::Err { ds = pool.shutdown(); return 0; };
+    r = (rr as Result::Ok).value;
+    ok2 = checkJoinRead(&r, mkBuf1(8, toByte(40)), mkBuf1(8, toByte(41)));
+    dcr = blockOn(r.close());
+    ds = pool.shutdown();
+    if ok1 && ok2 { return 1; };
+    return 0;
+};
+
+return verifyBufferedIoContract();
+
+END

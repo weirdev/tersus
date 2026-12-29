@@ -3,11 +3,20 @@
 // Kept in std::async::blocking so the module graph stays acyclic (std::future + std::sync -> std::async).
 import std::arc { Arc };
 import std::async::waiter { wakeOption };
+import std::atomic::atomic { AtomicU32, spinHint };
 import std::core::ownership { Drop, NoRef };
 import std::core::types { Option, Result };
-import std::future::future { Future };
+import std::future::future { Future, SpecPred };
 import std::pool { DefaultIoPool, FixedThreadPool, InlinePool, PoolError, ThreadPool };
-import std::sync::locks { Mutex };
+import std::sync::locks {
+    Mutex,
+    MutexToken,
+    freeDataSlot,
+    makeDataSlot,
+    mutexLockAddr,
+    unlockMutex
+};
+import std::sync::park { WaitBackend, defaultBackend };
 import std::task::task { Poll, Waker, Context };
 
 // done: 0 = pending, 1 = ready (value is Some), 2 = aborted/shutdown
@@ -166,6 +175,17 @@ enum OwnedBlockingPool<'a> {
     Inline { pool: &'a InlinePool },
 };
 
+fn executeOnOwnedBlockingPool<'a>(pool: OwnedBlockingPool<'a>, task: ClosureOnce<fn() -> Int>) -> Result<Int, PoolError>
+    [{}]
+    [{}] ~
+{
+    return match pool {
+        OwnedBlockingPool::Default { pool: p } => p.execute(task),
+        OwnedBlockingPool::Fixed { pool: p } => p.execute(task),
+        OwnedBlockingPool::Inline { pool: p } => p.execute(task),
+    };
+};
+
 // Keep run-only resources concrete so the worker's capture is checked before erasure.
 trait OwnedBlockingWork<B, R> {
     fn runOwned(self: Self, input: B) -> R [{}] [{}] ~;
@@ -189,8 +209,555 @@ struct OwnedBlockingState<B, W, R> {
     waker: Option<Waker>,
 };
 
+// Concrete specification for `OwnedBlockingFuture<B, W, R>`:
+// proves that any scheduling rejection or pool shutdown (`Result::Err`) returns the exact
+// submitted owned `input: B` unchanged; `Result::Ok` carries `R` (with `R`'s own invariants).
+pub ghost struct OwnedBlockingSpec<B, W, R> {
+    pub input: B,
+};
+
+impl<B, W, R> SpecPred<Result<R, (B, PoolError)>> for OwnedBlockingSpec<B, W, R> {
+    ghost fn holds(self: &Self, out: Result<R, (B, PoolError)>) -> Bool
+        [{}]
+        [{
+            affirm out is Result::Ok => return = true;
+            affirm out is Result::Err && (out as Result::Err).error.0 === self.input
+                => return = true;
+            affirm return = true
+                => out is Result::Err
+                => (out as Result::Err).error.0 === self.input;
+        }]
+    {
+        if out is Result::Ok { return true; };
+        return (out as Result::Err).error.0 === self.input;
+    };
+};
+
+ghost fn snapshotOwnedBlockingSpec<B, W, R>(input: &B) -> OwnedBlockingSpec<B, W, R>
+    [{}]
+    [{ affirm return === OwnedBlockingSpec<B, W, R> { input: *input }; }]
+{
+    return OwnedBlockingSpec<B, W, R> { input: *input };
+};
+
+ghost fn dupOwnedBlockingSpec<B, W, R>(sp: &OwnedBlockingSpec<B, W, R>) -> OwnedBlockingSpec<B, W, R>
+    [{}]
+    [{ affirm return === *sp; }]
+{
+    return OwnedBlockingSpec<B, W, R> { input: sp.input };
+};
+
+ghost fn proveOwnedBlockingHolds<B, W, R>(
+    s: &OwnedBlockingSpec<B, W, R>,
+    out: &Result<R, (B, PoolError)>
+) -> Int
+    [{ affirm *out is Result::Err => (*out as Result::Err).error.0 === s.input; }]
+    [{ affirm SpecPred::holds(*s, *out) = true; }]
+{
+    ok = SpecPred::holds(s, *out);
+    if *out is Result::Ok { return 0; };
+    return 0;
+};
+
+ghost fn ownedBlockingPhaseOk<B, W, R>(
+    p: &OwnedBlockingPhase<B, W, R>,
+    expectedInput: &B
+) -> Bool
+    [{}]
+    [{
+        affirm *p is OwnedBlockingPhase::Queued
+            => ((*p) as OwnedBlockingPhase::Queued).job.input === *expectedInput
+            => return = true;
+        affirm *p is OwnedBlockingPhase::Discarded
+            => ((*p) as OwnedBlockingPhase::Discarded).input === *expectedInput
+            => return = true;
+        affirm *p is OwnedBlockingPhase::Ready
+            => ((*p) as OwnedBlockingPhase::Ready).result is Result::Err
+            => (((*p) as OwnedBlockingPhase::Ready).result as Result::Err).error.0 === *expectedInput
+            => return = true;
+        affirm *p is OwnedBlockingPhase::Ready
+            => ((*p) as OwnedBlockingPhase::Ready).result is Result::Ok
+            => return = true;
+        affirm *p is OwnedBlockingPhase::Running => return = true;
+        affirm *p is OwnedBlockingPhase::Gone => return = true;
+        affirm return = true
+            => *p is OwnedBlockingPhase::Queued
+            => ((*p) as OwnedBlockingPhase::Queued).job.input === *expectedInput;
+        affirm return = true
+            => *p is OwnedBlockingPhase::Discarded
+            => ((*p) as OwnedBlockingPhase::Discarded).input === *expectedInput;
+        affirm return = true
+            => *p is OwnedBlockingPhase::Ready
+            => ((*p) as OwnedBlockingPhase::Ready).result is Result::Err
+            => (((*p) as OwnedBlockingPhase::Ready).result as Result::Err).error.0 === *expectedInput;
+    }]
+{
+    if *p is OwnedBlockingPhase::Queued {
+        return ((*p) as OwnedBlockingPhase::Queued).job.input === *expectedInput;
+    };
+    if *p is OwnedBlockingPhase::Discarded {
+        return ((*p) as OwnedBlockingPhase::Discarded).input === *expectedInput;
+    };
+    if *p is OwnedBlockingPhase::Ready {
+        r = &((*p) as OwnedBlockingPhase::Ready).result;
+        if *r is Result::Err {
+            return ((*r) as Result::Err).error.0 === *expectedInput;
+        };
+        return true;
+    };
+    return true;
+};
+
+ghost fn ownedBlockingBlockOk<B, W, R>(
+    dataBase: Addr<OwnedBlockingState<B, W, R>>,
+    blk: &Block<OwnedBlockingState<B, W, R>>,
+    expectedInput: &B
+) -> Bool
+    [{
+        affirm base(*blk) === dataBase;
+        affirm start(*blk) = 0;
+        affirm cap(*blk) = 1;
+        affirm filled(*blk, 0) = true;
+        affirm frac(*blk) > 0;
+    }]
+    [{
+        affirm at(*blk, 0).phase is OwnedBlockingPhase::Queued
+            => (at(*blk, 0).phase as OwnedBlockingPhase::Queued).job.input === *expectedInput
+            => return = true;
+        affirm at(*blk, 0).phase is OwnedBlockingPhase::Discarded
+            => (at(*blk, 0).phase as OwnedBlockingPhase::Discarded).input === *expectedInput
+            => return = true;
+        affirm at(*blk, 0).phase is OwnedBlockingPhase::Ready
+            => (at(*blk, 0).phase as OwnedBlockingPhase::Ready).result is Result::Err
+            => ((at(*blk, 0).phase as OwnedBlockingPhase::Ready).result as Result::Err).error.0 === *expectedInput
+            => return = true;
+        affirm at(*blk, 0).phase is OwnedBlockingPhase::Ready
+            => (at(*blk, 0).phase as OwnedBlockingPhase::Ready).result is Result::Ok
+            => return = true;
+        affirm at(*blk, 0).phase is OwnedBlockingPhase::Running => return = true;
+        affirm at(*blk, 0).phase is OwnedBlockingPhase::Gone => return = true;
+        affirm return = true
+            => at(*blk, 0).phase is OwnedBlockingPhase::Queued
+            => (at(*blk, 0).phase as OwnedBlockingPhase::Queued).job.input === *expectedInput;
+        affirm return = true
+            => at(*blk, 0).phase is OwnedBlockingPhase::Discarded
+            => (at(*blk, 0).phase as OwnedBlockingPhase::Discarded).input === *expectedInput;
+        affirm return = true
+            => at(*blk, 0).phase is OwnedBlockingPhase::Ready
+            => (at(*blk, 0).phase as OwnedBlockingPhase::Ready).result is Result::Err
+            => ((at(*blk, 0).phase as OwnedBlockingPhase::Ready).result as Result::Err).error.0 === *expectedInput;
+    }]
+{
+    st = Addr::getRef(dataBase, 0, *blk);
+    return ownedBlockingPhaseOk(&(*st).phase, expectedInput);
+};
+
+ghost fn proveOwnedBlockingBlockOk<B, W, R>(
+    dataBase: Addr<OwnedBlockingState<B, W, R>>,
+    blk: &Block<OwnedBlockingState<B, W, R>>,
+    spec: &OwnedBlockingSpec<B, W, R>
+) -> Int
+    [{
+        affirm base(*blk) === dataBase;
+        affirm start(*blk) = 0;
+        affirm cap(*blk) = 1;
+        affirm filled(*blk, 0) = true;
+        affirm frac(*blk) > 0;
+        affirm at(*blk, 0).phase is OwnedBlockingPhase::Queued
+            => (at(*blk, 0).phase as OwnedBlockingPhase::Queued).job.input === spec.input;
+        affirm at(*blk, 0).phase is OwnedBlockingPhase::Discarded
+            => (at(*blk, 0).phase as OwnedBlockingPhase::Discarded).input === spec.input;
+        affirm at(*blk, 0).phase is OwnedBlockingPhase::Ready
+            => (at(*blk, 0).phase as OwnedBlockingPhase::Ready).result is Result::Err
+            => ((at(*blk, 0).phase as OwnedBlockingPhase::Ready).result as Result::Err).error.0 === spec.input;
+    }]
+    [{ affirm ownedBlockingBlockOk(dataBase, *blk, spec.input) = true; }]
+{
+    ok = ownedBlockingBlockOk(dataBase, blk, &spec.input);
+    st = Addr::getRef(dataBase, 0, *blk);
+    match (*st).phase {
+        OwnedBlockingPhase::Queued { job: ignoredJ } => { return 0; },
+        OwnedBlockingPhase::Discarded { input: ignoredI } => { return 0; },
+        OwnedBlockingPhase::Running => { return 0; },
+        OwnedBlockingPhase::Ready { result: ignoredR } => {
+            match ((*st).phase as OwnedBlockingPhase::Ready).result {
+                Result::Ok { value: ignoredV } => { return 0; },
+                Result::Err { error: ignoredE } => { return 0; },
+            };
+        },
+        OwnedBlockingPhase::Gone => { return 0; },
+    };
+    return 0;
+};
+
+// Anchors the immutable submission-time `spec` across cross-thread mutex handoff so
+// `OwnedBlockingFuture::poll` proves `OwnedBlockingSpec::holds` with zero assumptions.
+atomic_invariant OwnedBlockingInv<B, W, R>(
+    state: Int,
+    dataBase: Addr<OwnedBlockingState<B, W, R>>,
+    pub ghost spec: OwnedBlockingSpec<B, W, R>,
+    ghost dataBlk: Block<OwnedBlockingState<B, W, R>>
+) {
+    invariant
+        [{
+            affirm state >= 0;
+            affirm state <= 2;
+            affirm frac(dataBlk) = full(dataBlk);
+            affirm state = 0 => base(dataBlk) === dataBase;
+            affirm state = 0 => start(dataBlk) = 0;
+            affirm state = 0 => cap(dataBlk) = 1;
+            affirm state = 0 => count(dataBlk) = 1;
+            affirm state = 0 => filled(dataBlk, 0) = true;
+            affirm state = 0 => extent(origin(dataBlk)) = 1;
+            affirm state = 0 => ownedBlockingBlockOk(dataBase, dataBlk, spec.input) = true;
+            affirm state >= 1 => cap(dataBlk) = 0;
+            affirm state >= 1 => count(dataBlk) = 0;
+            affirm state >= 1 => start(dataBlk) = 0;
+            affirm state >= 1 => extent(origin(dataBlk)) = 0;
+            affirm state >= 1 => base(dataBlk) === Addr::null();
+        }];
+    step [{ affirm new >= 0; affirm new <= 2; }];
+};
+
+ghost fn discardEmptyOwnedBlockingState<B, W, R>(st: OwnedBlockingInvState<B, W, R>) -> Int
+    [{ affirm st.state >= 1; }]
+    [{}]
+{
+    OwnedBlockingInvState { state: ps, dataBase: pd, spec: psp, dataBlk: db } = st;
+    affirm ps >= 1;
+    d1 = Block::discardEmpty(db);
+    return 0;
+};
+
+ghost fn extractOwnedBlockingDataBlk<B, W, R>(st: OwnedBlockingInvState<B, W, R>) -> Block<OwnedBlockingState<B, W, R>>
+    [{ affirm st.state = 0; }]
+    [{
+        affirm base(return) === st.dataBase;
+        affirm start(return) = 0;
+        affirm cap(return) = 1;
+        affirm count(return) = 1;
+        affirm filled(return, 0) = true;
+        affirm extent(origin(return)) = 1;
+        affirm frac(return) = full(return);
+        affirm at(return, 0).phase is OwnedBlockingPhase::Queued
+            => (at(return, 0).phase as OwnedBlockingPhase::Queued).job.input === st.spec.input;
+        affirm at(return, 0).phase is OwnedBlockingPhase::Discarded
+            => (at(return, 0).phase as OwnedBlockingPhase::Discarded).input === st.spec.input;
+        affirm at(return, 0).phase is OwnedBlockingPhase::Ready
+            => (at(return, 0).phase as OwnedBlockingPhase::Ready).result is Result::Err
+            => ((at(return, 0).phase as OwnedBlockingPhase::Ready).result as Result::Err).error.0
+                === st.spec.input;
+    }]
+{
+    OwnedBlockingInvState { state: ps, dataBase: pd, spec: psp, dataBlk: db } = st;
+    affirm ps = 0;
+    ok = ownedBlockingBlockOk(pd, &db, &psp.input);
+    return db;
+};
+
+struct OwnedBlockingCore<B, W, R> {
+    dataPtr: Addr<OwnedBlockingState<B, W, R>>,
+    inv: OwnedBlockingInv<B, W, R>,
+} invariant [{ affirm inv.dataBase === dataPtr; }];
+
+impl<B, W, R> OwnedBlockingCore<B, W, R> {
+    fn new(value: OwnedBlockingState<B, W, R>, ghost spec: OwnedBlockingSpec<B, W, R>) -> Self
+        [{
+            affirm value.phase is OwnedBlockingPhase::Queued
+                => (value.phase as OwnedBlockingPhase::Queued).job.input === spec.input;
+            affirm value.phase is OwnedBlockingPhase::Discarded
+                => (value.phase as OwnedBlockingPhase::Discarded).input === spec.input;
+            affirm value.phase is OwnedBlockingPhase::Ready
+                => (value.phase as OwnedBlockingPhase::Ready).result is Result::Err
+                => ((value.phase as OwnedBlockingPhase::Ready).result as Result::Err).error.0
+                    === spec.input;
+        }]
+        [{ affirm return.inv.spec === spec; }]
+    {
+        (dp, ghost db0) = Addr::alloc(1);
+        affirm extent(origin(db0)) = 1;
+        ghost db1 = Addr::write(dp, 0, value, db0);
+        ghost ok0 = proveOwnedBlockingBlockOk(dp, &db1, &spec);
+        ghost sp2 = dupOwnedBlockingSpec(&spec);
+        ghost initSt = OwnedBlockingInvState {
+            state: 0,
+            dataBase: dp,
+            spec: sp2,
+            dataBlk: db1,
+        };
+        inv = OwnedBlockingInv::new(0, dp, ghost spec, ghost initSt);
+        return Self { dataPtr: dp, inv: inv };
+    };
+
+    fn tryAcquireDataBlk(self: &Self) -> (Int, ghost OwnedBlockingInvState<B, W, R>)
+        [{}]
+        [{
+            affirm return.1.dataBase === (*self).dataPtr;
+            affirm return.1.spec === (*self).inv.spec;
+            affirm return.0 = 1 => return.1.state = 0;
+            affirm return.0 != 1 => return.1.state >= 1;
+        }]
+    {
+        ghost dep = OwnedBlockingInvState {
+            state: 1,
+            dataBase: self.dataPtr,
+            spec: dupOwnedBlockingSpec(&self.inv.spec),
+            dataBlk: Block::empty(),
+        };
+        (ok, cur, ghost prev) = self.inv.cas(0, 1, dep);
+        if ok {
+            return (1, ghost prev);
+        };
+        return (0, ghost prev);
+    };
+
+    fn acquireDataBlk(self: &Self) -> ghost Block<OwnedBlockingState<B, W, R>>
+        [{}]
+        [{
+            affirm base(return) === (*self).dataPtr;
+            affirm start(return) = 0;
+            affirm cap(return) = 1;
+            affirm count(return) = 1;
+            affirm filled(return, 0) = true;
+            affirm extent(origin(return)) = 1;
+            affirm frac(return) = full(return);
+            affirm at(return, 0).phase is OwnedBlockingPhase::Queued
+                => (at(return, 0).phase as OwnedBlockingPhase::Queued).job.input === (*self).inv.spec.input;
+            affirm at(return, 0).phase is OwnedBlockingPhase::Discarded
+                => (at(return, 0).phase as OwnedBlockingPhase::Discarded).input === (*self).inv.spec.input;
+            affirm at(return, 0).phase is OwnedBlockingPhase::Ready
+                => (at(return, 0).phase as OwnedBlockingPhase::Ready).result is Result::Err
+                => ((at(return, 0).phase as OwnedBlockingPhase::Ready).result as Result::Err).error.0
+                    === (*self).inv.spec.input;
+        }]
+    {
+        (ok0, ghost prev0) = self.tryAcquireDataBlk();
+        if ok0 = 1 {
+            return ghost extractOwnedBlockingDataBlk(prev0);
+        };
+        ghost d0 = discardEmptyOwnedBlockingState(prev0);
+        tries = 0;
+        while tries < 1000000000
+            [{ affirm tries >= 0; affirm tries <= 1000000000; }]
+            shrinks 1000000000 - tries
+        {
+            (ok, ghost prev) = self.tryAcquireDataBlk();
+            if ok = 1 {
+                return ghost extractOwnedBlockingDataBlk(prev);
+            };
+            ghost dDisc = discardEmptyOwnedBlockingState(prev);
+            dHint = spinHint();
+            tries = tries + 1;
+        };
+        return intrinsic::trap(102);
+    };
+
+    fn tryReleaseDataBlk(self: &Self, ghost nextSt: OwnedBlockingInvState<B, W, R>) -> (Int, ghost OwnedBlockingInvState<B, W, R>)
+        [{
+            affirm nextSt.state = 0;
+            affirm nextSt.dataBase === (*self).dataPtr;
+            affirm nextSt.spec === (*self).inv.spec;
+        }]
+        [{
+            affirm return.1.dataBase === (*self).dataPtr;
+            affirm return.1.spec === (*self).inv.spec;
+            affirm return.0 = 1 => return.1.state >= 1;
+            affirm return.0 != 1 => return.1.state = 0;
+        }]
+    {
+        (ok, cur, ghost prev) = self.inv.cas(1, 0, nextSt);
+        if ok {
+            return (1, ghost prev);
+        };
+        return (0, ghost prev);
+    };
+
+    fn releaseDataBlk(self: &Self, ghost db: Block<OwnedBlockingState<B, W, R>>) -> Int
+        [{
+            affirm base(db) === (*self).dataPtr;
+            affirm start(db) = 0;
+            affirm cap(db) = 1;
+            affirm count(db) = 1;
+            affirm filled(db, 0) = true;
+            affirm extent(origin(db)) = 1;
+            affirm frac(db) = full(db);
+            affirm ownedBlockingBlockOk((*self).dataPtr, db, (*self).inv.spec.input) = true;
+        }]
+        [{}]
+    {
+        ghost nextSt = OwnedBlockingInvState {
+            state: 0,
+            dataBase: self.dataPtr,
+            spec: dupOwnedBlockingSpec(&self.inv.spec),
+            dataBlk: db,
+        };
+        (ok, ghost prev) = self.tryReleaseDataBlk(ghost nextSt);
+        if ok = 1 {
+            ghost dDisc = discardEmptyOwnedBlockingState(prev);
+            return 0;
+        };
+        ghost leaked = extractOwnedBlockingDataBlk(prev);
+        dFree = freeDataSlot(self.dataPtr, ghost leaked);
+        return intrinsic::trap(102);
+    };
+
+    fn writeAndReleaseData(self: &Self, val: OwnedBlockingState<B, W, R>, ghost eb: Block<OwnedBlockingState<B, W, R>>) -> Int
+        [{
+            affirm base(eb) === (*self).dataPtr;
+            affirm start(eb) = 0;
+            affirm cap(eb) = 1;
+            affirm count(eb) = 0;
+            affirm filled(eb, 0) = false;
+            affirm extent(origin(eb)) = 1;
+            affirm frac(eb) = full(eb);
+            affirm val.phase is OwnedBlockingPhase::Queued
+                => (val.phase as OwnedBlockingPhase::Queued).job.input === (*self).inv.spec.input;
+            affirm val.phase is OwnedBlockingPhase::Discarded
+                => (val.phase as OwnedBlockingPhase::Discarded).input === (*self).inv.spec.input;
+            affirm val.phase is OwnedBlockingPhase::Ready
+                => (val.phase as OwnedBlockingPhase::Ready).result is Result::Err
+                => ((val.phase as OwnedBlockingPhase::Ready).result as Result::Err).error.0
+                    === (*self).inv.spec.input;
+        }]
+        [{}]
+    {
+        ghost db2 = Addr::write(self.dataPtr, 0, val, eb);
+        ghost okW = proveOwnedBlockingBlockOk(self.dataPtr, &db2, &self.inv.spec);
+        return self.releaseDataBlk(ghost db2);
+    };
+
+    fn tryTeardown(self: &Self) -> (Int, ghost OwnedBlockingInvState<B, W, R>)
+        [{}]
+        [{
+            affirm return.1.dataBase === (*self).dataPtr;
+            affirm return.0 = 1 => return.1.state = 0;
+            affirm return.0 != 1 => return.1.state >= 1;
+        }]
+    {
+        ghost dep = OwnedBlockingInvState {
+            state: 2,
+            dataBase: self.dataPtr,
+            spec: dupOwnedBlockingSpec(&self.inv.spec),
+            dataBlk: Block::empty(),
+        };
+        (ok, cur, ghost prev) = self.inv.cas(0, 2, dep);
+        if ok {
+            return (1, ghost prev);
+        };
+        return (0, ghost prev);
+    };
+};
+
+impl<B, W, R> Drop for OwnedBlockingCore<B, W, R> {
+    fn drop(self: Self) -> Int {
+        dp = self.dataPtr;
+        (ok, ghost st) = self.tryTeardown();
+        if ok = 1 {
+            ghost db = extractOwnedBlockingDataBlk(st);
+            return freeDataSlot(dp, ghost db);
+        };
+        ghost dDisc = discardEmptyOwnedBlockingState(st);
+        return 0;
+    };
+};
+
+struct OwnedBlockingMutex<B, W, R> {
+    state: AtomicU32,
+    core: OwnedBlockingCore<B, W, R>,
+    backend: WaitBackend,
+};
+
+linear struct OwnedBlockingLock<B, W, R> {
+    owner: &OwnedBlockingMutex<B, W, R>,
+    tok: MutexToken,
+    ghost eb: Block<OwnedBlockingState<B, W, R>>,
+} invariant
+    [{
+        affirm base(eb) === (*owner).core.dataPtr;
+        affirm start(eb) = 0;
+        affirm cap(eb) = 1;
+        affirm count(eb) = 0;
+        affirm filled(eb, 0) = false;
+        affirm extent(origin(eb)) = 1;
+        affirm frac(eb) = full(eb);
+    }];
+
+linear struct OwnedBlockingGuard<B, W, R> {
+    lock: OwnedBlockingLock<B, W, R>,
+    pub value: OwnedBlockingState<B, W, R>,
+};
+
+impl<B, W, R> OwnedBlockingGuard<B, W, R> {
+    fn unlock(self: Self) -> Int
+        [{
+            affirm self.value.phase is OwnedBlockingPhase::Queued
+                => (self.value.phase as OwnedBlockingPhase::Queued).job.input
+                    === (*self.lock.owner).core.inv.spec.input;
+            affirm self.value.phase is OwnedBlockingPhase::Discarded
+                => (self.value.phase as OwnedBlockingPhase::Discarded).input
+                    === (*self.lock.owner).core.inv.spec.input;
+            affirm self.value.phase is OwnedBlockingPhase::Ready
+                => (self.value.phase as OwnedBlockingPhase::Ready).result is Result::Err
+                => ((self.value.phase as OwnedBlockingPhase::Ready).result as Result::Err).error.0
+                    === (*self.lock.owner).core.inv.spec.input;
+        }]
+        [{ affirm return = 0; }]
+    {
+        OwnedBlockingGuard { lock: lk, value: val } = self;
+        OwnedBlockingLock { owner: owner, tok: tok, eb: eb } = lk;
+        dr = (*owner).core.writeAndReleaseData(val, ghost eb);
+        return unlockMutex(tok);
+    };
+};
+
+impl<B, W, R> OwnedBlockingMutex<B, W, R> {
+    fn new(value: OwnedBlockingState<B, W, R>, ghost spec: OwnedBlockingSpec<B, W, R>) -> Self
+        [{
+            affirm value.phase is OwnedBlockingPhase::Queued
+                => (value.phase as OwnedBlockingPhase::Queued).job.input === spec.input;
+            affirm value.phase is OwnedBlockingPhase::Discarded
+                => (value.phase as OwnedBlockingPhase::Discarded).input === spec.input;
+            affirm value.phase is OwnedBlockingPhase::Ready
+                => (value.phase as OwnedBlockingPhase::Ready).result is Result::Err
+                => ((value.phase as OwnedBlockingPhase::Ready).result as Result::Err).error.0
+                    === spec.input;
+        }]
+        [{ affirm return.core.inv.spec === spec; }]
+    {
+        return Self {
+            state: AtomicU32::new(0),
+            core: OwnedBlockingCore::new(value, ghost spec),
+            backend: defaultBackend(),
+        };
+    };
+
+    fn lockVal(self: &Self) -> OwnedBlockingGuard<B, W, R> from self
+        [{}]
+        [{
+            affirm return.lock.owner === self;
+            affirm (*return.lock.owner).core.inv.spec === (*self).core.inv.spec;
+            affirm return.value.phase is OwnedBlockingPhase::Queued
+                => (return.value.phase as OwnedBlockingPhase::Queued).job.input
+                    === (*return.lock.owner).core.inv.spec.input;
+            affirm return.value.phase is OwnedBlockingPhase::Discarded
+                => (return.value.phase as OwnedBlockingPhase::Discarded).input
+                    === (*return.lock.owner).core.inv.spec.input;
+            affirm return.value.phase is OwnedBlockingPhase::Ready
+                => (return.value.phase as OwnedBlockingPhase::Ready).result is Result::Err
+                => ((return.value.phase as OwnedBlockingPhase::Ready).result as Result::Err).error.0
+                    === (*return.lock.owner).core.inv.spec.input;
+        }] ~
+    {
+        tok = mutexLockAddr(self.state.rawAddr(), self.backend);
+        ghost db = self.core.acquireDataBlk();
+        (val, ghost eb) = Addr::take(self.core.dataPtr, 0, db);
+        lk = OwnedBlockingLock<B, W, R> { owner: &*self, tok: tok, eb: eb };
+        return OwnedBlockingGuard<B, W, R> { lock: lk, value: val };
+    };
+};
+
 struct OwnedBlockingSender<B, W, R> {
-    inner: Arc<Mutex<OwnedBlockingState<B, W, R>>>,
+    inner: Arc<OwnedBlockingMutex<B, W, R>>,
 };
 
 // A separate scope makes destruction complete before a reentrant wake.
@@ -202,10 +769,13 @@ impl<B, W, R> Drop for OwnedBlockingSender<B, W, R> {
     fn drop(self: Self) -> Int ~ {
         g = (*self.inner).lockVal();
         if g.value.phase is OwnedBlockingPhase::Queued {
+            affirm (g.value.phase as OwnedBlockingPhase::Queued).job.input
+                === (*g.lock.owner).core.inv.spec.input;
             phase = mem::replace(&mut g.value.phase, OwnedBlockingPhase::Gone);
-            OwnedBlockingJob { input: input, work: work } = (phase as OwnedBlockingPhase::Queued).job;
-            g.value.phase = OwnedBlockingPhase::Discarded { input: input };
             w = mem::replace(&mut g.value.waker, Option::None);
+            OwnedBlockingJob { input: input, work: work } = (phase as OwnedBlockingPhase::Queued).job;
+            affirm input === (*g.lock.owner).core.inv.spec.input;
+            g.value.phase = OwnedBlockingPhase::Discarded { input: input };
             dU = g.unlock();
             dWork = releaseOwnedBlockingValue(work);
             return wakeOption(w);
@@ -241,74 +811,139 @@ impl<B, W: OwnedBlockingWork<B, R>, R> OwnedBlockingSender<B, W, R> {
 };
 
 // An execute error only wins if the worker has not claimed the input.
-fn reconcileOwnedBlocking<B, W, R>(inner: &Mutex<OwnedBlockingState<B, W, R>>, er: Result<Int, PoolError>) -> Int
+fn reconcileOwnedBlocking<B, W, R>(inner: &OwnedBlockingMutex<B, W, R>, er: Result<Int, PoolError>) -> Int
     [{}]
     [{}] ~ {
     if er is Result::Ok { return 0; };
     error = (er as Result::Err).error;
     g = inner.lockVal();
     if g.value.phase is OwnedBlockingPhase::Queued {
+        affirm (g.value.phase as OwnedBlockingPhase::Queued).job.input
+            === (*g.lock.owner).core.inv.spec.input;
         phase = mem::replace(&mut g.value.phase, OwnedBlockingPhase::Gone);
         OwnedBlockingJob { input: input, work: work } = (phase as OwnedBlockingPhase::Queued).job;
-        g.value.phase = OwnedBlockingPhase::Ready { result: Result::Err { error: (input, error) } };
+        affirm input === (*g.lock.owner).core.inv.spec.input;
+        let errRes: Result<R, (B, PoolError)> = Result::Err { error: (input, error) };
+        affirm (errRes as Result::Err).error.0 === (*g.lock.owner).core.inv.spec.input;
+        g.value.phase = OwnedBlockingPhase::Ready { result: errRes };
+        affirm (g.value.phase as OwnedBlockingPhase::Ready).result === errRes;
         dU = g.unlock();
         return releaseOwnedBlockingValue(work);
     };
     if g.value.phase is OwnedBlockingPhase::Discarded {
+        affirm (g.value.phase as OwnedBlockingPhase::Discarded).input
+            === (*g.lock.owner).core.inv.spec.input;
         phase = mem::replace(&mut g.value.phase, OwnedBlockingPhase::Gone);
         discarded = phase as OwnedBlockingPhase::Discarded;
-        g.value.phase = OwnedBlockingPhase::Ready { result: Result::Err { error: (discarded.input, error) } };
+        affirm discarded.input === (*g.lock.owner).core.inv.spec.input;
+        let errRes2: Result<R, (B, PoolError)> = Result::Err { error: (discarded.input, error) };
+        affirm (errRes2 as Result::Err).error.0 === (*g.lock.owner).core.inv.spec.input;
+        g.value.phase = OwnedBlockingPhase::Ready { result: errRes2 };
+        affirm (g.value.phase as OwnedBlockingPhase::Ready).result === errRes2;
+        dU = g.unlock();
+        return 0;
     };
     dU = g.unlock();
     return 0;
 };
 
-struct OwnedBlockingFuture<B, W, R> {
-    inner: Option<Arc<Mutex<OwnedBlockingState<B, W, R>>>>,
-};
+struct OwnedBlockingHandle<B, W, R> {
+    inner: Arc<OwnedBlockingMutex<B, W, R>>,
+    ghost spec: OwnedBlockingSpec<B, W, R>,
+} invariant
+    [{ affirm at(inner.dataBlk, 0).core.inv.spec === spec; }];
+
+struct OwnedBlockingFuture<B, W, R> where B: Drop {
+    inner: Option<OwnedBlockingHandle<B, W, R>>,
+    ghost spec: OwnedBlockingSpec<B, W, R>,
+} invariant
+    [{ affirm inner is Option::Some => (inner as Option::Some).value.spec === spec; }];
 
 impl<B, W, R> Drop for OwnedBlockingFuture<B, W, R> {
     fn drop(self: Self) -> Int ~ {
-        match self.inner {
-            Option::Some { value: inner } => {
-                g = (*inner).lockVal();
-                phase = mem::replace(&mut g.value.phase, OwnedBlockingPhase::Gone);
-                w = mem::replace(&mut g.value.waker, Option::None);
-                dU = g.unlock();
-                dPhase = releaseOwnedBlockingValue(phase);
-                dW = releaseOwnedBlockingValue(w);
-            },
-            Option::None => { },
+        if self.inner is Option::Some {
+            g = (*((self.inner as Option::Some).value.inner)).lockVal();
+            OwnedBlockingGuard { lock: lk, value: st } = g;
+            OwnedBlockingState { phase: phase, waker: w } = st;
+            g2 = OwnedBlockingGuard<B, W, R> {
+                lock: lk,
+                value: OwnedBlockingState<B, W, R> { phase: OwnedBlockingPhase::Gone, waker: Option::None },
+            };
+            dU = g2.unlock();
+            dPhase = releaseOwnedBlockingValue(phase);
+            dW = releaseOwnedBlockingValue(w);
         };
         return 0;
     };
 };
 
+fn pollOwnedBlockingLocked<B: NoRef, W: NoRef, R: NoRef>(
+    inner: &OwnedBlockingMutex<B, W, R>,
+    proposed: Waker
+) -> Option<Result<R, (B, PoolError)>>
+    [{}]
+    [{
+        affirm return is Option::Some
+            => (return as Option::Some).value is Result::Err
+            => ((return as Option::Some).value as Result::Err).error.0 === (*inner).core.inv.spec.input;
+    }] ~
+{
+    g = inner.lockVal();
+    if g.value.phase is OwnedBlockingPhase::Ready {
+        phase = mem::replace(&mut g.value.phase, OwnedBlockingPhase::Gone);
+        w = mem::replace(&mut g.value.waker, Option::None);
+        dU = g.unlock();
+        res = (phase as OwnedBlockingPhase::Ready).result;
+        return Option::Some { value: res };
+    };
+    if g.value.phase is OwnedBlockingPhase::Discarded {
+        phase = mem::replace(&mut g.value.phase, OwnedBlockingPhase::Gone);
+        w = mem::replace(&mut g.value.waker, Option::None);
+        dU = g.unlock();
+        input = (phase as OwnedBlockingPhase::Discarded).input;
+        let res: Result<R, (B, PoolError)> = Result::Err { error: (input, PoolError::Shutdown) };
+        return Option::Some { value: res };
+    };
+    displaced = mem::replace(&mut g.value.waker, Option::Some { value: proposed });
+    dU = g.unlock();
+    return Option::None;
+};
+
 impl<B: NoRef, W: NoRef, R: NoRef> Future for OwnedBlockingFuture<B, W, R> {
     type Output = Result<R, (B, PoolError)>;
-    fn poll(self: &mut Self, cx: &mut Context) -> Poll<Result<R, (B, PoolError)>> [{}] [{}] ~ {
+    type Spec = OwnedBlockingSpec<B, W, R>;
+    ghost fn spec(self: &Self) -> Option<OwnedBlockingSpec<B, W, R>>
+        [{}]
+        [{ affirm return === Option::Some { value: self.spec }; }]
+    {
+        return Option::Some { value: self.spec };
+    };
+    fn poll(self: &mut Self, cx: &mut Context) -> Poll<Result<R, (B, PoolError)>>
+        [{}]
+        [{
+            affirm Future::spec(*self) === old(Future::spec(*self));
+            affirm return is Poll::Ready
+                => Future::spec(*self) is Option::Some
+                => SpecPred::holds((Future::spec(*self) as Option::Some).value, (return as Poll::Ready).value)
+                    = true;
+        }] ~
+    {
         if self.inner is Option::None { return Poll::Pending; };
         proposed = cx.cloneWaker();
         innerOpt = mem::replace(&mut self.inner, Option::None);
         match innerOpt {
-            Option::Some { value: inner } => {
-                g = (*inner).lockVal();
-                if g.value.phase is OwnedBlockingPhase::Ready {
-                    phase = mem::replace(&mut g.value.phase, OwnedBlockingPhase::Gone);
-                    w = mem::replace(&mut g.value.waker, Option::None);
-                    dU = g.unlock();
-                    return Poll::Ready { value: (phase as OwnedBlockingPhase::Ready).result };
+            Option::Some { value: handle } => {
+                OwnedBlockingHandle { inner: inner, spec: hsp } = handle;
+                polled = pollOwnedBlockingLocked(&*inner, proposed);
+                match polled {
+                    Option::Some { value: res } => {
+                        ghost dH = proveOwnedBlockingHolds(&(*self).spec, &res);
+                        return Poll::Ready { value: res };
+                    },
+                    Option::None => {
+                        self.inner = Option::Some { value: OwnedBlockingHandle<B, W, R> { inner: inner, spec: hsp } };
+                    },
                 };
-                if g.value.phase is OwnedBlockingPhase::Discarded {
-                    phase = mem::replace(&mut g.value.phase, OwnedBlockingPhase::Gone);
-                    w = mem::replace(&mut g.value.waker, Option::None);
-                    dU = g.unlock();
-                    input = (phase as OwnedBlockingPhase::Discarded).input;
-                    return Poll::Ready { value: Result::Err { error: (input, PoolError::Shutdown) } };
-                };
-                displaced = mem::replace(&mut g.value.waker, Option::Some { value: proposed });
-                dU = g.unlock();
-                self.inner = Option::Some { value: inner };
             },
             Option::None => { },
         };
@@ -318,38 +953,44 @@ impl<B: NoRef, W: NoRef, R: NoRef> Future for OwnedBlockingFuture<B, W, R> {
 
 fn spawnBlockingOwnedWith<'a, B: NoRef, W: OwnedBlockingWork<B, R> + NoRef, R: NoRef>(pool: OwnedBlockingPool<'a>, input: B, work: W) -> OwnedBlockingFuture<B, W, R>
     [{}]
-    [{}] ~ {
-    inner = Arc::new(Mutex::new(OwnedBlockingState<B, W, R> {
+    [{ affirm Future::spec(return) === Option::Some { value: OwnedBlockingSpec<B, W, R> { input: input } }; }] ~
+{
+    ghost sp = snapshotOwnedBlockingSpec(&input);
+    ghost spMut = dupOwnedBlockingSpec(&sp);
+    ghost spHandle = dupOwnedBlockingSpec(&sp);
+    inner = Arc::new(OwnedBlockingMutex::new(OwnedBlockingState<B, W, R> {
         phase: OwnedBlockingPhase::Queued { job: OwnedBlockingJob<B, W> { input: input, work: work } },
         waker: Option::None,
-    }));
+    }, ghost spMut));
     sender = OwnedBlockingSender<B, W, R> { inner: inner.clone() };
     let task: ClosureOnce<fn() -> Int> = move fn(self) -> Int ~ {
         return sender.run();
     };
-    er = match pool {
-        OwnedBlockingPool::Default { pool: p } => p.execute(task),
-        OwnedBlockingPool::Fixed { pool: p } => p.execute(task),
-        OwnedBlockingPool::Inline { pool: p } => p.execute(task),
-    };
+    er = executeOnOwnedBlockingPool(pool, task);
     d = reconcileOwnedBlocking(&*inner, er);
-    return OwnedBlockingFuture<B, W, R> { inner: Option::Some { value: inner } };
+    return OwnedBlockingFuture<B, W, R> {
+        inner: Option::Some { value: OwnedBlockingHandle<B, W, R> { inner: inner, spec: spHandle } },
+        spec: sp,
+    };
 };
 
 fn spawnBlockingOwned<B: NoRef, W: OwnedBlockingWork<B, R> + NoRef, R: NoRef>(pool: &DefaultIoPool, input: B, work: W) -> OwnedBlockingFuture<B, W, R>
     [{}]
-    [{}] ~ {
+    [{ affirm Future::spec(return) === Option::Some { value: OwnedBlockingSpec<B, W, R> { input: input } }; }] ~
+{
     return spawnBlockingOwnedWith(OwnedBlockingPool::Default { pool: &*pool }, input, work);
 };
 
 fn spawnBlockingOwnedOnFixed<B: NoRef, W: OwnedBlockingWork<B, R> + NoRef, R: NoRef>(pool: &FixedThreadPool, input: B, work: W) -> OwnedBlockingFuture<B, W, R>
     [{}]
-    [{}] ~ {
+    [{ affirm Future::spec(return) === Option::Some { value: OwnedBlockingSpec<B, W, R> { input: input } }; }] ~
+{
     return spawnBlockingOwnedWith(OwnedBlockingPool::Fixed { pool: &*pool }, input, work);
 };
 
 fn spawnBlockingOwnedInline<B: NoRef, W: OwnedBlockingWork<B, R> + NoRef, R: NoRef>(pool: &InlinePool, input: B, work: W) -> OwnedBlockingFuture<B, W, R>
     [{}]
-    [{}] ~ {
+    [{ affirm Future::spec(return) === Option::Some { value: OwnedBlockingSpec<B, W, R> { input: input } }; }] ~
+{
     return spawnBlockingOwnedWith(OwnedBlockingPool::Inline { pool: &*pool }, input, work);
 };

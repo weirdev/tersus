@@ -11,7 +11,21 @@ import std::sync::locks { Mutex, MutexToken, mutexTryLockAddr, unlockMutex };
 import std::sync::park { defaultBackend };
 import std::sync::ownedBlockingProbeMutex { ownedBlockingMutexAddr };
 import std::sync::channel { MpmcChannel, RecvResult, SendResult };
-import std::async::blocking { OwnedBlockingState, OwnedBlockingPhase, OwnedBlockingJob, OwnedBlockingSender, OwnedBlockingFuture, OwnedBlockingWork, reconcileOwnedBlocking, releaseOwnedBlockingValue, spawnBlockingOwnedOnFixed };
+import std::async::blocking {
+    OwnedBlockingFuture,
+    OwnedBlockingHandle,
+    OwnedBlockingJob,
+    OwnedBlockingMutex,
+    OwnedBlockingPhase,
+    OwnedBlockingSender,
+    OwnedBlockingState,
+    OwnedBlockingWork,
+    dupOwnedBlockingSpec,
+    reconcileOwnedBlocking,
+    releaseOwnedBlockingValue,
+    snapshotOwnedBlockingSpec,
+    spawnBlockingOwnedOnFixed
+};
 import std::async::fs { AsyncFile, SharedFd, sharedFdNew, asyncWriteAtBufOn };
 import std::pool { FixedThreadPool, PoolError };
 import std::pool::ownedBlockingProbePool { ownedBlockingCloseQueue };
@@ -58,19 +72,23 @@ impl OwnedBlockingWork<OwnedLifecycleInput, OwnedLifecycleInput> for OwnedLifecy
 };
 
 struct OwnedLifecycleFixture {
-    inner: Arc<Mutex<OwnedBlockingState<OwnedLifecycleInput, OwnedLifecycleWork, OwnedLifecycleInput>>>,
+    inner: Arc<OwnedBlockingMutex<OwnedLifecycleInput, OwnedLifecycleWork, OwnedLifecycleInput>>,
 };
 
 impl OwnedLifecycleFixture {
     fn new(input: OwnedLifecycleInput, work: OwnedLifecycleWork) -> (Self, OwnedBlockingFuture<OwnedLifecycleInput, OwnedLifecycleWork, OwnedLifecycleInput>, ClosureOnce<fn() -> Int>) [{ }] [{ }] ~ {
-        inner = Arc::new(Mutex::new(OwnedBlockingState<OwnedLifecycleInput, OwnedLifecycleWork, OwnedLifecycleInput> {
+        ghost sp = snapshotOwnedBlockingSpec(&input);
+        ghost spMut = dupOwnedBlockingSpec(&sp);
+        ghost spHandle = dupOwnedBlockingSpec(&sp);
+        inner = Arc::new(OwnedBlockingMutex::new(OwnedBlockingState<OwnedLifecycleInput, OwnedLifecycleWork, OwnedLifecycleInput> {
             phase: OwnedBlockingPhase::Queued { job: OwnedBlockingJob<OwnedLifecycleInput, OwnedLifecycleWork> { input: input, work: work } },
             waker: Option::None,
-        }));
+        }, ghost spMut));
         sender = OwnedBlockingSender<OwnedLifecycleInput, OwnedLifecycleWork, OwnedLifecycleInput> { inner: inner.clone() };
         let task: ClosureOnce<fn() -> Int> = move fn(self) -> Int ~ { return sender.run(); };
         return (Self { inner: inner.clone() }, OwnedBlockingFuture<OwnedLifecycleInput, OwnedLifecycleWork, OwnedLifecycleInput> {
-            inner: Option::Some { value: inner },
+            inner: Option::Some { value: OwnedBlockingHandle<OwnedLifecycleInput, OwnedLifecycleWork, OwnedLifecycleInput> { inner: inner, spec: spHandle } },
+            spec: sp,
         }, task);
     };
 
@@ -214,7 +232,7 @@ fn ownedLifecycleQueueDiscard() -> Bool [{ }] [{ }] ~ {
     hitsA = AtomicInt::new(0);
     wakeData = pageAlloc(4096);
     dFd = store64Ord(wakeData, fd, Ordering::Release);
-    dBridge = store64Ord(wakeData +% 8, ownedBlockingMutexAddr(&*fixture.inner), Ordering::Release);
+    dBridge = store64Ord(wakeData +% 8, (*fixture.inner).state.rawAddr(), Ordering::Release);
     dReset = store64Ord(wakeData +% 16, 0, Ordering::Release);
     cxA = Context::fromWaker(ownedLifecycleWaker(hitsA.rawAddr(), 1, ownedLifecycleWakeA));
     cxB = Context::fromWaker(ownedLifecycleWaker(wakeData, 2, ownedLifecycleWakeB));

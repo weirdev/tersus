@@ -3,24 +3,42 @@
 // AsyncFileStream (AsyncRead + AsyncWrite + seek), and one-shot async fs helpers.
 import std::arc { Arc };
 import std::async::blocking {
-    BlockingFuture, spawnBlocking,
-    OwnedBlockingFuture, OwnedBlockingWork, spawnBlockingOwned, spawnBlockingOwnedOnFixed, spawnBlockingOwnedInline
+    BlockingFuture,
+    OwnedBlockingPool,
+    executeOnOwnedBlockingPool,
+    releaseOwnedBlockingValue,
+    spawnBlocking
 };
 import std::async::io { AsyncRead, AsyncWrite };
 import std::async::waiter {
-    WaiterEntry, WaitQueue, wqNew, wqRegister, wqCancel, wqDrainAll, wakeAllEntries
+    WaiterEntry, WaitQueue, wakeOption, wqNew, wqRegister, wqCancel, wqDrainAll, wakeAllEntries
 };
-import std::atomic::atomic { AtomicInt, Ordering, load64Ord, rmw64Sub };
+import std::atomic::atomic { AtomicInt, AtomicU32, Ordering, load64Ord, rmw64Sub, spinHint };
 import std::core::ownership { Clone, Copy, Drop, NoRef, System };
-import std::core::storage { listByteSlicePtr, listByteFillFrom, listGet, sliceGetByte };
+import std::core::storage {
+    listAddr,
+    listBlock,
+    listByteFillFrom,
+    listByteSlicePtr,
+    listCap,
+    listGet,
+    sliceGetByte
+};
 import std::core::types { List, Option, Result, Slice };
 import std::fs::fs;
 import std::fs::fs { Metadata, DirEntry, makeCPath, cpathPtr, parseStatBuf };
-import std::future::future { Future };
+import std::future::future { Future, SpecPred };
 import std::io::io { IoErrorKind, IoError, SeekFrom };
 import std::pool { PoolError, ThreadPool, InlinePool, FixedThreadPool, ioThreadPool };
 import std::string { String };
-import std::sync::locks { Mutex };
+import std::sync::locks {
+    Mutex,
+    MutexToken,
+    freeDataSlot,
+    mutexLockAddr,
+    unlockMutex
+};
+import std::sync::park { WaitBackend, defaultBackend };
 import std::sys::alloc { rtAllocBytes, rtFreePtr };
 import std::sys::linux {
     isSysError, errIntr,
@@ -172,37 +190,12 @@ struct BufferedIoInput {
     bytes: List<Byte, System>,
 };
 
-struct BufferedIoFuture {
-    inner: OwnedBlockingFuture<BufferedIoInput, BufferedIoWork, BufferedIoResult>,
-};
-
-impl Future for BufferedIoFuture {
-    type Output = BufferedIoResult;
-    fn poll(self: &mut Self, cx: &mut Context) -> Poll<BufferedIoResult> writes(self, cx)
-        [{}]
-        [{}] ~ {
-        pr = self.inner.poll(cx);
-        return match pr {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready { value: r } => {
-                match r {
-                    Result::Ok { value: done } => Poll::Ready { value: done },
-                    Result::Err { error: rejected } => {
-                        (input, pe) = rejected;
-                        Poll::Ready {
-                            value: BufferedIoResult { buffer: input.bytes, outcome: Result::Err { error: mapPoolIoErr(pe) } },
-                        }
-                    },
-                }
-            },
-        };
-    };
-};
-
 enum BufferedIoOp {
     Read { maxBytes: Int },
     Write { offInBuf: Int, len: Int },
 };
+impl Clone for BufferedIoOp { };
+impl Copy for BufferedIoOp { };
 
 // Only the bytes are returnable input; dropping the work releases the fd.
 struct BufferedIoWork {
@@ -217,25 +210,1008 @@ struct BufferedIoWork {
         affirm op is BufferedIoOp::Write => (op as BufferedIoOp::Write).len >= 0;
     }];
 
-impl OwnedBlockingWork<BufferedIoInput, BufferedIoResult> for BufferedIoWork {
-    fn runOwned(self: Self, input: BufferedIoInput) -> BufferedIoResult [{}] [{}] ~ {
-        buf = input.bytes;
-        return match self.op {
-            BufferedIoOp::Read { maxBytes: maxBytes } => {
-                bytes = buf;
-                r = readSharedAt(&self.fd, self.off, &mut bytes, maxBytes);
-                BufferedIoResult { buffer: bytes, outcome: r }
-            },
-            BufferedIoOp::Write { offInBuf: offInBuf, len: len } => {
-                // The generic bridge does not carry the submission-time relation to the input length.
-                n = size(&buf);
-                if offInBuf > n || len > n - offInBuf {
-                    return BufferedIoResult { buffer: buf, outcome: Result::Err { error: IoError::new(IoErrorKind::InvalidInput) } };
-                };
-                r = writeSharedAt(&self.fd, self.off, &buf, offInBuf, len);
-                BufferedIoResult { buffer: buf, outcome: r }
-            },
+// Finds the first index in `0..size(*a)` where `*b` differs from `*a`, or `size(*a)` when the
+// entire initialized prefix matches. Lets `BufferedIoSpec::holds` express quantified prefix
+// preservation cleanly in both directions without nesting `forall` under `=>`.
+ghost fn firstByteMismatch(a: &List<Byte, System>, b: &List<Byte, System>) -> Int
+    [{ affirm size(*a) <= size(*b); }]
+    [{
+        affirm return >= 0;
+        affirm return <= size(*a);
+        affirm forall j in 0..return: at(*listBlock(*b), j) === at(*listBlock(*a), j);
+        affirm return < size(*a) => at(*listBlock(*b), return) != at(*listBlock(*a), return);
+    }]
+{
+    i = 0;
+    n = size(a);
+    while i < n
+        [{
+            affirm i >= 0;
+            affirm i <= n;
+            affirm n = size(*a);
+            affirm n <= size(*b);
+            affirm forall j in 0..i: at(*listBlock(*b), j) === at(*listBlock(*a), j);
+        }]
+        shrinks n - i
+    {
+        ca = listCap(a);
+        cb = listCap(b);
+        bkA = listBlock(a);
+        bkB = listBlock(b);
+        ba = Addr::get(listAddr(a), i, *bkA);
+        bb = Addr::get(listAddr(b), i, *bkB);
+        if bb != ba { return i; };
+        i = i + 1;
+    };
+    return n;
+};
+
+// Concrete specification for `BufferedIoFuture` (positioned buffered reads and writes).
+// Captures the submission-time buffer snapshot (`initial`) and operation (`op`), proving:
+// - transfer-count bounds `0 <= n <= maxBytes` (read) / `0 <= n <= len` (write) on `Ok`;
+// - buffer length growth `size(buffer) = size(initial) + n` on read `Ok`, unchanged on read `Err`;
+// - backing allocation identity (`listAddr`, `origin(*listBlock(...))`, `listCap`) when
+//   `maxBytes <= listCap(initial) - size(initial)` for reads, and `buffer === initial` for writes;
+// - initialized prefix preservation `forall j in 0..size(initial): get(buffer, j) === get(initial, j)`
+//   on both `Ok` and `Err`.
+pub ghost struct BufferedIoSpec {
+    pub initial: List<Byte, System>,
+    pub op: BufferedIoOp,
+};
+
+ghost fn bufferedIoReadPrefixHolds(sp: &BufferedIoSpec, out: &BufferedIoResult) -> Bool
+    [{ affirm sp.op is BufferedIoOp::Read; affirm size(out.buffer) >= size(sp.initial); }]
+    [{
+        affirm return = true
+            => (sp.op as BufferedIoOp::Read).maxBytes <= listCap(sp.initial) - size(sp.initial)
+            => listAddr(out.buffer) = listAddr(sp.initial);
+        affirm return = true
+            => (sp.op as BufferedIoOp::Read).maxBytes <= listCap(sp.initial) - size(sp.initial)
+            => origin(*listBlock(out.buffer)) = origin(*listBlock(sp.initial));
+        affirm return = true
+            => (sp.op as BufferedIoOp::Read).maxBytes <= listCap(sp.initial) - size(sp.initial)
+            => listCap(out.buffer) = listCap(sp.initial);
+        affirm forall j in 0..size(sp.initial):
+            return = true => at(*listBlock(out.buffer), j) === at(*listBlock(sp.initial), j);
+        affirm (sp.op as BufferedIoOp::Read).maxBytes <= listCap(sp.initial) - size(sp.initial)
+            && listAddr(out.buffer) = listAddr(sp.initial) && origin(*listBlock(out.buffer))
+            = origin(*listBlock(sp.initial)) && listCap(out.buffer) = listCap(sp.initial)
+            && firstByteMismatch(sp.initial, out.buffer) = size(sp.initial)
+            => return = true;
+        affirm (sp.op as BufferedIoOp::Read).maxBytes > listCap(sp.initial) - size(sp.initial)
+            && firstByteMismatch(sp.initial, out.buffer) = size(sp.initial)
+            => return = true;
+    }]
+{
+    maxBytes = (sp.op as BufferedIoOp::Read).maxBytes;
+    if maxBytes <= listCap(&sp.initial) - size(&sp.initial) {
+        if listAddr(&out.buffer) != listAddr(&sp.initial) { return false; };
+        if origin(*listBlock(&out.buffer)) != origin(*listBlock(&sp.initial)) { return false; };
+        if listCap(&out.buffer) != listCap(&sp.initial) { return false; };
+        if firstByteMismatch(&sp.initial, &out.buffer) != size(&sp.initial) { return false; };
+        return true;
+    };
+    if firstByteMismatch(&sp.initial, &out.buffer) != size(&sp.initial) { return false; };
+    return true;
+};
+
+ghost fn bufferedIoSpecHolds(sp: &BufferedIoSpec, out: BufferedIoResult) -> Bool
+    [{}]
+    [{
+        affirm return = true => sp.op is BufferedIoOp::Read => size(out.buffer) >= size(sp.initial);
+        affirm return = true
+            => sp.op is BufferedIoOp::Read
+            => out.outcome is Result::Ok
+            => (out.outcome as Result::Ok).value >= 0;
+        affirm return = true
+            => sp.op is BufferedIoOp::Read
+            => out.outcome is Result::Ok
+            => (out.outcome as Result::Ok).value <= (sp.op as BufferedIoOp::Read).maxBytes;
+        affirm return = true
+            => sp.op is BufferedIoOp::Read
+            => out.outcome is Result::Ok
+            => size(out.buffer) = size(sp.initial) + (out.outcome as Result::Ok).value;
+        affirm return = true
+            => sp.op is BufferedIoOp::Read
+            => out.outcome is Result::Err
+            => size(out.buffer) = size(sp.initial);
+        affirm return = true
+            => sp.op is BufferedIoOp::Read
+            => (sp.op as BufferedIoOp::Read).maxBytes <= listCap(sp.initial) - size(sp.initial)
+            => listAddr(out.buffer) = listAddr(sp.initial);
+        affirm return = true
+            => sp.op is BufferedIoOp::Read
+            => (sp.op as BufferedIoOp::Read).maxBytes <= listCap(sp.initial) - size(sp.initial)
+            => origin(*listBlock(out.buffer)) = origin(*listBlock(sp.initial));
+        affirm return = true
+            => sp.op is BufferedIoOp::Read
+            => (sp.op as BufferedIoOp::Read).maxBytes <= listCap(sp.initial) - size(sp.initial)
+            => listCap(out.buffer) = listCap(sp.initial);
+        affirm forall j in 0..size(sp.initial):
+            return = true => at(*listBlock(out.buffer), j) === at(*listBlock(sp.initial), j);
+        affirm return = true => sp.op is BufferedIoOp::Write => out.buffer === sp.initial;
+        affirm return = true
+            => sp.op is BufferedIoOp::Write
+            => out.outcome is Result::Ok
+            => (out.outcome as Result::Ok).value >= 0;
+        affirm return = true
+            => sp.op is BufferedIoOp::Write
+            => out.outcome is Result::Ok
+            => (out.outcome as Result::Ok).value <= (sp.op as BufferedIoOp::Write).len;
+        affirm sp.op is BufferedIoOp::Read && out.outcome is Result::Ok
+            && (out.outcome as Result::Ok).value >= 0 && (out.outcome as Result::Ok).value
+            <= (sp.op as BufferedIoOp::Read).maxBytes && size(out.buffer) = size(sp.initial)
+            + (out.outcome as Result::Ok).value && (sp.op as BufferedIoOp::Read).maxBytes
+            <= listCap(sp.initial) - size(sp.initial) && listAddr(out.buffer) = listAddr(sp.initial)
+            && origin(*listBlock(out.buffer)) = origin(*listBlock(sp.initial))
+            && listCap(out.buffer) = listCap(sp.initial)
+            && firstByteMismatch(sp.initial, out.buffer) = size(sp.initial)
+            => return = true;
+        affirm sp.op is BufferedIoOp::Read && out.outcome is Result::Ok
+            && (out.outcome as Result::Ok).value >= 0 && (out.outcome as Result::Ok).value
+            <= (sp.op as BufferedIoOp::Read).maxBytes && size(out.buffer) = size(sp.initial)
+            + (out.outcome as Result::Ok).value && (sp.op as BufferedIoOp::Read).maxBytes
+            > listCap(sp.initial) - size(sp.initial) && firstByteMismatch(sp.initial, out.buffer)
+            = size(sp.initial)
+            => return = true;
+        affirm sp.op is BufferedIoOp::Read && out.outcome is Result::Err && size(out.buffer)
+            = size(sp.initial) && (sp.op as BufferedIoOp::Read).maxBytes
+            <= listCap(sp.initial) - size(sp.initial) && listAddr(out.buffer) = listAddr(sp.initial)
+            && origin(*listBlock(out.buffer)) = origin(*listBlock(sp.initial))
+            && listCap(out.buffer) = listCap(sp.initial)
+            && firstByteMismatch(sp.initial, out.buffer) = size(sp.initial)
+            => return = true;
+        affirm sp.op is BufferedIoOp::Read && out.outcome is Result::Err && size(out.buffer)
+            = size(sp.initial) && (sp.op as BufferedIoOp::Read).maxBytes
+            > listCap(sp.initial) - size(sp.initial) && firstByteMismatch(sp.initial, out.buffer)
+            = size(sp.initial)
+            => return = true;
+        affirm sp.op is BufferedIoOp::Write && out.buffer === sp.initial
+            && out.outcome is Result::Err
+            => return = true;
+        affirm sp.op is BufferedIoOp::Write && out.buffer === sp.initial
+            && out.outcome is Result::Ok && (out.outcome as Result::Ok).value >= 0
+            && (out.outcome as Result::Ok).value <= (sp.op as BufferedIoOp::Write).len
+            => return = true;
+    }]
+{
+    if sp.op is BufferedIoOp::Read {
+        maxBytes = (sp.op as BufferedIoOp::Read).maxBytes;
+        if out.outcome is Result::Ok {
+            n = (out.outcome as Result::Ok).value;
+            if n < 0 { return false; };
+            if n > maxBytes { return false; };
+            if size(&out.buffer) != size(&sp.initial) + n { return false; };
+            return bufferedIoReadPrefixHolds(sp, &out);
         };
+        if size(&out.buffer) != size(&sp.initial) {
+            return false;
+        };
+        return bufferedIoReadPrefixHolds(sp, &out);
+    };
+    if !(out.buffer === sp.initial) { return false; };
+    if out.outcome is Result::Err { return true; };
+    n = (out.outcome as Result::Ok).value;
+    if n >= 0 && n <= (sp.op as BufferedIoOp::Write).len { return true; };
+    return false;
+};
+
+impl SpecPred<BufferedIoResult> for BufferedIoSpec {
+    ghost fn holds(self: &Self, out: BufferedIoResult) -> Bool
+        [{}]
+        [{
+            affirm bufferedIoSpecHolds(*self, out) = true => return = true;
+            affirm return = true
+                => self.op is BufferedIoOp::Read
+                => size(out.buffer) >= size(self.initial);
+            affirm return = true
+                => self.op is BufferedIoOp::Read
+                => out.outcome is Result::Ok
+                => (out.outcome as Result::Ok).value >= 0;
+            affirm return = true
+                => self.op is BufferedIoOp::Read
+                => out.outcome is Result::Ok
+                => (out.outcome as Result::Ok).value <= (self.op as BufferedIoOp::Read).maxBytes;
+            affirm return = true
+                => self.op is BufferedIoOp::Read
+                => out.outcome is Result::Ok
+                => size(out.buffer) = size(self.initial) + (out.outcome as Result::Ok).value;
+            affirm return = true
+                => self.op is BufferedIoOp::Read
+                => out.outcome is Result::Err
+                => size(out.buffer) = size(self.initial);
+            affirm return = true
+                => self.op is BufferedIoOp::Read
+                => (self.op as BufferedIoOp::Read).maxBytes
+                    <= listCap(self.initial) - size(self.initial)
+                => listAddr(out.buffer) = listAddr(self.initial);
+            affirm return = true
+                => self.op is BufferedIoOp::Read
+                => (self.op as BufferedIoOp::Read).maxBytes
+                    <= listCap(self.initial) - size(self.initial)
+                => origin(*listBlock(out.buffer)) = origin(*listBlock(self.initial));
+            affirm return = true
+                => self.op is BufferedIoOp::Read
+                => (self.op as BufferedIoOp::Read).maxBytes
+                    <= listCap(self.initial) - size(self.initial)
+                => listCap(out.buffer) = listCap(self.initial);
+            affirm forall j in 0..size(self.initial):
+                return = true => at(*listBlock(out.buffer), j) === at(*listBlock(self.initial), j);
+            affirm return = true => self.op is BufferedIoOp::Write => out.buffer === self.initial;
+            affirm return = true
+                => self.op is BufferedIoOp::Write
+                => out.outcome is Result::Ok
+                => (out.outcome as Result::Ok).value >= 0;
+            affirm return = true
+                => self.op is BufferedIoOp::Write
+                => out.outcome is Result::Ok
+                => (out.outcome as Result::Ok).value <= (self.op as BufferedIoOp::Write).len;
+        }]
+    {
+        return bufferedIoSpecHolds(self, out);
+    };
+};
+
+ghost fn snapshotBufferedIoSpec(buf: &List<Byte, System>, op: BufferedIoOp) -> BufferedIoSpec
+    [{}]
+    [{ affirm return === BufferedIoSpec { initial: *buf, op: op }; }]
+{
+    return BufferedIoSpec { initial: *buf, op: op };
+};
+
+ghost fn proveBufferedIoReadHolds(sp: &BufferedIoSpec, out: &BufferedIoResult) -> Int
+    [{
+        affirm sp.op is BufferedIoOp::Read;
+        affirm size(out.buffer) >= size(sp.initial);
+        affirm out.outcome is Result::Ok => (out.outcome as Result::Ok).value >= 0;
+        affirm out.outcome is Result::Ok
+            => (out.outcome as Result::Ok).value <= (sp.op as BufferedIoOp::Read).maxBytes;
+        affirm out.outcome is Result::Ok
+            => size(out.buffer) = size(sp.initial) + (out.outcome as Result::Ok).value;
+        affirm out.outcome is Result::Err => size(out.buffer) = size(sp.initial);
+        affirm (sp.op as BufferedIoOp::Read).maxBytes <= listCap(sp.initial) - size(sp.initial)
+            => listAddr(out.buffer) = listAddr(sp.initial);
+        affirm (sp.op as BufferedIoOp::Read).maxBytes <= listCap(sp.initial) - size(sp.initial)
+            => origin(*listBlock(out.buffer)) = origin(*listBlock(sp.initial));
+        affirm (sp.op as BufferedIoOp::Read).maxBytes <= listCap(sp.initial) - size(sp.initial)
+            => listCap(out.buffer) = listCap(sp.initial);
+        affirm forall j in 0..size(sp.initial): at(*listBlock(out.buffer), j) === at(*listBlock(sp.initial), j);
+    }]
+    [{ affirm bufferedIoSpecHolds(*sp, *out) = true; }]
+{
+    k = firstByteMismatch(&sp.initial, &out.buffer);
+    if k < size(&sp.initial) {
+        affirm at(*listBlock(out.buffer), k) === at(*listBlock(sp.initial), k);
+        affirm at(*listBlock(out.buffer), k) != at(*listBlock(sp.initial), k);
+    };
+    affirm firstByteMismatch(sp.initial, out.buffer) = size(sp.initial);
+    ok = bufferedIoSpecHolds(sp, *out);
+    maxBytes = (sp.op as BufferedIoOp::Read).maxBytes;
+    if maxBytes <= listCap(&sp.initial) - size(&sp.initial) {
+        if out.outcome is Result::Ok { return 0; };
+        return 0;
+    };
+    if out.outcome is Result::Ok { return 0; };
+    return 0;
+};
+
+ghost fn proveBufferedIoWriteHolds(sp: &BufferedIoSpec, out: &BufferedIoResult) -> Int
+    [{
+        affirm sp.op is BufferedIoOp::Write;
+        affirm out.buffer === sp.initial;
+        affirm out.outcome is Result::Ok => (out.outcome as Result::Ok).value >= 0;
+        affirm out.outcome is Result::Ok
+            => (out.outcome as Result::Ok).value <= (sp.op as BufferedIoOp::Write).len;
+    }]
+    [{ affirm bufferedIoSpecHolds(*sp, *out) = true; }]
+{
+    ok = bufferedIoSpecHolds(sp, *out);
+    if out.outcome is Result::Ok { return 0; };
+    return 0;
+};
+
+ghost fn proveBufferedIoErrHolds(sp: &BufferedIoSpec, out: &BufferedIoResult) -> Int
+    [{ affirm out.buffer === sp.initial; affirm out.outcome is Result::Err; }]
+    [{ affirm bufferedIoSpecHolds(*sp, *out) = true; }]
+{
+    if sp.op is BufferedIoOp::Read {
+        return proveBufferedIoReadHolds(sp, out);
+    };
+    return proveBufferedIoWriteHolds(sp, out);
+};
+
+ghost fn proveBufferedIoSpecPred(sp: &BufferedIoSpec, out: &BufferedIoResult) -> Int
+    [{ affirm bufferedIoSpecHolds(*sp, *out) = true; }]
+    [{ affirm SpecPred::holds(*sp, *out) = true; }]
+{
+    ok = SpecPred::holds(sp, *out);
+    return 0;
+};
+
+pub ghost fn bufferedIoPrefixEq(sp: &BufferedIoSpec, out: &BufferedIoResult) -> Int
+    [{ affirm SpecPred::holds(*sp, *out) = true; }]
+    [{
+        affirm forall j in 0..size(sp.initial): at(*listBlock(out.buffer), j) === at(*listBlock(sp.initial), j);
+    }]
+{
+    ok = SpecPred::holds(sp, *out);
+    return 0;
+};
+
+struct BufferedIoJob {
+    input: BufferedIoInput,
+    work: BufferedIoWork,
+};
+
+struct BufferedIoReady {
+    result: BufferedIoResult,
+    ghost spec: BufferedIoSpec,
+} invariant [{ affirm bufferedIoSpecHolds(spec, result) = true; }];
+
+enum BufferedIoPhase {
+    Queued { job: BufferedIoJob },
+    Discarded { input: BufferedIoInput },
+    Running,
+    Ready { ready: BufferedIoReady },
+    Gone,
+};
+
+struct BufferedIoState {
+    phase: BufferedIoPhase,
+    waker: Option<Waker>,
+};
+
+// Anchors the concrete submission-time `BufferedIoSpec` across cross-thread handoff so
+// `BufferedIoFuture::poll` proves `BufferedIoSpec::holds` on both `Ok` and `Err` with zero
+// assumptions, preserving exact drop-outside-lock and wake-outside-lock lifecycle guarantees.
+atomic_invariant BufferedIoInv(
+    state: Int,
+    dataBase: Addr<BufferedIoState>,
+    pub ghost spec: BufferedIoSpec,
+    ghost dataBlk: Block<BufferedIoState>
+) {
+    invariant
+        [{
+            affirm state >= 0;
+            affirm state <= 2;
+            affirm frac(dataBlk) = full(dataBlk);
+            affirm state = 0 => base(dataBlk) === dataBase;
+            affirm state = 0 => start(dataBlk) = 0;
+            affirm state = 0 => cap(dataBlk) = 1;
+            affirm state = 0 => count(dataBlk) = 1;
+            affirm state = 0 => filled(dataBlk, 0) = true;
+            affirm state = 0 => extent(origin(dataBlk)) = 1;
+            affirm state = 0
+                => at(dataBlk, 0).phase is BufferedIoPhase::Queued
+                => (at(dataBlk, 0).phase as BufferedIoPhase::Queued).job.input.bytes === spec.initial;
+            affirm state = 0
+                => at(dataBlk, 0).phase is BufferedIoPhase::Queued
+                => (at(dataBlk, 0).phase as BufferedIoPhase::Queued).job.work.op === spec.op;
+            affirm state = 0
+                => at(dataBlk, 0).phase is BufferedIoPhase::Discarded
+                => (at(dataBlk, 0).phase as BufferedIoPhase::Discarded).input.bytes === spec.initial;
+            affirm state = 0
+                => at(dataBlk, 0).phase is BufferedIoPhase::Ready
+                => (at(dataBlk, 0).phase as BufferedIoPhase::Ready).ready.spec === spec;
+            affirm state >= 1 => cap(dataBlk) = 0;
+            affirm state >= 1 => count(dataBlk) = 0;
+            affirm state >= 1 => start(dataBlk) = 0;
+            affirm state >= 1 => extent(origin(dataBlk)) = 0;
+            affirm state >= 1 => base(dataBlk) === Addr::null();
+        }];
+    step [{ affirm new >= 0; affirm new <= 2; }];
+};
+
+ghost fn discardEmptyBufferedIoState(st: BufferedIoInvState) -> Int
+    [{ affirm st.state >= 1; }]
+    [{}]
+{
+    BufferedIoInvState { state: ps, dataBase: pd, spec: psp, dataBlk: db } = st;
+    affirm ps >= 1;
+    d1 = Block::discardEmpty(db);
+    return 0;
+};
+
+ghost fn extractBufferedIoDataBlk(st: BufferedIoInvState) -> Block<BufferedIoState>
+    [{ affirm st.state = 0; }]
+    [{
+        affirm base(return) === st.dataBase;
+        affirm start(return) = 0;
+        affirm cap(return) = 1;
+        affirm count(return) = 1;
+        affirm filled(return, 0) = true;
+        affirm extent(origin(return)) = 1;
+        affirm frac(return) = full(return);
+        affirm at(return, 0).phase is BufferedIoPhase::Queued
+            => (at(return, 0).phase as BufferedIoPhase::Queued).job.input.bytes === st.spec.initial;
+        affirm at(return, 0).phase is BufferedIoPhase::Queued
+            => (at(return, 0).phase as BufferedIoPhase::Queued).job.work.op === st.spec.op;
+        affirm at(return, 0).phase is BufferedIoPhase::Discarded
+            => (at(return, 0).phase as BufferedIoPhase::Discarded).input.bytes === st.spec.initial;
+        affirm at(return, 0).phase is BufferedIoPhase::Ready
+            => (at(return, 0).phase as BufferedIoPhase::Ready).ready.spec === st.spec;
+    }]
+{
+    BufferedIoInvState { state: ps, dataBase: pd, spec: psp, dataBlk: db } = st;
+    affirm ps = 0;
+    return db;
+};
+
+struct BufferedIoCore {
+    dataPtr: Addr<BufferedIoState>,
+    inv: BufferedIoInv,
+} invariant [{ affirm inv.dataBase === dataPtr; }];
+
+impl BufferedIoCore {
+    fn new(value: BufferedIoState, ghost spec: BufferedIoSpec) -> Self
+        [{
+            affirm value.phase is BufferedIoPhase::Queued
+                => (value.phase as BufferedIoPhase::Queued).job.input.bytes === spec.initial;
+            affirm value.phase is BufferedIoPhase::Queued
+                => (value.phase as BufferedIoPhase::Queued).job.work.op === spec.op;
+            affirm value.phase is BufferedIoPhase::Discarded
+                => (value.phase as BufferedIoPhase::Discarded).input.bytes === spec.initial;
+            affirm value.phase is BufferedIoPhase::Ready
+                => (value.phase as BufferedIoPhase::Ready).ready.spec === spec;
+        }]
+        [{ affirm return.inv.spec === spec; }]
+    {
+        (dp, ghost db0) = Addr::alloc(1);
+        affirm extent(origin(db0)) = 1;
+        ghost db1 = Addr::write(dp, 0, value, db0);
+        ghost initSt = BufferedIoInvState {
+            state: 0,
+            dataBase: dp,
+            spec: spec,
+            dataBlk: db1,
+        };
+        inv = BufferedIoInv::new(0, dp, ghost spec, ghost initSt);
+        return Self { dataPtr: dp, inv: inv };
+    };
+
+    fn tryAcquireDataBlk(self: &Self) -> (Int, ghost BufferedIoInvState)
+        [{}]
+        [{
+            affirm return.1.dataBase === (*self).dataPtr;
+            affirm return.1.spec === (*self).inv.spec;
+            affirm return.0 = 1 => return.1.state = 0;
+            affirm return.0 != 1 => return.1.state >= 1;
+        }]
+    {
+        ghost dep = BufferedIoInvState {
+            state: 1,
+            dataBase: self.dataPtr,
+            spec: self.inv.spec,
+            dataBlk: Block::empty(),
+        };
+        (ok, cur, ghost prev) = self.inv.cas(0, 1, dep);
+        if ok { return (1, ghost prev); };
+        return (0, ghost prev);
+    };
+
+    fn acquireDataBlk(self: &Self) -> ghost Block<BufferedIoState>
+        [{}]
+        [{
+            affirm base(return) === (*self).dataPtr;
+            affirm start(return) = 0;
+            affirm cap(return) = 1;
+            affirm count(return) = 1;
+            affirm filled(return, 0) = true;
+            affirm extent(origin(return)) = 1;
+            affirm frac(return) = full(return);
+            affirm at(return, 0).phase is BufferedIoPhase::Queued
+                => (at(return, 0).phase as BufferedIoPhase::Queued).job.input.bytes === (*self).inv.spec.initial;
+            affirm at(return, 0).phase is BufferedIoPhase::Queued
+                => (at(return, 0).phase as BufferedIoPhase::Queued).job.work.op === (*self).inv.spec.op;
+            affirm at(return, 0).phase is BufferedIoPhase::Discarded
+                => (at(return, 0).phase as BufferedIoPhase::Discarded).input.bytes === (*self).inv.spec.initial;
+            affirm at(return, 0).phase is BufferedIoPhase::Ready
+                => (at(return, 0).phase as BufferedIoPhase::Ready).ready.spec === (*self).inv.spec;
+        }]
+    {
+        (ok0, ghost prev0) = self.tryAcquireDataBlk();
+        if ok0 = 1 { return ghost extractBufferedIoDataBlk(prev0); };
+        ghost d0 = discardEmptyBufferedIoState(prev0);
+        tries = 0;
+        while tries < 1000000000
+            [{ affirm tries >= 0; affirm tries <= 1000000000; }]
+            shrinks 1000000000 - tries
+        {
+            (ok, ghost prev) = self.tryAcquireDataBlk();
+            if ok = 1 { return ghost extractBufferedIoDataBlk(prev); };
+            ghost dDisc = discardEmptyBufferedIoState(prev);
+            dHint = spinHint();
+            tries = tries + 1;
+        };
+        return intrinsic::trap(102);
+    };
+
+    fn tryReleaseDataBlk(self: &Self, ghost nextSt: BufferedIoInvState) -> (Int, ghost BufferedIoInvState)
+        [{
+            affirm nextSt.state = 0;
+            affirm nextSt.dataBase === (*self).dataPtr;
+            affirm nextSt.spec === (*self).inv.spec;
+        }]
+        [{
+            affirm return.1.dataBase === (*self).dataPtr;
+            affirm return.1.spec === (*self).inv.spec;
+            affirm return.0 = 1 => return.1.state >= 1;
+            affirm return.0 != 1 => return.1.state = 0;
+        }]
+    {
+        (ok, cur, ghost prev) = self.inv.cas(1, 0, nextSt);
+        if ok { return (1, ghost prev); };
+        return (0, ghost prev);
+    };
+
+    fn releaseDataBlk(self: &Self, ghost db: Block<BufferedIoState>) -> Int
+        [{
+            affirm base(db) === (*self).dataPtr;
+            affirm start(db) = 0;
+            affirm cap(db) = 1;
+            affirm count(db) = 1;
+            affirm filled(db, 0) = true;
+            affirm extent(origin(db)) = 1;
+            affirm frac(db) = full(db);
+            affirm at(db, 0).phase is BufferedIoPhase::Queued
+                => (at(db, 0).phase as BufferedIoPhase::Queued).job.input.bytes === (*self).inv.spec.initial;
+            affirm at(db, 0).phase is BufferedIoPhase::Queued
+                => (at(db, 0).phase as BufferedIoPhase::Queued).job.work.op === (*self).inv.spec.op;
+            affirm at(db, 0).phase is BufferedIoPhase::Discarded
+                => (at(db, 0).phase as BufferedIoPhase::Discarded).input.bytes === (*self).inv.spec.initial;
+            affirm at(db, 0).phase is BufferedIoPhase::Ready
+                => (at(db, 0).phase as BufferedIoPhase::Ready).ready.spec === (*self).inv.spec;
+        }]
+        [{}]
+    {
+        ghost nextSt = BufferedIoInvState {
+            state: 0,
+            dataBase: self.dataPtr,
+            spec: self.inv.spec,
+            dataBlk: db,
+        };
+        (ok, ghost prev) = self.tryReleaseDataBlk(ghost nextSt);
+        if ok = 1 {
+            ghost dDisc = discardEmptyBufferedIoState(prev);
+            return 0;
+        };
+        ghost leaked = extractBufferedIoDataBlk(prev);
+        dFree = freeDataSlot(self.dataPtr, ghost leaked);
+        return intrinsic::trap(102);
+    };
+
+    fn writeAndReleaseData(self: &Self, val: BufferedIoState, ghost eb: Block<BufferedIoState>) -> Int
+        [{
+            affirm base(eb) === (*self).dataPtr;
+            affirm start(eb) = 0;
+            affirm cap(eb) = 1;
+            affirm count(eb) = 0;
+            affirm filled(eb, 0) = false;
+            affirm extent(origin(eb)) = 1;
+            affirm frac(eb) = full(eb);
+            affirm val.phase is BufferedIoPhase::Queued
+                => (val.phase as BufferedIoPhase::Queued).job.input.bytes === (*self).inv.spec.initial;
+            affirm val.phase is BufferedIoPhase::Queued
+                => (val.phase as BufferedIoPhase::Queued).job.work.op === (*self).inv.spec.op;
+            affirm val.phase is BufferedIoPhase::Discarded
+                => (val.phase as BufferedIoPhase::Discarded).input.bytes === (*self).inv.spec.initial;
+            affirm val.phase is BufferedIoPhase::Ready
+                => (val.phase as BufferedIoPhase::Ready).ready.spec === (*self).inv.spec;
+        }]
+        [{}]
+    {
+        ghost db2 = Addr::write(self.dataPtr, 0, val, eb);
+        return self.releaseDataBlk(ghost db2);
+    };
+
+    fn tryTeardown(self: &Self) -> (Int, ghost BufferedIoInvState)
+        [{}]
+        [{
+            affirm return.1.dataBase === (*self).dataPtr;
+            affirm return.0 = 1 => return.1.state = 0;
+            affirm return.0 != 1 => return.1.state >= 1;
+        }]
+    {
+        ghost dep = BufferedIoInvState {
+            state: 2,
+            dataBase: self.dataPtr,
+            spec: self.inv.spec,
+            dataBlk: Block::empty(),
+        };
+        (ok, cur, ghost prev) = self.inv.cas(0, 2, dep);
+        if ok { return (1, ghost prev); };
+        return (0, ghost prev);
+    };
+};
+
+impl Drop for BufferedIoCore {
+    fn drop(self: Self) -> Int {
+        dp = self.dataPtr;
+        (ok, ghost st) = self.tryTeardown();
+        if ok = 1 {
+            ghost db = extractBufferedIoDataBlk(st);
+            return freeDataSlot(dp, ghost db);
+        };
+        ghost dDisc = discardEmptyBufferedIoState(st);
+        return 0;
+    };
+};
+
+struct BufferedIoMutex {
+    state: AtomicU32,
+    core: BufferedIoCore,
+    backend: WaitBackend,
+};
+
+linear struct BufferedIoLock {
+    owner: &BufferedIoMutex,
+    tok: MutexToken,
+    ghost eb: Block<BufferedIoState>,
+} invariant
+    [{
+        affirm base(eb) === (*owner).core.dataPtr;
+        affirm start(eb) = 0;
+        affirm cap(eb) = 1;
+        affirm count(eb) = 0;
+        affirm filled(eb, 0) = false;
+        affirm extent(origin(eb)) = 1;
+        affirm frac(eb) = full(eb);
+    }];
+
+linear struct BufferedIoGuard {
+    lock: BufferedIoLock,
+    pub value: BufferedIoState,
+};
+
+impl BufferedIoGuard {
+    fn unlock(self: Self) -> Int
+        [{
+            affirm self.value.phase is BufferedIoPhase::Queued
+                => (self.value.phase as BufferedIoPhase::Queued).job.input.bytes
+                    === (*self.lock.owner).core.inv.spec.initial;
+            affirm self.value.phase is BufferedIoPhase::Queued
+                => (self.value.phase as BufferedIoPhase::Queued).job.work.op
+                    === (*self.lock.owner).core.inv.spec.op;
+            affirm self.value.phase is BufferedIoPhase::Discarded
+                => (self.value.phase as BufferedIoPhase::Discarded).input.bytes
+                    === (*self.lock.owner).core.inv.spec.initial;
+            affirm self.value.phase is BufferedIoPhase::Ready
+                => (self.value.phase as BufferedIoPhase::Ready).ready.spec
+                    === (*self.lock.owner).core.inv.spec;
+        }]
+        [{ affirm return = 0; }]
+    {
+        BufferedIoGuard { lock: lk, value: val } = self;
+        BufferedIoLock { owner: owner, tok: tok, eb: eb } = lk;
+        dr = (*owner).core.writeAndReleaseData(val, ghost eb);
+        return unlockMutex(tok);
+    };
+};
+
+impl BufferedIoMutex {
+    fn new(value: BufferedIoState, ghost spec: BufferedIoSpec) -> Self
+        [{
+            affirm value.phase is BufferedIoPhase::Queued
+                => (value.phase as BufferedIoPhase::Queued).job.input.bytes === spec.initial;
+            affirm value.phase is BufferedIoPhase::Queued
+                => (value.phase as BufferedIoPhase::Queued).job.work.op === spec.op;
+            affirm value.phase is BufferedIoPhase::Discarded
+                => (value.phase as BufferedIoPhase::Discarded).input.bytes === spec.initial;
+            affirm value.phase is BufferedIoPhase::Ready
+                => (value.phase as BufferedIoPhase::Ready).ready.spec === spec;
+        }]
+        [{ affirm return.core.inv.spec === spec; }]
+    {
+        return Self {
+            state: AtomicU32::new(0),
+            core: BufferedIoCore::new(value, ghost spec),
+            backend: defaultBackend(),
+        };
+    };
+
+    fn lockVal(self: &Self) -> BufferedIoGuard from self
+        [{}]
+        [{
+            affirm return.lock.owner === self;
+            affirm (*return.lock.owner).core.inv.spec === (*self).core.inv.spec;
+            affirm return.value.phase is BufferedIoPhase::Queued
+                => (return.value.phase as BufferedIoPhase::Queued).job.input.bytes
+                    === (*return.lock.owner).core.inv.spec.initial;
+            affirm return.value.phase is BufferedIoPhase::Queued
+                => (return.value.phase as BufferedIoPhase::Queued).job.work.op
+                    === (*return.lock.owner).core.inv.spec.op;
+            affirm return.value.phase is BufferedIoPhase::Discarded
+                => (return.value.phase as BufferedIoPhase::Discarded).input.bytes
+                    === (*return.lock.owner).core.inv.spec.initial;
+            affirm return.value.phase is BufferedIoPhase::Ready
+                => (return.value.phase as BufferedIoPhase::Ready).ready.spec
+                    === (*return.lock.owner).core.inv.spec;
+        }] ~
+    {
+        tok = mutexLockAddr(self.state.rawAddr(), self.backend);
+        ghost db = self.core.acquireDataBlk();
+        (val, ghost eb) = Addr::take(self.core.dataPtr, 0, db);
+        lk = BufferedIoLock { owner: &*self, tok: tok, eb: eb };
+        return BufferedIoGuard { lock: lk, value: val };
+    };
+};
+
+fn runBufferedIoWork(work: BufferedIoWork, input: BufferedIoInput, ghost spec: BufferedIoSpec) -> BufferedIoResult
+    [{ affirm input.bytes === spec.initial; affirm work.op === spec.op; }]
+    [{ affirm bufferedIoSpecHolds(spec, return) = true; }] ~
+{
+    buf = input.bytes;
+    return match work.op {
+        BufferedIoOp::Read { maxBytes: maxBytes } => {
+            bytes = buf;
+            r = readSharedAt(&work.fd, work.off, &mut bytes, maxBytes);
+            done = BufferedIoResult { buffer: bytes, outcome: r };
+            ghost dH = proveBufferedIoReadHolds(&spec, &done);
+            done
+        },
+        BufferedIoOp::Write { offInBuf: offInBuf, len: len } => {
+            n = size(&buf);
+            if offInBuf > n || len > n - offInBuf {
+                doneErr = BufferedIoResult { buffer: buf, outcome: Result::Err { error: IoError::new(IoErrorKind::InvalidInput) } };
+                ghost dH = proveBufferedIoWriteHolds(&spec, &doneErr);
+                return doneErr;
+            };
+            r = writeSharedAt(&work.fd, work.off, &buf, offInBuf, len);
+            done = BufferedIoResult { buffer: buf, outcome: r };
+            ghost dH = proveBufferedIoWriteHolds(&spec, &done);
+            done
+        },
+    };
+};
+
+struct BufferedIoSender {
+    inner: Arc<BufferedIoMutex>,
+};
+
+impl Drop for BufferedIoSender {
+    fn drop(self: Self) -> Int ~ {
+        g = (*self.inner).lockVal();
+        if g.value.phase is BufferedIoPhase::Queued {
+            affirm (g.value.phase as BufferedIoPhase::Queued).job.input.bytes
+                === (*g.lock.owner).core.inv.spec.initial;
+            BufferedIoGuard { lock: lk, value: st } = g;
+            BufferedIoState { phase: phase, waker: w } = st;
+            BufferedIoJob { input: input, work: work } = (phase as BufferedIoPhase::Queued).job;
+            affirm input.bytes === (*lk.owner).core.inv.spec.initial;
+            nextPhase = BufferedIoPhase::Discarded { input: input };
+            affirm (nextPhase as BufferedIoPhase::Discarded).input.bytes === (*lk.owner).core.inv.spec.initial;
+            g2 = BufferedIoGuard {
+                lock: lk,
+                value: BufferedIoState { phase: nextPhase, waker: Option::None },
+            };
+            affirm g2.value.phase === nextPhase;
+            affirm g2.lock.owner === lk.owner;
+            dU = g2.unlock();
+            dWork = releaseOwnedBlockingValue(work);
+            return wakeOption(w);
+        };
+        dU = g.unlock();
+        return 0;
+    };
+};
+
+impl BufferedIoSender {
+    fn run(self: Self) -> Int [{}] [{}] ~ {
+        BufferedIoSender { inner: inner } = self;
+        g = (*inner).lockVal();
+        if !(g.value.phase is BufferedIoPhase::Queued) {
+            dU = g.unlock();
+            return 0;
+        };
+        ghost sp = (*inner).core.inv.spec;
+        affirm (g.value.phase as BufferedIoPhase::Queued).job.input.bytes === sp.initial;
+        affirm (g.value.phase as BufferedIoPhase::Queued).job.work.op === sp.op;
+        BufferedIoGuard { lock: lk, value: st } = g;
+        BufferedIoState { phase: phase, waker: w0 } = st;
+        gRun = BufferedIoGuard {
+            lock: lk,
+            value: BufferedIoState { phase: BufferedIoPhase::Running, waker: w0 },
+        };
+        dU = gRun.unlock();
+        BufferedIoJob { input: input, work: work } = (phase as BufferedIoPhase::Queued).job;
+        ghost spDone = (*inner).core.inv.spec;
+        result = runBufferedIoWork(work, input, ghost sp);
+        readyPhase = BufferedIoPhase::Ready { ready: BufferedIoReady { result: result, spec: spDone } };
+
+        done = (*inner).lockVal();
+        if done.value.phase is BufferedIoPhase::Running {
+            BufferedIoGuard { lock: lk2, value: st2 } = done;
+            BufferedIoState { phase: ignoredPhase, waker: w } = st2;
+            affirm (readyPhase as BufferedIoPhase::Ready).ready.spec === (*lk2.owner).core.inv.spec;
+            gDone = BufferedIoGuard {
+                lock: lk2,
+                value: BufferedIoState { phase: readyPhase, waker: Option::None },
+            };
+            affirm gDone.value.phase === readyPhase;
+            affirm gDone.lock.owner === lk2.owner;
+            dU2 = gDone.unlock();
+            return wakeOption(w);
+        };
+        dU2 = done.unlock();
+        return releaseOwnedBlockingValue(readyPhase);
+    };
+};
+
+fn reconcileBufferedIo(inner: &BufferedIoMutex, er: Result<Int, PoolError>) -> Int [{}] [{}] ~ {
+    if er is Result::Ok { return 0; };
+    error = (er as Result::Err).error;
+    g = inner.lockVal();
+    ghost sp = (*inner).core.inv.spec;
+    if g.value.phase is BufferedIoPhase::Queued {
+        affirm (g.value.phase as BufferedIoPhase::Queued).job.input.bytes === sp.initial;
+        BufferedIoGuard { lock: lk, value: st } = g;
+        BufferedIoState { phase: phase, waker: w0 } = st;
+        BufferedIoJob { input: input, work: work } = (phase as BufferedIoPhase::Queued).job;
+        out = BufferedIoResult { buffer: input.bytes, outcome: Result::Err { error: mapPoolIoErr(error) } };
+        ghost dH = proveBufferedIoErrHolds(&sp, &out);
+        readyPhase = BufferedIoPhase::Ready { ready: BufferedIoReady { result: out, spec: sp } };
+        affirm (readyPhase as BufferedIoPhase::Ready).ready.spec === (*lk.owner).core.inv.spec;
+        g2 = BufferedIoGuard {
+            lock: lk,
+            value: BufferedIoState { phase: readyPhase, waker: w0 },
+        };
+        affirm g2.value.phase === readyPhase;
+        affirm g2.lock.owner === lk.owner;
+        dU = g2.unlock();
+        return releaseOwnedBlockingValue(work);
+    };
+    if g.value.phase is BufferedIoPhase::Discarded {
+        affirm (g.value.phase as BufferedIoPhase::Discarded).input.bytes === sp.initial;
+        BufferedIoGuard { lock: lk, value: st } = g;
+        BufferedIoState { phase: phase, waker: w0 } = st;
+        input = (phase as BufferedIoPhase::Discarded).input;
+        out = BufferedIoResult { buffer: input.bytes, outcome: Result::Err { error: mapPoolIoErr(error) } };
+        ghost dH = proveBufferedIoErrHolds(&sp, &out);
+        readyPhase = BufferedIoPhase::Ready { ready: BufferedIoReady { result: out, spec: sp } };
+        affirm (readyPhase as BufferedIoPhase::Ready).ready.spec === (*lk.owner).core.inv.spec;
+        g2 = BufferedIoGuard {
+            lock: lk,
+            value: BufferedIoState { phase: readyPhase, waker: w0 },
+        };
+        affirm g2.value.phase === readyPhase;
+        affirm g2.lock.owner === lk.owner;
+        dU = g2.unlock();
+        return 0;
+    };
+    dU = g.unlock();
+    return 0;
+};
+
+struct BufferedIoHandle {
+    inner: Arc<BufferedIoMutex>,
+    ghost spec: BufferedIoSpec,
+} invariant
+    [{ affirm at(inner.dataBlk, 0).core.inv.spec === spec; }];
+
+struct BufferedIoFuture {
+    inner: Option<BufferedIoHandle>,
+    ghost spec: BufferedIoSpec,
+} invariant
+    [{ affirm inner is Option::Some => (inner as Option::Some).value.spec === spec; }];
+
+impl Drop for BufferedIoFuture {
+    fn drop(self: Self) -> Int ~ {
+        if self.inner is Option::Some {
+            g = (*((self.inner as Option::Some).value.inner)).lockVal();
+            BufferedIoGuard { lock: lk, value: st } = g;
+            BufferedIoState { phase: phase, waker: w } = st;
+            g2 = BufferedIoGuard {
+                lock: lk,
+                value: BufferedIoState { phase: BufferedIoPhase::Gone, waker: Option::None },
+            };
+            dU = g2.unlock();
+            dPhase = releaseOwnedBlockingValue(phase);
+            dW = releaseOwnedBlockingValue(w);
+        };
+        return 0;
+    };
+};
+
+impl Future for BufferedIoFuture {
+    type Output = BufferedIoResult;
+    type Spec = BufferedIoSpec;
+    ghost fn spec(self: &Self) -> Option<BufferedIoSpec>
+        [{}]
+        [{ affirm return === Option::Some { value: self.spec }; }]
+    {
+        return Option::Some { value: self.spec };
+    };
+    fn poll(self: &mut Self, cx: &mut Context) -> Poll<BufferedIoResult> writes(self, cx)
+        [{}]
+        [{
+            affirm Future::spec(*self) === old(Future::spec(*self));
+            affirm return is Poll::Ready
+                => Future::spec(*self) is Option::Some
+                => SpecPred::holds((Future::spec(*self) as Option::Some).value, (return as Poll::Ready).value)
+                    = true;
+        }] ~
+    {
+        if self.inner is Option::None { return Poll::Pending; };
+        proposed = cx.cloneWaker();
+        innerOpt = mem::replace(&mut self.inner, Option::None);
+        match innerOpt {
+            Option::Some { value: handle } => {
+                BufferedIoHandle { inner: inner, spec: hsp } = handle;
+                g = (*inner).lockVal();
+                if g.value.phase is BufferedIoPhase::Ready {
+                    affirm (g.value.phase as BufferedIoPhase::Ready).ready.spec === (*self).spec;
+                    BufferedIoGuard { lock: lk, value: st } = g;
+                    BufferedIoState { phase: phase, waker: w } = st;
+                    g2 = BufferedIoGuard {
+                        lock: lk,
+                        value: BufferedIoState { phase: BufferedIoPhase::Gone, waker: Option::None },
+                    };
+                    dU = g2.unlock();
+                    BufferedIoReady { result: res, spec: rSpec } = (phase as BufferedIoPhase::Ready).ready;
+                    ghost dS = proveBufferedIoSpecPred(&(*self).spec, &res);
+                    return Poll::Ready { value: res };
+                };
+                if g.value.phase is BufferedIoPhase::Discarded {
+                    affirm (g.value.phase as BufferedIoPhase::Discarded).input.bytes === (*self).spec.initial;
+                    BufferedIoGuard { lock: lk, value: st } = g;
+                    BufferedIoState { phase: phase, waker: w } = st;
+                    g2 = BufferedIoGuard {
+                        lock: lk,
+                        value: BufferedIoState { phase: BufferedIoPhase::Gone, waker: Option::None },
+                    };
+                    dU = g2.unlock();
+                    input = (phase as BufferedIoPhase::Discarded).input;
+                    out = BufferedIoResult {
+                        buffer: input.bytes,
+                        outcome: Result::Err { error: mapPoolIoErr(PoolError::Shutdown) },
+                    };
+                    ghost dH = proveBufferedIoErrHolds(&(*self).spec, &out);
+                    ghost dS = proveBufferedIoSpecPred(&(*self).spec, &out);
+                    return Poll::Ready { value: out };
+                };
+                displaced = mem::replace(&mut g.value.waker, Option::Some { value: proposed });
+                dU = g.unlock();
+                self.inner = Option::Some { value: BufferedIoHandle { inner: inner, spec: hsp } };
+            },
+            Option::None => { },
+        };
+        return Poll::Pending;
+    };
+};
+
+fn spawnBufferedIoWith<'a>(
+    pool: OwnedBlockingPool<'a>,
+    fd: SharedFd,
+    off: Int,
+    buf: List<Byte, System>,
+    op: BufferedIoOp
+) -> BufferedIoFuture
+    [{
+        affirm off >= 0;
+        affirm op is BufferedIoOp::Read => (op as BufferedIoOp::Read).maxBytes >= 0;
+        affirm op is BufferedIoOp::Write => (op as BufferedIoOp::Write).offInBuf >= 0;
+        affirm op is BufferedIoOp::Write => (op as BufferedIoOp::Write).len >= 0;
+        affirm op is BufferedIoOp::Write => (op as BufferedIoOp::Write).offInBuf <= size(buf);
+        affirm op is BufferedIoOp::Write
+            => (op as BufferedIoOp::Write).len <= size(buf) - (op as BufferedIoOp::Write).offInBuf;
+    }]
+    [{ affirm Future::spec(return) === Option::Some { value: BufferedIoSpec { initial: buf, op: op } }; }] ~
+{
+    ghost sp = snapshotBufferedIoSpec(&buf, op);
+    work = BufferedIoWork { fd: fd, off: off, op: op };
+    inner = Arc::new(BufferedIoMutex::new(BufferedIoState {
+        phase: BufferedIoPhase::Queued { job: BufferedIoJob { input: BufferedIoInput { bytes: buf }, work: work } },
+        waker: Option::None,
+    }, ghost sp));
+    sender = BufferedIoSender { inner: inner.clone() };
+    let task: ClosureOnce<fn() -> Int> = move fn(self) -> Int ~ {
+        return sender.run();
+    };
+    er = executeOnOwnedBlockingPool(pool, task);
+    d = reconcileBufferedIo(&*inner, er);
+    return BufferedIoFuture {
+        inner: Option::Some { value: BufferedIoHandle { inner: inner, spec: sp } },
+        spec: sp,
     };
 };
 
@@ -265,7 +1241,14 @@ fn readSharedAt(guard: &SharedFd, off: Int, dst: &mut List<Byte>, maxBytes: Int)
         affirm return is Result::Ok => size(*dst) = old(size(*dst)) + (return as Result::Ok).value;
         affirm return is Result::Err => size(*dst) = old(size(*dst));
         affirm size(*dst) >= old(size(*dst));
+        affirm maxBytes <= listCap(old(*dst)) - old(size(*dst))
+            => listAddr(*dst) = listAddr(old(*dst));
+        affirm maxBytes <= listCap(old(*dst)) - old(size(*dst))
+            => origin(*listBlock(*dst)) = origin(*listBlock(old(*dst)));
+        affirm maxBytes <= listCap(old(*dst)) - old(size(*dst))
+            => listCap(*dst) = listCap(old(*dst));
         affirm forall j in 0..old(size(*dst)): listGet(*dst, j) === old(listGet(*dst, j));
+        affirm forall j in 0..old(size(*dst)): at(*listBlock(*dst), j) === at(*listBlock(old(*dst)), j);
     }] ~ {
     fd = guard.fd();
     cur = mem::replace(dst, []);
@@ -613,20 +1596,36 @@ fn asyncReadAtOn<P: ThreadPool>(pool: &P, fd: SharedFd, off: Int, maxBytes: Int)
 
 fn asyncReadAtBufOn(pool: &FixedThreadPool, fd: SharedFd, off: Int, buf: List<Byte, System>, maxBytes: Int) -> BufferedIoFuture
     [{ affirm off >= 0; affirm maxBytes >= 0; }]
-    [{}] ~
+    [{
+        affirm Future::spec(return) === Option::Some {
+            value: BufferedIoSpec { initial: buf, op: BufferedIoOp::Read { maxBytes: maxBytes } },
+        };
+    }] ~
 {
-    work = BufferedIoWork { fd: fd, off: off, op: BufferedIoOp::Read { maxBytes: maxBytes } };
-    inner = spawnBlockingOwnedOnFixed(pool, BufferedIoInput { bytes: buf }, work);
-    return BufferedIoFuture { inner: inner };
+    return spawnBufferedIoWith(
+        OwnedBlockingPool::Fixed { pool: &*pool },
+        fd,
+        off,
+        buf,
+        BufferedIoOp::Read { maxBytes: maxBytes }
+    );
 };
 
 fn asyncReadAtBufOnInline(pool: &InlinePool, fd: SharedFd, off: Int, buf: List<Byte, System>, maxBytes: Int) -> BufferedIoFuture
     [{ affirm off >= 0; affirm maxBytes >= 0; }]
-    [{}] ~
+    [{
+        affirm Future::spec(return) === Option::Some {
+            value: BufferedIoSpec { initial: buf, op: BufferedIoOp::Read { maxBytes: maxBytes } },
+        };
+    }] ~
 {
-    work = BufferedIoWork { fd: fd, off: off, op: BufferedIoOp::Read { maxBytes: maxBytes } };
-    inner = spawnBlockingOwnedInline(pool, BufferedIoInput { bytes: buf }, work);
-    return BufferedIoFuture { inner: inner };
+    return spawnBufferedIoWith(
+        OwnedBlockingPool::Inline { pool: &*pool },
+        fd,
+        off,
+        buf,
+        BufferedIoOp::Read { maxBytes: maxBytes }
+    );
 };
 
 fn asyncWriteAtOn<P: ThreadPool>(pool: &P, fd: SharedFd, off: Int, data: List<Byte>) -> AsyncIoFuture<Int>
@@ -649,11 +1648,19 @@ fn asyncWriteAtBufOn(pool: &FixedThreadPool, fd: SharedFd, off: Int, data: List<
         affirm offInBuf <= size(data);
         affirm len <= size(data) - offInBuf;
     }]
-    [{}] ~
+    [{
+        affirm Future::spec(return) === Option::Some {
+            value: BufferedIoSpec { initial: data, op: BufferedIoOp::Write { offInBuf: offInBuf, len: len } },
+        };
+    }] ~
 {
-    work = BufferedIoWork { fd: fd, off: off, op: BufferedIoOp::Write { offInBuf: offInBuf, len: len } };
-    inner = spawnBlockingOwnedOnFixed(pool, BufferedIoInput { bytes: data }, work);
-    return BufferedIoFuture { inner: inner };
+    return spawnBufferedIoWith(
+        OwnedBlockingPool::Fixed { pool: &*pool },
+        fd,
+        off,
+        data,
+        BufferedIoOp::Write { offInBuf: offInBuf, len: len }
+    );
 };
 
 fn asyncWriteAtBufOnInline(pool: &InlinePool, fd: SharedFd, off: Int, data: List<Byte, System>, offInBuf: Int, len: Int) -> BufferedIoFuture
@@ -664,11 +1671,19 @@ fn asyncWriteAtBufOnInline(pool: &InlinePool, fd: SharedFd, off: Int, data: List
         affirm offInBuf <= size(data);
         affirm len <= size(data) - offInBuf;
     }]
-    [{}] ~
+    [{
+        affirm Future::spec(return) === Option::Some {
+            value: BufferedIoSpec { initial: data, op: BufferedIoOp::Write { offInBuf: offInBuf, len: len } },
+        };
+    }] ~
 {
-    work = BufferedIoWork { fd: fd, off: off, op: BufferedIoOp::Write { offInBuf: offInBuf, len: len } };
-    inner = spawnBlockingOwnedInline(pool, BufferedIoInput { bytes: data }, work);
-    return BufferedIoFuture { inner: inner };
+    return spawnBufferedIoWith(
+        OwnedBlockingPool::Inline { pool: &*pool },
+        fd,
+        off,
+        data,
+        BufferedIoOp::Write { offInBuf: offInBuf, len: len }
+    );
 };
 
 fn asyncAppendWriteOn<P: ThreadPool>(pool: &P, fd: SharedFd, data: List<Byte>) -> AsyncIoFuture<Int>
@@ -728,12 +1743,20 @@ fn asyncReadAtDefault(f: &AsyncFile, off: Int, maxBytes: Int) -> AsyncIoFuture<L
 };
 fn asyncReadAtBufDefault(f: &AsyncFile, off: Int, buf: List<Byte, System>, maxBytes: Int) -> BufferedIoFuture
     [{ affirm off >= 0; affirm maxBytes >= 0; }]
-    [{}] ~
+    [{
+        affirm Future::spec(return) === Option::Some {
+            value: BufferedIoSpec { initial: buf, op: BufferedIoOp::Read { maxBytes: maxBytes } },
+        };
+    }] ~
 {
     p = ioThreadPool();
-    work = BufferedIoWork { fd: f.sfd.share(), off: off, op: BufferedIoOp::Read { maxBytes: maxBytes } };
-    inner = spawnBlockingOwned(&p, BufferedIoInput { bytes: buf }, work);
-    return BufferedIoFuture { inner: inner };
+    return spawnBufferedIoWith(
+        OwnedBlockingPool::Default { pool: &p },
+        f.sfd.share(),
+        off,
+        buf,
+        BufferedIoOp::Read { maxBytes: maxBytes }
+    );
 };
 fn asyncWriteAtDefault(f: &AsyncFile, off: Int, data: List<Byte>) -> AsyncIoFuture<Int>
     [{ affirm off >= 0; }]
@@ -749,12 +1772,20 @@ fn asyncWriteAtBufDefault(f: &AsyncFile, off: Int, data: List<Byte, System>, off
         affirm offInBuf <= size(data);
         affirm len <= size(data) - offInBuf;
     }]
-    [{}] ~
+    [{
+        affirm Future::spec(return) === Option::Some {
+            value: BufferedIoSpec { initial: data, op: BufferedIoOp::Write { offInBuf: offInBuf, len: len } },
+        };
+    }] ~
 {
     p = ioThreadPool();
-    work = BufferedIoWork { fd: f.sfd.share(), off: off, op: BufferedIoOp::Write { offInBuf: offInBuf, len: len } };
-    inner = spawnBlockingOwned(&p, BufferedIoInput { bytes: data }, work);
-    return BufferedIoFuture { inner: inner };
+    return spawnBufferedIoWith(
+        OwnedBlockingPool::Default { pool: &p },
+        f.sfd.share(),
+        off,
+        data,
+        BufferedIoOp::Write { offInBuf: offInBuf, len: len }
+    );
 };
 fn asyncAppendWriteDefault(f: &AsyncFile, data: List<Byte>) -> AsyncIoFuture<Int> [{}] [{}] ~ {
     p = ioThreadPool();
@@ -779,6 +1810,27 @@ fn asyncFileMetadataDefault(f: &AsyncFile) -> AsyncIoFuture<Metadata> [{}] [{}] 
     return asyncFileMetadataOn(&p, f.sfd.share());
 };
 
+// ---------------- AsyncFileStream (sequential AsyncRead + AsyncWrite over AsyncFile) ----------------
+//
+// - Advances `offset` ONLY on Poll::Ready(Ok(n)) so select2 cancellation never silently loses bytes.
+// - Uses sysWrite when `appendMode = true` (Linux pwrite(2) ignores offset on O_APPEND files).
+// - Preserves leftover bytes in `leftover` if re-polled with a smaller `maxBytes` after Pending.
+
+struct AsyncFileStream {
+    file: AsyncFile,
+    offset: Int,
+    appendMode: Bool,
+    leftover: List<Byte>,
+    leftoverPos: Int,
+    readFut: Option<AsyncIoFuture<List<Byte>>>,
+    writeFut: Option<AsyncIoFuture<Int>>,
+} invariant
+    [{
+        affirm offset >= 0;
+        affirm leftoverPos >= 0;
+        affirm leftoverPos <= size(leftover);
+    }];
+
 impl AsyncFile {
     fn open(path: String) -> AsyncIoFuture<AsyncFile> [{}] [{}] ~ { return asyncOpenDefault(path); };
     fn create(path: String) -> AsyncIoFuture<AsyncFile> [{}] [{}] ~ { return asyncCreateDefault(path); };
@@ -790,7 +1842,11 @@ impl AsyncFile {
     };
     fn readAtBuf(self: &Self, off: Int, buf: List<Byte, System>, maxBytes: Int) -> BufferedIoFuture
         [{ affirm off >= 0; affirm maxBytes >= 0; }]
-        [{}] ~ {
+        [{
+            affirm Future::spec(return) === Option::Some {
+                value: BufferedIoSpec { initial: buf, op: BufferedIoOp::Read { maxBytes: maxBytes } },
+            };
+        }] ~ {
         return asyncReadAtBufDefault(self, off, buf, maxBytes);
     };
     fn writeAt(self: &Self, off: Int, data: List<Byte>) -> AsyncIoFuture<Int>
@@ -806,7 +1862,11 @@ impl AsyncFile {
             affirm offInBuf <= size(data);
             affirm len <= size(data) - offInBuf;
         }]
-        [{}] ~
+        [{
+            affirm Future::spec(return) === Option::Some {
+                value: BufferedIoSpec { initial: data, op: BufferedIoOp::Write { offInBuf: offInBuf, len: len } },
+            };
+        }] ~
     {
         return asyncWriteAtBufDefault(self, off, data, offInBuf, len);
     };
@@ -838,27 +1898,6 @@ impl AsyncFile {
         };
     };
 };
-
-// ---------------- AsyncFileStream (sequential AsyncRead + AsyncWrite over AsyncFile) ----------------
-//
-// - Advances `offset` ONLY on Poll::Ready(Ok(n)) so select2 cancellation never silently loses bytes.
-// - Uses sysWrite when `appendMode = true` (Linux pwrite(2) ignores offset on O_APPEND files).
-// - Preserves leftover bytes in `leftover` if re-polled with a smaller `maxBytes` after Pending.
-
-struct AsyncFileStream {
-    file: AsyncFile,
-    offset: Int,
-    appendMode: Bool,
-    leftover: List<Byte>,
-    leftoverPos: Int,
-    readFut: Option<AsyncIoFuture<List<Byte>>>,
-    writeFut: Option<AsyncIoFuture<Int>>,
-} invariant
-    [{
-        affirm offset >= 0;
-        affirm leftoverPos >= 0;
-        affirm leftoverPos <= size(leftover);
-    }];
 
 impl AsyncFileStream {
     fn new(file: AsyncFile) -> Self [{}] [{ affirm return.offset = 0; }] {
