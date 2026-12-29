@@ -96,10 +96,11 @@ pub async fn badLinear() -> Int {
         case('exit', 'run-exit', exit_42, b'42'),
         case('exit-message', 'run-exit', exit_msg, b'77', extra=blob('STDERR', b'assertion')),
         case('empty-output', 'run-eq', b'', b''),
-        case('write', 'run-eq', b'return "content".writeFile("x");', b'0\n'),
-        case('next-case', 'run-eq', b'return size(String::readFile("x", 10));', b'0\n'),
-        case('exit-write', 'run-exit', b'"x".writeFile("out.txt"); return intrinsic::trap(42);', b'42'),
-        case('data', 'run-eq', b'return size(String::readFile("x", 10));', b'3\n',
+        case('write', 'run-eq', b'import std::fs { writeStr }; w = writeStr("x", "content"); '
+             b'return if w is Result::Ok { 0 } else { 0 - 1 };', b'0\n'),
+        case('next-case', 'run-eq', b'import std::fs { readToString }; t = readToString("x", 10).unwrapOr(String::new()); return size(t);', b'0\n'),
+        case('exit-write', 'run-exit', b'import std::fs { writeStr }; w = writeStr("out.txt", "x"); return intrinsic::trap(42);', b'42'),
+        case('data', 'run-eq', b'import std::fs { readToString }; t = readToString("x", 10).unwrapOr(String::new()); return size(t);', b'3\n',
              extra=blob('DATA x', b'abc')),
     ]
     # Match the actual message but ask for the wrong stage, and vice versa.
