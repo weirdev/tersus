@@ -1285,6 +1285,46 @@ fn deriveCloneFn(st: St, fullName: String, typeName: &String, selfInput: Int, sh
     return buildDerivedFnAssign(st, fullName, &pNames, &pTys, selfInput, params, outProof, &bodyStmts);
 };
 
+fn dFAppProof(st: St, fnName: String, args: &List<Int>) -> St ~ {
+    st = dATerm(st, fnName);
+    fnP = st.nid;
+    dPs = emitProofs(&mut st, args);
+    xsId = st.nid;
+    dFa = emitIn(&mut st, AstNode::Proof { value: AstProof::FApp { f: fnP, xs: xsId } });
+    st.nid = dFa; return st;
+};
+fn dProjectProof(st: St, v: Int, ctor: String, fld: String) -> St ~ {
+    dCn = emitName(&mut st, ctor);
+    cnId = st.nid;
+    dFn = emitName(&mut st, fld);
+    fnId = st.nid;
+    return dBuiltinProof(st, AstBuiltin::Project { n: cnId, f: fnId }, [String::fromStr("value")], [v]);
+};
+fn deriveLinearFutureBridgeSpecFn(
+    st: St,
+    fullName: String,
+    futSpecFnName: &String,
+    selfRefTy: Int,
+    optSpecTy: Int,
+    params: &DeriveParams
+) -> St ~ {
+    dV0 = emitVar(&mut st, String::fromStr("self"));
+    callArgs = [st.nid];
+    st = dCallVar(st, futSpecFnName, &callArgs);
+    st = dReturnStmt(st, st.nid);
+    bodyStmts = [st.nid];
+    st = dATerm(st, String::fromStr("return"));
+    retP = st.nid;
+    st = dATerm(st, String::fromStr("self"));
+    spArg0 = [st.nid];
+    st = dFAppProof(st, clone(*futSpecFnName), &spArg0);
+    st = dRelProof(st, AstRel::Identity, retP, st.nid);
+    outPs = [st.nid];
+    let inPs: List<Int> = [];
+    pNames = [String::fromStr("self")];
+    pTys = [selfRefTy];
+    return buildDerivedFnAssignWithTerm(st, fullName, &pNames, &pTys, optSpecTy, params, &inPs, &outPs, &bodyStmts, true, false);
+};
 fn deriveLinearFutureBridgeFn(
     st: St,
     fullName: String,
@@ -1295,7 +1335,10 @@ fn deriveLinearFutureBridgeFn(
     outTy: Int,
     ctxRefTy: Int,
     params: &DeriveParams,
-    pollMayDiverge: Bool
+    pollMayDiverge: Bool,
+    linSpecFn: &String,
+    optSomeCtor: &String,
+    specHoldsFn: &String
 ) -> St ~ {
     st = namedTy(st, clone(*lpProto), [outTy, selfType]);
     lpRetTy = st.ty;
@@ -1333,7 +1376,7 @@ fn deriveLinearFutureBridgeFn(
     st = dCastExpr(st, &pollReady, st.nid);
     st = dFieldExpr(st, st.nid, &valNm);
     valCallArgs = [st.nid];
-    st = emitCtorValue(st, lpReady, &lpArgs, &valFlds);
+    st = emitCtorValue(st, clone(lpReady), &lpArgs, &valFlds);
     prR0 = st.nid; dR0 = emitVal(&mut st, prR0);
     prR1 = st.nid; dR1 = emitCall(&mut st, prR1, &valCallArgs);
     st = dReturnStmt(st, st.nid);
@@ -1344,13 +1387,55 @@ fn deriveLinearFutureBridgeFn(
     // 4. return LinearPoll::Pending { next: cur };
     dV5 = emitVar(&mut st, curNm);
     curCallArgs = [st.nid];
-    st = emitCtorValue(st, lpPending, &lpArgs, &nextFlds);
+    st = emitCtorValue(st, clone(lpPending), &lpArgs, &nextFlds);
     prP0 = st.nid; dP0 = emitVal(&mut st, prP0);
     prP1 = st.nid; dP1 = emitCall(&mut st, prP1, &curCallArgs);
     st = dReturnStmt(st, st.nid);
     bodyStmts.push(st.nid);
+    let inPs: List<Int> = [];
+    let outPs: List<Int> = [];
+    if size(&linSpecFn.bytes) > 0 && size(&optSomeCtor.bytes) > 0 && size(&specHoldsFn.bytes) > 0 {
+        // Clause 1: return is LinearPoll::Pending => linSpecFn((return as LinearPoll::Pending).next) === linSpecFn(self)
+        st = dATerm(st, String::fromStr("return"));
+        st = dIsProof(st, &lpPending, st.nid);
+        c1Cond = st.nid;
+        st = dATerm(st, String::fromStr("return"));
+        st = dProjectProof(st, st.nid, clone(lpPending), String::fromStr("next"));
+        c1A = [st.nid];
+        st = dFAppProof(st, clone(*linSpecFn), &c1A);
+        c1Lhs = st.nid;
+        st = dATerm(st, String::fromStr("self"));
+        c1B = [st.nid];
+        st = dFAppProof(st, clone(*linSpecFn), &c1B);
+        st = dRelProof(st, AstRel::Identity, c1Lhs, st.nid);
+        st = dImpliesProof(st, c1Cond, st.nid);
+        outPs.push(st.nid);
+        // Clause 2: return is LinearPoll::Ready => linSpecFn(self) is Option::Some => specHoldsFn((linSpecFn(self) as Option::Some).value, (return as LinearPoll::Ready).value) = true
+        st = dATerm(st, String::fromStr("return"));
+        st = dIsProof(st, &lpReady, st.nid);
+        c2OuterCond = st.nid;
+        st = dATerm(st, String::fromStr("self"));
+        c2S1 = [st.nid];
+        st = dFAppProof(st, clone(*linSpecFn), &c2S1);
+        st = dIsProof(st, optSomeCtor, st.nid);
+        c2InnerCond = st.nid;
+        st = dATerm(st, String::fromStr("self"));
+        c2S2 = [st.nid];
+        st = dFAppProof(st, clone(*linSpecFn), &c2S2);
+        st = dProjectProof(st, st.nid, clone(*optSomeCtor), String::fromStr("value"));
+        c2SpecVal = st.nid;
+        st = dATerm(st, String::fromStr("return"));
+        st = dProjectProof(st, st.nid, clone(lpReady), String::fromStr("value"));
+        c2H = [c2SpecVal, st.nid];
+        st = dFAppProof(st, clone(*specHoldsFn), &c2H);
+        c2Holds = st.nid;
+        st = dBoolProof(st, true);
+        st = dRelProof(st, AstRel::Eq, c2Holds, st.nid);
+        st = dImpliesProof(st, c2InnerCond, st.nid);
+        st = dImpliesProof(st, c2OuterCond, st.nid);
+        outPs.push(st.nid);
+    };
     pNames = [String::fromStr("self"), String::fromStr("cx")];
     pTys = [selfType, ctxRefTy];
-    let noPsBr: List<Int> = [];
-    return buildDerivedFnAssignWithTerm(st, fullName, &pNames, &pTys, lpRetTy, params, &noPsBr, &noPsBr, &bodyStmts, false, pollMayDiverge);
+    return buildDerivedFnAssignWithTerm(st, fullName, &pNames, &pTys, lpRetTy, params, &inPs, &outPs, &bodyStmts, false, pollMayDiverge);
 };
