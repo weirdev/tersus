@@ -1,10 +1,10 @@
-// Cooperative async combinators: yieldNow, join2, and select2.
+// Cooperative async combinators: yieldNow, map, join2, and select2.
 
 import std::core::types { Option };
 import std::core::ownership { Clone, Copy, Drop };
 import std::eq::eq { Eq };
-import std::task::task { Poll, Context };
-import std::future::future { Future };
+import std::task::task { Poll, LinearPoll, Context };
+import std::future::future { Future, LinearFuture, SpecPred };
 
 // ---- YieldNow ----
 
@@ -29,93 +29,241 @@ impl Future for YieldNow {
     };
 };
 
+// ---- Map ----
+
+// Transforms a linear or affine future's output with a consuming callback `G`.
+// Retains `G` until `F` resolves, then transfers the output into `G` once.
+// Droppable iff `F: Drop` and `G: Drop`.
+struct Map<F: LinearFuture + ?Drop, G: Fn(self, F::Output) -> Out + ?Drop, Out: ?Drop> {
+    fut: F,
+    cb: G,
+};
+
+fn mapFuture<F: LinearFuture + ?Drop, G: Fn(self, F::Output) -> Out + ?Drop, Out: ?Drop>(f: F, g: G) -> Map<F, G, Out> [{ }] [{ }] {
+    return Map<F, G, Out> { fut: f, cb: g };
+};
+
+impl<F: LinearFuture + ?Drop, G: Fn(self, F::Output) -> Out + ?Drop, Out: ?Drop> LinearFuture for Map<F, G, Out> {
+    type Output = Out;
+    fn pollLinear(self: Self, cx: &Context) -> LinearPoll<Out, Self> [{ }] [{ }] {
+        fut = self.fut;
+        cb = self.cb;
+        return match fut.pollLinear(cx) {
+            LinearPoll::Ready { value: v } => LinearPoll::Ready { value: cb(v) },
+            LinearPoll::Pending { next: nf } => LinearPoll::Pending { next: Map<F, G, Out> { fut: nf, cb: cb } },
+        };
+    };
+};
+
 // ---- Join2 ----
 
-// Drives two futures concurrently on the same task until both resolve, dropping each
-// inner future as soon as it finishes so held resources release promptly.
-// Temporary `Output: Drop` bounds hold until Phase 3 linear combinators replace buffered Drop.
-struct Join2<FA: Future, FB: Future> where FA::Output: Drop, FB::Output: Drop {
-    futA: Option<FA>,
-    futB: Option<FB>,
-    outA: Option<FA::Output>,
-    outB: Option<FB::Output>,
+// Composed non-owning witness for `Join2<FA, FB>` combining both children's `SpecPred` contracts in tuple order.
+ghost struct Join2Spec<FA: LinearFuture + ?Drop, FB: LinearFuture + ?Drop> {
+    pub a: Option<FA::Spec>,
+    pub b: Option<FB::Spec>,
+};
+
+impl<FA: LinearFuture + ?Drop, FB: LinearFuture + ?Drop> SpecPred<(FA::Output, FB::Output)> for Join2Spec<FA, FB> {
+    ghost fn holds(self: &Self, out: &(FA::Output, FB::Output)) -> Bool [{ }] [{
+        affirm return = true => self.a is Option::Some => SpecPred::holds((self.a as Option::Some).value, out.0) = true;
+        affirm return = true => self.b is Option::Some => SpecPred::holds((self.b as Option::Some).value, out.1) = true;
+        affirm self.a is Option::None => self.b is Option::None => return = true;
+        affirm self.a is Option::None => self.b is Option::Some => SpecPred::holds((self.b as Option::Some).value, out.1) = true => return = true;
+        affirm self.a is Option::Some => SpecPred::holds((self.a as Option::Some).value, out.0) = true => self.b is Option::None => return = true;
+        affirm self.a is Option::Some => SpecPred::holds((self.a as Option::Some).value, out.0) = true => self.b is Option::Some => SpecPred::holds((self.b as Option::Some).value, out.1) = true => return = true;
+    }] {
+        if self.a is Option::Some {
+            okA = SpecPred::holds(&(self.a as Option::Some).value, &out.0);
+            if okA != true { return false; };
+            if self.b is Option::Some {
+                okB = SpecPred::holds(&(self.b as Option::Some).value, &out.1);
+                if okB != true { return false; };
+                return true;
+            };
+            return true;
+        };
+        if self.b is Option::Some {
+            okB = SpecPred::holds(&(self.b as Option::Some).value, &out.1);
+            if okB != true { return false; };
+            return true;
+        };
+        return true;
+    };
+};
+
+// Exhaustive 3-state representation for `Join2`: no empty slots, no repolling of completed arms,
+// and prompt release of each finished child future.
+enum Join2State<FA: LinearFuture + ?Drop, FB: LinearFuture + ?Drop> {
+    Both { a: FA, b: FB },
+    LeftDone { outA: FA::Output, b: FB },
+    RightDone { a: FA, outB: FB::Output },
+};
+
+// Drives two linear or affine futures concurrently on the same task until both resolve,
+// releasing each inner future as soon as it finishes and preserving both children's specs
+// as erased non-owning witnesses. Droppable iff both stored states and both outputs are `Drop`.
+struct Join2<FA: LinearFuture + ?Drop, FB: LinearFuture + ?Drop> {
+    state: Join2State<FA, FB>,
     turn: Int,
+    ghost sp: Join2Spec<FA, FB>,
+} invariant [{
+    affirm state is Join2State::Both => LinearFuture::spec((state as Join2State::Both).a) === sp.a;
+    affirm state is Join2State::Both => LinearFuture::spec((state as Join2State::Both).b) === sp.b;
+    affirm state is Join2State::LeftDone => LinearFuture::spec((state as Join2State::LeftDone).b) === sp.b;
+    affirm state is Join2State::LeftDone => sp.a is Option::Some => SpecPred::holds((sp.a as Option::Some).value, (state as Join2State::LeftDone).outA) = true;
+    affirm state is Join2State::RightDone => LinearFuture::spec((state as Join2State::RightDone).a) === sp.a;
+    affirm state is Join2State::RightDone => sp.b is Option::Some => SpecPred::holds((sp.b as Option::Some).value, (state as Join2State::RightDone).outB) = true;
+}];
+
+ghost fn proveJoin2Holds<FA: LinearFuture + ?Drop, FB: LinearFuture + ?Drop>(sp: &Join2Spec<FA, FB>, out: &(FA::Output, FB::Output)) -> Int
+    [{
+        affirm sp.a is Option::Some => SpecPred::holds((sp.a as Option::Some).value, out.0) = true;
+        affirm sp.b is Option::Some => SpecPred::holds((sp.b as Option::Some).value, out.1) = true;
+    }]
+    [{
+        affirm SpecPred::holds(*sp, *out) = true;
+    }]
+{
+    if sp.a is Option::Some {
+        if sp.b is Option::Some {
+            return 0;
+        };
+        return 0;
+    };
+    if sp.b is Option::Some {
+        return 0;
+    };
+    return 0;
 };
 
-fn join2<FA: Future, FB: Future>(a: FA, b: FB) -> Join2<FA, FB> [{ }] [{ }] where FA::Output: Drop, FB::Output: Drop {
+ghost fn captureJoin2Spec<FA: LinearFuture + ?Drop, FB: LinearFuture + ?Drop>(a: &FA, b: &FB) -> Join2Spec<FA, FB> [{ }] [{
+    affirm return.a === LinearFuture::spec(*a);
+    affirm return.b === LinearFuture::spec(*b);
+}] {
+    return Join2Spec<FA, FB> { a: LinearFuture::spec(a), b: LinearFuture::spec(b) };
+};
+
+fn join2<FA: LinearFuture + ?Drop, FB: LinearFuture + ?Drop>(a: FA, b: FB) -> Join2<FA, FB> [{ }] [{
+    affirm LinearFuture::spec(return) === Option::Some { value: Join2Spec<FA, FB> { a: LinearFuture::spec(a), b: LinearFuture::spec(b) } };
+}] {
+    ghost sp = captureJoin2Spec(&a, &b);
     return Join2<FA, FB> {
-        futA: Option::Some { value: a },
-        futB: Option::Some { value: b },
-        outA: Option::None,
-        outB: Option::None,
+        state: Join2State::Both { a: a, b: b },
         turn: 0,
+        sp: sp,
     };
 };
 
-fn pollJoinArmA<FA: Future, FB: Future>(st: &mut Join2<FA, FB>, cx: &Context) -> Int [{ }] [{ }] where FA::Output: Drop, FB::Output: Drop {
-    aOpt = mem::replace(&mut (*st).futA, Option::None);
-    match aOpt {
-        Option::Some { value: fa } => {
-            f = fa;
-            rf = &mut f;
-            match rf.poll(cx) {
-                Poll::Ready { value: v } => {
-                    (*st).outA = Option::Some { value: v };
-                },
-                Poll::Pending => {
-                    (*st).futA = Option::Some { value: f };
-                },
-            };
-        },
-        Option::None => { },
-    };
-    return 0;
-};
-
-fn pollJoinArmB<FA: Future, FB: Future>(st: &mut Join2<FA, FB>, cx: &Context) -> Int [{ }] [{ }] where FA::Output: Drop, FB::Output: Drop {
-    bOpt = mem::replace(&mut (*st).futB, Option::None);
-    match bOpt {
-        Option::Some { value: fb } => {
-            f = fb;
-            rf = &mut f;
-            match rf.poll(cx) {
-                Poll::Ready { value: v } => {
-                    (*st).outB = Option::Some { value: v };
-                },
-                Poll::Pending => {
-                    (*st).futB = Option::Some { value: f };
-                },
-            };
-        },
-        Option::None => { },
-    };
-    return 0;
-};
-
-impl<FA: Future, FB: Future> Future for Join2<FA, FB> where FA::Output: Drop, FB::Output: Drop {
+impl<FA: LinearFuture + ?Drop, FB: LinearFuture + ?Drop> LinearFuture for Join2<FA, FB> {
     type Output = (FA::Output, FB::Output);
-    fn poll(self: &mut Self, cx: &Context) -> Poll<(FA::Output, FB::Output)> [{ }] [{ }] {
-        firstA = (*self).turn % 2 = 0;
-        (*self).turn = (*self).turn + 1;
-        if firstA {
-            d1 = pollJoinArmA(&mut *self, cx);
-            d2 = pollJoinArmB(&mut *self, cx);
-        } else {
-            d1 = pollJoinArmB(&mut *self, cx);
-            d2 = pollJoinArmA(&mut *self, cx);
+    type Spec = Join2Spec<FA, FB>;
+    ghost fn spec(self: &Self) -> Option<Join2Spec<FA, FB>> [{ }] [{
+        affirm return === Option::Some { value: self.sp };
+    }] {
+        return Option::Some { value: self.sp };
+    };
+    fn pollLinear(self: Self, cx: &Context) -> LinearPoll<(FA::Output, FB::Output), Self> [{ }] [{
+        affirm return is LinearPoll::Pending => LinearFuture::spec((return as LinearPoll::Pending).next) === LinearFuture::spec(self);
+        affirm return is LinearPoll::Ready => LinearFuture::spec(self) is Option::Some => SpecPred::holds((LinearFuture::spec(self) as Option::Some).value, (return as LinearPoll::Ready).value) = true;
+    }] {
+        firstA = self.turn % 2 = 0;
+        nextTurn = self.turn + 1;
+        ghost sp = self.sp;
+        match self.state {
+            Join2State::Both { a: fa, b: fb } => {
+                if firstA {
+                    match fa.pollLinear(cx) {
+                        LinearPoll::Ready { value: va } => {
+                            match fb.pollLinear(cx) {
+                                LinearPoll::Ready { value: vb } => {
+                                    out = (va, vb);
+                                    ghost dH = proveJoin2Holds(&sp, &out);
+                                    return LinearPoll::Ready { value: out };
+                                },
+                                LinearPoll::Pending { next: nb } => {
+                                    nxt = Join2<FA, FB> { state: Join2State::LeftDone { outA: va, b: nb }, turn: nextTurn, sp: sp };
+                                    affirm LinearFuture::spec(nxt) === LinearFuture::spec(self);
+                                    return LinearPoll::Pending { next: nxt };
+                                },
+                            };
+                        },
+                        LinearPoll::Pending { next: na } => {
+                            match fb.pollLinear(cx) {
+                                LinearPoll::Ready { value: vb } => {
+                                    nxt = Join2<FA, FB> { state: Join2State::RightDone { a: na, outB: vb }, turn: nextTurn, sp: sp };
+                                    affirm LinearFuture::spec(nxt) === LinearFuture::spec(self);
+                                    return LinearPoll::Pending { next: nxt };
+                                },
+                                LinearPoll::Pending { next: nb } => {
+                                    nxt = Join2<FA, FB> { state: Join2State::Both { a: na, b: nb }, turn: nextTurn, sp: sp };
+                                    affirm LinearFuture::spec(nxt) === LinearFuture::spec(self);
+                                    return LinearPoll::Pending { next: nxt };
+                                },
+                            };
+                        },
+                    };
+                } else {
+                    match fb.pollLinear(cx) {
+                        LinearPoll::Ready { value: vb } => {
+                            match fa.pollLinear(cx) {
+                                LinearPoll::Ready { value: va } => {
+                                    out = (va, vb);
+                                    ghost dH = proveJoin2Holds(&sp, &out);
+                                    return LinearPoll::Ready { value: out };
+                                },
+                                LinearPoll::Pending { next: na } => {
+                                    nxt = Join2<FA, FB> { state: Join2State::RightDone { a: na, outB: vb }, turn: nextTurn, sp: sp };
+                                    affirm LinearFuture::spec(nxt) === LinearFuture::spec(self);
+                                    return LinearPoll::Pending { next: nxt };
+                                },
+                            };
+                        },
+                        LinearPoll::Pending { next: nb } => {
+                            match fa.pollLinear(cx) {
+                                LinearPoll::Ready { value: va } => {
+                                    nxt = Join2<FA, FB> { state: Join2State::LeftDone { outA: va, b: nb }, turn: nextTurn, sp: sp };
+                                    affirm LinearFuture::spec(nxt) === LinearFuture::spec(self);
+                                    return LinearPoll::Pending { next: nxt };
+                                },
+                                LinearPoll::Pending { next: na } => {
+                                    nxt = Join2<FA, FB> { state: Join2State::Both { a: na, b: nb }, turn: nextTurn, sp: sp };
+                                    affirm LinearFuture::spec(nxt) === LinearFuture::spec(self);
+                                    return LinearPoll::Pending { next: nxt };
+                                },
+                            };
+                        },
+                    };
+                };
+            },
+            Join2State::LeftDone { outA: va, b: fb } => {
+                match fb.pollLinear(cx) {
+                    LinearPoll::Ready { value: vb } => {
+                        out = (va, vb);
+                        ghost dH = proveJoin2Holds(&sp, &out);
+                        return LinearPoll::Ready { value: out };
+                    },
+                    LinearPoll::Pending { next: nb } => {
+                        nxt = Join2<FA, FB> { state: Join2State::LeftDone { outA: va, b: nb }, turn: nextTurn, sp: sp };
+                        affirm LinearFuture::spec(nxt) === LinearFuture::spec(self);
+                        return LinearPoll::Pending { next: nxt };
+                    },
+                };
+            },
+            Join2State::RightDone { a: fa, outB: vb } => {
+                match fa.pollLinear(cx) {
+                    LinearPoll::Ready { value: va } => {
+                        out = (va, vb);
+                        ghost dH = proveJoin2Holds(&sp, &out);
+                        return LinearPoll::Ready { value: out };
+                    },
+                    LinearPoll::Pending { next: na } => {
+                        nxt = Join2<FA, FB> { state: Join2State::RightDone { a: na, outB: vb }, turn: nextTurn, sp: sp };
+                        affirm LinearFuture::spec(nxt) === LinearFuture::spec(self);
+                        return LinearPoll::Pending { next: nxt };
+                    },
+                };
+            },
         };
-        if (*self).outA is Option::Some && (*self).outB is Option::Some {
-            aVal = mem::replace(&mut (*self).outA, Option::None);
-            bVal = mem::replace(&mut (*self).outB, Option::None);
-            return match aVal {
-                Option::Some { value: va } => match bVal {
-                    Option::Some { value: vb } => Poll::Ready { value: (va, vb) },
-                    Option::None => Poll::Pending,
-                },
-                Option::None => Poll::Pending,
-            };
-        };
-        return Poll::Pending;
     };
 };
 
@@ -154,15 +302,16 @@ impl<A: ?Drop, B: ?Drop> Either<A, B> {
     };
 };
 
-// Races two futures fairly on the same task; as soon as one resolves, the losing future is
+// Races two droppable futures fairly on the same task; as soon as one resolves, the losing future is
 // dropped immediately (triggering its cancellation Drop before Ready is returned).
-struct Select2<FA: Future, FB: Future> {
+// Accepts both `Future` and consuming-only droppable `LinearFuture`, with `?Drop` winning outputs.
+struct Select2<FA: LinearFuture, FB: LinearFuture> {
     futA: Option<FA>,
     futB: Option<FB>,
     turn: Int,
 };
 
-fn select2<FA: Future, FB: Future>(a: FA, b: FB) -> Select2<FA, FB> [{ }] [{ }] {
+fn select2<FA: LinearFuture, FB: LinearFuture>(a: FA, b: FB) -> Select2<FA, FB> [{ }] [{ }] {
     return Select2<FA, FB> {
         futA: Option::Some { value: a },
         futB: Option::Some { value: b },
@@ -170,49 +319,41 @@ fn select2<FA: Future, FB: Future>(a: FA, b: FB) -> Select2<FA, FB> [{ }] [{ }] 
     };
 };
 
-fn pollSelectArmA<FA: Future, FB: Future>(st: &mut Select2<FA, FB>, cx: &Context) -> Poll<Either<FA::Output, FB::Output>> [{ }] [{ }] {
+fn pollSelectArmA<FA: LinearFuture, FB: LinearFuture>(st: &mut Select2<FA, FB>, cx: &Context) -> Poll<Either<FA::Output, FB::Output>> [{ }] [{ }] {
     aOpt = mem::replace(&mut (*st).futA, Option::None);
     return match aOpt {
-        Option::Some { value: fa } => {
-            f = fa;
-            rf = &mut f;
-            match rf.poll(cx) {
-                Poll::Ready { value: v } => {
-                    (*st).futB = Option::None;
-                    Poll::Ready { value: Either::Left { value: v } }
-                },
-                Poll::Pending => {
-                    (*st).futA = Option::Some { value: f };
-                    Poll::Pending
-                },
-            }
+        Option::Some { value: fa } => match fa.pollLinear(cx) {
+            LinearPoll::Ready { value: v } => {
+                (*st).futB = Option::None;
+                Poll::Ready { value: Either::Left { value: v } }
+            },
+            LinearPoll::Pending { next: nf } => {
+                (*st).futA = Option::Some { value: nf };
+                Poll::Pending
+            },
         },
         Option::None => Poll::Pending,
     };
 };
 
-fn pollSelectArmB<FA: Future, FB: Future>(st: &mut Select2<FA, FB>, cx: &Context) -> Poll<Either<FA::Output, FB::Output>> [{ }] [{ }] {
+fn pollSelectArmB<FA: LinearFuture, FB: LinearFuture>(st: &mut Select2<FA, FB>, cx: &Context) -> Poll<Either<FA::Output, FB::Output>> [{ }] [{ }] {
     bOpt = mem::replace(&mut (*st).futB, Option::None);
     return match bOpt {
-        Option::Some { value: fb } => {
-            f = fb;
-            rf = &mut f;
-            match rf.poll(cx) {
-                Poll::Ready { value: v } => {
-                    (*st).futA = Option::None;
-                    Poll::Ready { value: Either::Right { value: v } }
-                },
-                Poll::Pending => {
-                    (*st).futB = Option::Some { value: f };
-                    Poll::Pending
-                },
-            }
+        Option::Some { value: fb } => match fb.pollLinear(cx) {
+            LinearPoll::Ready { value: v } => {
+                (*st).futA = Option::None;
+                Poll::Ready { value: Either::Right { value: v } }
+            },
+            LinearPoll::Pending { next: nf } => {
+                (*st).futB = Option::Some { value: nf };
+                Poll::Pending
+            },
         },
         Option::None => Poll::Pending,
     };
 };
 
-impl<FA: Future, FB: Future> Future for Select2<FA, FB> {
+impl<FA: LinearFuture, FB: LinearFuture> Future for Select2<FA, FB> {
     type Output = Either<FA::Output, FB::Output>;
     fn poll(self: &mut Self, cx: &Context) -> Poll<Either<FA::Output, FB::Output>> [{ }] [{ }] {
         firstA = (*self).turn % 2 = 0;

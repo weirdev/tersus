@@ -1,9 +1,9 @@
 import std::core::storage { listPopValue };
 import std::core::types { Option };
-import data::ast::ast { AstBounds, AstName, AstNode, AstTypes, AstValidations, AstWherePred, AstWherePreds };
+import data::ast::ast { AstArg, AstArgs, AstBody, AstBounds, AstBuiltin, AstExpression, AstExpressions, AstName, AstNames, AstNode, AstStatement, AstStatements, AstTypes, AstValidations, AstValue, AstValues, AstWherePred, AstWherePreds };
 import data::meta::meta { Span, mirModelAttr };
 import data::defs::defs { DefEntry, FnTraitKind, ModelKind, modelKindFromWord };
-import data::codec::codec { ClosureMode, closureModeTag, catStrS, catSStr, FnContract, Token, Type, WordKind, IntKind, wordKindFromName, wordKindSigned, wordKindName, wordKindTag, wordKindFromTag, wordKindToIntKind, wordSpecName, primitiveFromName, catStrings, countAt, fnClausesAt, namesAt, parseInt, pushIntDigits, pushQuotedBytes, renderFnClauses, tokenize, boxedClosureKey, boxedClosureInSpan, isLifetimeParamName, isRegionParamName, regionParamBase, isInterfaceParamName, interfaceParamBase, FloatKind, floatKindFromName, floatKindIsRaw, floatKindName, floatKindTag, floatKindFromTag };
+import data::codec::codec { ClosureMode, closureModeTag, catStrS, catSStr, FnContract, GenericArg, Token, Type, WordKind, IntKind, wordKindFromName, wordKindSigned, wordKindName, wordKindTag, wordKindFromTag, wordKindToIntKind, wordSpecName, primitiveFromName, catStrings, countAt, fnClausesAt, namesAt, parseInt, pushIntDigits, pushQuotedBytes, renderFnClauses, tokenize, boxedClosureKey, boxedClosureInSpan, isInterfaceParamName, interfaceParamBase, isLifetimeParamName, isRegionParamName, regionParamBase, FloatKind, floatKindFromName, floatKindIsRaw, floatKindName, floatKindTag, floatKindFromTag };
 import elaborate::out { typeTokenText };
 import data::transfer::transfer { TransferVerdict, transferMarkerNeed };
 import elaborate::transfer { evaluateTransfer };
@@ -3152,6 +3152,115 @@ fn stateNodeIsNonEmptyList(nodes: &List<AstNode>, id: Int) -> Bool ~ {
     nd = &get(*nodes, id);
     if *nd is AstNode::Validations { return ((*nd) as AstNode::Validations).value is AstValidations::Cons; };
     if *nd is AstNode::WherePreds { return ((*nd) as AstNode::WherePreds).value is AstWherePreds::Cons; };
+    if *nd is AstNode::Bounds { return ((*nd) as AstNode::Bounds).value is AstBounds::Cons; };
+    if *nd is AstNode::Names { return ((*nd) as AstNode::Names).value is AstNames::Cons; };
+    if *nd is AstNode::Types { return ((*nd) as AstNode::Types).value is AstTypes::Cons; };
+    if *nd is AstNode::Args { return ((*nd) as AstNode::Args).value is AstArgs::Cons; };
+    if *nd is AstNode::Expressions { return ((*nd) as AstNode::Expressions).value is AstExpressions::Cons; };
+    if *nd is AstNode::Values { return ((*nd) as AstNode::Values).value is AstValues::Cons; };
+    if *nd is AstNode::Statements { return ((*nd) as AstNode::Statements).value is AstStatements::Cons; };
+    return false;
+};
+fn stateIsSelfType(ty: &Type) -> Bool ~ {
+    if *ty is Type::TParam { return ((*ty) as Type::TParam).name.eqStr("Self"); };
+    if *ty is Type::TNamed {
+        tn = (*ty) as Type::TNamed;
+        return tn.base.eqStr("Self") && size(&tn.args) = 0;
+    };
+    return false;
+};
+fn stateIsSelfAssocType<'a>(ty: &Type, assoc: Str<'a>) -> Bool ~ {
+    if !(*ty is Type::TProj) { return false; };
+    tp = (*ty) as Type::TProj;
+    return tp.assoc.eqStr(assoc) && size(&tp.traitArgs) = 0 && size(&tp.assocArgs) = 0 && stateIsSelfType(&*tp.selfTy);
+};
+fn stateSpecBodyReturnsNone(nodes: &List<AstNode>, bodyId: Int, optBase: &String) -> Bool ~ {
+    cur = bodyId;
+    while cur >= 0 && cur < size(nodes) [{ }] ~ {
+        cnd = &get(*nodes, cur);
+        if !(*cnd is AstNode::Statements) || !(((*cnd) as AstNode::Statements).value is AstStatements::Cons) { return false; };
+        sc = ((*cnd) as AstNode::Statements).value as AstStatements::Cons;
+        if sc.head < 0 || sc.head >= size(nodes) { return false; };
+        snd = &get(*nodes, sc.head);
+        if !(*snd is AstNode::Statement) { return false; };
+        sv = &((*snd) as AstNode::Statement).value;
+        if *sv is AstStatement::Mark {
+            cur = sc.tail;
+        } else if *sv is AstStatement::Return {
+            // Must be the sole non-Mark statement in the default body.
+            tailCur = sc.tail;
+            while tailCur >= 0 && tailCur < size(nodes) [{ }] ~ {
+                tnd = &get(*nodes, tailCur);
+                if !(*tnd is AstNode::Statements) || !(((*tnd) as AstNode::Statements).value is AstStatements::Cons) {
+                    tailCur = 0 - 1;
+                } else {
+                    tc = ((*tnd) as AstNode::Statements).value as AstStatements::Cons;
+                    if tc.head < 0 || tc.head >= size(nodes) { return false; };
+                    th = &get(*nodes, tc.head);
+                    if !(*th is AstNode::Statement) || !(((*th) as AstNode::Statement).value is AstStatement::Mark) { return false; };
+                    tailCur = tc.tail;
+                };
+            };
+            retE = ((*sv) as AstStatement::Return).e;
+            if retE < 0 || retE >= size(nodes) { return false; };
+            endN = &get(*nodes, retE);
+            if !(*endN is AstNode::Expression) { return false; };
+            ev = &((*endN) as AstNode::Expression).value;
+            candNm = String::new();
+            if *ev is AstExpression::Var {
+                candNm = stateNameText(nodes, ((*ev) as AstExpression::Var).n);
+            } else if *ev is AstExpression::Val {
+                vid = ((*ev) as AstExpression::Val).v;
+                if vid >= 0 && vid < size(nodes) {
+                    vnd = &get(*nodes, vid);
+                    if *vnd is AstNode::Value && ((*vnd) as AstNode::Value).value is AstValue::VData {
+                        vd = ((*vnd) as AstNode::Value).value as AstValue::VData;
+                        if !stateNodeIsNonEmptyList(nodes, vd.xs) {
+                            candNm = stateNameText(nodes, vd.n);
+                        };
+                    };
+                };
+            } else if *ev is AstExpression::F {
+                fc = (*ev) as AstExpression::F;
+                if !stateNodeIsNonEmptyList(nodes, fc.xs) && fc.f >= 0 && fc.f < size(nodes) {
+                    fnd = &get(*nodes, fc.f);
+                    if *fnd is AstNode::Expression {
+                        fev = &((*fnd) as AstNode::Expression).value;
+                        if *fev is AstExpression::Var {
+                            candNm = stateNameText(nodes, ((*fev) as AstExpression::Var).n);
+                        } else if *fev is AstExpression::Val {
+                            bvid = ((*fev) as AstExpression::Val).v;
+                            if bvid >= 0 && bvid < size(nodes) {
+                                bvnd = &get(*nodes, bvid);
+                                if *bvnd is AstNode::Value && ((*bvnd) as AstNode::Value).value is AstValue::VFunct {
+                                    bbodyId = (((*bvnd) as AstNode::Value).value as AstValue::VFunct).body;
+                                    if bbodyId >= 0 && bbodyId < size(nodes) {
+                                        bbnd = &get(*nodes, bbodyId);
+                                        if *bbnd is AstNode::Body && ((*bbnd) as AstNode::Body).value is AstBody::BuiltinFunct {
+                                            bid = (((*bbnd) as AstNode::Body).value as AstBody::BuiltinFunct).b;
+                                            if bid >= 0 && bid < size(nodes) {
+                                                bnd = &get(*nodes, bid);
+                                                if *bnd is AstNode::Builtin && ((*bnd) as AstNode::Builtin).value is AstBuiltin::Ctor {
+                                                    ctorB = ((*bnd) as AstNode::Builtin).value as AstBuiltin::Ctor;
+                                                    if !stateNodeIsNonEmptyList(nodes, ctorB.fs) {
+                                                        candNm = stateNameText(nodes, ctorB.n);
+                                                    };
+                                                };
+                                            };
+                                        };
+                                    };
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+            if candNm.eqStr("Option::None") { return true; };
+            return candNm = catSStr(clone(*optBase), "::None");
+        } else {
+            return false;
+        };
+    };
     return false;
 };
 fn wherePredSpecName(nodes: &List<AstNode>, predId: Int) -> String ~ {
@@ -3161,16 +3270,39 @@ fn wherePredSpecName(nodes: &List<AstNode>, predId: Int) -> String ~ {
     tb = ((*wn) as AstNode::WherePred).value as AstWherePred::TypeBound;
     if tb.ty < 0 || tb.ty >= size(nodes) { return String::new(); };
     tnd = &get(*nodes, tb.ty);
-    if !(*tnd is AstNode::Type) || !(((*tnd) as AstNode::Type).value is Type::TProj) { return String::new(); };
-    if !((((*tnd) as AstNode::Type).value as Type::TProj).assoc.eqStr("Spec")) { return String::new(); };
+    if !(*tnd is AstNode::Type) || !stateIsSelfAssocType(&((*tnd) as AstNode::Type).value, "Spec") { return String::new(); };
     if tb.bs < 0 || tb.bs >= size(nodes) { return String::new(); };
     bnd = &get(*nodes, tb.bs);
     if !(*bnd is AstNode::Bounds) || !(((*bnd) as AstNode::Bounds).value is AstBounds::Cons) { return String::new(); };
     bcons = ((*bnd) as AstNode::Bounds).value as AstBounds::Cons;
+    if stateNodeIsNonEmptyList(nodes, bcons.tail) { return String::new(); };
     if bcons.head < 0 || bcons.head >= size(nodes) { return String::new(); };
     b0 = &get(*nodes, bcons.head);
     if !(*b0 is AstNode::Bound) { return String::new(); };
-    return stateNameText(nodes, ((*b0) as AstNode::Bound).value.n);
+    bv = ((*b0) as AstNode::Bound).value;
+    if bv.ts < 0 || bv.ts >= size(nodes) { return String::new(); };
+    tsNd = &get(*nodes, bv.ts);
+    argTyId = 0 - 1;
+    if *tsNd is AstNode::Types && ((*tsNd) as AstNode::Types).value is AstTypes::Cons {
+        tsC = ((*tsNd) as AstNode::Types).value as AstTypes::Cons;
+        if stateNodeIsNonEmptyList(nodes, tsC.tail) { return String::new(); };
+        argTyId = tsC.head;
+    } else if *tsNd is AstNode::Args && ((*tsNd) as AstNode::Args).value is AstArgs::Cons {
+        asC = ((*tsNd) as AstNode::Args).value as AstArgs::Cons;
+        if stateNodeIsNonEmptyList(nodes, asC.tail) { return String::new(); };
+        if asC.head >= 0 && asC.head < size(nodes) {
+            aNd = &get(*nodes, asC.head);
+            if *aNd is AstNode::Arg && ((*aNd) as AstNode::Arg).value is AstArg::ArgType {
+                argTyId = (((*aNd) as AstNode::Arg).value as AstArg::ArgType).t;
+            };
+        };
+    } else {
+        return String::new();
+    };
+    if argTyId < 0 || argTyId >= size(nodes) { return String::new(); };
+    argNd = &get(*nodes, argTyId);
+    if !(*argNd is AstNode::Type) || !stateIsSelfAssocType(&((*argNd) as AstNode::Type).value, "Output") { return String::new(); };
+    return stateNameText(nodes, bv.n);
 };
 fn traitSpecPredNameInState(st: &St, trName: &String) -> String ~ {
     cur = HashMap::lookup(&st.traitWhere, trName, 0 - 1);
@@ -3184,7 +3316,29 @@ fn traitSpecPredNameInState(st: &St, trName: &String) -> String ~ {
     };
     return String::new();
 };
+fn stateHasDeclAttr<'a>(st: &St, name: &String, attrName: Str<'a>) -> Bool ~ {
+    idx = st.declAttrs.lookupIndex(name);
+    if idx < 0 { return false; };
+    attrs = st.declAttrs.valueRefAt(idx);
+    for i in 0..size(*attrs) {
+        if get(*attrs, i).name.eqStr(attrName) { return true; };
+    };
+    return false;
+};
 fn traitSpecOptionBaseInState(st: &St, trName: &String) -> String ~ {
+    taIdx = st.traitAssocTypes.lookupIndex(trName);
+    if taIdx < 0 { return String::new(); };
+    tas = st.traitAssocTypes.valueRefAt(taIdx);
+    specAssocOk = false;
+    for ai in 0..size(*tas) {
+        ta = &get(*tas, ai);
+        if (*ta).name.eqStr("Spec") {
+            if size(&(*ta).gatParams) = 0 && (*ta).hasDefault && !stateNodeIsNonEmptyList(&st.nodes, (*ta).boundsNode) && !stateNodeIsNonEmptyList(&st.nodes, (*ta).whereNode) {
+                specAssocOk = true;
+            };
+        };
+    };
+    if !specAssocOk { return String::new(); };
     tfIdx = st.traitFns.lookupIndex(trName);
     if tfIdx < 0 { return String::new(); };
     fIds = st.traitFns.valueRefAt(tfIdx);
@@ -3194,15 +3348,43 @@ fn traitSpecOptionBaseInState(st: &St, trName: &String) -> String ~ {
             fnNd = &get(st.nodes, fid);
             if *fnNd is AstNode::TraitFn {
                 tf = ((*fnNd) as AstNode::TraitFn).value;
-                if tf.isGhost && stateNameText(&st.nodes, tf.n).eqStr("spec") && tf.sig >= 0 && tf.sig < size(&st.nodes) {
+                if tf.isGhost && tf.hasDefault && stateNameText(&st.nodes, tf.n).eqStr("spec") && tf.sig >= 0 && tf.sig < size(&st.nodes) {
+                    if stateNodeIsNonEmptyList(&st.nodes, tf.wh) || stateNodeIsNonEmptyList(&st.nodes, tf.ins) || stateNodeIsNonEmptyList(&st.nodes, tf.outs) {
+                        return String::new();
+                    };
                     snd = &get(st.nodes, tf.sig);
                     if *snd is AstNode::Signature {
-                        retId = ((*snd) as AstNode::Signature).value.ret;
+                        sigV = ((*snd) as AstNode::Signature).value;
+                        if stateNodeIsNonEmptyList(&st.nodes, sigV.ps) || stateNodeIsNonEmptyList(&st.nodes, sigV.ss) || stateNodeIsNonEmptyList(&st.nodes, sigV.ws) || stateNodeIsNonEmptyList(&st.nodes, sigV.fs) {
+                            return String::new();
+                        };
+                        if sigV.ts < 0 || sigV.ts >= size(&st.nodes) { return String::new(); };
+                        ptsNd = &get(st.nodes, sigV.ts);
+                        if !(*ptsNd is AstNode::Types) || !(((*ptsNd) as AstNode::Types).value is AstTypes::Cons) { return String::new(); };
+                        ptsC = ((*ptsNd) as AstNode::Types).value as AstTypes::Cons;
+                        if stateNodeIsNonEmptyList(&st.nodes, ptsC.tail) { return String::new(); };
+                        if ptsC.head < 0 || ptsC.head >= size(&st.nodes) { return String::new(); };
+                        p0Nd = &get(st.nodes, ptsC.head);
+                        if !(*p0Nd is AstNode::Type) || !(((*p0Nd) as AstNode::Type).value is Type::TRef) { return String::new(); };
+                        if !stateIsSelfType(&*(((((*p0Nd) as AstNode::Type).value) as Type::TRef).inner)) { return String::new(); };
+                        retId = sigV.ret;
                         if retId >= 0 && retId < size(&st.nodes) {
                             rnd = &get(st.nodes, retId);
                             if *rnd is AstNode::Type && ((*rnd) as AstNode::Type).value is Type::TNamed {
                                 rn = ((*rnd) as AstNode::Type).value as Type::TNamed;
-                                if size(&rn.args) = 1 { return clone(rn.base); };
+                                if size(&rn.args) = 1 {
+                                    ra0 = get(&rn.args, 0);
+                                    if ra0 is GenericArg::TypeArg && stateIsSelfAssocType(&(ra0 as GenericArg::TypeArg).ty, "Spec") {
+                                        bodyOk = if stateNodeIsNonEmptyList(&st.nodes, tf.body) {
+                                            stateSpecBodyReturnsNone(&st.nodes, tf.body, &rn.base)
+                                        } else {
+                                            stateHasDeclAttr(st, trName, "$specDefaultNone")
+                                        };
+                                        if bodyOk {
+                                            return clone(rn.base);
+                                        };
+                                    };
+                                };
                             };
                         };
                     };
@@ -4497,9 +4679,14 @@ fn normalizeTyGoIn(st: &mut St, t: Int, stack: &List<String>, fuel: Int) -> Int 
         dE = typeErrorIn(st, errM);
         return st.ty;
     };
+    if r < 0 || r >= size(&st.tys) { st.ty = r; return r; };
+    trN = &get(st.tys, r);
+    kN = (*trN).kind;
+    if kN != TyKind::Proj && size(&(*trN).args) = 0 {
+        st.ty = r; return r;
+    };
     x = tyAt(st, r);
     if x.kind != TyKind::Proj {
-        if size(&x.args) = 0 { st.ty = r; return r; };
         newArgs = [];
         changed = false;
         for a in &x.args {

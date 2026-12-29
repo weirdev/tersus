@@ -14,8 +14,8 @@ import std::sys::linux { pageAlloc, pageFree, sysFutexWait, sysFutexWaitTimeout,
 import std::sync::channel { MpmcChannel, MpmcRing, RecvResult, SendResult };
 import std::sync::park { defaultBackend };
 import std::thread { JoinHandle };
-import std::task::task { Poll, Waker, Context };
-import std::future::future { Future };
+import std::task::task { Poll, LinearPoll, Waker, Context };
+import std::future::future { Future, LinearFuture };
 import std::async::waiter { wakeAllWakers };
 
 // Error returned by Timeout<F> when the deadline elapses before the inner future resolves.
@@ -407,28 +407,27 @@ fn sleep(dur: Duration) -> Sleep [{ }] [{ }] {
 
 // ---------------- Timeout<F> Combinator ----------------
 
-// Races inner future `F` against `Sleep`, polling `F` first so an already-ready future
+// Races inner droppable future `F` against `Sleep`, polling `F` first so an already-ready future
 // succeeds even with Duration::zero(). Drops `F` cleanly on expiry and cancels `Sleep` on Ok.
-struct Timeout<F: Future> {
+// Accepts both `Future` and consuming-only droppable `LinearFuture`, with `?Drop` output.
+struct Timeout<F: LinearFuture> {
     inner: Option<F>,
     timer: Sleep,
 };
 
-impl<F: Future> Future for Timeout<F> {
+impl<F: LinearFuture> Future for Timeout<F> {
     type Output = Result<F::Output, Elapsed>;
     fn poll(self: &mut Self, cx: &Context) -> Poll<Result<F::Output, Elapsed>> [{ }] [{ }] ~ {
         taken = mem::replace(&mut (*self).inner, Option::None);
         match taken {
             Option::Some { value: f0 } => {
-                f = f0;
-                rf = &mut f;
-                match rf.poll(cx) {
-                    Poll::Ready { value: v } => {
+                match f0.pollLinear(cx) {
+                    LinearPoll::Ready { value: v } => {
                         dCancel = (*self).timer.cancelNow();
                         return Poll::Ready { value: Result::Ok { value: v } };
                     },
-                    Poll::Pending => {
-                        (*self).inner = Option::Some { value: f };
+                    LinearPoll::Pending { next: nf } => {
+                        (*self).inner = Option::Some { value: nf };
                     },
                 };
             },
@@ -450,10 +449,10 @@ impl<F: Future> Future for Timeout<F> {
     };
 };
 
-fn timeoutAt<F: Future>(deadline: Instant, fut: F) -> Timeout<F> [{ }] [{ }] {
+fn timeoutAt<F: LinearFuture>(deadline: Instant, fut: F) -> Timeout<F> [{ }] [{ }] {
     return Timeout<F> { inner: Option::Some { value: fut }, timer: sleepUntil(deadline) };
 };
 
-fn timeout<F: Future>(dur: Duration, fut: F) -> Timeout<F> [{ }] [{ }] {
+fn timeout<F: LinearFuture>(dur: Duration, fut: F) -> Timeout<F> [{ }] [{ }] {
     return Timeout<F> { inner: Option::Some { value: fut }, timer: sleep(dur) };
 };
