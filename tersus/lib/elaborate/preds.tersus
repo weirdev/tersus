@@ -8,6 +8,7 @@ import data::ast::ast {
     AstName,
     AstNames,
     AstNode,
+    AstProgram,
     AstProof,
     AstProofs,
     AstRule,
@@ -21,12 +22,14 @@ import data::ast::ast {
 import data::codec::codec { catStrS, catSStr, catStrings };
 import data::intrinsics::intrinsics { AstPrim };
 
+import elaborate::builtins { hasProofBuiltinName };
 import elaborate::records { flatArms, listItems, nameText, nativeFn, nodeIn };
 import elaborate::resolve { ResolvedPred };
 import elaborate::state { indexIn, intText };
 
 struct PredExp {
     pub nodes: List<AstNode>,
+    pub multi: List<Int>,
     pub curLine: Int,
     pub curCol: Int,
     pub fresh: Int,
@@ -34,27 +37,29 @@ struct PredExp {
     pub msg: String
 };
 
-struct PeIds { pub ids: List<Int>, pub changed: Bool };
-
 @noinline
-fn peSame(id: Int) -> PeIds ~ {
-    return PeIds { ids: [id], changed: false };
-};
-
-@noinline
-fn peOne(id: Int) -> PeIds ~ {
-    return PeIds { ids: [id], changed: true };
-};
-
-@noinline
-fn peDidChange(r: &PeIds, orig: Int) -> Bool ~ {
-    return (*r).changed || size(&(*r).ids) != 1 || get(&(*r).ids, 0) != orig;
-};
-
-@noinline
-fn peAppendIds(dst: &mut List<Int>, src: &List<Int>) -> Int ~ {
-    for x in src { (*dst).push(x); };
+fn peCollect(pe: &mut PredExp, res: Int, dst: &mut List<Int>) -> Int ~ {
+    if res >= 0 {
+        (*dst).push(res);
+    } else {
+        xs = mem::replace(&mut (*pe).multi, []);
+        for x in &xs { (*dst).push(x); };
+    };
     return 0;
+};
+
+@noinline
+fn peFoldRes(pe: &mut PredExp, res: Int) -> Int ~ {
+    if res >= 0 { return res; };
+    xs = mem::replace(&mut (*pe).multi, []);
+    return foldPeAnd(&mut (*pe).nodes, &xs);
+};
+
+@noinline
+fn peRetList(pe: &mut PredExp, xs: List<Int>) -> Int ~ {
+    if size(&xs) = 1 { return get(&xs, 0); };
+    (*pe).multi = xs;
+    return 0 - 1;
 };
 
 @noinline
@@ -314,31 +319,45 @@ fn peDisplayName(preds: &List<ResolvedPred>, canon: &String) -> String ~ {
 };
 
 @noinline
-fn peFailWrap<'a, 'b>(pe: &mut PredExp, pre: Str<'a>, name: &String, suf: Str<'b>, id: Int) -> PeIds ~ {
+fn peFailWrap<'a, 'b>(pe: &mut PredExp, pre: Str<'a>, name: &String, suf: Str<'b>, id: Int) -> Int ~ {
     dF = peFail(pe, catSStr(catStrS(pre, clone(*name)), suf));
-    return peSame(id);
+    return id;
 };
 
 @noinline
-fn peFailCtx<'a, 'b>(pe: &mut PredExp, preds: &List<ResolvedPred>, stack: &List<String>, predSuf: Str<'a>, bareMsg: Str<'b>, id: Int) -> PeIds ~ {
+fn peFailCtx<'a, 'b>(pe: &mut PredExp, preds: &List<ResolvedPred>, stack: &List<String>, predSuf: Str<'a>, bareMsg: Str<'b>, id: Int) -> Int ~ {
     if size(stack) > 0 {
         disp = peDisplayName(preds, get(stack, size(stack) - 1));
         dF = peFailPred(pe, &disp, predSuf);
     } else {
         dF = peFail(pe, bareMsg.toString());
     };
-    return peSame(id);
+    return id;
 };
 
 @noinline
-fn pePopFail<'a>(pe: &mut PredExp, stack: &mut List<String>, name: &String, suffix: Str<'a>, id: Int) -> PeIds ~ {
+fn pePopFail<'a>(pe: &mut PredExp, stack: &mut List<String>, name: &String, suffix: Str<'a>, id: Int) -> Int ~ {
     if size(stack) > 0 { dPop = (*stack).pop(); };
     dF = peFailPred(pe, name, suffix);
-    return peSame(id);
+    return id;
 };
 
 @noinline
-fn peExpandPredCall(pe: &mut PredExp, preds: &List<ResolvedPred>, id: Int, xs: Int, mode: Int, canonKey: &String, stack: &mut List<String>) -> PeIds ~ {
+fn peBadClauseSuffix(cv: &AstValidation) -> Str<'static> ~ {
+    match *cv {
+        AstValidation::AssignProofVar { n: _, e: _ } => { return "' cannot contain define; only affirm assertions are supported"; },
+        AstValidation::Rewrite { r: _ } => { return "' cannot contain rewrite; only affirm assertions are supported"; },
+        AstValidation::Assume { p: _ } => { return "' cannot contain assume; only affirm assertions are supported"; },
+        AstValidation::ProofBy { p: _, body: _ } => { return "' cannot contain scoped proof blocks; only affirm assertions are supported"; },
+        AstValidation::ProofIf { cond: _, yes: _, no: _ } => { return "' cannot contain if; only affirm assertions are supported"; },
+        AstValidation::ProofMark { line: _, col: _ } => { return "' cannot contain proof marks; only affirm assertions are supported"; },
+        AstValidation::ProofCall { e: _ } => { return "' cannot contain proof calls; only affirm assertions are supported"; },
+        AstValidation::ProofAssert { p: _ } => { return ""; },
+    };
+};
+
+@noinline
+fn peExpandPredCall(pe: &mut PredExp, preds: &List<ResolvedPred>, id: Int, xs: Int, mode: Int, canonKey: &String, stack: &mut List<String>) -> Int ~ {
     pIdx = peFindPred(preds, canonKey);
     if pIdx < 0 || pIdx >= size(preds) {
         return peFailWrap(pe, "unresolved pred '", canonKey, "'", id);
@@ -349,13 +368,13 @@ fn peExpandPredCall(pe: &mut PredExp, preds: &List<ResolvedPred>, id: Int, xs: I
     };
     if size(&(*predDef).err.bytes) > 0 {
         dF = peFail(pe, clone((*predDef).err));
-        return peSame(id);
+        return id;
     };
     rawArgs = listItems(&(*pe).nodes, xs);
     if size(&rawArgs) != size(&(*predDef).params) {
         msg = catStrings(catSStr(catStrS("pred '", clone((*predDef).name)), "' expects "), catStrings(catSStr(intText(size(&(*predDef).params)), " arguments, got "), intText(size(&rawArgs))));
         dF = peFail(pe, msg);
-        return peSame(id);
+        return id;
     };
     if indexIn(stack, &(*predDef).canonical) >= 0 {
         return peFailWrap(pe, "recursive pred expansion cycle involving '", &(*predDef).name, "'", id);
@@ -369,8 +388,8 @@ fn peExpandPredCall(pe: &mut PredExp, preds: &List<ResolvedPred>, id: Int, xs: I
     resolvedArgs = [];
     for a in &rawArgs {
         ra = peExpandProof(pe, preds, a, 3, stack);
-        if !(*pe).ok { return peSame(id); };
-        resolvedArgs.push(if size(&ra.ids) > 0 { get(&ra.ids, 0) } else { a });
+        if !(*pe).ok { return id; };
+        resolvedArgs.push(if ra >= 0 { ra } else { a });
     };
     (*stack).push(clone((*predDef).canonical));
     base = size(&(*pe).nodes);
@@ -384,39 +403,33 @@ fn peExpandPredCall(pe: &mut PredExp, preds: &List<ResolvedPred>, id: Int, xs: I
         cn = nodeIn(&(*pe).nodes, base +| cId);
         if !(cn is AstNode::Validation) { return pePopFail(pe, stack, &(*predDef).name, "' contains an invalid clause", id); };
         cv = (cn as AstNode::Validation).value;
-        match cv {
-            AstValidation::AssignProofVar { n: dn, e: de } => { return pePopFail(pe, stack, &(*predDef).name, "' cannot contain define; only affirm assertions are supported", id); },
-            AstValidation::Rewrite { r: dr } => { return pePopFail(pe, stack, &(*predDef).name, "' cannot contain rewrite; only affirm assertions are supported", id); },
-            AstValidation::Assume { p: dp } => { return pePopFail(pe, stack, &(*predDef).name, "' cannot contain assume; only affirm assertions are supported", id); },
-            AstValidation::ProofBy { p: dp, body: db } => { return pePopFail(pe, stack, &(*predDef).name, "' cannot contain scoped proof blocks; only affirm assertions are supported", id); },
-            AstValidation::ProofIf { cond: dc, yes: dy, no: dn } => { return pePopFail(pe, stack, &(*predDef).name, "' cannot contain if; only affirm assertions are supported", id); },
-            AstValidation::ProofMark { line: dl, col: dc } => { return pePopFail(pe, stack, &(*predDef).name, "' cannot contain proof marks; only affirm assertions are supported", id); },
-            AstValidation::ProofAssert { p: clauseP } => {
-                if mode != 0 && isPeOutlives(&(*pe).nodes, clauseP) {
-                    return pePopFail(pe, stack, &(*predDef).name, "' contains an outlives assertion and cannot be used inside forall or =>", id);
-                };
-                subP = substPeProof(&mut (*pe).nodes, &mut (*pe).fresh, clauseP, &(*predDef).params, &resolvedArgs, &emptyBvar, &emptyBvar);
-                rc = peExpandProof(pe, preds, subP, mode, stack);
-                if !(*pe).ok {
-                    if size(stack) > 0 { dPop = (*stack).pop(); };
-                    return peSame(id);
-                };
-                dAp = peAppendIds(&mut outClauses, &rc.ids);
-            },
+        if !(cv is AstValidation::ProofAssert) {
+            return pePopFail(pe, stack, &(*predDef).name, peBadClauseSuffix(&cv), id);
         };
+        clauseP = (cv as AstValidation::ProofAssert).p;
+        if mode != 0 && isPeOutlives(&(*pe).nodes, clauseP) {
+            return pePopFail(pe, stack, &(*predDef).name, "' contains an outlives assertion and cannot be used inside forall or =>", id);
+        };
+        subP = substPeProof(&mut (*pe).nodes, &mut (*pe).fresh, clauseP, &(*predDef).params, &resolvedArgs, &emptyBvar, &emptyBvar);
+        rc = peExpandProof(pe, preds, subP, mode, stack);
+        if !(*pe).ok {
+            if size(stack) > 0 { dPop = (*stack).pop(); };
+            return id;
+        };
+        dAp = peCollect(pe, rc, &mut outClauses);
     };
     if size(stack) > 0 { dPop = (*stack).pop(); };
     if size(&outClauses) = 0 {
         return peFailWrap(pe, "pred '", &(*predDef).name, "' has an empty body", id);
     };
-    return PeIds { ids: outClauses, changed: true };
+    return peRetList(pe, outClauses);
 };
 
 @noinline
-fn peExpandProof(pe: &mut PredExp, preds: &List<ResolvedPred>, id: Int, mode: Int, stack: &mut List<String>) -> PeIds ~ {
-    if !(*pe).ok { return peSame(id); };
+fn peExpandProof(pe: &mut PredExp, preds: &List<ResolvedPred>, id: Int, mode: Int, stack: &mut List<String>) -> Int ~ {
+    if !(*pe).ok { return id; };
     nd = nodeIn(&(*pe).nodes, id);
-    if !(nd is AstNode::Proof) { return peSame(id); };
+    if !(nd is AstNode::Proof) { return id; };
     x = (nd as AstNode::Proof).value;
     match x {
         AstProof::ATerm { n: n } => {
@@ -426,12 +439,12 @@ fn peExpandProof(pe: &mut PredExp, preds: &List<ResolvedPred>, id: Int, mode: In
                 disp = peDisplayName(preds, &canon);
                 dF = peFailPred(pe, &disp, "' must be called with arguments");
             };
-            return peSame(id);
+            return id;
         },
         AstProof::TupleIndex { target: t, index: idx } => {
             rt = peExpandProof(pe, preds, t, 3, stack);
-            if !(*pe).ok || !rt.changed || size(&rt.ids) = 0 { return peSame(id); };
-            return peOne(pePush(&mut (*pe).nodes, AstNode::Proof { value: AstProof::TupleIndex { target: get(&rt.ids, 0), index: idx } }));
+            if !(*pe).ok || rt = t || rt < 0 { return id; };
+            return pePush(&mut (*pe).nodes, AstNode::Proof { value: AstProof::TupleIndex { target: rt, index: idx } });
         },
         AstProof::Forall { n: n, gs: gs, b: b } => {
             if mode != 0 {
@@ -442,17 +455,17 @@ fn peExpandProof(pe: &mut PredExp, preds: &List<ResolvedPred>, id: Int, mode: In
             gChanged = false;
             for g in &rawGs {
                 rg = peExpandProof(pe, preds, g, 1, stack);
-                if !(*pe).ok { return peSame(id); };
-                if peDidChange(&rg, g) { gChanged = true; };
-                dAp = peAppendIds(&mut outGs, &rg.ids);
+                if !(*pe).ok { return id; };
+                if rg != g { gChanged = true; };
+                dAp = peCollect(pe, rg, &mut outGs);
             };
             rb = peExpandProof(pe, preds, b, 2, stack);
-            if !(*pe).ok { return peSame(id); };
-            bChanged = peDidChange(&rb, b);
-            if !gChanged && !bChanged { return peSame(id); };
+            if !(*pe).ok { return id; };
+            bChanged = rb != b;
+            if !gChanged && !bChanged { return id; };
             newGsId = if gChanged { emitPeProofsList(&mut (*pe).nodes, &outGs) } else { gs };
-            newB = if bChanged { foldPeAnd(&mut (*pe).nodes, &rb.ids) } else { b };
-            return peOne(pePush(&mut (*pe).nodes, AstNode::Proof { value: AstProof::Forall { n: n, gs: newGsId, b: newB } }));
+            newB = if bChanged { peFoldRes(pe, rb) } else { b };
+            return pePush(&mut (*pe).nodes, AstNode::Proof { value: AstProof::Forall { n: n, gs: newGsId, b: newB } });
         },
         AstProof::Implies { lhs: l, rhs: r } => {
             if mode = 1 {
@@ -460,39 +473,43 @@ fn peExpandProof(pe: &mut PredExp, preds: &List<ResolvedPred>, id: Int, mode: In
             };
             if mode = 3 {
                 dF = peFail(pe, String::fromStr("implication cannot appear as a value expression"));
-                return peSame(id);
+                return id;
             };
             rl = peExpandProof(pe, preds, l, 1, stack);
-            if !(*pe).ok { return peSame(id); };
+            if !(*pe).ok { return id; };
+            lChanged = rl != l;
+            newL = if lChanged { peFoldRes(pe, rl) } else { l };
             rr = peExpandProof(pe, preds, r, 2, stack);
-            if !(*pe).ok { return peSame(id); };
-            lChanged = peDidChange(&rl, l);
-            rChanged = peDidChange(&rr, r);
-            if !lChanged && !rChanged { return peSame(id); };
-            newL = if lChanged { foldPeAnd(&mut (*pe).nodes, &rl.ids) } else { l };
-            newR = if rChanged { foldPeAnd(&mut (*pe).nodes, &rr.ids) } else { r };
-            return peOne(pePush(&mut (*pe).nodes, AstNode::Proof { value: AstProof::Implies { lhs: newL, rhs: newR } }));
+            if !(*pe).ok { return id; };
+            rChanged = rr != r;
+            if !lChanged && !rChanged { return id; };
+            newR = if rChanged { peFoldRes(pe, rr) } else { r };
+            return pePush(&mut (*pe).nodes, AstNode::Proof { value: AstProof::Implies { lhs: newL, rhs: newR } });
         },
         AstProof::FApp { f: f, xs: xs } => {
             if isPeAndHead(&(*pe).nodes, f) {
                 rawArgs = listItems(&(*pe).nodes, xs);
                 if size(&rawArgs) = 2 {
+                    a0 = get(&rawArgs, 0);
+                    a1 = get(&rawArgs, 1);
                     if mode = 3 {
-                        r0 = peExpandProof(pe, preds, get(&rawArgs, 0), 3, stack);
-                        if !(*pe).ok { return peSame(id); };
-                        r1 = peExpandProof(pe, preds, get(&rawArgs, 1), 3, stack);
-                        return peSame(id);
+                        d0 = peExpandProof(pe, preds, a0, 3, stack);
+                        if !(*pe).ok { return id; };
+                        d1 = peExpandProof(pe, preds, a1, 3, stack);
+                        return id;
                     };
-                    r0 = peExpandProof(pe, preds, get(&rawArgs, 0), mode, stack);
-                    if !(*pe).ok { return peSame(id); };
-                    r1 = peExpandProof(pe, preds, get(&rawArgs, 1), mode, stack);
-                    if !(*pe).ok { return peSame(id); };
-                    if !r0.changed && !r1.changed && mode != 0 {
-                        return peSame(id);
+                    r0 = peExpandProof(pe, preds, a0, mode, stack);
+                    if !(*pe).ok { return id; };
+                    out = [];
+                    if r0 < 0 { out = mem::replace(&mut (*pe).multi, []); };
+                    r1 = peExpandProof(pe, preds, a1, mode, stack);
+                    if !(*pe).ok { return id; };
+                    if r0 = a0 && r1 = a1 && mode != 0 {
+                        return id;
                     };
-                    out = r0.ids;
-                    dAp = peAppendIds(&mut out, &r1.ids);
-                    return PeIds { ids: out, changed: true };
+                    if r0 >= 0 { out.push(r0); };
+                    dAp = peCollect(pe, r1, &mut out);
+                    return peRetList(pe, out);
                 };
             };
             headName = peHeadName(&(*pe).nodes, f);
@@ -502,20 +519,20 @@ fn peExpandProof(pe: &mut PredExp, preds: &List<ResolvedPred>, id: Int, mode: In
             };
             rawArgs2 = listItems(&(*pe).nodes, xs);
             for a2 in &rawArgs2 {
-                ra2 = peExpandProof(pe, preds, a2, 3, stack);
-                if !(*pe).ok { return peSame(id); };
+                d2 = peExpandProof(pe, preds, a2, 3, stack);
+                if !(*pe).ok { return id; };
             };
-            return peSame(id);
+            return id;
         },
-        _ => { return peSame(id); },
+        _ => { return id; },
     };
 };
 
 @noinline
-fn peExpandValidation(pe: &mut PredExp, preds: &List<ResolvedPred>, v: Int) -> PeIds ~ {
-    if !(*pe).ok { return peSame(v); };
+fn peExpandValidation(pe: &mut PredExp, preds: &List<ResolvedPred>, v: Int) -> Int ~ {
+    if !(*pe).ok { return v; };
     node = nodeIn(&(*pe).nodes, v);
-    if !(node is AstNode::Validation) { return peSame(v); };
+    if !(node is AstNode::Validation) { return v; };
     x = (node as AstNode::Validation).value;
     if x is AstValidation::ProofAssert || x is AstValidation::Assume {
         isAss = false;
@@ -526,49 +543,66 @@ fn peExpandValidation(pe: &mut PredExp, preds: &List<ResolvedPred>, v: Int) -> P
         } else if x is AstValidation::ProofAssert {
             p = (x as AstValidation::ProofAssert).p;
         } else {
-            return peSame(v);
+            return v;
         };
         let stack: List<String> = [];
         rp = peExpandProof(pe, preds, p, 0, &mut stack);
-        if !(*pe).ok || !peDidChange(&rp, p) {
-            return peSame(v);
+        if !(*pe).ok || rp = p { return v; };
+        if rp >= 0 {
+            nd = if isAss { AstNode::Validation { value: AstValidation::Assume { p: rp } } } else { AstNode::Validation { value: AstValidation::ProofAssert { p: rp } } };
+            return pePush(&mut (*pe).nodes, nd);
         };
+        cps = mem::replace(&mut (*pe).multi, []);
         outVals = [];
-        for cp in &rp.ids {
+        for cp in &cps {
             nd = if isAss { AstNode::Validation { value: AstValidation::Assume { p: cp } } } else { AstNode::Validation { value: AstValidation::ProofAssert { p: cp } } };
             outVals.push(pePush(&mut (*pe).nodes, nd));
         };
-        return PeIds { ids: outVals, changed: true };
+        return peRetList(pe, outVals);
     };
     if x is AstValidation::AssignProofVar {
         dE = peExpandExpr(pe, preds, (x as AstValidation::AssignProofVar).e);
-        return peSame(v);
+        return v;
+    };
+    if x is AstValidation::ProofCall {
+        dE = peExpandExpr(pe, preds, (x as AstValidation::ProofCall).e);
+        return v;
     };
     if x is AstValidation::ProofBy {
         pb = x as AstValidation::ProofBy;
         let stack: List<String> = [];
         rp = peExpandProof(pe, preds, pb.p, 0, &mut stack);
-        if !(*pe).ok { return peSame(v); };
-        for cp in &rp.ids {
-            if isPeOutlives(&(*pe).nodes, cp) {
+        if !(*pe).ok { return v; };
+        newP = pb.p;
+        if rp >= 0 {
+            if isPeOutlives(&(*pe).nodes, rp) {
                 dF = peFail(pe, String::fromStr("`by { ... }` is not supported on lifetime assertions"));
-                return peSame(v);
+                return v;
             };
+            newP = rp;
+        } else {
+            cps = mem::replace(&mut (*pe).multi, []);
+            for cp in &cps {
+                if isPeOutlives(&(*pe).nodes, cp) {
+                    dF = peFail(pe, String::fromStr("`by { ... }` is not supported on lifetime assertions"));
+                    return v;
+                };
+            };
+            newP = foldPeAnd(&mut (*pe).nodes, &cps);
         };
         dB = peExpandValidations(pe, preds, pb.body);
-        if !(*pe).ok || !peDidChange(&rp, pb.p) { return peSame(v); };
-        newP = foldPeAnd(&mut (*pe).nodes, &rp.ids);
-        return peOne(pePush(&mut (*pe).nodes, AstNode::Validation { value: AstValidation::ProofBy { p: newP, body: pb.body } }));
+        if !(*pe).ok || rp = pb.p { return v; };
+        return pePush(&mut (*pe).nodes, AstNode::Validation { value: AstValidation::ProofBy { p: newP, body: pb.body } });
     };
     if x is AstValidation::ProofIf {
         pif = x as AstValidation::ProofIf;
         let stack: List<String> = [];
-        rc = peExpandProof(pe, preds, pif.cond, 3, &mut stack);
-        if !(*pe).ok { return peSame(v); };
+        dC = peExpandProof(pe, preds, pif.cond, 3, &mut stack);
+        if !(*pe).ok { return v; };
         dY = peExpandValidations(pe, preds, pif.yes);
-        if !(*pe).ok { return peSame(v); };
+        if !(*pe).ok { return v; };
         dN = peExpandValidations(pe, preds, pif.no);
-        return peSame(v);
+        return v;
     };
     if x is AstValidation::Rewrite {
         rn = nodeIn(&(*pe).nodes, (x as AstValidation::Rewrite).r);
@@ -584,9 +618,9 @@ fn peExpandValidation(pe: &mut PredExp, preds: &List<ResolvedPred>, v: Int) -> P
                 };
             };
         };
-        return peSame(v);
+        return v;
     };
-    return peSame(v);
+    return v;
 };
 
 @noinline
@@ -599,8 +633,8 @@ fn peExpandValidations(pe: &mut PredExp, preds: &List<ResolvedPred>, list: Int) 
         if !(*pe).ok { return 0; };
         ex = peExpandValidation(pe, preds, v);
         if !(*pe).ok { return 0; };
-        if peDidChange(&ex, v) { changed = true; };
-        dAp = peAppendIds(&mut outVals, &ex.ids);
+        if ex != v { changed = true; };
+        dAp = peCollect(pe, ex, &mut outVals);
     };
     if changed && size(&outVals) > 0 {
         dO = overwritePeValidations(&mut (*pe).nodes, list, &outVals);
@@ -783,12 +817,17 @@ fn peExpandStatements(pe: &mut PredExp, preds: &List<ResolvedPred>, list: Int) -
             vid = (stmt as AstStatement::ValidationStatement).v;
             ex = peExpandValidation(pe, preds, vid);
             if !(*pe).ok { return 0; };
-            if !peDidChange(&ex, vid) {
+            if ex = vid {
                 outStmts.push(s);
             } else {
                 changed = true;
-                for nv in &ex.ids {
-                    outStmts.push(pePush(&mut (*pe).nodes, AstNode::Statement { value: AstStatement::ValidationStatement { v: nv } }));
+                if ex >= 0 {
+                    outStmts.push(pePush(&mut (*pe).nodes, AstNode::Statement { value: AstStatement::ValidationStatement { v: ex } }));
+                } else {
+                    nvs = mem::replace(&mut (*pe).multi, []);
+                    for nv in &nvs {
+                        outStmts.push(pePush(&mut (*pe).nodes, AstNode::Statement { value: AstStatement::ValidationStatement { v: nv } }));
+                    };
                 };
             };
         } else {
@@ -873,18 +912,18 @@ fn checkPredValidationsClosed(nodes: &List<AstNode>, clauses: &List<Int>, params
     return String::new();
 };
 
-fn predProofBuiltinOnly(nodes: &List<AstNode>, id: Int, params: &List<String>, proofBuiltins: &HashSet<String>, isCallee: Bool) -> Bool ~ {
+fn predProofBuiltinOnly(nodes: &List<AstNode>, id: Int, params: &List<String>, table: &AstProgram, isCallee: Bool) -> Bool ~ {
     nd = nodeIn(nodes, id);
     if !(nd is AstNode::Proof) { return false; };
     v = (nd as AstNode::Proof).value;
     match v {
         AstProof::ATerm { n: n } => {
             nm = nameText(nodes, n);
-            return indexIn(params, &nm) >= 0 || (isCallee && HashSet::contains(proofBuiltins, &nm));
+            return indexIn(params, &nm) >= 0 || (isCallee && hasProofBuiltinName(table, &nm));
         },
         AstProof::CTerm { v: vv } => { return true; },
         AstProof::FApp { f: f, xs: xs } => {
-            if !predProofBuiltinOnly(nodes, f, params, proofBuiltins, true) { return false; };
+            if !predProofBuiltinOnly(nodes, f, params, table, true) { return false; };
             cur = xs;
             while cur >= 0 && cur < size(nodes) ~ {
                 pn = nodeIn(nodes, cur);
@@ -892,20 +931,133 @@ fn predProofBuiltinOnly(nodes: &List<AstNode>, id: Int, params: &List<String>, p
                 pv = (pn as AstNode::Proofs).value;
                 if pv is AstProofs::End { return true; };
                 c = pv as AstProofs::Cons;
-                if !predProofBuiltinOnly(nodes, c.head, params, proofBuiltins, false) { return false; };
+                if !predProofBuiltinOnly(nodes, c.head, params, table, false) { return false; };
                 cur = c.tail;
             };
             return false;
         },
         AstProof::Implies { lhs: l, rhs: r } => {
-            return predProofBuiltinOnly(nodes, l, params, proofBuiltins, false) && predProofBuiltinOnly(nodes, r, params, proofBuiltins, false);
+            return predProofBuiltinOnly(nodes, l, params, table, false) && predProofBuiltinOnly(nodes, r, params, table, false);
         },
         _ => { return false; },
     };
 };
 
 @noinline
-fn predNeedsDefSiteMaps(nodes: &List<AstNode>, root: Int, params: &List<String>, proofBuiltins: &HashSet<String>) -> Bool ~ {
+fn copyPredNode(old: &List<AstNode>, id: Int, out: &mut List<AstNode>, depth: Int) -> Int ~ {
+    if depth > 64 || id < 0 || id >= size(old) { return 0 - 1; };
+    nd = &get(*old, id);
+    match *nd {
+        AstNode::Name { value: nv } => {
+            if nv is AstName::End { return pePush(out, AstNode::Name { value: AstName::End }); };
+            p = nv as AstName::Part;
+            nt = copyPredNode(old, p.tail, out, depth +| 1);
+            if nt < 0 { return 0 - 1; };
+            return pePush(out, AstNode::Name { value: AstName::Part { text: clone(p.text), tail: nt } });
+        },
+        AstNode::Names { value: nsv } => {
+            if nsv is AstNames::End { return pePush(out, AstNode::Names { value: AstNames::End }); };
+            c = nsv as AstNames::Cons;
+            nt = copyPredNode(old, c.tail, out, depth +| 1);
+            nh = copyPredNode(old, c.head, out, depth +| 1);
+            if nt < 0 || nh < 0 { return 0 - 1; };
+            return pePush(out, AstNode::Names { value: AstNames::Cons { head: nh, tail: nt } });
+        },
+        AstNode::Validations { value: vsv } => {
+            if vsv is AstValidations::End { return pePush(out, AstNode::Validations { value: AstValidations::End }); };
+            c = vsv as AstValidations::Cons;
+            nt = copyPredNode(old, c.tail, out, depth +| 1);
+            nh = copyPredNode(old, c.head, out, depth +| 1);
+            if nt < 0 || nh < 0 { return 0 - 1; };
+            return pePush(out, AstNode::Validations { value: AstValidations::Cons { head: nh, tail: nt } });
+        },
+        AstNode::Validation { value: vv } => {
+            if !(vv is AstValidation::ProofAssert) { return 0 - 1; };
+            np = copyPredNode(old, (vv as AstValidation::ProofAssert).p, out, depth +| 1);
+            if np < 0 { return 0 - 1; };
+            return pePush(out, AstNode::Validation { value: AstValidation::ProofAssert { p: np } });
+        },
+        AstNode::Proofs { value: psv } => {
+            if psv is AstProofs::End { return pePush(out, AstNode::Proofs { value: AstProofs::End }); };
+            c = psv as AstProofs::Cons;
+            nt = copyPredNode(old, c.tail, out, depth +| 1);
+            nh = copyPredNode(old, c.head, out, depth +| 1);
+            if nt < 0 || nh < 0 { return 0 - 1; };
+            return pePush(out, AstNode::Proofs { value: AstProofs::Cons { head: nh, tail: nt } });
+        },
+        AstNode::Proof { value: pv } => {
+            if pv is AstProof::ATerm {
+                nn = copyPredNode(old, (pv as AstProof::ATerm).n, out, depth +| 1);
+                if nn < 0 { return 0 - 1; };
+                return pePush(out, AstNode::Proof { value: AstProof::ATerm { n: nn } });
+            };
+            if pv is AstProof::CTerm {
+                nv2 = copyPredNode(old, (pv as AstProof::CTerm).v, out, depth +| 1);
+                if nv2 < 0 { return 0 - 1; };
+                return pePush(out, AstNode::Proof { value: AstProof::CTerm { v: nv2 } });
+            };
+            if pv is AstProof::FApp {
+                fa = pv as AstProof::FApp;
+                nf = copyPredNode(old, fa.f, out, depth +| 1);
+                nxs = copyPredNode(old, fa.xs, out, depth +| 1);
+                if nf < 0 || nxs < 0 { return 0 - 1; };
+                return pePush(out, AstNode::Proof { value: AstProof::FApp { f: nf, xs: nxs } });
+            };
+            if pv is AstProof::Implies {
+                im = pv as AstProof::Implies;
+                nl = copyPredNode(old, im.lhs, out, depth +| 1);
+                nr = copyPredNode(old, im.rhs, out, depth +| 1);
+                if nl < 0 || nr < 0 { return 0 - 1; };
+                return pePush(out, AstNode::Proof { value: AstProof::Implies { lhs: nl, rhs: nr } });
+            };
+            return 0 - 1;
+        },
+        AstNode::Value { value: valv } => {
+            if valv is AstValue::VInt {
+                nn = copyPredNode(old, (valv as AstValue::VInt).n, out, depth +| 1);
+                if nn < 0 { return 0 - 1; };
+                return pePush(out, AstNode::Value { value: AstValue::VInt { n: nn } });
+            };
+            if valv is AstValue::VBool {
+                return pePush(out, AstNode::Value { value: AstValue::VBool { b: (valv as AstValue::VBool).b } });
+            };
+            if valv is AstValue::VFunct {
+                vf = valv as AstValue::VFunct;
+                nps = copyPredNode(old, vf.ps, out, depth +| 1);
+                nins = copyPredNode(old, vf.ins, out, depth +| 1);
+                nouts = copyPredNode(old, vf.outs, out, depth +| 1);
+                nb = copyPredNode(old, vf.body, out, depth +| 1);
+                nex = copyPredNode(old, vf.exports, out, depth +| 1);
+                if nps < 0 || nins < 0 || nouts < 0 || nb < 0 || nex < 0 { return 0 - 1; };
+                return pePush(out, AstNode::Value { value: AstValue::VFunct { ps: nps, ins: nins, outs: nouts, body: nb, exports: nex } });
+            };
+            return 0 - 1;
+        },
+        AstNode::Body { value: bv } => {
+            if !(bv is AstBody::BuiltinFunct) { return 0 - 1; };
+            nb = copyPredNode(old, (bv as AstBody::BuiltinFunct).b, out, depth +| 1);
+            if nb < 0 { return 0 - 1; };
+            return pePush(out, AstNode::Body { value: AstBody::BuiltinFunct { b: nb } });
+        },
+        AstNode::Builtin { value: biv } => {
+            if biv is AstBuiltin::Primitive || biv is AstBuiltin::Rel || biv is AstBuiltin::ToWord || biv is AstBuiltin::FromWord {
+                return pePush(out, AstNode::Builtin { value: clone(biv) });
+            };
+            return 0 - 1;
+        },
+        _ => { return 0 - 1; },
+    };
+};
+
+@noinline
+fn copyPredSubtree(old: &List<AstNode>, root: Int) -> AstProgram ~ {
+    let out: List<AstNode> = List::withCapacity(32);
+    nr = copyPredNode(old, root, &mut out, 0);
+    return AstProgram { stage: String::fromStr("pred"), nodes: out, root: nr };
+};
+
+@noinline
+fn predNeedsDefSiteMaps(nodes: &List<AstNode>, root: Int, params: &List<String>, table: &AstProgram) -> Bool ~ {
     for nd in nodes {
         match nd {
             AstNode::Builtin { value: bv } => {
@@ -929,14 +1081,14 @@ fn predNeedsDefSiteMaps(nodes: &List<AstNode>, root: Int, params: &List<String>,
         c = vv as AstValidations::Cons;
         cn = nodeIn(nodes, c.head);
         if !(cn is AstNode::Validation) || !((cn as AstNode::Validation).value is AstValidation::ProofAssert) { return true; };
-        if !predProofBuiltinOnly(nodes, ((cn as AstNode::Validation).value as AstValidation::ProofAssert).p, params, proofBuiltins, false) { return true; };
+        if !predProofBuiltinOnly(nodes, ((cn as AstNode::Validation).value as AstValidation::ProofAssert).p, params, table, false) { return true; };
         cur = c.tail;
     };
     return true;
 };
 
 fn expandFilePreds(nodes: List<AstNode>, preds: &List<ResolvedPred>, rootId: Int, freshStart: Int) -> PredExp ~ {
-    pe = PredExp { nodes: nodes, curLine: 0, curCol: 0, fresh: freshStart, ok: true, msg: String::new() };
+    pe = PredExp { nodes: nodes, multi: [], curLine: 0, curCol: 0, fresh: freshStart, ok: true, msg: String::new() };
     d = peExpandStatements(&mut pe, preds, rootId);
     return pe;
 };

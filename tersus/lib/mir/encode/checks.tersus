@@ -3,6 +3,20 @@ import std::map::map { HashMap };
 import std::multimap::multimap { MultiMap };
 import std::set::set { HashSet };
 
+import data::ast::ast {
+    AstExpression,
+    AstExpressions,
+    AstNode,
+    AstProof,
+    AstProofs,
+    AstRule,
+    AstStatement,
+    AstStatements,
+    AstTermination,
+    AstValidation,
+    AstValidations,
+    AstValue
+};
 import data::codec::codec {
     ClosureMode,
     Token,
@@ -10,7 +24,7 @@ import data::codec::codec {
     dynMangleSegment,
     dynTypeTag
 };
-import data::defs::defs { LangItem };
+import data::defs::defs { LangItem, defImplNameForCheckNameMap };
 import data::meta::meta { LocalKind, mirModelAttr };
 
 import mir::analysis::fninfo {
@@ -18,10 +32,16 @@ import mir::analysis::fninfo {
     FnInfo,
     FnTable,
     LocalInfo,
+    SplitEnv,
     emptyFnInfo,
+    fnTableContains,
     fnTableIndex,
+    isFnConstTokens,
+    isStubInTable,
     noStorage,
-    protocolStorageOf
+    ownSeenBefore,
+    protocolStorageOf,
+    sourceSuffix
 };
 import mir::analysis::rows {
     ParsedCall, blockTermLine, parseCallTerm, operandLocalAt, operandLocalTok, rvalueOperands,
@@ -42,8 +62,22 @@ import mir::analysis::types {
 };
 import mir::copies::keys { sameTokens, copyFind };
 import mir::encode::analysis { intListHas, pushUniqueInt, swapRefRootTok };
-import mir::encode::wire { constItemEnd };
+import mir::encode::types {
+    SharedEnvData,
+    SuffixFnEntry,
+    buildInstanceTargets,
+    buildSharedEnvData,
+    splitEnvLookup
+};
+import mir::encode::wire {
+    constItemEnd,
+    splitNameValue,
+    splitStatementAt,
+    splitValidationAt,
+    validatorSymbol
+};
 import mir::full::full { FullProgram, FullBlock };
+import mir::full::records { EnvEntry, entryAt, splitNodeRef };
 import mir::full::tokens {
     isClosureTypeTag,
     textAt,
@@ -59,6 +93,7 @@ import mir::full::tokens {
     fnReturnEnd
 };
 import mir::instances::names { instanceNameAt, renderCopyType };
+import mir::pack::proofs { ghostValidationAt };
 
 // Structural pre-checks, function conversion discovery, indirect-call cycle
 // detection, and call-graph reachability matching SelfHostedMir.hs.
@@ -1436,19 +1471,534 @@ fn callNamesWithClones(storage: &StorageInfo, fns: &FnTable, cloneByOwner: &Hash
     let emptyDrops: HashMap<String, String> = HashMap::new();
     return callNamesWithClonesAndDrops(storage, &emptyTbl, fns, cloneByOwner, &emptyDrops, fnInfo);
 };
-fn buildCallGraph(prog: &FullProgram, fns: &FnTable, fnNames: &List<String>) -> HashMap<String, List<String>> ~ {
-    storage = protocolStorageOf(prog);
-    cloneByOwner = buildCloneByOwner(prog);
+fn countRealSizeParams(sp: &List<String>) -> Int [{}] [{ affirm return >= 0; }] ~ {
+    n = 0;
+    for i in 0..size(sp) [{ affirm n >= 0; affirm n <= i; }] {
+        s = get(sp, i);
+        if !(size(s.bytes) > 1 && get(s.bytes, 0) = toByte(64)) { n = n + 1; };
+    };
+    return n;
+};
+fn fnTableAcceptsArgCount(fns: &FnTable, name: &String, argCount: Int) -> Bool ~ {
+    fi = fnTableIndex(fns, name);
+    if fi < 0 || fi >= size(&fns.items) { return false; };
+    info = &get(fns.items, fi);
+    nParams = size(&(*info).params);
+    paramCount = nParams -| countRealSizeParams(&(*info).sizeParams);
+    return (paramCount = argCount || nParams = argCount) && paramCount >= 0;
+};
+fn resolveProofCalleeNameInTable(
+    fns: &FnTable,
+    fnNames: &List<String>,
+    isGeneric: Bool,
+    named: &String,
+    argCount: Int
+) -> Option<String> ~ {
+    if isGeneric || copyFind(named, String::fromStr("<"), 0) >= 0 {
+        return Option::Some { value: clone(named) };
+    };
+    matches = 0;
+    single = String::new();
+    for k in fnNames {
+        if copyFind(k, String::fromStr("<"), 0) >= 0 && baseNameOf(k) = named {
+            matches = matches +| 1;
+            single = clone(k);
+        };
+    };
+    if matches = 1 {
+        if fnTableAcceptsArgCount(fns, &single, argCount) || !fnTableContains(fns, named) {
+            return Option::Some { value: single };
+        };
+        return Option::Some { value: clone(named) };
+    };
+    if matches = 0 { return Option::Some { value: clone(named) }; };
+    if fnTableContains(fns, named) { return Option::Some { value: clone(named) }; };
+    return Option::None;
+};
+struct SuffixMatchAcc { pub matches: Int, pub target: String };
+fn scanSuffixBucket(fns: &FnTable, own: &List<EnvEntry>, bucket: &List<SuffixFnEntry>, acc: SuffixMatchAcc) -> SuffixMatchAcc ~ {
+    matches = acc.matches;
+    foundTarget = acc.target;
+    for item in bucket {
+        if entryAt(own, &item.name) < 0 && !isStubInTable(fns, &item.target) {
+            matches = matches +| 1;
+            foundTarget = clone(item.target);
+        };
+    };
+    return SuffixMatchAcc { matches: matches, target: foundTarget };
+};
+fn scanSharedSuffixBucket(fns: &FnTable, sd: &SharedEnvData, own: &List<EnvEntry>, name: &String, acc: SuffixMatchAcc) -> SuffixMatchAcc ~ {
+    p5i57 = sd.suffixFns.lookupIndex(name);
+    if p5i57 >= 0 {
+        return scanSuffixBucket(fns, own, sd.suffixFns.valueRefAt(p5i57), acc);
+    };
+    return acc;
+};
+fn uniqueSuffixFnInTable(fns: &FnTable, sharedData: &List<SharedEnvData>, env: &SplitEnv, name: &String) -> Option<String> ~ {
+    matches = 0;
+    foundTarget = String::new();
+    nOwn = size(&env.own);
+    for i in 0..nOwn {
+        e = get(&env.own, i);
+        if !ownSeenBefore(&env.own, i, &e.name) {
+            if isFnConstTokens(&e.value) {
+                target = textAt(&e.value, 2);
+                if sourceSuffix(&e.name) = name && !isStubInTable(fns, &target) {
+                    matches = matches +| 1;
+                    foundTarget = target;
+                };
+            };
+        };
+    };
+    acc = SuffixMatchAcc { matches: matches, target: foundTarget };
+    if env.sharedIdx >= 0 && env.sharedIdx < size(sharedData) {
+        acc = scanSharedSuffixBucket(fns, &get(*sharedData, env.sharedIdx), &env.own, name, acc);
+    };
+    if acc.matches = 1 { return Option::Some { value: acc.target }; };
+    return Option::None;
+};
+fn resolveProofByEdgeTarget(
+    sharedData: &List<SharedEnvData>,
+    instTargets: &HashMap<String, String>,
+    checkToImpl: &HashMap<String, String>,
+    fns: &FnTable,
+    fnNames: &List<String>,
+    fnInfo: &FnInfo,
+    rawName: &String,
+    argCount: Int
+) -> String ~ {
+    // Mirror resolveProofByCallee + resolveProofCalleeName + resolveProofFnIndex exactly.
+    isGen = fnInfo.meta.isGeneric;
+    let resolved: Option<String> = Option::None;
+    lu = splitEnvLookup(sharedData, &fnInfo.env, rawName);
+    if lu.found {
+        if isFnConstTokens(&lu.value) {
+            target = textAt(&lu.value, 2);
+            resolved = resolveProofCalleeNameInTable(fns, fnNames, isGen, &target, argCount);
+        };
+    } else {
+        itIdx = instTargets.lookupIndex(rawName);
+        if itIdx >= 0 {
+            tRef = instTargets.valueRefAt(itIdx);
+            ilu = splitEnvLookup(sharedData, &fnInfo.env, tRef);
+            if ilu.found && isFnConstTokens(&ilu.value) {
+                itarget = textAt(&ilu.value, 2);
+                resolved = resolveProofCalleeNameInTable(fns, fnNames, isGen, &itarget, argCount);
+            } else {
+                resolved = resolveProofCalleeNameInTable(fns, fnNames, isGen, tRef, argCount);
+            };
+        } else if fnTableContains(fns, rawName) {
+            resolved = resolveProofCalleeNameInTable(fns, fnNames, isGen, rawName, argCount);
+        } else if !rawName.contains("$") && !rawName.contains("::") {
+            uf = uniqueSuffixFnInTable(fns, sharedData, &fnInfo.env, rawName);
+            if uf is Option::Some {
+                uv = (uf as Option::Some).value;
+                resolved = resolveProofCalleeNameInTable(fns, fnNames, isGen, &uv, argCount);
+            };
+        };
+    };
+    if resolved is Option::Some {
+        calleeName = (resolved as Option::Some).value;
+        fi = fnTableIndex(fns, &calleeName);
+        if fi < 0 {
+            implSym = validatorSymbol(checkToImpl, &calleeName);
+            if implSym != calleeName { fi = fnTableIndex(fns, &implSym); };
+        };
+        if fi >= 0 && fi < size(&fns.items) {
+            return clone((*(&get(fns.items, fi))).name);
+        };
+    };
+    return String::new();
+};
+fn recordProofCallEdge(target: String, seen: &mut HashSet<String>, seenInit: &mut Bool, out: &mut List<String>) -> Int writes(seen, seenInit, out) ~ {
+    if size(&target.bytes) = 0 { return 0; };
+    if !(*seenInit) {
+        for nm in out { seen.insert(clone(nm)); };
+        *seenInit = true;
+    };
+    if seen.insertBorrowed(&target) {
+        out.push(target);
+    };
+    return 0;
+};
+fn pushProofEdgeWork(baseLen: Int, nid: Int, visited: &mut HashSet<Int>, work: &mut List<Int>) -> Int writes(visited, work) ~ {
+    if nid >= 0 && nid < baseLen && visited.insert(nid) {
+        work.push(nid);
+    };
+    return 0;
+};
+fn pushProofTermListWork(
+    base: &List<AstNode>,
+    root: Int,
+    visited: &mut HashSet<Int>,
+    work: &mut List<Int>,
+    fnName: &String,
+    seen: &mut HashSet<String>,
+    seenInit: &mut Bool,
+    out: &mut List<String>
+) -> Int writes(visited, work, seen, seenInit, out) ~ {
+    total = size(base);
+    id = root;
+    count = 0;
+    steps = 0;
+    while id >= 0 && id < total ~ {
+        if steps >= total {
+            dSelf = recordProofCallEdge(clone(*fnName), seen, seenInit, out);
+            return count;
+        };
+        steps = steps +| 1;
+        node = &get(*base, id);
+        if (*node) is AstNode::Proofs {
+            xs = &(((*node) as AstNode::Proofs).value);
+            if (*xs) is AstProofs::End { return count; };
+            c = (*xs) as AstProofs::Cons;
+            dP = pushProofEdgeWork(total, c.head, visited, work);
+            count = count +| 1;
+            id = c.tail;
+        } else if (*node) is AstNode::Expressions {
+            xs = &(((*node) as AstNode::Expressions).value);
+            if (*xs) is AstExpressions::End { return count; };
+            c = (*xs) as AstExpressions::Cons;
+            dP = pushProofEdgeWork(total, c.head, visited, work);
+            count = count +| 1;
+            id = c.tail;
+        } else {
+            return count;
+        };
+    };
+    return count;
+};
+fn pushProofValListWork(
+    base: &List<AstNode>,
+    root: Int,
+    visited: &mut HashSet<Int>,
+    work: &mut List<Int>,
+    fnName: &String,
+    seen: &mut HashSet<String>,
+    seenInit: &mut Bool,
+    out: &mut List<String>
+) -> Int writes(visited, work, seen, seenInit, out) ~ {
+    total = size(base);
+    id = root;
+    steps = 0;
+    while id >= 0 && id < total ~ {
+        if steps >= total {
+            dSelf = recordProofCallEdge(clone(*fnName), seen, seenInit, out);
+            return 0;
+        };
+        steps = steps +| 1;
+        node = &get(*base, id);
+        if !((*node) is AstNode::Validations) { return 0; };
+        v = &(((*node) as AstNode::Validations).value);
+        if (*v) is AstValidations::End { return 0; };
+        c = (*v) as AstValidations::Cons;
+        dP = pushProofEdgeWork(total, c.head, visited, work);
+        id = c.tail;
+    };
+    return 0;
+};
+fn peelProofExprId(
+    base: &List<AstNode>,
+    startId: Int,
+    fnName: &String,
+    seen: &mut HashSet<String>,
+    seenInit: &mut Bool,
+    out: &mut List<String>
+) -> Int writes(seen, seenInit, out) ~ {
+    total = size(base);
+    id = startId;
+    steps = 0;
+    while id >= 0 && id < total ~ {
+        if steps >= total {
+            dSelf = recordProofCallEdge(clone(*fnName), seen, seenInit, out);
+            return 0 - 1;
+        };
+        steps = steps +| 1;
+        node = &get(*base, id);
+        if (*node) is AstNode::Expression {
+            ev = &(((*node) as AstNode::Expression).value);
+            if (*ev) is AstExpression::Ascribed {
+                id = ((*ev) as AstExpression::Ascribed).e;
+            } else if (*ev) is AstExpression::Rebind {
+                id = ((*ev) as AstExpression::Rebind).e;
+            } else {
+                return id;
+            };
+        } else {
+            return id;
+        };
+    };
+    return id;
+};
+@noinline
+fn drainProofByEdgeWork(
+    base: &List<AstNode>,
+    sharedData: &List<SharedEnvData>,
+    instTargets: &HashMap<String, String>,
+    checkToImpl: &HashMap<String, String>,
+    fns: &FnTable,
+    fnNames: &List<String>,
+    fnInfo: &FnInfo,
+    visited: &mut HashSet<Int>,
+    work: &mut List<Int>,
+    seen: &mut HashSet<String>,
+    seenInit: &mut Bool,
+    out: &mut List<String>
+) -> Int writes(visited, work, seen, seenInit, out) ~ {
+    total = size(base);
+    let emptyExtra: List<AstNode> = [];
+    while size(work) > 0 ~ {
+        cur = get(work, size(work) - 1);
+        dPop = work.pop();
+        if cur >= 0 && cur < total {
+            nd = &get(*base, cur);
+            if (*nd) is AstNode::Proof {
+                pr = ((*nd) as AstNode::Proof).value;
+                if pr is AstProof::FApp {
+                    app = pr as AstProof::FApp;
+                    argCount = pushProofTermListWork(base, app.xs, visited, work, &fnInfo.name, seen, seenInit, out);
+                    fid = app.f;
+                    if fid >= 0 && fid < total {
+                        fnd = &get(*base, fid);
+                        if (*fnd) is AstNode::Proof {
+                            fpr = ((*fnd) as AstNode::Proof).value;
+                            rawName = String::new();
+                            if fpr is AstProof::ATerm {
+                                rawName = splitNameValue(base, &emptyExtra, (fpr as AstProof::ATerm).n);
+                            } else if fpr is AstProof::CTerm {
+                                vid = (fpr as AstProof::CTerm).v;
+                                if vid >= 0 && vid < total {
+                                    vnd = &get(*base, vid);
+                                    if (*vnd) is AstNode::Value && (((*vnd) as AstNode::Value).value is AstValue::VFnRef) {
+                                        rawName = splitNameValue(base, &emptyExtra, (((*vnd) as AstNode::Value).value as AstValue::VFnRef).n);
+                                    };
+                                };
+                            } else {
+                                dF = pushProofEdgeWork(total, fid, visited, work);
+                            };
+                            if size(&rawName.bytes) > 0 {
+                                target = resolveProofByEdgeTarget(sharedData, instTargets, checkToImpl, fns, fnNames, fnInfo, &rawName, argCount);
+                                dRec = recordProofCallEdge(target, seen, seenInit, out);
+                            };
+                        };
+                    };
+                } else if pr is AstProof::Forall {
+                    fa = pr as AstProof::Forall;
+                    dG = pushProofTermListWork(base, fa.gs, visited, work, &fnInfo.name, seen, seenInit, out);
+                    dB = pushProofEdgeWork(total, fa.b, visited, work);
+                } else if pr is AstProof::Implies {
+                    imp = pr as AstProof::Implies;
+                    dL = pushProofEdgeWork(total, imp.lhs, visited, work);
+                    dR = pushProofEdgeWork(total, imp.rhs, visited, work);
+                } else if pr is AstProof::TupleIndex {
+                    dT = pushProofEdgeWork(total, (pr as AstProof::TupleIndex).target, visited, work);
+                };
+            } else if (*nd) is AstNode::Expression {
+                ex = ((*nd) as AstNode::Expression).value;
+                if ex is AstExpression::Ascribed {
+                    dE = pushProofEdgeWork(total, (ex as AstExpression::Ascribed).e, visited, work);
+                } else if ex is AstExpression::Rebind {
+                    dE = pushProofEdgeWork(total, (ex as AstExpression::Rebind).e, visited, work);
+                } else if ex is AstExpression::F {
+                    call = ex as AstExpression::F;
+                    argCount = pushProofTermListWork(base, call.xs, visited, work, &fnInfo.name, seen, seenInit, out);
+                    fid = peelProofExprId(base, call.f, &fnInfo.name, seen, seenInit, out);
+                    if fid >= 0 && fid < total {
+                        fnd = &get(*base, fid);
+                        if (*fnd) is AstNode::Expression {
+                            fex = ((*fnd) as AstNode::Expression).value;
+                            rawName = String::new();
+                            if fex is AstExpression::Var {
+                                rawName = splitNameValue(base, &emptyExtra, (fex as AstExpression::Var).n);
+                            } else if fex is AstExpression::Val {
+                                vid = (fex as AstExpression::Val).v;
+                                if vid >= 0 && vid < total {
+                                    vnd = &get(*base, vid);
+                                    if (*vnd) is AstNode::Value && (((*vnd) as AstNode::Value).value is AstValue::VFnRef) {
+                                        rawName = splitNameValue(base, &emptyExtra, (((*vnd) as AstNode::Value).value as AstValue::VFnRef).n);
+                                    };
+                                };
+                            } else {
+                                dF = pushProofEdgeWork(total, fid, visited, work);
+                            };
+                            if size(&rawName.bytes) > 0 {
+                                target = resolveProofByEdgeTarget(sharedData, instTargets, checkToImpl, fns, fnNames, fnInfo, &rawName, argCount);
+                                dRec = recordProofCallEdge(target, seen, seenInit, out);
+                            };
+                        };
+                    };
+                } else if ex is AstExpression::TupleLit {
+                    dXs = pushProofTermListWork(base, (ex as AstExpression::TupleLit).xs, visited, work, &fnInfo.name, seen, seenInit, out);
+                } else if ex is AstExpression::TupleIndex {
+                    dT = pushProofEdgeWork(total, (ex as AstExpression::TupleIndex).target, visited, work);
+                };
+            } else if (*nd) is AstNode::Validation {
+                v = ((*nd) as AstNode::Validation).value;
+                if v is AstValidation::ProofCall {
+                    dE = pushProofEdgeWork(total, (v as AstValidation::ProofCall).e, visited, work);
+                } else if v is AstValidation::AssignProofVar {
+                    dE = pushProofEdgeWork(total, (v as AstValidation::AssignProofVar).e, visited, work);
+                } else if v is AstValidation::ProofAssert {
+                    dP = pushProofEdgeWork(total, (v as AstValidation::ProofAssert).p, visited, work);
+                } else if v is AstValidation::Assume {
+                    dP = pushProofEdgeWork(total, (v as AstValidation::Assume).p, visited, work);
+                } else if v is AstValidation::ProofBy {
+                    pb = v as AstValidation::ProofBy;
+                    dP = pushProofEdgeWork(total, pb.p, visited, work);
+                    dB = pushProofValListWork(base, pb.body, visited, work, &fnInfo.name, seen, seenInit, out);
+                } else if v is AstValidation::ProofIf {
+                    pi = v as AstValidation::ProofIf;
+                    dC = pushProofEdgeWork(total, pi.cond, visited, work);
+                    dY = pushProofValListWork(base, pi.yes, visited, work, &fnInfo.name, seen, seenInit, out);
+                    dN = pushProofValListWork(base, pi.no, visited, work, &fnInfo.name, seen, seenInit, out);
+                } else if v is AstValidation::Rewrite {
+                    dR = pushProofEdgeWork(total, (v as AstValidation::Rewrite).r, visited, work);
+                };
+            } else if (*nd) is AstNode::Rule {
+                rl = ((*nd) as AstNode::Rule).value;
+                if rl is AstRule::Refl {
+                    dP = pushProofEdgeWork(total, (rl as AstRule::Refl).p, visited, work);
+                } else if rl is AstRule::CheckGtZero {
+                    dP = pushProofEdgeWork(total, (rl as AstRule::CheckGtZero).p, visited, work);
+                } else if rl is AstRule::CheckRel {
+                    dP = pushProofEdgeWork(total, (rl as AstRule::CheckRel).p, visited, work);
+                } else if rl is AstRule::UserRewrite {
+                    dXs = pushProofTermListWork(base, (rl as AstRule::UserRewrite).xs, visited, work, &fnInfo.name, seen, seenInit, out);
+                };
+            } else if (*nd) is AstNode::Termination {
+                tv = ((*nd) as AstNode::Termination).value;
+                if tv is AstTermination::Counting {
+                    dE = pushProofEdgeWork(total, (tv as AstTermination::Counting).e, visited, work);
+                } else if tv is AstTermination::Parts {
+                    dE = pushProofEdgeWork(total, (tv as AstTermination::Parts).e, visited, work);
+                } else if tv is AstTermination::Shrinks {
+                    dE = pushProofEdgeWork(total, (tv as AstTermination::Shrinks).e, visited, work);
+                };
+            };
+        };
+    };
+    return 0;
+};
+fn pushContractProofEdgeWork(
+    base: &List<AstNode>,
+    root: Int,
+    visited: &mut HashSet<Int>,
+    work: &mut List<Int>,
+    fnName: &String,
+    seen: &mut HashSet<String>,
+    seenInit: &mut Bool,
+    out: &mut List<String>
+) -> Int writes(visited, work, seen, seenInit, out) ~ {
+    total = size(base);
+    if root < 0 || root >= total { return 0; };
+    let emptyExtra: List<AstNode> = [];
+    payload = splitStatementAt(base, &emptyExtra, root);
+    if !(payload is AstStatement::Block) { return 0; };
+    at = (payload as AstStatement::Block).xs;
+    steps = 0;
+    while at >= 0 && at < total ~ {
+        if steps >= total {
+            dSelf = recordProofCallEdge(clone(*fnName), seen, seenInit, out);
+            return 0;
+        };
+        steps = steps +| 1;
+        node = &get(*base, at);
+        if !((*node) is AstNode::Statements) { return 0; };
+        stmts = &(((*node) as AstNode::Statements).value);
+        if (*stmts) is AstStatements::End { return 0; };
+        cell = (*stmts) as AstStatements::Cons;
+        stmt = splitStatementAt(base, &emptyExtra, cell.head);
+        if stmt is AstStatement::ValidationStatement {
+            d0 = pushProofEdgeWork(total, (stmt as AstStatement::ValidationStatement).v, visited, work);
+        };
+        at = cell.tail;
+    };
+    return 0;
+};
+fn appendProofByCallEdges(
+    base: &List<AstNode>,
+    sharedData: &List<SharedEnvData>,
+    instTargets: &HashMap<String, String>,
+    checkToImpl: &HashMap<String, String>,
+    fns: &FnTable,
+    fnNames: &List<String>,
+    fnInfo: &FnInfo,
+    outIn: List<String>
+) -> List<String> ~ {
+    out = outIn;
+    let seen: HashSet<String> = HashSet::new();
+    seenInit = false;
+    let visited: HashSet<Int> = HashSet::new();
+    let work: List<Int> = [];
+    total = size(base);
+    let emptyExtra: List<AstNode> = [];
+    for blk in &fnInfo.blocks {
+        n = size(&blk.lines);
+        for si in 0..n {
+            row = get(&blk.lines, si);
+            if wordIs(row, 0, "ghost") && wordIs(row, 1, "validation") {
+                payload = ghostValidationAt(row);
+                vid = splitValidationAt(base, &emptyExtra, payload);
+                d0 = pushProofEdgeWork(total, vid, &mut visited, &mut work);
+            };
+        };
+    };
+    for lp in &fnInfo.loops {
+        if lp.invariantNode >= 0 && lp.invariantNode < total {
+            d1 = pushContractProofEdgeWork(base, lp.invariantNode, &mut visited, &mut work, &fnInfo.name, &mut seen, &mut seenInit, &mut out);
+        };
+        if lp.hasTerm {
+            d2 = pushProofEdgeWork(total, lp.termNode, &mut visited, &mut work);
+        };
+    };
+    if fnInfo.requiresNode >= 0 && fnInfo.requiresNode < total {
+        d3 = pushContractProofEdgeWork(base, fnInfo.requiresNode, &mut visited, &mut work, &fnInfo.name, &mut seen, &mut seenInit, &mut out);
+    };
+    if fnInfo.ensuresNode >= 0 && fnInfo.ensuresNode < total {
+        d4 = pushContractProofEdgeWork(base, fnInfo.ensuresNode, &mut visited, &mut work, &fnInfo.name, &mut seen, &mut seenInit, &mut out);
+    };
+    if fnInfo.hasTerm {
+        d5 = pushProofEdgeWork(total, fnInfo.termNode, &mut visited, &mut work);
+    };
+    if size(&work) > 0 {
+        dDrain = drainProofByEdgeWork(base, sharedData, instTargets, checkToImpl, fns, fnNames, fnInfo, &mut visited, &mut work, &mut seen, &mut seenInit, &mut out);
+    };
+    return out;
+};
+fn buildCallGraphWith(
+    prog: &FullProgram,
+    storage: &StorageInfo,
+    cloneByOwner: &HashMap<String, String>,
+    sharedData: &List<SharedEnvData>,
+    instTargets: &HashMap<String, String>,
+    checkToImpl: &HashMap<String, String>,
+    fns: &FnTable,
+    fnNames: &List<String>
+) -> HashMap<String, List<String>> ~ {
     let graph: HashMap<String, List<String>> = HashMap::new();
     for name in fnNames {
         fi = fnTableIndex(fns, name);
         if fi >= 0 && fi < size(&fns.items) {
-            graph.insert(clone(name), callNamesWithClones(&storage, fns, &cloneByOwner, &get(fns.items, fi)));
+            info = &get(fns.items, fi);
+            edges0 = callNamesWithClones(storage, fns, cloneByOwner, info);
+            edges = appendProofByCallEdges(&prog.arena, sharedData, instTargets, checkToImpl, fns, fnNames, info, edges0);
+            graph.insert(clone(name), edges);
         };
     };
     return graph;
 };
+fn buildCallGraph(prog: &FullProgram, fns: &FnTable, fnNames: &List<String>) -> HashMap<String, List<String>> ~ {
+    storage = protocolStorageOf(prog);
+    cloneByOwner = buildCloneByOwner(prog);
+    sharedData = buildSharedEnvData(&prog.shared);
+    instTargets = buildInstanceTargets(prog);
+    checkToImpl = defImplNameForCheckNameMap(&prog.defs);
+    return buildCallGraphWith(prog, &storage, &cloneByOwner, &sharedData, &instTargets, &checkToImpl, fns, fnNames);
+};
 fn reachesNameGraph(graph: &HashMap<String, List<String>>, caller: &FnInfo, start: &String, target: &String) -> Bool ~ {
+    if *start = *target { return true; };
+    gIdx0 = graph.lookupIndex(start);
+    if gIdx0 >= 0 && size(graph.valueRefAt(gIdx0)) = 0 { return false; };
     seen = HashSet::new();
     work = [clone(start)];
     while size(&work) > 0 ~ {
@@ -2355,8 +2905,14 @@ fn checkProgramDynSlotCalls(allFns: &FnTable, mainInfo: &FnInfo, fnNames: &List<
 };
 
 // Returns the name of a function in an indirect cycle, or "" if none.
-fn indirectCycleWithMainClones(storage: &StorageInfo, table: &TypeTable, cloneByOwner: &HashMap<String, String>, dropByOwner: &HashMap<String, String>, allFns: &FnTable, hasMain: Bool, mainInfo: &FnInfo, fnNames: &List<String>, conversions: &List<FnConversion>) -> String ~ {
-    return indirectCycleWithMainCore(true, storage, table, cloneByOwner, dropByOwner, allFns, hasMain, mainInfo, fnNames, conversions);
+fn indirectCycleWithMainClonesWith(prog: &FullProgram, storage: &StorageInfo, table: &TypeTable, cloneByOwner: &HashMap<String, String>, dropByOwner: &HashMap<String, String>, sharedData: &List<SharedEnvData>, instTargets: &HashMap<String, String>, checkToImpl: &HashMap<String, String>, allFns: &FnTable, hasMain: Bool, mainInfo: &FnInfo, fnNames: &List<String>, conversions: &List<FnConversion>) -> String ~ {
+    return indirectCycleWithMainCore(true, true, &prog.arena, sharedData, instTargets, checkToImpl, storage, table, cloneByOwner, dropByOwner, allFns, hasMain, mainInfo, fnNames, conversions);
+};
+fn indirectCycleWithMainClones(prog: &FullProgram, storage: &StorageInfo, table: &TypeTable, cloneByOwner: &HashMap<String, String>, dropByOwner: &HashMap<String, String>, allFns: &FnTable, hasMain: Bool, mainInfo: &FnInfo, fnNames: &List<String>, conversions: &List<FnConversion>) -> String ~ {
+    sharedData = buildSharedEnvData(&prog.shared);
+    instTargets = buildInstanceTargets(prog);
+    checkToImpl = defImplNameForCheckNameMap(&prog.defs);
+    return indirectCycleWithMainClonesWith(prog, storage, table, cloneByOwner, dropByOwner, &sharedData, &instTargets, &checkToImpl, allFns, hasMain, mainInfo, fnNames, conversions);
 };
 fn pushStringMapEntry(m: &mut HashMap<String, List<String>>, k: String, v: String) -> Int ~ {
     idx = m.lookupIndex(&k);
@@ -2367,7 +2923,7 @@ fn pushStringMapEntry(m: &mut HashMap<String, List<String>>, k: String, v: Strin
     };
     return 0;
 };
-fn indirectCycleWithMainCore(withClones: Bool, storage: &StorageInfo, table: &TypeTable, cloneByOwner: &HashMap<String, String>, dropByOwner: &HashMap<String, String>, allFns: &FnTable, hasMain: Bool, mainInfo: &FnInfo, fnNames: &List<String>, conversions: &List<FnConversion>) -> String ~ {
+fn indirectCycleWithMainCore(withClones: Bool, withProofBy: Bool, arena: &List<AstNode>, sharedData: &List<SharedEnvData>, instTargets: &HashMap<String, String>, checkToImpl: &HashMap<String, String>, storage: &StorageInfo, table: &TypeTable, cloneByOwner: &HashMap<String, String>, dropByOwner: &HashMap<String, String>, allFns: &FnTable, hasMain: Bool, mainInfo: &FnInfo, fnNames: &List<String>, conversions: &List<FnConversion>) -> String ~ {
     let addrTaken: HashMap<String, List<String>> = HashMap::new();
     let boxedTaken: HashMap<String, List<String>> = HashMap::new();
     let dropTaken: HashMap<String, List<String>> = HashMap::new();
@@ -2419,15 +2975,18 @@ fn indirectCycleWithMainCore(withClones: Bool, storage: &StorageInfo, table: &Ty
     let indirectMap: HashMap<String, List<String>> = HashMap::new();
     for name in fnNames {
         if hasMain && name = mainInfo.name {
-            dEdges = if withClones { callNamesWithClonesAndDrops(storage, table, allFns, cloneByOwner, dropByOwner, mainInfo) } else { callNamesOf(mainInfo) };
+            dEdges0 = if withClones { callNamesWithClonesAndDrops(storage, table, allFns, cloneByOwner, dropByOwner, mainInfo) } else { callNamesOf(mainInfo) };
+            dEdges = if withProofBy { appendProofByCallEdges(arena, sharedData, instTargets, checkToImpl, allFns, fnNames, mainInfo, dEdges0) } else { dEdges0 };
             directMap.insert(clone(name), dEdges);
             indirectMap.insert(clone(name), indirectTargetsOfFn(allFns, fnNames, &boxedTaken, &addrTaken, &dropTaken, &slotTaken, mainInfo));
         } else {
             fi = fnTableIndex(allFns, name);
             if fi >= 0 && fi < size(&allFns.items) {
-                dEdges = if withClones { callNamesWithClonesAndDrops(storage, table, allFns, cloneByOwner, dropByOwner, &get(allFns.items, fi)) } else { callNamesOf(&get(allFns.items, fi)) };
+                fInfo = &get(allFns.items, fi);
+                dEdges0 = if withClones { callNamesWithClonesAndDrops(storage, table, allFns, cloneByOwner, dropByOwner, fInfo) } else { callNamesOf(fInfo) };
+                dEdges = if withProofBy { appendProofByCallEdges(arena, sharedData, instTargets, checkToImpl, allFns, fnNames, fInfo, dEdges0) } else { dEdges0 };
                 directMap.insert(clone(name), dEdges);
-                indirectMap.insert(clone(name), indirectTargetsOfFn(allFns, fnNames, &boxedTaken, &addrTaken, &dropTaken, &slotTaken, &get(allFns.items, fi)));
+                indirectMap.insert(clone(name), indirectTargetsOfFn(allFns, fnNames, &boxedTaken, &addrTaken, &dropTaken, &slotTaken, fInfo));
             } else {
                 directMap.insert(clone(name), emptyStringList());
                 indirectMap.insert(clone(name), emptyStringList());
@@ -2450,7 +3009,11 @@ fn indirectCycleWithMain(allFns: &FnTable, hasMain: Bool, mainInfo: &FnInfo, fnN
     emptyTbl = emptyTypeTable();
     let emptyCl: HashMap<String, String> = HashMap::new();
     let emptyDr: HashMap<String, String> = HashMap::new();
-    return indirectCycleWithMainCore(false, &emptySt, &emptyTbl, &emptyCl, &emptyDr, allFns, hasMain, mainInfo, fnNames, conversions);
+    let emptyArena: List<AstNode> = [];
+    let emptySd: List<SharedEnvData> = [];
+    let emptyInst: HashMap<String, String> = HashMap::new();
+    let emptyC2I: HashMap<String, String> = HashMap::new();
+    return indirectCycleWithMainCore(false, false, &emptyArena, &emptySd, &emptyInst, &emptyC2I, &emptySt, &emptyTbl, &emptyCl, &emptyDr, allFns, hasMain, mainInfo, fnNames, conversions);
 };
 fn anyTargetReaches(directMap: &HashMap<String, List<String>>, indirectMap: &HashMap<String, List<String>>, inds: &List<String>, name: &String) -> Bool ~ {
     for target in inds {

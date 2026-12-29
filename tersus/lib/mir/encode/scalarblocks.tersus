@@ -4,7 +4,7 @@ import std::map::map { HashMap };
 import std::multimap::multimap { MultiMap };
 import std::set::set { HashSet };
 
-import data::ast::ast { AstNode, AstRel, AstValidation, AstBuiltin, AstValue };
+import data::ast::ast { AstNode, AstRel, AstTermination, AstValidation, AstBuiltin, AstValue };
 import data::codec::codec {
     dynTypeTag,
     Token,
@@ -36,7 +36,9 @@ import mir::analysis::fninfo {
     LoopInfo,
     SplitEnv,
     StorageInfo,
+    fnTableContains,
     fnTableIndex,
+    isFnConstTokens,
     isModelBoxName,
     isModelSequenceName,
     isModelSliceName,
@@ -51,22 +53,39 @@ import mir::analysis::liveness {
     localTermTransfer
 };
 import mir::analysis::rows { blockTermLine, parseCallTerm, parseRefSteps, termSuccessors };
-import mir::analysis::types { TypeDeclInfo, TypeTable, baseNameOf, listElement };
+import mir::analysis::types {
+    TypeDeclInfo,
+    TypeTable,
+    baseNameOf,
+    fieldsOfRef,
+    holdsMutRef,
+    isMutRef,
+    listElement,
+    scalarType,
+    tableBaseName,
+    tupleElemTypes
+};
 import mir::encode::analysis {
     aliasingOfWithConflicted, candidateModelled, candidatePlaces,
     definitelyAssigned, intListHas, invariantParents, loopRegions,
     predecessorEdges, resolveRef, swapRefRootTok, validationLivenessWithFlag
 };
 import mir::encode::calls {
-    TermInfo, applyIndexInstances, callProof, dedupOperands, entryVariantSteps, indexInstances, proofIndexes
+    TermInfo, applyIndexInstances, assumeReturnIntBounds, callProof, checkProofArgBounds, dedupOperands,
+    directCallVariantSteps, entryVariantSteps, indexInstances, markStored, proofCallFnAdmitted, proofCalleeAdmitted,
+    proofIndexes, realSizeParamCount, resolveProofCalleeName, resolveProofFnIndex, uniqueSuffixFn
 };
-import mir::encode::checks { localTypeOf };
+import mir::encode::checks {
+    localTypeOf,
+    reachesNameGraph
+};
 import mir::encode::composites {
     TypedSteps, WordRange, encodeCompositeAssignment, narrowedInputFacts, enumSwitchBranch, variantTestAt,
     propagateDeferredInvRef, sizeParameterSteps, typeIntKindBounded, typeSteps, validOperand, validSizeParams
 };
 import mir::encode::contracts {
-    ContractSectionResult, RuleState, appendSteps, contractSteps, definitionEnvSplit, exportContractDefs, exprToProof,
+    ContractSectionResult, RuleState, appendSteps, applyEntryContractDefs, calleeEnsuresContractWithDefs,
+    contractClauses, contractSteps, contractStepsWithDefs, definitionEnvSplit, exportContractDefs, exprToProof,
     functionContract, functionContractWithDefs, functionRequiresContractWithDefs, rewriteSteps, ruleAssertion
 };
 import mir::encode::lifetimes {
@@ -76,7 +95,7 @@ import mir::encode::lifetimes {
 import mir::encode::literalfacts { placeBlockLiterals };
 import mir::encode::loops {
     CondCfgInfo, CondEntry, LoopEncoding, LoopGuardGraph, blockIndexById, analyzeLoopConditionCfg, canUseFastLoop, compareRel,
-    directLoopExit, encodeLoop, encodeLoopCfg, fastGuardRows, loopAssigned, loopGuardGraph, sortedInts
+    directLoopExit, encodeLoop, encodeLoopCfg, fastGuardRows, loopAssigned, loopGuardGraph, remapProofCallEnv, sortedInts, terminationAt
 };
 import mir::encode::models { effectiveModelTag, modelPostClauses, modelPreClauses };
 import mir::encode::notes { maybeNotedProof, tagStepsContext };
@@ -104,10 +123,12 @@ import mir::encode::types {
     paramSourceType,
     recordTempType,
     recordTempTypeFromHint,
-    splitEnvHas
+    splitEnvHas,
+    splitEnvLookup
 };
 import mir::encode::variants {
     assumeVariantPredSteps,
+    requireNarrowedProofArgs,
     variantFamily,
     variantPredicate,
     variantRequirement
@@ -118,6 +139,7 @@ import mir::encode::wire {
     EncBlock,
     EncStep,
     LambdaInfo,
+    ProofCallerTerm,
     ProofDiagState,
     RefResult,
     SourceMark,
@@ -157,14 +179,18 @@ import mir::encode::wire {
     splitValidationItems,
     stripEncSteps,
     termRef,
-    trimRecipes
+    trimRecipes,
+    validatorSymbol
 };
 import mir::full::full { FullBlock, FullProgram };
 import mir::full::records { EnvEntry, splitNodeRef };
 import mir::full::tokens {
+    argEnd,
     integerAt,
     intToken,
     isRefAt,
+    isSharedRefAt,
+    numberAt,
     operandEnd,
     quotedAt,
     sliceTokens,
@@ -440,9 +466,9 @@ fn isGhostListOpRow(row: &List<Token>) -> Bool ~ {
 fn callCalleeIsGhost(penv: &ProgramEnv, row: &List<Token>) -> Bool ~ {
     if !wordIs(row, 0, "call") || !wordIs(row, 1, "const") || !wordIs(row, 2, "fn") { return false; };
     nm = textAt(row, 3);
-    if HashSet::contains(&penv.ghostFns, &nm) { return true; };
+    if HashSet::contains(&penv.proofSets.ghostFns, &nm) { return true; };
     bn = baseNameOf(&nm);
-    return HashSet::contains(&penv.ghostFns, &bn);
+    return HashSet::contains(&penv.proofSets.ghostFns, &bn);
 };
 fn erasedLocalsPass(penv: &ProgramEnv, info: &FnInfo, erased: &mut HashSet<Int>) -> Bool writes(erased) ~ {
     changed = false;
@@ -505,7 +531,7 @@ fn computeErasedLocals(prog: &FullProgram, penv: &ProgramEnv, info: &FnInfo) -> 
 };
 fn computeExactGhostTemps(penv: &ProgramEnv, info: &FnInfo) -> HashSet<Int> ~ {
     let out: HashSet<Int> = HashSet::new();
-    if !HashSet::contains(&penv.ghostFns, &info.name) { return out; };
+    if !HashSet::contains(&penv.proofSets.ghostFns, &info.name) { return out; };
     let disqualified: HashSet<Int> = HashSet::new();
     for p in &info.params { disqualified.insert(p); };
     for blk in &info.blocks {
@@ -2409,8 +2435,371 @@ fn emitProofByGoalLeaf(
     };
     return ProofByRun { ok: ok, extra: extra, state: state };
 };
+fn resolveProofByCallee(
+    penv: &ProgramEnv,
+    env: &SplitEnv,
+    state: &BuildState,
+    rawName: &String,
+    argCount: Int
+) -> Option<String> ~ {
+    lu = splitEnvLookup(&penv.sharedData, env, rawName);
+    if lu.found {
+        if isFnConstTokens(&lu.value) {
+            target = textAt(&lu.value, 2);
+            return resolveProofCalleeName(penv, state.isGeneric, &target, argCount);
+        };
+        return Option::None;
+    };
+    itIdx = penv.instanceTargets.lookupIndex(rawName);
+    if itIdx >= 0 {
+        tRef = penv.instanceTargets.valueRefAt(itIdx);
+        ilu = splitEnvLookup(&penv.sharedData, env, tRef);
+        if ilu.found && isFnConstTokens(&ilu.value) {
+            itarget = textAt(&ilu.value, 2);
+            return resolveProofCalleeName(penv, state.isGeneric, &itarget, argCount);
+        };
+        return resolveProofCalleeName(penv, state.isGeneric, tRef, argCount);
+    };
+    if fnTableContains(&penv.functions, rawName) {
+        return resolveProofCalleeName(penv, state.isGeneric, rawName, argCount);
+    };
+    if !rawName.contains("$") && !rawName.contains("::") {
+        uf = uniqueSuffixFn(penv, env, rawName);
+        if uf is Option::Some {
+            uv = (uf as Option::Some).value;
+            return resolveProofCalleeName(penv, state.isGeneric, &uv, argCount);
+        };
+    };
+    return Option::None;
+};
+fn mirTyIsLinearOrCellPerm(penv: &ProgramEnv, nm: &String, base: &String, inst: &String, tbase: &String) -> Bool ~ {
+    cpLen = size(&penv.storage.cellPermName.bytes);
+    if cpLen > 0 && (*nm = penv.storage.cellPermName || *base = penv.storage.cellPermName || *inst = penv.storage.cellPermName || *tbase = penv.storage.cellPermName) {
+        return true;
+    };
+    if (size(&penv.storage.dynNames.refMut.bytes) > 0 && (*base = penv.storage.dynNames.refMut || *nm = penv.storage.dynNames.refMut))
+        || (size(&penv.storage.dynNames.exclusiveWitness.bytes) > 0 && (*base = penv.storage.dynNames.exclusiveWitness || *nm = penv.storage.dynNames.exclusiveWitness)) {
+        return true;
+    };
+    return HashSet::contains(&penv.proofSets.linearTypes, nm)
+        || HashSet::contains(&penv.proofSets.linearTypes, base)
+        || HashSet::contains(&penv.proofSets.linearTypes, inst)
+        || HashSet::contains(&penv.proofSets.linearTypes, tbase);
+};
+fn mirTyIsDropContainer(penv: &ProgramEnv, nm: &String, base: &String, inst: &String, tbase: &String) -> Bool ~ {
+    return HashSet::contains(&penv.proofSets.dropTypes, nm)
+        || HashSet::contains(&penv.proofSets.dropTypes, base)
+        || HashSet::contains(&penv.proofSets.dropTypes, inst)
+        || HashSet::contains(&penv.proofSets.dropTypes, tbase)
+        || isModelSequenceName(&penv.storage, base)
+        || isModelBoxName(&penv.storage, base);
+};
+fn mirTyForbidsProofCallGo(
+    penv: &ProgramEnv,
+    ty: &List<Token>,
+    allowDropBlock: Bool,
+    visited: &mut HashSet<String>,
+    depth: Int
+) -> Bool writes(visited) ~ {
+    // Fail closed on depth overflow or malformed empty types.
+    if depth > 16 || size(ty) = 0 { return true; };
+    if scalarType(ty) { return false; };
+    if wordIs(ty, 0, "param") { return false; };
+    if isMutRef(ty) { return true; };
+    if wordIs(ty, 0, "block") || wordIs(ty, 0, "blockr") || wordIs(ty, 0, "uninit") {
+        if !allowDropBlock { return true; };
+        elEnd = typeEnd(ty, 1);
+        if elEnd <= 1 || elEnd > size(ty) { return true; };
+        el = sliceTokens(ty, 1, elEnd);
+        return mirTyForbidsProofCallGo(penv, &el, false, visited, depth +| 1);
+    };
+    if isSharedRefAt(ty, 0) {
+        inner = unwrapRefTokens(ty);
+        return mirTyForbidsProofCallGo(penv, &inner, false, visited, depth +| 1);
+    };
+    if wordIs(ty, 0, "addr") || wordIs(ty, 0, "array") || wordIs(ty, 0, "list") {
+        elEnd = typeEnd(ty, 1);
+        if elEnd <= 1 || elEnd > size(ty) { return true; };
+        el = sliceTokens(ty, 1, elEnd);
+        return mirTyForbidsProofCallGo(penv, &el, false, visited, depth +| 1);
+    };
+    if wordIs(ty, 0, "tuple") {
+        elems = tupleElemTypes(ty);
+        for el in &elems {
+            if mirTyForbidsProofCallGo(penv, el, false, visited, depth +| 1) { return true; };
+        };
+        return false;
+    };
+    if wordIs(ty, 0, "named") {
+        if size(ty) < 3 { return true; };
+        nm = textAt(ty, 1);
+        inst = instanceNameAt(ty, 0);
+        base = baseNameOf(&nm);
+        tbase = tableBaseName(&penv.table, &inst);
+        if mirTyIsLinearOrCellPerm(penv, &nm, &base, &inst, &tbase) { return true; };
+        argc = numberAt(ty, 2);
+        if argc < 0 { return true; };
+        cur = 3;
+        for ai in 0..argc [{ affirm cur >= 0; }] {
+            nxt = argEnd(ty, cur);
+            if nxt <= cur || nxt > size(ty) { return true; };
+            if wordIs(ty, cur, "type") {
+                argTy = sliceTokens(ty, cur +| 1, nxt);
+                if mirTyForbidsProofCallGo(penv, &argTy, false, visited, depth +| 1) { return true; };
+            };
+            cur = nxt;
+        };
+        if HashSet::contains(visited, &inst) { return false; };
+        visited.insertBorrowed(&inst);
+        isDrop = mirTyIsDropContainer(penv, &nm, &base, &inst, &tbase);
+        dIdx = penv.table.decls.lookupIndex(&inst);
+        if dIdx < 0 { dIdx = penv.table.decls.lookupIndex(&base); };
+        if dIdx < 0 { dIdx = penv.table.decls.lookupIndex(&nm); };
+        if dIdx < 0 { dIdx = penv.table.decls.lookupIndex(&tbase); };
+        if dIdx >= 0 {
+            d = penv.table.decls.valueRefAt(dIdx);
+            if (*d).isStruct {
+                sfs = &(*d).structFields;
+                for fi in 0..size(sfs) {
+                    if fi < size(sfs) && mirTyForbidsProofCallGo(penv, &get(*sfs, fi).ty, isDrop, visited, depth +| 1) {
+                        return true;
+                    };
+                };
+            } else {
+                evs = &(*d).enumVariants;
+                for vi in 0..size(evs) {
+                    if vi < size(evs) {
+                        vr = &get(*evs, vi);
+                        vfs = &(*vr).fields;
+                        for fi in 0..size(vfs) {
+                            if fi < size(vfs) && mirTyForbidsProofCallGo(penv, &get(*vfs, fi).ty, isDrop, visited, depth +| 1) {
+                                return true;
+                            };
+                        };
+                    };
+                };
+            };
+        };
+        return false;
+    };
+    if wordIs(ty, 0, "variant") {
+        if size(ty) < 2 { return true; };
+        vname = textAt(ty, 1);
+        fam = variantFamily(&vname);
+        vbase = baseNameOf(&fam);
+        vtbase = tableBaseName(&penv.table, &fam);
+        if mirTyIsLinearOrCellPerm(penv, &fam, &vbase, &fam, &vtbase) { return true; };
+        if HashSet::contains(visited, &vname) { return false; };
+        visited.insertBorrowed(&vname);
+        isDropV = mirTyIsDropContainer(penv, &fam, &vbase, &fam, &vtbase);
+        fr = fieldsOfRef(&penv.table, ty);
+        if fr.found {
+            for fi in 0..size(fr.fields) {
+                if fi < size(fr.fields) && mirTyForbidsProofCallGo(penv, &get(*fr.fields, fi).ty, isDropV, visited, depth +| 1) {
+                    return true;
+                };
+            };
+        };
+        return false;
+    };
+    // Fail closed on fn, fnc, closures, proj, forall, var, and unknown tags.
+    return true;
+};
+fn mirTyForbidsProofCall(penv: &ProgramEnv, ty: &List<Token>) -> Bool ~ {
+    let visited: HashSet<String> = HashSet::new();
+    if mirTyForbidsProofCallGo(penv, ty, false, &mut visited, 0) { return true; };
+    return holdsMutRef(&penv.storage, &penv.table, ty);
+};
+fn encodeProofByCall(
+    penv: &ProgramEnv,
+    caller: &FnInfo,
+    termInfo: &TermInfo,
+    envNow: &SplitEnv,
+    callProofId: Int,
+    extraIn: List<AstNode>,
+    stepsIn: List<EncStep>,
+    stateIn: BuildState
+) -> ArenaStepsResult ~ {
+    extra = extraIn;
+    steps = stepsIn;
+    state = stateIn;
+    ok = false;
+    p = splitTermView(&penv.baseArena, &extra, callProofId);
+    if p is PackTerm::Call {
+        call = p as PackTerm::Call;
+        sym = proofBuiltin(&penv.baseArena, &extra, call.f);
+        head = splitTermView(&penv.baseArena, &extra, call.f);
+        if !sym.found && head is PackTerm::Atom {
+            rawName = splitNameValue(&penv.baseArena, &extra, (head as PackTerm::Atom).n);
+            argIds = splitTermItems(&penv.baseArena, &extra, call.xs);
+            resolved = resolveProofByCallee(penv, envNow, &state, &rawName, size(&argIds));
+            if resolved is Option::Some {
+                calleeName = (resolved as Option::Some).value;
+                fi = resolveProofFnIndex(penv, &calleeName);
+                if fi >= 0 && fi < size(&penv.functions.items) {
+                    callee = &get(penv.functions.items, fi);
+                    isGhost = HashSet::contains(&penv.proofSets.ghostFns, &calleeName)
+                        || HashSet::contains(&penv.proofSets.ghostFns, &(*callee).name);
+                    admitted = isGhost && proofCalleeAdmitted(penv, &calleeName) && proofCallFnAdmitted(penv, &(*callee).name, callee);
+                    if admitted && (*callee).hasTerm {
+                        ct = terminationAt(&penv.baseArena, &extra, (*callee).termNode);
+                        if ct is Option::Some && (ct as Option::Some).value is AstTermination::MayDiverge { admitted = false; };
+                    };
+                    if admitted && mirTyForbidsProofCall(penv, &(*callee).retType) { admitted = false; };
+                    if admitted {
+                        for pId in &(*callee).params {
+                            lt = localTypeOf(callee, pId);
+                            if lt is Option::Some && mirTyForbidsProofCall(penv, &(lt as Option::Some).value) { admitted = false; };
+                        };
+                    };
+                    paramCount = size(&(*callee).params) -| realSizeParamCount(&(*callee).sizeParams);
+                    bindCount = if size(&argIds) = size(&(*callee).params) { size(&(*callee).params) } else { paramCount };
+                    if admitted && (paramCount = size(&argIds) || size(&(*callee).params) = size(&argIds)) && paramCount >= 0 && bindCount >= 0 {
+                        let argRefs: List<ValueRef> = [];
+                        argsOk = true;
+                        for aid in &argIds {
+                            if argsOk {
+                                rawIdxs = proofIndexes(penv, &extra, envNow, aid);
+                                idxs = dedupOperands(&rawIdxs);
+                                inst = applyIndexInstances(penv, &idxs, ArenaStepsResult { ok: true, extra: extra, steps: steps, state: state });
+                                extra = inst.extra;
+                                steps = inst.steps;
+                                state = inst.state;
+                                if !inst.ok {
+                                    argsOk = false;
+                                } else {
+                                    ar = proofOperand(penv, extra, envNow, aid, state);
+                                    extra = ar.extra;
+                                    state = ar.state;
+                                    if !ar.ok {
+                                        argsOk = false;
+                                    } else {
+                                        steps = appendSteps(steps, &ar.steps);
+                                        argRefs.push(ar.value);
+                                    };
+                                };
+                            };
+                        };
+                        if argsOk {
+                            tags = requireNarrowedProofArgs(callee, &argRefs, state);
+                            steps = appendSteps(steps, &tags.steps);
+                            state = tags.state;
+                            if !tags.ok { argsOk = false; };
+                        };
+                        if argsOk && !state.symbols.skipIntRangeChecks {
+                            for i in 0..bindCount {
+                                if argsOk && i < size(&argRefs) && i < size(&(*callee).params) {
+                                    lt = localTypeOf(callee, get(&(*callee).params, i));
+                                    if lt is Option::Some {
+                                        chk = checkProofArgBounds(penv, &(lt as Option::Some).value, get(&argRefs, i), steps, state);
+                                        steps = chk.steps;
+                                        state = chk.state;
+                                        if !chk.ok { argsOk = false; };
+                                    };
+                                };
+                            };
+                        };
+                        let snapLocals: List<Int> = [];
+                        let bindings: HashMap<Int, List<Token>> = HashMap::new();
+                        if argsOk {
+                            for i in 0..bindCount {
+                                if i < size(&argRefs) && i < size(&(*callee).params) {
+                                    rVal = get(&argRefs, i);
+                                    snap = freshLocal(state);
+                                    steps.push(assignStep(snap.id, clone(rVal)));
+                                    state = copyProofValueMeta(snap.state, &rVal, snap.id);
+                                    plt0 = localTypeOf(callee, get(&(*callee).params, i));
+                                    if plt0 is Option::Some {
+                                        pty0 = unwrapRefTokens(&(plt0 as Option::Some).value);
+                                        le0 = listElement(&penv.storage, &pty0);
+                                        if le0 is Option::Some {
+                                            state.symbols.seqElemTypes.insert(snap.id, (le0 as Option::Some).value);
+                                        } else if wordIs(&pty0, 0, "array") {
+                                            ae0 = typeEnd(&pty0, 1);
+                                            if ae0 > 1 && ae0 <= size(&pty0) {
+                                                state.symbols.seqElemTypes.insert(snap.id, sliceTokens(&pty0, 1, ae0));
+                                            };
+                                        } else if wordIs(&pty0, 0, "named") {
+                                            state.symbols.structLocalTypes.insert(snap.id, instanceNameAt(&pty0, 0));
+                                        };
+                                    };
+                                    snapLocals.push(snap.id);
+                                    bindings.insert(get(&(*callee).params, i), [word(String::fromStr("copy")), intToken(snap.id)]);
+                                };
+                            };
+                            if size(&(*callee).sizeParams) > 0 && size(&snapLocals) = size(&(*callee).params) {
+                                sized = sizeParameterSteps(false, callee, &snapLocals, StepsResult { ok: true, steps: [], state: state });
+                                state = sized.state;
+                                if !sized.ok { argsOk = false; } else { steps = appendSteps(steps, &sized.steps); };
+                            };
+                        };
+                        if argsOk {
+                            resAlloc = freshLocal(state);
+                            resLocal = resAlloc.id;
+                            state = resAlloc.state;
+                            calleeEnv = remapProofCallEnv(penv, &(*callee).env, &bindings, resLocal);
+                            reqClauses = contractClauses(&penv.baseArena, &extra, (*callee).requiresNode);
+                            if reqClauses.ok {
+                                savedStrictCall = mem::replace(&mut state.proofDiag.strictReadChecks, false);
+                                reqSec = contractStepsWithDefs(penv, false, &reqClauses.items, RuleState { ok: true, extra: extra, steps: [], state: state, env: clone(calleeEnv), nextLocal: 0 });
+                                reqRs = reqSec.ruleState;
+                                extra = reqRs.extra;
+                                state = reqRs.state;
+                                if reqRs.ok {
+                                    callCtx = "calling ".concatString(&(*callee).name);
+                                    reqSteps = tagStepsContext(state.keepNotes, reqRs.steps, 0, &callCtx);
+                                    steps = appendSteps(steps, &reqSteps);
+                                    rec = reachesNameGraph(&penv.callGraph, caller, &(*callee).name, &caller.name);
+                                    varStep = directCallVariantSteps(penv, caller, callee, &calleeEnv, termInfo, rec, extra, state);
+                                    extra = varStep.extra;
+                                    state = varStep.state;
+                                    if varStep.ok {
+                                        steps = appendSteps(steps, &varStep.steps);
+                                        vSym = validatorSymbol(&penv.checkToImpl, &(*callee).name);
+                                        symId = internSymbol(ValidatorSymbol::Call { name: vSym.asStr() }, &mut state);
+                                        steps.push(applySymStep(resLocal, symId, argRefs));
+                                        retOk = true;
+                                        if !state.symbols.skipIntRangeChecks {
+                                            withRet = assumeReturnIntBounds(penv, callee, resLocal, steps, markStored(state, resLocal));
+                                            steps = withRet.steps;
+                                            state = withRet.state;
+                                            retOk = withRet.ok;
+                                        };
+                                        if retOk {
+                                            resultEnv = applyEntryContractDefs(penv, calleeEnv, &reqSec.defs);
+                                            savedEnsFlag = mem::replace(&mut state.inCalleeEnsures, true);
+                                            savedSkipInt = state.symbols.skipIntRangeChecks;
+                                            state.symbols.skipIntRangeChecks = true;
+                                            ensSec = calleeEnsuresContractWithDefs(penv, &reqSec.defs, (*callee).ensuresNode, RuleState { ok: true, extra: extra, steps: [], state: state, env: resultEnv, nextLocal: 0 });
+                                            ensRs = ensSec.ruleState;
+                                            extra = ensRs.extra;
+                                            state = ensRs.state;
+                                            dRestEns = mem::replace(&mut state.inCalleeEnsures, savedEnsFlag);
+                                            state.symbols.skipIntRangeChecks = savedSkipInt;
+                                            if ensRs.ok {
+                                                steps = appendSteps(steps, &ensRs.steps);
+                                                state = exportContractDefs(state, &reqSec.defs);
+                                                state = exportContractDefs(state, &ensSec.defs);
+                                                ok = true;
+                                            };
+                                        };
+                                    };
+                                };
+                                dRestStrictCall = mem::replace(&mut state.proofDiag.strictReadChecks, savedStrictCall);
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    if !ok { state.hardRefusal = true; };
+    return ArenaStepsResult { ok: ok, extra: extra, steps: steps, state: state };
+};
 fn encodeProofByStmts(
     penv: &ProgramEnv,
+    caller: &FnInfo,
+    termInfo: &TermInfo,
     innerBaseEnv: &SplitEnv,
     goalEnv: &SplitEnv,
     goalIds: &List<Int>,
@@ -2525,6 +2914,25 @@ fn encodeProofByStmts(
                             };
                         };
                     };
+                } else if clause is AstValidation::ProofCall {
+                    callExprId = (clause as AstValidation::ProofCall).e;
+                    startLen = size(&curSteps);
+                    envNow = definitionEnvSplit(penv, clone(*innerBaseEnv), &state);
+                    converted = exprToProof(&penv.baseArena, extra, callExprId);
+                    extra = converted.extra;
+                    if !converted.ok {
+                        ok = false;
+                    } else {
+                        res = encodeProofByCall(penv, caller, termInfo, &envNow, converted.id, extra, curSteps, state);
+                        extra = res.extra;
+                        curSteps = res.steps;
+                        state = res.state;
+                        if !res.ok {
+                            ok = false;
+                        } else {
+                            curSteps = tagProofStepsLine(state.keepNotes, curSteps, startLen, curSpan.line);
+                        };
+                    };
                 } else if clause is AstValidation::ProofBy {
                     pb = clause as AstValidation::ProofBy;
                     envNow = definitionEnvSplit(penv, clone(*innerBaseEnv), &state);
@@ -2532,7 +2940,7 @@ fn encodeProofByStmts(
                     subAfterId = subEntryId +| 1;
                     *nextSynth = subEntryId +| 2;
                     extraBlocks.push(finishProofBlock(curBlockId, curSteps, curMarks, ExecutionEnd::Branch { yes: subEntryId, no: subAfterId, yesSteps: [], noSteps: [] }, trackSource));
-                    subRun = encodeProofBySubCfg(penv, &envNow, pb.p, pb.body, subEntryId, curSpan, trackSource, extra, state, nextSynth, extraBlocks, leafBudget);
+                    subRun = encodeProofBySubCfg(penv, caller, termInfo, &envNow, pb.p, pb.body, subEntryId, curSpan, trackSource, extra, state, nextSynth, extraBlocks, leafBudget);
                     extra = subRun.extra;
                     state = subRun.state;
                     curSteps = [];
@@ -2581,7 +2989,7 @@ fn encodeProofByStmts(
                                     *leafBudget = *leafBudget - 1;
                                     dE1 = mem::replace(&mut state.exports, clone(savedExportsIf));
                                     dL1 = trimRecipes(&mut state, savedLambdasIf);
-                                    yr = encodeProofByStmts(penv, innerBaseEnv, goalEnv, goalIds, pif.yes, yb, [], [], outerSpan, curSpan, subJoin, trackSource, extra, state, nextSynth, extraBlocks, leafBudget);
+                                    yr = encodeProofByStmts(penv, caller, termInfo, innerBaseEnv, goalEnv, goalIds, pif.yes, yb, [], [], outerSpan, curSpan, subJoin, trackSource, extra, state, nextSynth, extraBlocks, leafBudget);
                                     extra = yr.extra;
                                     state = yr.state;
                                     if !yr.ok { ok = false; };
@@ -2596,7 +3004,7 @@ fn encodeProofByStmts(
                                     *leafBudget = *leafBudget - 1;
                                     dE2 = mem::replace(&mut state.exports, clone(savedExportsIf));
                                     dL2 = trimRecipes(&mut state, savedLambdasIf);
-                                    nr = encodeProofByStmts(penv, innerBaseEnv, goalEnv, goalIds, pif.no, nb, [], [], outerSpan, curSpan, subJoin, trackSource, extra, state, nextSynth, extraBlocks, leafBudget);
+                                    nr = encodeProofByStmts(penv, caller, termInfo, innerBaseEnv, goalEnv, goalIds, pif.no, nb, [], [], outerSpan, curSpan, subJoin, trackSource, extra, state, nextSynth, extraBlocks, leafBudget);
                                     extra = nr.extra;
                                     state = nr.state;
                                     if !nr.ok { ok = false; };
@@ -2631,6 +3039,8 @@ fn encodeProofByStmts(
 };
 fn encodeProofBySubCfg(
     penv: &ProgramEnv,
+    caller: &FnInfo,
+    termInfo: &TermInfo,
     outerEnv: &SplitEnv,
     proofId: Int,
     bodyId: Int,
@@ -2647,7 +3057,7 @@ fn encodeProofBySubCfg(
     savedLambdas = size(&stateIn.lambdas);
     savedDiag = stateIn.proofDiag;
     state = stateIn;
-    dS1 = mem::replace(&mut state.proofDiag, ProofDiagState { currentLine: outerSpan.line, strictReadChecks: true });
+    dS1 = mem::replace(&mut state.proofDiag, ProofDiagState { currentLine: outerSpan.line, strictReadChecks: true, callerTerm: savedDiag.callerTerm });
     extra = extraIn;
     ok = true;
     let initSteps: List<EncStep> = [];
@@ -2747,7 +3157,7 @@ fn encodeProofBySubCfg(
     };
     if ok {
         innerBaseEnv = clone(goalEnv);
-        run = encodeProofByStmts(penv, &innerBaseEnv, &goalEnv, &goalIds, bodyId, entryBlockId, initSteps, initMarks, outerSpan, outerSpan, 0 - 1, trackSource, extra, state, nextSynth, extraBlocks, leafBudget);
+        run = encodeProofByStmts(penv, caller, termInfo, &innerBaseEnv, &goalEnv, &goalIds, bodyId, entryBlockId, initSteps, initMarks, outerSpan, outerSpan, 0 - 1, trackSource, extra, state, nextSynth, extraBlocks, leafBudget);
         ok = run.ok;
         extra = run.extra;
         state = run.state;
@@ -2818,6 +3228,8 @@ struct ProofBySplitOut {
 };
 fn runProofByRow(
     penv: &ProgramEnv,
+    caller: &FnInfo,
+    termInfo: &TermInfo,
     row: &List<Token>,
     proofId: Int,
     bodyId: Int,
@@ -2842,7 +3254,7 @@ fn runProofByRow(
     nextSynth = proofEntryId +| 2;
     blocks.push(finishProofBlock(curEmitId, accIn.steps, marksIn, ExecutionEnd::Branch { yes: proofEntryId, no: afterId, yesSteps: [], noSteps: [] }, trackSource));
     leafBudget = 64;
-    sub = encodeProofBySubCfg(penv, &outerEnv, proofId, bodyId, proofEntryId, outerSpan, trackSource, accIn.extra, accIn.state, &mut nextSynth, &mut blocks, &mut leafBudget);
+    sub = encodeProofBySubCfg(penv, caller, termInfo, &outerEnv, proofId, bodyId, proofEntryId, outerSpan, trackSource, accIn.extra, accIn.state, &mut nextSynth, &mut blocks, &mut leafBudget);
     if !sub.ok {
         return ProofBySplitOut {
             curEmitId: afterId,
@@ -2893,7 +3305,7 @@ fn scalarBlockWithLive(
             if trackSource { recordSourceMark(row, size(&acc.steps), &mut marks); };
             pb = if !isFastLoop { proofByAtRow(&penv.baseArena, &acc.extra, row) } else { ProofByMatch { found: false, proofId: 0 - 1, bodyId: 0 - 1 } };
             if pb.found {
-                sp = runProofByRow(penv, row, pb.proofId, pb.bodyId, curEmitId, trackSource, marks, acc, nextSynth, outBlocks);
+                sp = runProofByRow(penv, fnInfo, termInfo, row, pb.proofId, pb.bodyId, curEmitId, trackSource, marks, acc, nextSynth, outBlocks);
                 curEmitId = sp.curEmitId;
                 marks = sp.marks;
                 acc = sp.acc;
@@ -2969,7 +3381,7 @@ fn scalarBlock(
             if trackSource { recordSourceMark(row, size(&acc.steps), &mut marks); };
             pb = if !isFastLoop { proofByAtRow(&penv.baseArena, &acc.extra, row) } else { ProofByMatch { found: false, proofId: 0 - 1, bodyId: 0 - 1 } };
             if pb.found {
-                sp = runProofByRow(penv, row, pb.proofId, pb.bodyId, curEmitId, trackSource, marks, acc, nextSynth, outBlocks);
+                sp = runProofByRow(penv, fnInfo, termInfo, row, pb.proofId, pb.bodyId, curEmitId, trackSource, marks, acc, nextSynth, outBlocks);
                 curEmitId = sp.curEmitId;
                 marks = sp.marks;
                 acc = sp.acc;
@@ -3751,7 +4163,9 @@ fn encodeFunctionWire(
     if !builtCtx.ok { return badFunctionWire(extra); };
     ctx = builtCtx.ctx;
     progLocalLimit = maxLocalLimit(info);
+    callerFnIdx = fnTableIndex(&penv.functions, &info.name);
     initState = emptyBuildWithLocals(progLocalLimit);
+    initState.proofDiag.callerTerm = ProofCallerTerm { callerFnIdx: callerFnIdx, hasTerm: false, isParts: false, callerRef: termRef(0), callerRecursive: 0 - 1 };
     initState.physical = physical;
     initState.useAddrAlgebra = fnUsesAddrAlgebra(penv, physical, info);
     initState.isCopy = info.meta.isCopy && info.meta.kind != FnKind::TraitCheck;
@@ -3842,6 +4256,7 @@ fn encodeFunctionWire(
     varSteps = variant.steps;
     varTermInfo = variant.termInfo;
     varState = variant.state;
+    varState.proofDiag.callerTerm = ProofCallerTerm { callerFnIdx: callerFnIdx, hasTerm: varTermInfo.hasTerm, isParts: varTermInfo.isParts, callerRef: varTermInfo.callerRef, callerRecursive: variant.callerRecursive };
     snaps = entryOldAndReassignedSteps(penv, info, &ctx.reassigned, varState);
     dOld = mem::replace(&mut ctx.oldLocals, snaps.oldLocals);
     dReas = mem::replace(&mut ctx.reassignedLocals, snaps.reassignedLocals);
