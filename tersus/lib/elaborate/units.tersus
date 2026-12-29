@@ -6,14 +6,13 @@ import std::core::types { Option };
 import std::sync::channel { MpmcChannel, RecvResult };
 import std::sync::parallel { parallel };
 
-import data::arena::arena { reorderArena };
-import data::ast::ast { AstNode, AstProgram, AstStatement, printAst };
+import data::ast::ast { AstNode, AstProgram, AstStatement, AstStatements, printAst };
 import data::codec::codec { catStrS, catSStr, catStrings };
 import data::defs::defs { profileRelativePath };
 import data::prof::prof { profIsEnabled, profWorkerStart, profStart, profEnd };
 import data::reader::reader { parseAstLines };
 
-import elaborate::builtins { proofBuiltinNames };
+import elaborate::builtins { hasProofBuiltinName, proofBuiltinNames };
 import elaborate::decls { FileDecl, fileDeclarations };
 import elaborate::elaborate {
     Answer,
@@ -62,7 +61,7 @@ import elaborate::load {
     stdCacheMatches,
     stdCacheRestoreFromLs
 };
-import elaborate::preds { predNeedsDefSiteMaps };
+import elaborate::preds { copyPredSubtree, predNeedsDefSiteMaps };
 import elaborate::rawtasksource { auditedRawTaskSource };
 import elaborate::records { listItems, nameText, namesText };
 import elaborate::resolve {
@@ -327,7 +326,8 @@ fn ownedPackage(ls: &LS, entry: &ModId, entryPath: &String, cachedDecls: &HashMa
     if totalFiles < 0 { totalFiles = 0; };
     if totalDecls < 0 { totalDecls = 0; };
     files = List::withCapacity(totalFiles);
-    filePaths = List::withCapacity(totalFiles);
+    let predFiles: List<Int> = [];
+    let predPaths: List<String> = [];
     declCap = totalDecls +| 64;
     if declCap < 0 { declCap = 0; };
     decls = List::withCapacity(declCap);
@@ -344,12 +344,14 @@ fn ownedPackage(ls: &LS, entry: &ModId, entryPath: &String, cachedDecls: &HashMa
                 if pfi < size(&(*pm).files) {
                 f = &get((*pm).files, pfi);
                 if key = entryKey && (*f).entry.path = entryPath { entrySourceStem = sourceFileStem(&(*f).entry.name); };
+                hasPred = false;
                 cdIdx = cachedDecls.lookupIndex(&(*f).entry.path);
                 if cdIdx >= 0 {
                     fds = cachedDecls.valueRefAt(cdIdx);
                     for fdi in 0..size(fds) {
                         if fdi < size(fds) {
                             d = &get(*fds, fdi);
+                            if (*d).kind = 6 { hasPred = true; };
                             decls.push(Decl { kind: (*d).kind, local: clone((*d).name), fns: clone((*d).fns), file: fi, canonical: String::new(), key: clone(key), pkg: clone((*id).pkg), modu: clone((*id).modu), hasModu: (*id).has,
                                 stem: clone((*f).entry.stem), collapsed: false, owner: 0 - 1, isImpl: (*d).isImpl, implOwner: clone((*d).implOwner), implTrait: clone((*d).implTrait), implMethod: clone((*d).implMethod), implCanonOwner: String::new(), isFnTrait: (*d).isFnTrait });
                         };
@@ -359,6 +361,7 @@ fn ownedPackage(ls: &LS, entry: &ModId, entryPath: &String, cachedDecls: &HashMa
                     if p5i32 >= 0 {
                         program = ls.programs.valueRefAt(p5i32);
                         for d in fileDeclarations(&(*program).nodes, statementsOfProgram(program)) {
+                            if d.kind = 6 { hasPred = true; };
                             decls.push(Decl { kind: d.kind, local: clone(d.name), fns: clone(d.fns), file: fi, canonical: String::new(), key: clone(key), pkg: clone((*id).pkg), modu: clone((*id).modu), hasModu: (*id).has,
                                 stem: clone((*f).entry.stem), collapsed: false, owner: 0 - 1, isImpl: d.isImpl, implOwner: clone(d.implOwner), implTrait: clone(d.implTrait), implMethod: clone(d.implMethod), implCanonOwner: String::new(), isFnTrait: d.isFnTrait });
                         };
@@ -405,70 +408,82 @@ fn ownedPackage(ls: &LS, entry: &ModId, entryPath: &String, cachedDecls: &HashMa
                 };
                 files.push(PFile { key: clone(key), pkg: clone((*id).pkg), modu: clone((*id).modu), hasModu: (*id).has, stem: clone((*f).entry.stem), name: clone((*f).entry.name), profilePath: loadedProfilePath(snap, &(*f).entry.path),
                     imports: imports, entry: false, collapsed: false, prefix: String::new() });
-                filePaths.push(clone((*f).entry.path));
+                if hasPred {
+                    predFiles.push(fi);
+                    predPaths.push(clone((*f).entry.path));
+                };
                 fi = fi +| 1;
                 };
             };
         };
     };
     pkg = finishPackage(Pkg { ok: true, present: true, entry: entryKey, entrySourceStem: entrySourceStem, files: files, decls: decls, potentialTypes: HashMap::new(), potentialFns: HashMap::new(), preds: [] });
-    dPreds = populatePkgPreds(&mut pkg, ls, &filePaths, table);
+    if size(&predFiles) > 0 {
+        dPreds = populatePkgPreds(&mut pkg, ls, &predFiles, &predPaths, table);
+    };
     return pkg;
 };
 @noinline
-fn pushSlowPred(pkg: &mut Pkg, fCopy: &PFile, m: &mut Maps, hasM: &mut Bool, srcNodes: &List<AstNode>, localName: String, params: List<String>, vsId: Int, proofBuiltins: &HashSet<String>) -> Int ~ {
-    if !(*hasM) { *m = mapsFor(pkg, fCopy); *hasM = true; };
-    rp = resolvePredDecl(fCopy, m, srcNodes, localName, params, vsId, proofBuiltins);
+fn pushSlowPred(pkg: &mut Pkg, fi: Int, m: &mut Maps, hasM: &mut Bool, pb: &mut HashSet<String>, hasPb: &mut Bool, table: &AstProgram, srcNodes: &List<AstNode>, localName: String, params: List<String>, vsId: Int) -> Int ~ {
+    if fi < 0 || fi >= size(&(*pkg).files) { return 0; };
+    if !(*hasPb) { *pb = proofBuiltinNames(table); *hasPb = true; };
+    fCopy = clone(get((*pkg).files, fi));
+    if !(*hasM) { *m = mapsFor(pkg, &fCopy); *hasM = true; };
+    rp = resolvePredDecl(&fCopy, m, srcNodes, localName, params, vsId, pb);
     (*pkg).preds.push(rp);
     return 0;
 };
-fn populatePkgPreds(pkg: &mut Pkg, ls: &LS, filePaths: &List<String>, table: &AstProgram) -> Int ~ {
-    let predFiles: List<Int> = [];
-    for d in &(*pkg).decls {
-        if d.kind = 6 {
-            seen = false;
-            for prev in &predFiles { if prev = d.file { seen = true; }; };
-            if !seen { predFiles.push(d.file); };
-        };
-    };
-    if size(&predFiles) = 0 { return 0; };
-    proofBuiltins = proofBuiltinNames(table);
-    for fi in &predFiles {
-        if fi >= 0 && fi < size(filePaths) && fi < size(&(*pkg).files) {
-            pIdx = ls.programs.lookupIndex(get(filePaths, fi));
-            if pIdx >= 0 {
-                prog = ls.programs.valueRefAt(pIdx);
-                fCopy = clone(get((*pkg).files, fi));
-                canFast = fCopy.pkg.eqStr("std") && fCopy.hasModu && fCopy.modu.eqStr("core") && fCopy.stem.eqStr("types");
-                if canFast {
-                    for d in &(*pkg).decls {
-                        if d.file = fi && d.kind >= 3 && d.kind <= 6 && !d.isImpl && HashSet::contains(&proofBuiltins, &d.local) {
-                            canFast = false;
+@noinline
+fn populatePkgPreds(pkg: &mut Pkg, ls: &LS, predFiles: &List<Int>, predPaths: &List<String>, table: &AstProgram) -> Int ~ {
+    let pb: HashSet<String> = HashSet::new();
+    hasPb = false;
+    nPf = size(predFiles);
+    for pi in 0..nPf {
+        if pi < size(predPaths) {
+            fi = get(predFiles, pi);
+            if fi >= 0 && fi < size(&(*pkg).files) {
+                pIdx = ls.programs.lookupIndex(get(predPaths, pi));
+                if pIdx >= 0 {
+                    prog = ls.programs.valueRefAt(pIdx);
+                    fRef = &get((*pkg).files, fi);
+                    canFast = (*fRef).pkg.eqStr("std") && (*fRef).hasModu && (*fRef).modu.eqStr("core") && (*fRef).stem.eqStr("types");
+                    if canFast {
+                        for d in &(*pkg).decls {
+                            if d.file = fi && d.kind >= 3 && d.kind <= 6 && !d.isImpl && hasProofBuiltinName(table, &d.local) {
+                                canFast = false;
+                            };
                         };
                     };
-                };
-                m = noMaps();
-                hasM = false;
-                for s in statementsOfProgram(prog) {
-                    stmt = statementOf(&(*prog).nodes, s);
-                    if stmt is AstStatement::AttrDef { stmt = statementOf(&(*prog).nodes, (stmt as AstStatement::AttrDef).s); };
-                    if stmt is AstStatement::WhereDef { stmt = statementOf(&(*prog).nodes, (stmt as AstStatement::WhereDef).s); };
-                    if stmt is AstStatement::BoundedDef { stmt = statementOf(&(*prog).nodes, (stmt as AstStatement::BoundedDef).s); };
-                    if stmt is AstStatement::PredDef {
-                        pd = stmt as AstStatement::PredDef;
-                        localName = nameText(&(*prog).nodes, pd.n);
-                        params = namesText(&(*prog).nodes, pd.ps);
-                        if canFast {
-                            sub = reorderArena(&(*prog).nodes, pd.vs, String::fromStr("pred"));
-                            if !predNeedsDefSiteMaps(&sub.nodes, sub.root, &params, &proofBuiltins) {
-                                canon = canonicalFor(&fCopy, &localName);
-                                clauses = listItems(&sub.nodes, sub.root);
-                                (*pkg).preds.push(ResolvedPred { canonical: canon, name: localName, params: params, nodes: sub.nodes, clauses: clauses, err: String::new() });
+                    m = noMaps();
+                    hasM = false;
+                    curS = (*prog).root;
+                    while curS >= 0 && curS < size(&(*prog).nodes) ~ {
+                        sn = &get((*prog).nodes, curS);
+                        if !((*sn) is AstNode::Statements) { break; };
+                        sv = &(((*sn) as AstNode::Statements).value);
+                        if !((*sv) is AstStatements::Cons) { break; };
+                        sc = (*sv) as AstStatements::Cons;
+                        curS = sc.tail;
+                        stmt = statementOf(&(*prog).nodes, sc.head);
+                        if stmt is AstStatement::AttrDef { stmt = statementOf(&(*prog).nodes, (stmt as AstStatement::AttrDef).s); };
+                        if stmt is AstStatement::WhereDef { stmt = statementOf(&(*prog).nodes, (stmt as AstStatement::WhereDef).s); };
+                        if stmt is AstStatement::BoundedDef { stmt = statementOf(&(*prog).nodes, (stmt as AstStatement::BoundedDef).s); };
+                        if stmt is AstStatement::PredDef {
+                            pd = stmt as AstStatement::PredDef;
+                            localName = nameText(&(*prog).nodes, pd.n);
+                            params = namesText(&(*prog).nodes, pd.ps);
+                            if canFast {
+                                sub = copyPredSubtree(&(*prog).nodes, pd.vs);
+                                if sub.root >= 0 && !predNeedsDefSiteMaps(&sub.nodes, sub.root, &params, table) && fi < size(&(*pkg).files) {
+                                    canon = canonicalFor(&get((*pkg).files, fi), &localName);
+                                    clauses = listItems(&sub.nodes, sub.root);
+                                    (*pkg).preds.push(ResolvedPred { canonical: canon, name: localName, params: params, nodes: sub.nodes, clauses: clauses, err: String::new() });
+                                } else {
+                                    dR = pushSlowPred(pkg, fi, &mut m, &mut hasM, &mut pb, &mut hasPb, table, &(*prog).nodes, localName, params, pd.vs);
+                                };
                             } else {
-                                dR = pushSlowPred(pkg, &fCopy, &mut m, &mut hasM, &(*prog).nodes, localName, params, pd.vs, &proofBuiltins);
+                                dR = pushSlowPred(pkg, fi, &mut m, &mut hasM, &mut pb, &mut hasPb, table, &(*prog).nodes, localName, params, pd.vs);
                             };
-                        } else {
-                            dR = pushSlowPred(pkg, &fCopy, &mut m, &mut hasM, &(*prog).nodes, localName, params, pd.vs, &proofBuiltins);
                         };
                     };
                 };

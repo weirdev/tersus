@@ -44,9 +44,10 @@ import elaborate::calls {
     teHead,
     typedChild
 };
+import elaborate::checkghost { isGhostFnInSt };
 import elaborate::common::common { TyKind };
 import elaborate::consteval { ConstVal, emitConstValExpr, emitConstValProof, evalConstExpr };
-import elaborate::core { baseNameOf, checkType, holdsRef, readField, unrefOf };
+import elaborate::core { baseNameOf, checkType, holdsRef, readField, splitVariantName, unrefOf };
 import elaborate::dyn { isDynRefMutTy };
 import elaborate::expr { derefExpr, inferAssignLhs, inferExpected, inferExpr };
 import elaborate::out {
@@ -111,6 +112,7 @@ import elaborate::state {
     fail,
     fnTy,
     indexIn,
+    instanceName,
     isPrimitiveTypeName,
     isRegion,
     isSize,
@@ -122,6 +124,7 @@ import elaborate::state {
     lifetimeText,
     mentionsLocalRegion,
     normalizeTy,
+    normalizeTyIn,
     nth,
     oneScope,
     protocolIs,
@@ -1244,89 +1247,228 @@ fn emitAssumeOutlivesStmt(st: St, opName: String, arg1: String, arg2: String) ->
     dSt = emitIn(&mut st, ndSt);
     return st;
 };
-fn tyForbidsProofByDefine(st: &St, t0: Int, depth: Int) -> Bool ~ {
-    if depth > 16 || t0 < 0 { return false; };
-    t = resolve(st, t0);
-    k = kindOf(st, t);
-    if k = TyKind::MutRef || k = TyKind::Block || k = TyKind::Uninit { return true; };
-    x = tyAt(st, t);
-    if k = TyKind::Named {
-        baseStr = baseNameOf(&x.name).toString();
-        if HashSet::contains(&st.linearTypes, &x.name) || HashSet::contains(&st.linearTypes, &baseStr) { return true; };
-    };
-    for a in &x.args {
-        if !isNonTypeKind(kindOf(st, a)) && tyForbidsProofByDefine(st, a, depth +| 1) { return true; };
+fn tyForbidsProofByFields(st: &St, fts: &List<Int>, allowDropBlock: Bool, seen: &mut HashSet<String>, depth: Int) -> Bool writes(seen) ~ {
+    for i in 0..size(fts) {
+        if i < size(fts) && tyForbidsProofByGo(st, get(fts, i), allowDropBlock, seen, depth) { return true; };
     };
     return false;
 };
-fn proofByDefineExprError(st: &St, e: Int) -> String ~ {
-    ex = exprOf(st, e);
+@noinline
+fn tyNameIsForbiddenProofBy(st: &St, name: &String, base: &String) -> Bool ~ {
+    return HashSet::contains(&st.linearTypes, name)
+        || HashSet::contains(&st.linearTypes, base)
+        || protocolIs(st, "CellPerm", base)
+        || protocolIs(st, "CellPerm", name);
+};
+@noinline
+fn tyForbidsProofByGo(st: &St, t0: Int, allowDropBlock: Bool, seen: &mut HashSet<String>, depth: Int) -> Bool writes(seen) ~ {
+    if depth > 16 || t0 < 0 { return true; };
+    t = resolve(st, t0);
+    k = kindOf(st, t);
+    if k = TyKind::MutRef || k = TyKind::Closure || k = TyKind::Fn || k = TyKind::IfaceTrait
+        || k = TyKind::Dynamic || k = TyKind::Proj || k = TyKind::Invalid || k = TyKind::ValueError {
+        return true;
+    };
+    if (k = TyKind::Block || k = TyKind::Uninit) && !allowDropBlock { return true; };
+    x = tyAt(st, t);
+    for a in &x.args {
+        if !isNonTypeKind(kindOf(st, a)) && tyForbidsProofByGo(st, a, false, seen, depth +| 1) { return true; };
+    };
+    if k = TyKind::Variant {
+        vParts = splitVariantName(&x.name);
+        isDropV = false;
+        if size(&vParts) = 2 {
+            vOwn = get(&vParts, 0);
+            vBase = baseNameOf(vOwn).toString();
+            if tyNameIsForbiddenProofBy(st, vOwn, &vBase) { return true; };
+            isDropV = HashSet::contains(&st.drops, vOwn) || HashSet::contains(&st.drops, &vBase);
+        };
+        if !seen.insertBorrowed(&x.name) { return false; };
+        cIdx = st.ctors.lookupIndex(&x.name);
+        if cIdx >= 0 {
+            return tyForbidsProofByFields(st, &(*st.ctors.valueRefAt(cIdx)).types, isDropV, seen, depth +| 1);
+        };
+        return false;
+    };
+    if k = TyKind::Named {
+        baseStr = baseNameOf(&x.name).toString();
+        inst = instanceName(st, t);
+        if tyNameIsForbiddenProofBy(st, &x.name, &baseStr) || HashSet::contains(&st.linearTypes, &inst) {
+            return true;
+        };
+        if !seen.insertBorrowed(&inst) { return false; };
+        isDrop = HashSet::contains(&st.drops, &x.name)
+            || HashSet::contains(&st.drops, &baseStr)
+            || HashSet::contains(&st.drops, &inst);
+        tIdx = st.types.lookupIndex(&inst);
+        if tIdx < 0 { tIdx = st.types.lookupIndex(&baseStr); };
+        if tIdx < 0 { tIdx = st.types.lookupIndex(&x.name); };
+        if tIdx >= 0 {
+            ctors = st.types.valueRefAt(tIdx);
+            for ci in 0..size(ctors) {
+                if ci < size(ctors) {
+                    cIdx = st.ctors.lookupIndex(&get(*ctors, ci));
+                    if cIdx >= 0 && tyForbidsProofByFields(st, &(*st.ctors.valueRefAt(cIdx)).types, isDrop, seen, depth +| 1) {
+                        return true;
+                    };
+                };
+            };
+        };
+        gIdx = st.generics.lookupIndex(&baseStr);
+        if gIdx < 0 { gIdx = st.generics.lookupIndex(&x.name); };
+        if gIdx >= 0 {
+            g = st.generics.valueRefAt(gIdx);
+            if (*g).isEnum {
+                for vi in 0..size(&(*g).variantFieldTypes) {
+                    if vi < size(&(*g).variantFieldTypes)
+                        && tyForbidsProofByFields(st, &get((*g).variantFieldTypes, vi), isDrop, seen, depth +| 1) {
+                        return true;
+                    };
+                };
+            } else if tyForbidsProofByFields(st, &(*g).types, isDrop, seen, depth +| 1) {
+                return true;
+            };
+        };
+        return false;
+    };
+    return false;
+};
+fn tyForbidsProofByDefine(st: &mut St, t0: Int, depth: Int) -> Bool writes(st) ~ {
+    if depth > 16 || t0 < 0 { return true; };
+    dZ = zonk(st, t0);
+    t = st.ty;
+    if st.hasProjections {
+        t = normalizeTyIn(st, t);
+        if st.status != 0 { return true; };
+    };
+    seen = HashSet::new();
+    return tyForbidsProofByGo(st, t, false, &mut seen, depth);
+};
+@noinline
+fn proofByDefineErrMsg(code: Int, calleeStr: String) -> String ~ {
+    if code = 1 { return String::fromStr("unsupported expression inside `define` in a proof block (`by { ... }`)"); };
+    if code = 2 { return String::fromStr("mutable references or linear permissions are not allowed inside a proof block (`by { ... }`)"); };
+    if code = 3 { return String::fromStr("mutable borrows (`&mut`) are not allowed inside a proof block (`by { ... }`)"); };
+    if code = 4 { return String::fromStr("mutating operations are not allowed inside a proof block (`by { ... }`)"); };
+    if code = 5 { return String::fromStr("non-pure control-flow expression is not allowed inside `define` in a proof block (`by { ... }`)"); };
+    if size(&calleeStr.bytes) > 0 {
+        return catStrS("call taking mutable or linear resource is not allowed inside a proof block (`by { ... }`): ", calleeStr);
+    };
+    return String::fromStr("mutable references or linear permissions are not allowed inside a proof block (`by { ... }`)");
+};
+@noinline
+fn proofByDefineExprCode(st: &mut St, value: &TE, badCallee: &mut String) -> Int writes(st, badCallee) ~ {
+    ex = exprOf(st, value.node);
     match ex {
-        AstExpression::Val { v: _ } => { return String::new(); },
-        AstExpression::Var { n: _ } => { return String::new(); },
-        AstExpression::StringLit { v: _ } => { return String::new(); },
-        AstExpression::Ascribed { e: inner, ty: _ } => { return proofByDefineExprError(st, inner); },
-        AstExpression::Rebind { e: inner, ty: _, slots: _ } => { return proofByDefineExprError(st, inner); },
-        AstExpression::TupleIndex { target: tgt, index: _ } => { return proofByDefineExprError(st, tgt); },
+        AstExpression::Val { v: _ } | AstExpression::Var { n: _ } | AstExpression::StringLit { v: _ } => { return 0; },
+        AstExpression::Ascribed { e: inner, ty: _ } => {
+            innerTE = TE { node: inner, types: clone(value.types) };
+            return proofByDefineExprCode(st, &innerTE, badCallee);
+        },
+        AstExpression::Rebind { e: inner, ty: _, slots: _ } => {
+            innerTE = typedChild(st, value, inner);
+            if innerTE.node < 0 { return 1; };
+            return proofByDefineExprCode(st, &innerTE, badCallee);
+        },
+        AstExpression::TupleIndex { target: tgt, index: _ } => {
+            tgtTE = typedChild(st, value, tgt);
+            if tgtTE.node < 0 || size(&tgtTE.types) = 0 { return 1; };
+            if tyForbidsProofByDefine(st, head(&tgtTE.types), 0) { return 2; };
+            return proofByDefineExprCode(st, &tgtTE, badCallee);
+        },
         AstExpression::TupleLit { xs: xs } => {
             for item in listItems(&st.nodes, xs) {
-                err = proofByDefineExprError(st, item);
-                if size(&err.bytes) > 0 { return err; };
+                itemTE = typedChild(st, value, item);
+                if itemTE.node < 0 || size(&itemTE.types) = 0 { return 1; };
+                if tyForbidsProofByDefine(st, head(&itemTE.types), 0) { return 2; };
+                code = proofByDefineExprCode(st, &itemTE, badCallee);
+                if code != 0 { return code; };
             };
-            return String::new();
+            return 0;
         },
         AstExpression::F { f: _, xs: _ } => {
-            CallView { ok: okC, head: hdC, args: args, bi: bi, callee: callee, field: fldC } = callViewOf(st, e);
-            if okC {
-                if bi is Option::Some {
-                    bv = (bi as Option::Some).value;
-                    if bv is AstBuiltin::Primitive {
-                        op = (bv as AstBuiltin::Primitive).op;
-                        if op is AstPrim::BorrowMutOf {
-                            return String::fromStr("mutable borrows (`&mut`) are not allowed inside a proof block (`by { ... }`)");
-                        };
-                        if isMutatingAstPrim(op) {
-                            return String::fromStr("mutating operations are not allowed inside a proof block (`by { ... }`)");
-                        };
-                    };
-                } else {
-                    calleeStr = callee.asStr().toString();
-                    if size(&calleeStr.bytes) > 0 {
-                        fnIdx = st.fns.lookupIndex(&calleeStr);
-                        if fnIdx >= 0 {
-                            ft = resolve(st, *st.fns.valueRefAt(fnIdx));
+            CallView { ok: okC, head: hdC, args: args, bi: bi, callee: callee, field: fldC } = callViewOf(st, value.node);
+            if !okC { return 1; };
+            calleeStr = callee.asStr().toString();
+            isBuiltin = bi is Option::Some;
+            if isBuiltin {
+                bv = (bi as Option::Some).value;
+                if bv is AstBuiltin::Primitive {
+                    op = (bv as AstBuiltin::Primitive).op;
+                    if op is AstPrim::BorrowMutOf { return 3; };
+                    if isMutatingAstPrim(op) { return 4; };
+                };
+            } else {
+                forbidCall = false;
+                if size(&calleeStr.bytes) > 0 {
+                    fnIdx = st.fns.lookupIndex(&calleeStr);
+                    if fnIdx >= 0 {
+                        ft = resolve(st, *st.fns.valueRefAt(fnIdx));
+                        fx = tyAt(st, ft);
+                        if fx.kind = TyKind::Forall && size(&fx.args) > 0 {
+                            ft = resolve(st, nth(&fx.args, 0));
                             fx = tyAt(st, ft);
-                            if fx.kind = TyKind::Forall && size(&fx.args) > 0 {
-                                ft = resolve(st, nth(&fx.args, 0));
-                                fx = tyAt(st, ft);
+                        };
+                        if fx.kind = TyKind::Fn {
+                            for pi in 0..size(&fx.args) {
+                                if !forbidCall && tyForbidsProofByDefine(st, nth(&fx.args, pi), 0) { forbidCall = true; };
                             };
-                            if fx.kind = TyKind::Fn && size(&fx.args) > 0 {
-                                for pi in 0..size(&fx.args) - 1 {
-                                    if tyForbidsProofByDefine(st, nth(&fx.args, pi), 0) {
-                                        return catStrS("call taking mutable or linear resource is not allowed inside a proof block (`by { ... }`): ", calleeStr);
+                        };
+                    } else {
+                        // Bounded-generic template copies record their signature in st.references / st.referenceList.
+                        refIdx = st.references.lookupIndex(&calleeStr);
+                        if refIdx >= 0 {
+                            copyAt = *st.references.valueRefAt(refIdx);
+                            if copyAt >= 0 && copyAt < size(&st.referenceList) {
+                                nPtys = size(&(*(&get(st.referenceList, copyAt))).sig.ptys);
+                                for pi in 0..nPtys {
+                                    if !forbidCall && copyAt < size(&st.referenceList) && pi < size(&(*(&get(st.referenceList, copyAt))).sig.ptys) {
+                                        pty = get(&(*(&get(st.referenceList, copyAt))).sig.ptys, pi);
+                                        if tyForbidsProofByDefine(st, pty, 0) { forbidCall = true; };
                                     };
+                                };
+                                if !forbidCall && copyAt < size(&st.referenceList) {
+                                    madeRty = (*(&get(st.referenceList, copyAt))).sig.rty;
+                                    if tyForbidsProofByDefine(st, madeRty, 0) { forbidCall = true; };
                                 };
                             };
                         };
                     };
                 };
-                for a in &args {
-                    err = proofByDefineExprError(st, a);
-                    if size(&err.bytes) > 0 { return err; };
+                if !forbidCall && size(&value.types) > 0 && tyForbidsProofByDefine(st, head(&value.types), 0) {
+                    forbidCall = true;
                 };
-                return String::new();
+                if forbidCall { *badCallee = calleeStr; return 6; };
             };
-            return String::fromStr("unsupported expression inside `define` in a proof block (`by { ... }`)");
+            for a in &args {
+                argTE = typedChild(st, value, a);
+                if argTE.node < 0 || size(&argTE.types) = 0 { return 1; };
+                code = proofByDefineExprCode(st, &argTE, badCallee);
+                if code != 0 { return code; };
+                if !isBuiltin && tyForbidsProofByDefine(st, head(&argTE.types), 0) {
+                    *badCallee = calleeStr;
+                    return 6;
+                };
+            };
+            return 0;
         },
-        _ => {
-            return String::fromStr("non-pure control-flow expression is not allowed inside `define` in a proof block (`by { ... }`)");
-        },
+        _ => { return 5; },
     };
 };
+@noinline
+fn checkProofByDefineExpr(st: St, value: &TE) -> St ~ {
+    badCallee = String::new();
+    code = proofByDefineExprCode(&mut st, value, &mut badCallee);
+    if st.status != 0 { return st; };
+    if code != 0 { return typeError(st, proofByDefineErrMsg(code, badCallee)); };
+    return st;
+};
+@noinline
 fn checkProofByBody(st: St, body: Int) -> St ~ {
     items = listItems(&st.nodes, body);
     checked = [];
     for item in items {
+        if st.status != 0 { continue; };
         v = validationOf(st, item);
         match v {
             AstValidation::ProofMark { line: line, col: col } => {
@@ -1338,65 +1480,118 @@ fn checkProofByBody(st: St, body: Int) -> St ~ {
             AstValidation::AssignProofVar { n: n, e: e } => {
                 name = nameText(&st.nodes, n);
                 st = inferExpr(st, e);
-                if st.status != 0 { return st; };
-                texpr = takeTE(&mut st);
-                resTy = head(&texpr.types);
-                if tyForbidsProofByDefine(&st, resTy, 0) {
-                    return typeErrorStr(st, "mutable references or linear permissions are not allowed in `define` inside a proof block (`by { ... }`)");
+                if st.status = 0 {
+                    texpr = takeTE(&mut st);
+                    resTy = head(&texpr.types);
+                    if tyForbidsProofByDefine(&mut st, resTy, 0) {
+                        if st.status = 0 {
+                            st = typeErrorStr(st, "mutable references or linear permissions are not allowed in `define` inside a proof block (`by { ... }`)");
+                        };
+                    } else {
+                        st = checkProofByDefineExpr(st, &texpr);
+                        if st.status = 0 {
+                            st = bindInner(st, &name, resTy);
+                            dEm = emitIn(&mut st, AstNode::Validation { value: AstValidation::AssignProofVar { n: n, e: texpr.node } });
+                            checked.push(st.nid);
+                        };
+                    };
                 };
-                err = proofByDefineExprError(&st, texpr.node);
-                if size(&err.bytes) > 0 { return typeError(st, err); };
-                st = bindInner(st, &name, resTy);
-                dEm = emitIn(&mut st, AstNode::Validation { value: AstValidation::AssignProofVar { n: n, e: texpr.node } });
-                checked.push(st.nid);
             },
             AstValidation::ProofAssert { p: p } => {
                 opName = proofLifetimeOpName(&st.nodes, p);
                 if opName.eqStr("$outlives") || opName.eqStr("$ty_outlives") || opName.eqStr("$live_ref") {
-                    return typeErrorStr(st, "lifetime assertions are not supported inside a proof block (`by { ... }`)");
+                    st = typeErrorStr(st, "lifetime assertions are not supported inside a proof block (`by { ... }`)");
+                } else {
+                    st = inferProof(st, p);
+                    if st.status = 0 {
+                        cp = st.nid;
+                        t = st.ty;
+                        st = simpleTy(st, TyKind::Bool);
+                        st = expectStr(st, "affirmed proof", st.ty, t);
+                        if st.status = 0 {
+                            dEm = emitIn(&mut st, AstNode::Validation { value: AstValidation::ProofAssert { p: cp } });
+                            checked.push(st.nid);
+                        };
+                    };
                 };
-                st = inferProof(st, p);
-                if st.status != 0 { return st; };
-                cp = st.nid;
-                t = st.ty;
-                st = simpleTy(st, TyKind::Bool);
-                st = expectStr(st, "affirmed proof", st.ty, t);
-                if st.status != 0 { return st; };
-                dEm = emitIn(&mut st, AstNode::Validation { value: AstValidation::ProofAssert { p: cp } });
-                checked.push(st.nid);
             },
             AstValidation::ProofBy { p: _, body: _ } => {
                 st = checkValidation(st, item);
-                if st.status != 0 { return st; };
-                checked.push(st.nid);
+                if st.status = 0 { checked.push(st.nid); };
             },
             AstValidation::ProofIf { cond: cond, yes: yes, no: no } => {
                 st = inferProof(st, cond);
-                if st.status != 0 { return st; };
-                cNode = st.nid;
-                cTy = st.ty;
-                st = simpleTy(st, TyKind::Bool);
-                st = expectStr(st, "condition of if in proof block", st.ty, cTy);
-                if st.status != 0 { return st; };
-                st = pushScope(st);
-                st = checkProofByBody(st, yes);
-                if st.status != 0 { return st; };
-                yesNode = st.nid;
-                st = popScope(st);
-                st = pushScope(st);
-                st = checkProofByBody(st, no);
-                if st.status != 0 { return st; };
-                noNode = st.nid;
-                st = popScope(st);
-                dEm = emitIn(&mut st, AstNode::Validation { value: AstValidation::ProofIf { cond: cNode, yes: yesNode, no: noNode } });
-                checked.push(st.nid);
+                if st.status = 0 {
+                    cNode = st.nid;
+                    cTy = st.ty;
+                    st = simpleTy(st, TyKind::Bool);
+                    st = expectStr(st, "condition of if in proof block", st.ty, cTy);
+                    if st.status = 0 {
+                        st = pushScope(st);
+                        st = checkProofByBody(st, yes);
+                        yesNode = st.nid;
+                        if st.status = 0 {
+                            st = popScope(st);
+                            st = pushScope(st);
+                            st = checkProofByBody(st, no);
+                            noNode = st.nid;
+                            if st.status = 0 {
+                                st = popScope(st);
+                                dEm = emitIn(&mut st, AstNode::Validation { value: AstValidation::ProofIf { cond: cNode, yes: yesNode, no: noNode } });
+                                checked.push(st.nid);
+                            };
+                        };
+                    };
+                };
+            },
+            AstValidation::ProofCall { e: e } => {
+                rawEx = exprOf(&st, e);
+                if rawEx is AstExpression::F {
+                    rawHead = exprOf(&st, (rawEx as AstExpression::F).f);
+                    if rawHead is AstExpression::Var {
+                        rawNm = nameText(&st.nodes, (rawHead as AstExpression::Var).n);
+                        if inScope(&st, &rawNm) {
+                            st = typeErrorStrS(st, "proof-block lemma call target must be a resolved `ghost fn`, not a local variable or closure: ", rawNm);
+                        };
+                    };
+                };
+                if st.status = 0 {
+                    st = inferExpr(st, e);
+                    if st.status = 0 {
+                        texpr = takeTE(&mut st);
+                        resTy = head(&texpr.types);
+                        CallView { ok: okC, head: hdC, args: args, bi: bi, callee: callee, field: fldC } = callViewOf(&st, texpr.node);
+                        calleeStr = callee.asStr().toString();
+                        if !okC || bi is Option::Some || size(&calleeStr.bytes) = 0 {
+                            st = typeErrorStr(st, "proof-block lemma call target must be a resolved `ghost fn`");
+                        } else if HashSet::contains(&st.defState.traitStubs, &calleeStr)
+                            || HashMap::contains(&st.defState.boundCalls, &calleeStr)
+                            || HashSet::contains(&st.defState.closureThunks, &calleeStr) {
+                            st = typeErrorStrS(st, "trait, dynamic, or closure dispatch is not allowed as a lemma call inside a proof block (`by { ... }`): ", calleeStr);
+                        } else if !isGhostFnInSt(&st, &calleeStr) {
+                            st = typeErrorStrS(st, "proof-block lemma call target must be a `ghost fn` (not a runtime or extern function): ", calleeStr);
+                        } else if tyForbidsProofByDefine(&mut st, resTy, 0) {
+                            if st.status = 0 {
+                                st = typeErrorStrS(st, "proof-block lemma call cannot return mutable reference or linear permission: ", calleeStr);
+                            };
+                        } else {
+                            st = checkProofByDefineExpr(st, &texpr);
+                            if st.status = 0 {
+                                dEm = emitIn(&mut st, AstNode::Validation { value: AstValidation::ProofCall { e: texpr.node } });
+                                checked.push(st.nid);
+                            };
+                        };
+                    };
+                };
             },
             _ => {
-                return typeErrorStr(st, "only `define`, `affirm`, and exhaustive `if`/`else` are allowed inside a proof block (`by { ... }`)");
+                st = typeErrorStr(st, "only `define`, `affirm`, bare ghost lemma calls, and exhaustive `if`/`else` are allowed inside a proof block (`by { ... }`)");
             },
         };
     };
-    dVs = emitValidations(&mut st, &checked);
+    if st.status = 0 {
+        dVs = emitValidations(&mut st, &checked);
+    };
     return st;
 };
 // checkValidation: st.nid the checked validation statement
@@ -1593,6 +1788,9 @@ fn checkValidation(st: St, v: Int) -> St ~ {
             st.curCol = col;
             dEm9 = emitIn(&mut st, AstNode::Validation { value: AstValidation::ProofMark { line: line, col: col } });
             return st;
+        },
+        AstValidation::ProofCall { e: _ } => {
+            return typeErrorStr(st, "proof-block lemma call is only allowed inside `by { ... }`");
         },
     };
     return st;

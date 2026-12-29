@@ -3,6 +3,7 @@ import std::core::types { Option };
 import data::ast::ast {
     AstValue,
     AstBody,
+    AstExpression,
     AstValidation,
     AstProof,
     AstRule,
@@ -1078,6 +1079,7 @@ fn splitAffirm(st: St, validationId: Int) -> Res<List<Int>> ~ {
             AstValidation::ProofBy { p: a, body: b } => { isAssert = false; },
             AstValidation::ProofIf { cond: a, yes: b, no: c } => { isAssert = false; },
             AstValidation::ProofMark { line: a, col: b } => { isAssert = false; },
+            AstValidation::ProofCall { e: a } => { isAssert = false; },
         };
     };
     if !isAssert { return ok(st, [validationId]); };
@@ -1154,6 +1156,67 @@ fn proofByIf(sourceText: &lex::LexedSource, st: St, depth: Int) -> Res<Int> ~ {
     };
     return validationNode(s, AstValidation::ProofIf { cond: condId, yes: yesId, no: noId });
 };
+@noinline
+fn proofByForbiddenMsg(sourceText: &lex::LexedSource, s: &St) -> Str<'static> ~ {
+    if atKind(sourceText, s, lex::TokenKind::KwAssume) || atKind(sourceText, s, lex::TokenKind::KwAxiom) {
+        return "`assume`/`axiom` is not allowed inside a proof block (`by { ... }`)";
+    };
+    if atKind(sourceText, s, lex::TokenKind::KwReturn) || atKind(sourceText, s, lex::TokenKind::KwBreak) || atKind(sourceText, s, lex::TokenKind::KwContinue) {
+        return "early exit (`return`/`break`/`continue`) is not allowed inside a proof block (`by { ... }`)";
+    };
+    if atKind(sourceText, s, lex::TokenKind::KwWhile) || atKind(sourceText, s, lex::TokenKind::KwFor) {
+        return "loops (`while`/`for`) are not allowed inside a proof block (`by { ... }`)";
+    };
+    if atKind(sourceText, s, lex::TokenKind::KwGhost) {
+        return "`ghost` statements are not allowed inside a proof block (`by { ... }`); use `define`, `affirm`, bare ghost lemma calls, and exhaustive `if`/`else`";
+    };
+    if atKind(sourceText, s, lex::TokenKind::KwLet) {
+        return "`let` bindings are not allowed inside a proof block (`by { ... }`); use `define`";
+    };
+    if atKind(sourceText, s, lex::TokenKind::KwRewrite) {
+        return "`rewrite` is not allowed inside a proof block (`by { ... }`)";
+    };
+    return "";
+};
+@noinline
+fn parseProofByCall(sourceText: &lex::LexedSource, s: St) -> Res<Int> ~ {
+    saveCall = checkpoint(&s);
+    qRes = qualifiedName(sourceText, s); Res { st: qState, out: qOk } = qRes;
+    if qOk is Option::None {
+        return failStr(restore(qState, saveCall), "only `define`, `affirm`, bare ghost lemma calls, and exhaustive `if`/`else` are allowed inside a proof block (`by { ... }`)");
+    };
+    if atKind(sourceText, &qState, lex::TokenKind::Lt) {
+        return failStr(qState, "explicit type arguments on proof-block lemma calls (e.g. `lemma<T>(...)`) are not supported; call generic ghost lemmas directly (`lemma(...)`) so type arguments are inferred");
+    };
+    if atKind(sourceText, &qState, lex::TokenKind::Dot) {
+        return failStr(qState, "method calls and dynamic dispatch are not allowed inside a proof block (`by { ... }`); call a resolved ghost function directly");
+    };
+    if !atKind(sourceText, &qState, lex::TokenKind::LParen) {
+        return failStr(restore(qState, saveCall), "only `define`, `affirm`, bare ghost lemma calls, and exhaustive `if`/`else` are allowed inside a proof block (`by { ... }`)");
+    };
+    s2 = restore(qState, saveCall);
+    callRes = expression(sourceText, s2); Res { st: cState, out: cOk } = callRes;
+    if cOk is Option::None { return Res<Int> { st: cState, out: Option::None }; };
+    callExprId = (cOk as Option::Some).value;
+    s2 = cState;
+    callNode = nodeAt(&s2, callExprId);
+    isDirectCall = false;
+    if callNode is AstNode::Expression && ((callNode as AstNode::Expression).value is AstExpression::F) {
+        fId = ((callNode as AstNode::Expression).value as AstExpression::F).f;
+        fNode = nodeAt(&s2, fId);
+        if fNode is AstNode::Expression && ((fNode as AstNode::Expression).value is AstExpression::Var) {
+            isDirectCall = true;
+        };
+    };
+    if !isDirectCall {
+        return failStr(s2, "only `define`, `affirm`, bare ghost lemma calls, and exhaustive `if`/`else` are allowed inside a proof block (`by { ... }`)");
+    };
+    if !atKind(sourceText, &s2, lex::TokenKind::Semi) {
+        return failStr(s2, "expected `;` after lemma call in proof block");
+    };
+    s2.pos = s2.pos +| 1;
+    return validationNode(s2, AstValidation::ProofCall { e: callExprId });
+};
 fn proofByBlock(sourceText: &lex::LexedSource, st: St, depth: Int) -> Res<Int> ~ {
     s = st;
     if depth > 8 { return failStr(s, "scoped proof block (`by { ... }`) nesting depth exceeds limit (8)"); };
@@ -1195,24 +1258,35 @@ fn proofByBlock(sourceText: &lex::LexedSource, st: St, depth: Int) -> Res<Int> ~
                 s = ivState;
                 out.push((ivOk as Option::Some).value);
                 if atKind(sourceText, &s, lex::TokenKind::Semi) { s.pos = s.pos +| 1; };
-            } else if atKind(sourceText, &s, lex::TokenKind::KwAssume) || atKind(sourceText, &s, lex::TokenKind::KwAxiom) {
-                return failStr(s, "`assume`/`axiom` is not allowed inside a proof block (`by { ... }`)");
-            } else if atKind(sourceText, &s, lex::TokenKind::KwReturn) || atKind(sourceText, &s, lex::TokenKind::KwBreak) || atKind(sourceText, &s, lex::TokenKind::KwContinue) {
-                return failStr(s, "early exit (`return`/`break`/`continue`) is not allowed inside a proof block (`by { ... }`)");
-            } else if atKind(sourceText, &s, lex::TokenKind::KwWhile) || atKind(sourceText, &s, lex::TokenKind::KwFor) {
-                return failStr(s, "loops (`while`/`for`) are not allowed inside a proof block (`by { ... }`)");
-            } else if atKind(sourceText, &s, lex::TokenKind::KwGhost) {
-                return failStr(s, "`ghost` statements and lemma calls are not allowed inside a proof block (`by { ... }`); use `define`, `affirm`, and exhaustive `if`/`else`");
-            } else if atKind(sourceText, &s, lex::TokenKind::KwLet) {
-                return failStr(s, "`let` bindings are not allowed inside a proof block (`by { ... }`); use `define`");
-            } else if atKind(sourceText, &s, lex::TokenKind::KwRewrite) {
-                return failStr(s, "`rewrite` is not allowed inside a proof block (`by { ... }`)");
             } else {
-                return failStr(s, "only `define`, `affirm`, and exhaustive `if`/`else` are allowed inside a proof block (`by { ... }`)");
+                badMsg = proofByForbiddenMsg(sourceText, &s);
+                if badMsg.bytes.len > 0 { return failStr(s, badMsg); };
+                pcRes = parseProofByCall(sourceText, s); Res { st: pcState, out: pcOk } = pcRes;
+                if pcOk is Option::None { return Res<Int> { st: pcState, out: Option::None }; };
+                s = pcState;
+                out.push((pcOk as Option::Some).value);
             };
         };
     };
     return validationsList(s, &out);
+};
+@noinline
+fn emitOutlivesAssert<'a>(s: St, headName: Str<'a>, lhs: &String, rhs: &String) -> Res<Int> ~ {
+    hdR = atermProof(s, headName.toString()); Res { st: hdSt, out: hdOk } = hdR;
+    if hdOk is Option::None { return Res<Int> { st: hdSt, out: Option::None }; };
+    n1R = putName(hdSt, lhs); Res { st: n1St, out: n1Ok } = n1R;
+    if n1Ok is Option::None { return Res<Int> { st: n1St, out: Option::None }; };
+    p1R = proofNode(n1St, AstProof::ATerm { n: (n1Ok as Option::Some).value }); Res { st: p1St, out: p1Ok } = p1R;
+    if p1Ok is Option::None { return Res<Int> { st: p1St, out: Option::None }; };
+    n2R = putName(p1St, rhs); Res { st: n2St, out: n2Ok } = n2R;
+    if n2Ok is Option::None { return Res<Int> { st: n2St, out: Option::None }; };
+    p2R = proofNode(n2St, AstProof::ATerm { n: (n2Ok as Option::Some).value }); Res { st: p2St, out: p2Ok } = p2R;
+    if p2Ok is Option::None { return Res<Int> { st: p2St, out: Option::None }; };
+    plR = proofsList(p2St, [(p1Ok as Option::Some).value, (p2Ok as Option::Some).value]); Res { st: plSt, out: plOk } = plR;
+    if plOk is Option::None { return Res<Int> { st: plSt, out: Option::None }; };
+    faR = proofNode(plSt, AstProof::FApp { f: (hdOk as Option::Some).value, xs: (plOk as Option::Some).value }); Res { st: faSt, out: faOk } = faR;
+    if faOk is Option::None { return Res<Int> { st: faSt, out: Option::None }; };
+    return validationNode(faSt, AstValidation::ProofAssert { p: (faOk as Option::Some).value });
 };
 fn validationStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     return validationStatementEx(sourceText, st, false, 0);
@@ -1248,21 +1322,7 @@ fn validationStatementEx(sourceText: &lex::LexedSource, st: St, allowBy: Bool, d
             rhsLtText = lex::tokStr(sourceText, s.pos).toString();
             if rhsLtText.eqStr("'_") { return failStr(s, "cannot use anonymous lifetime '_ in affirm outlives"); };
             s.pos = s.pos +| 1;
-            hdR = atermProof(s, String::fromStr("$outlives")); Res { st: hdSt, out: hdOk } = hdR;
-            if hdOk is Option::None { return Res<Int> { st: hdSt, out: Option::None }; };
-            n1R = putName(hdSt, &lhsLtText); Res { st: n1St, out: n1Ok } = n1R;
-            if n1Ok is Option::None { return Res<Int> { st: n1St, out: Option::None }; };
-            p1R = proofNode(n1St, AstProof::ATerm { n: (n1Ok as Option::Some).value }); Res { st: p1St, out: p1Ok } = p1R;
-            if p1Ok is Option::None { return Res<Int> { st: p1St, out: Option::None }; };
-            n2R = putName(p1St, &rhsLtText); Res { st: n2St, out: n2Ok } = n2R;
-            if n2Ok is Option::None { return Res<Int> { st: n2St, out: Option::None }; };
-            p2R = proofNode(n2St, AstProof::ATerm { n: (n2Ok as Option::Some).value }); Res { st: p2St, out: p2Ok } = p2R;
-            if p2Ok is Option::None { return Res<Int> { st: p2St, out: Option::None }; };
-            plR = proofsList(p2St, [(p1Ok as Option::Some).value, (p2Ok as Option::Some).value]); Res { st: plSt, out: plOk } = plR;
-            if plOk is Option::None { return Res<Int> { st: plSt, out: Option::None }; };
-            faR = proofNode(plSt, AstProof::FApp { f: (hdOk as Option::Some).value, xs: (plOk as Option::Some).value }); Res { st: faSt, out: faOk } = faR;
-            if faOk is Option::None { return Res<Int> { st: faSt, out: Option::None }; };
-            return validationNode(faSt, AstValidation::ProofAssert { p: (faOk as Option::Some).value });
+            return emitOutlivesAssert(s, "$outlives", &lhsLtText, &rhsLtText);
         };
         // Proof-gated type outlives assertion: `affirm T: 'a;` or `affirm Self: 'a;`
         if (atKind(sourceText, &s, lex::TokenKind::KwSelf) || atKind(sourceText, &s, lex::TokenKind::Ident))
@@ -1272,21 +1332,7 @@ fn validationStatementEx(sourceText: &lex::LexedSource, st: St, allowBy: Bool, d
             rhsLtTextT = lex::tokStr(sourceText, s.pos +| 2).toString();
             if rhsLtTextT.eqStr("'_") { return failStr(s, "cannot use anonymous lifetime '_ in affirm outlives"); };
             s.pos = s.pos +| 3;
-            hdRT = atermProof(s, String::fromStr("$ty_outlives")); Res { st: hdStT, out: hdOkT } = hdRT;
-            if hdOkT is Option::None { return Res<Int> { st: hdStT, out: Option::None }; };
-            n1RT = putName(hdStT, &lhsTyName); Res { st: n1StT, out: n1OkT } = n1RT;
-            if n1OkT is Option::None { return Res<Int> { st: n1StT, out: Option::None }; };
-            p1RT = proofNode(n1StT, AstProof::ATerm { n: (n1OkT as Option::Some).value }); Res { st: p1StT, out: p1OkT } = p1RT;
-            if p1OkT is Option::None { return Res<Int> { st: p1StT, out: Option::None }; };
-            n2RT = putName(p1StT, &rhsLtTextT); Res { st: n2StT, out: n2OkT } = n2RT;
-            if n2OkT is Option::None { return Res<Int> { st: n2StT, out: Option::None }; };
-            p2RT = proofNode(n2StT, AstProof::ATerm { n: (n2OkT as Option::Some).value }); Res { st: p2StT, out: p2OkT } = p2RT;
-            if p2OkT is Option::None { return Res<Int> { st: p2StT, out: Option::None }; };
-            plRT = proofsList(p2StT, [(p1OkT as Option::Some).value, (p2OkT as Option::Some).value]); Res { st: plStT, out: plOkT } = plRT;
-            if plOkT is Option::None { return Res<Int> { st: plStT, out: Option::None }; };
-            faRT = proofNode(plStT, AstProof::FApp { f: (hdOkT as Option::Some).value, xs: (plOkT as Option::Some).value }); Res { st: faStT, out: faOkT } = faRT;
-            if faOkT is Option::None { return Res<Int> { st: faStT, out: Option::None }; };
-            return validationNode(faStT, AstValidation::ProofAssert { p: (faOkT as Option::Some).value });
+            return emitOutlivesAssert(s, "$ty_outlives", &lhsTyName, &rhsLtTextT);
         };
         p = parseProof(sourceText, s); Res { st: resultPartspState, out: resultPartspOk } = p;
         if resultPartspOk is Option::None { return Res<Int> { st: resultPartspState, out: resultPartspOk }; };

@@ -92,7 +92,9 @@ import mir::encode::checks {
     FnConversion,
     callNamesOf,
     localTypeOf,
-    reachesNameGraph
+    reachesNameGraph,
+    resolveProofCalleeNameInTable,
+    uniqueSuffixFnInTable
 };
 import mir::encode::composites {
     TypedSteps,
@@ -350,35 +352,8 @@ fn applyIndexInstances(penv: &ProgramEnv, ops: &List<List<Token>>, acc: ArenaSte
 };
 
 // ---- User function calls inside proof terms (SelfHostedMir.hs:240-274, 818-845) ----
-fn fnAcceptsArgCount(penv: &ProgramEnv, name: &String, argCount: Int) -> Bool ~ {
-    fi = fnTableIndex(&penv.functions, name);
-    if fi < 0 || fi >= size(&penv.functions.items) { return false; };
-    info = &get(penv.functions.items, fi);
-    nParams = size(&(*info).params);
-    paramCount = nParams -| realSizeParamCount(&(*info).sizeParams);
-    return (paramCount = argCount || nParams = argCount) && paramCount >= 0;
-};
 fn resolveProofCalleeName(penv: &ProgramEnv, isGeneric: Bool, named: &String, argCount: Int) -> Option<String> ~ {
-    if isGeneric || copyFind(named, String::fromStr("<"), 0) >= 0 {
-        return Option::Some { value: clone(named) };
-    };
-    matches = 0;
-    single = String::new();
-    for k in &penv.functionNames {
-        if copyFind(k, String::fromStr("<"), 0) >= 0 && baseNameOf(k) = named {
-            matches = matches +| 1;
-            single = clone(k);
-        };
-    };
-    if matches = 1 {
-        if fnAcceptsArgCount(penv, &single, argCount) || !fnTableContains(&penv.functions, named) {
-            return Option::Some { value: single };
-        };
-        return Option::Some { value: clone(named) };
-    };
-    if matches = 0 { return Option::Some { value: clone(named) }; };
-    if fnTableContains(&penv.functions, named) { return Option::Some { value: clone(named) }; };
-    return Option::None;
+    return resolveProofCalleeNameInTable(&penv.functions, &penv.functionNames, isGeneric, named, argCount);
 };
 fn resolveEnvRawCallee(penv: &ProgramEnv, env: &SplitEnv, name: &String) -> Option<String> ~ {
     lu = splitEnvLookup(&penv.sharedData, env, name);
@@ -405,47 +380,8 @@ fn resolveEnvCallee(penv: &ProgramEnv, env: &SplitEnv, isGeneric: Bool, name: &S
     target = (raw as Option::Some).value;
     return resolveProofCalleeName(penv, isGeneric, &target, argCount);
 };
-struct SuffixMatchAcc { pub matches: Int, pub target: String };
-fn scanSuffixBucket(fns: &FnTable, own: &List<EnvEntry>, bucket: &List<SuffixFnEntry>, acc: SuffixMatchAcc) -> SuffixMatchAcc ~ {
-    matches = acc.matches;
-    foundTarget = acc.target;
-    for item in bucket {
-        if entryAt(own, &item.name) < 0 && !isStubInTable(fns, &item.target) {
-            matches = matches +| 1;
-            foundTarget = clone(item.target);
-        };
-    };
-    return SuffixMatchAcc { matches: matches, target: foundTarget };
-};
-fn scanSharedSuffixBucket(fns: &FnTable, sd: &SharedEnvData, own: &List<EnvEntry>, name: &String, acc: SuffixMatchAcc) -> SuffixMatchAcc ~ {
-    p5i57 = sd.suffixFns.lookupIndex(name);
-    if p5i57 >= 0 {
-        return scanSuffixBucket(fns, own, sd.suffixFns.valueRefAt(p5i57), acc);
-    };
-    return acc;
-};
 fn uniqueSuffixFn(penv: &ProgramEnv, env: &SplitEnv, name: &String) -> Option<String> ~ {
-    matches = 0;
-    foundTarget = String::new();
-    nOwn = size(&env.own);
-    for i in 0..nOwn {
-        e = get(&env.own, i);
-        if !ownSeenBefore(&env.own, i, &e.name) {
-            if isFnConstTokens(&e.value) {
-                target = textAt(&e.value, 2);
-                if sourceSuffix(&e.name) = name && !isStubInTable(&penv.functions, &target) {
-                    matches = matches +| 1;
-                    foundTarget = target;
-                };
-            };
-        };
-    };
-    acc = SuffixMatchAcc { matches: matches, target: foundTarget };
-    if env.sharedIdx >= 0 && env.sharedIdx < size(&penv.sharedData) {
-        acc = scanSharedSuffixBucket(&penv.functions, &get(penv.sharedData, env.sharedIdx), &env.own, name, acc);
-    };
-    if acc.matches = 1 { return Option::Some { value: acc.target }; };
-    return Option::None;
+    return uniqueSuffixFnInTable(&penv.functions, &penv.sharedData, env, name);
 };
 fn withInlineDepthState(state: BuildState, depth: Int) -> BuildState ~ {
     dId = mem::replace(&mut state.inlineDepth, depth);
@@ -1026,9 +962,9 @@ fn isSimpleCloneImpl(penv: &ProgramEnv, info: &FnInfo) -> Bool ~ {
     return false;
 };
 fn isGhostFnInfo(penv: &ProgramEnv, info: &FnInfo) -> Bool ~ {
-    if HashSet::contains(&penv.ghostFns, &info.name) { return true; };
+    if HashSet::contains(&penv.proofSets.ghostFns, &info.name) { return true; };
     bn = baseNameOf(&info.name);
-    return HashSet::contains(&penv.ghostFns, &bn);
+    return HashSet::contains(&penv.proofSets.ghostFns, &bn);
 };
 fn fnInfoDirectlyAborts(penv: &ProgramEnv, info: &FnInfo) -> Bool ~ {
     if info.meta.kind = FnKind::ExternFn { return true; };
@@ -1277,6 +1213,35 @@ ghost fn proofPurityLegalControl(penv: &ProgramEnv, callee: &String, fnInfo: &Fn
 {
     return proofFnInfoPure(penv, callee, fnInfo);
 };
+fn proofCallVariantSteps(
+    penv: &ProgramEnv,
+    callee: &FnInfo,
+    env: &SplitEnv,
+    extra: List<AstNode>,
+    state: BuildState
+) -> ArenaStepsResult ~ {
+    ct = state.proofDiag.callerTerm;
+    if ct.callerFnIdx < 0 || ct.callerFnIdx >= size(&penv.functions.items) {
+        return ArenaStepsResult { ok: true, extra: extra, steps: [], state: state };
+    };
+    callerFn = &get(penv.functions.items, ct.callerFnIdx);
+    rec = callee.name = (*callerFn).name;
+    if !rec && ct.callerRecursive != 0 {
+        rec = reachesNameGraph(&penv.callGraph, callerFn, &callee.name, &(*callerFn).name);
+    };
+    if !rec {
+        return ArenaStepsResult { ok: true, extra: extra, steps: [], state: state };
+    };
+    ti = TermInfo { hasTerm: ct.hasTerm, isParts: ct.isParts, callerRef: ct.callerRef };
+    if !ti.hasTerm && (*callerFn).hasTerm && !mayDivergeFn(&penv.baseArena, &extra, callerFn) {
+        return failHardProofCall(extra, state);
+    };
+    varStep = directCallVariantSteps(penv, callerFn, callee, env, &ti, true, extra, state);
+    if !varStep.ok {
+        return failHardProofCall(varStep.extra, varStep.state);
+    };
+    return varStep;
+};
 fn proofCallFactsForAdmitted(penv: &ProgramEnv, extra: List<AstNode>, callee: &String, fnInfo: &FnInfo, refs: &List<ValueRef>, resultLocal: Int, state: BuildState) -> ArenaStepsResult ~ {
     if fnInfo.hasTerm {
         term = terminationAt(&penv.baseArena, &extra, fnInfo.termNode);
@@ -1357,17 +1322,24 @@ fn proofCallFactsForAdmitted(penv: &ProgramEnv, extra: List<AstNode>, callee: &S
     if omitPost {
         return ArenaStepsResult { ok: true, extra: reqRs.extra, steps: reqRs.steps, state: withInlineDepthState(reqRs.state, savedDepth) };
     };
-    withRet = if reqRs.state.symbols.skipIntRangeChecks {
-        StepsResult { ok: true, steps: reqRs.steps, state: reqRs.state }
+    varStep = proofCallVariantSteps(penv, fnInfo, &env, reqRs.extra, reqRs.state);
+    if !varStep.ok {
+        return ArenaStepsResult { ok: false, extra: varStep.extra, steps: [], state: withInlineDepthState(varStep.state, savedDepth) };
+    };
+    vExtra = varStep.extra;
+    vSteps = if size(&varStep.steps) > 0 { appendSteps(reqRs.steps, &varStep.steps) } else { reqRs.steps };
+    vState = varStep.state;
+    withRet = if vState.symbols.skipIntRangeChecks {
+        StepsResult { ok: true, steps: vSteps, state: vState }
     } else {
-        assumeReturnIntBounds(penv, fnInfo, resultLocal, reqRs.steps, markProofCallReturn(&penv.storage, fnInfo, refs, resultLocal, reqRs.state))
+        assumeReturnIntBounds(penv, fnInfo, resultLocal, vSteps, markProofCallReturn(&penv.storage, fnInfo, refs, resultLocal, vState))
     };
     if !withRet.ok {
-        return ArenaStepsResult { ok: false, extra: reqRs.extra, steps: [], state: withInlineDepthState(withRet.state, savedDepth) };
+        return ArenaStepsResult { ok: false, extra: vExtra, steps: [], state: withInlineDepthState(withRet.state, savedDepth) };
     };
     savedEns = mem::replace(&mut withRet.state.inCalleeEnsures, true);
     savedSkip = mem::replace(&mut withRet.state.symbols.skipIntRangeChecks, true);
-    promised = calleeEnsuresContractWithDefs(penv, &required.defs, fnInfo.ensuresNode, RuleState { ok: true, extra: reqRs.extra, steps: withRet.steps, state: withRet.state, env: env, nextLocal: 0 });
+    promised = calleeEnsuresContractWithDefs(penv, &required.defs, fnInfo.ensuresNode, RuleState { ok: true, extra: vExtra, steps: withRet.steps, state: withRet.state, env: env, nextLocal: 0 });
     promRs = promised.ruleState;
     dSkip = mem::replace(&mut promRs.state.symbols.skipIntRangeChecks, savedSkip);
     dEns = mem::replace(&mut promRs.state.inCalleeEnsures, savedEns);
@@ -2741,7 +2713,7 @@ fn noTermInfo() -> TermInfo ~ {
     return TermInfo { hasTerm: false, isParts: false, callerRef: termRef(0) };
 };
 
-struct EntryVariantResult { pub ok: Bool, pub extra: List<AstNode>, pub steps: List<EncStep>, pub termInfo: TermInfo, pub state: BuildState };
+struct EntryVariantResult { pub ok: Bool, pub extra: List<AstNode>, pub steps: List<EncStep>, pub termInfo: TermInfo, pub callerRecursive: Int, pub state: BuildState };
 fn entryVariantSteps(
     penv: &ProgramEnv,
     fnInfo: &FnInfo,
@@ -2750,11 +2722,11 @@ fn entryVariantSteps(
     state: BuildState
 ) -> EntryVariantResult ~ {
     if !fnInfo.hasTerm {
-        return EntryVariantResult { ok: true, extra: extra, steps: [], termInfo: noTermInfo(), state: state };
+        return EntryVariantResult { ok: true, extra: extra, steps: [], termInfo: noTermInfo(), callerRecursive: 0 - 1, state: state };
     };
     term = terminationAt(&penv.baseArena, &extra, fnInfo.termNode);
     if term is Option::None {
-        return EntryVariantResult { ok: true, extra: extra, steps: [], termInfo: noTermInfo(), state: state };
+        return EntryVariantResult { ok: true, extra: extra, steps: [], termInfo: noTermInfo(), callerRecursive: 0 - 1, state: state };
     };
     termVal = (term as Option::Some).value;
     recursive = false;
@@ -2770,25 +2742,26 @@ fn entryVariantSteps(
             if !recursive && reachesNameGraph(&penv.callGraph, fnInfo, c, &fnInfo.name) { recursive = true; };
         };
     };
+    recFlag = if recursive { 1 } else { 0 };
     if termVal is AstTermination::Counting {
         expr = (termVal as AstTermination::Counting).e;
         ev = exprOperand(penv, specEnv, expr, extra, state);
-        if !ev.ok { return EntryVariantResult { ok: false, extra: ev.extra, steps: [], termInfo: noTermInfo(), state: ev.state }; };
+        if !ev.ok { return EntryVariantResult { ok: false, extra: ev.extra, steps: [], termInfo: noTermInfo(), callerRecursive: recFlag, state: ev.state }; };
         zero = literalInt(0, ev.state);
-        if !zero.ok { return EntryVariantResult { ok: false, extra: ev.extra, steps: [], termInfo: noTermInfo(), state: zero.state }; };
+        if !zero.ok { return EntryVariantResult { ok: false, extra: ev.extra, steps: [], termInfo: noTermInfo(), callerRecursive: recFlag, state: zero.state }; };
         ev.steps.push(checkStep(3, termRef(zero.id), clone(ev.value))); p4t6 = mem::replace(&mut ev.steps, []); steps = p4t6;
         ti = noTermInfo();
         if recursive { ti = TermInfo { hasTerm: true, isParts: false, callerRef: ev.value }; };
-        return EntryVariantResult { ok: true, extra: ev.extra, steps: steps, termInfo: ti, state: zero.state };
+        return EntryVariantResult { ok: true, extra: ev.extra, steps: steps, termInfo: ti, callerRecursive: recFlag, state: zero.state };
     };
     if termVal is AstTermination::Parts && recursive {
         expr = (termVal as AstTermination::Parts).e;
         ev = exprOperand(penv, specEnv, expr, extra, state);
-        if !ev.ok { return EntryVariantResult { ok: false, extra: ev.extra, steps: [], termInfo: noTermInfo(), state: ev.state }; };
+        if !ev.ok { return EntryVariantResult { ok: false, extra: ev.extra, steps: [], termInfo: noTermInfo(), callerRecursive: recFlag, state: ev.state }; };
         ti = TermInfo { hasTerm: true, isParts: true, callerRef: ev.value };
-        return EntryVariantResult { ok: true, extra: ev.extra, steps: ev.steps, termInfo: ti, state: ev.state };
+        return EntryVariantResult { ok: true, extra: ev.extra, steps: ev.steps, termInfo: ti, callerRecursive: recFlag, state: ev.state };
     };
-    return EntryVariantResult { ok: true, extra: extra, steps: [], termInfo: noTermInfo(), state: state };
+    return EntryVariantResult { ok: true, extra: extra, steps: [], termInfo: noTermInfo(), callerRecursive: recFlag, state: state };
 };
 fn realSizeParamCount(sp: &List<String>) -> Int [{}] [{ affirm return >= 0; }] ~ {
     n = 0;

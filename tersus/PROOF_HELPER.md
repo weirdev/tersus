@@ -55,8 +55,9 @@ the goal is false. A previous failure can prevent a later statement from being
 reached. Scoped obligations, synthetic loop checks, and source locations that
 do not survive lowering can have partial or no coverage. Failed obligations
 inside `affirm ... by { ... };` proof blocks (including `define`, `affirm`,
-and `if` condition definedness checks) retain their inner source line and
-column mappings in both `tersus check` and `tersus proof explain`.
+bare ghost lemma call preconditions/decreases, and `if` condition definedness
+checks) retain their inner source line and column mappings in both `tersus check`
+and `tersus proof explain`.
 
 ## Try a larger search
 
