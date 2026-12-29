@@ -147,7 +147,7 @@ import elaborate::records {
     nodeIn,
     nodeRef,
     signatureOf,
-    superTraitRefs,
+    superTraitRefsChecked,
     varName,
     mentionsVariable,
     FlatArmView,
@@ -287,7 +287,13 @@ import elaborate::state {
     takeProjEqsOut,
     takeConstEqsOut,
     truncateSizeScope,
-    isModelSliceStruct
+    isModelSliceStruct,
+    typeErrorStr,
+    cat3S,
+    typeError3S,
+    typeErrorStrS,
+    typeErrorSStr,
+    typeErrorCat
 };
 import elaborate::traits {
     asyncSpecPredSpec,
@@ -427,8 +433,8 @@ fn recordDeclAttrs(st: St, attrsNode: Int, targetName: &String) -> St ~ {
     if size(&parsed) = 0 { return st; };
     if toInt(get(&targetName.bytes, 0)) = 60 {
         for a in &parsed {
-            if a.name.eqStr("lang") { return typeError(st, String::fromStr("@lang cannot be applied to an impl method")); };
-            if a.name.eqStr("sharedMutable") { return typeError(st, String::fromStr("@sharedMutable can only be applied to a struct or enum")); };
+            if a.name.eqStr("lang") { return typeErrorStr(st, "@lang cannot be applied to an impl method"); };
+            if a.name.eqStr("sharedMutable") { return typeErrorStr(st, "@sharedMutable can only be applied to a struct or enum"); };
         };
     };
     hasRuntimeProvided = false;
@@ -437,7 +443,7 @@ fn recordDeclAttrs(st: St, attrsNode: Int, targetName: &String) -> St ~ {
     for a in &parsed {
         if a.name.eqStr("export") {
             if a.argKind = 2 || (a.argKind = 1 && size(&a.arg.bytes) = 0) {
-                return typeError(st, String::fromStr("@export takes either no argument or a non-empty string symbol name"));
+                return typeErrorStr(st, "@export takes either no argument or a non-empty string symbol name");
             };
             if a.argKind = 1 && size(&a.arg.bytes) > 0 {
                 hasNamedExport = true;
@@ -446,7 +452,7 @@ fn recordDeclAttrs(st: St, attrsNode: Int, targetName: &String) -> St ~ {
         };
         if a.name.eqStr("runtimeProvided") {
             if a.argKind != 0 {
-                return typeError(st, String::fromStr("@runtimeProvided takes no arguments"));
+                return typeErrorStr(st, "@runtimeProvided takes no arguments");
             };
             hasRuntimeProvided = true;
         };
@@ -454,7 +460,7 @@ fn recordDeclAttrs(st: St, attrsNode: Int, targetName: &String) -> St ~ {
     if hasRuntimeProvided || hasRuntimeSymExport {
         path = splitDefPath(targetName, &st.defState.unitPkg, &st.defState.unitModu, String::new());
         if !isRuntimeExportOwner(st.defState.unitTrustedStd, &st.defState.unitPkg, &st.defState.unitModu, &path.fileStem) {
-            return typeError(st, String::fromStr("runtime exports are reserved for std::sys::runtime"));
+            return typeErrorStr(st, "runtime exports are reserved for std::sys::runtime");
         };
     };
     if hasRuntimeProvided && !hasNamedExport {
@@ -600,7 +606,9 @@ fn checkItem(st: St, top: Bool, s: Int) -> St ~ {
     if stmt is AstStatement::TraitDef {
         if !top { return fail(st, String::fromStr("Type error: a trait can only be defined at the top of the program")); };
         td = stmt as AstStatement::TraitDef;
-        return checkTrait(st, nameText(&st.nodes, td.n), namesText(&st.nodes, td.ps), superTraitRefs(&st.nodes, td.supers, 0), listItems(&st.nodes, td.fs), listItems(&st.nodes, td.items), td.fnKind, 0 - 1);
+        (supOk, supRefs) = superTraitRefsChecked(&st.nodes, td.supers, 0);
+        if !supOk { return typeErrorStr(st, "malformed supertrait reference on trait declaration"); };
+        return checkTrait(st, nameText(&st.nodes, td.n), namesText(&st.nodes, td.ps), supRefs, listItems(&st.nodes, td.fs), listItems(&st.nodes, td.items), td.fnKind, 0 - 1);
     };
     if stmt is AstStatement::WhereDef {
         if !top { return fail(st, String::fromStr("Type error: where clauses can only be written on top-level declarations")); };
@@ -621,7 +629,9 @@ fn checkItem(st: St, top: Bool, s: Int) -> St ~ {
         };
         if inner is AstStatement::TraitDef {
             td = inner as AstStatement::TraitDef;
-            return checkTrait(st, nameText(&st.nodes, td.n), namesText(&st.nodes, td.ps), superTraitRefs(&st.nodes, td.supers, 0), listItems(&st.nodes, td.fs), listItems(&st.nodes, td.items), td.fnKind, wd.wh);
+            (supOkW, supRefsW) = superTraitRefsChecked(&st.nodes, td.supers, 0);
+            if !supOkW { return typeErrorStr(st, "malformed supertrait reference on trait declaration"); };
+            return checkTrait(st, nameText(&st.nodes, td.n), namesText(&st.nodes, td.ps), supRefsW, listItems(&st.nodes, td.fs), listItems(&st.nodes, td.items), td.fnKind, wd.wh);
         };
         if inner is AstStatement::StructDef || inner is AstStatement::EnumDef || inner is AstStatement::GenericEnumDef {
             st = wherePredsOf(st, wd.wh);
@@ -644,9 +654,9 @@ fn checkItem(st: St, top: Bool, s: Int) -> St ~ {
             };
             for wb in &wBounds {
                 if !isProjOwnerKey(&wb.p) && indexIn(&gParams, &wb.p) < 0 {
-                    return typeError(st, catStrings(catSStr(catStrings(catSStr(clone(wb.p), " is bounded by "), clone(wb.n)), " but is not a type parameter of "), clone(gName)));
+                    return typeError3S(st, catStrings(catSStr(wb.p, " is bounded by "), wb.n), " but is not a type parameter of ", gName);
                 };
-                st = checkBoundTrait(st, wb, String::new(), catStrS(" of ", clone(gName)), catStrS(" of ", clone(gName)));
+                st = checkBoundTrait(st, wb, String::new(), catStrS(" of ", gName), catStrS(" of ", gName));
                 if st.status != 0 { return st; };
             };
             outerAB = clone(st.activeBounds);
@@ -833,7 +843,7 @@ fn checkStatement(st: St, top: Bool, s: Int) -> St ~ {
             return checkStatementLet(st, n, e);
         },
         AstStatement::Return { e: e } => {
-            if st.inLocalOpen { return typeError(st, String::fromStr("return is not allowed inside a local(...) invariant block")); };
+            if st.inLocalOpen { return typeErrorStr(st, "return is not allowed inside a local(...) invariant block"); };
             return checkStatementReturn(st, s, e);
         },
         AstStatement::Break => { return checkLoopJump(st, s, false); },
@@ -846,7 +856,7 @@ fn checkStatement(st: St, top: Bool, s: Int) -> St ~ {
             st.te.node = st.nid;
             return st;
         },
-        AstStatement::InvariantDef { atomic: atomic, shared: shared, n: n, ps: ps, state: state, ctx: ctx, ghosts: ghosts, inv: inv, step: step, hasStep: hasStep, monotonic: monotonic } => { return typeError(st, String::fromStr("internal: an invariant declaration reached the checker unlowered")); },
+        AstStatement::InvariantDef { atomic: atomic, shared: shared, n: n, ps: ps, state: state, ctx: ctx, ghosts: ghosts, inv: inv, step: step, hasStep: hasStep, monotonic: monotonic } => { return typeErrorStr(st, "internal: an invariant declaration reached the checker unlowered"); },
         AstStatement::ValidationStatement { v: v } => {
             return checkStatementValidationStatement(st, v);
         },
@@ -866,7 +876,7 @@ fn checkStatement(st: St, top: Bool, s: Int) -> St ~ {
             return checkStatementIf(st, e, a, b);
         },
         AstStatement::While { e: e, vs: vs, t: t, xs: xs } => {
-            if st.inLocalOpen { return typeError(st, String::fromStr("loops are not allowed inside a local(...) invariant block")); };
+            if st.inLocalOpen { return typeErrorStr(st, "loops are not allowed inside a local(...) invariant block"); };
             return checkStatementWhile(st, e, vs, t, xs);
         },
         AstStatement::AxiomDef { n: n, ps: ps, ins: ins, outs: outs } => { st.nid = s; stu17 = TE { node: s, types: [] }; st.te = stu17; return st; },
@@ -900,7 +910,7 @@ fn checkStatement(st: St, top: Bool, s: Int) -> St ~ {
                     };
                     disBase = baseNameOf(&dName).toString();
                     if size(&privField.bytes) > 0 && !(st.inDynInternal && (protocolIs(&st, "Box", &disBase) || protocolIs(&st, "DynBox", &disBase) || protocolIs(&st, "DynRef", &disBase) || protocolIs(&st, "DynRefMut", &disBase))) {
-                        return typeError(st, catStrings(catSStr(catStrS("cannot dissolve ", clone(dName)), " because field "), catSStr(privField, " is private")));
+                        return typeError3S(st, catStrS("cannot dissolve ", dName), " because field ", catSStr(privField, " is private"));
                     };
                 };
             };
@@ -949,7 +959,7 @@ fn checkStatement(st: St, top: Bool, s: Int) -> St ~ {
         AstStatement::LetElse { pattern: pattern, subject: subject, otherwise: otherwise } => { return checkLetElseStatement(st, pattern, subject, otherwise); },
         AstStatement::LetElsePlan { setup: setup, plan: plan, binders: binders, otherwise: otherwise } => { return fail(st, String::fromStr("Type error: a checked let-else plan is written by the elaborator, not by a program")); },
         AstStatement::WhileLet { pattern: pattern, subject: subject, vs: vs, t: t, xs: xs } => {
-            if st.inLocalOpen { return typeError(st, String::fromStr("loops are not allowed inside a local(...) invariant block")); };
+            if st.inLocalOpen { return typeErrorStr(st, "loops are not allowed inside a local(...) invariant block"); };
             return checkWhileLetStatement(st, pattern, subject, vs, t, xs);
         },
         AstStatement::WhileLetPlan { setup: setup, plan: plan, binders: binders, vs: vs, t: t, xs: xs } => { return fail(st, String::fromStr("Type error: a checked while-let plan is written by the elaborator, not by a program")); },
@@ -1086,10 +1096,10 @@ fn checkConstDefItem(st: St, top: Bool, n: Int, tyNode: Int, eNode: Int, isPub: 
     if !top { return fail(st, String::fromStr("Type error: const declarations are only allowed at the top level or in an impl")); };
     cname = nameText(&st.nodes, n);
     if HashMap::contains(&st.consts, &cname) {
-        return typeError(st, catSStr(catStrS("const ", cname), " is already defined"));
+        return typeErrorSStr(st, catStrS("const ", cname), " is already defined");
     };
     if indexIn(&st.constEvalStack, &cname) >= 0 {
-        return typeError(st, catStrS("cycle while evaluating const ", cname));
+        return typeErrorStrS(st, "cycle while evaluating const ", cname);
     };
     st.constEvalStack.push(clone(cname));
     tyC = codecTypeAt(&st.nodes, tyNode);
@@ -1100,14 +1110,14 @@ fn checkConstDefItem(st: St, top: Bool, n: Int, tyNode: Int, eNode: Int, isPub: 
     if st.status != 0 { return st; };
     cty = st.ty;
     if kindOf(&st, cty) = TyKind::Ref || kindOf(&st, cty) = TyKind::MutRef {
-        return typeError(st, catSStr(catStrS("const ", cname), ": borrowed reference types are not allowed in const"));
+        return typeErrorSStr(st, catStrS("const ", cname), ": borrowed reference types are not allowed in const");
     };
     st = inferExpected(st, String::fromStr("const initializer"), cty, eNode, false);
     if st.status != 0 { return st; };
     texpr = takeTE(&mut st);
     ev = evalConstExpr(&st, texpr.node);
     if !ev.ok {
-        return typeError(st, catStrings(catStrS("const ", cname), catStrS(": ", ev.err)));
+        return typeErrorCat(st, catStrS("const ", cname), catStrS(": ", ev.err));
     };
     st = emitConstValExpr(st, &ev.val);
     if st.status != 0 { return st; };
@@ -1117,7 +1127,7 @@ fn checkConstDefItem(st: St, top: Bool, n: Int, tyNode: Int, eNode: Int, isPub: 
     st.consts.insert(clone(cname), ConstInfo { ty: cty, tyNode: tyNode, valNode: valNode, hasInt: hasI, intVal: iv, isPub: isPub });
     if hasI && iv >= 0 { st.hasProjections = true; };
     if size(&st.constEvalStack) > 0 { st.constEvalStack.pop(); };
-    initName = catStrS("$const_init$", clone(cname));
+    initName = catStrS("$const_init$", cname);
     noEns = [];
     st = emitConstInitFn(st, initName, cty, texpr.node, &texpr.types, &ev.val, &noEns);
     p9v6 = [st.nid]; st.outs = p9v6;
@@ -1126,7 +1136,7 @@ fn checkConstDefItem(st: St, top: Bool, n: Int, tyNode: Int, eNode: Int, isPub: 
 fn checkConstFnDefItem(st: St, n: Int) -> St ~ {
     fname = nameText(&st.nodes, n);
     if !HashMap::contains(&st.fns, &fname) && !HashMap::contains(&st.templates, &fname) {
-        return typeError(st, catSStr(catStrS("const fn ", fname), " has no matching function definition"));
+        return typeErrorSStr(st, catStrS("const fn ", fname), " has no matching function definition");
     };
     if HashMap::contains(&st.fns, &fname) {
         ft = HashMap::lookup(&st.fns, &fname, 0 - 1);
@@ -1135,14 +1145,14 @@ fn checkConstFnDefItem(st: St, n: Int) -> St ~ {
             i = 0;
             while i + 1 < size(&fx.args) [{ affirm i >= 0; }] shrinks size(fx.args) - i {
                 if kindOf(&st, get(&fx.args, i)) = TyKind::MutRef {
-                    return typeError(st, catSStr(catStrS("const fn ", fname), " cannot take &mut parameters"));
+                    return typeErrorSStr(st, catStrS("const fn ", fname), " cannot take &mut parameters");
                 };
                 i = i + 1;
             };
         };
     };
     if !HashMap::contains(&st.constFnDefs, &fname) && !HashMap::contains(&st.templates, &fname) {
-        return typeError(st, catSStr(catStrS("const fn ", fname), " must terminate; remove ~"));
+        return typeErrorSStr(st, catStrS("const fn ", fname), " must terminate; remove ~");
     };
     st.constFns.insert(fname);
     stu29 = []; st.outs = stu29; stu30 = TE { node: 0 - 1, types: [] }; st.te = stu30;
@@ -1156,11 +1166,11 @@ fn checkStatementAssign(st: St, top: Bool, n: Int, e: Int) -> St ~ {
     };
     st = notSize(st, &name);
     if indexIn(&st.withTargets, &name) >= 0 {
-        return typeError(st, catSStr(clone(name), " is lent by its with block and cannot be assigned inside it"));
+        return typeErrorSStr(st, name, " is lent by its with block and cannot be assigned inside it");
     };
     existing = scopeLookup(st, &name);
     if existing >= 0 && (isDynBoxTy(&st, existing) || isDynRefTy(&st, existing) || isDynRefMutTy(&st, existing) || hasDynOrConvertExpr(&st, e) || listBuilt(&st, e)) {
-        st = inferExpected(st, catStrS("assignment to ", clone(name)), existing, e, false);
+        st = inferExpected(st, catStrS("assignment to ", name), existing, e, false);
     } else {
         st = inferExpr(st, e);
     };
@@ -1169,7 +1179,7 @@ fn checkStatementAssign(st: St, top: Bool, n: Int, e: Int) -> St ~ {
     texpr = clone(inferred);
     if existing >= 0 {
         if st.inLocalOpen && typeMayHaveUserDrop(&st, existing, 0) {
-            return typeError(st, catSStr(catStrS("cannot overwrite ", clone(name)), " inside a local(...) invariant block because its type has a Drop destructor (must be non-reentrant)"));
+            return typeErrorSStr(st, catStrS("cannot overwrite ", name), " inside a local(...) invariant block because its type has a Drop destructor (must be non-reentrant)");
         };
         st = coerce(st, existing, inferred);
         texpr = takeTE(&mut st);
@@ -1179,7 +1189,7 @@ fn checkStatementAssign(st: St, top: Bool, n: Int, e: Int) -> St ~ {
                 locId = get(st.tys, locReg).n;
                 if mentionsLocalRegion(&st, head(&texpr.types), locId) && !mentionsLocalRegion(&st, existing, locId) {
                     rname = clone(get(st.tys, locReg).name);
-                    return typeError(st, catSStr(catStrings(catStrings(catSStr(clone(name), " is a "), render(&st, existing)), catStrS(", and cannot hold a value in ", rname)), "; clone it"));
+                    return typeError(st, catSStr(catStrings(cat3S(name, " is a ", render(&st, existing)), catStrS(", and cannot hold a value in ", rname)), "; clone it"));
                 };
             };
         };
@@ -1265,7 +1275,7 @@ fn checkStatementReturn(st: St, s: Int, e: Int) -> St ~ {
     if size(st.activeLocals) > 0 {
         esc = firstLocalRegionName(&st, head(&inferred.types), 0 - 1);
         if size(esc.bytes) > 0 {
-            return typeError(st, catSStr(catStrS("a value in ", esc), " cannot be returned from the with block that opened it; clone it into another region first"));
+            return typeErrorSStr(st, catStrS("a value in ", esc), " cannot be returned from the with block that opened it; clone it into another region first");
         };
     };
     if st.ret >= 0 {
@@ -1279,7 +1289,7 @@ fn checkStatementReturn(st: St, s: Int, e: Int) -> St ~ {
         // (a trait's stub, traitStub, returns what the call through its bound does, and is never run)
         if size(st.resultFrom) > 0 && !HashSet::contains(&st.defState.traitStubs, &st.current) {
             own = ownParameterSources(st, &texpr);
-            if size(own) > 0 { return typeError(st, String::fromStr("a reference to a by-value parameter's own storage cannot escape the function")); };
+            if size(own) > 0 { return typeErrorStr(st, "a reference to a by-value parameter's own storage cannot escape the function"); };
             st = holdsRef(st, rty);
             if st.status != 0 { return st; };
             retHoldsRef = kindOf(st, rty) = TyKind::Ref || kindOf(st, rty) = TyKind::MutRef || st.ok;
@@ -1301,7 +1311,7 @@ fn checkStatementReturn(st: St, s: Int, e: Int) -> St ~ {
                 if !allFrom {
                     functionName = clone(st.current);
                     if size(functionName.bytes) = 0 { functionName = String::fromStr("function"); };
-                    return typeError(st, catStrings(catSStr(catStrS("the value returned is not a reference from ", joinWith(&st.resultFrom, ", ")), ", which the signature names: return a reference to a place of one of them"), catSStr(catStrS(" (in ", functionName), ")")));
+                    return typeError(st, cat3S(catStrS("the value returned is not a reference from ", joinWith(&st.resultFrom, ", ")), ", which the signature names: return a reference to a place of one of them", catSStr(catStrS(" (in ", functionName), ")")));
                 };
             };
         };
@@ -1310,9 +1320,9 @@ fn checkStatementReturn(st: St, s: Int, e: Int) -> St ~ {
             if size(retLo.bytes) = 0 && isVar(&st, texpr.node) { rvn = varName(&st, texpr.node); retLo = packTupleVarLo(&st, &rvn); };
             if size(retLo.bytes) = 0 || (!retLo.eqStr("0") && !retLo.eqStr("$empty")) {
                 if size(retLo.bytes) = 0 {
-                    return typeError(st, String::fromStr("returned pack tuple must come from () or a slice/spread starting at index 0"));
+                    return typeErrorStr(st, "returned pack tuple must come from () or a slice/spread starting at index 0");
                 };
-                return typeError(st, catStrS("returned pack tuple starts at index ", catSStr(retLo, " instead of 0")));
+                return typeErrorStrS(st, "returned pack tuple starts at index ", catSStr(retLo, " instead of 0"));
             };
         };
         dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::Return { e: texpr.node } });
@@ -1680,13 +1690,13 @@ fn checkStatementWith(st: St, target: Int, xs: Int) -> St ~ {
     instName = instanceName(&st, allocTy);
     owner = baseNameOf(&instName);
     if !st.impls.contains(StrPair { a: allocTrait, b: owner }) {
-        return typeError(st, catSStr(catStrings(catSStr(clone(name), " has type "), render(&st, allocTy)), ", which does not implement Allocator"));
+        return typeError(st, catSStr(cat3S(name, " has type ", render(&st, allocTy)), ", which does not implement Allocator"));
     };
     // Reject cyclic allocator kinds (an allocator carrying a region parameter of its own)
     ax = tyAt(&st, allocTy);
     for aa in &ax.args {
         if isRegion(&st, aa) {
-            return typeError(st, catSStr(catStrS("allocator ", clone(name)), " carries a region of its own, which is not permitted"));
+            return typeErrorSStr(st, catStrS("allocator ", name), " carries a region of its own, which is not permitted");
         };
     };
     regId = st.next;
@@ -1818,7 +1828,7 @@ fn stabilizeFlatSubject(st: St, subject: FlatSubject) -> FlatSubjectResult ~ {
         if st.status != 0 { return FlatSubjectResult { state: st, subject: subject }; };
         rounds = rounds + 1;
     };
-    return FlatSubjectResult { state: typeError(st, String::fromStr("too many Deref steps in pattern")), subject: subject };
+    return FlatSubjectResult { state: typeErrorStr(st, "too many Deref steps in pattern"), subject: subject };
 };
 
 fn flatSubjectType(st: St, rawTy: Int) -> St ~ {
@@ -1877,7 +1887,7 @@ fn flatTaglessSubjectType(st: St, rawTy: Int, patId: Int) -> St ~ {
         t = st.ty;
         rounds = rounds + 1;
     };
-    return typeError(st, String::fromStr("too many Deref steps in pattern"));
+    return typeErrorStr(st, "too many Deref steps in pattern");
 };
 fn prepareFlatFamily(st: St, rawTy: Int, site: Int, tagless: Bool) -> St ~ {
     h = flatHeadOf(&st.nodes, site);
@@ -1916,9 +1926,9 @@ fn checkFlatFields(nodes: &List<AstNode>, start: Int, isPatCtor: Bool, ctor: &Ct
             error = if fields.contains(&f) || !names.insert(bn) {
                 String::fromStr("a pattern repeats a field or binding")
             } else if fieldOf(ctor, &f) < 0 {
-                catStrings(catSStr(catStrS("Variant ", clone(can)), " has no field "), clone(f))
+                cat3S(catStrS("Variant ", can), " has no field ", f)
             } else if enforceFieldPrivacy() && isFieldPrivate(ctor, &f) {
-                catSStr(catStrings(catSStr(catStrS("field ", clone(f)), " of "), clone(can)), " is private")
+                catSStr(cat3S(catStrS("field ", f), " of ", can), " is private")
             } else { String::new() };
             if size(&error.bytes) > 0 { return FlatBindingIssue { line: pf.line, col: pf.col, error: error }; };
             d = fields.insert(f);
@@ -1935,9 +1945,9 @@ fn checkFlatFields(nodes: &List<AstNode>, start: Int, isPatCtor: Bool, ctor: &Ct
             error = if fields.contains(&f) || !names.insert(bn) {
                 String::fromStr("a pattern repeats a field or binding")
             } else if fieldOf(ctor, &f) < 0 {
-                catStrings(catSStr(catStrS("Variant ", clone(can)), " has no field "), clone(f))
+                cat3S(catStrS("Variant ", can), " has no field ", f)
             } else if enforceFieldPrivacy() && isFieldPrivate(ctor, &f) {
-                catSStr(catStrings(catSStr(catStrS("field ", clone(f)), " of "), clone(can)), " is private")
+                catSStr(cat3S(catStrS("field ", f), " of ", can), " is private")
             } else { String::new() };
             if size(&error.bytes) > 0 { return FlatBindingIssue { line: b.line, col: b.col, error: error }; };
             d = fields.insert(f);
@@ -1960,7 +1970,7 @@ fn flatVariantIn(st: St, id: Int, base: &String, family: &String, familyIndex: I
     spelling = nameText(&st.nodes, h.ctor);
     parts = splitVariantName(&spelling);
     can = if size(&parts) = 2 && get(&parts, 0) = base {
-        catStrings(catSStr(clone(family), "::"), get(&parts, 1))
+        cat3S(family, "::", get(&parts, 1))
     } else if spelling = base { clone(family) }
     else { spelling };
     declared = st.types.valueRefAt(familyIndex);
@@ -1968,18 +1978,18 @@ fn flatVariantIn(st: St, id: Int, base: &String, family: &String, familyIndex: I
     if ordinal < 0 {
         if size(&parts) != 2 {
             rawCtor = nameText(&st.nodes, h.ctor);
-            bareCand = catStrings(catSStr(clone(family), "::"), clone(rawCtor));
+            bareCand = cat3S(family, "::", rawCtor);
             if indexIn(declared, &bareCand) >= 0 {
-                qual = catStrings(catSStr(clone(base), "::"), clone(rawCtor));
-                msg = catStrings(catSStr(catStrS("bare variant '", rawCtor), "' in pattern; write '"), catSStr(qual, "' to match the variant"));
+                qual = cat3S(base, "::", rawCtor);
+                msg = cat3S(catStrS("bare variant '", rawCtor), "' in pattern; write '", catSStr(qual, "' to match the variant"));
                 return badFlatArmCtor(typeError(st, msg));
             };
             if st.ctors.lookupIndex(&rawCtor) < 0 {
-                return badFlatArmCtor(typeError(st, catStrS("Unknown struct or variant ", rawCtor)));
+                return badFlatArmCtor(typeErrorStrS(st, "Unknown struct or variant ", rawCtor));
             };
         };
-        error = if laterArm { catSStr(catStrS("A match over ", clone(family)), " has an arm of another type") }
-            else { catStrings(catSStr(catStrS("Pattern ", nameText(&st.nodes, h.ctor)), " is not a constructor of "), clone(family)) };
+        error = if laterArm { catSStr(catStrS("A match over ", family), " has an arm of another type") }
+            else { cat3S(catStrS("Pattern ", nameText(&st.nodes, h.ctor)), " is not a constructor of ", family) };
         return badFlatArmCtor(typeError(st, error));
     };
     invFlatErr = invariantDestructureError(&st, base);
@@ -2129,7 +2139,7 @@ fn flatCoverageIssue(declared: &List<String>, ordinals: &List<Int>) -> String ~ 
 };
 fn flatCoverage(st: St, subject: &FlatSubject, arms: &List<FlatArmView>) -> St ~ {
     site = firstFlatPattern(arms);
-    if site < 0 { return typeError(st, String::fromStr("A match needs at least one arm")); };
+    if site < 0 { return typeErrorStr(st, "A match needs at least one arm"); };
     tagless = size(arms) = 1 && !flatHasBindings(&st, site);
     st = prepareFlatFamily(st, subject.ty, site, tagless);
     if st.status != 0 { return st; };
@@ -2158,13 +2168,13 @@ fn flatCoverage(st: St, subject: &FlatSubject, arms: &List<FlatArmView>) -> St ~
             (*memo).hits = (*memo).hits + 1;
         } else {
             issue = flatCoverageIssue(declared, &ordinals);
-            if size(&issue.bytes) > 0 { return typeError(st, catStrings(catStrS("A match over ", family), issue)); };
+            if size(&issue.bytes) > 0 { return typeErrorCat(st, catStrS("A match over ", family), issue); };
             d = (*memo).successful.insert(key);
             (*memo).checks = (*memo).checks + 1;
         };
     } else {
         issue = flatCoverageIssue(declared, &ordinals);
-        if size(&issue.bytes) > 0 { return typeError(st, catStrings(catStrS("A match over ", family), issue)); };
+        if size(&issue.bytes) > 0 { return typeErrorCat(st, catStrS("A match over ", family), issue); };
     };
     st.names = found;
     return st;
@@ -2388,7 +2398,7 @@ fn checkStatementWhile(st: St, e: Int, vs: Int, t: Int, xs: Int) -> St ~ {
     savedWhLtOut = clone(st.lifetimeOutlives);
     savedWhTyOut = clone(st.typeOutlives);
     if validationsUseLiveRef(&st, vs) {
-        return typeError(st, String::fromStr("affirm live(...) is only allowed as a statement in a function body, not in loop invariants"));
+        return typeErrorStr(st, "affirm live(...) is only allowed as a statement in a function body, not in loop invariants");
     };
     st = pushScope(st);
     st = checkValidations(st, vs);
@@ -2835,6 +2845,8 @@ fn prepareLoopTrialLent(st: &mut St, known: &Refs) -> (St, LoopSavedCaches) writ
     savedImplWhereNodes = mem::replace(&mut st.implWhereNodes, HashMap::new());
     savedImplProjEqs = mem::replace(&mut st.implProjEqs, HashMap::new());
     savedImplConstEqs = mem::replace(&mut st.defState.implConstEqs, HashMap::new());
+    savedImplQuantIdx = mem::replace(&mut st.defState.implQuantIdx, HashMap::new());
+    savedImplQuantPool = mem::replace(&mut st.defState.implQuantPool, []);
     savedImplSpecs = mem::replace(&mut st.implSpecs, HashMap::new());
     savedGenericBodies = mem::replace(&mut st.genericBodies, HashMap::new());
     savedGenericOut = mem::replace(&mut st.genericOut, []);
@@ -2882,6 +2894,8 @@ fn prepareLoopTrialLent(st: &mut St, known: &Refs) -> (St, LoopSavedCaches) writ
     working.implWhereNodes = savedImplWhereNodes;
     working.implProjEqs = savedImplProjEqs;
     working.defState.implConstEqs = savedImplConstEqs;
+    working.defState.implQuantIdx = savedImplQuantIdx;
+    working.defState.implQuantPool = savedImplQuantPool;
     working.implSpecs = savedImplSpecs;
     working.genericBodies = savedGenericBodies;
     working.genericOut = savedGenericOut;
@@ -2959,6 +2973,8 @@ fn restoreLoopTrialDeclsPart1(st: &mut St, working: &mut St, nodeMark: Int, tyMa
     rImplWhereNodes = mem::replace(&mut working.implWhereNodes, HashMap::new()); st.implWhereNodes = rImplWhereNodes;
     rImplProjEqs = mem::replace(&mut working.implProjEqs, HashMap::new()); st.implProjEqs = rImplProjEqs;
     rImplConstEqs = mem::replace(&mut working.defState.implConstEqs, HashMap::new()); st.defState.implConstEqs = rImplConstEqs;
+    rImplQuantIdx = mem::replace(&mut working.defState.implQuantIdx, HashMap::new()); st.defState.implQuantIdx = rImplQuantIdx;
+    rImplQuantPool = mem::replace(&mut working.defState.implQuantPool, []); st.defState.implQuantPool = rImplQuantPool;
     rImplSpecs = mem::replace(&mut working.implSpecs, HashMap::new()); st.implSpecs = rImplSpecs;
     rGenericBodies = mem::replace(&mut working.genericBodies, HashMap::new()); st.genericBodies = rGenericBodies;
     rGenericOut = mem::replace(&mut working.genericOut, []); st.genericOut = rGenericOut;
@@ -3073,7 +3089,7 @@ fn prepareLoopReferencesWithPat(st: St, patNode: Int, cond: Int, xs: Int) -> St 
             count = count + 1;
         };
     };
-    return typeError(st, String::fromStr("reference aliases of this loop do not reach a bounded fixed point"));
+    return typeErrorStr(st, "reference aliases of this loop do not reach a bounded fixed point");
 };
 
 // The node arena as it was at mark: what was added after it dropped, and what was replaced in place put back, the
@@ -3113,13 +3129,13 @@ fn functionValue(st: &St, e: Int) -> Int ~ {
 fn notSize(st: St, name: &String) -> St ~ {
     if st.status != 0 { return st; };
     if indexIn(&st.readOnly, name) >= 0 {
-        return typeError(st, catSStr(clone(name), " is borrowed (&), so it is only read: a copy of it can be assigned to another variable"));
+        return typeErrorSStr(st, name, " is borrowed (&), so it is only read: a copy of it can be assigned to another variable");
     };
     if indexIn(&st.mutParams, name) >= 0 {
-        return typeError(st, catSStr(catStrings(catSStr(clone(name), " is borrowed (&mut), so it is assigned through it, as in *"), clone(name)), " = value;: the parameter itself cannot be assigned"));
+        return typeErrorSStr(st, cat3S(name, " is borrowed (&mut), so it is assigned through it, as in *", name), " = value;: the parameter itself cannot be assigned");
     };
     if indexIn(&st.sizeScope, name) >= 0 {
-        return typeError(st, catSStr(clone(name), " is a size parameter of the function, which a call gives, and it cannot be assigned"));
+        return typeErrorSStr(st, name, " is a size parameter of the function, which a call gives, and it cannot be assigned");
     };
     return st;
 };
@@ -3138,7 +3154,7 @@ fn checkFunctionDef(st: St, top: Bool, name: String, n: Int, v: Int) -> St ~ {
 // A function definition with its signature as types (rewritten: they are not the ones its record writes, as an impl's Self
 // replaced), giving back the definition with its contracts, termination and body checked (checkStatement)
 fn checkFunctionWith(st: St, top: Bool, name: String, n: Int, v: Int, fs: FnSig, rewritten: Bool) -> St ~ {
-    if HashMap::contains(&st.templates, &name) { return typeError(st, catSStr(clone(name), " is already defined")); };
+    if HashMap::contains(&st.templates, &name) { return typeErrorSStr(st, name, " is already defined"); };
     if size(&fs.types) > 0 || size(&fs.sizes) > 0 {
         hasExport = false;
         daIdx = st.declAttrs.lookupIndex(&name);
@@ -3331,7 +3347,7 @@ fn refResultFrom(st: St, name: &String, params: &List<String>, ptys: &List<Int>,
     from = [];
     if !isRefResult && !loanHandle {
         if size(froms) > 0 {
-            return typeError(st, catSStr(catStrings(catSStr(clone(name), " is written from "), joinWith(froms, ", ")), ", but its result is not a reference"));
+            return typeErrorSStr(st, cat3S(name, " is written from ", joinWith(froms, ", ")), ", but its result is not a reference");
         };
     } else if loanHandle {
         if size(froms) > 0 {
@@ -3351,7 +3367,7 @@ fn refResultFrom(st: St, name: &String, params: &List<String>, ptys: &List<Int>,
                         ok = st.ok;
                     };
                 };
-                if !ok { return typeError(st, catSStr(catStrings(catSStr(clone(name), " is written from "), clone(p)), ", which cannot carry a borrow")); };
+                if !ok { return typeErrorSStr(st, cat3S(name, " is written from ", p), ", which cannot carry a borrow"); };
             };
             from = clone(froms);
         };
@@ -3368,7 +3384,7 @@ fn refResultFrom(st: St, name: &String, params: &List<String>, ptys: &List<Int>,
                     else if size(&projParamsExp) > 0 && tyMentionsAnyParam(&st, pt, &projParamsExp, 0) { ok = true; }
                     else { st = holdsRef(st, pt); if st.status != 0 { return st; }; ok = st.ok; };
                 };
-                if !ok { return typeError(st, catSStr(catStrings(catSStr(clone(name), " is written from "), clone(p)), ", which is not a reference parameter of it")); };
+                if !ok { return typeErrorSStr(st, cat3S(name, " is written from ", p), ", which is not a reference parameter of it"); };
             };
             from = clone(froms);
         } else {
@@ -3427,7 +3443,7 @@ fn refResultFrom(st: St, name: &String, params: &List<String>, ptys: &List<Int>,
                     mi = mi + 1;
                 };
                 if size(&matchedParams) = 0 {
-                    return typeError(st, catStrings(catSStr(clone(name), " returns named lifetime "), catSStr(joinWith(&retLts, ", "), ", which is not carried by any parameter")));
+                    return typeError3S(st, name, " returns named lifetime ", catSStr(joinWith(&retLts, ", "), ", which is not carried by any parameter"));
                 };
                 from = matchedParams;
             } else {
@@ -3442,10 +3458,10 @@ fn refResultFrom(st: St, name: &String, params: &List<String>, ptys: &List<Int>,
                     i = i + 1;
                 };
                 if size(refParams) = 0 {
-                    return typeError(st, catSStr(clone(name), " returns a reference, but no parameter of it is a reference for the result to be from: write the result as -> &T from <parameter>"));
+                    return typeErrorSStr(st, name, " returns a reference, but no parameter of it is a reference for the result to be from: write the result as -> &T from <parameter>");
                 };
                 if size(refParams) > 1 {
-                    return typeError(st, catSStr(clone(name), " returns a reference and has more than one reference parameter: say which the result is from, as in -> &T from (a, b)"));
+                    return typeErrorSStr(st, name, " returns a reference and has more than one reference parameter: say which the result is from, as in -> &T from (a, b)");
                 };
                 from = refParams;
             };
@@ -3464,11 +3480,11 @@ fn checkWriteTargets(st: St, name: &String, params: &List<String>, ptys: &List<I
         isMutRefP = at >= 0 && at < size(ptys) && kindOf(st, get(ptys, at)) = TyKind::MutRef;
         isDynMutP = at >= 0 && at < size(ptys) && isDynRefMutTy(&st, get(ptys, at));
         if !isMutRefP && !isDynMutP {
-            return typeError(st, catSStr(catStrings(catSStr(catStrS("writes(", clone(w)), ") in "), clone(name)), " does not name an update parameter (&mut T or DynRefMut<I>) of the function"));
+            return typeErrorSStr(st, cat3S(catStrS("writes(", w), ") in ", name), " does not name an update parameter (&mut T or DynRefMut<I>) of the function");
         };
         if dot >= 0 {
             if isDynMutP {
-                return typeError(st, catSStr(catStrings(catSStr(catStrS("writes(", clone(w)), ") in "), clone(name)), " cannot name a field of DynRefMut"));
+                return typeErrorSStr(st, cat3S(catStrS("writes(", w), ") in ", name), " cannot name a field of DynRefMut");
             };
             if at >= 0 && at < size(ptys) {
                 st = readField(st, String::new(), &field, argAt(st, get(ptys, at), 0));
@@ -3502,10 +3518,10 @@ fn checkFunctionBody(
     paramScope: Scopes, ins: Int, outs: Int, term: Int, body: Int
 ) -> St ~ {
     if validationsUseLifetimeOutlives(&st.nodes, outs) {
-        return typeError(st, String::fromStr("outlives assertions in function postconditions (ensures) are not supported; use requires or body affirm"));
+        return typeErrorStr(st, "outlives assertions in function postconditions (ensures) are not supported; use requires or body affirm");
     };
     if validationsUseLiveRef(&st, ins) || validationsUseLiveRef(&st, outs) {
-        return typeError(st, String::fromStr("affirm live(...) is only allowed as a statement in a function body, not in requires/ensures contracts"));
+        return typeErrorStr(st, "affirm live(...) is only allowed as a statement in a function body, not in requires/ensures contracts");
     };
     insOutlivesRaw = extractInsOutlives(&st.nodes, ins);
     pendingStart = size(&st.defState.pendingBoundCalls);
@@ -3518,7 +3534,7 @@ fn checkFunctionBody(
         if size(&insOutlivesRaw.tyReqs) > 0 { st.fnTyRequires.insert(clone(*name), clone(insOutlivesRaw.tyReqs)); }
         else { st.fnTyRequires.remove(name); };
     } else if size(&insOutlivesRaw.ltReqs) > 0 || size(&insOutlivesRaw.tyReqs) > 0 {
-        return typeError(st, String::fromStr("lifetime outlives preconditions are only supported on top-level functions and trait/impl methods"));
+        return typeErrorStr(st, "lifetime outlives preconditions are only supported on top-level functions and trait/impl methods");
     };
     st = resolveTermination(st, term);
     if st.status != 0 { return st; };
@@ -3597,13 +3613,13 @@ fn checkFunctionBody(
     };
     if isGhostFn {
         if isMayDiverge(&st, term) {
-            return typeError(st, catSStr(catStrS("ghost function ", clone(name)), " must terminate and cannot be marked ~"));
+            return typeErrorSStr(st, catStrS("ghost function ", name), " must terminate and cannot be marked ~");
         };
         pi = 0;
         while pi < size(ptys) [{ affirm pi >= 0; }] shrinks size(ptys) - pi {
             pTy = get(ptys, pi);
             if kindOf(&st, pTy) = TyKind::MutRef && !isGhostTy(&st, argAt(&st, pTy, 0)) {
-                return typeError(st, catSStr(catStrS("ghost function ", clone(name)), " cannot take a mutable reference to a runtime value"));
+                return typeErrorSStr(st, catStrS("ghost function ", name), " cannot take a mutable reference to a runtime value");
             };
             pi = pi + 1;
         };
@@ -3690,7 +3706,7 @@ fn checkFunction(st: St, name: &String, fs: FnSig, ins: Int, outs: Int, term: In
         };
         i = i + 1;
     };
-    if !distinct { return typeError(st, catSStr(catStrS("function ", clone(name)), " names a size twice, or the same as a parameter")); };
+    if !distinct { return typeErrorSStr(st, catStrS("function ", name), " names a size twice, or the same as a parameter"); };
     st = loadImpliedParamOutlives(st, &ptys);
     for p in &ptys { st = checkType(st, p); };
     st = checkType(st, rty);
@@ -3700,7 +3716,7 @@ fn checkFunction(st: St, name: &String, fs: FnSig, ins: Int, outs: Int, term: In
     from = takeNames(&mut st);
     rk = kindOf(st, rty);
     if size(params) != size(ptys) {
-        return typeError(st, catStrings(catSStr(catStrings(catSStr(catStrS("function ", clone(name)), " has "), intText(size(params))), " parameters but "), catSStr(intText(size(ptys)), " types")));
+        return typeError3S(st, catStrings(catSStr(catStrS("function ", name), " has "), intText(size(params))), " parameters but ", catSStr(intText(size(ptys)), " types"));
     };
     readOnly = [];
     mutParams = [];
@@ -3837,10 +3853,10 @@ fn resolveTermination(st: St, t: Int) -> St ~ {
     term = (termNode as AstNode::Termination).value;
     if !(term is AstTermination::Shrinks) { st.nid = t; return st; };
     variant = (term as AstTermination::Shrinks).e;
-    if !proofExpression(st, variant) { return typeError(st, String::fromStr("a termination measure cannot contain expression control flow")); };
+    if !proofExpression(st, variant) { return typeErrorStr(st, "a termination measure cannot contain expression control flow"); };
     st = inferExpr(st, variant);
     if st.status != 0 { return st; };
-    if containsListMutation(&st, st.te.node) { return typeError(st, String::fromStr("a mutable List operation cannot be used in a shrinks clause")); };
+    if containsListMutation(&st, st.te.node) { return typeErrorStr(st, "a mutable List operation cannot be used in a shrinks clause"); };
     teD = takeTE(&mut st);
     st = derefExpr(st, teD);
     if st.status != 0 { return st; };
@@ -3886,7 +3902,7 @@ fn checkInvariant(st: St, names: &List<String>, types: &List<Int>, vs: Int) -> S
     outerScopes = mem::replace(&mut st.scopes, scope);
     if validationsUseLiveRef(&st, vs) {
         st.scopes = outerScopes;
-        return typeError(st, String::fromStr("affirm live(...) is only allowed as a statement in a function body, not in loop invariants"));
+        return typeErrorStr(st, "affirm live(...) is only allowed as a statement in a function body, not in loop invariants");
     };
     st = checkValidations(st, vs);
     st.scopes = outerScopes;
@@ -4341,17 +4357,17 @@ fn checkValidation(st: St, v: Int) -> St ~ {
             opName = proofLifetimeOpName(&st.nodes, p);
             if opName.eqStr("$outlives") {
                 args = proofStringArgsOf(&st.nodes, p);
-                if size(&args) != 2 { return typeError(st, String::fromStr("malformed lifetime outlives assertion")); };
+                if size(&args) != 2 { return typeErrorStr(st, "malformed lifetime outlives assertion"); };
                 lhsL = clone(get(&args, 0));
                 rhsL = clone(get(&args, 1));
                 if lhsL.eqStr("'_") || rhsL.eqStr("'_") {
-                    return typeError(st, String::fromStr("anonymous lifetime '_ is not allowed in affirm outlives"));
+                    return typeErrorStr(st, "anonymous lifetime '_ is not allowed in affirm outlives");
                 };
                 if !lhsL.eqStr("'static") && indexIn(&st.lifetimeScope, &lhsL) < 0 {
-                    return typeError(st, catStrS("undeclared lifetime in affirm outlives: ", lhsL));
+                    return typeErrorStrS(st, "undeclared lifetime in affirm outlives: ", lhsL);
                 };
                 if !rhsL.eqStr("'static") && indexIn(&st.lifetimeScope, &rhsL) < 0 {
-                    return typeError(st, catStrS("undeclared lifetime in affirm outlives: ", rhsL));
+                    return typeErrorStrS(st, "undeclared lifetime in affirm outlives: ", rhsL);
                 };
                 st.lifetimeOutlives.push(LifetimeOutlivesBound { lhs: lhsL, rhs: rhsL });
                 dEm9 = emitIn(&mut st, AstNode::Validation { value: AstValidation::ProofAssert { p: p } });
@@ -4359,14 +4375,14 @@ fn checkValidation(st: St, v: Int) -> St ~ {
             };
             if opName.eqStr("$ty_outlives") {
                 args = proofStringArgsOf(&st.nodes, p);
-                if size(&args) != 2 { return typeError(st, String::fromStr("malformed type outlives assertion")); };
+                if size(&args) != 2 { return typeErrorStr(st, "malformed type outlives assertion"); };
                 tyNm = clone(get(&args, 0));
                 rhsLT = clone(get(&args, 1));
                 if rhsLT.eqStr("'_") {
-                    return typeError(st, String::fromStr("anonymous lifetime '_ is not allowed in affirm outlives"));
+                    return typeErrorStr(st, "anonymous lifetime '_ is not allowed in affirm outlives");
                 };
                 if !rhsLT.eqStr("'static") && indexIn(&st.lifetimeScope, &rhsLT) < 0 {
-                    return typeError(st, catStrS("undeclared lifetime in affirm outlives: ", rhsLT));
+                    return typeErrorStrS(st, "undeclared lifetime in affirm outlives: ", rhsLT);
                 };
                 isTParam = indexIn(&st.typeScope, &tyNm) >= 0;
                 isSelfTy = tyNm.eqStr("Self");
@@ -4374,9 +4390,9 @@ fn checkValidation(st: St, v: Int) -> St ~ {
                 isConcTy = HashMap::contains(&st.types, &tyNm);
                 if !isTParam && !isSelfTy && !isPrimTy && !isConcTy {
                     if HashMap::contains(&st.generics, &tyNm) {
-                        return typeError(st, catSStr(catStrS("generic type ", tyNm), " requires type/lifetime arguments in affirm outlives"));
+                        return typeErrorSStr(st, catStrS("generic type ", tyNm), " requires type/lifetime arguments in affirm outlives");
                     };
-                    return typeError(st, catStrS("unknown type in affirm outlives: ", tyNm));
+                    return typeErrorStrS(st, "unknown type in affirm outlives: ", tyNm);
                 };
                 if isTParam {
                     dTyO = addTyIn(&mut st, Ty { kind: TyKind::Param, name: clone(tyNm), args: [], n: 0, flag: false, sizes: [], types: [] });
@@ -4402,10 +4418,10 @@ fn checkValidation(st: St, v: Int) -> St ~ {
             };
             if opName.eqStr("$live_ref") || (opName.eqStr("live") && !inScope(&st, &opName) && !HashMap::contains(&st.fns, &opName) && !HashMap::contains(&st.templates, &opName) && !HashSet::contains(&st.ghostFns, &opName)) {
                 argsL = proofStringArgsOf(&st.nodes, p);
-                if size(&argsL) != 1 { return typeError(st, String::fromStr("affirm live(r) expects a single reference or view variable name")); };
+                if size(&argsL) != 1 { return typeErrorStr(st, "affirm live(r) expects a single reference or view variable name"); };
                 varNmL = clone(get(&argsL, 0));
                 if !inScope(&st, &varNmL) {
-                    return typeError(st, catStrS("unknown variable in affirm live(...): ", varNmL));
+                    return typeErrorStrS(st, "unknown variable in affirm live(...): ", varNmL);
                 };
                 vTyL = scopeLookup(&st, &varNmL);
                 vTyZ = zonk(&mut st, vTyL);
@@ -4526,7 +4542,7 @@ fn declareGeneric(st: St, name: &String, params: &List<String>, names: &List<Str
     if st.status != 0 { return st; };
     predeclared = HashSet::contains(&st.predeclared, name);
     if !predeclared && (HashMap::contains(&st.types, name) || HashSet::contains(&st.traits, name) || HashMap::contains(&st.generics, name)) {
-        return fail(st, catStrS("Type already defined: ", clone(name)));
+        return fail(st, catStrS("Type already defined: ", name));
     };
     distinct = true;
     i = 0;
@@ -4540,17 +4556,17 @@ fn declareGeneric(st: St, name: &String, params: &List<String>, names: &List<Str
     };
     if predeclared {
         stu59 = HashMap::new(); st.storeCache = stu59; stu59r = HashMap::new(); st.refWfGenCache = stu59r; st.generics.insert(clone(name), structGeneric(clone(params), clone(names), clone(types))); st.predeclared.remove(name);
-        if !distinct { return typeError(st, catSStr(clone(name), " names a parameter twice")); };
+        if !distinct { return typeErrorSStr(st, name, " names a parameter twice"); };
     } else {
-        if !distinct { return typeError(st, catSStr(clone(name), " names a parameter twice")); };
+        if !distinct { return typeErrorSStr(st, name, " names a parameter twice"); };
         stu60 = HashMap::new(); st.storeCache = stu60; stu60r = HashMap::new(); st.refWfGenCache = stu60r; st.generics.insert(clone(name), structGeneric(clone(params), clone(names), clone(types)));
     };
     if isModelSliceStruct(&st, name) && !modelSliceDeclCanonical(&st, params, names, types) {
-        return typeError(st, catSStr(catStrS("@model(slice) struct ", clone(name)), " must declare exactly <'a, T> with blk: &'a Block<T>"));
+        return typeErrorSStr(st, catStrS("@model(slice) struct ", name), " must declare exactly <'a, T> with blk: &'a Block<T>");
     };
     for t in types {
         if selfExpands(st, name, t) {
-            return typeError(st, catSStr(clone(name), " uses itself with a type made of its own parameters, which would make a struct for each depth (Node<List<T>> inside Node<T>): a struct that holds itself gives its own parameters as they are"));
+            return typeErrorSStr(st, name, " uses itself with a type made of its own parameters, which would make a struct for each depth (Node<List<T>> inside Node<T>): a struct that holds itself gives its own parameters as they are");
         };
     };
     sizes = [];
@@ -4577,7 +4593,7 @@ fn declareGenericEnum(st: St, name: &String, params: &List<String>, variantNames
     if st.status != 0 { return st; };
     predeclared = HashSet::contains(&st.predeclared, name);
     if !predeclared && (HashMap::contains(&st.types, name) || HashSet::contains(&st.traits, name) || HashMap::contains(&st.generics, name)) {
-        return fail(st, catStrS("Type already defined: ", clone(name)));
+        return fail(st, catStrS("Type already defined: ", name));
     };
     distinct = true;
     i = 0;
@@ -4592,15 +4608,15 @@ fn declareGenericEnum(st: St, name: &String, params: &List<String>, variantNames
     g = enumGeneric(clone(params), clone(variantNames), clone(variantFieldNames), clone(variantFieldTypes));
     if predeclared {
         stu61 = HashMap::new(); st.storeCache = stu61; stu61r = HashMap::new(); st.refWfGenCache = stu61r; st.generics.insert(clone(name), g); st.predeclared.remove(name);
-        if !distinct { return typeError(st, catSStr(clone(name), " names a parameter twice")); };
+        if !distinct { return typeErrorSStr(st, name, " names a parameter twice"); };
     } else {
-        if !distinct { return typeError(st, catSStr(clone(name), " names a parameter twice")); };
+        if !distinct { return typeErrorSStr(st, name, " names a parameter twice"); };
         stu62 = HashMap::new(); st.storeCache = stu62; stu62r = HashMap::new(); st.refWfGenCache = stu62r; st.generics.insert(clone(name), g);
     };
     for tys in variantFieldTypes {
         for t in tys {
             if selfExpands(st, name, t) {
-                return typeError(st, catSStr(clone(name), " uses itself with a type made of its own parameters, which would make an enum for each depth: an enum that holds itself gives its own parameters as they are"));
+                return typeErrorSStr(st, name, " uses itself with a type made of its own parameters, which would make an enum for each depth: an enum that holds itself gives its own parameters as they are");
             };
         };
     };
@@ -4689,7 +4705,7 @@ fn checkAssignDeref(st: St, lhs: Int, value: Int) -> St ~ {
     if st.status != 0 { return st; };
     targetTy = teHead(&st.te);
     if st.inLocalOpen && typeMayHaveUserDrop(&st, targetTy, 0) {
-        return typeError(st, String::fromStr("cannot overwrite a value with a Drop destructor inside a local(...) invariant block (must be non-reentrant)"));
+        return typeErrorStr(st, "cannot overwrite a value with a Drop destructor inside a local(...) invariant block (must be non-reentrant)");
     };
     st = withRefs(st, beforeRefs);
     st = inferExpected(st, String::fromStr("expression result"), targetTy, value, false);
@@ -4699,7 +4715,7 @@ fn checkAssignDeref(st: St, lhs: Int, value: Int) -> St ~ {
     if st.status != 0 { return st; };
     lhsT = takeTE(&mut st);
     if !assignPlaceForm(&st, lhsT.node) {
-        return typeError(st, String::fromStr("cannot mutate a field through a Deref impl: deref returns a value, not a mutable place"));
+        return typeErrorStr(st, "cannot mutate a field through a Deref impl: deref returns a value, not a mutable place");
     };
     refExpr = derefRoot(st, lhsT.node);
     targets = [];
@@ -4710,7 +4726,7 @@ fn checkAssignDeref(st: St, lhs: Int, value: Int) -> St ~ {
             mutable = true;
         } else {
             reference = typedChild(st, &lhsT, refExpr);
-            if reference.node < 0 || size(reference.types) = 0 { return typeError(st, String::fromStr("an assignment reference has no recorded expression type")); };
+            if reference.node < 0 || size(reference.types) = 0 { return typeErrorStr(st, "an assignment reference has no recorded expression type"); };
             dP4v58 = zonk(&mut st, teHead(&reference));
             mutable = kindOf(st, st.ty) = TyKind::MutRef;
         };
@@ -4722,7 +4738,7 @@ fn checkAssignDeref(st: St, lhs: Int, value: Int) -> St ~ {
             for step in &suffix { path.push(clone(step)); };
             place = clone(beforePlace); place.steps = path;
             if size(st.writes) > 0 && indexIn(&st.mutParams, &place.root) >= 0 && !withinWrites(&st.writes, &place) {
-                return typeError(st, catStrings(catSStr(catStrS("this assignment changes ", writesTarget(&place)), ", which the writes clause of the function does not allow "), writesText(st)));
+                return typeError(st, cat3S(catStrS("this assignment changes ", writesTarget(&place)), ", which the writes clause of the function does not allow ", writesText(st)));
             };
             targets.push(place);
         };
@@ -4733,13 +4749,13 @@ fn checkAssignDeref(st: St, lhs: Int, value: Int) -> St ~ {
         };
         root = clone(place.root);
         if indexIn(&st.withTargets, &root) >= 0 {
-            return typeError(st, catSStr(clone(root), " is lent by its with block and cannot be mutated inside it"));
+            return typeErrorSStr(st, root, " is lent by its with block and cannot be mutated inside it");
         };
         if indexIn(&st.readOnly, &root) >= 0 {
-            return typeError(st, catSStr(clone(root), " is borrowed (&), so its fields cannot be mutated"));
+            return typeErrorSStr(st, root, " is borrowed (&), so its fields cannot be mutated");
         };
         if indexIn(&st.sizeScope, &root) >= 0 {
-            return typeError(st, catSStr(clone(root), " is a size parameter of the function and cannot be mutated"));
+            return typeErrorSStr(st, root, " is a size parameter of the function and cannot be mutated");
         };
         existing = scopeLookup(st, &root);
         rootKind = TyKind::Invalid;
@@ -4755,7 +4771,7 @@ fn checkAssignDeref(st: St, lhs: Int, value: Int) -> St ~ {
                     locId = get(st.tys, locReg).n;
                     if mentionsLocalRegion(&st, head(&exprT.types), locId) && !mentionsLocalRegion(&st, existing, locId) {
                         rname = clone(get(st.tys, locReg).name);
-                        return typeError(st, catSStr(catStrings(catStrings(catSStr(clone(root), " is a "), render(&st, existing)), catStrS(", and cannot hold a value in ", rname)), "; clone it"));
+                        return typeError(st, catSStr(catStrings(cat3S(root, " is a ", render(&st, existing)), catStrS(", and cannot hold a value in ", rname)), "; clone it"));
                     };
                 };
             };
@@ -4764,13 +4780,13 @@ fn checkAssignDeref(st: St, lhs: Int, value: Int) -> St ~ {
             resolved = resolveRefPlaces(&st, clone(root), clone(place.steps));
             for rp in &resolved {
                 if size(st.writes) > 0 && indexIn(&st.mutParams, &rp.root) >= 0 && !withinWrites(&st.writes, rp) {
-                    return typeError(st, catStrings(catSStr(catStrS("this assignment changes ", writesTarget(rp)), ", which the writes clause of the function does not allow "), writesText(st)));
+                    return typeError(st, cat3S(catStrS("this assignment changes ", writesTarget(rp)), ", which the writes clause of the function does not allow ", writesText(st)));
                 };
                 targets.push(clone(rp));
             };
         } else {
             if size(st.writes) > 0 && indexIn(&st.mutParams, &place.root) >= 0 && !withinWrites(&st.writes, &place) {
-                return typeError(st, catStrings(catSStr(catStrS("this assignment changes ", writesTarget(&place)), ", which the writes clause of the function does not allow "), writesText(st)));
+                return typeError(st, cat3S(catStrS("this assignment changes ", writesTarget(&place)), ", which the writes clause of the function does not allow ", writesText(st)));
             };
             targets.push(place);
         };
@@ -4788,9 +4804,9 @@ fn checkAssignDeref(st: St, lhs: Int, value: Int) -> St ~ {
 // index is an Int that indexes the pack, and its element has a type of its own, which get(args, i) on its index shares
 fn checkStatementPackLoop(st: St, i: Int, a: Int, p: Int, lo: Int, hi: Int, take: Bool, inv: Int, xs: Int) -> St ~ {
     packName = nameText(&st.nodes, p);
-    if size(st.pack.bytes) = 0 || packName != st.pack { return typeError(st, String::fromStr("a loop over a pack is only written in a function with a pack")); };
+    if size(st.pack.bytes) = 0 || packName != st.pack { return typeErrorStr(st, "a loop over a pack is only written in a function with a pack"); };
     if !packIndexFolds(&st, lo) || !packIndexFolds(&st, hi) {
-        return typeError(st, catSStr(catStrS("the bounds of a for loop over ", clone(st.pack)), " are fixed in each copy: numbers, size(args), the index of a for loop over args, and + - * of those"));
+        return typeError(st, catSStr(catStrS("the bounds of a for loop over ", st.pack), " are fixed in each copy: numbers, size(args), the index of a for loop over args, and + - * of those"));
     };
     st = inferExpr(st, lo);
     if st.status != 0 { return st; };
@@ -4807,20 +4823,20 @@ fn checkStatementPackLoop(st: St, i: Int, a: Int, p: Int, lo: Int, hi: Int, take
     elementName = nameText(&st.nodes, a);
     firstElement = st.packCounter;
     // (what a message calls the element: its name, or what the body reads it as when the loop names none)
-    elementText = catStrings(catStrS("the element ", clone(elementName)), catStrS(" of the loop over ", clone(st.pack)));
-    if elementName.startsWith("$") { elementText = catStrings(catSStr(catStrS("get(", clone(st.pack)), ", "), catSStr(clone(indexName), ")")); };
+    elementText = catStrings(catStrS("the element ", elementName), catStrS(" of the loop over ", st.pack));
+    if elementName.startsWith("$") { elementText = cat3S(catStrS("get(", st.pack), ", ", catSStr(indexName, ")")); };
     st = freshElementType(st, elementText);
     elementTy = st.ty;
     st = assignVar(st, &indexName, intTy);
     if st.status != 0 { return st; };
     if inv >= 0 && !elementName.startsWith("$") && mentionsVariable(&st.nodes, inv, &elementName) {
-        return typeError(st, catStrings(catStrings(catStrS("the invariant of a loop over ", clone(st.pack)), catStrS(" cannot name its element ", clone(elementName))), catStrings(catStrings(catStrS(": the invariant holds where each iteration starts, before the element is bound; name the index with for i, ", clone(elementName)), catStrS(" in ", clone(st.pack))), catSStr(catStrS(" and read it as get(", clone(st.pack)), ", i)"))));
+        return typeError(st, catStrings(catStrings(catStrS("the invariant of a loop over ", st.pack), catStrS(" cannot name its element ", elementName)), catStrings(catStrings(catStrS(": the invariant holds where each iteration starts, before the element is bound; name the index with for i, ", elementName), catStrS(" in ", st.pack)), catSStr(catStrS(" and read it as get(", st.pack), ", i)"))));
     };
     // (the invariant holds where each iteration starts, before its element: what it defines is only its own)
     savedPackLtOut = clone(st.lifetimeOutlives);
     savedPackTyOut = clone(st.typeOutlives);
     if validationsUseLiveRef(&st, inv) {
-        return typeError(st, String::fromStr("affirm live(...) is only allowed as a statement in a function body, not in loop invariants"));
+        return typeErrorStr(st, "affirm live(...) is only allowed as a statement in a function body, not in loop invariants");
     };
     st = pushScope(st);
     st = checkValidations(st, inv);
@@ -4852,8 +4868,8 @@ fn checkStatementPackLoop(st: St, i: Int, a: Int, p: Int, lo: Int, hi: Int, take
     while kept < size(st.scopes.names) && kept < size(st.scopes.types) [{ affirm kept >= 0; }] ~ {
         if heldElement(&st, get(st.scopes.types, kept), firstElement) {
             readAs = clone(elementName);
-            if elementName.startsWith("$") { readAs = catStrings(catSStr(catStrS("get(", clone(st.pack)), ", "), catSStr(clone(indexName), ")")); };
-            return typeError(st, catSStr(catStrings(catStrings(catStrings(catSStr(clone(get(st.scopes.names, kept)), " would keep an element of "), clone(st.pack)), catStrS(" after the loop over it, which reads it as ", readAs)), catSStr(catStrS(": an element has a type of its own in each iteration of the loop over ", clone(st.pack)), ", so it cannot be kept after it")), ""));
+            if elementName.startsWith("$") { readAs = cat3S(catStrS("get(", st.pack), ", ", catSStr(indexName, ")")); };
+            return typeError(st, catSStr(catStrings(catStrings(cat3S(clone(get(st.scopes.names, kept)), " would keep an element of ", st.pack), catStrS(" after the loop over it, which reads it as ", readAs)), catSStr(catStrS(": an element has a type of its own in each iteration of the loop over ", st.pack), ", so it cannot be kept after it")), ""));
         };
         kept = kept + 1;
     };

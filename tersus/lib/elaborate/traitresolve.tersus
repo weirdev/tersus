@@ -158,7 +158,13 @@ import elaborate::state {
     PatMatchOut,
     headOwnerOfTy,
     lScopedIn,
-    rSystemIn
+    rSystemIn,
+    implHasQuantBounds,
+    typeErrorStr,
+    cat3S,
+    typeError3S,
+    typeErrorStrS,
+    typeErrorSStr
 };
 import elaborate::templates {
     boundParameterText,
@@ -270,6 +276,7 @@ fn collectPureSelfSupers(st: St, synthTy: Int, tname: &String, args: &List<Int>,
     for si in 0..nSup {
         supArgsNode = 0 - 1;
         supName = String::new();
+        supHasQuant = false;
         supFound = false;
         supIdx = st.traitSupers.lookupIndex(tname);
         if supIdx >= 0 {
@@ -278,27 +285,37 @@ fn collectPureSelfSupers(st: St, synthTy: Int, tname: &String, args: &List<Int>,
                 supRef = &get(*supsRef, si);
                 supArgsNode = (*supRef).argsNode;
                 supName = clone((*supRef).name);
+                supHasQuant = size(&(*supRef).lts) > 0;
                 supFound = true;
             };
+        };
+        if supHasQuant {
+            return typeErrorStrS(st, "higher-ranked lifetime supertraits are not supported in interface or supertrait implication on ", clone(*tname));
         };
         if supFound {
             st = argListOf(st, supArgsNode);
             rawSupArgs = takeTeTypes(&mut st);
             (st, supArgs) = substPureSuperArgs(st, synthTy, tname, &normArgs, &rawSupArgs);
             st = collectPureSelfSupers(st, synthTy, &supName, &supArgs, out, visited, depth - 1);
+            if st.status != 0 { return st; };
         };
     };
     whNode = HashMap::lookup(&st.traitWhere, tname, 0 - 1);
     if whNode >= 0 {
+        // The trait's own `Self` bound resolves `where Self::C = N`, whose failure is no longer ignored.
+        outerWAB = clone(st.activeBounds);
+        trWAB = clone(outerWAB);
+        trWAB.push(BoundInfo { p: String::fromStr("Self"), n: clone(*tname), ts: clone(normArgs), fnKind: fnTraitKindOf(&st, tname) });
+        st.activeBounds = trWAB;
         st = wherePredsOf(st, whNode);
-        if st.status != 0 { st.status = 0; st.msg = String::new(); }
-        else {
-            wBounds = takeBoundsOut(&mut st);
-            for wb in &wBounds {
-                if wb.p.eqStr("Self") {
-                    (st, wbArgs) = substPureSuperArgs(st, synthTy, tname, &normArgs, &wb.ts);
-                    st = collectPureSelfSupers(st, synthTy, &wb.n, &wbArgs, out, visited, depth - 1);
-                };
+        st.activeBounds = outerWAB;
+        if st.status != 0 { return st; };
+        wBounds = takeBoundsOut(&mut st);
+        for wb in &wBounds {
+            if wb.p.eqStr("Self") {
+                (st, wbArgs) = substPureSuperArgs(st, synthTy, tname, &normArgs, &wb.ts);
+                st = collectPureSelfSupers(st, synthTy, &wb.n, &wbArgs, out, visited, depth - 1);
+                if st.status != 0 { return st; };
             };
         };
     };
@@ -332,6 +349,7 @@ fn collectChildIfacesSupers(st: St, synthTy: Int, childIfaces: &List<Int>, super
         if ch.kind = TyKind::IfaceTrait {
             childArgs = ifaceTraitArgs(&ch);
             st = collectPureSelfSupers(st, synthTy, &ch.name, &childArgs, supers, &mut visited, 16);
+            if st.status != 0 { return st; };
         };
     };
     return st;
@@ -362,12 +380,19 @@ fn checkConcreteTraitImpliesWithExtras(st: St, childIfaces: &List<Int>, extraEqs
             childArgs = ifaceTraitArgs(&ch);
             visitedEq = HashSet::new();
             st = collectImpliedProjEqs(st, &synthName, synthTy, &ch.name, &childArgs, &mut visitedEq, 16);
-            if st.status != 0 { st.status = 0; st.msg = String::new(); };
+            if st.status != 0 {
+                st.projEqs = savedPE; st.constEqs = savedCE; st.hasProjections = savedHasProj; st.eqScopeId = savedEqScope;
+                return st;
+            };
         };
     };
 
     // 2. Collect initial Self-subject supertraits to resolve defining supertrait args for explicit equalities
     st = collectChildIfacesSupers(st, synthTy, childIfaces, &mut supers);
+    if st.status != 0 {
+        st.projEqs = savedPE; st.constEqs = savedCE; st.hasProjections = savedHasProj; st.eqScopeId = savedEqScope;
+        return st;
+    };
 
     // 3. Seed extra caller projEqs (rebased onto synthTy) and explicit equalities from childIfaces, rejecting contradictions with supertrait equalities!
     for ee in extraEqs {
@@ -421,6 +446,10 @@ fn checkConcreteTraitImpliesWithExtras(st: St, childIfaces: &List<Int>, extraEqs
     let supers2: List<(String, List<Int>)> = [];
     if okAll {
         st = collectChildIfacesSupers(st, synthTy, childIfaces, &mut supers2);
+        if st.status != 0 {
+            st.projEqs = savedPE; st.constEqs = savedCE; st.hasProjections = savedHasProj; st.eqScopeId = savedEqScope;
+            return st;
+        };
     };
 
     // 5. Verify parent trait + normalized args appear in the pure Self-subject supertrait closure (NO blanket impls!)
@@ -501,7 +530,7 @@ fn checkInterfaceProjEq(st: St, fnName: &String, ifaceTy: Int, projId: Int, rhsN
         parentIface = st.ty;
         st = checkConcreteTraitImplies(st, ifaceTy, parentIface);
         if !st.ok {
-            msg = catStrings(catSStr(catStrS("call to ", fnName), ": interface "), catStrings(interfaceText(&st, ifaceTy, true), catStrS(" does not imply associated type equality ", catStrings(&px.name, catStrS(" = ", render(&st, rhsN))))));
+            msg = cat3S(catStrS("call to ", fnName), ": interface ", catStrings(interfaceText(&st, ifaceTy, true), catStrS(" does not imply associated type equality ", catStrings(&px.name, catStrS(" = ", render(&st, rhsN))))));
             return typeError(st, msg);
         };
         return st;
@@ -512,7 +541,7 @@ fn checkInterfaceProjEq(st: St, fnName: &String, ifaceTy: Int, projId: Int, rhsN
         parentIface = st.ty;
         st = checkInterfaceParamImpliesConcrete(st, &iKey, parentIface);
         if st.ok { return st; };
-        msg = catStrings(catSStr(catStrS("call to ", fnName), ": interface parameter "), catStrings(&ix.name, catStrS(" does not satisfy associated type equality ", catStrings(&px.name, catStrS(" = ", render(&st, rhsN))))));
+        msg = cat3S(catStrS("call to ", fnName), ": interface parameter ", catStrings(&ix.name, catStrS(" does not satisfy associated type equality ", catStrings(&px.name, catStrS(" = ", render(&st, rhsN))))));
         return typeError(st, msg);
     };
     return st;
@@ -535,7 +564,7 @@ fn checkInterfaceParamImpliesConcrete(st: St, paramKey: &String, parentIface: In
         plx = tyAt(&st, resolve(&st, pe.lhs));
         if plx.kind = TyKind::Proj && size(&plx.args) > 0 {
             sx = tyAt(&st, resolve(&st, get(&plx.args, 0)));
-            sKey = if sx.kind = TyKind::Param { clone(sx.name) } else if sx.kind = TyKind::IfaceParam { catStrS("^", clone(sx.name)) } else { String::new() };
+            sKey = if sx.kind = TyKind::Param { clone(sx.name) } else if sx.kind = TyKind::IfaceParam { catStrS("^", sx.name) } else { String::new() };
             if size(&sKey.bytes) > 0 && ifaceParamReaches(&st.activeBounds, paramKey, &sKey, 16) {
                 pTr = if size(&plx.types) > 0 { clone(get(&plx.types, 0)) } else { String::new() };
                 pNt = if size(&plx.sizes) > 0 { parseIntCount(get(&plx.sizes, 0)) } else { 0 };
@@ -554,7 +583,7 @@ fn checkInterfaceParamImpliesConcrete(st: St, paramKey: &String, parentIface: In
 };
 
 fn ifaceDoesNotImplyErr(st: St, fnName: &String, cId: Int, pId: Int) -> St ~ {
-    msg = catStrings(catSStr(catStrS("call to ", fnName), ": interface "), catStrings(catSStr(interfaceText(&st, cId, true), " does not imply "), interfaceText(&st, pId, true)));
+    msg = cat3S(catStrS("call to ", fnName), ": interface ", catStrings(catSStr(interfaceText(&st, cId, true), " does not imply "), interfaceText(&st, pId, true)));
     return typeError(st, msg);
 };
 
@@ -575,7 +604,7 @@ fn checkInterfaceImplies(st: St, fnName: &String, paramName: &String, childIface
         cKey = catStrS("^", &ch.name);
         st = checkInterfaceParamImpliesConcrete(st, &cKey, pId);
         if st.ok { return st; };
-        msg = catStrings(catSStr(catStrS("call to ", fnName), ": interface parameter "), catStrings(catSStr(&ch.name, " does not imply "), interfaceText(&st, pId, true)));
+        msg = cat3S(catStrS("call to ", fnName), ": interface parameter ", catStrings(catSStr(&ch.name, " does not imply "), interfaceText(&st, pId, true)));
         return typeError(st, msg);
     };
     if ch.kind = TyKind::IfaceTrait && pa.kind = TyKind::IfaceTrait {
@@ -583,11 +612,11 @@ fn checkInterfaceImplies(st: St, fnName: &String, paramName: &String, childIface
         if st.ok { return st; };
         return ifaceDoesNotImplyErr(st, fnName, cId, pId);
     };
-    return typeError(st, catStrings(catSStr(catStrS("call to ", fnName), ": invalid interface bound on "), paramName));
+    return typeError3S(st, catStrS("call to ", fnName), ": invalid interface bound on ", paramName);
 };
 
 fn doesNotImplIfaceErr(st: St, fnName: &String, ct: Int, ifId: Int) -> St ~ {
-    msg = catStrings(catSStr(catStrS("call to ", fnName), ": "), catStrings(catSStr(render(&st, ct), " does not implement "), interfaceText(&st, ifId, true)));
+    msg = cat3S(catStrS("call to ", fnName), ": ", catStrings(catSStr(render(&st, ct), " does not implement "), interfaceText(&st, ifId, true)));
     return typeError(st, msg);
 };
 
@@ -606,7 +635,7 @@ fn checkTypeImplementsInterface(st: St, fnName: &String, paramName: &String, con
                 };
             };
         };
-        msg = catStrings(catSStr(catStrS("call to ", fnName), ": "), catStrings(catSStr(render(&st, ct), " does not satisfy interface "), &ix.name));
+        msg = cat3S(catStrS("call to ", fnName), ": ", catStrings(catSStr(render(&st, ct), " does not satisfy interface "), &ix.name));
         return typeError(st, msg);
     };
     if ix.kind = TyKind::IfaceTrait {
@@ -645,7 +674,7 @@ fn checkTypeImplementsInterface(st: St, fnName: &String, paramName: &String, con
         // Check self-consistency of explicit interface equalities against supertrait equalities too
         st = checkConcreteTraitImplies(st, ifId, ifId);
         if !st.ok {
-            msg = catStrings(catSStr(catStrS("call to ", fnName), ": contradictory interface "), interfaceText(&st, ifId, true));
+            msg = cat3S(catStrS("call to ", fnName), ": contradictory interface ", interfaceText(&st, ifId, true));
             return typeError(st, msg);
         };
         ne = size(&ix.types);
@@ -681,7 +710,7 @@ fn checkTypeImplementsInterface(st: St, fnName: &String, paramName: &String, con
                     st = unify(st, lhsF, rhsF);
                 };
                 if !st.ok {
-                    msg = catStrings(catSStr(catStrS("call to ", fnName), ": "), catStrings(catSStr(render(&st, ct), " does not satisfy associated type constraint of "), interfaceText(&st, ifId, true)));
+                    msg = cat3S(catStrS("call to ", fnName), ": ", catStrings(catSStr(render(&st, ct), " does not satisfy associated type constraint of "), interfaceText(&st, ifId, true)));
                     return typeError(st, msg);
                 };
             };
@@ -689,22 +718,22 @@ fn checkTypeImplementsInterface(st: St, fnName: &String, paramName: &String, con
         st.ok = true;
         return st;
     };
-    return typeError(st, catStrings(catSStr(catStrS("call to ", fnName), ": invalid interface argument for "), paramName));
+    return typeError3S(st, catStrS("call to ", fnName), ": invalid interface argument for ", paramName);
 };
 
 fn unknownIfaceParamErr(st: St, b: &BoundInfo) -> St ~ {
-    return typeError(st, catStrings(catSStr(catStrS("unknown interface parameter ", interfaceParamBase(&b.n)), " in bound on "), &b.p));
+    return typeError3S(st, catStrS("unknown interface parameter ", interfaceParamBase(&b.n)), " in bound on ", &b.p);
 };
 
 fn checkBoundMissingErr(st: St, name: &String, b: &BoundInfo, t: Int, wanted: &List<Int>) -> St ~ {
     if st.defChecking && kindOf(st, t) = TyKind::Param && size(st.forwardRep.bytes) > 0 && tyAt(st, t).name = st.forwardRep {
         hash = indexOfByteIn(&b.p, 35);
         calleePack = if hash > 2 && hash <= size(b.p.bytes) { b.p.slice(2, hash) } else { clone(b.p) };
-        msg = catStrings(catStrings(catStrings(catStrings(catSStr(&st.current, " forwards "), &st.pack), catSStr(catStrS(" to ", name), ", which needs each element of its pack ")), catStrings(catSStr(&calleePack, " to implement "), &b.n)), catStrings(catStrings(catStrS(", and the bounds of ", &st.packType), catSStr(catStrS(" in ", &st.current), " do not say it: add ")), catSStr(&b.n, " to them")));
+        msg = catStrings(catStrings(catStrings(cat3S(&st.current, " forwards ", &st.pack), catSStr(catStrS(" to ", name), ", which needs each element of its pack ")), cat3S(&calleePack, " to implement ", &b.n)), catStrings(catStrings(catStrS(", and the bounds of ", &st.packType), catSStr(catStrS(" in ", &st.current), " do not say it: add ")), catSStr(&b.n, " to them")));
         return typeError(st, msg);
     };
     if st.defChecking && kindOf(st, t) = TyKind::Param {
-        msg = catStrings(catStrings(catSStr(catStrings(catSStr(catStrings(catSStr(catStrings(catSStr(name, " needs "), &b.p), " to implement "), &b.n), ", and the bounds of "), &st.current), " do not say "), render(st, t)), catStrS(": ", &b.n));
+        msg = catStrings(cat3S(catStrings(catSStr(catStrings(catSStr(catStrings(catSStr(name, " needs "), &b.p), " to implement "), &b.n), ", and the bounds of "), &st.current), " do not say ", render(st, t)), catStrS(": ", &b.n));
         return typeError(st, msg);
     };
     if isPackTypeName(&b.p) {
@@ -733,10 +762,10 @@ fn checkBoundMissingErr(st: St, name: &String, b: &BoundInfo, t: Int, wanted: &L
                 dp4 = packTraitText.pushByte(toByte(62));
             };
         };
-        msg = catStrings(catSStr(catStrings(catSStr(name, " needs "), boundParameterText(&st, &b.p, t)), " to implement "), &packTraitText);
+        msg = cat3S(catStrings(catSStr(name, " needs "), boundParameterText(&st, &b.p, t)), " to implement ", &packTraitText);
         return typeError(st, msg);
     };
-    msg = catSStr(catStrings(catSStr(catStrings(catSStr(catStrings(catSStr(name, " needs "), &b.p), " to implement "), fnTraitDisplay(&st, &b.n)), ", and "), render(st, t)), " does not");
+    msg = catSStr(cat3S(catStrings(catSStr(catStrings(catSStr(name, " needs "), &b.p), " to implement "), fnTraitDisplay(&st, &b.n)), ", and ", render(st, t)), " does not");
     return typeError(st, msg);
 };
 
@@ -799,7 +828,7 @@ fn checkBoundCore(st: St, name: &String, sizes: &List<String>, sizeVars: &List<I
     matchedSpecCb = firstText(&st.names);
     actual = takeTeTypes(&mut st);
     if size(actual) != size(wanted) {
-        msg = catStrings(catStrings(catStrings(catSStr(catStrings(catSStr(catStrings(catSStr(render(st, t), " gives "), &b.n), " "), intText(size(actual))), " types, but the bound on "), &b.p), catSStr(catStrS(" of ", name), " has ")), intText(size(wanted)));
+        msg = catStrings(catStrings(cat3S(catStrings(catSStr(catStrings(catSStr(render(st, t), " gives "), &b.n), " "), intText(size(actual))), " types, but the bound on ", &b.p), catSStr(catStrS(" of ", name), " has ")), intText(size(wanted)));
         return typeError(st, msg);
     };
     i = 0;
@@ -825,7 +854,7 @@ fn checkBoundCore(st: St, name: &String, sizes: &List<String>, sizeVars: &List<I
             st = endTry(st);
         };
         if !st.ok {
-            msg = catSStr(catStrings(catStrings(catSStr(catStrings(catSStr(catStrings(catSStr(catStrings(catSStr(name, " needs "), boundParameterText(&st, &b.p, t)), " to implement "), &b.n), "<"), render(st, want)), ">, and "), render(st, t)), catStrings(catSStr(catStrS(" implements ", &b.n), "<"), render(st, have))), ">");
+            msg = catSStr(catStrings(cat3S(catStrings(catSStr(catStrings(catSStr(catStrings(catSStr(name, " needs "), boundParameterText(&st, &b.p, t)), " to implement "), &b.n), "<"), render(st, want)), ">, and ", render(st, t)), cat3S(catStrS(" implements ", &b.n), "<", render(st, have))), ">");
             return typeError(st, msg);
         };
         i = i + 1;
@@ -841,7 +870,7 @@ fn checkBoundCore(st: St, name: &String, sizes: &List<String>, sizeVars: &List<I
         };
         dTz = zonk(&mut st, t);
         tZ = st.ty;
-        cbKey = catStrings(catSStr(typeNameText(&st, tZ, true), " | "), traitSpecOf(&st, &b.n, &wantedZ));
+        cbKey = cat3S(typeNameText(&st, tZ, true), " | ", traitSpecOf(&st, &b.n, &wantedZ));
         stuCbSp = [cbKey, matchedSpecCb]; st.names = stuCbSp;
     } else {
         stuCbEmpty = []; st.names = stuCbEmpty;
@@ -853,7 +882,7 @@ struct AssocGhostWork { pub t: Int, pub tname: String, pub args: List<Int>, pub 
 fn checkSubstProjGhosts(st: St, origTy: Int, subTy: Int, bounded: &List<String>, boundedValues: &List<Int>, tmTypes: &List<String>, concrete: &List<Int>, depth: Int) -> St ~ {
     if st.status != 0 { return st; };
     if depth > 64 {
-        return typeError(st, String::fromStr("associated type linearity check exceeded recursion limit"));
+        return typeErrorStr(st, "associated type linearity check exceeded recursion limit");
     };
     ox = tyAt(&st, resolve(&st, origTy));
     if ox.kind = TyKind::Proj {
@@ -872,7 +901,7 @@ fn checkSubstProjGhosts(st: St, origTy: Int, subTy: Int, bounded: &List<String>,
                         if kindOf(&st, oaNorm) != TyKind::Proj {
                             st = holdsGhost(st, oaNorm);
                             if st.ok {
-                                return assocLinearError(st, catStrS("associated type ", clone(ox.name)), oaNorm);
+                                return assocLinearError(st, catStrS("associated type ", ox.name), oaNorm);
                             };
                         };
                     };
@@ -884,7 +913,7 @@ fn checkSubstProjGhosts(st: St, origTy: Int, subTy: Int, bounded: &List<String>,
             if kindOf(&st, nt) != TyKind::Proj {
                 st = holdsGhost(st, nt);
                 if st.ok {
-                    return assocLinearError(st, catStrS("associated type ", clone(ox.name)), nt);
+                    return assocLinearError(st, catStrS("associated type ", ox.name), nt);
                 };
             };
         };
@@ -989,7 +1018,7 @@ fn ensureOwnerSpecBuckets(st: &St, tname: &String, curOwner: &String, bkPrefix: 
                     (allConcrete, headSig) = traitArgsHeadSig(st, iaArgsRef);
                 };
             };
-            bkey = if allConcrete { catStrings(catSStr(clone(*bkPrefix), "|C"), headSig) } else { catSStr(clone(*bkPrefix), "|*") };
+            bkey = if allConcrete { cat3S(clone(*bkPrefix), "|C", headSig) } else { catSStr(clone(*bkPrefix), "|*") };
             dPb = pushSpecBucket(specBuckets, bkey, sp);
         };
     };
@@ -1005,7 +1034,7 @@ fn checkSpecBucketList(st: St, selfN: Int, traitArgs: &List<Int>, exactSpec: &St
             sp = get(*specBuckets.valueRefAt(bIdx), bi);
             if sp != *exactSpec {
                 if *fallbackChecks >= 4096 {
-                    return (typeError(st, String::fromStr("associated type linearity check exceeded candidate impl limit")), true);
+                    return (typeErrorStr(st, "associated type linearity check exceeded candidate impl limit"), true);
                 };
                 *fallbackChecks = *fallbackChecks + 1;
                 (st, hit) = checkImplSpecAssocGhosts(st, selfN, traitArgs, &sp, curOwner, sysReg, scopedLt);
@@ -1038,7 +1067,7 @@ fn checkImplOwnerAssocGhosts(st: St, selfN: Int, tname: &String, traitArgs: &Lis
                 sp = clone(get(&allSpecs, si));
                 if sp != exactSpec {
                     if *fallbackChecks >= 4096 {
-                        return (typeError(st, String::fromStr("associated type linearity check exceeded candidate impl limit")), true);
+                        return (typeErrorStr(st, "associated type linearity check exceeded candidate impl limit"), true);
                     };
                     *fallbackChecks = *fallbackChecks + 1;
                     (st, hitA) = checkImplSpecAssocGhosts(st, selfN, traitArgs, &sp, curOwner, sysReg, scopedLt);
@@ -1049,10 +1078,10 @@ fn checkImplOwnerAssocGhosts(st: St, selfN: Int, tname: &String, traitArgs: &Lis
         };
         return (st, matchedAll);
     };
-    bkPrefix = catStrings(catSStr(clone(*tname), "|"), clone(*curOwner));
+    bkPrefix = cat3S(clone(*tname), "|", clone(*curOwner));
     dEb = ensureOwnerSpecBuckets(&st, tname, curOwner, &bkPrefix, specBucketsBuilt, specBuckets);
     matchedAny = false;
-    bkeySpecific = catStrings(catSStr(clone(bkPrefix), "|C"), wantSig);
+    bkeySpecific = cat3S(bkPrefix, "|C", wantSig);
     (st, hitS) = checkSpecBucketList(st, selfN, traitArgs, &exactSpec, curOwner, sysReg, scopedLt, &bkeySpecific, specBuckets, fallbackChecks);
     if st.status != 0 { return (st, true); };
     if hitS { matchedAny = true; };
@@ -1144,6 +1173,9 @@ fn expandTraitAssocGhostEdges(st: St, tname: &String, traitArgs: &List<Int>, sel
         if tsIdx >= 0 {
             supers = clone(*st.traitSupers.valueRefAt(tsIdx));
             for sup in &supers {
+                if size(&sup.lts) > 0 {
+                    return typeErrorStrS(st, "higher-ranked lifetime supertraits are not yet supported on trait ", clone(*tname));
+                };
                 st = argListOf(st, sup.argsNode);
                 if st.status != 0 { return st; };
                 rawSupArgs = takeTeTypes(&mut st);
@@ -1205,10 +1237,10 @@ fn checkTraitAssocGhostsWorklist(st: St, queue0: List<AssocGhostWork>, visited: 
             hasTw = st.traitWhere.contains(&tname);
             if hasTa || hasTs || hasTw {
                 spec = traitSpecOf(&st, &tname, &traitArgs);
-                vkey = catStrings(catSStr(typeNameText(&st, t, true), " | "), spec);
+                vkey = cat3S(typeNameText(&st, t, true), " | ", spec);
                 if !HashSet::contains(visited, &vkey) {
                     if (*visited).size() >= 1024 {
-                        return typeError(st, String::fromStr("associated type linearity check exceeded trait graph limit"));
+                        return typeErrorStr(st, "associated type linearity check exceeded trait graph limit");
                     };
                     (*visited).insert(vkey);
                     selfN = resolve(&st, t);
@@ -1301,7 +1333,7 @@ fn checkTemplateBoundAssocGhosts(st: St, tm: &Template, sizeVars: &List<Int>, co
                     if st.status != 0 { return st; };
                     wanted.push(st.ty);
                 };
-                rk = catStrings(catSStr(typeNameText(&st, subj, true), " | "), traitSpecOf(&st, &b.n, &wanted));
+                rk = cat3S(typeNameText(&st, subj, true), " | ", traitSpecOf(&st, &b.n, &wanted));
                 rSpecIdx = resolvedSpecs.lookupIndex(&rk);
                 rSpec = if rSpecIdx >= 0 { clone(*resolvedSpecs.valueRefAt(rSpecIdx)) } else { String::new() };
                 roots.push(AssocGhostWork { t: subj, tname: clone(b.n), args: wanted, resolvedSpec: rSpec });
@@ -1535,7 +1567,7 @@ fn checkBoundMethodWhere(st: St, name: &String, bmw: &BoundMethodWhere, mArgTys:
         nr = st.ty;
         st = unify(st, nl, nr);
         if !st.ok {
-            msg = catStrings(catSStr(catStrS("call to ", name), ": method where constraint not satisfied: "), catStrings(catSStr(render(&st, nl), " != "), render(&st, nr)));
+            msg = cat3S(catStrS("call to ", name), ": method where constraint not satisfied: ", catStrings(catSStr(render(&st, nl), " != "), render(&st, nr)));
             return typeError(st, msg);
         };
     };
@@ -1767,7 +1799,7 @@ fn finishResolvedCall(st: St, name: &String, resultTy: Int, args: &List<TE>, xSi
 fn callResolvedCore(st: St, name: String, inferred: &List<TE>) -> St ~ {
     if st.status != 0 { return st; };
     if st.inLocalOpen && !isAllowedInLocalOpen(&st, &name) {
-        return typeError(st, catSStr(catStrS("cannot call ", &name), " inside a local(...) invariant block (must be non-reentrant)"));
+        return typeErrorSStr(st, catStrS("cannot call ", &name), " inside a local(...) invariant block (must be non-reentrant)");
     };
     invErr = internalInvCallError(&st, &name);
     if size(&invErr.bytes) > 0 {
@@ -1777,7 +1809,7 @@ fn callResolvedCore(st: St, name: String, inferred: &List<TE>) -> St ~ {
     if isDropImplFn(&st, &name) {
         dropTrait = protocolName(&st, "Drop");
         if !isDropCheckContext(&st, &dropTrait) {
-            return typeError(st, catSStr(&name, " is a drop, which is called where a value goes out of scope, and not by the program"));
+            return typeErrorSStr(st, &name, " is a drop, which is called where a value goes out of scope, and not by the program");
         };
     };
     tmIdx = st.templates.lookupIndex(&name);
@@ -1795,7 +1827,7 @@ fn callResolvedCore(st: St, name: String, inferred: &List<TE>) -> St ~ {
         };
     };
     if !HashMap::contains(&st.fns, &name) {
-        return typeError(st, catSStr(&name, " is not defined before this call (there is no such function, or its impl comes later)"));
+        return typeErrorSStr(st, &name, " is not defined before this call (there is no such function, or its impl comes later)");
     };
     st = lookupVar(st, &name);
     if st.status != 0 { return st; };
@@ -1859,7 +1891,7 @@ fn callResolvedCore(st: St, name: String, inferred: &List<TE>) -> St ~ {
     return finishResolvedCall(st, &name, resultTy, &args, &noS, &noI, &noS, &noI, false);
 };
 fn emptyTemplate() -> Template ~ {
-    return Template { bounds: [], projEqs: [], constEqs: [], params: [], ptys: [], rty: 0, sizes: [], types: [], from: [], ins: 0 - 1, outs: 0 - 1, term: 0 - 1, body: 0 - 1, boundsNode: 0 - 1, whereNode: 0 - 1, paramsNode: 0 - 1, sigNode: 0 - 1, retNode: 0 - 1 };
+    return Template { bounds: [], projEqs: [], constEqs: [], quantBounds: [], params: [], ptys: [], rty: 0, sizes: [], types: [], from: [], ins: 0 - 1, outs: 0 - 1, term: 0 - 1, body: 0 - 1, boundsNode: 0 - 1, whereNode: 0 - 1, paramsNode: 0 - 1, sigNode: 0 - 1, retNode: 0 - 1 };
 };
 fn popBlanketStack(xs: &mut List<String>) -> Int ~ {
     if size(xs) > 0 { dropped = xs.pop(); };
@@ -1874,13 +1906,14 @@ fn blanketOriginSatisfied(st: St, bSpec: &String, receiverTy: Int) -> (St, Bool)
     selfPat = (*st.implArgs.valueRefAt(iaIdx)).ty;
     if kindOf(&st, selfPat) != TyKind::Param { return (st, false); };
     pName = nameOf(&st, selfPat);
+    if implHasQuantBounds(&st, &iaKey) { return (st, false); };
     bIdx = st.implBounds.lookupIndex(&iaKey);
     eIdx = st.implProjEqs.lookupIndex(&iaKey);
     (bnImpl, whImpl, hasCe) = implConstEqMeta(&st, &iaKey);
     let bounds: List<BoundInfo> = if bIdx >= 0 { clone(*st.implBounds.valueRefAt(bIdx)) } else { [] };
     let eqs: List<ProjEq> = if eIdx >= 0 { clone(*st.implProjEqs.valueRefAt(eIdx)) } else { [] };
     if size(&bounds) = 0 && size(&eqs) = 0 && !hasCe { return (st, true); };
-    bKey = catStrings(catSStr(clone(bSpec), " | "), render(&st, t));
+    bKey = cat3S(bSpec, " | ", render(&st, t));
     if size(&st.blanketStack) >= 16 || indexIn(&st.blanketStack, &bKey) >= 0 { return (st, false); };
     st.blanketStack.push(bKey);
     let bNames: List<String> = [pName];
@@ -3181,21 +3214,21 @@ fn resolveAssociatedFrom(st: St, owner: &String, function: &String, origins: &Li
     parameter = ownedParameter(owner);
     if nOrig = 0 && !parameter.isEmpty() {
         pStr = parameter.toString();
-        msg = catStrings(catSStr(catStrings(catSStr(catStrings(catSStr(&st.current, " calls "), function), " on a "), &pStr), ", and no bound of it has a function "), function);
+        msg = cat3S(catStrings(catSStr(catStrings(catSStr(&st.current, " calls "), function), " on a "), &pStr), ", and no bound of it has a function ", function);
         return typeError(st, msg);
     };
-    path = catStrings(catSStr(owner, "::"), function);
-    if nOrig = 0 { return typeError(st, catSStr(&path, " is not defined before this call (there is no such function, or its impl comes later)")); };
+    path = cat3S(owner, "::", function);
+    if nOrig = 0 { return typeErrorSStr(st, &path, " is not defined before this call (there is no such function, or its impl comes later)"); };
     if !parameter.isEmpty() {
         paths = [];
         for oi in 0..nOrig {
             if oi < size(origins) {
-                paths.push(catSStr(catStrings(catSStr(&get(*origins, oi), "::"), function), "(...)"));
+                paths.push(catSStr(cat3S(&get(*origins, oi), "::", function), "(...)"));
             };
         };
         pStr = parameter.toString();
         joinedP = joinWith(&paths, " or ");
-        return typeError(st, catStrings(catSStr(catStrings(catSStr(function, " is ambiguous for "), &pStr), ", whose bounds give several: write "), &joinedP));
+        return typeError3S(st, catStrings(catSStr(function, " is ambiguous for "), &pStr), ", whose bounds give several: write ", &joinedP);
     };
     named = [];
     for oi in 0..nOrig {
@@ -3204,7 +3237,7 @@ fn resolveAssociatedFrom(st: St, owner: &String, function: &String, origins: &Li
         };
     };
     joinedN = joinWith(&named, " or ");
-    return typeError(st, catStrings(catSStr(&path, " is ambiguous, several impls define it. Call the one that is meant by its path: "), &joinedN));
+    return typeError3S(st, &path, " is ambiguous, several impls define it. Call the one that is meant by its path: ", &joinedN);
 };
 fn resolveBlanketMethodOrigins(st: St, owner: &String, bOwner: &String, bOrigins: &List<String>, receiverTy: Int, function: &String, hasArgs: Bool, totalArity: Int, argTys: &List<Int>, argBoxable: &List<Int>, dotSyntax: Bool) -> (St, Bool, String) ~ {
     let matchedB: List<String> = [];
@@ -3223,10 +3256,10 @@ fn resolveBlanketMethodOrigins(st: St, owner: &String, bOwner: &String, bOrigins
     };
     if size(&matchedB) > 1 {
         let namedB: List<String> = [];
-        for mi in 0..size(&matchedB) { namedB.push(catSStr(catStrings(catSStr(&get(matchedB, mi), "::"), function), "(...)")); };
-        pathB = catStrings(catSStr(displayImplOwner(owner), "::"), function);
+        for mi in 0..size(&matchedB) { namedB.push(catSStr(cat3S(&get(matchedB, mi), "::", function), "(...)")); };
+        pathB = cat3S(displayImplOwner(owner), "::", function);
         joinedB = joinWith(&namedB, " or ");
-        st = typeError(st, catStrings(catSStr(&pathB, " is ambiguous, several blanket impls define it. Call the one that is meant by its path: "), &joinedB));
+        st = typeError3S(st, &pathB, " is ambiguous, several blanket impls define it. Call the one that is meant by its path: ", &joinedB);
         return (st, false, String::new());
     };
     return (st, false, String::new());
@@ -3384,7 +3417,7 @@ fn ownerOfValue(st: St, function: &String, ty: Int) -> St ~ {
                 owner = clone(st.ctor.owner);
             };
         },
-        TyKind::Var => { return typeError(st, catSStr(catStrS("the type of the value whose function ", function), " is called is not known yet; annotate it")); },
+        TyKind::Var => { return typeErrorSStr(st, catStrS("the type of the value whose function ", function), " is called is not known yet; annotate it"); },
         TyKind::Param => {
             if st.defChecking && !stubTraitParameter(&st, &x.name) { owner = parameterOwner(&x.name); };
         },
@@ -3398,7 +3431,7 @@ fn ownerOfValue(st: St, function: &String, ty: Int) -> St ~ {
         _ => { },
     };
     if size(&owner.bytes) > 0 { st.names = [owner]; return st; };
-    msg = catSStr(catStrings(catSStr(function, " is called on a "), render(st, t)), ", which has no functions");
+    msg = catSStr(cat3S(function, " is called on a ", render(st, t)), ", which has no functions");
     return typeError(st, msg);
 };
 
@@ -3415,10 +3448,10 @@ fn ownerThroughTraitMissingErr(st: St, tname: &String, path: &String, owner: &St
     parameter = ownedParameter(owner);
     if !parameter.isEmpty() {
         pStr = parameter.toString();
-        msg = catStrings(catStrings(catSStr(catStrings(catSStr(catStrings(catSStr(&st.current, " calls "), path), " on a "), &pStr), ", and its bounds do not say "), &pStr), catStrS(": ", tname));
+        msg = catStrings(cat3S(catStrings(catSStr(catStrings(catSStr(&st.current, " calls "), path), " on a "), &pStr), ", and its bounds do not say ", &pStr), catStrS(": ", tname));
         return typeError(st, msg);
     };
-    return typeError(st, catStrings(catSStr(owner, " does not implement "), tname));
+    return typeError3S(st, owner, " does not implement ", tname);
 };
 fn ownerThroughTraitPickSpec(st: St, tname: &String, path: &String, owner: String, function: &String, argument: Int, ats: &List<Int>, argBoxable: &List<Int>) -> St ~ {
     specs = implSpecsOf(&st, tname, &owner);
@@ -3467,13 +3500,13 @@ fn ownerThroughTraitPickSpec(st: St, tname: &String, path: &String, owner: Strin
 };
 fn ownerThroughTraitWithBox(st: St, tname: &String, fns: &List<Int>, function: &String, ats: &List<Int>, argBoxable: &List<Int>) -> St ~ {
     f = traitFnNamed(st, fns, function.asStr());
-    if f < 0 { return typeError(st, catStrings(catSStr(catStrS("trait ", tname), " has no function "), function)); };
+    if f < 0 { return typeError3S(st, catStrS("trait ", tname), " has no function ", function); };
     tf = traitFnOf(st, f);
     fsO = fnSigOf(&mut st, tf.ps, tf.sig);
     ptys = fsO.ptys;
-    path = catStrings(catSStr(tname, "::"), function);
+    path = cat3S(tname, "::", function);
     if size(ptys) != size(ats) {
-        return typeError(st, catStrings(catSStr(catStrings(catSStr(&path, " takes "), intText(size(ptys))), " arguments, got "), intText(size(ats))));
+        return typeError3S(st, catStrings(catSStr(&path, " takes "), intText(size(ptys))), " arguments, got ", intText(size(ats)));
     };
     at = 0 - 1;
     i = 0;
@@ -3483,7 +3516,7 @@ fn ownerThroughTraitWithBox(st: St, tname: &String, fns: &List<Int>, function: &
         i = i + 1;
     };
     if at < 0 || at >= size(ats) || at >= size(ptys) {
-        return typeError(st, catSStr(catStrings(catSStr(&path, " has no Self parameter to tell the type by: call it on the type, as in Type::"), function), "(...)"));
+        return typeErrorSStr(st, cat3S(&path, " has no Self parameter to tell the type by: call it on the type, as in Type::", function), "(...)");
     };
     dP4v165 = zonk(&mut st, get(ats, at));
     argument = st.ty;
@@ -3526,7 +3559,7 @@ fn sameModuleFn(traitName: &String, fnName: &String) -> String ~ {
         prefix.bytes.push(get(traitName.bytes, j));
         j = j + 1;
     };
-    return catStrings(prefix, clone(fnName));
+    return catStrings(prefix, fnName);
 };
 
 fn primitiveEqTrait(st: &St, t: Int) -> Bool ~ {
@@ -3979,6 +4012,7 @@ fn tryOneBlanketSpec(st: St, bSpec: &String, bOwner: &String, t: Int, wantedArgs
     };
     if !allMatch && hasFirst { return (st, false, false, []); };
     iaKeyB = StrPair { a: bSpec.asStr(), b: bOwner.asStr() };
+    if implHasQuantBounds(&st, &iaKeyB) { return (st, false, false, []); };
     bIdx = st.implBounds.lookupIndex(&iaKeyB);
     eIdx = st.implProjEqs.lookupIndex(&iaKeyB);
     let bounds: List<BoundInfo> = if bIdx >= 0 { clone(*st.implBounds.valueRefAt(bIdx)) } else { [] };
@@ -3986,7 +4020,7 @@ fn tryOneBlanketSpec(st: St, bSpec: &String, bOwner: &String, t: Int, wantedArgs
     (bnImplB, whImplB, hasCeB) = implConstEqMeta(&st, &iaKeyB);
     met = true;
     if size(&bounds) > 0 || size(&eqs) > 0 || hasCeB {
-        bKey = catStrings(catSStr(clone(bSpec), " | "), render(&st, t));
+        bKey = cat3S(bSpec, " | ", render(&st, t));
         if size(&st.blanketStack) >= 16 || indexIn(&st.blanketStack, &bKey) >= 0 { return (st, false, false, []); };
         st.blanketStack.push(bKey);
         noSizes = Matched { ok: true, names: [], types: [] };
@@ -4122,7 +4156,7 @@ fn checkConstEqs(st: St, label: &String, ceqs: &List<ConstEq>, sNames: &List<Str
         if !skipVars || (!tyContainsVar(&st, lhsN) && !tyContainsVar(&st, rhsN)) {
             st = unifyArg(st, lhsN, rhsN);
             if !st.ok {
-                msg = catStrings(catSStr(label, ": associated constant constraint not satisfied: "), catStrings(catSStr(sizeText(&st, lhsN, true), " != "), sizeText(&st, rhsN, true)));
+                msg = cat3S(label, ": associated constant constraint not satisfied: ", catStrings(catSStr(sizeText(&st, lhsN, true), " != "), sizeText(&st, rhsN, true)));
                 return typeError(st, msg);
             };
         };
@@ -4223,6 +4257,7 @@ fn traitArgumentsOfSpecs(st: St, tname: String, base: &String, args: &List<Int>,
                 eIdx = st.implProjEqs.lookupIndex(&keyS);
                 let bounds: List<BoundInfo> = if bIdx >= 0 { clone(*st.implBounds.valueRefAt(bIdx)) } else { [] };
                 let eqs: List<ProjEq> = if eIdx >= 0 { clone(*st.implProjEqs.valueRefAt(eIdx)) } else { [] };
+                hasImplQuant = implHasQuantBounds(&st, &keyS);
                 (bnImplS, whNodeImpl, hasCeImpl) = implConstEqMeta(&st, &keyS);
                 sizes = Matched { ok: true, names: oi.sizeNames, types: oi.sizeVals };
                 typeNames = oi.typeNames;
@@ -4263,10 +4298,10 @@ fn traitArgumentsOfSpecs(st: St, tname: String, base: &String, args: &List<Int>,
                     } else {
                         found = rawFound;
                     };
-                    met = true;
+                    met = !hasImplQuant;
                     savedPendLt = clone(st.pendingLtOutlives);
                     savedPendTy = clone(st.pendingTyOutlives);
-                    if size(&bounds) > 0 || size(&eqs) > 0 || hasCeImpl || whereNodeHasOutlives(&st.nodes, whNodeImpl) {
+                    if met && (size(&bounds) > 0 || size(&eqs) > 0 || hasCeImpl || whereNodeHasOutlives(&st.nodes, whNodeImpl)) {
                         if size(&bounds) > 0 || size(&eqs) > 0 || hasCeImpl {
                             st = boundsMet(st, &bounds, &eqs, &typeNames, &typeVals, &sizes);
                             if st.status != 0 { return st; };
@@ -4277,7 +4312,7 @@ fn traitArgumentsOfSpecs(st: St, tname: String, base: &String, args: &List<Int>,
                             };
                         };
                         if met && whereNodeHasOutlives(&st.nodes, whNodeImpl) {
-                            st = checkWhereOutlives(st, catStrings(catSStr(catStrS("impl ", spec), " for "), base), whNodeImpl, &sizes.names, &sizes.types, &typeNames, &typeVals);
+                            st = checkWhereOutlives(st, cat3S(catStrS("impl ", spec), " for ", base), whNodeImpl, &sizes.names, &sizes.types, &typeNames, &typeVals);
                             if st.status != 0 {
                                 st.status = 0;
                                 st.msg = String::new();
