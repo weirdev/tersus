@@ -293,7 +293,7 @@ normalizeTy(st, ty, stack, fuel):
 
 A `const fn` is checked by `F0` and validated by `lib/validation/` under four rules:
 - **Terminating:** Must not be marked `~` (every loop and recursion requires a valid `shrinks` proof, checked by `lib/validation/`).
-- **Pure:** May call only other `const fn`s and pure arithmetic/bitwise/word/tuple/array/struct/enum operations. Forbidden: I/O (`writeByte`, `fileLoad`, `argCount`, etc.), `extern fn`, `Thread::spawn`, `std::atomic`, `Addr`/`Block`/`Uninit` raw memory operations, `Box::new`, `List` allocation, and `with <allocator>`.
+- **Pure:** May call only other `const fn`s and pure arithmetic/bitwise/word/tuple/array/struct/enum operations. Forbidden: I/O (`writeByte`, `readByte`, `argCount`, `std::fs`, etc.), `extern fn`, `Thread::spawn`, `std::atomic`, `Addr`/`Block`/`Uninit` raw memory operations, `Box::new`, `List` allocation, and `with <allocator>`.
 - **No mutable borrows in Phase 5 evaluator:** `const fn` parameters are by-value (`T`) or shared borrow (`&T` read-only view); `&mut` parameters and heap mutation are rejected in Phase 5.
 - **Usable at runtime:** A `const fn` compiles as an ordinary function when called from non-const code.
 
