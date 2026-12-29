@@ -12,21 +12,41 @@
 // Send/Sync protect the handoff; here the slot's Block and CAS prove exclusive
 // access to its storage. Neither design makes the scheduler or kernel lock-free.
 import std::arc { Arc };
+import std::async::block { blockOn };
 import std::async::blocking { BlockingFuture, spawnBlocking };
 import std::async::combinators { join2, select2, Either };
-import std::async::fs { AsyncFile, SharedFd, readSharedAt, writeSharedAt, asyncOpenOn, asyncCreateNewOn, readDir, writeString, readToString, createDir, removeDirAll };
+import std::async::fs {
+    AsyncFile,
+    SharedFd,
+    readSharedAt,
+    writeSharedAt,
+    asyncOpenOn,
+    asyncCreateNewOn,
+    readDir,
+    writeString,
+    readToString,
+    createDir,
+    removeDirAll
+};
 import std::async::locks { AsyncOnceCell };
 import std::core::storage { listWithCapacity, listClear, listGetRef };
 import std::env { arg };
-import std::process { id };
-import std::async::block { blockOn };
 import std::future::future { ready };
 import std::io::io { IoError, IoErrorKind };
 import std::pool { FixedThreadPool };
-import std::sync::channel { MpmcRing, RecvResult, SendResult, mpmcRingNew, mpmcRingPut, mpmcRingTake, mpmcRingDrainFree };
+import std::process { id };
+import std::sync::channel {
+    MpmcRing,
+    RecvResult,
+    SendResult,
+    mpmcRingNew,
+    mpmcRingPut,
+    mpmcRingTake,
+    mpmcRingDrainFree
+};
 import std::sys::linux { sIfmt, sIfreg };
 
-fn chunkBytes() -> Int [{ }] [{ affirm return = 65536; }] { return 65536; };
+fn chunkBytes() -> Int [{}] [{ affirm return = 65536; }] { return 65536; };
 
 // One slot per lane. The landed atomic-invariant ring uses CAS to guard a
 // short critical section instead of an OS mutex. No guard spans I/O or await;
@@ -44,9 +64,9 @@ impl Drop for CopySlot {
     };
 };
 
-fn restoreBuffer(slot: &CopySlot, bytes: List<Byte>) -> Int [{ }] [{ }] ~ {
+fn restoreBuffer(slot: &CopySlot, bytes: List<Byte>) -> Int [{}] [{}] ~ {
     buf = EmptyBuffer { bytes: listClear(bytes) };
-    while true [{ }] ~ {
+    while true [{}] ~ {
         sent = mpmcRingPut(&slot.ring, 0, buf);
         if sent is SendResult::Sent { return 0; };
         buf = (sent as SendResult::Closed).value;
@@ -54,7 +74,7 @@ fn restoreBuffer(slot: &CopySlot, bytes: List<Byte>) -> Int [{ }] [{ }] ~ {
     return 0;
 };
 
-fn newSlot() -> Arc<CopySlot> [{ }] [{ }] ~ {
+fn newSlot() -> Arc<CopySlot> [{}] [{}] ~ {
     let ring: MpmcRing<EmptyBuffer> = mpmcRingNew(1);
     s = CopySlot { ring: ring };
     let buf: List<Byte> = listWithCapacity(chunkBytes());
@@ -62,7 +82,7 @@ fn newSlot() -> Arc<CopySlot> [{ }] [{ }] ~ {
     return Arc::new(s);
 };
 
-fn takeBuffer(slot: &CopySlot) -> Option<EmptyBuffer> [{ }] [{ }] {
+fn takeBuffer(slot: &CopySlot) -> Option<EmptyBuffer> [{}] [{}] {
     fetched = mpmcRingTake(&slot.ring, 0);
     if fetched is RecvResult::Value { return Option::Some { value: (fetched as RecvResult::Value).value }; };
     return Option::None;
@@ -73,27 +93,32 @@ struct CopyGate {
     release: AsyncOnceCell<Int>,
 };
 
-fn transferLimit(left: Int, cap: Int) -> Int [{ affirm left > 0; affirm cap > 0; }] [{
-    affirm return > 0; affirm return <= left;
-}] {
+fn transferLimit(left: Int, cap: Int) -> Int
+    [{ affirm left > 0; affirm cap > 0; }]
+    [{ affirm return > 0; affirm return <= left; }]
+{
     if left < cap { return left; };
     return cap;
 };
 
 fn fillChunk(file: &SharedFd, off: Int, total: Int, capPerCall: Int, bytes: &mut List<Byte>) -> Result<Int, IoError>
-    writes(bytes) [{ affirm size(*bytes) = 0; }] [{
-        affirm return is Result::Ok => (return as Result::Ok).value = total;
-        affirm return is Result::Ok => size(*bytes) = total;
-    }] ~
+    writes(bytes)
+        [{ affirm size(*bytes) = 0; }]
+        [{
+            affirm return is Result::Ok => (return as Result::Ok).value = total;
+            affirm return is Result::Ok => size(*bytes) = total;
+        }] ~
 {
     if off < 0 || total < 0 || total > chunkBytes() || off > 9223372036854775807 - total || capPerCall <= 0 {
         return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) };
     };
     done = 0;
-    while done < total [{
-        affirm done >= 0; affirm done <= total;
-        affirm size(*bytes) = done;
-    }] ~ {
+    while done < total
+        [{
+            affirm done >= 0;
+            affirm done <= total;
+            affirm size(*bytes) = done;
+        }] ~ {
         ask = transferLimit(total - done, capPerCall);
         r = readSharedAt(file, off + done, bytes, ask);
         if r is Result::Err { return r; };
@@ -108,20 +133,25 @@ enum WriteStop { Never, ErrorAfterFirst, ZeroAfterFirst };
 impl Clone for WriteStop { };
 impl Copy for WriteStop { };
 
-fn writeChunkPart(file: &SharedFd, off: Int, bytes: &List<Byte>, done: Int, count: Int, stop: WriteStop) -> Result<Int, IoError> [{
-    affirm off >= 0; affirm done >= 0; affirm count >= 0; affirm count <= size(bytes) - done;
-}] [{
-    affirm return is Result::Ok => (return as Result::Ok).value >= 0;
-    affirm return is Result::Ok => (return as Result::Ok).value <= count;
-}] ~ {
+fn writeChunkPart(file: &SharedFd, off: Int, bytes: &List<Byte>, done: Int, count: Int, stop: WriteStop) -> Result<Int, IoError>
+    [{
+        affirm off >= 0;
+        affirm done >= 0;
+        affirm count >= 0;
+        affirm count <= size(bytes) - done;
+    }]
+    [{
+        affirm return is Result::Ok => (return as Result::Ok).value >= 0;
+        affirm return is Result::Ok => (return as Result::Ok).value <= count;
+    }] ~ {
     if done > 0 && stop is WriteStop::ErrorAfterFirst { return Result::Err { error: IoError::new(IoErrorKind::BrokenPipe) }; };
     if done > 0 && stop is WriteStop::ZeroAfterFirst { return Result::Ok { value: 0 }; };
     return writeSharedAt(file, off, bytes, done, count);
 };
 
-fn flushChunk(file: &SharedFd, off: Int, capPerCall: Int, bytes: &List<Byte>, stop: WriteStop) -> Result<Int, IoError> [{ }] [{
-    affirm return is Result::Ok => (return as Result::Ok).value = size(bytes);
-}] ~ {
+fn flushChunk(file: &SharedFd, off: Int, capPerCall: Int, bytes: &List<Byte>, stop: WriteStop) -> Result<Int, IoError>
+    [{}]
+    [{ affirm return is Result::Ok => (return as Result::Ok).value = size(bytes); }] ~ {
     total = size(bytes);
     if off < 0 || off > 9223372036854775807 - total || capPerCall <= 0 {
         return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) };
@@ -143,7 +173,7 @@ struct CopyProbe {
     stop: WriteStop,
 };
 
-fn bufferIdentity(bytes: &List<Byte>) -> Int [{ }] [{ }] {
+fn bufferIdentity(bytes: &List<Byte>) -> Int [{}] [{}] {
     if size(bytes) = 0 { return 0; };
     return intrinsic::refAddr(listGetRef(bytes, 0));
 };
@@ -153,7 +183,7 @@ struct ChunkDone {
     address: Int,
 };
 
-fn pauseIfGated(gate: Option<CopyGate>, address: Int) -> Int [{ }] [{ }] ~ {
+fn pauseIfGated(gate: Option<CopyGate>, address: Int) -> Int [{}] [{}] ~ {
     if gate is Option::Some {
         g = (gate as Option::Some).value;
         signaled = g.entered.set(address);
@@ -163,9 +193,12 @@ fn pauseIfGated(gate: Option<CopyGate>, address: Int) -> Int [{ }] [{ }] ~ {
 };
 
 fn workerCopyChunk(src: SharedFd, dst: SharedFd, off: Int, len: Int, capPerCall: Int,
-                  owner: Arc<CopySlot>, probe: Option<CopyProbe>) -> ChunkDone [{ }] [{
-    affirm return.status is Result::Ok => (return.status as Result::Ok).value = len;
-}] ~
+                  owner: Arc<CopySlot>, probe: Option<CopyProbe>) -> ChunkDone
+                      [{}]
+                      [{
+                          affirm return.status is Result::Ok
+                              => (return.status as Result::Ok).value = len;
+                      }] ~
 {
     // Acquire in the worker: a rejected job never checks out a buffer.
     loan = takeBuffer(&*owner);
@@ -195,7 +228,9 @@ fn workerCopyChunk(src: SharedFd, dst: SharedFd, off: Int, len: Int, capPerCall:
 };
 
 fn submitChunk(pool: &FixedThreadPool, src: SharedFd, dst: SharedFd, off: Int, len: Int, capPerCall: Int,
-               slot: &Arc<CopySlot>, probe: Option<CopyProbe>) -> BlockingFuture<ChunkDone> [{ }] [{ }] ~
+               slot: &Arc<CopySlot>, probe: Option<CopyProbe>) -> BlockingFuture<ChunkDone>
+                   [{}]
+                   [{}] ~
 {
     owner = slot.clone();
     return spawnBlocking(pool, move fn(self) -> ChunkDone ~ => workerCopyChunk(src, dst, off, len, capPerCall, owner, probe));
@@ -209,7 +244,9 @@ struct CopyLane {
 };
 
 impl CopyLane {
-    fn nextChunk(self: &Self, off: Int, len: Int, capPerCall: Int) -> BlockingFuture<ChunkDone> [{ }] [{ }] ~ {
+    fn nextChunk(self: &Self, off: Int, len: Int, capPerCall: Int) -> BlockingFuture<ChunkDone>
+        [{}]
+        [{}] ~ {
         return submitChunk(&*self.pool, self.src.share(), self.dst.share(), off, len, capPerCall, &self.handle, Option::None);
     };
 
@@ -230,7 +267,9 @@ impl CopyLane {
     };
 };
 
-fn copyPaths(pool: &Arc<FixedThreadPool>, source: String, destination: String, capPerCall: Int) -> Result<Int, IoError> [{ }] [{ }] ~ {
+fn copyPaths(pool: &Arc<FixedThreadPool>, source: String, destination: String, capPerCall: Int) -> Result<Int, IoError>
+    [{}]
+    [{}] ~ {
     opened = blockOn(asyncOpenOn(&**pool, source));
     if opened is Result::Err { return Result::Err { error: (opened as Result::Err).error }; };
     src = (opened as Result::Ok).value;
@@ -257,14 +296,14 @@ fn copyPaths(pool: &Arc<FixedThreadPool>, source: String, destination: String, c
     return Result::Ok { value: m.size };
 };
 
-fn countFds() -> Int [{ }] [{ }] ~ {
+fn countFds() -> Int [{}] [{}] ~ {
     path = "/proc/self/fd".toString();
     entries = blockOn(readDir(path));
     if entries is Result::Err { return 0 - 1; };
     return size(&(entries as Result::Ok).value);
 };
 
-fn readyAddress(job: BlockingFuture<ChunkDone>, expected: Int) -> Int [{ }] [{ }] ~ {
+fn readyAddress(job: BlockingFuture<ChunkDone>, expected: Int) -> Int [{}] [{}] ~ {
     r = blockOn(job);
     if r is Result::Err { return 0; };
     done = (r as Result::Ok).value;
@@ -273,7 +312,7 @@ fn readyAddress(job: BlockingFuture<ChunkDone>, expected: Int) -> Int [{ }] [{ }
 };
 
 fn delayedRound(pool: &FixedThreadPool, src: &AsyncFile, dst: &AsyncFile, a: &Arc<CopySlot>, b: &Arc<CopySlot>, cancel: Bool)
-    -> (Int, Int) [{ }] [{ }] ~
+    -> (Int, Int) [{}] [{}] ~
 {
     let entered: AsyncOnceCell<Int> = AsyncOnceCell::new();
     let release: AsyncOnceCell<Int> = AsyncOnceCell::new();
@@ -298,14 +337,18 @@ fn delayedRound(pool: &FixedThreadPool, src: &AsyncFile, dst: &AsyncFile, a: &Ar
     return (0, 0);
 };
 
-fn occupyWorker(pool: &FixedThreadPool, entered: AsyncOnceCell<Int>, release: AsyncOnceCell<Int>) -> BlockingFuture<Int> [{ }] [{ }] ~ {
+fn occupyWorker(pool: &FixedThreadPool, entered: AsyncOnceCell<Int>, release: AsyncOnceCell<Int>) -> BlockingFuture<Int>
+    [{}]
+    [{}] ~ {
     return spawnBlocking(pool, move fn(self) -> Int ~ {
         signal = entered.set(1);
         return blockOn(release.wait());
     });
 };
 
-fn queuedRound(pool: &FixedThreadPool, src: &AsyncFile, dst: &AsyncFile, slot: &Arc<CopySlot>, expected: Int) -> Bool [{ }] [{ }] ~ {
+fn queuedRound(pool: &FixedThreadPool, src: &AsyncFile, dst: &AsyncFile, slot: &Arc<CopySlot>, expected: Int) -> Bool
+    [{}]
+    [{}] ~ {
     let first: AsyncOnceCell<Int> = AsyncOnceCell::new();
     let second: AsyncOnceCell<Int> = AsyncOnceCell::new();
     let releaseWorkers: AsyncOnceCell<Int> = AsyncOnceCell::new();
@@ -330,7 +373,7 @@ fn queuedRound(pool: &FixedThreadPool, src: &AsyncFile, dst: &AsyncFile, slot: &
     return chosen is Either::Right && aDone is Result::Ok && bDone is Result::Ok && ptr = expected && leased;
 };
 
-fn verifyRecycled(slot: &Arc<CopySlot>, src: &AsyncFile, expected: Int) -> Bool [{ }] [{ }] ~ {
+fn verifyRecycled(slot: &Arc<CopySlot>, src: &AsyncFile, expected: Int) -> Bool [{}] [{}] ~ {
     returned = takeBuffer(&**slot);
     if returned is Option::None { return false; };
     // The first checkout must be empty and the second must find no second buffer.
@@ -343,13 +386,13 @@ fn verifyRecycled(slot: &Arc<CopySlot>, src: &AsyncFile, expected: Int) -> Bool 
     return once && r is Result::Ok && (r as Result::Ok).value = 1 && ptr = expected;
 };
 
-fn outputMatches(path: String, expected: &String) -> Bool [{ }] [{ }] ~ {
+fn outputMatches(path: String, expected: &String) -> Bool [{}] [{}] ~ {
     actual = blockOn(readToString(path, 32));
     return actual is Result::Ok && (actual as Result::Ok).value = *expected;
 };
 
 fn partialRound(pool: &FixedThreadPool, src: &AsyncFile, slot: &Arc<CopySlot>, addr: Int, path: String,
-                off: Int, stop: WriteStop, kind: IoErrorKind, expected: &String) -> Bool [{ }] [{ }] ~
+                off: Int, stop: WriteStop, kind: IoErrorKind, expected: &String) -> Bool [{}] [{}] ~
 {
     r = blockOn(asyncCreateNewOn(pool, clone(path)));
     if r is Result::Err { return false; };
@@ -363,7 +406,7 @@ fn partialRound(pool: &FixedThreadPool, src: &AsyncFile, slot: &Arc<CopySlot>, a
         && verifyRecycled(slot, src, addr) && outputMatches(path, expected);
 };
 
-fn exerciseCopy(root: &String) -> Int [{ }] [{ }] ~ {
+fn exerciseCopy(root: &String) -> Int [{}] [{}] ~ {
     input = clone(root).concatStr("/source");
     output = clone(root).concatStr("/out");
     canceled = clone(root).concatStr("/canceled");
@@ -403,7 +446,7 @@ fn exerciseCopy(root: &String) -> Int [{ }] [{ }] ~ {
     return 0;
 };
 
-fn selfTest() -> Int [{ }] [{ }] ~ {
+fn selfTest() -> Int [{}] [{}] ~ {
     fds = countFds();
     root = "/tmp/tersus_async_file_copy_".concatString(String::fromInt(id()));
     // createDir is exclusive; never clean up a directory we did not create.

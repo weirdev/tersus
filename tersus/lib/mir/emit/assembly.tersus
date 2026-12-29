@@ -1,20 +1,84 @@
+import std::core::storage { listPopValue };
 import std::core::types { Option, Result };
 import std::map::map { HashMap, findEntryMap };
-import std::core::storage { listPopValue };
 import std::sync::parallel { parallel };
-import mir::emit::types { Ctx, allocaAlign, bytesIn, closeTypes, contextOf, contextOfWithOpts, dropSymbol, functionSymbolIn, globalWith, helperLinkage, mangleFnSymbol, onceTrampolineSymbol, isRegAggregate, layoutIn, layoutOf, llvmType, needsDrop, noTypes, printSymbol, regAggregateText, resultStruct, sigIndex, slotsIn, slotsOf, threadTrampolineSymbol, workerJobPayloadOffset };
+
+import data::codec::codec {
+    closureModeConsumes,
+    Type,
+    intKindOf,
+    intKindBits,
+    intKindSigned,
+    intKindLlvmType,
+    floatKindOf,
+    floatKindBits
+};
 import data::defs::defs { DefKind, defAt };
-import data::meta::meta { FnKind, exportSymbolOfAttrs, isRuntimeExportOwner, isRuntimeProvidedAttrs, isRuntimeProvidedSymbol };
-import mir::emit::values { Gen, emptyConstPool, emptyConstPoolWithPrefix, operandLocalType, appendDebugLocation };
-import mir::emit::debug { DebugInfo, debugEntryWrapper, debugLocation, newDebugInfo, emitDebugMetadata, flushDebugLocations };
+import data::intrinsics::intrinsics { MirIntrinsic };
+import data::meta::meta {
+    FnKind,
+    exportSymbolOfAttrs,
+    isRuntimeExportOwner,
+    isRuntimeProvidedAttrs,
+    isRuntimeProvidedSymbol
+};
+import data::prof::prof { profIsEnabled, profStart, profEnd };
+
+import mir::emit::debug {
+    DebugInfo,
+    debugEntryWrapper,
+    debugLocation,
+    newDebugInfo,
+    emitDebugMetadata,
+    flushDebugLocations
+};
 import mir::emit::functions { emitBody, emitFunction, emitFunctionWithDebug, externDeclaration };
 import mir::emit::helpers { dropFunctions, dropOnlyFunctions, dropRangeFunctions, printFunctions };
-import mir::support::support { noStrings, showInt, joinWith, renderType, isAggregate, runtimeTypeKey };
-import data::codec::codec { closureModeConsumes, Type, intKindOf, intKindBits, intKindSigned, intKindLlvmType, floatKindOf, floatKindBits };
-import data::intrinsics::intrinsics { MirIntrinsic };
-import data::prof::prof { profIsEnabled, profStart, profEnd };
-import mir::reader::reader { Constant, Operand, TypeDecl, Function, Program, Statement, Rvalue };
+import mir::emit::types {
+    Ctx,
+    allocaAlign,
+    bytesIn,
+    closeTypes,
+    contextOf,
+    contextOfWithOpts,
+    dropSymbol,
+    functionSymbolIn,
+    globalWith,
+    helperLinkage,
+    mangleFnSymbol,
+    onceTrampolineSymbol,
+    isRegAggregate,
+    layoutIn,
+    layoutOf,
+    llvmType,
+    needsDrop,
+    noTypes,
+    printSymbol,
+    regAggregateText,
+    resultStruct,
+    sigIndex,
+    slotsIn,
+    slotsOf,
+    threadTrampolineSymbol,
+    workerJobPayloadOffset
+};
+import mir::emit::values {
+    Gen,
+    emptyConstPool,
+    emptyConstPoolWithPrefix,
+    operandLocalType,
+    appendDebugLocation
+};
 import mir::opt::opt { optimizeProgram, optimizeProgramWithLocations };
+import mir::reader::reader { Constant, Operand, TypeDecl, Function, Program, Statement, Rvalue };
+import mir::support::support {
+    noStrings,
+    showInt,
+    joinWith,
+    renderType,
+    isAggregate,
+    runtimeTypeKey
+};
 
 // Keep this before emit.tersus in file order so its derived Clone is available to EmitWireOpts.
 // Structured LLVM emission options: symbol prefixing for multi-unit seeds, custom entry symbol,
@@ -30,7 +94,7 @@ struct EmitOpts {
 };
 
 impl Clone for EmitOpts { };
-fn defaultEmitOpts() -> EmitOpts [{ }] [{ }] {
+fn defaultEmitOpts() -> EmitOpts [{}] [{}] {
     return EmitOpts {
         symbolPrefix: String::new(),
         entrySymbol: String::new(),
@@ -43,7 +107,7 @@ fn defaultEmitOpts() -> EmitOpts [{ }] [{ }] {
 };
 
 // LLVM intrinsic declarations (shared by normal programs and the freestanding runtime unit)
-fn llvmIntrinsicDeclarations() -> List<String> [{ }] [{ }] {
+fn llvmIntrinsicDeclarations() -> List<String> [{}] [{}] {
     out = noStrings();
     out.push(String::fromStr("declare {i64, i1} @llvm.sadd.with.overflow.i64(i64, i64)"));
     out.push(String::fromStr("declare {i64, i1} @llvm.ssub.with.overflow.i64(i64, i64)"));
@@ -55,12 +119,18 @@ fn llvmIntrinsicDeclarations() -> List<String> [{ }] [{ }] {
 };
 
 // The declarations of the runtime and of the intrinsics
-fn declarations() -> List<String> [{ }] [{ }] {
+fn declarations() -> List<String> [{}] [{}] {
     out = noStrings();
     out.push(String::fromStr("declare {i64, i1} @llvm.sadd.with.overflow.i64(i64, i64)"));
     out.push(String::fromStr("declare {i64, i1} @llvm.ssub.with.overflow.i64(i64, i64)"));
     out.push(String::fromStr("declare {i64, i1} @llvm.smul.with.overflow.i64(i64, i64)"));
-    widths = [String::fromStr("i8"), String::fromStr("i16"), String::fromStr("i32"), String::fromStr("i64"), String::fromStr("i128")];
+    widths = [
+        String::fromStr("i8"),
+        String::fromStr("i16"),
+        String::fromStr("i32"),
+        String::fromStr("i64"),
+        String::fromStr("i128"),
+    ];
     for w in &widths {
         out.push("declare ".thenString(w).concatStr(" @llvm.sadd.sat.").then(w).concatStr("(").then(w).concatStr(", ").then(w).concatStr(")"));
         out.push("declare ".thenString(w).concatStr(" @llvm.uadd.sat.").then(w).concatStr("(").then(w).concatStr(", ").then(w).concatStr(")"));
@@ -124,7 +194,7 @@ fn declarations() -> List<String> [{ }] [{ }] {
     out.push(String::new());
     return out;
 };
-fn fnUsesRuntimeState(f: &Function) -> Bool [{ }] [{ }] {
+fn fnUsesRuntimeState(f: &Function) -> Bool [{}] [{}] {
     for b in &f.blocks {
         for st in &b.stmts {
             if st is Statement::Assign {
@@ -135,14 +205,14 @@ fn fnUsesRuntimeState(f: &Function) -> Bool [{ }] [{ }] {
     };
     return false;
 };
-fn usesRuntimeState(program: &Program) -> Bool [{ }] [{ }] {
+fn usesRuntimeState(program: &Program) -> Bool [{}] [{}] {
     if fnUsesRuntimeState(&program.entry) { return true; };
     for f in &program.functions {
         if fnUsesRuntimeState(f) { return true; };
     };
     return false;
 };
-fn programHasExternFn(program: &Program) -> Bool [{ }] [{ }] {
+fn programHasExternFn(program: &Program) -> Bool [{}] [{}] {
     for f in &program.functions {
         if f.meta.kind = FnKind::ExternFn { return true; };
         if f.defId >= 0 && f.defId < size(&program.defs) && get(&program.defs, f.defId).kind = DefKind::ExternFn {
@@ -151,7 +221,7 @@ fn programHasExternFn(program: &Program) -> Bool [{ }] [{ }] {
     };
     return false;
 };
-fn declarationsFor(program: &Program, opts: &EmitOpts) -> List<String> [{ }] [{ }] {
+fn declarationsFor(program: &Program, opts: &EmitOpts) -> List<String> [{}] [{}] {
     if opts.omitDecls { return noStrings(); };
     out = if opts.runtimeUnit { llvmIntrinsicDeclarations() } else { declarations() };
     out.push(String::fromStr("attributes #0 = { nounwind }"));
@@ -171,7 +241,7 @@ fn declarationsFor(program: &Program, opts: &EmitOpts) -> List<String> [{ }] [{ 
 struct EmitResult { pub ok: Bool, pub error: String, pub hosted: Bool, pub lines: List<String>, pub types: List<Type> };
 
 impl Clone for EmitResult { };
-fn failedEntry(message: &String) -> EmitResult [{ }] [{ }] {
+fn failedEntry(message: &String) -> EmitResult [{}] [{}] {
     return EmitResult { ok: false, error: clone(message), hosted: false, lines: noStrings(), types: noTypes() };
 };
 
@@ -365,7 +435,7 @@ fn dropRangeRoots(program: &Program) -> List<Type> ~ {
     };
     return out;
 };
-fn hasTrampCallee(keys: &List<String>, callee: &String) -> Bool [{ }] [{ }] {
+fn hasTrampCallee(keys: &List<String>, callee: &String) -> Bool [{}] [{}] {
     for k in keys {
         if k = callee { return true; };
     };
@@ -587,7 +657,7 @@ fn declLinesHaveSymbol(declLines: &List<String>, sym: &String) -> Bool ~ {
     };
     return false;
 };
-fn isSkippedRuntimeExport(opts: &EmitOpts, f: &Function) -> Bool [{ }] [{ }] {
+fn isSkippedRuntimeExport(opts: &EmitOpts, f: &Function) -> Bool [{}] [{}] {
     if opts.runtimeUnit { return false; };
     return isRuntimeProvidedAttrs(&f.meta.attrs);
 };
@@ -614,12 +684,20 @@ fn lptEmitOrder(fns: &List<Function>) -> List<Int> ~ {
     };
     if n <= 1 || size(&order) != n || size(&weights) != n { return order; };
     oi = 1;
-    while oi < n [{ affirm oi >= 1; affirm oi <= n; affirm size(order) = n; affirm size(weights) = n; }] ~ {
+    while oi < n
+        [{ affirm oi >= 1; affirm oi <= n; affirm size(order) = n; affirm size(weights) = n; }] ~ {
         keyIdx = get(&order, oi);
         keyW = if keyIdx >= 0 && keyIdx < n { get(&weights, keyIdx) } else { 0 };
         oj = oi;
         shifting = true;
-        while oj > 0 && shifting [{ affirm oj >= 0; affirm oj <= oi; affirm oi < n; affirm size(order) = n; affirm size(weights) = n; }] ~ {
+        while oj > 0 && shifting
+            [{
+                affirm oj >= 0;
+                affirm oj <= oi;
+                affirm oi < n;
+                affirm size(order) = n;
+                affirm size(weights) = n;
+            }] ~ {
             prevIdx = get(&order, oj - 1);
             prevW = if prevIdx >= 0 && prevIdx < n { get(&weights, prevIdx) } else { 0 };
             if prevW < keyW {
@@ -644,7 +722,9 @@ struct ParallelFnEmit {
 struct EmitSlot { pub idx: Int, pub chunk: String };
 struct EmitStripeOut { pub ok: Bool, pub errFi: Int, pub error: String, pub poolText: String, pub items: List<EmitSlot> };
 
-fn emitFunctionsStripe(opt: &Program, cx: &Ctx, opts: &EmitOpts, order: &List<Int>, workers: Int, w: Int) -> EmitStripeOut [{ affirm workers > 0; }] [{ }] ~ {
+fn emitFunctionsStripe(opt: &Program, cx: &Ctx, opts: &EmitOpts, order: &List<Int>, workers: Int, w: Int) -> EmitStripeOut
+    [{ affirm workers > 0; }]
+    [{}] ~ {
     nFns = size(&opt.functions);
     wStr = String::fromInt(w);
     wPref = clone(opts.symbolPrefix).concatStr("w").concat(&wStr).concatStr("_");

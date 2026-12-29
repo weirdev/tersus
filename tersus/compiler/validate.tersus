@@ -1,7 +1,8 @@
 import std::core::storage { listPopValue, listReplace };
 import std::pool { FixedThreadPool, ThreadPool };
-import std::sync::channel { MpmcChannel, RecvResult, SendResult };
 import std::process { id };
+import std::sync::channel { MpmcChannel, RecvResult, SendResult };
+
 import data::codec::codec { Token, pushIntDigits };
 import data::meta::meta { mirModelAttr };
 import data::reader::reader { tokenizeMirStr };
@@ -12,10 +13,67 @@ import mir::full::handoff { E0EncodedEntry, e0ReqEncode };
 import mir::full::read { noFull };
 import mir::full::tokens { integerAt, quotedAt, textAt, textStrAt, wordIs };
 import mir::full::write { compactProgramArena };
+
+import compiler::bootstrap { Toolchain, runtimeImportSource };
+import compiler::bootstrap::materialize { materializeExecutable };
+import compiler::bootstrap::toolchain { profileBuildEnabled };
+import compiler::capture {
+    CaptureOpts,
+    PkgRoot,
+    buildStdSnapshot,
+    captureOverlay,
+    captureFileEntryWithRoots,
+    captureSourceTextFromSnap
+};
 import compiler::elf { auditElfPath };
-import compiler::os { Worker, countNewlines, emptyWorkerImage, ensureDir, execMemfd, execMemfdCapture, getEnvStr, isFile, joinPath, joinPathStr, monotonicMs, readFileAll, renamePath, sha256FileStd, sha256Str, sha256String, trimAsciiStr, unlinkPath, writeFileAtomic, callE0Worker, StatusOut, parseNonNegInt, statusErr, statusOk, statusRefused };
-import compiler::capture { CaptureOpts, PkgRoot, buildStdSnapshot, captureOverlay, captureFileEntryWithRoots, captureSourceTextFromSnap };
-import compiler::proof { EncodedFrame, EncodedFrameSpan, extractModelStorage, packFramesBatch, packFrameViewsBatch, parseEncodedFrames, prepareProofView };
+import compiler::os {
+    Worker,
+    countNewlines,
+    emptyWorkerImage,
+    ensureDir,
+    execMemfd,
+    execMemfdCapture,
+    getEnvStr,
+    isFile,
+    joinPath,
+    joinPathStr,
+    monotonicMs,
+    readFileAll,
+    renamePath,
+    sha256FileStd,
+    sha256Str,
+    sha256String,
+    trimAsciiStr,
+    unlinkPath,
+    writeFileAtomic,
+    callE0Worker,
+    StatusOut,
+    parseNonNegInt,
+    statusErr,
+    statusOk,
+    statusRefused
+};
+import compiler::pipeline {
+    LinkOut,
+    callE0Direct,
+    captureFullMir,
+    elaborateAndLink,
+    hashFullProgram,
+    lowerAndEmitFused,
+    profEnabled,
+    profLog,
+    runE0,
+    selectedTransportError
+};
+import compiler::proof {
+    EncodedFrame,
+    EncodedFrameSpan,
+    extractModelStorage,
+    packFramesBatch,
+    packFrameViewsBatch,
+    parseEncodedFrames,
+    prepareProofView
+};
 import compiler::proofbatch {
     BatchKind, BatchOutcome, BatchPermOrder, ChunkPartition, ReconcileModel, ReconcileResult, ScheduledBatch,
     buildSerialSchedule, buildValidatorChunkPartition, buildVerifiedScheduledBatches,
@@ -23,10 +81,6 @@ import compiler::proofbatch {
     evaluateValidatorExec, evaluateValidatorExecRaw, lptOrderBySizes, publishReconciledMarkers, reconcileBatchOutcomes,
     verdictDirName, verdictMarkerPath, verifyBatchSchedule
 };
-import compiler::bootstrap { Toolchain, runtimeImportSource };
-import compiler::bootstrap::materialize { materializeExecutable };
-import compiler::bootstrap::toolchain { profileBuildEnabled };
-import compiler::pipeline { LinkOut, callE0Direct, captureFullMir, elaborateAndLink, hashFullProgram, lowerAndEmitFused, profEnabled, profLog, runE0, selectedTransportError };
 
 struct ProofOut {
     pub ok: Bool,
@@ -304,13 +358,14 @@ fn submitValidatorWorker(
 
 fn takeEncodedFrame(frames: &mut List<EncodedFrame>, idx: Int) -> EncodedFrame
     writes(frames)
-    [{ }]
-    [{
-        affirm size(*frames) = size(old(*frames));
-        affirm (idx >= 0 && idx < size(old(*frames))) => return === get(old(*frames), idx);
-        affirm forall j where j >= 0, j < size(old(*frames)), j != idx: get(*frames, j) === get(old(*frames), j);
-    }]
-{
+        [{}]
+        [{
+            affirm size(*frames) = size(old(*frames));
+            affirm (idx >= 0 && idx < size(old(*frames))) => return === get(old(*frames), idx);
+            affirm forall j where j >= 0, j < size(old(*frames)), j
+                != idx: get(*frames, j) === get(old(*frames), j);
+        }]
+    {
     cur = mem::replace(frames, []);
     if idx < 0 {
         d0 = mem::replace(frames, cur);
@@ -328,13 +383,14 @@ fn takeEncodedFrame(frames: &mut List<EncodedFrame>, idx: Int) -> EncodedFrame
 
 fn takeStringAt(xs: &mut List<String>, idx: Int) -> String
     writes(xs)
-    [{ }]
-    [{
-        affirm size(*xs) = size(old(*xs));
-        affirm (idx >= 0 && idx < size(old(*xs))) => return === get(old(*xs), idx);
-        affirm forall j where j >= 0, j < size(old(*xs)), j != idx: get(*xs, j) === get(old(*xs), j);
-    }]
-{
+        [{}]
+        [{
+            affirm size(*xs) = size(old(*xs));
+            affirm (idx >= 0 && idx < size(old(*xs))) => return === get(old(*xs), idx);
+            affirm forall j where j >= 0, j < size(old(*xs)), j
+                != idx: get(*xs, j) === get(old(*xs), j);
+        }]
+    {
     cur = mem::replace(xs, []);
     if idx < 0 {
         d0 = mem::replace(xs, cur);
@@ -432,7 +488,7 @@ fn runValidatorChunkEvalObserved(
 };
 
 fn lptFrameOrder(frames: &List<EncodedFrame>) -> BatchPermOrder
-    [{ }]
+    [{}]
     [{ affirm size(return.order) = size(frames); }]
 ~ {
     total = size(frames);
@@ -457,20 +513,22 @@ fn takeFrameAndHash(
     idx: Int
 ) -> (EncodedFrame, String)
     writes(uncached, uncachedHashes)
-    [{
-        affirm size(*uncached) = size(*uncachedHashes);
-        affirm idx >= 0;
-        affirm idx < size(*uncached);
-    }]
-    [{
-        affirm size(*uncached) = size(old(*uncached));
-        affirm size(*uncachedHashes) = size(old(*uncachedHashes));
-        affirm return.0 === get(old(*uncached), idx);
-        affirm return.1 === get(old(*uncachedHashes), idx);
-        affirm forall j where j >= 0, j < size(old(*uncached)), j != idx: get(*uncached, j) === get(old(*uncached), j);
-        affirm forall j where j >= 0, j < size(old(*uncachedHashes)), j != idx: get(*uncachedHashes, j) === get(old(*uncachedHashes), j);
-    }]
-{
+        [{
+            affirm size(*uncached) = size(*uncachedHashes);
+            affirm idx >= 0;
+            affirm idx < size(*uncached);
+        }]
+        [{
+            affirm size(*uncached) = size(old(*uncached));
+            affirm size(*uncachedHashes) = size(old(*uncachedHashes));
+            affirm return.0 === get(old(*uncached), idx);
+            affirm return.1 === get(old(*uncachedHashes), idx);
+            affirm forall j where j >= 0, j < size(old(*uncached)), j
+                != idx: get(*uncached, j) === get(old(*uncached), j);
+            affirm forall j where j >= 0, j < size(old(*uncachedHashes)), j
+                != idx: get(*uncachedHashes, j) === get(old(*uncachedHashes), j);
+        }]
+    {
     fr = takeEncodedFrame(uncached, idx);
     fh = takeStringAt(uncachedHashes, idx);
     return (fr, fh);
@@ -482,14 +540,14 @@ fn buildBatchSlice(
     ordinals: &List<Int>
 ) -> (List<EncodedFrame>, List<String>)
     writes(uncached, uncachedHashes)
-    [{ affirm size(*uncached) = size(*uncachedHashes); }]
-    [{
-        affirm size(*uncached) = size(old(*uncached));
-        affirm size(*uncachedHashes) = size(old(*uncachedHashes));
-        affirm size(return.0) = size(return.1);
-        affirm size(return.0) <= size(ordinals);
-    }]
-{
+        [{ affirm size(*uncached) = size(*uncachedHashes); }]
+        [{
+            affirm size(*uncached) = size(old(*uncached));
+            affirm size(*uncachedHashes) = size(old(*uncachedHashes));
+            affirm size(return.0) = size(return.1);
+            affirm size(return.0) <= size(ordinals);
+        }]
+    {
     nOrds = size(ordinals);
     let subF: List<EncodedFrame> = List::withCapacity(nOrds);
     let subH: List<String> = List::withCapacity(nOrds);
@@ -585,7 +643,7 @@ fn runValidatorSerialBatches(
     observeLogical: Bool
 ) -> (ReconcileResult, List<List<String>>)
     [{ affirm size(uncachedIn) = size(uncachedHashesIn); }]
-    [{ }]
+    [{}]
 ~ {
     uncached = uncachedIn;
     uncachedHashes = uncachedHashesIn;
@@ -624,7 +682,7 @@ fn runValidatorPoolBatches(
     workers: Int
 ) -> (ReconcileResult, List<List<String>>)
     [{ affirm size(uncachedIn) = size(uncachedHashesIn); }]
-    [{ }]
+    [{}]
 ~ {
     uncached = uncachedIn;
     uncachedHashes = uncachedHashesIn;
@@ -770,36 +828,49 @@ ghost struct CachePartitionModel {
 };
 
 impl CachePartitionModel {
-    ghost fn empty() -> Self [{ }] [{
-        affirm return.hitCount = 0;
-        affirm size(return.isCachedHit) = 0;
-        affirm size(return.uncachedOrigin) = 0;
-    }] {
+    ghost fn empty() -> Self
+        [{}]
+        [{
+            affirm return.hitCount = 0;
+            affirm size(return.isCachedHit) = 0;
+            affirm size(return.uncachedOrigin) = 0;
+        }]
+    {
         return Self { hitCount: 0, isCachedHit: [], uncachedOrigin: [] };
     };
 
-    ghost fn recordHit(self: Self) -> Self [{ }] [{
-        affirm return.hitCount = self.hitCount + 1;
-        affirm size(return.isCachedHit) = size(self.isCachedHit) + 1;
-        affirm get(return.isCachedHit, size(self.isCachedHit)) = true;
-        affirm size(return.uncachedOrigin) = size(self.uncachedOrigin);
-        affirm forall k in 0..size(self.isCachedHit): get(return.isCachedHit, k) = get(self.isCachedHit, k);
-        affirm forall u in 0..size(self.uncachedOrigin): get(return.uncachedOrigin, u) = get(self.uncachedOrigin, u);
-    }] {
+    ghost fn recordHit(self: Self) -> Self
+        [{}]
+        [{
+            affirm return.hitCount = self.hitCount + 1;
+            affirm size(return.isCachedHit) = size(self.isCachedHit) + 1;
+            affirm get(return.isCachedHit, size(self.isCachedHit)) = true;
+            affirm size(return.uncachedOrigin) = size(self.uncachedOrigin);
+            affirm forall k in 0..size(self.isCachedHit): get(return.isCachedHit, k)
+                = get(self.isCachedHit, k);
+            affirm forall u in 0..size(self.uncachedOrigin): get(return.uncachedOrigin, u)
+                = get(self.uncachedOrigin, u);
+        }]
+    {
         CachePartitionModel { hitCount: hc, isCachedHit: ch, uncachedOrigin: uo } = self;
         ch.push(true);
         return Self { hitCount: hc + 1, isCachedHit: ch, uncachedOrigin: uo };
     };
 
-    ghost fn recordMiss(self: Self, origIdx: Int) -> Self [{ }] [{
-        affirm return.hitCount = self.hitCount;
-        affirm size(return.isCachedHit) = size(self.isCachedHit) + 1;
-        affirm get(return.isCachedHit, size(self.isCachedHit)) = false;
-        affirm size(return.uncachedOrigin) = size(self.uncachedOrigin) + 1;
-        affirm get(return.uncachedOrigin, size(self.uncachedOrigin)) = origIdx;
-        affirm forall k in 0..size(self.isCachedHit): get(return.isCachedHit, k) = get(self.isCachedHit, k);
-        affirm forall u in 0..size(self.uncachedOrigin): get(return.uncachedOrigin, u) = get(self.uncachedOrigin, u);
-    }] {
+    ghost fn recordMiss(self: Self, origIdx: Int) -> Self
+        [{}]
+        [{
+            affirm return.hitCount = self.hitCount;
+            affirm size(return.isCachedHit) = size(self.isCachedHit) + 1;
+            affirm get(return.isCachedHit, size(self.isCachedHit)) = false;
+            affirm size(return.uncachedOrigin) = size(self.uncachedOrigin) + 1;
+            affirm get(return.uncachedOrigin, size(self.uncachedOrigin)) = origIdx;
+            affirm forall k in 0..size(self.isCachedHit): get(return.isCachedHit, k)
+                = get(self.isCachedHit, k);
+            affirm forall u in 0..size(self.uncachedOrigin): get(return.uncachedOrigin, u)
+                = get(self.uncachedOrigin, u);
+        }]
+    {
         CachePartitionModel { hitCount: hc, isCachedHit: ch, uncachedOrigin: uo } = self;
         ch.push(false);
         uo.push(origIdx);
@@ -808,7 +879,7 @@ impl CachePartitionModel {
 };
 
 fn isVerdictCacheHit(useCache: Bool, cacheDir: &String, verdictNs: &String, fh: &String) -> Bool
-    [{ }]
+    [{}]
     [{ affirm return => useCache; }]
 ~ {
     if !useCache { return false; };
@@ -861,7 +932,8 @@ fn runValidatorFramesDetailed(
             affirm !useCache => cModel.hitCount = 0;
             affirm forall u in 0..size(cModel.uncachedOrigin): get(cModel.uncachedOrigin, u) >= 0;
             affirm forall u in 0..size(cModel.uncachedOrigin): get(cModel.uncachedOrigin, u) < fi;
-            affirm forall u in 0..size(cModel.uncachedOrigin): get(cModel.isCachedHit, get(cModel.uncachedOrigin, u)) = false;
+            affirm forall u in 0..size(cModel.uncachedOrigin): get(cModel.isCachedHit, get(cModel.uncachedOrigin, u))
+                = false;
         }]
         shrinks nf - fi
     {
@@ -1088,7 +1160,7 @@ fn runValidatorSerialViews<'a>(
 };
 
 fn lptFrameViewOrder<'a>(encoded: Str<'a>, spans: &List<EncodedFrameSpan>, uncachedIdx: &List<Int>) -> BatchPermOrder
-    [{ }]
+    [{}]
     [{ affirm size(return.order) = size(uncachedIdx); }]
 ~ {
     total = size(uncachedIdx);
@@ -1096,7 +1168,12 @@ fn lptFrameViewOrder<'a>(encoded: Str<'a>, spans: &List<EncodedFrameSpan>, uncac
     let sizes: List<Int> = List::withCapacity(total);
     i = 0;
     while i < total
-        [{ affirm i >= 0; affirm i <= total; affirm total = size(uncachedIdx); affirm size(sizes) = i; }]
+        [{
+            affirm i >= 0;
+            affirm i <= total;
+            affirm total = size(uncachedIdx);
+            affirm size(sizes) = i;
+        }]
         shrinks total - i
     {
         fIdx = get(uncachedIdx, i);
@@ -1120,18 +1197,19 @@ fn takeFrameViewAndHash<'a>(
     ord: Int
 ) -> (EncodedFrame, String)
     writes(hashes)
-    [{
-        affirm size(indices) = size(*hashes);
-        affirm ord >= 0;
-        affirm ord < size(indices);
-        affirm get(indices, ord) >= 0;
-        affirm get(indices, ord) < size(spans);
-    }]
-    [{
-        affirm size(*hashes) = size(old(*hashes));
-        affirm return.1 === get(old(*hashes), ord);
-        affirm forall j where j >= 0, j < size(old(*hashes)), j != ord: get(*hashes, j) === get(old(*hashes), j);
-    }]
+        [{
+            affirm size(indices) = size(*hashes);
+            affirm ord >= 0;
+            affirm ord < size(indices);
+            affirm get(indices, ord) >= 0;
+            affirm get(indices, ord) < size(spans);
+        }]
+        [{
+            affirm size(*hashes) = size(old(*hashes));
+            affirm return.1 === get(old(*hashes), ord);
+            affirm forall j where j >= 0, j < size(old(*hashes)), j
+                != ord: get(*hashes, j) === get(old(*hashes), j);
+        }]
 ~ {
     fi = get(indices, ord);
     fv = get(spans, fi).view(encoded);
@@ -1149,12 +1227,12 @@ fn buildBatchSliceViews<'a>(
     ordinals: &List<Int>
 ) -> (List<EncodedFrame>, List<String>)
     writes(hashes)
-    [{ affirm size(indices) = size(*hashes); }]
-    [{
-        affirm size(*hashes) = size(old(*hashes));
-        affirm size(return.0) = size(return.1);
-        affirm size(return.0) <= size(ordinals);
-    }]
+        [{ affirm size(indices) = size(*hashes); }]
+        [{
+            affirm size(*hashes) = size(old(*hashes));
+            affirm size(return.0) = size(return.1);
+            affirm size(return.0) <= size(ordinals);
+        }]
 ~ {
     n = size(ordinals);
     let frames: List<EncodedFrame> = List::withCapacity(n);
@@ -1197,7 +1275,7 @@ fn runValidatorPoolViews<'a>(
     workers: Int
 ) -> (ReconcileResult, List<List<String>>)
     [{ affirm size(indices) = size(hashesIn); }]
-    [{ }]
+    [{}]
 ~ {
     hashes = hashesIn;
     n = size(batches);
@@ -1271,7 +1349,8 @@ fn runValidatorFrameViews<'a>(
             affirm !useCache => cModel.hitCount = 0;
             affirm forall u in 0..size(cModel.uncachedOrigin): get(cModel.uncachedOrigin, u) >= 0;
             affirm forall u in 0..size(cModel.uncachedOrigin): get(cModel.uncachedOrigin, u) < ki;
-            affirm forall u in 0..size(cModel.uncachedOrigin): get(cModel.isCachedHit, get(cModel.uncachedOrigin, u)) = false;
+            affirm forall u in 0..size(cModel.uncachedOrigin): get(cModel.isCachedHit, get(cModel.uncachedOrigin, u))
+                = false;
         }]
         shrinks nk - ki
     {

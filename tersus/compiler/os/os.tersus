@@ -1,6 +1,32 @@
 import std::cell { Cell, RefCell };
-import std::core::types { Option };
 import std::core::storage { listByteFillFrom, listByteSlicePtr, listSubSlice };
+import std::core::types { Option };
+import std::env { var, currentDir, currentExe };
+import std::fs::fs;
+import std::fs::fs { FileType, Metadata, OpenOptions };
+import std::io::io { IoErrorKind, Read, SeekFrom, readAll, writeStr };
+import std::os::linux { Memfd, raiseStackLimit };
+import std::process {
+    Command,
+    ExitStatus,
+    Stdio,
+    pollPipeEvents,
+    setFdNonblocking,
+    waitPid,
+    writeFdChunk
+};
+import std::sys::alloc { systemTrimHeap };
+import std::sys::linux {
+    errAgain,
+    errIntr,
+    pageAlloc,
+    pageFree,
+    sysClose,
+    sysFutexWait,
+    sysFutexWakeOne,
+    sysRead,
+    sysStat
+};
 import std::sys::mem {
     memCopy, rtLoadWord, slotFeUnitFn, slotEmUnitFn,
     threadModeLinux, threadModeInprocWorker, threadModeOneShotF0, threadModeOneShotE0,
@@ -11,16 +37,14 @@ import std::sys::mem {
     ioCtxStateIdle, ioCtxStateReq, ioCtxStateResp, ioCtxStateStop,
     ioCtxStateInit, ioCtxStateExited, ioCtxStateBusy, ioCtxStateOneShot
 };
-import std::sys::alloc { systemTrimHeap };
-import std::sys::linux { errAgain, errIntr, pageAlloc, pageFree, sysClose, sysFutexWait, sysFutexWakeOne, sysRead, sysStat };
-import std::sys::sha256 { Sha256State, sha256FinalHexWith, sha256Init, sha256UpdateByteWith, sha256UpdateRawWith };
-import std::io::io { IoErrorKind, Read, SeekFrom, readAll, writeStr };
-import std::fs::fs;
-import std::fs::fs { FileType, Metadata, OpenOptions };
-import std::env { var, currentDir, currentExe };
+import std::sys::sha256 {
+    Sha256State,
+    sha256FinalHexWith,
+    sha256Init,
+    sha256UpdateByteWith,
+    sha256UpdateRawWith
+};
 import std::time { Instant };
-import std::os::linux { Memfd, raiseStackLimit };
-import std::process { Command, ExitStatus, Stdio, pollPipeEvents, setFdNonblocking, waitPid, writeFdChunk };
 
 struct MaybeString { pub ok: Bool, pub value: String };
 impl Clone for MaybeString { };
@@ -36,9 +60,11 @@ impl Clone for ExecOut { };
 
 struct StatusOut { pub ok: Bool, pub refused: Bool, pub error: String, pub value: String };
 impl Clone for StatusOut { };
-fn statusOk(val: String) -> StatusOut [{ }] [{ affirm return.ok = true; affirm size(return.value.bytes) = size(val.bytes); }] ~ { return StatusOut { refused: false, ok: true, error: String::new(), value: val }; };
-fn statusRefused(msg: String) -> StatusOut [{ }] [{ affirm return.ok = false; }] ~ { return StatusOut { refused: true, ok: false, error: msg, value: String::new() }; };
-fn statusErr(msg: String) -> StatusOut [{ }] [{ affirm return.ok = false; }] ~ { return StatusOut { refused: false, ok: false, error: msg, value: String::new() }; };
+fn statusOk(val: String) -> StatusOut
+    [{}]
+    [{ affirm return.ok = true; affirm size(return.value.bytes) = size(val.bytes); }] ~ { return StatusOut { refused: false, ok: true, error: String::new(), value: val }; };
+fn statusRefused(msg: String) -> StatusOut [{}] [{ affirm return.ok = false; }] ~ { return StatusOut { refused: true, ok: false, error: msg, value: String::new() }; };
+fn statusErr(msg: String) -> StatusOut [{}] [{ affirm return.ok = false; }] ~ { return StatusOut { refused: false, ok: false, error: msg, value: String::new() }; };
 
 @notSend
 struct Worker {
@@ -137,7 +163,7 @@ impl Drop for Worker {
 
 struct DirListing { pub ok: Bool, pub dirs: List<String>, pub files: List<String> };
 impl Clone for DirListing { };
-fn bufToString(buf: Int, len: Int) -> String [{ affirm len >= 0; }] [{ }] ~ {
+fn bufToString(buf: Int, len: Int) -> String [{ affirm len >= 0; }] [{}] ~ {
     let bs: List<Byte> = List::withCapacity(len);
     for i in 0..len {
         bs.push(intrinsic::rawLoadByte(buf + i));
@@ -149,7 +175,10 @@ fn splitLines(text: &String) -> List<String> ~ {
     n = size(&text.bytes);
     start = 0;
     i = 0;
-    while i < n [{ affirm i >= 0; affirm i <= n; affirm start >= 0; affirm start <= i; }] shrinks n - i {
+    while i < n
+        [{ affirm i >= 0; affirm i <= n; affirm start >= 0; affirm start <= i; }]
+        shrinks n - i
+    {
         if toInt(get(&text.bytes, i)) = 10 {
             out.push(text.slice(start, i));
             start = i + 1;
@@ -182,11 +211,17 @@ fn countNewlines(text: &String) -> Int ~ {
 fn trimAsciiStr<'a>(s: Str<'a>) -> Str<'a> from s ~ {
     n = s.bytes.len;
     a = 0;
-    while a < n && toInt(s.get(a)) <= 32 [{ affirm a >= 0; affirm a <= n; affirm n = s.bytes.len; }] shrinks n - a {
+    while a < n && toInt(s.get(a)) <= 32
+        [{ affirm a >= 0; affirm a <= n; affirm n = s.bytes.len; }]
+        shrinks n - a
+    {
         a = a + 1;
     };
     b = n;
-    while b > a && toInt(s.get(b - 1)) <= 32 [{ affirm b >= a; affirm b <= n; affirm n = s.bytes.len; }] shrinks b - a {
+    while b > a && toInt(s.get(b - 1)) <= 32
+        [{ affirm b >= a; affirm b <= n; affirm n = s.bytes.len; }]
+        shrinks b - a
+    {
         b = b - 1;
     };
     return s.sub(a, b);
@@ -262,7 +297,10 @@ fn dirName(path: &String) -> String ~ {
     n = size(&path.bytes);
     if n = 0 { return String::fromStr("."); };
     end = n;
-    while end > 1 && toInt(get(&path.bytes, end - 1)) = 47 [{ affirm end >= 1; affirm end <= n; }] shrinks end - 1 {
+    while end > 1 && toInt(get(&path.bytes, end - 1)) = 47
+        [{ affirm end >= 1; affirm end <= n; }]
+        shrinks end - 1
+    {
         end = end - 1;
     };
     i = end;
@@ -279,7 +317,10 @@ fn baseName(path: &String) -> String ~ {
     n = size(&path.bytes);
     if n = 0 { return String::new(); };
     end = n;
-    while end > 1 && toInt(get(&path.bytes, end - 1)) = 47 [{ affirm end >= 1; affirm end <= n; }] shrinks end - 1 {
+    while end > 1 && toInt(get(&path.bytes, end - 1)) = 47
+        [{ affirm end >= 1; affirm end <= n; }]
+        shrinks end - 1
+    {
         end = end - 1;
     };
     i = end;
@@ -298,11 +339,17 @@ fn normalizePath(path: &String) -> String ~ {
     let parts: List<String> = [];
     i = 0;
     while i < n [{ affirm i >= 0; affirm i <= n; }] ~ {
-        while i < n && toInt(get(&path.bytes, i)) = 47 [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
+        while i < n && toInt(get(&path.bytes, i)) = 47
+            [{ affirm i >= 0; affirm i <= n; }]
+            shrinks n - i
+        {
             i = i + 1;
         };
         start = i;
-        while i < n && toInt(get(&path.bytes, i)) != 47 [{ affirm i >= start; affirm i <= n; }] shrinks n - i {
+        while i < n && toInt(get(&path.bytes, i)) != 47
+            [{ affirm i >= start; affirm i <= n; }]
+            shrinks n - i
+        {
             i = i + 1;
         };
         if i > start {
@@ -459,8 +506,13 @@ fn writeFileAtomic(path: &String, data: &String, mode: Int) -> Bool ~ {
     return fs::writeAtomic(path.asStr(), &data.bytes, mode) is Result::Ok;
 };
 fn allocSha256Scratch() -> (Addr<Byte>, ghost Block<Byte>)
-    [{ }]
-    [{ affirm base(return.1) = return.0; affirm whole(return.1); affirm cap(return.1) = 1088; affirm count(return.1) = 0; }]
+    [{}]
+    [{
+        affirm base(return.1) = return.0;
+        affirm whole(return.1);
+        affirm cap(return.1) = 1088;
+        affirm count(return.1) = 0;
+    }]
 {
     return Addr::alloc(1088);
 };
@@ -473,7 +525,17 @@ fn sha256Str<'a>(data: Str<'a>) -> String ~ {
     st = sha256Init();
     n = data.bytes.len;
     i = 0;
-    while i < n [{ affirm i >= 0; affirm i <= n; affirm n = data.bytes.len; affirm st.bufLen >= 0; affirm st.bufLen < 64; affirm st.totalBytes >= 0; }] shrinks n - i {
+    while i < n
+        [{
+            affirm i >= 0;
+            affirm i <= n;
+            affirm n = data.bytes.len;
+            affirm st.bufLen >= 0;
+            affirm st.bufLen < 64;
+            affirm st.totalBytes >= 0;
+        }]
+        shrinks n - i
+    {
         st = sha256UpdateByteWith(st, data.get(i), blockAddr, schedAddr);
         i = i + 1;
     };
@@ -739,13 +801,15 @@ fn removeTree(path: &String, depth: Int) -> Bool ~ {
     if !isDir(path) { return true; };
     return fs::removeDirAllBounded(path.asStr(), depth) is Result::Ok;
 };
-fn isMetaDir(m: &Metadata) -> Bool [{ }] [{ }] { return m.fileType is FileType::Directory; };
-fn isMetaFile(m: &Metadata) -> Bool [{ }] [{ }] { return m.fileType is FileType::File; };
-fn isMetaSymlink(m: &Metadata) -> Bool [{ }] [{ }] { return m.fileType is FileType::Symlink; };
-fn isEntryDir(ft: FileType) -> Bool [{ }] [{ }] { return ft is FileType::Directory; };
-fn isEntrySymlink(ft: FileType) -> Bool [{ }] [{ }] { return ft is FileType::Symlink; };
+fn isMetaDir(m: &Metadata) -> Bool [{}] [{}] { return m.fileType is FileType::Directory; };
+fn isMetaFile(m: &Metadata) -> Bool [{}] [{}] { return m.fileType is FileType::File; };
+fn isMetaSymlink(m: &Metadata) -> Bool [{}] [{}] { return m.fileType is FileType::Symlink; };
+fn isEntryDir(ft: FileType) -> Bool [{}] [{}] { return ft is FileType::Directory; };
+fn isEntrySymlink(ft: FileType) -> Bool [{}] [{}] { return ft is FileType::Symlink; };
 
-fn fillBytesFromFd(bs: List<Byte>, fd: Int, maxBytes: Int) -> (List<Byte>, Int) [{ affirm maxBytes >= 0; }] [{ }] ~ {
+fn fillBytesFromFd(bs: List<Byte>, fd: Int, maxBytes: Int) -> (List<Byte>, Int)
+    [{ affirm maxBytes >= 0; }]
+    [{}] ~ {
     return listByteFillFrom(bs, maxBytes, move fn(self, ptr: Int, cap: Int) -> Int ~ => if cap <= 0 { 0 } else { sysRead(fd, ptr, cap) });
 };
 
@@ -753,7 +817,7 @@ fn readLineBlocking(fd: Int, cap: Int) -> MaybeString ~ {
     let bs: List<Byte> = [];
     going = true;
     ok = false;
-    while going && size(&bs) < cap [{ }] ~ {
+    while going && size(&bs) < cap [{}] ~ {
         (bs2, got) = fillBytesFromFd(bs, fd, 1);
         bs = bs2;
         if got = 1 && size(&bs) > 0 {
@@ -783,7 +847,7 @@ fn failedWorker() -> Worker ~ {
     };
 };
 
-fn inprocDummyEntry(x: Int) -> Int [{ }] [{ }] {
+fn inprocDummyEntry(x: Int) -> Int [{}] [{}] {
     return x;
 };
 
@@ -832,7 +896,7 @@ fn startInprocWorker(exe: &String, unitFn: Int) -> Worker ~ {
         return failedWorker();
     };
     st = intrinsic::atomicLoad32(stateAddr, 1);
-    while st = ioCtxStateInit() [{ }] ~ {
+    while st = ioCtxStateInit() [{}] ~ {
         dw = sysFutexWait(stateAddr, ioCtxStateInit());
         st = intrinsic::atomicLoad32(stateAddr, 1);
     };
@@ -1027,7 +1091,7 @@ fn callInprocWorkerRaw(w: &Worker, reqBytes: &String) -> ExecOut ~ {
     dReq = intrinsic::atomicStore32(stateAddr, ioCtxStateReq(), 2);
     dWk = sysFutexWakeOne(stateAddr);
     st = intrinsic::atomicLoad32(stateAddr, 1);
-    while st = ioCtxStateReq() [{ }] ~ {
+    while st = ioCtxStateReq() [{}] ~ {
         dWt = sysFutexWait(stateAddr, ioCtxStateReq());
         st = intrinsic::atomicLoad32(stateAddr, 1);
     };

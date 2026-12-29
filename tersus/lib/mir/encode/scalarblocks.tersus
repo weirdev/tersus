@@ -1,22 +1,54 @@
-import mir::full::records { EnvEntry, splitNodeRef };
-import data::reader::reader { nodeRefs };
-import data::intrinsics::intrinsics { AstPrim };
 import std::core::types { Option };
 import std::map::map { HashMap };
 import std::set::set { HashSet };
+
 import data::ast::ast { AstNode, AstValidation, AstBuiltin, AstValue };
-import data::codec::codec { dynTypeTag,  Token, IntKind, intKindBits, intKindSigned, intKindSuffix, intKindFromWire, intKindMinDecimal, intKindMaxDecimal, intKindMaxPlusOneDecimal, decimalCmp, FloatKind, floatKindBits, floatKindFromWire, floatKindIsRaw, floatKindWire };
-import data::meta::meta { FnKind, Span };
+import data::codec::codec {
+    dynTypeTag,
+    Token,
+    IntKind,
+    intKindBits,
+    intKindSigned,
+    intKindSuffix,
+    intKindFromWire,
+    intKindMinDecimal,
+    intKindMaxDecimal,
+    intKindMaxPlusOneDecimal,
+    decimalCmp,
+    FloatKind,
+    floatKindBits,
+    floatKindFromWire,
+    floatKindIsRaw,
+    floatKindWire
+};
 import data::defs::defs { defImplNameForCheckNameMap };
+import data::intrinsics::intrinsics { AstPrim };
+import data::meta::meta { FnKind, Span };
+import data::reader::reader { nodeRefs };
 import data::validator::validator {
     ExecutionEnd, ExecutionStep, LocalBindingPair, ValidatorBuiltin, ValidatorContext, ValidatorFn, ValueRef,
     emptyValidatorContext, fnBuiltin, fnSymbol, isBuiltinFn, isComparisonBuiltin, wireMaxScopeDepth
 };
-import mir::full::full { FullBlock, FullFunction, FullProgram };
-import mir::full::tokens { integerAt, intToken, isRefAt, operandEnd, quotedAt, sliceTokens, textAt, textStrAt, typeEnd, word, wordIs };
-import mir::pack::proofs { PackTerm, ghostValidationAt };
-import mir::analysis::rows { blockTermLine, parseCallTerm, parseRefSteps, termSuccessors };
+
+import mir::analysis::fninfo {
+    FnInfo,
+    FnTable,
+    LoopInfo,
+    SplitEnv,
+    StorageInfo,
+    buildFnTable,
+    buildFnTableWithSelected,
+    isModelBoxName,
+    isModelSequenceName,
+    isModelSliceName,
+    maxLocalLimit,
+    parseFnInfo,
+    protocolStorageOf,
+    splitEnvOf
+};
 import mir::analysis::liveness { LocalBlockLiveness };
+import mir::analysis::rows { blockTermLine, parseCallTerm, parseRefSteps, termSuccessors };
+import mir::analysis::types { TypeDeclInfo, TypeTable, baseNameOf, buildTypeTable };
 import mir::encode::analysis {
     aliasingOfWithConflicted, candidateModelled, candidatePlaces,
     definitelyAssigned, intListHas, invariantParents, loopRegions, mutRefParamFnsOf,
@@ -54,12 +86,69 @@ import mir::encode::references {
     finishCallEffects, reassignedParamsWith, returnContractEnv
 };
 import mir::encode::sequence { applyStep };
-import mir::encode::types { ProgramEnv, buildGenericStructParams, buildInstanceTargets, buildSharedEnvData, buildStubBlanketSpecs, lookupInvariantClauses, splitEnvHas };
-import mir::instances::names { instanceNameAt, renderCopyType };
+import mir::encode::types {
+    ProgramEnv,
+    buildGenericStructParams,
+    buildInstanceTargets,
+    buildSharedEnvData,
+    buildStubBlanketSpecs,
+    lookupInvariantClauses,
+    splitEnvHas
+};
 import mir::encode::variants { variantPredicate };
-import mir::encode::wire { ArenaStepsResult, BuildState, EncBlock, EncStep, LambdaInfo, ProofRule, RefResult, SourceMark, StepsResult, ValidatorSymbol, applyBuiltinStep, applySymStep, assignStep, assumeStep, checkStep, contextWithApps, emptyBuildWithLocals, encStep, fresh, freshLocal, havocStep, internSymbol, literalBigInt, literalBool, literalFloat, literalInt, localRef, operandAt, serializeFunction, splitNameValue, splitTermView, splitValidationAt, termRef, trimRecipes };
-import mir::analysis::types { TypeDeclInfo, TypeTable, baseNameOf, buildTypeTable };
-import mir::analysis::fninfo { FnInfo, FnTable, LoopInfo, SplitEnv, StorageInfo, buildFnTable, buildFnTableWithSelected, isModelBoxName, isModelSequenceName, isModelSliceName, maxLocalLimit, parseFnInfo, protocolStorageOf, splitEnvOf };
+import mir::encode::wire {
+    ArenaStepsResult,
+    BuildState,
+    EncBlock,
+    EncStep,
+    LambdaInfo,
+    ProofRule,
+    RefResult,
+    SourceMark,
+    StepsResult,
+    ValidatorSymbol,
+    applyBuiltinStep,
+    applySymStep,
+    assignStep,
+    assumeStep,
+    checkStep,
+    contextWithApps,
+    emptyBuildWithLocals,
+    encStep,
+    fresh,
+    freshLocal,
+    havocStep,
+    internSymbol,
+    literalBigInt,
+    literalBool,
+    literalFloat,
+    literalInt,
+    localRef,
+    operandAt,
+    serializeFunction,
+    splitNameValue,
+    splitTermView,
+    splitValidationAt,
+    termRef,
+    trimRecipes
+};
+import mir::full::full { FullBlock, FullFunction, FullProgram };
+import mir::full::records { EnvEntry, splitNodeRef };
+import mir::full::tokens {
+    integerAt,
+    intToken,
+    isRefAt,
+    operandEnd,
+    quotedAt,
+    sliceTokens,
+    textAt,
+    textStrAt,
+    typeEnd,
+    word,
+    wordIs
+};
+import mir::instances::names { instanceNameAt, renderCopyType };
+import mir::pack::proofs { PackTerm, ghostValidationAt };
 fn blockWire(id: Int, steps: List<EncStep>, ending: ExecutionEnd) -> EncBlock ~ {
     return EncBlock { id: id, steps: steps, loopCheckNotes: [], sourceMarks: [], sourceStepLimit: 0, end: ending };
 };
@@ -575,7 +664,8 @@ fn atomicGhostStateSteps(
     if limit > size(&(*decl).structFields) { limit = size(&(*decl).structFields); };
     if limit < 1 { limit = 1; };
     i = 1;
-    while i < limit [{ affirm i >= 1; affirm i <= limit; affirm limit <= size((*decl).structFields); }] ~ {
+    while i < limit
+        [{ affirm i >= 1; affirm i <= limit; affirm limit <= size((*decl).structFields); }] ~ {
         fiName = &get((*decl).structFields, i).name;
         curAcc = atomicGhostCtxField(dest, srcRef, fiName, curAcc);
         i = i + 1;
@@ -1210,7 +1300,8 @@ fn scalarBranch(extra: List<AstNode>, id: Int, yes: Int, no: Int, condition: Ref
         trueValue: yesRef.refVal,
         falseValue: noRef.refVal,
     };
-    p4t15 = steps; p4t15.push(requirement); return BlockEncoding { ok: true, extra: extra, value: blockWire(id, p4t15, ending), state: noRef.state };
+    p4t15 = steps; p4t15.push(requirement);
+    return BlockEncoding { ok: true, extra: extra, value: blockWire(id, p4t15, ending), state: noRef.state };
 };
 fn loopIndexAt(info: &FnInfo, blockId: Int) -> Int ~ {
     for i in 0..size(&info.loops) {
@@ -1409,7 +1500,8 @@ fn blockDefinition(penv: &ProgramEnv, env: &SplitEnv, name: Int, proofId: Int, a
     assign = assignStep(local, termValue);
     state = saved.state;
     state.exports.insert(defName, [word(String::fromStr("copy")), intToken(local)]);
-    p4t16 = appendSteps(accSteps, &termSteps); p4t16.push(assign); return ArenaStepsResult { ok: true, extra: termExtra, steps: p4t16, state: state };
+    p4t16 = appendSteps(accSteps, &termSteps); p4t16.push(assign);
+    return ArenaStepsResult { ok: true, extra: termExtra, steps: p4t16, state: state };
 };
 fn scalarStatement(
     penv: &ProgramEnv,
@@ -1789,7 +1881,8 @@ fn appendScalarBlock(
         return ScalarBlocksAcc { ok: encodedFast.ok, extra: encodedFast.extra, blocks: p4t17f, state: encodedFast.state, nextSynthBlock: acc.nextSynthBlock };
     };
     encoded = scalarBlock(penv, ctx, fnInfo, termInfo, block, block.id, false, acc.extra, acc.state);
-    acc.blocks.push(encoded.value); p4t17 = mem::replace(&mut acc.blocks, []); return ScalarBlocksAcc { ok: encoded.ok, extra: encoded.extra, blocks: p4t17, state: encoded.state, nextSynthBlock: acc.nextSynthBlock };
+    acc.blocks.push(encoded.value); p4t17 = mem::replace(&mut acc.blocks, []);
+    return ScalarBlocksAcc { ok: encoded.ok, extra: encoded.extra, blocks: p4t17, state: encoded.state, nextSynthBlock: acc.nextSynthBlock };
 };
 fn isContainerConstant(row: &List<Token>, pos: Int) -> Bool ~ {
     return wordIs(row, pos, "const") && (wordIs(row, pos + 1, "list") || wordIs(row, pos + 1, "array"));

@@ -1,13 +1,83 @@
+import std::async::block { blockOn };
+import std::io { Cursor };
 import std::process { id };
 import std::sys::exit { rtEntryFinish };
-import std::io { Cursor };
+
+import compiler::backend { completeErasedInstancesProgram, isValidatorOnlyFnWithDefs };
+import compiler::bootstrap::toolchain { initToolchain };
+import compiler::os {
+    ExecOut,
+    Worker,
+    callE0Worker,
+    ensureDir,
+    execMemfd,
+    getCwd,
+    getEnv,
+    isFile,
+    joinPath,
+    monotonicMs,
+    readFileAll,
+    removeTree,
+    splitLines,
+    startWorker,
+    trimAscii,
+    writeFileMode
+};
 import data::ast::ast { AstName, AstNode, AstProof, AstProofs };
 import data::codec::codec { Token, pushIntDigits };
-import mir::abi::nativecalls { NativeMode, NativeParam, NativePass, NativeValueShape, nativeCallShape };
-import data::defs::defs { DefEntry, DefKind, FnTraitKind, LangItem, defBaseAttrArg, defBaseDef, defFlagsCovered, defFlagsFnKind, defFlagsGeneric, defFlagsGhost, defFlagsLangItem, defFlagsPackFull, defIdByName, defLocalInvariantGenRole, defNameByLangItem, emptyDefEntry, emptyLangItems, langItemCount, langItemFromTag, langItemRoleName, wireRoles };
-import data::intrinsics::intrinsics { MirIntrinsic, isGhostIntrinsic, mirIntrinsicFromWord, mirIntrinsicWord };
+import data::defs::defs {
+    DefEntry,
+    DefKind,
+    FnTraitKind,
+    LangItem,
+    defBaseAttrArg,
+    defBaseDef,
+    defFlagsCovered,
+    defFlagsFnKind,
+    defFlagsGeneric,
+    defFlagsGhost,
+    defFlagsLangItem,
+    defFlagsPackFull,
+    defIdByName,
+    defLocalInvariantGenRole,
+    defNameByLangItem,
+    emptyDefEntry,
+    emptyLangItems,
+    langItemCount,
+    langItemFromTag,
+    langItemRoleName,
+    wireRoles
+};
+import data::intrinsics::intrinsics {
+    MirIntrinsic,
+    isGhostIntrinsic,
+    mirIntrinsicFromWord,
+    mirIntrinsicWord
+};
 import data::meta::meta { FnKind, MirAttr, defaultFnMeta };
 import data::reader::reader { parseAstLines, tokenizeMir };
+import data::validator::validator { ExecutionStep, ValidatorBuiltin, ValueRef, isBuiltinFn };
+import mir::abi::nativecalls {
+    NativeMode,
+    NativeParam,
+    NativePass,
+    NativeValueShape,
+    nativeCallShape
+};
+import mir::analysis::fninfo {
+    emptyFnInfo,
+    emptyFnTable,
+    insertFnTable,
+    isSliceFromSeqFn,
+    isSliceGetFn,
+    ownSplitEnv,
+    protocolStorageOf
+};
+import mir::copies::worklist { makeCopiesWithPolicy };
+import mir::encode::proofs { proofUserFnCall };
+import mir::encode::sequencefacts { binaryProof };
+import mir::encode::types { ruleProgramEnv };
+import mir::encode::wire { emptyBuildWithLocals };
 import mir::full::full { FullFunction, FullProgram, FullRecord, fullAt, normalizeProjTypeWithSys };
 import mir::full::read { noFull, noFunction };
 import mir::full::records { EnvEntry };
@@ -15,22 +85,11 @@ import mir::full::tokens { namedBoxAt, textAt, textStrAt, tokenLine, wordIs };
 import mir::full::write { outputFull, writeFull };
 import mir::mono::mono { monomorphize };
 import mir::mono::types { monoBuildDropCtx, monoDropSlotTag, monoEraseGenerics };
-import mir::encode::types { ruleProgramEnv };
-import mir::copies::worklist { makeCopiesWithPolicy };
-import mir::reachability::prune { buildReachIndex, listImage, storageImagesWith };
-import mir::encode::wire { emptyBuildWithLocals };
-import mir::encode::proofs { proofUserFnCall };
-import mir::encode::sequencefacts { binaryProof };
+import mir::moves::moves { checkSpawns };
 import mir::opt::arith { isNonNegModelSlot };
+import mir::reachability::prune { buildReachIndex, listImage, storageImagesWith };
 import mir::reader::reader { Constant, MirBlock, Operand, Terminator, programAt };
 import mir::verify::verify { verifyProgram };
-import mir::moves::moves { checkSpawns };
-import compiler::backend { completeErasedInstancesProgram, isValidatorOnlyFnWithDefs };
-import data::validator::validator { ExecutionStep, ValidatorBuiltin, ValueRef, isBuiltinFn };
-import compiler::os { ExecOut, Worker, callE0Worker, ensureDir, execMemfd, getCwd, getEnv, isFile, joinPath, monotonicMs, readFileAll, removeTree, splitLines, startWorker, trimAscii, writeFileMode };
-import std::async::block { blockOn };
-import compiler::bootstrap::toolchain { initToolchain };
-import mir::analysis::fninfo { emptyFnInfo, emptyFnTable, insertFnTable, isSliceFromSeqFn, isSliceGetFn, ownSplitEnv, protocolStorageOf };
 
 fn replaceFirst(hay: &String, needle: &String, rep: &String) -> String ~ {
     hn = size(&hay.bytes);
@@ -1211,7 +1270,7 @@ fn testClosureOnceContractInstances(bin: &String) -> String ~ {
         "define hidden ptr @\"fn.pass<@boxed:636C6F737572656F6E636520666E20",
         "define hidden ptr @\"fn.pass<@boxed:636C6F737572656F6E636520666E6320",
         "define hidden ptr @\"fn.pass<@boxed:73656E64636C6F737572656F6E636520666E20",
-        "define hidden ptr @\"fn.pass<@boxed:73656E64636C6F737572656F6E636520666E6320"
+        "define hidden ptr @\"fn.pass<@boxed:73656E64636C6F737572656F6E636520666E6320",
     ];
     for key in &keys {
         if !ir.stdout.contains(key) { return "closure-once pass<T> specialization missing: ".concat(key); };
@@ -1264,7 +1323,7 @@ fn testLegacyNativeCalls(tool: &String, repo: &String) -> String ~ {
         "define hidden ptr @\"fn.head\"(ptr readonly nonnull dereferenceable(24) align 8 ",
         "define hidden i64 @\"fn.update\"(ptr noalias nonnull dereferenceable(8) align 8 ",
         "call i64 @\"fn.scalar\"(i64 1, i1 true)",
-        "call { ptr, i64, i64 } @\"fn.keepList\"({ ptr, i64, i64 } "
+        "call { ptr, i64, i64 } @\"fn.keepList\"({ ptr, i64, i64 } ",
     ];
     for header in &expected {
         if !ir.stdout.contains(header) { return "legacy ABI LLVM missing: ".concat(header); };
@@ -1479,7 +1538,12 @@ fn assumeRawLines(text: &String) -> String ~ {
     return out;
 };
 fn testUserAssumptions(binPath: &String, repo: &String, cacheDir: &String, workBase: &String) -> String ~ {
-    base = [String::fromStr("--repo-root"), clone(repo), String::fromStr("--cache-dir"), clone(cacheDir)];
+    base = [
+        String::fromStr("--repo-root"),
+        clone(repo),
+        String::fromStr("--cache-dir"),
+        clone(cacheDir),
+    ];
     rootSrc = String::fromStr("fn positive(n: Int) -> Int [{ }] [{ affirm return > 0; }] ~ {\n    if n > 0 { return n; };\n    assume false;\n    return 1;\n};\nx = positive(3);\nassume x = 3;\nreturn x;\n");
     rRoot = runAssumptions(binPath, clone(base), String::fromStr("-"), &rootSrc);
     if !rRoot.ok || rRoot.code != 0 || !rRoot.stdout.eqStr("line 3:5: assume\nline 7:1: assume\n") {

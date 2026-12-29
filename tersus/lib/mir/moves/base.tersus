@@ -1,20 +1,102 @@
 import std::core::types { Option };
 import std::map::map { HashMap, findEntryMap };
 import std::set::set { HashSet };
+
 import data::ast::ast { AstName, AstNode, AstProof, AstProofs, AstStatement, AstValidation };
 import data::codec::codec { Token, parseInt, isLifetimeParamName };
+import data::defs::defs {
+    DefEntry,
+    DefKind,
+    LangItem,
+    defByLangItem,
+    defFnIndexMap,
+    defTypeIndexMap,
+    defLocalInvariantGenRole,
+    defTraitIndexMap
+};
 import data::meta::meta { LocalKind };
-import data::defs::defs { DefEntry, DefKind, LangItem, defByLangItem, defFnIndexMap, defTypeIndexMap, defLocalInvariantGenRole, defTraitIndexMap };
+
+import mir::analysis::fninfo {
+    StorageInfo,
+    FnInfo,
+    FnTable,
+    LocalInfo,
+    buildFnTable,
+    fnTableIndex,
+    parseFnInfo,
+    parseNameList,
+    protocolStorageOf
+};
+import mir::analysis::types {
+    TypeTable,
+    FieldSpec,
+    buildTypeDeclarations,
+    parseFieldList,
+    baseNameOf,
+    typeKey,
+    listHasString
+};
+import mir::copies::keys { copyFind };
 import mir::full::full { FullProgram, FullRecord };
 import mir::full::records { keyOrder };
-import mir::full::tokens { textAt, textStrAt, wordIs, numberAt, isRefAt, isRefTag, sliceTokens, typeEnd, argEnd, namesEnd, unwrapRefTokens };
-import mir::instances::names { instanceNameAt };
+import mir::full::tokens {
+    textAt,
+    textStrAt,
+    wordIs,
+    numberAt,
+    isRefAt,
+    isRefTag,
+    sliceTokens,
+    typeEnd,
+    argEnd,
+    namesEnd,
+    unwrapRefTokens
+};
 import mir::instances::complete { instantiateFieldsAt };
-import mir::copies::keys { copyFind };
-import mir::analysis::fninfo { StorageInfo, FnInfo, FnTable, LocalInfo, buildFnTable, fnTableIndex, parseFnInfo, parseNameList, protocolStorageOf };
-import mir::analysis::types { TypeTable, FieldSpec, buildTypeDeclarations, parseFieldList, baseNameOf, typeKey, listHasString };
-import mir::moves::types { holdsPermissionReferences, isCopyType, isNonLinearGhostCopyGo, isNonLinearGhostType, linearParts, namedSeenKey, namedTypeArgTokensAt, singleAddrDerefInner, softenVariantFieldToks, tupleElementTypes, typeHasLifetimeTok };
-pub import mir::moves::types { parameterCopy, sequenceStorageElemOf, isHeapContainerFields, ownsHeap, holdsDrop, mayHoldReference, mayHoldUpdate, mayHoldNonSystemRegion, mayHoldThreadHandle, isCellOrPermType, isCellOrPermOrGuardType, mayHoldSharedLocalCell, CaptureTransferIssue, captureDefinitionEvidence, unresolvedCaptureType, captureTransferIssue, mayHoldNotSend, referenceFields, referenceQualifiers, referenceContentsBy, refFieldNamesUncached, pointeeTypes, mutableReferenceReferents, mayContainLinearGoWith, mayContainLinearGo, isDynRefMutOrBoxType, isGhostNamedBase, hasRuntimeLinearPart };
+import mir::instances::names { instanceNameAt };
+import mir::moves::types {
+    holdsPermissionReferences,
+    isCopyType,
+    isNonLinearGhostCopyGo,
+    isNonLinearGhostType,
+    linearParts,
+    namedSeenKey,
+    namedTypeArgTokensAt,
+    singleAddrDerefInner,
+    softenVariantFieldToks,
+    tupleElementTypes,
+    typeHasLifetimeTok
+};
+pub import mir::moves::types {
+    parameterCopy,
+    sequenceStorageElemOf,
+    isHeapContainerFields,
+    ownsHeap,
+    holdsDrop,
+    mayHoldReference,
+    mayHoldUpdate,
+    mayHoldNonSystemRegion,
+    mayHoldThreadHandle,
+    isCellOrPermType,
+    isCellOrPermOrGuardType,
+    mayHoldSharedLocalCell,
+    CaptureTransferIssue,
+    captureDefinitionEvidence,
+    unresolvedCaptureType,
+    captureTransferIssue,
+    mayHoldNotSend,
+    referenceFields,
+    referenceQualifiers,
+    referenceContentsBy,
+    refFieldNamesUncached,
+    pointeeTypes,
+    mutableReferenceReferents,
+    mayContainLinearGoWith,
+    mayContainLinearGo,
+    isDynRefMutOrBoxType,
+    isGhostNamedBase,
+    hasRuntimeLinearPart
+};
 
 enum Step {
     SField { owner: String, field: String },
@@ -34,7 +116,7 @@ fn samePos(a: &Pos, b: &Pos) -> Bool ~ {
     if !a.has { return true; };
     return a.line = b.line && a.col = b.col;
 };
-fn stepRank(s: &Step) -> Int [{ }] [{ }] {
+fn stepRank(s: &Step) -> Int [{}] [{}] {
     match s {
         Step::SField { owner: uo, field: uf } => { return 0; },
         Step::SElem { hasIdx: uh, idx: ui } => { return 1; },
@@ -43,7 +125,7 @@ fn stepRank(s: &Step) -> Int [{ }] [{ }] {
         Step::SDeref => { return 4; },
     };
 };
-fn enumBaseEndOf(s: &String) -> Int [{ }] [{ affirm return >= 0; affirm return <= size(s.bytes); }] {
+fn enumBaseEndOf(s: &String) -> Int [{}] [{ affirm return >= 0; affirm return <= size(s.bytes); }] {
     n = size(s.bytes);
     i = 0;
     while i < n [{ affirm i >= 0; affirm i <= n; affirm n = size(s.bytes); }] shrinks n - i {
@@ -53,7 +135,10 @@ fn enumBaseEndOf(s: &String) -> Int [{ }] [{ affirm return >= 0; affirm return <
     };
     return n;
 };
-fn variantTagStartOf(s: &String) -> Int [{ }] [{ affirm return >= 0; affirm return <= size(s.bytes); }] {
+fn variantTagStartOf(s: &String) -> Int
+    [{}]
+    [{ affirm return >= 0; affirm return <= size(s.bytes); }]
+{
     n = size(s.bytes);
     depth = 0;
     i = 0;
@@ -66,7 +151,7 @@ fn variantTagStartOf(s: &String) -> Int [{ }] [{ affirm return >= 0; affirm retu
     };
     return n;
 };
-fn sameVariantName(a: &String, b: &String) -> Bool [{ }] [{ }] {
+fn sameVariantName(a: &String, b: &String) -> Bool [{}] [{}] {
     if a = b { return true; };
     ta = variantTagStartOf(a);
     tb = variantTagStartOf(b);
@@ -78,13 +163,24 @@ fn sameVariantName(a: &String, b: &String) -> Bool [{ }] [{ }] {
     bb = enumBaseEndOf(b);
     if ba != bb { return false; };
     i = 0;
-    while i < ba [{ affirm i >= 0; affirm i <= ba; affirm ba <= size(a.bytes); affirm ba <= size(b.bytes); }] shrinks ba - i {
+    while i < ba
+        [{ affirm i >= 0; affirm i <= ba; affirm ba <= size(a.bytes); affirm ba <= size(b.bytes); }]
+        shrinks ba - i
+    {
         if get(&a.bytes, i) != get(&b.bytes, i) { return false; };
         i = i + 1;
     };
     rem = na - ta;
     j = 0;
-    while j < rem [{ affirm j >= 0; affirm j <= rem; affirm ta + rem <= size(a.bytes); affirm tb + rem <= size(b.bytes); }] shrinks rem - j {
+    while j < rem
+        [{
+            affirm j >= 0;
+            affirm j <= rem;
+            affirm ta + rem <= size(a.bytes);
+            affirm tb + rem <= size(b.bytes);
+        }]
+        shrinks rem - j
+    {
         if get(&a.bytes, ta + j) != get(&b.bytes, tb + j) { return false; };
         j = j + 1;
     };
@@ -99,7 +195,7 @@ fn canonicalFieldOwner(o: &String) -> String ~ {
     };
     return clone(*o);
 };
-fn sameStep(a: &Step, b: &Step) -> Bool [{ }] [{ }] {
+fn sameStep(a: &Step, b: &Step) -> Bool [{}] [{}] {
     match a {
         Step::SField { owner: oa, field: fa } => {
             match b {
@@ -128,7 +224,7 @@ fn sameStep(a: &Step, b: &Step) -> Bool [{ }] [{ }] {
         Step::SDeref => { return b is Step::SDeref; },
     };
 };
-fn decimalBefore(a: &String, b: &String) -> Bool [{ }] [{ }] {
+fn decimalBefore(a: &String, b: &String) -> Bool [{}] [{}] {
     if a = b { return false; };
     aNeg = a.startsWith("-");
     bNeg = b.startsWith("-");
@@ -151,7 +247,7 @@ fn decimalBefore(a: &String, b: &String) -> Bool [{ }] [{ }] {
     return false;
 };
 // Matches Haskell derived Ord Step: SField < SElem < STag < SSlot < SDeref, Nothing < Just.
-fn stepBefore(a: &Step, b: &Step) -> Bool [{ }] [{ }] {
+fn stepBefore(a: &Step, b: &Step) -> Bool [{}] [{}] {
     ra = stepRank(a);
     rb = stepRank(b);
     if ra != rb { return ra < rb; };
@@ -181,7 +277,7 @@ fn sameSteps(a: &List<Step>, b: &List<Step>) -> Bool ~ {
 fn samePlace(a: &Place, b: &Place) -> Bool ~ {
     return a.root = b.root && sameSteps(&a.steps, &b.steps);
 };
-fn placeBefore(a: &Place, b: &Place) -> Bool [{ }] [{ }] {
+fn placeBefore(a: &Place, b: &Place) -> Bool [{}] [{}] {
     if a.root != b.root { return a.root < b.root; };
     na = size(&a.steps);
     nb = size(&b.steps);
@@ -337,7 +433,7 @@ enum LinearPartKind { Value, Nominal, EnumPayload };
 impl Clone for LinearPartKind { };
 impl Copy for LinearPartKind { };
 impl Eq for LinearPartKind { };
-fn linearPartKindRank(k: LinearPartKind) -> Int [{ }] [{ }] {
+fn linearPartKindRank(k: LinearPartKind) -> Int [{}] [{}] {
     match k {
         LinearPartKind::Value => { return 0; },
         LinearPartKind::Nominal => { return 1; },
@@ -391,7 +487,8 @@ fn stepsHasElem(steps: &List<Step>) -> Bool ~ {
 };
 fn pushUniqueStr(xs: List<String>, s: String) -> List<String> ~ {
     if listHasString(&xs, &s) { return xs; };
-    xs.push(s); return xs;
+    xs.push(s);
+    return xs;
 };
 fn nubStrings(xs: &List<String>) -> List<String> ~ {
     out = [];
@@ -856,7 +953,7 @@ fn buildMoveProgram(program: &FullProgram) -> MoveProgram ~ {
         };
     };
     let lifetimeDecls: HashMap<String, LifetimeDecl> = HashMap::new();
-    while size(&ltWork) > 0 [{ }] ~ {
+    while size(&ltWork) > 0 [{}] ~ {
         curTy = clone(get(&ltWork, size(&ltWork) - 1));
         ltWork.pop();
         curInst = instanceNameAt(&curTy, 0);

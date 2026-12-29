@@ -131,7 +131,9 @@ class ProofHelperTest(unittest.TestCase):
         self.source.write_text(example.replace("c.set(2, 99)", "c.set(0, 99)", 1))
         result = self.explain("--budget", "deep")
         site = result["sites"][0]
-        self.assertEqual(site["line"], 12)
+        assertion = "affirm get(c, 0) = get(b, 0);"
+        assertion_line = example.count("\n", 0, example.index(assertion)) + 1
+        self.assertEqual(site["line"], assertion_line)
         hint = site["diagnostic"]["visit"]["explanation"]
         self.assertEqual(hint["kind"], "set_overwrites_read")
         self.assertEqual(hint["index"], 0)

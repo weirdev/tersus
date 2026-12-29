@@ -1,66 +1,102 @@
 import std::core::types { Option };
+
 import data::ast::ast { AstNode, AstValue, AstBuiltin, AstOptName, AstRel, AstValidation };
-import data::intrinsics::intrinsics { AstPrim, astPrimWord, astPrimCastTarget };
 import data::codec::codec { Token, IntKind, intKindMinDecimal, intKindMaxPlusOneDecimal };
+import data::intrinsics::intrinsics { AstPrim, astPrimWord, astPrimCastTarget };
 import data::validator::validator {
     ConstantKind, ExecutionStep, ForallTemplate, TemplateNode, TemplateNodeKind, ValInt, ValidatorBuiltin, ValidatorFn, ValidatorRelation, ValueRef, fnBuiltin, fnSymbol, isBuiltinFn
 };
-import mir::full::records { splitNodeRef, EnvEntry, entryAt };
-import mir::full::tokens { word, intToken, appendTokens, textAt };
-import mir::pack::proofs { PackTerm };
-import mir::encode::calls { indexInstances, proofCallFacts, proofCalleeAdmitted, proofSingleCalleePure, resolveProofCallee, resolveProofFnIndex, uniqueSuffixFn };
+
+import mir::analysis::fninfo {
+    SplitEnv,
+    fnTableContains,
+    fnTableIndex,
+    isBoxDerefFn,
+    isModelSequenceName,
+    isModelSliceName,
+    isSliceFromSeqFn,
+    isSliceGetFn,
+    isFnConstTokens,
+    lookupSplitOldLocal,
+    ownSplitEnv,
+    prependSplitEnv
+};
+import mir::analysis::types { baseNameOf };
+import mir::encode::calls {
+    indexInstances,
+    proofCallFacts,
+    proofCalleeAdmitted,
+    proofSingleCalleePure,
+    resolveProofCallee,
+    resolveProofFnIndex,
+    uniqueSuffixFn
+};
 import mir::encode::constants { constantValueTokens, sequenceConstant };
 import mir::encode::notes { maybeWithNote };
-import mir::encode::sequence { applyStep, arraySteps, firstSteps, popSteps, proofLastSteps, pushSteps, setSteps };
 import mir::encode::recipes { buildRecipe, instantiateRecipe, snapshotRecipe };
+import mir::encode::sequence {
+    applyStep,
+    arraySteps,
+    firstSteps,
+    popSteps,
+    proofLastSteps,
+    pushSteps,
+    setSteps
+};
 import mir::encode::sequencefacts {
     ProofBuiltin, proofBuiltin, normalizeProofRel, SequenceFact, PairSequenceFact, LambdaSequenceFact,
     constantSequenceFact, pairSequenceFact, lambdaSequenceFact
 };
 import mir::encode::specs { BuiltinSpec, builtinSpecForMode };
 import mir::encode::types { ProgramEnv, splitEnvLookup };
-import mir::encode::variants { assumeVariantPredSteps, variantFamily, variantPredicate, variantRequirement };
+import mir::encode::variants {
+    assumeVariantPredSteps,
+    variantFamily,
+    variantPredicate,
+    variantRequirement
+};
 import mir::encode::wire {
     ArenaStepsResult, BuildState, CtorFieldId, EncStep, ScalarRelShape, StepsResult, ValidatorSymbol,
     applyBuiltinStep, applySymStep, arraySizeSteps, checkStep, checkStepRel, encStep, encStepRel, encStepTag, expectedValidatorRel, fieldSymbol, freshLocal,
     havocStep, internSymbol, literalBigInt, literalInt, localRef,
     operandAt, prependCtorFields, scalarRelOfProof, splitConjuncts, splitImpliesParts, splitNameValue, splitTermItems, splitTermView, splitTransportNames, stripEncSteps, termRef, trimRecipes, validatorSymbol
 };
-import mir::analysis::types { baseNameOf };
-import mir::analysis::fninfo { SplitEnv, fnTableContains, fnTableIndex, isBoxDerefFn, isModelSequenceName, isModelSliceName, isSliceFromSeqFn, isSliceGetFn, isFnConstTokens, lookupSplitOldLocal, ownSplitEnv, prependSplitEnv };
+import mir::full::records { splitNodeRef, EnvEntry, entryAt };
+import mir::full::tokens { word, intToken, appendTokens, textAt };
+import mir::pack::proofs { PackTerm };
 
 struct ProofValue { pub ok: Bool, pub value: ValueRef, pub state: BuildState };
 struct ProofResult { pub ok: Bool, pub extra: List<AstNode>, pub steps: List<EncStep>, pub value: ValueRef, pub state: BuildState };
 struct ProofCheckResult { pub ok: Bool, pub extra: List<AstNode>, pub steps: List<EncStep>, pub value: EncStep, pub state: BuildState };
-fn unmodeledProof(extra: List<AstNode>, state: BuildState) -> ProofResult [{ }] [{
-    affirm return.ok === false;
-    affirm return.extra === extra;
-}] ~ {
+fn unmodeledProof(extra: List<AstNode>, state: BuildState) -> ProofResult
+    [{}]
+    [{ affirm return.ok === false; affirm return.extra === extra; }] ~ {
     return ProofResult { ok: false, extra: extra, steps: [], value: termRef(0), state: state };
 };
-fn unmodeledCheck(extra: List<AstNode>, state: BuildState) -> ProofCheckResult [{ }] [{
-    affirm return.ok === false;
-}] ~ {
+fn unmodeledCheck(extra: List<AstNode>, state: BuildState) -> ProofCheckResult
+    [{}]
+    [{ affirm return.ok === false; }] ~ {
     return ProofCheckResult { ok: false, extra: extra, steps: [], value: encStep(ExecutionStep::Unsupported), state: state };
 };
 fn proofValue(tokens: &List<Token>, state: BuildState) -> ProofValue ~ {
     value = operandAt(tokens, 0, size(tokens), state);
     return ProofValue { ok: value.ok, value: value.refVal, state: value.state };
 };
-fn atomOperandByName(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, key: &String, state: BuildState) -> ProofResult [{ }] [{
-    affirm return.ok === true => size(return.steps) = 0;
-    affirm return.ok === true => env.sharedIdx < 0 => entryAt(env.own, key) >= 0;
-    affirm return.extra === extra;
-}] ~ {
+fn atomOperandByName(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, key: &String, state: BuildState) -> ProofResult
+    [{}]
+    [{
+        affirm return.ok === true => size(return.steps) = 0;
+        affirm return.ok === true => env.sharedIdx < 0 => entryAt(env.own, key) >= 0;
+        affirm return.extra === extra;
+    }] ~ {
     lu = splitEnvLookup(&penv.sharedData, env, key);
     if !lu.found { return unmodeledProof(extra, state); };
     v = proofValue(&lu.value, state);
     return ProofResult { ok: v.ok, extra: extra, steps: [], value: v.value, state: v.state };
 };
-fn atomOperand(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, name: Int, state: BuildState) -> ProofResult [{ }] [{
-    affirm return.ok === true => size(return.steps) = 0;
-    affirm return.extra === extra;
-}] ~ {
+fn atomOperand(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, name: Int, state: BuildState) -> ProofResult
+    [{}]
+    [{ affirm return.ok === true => size(return.steps) = 0; affirm return.extra === extra; }] ~ {
     key = splitNameValue(&penv.baseArena, &extra, name);
     return atomOperandByName(penv, extra, env, &key, state);
 };
@@ -266,7 +302,8 @@ fn proofOperand(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, id: Int
         };
         requirement = variantRequirement(&name, object.value, object.state);
         reqStep = maybeWithNote(requirement.state.keepNotes, "value is ".concatString(&name), requirement.value);
-        object.steps.push(reqStep); p4t1 = mem::replace(&mut object.steps, []); return ProofResult { ok: true, extra: object.extra, steps: p4t1, value: object.value, state: requirement.state };
+        object.steps.push(reqStep); p4t1 = mem::replace(&mut object.steps, []);
+        return ProofResult { ok: true, extra: object.extra, steps: p4t1, value: object.value, state: requirement.state };
     };
     let biOpt: Option<ValidatorBuiltin> = Option::None;
     if symbol.value is AstBuiltin::Rel { biOpt = relationBuiltin((symbol.value as AstBuiltin::Rel).r); }
@@ -337,17 +374,23 @@ fn proofArg(penv: &ProgramEnv, env: &SplitEnv, id: Int, args: ProofArgs) -> Proo
     if !result.ok { return ProofArgs { ok: false, extra: result.extra, steps: [], values: [], state: result.state }; };
     steps = args.steps;
     for s in &result.steps { steps.push(clone(s)); };
-    args.values.push(result.value); p4t2 = mem::replace(&mut args.values, []); return ProofArgs { ok: true, extra: result.extra, steps: steps, values: p4t2, state: result.state };
+    args.values.push(result.value); p4t2 = mem::replace(&mut args.values, []);
+    return ProofArgs { ok: true, extra: result.extra, steps: steps, values: p4t2, state: result.state };
 };
 fn appendEncSteps(out: List<EncStep>, more: &List<EncStep>) -> List<EncStep> ~ {
     for s in more { out.push(clone(s)); };
     return out;
 };
-fn proofResolvedFnCall(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, callee: &String, ids: &List<Int>, state: BuildState) -> ProofResult [{ }] [{
-    affirm return.ok === true => proofCalleeAdmitted(penv, callee) === true;
-    affirm return.ok === true => proofSingleCalleePure(penv, validatorSymbol(penv.checkToImpl, callee)) === true;
-    affirm return.ok === true => fnTableIndex(penv.functions, callee) >= 0 => proofSingleCalleePure(penv, callee) === true;
-}] ~ {
+fn proofResolvedFnCall(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, callee: &String, ids: &List<Int>, state: BuildState) -> ProofResult
+    [{}]
+    [{
+        affirm return.ok === true => proofCalleeAdmitted(penv, callee) === true;
+        affirm return.ok === true
+            => proofSingleCalleePure(penv, validatorSymbol(penv.checkToImpl, callee)) === true;
+        affirm return.ok === true
+            => fnTableIndex(penv.functions, callee) >= 0
+            => proofSingleCalleePure(penv, callee) === true;
+    }] ~ {
     if !proofCalleeAdmitted(penv, callee) {
         fi0 = resolveProofFnIndex(penv, callee);
         isSel0 = fi0 >= 0 && fi0 < size(&penv.functions.items) && get(&penv.functions.items, fi0).isSelected;
@@ -391,7 +434,8 @@ struct ProofCtorFieldAcc { pub state: BuildState, pub added: List<CtorFieldId> }
 fn registerProofCtorField(ctorId: Int, field: &String, index: Int, acc: ProofCtorFieldAcc) -> ProofCtorFieldAcc ~ {
     stAcc = acc.state;
     frId = internSymbol(ValidatorSymbol::Field { name: field.asStr() }, &mut stAcc);
-    acc.added.push(CtorFieldId { ctor: ctorId, field: frId, index: index }); p4t4 = mem::replace(&mut acc.added, []); return ProofCtorFieldAcc {
+    acc.added.push(CtorFieldId { ctor: ctorId, field: frId, index: index }); p4t4 = mem::replace(&mut acc.added, []);
+    return ProofCtorFieldAcc {
         state: stAcc,
         added: p4t4
     };
@@ -425,7 +469,8 @@ fn proofCtor(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, nameId: In
         p4t5v = mem::replace(&mut evalArgs.steps, []);
         return ProofResult { ok: true, extra: evalArgs.extra, steps: p4t5v, value: localRef(local), state: vp.state };
     };
-    p4t5 = mem::replace(&mut evalArgs.steps, []); return ProofResult { ok: true, extra: evalArgs.extra, steps: p4t5, value: localRef(local), state: st };
+    p4t5 = mem::replace(&mut evalArgs.steps, []);
+    return ProofResult { ok: true, extra: evalArgs.extra, steps: p4t5, value: localRef(local), state: st };
 };
 fn floatBuiltinProofOp(op: AstPrim) -> Option<ValidatorBuiltin> ~ {
     if op is AstPrim::FloatIsNan { return Option::Some { value: ValidatorBuiltin::FloatIsNan }; };
@@ -455,10 +500,10 @@ fn proofBuiltinCall(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, b: 
     return finishApplication(args.extra, fnBuiltin(b), args.steps, args.values, args.state);
 };
 struct StaticSym { pub found: Bool, pub isGhost: Bool, pub name: Str<'static> };
-fn staticOpSym(name: Str<'static>) -> StaticSym [{ }] [{ }] {
+fn staticOpSym(name: Str<'static>) -> StaticSym [{}] [{}] {
     return StaticSym { found: true, isGhost: false, name: name };
 };
-fn staticGhostSym(name: Str<'static>) -> StaticSym [{ }] [{ }] {
+fn staticGhostSym(name: Str<'static>) -> StaticSym [{}] [{}] {
     return StaticSym { found: true, isGhost: true, name: name };
 };
 fn proofAccessorSymbol(op: AstPrim) -> StaticSym ~ {
@@ -607,11 +652,13 @@ fn appendAssumedSteps(out: List<EncStep>, prefix: &List<EncStep>, check: &EncSte
     };
     if check.step is ExecutionStep::RequireVariant {
         rv = check.step as ExecutionStep::RequireVariant;
-        p4t7 = out; p4t7.push(encStep(ExecutionStep::AssumeVariant { object: rv.object, family: rv.family, constructor: rv.constructor, matches: true })); return ProofAssumedSteps { ok: true, steps: p4t7 };
+        p4t7 = out; p4t7.push(encStep(ExecutionStep::AssumeVariant { object: rv.object, family: rv.family, constructor: rv.constructor, matches: true }));
+        return ProofAssumedSteps { ok: true, steps: p4t7 };
     };
     if check.step is ExecutionStep::Check {
         c = check.step as ExecutionStep::Check;
-        p4t8 = out; p4t8.push(encStep(ExecutionStep::Assume { relation: c.relation, left: c.left, right: c.right })); return ProofAssumedSteps { ok: true, steps: p4t8 };
+        p4t8 = out; p4t8.push(encStep(ExecutionStep::Assume { relation: c.relation, left: c.left, right: c.right }));
+        return ProofAssumedSteps { ok: true, steps: p4t8 };
     };
     return ProofAssumedSteps { ok: false, steps: out };
 };
@@ -651,7 +698,8 @@ fn builtinContractClause(penv: &ProgramEnv, env: &SplitEnv, clauseId: Int, assum
     };
     steps = acc.steps;
     for s in &checked.steps { steps.push(clone(s)); };
-    p4t9 = steps; p4t9.push(checked.value); return ArenaStepsResult { ok: true, extra: checked.extra, steps: p4t9, state: checked.state };
+    p4t9 = steps; p4t9.push(checked.value);
+    return ArenaStepsResult { ok: true, extra: checked.extra, steps: p4t9, state: checked.state };
 };
 fn builtinCallFacts<'a>(penv: &ProgramEnv, extra: List<AstNode>, opName: Str<'a>, refs: &List<ValueRef>, resultLocal: Int, state: BuildState) -> ArenaStepsResult ~ {
     if state.inlineDepth > 0 || state.inTemplate { return ArenaStepsResult { ok: true, extra: extra, steps: [], state: state }; };
@@ -728,14 +776,28 @@ fn emitConstantFact(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, fac
         offset = proofValue([word(String::fromStr("const")), word(String::fromStr("int")), intToken(0)], args.state);
         if !offset.ok { return ForallFactResult { matched: true, ok: false, extra: args.extra, steps: [], state: offset.state }; };
         dest = freshLocal(offset.state);
-        appArgs = [get(&args.values, 0), get(&args.values, 2), get(&args.values, 3), offset.value, get(&args.values, 1)];
-        args.steps.push(applyBuiltinStep(dest.id, fact.builtinOp, appArgs)); p4t10 = mem::replace(&mut args.steps, []); return ForallFactResult { matched: true, ok: true, extra: args.extra, steps: p4t10, state: dest.state };
+        appArgs = [
+            get(&args.values, 0),
+            get(&args.values, 2),
+            get(&args.values, 3),
+            offset.value,
+            get(&args.values, 1),
+        ];
+        args.steps.push(applyBuiltinStep(dest.id, fact.builtinOp, appArgs)); p4t10 = mem::replace(&mut args.steps, []);
+        return ForallFactResult { matched: true, ok: true, extra: args.extra, steps: p4t10, state: dest.state };
     };
     offset = proofArg(penv, env, fact.offset, args);
     if !offset.ok || size(&offset.values) != 5 { return ForallFactResult { matched: true, ok: false, extra: offset.extra, steps: [], state: offset.state }; };
     dest = freshLocal(offset.state);
-    appArgs = [get(&offset.values, 0), get(&offset.values, 2), get(&offset.values, 3), get(&offset.values, 4), get(&offset.values, 1)];
-    offset.steps.push(applyBuiltinStep(dest.id, fact.builtinOp, appArgs)); p4t11 = mem::replace(&mut offset.steps, []); return ForallFactResult { matched: true, ok: true, extra: offset.extra, steps: p4t11, state: dest.state };
+    appArgs = [
+        get(&offset.values, 0),
+        get(&offset.values, 2),
+        get(&offset.values, 3),
+        get(&offset.values, 4),
+        get(&offset.values, 1),
+    ];
+    offset.steps.push(applyBuiltinStep(dest.id, fact.builtinOp, appArgs)); p4t11 = mem::replace(&mut offset.steps, []);
+    return ForallFactResult { matched: true, ok: true, extra: offset.extra, steps: p4t11, state: dest.state };
 };
 fn factOffsetOperand(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, offset: Int, state: BuildState) -> ProofResult ~ {
     if offset >= 0 { return proofOperand(penv, extra, env, offset, state); };
@@ -794,7 +856,8 @@ fn emitPairFact(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, fact: &
     };
     dest = freshLocal(base.state);
     apply = applyBuiltinStep(dest.id, ValidatorBuiltin::ForallEqRange, [refA, refB, refLo, refHi, refBase]);
-    p4t14 = steps; p4t14.push(apply); return ForallFactResult { matched: true, ok: true, extra: base.extra, steps: p4t14, state: dest.state };
+    p4t14 = steps; p4t14.push(apply);
+    return ForallFactResult { matched: true, ok: true, extra: base.extra, steps: p4t14, state: dest.state };
 };
 fn forallFactSteps(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, index: &String, guards: &List<Int>, body: Int, state: BuildState) -> ForallFactResult ~ {
     allowModelSliceGet = !state.physical;
@@ -956,14 +1019,21 @@ fn finishApplication(extra: List<AstNode>, fnVal: ValidatorFn, steps: List<EncSt
     allocated = freshLocal(state);
     local = allocated.id;
     apply = applyStep(local, fnVal, args);
-    p4t15 = steps; p4t15.push(apply); return ProofResult { ok: true, extra: extra, steps: p4t15, value: localRef(local), state: allocated.state };
+    p4t15 = steps; p4t15.push(apply);
+    return ProofResult { ok: true, extra: extra, steps: p4t15, value: localRef(local), state: allocated.state };
 };
-fn proofCheck(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, id: Int, state: BuildState) -> ProofCheckResult [{ }] [{
-    affirm return.ok === true => encStepTag(return.value) >= 1;
-    affirm return.ok === true => encStepTag(return.value) <= 3;
-    affirm return.ok === true => scalarRelOfProof(penv.baseArena, extra, id).found === true => encStepTag(return.value) = 1;
-    affirm return.ok === true => scalarRelOfProof(penv.baseArena, extra, id).found === true => encStepRel(return.value) === expectedValidatorRel(scalarRelOfProof(penv.baseArena, extra, id).rel);
-}] ~ {
+fn proofCheck(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, id: Int, state: BuildState) -> ProofCheckResult
+    [{}]
+    [{
+        affirm return.ok === true => encStepTag(return.value) >= 1;
+        affirm return.ok === true => encStepTag(return.value) <= 3;
+        affirm return.ok === true
+            => scalarRelOfProof(penv.baseArena, extra, id).found === true
+            => encStepTag(return.value) = 1;
+        affirm return.ok === true
+            => scalarRelOfProof(penv.baseArena, extra, id).found === true
+            => encStepRel(return.value) === expectedValidatorRel(scalarRelOfProof(penv.baseArena, extra, id).rel);
+    }] ~ {
     sr = scalarRelOfProof(&penv.baseArena, &extra, id);
     if sr.found {
         left = proofOperand(penv, extra, env, sr.lhs, state);
@@ -1070,10 +1140,12 @@ fn checkImpliesPart(penv: &ProgramEnv, env: &SplitEnv, partId: Int, acc: ArenaSt
     steps.push(checked.value);
     return ArenaStepsResult { ok: true, extra: checked.extra, steps: steps, state: checked.state };
 };
-fn checkImplies(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, lhs: Int, rhs: Int, state: BuildState) -> ProofCheckResult [{ }] [{
-    affirm return.ok === true => return.value.step is ExecutionStep::Scoped;
-    affirm return.ok === true => encStepTag(return.value) = 3;
-}] ~ {
+fn checkImplies(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, lhs: Int, rhs: Int, state: BuildState) -> ProofCheckResult
+    [{}]
+    [{
+        affirm return.ok === true => return.value.step is ExecutionStep::Scoped;
+        affirm return.ok === true => encStepTag(return.value) = 3;
+    }] ~ {
     keep = size(&state.lambdas);
     imp = splitImpliesParts(&penv.baseArena, &extra, lhs, rhs);
     let prefix: ArenaStepsResult = ArenaStepsResult { ok: true, extra: extra, steps: [], state: state };
@@ -1090,10 +1162,12 @@ fn checkImplies(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, lhs: In
     d = trimRecipes(&mut acc.state, keep);
     return ProofCheckResult { ok: true, extra: acc.extra, steps: [], value: encStep(ExecutionStep::Scoped { steps: stripEncSteps(&acc.steps) }), state: acc.state };
 };
-fn checkForall(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, name: Int, guards: Int, body: Int, state: BuildState) -> ProofCheckResult [{ }] [{
-    affirm return.ok === true => return.value.step is ExecutionStep::Scoped;
-    affirm return.ok === true => encStepTag(return.value) = 3;
-}] ~ {
+fn checkForall(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, name: Int, guards: Int, body: Int, state: BuildState) -> ProofCheckResult
+    [{}]
+    [{
+        affirm return.ok === true => return.value.step is ExecutionStep::Scoped;
+        affirm return.ok === true => encStepTag(return.value) = 3;
+    }] ~ {
     keep = size(&state.lambdas);
     indexName = splitNameValue(&penv.baseArena, &extra, name);
     guardIds = splitTermItems(&penv.baseArena, &extra, guards);
