@@ -1,0 +1,1146 @@
+import std::core::types { Option };
+
+import data::ast::ast { AstArg, AstArgs, AstNode, AstWherePred, AstWherePreds };
+import data::codec::codec { Lifetime, Type };
+import elaborate::elaborate { newState };
+import elaborate::quantproof {
+    QuantOutcome,
+    drainQuantOutlives,
+    inferQuantBounds,
+    newQuantCtx,
+    proveQuantBound,
+    proveQuantBoundWith,
+    proveQuantBounds,
+    solveQuantObligations
+};
+import elaborate::state {
+    BoundInfo,
+    ConstEq,
+    ImplArgs,
+    ImplAssocConst,
+    ImplAssocType,
+    ProjEq,
+    QuantBoundInfo,
+    St,
+    StrPair,
+    Template,
+    TraitAssocConst,
+    TraitAssocType,
+    TraitSuper,
+    Ty,
+    TyKind,
+    TypeOutlivesBound,
+    addTyIn,
+    fnTy,
+    freshInterface,
+    freshLifetimeIn,
+    freshVar,
+    iParamIn,
+    isRigidLifetime,
+    isRigidLifetimeName,
+    kindOf,
+    lParamIn,
+    lRigidIn,
+    lScopedIn,
+    lStaticIn,
+    lifetimeOutlives,
+    namedTyIn,
+    resolve,
+    rigidLifetimeName,
+    setImplQuantBounds,
+    simpleTyIn,
+    sizeConstIn,
+    structGenericWith,
+    tupleTyIn,
+    tyMentionsRigid,
+    typeOutlives,
+    unify,
+    unifyArg
+};
+import elaborate::templates { templateBounds };
+import elaborate::wire { wireComplete };
+
+fn putN(st: &mut St, n: AstNode) -> Int writes(st) ~ {
+    id = size(&st.nodes);
+    st.nodes.push(n);
+    return id;
+};
+fn pr2Txt(s: Str<'_>) -> String ~ { return s.toString(); };
+fn tyParam(st: &mut St, name: Str<'_>) -> Int writes(st) ~ {
+    return addTyIn(st, Ty { kind: TyKind::Param, name: name.toString(), args: [], n: 0, flag: false, sizes: [], types: [] });
+};
+fn tyRefTo(st: &mut St, inner: Int, lt: Int) -> Int writes(st) ~ {
+    return addTyIn(st, Ty { kind: TyKind::Ref, name: String::new(), args: [inner, lt], n: 0, flag: false, sizes: [], types: [] });
+};
+fn tyProj(st: &mut St, selfTy: Int, tr: Str<'_>, trArgs: List<Int>, assoc: Str<'_>) -> Int writes(st) ~ {
+    let args: List<Int> = [selfTy];
+    for a in &trArgs { args.push(a); };
+    st.hasProjections = true;
+    return addTyIn(st, Ty { kind: TyKind::Proj, name: assoc.toString(), args: args, n: 0 - 1, flag: false, sizes: [String::fromInt(size(&trArgs))], types: [tr.toString()] });
+};
+fn outlivesWhere(st: &mut St, longer: Lifetime, shorter: Lifetime) -> Int writes(st) ~ {
+    l = putN(st, AstNode::Lifetime { value: longer });
+    r = putN(st, AstNode::Lifetime { value: shorter });
+    p = putN(st, AstNode::WherePred { value: AstWherePred::LifetimeOutlives { lhs: l, rhs: r } });
+    e = putN(st, AstNode::WherePreds { value: AstWherePreds::End });
+    return putN(st, AstNode::WherePreds { value: AstWherePreds::Cons { head: p, tail: e } });
+};
+fn addTrait(st: &mut St, name: Str<'_>, params: List<String>, assocs: List<String>) -> Int writes(st) ~ {
+    st.traits.insert(name.toString());
+    st.traitParams.insert(name.toString(), params);
+    st.traitFns.insert(name.toString(), []);
+    let defs: List<TraitAssocType> = [];
+    for a in &assocs { defs.push(TraitAssocType { name: clone(a), gatParams: [], boundsNode: 0 - 1, whereNode: 0 - 1, hasDefault: false, defaultTyNode: 0 - 1 }); };
+    if size(&defs) > 0 { st.traitAssocTypes.insert(name.toString(), defs); };
+    return 0;
+};
+// impl <spec> for <owner>, with Self's pattern, the trait's arguments and bounds on its own parameters
+fn addImpl(st: &mut St, tr: Str<'_>, spec: Str<'_>, owner: Str<'_>, pat: Int, args: List<Int>, bounds: List<BoundInfo>) -> Int writes(st) ~ {
+    st.impls.insert((spec.toString(), owner.toString()));
+    st.implArgs.insert((spec.toString(), owner.toString()), ImplArgs { ty: pat, selfTy: pat, args: args, tyNode: 0 - 1, argsNode: 0 - 1 });
+    st.implBounds.insert((spec.toString(), owner.toString()), bounds);
+    let specs: List<String> = [];
+    at = st.implSpecs.lookupIndex(StrPair { a: tr, b: owner });
+    if at >= 0 { specs = clone(*st.implSpecs.valueRefAt(at)); };
+    specs.push(spec.toString());
+    st.implSpecs.insert((tr.toString(), owner.toString()), specs);
+    return 0;
+};
+fn setAssoc(st: &mut St, spec: Str<'_>, owner: Str<'_>, assoc: Str<'_>, pat: Int, rhs: Int) -> Int writes(st) ~ {
+    st.implAssocTypes.insert((spec.toString(), owner.toString()), [ImplAssocType { name: assoc.toString(), gatParams: [], selfPatTy: pat, rhsTy: rhs, rhsNode: 0 - 1 }]);
+    st.hasProjections = true;
+    return 0;
+};
+// The impls of a trait for an owner in the other order: which is found first may not matter
+fn reverseSpecs(st: &mut St, tr: Str<'_>, owner: Str<'_>) -> Int writes(st) ~ {
+    at = st.implSpecs.lookupIndex(StrPair { a: tr, b: owner });
+    if at < 0 { return 0; };
+    specs = clone(*st.implSpecs.valueRefAt(at));
+    let turned: List<String> = [];
+    ns = size(&specs);
+    for i in 0..ns {
+        idx = ns - 1 - i;
+        if idx >= 0 && idx < size(&specs) { turned.push(clone(get(&specs, idx))); };
+    };
+    st.implSpecs.insert((tr.toString(), owner.toString()), turned);
+    return 0;
+};
+fn mkTemplate(types: List<String>, rty: Int, bounds: List<BoundInfo>, projEqs: List<ProjEq>, quantBounds: List<QuantBoundInfo>) -> Template ~ {
+    return Template {
+        bounds: bounds, projEqs: projEqs, constEqs: [], quantBounds: quantBounds,
+        params: [], ptys: [], rty: rty, sizes: [], types: types, from: [],
+        ins: 0 - 1, outs: 0 - 1, term: 0 - 1, body: 0 - 1,
+        boundsNode: 0 - 1, whereNode: 0 - 1, paramsNode: 0 - 1, sigNode: 0 - 1, retNode: 0 - 1
+    };
+};
+fn mkOrdBound(p: Str<'_>, tr: Str<'_>, ts: List<Int>) -> BoundInfo ~ {
+    return BoundInfo { p: p.toString(), n: tr.toString(), ts: ts, fnKind: Option::None };
+};
+fn quant(lts: List<String>, subj: Int, tr: Str<'_>, ts: List<Int>) -> QuantBoundInfo ~ {
+    return QuantBoundInfo { lts: lts, p: String::fromStr("F"), subjTy: subj, n: tr.toString(), ts: ts, fnKind: Option::None, projEqs: [] };
+};
+
+// What a proof may not change: its additions gone, no caller's queue, table or cache touched, and no scope left open
+fn shapeOf(st: &St) -> List<Int> ~ {
+    return [
+        size(&st.nodes),
+        size(&st.tys),
+        st.next,
+        st.types.size(),
+        st.ctors.size(),
+        st.scopedInsts.size(),
+        st.scopedCtors.size(),
+        st.wireOwnership.size(),
+        size(&st.pendingLtOutlives),
+        size(&st.pendingTyOutlives),
+        size(&st.pendingProjEqs),
+        size(&st.projEqs),
+        size(&st.constEqs),
+        size(&st.lifetimeOutlives),
+        size(&st.typeOutlives),
+        size(&st.activeBounds),
+        size(&st.defState.activeQuantBounds),
+        size(&st.blanketStack),
+        st.subst.size(),
+        st.lifetimeSubst.size(),
+        st.regionSubst.size(),
+        st.sizeSubst.size(),
+        st.ghostCache.size(),
+        st.refCache.size(),
+        st.refWfGenCache.size(),
+        st.storeCache.size(),
+        st.defState.rigidScope,
+        st.status,
+        st.ty,
+    ];
+};
+fn noRigidLeft(st: &St) -> Bool ~ {
+    for i in 0..size(&st.tys) { if isRigidLifetime(st, i) { return false; }; };
+    for i in 0..st.types.size() { if i < st.types.size() && (*st.types.entryRef(i)).key.contains("'$") { return false; }; };
+    for i in 0..st.ctors.size() { if i < st.ctors.size() && (*st.ctors.entryRef(i)).key.contains("'$") { return false; }; };
+    for i in 0..st.wireOwnership.size() { if i < st.wireOwnership.size() && (*st.wireOwnership.entryRef(i)).key.contains("'$") { return false; }; };
+    return true;
+};
+fn judged(st: &St, before: &List<Int>, out: QuantOutcome) -> (Int, String) ~ {
+    after = shapeOf(st);
+    if after != *before || !noRigidLeft(st) { return (9, String::fromStr("leaked")); };
+    match out {
+        QuantOutcome::Proved { spec: s, owner: o } => { return (1, clone(s)); },
+        // (a message names a binder's slot as the source does)
+        QuantOutcome::Refuted { why: w } => {
+            if w.contains("$hrtb$") { return (8, clone(w)); };
+            return (2, clone(w));
+        },
+        QuantOutcome::Deferred { unknowns: u } => { return (3, String::fromInt(u)); },
+    };
+};
+fn judge(st: &mut St, qb: &QuantBoundInfo) -> (Int, String) writes(st) ~ {
+    before = shapeOf(st);
+    out = proveQuantBound(st, qb);
+    return judged(st, &before, out);
+};
+fn proves(st: &mut St, qb: &QuantBoundInfo) -> Bool writes(st) ~ {
+    (code, text) = judge(st, qb);
+    return code = 1;
+};
+fn refutes(st: &mut St, qb: &QuantBoundInfo, needle: Str<'_>) -> Bool writes(st) ~ {
+    (code, text) = judge(st, qb);
+    return code = 2 && text.contains(needle);
+};
+
+// Peek<'a>, Pair<'a, 'b>, Tag, Measure, Accept<T>, Producer { Out }; Picker peeks at every lifetime, StaticOnly at one
+fn proofState() -> St ~ {
+    st = newState();
+    d1 = addTrait(&mut st, "Peek", [pr2Txt("'a")], []);
+    d2 = addTrait(&mut st, "Pair", [pr2Txt("'a"), pr2Txt("'b")], []);
+    d3 = addTrait(&mut st, "Tag", [], []);
+    d4 = addTrait(&mut st, "Measure", [], []);
+    d5 = addTrait(&mut st, "Accept", [pr2Txt("T")], []);
+    d6 = addTrait(&mut st, "Producer", [], [pr2Txt("Out")]);
+    lt = lParamIn(&mut st, pr2Txt("'s"));
+    picker = namedTyIn(&mut st, pr2Txt("Picker"), []);
+    d7 = addImpl(&mut st, "Peek", "Peek<'s>", "Picker", picker, [lt], []);
+    fixed = lStaticIn(&mut st);
+    only = namedTyIn(&mut st, pr2Txt("StaticOnly"), []);
+    d8 = addImpl(&mut st, "Peek", "Peek<'static>", "StaticOnly", only, [fixed], []);
+    return st;
+};
+
+fn testRigidOpening() -> Int ~ {
+    st = proofState();
+    ltA = lParamIn(&mut st, pr2Txt("'a"));
+    ltB = lParamIn(&mut st, pr2Txt("'b"));
+    ltS = lParamIn(&mut st, pr2Txt("'s"));
+    ltX = lParamIn(&mut st, pr2Txt("'x"));
+    picker = namedTyIn(&mut st, pr2Txt("Picker"), []);
+    only = namedTyIn(&mut st, pr2Txt("StaticOnly"), []);
+    let oneA: List<String> = [pr2Txt("'a")];
+    qPick = quant(clone(oneA), picker, "Peek", [ltA]);
+    qOnly = quant(clone(oneA), only, "Peek", [ltA]);
+    // a success, a failure, and the success again: neither changes what the next one finds
+    if !proves(&mut st, &qPick) { return 10; };
+    if !refutes(&mut st, &qOnly, "for 'a: Peek<'a>") || !refutes(&mut st, &qOnly, "particular lifetimes: StaticOnly: Peek<'static>") { return 11; };
+    if !proves(&mut st, &qPick) { return 12; };
+
+    // impl<'s> Peek<'s> for Holder<'s>: a holder of one lifetime does not peek at every lifetime
+    st.generics.insert(pr2Txt("Holder"), structGenericWith([pr2Txt("'h")], [], [], [], false));
+    holdS = namedTyIn(&mut st, pr2Txt("Holder"), [ltS]);
+    d1 = addImpl(&mut st, "Peek", "Peek<'s>", "Holder", holdS, [ltS], []);
+    holdX = namedTyIn(&mut st, pr2Txt("Holder"), [ltX]);
+    if !refutes(&mut st, quant(clone(oneA), holdX, "Peek", [ltA]), "particular lifetimes") { return 13; };
+    if !proves(&mut st, quant(clone(oneA), holdX, "Peek", [ltX])) { return 14; };
+
+    // impl<'s> Pair<'s, 's> for Diag: two slots are two lifetimes, one slot used twice is one
+    diag = namedTyIn(&mut st, pr2Txt("Diag"), []);
+    d2 = addImpl(&mut st, "Pair", "Pair<'s, 's>", "Diag", diag, [ltS, ltS], []);
+    qInd = quant([pr2Txt("'a"), pr2Txt("'b")], diag, "Pair", [ltA, ltB]);
+    qDia = quant(clone(oneA), diag, "Pair", [ltA, ltA]);
+    if !refutes(&mut st, &qInd, "particular lifetimes") { return 15; };
+    if !proves(&mut st, &qDia) { return 16; };
+    if !proves(&mut st, &qPick) || !refutes(&mut st, &qInd, "particular lifetimes: Diag: Pair<'s, 's>") { return 17; };
+
+    // a caller's lifetime of the binder's name is not the binder's: `for 'a: Pair<'x, 'a>` at 'x := the caller's 'a
+    qCap = quant(clone(oneA), diag, "Pair", [ltX, ltA]);
+    before = shapeOf(&st);
+    outCap = proveQuantBoundWith(&mut st, &qCap, [pr2Txt("$l$'x")], [ltA]);
+    (cCap, tCap) = judged(&st, &before, outCap);
+    if cCap != 2 || !tCap.contains("particular lifetimes") { return 18; };
+
+    // assumptions: one at a fixed lifetime shows nothing for every lifetime; a universal one does, under any name
+    tyF = tyParam(&mut st, "F");
+    st.activeBounds.push(mkOrdBound("F", "Peek", [ltX]));
+    qF = quant(clone(oneA), tyF, "Peek", [ltA]);
+    if !refutes(&mut st, &qF, "no impl gives F: Peek<'a>") { return 19; };
+    if !proves(&mut st, quant(clone(oneA), tyF, "Peek", [ltX])) { return 20; };
+    tyG = tyParam(&mut st, "G");
+    st.defState.activeQuantBounds.push(quant([pr2Txt("'b")], tyG, "Peek", [ltB]));
+    if !proves(&mut st, quant(clone(oneA), tyG, "Peek", [ltA])) { return 21; };
+    if !proves(&mut st, quant(clone(oneA), tyG, "Peek", [ltX])) { return 22; };
+    st.defState.activeQuantBounds.push(quant([pr2Txt("'b")], tyG, "Pair", [ltB, ltB]));
+    if !refutes(&mut st, quant([pr2Txt("'a"), pr2Txt("'b")], tyG, "Pair", [ltA, ltB]), "no impl gives G: Pair<'a, 'b>") { return 23; };
+
+    // binders: a name declared twice, none at all
+    if !refutes(&mut st, quant([pr2Txt("'a"), pr2Txt("'a")], picker, "Peek", [ltA]), "duplicate lifetime parameter") { return 24; };
+    if !refutes(&mut st, quant([], picker, "Peek", [ltX]), "at least one lifetime") { return 25; };
+    // several at once: the first that fails is the answer
+    before2 = shapeOf(&st);
+    outAll = proveQuantBounds(&mut st, [clone(qPick), clone(qOnly), clone(qDia)]);
+    (cAll, tAll) = judged(&st, &before2, outAll);
+    if cAll != 2 || !tAll.contains("StaticOnly") { return 26; };
+    return 0;
+};
+
+fn testRigidIsolation() -> Int ~ {
+    st = proofState();
+    if !isRigidLifetimeName(rigidLifetimeName(3, 1)) || isRigidLifetimeName(pr2Txt("'a")) { return 30; };
+    if rigidLifetimeName(1, 11) = rigidLifetimeName(11, 1) { return 31; };
+    st.defState.rigidScope = 1;
+    r0 = lRigidIn(&mut st, rigidLifetimeName(7, 0));
+    r0b = lRigidIn(&mut st, rigidLifetimeName(7, 0));
+    r1 = lRigidIn(&mut st, rigidLifetimeName(7, 1));
+    ltX = lParamIn(&mut st, pr2Txt("'x"));
+    scoped = lScopedIn(&mut st);
+    fixed = lStaticIn(&mut st);
+    lv = freshLifetimeIn(&mut st);
+    intTy = simpleTyIn(&mut st, TyKind::Int);
+    refR = tyRefTo(&mut st, intTy, r0);
+    st = freshVar(st);
+    tv = st.ty;
+    // the same slot is the same lifetime; nothing else is, and no variable takes one or a type that holds one
+    st = unifyArg(st, r0, r0b); if !st.ok { return 32; };
+    st = unifyArg(st, r0, r1); if st.ok { return 33; };
+    st = unifyArg(st, r0, ltX); if st.ok { return 34; };
+    st = unifyArg(st, lv, r0); if st.ok { return 35; };
+    st = unifyArg(st, r0, lv); if st.ok { return 36; };
+    st = unifyArg(st, tv, refR); if st.ok { return 37; };
+    if st.subst.size() != 0 || st.lifetimeSubst.size() != 0 { return 38; };
+    if !tyMentionsRigid(&st, refR) || tyMentionsRigid(&st, intTy) { return 39; };
+    // an arbitrary lifetime outlives itself and nothing it is not declared to, a scoped loan among them
+    if !lifetimeOutlives(&st, r0, r0b) || !lifetimeOutlives(&st, fixed, r0) { return 40; };
+    if lifetimeOutlives(&st, r0, r1) || lifetimeOutlives(&st, r0, scoped) || lifetimeOutlives(&st, ltX, r0) || lifetimeOutlives(&st, r0, ltX) { return 41; };
+    if typeOutlives(&st, refR, scoped, 0) || !typeOutlives(&st, intTy, scoped, 0) || !typeOutlives(&st, refR, r0b, 0) { return 42; };
+
+    // each queued outlives requirement is decided, and one with a variable in it is not made a scoped lifetime's
+    ctx = newQuantCtx();
+    st.pendingLtOutlives = [ConstEq { lhs: r1, rhs: r1 }, ConstEq { lhs: ltX, rhs: ltX }];
+    if !drainQuantOutlives(&mut st, &mut ctx, 1, 0) || size(&st.pendingLtOutlives) != 1 { return 43; };
+    st.pendingLtOutlives.push(ConstEq { lhs: lv, rhs: scoped });
+    if drainQuantOutlives(&mut st, &mut ctx, 1, 0) || size(&st.pendingLtOutlives) != 1 { return 44; };
+    st.pendingLtOutlives.push(ConstEq { lhs: r0, rhs: r1 });
+    if drainQuantOutlives(&mut st, &mut ctx, 1, 0) || !ctx.byLifetime { return 45; };
+    st.pendingTyOutlives = [TypeOutlivesBound { ty: refR, lt: r1 }];
+    if drainQuantOutlives(&mut st, &mut ctx, 1, 0) || size(&st.pendingTyOutlives) != 0 { return 46; };
+    st.pendingTyOutlives = [TypeOutlivesBound { ty: tv, lt: scoped }];
+    if drainQuantOutlives(&mut st, &mut ctx, 1, 0) { return 47; };
+    return 0;
+};
+
+fn testOutlivesAndWellFormedness() -> Int ~ {
+    st = proofState();
+    ltA = lParamIn(&mut st, pr2Txt("'a"));
+    ltB = lParamIn(&mut st, pr2Txt("'b"));
+    ltS = lParamIn(&mut st, pr2Txt("'s"));
+    ltX = lParamIn(&mut st, pr2Txt("'x"));
+    ltP = lParamIn(&mut st, pr2Txt("'p"));
+    ltQ = lParamIn(&mut st, pr2Txt("'q"));
+    let oneA: List<String> = [pr2Txt("'a")];
+    let twoAB: List<String> = [pr2Txt("'a"), pr2Txt("'b")];
+
+    // an impl's extra outlives fact is asked for: 's: 'static and 's: '_ are not every lifetime's, 's: 's is
+    needy = namedTyIn(&mut st, pr2Txt("Needy"), []);
+    d1 = addImpl(&mut st, "Peek", "Peek<'s>", "Needy", needy, [ltS], []);
+    whStatic = outlivesWhere(&mut st, Lifetime::LParam { name: pr2Txt("'s") }, Lifetime::LStatic);
+    whScoped = outlivesWhere(&mut st, Lifetime::LParam { name: pr2Txt("'s") }, Lifetime::LScoped);
+    whSelf = outlivesWhere(&mut st, Lifetime::LParam { name: pr2Txt("'s") }, Lifetime::LParam { name: pr2Txt("'s") });
+    qNeedy = quant(clone(oneA), needy, "Peek", [ltA]);
+    st.implWhereNodes.insert((pr2Txt("Peek<'s>"), pr2Txt("Needy")), whStatic);
+    if !refutes(&mut st, &qNeedy, "'a does not outlive 'static") { return 50; };
+    st.implWhereNodes.insert((pr2Txt("Peek<'s>"), pr2Txt("Needy")), whScoped);
+    if !refutes(&mut st, &qNeedy, "'a does not outlive '_") { return 51; };
+    st.implWhereNodes.insert((pr2Txt("Peek<'s>"), pr2Txt("Needy")), whSelf);
+    if !proves(&mut st, &qNeedy) { return 52; };
+
+    // struct Rel<'a, 'b> where 'a: 'b, and an impl of Accept<Rel<'p, 'q>> that asks for nothing: the argument itself is
+    // not well-formed at two unrelated lifetimes
+    whRel = outlivesWhere(&mut st, Lifetime::LParam { name: pr2Txt("'a") }, Lifetime::LParam { name: pr2Txt("'b") });
+    gRel = structGenericWith([pr2Txt("'a"), pr2Txt("'b")], [], [], [], false);
+    gRel.whereNode = whRel;
+    st.generics.insert(pr2Txt("Rel"), gRel);
+    taker = namedTyIn(&mut st, pr2Txt("RelTaker"), []);
+    relPQ = namedTyIn(&mut st, pr2Txt("Rel"), [ltP, ltQ]);
+    d2 = addImpl(&mut st, "Accept", "Accept<Rel<'p, 'q>>", "RelTaker", taker, [relPQ], []);
+    relAA = namedTyIn(&mut st, pr2Txt("Rel"), [ltA, ltA]);
+    relAB = namedTyIn(&mut st, pr2Txt("Rel"), [ltA, ltB]);
+    relAX = namedTyIn(&mut st, pr2Txt("Rel"), [ltA, ltX]);
+    if !proves(&mut st, quant(clone(oneA), taker, "Accept", [relAA])) { return 53; };
+    if !refutes(&mut st, quant(clone(twoAB), taker, "Accept", [relAB]), "'a does not outlive 'b") { return 54; };
+    if !refutes(&mut st, quant(clone(oneA), taker, "Accept", [relAX]), "'a does not outlive 'x") { return 55; };
+
+    // references: `&'a &'b Int` needs 'b: 'a, and `&'a T` needs T: 'a, whatever the impl takes
+    anyTaker = namedTyIn(&mut st, pr2Txt("AnyTaker"), []);
+    tyT = tyParam(&mut st, "T");
+    d3 = addImpl(&mut st, "Accept", "Accept<T>", "AnyTaker", anyTaker, [tyT], []);
+    intTy = simpleTyIn(&mut st, TyKind::Int);
+    refB = tyRefTo(&mut st, intTy, ltB);
+    refAB = tyRefTo(&mut st, refB, ltA);
+    refA = tyRefTo(&mut st, intTy, ltA);
+    refAA = tyRefTo(&mut st, refA, ltA);
+    outerU = tyParam(&mut st, "U");
+    refAU = tyRefTo(&mut st, outerU, ltA);
+    scoped = lScopedIn(&mut st);
+    refSA = tyRefTo(&mut st, refA, scoped);
+    if !proves(&mut st, quant(clone(oneA), anyTaker, "Accept", [refAA])) { return 56; };
+    if !refutes(&mut st, quant(clone(twoAB), anyTaker, "Accept", [refAB]), "not well-formed") { return 57; };
+    if !refutes(&mut st, quant(clone(oneA), anyTaker, "Accept", [refAU]), "not well-formed") { return 58; };
+    if !refutes(&mut st, quant(clone(oneA), anyTaker, "Accept", [refSA]), "scoped loan") { return 59; };
+    fixed = lStaticIn(&mut st);
+    st.typeOutlives.push(TypeOutlivesBound { ty: outerU, lt: fixed });
+    if !proves(&mut st, quant(clone(oneA), anyTaker, "Accept", [refAU])) { return 60; };
+
+    // after the proofs, and with an instance at a rigid lifetime put in the arena, no ownership row is a proof's
+    relXX = namedTyIn(&mut st, pr2Txt("Rel"), [ltX, ltX]);
+    st = wireComplete(st);
+    if st.status != 0 || !noRigidLeft(&st) { return 61; };
+    if !st.wireOwnership.contains(pr2Txt("Rel<'x, 'x>")) { return 62; };
+    rigid = lRigidIn(&mut st, rigidLifetimeName(90, 0));
+    relRR = namedTyIn(&mut st, pr2Txt("Rel"), [rigid, rigid]);
+    rows = st.wireOwnership.size();
+    st = wireComplete(st);
+    if st.status != 0 || st.wireOwnership.size() != rows { return 63; };
+    for i in 0..st.wireOwnership.size() { if i < st.wireOwnership.size() && (*st.wireOwnership.entryRef(i)).key.contains("'$") { return 64; }; };
+    return 0;
+};
+
+fn testProjections() -> Int ~ {
+    st = proofState();
+    ltA = lParamIn(&mut st, pr2Txt("'a"));
+    ltB = lParamIn(&mut st, pr2Txt("'b"));
+    ltS = lParamIn(&mut st, pr2Txt("'s"));
+    let oneA: List<String> = [pr2Txt("'a")];
+    intTy = simpleTyIn(&mut st, TyKind::Int);
+    boolTy = simpleTyIn(&mut st, TyKind::Bool);
+    good = namedTyIn(&mut st, pr2Txt("Good"), []);
+    bad = namedTyIn(&mut st, pr2Txt("Bad"), []);
+    taker = namedTyIn(&mut st, pr2Txt("IntTaker"), []);
+    d1 = addImpl(&mut st, "Accept", "Accept<Int>", "IntTaker", taker, [intTy], []);
+    d2 = addImpl(&mut st, "Producer", "Producer", "Good", good, [], []);
+    d3 = setAssoc(&mut st, "Producer", "Good", "Out", good, intTy);
+    d4 = addImpl(&mut st, "Measure", "Measure", "Good", good, [], []);
+
+    // written and shorthand, of an owner that implements the trait and of one that does not
+    pGood = tyProj(&mut st, good, "Producer", [], "Out");
+    sGood = tyProj(&mut st, good, "", [], "Out");
+    pBad = tyProj(&mut st, bad, "Producer", [], "Out");
+    sBad = tyProj(&mut st, bad, "", [], "Out");
+    if !proves(&mut st, quant(clone(oneA), taker, "Accept", [pGood])) { return 70; };
+    if !proves(&mut st, quant(clone(oneA), taker, "Accept", [sGood])) { return 71; };
+    if !refutes(&mut st, quant(clone(oneA), taker, "Accept", [pBad]), "no impl gives Bad: Producer") { return 72; };
+    if !refutes(&mut st, quant(clone(oneA), taker, "Accept", [sBad]), "no associated type or constant of a trait") { return 73; };
+
+    // impl<T: Measure> Producer for Cond<T> { Out = Int }: that Out ignores T is no evidence that the impl applies
+    st.generics.insert(pr2Txt("Cond"), structGenericWith([pr2Txt("T")], [], [], [], false));
+    tyT = tyParam(&mut st, "T");
+    condT = namedTyIn(&mut st, pr2Txt("Cond"), [tyT]);
+    d5 = addImpl(&mut st, "Producer", "Producer", "Cond", condT, [], [mkOrdBound("T", "Measure", [])]);
+    d6 = setAssoc(&mut st, "Producer", "Cond", "Out", condT, intTy);
+    condGood = namedTyIn(&mut st, pr2Txt("Cond"), [good]);
+    condBad = namedTyIn(&mut st, pr2Txt("Cond"), [bad]);
+    pCondGood = tyProj(&mut st, condGood, "Producer", [], "Out");
+    pCondBad = tyProj(&mut st, condBad, "Producer", [], "Out");
+    if !proves(&mut st, quant(clone(oneA), taker, "Accept", [pCondGood])) { return 74; };
+    if !refutes(&mut st, quant(clone(oneA), taker, "Accept", [pCondBad]), "no impl gives Bad: Measure") { return 75; };
+
+    // the same under another projection, which a check of the outer one alone would miss
+    st.generics.insert(pr2Txt("Nest"), structGenericWith([pr2Txt("T")], [], [], [], false));
+    nestT = namedTyIn(&mut st, pr2Txt("Nest"), [tyT]);
+    d7 = addImpl(&mut st, "Producer", "Producer", "Nest", nestT, [], []);
+    d8 = setAssoc(&mut st, "Producer", "Nest", "Out", nestT, condT);
+    nestGood = namedTyIn(&mut st, pr2Txt("Nest"), [good]);
+    nestBad = namedTyIn(&mut st, pr2Txt("Nest"), [bad]);
+    innerGood = tyProj(&mut st, nestGood, "Producer", [], "Out");
+    innerBad = tyProj(&mut st, nestBad, "Producer", [], "Out");
+    outerGood = tyProj(&mut st, innerGood, "Producer", [], "Out");
+    outerBad = tyProj(&mut st, innerBad, "Producer", [], "Out");
+    if !proves(&mut st, quant(clone(oneA), taker, "Accept", [outerGood])) { return 76; };
+    if !refutes(&mut st, quant(clone(oneA), taker, "Accept", [outerBad]), "no impl gives Bad: Measure") { return 77; };
+
+    // equalities inside the binder: impl<'s> Yield<'s> for Picker { Out = &'s Int }
+    d9 = addTrait(&mut st, "Yield", [pr2Txt("'a")], [pr2Txt("Out")]);
+    picker = namedTyIn(&mut st, pr2Txt("Picker"), []);
+    refS = tyRefTo(&mut st, intTy, ltS);
+    d10 = addImpl(&mut st, "Yield", "Yield<'s>", "Picker", picker, [ltS], []);
+    d11 = setAssoc(&mut st, "Yield<'s>", "Picker", "Out", picker, refS);
+    refA = tyRefTo(&mut st, intTy, ltA);
+    refB = tyRefTo(&mut st, intTy, ltB);
+    pYield = tyProj(&mut st, picker, "Yield", [ltA], "Out");
+    qEq = quant(clone(oneA), picker, "Yield", [ltA]);
+    qEq.projEqs = [ProjEq { lhs: pYield, rhs: refA }];
+    qNe = quant([pr2Txt("'a"), pr2Txt("'b")], picker, "Yield", [ltA]);
+    qNe.projEqs = [ProjEq { lhs: pYield, rhs: refB }];
+    qTy = quant(clone(oneA), picker, "Yield", [ltA]);
+    qTy.projEqs = [ProjEq { lhs: pYield, rhs: boolTy }];
+    if !proves(&mut st, &qEq) { return 78; };
+    if !refutes(&mut st, &qNe, "&'a Int is not &'b Int") || !refutes(&mut st, &qTy, "is not Bool") { return 79; };
+    // the same equality from a higher-ranked assumption, at the lifetime of the use
+    tyG = tyParam(&mut st, "G");
+    gYield = tyProj(&mut st, tyG, "Yield", [ltB], "Out");
+    assumed = quant([pr2Txt("'b")], tyG, "Yield", [ltB]);
+    assumed.projEqs = [ProjEq { lhs: gYield, rhs: refB }];
+    st.defState.activeQuantBounds.push(assumed);
+    gYieldA = tyProj(&mut st, tyG, "Yield", [ltA], "Out");
+    qAs = quant(clone(oneA), tyG, "Yield", [ltA]);
+    qAs.projEqs = [ProjEq { lhs: gYieldA, rhs: refA }];
+    if !proves(&mut st, &qAs) { return 80; };
+    qAs.projEqs = [ProjEq { lhs: gYieldA, rhs: intTy }];
+    if !refutes(&mut st, &qAs, "is not Int") { return 81; };
+    return 0;
+};
+
+fn testCandidates() -> Int ~ {
+    st = proofState();
+    ltA = lParamIn(&mut st, pr2Txt("'a"));
+    ltS = lParamIn(&mut st, pr2Txt("'s"));
+    let oneA: List<String> = [pr2Txt("'a")];
+    intTy = simpleTyIn(&mut st, TyKind::Int);
+    boolTy = simpleTyIn(&mut st, TyKind::Bool);
+    good = namedTyIn(&mut st, pr2Txt("Good"), []);
+    bad = namedTyIn(&mut st, pr2Txt("Bad"), []);
+    tyT = tyParam(&mut st, "T");
+    d1 = addImpl(&mut st, "Measure", "Measure", "Good", good, [], []);
+
+    // three impls of a type: the first's condition fails after its head binds T, the second is of another type
+    many = namedTyIn(&mut st, pr2Txt("Many"), []);
+    st.generics.insert(pr2Txt("Cond"), structGenericWith([pr2Txt("T")], [], [], [], false));
+    condT = namedTyIn(&mut st, pr2Txt("Cond"), [tyT]);
+    condBad = namedTyIn(&mut st, pr2Txt("Cond"), [bad]);
+    d2 = addImpl(&mut st, "Accept", "Accept<Cond<T>>", "Many", many, [condT], [mkOrdBound("T", "Measure", [])]);
+    d3 = addImpl(&mut st, "Accept", "Accept<Bool>", "Many", many, [boolTy], []);
+    if !refutes(&mut st, quant(clone(oneA), many, "Accept", [condBad]), "no impl gives Bad: Measure") { return 90; };
+    (cB, sB) = judge(&mut st, quant(clone(oneA), many, "Accept", [boolTy]));
+    if cB != 1 || !sB.eqStr("Accept<Bool>") { return 91; };
+    d4 = addImpl(&mut st, "Accept", "Accept<Cond<Bad>>", "Many", many, [condBad], []);
+    (cC, sC) = judge(&mut st, quant(clone(oneA), many, "Accept", [condBad]));
+    if cC != 1 || !sC.eqStr("Accept<Cond<Bad>>") { return 92; };
+    if !refutes(&mut st, quant(clone(oneA), many, "Accept", [intTy]), "no impl gives Many: Accept<Int>") { return 93; };
+    dRev1 = reverseSpecs(&mut st, "Accept", "Many");
+    (cD, sD) = judge(&mut st, quant(clone(oneA), many, "Accept", [condBad]));
+    if cD != 1 || !sD.eqStr("Accept<Cond<Bad>>") { return 102; };
+    if !refutes(&mut st, quant(clone(oneA), many, "Accept", [intTy]), "no impl gives Many: Accept<Int>") { return 103; };
+
+    // two that apply, and one that applies beside one its lifetimes alone rule out, are no unique target
+    two = namedTyIn(&mut st, pr2Txt("Two"), []);
+    fixed = lStaticIn(&mut st);
+    d5 = addImpl(&mut st, "Peek", "Peek<'static>", "Two", two, [fixed], []);
+    d6 = addImpl(&mut st, "Peek", "Peek<'s>", "Two", two, [ltS], []);
+    if !refutes(&mut st, quant(clone(oneA), two, "Peek", [ltA]), "lifetimes alone") { return 94; };
+    dRev2 = reverseSpecs(&mut st, "Peek", "Two");
+    if !refutes(&mut st, quant(clone(oneA), two, "Peek", [ltA]), "lifetimes alone") { return 104; };
+    d7 = addImpl(&mut st, "Tag", "Tag#1", "Two", two, [], []);
+    d8 = addImpl(&mut st, "Tag", "Tag#2", "Two", two, [], []);
+    if !refutes(&mut st, quant(clone(oneA), two, "Tag", []), "more than one impl applies") { return 95; };
+
+    // a parameter the head does not decide is no wildcard
+    loose = namedTyIn(&mut st, pr2Txt("Loose"), []);
+    d9 = addImpl(&mut st, "Tag", "Tag", "Loose", loose, [], [mkOrdBound("T", "Measure", [])]);
+    if !refutes(&mut st, quant(clone(oneA), loose, "Tag", []), "not determined by the goal") { return 96; };
+
+    // impl<F> Tag for Wrap<F> where F: for 'a: Peek<'a>: the impl's own higher-ranked condition is proved too
+    st.generics.insert(pr2Txt("Wrap"), structGenericWith([pr2Txt("F")], [], [], [], false));
+    tyF = tyParam(&mut st, "F");
+    wrapF = namedTyIn(&mut st, pr2Txt("Wrap"), [tyF]);
+    d10 = addImpl(&mut st, "Tag", "Tag", "Wrap", wrapF, [], []);
+    d11 = setImplQuantBounds(&mut st, (pr2Txt("Tag"), pr2Txt("Wrap")), [quant(clone(oneA), tyF, "Peek", [ltA])]);
+    picker = namedTyIn(&mut st, pr2Txt("Picker"), []);
+    only = namedTyIn(&mut st, pr2Txt("StaticOnly"), []);
+    wrapPick = namedTyIn(&mut st, pr2Txt("Wrap"), [picker]);
+    wrapOnly = namedTyIn(&mut st, pr2Txt("Wrap"), [only]);
+    if !proves(&mut st, quant(clone(oneA), wrapPick, "Tag", [])) { return 97; };
+    if !refutes(&mut st, quant(clone(oneA), wrapOnly, "Tag", []), "particular lifetimes: StaticOnly: Peek<'static>") { return 98; };
+
+    // trait Sub: Measure: an impl of Sub is evidence only beside one of Measure
+    d12 = addTrait(&mut st, "Sub", [], []);
+    st.traitSupers.insert(pr2Txt("Sub"), [TraitSuper { lts: [], name: pr2Txt("Measure"), argsNode: 0 - 1, csNode: 0 - 1 }]);
+    d13 = addImpl(&mut st, "Sub", "Sub", "Good", good, [], []);
+    d14 = addImpl(&mut st, "Sub", "Sub", "Bad", bad, [], []);
+    if !proves(&mut st, quant(clone(oneA), good, "Sub", [])) { return 99; };
+    if !refutes(&mut st, quant(clone(oneA), bad, "Sub", []), "Bad: Measure") { return 100; };
+    st.activeBounds.push(mkOrdBound("H", "Sub", []));
+    tyH = tyParam(&mut st, "H");
+    if !proves(&mut st, quant(clone(oneA), tyH, "Measure", [])) { return 101; };
+    return 0;
+};
+
+fn testLimits() -> Int ~ {
+    st = proofState();
+    let oneA: List<String> = [pr2Txt("'a")];
+    picker = namedTyIn(&mut st, pr2Txt("Picker"), []);
+    tyT = tyParam(&mut st, "T");
+    tyU = tyParam(&mut st, "U");
+    // impl<T: Loop> Loop for T
+    d1 = addTrait(&mut st, "Loop", [], []);
+    d2 = addImpl(&mut st, "Loop", "Loop", "$blanket", tyT, [], [mkOrdBound("T", "Loop", [])]);
+    if !refutes(&mut st, quant(clone(oneA), picker, "Loop", []), "depends on itself") { return 110; };
+    // impl<T, U: Grow<Wrap<T>>> Grow<T> for U: each goal is a new one
+    d3 = addTrait(&mut st, "Grow", [pr2Txt("T")], []);
+    st.generics.insert(pr2Txt("Wrap"), structGenericWith([pr2Txt("F")], [], [], [], false));
+    wrapT = namedTyIn(&mut st, pr2Txt("Wrap"), [tyT]);
+    d4 = addImpl(&mut st, "Grow", "Grow<T>", "$blanket", tyU, [tyT], [mkOrdBound("U", "Grow", [wrapT])]);
+    if !refutes(&mut st, quant(clone(oneA), picker, "Grow", [picker]), "limit") { return 111; };
+    // impl<T: Grow<T>> Tag for Twin<T> beside impl<T> Tag for Twin<T>: the first is past the limit, not shown to fail, so
+    // the second is no unique target, whichever is tried first
+    st.generics.insert(pr2Txt("Twin"), structGenericWith([pr2Txt("T")], [], [], [], false));
+    twinT = namedTyIn(&mut st, pr2Txt("Twin"), [tyT]);
+    d5 = addImpl(&mut st, "Tag", "Tag#1", "Twin", twinT, [], [mkOrdBound("T", "Grow", [tyT])]);
+    d6 = addImpl(&mut st, "Tag", "Tag#2", "Twin", twinT, [], []);
+    twinP = namedTyIn(&mut st, pr2Txt("Twin"), [picker]);
+    if !refutes(&mut st, quant(clone(oneA), twinP, "Tag", []), "limit") { return 112; };
+    d7 = reverseSpecs(&mut st, "Tag", "Twin");
+    if !refutes(&mut st, quant(clone(oneA), twinP, "Tag", []), "limit") { return 113; };
+    // no number left to name a slot by
+    ltA = lParamIn(&mut st, pr2Txt("'a"));
+    st.next = 1000000000;
+    if !refutes(&mut st, quant(clone(oneA), picker, "Peek", [ltA]), "limit") { return 114; };
+    st.next = 1000;
+    st.defState.rigidScope = 1000000;
+    if !refutes(&mut st, quant(clone(oneA), picker, "Peek", [ltA]), "limit") { return 115; };
+    return 0;
+};
+
+// Take<'a, T>: IntTake takes an Int at every lifetime. `for 'a: IntTake: Take<'a, U>` waits on U.
+fn inferenceState() -> St ~ {
+    st = proofState();
+    d1 = addTrait(&mut st, "Take", [pr2Txt("'a"), pr2Txt("T")], []);
+    intTy = simpleTyIn(&mut st, TyKind::Int);
+    ltS = lParamIn(&mut st, pr2Txt("'s"));
+    take = namedTyIn(&mut st, pr2Txt("IntTake"), []);
+    d2 = addImpl(&mut st, "Take", "Take<'s, Int>", "IntTake", take, [ltS, intTy], []);
+    good = namedTyIn(&mut st, pr2Txt("Good"), []);
+    d3 = addImpl(&mut st, "Producer", "Producer", "Good", good, [], []);
+    d4 = setAssoc(&mut st, "Producer", "Good", "Out", good, intTy);
+    // Chain::Out is Good, whose Out is Int
+    chain = namedTyIn(&mut st, pr2Txt("Chain"), []);
+    d5 = addImpl(&mut st, "Producer", "Producer", "Chain", chain, [], []);
+    d6 = setAssoc(&mut st, "Producer", "Chain", "Out", chain, good);
+    return st;
+};
+fn solveChain(reversed: Bool) -> Int ~ {
+    st = inferenceState();
+    ltA = lParamIn(&mut st, pr2Txt("'a"));
+    take = namedTyIn(&mut st, pr2Txt("IntTake"), []);
+    chain = namedTyIn(&mut st, pr2Txt("Chain"), []);
+    tyP = tyParam(&mut st, "P");
+    tyQ = tyParam(&mut st, "Q");
+    tyU = tyParam(&mut st, "U");
+    outP = tyProj(&mut st, tyP, "Producer", [], "Out");
+    outQ = tyProj(&mut st, tyQ, "Producer", [], "Out");
+    st = freshVar(st); varQ = st.ty;
+    st = freshVar(st); varU = st.ty;
+    goals = [quant([pr2Txt("'a")], take, "Take", [ltA, tyU])];
+    eqOne = ProjEq { lhs: outP, rhs: tyQ };
+    eqTwo = ProjEq { lhs: outQ, rhs: tyU };
+    let eqs: List<ProjEq> = if reversed { [eqTwo, eqOne] } else { [eqOne, eqTwo] };
+    // on its own the bound waits, whole
+    before = shapeOf(&st);
+    out = proveQuantBoundWith(&mut st, &get(goals, 0), [pr2Txt("U")], [varU]);
+    (code, text) = judged(&st, &before, out);
+    if code != 3 { return 1; };
+    st = solveQuantObligations(st, pr2Txt("call to f"), &goals, &eqs, [pr2Txt("P"), pr2Txt("Q"), pr2Txt("U")], [chain, varQ, varU]);
+    if st.status != 0 { return 2; };
+    if kindOf(&st, resolve(&st, varU)) != TyKind::Int || kindOf(&st, resolve(&st, varQ)) != TyKind::Named { return 3; };
+    if st.defState.rigidScope != 0 || !noRigidLeft(&st) || size(&st.pendingProjEqs) != 0 { return 4; };
+    return 0;
+};
+fn testInference() -> Int ~ {
+    if solveChain(false) != 0 { return 120; };
+    if solveChain(true) != 0 { return 121; };
+
+    st = inferenceState();
+    ltA = lParamIn(&mut st, pr2Txt("'a"));
+    take = namedTyIn(&mut st, pr2Txt("IntTake"), []);
+    tyU = tyParam(&mut st, "U");
+    tyP = tyParam(&mut st, "P");
+    boolTy = simpleTyIn(&mut st, TyKind::Bool);
+    bad = namedTyIn(&mut st, pr2Txt("Bad"), []);
+    goals = [quant([pr2Txt("'a")], take, "Take", [ltA, tyU])];
+    let noEqs: List<ProjEq> = [];
+    st = freshVar(st); varU = st.ty;
+    // nothing decides U: an error, though one impl would fit if U were made Int
+    st = solveQuantObligations(st, pr2Txt("call to f"), &goals, &noEqs, [pr2Txt("U")], [varU]);
+    if st.status = 0 || !st.msg.contains("cannot be worked out") { return 122; };
+    if kindOf(&st, resolve(&st, varU)) != TyKind::Var { return 123; };
+    st.status = 0; st.msg = String::new();
+    st = solveQuantObligations(st, pr2Txt("call to f"), &goals, &noEqs, [pr2Txt("U")], [boolTy]);
+    if st.status = 0 || !st.msg.contains("for 'a: Take<'a, U>") { return 124; };
+    st.status = 0; st.msg = String::new();
+    // an equality of an owner without the impl decides nothing
+    outP = tyProj(&mut st, tyP, "Producer", [], "Out");
+    let eqs: List<ProjEq> = [ProjEq { lhs: outP, rhs: tyU }];
+    st = solveQuantObligations(st, pr2Txt("call to f"), &goals, &eqs, [pr2Txt("P"), pr2Txt("U")], [bad, varU]);
+    if st.status = 0 || !st.msg.contains("no impl gives Bad: Producer") { return 125; };
+    st.status = 0; st.msg = String::new();
+    // P itself unknown: no round makes progress, and the solver stops
+    st = freshVar(st); varP = st.ty;
+    st = solveQuantObligations(st, pr2Txt("call to f"), &goals, &eqs, [pr2Txt("P"), pr2Txt("U")], [varP, varU]);
+    if st.status = 0 || !st.msg.contains("cannot be worked out") { return 126; };
+    return 0;
+};
+// An ordinary call: `fn f<U: Measure, P: Producer> where P::Out = U`, U known from the equality alone
+fn testTemplateFixedPoint() -> Int ~ {
+    st = inferenceState();
+    intTy = simpleTyIn(&mut st, TyKind::Int);
+    d1 = addImpl(&mut st, "Measure", "Measure", "Int", intTy, [], []);
+    good = namedTyIn(&mut st, pr2Txt("Good"), []);
+    tyP = tyParam(&mut st, "P");
+    tyU = tyParam(&mut st, "U");
+    outP = tyProj(&mut st, tyP, "Producer", [], "Out");
+    st = freshVar(st); varU = st.ty;
+    tm = mkTemplate([pr2Txt("U"), pr2Txt("P")], intTy, [mkOrdBound("U", "Measure", []), mkOrdBound("P", "Producer", [])], [ProjEq { lhs: outP, rhs: tyU }], []);
+    let noSizes: List<Int> = [];
+    let specs: HashMap<String, String> = HashMap::new();
+    st = templateBounds(st, pr2Txt("f"), &tm, &noSizes, [varU, good], &mut specs);
+    if st.status != 0 { return 130; };
+    if kindOf(&st, resolve(&st, varU)) != TyKind::Int { return 131; };
+    // without the equality the call is still refused
+    tm.projEqs = [];
+    st = freshVar(st); varV = st.ty;
+    let specs2: HashMap<String, String> = HashMap::new();
+    st = templateBounds(st, pr2Txt("f"), &tm, &noSizes, [varV, good], &mut specs2);
+    if st.status = 0 || !st.msg.contains("cannot be worked out") { return 132; };
+    return 0;
+};
+
+// An assumption at a lifetime or type of the caller's not yet known shows nothing for every lifetime
+fn testOpenAssumptions() -> Int ~ {
+    st = proofState();
+    let oneA: List<String> = [pr2Txt("'a")];
+    ltA = lParamIn(&mut st, pr2Txt("'a"));
+    intTy = simpleTyIn(&mut st, TyKind::Int);
+    tyF = tyParam(&mut st, "F");
+    open = freshLifetimeIn(&mut st);
+    st.activeBounds.push(mkOrdBound("F", "Peek", [open]));
+    if !refutes(&mut st, quant(clone(oneA), tyF, "Peek", [ltA]), "no impl gives F: Peek<'a>") { return 140; };
+    st = freshVar(st); varT = st.ty;
+    st.activeBounds.push(mkOrdBound("F", "Accept", [varT]));
+    if !refutes(&mut st, quant(clone(oneA), tyF, "Accept", [intTy]), "no impl gives F: Accept<Int>") { return 141; };
+    // nor one of a higher-ranked assumption beside its own slots
+    ltB = lParamIn(&mut st, pr2Txt("'b"));
+    st.defState.activeQuantBounds.push(quant([pr2Txt("'b")], tyF, "Pair", [ltB, open]));
+    if !refutes(&mut st, quant(clone(oneA), tyF, "Pair", [ltA, ltA]), "no impl gives F: Pair<'a, 'a>") { return 142; };
+    return 0;
+};
+
+// trait Sub<'a>: Super, with Out declared by Super: `<T as Sub<'a>>::Out` needs `T: Sub<'a>`, not only `T: Super`
+fn testQualifiedOwner() -> Int ~ {
+    st = proofState();
+    let oneA: List<String> = [pr2Txt("'a")];
+    ltA = lParamIn(&mut st, pr2Txt("'a"));
+    ltS = lParamIn(&mut st, pr2Txt("'s"));
+    intTy = simpleTyIn(&mut st, TyKind::Int);
+    d1 = addTrait(&mut st, "Super", [], [pr2Txt("Out")]);
+    d2 = addTrait(&mut st, "SubAt", [pr2Txt("'a")], []);
+    st.traitSupers.insert(pr2Txt("SubAt"), [TraitSuper { lts: [], name: pr2Txt("Super"), argsNode: 0 - 1, csNode: 0 - 1 }]);
+    taker = namedTyIn(&mut st, pr2Txt("IntTaker"), []);
+    d3 = addImpl(&mut st, "Accept", "Accept<Int>", "IntTaker", taker, [intTy], []);
+    fixedOnly = namedTyIn(&mut st, pr2Txt("FixedOnly"), []);
+    d4 = addImpl(&mut st, "Super", "Super", "FixedOnly", fixedOnly, [], []);
+    d5 = setAssoc(&mut st, "Super", "FixedOnly", "Out", fixedOnly, intTy);
+    fixed = lStaticIn(&mut st);
+    d6 = addImpl(&mut st, "SubAt", "SubAt<'static>", "FixedOnly", fixedOnly, [fixed], []);
+    every = namedTyIn(&mut st, pr2Txt("Every"), []);
+    d7 = addImpl(&mut st, "Super", "Super", "Every", every, [], []);
+    d8 = setAssoc(&mut st, "Super", "Every", "Out", every, intTy);
+    d9 = addImpl(&mut st, "SubAt", "SubAt<'s>", "Every", every, [ltS], []);
+    pFixed = tyProj(&mut st, fixedOnly, "SubAt", [ltA], "Out");
+    pEvery = tyProj(&mut st, every, "SubAt", [ltA], "Out");
+    if !refutes(&mut st, quant(clone(oneA), taker, "Accept", [pFixed]), "particular lifetimes: FixedOnly: SubAt<'static>") { return 150; };
+    if !proves(&mut st, quant(clone(oneA), taker, "Accept", [pEvery])) { return 151; };
+    return 0;
+};
+
+// trait HasN { const N: Int; }; impl<T: Measure> HasN for Boxed<T> { const N = 7 };
+// impl<T> Tag for Seven<T> where <Boxed<T> as HasN>::N = 7
+fn testConstants() -> Int ~ {
+    st = proofState();
+    let oneA: List<String> = [pr2Txt("'a")];
+    intTy = simpleTyIn(&mut st, TyKind::Int);
+    good = namedTyIn(&mut st, pr2Txt("Good"), []);
+    bad = namedTyIn(&mut st, pr2Txt("Bad"), []);
+    tyT = tyParam(&mut st, "T");
+    d1 = addImpl(&mut st, "Measure", "Measure", "Good", good, [], []);
+    d2 = addTrait(&mut st, "HasN", [], []);
+    st.traitAssocConsts.insert(pr2Txt("HasN"), [TraitAssocConst { name: pr2Txt("N"), tyNode: 0 - 1, insNode: 0 - 1, hasDefault: false, defaultExprNode: 0 - 1 }]);
+    st.generics.insert(pr2Txt("Boxed"), structGenericWith([pr2Txt("T")], [], [], [], false));
+    boxedT = namedTyIn(&mut st, pr2Txt("Boxed"), [tyT]);
+    d3 = addImpl(&mut st, "HasN", "HasN", "Boxed", boxedT, [], [mkOrdBound("T", "Measure", [])]);
+    st.implAssocConsts.insert((pr2Txt("HasN"), pr2Txt("Boxed")), [ImplAssocConst { name: pr2Txt("N"), selfPatTy: boxedT, ty: intTy, valNode: 0 - 1, hasInt: true, intVal: 7, symSize: 0 - 1 }]);
+    st.generics.insert(pr2Txt("Seven"), structGenericWith([pr2Txt("T")], [], [], [], false));
+    sevenT = namedTyIn(&mut st, pr2Txt("Seven"), [tyT]);
+    d4 = addImpl(&mut st, "Tag", "Tag", "Seven", sevenT, [], []);
+    nOfT = addTyIn(&mut st, Ty { kind: TyKind::SizeAssoc, name: pr2Txt("N"), args: [boxedT], n: 0 - 1, flag: false, sizes: [], types: [pr2Txt("HasN")] });
+    seven = sizeConstIn(&mut st, 7);
+    eight = sizeConstIn(&mut st, 8);
+    st.defState.implConstEqs.insert((pr2Txt("Tag"), pr2Txt("Seven")), [ConstEq { lhs: nOfT, rhs: seven }]);
+    sevenGood = namedTyIn(&mut st, pr2Txt("Seven"), [good]);
+    sevenBad = namedTyIn(&mut st, pr2Txt("Seven"), [bad]);
+    if !proves(&mut st, quant(clone(oneA), sevenGood, "Tag", [])) { return 160; };
+    if !refutes(&mut st, quant(clone(oneA), sevenBad, "Tag", []), "no impl gives Bad: Measure") { return 161; };
+    st.defState.implConstEqs.insert((pr2Txt("Tag"), pr2Txt("Seven")), [ConstEq { lhs: nOfT, rhs: eight }]);
+    if !refutes(&mut st, quant(clone(oneA), sevenGood, "Tag", []), "7 is not 8") { return 162; };
+    return 0;
+};
+
+// fn g<^I> where IntTake: for 'a: Take<'a, Token<I>>, I not known: it waits, whether asked by the call or directly
+fn testInterfaceUnknown() -> Int ~ {
+    st = inferenceState();
+    ltA = lParamIn(&mut st, pr2Txt("'a"));
+    intTy = simpleTyIn(&mut st, TyKind::Int);
+    take = namedTyIn(&mut st, pr2Txt("IntTake"), []);
+    st.generics.insert(pr2Txt("Token"), structGenericWith([pr2Txt("^I")], [], [], [], false));
+    tyI = iParamIn(&mut st, pr2Txt("I"));
+    tokenI = namedTyIn(&mut st, pr2Txt("Token"), [tyI]);
+    qTok = quant([pr2Txt("'a")], take, "Take", [ltA, tokenI]);
+    st = freshInterface(st); varI = st.ty;
+    before = shapeOf(&st);
+    out = proveQuantBoundWith(&mut st, &qTok, [pr2Txt("^I")], [varI]);
+    (code, text) = judged(&st, &before, out);
+    if code != 3 { return 170; };
+    tm = mkTemplate([pr2Txt("^I")], intTy, [], [], [qTok]);
+    let noSizes: List<Int> = [];
+    st = inferQuantBounds(st, pr2Txt("g"), &tm, &noSizes, [varI]);
+    if st.status = 0 || !st.msg.contains("cannot be worked out") { return 171; };
+    return 0;
+};
+
+// P::Out = (U, Good::Out) with P::Out = (Int, Int): the projection that waits on nothing is reduced beside U
+fn testMixedEquality() -> Int ~ {
+    st = inferenceState();
+    intTy = simpleTyIn(&mut st, TyKind::Int);
+    good = namedTyIn(&mut st, pr2Txt("Good"), []);
+    duet = namedTyIn(&mut st, pr2Txt("Duet"), []);
+    both = tupleTyIn(&mut st, [intTy, intTy]);
+    d1 = addImpl(&mut st, "Producer", "Producer", "Duet", duet, [], []);
+    d2 = setAssoc(&mut st, "Producer", "Duet", "Out", duet, both);
+    tyP = tyParam(&mut st, "P");
+    tyU = tyParam(&mut st, "U");
+    outP = tyProj(&mut st, tyP, "Producer", [], "Out");
+    outGood = tyProj(&mut st, good, "Producer", [], "Out");
+    mixed = tupleTyIn(&mut st, [tyU, outGood]);
+    st = freshVar(st); varU = st.ty;
+    let noGoals: List<QuantBoundInfo> = [];
+    let eqs: List<ProjEq> = [ProjEq { lhs: outP, rhs: mixed }];
+    st = solveQuantObligations(st, pr2Txt("call to f"), &noGoals, &eqs, [pr2Txt("P"), pr2Txt("U")], [duet, varU]);
+    if st.status != 0 || kindOf(&st, resolve(&st, varU)) != TyKind::Int { return 180; };
+    return 0;
+};
+
+// Take<'s, Int> beside Take<'static, X::Out>: they differ in lifetimes alone only when X::Out is Int
+fn testErasedProjection() -> Int ~ {
+    st = inferenceState();
+    ltA = lParamIn(&mut st, pr2Txt("'a"));
+    ltS = lParamIn(&mut st, pr2Txt("'s"));
+    fixed = lStaticIn(&mut st);
+    intTy = simpleTyIn(&mut st, TyKind::Int);
+    boolTy = simpleTyIn(&mut st, TyKind::Bool);
+    good = namedTyIn(&mut st, pr2Txt("Good"), []);
+    flag = namedTyIn(&mut st, pr2Txt("FlagOut"), []);
+    d1 = addImpl(&mut st, "Producer", "Producer", "FlagOut", flag, [], []);
+    d2 = setAssoc(&mut st, "Producer", "FlagOut", "Out", flag, boolTy);
+    outFlag = tyProj(&mut st, flag, "Producer", [], "Out");
+    outGood = tyProj(&mut st, good, "Producer", [], "Out");
+    apart = namedTyIn(&mut st, pr2Txt("Apart"), []);
+    d3 = addImpl(&mut st, "Take", "Take<'s, Int>", "Apart", apart, [ltS, intTy], []);
+    d4 = addImpl(&mut st, "Take", "Take<'static, FlagOut::Out>", "Apart", apart, [fixed, outFlag], []);
+    qApart = quant([pr2Txt("'a")], apart, "Take", [ltA, intTy]);
+    (c1, s1) = judge(&mut st, &qApart);
+    if c1 != 1 || !s1.eqStr("Take<'s, Int>") { return 190; };
+    d5 = reverseSpecs(&mut st, "Take", "Apart");
+    (c2, s2) = judge(&mut st, &qApart);
+    if c2 != 1 || !s2.eqStr("Take<'s, Int>") { return 191; };
+    alike = namedTyIn(&mut st, pr2Txt("Alike"), []);
+    d6 = addImpl(&mut st, "Take", "Take<'s, Int>", "Alike", alike, [ltS, intTy], []);
+    d7 = addImpl(&mut st, "Take", "Take<'static, Good::Out>", "Alike", alike, [fixed, outGood], []);
+    if !refutes(&mut st, quant([pr2Txt("'a")], alike, "Take", [ltA, intTy]), "lifetimes alone") { return 192; };
+    return 0;
+};
+
+// struct Duo<'x, 'y>, with no `where`: an argument too few is no region left out
+fn testArity() -> Int ~ {
+    st = proofState();
+    let oneA: List<String> = [pr2Txt("'a")];
+    ltA = lParamIn(&mut st, pr2Txt("'a"));
+    anyTaker = namedTyIn(&mut st, pr2Txt("AnyTaker"), []);
+    tyT = tyParam(&mut st, "T");
+    intTy = simpleTyIn(&mut st, TyKind::Int);
+    d1 = addImpl(&mut st, "Accept", "Accept<T>", "AnyTaker", anyTaker, [tyT], []);
+    st.generics.insert(pr2Txt("Duo"), structGenericWith([pr2Txt("'x"), pr2Txt("'y")], [], [], [], false));
+    duo2 = namedTyIn(&mut st, pr2Txt("Duo"), [ltA, ltA]);
+    duo1 = namedTyIn(&mut st, pr2Txt("Duo"), [ltA]);
+    duo0 = namedTyIn(&mut st, pr2Txt("Duo"), []);
+    duoT = namedTyIn(&mut st, pr2Txt("Duo"), [ltA, intTy]);
+    if !proves(&mut st, quant(clone(oneA), anyTaker, "Accept", [duo2])) { return 200; };
+    if !refutes(&mut st, quant(clone(oneA), anyTaker, "Accept", [duo1]), "arguments that are not its parameters'") { return 201; };
+    if !refutes(&mut st, quant(clone(oneA), anyTaker, "Accept", [duo0]), "arguments that are not its parameters'") { return 202; };
+    if !refutes(&mut st, quant(clone(oneA), anyTaker, "Accept", [duoT]), "arguments that are not its parameters'") { return 203; };
+    return 0;
+};
+
+// An error the caller already has stays as it is
+fn testEarlierError() -> Int ~ {
+    st = inferenceState();
+    ltA = lParamIn(&mut st, pr2Txt("'a"));
+    picker = namedTyIn(&mut st, pr2Txt("Picker"), []);
+    goals = [quant([pr2Txt("'a")], picker, "Peek", [ltA])];
+    let noEqs: List<ProjEq> = [];
+    let noNames: List<String> = [];
+    let noVals: List<Int> = [];
+    st.status = 1;
+    st.msg = pr2Txt("an earlier error");
+    if !refutes(&mut st, &get(goals, 0), "an earlier error") || !st.msg.eqStr("an earlier error") { return 210; };
+    st = solveQuantObligations(st, pr2Txt("call to f"), &goals, &noEqs, &noNames, &noVals);
+    if st.status != 1 || !st.msg.eqStr("an earlier error") { return 211; };
+    return 0;
+};
+
+// A message says `'z` for the slot the source calls 'z, and the lifetime an impl is fixed at
+fn testMessages() -> Int ~ {
+    st = proofState();
+    ltZ = lParamIn(&mut st, pr2Txt("'z"));
+    only = namedTyIn(&mut st, pr2Txt("StaticOnly"), []);
+    tyF = tyParam(&mut st, "F");
+    before = shapeOf(&st);
+    out = proveQuantBound(&mut st, quant([pr2Txt("'z")], tyF, "Peek", [ltZ]));
+    if shapeOf(&st) != before || !(out is QuantOutcome::Refuted) { return 220; };
+    why = (out as QuantOutcome::Refuted).why;
+    if !why.contains("no impl gives F: Peek<'z>") || why.contains("$hrtb$") { return 221; };
+    if !refutes(&mut st, quant([pr2Txt("'z")], only, "Peek", [ltZ]), "StaticOnly: Peek<'static>") { return 222; };
+    return 0;
+};
+
+// The traits the language decides, and an associated type's own `where`
+fn testMarkersAndGats() -> Int ~ {
+    st = proofState();
+    let oneA: List<String> = [pr2Txt("'a")];
+    ltA = lParamIn(&mut st, pr2Txt("'a"));
+    fixed = lStaticIn(&mut st);
+    intTy = simpleTyIn(&mut st, TyKind::Int);
+    refA = tyRefTo(&mut st, intTy, ltA);
+    refStatic = tyRefTo(&mut st, intTy, fixed);
+    st.wireProtocols.insert(pr2Txt("NoRef"), [pr2Txt("NoRef")]);
+    st.wireProtocols.insert(pr2Txt("Copy"), [pr2Txt("Copy")]);
+    if !proves(&mut st, quant(clone(oneA), refStatic, "NoRef", [])) { return 230; };
+    if !refutes(&mut st, quant(clone(oneA), refA, "NoRef", []), "&'a Int may hold a reference") { return 231; };
+    st = fnTy(st, [intTy], intTy); fnT = st.ty;
+    if !proves(&mut st, quant(clone(oneA), fnT, "Copy", [])) || !proves(&mut st, quant(clone(oneA), fnT, "NoRef", [])) { return 232; };
+    tyF = tyParam(&mut st, "F");
+    if !proves(&mut st, quant(clone(oneA), refA, "std$core$ownership$Send", [])) || !proves(&mut st, quant(clone(oneA), refA, "std$core$ownership$Sync", [])) { return 233; };
+    if !refutes(&mut st, quant(clone(oneA), tyF, "std$core$ownership$Send", []), "F cannot be sent or shared") { return 234; };
+    if !refutes(&mut st, quant(clone(oneA), tyF, "std$core$ownership$Sync", []), "F cannot be sent or shared") { return 235; };
+    st.activeBounds.push(mkOrdBound("F", "std$core$ownership$Send", []));
+    if !proves(&mut st, quant(clone(oneA), tyF, "std$core$ownership$Send", [])) { return 236; };
+
+    // trait Lend { type Item<'x> where 'x: ..; }; impl Lend for Lender { type Item<'y> = &'y Int; }
+    d1 = addTrait(&mut st, "Lend", [], []);
+    whSelf = outlivesWhere(&mut st, Lifetime::LParam { name: pr2Txt("'x") }, Lifetime::LParam { name: pr2Txt("'x") });
+    whStatic = outlivesWhere(&mut st, Lifetime::LParam { name: pr2Txt("'x") }, Lifetime::LStatic);
+    st.traitAssocTypes.insert(pr2Txt("Lend"), [TraitAssocType { name: pr2Txt("Item"), gatParams: [pr2Txt("'x")], boundsNode: 0 - 1, whereNode: whSelf, hasDefault: false, defaultTyNode: 0 - 1 }]);
+    lender = namedTyIn(&mut st, pr2Txt("Lender"), []);
+    d2 = addImpl(&mut st, "Lend", "Lend", "Lender", lender, [], []);
+    ltY = lParamIn(&mut st, pr2Txt("'y"));
+    refY = tyRefTo(&mut st, intTy, ltY);
+    st.implAssocTypes.insert((pr2Txt("Lend"), pr2Txt("Lender")), [ImplAssocType { name: pr2Txt("Item"), gatParams: [pr2Txt("'y")], selfPatTy: lender, rhsTy: refY, rhsNode: 0 - 1 }]);
+    st.hasProjections = true;
+    itemA = addTyIn(&mut st, Ty { kind: TyKind::Proj, name: pr2Txt("Item"), args: [lender, ltA], n: 0 - 1, flag: false, sizes: [pr2Txt("0")], types: [pr2Txt("Lend")] });
+    tyT = tyParam(&mut st, "T");
+    anyTaker = namedTyIn(&mut st, pr2Txt("AnyTaker"), []);
+    d3 = addImpl(&mut st, "Accept", "Accept<T>", "AnyTaker", anyTaker, [tyT], []);
+    if !proves(&mut st, quant(clone(oneA), anyTaker, "Accept", [itemA])) { return 237; };
+    st.traitAssocTypes.insert(pr2Txt("Lend"), [TraitAssocType { name: pr2Txt("Item"), gatParams: [pr2Txt("'x")], boundsNode: 0 - 1, whereNode: whStatic, hasDefault: false, defaultTyNode: 0 - 1 }]);
+    if !refutes(&mut st, quant(clone(oneA), anyTaker, "Accept", [itemA]), "'a does not outlive 'static") { return 238; };
+    return 0;
+};
+
+fn mkTypeArgNode(st: &mut St, ty: Type) -> Int writes(st) ~ {
+    ti = putN(st, AstNode::Type { value: ty });
+    av = AstArg::ArgType { t: ti };
+    a = putN(st, AstNode::Arg { value: av });
+    ev = AstArgs::End;
+    e = putN(st, AstNode::Args { value: ev });
+    cv = AstArgs::Cons { head: a, tail: e };
+    return putN(st, AstNode::Args { value: cv });
+};
+
+fn testRound2Fixes() -> Int ~ {
+    st = proofState();
+    let oneA: List<String> = [pr2Txt("'a")];
+    let twoAB: List<String> = [pr2Txt("'a"), pr2Txt("'b")];
+    ltA = lParamIn(&mut st, pr2Txt("'a"));
+    ltB = lParamIn(&mut st, pr2Txt("'b"));
+    intTy = simpleTyIn(&mut st, TyKind::Int);
+    boolTy = simpleTyIn(&mut st, TyKind::Bool);
+    tyT = tyParam(&mut st, "T");
+    tyF = tyParam(&mut st, "F");
+
+    // R2-B1: parameterized supertrait diamond (Left: Base<Int>, Right: Base<Bool>, Both: Left + Right vs Right + Left)
+    d1 = addTrait(&mut st, "Base", [pr2Txt("T")], [pr2Txt("Out")]);
+    st.traitAssocConsts.insert(pr2Txt("Base"), [TraitAssocConst { name: pr2Txt("K"), tyNode: 0 - 1, insNode: 0 - 1, hasDefault: false, defaultExprNode: 0 - 1 }]);
+    d2 = addTrait(&mut st, "Left", [], []);
+    d3 = addTrait(&mut st, "Right", [], []);
+    d4 = addTrait(&mut st, "SameR", [], []);
+    d5 = addTrait(&mut st, "Both", [], []);
+    d6 = addTrait(&mut st, "SameBoth", [], []);
+    intArgsN = mkTypeArgNode(&mut st, Type::TInt);
+    boolArgsN = mkTypeArgNode(&mut st, Type::TBool);
+    st.traitSupers.insert(pr2Txt("Left"), [TraitSuper { lts: [], name: pr2Txt("Base"), argsNode: intArgsN, csNode: 0 - 1 }]);
+    st.traitSupers.insert(pr2Txt("Right"), [TraitSuper { lts: [], name: pr2Txt("Base"), argsNode: boolArgsN, csNode: 0 - 1 }]);
+    st.traitSupers.insert(pr2Txt("SameR"), [TraitSuper { lts: [], name: pr2Txt("Base"), argsNode: intArgsN, csNode: 0 - 1 }]);
+    supL = TraitSuper { lts: [], name: pr2Txt("Left"), argsNode: 0 - 1, csNode: 0 - 1 };
+    supR = TraitSuper { lts: [], name: pr2Txt("Right"), argsNode: 0 - 1, csNode: 0 - 1 };
+    supSR = TraitSuper { lts: [], name: pr2Txt("SameR"), argsNode: 0 - 1, csNode: 0 - 1 };
+    st.traitSupers.insert(pr2Txt("Both"), [clone(supL), clone(supR)]);
+    st.traitSupers.insert(pr2Txt("SameBoth"), [clone(supL), clone(supSR)]);
+    good = namedTyIn(&mut st, pr2Txt("Good"), []);
+    sink = namedTyIn(&mut st, pr2Txt("Sink"), []);
+    d7 = addImpl(&mut st, "Base", "Base<Int>", "Good", good, [intTy], []);
+    d8 = addImpl(&mut st, "Base", "Base<Bool>", "Good", good, [boolTy], []);
+    d9 = setAssoc(&mut st, "Base<Int>", "Good", "Out", good, intTy);
+    d10 = setAssoc(&mut st, "Base<Bool>", "Good", "Out", good, boolTy);
+    st.implAssocConsts.insert((pr2Txt("Base<Int>"), pr2Txt("Good")), [ImplAssocConst { name: pr2Txt("K"), selfPatTy: good, ty: intTy, valNode: 0 - 1, hasInt: true, intVal: 7, symSize: 0 - 1 }]);
+    st.implAssocConsts.insert((pr2Txt("Base<Bool>"), pr2Txt("Good")), [ImplAssocConst { name: pr2Txt("K"), selfPatTy: good, ty: intTy, valNode: 0 - 1, hasInt: true, intVal: 9, symSize: 0 - 1 }]);
+    d11 = addImpl(&mut st, "Left", "Left", "Good", good, [], []);
+    d12 = addImpl(&mut st, "Right", "Right", "Good", good, [], []);
+    d13 = addImpl(&mut st, "SameR", "SameR", "Good", good, [], []);
+    d14 = addImpl(&mut st, "Both", "Both", "Good", good, [], []);
+    d15 = addImpl(&mut st, "SameBoth", "SameBoth", "Good", good, [], []);
+    d16 = addImpl(&mut st, "Accept", "Accept<Int>", "Sink", sink, [intTy], []);
+    d17 = addImpl(&mut st, "Accept", "Accept<Bool>", "Sink", sink, [boolTy], []);
+    pBoth = tyProj(&mut st, good, "Both", [], "Out");
+    pSame = tyProj(&mut st, good, "SameBoth", [], "Out");
+    if !refutes(&mut st, quant(clone(oneA), sink, "Accept", [pBoth]), "different arguments") { return 240; };
+    st.traitSupers.insert(pr2Txt("Both"), [clone(supR), clone(supL)]);
+    if !refutes(&mut st, quant(clone(oneA), sink, "Accept", [pBoth]), "different arguments") { return 241; };
+    if !proves(&mut st, quant(clone(oneA), sink, "Accept", [pSame])) { return 242; };
+    // Diamond associated constant: competing paths rejected, agreeing paths proved
+    seven = sizeConstIn(&mut st, 7);
+    kBoth = addTyIn(&mut st, Ty { kind: TyKind::SizeAssoc, name: pr2Txt("K"), args: [good], n: 0 - 1, flag: false, sizes: [], types: [pr2Txt("Both")] });
+    kSame = addTyIn(&mut st, Ty { kind: TyKind::SizeAssoc, name: pr2Txt("K"), args: [good], n: 0 - 1, flag: false, sizes: [], types: [pr2Txt("SameBoth")] });
+    cTag = namedTyIn(&mut st, pr2Txt("CTag"), []);
+    d18 = addImpl(&mut st, "Tag", "Tag", "CTag", cTag, [], []);
+    st.defState.implConstEqs.insert((pr2Txt("Tag"), pr2Txt("CTag")), [ConstEq { lhs: kBoth, rhs: seven }]);
+    if !refutes(&mut st, quant(clone(oneA), cTag, "Tag", []), "different arguments") { return 243; };
+    st.defState.implConstEqs.insert((pr2Txt("Tag"), pr2Txt("CTag")), [ConstEq { lhs: kSame, rhs: seven }]);
+    if !proves(&mut st, quant(clone(oneA), cTag, "Tag", [])) { return 244; };
+
+    // R2-B2: nested reference WF inside ordinary fn(...) type argument
+    anyTaker = namedTyIn(&mut st, pr2Txt("AnyTaker"), []);
+    d19 = addImpl(&mut st, "Accept", "Accept<T>", "AnyTaker", anyTaker, [tyT], []);
+    refB = tyRefTo(&mut st, intTy, ltB);
+    refAB = tyRefTo(&mut st, refB, ltA);
+    refA = tyRefTo(&mut st, intTy, ltA);
+    refAA = tyRefTo(&mut st, refA, ltA);
+    st = fnTy(st, [refAB], intTy); fnBad = st.ty;
+    st = fnTy(st, [refAA], intTy); fnOk = st.ty;
+    if !refutes(&mut st, quant(clone(twoAB), anyTaker, "Accept", [fnBad]), "&'b Int does not outlive 'a") { return 245; };
+    if !proves(&mut st, quant(clone(oneA), anyTaker, "Accept", [fnOk])) { return 246; };
+
+    // R2-M1: unresolved variable hidden behind an assumed projection equality must defer (never prove/refute prematurely)
+    st.activeBounds.push(mkOrdBound("F", "Producer", []));
+    st = freshVar(st); varU = st.ty;
+    fOut = tyProj(&mut st, tyF, "Producer", [], "Out");
+    st.projEqs.push(ProjEq { lhs: fOut, rhs: varU });
+    st.hasProjections = true;
+    (cGen, sGen) = judge(&mut st, quant(clone(oneA), anyTaker, "Accept", [fOut]));
+    if cGen != 3 { return 247; };
+    (cDist, sDist) = judge(&mut st, quant(clone(oneA), sink, "Accept", [fOut]));
+    if cDist != 3 { return 248; };
+    st = unify(st, varU, intTy);
+    if !st.ok { return 249; };
+    (cRes, sRes) = judge(&mut st, quant(clone(oneA), sink, "Accept", [fOut]));
+    if cRes != 1 || !sRes.eqStr("Accept<Int>") { return 250; };
+
+    // R3-M1: hidden projection dependency in solveQuantObligations must defer (both equality orders) and fail cleanly when permanently unresolved
+    for order in 0..2 {
+        stE = inferenceState();
+        ltAe = lParamIn(&mut stE, pr2Txt("'a"));
+        intE = simpleTyIn(&mut stE, TyKind::Int);
+        goodE = namedTyIn(&mut stE, pr2Txt("Good"), []);
+        takeE = namedTyIn(&mut stE, pr2Txt("IntTake"), []);
+        tyFe = tyParam(&mut stE, "F");
+        tyUe = tyParam(&mut stE, "U");
+        tyVe = tyParam(&mut stE, "V");
+        stE.activeBounds.push(mkOrdBound("F", "Producer", []));
+        stE = freshVar(stE); varUe = stE.ty;
+        stE = freshVar(stE); varVe = stE.ty;
+        fOutE = tyProj(&mut stE, tyFe, "Producer", [], "Out");
+        gOutE = tyProj(&mut stE, goodE, "Producer", [], "Out");
+        stE.projEqs.push(ProjEq { lhs: fOutE, rhs: varUe });
+        stE.hasProjections = true;
+        eqFV = ProjEq { lhs: fOutE, rhs: tyVe };
+        eqGU = ProjEq { lhs: gOutE, rhs: tyUe };
+        eqList = if order = 0 { [clone(eqFV), clone(eqGU)] } else { [clone(eqGU), clone(eqFV)] };
+        goalE = [quant([pr2Txt("'a")], takeE, "Take", [ltAe, tyVe])];
+        stE = solveQuantObligations(stE, pr2Txt("call to r3"), &goalE, &eqList, [pr2Txt("U"), pr2Txt("V")], [varUe, varVe]);
+        if stE.status != 0 || kindOf(&stE, resolve(&stE, varUe)) != TyKind::Int || kindOf(&stE, resolve(&stE, varVe)) != TyKind::Int {
+            return if order = 0 { 251 } else { 252 };
+        };
+    };
+    // Permanently unresolved control: F::Out = ?V alone with F::Out = ?U must reject cleanly as unworked-out
+    stU = inferenceState();
+    ltAu = lParamIn(&mut stU, pr2Txt("'a"));
+    takeU = namedTyIn(&mut stU, pr2Txt("IntTake"), []);
+    tyFu = tyParam(&mut stU, "F");
+    tyVu = tyParam(&mut stU, "V");
+    stU.activeBounds.push(mkOrdBound("F", "Producer", []));
+    stU = freshVar(stU); varUu = stU.ty;
+    stU = freshVar(stU); varVu = stU.ty;
+    fOutU = tyProj(&mut stU, tyFu, "Producer", [], "Out");
+    stU.projEqs.push(ProjEq { lhs: fOutU, rhs: varUu });
+    stU.hasProjections = true;
+    eqOnly = [ProjEq { lhs: fOutU, rhs: tyVu }];
+    goalU = [quant([pr2Txt("'a")], takeU, "Take", [ltAu, tyVu])];
+    stU = solveQuantObligations(stU, pr2Txt("call to r3u"), &goalU, &eqOnly, [pr2Txt("V")], [varVu]);
+    if stU.status = 0 || !stU.msg.contains("cannot be worked out") { return 253; };
+    return 0;
+};
+
+fn runHrtbProofEnginePr2Fixture() -> Int ~ {
+    r1 = testRigidOpening();
+    if r1 != 0 { return r1; };
+    r2 = testRigidIsolation();
+    if r2 != 0 { return r2; };
+    r3 = testOutlivesAndWellFormedness();
+    if r3 != 0 { return r3; };
+    r4 = testProjections();
+    if r4 != 0 { return r4; };
+    r5 = testCandidates();
+    if r5 != 0 { return r5; };
+    r6 = testLimits();
+    if r6 != 0 { return r6; };
+    r7 = testInference();
+    if r7 != 0 { return r7; };
+    r8 = testTemplateFixedPoint();
+    if r8 != 0 { return r8; };
+    r9 = testOpenAssumptions();
+    if r9 != 0 { return r9; };
+    r10 = testQualifiedOwner();
+    if r10 != 0 { return r10; };
+    r11 = testConstants();
+    if r11 != 0 { return r11; };
+    r12 = testInterfaceUnknown();
+    if r12 != 0 { return r12; };
+    r13 = testMixedEquality();
+    if r13 != 0 { return r13; };
+    r14 = testErasedProjection();
+    if r14 != 0 { return r14; };
+    r15 = testArity();
+    if r15 != 0 { return r15; };
+    r16 = testEarlierError();
+    if r16 != 0 { return r16; };
+    r17 = testMessages();
+    if r17 != 0 { return r17; };
+    r18 = testMarkersAndGats();
+    if r18 != 0 { return r18; };
+    r19 = testRound2Fixes();
+    if r19 != 0 { return r19; };
+    dOk = "HRTB_PROOF_ENGINE_PR2_OK\n".print();
+    return 0;
+};

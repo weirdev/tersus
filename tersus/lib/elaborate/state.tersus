@@ -456,6 +456,9 @@ struct DefState {
     pub implQuantIdx: HashMap<(String, String), Int>,
     pub implQuantPool: List<List<QuantBoundInfo>>,
     pub quantBoundsOut: List<QuantBoundInfo>,
+    pub activeQuantBounds: List<QuantBoundInfo>,
+    // How many universal proofs are open: rigid lifetimes exist only while this is above zero.
+    pub rigidScope: Int,
 };
 fn emptyDefState() -> DefState ~ {
     return DefState {
@@ -485,6 +488,8 @@ fn emptyDefState() -> DefState ~ {
         implQuantIdx: HashMap::new(),
         implQuantPool: [],
         quantBoundsOut: [],
+        activeQuantBounds: [],
+        rigidScope: 0,
     };
 };
 fn copyDefState(ds: &DefState) -> DefState ~ {
@@ -515,6 +520,8 @@ fn copyDefState(ds: &DefState) -> DefState ~ {
         implQuantIdx: clone(ds.implQuantIdx),
         implQuantPool: clone(ds.implQuantPool),
         quantBoundsOut: clone(ds.quantBoundsOut),
+        activeQuantBounds: clone(ds.activeQuantBounds),
+        rigidScope: ds.rigidScope,
     };
 };
 
@@ -1973,6 +1980,41 @@ fn lStaticIn(st: &mut St) -> Int writes(st) ~ {
 fn lParamIn(st: &mut St, name: String) -> Int writes(st) ~ {
     return addTyIn(st, Ty { kind: TyKind::LifetimeParam, name: name, args: [], n: 0, flag: false, sizes: [], types: [] });
 };
+// A rigid lifetime is what a higher-ranked binder's slot is opened to: a LifetimeParam whose name no source lifetime can
+// have (the lexer takes no `$`), so it is the same lifetime as itself alone.
+fn isRigidLifetimeName(name: &String) -> Bool ~ { return name.startsWith("'$hrtb$"); };
+fn rigidLifetimeName(scope: Int, slot: Int) -> String ~ {
+    return catStrings(catSStr(catStrS("'$hrtb$", intText(scope)), "."), intText(slot));
+};
+fn lRigidIn(st: &mut St, name: String) -> Int writes(st) ~ { return lParamIn(st, name); };
+fn isRigidLifetime(st: &St, t: Int) -> Bool ~ {
+    xr = tyRef(st, resolve(st, t));
+    if !(xr is Option::Some) { return false; };
+    x = (xr as Option::Some).value;
+    return (*x).kind = TyKind::LifetimeParam && isRigidLifetimeName(&(*x).name);
+};
+fn tyMentionsRigid(st: &St, t: Int) -> Bool ~ {
+    r = resolve(st, t);
+    if isRigidLifetime(st, r) { return true; };
+    for i in 0..argsLen(st, r) { if tyMentionsRigid(st, argAt(st, r, i)) { return true; }; };
+    return false;
+};
+// The distinct inference variables of every kind left in a type (all kinds draw their numbers from st.next)
+fn collectUnknownVars(st: &St, t: Int, out: &mut List<Int>) -> Int writes(out) ~ {
+    r = resolve(st, t);
+    match kindOf(st, r) {
+        TyKind::Var | TyKind::SizeVar | TyKind::RegionVar | TyKind::LifetimeVar | TyKind::IfaceVar => {
+            n = numberOf(st, r);
+            known = false;
+            for i in 0..size(out) { if nth(out, i) = n { known = true; }; };
+            if !known { out.push(n); };
+            return 0;
+        },
+        _ => { },
+    };
+    for i in 0..argsLen(st, r) { d = collectUnknownVars(st, argAt(st, r, i), out); };
+    return 0;
+};
 fn lScoped(st: St) -> St ~ {
     dAt9 = lScopedIn(&mut st);
     return st;
@@ -1985,10 +2027,13 @@ fn lParam(st: St, name: String) -> St ~ {
     dAt9 = lParamIn(&mut st, name);
     return st;
 };
-fn freshLifetime(st: St) -> St ~ {
+fn freshLifetimeIn(st: &mut St) -> Int writes(st) ~ {
     n = st.next;
     stu6 = n + 1; st.next = stu6;
-    dAt9 = addTyIn(&mut st, Ty { kind: TyKind::LifetimeVar, name: String::new(), args: [], n: n, flag: false, sizes: [], types: [] });
+    return addTyIn(st, Ty { kind: TyKind::LifetimeVar, name: String::new(), args: [], n: n, flag: false, sizes: [], types: [] });
+};
+fn freshLifetime(st: St) -> St ~ {
+    dAt9 = freshLifetimeIn(&mut st);
     return st;
 };
 fn isStaticRefTy(st: &St, t: Int) -> Bool ~ {
@@ -2036,7 +2081,8 @@ fn lifetimeOutlives(st: &St, longer: Int, shorter: Int) -> Bool ~ {
         TyKind::LifetimeScoped => { return sk = TyKind::LifetimeScoped; },
         TyKind::LifetimeParam => {
             match sk {
-                TyKind::LifetimeScoped => { return true; },
+                // (a function's own lifetimes outlive its loans; one a binder stands for need not)
+                TyKind::LifetimeScoped => { return st.defState.rigidScope = 0 || !isRigidLifetime(st, lxId); },
                 TyKind::LifetimeParam => {
                     lr = tyRef(st, lxId);
                     sr = tyRef(st, sxId);
@@ -2203,7 +2249,7 @@ fn typeOutlives(st: &St, tyId: Int, ltId: Int, depth: Int) -> Bool ~ {
 fn typeOutlivesGo(st: &St, tyId: Int, ltId: Int, seen: &List<String>, depth: Int) -> Bool ~ {
     if depth > 16 || tyId < 0 { return false; };
     sk = if ltId >= 0 { kindOf(st, resolve(st, ltId)) } else { TyKind::LifetimeScoped };
-    if sk = TyKind::LifetimeScoped { return true; };
+    if sk = TyKind::LifetimeScoped { return st.defState.rigidScope = 0 || !tyMentionsRigid(st, tyId); };
     r = resolve(st, tyId);
     x = tyAt(st, r);
     match x.kind {
@@ -2608,6 +2654,11 @@ fn refWfTooDeepIn(st: &mut St, root: Int) -> Int ~ {
     msg = catStrS("Type error: type nests too deeply to check that its references are well-formed: ", render(st, root));
     return failIn(st, msg);
 };
+// Whether a reference with a scoped loan (written or left out) is to something that holds a rigid lifetime
+fn scopedRefHoldsRigid(st: &St, r: Int) -> Bool ~ {
+    if argsLen(st, r) >= 2 && kindOf(st, resolve(st, argAt(st, r, 1))) != TyKind::LifetimeScoped { return false; };
+    return tyMentionsRigid(st, argAt(st, r, 0));
+};
 // `active` holds the generic instances being checked on the current path below the shallow levels (which the depth
 // already bounds), so a recursive one is checked once per path, whatever its siblings are. `root` is the type asked about.
 fn checkGenericFieldRefWellFormedIn(st: &mut St, t: Int, root: Int, gName: &String, args: &List<Int>, active: &mut List<String>, depth: Int) -> Int writes(st, active) ~ {
@@ -2693,6 +2744,10 @@ fn checkRefWellFormedGoIn(st: &mut St, t: Int, root: Int, active: &mut List<Stri
     x = tyAt(st, r);
     match x.kind {
         TyKind::Ref | TyKind::MutRef => {
+            if st.defState.rigidScope > 0 && scopedRefHoldsRigid(st, r) {
+                msgR = catStrS("Type error: reference type not well-formed: a scoped loan of ", catSStr(render(st, nth(&x.args, 0)), " may outlive its higher-ranked lifetime"));
+                return failIn(st, msgR);
+            };
             if size(&x.args) >= 2 {
                 inner = nth(&x.args, 0);
                 rl = resolve(st, nth(&x.args, 1));
@@ -3099,6 +3154,7 @@ fn occurs(st: &St, v: Int, t: Int) -> Bool ~ {
     return false;
 };
 fn bindVar(st: St, n: Int, t: Int) -> St ~ {
+    if st.defState.rigidScope > 0 && tyMentionsRigid(&st, t) { st.ok = false; return st; };
     if st.logging { st.undo.push(n); };
     st.subst.insert(n, t);
     stu9 = HashMap::new(); st.storeCache = stu9; st.ok = true;
@@ -3167,6 +3223,11 @@ fn unifyRegion(st: St, a: Int, b: Int) -> St ~ {
 fn unifyLifetime(st: St, a: Int, b: Int) -> St ~ {
     x = resolve(st, a);
     y = resolve(st, b);
+    if st.defState.rigidScope > 0 && (isRigidLifetime(&st, x) || isRigidLifetime(&st, y)) {
+        sameRigid = sameTy(&st, x, y);
+        st.ok = sameRigid;
+        return st;
+    };
     kx = kindOf(st, x);
     ky = kindOf(st, y);
     if kx = TyKind::LifetimeVar && ky = TyKind::LifetimeVar && numberOf(st, x) = numberOf(st, y) { st.ok = true; return st; };
@@ -4463,6 +4524,9 @@ fn genericSubstKeys(st: &St, params: &List<String>, args: &List<Int>) -> (List<S
             } else if isRegionParamName(&gp) {
                 rb = regionParamBase(&gp);
                 keys.push(patBindKey(TyKind::RegionParam, &rb));
+            } else if isInterfaceParamName(&gp) {
+                // (the name in the list has the `^` that patBindKey puts in front of an interface parameter's)
+                keys.push(clone(gp));
             } else if size(&gp.bytes) > 0 && toInt(get(&gp.bytes, 0)) >= 65 && toInt(get(&gp.bytes, 0)) <= 90 {
                 keys.push(patBindKey(TyKind::Param, &gp));
             } else {

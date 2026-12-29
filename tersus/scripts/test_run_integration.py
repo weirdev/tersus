@@ -57,7 +57,8 @@ class ManifestTest(unittest.TestCase):
         for script in ('scripts/check-flat-pattern-integration.sh',
                        'scripts/check-owned-blocking-integration.sh',
                        'scripts/check-impl-header-integration.sh',
-                       'scripts/check-hrtb-pr1.sh'):
+                       'scripts/check-hrtb-pr1.sh',
+                       'scripts/check-hrtb-pr2.sh'):
             shell = (runner.ROOT / script).read_text()
             delegated.update(re.findall(r'tests/integration/([\w.]+)(?![\w./])', shell))
         helpers = {
@@ -96,9 +97,9 @@ class ManifestTest(unittest.TestCase):
                 'env', 'TERSUS_THINLTO_JOBS=2', 'python3', f'tests/integration/{suite.name}.py', './tersus',
             ])
         self.assertEqual([[s.name for s in lane.suites] for lane in heavy_a.lanes], [
-            ['mir_passes_and_cli:checked'], ['d2a_partition_stripe:checked', 'opt_replay', 'counted_loops', 'native_build_options', 'hrtb-pr1'],
+            ['mir_passes_and_cli:checked'], ['d2a_partition_stripe:checked', 'opt_replay', 'counted_loops', 'native_build_options', 'hrtb-pr1', 'hrtb-pr2'],
         ])
-        self.assertEqual(heavy_a.lanes[1].suites[-2].argv, [
+        self.assertEqual(heavy_a.lanes[1].suites[-3].argv, [
             'env', 'TERSUS_THINLTO_JOBS=2', 'python3', 'tests/integration/native_build_options.py', './tersus',
         ])
         self.assertEqual([[s.name for s in lane.suites] for lane in patterns_b1.lanes], [

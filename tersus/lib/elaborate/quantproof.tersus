@@ -1,0 +1,1768 @@
+import std::core::types { Option };
+
+import data::ast::ast { AstAssocConstraint, AstNode, AstWherePred };
+import data::codec::codec {
+    catStrS,
+    catSStr,
+    catStrings,
+    isImplicitRegionParam,
+    isInterfaceParamName,
+    isLifetimeParamName,
+    isRegionParamName,
+    regionParamBase
+};
+import data::defs::defs { wireOwnershipRole };
+
+import elaborate::core { baseNameOf };
+import elaborate::records {
+    codecLifetime,
+    codecLifetimeAt,
+    codecTypeAt,
+    codecTypesAt,
+    fromCodec,
+    fromCodecs,
+    listItems,
+    nameText,
+    namesText,
+    nodeIn
+};
+import elaborate::state {
+    BoundInfo,
+    ConstEq,
+    LifetimeOutlivesBound,
+    PatMatchOut,
+    ProjEq,
+    QuantBoundInfo,
+    RequirementSet,
+    St,
+    StrPair,
+    Template,
+    TraitLookup,
+    Ty,
+    TyKind,
+    TypeOutlivesBound,
+    addTyIn,
+    argAt,
+    argsLen,
+    checkRefWellFormedIn,
+    collectUnknownVars,
+    findAssocTraitInSuper,
+    findConstTraitInSuper,
+    findProjTyByKeyInState,
+    freshLifetimeIn,
+    genericRequirementSet,
+    genericSubstKeys,
+    headOwnerOfTy,
+    implRequirementSet,
+    indexIn,
+    indexOfByteIn,
+    intText,
+    isInterface,
+    isLifetime,
+    isNonTypeKind,
+    isProjOwnerKey,
+    isRegion,
+    isRigidLifetimeName,
+    isSizeArgument,
+    isSize,
+    isStaticRefTy,
+    isStorageTy,
+    joinWith,
+    kindOf,
+    lRigidIn,
+    lScopedIn,
+    lStaticIn,
+    lifetimeOutlives,
+    lifetimeText,
+    matchTyPat,
+    nameOf,
+    namedSizeValue,
+    nth,
+    numberOf,
+    parameterOwner,
+    parseIntCount,
+    patBindKey,
+    projOwnerKey,
+    protocolIs,
+    protocolName,
+    rSystemIn,
+    render,
+    renderArgText,
+    requirementSetNonEmpty,
+    resolve,
+    resolveShorthandConstTrait,
+    resolveShorthandProjTrait,
+    rigidLifetimeName,
+    sameTy,
+    sizeConstIn,
+    staticRulesIn,
+    substAssocTyIn,
+    truncateStringList,
+    tyAt,
+    tyMentionsRigid,
+    tyNameStr,
+    typeError,
+    typeOutlives,
+    unify,
+    validateQuantBinderList
+};
+import elaborate::traitresolve {
+    implConstEqMeta,
+    isNoRefTrait,
+    lookupLtBind,
+    matchTyLifetimesPure,
+    whereNodeHasConstEq
+};
+import elaborate::traits { argListIn, implSpecsOf, isFnTrait, whereSelfSuperBounds };
+import elaborate::transfer {
+    TransferVerdict,
+    evaluateTransfer,
+    transferFields,
+    transferMarkerNeed
+};
+
+// Proofs of higher-ranked trait bounds (`F: for 'a: Peek<'a>`).
+//
+// A proof opens each slot of the binder to a rigid lifetime of its own, then looks for evidence of the opened goal: an
+// assumption in scope, or the one impl whose head and conditions hold. A goal has no inference variable in it (one
+// that has is deferred whole), and heads are matched one way, so nothing outside a proof can come to name a rigid
+// lifetime. Everything a proof adds to the state is taken back when it ends, whether it succeeds or not; what leaves it
+// is a verdict and the names of the impl.
+
+// The furthest a proof goes: nested goals, goals in all, and rounds of the inference that waits on them.
+fn quantDepthLimit() -> Int ~ { return 32; };
+fn quantFuelLimit() -> Int ~ { return 512; };
+fn quantRoundLimit() -> Int ~ { return 64; };
+
+enum QuantOutcome { Proved { spec: String, owner: String }, Refuted { why: String }, Deferred { unknowns: Int } };
+impl Clone for QuantOutcome { };
+
+// What shows a goal: the impl (spec, owner) with its parameters' bindings, or "$bound" or "$builtin" as the owner
+struct QuantEvidence { pub ok: Bool, pub spec: String, pub owner: String, pub names: List<String>, pub vals: List<Int> };
+impl Clone for QuantEvidence { };
+fn noQuantEvidence() -> QuantEvidence ~ {
+    return QuantEvidence { ok: false, spec: String::new(), owner: String::new(), names: [], vals: [] };
+};
+fn quantEvidence<'a>(spec: &String, owner: Str<'a>) -> QuantEvidence ~ {
+    return QuantEvidence { ok: true, spec: clone(*spec), owner: owner.toString(), names: [], vals: [] };
+};
+
+// `byLifetime`: the failure was of lifetimes alone, so the candidate would match once they are erased. `exhausted`: the
+// proof stopped at a limit or at a form it does not handle yet, which rules no candidate out. `rigidLabels`: the source
+// name of each rigid lifetime, for messages.
+struct QuantCtx {
+    pub fuel: Int, pub goals: List<String>, pub why: String, pub byLifetime: Bool, pub exhausted: Bool,
+    pub rigidLabels: List<(String, String)>, pub unknowns: List<Int>
+};
+fn newQuantCtx() -> QuantCtx ~ {
+    return QuantCtx { fuel: quantFuelLimit(), goals: [], why: String::new(), byLifetime: false, exhausted: false, rigidLabels: [], unknowns: [] };
+};
+fn quantDeferIfUnknown(st: &St, ctx: &mut QuantCtx, t: Int) -> Bool writes(ctx) ~ {
+    n0 = size(&ctx.unknowns);
+    dU = collectUnknownVars(st, t, &mut ctx.unknowns);
+    if size(&ctx.unknowns) > n0 {
+        ctx.exhausted = true;
+        return true;
+    };
+    return false;
+};
+fn quantFail(ctx: &mut QuantCtx, why: String) -> Bool writes(ctx) ~ { ctx.why = why; return false; };
+fn quantFailLt(ctx: &mut QuantCtx, why: String) -> Bool writes(ctx) ~ {
+    ctx.why = why;
+    ctx.byLifetime = true;
+    return false;
+};
+fn quantStop(ctx: &mut QuantCtx, why: String) -> Bool writes(ctx) ~ {
+    ctx.exhausted = true;
+    return quantFail(ctx, why);
+};
+fn quantLimit(ctx: &mut QuantCtx) -> Bool writes(ctx) ~ { return quantStop(ctx, String::fromStr("the proof goes past its limit")); };
+// A reason with each rigid lifetime under its source name, the latest to take the name
+fn prettyQuantWhy(why: &String, labels: &List<(String, String)>) -> String ~ {
+    out = String::new();
+    n = size(why.bytes);
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; affirm n = size(why.bytes); }] ~ {
+        j = i + 1;
+        if get(why.bytes, i) = toByte(39) {
+            while j < n && rigidNameByte(toInt(get(why.bytes, j)))
+                [{
+                    affirm i >= 0;
+                    affirm j >= 0;
+                    affirm j > i;
+                    affirm j <= n;
+                    affirm n = size(why.bytes);
+                }] ~ { j = j + 1; };
+        } else {
+            found = why.find(toByte(39), j);
+            j = if found >= j && found <= n { found } else { n };
+        };
+        if j < i || j > n { j = n; };
+        piece = why.slice(i, j);
+        for l in labels { if l.0 = piece { piece = clone(l.1); }; };
+        d = out.pushStr(&piece);
+        i = j;
+    };
+    return out;
+};
+fn rigidNameByte(c: Int) -> Bool ~ { return c = 36 || c = 46 || (c >= 48 && c <= 57) || (c >= 97 && c <= 122); };
+
+// Where the state's lists stood: a proof only appends to them, so its additions are what is past the marks
+struct QuantMark {
+    pub nodes: Int, pub tys: Int, pub next: Int, pub ltOut: Int, pub tyOut: Int, pub pendProj: Int, pub blanket: Int,
+    pub projEqs: Int, pub constEqs: Int, pub ltFacts: Int, pub tyFacts: Int, pub bounds: Int, pub quantBounds: Int,
+    pub ty: Int, pub ok: Bool, pub hasProjections: Bool, pub normFatal: Bool, pub status: Int, pub msg: String
+};
+fn quantMark(st: &St) -> QuantMark ~ {
+    return QuantMark {
+        nodes: size(&st.nodes), tys: size(&st.tys), next: st.next, ltOut: size(&st.pendingLtOutlives),
+        tyOut: size(&st.pendingTyOutlives), pendProj: size(&st.pendingProjEqs), blanket: size(&st.blanketStack),
+        projEqs: size(&st.projEqs), constEqs: size(&st.constEqs), ltFacts: size(&st.lifetimeOutlives),
+        tyFacts: size(&st.typeOutlives), bounds: size(&st.activeBounds), quantBounds: size(&st.defState.activeQuantBounds),
+        ty: st.ty, ok: st.ok, hasProjections: st.hasProjections, normFatal: st.normFatal, status: st.status, msg: clone(st.msg)
+    };
+};
+fn popNodesTo(xs: &mut List<AstNode>, keep: Int) -> Int writes(xs) ~ {
+    while size(xs) > keep ~ { if size(xs) > 0 { dropped = xs.pop(); }; };
+    return 0;
+};
+fn popTysTo(xs: &mut List<Ty>, keep: Int) -> Int writes(xs) ~ {
+    while size(xs) > keep ~ { if size(xs) > 0 { dropped = xs.pop(); }; };
+    return 0;
+};
+fn popConstEqsTo(xs: &mut List<ConstEq>, keep: Int) -> Int writes(xs) ~ {
+    while size(xs) > keep ~ { if size(xs) > 0 { dropped = xs.pop(); }; };
+    return 0;
+};
+fn popProjEqsTo(xs: &mut List<ProjEq>, keep: Int) -> Int writes(xs) ~ {
+    while size(xs) > keep ~ { if size(xs) > 0 { dropped = xs.pop(); }; };
+    return 0;
+};
+fn popLtFactsTo(xs: &mut List<LifetimeOutlivesBound>, keep: Int) -> Int writes(xs) ~ {
+    while size(xs) > keep ~ { if size(xs) > 0 { dropped = xs.pop(); }; };
+    return 0;
+};
+fn popTyFactsTo(xs: &mut List<TypeOutlivesBound>, keep: Int) -> Int writes(xs) ~ {
+    while size(xs) > keep ~ { if size(xs) > 0 { dropped = xs.pop(); }; };
+    return 0;
+};
+fn popBoundsTo(xs: &mut List<BoundInfo>, keep: Int) -> Int writes(xs) ~ {
+    while size(xs) > keep ~ { if size(xs) > 0 { dropped = xs.pop(); }; };
+    return 0;
+};
+fn popQuantBoundsTo(xs: &mut List<QuantBoundInfo>, keep: Int) -> Int writes(xs) ~ {
+    while size(xs) > keep ~ { if size(xs) > 0 { dropped = xs.pop(); }; };
+    return 0;
+};
+fn quantRestore(st: &mut St, m: &QuantMark) -> Int writes(st) ~ {
+    d1 = popNodesTo(&mut st.nodes, (*m).nodes);
+    d2 = popTysTo(&mut st.tys, (*m).tys);
+    d3 = popConstEqsTo(&mut st.pendingLtOutlives, (*m).ltOut);
+    d4 = popTyFactsTo(&mut st.pendingTyOutlives, (*m).tyOut);
+    d5 = popProjEqsTo(&mut st.pendingProjEqs, (*m).pendProj);
+    d6 = truncateStringList(&mut st.blanketStack, (*m).blanket);
+    d7 = popProjEqsTo(&mut st.projEqs, (*m).projEqs);
+    d8 = popConstEqsTo(&mut st.constEqs, (*m).constEqs);
+    d9 = popLtFactsTo(&mut st.lifetimeOutlives, (*m).ltFacts);
+    d10 = popTyFactsTo(&mut st.typeOutlives, (*m).tyFacts);
+    d11 = popBoundsTo(&mut st.activeBounds, (*m).bounds);
+    d12 = popQuantBoundsTo(&mut st.defState.activeQuantBounds, (*m).quantBounds);
+    st.next = (*m).next;
+    st.ty = (*m).ty;
+    st.ok = (*m).ok;
+    st.hasProjections = (*m).hasProjections;
+    st.normFatal = (*m).normFatal;
+    st.status = (*m).status;
+    msg = clone((*m).msg); st.msg = msg;
+    return 0;
+};
+
+// A whole proof: its marks, the bindings of the caller's variables, and the caches keyed by a type's text, which a proof
+// fills with rigid names of its own
+struct QuantTrial {
+    pub mark: QuantMark, pub rigidScope: Int,
+    pub subst: HashMap<Int, Int>, pub sizeSubst: HashMap<Int, Int>, pub regionSubst: HashMap<Int, Int>, pub lifetimeSubst: HashMap<Int, Int>,
+    pub ghostCache: HashMap<String, Bool>, pub refCache: HashMap<String, Bool>,
+    pub refWfGenCache: HashMap<String, Bool>, pub storeCache: HashMap<String, Bool>
+};
+fn openQuantTrial(st: &mut St, ctx: &mut QuantCtx) -> QuantTrial writes(st, ctx) ~ {
+    mark = quantMark(st);
+    scope = st.defState.rigidScope;
+    ghosts = mem::replace(&mut st.ghostCache, HashMap::new());
+    refs = mem::replace(&mut st.refCache, HashMap::new());
+    refWf = mem::replace(&mut st.refWfGenCache, HashMap::new());
+    stores = mem::replace(&mut st.storeCache, HashMap::new());
+    if scope >= 0 && scope < 1000000 { openNow = scope + 1; st.defState.rigidScope = openNow; } else { dL = quantLimit(ctx); };
+    return QuantTrial {
+        mark: mark, rigidScope: scope,
+        subst: clone(st.subst), sizeSubst: clone(st.sizeSubst), regionSubst: clone(st.regionSubst), lifetimeSubst: clone(st.lifetimeSubst),
+        ghostCache: ghosts, refCache: refs, refWfGenCache: refWf, storeCache: stores
+    };
+};
+// Puts the state back as it was before the proof. False when the proof had decided a variable of the caller's.
+fn closeQuantTrial(st: &mut St, trial: QuantTrial) -> Bool writes(st) ~ {
+    d = quantRestore(st, &trial.mark);
+    clean = st.subst.size() = trial.subst.size() && st.sizeSubst.size() = trial.sizeSubst.size() && st.regionSubst.size() = trial.regionSubst.size() && st.lifetimeSubst.size() = trial.lifetimeSubst.size();
+    st.subst = trial.subst;
+    st.sizeSubst = trial.sizeSubst;
+    st.regionSubst = trial.regionSubst;
+    st.lifetimeSubst = trial.lifetimeSubst;
+    st.ghostCache = trial.ghostCache;
+    st.refCache = trial.refCache;
+    st.refWfGenCache = trial.refWfGenCache;
+    st.storeCache = trial.storeCache;
+    st.defState.rigidScope = trial.rigidScope;
+    return clean;
+};
+
+// Whether a type names one of the parameters `binders` lists (a region's with its `@`)
+fn quantMentionsBinder(st: &St, t: Int, binders: &List<String>) -> Bool ~ {
+    r = resolve(st, t);
+    k = kindOf(st, r);
+    if k = TyKind::Param || k = TyKind::SizeParam || k = TyKind::LifetimeParam || k = TyKind::RegionParam {
+        nm = nameOf(st, r);
+        if k = TyKind::RegionParam { at = catStrS("@", clone(nm)); if indexIn(binders, &at) >= 0 { return true; }; };
+        return indexIn(binders, &nm) >= 0;
+    };
+    for i in 0..argsLen(st, r) { if quantMentionsBinder(st, argAt(st, r, i), binders) { return true; }; };
+    return false;
+};
+fn quantBinderKey(p: &String) -> String ~ {
+    if isLifetimeParamName(p) { return patBindKey(TyKind::LifetimeParam, p); };
+    if isRegionParamName(p) { base = regionParamBase(p); return patBindKey(TyKind::RegionParam, &base); };
+    return patBindKey(TyKind::SizeParam, p);
+};
+// The type with every parameter in `names` (patBindKey) replaced at once, the first of a name taken, so that a binder
+// put in front hides an outer parameter of its name. -1 when a value would be captured by a `forall` inside the type.
+fn openQuantTy(st: &mut St, t: Int, names: &List<String>, vals: &List<Int>) -> Int writes(st) ~ {
+    if t < 0 { return 0 - 1; };
+    r = resolve(st, t);
+    n = argsLen(st, r);
+    if n = 0 {
+        if kindOf(st, r) = TyKind::Named && tyNameStr(st, r).same("Self") {
+            selfKey = String::fromStr("Self");
+            at = indexIn(names, &selfKey);
+            if at >= 0 { return nth(vals, at); };
+        };
+        return substAssocTyIn(st, r, names, vals);
+    };
+    x = tyAt(st, r);
+    let inNames: List<String> = [];
+    let inVals: List<Int> = [];
+    isForall = x.kind = TyKind::Forall;
+    if isForall {
+        let binders: List<String> = clone(x.types);
+        let keys: List<String> = clone(x.types);
+        for s in &x.sizes { binders.push(clone(s)); keys.push(quantBinderKey(s)); };
+        for i in 0..size(names) {
+            if i < size(names) {
+                nm = &get(*names, i);
+                v = nth(vals, i);
+                if indexIn(&keys, nm) < 0 {
+                    if quantMentionsBinder(st, v, &binders) { return 0 - 1; };
+                    inNames.push(clone(*nm));
+                    inVals.push(v);
+                };
+            };
+        };
+    };
+    let newArgs: List<Int> = [];
+    changed = false;
+    for a in &x.args {
+        sa = if isForall { openQuantTy(st, a, &inNames, &inVals) } else { openQuantTy(st, a, names, vals) };
+        if sa < 0 { return 0 - 1; };
+        if sa != a { changed = true; };
+        newArgs.push(sa);
+    };
+    if !changed { return r; };
+    x.args = newArgs;
+    return addTyIn(st, x);
+};
+fn openQuantTys(st: &mut St, ts: &List<Int>, names: &List<String>, vals: &List<Int>) -> (Bool, List<Int>) writes(st) ~ {
+    let out: List<Int> = [];
+    for t in ts {
+        o = openQuantTy(st, t, names, vals);
+        if o < 0 { return (false, []); };
+        out.push(o);
+    };
+    return (true, out);
+};
+// The bindings with a binder's slots in front, each a rigid lifetime no other binder's slot is: past the last number to
+// name one by, the proof stops
+fn withRigidBinder(st: &mut St, ctx: &mut QuantCtx, lts: &List<String>, names: &List<String>, vals: &List<Int>) -> (List<String>, List<Int>) writes(st, ctx) ~ {
+    scope = st.next;
+    if scope >= 0 && scope < 1000000000 { after = scope + 1; st.next = after; } else { dL = quantLimit(ctx); };
+    let outN: List<String> = [];
+    let outV: List<Int> = [];
+    for i in 0..size(lts) {
+        if i < size(lts) {
+            outN.push(patBindKey(TyKind::LifetimeParam, &get(*lts, i)));
+            slot = rigidLifetimeName(scope, i);
+            ctx.rigidLabels.push((clone(slot), clone(get(lts, i))));
+            outV.push(lRigidIn(st, slot));
+        };
+    };
+    for n in names { outN.push(clone(n)); };
+    for v in vals { outV.push(v); };
+    return (outN, outV);
+};
+// Whether a type names a parameter that `names` gives no value for
+fn quantUnbound(st: &St, t: Int, names: &List<String>) -> Bool ~ {
+    r = resolve(st, t);
+    k = kindOf(st, r);
+    match k {
+        TyKind::Param | TyKind::SizeParam | TyKind::RegionParam | TyKind::LifetimeParam | TyKind::IfaceParam => {
+            nm = nameOf(st, r);
+            if k = TyKind::LifetimeParam && isRigidLifetimeName(&nm) { return false; };
+            if k = TyKind::RegionParam && isImplicitRegionParam(&nm) { return false; };
+            key = patBindKey(k, &nm);
+            return indexIn(names, &key) < 0;
+        },
+        TyKind::Forall => {
+            x = tyAt(st, r);
+            inner = clone(*names);
+            for tp in &x.types { inner.push(clone(tp)); };
+            for s in &x.sizes { inner.push(quantBinderKey(s)); };
+            for a in &x.args { if quantUnbound(st, a, &inner) { return true; }; };
+            return false;
+        },
+        _ => { },
+    };
+    for i in 0..argsLen(st, r) { if quantUnbound(st, argAt(st, r, i), names) { return true; }; };
+    return false;
+};
+// A type of a candidate's conditions with its parameters' values put in: every parameter must have one
+fn openCondTy(st: &mut St, ctx: &mut QuantCtx, t: Int, names: &List<String>, vals: &List<Int>) -> Int writes(st, ctx) ~ {
+    if t >= 0 && !quantUnbound(st, t, names) {
+        o = openQuantTy(st, t, names, vals);
+        if o >= 0 { return o; };
+    };
+    d = quantFail(ctx, catSStr(render(st, t), " has a parameter the goal does not determine"));
+    return 0 - 1;
+};
+fn openCondTys(st: &mut St, ctx: &mut QuantCtx, ts: &List<Int>, names: &List<String>, vals: &List<Int>) -> (Bool, List<Int>) writes(st, ctx) ~ {
+    let out: List<Int> = [];
+    for t in ts {
+        o = openCondTy(st, ctx, t, names, vals);
+        if o < 0 { return (false, []); };
+        out.push(o);
+    };
+    return (true, out);
+};
+// The type with every lifetime a scoped one, as erasure leaves it
+fn eraseQuantLts(st: &mut St, t: Int, scopedLt: Int) -> Int writes(st) ~ {
+    r = resolve(st, t);
+    if isLifetime(st, r) { return scopedLt; };
+    if argsLen(st, r) = 0 { return r; };
+    x = tyAt(st, r);
+    let newArgs: List<Int> = [];
+    for a in &x.args { newArgs.push(eraseQuantLts(st, a, scopedLt)); };
+    x.args = newArgs;
+    return addTyIn(st, x);
+};
+
+// The outlives requirements queued past the marks, each decided now. A variable left in one is no scoped lifetime by
+// default (as drainPendingOutlives makes it): the requirement is not shown.
+fn drainQuantOutlives(st: &mut St, ctx: &mut QuantCtx, ltFrom: Int, tyFrom: Int) -> Bool writes(st, ctx) ~ {
+    nTy = size(&st.pendingTyOutlives);
+    nLt = size(&st.pendingLtOutlives);
+    if nTy <= tyFrom && nLt <= ltFrom { return true; };
+    let tyTail: List<TypeOutlivesBound> = [];
+    for i in 0..nTy {
+        if i >= tyFrom && i < size(&st.pendingTyOutlives) { tyTail.push(clone(get(st.pendingTyOutlives, i))); };
+    };
+    let ltTail: List<ConstEq> = [];
+    for i in 0..nLt {
+        if i >= ltFrom && i < size(&st.pendingLtOutlives) { ltTail.push(clone(get(st.pendingLtOutlives, i))); };
+    };
+    d1 = popTyFactsTo(&mut st.pendingTyOutlives, tyFrom);
+    d2 = popConstEqsTo(&mut st.pendingLtOutlives, ltFrom);
+    for tq in &tyTail {
+        ok = if tq.lt = 0 - 2 { quantStaticOk(st, ctx, tq.ty) } else { quantTyOutlives(st, ctx, tq.ty, tq.lt) };
+        if !ok { return false; };
+    };
+    for q in &ltTail {
+        if !quantLtOutlives(st, ctx, q.lhs, q.rhs) { return false; };
+    };
+    return true;
+};
+fn quantLtOutlives(st: &St, ctx: &mut QuantCtx, longer: Int, shorter: Int) -> Bool writes(ctx) ~ {
+    if lifetimeOutlives(st, longer, shorter) { return true; };
+    return quantFailLt(ctx, catStrings(catSStr(lifetimeText(st, longer, true), " does not outlive "), lifetimeText(st, shorter, true)));
+};
+fn quantTyOutlives(st: &St, ctx: &mut QuantCtx, ty: Int, lt: Int) -> Bool writes(ctx) ~ {
+    let vars: List<Int> = [];
+    d1 = collectUnknownVars(st, ty, &mut vars);
+    d2 = collectUnknownVars(st, lt, &mut vars);
+    if size(&vars) = 0 && typeOutlives(st, ty, lt, 0) { return true; };
+    return quantFailLt(ctx, catStrings(catSStr(render(st, ty), " does not outlive "), lifetimeText(st, lt, true)));
+};
+fn quantStaticOk(st: &mut St, ctx: &mut QuantCtx, t: Int) -> Bool writes(st, ctx) ~ {
+    v = staticRulesIn(st, t);
+    if v = 0 && st.status = 0 { return true; };
+    if v = 3 { return quantLimit(ctx); };
+    return quantFail(ctx, catStrS("the rules of 'static references are not shown for ", render(st, t)));
+};
+
+// Whether a type with no projection left to reduce is well-formed: each generic instance in it meets its declaration's
+// requirements, and each reference its referent's lifetimes. The declarations were checked where they were written, so
+// only what depends on the lifetimes put in is asked, and no instance is declared for it.
+fn quantWfNormal(st: &mut St, ctx: &mut QuantCtx, t: Int, depth: Int) -> Bool writes(st, ctx) ~ {
+    if isNonTypeKind(kindOf(st, resolve(st, t))) { return true; };
+    if !quantWfInstances(st, ctx, t, depth) { return false; };
+    d = checkRefWellFormedIn(st, t, 0);
+    if st.status != 0 {
+        why = clone(st.msg);
+        st.status = 0;
+        noMsg = String::new(); st.msg = noMsg;
+        return quantFailLt(ctx, why);
+    };
+    if !quantWfFnRefs(st, ctx, t, depth) { return false; };
+    return quantStaticOk(st, ctx, t);
+};
+// `checkRefWellFormedIn` stops at Fn/Forall/Closure; verify nested Fn param/return references under rigid opening too.
+fn quantWfFnRefs(st: &mut St, ctx: &mut QuantCtx, t: Int, depth: Int) -> Bool writes(st, ctx) ~ {
+    if depth <= 0 { return quantLimit(ctx); };
+    x = tyAt(st, resolve(st, t));
+    if x.kind = TyKind::Proj { return true; };
+    if x.kind = TyKind::Fn {
+        for a in &x.args {
+            if !isNonTypeKind(kindOf(st, a)) && !quantWfNormal(st, ctx, a, depth - 1) { return false; };
+        };
+        return true;
+    };
+    if x.kind = TyKind::Forall || x.kind = TyKind::Closure {
+        return quantStop(ctx, catStrS("higher-ranked or closure type is not supported inside a higher-ranked bound: ", render(st, t)));
+    };
+    for a in &x.args {
+        if !isNonTypeKind(kindOf(st, a)) && !quantWfFnRefs(st, ctx, a, depth - 1) { return false; };
+    };
+    return true;
+};
+fn quantWfInstances(st: &mut St, ctx: &mut QuantCtx, t: Int, depth: Int) -> Bool writes(st, ctx) ~ {
+    if depth <= 0 { return quantStop(ctx, catStrS("the type nests past the limit of the proof: ", render(st, t))); };
+    x = tyAt(st, resolve(st, t));
+    // (a projection left in a normal type was shown well-formed when it was found to be rigid)
+    if x.kind = TyKind::Proj { return true; };
+    for a in &x.args {
+        if !isNonTypeKind(kindOf(st, a)) && !quantWfInstances(st, ctx, a, depth - 1) { return false; };
+    };
+    if x.kind != TyKind::Named { return true; };
+    gIdx = st.generics.lookupIndex(&x.name);
+    if gIdx < 0 { return true; };
+    g = st.generics.valueRefAt(gIdx);
+    params = clone((*g).params);
+    rs = genericRequirementSet(g);
+    args = clone(x.args);
+    lastP = size(&params) - 1;
+    if lastP >= 0 && lastP < size(&params) && size(&args) = lastP && isRegionParamName(&get(params, lastP)) { sys = rSystemIn(st); args.push(sys); };
+    (keysOk, names, vals) = quantParamKeys(st, ctx, &params, &args, &x.name);
+    if !keysOk { return false; };
+    if rs.whereNode < 0 && !requirementSetNonEmpty(&st.nodes, &rs) { return true; };
+    return quantRequirements(st, ctx, &rs, &names, &vals, depth - 1);
+};
+// A declaration's parameters bound to the arguments given, each of its parameter's kind
+fn quantParamKeys(st: &St, ctx: &mut QuantCtx, params: &List<String>, args: &List<Int>, what: &String) -> (Bool, List<String>, List<Int>) writes(ctx) ~ {
+    (names, vals) = genericSubstKeys(st, params, args);
+    fits = size(params) = size(args);
+    for i in 0..size(&names) {
+        if i < size(&names) {
+            key = &get(names, i);
+            v = resolve(st, nth(&vals, i));
+            kindOk = if (*key).startsWith("$l$") { isLifetime(st, v) } else if (*key).startsWith("$r$") { isRegion(st, v) } else if (*key).startsWith("$s$") { isSizeArgument(st, v) } else if (*key).startsWith("^") { isInterface(st, v) } else { !isNonTypeKind(kindOf(st, v)) };
+            if !kindOk { fits = false; };
+        };
+    };
+    if !fits { d = quantFail(ctx, catSStr(clone(*what), " is given arguments that are not its parameters'")); };
+    return (fits, names, vals);
+};
+
+fn quantProjIn(st: &mut St, selfTy: Int, trName: &String, trArgs: &List<Int>, assoc: &String, gatArgs: &List<Int>) -> Int writes(st) ~ {
+    let args: List<Int> = [selfTy];
+    for a in trArgs { args.push(a); };
+    for a in gatArgs { args.push(a); };
+    st.hasProjections = true;
+    return addTyIn(st, Ty { kind: TyKind::Proj, name: clone(*assoc), args: args, n: 0 - 1, flag: false, sizes: [intText(size(trArgs))], types: [clone(*trName)] });
+};
+fn quantReduces(st: &St, t: Int) -> Bool ~ {
+    r = resolve(st, t);
+    k = kindOf(st, r);
+    if k = TyKind::Proj || k = TyKind::SizeAssoc { return true; };
+    for i in 0..argsLen(st, r) { if quantReduces(st, argAt(st, r, i)) { return true; }; };
+    return false;
+};
+// The type with its projections reduced, or -1. A projection is shown well-formed first: its owner implements the trait
+// at its arguments, they are well-formed, and the associated type's own `where` holds. What it reduces to is then read
+// from the evidence for that, never from a second search. One an assumption shows is rigid unless an equality gives it.
+fn quantNormalize(st: &mut St, ctx: &mut QuantCtx, t: Int, depth: Int) -> Int writes(st, ctx) ~ {
+    r = resolve(st, t);
+    if !quantReduces(st, r) { return r; };
+    if depth <= 0 {
+        d = quantStop(ctx, catStrS("the type nests past the limit of the proof: ", render(st, r)));
+        return 0 - 1;
+    };
+    x = tyAt(st, r);
+    if x.kind = TyKind::Forall {
+        d = quantStop(ctx, catStrS("a projection under a forall is not supported in a higher-ranked bound: ", render(st, r)));
+        return 0 - 1;
+    };
+    let newArgs: List<Int> = [];
+    for a in &x.args {
+        na = quantNormalize(st, ctx, a, depth - 1);
+        if na < 0 { return 0 - 1; };
+        newArgs.push(na);
+    };
+    if x.kind = TyKind::Proj { return quantReduceProj(st, ctx, &x, &newArgs, depth); };
+    if x.kind = TyKind::SizeAssoc { return quantReduceConst(st, ctx, &x, &newArgs, depth); };
+    x.args = newArgs;
+    return addTyIn(st, x);
+};
+// Whether a type holds an inference variable
+fn quantHasUnknown(st: &St, t: Int) -> Bool ~ {
+    let vars: List<Int> = [];
+    d = collectUnknownVars(st, t, &mut vars);
+    return size(&vars) > 0;
+};
+// The type with those of its projections reduced that hold no inference variable, each on its own: `(U, Good::Out)` is
+// `(U, Int)` while U is unknown. -1 when one of them cannot be.
+fn quantNormalizeReady(st: &mut St, ctx: &mut QuantCtx, t: Int, depth: Int) -> Int writes(st, ctx) ~ {
+    r = resolve(st, t);
+    if !quantReduces(st, r) { return r; };
+    if depth <= 0 || !quantHasUnknown(st, r) || kindOf(st, r) = TyKind::Forall { return quantNormalize(st, ctx, r, depth); };
+    x = tyAt(st, r);
+    let newArgs: List<Int> = [];
+    for a in &x.args {
+        na = quantNormalizeReady(st, ctx, a, depth - 1);
+        if na < 0 { return 0 - 1; };
+        newArgs.push(na);
+    };
+    x.args = newArgs;
+    return addTyIn(st, x);
+};
+// Whether a projection in the type still waits on an inference variable
+fn quantWaits(st: &St, t: Int) -> Bool ~ {
+    r = resolve(st, t);
+    k = kindOf(st, r);
+    if k = TyKind::Proj || k = TyKind::SizeAssoc { return quantHasUnknown(st, r); };
+    for i in 0..argsLen(st, r) { if quantWaits(st, argAt(st, r, i)) { return true; }; };
+    return false;
+};
+// The value of an associated constant, read from the evidence for its trait as an associated type is
+fn quantReduceConst(st: &mut St, ctx: &mut QuantCtx, x: &Ty, args: &List<Int>, depth: Int) -> Int writes(st, ctx) ~ {
+    if depth <= 0 { dL = quantLimit(ctx); return 0 - 1; };
+    (trOk, written, wrArgs) = quantProjTrait(st, ctx, x, args);
+    if !trOk { return 0 - 1; };
+    selfTy = nth(args, 0);
+    declared = findConstTraitInSuper(st, &written, &(*x).name, 16);
+    (ev, trName, trArgs) = proveDeclaring(st, ctx, &written, selfTy, &wrArgs, declared, &(*x).name, depth);
+    if !ev.ok { return 0 - 1; };
+    let goalArgs: List<Int> = [selfTy];
+    for a in &trArgs { goalArgs.push(a); };
+    goal = addTyIn(st, Ty { kind: TyKind::SizeAssoc, name: clone((*x).name), args: goalArgs, n: 0 - 1, flag: false, sizes: [], types: [trName] });
+    let noIds: List<Int> = [];
+    for i in 0..size(&st.constEqs) {
+        if i < size(&st.constEqs) {
+            ce = clone(get(st.constEqs, i));
+            lhs = quantCanonicalProj(st, ce.lhs);
+            let ks0: List<Int> = [];
+            let vs0: List<Int> = [];
+            if matchQuantAssumeTy(st, lhs, goal, &noIds, &mut ks0, &mut vs0) {
+                if quantDeferIfUnknown(st, ctx, ce.rhs) { return 0 - 1; };
+                return quantNormalize(st, ctx, ce.rhs, depth - 1);
+            };
+        };
+    };
+    if ev.owner.startsWith("$bound") || ev.owner.startsWith("$builtin") { return goal; };
+    // (an impl that leaves a constant out has the trait's default recorded as its own)
+    val = 0 - 1;
+    sym = 0 - 1;
+    idx = st.implAssocConsts.lookupIndex(StrPair { a: ev.spec.asStr(), b: ev.owner.asStr() });
+    if idx >= 0 {
+        defs = st.implAssocConsts.valueRefAt(idx);
+        for i in 0..size(defs) {
+            if i < size(defs) {
+                def = &get(*defs, i);
+                if (*def).name = (*x).name { sym = (*def).symSize; if (*def).hasInt { val = (*def).intVal; }; };
+            };
+        };
+    };
+    if val >= 0 { return sizeConstIn(st, val); };
+    if sym >= 0 {
+        sub = openCondTy(st, ctx, sym, &ev.names, &ev.vals);
+        return if sub >= 0 { quantNormalize(st, ctx, sub, depth - 1) } else { 0 - 1 };
+    };
+    d = quantFail(ctx, catStrS("cannot evaluate an associated constant of ", render(st, selfTy)));
+    return 0 - 1;
+};
+// How many of a projection's arguments past its owner are its trait's: the rest are the associated type's own
+fn quantTraitArity(x: &Ty) -> Int ~ {
+    if (*x).kind = TyKind::SizeAssoc { return if size(&(*x).args) > 0 { size(&(*x).args) - 1 } else { 0 }; };
+    return if size(&(*x).sizes) > 0 { parseIntCount(get(&(*x).sizes, 0)) } else { 0 };
+};
+// The trait and trait arguments a projection is written with, or for `T::Assoc` those of the one trait that gives it
+fn quantProjTrait(st: &mut St, ctx: &mut QuantCtx, x: &Ty, args: &List<Int>) -> (Bool, String, List<Int>) writes(st, ctx) ~ {
+    selfTy = nth(args, 0);
+    trName = if size(&(*x).types) > 0 { clone(get(&(*x).types, 0)) } else { String::new() };
+    label = catStrings(catSStr(render(st, selfTy), "::"), clone((*x).name));
+    if size(&trName.bytes) = 0 {
+        let noStack: List<String> = [];
+        found = if (*x).kind = TyKind::SizeAssoc { resolveShorthandConstTrait(st, selfTy, &(*x).name) } else { resolveShorthandProjTrait(st, selfTy, &(*x).name, &noStack, 16) };
+        if !(found is TraitLookup::Found) {
+            problem = if found is TraitLookup::Ambiguous { " is ambiguous: write <Type as Trait>::Assoc" } else { " is no associated type or constant of a trait its owner is known to implement" };
+            d = quantFail(ctx, catSStr(label, problem));
+            return (false, trName, []);
+        };
+        trName = (found as TraitLookup::Found).name;
+    };
+    if indexOfByteIn(&trName, 60) >= 0 { return quantSpecTraitArgs(st, ctx, &trName, selfTy, label); };
+    nTrait = quantTraitArity(x);
+    let trArgs: List<Int> = [];
+    if nTrait > 0 && nTrait < size(args) {
+        for i in 0..nTrait { trArgs.push(nth(args, 1 + i)); };
+    };
+    pIdx = st.traitParams.lookupIndex(&trName);
+    wanted = if pIdx >= 0 { size(st.traitParams.valueRefAt(pIdx)) } else { 0 };
+    if wanted = size(&trArgs) { return (true, trName, trArgs); };
+    // `T::Assoc` of a trait with parameters: its arguments are those of the one bound of the owner by that trait
+    key = projOwnerKey(st, selfTy);
+    let given: List<List<Int>> = [];
+    for i in 0..size(&st.activeBounds) {
+        if i < size(&st.activeBounds) {
+            ab = &get(st.activeBounds, i);
+            if (*ab).p = key && (*ab).n = trName { given.push(clone((*ab).ts)); };
+        };
+    };
+    if size(&given) = 1 && nTrait = 0 { return (true, trName, clone(get(&given, 0))); };
+    d = quantFail(ctx, catSStr(label, " does not say which arguments its trait has"));
+    return (false, trName, []);
+};
+// The evidence for the trait that declares `item`, with that trait and its arguments. The trait written is proved first,
+// at the arguments written: that its supertrait holds at others, or with no argument at all, does not show it.
+fn proveDeclaring(st: &mut St, ctx: &mut QuantCtx, written: &String, selfTy: Int, args: &List<Int>, declared: TraitLookup, item: &String, depth: Int) -> (QuantEvidence, String, List<Int>) writes(st, ctx) ~ {
+    if depth <= 0 { dL = quantLimit(ctx); return (noQuantEvidence(), String::new(), []); };
+    if !(declared is TraitLookup::Found) {
+        d = quantFail(ctx, catStrings(clone(*item), catStrS(" is not one associated item of trait ", clone(*written))));
+        return (noQuantEvidence(), String::new(), []);
+    };
+    decl = (declared as TraitLookup::Found).name;
+    ev = proveTraitGoal(st, ctx, written, selfTy, args, depth - 1);
+    if !ev.ok || decl = *written { return (ev, decl, clone(*args)); };
+    let rawPaths: List<List<Int>> = [];
+    dP = quantCollectSuperArgs(st, written, args, selfTy, &decl, 16, &mut rawPaths);
+    if size(&rawPaths) = 0 {
+        d = quantFail(ctx, catStrings(clone(*written), catStrS(" does not say which arguments it gives ", clone(decl))));
+        return (noQuantEvidence(), decl, []);
+    };
+    let given: List<Int> = [];
+    hasGiven = false;
+    for raw in &rawPaths {
+        let cur: List<Int> = [];
+        for a in raw {
+            na = quantNormalize(st, ctx, a, depth - 1);
+            if na < 0 { return (noQuantEvidence(), decl, []); };
+            cur.push(na);
+        };
+        if !hasGiven {
+            given = cur;
+            hasGiven = true;
+        } else {
+            samePath = size(&cur) = size(&given);
+            if samePath {
+                for pi in 0..size(&cur) {
+                    if !quantSame(st, ctx, nth(&cur, pi), nth(&given, pi)) { samePath = false; };
+                };
+            };
+            if !samePath {
+                d = quantFail(ctx, catStrings(clone(*written), catStrS(" is ambiguous: supertrait paths give different arguments to ", clone(decl))));
+                return (noQuantEvidence(), decl, []);
+            };
+        };
+    };
+    evD = proveTraitGoal(st, ctx, &decl, selfTy, &given, depth - 1);
+    return (evD, decl, given);
+};
+// The supertraits that a trait at some arguments gives its subject, each at its own arguments
+fn quantSupersOf(st: &mut St, from: &String, fromArgs: &List<Int>, subj: Int) -> List<(String, List<Int>)> writes(st) ~ {
+    let out: List<(String, List<Int>)> = [];
+    (names, tvals) = quantTraitKeys(st, from, subj, fromArgs);
+    sIdx = st.traitSupers.lookupIndex(from);
+    supers = if sIdx >= 0 { clone(*st.traitSupers.valueRefAt(sIdx)) } else { [] };
+    for sup in &supers {
+        if size(&sup.lts) = 0 {
+            raw = argListIn(st, sup.argsNode);
+            (ok, given) = openQuantTys(st, &raw, &names, &tvals);
+            if ok { out.push((clone(sup.name), given)); };
+        };
+    };
+    wIdx = st.traitWhere.lookupIndex(from);
+    whNode = if wIdx >= 0 { *st.traitWhere.valueRefAt(wIdx) } else { 0 - 1 };
+    for wb in whereSelfSuperBounds(&st.nodes, whNode) {
+        tycs = codecTypesAt(&st.nodes, wb.1);
+        raw = fromCodecs(st, &tycs);
+        (ok, given) = openQuantTys(st, &raw, &names, &tvals);
+        if ok { out.push((clone(wb.0), given)); };
+    };
+    return out;
+};
+fn quantCollectSuperArgs(st: &mut St, from: &String, fromArgs: &List<Int>, subj: Int, target: &String, depth: Int, out: &mut List<List<Int>>) -> Int writes(st, out) ~ {
+    if *from = *target { out.push(clone(*fromArgs)); return 0; };
+    if depth <= 0 { return 0; };
+    supers = quantSupersOf(st, from, fromArgs, subj);
+    for sup in &supers {
+        d = quantCollectSuperArgs(st, &sup.0, &sup.1, subj, target, depth - 1, out);
+    };
+    return 0;
+};
+// The arguments of an impl's trait `Tr<..>`, when its Self alone decides them
+fn quantSpecTraitArgs(st: &mut St, ctx: &mut QuantCtx, spec: &String, selfTy: Int, label: String) -> (Bool, String, List<Int>) writes(st, ctx) ~ {
+    base = baseNameOf(spec).toString();
+    let owners: List<String> = [headOwnerOfTy(st, selfTy), String::fromStr("$blanket")];
+    for owner in &owners {
+        iaIdx = st.implArgs.lookupIndex(StrPair { a: (*spec).asStr(), b: owner.asStr() });
+        if iaIdx >= 0 {
+            pat = (*st.implArgs.valueRefAt(iaIdx)).ty;
+            raw = clone((*st.implArgs.valueRefAt(iaIdx)).args);
+            sysReg = rSystemIn(st);
+            scopedLt = lScopedIn(st);
+            m = matchTyPat(st, pat, selfTy, [], [], sysReg, scopedLt);
+            if m.ok {
+                (ok, given) = openCondTys(st, ctx, &raw, &m.names, &m.vals);
+                if ok { return (true, base, given); };
+            };
+        };
+    };
+    d = quantFail(ctx, catSStr(label, " does not say which arguments its trait has"));
+    return (false, base, []);
+};
+fn quantReduceProj(st: &mut St, ctx: &mut QuantCtx, x: &Ty, args: &List<Int>, depth: Int) -> Int writes(st, ctx) ~ {
+    if depth <= 0 { dL = quantLimit(ctx); return 0 - 1; };
+    (trOk, written, wrArgs) = quantProjTrait(st, ctx, x, args);
+    if !trOk { return 0 - 1; };
+    selfTy = nth(args, 0);
+    declared = findAssocTraitInSuper(st, &written, &(*x).name, 16);
+    (ev, trName, trArgs) = proveDeclaring(st, ctx, &written, selfTy, &wrArgs, declared, &(*x).name, depth);
+    if !ev.ok { return 0 - 1; };
+    nTrait = quantTraitArity(x);
+    let gatArgs: List<Int> = [];
+    if nTrait >= 0 && nTrait < size(args) {
+        for i in (1 + nTrait)..size(args) { gatArgs.push(nth(args, i)); };
+    };
+    for a in &gatArgs { if !quantWfNormal(st, ctx, a, depth - 1) { return 0 - 1; }; };
+    if !quantGatDomain(st, ctx, &trName, selfTy, &trArgs, &(*x).name, &gatArgs, depth) { return 0 - 1; };
+    // a local equality, ordinary or of a higher-ranked assumption
+    goal = quantProjIn(st, selfTy, &trName, &trArgs, &(*x).name, &gatArgs);
+    eqRhs = quantAssumedEq(st, goal);
+    if eqRhs >= 0 {
+        if quantDeferIfUnknown(st, ctx, eqRhs) { return 0 - 1; };
+        return quantNormalize(st, ctx, eqRhs, depth - 1);
+    };
+    if ev.owner.startsWith("$bound") || ev.owner.startsWith("$builtin") { return goal; };
+    (rhs, gatParams) = quantImplAssoc(st, &ev, &(*x).name);
+    if rhs < 0 {
+        d = quantFail(ctx, catSStr(render(st, goal), " is not defined by its impl"));
+        return 0 - 1;
+    };
+    // (an impl names the associated type's own parameters as it likes, and they hide the impl's)
+    (gatOk, gNames, gVals) = quantParamKeys(st, ctx, &gatParams, &gatArgs, &(*x).name);
+    if !gatOk { return 0 - 1; };
+    for n in &ev.names { gNames.push(clone(n)); };
+    for v in &ev.vals { gVals.push(v); };
+    sub = openCondTy(st, ctx, rhs, &gNames, &gVals);
+    if sub < 0 { return 0 - 1; };
+    res = quantNormalize(st, ctx, sub, depth - 1);
+    if res < 0 || !quantWfNormal(st, ctx, res, depth - 1) { return 0 - 1; };
+    return res;
+};
+fn quantImplAssoc(st: &St, ev: &QuantEvidence, assoc: &String) -> (Int, List<String>) ~ {
+    idx = st.implAssocTypes.lookupIndex(StrPair { a: (*ev).spec.asStr(), b: (*ev).owner.asStr() });
+    if idx < 0 { return (0 - 1, []); };
+    defs = st.implAssocTypes.valueRefAt(idx);
+    for i in 0..size(defs) {
+        if i < size(defs) {
+            def = &get(*defs, i);
+            if (*def).name = *assoc { return ((*def).rhsTy, clone((*def).gatParams)); };
+        };
+    };
+    return (0 - 1, []);
+};
+// Whether an associated type takes these arguments of its own: as many and of the kinds the trait declares, with the
+// `where` of the declaration holding of them
+fn quantGatDomain(st: &mut St, ctx: &mut QuantCtx, trName: &String, selfTy: Int, trArgs: &List<Int>, assoc: &String, gatArgs: &List<Int>, depth: Int) -> Bool writes(st, ctx) ~ {
+    if depth <= 0 { return quantLimit(ctx); };
+    params = [];
+    whNode = 0 - 1;
+    declared = false;
+    idx = st.traitAssocTypes.lookupIndex(trName);
+    if idx >= 0 {
+        defs = st.traitAssocTypes.valueRefAt(idx);
+        for i in 0..size(defs) {
+            if i < size(defs) {
+                def = &get(*defs, i);
+                if (*def).name = *assoc { declared = true; params = clone((*def).gatParams); whNode = (*def).whereNode; };
+            };
+        };
+    };
+    if !declared {
+        d = quantFail(ctx, catStrings(catSStr(clone(*trName), " declares no associated type "), clone(*assoc)));
+        return false;
+    };
+    (keysOk, names, vals) = quantParamKeys(st, ctx, &params, gatArgs, assoc);
+    if !keysOk { return false; };
+    if whNode < 0 { return true; };
+    (trNames, trVals) = quantTraitKeys(st, trName, selfTy, trArgs);
+    for n in &trNames { names.push(clone(n)); };
+    for v in &trVals { vals.push(v); };
+    return quantWherePreds(st, ctx, whNode, &names, &vals, false, depth - 1);
+};
+fn quantTraitKeys(st: &St, trName: &String, selfTy: Int, trArgs: &List<Int>) -> (List<String>, List<Int>) ~ {
+    pIdx = st.traitParams.lookupIndex(trName);
+    params = if pIdx >= 0 { clone(*st.traitParams.valueRefAt(pIdx)) } else { [] };
+    (names, vals) = genericSubstKeys(st, &params, trArgs);
+    names.push(String::fromStr("Self"));
+    vals.push(selfTy);
+    return (names, vals);
+};
+// A binder's slots as variables of one use of an assumption, and their numbers: only the match that made them decides them
+fn withFlexibleBinder(st: &mut St, lts: &List<String>) -> (List<String>, List<Int>, List<Int>) writes(st) ~ {
+    let names: List<String> = [];
+    let vals: List<Int> = [];
+    let flexIds: List<Int> = [];
+    for i in 0..size(lts) {
+        if i < size(lts) {
+            names.push(patBindKey(TyKind::LifetimeParam, &get(*lts, i)));
+            v = freshLifetimeIn(st);
+            flexIds.push(numberOf(st, v));
+            vals.push(v);
+        };
+    };
+    return (names, vals, flexIds);
+};
+// A type of an assumption matched against one of the goal, binding the slots in `flexIds` and nothing else. A variable of
+// the caller's on either side is no slot: what it comes to is not known, so it matches nothing.
+fn matchQuantAssumeTy(st: &St, pat: Int, goal: Int, flexIds: &List<Int>, ks: &mut List<Int>, vs: &mut List<Int>) -> Bool writes(ks, vs) ~ {
+    vars = clone(*flexIds);
+    d1 = collectUnknownVars(st, pat, &mut vars);
+    d2 = collectUnknownVars(st, goal, &mut vars);
+    if size(&vars) != size(flexIds) { return false; };
+    return matchTyLifetimesPure(st, pat, goal, ks, vs);
+};
+// What an equality in scope makes a projection (of quantProjIn's form), or -1
+fn quantAssumedEq(st: &mut St, goal: Int) -> Int writes(st) ~ {
+    let noIds: List<Int> = [];
+    for i in 0..size(&st.projEqs) {
+        if i < size(&st.projEqs) {
+            pq = clone(get(st.projEqs, i));
+            lhs = quantCanonicalProj(st, pq.lhs);
+            let ks0: List<Int> = [];
+            let vs0: List<Int> = [];
+            if matchQuantAssumeTy(st, lhs, goal, &noIds, &mut ks0, &mut vs0) { return pq.rhs; };
+        };
+    };
+    for i in 0..size(&st.defState.activeQuantBounds) {
+        if i < size(&st.defState.activeQuantBounds) && size(&get(st.defState.activeQuantBounds, i).projEqs) > 0 {
+            q = clone(get(st.defState.activeQuantBounds, i));
+            for pe in &q.projEqs {
+                (names, vals, flexIds) = withFlexibleBinder(st, &q.lts);
+                opened = openQuantTy(st, pe.lhs, &names, &vals);
+                lhs = quantCanonicalProj(st, opened);
+                let mKeys: List<Int> = [];
+                let mVals: List<Int> = [];
+                if matchQuantAssumeTy(st, lhs, goal, &flexIds, &mut mKeys, &mut mVals) {
+                    let given: List<Int> = [];
+                    let known: List<String> = [];
+                    for j in 0..size(&names) {
+                        if j < size(&names) {
+                            v = lookupLtBind(&mKeys, &mVals, nth(&flexIds, j));
+                            if v = 0 - 2 { v = lScopedIn(st); };
+                            if v >= 0 { known.push(clone(get(&names, j))); given.push(v); };
+                        };
+                    };
+                    rhs = openQuantTy(st, pe.rhs, &known, &given);
+                    let loose: List<String> = [];
+                    for j in 0..size(&names) {
+                        if j < size(&names) && j < size(&q.lts) && indexIn(&known, &get(names, j)) < 0 { loose.push(clone(get(&q.lts, j))); };
+                    };
+                    if rhs >= 0 && !quantMentionsBinder(st, rhs, &loose) { return rhs; };
+                };
+            };
+        };
+    };
+    return 0 - 1;
+};
+fn quantCanonicalProj(st: &mut St, t: Int) -> Int writes(st) ~ {
+    x = tyAt(st, resolve(st, t));
+    if (x.kind != TyKind::Proj && x.kind != TyKind::SizeAssoc) || x.n = 0 - 1 { return t; };
+    x.n = 0 - 1;
+    return addTyIn(st, x);
+};
+
+// Shows that a type implements a trait at some arguments, with every requirement that puts on them met
+fn proveTraitGoal(st: &mut St, ctx: &mut QuantCtx, trName0: &String, subj0: Int, args0: &List<Int>, depth: Int) -> QuantEvidence writes(st, ctx) ~ {
+    if st.status != 0 || ctx.exhausted { return noQuantEvidence(); };
+    if depth <= 0 || ctx.fuel <= 0 {
+        d = quantStop(ctx, catStrS("the proof goes past its limit at trait ", clone(*trName0)));
+        return noQuantEvidence();
+    };
+    fuelLeft = ctx.fuel - 1; ctx.fuel = fuelLeft;
+    trName = clone(*trName0);
+    if wireOwnershipRole(&trName) { role = trName.asStr(); provider = protocolName(st, role); trName = provider; };
+    if isFnTrait(st, &trName) {
+        d = quantStop(ctx, String::fromStr("callable traits are not supported in a higher-ranked bound yet"));
+        return noQuantEvidence();
+    };
+    subj = quantNormalize(st, ctx, subj0, depth - 1);
+    if subj < 0 || !quantWfNormal(st, ctx, subj, depth - 1) { return noQuantEvidence(); };
+    let args: List<Int> = [];
+    for a in args0 {
+        na = quantNormalize(st, ctx, a, depth - 1);
+        if na < 0 || !quantWfNormal(st, ctx, na, depth - 1) { return noQuantEvidence(); };
+        args.push(na);
+    };
+    goal = quantGoalText(st, &trName, subj, &args);
+    // (a goal that needs itself is not shown by that)
+    if indexIn(&ctx.goals, &goal) >= 0 {
+        d = quantFail(ctx, catSStr(goal, " depends on itself"));
+        return noQuantEvidence();
+    };
+    ctx.goals.push(clone(goal));
+    ev = proveNormalGoal(st, ctx, &trName, subj, &args, goal, depth);
+    if size(&ctx.goals) > 0 { dropped = ctx.goals.pop(); };
+    return ev;
+};
+fn quantGoalText(st: &St, trName: &String, subj: Int, args: &List<Int>) -> String ~ {
+    head = catStrings(catSStr(render(st, subj), ": "), clone(*trName));
+    if size(args) = 0 { return head; };
+    let parts: List<String> = [];
+    for a in args { parts.push(renderArgText(st, a)); };
+    return catStrings(catSStr(head, "<"), catSStr(joinWith(&parts, ", "), ">"));
+};
+fn proveNormalGoal(st: &mut St, ctx: &mut QuantCtx, trName: &String, subj: Int, args: &List<Int>, goal: String, depth: Int) -> QuantEvidence writes(st, ctx) ~ {
+    built = quantBuiltinGoal(st, ctx, trName, subj, args, depth);
+    if built = 1 { return quantEvidence(trName, "$builtin"); };
+    if built < 0 { return noQuantEvidence(); };
+    if !st.traits.contains(trName) {
+        d = quantFail(ctx, catStrS("unknown trait ", clone(*trName)));
+        return noQuantEvidence();
+    };
+    // (an assumption that shows the goal does so whatever another one's supertraits came to)
+    if quantAssumed(st, ctx, trName, subj, args) { ctx.exhausted = false; return quantEvidence(trName, "$bound"); };
+    if ctx.exhausted { return noQuantEvidence(); };
+    return proveByImpl(st, ctx, trName, subj, args, goal, depth);
+};
+// What the language gives without an impl: 1 shown, -1 refused, 0 for a trait whose impls decide
+fn quantBuiltinGoal(st: &mut St, ctx: &mut QuantCtx, trName: &String, subj: Int, args: &List<Int>, depth: Int) -> Int writes(st, ctx) ~ {
+    if depth <= 0 { dL = quantLimit(ctx); return 0 - 1; };
+    need = transferMarkerNeed(trName);
+    if need is Option::Some {
+        verdict = evaluateTransfer(st, subj, (need as Option::Some).value, 96);
+        if size(args) = 0 && st.status = 0 && verdict = TransferVerdict::Proved { return 1; };
+        d = quantFail(ctx, catSStr(render(st, subj), " cannot be sent or shared"));
+        return 0 - 1;
+    };
+    if size(args) != 0 { return 0; };
+    if isNoRefTrait(st, trName) {
+        let seen: List<String> = [];
+        if quantNoRef(st, ctx, trName, subj, &mut seen, depth) { return 1; };
+        if !ctx.exhausted { d = quantFailLt(ctx, catSStr(render(st, subj), " may hold a reference")); };
+        return 0 - 1;
+    };
+    clones = protocolIs(st, "Clone", trName);
+    copies = protocolIs(st, "Copy", trName);
+    eqs = protocolIs(st, "Eq", trName);
+    exact = protocolIs(st, "ExactEq", trName);
+    x = tyAt(st, subj);
+    match x.kind {
+        TyKind::Int | TyKind::Byte | TyKind::Bool | TyKind::Word | TyKind::Addr => { if clones || copies || eqs || exact { return 1; }; },
+        TyKind::Float => { if clones || (!x.flag && (copies || eqs)) { return 1; }; },
+        TyKind::Fn => { if clones || copies { return 1; }; },
+        TyKind::Ref => { if clones || copies { return 1; }; },
+        TyKind::Array | TyKind::Tuple => {
+            if copies {
+                for a in &x.args {
+                    if !isNonTypeKind(kindOf(st, a)) {
+                        ev = proveTraitGoal(st, ctx, trName, a, args, depth - 1);
+                        if !ev.ok { return 0 - 1; };
+                    };
+                };
+                return 1;
+            };
+        },
+        _ => { },
+    };
+    return 0;
+};
+fn quantNoRef(st: &mut St, ctx: &mut QuantCtx, trName: &String, t: Int, seen: &mut List<String>, depth: Int) -> Bool writes(st, ctx, seen) ~ {
+    if depth <= 0 { return quantLimit(ctx); };
+    r = resolve(st, t);
+    x = tyAt(st, r);
+    match x.kind {
+        TyKind::Int | TyKind::Byte | TyKind::Bool | TyKind::Word | TyKind::Float | TyKind::Addr | TyKind::Forall | TyKind::Fn | TyKind::Closure => { return true; },
+        TyKind::Ref => { return isStaticRefTy(st, r) && quantNoRef(st, ctx, trName, nth(&x.args, 0), seen, depth - 1); },
+        TyKind::Array | TyKind::Block | TyKind::Uninit => { return quantNoRef(st, ctx, trName, nth(&x.args, 0), seen, depth - 1); },
+        TyKind::Tuple => {
+            for a in &x.args { if !quantNoRef(st, ctx, trName, a, seen, depth - 1) { return false; }; };
+            return true;
+        },
+        TyKind::Param | TyKind::Proj => {
+            key = projOwnerKey(st, r);
+            for i in 0..size(&st.activeBounds) {
+                if i < size(&st.activeBounds) {
+                    ab = &get(st.activeBounds, i);
+                    if (*ab).p = key && (*ab).n = *trName { return true; };
+                };
+            };
+            owner = if x.kind = TyKind::Param { parameterOwner(&key) } else { key };
+            return st.defChecking && st.impls.contains(StrPair { a: (*trName).asStr(), b: owner.asStr() });
+        },
+        TyKind::Named => {
+            if isStorageTy(st, r) { return quantNoRef(st, ctx, trName, nth(&x.args, 0), seen, depth - 1); };
+            if x.name.eqStr("Self") || protocolIs(st, "DynSharedWitness", &x.name) || protocolIs(st, "DynExclusiveWitness", &x.name) { return false; };
+            inst = render(st, r);
+            if indexIn(seen, &inst) >= 0 { return true; };
+            seen.push(inst);
+            (ok, fields) = transferFields(st, r, &x.name);
+            if !ok { return false; };
+            for f in &fields { if !quantNoRef(st, ctx, trName, f, seen, depth - 1) { return false; }; };
+            return true;
+        },
+        _ => { return false; },
+    };
+};
+
+// Whether an assumption in scope gives the goal: a bound of the subject by the trait at these arguments, one by a trait
+// it is a supertrait of, or a higher-ranked one at lifetimes this use picks. One at a fixed lifetime never gives a goal
+// at a rigid one, which is another lifetime.
+fn quantAssumed(st: &mut St, ctx: &mut QuantCtx, trName: &String, subj: Int, args: &List<Int>) -> Bool writes(st, ctx) ~ {
+    key = projOwnerKey(st, subj);
+    let none: List<Int> = [];
+    nBounds = size(&st.activeBounds);
+    for i in 0..nBounds {
+        if i < size(&st.activeBounds) && (*(&get(st.activeBounds, i))).p = key {
+            ab = clone(get(st.activeBounds, i));
+            if quantReaches(st, ctx, &ab.n, &ab.ts, subj, trName, args, &none, &none, &none, 16) { return true; };
+        };
+    };
+    nQuant = size(&st.defState.activeQuantBounds);
+    for i in 0..nQuant {
+        if i < size(&st.defState.activeQuantBounds) {
+            q = clone(get(st.defState.activeQuantBounds, i));
+            (names, vals, flexIds) = withFlexibleBinder(st, &q.lts);
+            opened = openQuantTy(st, q.subjTy, &names, &vals);
+            pat = quantCanonicalProj(st, opened);
+            (ok, ts) = openQuantTys(st, &q.ts, &names, &vals);
+            if ok && pat >= 0 {
+                let mKeys: List<Int> = [];
+                let mVals: List<Int> = [];
+                if matchQuantAssumeTy(st, pat, subj, &flexIds, &mut mKeys, &mut mVals) && quantReaches(st, ctx, &q.n, &ts, subj, trName, args, &flexIds, &mKeys, &mVals, 16) { return true; };
+            };
+        };
+    };
+    // (a definition being checked has its bounds as impls for its parameters, supertraits among them)
+    if !st.defChecking { return false; };
+    k = kindOf(st, subj);
+    if k != TyKind::Param && k != TyKind::Proj { return false; };
+    owner = if k = TyKind::Param { parameterOwner(&key) } else { key };
+    for spec in implSpecsOf(st, trName, &owner) {
+        idx = st.implArgs.lookupIndex(StrPair { a: spec.asStr(), b: owner.asStr() });
+        if idx >= 0 {
+            given = clone((*st.implArgs.valueRefAt(idx)).args);
+            if quantArgsFit(st, &given, args, &none, &none, &none) { return true; };
+        };
+    };
+    return false;
+};
+// Whether an assumption's trait arguments are the goal's, with the slots in `flexIds` as `keys` and `vals` have them
+fn quantArgsFit(st: &mut St, given: &List<Int>, args: &List<Int>, flexIds: &List<Int>, keys: &List<Int>, vals: &List<Int>) -> Bool writes(st) ~ {
+    if size(given) != size(args) { return false; };
+    ks = clone(*keys);
+    vs = clone(*vals);
+    for i in 0..size(args) {
+        pat = quantCanonicalProj(st, nth(given, i));
+        if !matchQuantAssumeTy(st, pat, nth(args, i), flexIds, &mut ks, &mut vs) { return false; };
+    };
+    return true;
+};
+fn quantReaches(st: &mut St, ctx: &mut QuantCtx, from: &String, fromArgs: &List<Int>, subj: Int, target: &String, args: &List<Int>, flexIds: &List<Int>, keys: &List<Int>, vals: &List<Int>, depth: Int) -> Bool writes(st, ctx) ~ {
+    if depth <= 0 { return quantLimit(ctx); };
+    if *from = *target && quantArgsFit(st, fromArgs, args, flexIds, keys, vals) { return true; };
+    supers = quantSupersOf(st, from, fromArgs, subj);
+    for sup in &supers {
+        if quantReaches(st, ctx, &sup.0, &sup.1, subj, target, args, flexIds, keys, vals, depth - 1) { return true; };
+    };
+    return false;
+};
+
+// The one impl that applies. Each is tried on its own and what it added taken back when it fails; two that apply, or one
+// that applies beside one that lifetimes alone rule out, are refused, since dispatch is decided once they are erased.
+fn proveByImpl(st: &mut St, ctx: &mut QuantCtx, trName: &String, subj: Int, args: &List<Int>, goal: String, depth: Int) -> QuantEvidence writes(st, ctx) ~ {
+    let owners: List<String> = [];
+    head = headOwnerOfTy(st, subj);
+    if size(&head.bytes) > 0 { owners.push(head); };
+    owners.push(String::fromStr("$blanket"));
+    best = noQuantEvidence();
+    applies = 0;
+    erased = 0;
+    outerLt = ctx.byLifetime;
+    ctx.why = catStrS("no impl gives ", clone(goal));
+    for owner in &owners {
+        for spec in implSpecsOf(st, trName, owner) {
+            mark = quantMark(st);
+            ctx.byLifetime = false;
+            ev = proveOneImpl(st, ctx, &spec, owner, trName, subj, args, depth);
+            // (one the proof could not decide may apply, so no other is shown to be the only one)
+            if ctx.exhausted { dX = quantRestore(st, &mark); return noQuantEvidence(); };
+            if ev.ok {
+                if applies < 2 { applies = applies + 1; };
+                best = ev;
+            } else {
+                if ctx.byLifetime && erased < 2 { erased = erased + 1; };
+                d = quantRestore(st, &mark);
+            };
+        };
+    };
+    ltOnly = outerLt || (applies = 0 && erased > 0);
+    ctx.byLifetime = ltOnly;
+    if applies = 1 && erased = 0 { return best; };
+    if applies > 1 { d = quantFail(ctx, catSStr(goal, " is ambiguous: more than one impl applies")); }
+    else if applies = 1 { d = quantFail(ctx, catSStr(goal, " is ambiguous: another impl differs from the one that applies in its lifetimes alone")); };
+    return noQuantEvidence();
+};
+fn proveOneImpl(st: &mut St, ctx: &mut QuantCtx, spec: &String, owner: &String, trName: &String, subj: Int, args: &List<Int>, depth: Int) -> QuantEvidence writes(st, ctx) ~ {
+    if depth <= 0 { dL = quantLimit(ctx); return noQuantEvidence(); };
+    ltFrom = size(&st.pendingLtOutlives);
+    tyFrom = size(&st.pendingTyOutlives);
+    iaIdx = st.implArgs.lookupIndex(StrPair { a: (*spec).asStr(), b: (*owner).asStr() });
+    if iaIdx < 0 {
+        // (a marker impl of a type without parameters is recorded by its name alone)
+        plain = size(args) = 0 && argsLen(st, subj) = 0 && !(*owner).eqStr("$blanket");
+        if plain && quantTraitHolds(st, ctx, trName, subj, args, depth) { return quantEvidence(spec, (*owner).asStr()); };
+        return noQuantEvidence();
+    };
+    pat = (*st.implArgs.valueRefAt(iaIdx)).ty;
+    patArgs = clone((*st.implArgs.valueRefAt(iaIdx)).args);
+    m = ownImplWithWanted(st, ctx, trName, pat, &patArgs, subj, args, depth);
+    if !m.ok { return noQuantEvidence(); };
+    names = m.names;
+    vals = m.vals;
+    condNames = clone(names);
+    condVals = clone(vals);
+    condNames.push(String::fromStr("Self"));
+    condVals.push(subj);
+    key = StrPair { a: (*spec).asStr(), b: (*owner).asStr() };
+    rs = implRequirementSet(st, &key);
+    (bNode, whNode, hasConst) = implConstEqMeta(st, &key);
+    if hasConst && size(&rs.constEqs) = 0 {
+        d = quantStop(ctx, catStrS("the associated constants the impl asks for are not known: ", clone(*spec)));
+        return noQuantEvidence();
+    };
+    if !quantRequirements(st, ctx, &rs, &condNames, &condVals, depth - 1) { return noQuantEvidence(); };
+    if !quantTraitHolds(st, ctx, trName, subj, args, depth) { return noQuantEvidence(); };
+    if !drainQuantOutlives(st, ctx, ltFrom, tyFrom) { return noQuantEvidence(); };
+    return QuantEvidence { ok: true, spec: clone(*spec), owner: clone(*owner), names: names, vals: vals };
+};
+// An impl's head matched against the goal, Self and the trait's arguments together: only the impl's own parameters are
+// bound, each to one type throughout, so a slot repeated in the head fits a goal that repeats it and no other
+fn ownImplWithWanted(st: &mut St, ctx: &mut QuantCtx, trName: &String, pat: Int, patArgs: &List<Int>, subj: Int, wanted: &List<Int>, depth: Int) -> PatMatchOut writes(st, ctx) ~ {
+    if depth <= 0 { dL = quantLimit(ctx); return PatMatchOut { ok: false, names: [], vals: [] }; };
+    sysReg = rSystemIn(st);
+    scopedLt = lScopedIn(st);
+    let fits: List<Int> = [];
+    sameCount = size(patArgs) = size(wanted);
+    for g in patArgs { if sameCount || !isSize(st, g) { fits.push(g); }; };
+    if size(&fits) != size(wanted) {
+        d = quantFail(ctx, String::fromStr("a trait is given a number of arguments that is not its own"));
+        return PatMatchOut { ok: false, names: [], vals: [] };
+    };
+    m = matchTyPat(st, pat, subj, [], [], sysReg, scopedLt);
+    let later: List<Int> = [];
+    for i in 0..size(&fits) {
+        pa = nth(&fits, i);
+        if quantReduces(st, pa) { later.push(i); }
+        else if m.ok { m = matchTyPat(st, pa, nth(wanted, i), m.names, m.vals, sysReg, scopedLt); };
+    };
+    if !m.ok {
+        // (whether the head fits once lifetimes are erased)
+        ePat = eraseQuantLts(st, pat, scopedLt);
+        eSubj = eraseQuantLts(st, subj, scopedLt);
+        e = matchTyPat(st, ePat, eSubj, [], [], sysReg, scopedLt);
+        for i in 0..size(&fits) {
+            if e.ok && !quantReduces(st, nth(&fits, i)) {
+                eArg = eraseQuantLts(st, nth(&fits, i), scopedLt);
+                eWant = eraseQuantLts(st, nth(wanted, i), scopedLt);
+                e = matchTyPat(st, eArg, eWant, e.names, e.vals, sysReg, scopedLt);
+            };
+        };
+        // (an argument to be reduced is compared as what it comes to; one that cannot be reduced here rules nothing out)
+        for i in &later {
+            if e.ok {
+                eArg = eraseQuantLts(st, nth(&fits, i), scopedLt);
+                sub = openCondTy(st, ctx, eArg, &e.names, &e.vals);
+                n = if sub >= 0 { quantNormalize(st, ctx, sub, depth - 1) } else { 0 - 1 };
+                if ctx.exhausted { return m; };
+                if n >= 0 {
+                    eHave = eraseQuantLts(st, n, scopedLt);
+                    eWant = eraseQuantLts(st, nth(wanted, i), scopedLt);
+                    sameErased = sameTy(st, eHave, eWant); e.ok = sameErased;
+                };
+            };
+        };
+        if e.ok { d = quantFailLt(ctx, catStrS("the impl is for particular lifetimes: ", quantGoalText(st, trName, pat, patArgs))); };
+        return m;
+    };
+    for i in &later {
+        sub = openCondTy(st, ctx, nth(&fits, i), &m.names, &m.vals);
+        n = if sub >= 0 { quantNormalize(st, ctx, sub, depth - 1) } else { 0 - 1 };
+        if n < 0 || !quantSame(st, ctx, n, nth(wanted, i)) { return PatMatchOut { ok: false, names: m.names, vals: m.vals }; };
+    };
+    return m;
+};
+fn quantSame(st: &mut St, ctx: &mut QuantCtx, a: Int, b: Int) -> Bool writes(st, ctx) ~ {
+    if sameTy(st, a, b) { return true; };
+    why = catStrings(catSStr(renderArgText(st, a), " is not "), renderArgText(st, b));
+    scopedLt = lScopedIn(st);
+    ea = eraseQuantLts(st, a, scopedLt);
+    eb = eraseQuantLts(st, b, scopedLt);
+    if sameTy(st, ea, eb) { return quantFailLt(ctx, why); };
+    return quantFail(ctx, why);
+};
+
+// Every requirement of an impl or a generic type, at its parameters' values
+fn quantRequirements(st: &mut St, ctx: &mut QuantCtx, rs: &RequirementSet, names: &List<String>, vals: &List<Int>, depth: Int) -> Bool writes(st, ctx) ~ {
+    if depth <= 0 { return quantLimit(ctx); };
+    for i in 0..size(&(*rs).bounds) {
+        if i < size(&(*rs).bounds) {
+            b = &get((*rs).bounds, i);
+            if isInterfaceParamName(&(*b).p) || isInterfaceParamName(&(*b).n) { return quantStop(ctx, String::fromStr("a bound on an interface is not supported in a higher-ranked bound yet")); };
+            subj = 0 - 1;
+            if isProjOwnerKey(&(*b).p) {
+                pty = findProjTyByKeyInState(st, &(*b).p);
+                if pty < 0 { return quantFail(ctx, catStrS("unresolved projection bound ", clone((*b).p))); };
+                subj = openCondTy(st, ctx, pty, names, vals);
+                if subj < 0 { return false; };
+            } else {
+                at = indexIn(names, &(*b).p);
+                if at < 0 { return quantFail(ctx, catSStr(clone((*b).p), " is not determined by the goal")); };
+                subj = nth(vals, at);
+            };
+            (ok, bArgs) = openCondTys(st, ctx, &(*b).ts, names, vals);
+            if !ok { return false; };
+            ev = proveTraitGoal(st, ctx, &(*b).n, subj, &bArgs, depth - 1);
+            if !ev.ok { return false; };
+        };
+    };
+    for i in 0..size(&(*rs).quantBounds) {
+        if i < size(&(*rs).quantBounds) {
+            ev = proveOpened(st, ctx, &get((*rs).quantBounds, i), names, vals, true, depth - 1);
+            if !ev.ok { return false; };
+        };
+    };
+    for i in 0..size(&(*rs).projEqs) {
+        if i < size(&(*rs).projEqs) {
+            pe = &get((*rs).projEqs, i);
+            if !quantEqHolds(st, ctx, (*pe).lhs, (*pe).rhs, names, vals, depth) { return false; };
+        };
+    };
+    for i in 0..size(&(*rs).constEqs) {
+        if i < size(&(*rs).constEqs) {
+            ce = &get((*rs).constEqs, i);
+            if !quantEqHolds(st, ctx, (*ce).lhs, (*ce).rhs, names, vals, depth) { return false; };
+        };
+    };
+    if size(&(*rs).constEqs) = 0 && whereNodeHasConstEq(&st.nodes, (*rs).whereNode) {
+        return quantStop(ctx, String::fromStr("an associated constant constraint is not supported in a higher-ranked bound yet"));
+    };
+    return quantWherePreds(st, ctx, (*rs).whereNode, names, vals, true, depth);
+};
+fn quantEqHolds(st: &mut St, ctx: &mut QuantCtx, lhs: Int, rhs: Int, names: &List<String>, vals: &List<Int>, depth: Int) -> Bool writes(st, ctx) ~ {
+    if depth <= 0 { return quantLimit(ctx); };
+    ln = quantEqSide(st, ctx, lhs, names, vals, depth);
+    if ln < 0 { return false; };
+    rn = quantEqSide(st, ctx, rhs, names, vals, depth);
+    return rn >= 0 && quantSame(st, ctx, ln, rn);
+};
+fn quantEqSide(st: &mut St, ctx: &mut QuantCtx, t: Int, names: &List<String>, vals: &List<Int>, depth: Int) -> Int writes(st, ctx) ~ {
+    if depth <= 0 { dL = quantLimit(ctx); return 0 - 1; };
+    r = resolve(st, t);
+    if kindOf(st, r) = TyKind::SizeParam {
+        // (a constant of the program by its name, unless a parameter has it)
+        nm = nameOf(st, r);
+        key = patBindKey(TyKind::SizeParam, &nm);
+        n = namedSizeValue(st, &nm);
+        if n >= 0 && indexIn(names, &key) < 0 { return sizeConstIn(st, n); };
+    };
+    o = openCondTy(st, ctx, r, names, vals);
+    return if o >= 0 { quantNormalize(st, ctx, o, depth - 1) } else { 0 - 1 };
+};
+// The predicates of a `where` record. `outlivesOnly`: the rest are in the declaration's RequirementSet already.
+fn quantWherePreds(st: &mut St, ctx: &mut QuantCtx, whNode: Int, names: &List<String>, vals: &List<Int>, outlivesOnly: Bool, depth: Int) -> Bool writes(st, ctx) ~ {
+    if depth <= 0 { return quantLimit(ctx); };
+    if whNode < 0 { return true; };
+    for pid in listItems(&st.nodes, whNode) {
+        node = nodeIn(&st.nodes, pid);
+        if !(node is AstNode::WherePred) { return quantFail(ctx, String::fromStr("malformed where predicate")); };
+        match (node as AstNode::WherePred).value {
+            AstWherePred::LifetimeOutlives { lhs: lNode, rhs: rNode } => {
+                lc = codecLifetimeAt(&st.nodes, lNode);
+                rc = codecLifetimeAt(&st.nodes, rNode);
+                l0 = codecLifetime(st, &lc);
+                r0 = codecLifetime(st, &rc);
+                l = openCondTy(st, ctx, l0, names, vals);
+                if l < 0 { return false; };
+                r = openCondTy(st, ctx, r0, names, vals);
+                if r < 0 || !quantLtOutlives(st, ctx, l, r) { return false; };
+            },
+            AstWherePred::TypeOutlives { ty: tyNode, lt: ltNode } => {
+                t = quantWhereSubject(st, ctx, tyNode, names, vals);
+                if t < 0 { return false; };
+                tn = quantNormalize(st, ctx, t, depth - 1);
+                if tn < 0 { return false; };
+                lc = codecLifetimeAt(&st.nodes, ltNode);
+                l0 = codecLifetime(st, &lc);
+                l = openCondTy(st, ctx, l0, names, vals);
+                if l < 0 || !quantTyOutlives(st, ctx, tn, l) { return false; };
+            },
+            AstWherePred::TypeBound { ty: tyNode, bs: bsNode } => {
+                if !outlivesOnly {
+                    t = quantWhereSubject(st, ctx, tyNode, names, vals);
+                    if t < 0 || !quantBoundItems(st, ctx, bsNode, t, names, vals, depth) { return false; };
+                };
+            },
+            AstWherePred::QuantTypeBound { lts: ltsNode, ty: tyNode, bs: bsNode } => {
+                if !outlivesOnly {
+                    lts = namesText(&st.nodes, ltsNode);
+                    (qNames, qVals) = withRigidBinder(st, ctx, &lts, names, vals);
+                    t = quantWhereSubject(st, ctx, tyNode, &qNames, &qVals);
+                    if t < 0 || !quantBoundItems(st, ctx, bsNode, t, &qNames, &qVals, depth) { return false; };
+                };
+            },
+            AstWherePred::TypeEq { lhs: lNode, rhs: rNode } => {
+                if !outlivesOnly {
+                    lc = codecTypeAt(&st.nodes, lNode);
+                    rc = codecTypeAt(&st.nodes, rNode);
+                    l0 = fromCodec(st, &lc);
+                    r0 = fromCodec(st, &rc);
+                    if !quantEqHolds(st, ctx, l0, r0, names, vals, depth) { return false; };
+                };
+            },
+            AstWherePred::ConstEq { lhs: lNode, rhs: rNode } => {
+                if !outlivesOnly { return quantStop(ctx, String::fromStr("an associated constant constraint is not supported in a higher-ranked bound yet")); };
+            },
+        };
+    };
+    return true;
+};
+fn quantWhereSubject(st: &mut St, ctx: &mut QuantCtx, tyNode: Int, names: &List<String>, vals: &List<Int>) -> Int writes(st, ctx) ~ {
+    tc = codecTypeAt(&st.nodes, tyNode);
+    t = fromCodec(st, &tc);
+    return openCondTy(st, ctx, t, names, vals);
+};
+fn quantBoundItems(st: &mut St, ctx: &mut QuantCtx, bsNode: Int, subj: Int, names: &List<String>, vals: &List<Int>, depth: Int) -> Bool writes(st, ctx) ~ {
+    for bid in listItems(&st.nodes, bsNode) {
+        node = nodeIn(&st.nodes, bid);
+        if node is AstNode::Bound {
+            b = (node as AstNode::Bound).value;
+            if !quantBoundItem(st, ctx, b.n, b.ts, b.cs, subj, names, vals, depth) { return false; };
+        } else if node is AstNode::QuantBound {
+            q = (node as AstNode::QuantBound).value;
+            lts = namesText(&st.nodes, q.lts);
+            (qNames, qVals) = withRigidBinder(st, ctx, &lts, names, vals);
+            if !quantBoundItem(st, ctx, q.n, q.ts, q.cs, subj, &qNames, &qVals, depth) { return false; };
+        } else {
+            return quantFail(ctx, String::fromStr("malformed bound"));
+        };
+    };
+    return true;
+};
+fn quantBoundItem(st: &mut St, ctx: &mut QuantCtx, nNode: Int, tsNode: Int, csNode: Int, subj: Int, names: &List<String>, vals: &List<Int>, depth: Int) -> Bool writes(st, ctx) ~ {
+    trName = nameText(&st.nodes, nNode);
+    tycs = codecTypesAt(&st.nodes, tsNode);
+    raw = fromCodecs(st, &tycs);
+    (ok, args) = openCondTys(st, ctx, &raw, names, vals);
+    return ok && quantTraitRef(st, ctx, &trName, subj, &args, csNode, names, vals, depth);
+};
+// `subj: Tr<args, Assoc = T, Assoc: Bound>`
+fn quantTraitRef(st: &mut St, ctx: &mut QuantCtx, trName: &String, subj: Int, args: &List<Int>, csNode: Int, names: &List<String>, vals: &List<Int>, depth: Int) -> Bool writes(st, ctx) ~ {
+    if depth <= 0 { return quantLimit(ctx); };
+    ev = proveTraitGoal(st, ctx, trName, subj, args, depth - 1);
+    if !ev.ok { return false; };
+    let noArgs: List<Int> = [];
+    for cid in listItems(&st.nodes, csNode) {
+        node = nodeIn(&st.nodes, cid);
+        if !(node is AstNode::AssocConstraint) { return quantFail(ctx, String::fromStr("malformed associated type constraint")); };
+        match (node as AstNode::AssocConstraint).value {
+            AstAssocConstraint::TypeEq { n: an, ty: tyNode } => {
+                assoc = nameText(&st.nodes, an);
+                proj = quantProjIn(st, subj, trName, args, &assoc, &noArgs);
+                want = quantWhereSubject(st, ctx, tyNode, names, vals);
+                if want < 0 { return false; };
+                l = quantNormalize(st, ctx, proj, depth - 1);
+                if l < 0 { return false; };
+                r = quantNormalize(st, ctx, want, depth - 1);
+                if r < 0 || !quantSame(st, ctx, l, r) { return false; };
+            },
+            AstAssocConstraint::TypeBound { n: an, bs: bsNode } => {
+                assoc = nameText(&st.nodes, an);
+                proj = quantProjIn(st, subj, trName, args, &assoc, &noArgs);
+                if !quantBoundItems(st, ctx, bsNode, proj, names, vals, depth - 1) { return false; };
+            },
+            AstAssocConstraint::ConstEq { n: an, e: eNode } => {
+                return quantStop(ctx, String::fromStr("an associated constant constraint is not supported in a higher-ranked bound yet"));
+            },
+        };
+    };
+    return true;
+};
+// What a trait asks of every type that implements it, at the goal's arguments: its supertraits and its `where`
+fn quantTraitHolds(st: &mut St, ctx: &mut QuantCtx, trName: &String, subj: Int, args: &List<Int>, depth: Int) -> Bool writes(st, ctx) ~ {
+    if depth <= 0 { return quantLimit(ctx); };
+    sIdx = st.traitSupers.lookupIndex(trName);
+    wIdx = st.traitWhere.lookupIndex(trName);
+    if sIdx < 0 && wIdx < 0 { return true; };
+    supers = if sIdx >= 0 { clone(*st.traitSupers.valueRefAt(sIdx)) } else { [] };
+    whNode = if wIdx >= 0 { *st.traitWhere.valueRefAt(wIdx) } else { 0 - 1 };
+    (names, vals) = quantTraitKeys(st, trName, subj, args);
+    for sup in &supers {
+        raw = argListIn(st, sup.argsNode);
+        // (with no binder written the slots are none, and the bindings the trait's own)
+        (qNames, qVals) = withRigidBinder(st, ctx, &sup.lts, &names, &vals);
+        (ok, supArgs) = openCondTys(st, ctx, &raw, &qNames, &qVals);
+        if !ok || !quantTraitRef(st, ctx, &sup.name, subj, &supArgs, sup.csNode, &qNames, &qVals, depth - 1) { return false; };
+    };
+    return quantWherePreds(st, ctx, whNode, &names, &vals, false, depth - 1);
+};
+
+// A higher-ranked requirement at its outer parameters' values: the binder's slots and those are put in at once, so
+// neither captures the other. `closed`: the outer parameters are a candidate's, and each must have a value.
+fn proveOpened(st: &mut St, ctx: &mut QuantCtx, qb: &QuantBoundInfo, names: &List<String>, vals: &List<Int>, closed: Bool, depth: Int) -> QuantEvidence writes(st, ctx) ~ {
+    if depth <= 0 { dL = quantLimit(ctx); return noQuantEvidence(); };
+    binderErr = validateQuantBinderList(&(*qb).lts);
+    if size(&binderErr.bytes) > 0 { d = quantFail(ctx, binderErr); return noQuantEvidence(); };
+    if (*qb).fnKind is Option::Some {
+        d = quantStop(ctx, String::fromStr("callable traits are not supported in a higher-ranked bound yet"));
+        return noQuantEvidence();
+    };
+    (qNames, qVals) = withRigidBinder(st, ctx, &(*qb).lts, names, vals);
+    subj = if closed { openCondTy(st, ctx, (*qb).subjTy, &qNames, &qVals) } else { openQuantTy(st, (*qb).subjTy, &qNames, &qVals) };
+    (ok, args) = if closed { openCondTys(st, ctx, &(*qb).ts, &qNames, &qVals) } else { openQuantTys(st, &(*qb).ts, &qNames, &qVals) };
+    if subj < 0 || !ok {
+        if !closed { d = quantFail(ctx, String::fromStr("a lifetime of the bound would be captured by a forall inside it")); };
+        return noQuantEvidence();
+    };
+    ev = proveTraitGoal(st, ctx, &(*qb).n, subj, &args, depth);
+    if !ev.ok { return ev; };
+    for i in 0..size(&(*qb).projEqs) {
+        if i < size(&(*qb).projEqs) {
+            pe = &get((*qb).projEqs, i);
+            l = openQuantTy(st, (*pe).lhs, &qNames, &qVals);
+            r = openQuantTy(st, (*pe).rhs, &qNames, &qVals);
+            ln = if l >= 0 { quantNormalize(st, ctx, l, depth - 1) } else { 0 - 1 };
+            rn = if r >= 0 && ln >= 0 { quantNormalize(st, ctx, r, depth - 1) } else { 0 - 1 };
+            if ln < 0 || rn < 0 || !quantSame(st, ctx, ln, rn) || !quantWfNormal(st, ctx, rn, depth - 1) { return noQuantEvidence(); };
+        };
+    };
+    return ev;
+};
+fn quantBoundText(st: &St, qb: &QuantBoundInfo) -> String ~ {
+    binder = catSStr(catStrS("for ", joinWith(&(*qb).lts, ", ")), ": ");
+    let parts: List<String> = [];
+    for a in &(*qb).ts { parts.push(renderArgText(st, a)); };
+    applied = if size(&parts) = 0 { clone((*qb).n) } else { catStrings(catSStr(clone((*qb).n), "<"), catSStr(joinWith(&parts, ", "), ">")) };
+    return catStrings(catSStr(render(st, (*qb).subjTy), ": "), catStrings(binder, applied));
+};
+// The inference variables a requirement still waits on. (Its own slots are no variables: any closed lifetime stands in.)
+fn quantUnknowns(st: &mut St, qb: &QuantBoundInfo, names: &List<String>, vals: &List<Int>, out: &mut List<Int>) -> Int writes(st, out) ~ {
+    mark = quantMark(st);
+    let qNames: List<String> = [];
+    let qVals: List<Int> = [];
+    slot = lStaticIn(st);
+    for lt in &(*qb).lts { qNames.push(patBindKey(TyKind::LifetimeParam, lt)); qVals.push(slot); };
+    for n in names { qNames.push(clone(n)); };
+    for v in vals { qVals.push(v); };
+    let tys: List<Int> = [(*qb).subjTy];
+    for t in &(*qb).ts { tys.push(t); };
+    for pe in &(*qb).projEqs { tys.push(pe.lhs); tys.push(pe.rhs); };
+    for t in &tys {
+        o = openQuantTy(st, t, &qNames, &qVals);
+        d1 = collectUnknownVars(st, o, out);
+    };
+    return quantRestore(st, &mark);
+};
+// Shows a higher-ranked bound, its outer parameters given by `names` (patBindKey) and `vals`, or says why not. One that
+// waits on an inference variable is left whole: no variable is decided by the proof. The state is as it was after.
+fn proveQuantBoundWith(st: &mut St, qb: &QuantBoundInfo, names: &List<String>, vals: &List<Int>) -> QuantOutcome writes(st) ~ {
+    // (an error the caller already has is left as it is, and nothing is shown past it)
+    if st.status != 0 { return QuantOutcome::Refuted { why: clone(st.msg) }; };
+    label = quantBoundText(st, qb);
+    // (only the binder's own names are checked here: a caller's lifetime of the same name is another one)
+    binderErr = validateQuantBinderList(&(*qb).lts);
+    if size(&binderErr.bytes) > 0 { return QuantOutcome::Refuted { why: catStrings(catSStr(label, ": "), binderErr) }; };
+    let unknown: List<Int> = [];
+    dU = quantUnknowns(st, qb, names, vals, &mut unknown);
+    if size(&unknown) > 0 { return QuantOutcome::Deferred { unknowns: size(&unknown) }; };
+    ltFrom = size(&st.pendingLtOutlives);
+    tyFrom = size(&st.pendingTyOutlives);
+    ctx = newQuantCtx();
+    trial = openQuantTrial(st, &mut ctx);
+    ev = proveOpened(st, &mut ctx, qb, names, vals, false, quantDepthLimit());
+    shown = ev.ok && drainQuantOutlives(st, &mut ctx, ltFrom, tyFrom);
+    clean = closeQuantTrial(st, trial);
+    if size(&ctx.unknowns) > 0 { return QuantOutcome::Deferred { unknowns: size(&ctx.unknowns) }; };
+    if shown && !clean { shown = quantFail(&mut ctx, String::fromStr("the proof decided an inference variable outside it")); };
+    if shown { return QuantOutcome::Proved { spec: ev.spec, owner: ev.owner }; };
+    return QuantOutcome::Refuted { why: catStrings(catSStr(label, " is not satisfied: "), prettyQuantWhy(&ctx.why, &ctx.rigidLabels)) };
+};
+fn proveQuantBound(st: &mut St, qb: &QuantBoundInfo) -> QuantOutcome writes(st) ~ {
+    let noNames: List<String> = [];
+    let noVals: List<Int> = [];
+    return proveQuantBoundWith(st, qb, &noNames, &noVals);
+};
+// Each of several bounds on its own: the first that is not shown, or the last one's evidence
+fn proveQuantBounds(st: &mut St, qbs: &List<QuantBoundInfo>) -> QuantOutcome writes(st) ~ {
+    verdict = QuantOutcome::Proved { spec: String::new(), owner: String::new() };
+    for i in 0..size(qbs) {
+        if i < size(qbs) {
+            verdict = proveQuantBound(st, &get(*qbs, i));
+            if !(verdict is QuantOutcome::Proved) { return verdict; };
+        };
+    };
+    return verdict;
+};
+
+// A type past `mark` as records that stand once the arena is cut back to it: the id it has then
+fn closedCopy(st: &St, t: Int, mark: Int, out: &mut List<Ty>) -> Int writes(out) ~ {
+    r = resolve(st, t);
+    if r < mark { return r; };
+    x = tyAt(st, r);
+    let newArgs: List<Int> = [];
+    for a in &x.args { newArgs.push(closedCopy(st, a, mark, out)); };
+    x.args = newArgs;
+    out.push(x);
+    outLen = size(out);
+    if mark >= 0 && mark < 1000000000 && outLen > 0 && outLen < 1000000000 { return mark + outLen - 1; };
+    return 0 - 1;
+};
+// A side of an associated equality with those of its projections that wait on no variable shown well-formed and reduced,
+// in a proof of its own
+// Status: 1 = reduced ok, 2 = deferred on an unresolved inference variable, 0 = hard failure
+fn normalizeQuantSide(st: &mut St, t: Int) -> (Int, Int, String) writes(st) ~ {
+    if !quantReduces(st, t) { return (1, t, String::new()); };
+    ltFrom = size(&st.pendingLtOutlives);
+    tyFrom = size(&st.pendingTyOutlives);
+    ctx = newQuantCtx();
+    trial = openQuantTrial(st, &mut ctx);
+    n = quantNormalizeReady(st, &mut ctx, t, quantDepthLimit());
+    ok = n >= 0 && drainQuantOutlives(st, &mut ctx, ltFrom, tyFrom);
+    if ok && tyMentionsRigid(st, n) { ok = quantFail(&mut ctx, String::fromStr("a higher-ranked lifetime would escape its bound")); };
+    let made: List<Ty> = [];
+    kept = if ok { closedCopy(st, n, trial.mark.tys, &mut made) } else { 0 - 1 };
+    clean = closeQuantTrial(st, trial);
+    if size(&ctx.unknowns) > 0 { return (2, t, String::new()); };
+    if ok && !clean { ok = quantFail(&mut ctx, String::fromStr("the proof decided an inference variable outside it")); };
+    for m in &made { copied = clone(m); dA = addTyIn(st, copied); };
+    // (the flag came back as it was before the proof, and the copy may hold a projection)
+    if ok && quantReduces(st, kept) { st.hasProjections = true; };
+    return (if ok { 1 } else { 0 }, kept, prettyQuantWhy(&ctx.why, &ctx.rigidLabels));
+};
+// `lhs = rhs` at a call's variables: whether it was settled, which one with a projection of an unknown type is not
+fn solveQuantEq(st: St, label: &String, pe: &ProjEq, names: &List<String>, vals: &List<Int>) -> (St, Bool) ~ {
+    let sides: List<Int> = [(*pe).lhs, (*pe).rhs];
+    let done: List<Int> = [];
+    for s in &sides {
+        o = openQuantTy(&mut st, s, names, vals);
+        if o < 0 { return (typeError(st, catSStr(clone(*label), ": an associated type constraint is not supported here")), false); };
+        (code, n, why) = normalizeQuantSide(&mut st, o);
+        if code = 2 { return (st, false); };
+        if code = 0 { return (typeError(st, catStrings(catSStr(clone(*label), ": associated type constraint not satisfied: "), why)), false); };
+        if quantWaits(&st, n) { return (st, false); };
+        done.push(n);
+    };
+    l = nth(&done, 0);
+    r = nth(&done, 1);
+    st = unify(st, l, r);
+    if !st.ok {
+        return (typeError(st, catStrings(catSStr(clone(*label), ": associated type constraint not satisfied: "), catStrings(catSStr(render(&st, l), " != "), render(&st, r)))), false);
+    };
+    return (st, true);
+};
+// How many distinct inference variables the requirements still to do wait on
+fn countTodoUnknowns(st: &mut St, goals: &List<QuantBoundInfo>, todoGoals: &List<Int>, eqs: &List<ProjEq>, todoEqs: &List<Int>, names: &List<String>, vals: &List<Int>) -> Int writes(st) ~ {
+    let unknown: List<Int> = [];
+    for gi in todoGoals { if gi >= 0 && gi < size(goals) { d1 = quantUnknowns(st, &get(*goals, gi), names, vals, &mut unknown); }; };
+    mark = quantMark(st);
+    for ei in todoEqs {
+        if ei >= 0 && ei < size(eqs) {
+            lhs = (*(&get(*eqs, ei))).lhs;
+            rhs = (*(&get(*eqs, ei))).rhs;
+            l = openQuantTy(st, lhs, names, vals);
+            r = openQuantTy(st, rhs, names, vals);
+            d2 = collectUnknownVars(st, l, &mut unknown);
+            d3 = collectUnknownVars(st, r, &mut unknown);
+        };
+    };
+    for pe in &st.projEqs { dP = collectUnknownVars(st, pe.rhs, &mut unknown); };
+    for ce in &st.constEqs { dC = collectUnknownVars(st, ce.rhs, &mut unknown); };
+    d4 = quantRestore(st, &mark);
+    return size(&unknown);
+};
+// The higher-ranked bounds of a call with the associated equalities that decide what they wait on, to a fixed point:
+// each round settles the equalities whose subjects are known, then the bounds with no variable left. A round that
+// settles nothing and leaves as many variables is the last, and what is left then is an error, never passed over.
+fn solveQuantObligations(st: St, label: &String, goals: &List<QuantBoundInfo>, eqs: &List<ProjEq>, names: &List<String>, vals: &List<Int>) -> St ~ {
+    if st.status != 0 { return st; };
+    let todoGoals: List<Int> = [];
+    let todoEqs: List<Int> = [];
+    for i in 0..size(goals) { todoGoals.push(i); };
+    for i in 0..size(eqs) { todoEqs.push(i); };
+    rounds = 0;
+    going = size(&todoGoals) > 0 || size(&todoEqs) > 0;
+    while going [{ affirm rounds >= 0 && rounds <= 64; }] ~ {
+        if rounds < 64 { rounds = rounds + 1; };
+        before = countTodoUnknowns(&mut st, goals, &todoGoals, eqs, &todoEqs, names, vals);
+        waitGoals = size(&todoGoals);
+        waitEqs = size(&todoEqs);
+        let leftEqs: List<Int> = [];
+        for ei in &todoEqs {
+            if ei >= 0 && ei < size(eqs) {
+                (st, settled) = solveQuantEq(st, label, &get(*eqs, ei), names, vals);
+                if st.status != 0 { return st; };
+                if !settled { leftEqs.push(ei); };
+            };
+        };
+        let leftGoals: List<Int> = [];
+        for gi in &todoGoals {
+            if gi >= 0 && gi < size(goals) {
+                verdict = proveQuantBoundWith(&mut st, &get(*goals, gi), names, vals);
+                if verdict is QuantOutcome::Refuted {
+                    return typeError(st, catStrings(catSStr(clone(*label), ": "), (verdict as QuantOutcome::Refuted).why));
+                };
+                if verdict is QuantOutcome::Deferred { leftGoals.push(gi); };
+            };
+        };
+        todoEqs = leftEqs;
+        todoGoals = leftGoals;
+        hasLeft = size(&todoGoals) > 0 || size(&todoEqs) > 0;
+        shrunk = size(&todoGoals) < waitGoals || size(&todoEqs) < waitEqs;
+        after = countTodoUnknowns(&mut st, goals, &todoGoals, eqs, &todoEqs, names, vals);
+        going = hasLeft && rounds < quantRoundLimit() && (shrunk || after < before);
+    };
+    if size(&todoGoals) > 0 {
+        gi = nth(&todoGoals, 0);
+        if gi >= 0 && gi < size(goals) {
+            msg = catStrings(catSStr(clone(*label), ": a type the bound needs cannot be worked out: "), quantBoundText(&st, &get(*goals, gi)));
+            return typeError(st, msg);
+        };
+    };
+    if size(&todoEqs) > 0 { return typeError(st, catSStr(clone(*label), ": a type an associated type constraint needs cannot be worked out")); };
+    return st;
+};
+// The same for a call of a function with bounds, at the call's variables. templateBounds still refuses a template with
+// higher-ranked bounds before it comes to this.
+fn inferQuantBounds(st: St, name: &String, tm: &Template, sizeVars: &List<Int>, typeVars: &List<Int>) -> St ~ {
+    params = clone((*tm).sizes);
+    for p in &(*tm).types { params.push(clone(p)); };
+    args = clone(*sizeVars);
+    for v in typeVars { args.push(v); };
+    (names, vals) = genericSubstKeys(&st, &params, &args);
+    label = catStrS("call to ", clone(*name));
+    return solveQuantObligations(st, &label, &(*tm).quantBounds, &(*tm).projEqs, &names, &vals);
+};
