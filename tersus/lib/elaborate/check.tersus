@@ -103,7 +103,7 @@ import elaborate::expr {
     variantView,
     unwrapVariantOwnerTy,
     emitVariantBuiltinValue
-};
+, inferExpectedStr };
 import elaborate::out {
     emit,
     emitIn,
@@ -113,12 +113,16 @@ import elaborate::out {
     emitStatements,
     emitType,
     emitTypes,
-    emitVal,
     emitValidations,
     emitBuiltinCall,
     emitCall,
-    emitVar
-};
+    emitVar,
+    emitNameStr,
+    emitStmtNode,
+    emitVal,
+    emitValNode,
+    emitProofNode
+, emitBoundsEnd , emitNoTerm };
 import elaborate::patterns {
     checkLetElseStatement,
     checkLetPatternStatement,
@@ -188,7 +192,9 @@ import elaborate::refs {
 };
 import elaborate::state {
     BoundInfo,
+    ConstEq,
     ProjEq,
+    QuantBoundInfo,
     Scopes,
     StrPair,
     TyKind,
@@ -286,6 +292,8 @@ import elaborate::state {
     takeBoundsOut,
     takeProjEqsOut,
     takeConstEqsOut,
+    takeQuantBoundsOut,
+    settleLifetimeProjs,
     truncateSizeScope,
     isModelSliceStruct,
     typeErrorStr,
@@ -293,13 +301,15 @@ import elaborate::state {
     typeError3S,
     typeErrorStrS,
     typeErrorSStr,
-    typeErrorCat
-};
+    typeErrorCat,
+    addTySimple
+, failStr , expectStr , paramTyIn , catStr2S , rParamStr , pushStr };
+import elaborate::traitimpls { saveDefEnvSnap, restoreDefEnvSnap };
 import elaborate::traits {
     asyncSpecPredSpec,
     bodyMentionsAsyncTemplate,
     boundsNodeFromInfos,
-    boundsWithEqsOf,
+    boundsWithQuantOf,
     checkBoundTrait,
     checkImplDef,
     checkImplDefWithWhere,
@@ -313,7 +323,8 @@ import elaborate::traits {
     loadOutlivesFromWhere,
     templateOf,
     whereNodeHasConstEq,
-    wherePredsOf
+    wherePredsOf,
+    wherePredsWithQuantOf
 };
 fn stmtOf(st: &St, s: Int) -> AstStatement ~ {
     nr = nodeRef(&st.nodes, s);
@@ -464,7 +475,7 @@ fn recordDeclAttrs(st: St, attrsNode: Int, targetName: &String) -> St ~ {
         };
     };
     if hasRuntimeProvided && !hasNamedExport {
-        return typeError(st, String::fromStr("@runtimeProvided requires a named @export(\"...\") attribute"));
+        return typeErrorStr(st, "@runtimeProvided requires a named @export(\"...\") attribute");
     };
     for a in &parsed {
         if (a.name.eqStr("$localInvariantObs") || a.name.eqStr("$atomicInvariantObs") || a.name.eqStr("$atomicInvariantPeek")) && a.argKind = 1 && size(&a.arg.bytes) > 0 {
@@ -507,6 +518,70 @@ fn mapExtendDeclAttrs(m: &mut HashMap<String, List<DeclAttr>>, targetName: &Stri
     };
     return 0;
 };
+// A function with bounds on its types, inline (bsNode) or in its `where` (whNode), -1 for the one it does not have
+fn declareBoundedFn(st: St, v: Int, nameNode: Int, bsNode: Int, whNode: Int) -> St ~ {
+    value = nativeFn(&st.nodes, v);
+    name = nameText(&st.nodes, nameNode);
+    fs = if isAsyncDecl(&st, &name) { fnSigOfSystemRegion(&mut st, value.ps, value.sig) } else { fnSigOf(&mut st, value.ps, value.sig) };
+    if st.status != 0 { return st; };
+    outerReg = st.currentRegion;
+    regName = String::new();
+    let lifetimes: List<String> = [];
+    for s in &fs.sizes {
+        if whNode < 0 && isRegionParamName(s) && size(regName.bytes) = 0 { regName = regionParamBase(s); };
+        if isLifetimeParamName(s) { lifetimes.push(clone(s)); };
+    };
+    if size(regName.bytes) > 0 {
+        st = rParam(st, regName);
+        p9v4 = st.ty; st.currentRegion = p9v4;
+    };
+    // (a lifetime binder may not reuse the name of an outer/impl lifetime or one of the function's lifetimes)
+    outerLts = clone(st.lifetimeScope);
+    for ltn in &lifetimes { if indexIn(&st.lifetimeScope, &ltn) < 0 { st.lifetimeScope.push(clone(ltn)); }; };
+    let bounds: List<BoundInfo> = [];
+    let eqs: List<ProjEq> = [];
+    let ceqs: List<ConstEq> = [];
+    let quants: List<QuantBoundInfo> = [];
+    if bsNode >= 0 {
+        st = boundsWithQuantOf(st, bsNode);
+        bounds = takeBoundsOut(&mut st);
+        eqs = takeProjEqsOut(&mut st);
+        ceqs = mem::replace(&mut st.boundsRes.constEqs, []);
+        quants = takeQuantBoundsOut(&mut st);
+    };
+    st.currentRegion = outerReg;
+    boundsNode = bsNode;
+    if st.status = 0 && whNode >= 0 {
+        outerAB = clone(st.activeBounds);
+        if bsNode >= 0 { stu10 = clone(bounds); st.activeBounds = stu10; };
+        st = wherePredsWithQuantOf(st, whNode);
+        st.activeBounds = outerAB;
+        if st.status = 0 {
+            wBounds = takeBoundsOut(&mut st);
+            wEqs = takeProjEqsOut(&mut st);
+            wCeqs = mem::replace(&mut st.boundsRes.constEqs, []);
+            wQuants = takeQuantBoundsOut(&mut st);
+            for wb in &wBounds { bounds.push(clone(wb)); };
+            for we in &wEqs { eqs.push(clone(we)); };
+            for wc in &wCeqs { ceqs.push(clone(wc)); };
+            for wq in &wQuants { quants.push(clone(wq)); };
+            st = boundsNodeFromInfos(st, bsNode, &wBounds);
+            boundsNode = st.nid;
+        };
+    };
+    st.lifetimeScope = outerLts;
+    if st.status != 0 { return st; };
+    outerLtOut = clone(st.lifetimeOutlives);
+    outerTyOut = clone(st.typeOutlives);
+    st = loadOutlivesFromWhere(st, whNode);
+    tm = templateOf(st, v, &bounds, boundsNode, &fs, 0 - 1);
+    tm.projEqs = eqs; tm.constEqs = ceqs; tm.quantBounds = quants; tm.whereNode = whNode;
+    st = declareTemplate(st, name, bounds, tm);
+    st.lifetimeOutlives = outerLtOut; st.typeOutlives = outerTyOut;
+    stu11 = []; st.outs = stu11; stu12 = TE { node: 0 - 1, types: [] }; st.te = stu12;
+    return st;
+};
+
 fn checkItem(st: St, top: Bool, s: Int) -> St ~ {
     if top && st.trialLent { st.status = 0 - 2; return st; };
     stmt = stmtOf(st, s);
@@ -531,7 +606,7 @@ fn checkItem(st: St, top: Bool, s: Int) -> St ~ {
         return st;
     };
     if stmt is AstStatement::AttrDef {
-        if !top { return fail(st, String::fromStr("Type error: attributes can only be written on top-level declarations")); };
+        if !top { return failStr(st, "Type error: attributes can only be written on top-level declarations"); };
         ad = stmt as AstStatement::AttrDef;
         target = attrTargetName(&st.nodes, ad.s);
         st = recordDeclAttrs(st, ad.attrs, &target);
@@ -549,7 +624,7 @@ fn checkItem(st: St, top: Bool, s: Int) -> St ~ {
                     if st.status != 0 { return st; };
                     if size(&afs.sizes) > 0 || size(&afs.types) > 0 {
                         // Polymorphic generic async fn: register as a Template lowered polymorphically in F0.
-                        dEm9 = emitIn(&mut st, AstNode::Bounds { value: AstBounds::End });
+                        dEm9 = emitBoundsEnd(&mut st);
                         emptyBs = st.nid;
                         noBs = [];
                         tm = templateOf(st, av, &noBs, emptyBs, &afs, 0 - 1);
@@ -573,7 +648,7 @@ fn checkItem(st: St, top: Bool, s: Int) -> St ~ {
             outs = clone(st.outs);
             if size(&outs) > 0 {
                 firstOut = get(&outs, 0);
-                dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::AttrDef { attrs: ad.attrs, s: firstOut } });
+                dEm9 = emitStmtNode(&mut st, AstStatement::AttrDef { attrs: ad.attrs, s: firstOut });
                 outs.set(0, st.nid);
                 if isAsync && asyncStructNode >= 0 {
                     withStruct = [asyncStructNode];
@@ -604,14 +679,14 @@ fn checkItem(st: St, top: Bool, s: Int) -> St ~ {
         return st;
     };
     if stmt is AstStatement::TraitDef {
-        if !top { return fail(st, String::fromStr("Type error: a trait can only be defined at the top of the program")); };
+        if !top { return failStr(st, "Type error: a trait can only be defined at the top of the program"); };
         td = stmt as AstStatement::TraitDef;
         (supOk, supRefs) = superTraitRefsChecked(&st.nodes, td.supers, 0);
         if !supOk { return typeErrorStr(st, "malformed supertrait reference on trait declaration"); };
         return checkTrait(st, nameText(&st.nodes, td.n), namesText(&st.nodes, td.ps), supRefs, listItems(&st.nodes, td.fs), listItems(&st.nodes, td.items), td.fnKind, 0 - 1);
     };
     if stmt is AstStatement::WhereDef {
-        if !top { return fail(st, String::fromStr("Type error: where clauses can only be written on top-level declarations")); };
+        if !top { return failStr(st, "Type error: where clauses can only be written on top-level declarations"); };
         wd = stmt as AstStatement::WhereDef;
         innerId = wd.s;
         inner = stmtOf(st, innerId);
@@ -654,7 +729,7 @@ fn checkItem(st: St, top: Bool, s: Int) -> St ~ {
             };
             for wb in &wBounds {
                 if !isProjOwnerKey(&wb.p) && indexIn(&gParams, &wb.p) < 0 {
-                    return typeError3S(st, catStrings(catSStr(wb.p, " is bounded by "), wb.n), " but is not a type parameter of ", gName);
+                    return typeError3S(st, cat3S(wb.p, " is bounded by ", wb.n), " but is not a type parameter of ", gName);
                 };
                 st = checkBoundTrait(st, wb, String::new(), catStrS(" of ", gName), catStrS(" of ", gName));
                 if st.status != 0 { return st; };
@@ -692,65 +767,15 @@ fn checkItem(st: St, top: Bool, s: Int) -> St ~ {
             if inner2 is AstStatement::Assign {
                 a = inner2 as AstStatement::Assign;
                 v = functionValue(st, a.e);
-                if v >= 0 {
-                    st = boundsWithEqsOf(st, bd.bs);
-                    if st.status != 0 { return st; };
-                    bounds = takeBoundsOut(&mut st);
-                    eqs = takeProjEqsOut(&mut st);
-                    ceqs = mem::replace(&mut st.boundsRes.constEqs, []);
-                    outerAB = clone(st.activeBounds);
-                    stu10 = clone(bounds); st.activeBounds = stu10;
-                    st = wherePredsOf(st, wd.wh);
-                    st.activeBounds = outerAB;
-                    if st.status != 0 { return st; };
-                    wBounds = takeBoundsOut(&mut st);
-                    wEqs = takeProjEqsOut(&mut st);
-                    for wb in &wBounds { bounds.push(clone(wb)); };
-                    for we in &wEqs { eqs.push(clone(we)); };
-                    for wc in &st.boundsRes.constEqs { ceqs.push(clone(wc)); };
-                    st = boundsNodeFromInfos(st, bd.bs, &wBounds);
-                    mergedBs = st.nid;
-                    value = nativeFn(&st.nodes, v);
-                    fnNameWb = nameText(&st.nodes, a.n);
-                    fs = if isAsyncDecl(&st, &fnNameWb) { fnSigOfSystemRegion(&mut st, value.ps, value.sig) } else { fnSigOf(&mut st, value.ps, value.sig) };
-                    outerLtW1 = clone(st.lifetimeOutlives);
-                    outerTyW1 = clone(st.typeOutlives);
-                    st = loadOutlivesFromWhere(st, wd.wh);
-                    tm = templateOf(st, v, &bounds, mergedBs, &fs, 0 - 1);
-                    tm.projEqs = eqs; tm.constEqs = ceqs; tm.whereNode = wd.wh;
-                    st = declareTemplate(st, fnNameWb, bounds, tm);
-                    st.lifetimeOutlives = outerLtW1; st.typeOutlives = outerTyW1;
-                    stu11 = []; st.outs = stu11; stu12 = TE { node: 0 - 1, types: [] }; st.te = stu12;
-                    return st;
-                };
+                if v >= 0 { return declareBoundedFn(st, v, a.n, bd.bs, wd.wh); };
             };
         };
         if inner is AstStatement::Assign {
             a = inner as AstStatement::Assign;
             v = functionValue(st, a.e);
-            if v >= 0 {
-                st = wherePredsOf(st, wd.wh);
-                if st.status != 0 { return st; };
-                wBounds = takeBoundsOut(&mut st);
-                wEqs = takeProjEqsOut(&mut st);
-                wConstEqsA = mem::replace(&mut st.boundsRes.constEqs, []);
-                st = boundsNodeFromInfos(st, 0 - 1, &wBounds);
-                mergedBs = st.nid;
-                value = nativeFn(&st.nodes, v);
-                fnNameWa = nameText(&st.nodes, a.n);
-                fs = if isAsyncDecl(&st, &fnNameWa) { fnSigOfSystemRegion(&mut st, value.ps, value.sig) } else { fnSigOf(&mut st, value.ps, value.sig) };
-                outerLtW2 = clone(st.lifetimeOutlives);
-                outerTyW2 = clone(st.typeOutlives);
-                st = loadOutlivesFromWhere(st, wd.wh);
-                tm = templateOf(st, v, &wBounds, mergedBs, &fs, 0 - 1);
-                tm.projEqs = wEqs; tm.constEqs = wConstEqsA; tm.whereNode = wd.wh;
-                st = declareTemplate(st, fnNameWa, wBounds, tm);
-                st.lifetimeOutlives = outerLtW2; st.typeOutlives = outerTyW2;
-                stu13 = []; st.outs = stu13; stu14 = TE { node: 0 - 1, types: [] }; st.te = stu14;
-                return st;
-            };
+            if v >= 0 { return declareBoundedFn(st, v, a.n, 0 - 1, wd.wh); };
         };
-        return fail(st, String::fromStr("Type error: where clauses are only supported on functions, traits, impls, structs, and enums"));
+        return failStr(st, "Type error: where clauses are only supported on functions, traits, impls, structs, and enums");
     };
     if stmt is AstStatement::ConstDef {
         cd = stmt as AstStatement::ConstDef;
@@ -771,33 +796,11 @@ fn checkItem(st: St, top: Bool, s: Int) -> St ~ {
             a = inner as AstStatement::Assign;
             v = functionValue(st, a.e);
             if v >= 0 {
-                if !top { return fail(st, String::fromStr("Type error: a function with bounds on its types can only be defined at the top of the program or in an impl of a type, not in a block or a function")); };
-                value = nativeFn(&st.nodes, v);
-                fnNameBd = nameText(&st.nodes, a.n);
-                fs = if isAsyncDecl(&st, &fnNameBd) { fnSigOfSystemRegion(&mut st, value.ps, value.sig) } else { fnSigOf(&mut st, value.ps, value.sig) };
-                outerBdReg = st.currentRegion;
-                bdRegName = String::new();
-                for s in &fs.sizes {
-                    if isRegionParamName(s) && size(bdRegName.bytes) = 0 { bdRegName = regionParamBase(s); };
-                };
-                if size(bdRegName.bytes) > 0 {
-                    st = rParam(st, bdRegName);
-                    p9v4 = st.ty; st.currentRegion = p9v4;
-                };
-                st = boundsWithEqsOf(st, bd.bs);
-                st.currentRegion = outerBdReg;
-                if st.status != 0 { return st; };
-                bounds = takeBoundsOut(&mut st);
-                eqs = takeProjEqsOut(&mut st);
-                ceqs = mem::replace(&mut st.boundsRes.constEqs, []);
-                tm = templateOf(st, v, &bounds, bd.bs, &fs, 0 - 1);
-                tm.projEqs = eqs; tm.constEqs = ceqs;
-                st = declareTemplate(st, fnNameBd, bounds, tm);
-                stu15 = []; st.outs = stu15; stu16 = TE { node: 0 - 1, types: [] }; st.te = stu16;
-                return st;
+                if !top { return failStr(st, "Type error: a function with bounds on its types can only be defined at the top of the program or in an impl of a type, not in a block or a function"); };
+                return declareBoundedFn(st, v, a.n, bd.bs, 0 - 1);
             };
         };
-        return fail(st, String::fromStr("Type error: only a function can have bounds on its types"));
+        return failStr(st, "Type error: only a function can have bounds on its types");
     };
     if top && st.hasGenericAsync && (stmt is AstStatement::Assign) {
         asgA = stmt as AstStatement::Assign;
@@ -813,7 +816,7 @@ fn checkItem(st: St, top: Bool, s: Int) -> St ~ {
                     if st.status != 0 { return st; };
                     if size(&afsA.types) > 0 {
                         st.fns.remove(&anameA);
-                        dEm9 = emitIn(&mut st, AstNode::Bounds { value: AstBounds::End });
+                        dEm9 = emitBoundsEnd(&mut st);
                         emptyBsA = st.nid;
                         noBsA = [];
                         tmA = templateOf(st, avA, &noBsA, emptyBsA, &afsA, 0 - 1);
@@ -852,7 +855,7 @@ fn checkStatement(st: St, top: Bool, s: Int) -> St ~ {
             st = checkStatement(st, false, inner);
             if st.status != 0 { return st; };
             step = st.te.node;
-            d = emitIn(&mut st, AstNode::Statement { value: AstStatement::LoopStep { s: step } });
+            d = emitStmtNode(&mut st, AstStatement::LoopStep { s: step });
             st.te.node = st.nid;
             return st;
         },
@@ -945,32 +948,32 @@ fn checkStatement(st: St, top: Bool, s: Int) -> St ~ {
             return st;
         },
         AstStatement::AssignDeref { a: a, b: b } => { return checkAssignDeref(st, a, b); },
-        AstStatement::TraitDef { n: n, ps: ps, supers: supers, fs: fs, items: items, fnKind: fnKind } => { return fail(st, String::fromStr("Type error: a trait can only be defined at the top of the program")); },
-        AstStatement::ImplDef { traitName: tn, args: args, n: n, ty: ty, bs: bs, xs: xs } => { return fail(st, String::fromStr("Type error: an impl can only be written at the top of the program")); },
-        AstStatement::BoundedDef { bs: bs, s: inner } => { return fail(st, String::fromStr("Type error: a function with bounds on its types cannot be written in a block")); },
-        AstStatement::AttrDef { attrs: attrs, s: inner } => { return fail(st, String::fromStr("Type error: attributes can only be written on top-level declarations")); },
+        AstStatement::TraitDef { n: n, ps: ps, supers: supers, fs: fs, items: items, fnKind: fnKind } => { return failStr(st, "Type error: a trait can only be defined at the top of the program"); },
+        AstStatement::ImplDef { traitName: tn, args: args, n: n, ty: ty, bs: bs, xs: xs } => { return failStr(st, "Type error: an impl can only be written at the top of the program"); },
+        AstStatement::BoundedDef { bs: bs, s: inner } => { return failStr(st, "Type error: a function with bounds on its types cannot be written in a block"); },
+        AstStatement::AttrDef { attrs: attrs, s: inner } => { return failStr(st, "Type error: attributes can only be written on top-level declarations"); },
         AstStatement::PredDef { n: n, ps: ps, vs: vs } => { st.nid = s; stu27 = TE { node: s, types: [] }; st.te = stu27; return st; },
-        AstStatement::Instance { n: n, f: f, args: args, ps: ps, sig: sig, isBuiltin: isBuiltin } => { return fail(st, String::fromStr("Type error: an instance record is written by the elaborator, not by a program")); },
+        AstStatement::Instance { n: n, f: f, args: args, ps: ps, sig: sig, isBuiltin: isBuiltin } => { return failStr(st, "Type error: an instance record is written by the elaborator, not by a program"); },
         AstStatement::PackLoop { i: i, a: a, p: p, lo: lo, hi: hi, take: take, inv: inv, xs: xs } => { return checkStatementPackLoop(st, i, a, p, lo, hi, take, inv, xs); },
         AstStatement::Match { subject: subject, arms: arms } => { return checkFlatMatchStatement(st, subject, arms); },
         AstStatement::IfLet { subject: subject, pattern: pattern, yes: yes, no: no } => { return checkFlatIfLet(st, subject, pattern, yes, no); },
-        AstStatement::MatchPlan { setup: setup, plan: plan, arms: arms, wrapped: wrapped } => { return fail(st, String::fromStr("Type error: a checked match plan is written by the elaborator, not by a program")); },
+        AstStatement::MatchPlan { setup: setup, plan: plan, arms: arms, wrapped: wrapped } => { return failStr(st, "Type error: a checked match plan is written by the elaborator, not by a program"); },
         AstStatement::LetPattern { pattern: pattern, subject: subject } => { return checkLetPatternStatement(st, pattern, subject); },
         AstStatement::LetElse { pattern: pattern, subject: subject, otherwise: otherwise } => { return checkLetElseStatement(st, pattern, subject, otherwise); },
-        AstStatement::LetElsePlan { setup: setup, plan: plan, binders: binders, otherwise: otherwise } => { return fail(st, String::fromStr("Type error: a checked let-else plan is written by the elaborator, not by a program")); },
+        AstStatement::LetElsePlan { setup: setup, plan: plan, binders: binders, otherwise: otherwise } => { return failStr(st, "Type error: a checked let-else plan is written by the elaborator, not by a program"); },
         AstStatement::WhileLet { pattern: pattern, subject: subject, vs: vs, t: t, xs: xs } => {
             if st.inLocalOpen { return typeErrorStr(st, "loops are not allowed inside a local(...) invariant block"); };
             return checkWhileLetStatement(st, pattern, subject, vs, t, xs);
         },
-        AstStatement::WhileLetPlan { setup: setup, plan: plan, binders: binders, vs: vs, t: t, xs: xs } => { return fail(st, String::fromStr("Type error: a checked while-let plan is written by the elaborator, not by a program")); },
+        AstStatement::WhileLetPlan { setup: setup, plan: plan, binders: binders, vs: vs, t: t, xs: xs } => { return failStr(st, "Type error: a checked while-let plan is written by the elaborator, not by a program"); },
         AstStatement::With { target: target, xs: xs } => { return checkStatementWith(st, target, xs); },
-        AstStatement::WhereDef { wh: wh, s: inner } => { return fail(st, String::fromStr("Type error: where clauses are parsed but not yet supported in elaboration (Phase 2)")); },
-        AstStatement::TraitTypeDef { n: n, ps: ps, bs: bs, wh: wh, defTy: defTy } => { return fail(st, String::fromStr("Type error: associated types are parsed but not yet supported in elaboration (Phase 2)")); },
-        AstStatement::TraitConstDef { n: n, ty: ty, ins: ins, defExpr: defExpr } => { return fail(st, String::fromStr("Type error: associated constants are parsed but not yet supported in elaboration (Phase 5)")); },
-        AstStatement::ImplTypeDef { n: n, ps: ps, wh: wh, ty: ty } => { return fail(st, String::fromStr("Type error: associated type impls are parsed but not yet supported in elaboration (Phase 2)")); },
-        AstStatement::ImplConstDef { n: n, ty: ty, e: e } => { return fail(st, String::fromStr("Type error: associated constant impls are parsed but not yet supported in elaboration (Phase 5)")); },
-        AstStatement::ConstDef { n: n, ty: ty, e: e, isPub: isPub } => { return fail(st, String::fromStr("Type error: const declarations are parsed but not yet supported in elaboration (Phase 5)")); },
-        AstStatement::ConstFnDef { n: n } => { return fail(st, String::fromStr("Type error: const fn declarations are parsed but not yet supported in elaboration (Phase 5)")); },
+        AstStatement::WhereDef { wh: wh, s: inner } => { return failStr(st, "Type error: where clauses are parsed but not yet supported in elaboration (Phase 2)"); },
+        AstStatement::TraitTypeDef { n: n, ps: ps, bs: bs, wh: wh, defTy: defTy } => { return failStr(st, "Type error: associated types are parsed but not yet supported in elaboration (Phase 2)"); },
+        AstStatement::TraitConstDef { n: n, ty: ty, ins: ins, defExpr: defExpr } => { return failStr(st, "Type error: associated constants are parsed but not yet supported in elaboration (Phase 5)"); },
+        AstStatement::ImplTypeDef { n: n, ps: ps, wh: wh, ty: ty } => { return failStr(st, "Type error: associated type impls are parsed but not yet supported in elaboration (Phase 2)"); },
+        AstStatement::ImplConstDef { n: n, ty: ty, e: e } => { return failStr(st, "Type error: associated constant impls are parsed but not yet supported in elaboration (Phase 5)"); },
+        AstStatement::ConstDef { n: n, ty: ty, e: e, isPub: isPub } => { return failStr(st, "Type error: const declarations are parsed but not yet supported in elaboration (Phase 5)"); },
+        AstStatement::ConstFnDef { n: n } => { return failStr(st, "Type error: const fn declarations are parsed but not yet supported in elaboration (Phase 5)"); },
     };
     return st;
 };
@@ -1041,9 +1044,9 @@ fn emitConstInitFn(st: St, initName: String, cty: Int, exprNode: Int, exprTypes:
     st = emitConstValProof(st, cv);
     valProof = st.nid;
     if valProof >= 0 {
-        dP4v10 = emitName(&mut st, String::fromStr("return"));
+        dP4v10 = emitNameStr(&mut st, "return");
         retTerm = st.nid;
-        dEm9 = emitIn(&mut st, AstNode::Proof { value: AstProof::ATerm { n: retTerm } });
+        dEm9 = emitProofNode(&mut st, AstProof::ATerm { n: retTerm });
         retProof = st.nid;
         dEm9 = emitIn(&mut st, AstNode::Builtin { value: AstBuiltin::Rel { r: AstRel::Eq } });
         relB = st.nid;
@@ -1058,31 +1061,31 @@ fn emitConstInitFn(st: St, initName: String, cty: Int, exprNode: Int, exprTypes:
         relOuts = st.nid;
         dP4v14 = emitProofs(&mut st, &noProofs);
         relExports = st.nid;
-        dEm9 = emitIn(&mut st, AstNode::Value { value: AstValue::VFunct { ps: relPs, ins: relIns, outs: relOuts, body: relBody, exports: relExports } });
-        ndEm9 = AstNode::Proof { value: AstProof::CTerm { v: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
+        dEm9 = emitValNode(&mut st, AstValue::VFunct { ps: relPs, ins: relIns, outs: relOuts, body: relBody, exports: relExports });
+        vEmProof = AstProof::CTerm { v: st.nid }; dEm9 = emitProofNode(&mut st, vEmProof);
         relHead = st.nid;
         pargs = [retProof, valProof];
         dP4v15 = emitProofs(&mut st, &pargs);
-        ndEm9 = AstNode::Proof { value: AstProof::FApp { f: relHead, xs: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
+        vEmProof = AstProof::FApp { f: relHead, xs: st.nid }; dEm9 = emitProofNode(&mut st, vEmProof);
         ndEm9 = AstNode::Validation { value: AstValidation::ProofAssert { p: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
         ensIds.push(st.nid);
     };
     for eid in extraEnsIds { ensIds.push(eid); };
     dP4v16 = emitValidations(&mut st, &ensIds);
     outsNode = st.nid;
-    dEm9 = emitIn(&mut st, AstNode::OptTermination { value: AstOptTermination::NoTermination });
+    dEm9 = emitNoTerm(&mut st);
     noTerm = st.nid;
-    dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::Return { e: exprNode } });
+    dEm9 = emitStmtNode(&mut st, AstStatement::Return { e: exprNode });
     retStmt = st.nid;
     bodyStmts = [retStmt];
     dP4v17 = emitStatements(&mut st, &bodyStmts);
     bodyNode = st.nid;
     dEm9 = emitIn(&mut st, AstNode::Body { value: AstBody::NativeFunct { sig: sigNode, term: noTerm, stmts: bodyNode } });
     bodyRef = st.nid;
-    dEm9 = emitIn(&mut st, AstNode::Value { value: AstValue::VFunct { ps: emptyNames, ins: emptyIns, outs: outsNode, body: bodyRef, exports: emptyExports } });
+    dEm9 = emitValNode(&mut st, AstValue::VFunct { ps: emptyNames, ins: emptyIns, outs: outsNode, body: bodyRef, exports: emptyExports });
     pr4a18 = st.nid; dP4v19 = emitVal(&mut st, pr4a18);
     fnExpr = st.nid;
-    dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::Assign { n: fnNameNode, e: fnExpr } });
+    dEm9 = emitStmtNode(&mut st, AstStatement::Assign { n: fnNameNode, e: fnExpr });
     assignNode = st.nid;
     st = fnTy(st, [], cty);
     fnTyId = st.ty;
@@ -1093,7 +1096,7 @@ fn emitConstInitFn(st: St, initName: String, cty: Int, exprNode: Int, exprTypes:
     return st;
 };
 fn checkConstDefItem(st: St, top: Bool, n: Int, tyNode: Int, eNode: Int, isPub: Bool) -> St ~ {
-    if !top { return fail(st, String::fromStr("Type error: const declarations are only allowed at the top level or in an impl")); };
+    if !top { return failStr(st, "Type error: const declarations are only allowed at the top level or in an impl"); };
     cname = nameText(&st.nodes, n);
     if HashMap::contains(&st.consts, &cname) {
         return typeErrorSStr(st, catStrS("const ", cname), " is already defined");
@@ -1112,7 +1115,7 @@ fn checkConstDefItem(st: St, top: Bool, n: Int, tyNode: Int, eNode: Int, isPub: 
     if kindOf(&st, cty) = TyKind::Ref || kindOf(&st, cty) = TyKind::MutRef {
         return typeErrorSStr(st, catStrS("const ", cname), ": borrowed reference types are not allowed in const");
     };
-    st = inferExpected(st, String::fromStr("const initializer"), cty, eNode, false);
+    st = inferExpectedStr(st, "const initializer", cty, eNode, false);
     if st.status != 0 { return st; };
     texpr = takeTE(&mut st);
     ev = evalConstExpr(&st, texpr.node);
@@ -1189,7 +1192,7 @@ fn checkStatementAssign(st: St, top: Bool, n: Int, e: Int) -> St ~ {
                 locId = get(st.tys, locReg).n;
                 if mentionsLocalRegion(&st, head(&texpr.types), locId) && !mentionsLocalRegion(&st, existing, locId) {
                     rname = clone(get(st.tys, locReg).name);
-                    return typeError(st, catSStr(catStrings(cat3S(name, " is a ", render(&st, existing)), catStrS(", and cannot hold a value in ", rname)), "; clone it"));
+                    return typeErrorSStr(st, catStrings(cat3S(name, " is a ", render(&st, existing)), catStrS(", and cannot hold a value in ", rname)), "; clone it");
                 };
             };
         };
@@ -1208,7 +1211,7 @@ fn checkStatementAssign(st: St, top: Bool, n: Int, e: Int) -> St ~ {
     st = recordAlias(st, &name, head(&texpr.types), texpr.node);
     st = recordOrigins(st, &name, head(&texpr.types), texpr.node);
     if st.status != 0 { return st; };
-    dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::Assign { n: n, e: texpr.node } });
+    dEm9 = emitStmtNode(&mut st, AstStatement::Assign { n: n, e: texpr.node });
     p9v7 = TE { node: st.nid, types: texpr.types }; st.te = p9v7;
     return st;
 };
@@ -1244,7 +1247,7 @@ fn bindCheckedLet(st: St, n: Int, name: String, texpr: TE) -> St ~ {
     ctxReg = st.ty;
     st = defaultRegions(st, letTy, ctxReg);
     st = recordWithLocal(st, &name);
-    dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::Let { n: n, e: texpr.node } });
+    dEm9 = emitStmtNode(&mut st, AstStatement::Let { n: n, e: texpr.node });
     p9v9 = TE { node: st.nid, types: texpr.types }; st.te = p9v9;
     return st;
 };
@@ -1266,7 +1269,7 @@ fn exprRefFreeReturn(st: St, e: Int) -> St ~ {
     return st;
 };
 fn checkStatementReturn(st: St, s: Int, e: Int) -> St ~ {
-    if st.ret >= 0 { st = inferExpected(st, String::fromStr("returned value"), st.ret, e, true); } else { st = inferExpr(st, e); };
+    if st.ret >= 0 { st = inferExpectedStr(st, "returned value", st.ret, e, true); } else { st = inferExpr(st, e); };
     if st.status != 0 { return st; };
     inferred = takeTE(&mut st);
     st = activeContextRegion(st);
@@ -1284,7 +1287,7 @@ fn checkStatementReturn(st: St, s: Int, e: Int) -> St ~ {
         st = coerce(st, rty, texpr);
         if st.status != 0 { return st; };
         texpr = takeTE(&mut st);
-        st = expect(st, String::fromStr("returned value"), rty, head(&texpr.types));
+        st = expectStr(st, "returned value", rty, head(&texpr.types));
         if st.status != 0 { return st; };
         // (a trait's stub, traitStub, returns what the call through its bound does, and is never run)
         if size(st.resultFrom) > 0 && !HashSet::contains(&st.defState.traitStubs, &st.current) {
@@ -1325,23 +1328,23 @@ fn checkStatementReturn(st: St, s: Int, e: Int) -> St ~ {
                 return typeErrorStrS(st, "returned pack tuple starts at index ", catSStr(retLo, " instead of 0"));
             };
         };
-        dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::Return { e: texpr.node } });
+        dEm9 = emitStmtNode(&mut st, AstStatement::Return { e: texpr.node });
         p9v10 = TE { node: st.nid, types: texpr.types }; st.te = p9v10;
         return st;
     };
     t = head(&inferred.types);
     k = kindOf(st, t);
-    if k = TyKind::Ref || k = TyKind::MutRef { return fail(st, String::fromStr("Type error: the program cannot return a reference: a reference is from a place in the program, and no place outlives it")); };
-    if st.programReturn < 0 { st.programReturn = t; } else { st = expect(st, String::fromStr("returned value of the program"), st.programReturn, t); };
+    if k = TyKind::Ref || k = TyKind::MutRef { return failStr(st, "Type error: the program cannot return a reference: a reference is from a place in the program, and no place outlives it"); };
+    if st.programReturn < 0 { st.programReturn = t; } else { st = expectStr(st, "returned value of the program", st.programReturn, t); };
     if st.status != 0 { return st; };
-    dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::Return { e: inferred.node } });
+    dEm9 = emitStmtNode(&mut st, AstStatement::Return { e: inferred.node });
     p9v11 = TE { node: st.nid, types: inferred.types }; st.te = p9v11;
     return st;
 };
 fn checkStatementValidationStatement(st: St, v: Int) -> St ~ {
     st = checkValidation(st, v);
     if st.status != 0 { return st; };
-    ndEm9 = AstNode::Statement { value: AstStatement::ValidationStatement { v: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
+    vEmStmt = AstStatement::ValidationStatement { v: st.nid }; dEm9 = emitStmtNode(&mut st, vEmStmt);
     p9v12 = TE { node: st.nid, types: [] }; st.te = p9v12;
     return st;
 };
@@ -1421,24 +1424,10 @@ fn checkGenericStructInvariant(st: St, params: &List<String>, fieldNamesList: &L
     outerLifetimes = clone(st.lifetimeScope);
     outerLtOut = clone(st.lifetimeOutlives);
     outerTyOut = clone(st.typeOutlives);
-    outerDefChk = st.defChecking;
-    outerAB = clone(st.activeBounds);
-    outerPE = clone(st.projEqs);
-    outerCE = cloneConstEqs(&st.constEqs);
-    outerEqScope = st.eqScopeId;
     hasInvBounds = size(invBounds) > 0;
-    outerScopedCtors = if hasInvBounds { cloneScopedCtors(&st.scopedCtors) } else { HashMap::new() };
-    outerScopedInsts = if hasInvBounds { cloneScopedInsts(&st.scopedInsts) } else { HashSet::new() };
-    savedImpls = if hasInvBounds { clone(st.impls) } else { HashSet::new() };
-    savedImplArgs = if hasInvBounds { clone(st.implArgs) } else { HashMap::new() };
-    savedImplSpecs = if hasInvBounds { clone(st.implSpecs) } else { HashMap::new() };
-    savedAssoc = if hasInvBounds { clone(st.assoc) } else { HashMap::new() };
-    savedFns = if hasInvBounds { clone(st.fns) } else { HashMap::new() };
+    snapOpt = if hasInvBounds { Option::Some { value: saveDefEnvSnap(&st) } } else { Option::None };
     savedGhostFns = if hasInvBounds { clone(st.ghostFns) } else { HashSet::new() };
     savedBMW = if hasInvBounds { clone(st.boundMethodWhere) } else { HashMap::new() };
-    savedRefNames = if hasInvBounds { clone(st.refResultNames) } else { [] };
-    savedRefParams = if hasInvBounds { clone(st.refResultParams) } else { [] };
-    savedRefFroms = if hasInvBounds { clone(st.refResultFroms) } else { [] };
     st.sizeScope = sizes; st.typeScope = types; st.regionScope = regions; st.lifetimeScope = lifetimes;
     if whereNode >= 0 { st = loadOutlivesFromWhere(st, whereNode); };
     if hasInvBounds {
@@ -1455,17 +1444,15 @@ fn checkGenericStructInvariant(st: St, params: &List<String>, fieldNamesList: &L
         let invVis: HashSet<String> = HashSet::new();
         for ab in clone(invBounds) {
             if !isProjOwnerKey(&ab.p) && !isPackTypeName(&ab.p) {
-                dAt9 = addTyIn(&mut st, Ty { kind: TyKind::Param, name: clone(ab.p), args: [], n: 0, flag: false, sizes: [], types: [] });
+                dAt9 = paramTyIn(&mut st, clone(ab.p));
                 st = expandImpliedBound(st, &ab.p, st.ty, &ab.n, &ab.ts, &mut invVis, 16);
             };
         };
     };
     st = checkInvariant(st, fieldNamesList, fieldTys, vs);
-    if hasInvBounds {
-        st.activeBounds = outerAB; st.projEqs = outerPE; st.constEqs = outerCE;
-        st.eqScopeId = outerEqScope; st.scopedCtors = outerScopedCtors; st.scopedInsts = outerScopedInsts;
-        st.defChecking = outerDefChk; st.impls = savedImpls; st.implArgs = savedImplArgs; st.implSpecs = savedImplSpecs; st.assoc = savedAssoc; st.fns = savedFns;
-        st.ghostFns = savedGhostFns; st.boundMethodWhere = savedBMW; st.refResultNames = savedRefNames; st.refResultParams = savedRefParams; st.refResultFroms = savedRefFroms;
+    if snapOpt is Option::Some {
+        st = restoreDefEnvSnap(st, (snapOpt as Option::Some).value);
+        st.ghostFns = savedGhostFns; st.boundMethodWhere = savedBMW;
     };
     st.sizeScope = outerSizes; st.typeScope = outerTypes; st.regionScope = outerRegions;
     st.lifetimeScope = outerLifetimes; st.lifetimeOutlives = outerLtOut; st.typeOutlives = outerTyOut;
@@ -1478,7 +1465,7 @@ fn finishDeferredStructInv(st: St, s: Int) -> St ~ {
         st = finishDeferredStructInv(st, ad.s);
         if st.status != 0 || st.nid = ad.s { st.nid = s; return st; };
         innerNid = st.nid;
-        dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::AttrDef { attrs: ad.attrs, s: innerNid } });
+        dEm9 = emitStmtNode(&mut st, AstStatement::AttrDef { attrs: ad.attrs, s: innerNid });
         return st;
     };
     if stmt is AstStatement::StructDef {
@@ -1492,7 +1479,7 @@ fn finishDeferredStructInv(st: St, s: Int) -> St ~ {
                     st = checkGenericStructInvariant(st, &g.params, &g.names, &g.types, &g.bounds, &g.projEqs, g.whereNode, sd.vs);
                     if st.status != 0 { return st; };
                     newVs = st.nid;
-                    dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::StructDef { n: sd.n, ps: sd.ps, fs: sd.fs, vs: newVs } });
+                    dEm9 = emitStmtNode(&mut st, AstStatement::StructDef { n: sd.n, ps: sd.ps, fs: sd.fs, vs: newVs });
                     return st;
                 };
             };
@@ -1509,7 +1496,7 @@ fn checkStatementStructDef(st: St, top: Bool, n: Int, ps: Int, fs: Int, vs: Int)
         hasReg = false;
         for p in &params { if isRegionParamName(p) { hasReg = true; }; };
         if !hasReg { params.push(String::fromStr("@$r")); };
-        st = rParam(st, String::fromStr("$r"));
+        st = rParamStr(st, "$r");
         p9v13 = st.ty; st.currentRegion = p9v13;
     };
     outerDefSizeLen = pushSizeParams(&mut st, &params);
@@ -1560,7 +1547,7 @@ fn checkStatementStructDef(st: St, top: Bool, n: Int, ps: Int, fs: Int, vs: Int)
         if st.status != 0 { return st; };
         fsOut = st.nid;
     };
-    dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::StructDef { n: n, ps: psOut, fs: fsOut, vs: vsOut } });
+    dEm9 = emitStmtNode(&mut st, AstStatement::StructDef { n: n, ps: psOut, fs: fsOut, vs: vsOut });
     p9v14 = TE { node: st.nid, types: [] }; st.te = p9v14;
     return st;
 };
@@ -1568,7 +1555,7 @@ fn checkStatementEnumDef(st: St, s: Int, n: Int, vs: Int) -> St ~ {
     name = nameText(&st.nodes, n);
     if HashSet::contains(&st.implicitRegions, &name) {
         outerDefReg = st.currentRegion;
-        st = rParam(st, String::fromStr("$r"));
+        st = rParamStr(st, "$r");
         p9v15 = st.ty; st.currentRegion = p9v15;
         variantNames = [];
         variantFieldNames = [];
@@ -1591,7 +1578,7 @@ fn checkStatementEnumDef(st: St, s: Int, n: Int, vs: Int) -> St ~ {
         psOut = st.nid;
         st = rewriteVariantsWithNormalizedTypes(st, vs, &variantFieldTypes);
         vsOutE = st.nid;
-        dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::GenericEnumDef { n: n, ps: psOut, vs: vsOutE } });
+        dEm9 = emitStmtNode(&mut st, AstStatement::GenericEnumDef { n: n, ps: psOut, vs: vsOutE });
         p9v16 = TE { node: st.nid, types: [] }; st.te = p9v16;
         return st;
     };
@@ -1624,7 +1611,7 @@ fn checkStatementGenericEnumDef(st: St, s: Int, n: Int, ps: Int, vs: Int) -> St 
         hasReg = false;
         for p in &params { if isRegionParamName(p) { hasReg = true; }; };
         if !hasReg { params.push(String::fromStr("@$r")); };
-        st = rParam(st, String::fromStr("$r"));
+        st = rParamStr(st, "$r");
         p9v17 = st.ty; st.currentRegion = p9v17;
     };
     outerDefESizeLen = pushSizeParams(&mut st, &params);
@@ -1652,7 +1639,7 @@ fn checkStatementGenericEnumDef(st: St, s: Int, n: Int, ps: Int, vs: Int) -> St 
         };
         st = rewriteVariantsWithNormalizedTypes(st, vs, &variantFieldTypes);
         if st.status != 0 { return st; };
-        ndEm9 = AstNode::Statement { value: AstStatement::GenericEnumDef { n: n, ps: psOutGE, vs: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
+        vEmStmt = AstStatement::GenericEnumDef { n: n, ps: psOutGE, vs: st.nid }; dEm9 = emitStmtNode(&mut st, vEmStmt);
         p9v18 = TE { node: st.nid, types: [] }; st.te = p9v18;
         return st;
     };
@@ -1677,7 +1664,7 @@ fn checkStatementWith(st: St, target: Int, xs: Int) -> St ~ {
         st.typeOutlives = savedSysTyOut;
         if st.status != 0 { return st; };
         types = takeTeTypes(&mut st);
-        ndEm9 = AstNode::Statement { value: AstStatement::With { target: target, xs: st.te.node } }; dEm9 = emitIn(&mut st, ndEm9);
+        vEmStmt = AstStatement::With { target: target, xs: st.te.node }; dEm9 = emitStmtNode(&mut st, vEmStmt);
         p9v19 = TE { node: st.nid, types: types }; st.te = p9v19;
         return st;
     };
@@ -1690,7 +1677,7 @@ fn checkStatementWith(st: St, target: Int, xs: Int) -> St ~ {
     instName = instanceName(&st, allocTy);
     owner = baseNameOf(&instName);
     if !st.impls.contains(StrPair { a: allocTrait, b: owner }) {
-        return typeError(st, catSStr(cat3S(name, " has type ", render(&st, allocTy)), ", which does not implement Allocator"));
+        return typeErrorSStr(st, cat3S(name, " has type ", render(&st, allocTy)), ", which does not implement Allocator");
     };
     // Reject cyclic allocator kinds (an allocator carrying a region parameter of its own)
     ax = tyAt(&st, allocTy);
@@ -1736,7 +1723,7 @@ fn checkStatementWith(st: St, target: Int, xs: Int) -> St ~ {
     st = popScope(st);
     st.currentRegion = outerRegion; st.readOnly = outerReadOnly; st.activeLocals = outerActive; st.withTargets = outerTargets; st.withLocals = outerWithLocals; st.escapedLocals = escaped; st.lifetimeOutlives = savedWithLtOut; st.typeOutlives = savedWithTyOut;
     types = takeTeTypes(&mut st);
-    ndEm9 = AstNode::Statement { value: AstStatement::With { target: target, xs: st.te.node } }; dEm9 = emitIn(&mut st, ndEm9);
+    vEmStmt = AstStatement::With { target: target, xs: st.te.node }; dEm9 = emitStmtNode(&mut st, vEmStmt);
     p9v20 = TE { node: st.nid, types: types }; st.te = p9v20;
     return st;
 };
@@ -1867,7 +1854,7 @@ fn flatHeadOf(nodes: &List<AstNode>, patId: Int) -> FlatHeadView ~ {
 };
 fn flatTaglessSubjectType(st: St, rawTy: Int, patId: Int) -> St ~ {
     h = flatHeadOf(&st.nodes, patId);
-    if !h.ok { return fail(st, String::fromStr("malformed flat pattern")); };
+    if !h.ok { return failStr(st, "malformed flat pattern"); };
     spelling = nameText(&st.nodes, h.ctor);
     parts = splitVariantName(&spelling);
     owner = if size(&parts) = 2 { firstText(&parts) } else { spelling };
@@ -1891,13 +1878,13 @@ fn flatTaglessSubjectType(st: St, rawTy: Int, patId: Int) -> St ~ {
 };
 fn prepareFlatFamily(st: St, rawTy: Int, site: Int, tagless: Bool) -> St ~ {
     h = flatHeadOf(&st.nodes, site);
-    if !h.ok { return fail(st, String::fromStr("malformed flat pattern")); };
+    if !h.ok { return failStr(st, "malformed flat pattern"); };
     oldLine = st.curLine; oldCol = st.curCol;
     st.curLine = h.line; st.curCol = h.col;
     st = if tagless { flatTaglessSubjectType(st, rawTy, site) } else { flatSubjectType(st, rawTy) };
     if st.status != 0 { return st; };
     t = st.ty;
-    if kindOf(&st, t) != TyKind::Named { return typeError(st, catStrS("cannot match a pattern against ", render(&st, t))); };
+    if kindOf(&st, t) != TyKind::Named { return typeErrorStrS(st, "cannot match a pattern against ", render(&st, t)); };
     st = ensureInstance(st, t);
     if st.status != 0 { return st; };
     st.curLine = oldLine; st.curCol = oldCol;
@@ -1962,11 +1949,11 @@ fn badFlatArmCtor(st: St) -> FlatArmCtor ~ {
 };
 fn flatVariantIn(st: St, id: Int, base: &String, family: &String, familyIndex: Int, laterArm: Bool) -> FlatArmCtor ~ {
     h = flatHeadOf(&st.nodes, id);
-    if !h.ok { return badFlatArmCtor(fail(st, String::fromStr("malformed flat pattern"))); };
+    if !h.ok { return badFlatArmCtor(failStr(st, "malformed flat pattern")); };
     oldLine = st.curLine; oldCol = st.curCol;
     st.curLine = h.line; st.curCol = h.col;
     if familyIndex < 0 { return badFlatArmCtor(typeCtors(st, family)); };
-    if familyIndex >= st.types.size() { return badFlatArmCtor(fail(st, String::fromStr("malformed flat family"))); };
+    if familyIndex >= st.types.size() { return badFlatArmCtor(failStr(st, "malformed flat family")); };
     spelling = nameText(&st.nodes, h.ctor);
     parts = splitVariantName(&spelling);
     can = if size(&parts) = 2 && get(&parts, 0) = base {
@@ -2040,10 +2027,10 @@ fn flatBinderLets(st: St, pattern: Int, subject: &String, actual: &String) -> St
     if h.ok && h.isPatCtor {
         for fi in patFields(&st.nodes, h.bindings) {
             nd = nodeIn(&st.nodes, fi);
-            if !(nd is AstNode::PatField) { return fail(st, String::fromStr("malformed flat binding")); };
+            if !(nd is AstNode::PatField) { return failStr(st, "malformed flat binding"); };
             pf = nd as AstNode::PatField;
             sub = nodeIn(&st.nodes, pf.pattern);
-            if !(sub is AstNode::PatBind) { return fail(st, String::fromStr("malformed flat binding")); };
+            if !(sub is AstNode::PatBind) { return failStr(st, "malformed flat binding"); };
             field = nameText(&st.nodes, pf.field);
             key = String::fromStr("Project");
             st = flatPatternExpr(st, &key, subject, actual, field);
@@ -2054,7 +2041,7 @@ fn flatBinderLets(st: St, pattern: Int, subject: &String, actual: &String) -> St
     } else {
         for bi in flatBindings(&st.nodes, pattern) {
             nd = nodeIn(&st.nodes, bi);
-            if !(nd is AstNode::FlatBinding) { return fail(st, String::fromStr("malformed flat binding")); };
+            if !(nd is AstNode::FlatBinding) { return failStr(st, "malformed flat binding"); };
             b = nd as AstNode::FlatBinding;
             field = nameText(&st.nodes, b.field);
             key = String::fromStr("Project");
@@ -2162,7 +2149,7 @@ fn flatCoverage(st: St, subject: &FlatSubject, arms: &List<FlatArmView>) -> St ~
     if st.trialRound {
         key = coverageKey(&st, site, &family, declared, &found);
         if size(&st.coverageTrial) = 0 { st.coverageTrial.push(newCoverageTrialMemo()); };
-        if size(&st.coverageTrial) <= 0 { return fail(st, String::fromStr("missing pattern coverage memo")); };
+        if size(&st.coverageTrial) <= 0 { return failStr(st, "missing pattern coverage memo"); };
         memo = &mut get(st.coverageTrial, 0);
         if (*memo).successful.contains(&key) {
             (*memo).hits = (*memo).hits + 1;
@@ -2183,7 +2170,7 @@ fn flatStatementChain(st: St, subject: &FlatSubject, arms: &List<FlatArmView>, c
     let rest: List<Int> = [];
     i = size(arms) - 1;
     while i >= 0 ~ {
-        if i >= size(arms) || i >= size(ctors) { return fail(st, String::fromStr("malformed flat match")); };
+        if i >= size(arms) || i >= size(ctors) { return failStr(st, "malformed flat match"); };
         arm = &get(arms, i);
         actual = &get(ctors, i);
         st = flatBinderLets(st, (*arm).pattern, &subject.name, actual);
@@ -2267,7 +2254,7 @@ fn flatExpressionChain(st: St, subj: &FlatSubject, arms: &List<FlatArmView>, cto
     rest = -1;
     i = size(arms) - 1;
     while i >= 0 ~ {
-        if i >= size(arms) || i >= size(ctors) { return fail(st, String::fromStr("malformed flat match")); };
+        if i >= size(arms) || i >= size(ctors) { return failStr(st, "malformed flat match"); };
         a = &get(arms, i);
         actual = &get(ctors, i);
         st = flatExpressionArm(st, subj, (*a).pattern, (*a).body, actual);
@@ -2295,7 +2282,7 @@ fn checkStatementBlock(st: St, xs: Int) -> St ~ {
     st.typeOutlives = savedBlkTyOut;
     if st.status != 0 { return st; };
     types = takeTeTypes(&mut st);
-    ndEm9 = AstNode::Statement { value: AstStatement::Block { xs: st.te.node } }; dEm9 = emitIn(&mut st, ndEm9);
+    vEmStmt = AstStatement::Block { xs: st.te.node }; dEm9 = emitStmtNode(&mut st, vEmStmt);
     p9v21 = TE { node: st.nid, types: types }; st.te = p9v21;
     return st;
 };
@@ -2304,7 +2291,7 @@ fn checkStatementIf(st: St, e: Int, a: Int, b: Int) -> St ~ {
     if st.status != 0 { return st; };
     cond = takeTE(&mut st);
     st = simpleTy(st, TyKind::Bool);
-    st = expect(st, String::fromStr("condition of if"), st.ty, head(&cond.types));
+    st = expectStr(st, "condition of if", st.ty, head(&cond.types));
     beforeBranches = refsOf(&st);
     savedIfLtOut = clone(st.lifetimeOutlives);
     savedIfTyOut = clone(st.typeOutlives);
@@ -2339,7 +2326,7 @@ fn checkStatementIf(st: St, e: Int, a: Int, b: Int) -> St ~ {
     } else {
         st = joinBranchReferences(st, &leftReferences);
     };
-    dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::If { e: cond.node, a: thenPart.node, b: elsePart.node } });
+    dEm9 = emitStmtNode(&mut st, AstStatement::If { e: cond.node, a: thenPart.node, b: elsePart.node });
     types = clone(cond.types);
     for t in &thenPart.types { types.push(t); };
     for t in &elsePart.types { types.push(t); };
@@ -2393,7 +2380,7 @@ fn checkStatementWhile(st: St, e: Int, vs: Int, t: Int, xs: Int) -> St ~ {
     if st.status != 0 { return st; };
     cond = takeTE(&mut st);
     st = simpleTy(st, TyKind::Bool);
-    st = expect(st, String::fromStr("condition of while"), st.ty, head(&cond.types));
+    st = expectStr(st, "condition of while", st.ty, head(&cond.types));
     // (what the invariant defines is only its own)
     savedWhLtOut = clone(st.lifetimeOutlives);
     savedWhTyOut = clone(st.typeOutlives);
@@ -2418,7 +2405,7 @@ fn checkStatementWhile(st: St, e: Int, vs: Int, t: Int, xs: Int) -> St ~ {
     if st.status != 0 { return st; };
     body = takeTE(&mut st);
     st = joinBranchReferences(st, &beforeLoopBody);
-    dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::While { e: cond.node, vs: invNode, t: term, xs: body.node } });
+    dEm9 = emitStmtNode(&mut st, AstStatement::While { e: cond.node, vs: invNode, t: term, xs: body.node });
     types = clone(cond.types);
     for ty in &body.types { types.push(ty); };
     p9v23 = TE { node: st.nid, types: types }; st.te = p9v23;
@@ -3168,7 +3155,7 @@ fn checkFunctionWith(st: St, top: Bool, name: String, n: Int, v: Int, fs: FnSig,
             };
         };
         if hasExport {
-            return typeError(st, String::fromStr("@export(\"...\") cannot be applied to a generic function"));
+            return typeErrorStr(st, "@export(\"...\") cannot be applied to a generic function");
         };
     };
     value = nativeFn(&st.nodes, v);
@@ -3215,9 +3202,9 @@ fn checkFunctionWith(st: St, top: Bool, name: String, n: Int, v: Int, fs: FnSig,
         st.constFnDefs.insert(clone(name), ConstFnInfo { params: clone(fs.params), body: nth(&parts, 3) });
     };
     dEm9 = emitIn(&mut st, AstNode::Body { value: AstBody::NativeFunct { sig: sigNode, term: nth(&parts, 2), stmts: nth(&parts, 3) } });
-    ndEm9 = AstNode::Value { value: AstValue::VFunct { ps: value.ps, ins: nth(&parts, 0), outs: nth(&parts, 1), body: st.nid, exports: value.exports } }; dEm9 = emitIn(&mut st, ndEm9);
+    vEmVal = AstValue::VFunct { ps: value.ps, ins: nth(&parts, 0), outs: nth(&parts, 1), body: st.nid, exports: value.exports }; dEm9 = emitValNode(&mut st, vEmVal);
     pr4a45 = st.nid; dP4v46 = emitVal(&mut st, pr4a45);
-    ndEm9 = AstNode::Statement { value: AstStatement::Assign { n: n, e: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
+    vEmStmt = AstStatement::Assign { n: n, e: st.nid }; dEm9 = emitStmtNode(&mut st, vEmStmt);
     p9v24 = TE { node: st.nid, types: bodyTypes }; st.te = p9v24; st.sigNode = sigNode; st.fnSig = fs;
     return st;
 };
@@ -3258,7 +3245,7 @@ fn fnSigOf(st: &mut St, ps: Int, sigNode: Int) -> FnSig writes(st) ~ {
             p9v26 = rParamIn(st, firstReg); st.currentRegion = p9v26;
         } else {
             p9v27 = rParamIn(st, String::fromStr("ctx")); st.currentRegion = p9v27;
-            sizes.push(String::fromStr("@ctx"));
+            dPs = pushStr(&mut sizes, "@ctx");
             pushedCtx = true;
         };
     };
@@ -3564,6 +3551,8 @@ fn checkFunctionBody(
     bodyTE = takeTE(&mut st);
     st = drainPendingBoundCalls(st, pendingStart);
     if st.status != 0 { return st; };
+    st = settleLifetimeProjs(st);
+    if st.status != 0 { return st; };
     st = drainPendingOutlives(st);
     if st.status != 0 { return st; };
     checkedBodyStmts = listItems(&st.nodes, bodyTE.node);
@@ -3716,7 +3705,7 @@ fn checkFunction(st: St, name: &String, fs: FnSig, ins: Int, outs: Int, term: In
     from = takeNames(&mut st);
     rk = kindOf(st, rty);
     if size(params) != size(ptys) {
-        return typeError3S(st, catStrings(catSStr(catStrS("function ", name), " has "), intText(size(params))), " parameters but ", catSStr(intText(size(ptys)), " types"));
+        return typeError3S(st, cat3S(catStrS("function ", name), " has ", intText(size(params))), " parameters but ", catSStr(intText(size(ptys)), " types"));
     };
     readOnly = [];
     mutParams = [];
@@ -3870,7 +3859,7 @@ fn resolveTermination(st: St, t: Int) -> St ~ {
         if k = TyKind::Named || k = TyKind::Variant {
             dEm9 = emitIn(&mut st, AstNode::Termination { value: AstTermination::Parts { e: v0.node } });
         } else {
-            return typeError(st, catStrS("shrinks needs an Int, an enum or a struct, got ", render(st, ty)));
+            return typeErrorStrS(st, "shrinks needs an Int, an enum or a struct, got ", render(st, ty));
         };
     };
     ndEm9 = AstNode::OptTermination { value: AstOptTermination::SomeTermination { t: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
@@ -4395,9 +4384,9 @@ fn checkValidation(st: St, v: Int) -> St ~ {
                     return typeErrorStrS(st, "unknown type in affirm outlives: ", tyNm);
                 };
                 if isTParam {
-                    dTyO = addTyIn(&mut st, Ty { kind: TyKind::Param, name: clone(tyNm), args: [], n: 0, flag: false, sizes: [], types: [] });
+                    dTyO = paramTyIn(&mut st, clone(tyNm));
                 } else {
-                    dTyO = addTyIn(&mut st, Ty { kind: TyKind::Named, name: clone(tyNm), args: [], n: 0, flag: false, sizes: [], types: [] });
+                    dTyO = addTySimple(&mut st, TyKind::Named, clone(tyNm));
                 };
                 lhsTyId = st.ty;
                 // Decided before the bound below is pushed, or the assertion would justify itself.
@@ -4427,7 +4416,7 @@ fn checkValidation(st: St, v: Int) -> St ~ {
                 vTyZ = zonk(&mut st, vTyL);
                 vKindL = kindOf(&st, vTyZ);
                 if vKindL = TyKind::Forall || vKindL = TyKind::Fn || vKindL = TyKind::Closure {
-                    return typeError(st, catStrS("affirm live(...) requires a reference or lifetime-carrying view variable, got ", render(&st, vTyZ)));
+                    return typeErrorStrS(st, "affirm live(...) requires a reference or lifetime-carrying view variable, got ", render(&st, vTyZ));
                 };
                 // Only treat `varNmL` as an unwrapped reference parameter if it was NOT shadowed by an inner local binding
                 varBindCnt = 0;
@@ -4438,17 +4427,17 @@ fn checkValidation(st: St, v: Int) -> St ~ {
                 isRefParamL = !isShadowedLocal && (indexIn(&st.readOnly, &varNmL) >= 0 || indexIn(&st.mutParams, &varNmL) >= 0);
                 slotResL = expandPhysicalRefSlotsTopMut(&st, vTyZ);
                 if !isRefParamL && (!slotResL.ok || size(&slotResL.slots) = 0) {
-                    return typeError(st, catStrS("affirm live(...) requires a reference or lifetime-carrying view variable, got ", render(&st, vTyZ)));
+                    return typeErrorStrS(st, "affirm live(...) requires a reference or lifetime-carrying view variable, got ", render(&st, vTyZ));
                 };
-                hnL = emitName(&mut st, String::fromStr("$live_ref"));
-                dHL = emitIn(&mut st, AstNode::Proof { value: AstProof::ATerm { n: hnL } });
+                hnL = emitNameStr(&mut st, "$live_ref");
+                dHL = emitProofNode(&mut st, AstProof::ATerm { n: hnL });
                 hdL = st.nid;
                 anL = emitName(&mut st, varNmL);
-                dAL = emitIn(&mut st, AstNode::Proof { value: AstProof::ATerm { n: anL } });
+                dAL = emitProofNode(&mut st, AstProof::ATerm { n: anL });
                 a1L = st.nid;
                 outArgsL = [a1L];
                 xsL = emitProofs(&mut st, &outArgsL);
-                dFaL = emitIn(&mut st, AstNode::Proof { value: AstProof::FApp { f: hdL, xs: xsL } });
+                dFaL = emitProofNode(&mut st, AstProof::FApp { f: hdL, xs: xsL });
                 faL = st.nid;
                 dEm9 = emitIn(&mut st, AstNode::Validation { value: AstValidation::ProofAssert { p: faL } });
                 return st;
@@ -4458,7 +4447,7 @@ fn checkValidation(st: St, v: Int) -> St ~ {
             checked = st.nid;
             t = st.ty;
             st = simpleTy(st, TyKind::Bool);
-            st = expect(st, String::fromStr("affirmed proof"), st.ty, t);
+            st = expectStr(st, "affirmed proof", st.ty, t);
             dEm9 = emitIn(&mut st, AstNode::Validation { value: AstValidation::ProofAssert { p: checked } });
             return st;
         },
@@ -4468,7 +4457,7 @@ fn checkValidation(st: St, v: Int) -> St ~ {
             checked = st.nid;
             t = st.ty;
             st = simpleTy(st, TyKind::Bool);
-            st = expect(st, String::fromStr("assumed proof"), st.ty, t);
+            st = expectStr(st, "assumed proof", st.ty, t);
             dEm9 = emitIn(&mut st, AstNode::Validation { value: AstValidation::Assume { p: checked } });
             return st;
         },
@@ -4708,7 +4697,7 @@ fn checkAssignDeref(st: St, lhs: Int, value: Int) -> St ~ {
         return typeErrorStr(st, "cannot overwrite a value with a Drop destructor inside a local(...) invariant block (must be non-reentrant)");
     };
     st = withRefs(st, beforeRefs);
-    st = inferExpected(st, String::fromStr("expression result"), targetTy, value, false);
+    st = inferExpectedStr(st, "expression result", targetTy, value, false);
     if st.status != 0 { return st; };
     exprT = takeTE(&mut st);
     st = inferAssignLhs(st, lhs);
@@ -4730,7 +4719,7 @@ fn checkAssignDeref(st: St, lhs: Int, value: Int) -> St ~ {
             dP4v58 = zonk(&mut st, teHead(&reference));
             mutable = kindOf(st, st.ty) = TyKind::MutRef;
         };
-        if !mutable { return fail(st, String::fromStr("Type error: assignment is through a read reference (&T), which does not allow updating what it is to: borrow the place with &mut")); };
+        if !mutable { return failStr(st, "Type error: assignment is through a read reference (&T), which does not allow updating what it is to: borrow the place with &mut"); };
         places = expressionPlaces(st, refExpr);
         suffix = derefSteps(st, lhsT.node);
         for beforePlace in &places {
@@ -4738,14 +4727,14 @@ fn checkAssignDeref(st: St, lhs: Int, value: Int) -> St ~ {
             for step in &suffix { path.push(clone(step)); };
             place = clone(beforePlace); place.steps = path;
             if size(st.writes) > 0 && indexIn(&st.mutParams, &place.root) >= 0 && !withinWrites(&st.writes, &place) {
-                return typeError(st, cat3S(catStrS("this assignment changes ", writesTarget(&place)), ", which the writes clause of the function does not allow ", writesText(st)));
+                return typeError3S(st, catStrS("this assignment changes ", writesTarget(&place)), ", which the writes clause of the function does not allow ", writesText(st));
             };
             targets.push(place);
         };
     } else {
         place = placeSteps(&st, lhsT.node);
         if !place.ok || size(place.steps) = 0 {
-            return fail(st, String::fromStr("Type error: assignment through a reference is written *r = value; or (*r).field = value;"));
+            return failStr(st, "Type error: assignment through a reference is written *r = value; or (*r).field = value;");
         };
         root = clone(place.root);
         if indexIn(&st.withTargets, &root) >= 0 {
@@ -4764,14 +4753,14 @@ fn checkAssignDeref(st: St, lhs: Int, value: Int) -> St ~ {
             existing = st.ty;
             rootKind = kindOf(st, existing);
             if rootKind = TyKind::Ref {
-                return fail(st, String::fromStr("Type error: assignment is through a read reference (&T), which does not allow updating what it is to: borrow the place with &mut"));
+                return failStr(st, "Type error: assignment is through a read reference (&T), which does not allow updating what it is to: borrow the place with &mut");
             };
             for locReg in &st.activeLocals {
                 if locReg >= 0 && locReg < size(st.tys) {
                     locId = get(st.tys, locReg).n;
                     if mentionsLocalRegion(&st, head(&exprT.types), locId) && !mentionsLocalRegion(&st, existing, locId) {
                         rname = clone(get(st.tys, locReg).name);
-                        return typeError(st, catSStr(catStrings(cat3S(root, " is a ", render(&st, existing)), catStrS(", and cannot hold a value in ", rname)), "; clone it"));
+                        return typeErrorSStr(st, catStrings(cat3S(root, " is a ", render(&st, existing)), catStrS(", and cannot hold a value in ", rname)), "; clone it");
                     };
                 };
             };
@@ -4780,20 +4769,20 @@ fn checkAssignDeref(st: St, lhs: Int, value: Int) -> St ~ {
             resolved = resolveRefPlaces(&st, clone(root), clone(place.steps));
             for rp in &resolved {
                 if size(st.writes) > 0 && indexIn(&st.mutParams, &rp.root) >= 0 && !withinWrites(&st.writes, rp) {
-                    return typeError(st, cat3S(catStrS("this assignment changes ", writesTarget(rp)), ", which the writes clause of the function does not allow ", writesText(st)));
+                    return typeError3S(st, catStrS("this assignment changes ", writesTarget(rp)), ", which the writes clause of the function does not allow ", writesText(st));
                 };
                 targets.push(clone(rp));
             };
         } else {
             if size(st.writes) > 0 && indexIn(&st.mutParams, &place.root) >= 0 && !withinWrites(&st.writes, &place) {
-                return typeError(st, cat3S(catStrS("this assignment changes ", writesTarget(&place)), ", which the writes clause of the function does not allow ", writesText(st)));
+                return typeError3S(st, catStrS("this assignment changes ", writesTarget(&place)), ", which the writes clause of the function does not allow ", writesText(st));
             };
             targets.push(place);
         };
     };
     st = recordPlaceReferences(st, &targets, &exprT);
     if st.status != 0 { return st; };
-    dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::AssignDeref { a: lhsT.node, b: exprT.node } });
+    dEm9 = emitStmtNode(&mut st, AstStatement::AssignDeref { a: lhsT.node, b: exprT.node });
     types = clone(exprT.types);
     for t in &lhsT.types { types.push(t); };
     p9v29 = TE { node: st.nid, types: types }; st.te = p9v29;
@@ -4813,24 +4802,24 @@ fn checkStatementPackLoop(st: St, i: Int, a: Int, p: Int, lo: Int, hi: Int, take
     loTE = takeTE(&mut st);
     st = simpleTy(st, TyKind::Int);
     intTy = st.ty;
-    st = expect(st, String::fromStr("the start of a for loop over a pack"), intTy, head(&loTE.types));
+    st = expectStr(st, "the start of a for loop over a pack", intTy, head(&loTE.types));
     st = inferExpr(st, hi);
     if st.status != 0 { return st; };
     hiTE = takeTE(&mut st);
-    st = expect(st, String::fromStr("the end of a for loop over a pack"), intTy, head(&hiTE.types));
+    st = expectStr(st, "the end of a for loop over a pack", intTy, head(&hiTE.types));
     if st.status != 0 { return st; };
     indexName = nameText(&st.nodes, i);
     elementName = nameText(&st.nodes, a);
     firstElement = st.packCounter;
     // (what a message calls the element: its name, or what the body reads it as when the loop names none)
-    elementText = catStrings(catStrS("the element ", elementName), catStrS(" of the loop over ", st.pack));
+    elementText = catStr2S("the element ", elementName, catStrS(" of the loop over ", st.pack));
     if elementName.startsWith("$") { elementText = cat3S(catStrS("get(", st.pack), ", ", catSStr(indexName, ")")); };
     st = freshElementType(st, elementText);
     elementTy = st.ty;
     st = assignVar(st, &indexName, intTy);
     if st.status != 0 { return st; };
     if inv >= 0 && !elementName.startsWith("$") && mentionsVariable(&st.nodes, inv, &elementName) {
-        return typeError(st, catStrings(catStrings(catStrS("the invariant of a loop over ", st.pack), catStrS(" cannot name its element ", elementName)), catStrings(catStrings(catStrS(": the invariant holds where each iteration starts, before the element is bound; name the index with for i, ", elementName), catStrS(" in ", st.pack)), catSStr(catStrS(" and read it as get(", st.pack), ", i)"))));
+        return typeError(st, catStrings(catStr2S("the invariant of a loop over ", st.pack, catStrS(" cannot name its element ", elementName)), catStrings(catStr2S(": the invariant holds where each iteration starts, before the element is bound; name the index with for i, ", elementName, catStrS(" in ", st.pack)), catSStr(catStrS(" and read it as get(", st.pack), ", i)"))));
     };
     // (the invariant holds where each iteration starts, before its element: what it defines is only its own)
     savedPackLtOut = clone(st.lifetimeOutlives);
@@ -4882,7 +4871,7 @@ fn checkStatementPackLoop(st: St, i: Int, a: Int, p: Int, lo: Int, hi: Int, take
     pNode = st.nid;
     // (a loop over a lent pack reads its elements, however it is written)
     takes = take && !st.packLent;
-    dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::PackLoop { i: iNode, a: aNode, p: pNode, lo: loTE.node, hi: hiTE.node, take: takes, inv: invNode, xs: body.node } });
+    dEm9 = emitStmtNode(&mut st, AstStatement::PackLoop { i: iNode, a: aNode, p: pNode, lo: loTE.node, hi: hiTE.node, take: takes, inv: invNode, xs: body.node });
     types = [elementTy];
     for t in &loTE.types { types.push(t); };
     for t in &hiTE.types { types.push(t); };

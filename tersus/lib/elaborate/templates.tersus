@@ -47,7 +47,8 @@ import elaborate::out {
     emitTypes,
     emitVal,
     emitVar
-};
+, emitArgsEnd , emitStmtNode };
+import elaborate::quantproof { inferQuantBounds, inferQuantCallEqs };
 import elaborate::records { isVar, namesText, signatureOf, varName };
 import elaborate::refs {
     checkDynMutWrites,
@@ -85,6 +86,7 @@ import elaborate::state {
     collectLifetimesInTy,
     collectUnknownVars,
     drainPendingProjs,
+    settleLifetimeProjs,
     expect,
     fail,
     firstText,
@@ -128,7 +130,7 @@ import elaborate::state {
     typeErrorStrS,
     typeErrorSStr,
     typeErrorCat
-};
+, failStr , expectStr , catStr2S };
 import elaborate::traitresolve {
     checkBound,
     checkBoundCore,
@@ -172,7 +174,7 @@ fn internalInvCallError(st: &St, callee: &String) -> String ~ {
                 };
             };
         };
-        return catSStr(clone(*callee), " is internal to local_invariant and cannot be called directly");
+        return catSStr(callee, " is internal to local_invariant and cannot be called directly");
     };
     if role.eqStr("atomicPeek") {
         peekOwnerIdx = st.defState.localInvObsOwner.lookupIndex(callee);
@@ -186,11 +188,11 @@ fn internalInvCallError(st: &St, callee: &String) -> String ~ {
                 };
             };
         };
-        return catSStr(clone(*callee), " is internal to atomic_invariant and cannot be called directly");
+        return catSStr(callee, " is internal to atomic_invariant and cannot be called directly");
     };
     if role.eqStr("atomicAttachShared") || role.eqStr("atomicRawWordAddr") {
         if st.defState.unitTrustedStd && st.defState.unitPkg.eqStr("std") { return String::new(); };
-        return catSStr(clone(*callee), " is reserved for std internals (raw atomic_invariant word access cannot be verified; use share() instead)");
+        return catSStr(callee, " is reserved for std internals (raw atomic_invariant word access cannot be verified; use share() instead)");
     };
     return String::new();
 };
@@ -217,7 +219,7 @@ fn templateCallSeeded(st: St, name: String, tm0: Template, inferred: &List<TE>, 
         if packAt < 0 || packAt >= size(tm.params) || packAt >= size(tm.ptys) { return typeError(st, cat3S(name, " has no pack: ", catSStr(st.pack, " is forwarded only to the pack parameter of a variadic function"))); };
         before = size(tm.params) - realSizeCount(&tm.sizes) - 1;
         if forwardAt < before {
-            return typeError(st, catStrings(cat3S(catStrings(catSStr(name, " takes "), intText(before)), " arguments before its pack, and ", catSStr(st.pack, " comes after ")), catSStr(intText(forwardAt), ": a forwarded pack fills only the pack")));
+            return typeError(st, catStrings(cat3S(cat3S(name, " takes ", intText(before)), " arguments before its pack, and ", catSStr(st.pack, " comes after ")), catSStr(intText(forwardAt), ": a forwarded pack fills only the pack")));
         };
         calleePackParam = clone(get(tm.params, packAt));
         calleeLent = kindOf(&st, get(tm.ptys, packAt)) = TyKind::Ref;
@@ -230,7 +232,7 @@ fn templateCallSeeded(st: St, name: String, tm0: Template, inferred: &List<TE>, 
     if packAt >= 0 {
         fixed = size(tm.params) - realSizeCount(&tm.sizes) - 1;
         if size(inferred) < fixed {
-            return typeError3S(st, catStrings(catSStr(name, " takes at least "), intText(fixed)), " arguments, got ", intText(size(inferred)));
+            return typeError3S(st, cat3S(name, " takes at least ", intText(fixed)), " arguments, got ", intText(size(inferred)));
         };
         PackedTemplate { st: packedSt, tm: packedTm } = packTemplate(st, &tm, packAt, size(inferred) - fixed, forwardAt >= 0);
         if packedSt.status != 0 { return packedSt; };
@@ -278,7 +280,7 @@ fn templateCallSeeded(st: St, name: String, tm0: Template, inferred: &List<TE>, 
     result = nth(&x.args, size(x.args) - 1);
     nRealTmSz = realSizeCount(&tm.sizes);
     if size(pts) - nRealTmSz != size(inferred) {
-        return typeError3S(st, catStrings(catSStr(name, " takes "), intText(size(pts) - nRealTmSz)), " arguments, got ", intText(size(inferred)));
+        return typeError3S(st, cat3S(name, " takes ", intText(size(pts) - nRealTmSz)), " arguments, got ", intText(size(inferred)));
     };
     st = wrapFnArgs(st, &tm, &pts, inferred);
     if st.status != 0 { return st; };
@@ -509,7 +511,7 @@ fn templateCallSeeded(st: St, name: String, tm0: Template, inferred: &List<TE>, 
                 if st.status != 0 { return st; };
                 bound = takeTE(&mut st);
                 st = simpleTy(st, TyKind::Int);
-                st = expect(st, String::fromStr("a bound of slice on a pack"), st.ty, teHead(&bound));
+                st = expectStr(st, "a bound of slice on a pack", st.ty, teHead(&bound));
                 if st.status != 0 { return st; };
                 all.push(bound);
             };
@@ -959,13 +961,13 @@ fn templateArguments(st: St, name: &String, pts: &List<Int>, inferred: &List<TE>
             tmLtCs.push(OuterLtConstraint { pLt: pLtT, aLt: aLtT, mutToStatic: pk = TyKind::Ref && ak = TyKind::MutRef, msg: errMsgT });
             if pk = TyKind::MutRef { st = checkCallWrites(st, arg.node); };
         } else {
-            if pk = TyKind::MutRef && ak = TyKind::Ref { return fail(st, String::fromStr("Type error: a read reference (&T) cannot be given where an update reference (&mut T) is wanted: borrow the place for updating, as in &mut x")); };
+            if pk = TyKind::MutRef && ak = TyKind::Ref { return failStr(st, "Type error: a read reference (&T) cannot be given where an update reference (&mut T) is wanted: borrow the place for updating, as in &mut x"); };
             if pk = TyKind::MutRef {
                 st = expect(st, clone(what), argAt(st, ptz, 0), atz);
                 if st.status != 0 { return st; };
                 argName = varName(st, arg.node);
                 if !(isVar(st, arg.node) && indexIn(&st.mutParams, &argName) >= 0) {
-                    return fail(st, String::fromStr("Type error: an update reference (&mut T) is not lent silently: write &mut and the place, as in &mut x"));
+                    return failStr(st, "Type error: an update reference (&mut T) is not lent silently: write &mut and the place, as in &mut x");
                 };
                 tLtTM = refLifetimeOf(&st, ptz);
                 pLtTM = 0 - 1;
@@ -1042,7 +1044,7 @@ fn templateProjEqs(st: St, name: &String, tm: &Template, sizeVars: &List<Int>, t
             rhsN = st.ty;
             st = unify(st, lhsN, rhsN);
             if !st.ok {
-                return typeError(st, cat3S(catStrS("call to ", name), ": associated type constraint not satisfied: ", catStrings(catSStr(render(&st, lhsN), " != "), render(&st, rhsN))));
+                return typeError3S(st, catStrS("call to ", name), ": associated type constraint not satisfied: ", cat3S(render(&st, lhsN), " != ", render(&st, rhsN)));
             };
         };
     };
@@ -1084,9 +1086,6 @@ fn callUnknowns(st: &St, sizeVars: &List<Int>, typeVars: &List<Int>) -> Int ~ {
     return size(&vars);
 };
 fn templateBounds(st: St, name: &String, tm: &Template, sizeVars: &List<Int>, typeVars: &List<Int>, resolvedSpecs: &mut HashMap<String, String>) -> St ~ {
-    if size(&(*tm).quantBounds) > 0 {
-        return typeErrorStrS(st, "call to ", catSStr(clone(*name), ": higher-ranked lifetime bounds are not yet supported"));
-    };
     pending = clone(tm.bounds);
     // (while an equality may still decide a bound's arguments, one that would choose between impls is held; when nothing
     // else goes on, the first held is let choose)
@@ -1096,6 +1095,10 @@ fn templateBounds(st: St, name: &String, tm: &Template, sizeVars: &List<Int>, ty
         if st.status != 0 { return st; };
         st = templateReadyProjEqs(st, tm, sizeVars, typeVars);
         if st.status != 0 { return st; };
+        if size(&(*tm).quantBounds) > 0 {
+            st = inferQuantCallEqs(st, tm, sizeVars, typeVars);
+            if st.status != 0 { return st; };
+        };
         left = [];
         held = false;
         for b in &pending {
@@ -1107,7 +1110,7 @@ fn templateBounds(st: St, name: &String, tm: &Template, sizeVars: &List<Int>, ty
                 st = reconstructProjTy(st, &b.p);
                 pty = st.ty;
                 if pty < 0 {
-                    return typeErrorCat(st, catStrings(catStrS("unresolved projection bound ", b.p), catStrS(": ", b.n)), catStrS(" in call to ", name));
+                    return typeErrorCat(st, catStr2S("unresolved projection bound ", b.p, catStrS(": ", b.n)), catStrS(" in call to ", name));
                 };
                 st = substitute(st, pty, &tm.sizes, sizeVars, &tm.types, typeVars);
                 st = normalizeTy(st, st.ty);
@@ -1158,7 +1161,7 @@ fn templateBounds(st: St, name: &String, tm: &Template, sizeVars: &List<Int>, ty
             if !settled && size(left) > 0 {
                 firstLeft = get(left, 0);
                 if isProjOwnerKey(&firstLeft.p) {
-                    return typeErrorCat(st, catStrings(catStrS("cannot resolve projection bound ", firstLeft.p), catStrS(": ", firstLeft.n)), catStrS(" in call to ", name));
+                    return typeErrorCat(st, catStr2S("cannot resolve projection bound ", firstLeft.p, catStrS(": ", firstLeft.n)), catStrS(" in call to ", name));
                 };
                 return typeErrorSStr(st, cat3S(catStrS("the type ", firstLeft.p), " of ", name), " cannot be worked out from its arguments");
             };
@@ -1179,9 +1182,14 @@ fn templateBounds(st: St, name: &String, tm: &Template, sizeVars: &List<Int>, ty
         st = checkWhereOutlives(st, catStrS("call to ", name), tm.whereNode, &tm.sizes, sizeVars, &tm.types, typeVars);
         if st.status != 0 { return st; };
     };
+    if size(&(*tm).quantBounds) > 0 {
+        st = inferQuantBounds(st, name, tm, sizeVars, typeVars);
+        if st.status != 0 { return st; };
+    };
     // Drain any deferred pending projection equations now that type vars are bound (H1)
     st = drainPendingProjs(st);
-    return st;
+    if st.status != 0 { return st; };
+    return settleLifetimeProjs(st);
 };
 fn findProjTyByKey(st: &St, key: &String) -> Int ~ {
     for i in 0..size(&st.tys) {
@@ -1260,16 +1268,16 @@ fn templateConcrete(st: St, name: &String, tm: &Template, concrete: &List<Int>) 
         // (a type parameter is not a function, as for a function written for any type: the body was checked for types that
         // are not)
         if hasFunction(&st, t) {
-            return typeError(st, catSStr(catStrings(cat3S(catStrS("the type ", clone(get(tm.types, i))), " of ", name), catStrS(" would be ", render(st, t))), ", and a type parameter is not a function"));
+            return typeErrorSStr(st, catStrings(cat3S(catStrS("the type ", clone(get(tm.types, i))), " of ", name), catStrS(" would be ", render(st, t))), ", and a type parameter is not a function");
         };
         if mentionsTypeOrSizeParameter(&st, t) && !st.defChecking {
-            return typeError(st, catSStr(cat3S(catStrings(catSStr(catStrS("the type ", clone(get(tm.types, i))), " of "), name), " would be ", render(st, t)), ", which is made of a type parameter of the function that calls: a function with bounds is made for types a call writes"));
+            return typeErrorSStr(st, cat3S(cat3S(catStrS("the type ", clone(get(tm.types, i))), " of ", name), " would be ", render(st, t)), ", which is made of a type parameter of the function that calls: a function with bounds is made for types a call writes");
         };
         // (as for a function written for any type: a copy may drop or keep a value of its type parameter)
         if !st.defChecking {
             st = holdsGhost(st, t);
             if st.ok {
-                return typeError(st, catSStr(catStrings(cat3S(catStrS("the type ", clone(get(tm.types, i))), " of ", name), catStrS(" would be ", render(st, t))), ", which holds a permission, and a type parameter is not one (a function that takes any type may drop or keep a value of it, and a permission is used exactly once)"));
+                return typeErrorSStr(st, catStrings(cat3S(catStrS("the type ", clone(get(tm.types, i))), " of ", name), catStrS(" would be ", render(st, t))), ", which holds a permission, and a type parameter is not one (a function that takes any type may drop or keep a value of it, and a permission is used exactly once)");
             };
         };
         i = i + 1;
@@ -1288,6 +1296,11 @@ fn boundedSizes(st: St, name: &String, tm: &Template, sizeVars: &List<Int>) -> S
         inBound = false;
         if !isRegionParamName(&n) {
             for b in &tm.bounds { for t in &b.ts { if mentionsSize(&st, t, &n) { inBound = true; }; }; };
+            for pe in &tm.projEqs { if mentionsSize(&st, pe.lhs, &n) || mentionsSize(&st, pe.rhs, &n) { inBound = true; }; };
+            for q in &tm.quantBounds {
+                for t in &q.ts { if mentionsSize(&st, t, &n) { inBound = true; }; };
+                for pe in &q.projEqs { if mentionsSize(&st, pe.lhs, &n) || mentionsSize(&st, pe.rhs, &n) { inBound = true; }; };
+            };
         };
         if inBound {
             sz = resolve(&st, get(sizeVars, i));
@@ -1395,7 +1408,7 @@ fn emitInstance(st: St, n: &String, f: &String, types: &List<Int>, sizes: &List<
         ndEm9 = AstNode::Arg { value: AstArg::ArgSize { s: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
         argNodes.push(st.nid);
     };
-    dEm9 = emitIn(&mut st, AstNode::Args { value: AstArgs::End });
+    dEm9 = emitArgsEnd(&mut st);
     tail = st.nid;
     i = size(argNodes) - 1;
     while i >= 0 [{ affirm i < size(argNodes); }] shrinks i + 1 {
@@ -1407,7 +1420,7 @@ fn emitInstance(st: St, n: &String, f: &String, types: &List<Int>, sizes: &List<
     dP4v141 = emitNames(&mut st, &sig.params);
     psNode = st.nid;
     st = emitSignature(st, sig);
-    ndEm9 = AstNode::Statement { value: AstStatement::Instance { n: nNode, f: fNode, args: argsNode, ps: psNode, sig: st.nid, isBuiltin: isBuiltin } }; dEm9 = emitIn(&mut st, ndEm9);
+    vEmStmt = AstStatement::Instance { n: nNode, f: fNode, args: argsNode, ps: psNode, sig: st.nid, isBuiltin: isBuiltin }; dEm9 = emitStmtNode(&mut st, vEmStmt);
     return st;
 };
 fn emitSignature(st: St, sig: &FnSig) -> St ~ {

@@ -699,6 +699,12 @@ fn tokensHaveRegionOrAllocCall(allocTrait: &String, ts: &List<Token>) -> Bool ~ 
 };
 fn fnHasRegionOrAllocCall(allocTrait: &String, f: &FullFunction) -> Bool ~ {
     if tokensHaveRegionOrAllocCall(allocTrait, &f.header) { return true; };
+    if f.meta.hasDispatch {
+        for dt in &f.meta.dispatchTargets {
+            dtTok = [name(clone(dt))];
+            if tokenStrHasLifetime(&dt) || tokensHaveRegionOrAllocCall(allocTrait, &dtTok) { return true; };
+        };
+    };
     for l in &f.locals { if tokensHaveRegionOrAllocCall(allocTrait, &l.tokens) { return true; }; };
     for b in &f.blocks { for ln in &b.lines { if tokensHaveRegionOrAllocCall(allocTrait, ln) { return true; }; }; };
     return false;
@@ -988,7 +994,22 @@ fn eraseRegionCallsInFn(allocTrait: &String, f: FullFunction) -> FullFunction ~ 
         };
         blocks.push(FullBlock { id: (*b).id, lines: newLines });
     };
-    return FullFunction { header: header, locals: locals, blocks: blocks, ..f };
+    if f.meta.hasDispatch && size(&f.meta.dispatchTargets) > 0 {
+        let dtNew: List<String> = [];
+        let seenDt: HashSet<String> = HashSet::new();
+        for dt in &f.meta.dispatchTargets {
+            dtIn = [word(String::fromStr("function")), name(clone(dt))];
+            dt0 = monoRenameVariantTokens(eraseRegionTokens(&dtIn), &renames);
+            dt1 = valStripImplicitRegionTokens(&dt0);
+            dtName = if size(&dt1) >= 2 { clone(get(&dt1, 1).text) } else { clone(dt) };
+            if seenDt.insertBorrowed(&dtName) { dtNew.push(dtName); };
+        };
+        f.meta.dispatchTargets = dtNew;
+    };
+    f.header = header;
+    f.locals = locals;
+    f.blocks = blocks;
+    return f;
 };
 fn eraseRegionsForValidation(p: FullProgram) -> FullProgram ~ {
     allocTrait = defNameByLangItem(&p.defs, LangItem::Allocator);
@@ -1007,15 +1028,27 @@ fn eraseRegionsForValidation(p: FullProgram) -> FullProgram ~ {
         revFns.push(f);
     };
     fs = List::withCapacity(size(&revFns));
-    seenFnNames = HashSet::new();
+    let seenFnHeaders: HashMap<String, List<Token>> = HashMap::new();
     while size(&revFns) > 0 [{ affirm size(revFns) >= 0; }] shrinks size(revFns) {
         (revFns2, f) = listPopValue(revFns);
         revFns = revFns2;
         ef = if fnHasRegionOrAllocCall(&allocTrait, &f) { eraseRegionCallsInFn(&allocTrait, f) } else { f };
-        fnm = textStrAt(&ef.header, 1);
-        keepEf = seenFnNames.insertBorrowed(&fnm);
-        if keepEf {
+        fnm = textAt(&ef.header, 1);
+        prevIdx = seenFnHeaders.lookupIndex(&fnm);
+        if prevIdx < 0 {
+            seenFnHeaders.insert(fnm, clone(ef.header));
             fs.push(ef);
+        } else {
+            prevHdr = seenFnHeaders.valueRefAt(prevIdx);
+            sameHdr = size(&ef.header) = size(prevHdr);
+            hi = 0;
+            while sameHdr && hi < size(&ef.header) && hi < size(prevHdr) [{ affirm hi >= 0; }] ~ {
+                if get(&ef.header, hi).text != get(*prevHdr, hi).text { sameHdr = false; };
+                hi = hi + 1;
+            };
+            if !sameHdr {
+                fs.push(ef);
+            };
         };
     };
     tys = [];
@@ -1079,7 +1112,9 @@ fn eraseRegionsForValidation(p: FullProgram) -> FullProgram ~ {
             if (*nv) is AstName::Part {
                 np = &((*nv) as AstName::Part).text;
                 npv = (*np).asStr();
-                if !(*np).contains(" as ") && !(*np).contains("[") && hasImplicitRegionNameStr(npv, false, false) {
+                if ((*np).contains(" as ") || (*np).contains(" for ")) && tokenStrHasLifetime(np) {
+                    arenaNeedsRewrite = true;
+                } else if !(*np).contains(" as ") && !(*np).contains("[") && hasImplicitRegionNameStr(npv, false, false) {
                     arenaNeedsRewrite = true;
                 };
             };
@@ -1096,8 +1131,12 @@ fn eraseRegionsForValidation(p: FullProgram) -> FullProgram ~ {
                 if nv is AstName::Part {
                     np = nv as AstName::Part;
                     npv2 = np.text.asStr();
-                    if !np.text.contains(" as ") && !np.text.contains("[") && hasImplicitRegionNameStr(npv2, false, false) {
-                        ao.push(AstNode::Name { value: AstName::Part { text: stripImplicitRegionArgs(&np.text), tail: np.tail } });
+                    hasLt = (np.text.contains(" as ") || np.text.contains(" for ")) && tokenStrHasLifetime(&np.text);
+                    hasReg = !np.text.contains(" as ") && !np.text.contains("[") && hasImplicitRegionNameStr(npv2, false, false);
+                    if hasLt || hasReg {
+                        t0 = if hasLt { stripLifetimeFromName(&np.text) } else { clone(np.text) };
+                        t1 = if hasReg { stripImplicitRegionArgs(&t0) } else { t0 };
+                        ao.push(AstNode::Name { value: AstName::Part { text: t1, tail: np.tail } });
                     } else {
                         ao.push(clone(*nd));
                     };
@@ -1109,6 +1148,19 @@ fn eraseRegionsForValidation(p: FullProgram) -> FullProgram ~ {
             };
         };
         ao
+    };
+    nDefsE = size(&p.defs);
+    di = 0;
+    while di < nDefsE && di < size(&p.defs) [{ affirm di >= 0; }] ~ {
+        d0 = &get(p.defs, di);
+        if tokenStrHasLifetime(&(*d0).canonicalName) {
+            cn = stripLifetimeFromName(&(*d0).canonicalName);
+            if di < size(&p.defs) {
+                d = &mut get(p.defs, di);
+                (*d).canonicalName = cn;
+            };
+        };
+        di = di + 1;
     };
     p.entry = entry;
     p.functions = fs;

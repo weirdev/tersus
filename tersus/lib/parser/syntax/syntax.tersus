@@ -69,8 +69,10 @@ import parser::syntax::arena {
     optNameNode,
     builtinValueOwned,
     builtinValue,
-    relValue
-};
+    relValue,
+    noneInt,
+    noneInts
+, emitExpr , emitStmt , emitVal };
 import parser::syntax::decls { closureExpr, emptyFnShape };
 pub import parser::syntax::proofs { functionTypeContract };
 pub import parser::syntax::stmts { statement };
@@ -103,7 +105,7 @@ impl Clone for GenInfo { };
 struct ArgV { pub isSize: Bool, pub isRegion: Bool, pub isLifetime: Bool, pub isInterface: Bool, pub size: Size, pub region: Region, pub lifetime: Lifetime, pub iface: Interface<Type>, pub ty: Type };
 impl Clone for ArgV { };
 fn noInterface() -> Interface<Type> ~ { return Interface::IParam { name: String::new() }; };
-fn hasInterfaceParam(st: &St, name: &String) -> Bool ~ { k = catStrS("^", clone(name)); return containsName(&st.typeParams, &k); };
+fn hasInterfaceParam(st: &St, name: &String) -> Bool ~ { k = catStrS("^", name); return containsName(&st.typeParams, &k); };
 fn newInput(text: String) -> lex::LexedSource ~ {
     return lex::lexSource(text);
 };
@@ -196,8 +198,13 @@ struct OneParam { pub name: String, pub ty: Type };
 impl Clone for OneParam { };
 struct FnShape { pub kind: String, pub names: List<String>, pub types: List<Type>, pub ret: Type, pub ins: List<Int>, pub outs: List<Int>, pub canonical: String, pub traitParams: List<String>, pub traitArgTys: List<Type> };
 impl Clone for FnShape { };
-struct GenParam { pub name: String, pub boundTraits: List<String>, pub boundArgs: List<List<Type>>, pub boundShapes: List<FnShape>, pub boundConstraints: List<List<Int>>, pub outlivesLts: List<Lifetime> };
+struct GenParam { pub name: String, pub boundTraits: List<String>, pub boundArgs: List<List<Type>>, pub boundShapes: List<FnShape>, pub boundConstraints: List<List<Int>>, pub boundBinders: List<List<String>>, pub outlivesLts: List<Lifetime> };
 impl Clone for GenParam { };
+// The lifetimes a bound's `for 'a, 'b:` declares, or none
+fn binderAtOr(xs: &List<List<String>>, i: Int) -> List<String> ~ {
+    if i < 0 || i >= size(xs) { return []; };
+    return clone(get(xs, i));
+};
 fn constraintsAtOr(xs: &List<List<Int>>, i: Int) -> List<Int> ~ {
     if i < 0 || i >= size(xs) { return []; };
     return clone(get(xs, i));
@@ -224,6 +231,7 @@ fn fail<T>(st: St, msg: &String) -> Res<T> [{}] [{ affirm return.out is Option::
     };
     return Res<T> { st: s, out: Option::None };
 };
+@noinline
 fn failStr<'a, T>(st: St, msg: Str<'a>) -> Res<T> [{}] [{ affirm return.out is Option::None; }] ~ {
     s = st;
     if size(s.err.bytes) = 0 || s.pos > s.errPos {
@@ -313,10 +321,11 @@ fn isTypeParamNameStr<'a>(name: Str<'a>) -> Bool ~ {
     };
     return isUpperCp(decodeStrViewCp(name, 0));
 };
+// (a name past `'_` starts with a letter: `'_hr0` is how the checker names the slots of a binder)
 fn isLifetimeParamNameStr<'a>(name: Str<'a>) -> Bool ~ {
     if name.bytes.len <= 1 || name.get(0) != toByte(39) { return false; };
     c = toInt(name.get(1));
-    return (c >= 97 && c <= 122) || c = 95;
+    return (c >= 97 && c <= 122) || (c = 95 && name.bytes.len = 2);
 };
 
 // A pack of types (`..T`): its name keeps the dots, which no other name has
@@ -481,11 +490,21 @@ fn indexOfName(xs: &List<String>, x: &String) -> Int
     return 0 - 1;
 };
 fn cat3(a: &String, b: &String, c: &String) -> String ~ { return catStrings(catStrings(a, b), c); };
+@noinline
+fn cat3Str<'a>(a: &String, b: Str<'a>, c: &String) -> String ~ { return catStrings(catSStr(a, b), c); };
+@noinline
+fn cat3StrA<'a>(a: Str<'a>, b: &String, c: &String) -> String ~ { return catStrings(catStrS(a, b), c); };
+@noinline
+fn cat3StrC<'a>(a: &String, b: &String, c: Str<'a>) -> String ~ { return catSStr(catStrings(a, b), c); };
+@noinline
+fn cat3StrAC<'a, 'b>(a: Str<'a>, b: &String, c: Str<'b>) -> String ~ { return catSStr(catStrS(a, b), c); };
 
 // ---- arena builders, in AstData's emission order ----
 
 
 // ---- type tokens and rendered names (DataCodec.typeTokens, Types.renderTypeForName) ----
+@noinline
+fn wordTokStr(w: Str<'_>) -> Token ~ { return Token { quoted: false, text: w.toString() }; };
 fn wordTok(w: &String) -> Token ~ { return Token { quoted: false, text: clone(w) }; };
 fn nameTok(w: &String) -> Token ~ { return Token { quoted: true, text: clone(w) }; };
 fn typeTokensOf(t: Type) -> List<Token> ~ {
@@ -506,12 +525,12 @@ fn renderTypeName(t: Type) -> String ~ {
         Type::TFloat { kind: kind } => {
             r = floatKindName(kind).toString();
         },
-        Type::TAddr { inner: e } => { r = cat3(String::fromStr("Addr<"), renderTypeName(Box::unbox(e)), String::fromStr(">")); },
+        Type::TAddr { inner: e } => { r = cat3StrAC("Addr<", renderTypeName(Box::unbox(e)), ">"); },
         Type::TBlock { inner: e, region: rg } => {
-            if rg is Region::RSystem { r = cat3(String::fromStr("Block<"), renderTypeName(Box::unbox(e)), String::fromStr(">")); }
-            else { r = catStrings(cat3(String::fromStr("Block<"), renderTypeName(Box::unbox(e)), String::fromStr(", ")), catSStr(renderRegionForName(&rg), ">")); };
+            if rg is Region::RSystem { r = cat3StrAC("Block<", renderTypeName(Box::unbox(e)), ">"); }
+            else { r = catStrings(cat3StrAC("Block<", renderTypeName(Box::unbox(e)), ", "), catSStr(renderRegionForName(&rg), ">")); };
         },
-        Type::TUninit { inner: e } => { r = cat3(String::fromStr("Uninit<"), renderTypeName(Box::unbox(e)), String::fromStr(">")); },
+        Type::TUninit { inner: e } => { r = cat3StrAC("Uninit<", renderTypeName(Box::unbox(e)), ">"); },
         Type::TRef { inner: e, lt: lt } => {
             if lt is Lifetime::LStatic { r = catStrS("&'static ", renderTypeName(Box::unbox(e))); }
             else if lt is Lifetime::LParam { r = catStrings(catSStr(catStrS("&", clone((lt as Lifetime::LParam).name)), " "), renderTypeName(Box::unbox(e))); }
@@ -521,7 +540,7 @@ fn renderTypeName(t: Type) -> String ~ {
             if lt is Lifetime::LParam { r = catStrings(catSStr(catStrS("&", clone((lt as Lifetime::LParam).name)), " mut "), renderTypeName(Box::unbox(e))); }
             else { r = catStrS("&mut ", renderTypeName(Box::unbox(e))); };
         },
-        Type::TArray { elem: e, size: s } => { r = catStrings(cat3(String::fromStr("Array<"), renderTypeName(Box::unbox(e)), String::fromStr(", ")), catSStr(renderSizeName(s), ">")); },
+        Type::TArray { elem: e, size: s } => { r = catStrings(cat3StrAC("Array<", renderTypeName(Box::unbox(e)), ", "), catSStr(renderSizeName(s), ">")); },
         Type::TFn { args: args, ret: ret } => {
             parts = String::fromStr("fn(");
             i = 0;
@@ -599,7 +618,7 @@ fn renderTypeName(t: Type) -> String ~ {
             d = pushIntDigits(&mut out, n);
             r = out;
         },
-        Type::TParam { name: name, kind: kind } => { r = catStrS("'", clone(name)); },
+        Type::TParam { name: name, kind: kind } => { r = catStrS("'", name); },
         Type::TForall { sizes: sizes, types: types, body: body } => { r = renderTypeName(Box::unbox(body)); },
     };
     return r;
@@ -999,7 +1018,7 @@ fn digitsValue<'a>(st: St, text: Str<'a>, negative: Bool) -> Res<Int> ~ {
         };
         nm = putName(st, decStr); Res { st: nmSt, out: nmOk } = nm;
         if nmOk is Option::None { return Res<Int> { st: nmSt, out: nmOk }; };
-        return emit(nmSt, AstNode::Value { value: AstValue::VTypedInt { n: (nmOk as Option::Some).value, kind: kind } });
+        return emitVal(nmSt, AstValue::VTypedInt { n: (nmOk as Option::Some).value, kind: kind });
     };
     // Unsuffixed literal: allow full 128-bit range (I128::MIN..U128::MAX) at parse time;
     // elaborator checks exact target range (or I64 if unconstrained).
@@ -1012,12 +1031,12 @@ fn digitsValue<'a>(st: St, text: Str<'a>, negative: Bool) -> Res<Int> ~ {
     nm = putName(st, decStr); Res { st: resultPartsnmState, out: resultPartsnmOk } = nm;
     if resultPartsnmOk is Option::None { return Res<Int> { st: resultPartsnmState, out: resultPartsnmOk }; };
     resultPartsnmValue = (resultPartsnmOk as Option::Some).value;
-    return emit(resultPartsnmState, AstNode::Value { value: AstValue::VInt { n: resultPartsnmValue } });
+    return emitVal(resultPartsnmState, AstValue::VInt { n: resultPartsnmValue });
 };
 fn valueNode(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     s = st;
-    if atKind(sourceText, s, lex::TokenKind::KwTrue) { s.pos = s.pos + 1; return emit(s, AstNode::Value { value: AstValue::VBool { b: true } }); };
-    if atKind(sourceText, s, lex::TokenKind::KwFalse) { s.pos = s.pos + 1; return emit(s, AstNode::Value { value: AstValue::VBool { b: false } }); };
+    if atKind(sourceText, s, lex::TokenKind::KwTrue) { s.pos = s.pos + 1; return emitVal(s, AstValue::VBool { b: true }); };
+    if atKind(sourceText, s, lex::TokenKind::KwFalse) { s.pos = s.pos + 1; return emitVal(s, AstValue::VBool { b: false }); };
     if atKind(sourceText, s, lex::TokenKind::LBracket) {
         s.pos = s.pos + 1;
         vals = [];
@@ -1037,7 +1056,7 @@ fn valueNode(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
         lst = valuesList(s, vals); Res { st: resultPartslstState, out: resultPartslstOk } = lst;
         if resultPartslstOk is Option::None { return Res<Int> { st: resultPartslstState, out: resultPartslstOk }; };
         resultPartslstValue = (resultPartslstOk as Option::Some).value;
-        return emit(resultPartslstState, AstNode::Value { value: AstValue::VList { xs: resultPartslstValue } });
+        return emitVal(resultPartslstState, AstValue::VList { xs: resultPartslstValue });
     };
     negative = false;
     if atKind(sourceText, s, lex::TokenKind::Minus) { negative = true; s.pos = s.pos + 1; };
@@ -1087,7 +1106,7 @@ fn floatValue<'a>(st: St, text: Str<'a>, negative: Bool) -> Res<Int> ~ {
     if !parsed.ok { return fail(st, "invalid float literal: ".concat(text)); };
     nm = putName(st, full); Res { st: nmSt, out: nmOk } = nm;
     if nmOk is Option::None { return Res<Int> { st: nmSt, out: nmOk }; };
-    return emit(nmSt, AstNode::Value { value: AstValue::VFloat { n: (nmOk as Option::Some).value, kind: kind, typed: typed } });
+    return emitVal(nmSt, AstValue::VFloat { n: (nmOk as Option::Some).value, kind: kind, typed: typed });
 };
 fn utf8Encode(cp: Int) -> List<Int> ~ {
     if cp < 128 { return [cp]; };
@@ -1169,7 +1188,7 @@ fn sourceHexValue(c: Int) -> Int [{}] [{ affirm return >= 0 - 1; affirm return <
 };
 
 // ---- expressions ----
-fn exprNode(st: St, node: AstExpression) -> Res<Int> [{}] [{ affirm return.out is Option::Some; }] ~ { return emit(st, AstNode::Expression { value: node }); };
+fn exprNode(st: St, node: AstExpression) -> Res<Int> [{}] [{ affirm return.out is Option::Some; }] ~ { return emitExpr(st, node); };
 fn valExpr(st: St, valueNode: Int) -> Res<Int> [{}] [{ affirm return.out is Option::Some; }] ~ { return exprNode(st, AstExpression::Val { v: valueNode }); };
 fn builtinExpr(st: St, b: AstBuiltin, params: &List<Str<'static>>, args: &List<Int>) -> Res<Int> ~ {
     bv = builtinValue(st, b, params); Res { st: resultPartsbvState, out: resultPartsbvOk } = bv;
@@ -1277,7 +1296,7 @@ fn exprRelations(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     if resultPartskValue {
         s3 = resultPartskState;
         dc = isCastTargetNode(sourceText, s3); Res { st: resultPartsdcState, out: resultPartsdcOk } = dc;
-        if resultPartsdcOk is Option::None { return Res<Int> { st: resultPartsdcState, out: Option::None }; };
+        if resultPartsdcOk is Option::None { return noneInt(resultPartsdcState); };
         resultPartsdcValue = (resultPartsdcOk as Option::Some).value;
         s = resultPartsdcState;
         b = isExprOf(s, resultPartsdcValue, left); Res { st: resultPartsbState, out: resultPartsbOk } = b;
@@ -1477,7 +1496,7 @@ fn declaredCtorNode(sourceText: &lex::LexedSource, st: St) -> Res<String> ~ {
                 nt = p0State.selfTy as Type::TNamed;
                 if size(nt.args) > 0 { owner = namedTypeName(&nt.base, &nt.args); };
             };
-            cand = cat3(owner, String::fromStr("::"), get(&p0Segs, 1));
+            cand = cat3Str(owner, "::", get(&p0Segs, 1));
             if size(matchedCtorName(&p0State, &cand).bytes) > 0 { return ok(p0State, cand); };
           };
         };
@@ -1499,14 +1518,14 @@ fn declaredCtorNode(sourceText: &lex::LexedSource, st: St) -> Res<String> ~ {
             w = parseVariable(sourceText, s2); Res { st: wState, out: wOk } = w;
             if wOk is Option::Some {
                 wVal = (wOk as Option::Some).value;
-                cand = cat3(instanceNameOf(&base, &gArgs), String::fromStr("::"), &wVal);
-                if size(matchedCtorName(&wState, &cand).bytes) = 0 { return fail(wState, cat3(String::fromStr("Unknown struct or variant "), cand, String::new())); };
+                cand = cat3Str(instanceNameOf(&base, &gArgs), "::", &wVal);
+                if size(matchedCtorName(&wState, &cand).bytes) = 0 { return fail(wState, cat3StrA("Unknown struct or variant ", cand, String::new())); };
                 return ok(wState, cand);
             };
             s = restore(wState, saveG);
         } else { s = restore(gState, saveG); };
     };
-    if size(matchedCtorName(&s, &base).bytes) = 0 { return fail(s, cat3(String::fromStr("Unknown struct or variant "), base, String::new())); };
+    if size(matchedCtorName(&s, &base).bytes) = 0 { return fail(s, cat3StrA("Unknown struct or variant ", base, String::new())); };
     return ok(s, base);
 };
 fn isDynPrimTypeName(name: &String) -> Bool [{}] [{}] {
@@ -1563,7 +1582,7 @@ fn isCastTargetNode(sourceText: &lex::LexedSource, st: St) -> Res<String> ~ {
                     curSt = wSt;
                     if wOk is Option::Some {
                         wVal = (wOk as Option::Some).value;
-                        cand = cat3(instanceNameOf(&base, &gArgs), String::fromStr("::"), &wVal);
+                        cand = cat3Str(instanceNameOf(&base, &gArgs), "::", &wVal);
                         if size(matchedCtorName(&curSt, &cand).bytes) > 0 { return ok(curSt, cand); };
                     };
                 } else if size(matchedCtorName(&curSt, &base).bytes) > 0 || hasTypePath(&curSt, &base) {
@@ -1627,16 +1646,16 @@ fn scopedExpr(st: St, stmts: &List<Int>, value: Int) -> Res<Int> ~ {
         return failStr(st, "loop control is only allowed inside a loop body and cannot jump out of a value block");
     };
     Res { st: next, out: valid } = statementsList(st, stmts);
-    if valid is Option::None { return Res<Int> { st: next, out: Option::None }; };
+    if valid is Option::None { return noneInt(next); };
     xs = (valid as Option::Some).value;
     return exprNode(next, AstExpression::BlockExpr { xs: xs, e: value });
 };
 fn emptyListExpr(st: St) -> Res<Int> ~ {
     Res { st: s, out: valid } = valuesList(st, []);
-    if valid is Option::None { return Res<Int> { st: s, out: Option::None }; };
+    if valid is Option::None { return noneInt(s); };
     xs = (valid as Option::Some).value;
-    Res { st: next, out: good } = emit(s, AstNode::Value { value: AstValue::VList { xs: xs } });
-    if good is Option::None { return Res<Int> { st: next, out: Option::None }; };
+    Res { st: next, out: good } = emitVal(s, AstValue::VList { xs: xs });
+    if good is Option::None { return noneInt(next); };
     v = (good as Option::Some).value;
     return valExpr(next, v);
 };
@@ -1647,17 +1666,17 @@ fn listExpression(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     s = restore(literalState, saved);
     s.pos = s.pos + 1;
     Res { st: emptyState, out: emptyOk } = emptyListExpr(s);
-    if emptyOk is Option::None { return Res<Int> { st: emptyState, out: Option::None }; };
+    if emptyOk is Option::None { return noneInt(emptyState); };
     empty = (emptyOk as Option::Some).value;
     s = emptyState;
     result = empty;
     loop = !atKind(sourceText, s, lex::TokenKind::RBracket);
     while loop ~ {
         Res { st: elementState, out: elementOk } = expression(sourceText, s);
-        if elementOk is Option::None { return Res<Int> { st: elementState, out: Option::None }; };
+        if elementOk is Option::None { return noneInt(elementState); };
         element = (elementOk as Option::Some).value;
         Res { st: pushState, out: pushOk } = primExpr(elementState, AstPrim::ListPush, [result, element]);
-        if pushOk is Option::None { return Res<Int> { st: pushState, out: Option::None }; };
+        if pushOk is Option::None { return noneInt(pushState); };
         pushed = (pushOk as Option::Some).value;
         s = pushState;
         result = pushed;
@@ -1672,9 +1691,9 @@ fn listExpression(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
 };
 fn asyncIntExpr(st: St, n: Int) -> Res<Int> ~ {
     Res { st: s1, out: nOk } = putName(st, String::fromInt(n));
-    if nOk is Option::None { return Res<Int> { st: s1, out: Option::None }; };
-    Res { st: s2, out: vOk } = emit(s1, AstNode::Value { value: AstValue::VInt { n: (nOk as Option::Some).value } });
-    if vOk is Option::None { return Res<Int> { st: s2, out: Option::None }; };
+    if nOk is Option::None { return noneInt(s1); };
+    Res { st: s2, out: vOk } = emitVal(s1, AstValue::VInt { n: (nOk as Option::Some).value });
+    if vOk is Option::None { return noneInt(s2); };
     return exprNode(s2, AstExpression::Val { v: (vOk as Option::Some).value });
 };
 fn asyncBlockExpr(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
@@ -1699,9 +1718,9 @@ fn asyncBlockExpr(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
             s.pos = s.pos + 1;
             flags = (if isMove { 1 } else { 0 }) + (if mayDiverge { 2 } else { 0 });
             Res { st: fSt, out: fOk } = asyncIntExpr(s, flags);
-            if fOk is Option::None { return Res<Int> { st: fSt, out: Option::None }; };
+            if fOk is Option::None { return noneInt(fSt); };
             Res { st: bSt, out: bOk } = scopedExpr(fSt, &body, (fOk as Option::Some).value);
-            if bOk is Option::None { return Res<Int> { st: bSt, out: Option::None }; };
+            if bOk is Option::None { return noneInt(bSt); };
             return primExpr(bSt, AstPrim::AsyncBlock, [(bOk as Option::Some).value]);
         };
         start = s.pos;
@@ -1713,30 +1732,30 @@ fn asyncBlockExpr(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
             if s.locate {
                 lc = srcLineCol(sourceText, s, start);
                 Res { st: markState, out: markOk } = stmtNode(s, AstStatement::Mark { line: get(lc, 0), col: get(lc, 1) });
-                if markOk is Option::None { return Res<Int> { st: markState, out: Option::None }; };
+                if markOk is Option::None { return noneInt(markState); };
                 s = markState;
                 body.push((markOk as Option::Some).value);
             };
             Res { st: retSt, out: retOk } = stmtNode(s, AstStatement::Return { e: value });
-            if retOk is Option::None { return Res<Int> { st: retSt, out: Option::None }; };
+            if retOk is Option::None { return noneInt(retSt); };
             s = retSt;
             body.push((retOk as Option::Some).value);
             flags = (if isMove { 1 } else { 0 }) + (if mayDiverge { 2 } else { 0 });
             Res { st: fSt, out: fOk } = asyncIntExpr(s, flags);
-            if fOk is Option::None { return Res<Int> { st: fSt, out: Option::None }; };
+            if fOk is Option::None { return noneInt(fSt); };
             Res { st: bSt, out: bOk } = scopedExpr(fSt, &body, (fOk as Option::Some).value);
-            if bOk is Option::None { return Res<Int> { st: bSt, out: Option::None }; };
+            if bOk is Option::None { return noneInt(bSt); };
             return primExpr(bSt, AstPrim::AsyncBlock, [(bOk as Option::Some).value]);
         };
         s = restore(valueState, saved);
         Res { st: groupState, out: groupOk } = statements(sourceText, s);
-        if groupOk is Option::None { return Res<Int> { st: groupState, out: Option::None }; };
+        if groupOk is Option::None { return noneInt(groupState); };
         group = (groupOk as Option::Some).value;
         s = groupState;
         if s.locate {
             lc = srcLineCol(sourceText, s, start);
             Res { st: markState, out: markOk } = stmtNode(s, AstStatement::Mark { line: get(lc, 0), col: get(lc, 1) });
-            if markOk is Option::None { return Res<Int> { st: markState, out: Option::None }; };
+            if markOk is Option::None { return noneInt(markState); };
             s = markState;
             body.push((markOk as Option::Some).value);
         };
@@ -1763,7 +1782,7 @@ fn valueBlock(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
             if s.locate {
                 lc = srcLineCol(sourceText, s, start);
                 Res { st: markState, out: markOk } = stmtNode(s, AstStatement::Mark { line: get(lc, 0), col: get(lc, 1) });
-                if markOk is Option::None { return Res<Int> { st: markState, out: Option::None }; };
+                if markOk is Option::None { return noneInt(markState); };
                 mark = (markOk as Option::Some).value;
                 s = markState;
                 body.push(mark);
@@ -1772,13 +1791,13 @@ fn valueBlock(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
         };
         s = restore(valueState, saved);
         Res { st: groupState, out: groupOk } = statements(sourceText, s);
-        if groupOk is Option::None { return Res<Int> { st: groupState, out: Option::None }; };
+        if groupOk is Option::None { return noneInt(groupState); };
         group = (groupOk as Option::Some).value;
         s = groupState;
         if s.locate {
             lc = srcLineCol(sourceText, s, start);
             Res { st: markState, out: markOk } = stmtNode(s, AstStatement::Mark { line: get(lc, 0), col: get(lc, 1) });
-            if markOk is Option::None { return Res<Int> { st: markState, out: Option::None }; };
+            if markOk is Option::None { return noneInt(markState); };
             mark = (markOk as Option::Some).value;
             s = markState;
             body.push(mark);
@@ -1805,10 +1824,10 @@ fn ifExpression(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     s = keywordState;
     if atKind(sourceText, s, lex::TokenKind::KwLet) { return ifLet(sourceText, s, true); };
     Res { st: condState, out: condOk } = condExpression(sourceText, s);
-    if condOk is Option::None { return Res<Int> { st: condState, out: Option::None }; };
+    if condOk is Option::None { return noneInt(condState); };
     cond = (condOk as Option::Some).value;
     Res { st: yesState, out: yesOk } = valueBlock(sourceText, condState);
-    if yesOk is Option::None { return Res<Int> { st: yesState, out: Option::None }; };
+    if yesOk is Option::None { return noneInt(yesState); };
     yes = (yesOk as Option::Some).value;
     Res { st: elseState, out: elseOk } = eatKind(sourceText, yesState, lex::TokenKind::KwElse);
     hasElse = (elseOk as Option::Some).value;
@@ -1817,13 +1836,13 @@ fn ifExpression(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     no = 0;
     if atKind(sourceText, s, lex::TokenKind::KwIf) {
         Res { st: next, out: valid } = ifExpression(sourceText, s);
-        if valid is Option::None { return Res<Int> { st: next, out: Option::None }; };
+        if valid is Option::None { return noneInt(next); };
         value = (valid as Option::Some).value;
         s = next;
         no = value;
     } else {
         Res { st: next, out: valid } = valueBlock(sourceText, s);
-        if valid is Option::None { return Res<Int> { st: next, out: Option::None }; };
+        if valid is Option::None { return noneInt(next); };
         value = (valid as Option::Some).value;
         s = next;
         no = value;
@@ -1861,7 +1880,7 @@ fn letStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
             if isColon {
                 s.pos = s.pos + 1;
                 Res { st: typeState, out: typeOk } = typeAnnotation(sourceText, s);
-                if typeOk is Option::None { return Res<Int> { st: typeState, out: Option::None }; };
+                if typeOk is Option::None { return noneInt(typeState); };
                 ty = (typeOk as Option::Some).value;
                 s = typeState;
                 annotated = true;
@@ -1871,7 +1890,7 @@ fn letStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
             };
             s.pos = s.pos + 1;
             Res { st: valueState, out: valueOk } = expression(sourceText, s);
-            if valueOk is Option::None { return Res<Int> { st: valueState, out: Option::None }; };
+            if valueOk is Option::None { return noneInt(valueState); };
             value = (valueOk as Option::Some).value;
             s = valueState;
             if atKind(sourceText, &s, lex::TokenKind::KwElse) {
@@ -1882,28 +1901,28 @@ fn letStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
                     return failStr(s, "expected { after else in let ... else");
                 };
                 Res { st: os, out: oStmts } = curlyBlock(sourceText, s);
-                if oStmts is Option::None { return Res<Int> { st: os, out: Option::None }; };
+                if oStmts is Option::None { return noneInt(os); };
                 Res { st: ols, out: otherId } = statementsList(os, (oStmts as Option::Some).value);
-                if otherId is Option::None { return Res<Int> { st: ols, out: Option::None }; };
+                if otherId is Option::None { return noneInt(ols); };
                 Res { st: ns, out: nid } = putName(ols, name);
-                if nid is Option::None { return Res<Int> { st: ns, out: Option::None }; };
+                if nid is Option::None { return noneInt(ns); };
                 lc = inputLineCol(sourceText, namePos);
                 Res { st: ps, out: patId } = emit(ns, AstNode::PatBind { name: (nid as Option::Some).value, line: intAtOr(&lc, 0, 1), col: intAtOr(&lc, 1, 1) });
-                if patId is Option::None { return Res<Int> { st: ps, out: Option::None }; };
+                if patId is Option::None { return noneInt(ps); };
                 return stmtNode(ps, AstStatement::LetElse { pattern: (patId as Option::Some).value, subject: value, otherwise: (otherId as Option::Some).value });
             };
             result = value;
             if annotated {
                 Res { st: typeState, out: typeOk } = putTypeNode(s, ty);
-                if typeOk is Option::None { return Res<Int> { st: typeState, out: Option::None }; };
+                if typeOk is Option::None { return noneInt(typeState); };
                 typeId = (typeOk as Option::Some).value;
                 Res { st: ascribedState, out: ascribedOk } = exprNode(typeState, AstExpression::Ascribed { e: value, ty: typeId });
-                if ascribedOk is Option::None { return Res<Int> { st: ascribedState, out: Option::None }; };
+                if ascribedOk is Option::None { return noneInt(ascribedState); };
                 s = ascribedState;
                 result = (ascribedOk as Option::Some).value;
             };
             Res { st: next, out: valid } = putName(s, name);
-            if valid is Option::None { return Res<Int> { st: next, out: Option::None }; };
+            if valid is Option::None { return noneInt(next); };
             nameId = (valid as Option::Some).value;
             return stmtNode(next, AstStatement::Let { n: nameId, e: result });
         };
@@ -1912,7 +1931,7 @@ fn letStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
         s0 = restore(nameState, patSave);
     };
     Res { st: ps, out: pOk } = parsePattern(sourceText, s0);
-    if pOk is Option::None { return Res<Int> { st: ps, out: Option::None }; };
+    if pOk is Option::None { return noneInt(ps); };
     patId = (pOk as Option::Some).value;
     s = ps;
     if !atKind(sourceText, &s, lex::TokenKind::Eq) || atKindAt(sourceText, &s, 1, lex::TokenKind::Eq) {
@@ -1920,7 +1939,7 @@ fn letStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     };
     s.pos = s.pos + 1;
     Res { st: vs, out: vOk } = expression(sourceText, s);
-    if vOk is Option::None { return Res<Int> { st: vs, out: Option::None }; };
+    if vOk is Option::None { return noneInt(vs); };
     subject = (vOk as Option::Some).value;
     s = vs;
     if atKind(sourceText, &s, lex::TokenKind::KwElse) {
@@ -1930,9 +1949,9 @@ fn letStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
             return failStr(s, "expected { after else in let ... else");
         };
         Res { st: os, out: oStmts } = curlyBlock(sourceText, s);
-        if oStmts is Option::None { return Res<Int> { st: os, out: Option::None }; };
+        if oStmts is Option::None { return noneInt(os); };
         Res { st: ols, out: otherId } = statementsList(os, (oStmts as Option::Some).value);
-        if otherId is Option::None { return Res<Int> { st: ols, out: Option::None }; };
+        if otherId is Option::None { return noneInt(ols); };
         return stmtNode(ols, AstStatement::LetElse { pattern: patId, subject: subject, otherwise: (otherId as Option::Some).value });
     };
     return stmtNode(s, AstStatement::LetPattern { pattern: patId, subject: subject });
@@ -1951,14 +1970,14 @@ fn parsePatternIntAtom(sourceText: &lex::LexedSource, st: St) -> Res<ParsedPatIn
     negative = false;
     if atKind(sourceText, &s, lex::TokenKind::Minus) { negative = true; s.pos = s.pos + 1; };
     if !atKind(sourceText, &s, lex::TokenKind::IntLit) {
-        return fail(s, String::fromStr("expected an integer literal in pattern"));
+        return failStr(s, "expected an integer literal in pattern");
     };
     text = lex::tokSlice(sourceText, s.pos);
     s.pos = s.pos + 1;
     (status, suffixStart, decStr) = decodeDigitsCore(text.asStr(), negative);
-    if status = 1 { return fail(s, String::fromStr("expected an integer literal in pattern")); };
+    if status = 1 { return failStr(s, "expected an integer literal in pattern"); };
     if status = 2 {
-        return fail(s, String::fromStr("integer pattern literal out of range for Int (64-bit signed) or U64 (64-bit unsigned)"));
+        return failStr(s, "integer pattern literal out of range for Int (64-bit signed) or U64 (64-bit unsigned)");
     };
     n = size(&text.bytes);
     if suffixStart >= 0 && suffixStart < n {
@@ -1980,14 +1999,14 @@ fn parsePatternIntAtom(sourceText: &lex::LexedSource, st: St) -> Res<ParsedPatIn
     maxU64 = intKindMaxDecimal(IntKind::U64);
     decV = decStr.asStr();
     if decimalCmp(decV, minI64) < 0 || decimalCmp(decV, maxU64) > 0 {
-        return fail(s, String::fromStr("integer pattern literal out of range for Int (64-bit signed) or U64 (64-bit unsigned)"));
+        return failStr(s, "integer pattern literal out of range for Int (64-bit signed) or U64 (64-bit unsigned)");
     };
     return ok(s, ParsedPatIntAtom { dec: decStr, negative: negative, hasKind: false, kind: IntKind::I64 });
 };
 
 fn parseIntOrRangePattern(sourceText: &lex::LexedSource, st: St, line: Int, col: Int) -> Res<Int> ~ {
     Res { st: ls, out: loOk } = parsePatternIntAtom(sourceText, st);
-    if loOk is Option::None { return Res<Int> { st: ls, out: Option::None }; };
+    if loOk is Option::None { return noneInt(ls); };
     s = ls;
     loAtom = (loOk as Option::Some).value;
     isDotDot = atKind(sourceText, &s, lex::TokenKind::DotDot);
@@ -1997,12 +2016,12 @@ fn parseIntOrRangePattern(sourceText: &lex::LexedSource, st: St, line: Int, col:
         s.pos = s.pos + 1;
         if !atKind(sourceText, &s, lex::TokenKind::Minus) && !atKind(sourceText, &s, lex::TokenKind::IntLit) {
             if inclusive {
-                return fail(s, String::fromStr("expected upper integer literal endpoint after ..= in range pattern"));
+                return failStr(s, "expected upper integer literal endpoint after ..= in range pattern");
             };
-            return fail(s, String::fromStr("expected upper integer literal endpoint after .. in range pattern"));
+            return failStr(s, "expected upper integer literal endpoint after .. in range pattern");
         };
         Res { st: hs, out: hiOk } = parsePatternIntAtom(sourceText, s);
-        if hiOk is Option::None { return Res<Int> { st: hs, out: Option::None }; };
+        if hiOk is Option::None { return noneInt(hs); };
         s = hs;
         hiAtom = (hiOk as Option::Some).value;
         hasKind = false;
@@ -2033,9 +2052,9 @@ fn parseIntOrRangePattern(sourceText: &lex::LexedSource, st: St, line: Int, col:
             };
         };
         Res { st: n1s, out: loId } = putName(s, loAtom.dec);
-        if loId is Option::None { return Res<Int> { st: n1s, out: Option::None }; };
+        if loId is Option::None { return noneInt(n1s); };
         Res { st: n2s, out: hiId } = putName(n1s, hiAtom.dec);
-        if hiId is Option::None { return Res<Int> { st: n2s, out: Option::None }; };
+        if hiId is Option::None { return noneInt(n2s); };
         if hasKind {
             return emit(n2s, AstNode::PatTypedIntRange { lo: (loId as Option::Some).value, hi: (hiId as Option::Some).value, kind: intKindTag(rangeKind), inclusive: inclusive, line: line, col: col });
         };
@@ -2045,7 +2064,7 @@ fn parseIntOrRangePattern(sourceText: &lex::LexedSource, st: St, line: Int, col:
         return emit(n2s, AstNode::PatIntRange { lo: (loId as Option::Some).value, hi: (hiId as Option::Some).value, line: line, col: col });
     };
     Res { st: ns, out: nid } = putName(s, loAtom.dec);
-    if nid is Option::None { return Res<Int> { st: ns, out: Option::None }; };
+    if nid is Option::None { return noneInt(ns); };
     if loAtom.hasKind {
         return emit(ns, AstNode::PatTypedInt { n: (nid as Option::Some).value, kind: intKindTag(loAtom.kind), line: line, col: col });
     };
@@ -2054,13 +2073,13 @@ fn parseIntOrRangePattern(sourceText: &lex::LexedSource, st: St, line: Int, col:
 
 fn emitPatItems(st: St, items: &List<Int>) -> Res<Int> ~ {
     Res { st: es, out: endId } = emit(st, AstNode::PatItemEnd);
-    if endId is Option::None { return Res<Int> { st: es, out: Option::None }; };
+    if endId is Option::None { return noneInt(es); };
     s = es;
     tail = (endId as Option::Some).value;
     i = size(items) - 1;
     while i >= 0 [{ affirm i < size(items); affirm i >= -1; }] shrinks i + 1 {
         Res { st: ns, out: itemId } = emit(s, AstNode::PatItem { pattern: get(items, i), tail: tail });
-        if itemId is Option::None { return Res<Int> { st: ns, out: Option::None }; };
+        if itemId is Option::None { return noneInt(ns); };
         s = ns;
         tail = (itemId as Option::Some).value;
         i = i - 1;
@@ -2074,13 +2093,13 @@ fn parseAtomPattern(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     line = intAtOr(&lc, 0, 1);
     col = intAtOr(&lc, 1, 1);
     if atKind(sourceText, &st, lex::TokenKind::Pipe) {
-        return fail(st, String::fromStr("unexpected | in pattern; expected a pattern before |"));
+        return failStr(st, "unexpected | in pattern; expected a pattern before |");
     };
     if atKind(sourceText, &st, lex::TokenKind::Unknown) && lex::tokIsText(sourceText, st.pos, "_") {
         s = st;
         s.pos = s.pos + 1;
         if atKind(sourceText, &s, lex::TokenKind::At) {
-            return fail(s, String::fromStr("'_' does not bind a name; write the pattern directly without '_ @'"));
+            return failStr(s, "'_' does not bind a name; write the pattern directly without '_ @'");
         };
         return emit(s, AstNode::PatWild { line: line, col: col });
     };
@@ -2092,30 +2111,30 @@ fn parseAtomPattern(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     };
     if atKind(sourceText, &st, lex::TokenKind::StringLit) || atKind(sourceText, &st, lex::TokenKind::UnterminatedString) {
         Res { st: sbState, out: sbOk } = stringBytes(sourceText, st);
-        if sbOk is Option::None { return Res<Int> { st: sbState, out: Option::None }; };
+        if sbOk is Option::None { return noneInt(sbState); };
         sbBytes = (sbOk as Option::Some).value;
         s = sbState;
         if atKind(sourceText, &s, lex::TokenKind::DotDot) || atKind(sourceText, &s, lex::TokenKind::DotDotEq) {
-            return fail(s, String::fromStr("range patterns are only supported for integer types, not strings"));
+            return failStr(s, "range patterns are only supported for integer types, not strings");
         };
         let vals: List<Int> = List::withCapacity(size(&sbBytes));
         for bi in 0..size(&sbBytes) {
             Res { st: nmState, out: nmOk } = putName(s, String::fromInt(get(&sbBytes, bi)));
-            if nmOk is Option::None { return Res<Int> { st: nmState, out: Option::None }; };
+            if nmOk is Option::None { return noneInt(nmState); };
             s = nmState;
-            Res { st: vnState, out: vnOk } = emit(s, AstNode::Value { value: AstValue::VInt { n: (nmOk as Option::Some).value } });
-            if vnOk is Option::None { return Res<Int> { st: vnState, out: Option::None }; };
+            Res { st: vnState, out: vnOk } = emitVal(s, AstValue::VInt { n: (nmOk as Option::Some).value });
+            if vnOk is Option::None { return noneInt(vnState); };
             s = vnState;
             vals.push((vnOk as Option::Some).value);
         };
         Res { st: lstState, out: lstOk } = valuesList(s, vals);
-        if lstOk is Option::None { return Res<Int> { st: lstState, out: Option::None }; };
-        Res { st: lvState, out: lvOk } = emit(lstState, AstNode::Value { value: AstValue::VList { xs: (lstOk as Option::Some).value } });
-        if lvOk is Option::None { return Res<Int> { st: lvState, out: Option::None }; };
+        if lstOk is Option::None { return noneInt(lstState); };
+        Res { st: lvState, out: lvOk } = emitVal(lstState, AstValue::VList { xs: (lstOk as Option::Some).value });
+        if lvOk is Option::None { return noneInt(lvState); };
         return emit(lvState, AstNode::PatStr { v: (lvOk as Option::Some).value, line: line, col: col });
     };
     if atKind(sourceText, &st, lex::TokenKind::DotDot) || atKind(sourceText, &st, lex::TokenKind::DotDotEq) {
-        return fail(st, String::fromStr("range patterns require both lower and upper integer literal endpoints (a..b or a..=b)"));
+        return failStr(st, "range patterns require both lower and upper integer literal endpoints (a..b or a..=b)");
     };
     if atKind(sourceText, &st, lex::TokenKind::Minus) || atKind(sourceText, &st, lex::TokenKind::IntLit) {
         return parseIntOrRangePattern(sourceText, st, line, col);
@@ -2128,7 +2147,7 @@ fn parseAtomPattern(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
         loop = !atKind(sourceText, &s, lex::TokenKind::RParen);
         while loop ~ {
             Res { st: ps, out: p } = parsePattern(sourceText, s);
-            if p is Option::None { return Res<Int> { st: ps, out: Option::None }; };
+            if p is Option::None { return noneInt(ps); };
             s = ps;
             items.push((p as Option::Some).value);
             trailing = false;
@@ -2142,7 +2161,7 @@ fn parseAtomPattern(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
         s.pos = s.pos + 1;
         if size(&items) = 1 && !trailing { return ok(s, get(&items, 0)); };
         Res { st: its, out: tail } = emitPatItems(s, &items);
-        if tail is Option::None { return Res<Int> { st: its, out: Option::None }; };
+        if tail is Option::None { return noneInt(its); };
         return emit(its, AstNode::PatTuple { items: (tail as Option::Some).value, line: line, col: col });
     };
     if atKind(sourceText, &st, lex::TokenKind::LBracket) {
@@ -2157,16 +2176,16 @@ fn parseAtomPattern(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
         while loop ~ {
             if atKind(sourceText, &s, lex::TokenKind::DotDot) {
                 if hasRest {
-                    return fail(s, String::fromStr("a sequence pattern can contain at most one '..' rest pattern"));
+                    return failStr(s, "a sequence pattern can contain at most one '..' rest pattern");
                 };
                 hasRest = true;
                 s.pos = s.pos + 1;
                 if atKind(sourceText, &s, lex::TokenKind::Unknown) && lex::tokIsText(sourceText, s.pos, "_") {
-                    return fail(s, String::fromStr("write '..' instead of '.._' in sequence patterns"));
+                    return failStr(s, "write '..' instead of '.._' in sequence patterns");
                 };
                 if !atKind(sourceText, &s, lex::TokenKind::Comma) && !atKind(sourceText, &s, lex::TokenKind::RBracket) {
                     Res { st: rs, out: rOk } = parseVariable(sourceText, s);
-                    if rOk is Option::None { return Res<Int> { st: rs, out: Option::None }; };
+                    if rOk is Option::None { return noneInt(rs); };
                     s = rs;
                     hasRestName = true;
                     restName = (rOk as Option::Some).value;
@@ -2174,10 +2193,10 @@ fn parseAtomPattern(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
             } else if (atKind(sourceText, &s, lex::TokenKind::Ident) || (atKind(sourceText, &s, lex::TokenKind::Unknown) && lex::tokIsText(sourceText, s.pos, "_")))
                 && atKindAt(sourceText, &s, 1, lex::TokenKind::At)
                 && atKindAt(sourceText, &s, 2, lex::TokenKind::DotDot) {
-                return fail(s, String::fromStr("write '..rest' instead of 'rest @ ..' in sequence patterns"));
+                return failStr(s, "write '..rest' instead of 'rest @ ..' in sequence patterns");
             } else {
                 Res { st: ps, out: p } = parsePattern(sourceText, s);
-                if p is Option::None { return Res<Int> { st: ps, out: Option::None }; };
+                if p is Option::None { return noneInt(ps); };
                 s = ps;
                 if hasRest { suffix.push((p as Option::Some).value); }
                 else { prefix.push((p as Option::Some).value); };
@@ -2187,39 +2206,39 @@ fn parseAtomPattern(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
                 if atKind(sourceText, &s, lex::TokenKind::RBracket) { loop = false; };
             } else { loop = false; };
         };
-        if !atKind(sourceText, &s, lex::TokenKind::RBracket) { return fail(s, String::fromStr("expected ]")); };
+        if !atKind(sourceText, &s, lex::TokenKind::RBracket) { return failStr(s, "expected ]"); };
         s.pos = s.pos + 1;
         Res { st: es1, out: preId } = emitPatItems(s, &prefix);
-        if preId is Option::None { return Res<Int> { st: es1, out: Option::None }; };
+        if preId is Option::None { return noneInt(es1); };
         s = es1;
         preTail = (preId as Option::Some).value;
         restId = -1;
         if hasRestName {
             Res { st: rns, out: rnId } = putName(s, restName);
-            if rnId is Option::None { return Res<Int> { st: rns, out: Option::None }; };
+            if rnId is Option::None { return noneInt(rns); };
             Res { st: ros, out: roId } = emit(rns, AstNode::OptName { value: AstOptName::SomeName { n: (rnId as Option::Some).value } });
-            if roId is Option::None { return Res<Int> { st: ros, out: Option::None }; };
+            if roId is Option::None { return noneInt(ros); };
             s = ros;
             restId = (roId as Option::Some).value;
         } else {
             Res { st: ros, out: roId } = emit(s, AstNode::OptName { value: AstOptName::NoName });
-            if roId is Option::None { return Res<Int> { st: ros, out: Option::None }; };
+            if roId is Option::None { return noneInt(ros); };
             s = ros;
             restId = (roId as Option::Some).value;
         };
         Res { st: es2, out: sufId } = emitPatItems(s, &suffix);
-        if sufId is Option::None { return Res<Int> { st: es2, out: Option::None }; };
+        if sufId is Option::None { return noneInt(es2); };
         return emit(es2, AstNode::PatSeq { prefix: preTail, rest: restId, suffix: (sufId as Option::Some).value, hasRest: hasRest, line: line, col: col });
     };
     if atKind(sourceText, &st, lex::TokenKind::Ident) && atKindAt(sourceText, &st, 1, lex::TokenKind::At) {
         Res { st: vs, out: vOk } = parseVariable(sourceText, st);
-        if vOk is Option::None { return Res<Int> { st: vs, out: Option::None }; };
+        if vOk is Option::None { return noneInt(vs); };
         s = vs;
         s.pos = s.pos + 1;
         Res { st: ps, out: subOk } = parseAtomPattern(sourceText, s);
-        if subOk is Option::None { return Res<Int> { st: ps, out: Option::None }; };
+        if subOk is Option::None { return noneInt(ps); };
         Res { st: ns, out: nid } = putName(ps, (vOk as Option::Some).value);
-        if nid is Option::None { return Res<Int> { st: ns, out: Option::None }; };
+        if nid is Option::None { return noneInt(ns); };
         return emit(ns, AstNode::PatAt { name: (nid as Option::Some).value, pattern: (subOk as Option::Some).value, line: line, col: col });
     };
     s = st;
@@ -2227,13 +2246,13 @@ fn parseAtomPattern(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     isCtor = false;
     if s.hasSelf && atKind(sourceText, &s, lex::TokenKind::KwSelf) && atKindAt(sourceText, &s, 1, lex::TokenKind::ColonColon) {
         Res { st: cs, out: ctorOk } = declaredCtorNode(sourceText, s);
-        if ctorOk is Option::None { return Res<Int> { st: cs, out: Option::None }; };
+        if ctorOk is Option::None { return noneInt(cs); };
         s = cs;
         ctor = (ctorOk as Option::Some).value;
         isCtor = true;
     } else {
         Res { st: qs, out: qOk } = qualifiedName(sourceText, s);
-        if qOk is Option::None { return Res<Int> { st: qs, out: Option::None }; };
+        if qOk is Option::None { return noneInt(qs); };
         s = qs;
         base = (qOk as Option::Some).value;
         ctor = base;
@@ -2249,7 +2268,7 @@ fn parseAtomPattern(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
                 Res { st: wState, out: wOk } = parseVariable(sourceText, s2);
                 if wOk is Option::Some {
                     wVal = (wOk as Option::Some).value;
-                    ctor = cat3(instanceNameOf(&ctor, &gArgs), String::fromStr("::"), &wVal);
+                    ctor = cat3Str(instanceNameOf(&ctor, &gArgs), "::", &wVal);
                     s = wState;
                     hasGenVariant = true;
                 } else { s = restore(wState, saveG); };
@@ -2259,11 +2278,11 @@ fn parseAtomPattern(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
         hasBrace = atKind(sourceText, &s, lex::TokenKind::LBrace);
         if !hasSep && !hasBrace && size(matchedCtorName(&s, &ctor).bytes) = 0 {
             Res { st: ns, out: nid } = putName(s, ctor);
-            if nid is Option::None { return Res<Int> { st: ns, out: Option::None }; };
+            if nid is Option::None { return noneInt(ns); };
             return emit(ns, AstNode::PatBind { name: (nid as Option::Some).value, line: line, col: col });
         };
         if hasSep && size(matchedCtorName(&s, &ctor).bytes) = 0 {
-            return fail(s, cat3(String::fromStr("Unknown struct or variant "), ctor, String::new()));
+            return fail(s, cat3StrA("Unknown struct or variant ", ctor, String::new()));
         };
         isCtor = true;
     };
@@ -2288,21 +2307,21 @@ fn parseAtomPattern(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
                 fline = intAtOr(&flc, 0, 1);
                 fcol = intAtOr(&flc, 1, 1);
                 Res { st: next, out: f } = parseVariable(sourceText, s);
-                if f is Option::None { return Res<Int> { st: next, out: Option::None }; };
+                if f is Option::None { return noneInt(next); };
                 s = next;
                 fname = (f as Option::Some).value;
                 subPat = -1;
                 if atKind(sourceText, &s, lex::TokenKind::Colon) {
                     s.pos = s.pos + 1;
                     Res { st: bound, out: bp } = parsePattern(sourceText, s);
-                    if bp is Option::None { return Res<Int> { st: bound, out: Option::None }; };
+                    if bp is Option::None { return noneInt(bound); };
                     s = bound;
                     subPat = (bp as Option::Some).value;
                 } else {
                     Res { st: bns, out: bnid } = putName(s, clone(fname));
-                    if bnid is Option::None { return Res<Int> { st: bns, out: Option::None }; };
+                    if bnid is Option::None { return noneInt(bns); };
                     Res { st: bps, out: bpid } = emit(bns, AstNode::PatBind { name: (bnid as Option::Some).value, line: fline, col: fcol });
-                    if bpid is Option::None { return Res<Int> { st: bps, out: Option::None }; };
+                    if bpid is Option::None { return noneInt(bps); };
                     s = bps;
                     subPat = (bpid as Option::Some).value;
                 };
@@ -2314,22 +2333,22 @@ fn parseAtomPattern(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
         s.pos = s.pos + 1;
     };
     Res { st: ended, out: last } = emit(s, AstNode::PatFieldEnd);
-    if last is Option::None { return Res<Int> { st: ended, out: Option::None }; };
+    if last is Option::None { return noneInt(ended); };
     s = ended;
     tail = (last as Option::Some).value;
     i = size(&fields) - 1;
     while i >= 0 [{ affirm i < size(fields); affirm i >= -1; }] shrinks i + 1 {
         f = &get(fields, i);
         Res { st: fs, out: fid } = putName(s, clone((*f).field));
-        if fid is Option::None { return Res<Int> { st: fs, out: Option::None }; };
+        if fid is Option::None { return noneInt(fs); };
         Res { st: next, out: item } = emit(fs, AstNode::PatField { field: (fid as Option::Some).value, pattern: (*f).pattern, tail: tail, line: (*f).line, col: (*f).col });
-        if item is Option::None { return Res<Int> { st: next, out: Option::None }; };
+        if item is Option::None { return noneInt(next); };
         s = next;
         tail = (item as Option::Some).value;
         i = i - 1;
     };
     Res { st: ns, out: n } = putName(s, ctor);
-    if n is Option::None { return Res<Int> { st: ns, out: Option::None }; };
+    if n is Option::None { return noneInt(ns); };
     return emit(ns, AstNode::PatCtor { ctor: (n as Option::Some).value, fields: tail, hasRest: hasRest, line: line, col: col });
 };
 
@@ -2339,7 +2358,7 @@ fn parsePattern(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     line = intAtOr(&lc, 0, 1);
     col = intAtOr(&lc, 1, 1);
     Res { st: firstSt, out: firstOk } = parseAtomPattern(sourceText, st);
-    if firstOk is Option::None { return Res<Int> { st: firstSt, out: Option::None }; };
+    if firstOk is Option::None { return noneInt(firstSt); };
     s = firstSt;
     firstId = (firstOk as Option::Some).value;
     if !atKind(sourceText, &s, lex::TokenKind::Pipe) { return ok(s, firstId); };
@@ -2347,51 +2366,51 @@ fn parsePattern(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     while atKind(sourceText, &s, lex::TokenKind::Pipe) ~ {
         s.pos = s.pos + 1;
         Res { st: nextSt, out: nextOk } = parseAtomPattern(sourceText, s);
-        if nextOk is Option::None { return Res<Int> { st: nextSt, out: Option::None }; };
+        if nextOk is Option::None { return noneInt(nextSt); };
         s = nextSt;
         alts.push((nextOk as Option::Some).value);
     };
     Res { st: its, out: tail } = emitPatItems(s, &alts);
-    if tail is Option::None { return Res<Int> { st: its, out: Option::None }; };
+    if tail is Option::None { return noneInt(its); };
     return emit(its, AstNode::PatOr { items: (tail as Option::Some).value, line: line, col: col });
 };
 
 fn ifLet(sourceText: &lex::LexedSource, st: St, valueForm: Bool) -> Res<Int> ~ {
     Res { st: kw, out: kwOk } = eatKind(sourceText, st, lex::TokenKind::KwLet);
     Res { st: s, out: p } = parsePattern(sourceText, kw);
-    if p is Option::None { return Res<Int> { st: s, out: Option::None }; };
+    if p is Option::None { return noneInt(s); };
     if !atKind(sourceText, s, lex::TokenKind::Eq) { return failStr(s, "expected = in if let"); };
     s.pos = s.pos + 1;
     Res { st: init, out: subj } = condExpression(sourceText, s);
-    if subj is Option::None { return Res<Int> { st: init, out: Option::None }; };
+    if subj is Option::None { return noneInt(init); };
     subject = (subj as Option::Some).value;
     pattern = (p as Option::Some).value;
     if valueForm {
         Res { st: ys, out: y } = valueBlock(sourceText, init);
-        if y is Option::None { return Res<Int> { st: ys, out: Option::None }; };
+        if y is Option::None { return noneInt(ys); };
         Res { st: es, out: hasElse } = eatKind(sourceText, ys, lex::TokenKind::KwElse);
         if !(hasElse as Option::Some).value { return failStr(es, "an if expression needs else"); };
         Res { st: ns, out: n } = valueBlock(sourceText, es);
-        if n is Option::None { return Res<Int> { st: ns, out: Option::None }; };
+        if n is Option::None { return noneInt(ns); };
         Res { st: ts, out: tail } = emit(ns, AstNode::FlatExprArmEnd);
         Res { st: asState, out: arm } = emit(ts, AstNode::FlatExprArm { pattern: pattern, body: (y as Option::Some).value, tail: (tail as Option::Some).value });
         return exprNode(asState, AstExpression::IfLetExpr { subject: subject, arm: (arm as Option::Some).value, no: (n as Option::Some).value });
     };
     Res { st: ys, out: y } = curlyBlock(sourceText, init);
-    if y is Option::None { return Res<Int> { st: ys, out: Option::None }; };
+    if y is Option::None { return noneInt(ys); };
     Res { st: yesState, out: yes } = statementsList(ys, (y as Option::Some).value);
-    if yes is Option::None { return Res<Int> { st: yesState, out: Option::None }; };
+    if yes is Option::None { return noneInt(yesState); };
     Res { st: es, out: hasElse } = eatKind(sourceText, yesState, lex::TokenKind::KwElse);
     noStmts = [];
     s = es;
     if (hasElse as Option::Some).value {
         Res { st: ns, out: n } = curlyBlock(sourceText, s);
-        if n is Option::None { return Res<Int> { st: ns, out: Option::None }; };
+        if n is Option::None { return noneInt(ns); };
         s = ns;
         noStmts = (n as Option::Some).value;
     };
     Res { st: ns, out: no } = statementsList(s, noStmts);
-    if no is Option::None { return Res<Int> { st: ns, out: Option::None }; };
+    if no is Option::None { return noneInt(ns); };
     return stmtNode(ns, AstStatement::IfLet { subject: subject, pattern: pattern, yes: (yes as Option::Some).value, no: (no as Option::Some).value });
 };
 fn invOpenBinder(sourceText: &lex::LexedSource, st: St, missing: Str<'static>) -> Res<String> ~ {
@@ -2408,36 +2427,36 @@ fn parseInvOpenExpr(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     if !atKind(sourceText, &s, lex::TokenKind::LParen) { return failStr(s, "expected ("); };
     s.pos = s.pos + 1;
     Res { st: tState, out: tOk } = expression(sourceText, s);
-    if tOk is Option::None { return Res<Int> { st: tState, out: Option::None }; };
+    if tOk is Option::None { return noneInt(tState); };
     target = (tOk as Option::Some).value;
     s = tState;
-    if !atKind(sourceText, &s, lex::TokenKind::RParen) { return fail(s, String::fromStr("expected )")); };
+    if !atKind(sourceText, &s, lex::TokenKind::RParen) { return failStr(s, "expected )"); };
     s.pos = s.pos + 1;
-    if atEnd(sourceText, &s) || !lex::tokIsText(sourceText, s.pos, "|") { return fail(s, String::fromStr("expected |ghost st| after local(...)")); };
+    if atEnd(sourceText, &s) || !lex::tokIsText(sourceText, s.pos, "|") { return failStr(s, "expected |ghost st| after local(...)"); };
     s.pos = s.pos + 1;
     binders = [];
     Res { st: b1State, out: b1Ok } = invOpenBinder(sourceText, s, "expected binder name in local(...) |...|");
-    if b1Ok is Option::None { return Res<Int> { st: b1State, out: Option::None }; };
+    if b1Ok is Option::None { return noneInt(b1State); };
     binders.push((b1Ok as Option::Some).value);
     s = b1State;
     if atKind(sourceText, &s, lex::TokenKind::Comma) {
         s.pos = s.pos + 1;
         Res { st: b2State, out: b2Ok } = invOpenBinder(sourceText, s, "expected ghost state binder name after , in local(...)");
-        if b2Ok is Option::None { return Res<Int> { st: b2State, out: Option::None }; };
+        if b2Ok is Option::None { return noneInt(b2State); };
         binders.push((b2Ok as Option::Some).value);
         s = b2State;
     };
-    if atEnd(sourceText, &s) || !lex::tokIsText(sourceText, s.pos, "|") { return fail(s, String::fromStr("expected closing | after binder name in local(...)")); };
+    if atEnd(sourceText, &s) || !lex::tokIsText(sourceText, s.pos, "|") { return failStr(s, "expected closing | after binder name in local(...)"); };
     s.pos = s.pos + 1;
-    if !atKind(sourceText, &s, lex::TokenKind::LBrace) { return fail(s, String::fromStr("expected { after local(...) |...|")); };
+    if !atKind(sourceText, &s, lex::TokenKind::LBrace) { return failStr(s, "expected { after local(...) |...|"); };
     Res { st: bState, out: bOk } = valueBlock(sourceText, s);
-    if bOk is Option::None { return Res<Int> { st: bState, out: Option::None }; };
+    if bOk is Option::None { return noneInt(bState); };
     body = (bOk as Option::Some).value;
     s = bState;
     Res { st: bnState, out: bnOk } = namesList(s, &binders);
-    if bnOk is Option::None { return Res<Int> { st: bnState, out: Option::None }; };
+    if bnOk is Option::None { return noneInt(bnState); };
     Res { st: oState, out: oOk } = exprNode(bnState, AstExpression::InvOpen { target: target, binders: (bnOk as Option::Some).value, body: body });
-    if oOk is Option::None { return Res<Int> { st: oState, out: Option::None }; };
+    if oOk is Option::None { return noneInt(oState); };
     return withFieldsExpr(sourceText, oState, (oOk as Option::Some).value);
 };
 // The token index just past the `)` closing `word(`, or -1 when the tokens are not `word(...)`.
@@ -2483,15 +2502,15 @@ fn nonInfixExpr(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
         lex::TokenKind::Ident => {
             atomicEnd = afterWordParens(sourceText, &s, "atomic");
             if !s.inCond && braceAt(sourceText, atomicEnd) {
-                return fail(s, String::fromStr("atomic(...) { op } is retired; write the atomic operation directly (atomic(a) { a.cas(x, y) } is now a.cas(x, y))"));
+                return failStr(s, "atomic(...) { op } is retired; write the atomic operation directly (atomic(a) { a.cas(x, y) } is now a.cas(x, y))");
             };
             if openBindersAt(sourceText, atomicEnd, true) {
-                return fail(s, String::fromStr("atomic(...) |ghost st| { ... } is not an invariant open; an atomic_invariant changes state only through its operations (a.cas(x, y, ghost newSt)), and local(...) |ghost st| { ... } opens a local_invariant"));
+                return failStr(s, "atomic(...) |ghost st| { ... } is not an invariant open; an atomic_invariant changes state only through its operations (a.cas(x, y, ghost newSt)), and local(...) |ghost st| { ... } opens a local_invariant");
             };
             localEnd = afterWordParens(sourceText, &s, "local");
             if openBindersAt(sourceText, localEnd, false) { return parseInvOpenExpr(sourceText, s); };
             if !s.inCond && braceAt(sourceText, localEnd) {
-                return fail(s, String::fromStr("local(...) { op } is retired; write the operation directly (local(c) { c.set(v) } is now c.set(v)) or open with local(...) |ghost st| { ... }"));
+                return failStr(s, "local(...) { op } is retired; write the operation directly (local(c) { c.set(v) } is now c.set(v)) or open with local(...) |ghost st| { ... }");
             };
         },
         lex::TokenKind::KwIf => { return ifExpression(sourceText, s); },
@@ -2499,7 +2518,7 @@ fn nonInfixExpr(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
         lex::TokenKind::LBrace => { return valueBlock(sourceText, s); },
         lex::TokenKind::LBracket => {
             Res { st: next, out: valid } = listExpression(sourceText, s);
-            if valid is Option::None { return Res<Int> { st: next, out: Option::None }; };
+            if valid is Option::None { return noneInt(next); };
             value = (valid as Option::Some).value;
             return withFieldsExpr(sourceText, next, value);
         },
@@ -2568,7 +2587,7 @@ fn nonInfixExpr(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
             && match get(&sourceText.tokens, s.pos + 1).kind { lex::TokenKind::LParen => true, _ => false } => {
             ce = closureExpr(sourceText, s, false); Res { st: resultPartsceState, out: resultPartsceOk } = ce;
             if resultPartsceOk is Option::Some { return withFieldsExpr(sourceText, resultPartsceState, (resultPartsceOk as Option::Some).value); };
-            return Res<Int> { st: resultPartsceState, out: Option::None };
+            return noneInt(resultPartsceState);
         },
         lex::TokenKind::KwGhost => {
             match lex::tokKindAt(sourceText, s.pos + 1) {
@@ -2594,7 +2613,7 @@ fn nonInfixExpr(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
             s.pos = s.pos + 1;
             ce = closureExpr(sourceText, s, true); Res { st: resultPartsceState, out: resultPartsceOk } = ce;
             if resultPartsceOk is Option::Some { return withFieldsExpr(sourceText, resultPartsceState, (resultPartsceOk as Option::Some).value); };
-            return Res<Int> { st: resultPartsceState, out: Option::None };
+            return noneInt(resultPartsceState);
         },
         // unary checked negation on non-literal expressions: -x desugars to 0 - x
         lex::TokenKind::Minus if !(s.pos + 1 >= 0 && s.pos + 1 < size(&sourceText.tokens)
@@ -2604,7 +2623,7 @@ fn nonInfixExpr(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
             if iOk is Option::None { return Res<Int> { st: iSt, out: iOk }; };
             zn = putName(iSt, String::fromStr("0")); Res { st: znSt, out: znOk } = zn;
             if znOk is Option::None { return Res<Int> { st: znSt, out: znOk }; };
-            zv = emit(znSt, AstNode::Value { value: AstValue::VInt { n: (znOk as Option::Some).value } }); Res { st: zvSt, out: zvOk } = zv;
+            zv = emitVal(znSt, AstValue::VInt { n: (znOk as Option::Some).value }); Res { st: zvSt, out: zvOk } = zv;
             if zvOk is Option::None { return Res<Int> { st: zvSt, out: zvOk }; };
             ze = valExpr(zvSt, (zvOk as Option::Some).value); Res { st: zeSt, out: zeOk } = ze;
             if zeOk is Option::None { return Res<Int> { st: zeSt, out: zeOk }; };
@@ -2628,7 +2647,7 @@ fn nonInfixExpr(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
 };
 fn stringLiteralExpr(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     sb = stringBytes(sourceText, st); Res { st: resultPartssbState, out: resultPartssbOk } = sb;
-    if resultPartssbOk is Option::None { return Res<Int> { st: resultPartssbState, out: Option::None }; };
+    if resultPartssbOk is Option::None { return noneInt(resultPartssbState); };
     resultPartssbValue = (resultPartssbOk as Option::Some).value;
     s = resultPartssbState;
     vals = [];
@@ -2637,7 +2656,7 @@ fn stringLiteralExpr(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
         if resultPartsnmOk is Option::None { return Res<Int> { st: resultPartsnmState, out: resultPartsnmOk }; };
         resultPartsnmValue = (resultPartsnmOk as Option::Some).value;
         s = resultPartsnmState;
-        vn = emit(s, AstNode::Value { value: AstValue::VInt { n: resultPartsnmValue } }); Res { st: resultPartsvnState, out: resultPartsvnOk } = vn;
+        vn = emitVal(s, AstValue::VInt { n: resultPartsnmValue }); Res { st: resultPartsvnState, out: resultPartsvnOk } = vn;
         resultPartsvnValue = (resultPartsvnOk as Option::Some).value;
         s = resultPartsvnState;
         vals.push(resultPartsvnValue);
@@ -2645,7 +2664,7 @@ fn stringLiteralExpr(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     lst = valuesList(s, vals); Res { st: resultPartslstState, out: resultPartslstOk } = lst;
     if resultPartslstOk is Option::None { return Res<Int> { st: resultPartslstState, out: resultPartslstOk }; };
     resultPartslstValue = (resultPartslstOk as Option::Some).value;
-    lv = emit(resultPartslstState, AstNode::Value { value: AstValue::VList { xs: resultPartslstValue } }); Res { st: resultPartslvState, out: resultPartslvOk } = lv;
+    lv = emitVal(resultPartslstState, AstValue::VList { xs: resultPartslstValue }); Res { st: resultPartslvState, out: resultPartslvOk } = lv;
     resultPartslvValue = (resultPartslvOk as Option::Some).value;
     return exprNode(resultPartslvState, AstExpression::StringLit { v: resultPartslvValue });
 };
@@ -2700,11 +2719,11 @@ fn parensExpr(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
         k = size(parts) - 1;
         while k >= 0 [{ affirm k < size(parts); }] shrinks k + 1 {
             cv = varExprNode(s, String::fromStr("$tupleCons")); Res { st: cvSt, out: cvOk } = cv;
-            if cvOk is Option::None { return Res<Int> { st: cvSt, out: Option::None }; };
+            if cvOk is Option::None { return noneInt(cvSt); };
             xs2 = expressionsList(cvSt, [get(parts, k), acc]); Res { st: xs2St, out: xs2Ok } = xs2;
-            if xs2Ok is Option::None { return Res<Int> { st: xs2St, out: Option::None }; };
+            if xs2Ok is Option::None { return noneInt(xs2St); };
             en = exprNode(xs2St, AstExpression::F { f: (cvOk as Option::Some).value, xs: (xs2Ok as Option::Some).value }); Res { st: enSt, out: enOk } = en;
-            if enOk is Option::None { return Res<Int> { st: enSt, out: Option::None }; };
+            if enOk is Option::None { return noneInt(enSt); };
             s = enSt;
             acc = (enOk as Option::Some).value;
             k = k - 1;
@@ -2719,7 +2738,7 @@ fn parensExpr(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
 };
 fn parseQualifiedPathText(sourceText: &lex::LexedSource, st: St, depth: Int) -> Res<String> ~ {
     s = st;
-    if depth <= 0 { return fail(s, String::fromStr("qualified path nested too deeply")); };
+    if depth <= 0 { return failStr(s, "qualified path nested too deeply"); };
     s.pos = s.pos + 1;
     owner = String::new();
     if atKind(sourceText, s, lex::TokenKind::Lt) {
@@ -2780,13 +2799,13 @@ fn parseQualifiedPathText(sourceText: &lex::LexedSource, st: St, depth: Int) -> 
 };
 fn qualifiedCallExpr(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     qp = parseQualifiedPathText(sourceText, st, 16); Res { st: qpState, out: qpOk } = qp;
-    if qpOk is Option::None { return Res<Int> { st: qpState, out: Option::None }; };
+    if qpOk is Option::None { return noneInt(qpState); };
     s = qpState;
     full = (qpOk as Option::Some).value;
     if !atKind(sourceText, s, lex::TokenKind::LParen) { return varExprNode(s, full); };
     s.pos = s.pos + 1;
     args = exprArgs(sourceText, s); Res { st: resultPartsargsState, out: resultPartsargsOk } = args;
-    if resultPartsargsOk is Option::None { return Res<Int> { st: resultPartsargsState, out: Option::None }; };
+    if resultPartsargsOk is Option::None { return noneInt(resultPartsargsState); };
     resultPartsargsValue = (resultPartsargsOk as Option::Some).value;
     s = resultPartsargsState;
     ve = varExprNode(s, full); Res { st: resultPartsveState, out: resultPartsveOk } = ve;
@@ -2809,7 +2828,7 @@ fn exprArgs(sourceText: &lex::LexedSource, st: St) -> Res<List<Int>> ~ {
     loop = true;
     while loop ~ {
         e = expression(sourceText, s); Res { st: resultPartseState, out: resultPartseOk } = e;
-        if resultPartseOk is Option::None { return Res<List<Int>> { st: resultPartseState, out: Option::None }; };
+        if resultPartseOk is Option::None { return noneInts(resultPartseState); };
         resultPartseValue = (resultPartseOk as Option::Some).value;
         s = resultPartseState;
         args.push(resultPartseValue);
@@ -2830,7 +2849,7 @@ fn nameLedExpr(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     literalError = errorText(resultPartslitState);
     literalPos = errorPosition(resultPartslitState);
     if literalError.eqStr("Integer literal out of range (Int is 64 bits)") {
-        return Res<Int> { st: resultPartslitState, out: Option::None };
+        return noneInt(resultPartslitState);
     };
     s = restore(resultPartslitState, save);
     if size(literalError.bytes) > 0 && (size(s.err.bytes) = 0 || literalPos > s.errPos) {
@@ -2859,7 +2878,7 @@ fn nameLedExpr(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
                         if atKind(sourceText, &sQ, lex::TokenKind::LParen) {
                             sQ.pos = sQ.pos + 1;
                             argsQ = exprArgs(sourceText, sQ); Res { st: aqState, out: aqOk } = argsQ;
-                            if aqOk is Option::None { return Res<Int> { st: aqState, out: Option::None }; };
+                            if aqOk is Option::None { return noneInt(aqState); };
                             veQ = varExprNode(aqState, &qExprName); Res { st: veqState, out: veqOk } = veQ;
                             if veqOk is Option::None { return Res<Int> { st: veqState, out: veqOk }; };
                             aqArgs = (aqOk as Option::Some).value;
@@ -2899,14 +2918,14 @@ fn nameLedExpr(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     };
     // call or variable
     q = qualifiedName(sourceText, s); Res { st: resultPartsqState, out: resultPartsqOk } = q;
-    if resultPartsqOk is Option::None { return Res<Int> { st: resultPartsqState, out: Option::None }; };
+    if resultPartsqOk is Option::None { return noneInt(resultPartsqState); };
     resultPartsqValue = (resultPartsqOk as Option::Some).value;
     s = resultPartsqState;
     name = resultPartsqValue;
     if atKind(sourceText, s, lex::TokenKind::LParen) {
         s.pos = s.pos + 1;
         args = exprArgs(sourceText, s); Res { st: resultPartsargsState, out: resultPartsargsOk } = args;
-        if resultPartsargsOk is Option::None { return Res<Int> { st: resultPartsargsState, out: Option::None }; };
+        if resultPartsargsOk is Option::None { return noneInt(resultPartsargsState); };
         resultPartsargsValue = (resultPartsargsOk as Option::Some).value;
         s = resultPartsargsState;
         ve = varExprNode(s, name); Res { st: resultPartsveState, out: resultPartsveOk } = ve;
@@ -2969,9 +2988,9 @@ fn parseRebindTargetType(sourceText: &lex::LexedSource, st: St) -> Res<Type> ~ {
 };
 fn emitRebindExpr(st: St, base: Int, tyVal: Type) -> Res<Int> ~ {
     tn = emit(st, AstNode::Type { value: tyVal }); Res { st: tnState, out: tnOk } = tn;
-    if tnOk is Option::None { return Res<Int> { st: tnState, out: Option::None }; };
+    if tnOk is Option::None { return noneInt(tnState); };
     ns = emit(tnState, AstNode::Names { value: AstNames::End }); Res { st: nsState, out: nsOk } = ns;
-    if nsOk is Option::None { return Res<Int> { st: nsState, out: Option::None }; };
+    if nsOk is Option::None { return noneInt(nsState); };
     return exprNode(nsState, AstExpression::Rebind { e: base, ty: (tnOk as Option::Some).value, slots: (nsOk as Option::Some).value });
 };
 fn withFieldsExpr(sourceText: &lex::LexedSource, st: St, base: Int) -> Res<Int> ~ {
@@ -2982,9 +3001,9 @@ fn withFieldsExpr(sourceText: &lex::LexedSource, st: St, base: Int) -> Res<Int> 
         s2 = resultPartskState;
         if atKind(sourceText, &s2, lex::TokenKind::Amp) || atKind(sourceText, &s2, lex::TokenKind::Lifetime) || atKind(sourceText, &s2, lex::TokenKind::Lt) {
             rt = parseRebindTargetType(sourceText, s2); Res { st: rtState, out: rtOk } = rt;
-            if rtOk is Option::None { return Res<Int> { st: rtState, out: Option::None }; };
+            if rtOk is Option::None { return noneInt(rtState); };
             re = emitRebindExpr(rtState, base, (rtOk as Option::Some).value); Res { st: reState, out: reOk } = re;
-            if reOk is Option::None { return Res<Int> { st: reState, out: Option::None }; };
+            if reOk is Option::None { return noneInt(reState); };
             return withFieldsExpr(sourceText, reState, (reOk as Option::Some).value);
         };
         asSave = checkpoint(&s2);
@@ -3012,22 +3031,22 @@ fn withFieldsExpr(sourceText: &lex::LexedSource, st: St, base: Int) -> Res<Int> 
         rt2 = parseRebindTargetType(sourceText, sBack); Res { st: rt2State, out: rt2Ok } = rt2;
         if rt2Ok is Option::Some {
             re2 = emitRebindExpr(rt2State, base, (rt2Ok as Option::Some).value); Res { st: re2State, out: re2Ok } = re2;
-            if re2Ok is Option::None { return Res<Int> { st: re2State, out: Option::None }; };
+            if re2Ok is Option::None { return noneInt(re2State); };
             return withFieldsExpr(sourceText, re2State, (re2Ok as Option::Some).value);
         };
-        return Res<Int> { st: rt2State, out: Option::None };
+        return noneInt(rt2State);
     };
     s = resultPartskState;
     if atKind(sourceText, s, lex::TokenKind::LParen) {
         s.pos = s.pos + 1;
         Res { st: argState, out: argsOk } = exprArgs(sourceText, s);
-        if argsOk is Option::None { return Res<Int> { st: argState, out: Option::None }; };
+        if argsOk is Option::None { return noneInt(argState); };
         args = (argsOk as Option::Some).value;
         Res { st: listState, out: listOk } = expressionsList(argState, args);
-        if listOk is Option::None { return Res<Int> { st: listState, out: Option::None }; };
+        if listOk is Option::None { return noneInt(listState); };
         xs = (listOk as Option::Some).value;
         Res { st: callState, out: callOk } = exprNode(listState, AstExpression::F { f: base, xs: xs });
-        if callOk is Option::None { return Res<Int> { st: callState, out: Option::None }; };
+        if callOk is Option::None { return noneInt(callState); };
         call = (callOk as Option::Some).value;
         return withFieldsExpr(sourceText, callState, call);
     };
@@ -3043,13 +3062,13 @@ fn withFieldsExpr(sourceText: &lex::LexedSource, st: St, base: Int) -> Res<Int> 
             return withFieldsExpr(sourceText, tiState, (tiOk as Option::Some).value);
         };
         v = parseVariable(sourceText, s); Res { st: resultPartsvState, out: resultPartsvOk } = v;
-        if resultPartsvOk is Option::None { return Res<Int> { st: resultPartsvState, out: Option::None }; };
+        if resultPartsvOk is Option::None { return noneInt(resultPartsvState); };
         fname = (resultPartsvOk as Option::Some).value;
         s = resultPartsvState;
         if atKind(sourceText, s, lex::TokenKind::LParen) {
             s.pos = s.pos + 1;
             args = exprArgs(sourceText, s); Res { st: resultPartsargsState, out: resultPartsargsOk } = args;
-            if resultPartsargsOk is Option::None { return Res<Int> { st: resultPartsargsState, out: Option::None }; };
+            if resultPartsargsOk is Option::None { return noneInt(resultPartsargsState); };
             resultPartsargsValue = (resultPartsargsOk as Option::Some).value;
             s = resultPartsargsState;
             mn = putName(s, &fname); Res { st: resultPartsmnState, out: resultPartsmnOk } = mn;
@@ -3182,7 +3201,7 @@ fn litHead(sourceText: &lex::LexedSource, st: St) -> Res<LitOut> ~ {
           p0Segs = (p0Ok as Option::Some).value;
           if size(p0Segs) = 2 && get(&p0Segs, 0).eqStr("Self") && p0State.hasSelf {
             selfArgs = selfTypeArgs(&p0State.selfTy);
-            candidate = cat3(clone(p0State.selfName), String::fromStr("::"), get(&p0Segs, 1));
+            candidate = cat3Str(clone(p0State.selfName), "::", get(&p0Segs, 1));
             matchedSelf = matchedCtorName(&p0State, &candidate);
             if size(matchedSelf.bytes) > 0 {
                 declaredSelf = findCtor(&p0State, &matchedSelf);
@@ -3216,11 +3235,11 @@ fn litHead(sourceText: &lex::LexedSource, st: St) -> Res<LitOut> ~ {
             w = parseVariable(sourceText, s2); Res { st: wState, out: wOk } = w;
             if wOk is Option::Some {
                 wVal = (wOk as Option::Some).value;
-                baseVar = cat3(&base, String::fromStr("::"), &wVal);
+                baseVar = cat3Str(&base, "::", &wVal);
                 matchedVar = matchedCtorName(&wState, &baseVar);
                 if size(matchedVar.bytes) = 0 { return failStr(wState, "not a struct or variant"); };
                 declaredVar = findCtor(&wState, &matchedVar);
-                candidateVar = cat3(instanceNameOf(&base, &gArgs), String::fromStr("::"), &wVal);
+                candidateVar = cat3Str(instanceNameOf(&base, &gArgs), "::", &wVal);
                 if size(declaredVar) = 0 {
                     return ok(wState, LitOut { name: candidateVar, ctorArgs: gArgs, declared: declaredVar, isVariant: true });
                 };
@@ -3261,7 +3280,7 @@ fn tryStructLiteralExpr(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     head = litHead(sourceText, st); Res { st: resultPartsheadState, out: resultPartsheadOk } = head;
     if resultPartsheadOk is Option::None {
         if resultPartsheadState.err.eqStr("Integer literal out of range (Int is 64 bits)") {
-            return Res<Int> { st: resultPartsheadState, out: Option::None };
+            return noneInt(resultPartsheadState);
         };
         return Res<Int> { st: restore(resultPartsheadState, save), out: Option::None };
     };
@@ -3306,7 +3325,7 @@ fn structFieldsExpr(sourceText: &lex::LexedSource, st: St, h: LitOut) -> Res<Int
             if atKind(sourceText, s2, lex::TokenKind::RBrace) { s = s2; loop = false; }
             else {
                 f = parseVariable(sourceText, s2); Res { st: resultPartsfState, out: resultPartsfOk } = f;
-                if resultPartsfOk is Option::None { return Res<Int> { st: resultPartsfState, out: Option::None }; };
+                if resultPartsfOk is Option::None { return noneInt(resultPartsfState); };
                 resultPartsfValue = (resultPartsfOk as Option::Some).value;
                 s = resultPartsfState;
                 if !atKind(sourceText, s, lex::TokenKind::Colon) { return failStr(s, "expected :"); };
@@ -3323,15 +3342,15 @@ fn structFieldsExpr(sourceText: &lex::LexedSource, st: St, h: LitOut) -> Res<Int
     };
     if !atKind(sourceText, s, lex::TokenKind::RBrace) { return failStr(s, "expected }"); };
     s.pos = s.pos + 1;
-    for n in initNames { if !containsName(&h.declared, n) { return fail(s, cat3(cat3(String::fromStr("Struct "), &h.name, String::fromStr(" has no field ")), n, String::new())); }; };
-    if hasDupStrings(initNames) { return fail(s, cat3(String::fromStr("Struct "), &h.name, String::fromStr(" literal repeats a field"))); };
+    for n in initNames { if !containsName(&h.declared, n) { return fail(s, cat3(cat3StrAC("Struct ", &h.name, " has no field "), n, String::new())); }; };
+    if hasDupStrings(initNames) { return fail(s, cat3StrAC("Struct ", &h.name, " literal repeats a field")); };
     effBase = base;
     hasUpdBind = false;
     updAssign = 0;
     if hasBase {
         allGiven = true;
         for d in h.declared { if !containsName(initNames, d) { allGiven = false; }; };
-        if allGiven { return fail(s, cat3(String::fromStr("Struct "), &h.name, String::fromStr(" literal gives every field, so ..base copies nothing"))); };
+        if allGiven { return fail(s, cat3StrAC("Struct ", &h.name, " literal gives every field, so ..base copies nothing")); };
         if size(exprVarName(&s, base).bytes) = 0 {
             updName = catStrS("$upd", String::fromInt(s.pos));
             un = putName(s, &updName); Res { st: unSt, out: unOk } = un;
@@ -3351,7 +3370,7 @@ fn structFieldsExpr(sourceText: &lex::LexedSource, st: St, h: LitOut) -> Res<Int
         idx = indexOfName(initNames, field);
         if idx >= 0 { args.push(get(initVals, idx)); }
         else {
-            if !hasBase { return fail(s, cat3(cat3(String::fromStr("Struct "), &h.name, String::fromStr(" literal lacks field ")), field, String::new())); };
+            if !hasBase { return fail(s, cat3(cat3StrAC("Struct ", &h.name, " literal lacks field "), field, String::new())); };
             fv = fieldFromExpr(s, &h.name, effBase, field); Res { st: resultPartsfvState, out: resultPartsfvOk } = fv;
             if resultPartsfvOk is Option::None { return Res<Int> { st: resultPartsfvState, out: resultPartsfvOk }; };
             resultPartsfvValue = (resultPartsfvOk as Option::Some).value;
@@ -3391,7 +3410,7 @@ fn hasDupStrings(xs: &List<String>) -> Bool ~ {
     };
     return false;
 };
-fn stmtNode(st: St, node: AstStatement) -> Res<Int> ~ { return emit(st, AstNode::Statement { value: node }); };
+fn stmtNode(st: St, node: AstStatement) -> Res<Int> ~ { return emitStmt(st, node); };
 fn hasTextPrefix(text: &String, prefix: &String) -> Bool ~ {
     if size(prefix.bytes) > size(text.bytes) { return false; };
     i = 0;
@@ -3478,13 +3497,13 @@ fn withMintedTraits(st: &St, body: &List<Int>) -> List<Int> ~ {
 fn parseSegment(sourceText: &lex::LexedSource, state: St, isFile: Bool) -> Res<List<Int>> ~ {
     if !isFile {
         frag = statementBlock(sourceText, state); Res { st: resultPartsfragState, out: resultPartsfragOk } = frag;
-        if resultPartsfragOk is Option::None { return Res<List<Int>> { st: resultPartsfragState, out: Option::None }; };
+        if resultPartsfragOk is Option::None { return noneInts(resultPartsfragState); };
         resultPartsfragValue = (resultPartsfragOk as Option::Some).value;
         out = withMintedTraits(&resultPartsfragState, &resultPartsfragValue);
         return Res<List<Int>> { st: resultPartsfragState, out: Option::Some { value: out } };
     };
     head = fileHead(sourceText, state); Res { st: resultPartsheadState, out: resultPartsheadOk } = head;
-    if resultPartsheadOk is Option::None { return Res<List<Int>> { st: resultPartsheadState, out: Option::None }; };
+    if resultPartsheadOk is Option::None { return noneInts(resultPartsheadState); };
     resultPartsheadValue = (resultPartsheadOk as Option::Some).value;
     body = statementBlock(sourceText, resultPartsheadState); Res { st: resultPartsbodyState, out: resultPartsbodyOk } = body;
     if resultPartsbodyOk is Option::None { return Res<List<Int>> { st: resultPartsbodyState, out: resultPartsbodyOk }; };
@@ -3695,7 +3714,7 @@ fn metadataEnumHeaderAt(sourceText: &lex::LexedSource, pos: Int) -> Parsed<List<
         variant = parseVariableAt(sourceText, p);
         if variant.out is Option::None { return Parsed<List<String>> { out: Option::None, pos: variant.pos }; };
         variantName = (variant.out as Option::Some).value;
-        names.push(cat3(&ownerName, String::fromStr("::"), &variantName));
+        names.push(cat3Str(&ownerName, "::", &variantName));
         p = variant.pos;
         if lex::sameTokenKind(lex::tokKindAt(sourceText, p), lex::TokenKind::LBrace) {
             nextP = scanMetadataGroupPos(sourceText, p);
@@ -3761,7 +3780,7 @@ fn fileErrorText(input: &lex::LexedSource, st: &St) -> String ~ {
     lc = lex::lineColAtByte(input, bytePos);
     reason = clone(st.err);
     if size(reason.bytes) = 0 { reason = String::fromStr("parse error"); };
-    msg = cat3(cat3(String::fromStr("line "), String::fromInt(get(lc, 0)), String::fromStr(":")), String::fromInt(get(lc, 1)), String::fromStr(": "));
+    msg = cat3StrC(cat3StrAC("line ", String::fromInt(get(lc, 0)), ":"), String::fromInt(get(lc, 1)), ": ");
     return catStrings(msg, reason);
 };
 // A whole file parsed: its imports, the declarations it leaves and its syntax, or the parser's diagnostic
@@ -3810,7 +3829,7 @@ fn declsStatementBlock(sourceText: &lex::LexedSource, st: St) -> Res<List<Int>> 
             } else {
                 tail = scanMetadataTail(sourceText, s, false);
                 Res { st: tailState, out: tailOk } = tail;
-                if tailOk is Option::None { return Res<List<Int>> { st: tailState, out: Option::None }; };
+                if tailOk is Option::None { return noneInts(tailState); };
                 s = tailState;
             };
             if atKind(sourceText, s, lex::TokenKind::Semi) {
