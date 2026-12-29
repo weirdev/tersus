@@ -1,0 +1,551 @@
+CASE testAsyncTempBorrows / positive / direct submitChunk-style field borrows and moved Drop clones in while loop
+KIND run-eq
+EXPECT 18
+s2s1S11s2s1S22
+33
+
+SOURCE 2267
+import std::arc { Arc };
+import std::task::task { Poll, Waker, Context };
+import std::future::future { pollOnce };
+
+struct Handle { id: Int };
+impl Drop for Handle {
+    fn drop(self: Self) -> Int {
+        writeByte(115u8); // 's'
+        if self.id = 1 { writeByte(49u8); }
+        else if self.id = 2 { writeByte(50u8); }
+        else { writeByte(57u8); };
+        return 0;
+    };
+};
+
+struct Shared { id: Int };
+impl Shared {
+    fn share(self: &Self) -> Handle { return Handle { id: self.id }; };
+};
+
+struct Stepper { rem: Int, val: Int };
+impl Future for Stepper {
+    type Output = Int;
+    fn poll(self: &mut Self, cx: &mut Context) -> Poll<Int> [{ }] [{ }] {
+        if (*self).rem > 0 {
+            (*self).rem = (*self).rem - 1;
+            d = cx.wakeByRef();
+            return Poll::Pending;
+        };
+        return Poll::Ready { value: (*self).val };
+    };
+};
+
+fn submit(pool: &Int, a: Handle, b: Handle, n: Int, slot: &Arc<Int>, extra: Option<Int>) -> Stepper {
+    base = *pool +| *(*slot) +| a.id +| b.id +| n;
+    return Stepper { rem: 1, val: base };
+};
+
+struct Lane {
+    pool: Arc<Int>,
+    handle: Arc<Int>,
+    src: Shared,
+    dst: Shared,
+};
+
+impl Lane {
+    async fn copyLoop(self: Self) -> Int ~ {
+        acc = 0;
+        i = 0;
+        while i < 2 [{ affirm i >= 0; }] ~ {
+            got = await submit(&*self.pool, self.src.share(), self.dst.share(), i *| 11, &self.handle, Option::None);
+            writeByte(83u8); // 'S'
+            if got = 11 { writeByte(49u8); writeByte(49u8); }
+            else if got = 22 { writeByte(50u8); writeByte(50u8); }
+            else { writeByte(63u8); };
+            acc = acc +| got;
+            i = i +| 1;
+        };
+        return acc;
+    };
+};
+
+lane = Lane {
+    pool: Arc::new(3),
+    handle: Arc::new(5),
+    src: Shared { id: 1 },
+    dst: Shared { id: 2 },
+};
+// Moved Handle temporaries drop synchronously inside submit BEFORE Poll::Pending!
+cx = Context::fromWaker(Waker::noop());
+f = lane.copyLoop();
+p1 = pollOnce(&mut f, &mut cx);
+if !(p1 is Poll::Pending) { return 0 - 1; };
+p2 = pollOnce(&mut f, &mut cx);
+if !(p2 is Poll::Pending) { return 0 - 2; };
+p3 = pollOnce(&mut f, &mut cx);
+if !(p3 is Poll::Ready) { return 0 - 3; };
+writeByte(10u8);
+return (p3 as Poll::Ready).value;
+
+END
+
+CASE testAsyncTempBorrows / positive / RefCell temporary borrow released before Pending suspension
+KIND run-eq
+EXPECT 3
+49
+
+SOURCE 1419
+import std::arc { Arc };
+import std::cell::cell { RefCell };
+import std::task::task { Poll, Waker, Context };
+import std::future::future { pollOnce };
+
+struct Stepper { rem: Int, val: Int };
+impl Future for Stepper {
+    type Output = Int;
+    fn poll(self: &mut Self, cx: &mut Context) -> Poll<Int> [{ }] [{ }] {
+        if (*self).rem > 0 {
+            (*self).rem = (*self).rem - 1;
+            d = cx.wakeByRef();
+            return Poll::Pending;
+        };
+        return Poll::Ready { value: (*self).val };
+    };
+};
+
+fn fromRef(r: &Int) -> Stepper {
+    return Stepper { rem: 1, val: *r };
+};
+
+async fn readTempArc(c: Arc<RefCell<Int>>) -> Int ~ {
+    v1 = await fromRef(&*(*c).borrow());
+    v2 = await fromRef(&*(*c).borrow());
+    return v1 +| v2;
+};
+
+c = Arc::new(RefCell::new(7));
+c2 = c.clone();
+cx = Context::fromWaker(Waker::noop());
+f = readTempArc(c);
+p1 = pollOnce(&mut f, &mut cx);
+if !(p1 is Poll::Pending) { return 0 - 1; };
+// Temporary Ref guard from (*c).borrow() MUST already be dropped before Poll::Pending,
+// so tryWithBorrowMut succeeds and updates the value for the second await!
+r = (*c2).tryWithBorrowMut(fn(self, x: &mut Int) -> Int { *x = 42; return 1; });
+if !(r is Result::Ok) { return 0 - 2; };
+p2 = pollOnce(&mut f, &mut cx);
+if !(p2 is Poll::Pending) { return 0 - 3; };
+p3 = pollOnce(&mut f, &mut cx);
+if !(p3 is Poll::Ready) { return 0 - 4; };
+return (p3 as Poll::Ready).value;
+
+END
+
+CASE testAsyncTempBorrows / positive / RefCell borrowMut and block-expr inside await release before suspension
+KIND run-eq
+EXPECT 3
+31
+
+SOURCE 1701
+import std::arc { Arc };
+import std::cell::cell { RefCell };
+import std::task::task { Poll, Waker, Context };
+import std::future::future { pollOnce };
+
+struct Stepper { rem: Int, val: Int };
+impl Future for Stepper {
+    type Output = Int;
+    fn poll(self: &mut Self, cx: &mut Context) -> Poll<Int> [{ }] [{ }] {
+        if (*self).rem > 0 {
+            (*self).rem = (*self).rem - 1;
+            d = cx.wakeByRef();
+            return Poll::Pending;
+        };
+        return Poll::Ready { value: (*self).val };
+    };
+};
+
+fn bumpAndMake(r: &mut Int) -> Stepper writes(r) {
+    *r = *r +| 3;
+    return Stepper { rem: 1, val: *r };
+};
+
+async fn mutateBeforeAwait(c: Arc<RefCell<Int>>) -> Int ~ {
+    v1 = await ({
+        g1 = (*c).borrowMut();
+        bumpAndMake(g1.getMut())
+    });
+    v2 = await ({
+        g2 = (*c).borrowMut();
+        nv = *g2 +| 5;
+        old = g2.replace(nv);
+        Stepper { rem: 1, val: nv }
+    });
+    return v1 +| v2;
+};
+
+c = Arc::new(RefCell::new(10));
+c2 = c.clone();
+cx = Context::fromWaker(Waker::noop());
+f = mutateBeforeAwait(c);
+p1 = pollOnce(&mut f, &mut cx);
+if !(p1 is Poll::Pending) { return 0 - 1; };
+// BorrowMut temporary MUST be released while suspended: read borrow succeeds and sees 13!
+rb1 = (*c2).tryWithBorrow(fn(self, x: &Int) -> Int => *x);
+if !(rb1 is Result::Ok) || (rb1 as Result::Ok).value != 13 { return 0 - 2; };
+p2 = pollOnce(&mut f, &mut cx);
+if !(p2 is Poll::Pending) { return 0 - 4; };
+rb2 = (*c2).tryWithBorrow(fn(self, x: &Int) -> Int => *x);
+if !(rb2 is Result::Ok) || (rb2 as Result::Ok).value != 18 { return 0 - 5; };
+p3 = pollOnce(&mut f, &mut cx);
+if !(p3 is Poll::Ready) { return 0 - 7; };
+return (p3 as Poll::Ready).value;
+
+END
+
+CASE testAsyncTempBorrows / positive / multiple RefCell borrows, conditional branch, and owned temp RefCell in await
+KIND run-eq
+EXPECT 3
+29
+
+SOURCE 1078
+import std::cell::cell { RefCell };
+import std::async::block { blockOn };
+import std::task::task { Poll, Context };
+
+struct Stepper { rem: Int, val: Int };
+impl Future for Stepper {
+    type Output = Int;
+    fn poll(self: &mut Self, cx: &mut Context) -> Poll<Int> [{ }] [{ }] {
+        if (*self).rem > 0 {
+            (*self).rem = (*self).rem - 1;
+            d = cx.wakeByRef();
+            return Poll::Pending;
+        };
+        return Poll::Ready { value: (*self).val };
+    };
+};
+
+struct Pair {
+    a: RefCell<Int>,
+    b: RefCell<Int>,
+};
+
+fn addTwo(x: &Int, y: &Int) -> Stepper { return Stepper { rem: 1, val: *x +| *y }; };
+fn fromOne(x: &Int) -> Stepper { return Stepper { rem: 1, val: *x }; };
+
+async fn multiAndBranch(p: Pair, flag: Bool) -> Int ~ {
+    v1 = await addTwo(&*p.a.borrow(), &*p.b.borrow());
+    v2 = await (if flag { fromOne(&*p.a.borrow()) } else { fromOne(&*p.b.borrow()) });
+    v3 = await fromOne(&*RefCell::new(11).borrow());
+    return v1 +| v2 +| v3;
+};
+
+return blockOn(multiAndBranch(Pair { a: RefCell::new(5), b: RefCell::new(8) }, true));
+
+END
+
+CASE testAsyncTempBorrows / drop-order / non-ref Drop temp preserved across await while BorrowGuard ends LIFO before suspension
+KIND run-eq
+EXPECT 24
+AFSPB1
+AT2SPB
+AabSPB1
+0
+
+SOURCE 3064
+import std::task::task { Poll, Waker, Context };
+import std::future::future { pollOnce };
+
+struct Guard { id: Int };
+impl Drop for Guard {
+    fn drop(self: Self) -> Int {
+        if self.id = 1 { writeByte(49u8); }
+        else if self.id = 2 { writeByte(50u8); }
+        else { writeByte(57u8); };
+        return 0;
+    };
+};
+
+struct BorrowGuard<'a> {
+    tag: Int,
+    r: &'a Int,
+};
+impl<'a> Drop for BorrowGuard<'a> {
+    fn drop(self: Self) -> Int {
+        if self.tag = 1 { writeByte(98u8); } // 'b'
+        else { writeByte(97u8); };           // 'a'
+        return 0;
+    };
+};
+impl<'a> BorrowGuard<'a> {
+    fn val(self: &Self) -> Int { return *(*self).r; };
+};
+
+fn makeBorrowGuard<'a>(tag: Int, r: &'a Int) -> BorrowGuard<'a> from r {
+    return BorrowGuard { tag: tag, r: &*r };
+};
+
+struct Stepper { rem: Int, val: Int };
+impl Future for Stepper {
+    type Output = Int;
+    fn poll(self: &mut Self, cx: &mut Context) -> Poll<Int> [{ }] [{ }] {
+        if (*self).rem > 0 {
+            (*self).rem = (*self).rem - 1;
+            d = cx.wakeByRef();
+            return Poll::Pending;
+        };
+        writeByte(80u8); // 'P'
+        return Poll::Ready { value: (*self).val };
+    };
+};
+
+impl Guard {
+    fn makeFut(self: &Self, rem: Int) -> Stepper {
+        writeByte(70u8); // 'F'
+        return Stepper { rem: rem, val: self.id };
+    };
+
+    fn combineMixed(self: &Self, x: Int, y: Int) -> Stepper {
+        return Stepper { rem: 1, val: self.id +| x +| y };
+    };
+};
+
+fn makeGuard(id: Int) -> Guard { return Guard { id: id }; };
+
+fn takeGuard(g: Guard, rem: Int) -> Stepper {
+    writeByte(84u8); // 'T'
+    return Stepper { rem: rem, val: g.id };
+};
+
+// 1. Non-ref Drop temp Guard(1) MUST NOT drop early: drops AFTER B ('AFSPB1')!
+async fn caseNonRefGuard() -> Int ~ {
+    writeByte(65u8); // 'A'
+    v = await makeGuard(1).makeFut(1);
+    writeByte(66u8); // 'B'
+    return v;
+};
+
+// 2. Moved Drop temp Guard(2) drops inside callee BEFORE S ('AT2SPB')!
+async fn caseMovedGuard() -> Int ~ {
+    writeByte(65u8); // 'A'
+    v = await takeGuard(makeGuard(2), 1);
+    writeByte(66u8); // 'B'
+    return v;
+};
+
+// 3. Mixed: Guard(1) created first, BorrowGuard('b', tag=1) second, BorrowGuard('a', tag=2) third ->
+//    BOTH BorrowGuards drop in LIFO order ('a' then 'b') BEFORE S, while non-ref Guard(1) stays
+//    alive across await and drops AFTER B ('AabSPB1')!
+async fn caseMixedGuards() -> Int ~ {
+    x = 10;
+    y = 20;
+    writeByte(65u8); // 'A'
+    v = await makeGuard(1).combineMixed(makeBorrowGuard(1, &x).val(), makeBorrowGuard(2, &y).val());
+    writeByte(66u8); // 'B'
+    return v;
+};
+
+cx = Context::fromWaker(Waker::noop());
+f1 = caseNonRefGuard();
+p1 = pollOnce(&mut f1, &mut cx);
+writeByte(83u8); // 'S'
+p2 = pollOnce(&mut f1, &mut cx);
+writeByte(10u8);
+
+f2 = caseMovedGuard();
+q1 = pollOnce(&mut f2, &mut cx);
+writeByte(83u8); // 'S'
+q2 = pollOnce(&mut f2, &mut cx);
+writeByte(10u8);
+
+f3 = caseMixedGuards();
+r1 = pollOnce(&mut f3, &mut cx);
+writeByte(83u8); // 'S'
+r2 = pollOnce(&mut f3, &mut cx);
+writeByte(10u8);
+return 0;
+
+END
+
+CASE testAsyncTempBorrows / negative / Future genuinely borrowing local field across await is rejected
+KIND check-fail
+EXPECT 11
+is borrowed
+SOURCE 604
+import std::task::task { Poll, Context };
+import std::async::block { blockOn };
+
+struct BorrowFut<'a> {
+    r: &'a Int,
+};
+impl<'a> Future for BorrowFut<'a> {
+    type Output = Int;
+    fn poll(self: &mut Self, cx: &mut Context) -> Poll<Int> writes(self) {
+        return Poll::Ready { value: *(*self).r };
+    };
+};
+
+fn makeBorrowFut<'a>(r: &'a Int) -> BorrowFut<'a> from r {
+    return BorrowFut { r: &*r };
+};
+
+struct Pair { x: Int, y: Int };
+
+async fn badBorrowField(p: Pair) -> Int ~ {
+    v = await makeBorrowFut(&p.x);
+    return v +| p.y;
+};
+
+return blockOn(badBorrowField(Pair { x: 1, y: 2 }));
+
+END
+
+CASE testAsyncTempBorrows / negative / Future borrowing Drop guard across await is rejected
+KIND check-fail
+EXPECT 11
+is borrowed
+SOURCE 678
+import std::task::task { Poll, Context };
+import std::async::block { blockOn };
+
+struct Guard { id: Int };
+impl Drop for Guard {
+    fn drop(self: Self) -> Int { return 0; };
+};
+
+struct BorrowFut<'a> {
+    r: &'a Guard,
+};
+impl<'a> Future for BorrowFut<'a> {
+    type Output = Int;
+    fn poll(self: &mut Self, cx: &mut Context) -> Poll<Int> writes(self) {
+        return Poll::Ready { value: (*(*self).r).id };
+    };
+};
+
+fn makeBorrowGuardFut<'a>(g: &'a Guard) -> BorrowFut<'a> from g {
+    return BorrowFut { r: &*g };
+};
+
+async fn badBorrowGuard() -> Int ~ {
+    g = Guard { id: 7 };
+    v = await makeBorrowGuardFut(&g);
+    return v;
+};
+
+return blockOn(badBorrowGuard());
+
+END
+
+CASE testAsyncTempBorrows / negative / self.method() returning borrowed Future with conflicting mutation is rejected
+KIND check-fail
+EXPECT 11
+is borrowed
+SOURCE 673
+import std::task::task { Poll, Context };
+import std::async::block { blockOn };
+
+struct BorrowFut<'a> {
+    r: &'a Int,
+};
+impl<'a> Future for BorrowFut<'a> {
+    type Output = Int;
+    fn poll(self: &mut Self, cx: &mut Context) -> Poll<Int> writes(self) {
+        return Poll::Ready { value: *(*self).r };
+    };
+};
+
+struct S { x: Int };
+impl S {
+    fn borrowSelf<'a>(self: &'a Self) -> BorrowFut<'a> from self {
+        return BorrowFut { r: &(*self).x };
+    };
+
+    async fn badMethodBorrow(self: Self) -> Int ~ {
+        fut = self.borrowSelf();
+        self.x = 99;
+        v = await fut;
+        return v;
+    };
+};
+
+return blockOn((S { x: 1 }).badMethodBorrow());
+
+END
+
+CASE testAsyncTempBorrows / negative / named RefCell guard held across await is still rejected
+KIND check-fail
+EXPECT 18
+c is borrowed by g
+SOURCE 272
+import std::cell::cell { RefCell };
+import std::async::block { blockOn };
+import std::future::future { ready };
+
+async fn badNamedGuard() -> Int ~ {
+    c = RefCell::new(1);
+    g = c.borrowMut();
+    x = await ready(2);
+    return x;
+};
+
+return blockOn(badNamedGuard());
+
+END
+
+CASE testAsyncTempBorrows / negative / field borrow live across nested inner await is rejected
+KIND check-fail
+EXPECT 47
+of a local variable cannot be held across await
+SOURCE 443
+import std::arc { Arc };
+import std::async::block { blockOn };
+import std::future::future { Ready, ready };
+
+struct Lane { pool: Arc<Int>, handle: Arc<Int> };
+fn submit(p: &Int, n: Int) -> Ready<Int> { return ready(*p +| n); };
+
+async fn badNestedAwait(self: Lane) -> Int ~ {
+    v = await submit(&*self.pool, await submit(&*self.handle, 1));
+    return v;
+};
+
+return blockOn(badNestedAwait(Lane { pool: Arc::new(10), handle: Arc::new(5) }));
+
+END
+
+CASE testAsyncTempBorrows / negative / generic F Future is fail-closed and does not early-end RefCell temp borrow
+KIND check-fail
+EXPECT 11
+is borrowed
+SOURCE 364
+import std::cell::cell { RefCell };
+import std::async::block { blockOn };
+import std::future::future { Ready, ready };
+
+async fn badGenericFut<F: Future<Output = Int>, Mk: Fn(self, &Int) -> F>(mk: Mk) -> Int ~ {
+    c = RefCell::new(7);
+    v = await mk(&*c.borrow());
+    return v;
+};
+
+return blockOn(badGenericFut(fn(self, r: &Int) -> Ready<Int> => ready(*r)));
+
+END
+
+CASE testAsyncTempBorrows / negative / ScopeEnd rejects heap local leaving scope while borrowed by live outer ref
+KIND check-fail
+EXPECT 34
+x leaves scope while borrowed by r
+SOURCE 153
+fn badIfEscape() -> Int {
+    z = 0;
+    r = &z;
+    if true {
+        x = Box::new(42);
+        r = &*x;
+    };
+    return *r;
+};
+return badIfEscape();
+
+END

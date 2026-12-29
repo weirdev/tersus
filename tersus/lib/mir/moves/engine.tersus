@@ -1544,6 +1544,78 @@ fn narrowRebindLoans(fnInfo: &FnInfo, st: &mut MoveState, d: Int) -> Int ~ {
     };
     return 0;
 };
+fn scopeEndLocalIsGhost(mp: &MoveProgram, fnInfo: &FnInfo, l: Int) -> Bool ~ {
+    li = fnInfo.locals.lookupIndex(&l);
+    if li >= 0 {
+        lInfo = fnInfo.locals.valueRefAt(li);
+        if (*lInfo).kind = LocalKind::Ghost || isGhostType(mp, &(*lInfo).ty) { return true; };
+    };
+    return false;
+};
+
+fn scopeEndNeedsRuntimeDrop(
+    mp: &MoveProgram,
+    cache: &MoveCache,
+    fnInfo: &FnInfo,
+    cx0: &FnCx,
+    st: &MoveState,
+    rootSe: Int
+) -> Bool ~ {
+    if rootSe <= 0 || HashSet::contains(&cx0.lent, &rootSe) || intListContains(&fnInfo.params, rootSe) { return false; };
+    if scopeEndLocalIsGhost(mp, fnInfo, rootSe) { return false; };
+    rTySe = localTypeOf(fnInfo, rootSe);
+    if !(ownsHeap(mp, &rTySe) || cachedHoldsDrop(mp, cache, &cx0.drops, &rTySe)) { return false; };
+    wp = Place { root: rootSe, steps: [] };
+    wk = placeKey(&wp);
+    if (*st).moved.contains(&wk) { return false; };
+    return true;
+};
+
+fn checkScopeEndLiveBorrows(
+    mp: &MoveProgram,
+    cache: &MoveCache,
+    fnInfo: &FnInfo,
+    cx0: &FnCx,
+    liveAfterSe: &HashSet<Int>,
+    pos: &Pos,
+    st: &MoveState,
+    seLocs: &List<Int>,
+    errs: &mut List<String>
+) -> Int writes(errs) ~ {
+    for liSe in 0..(*st).loans.size() {
+        if liSe < (*st).loans.size() {
+            lEnt = (*st).loans.entryRef(liSe);
+            uSe = (*lEnt).key;
+            rootSe = (*lEnt).value.place.root;
+            if uSe != rootSe && liveAfterSe.contains(&uSe) && !intListContains(seLocs, uSe) && !(*st).mayLiveDrop.contains(&uSe)
+                && !scopeEndLocalIsGhost(mp, fnInfo, uSe)
+                && intListContains(seLocs, rootSe) && scopeEndNeedsRuntimeDrop(mp, cache, fnInfo, cx0, st, rootSe)
+            {
+                txtLb = describeLocal(fnInfo, rootSe).concatStr(" leaves scope while borrowed by ").concat(describeLocal(fnInfo, uSe));
+                (*errs).push(message(fnInfo, pos, &txtLb));
+            };
+        };
+    };
+    for eiSe in 0..(*st).extraLoans.size() {
+        if eiSe < (*st).extraLoans.size() {
+            eEnt = (*st).extraLoans.entryRef(eiSe);
+            uSe = (*eEnt).key;
+            if liveAfterSe.contains(&uSe) && !intListContains(seLocs, uSe) && !(*st).mayLiveDrop.contains(&uSe)
+                && !scopeEndLocalIsGhost(mp, fnInfo, uSe)
+            {
+                for pEl in &(*eEnt).value {
+                    rootSe = pEl.root;
+                    if uSe != rootSe && intListContains(seLocs, rootSe) && scopeEndNeedsRuntimeDrop(mp, cache, fnInfo, cx0, st, rootSe) {
+                        txtLb = describeLocal(fnInfo, rootSe).concatStr(" leaves scope while borrowed by ").concat(describeLocal(fnInfo, uSe));
+                        (*errs).push(message(fnInfo, pos, &txtLb));
+                    };
+                };
+            };
+        };
+    };
+    return 0;
+};
+
 fn runBlock(
     mp: &MoveProgram,
     cache: &MoveCache,
@@ -1642,6 +1714,7 @@ fn runBlock(
                     dUpd = updatePlace(mp, cache, fnInfo, cx0, &effLiveU, &pos, collectErrs, &mut *st, &mut *errs, root, &pr.steps, row, pr.next);
                 };
             } else if wordIs(row, 0, "scopeend") {
+                seGuard = integerAt(row, 1).unwrapOr(0 - 1);
                 seN = integerAt(row, 2).unwrapOr(0);
                 let seLocs: List<Int> = [];
                 if seN > 0 {
@@ -1651,26 +1724,28 @@ fn runBlock(
                         };
                     };
                 };
-                if collectErrs && (*st).mayLiveDrop.size() > 0 && size(&seLocs) > 0 {
-                    // Check LIFO drop order within this scope exit: locals leaving scope are dropped
-                    // in descending local-id order (drops.tersus), so a live Drop local `w` staying alive
-                    // or dropping after `h` must not borrow `h` if `h` is dropped here before `w`.
-                    for seH in &seLocs {
-                        if seH >= 0 && seH != 0 && !HashSet::contains(&cx0.lent, &seH) && !intListContains(&fnInfo.params, seH) {
-                            hTySe = localTypeOf(fnInfo, seH);
-                            if ownsHeap(mp, &hTySe) || cachedHoldsDrop(mp, cache, &cx0.drops, &hTySe) {
-                                for wi in 0..(*st).mayLiveDrop.size() {
-                                    if wi < (*st).mayLiveDrop.size() {
-                                        wSe = *(*st).mayLiveDrop.elementRef(wi);
-                                        wLeaves = intListContains(&seLocs, wSe);
-                                        if wSe != seH && (!wLeaves || seH > wSe) {
-                                            for pSe in loansOfState(&*st, wSe) {
-                                                if pSe.root = seH {
-                                                    txtSe = describeLocal(fnInfo, seH).concatStr(" is declared after ").concat(describeLocal(fnInfo, wSe))
-                                                        .concatStr(", so it would be dropped before ").concat(describeLocal(fnInfo, wSe))
-                                                        .concatStr("'s destructor runs while borrowed: declare it earlier or dispose of ")
-                                                        .concat(describeLocal(fnInfo, wSe)).concatStr(" first");
-                                                    (*errs).push(message(fnInfo, &pos, &txtSe));
+                if collectErrs && seGuard >= 0 - 1 && size(&seLocs) > 0 {
+                    if (*st).mayLiveDrop.size() > 0 {
+                        // Check LIFO drop order within this scope exit: locals leaving scope are dropped
+                        // in descending local-id order (drops.tersus), so a live Drop local `w` staying alive
+                        // or dropping after `h` must not borrow `h` if `h` is dropped here before `w`.
+                        for seH in &seLocs {
+                            if seH >= 0 && seH != 0 && !HashSet::contains(&cx0.lent, &seH) && !intListContains(&fnInfo.params, seH) {
+                                hTySe = localTypeOf(fnInfo, seH);
+                                if ownsHeap(mp, &hTySe) || cachedHoldsDrop(mp, cache, &cx0.drops, &hTySe) {
+                                    for wi in 0..(*st).mayLiveDrop.size() {
+                                        if wi < (*st).mayLiveDrop.size() {
+                                            wSe = *(*st).mayLiveDrop.elementRef(wi);
+                                            wLeaves = intListContains(&seLocs, wSe);
+                                            if wSe != seH && (!wLeaves || seH > wSe) {
+                                                for pSe in loansOfState(&*st, wSe) {
+                                                    if pSe.root = seH {
+                                                        txtSe = describeLocal(fnInfo, seH).concatStr(" is declared after ").concat(describeLocal(fnInfo, wSe))
+                                                            .concatStr(", so it would be dropped before ").concat(describeLocal(fnInfo, wSe))
+                                                            .concatStr("'s destructor runs while borrowed: declare it earlier or dispose of ")
+                                                            .concat(describeLocal(fnInfo, wSe)).concatStr(" first");
+                                                        (*errs).push(message(fnInfo, &pos, &txtSe));
+                                                    };
                                                 };
                                             };
                                         };
@@ -1679,9 +1754,18 @@ fn runBlock(
                             };
                         };
                     };
+                    if (*st).loans.size() > 0 || (*st).extraLoans.size() > 0 {
+                        if i < size(&liveInfo.afters) {
+                            dLb1 = checkScopeEndLiveBorrows(mp, cache, fnInfo, cx0, get(&liveInfo.afters, i), &pos, &*st, &seLocs, errs);
+                        } else {
+                            dLb2 = checkScopeEndLiveBorrows(mp, cache, fnInfo, cx0, &liveInfo.liveOut, &pos, &*st, &seLocs, errs);
+                        };
+                    };
                 };
-                for seL in &seLocs {
-                    (*st).mayLiveDrop.remove(&seL);
+                if seGuard >= 0 - 1 {
+                    for seL in &seLocs {
+                        (*st).mayLiveDrop.remove(&seL);
+                    };
                 };
             } else if wordIs(row, 0, "peek") {
                 pendingRebindDest = 0 - 1;
