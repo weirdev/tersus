@@ -14,6 +14,7 @@ import data::codec::codec {
 
 import elaborate::builtins { substitute, substituteIn };
 import elaborate::check { mentionsParameter };
+import elaborate::quantproof { QuantOutcome, proveQuantBoundWith, quantOutcomeErr };
 import elaborate::records {
     codecLifetime,
     codecLifetimeAt,
@@ -97,6 +98,7 @@ import elaborate::state {
     isStaticRefTy,
     lScoped,
     takeTeTypes,
+    genericSubstKeys,
     hasAnyRequirements,
     typeErrorStr,
     cat3S,
@@ -104,7 +106,7 @@ import elaborate::state {
     typeErrorStrS,
     typeErrorSStr,
     typeErrorCat
-, failStr , catStr2S };
+, failStr , catStr2S , namedTyIn , addTyIn };
 import elaborate::traits { checkBound, checkGenericConstEqs };
 
 fn substSelfNamed(st: St, selfTy: Int, t: Int) -> St ~ {
@@ -195,7 +197,7 @@ fn checkGatWhereOutlives(st: St, projLabel: &String, whNode: Int, selfTy: Int, t
                 st = substSelfNamed(st, selfTy, st.ty);
                 tyI = st.ty;
                 if st.hasProjections {
-                    st = normalizeTy(st, tyI);
+                    stTyTmp = normalizeTyIn(&mut st, tyI); st.ty = stTyTmp;
                     if st.status != 0 { return st; };
                     tyI = st.ty;
                 };
@@ -267,7 +269,7 @@ fn checkProjGatArgsAndWhere(st: St, px: &Ty, trName: &String, alreadyNormalized:
                         };
                         normArgR = argIdR;
                         if !alreadyNormalized {
-                            st = normalizeTy(st, argIdR);
+                            stTyTmp = normalizeTyIn(&mut st, argIdR); st.ty = stTyTmp;
                             if st.status != 0 { return st; };
                             normArgR = st.ty;
                         };
@@ -422,10 +424,10 @@ fn checkGenericOutlives(st: St, instName: &String, g: &Generic, args: &List<Int>
                 lhsL = codecLifetimeAt(&st.nodes, lo.lhs);
                 rhsL = codecLifetimeAt(&st.nodes, lo.rhs);
                 lhsT2 = codecLifetime(&mut st, &lhsL);
-                st = substitute(st, lhsT2, &sizeNames, &sizeVals, &typeNames, &typeVals);
+                stTyTmp = substituteIn(&mut st, lhsT2, &sizeNames, &sizeVals, &typeNames, &typeVals); st.ty = stTyTmp;
                 lhsI = resolve(&st, st.ty);
                 rhsT2 = codecLifetime(&mut st, &rhsL);
-                st = substitute(st, rhsT2, &sizeNames, &sizeVals, &typeNames, &typeVals);
+                stTyTmp = substituteIn(&mut st, rhsT2, &sizeNames, &sizeVals, &typeNames, &typeVals); st.ty = stTyTmp;
                 rhsI = resolve(&st, st.ty);
                 if kindOf(&st, lhsI) = TyKind::LifetimeVar || kindOf(&st, rhsI) = TyKind::LifetimeVar {
                     st.pendingLtOutlives.push(ConstEq { lhs: lhsI, rhs: rhsI });
@@ -436,16 +438,16 @@ fn checkGenericOutlives(st: St, instName: &String, g: &Generic, args: &List<Int>
                 to = wp as AstWherePred::TypeOutlives;
                 tc = codecTypeAt(&st.nodes, to.ty);
                 tcT2 = fromCodec(&mut st, &tc);
-                st = substitute(st, tcT2, &sizeNames, &sizeVals, &typeNames, &typeVals);
+                stTyTmp = substituteIn(&mut st, tcT2, &sizeNames, &sizeVals, &typeNames, &typeVals); st.ty = stTyTmp;
                 tyI = st.ty;
                 if st.hasProjections {
-                    st = normalizeTy(st, tyI);
+                    stTyTmp = normalizeTyIn(&mut st, tyI); st.ty = stTyTmp;
                     if st.status != 0 { return st; };
                     tyI = st.ty;
                 };
                 ltC = codecLifetimeAt(&st.nodes, to.lt);
                 ltT2 = codecLifetime(&mut st, &ltC);
-                st = substitute(st, ltT2, &sizeNames, &sizeVals, &typeNames, &typeVals);
+                stTyTmp = substituteIn(&mut st, ltT2, &sizeNames, &sizeVals, &typeNames, &typeVals); st.ty = stTyTmp;
                 ltI = resolve(&st, st.ty);
                 if tyContainsVar(&st, tyI) || kindOf(&st, ltI) = TyKind::LifetimeVar {
                     st.pendingTyOutlives.push(TypeOutlivesBound { ty: tyI, lt: ltI });
@@ -459,9 +461,6 @@ fn checkGenericOutlives(st: St, instName: &String, g: &Generic, args: &List<Int>
 };
 fn checkGenericBounds(st: St, instName: &String, g: &Generic, args: &List<Int>) -> St ~ {
     if !hasAnyRequirements(&g.bounds, &g.projEqs, &g.quantBounds, g.whereNode >= 0) { return st; };
-    if size(&g.quantBounds) > 0 {
-        return typeErrorStrS(st, "generic type ", catSStr(instName, ": higher-ranked lifetime bounds are not yet supported"));
-    };
     let sizeNames: List<String> = [];
     let sizeVals: List<Int> = [];
     let typeNames: List<String> = [];
@@ -477,12 +476,21 @@ fn checkGenericBounds(st: St, instName: &String, g: &Generic, args: &List<Int>) 
         };
         i = i + 1;
     };
+    if size(&g.quantBounds) > 0 {
+        (qK, qV) = genericSubstKeys(&st, &g.params, args);
+        for qb in &g.quantBounds {
+            vo = proveQuantBoundWith(&mut st, qb, &qK, &qV);
+            if !(vo is QuantOutcome::Proved) {
+                return typeError3S(st, instName, ": ", quantOutcomeErr(&vo));
+            };
+        };
+    };
     for b in &g.bounds {
         subj = 0 - 1;
         if isProjOwnerKey(&b.p) {
             pty = findProjTyByKeyCore(&st, &b.p);
             if pty >= 0 {
-                st = substitute(st, pty, &sizeNames, &sizeVals, &typeNames, &typeVals);
+                stTyTmp = substituteIn(&mut st, pty, &sizeNames, &sizeVals, &typeNames, &typeVals); st.ty = stTyTmp;
                 subj = st.ty;
             };
         } else {
@@ -491,7 +499,7 @@ fn checkGenericBounds(st: St, instName: &String, g: &Generic, args: &List<Int>) 
         };
         if subj >= 0 {
             if st.hasProjections {
-                st = normalizeTy(st, subj);
+                stTyTmp = normalizeTyIn(&mut st, subj); st.ty = stTyTmp;
                 if st.status != 0 { return st; };
                 subj = st.ty;
             };
@@ -504,14 +512,14 @@ fn checkGenericBounds(st: St, instName: &String, g: &Generic, args: &List<Int>) 
         };
     };
     for pe in &g.projEqs {
-        st = substitute(st, pe.lhs, &sizeNames, &sizeVals, &typeNames, &typeVals);
+        stTyTmp = substituteIn(&mut st, pe.lhs, &sizeNames, &sizeVals, &typeNames, &typeVals); st.ty = stTyTmp;
         lhsI = st.ty;
-        st = substitute(st, pe.rhs, &sizeNames, &sizeVals, &typeNames, &typeVals);
+        stTyTmp = substituteIn(&mut st, pe.rhs, &sizeNames, &sizeVals, &typeNames, &typeVals); st.ty = stTyTmp;
         rhsI = st.ty;
-        st = normalizeTy(st, lhsI);
+        stTyTmp = normalizeTyIn(&mut st, lhsI); st.ty = stTyTmp;
         if st.status != 0 { return st; };
         lhsN = st.ty;
-        st = normalizeTy(st, rhsI);
+        stTyTmp = normalizeTyIn(&mut st, rhsI); st.ty = stTyTmp;
         if st.status != 0 { return st; };
         rhsN = st.ty;
         if !tyContainsVar(&st, lhsN) && !tyContainsVar(&st, rhsN) {
@@ -595,11 +603,17 @@ fn ensureInstanceAtCore(st: St, t: Int, sourceUse: Bool) -> St ~ {
         if size(&x.args) > 0 {
             cgIdx = st.generics.lookupIndex(&x.name);
             if cgIdx >= 0 {
-                if size(&(*st.generics.valueRefAt(cgIdx)).quantBounds) > 0 {
-                    return typeErrorStrS(st, "generic type ", catSStr(name, ": higher-ranked lifetime bounds are not yet supported"));
+                cg = clone(*st.generics.valueRefAt(cgIdx));
+                if size(&cg.quantBounds) > 0 {
+                    (qK, qV) = genericSubstKeys(&st, &cg.params, &x.args);
+                    for qb in &cg.quantBounds {
+                        vo = proveQuantBoundWith(&mut st, qb, &qK, &qV);
+                        if !(vo is QuantOutcome::Proved) {
+                            return typeError3S(st, name, ": ", quantOutcomeErr(&vo));
+                        };
+                    };
                 };
-                if (*st.generics.valueRefAt(cgIdx)).whereNode >= 0 {
-                    cg = clone(*st.generics.valueRefAt(cgIdx));
+                if cg.whereNode >= 0 {
                     st = checkGenericOutlives(st, &name, &cg, &x.args);
                 };
             };
@@ -689,7 +703,7 @@ fn ensureInstanceAtCore(st: St, t: Int, sourceUse: Bool) -> St ~ {
             if st.hasProjections {
                 let nvf: List<Int> = [];
                 for ft in &normVFields {
-                    st = normalizeTy(st, ft);
+                    stTyTmp = normalizeTyIn(&mut st, ft); st.ty = stTyTmp;
                     if st.status != 0 { return st; };
                     if st.ty != ft { enumFieldsChangedByEq = true; };
                     nvf.push(st.ty);
@@ -769,7 +783,7 @@ fn ensureInstanceAtCore(st: St, t: Int, sourceUse: Bool) -> St ~ {
     if st.hasProjections {
         normFields = [];
         for ft in &fields {
-            st = normalizeTy(st, ft);
+            stTyTmp = normalizeTyIn(&mut st, ft); st.ty = stTyTmp;
             if st.status != 0 { return st; };
             if st.ty != ft { fieldsChangedByEq = true; };
             normFields.push(st.ty);
@@ -1097,7 +1111,7 @@ fn solveInstanceArgs(st: St, params: &List<String>, template: &List<Int>, actual
     for p in params {
         if isTypeName(p) {
             j = indexIn(&bs.typeNames, p);
-            if j >= 0 && j < size(bs.types) { args.push(get(bs.types, j)); } else { st = addTy(st, Ty { kind: TyKind::Param, name: clone(p), args: [], n: 0, flag: false, sizes: [], types: [] }); args.push(st.ty); };
+            if j >= 0 && j < size(bs.types) { args.push(get(bs.types, j)); } else { dInTmp = addTyIn(&mut st, Ty { kind: TyKind::Param, name: clone(p), args: [], n: 0, flag: false, sizes: [], types: [] }); args.push(st.ty); };
         } else if isLifetimeParamName(p) {
             j = indexIn(&bs.sizeNames, p);
             if j >= 0 && j < size(bs.sizes) && get(bs.sizes, j) >= 0 { args.push(get(bs.sizes, j)); }
@@ -1107,7 +1121,7 @@ fn solveInstanceArgs(st: St, params: &List<String>, template: &List<Int>, actual
             if j >= 0 && j < size(bs.types) { args.push(get(bs.types, j)); } else { st = iParam(st, interfaceParamBase(p)); args.push(st.ty); };
         } else {
             j = indexIn(&bs.sizeNames, p);
-            if j >= 0 && j < size(bs.sizes) { args.push(get(bs.sizes, j)); } else { st = addTy(st, Ty { kind: TyKind::SizeParam, name: clone(p), args: [], n: 0, flag: false, sizes: [], types: [] }); args.push(st.ty); };
+            if j >= 0 && j < size(bs.sizes) { args.push(get(bs.sizes, j)); } else { dInTmp = addTyIn(&mut st, Ty { kind: TyKind::SizeParam, name: clone(p), args: [], n: 0, flag: false, sizes: [], types: [] }); args.push(st.ty); };
         };
     };
     stu8 = TE { node: 0 - 1, types: args }; st.te = stu8;
@@ -1187,7 +1201,7 @@ fn instanceTypeWithFields(st: St, base: &String, params: &List<String>, fieldTys
     };
     i = 0;
     while i < size(fieldTys) && i < size(argTys) [{ affirm i >= 0; }] ~ {
-        st = substitute(st, get(fieldTys, i), &sizeNames, &sizes, &typeNames, &types);
+        stTyTmp = substituteIn(&mut st, get(fieldTys, i), &sizeNames, &sizes, &typeNames, &types); st.ty = stTyTmp;
         st = unify(st, st.ty, get(argTys, i));
         i = i + 1;
     };
@@ -1213,7 +1227,7 @@ fn checkConstruct(st: St, ty0: Int, fields: &List<String>, argTys0: &List<Int>) 
             variantSuffix = clone(get(&vparts, 1));
             ownerBase = baseNameOf(get(&vparts, 0)).toString();
             if size(x.args) > 0 {
-                st = namedTy(st, ownerBase, clone(x.args));
+                dInTmp = namedTyIn(&mut st, ownerBase, clone(x.args));
                 ty = st.ty;
             } else {
                 st = instanceTypeForVariant(st, &ownerBase, &variantSuffix, &argTys);
@@ -1225,7 +1239,7 @@ fn checkConstruct(st: St, ty0: Int, fields: &List<String>, argTys0: &List<Int>) 
                     if crV is Option::Some {
                         ciV = (crV as Option::Some).value;
                         if (*ciV).ownerTy >= 0 { ty = (*ciV).ownerTy; }
-                        else { ownV = clone((*ciV).owner); st = namedTy(st, ownV, []); ty = st.ty; };
+                        else { ownV = clone((*ciV).owner); dInTmp = namedTyIn(&mut st, ownV, []); ty = st.ty; };
                     } else {
                         st = ctorInfo(st, &x.name);
                         if st.status != 0 { return st; };
@@ -1299,7 +1313,7 @@ fn readField(st: St, owner: &String, field: &String, structTy: Int) -> St ~ {
         hx = tyAt(st, typed);
         sameOwner = hx.kind = TyKind::Named && (instanceName(st, typed) = clone(owner) || (hx.name = clone(owner) && size(hx.args) = 1 && isRegion(st, get(hx.args, 0))));
         if !sameOwner {
-            st = namedTy(st, clone(owner), []);
+            dInTmp = namedTyIn(&mut st, clone(owner), []);
             st = expect(st, catStrS("base of an update of ", owner), st.ty, typed);
             if st.status != 0 { return st; };
         };
@@ -1562,7 +1576,7 @@ fn checkProjNode(st: St, t: Int, x: &Ty, alreadyNormalized: Bool) -> St ~ {
     nt = t;
     nx = clone(*x);
     if !alreadyNormalized {
-        st = normalizeTy(st, t);
+        stTyTmp = normalizeTyIn(&mut st, t); st.ty = stTyTmp;
         if st.status != 0 { return st; };
         nt = st.ty;
         nx = tyAt(&st, nt);
@@ -2039,7 +2053,7 @@ fn ghostGo(st: St, t0: Int) -> St ~ {
         },
         TyKind::Proj => {
             if !isHiddenAsyncAssocName(&x.name) {
-                st = normalizeTy(st, t);
+                stTyTmp = normalizeTyIn(&mut st, t); st.ty = stTyTmp;
                 if st.status != 0 { st.ok = false; return st; };
                 ntG = st.ty;
                 if kindOf(&st, ntG) != TyKind::Proj { return ghostGo(st, ntG); };
@@ -2259,7 +2273,7 @@ fn refGo(st: St, t0: Int, unknownCanHoldRef: Bool) -> St ~ {
         TyKind::Param | TyKind::Var => { st.ok = unknownCanHoldRef; return st; },
         TyKind::Proj => {
             if st.hasProjections {
-                st = normalizeTy(st, t);
+                stTyTmp = normalizeTyIn(&mut st, t); st.ty = stTyTmp;
                 if st.status != 0 { st.ok = false; return st; };
                 t = st.ty;
                 if kindOf(&st, t) != TyKind::Proj { return refGo(st, t, unknownCanHoldRef); };
@@ -2560,7 +2574,7 @@ fn typeWords(st: St, t0: Int) -> St ~ {
             ownTy = (*ci).ownerTy;
             if ownTy >= 0 { return typeWords(st, ownTy); };
             ownName = clone((*ci).owner);
-            st = namedTy(st, ownName, []);
+            dInTmp = namedTyIn(&mut st, ownName, []);
             return typeWords(st, st.ty);
         };
         stu15 = bigOf(1); st.big = stu15;

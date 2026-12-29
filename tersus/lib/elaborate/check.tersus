@@ -122,7 +122,7 @@ import elaborate::out {
     emitVal,
     emitValNode,
     emitProofNode
-, emitBoundsEnd , emitNoTerm };
+, emitBoundsEnd , emitNoTerm , emitBodyNode , emitBuiltinNode , emitSignatureNode , emitValidationNode };
 import elaborate::patterns {
     checkLetElseStatement,
     checkLetPatternStatement,
@@ -292,6 +292,8 @@ import elaborate::state {
     takeBoundsOut,
     takeProjEqsOut,
     takeConstEqsOut,
+    mkBound,
+    mkBound,
     takeQuantBoundsOut,
     settleLifetimeProjs,
     truncateSizeScope,
@@ -303,7 +305,7 @@ import elaborate::state {
     typeErrorSStr,
     typeErrorCat,
     addTySimple
-, failStr , expectStr , paramTyIn , catStr2S , rParamStr , pushStr };
+, failStr , expectStr , paramTyIn , catStr2S , rParamStr , pushStr , normalizeTyIn , simpleTyIn , lParamIn };
 import elaborate::traitimpls { saveDefEnvSnap, restoreDefEnvSnap };
 import elaborate::traits {
     asyncSpecPredSpec,
@@ -532,7 +534,7 @@ fn declareBoundedFn(st: St, v: Int, nameNode: Int, bsNode: Int, whNode: Int) -> 
         if isLifetimeParamName(s) { lifetimes.push(clone(s)); };
     };
     if size(regName.bytes) > 0 {
-        st = rParam(st, regName);
+        dInTmp = rParamIn(&mut st, regName);
         p9v4 = st.ty; st.currentRegion = p9v4;
     };
     // (a lifetime binder may not reuse the name of an outer/impl lifetime or one of the function's lifetimes)
@@ -709,11 +711,6 @@ fn checkItem(st: St, top: Bool, s: Int) -> St ~ {
             return checkTrait(st, nameText(&st.nodes, td.n), namesText(&st.nodes, td.ps), supRefsW, listItems(&st.nodes, td.fs), listItems(&st.nodes, td.items), td.fnKind, wd.wh);
         };
         if inner is AstStatement::StructDef || inner is AstStatement::EnumDef || inner is AstStatement::GenericEnumDef {
-            st = wherePredsOf(st, wd.wh);
-            if st.status != 0 { return st; };
-            wBounds = takeBoundsOut(&mut st);
-            wEqs = takeProjEqsOut(&mut st);
-            wConstEqs = mem::replace(&mut st.boundsRes.constEqs, []);
             gName = String::new();
             let gParams: List<String> = [];
             if inner is AstStatement::StructDef {
@@ -727,6 +724,17 @@ fn checkItem(st: St, top: Bool, s: Int) -> St ~ {
             } else if inner is AstStatement::EnumDef {
                 gName = nameText(&st.nodes, (inner as AstStatement::EnumDef).n);
             };
+            savedGWhLS = clone(st.lifetimeScope);
+            for gpL in &gParams {
+                if isLifetimeParamName(gpL) && indexIn(&st.lifetimeScope, gpL) < 0 { st.lifetimeScope.push(clone(gpL)); };
+            };
+            st = wherePredsWithQuantOf(st, wd.wh);
+            st.lifetimeScope = savedGWhLS;
+            if st.status != 0 { return st; };
+            wBounds = takeBoundsOut(&mut st);
+            wEqs = takeProjEqsOut(&mut st);
+            wQuants = takeQuantBoundsOut(&mut st);
+            wConstEqs = mem::replace(&mut st.boundsRes.constEqs, []);
             for wb in &wBounds {
                 if !isProjOwnerKey(&wb.p) && indexIn(&gParams, &wb.p) < 0 {
                     return typeError3S(st, cat3S(wb.p, " is bounded by ", wb.n), " but is not a type parameter of ", gName);
@@ -734,7 +742,16 @@ fn checkItem(st: St, top: Bool, s: Int) -> St ~ {
                 st = checkBoundTrait(st, wb, String::new(), catStrS(" of ", gName), catStrS(" of ", gName));
                 if st.status != 0 { return st; };
             };
+            for wqb in &wQuants {
+                if isProjOwnerKey(&wqb.p) || indexIn(&gParams, &wqb.p) < 0 {
+                    return typeError3S(st, cat3S(wqb.p, " is bounded by ", wqb.n), " but is not a type parameter of ", gName);
+                };
+                qOrdG = mkBound(clone(wqb.p), clone(wqb.n), clone(wqb.ts), wqb.fnKind);
+                st = checkBoundTrait(st, &qOrdG, String::new(), catStrS(" of ", gName), catStrS(" of ", gName));
+                if st.status != 0 { return st; };
+            };
             outerAB = clone(st.activeBounds);
+            outerAQ = clone(st.defState.activeQuantBounds);
             outerPE = clone(st.projEqs);
             outerCE = cloneConstEqs(&st.constEqs);
             outerEqScope = st.eqScopeId;
@@ -742,12 +759,12 @@ fn checkItem(st: St, top: Bool, s: Int) -> St ~ {
             outerScopedInsts = cloneScopedInsts(&st.scopedInsts);
             outerLtOut = clone(st.lifetimeOutlives);
             outerTyOut = clone(st.typeOutlives);
-            stu8 = clone(wBounds); st.activeBounds = stu8; stu9 = clone(wEqs); st.projEqs = stu9; st.constEqs = wConstEqs;
-            nextWhereEqScope = if size(&st.projEqs) > 0 || size(&st.constEqs) > 0 { st.eqScopeId + 1 } else { st.eqScopeId };
+            stu8 = clone(wBounds); st.activeBounds = stu8; st.defState.activeQuantBounds = clone(wQuants); stu9 = clone(wEqs); st.projEqs = stu9; st.constEqs = wConstEqs;
+            nextWhereEqScope = if size(&st.projEqs) > 0 || size(&st.constEqs) > 0 || size(&wQuants) > 0 { st.eqScopeId + 1 } else { st.eqScopeId };
             st.eqScopeId = nextWhereEqScope;
             st = loadOutlivesFromWhere(st, wd.wh);
             st = checkStatement(st, top, wd.s);
-            st.activeBounds = outerAB; st.projEqs = outerPE; st.constEqs = outerCE; st.eqScopeId = outerEqScope; st.scopedCtors = outerScopedCtors; st.scopedInsts = outerScopedInsts; st.lifetimeOutlives = outerLtOut; st.typeOutlives = outerTyOut;
+            st.activeBounds = outerAB; st.defState.activeQuantBounds = outerAQ; st.projEqs = outerPE; st.constEqs = outerCE; st.eqScopeId = outerEqScope; st.scopedCtors = outerScopedCtors; st.scopedInsts = outerScopedInsts; st.lifetimeOutlives = outerLtOut; st.typeOutlives = outerTyOut;
             if st.status != 0 { return st; };
             if size(&gParams) > 0 {
                 gIdx = st.generics.lookupIndex(&gName);
@@ -755,6 +772,7 @@ fn checkItem(st: St, top: Bool, s: Int) -> St ~ {
                     slot = st.generics.valueMutAt(gIdx);
                     (*slot).bounds = wBounds;
                     (*slot).projEqs = wEqs;
+                    (*slot).quantBounds = wQuants;
                     (*slot).whereNode = wd.wh;
                 };
             };
@@ -1032,7 +1050,7 @@ fn emitConstInitFn(st: St, initName: String, cty: Int, exprNode: Int, exprTypes:
     emptyTys = st.nid;
     dP4v7 = emitType(&mut st, cty);
     retTyNode = st.nid;
-    dEm9 = emitIn(&mut st, AstNode::Signature { value: AstSignature { ts: emptyTys, ret: retTyNode, ss: emptyNames, ps: emptyNames, ws: emptyNames, fs: emptyNames } });
+    dEm9 = emitSignatureNode(&mut st, AstSignature { ts: emptyTys, ret: retTyNode, ss: emptyNames, ps: emptyNames, ws: emptyNames, fs: emptyNames });
     sigNode = st.nid;
     noIns = [];
     dP4v8 = emitValidations(&mut st, &noIns);
@@ -1048,9 +1066,9 @@ fn emitConstInitFn(st: St, initName: String, cty: Int, exprNode: Int, exprTypes:
         retTerm = st.nid;
         dEm9 = emitProofNode(&mut st, AstProof::ATerm { n: retTerm });
         retProof = st.nid;
-        dEm9 = emitIn(&mut st, AstNode::Builtin { value: AstBuiltin::Rel { r: AstRel::Eq } });
+        dEm9 = emitBuiltinNode(&mut st, AstBuiltin::Rel { r: AstRel::Eq });
         relB = st.nid;
-        dEm9 = emitIn(&mut st, AstNode::Body { value: AstBody::BuiltinFunct { b: relB } });
+        dEm9 = emitBodyNode(&mut st, AstBody::BuiltinFunct { b: relB });
         relBody = st.nid;
         pnames = [String::fromStr("a"), String::fromStr("b")];
         dP4v11 = emitNames(&mut st, &pnames);
@@ -1080,7 +1098,7 @@ fn emitConstInitFn(st: St, initName: String, cty: Int, exprNode: Int, exprTypes:
     bodyStmts = [retStmt];
     dP4v17 = emitStatements(&mut st, &bodyStmts);
     bodyNode = st.nid;
-    dEm9 = emitIn(&mut st, AstNode::Body { value: AstBody::NativeFunct { sig: sigNode, term: noTerm, stmts: bodyNode } });
+    dEm9 = emitBodyNode(&mut st, AstBody::NativeFunct { sig: sigNode, term: noTerm, stmts: bodyNode });
     bodyRef = st.nid;
     dEm9 = emitValNode(&mut st, AstValue::VFunct { ps: emptyNames, ins: emptyIns, outs: outsNode, body: bodyRef, exports: emptyExports });
     pr4a18 = st.nid; dP4v19 = emitVal(&mut st, pr4a18);
@@ -1109,7 +1127,7 @@ fn checkConstDefItem(st: St, top: Bool, n: Int, tyNode: Int, eNode: Int, isPub: 
     cty = fromCodec(&mut st, &tyC);
     st = checkType(st, cty);
     if st.status != 0 { return st; };
-    st = normalizeTy(st, cty);
+    stTyTmp = normalizeTyIn(&mut st, cty); st.ty = stTyTmp;
     if st.status != 0 { return st; };
     cty = st.ty;
     if kindOf(&st, cty) = TyKind::Ref || kindOf(&st, cty) = TyKind::MutRef {
@@ -1235,7 +1253,7 @@ fn checkStatementLet(st: St, n: Int, e: Int) -> St ~ {
 fn bindCheckedLet(st: St, n: Int, name: String, texpr: TE) -> St ~ {
     letTy = head(&texpr.types);
     if st.hasProjections {
-        st = normalizeTy(st, letTy);
+        stTyTmp = normalizeTyIn(&mut st, letTy); st.ty = stTyTmp;
         if st.status != 0 { return st; };
         letTy = st.ty;
     };
@@ -1434,8 +1452,8 @@ fn checkGenericStructInvariant(st: St, params: &List<String>, fieldNamesList: &L
         st.activeBounds = clone(invBounds);
         st.projEqs = clone(invProjEqs);
         if whereNode >= 0 && whereNodeHasConstEq(&st.nodes, whereNode) {
-            st = wherePredsOf(st, whereNode);
-            if st.status = 0 { dIb = takeBoundsOut(&mut st); dIp = takeProjEqsOut(&mut st); st.constEqs = takeConstEqsOut(&mut st); }
+            st = wherePredsWithQuantOf(st, whereNode);
+            if st.status = 0 { dIb = takeBoundsOut(&mut st); dIp = takeProjEqsOut(&mut st); dIq = takeQuantBoundsOut(&mut st); st.constEqs = takeConstEqsOut(&mut st); }
             else { st.status = 0; st.msg = String::new(); };
         };
         nextInvEqScope = if size(&st.projEqs) > 0 || size(&st.constEqs) > 0 { st.eqScopeId + 1 } else { st.eqScopeId };
@@ -1819,7 +1837,7 @@ fn stabilizeFlatSubject(st: St, subject: FlatSubject) -> FlatSubjectResult ~ {
 };
 
 fn flatSubjectType(st: St, rawTy: Int) -> St ~ {
-    st = normalizeTy(st, rawTy);
+    stTyTmp = normalizeTyIn(&mut st, rawTy); st.ty = stTyTmp;
     if st.status != 0 { return st; };
     t = unwrapVariantOwnerTy(&st, st.ty);
     ty = tyAt(&st, t);
@@ -2290,7 +2308,7 @@ fn checkStatementIf(st: St, e: Int, a: Int, b: Int) -> St ~ {
     st = inferExpr(st, e);
     if st.status != 0 { return st; };
     cond = takeTE(&mut st);
-    st = simpleTy(st, TyKind::Bool);
+    dInTmp = simpleTyIn(&mut st, TyKind::Bool);
     st = expectStr(st, "condition of if", st.ty, head(&cond.types));
     beforeBranches = refsOf(&st);
     savedIfLtOut = clone(st.lifetimeOutlives);
@@ -2379,7 +2397,7 @@ fn checkStatementWhile(st: St, e: Int, vs: Int, t: Int, xs: Int) -> St ~ {
     st = inferWhileGuard(st, e);
     if st.status != 0 { return st; };
     cond = takeTE(&mut st);
-    st = simpleTy(st, TyKind::Bool);
+    dInTmp = simpleTyIn(&mut st, TyKind::Bool);
     st = expectStr(st, "condition of while", st.ty, head(&cond.types));
     // (what the invariant defines is only its own)
     savedWhLtOut = clone(st.lifetimeOutlives);
@@ -3201,7 +3219,7 @@ fn checkFunctionWith(st: St, top: Bool, name: String, n: Int, v: Int, fs: FnSig,
     if top && !st.trialRound && !isMayDiverge(&st, nth(&parts, 2)) {
         st.constFnDefs.insert(clone(name), ConstFnInfo { params: clone(fs.params), body: nth(&parts, 3) });
     };
-    dEm9 = emitIn(&mut st, AstNode::Body { value: AstBody::NativeFunct { sig: sigNode, term: nth(&parts, 2), stmts: nth(&parts, 3) } });
+    dEm9 = emitBodyNode(&mut st, AstBody::NativeFunct { sig: sigNode, term: nth(&parts, 2), stmts: nth(&parts, 3) });
     vEmVal = AstValue::VFunct { ps: value.ps, ins: nth(&parts, 0), outs: nth(&parts, 1), body: st.nid, exports: value.exports }; dEm9 = emitValNode(&mut st, vEmVal);
     pr4a45 = st.nid; dP4v46 = emitVal(&mut st, pr4a45);
     vEmStmt = AstStatement::Assign { n: n, e: st.nid }; dEm9 = emitStmtNode(&mut st, vEmStmt);
@@ -3674,7 +3692,7 @@ fn checkFunction(st: St, name: &String, fs: FnSig, ins: Int, outs: Int, term: In
     firstReg = String::new();
     for s in &sizes { if isRegionParamName(s) && size(firstReg.bytes) = 0 { firstReg = regionParamBase(s); }; };
     if size(firstReg.bytes) > 0 {
-        st = rParam(st, firstReg);
+        dInTmp = rParamIn(&mut st, firstReg);
         p9v28 = st.ty; st.currentRegion = p9v28;
     };
     distinct = true;
@@ -4196,53 +4214,43 @@ fn validationsUseLifetimeOutlives(nodes: &List<AstNode>, vs: Int) -> Bool ~ {
 fn emitAssumeListStmt(st: St, opName: String, strArgs: &List<String>) -> St ~ {
     dP4r1 = emitName(&mut st, opName);
     hn0 = st.nid;
-    ndH = AstNode::Proof { value: AstProof::ATerm { n: hn0 } };
-    dH = emitIn(&mut st, ndH);
+    dH = emitProofNode(&mut st, AstProof::ATerm { n: hn0 });
     hdId = st.nid;
     let pIds: List<Int> = [];
     for a in strArgs {
         dP4r2 = emitName(&mut st, clone(a));
         an = st.nid;
-        ndA = AstNode::Proof { value: AstProof::ATerm { n: an } };
-        dA = emitIn(&mut st, ndA);
+        dA = emitProofNode(&mut st, AstProof::ATerm { n: an });
         pIds.push(st.nid);
     };
     dP4r3 = emitProofs(&mut st, &pIds);
     xsId = st.nid;
-    ndFa = AstNode::Proof { value: AstProof::FApp { f: hdId, xs: xsId } };
-    dFa = emitIn(&mut st, ndFa);
+    dFa = emitProofNode(&mut st, AstProof::FApp { f: hdId, xs: xsId });
     faId = st.nid;
-    ndVa = AstNode::Validation { value: AstValidation::Assume { p: faId } };
-    dVa = emitIn(&mut st, ndVa);
+    dVa = emitValidationNode(&mut st, AstValidation::Assume { p: faId });
     vaId = st.nid;
-    ndSt = AstNode::Statement { value: AstStatement::ValidationStatement { v: vaId } };
-    dSt = emitIn(&mut st, ndSt);
+    dSt = emitStmtNode(&mut st, AstStatement::ValidationStatement { v: vaId });
     return st;
 };
 fn emitProofAssertPair(st: St, opName: String, arg1: String, arg2: String) -> St ~ {
     dP4r4 = emitName(&mut st, opName);
     hn0 = st.nid;
-    ndH = AstNode::Proof { value: AstProof::ATerm { n: hn0 } };
-    dH = emitIn(&mut st, ndH);
+    dH = emitProofNode(&mut st, AstProof::ATerm { n: hn0 });
     hdId = st.nid;
     dP4r5 = emitName(&mut st, arg1);
     an1 = st.nid;
-    ndA1 = AstNode::Proof { value: AstProof::ATerm { n: an1 } };
-    dA1 = emitIn(&mut st, ndA1);
+    dA1 = emitProofNode(&mut st, AstProof::ATerm { n: an1 });
     p1Id = st.nid;
     dP4r6 = emitName(&mut st, arg2);
     an2 = st.nid;
-    ndA2 = AstNode::Proof { value: AstProof::ATerm { n: an2 } };
-    dA2 = emitIn(&mut st, ndA2);
+    dA2 = emitProofNode(&mut st, AstProof::ATerm { n: an2 });
     p2Id = st.nid;
     outArgs = [p1Id, p2Id];
     dP4r7 = emitProofs(&mut st, &outArgs);
     xsId = st.nid;
-    ndFa = AstNode::Proof { value: AstProof::FApp { f: hdId, xs: xsId } };
-    dFa = emitIn(&mut st, ndFa);
+    dFa = emitProofNode(&mut st, AstProof::FApp { f: hdId, xs: xsId });
     faId = st.nid;
-    ndVa = AstNode::Validation { value: AstValidation::ProofAssert { p: faId } };
-    dVa = emitIn(&mut st, ndVa);
+    dVa = emitValidationNode(&mut st, AstValidation::ProofAssert { p: faId });
     return st;
 };
 fn stmtsUseLifetimeRebind(nodes: &List<AstNode>, stmts: &List<Int>) -> Bool ~ {
@@ -4312,30 +4320,24 @@ fn stmtsUseLifetimeRebind(nodes: &List<AstNode>, stmts: &List<Int>) -> Bool ~ {
 fn emitAssumeOutlivesStmt(st: St, opName: String, arg1: String, arg2: String) -> St ~ {
     dP4r8 = emitName(&mut st, opName);
     hn0 = st.nid;
-    ndH = AstNode::Proof { value: AstProof::ATerm { n: hn0 } };
-    dH = emitIn(&mut st, ndH);
+    dH = emitProofNode(&mut st, AstProof::ATerm { n: hn0 });
     hdId = st.nid;
     dP4r9 = emitName(&mut st, arg1);
     an1 = st.nid;
-    ndA1 = AstNode::Proof { value: AstProof::ATerm { n: an1 } };
-    dA1 = emitIn(&mut st, ndA1);
+    dA1 = emitProofNode(&mut st, AstProof::ATerm { n: an1 });
     p1Id = st.nid;
     dP4r10 = emitName(&mut st, arg2);
     an2 = st.nid;
-    ndA2 = AstNode::Proof { value: AstProof::ATerm { n: an2 } };
-    dA2 = emitIn(&mut st, ndA2);
+    dA2 = emitProofNode(&mut st, AstProof::ATerm { n: an2 });
     p2Id = st.nid;
     outArgs = [p1Id, p2Id];
     dP4r11 = emitProofs(&mut st, &outArgs);
     xsId = st.nid;
-    ndFa = AstNode::Proof { value: AstProof::FApp { f: hdId, xs: xsId } };
-    dFa = emitIn(&mut st, ndFa);
+    dFa = emitProofNode(&mut st, AstProof::FApp { f: hdId, xs: xsId });
     faId = st.nid;
-    ndVa = AstNode::Validation { value: AstValidation::Assume { p: faId } };
-    dVa = emitIn(&mut st, ndVa);
+    dVa = emitValidationNode(&mut st, AstValidation::Assume { p: faId });
     vaId = st.nid;
-    ndSt = AstNode::Statement { value: AstStatement::ValidationStatement { v: vaId } };
-    dSt = emitIn(&mut st, ndSt);
+    dSt = emitStmtNode(&mut st, AstStatement::ValidationStatement { v: vaId });
     return st;
 };
 // checkValidation: st.nid the checked validation statement
@@ -4359,7 +4361,7 @@ fn checkValidation(st: St, v: Int) -> St ~ {
                     return typeErrorStrS(st, "undeclared lifetime in affirm outlives: ", rhsL);
                 };
                 st.lifetimeOutlives.push(LifetimeOutlivesBound { lhs: lhsL, rhs: rhsL });
-                dEm9 = emitIn(&mut st, AstNode::Validation { value: AstValidation::ProofAssert { p: p } });
+                dEm9 = emitValidationNode(&mut st, AstValidation::ProofAssert { p: p });
                 return st;
             };
             if opName.eqStr("$ty_outlives") {
@@ -4396,13 +4398,13 @@ fn checkValidation(st: St, v: Int) -> St ~ {
                     statLtId = st.ty;
                     isStaticConcrete = isPrimTy || typeOutlives(&st, lhsTyId, statLtId, 0);
                 };
-                if rhsLT.eqStr("'static") { st = lStatic(st); } else { st = lParam(st, clone(rhsLT)); };
+                if rhsLT.eqStr("'static") { st = lStatic(st); } else { dInTmp = lParamIn(&mut st, clone(rhsLT)); };
                 rhsLtId = st.ty;
                 st.typeOutlives.push(TypeOutlivesBound { ty: lhsTyId, lt: rhsLtId });
                 if isStaticConcrete {
                     return emitProofAssertPair(st, String::fromStr("$ty_outlives"), String::fromStr("$static_concrete"), rhsLT);
                 };
-                dEm9 = emitIn(&mut st, AstNode::Validation { value: AstValidation::ProofAssert { p: p } });
+                dEm9 = emitValidationNode(&mut st, AstValidation::ProofAssert { p: p });
                 return st;
             };
             if opName.eqStr("$live_ref") || (opName.eqStr("live") && !inScope(&st, &opName) && !HashMap::contains(&st.fns, &opName) && !HashMap::contains(&st.templates, &opName) && !HashSet::contains(&st.ghostFns, &opName)) {
@@ -4439,16 +4441,16 @@ fn checkValidation(st: St, v: Int) -> St ~ {
                 xsL = emitProofs(&mut st, &outArgsL);
                 dFaL = emitProofNode(&mut st, AstProof::FApp { f: hdL, xs: xsL });
                 faL = st.nid;
-                dEm9 = emitIn(&mut st, AstNode::Validation { value: AstValidation::ProofAssert { p: faL } });
+                dEm9 = emitValidationNode(&mut st, AstValidation::ProofAssert { p: faL });
                 return st;
             };
             st = inferProof(st, p);
             if st.status != 0 { return st; };
             checked = st.nid;
             t = st.ty;
-            st = simpleTy(st, TyKind::Bool);
+            dInTmp = simpleTyIn(&mut st, TyKind::Bool);
             st = expectStr(st, "affirmed proof", st.ty, t);
-            dEm9 = emitIn(&mut st, AstNode::Validation { value: AstValidation::ProofAssert { p: checked } });
+            dEm9 = emitValidationNode(&mut st, AstValidation::ProofAssert { p: checked });
             return st;
         },
         AstValidation::Assume { p: p } => {
@@ -4456,9 +4458,9 @@ fn checkValidation(st: St, v: Int) -> St ~ {
             if st.status != 0 { return st; };
             checked = st.nid;
             t = st.ty;
-            st = simpleTy(st, TyKind::Bool);
+            dInTmp = simpleTyIn(&mut st, TyKind::Bool);
             st = expectStr(st, "assumed proof", st.ty, t);
-            dEm9 = emitIn(&mut st, AstNode::Validation { value: AstValidation::Assume { p: checked } });
+            dEm9 = emitValidationNode(&mut st, AstValidation::Assume { p: checked });
             return st;
         },
         AstValidation::AssignProofVar { n: n, e: e } => {
@@ -4470,7 +4472,7 @@ fn checkValidation(st: St, v: Int) -> St ~ {
             if st.status != 0 { return st; };
             texpr = takeTE(&mut st);
             st = assignVar(st, &name, head(&texpr.types));
-            dEm9 = emitIn(&mut st, AstNode::Validation { value: AstValidation::AssignProofVar { n: n, e: texpr.node } });
+            dEm9 = emitValidationNode(&mut st, AstValidation::AssignProofVar { n: n, e: texpr.node });
             return st;
         },
         AstValidation::Rewrite { r: r } => {
@@ -4800,7 +4802,7 @@ fn checkStatementPackLoop(st: St, i: Int, a: Int, p: Int, lo: Int, hi: Int, take
     st = inferExpr(st, lo);
     if st.status != 0 { return st; };
     loTE = takeTE(&mut st);
-    st = simpleTy(st, TyKind::Int);
+    dInTmp = simpleTyIn(&mut st, TyKind::Int);
     intTy = st.ty;
     st = expectStr(st, "the start of a for loop over a pack", intTy, head(&loTE.types));
     st = inferExpr(st, hi);

@@ -1064,14 +1064,118 @@ fn pushSizeParams(st: &mut St, params: &List<String>) -> Int writes(st) ~ {
 fn takeQuantBoundsOut(st: &mut St) -> List<QuantBoundInfo> writes(st) ~ {
     return mem::replace(&mut st.defState.quantBoundsOut, []);
 };
-fn traitHasQuantSuper(st: &St, trName: &String) -> Bool ~ {
+fn boundsListHasQuant(nodes: &List<AstNode>, bs: Int) -> Bool ~ {
+    cur = bs;
+    while cur >= 0 && cur < size(nodes) [{}] ~ {
+        nod = &get(*nodes, cur);
+        if !(*nod is AstNode::Bounds) { return false; };
+        match ((*nod) as AstNode::Bounds).value {
+            AstBounds::End => { return false; },
+            AstBounds::Cons { head: bid, tail: t } => {
+                if bid >= 0 && bid < size(nodes) && get(*nodes, bid) is AstNode::QuantBound { return true; };
+                cur = t;
+            },
+        };
+    };
+    return false;
+};
+fn stateWhereHasQuant(nodes: &List<AstNode>, wh: Int) -> Bool ~ {
+    cur = wh;
+    while cur >= 0 && cur < size(nodes) [{}] ~ {
+        nod = &get(*nodes, cur);
+        if !(*nod is AstNode::WherePreds) { return false; };
+        match ((*nod) as AstNode::WherePreds).value {
+            AstWherePreds::End => { return false; },
+            AstWherePreds::Cons { head: pid, tail: t } => {
+                if pid >= 0 && pid < size(nodes) && get(*nodes, pid) is AstNode::WherePred {
+                    wp = (get(*nodes, pid) as AstNode::WherePred).value;
+                    if wp is AstWherePred::QuantTypeBound { return true; };
+                    if wp is AstWherePred::TypeBound && boundsListHasQuant(nodes, (wp as AstWherePred::TypeBound).bs) { return true; };
+                };
+                cur = t;
+            },
+        };
+    };
+    return false;
+};
+fn traitHasQuantSuperGo(st: &St, trName: &String, depth: Int) -> Bool ~ {
+    if depth <= 0 { return false; };
+    wIdx = st.traitWhere.lookupIndex(trName);
+    if wIdx >= 0 && stateWhereHasQuant(&st.nodes, *st.traitWhere.valueRefAt(wIdx)) { return true; };
     sIdx = st.traitSupers.lookupIndex(trName);
     if sIdx < 0 { return false; };
     sups = st.traitSupers.valueRefAt(sIdx);
     for i in 0..size(sups) {
-        if i < size(sups) && size(&get(*sups, i).lts) > 0 { return true; };
+        if i < size(sups) {
+            sr = &get(*sups, i);
+            if size(&(*sr).lts) > 0 || traitHasQuantSuperGo(st, &(*sr).name, depth - 1) { return true; };
+        };
     };
     return false;
+};
+fn traitHasQuantSuper(st: &St, trName: &String) -> Bool ~ { return traitHasQuantSuperGo(st, trName, 8); };
+fn pushTyCanonLts(st: &St, out: &mut String, t: Int, lts: &List<String>, depth: Int) -> Int writes(out) ~ {
+    if t < 0 { d0 = out.pushStrView("?"); return 0; };
+    if depth <= 0 { d0 = out.pushStrView("..."); return 0; };
+    r = resolve(st, t);
+    xr = tyRef(st, r);
+    if !(xr is Option::Some) { d0 = out.pushStrView("?"); return 0; };
+    x = (xr as Option::Some).value;
+    if (*x).kind = TyKind::LifetimeParam {
+        idxL = indexIn(lts, &(*x).name);
+        if idxL >= 0 { d0 = out.pushStrView("'$q"); d1 = pushIntDigits(out, idxL); return 0; };
+        d0 = out.pushStr(&(*x).name);
+        return 0;
+    };
+    if size(&(*x).args) = 0 {
+        rn = render(st, r);
+        d0 = out.pushStr(&rn);
+        return 0;
+    };
+    if (*x).kind = TyKind::Ref { d0 = out.pushStrView("&"); }
+    else if (*x).kind = TyKind::MutRef { d0 = out.pushStrView("&m"); }
+    else if (*x).kind = TyKind::Proj { d0 = out.pushStrView("P:"); }
+    else if (*x).kind = TyKind::Tuple { d0 = out.pushStrView("T:"); }
+    else if (*x).kind = TyKind::Array { d0 = out.pushStrView("A:"); }
+    else if (*x).kind = TyKind::Fn { d0 = out.pushStrView("F:"); }
+    else { d0 = out.pushStrView("N:"); };
+    d0 = out.pushStr(&(*x).name);
+    if (*x).n != 0 { d0 = out.pushStrView(":"); d1 = pushIntDigits(out, (*x).n); };
+    if (*x).flag { d0 = out.pushStrView("!"); };
+    for tn in &(*x).types { d0 = out.pushStrView("/"); d1 = out.pushStr(tn); };
+    for sn in &(*x).sizes { d0 = out.pushStrView("#"); d1 = out.pushStr(sn); };
+    d0 = out.pushStrView("(");
+    for i in 0..size(&(*x).args) {
+        if i > 0 { d0 = out.pushStrView(","); };
+        if i < size(&(*x).args) { d1 = pushTyCanonLts(st, out, get(&(*x).args, i), lts, depth - 1); };
+    };
+    d0 = out.pushStrView(")");
+    return 0;
+};
+fn quantBoundCanonKey(st: &St, qb: &QuantBoundInfo) -> String ~ {
+    out = String::fromStr("Q:");
+    d0 = out.pushStr(&(*qb).p);
+    d0 = out.pushStrView("|");
+    d0 = out.pushStr(&(*qb).n);
+    d0 = out.pushStrView("|");
+    d0 = pushIntDigits(&mut out, size(&(*qb).lts));
+    d0 = out.pushStrView("<");
+    for i in 0..size(&(*qb).ts) {
+        if i > 0 { d0 = out.pushStrView(","); };
+        if i < size(&(*qb).ts) { d1 = pushTyCanonLts(st, &mut out, get(&(*qb).ts, i), &(*qb).lts, 32); };
+    };
+    d0 = out.pushStrView(">[");
+    for j in 0..size(&(*qb).projEqs) {
+        if j > 0 { d0 = out.pushStrView(";"); };
+        if j < size(&(*qb).projEqs) {
+            pe = &get((*qb).projEqs, j);
+            d1 = pushTyCanonLts(st, &mut out, (*pe).lhs, &(*qb).lts, 32);
+            d0 = out.pushStrView("=");
+            d1 = pushTyCanonLts(st, &mut out, (*pe).rhs, &(*qb).lts, 32);
+        };
+    };
+    d0 = out.pushStrView("]");
+    return out;
 };
 fn validateQuantBinderListInScope(st: &St, lts: &List<String>) -> String ~ {
     baseErr = validateQuantBinderList(lts);
@@ -3763,10 +3867,115 @@ fn specsSatisfyTraitInState(st: &mut St, trName: &String, owner: &String, r: Int
     };
     return false;
 };
+fn noRefInState(st: &St, t: Int, seen: &mut HashSet<String>, depth: Int) -> Bool writes(seen) ~ {
+    if depth <= 0 { return false; };
+    r = resolve(st, t);
+    xr = tyRef(st, r);
+    if !(xr is Option::Some) { return false; };
+    x = (xr as Option::Some).value;
+    match (*x).kind {
+        TyKind::Int | TyKind::Byte | TyKind::Bool | TyKind::Word | TyKind::Float | TyKind::Fn | TyKind::Addr | TyKind::Forall | TyKind::Closure => { return true; },
+        TyKind::Ref | TyKind::MutRef | TyKind::Var | TyKind::Proj => { return false; },
+        TyKind::Param => {
+            nm = clone((*x).name);
+            for ai in 0..size(&st.activeBounds) {
+                if ai < size(&st.activeBounds) {
+                    ab = &get(st.activeBounds, ai);
+                    if (*ab).p = nm && protocolIs(st, "NoRef", &(*ab).n) { return true; };
+                };
+            };
+            return false;
+        },
+        TyKind::Array | TyKind::Tuple | TyKind::Block | TyKind::Uninit => {
+            for ai in 0..size(&(*x).args) {
+                if ai < size(&(*x).args) {
+                    a = get(&(*x).args, ai);
+                    if !isNonTypeKind(kindOf(st, a)) && !noRefInState(st, a, seen, depth - 1) { return false; };
+                };
+            };
+            return true;
+        },
+        TyKind::Named | TyKind::Variant => {
+            key = render(st, r);
+            if HashSet::contains(seen, &key) { return true; };
+            seen.insert(key);
+            for ai in 0..size(&(*x).args) {
+                if ai < size(&(*x).args) {
+                    a = get(&(*x).args, ai);
+                    if isLifetime(st, a) && kindOf(st, a) != TyKind::LifetimeStatic { return false; };
+                    if !isNonTypeKind(kindOf(st, a)) && !noRefInState(st, a, seen, depth - 1) { return false; };
+                };
+            };
+            tname = clone((*x).name);
+            cIdx = st.ctors.lookupIndex(&tname);
+            if cIdx >= 0 {
+                ci = st.ctors.valueRefAt(cIdx);
+                for fi in 0..size(&(*ci).types) {
+                    if fi < size(&(*ci).types) && !noRefInState(st, get(&(*ci).types, fi), seen, depth - 1) { return false; };
+                };
+                return true;
+            };
+            tIdx = st.types.lookupIndex(&tname);
+            if tIdx >= 0 {
+                ctorsList = st.types.valueRefAt(tIdx);
+                for vi in 0..size(ctorsList) {
+                    if vi < size(ctorsList) {
+                        vcIdx = st.ctors.lookupIndex(&get(*ctorsList, vi));
+                        if vcIdx >= 0 {
+                            vci = st.ctors.valueRefAt(vcIdx);
+                            for fi in 0..size(&(*vci).types) {
+                                if fi < size(&(*vci).types) && !noRefInState(st, get(&(*vci).types, fi), seen, depth - 1) { return false; };
+                            };
+                        };
+                    };
+                };
+                return true;
+            };
+            return true;
+        },
+        _ => { return false; },
+    };
+};
+fn matchQuantArgInState(st: &St, pat: Int, actual: Int, binderLts: &List<String>, qLk: &mut List<String>, qLv: &mut List<Int>, depth: Int) -> Bool writes(qLk, qLv) ~ {
+    if depth <= 0 || pat < 0 || actual < 0 { return false; };
+    pa = resolve(st, pat);
+    wa = resolve(st, actual);
+    pxr = tyRef(st, pa);
+    wxr = tyRef(st, wa);
+    if !(pxr is Option::Some) || !(wxr is Option::Some) { return false; };
+    px = (pxr as Option::Some).value;
+    wx = (wxr as Option::Some).value;
+    if (*px).kind = TyKind::LifetimeParam && indexIn(binderLts, &(*px).name) >= 0 {
+        if !isLifetime(st, wa) { return false; };
+        prev = indexIn(qLk, &(*px).name);
+        if prev >= 0 && prev < size(qLv) { return sameTy(st, get(qLv, prev), wa); };
+        qLk.push(clone((*px).name));
+        qLv.push(wa);
+        return true;
+    };
+    if (*px).kind != (*wx).kind || (*px).n != (*wx).n || (*px).flag != (*wx).flag || (*px).name != (*wx).name { return false; };
+    if size(&(*px).args) != size(&(*wx).args) || size(&(*px).sizes) != size(&(*wx).sizes) || size(&(*px).types) != size(&(*wx).types) { return false; };
+    for i in 0..size(&(*px).args) {
+        if i < size(&(*px).args) && i < size(&(*wx).args) {
+            if !matchQuantArgInState(st, get(&(*px).args, i), get(&(*wx).args, i), binderLts, qLk, qLv, depth - 1) { return false; };
+        };
+    };
+    for i in 0..size(&(*px).sizes) {
+        if i < size(&(*px).sizes) && i < size(&(*wx).sizes) && get(&(*px).sizes, i) != get(&(*wx).sizes, i) { return false; };
+    };
+    for i in 0..size(&(*px).types) {
+        if i < size(&(*px).types) && i < size(&(*wx).types) && get(&(*px).types, i) != get(&(*wx).types, i) { return false; };
+    };
+    return true;
+};
 fn typeSatisfiesTraitInState(st: &mut St, trName: &String, t: Int, wantedArgs: &List<Int>, sysReg: Int, scopedLt: Int, depth: Int, stack: &List<String>, fuel: Int) -> Bool writes(st) ~ {
     if depth <= 0 { return false; };
     r = resolve(st, t);
     if r < 0 || r >= size(&st.tys) { return false; };
+    if size(wantedArgs) = 0 && protocolIs(st, "NoRef", trName) {
+        let nrSeen: HashSet<String> = HashSet::new();
+        if noRefInState(st, r, &mut nrSeen, 32) { return true; };
+    };
     transferNeed = transferMarkerNeed(trName);
     if transferNeed is Option::Some {
         if size(wantedArgs) != 0 { return false; };
@@ -3800,6 +4009,22 @@ fn typeSatisfiesTraitInState(st: &mut St, trName: &String, t: Int, wantedArgs: &
                         } else if (*ab).n = *trName && tyArgsMatchRigid(st, &(*ab).ts, wantedArgs) {
                             return true;
                         };
+                    };
+                };
+            };
+            for qi in 0..size(&st.defState.activeQuantBounds) {
+                if qi < size(&st.defState.activeQuantBounds) {
+                    aqb = &get(st.defState.activeQuantBounds, qi);
+                    if (*aqb).p = okKey && (*aqb).n = *trName && size(&(*aqb).ts) = size(wantedArgs) {
+                        let qLk: List<String> = [];
+                        let qLv: List<Int> = [];
+                        qOk = true;
+                        for wi in 0..size(wantedArgs) {
+                            if qOk && wi < size(&(*aqb).ts) && wi < size(wantedArgs) {
+                                if !matchQuantArgInState(st, get(&(*aqb).ts, wi), get(wantedArgs, wi), &(*aqb).lts, &mut qLk, &mut qLv, 32) { qOk = false; };
+                            };
+                        };
+                        if qOk { return true; };
                     };
                 };
             };
@@ -3893,19 +4118,70 @@ fn checkImplConstEqsInState(st: &mut St, iaSpec: &String, iaOwner: &String, cIdx
     dPop = popBlanketStackIn(&mut st.blanketStack);
     return ok;
 };
+fn checkImplQuantBoundsInState<'a, 'b>(st: &mut St, keyS: &StrPair<'a, 'b>, bindNames: &List<String>, bindVals: &List<Int>, sysReg: Int, scopedLt: Int, depth: Int, stack: &List<String>, fuel: Int) -> Bool writes(st) ~ {
+    qIdx = st.defState.implQuantIdx.lookupIndex(keyS);
+    if qIdx < 0 { return true; };
+    slot = *st.defState.implQuantIdx.valueRefAt(qIdx);
+    if slot < 0 || slot >= size(&st.defState.implQuantPool) { return true; };
+    qbs = clone(get(st.defState.implQuantPool, slot));
+    if size(&qbs) = 0 { return true; };
+    okAll = true;
+    for qi in 0..size(&qbs) {
+        if okAll && qi < size(&qbs) {
+            qb = &get(qbs, qi);
+            qNames = clone(*bindNames);
+            qVals = clone(*bindVals);
+            qid = st.next;
+            st.next = qid + 1;
+            for li in 0..size(&(*qb).lts) {
+                if li < size(&(*qb).lts) {
+                    rLt = lRigidIn(st, rigidLifetimeName(qid, li));
+                    qNames.push(patBindKey(TyKind::LifetimeParam, &get((*qb).lts, li)));
+                    qVals.push(rLt);
+                };
+            };
+            subjQ = substAssocTyIn(st, (*qb).subjTy, &qNames, &qVals);
+            (okS, subjN) = tryNormalizeInState(st, subjQ, stack, fuel - 1);
+            if !okS { okAll = false; }
+            else {
+                (wOk, wantedQ) = evalBoundWantedInState(st, &(*qb).ts, &qNames, &qVals, stack, fuel);
+                if !wOk || !typeSatisfiesTraitInState(st, &(*qb).n, subjN, &wantedQ, sysReg, scopedLt, depth - 1, stack, fuel) { okAll = false; };
+                if okAll {
+                    for pi in 0..size(&(*qb).projEqs) {
+                        if okAll && pi < size(&(*qb).projEqs) {
+                            pe = &get((*qb).projEqs, pi);
+                            subL = substAssocTyIn(st, (*pe).lhs, &qNames, &qVals);
+                            (okL, nl) = tryNormalizeInState(st, subL, stack, fuel - 1);
+                            subR = substAssocTyIn(st, (*pe).rhs, &qNames, &qVals);
+                            (okR, nr) = tryNormalizeInState(st, subR, stack, fuel - 1);
+                            if !okL || !okR || !sameTy(st, nl, nr) { okAll = false; };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return okAll;
+};
 fn implBoundsMetInState(st: &mut St, iaSpec: &String, iaOwner: &String, bindNames: &List<String>, bindVals: &List<Int>, sysReg: Int, scopedLt: Int, depth: Int, stack: &List<String>, fuel: Int) -> Bool writes(st) ~ {
     keyS = StrPair { a: iaSpec.asStr(), b: iaOwner.asStr() };
-    if implHasQuantBounds(st, &keyS) { return false; };
+    hasQ = implHasQuantBounds(st, &keyS);
     bIdx = st.implBounds.lookupIndex(&keyS);
     eIdx = st.implProjEqs.lookupIndex(&keyS);
     cIdx = if st.defState.implConstEqs.size() > 0 { st.defState.implConstEqs.lookupIndex(&keyS) } else { 0 - 1 };
     hasB = bIdx >= 0 && size(st.implBounds.valueRefAt(bIdx)) > 0;
     hasE = eIdx >= 0 && size(st.implProjEqs.valueRefAt(eIdx)) > 0;
     hasC = cIdx >= 0;
-    if !hasB && !hasE && !hasC { return true; };
+    if !hasB && !hasE && !hasC && !hasQ { return true; };
     if (*iaOwner).eqStr("$blanket") && size(bindVals) > 0 && isCurrentBlanketSelfParam(st, get(*bindVals, 0)) {
         curTrBase = baseNameOf(&st.currentImplTrait);
         if *iaSpec = st.currentImplTrait || baseNameOf(iaSpec).same(curTrBase) {
+            return true;
+        };
+    };
+    if !(*iaOwner).eqStr("$blanket") && size(&st.currentImplOwner.bytes) > 0 && *iaOwner = st.currentImplOwner {
+        curTrBase2 = baseNameOf(&st.currentImplTrait);
+        if *iaSpec = st.currentImplTrait || baseNameOf(iaSpec).same(curTrBase2) {
             return true;
         };
     };
@@ -3946,8 +4222,12 @@ fn implBoundsMetInState(st: &mut St, iaSpec: &String, iaOwner: &String, bindName
         return false;
     };
     // Pass 4: associated-constant equality constraints (`where const T::C = N` / `Trait<C = N>`)
-    if cIdx >= 0 {
-        return checkImplConstEqsInState(st, iaSpec, iaOwner, cIdx, bindNames, bindVals);
+    if cIdx >= 0 && !checkImplConstEqsInState(st, iaSpec, iaOwner, cIdx, bindNames, bindVals) {
+        return false;
+    };
+    // Pass 5: higher-ranked quantified impl bounds (`where F: for 'a: Peek<'a>`)
+    if hasQ && !checkImplQuantBoundsInState(st, &keyS, bindNames, bindVals, sysReg, scopedLt, depth, stack, fuel) {
+        return false;
     };
     return true;
 };
@@ -3976,7 +4256,9 @@ fn matchAssocConstList(st: &mut St, icIdx: Int, spec: &String, curOwnerC: &Strin
                     };
                 };
                 qKeyC = StrPair { a: (*spec).asStr(), b: (*curOwnerC).asStr() };
-                if m.ok && (isBlanketC || implHasQuantBounds(st, &qKeyC)) {
+                hasCondC = implHasQuantBounds(st, &qKeyC)
+                    || (!tyContainsVar(st, selfN) && (st.implBounds.lookupIndex(&qKeyC) >= 0 || st.implProjEqs.lookupIndex(&qKeyC) >= 0));
+                if m.ok && (isBlanketC || hasCondC) {
                     if !implBoundsMetInState(st, spec, curOwnerC, &m.names, &m.vals, sysReg, scopedLt, 8, &emptyStack, 32) {
                         m = PatMatchOut { ok: false, names: m.names, vals: m.vals };
                     };
@@ -4522,7 +4804,9 @@ fn findMatchingImplAssoc(st: &mut St, iatSpec: &String, iatOwner: &String, assoc
                     };
                 };
                 qKeyIat = StrPair { a: iatSpec.asStr(), b: iatOwner.asStr() };
-                if m.ok && (isBlanketOwner || implHasQuantBounds(st, &qKeyIat)) {
+                hasCondIat = implHasQuantBounds(st, &qKeyIat)
+                    || (!tyContainsVar(st, selfN) && (st.implBounds.lookupIndex(&qKeyIat) >= 0 || st.implProjEqs.lookupIndex(&qKeyIat) >= 0));
+                if m.ok && (isBlanketOwner || hasCondIat) {
                     if !implBoundsMetInState(st, iatSpec, iatOwner, &m.names, &m.vals, sysReg, scopedLt, 8, stack, fuel) {
                         m = PatMatchOut { ok: false, names: m.names, vals: m.vals };
                     };
@@ -4964,10 +5248,10 @@ fn settleLifetimeProjs(st: St) -> St ~ {
 // Makes the two types equal if they can be; st.ok says whether they could
 fn unify(st: St, a: Int, b: Int) -> St ~ {
     if st.hasProjections {
-        st = normalizeTy(st, a);
+        stTyTmp = normalizeTyIn(&mut st, a); st.ty = stTyTmp;
         if st.status != StatusOk { st.ok = false; return st; };
         a = st.ty;
-        st = normalizeTy(st, b);
+        stTyTmp = normalizeTyIn(&mut st, b); st.ty = stTyTmp;
         if st.status != StatusOk { st.ok = false; return st; };
         b = st.ty;
     };

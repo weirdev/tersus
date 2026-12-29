@@ -51,7 +51,7 @@ import elaborate::out {
     emitBoundsEnd,
     emitArgsEnd,
     emitAssocEnd
-, emitNameStr , emitStmtNode , emitValsNode };
+, emitNameStr , emitStmtNode , emitValsNode , emitArgNode , emitSignatureNode };
 import elaborate::records {
     childRefs,
     codecInterface,
@@ -79,6 +79,8 @@ import elaborate::state {
     ImplArgs,
     ImplAssocType,
     ProjEq,
+    QuantBoundInfo,
+    setImplQuantBounds,
     St,
     TE,
     Template,
@@ -103,7 +105,7 @@ import elaborate::state {
     takeTeTypes,
     typeErrorStr,
     cat3S
-, simpleTyIn , wrapTyIn , pushStr };
+, simpleTyIn , wrapTyIn , pushStr , namedTyIn , lParamIn , rParamIn };
 import elaborate::traits { localImplHeader, normalizeHeaderTy };
 fn asyncNoFacts() -> List<String> ~ { return [String::new(), String::new(), String::new(), String::new(), String::new(), String::new(), String::new()]; };
 fn asyncSanitizeName(name: &String) -> String ~ {
@@ -926,7 +928,7 @@ fn asyncGenericParams(st: St, sizes: &List<String>, types: &List<String>) -> St 
         sp = &get(*sizes, i);
         if isLifetimeParamName(sp) {
             gParams.push(clone(*sp));
-            st = lParam(st, clone(*sp));
+            dInTmp = lParamIn(&mut st, clone(*sp));
             gArgs.push(st.ty);
         };
     };
@@ -940,7 +942,7 @@ fn asyncGenericParams(st: St, sizes: &List<String>, types: &List<String>) -> St 
         sp = &get(*sizes, i);
         if isRegionParamName(sp) {
             gParams.push(clone(*sp));
-            st = rParam(st, regionParamBase(sp));
+            dInTmp = rParamIn(&mut st, regionParamBase(sp));
             gArgs.push(st.ty);
         };
     };
@@ -969,11 +971,12 @@ fn addAsyncAssoc(st: &mut St, owner: &String, method: Str<'_>, spec: &String) ->
     return 0;
 };
 @noinline
-fn saveAsyncImplBounds(st: &mut St, traitSpec: &String, owner: &String, bounds: &List<BoundInfo>, effBoundsNode: Int, projEqs: &List<ProjEq>, constEqs: &List<ConstEq>, whereNode: Int) -> Int writes(st) ~ {
-    if size(bounds) > 0 {
-        st.implBounds.insert(asyncPairKey(traitSpec, owner), clone(*bounds));
+fn saveAsyncImplBounds(st: &mut St, traitSpec: &String, owner: &String, bounds: &List<BoundInfo>, quantBounds: &List<QuantBoundInfo>, effBoundsNode: Int, projEqs: &List<ProjEq>, constEqs: &List<ConstEq>, whereNode: Int) -> Int writes(st) ~ {
+    if size(bounds) > 0 || size(quantBounds) > 0 {
+        if size(bounds) > 0 { st.implBounds.insert(asyncPairKey(traitSpec, owner), clone(*bounds)); };
         st.implBoundsNodes.insert(asyncPairKey(traitSpec, owner), effBoundsNode);
     };
+    if size(quantBounds) > 0 { dIq = setImplQuantBounds(st, asyncPairKey(traitSpec, owner), clone(*quantBounds)); };
     if size(projEqs) > 0 { st.implProjEqs.insert(asyncPairKey(traitSpec, owner), clone(*projEqs)); };
     if size(constEqs) > 0 { st.defState.implConstEqs.insert(asyncPairKey(traitSpec, owner), clone(*constEqs)); };
     if whereNode >= 0 { st.implWhereNodes.insert(asyncPairKey(traitSpec, owner), whereNode); };
@@ -989,7 +992,7 @@ fn registerAsyncFnMeta(st: &mut St, fnName: &String, owner: &String, method: Str
     return 0;
 };
 @noinline
-fn registerAsyncMethodTm(st: St, isGeneric: Bool, checkName: &String, implName: &String, paramNames: &List<String>, ptys: &List<Int>, rty: Int, fs: &FnSig, writes: &List<String>, bounds: &List<BoundInfo>, projEqs: &List<ProjEq>, constEqs: &List<ConstEq>, effBoundsNode: Int, whereNode: Int) -> St ~ {
+fn registerAsyncMethodTm(st: St, isGeneric: Bool, checkName: &String, implName: &String, paramNames: &List<String>, ptys: &List<Int>, rty: Int, fs: &FnSig, writes: &List<String>, bounds: &List<BoundInfo>, projEqs: &List<ProjEq>, constEqs: &List<ConstEq>, quantBounds: &List<QuantBoundInfo>, effBoundsNode: Int, whereNode: Int) -> St ~ {
     if isGeneric {
         dP1 = emitNames(&mut st, paramNames); psNode = st.nid;
         dP2 = emitTypes(&mut st, ptys); tsNode = st.nid;
@@ -999,13 +1002,13 @@ fn registerAsyncMethodTm(st: St, isGeneric: Bool, checkName: &String, implName: 
         dP6 = emitNames(&mut st, writes); wsNode = st.nid;
         let noFroms: List<String> = [];
         dP7 = emitNames(&mut st, &noFroms); fsNode = st.nid;
-        dP8 = emitIn(&mut st, AstNode::Signature { value: AstSignature { ts: tsNode, ret: retNode, ss: ssNode, ps: tpsNode, ws: wsNode, fs: fsNode } });
+        dP8 = emitSignatureNode(&mut st, AstSignature { ts: tsNode, ret: retNode, ss: ssNode, ps: tpsNode, ws: wsNode, fs: fsNode });
         sigNode = st.nid;
         tm = Template {
             bounds: clone(*bounds),
             projEqs: clone(*projEqs),
             constEqs: clone(*constEqs),
-            quantBounds: [],
+            quantBounds: clone(*quantBounds),
             params: clone(*paramNames),
             ptys: clone(*ptys),
             rty: rty,
@@ -1042,6 +1045,7 @@ fn preRegisterAsyncFnWithBoundsFull(
     whereNode: Int,
     projEqs: &List<ProjEq>,
     constEqs: &List<ConstEq>,
+    quantBounds: &List<QuantBoundInfo>,
     diverges: Bool,
     isGenericTemplate: Bool,
     hasSpec: Bool,
@@ -1105,11 +1109,11 @@ fn preRegisterAsyncFnWithBoundsFull(
     pollName = asyncImplFnNameStr(&futName, &futureProto, "poll");
     outputTy = fs.rty;
 
-    st = namedTy(st, clone(stateName), clone(genArgs));
+    dInTmp = namedTyIn(&mut st, clone(stateName), clone(genArgs));
     stateTy = st.ty;
     specTy = 0 - 1;
     if effHasSpec {
-        st = namedTy(st, clone(specName), clone(genArgs));
+        dInTmp = namedTyIn(&mut st, clone(specName), clone(genArgs));
         specTy = st.ty;
     };
     let fNames: List<String> = [];
@@ -1141,7 +1145,7 @@ fn preRegisterAsyncFnWithBoundsFull(
     dEm9 = emitStmtNode(&mut st, AstStatement::StructDef { n: futNameNode, ps: psNode, fs: fsNode, vs: vsNode });
     structNode = st.nid;
 
-    st = namedTy(st, clone(futName), clone(genArgs));
+    dInTmp = namedTyIn(&mut st, clone(futName), clone(genArgs));
     futTy = st.ty;
 
     alreadyReg = if isGeneric { HashMap::contains(&st.generics, &futName) } else { HashMap::contains(&st.types, &futName) };
@@ -1221,7 +1225,7 @@ fn preRegisterAsyncFnWithBoundsFull(
         effBoundsNode = st.nid;
     };
     if isGeneric {
-        dSb = saveAsyncImplBounds(&mut st, &futureProto, &futName, bounds, effBoundsNode, projEqs, constEqs, whereNode);
+        dSb = saveAsyncImplBounds(&mut st, &futureProto, &futName, bounds, quantBounds, effBoundsNode, projEqs, constEqs, whereNode);
     };
     let assocBindings: List<ImplAssocType> = [
         ImplAssocType { name: String::fromStr("Output"), gatParams: [], selfPatTy: futTy, rhsTy: outputTy, rhsNode: outTyNode }
@@ -1239,7 +1243,7 @@ fn preRegisterAsyncFnWithBoundsFull(
         specPredBase = asyncSpecPredBase(&st, &futureProto);
         dP4v13 = emitType(&mut st, specTy);
         specTyNode = st.nid;
-        ndEmArg = AstNode::Arg { value: AstArg::ArgType { t: outTyNode } }; dEm9 = emitIn(&mut st, ndEmArg);
+        dEm9 = emitArgNode(&mut st, AstArg::ArgType { t: outTyNode });
         outArgNode = st.nid;
         dEm9 = emitIn(&mut st, AstNode::Args { value: AstArgs::Cons { head: outArgNode, tail: emptyArgsNode } });
         spArgsNode = st.nid;
@@ -1252,7 +1256,7 @@ fn preRegisterAsyncFnWithBoundsFull(
         if st.status != 0 { return st; };
         st.implArgs.insert(asyncPairKey(&specPredSpec, &specName), clone(specArgs));
         if isGeneric {
-            dSb2 = saveAsyncImplBounds(&mut st, &specPredSpec, &specName, bounds, effBoundsNode, projEqs, constEqs, whereNode);
+            dSb2 = saveAsyncImplBounds(&mut st, &specPredSpec, &specName, bounds, quantBounds, effBoundsNode, projEqs, constEqs, whereNode);
         };
         st.implSpecs.insert(asyncPairKey(&specPredBase, &specName), [clone(specPredSpec)]);
         dAa3 = addAsyncAssoc(&mut st, &specName, "holds", &specPredSpec);
@@ -1266,7 +1270,7 @@ fn preRegisterAsyncFnWithBoundsFull(
         holdsParamNames = [String::fromStr("self"), String::fromStr("$out")];
         holdsPtys = [specRefTy, outputTy];
         let noWsH: List<String> = [];
-        st = registerAsyncMethodTm(st, isGeneric, &holdsCheckName, &holdsName, &holdsParamNames, &holdsPtys, boolTy, fs, &noWsH, bounds, projEqs, constEqs, effBoundsNode, whereNode);
+        st = registerAsyncMethodTm(st, isGeneric, &holdsCheckName, &holdsName, &holdsParamNames, &holdsPtys, boolTy, fs, &noWsH, bounds, projEqs, constEqs, quantBounds, effBoundsNode, whereNode);
         st.ghostFns.insertBorrowed(&holdsCheckName);
         st.derivedFns.push(clone(holdsCheckName));
         dRm1 = registerAsyncFnMeta(&mut st, &holdsCheckName, &specName, "holds", &specPredSpec, clone(holdsName), true);
@@ -1279,13 +1283,13 @@ fn preRegisterAsyncFnWithBoundsFull(
         dAt9 = wrapTyIn(&mut st, TyKind::Ref, futTy);
         futRefTy = st.ty;
         optName = asyncOptionTypeName(&st);
-        st = namedTy(st, optName, [specTy]);
+        dInTmp = namedTyIn(&mut st, optName, [specTy]);
         optSpecTy = st.ty;
         specFnName = asyncImplFnNameStr(&futName, &futureProto, "spec");
         specCheckName = catSStr(cat3S(futureProto, " for ", futName), "::spec");
         specParamNames = [String::fromStr("self")];
         specPtys = [futRefTy];
-        st = registerAsyncMethodTm(st, isGeneric, &specCheckName, &specFnName, &specParamNames, &specPtys, optSpecTy, fs, &noWsH, bounds, projEqs, constEqs, effBoundsNode, whereNode);
+        st = registerAsyncMethodTm(st, isGeneric, &specCheckName, &specFnName, &specParamNames, &specPtys, optSpecTy, fs, &noWsH, bounds, projEqs, constEqs, quantBounds, effBoundsNode, whereNode);
         st.ghostFns.insertBorrowed(&specCheckName);
         st.derivedFns.push(clone(specCheckName));
         dRm3 = registerAsyncFnMeta(&mut st, &specCheckName, &futName, "spec", &futureProto, clone(specFnName), true);
@@ -1298,16 +1302,16 @@ fn preRegisterAsyncFnWithBoundsFull(
 
     dAt9 = wrapTyIn(&mut st, TyKind::MutRef, futTy);
     selfMutTy = st.ty;
-    st = namedTy(st, clone(ctxProto), []);
+    dInTmp = namedTyIn(&mut st, clone(ctxProto), []);
     ctxTy = st.ty;
     dAt9 = wrapTyIn(&mut st, TyKind::MutRef, ctxTy);
     ctxMutTy = st.ty;
-    st = namedTy(st, clone(pollProto), [outputTy]);
+    dInTmp = namedTyIn(&mut st, clone(pollProto), [outputTy]);
     pollRetTy = st.ty;
     checkName = catSStr(cat3S(futureProto, " for ", futName), "::poll");
     pollParamNames = [String::fromStr("self"), String::fromStr("cx")];
     pollPtys = [selfMutTy, ctxMutTy];
-    st = registerAsyncMethodTm(st, isGeneric, &checkName, &pollName, &pollParamNames, &pollPtys, pollRetTy, fs, &pollParamNames, bounds, projEqs, constEqs, effBoundsNode, whereNode);
+    st = registerAsyncMethodTm(st, isGeneric, &checkName, &pollName, &pollParamNames, &pollPtys, pollRetTy, fs, &pollParamNames, bounds, projEqs, constEqs, quantBounds, effBoundsNode, whereNode);
     st.derivedFns.push(clone(checkName));
     st.derivedFns.push(clone(pollName));
     dRm5 = registerAsyncFnMeta(&mut st, &pollName, &futName, "poll", &futureProto, catSStr(futureProto, "::poll"), false);
@@ -1396,6 +1400,7 @@ fn preRegisterAsyncFnWithBounds(
     whereNode: Int,
     projEqs: &List<ProjEq>,
     constEqs: &List<ConstEq>,
+    quantBounds: &List<QuantBoundInfo>,
     diverges: Bool,
     isGenericTemplate: Bool,
     hasSpec: Bool,
@@ -1405,21 +1410,23 @@ fn preRegisterAsyncFnWithBounds(
     outsNode: Int,
     bodyNode: Int
 ) -> St ~ {
-    return preRegisterAsyncFnWithBoundsFull(st, name, fs, bounds, boundsNode, whereNode, projEqs, constEqs, diverges, isGenericTemplate, hasSpec, hasPost, specPredSpec, insNode, outsNode, bodyNode);
+    return preRegisterAsyncFnWithBoundsFull(st, name, fs, bounds, boundsNode, whereNode, projEqs, constEqs, quantBounds, diverges, isGenericTemplate, hasSpec, hasPost, specPredSpec, insNode, outsNode, bodyNode);
 };
 
 fn preRegisterAsyncFnWith(st: St, name: String, fs: &FnSig, diverges: Bool, hasSpec: Bool, hasPost: Bool, specPredSpec: String, insNode: Int, outsNode: Int, bodyNode: Int) -> St ~ {
     let noBs: List<BoundInfo> = [];
     let noEqs: List<ProjEq> = [];
     let noCeqs: List<ConstEq> = [];
-    return preRegisterAsyncFnWithBoundsFull(st, name, fs, &noBs, 0 - 1, 0 - 1, &noEqs, &noCeqs, diverges, false, hasSpec, hasPost, specPredSpec, insNode, outsNode, bodyNode);
+    let noQbs: List<QuantBoundInfo> = [];
+    return preRegisterAsyncFnWithBoundsFull(st, name, fs, &noBs, 0 - 1, 0 - 1, &noEqs, &noCeqs, &noQbs, diverges, false, hasSpec, hasPost, specPredSpec, insNode, outsNode, bodyNode);
 };
 
 fn preRegisterAsyncFn(st: St, name: String, fs: &FnSig, diverges: Bool) -> St ~ {
     let noBs: List<BoundInfo> = [];
     let noEqs: List<ProjEq> = [];
     let noCeqs: List<ConstEq> = [];
-    return preRegisterAsyncFnWithBoundsFull(st, name, fs, &noBs, 0 - 1, 0 - 1, &noEqs, &noCeqs, diverges, false, false, false, String::new(), 0 - 1, 0 - 1, 0 - 1);
+    let noQbs: List<QuantBoundInfo> = [];
+    return preRegisterAsyncFnWithBoundsFull(st, name, fs, &noBs, 0 - 1, 0 - 1, &noEqs, &noCeqs, &noQbs, diverges, false, false, false, String::new(), 0 - 1, 0 - 1, 0 - 1);
 };
 
 fn emitVariantsList(st: St, variantIds: &List<Int>) -> St ~ {
