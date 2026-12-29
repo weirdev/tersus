@@ -13,14 +13,26 @@
 //
 // Zero runtime cost for ghost tokens (`Held`, `LevelTag` erased by MirErase) and zero assumptions.
 
-import std::core::types { List, Option };
-import std::core::ownership { Clone };
 import std::arc { Arc };
-import std::sync::locks { Mutex, RwCore };
-import std::task::task { Waker, Context };
 import std::async::block { Parker };
+import std::async::waiter {
+    WaitQueue,
+    wqNew,
+    wqContains,
+    wqFrontKind,
+    wqRegister,
+    wqRegisterKind,
+    wqCancel,
+    wqPopOne,
+    wqPopLeadingKind,
+    wakeOption,
+    wakeAllWakers
+};
+import std::core::ownership { Clone };
+import std::core::types { List, Option };
+import std::sync::locks { Mutex, RwCore };
 import std::sync::ordered { Held, LevelTag };
-import std::async::waiter { WaitQueue, wqNew, wqContains, wqFrontKind, wqRegister, wqRegisterKind, wqCancel, wqPopOne, wqPopLeadingKind, wakeOption, wakeAllWakers };
+import std::task::task { Waker, Context };
 
 ghost struct SealedOrdId {
     pub id: Int,
@@ -43,7 +55,7 @@ struct AsyncOrdMutexInner<T> {
     core: RwCore<T>,
 };
 
-fn ordLockStep<T>(inner: &AsyncOrdMutexInner<T>, curWid: Int, w: &Waker) -> Int [{ }] [{ }] ~ {
+fn ordLockStep<T>(inner: &AsyncOrdMutexInner<T>, curWid: Int, w: &Waker) -> Int [{}] [{}] ~ {
     g = (*inner).state.lockVal();
     if !g.value.locked {
         g.value.locked = true;
@@ -58,10 +70,10 @@ fn ordLockStep<T>(inner: &AsyncOrdMutexInner<T>, curWid: Int, w: &Waker) -> Int 
     return wid;
 };
 
-fn ordLockWait<T>(inner: &AsyncOrdMutexInner<T>, startWid: Int) -> Int [{ }] [{ }] ~ {
+fn ordLockWait<T>(inner: &AsyncOrdMutexInner<T>, startWid: Int) -> Int [{}] [{}] ~ {
     (parker, w) = Parker::new();
     curWid = startWid;
-    while true [{ }] ~ {
+    while true [{}] ~ {
         res = ordLockStep(inner, curWid, &w);
         if res < 0 { return 0; };
         curWid = res;
@@ -78,13 +90,14 @@ linear struct AsyncOrderedMutexGuard<T> {
     pub level: Int,
     pub ghost prev: LevelTag,
     ghost sealed: SealedOrdId,
-} invariant [{
-    affirm level > 0;
-    affirm prev.value >= 0;
-    affirm prev.value < level;
-    affirm lockId = sealed.id;
-    affirm level = sealed.level;
-}];
+} invariant
+    [{
+        affirm level > 0;
+        affirm prev.value >= 0;
+        affirm prev.value < level;
+        affirm lockId = sealed.id;
+        affirm level = sealed.level;
+    }];
 
 // Linear future representing an in-flight async acquisition of an AsyncOrderedMutex<T>.
 // Must be driven to completion (`pollStep` + `takeGuard` or `wait`) or explicitly cancelled
@@ -98,20 +111,21 @@ linear struct AsyncOrderedLockFut<T> {
     pub ghost held: Held,
     ghost sealed: SealedOrdId,
     ghost sealedReady: SealedOrdReady,
-} invariant [{
-    affirm level > 0;
-    affirm held.maxLevel >= 0;
-    affirm level > held.maxLevel;
-    affirm lockId = sealed.id;
-    affirm level = sealed.level;
-    affirm ready = sealedReady.value;
-}];
+} invariant
+    [{
+        affirm level > 0;
+        affirm held.maxLevel >= 0;
+        affirm level > held.maxLevel;
+        affirm lockId = sealed.id;
+        affirm level = sealed.level;
+        affirm ready = sealedReady.value;
+    }];
 
 impl<T> AsyncOrderedLockFut<T> {
     // Poll once: if acquired, returns Self with `ready = true`; otherwise registers the task's
     // Waker and returns Self with `ready = false`.
     fn pollStep(self: Self, cx: &Context) -> Self
-        [{ }]
+        [{}]
         [{
             affirm return.lockId = self.lockId;
             affirm return.level = self.level;
@@ -167,7 +181,7 @@ impl<T> AsyncOrderedLockFut<T> {
 
     // Park the current thread until the ordered mutex is acquired (or return immediately if ready).
     fn wait(self: Self) -> (AsyncOrderedMutexGuard<T>, ghost Held)
-        [{ }]
+        [{}]
         [{
             affirm return.0.lockId = self.lockId;
             affirm return.0.level = self.level;
@@ -190,11 +204,12 @@ struct AsyncOrderedMutex<T> {
     pub lockId: Int,
     pub level: Int,
     ghost sealed: SealedOrdId,
-} invariant [{
-    affirm level > 0;
-    affirm lockId = sealed.id;
-    affirm level = sealed.level;
-}];
+} invariant
+    [{
+        affirm level > 0;
+        affirm lockId = sealed.id;
+        affirm level = sealed.level;
+    }];
 
 impl<T> AsyncOrderedMutex<T> {
     fn new(value: T, level: Int) -> Self
@@ -210,7 +225,7 @@ impl<T> AsyncOrderedMutex<T> {
     };
 
     fn clone(self: &Self) -> Self
-        [{ }]
+        [{}]
         [{ affirm return.lockId = self.lockId; affirm return.level = self.level; }]
     {
         return Self { inner: self.inner.clone(), lockId: self.lockId, level: self.level, sealed: SealedOrdId { id: self.sealed.id, level: self.sealed.level } };
@@ -261,7 +276,7 @@ impl<T> AsyncOrderedMutex<T> {
 
     fn set(self: &Self, guard: &AsyncOrderedMutexGuard<T>, value: T) -> Int
         [{ affirm guard.lockId = self.lockId; affirm guard.level = self.level; }]
-        [{ }]
+        [{}]
     {
         if !guard.inner.ptrEq(&self.inner) { return intrinsic::trap(102); };
         return (*self.inner).core.writeSet(value);
@@ -269,7 +284,7 @@ impl<T> AsyncOrderedMutex<T> {
 
     fn replace(self: &Self, guard: &AsyncOrderedMutexGuard<T>, value: T) -> T
         [{ affirm guard.lockId = self.lockId; affirm guard.level = self.level; }]
-        [{ }]
+        [{}]
     {
         if !guard.inner.ptrEq(&self.inner) { return intrinsic::trap(102); };
         return (*self.inner).core.writeReplace(value);
@@ -278,7 +293,7 @@ impl<T> AsyncOrderedMutex<T> {
     // Uses fractional read shares so nested &self reads (e.g. withRef calling get/withRef) never trap.
     fn withRef<R, F: Fn(self, &T) -> R>(self: &Self, guard: &AsyncOrderedMutexGuard<T>, f: F) -> R
         [{ affirm guard.lockId = self.lockId; affirm guard.level = self.level; }]
-        [{ }]
+        [{}]
     {
         if !guard.inner.ptrEq(&self.inner) { return intrinsic::trap(102); };
         return (*self.inner).core.withRead(f);
@@ -286,7 +301,7 @@ impl<T> AsyncOrderedMutex<T> {
 
     fn withGuard<R, F: Fn(self, &mut T) -> R>(self: &Self, guard: &AsyncOrderedMutexGuard<T>, f: F) -> R
         [{ affirm guard.lockId = self.lockId; affirm guard.level = self.level; }]
-        [{ }]
+        [{}]
     {
         if !guard.inner.ptrEq(&self.inner) { return intrinsic::trap(102); };
         return (*self.inner).core.withWrite(f);
@@ -296,7 +311,7 @@ impl<T> AsyncOrderedMutex<T> {
 impl<T: Clone> AsyncOrderedMutex<T> {
     fn get(self: &Self, guard: &AsyncOrderedMutexGuard<T>) -> T
         [{ affirm guard.lockId = self.lockId; affirm guard.level = self.level; }]
-        [{ }]
+        [{}]
     {
         if !guard.inner.ptrEq(&self.inner) { return intrinsic::trap(102); };
         return (*self.inner).core.readGet();
@@ -342,7 +357,7 @@ struct AsyncOrdRwInner<T> {
     core: RwCore<T>,
 };
 
-fn ordRwWakeEligible(state: &Mutex<AsyncOrdRwState>) -> Int [{ }] [{ }] ~ {
+fn ordRwWakeEligible(state: &Mutex<AsyncOrdRwState>) -> Int [{}] [{}] ~ {
     g = state.lockVal();
     front = wqFrontKind(&g.value.wq);
     if !g.value.writer && g.value.readers = 0 && front = 2 {
@@ -359,7 +374,7 @@ fn ordRwWakeEligible(state: &Mutex<AsyncOrdRwState>) -> Int [{ }] [{ }] ~ {
     return 0;
 };
 
-fn ordRwReadStep<T>(inner: &AsyncOrdRwInner<T>, curWid: Int, w: &Waker) -> Int [{ }] [{ }] ~ {
+fn ordRwReadStep<T>(inner: &AsyncOrdRwInner<T>, curWid: Int, w: &Waker) -> Int [{}] [{}] ~ {
     g = (*inner).state.lockVal();
     if !g.value.writer && (wqFrontKind(&g.value.wq) != 2 || (curWid > 0 && !wqContains(&g.value.wq, curWid))) {
         g.value.readers = g.value.readers + 1;
@@ -372,10 +387,10 @@ fn ordRwReadStep<T>(inner: &AsyncOrdRwInner<T>, curWid: Int, w: &Waker) -> Int [
     return wid;
 };
 
-fn ordRwReadWait<T>(inner: &AsyncOrdRwInner<T>, startWid: Int) -> Int [{ }] [{ }] ~ {
+fn ordRwReadWait<T>(inner: &AsyncOrdRwInner<T>, startWid: Int) -> Int [{}] [{}] ~ {
     (parker, w) = Parker::new();
     curWid = startWid;
-    while true [{ }] ~ {
+    while true [{}] ~ {
         res = ordRwReadStep(inner, curWid, &w);
         if res < 0 { return 0; };
         curWid = res;
@@ -384,7 +399,7 @@ fn ordRwReadWait<T>(inner: &AsyncOrdRwInner<T>, startWid: Int) -> Int [{ }] [{ }
     return 0;
 };
 
-fn ordRwWriteStep<T>(inner: &AsyncOrdRwInner<T>, curWid: Int, w: &Waker) -> Int [{ }] [{ }] ~ {
+fn ordRwWriteStep<T>(inner: &AsyncOrdRwInner<T>, curWid: Int, w: &Waker) -> Int [{}] [{}] ~ {
     g = (*inner).state.lockVal();
     if !g.value.writer && g.value.readers = 0 {
         g.value.writer = true;
@@ -397,10 +412,10 @@ fn ordRwWriteStep<T>(inner: &AsyncOrdRwInner<T>, curWid: Int, w: &Waker) -> Int 
     return wid;
 };
 
-fn ordRwWriteWait<T>(inner: &AsyncOrdRwInner<T>, startWid: Int) -> Int [{ }] [{ }] ~ {
+fn ordRwWriteWait<T>(inner: &AsyncOrdRwInner<T>, startWid: Int) -> Int [{}] [{}] ~ {
     (parker, w) = Parker::new();
     curWid = startWid;
-    while true [{ }] ~ {
+    while true [{}] ~ {
         res = ordRwWriteStep(inner, curWid, &w);
         if res < 0 { return 0; };
         curWid = res;
@@ -416,13 +431,14 @@ linear struct AsyncOrderedReadGuard<T> {
     pub level: Int,
     pub ghost prev: LevelTag,
     ghost sealed: SealedOrdId,
-} invariant [{
-    affirm level > 0;
-    affirm prev.value >= 0;
-    affirm prev.value < level;
-    affirm lockId = sealed.id;
-    affirm level = sealed.level;
-}];
+} invariant
+    [{
+        affirm level > 0;
+        affirm prev.value >= 0;
+        affirm prev.value < level;
+        affirm lockId = sealed.id;
+        affirm level = sealed.level;
+    }];
 
 linear struct AsyncOrderedWriteGuard<T> {
     inner: Arc<AsyncOrdRwInner<T>>,
@@ -430,13 +446,14 @@ linear struct AsyncOrderedWriteGuard<T> {
     pub level: Int,
     pub ghost prev: LevelTag,
     ghost sealed: SealedOrdId,
-} invariant [{
-    affirm level > 0;
-    affirm prev.value >= 0;
-    affirm prev.value < level;
-    affirm lockId = sealed.id;
-    affirm level = sealed.level;
-}];
+} invariant
+    [{
+        affirm level > 0;
+        affirm prev.value >= 0;
+        affirm prev.value < level;
+        affirm lockId = sealed.id;
+        affirm level = sealed.level;
+    }];
 
 @sharesInner
 linear struct AsyncOrderedReadFut<T> {
@@ -448,14 +465,15 @@ linear struct AsyncOrderedReadFut<T> {
     pub ghost held: Held,
     ghost sealed: SealedOrdId,
     ghost sealedReady: SealedOrdReady,
-} invariant [{
-    affirm level > 0;
-    affirm held.maxLevel >= 0;
-    affirm level > held.maxLevel;
-    affirm lockId = sealed.id;
-    affirm level = sealed.level;
-    affirm ready = sealedReady.value;
-}];
+} invariant
+    [{
+        affirm level > 0;
+        affirm held.maxLevel >= 0;
+        affirm level > held.maxLevel;
+        affirm lockId = sealed.id;
+        affirm level = sealed.level;
+        affirm ready = sealedReady.value;
+    }];
 
 linear struct AsyncOrderedWriteFut<T> {
     inner: Arc<AsyncOrdRwInner<T>>,
@@ -466,18 +484,19 @@ linear struct AsyncOrderedWriteFut<T> {
     pub ghost held: Held,
     ghost sealed: SealedOrdId,
     ghost sealedReady: SealedOrdReady,
-} invariant [{
-    affirm level > 0;
-    affirm held.maxLevel >= 0;
-    affirm level > held.maxLevel;
-    affirm lockId = sealed.id;
-    affirm level = sealed.level;
-    affirm ready = sealedReady.value;
-}];
+} invariant
+    [{
+        affirm level > 0;
+        affirm held.maxLevel >= 0;
+        affirm level > held.maxLevel;
+        affirm lockId = sealed.id;
+        affirm level = sealed.level;
+        affirm ready = sealedReady.value;
+    }];
 
 impl<T> AsyncOrderedReadFut<T> {
     fn pollStep(self: Self, cx: &Context) -> Self
-        [{ }]
+        [{}]
         [{
             affirm return.lockId = self.lockId;
             affirm return.level = self.level;
@@ -525,7 +544,7 @@ impl<T> AsyncOrderedReadFut<T> {
     };
 
     fn wait(self: Self) -> (AsyncOrderedReadGuard<T>, ghost Held)
-        [{ }]
+        [{}]
         [{
             affirm return.0.lockId = self.lockId;
             affirm return.0.level = self.level;
@@ -545,7 +564,7 @@ impl<T> AsyncOrderedReadFut<T> {
 
 impl<T> AsyncOrderedWriteFut<T> {
     fn pollStep(self: Self, cx: &Context) -> Self
-        [{ }]
+        [{}]
         [{
             affirm return.lockId = self.lockId;
             affirm return.level = self.level;
@@ -593,7 +612,7 @@ impl<T> AsyncOrderedWriteFut<T> {
     };
 
     fn wait(self: Self) -> (AsyncOrderedWriteGuard<T>, ghost Held)
-        [{ }]
+        [{}]
         [{
             affirm return.0.lockId = self.lockId;
             affirm return.0.level = self.level;
@@ -617,11 +636,12 @@ struct AsyncOrderedRwLock<T> {
     pub lockId: Int,
     pub level: Int,
     ghost sealed: SealedOrdId,
-} invariant [{
-    affirm level > 0;
-    affirm lockId = sealed.id;
-    affirm level = sealed.level;
-}];
+} invariant
+    [{
+        affirm level > 0;
+        affirm lockId = sealed.id;
+        affirm level = sealed.level;
+    }];
 
 impl<T> AsyncOrderedRwLock<T> {
     fn new(value: T, level: Int) -> Self
@@ -637,7 +657,7 @@ impl<T> AsyncOrderedRwLock<T> {
     };
 
     fn clone(self: &Self) -> Self
-        [{ }]
+        [{}]
         [{ affirm return.lockId = self.lockId; affirm return.level = self.level; }]
     {
         return Self { inner: self.inner.clone(), lockId: self.lockId, level: self.level, sealed: SealedOrdId { id: self.sealed.id, level: self.sealed.level } };
@@ -749,7 +769,7 @@ impl<T> AsyncOrderedRwLock<T> {
 
     fn withReadGuard<R, F: Fn(self, &T) -> R>(self: &Self, guard: &AsyncOrderedReadGuard<T>, f: F) -> R
         [{ affirm guard.lockId = self.lockId; affirm guard.level = self.level; }]
-        [{ }]
+        [{}]
     {
         if !guard.inner.ptrEq(&self.inner) { return intrinsic::trap(102); };
         return (*self.inner).core.withRead(f);
@@ -757,7 +777,7 @@ impl<T> AsyncOrderedRwLock<T> {
 
     fn withWriteGuard<R, F: Fn(self, &mut T) -> R>(self: &Self, guard: &AsyncOrderedWriteGuard<T>, f: F) -> R
         [{ affirm guard.lockId = self.lockId; affirm guard.level = self.level; }]
-        [{ }]
+        [{}]
     {
         if !guard.inner.ptrEq(&self.inner) { return intrinsic::trap(102); };
         return (*self.inner).core.withWrite(f);
@@ -765,7 +785,7 @@ impl<T> AsyncOrderedRwLock<T> {
 
     fn writeSet(self: &Self, guard: &AsyncOrderedWriteGuard<T>, value: T) -> Int
         [{ affirm guard.lockId = self.lockId; affirm guard.level = self.level; }]
-        [{ }]
+        [{}]
     {
         if !guard.inner.ptrEq(&self.inner) { return intrinsic::trap(102); };
         return (*self.inner).core.writeSet(value);
@@ -773,7 +793,7 @@ impl<T> AsyncOrderedRwLock<T> {
 
     fn writeReplace(self: &Self, guard: &AsyncOrderedWriteGuard<T>, value: T) -> T
         [{ affirm guard.lockId = self.lockId; affirm guard.level = self.level; }]
-        [{ }]
+        [{}]
     {
         if !guard.inner.ptrEq(&self.inner) { return intrinsic::trap(102); };
         return (*self.inner).core.writeReplace(value);
@@ -783,7 +803,7 @@ impl<T> AsyncOrderedRwLock<T> {
 impl<T: Clone> AsyncOrderedRwLock<T> {
     fn readGet(self: &Self, guard: &AsyncOrderedReadGuard<T>) -> T
         [{ affirm guard.lockId = self.lockId; affirm guard.level = self.level; }]
-        [{ }]
+        [{}]
     {
         if !guard.inner.ptrEq(&self.inner) { return intrinsic::trap(102); };
         return (*self.inner).core.readGet();
@@ -792,7 +812,7 @@ impl<T: Clone> AsyncOrderedRwLock<T> {
     // Uses fractional read shares so re-entrant &self reads while holding a write guard never trap.
     fn writeGet(self: &Self, guard: &AsyncOrderedWriteGuard<T>) -> T
         [{ affirm guard.lockId = self.lockId; affirm guard.level = self.level; }]
-        [{ }]
+        [{}]
     {
         if !guard.inner.ptrEq(&self.inner) { return intrinsic::trap(102); };
         return (*self.inner).core.readGet();

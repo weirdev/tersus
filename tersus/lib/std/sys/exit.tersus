@@ -1,16 +1,35 @@
 // Freestanding exit/teardown helpers (flushes stdout/stderr, cleans up I/O buffers, checks leaks / releases chunks, exits).
 // Kept separate from std::sys::runtime so binaries calling rtEntryFinish do not pull in @export runtime entry points.
-import std::sys::mem { rtWordAddr, slotIoPoolState, slotIoPoolActive, slotIoPoolMeta, slotTimerDriverState };
-import std::sys::linux { sysExit, pageFree, sysGettid, sysFutexWait, sysFutexWaitShared, sysFutexWakeAll };
-import std::sys::console { rtFlushStdout, rtFlushStderr };
+import std::sys::alloc {
+    workerStatsCache,
+    isCheckedMode,
+    checkedCheckLeaks,
+    systemReleaseChunks,
+    rtFreePtr
+};
 import std::sys::allocstats { rtWorkerEpoch, rtAllocStatsEnabled };
-import std::sys::alloc { workerStatsCache, isCheckedMode, checkedCheckLeaks, systemReleaseChunks, rtFreePtr };
+import std::sys::console { rtFlushStdout, rtFlushStderr };
 import std::sys::io { rtCleanupIoBuffers };
+import std::sys::linux {
+    sysExit,
+    pageFree,
+    sysGettid,
+    sysFutexWait,
+    sysFutexWaitShared,
+    sysFutexWakeAll
+};
+import std::sys::mem {
+    rtWordAddr,
+    slotIoPoolState,
+    slotIoPoolActive,
+    slotIoPoolMeta,
+    slotTimerDriverState
+};
 
-fn sysLinuxThreadJoin(ctrl: Int) -> Int [{ }] [{ }] ~ {
+fn sysLinuxThreadJoin(ctrl: Int) -> Int [{}] [{}] ~ {
     if ctrl = 0 { return 0; };
     tid = intrinsic::atomicLoad32(ctrl, 1);
-    while tid != 0 [{ }] ~ {
+    while tid != 0 [{}] ~ {
         dw = sysFutexWaitShared(ctrl, tid);
         tid = intrinsic::atomicLoad32(ctrl, 1);
     };
@@ -34,7 +53,7 @@ fn sysLinuxThreadJoin(ctrl: Int) -> Int [{ }] [{ }] ~ {
     return res;
 };
 
-fn ioPoolWorkerIndex(meta: Int, tid: Int) -> Int [{ }] [{ }] {
+fn ioPoolWorkerIndex(meta: Int, tid: Int) -> Int [{}] [{}] {
     if meta = 0 || tid <= 0 { return 0 - 1; };
     n = intrinsic::atomicLoad64(meta + 64, 1);
     if n < 0 { n = 0; };
@@ -47,9 +66,9 @@ fn ioPoolWorkerIndex(meta: Int, tid: Int) -> Int [{ }] [{ }] {
     return 0 - 1;
 };
 
-fn waitIoPoolIdle(activeAddr: Int) -> Int [{ }] [{ }] ~ {
+fn waitIoPoolIdle(activeAddr: Int) -> Int [{}] [{}] ~ {
     a = intrinsic::atomicLoad64(activeAddr, 4);
-    while a != 0 [{ }] ~ {
+    while a != 0 [{}] ~ {
         dw = sysFutexWait(activeAddr, a);
         a = intrinsic::atomicLoad64(activeAddr, 4);
     };
@@ -57,7 +76,7 @@ fn waitIoPoolIdle(activeAddr: Int) -> Int [{ }] [{ }] ~ {
 };
 
 // A pool worker must never own or wait for teardown: the owner has to join it.
-fn isIoPoolWorkerThread(activeAddr: Int) -> Bool [{ }] [{ }] {
+fn isIoPoolWorkerThread(activeAddr: Int) -> Bool [{}] [{}] {
     dIn = intrinsic::atomicRmw64(activeAddr, 1, 1, 4);
     meta = intrinsic::atomicLoad64(rtWordAddr(slotIoPoolMeta()), 4);
     isWorker = ioPoolWorkerIndex(meta, sysGettid()) >= 0;
@@ -72,11 +91,11 @@ fn isIoPoolWorkerThread(activeAddr: Int) -> Bool [{ }] [{ }] {
 // frees each spawnTask result slot and the metadata page, and then publishes 3 (shut down)
 // — all BEFORE rtFlushStdout and checkedCheckLeaks, with zero std::sync imports in runtime.ll.
 // Concurrent callers return once the slot reaches 3. Returns 1, doing nothing, when called on a pool worker.
-fn rtShutdownDefaultIoPool() -> Int [{ }] [{ }] ~ {
+fn rtShutdownDefaultIoPool() -> Int [{}] [{}] ~ {
     slotAddr = rtWordAddr(slotIoPoolState());
     activeAddr = rtWordAddr(slotIoPoolActive());
     meta = 0;
-    while meta = 0 [{ }] ~ {
+    while meta = 0 [{}] ~ {
         cur = intrinsic::atomicLoad64(slotAddr, 4);
         if cur = 3 { return 0; };
         if cur >= 2 && isIoPoolWorkerThread(activeAddr) { return 1; };
@@ -100,7 +119,7 @@ fn rtShutdownDefaultIoPool() -> Int [{ }] [{ }] ~ {
 
     qCtrl = intrinsic::atomicLoad64(meta + 88, 1);
     if qCtrl != 0 {
-        while intrinsic::atomicCmpXchg32(qCtrl, 0, 1, 1, 0) != 0 [{ }] ~ {
+        while intrinsic::atomicCmpXchg32(qCtrl, 0, 1, 1, 0) != 0 [{}] ~ {
             dh = intrinsic::spinHint();
         };
         dCl = intrinsic::atomicStore64(qCtrl + 48, 1, 2);
@@ -145,7 +164,7 @@ fn rtShutdownDefaultIoPool() -> Int [{ }] [{ }] ~ {
 // closes the command channel BEFORE signaling meta+16=1 (preventing qCtrl UAF),
 // wakes and joins the timer thread on both freestanding (0) and hosted pthread (1) backends,
 // frees its spawn slot, and releases the 4 KiB metadata page BEFORE checkedCheckLeaks.
-fn rtShutdownDefaultTimerDriver() -> Int [{ }] [{ }] ~ {
+fn rtShutdownDefaultTimerDriver() -> Int [{}] [{}] ~ {
     slotAddr = rtWordAddr(slotTimerDriverState());
     meta = intrinsic::atomicLoad64(slotAddr, 1);
     if meta <= 2 {
@@ -160,7 +179,7 @@ fn rtShutdownDefaultTimerDriver() -> Int [{ }] [{ }] ~ {
     // Close qCtrl BEFORE setting meta+16=1 so the daemon cannot exit and free qCtrl while we hold its lock.
     qCtrl = intrinsic::atomicLoad64(meta + 88, 1);
     if qCtrl != 0 {
-        while intrinsic::atomicCmpXchg32(qCtrl, 0, 1, 1, 0) != 0 [{ }] ~ {
+        while intrinsic::atomicCmpXchg32(qCtrl, 0, 1, 1, 0) != 0 [{}] ~ {
             dh = intrinsic::spinHint();
         };
         dCl = intrinsic::atomicStore64(qCtrl + 48, 1, 2);
@@ -192,7 +211,7 @@ fn rtShutdownDefaultTimerDriver() -> Int [{ }] [{ }] ~ {
     return 0;
 };
 
-fn sysFinishNoExit() -> Int [{ }] [{ }] ~ {
+fn sysFinishNoExit() -> Int [{}] [{}] ~ {
     poolDeclined = rtShutdownDefaultIoPool() != 0;
     // On a pool worker (libc exit() from a task) the other workers still run and may use timers and heap memory.
     if poolDeclined {
@@ -212,11 +231,11 @@ fn sysFinishNoExit() -> Int [{ }] [{ }] ~ {
     return 0;
 };
 
-fn sysFinish(exitCode: Int) -> Int [{ }] [{ }] ~ {
+fn sysFinish(exitCode: Int) -> Int [{}] [{}] ~ {
     d0 = sysFinishNoExit();
     return sysExit(exitCode);
 };
 
-fn rtEntryFinish(exitCode: Int) -> Int [{ }] [{ }] ~ {
+fn rtEntryFinish(exitCode: Int) -> Int [{}] [{}] ~ {
     return sysFinish(exitCode);
 };

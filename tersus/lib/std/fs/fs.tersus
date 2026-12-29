@@ -1,15 +1,31 @@
 // Synchronous filesystem APIs: affine File, linear CheckedFile, OpenOptions,
 // Metadata/DirEntry/readDir, hardened writeAtomic, and bounded non-following removeDirAll.
-import std::core::types { List, Result, Slice };
 import std::core::ownership { Clone, Copy, Drop };
-import std::core::storage { listAsSlice, listByteSlicePtr, sliceBytePtr, listByteFillFrom, listFromEmptyBlock, listSpareCapacity, sliceGetByte };
-import std::word { Byte, toByte, toInt };
+import std::core::storage {
+    listAsSlice,
+    listByteSlicePtr,
+    sliceBytePtr,
+    listByteFillFrom,
+    listFromEmptyBlock,
+    listSpareCapacity,
+    sliceGetByte
+};
+import std::core::types { List, Result, Slice };
 import std::eq { Eq };
+import std::io {
+    IoError,
+    IoErrorKind,
+    SeekFrom,
+    Read,
+    Write,
+    Seek,
+    readAll,
+    writeAll,
+    writeStrView
+};
+import std::io::io;
 import std::ops { Hash, hashCombine };
 import std::string { String, Str };
-import std::io::io;
-import std::io { IoError, IoErrorKind, SeekFrom, Read, Write, Seek, readAll, writeAll, writeStrView };
-import std::sys::mem { rtWordAddr, slotFsTmpSeq };
 import std::sys::alloc { checkedTryAlloc, isCheckedMode, systemTryAlloc };
 import std::sys::directory { readDirectoryBatch, directoryNameLength };
 import std::sys::linux {
@@ -23,10 +39,12 @@ import std::sys::linux {
     sysStat, sysFstat, sysFstatat, sysLseek, sysFsync, sysFdatasync, sysFtruncate,
     sysFchmod, sysGetPid, sysUnlink, sysUnlinkAt, sysRename, sysMkdir, sysSymlink
 };
+import std::sys::mem { rtWordAddr, slotFsTmpSeq };
+import std::word { Byte, toByte, toInt };
 
 // ---------------- Path buffer helper (per-call, zero global lock) ----------------
 
-fn makeCPath<'a>(path: Str<'a>) -> Result<List<Byte>, IoError> [{ }] [{ }] {
+fn makeCPath<'a>(path: Str<'a>) -> Result<List<Byte>, IoError> [{}] [{}] {
     n = path.bytes.len;
     if n = 0 || n > 4095 {
         return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) };
@@ -45,7 +63,7 @@ fn makeCPath<'a>(path: Str<'a>) -> Result<List<Byte>, IoError> [{ }] [{ }] {
     return Result::Ok { value: out };
 };
 
-fn cpathPtr(cp: &List<Byte>) -> Int [{ }] [{ }] {
+fn cpathPtr(cp: &List<Byte>) -> Int [{}] [{}] {
     return listByteSlicePtr(cp, 0, size(cp));
 };
 
@@ -63,7 +81,7 @@ impl Copy for FileType { };
 impl Eq for FileType { };
 
 impl Hash for FileType {
-    fn hash(self: &Self) -> Int [{ }] [{ affirm return >= 0; affirm return < 2147483647; }] {
+    fn hash(self: &Self) -> Int [{}] [{ affirm return >= 0; affirm return < 2147483647; }] {
         tag = match *self {
             FileType::File => 1,
             FileType::Directory => 2,
@@ -72,7 +90,10 @@ impl Hash for FileType {
         };
         return hashCombine(113, tag);
     };
-    ghost fn hashEq(self: &Self, other: &Self) -> Int [{ affirm self = other; }] [{ affirm Hash::hash(self) = Hash::hash(other); }] { return 0; };
+    ghost fn hashEq(self: &Self, other: &Self) -> Int
+        [{ affirm self = other; }]
+        [{ affirm Hash::hash(self) = Hash::hash(other); }]
+    { return 0; };
 };
 
 struct Metadata {
@@ -80,19 +101,20 @@ struct Metadata {
     pub size: Int,
     pub mode: Int,
     pub mtimeSec: Int,
-} invariant [{
-    affirm size >= 0;
-}];
+} invariant [{ affirm size >= 0; }];
 
 impl Clone for Metadata { };
 impl Copy for Metadata { };
 impl Eq for Metadata { };
 
 impl Hash for Metadata {
-    fn hash(self: &Self) -> Int [{ }] [{ affirm return >= 0; affirm return < 2147483647; }] {
+    fn hash(self: &Self) -> Int [{}] [{ affirm return >= 0; affirm return < 2147483647; }] {
         return hashCombine(hashCombine(hashCombine(self.fileType.hash(), self.size.hash()), self.mode.hash()), self.mtimeSec.hash());
     };
-    ghost fn hashEq(self: &Self, other: &Self) -> Int [{ affirm self = other; }] [{ affirm Hash::hash(self) = Hash::hash(other); }] { return 0; };
+    ghost fn hashEq(self: &Self, other: &Self) -> Int
+        [{ affirm self = other; }]
+        [{ affirm Hash::hash(self) = Hash::hash(other); }]
+    { return 0; };
 };
 
 struct DirEntry {
@@ -104,13 +126,16 @@ impl Clone for DirEntry { };
 impl Eq for DirEntry { };
 
 impl Hash for DirEntry {
-    fn hash(self: &Self) -> Int [{ }] [{ affirm return >= 0; affirm return < 2147483647; }] {
+    fn hash(self: &Self) -> Int [{}] [{ affirm return >= 0; affirm return < 2147483647; }] {
         return hashCombine(self.name.hash(), self.fileType.hash());
     };
-    ghost fn hashEq(self: &Self, other: &Self) -> Int [{ affirm self = other; }] [{ affirm Hash::hash(self) = Hash::hash(other); }] { return 0; };
+    ghost fn hashEq(self: &Self, other: &Self) -> Int
+        [{ affirm self = other; }]
+        [{ affirm Hash::hash(self) = Hash::hash(other); }]
+    { return 0; };
 };
 
-fn parseStatBuf(stMem: Int) -> Metadata [{ }] [{ }] {
+fn parseStatBuf(stMem: Int) -> Metadata [{}] [{}] {
     mode32 = intrinsic::bitAnd(intrinsic::rawLoadInt(stMem + statOffMode()), 4294967295);
     kindBits = intrinsic::bitAnd(mode32, sIfmt());
     ft = FileType::Other;
@@ -123,7 +148,7 @@ fn parseStatBuf(stMem: Int) -> Metadata [{ }] [{ }] {
     return Metadata { fileType: ft, size: sz, mode: mode32, mtimeSec: mt };
 };
 
-fn metadata<'a>(path: Str<'a>) -> Result<Metadata, IoError> [{ }] [{ }] ~ {
+fn metadata<'a>(path: Str<'a>) -> Result<Metadata, IoError> [{}] [{}] ~ {
     cpr = makeCPath(path);
     if cpr is Result::Err { return Result::Err { error: (cpr as Result::Err).error }; };
     cp = (cpr as Result::Ok).value;
@@ -139,7 +164,7 @@ fn metadata<'a>(path: Str<'a>) -> Result<Metadata, IoError> [{ }] [{ }] ~ {
     return Result::Ok { value: md };
 };
 
-fn symlinkMetadata<'a>(path: Str<'a>) -> Result<Metadata, IoError> [{ }] [{ }] ~ {
+fn symlinkMetadata<'a>(path: Str<'a>) -> Result<Metadata, IoError> [{}] [{}] ~ {
     cpr = makeCPath(path);
     if cpr is Result::Err { return Result::Err { error: (cpr as Result::Err).error }; };
     cp = (cpr as Result::Ok).value;
@@ -155,7 +180,7 @@ fn symlinkMetadata<'a>(path: Str<'a>) -> Result<Metadata, IoError> [{ }] [{ }] ~
     return Result::Ok { value: md };
 };
 
-fn exists<'a>(path: Str<'a>) -> Bool [{ }] [{ }] ~ {
+fn exists<'a>(path: Str<'a>) -> Bool [{}] [{}] ~ {
     r = metadata(path);
     return r is Result::Ok;
 };
@@ -164,9 +189,7 @@ fn exists<'a>(path: Str<'a>) -> Bool [{ }] [{ }] ~ {
 
 struct File {
     fd: Int,
-} invariant [{
-    affirm fd >= 0;
-}];
+} invariant [{ affirm fd >= 0; }];
 
 impl Drop for File {
     fn drop(self: Self) -> Int {
@@ -194,7 +217,7 @@ impl Clone for OpenOptions { };
 impl Copy for OpenOptions { };
 
 impl OpenOptions {
-    fn new() -> Self [{ }] [{ }] {
+    fn new() -> Self [{}] [{}] {
         return Self {
             readFlag: false,
             writeFlag: false,
@@ -206,35 +229,35 @@ impl OpenOptions {
         };
     };
 
-    fn read(self: Self, v: Bool) -> Self [{ }] [{ }] {
+    fn read(self: Self, v: Bool) -> Self [{}] [{}] {
         return Self { readFlag: v, ..self };
     };
 
-    fn write(self: Self, v: Bool) -> Self [{ }] [{ }] {
+    fn write(self: Self, v: Bool) -> Self [{}] [{}] {
         return Self { writeFlag: v, ..self };
     };
 
-    fn append(self: Self, v: Bool) -> Self [{ }] [{ }] {
+    fn append(self: Self, v: Bool) -> Self [{}] [{}] {
         return Self { appendFlag: v, ..self };
     };
 
-    fn truncate(self: Self, v: Bool) -> Self [{ }] [{ }] {
+    fn truncate(self: Self, v: Bool) -> Self [{}] [{}] {
         return Self { truncateFlag: v, ..self };
     };
 
-    fn create(self: Self, v: Bool) -> Self [{ }] [{ }] {
+    fn create(self: Self, v: Bool) -> Self [{}] [{}] {
         return Self { createFlag: v, ..self };
     };
 
-    fn createNew(self: Self, v: Bool) -> Self [{ }] [{ }] {
+    fn createNew(self: Self, v: Bool) -> Self [{}] [{}] {
         return Self { createNewFlag: v, ..self };
     };
 
-    fn mode(self: Self, m: Int) -> Self [{ }] [{ }] {
+    fn mode(self: Self, m: Int) -> Self [{}] [{}] {
         return Self { modeVal: m, ..self };
     };
 
-    fn open<'a>(self: &Self, path: Str<'a>) -> Result<File, IoError> [{ }] [{ }] ~ {
+    fn open<'a>(self: &Self, path: Str<'a>) -> Result<File, IoError> [{}] [{}] ~ {
         wantWrite = self.writeFlag || self.appendFlag;
         if !self.readFlag && !wantWrite {
             return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) };
@@ -269,27 +292,27 @@ impl OpenOptions {
 };
 
 impl File {
-    fn open<'a>(path: Str<'a>) -> Result<Self, IoError> [{ }] [{ }] ~ {
+    fn open<'a>(path: Str<'a>) -> Result<Self, IoError> [{}] [{}] ~ {
         opts = OpenOptions::new().read(true);
         return opts.open(path);
     };
 
-    fn create<'a>(path: Str<'a>) -> Result<Self, IoError> [{ }] [{ }] ~ {
+    fn create<'a>(path: Str<'a>) -> Result<Self, IoError> [{}] [{}] ~ {
         opts = OpenOptions::new().write(true).create(true).truncate(true);
         return opts.open(path);
     };
 
-    fn createNew<'a>(path: Str<'a>) -> Result<Self, IoError> [{ }] [{ }] ~ {
+    fn createNew<'a>(path: Str<'a>) -> Result<Self, IoError> [{}] [{}] ~ {
         opts = OpenOptions::new().write(true).createNew(true);
         return opts.open(path);
     };
 
     // Destructure self to suppress Drop and surface close(2) errors cleanly.
-    fn asRawFd(self: &Self) -> Int [{ }] [{ }] {
+    fn asRawFd(self: &Self) -> Int [{}] [{}] {
         return self.fd;
     };
 
-    fn close(self: Self) -> Result<Int, IoError> [{ }] [{ }] {
+    fn close(self: Self) -> Result<Int, IoError> [{}] [{}] {
         File { fd: fd } = self;
         rc = sysClose(fd);
         if rc < 0 {
@@ -298,18 +321,21 @@ impl File {
         return Result::Ok { value: 0 };
     };
 
-    fn intoChecked(self: Self) -> CheckedFile [{ }] [{ }] {
+    fn intoChecked(self: Self) -> CheckedFile [{}] [{}] {
         return CheckedFile { file: self };
     };
 
     fn readAt(self: &Self, offset: Int, dst: &mut List<Byte>, maxBytes: Int) -> Result<Int, IoError>
         writes(dst)
-        [{ affirm offset >= 0; affirm maxBytes >= 0; }]
-        [{ affirm size(*dst) >= old(size(*dst));
-           affirm size(*dst) <= old(size(*dst)) + maxBytes;
-           affirm return is Result::Ok => (return as Result::Ok).value = size(*dst) - old(size(*dst));
-           affirm return is Result::Ok => (return as Result::Ok).value >= 0;
-           affirm return is Result::Ok => (return as Result::Ok).value <= maxBytes; }] ~
+            [{ affirm offset >= 0; affirm maxBytes >= 0; }]
+            [{
+                affirm size(*dst) >= old(size(*dst));
+                affirm size(*dst) <= old(size(*dst)) + maxBytes;
+                affirm return is Result::Ok
+                    => (return as Result::Ok).value = size(*dst) - old(size(*dst));
+                affirm return is Result::Ok => (return as Result::Ok).value >= 0;
+                affirm return is Result::Ok => (return as Result::Ok).value <= maxBytes;
+            }] ~
     {
         if maxBytes = 0 {
             return Result::Ok { value: 0 };
@@ -329,8 +355,10 @@ impl File {
 
     fn writeAt<'a>(self: &Self, offset: Int, src: Slice<'a, Byte>) -> Result<Int, IoError>
         [{ affirm offset >= 0; }]
-        [{ affirm return is Result::Ok => (return as Result::Ok).value >= 0;
-           affirm return is Result::Ok => (return as Result::Ok).value <= src.len; }] ~
+        [{
+            affirm return is Result::Ok => (return as Result::Ok).value >= 0;
+            affirm return is Result::Ok => (return as Result::Ok).value <= src.len;
+        }] ~
     {
         len = src.len;
         if len = 0 { return Result::Ok { value: 0 }; };
@@ -341,25 +369,25 @@ impl File {
         return Result::Ok { value: got };
     };
 
-    fn syncAll(self: &Self) -> Result<Int, IoError> [{ }] [{ }] ~ {
+    fn syncAll(self: &Self) -> Result<Int, IoError> [{}] [{}] ~ {
         rc = sysFsync(self.fd);
         if rc < 0 { return Result::Err { error: IoError::fromErrno(rc) }; };
         return Result::Ok { value: 0 };
     };
 
-    fn syncData(self: &Self) -> Result<Int, IoError> [{ }] [{ }] ~ {
+    fn syncData(self: &Self) -> Result<Int, IoError> [{}] [{}] ~ {
         rc = sysFdatasync(self.fd);
         if rc < 0 { return Result::Err { error: IoError::fromErrno(rc) }; };
         return Result::Ok { value: 0 };
     };
 
-    fn setLen(self: &Self, newSize: Int) -> Result<Int, IoError> [{ affirm newSize >= 0; }] [{ }] ~ {
+    fn setLen(self: &Self, newSize: Int) -> Result<Int, IoError> [{ affirm newSize >= 0; }] [{}] ~ {
         rc = sysFtruncate(self.fd, newSize);
         if rc < 0 { return Result::Err { error: IoError::fromErrno(rc) }; };
         return Result::Ok { value: 0 };
     };
 
-    fn metadata(self: &Self) -> Result<Metadata, IoError> [{ }] [{ }] ~ {
+    fn metadata(self: &Self) -> Result<Metadata, IoError> [{}] [{}] ~ {
         stMem = pageAlloc(4096);
         if stMem = 0 { return Result::Err { error: IoError::new(IoErrorKind::Other) }; };
         rc = sysFstat(self.fd, stMem);
@@ -376,12 +404,15 @@ impl File {
 impl Read for File {
     fn read(self: &mut Self, dst: &mut List<Byte>, maxBytes: Int) -> Result<Int, IoError>
         writes(self, dst)
-        [{ affirm maxBytes >= 0; }]
-        [{ affirm size(*dst) >= old(size(*dst));
-           affirm size(*dst) <= old(size(*dst)) + maxBytes;
-           affirm return is Result::Ok => (return as Result::Ok).value = size(*dst) - old(size(*dst));
-           affirm return is Result::Ok => (return as Result::Ok).value >= 0;
-           affirm return is Result::Ok => (return as Result::Ok).value <= maxBytes; }] ~
+            [{ affirm maxBytes >= 0; }]
+            [{
+                affirm size(*dst) >= old(size(*dst));
+                affirm size(*dst) <= old(size(*dst)) + maxBytes;
+                affirm return is Result::Ok
+                    => (return as Result::Ok).value = size(*dst) - old(size(*dst));
+                affirm return is Result::Ok => (return as Result::Ok).value >= 0;
+                affirm return is Result::Ok => (return as Result::Ok).value <= maxBytes;
+            }] ~
     {
         if maxBytes = 0 {
             return Result::Ok { value: 0 };
@@ -403,9 +434,11 @@ impl Read for File {
 impl Write for File {
     fn write<'a>(self: &mut Self, src: Slice<'a, Byte>) -> Result<Int, IoError>
         writes(self)
-        [{ }]
-        [{ affirm return is Result::Ok => (return as Result::Ok).value >= 0;
-           affirm return is Result::Ok => (return as Result::Ok).value <= src.len; }] ~
+            [{}]
+            [{
+                affirm return is Result::Ok => (return as Result::Ok).value >= 0;
+                affirm return is Result::Ok => (return as Result::Ok).value <= src.len;
+            }] ~
     {
         len = src.len;
         if len = 0 { return Result::Ok { value: 0 }; };
@@ -416,13 +449,13 @@ impl Write for File {
         return Result::Ok { value: got };
     };
 
-    fn flush(self: &mut Self) -> Result<Int, IoError> writes(self) [{ }] [{ }] {
+    fn flush(self: &mut Self) -> Result<Int, IoError> writes(self) [{}] [{}] {
         return Result::Ok { value: 0 };
     };
 };
 
 impl Seek for File {
-    fn seek(self: &mut Self, pos: SeekFrom) -> Result<Int, IoError> writes(self) [{ }] [{ }] {
+    fn seek(self: &mut Self, pos: SeekFrom) -> Result<Int, IoError> writes(self) [{}] [{}] {
         rc = match pos {
             SeekFrom::Start { pos: p } => sysLseek(self.fd, p, seekSet()),
             SeekFrom::Current { delta: d } => sysLseek(self.fd, d, seekCur()),
@@ -436,29 +469,29 @@ impl Seek for File {
 };
 
 impl CheckedFile {
-    fn fromFile(f: File) -> Self [{ }] [{ }] {
+    fn fromFile(f: File) -> Self [{}] [{}] {
         return Self { file: f };
     };
 
-    fn intoFile(self: Self) -> File [{ }] [{ }] {
+    fn intoFile(self: Self) -> File [{}] [{}] {
         CheckedFile { file: f } = self;
         return f;
     };
 
-    fn asFile(self: &Self) -> &File from self [{ }] [{ }] {
+    fn asFile(self: &Self) -> &File from self [{}] [{}] {
         return &self.file;
     };
 
-    fn asFileMut(self: &mut Self) -> &mut File from self [{ }] [{ }] {
+    fn asFileMut(self: &mut Self) -> &mut File from self [{}] [{}] {
         return &mut self.file;
     };
 
-    fn close(self: Self) -> Result<Int, IoError> [{ }] [{ }] {
+    fn close(self: Self) -> Result<Int, IoError> [{}] [{}] {
         CheckedFile { file: f } = self;
         return f.close();
     };
 
-    fn syncAndClose(self: Self) -> Result<Int, IoError> [{ }] [{ }] ~ {
+    fn syncAndClose(self: Self) -> Result<Int, IoError> [{}] [{}] ~ {
         CheckedFile { file: f } = self;
         sr = f.syncAll();
         cr = f.close();
@@ -468,85 +501,99 @@ impl CheckedFile {
 
     fn read(self: &mut Self, dst: &mut List<Byte>, maxBytes: Int) -> Result<Int, IoError>
         writes(self, dst)
-        [{ affirm maxBytes >= 0; }]
-        [{ affirm size(*dst) >= old(size(*dst));
-           affirm size(*dst) <= old(size(*dst)) + maxBytes;
-           affirm return is Result::Ok => (return as Result::Ok).value = size(*dst) - old(size(*dst));
-           affirm return is Result::Ok => (return as Result::Ok).value >= 0;
-           affirm return is Result::Ok => (return as Result::Ok).value <= maxBytes; }] ~
+            [{ affirm maxBytes >= 0; }]
+            [{
+                affirm size(*dst) >= old(size(*dst));
+                affirm size(*dst) <= old(size(*dst)) + maxBytes;
+                affirm return is Result::Ok
+                    => (return as Result::Ok).value = size(*dst) - old(size(*dst));
+                affirm return is Result::Ok => (return as Result::Ok).value >= 0;
+                affirm return is Result::Ok => (return as Result::Ok).value <= maxBytes;
+            }] ~
     {
         return self.file.read(dst, maxBytes);
     };
 
     fn readAll(self: &mut Self, limit: Int) -> Result<List<Byte>, IoError>
         writes(self)
-        [{ affirm limit >= 0; }]
-        [{ affirm return is Result::Ok => size((return as Result::Ok).value) <= limit; }] ~
+            [{ affirm limit >= 0; }]
+            [{ affirm return is Result::Ok => size((return as Result::Ok).value) <= limit; }] ~
     {
         return readAll(&mut self.file, limit);
     };
 
     fn write<'a>(self: &mut Self, src: Slice<'a, Byte>) -> Result<Int, IoError>
         writes(self)
-        [{ }]
-        [{ affirm return is Result::Ok => (return as Result::Ok).value >= 0;
-           affirm return is Result::Ok => (return as Result::Ok).value <= src.len; }] ~
+            [{}]
+            [{
+                affirm return is Result::Ok => (return as Result::Ok).value >= 0;
+                affirm return is Result::Ok => (return as Result::Ok).value <= src.len;
+            }] ~
     {
         return self.file.write(src);
     };
 
-    fn writeAll<'a>(self: &mut Self, src: Slice<'a, Byte>) -> Result<Int, IoError> writes(self) [{ }] [{ }] ~ {
+    fn writeAll<'a>(self: &mut Self, src: Slice<'a, Byte>) -> Result<Int, IoError> writes(self)
+        [{}]
+        [{}] ~ {
         return writeAll(&mut self.file, src);
     };
 
-    fn writeStr<'a>(self: &mut Self, s: Str<'a>) -> Result<Int, IoError> writes(self) [{ }] [{ }] ~ {
+    fn writeStr<'a>(self: &mut Self, s: Str<'a>) -> Result<Int, IoError> writes(self) [{}] [{}] ~ {
         return writeStrView(&mut self.file, s);
     };
 
-    fn writeSlice<'a>(self: &mut Self, s: Slice<'a, Byte>) -> Result<Int, IoError> writes(self) [{ }] [{ }] ~ {
+    fn writeSlice<'a>(self: &mut Self, s: Slice<'a, Byte>) -> Result<Int, IoError> writes(self)
+        [{}]
+        [{}] ~ {
         return io::writeSlice(&mut self.file, s);
     };
 
-    fn flush(self: &mut Self) -> Result<Int, IoError> writes(self) [{ }] [{ }] {
+    fn flush(self: &mut Self) -> Result<Int, IoError> writes(self) [{}] [{}] {
         return self.file.flush();
     };
 
-    fn seek(self: &mut Self, pos: SeekFrom) -> Result<Int, IoError> writes(self) [{ }] [{ }] {
+    fn seek(self: &mut Self, pos: SeekFrom) -> Result<Int, IoError> writes(self) [{}] [{}] {
         return self.file.seek(pos);
     };
 
     fn readAt(self: &Self, offset: Int, dst: &mut List<Byte>, maxBytes: Int) -> Result<Int, IoError>
         writes(dst)
-        [{ affirm offset >= 0; affirm maxBytes >= 0; }]
-        [{ affirm size(*dst) >= old(size(*dst));
-           affirm size(*dst) <= old(size(*dst)) + maxBytes;
-           affirm return is Result::Ok => (return as Result::Ok).value = size(*dst) - old(size(*dst));
-           affirm return is Result::Ok => (return as Result::Ok).value >= 0;
-           affirm return is Result::Ok => (return as Result::Ok).value <= maxBytes; }] ~
+            [{ affirm offset >= 0; affirm maxBytes >= 0; }]
+            [{
+                affirm size(*dst) >= old(size(*dst));
+                affirm size(*dst) <= old(size(*dst)) + maxBytes;
+                affirm return is Result::Ok
+                    => (return as Result::Ok).value = size(*dst) - old(size(*dst));
+                affirm return is Result::Ok => (return as Result::Ok).value >= 0;
+                affirm return is Result::Ok => (return as Result::Ok).value <= maxBytes;
+            }] ~
     {
         return self.file.readAt(offset, dst, maxBytes);
     };
 
     fn writeAt<'a>(self: &Self, offset: Int, src: Slice<'a, Byte>) -> Result<Int, IoError>
         [{ affirm offset >= 0; }]
-        [{ affirm return is Result::Ok => (return as Result::Ok).value >= 0;
-           affirm return is Result::Ok => (return as Result::Ok).value <= src.len; }] ~
+        [{
+            affirm return is Result::Ok => (return as Result::Ok).value >= 0;
+            affirm return is Result::Ok => (return as Result::Ok).value <= src.len;
+        }] ~
     {
         return self.file.writeAt(offset, src);
     };
 
-    fn syncAll(self: &Self) -> Result<Int, IoError> [{ }] [{ }] ~ { return self.file.syncAll(); };
-    fn syncData(self: &Self) -> Result<Int, IoError> [{ }] [{ }] ~ { return self.file.syncData(); };
-    fn setLen(self: &Self, newSize: Int) -> Result<Int, IoError> [{ affirm newSize >= 0; }] [{ }] ~ { return self.file.setLen(newSize); };
-    fn metadata(self: &Self) -> Result<Metadata, IoError> [{ }] [{ }] ~ { return self.file.metadata(); };
+    fn syncAll(self: &Self) -> Result<Int, IoError> [{}] [{}] ~ { return self.file.syncAll(); };
+    fn syncData(self: &Self) -> Result<Int, IoError> [{}] [{}] ~ { return self.file.syncData(); };
+    fn setLen(self: &Self, newSize: Int) -> Result<Int, IoError> [{ affirm newSize >= 0; }] [{}] ~ { return self.file.setLen(newSize); };
+    fn metadata(self: &Self) -> Result<Metadata, IoError> [{}] [{}] ~ { return self.file.metadata(); };
 };
 
 // ---------------- One-shot convenience helpers ----------------
 
 fn readFileWithHint(f: &mut File, limit: Int, hint: Int) -> Result<List<Byte>, IoError>
     writes(f)
-    [{ affirm hint > 0; affirm hint <= limit; }]
-    [{ }] ~
+        [{ affirm hint > 0; affirm hint <= limit; }]
+        [{}] ~
 {
     // Match the System allocator's heap mode so List can resize and free this buffer.
     raw = if isCheckedMode() { checkedTryAlloc(hint) } else { systemTryAlloc(hint) };
@@ -587,8 +634,8 @@ fn readFileWithHint(f: &mut File, limit: Int, hint: Int) -> Result<List<Byte>, I
 
 fn readOpenedFile(f: &mut File, limit: Int) -> Result<List<Byte>, IoError>
     writes(f)
-    [{ affirm limit >= 0; }]
-    [{ }] ~
+        [{ affirm limit >= 0; }]
+        [{}] ~
 {
     if limit > 4096 {
         mr = f.metadata();
@@ -605,7 +652,9 @@ fn readOpenedFile(f: &mut File, limit: Int) -> Result<List<Byte>, IoError>
     return readAll(f, limit);
 };
 
-fn read<'a>(path: Str<'a>, limit: Int) -> Result<List<Byte>, IoError> [{ affirm limit >= 0; }] [{ }] ~ {
+fn read<'a>(path: Str<'a>, limit: Int) -> Result<List<Byte>, IoError>
+    [{ affirm limit >= 0; }]
+    [{}] ~ {
     fr = File::open(path);
     if fr is Result::Err { return Result::Err { error: (fr as Result::Err).error }; };
     f = fr.unwrap();
@@ -614,13 +663,15 @@ fn read<'a>(path: Str<'a>, limit: Int) -> Result<List<Byte>, IoError> [{ affirm 
     return out;
 };
 
-fn readToString<'a>(path: Str<'a>, limit: Int) -> Result<String, IoError> [{ affirm limit >= 0; }] [{ }] ~ {
+fn readToString<'a>(path: Str<'a>, limit: Int) -> Result<String, IoError>
+    [{ affirm limit >= 0; }]
+    [{}] ~ {
     r = read(path, limit);
     if r is Result::Err { return Result::Err { error: (r as Result::Err).error }; };
     return Result::Ok { value: String { bytes: r.unwrap() } };
 };
 
-fn write<'a>(path: Str<'a>, data: &List<Byte>) -> Result<Int, IoError> [{ }] [{ }] ~ {
+fn write<'a>(path: Str<'a>, data: &List<Byte>) -> Result<Int, IoError> [{}] [{}] ~ {
     fr = File::create(path);
     if fr is Result::Err { return Result::Err { error: (fr as Result::Err).error }; };
     f = fr.unwrap();
@@ -631,7 +682,7 @@ fn write<'a>(path: Str<'a>, data: &List<Byte>) -> Result<Int, IoError> [{ }] [{ 
     return Result::Ok { value: size(data) };
 };
 
-fn writeSlice<'a, 'b>(path: Str<'a>, data: Slice<'b, Byte>) -> Result<Int, IoError> [{ }] [{ }] ~ {
+fn writeSlice<'a, 'b>(path: Str<'a>, data: Slice<'b, Byte>) -> Result<Int, IoError> [{}] [{}] ~ {
     fr = File::create(path);
     if fr is Result::Err { return Result::Err { error: (fr as Result::Err).error }; };
     f = fr.unwrap();
@@ -642,11 +693,11 @@ fn writeSlice<'a, 'b>(path: Str<'a>, data: Slice<'b, Byte>) -> Result<Int, IoErr
     return Result::Ok { value: data.len };
 };
 
-fn writeStr<'a, 'b>(path: Str<'a>, s: Str<'b>) -> Result<Int, IoError> [{ }] [{ }] ~ {
+fn writeStr<'a, 'b>(path: Str<'a>, s: Str<'b>) -> Result<Int, IoError> [{}] [{}] ~ {
     return writeSlice(path, s.bytes);
 };
 
-fn rename<'a, 'b>(from: Str<'a>, to: Str<'b>) -> Result<Int, IoError> [{ }] [{ }] ~ {
+fn rename<'a, 'b>(from: Str<'a>, to: Str<'b>) -> Result<Int, IoError> [{}] [{}] ~ {
     fcr = makeCPath(from);
     if fcr is Result::Err { return Result::Err { error: (fcr as Result::Err).error }; };
     tcr = makeCPath(to);
@@ -658,7 +709,7 @@ fn rename<'a, 'b>(from: Str<'a>, to: Str<'b>) -> Result<Int, IoError> [{ }] [{ }
     return Result::Ok { value: 0 };
 };
 
-fn removeFile<'a>(path: Str<'a>) -> Result<Int, IoError> [{ }] [{ }] ~ {
+fn removeFile<'a>(path: Str<'a>) -> Result<Int, IoError> [{}] [{}] ~ {
     cpr = makeCPath(path);
     if cpr is Result::Err { return Result::Err { error: (cpr as Result::Err).error }; };
     cp = (cpr as Result::Ok).value;
@@ -667,7 +718,7 @@ fn removeFile<'a>(path: Str<'a>) -> Result<Int, IoError> [{ }] [{ }] ~ {
     return Result::Ok { value: 0 };
 };
 
-fn symlink<'a, 'b>(target: Str<'a>, linkpath: Str<'b>) -> Result<Int, IoError> [{ }] [{ }] ~ {
+fn symlink<'a, 'b>(target: Str<'a>, linkpath: Str<'b>) -> Result<Int, IoError> [{}] [{}] ~ {
     tcr = makeCPath(target);
     if tcr is Result::Err { return Result::Err { error: (tcr as Result::Err).error }; };
     lcr = makeCPath(linkpath);
@@ -679,7 +730,7 @@ fn symlink<'a, 'b>(target: Str<'a>, linkpath: Str<'b>) -> Result<Int, IoError> [
     return Result::Ok { value: 0 };
 };
 
-fn createDir<'a>(path: Str<'a>) -> Result<Int, IoError> [{ }] [{ }] ~ {
+fn createDir<'a>(path: Str<'a>) -> Result<Int, IoError> [{}] [{}] ~ {
     cpr = makeCPath(path);
     if cpr is Result::Err { return Result::Err { error: (cpr as Result::Err).error }; };
     cp = (cpr as Result::Ok).value;
@@ -688,20 +739,26 @@ fn createDir<'a>(path: Str<'a>) -> Result<Int, IoError> [{ }] [{ }] ~ {
     return Result::Ok { value: 0 };
 };
 
-fn createDirAll<'a>(path: Str<'a>) -> Result<Int, IoError> [{ }] [{ }] ~ {
+fn createDirAll<'a>(path: Str<'a>) -> Result<Int, IoError> [{}] [{}] ~ {
     n = path.bytes.len;
     if n = 0 || n > 4095 {
         return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) };
     };
     chk = 0;
-    while chk < n [{ affirm chk >= 0; affirm chk <= n; affirm n = path.bytes.len; }] shrinks n - chk {
+    while chk < n
+        [{ affirm chk >= 0; affirm chk <= n; affirm n = path.bytes.len; }]
+        shrinks n - chk
+    {
         if toInt(sliceGetByte(&path.bytes, chk)) = 0 {
             return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) };
         };
         chk = chk + 1;
     };
     i = 1;
-    while i <= n [{ affirm i >= 1; affirm i <= n + 1; affirm n = path.bytes.len; }] shrinks n + 1 - i {
+    while i <= n
+        [{ affirm i >= 1; affirm i <= n + 1; affirm n = path.bytes.len; }]
+        shrinks n + 1 - i
+    {
         atSlash = i = n || toInt(sliceGetByte(&path.bytes, i)) = 47;
         if atSlash {
             sub = path.sub(0, i);
@@ -725,7 +782,7 @@ fn createDirAll<'a>(path: Str<'a>) -> Result<Int, IoError> [{ }] [{ }] ~ {
     return Result::Ok { value: 0 };
 };
 
-fn removeDir<'a>(path: Str<'a>) -> Result<Int, IoError> [{ }] [{ }] ~ {
+fn removeDir<'a>(path: Str<'a>) -> Result<Int, IoError> [{}] [{}] ~ {
     cpr = makeCPath(path);
     if cpr is Result::Err { return Result::Err { error: (cpr as Result::Err).error }; };
     cp = (cpr as Result::Ok).value;
@@ -736,7 +793,7 @@ fn removeDir<'a>(path: Str<'a>) -> Result<Int, IoError> [{ }] [{ }] ~ {
 
 // ---------------- Directory reading (does not follow symlinks; dangling symlinks -> Symlink) ----------------
 
-fn copyRawName(ptr: Int, len: Int) -> String [{ affirm len >= 0; }] [{ }] {
+fn copyRawName(ptr: Int, len: Int) -> String [{ affirm len >= 0; }] [{}] {
     let bs: List<Byte> = [];
     i = 0;
     while i < len [{ affirm i >= 0; affirm i <= len; }] shrinks len - i {
@@ -746,7 +803,7 @@ fn copyRawName(ptr: Int, len: Int) -> String [{ affirm len >= 0; }] [{ }] {
     return String { bytes: bs };
 };
 
-fn readDir<'a>(path: Str<'a>) -> Result<List<DirEntry>, IoError> [{ }] [{ }] ~ {
+fn readDir<'a>(path: Str<'a>) -> Result<List<DirEntry>, IoError> [{}] [{}] ~ {
     cpr = makeCPath(path);
     if cpr is Result::Err { return Result::Err { error: (cpr as Result::Err).error }; };
     cp = (cpr as Result::Ok).value;
@@ -762,7 +819,7 @@ fn readDir<'a>(path: Str<'a>) -> Result<List<DirEntry>, IoError> [{ }] [{ }] ~ {
     stMem = mem + 12288;
     let out: List<DirEntry> = [];
     done = false;
-    while !done [{ }] ~ {
+    while !done [{}] ~ {
         got = readDirectoryBatch(dfd, batch, batchCap);
         if got < 0 {
             df = pageFree(mem, 16384);
@@ -823,11 +880,14 @@ struct PathParts<'a> {
 };
 
 // Split `path` into zero-copy `parent` and `base` slices; an empty `parent` denotes `.` (no '/' in `path`).
-fn splitParentBase<'a>(path: Str<'a>) -> PathParts<'a> from path [{ }] [{ }] {
+fn splitParentBase<'a>(path: Str<'a>) -> PathParts<'a> from path [{}] [{}] {
     n = path.bytes.len;
     lastSlash = 0 - 1;
     i = 0;
-    while i < n [{ affirm i >= 0; affirm i <= n; affirm n = path.bytes.len; affirm lastSlash < n; }] shrinks n - i {
+    while i < n
+        [{ affirm i >= 0; affirm i <= n; affirm n = path.bytes.len; affirm lastSlash < n; }]
+        shrinks n - i
+    {
         if toInt(sliceGetByte(&path.bytes, i)) = 47 { lastSlash = i; };
         i = i + 1;
     };
@@ -840,7 +900,9 @@ fn splitParentBase<'a>(path: Str<'a>) -> PathParts<'a> from path [{ }] [{ }] {
     return PathParts { parent: path.sub(0, lastSlash), base: path.sub(lastSlash + 1, n) };
 };
 
-fn writeAtomicOpen<'a>(path: Str<'a>, parent: Str<'a>, base: Str<'a>, mode: Int) -> Result<(File, String), IoError> [{ }] [{ }] ~ {
+fn writeAtomicOpen<'a>(path: Str<'a>, parent: Str<'a>, base: Str<'a>, mode: Int) -> Result<(File, String), IoError>
+    [{}]
+    [{}] ~ {
     targetCr = makeCPath(path);
     if targetCr is Result::Err { return Result::Err { error: (targetCr as Result::Err).error }; };
 
@@ -857,7 +919,10 @@ fn writeAtomicOpen<'a>(path: Str<'a>, parent: Str<'a>, base: Str<'a>, mode: Int)
     fd = 0 - 1;
     tmpPath = String::new();
     attempt = 0;
-    while attempt < 64 && fd < 0 [{ affirm attempt >= 0; affirm attempt <= 64; }] shrinks 64 - attempt {
+    while attempt < 64 && fd < 0
+        [{ affirm attempt >= 0; affirm attempt <= 64; }]
+        shrinks 64 - attempt
+    {
         seq = intrinsic::atomicRmw64(rtWordAddr(slotFsTmpSeq()), 1, 1, 0);
         seqStr = String::fromInt(seq);
         candPath = String::new();
@@ -900,7 +965,9 @@ fn writeAtomicOpen<'a>(path: Str<'a>, parent: Str<'a>, base: Str<'a>, mode: Int)
     return Result::Ok { value: (File { fd: fd }, tmpPath) };
 };
 
-fn writeAtomicCommit<'a>(path: Str<'a>, parent: Str<'a>, tmpPath: &String, f: File) -> Result<Int, IoError> [{ }] [{ }] ~ {
+fn writeAtomicCommit<'a>(path: Str<'a>, parent: Str<'a>, tmpPath: &String, f: File) -> Result<Int, IoError>
+    [{}]
+    [{}] ~ {
     sr = f.syncAll();
     if sr is Result::Err {
         dc = f.close();
@@ -937,7 +1004,7 @@ fn writeAtomicCommit<'a>(path: Str<'a>, parent: Str<'a>, tmpPath: &String, f: Fi
     return Result::Ok { value: 0 };
 };
 
-fn writeAtomic<'a>(path: Str<'a>, data: &List<Byte>, mode: Int) -> Result<Int, IoError> [{ }] [{ }] ~ {
+fn writeAtomic<'a>(path: Str<'a>, data: &List<Byte>, mode: Int) -> Result<Int, IoError> [{}] [{}] ~ {
     parts = splitParentBase(path);
     or = writeAtomicOpen(path, parts.parent, parts.base, mode);
     if or is Result::Err { return Result::Err { error: (or as Result::Err).error }; };
@@ -953,7 +1020,9 @@ fn writeAtomic<'a>(path: Str<'a>, data: &List<Byte>, mode: Int) -> Result<Int, I
     return Result::Ok { value: size(data) };
 };
 
-fn writeAtomicSlice<'a, 'b>(path: Str<'a>, data: Slice<'b, Byte>, mode: Int) -> Result<Int, IoError> [{ }] [{ }] ~ {
+fn writeAtomicSlice<'a, 'b>(path: Str<'a>, data: Slice<'b, Byte>, mode: Int) -> Result<Int, IoError>
+    [{}]
+    [{}] ~ {
     parts = splitParentBase(path);
     or = writeAtomicOpen(path, parts.parent, parts.base, mode);
     if or is Result::Err { return Result::Err { error: (or as Result::Err).error }; };
@@ -971,7 +1040,9 @@ fn writeAtomicSlice<'a, 'b>(path: Str<'a>, data: Slice<'b, Byte>, mode: Int) -> 
 
 // ---------------- Hardened removeDirAll(path) / removeDirAllBounded(path, maxDepth) ----------------
 
-fn removeDirFdContents(dfd: Int, depthLeft: Int) -> Result<Int, IoError> [{ affirm depthLeft >= 0; }] [{ }] ~ {
+fn removeDirFdContents(dfd: Int, depthLeft: Int) -> Result<Int, IoError>
+    [{ affirm depthLeft >= 0; }]
+    [{}] ~ {
     mem = pageAlloc(16384);
     if mem = 0 { return Result::Err { error: IoError::new(IoErrorKind::Other) }; };
     batch = mem;
@@ -979,11 +1050,11 @@ fn removeDirFdContents(dfd: Int, depthLeft: Int) -> Result<Int, IoError> [{ affi
     stMem = mem + 12288;
 
     keepScanning = true;
-    while keepScanning [{ }] ~ {
+    while keepScanning [{}] ~ {
         ds = sysLseek(dfd, 0, seekSet());
         sawAny = false;
         passDone = false;
-        while !passDone [{ }] ~ {
+        while !passDone [{}] ~ {
             got = readDirectoryBatch(dfd, batch, batchCap);
             if got < 0 {
                 df = pageFree(mem, 16384);
@@ -1068,7 +1139,9 @@ fn removeDirFdContents(dfd: Int, depthLeft: Int) -> Result<Int, IoError> [{ affi
     return Result::Ok { value: 0 };
 };
 
-fn removeDirAllBounded<'a>(path: Str<'a>, maxDepth: Int) -> Result<Int, IoError> [{ affirm maxDepth >= 0; }] [{ }] ~ {
+fn removeDirAllBounded<'a>(path: Str<'a>, maxDepth: Int) -> Result<Int, IoError>
+    [{ affirm maxDepth >= 0; }]
+    [{}] ~ {
     mdr = symlinkMetadata(path);
     if mdr is Result::Err { return Result::Err { error: (mdr as Result::Err).error }; };
     md = (mdr as Result::Ok).value;
@@ -1087,6 +1160,6 @@ fn removeDirAllBounded<'a>(path: Str<'a>, maxDepth: Int) -> Result<Int, IoError>
     return removeDir(path);
 };
 
-fn removeDirAll<'a>(path: Str<'a>) -> Result<Int, IoError> [{ }] [{ }] ~ {
+fn removeDirAll<'a>(path: Str<'a>) -> Result<Int, IoError> [{}] [{}] ~ {
     return removeDirAllBounded(path, 256);
 };

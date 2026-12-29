@@ -1,19 +1,35 @@
 // General ThreadPool trait, 100% assumption-free SyncSlot/AsyncSlot handoff via generic atomic_invariant<T>,
 // FixedThreadPool, InlinePool, SpawnPerTaskPool, and lazy DefaultIoPool / ioThreadPool().
 // Zero Block::assumeRaw, zero Block::retire, zero leaks under --freestanding-checked.
-import std::core::types { List, Option, Result, whole };
-import std::core::storage { listPopValue };
+import std::arc { Arc };
+import std::atomic::atomic {
+    AtomicU32,
+    Ordering,
+    fence,
+    load64Ord,
+    store32Ord,
+    store64Ord,
+    rmw64Add,
+    rmw64Sub,
+    cmpxchg64Raw
+};
 import std::core::ownership { Clone, Copy, Drop, NoRef };
+import std::core::storage { listPopValue };
+import std::core::types { List, Option, Result, whole };
 import std::eq { Eq };
 import std::ops { Hash, hashCombine };
-import std::arc { Arc };
-import std::atomic::atomic { AtomicU32, Ordering, fence, load64Ord, store32Ord, store64Ord, rmw64Add, rmw64Sub, cmpxchg64Raw };
-import std::sys::mem { rtWordAddr, slotIoPoolState, slotIoPoolActive, slotIoPoolMeta, rtThreadBackend };
-import std::sys::linux { pageAlloc, pageFree, sysGettid, sysFutexWait, sysFutexWakeAll };
-import std::sync::park { defaultBackend, waitWordWith, wakeAllWith };
-import std::sync::locks { Mutex };
-import std::sync::thread { ThreadBackend, defaultThreadBackend };
 import std::sync::channel { MpmcChannel, MpmcRing, SendResult, TrySendResult, RecvResult };
+import std::sync::locks { Mutex };
+import std::sync::park { defaultBackend, waitWordWith, wakeAllWith };
+import std::sync::thread { ThreadBackend, defaultThreadBackend };
+import std::sys::linux { pageAlloc, pageFree, sysGettid, sysFutexWait, sysFutexWakeAll };
+import std::sys::mem {
+    rtWordAddr,
+    slotIoPoolState,
+    slotIoPoolActive,
+    slotIoPoolMeta,
+    rtThreadBackend
+};
 import std::thread { JoinHandle };
 
 // ---------------- PoolError & ThreadPool trait ----------------
@@ -28,14 +44,17 @@ impl Copy for PoolError { };
 impl Eq for PoolError { };
 
 impl Hash for PoolError {
-    fn hash(self: &Self) -> Int [{ }] [{ affirm return >= 0; affirm return < 2147483647; }] {
+    fn hash(self: &Self) -> Int [{}] [{ affirm return >= 0; affirm return < 2147483647; }] {
         tag = match *self {
             PoolError::Shutdown => 1,
             PoolError::SpawnFailed => 2,
         };
         return hashCombine(149, tag);
     };
-    ghost fn hashEq(self: &Self, other: &Self) -> Int [{ affirm self = other; }] [{ affirm Hash::hash(self) = Hash::hash(other); }] { return 0; };
+    ghost fn hashEq(self: &Self, other: &Self) -> Int
+        [{ affirm self = other; }]
+        [{ affirm Hash::hash(self) = Hash::hash(other); }]
+    { return 0; };
 };
 
 trait ThreadPool {
@@ -59,14 +78,14 @@ trait ThreadPool {
 //   +32: cancelled (i64: 0 = active, 1 = caller cancelled/dropped)
 //   +40: notifyFlag (i64: optional async wake callback word or waiter flag)
 
-fn slotSpinLock(lockAddr: Int) -> Int [{ }] [{ }] ~ {
-    while intrinsic::atomicCmpXchg32(lockAddr, 0, 1, 1, 0) != 0 [{ }] ~ {
+fn slotSpinLock(lockAddr: Int) -> Int [{}] [{}] ~ {
+    while intrinsic::atomicCmpXchg32(lockAddr, 0, 1, 1, 0) != 0 [{}] ~ {
         d = intrinsic::spinHint();
     };
     return 0;
 };
 
-fn slotSpinUnlock(lockAddr: Int) -> Int [{ }] [{ }] {
+fn slotSpinUnlock(lockAddr: Int) -> Int [{}] [{}] {
     return intrinsic::atomicStore32(lockAddr, 0, 2);
 };
 
@@ -81,25 +100,27 @@ ghost linear struct SlotBlk<T> {
 //   state 2: Ready            (invariant holds filled 1-slot Block<T> at p)
 
 atomic_invariant shared ResultSlot<T>(state: Int, p: Addr<T>, ghost slot: SlotBlk<T>) {
-    invariant [{
-        affirm state >= 0; affirm state <= 2;
-        affirm whole(slot.blk);
-        affirm state = 0 => base(slot.blk) = p;
-        affirm state = 0 => cap(slot.blk) = 1;
-        affirm state = 0 => count(slot.blk) = 0;
-        affirm state = 0 => filled(slot.blk, 0) = false;
-        affirm state = 1 => base(slot.blk) = Addr::null();
-        affirm state = 1 => cap(slot.blk) = 0;
-        affirm state = 1 => count(slot.blk) = 0;
-        affirm state = 2 => base(slot.blk) = p;
-        affirm state = 2 => cap(slot.blk) = 1;
-        affirm state = 2 => count(slot.blk) = 1;
-        affirm state = 2 => filled(slot.blk, 0) = true;
-    }];
+    invariant
+        [{
+            affirm state >= 0;
+            affirm state <= 2;
+            affirm whole(slot.blk);
+            affirm state = 0 => base(slot.blk) = p;
+            affirm state = 0 => cap(slot.blk) = 1;
+            affirm state = 0 => count(slot.blk) = 0;
+            affirm state = 0 => filled(slot.blk, 0) = false;
+            affirm state = 1 => base(slot.blk) = Addr::null();
+            affirm state = 1 => cap(slot.blk) = 0;
+            affirm state = 1 => count(slot.blk) = 0;
+            affirm state = 2 => base(slot.blk) = p;
+            affirm state = 2 => cap(slot.blk) = 1;
+            affirm state = 2 => count(slot.blk) = 1;
+            affirm state = 2 => filled(slot.blk, 0) = true;
+        }];
     step [{ affirm new >= 0; affirm new <= 2; }];
 };
 
-fn slotCtrlAlloc(wq: Int) -> Int [{ }] [{ }] {
+fn slotCtrlAlloc(wq: Int) -> Int [{}] [{}] {
     ctrl = pageAlloc(4096);
     d0 = store32Ord(ctrl, 0, Ordering::Relaxed);
     d1 = store64Ord(ctrl + 8, 2, Ordering::Relaxed);
@@ -109,7 +130,7 @@ fn slotCtrlAlloc(wq: Int) -> Int [{ }] [{ }] {
     return ctrl;
 };
 
-fn slotCtrlDecSync(ctrl: Int) -> Int [{ }] [{ }] {
+fn slotCtrlDecSync(ctrl: Int) -> Int [{}] [{}] {
     prev = rmw64Sub(ctrl + 8, 1, Ordering::Release);
     if prev = 1 {
         dF = fence(Ordering::Acquire);
@@ -119,8 +140,14 @@ fn slotCtrlDecSync(ctrl: Int) -> Int [{ }] [{ }] {
 };
 
 fn resultSlotPublishReady<T>(rs: &ResultSlot<T>, ghost blk: Block<T>) -> Int
-    [{ affirm base(blk) = rs.p; affirm whole(blk); affirm cap(blk) = 1; affirm count(blk) = 1; affirm filled(blk, 0) = true; }]
-    [{ }]
+    [{
+        affirm base(blk) = rs.p;
+        affirm whole(blk);
+        affirm cap(blk) = 1;
+        affirm count(blk) = 1;
+        affirm filled(blk, 0) = true;
+    }]
+    [{}]
 {
     ghost dep = ResultSlotState<T> { state: 2, p: rs.p, slot: SlotBlk<T> { blk: blk } };
     (ok, cur, ghost prev) = rs.cas(1, 2, dep);
@@ -136,7 +163,7 @@ fn resultSlotPublishReady<T>(rs: &ResultSlot<T>, ghost blk: Block<T>) -> Int
 };
 
 // Complete a ResultSlot under caller-held ctrl spinlock; sets done = 1 on success.
-fn resultSlotCompleteLocked<T>(rs: &ResultSlot<T>, ctrl: Int, val: T) -> Int [{ }] [{ }] {
+fn resultSlotCompleteLocked<T>(rs: &ResultSlot<T>, ctrl: Int, val: T) -> Int [{}] [{}] {
     cancelled = load64Ord(ctrl + 32, Ordering::Relaxed);
     if cancelled != 0 { return 0; };
     ghost dep1 = ResultSlotState<T> { state: 1, p: rs.p, slot: SlotBlk<T> { blk: Block::empty() } };
@@ -154,7 +181,7 @@ fn resultSlotCompleteLocked<T>(rs: &ResultSlot<T>, ctrl: Int, val: T) -> Int [{ 
 };
 
 // Abort a ResultSlot under caller-held ctrl spinlock; sets done = 2 if still pending.
-fn resultSlotAbortLocked<T>(rs: &ResultSlot<T>, ctrl: Int) -> Int [{ }] [{ }] {
+fn resultSlotAbortLocked<T>(rs: &ResultSlot<T>, ctrl: Int) -> Int [{}] [{}] {
     done = intrinsic::atomicLoad32(ctrl + 16, 1);
     cancelled = load64Ord(ctrl + 32, Ordering::Relaxed);
     if done = 0 && cancelled = 0 {
@@ -173,7 +200,7 @@ fn resultSlotAbortLocked<T>(rs: &ResultSlot<T>, ctrl: Int) -> Int [{ }] [{ }] {
     return 0;
 };
 
-fn resultSlotTakeReady<T>(rs: &ResultSlot<T>) -> Result<T, PoolError> [{ }] [{ }] {
+fn resultSlotTakeReady<T>(rs: &ResultSlot<T>) -> Result<T, PoolError> [{}] [{}] {
     ghost dep = ResultSlotState<T> { state: 1, p: rs.p, slot: SlotBlk<T> { blk: Block::empty() } };
     (ok, cur, ghost prev) = rs.cas(2, 1, dep);
     ResultSlotState { state: ps, p: pp, slot: got } = prev;
@@ -187,7 +214,7 @@ fn resultSlotTakeReady<T>(rs: &ResultSlot<T>) -> Result<T, PoolError> [{ }] [{ }
     return Result::Err { error: PoolError::Shutdown };
 };
 
-fn resultSlotFreeEmpty<T>(rs: &ResultSlot<T>) -> Int [{ }] [{ }] {
+fn resultSlotFreeEmpty<T>(rs: &ResultSlot<T>) -> Int [{}] [{}] {
     ghost dep0 = ResultSlotState<T> { state: 1, p: rs.p, slot: SlotBlk<T> { blk: Block::empty() } };
     (ok0, cur0, ghost prev0) = rs.cas(0, 1, dep0);
     ResultSlotState { state: ps0, p: pp0, slot: got0 } = prev0;
@@ -200,7 +227,7 @@ fn resultSlotFreeEmpty<T>(rs: &ResultSlot<T>) -> Int [{ }] [{ }] {
     return 0;
 };
 
-fn resultSlotDropReady<T>(rs: &ResultSlot<T>) -> Int [{ }] [{ }] {
+fn resultSlotDropReady<T>(rs: &ResultSlot<T>) -> Int [{}] [{}] {
     ghost dep2 = ResultSlotState<T> { state: 1, p: rs.p, slot: SlotBlk<T> { blk: Block::empty() } };
     (ok2, cur2, ghost prev2) = rs.cas(2, 1, dep2);
     ResultSlotState { state: ps2, p: pp2, slot: got2 } = prev2;
@@ -215,7 +242,7 @@ fn resultSlotDropReady<T>(rs: &ResultSlot<T>) -> Int [{ }] [{ }] {
 };
 
 // Cancel/drop a ResultSlot under caller-held ctrl spinlock; drops any filled T and frees p.
-fn resultSlotCancelLocked<T>(rs: &ResultSlot<T>, ctrl: Int) -> Int [{ }] [{ }] {
+fn resultSlotCancelLocked<T>(rs: &ResultSlot<T>, ctrl: Int) -> Int [{}] [{}] {
     dCan = store64Ord(ctrl + 32, 1, Ordering::Release);
     done = intrinsic::atomicLoad32(ctrl + 16, 1);
     if done = 0 {
@@ -246,7 +273,7 @@ impl<T> Drop for SyncSlotSender<T> {
 };
 
 impl<T> SyncSlotSender<T> {
-    fn complete(self: Self, val: T) -> Int [{ }] [{ }] ~ {
+    fn complete(self: Self, val: T) -> Int [{}] [{}] ~ {
         SyncSlotSender { slot: rs, ctrl: ctrl, sent: ignored } = self;
         dL = slotSpinLock(ctrl);
         d0 = resultSlotCompleteLocked(&rs, ctrl, val);
@@ -277,10 +304,10 @@ impl<T> Drop for TaskHandle<T> {
 };
 
 impl<T> TaskHandle<T> {
-    fn join(self: Self) -> Result<T, PoolError> [{ }] [{ }] ~ {
+    fn join(self: Self) -> Result<T, PoolError> [{}] [{}] ~ {
         TaskHandle { slot: rs, ctrl: ctrl, joined: ignored } = self;
         done = intrinsic::atomicLoad32(ctrl + 16, 1);
-        while done = 0 [{ }] ~ {
+        while done = 0 [{}] ~ {
             dw = waitWordWith(defaultBackend(), ctrl + 16, 0);
             done = intrinsic::atomicLoad32(ctrl + 16, 1);
         };
@@ -292,7 +319,9 @@ impl<T> TaskHandle<T> {
     };
 };
 
-fn spawnOn<P: ThreadPool, F: Fn(self) -> T + NoRef, T: NoRef>(pool: &P, f: F) -> Result<TaskHandle<T>, PoolError> [{ }] [{ }] ~ {
+fn spawnOn<P: ThreadPool, F: Fn(self) -> T + NoRef, T: NoRef>(pool: &P, f: F) -> Result<TaskHandle<T>, PoolError>
+    [{}]
+    [{}] ~ {
     (p, ghost b) = Addr::alloc(1);
     ghost initSt = ResultSlotState<T> { state: 0, p: p, slot: SlotBlk<T> { blk: b } };
     let rs: ResultSlot<T> = ResultSlot::new(0, p, initSt);
@@ -319,11 +348,11 @@ fn spawnOn<P: ThreadPool, F: Fn(self) -> T + NoRef, T: NoRef>(pool: &P, f: F) ->
 struct InlinePool { };
 
 impl InlinePool {
-    fn new() -> Self [{ }] [{ }] { return Self { }; };
+    fn new() -> Self [{}] [{}] { return Self { }; };
 };
 
 impl ThreadPool for InlinePool {
-    fn execute(self: &Self, task: ClosureOnce<fn() -> Int>) -> Result<Int, PoolError> [{ }] [{ }] ~ {
+    fn execute(self: &Self, task: ClosureOnce<fn() -> Int>) -> Result<Int, PoolError> [{}] [{}] ~ {
         d = task();
         return Result::Ok { value: 0 };
     };
@@ -343,7 +372,7 @@ impl ThreadPool for InlinePool {
 //   +512..+895 : workerTids[0..47] (i64 Linux TIDs for worker reentrancy & self-shutdown guards)
 //   +904..+1287: workerSlotPtrs[0..47] (i64 spawnTask result slot pointers freed by rtShutdownDefaultIoPool)
 
-fn isPoolWorker(meta: Int) -> Bool [{ }] [{ }] {
+fn isPoolWorker(meta: Int) -> Bool [{}] [{}] {
     if meta = 0 { return false; };
     n = load64Ord(meta + 64, Ordering::Acquire);
     if n <= 0 || n > 48 { return false; };
@@ -359,11 +388,11 @@ fn isPoolWorker(meta: Int) -> Bool [{ }] [{ }] {
     return false;
 };
 
-fn poolWorkerLoop(q: MpmcChannel<ClosureOnce<fn() -> Int>>, meta: Int, idx: Int) -> Int [{ }] [{ }] ~ {
+fn poolWorkerLoop(q: MpmcChannel<ClosureOnce<fn() -> Int>>, meta: Int, idx: Int) -> Int [{}] [{}] ~ {
     if idx >= 0 && idx < 48 {
         dT = store64Ord(meta + 512 + idx * 8, sysGettid(), Ordering::Release);
     };
-    while let RecvResult::Value { value: task } = q.recv() [{ }] ~ {
+    while let RecvResult::Value { value: task } = q.recv() [{}] ~ {
         dRun = task();
     };
     if idx >= 0 && idx < 48 {
@@ -372,11 +401,13 @@ fn poolWorkerLoop(q: MpmcChannel<ClosureOnce<fn() -> Int>>, meta: Int, idx: Int)
     return 0;
 };
 
-fn spawnPoolWorker(wq: MpmcChannel<ClosureOnce<fn() -> Int>>, meta: Int, idx: Int) -> JoinHandle [{ }] [{ }] ~ {
+fn spawnPoolWorker(wq: MpmcChannel<ClosureOnce<fn() -> Int>>, meta: Int, idx: Int) -> JoinHandle
+    [{}]
+    [{}] ~ {
     return JoinHandle::spawn(move fn(self) -> Int ~ => poolWorkerLoop(wq, meta, idx));
 };
 
-fn spawnOneShotTask(task: ClosureOnce<fn() -> Int>, done: Arc<AtomicU32>) -> JoinHandle [{ }] [{ }] ~ {
+fn spawnOneShotTask(task: ClosureOnce<fn() -> Int>, done: Arc<AtomicU32>) -> JoinHandle [{}] [{}] ~ {
     return JoinHandle::spawn(move fn(self) -> Int ~ {
         d = task();
         dDone = (*done).store(1, Ordering::Release);
@@ -405,7 +436,9 @@ impl Drop for FixedThreadPool {
 };
 
 impl FixedThreadPool {
-    fn new(numWorkers: Int, queueCapacity: Int) -> Self [{ affirm numWorkers >= 1; affirm queueCapacity >= 1; }] [{ }] ~ {
+    fn new(numWorkers: Int, queueCapacity: Int) -> Self
+        [{ affirm numWorkers >= 1; affirm queueCapacity >= 1; }]
+        [{}] ~ {
         capped = if numWorkers > 48 { 48 } else { numWorkers };
         q = MpmcChannel::bounded(queueCapacity);
         meta = pageAlloc(4096);
@@ -440,7 +473,7 @@ impl FixedThreadPool {
         return Self { queue: q, meta: meta, workers: ws, inlineOnly: false, shutDown: false };
     };
 
-    fn shutdown(self: Self) -> Result<Int, PoolError> [{ }] [{ }] ~ {
+    fn shutdown(self: Self) -> Result<Int, PoolError> [{}] [{}] ~ {
         if !self.inlineOnly && isPoolWorker(self.meta) {
             return Result::Err { error: PoolError::Shutdown };
         };
@@ -455,7 +488,7 @@ impl FixedThreadPool {
 };
 
 impl ThreadPool for FixedThreadPool {
-    fn execute(self: &Self, task: ClosureOnce<fn() -> Int>) -> Result<Int, PoolError> [{ }] [{ }] ~ {
+    fn execute(self: &Self, task: ClosureOnce<fn() -> Int>) -> Result<Int, PoolError> [{}] [{}] ~ {
         if self.inlineOnly {
             if self.queue.isClosed() { return Result::Err { error: PoolError::Shutdown }; };
             d = task();
@@ -493,13 +526,13 @@ struct SpawnPerTaskPool {
 };
 
 impl SpawnPerTaskPool {
-    fn new() -> Self [{ }] [{ }] {
+    fn new() -> Self [{}] [{}] {
         return Self {
             state: Mutex::new(SpawnPoolState { active: [] }),
         };
     };
 
-    fn shutdown(self: Self) -> Result<Int, PoolError> [{ }] [{ }] ~ {
+    fn shutdown(self: Self) -> Result<Int, PoolError> [{}] [{}] ~ {
         SpawnPerTaskPool { state: stMutex } = self;
         st = stMutex.intoInner();
         // `st.active` drops here, joining every remaining JoinHandle and releasing every Arc<AtomicU32>.
@@ -508,7 +541,7 @@ impl SpawnPerTaskPool {
 };
 
 impl ThreadPool for SpawnPerTaskPool {
-    fn execute(self: &Self, task: ClosureOnce<fn() -> Int>) -> Result<Int, PoolError> [{ }] [{ }] ~ {
+    fn execute(self: &Self, task: ClosureOnce<fn() -> Int>) -> Result<Int, PoolError> [{}] [{}] ~ {
         finished = self.state.withLock(fn(st: &mut SpawnPoolState) -> List<SpawnEntry> {
             cur = mem::replace(&mut st.active, []);
             let kept: List<SpawnEntry> = [];
@@ -566,11 +599,11 @@ impl ThreadPool for SpawnPerTaskPool {
 
 struct DefaultIoPool { };
 
-fn ioThreadPool() -> DefaultIoPool [{ }] [{ }] {
+fn ioThreadPool() -> DefaultIoPool [{}] [{}] {
     return DefaultIoPool { };
 };
 
-fn attachIoPoolQueue(meta: Int) -> MpmcChannel<ClosureOnce<fn() -> Int>> [{ }] [{ }] {
+fn attachIoPoolQueue(meta: Int) -> MpmcChannel<ClosureOnce<fn() -> Int>> [{}] [{}] {
     qCtrl = load64Ord(meta + 88, Ordering::Acquire);
     qCap = load64Ord(meta + 96, Ordering::Acquire);
     if qCap <= 0 { qCap = 1; };
@@ -586,11 +619,11 @@ fn attachIoPoolQueue(meta: Int) -> MpmcChannel<ClosureOnce<fn() -> Int>> [{ }] [
     return MpmcChannel::fromAttached(qCtrl, ring, qCap, defaultBackend());
 };
 
-fn ensureDefaultIoPool() -> Int [{ }] [{ }] ~ {
+fn ensureDefaultIoPool() -> Int [{}] [{}] ~ {
     slotAddr = rtWordAddr(slotIoPoolState());
     cur = load64Ord(slotAddr, Ordering::SeqCst);
     if cur >= 2 { return cur; };
-    while cur = 0 || cur = 1 [{ }] ~ {
+    while cur = 0 || cur = 1 [{}] ~ {
         if cur = 0 {
             prev = cmpxchg64Raw(slotAddr, 0, 1, Ordering::AcqRel, Ordering::Acquire);
             if prev = 0 {
@@ -656,7 +689,7 @@ enum IoPoolSend {
 };
 
 // The attached queue share drops when this returns, so execute() can leave slotIoPoolActive() right after.
-fn sendIoPoolTask(meta: Int, task: ClosureOnce<fn() -> Int>) -> IoPoolSend [{ }] [{ }] ~ {
+fn sendIoPoolTask(meta: Int, task: ClosureOnce<fn() -> Int>) -> IoPoolSend [{}] [{}] ~ {
     q = attachIoPoolQueue(meta);
     if isPoolWorker(meta) {
         tr = q.trySend(task);
@@ -673,14 +706,14 @@ fn sendIoPoolTask(meta: Int, task: ClosureOnce<fn() -> Int>) -> IoPoolSend [{ }]
     };
 };
 
-fn leaveIoPool(activeAddr: Int) -> Int [{ }] [{ }] {
+fn leaveIoPool(activeAddr: Int) -> Int [{}] [{}] {
     prev = rmw64Sub(activeAddr, 1, Ordering::SeqCst);
     if prev = 1 { return sysFutexWakeAll(activeAddr); };
     return 0;
 };
 
 impl ThreadPool for DefaultIoPool {
-    fn execute(self: &Self, task: ClosureOnce<fn() -> Int>) -> Result<Int, PoolError> [{ }] [{ }] ~ {
+    fn execute(self: &Self, task: ClosureOnce<fn() -> Int>) -> Result<Int, PoolError> [{}] [{}] ~ {
         if defaultThreadBackend() is ThreadBackend::InlineSequential {
             d = task();
             return Result::Ok { value: 0 };

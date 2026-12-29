@@ -1,22 +1,30 @@
 // Non-blocking async timers (Sleep, Timeout<F>, Elapsed) backed by a shared lazily-started
 // futex timer daemon thread (torn down cleanly on process exit in std::sys::exit).
 
-import std::core::types { List, Option, Result };
-import std::core::storage { listPopValue };
+import std::async::waiter { wakeAllWakers };
+import std::atomic::atomic {
+    Ordering,
+    load32Ord,
+    load64Ord,
+    store64Ord,
+    rmw32Add,
+    rmw64Add,
+    cmpxchg64Raw
+};
 import std::core::ownership { Clone, Copy, Drop };
+import std::core::storage { listPopValue };
+import std::core::types { List, Option, Result };
 import std::eq { Eq };
+import std::future::future { Future, SpecPred, optSpecHolds };
 import std::ops { Hash };
 import std::string { String, Format };
-import std::time { Duration, Instant };
-import std::atomic::atomic { Ordering, load32Ord, load64Ord, store64Ord, rmw32Add, rmw64Add, cmpxchg64Raw };
-import std::sys::mem { rtWordAddr, slotTimerDriverState, rtThreadBackend };
-import std::sys::linux { pageAlloc, pageFree, sysFutexWait, sysFutexWaitTimeout, sysFutexWakeAll };
 import std::sync::channel { MpmcChannel, MpmcRing, RecvResult, SendResult };
 import std::sync::park { defaultBackend };
-import std::thread { JoinHandle };
+import std::sys::linux { pageAlloc, pageFree, sysFutexWait, sysFutexWaitTimeout, sysFutexWakeAll };
+import std::sys::mem { rtWordAddr, slotTimerDriverState, rtThreadBackend };
 import std::task::task { Poll, Waker, Context };
-import std::future::future { Future, SpecPred, optSpecHolds };
-import std::async::waiter { wakeAllWakers };
+import std::thread { JoinHandle };
+import std::time { Duration, Instant };
 
 // Error returned by Timeout<F> when the deadline elapses before the inner future resolves.
 struct Elapsed { };
@@ -25,14 +33,17 @@ impl Copy for Elapsed { };
 impl Eq for Elapsed { };
 
 impl Hash for Elapsed {
-    fn hash(self: &Self) -> Int [{ }] [{ affirm return >= 0; affirm return < 2147483647; }] {
+    fn hash(self: &Self) -> Int [{}] [{ affirm return >= 0; affirm return < 2147483647; }] {
         return 173;
     };
-    ghost fn hashEq(self: &Self, other: &Self) -> Int [{ affirm self = other; }] [{ affirm Hash::hash(self) = Hash::hash(other); }] { return 0; };
+    ghost fn hashEq(self: &Self, other: &Self) -> Int
+        [{ affirm self = other; }]
+        [{ affirm Hash::hash(self) = Hash::hash(other); }]
+    { return 0; };
 };
 
 impl Format for Elapsed {
-    fn writeTo(self: &Self, out: &mut String) -> Int writes(out) [{ }] [{ }] {
+    fn writeTo(self: &Self, out: &mut String) -> Int writes(out) [{}] [{}] {
         return out.pushStrView("deadline has elapsed");
     };
 };
@@ -66,7 +77,9 @@ struct TimerEntry {
     pub waker: Waker,
 };
 
-fn upsertTimerEntry(entries: &mut List<TimerEntry>, id: Int, deadline: Instant, waker: Waker) -> Int [{ }] [{ }] ~ {
+fn upsertTimerEntry(entries: &mut List<TimerEntry>, id: Int, deadline: Instant, waker: Waker) -> Int
+    [{}]
+    [{}] ~ {
     old = mem::replace(entries, []);
     n = size(&old);
     let kept: List<TimerEntry> = List::withCapacity(n + 1);
@@ -89,7 +102,7 @@ fn upsertTimerEntry(entries: &mut List<TimerEntry>, id: Int, deadline: Instant, 
     return 0;
 };
 
-fn cancelTimerEntry(entries: &mut List<TimerEntry>, id: Int) -> Int [{ }] [{ }] ~ {
+fn cancelTimerEntry(entries: &mut List<TimerEntry>, id: Int) -> Int [{}] [{}] ~ {
     old = mem::replace(entries, []);
     n = size(&old);
     let kept: List<TimerEntry> = List::withCapacity(n);
@@ -111,7 +124,7 @@ struct FirePassOut {
     pub toWake: List<Waker>,
 };
 
-fn partitionExpiredTimers(entries: &mut List<TimerEntry>, now: &Instant) -> FirePassOut [{ }] [{ }] ~ {
+fn partitionExpiredTimers(entries: &mut List<TimerEntry>, now: &Instant) -> FirePassOut [{}] [{}] ~ {
     old = mem::replace(entries, []);
     n = size(&old);
     let kept: List<TimerEntry> = List::withCapacity(n);
@@ -136,16 +149,16 @@ fn partitionExpiredTimers(entries: &mut List<TimerEntry>, now: &Instant) -> Fire
     return FirePassOut { hasNext: hasNext, nextDeadline: nextD, toWake: toWake };
 };
 
-fn applyTimerBatch(entries: &mut List<TimerEntry>, batch: List<TimerCmd>) -> Int [{ }] [{ }] ~ {
+fn applyTimerBatch(entries: &mut List<TimerEntry>, batch: List<TimerCmd>) -> Int [{}] [{}] ~ {
     // Reverse so listPopValue drains in original FIFO enqueue order without cloning Wakers.
     let rev: List<TimerCmd> = List::withCapacity(size(&batch));
     cur = batch;
-    while size(&cur) > 0 [{ }] shrinks size(cur) {
+    while size(&cur) > 0 [{}] shrinks size(cur) {
         (cur2, cmd) = listPopValue(cur);
         cur = cur2;
         rev.push(cmd);
     };
-    while size(&rev) > 0 [{ }] shrinks size(rev) {
+    while size(&rev) > 0 [{}] shrinks size(rev) {
         (rev2, cmd) = listPopValue(rev);
         rev = rev2;
         match cmd {
@@ -160,10 +173,10 @@ fn applyTimerBatch(entries: &mut List<TimerEntry>, batch: List<TimerCmd>) -> Int
     return 0;
 };
 
-fn runTimerDaemon(cmdCh: MpmcChannel<List<TimerCmd>>, meta: Int) -> Int [{ }] [{ }] ~ {
+fn runTimerDaemon(cmdCh: MpmcChannel<List<TimerCmd>>, meta: Int) -> Int [{}] [{}] ~ {
     let entries: List<TimerEntry> = [];
     running = true;
-    while running [{ }] ~ {
+    while running [{}] ~ {
         seq = load32Ord(meta + 24, Ordering::Acquire);
         // Swap out the unbounded batch token and immediately return a fresh empty batch
         // BEFORE applying commands or invoking wakers, so reentrant Waker callbacks on this
@@ -209,11 +222,11 @@ fn runTimerDaemon(cmdCh: MpmcChannel<List<TimerCmd>>, meta: Int) -> Int [{ }] [{
     return 0;
 };
 
-fn spawnTimerDaemon(cmdCh: MpmcChannel<List<TimerCmd>>, meta: Int) -> JoinHandle [{ }] [{ }] ~ {
+fn spawnTimerDaemon(cmdCh: MpmcChannel<List<TimerCmd>>, meta: Int) -> JoinHandle [{}] [{}] ~ {
     return JoinHandle::spawn(move fn(self) -> Int ~ => runTimerDaemon(cmdCh, meta));
 };
 
-fn attachTimerQueue(meta: Int) -> MpmcChannel<List<TimerCmd>> [{ }] [{ }] {
+fn attachTimerQueue(meta: Int) -> MpmcChannel<List<TimerCmd>> [{}] [{}] {
     qCtrl = load64Ord(meta + 88, Ordering::Acquire);
     qCap = load64Ord(meta + 96, Ordering::Acquire);
     if qCap <= 0 { qCap = 1; };
@@ -229,14 +242,14 @@ fn attachTimerQueue(meta: Int) -> MpmcChannel<List<TimerCmd>> [{ }] [{ }] {
     return MpmcChannel::fromAttached(qCtrl, ring, qCap, defaultBackend());
 };
 
-fn ensureTimerDriver() -> Int [{ }] [{ }] ~ {
+fn ensureTimerDriver() -> Int [{}] [{}] ~ {
     slotAddr = rtWordAddr(slotTimerDriverState());
     cur = load64Ord(slotAddr, Ordering::Acquire);
     if cur > 2 { return cur; };
     if cur = 2 { return 0; };
     bkMode = rtThreadBackend();
     if bkMode = 2 { return 0; };
-    while cur = 0 || cur = 1 [{ }] ~ {
+    while cur = 0 || cur = 1 [{}] ~ {
         if cur = 0 {
             prev = cmpxchg64Raw(slotAddr, 0, 1, Ordering::AcqRel, Ordering::Acquire);
             if prev = 0 {
@@ -291,7 +304,7 @@ fn ensureTimerDriver() -> Int [{ }] [{ }] ~ {
     return if cur > 2 { cur } else { 0 };
 };
 
-fn sendTimerCmd(meta: Int, cmdIn: TimerCmd) -> Bool [{ }] [{ }] ~ {
+fn sendTimerCmd(meta: Int, cmdIn: TimerCmd) -> Bool [{}] [{}] ~ {
     if meta <= 2 || load64Ord(meta + 16, Ordering::Acquire) != 0 { return false; };
     q = attachTimerQueue(meta);
     // Take the sole unbounded batch token, append cmdIn, and immediately return it.
@@ -316,7 +329,7 @@ fn sendTimerCmd(meta: Int, cmdIn: TimerCmd) -> Bool [{ }] [{ }] ~ {
     };
 };
 
-fn cancelTimerIfActive(regId: Int) -> Int [{ }] [{ }] ~ {
+fn cancelTimerIfActive(regId: Int) -> Int [{}] [{}] ~ {
     if regId <= 0 { return 0; };
     meta = load64Ord(rtWordAddr(slotTimerDriverState()), Ordering::Acquire);
     if meta <= 2 { return 0; };
@@ -344,15 +357,15 @@ impl Drop for Sleep {
 };
 
 impl Sleep {
-    fn deadline(self: &Self) -> Instant [{ }] [{ }] {
+    fn deadline(self: &Self) -> Instant [{}] [{}] {
         return self.deadline;
     };
 
-    fn isElapsed(self: &Self) -> Bool [{ }] [{ }] {
+    fn isElapsed(self: &Self) -> Bool [{}] [{}] {
         return self.fired || Instant::now().isAtOrAfter(&self.deadline);
     };
 
-    fn cancelNow(self: &mut Self) -> Int writes(self) [{ }] [{ }] ~ {
+    fn cancelNow(self: &mut Self) -> Int writes(self) [{}] [{}] ~ {
         if (*self).regId > 0 {
             d = cancelTimerIfActive((*self).regId);
             (*self).regId = 0;
@@ -361,7 +374,7 @@ impl Sleep {
         return 0;
     };
 
-    fn reset(self: &mut Self, newDeadline: Instant) -> Int writes(self) [{ }] [{ }] ~ {
+    fn reset(self: &mut Self, newDeadline: Instant) -> Int writes(self) [{}] [{}] ~ {
         if (*self).regId > 0 {
             d = cancelTimerIfActive((*self).regId);
             (*self).regId = 0;
@@ -374,7 +387,7 @@ impl Sleep {
 
 impl Future for Sleep {
     type Output = Int;
-    fn poll(self: &mut Self, cx: &mut Context) -> Poll<Int> writes(self) [{ }] [{ }] ~ {
+    fn poll(self: &mut Self, cx: &mut Context) -> Poll<Int> writes(self) [{}] [{}] ~ {
         if (*self).fired || Instant::now().isAtOrAfter(&(*self).deadline) {
             (*self).regId = 0;
             (*self).fired = true;
@@ -400,11 +413,11 @@ impl Future for Sleep {
     };
 };
 
-fn sleepUntil(deadline: Instant) -> Sleep [{ }] [{ }] {
+fn sleepUntil(deadline: Instant) -> Sleep [{}] [{}] {
     return Sleep { deadline: deadline, regId: 0, fired: false };
 };
 
-fn sleep(dur: Duration) -> Sleep [{ }] [{ }] {
+fn sleep(dur: Duration) -> Sleep [{}] [{}] {
     if dur.isZero() {
         return Sleep { deadline: Instant::now(), regId: 0, fired: true };
     };
@@ -418,11 +431,19 @@ pub ghost struct TimeoutSpec<S> {
 };
 
 impl<T, S: SpecPred<T>> SpecPred<Result<T, Elapsed>> for TimeoutSpec<S> {
-    ghost fn holds(self: &Self, out: Result<T, Elapsed>) -> Bool [{ }] [{
-        affirm out is Result::Err => return = true;
-        affirm out is Result::Ok && optSpecHolds(self.inner, (out as Result::Ok).value) = true => return = true;
-        affirm return = true => out is Result::Ok => self.inner is Option::Some => SpecPred::holds((self.inner as Option::Some).value, (out as Result::Ok).value) = true;
-    }] {
+    ghost fn holds(self: &Self, out: Result<T, Elapsed>) -> Bool
+        [{}]
+        [{
+            affirm out is Result::Err => return = true;
+            affirm out is Result::Ok && optSpecHolds(self.inner, (out as Result::Ok).value) = true
+                => return = true;
+            affirm return = true
+                => out is Result::Ok
+                => self.inner is Option::Some
+                => SpecPred::holds((self.inner as Option::Some).value, (out as Result::Ok).value)
+                    = true;
+        }]
+    {
         if out is Result::Err { return true; };
         return optSpecHolds(&self.inner, (out as Result::Ok).value);
     };
@@ -431,11 +452,14 @@ impl<T, S: SpecPred<T>> SpecPred<Result<T, Elapsed>> for TimeoutSpec<S> {
 ghost fn proveTimeoutHolds<T, S: SpecPred<T>>(
     s: &TimeoutSpec<S>,
     out: &Result<T, Elapsed>
-) -> Int [{
-    affirm *out is Result::Ok => s.inner is Option::Some => SpecPred::holds((s.inner as Option::Some).value, (*out as Result::Ok).value) = true;
-}] [{
-    affirm SpecPred::holds(*s, *out) = true;
-}] {
+) -> Int
+    [{
+        affirm *out is Result::Ok
+            => s.inner is Option::Some
+            => SpecPred::holds((s.inner as Option::Some).value, (*out as Result::Ok).value) = true;
+    }]
+    [{ affirm SpecPred::holds(*s, *out) = true; }]
+{
     if *out is Result::Err {
         ok = SpecPred::holds(s, *out);
         return 0;
@@ -452,22 +476,28 @@ struct Timeout<F: Future> {
     inner: Option<F>,
     timer: Sleep,
     ghost spec: TimeoutSpec<F::Spec>,
-} invariant [{
-    affirm inner is Option::Some => Future::spec((inner as Option::Some).value) === spec.inner;
-}];
+} invariant
+    [{
+        affirm inner is Option::Some => Future::spec((inner as Option::Some).value) === spec.inner;
+    }];
 
 impl<F: Future> Future for Timeout<F> {
     type Output = Result<F::Output, Elapsed>;
     type Spec = TimeoutSpec<F::Spec>;
-    ghost fn spec(self: &Self) -> Option<TimeoutSpec<F::Spec>> [{ }] [{
+    ghost fn spec(self: &Self) -> Option<TimeoutSpec<F::Spec>> [{}] [{
         affirm return === Option::Some { value: self.spec };
     }] {
         return Option::Some { value: self.spec };
     };
-    fn poll(self: &mut Self, cx: &mut Context) -> Poll<Result<F::Output, Elapsed>> [{ }] [{
-        affirm Future::spec(*self) === old(Future::spec(*self));
-        affirm return is Poll::Ready => Future::spec(*self) is Option::Some => SpecPred::holds((Future::spec(*self) as Option::Some).value, (return as Poll::Ready).value) = true;
-    }] ~ {
+    fn poll(self: &mut Self, cx: &mut Context) -> Poll<Result<F::Output, Elapsed>>
+        [{}]
+        [{
+            affirm Future::spec(*self) === old(Future::spec(*self));
+            affirm return is Poll::Ready
+                => Future::spec(*self) is Option::Some
+                => SpecPred::holds((Future::spec(*self) as Option::Some).value, (return as Poll::Ready).value)
+                    = true;
+        }] ~ {
         taken = mem::replace(&mut (*self).inner, Option::None);
         match taken {
             Option::Some { value: f0 } => {
@@ -505,20 +535,20 @@ impl<F: Future> Future for Timeout<F> {
     };
 };
 
-ghost fn mkTimeoutSpec<F: Future>(fut: &F) -> TimeoutSpec<F::Spec> [{ }] [{
+ghost fn mkTimeoutSpec<F: Future>(fut: &F) -> TimeoutSpec<F::Spec> [{}] [{
     affirm return === TimeoutSpec<F::Spec> { inner: Future::spec(*fut) };
 }] {
     return TimeoutSpec<F::Spec> { inner: Future::spec(fut) };
 };
 
-fn timeoutAt<F: Future>(deadline: Instant, fut: F) -> Timeout<F> [{ }] [{
+fn timeoutAt<F: Future>(deadline: Instant, fut: F) -> Timeout<F> [{}] [{
     affirm Future::spec(return) === Option::Some { value: TimeoutSpec<F::Spec> { inner: Future::spec(fut) } };
 }] {
     ghost sp = mkTimeoutSpec(&fut);
     return Timeout<F> { inner: Option::Some { value: fut }, timer: sleepUntil(deadline), spec: sp };
 };
 
-fn timeout<F: Future>(dur: Duration, fut: F) -> Timeout<F> [{ }] [{
+fn timeout<F: Future>(dur: Duration, fut: F) -> Timeout<F> [{}] [{
     affirm Future::spec(return) === Option::Some { value: TimeoutSpec<F::Spec> { inner: Future::spec(fut) } };
 }] {
     ghost sp = mkTimeoutSpec(&fut);

@@ -739,7 +739,7 @@ EOF_NEG4
 
 # ---------------------------------------------------------------------------
 # 3. Category 2 — Genuinely false theorem control (mathematically false)
-#    Valid 2-vertex, 0-arc empty graph (max_flow.tersus:10123-10126) has
+#    Valid 2-vertex, 0-arc empty graph has
 #    verified native counterexample steps = 16 > 0 (asserted above).
 #    Claiming res.steps <= 0 on that valid graph is mathematically false.
 # ---------------------------------------------------------------------------

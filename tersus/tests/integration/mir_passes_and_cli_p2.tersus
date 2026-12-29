@@ -1,35 +1,154 @@
+import std::async::block { blockOn };
 import std::env { arg };
-import std::process { id };
 import std::fs::fs { symlink };
-import std::sys::mem { rtStateWordCount, slotThreadsStarted };
-import std::sys::exit { rtEntryFinish };
 import std::io { Cursor };
-import data::ast::ast { AstArgs, AstBody, AstBuiltin, AstExpression, AstName, AstNode, AstProof, AstProofs, AstRel, AstRule, AstStatement, AstStatements, AstValidation, AstValue, AstValueField, AstValueFields };
-import data::codec::codec { Region, Size, Token, renderTypeForName, sizeAt, tokenize, typeAt, stripImplicitRegionArgs, stripImplicitRegionArgsStringCow };
-import data::defs::defs { DefEntry, DefKind, LangItem, defCoroDoneVariantName, defCoroFutureForFn, defCoroFutureForState, defIsCoroFuture, defIsCoroState, defIsCoroType, defIsHiddenAsyncAssoc, defNameByLangItem, defRecordAt, defTableHasCoroTypes, defTraitIndexMap, emptyDefEntry, registerMonoFnDef };
-import data::intrinsics::intrinsics { AstPrim, MirBinOp, MirIntrinsic, astPrimToMirBinOp, astPrimToMirIntrinsic, astRelIsEq, astRelIsOrd, astRelNegate, isListMutationAstPrim, isMutatingAstPrim, isPureAstPrim, mirIntrinsicNeedsLocalArg, sameMirIntrinsic };
-import data::meta::meta { FnKind, LocalKind, MirAttr, SyntheticLocalTag, classifyLocalName, decodeLocalName, defaultFnMeta, hasMirAttr, isPackElementLocalName, isScopedLocalName, stripLocalPrefix };
+import std::process { id };
+import std::sys::exit { rtEntryFinish };
+import std::sys::mem { rtStateWordCount, slotThreadsStarted };
+
+import compiler::backend {
+    buildGhostStructNames,
+    emitMirForEraseTo,
+    mergeErasedProgram,
+    parseMir12Text,
+    scrubPermissionFieldsInRecord
+};
+import compiler::bootstrap::abi { runtimeAbiIr };
+import compiler::bootstrap::toolchain { initToolchain };
+import compiler::capture { CaptureOpts, PkgRoot, captureFileEntry, captureSourceText };
+import compiler::os {
+    ExecOut,
+    Worker,
+    callE0Worker,
+    callF0Worker,
+    ensureDir,
+    execMemfd,
+    getCwd,
+    getEnv,
+    isFile,
+    joinPath,
+    monotonicMs,
+    removeTree,
+    splitLines,
+    startWorker,
+    trimAscii,
+    writeFileMode
+};
+import compiler::proofbatch { BatchKind, evaluateValidatorExecRaw };
+import compiler::stddeps::index { addStdUnitToIndex, emptyStdModIndex, extractStdUnitReverseDeps };
+import compiler::stddeps::stddeps {
+    collectProgramStdMods,
+    joinDelimList,
+    manifestListSep,
+    manifestListSepByte,
+    splitDelimList
+};
+import data::ast::ast {
+    AstArgs,
+    AstBody,
+    AstBuiltin,
+    AstExpression,
+    AstName,
+    AstNode,
+    AstProof,
+    AstProofs,
+    AstRel,
+    AstRule,
+    AstStatement,
+    AstStatements,
+    AstValidation,
+    AstValue,
+    AstValueField,
+    AstValueFields
+};
+import data::codec::codec {
+    Region,
+    Size,
+    Token,
+    renderTypeForName,
+    sizeAt,
+    tokenize,
+    typeAt,
+    stripImplicitRegionArgs,
+    stripImplicitRegionArgsStringCow
+};
+import data::defs::defs {
+    DefEntry,
+    DefKind,
+    LangItem,
+    defCoroDoneVariantName,
+    defCoroFutureForFn,
+    defCoroFutureForState,
+    defIsCoroFuture,
+    defIsCoroState,
+    defIsCoroType,
+    defIsHiddenAsyncAssoc,
+    defNameByLangItem,
+    defRecordAt,
+    defTableHasCoroTypes,
+    defTraitIndexMap,
+    emptyDefEntry,
+    registerMonoFnDef
+};
+import data::intrinsics::intrinsics {
+    AstPrim,
+    MirBinOp,
+    MirIntrinsic,
+    astPrimToMirBinOp,
+    astPrimToMirIntrinsic,
+    astRelIsEq,
+    astRelIsOrd,
+    astRelNegate,
+    isListMutationAstPrim,
+    isMutatingAstPrim,
+    isPureAstPrim,
+    mirIntrinsicNeedsLocalArg,
+    sameMirIntrinsic
+};
+import data::meta::meta {
+    FnKind,
+    LocalKind,
+    MirAttr,
+    SyntheticLocalTag,
+    classifyLocalName,
+    decodeLocalName,
+    defaultFnMeta,
+    hasMirAttr,
+    isPackElementLocalName,
+    isScopedLocalName,
+    stripLocalPrefix
+};
 import data::reader::reader { tokenizeMir };
+import mir::analysis::fninfo { isSliceCloneFn, storageOf };
+import mir::copies::calls {
+    CopyTarget,
+    boxedArray,
+    cloneTarget,
+    findBlanketTraitCallee,
+    inlineClone
+};
+import mir::copies::finish { collectRefHoldingGenericFutures };
+import mir::copies::keys {
+    CloneBoundFn,
+    CopyBinding,
+    CopyCx,
+    CopyShared,
+    RegionArity,
+    blanketIndexKey
+};
+import mir::copies::transform { opaqueType, transformFunction };
+import mir::copies::worklist {
+    buildCloneBoundFns,
+    buildFnSigTypesMap,
+    buildOwnershipCloneMap,
+    buildVariantOwnersMap,
+    copySources
+};
+import mir::erase::erase { plainName };
 import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord };
 import mir::full::read { noFull };
 import mir::full::tokens { tokenLine };
 import mir::mono::tokens { monoNamedName };
-import mir::copies::keys { CloneBoundFn, CopyBinding, CopyCx, CopyShared, RegionArity, blanketIndexKey };
-import mir::copies::calls { CopyTarget, boxedArray, cloneTarget, findBlanketTraitCallee, inlineClone };
-import mir::copies::finish { collectRefHoldingGenericFutures };
-import mir::copies::transform { opaqueType, transformFunction };
-import mir::copies::worklist { buildCloneBoundFns, buildFnSigTypesMap, buildOwnershipCloneMap, buildVariantOwnersMap, copySources };
-import mir::erase::erase { plainName };
-import compiler::backend { buildGhostStructNames, emitMirForEraseTo, mergeErasedProgram, parseMir12Text, scrubPermissionFieldsInRecord };
-import compiler::os { ExecOut, Worker, callE0Worker, callF0Worker, ensureDir, execMemfd, getCwd, getEnv, isFile, joinPath, monotonicMs, removeTree, splitLines, startWorker, trimAscii, writeFileMode };
-import compiler::proofbatch { BatchKind, evaluateValidatorExecRaw };
-import compiler::capture { CaptureOpts, PkgRoot, captureFileEntry, captureSourceText };
-import std::async::block { blockOn };
-import compiler::bootstrap::abi { runtimeAbiIr };
-import compiler::bootstrap::toolchain { initToolchain };
-import compiler::stddeps::index { addStdUnitToIndex, emptyStdModIndex, extractStdUnitReverseDeps };
-import compiler::stddeps::stddeps { collectProgramStdMods, joinDelimList, manifestListSep, manifestListSepByte, splitDelimList };
-import mir::analysis::fninfo { isSliceCloneFn, storageOf };
 
 fn fail(msg: &String) -> Int ~ {
     d1 = "FAIL mir_passes_and_cli_p2: ".printError();
@@ -1673,7 +1792,10 @@ fn findLastMir3Start<'a>(s: Str<'a>) -> Int ~ {
     last = 0 - 1;
     start = 0;
     i = 0;
-    while i < n [{ affirm i >= 0; affirm i <= n; affirm start >= 0; affirm start <= i; }] shrinks n - i {
+    while i < n
+        [{ affirm i >= 0; affirm i <= n; affirm start >= 0; affirm start <= i; }]
+        shrinks n - i
+    {
         if toInt(s.get(i)) = 10 {
             if s.sub(start, i).same("tersus-mir 4") { last = i + 1; };
             start = i + 1;
@@ -1690,7 +1812,10 @@ fn collectMatchingDefLines<'a>(s: Str<'a>, fromPos: Int) -> List<String> ~ {
     if fromPos < 0 || fromPos >= n { return out; };
     start = fromPos;
     i = fromPos;
-    while i < n [{ affirm i >= 0; affirm i <= n; affirm start >= 0; affirm start <= i; }] shrinks n - i {
+    while i < n
+        [{ affirm i >= 0; affirm i <= n; affirm start >= 0; affirm start <= i; }]
+        shrinks n - i
+    {
         if toInt(s.get(i)) = 10 {
             ln = s.sub(start, i);
             if ln.startsWith("def ") && (ln.contains("app$helper$helper$inc$Future") || ln.contains("app$helper$helper$inc$State")) {
@@ -2027,7 +2152,10 @@ fn checkPhase18dStdF0<'a>(s: Str<'a>) -> String ~ {
     n = s.bytes.len;
     start = 0;
     i = 0;
-    while i < n [{ affirm i >= 0; affirm i <= n; affirm start >= 0; affirm start <= i; }] shrinks n - i {
+    while i < n
+        [{ affirm i >= 0; affirm i <= n; affirm start >= 0; affirm start <= i; }]
+        shrinks n - i
+    {
         if toInt(s.get(i)) = 10 {
             ln = s.sub(start, i);
             if ln.startsWith("def ") {
@@ -2064,7 +2192,10 @@ fn checkPhase18dLocalF0<'a>(s: Str<'a>) -> String ~ {
     n = s.bytes.len;
     start = 0;
     i = 0;
-    while i < n [{ affirm i >= 0; affirm i <= n; affirm start >= 0; affirm start <= i; }] shrinks n - i {
+    while i < n
+        [{ affirm i >= 0; affirm i <= n; affirm start >= 0; affirm start <= i; }]
+        shrinks n - i
+    {
         if toInt(s.get(i)) = 10 {
             ln = s.sub(start, i);
             if ln.startsWith("function \"localList\" ") {
@@ -2088,8 +2219,26 @@ fn checkPhase18dLocalF0<'a>(s: Str<'a>) -> String ~ {
 
 fn testPhase18d(f0: &Worker, stdRoot: &String) -> String ~ {
     // 1. astRelNegate involution and exact mapping across all 8 AstRel variants
-    rels = [AstRel::Eq, AstRel::NotEq, AstRel::Lt, AstRel::Gt, AstRel::LtEq, AstRel::GtEq, AstRel::Identity, AstRel::NotIdentity];
-    exps = [AstRel::NotEq, AstRel::Eq, AstRel::GtEq, AstRel::LtEq, AstRel::Gt, AstRel::Lt, AstRel::NotIdentity, AstRel::Identity];
+    rels = [
+        AstRel::Eq,
+        AstRel::NotEq,
+        AstRel::Lt,
+        AstRel::Gt,
+        AstRel::LtEq,
+        AstRel::GtEq,
+        AstRel::Identity,
+        AstRel::NotIdentity,
+    ];
+    exps = [
+        AstRel::NotEq,
+        AstRel::Eq,
+        AstRel::GtEq,
+        AstRel::LtEq,
+        AstRel::Gt,
+        AstRel::Lt,
+        AstRel::NotIdentity,
+        AstRel::Identity,
+    ];
     if size(&rels) != size(&exps) { return String::fromStr("rels/exps length mismatch"); };
     for i in 0..size(&rels) {
         r = get(&rels, i);

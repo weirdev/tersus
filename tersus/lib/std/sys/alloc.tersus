@@ -8,41 +8,80 @@
 //       Page k+1 (4096 bytes): PROT_NONE guard page (hardware SIGSEGV on page-crossing buffer overflow).
 //     On free: validates LIVE state, userPtr match, and 0xCC canary; poisons with 0xDD; marks FREED; mprotects data pages
 //       PROT_NONE (hardware SIGSEGV on use-after-free read/write while keeping metaPage readable to diagnose double-free/grow).
-import std::word { toByte, toInt };
-import std::sys::mem { maxAllocBytes, checkedSlotBytes, alignUp, pageAlignDown, memCopy, memSet, rtLoadWord, rtStoreWord, rtWordAddr, rtHasActiveThreads, rtMarkThreadExited, slotAllocLock, slotAllocCacheList, slotAllocCalls, slotAllocBytes, slotFreeCalls, slotLargeAllocCalls, slotLargeAllocBytes };
 import std::sys::allocstats { rtWorkerEpoch, rtWorkerSlot };
 pub import std::sys::allocstats {
     rtSetAllocStats, rtAllocStatsEnabled, rtAllocStatsReset, rtAllocStatsTotal,
     rtAllocStatsCalls, rtAllocStatsBytes, rtAllocStatsFrees,
     rtAllocStatsLargeCalls, rtAllocStatsLargeBytes
 };
-import std::sys::linux { protNone, isSysError, pageAlloc, pageFree, pageProtect, pageRemap, rtLockAcquire, rtLockRelease };
-import std::sys::console { slotStopped, rtFailOutOfMemory, rtMemoryCheckFailedCode, rtMemoryLeakFailed };
+import std::sys::console {
+    slotStopped,
+    rtFailOutOfMemory,
+    rtMemoryCheckFailedCode,
+    rtMemoryLeakFailed
+};
+import std::sys::linux {
+    protNone,
+    isSysError,
+    pageAlloc,
+    pageFree,
+    pageProtect,
+    pageRemap,
+    rtLockAcquire,
+    rtLockRelease
+};
+import std::sys::mem {
+    maxAllocBytes,
+    checkedSlotBytes,
+    alignUp,
+    pageAlignDown,
+    memCopy,
+    memSet,
+    rtLoadWord,
+    rtStoreWord,
+    rtWordAddr,
+    rtHasActiveThreads,
+    rtMarkThreadExited,
+    slotAllocLock,
+    slotAllocCacheList,
+    slotAllocCalls,
+    slotAllocBytes,
+    slotFreeCalls,
+    slotLargeAllocCalls,
+    slotLargeAllocBytes
+};
+import std::word { toByte, toInt };
 
 // Runtime state word indices for System and Checked allocators
-fn slotWarmTable() -> Int [{ }] [{ affirm return = 33; }] { return 33; };
-fn slotWarmBytes() -> Int [{ }] [{ affirm return = 34; }] { return 34; };
-fn slotAllSlabs() -> Int [{ }] [{ affirm return = 35; }] { return 35; };
-fn slotCheckMode() -> Int [{ }] [{ affirm return = 36; }] { return 36; };
-fn slotLiveBlocks() -> Int [{ }] [{ affirm return = 37; }] { return 37; };
+fn slotWarmTable() -> Int [{}] [{ affirm return = 33; }] { return 33; };
+fn slotWarmBytes() -> Int [{}] [{ affirm return = 34; }] { return 34; };
+fn slotAllSlabs() -> Int [{}] [{ affirm return = 35; }] { return 35; };
+fn slotCheckMode() -> Int [{}] [{ affirm return = 36; }] { return 36; };
+fn slotLiveBlocks() -> Int [{}] [{ affirm return = 37; }] { return 37; };
 
 // Constants
-fn maxPoolClass() -> Int [{ }] [{ affirm return = 43; }] { return 43; };
-fn maxWarmBytes() -> Int [{ }] [{ affirm return = 33554432; }] { return 33554432; };
-fn slabHeaderBytes() -> Int [{ }] [{ affirm return = 64; }] { return 64; };
-fn slabFlagAvail() -> Int [{ }] [{ affirm return = 256; }] { return 256; };
-fn slabFlagWarm() -> Int [{ }] [{ affirm return = 512; }] { return 512; };
-fn blockMagicLive() -> Int [{ }] [{ }] { return 1296490784588042750; };
-fn blockMagicFreed() -> Int [{ }] [{ }] { return 1366337425251013; };
+fn maxPoolClass() -> Int [{}] [{ affirm return = 43; }] { return 43; };
+fn maxWarmBytes() -> Int [{}] [{ affirm return = 33554432; }] { return 33554432; };
+fn slabHeaderBytes() -> Int [{}] [{ affirm return = 64; }] { return 64; };
+fn slabFlagAvail() -> Int [{}] [{ affirm return = 256; }] { return 256; };
+fn slabFlagWarm() -> Int [{}] [{ affirm return = 512; }] { return 512; };
+fn blockMagicLive() -> Int [{}] [{}] { return 1296490784588042750; };
+fn blockMagicFreed() -> Int [{}] [{}] { return 1366337425251013; };
 
-fn warmLimitForClass(c: Int) -> Int [{ affirm c >= 1; affirm c <= 43; }] [{ affirm return >= 2; affirm return <= 4; }] {
+fn warmLimitForClass(c: Int) -> Int
+    [{ affirm c >= 1; affirm c <= 43; }]
+    [{ affirm return >= 2; affirm return <= 4; }]
+{
     if c <= 36 { return 4; };
     return 2;
 };
 
 // Page-aligned homogeneous slab size for pool class 1..43.
 // Every slab holds at least 4 slots with >99% payload utilization on large classes (39..43).
-fn slabBytesForClass(c: Int) -> Int [{ affirm c >= 1; affirm c <= 43; }] [{ affirm return >= 65536; affirm return <= 4198400; }] {
+fn slabBytesForClass(c: Int) -> Int
+    [{ affirm c >= 1; affirm c <= 43; }]
+    [{ affirm return >= 65536; affirm return <= 4198400; }]
+{
     if c <= 16 { return 65536; };
     if c <= 32 { return 131072; };
     if c <= 36 { return 262144; };
@@ -54,13 +93,19 @@ fn slabBytesForClass(c: Int) -> Int [{ affirm c >= 1; affirm c <= 43; }] [{ affi
 };
 
 // Map pool class 1..43 to its rtState word index (1..32 -> 1..32; 33..43 -> 51..61).
-fn classSlot(c: Int) -> Int [{ affirm c >= 1; affirm c <= 43; }] [{ affirm return >= 1; affirm return < 64; }] {
+fn classSlot(c: Int) -> Int
+    [{ affirm c >= 1; affirm c <= 43; }]
+    [{ affirm return >= 1; affirm return < 64; }]
+{
     if c <= 32 { return c; };
     return 51 + (c - 33);
 };
 
 // Usable payload capacity for pool class 1..43: 16..512 (step 16) and 1 KiB..1 MiB (powers of 2).
-fn classCapacity(c: Int) -> Int [{ affirm c >= 1; affirm c <= 43; }] [{ affirm return >= 16; affirm return <= 1048576; }] {
+fn classCapacity(c: Int) -> Int
+    [{ affirm c >= 1; affirm c <= 43; }]
+    [{ affirm return >= 16; affirm return <= 1048576; }]
+{
     if c <= 32 { return c * 16; };
     if c = 33 { return 1024; };
     if c = 34 { return 2048; };
@@ -76,7 +121,10 @@ fn classCapacity(c: Int) -> Int [{ affirm c >= 1; affirm c <= 43; }] [{ affirm r
 };
 
 // Pick pool class 1..43 for requested byte size `req >= 1`, or 0 for direct mmap (> 1 MiB).
-fn classForSize(req: Int) -> Int [{ affirm req >= 1; }] [{ affirm return >= 0; affirm return <= 43; }] {
+fn classForSize(req: Int) -> Int
+    [{ affirm req >= 1; }]
+    [{ affirm return >= 0; affirm return <= 43; }]
+{
     if req <= 512 { return (req + 15) / 16; };
     if req <= 32768 {
         if req <= 4096 {
@@ -97,7 +145,7 @@ fn classForSize(req: Int) -> Int [{ affirm req >= 1; }] [{ affirm return >= 0; a
 };
 
 // Diagnostics helpers (implemented in io.tersus; called on OOM or memory check failure)
-fn failOutOfMemory() -> Int [{ }] [{ }] ~ {
+fn failOutOfMemory() -> Int [{}] [{}] ~ {
     return rtFailOutOfMemory();
 };
 
@@ -116,7 +164,10 @@ fn failOutOfMemory() -> Int [{ }] [{ }] ~ {
 // Fast-path alloc/free does zero atomic RMWs; refill/drain batches amortize slotAllocLock() by 4-128x
 // and skip locking completely whenever rtHasActiveThreads() is false.
 
-fn batchForClass(c: Int) -> Int [{ affirm c >= 1; affirm c <= 39; }] [{ affirm return >= 4; affirm return <= 128; }] {
+fn batchForClass(c: Int) -> Int
+    [{ affirm c >= 1; affirm c <= 39; }]
+    [{ affirm return >= 4; affirm return <= 128; }]
+{
     if c <= 24 { return 128; };
     if c <= 32 { return 64; };
     if c <= 36 { return 16; };
@@ -124,11 +175,14 @@ fn batchForClass(c: Int) -> Int [{ affirm c >= 1; affirm c <= 39; }] [{ affirm r
     return 4;
 };
 
-fn maxForClass(c: Int) -> Int [{ affirm c >= 1; affirm c <= 39; }] [{ affirm return >= 8; affirm return <= 256; }] {
+fn maxForClass(c: Int) -> Int
+    [{ affirm c >= 1; affirm c <= 39; }]
+    [{ affirm return >= 8; affirm return <= 256; }]
+{
     return batchForClass(c) * 2;
 };
 
-fn allocThreadCache(tlsSlot: Int) -> Int [{ }] [{ }] ~ {
+fn allocThreadCache(tlsSlot: Int) -> Int [{}] [{}] ~ {
     if tlsSlot = 0 { return 0; };
     cache = pageAlloc(4096);
     if cache = 0 { return 0; };
@@ -149,7 +203,7 @@ fn allocThreadCache(tlsSlot: Int) -> Int [{ }] [{ }] ~ {
 
 // Called only with stats enabled. A global-slab allocation or mmap can be the
 // first event on a thread, and explicit System calls need not pass a TLS slot.
-fn workerStatsCache(tlsSlot: Int) -> Int [{ }] [{ }] ~ {
+fn workerStatsCache(tlsSlot: Int) -> Int [{}] [{}] ~ {
     if rtWorkerEpoch() = 0 { return 0; };
     slot = if tlsSlot != 0 { tlsSlot } else { rtWorkerSlot() };
     if slot = 0 { return 0; };
@@ -160,7 +214,7 @@ fn workerStatsCache(tlsSlot: Int) -> Int [{ }] [{ }] ~ {
 };
 
 // A single flag read decides both the process charge and its worker mirror.
-fn recordGlobalAlloc(req: Int, isLarge: Bool, tlsSlot: Int) -> Int [{ }] [{ }] ~ {
+fn recordGlobalAlloc(req: Int, isLarge: Bool, tlsSlot: Int) -> Int [{}] [{}] ~ {
     if !rtAllocStatsEnabled() { return 0; };
     d0 = intrinsic::atomicRmw64(rtWordAddr(slotAllocCalls()), 1, 1, 0);
     d1 = intrinsic::atomicRmw64(rtWordAddr(slotAllocBytes()), 1, req, 0);
@@ -180,7 +234,7 @@ fn recordGlobalAlloc(req: Int, isLarge: Bool, tlsSlot: Int) -> Int [{ }] [{ }] ~
     return 0;
 };
 
-fn recordGlobalFree(tlsSlot: Int) -> Int [{ }] [{ }] ~ {
+fn recordGlobalFree(tlsSlot: Int) -> Int [{}] [{}] ~ {
     if !rtAllocStatsEnabled() { return 0; };
     prev = intrinsic::atomicRmw64(rtWordAddr(slotFreeCalls()), 1, 1, 0);
     cache = workerStatsCache(tlsSlot);
@@ -204,9 +258,9 @@ fn recordGlobalFree(tlsSlot: Int) -> Int [{ }] [{ }] ~ {
 //   +0  slab + sizeClass  (slab is 4096-aligned, so sizeClass = bitAnd(tag, 63), slab = bitAnd(tag, -4096))
 //   +8  req               (requested byte count)
 
-fn unmapSlabList(head: Int) -> Int [{ }] [{ }] ~ {
+fn unmapSlabList(head: Int) -> Int [{}] [{}] ~ {
     cur = head;
-    while cur != 0 [{ }] ~ {
+    while cur != 0 [{}] ~ {
         nxt = intrinsic::rawLoadInt(cur);
         sz = intrinsic::rawLoadInt(cur + 8);
         if sz > 0 {
@@ -217,7 +271,7 @@ fn unmapSlabList(head: Int) -> Int [{ }] [{ }] ~ {
     return 0;
 };
 
-fn slabAllLink(slab: Int) -> Int [{ }] [{ }] {
+fn slabAllLink(slab: Int) -> Int [{}] [{}] {
     oldHead = rtLoadWord(slotAllSlabs());
     d0 = intrinsic::rawStoreInt(slab, 0);
     d1 = intrinsic::rawStoreInt(slab + 8, oldHead);
@@ -227,7 +281,7 @@ fn slabAllLink(slab: Int) -> Int [{ }] [{ }] {
     return rtStoreWord(slotAllSlabs(), slab);
 };
 
-fn slabAllUnlink(slab: Int) -> Int [{ }] [{ }] {
+fn slabAllUnlink(slab: Int) -> Int [{}] [{}] {
     prevS = intrinsic::rawLoadInt(slab);
     nextS = intrinsic::rawLoadInt(slab + 8);
     if prevS != 0 {
@@ -242,7 +296,7 @@ fn slabAllUnlink(slab: Int) -> Int [{ }] [{ }] {
     return intrinsic::rawStoreInt(slab + 8, 0);
 };
 
-fn slabAvailLink(slab: Int, c: Int) -> Int [{ affirm c >= 1; affirm c <= 43; }] [{ }] {
+fn slabAvailLink(slab: Int, c: Int) -> Int [{ affirm c >= 1; affirm c <= 43; }] [{}] {
     slot = classSlot(c);
     oldHead = rtLoadWord(slot);
     d0 = intrinsic::rawStoreInt(slab + 16, 0);
@@ -255,7 +309,7 @@ fn slabAvailLink(slab: Int, c: Int) -> Int [{ affirm c >= 1; affirm c <= 43; }] 
     return intrinsic::rawStoreInt(slab + 56, intrinsic::bitOr(fc, slabFlagAvail()));
 };
 
-fn slabAvailUnlink(slab: Int, c: Int) -> Int [{ affirm c >= 1; affirm c <= 43; }] [{ }] {
+fn slabAvailUnlink(slab: Int, c: Int) -> Int [{ affirm c >= 1; affirm c <= 43; }] [{}] {
     slot = classSlot(c);
     prevS = intrinsic::rawLoadInt(slab + 16);
     nextS = intrinsic::rawLoadInt(slab + 24);
@@ -277,7 +331,7 @@ fn slabAvailUnlink(slab: Int, c: Int) -> Int [{ affirm c >= 1; affirm c <= 43; }
     return 0;
 };
 
-fn warmTableEnsure() -> Int [{ }] [{ }] ~ {
+fn warmTableEnsure() -> Int [{}] [{}] ~ {
     tbl = rtLoadWord(slotWarmTable());
     if tbl != 0 { return tbl; };
     tbl = pageAlloc(4096);
@@ -287,7 +341,7 @@ fn warmTableEnsure() -> Int [{ }] [{ }] ~ {
     return tbl;
 };
 
-fn warmSlabTake(c: Int) -> Int [{ affirm c >= 1; affirm c <= 43; }] [{ }] {
+fn warmSlabTake(c: Int) -> Int [{ affirm c >= 1; affirm c <= 43; }] [{}] {
     tbl = rtLoadWord(slotWarmTable());
     if tbl = 0 { return 0; };
     entry = tbl + c * 16;
@@ -309,7 +363,7 @@ fn warmSlabTake(c: Int) -> Int [{ affirm c >= 1; affirm c <= 43; }] [{ }] {
     return slab;
 };
 
-fn slabCreateLocked(c: Int) -> Int [{ affirm c >= 1; affirm c <= 43; }] [{ }] ~ {
+fn slabCreateLocked(c: Int) -> Int [{ affirm c >= 1; affirm c <= 43; }] [{}] ~ {
     sz = slabBytesForClass(c);
     slab = pageAlloc(sz);
     if slab = 0 { return 0; };
@@ -323,12 +377,12 @@ fn slabCreateLocked(c: Int) -> Int [{ affirm c >= 1; affirm c <= 43; }] [{ }] ~ 
 };
 
 // Pop one block from an available slab for class `c` (caller holds slotAllocLock when threaded).
-fn slabPopOneLocked(c: Int) -> Int [{ affirm c >= 1; affirm c <= 43; }] [{ }] ~ {
+fn slabPopOneLocked(c: Int) -> Int [{ affirm c >= 1; affirm c <= 43; }] [{}] ~ {
     slot = classSlot(c);
     total = 16 + classCapacity(c);
     slab = rtLoadWord(slot);
     // Skip any defensively exhausted slab on the avail list before allocating a fresh one.
-    while slab != 0 [{ }] ~ {
+    while slab != 0 [{}] ~ {
         endAddr = slab + slabBytesForClass(c);
         fHead = intrinsic::rawLoadInt(slab + 32);
         bNext = intrinsic::rawLoadInt(slab + 40);
@@ -390,7 +444,9 @@ fn slabPopOneLocked(c: Int) -> Int [{ affirm c >= 1; affirm c <= 43; }] [{ }] ~ 
 // Return one block `blk` to its owning slab (caller holds slotAllocLock when threaded).
 // If the slab becomes empty and exceeds the bounded warm reserve (warmLimitForClass / maxWarmBytes),
 // unlinks it and pushes it onto `unmapHead` for deferred munmap outside the lock.
-fn slabReturnOneLocked(blk: Int, c: Int, unmapHead: Int) -> Int [{ affirm c >= 1; affirm c <= 43; }] [{ }] ~ {
+fn slabReturnOneLocked(blk: Int, c: Int, unmapHead: Int) -> Int
+    [{ affirm c >= 1; affirm c <= 43; }]
+    [{}] ~ {
     tag = intrinsic::rawLoadInt(blk - 16);
     slab = intrinsic::bitAnd(tag, 0 - 4096);
     if slab = 0 { return unmapHead; };
@@ -436,7 +492,9 @@ fn slabReturnOneLocked(blk: Int, c: Int, unmapHead: Int) -> Int [{ affirm c >= 1
     return unmapHead;
 };
 
-fn refillThreadBin(cache: Int, sizeClass: Int, req: Int) -> Int [{ affirm sizeClass >= 1; affirm sizeClass <= 39; }] [{ }] ~ {
+fn refillThreadBin(cache: Int, sizeClass: Int, req: Int) -> Int
+    [{ affirm sizeClass >= 1; affirm sizeClass <= 39; }]
+    [{}] ~ {
     batch = batchForClass(sizeClass);
     bin = cache + 64 + sizeClass * 16;
     slot = classSlot(sizeClass);
@@ -464,7 +522,8 @@ fn refillThreadBin(cache: Int, sizeClass: Int, req: Int) -> Int [{ affirm sizeCl
             fHead = intrinsic::rawLoadInt(slab + 32);
             bNext = intrinsic::rawLoadInt(slab + 40);
             taken = 0;
-            while fHead != 0 && got < batch [{ affirm got >= 0; affirm got <= batch; affirm taken >= 0; }] ~ {
+            while fHead != 0 && got < batch
+                [{ affirm got >= 0; affirm got <= batch; affirm taken >= 0; }] ~ {
                 nxt = intrinsic::rawLoadInt(fHead);
                 dL = intrinsic::rawStoreInt(fHead, localHead);
                 localHead = fHead;
@@ -472,7 +531,10 @@ fn refillThreadBin(cache: Int, sizeClass: Int, req: Int) -> Int [{ affirm sizeCl
                 taken = taken + 1;
                 got = got + 1;
             };
-            while got < batch && bNext + total <= endAddr [{ affirm got >= 0; affirm got <= batch; affirm taken >= 0; }] shrinks batch - got {
+            while got < batch && bNext + total <= endAddr
+                [{ affirm got >= 0; affirm got <= batch; affirm taken >= 0; }]
+                shrinks batch - got
+            {
                 dTag = intrinsic::rawStoreInt(bNext, slab + sizeClass);
                 blk = bNext + 16;
                 dL2 = intrinsic::rawStoreInt(blk, localHead);
@@ -502,7 +564,9 @@ fn refillThreadBin(cache: Int, sizeClass: Int, req: Int) -> Int [{ affirm sizeCl
     return localHead;
 };
 
-fn drainThreadBin(bin: Int, sizeClass: Int) -> Int [{ affirm sizeClass >= 1; affirm sizeClass <= 39; }] [{ }] ~ {
+fn drainThreadBin(bin: Int, sizeClass: Int) -> Int
+    [{ affirm sizeClass >= 1; affirm sizeClass <= 39; }]
+    [{}] ~ {
     batch = batchForClass(sizeClass);
     head = intrinsic::rawLoadInt(bin);
     if head = 0 { return 0; };
@@ -529,7 +593,7 @@ fn drainThreadBin(bin: Int, sizeClass: Int) -> Int [{ affirm sizeClass >= 1; aff
     threaded = rtHasActiveThreads();
     if threaded { dl0 = rtLockAcquire(slotAllocLock()); };
     p = head;
-    while p != 0 [{ }] ~ {
+    while p != 0 [{}] ~ {
         nxt = intrinsic::rawLoadInt(p);
         unmapHead = slabReturnOneLocked(p, sizeClass, unmapHead);
         p = nxt;
@@ -538,7 +602,7 @@ fn drainThreadBin(bin: Int, sizeClass: Int) -> Int [{ affirm sizeClass >= 1; aff
     return unmapSlabList(unmapHead);
 };
 
-fn allocThreadExit(tlsSlot: Int) -> Int [{ }] [{ }] ~ {
+fn allocThreadExit(tlsSlot: Int) -> Int [{}] [{}] ~ {
     if tlsSlot != 0 {
         cache = intrinsic::rawLoadInt(tlsSlot);
         if cache != 0 {
@@ -556,7 +620,7 @@ fn allocThreadExit(tlsSlot: Int) -> Int [{ }] [{ }] ~ {
             while c <= 39 [{ affirm c >= 1; affirm c <= 40; }] shrinks 40 - c {
                 bin = cache + 64 + c * 16;
                 p = intrinsic::rawLoadInt(bin);
-                while p != 0 [{ }] ~ {
+                while p != 0 [{}] ~ {
                     nxt = intrinsic::rawLoadInt(p);
                     unmapHead = slabReturnOneLocked(p, c, unmapHead);
                     p = nxt;
@@ -586,13 +650,13 @@ fn allocThreadExit(tlsSlot: Int) -> Int [{ }] [{ }] ~ {
 
 // Unmap all globally cached warm empty slabs across classes 1..43 back to the OS.
 // When single-threaded (no live worker threads), also drains the main thread's TLS cache bins first.
-fn systemTrimHeap() -> Int [{ }] [{ }] ~ {
+fn systemTrimHeap() -> Int [{}] [{}] ~ {
     unmapHead = 0;
     threaded = rtHasActiveThreads();
     if threaded { dl0 = rtLockAcquire(slotAllocLock()); };
     if !threaded {
         cache = rtLoadWord(slotAllocCacheList());
-        while cache != 0 [{ }] ~ {
+        while cache != 0 [{}] ~ {
             c0 = 1;
             while c0 <= 39 [{ affirm c0 >= 1; affirm c0 <= 40; }] shrinks 40 - c0 {
                 bin = cache + 64 + c0 * 16;
@@ -600,7 +664,7 @@ fn systemTrimHeap() -> Int [{ }] [{ }] ~ {
                 if p != 0 {
                     dz0 = intrinsic::rawStoreInt(bin, 0);
                     dz1 = intrinsic::rawStoreInt(bin + 8, 0);
-                    while p != 0 [{ }] ~ {
+                    while p != 0 [{}] ~ {
                         nxt = intrinsic::rawLoadInt(p);
                         unmapHead = slabReturnOneLocked(p, c0, unmapHead);
                         p = nxt;
@@ -620,7 +684,7 @@ fn systemTrimHeap() -> Int [{ }] [{ }] ~ {
             if slab != 0 {
                 d0 = intrinsic::rawStoreInt(entry, 0);
                 d1 = intrinsic::rawStoreInt(entry + 8, 0);
-                while slab != 0 [{ }] ~ {
+                while slab != 0 [{}] ~ {
                     nxtWarm = intrinsic::rawLoadInt(slab + 24);
                     dZ = intrinsic::rawStoreInt(slab + 24, 0);
                     dA = slabAllUnlink(slab);
@@ -639,12 +703,12 @@ fn systemTrimHeap() -> Int [{ }] [{ }] ~ {
 };
 
 // Total OS-mapped bytes currently held in pooled System slabs (diagnostic / test helper).
-fn systemLiveSlabBytes() -> Int [{ }] [{ }] ~ {
+fn systemLiveSlabBytes() -> Int [{}] [{}] ~ {
     threaded = rtHasActiveThreads();
     if threaded { dl0 = rtLockAcquire(slotAllocLock()); };
     total = 0;
     cur = rtLoadWord(slotAllSlabs());
-    while cur != 0 [{ }] ~ {
+    while cur != 0 [{}] ~ {
         fc = intrinsic::rawLoadInt(cur + 56);
         c = intrinsic::bitAnd(fc, 63);
         if c >= 1 && c <= 43 {
@@ -658,7 +722,7 @@ fn systemLiveSlabBytes() -> Int [{ }] [{ }] ~ {
 
 // ---------------- System allocator (homogeneous per-class slabs up to 1 MiB + direct mmap) ----------------
 
-fn systemTryAllocTls(size: Int, tlsSlot: Int) -> Int [{ }] [{ }] ~ {
+fn systemTryAllocTls(size: Int, tlsSlot: Int) -> Int [{}] [{}] ~ {
     if size < 0 || size > maxAllocBytes() - 4096 { return 0; };
     req = if size = 0 { 1 } else { size };
     if req <= 0 { return 0; };
@@ -713,21 +777,21 @@ fn systemTryAllocTls(size: Int, tlsSlot: Int) -> Int [{ }] [{ }] ~ {
     return page + 16;
 };
 
-fn systemTryAlloc(size: Int) -> Int [{ }] [{ }] ~ {
+fn systemTryAlloc(size: Int) -> Int [{}] [{}] ~ {
     return systemTryAllocTls(size, 0);
 };
 
-fn systemAllocTls(size: Int, tlsSlot: Int) -> Int [{ }] [{ }] ~ {
+fn systemAllocTls(size: Int, tlsSlot: Int) -> Int [{}] [{}] ~ {
     p = systemTryAllocTls(size, tlsSlot);
     if p = 0 { return failOutOfMemory(); };
     return p;
 };
 
-fn systemAlloc(size: Int) -> Int [{ }] [{ }] ~ {
+fn systemAlloc(size: Int) -> Int [{}] [{}] ~ {
     return systemAllocTls(size, 0);
 };
 
-fn systemFreeTls(addr: Int, tlsSlot: Int) -> Int [{ }] [{ }] ~ {
+fn systemFreeTls(addr: Int, tlsSlot: Int) -> Int [{}] [{}] ~ {
     if addr = 0 { return 0; };
     header = addr - 16;
     tag = intrinsic::rawLoadInt(header);
@@ -781,11 +845,11 @@ fn systemFreeTls(addr: Int, tlsSlot: Int) -> Int [{ }] [{ }] ~ {
     return 0;
 };
 
-fn systemFree(addr: Int) -> Int [{ }] [{ }] ~ {
+fn systemFree(addr: Int) -> Int [{}] [{}] ~ {
     return systemFreeTls(addr, 0);
 };
 
-fn systemTryResizeTls(addr: Int, newSize: Int, tlsSlot: Int) -> Int [{ }] [{ }] ~ {
+fn systemTryResizeTls(addr: Int, newSize: Int, tlsSlot: Int) -> Int [{}] [{}] ~ {
     if newSize < 0 || newSize > maxAllocBytes() - 4096 { return 0; };
     if addr = 0 { return systemTryAllocTls(newSize, tlsSlot); };
     req = if newSize = 0 { 1 } else { newSize };
@@ -833,25 +897,25 @@ fn systemTryResizeTls(addr: Int, newSize: Int, tlsSlot: Int) -> Int [{ }] [{ }] 
     return grown;
 };
 
-fn systemTryResize(addr: Int, newSize: Int) -> Int [{ }] [{ }] ~ {
+fn systemTryResize(addr: Int, newSize: Int) -> Int [{}] [{}] ~ {
     return systemTryResizeTls(addr, newSize, 0);
 };
 
-fn systemResizeTls(addr: Int, newSize: Int, tlsSlot: Int) -> Int [{ }] [{ }] ~ {
+fn systemResizeTls(addr: Int, newSize: Int, tlsSlot: Int) -> Int [{}] [{}] ~ {
     p = systemTryResizeTls(addr, newSize, tlsSlot);
     if p = 0 { return failOutOfMemory(); };
     return p;
 };
 
-fn systemResize(addr: Int, newSize: Int) -> Int [{ }] [{ }] ~ {
+fn systemResize(addr: Int, newSize: Int) -> Int [{}] [{}] ~ {
     return systemResizeTls(addr, newSize, 0);
 };
 
 // Release all per-thread cache pages, warm slab table, and pooled System slabs back to the OS.
-fn systemReleaseChunks() -> Int [{ }] [{ }] ~ {
+fn systemReleaseChunks() -> Int [{}] [{}] ~ {
     dl0 = rtLockAcquire(slotAllocLock());
     cache = rtLoadWord(slotAllocCacheList());
-    while cache != 0 [{ }] ~ {
+    while cache != 0 [{}] ~ {
         nxt = intrinsic::rawLoadInt(cache + 8);
         ts = intrinsic::rawLoadInt(cache + 16);
         if ts != 0 {
@@ -868,7 +932,7 @@ fn systemReleaseChunks() -> Int [{ }] [{ }] ~ {
     };
     dtwb = rtStoreWord(slotWarmBytes(), 0);
     cur = rtLoadWord(slotAllSlabs());
-    while cur != 0 [{ }] ~ {
+    while cur != 0 [{}] ~ {
         nxt = intrinsic::rawLoadInt(cur + 8);
         fc = intrinsic::rawLoadInt(cur + 56);
         c = intrinsic::bitAnd(fc, 63);
@@ -889,19 +953,19 @@ fn systemReleaseChunks() -> Int [{ }] [{ }] ~ {
 
 // ---------------- Checked allocator (raw pages, guard pages, canaries, UAF trap, leak check) ----------------
 
-fn setCheckedMode(enabled: Bool) -> Int [{ }] [{ }] {
+fn setCheckedMode(enabled: Bool) -> Int [{}] [{}] {
     return rtStoreWord(slotCheckMode(), if enabled { 1 } else { 0 });
 };
 
-fn isCheckedMode() -> Bool [{ }] [{ }] {
+fn isCheckedMode() -> Bool [{}] [{}] {
     return rtLoadWord(slotCheckMode()) != 0;
 };
 
-fn checkedLiveBlocks() -> Int [{ }] [{ }] {
+fn checkedLiveBlocks() -> Int [{}] [{}] {
     return intrinsic::atomicLoad64(rtWordAddr(slotLiveBlocks()), 1);
 };
 
-fn checkedTryAlloc(size: Int) -> Int [{ }] [{ }] {
+fn checkedTryAlloc(size: Int) -> Int [{}] [{}] {
     if size < 0 || size > maxAllocBytes() - 16384 { return 0; };
     req = if size = 0 { 1 } else { size };
     alignedSize = alignUp(req, 16);
@@ -939,14 +1003,16 @@ fn checkedTryAlloc(size: Int) -> Int [{ }] [{ }] {
     return userPtr;
 };
 
-fn checkedAlloc(size: Int) -> Int [{ }] [{ }] ~ {
+fn checkedAlloc(size: Int) -> Int [{}] [{}] ~ {
     p = checkedTryAlloc(size);
     if p = 0 { return failOutOfMemory(); };
     return p;
 };
 
 // Verify trailing 0xCC canary bytes are intact; exits 99 on sub-alignment buffer overflow.
-fn verifyCanary(userPtr: Int, req: Int, alignedSize: Int) -> Int [{ affirm req >= 0; affirm alignedSize >= req; }] [{ }] ~ {
+fn verifyCanary(userPtr: Int, req: Int, alignedSize: Int) -> Int
+    [{ affirm req >= 0; affirm alignedSize >= req; }]
+    [{}] ~ {
     i = req;
     while i < alignedSize [{ affirm i >= req; affirm i <= alignedSize; }] shrinks alignedSize - i {
         if toInt(intrinsic::rawLoadByte(userPtr + i)) != 204 {
@@ -957,7 +1023,7 @@ fn verifyCanary(userPtr: Int, req: Int, alignedSize: Int) -> Int [{ affirm req >
     return 0;
 };
 
-fn checkedFree(userPtr: Int) -> Int [{ }] [{ }] ~ {
+fn checkedFree(userPtr: Int) -> Int [{}] [{}] ~ {
     if userPtr = 0 { return rtMemoryCheckFailedCode(1); };
     if userPtr < 8192 { return rtMemoryCheckFailedCode(1); };
     meta = pageAlignDown(userPtr) - 4096;
@@ -980,7 +1046,7 @@ fn checkedFree(userPtr: Int) -> Int [{ }] [{ }] ~ {
     return 0;
 };
 
-fn checkedResize(userPtr: Int, newSize: Int) -> Int [{ }] [{ }] ~ {
+fn checkedResize(userPtr: Int, newSize: Int) -> Int [{}] [{}] ~ {
     if userPtr = 0 { return checkedAlloc(newSize); };
     if userPtr < 8192 { return rtMemoryCheckFailedCode(2); };
     meta = pageAlignDown(userPtr) - 4096;
@@ -1003,7 +1069,7 @@ fn checkedResize(userPtr: Int, newSize: Int) -> Int [{ }] [{ }] ~ {
     return grown;
 };
 
-fn checkedCheckLeaks() -> Int [{ }] [{ }] ~ {
+fn checkedCheckLeaks() -> Int [{}] [{}] ~ {
     if rtLoadWord(slotStopped()) = 0 {
         live = checkedLiveBlocks();
         if live != 0 {
@@ -1014,36 +1080,36 @@ fn checkedCheckLeaks() -> Int [{ }] [{ }] ~ {
 };
 
 // Dispatching entry points used by runtime.tersus (respecting check_mode)
-fn rtAllocBytesTls(bytes: Int, tlsSlot: Int) -> Int [{ }] [{ }] ~ {
+fn rtAllocBytesTls(bytes: Int, tlsSlot: Int) -> Int [{}] [{}] ~ {
     if bytes < 0 || bytes > maxAllocBytes() - 16384 { return failOutOfMemory(); };
     req = if bytes < 1 { 1 } else { bytes };
     if isCheckedMode() { return checkedAlloc(req); };
     return systemAllocTls(req, tlsSlot);
 };
 
-fn rtAllocBytes(bytes: Int) -> Int [{ }] [{ }] ~ {
+fn rtAllocBytes(bytes: Int) -> Int [{}] [{}] ~ {
     return rtAllocBytesTls(bytes, 0);
 };
 
-fn rtAllocSlotsTls(count: Int, elemBytes: Int, tlsSlot: Int) -> Int [{ }] [{ }] ~ {
+fn rtAllocSlotsTls(count: Int, elemBytes: Int, tlsSlot: Int) -> Int [{}] [{}] ~ {
     total = checkedSlotBytes(count, elemBytes);
     if total < 0 { return failOutOfMemory(); };
     if isCheckedMode() { return checkedAlloc(total); };
     return systemAllocTls(total, tlsSlot);
 };
 
-fn rtResizeSlotsTls(addr: Int, count: Int, elemBytes: Int, tlsSlot: Int) -> Int [{ }] [{ }] ~ {
+fn rtResizeSlotsTls(addr: Int, count: Int, elemBytes: Int, tlsSlot: Int) -> Int [{}] [{}] ~ {
     total = checkedSlotBytes(count, elemBytes);
     if total < 0 { return failOutOfMemory(); };
     if isCheckedMode() { return checkedResize(addr, total); };
     return systemResizeTls(addr, total, tlsSlot);
 };
 
-fn rtFreePtrTls(addr: Int, tlsSlot: Int) -> Int [{ }] [{ }] ~ {
+fn rtFreePtrTls(addr: Int, tlsSlot: Int) -> Int [{}] [{}] ~ {
     if isCheckedMode() { return checkedFree(addr); };
     return systemFreeTls(addr, tlsSlot);
 };
 
-fn rtFreePtr(addr: Int) -> Int [{ }] [{ }] ~ {
+fn rtFreePtr(addr: Int) -> Int [{}] [{}] ~ {
     return rtFreePtrTls(addr, 0);
 };

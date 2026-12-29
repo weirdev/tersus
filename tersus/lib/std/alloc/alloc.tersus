@@ -8,14 +8,25 @@
 //
 // Every allocator stores its mutable scalar metadata in inline `Cell<Int>` fields (zero heap
 // indirection, compile-time `!Sync`, no hardcoded struct-field byte offsets).
+import std::cell { Cell };
 import std::core::ownership { Allocator, BulkFree, Clone, Copy, Drop };
 import std::core::types { whole };
-import std::cell { Cell };
-import std::word { toByte };
-import std::sys::mem { maxAllocBytes, checkedSlotBytes, alignUp, memCopy, pageAlignDown };
-import std::sys::linux { pageAlloc, pageFree };
+import std::sys::alloc {
+    classForSize,
+    classCapacity,
+    systemAlloc,
+    systemResize,
+    systemFree,
+    systemTrimHeap,
+    systemLiveSlabBytes,
+    checkedAlloc,
+    checkedResize,
+    checkedFree
+};
 import std::sys::console { rtFailOutOfMemory, rtMemoryLeakFailed };
-import std::sys::alloc { classForSize, classCapacity, systemAlloc, systemResize, systemFree, systemTrimHeap, systemLiveSlabBytes, checkedAlloc, checkedResize, checkedFree };
+import std::sys::linux { pageAlloc, pageFree };
+import std::sys::mem { maxAllocBytes, checkedSlotBytes, alignUp, memCopy, pageAlignDown };
+import std::word { toByte };
 
 // ---------------- Arena (bump allocator over chained OS page chunks, BulkFree) ----------------
 
@@ -42,7 +53,9 @@ struct Arena {
 };
 
 impl Arena {
-    fn withChunkSize(initial: Int, maxChunk: Int) -> Arena [{ affirm initial >= 0; affirm maxChunk >= 0; }] [{ }] ~ {
+    fn withChunkSize(initial: Int, maxChunk: Int) -> Arena
+        [{ affirm initial >= 0; affirm maxChunk >= 0; }]
+        [{}] ~ {
         cs = if initial < 4096 { 4096 } else { alignUp(initial, 4096) };
         if cs <= 0 { cs = 65536; };
         mx = if maxChunk = 0 { 16777216 } else { alignUp(maxChunk, 4096) };
@@ -77,11 +90,11 @@ impl Arena {
         };
     };
 
-    fn new(bytes: Int) -> Arena [{ affirm bytes >= 0; }] [{ }] ~ {
+    fn new(bytes: Int) -> Arena [{ affirm bytes >= 0; }] [{}] ~ {
         return Arena::withChunkSize(bytes, 16777216);
     };
 
-    fn unbounded() -> Arena [{ }] [{ }] ~ {
+    fn unbounded() -> Arena [{}] [{}] ~ {
         return Arena {
             lastChunk: Cell::new(0),
             next: Cell::new(0),
@@ -95,19 +108,19 @@ impl Arena {
         };
     };
 
-    fn used(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] {
+    fn used(self: &Self) -> Int [{}] [{ affirm return >= 0; }] {
         u = self.totalUsed.get();
         if u < 0 { return 0; };
         return u;
     };
 
-    fn capacity(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] {
+    fn capacity(self: &Self) -> Int [{}] [{ affirm return >= 0; }] {
         m = self.totalMapped.get();
         if m < 0 { return 0; };
         return m;
     };
 
-    fn mark(self: &Self) -> ArenaMark [{ }] [{ }] {
+    fn mark(self: &Self) -> ArenaMark [{}] [{}] {
         return ArenaMark {
             chunk: self.lastChunk.get(),
             next: self.next.get(),
@@ -117,10 +130,10 @@ impl Arena {
     };
 
     // Rewind the arena back to an earlier mark, releasing any newer OS chunks.
-    fn rewind(self: &mut Self, m: ArenaMark) -> Int [{ }] [{ }] ~ {
+    fn rewind(self: &mut Self, m: ArenaMark) -> Int [{}] [{}] ~ {
         cur = self.lastChunk.get();
         mappedNow = self.totalMapped.get();
-        while cur != 0 && cur != m.chunk [{ }] ~ {
+        while cur != 0 && cur != m.chunk [{}] ~ {
             prev = intrinsic::rawLoadInt(cur);
             mapped = intrinsic::rawLoadInt(cur + 8);
             d0 = pageFree(cur, mapped);
@@ -139,7 +152,7 @@ impl Arena {
     };
 
     // Keep the oldest chunk (if any), release all newer chunks back to the OS, and reset the cursor.
-    fn reset(self: &mut Self) -> Int [{ }] [{ }] ~ {
+    fn reset(self: &mut Self) -> Int [{}] [{}] ~ {
         cur = self.lastChunk.get();
         if cur = 0 {
             d0 = self.totalUsed.set(0);
@@ -147,7 +160,7 @@ impl Arena {
             return 0;
         };
         prev = intrinsic::rawLoadInt(cur);
-        while prev != 0 [{ }] ~ {
+        while prev != 0 [{}] ~ {
             mapped = intrinsic::rawLoadInt(cur + 8);
             d0 = pageFree(cur, mapped);
             cur = prev;
@@ -169,7 +182,7 @@ impl Arena {
 impl Drop for Arena {
     fn drop(self: Self) -> Int ~ {
         cur = self.lastChunk.get();
-        while cur != 0 [{ }] ~ {
+        while cur != 0 [{}] ~ {
             prev = intrinsic::rawLoadInt(cur);
             mapped = intrinsic::rawLoadInt(cur + 8);
             d0 = pageFree(cur, mapped);
@@ -179,7 +192,9 @@ impl Drop for Arena {
     };
 };
 
-fn arenaAllocRaw(a: &Arena, bytes: Int, al: Int) -> Int [{ affirm bytes >= 1; affirm al >= 16; }] [{ }] ~ {
+fn arenaAllocRaw(a: &Arena, bytes: Int, al: Int) -> Int
+    [{ affirm bytes >= 1; affirm al >= 16; }]
+    [{}] ~ {
     aligned = alignUp(bytes, 16);
     if aligned <= 0 || aligned > maxAllocBytes() - 4096 { d = rtFailOutOfMemory(); return 0; };
     nextAddr = a.next.get();
@@ -223,13 +238,15 @@ fn arenaAllocRaw(a: &Arena, bytes: Int, al: Int) -> Int [{ affirm bytes >= 1; af
 };
 
 impl Allocator for Arena {
-    fn alloc<T>(self: &Self, n: Int) -> (Addr<T>, ghost Block<T, Self>) [{ affirm n >= 0; }] [{
-        affirm base(return.1) = return.0;
-        affirm whole(return.1);
-        affirm cap(return.1) = n;
-        affirm count(return.1) = 0;
-        affirm forall j in 0..n: filled(return.1, j) = false;
-    }] ~ {
+    fn alloc<T>(self: &Self, n: Int) -> (Addr<T>, ghost Block<T, Self>)
+        [{ affirm n >= 0; }]
+        [{
+            affirm base(return.1) = return.0;
+            affirm whole(return.1);
+            affirm cap(return.1) = n;
+            affirm count(return.1) = 0;
+            affirm forall j in 0..n: filled(return.1, j) = false;
+        }] ~ {
         let nullP: Addr<T> = Addr::null();
         es = intrinsic::slotSize(nullP);
         ea = intrinsic::slotAlign(nullP);
@@ -241,20 +258,22 @@ impl Allocator for Arena {
         return (p, Block::assumeRaw(p, n));
     };
 
-    fn resize<T>(self: &Self, p: Addr<T>, n: Int, ghost b: Block<T, Self>) -> (Addr<T>, ghost Block<T, Self>) [{
-        affirm base(b) = p;
-        affirm whole(b);
-        affirm n >= 0;
-        affirm forall j where j >= n, j < cap(b): filled(b, j) = false;
-    }] [{
-        affirm base(return.1) = return.0;
-        affirm whole(return.1);
-        affirm cap(return.1) = n;
-        affirm count(return.1) = count(b);
-        affirm forall j where j >= 0, j < cap(b), j < n: filled(return.1, j) = filled(b, j);
-        affirm forall j where j >= 0, j < cap(b), j < n: at(return.1, j) === at(b, j);
-        affirm forall j in cap(b)..n: filled(return.1, j) = false;
-    }] ~ {
+    fn resize<T>(self: &Self, p: Addr<T>, n: Int, ghost b: Block<T, Self>) -> (Addr<T>, ghost Block<T, Self>)
+        [{
+            affirm base(b) = p;
+            affirm whole(b);
+            affirm n >= 0;
+            affirm forall j where j >= n, j < cap(b): filled(b, j) = false;
+        }]
+        [{
+            affirm base(return.1) = return.0;
+            affirm whole(return.1);
+            affirm cap(return.1) = n;
+            affirm count(return.1) = count(b);
+            affirm forall j where j >= 0, j < cap(b), j < n: filled(return.1, j) = filled(b, j);
+            affirm forall j where j >= 0, j < cap(b), j < n: at(return.1, j) === at(b, j);
+            affirm forall j in cap(b)..n: filled(return.1, j) = false;
+        }] ~ {
         es = intrinsic::slotSize(p);
         ea = intrinsic::slotAlign(p);
         newBytes = checkedSlotBytes(n, es);
@@ -282,11 +301,13 @@ impl Allocator for Arena {
         return (q, Block::assumeResized(b, q, n));
     };
 
-    fn free<T>(self: &Self, p: Addr<T>, ghost b: Block<T, Self>) -> Int [{
-        affirm base(b) = p;
-        affirm whole(b);
-        affirm count(b) = 0;
-    }] [{ }] ~ {
+    fn free<T>(self: &Self, p: Addr<T>, ghost b: Block<T, Self>) -> Int
+        [{
+            affirm base(b) = p;
+            affirm whole(b);
+            affirm count(b) = 0;
+        }]
+        [{}] ~ {
         oldAddr = Addr::toInt(p);
         lastPtr = self.lastPtr.get();
         lastSz = self.lastSize.get();
@@ -311,15 +332,15 @@ struct Checked {
 };
 
 impl Checked {
-    fn new() -> Checked [{ }] [{ }] {
+    fn new() -> Checked [{}] [{}] {
         return Checked { liveCount: Cell::new(0), liveBytes: Cell::new(0) };
     };
 
-    fn liveCount(self: &Self) -> Int [{ }] [{ }] {
+    fn liveCount(self: &Self) -> Int [{}] [{}] {
         return self.liveCount.get();
     };
 
-    fn liveBytes(self: &Self) -> Int [{ }] [{ }] {
+    fn liveBytes(self: &Self) -> Int [{}] [{}] {
         return self.liveBytes.get();
     };
 };
@@ -334,7 +355,7 @@ impl Drop for Checked {
     };
 };
 
-fn checkedReqSize(userPtr: Int) -> Int [{ }] [{ affirm return >= 0; }] ~ {
+fn checkedReqSize(userPtr: Int) -> Int [{}] [{ affirm return >= 0; }] ~ {
     if userPtr < 8192 { return 0; };
     meta = pageAlignDown(userPtr) - 4096;
     req = intrinsic::rawLoadInt(meta + 8);
@@ -343,13 +364,15 @@ fn checkedReqSize(userPtr: Int) -> Int [{ }] [{ affirm return >= 0; }] ~ {
 };
 
 impl Allocator for Checked {
-    fn alloc<T>(self: &Self, n: Int) -> (Addr<T>, ghost Block<T, Self>) [{ affirm n >= 0; }] [{
-        affirm base(return.1) = return.0;
-        affirm whole(return.1);
-        affirm cap(return.1) = n;
-        affirm count(return.1) = 0;
-        affirm forall j in 0..n: filled(return.1, j) = false;
-    }] ~ {
+    fn alloc<T>(self: &Self, n: Int) -> (Addr<T>, ghost Block<T, Self>)
+        [{ affirm n >= 0; }]
+        [{
+            affirm base(return.1) = return.0;
+            affirm whole(return.1);
+            affirm cap(return.1) = n;
+            affirm count(return.1) = 0;
+            affirm forall j in 0..n: filled(return.1, j) = false;
+        }] ~ {
         let nullP: Addr<T> = Addr::null();
         es = intrinsic::slotSize(nullP);
         bytes = checkedSlotBytes(n, es);
@@ -363,20 +386,22 @@ impl Allocator for Checked {
         return (p, Block::assumeRaw(p, n));
     };
 
-    fn resize<T>(self: &Self, p: Addr<T>, n: Int, ghost b: Block<T, Self>) -> (Addr<T>, ghost Block<T, Self>) [{
-        affirm base(b) = p;
-        affirm whole(b);
-        affirm n >= 0;
-        affirm forall j where j >= n, j < cap(b): filled(b, j) = false;
-    }] [{
-        affirm base(return.1) = return.0;
-        affirm whole(return.1);
-        affirm cap(return.1) = n;
-        affirm count(return.1) = count(b);
-        affirm forall j where j >= 0, j < cap(b), j < n: filled(return.1, j) = filled(b, j);
-        affirm forall j where j >= 0, j < cap(b), j < n: at(return.1, j) === at(b, j);
-        affirm forall j in cap(b)..n: filled(return.1, j) = false;
-    }] ~ {
+    fn resize<T>(self: &Self, p: Addr<T>, n: Int, ghost b: Block<T, Self>) -> (Addr<T>, ghost Block<T, Self>)
+        [{
+            affirm base(b) = p;
+            affirm whole(b);
+            affirm n >= 0;
+            affirm forall j where j >= n, j < cap(b): filled(b, j) = false;
+        }]
+        [{
+            affirm base(return.1) = return.0;
+            affirm whole(return.1);
+            affirm cap(return.1) = n;
+            affirm count(return.1) = count(b);
+            affirm forall j where j >= 0, j < cap(b), j < n: filled(return.1, j) = filled(b, j);
+            affirm forall j where j >= 0, j < cap(b), j < n: at(return.1, j) === at(b, j);
+            affirm forall j in cap(b)..n: filled(return.1, j) = false;
+        }] ~ {
         es = intrinsic::slotSize(p);
         newBytes = checkedSlotBytes(n, es);
         if newBytes <= 0 { d = rtFailOutOfMemory(); newBytes = 1; };
@@ -388,11 +413,13 @@ impl Allocator for Checked {
         return (q, Block::assumeResized(b, q, n));
     };
 
-    fn free<T>(self: &Self, p: Addr<T>, ghost b: Block<T, Self>) -> Int [{
-        affirm base(b) = p;
-        affirm whole(b);
-        affirm count(b) = 0;
-    }] [{ }] ~ {
+    fn free<T>(self: &Self, p: Addr<T>, ghost b: Block<T, Self>) -> Int
+        [{
+            affirm base(b) = p;
+            affirm whole(b);
+            affirm count(b) = 0;
+        }]
+        [{}] ~ {
         oldBytes = checkedReqSize(Addr::toInt(p));
         c = self.liveCount.get();
         bTot = self.liveBytes.get();
@@ -411,21 +438,23 @@ struct Fixed<cap> {
 };
 
 impl<cap> Fixed<cap> {
-    fn fromArray(buf: Array<Int, cap>) -> Fixed<cap> [{ }] [{ }] {
+    fn fromArray(buf: Array<Int, cap>) -> Fixed<cap> [{}] [{}] {
         return Fixed<cap> { cursor: Cell::new(0), buf: buf };
     };
 
-    fn used(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] {
+    fn used(self: &Self) -> Int [{}] [{ affirm return >= 0; }] {
         u = self.cursor.get();
         if u < 0 { return 0; };
         return u;
     };
 
-    fn remaining(self: &Self) -> Int [{ }] [{ }] {
+    fn remaining(self: &Self) -> Int [{}] [{}] {
         return cap * 8 - self.cursor.get();
     };
 
-    fn canAllocBytes(self: &Self, bytes: Int, al: Int) -> Bool [{ affirm bytes >= 1; affirm al >= 16; }] [{ }] ~ {
+    fn canAllocBytes(self: &Self, bytes: Int, al: Int) -> Bool
+        [{ affirm bytes >= 1; affirm al >= 16; }]
+        [{}] ~ {
         aligned = alignUp(bytes, 16);
         if aligned <= 0 { return false; };
         cur = self.cursor.get();
@@ -435,12 +464,14 @@ impl<cap> Fixed<cap> {
         return (pAddr - bufBase) + aligned <= cap * 8;
     };
 
-    fn reset(self: &mut Self) -> Int [{ }] [{ }] {
+    fn reset(self: &mut Self) -> Int [{}] [{}] {
         return self.cursor.set(0);
     };
 };
 
-fn fixedTryAllocRaw(cursor: &Cell<Int>, bufBase: Int, capBytes: Int, bytes: Int, al: Int) -> Int [{ affirm bytes >= 1; affirm al >= 16; }] [{ }] ~ {
+fn fixedTryAllocRaw(cursor: &Cell<Int>, bufBase: Int, capBytes: Int, bytes: Int, al: Int) -> Int
+    [{ affirm bytes >= 1; affirm al >= 16; }]
+    [{}] ~ {
     aligned = alignUp(bytes, 16);
     if aligned <= 0 { return 0; };
     cur = cursor.get();
@@ -453,20 +484,24 @@ fn fixedTryAllocRaw(cursor: &Cell<Int>, bufBase: Int, capBytes: Int, bytes: Int,
     return pAddr;
 };
 
-fn fixedAllocRaw(cursor: &Cell<Int>, bufBase: Int, capBytes: Int, bytes: Int, al: Int) -> Int [{ affirm bytes >= 1; affirm al >= 16; }] [{ }] ~ {
+fn fixedAllocRaw(cursor: &Cell<Int>, bufBase: Int, capBytes: Int, bytes: Int, al: Int) -> Int
+    [{ affirm bytes >= 1; affirm al >= 16; }]
+    [{}] ~ {
     pAddr = fixedTryAllocRaw(cursor, bufBase, capBytes, bytes, al);
     if pAddr = 0 { d = rtFailOutOfMemory(); return 0; };
     return pAddr;
 };
 
 impl<cap> Allocator for Fixed<cap> {
-    fn alloc<T>(self: &Self, count: Int) -> (Addr<T>, ghost Block<T, Self>) [{ affirm count >= 0; }] [{
-        affirm base(return.1) = return.0;
-        affirm whole(return.1);
-        affirm cap(return.1) = count;
-        affirm count(return.1) = 0;
-        affirm forall j in 0..count: filled(return.1, j) = false;
-    }] ~ {
+    fn alloc<T>(self: &Self, count: Int) -> (Addr<T>, ghost Block<T, Self>)
+        [{ affirm count >= 0; }]
+        [{
+            affirm base(return.1) = return.0;
+            affirm whole(return.1);
+            affirm cap(return.1) = count;
+            affirm count(return.1) = 0;
+            affirm forall j in 0..count: filled(return.1, j) = false;
+        }] ~ {
         let nullP: Addr<T> = Addr::null();
         es = intrinsic::slotSize(nullP);
         ea = intrinsic::slotAlign(nullP);
@@ -479,20 +514,22 @@ impl<cap> Allocator for Fixed<cap> {
         return (p, Block::assumeRaw(p, count));
     };
 
-    fn resize<T>(self: &Self, p: Addr<T>, count: Int, ghost b: Block<T, Self>) -> (Addr<T>, ghost Block<T, Self>) [{
-        affirm base(b) = p;
-        affirm whole(b);
-        affirm count >= 0;
-        affirm forall j where j >= count, j < cap(b): filled(b, j) = false;
-    }] [{
-        affirm base(return.1) = return.0;
-        affirm whole(return.1);
-        affirm cap(return.1) = count;
-        affirm count(return.1) = count(b);
-        affirm forall j where j >= 0, j < cap(b), j < count: filled(return.1, j) = filled(b, j);
-        affirm forall j where j >= 0, j < cap(b), j < count: at(return.1, j) === at(b, j);
-        affirm forall j in cap(b)..count: filled(return.1, j) = false;
-    }] ~ {
+    fn resize<T>(self: &Self, p: Addr<T>, count: Int, ghost b: Block<T, Self>) -> (Addr<T>, ghost Block<T, Self>)
+        [{
+            affirm base(b) = p;
+            affirm whole(b);
+            affirm count >= 0;
+            affirm forall j where j >= count, j < cap(b): filled(b, j) = false;
+        }]
+        [{
+            affirm base(return.1) = return.0;
+            affirm whole(return.1);
+            affirm cap(return.1) = count;
+            affirm count(return.1) = count(b);
+            affirm forall j where j >= 0, j < cap(b), j < count: filled(return.1, j) = filled(b, j);
+            affirm forall j where j >= 0, j < cap(b), j < count: at(return.1, j) === at(b, j);
+            affirm forall j in cap(b)..count: filled(return.1, j) = false;
+        }] ~ {
         es = intrinsic::slotSize(p);
         ea = intrinsic::slotAlign(p);
         newBytes = checkedSlotBytes(count, es);
@@ -508,11 +545,13 @@ impl<cap> Allocator for Fixed<cap> {
         return (q, Block::assumeResized(b, q, count));
     };
 
-    fn free<T>(self: &Self, p: Addr<T>, ghost b: Block<T, Self>) -> Int [{
-        affirm base(b) = p;
-        affirm whole(b);
-        affirm count(b) = 0;
-    }] [{ }] ~ {
+    fn free<T>(self: &Self, p: Addr<T>, ghost b: Block<T, Self>) -> Int
+        [{
+            affirm base(b) = p;
+            affirm whole(b);
+            affirm count(b) = 0;
+        }]
+        [{}] ~ {
         return Block::retire(b);
     };
 };
@@ -543,7 +582,7 @@ struct LocalHeap {
 };
 
 impl LocalHeap {
-    fn new() -> LocalHeap [{ }] [{ }] {
+    fn new() -> LocalHeap [{}] [{}] {
         return LocalHeap {
             lastChunk: Cell::new(0),
             chunkNext: Cell::new(0),
@@ -556,19 +595,19 @@ impl LocalHeap {
         };
     };
 
-    fn liveCount(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] {
+    fn liveCount(self: &Self) -> Int [{}] [{ affirm return >= 0; }] {
         c = self.liveCount.get();
         if c < 0 { return 0; };
         return c;
     };
 
-    fn liveBytes(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] {
+    fn liveBytes(self: &Self) -> Int [{}] [{ affirm return >= 0; }] {
         b = self.liveBytes.get();
         if b < 0 { return 0; };
         return b;
     };
 
-    fn mappedBytes(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] {
+    fn mappedBytes(self: &Self) -> Int [{}] [{ affirm return >= 0; }] {
         m = self.totalMapped.get();
         if m < 0 { return 0; };
         return m;
@@ -578,14 +617,14 @@ impl LocalHeap {
 impl Drop for LocalHeap {
     fn drop(self: Self) -> Int ~ {
         cur = self.lastChunk.get();
-        while cur != 0 [{ }] ~ {
+        while cur != 0 [{}] ~ {
             prev = intrinsic::rawLoadInt(cur);
             mapped = intrinsic::rawLoadInt(cur + 8);
             d0 = pageFree(cur, mapped);
             cur = prev;
         };
         lg = self.largeHead.get();
-        while lg != 0 [{ }] ~ {
+        while lg != 0 [{}] ~ {
             nxt = intrinsic::rawLoadInt(lg + 8);
             mapped = intrinsic::rawLoadInt(lg + 24);
             d1 = pageFree(lg, mapped);
@@ -595,7 +634,7 @@ impl Drop for LocalHeap {
     };
 };
 
-fn localHeapAllocRaw(h: &LocalHeap, bytes: Int) -> Int [{ affirm bytes >= 1; }] [{ }] ~ {
+fn localHeapAllocRaw(h: &LocalHeap, bytes: Int) -> Int [{ affirm bytes >= 1; }] [{}] ~ {
     cls = classForSize(bytes);
     if cls >= 1 && cls <= 39 {
         headsBase = intrinsic::refAddr(&h.freeHeads);
@@ -662,7 +701,7 @@ fn localHeapAllocRaw(h: &LocalHeap, bytes: Int) -> Int [{ affirm bytes >= 1; }] 
     return base + 48;
 };
 
-fn localHeapFreeRaw(h: &LocalHeap, userPtr: Int) -> Int [{ }] [{ }] ~ {
+fn localHeapFreeRaw(h: &LocalHeap, userPtr: Int) -> Int [{}] [{}] ~ {
     if userPtr = 0 { return 0; };
     cls = intrinsic::rawLoadInt(userPtr - 16);
     if cls >= 1 && cls <= 39 {
@@ -697,7 +736,9 @@ fn localHeapFreeRaw(h: &LocalHeap, userPtr: Int) -> Int [{ }] [{ }] ~ {
     return 0;
 };
 
-fn localHeapResizeRaw(h: &LocalHeap, oldAddr: Int, newBytes: Int) -> Int [{ affirm newBytes >= 1; }] [{ }] ~ {
+fn localHeapResizeRaw(h: &LocalHeap, oldAddr: Int, newBytes: Int) -> Int
+    [{ affirm newBytes >= 1; }]
+    [{}] ~ {
     cls = intrinsic::rawLoadInt(oldAddr - 16);
     oldBytes = if cls >= 1 && cls <= 39 { intrinsic::rawLoadInt(oldAddr - 8) } else { intrinsic::rawLoadInt(oldAddr - 32) };
     if cls >= 1 && cls <= 39 {
@@ -717,13 +758,15 @@ fn localHeapResizeRaw(h: &LocalHeap, oldAddr: Int, newBytes: Int) -> Int [{ affi
 };
 
 impl Allocator for LocalHeap {
-    fn alloc<T>(self: &Self, n: Int) -> (Addr<T>, ghost Block<T, Self>) [{ affirm n >= 0; }] [{
-        affirm base(return.1) = return.0;
-        affirm whole(return.1);
-        affirm cap(return.1) = n;
-        affirm count(return.1) = 0;
-        affirm forall j in 0..n: filled(return.1, j) = false;
-    }] ~ {
+    fn alloc<T>(self: &Self, n: Int) -> (Addr<T>, ghost Block<T, Self>)
+        [{ affirm n >= 0; }]
+        [{
+            affirm base(return.1) = return.0;
+            affirm whole(return.1);
+            affirm cap(return.1) = n;
+            affirm count(return.1) = 0;
+            affirm forall j in 0..n: filled(return.1, j) = false;
+        }] ~ {
         let nullP: Addr<T> = Addr::null();
         es = intrinsic::slotSize(nullP);
         bytes = checkedSlotBytes(n, es);
@@ -733,20 +776,22 @@ impl Allocator for LocalHeap {
         return (p, Block::assumeRaw(p, n));
     };
 
-    fn resize<T>(self: &Self, p: Addr<T>, n: Int, ghost b: Block<T, Self>) -> (Addr<T>, ghost Block<T, Self>) [{
-        affirm base(b) = p;
-        affirm whole(b);
-        affirm n >= 0;
-        affirm forall j where j >= n, j < cap(b): filled(b, j) = false;
-    }] [{
-        affirm base(return.1) = return.0;
-        affirm whole(return.1);
-        affirm cap(return.1) = n;
-        affirm count(return.1) = count(b);
-        affirm forall j where j >= 0, j < cap(b), j < n: filled(return.1, j) = filled(b, j);
-        affirm forall j where j >= 0, j < cap(b), j < n: at(return.1, j) === at(b, j);
-        affirm forall j in cap(b)..n: filled(return.1, j) = false;
-    }] ~ {
+    fn resize<T>(self: &Self, p: Addr<T>, n: Int, ghost b: Block<T, Self>) -> (Addr<T>, ghost Block<T, Self>)
+        [{
+            affirm base(b) = p;
+            affirm whole(b);
+            affirm n >= 0;
+            affirm forall j where j >= n, j < cap(b): filled(b, j) = false;
+        }]
+        [{
+            affirm base(return.1) = return.0;
+            affirm whole(return.1);
+            affirm cap(return.1) = n;
+            affirm count(return.1) = count(b);
+            affirm forall j where j >= 0, j < cap(b), j < n: filled(return.1, j) = filled(b, j);
+            affirm forall j where j >= 0, j < cap(b), j < n: at(return.1, j) === at(b, j);
+            affirm forall j in cap(b)..n: filled(return.1, j) = false;
+        }] ~ {
         es = intrinsic::slotSize(p);
         newBytes = checkedSlotBytes(n, es);
         if newBytes <= 0 { d = rtFailOutOfMemory(); newBytes = 16; };
@@ -756,11 +801,13 @@ impl Allocator for LocalHeap {
     };
 
     @noinline
-    fn free<T>(self: &Self, p: Addr<T>, ghost b: Block<T, Self>) -> Int [{
-        affirm base(b) = p;
-        affirm whole(b);
-        affirm count(b) = 0;
-    }] [{ }] ~ {
+    fn free<T>(self: &Self, p: Addr<T>, ghost b: Block<T, Self>) -> Int
+        [{
+            affirm base(b) = p;
+            affirm whole(b);
+            affirm count(b) = 0;
+        }]
+        [{}] ~ {
         d0 = localHeapFreeRaw(self, Addr::toInt(p));
         return Block::retire(b);
     };
@@ -781,7 +828,10 @@ struct Pool {
 };
 
 impl Pool {
-    fn new(slotBytes: Int, chunkSlots: Int) -> Pool [{ affirm slotBytes >= 1; affirm chunkSlots >= 1; }] [{ }] {
+    fn new(slotBytes: Int, chunkSlots: Int) -> Pool
+        [{ affirm slotBytes >= 1; affirm chunkSlots >= 1; }]
+        [{}]
+    {
         ss = alignUp(slotBytes, 16);
         if ss < 16 { ss = 16; };
         cs = if chunkSlots < 16 { 16 } else { chunkSlots };
@@ -796,33 +846,33 @@ impl Pool {
         };
     };
 
-    fn slotBytes(self: &Self) -> Int [{ }] [{ affirm return >= 16; }] {
+    fn slotBytes(self: &Self) -> Int [{}] [{ affirm return >= 16; }] {
         if self.slotSize < 16 { return 16; };
         return self.slotSize;
     };
 
-    fn liveCount(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] {
+    fn liveCount(self: &Self) -> Int [{}] [{ affirm return >= 0; }] {
         c = self.liveCount.get();
         if c < 0 { return 0; };
         return c;
     };
 
-    fn mappedBytes(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] {
+    fn mappedBytes(self: &Self) -> Int [{}] [{ affirm return >= 0; }] {
         m = self.totalMapped.get();
         if m < 0 { return 0; };
         return m;
     };
 
-    fn reset(self: &mut Self) -> Int [{ }] [{ }] ~ {
+    fn reset(self: &mut Self) -> Int [{}] [{}] ~ {
         cur = self.slabs.get();
-        while cur != 0 [{ }] ~ {
+        while cur != 0 [{}] ~ {
             prev = intrinsic::rawLoadInt(cur);
             mapped = intrinsic::rawLoadInt(cur + 8);
             d0 = pageFree(cur, mapped);
             cur = prev;
         };
         ov = self.overflow.get();
-        while ov != 0 [{ }] ~ {
+        while ov != 0 [{}] ~ {
             nxt = intrinsic::rawLoadInt(ov + 8);
             mapped = intrinsic::rawLoadInt(ov + 24);
             d1 = pageFree(ov, mapped);
@@ -840,14 +890,14 @@ impl Pool {
 impl Drop for Pool {
     fn drop(self: Self) -> Int ~ {
         cur = self.slabs.get();
-        while cur != 0 [{ }] ~ {
+        while cur != 0 [{}] ~ {
             prev = intrinsic::rawLoadInt(cur);
             mapped = intrinsic::rawLoadInt(cur + 8);
             d0 = pageFree(cur, mapped);
             cur = prev;
         };
         ov = self.overflow.get();
-        while ov != 0 [{ }] ~ {
+        while ov != 0 [{}] ~ {
             nxt = intrinsic::rawLoadInt(ov + 8);
             mapped = intrinsic::rawLoadInt(ov + 24);
             d1 = pageFree(ov, mapped);
@@ -857,7 +907,7 @@ impl Drop for Pool {
     };
 };
 
-fn poolAllocRaw(pl: &Pool, bytes: Int) -> Int [{ affirm bytes >= 1; }] [{ }] ~ {
+fn poolAllocRaw(pl: &Pool, bytes: Int) -> Int [{ affirm bytes >= 1; }] [{}] ~ {
     ss = pl.slotSize;
     if bytes <= ss {
         head = pl.freeHead.get();
@@ -877,7 +927,7 @@ fn poolAllocRaw(pl: &Pool, bytes: Int) -> Int [{ affirm bytes >= 1; }] [{ }] ~ {
             // Push every slot in the new slab onto freeHead
             slotPtr = slab + 16;
             endPtr = slab + mapped;
-            while slotPtr + stride <= endPtr [{ }] ~ {
+            while slotPtr + stride <= endPtr [{}] ~ {
                 user = slotPtr + 16;
                 d4 = intrinsic::rawStoreInt(user, head);
                 head = user;
@@ -914,7 +964,7 @@ fn poolAllocRaw(pl: &Pool, bytes: Int) -> Int [{ affirm bytes >= 1; }] [{ }] ~ {
     return base + 48;
 };
 
-fn poolFreeRaw(pl: &Pool, userPtr: Int) -> Int [{ }] [{ }] ~ {
+fn poolFreeRaw(pl: &Pool, userPtr: Int) -> Int [{}] [{}] ~ {
     if userPtr = 0 { return 0; };
     tag = intrinsic::rawLoadInt(userPtr - 16);
     lc = pl.liveCount.get();
@@ -939,13 +989,15 @@ fn poolFreeRaw(pl: &Pool, userPtr: Int) -> Int [{ }] [{ }] ~ {
 };
 
 impl Allocator for Pool {
-    fn alloc<T>(self: &Self, n: Int) -> (Addr<T>, ghost Block<T, Self>) [{ affirm n >= 0; }] [{
-        affirm base(return.1) = return.0;
-        affirm whole(return.1);
-        affirm cap(return.1) = n;
-        affirm count(return.1) = 0;
-        affirm forall j in 0..n: filled(return.1, j) = false;
-    }] ~ {
+    fn alloc<T>(self: &Self, n: Int) -> (Addr<T>, ghost Block<T, Self>)
+        [{ affirm n >= 0; }]
+        [{
+            affirm base(return.1) = return.0;
+            affirm whole(return.1);
+            affirm cap(return.1) = n;
+            affirm count(return.1) = 0;
+            affirm forall j in 0..n: filled(return.1, j) = false;
+        }] ~ {
         let nullP: Addr<T> = Addr::null();
         es = intrinsic::slotSize(nullP);
         bytes = checkedSlotBytes(n, es);
@@ -955,20 +1007,22 @@ impl Allocator for Pool {
         return (p, Block::assumeRaw(p, n));
     };
 
-    fn resize<T>(self: &Self, p: Addr<T>, n: Int, ghost b: Block<T, Self>) -> (Addr<T>, ghost Block<T, Self>) [{
-        affirm base(b) = p;
-        affirm whole(b);
-        affirm n >= 0;
-        affirm forall j where j >= n, j < cap(b): filled(b, j) = false;
-    }] [{
-        affirm base(return.1) = return.0;
-        affirm whole(return.1);
-        affirm cap(return.1) = n;
-        affirm count(return.1) = count(b);
-        affirm forall j where j >= 0, j < cap(b), j < n: filled(return.1, j) = filled(b, j);
-        affirm forall j where j >= 0, j < cap(b), j < n: at(return.1, j) === at(b, j);
-        affirm forall j in cap(b)..n: filled(return.1, j) = false;
-    }] ~ {
+    fn resize<T>(self: &Self, p: Addr<T>, n: Int, ghost b: Block<T, Self>) -> (Addr<T>, ghost Block<T, Self>)
+        [{
+            affirm base(b) = p;
+            affirm whole(b);
+            affirm n >= 0;
+            affirm forall j where j >= n, j < cap(b): filled(b, j) = false;
+        }]
+        [{
+            affirm base(return.1) = return.0;
+            affirm whole(return.1);
+            affirm cap(return.1) = n;
+            affirm count(return.1) = count(b);
+            affirm forall j where j >= 0, j < cap(b), j < n: filled(return.1, j) = filled(b, j);
+            affirm forall j where j >= 0, j < cap(b), j < n: at(return.1, j) === at(b, j);
+            affirm forall j in cap(b)..n: filled(return.1, j) = false;
+        }] ~ {
         es = intrinsic::slotSize(p);
         newBytes = checkedSlotBytes(n, es);
         if newBytes <= 0 { d = rtFailOutOfMemory(); newBytes = 16; };
@@ -989,11 +1043,13 @@ impl Allocator for Pool {
     };
 
     @noinline
-    fn free<T>(self: &Self, p: Addr<T>, ghost b: Block<T, Self>) -> Int [{
-        affirm base(b) = p;
-        affirm whole(b);
-        affirm count(b) = 0;
-    }] [{ }] ~ {
+    fn free<T>(self: &Self, p: Addr<T>, ghost b: Block<T, Self>) -> Int
+        [{
+            affirm base(b) = p;
+            affirm whole(b);
+            affirm count(b) = 0;
+        }]
+        [{}] ~ {
         d0 = poolFreeRaw(self, Addr::toInt(p));
         return Block::retire(b);
     };
@@ -1014,7 +1070,7 @@ struct StatsAlloc {
 };
 
 impl StatsAlloc {
-    fn new() -> StatsAlloc [{ }] [{ }] {
+    fn new() -> StatsAlloc [{}] [{}] {
         return StatsAlloc {
             allocCount: Cell::new(0),
             resizeCount: Cell::new(0),
@@ -1026,49 +1082,49 @@ impl StatsAlloc {
         };
     };
 
-    fn allocCount(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] {
+    fn allocCount(self: &Self) -> Int [{}] [{ affirm return >= 0; }] {
         v = self.allocCount.get();
         if v < 0 { return 0; };
         return v;
     };
 
-    fn resizeCount(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] {
+    fn resizeCount(self: &Self) -> Int [{}] [{ affirm return >= 0; }] {
         v = self.resizeCount.get();
         if v < 0 { return 0; };
         return v;
     };
 
-    fn freeCount(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] {
+    fn freeCount(self: &Self) -> Int [{}] [{ affirm return >= 0; }] {
         v = self.freeCount.get();
         if v < 0 { return 0; };
         return v;
     };
 
-    fn liveCount(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] {
+    fn liveCount(self: &Self) -> Int [{}] [{ affirm return >= 0; }] {
         v = self.liveCount.get();
         if v < 0 { return 0; };
         return v;
     };
 
-    fn liveBytes(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] {
+    fn liveBytes(self: &Self) -> Int [{}] [{ affirm return >= 0; }] {
         v = self.liveBytes.get();
         if v < 0 { return 0; };
         return v;
     };
 
-    fn peakBytes(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] {
+    fn peakBytes(self: &Self) -> Int [{}] [{ affirm return >= 0; }] {
         v = self.peakBytes.get();
         if v < 0 { return 0; };
         return v;
     };
 
-    fn totalAllocatedBytes(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] {
+    fn totalAllocatedBytes(self: &Self) -> Int [{}] [{ affirm return >= 0; }] {
         v = self.totalAllocatedBytes.get();
         if v < 0 { return 0; };
         return v;
     };
 
-    fn resetStats(self: &mut Self) -> Int [{ }] [{ }] {
+    fn resetStats(self: &mut Self) -> Int [{}] [{}] {
         d0 = self.allocCount.set(0);
         d1 = self.resizeCount.set(0);
         d2 = self.freeCount.set(0);
@@ -1079,13 +1135,15 @@ impl StatsAlloc {
 };
 
 impl Allocator for StatsAlloc {
-    fn alloc<T>(self: &Self, n: Int) -> (Addr<T>, ghost Block<T, Self>) [{ affirm n >= 0; }] [{
-        affirm base(return.1) = return.0;
-        affirm whole(return.1);
-        affirm cap(return.1) = n;
-        affirm count(return.1) = 0;
-        affirm forall j in 0..n: filled(return.1, j) = false;
-    }] ~ {
+    fn alloc<T>(self: &Self, n: Int) -> (Addr<T>, ghost Block<T, Self>)
+        [{ affirm n >= 0; }]
+        [{
+            affirm base(return.1) = return.0;
+            affirm whole(return.1);
+            affirm cap(return.1) = n;
+            affirm count(return.1) = 0;
+            affirm forall j in 0..n: filled(return.1, j) = false;
+        }] ~ {
         let nullP: Addr<T> = Addr::null();
         es = intrinsic::slotSize(nullP);
         bytes = checkedSlotBytes(n, es);
@@ -1108,20 +1166,22 @@ impl Allocator for StatsAlloc {
         return (p, Block::assumeRaw(p, n));
     };
 
-    fn resize<T>(self: &Self, p: Addr<T>, n: Int, ghost b: Block<T, Self>) -> (Addr<T>, ghost Block<T, Self>) [{
-        affirm base(b) = p;
-        affirm whole(b);
-        affirm n >= 0;
-        affirm forall j where j >= n, j < cap(b): filled(b, j) = false;
-    }] [{
-        affirm base(return.1) = return.0;
-        affirm whole(return.1);
-        affirm cap(return.1) = n;
-        affirm count(return.1) = count(b);
-        affirm forall j where j >= 0, j < cap(b), j < n: filled(return.1, j) = filled(b, j);
-        affirm forall j where j >= 0, j < cap(b), j < n: at(return.1, j) === at(b, j);
-        affirm forall j in cap(b)..n: filled(return.1, j) = false;
-    }] ~ {
+    fn resize<T>(self: &Self, p: Addr<T>, n: Int, ghost b: Block<T, Self>) -> (Addr<T>, ghost Block<T, Self>)
+        [{
+            affirm base(b) = p;
+            affirm whole(b);
+            affirm n >= 0;
+            affirm forall j where j >= n, j < cap(b): filled(b, j) = false;
+        }]
+        [{
+            affirm base(return.1) = return.0;
+            affirm whole(return.1);
+            affirm cap(return.1) = n;
+            affirm count(return.1) = count(b);
+            affirm forall j where j >= 0, j < cap(b), j < n: filled(return.1, j) = filled(b, j);
+            affirm forall j where j >= 0, j < cap(b), j < n: at(return.1, j) === at(b, j);
+            affirm forall j in cap(b)..n: filled(return.1, j) = false;
+        }] ~ {
         es = intrinsic::slotSize(p);
         newBytes = checkedSlotBytes(n, es);
         if newBytes <= 0 { d = rtFailOutOfMemory(); newBytes = 16; };
@@ -1143,11 +1203,13 @@ impl Allocator for StatsAlloc {
         return (q, Block::assumeResized(b, q, n));
     };
 
-    fn free<T>(self: &Self, p: Addr<T>, ghost b: Block<T, Self>) -> Int [{
-        affirm base(b) = p;
-        affirm whole(b);
-        affirm count(b) = 0;
-    }] [{ }] ~ {
+    fn free<T>(self: &Self, p: Addr<T>, ghost b: Block<T, Self>) -> Int
+        [{
+            affirm base(b) = p;
+            affirm whole(b);
+            affirm count(b) = 0;
+        }]
+        [{}] ~ {
         raw = Addr::toInt(p) - 16;
         oldBytes = intrinsic::rawLoadInt(raw);
         fc = self.freeCount.get();
@@ -1166,11 +1228,11 @@ impl Allocator for StatsAlloc {
 // Return all globally cached warm empty System allocator slabs back to the OS via munmap.
 // Active threads (including the calling thread once multithreading has started) keep their
 // own lock-free per-thread caches until drained or thread exit.
-fn trimHeap() -> Int [{ }] [{ }] ~ {
+fn trimHeap() -> Int [{}] [{}] ~ {
     return systemTrimHeap();
 };
 
 // Total OS-mapped bytes currently held in pooled System allocator slabs.
-fn liveSlabBytes() -> Int [{ }] [{ }] ~ {
+fn liveSlabBytes() -> Int [{}] [{}] ~ {
     return systemLiveSlabBytes();
 };

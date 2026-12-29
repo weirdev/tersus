@@ -1,14 +1,40 @@
 import data::codec::codec { Type, GenericArg, Region, typeNamedKey };
 import data::defs::defs { LangItem, defBaseLangItem, defIsLangTraitMethod };
 import data::intrinsics::intrinsics { MirBinOp, MirIntrinsic };
+
+import mir::opt::common {
+    OptIndex,
+    typePureDropFast,
+    cloneDropIsElidable,
+    cloneBlockGraphIsAcyclic,
+    rvalueHasMove,
+    replaceStmtReadLocal,
+    replaceTermReadLocal,
+    isExternFn
+};
+import mir::ownership::common { needsDropFast, stmtDef, termDef, nextLocal, nextBlock, sortBlocks };
 import mir::reader::reader {
     Program, Function, LocalDecl, MirBlock, Statement, Terminator,
     Operand, Constant, Rvalue, Field, TypeDecl, declIndex, typeDeclDefId, sequenceElemOf, dropOf, swapRefRoot
 };
+import mir::support::cfg {
+    boolAt,
+    intAtDef,
+    makeBools,
+    makeInts,
+    localSpan,
+    intSetHas,
+    operandLocal,
+    successors,
+    blockSpan,
+    stmtReadLocals,
+    termReadLocals,
+    localPosMap,
+    blockPosMap,
+    safeSetBool,
+    safeSetInt
+};
 import mir::support::support { declaredName, runtimeTypeKey };
-import mir::ownership::common { needsDropFast, stmtDef, termDef, nextLocal, nextBlock, sortBlocks };
-import mir::opt::common { OptIndex, typePureDropFast, cloneDropIsElidable, cloneBlockGraphIsAcyclic, rvalueHasMove, replaceStmtReadLocal, replaceTermReadLocal, isExternFn };
-import mir::support::cfg { boolAt, intAtDef, makeBools, makeInts, localSpan, intSetHas, operandLocal, successors, blockSpan, stmtReadLocals, termReadLocals, localPosMap, blockPosMap, safeSetBool, safeSetInt };
 
 // Post-ownership copy, clone, and read-only literal optimizations:
 // 1. Move/copy chain forwarding (same-block Move temp forwarding + Call-into-temp->dest fusion)
@@ -18,13 +44,13 @@ import mir::support::cfg { boolAt, intAtDef, makeBools, makeInts, localSpan, int
 fn sameType(a: &Type, b: &Type) -> Bool ~ {
     return runtimeTypeKey(a) = runtimeTypeKey(b);
 };
-fn peelBoxedClosure(ty: &Type) -> &Type from ty [{ }] [{ }] {
+fn peelBoxedClosure(ty: &Type) -> &Type from ty [{}] [{}] {
     if (*ty) is Type::TBoxedClosure {
         return Deref::deref(((*ty) as Type::TBoxedClosure).signature);
     };
     return ty;
 };
-fn peelClosureSig(ty: &Type) -> &Type from ty [{ }] [{ }] {
+fn peelClosureSig(ty: &Type) -> &Type from ty [{}] [{}] {
     if (*ty) is Type::TRef {
         inner = Deref::deref(((*ty) as Type::TRef).inner);
         if (*inner) is Type::TBoxedClosure { return peelBoxedClosure(inner); };
@@ -100,7 +126,9 @@ struct LocalFlags {
     pub isMoved: List<Bool>,
     pub nonReturnDrop: List<Bool>,
 };
-fn markConsumingRvalue(rv: &Rvalue, span: Int, readOnly: List<Bool>) -> List<Bool> [{ affirm size(readOnly) = span; }] [{ affirm size(return) = span; }] ~ {
+fn markConsumingRvalue(rv: &Rvalue, span: Int, readOnly: List<Bool>) -> List<Bool>
+    [{ affirm size(readOnly) = span; }]
+    [{ affirm size(return) = span; }] ~ {
     out = readOnly;
     if rv is Rvalue::Use {
         l = operandLocal((rv as Rvalue::Use).o);
@@ -147,7 +175,9 @@ fn markConsumingRvalue(rv: &Rvalue, span: Int, readOnly: List<Bool>) -> List<Boo
     };
     return out;
 };
-fn markMovesInRvalue(rv: &Rvalue, span: Int, isMoved: List<Bool>) -> List<Bool> [{ affirm size(isMoved) = span; }] [{ affirm size(return) = span; }] ~ {
+fn markMovesInRvalue(rv: &Rvalue, span: Int, isMoved: List<Bool>) -> List<Bool>
+    [{ affirm size(isMoved) = span; }]
+    [{ affirm size(return) = span; }] ~ {
     out = isMoved;
     if rv is Rvalue::Use && (rv as Rvalue::Use).o is Operand::Move {
         l = ((rv as Rvalue::Use).o as Operand::Move).local;
@@ -188,7 +218,9 @@ fn markMovesInRvalue(rv: &Rvalue, span: Int, isMoved: List<Bool>) -> List<Bool> 
     };
     return out;
 };
-fn analyzeLocalFlags(p: &Program, ix: &OptIndex, f: &Function, span: Int, lpos: &List<Int>) -> LocalFlags [{ affirm span >= 1; }] [{ }] ~ {
+fn analyzeLocalFlags(p: &Program, ix: &OptIndex, f: &Function, span: Int, lpos: &List<Int>) -> LocalFlags
+    [{ affirm span >= 1; }]
+    [{}] ~ {
     defCount = makeInts(span, 0);
     readCount = makeInts(span, 0);
     dropCount = makeInts(span, 0);
@@ -552,7 +584,8 @@ fn findMovedDestInBlock(nb: &MirBlock, t: Int) -> FoundMoveOut ~ {
     stop = false;
     jj = 0;
     nn = size(nb.stmts);
-    while jj < nn && foundJ < 0 && !stop [{ affirm jj >= 0; affirm jj <= nn; affirm nn = size(nb.stmts); }] ~ {
+    while jj < nn && foundJ < 0 && !stop
+        [{ affirm jj >= 0; affirm jj <= nn; affirm nn = size(nb.stmts); }] ~ {
         sj2 = get(&nb.stmts, jj);
         md = movedDestOfStmt(sj2, t);
         if md >= 0 {
@@ -660,7 +693,8 @@ fn forwardMoveChains(p: &Program, ix: &OptIndex, f: Function) -> Function ~ {
                                 defIdx = 0 - 1;
                                 blocked = false;
                                 k = j - 1;
-                                while k >= 0 && defIdx < 0 && !blocked [{ affirm k < size(stmts); }] ~ {
+                                while k >= 0 && defIdx < 0 && !blocked
+                                    [{ affirm k < size(stmts); }] ~ {
                                     if !boolAt(&deleted, k) {
                                         sk = get(&stmts, k);
                                         if sk is Statement::Assign && (sk as Statement::Assign).local = t {
@@ -808,7 +842,8 @@ fn elideCloneToMove(p: &Program, ix: &OptIndex, f: Function) -> Function ~ {
                                 dropJ = 0 - 1;
                                 blocked = false;
                                 j = i + 1;
-                                while j < size(stmts) && dropJ < 0 && !blocked [{ affirm j >= 0; }] ~ {
+                                while j < size(stmts) && dropJ < 0 && !blocked
+                                    [{ affirm j >= 0; }] ~ {
                                     if !boolAt(&deleted, j) {
                                         sj = get(&stmts, j);
                                         if sj is Statement::Drop && (sj as Statement::Drop).local = src {
@@ -860,7 +895,8 @@ fn elideCloneToMove(p: &Program, ix: &OptIndex, f: Function) -> Function ~ {
                                 blocked = false;
                                 j = 0;
                                 nn = size(nb.stmts);
-                                while j < nn && dropJ < 0 && !blocked [{ affirm j >= 0; affirm j <= nn; affirm nn = size(nb.stmts); }] ~ {
+                                while j < nn && dropJ < 0 && !blocked
+                                    [{ affirm j >= 0; affirm j <= nn; affirm nn = size(nb.stmts); }] ~ {
                                     sj = get(&nb.stmts, j);
                                     if sj is Statement::Drop && (sj as Statement::Drop).local = src {
                                         dropJ = j;
