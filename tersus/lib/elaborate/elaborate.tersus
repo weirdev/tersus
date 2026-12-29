@@ -137,7 +137,7 @@ import elaborate::records {
     nodeRef,
     sigData,
     signatureOf,
-    superTraitRefs
+    superTraitRefsChecked
 };
 import elaborate::refs { putRefResult, refResultIndex, traitResultFrom };
 import elaborate::resolve {
@@ -162,7 +162,9 @@ import elaborate::state {
     isInterface,
     floatNameOfTy,
     isWordTypeName,
-    isFloatTypeName
+    isFloatTypeName,
+    typeErrorStr,
+    cat3S
 };
 import elaborate::state {
     ContractParams,
@@ -219,7 +221,11 @@ import elaborate::state {
     takeTeTypes,
     takeBoundsOut,
     takeProjEqsOut,
-    truncateSizeScope
+    truncateSizeScope,
+    QuantBoundInfo,
+    setImplQuantBounds,
+    takeQuantBoundsOut,
+    typeError
 };
 import elaborate::traits {
     asyncSpecPredSpec,
@@ -231,7 +237,6 @@ import elaborate::traits {
 };
 import elaborate::traits {
     argListOf,
-    boundsOf,
     checkDefinitions,
     checkImplOverlap,
     drainPendingBoundCalls,
@@ -244,7 +249,8 @@ import elaborate::traits {
     parseImplFnParts,
     recordImplHeader,
     selfOf,
-    wherePredsOf
+    boundsWithQuantOf,
+    wherePredsWithQuantOf
 };
 import elaborate::units { answerLoad, answerLoadWith, answerLoadWithCache };
 import elaborate::wire {
@@ -356,11 +362,12 @@ fn mapPushUniqueStrAt(m: &mut HashMap<String, List<String>>, idx: Int, val: Stri
     };
     return 0;
 };
-fn mapSetGenericBoundsAt(m: &mut HashMap<String, Generic>, idx: Int, gb: List<BoundInfo>, ge: List<ProjEq>, whAbs: Int) -> Int writes(m) ~ {
+fn mapSetGenericBoundsAt(m: &mut HashMap<String, Generic>, idx: Int, gb: List<BoundInfo>, ge: List<ProjEq>, gqb: List<QuantBoundInfo>, whAbs: Int) -> Int writes(m) ~ {
     if idx >= 0 && idx < (*m).size() {
         r = (*m).valueMutAt(idx);
         (*r).bounds = gb;
         (*r).projEqs = ge;
+        (*r).quantBounds = gqb;
         (*r).whereNode = whAbs;
     };
     return 0;
@@ -615,30 +622,36 @@ fn loadInterfaceTemplates(st: St, nodes: &List<AstNode>, templatesNode: Int, bas
                 FnSig { params: fsParams, ptys: fsPtys, rty: fsRty, sizes: fsSizes, types: fsTypes, writes: fsWrites, froms: fsFroms } = fs;
                 outerTmReg = st.currentRegion;
                 tmRegName = String::new();
+                let tmLtScope: List<String> = [];
                 for s in &fsSizes {
                     if isRegionParamName(s) && size(tmRegName.bytes) = 0 { tmRegName = regionParamBase(s); };
+                    if isLifetimeParamName(s) { tmLtScope.push(clone(s)); };
                 };
                 if size(tmRegName.bytes) > 0 {
                     st = rParam(st, tmRegName);
                     p9v4 = st.ty; st.currentRegion = p9v4;
                 };
-                st = boundsOf(st, base + tme.bs);
-                if st.status != 0 { st.currentRegion = outerTmReg; return st; };
+                outerTmLt = mem::replace(&mut st.lifetimeScope, tmLtScope);
+                st = boundsWithQuantOf(st, base + tme.bs);
+                if st.status != 0 { st.lifetimeScope = outerTmLt; st.currentRegion = outerTmReg; return st; };
                 bounds = takeBoundsOut(&mut st);
                 tEqs = takeProjEqsOut(&mut st);
+                tQBounds = takeQuantBoundsOut(&mut st);
                 tConstEqs = mem::replace(&mut st.boundsRes.constEqs, []);
                 tWhNode = 0 - 1;
                 if isListNonEmpty(nodes, tme.wh) {
                     tWhNode = base + tme.wh;
                     outerAB = if size(&st.activeBounds) > 0 { clone(st.activeBounds) } else { [] };
                     stu5 = clone(bounds); st.activeBounds = stu5;
-                    st = wherePredsOf(st, tWhNode);
+                    st = wherePredsWithQuantOf(st, tWhNode);
                     st.activeBounds = outerAB;
-                    if st.status != 0 { st.currentRegion = outerTmReg; return st; };
+                    if st.status != 0 { st.lifetimeScope = outerTmLt; st.currentRegion = outerTmReg; return st; };
                     for wb in &st.boundsRes.bounds { bounds.push(clone(wb)); };
                     for we in &st.boundsRes.projEqs { tEqs.push(clone(we)); };
                     for wc in &st.boundsRes.constEqs { tConstEqs.push(clone(wc)); };
+                    for wqb in &st.defState.quantBoundsOut { tQBounds.push(clone(wqb)); };
                 };
+                st.lifetimeScope = outerTmLt;
                 st.currentRegion = outerTmReg;
                 tmFrom = fsFroms;
                 if size(&tmFrom) = 0 {
@@ -655,7 +668,7 @@ fn loadInterfaceTemplates(st: St, nodes: &List<AstNode>, templatesNode: Int, bas
                         tmFrom = takeNames(&mut st);
                     };
                 };
-                tm = Template { bounds: bounds, projEqs: tEqs, constEqs: tConstEqs, params: fsParams, ptys: fsPtys, rty: fsRty, sizes: fsSizes, types: fsTypes, from: tmFrom, ins: 0 - 1, outs: 0 - 1, term: 0 - 1, body: 0 - 1, boundsNode: base + tme.bs, whereNode: tWhNode, paramsNode: base + tme.ps, sigNode: base + tme.sig, retNode: base + tme.ret };
+                tm = Template { bounds: bounds, projEqs: tEqs, constEqs: tConstEqs, quantBounds: tQBounds, params: fsParams, ptys: fsPtys, rty: fsRty, sizes: fsSizes, types: fsTypes, from: tmFrom, ins: 0 - 1, outs: 0 - 1, term: 0 - 1, body: 0 - 1, boundsNode: base + tme.bs, whereNode: tWhNode, paramsNode: base + tme.ps, sigNode: base + tme.sig, retNode: base + tme.ret };
                 if size(tm.from) > 0 { st = putRefResult(st, clone(name), clone(tm.params), clone(tm.from)); };
                 tmInsOut = extractInsOutlives(nodes, tme.ins);
                 if size(&tmInsOut.ltReqs) > 0 && !st.fnLtRequires.contains(&name) { st.fnLtRequires.insert(clone(name), tmInsOut.ltReqs); };
@@ -676,13 +689,23 @@ fn loadInterfaceGenericBounds(st: St, nodes: &List<AstNode>, genericBoundsNode: 
             gname = nameText(nodes, gbe.n);
             if HashMap::contains(&st.generics, &gname) {
                 whAbs = base + gbe.wh;
-                st = wherePredsOf(st, whAbs);
+                let gLtScope: List<String> = [];
+                gIdxPre = st.generics.lookupIndex(&gname);
+                if gIdxPre >= 0 {
+                    for gp in &(*st.generics.valueRefAt(gIdxPre)).params {
+                        if isLifetimeParamName(&gp) { gLtScope.push(clone(gp)); };
+                    };
+                };
+                outerGLt = mem::replace(&mut st.lifetimeScope, gLtScope);
+                st = wherePredsWithQuantOf(st, whAbs);
+                st.lifetimeScope = outerGLt;
                 if st.status != 0 { return st; };
                 gb = takeBoundsOut(&mut st);
                 ge = takeProjEqsOut(&mut st);
+                gqb = takeQuantBoundsOut(&mut st);
                 gIdxB = st.generics.lookupIndex(&gname);
                 if gIdxB >= 0 {
-                    dGb = mapSetGenericBoundsAt(&mut st.generics, gIdxB, gb, ge, whAbs);
+                    dGb = mapSetGenericBoundsAt(&mut st.generics, gIdxB, gb, ge, gqb, whAbs);
                 };
             };
         };
@@ -705,7 +728,7 @@ fn loadInterfaceConsts(st: St, nodes: &List<AstNode>, constsNode: Int, base: Int
             hasI = ev.ok && (ev.val is ConstVal::CVInt);
             iv = if ev.val is ConstVal::CVInt { (ev.val as ConstVal::CVInt).v } else { 0 };
             if size(cTrait.bytes) = 0 {
-                fullK = if size(cOwner.bytes) > 0 { catStrings(catSStr(clone(cOwner), "::"), clone(cName)) } else { clone(cName) };
+                fullK = if size(cOwner.bytes) > 0 { cat3S(cOwner, "::", cName) } else { clone(cName) };
                 if !HashMap::contains(&st.consts, &fullK) {
                     st.consts.insert(fullK, ConstInfo { ty: cTyId, tyNode: base + ce.ty, valNode: valAbs, hasInt: hasI, intVal: iv, isPub: true });
                 };
@@ -859,25 +882,28 @@ fn loadInterfaceImplBounds(st: St, nodes: &List<AstNode>, implBoundsNode: Int, b
                     };
                     if st.implBounds.lookupIndex(StrPair { a: aCs.asStr(), b: bCs.asStr() }) < 0 {
                         key = (aCs.intoOwned(), bCs.intoOwned());
-                        st = boundsOf(st, base + ibBs);
+                        st = boundsWithQuantOf(st, base + ibBs);
                         if st.status != 0 { return st; };
                         bounds = takeBoundsOut(&mut st);
                         eqs = takeProjEqsOut(&mut st);
+                        qbounds = takeQuantBoundsOut(&mut st);
                         constants = mem::replace(&mut st.boundsRes.constEqs, []);
                         if whNonEmpty {
                             outerAB = if size(&st.activeBounds) > 0 { clone(st.activeBounds) } else { [] };
                             stu4 = clone(bounds); st.activeBounds = stu4;
-                            st = wherePredsOf(st, base + ibWh);
+                            st = wherePredsWithQuantOf(st, base + ibWh);
                             st.activeBounds = outerAB;
                             if st.status != 0 { return st; };
                             for wb in &st.boundsRes.bounds { bounds.push(clone(wb)); };
                             for we in &st.boundsRes.projEqs { eqs.push(clone(we)); };
                             for wc in &st.boundsRes.constEqs { constants.push(clone(wc)); };
+                            for wqb in &st.defState.quantBoundsOut { qbounds.push(clone(wqb)); };
                             st.implWhereNodes.insert(clone(key), base + ibWh);
                         };
                         st.implBounds.insert(clone(key), bounds); st.implBoundsNodes.insert(clone(key), base + ibBs);
                         if size(&eqs) > 0 { st.implProjEqs.insert(clone(key), eqs); };
-                        if size(&constants) > 0 { st.defState.implConstEqs.insert(key, constants); };
+                        if size(&constants) > 0 { st.defState.implConstEqs.insert(clone(key), constants); };
+                        if size(&qbounds) > 0 { dIq = setImplQuantBounds(&mut st, key, qbounds); };
                     };
                 };
             };
@@ -900,7 +926,7 @@ fn loadInterfaceAssoc(st: St, nodes: &List<AstNode>, assocNode: Int) -> St ~ {
                     aeOrigins = (((*en) as AstNode::Entry).value as AstEntry::AssocEntry).origins;
                     aOwner = nameText(nodes, aeA);
                     aMethod = nameText(nodes, aeB);
-                    key = catStrings(catSStr(clone(aOwner), " "), clone(aMethod));
+                    key = cat3S(aOwner, " ", aMethod);
                     aIdx = st.assoc.lookupIndex(&key);
                     if aIdx >= 0 {
                         curOr = aeOrigins;
@@ -1101,7 +1127,9 @@ fn loadInterface(st: St, iface: &AstProgram, base: Int, collectBindings: Bool) -
                 fns = [];
                 for f in listItems(nodes, te.fs) { fns.push(base + f); };
                 st.traits.insertBorrowed(&name); st.traitFns.insert(clone(name), fns);
-                st.traitSupers.insert(clone(name), superTraitRefs(nodes, te.supers, base));
+                (supOk, supRefs) = superTraitRefsChecked(nodes, te.supers, base);
+                if !supOk { return typeError(st, "malformed supertrait reference in imported trait ".concatString(name)); };
+                st.traitSupers.insert(clone(name), supRefs);
                 if size(listItems(nodes, te.wh)) > 0 { st.traitWhere.insert(clone(name), base + te.wh); };
                 let tas: List<TraitAssocType> = [];
                 let tcs: List<TraitAssocConst> = [];
@@ -1150,7 +1178,7 @@ fn loadInterface(st: St, iface: &AstProgram, base: Int, collectBindings: Bool) -
                     isRef = [];
                     for c in &ptycs { isRef.push(isRefCodec(c)); };
                     named = namesText(nodes, sig.fs);
-                    key = catStrings(catSStr(clone(name), "::"), nameText(nodes, tf.n));
+                    key = cat3S(name, "::", nameText(nodes, tf.n));
                     tfInsOut = extractInsOutlives(nodes, tf.ins);
                     if size(&tfInsOut.ltReqs) > 0 && findEntryMap(&st.fnLtRequires, &key) < 0 { st.fnLtRequires.insertAbsent(clone(key), clone(tfInsOut.ltReqs)); };
                     if size(&tfInsOut.tyReqs) > 0 && findEntryMap(&st.fnTyRequires, &key) < 0 { st.fnTyRequires.insertAbsent(clone(key), clone(tfInsOut.tyReqs)); };
@@ -1677,9 +1705,10 @@ fn loadImplHeaders(st: St, nodes: &List<AstNode>, v: &AstInterface, base: Int, c
         rawIdx = pair.1;
         if hIdx >= 0 && hIdx < size(&headers) && rawIdx >= 0 && rawIdx < size(producerArgsVals) && rawIdx < size(producerBoundsNodes) {
             (bsNode, whNode) = get(*producerBoundsNodes, rawIdx);
+            // (quantified bounds only gate impl selection, so receiver normalization does not need them)
             scope = emptyHeaderScope();
             if bsNode >= 0 {
-                st = boundsOf(st, bsNode);
+                st = boundsWithQuantOf(st, bsNode);
                 if st.status != 0 { return st; };
                 bounds = takeBoundsOut(&mut st);
                 eqs = takeProjEqsOut(&mut st);
@@ -1687,7 +1716,7 @@ fn loadImplHeaders(st: St, nodes: &List<AstNode>, v: &AstInterface, base: Int, c
                 if whNode >= 0 {
                     outerAB = if size(&st.activeBounds) > 0 { clone(st.activeBounds) } else { [] };
                     stuW = clone(bounds); st.activeBounds = stuW;
-                    st = wherePredsOf(st, whNode);
+                    st = wherePredsWithQuantOf(st, whNode);
                     st.activeBounds = outerAB;
                     if st.status != 0 { return st; };
                     for wb in &st.boundsRes.bounds { bounds.push(clone(wb)); };
@@ -1751,6 +1780,8 @@ fn contextFacts(st: St, iface: &AstProgram, base: Int) -> St ~ {
     implWhereNodes = mem::replace(&mut st.implWhereNodes, HashMap::new());
     implProjEqs = mem::replace(&mut st.implProjEqs, HashMap::new());
     implConstEqs = mem::replace(&mut st.defState.implConstEqs, HashMap::new());
+    implQuantIdx = mem::replace(&mut st.defState.implQuantIdx, HashMap::new());
+    implQuantPool = mem::replace(&mut st.defState.implQuantPool, []);
     implSpecs = mem::replace(&mut st.implSpecs, HashMap::new());
     templates = mem::replace(&mut st.templates, HashMap::new());
     fns = mem::replace(&mut st.fns, HashMap::new());
@@ -1792,6 +1823,7 @@ fn contextFacts(st: St, iface: &AstProgram, base: Int) -> St ~ {
                         if fillBounds {
                             merged.bounds = clone((*incoming).bounds);
                             merged.projEqs = clone((*incoming).projEqs);
+                            merged.quantBounds = clone((*incoming).quantBounds);
                             merged.whereNode = (*incoming).whereNode;
                         };
                         generics.insert(clone((*e).key), merged);
@@ -1814,6 +1846,17 @@ fn contextFacts(st: St, iface: &AstProgram, base: Int) -> St ~ {
     for i in 0..st.consts.size() { if i < st.consts.size() { e = st.consts.entryRef(i); if canonicalName(&(*e).key) && !HashMap::contains(&consts, &(*e).key) { consts.insert(clone((*e).key), clone((*e).value)); }; }; };
     for i in 0..st.impls.size() { if i < st.impls.size() { k = st.impls.elementRef(i); if canonicalName(&(*k).0) || canonicalName(&(*k).1) { impls.insert(clone(*k)); }; }; };
     for i in 0..st.implArgs.size() { if i < st.implArgs.size() { e = st.implArgs.entryRef(i); if (canonicalName(&(*e).key.0) || canonicalName(&(*e).key.1)) && !HashMap::contains(&implArgs, &(*e).key) { implArgs.insert(clone((*e).key), clone((*e).value)); }; }; };
+    for i in 0..st.defState.implQuantIdx.size() {
+        if i < st.defState.implQuantIdx.size() {
+            e = st.defState.implQuantIdx.entryRef(i);
+            slotQ = (*e).value;
+            if (canonicalName(&(*e).key.0) || canonicalName(&(*e).key.1)) && !HashMap::contains(&implBounds, &(*e).key) && !HashMap::contains(&implQuantIdx, &(*e).key) && slotQ >= 0 && slotQ < size(&st.defState.implQuantPool) {
+                newSlotQ = size(&implQuantPool);
+                implQuantPool.push(clone(get(st.defState.implQuantPool, slotQ)));
+                implQuantIdx.insert(clone((*e).key), newSlotQ);
+            };
+        };
+    };
     for i in 0..st.implBounds.size() { if i < st.implBounds.size() { e = st.implBounds.entryRef(i); if (canonicalName(&(*e).key.0) || canonicalName(&(*e).key.1)) && !HashMap::contains(&implBounds, &(*e).key) { implBounds.insert(clone((*e).key), clone((*e).value)); }; }; };
     for i in 0..st.implBoundsNodes.size() { if i < st.implBoundsNodes.size() { e = st.implBoundsNodes.entryRef(i); if canonicalName(&(*e).key.0) || canonicalName(&(*e).key.1) { implBoundsNodes.insertIfAbsent(clone((*e).key), (*e).value); }; }; };
     for i in 0..st.implWhereNodes.size() { if i < st.implWhereNodes.size() { e = st.implWhereNodes.entryRef(i); if canonicalName(&(*e).key.0) || canonicalName(&(*e).key.1) { implWhereNodes.insertIfAbsent(clone((*e).key), (*e).value); }; }; };
@@ -1920,6 +1963,8 @@ fn contextFacts(st: St, iface: &AstProgram, base: Int) -> St ~ {
     st.implWhereNodes = implWhereNodes;
     st.implProjEqs = implProjEqs;
     st.defState.implConstEqs = implConstEqs;
+    st.defState.implQuantIdx = implQuantIdx;
+    st.defState.implQuantPool = implQuantPool;
     st.implSpecs = implSpecs;
     st.templates = templates;
     st.fns = fns;
@@ -2594,7 +2639,7 @@ fn elaborateUnit(table: &AstProgram, pkg: &Pkg, unit: Unit) -> Answer ~ {
         if st.status = 0 { st = checkDefinitions(st); };
         if st.status = 0 { st = drainPendingBoundCalls(st, 0); };
         if st.status = 0 && size(&st.defState.pendingBoundCalls) > 0 {
-            st = typeError(st, String::fromStr("internal error: undrained pending bound calls"));
+            st = typeErrorStr(st, "internal error: undrained pending bound calls");
         };
         if st.status = 0 {
             mainStmts = listItems(&st.nodes, statementsNode);

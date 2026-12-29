@@ -41,7 +41,8 @@ import data::codec::codec {
     floatKindIsRaw,
     floatKindName,
     floatKindTag,
-    floatKindFromTag
+    floatKindFromTag,
+    isDeclaredLifetimeParamName
 };
 import data::defs::defs { DefEntry, FnTraitKind, ModelKind, modelKindFromWord };
 import data::meta::meta { Span, mirModelAttr };
@@ -163,6 +164,18 @@ impl Clone for ConstEq { };
 struct BoundInfo { pub p: String, pub n: String, pub ts: List<Int>, pub fnKind: Option<FnTraitKind> };
 impl Clone for BoundInfo { };
 
+// A higher-ranked lifetime-quantified trait requirement (`for 'a: ...`): preserves typed subject and scoped equalities
+struct QuantBoundInfo {
+    pub lts: List<String>,
+    pub p: String,
+    pub subjTy: Int,
+    pub n: String,
+    pub ts: List<Int>,
+    pub fnKind: Option<FnTraitKind>,
+    pub projEqs: List<ProjEq>,
+};
+impl Clone for QuantBoundInfo { };
+
 struct BoundMethodWhere { pub whNode: Int, pub tname: String, pub selfTy: Int, pub tparams: List<String>, pub targs: List<Int>, pub mtypes: List<String> };
 impl Clone for BoundMethodWhere { };
 
@@ -179,21 +192,22 @@ struct Generic {
     pub variantFieldTypes: List<List<Int>>,
     pub bounds: List<BoundInfo>,
     pub projEqs: List<ProjEq>,
+    pub quantBounds: List<QuantBoundInfo>,
     pub whereNode: Int,
 };
 impl Clone for Generic { };
 fn noGeneric() -> Generic ~ {
-    return Generic { params: [], names: [], types: [], pubFlags: [], imported: false, isEnum: false, variantNames: [], variantFieldNames: [], variantFieldTypes: [], bounds: [], projEqs: [], whereNode: 0 - 1 };
+    return Generic { params: [], names: [], types: [], pubFlags: [], imported: false, isEnum: false, variantNames: [], variantFieldNames: [], variantFieldTypes: [], bounds: [], projEqs: [], quantBounds: [], whereNode: 0 - 1 };
 };
 fn structGenericWith(params: List<String>, names: List<String>, types: List<Int>, pubFlags: List<Bool>, imported: Bool) -> Generic ~ {
-    return Generic { params: params, names: names, types: types, pubFlags: pubFlags, imported: imported, isEnum: false, variantNames: [], variantFieldNames: [], variantFieldTypes: [], bounds: [], projEqs: [], whereNode: 0 - 1 };
+    return Generic { params: params, names: names, types: types, pubFlags: pubFlags, imported: imported, isEnum: false, variantNames: [], variantFieldNames: [], variantFieldTypes: [], bounds: [], projEqs: [], quantBounds: [], whereNode: 0 - 1 };
 };
 fn structGeneric(params: List<String>, names: List<String>, types: List<Int>) -> Generic ~ {
     pf = allTrueFlags(size(&names));
-    return Generic { params: params, names: names, types: types, pubFlags: pf, imported: false, isEnum: false, variantNames: [], variantFieldNames: [], variantFieldTypes: [], bounds: [], projEqs: [], whereNode: 0 - 1 };
+    return Generic { params: params, names: names, types: types, pubFlags: pf, imported: false, isEnum: false, variantNames: [], variantFieldNames: [], variantFieldTypes: [], bounds: [], projEqs: [], quantBounds: [], whereNode: 0 - 1 };
 };
 fn enumGeneric(params: List<String>, variantNames: List<String>, variantFieldNames: List<List<String>>, variantFieldTypes: List<List<Int>>) -> Generic ~ {
-    return Generic { params: params, names: [], types: [], pubFlags: [], imported: false, isEnum: true, variantNames: variantNames, variantFieldNames: variantFieldNames, variantFieldTypes: variantFieldTypes, bounds: [], projEqs: [], whereNode: 0 - 1 };
+    return Generic { params: params, names: [], types: [], pubFlags: [], imported: false, isEnum: true, variantNames: variantNames, variantFieldNames: variantFieldNames, variantFieldTypes: variantFieldTypes, bounds: [], projEqs: [], quantBounds: [], whereNode: 0 - 1 };
 };
 
 // The variables in scope: a stack of scopes, each the bindings from its mark to the next one's
@@ -207,7 +221,7 @@ fn oneScope() -> Scopes ~ {
 struct TraitAssocType { pub name: String, pub gatParams: List<String>, pub boundsNode: Int, pub whereNode: Int, pub hasDefault: Bool, pub defaultTyNode: Int };
 impl Clone for TraitAssocType { };
 
-struct TraitSuper { pub name: String, pub argsNode: Int, pub csNode: Int };
+struct TraitSuper { pub lts: List<String>, pub name: String, pub argsNode: Int, pub csNode: Int };
 impl Clone for TraitSuper { };
 
 // An impl's associated type definition (with impl pattern SelfTy for substitution)
@@ -304,7 +318,7 @@ fn emptyBoundsResult() -> BoundsResult ~ { return BoundsResult { bounds: [], pro
 // A function with bounds on its types (Template): its bounds, its parameters, its signature as types, and the records of
 // its contracts, termination and body (an imported one has only its signature and bounds)
 struct Template {
-    pub bounds: List<BoundInfo>, pub projEqs: List<ProjEq>, pub constEqs: List<ConstEq>, pub params: List<String>, pub ptys: List<Int>, pub rty: Int,
+    pub bounds: List<BoundInfo>, pub projEqs: List<ProjEq>, pub constEqs: List<ConstEq>, pub quantBounds: List<QuantBoundInfo>, pub params: List<String>, pub ptys: List<Int>, pub rty: Int,
     pub sizes: List<String>, pub types: List<String>, pub from: List<String>, pub ins: Int, pub outs: Int, pub term: Int, pub body: Int,
     pub boundsNode: Int, pub whereNode: Int, pub paramsNode: Int, pub sigNode: Int, pub retNode: Int
 };
@@ -439,6 +453,9 @@ struct DefState {
     pub forallBinderTys: HashMap<String, Int>,
     pub asyncStubOutTys: HashMap<String, Int>,
     pub implConstEqs: HashMap<(String, String), List<ConstEq>>,
+    pub implQuantIdx: HashMap<(String, String), Int>,
+    pub implQuantPool: List<List<QuantBoundInfo>>,
+    pub quantBoundsOut: List<QuantBoundInfo>,
 };
 fn emptyDefState() -> DefState ~ {
     return DefState {
@@ -465,6 +482,9 @@ fn emptyDefState() -> DefState ~ {
         forallBinderTys: HashMap::new(),
         asyncStubOutTys: HashMap::new(),
         implConstEqs: HashMap::new(),
+        implQuantIdx: HashMap::new(),
+        implQuantPool: [],
+        quantBoundsOut: [],
     };
 };
 fn copyDefState(ds: &DefState) -> DefState ~ {
@@ -492,6 +512,9 @@ fn copyDefState(ds: &DefState) -> DefState ~ {
         forallBinderTys: clone(ds.forallBinderTys),
         asyncStubOutTys: clone(ds.asyncStubOutTys),
         implConstEqs: cloneImplConstEqs(&ds.implConstEqs),
+        implQuantIdx: clone(ds.implQuantIdx),
+        implQuantPool: clone(ds.implQuantPool),
+        quantBoundsOut: clone(ds.quantBoundsOut),
     };
 };
 
@@ -1029,6 +1052,286 @@ fn pushSizeParams(st: &mut St, params: &List<String>) -> Int writes(st) ~ {
     };
     return keep;
 };
+fn takeQuantBoundsOut(st: &mut St) -> List<QuantBoundInfo> writes(st) ~ {
+    return mem::replace(&mut st.defState.quantBoundsOut, []);
+};
+fn traitHasQuantSuper(st: &St, trName: &String) -> Bool ~ {
+    sIdx = st.traitSupers.lookupIndex(trName);
+    if sIdx < 0 { return false; };
+    sups = st.traitSupers.valueRefAt(sIdx);
+    for i in 0..size(sups) {
+        if i < size(sups) && size(&get(*sups, i).lts) > 0 { return true; };
+    };
+    return false;
+};
+fn validateQuantBinderListInScope(st: &St, lts: &List<String>) -> String ~ {
+    baseErr = validateQuantBinderList(lts);
+    if size(&baseErr.bytes) > 0 { return baseErr; };
+    for i in 0..size(lts) {
+        nm = &get(*lts, i);
+        if indexIn(&st.lifetimeScope, nm) >= 0 {
+            return catStrS("higher-ranked lifetime parameter shadows in-scope lifetime: ", clone(*nm));
+        };
+    };
+    return String::new();
+};
+fn validateQuantBinderList(lts: &List<String>) -> String ~ {
+    n = size(lts);
+    if n <= 0 { return String::fromStr("higher-ranked lifetime binder must declare at least one lifetime parameter"); };
+    for i in 0..n {
+        nm = &get(*lts, i);
+        if (*nm).eqStr("'static") { return String::fromStr("cannot declare 'static in a higher-ranked lifetime binder"); };
+        if (*nm).eqStr("'_") { return String::fromStr("cannot declare '_ in a higher-ranked lifetime binder"); };
+        if !isDeclaredLifetimeParamName(nm) {
+            return catStrS("higher-ranked lifetime parameter must start with a lowercase letter: ", clone(*nm));
+        };
+        for j in 0..i {
+            if get(*lts, j) = *nm {
+                return catStrS("duplicate lifetime parameter in higher-ranked binder: ", clone(*nm));
+            };
+        };
+    };
+    return String::new();
+};
+struct RequirementSet {
+    pub bounds: List<BoundInfo>,
+    pub projEqs: List<ProjEq>,
+    pub constEqs: List<ConstEq>,
+    pub quantBounds: List<QuantBoundInfo>,
+    pub whereNode: Int,
+};
+fn stateWhereHasOutlives(nodes: &List<AstNode>, whNode: Int) -> Bool ~ {
+    if whNode < 0 { return false; };
+    cur = whNode;
+    steps = size(nodes) + 1;
+    while steps > 0 && cur >= 0 && cur < size(nodes) [{ affirm steps >= 0; }] shrinks steps {
+        nd = &get(*nodes, cur);
+        if !(*nd is AstNode::WherePreds) { return false; };
+        match ((*nd) as AstNode::WherePreds).value {
+            AstWherePreds::End => { return false; },
+            AstWherePreds::Cons { head: pid, tail: next } => {
+                if pid >= 0 && pid < size(nodes) {
+                    pn = &get(*nodes, pid);
+                    if *pn is AstNode::WherePred {
+                        wp = ((*pn) as AstNode::WherePred).value;
+                        if wp is AstWherePred::LifetimeOutlives || wp is AstWherePred::TypeOutlives { return true; };
+                    };
+                };
+                cur = next;
+                steps = steps - 1;
+            },
+        };
+    };
+    return false;
+};
+fn hasAnyRequirements(bounds: &List<BoundInfo>, projEqs: &List<ProjEq>, quantBounds: &List<QuantBoundInfo>, hasOutlives: Bool) -> Bool ~ {
+    return size(bounds) > 0 || size(projEqs) > 0 || size(quantBounds) > 0 || hasOutlives;
+};
+fn requirementSetNonEmpty(nodes: &List<AstNode>, rs: &RequirementSet) -> Bool ~ {
+    return size(&(*rs).constEqs) > 0 || hasAnyRequirements(&(*rs).bounds, &(*rs).projEqs, &(*rs).quantBounds, stateWhereHasOutlives(nodes, (*rs).whereNode));
+};
+fn templateRequirementSet(tm: &Template) -> RequirementSet ~ {
+    return RequirementSet { bounds: clone((*tm).bounds), projEqs: clone((*tm).projEqs), constEqs: cloneConstEqs(&(*tm).constEqs), quantBounds: clone((*tm).quantBounds), whereNode: (*tm).whereNode };
+};
+fn genericRequirementSet(g: &Generic) -> RequirementSet ~ {
+    return RequirementSet { bounds: clone((*g).bounds), projEqs: clone((*g).projEqs), constEqs: [], quantBounds: clone((*g).quantBounds), whereNode: (*g).whereNode };
+};
+fn implRequirementSet<'a, 'b>(st: &St, key: &StrPair<'a, 'b>) -> RequirementSet ~ {
+    bIdx = st.implBounds.lookupIndex(key);
+    eIdx = st.implProjEqs.lookupIndex(key);
+    wIdx = st.implWhereNodes.lookupIndex(key);
+    bs = if bIdx >= 0 { clone(*st.implBounds.valueRefAt(bIdx)) } else { [] };
+    es = if eIdx >= 0 { clone(*st.implProjEqs.valueRefAt(eIdx)) } else { [] };
+    cIdx = st.defState.implConstEqs.lookupIndex(key);
+    cs = if cIdx >= 0 { cloneConstEqs(st.defState.implConstEqs.valueRefAt(cIdx)) } else { [] };
+    let qbs: List<QuantBoundInfo> = [];
+    if size(&st.defState.implQuantPool) > 0 {
+        qIdx = st.defState.implQuantIdx.lookupIndex(key);
+        if qIdx >= 0 {
+            slot = *st.defState.implQuantIdx.valueRefAt(qIdx);
+            if slot >= 0 && slot < size(&st.defState.implQuantPool) { qbs = clone(get(st.defState.implQuantPool, slot)); };
+        };
+    };
+    wn = if wIdx >= 0 { *st.implWhereNodes.valueRefAt(wIdx) } else { 0 - 1 };
+    return RequirementSet { bounds: bs, projEqs: es, constEqs: cs, quantBounds: qbs, whereNode: wn };
+};
+fn templateHasRequirements(tm: &Template) -> Bool ~ {
+    return size(&(*tm).constEqs) > 0 || hasAnyRequirements(&(*tm).bounds, &(*tm).projEqs, &(*tm).quantBounds, (*tm).whereNode >= 0);
+};
+fn setImplQuantBounds(st: &mut St, key: (String, String), qbs: List<QuantBoundInfo>) -> Int writes(st) ~ {
+    slot = size(&st.defState.implQuantPool);
+    st.defState.implQuantPool.push(qbs);
+    st.defState.implQuantIdx.insert(key, slot);
+    return slot;
+};
+fn implHasQuantBounds<'a, 'b>(st: &St, key: &StrPair<'a, 'b>) -> Bool ~ {
+    if size(&st.defState.implQuantPool) = 0 { return false; };
+    idx = st.defState.implQuantIdx.lookupIndex(key);
+    if idx < 0 { return false; };
+    slot = *st.defState.implQuantIdx.valueRefAt(idx);
+    return slot >= 0 && slot < size(&st.defState.implQuantPool) && size(&get(st.defState.implQuantPool, slot)) > 0;
+};
+fn implHasAnyRequirements<'a, 'b>(st: &St, key: &StrPair<'a, 'b>, bounds: &List<BoundInfo>, hasOutlives: Bool) -> Bool ~ {
+    if size(bounds) > 0 || hasOutlives { return true; };
+    pIdx = st.implProjEqs.lookupIndex(key);
+    if pIdx >= 0 && size(st.implProjEqs.valueRefAt(pIdx)) > 0 { return true; };
+    if st.defState.implConstEqs.lookupIndex(key) >= 0 { return true; };
+    return implHasQuantBounds(st, key);
+};
+fn pushUniqueName(out: &mut List<String>, nm: &String) -> Int writes(out) ~ {
+    if indexIn(out, nm) < 0 { out.push(clone(*nm)); };
+    return 0;
+};
+fn collectFreeDepsInTyGo(st: &St, t: Int, boundLts: &List<String>, boundSizes: &List<String>, boundRegs: &List<String>, boundTypes: &List<String>, sizesOut: &mut List<String>, typesOut: &mut List<String>, regionsOut: &mut List<String>, lifetimesOut: &mut List<String>, depth: Int) -> Bool writes(sizesOut, typesOut, regionsOut, lifetimesOut) ~ {
+    if t < 0 { return true; };
+    if depth <= 0 { return false; };
+    r = resolve(st, t);
+    xr = tyRef(st, r);
+    if !(xr is Option::Some) { return true; };
+    x = (xr as Option::Some).value;
+    k = (*x).kind;
+    if k = TyKind::SizeParam {
+        if indexIn(boundSizes, &(*x).name) < 0 { d = pushUniqueName(sizesOut, &(*x).name); };
+        return true;
+    };
+    if k = TyKind::Param {
+        if indexIn(boundTypes, &(*x).name) < 0 { d = pushUniqueName(typesOut, &(*x).name); };
+        return true;
+    };
+    if k = TyKind::IfaceParam {
+        ipKey = catStrS("^", clone((*x).name));
+        if indexIn(boundTypes, &ipKey) < 0 { d = pushUniqueName(typesOut, &ipKey); };
+        return true;
+    };
+    if k = TyKind::RegionParam {
+        if indexIn(boundRegs, &(*x).name) < 0 { d = pushUniqueName(regionsOut, &(*x).name); };
+        return true;
+    };
+    if k = TyKind::LifetimeParam {
+        if indexIn(boundLts, &(*x).name) < 0 { d = pushUniqueName(lifetimesOut, &(*x).name); };
+        return true;
+    };
+    if k = TyKind::Forall {
+        nextSizes = clone(*boundSizes);
+        nextRegs = clone(*boundRegs);
+        nextLts = clone(*boundLts);
+        nextTypes = clone(*boundTypes);
+        for s in &(*x).sizes {
+            if isLifetimeParamName(&s) { nextLts.push(clone(s)); }
+            else if isRegionParamName(&s) { nextRegs.push(regionParamBase(&s)); }
+            else { nextSizes.push(clone(s)); };
+        };
+        for tp in &(*x).types { nextTypes.push(clone(tp)); };
+        for i in 0..size(&(*x).args) {
+            if i < size(&(*x).args) {
+                if !collectFreeDepsInTyGo(st, get(&(*x).args, i), &nextLts, &nextSizes, &nextRegs, &nextTypes, sizesOut, typesOut, regionsOut, lifetimesOut, depth - 1) { return false; };
+            };
+        };
+        return true;
+    };
+    for i in 0..size(&(*x).args) {
+        if i < size(&(*x).args) {
+            if !collectFreeDepsInTyGo(st, get(&(*x).args, i), boundLts, boundSizes, boundRegs, boundTypes, sizesOut, typesOut, regionsOut, lifetimesOut, depth - 1) { return false; };
+        };
+    };
+    return true;
+};
+fn collectFreeDepsInQuantBound(st: &St, qb: &QuantBoundInfo, sizesOut: &mut List<String>, typesOut: &mut List<String>, regionsOut: &mut List<String>, lifetimesOut: &mut List<String>) -> Bool writes(sizesOut, typesOut, regionsOut, lifetimesOut) ~ {
+    let noS: List<String> = [];
+    let noR: List<String> = [];
+    let noT: List<String> = [];
+    if !collectFreeDepsInTyGo(st, (*qb).subjTy, &(*qb).lts, &noS, &noR, &noT, sizesOut, typesOut, regionsOut, lifetimesOut, 64) { return false; };
+    for i in 0..size(&(*qb).ts) {
+        if i < size(&(*qb).ts) {
+            if !collectFreeDepsInTyGo(st, get(&(*qb).ts, i), &(*qb).lts, &noS, &noR, &noT, sizesOut, typesOut, regionsOut, lifetimesOut, 64) { return false; };
+        };
+    };
+    for i in 0..size(&(*qb).projEqs) {
+        if i < size(&(*qb).projEqs) {
+            pe = &get((*qb).projEqs, i);
+            if !collectFreeDepsInTyGo(st, (*pe).lhs, &(*qb).lts, &noS, &noR, &noT, sizesOut, typesOut, regionsOut, lifetimesOut, 64) { return false; };
+            if !collectFreeDepsInTyGo(st, (*pe).rhs, &(*qb).lts, &noS, &noR, &noT, sizesOut, typesOut, regionsOut, lifetimesOut, 64) { return false; };
+        };
+    };
+    return true;
+};
+fn sameTyAlphaLtsGo(st: &St, a: Int, b: Int, ltsA: &List<String>, ltsB: &List<String>, depth: Int) -> Bool ~ {
+    if depth <= 0 { return false; };
+    ra = resolve(st, a);
+    rb = resolve(st, b);
+    xar = tyRef(st, ra);
+    xbr = tyRef(st, rb);
+    if !(xar is Option::Some) || !(xbr is Option::Some) { return ra = rb; };
+    xa = (xar as Option::Some).value;
+    xb = (xbr as Option::Some).value;
+    if (*xa).kind = TyKind::LifetimeParam && (*xb).kind = TyKind::LifetimeParam {
+        ia = indexIn(ltsA, &(*xa).name);
+        ib = indexIn(ltsB, &(*xb).name);
+        if ia >= 0 || ib >= 0 { return ia = ib; };
+        return (*xa).name = (*xb).name;
+    };
+    if (*xa).kind != (*xb).kind || (*xa).n != (*xb).n || (*xa).flag != (*xb).flag || (*xa).name != (*xb).name { return false; };
+    if (*xa).sizes != (*xb).sizes || (*xa).types != (*xb).types { return false; };
+    if (*xa).kind = TyKind::Forall {
+        let nextA: List<String> = [];
+        let nextB: List<String> = [];
+        for li in 0..size(ltsA) {
+            if li < size(ltsB) {
+                la = &get(*ltsA, li);
+                lb = &get(*ltsB, li);
+                nextA.push(if indexIn(&(*xa).sizes, la) >= 0 { String::new() } else { clone(*la) });
+                nextB.push(if indexIn(&(*xb).sizes, lb) >= 0 { String::new() } else { clone(*lb) });
+            };
+        };
+        naF = size(&(*xa).args);
+        nbF = size(&(*xb).args);
+        if naF != nbF { return false; };
+        for i in 0..naF {
+            if i < nbF && !sameTyAlphaLtsGo(st, get(&(*xa).args, i), get(&(*xb).args, i), &nextA, &nextB, depth - 1) { return false; };
+        };
+        return true;
+    };
+    if (*xa).kind = TyKind::Ref || (*xa).kind = TyKind::MutRef {
+        na = size(&(*xa).args);
+        nb = size(&(*xb).args);
+        if na = 0 || nb = 0 { return na = nb; };
+        if !sameTyAlphaLtsGo(st, get(&(*xa).args, 0), get(&(*xb).args, 0), ltsA, ltsB, depth - 1) { return false; };
+        hasLa = na >= 2;
+        hasLb = nb >= 2;
+        if hasLa && hasLb {
+            return sameTyAlphaLtsGo(st, get(&(*xa).args, 1), get(&(*xb).args, 1), ltsA, ltsB, depth - 1);
+        };
+        if hasLa { return kindOf(st, resolve(st, get(&(*xa).args, 1))) = TyKind::LifetimeScoped; };
+        if hasLb { return kindOf(st, resolve(st, get(&(*xb).args, 1))) = TyKind::LifetimeScoped; };
+        return true;
+    };
+    na2 = size(&(*xa).args);
+    nb2 = size(&(*xb).args);
+    if na2 != nb2 { return false; };
+    for i in 0..na2 {
+        if i < nb2 && !sameTyAlphaLtsGo(st, get(&(*xa).args, i), get(&(*xb).args, i), ltsA, ltsB, depth - 1) { return false; };
+    };
+    return true;
+};
+fn sameQuantBoundAlpha(st: &St, a: &QuantBoundInfo, b: &QuantBoundInfo) -> Bool ~ {
+    if size(&(*a).lts) != size(&(*b).lts) { return false; };
+    if (*a).n != (*b).n || (*a).fnKind != (*b).fnKind { return false; };
+    if size(&(*a).ts) != size(&(*b).ts) { return false; };
+    if size(&(*a).projEqs) != size(&(*b).projEqs) { return false; };
+    if !sameTyAlphaLtsGo(st, (*a).subjTy, (*b).subjTy, &(*a).lts, &(*b).lts, 64) { return false; };
+    for i in 0..size(&(*a).ts) {
+        if i < size(&(*b).ts) && !sameTyAlphaLtsGo(st, get(&(*a).ts, i), get(&(*b).ts, i), &(*a).lts, &(*b).lts, 64) { return false; };
+    };
+    for i in 0..size(&(*a).projEqs) {
+        if i < size(&(*b).projEqs) {
+            pa = &get((*a).projEqs, i);
+            pb = &get((*b).projEqs, i);
+            if !sameTyAlphaLtsGo(st, (*pa).lhs, (*pb).lhs, &(*a).lts, &(*b).lts, 64) { return false; };
+            if !sameTyAlphaLtsGo(st, (*pa).rhs, (*pb).rhs, &(*a).lts, &(*b).lts, 64) { return false; };
+        };
+    };
+    return true;
+};
 fn failIn(st: &mut St, msg: String) -> Int writes(st) ~ {
     if st.status != StatusOk { return 0; };
     st.status = StatusRefused; st.msg = msg;
@@ -1069,6 +1372,18 @@ fn notModelled(st: St, what: String) -> St ~ {
 fn typeError(st: St, what: String) -> St ~ {
     return fail(st, "Type error: ".concatString(what));
 };
+@noinline
+fn typeErrorStr(st: St, msg: Str<'_>) -> St ~ { return typeError(st, msg.toString()); };
+@noinline
+fn cat3S<'a>(a: &String, mid: Str<'a>, b: &String) -> String [{}] [{}] { return catStrings(catSStr(a, mid), b); };
+@noinline
+fn typeError3S<'a>(st: St, a: &String, mid: Str<'a>, b: &String) -> St ~ { return typeError(st, cat3S(a, mid, b)); };
+@noinline
+fn typeErrorStrS<'a>(st: St, a: Str<'a>, b: &String) -> St ~ { return typeError(st, catStrS(a, b)); };
+@noinline
+fn typeErrorSStr<'a>(st: St, a: &String, b: Str<'a>) -> St ~ { return typeError(st, catSStr(a, b)); };
+@noinline
+fn typeErrorCat(st: St, a: &String, b: &String) -> St ~ { return typeError(st, catStrings(a, b)); };
 
 // The first type parameter of a type that keeps a value of it from being cloned, or "": a type parameter is cloned only in a
 // body checked against its bounds, when a bound makes it Clone (or Copy, which is Clone too), so a function without bounds
@@ -3094,7 +3409,12 @@ fn traitDeclaresConst(st: &St, trName: &String, cname: &String, depth: Int) -> B
     tsIdx = st.traitSupers.lookupIndex(trName);
     if tsIdx >= 0 {
         tsRef = st.traitSupers.valueRefAt(tsIdx);
-        for si in 0..size(tsRef) { if si < size(tsRef) && traitDeclaresConst(st, &get(*tsRef, si).name, cname, depth - 1) { return true; }; };
+        for si in 0..size(tsRef) {
+            if si < size(tsRef) {
+                sup = &get(*tsRef, si);
+                if size(&(*sup).lts) = 0 && traitDeclaresConst(st, &(*sup).name, cname, depth - 1) { return true; };
+            };
+        };
     };
     wh = HashMap::lookup(&st.traitWhere, trName, 0 - 1);
     if wh >= 0 {
@@ -3117,9 +3437,12 @@ fn findConstTraitInSuper(st: &St, trName: &String, cname: &String, depth: Int) -
         tsRef = st.traitSupers.valueRefAt(tsIdx);
         for si in 0..size(tsRef) {
             if si < size(tsRef) {
-                sub = findConstTraitInSuper(st, &get(*tsRef, si).name, cname, depth - 1);
-                found = traitLookupMerge(found, sub);
-                if found is TraitLookup::Ambiguous { return TraitLookup::Ambiguous; };
+                sup = &get(*tsRef, si);
+                if size(&(*sup).lts) = 0 {
+                    sub = findConstTraitInSuper(st, &(*sup).name, cname, depth - 1);
+                    found = traitLookupMerge(found, sub);
+                    if found is TraitLookup::Ambiguous { return TraitLookup::Ambiguous; };
+                };
             };
         };
     };
@@ -3206,7 +3529,10 @@ fn traitHasSuperInState(st: &St, trName: &String, target: &String, depth: Int) -
     if sIdx >= 0 {
         sups = st.traitSupers.valueRefAt(sIdx);
         for i in 0..size(*sups) {
-            if i < size(*sups) && traitHasSuperInState(st, &(*(&get(*sups, i))).name, target, depth - 1) { return true; };
+            if i < size(*sups) {
+                sup = &get(*sups, i);
+                if size(&(*sup).lts) = 0 && traitHasSuperInState(st, &(*sup).name, target, depth - 1) { return true; };
+            };
         };
     };
     return false;
@@ -3483,9 +3809,11 @@ fn checkImplConstEqsInState(st: &mut St, iaSpec: &String, iaOwner: &String, cIdx
     return ok;
 };
 fn implBoundsMetInState(st: &mut St, iaSpec: &String, iaOwner: &String, bindNames: &List<String>, bindVals: &List<Int>, sysReg: Int, scopedLt: Int, depth: Int, stack: &List<String>, fuel: Int) -> Bool writes(st) ~ {
-    bIdx = st.implBounds.lookupIndex(StrPair { a: iaSpec.asStr(), b: iaOwner.asStr() });
-    eIdx = st.implProjEqs.lookupIndex(StrPair { a: iaSpec.asStr(), b: iaOwner.asStr() });
-    cIdx = if st.defState.implConstEqs.size() > 0 { st.defState.implConstEqs.lookupIndex(StrPair { a: iaSpec.asStr(), b: iaOwner.asStr() }) } else { 0 - 1 };
+    keyS = StrPair { a: iaSpec.asStr(), b: iaOwner.asStr() };
+    if implHasQuantBounds(st, &keyS) { return false; };
+    bIdx = st.implBounds.lookupIndex(&keyS);
+    eIdx = st.implProjEqs.lookupIndex(&keyS);
+    cIdx = if st.defState.implConstEqs.size() > 0 { st.defState.implConstEqs.lookupIndex(&keyS) } else { 0 - 1 };
     hasB = bIdx >= 0 && size(st.implBounds.valueRefAt(bIdx)) > 0;
     hasE = eIdx >= 0 && size(st.implProjEqs.valueRefAt(eIdx)) > 0;
     hasC = cIdx >= 0;
@@ -3562,7 +3890,8 @@ fn matchAssocConstList(st: &mut St, icIdx: Int, spec: &String, curOwnerC: &Strin
                         m = matchImplAssocArgs(st, &(*iaRefC).args, xArgs, nSTrait, m, sysReg, scopedLt);
                     };
                 };
-                if m.ok && isBlanketC {
+                qKeyC = StrPair { a: (*spec).asStr(), b: (*curOwnerC).asStr() };
+                if m.ok && (isBlanketC || implHasQuantBounds(st, &qKeyC)) {
                     if !implBoundsMetInState(st, spec, curOwnerC, &m.names, &m.vals, sysReg, scopedLt, 8, &emptyStack, 32) {
                         m = PatMatchOut { ok: false, names: m.names, vals: m.vals };
                     };
@@ -3745,7 +4074,12 @@ fn traitDeclaresAssoc(st: &St, trName: &String, assoc: &String, depth: Int) -> B
     tsIdx = st.traitSupers.lookupIndex(trName);
     if tsIdx >= 0 {
         tsRef = st.traitSupers.valueRefAt(tsIdx);
-        for si in 0..size(tsRef) { if si < size(tsRef) && traitDeclaresAssoc(st, &get(*tsRef, si).name, assoc, depth - 1) { return true; }; };
+        for si in 0..size(tsRef) {
+            if si < size(tsRef) {
+                sup = &get(*tsRef, si);
+                if size(&(*sup).lts) = 0 && traitDeclaresAssoc(st, &(*sup).name, assoc, depth - 1) { return true; };
+            };
+        };
     };
     wh = HashMap::lookup(&st.traitWhere, trName, 0 - 1);
     if wh >= 0 {
@@ -3768,9 +4102,12 @@ fn findAssocTraitInSuper(st: &St, trName: &String, assoc: &String, depth: Int) -
         tsRef = st.traitSupers.valueRefAt(tsIdx);
         for si in 0..size(tsRef) {
             if si < size(tsRef) {
-                sub = findAssocTraitInSuper(st, &get(*tsRef, si).name, assoc, depth - 1);
-                found = traitLookupMerge(found, sub);
-                if found is TraitLookup::Ambiguous { return TraitLookup::Ambiguous; };
+                sup = &get(*tsRef, si);
+                if size(&(*sup).lts) = 0 {
+                    sub = findAssocTraitInSuper(st, &(*sup).name, assoc, depth - 1);
+                    found = traitLookupMerge(found, sub);
+                    if found is TraitLookup::Ambiguous { return TraitLookup::Ambiguous; };
+                };
             };
         };
     };
@@ -4094,7 +4431,8 @@ fn findMatchingImplAssoc(st: &mut St, iatSpec: &String, iatOwner: &String, assoc
                         m = matchImplAssocArgs(st, &(*iaRefN).args, projArgs, nTrait, m, sysReg, scopedLt);
                     };
                 };
-                if m.ok && isBlanketOwner {
+                qKeyIat = StrPair { a: iatSpec.asStr(), b: iatOwner.asStr() };
+                if m.ok && (isBlanketOwner || implHasQuantBounds(st, &qKeyIat)) {
                     if !implBoundsMetInState(st, iatSpec, iatOwner, &m.names, &m.vals, sysReg, scopedLt, 8, stack, fuel) {
                         m = PatMatchOut { ok: false, names: m.names, vals: m.vals };
                     };
