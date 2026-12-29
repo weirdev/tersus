@@ -48,12 +48,16 @@ import mir::encode::analysis {
     swapRefRootTok, writeReach
 };
 import mir::encode::calls {
+    assumeReturnIntBounds,
+    checkProofArgBounds,
+    markStored,
     proofCallFnAdmitted,
     proofCalleeAdmitted,
     proofFnInfoPure,
     proofSingleCalleePure,
     resolveEnvCallee,
-    resolveProofCalleeName
+    resolveProofCalleeName,
+    resolveProofFnIndex
 };
 import mir::encode::checks { localTypeOf };
 import mir::encode::composites { TypedSteps, typeSteps };
@@ -251,10 +255,10 @@ fn exprProofCallFactsFor(penv: &ProgramEnv, callee: &String, fnInfo: &FnInfo, re
     realSp = 0;
     for sp in &fnInfo.sizeParams {
         if !(size(&sp.bytes) > 0 && (get(&sp.bytes, 0) = toByte(64) || get(&sp.bytes, 0) = toByte(39))) {
-            realSp = realSp + 1;
+            realSp = realSp +| 1;
         };
     };
-    paramCount = size(&fnInfo.params) - realSp;
+    paramCount = size(&fnInfo.params) -| realSp;
     bindCount = if size(refs) = size(&fnInfo.params) { size(&fnInfo.params) } else { paramCount };
     if (paramCount != size(refs) && size(&fnInfo.params) != size(refs)) || paramCount < 0 || bindCount < 0 {
         return factsResult(false, extra, [], state);
@@ -284,8 +288,21 @@ fn exprProofCallFactsFor(penv: &ProgramEnv, callee: &String, fnInfo: &FnInfo, re
     };
     env = remapProofCallEnv(penv, &fnInfo.env, &bindings, resultLocal);
     savedDepth = state.inlineDepth;
-    deeper = withInlineDepth(state, savedDepth + 1);
-    required = functionContractWithDefs(penv, fnInfo.requiresNode, false, RuleState { ok: true, extra: extra, steps: tagSteps, state: deeper, env: clone(env), nextLocal: 0 });
+    deeper = withInlineDepth(state, savedDepth +| 1);
+    let rangeSteps: List<EncStep> = tagSteps;
+    for i in 0..bindCount {
+        if i < size(refs) && i < size(&fnInfo.params) {
+            lt = localTypeOf(fnInfo, get(&fnInfo.params, i));
+            if lt is Option::Some {
+                pt = (lt as Option::Some).value;
+                chk = checkProofArgBounds(penv, &pt, get(refs, i), rangeSteps, deeper);
+                if !chk.ok { return factsResult(false, extra, [], withInlineDepth(chk.state, savedDepth)); };
+                rangeSteps = chk.steps;
+                deeper = chk.state;
+            };
+        };
+    };
+    required = functionContractWithDefs(penv, fnInfo.requiresNode, false, RuleState { ok: true, extra: extra, steps: rangeSteps, state: deeper, env: clone(env), nextLocal: 0 });
     reqRs = required.ruleState;
     if !reqRs.ok {
         return factsResult(false, reqRs.extra, reqRs.steps, withInlineDepth(reqRs.state, savedDepth));
@@ -297,8 +314,16 @@ fn exprProofCallFactsFor(penv: &ProgramEnv, callee: &String, fnInfo: &FnInfo, re
     if omitPost {
         return factsResult(true, reqRs.extra, reqRs.steps, withInlineDepth(reqRs.state, savedDepth));
     };
-    savedEns = mem::replace(&mut reqRs.state.inCalleeEnsures, true);
-    promised = calleeEnsuresContractWithDefs(penv, &required.defs, fnInfo.ensuresNode, RuleState { ok: true, extra: reqRs.extra, steps: reqRs.steps, state: reqRs.state, env: env, nextLocal: 0 });
+    withRet = if reqRs.state.symbols.skipIntRangeChecks {
+        StepsResult { ok: true, steps: reqRs.steps, state: reqRs.state }
+    } else {
+        assumeReturnIntBounds(penv, fnInfo, resultLocal, reqRs.steps, markStored(reqRs.state, resultLocal))
+    };
+    if !withRet.ok {
+        return factsResult(false, reqRs.extra, [], withInlineDepth(withRet.state, savedDepth));
+    };
+    savedEns = mem::replace(&mut withRet.state.inCalleeEnsures, true);
+    promised = calleeEnsuresContractWithDefs(penv, &required.defs, fnInfo.ensuresNode, RuleState { ok: true, extra: reqRs.extra, steps: withRet.steps, state: withRet.state, env: env, nextLocal: 0 });
     promRs = promised.ruleState;
     dEns = mem::replace(&mut promRs.state.inCalleeEnsures, savedEns);
     if !promRs.ok {
@@ -524,7 +549,7 @@ fn exprOperand(penv: &ProgramEnv, env: &SplitEnv, id: Int, extra: List<AstNode>,
         if !((*node) is AstNode::Expression) { return unmodeledExpr(extra, state); };
         return exprOperandExpr(penv, env, &(((*node) as AstNode::Expression).value), extra, state);
     };
-    ei = id - bn;
+    ei = if id >= bn { id - bn } else { 0 - 1 };
     if ei < 0 || ei >= size(&extra) || !(get(&extra, ei) is AstNode::Expression) { return unmodeledExpr(extra, state); };
     expr = clone((get(&extra, ei) as AstNode::Expression).value);
     return exprOperandExpr(penv, env, &expr, extra, state);
@@ -676,9 +701,9 @@ fn guardSuccessors(term: &List<Token>) -> List<Int> ~ {
         if to is Option::Some { return [(to as Option::Some).value]; };
     } else if wordIs(term, 0, "switch") {
         end = operandEnd(term, 1);
-        if end + 2 = size(term) {
+        if end +| 2 = size(term) {
             yes = integerAt(term, end);
-            no = integerAt(term, end + 1);
+            no = integerAt(term, end +| 1);
             if yes is Option::Some && no is Option::Some {
                 return [(yes as Option::Some).value, (no as Option::Some).value];
             };
@@ -754,7 +779,7 @@ fn analyzeLoopConditionCfg(graph: &LoopGuardGraph, spec: &LoopInfo, loopReg: &Ha
                 if graph.headers.contains(&v) { return badCondCfg(); };
                 if seen.insert(v) { nodes.push(v); work.push(v); };
                 count = incoming.lookup(&v, 0);
-                incoming.insert(v, count + 1);
+                incoming.insert(v, count +| 1);
             };
         };
     };
@@ -781,7 +806,7 @@ fn analyzeLoopConditionCfg(graph: &LoopGuardGraph, spec: &LoopInfo, loopReg: &Ha
     while size(&ready) > 0 ~ {
         (nextReady, u) = listPopValue(ready);
         ready = nextReady;
-        visited = visited + 1;
+        visited = visited +| 1;
         pos = graph.blocks.lookupIndex(&u);
         if pos < 0 { return badCondCfg(); };
         blk = graph.blocks.valueRefAt(pos);
@@ -792,7 +817,7 @@ fn analyzeLoopConditionCfg(graph: &LoopGuardGraph, spec: &LoopInfo, loopReg: &Ha
             if seen.contains(&v) {
                 rem = incoming.lookup(&v, 0);
                 if rem = 1 { ready.push(v); };
-                incoming.insert(v, rem - 1);
+                incoming.insert(v, rem -| 1);
             };
         };
     };
@@ -1013,7 +1038,7 @@ fn expandOneClause(penv: &ProgramEnv, env: &SplitEnv, clauseId: Int, acc: Expand
         if !((*node) is AstNode::Validation) { return ExpandAcc { ok: false, extra: accExtra, subst: accSubst, clauses: accClauses }; };
         return expandOneClauseVal(penv, env, clauseId, &(((*node) as AstNode::Validation).value), accExtra, accSubst, accClauses);
     };
-    ei = clauseId - bn;
+    ei = if clauseId >= bn { clauseId - bn } else { 0 - 1 };
     if ei < 0 || ei >= size(&accExtra) || !(get(&accExtra, ei) is AstNode::Validation) {
         return ExpandAcc { ok: false, extra: accExtra, subst: accSubst, clauses: accClauses };
     };

@@ -4,6 +4,7 @@ import data::validator::validator {
     ConstantKind,
     EqualityFact,
     OrderFact,
+    ValInt,
     ValidatorBuiltin,
     ValidatorContext,
     ValidatorFn,
@@ -38,7 +39,14 @@ import validation::linear {
     linearEntailsIn,
     linearEntailsInCached
 };
-import validation::model { ContextAnalysis, GetFact, IntegerLookup, RelationFact, ValidatorGoal };
+import validation::model {
+    ContextAnalysis,
+    GetFact,
+    IntegerLookup,
+    RelationFact,
+    UnionFind,
+    ValidatorGoal
+};
 import validation::relations {
     closedDisequality,
     containsValue,
@@ -47,7 +55,8 @@ import validation::relations {
     intAt,
     leastClasses,
     sameFnIn,
-    sameIn
+    sameIn,
+    ufFind
 };
 import validation::sequenceFacts {
     finiteGetEqual,
@@ -59,7 +68,24 @@ import validation::sequenceFacts {
     modIsSelf,
     setGetEqual
 };
-import validation::valint { viEq, viIsNeg, viIsZero, viLe, viLt, viZero };
+import validation::valint {
+    viAdd,
+    viAsSmall,
+    viEq,
+    viFloorDiv,
+    viGt,
+    viIsNeg,
+    viIsPos,
+    viIsSmall,
+    viIsZero,
+    viLe,
+    viLt,
+    viMul,
+    viOne,
+    viSmall,
+    viSub,
+    viZero
+};
 
 // Two values of the same constructor with a pair of arguments that are
 // known to differ are themselves different: constructors are free.
@@ -528,7 +554,8 @@ fn entailsGoalAnalyzedCached(context: &ValidatorContext, analysis: &ContextAnaly
             };
         };
         if hasDifferenceIn(analysis.classes, analysis.differences, g.left, g.right, -1) { return true; };
-        return linearEntailsInCached(lc, context, analysis.classes, g.left, g.right, -1);
+        if linearEntailsInCached(lc, context, analysis.classes, g.left, g.right, -1) { return true; };
+        return intervalEntailsOrder(context, analysis, g.left, g.right, true);
     };
     if goal is ValidatorGoal::AtMost {
         g = goal as ValidatorGoal::AtMost;
@@ -540,7 +567,8 @@ fn entailsGoalAnalyzedCached(context: &ValidatorContext, analysis: &ContextAnaly
             };
         };
         if hasDifferenceIn(analysis.classes, analysis.differences, g.left, g.right, 0) { return true; };
-        return linearEntailsInCached(lc, context, analysis.classes, g.left, g.right, 0);
+        if linearEntailsInCached(lc, context, analysis.classes, g.left, g.right, 0) { return true; };
+        return intervalEntailsOrder(context, analysis, g.left, g.right, false);
     };
     if goal is ValidatorGoal::Difference {
         g = goal as ValidatorGoal::Difference;
@@ -652,6 +680,308 @@ fn entailsAnyWith(context: &ValidatorContext, semantic: &List<EqualityFact>, cla
         g = get(goals, gPosition);
         if recognizedGoal(g) {
             if entailsGoalAnalyzedCached(derived, derivedAnalysis, &mut derivedLin, g) { return true; };
+        };
+    };
+    return false;
+};
+
+struct IntervalBounds {
+    hasLo: Bool,
+    lo: ValInt,
+    hasHi: Bool,
+    hi: ValInt,
+};
+impl Clone for IntervalBounds { };
+
+fn tightenLo(b: IntervalBounds, cand: ValInt) -> IntervalBounds {
+    if !b.hasLo || viGt(&cand, &b.lo) {
+        return IntervalBounds { hasLo: true, lo: cand, hasHi: b.hasHi, hi: b.hi };
+    };
+    return b;
+};
+
+fn tightenHi(b: IntervalBounds, cand: ValInt) -> IntervalBounds {
+    if !b.hasHi || viLt(&cand, &b.hi) {
+        return IntervalBounds { hasLo: b.hasLo, lo: b.lo, hasHi: true, hi: cand };
+    };
+    return b;
+};
+
+fn tighten4(b: IntervalBounds, v1: ValInt, v2: ValInt, v3: ValInt, v4: ValInt) -> IntervalBounds {
+    lo = clone(v1);
+    if viLt(&v2, &lo) { lo = clone(v2); };
+    if viLt(&v3, &lo) { lo = clone(v3); };
+    if viLt(&v4, &lo) { lo = clone(v4); };
+    hi = v1;
+    if viGt(&v2, &hi) { hi = v2; };
+    if viGt(&v3, &hi) { hi = v3; };
+    if viGt(&v4, &hi) { hi = v4; };
+    return tightenHi(tightenLo(b, lo), hi);
+};
+
+struct OrderClosureSets {
+    pub fwdWeak: HashSet<Int>,
+    pub fwdStrict: HashSet<Int>,
+    pub bwdWeak: HashSet<Int>,
+    pub bwdStrict: HashSet<Int>,
+};
+
+fn orderClosureFor(classes: &HashMap<Int, Int>, orders: &List<OrderFact>, tr: Int) -> OrderClosureSets {
+    n = size(orders);
+    fwdW = HashSet::withCapacity(16);
+    fwdS = HashSet::withCapacity(8);
+    bwdW = HashSet::withCapacity(16);
+    bwdS = HashSet::withCapacity(8);
+    fwdW.insert(tr);
+    bwdW.insert(tr);
+    if n = 0 {
+        return OrderClosureSets { fwdWeak: fwdW, fwdStrict: fwdS, bwdWeak: bwdW, bwdStrict: bwdS };
+    };
+    sm = List::withCapacity(n);
+    gr = List::withCapacity(n);
+    for oi in 0..n {
+        o = get(orders, oi);
+        sm.push(ufFind(classes, o.smaller));
+        gr.push(ufFind(classes, o.greater));
+    };
+    maxRounds = n +| 2;
+    if maxRounds < 0 { maxRounds = 0; };
+    round = 0;
+    changed = true;
+    while changed && round < maxRounds
+        [{ affirm round >= 0; affirm round <= maxRounds; }]
+        shrinks maxRounds - round
+    {
+        changed = false;
+        for oi in 0..n {
+            s = get(&sm, oi);
+            g = get(&gr, oi);
+            st = get(orders, oi).strict;
+            if fwdW.contains(&s) {
+                if fwdW.insert(g) { changed = true; };
+                if (st || fwdS.contains(&s)) && fwdS.insert(g) { changed = true; };
+            };
+            if bwdW.contains(&g) {
+                if bwdW.insert(s) { changed = true; };
+                if (st || bwdS.contains(&g)) && bwdS.insert(s) { changed = true; };
+            };
+        };
+        round = round + 1;
+    };
+    return OrderClosureSets { fwdWeak: fwdW, fwdStrict: fwdS, bwdWeak: bwdW, bwdStrict: bwdS };
+};
+
+fn intervalBoundsOf(
+    context: &ValidatorContext,
+    analysis: &ContextAnalysis,
+    constVals: &HashMap<Int, ValInt>,
+    term: Int,
+    depth: Int
+) -> IntervalBounds
+    [{ affirm depth >= 0; }]
+    [{}]
+    shrinks depth
+{
+    tr = ufFind(&analysis.classes, term);
+    ci0 = constVals.lookupIndex(&tr);
+    if ci0 >= 0 {
+        cv0 = constVals.valueRefAt(ci0);
+        return IntervalBounds { hasLo: true, lo: clone(*cv0), hasHi: true, hi: clone(*cv0) };
+    };
+    one = viOne();
+    b = IntervalBounds { hasLo: false, lo: viZero(), hasHi: false, hi: viZero() };
+    oc = orderClosureFor(&analysis.classes, &analysis.orders, tr);
+    for cPos in 0..size(&context.constants) {
+        c = get(&context.constants, cPos);
+        if c.kind is ConstantKind::IntConst {
+            cr = ufFind(&analysis.classes, c.id);
+            if oc.bwdStrict.contains(&cr) {
+                b = tightenLo(b, viAdd(&c.value, &one));
+            } else if oc.bwdWeak.contains(&cr) {
+                b = tightenLo(b, clone(c.value));
+            };
+            if oc.fwdStrict.contains(&cr) {
+                b = tightenHi(b, viSub(&c.value, &one));
+            } else if oc.fwdWeak.contains(&cr) {
+                b = tightenHi(b, clone(c.value));
+            };
+        };
+    };
+    for dPos in 0..size(&analysis.differences) {
+        d = get(&analysis.differences, dPos);
+        lr = ufFind(&analysis.classes, d.left);
+        rr = ufFind(&analysis.classes, d.right);
+        if lr = tr {
+            ri = constVals.lookupIndex(&rr);
+            if ri >= 0 {
+                b = tightenHi(b, viAdd(constVals.valueRefAt(ri), &d.bound));
+            };
+        } else if rr = tr {
+            li = constVals.lookupIndex(&lr);
+            if li >= 0 {
+                b = tightenLo(b, viSub(constVals.valueRefAt(li), &d.bound));
+            };
+        };
+    };
+    for aPos in 0..size(&context.applications) {
+        app = get(&context.applications, aPos);
+        if isBuiltinFn(app.function, ValidatorBuiltin::Size) && size(&app.arguments) = 1 {
+            ar = ufFind(&analysis.classes, app.id);
+            if ar = tr {
+                b = tightenHi(tightenLo(b, viZero()), viSmall(281474976710656));
+            } else if oc.fwdWeak.contains(&ar) {
+                cap = if oc.fwdStrict.contains(&ar) { 281474976710655 } else { 281474976710656 };
+                b = tightenHi(b, viSmall(cap));
+            };
+        };
+    };
+    if depth <= 0 { return b; };
+    for aPos in 0..size(&context.applications) {
+        app = get(&context.applications, aPos);
+        ar = ufFind(&analysis.classes, app.id);
+        sameApp = ar = tr;
+        if size(&app.arguments) = 2 && (sameApp || (isBuiltinFn(app.function, ValidatorBuiltin::Sub) && oc.fwdWeak.contains(&ar))) {
+            strictApp = !sameApp && oc.fwdStrict.contains(&ar);
+            if isBuiltinFn(app.function, ValidatorBuiltin::Add) || isBuiltinFn(app.function, ValidatorBuiltin::Sub) || isBuiltinFn(app.function, ValidatorBuiltin::Mul) || isBuiltinFn(app.function, ValidatorBuiltin::Div) || isBuiltinFn(app.function, ValidatorBuiltin::Mod) || isBuiltinFn(app.function, ValidatorBuiltin::BitAnd) {
+                a0r = ufFind(&analysis.classes, get(&app.arguments, 0));
+                a1r = ufFind(&analysis.classes, get(&app.arguments, 1));
+                if !(sameApp && (a0r = tr || a1r = tr)) {
+                    ba = intervalBoundsOf(context, analysis, constVals, a0r, depth - 1);
+                    bb = intervalBoundsOf(context, analysis, constVals, a1r, depth - 1);
+                    if !sameApp {
+                        if isBuiltinFn(app.function, ValidatorBuiltin::Sub) && ba.hasHi && bb.hasLo {
+                            diffHi = viSub(&ba.hi, &bb.lo);
+                            cand = if strictApp { viSub(&diffHi, &one) } else { diffHi };
+                            b = tightenHi(b, cand);
+                        };
+                    } else if isBuiltinFn(app.function, ValidatorBuiltin::Add) {
+                        if ba.hasLo && bb.hasLo { b = tightenLo(b, viAdd(&ba.lo, &bb.lo)); };
+                        if ba.hasHi && bb.hasHi { b = tightenHi(b, viAdd(&ba.hi, &bb.hi)); };
+                    } else if isBuiltinFn(app.function, ValidatorBuiltin::Sub) {
+                        if ba.hasLo && bb.hasHi { b = tightenLo(b, viSub(&ba.lo, &bb.hi)); };
+                        if ba.hasHi && bb.hasLo { b = tightenHi(b, viSub(&ba.hi, &bb.lo)); };
+                    } else if isBuiltinFn(app.function, ValidatorBuiltin::Mul) {
+                        if ba.hasLo && ba.hasHi && bb.hasLo && bb.hasHi {
+                            b = tighten4(b, viMul(&ba.lo, &bb.lo), viMul(&ba.lo, &bb.hi), viMul(&ba.hi, &bb.lo), viMul(&ba.hi, &bb.hi));
+                        };
+                    } else if isBuiltinFn(app.function, ValidatorBuiltin::Div) {
+                        if ba.hasLo && ba.hasHi {
+                            if bb.hasLo && bb.hasHi && (viIsPos(&bb.lo) || viIsNeg(&bb.hi)) {
+                                b = tighten4(b, viFloorDiv(&ba.lo, &bb.lo), viFloorDiv(&ba.lo, &bb.hi), viFloorDiv(&ba.hi, &bb.lo), viFloorDiv(&ba.hi, &bb.hi));
+                            } else {
+                                bArg = get(&app.arguments, 1);
+                                zeroKnown = false;
+                                notNegOne = false;
+                                for cPos2 in 0..size(&context.constants) {
+                                    c2 = get(&context.constants, cPos2);
+                                    if (c2.kind is ConstantKind::IntConst) && viIsSmall(&c2.value) {
+                                        sv2 = viAsSmall(&c2.value);
+                                        if (sv2 = 0 || sv2 = -1) && (hasDifferenceIn(&analysis.classes, &analysis.differences, bArg, c2.id, -1) || hasDifferenceIn(&analysis.classes, &analysis.differences, c2.id, bArg, -1) || closedDisequality(&analysis.classes, &analysis.orders, &context.different, bArg, c2.id)) {
+                                            if sv2 = 0 { zeroKnown = true; } else { notNegOne = true; };
+                                        };
+                                    };
+                                };
+                                if zeroKnown {
+                                    z0 = viZero();
+                                    neg2 = viSmall(-2);
+                                    negHiA = viSub(&z0, &ba.hi);
+                                    minQ = if viLt(&negHiA, &ba.lo) { negHiA } else { clone(ba.lo) };
+                                    hiNegSide = if notNegOne { viFloorDiv(&ba.lo, &neg2) } else { viSub(&z0, &ba.lo) };
+                                    maxQ = if viGt(&hiNegSide, &ba.hi) { hiNegSide } else { clone(ba.hi) };
+                                    b = tightenHi(tightenLo(b, minQ), maxQ);
+                                };
+                            };
+                        };
+                    } else if isBuiltinFn(app.function, ValidatorBuiltin::Mod) {
+                        if bb.hasLo && bb.hasHi {
+                            if viIsPos(&bb.lo) {
+                                b = tightenHi(tightenLo(b, viZero()), viSub(&bb.hi, &one));
+                            } else if viIsNeg(&bb.hi) {
+                                b = tightenHi(tightenLo(b, viAdd(&bb.lo, &one)), viZero());
+                            } else {
+                                b = tightenHi(tightenLo(b, clone(bb.lo)), clone(bb.hi));
+                            };
+                        };
+                    } else if isBuiltinFn(app.function, ValidatorBuiltin::BitAnd) {
+                        if ba.hasLo && !viIsNeg(&ba.lo) && ba.hasHi {
+                            b = tightenHi(tightenLo(b, viZero()), clone(ba.hi));
+                        };
+                        if bb.hasLo && !viIsNeg(&bb.lo) && bb.hasHi {
+                            b = tightenHi(tightenLo(b, viZero()), clone(bb.hi));
+                        };
+                    };
+                };
+            };
+        };
+    };
+    for oPos in 0..size(&analysis.orders) {
+        ord = get(&analysis.orders, oPos);
+        sr = ufFind(&analysis.classes, ord.smaller);
+        gr = ufFind(&analysis.classes, ord.greater);
+        if sr = tr && gr != tr {
+            if constVals.lookupIndex(&gr) < 0 {
+                bg = intervalBoundsOf(context, analysis, constVals, gr, depth - 1);
+                if bg.hasHi {
+                    cand = if ord.strict { viSub(&bg.hi, &one) } else { bg.hi };
+                    b = tightenHi(b, cand);
+                };
+            };
+        } else if gr = tr && sr != tr {
+            if constVals.lookupIndex(&sr) < 0 {
+                bs = intervalBoundsOf(context, analysis, constVals, sr, depth - 1);
+                if bs.hasLo {
+                    cand = if ord.strict { viAdd(&bs.lo, &one) } else { bs.lo };
+                    b = tightenLo(b, cand);
+                };
+            };
+        };
+    };
+    if (b.hasLo || b.hasHi) && size(&context.different) > 0 {
+        for cPos3 in 0..size(&context.constants) {
+            c3 = get(&context.constants, cPos3);
+            if c3.kind is ConstantKind::IntConst {
+                if b.hasLo && viEq(&c3.value, &b.lo) && closedDisequality(&analysis.classes, &analysis.orders, &context.different, term, c3.id) {
+                    b = tightenLo(b, viAdd(&b.lo, &one));
+                };
+                if b.hasHi && viEq(&c3.value, &b.hi) && closedDisequality(&analysis.classes, &analysis.orders, &context.different, term, c3.id) {
+                    b = tightenHi(b, viSub(&b.hi, &one));
+                };
+            };
+        };
+    };
+    return b;
+};
+
+fn intervalEntailsOrder(context: &ValidatorContext, analysis: &ContextAnalysis, left: Int, right: Int, strict: Bool) -> Bool {
+    lv = integerValueIn(&analysis.classes, &context.constants, left);
+    rv = integerValueIn(&analysis.classes, &context.constants, right);
+    hasLv = lv is IntegerLookup::Found;
+    hasRv = rv is IntegerLookup::Found;
+    if !hasLv && !hasRv { return false; };
+    constVals = HashMap::withCapacity(size(&context.constants));
+    for cPos in 0..size(&context.constants) {
+        c = get(&context.constants, cPos);
+        if c.kind is ConstantKind::IntConst {
+            constVals.insertIfAbsent(ufFind(&analysis.classes, c.id), clone(c.value));
+        };
+    };
+    bl = if lv is IntegerLookup::Found {
+        v = (lv as IntegerLookup::Found).value;
+        IntervalBounds { hasLo: true, lo: clone(v), hasHi: true, hi: v }
+    } else {
+        intervalBoundsOf(context, analysis, &constVals, left, 3)
+    };
+    br = if rv is IntegerLookup::Found {
+        v = (rv as IntegerLookup::Found).value;
+        IntervalBounds { hasLo: true, lo: clone(v), hasHi: true, hi: v }
+    } else {
+        intervalBoundsOf(context, analysis, &constVals, right, 3)
+    };
+    if bl.hasHi && br.hasLo {
+        if strict {
+            if viLt(&bl.hi, &br.lo) { return true; };
+        } else {
+            if viLe(&bl.hi, &br.lo) { return true; };
         };
     };
     return false;

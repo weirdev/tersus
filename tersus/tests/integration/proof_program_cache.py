@@ -87,9 +87,9 @@ def ordinary_program(total, seed, refuse=None):
             lines.append(f'fn f{i}(x: Int) -> Int [{{ }}] [{{ affirm return > 0; }}] {{ return x; }};')
         else:
             n = seed + i
-            lines.append(f'fn f{i}(x: Int) -> Int [{{ }}] [{{ affirm return = x + {n + 3}; }}] '
+            lines.append(f'fn f{i}(x: Int) -> Int [{{ affirm x >= -1000000; affirm x <= 1000000; }}] [{{ affirm return = x + {n + 3}; }}] '
                          f'{{ a = x + {n}; b = a + 1; return b + 2; }};')
-    result = ' + '.join(f'f{i}(1)' for i in range(total - 1))
+    result = ' +| '.join(f'f{i}(1)' for i in range(total - 1))
     return '\n'.join([*lines, f'return {result};', ''])
 
 

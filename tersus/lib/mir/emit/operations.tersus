@@ -112,24 +112,6 @@ import mir::emit::values {
 import mir::reader::reader { Constant, Operand, Rvalue, Statement, Function, noOperand };
 import mir::support::support { noStrings, showInt, sizedArray, isAggregate };
 
-// Goes to the overflow block when the flag is set, and carries on in a new block otherwise
-fn stopOn(g: &mut Gen, flag: &String) -> Int writes(g) [{}] [{}] {
-    next = freshLabel(g, "ok");
-    d0 = emit(g, "br i1 ".thenString(flag).concatStr(", label %overflow, label %").then(&next));
-    d1 = label(g, next);
-    (*g).hasOverflow = true;
-    return 0;
-};
-
-// Arithmetic that stops the program when the result does not fit in an Int
-fn checked<'a>(g: &mut Gen, name: Str<'a>, x: &String, y: &String) -> String writes(g) [{}] [{}] {
-    result = ins(g, "o", "call {i64, i1} @llvm.".concat(name).concatStr(".with.overflow.i64(i64 ").then(x).concatStr(", i64 ").then(y).concatStr(")"));
-    value = ins(g, "r", "extractvalue {i64, i1} ".thenString(&result).concatStr(", 0"));
-    overflowed = ins(g, "f", "extractvalue {i64, i1} ".thenString(&result).concatStr(", 1"));
-    ds = stopOn(g, &overflowed);
-    return value;
-};
-
 // Whether a remainder and the divisor have opposite signs and the remainder is not 0, which is when truncating and rounding down differ
 fn roundsTheOtherWay<'a>(g: &mut Gen, dt: Str<'a>, r: &String, divisor: &String) -> String writes(g)
     [{}]
@@ -147,9 +129,6 @@ fn predicate(op: MirBinOp, signed: Bool) -> Str<'static> [{}] [{}] {
     if op is MirBinOp::Gt { return if signed { "sgt" } else { "ugt" }; };
     if op is MirBinOp::LtEq { return if signed { "sle" } else { "ule" }; };
     return if signed { "sge" } else { "uge" };
-};
-fn intMin() -> Str<'static> [{}] [{}] {
-    return "-9223372036854775808";
 };
 
 // A value as the word the runtime takes: an Int/64-bit int as it is, narrower ints sign/zero-extended to i64, a Bool as 0 or 1, a Box as its address
@@ -173,16 +152,10 @@ fn binary(g: &mut Gen, cx: &Ctx, op: MirBinOp, ty: &Type, x: &String, y: &String
         return floatBinary(g, op, (fkOpt as Option::Some).value, x, y);
     };
     ikOpt = intKindOf(ty);
-    isNonI64 = false;
-    signed = true;
-    dt = "i64";
     if ikOpt is Option::Some {
         dk = (ikOpt as Option::Some).value;
         signed = intKindSigned(dk);
         dt = intKindLlvmType(dk);
-        if !(dk is IntKind::I64) { isNonI64 = true; };
-    };
-    if isNonI64 {
         flag = if signed { "nsw" } else { "nuw" };
         if op is MirBinOp::Add || op is MirBinOp::AddNsw {
             return ins(g, "r", "add ".concat(flag).concatStr(" ").concatStr(dt).concatStr(" ").then(x).concatStr(", ").then(y));
@@ -194,7 +167,7 @@ fn binary(g: &mut Gen, cx: &Ctx, op: MirBinOp, ty: &Type, x: &String, y: &String
             return ins(g, "r", "mul ".concat(flag).concatStr(" ").concatStr(dt).concatStr(" ").then(x).concatStr(", ").then(y));
         };
         if op is MirBinOp::Div || op is MirBinOp::UDiv {
-            if !signed {
+            if !signed || op is MirBinOp::UDiv {
                 return ins(g, "q", "udiv ".concat(dt).concatStr(" ").then(x).concatStr(", ").then(y));
             };
             // Validator proved y != 0 and !(x = MIN && y = -1), so sdiv/srem cannot trap.
@@ -205,7 +178,7 @@ fn binary(g: &mut Gen, cx: &Ctx, op: MirBinOp, ty: &Type, x: &String, y: &String
             return ins(g, "q", "select i1 ".thenString(&adjust).concatStr(", ").concatStr(dt).concatStr(" ").then(&lower).concatStr(", ").concatStr(dt).concatStr(" ").then(&q));
         };
         if op is MirBinOp::Mod || op is MirBinOp::URem {
-            if !signed {
+            if !signed || op is MirBinOp::URem {
                 return ins(g, "r", "urem ".concat(dt).concatStr(" ").then(x).concatStr(", ").then(y));
             };
             isMinusOne = ins(g, "c", "icmp eq ".concat(dt).concatStr(" ").then(y).concatStr(", -1"));
@@ -217,39 +190,8 @@ fn binary(g: &mut Gen, cx: &Ctx, op: MirBinOp, ty: &Type, x: &String, y: &String
         };
         return ins(g, "c", "icmp ".concat(predicate(op, signed)).concatStr(" ").concatStr(dt).concatStr(" ").then(x).concatStr(", ").then(y));
     };
-    if op is MirBinOp::Add { return checked(g, "sadd", x, y); };
-    if op is MirBinOp::Sub { return checked(g, "ssub", x, y); };
-    if op is MirBinOp::Mul { return checked(g, "smul", x, y); };
-    if op is MirBinOp::AddNsw { return ins(g, "r", "add nsw i64 ".thenString(x).concatStr(", ").then(y)); };
-    if op is MirBinOp::SubNsw { return ins(g, "r", "sub nsw i64 ".thenString(x).concatStr(", ").then(y)); };
-    if op is MirBinOp::MulNsw { return ins(g, "r", "mul nsw i64 ".thenString(x).concatStr(", ").then(y)); };
-    if op is MirBinOp::UDiv { return ins(g, "q", "udiv i64 ".thenString(x).concatStr(", ").then(y)); };
-    if op is MirBinOp::URem { return ins(g, "r", "urem i64 ".thenString(x).concatStr(", ").then(y)); };
-    if op is MirBinOp::Div {
-        // the one quotient that does not fit, which sdiv does not define
-        isMin = ins(g, "c", "icmp eq i64 ".thenString(x).concatStr(", ").concatStr(intMin()));
-        isMinusOne = ins(g, "c", "icmp eq i64 ".thenString(y).concatStr(", -1"));
-        overflows = ins(g, "c", "and i1 ".thenString(&isMin).concatStr(", ").then(&isMinusOne));
-        ds = stopOn(g, &overflows);
-        // sdiv rounds toward 0 and `/` rounds down
-        q = ins(g, "q", "sdiv i64 ".thenString(x).concatStr(", ").then(y));
-        r = ins(g, "r", "srem i64 ".thenString(x).concatStr(", ").then(y));
-        adjust = roundsTheOtherWay(g, "i64", &r, y);
-        lower = ins(g, "q", "sub i64 ".thenString(&q).concatStr(", 1"));
-        return ins(g, "q", "select i1 ".thenString(&adjust).concatStr(", i64 ").then(&lower).concatStr(", i64 ").then(&q));
-    };
-    if op is MirBinOp::Mod {
-        // x % -1 is 0, and srem does not define it for the smallest Int
-        isMinusOne = ins(g, "c", "icmp eq i64 ".thenString(y).concatStr(", -1"));
-        divisor = ins(g, "d", "select i1 ".thenString(&isMinusOne).concatStr(", i64 1, i64 ").then(y));
-        r = ins(g, "r", "srem i64 ".thenString(x).concatStr(", ").then(&divisor));
-        // srem takes the sign of the dividend and `%` the sign of the divisor
-        adjust = roundsTheOtherWay(g, "i64", &r, y);
-        shifted = ins(g, "r", "add i64 ".thenString(&r).concatStr(", ").then(y));
-        return ins(g, "r", "select i1 ".thenString(&adjust).concatStr(", i64 ").then(&shifted).concatStr(", i64 ").then(&r));
-    };
     t = typeText(g, ty);
-    return ins(g, "c", "icmp ".concat(predicate(op, signed)).concatStr(" ").then(&t).concatStr(" ").then(x).concatStr(", ").then(y));
+    return ins(g, "c", "icmp ".concat(predicate(op, true)).concatStr(" ").then(&t).concatStr(" ").then(x).concatStr(", ").then(y));
 };
 
 // An element of an array that is a word, or its length
@@ -877,8 +819,8 @@ fn machineIntrinsicOp(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function,
             p0 = operandValue(g, pool, cx, f, &refTy, get(args, 0));
             p1 = operandValue(g, pool, cx, f, &refTy, get(args, 1));
             p2 = operandValue(g, pool, cx, f, &refTy, get(args, 2));
-            c1 = ins(g, "deq1", "icmp eq ptr ".thenString(&p0).concatStr(", ").concat(&p1));
-            c2 = ins(g, "deq2", "icmp eq ptr ".thenString(&p0).concatStr(", ").concat(&p2));
+            c1 = ins(g, "deqa", "icmp eq ptr ".thenString(&p0).concatStr(", ").concat(&p1));
+            c2 = ins(g, "deqb", "icmp eq ptr ".thenString(&p0).concatStr(", ").concat(&p2));
             return ins(g, "dor", "or i1 ".thenString(&c1).concatStr(", ").concat(&c2));
         },
         MirIntrinsic::DynDropOwned if (n = 2 || n = 3) && size(args) >= 2 => {
@@ -915,7 +857,7 @@ fn rvalue(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, destType: &
             if !(destType is Type::TBoxedClosure) || !ty.ok { return failGS(g, String::fromStr("a boxed closure needs a typed capture local")); };
             bytes = bytesIn(cx, ty.ty);
             dd = descriptor(g, cx, ty.ty);
-            env = ins(g, "env", "call ptr @tersus_addr_alloc(i64 1, i64 ".thenString(showInt(closureHeaderBytes() + bytes)).concatStr(")"));
+            env = ins(g, "env", "call ptr @tersus_addr_alloc(i64 1, i64 ".thenString(showInt(closureHeaderBytes() +| bytes)).concatStr(")"));
             thunkSym = functionSymbolIn(cx, pack.thunk);
             if closureModeConsumes((destType as Type::TBoxedClosure).mode) {
                 thunkSym = onceTrampolineSymbol(&cx.symbolPrefix, &pack.thunk);
@@ -1177,7 +1119,7 @@ fn fillElements(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, targe
         bytes = String::new();
         size1 = bytesIn(cx, elementTy);
         if isKnown {
-            bytes = showInt(size1 * n);
+            bytes = showInt(size1 *| n);
         } else {
             bytes = ins(g, "z", "mul i64 ".thenString(count).concatStr(", ").then(showInt(size1)));
         };
@@ -1212,7 +1154,7 @@ fn fromPart(g: &mut Gen, cx: &Ctx, f: &Function, dropsOld: Bool, ty: &Type, dest
     owns = ownsIn(cx, ty);
     target = slot(dest);
     if dropsOld && owns {
-        room = entryTemp(g, (bytes + 7) / 8, layoutIn(cx, ty).align);
+        room = entryTemp(g, (bytes +| 7) / 8, layoutIn(cx, ty).align);
         d0 = copyWords(g, &room, address, bytes);
         d1 = dropSlot(g, cx, f, ty, dest);
         return copyWords(g, &target, &room, bytes);
@@ -1361,7 +1303,7 @@ fn assignAggregate(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, is
                     src = operandAddress(g, pool, cx, f, &arrTy, get(args, 0));
                     index = operandValue(g, pool, cx, f, Type::TInt, get(args, 1));
                     value = elementValue(g, pool, cx, f, &elemTy, get(args, 2));
-                    room = entryTemp(g, (bytes + 7) / 8, layoutIn(cx, ty).align);
+                    room = entryTemp(g, (bytes +| 7) / 8, layoutIn(cx, ty).align);
                     f0 = gepConst(g, "p", &room, tupleElemOffset(cx, &es, 0));
                     f1 = gepConst(g, "p", &room, tupleElemOffset(cx, &es, 1));
                     dc0 = copyWords(g, &f0, &src, bytesIn(cx, &arrTy));
@@ -1396,7 +1338,7 @@ fn assignAggregate(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, is
                     argTy = if size(sig.params) > 0 { clone(get(sig.params, 0)) } else { Type::TInt };
                     argBytes = if size(sig.params) > 0 { bytesIn(cx, argTy) } else { 8 };
                     payloadBytes = if argBytes > 8 { argBytes } else { 8 };
-                    jobPtr = ins(g, "tjob", "call ptr @tersus_addr_alloc(i64 1, i64 ".thenString(showInt(workerJobPayloadOffset() + payloadBytes)).concatStr(")"));
+                    jobPtr = ins(g, "tjob", "call ptr @tersus_addr_alloc(i64 1, i64 ".thenString(showInt(workerJobPayloadOffset() +| payloadBytes)).concatStr(")"));
                     d0 = emit(g, "store ptr ".thenString(&slotPtr).concatStr(", ptr ").then(&jobPtr).concatStr(", align 8"));
                     payPtr = ins(g, "tpay", "getelementptr i8, ptr ".thenString(&jobPtr).concatStr(", i64 ").then(showInt(workerJobPayloadOffset())));
                     if size(sig.params) > 0 {
@@ -1493,7 +1435,7 @@ fn assignAggregate(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, is
                         } else {
                             elemBytes = bytesIn(cx, &element.ty);
                             m = ins(g, "p", "call ptr @tersus_addr_alloc(i64 ".thenString(showInt(count)).concatStr(", i64 ").then(showInt(elemBytes)).concatStr(")"));
-                            dc = copyWords(g, &m, &src, count * elemBytes);
+                            dc = copyWords(g, &m, &src, count *| elemBytes);
                             cap = count;
                         };
                     };
@@ -1547,7 +1489,7 @@ fn assignAggregate(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, is
                 srcVal = elementValue(g, pool, cx, f, et, valOp);
                 if isAggregate(et) && srcVal = target {
                     fbytes = bytesIn(cx, et);
-                    room = entryTemp(g, (fbytes + 7) / 8, layoutIn(cx, et).align);
+                    room = entryTemp(g, (fbytes +| 7) / 8, layoutIn(cx, et).align);
                     dc = copyWords(g, &room, &srcVal, fbytes);
                     srcVal = room;
                 };
@@ -1606,7 +1548,7 @@ fn assignAggregate(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, is
                 srcVal = elementValue(g, pool, cx, f, &(*field).ty, valOp);
                 if isAggregate(&(*field).ty) && srcVal = target {
                     fbytes = bytesIn(cx, &(*field).ty);
-                    room = entryTemp(g, (fbytes + 7) / 8, layoutIn(cx, &(*field).ty).align);
+                    room = entryTemp(g, (fbytes +| 7) / 8, layoutIn(cx, &(*field).ty).align);
                     dc = copyWords(g, &room, &srcVal, fbytes);
                     srcVal = room;
                 };
@@ -1681,7 +1623,7 @@ fn cloneInto(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, dest: In
     if owns {
         // the copy is made before what the local held is freed, since it can be a part of it (`t = clone of t.next`)
         bytes = bytesIn(cx, destType);
-        room = entryTemp(g, (bytes + 7) / 8, layoutIn(cx, destType).align);
+        room = entryTemp(g, (bytes +| 7) / 8, layoutIn(cx, destType).align);
         dc = cloneValue(g, cx, f, destType, &room, &source, dest);
         return copyWords(g, slot(dest), &room, bytes);
     };
@@ -1720,7 +1662,7 @@ fn emitSwapRef(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &Fun
     if isAggregate(ty) {
         bytes = bytesIn(cx, ty);
         newAddr = operandAddress(g, pool, cx, f, ty, get(args, 1));
-        tmp = entryTemp(g, (bytes + 7) / 8, layoutIn(cx, ty).align);
+        tmp = entryTemp(g, (bytes +| 7) / 8, layoutIn(cx, ty).align);
         d0 = copyWords(g, &tmp, &place, bytes);
         d1 = copyWords(g, &place, &newAddr, bytes);
         d2 = copyWords(g, slot(dest), &tmp, bytes);

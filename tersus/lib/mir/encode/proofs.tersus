@@ -21,9 +21,14 @@ import mir::analysis::fninfo {
     ownSplitEnv,
     prependSplitEnv
 };
-import mir::analysis::types { baseNameOf };
+import mir::analysis::types { FieldSpec, TypeDeclInfo, baseNameOf, listElement };
 import mir::encode::calls {
+    assumeTypeIntAndFieldBounds,
+    checkProofArgBounds,
     indexInstances,
+    isProofSeqLocal,
+    isStoredValue,
+    markStored,
     proofCallFacts,
     proofCalleeAdmitted,
     proofSingleCalleePure,
@@ -31,6 +36,7 @@ import mir::encode::calls {
     resolveProofFnIndex,
     uniqueSuffixFn
 };
+import mir::encode::composites { typeIntKindBounded };
 import mir::encode::constants { constantValueTokens, sequenceConstant };
 import mir::encode::notes { maybeWithNote };
 import mir::encode::recipes { buildRecipe, instantiateRecipe, snapshotRecipe };
@@ -39,7 +45,9 @@ import mir::encode::sequence {
     arraySteps,
     firstSteps,
     popSteps,
+    proofArraySteps,
     proofLastSteps,
+    proofPushSteps,
     pushSteps,
     setSteps
 };
@@ -56,13 +64,23 @@ import mir::encode::variants {
     variantRequirement
 };
 import mir::encode::wire {
-    ArenaStepsResult, BuildState, CtorFieldId, EncStep, ScalarRelShape, StepsResult, ValidatorSymbol,
-    applyBuiltinStep, applySymStep, arraySizeSteps, checkStep, checkStepRel, encStep, encStepRel, encStepTag, expectedValidatorRel, fieldSymbol, freshLocal,
+    ArenaStepsResult, BuildState, CtorFieldId, EncStep, LambdaInfo, ProofSeqEntry, ScalarRelShape, StepsResult, ValidatorSymbol,
+    applyBuiltinStep, applySymStep, arraySizeSteps, assumeStep, checkStep, checkStepRel, encStep, encStepRel, encStepTag, expectedValidatorRel, fieldSymbol, freshLocal,
     havocStep, internSymbol, literalBigInt, literalInt, localRef,
     operandAt, prependCtorFields, scalarRelOfProof, splitConjuncts, splitImpliesParts, splitNameValue, splitTermItems, splitTermView, splitTransportNames, stripEncSteps, termRef, trimRecipes, validatorSymbol
 };
 import mir::full::records { splitNodeRef, EnvEntry, entryAt };
-import mir::full::tokens { word, intToken, appendTokens, textAt };
+import mir::full::tokens {
+    word,
+    intToken,
+    appendTokens,
+    sliceTokens,
+    textAt,
+    typeEnd,
+    unwrapRefTokens,
+    wordIs
+};
+import mir::instances::names { instanceNameAt };
 import mir::pack::proofs { PackTerm };
 
 struct ProofValue { pub ok: Bool, pub value: ValueRef, pub state: BuildState };
@@ -146,7 +164,7 @@ fn wordConversion(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, arg: 
     else if bits = 32 { high = 4294967296; }
     else { return unmodeledProof(extra, state); };
     low = 0;
-    if signed { high = high / 2; low = 0 - high; };
+    if signed { high = high / 2; low = 0 -| high; };
     value = proofOperand(penv, extra, env, arg, state);
     if !value.ok { return value; };
     bottom = proofValue([word(String::fromStr("const")), word(String::fromStr("int")), intToken(low)], value.state);
@@ -220,7 +238,7 @@ fn proofOperand(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, id: Int
             return proofUserFnCall(penv, extra, env, &name, &args, state);
         };
         if name.eqStr("size") { return sizeOperand(penv, extra, env, &args, state); };
-        if name.eqStr("get") { return binaryOperand(penv, extra, env, ValidatorBuiltin::Get, &args, state); };
+        if name.eqStr("get") { return proofGetOperand(penv, extra, env, &args, state); };
         prim = proofSequenceName(&name);
         if !prim.isEmpty() { return sequenceOperand(penv, extra, env, prim, &args, state); };
         if (name.eqStr("toByte") || name.eqStr("toInt")) && size(&args) = 1 {
@@ -253,7 +271,9 @@ fn proofOperand(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, id: Int
         stObj = object.state;
         sym = fieldSymbol(&penv.storage, &stObj, false, String::new(), &field);
         fnId = internSymbol(sym, &mut stObj);
-        return finishApplication(object.extra, fnSymbol(fnId), object.steps, [object.value], stObj);
+        ov1 = clone(object.value);
+        emptyOwner = String::new();
+        return finishFieldProjection(penv, false, &emptyOwner, &field, &ov1, finishApplication(object.extra, fnSymbol(fnId), object.steps, [object.value], stObj));
     };
     if symbol.value is AstBuiltin::FieldBuiltin {
         if size(&args) != 1 { return unmodeledProof(extra, state); };
@@ -278,7 +298,8 @@ fn proofOperand(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, id: Int
         stObj = object.state;
         sym = fieldSymbol(&penv.storage, &stObj, hasOwner, &ownerName, &field);
         fnId = internSymbol(sym, &mut stObj);
-        return finishApplication(object.extra, fnSymbol(fnId), object.steps, [object.value], stObj);
+        ov2 = clone(object.value);
+        return finishFieldProjection(penv, hasOwner, &ownerName, &field, &ov2, finishApplication(object.extra, fnSymbol(fnId), object.steps, [object.value], stObj));
     };
     if symbol.value is AstBuiltin::Ctor {
         ctor = symbol.value as AstBuiltin::Ctor;
@@ -319,7 +340,7 @@ fn proofOperand(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, id: Int
             return intKindConversion(penv, extra, env, get(&args, 0), (castDst as Option::Some).value, state);
         };
         if op is AstPrim::Size { return sizeOperand(penv, extra, env, &args, state); };
-        if op is AstPrim::Get { return binaryOperand(penv, extra, env, ValidatorBuiltin::Get, &args, state); };
+        if op is AstPrim::Get { return proofGetOperand(penv, extra, env, &args, state); };
         if op is AstPrim::BitAnd { return binaryOperand(penv, extra, env, ValidatorBuiltin::BitAnd, &args, state); };
         if op is AstPrim::BlockFull || op is AstPrim::CellPermFull {
             return proofBlockFull(penv, extra, env, &args, state);
@@ -405,7 +426,7 @@ fn proofResolvedFnCall(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, 
         return proofOperand(penv, extra, env, get(ids, 0), state);
     };
     if !state.physical && size(ids) = 2 && isSliceGetFn(&penv.storage, &implCallee) {
-        return binaryOperand(penv, extra, env, ValidatorBuiltin::Get, ids, state);
+        return proofGetOperand(penv, extra, env, ids, state);
     };
     args = ProofArgs { ok: true, extra: extra, steps: [], values: [], state: state };
     for id in ids {
@@ -440,6 +461,72 @@ fn registerProofCtorField(ctorId: Int, field: &String, index: Int, acc: ProofCto
         added: p4t4
     };
 };
+fn enumLastColonSplit(name: &String) -> Int ~ {
+    n = size(&name.bytes);
+    if n < 2 { return 0 - 1; };
+    i = n - 2;
+    while i >= 0 [{ affirm i >= 0 - 1; affirm i + 1 < size(name.bytes); }] shrinks i + 1 {
+        if get(&name.bytes, i) = toByte(58) && get(&name.bytes, i + 1) = toByte(58) {
+            return i;
+        };
+        i = i - 1;
+    };
+    return 0 - 1;
+};
+fn enumOwnerOf(name: &String) -> String ~ {
+    pos = enumLastColonSplit(name);
+    n = size(&name.bytes);
+    if pos < 0 || pos > n { return clone(*name); };
+    let out: List<Byte> = [];
+    for i in 0..pos {
+        if i < n { out.push(get(&name.bytes, i)); };
+    };
+    return String::fromBytes(out);
+};
+fn enumVariantOf(name: &String) -> String ~ {
+    pos = enumLastColonSplit(name);
+    n = size(&name.bytes);
+    if pos < 0 || pos > n - 2 { return String::new(); };
+    let out: List<Byte> = [];
+    start = pos + 2;
+    i = start;
+    while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
+        out.push(get(&name.bytes, i));
+        i = i + 1;
+    };
+    return String::fromBytes(out);
+};
+fn checkFieldSpecListBounds(penv: &ProgramEnv, specs: &List<FieldSpec>, fields: &List<String>, values: &List<ValueRef>, steps: List<EncStep>, state: BuildState) -> StepsResult ~ {
+    st = state;
+    for idx in 0..size(fields) {
+        if idx < size(values) {
+            fnm = get(fields, idx);
+            for sf in specs {
+                if sf.name = fnm {
+                    vref = get(values, idx);
+                    chk = checkProofArgBounds(penv, &sf.ty, &vref, steps, st);
+                    if !chk.ok { return chk; };
+                    steps = chk.steps;
+                    st = chk.state;
+                };
+            };
+        };
+    };
+    return StepsResult { ok: true, steps: steps, state: st };
+};
+fn checkProofCtorDeclBounds(penv: &ProgramEnv, decl: &TypeDeclInfo, cname: &String, fields: &List<String>, values: &List<ValueRef>, steps: List<EncStep>, state: BuildState) -> StepsResult ~ {
+    if (*decl).isStruct {
+        return checkFieldSpecListBounds(penv, &(*decl).structFields, fields, values, steps, state);
+    };
+    vname = enumVariantOf(cname);
+    if size(&vname.bytes) = 0 { return StepsResult { ok: true, steps: steps, state: state }; };
+    for ev in &(*decl).enumVariants {
+        if ev.name = vname || ev.name = *cname {
+            return checkFieldSpecListBounds(penv, &ev.fields, fields, values, steps, state);
+        };
+    };
+    return StepsResult { ok: true, steps: steps, state: state };
+};
 fn proofCtor(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, nameId: Int, fieldsId: Int, ids: &List<Int>, state: BuildState) -> ProofResult ~ {
     cname = splitNameValue(&penv.baseArena, &extra, nameId);
     fields = splitTransportNames(&penv.baseArena, &extra, fieldsId);
@@ -452,7 +539,6 @@ fn proofCtor(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, nameId: In
     ctorId = internSymbol(ValidatorSymbol::Ctor { name: cname.asStr() }, &mut stEval);
     allocated = freshLocal(stEval);
     local = allocated.id;
-    apply = applySymStep(local, ctorId, evalArgs.values);
     reg = ProofCtorFieldAcc { state: allocated.state, added: [] };
     for idx in 0..size(&fields) {
         reg = registerProofCtorField(ctorId, get(&fields, idx), idx, reg);
@@ -460,17 +546,36 @@ fn proofCtor(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, nameId: In
     st = reg.state;
     nextFields = prependCtorFields(&reg.added, &st.ctorFields);
     dCf = mem::replace(&mut st.ctorFields, nextFields);
-    evalArgs.steps.push(apply);
+    steps = evalArgs.steps;
+    if !st.inTemplate {
+        lookupName = enumOwnerOf(&cname);
+        di1 = penv.table.decls.lookupIndex(&lookupName);
+        if di1 >= 0 {
+            chk1 = checkProofCtorDeclBounds(penv, penv.table.decls.valueRefAt(di1), &cname, &fields, &evalArgs.values, steps, st);
+            if !chk1.ok { return unmodeledProof(evalArgs.extra, chk1.state); };
+            steps = chk1.steps;
+            st = chk1.state;
+        } else {
+            cb = baseNameOf(&lookupName);
+            di2 = penv.table.decls.lookupIndex(&cb);
+            if di2 >= 0 {
+                chk2 = checkProofCtorDeclBounds(penv, penv.table.decls.valueRefAt(di2), &cname, &fields, &evalArgs.values, steps, st);
+                if !chk2.ok { return unmodeledProof(evalArgs.extra, chk2.state); };
+                steps = chk2.steps;
+                st = chk2.state;
+            };
+        };
+    };
+    apply = applySymStep(local, ctorId, evalArgs.values);
+    steps.push(apply);
     if variantFamily(&cname) != cname {
         vp = assumeVariantPredSteps(&cname, localRef(local), true, st);
         if vp.ok {
-            for s in &vp.steps { evalArgs.steps.push(clone(s)); };
+            for s in &vp.steps { steps.push(clone(s)); };
         };
-        p4t5v = mem::replace(&mut evalArgs.steps, []);
-        return ProofResult { ok: true, extra: evalArgs.extra, steps: p4t5v, value: localRef(local), state: vp.state };
+        return ProofResult { ok: true, extra: evalArgs.extra, steps: steps, value: localRef(local), state: vp.state };
     };
-    p4t5 = mem::replace(&mut evalArgs.steps, []);
-    return ProofResult { ok: true, extra: evalArgs.extra, steps: p4t5, value: localRef(local), state: st };
+    return ProofResult { ok: true, extra: evalArgs.extra, steps: steps, value: localRef(local), state: st };
 };
 fn floatBuiltinProofOp(op: AstPrim) -> Option<ValidatorBuiltin> ~ {
     if op is AstPrim::FloatIsNan { return Option::Some { value: ValidatorBuiltin::FloatIsNan }; };
@@ -720,7 +825,7 @@ fn builtinCallFacts<'a>(penv: &ProgramEnv, extra: List<AstNode>, opName: Str<'a>
     own.push(EnvEntry { name: String::fromStr("return"), value: [word(String::fromStr("copy")), intToken(resultLocal)] });
     env = ownSplitEnv(own);
     savedDepth = state.inlineDepth;
-    dD0 = mem::replace(&mut state.inlineDepth, savedDepth + 1);
+    dD0 = mem::replace(&mut state.inlineDepth, savedDepth +| 1);
     acc = ArenaStepsResult { ok: true, extra: specExtra, steps: [], state: state };
     for id in &specIns {
         acc = builtinContractClause(penv, &env, id, false, acc);
@@ -869,6 +974,9 @@ fn forallFactSteps(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, inde
     if pairFact.found { return emitPairFact(penv, extra, env, &pairFact, state); };
     return ForallFactResult { matched: false, ok: false, extra: extra, steps: [], state: state };
 };
+fn extractedSeqEntry(local: Int) -> ProofSeqEntry [{}] [{}] {
+    return ProofSeqEntry { local: local, hasElem: false, elem: termRef(0), hasParent: false, parent: termRef(0), extracted: true };
+};
 fn sequenceOperand<'a>(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, op: Str<'a>, ids: &List<Int>, state: BuildState) -> ProofResult ~ {
     n = sequenceArity(op);
     if n = 0 || size(ids) != n { return unmodeledProof(extra, state); };
@@ -883,7 +991,19 @@ fn sequenceOperand<'a>(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, 
     if !result.ok { return unmodeledProof(args.extra, result.state); };
     steps = args.steps;
     for s in &result.steps { steps.push(clone(s)); };
-    return ProofResult { ok: true, extra: args.extra, steps: steps, value: localRef(local), state: result.state };
+    st2 = result.state;
+    if op.same("NewArray") && size(&args.values) >= 2 {
+        st2.symbols.proofSeqs.push(ProofSeqEntry { local: local, hasElem: true, elem: clone(get(&args.values, 1)), hasParent: false, parent: termRef(0), extracted: false });
+    } else if op.same("Push") && size(&args.values) >= 2 {
+        st2.symbols.proofSeqs.push(ProofSeqEntry { local: local, hasElem: true, elem: clone(get(&args.values, 1)), hasParent: true, parent: clone(get(&args.values, 0)), extracted: false });
+    } else if op.same("Set") && size(&args.values) >= 3 {
+        st2.symbols.proofSeqs.push(ProofSeqEntry { local: local, hasElem: true, elem: clone(get(&args.values, 2)), hasParent: true, parent: clone(get(&args.values, 0)), extracted: false });
+    } else if op.same("Pop") && size(&args.values) >= 1 {
+        st2.symbols.proofSeqs.push(ProofSeqEntry { local: local, hasElem: false, elem: termRef(0), hasParent: true, parent: clone(get(&args.values, 0)), extracted: false });
+    } else if size(&args.values) >= 1 && isProofSeqLocal(&st2.symbols.proofSeqs, get(&args.values, 0)) {
+        st2.symbols.proofSeqs.push(extractedSeqEntry(local));
+    };
+    return ProofResult { ok: true, extra: args.extra, steps: steps, value: localRef(local), state: st2 };
 };
 fn sequenceSteps<'a>(op: Str<'a>, local: Int, args: &List<ValueRef>, state: BuildState) -> StepsResult ~ {
     if size(args) >= 1 {
@@ -893,14 +1013,133 @@ fn sequenceSteps<'a>(op: Str<'a>, local: Int, args: &List<ValueRef>, state: Buil
         if op.same("Pop") { return popSteps(local, a, state); };
         if size(args) >= 2 {
             b = get(args, 1);
-            if op.same("Push") { return pushSteps(local, a, b, state); };
-            if op.same("NewArray") { return arraySteps(local, a, b, state); };
+            if op.same("Push") { return proofPushSteps(local, a, b, state); };
+            if op.same("NewArray") { return proofArraySteps(local, a, b, state); };
             if op.same("Set") && size(args) >= 3 {
                 return setSteps(local, a, b, get(args, 2), state);
             };
         };
     };
     return StepsResult { ok: false, steps: [], state: state };
+};
+fn finishFieldProjection(penv: &ProgramEnv, hasOwner: Bool, ownerName: &String, field: &String, objRef: &ValueRef, res: ProofResult) -> ProofResult ~ {
+    if !res.ok || res.state.inTemplate { return res; };
+    rv = clone(res.value);
+    if !(rv is ValueRef::Local) { return res; };
+    floc = (rv as ValueRef::Local).local;
+    st = res.state;
+    if isStoredValue(&st, objRef) { st = markStored(st, floc); };
+    owner = if hasOwner && size(&ownerName.bytes) > 0 { clone(*ownerName) } else { String::new() };
+    if size(&owner.bytes) = 0 {
+        ov = clone(*objRef);
+        if ov is ValueRef::Local {
+            olid = (ov as ValueRef::Local).local;
+            oi = st.symbols.structLocalTypes.lookupIndex(&olid);
+            if oi >= 0 { owner = clone(*st.symbols.structLocalTypes.valueRefAt(oi)); };
+        };
+    };
+    if size(&owner.bytes) = 0 { return ProofResult { ok: true, extra: res.extra, steps: res.steps, value: res.value, state: st }; };
+    lookupOwner = enumOwnerOf(&owner);
+    di = penv.table.decls.lookupIndex(&lookupOwner);
+    if di < 0 {
+        ob = baseNameOf(&lookupOwner);
+        di = penv.table.decls.lookupIndex(&ob);
+    };
+    steps = res.steps;
+    if di >= 0 {
+        decl = penv.table.decls.valueRefAt(di);
+        if (*decl).isStruct {
+            for sf in &(*decl).structFields {
+                if sf.name = *field {
+                    fty = unwrapRefTokens(&sf.ty);
+                    le = listElement(&penv.storage, &fty);
+                    if le is Option::Some {
+                        st.symbols.seqElemTypes.insert(floc, (le as Option::Some).value);
+                    } else if wordIs(&fty, 0, "array") {
+                        ae = typeEnd(&fty, 1);
+                        if ae > 1 && ae <= size(&fty) {
+                            st.symbols.seqElemTypes.insert(floc, sliceTokens(&fty, 1, ae));
+                        };
+                    } else if wordIs(&fty, 0, "named") {
+                        st.symbols.structLocalTypes.insert(floc, instanceNameAt(&fty, 0));
+                    };
+                };
+            };
+        } else {
+            vname = enumVariantOf(&owner);
+            for ev in &(*decl).enumVariants {
+                if size(&vname.bytes) = 0 || ev.name = vname || ev.name = owner {
+                    for sf in &ev.fields {
+                        if sf.name = *field {
+                            fty = unwrapRefTokens(&sf.ty);
+                            le = listElement(&penv.storage, &fty);
+                            if le is Option::Some {
+                                st.symbols.seqElemTypes.insert(floc, (le as Option::Some).value);
+                            } else if wordIs(&fty, 0, "array") {
+                                ae = typeEnd(&fty, 1);
+                                if ae > 1 && ae <= size(&fty) {
+                                    st.symbols.seqElemTypes.insert(floc, sliceTokens(&fty, 1, ae));
+                                };
+                            } else if wordIs(&fty, 0, "named") {
+                                st.symbols.structLocalTypes.insert(floc, instanceNameAt(&fty, 0));
+                            };
+                            if !st.inTemplate && !st.symbols.skipIntRangeChecks {
+                                bd = assumeTypeIntAndFieldBounds(penv, &fty, floc, steps, st);
+                                if !bd.ok { return unmodeledProof(res.extra, bd.state); };
+                                steps = bd.steps;
+                                st = bd.state;
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return ProofResult { ok: true, extra: res.extra, steps: steps, value: res.value, state: st };
+};
+fn proofGetOperand(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, ids: &List<Int>, state: BuildState) -> ProofResult ~ {
+    if size(ids) != 2 { return unmodeledProof(extra, state); };
+    left = proofOperand(penv, extra, env, get(ids, 0), state);
+    if !left.ok { return left; };
+    right = proofOperand(penv, left.extra, env, get(ids, 1), left.state);
+    if !right.ok { return right; };
+    bounds = if !right.state.inTemplate { inlineBoundTerms(&left.steps, clone(left.value)) } else { [] };
+    steps = left.steps;
+    for s in &right.steps { steps.push(clone(s)); };
+    st0 = right.state;
+    for bound in &bounds {
+        scale = freshLocal(st0);
+        steps.push(applyBuiltinStep(scale.id, ValidatorBuiltin::Mul, [clone(right.value), bound.scale]));
+        st0 = scale.state;
+        if bound.subtract {
+            minus = freshLocal(st0);
+            steps.push(applyBuiltinStep(minus.id, ValidatorBuiltin::Sub, [bound.base, localRef(scale.id)]));
+            st0 = minus.state;
+        };
+    };
+    res = finishApplication(right.extra, fnBuiltin(ValidatorBuiltin::Get), steps, [clone(left.value), right.value], st0);
+    if !res.ok || res.state.inTemplate || res.state.symbols.skipIntRangeChecks { return res; };
+    lv = clone(left.value);
+    rv = clone(res.value);
+    if !(lv is ValueRef::Local) || !(rv is ValueRef::Local) { return res; };
+    lid = (lv as ValueRef::Local).local;
+    destLoc = (rv as ValueRef::Local).local;
+    if isProofSeqLocal(&res.state.symbols.proofSeqs, &lv) {
+        res.state.symbols.proofSeqs.push(extractedSeqEntry(destLoc));
+        return res;
+    };
+    kIdx = res.state.symbols.seqElemTypes.lookupIndex(&lid);
+    if kIdx < 0 { return res; };
+    elemTy = clone(*res.state.symbols.seqElemTypes.valueRefAt(kIdx));
+    st = res.state;
+    if isStoredValue(&st, &lv) { st = markStored(st, destLoc); };
+    ety = unwrapRefTokens(&elemTy);
+    if wordIs(&ety, 0, "named") {
+        st.symbols.structLocalTypes.insert(destLoc, instanceNameAt(&ety, 0));
+    };
+    bd = assumeTypeIntAndFieldBounds(penv, &elemTy, destLoc, res.steps, st);
+    if !bd.ok { return unmodeledProof(res.extra, bd.state); };
+    return ProofResult { ok: true, extra: res.extra, steps: bd.steps, value: res.value, state: bd.state };
 };
 fn sizeOperand(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, args: &List<Int>, state: BuildState) -> ProofResult ~ {
     if size(args) != 1 { return unmodeledProof(extra, state); };
@@ -990,23 +1229,8 @@ fn binaryOperand(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, op: Va
     if !left.ok { return left; };
     right = proofOperand(penv, left.extra, env, get(args, 1), left.state);
     if !right.ok { return right; };
-    bounds = if op is ValidatorBuiltin::Get && !right.state.inTemplate { inlineBoundTerms(&left.steps, left.value) } else { [] };
     steps = left.steps;
     for s in &right.steps { steps.push(clone(s)); };
-    if size(&bounds) > 0 {
-        st = right.state;
-        for bound in &bounds {
-            scale = freshLocal(st);
-            steps.push(applyBuiltinStep(scale.id, ValidatorBuiltin::Mul, [right.value, bound.scale]));
-            st = scale.state;
-            if bound.subtract {
-                minus = freshLocal(st);
-                steps.push(applyBuiltinStep(minus.id, ValidatorBuiltin::Sub, [bound.base, localRef(scale.id)]));
-                st = minus.state;
-            };
-        };
-        return finishApplication(right.extra, fnBuiltin(op), steps, [left.value, right.value], st);
-    };
     if op is ValidatorBuiltin::Div || op is ValidatorBuiltin::Mod {
         zero = proofValue([word(String::fromStr("const")), word(String::fromStr("int")), intToken(0)], right.state);
         if !zero.ok { return ProofResult { ok: false, extra: right.extra, steps: [], value: termRef(0), state: zero.state }; };

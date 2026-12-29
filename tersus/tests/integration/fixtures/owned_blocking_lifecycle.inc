@@ -189,7 +189,7 @@ fn ownedLifecycleWakeA(p: Addr<Byte>) -> Int [{ }] [{ }] {
 fn ownedLifecycleWakeB(p: Addr<Byte>) -> Int [{ }] [{ }] {
     data = Addr::toInt(p);
     fd = load64Ord(data, Ordering::Acquire);
-    bridge = load64Ord(data + 8, Ordering::Acquire);
+    bridge = load64Ord(data +% 8, Ordering::Acquire);
     closed = sysFcntl(fd, 1, 0) < 0;
     unlocked = ownedLifecycleTryLock(bridge);
     return store64Ord(data + 16, if closed && unlocked { 1 } else { 0 - 1 }, Ordering::Release);
@@ -214,15 +214,15 @@ fn ownedLifecycleQueueDiscard() -> Bool [{ }] [{ }] ~ {
     hitsA = AtomicInt::new(0);
     wakeData = pageAlloc(4096);
     dFd = store64Ord(wakeData, fd, Ordering::Release);
-    dBridge = store64Ord(wakeData + 8, ownedBlockingMutexAddr(&*fixture.inner), Ordering::Release);
-    dReset = store64Ord(wakeData + 16, 0, Ordering::Release);
+    dBridge = store64Ord(wakeData +% 8, ownedBlockingMutexAddr(&*fixture.inner), Ordering::Release);
+    dReset = store64Ord(wakeData +% 16, 0, Ordering::Release);
     cxA = Context::fromWaker(ownedLifecycleWaker(hitsA.rawAddr(), 1, ownedLifecycleWakeA));
     cxB = Context::fromWaker(ownedLifecycleWaker(wakeData, 2, ownedLifecycleWakeB));
     pA = future.poll(&mut cxA) is Poll::Pending;
     pB = future.poll(&mut cxB) is Poll::Pending;
     t = Thread::spawn(move fn(self) -> Int ~ { return releaseOwnedBlockingValue(q); });
     j = t.join();
-    wakePassed = load64Ord(wakeData + 16, Ordering::Acquire) = 1;
+    wakePassed = load64Ord(wakeData +% 16, Ordering::Acquire) = 1;
     dData = pageFree(wakeData, 4096);
     r = future.poll(&mut cxA);
     if !(r is Poll::Ready) { return false; };

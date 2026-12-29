@@ -21,7 +21,7 @@ fn nested<..T>(xs: &..T) -> Int {
         for q in 0..size(xs) {
             j = 1;
             while j > 0 shrinks j { j = j - 1; };
-            if size(xs) > 0 { s = s + 1; } else {
+            if size(xs) > 0 { s = s +| 1; } else {
                 k = 1;
                 while k > 0 shrinks k { k = k - 1; };
             };
@@ -29,7 +29,7 @@ fn nested<..T>(xs: &..T) -> Int {
     };
     return s;
 };
-return direct(6) + nested(1, true) + nested();
+return direct(6) +| nested(1, true) +| nested();
 '''
 
 COROUTINE = '''\
@@ -42,10 +42,10 @@ async fn copied(n: Int) -> Int ~ {
 };
 async fn dispatched(n: Int) -> Int ~ {
     i = 0;
-    while i < n [{ affirm i >= 0; }] ~ { i = await ready(i + 1); };
+    while i < n [{ affirm i >= 0; }] ~ { i = await ready(i +| 1); };
     return i;
 };
-return blockOn(copied(3)) + blockOn(dispatched(4));
+return blockOn(copied(3)) +| blockOn(dispatched(4));
 '''
 
 

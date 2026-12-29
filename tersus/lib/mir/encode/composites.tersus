@@ -42,7 +42,7 @@ import mir::analysis::types {
     scalarType,
     typeKey
 };
-import mir::encode::calls { indexInstances };
+import mir::encode::calls { assumeTypeIntAndFieldBounds, indexInstances };
 import mir::encode::checks { localTypeOf };
 import mir::encode::contracts {
     RuleState,
@@ -61,10 +61,17 @@ import mir::encode::sequence {
     firstSteps,
     getSteps,
     popSteps,
+    proofArraySteps,
     pushSteps,
     setSteps
 };
-import mir::encode::types { ProgramEnv, invariantSplitEnv, lookupInvariantClauses, splitEnvHas };
+import mir::encode::types {
+    ProgramEnv,
+    invariantSplitEnv,
+    isGhostLocalOrFn,
+    lookupInvariantClauses,
+    splitEnvHas
+};
 import mir::encode::variants {
     assumeVariantPredSteps,
     canonicalVariantFamily,
@@ -88,6 +95,7 @@ import mir::encode::wire {
     assignStep,
     assumeStep,
     checkStep,
+    cloneBuildState,
     encStep,
     fieldSymbol,
     freshLocal,
@@ -110,6 +118,7 @@ import mir::full::tokens {
     intToken,
     isClosureTypeTag,
     isPackParamAt,
+    isRefAt,
     isRefTag,
     isSharedRefAt,
     numberAt,
@@ -164,7 +173,7 @@ fn firstColonIsDouble(s: &String) -> Bool ~ {
 fn validOperand(tokens: &List<Token>, start: Int, end: Int) -> Bool ~ {
     if start < 0 || end <= start || end > size(tokens) { return false; };
     if wordIs(tokens, start, "copy") {
-        return end - start = 2 && integerAt(tokens, start + 1) is Option::Some;
+        return end - start = 2 && integerAt(tokens, start +| 1) is Option::Some;
     };
     if wordIs(tokens, start, "const") {
         return operandEnd(tokens, start) = end;
@@ -207,12 +216,12 @@ fn arraySizeInfo(ty: &List<Token>) -> ArraySizeInfo ~ {
     end = typeEnd(ty, 1);
     if end < 0 || end >= size(ty) { return none; };
     if wordIs(ty, end, "c") {
-        n = integerAt(ty, end + 1);
+        n = integerAt(ty, end +| 1);
         if n is Option::Some { return ArraySizeInfo { kind: 1, constSize: (n as Option::Some).value, paramName: String::new() }; };
         return none;
     };
-    if wordIs(ty, end, "p") && quotedAt(ty, end + 1) {
-        return ArraySizeInfo { kind: 2, constSize: 0, paramName: textAt(ty, end + 1) };
+    if wordIs(ty, end, "p") && quotedAt(ty, end +| 1) {
+        return ArraySizeInfo { kind: 2, constSize: 0, paramName: textAt(ty, end +| 1) };
     };
     return none;
 };
@@ -247,7 +256,7 @@ fn validSizeParams(fnInfo: &FnInfo) -> Bool ~ {
             p5i62 = fnInfo.locals.lookupIndex(p);
             if p5i62 >= 0 {
                 d = clone(*fnInfo.locals.valueRefAt(p5i62));
-                if d.hasName && d.name = sp { matches = matches + 1; };
+                if d.hasName && d.name = sp { matches = matches +| 1; };
             };
         };
         if matches != 1 { return false; };
@@ -342,12 +351,154 @@ fn projectStructField(local: Int, field: &String, acc: StructProjAcc) -> StructP
         state: alloc.state
     };
 };
+fn typeIntKindNonI64(ty: &List<Token>) -> Option<IntKind> ~ {
+    if size(ty) != 1 { return Option::None; };
+    t0 = get(ty, 0);
+    if t0.quoted || t0.text.eqStr("int") { return Option::None; };
+    return intKindFromWire(&t0.text);
+};
+fn isParamLocal(fnInfo: &FnInfo, local: Int) -> Bool ~ {
+    for p in &fnInfo.params {
+        if p = local { return true; };
+    };
+    return false;
+};
+fn structIntBoundsDepth() -> Int [{}] [{ affirm return = 6; }] { return 6; };
+fn structHasBoundedIntField(decl: &TypeDeclInfo) -> Bool ~ {
+    if !(*decl).isStruct { return false; };
+    for f in &(*decl).structFields {
+        if typeIntKindNonI64(&f.ty) is Option::Some { return true; };
+    };
+    return false;
+};
+fn structHasAnyBoundedIntField(penv: &ProgramEnv, decl: &TypeDeclInfo, depth: Int) -> Bool ~ {
+    if depth <= 0 || !(*decl).isStruct { return false; };
+    for f in &(*decl).structFields {
+        if typeIntKindBounded(&f.ty) is Option::Some { return true; };
+        if depth > 1 && wordIs(&f.ty, 0, "named") {
+            fbase = textAt(&f.ty, 1);
+            finst = instanceNameAt(&f.ty, 0);
+            fdi1 = penv.table.decls.lookupIndex(&finst);
+            if fdi1 >= 0 {
+                if structHasAnyBoundedIntField(penv, penv.table.decls.valueRefAt(fdi1), depth - 1) { return true; };
+            } else {
+                fdi2 = penv.table.decls.lookupIndex(&fbase);
+                if fdi2 >= 0 {
+                    if structHasAnyBoundedIntField(penv, penv.table.decls.valueRefAt(fdi2), depth - 1) { return true; };
+                };
+            };
+        };
+    };
+    return false;
+};
+fn assumeStructIntFieldFacts(
+    penv: &ProgramEnv,
+    decl: &TypeDeclInfo,
+    local: Int,
+    projEnv: &List<EnvEntry>,
+    useProjEnv: Bool,
+    isParam: Bool,
+    depth: Int,
+    steps: List<EncStep>,
+    state: BuildState
+) -> StepsResult ~ {
+    if depth <= 0 || !(*decl).isStruct { return StepsResult { ok: true, steps: steps, state: state }; };
+    st = state;
+    // Cap I64 field assumptions on >12-field structs so large compiler structs stay under the slice cap.
+    includeI64 = size(&(*decl).structFields) <= 12;
+    for f in &(*decl).structFields {
+        bk = if includeI64 { typeIntKindBounded(&f.ty) } else { typeIntKindNonI64(&f.ty) };
+        if bk is Option::Some {
+            floc = 0 - 1;
+            if useProjEnv {
+                idx = entryAt(projEnv, &f.name);
+                if idx >= 0 && idx < size(projEnv) {
+                    loc = integerAt(&get(projEnv, idx).value, 1);
+                    if loc is Option::Some { floc = (loc as Option::Some).value; };
+                };
+            };
+            if floc < 0 {
+                frId = internSymbol(ValidatorSymbol::Field { name: f.name.asStr() }, &mut st);
+                fAlloc = freshLocal(st);
+                floc = fAlloc.id;
+                st = fAlloc.state;
+                steps.push(applySymStep(floc, frId, [localRef(local)]));
+            };
+            k = (bk as Option::Some).value;
+            low = literalBigInt(intKindMinDecimal(k).toString(), st);
+            if !low.ok { return StepsResult { ok: false, steps: [], state: low.state }; };
+            high = literalBigInt(intKindMaxPlusOneDecimal(k).toString(), low.state);
+            if !high.ok { return StepsResult { ok: false, steps: [], state: high.state }; };
+            st = high.state;
+            steps.push(assumeStep(3, termRef(low.id), localRef(floc)));
+            steps.push(assumeStep(2, localRef(floc), termRef(high.id)));
+        } else if depth > 1 && wordIs(&f.ty, 0, "named") {
+            fbase = textAt(&f.ty, 1);
+            if st.physical || (!isModelSequenceName(&penv.storage, &fbase) && !isModelBoxName(&penv.storage, &fbase) && !isModelSliceName(&penv.storage, &fbase)) {
+                finst = instanceNameAt(&f.ty, 0);
+                fdi1 = penv.table.decls.lookupIndex(&finst);
+                if fdi1 >= 0 {
+                    subDecl = penv.table.decls.valueRefAt(fdi1);
+                    if (isParam && includeI64 && size(&(*subDecl).structFields) <= 12 && structHasAnyBoundedIntField(penv, subDecl, depth - 1)) || structHasBoundedIntField(subDecl) {
+                        floc = 0 - 1;
+                        if useProjEnv {
+                            idx = entryAt(projEnv, &f.name);
+                            if idx >= 0 && idx < size(projEnv) {
+                                loc = integerAt(&get(projEnv, idx).value, 1);
+                                if loc is Option::Some { floc = (loc as Option::Some).value; };
+                            };
+                        };
+                        if floc < 0 {
+                            frId = internSymbol(ValidatorSymbol::Field { name: f.name.asStr() }, &mut st);
+                            fAlloc = freshLocal(st);
+                            floc = fAlloc.id;
+                            st = fAlloc.state;
+                            steps.push(applySymStep(floc, frId, [localRef(local)]));
+                        };
+                        sub = assumeStructIntFieldFacts(penv, subDecl, floc, projEnv, false, isParam, depth - 1, steps, st);
+                        if !sub.ok { return sub; };
+                        steps = sub.steps;
+                        st = sub.state;
+                    };
+                } else {
+                    fdi2 = penv.table.decls.lookupIndex(&fbase);
+                    if fdi2 >= 0 {
+                        subDecl = penv.table.decls.valueRefAt(fdi2);
+                        if (isParam && includeI64 && size(&(*subDecl).structFields) <= 12 && structHasAnyBoundedIntField(penv, subDecl, depth - 1)) || structHasBoundedIntField(subDecl) {
+                            floc = 0 - 1;
+                            if useProjEnv {
+                                idx = entryAt(projEnv, &f.name);
+                                if idx >= 0 && idx < size(projEnv) {
+                                    loc = integerAt(&get(projEnv, idx).value, 1);
+                                    if loc is Option::Some { floc = (loc as Option::Some).value; };
+                                };
+                            };
+                            if floc < 0 {
+                                frId = internSymbol(ValidatorSymbol::Field { name: f.name.asStr() }, &mut st);
+                                fAlloc = freshLocal(st);
+                                floc = fAlloc.id;
+                                st = fAlloc.state;
+                                steps.push(applySymStep(floc, frId, [localRef(local)]));
+                            };
+                            sub = assumeStructIntFieldFacts(penv, subDecl, floc, projEnv, false, isParam, depth - 1, steps, st);
+                            if !sub.ok { return sub; };
+                            steps = sub.steps;
+                            st = sub.state;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return StepsResult { ok: true, steps: steps, state: st };
+};
 fn structTypeFactsForDecl(
     penv: &ProgramEnv,
     inst: &String,
     clauses: &List<Int>,
     decl: &TypeDeclInfo,
     local: Int,
+    isParam: Bool,
     acc: TypedSteps
 ) -> TypedSteps ~ {
     if !decl.isStruct {
@@ -395,6 +546,10 @@ fn structTypeFactsForDecl(
     st = alloc.state;
     nextCtorFields = prependCtorFields(&added, &st.ctorFields);
     dCf = mem::replace(&mut st.ctorFields, nextCtorFields);
+    fieldIntRes = assumeStructIntFieldFacts(penv, decl, local, &proj.env, true, isParam, structIntBoundsDepth(), steps, st);
+    if !fieldIntRes.ok { return TypedSteps { ok: false, extra: acc.extra, steps: [], state: fieldIntRes.state }; };
+    steps = fieldIntRes.steps;
+    st = fieldIntRes.state;
     if size(clauses) = 0 {
         return TypedSteps { ok: true, extra: acc.extra, steps: steps, state: st };
     };
@@ -405,6 +560,7 @@ fn structTypeFacts(
     penv: &ProgramEnv,
     ty: &List<Token>,
     local: Int,
+    isParam: Bool,
     acc: TypedSteps
 ) -> TypedSteps ~ {
     if !wordIs(ty, 0, "named") { return acc; };
@@ -413,11 +569,11 @@ fn structTypeFacts(
     clauses = lookupInvariantClauses(penv, &inst, &base);
     di1 = penv.table.decls.lookupIndex(&inst);
     if di1 >= 0 {
-        return structTypeFactsForDecl(penv, &inst, &clauses, penv.table.decls.valueRefAt(di1), local, acc);
+        return structTypeFactsForDecl(penv, &inst, &clauses, penv.table.decls.valueRefAt(di1), local, isParam, acc);
     };
     di2 = penv.table.decls.lookupIndex(&base);
     if di2 >= 0 {
-        return structTypeFactsForDecl(penv, &inst, &clauses, penv.table.decls.valueRefAt(di2), local, acc);
+        return structTypeFactsForDecl(penv, &inst, &clauses, penv.table.decls.valueRefAt(di2), local, isParam, acc);
     };
     if size(&clauses) = 0 { return acc; };
     acc.ok = false;
@@ -438,7 +594,7 @@ fn addElementInvariant(
         proofId = (((*node) as AstNode::Validation).value as AstValidation::ProofAssert).p;
     } else { return acc; };
     if proofHasForall(&penv.baseArena, &acc.extra, proofId) { return acc; };
-    savedState = clone(acc.state);
+    savedState = cloneBuildState(&acc.state);
     mAlloc = freshLocal(acc.state);
     marker = mAlloc.id;
     eAlloc = freshLocal(mAlloc.state);
@@ -507,7 +663,7 @@ fn listElementInvariants(
 fn typeIntKindBounded(ty: &List<Token>) -> Option<IntKind> ~ {
     if size(ty) != 1 { return Option::None; };
     t0 = get(ty, 0);
-    if t0.quoted || t0.text.eqStr("int") { return Option::None; };
+    if t0.quoted { return Option::None; };
     return intKindFromWire(&t0.text);
 };
 fn typeFacts(
@@ -543,14 +699,14 @@ fn typeFacts(
     if asize.kind = 1 {
         return sizedSteps(local, asize.constSize, acc);
     };
-    if isSharedRefAt(ty, 0) {
+    if isRefAt(ty, 0) {
         inner = unwrapRefTokens(ty);
         return typeFacts(penv, fnInfo, local, &inner, acc);
     };
     if acc.state.physical && wordIs(ty, 0, "named") {
         base = textAt(ty, 1);
         if isModelSequenceName(&penv.storage, &base) || isModelBoxName(&penv.storage, &base) || isModelSliceName(&penv.storage, &base) {
-            return structTypeFacts(penv, ty, local, acc);
+            return structTypeFacts(penv, ty, local, isParamLocal(fnInfo, local), acc);
         };
     };
     bc = boxContent(&penv.storage, ty);
@@ -582,7 +738,7 @@ fn typeFacts(
         return TypedSteps { ok: true, extra: acc.extra, steps: steps, state: alloc.state };
     };
     if wordIs(ty, 0, "named") {
-        return structTypeFacts(penv, ty, local, acc);
+        return structTypeFacts(penv, ty, local, isParamLocal(fnInfo, local), acc);
     };
     if wordIs(ty, 0, "tuple") {
         return tupleTypeFacts(ty, local, acc);
@@ -633,7 +789,15 @@ fn typeSteps(
     acc: TypedSteps
 ) -> TypedSteps ~ {
     if !acc.ok { return acc; };
-    if localIsOpaque(fnInfo, local) { return acc; };
+    if localIsOpaque(fnInfo, local) {
+        ltO = localTypeOf(fnInfo, local);
+        if ltO is Option::Some {
+            tyO = (ltO as Option::Some).value;
+            bdO = assumeTypeIntAndFieldBounds(penv, &tyO, local, acc.steps, acc.state);
+            return TypedSteps { ok: bdO.ok, extra: acc.extra, steps: bdO.steps, state: bdO.state };
+        };
+        return acc;
+    };
     lt = localTypeOf(fnInfo, local);
     if lt is Option::None { return TypedSteps { ok: false, extra: acc.extra, steps: acc.steps, state: acc.state }; };
     ltTy = (lt as Option::Some).value;
@@ -664,9 +828,9 @@ fn parseMakeDataRow(row: &List<Token>) -> ParsedMakeData ~ {
         for i in 0..(count as Option::Some).value {
             if !quotedAt(row, at) { return bad; };
             fname = textAt(row, at);
-            end = operandEnd(row, at + 1);
-            if end <= at + 1 || !validOperand(row, at + 1, end) { return bad; };
-            fields.push(MakeDataField { name: fname, op: sliceTokens(row, at + 1, end) });
+            end = operandEnd(row, at +| 1);
+            if end <= at +| 1 || !validOperand(row, at +| 1, end) { return bad; };
+            fields.push(MakeDataField { name: fname, op: sliceTokens(row, at +| 1, end) });
             at = end;
         };
     };
@@ -883,7 +1047,7 @@ fn encodeSequenceListOp(
         asize = arraySizeInfo(&ltTy);
         if asize.kind = 2 {
             found = findSizeParamLocal(fnInfo, &asize.paramName);
-            if !found.found || mid - 5 != 2 || !wordIs(row, 5, "copy") { return badComposite(acc.extra, acc.state); };
+            if !found.found || mid != 7 || !wordIs(row, 5, "copy") { return badComposite(acc.extra, acc.state); };
             lenLocal = integerAt(row, 6);
             if lenLocal is Option::None || (lenLocal as Option::Some).value != found.local { return badComposite(acc.extra, acc.state); };
         };
@@ -891,7 +1055,11 @@ fn encodeSequenceListOp(
         if !lenRef.ok { return badComposite(acc.extra, lenRef.state); };
         valRef = operandAt(row, mid, end, lenRef.state);
         if !valRef.ok { return badComposite(acc.extra, valRef.state); };
-        res = arraySteps(dest, lenRef.refVal, valRef.refVal, valRef.state);
+        res = if isGhostLocalOrFn(penv, fnInfo, dest) {
+            proofArraySteps(dest, lenRef.refVal, valRef.refVal, valRef.state)
+        } else {
+            arraySteps(dest, lenRef.refVal, valRef.refVal, valRef.state)
+        };
         if !res.ok { return badComposite(acc.extra, res.state); };
         steps = appendSteps(acc.steps, &res.steps);
         return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: res.state });
@@ -1079,7 +1247,7 @@ fn encodeCompositeAssignment(
     if wordIs(row, 2, "tupleindex") {
         opEnd = operandEnd(row, 3);
         idxOpt = integerAt(row, opEnd);
-        if opEnd <= 3 || opEnd + 1 != size(row) || !validOperand(row, 3, opEnd) || idxOpt is Option::None || (idxOpt as Option::Some).value < 0 {
+        if opEnd <= 3 || opEnd != size(row) - 1 || !validOperand(row, 3, opEnd) || idxOpt is Option::None || (idxOpt as Option::Some).value < 0 {
             return CompositeStmtResult { handled: true, ok: false, extra: acc.extra, steps: acc.steps, state: acc.state };
         };
         field = String::fromInt((idxOpt as Option::Some).value);
@@ -1112,11 +1280,11 @@ fn encodeCompositeAssignment(
     };
     if wordIs(row, 2, "readfield") {
         opEnd = operandEnd(row, 3);
-        if opEnd <= 3 || opEnd + 2 != size(row) || !validOperand(row, 3, opEnd) || !quotedAt(row, opEnd) || !quotedAt(row, opEnd + 1) {
+        if opEnd <= 3 || opEnd != size(row) - 2 || !validOperand(row, 3, opEnd) || !quotedAt(row, opEnd) || !quotedAt(row, opEnd +| 1) {
             return CompositeStmtResult { handled: true, ok: false, extra: acc.extra, steps: acc.steps, state: acc.state };
         };
         owner = textAt(row, opEnd);
-        field = textAt(row, opEnd + 1);
+        field = textAt(row, opEnd +| 1);
         src = operandAt(row, 3, opEnd, acc.state);
         if !src.ok { return CompositeStmtResult { handled: true, ok: false, extra: acc.extra, steps: acc.steps, state: src.state }; };
         ownerBase = baseNameOf(&owner);
@@ -1147,7 +1315,7 @@ fn encodeCompositeAssignment(
     };
     if wordIs(row, 2, "isvariant") {
         opEnd = operandEnd(row, 3);
-        if opEnd <= 3 || opEnd + 1 != size(row) || !validOperand(row, 3, opEnd) || !quotedAt(row, opEnd) {
+        if opEnd <= 3 || opEnd != size(row) - 1 || !validOperand(row, 3, opEnd) || !quotedAt(row, opEnd) {
             return CompositeStmtResult { handled: true, ok: false, extra: acc.extra, steps: acc.steps, state: acc.state };
         };
         vname = textAt(row, opEnd);
@@ -1159,7 +1327,7 @@ fn encodeCompositeAssignment(
     };
     if wordIs(row, 2, "asvariant") {
         opEnd = operandEnd(row, 3);
-        if opEnd <= 3 || opEnd + 1 != size(row) || !validOperand(row, 3, opEnd) || !quotedAt(row, opEnd) {
+        if opEnd <= 3 || opEnd != size(row) - 1 || !validOperand(row, 3, opEnd) || !quotedAt(row, opEnd) {
             return CompositeStmtResult { handled: true, ok: false, extra: acc.extra, steps: acc.steps, state: acc.state };
         };
         vname = textAt(row, opEnd);
@@ -1248,7 +1416,7 @@ fn testedBeforeGo(fnInfo: &FnInfo, preds: &HashMap<Int, Int>, source: Int, here:
                 if cond is Option::Some && no is Option::Some && (no as Option::Some).value = here {
                     vt = variantTestAt(&(*blk).lines, n - 1, (cond as Option::Some).value);
                     if vt.found && vt.object = source {
-                        matchCount = matchCount + 1;
+                        matchCount = matchCount +| 1;
                         matchBlock = (*blk).id;
                         matchVariant = vt.variantName;
                         matchBefore = vt.reassignedBefore;
@@ -1273,7 +1441,7 @@ fn testedBeforeGo(fnInfo: &FnInfo, preds: &HashMap<Int, Int>, source: Int, here:
             if size(term) = 2 && wordIs(term, 0, "goto") {
                 t = integerAt(term, 1);
                 if t is Option::Some && (t as Option::Some).value = here {
-                    gotoCount = gotoCount + 1;
+                    gotoCount = gotoCount +| 1;
                     gotoBlock = (*blk).id;
                 };
             };
@@ -1501,9 +1669,9 @@ fn supportedValueType(storage: &StorageInfo, table: &TypeTable, startTy: &List<T
                         if n > 0 {
                             for i in 0..n {
                                 if wordIs(&t, p, "type") {
-                                    te = typeEnd(&t, p + 1);
-                                    if te <= p + 1 { return false; };
-                                    work.push(sliceTokens(&t, p + 1, te));
+                                    te = typeEnd(&t, p +| 1);
+                                    if te <= p +| 1 { return false; };
+                                    work.push(sliceTokens(&t, p +| 1, te));
                                 };
                                 p = argEnd(&t, p);
                                 if p < 0 { return false; };

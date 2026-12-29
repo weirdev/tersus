@@ -713,15 +713,20 @@ fn emitScopeEnd(ls: LowSt, localMark: Int, guardLocal: Int) -> LowSt ~ {
 };
 fn emitScopeEndRange(ls: LowSt, localMark: Int, localEnd: Int, guardLocal: Int) -> LowSt ~ {
     if !ls.bHasOpen { return ls; };
-    revCount = if localEnd > localMark { localEnd - localMark } else { 0 };
+    revCount = if localMark >= 0 && localEnd > localMark { localEnd - localMark } else { 0 };
     if revCount > 0 || guardLocal >= 0 {
         cap = 0;
         if revCount > 0 { cap = revCount; };
         let revLocals: List<Int> = List::withCapacity(cap);
-        idx = localEnd - 1;
-        while idx >= localMark [{ affirm idx < localEnd; }] shrinks idx - localMark + 1 {
-            revLocals.push(idx);
-            idx = idx - 1;
+        if localMark >= 0 && localEnd > localMark {
+            idx = localEnd - 1;
+            while idx >= localMark
+                [{ affirm idx >= localMark - 1; affirm idx < localEnd; }]
+                shrinks idx - localMark + 1
+            {
+                revLocals.push(idx);
+                idx = idx - 1;
+            };
         };
         ls = emitStmt(ls, scopeEndStmt(guardLocal, revLocals));
     };
@@ -870,13 +875,13 @@ fn lowerDecisionSteps(ls: LowSt, src: &List<AstNode>, steps: &List<Int>, stepBlo
                     yesB = decisionTargetBlock(c.target, stepBlocks, armBlocks);
                     if yesB < 0 { return lwMalformed(ls, "invalid decision case target"); };
                     noB = fbB;
-                    if ci + 1 < nc {
+                    if ci < nc - 1 {
                         ls = newBlock(ls);
                         noB = ls.id;
                     };
                     ls = lowerCondition(ls, src, c.test, yesB, noB);
                     if !ls.ok { return ls; };
-                    if ci + 1 < nc { ls = openBlock(ls, noB); };
+                    if ci < nc - 1 { ls = openBlock(ls, noB); };
                 };
             };
         } else {
@@ -983,7 +988,8 @@ fn lowerLetElsePlan(ls: LowSt, src: &List<AstNode>, setup: Int, plan: Int, binde
     return lowerStatements(ls, src, &bindList);
 };
 fn planHasArmTarget(src: &List<AstNode>, steps: &List<Int>, armIdx: Int) -> Bool ~ {
-    target = -(armIdx + 1);
+    if armIdx < 0 { return false; };
+    target = (0 - 1) -| armIdx;
     for sid in steps {
         snd = nodeIn(src, sid);
         if snd is AstNode::DecisionBind {
@@ -1083,6 +1089,35 @@ fn lowerWhileLetPlan(ls: LowSt, src: &List<AstNode>, setup: Int, plan: Int, bind
     ls = leaveScope(ls);
     return openBlock(ls, exitB);
 };
+fn rewriteAsyncLoopStepStmts(stmts: &mut List<Stmt>, openStmts: &List<Int>, stepStart: Int) -> Int writes(stmts) ~ {
+    nOpen = size(openStmts);
+    if stepStart < 0 || stepStart >= nOpen { return 0; };
+    for si in stepStart..nOpen {
+        sid = get(openStmts, si);
+        if sid >= 0 && sid < size(stmts) {
+            stRec = clone(get(stmts, sid));
+            if stRec.kind is LStmt::Assign {
+                asg = stRec.kind as LStmt::Assign;
+                if asg.rv is LRv::Binary {
+                    bin = asg.rv as LRv::Binary;
+                    if bin.opName.eqStr("add") {
+                        stmts.set(sid, Stmt {
+                            kind: LStmt::Assign {
+                                dest: asg.dest,
+                                rv: LRv::ListOp { opName: String::fromStr("satAdd"), ops: [clone(bin.a), clone(bin.b)] },
+                                needsResolve: asg.needsResolve
+                            },
+                            readsPack: stRec.readsPack,
+                            packLocal: stRec.packLocal
+                        });
+                    };
+                };
+            };
+        };
+    };
+    return 0;
+};
+
 fn lowerWhile(ls: LowSt, src: &List<AstNode>, cond: Int, vs: Int, t: Int, body: List<Int>) -> LowSt ~ {
     ls.bHasLoopSyntax = true;
     ls = newBlock(ls);
@@ -1112,7 +1147,18 @@ fn lowerWhile(ls: LowSt, src: &List<AstNode>, cond: Int, vs: Int, t: Int, body: 
     ls = lowerStatements(ls, src, &body);
     if step >= 0 {
         ls = openLoopStep(ls);
-        if ls.bHasOpen { ls = lowerStatement(ls, src, step); } else { ls = skipStatement(ls, src, step); };
+        if ls.bHasOpen {
+            stepStart = size(ls.bOpenStmts);
+            ls = lowerStatement(ls, src, step);
+            if ls.ok && size(ls.bName.bytes) > 0 {
+                afNm = asyncFutureName(&ls.bName);
+                if HashMap::contains(&ls.types, &afNm) {
+                    dAs = rewriteAsyncLoopStepStmts(&mut ls.stmts, &ls.bOpenStmts, stepStart);
+                };
+            };
+        } else {
+            ls = skipStatement(ls, src, step);
+        };
     } else {
         if size(ls.bLoopTargets) = 0 { return lfail(ls, String::fromStr("Missing loop target")); };
         ls.bLoopTargets.pop();
@@ -1216,10 +1262,20 @@ fn lowerPackLoop(ls: LowSt, src: &List<AstNode>, indexName: String, elementName:
     ls = leaveScope(ls);
     blocks = [bodyB];
     k = blocksBefore;
-    while k < ls.bNextBlock [{ affirm k >= blocksBefore; }] shrinks ls.bNextBlock - k { blocks.push(k); k = k + 1; };
+    if blocksBefore <= ls.bNextBlock {
+        while k < ls.bNextBlock
+            [{ affirm k >= blocksBefore; affirm k <= ls.bNextBlock; }]
+            shrinks ls.bNextBlock - k
+        { blocks.push(k); k = k + 1; };
+    };
     locals = [];
-    k = elementLocal + 1;
-    while k < ls.bNextLocal [{ affirm k >= elementLocal + 1; }] shrinks ls.bNextLocal - k { locals.push(k); k = k + 1; };
+    if elementLocal >= 0 && elementLocal < ls.bNextLocal {
+        k = elementLocal + 1;
+        while k < ls.bNextLocal
+            [{ affirm k >= 0; affirm k <= ls.bNextLocal; }]
+            shrinks ls.bNextLocal - k
+        { locals.push(k); k = k + 1; };
+    };
     elementType = String::new();
     if lwKind(&ls, elementTy) = TyKind::Param {
         er = ltyRef(&ls, elementTy);
@@ -2063,7 +2119,7 @@ fn namedIn(ls: &LowSt, t: Int, out: HashMap<String, Int>) -> HashMap<String, Int
         n = size(get(ls.tys, t).args);
         out = namedIn(ls, argOf(ls, t, n - 1), out);
         i = 0;
-        while i + 1 < n [{ affirm i >= 0; }] shrinks n - i { out = namedIn(ls, argOf(ls, t, i), out); i = i + 1; };
+        while i + 1 < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i { out = namedIn(ls, argOf(ls, t, i), out); i = i + 1; };
         return out;
     };
     return out;
@@ -2089,7 +2145,7 @@ fn badArray(ls: &LowSt, t: Int) -> Int ~ {
         b = badArray(ls, argOf(ls, t, n - 1));
         if b >= 0 { return b; };
         i = 0;
-        while i + 1 < n [{ affirm i >= 0; }] shrinks n - i {
+        while i + 1 < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
             c = badArray(ls, argOf(ls, t, i));
             if c >= 0 { return c; };
             i = i + 1;
@@ -2147,7 +2203,7 @@ fn resolveDataTypeName(ls: LowSt, rawName: &String, l: Int, locals: &List<LDecl>
     t = localTy(locals, l);
     name = clone(*rawName);
     vat = lwLastColons(rawName);
-    if vat >= 0 && vat + 2 <= size(rawName.bytes) {
+    if vat >= 0 && vat <= size(rawName.bytes) - 2 {
         sv = rawName.asStr();
         vownerV = sv.sub(0, vat);
         vsufV = sv.sub(vat, sv.bytes.len);

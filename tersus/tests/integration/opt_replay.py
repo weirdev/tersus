@@ -184,9 +184,9 @@ def exercise(tersus, clang, root, *, extra_cases=()):
     compare('clone', PURE.encode(), b'3\n', changed=True)
     compare('effects', EFFECT.encode(), b'CBAA3\n')
     compare('pack', PACK.encode(), b'41\n', pack=True)
-    kind, expected, source = corpus_case('clone_elision.tests', 'Clone elision preserves checked overflow in a helper')
-    assert kind == b'KIND run-trap'
-    compare('trap', source, expected, trap=True)
+    kind, expected, source = corpus_case('clone_elision.tests', 'Clone elision preserves trapping helper')
+    assert kind == b'KIND run-exit' and expected == b'3'
+    compare('trap', source, b'', trap=True)
     compare('nonreturn', NONRETURN.encode(), b'', nonreturn=True)
     compare('borrow-noop', b'return 42;\n', b'42\n', borrow_work=(1, 0, 0, 0))
     # Signature changes alone unlock the next caller, even with no Move rewrites.
@@ -234,17 +234,17 @@ writeByte(66u8);
 %s
 return x;
 '''
-    boom = b'@noinline\nfn boom(n: Int) -> Int { return n * 4611686018427387904; };\n'
-    compare('early-drop-overflow', boom + temporary % (b'', b'return boom(self.n);', b''),
-            b'Integer overflow', trap=True, trap_stdout=b'B')
+    boom = b'import std::io { stdout, Write };\n@noinline\nfn boom(n: Int) -> Int ~ { out = stdout(); flushed = out.flush(); return intrinsic::trap(n); };\n'
+    compare('early-drop-overflow', boom + temporary % (b'~', b'return boom(self.n);', b''),
+            b'', trap=True, trap_stdout=b'B')
     nested = boom + b'''struct Inner { n: Int };
-impl Drop for Inner { fn drop(self: Self) -> Int { return boom(self.n); }; };
+impl Drop for Inner { fn drop(self: Self) -> Int ~ { return boom(self.n); }; };
 struct Outer { x: Int, inner: Inner };
 x = (Outer { x: 42, inner: Inner { n: 3 } }).x;
 writeByte(66u8);
 return x;
 '''
-    compare('early-drop-nested', nested, b'Integer overflow', trap=True, trap_stdout=b'B')
+    compare('early-drop-nested', nested, b'', trap=True, trap_stdout=b'B')
     spin = b'import std::io { stdout, Write };\n@noinline\nfn spin(n: Int) -> Int ~ { while n > 0 ~ { }; return 0; };\n'
     compare('early-drop-nonreturn', spin + temporary % (b'~', b'return spin(self.n);', b'out = stdout(); flushed = out.flush();'),
             b'B', nonreturn=True)
@@ -265,11 +265,9 @@ w = Wrapped { items: [10, 20, 30] };
 writeByte(66u8);
 return size(w.items);
 '''
-    bomb = b'''@noinline
-fn boom(n: Int) -> Int { return n * 4611686018427387904; };
-'''
-    destructor = b'impl Drop for Wrapped { fn drop(self: Self) -> Int { return boom(size(self.items)); }; };'
-    compare('literal-custom-drop', bomb + literal % destructor, b'Integer overflow', trap=True, trap_stdout=b'B')
+    bomb = boom
+    destructor = b'impl Drop for Wrapped { fn drop(self: Self) -> Int ~ { return boom(size(self.items)); }; };'
+    compare('literal-custom-drop', bomb + literal % destructor, b'', trap=True, trap_stdout=b'B')
     optimized, plain = compare('literal-storage-only', literal % b'', b'B3\n')
     alloc = b'call ptr @tersus_addr_alloc(i64 3, i64 8)'
     assert alloc in plain and alloc not in optimized, 'ordinary readonly literal should still use static storage'

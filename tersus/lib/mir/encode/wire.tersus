@@ -1316,6 +1316,10 @@ enum ValidatorSymbol<'a> {
     Lambda { key: Str<'a> },
     Op { name: Str<'a> },
 };
+// `extracted`: read out of a proof-built sequence, so its own elements were never range checked.
+struct ProofSeqEntry { pub local: Int, pub hasElem: Bool, pub elem: ValueRef, pub hasParent: Bool, pub parent: ValueRef, pub extracted: Bool };
+impl Clone for ProofSeqEntry { };
+
 struct SymbolTable {
     pub fields: HashMap<String, Int>,
     pub boxFields: HashMap<String, Int>,
@@ -1330,6 +1334,14 @@ struct SymbolTable {
     pub ops: HashMap<String, Int>,
     pub fieldIds: List<Int>,
     pub ctorIds: List<Int>,
+    pub proofSeqs: List<ProofSeqEntry>,
+    pub seqElemTypes: HashMap<Int, List<Token>>,
+    pub structLocalTypes: HashMap<Int, String>,
+    // Locals holding a stored value, so every `Int` inside is known to fit. A contract term may not.
+    pub storedLocals: HashSet<Int>,
+    pub exactGhostTemps: HashSet<Int>,
+    pub inAssume: Bool,
+    pub skipIntRangeChecks: Bool,
 };
 impl Clone for SymbolTable { };
 fn emptySymbolTable() -> SymbolTable ~ {
@@ -1347,6 +1359,13 @@ fn emptySymbolTable() -> SymbolTable ~ {
         ops: HashMap::new(),
         fieldIds: [],
         ctorIds: [],
+        proofSeqs: [],
+        seqElemTypes: HashMap::new(),
+        structLocalTypes: HashMap::new(),
+        storedLocals: HashSet::new(),
+        exactGhostTemps: HashSet::new(),
+        inAssume: false,
+        skipIntRangeChecks: false,
     };
 };
 struct CtorFieldId { pub ctor: Int, pub field: Int, pub index: Int };
@@ -1510,6 +1529,8 @@ fn pushScalarRelNodes(base: &List<AstNode>, extra: List<AstNode>, callF: Int, lh
 
 fn mkScalarRelWithHead(base: &List<AstNode>, extra: List<AstNode>, origG: GhostInt, callF: Int, lhs: Int, rhs: Int) -> SplitPayload
     [{
+        affirm origG.v >= 0 - 9223372036854775807 - 1;
+        affirm origG.v <= 9223372036854775807;
         affirm scalarRelOfProof(base, extra, origG.v).found === true;
         affirm scalarRelOfProof(base, extra, origG.v).callF = callF;
         affirm lhs >= 0;
@@ -1557,7 +1578,7 @@ fn splitAddName(base: &List<AstNode>, extra: List<AstNode>, text: String) -> Spl
                 parts.push(text.slice(start, i));
                 start = i; chars = 0;
             };
-            chars = chars + 1;
+            chars = chars +| 1;
         };
     };
     parts.push(text.slice(start, length));
@@ -1575,7 +1596,7 @@ fn splitAddName(base: &List<AstNode>, extra: List<AstNode>, text: String) -> Spl
         }]
         shrinks nParts - pi
     {
-        next = bn + size(&curExtra);
+        next = bn +| size(&curExtra);
         curExtra.push(AstNode::Name { value: AstName::Part { text: clone(get(&parts, nParts - pi - 1)), tail: tail } });
         tail = next;
         pi = pi + 1;
@@ -1867,6 +1888,42 @@ struct BuildState {
     pub keepNotes: Bool,
     pub currentLine: Int
 };
+fn copyProofValueMeta(state: BuildState, src: &ValueRef, dst: Int) -> BuildState ~ {
+    if !(*src is ValueRef::Local) { return state; };
+    sloc = ((*src) as ValueRef::Local).local;
+    if state.symbols.storedLocals.contains(&sloc) {
+        isNew = state.symbols.storedLocals.insert(dst);
+    };
+    seIdx = state.symbols.seqElemTypes.lookupIndex(&sloc);
+    if seIdx >= 0 {
+        ety = clone(*state.symbols.seqElemTypes.valueRefAt(seIdx));
+        state.symbols.seqElemTypes.insert(dst, ety);
+    };
+    stIdx = state.symbols.structLocalTypes.lookupIndex(&sloc);
+    if stIdx >= 0 {
+        sty = clone(*state.symbols.structLocalTypes.valueRefAt(stIdx));
+        state.symbols.structLocalTypes.insert(dst, sty);
+    };
+    hasSeq = false;
+    isExt = false;
+    for ent in &state.symbols.proofSeqs {
+        if ent.local = sloc {
+            hasSeq = true;
+            if ent.extracted { isExt = true; };
+        };
+    };
+    if hasSeq {
+        state.symbols.proofSeqs.push(ProofSeqEntry {
+            local: dst,
+            hasElem: false,
+            elem: termRef(0),
+            hasParent: !isExt,
+            parent: if isExt { termRef(0) } else { clone(*src) },
+            extracted: isExt
+        });
+    };
+    return state;
+};
 fn emptyBuildWithLocals(programLocalLimit: Int) -> BuildState ~ {
     lim = programLocalLimit;
     if lim < 1 { lim = 1; };
@@ -1911,12 +1968,12 @@ struct ArenaStepsResult { pub ok: Bool, pub extra: List<AstNode>, pub steps: Lis
 struct RefResult { pub refVal: ValueRef, pub state: BuildState, pub ok: Bool };
 fn fresh(b: BuildState) -> IdResult ~ {
     i = b.nextTerm;
-    dNt = mem::replace(&mut b.nextTerm, i + 1);
+    dNt = mem::replace(&mut b.nextTerm, i +| 1);
     return IdResult { id: i, state: b, ok: true };
 };
 fn freshLocal(b: BuildState) -> IdResult ~ {
     i = b.nextTempLocal;
-    dNt = mem::replace(&mut b.nextTempLocal, i + 1);
+    dNt = mem::replace(&mut b.nextTempLocal, i +| 1);
     return IdResult { id: i, state: b, ok: true };
 };
 fn canonicalCtorKey<'a>(name: Str<'a>) -> CowStr<'a> ~ {
@@ -1929,7 +1986,7 @@ fn canonicalCtorKey<'a>(name: Str<'a>) -> CowStr<'a> ~ {
         b = toInt(sliceGetByte(name.bytes, i));
         if b = 60 {
             if depth = 0 && firstLt < 0 { firstLt = i; };
-            depth = depth + 1;
+            depth = depth +| 1;
         } else if b = 62 && depth > 0 {
             depth = depth - 1;
         } else if depth = 0 && b = 58 && i + 1 < n && toInt(sliceGetByte(name.bytes, i + 1)) = 58 {
@@ -1959,7 +2016,7 @@ fn internSymbol<'a>(sym: ValidatorSymbol<'a>, b: &mut BuildState) -> Int ~ {
             idx = (*b).symbols.fields.lookupIndex(&name);
             if idx >= 0 { return *(*b).symbols.fields.valueRefAt(idx); };
             i = (*b).nextTerm;
-            (*b).nextTerm = i + 1;
+            (*b).nextTerm = i +| 1;
             (*b).symbols.fields.insert(name.toString(), i);
             (*b).symbols.fieldIds.push(i);
             return i;
@@ -1968,7 +2025,7 @@ fn internSymbol<'a>(sym: ValidatorSymbol<'a>, b: &mut BuildState) -> Int ~ {
             idx = (*b).symbols.boxFields.lookupIndex(&name);
             if idx >= 0 { return *(*b).symbols.boxFields.valueRefAt(idx); };
             i = (*b).nextTerm;
-            (*b).nextTerm = i + 1;
+            (*b).nextTerm = i +| 1;
             (*b).symbols.boxFields.insert(name.toString(), i);
             (*b).symbols.fieldIds.push(i);
             return i;
@@ -1979,7 +2036,7 @@ fn internSymbol<'a>(sym: ValidatorSymbol<'a>, b: &mut BuildState) -> Int ~ {
             idx = (*b).symbols.ctors.lookupIndex(&ck);
             if idx >= 0 { return *(*b).symbols.ctors.valueRefAt(idx); };
             i = (*b).nextTerm;
-            (*b).nextTerm = i + 1;
+            (*b).nextTerm = i +| 1;
             (*b).symbols.ctors.insert(cname.intoOwned(), i);
             (*b).symbols.ctorIds.push(i);
             return i;
@@ -1988,7 +2045,7 @@ fn internSymbol<'a>(sym: ValidatorSymbol<'a>, b: &mut BuildState) -> Int ~ {
             idx = (*b).symbols.tupleCtors.lookupIndex(&arity);
             if idx >= 0 { return *(*b).symbols.tupleCtors.valueRefAt(idx); };
             i = (*b).nextTerm;
-            (*b).nextTerm = i + 1;
+            (*b).nextTerm = i +| 1;
             (*b).symbols.tupleCtors.insert(arity, i);
             (*b).symbols.ctorIds.push(i);
             return i;
@@ -1997,7 +2054,7 @@ fn internSymbol<'a>(sym: ValidatorSymbol<'a>, b: &mut BuildState) -> Int ~ {
             idx = (*b).symbols.calls.lookupIndex(&name);
             if idx >= 0 { return *(*b).symbols.calls.valueRefAt(idx); };
             i = (*b).nextTerm;
-            (*b).nextTerm = i + 1;
+            (*b).nextTerm = i +| 1;
             (*b).symbols.calls.insert(name.toString(), i);
             return i;
         },
@@ -2007,7 +2064,7 @@ fn internSymbol<'a>(sym: ValidatorSymbol<'a>, b: &mut BuildState) -> Int ~ {
             idx = (*b).symbols.enumFamilies.lookupIndex(&ck);
             if idx >= 0 { return *(*b).symbols.enumFamilies.valueRefAt(idx); };
             i = (*b).nextTerm;
-            (*b).nextTerm = i + 1;
+            (*b).nextTerm = i +| 1;
             (*b).symbols.enumFamilies.insert(cfam.intoOwned(), i);
             return i;
         },
@@ -2017,7 +2074,7 @@ fn internSymbol<'a>(sym: ValidatorSymbol<'a>, b: &mut BuildState) -> Int ~ {
             idx = (*b).symbols.variants.lookupIndex(&ck);
             if idx >= 0 { return *(*b).symbols.variants.valueRefAt(idx); };
             i = (*b).nextTerm;
-            (*b).nextTerm = i + 1;
+            (*b).nextTerm = i +| 1;
             (*b).symbols.variants.insert(cv.intoOwned(), i);
             return i;
         },
@@ -2027,7 +2084,7 @@ fn internSymbol<'a>(sym: ValidatorSymbol<'a>, b: &mut BuildState) -> Int ~ {
             idx = (*b).symbols.isVariants.lookupIndex(&ck);
             if idx >= 0 { return *(*b).symbols.isVariants.valueRefAt(idx); };
             i = (*b).nextTerm;
-            (*b).nextTerm = i + 1;
+            (*b).nextTerm = i +| 1;
             (*b).symbols.isVariants.insert(civ.intoOwned(), i);
             return i;
         },
@@ -2035,7 +2092,7 @@ fn internSymbol<'a>(sym: ValidatorSymbol<'a>, b: &mut BuildState) -> Int ~ {
             idx = (*b).symbols.ghostOps.lookupIndex(&name);
             if idx >= 0 { return *(*b).symbols.ghostOps.valueRefAt(idx); };
             i = (*b).nextTerm;
-            (*b).nextTerm = i + 1;
+            (*b).nextTerm = i +| 1;
             (*b).symbols.ghostOps.insert(name.toString(), i);
             return i;
         },
@@ -2043,7 +2100,7 @@ fn internSymbol<'a>(sym: ValidatorSymbol<'a>, b: &mut BuildState) -> Int ~ {
             idx = (*b).symbols.lambdas.lookupIndex(&key);
             if idx >= 0 { return *(*b).symbols.lambdas.valueRefAt(idx); };
             i = (*b).nextTerm;
-            (*b).nextTerm = i + 1;
+            (*b).nextTerm = i +| 1;
             (*b).symbols.lambdas.insert(key.toString(), i);
             return i;
         },
@@ -2051,7 +2108,7 @@ fn internSymbol<'a>(sym: ValidatorSymbol<'a>, b: &mut BuildState) -> Int ~ {
             idx = (*b).symbols.ops.lookupIndex(&name);
             if idx >= 0 { return *(*b).symbols.ops.valueRefAt(idx); };
             i = (*b).nextTerm;
-            (*b).nextTerm = i + 1;
+            (*b).nextTerm = i +| 1;
             (*b).symbols.ops.insert(name.toString(), i);
             return i;
         },
@@ -2143,7 +2200,7 @@ fn literalInt(n: Int, b: BuildState) -> IdResult ~ {
         return IdResult { id: clone(*b.literalIds.valueRefAt(p5i90)), state: b, ok: true };
     };
     i = b.nextTerm;
-    dNt = mem::replace(&mut b.nextTerm, i + 1);
+    dNt = mem::replace(&mut b.nextTerm, i +| 1);
     entry = ConstantTerm { id: i, kind: ConstantKind::IntConst, value: viSmall(n) };
     toks = [word(String::fromStr("const")), word(String::fromStr("int")), intToken(n)];
     b.literalIds.insert(key, i);
@@ -2170,7 +2227,7 @@ fn literalBigInt(decimal: &String, b: BuildState) -> IdResult ~ {
         return IdResult { id: clone(*b.literalIds.valueRefAt(pIdx)), state: b, ok: true };
     };
     i = b.nextTerm;
-    dNt = mem::replace(&mut b.nextTerm, i + 1);
+    dNt = mem::replace(&mut b.nextTerm, i +| 1);
     entry = ConstantTerm { id: i, kind: ConstantKind::IntConst, value: (viOpt as Option::Some).value };
     toks = [word(String::fromStr("const")), word(String::fromStr("int")), word(clone(decimal))];
     b.literalIds.insert(key, i);
@@ -2201,11 +2258,11 @@ fn literalAt(ts: &List<Token>, at: Int, end: Int, b: BuildState) -> IdResult ~ {
     if tag.same("list") || tag.same("array") {
         ctor = ValidatorBuiltin::ListLit;
         if tag.same("array") { ctor = ValidatorBuiltin::ArrayLit; };
-        n = numberAt(ts, at + 1);
+        n = numberAt(ts, at +| 1);
         if n < 0 { return IdResult { id: 0, state: b, ok: false }; };
         cur = b;
         ids = [];
-        p = at + 2;
+        p = at +| 2;
         for idx in 0..n {
             nextP = constItemEnd(ts, p);
             if nextP <= p || nextP > end { return IdResult { id: 0, state: cur, ok: false }; };
@@ -2239,7 +2296,7 @@ fn literalAt(ts: &List<Token>, at: Int, end: Int, b: BuildState) -> IdResult ~ {
         return IdResult { id: fRes.id, state: st, ok: true };
     };
     if tag.same("int") {
-        parsed = integerAt(ts, at + 1);
+        parsed = integerAt(ts, at +| 1);
         if parsed is Option::Some {
             fRes = fresh(b);
             st = fRes.state;
@@ -2249,7 +2306,7 @@ fn literalAt(ts: &List<Token>, at: Int, end: Int, b: BuildState) -> IdResult ~ {
             st.literalTerms.push(entry);
             return IdResult { id: fRes.id, state: st, ok: true };
         };
-        if at + 1 < end {
+        if at < end - 1 {
             tok = get(ts, at + 1);
             if !tok.quoted && isValidSignedDecimal(&tok.text) {
                 return literalBigInt(&tok.text, b);
@@ -2260,7 +2317,7 @@ fn literalAt(ts: &List<Token>, at: Int, end: Int, b: BuildState) -> IdResult ~ {
     if tag.same("bool") {
         bv = 0;
         btext = "false";
-        if wordIs(ts, at + 1, "true") { bv = 1; btext = "true"; } else if !wordIs(ts, at + 1, "false") { return IdResult { id: 0, state: b, ok: false }; };
+        if wordIs(ts, at +| 1, "true") { bv = 1; btext = "true"; } else if !wordIs(ts, at +| 1, "false") { return IdResult { id: 0, state: b, ok: false }; };
         fRes = fresh(b);
         st = fRes.state;
         entry = ConstantTerm { id: fRes.id, kind: ConstantKind::BoolConst, value: viSmall(bv) };
@@ -2270,9 +2327,9 @@ fn literalAt(ts: &List<Token>, at: Int, end: Int, b: BuildState) -> IdResult ~ {
         return IdResult { id: fRes.id, state: st, ok: true };
     };
     if tag.same("float") {
-        if at + 1 >= size(ts) { return IdResult { id: 0, state: b, ok: false }; };
+        if at >= size(ts) - 1 { return IdResult { id: 0, state: b, ok: false }; };
         fk = floatKindFromWire(&get(ts, at + 1).text);
-        bn = integerAt(ts, at + 2);
+        bn = integerAt(ts, at +| 2);
         if fk is Option::None || bn is Option::None { return IdResult { id: 0, state: b, ok: false }; };
         is64 = floatKindBits((fk as Option::Some).value) = 64;
         ckind = if is64 { ConstantKind::F64Const } else { ConstantKind::F32Const };
@@ -2314,12 +2371,12 @@ fn literalFloat(is64: Bool, bits: Int, b: BuildState) -> IdResult ~ {
 };
 fn constItemEnd(ts: &List<Token>, at: Int) -> Int ~ {
     tag = textStrAt(ts, at);
-    if tag.same("float") { return at + 3; };
-    if tag.same("int") || tag.same("bool") || tag.same("fn") { return at + 2; };
+    if tag.same("float") { return at +| 3; };
+    if tag.same("int") || tag.same("bool") || tag.same("fn") { return at +| 2; };
     if tag.same("list") || tag.same("array") {
-        n = numberAt(ts, at + 1);
+        n = numberAt(ts, at +| 1);
         if n < 0 { return 0 - 1; };
-        p = at + 2;
+        p = at +| 2;
         for i in 0..n {
             p = constItemEnd(ts, p);
             if p < 0 { return 0 - 1; };
@@ -2327,11 +2384,11 @@ fn constItemEnd(ts: &List<Token>, at: Int) -> Int ~ {
         return p;
     };
     if tag.same("data") {
-        n = numberAt(ts, at + 2);
+        n = numberAt(ts, at +| 2);
         if n < 0 { return 0 - 1; };
-        p = at + 3;
+        p = at +| 3;
         for i in 0..n {
-            p = constItemEnd(ts, p + 1);
+            p = constItemEnd(ts, p +| 1);
             if p < 0 { return 0 - 1; };
         };
         return p;
@@ -2340,17 +2397,17 @@ fn constItemEnd(ts: &List<Token>, at: Int) -> Int ~ {
 };
 fn operandAt(ts: &List<Token>, at: Int, end: Int, b: BuildState) -> RefResult ~ {
     if wordIs(ts, at, "copy") {
-        loc = integerAt(ts, at + 1);
+        loc = integerAt(ts, at +| 1);
         if loc is Option::None { return RefResult { refVal: termRef(0), state: b, ok: false }; };
         return RefResult { refVal: localRef((loc as Option::Some).value), state: b, ok: true };
     };
     if wordIs(ts, at, "term") {
-        tid = integerAt(ts, at + 1);
+        tid = integerAt(ts, at +| 1);
         if tid is Option::None { return RefResult { refVal: termRef(0), state: b, ok: false }; };
         return RefResult { refVal: termRef((tid as Option::Some).value), state: b, ok: true };
     };
     if wordIs(ts, at, "const") {
-        lit = literalAt(ts, at + 1, end, b);
+        lit = literalAt(ts, at +| 1, end, b);
         if !lit.ok { return RefResult { refVal: termRef(0), state: lit.state, ok: false }; };
         return RefResult { refVal: termRef(lit.id), state: lit.state, ok: true };
     };
@@ -2395,4 +2452,36 @@ fn contextWithApps(b: &BuildState, apps: List<ApplicationTerm>) -> ValidatorCont
         differences: [],
     };
 };
-impl Clone for BuildState { };
+fn cloneBuildState(s: &BuildState) -> BuildState ~ {
+    return BuildState {
+        nextTerm: (*s).nextTerm,
+        programLocalLimit: (*s).programLocalLimit,
+        nextTempLocal: (*s).nextTempLocal,
+        literalIds: clone((*s).literalIds),
+        literalTokens: clone((*s).literalTokens),
+        literalTerms: clone((*s).literalTerms),
+        literalApps: clone((*s).literalApps),
+        symbols: clone((*s).symbols),
+        ctorFields: clone((*s).ctorFields),
+        inlineDepth: (*s).inlineDepth,
+        inTemplate: (*s).inTemplate,
+        hardRefusal: (*s).hardRefusal,
+        hasProofCallPre: (*s).hasProofCallPre,
+        hasSelectedCallPre: (*s).hasSelectedCallPre,
+        inCalleeEnsures: (*s).inCalleeEnsures,
+        exports: clone((*s).exports),
+        lambdas: clone((*s).lambdas),
+        recipeBlockEntry: (*s).recipeBlockEntry,
+        keepForalls: (*s).keepForalls,
+        hasDefined: (*s).hasDefined,
+        defined: clone((*s).defined),
+        physical: (*s).physical,
+        useAddrAlgebra: (*s).useAddrAlgebra,
+        isCopy: (*s).isCopy,
+        isGeneric: (*s).isGeneric,
+        hasLive: (*s).hasLive,
+        live: clone((*s).live),
+        keepNotes: (*s).keepNotes,
+        currentLine: (*s).currentLine
+    };
+};

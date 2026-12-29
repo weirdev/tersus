@@ -21,9 +21,9 @@ import data::codec::codec {
     floatKindIsRaw,
     floatKindWire
 };
-import data::defs::defs { defImplNameForCheckNameMap };
+import data::defs::defs { defBaseName, defImplNameForCheckNameMap, defIsGhost };
 import data::intrinsics::intrinsics { AstPrim };
-import data::meta::meta { FnKind, Span };
+import data::meta::meta { FnKind, LocalKind, Span };
 import data::reader::reader { nodeRefs };
 import data::validator::validator {
     ExecutionEnd, ExecutionStep, LocalBindingPair, ValidatorBuiltin, ValidatorContext, ValidatorFn, ValueRef,
@@ -46,9 +46,14 @@ import mir::analysis::fninfo {
     protocolStorageOf,
     splitEnvOf
 };
-import mir::analysis::liveness { LocalBlockLiveness };
+import mir::analysis::liveness {
+    LocalBlockLiveness,
+    LocalLiveTransfer,
+    localStmtTransfer,
+    localTermTransfer
+};
 import mir::analysis::rows { blockTermLine, parseCallTerm, parseRefSteps, termSuccessors };
-import mir::analysis::types { TypeDeclInfo, TypeTable, baseNameOf, buildTypeTable };
+import mir::analysis::types { TypeDeclInfo, TypeTable, baseNameOf, buildTypeTable, listElement };
 import mir::encode::analysis {
     aliasingOfWithConflicted, candidateModelled, candidatePlaces,
     definitelyAssigned, intListHas, invariantParents, loopRegions, mutRefParamFnsOf,
@@ -60,7 +65,7 @@ import mir::encode::calls {
 import mir::encode::checks { buildCallGraph, localTypeOf };
 import mir::encode::composites {
     TypedSteps, WordRange, buildInvariantsMap, encodeCompositeAssignment, narrowedInputFacts, enumSwitchBranch, variantTestAt,
-    sizeParameterSteps, typeSteps, validOperand, validSizeParams
+    sizeParameterSteps, typeIntKindBounded, typeSteps, validOperand, validSizeParams
 };
 import mir::encode::contracts {
     ContractSectionResult, RuleState, appendSteps, contractSteps, definitionEnvSplit, exportContractDefs, exprToProof,
@@ -89,6 +94,7 @@ import mir::encode::sequence { applyStep };
 import mir::encode::types {
     ProgramEnv,
     buildGenericStructParams,
+    buildGhostFnSet,
     buildInstanceTargets,
     buildSharedEnvData,
     buildStubBlanketSpecs,
@@ -112,6 +118,7 @@ import mir::encode::wire {
     assignStep,
     assumeStep,
     checkStep,
+    copyProofValueMeta,
     contextWithApps,
     emptyBuildWithLocals,
     encStep,
@@ -144,6 +151,7 @@ import mir::full::tokens {
     textAt,
     textStrAt,
     typeEnd,
+    unwrapRefTokens,
     word,
     wordIs
 };
@@ -195,18 +203,16 @@ fn checkDestIntRange(fnInfo: &FnInfo, dest: Int, steps: List<EncStep>, state: Bu
     dkOpt = destIntKind(fnInfo, dest);
     if dkOpt is Option::Some {
         dk = (dkOpt as Option::Some).value;
-        if !(dk is IntKind::I64) {
-            loDec = intKindMinDecimal(dk);
-            hiDec = intKindMaxPlusOneDecimal(dk);
-            low = literalBigInt(loDec.toString(), state);
-            if !low.ok { return badBinary(steps, low.state); };
-            high = literalBigInt(hiDec.toString(), low.state);
-            if !high.ok { return badBinary(steps, high.state); };
-            s2 = steps;
-            s2.push(checkStep(3, termRef(low.id), localRef(dest)));
-            s2.push(checkStep(2, localRef(dest), termRef(high.id)));
-            return BinaryResult { ok: true, steps: s2, state: high.state, isCompare: false, rel: 0 - 1, leftLocal: 0, rightLocal: 0 };
-        };
+        loDec = intKindMinDecimal(dk);
+        hiDec = intKindMaxPlusOneDecimal(dk);
+        low = literalBigInt(loDec.toString(), state);
+        if !low.ok { return badBinary(steps, low.state); };
+        high = literalBigInt(hiDec.toString(), low.state);
+        if !high.ok { return badBinary(steps, high.state); };
+        s2 = steps;
+        s2.push(checkStep(3, termRef(low.id), localRef(dest)));
+        s2.push(checkStep(2, localRef(dest), termRef(high.id)));
+        return BinaryResult { ok: true, steps: s2, state: high.state, isCompare: false, rel: 0 - 1, leftLocal: 0, rightLocal: 0 };
     };
     return BinaryResult { ok: true, steps: steps, state: state, isCompare: false, rel: 0 - 1, leftLocal: 0, rightLocal: 0 };
 };
@@ -276,10 +282,10 @@ fn floatAssumeFinite(dest: Int, steps: List<EncStep>, st: BuildState) -> StepsRe
 };
 fn operandFloatKind(fnInfo: &FnInfo, row: &List<Token>, start: Int) -> Option<FloatKind> ~ {
     if wordIs(row, start, "copy") || wordIs(row, start, "move") {
-        loc = integerAt(row, start + 1);
+        loc = integerAt(row, start +| 1);
         if loc is Option::Some { return destFloatKind(fnInfo, (loc as Option::Some).value); };
-    } else if wordIs(row, start, "const") && wordIs(row, start + 1, "float") {
-        if start + 2 >= 0 && start + 2 < size(row) {
+    } else if wordIs(row, start, "const") && wordIs(row, start +| 1, "float") {
+        if start >= 0 && start < size(row) - 2 {
             return floatKindFromWire(&get(row, start + 2).text);
         };
     };
@@ -287,19 +293,19 @@ fn operandFloatKind(fnInfo: &FnInfo, row: &List<Token>, start: Int) -> Option<Fl
 };
 fn operandIsU128(fnInfo: &FnInfo, row: &List<Token>, start: Int) -> Bool ~ {
     if wordIs(row, start, "copy") || wordIs(row, start, "move") {
-        loc = integerAt(row, start + 1);
+        loc = integerAt(row, start +| 1);
         if loc is Option::Some {
             ikOpt = destIntKind(fnInfo, (loc as Option::Some).value);
             if ikOpt is Option::Some { return (ikOpt as Option::Some).value is IntKind::U128; };
         };
-    } else if wordIs(row, start, "const") && wordIs(row, start + 1, "word") {
-        return textStrAt(row, start + 2).same("u128");
+    } else if wordIs(row, start, "const") && wordIs(row, start +| 1, "word") {
+        return textStrAt(row, start +| 2).same("u128");
     };
     return false;
 };
 fn floatIntBoundLoBits(is64: Bool, signed: Bool, bits: Int) -> Int ~ {
     if !signed { return 0; };
-    exp = (if is64 { 1023 } else { 127 }) + (bits - 1);
+    exp = (if is64 { 1023 } else { 127 }) +| (bits -| 1);
     if is64 { return intrinsic::bitOr(-9223372036854775808, intrinsic::shl(exp, 52)); };
     return intrinsic::bitOr(2147483648, intrinsic::shl(exp, 23));
 };
@@ -307,8 +313,8 @@ fn floatIntBoundHasHi(is64: Bool, signed: Bool, bits: Int) -> Bool ~ {
     return is64 || signed || bits < 128;
 };
 fn floatIntBoundHiBits(is64: Bool, signed: Bool, bits: Int) -> Int ~ {
-    pow = if signed { bits - 1 } else { bits };
-    exp = (if is64 { 1023 } else { 127 }) + pow;
+    pow = if signed { bits -| 1 } else { bits };
+    exp = (if is64 { 1023 } else { 127 }) +| pow;
     if is64 { return intrinsic::shl(exp, 52); };
     return intrinsic::shl(exp, 23);
 };
@@ -316,17 +322,82 @@ fn operandNumericTag(fnInfo: &FnInfo, row: &List<Token>, start: Int) -> Str<'sta
     fk = operandFloatKind(fnInfo, row, start);
     if fk is Option::Some { return floatKindWire((fk as Option::Some).value); };
     if wordIs(row, start, "copy") || wordIs(row, start, "move") {
-        loc = integerAt(row, start + 1);
+        loc = integerAt(row, start +| 1);
         if loc is Option::Some {
             ik = destIntKind(fnInfo, (loc as Option::Some).value);
             if ik is Option::Some { return intKindSuffix((ik as Option::Some).value); };
         };
-    } else if wordIs(row, start, "const") && wordIs(row, start + 1, "int") {
+    } else if wordIs(row, start, "const") && wordIs(row, start +| 1, "int") {
         return "i64";
     };
     return "other";
 };
-fn binaryAssignment(fnInfo: &FnInfo, dest: Int, row: &List<Token>, acc: StepsResult) -> BinaryResult ~ {
+fn isExactArithmeticRow(row: &List<Token>) -> Bool ~ {
+    if !wordIs(row, 0, "assign") || !wordIs(row, 2, "binary") { return false; };
+    sym = binarySymbol(textStrAt(row, 3));
+    if sym is Option::None { return false; };
+    sv = (sym as Option::Some).value;
+    return !(sv is ValidatorBuiltin::Div) && !(sv is ValidatorBuiltin::Mod);
+};
+fn disqualifyTransfer(tr: &LocalLiveTransfer, disqualified: &mut HashSet<Int>) -> Int ~ {
+    if (*tr).def is Option::Some { (*disqualified).insert(((*tr).def as Option::Some).value); };
+    for u in &(*tr).uses { (*disqualified).insert(u); };
+    return 0;
+};
+fn disqualifyGhostValidationRow(row: &List<Token>, disqualified: &mut HashSet<Int>) -> Int ~ {
+    if !wordIs(row, 0, "ghost") || !wordIs(row, 1, "validation") { return 0; };
+    nr = size(row);
+    if nr <= 2 { return 0; };
+    k = 2;
+    while k + 1 < nr [{ affirm k >= 2; affirm k <= nr; }] shrinks nr - k {
+        if wordIs(row, k, "copy") || wordIs(row, k, "move") {
+            v = integerAt(row, k + 1);
+            if v is Option::Some { (*disqualified).insert((v as Option::Some).value); };
+        };
+        k = k + 1;
+    };
+    return 0;
+};
+fn disqualifyBlockNonArith(blk: &FullBlock, disqualified: &mut HashSet<Int>) -> Int ~ {
+    n = size(&(*blk).lines);
+    if n <= 0 { return 0; };
+    for i in 0..n - 1 {
+        row = get(&(*blk).lines, i);
+        if !isExactArithmeticRow(row) {
+            tr = localStmtTransfer(row);
+            d0 = disqualifyTransfer(&tr, disqualified);
+            d1 = disqualifyGhostValidationRow(row, disqualified);
+        };
+    };
+    term = get(&(*blk).lines, n - 1);
+    call = parseCallTerm(term);
+    ttr = localTermTransfer(term, &call);
+    return disqualifyTransfer(&ttr, disqualified);
+};
+// In a ghost fn, an unnamed int temp whose defs and uses stay inside exact binary arithmetic
+// or comparisons is never stored, passed, or assumed in range, so it evaluates in exact integers.
+fn computeExactGhostTemps(penv: &ProgramEnv, info: &FnInfo) -> HashSet<Int> ~ {
+    let out: HashSet<Int> = HashSet::new();
+    if !HashSet::contains(&penv.ghostFns, &info.name) { return out; };
+    let disqualified: HashSet<Int> = HashSet::new();
+    for p in &info.params { disqualified.insert(p); };
+    for blk in &info.blocks {
+        dBlk = disqualifyBlockNonArith(blk, &mut disqualified);
+    };
+    for lid in &info.localIds {
+        if lid > 0 && !disqualified.contains(&lid) {
+            li = info.locals.lookupIndex(&lid);
+            if li >= 0 {
+                d = info.locals.valueRefAt(li);
+                if !(*d).hasName && (*d).kind is LocalKind::Temp && typeIntKindBounded(&(*d).ty) is Option::Some {
+                    out.insert(lid);
+                };
+            };
+        };
+    };
+    return out;
+};
+fn binaryAssignment(penv: &ProgramEnv, fnInfo: &FnInfo, dest: Int, row: &List<Token>, acc: StepsResult) -> BinaryResult ~ {
     op = textStrAt(row, 3);
     symOpt = binarySymbol(op);
     middle = operandEnd(row, 4);
@@ -406,16 +477,22 @@ fn binaryAssignment(fnInfo: &FnInfo, dest: Int, row: &List<Token>, acc: StepsRes
         if !zero.ok { return badBinary(acc.steps, zero.state); };
         acc.steps.push(checkStep(1, clone(rhs.refVal), termRef(zero.id))); p4t1 = mem::replace(&mut acc.steps, []); steps = p4t1;
         steps.push(applyBuiltinStep(dest, symbol, [lhs.refVal, rhs.refVal]));
+        if symbol is ValidatorBuiltin::Mod {
+            return BinaryResult { ok: true, steps: steps, state: zero.state, isCompare: false, rel: 0 - 1, leftLocal: 0, rightLocal: 0 };
+        };
         return checkDestIntRange(fnInfo, dest, steps, zero.state);
     };
     acc.steps.push(applyBuiltinStep(dest, symbol, [lhs.refVal, rhs.refVal])); p4t2 = mem::replace(&mut acc.steps, []); steps = p4t2;
+    if rhs.state.symbols.exactGhostTemps.contains(&dest) {
+        return BinaryResult { ok: true, steps: steps, state: rhs.state, isCompare: false, rel: 0 - 1, leftLocal: 0, rightLocal: 0 };
+    };
     return checkDestIntRange(fnInfo, dest, steps, rhs.state);
 };
 
 struct ConstInt { pub ok: Bool, pub value: Int };
 fn constIntOperand(row: &List<Token>, start: Int, end: Int) -> ConstInt ~ {
-    if end - start = 3 && wordIs(row, start, "const") && wordIs(row, start + 1, "int") {
-        v = integerAt(row, start + 2);
+    if start >= 0 && end >= start && end - start = 3 && wordIs(row, start, "const") && wordIs(row, start +| 1, "int") {
+        v = integerAt(row, start +| 2);
         if v is Option::Some { return ConstInt { ok: true, value: (v as Option::Some).value }; };
     };
     return ConstInt { ok: false, value: 0 };
@@ -455,18 +532,16 @@ fn assumeDestIntRange(fnInfo: &FnInfo, dest: Int, steps: List<EncStep>, state: B
     dkOpt = destIntKind(fnInfo, dest);
     if dkOpt is Option::Some {
         dk = (dkOpt as Option::Some).value;
-        if !(dk is IntKind::I64) {
-            loDec = intKindMinDecimal(dk);
-            hiDec = intKindMaxPlusOneDecimal(dk);
-            low = literalBigInt(loDec.toString(), state);
-            if !low.ok { return StepsResult { ok: false, steps: steps, state: low.state }; };
-            high = literalBigInt(hiDec.toString(), low.state);
-            if !high.ok { return StepsResult { ok: false, steps: steps, state: high.state }; };
-            s2 = steps;
-            s2.push(assumeStep(3, termRef(low.id), localRef(dest)));
-            s2.push(assumeStep(2, localRef(dest), termRef(high.id)));
-            return StepsResult { ok: true, steps: s2, state: high.state };
-        };
+        loDec = intKindMinDecimal(dk);
+        hiDec = intKindMaxPlusOneDecimal(dk);
+        low = literalBigInt(loDec.toString(), state);
+        if !low.ok { return StepsResult { ok: false, steps: steps, state: low.state }; };
+        high = literalBigInt(hiDec.toString(), low.state);
+        if !high.ok { return StepsResult { ok: false, steps: steps, state: high.state }; };
+        s2 = steps;
+        s2.push(assumeStep(3, termRef(low.id), localRef(dest)));
+        s2.push(assumeStep(2, localRef(dest), termRef(high.id)));
+        return StepsResult { ok: true, steps: s2, state: high.state };
     };
     return StepsResult { ok: true, steps: steps, state: state };
 };
@@ -660,7 +735,7 @@ fn atomicGhostStateSteps(
     steps.push(applySymStep(f0Loc, f0FnId, [localRef(dest)]));
     steps.push(assumeStep(0, localRef(f0Loc), stateRef));
     curAcc = StepsResult { ok: true, steps: steps, state: f0Alloc.state };
-    limit = 1 + ctxCount;
+    limit = 1 +| ctxCount;
     if limit > size(&(*decl).structFields) { limit = size(&(*decl).structFields); };
     if limit < 1 { limit = 1; };
     i = 1;
@@ -915,7 +990,7 @@ fn scalarListOp(penv: &ProgramEnv, fnInfo: &FnInfo, op: &String, dest: Int, row:
                     dlt = localTypeOf(fnInfo, dest);
                     if dlt is Option::Some {
                         dty = (dlt as Option::Some).value;
-                        if size(&dty) = 1 && !get(&dty, 0).quoted && !get(&dty, 0).text.eqStr("int") {
+                        if size(&dty) = 1 && !get(&dty, 0).quoted {
                             dt1 = get(&dty, 0).text;
                             dkOpt = intKindFromWire(&dt1);
                             if dkOpt is Option::Some {
@@ -1094,8 +1169,8 @@ fn scalarListOp(penv: &ProgramEnv, fnInfo: &FnInfo, op: &String, dest: Int, row:
     if result.ok && (op.eqStr("dynSharedWitnessNew") || op.eqStr("dynMutWitnessNew") || op.eqStr("dynOwnWitnessNew")) && argc = 3 {
         p0End = operandEnd(row, 5);
         p1End = if p0End > 5 { operandEnd(row, p0End) } else { 0 - 1 };
-        if p1End > p0End && p1End + 1 < size(row) && (wordIs(row, p1End, "copy") || wordIs(row, p1End, "move")) {
-            srcLocO = integerAt(row, p1End + 1);
+        if p1End > p0End && p1End < size(row) - 1 && (wordIs(row, p1End, "copy") || wordIs(row, p1End, "move")) {
+            srcLocO = integerAt(row, p1End +| 1);
             if srcLocO is Option::Some {
                 sTyO = localTypeOf(fnInfo, (srcLocO as Option::Some).value);
                 if sTyO is Option::Some {
@@ -1228,11 +1303,14 @@ fn scalarAssignment(
         return finishTypedBlockSteps(penv, fnInfo, destId, true, ctx.refs.modelled, result.extra, StepsResult { ok: result.ok, steps: result.steps, state: result.state }, conds);
     };
     if wordIs(row, 2, "binary") {
-        bin = binaryAssignment(fnInfo, destId, row, StepsResult { ok: comp.ok, steps: comp.steps, state: comp.state });
+        bin = binaryAssignment(penv, fnInfo, destId, row, StepsResult { ok: comp.ok, steps: comp.steps, state: comp.state });
         if !bin.ok { return BlockSteps { ok: false, extra: comp.extra, steps: bin.steps, state: bin.state, conditions: acc.conditions }; };
         nextConds = acc.conditions; nextConds.remove(&destId);
         if bin.isCompare {
             nextConds.insert(destId, CondEntry { relation: bin.rel, leftLocal: bin.leftLocal, rightLocal: bin.rightLocal });
+        };
+        if !bin.isCompare && ctx.refs.modelled && bin.state.symbols.exactGhostTemps.contains(&destId) {
+            return BlockSteps { ok: true, extra: comp.extra, steps: bin.steps, state: bin.state, conditions: nextConds };
         };
         return finishTypedBlockSteps(penv, fnInfo, destId, !bin.isCompare, ctx.refs.modelled, comp.extra, StepsResult { ok: true, steps: bin.steps, state: bin.state }, nextConds);
     };
@@ -1355,9 +1433,9 @@ fn finishLoopSwitch(
     accConds = acc.conditions;
     if !wordIs(row, 0, "switch") { return rejectedBlock(accExtra, accState); };
     end = operandEnd(row, 1);
-    if end + 2 != size(row) || !validOperand(row, 1, end) { return rejectedBlock(accExtra, accState); };
+    if end != size(row) - 2 || !validOperand(row, 1, end) { return rejectedBlock(accExtra, accState); };
     yes = integerAt(row, end);
-    no = integerAt(row, end + 1);
+    no = integerAt(row, end +| 1);
     if yes is Option::None || no is Option::None { return rejectedBlock(accExtra, accState); };
     if wordIs(row, 1, "copy") {
         local = integerAt(row, 2);
@@ -1464,9 +1542,9 @@ fn finishScalarBlock(
     };
     if !wordIs(row, 0, "switch") { return rejectedBlock(acc.extra, acc.state); };
     end = operandEnd(row, 1);
-    if end + 2 != size(row) || !validOperand(row, 1, end) { return rejectedBlock(acc.extra, acc.state); };
+    if end != size(row) - 2 || !validOperand(row, 1, end) { return rejectedBlock(acc.extra, acc.state); };
     yes = integerAt(row, end);
-    no = integerAt(row, end + 1);
+    no = integerAt(row, end +| 1);
     if yes is Option::None || no is Option::None { return rejectedBlock(acc.extra, acc.state); };
     if wordIs(row, 1, "const") {
         if !wordIs(row, 2, "bool") { return rejectedBlock(acc.extra, acc.state); };
@@ -1497,8 +1575,8 @@ fn blockDefinition(penv: &ProgramEnv, env: &SplitEnv, name: Int, proofId: Int, a
     termValue = term.value;
     saved = freshLocal(term.state);
     local = saved.id;
+    state = copyProofValueMeta(saved.state, &termValue, local);
     assign = assignStep(local, termValue);
-    state = saved.state;
     state.exports.insert(defName, [word(String::fromStr("copy")), intToken(local)]);
     p4t16 = appendSteps(accSteps, &termSteps); p4t16.push(assign);
     return ArenaStepsResult { ok: true, extra: termExtra, steps: p4t16, state: state };
@@ -1862,7 +1940,7 @@ fn appendScalarBlock(
         if condition is Option::Some {
             cfg = &((condition as Option::Some).value);
             testId = acc.nextSynthBlock;
-            nextSynth = testId + 1;
+            nextSynth = testId +| 1;
             preLoop = acc.state;
             dR = mem::replace(&mut preLoop.recipeBlockEntry, size(&preLoop.lambdas));
             loopRes = encodeLoopCfg(penv, &ctx.refs, &ctx.regions, &ctx.defAssigned, &ctx.lifetimes, fnInfo, block.id, testId, &spec, cfg, acc.extra, preLoop);
@@ -1885,11 +1963,11 @@ fn appendScalarBlock(
     return ScalarBlocksAcc { ok: encoded.ok, extra: encoded.extra, blocks: p4t17, state: encoded.state, nextSynthBlock: acc.nextSynthBlock };
 };
 fn isContainerConstant(row: &List<Token>, pos: Int) -> Bool ~ {
-    return wordIs(row, pos, "const") && (wordIs(row, pos + 1, "list") || wordIs(row, pos + 1, "array"));
+    return wordIs(row, pos, "const") && (wordIs(row, pos +| 1, "list") || wordIs(row, pos +| 1, "array"));
 };
 fn throughContainer(storage: &StorageInfo, info: &FnInfo, row: &List<Token>, opPos: Int, owner: &String) -> Bool ~ {
     if !wordIs(row, opPos, "copy") && !wordIs(row, opPos, "move") { return false; };
-    loc = integerAt(row, opPos + 1);
+    loc = integerAt(row, opPos +| 1);
     if loc is Option::None { return false; };
     lt = localTypeOf(info, (loc as Option::Some).value);
     if lt is Option::None { return false; };
@@ -1902,12 +1980,13 @@ fn throughContainer(storage: &StorageInfo, info: &FnInfo, row: &List<Token>, opP
     return false;
 };
 fn logicalRvalue(storage: &StorageInfo, info: &FnInfo, row: &List<Token>, rvStart: Int) -> Bool ~ {
+    if rvStart < 0 || rvStart >= size(row) { return false; };
     if wordIs(row, rvStart, "listop") {
-        op = textStrAt(row, rvStart + 1);
+        op = textStrAt(row, rvStart +| 1);
         if op.same("length") || op.same("first") || op.same("last") || op.same("get") || op.same("set") || op.same("replace") || op.same("newArray") || op.same("fromList") || op.same("staticList") || op.same("staticBytes") {
             return true;
         };
-        argc = integerAt(row, rvStart + 2);
+        argc = integerAt(row, rvStart +| 2);
         if argc is Option::None || (argc as Option::Some).value <= 0 { return false; };
         p = rvStart + 3;
         for i in 0..(argc as Option::Some).value {
@@ -2073,9 +2152,9 @@ fn nodeUsesAddrAlgebra(arena: &List<AstNode>, rootId: Int) -> Bool ~ {
 };
 fn tokensMentionAddrAlgebraType(penv: &ProgramEnv, ts: &List<Token>) -> Bool ~ {
     i = 0;
-    while i + 1 < size(ts) [{ affirm i >= 0; }] ~ {
+    while i < size(ts) - 1 [{ affirm i >= 0; }] ~ {
         if wordIs(ts, i, "named") {
-            bn = textAt(ts, i + 1);
+            bn = textAt(ts, i +| 1);
             inst = instanceNameAt(ts, i);
             clauses = lookupInvariantClauses(penv, &inst, &bn);
             for cid in &clauses {
@@ -2227,7 +2306,7 @@ fn closedRecipeReplay(ctx: &ScalarContext, info: &FnInfo, header: Int, region: &
     for block in &info.blocks {
         id = block.id;
         if region.contains(&id) {
-            seenMembers = seenMembers + 1;
+            seenMembers = seenMembers +| 1;
             if id = header {
                 seenHeader = true;
             } else {
@@ -2366,7 +2445,7 @@ fn endPreservesSnapshots(end: &ExecutionEnd, protected: &HashSet<Int>, fuel: Int
 fn singleSnapshotWrites(blocks: &List<EncBlock>, protected: &HashSet<Int>) -> Bool ~ {
     if protected.size() <= 0 { return true; };
     let seen: HashSet<Int> = HashSet::new();
-    fuel = wireMaxScopeDepth() + 1;
+    fuel = wireMaxScopeDepth() +| 1;
     for block in blocks {
         for enc in &block.steps {
             step = &enc.step;
@@ -2553,6 +2632,25 @@ fn encodeFunctionWire(
     initState.isCopy = info.meta.isCopy && info.meta.kind != FnKind::TraitCheck;
     initState.isGeneric = info.meta.isGeneric;
     initState.keepNotes = keepNotes;
+    initState.symbols.exactGhostTemps = computeExactGhostTemps(penv, info);
+    for lid in &info.localIds {
+        if !initState.symbols.exactGhostTemps.contains(&lid) { initState.symbols.storedLocals.insert(lid); };
+        ltOpt = localTypeOf(info, lid);
+        if ltOpt is Option::Some {
+            lty = unwrapRefTokens(&(ltOpt as Option::Some).value);
+            leOpt = listElement(&penv.storage, &lty);
+            if leOpt is Option::Some {
+                initState.symbols.seqElemTypes.insert(lid, (leOpt as Option::Some).value);
+            } else if wordIs(&lty, 0, "array") {
+                aEnd = typeEnd(&lty, 1);
+                if aEnd > 1 && aEnd <= size(&lty) {
+                    initState.symbols.seqElemTypes.insert(lid, sliceTokens(&lty, 1, aEnd));
+                };
+            } else if wordIs(&lty, 0, "named") {
+                initState.symbols.structLocalTypes.insert(lid, instanceNameAt(&lty, 0));
+            };
+        };
+    };
     pbind = ParamBindAcc { bindings: [], state: initState };
     for param in &info.params {
         pbind = addParamBinding(param, pbind);
@@ -2617,7 +2715,7 @@ fn encodeFunctionWire(
     entrySteps = appendSteps(appendSteps(appendSteps(reqSteps, &varSteps), &snaps.steps), &ltInit.steps);
     maxBlkId = 0;
     for blk in &info.blocks { if blk.id > maxBlkId { maxBlkId = blk.id; }; };
-    acc = ScalarBlocksAcc { ok: true, extra: varExtra, blocks: [blockWire(-1, entrySteps, blockJump(0))], state: ltInit.state, nextSynthBlock: maxBlkId + 1 };
+    acc = ScalarBlocksAcc { ok: true, extra: varExtra, blocks: [blockWire(-1, entrySteps, blockJump(0))], state: ltInit.state, nextSynthBlock: maxBlkId +| 1 };
     acc = appendRecipeBlocks(penv, &ctx, info, &varTermInfo, acc);
     if !acc.ok { return badFunctionWire(acc.extra); };
     accExtra = acc.extra;
@@ -2652,14 +2750,24 @@ fn encodeScalarFnInfo(prog: &FullProgram, extra: List<AstNode>, rules: HashMap<S
     };
     allFns = if size(&prog.selected) > 0 { buildFnTableWithSelected(&prog.functions, &prog.selected) } else { ownedFns };
     sharedData = buildSharedEnvData(&prog.shared);
-    worldReaders = worldReadersByMapWithSelected(&prog.defs, &sharedData, &allFns, &fnNames, &prog.selected, true);
-    inputReaders = worldReadersByMapWithSelected(&prog.defs, &sharedData, &allFns, &fnNames, &prog.selected, false);
+    ghostFnSet = buildGhostFnSet(&prog.ghostFns);
+    worldReaders = worldReadersByMapWithSelected(&prog.defs, &sharedData, &allFns, &fnNames, &prog.selected, &ghostFnSet, true);
+    inputReaders = worldReadersByMapWithSelected(&prog.defs, &sharedData, &allFns, &fnNames, &prog.selected, &ghostFnSet, false);
     callGraph = buildCallGraph(prog, &allFns, &fnNames);
     baseArena = clone(prog.arena);
     for node in &extra { baseArena.push(clone(node)); };
     mutRefParamFns = mutRefParamFnsOf(&baseArena, &storage, &table, &allFns);
     stubBlankets = buildStubBlanketSpecs(&prog.defs, &allFns);
     genStructParams = buildGenericStructParams(prog);
+    for gi in 0..size(&allFns.items) {
+        fi0 = &get(allFns.items, gi);
+        gFlag = ((*fi0).meta.defId >= 0 && defIsGhost(&prog.defs, (*fi0).meta.defId)) || HashSet::contains(&ghostFnSet, &(*fi0).name);
+        if !gFlag && (*fi0).meta.defId >= 0 {
+            gBase = defBaseName(&prog.defs, (*fi0).meta.defId);
+            if size(&gBase.bytes) > 0 && HashSet::contains(&ghostFnSet, &gBase) { gFlag = true; };
+        };
+        if gFlag { ghostFnSet.insert(clone((*fi0).name)); };
+    };
     penv = ProgramEnv {
         baseArena: baseArena,
         functions: allFns,
@@ -2676,7 +2784,8 @@ fn encodeScalarFnInfo(prog: &FullProgram, extra: List<AstNode>, rules: HashMap<S
         checkToImpl: defImplNameForCheckNameMap(&prog.defs),
         stubBlankets: stubBlankets,
         genericStructParams: genStructParams,
-        instanceTargets: buildInstanceTargets(prog)
+        instanceTargets: buildInstanceTargets(prog),
+        ghostFns: ghostFnSet
     };
     res = encodeFunctionWire(prog, &penv, [], false, false, info);
     if !res.ok { return bad; };
