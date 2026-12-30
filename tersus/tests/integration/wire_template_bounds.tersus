@@ -1,0 +1,199 @@
+import compiler::os { execMemfd, getEnv, splitLines };
+import data::validator::validator {
+    ExecutionBlock, ExecutionEnd, ExecutionStep, ForallTemplate, LocalBindingPair,
+    TemplateNode, TemplateNodeKind, TemplateRelation, ValidatorBuiltin, ValidatorRelation,
+    ValueRef, decodeWireFunctionStr, emptyValidatorContext, encodeWireFunctionWithBindings,
+    fnBuiltin, fnSymbol, templateWellFormed, wireMaxScopeDepth, wireReadStep, wireReadTemplate
+};
+
+fn strToInts(s: &String) -> List<Int> ~ {
+    out = [];
+    for i in 0..size(&s.bytes) {
+        out.push(toInt(get(&s.bytes, i)));
+    };
+    return out;
+};
+
+fn fail(msg: String) -> Int ~ {
+    d1 = "FAIL wire_template_bounds: ".printError();
+    d2 = msg.printError();
+    d3 = "\n".printError();
+    return 1;
+};
+
+fn runWireVerdict(wireText: &String, validator: &String) -> String ~ {
+    batch = "1\n".concatString(wireText);
+    args = [];
+    verdict = execMemfd(validator, &args, &batch, true);
+    if !verdict.ok || verdict.code != 0 { return String::fromStr("ERR_EXEC"); };
+    verdictLines = splitLines(&verdict.stdout);
+    if size(&verdictLines) = 0 { return String::fromStr("ERR_EMPTY"); };
+    return clone(get(&verdictLines, 0));
+};
+
+fn buildFnWire(tplWire: &String, checkLeft: Int, checkRight: Int) -> String ~ {
+    // Context: 3 Int constants (term 0 = 0, term 1 = 1, term 2 = 2), 1 block with AssumeForall + Check Equal
+    prefix = String::fromStr("0\n0 0 3 0 0 0 0 1 0 0 1 2 0 0 2 0 0 0 0 0 0 0 0 3 0 1 0 2 16 ");
+    mid = if checkLeft = 1 && checkRight = 0 {
+        String::fromStr(" 11 0 1 1 1 0 0 0")
+    } else if checkLeft = 1 && checkRight = 1 {
+        String::fromStr(" 11 0 1 1 1 1 0 0")
+    } else {
+        String::fromStr(" 11 0 1 1 1 2 0 0")
+    };
+    return prefix.concat(tplWire).concat(&mid);
+};
+
+fn expectTemplateRejected(label: String, wire: String, checkLeft: Int, checkRight: Int, hasVal: Bool, validator: &String) -> Int ~ {
+    bs = strToInts(&wire);
+    td = wireReadTemplate(&bs, 0);
+    if td.ok { return fail(label); };
+    stepWire = String::fromStr("16 ").concat(&wire);
+    sbs = strToInts(&stepWire);
+    sd = wireReadStep(&sbs, 0, wireMaxScopeDepth());
+    if sd.ok { return fail(label); };
+    fnWire = buildFnWire(&wire, checkLeft, checkRight);
+    fd = decodeWireFunctionStr(&fnWire, wireMaxScopeDepth());
+    if fd.ok { return fail(label); };
+    if hasVal {
+        v = runWireVerdict(&fnWire, validator);
+        if !v.eqStr("2 0 -1 -1 0") {
+            sep = String::fromStr(" validator verdict=");
+            return fail(label.concat(&sep).concat(&v));
+        };
+    };
+    return 0;
+};
+
+fn testAll() -> Int ~ {
+    valEnv = getEnv(String::fromStr("TERSUS_VALIDATOR_BIN"));
+    hasVal = valEnv.ok && size(&valEnv.value.bytes) > 0;
+    valPath = if hasVal { valEnv.value } else { String::new() };
+
+    // 1. Empty node list with body (both (0,0) and out-of-range (99,99) contradiction attempt) rejected
+    rc = expectTemplateRejected(String::fromStr("empty_nodes_body_0_0"), String::fromStr("1 0 0 0 0 0"), 1, 2, hasVal, &valPath);
+    if rc != 0 { return rc; };
+    rc = expectTemplateRejected(String::fromStr("empty_nodes_body_99_99"), String::fromStr("1 0 0 2 99 99"), 1, 2, hasVal, &valPath);
+    if rc != 0 { return rc; };
+
+    // 2. Out-of-range body endpoints (above size, equal to size, negative) rejected, never mapped to term 0
+    rc = expectTemplateRejected(String::fromStr("oob_body_right_99"), String::fromStr("1 1 1 1 0 1 1 0 0 0 0 99"), 1, 0, hasVal, &valPath);
+    if rc != 0 { return rc; };
+    rc = expectTemplateRejected(String::fromStr("oob_body_left_eq_n"), String::fromStr("1 1 1 1 0 1 1 0 0 0 1 0"), 1, 0, hasVal, &valPath);
+    if rc != 0 { return rc; };
+    rc = expectTemplateRejected(String::fromStr("neg_body_left"), String::fromStr("1 1 1 1 0 1 1 0 0 0 -1 0"), 1, 0, hasVal, &valPath);
+    if rc != 0 { return rc; };
+    rc = expectTemplateRejected(String::fromStr("neg_body_right"), String::fromStr("1 1 1 1 0 1 1 0 0 0 0 -1"), 1, 0, hasVal, &valPath);
+    if rc != 0 { return rc; };
+
+    // 3. Out-of-range guard endpoints (above size, equal to size, negative) rejected, never mapped to term 0
+    rc = expectTemplateRejected(String::fromStr("oob_guard_99_99"), String::fromStr("1 2 1 1 0 1 1 0 1 1 0 1 2 0 1 0 99 99 0 0 1"), 1, 2, hasVal, &valPath);
+    if rc != 0 { return rc; };
+    rc = expectTemplateRejected(String::fromStr("oob_guard_left_eq_n"), String::fromStr("1 1 1 1 0 1 1 0 1 0 1 0 0 0 0"), 1, 2, hasVal, &valPath);
+    if rc != 0 { return rc; };
+    rc = expectTemplateRejected(String::fromStr("neg_guard_left"), String::fromStr("1 1 1 1 0 1 1 0 1 0 -2 0 0 0 0"), 1, 2, hasVal, &valPath);
+    if rc != 0 { return rc; };
+    rc = expectTemplateRejected(String::fromStr("neg_guard_right"), String::fromStr("1 1 1 1 0 1 1 0 1 0 0 -1 0 0 0"), 1, 2, hasVal, &valPath);
+    if rc != 0 { return rc; };
+
+    // 4. Call argument references >= node_index (self-ref, forward-ref) or < 0 rejected
+    rc = expectTemplateRejected(String::fromStr("call_arg_self_ref"), String::fromStr("1 2 1 1 0 1 1 0 2 1 10 1 0 1 1 0 0 0 1"), 1, 1, hasVal, &valPath);
+    if rc != 0 { return rc; };
+    rc = expectTemplateRejected(String::fromStr("call_arg_fwd_ref"), String::fromStr("1 2 2 1 10 1 0 1 1 1 1 0 1 1 0 0 0 0 1"), 1, 1, hasVal, &valPath);
+    if rc != 0 { return rc; };
+    rc = expectTemplateRejected(String::fromStr("call_arg_neg"), String::fromStr("1 2 1 1 0 1 1 0 2 1 10 1 0 1 -1 0 0 0 1"), 1, 1, hasVal, &valPath);
+    if rc != 0 { return rc; };
+    rc = expectTemplateRejected(String::fromStr("call_arg_self_at_zero"), String::fromStr("1 1 2 1 10 1 0 1 0 0 0 0 0"), 1, 1, hasVal, &valPath);
+    if rc != 0 { return rc; };
+
+    // 5. Missing/truncated endpoints fail decoding cleanly (never default to term 0)
+    truncWire1 = String::fromStr("1 1 1 1 0 1 1 0 0 0 0");
+    bs1 = strToInts(&truncWire1);
+    if wireReadTemplate(&bs1, 0).ok { return fail(String::fromStr("missing_body_right accepted")); };
+    truncWire2 = String::fromStr("1 1 1 1 0 1 1 0 0 0");
+    bs2 = strToInts(&truncWire2);
+    if wireReadTemplate(&bs2, 0).ok { return fail(String::fromStr("missing_body_both accepted")); };
+    truncWire3 = String::fromStr("1 1 1 1 0 1 1 0 1 0 0");
+    bs3 = strToInts(&truncWire3);
+    if wireReadTemplate(&bs3, 0).ok { return fail(String::fromStr("missing_guard_right accepted")); };
+    truncFnWire = String::fromStr("0\n0 0 3 0 0 0 0 1 0 0 1 2 0 0 2 0 0 0 0 0 0 0 0 3 0 1 0 1 16 1 1 1 1 0 1 1 0 0 0 0");
+    if decodeWireFunctionStr(&truncFnWire, wireMaxScopeDepth()).ok { return fail(String::fromStr("truncated template function accepted")); };
+    if hasVal {
+        vt = runWireVerdict(&truncFnWire, &valPath);
+        if !vt.eqStr("2 0 -1 -1 0") { return fail(String::fromStr("truncated template verdict=").concat(&vt)); };
+    };
+
+    // 6. Valid template wire accepted and round-trips through encode/decode
+    validTpl = ForallTemplate {
+        id: 7,
+        nodes: [
+            TemplateNode { kind: TemplateNodeKind::Index, function: fnSymbol(0), value: ValueRef::Term { term: 0 }, arguments: [] },
+            TemplateNode { kind: TemplateNodeKind::Value, function: fnSymbol(0), value: ValueRef::Term { term: 1 }, arguments: [] },
+            TemplateNode { kind: TemplateNodeKind::Call, function: fnBuiltin(ValidatorBuiltin::Get), value: ValueRef::Term { term: 0 }, arguments: [1, 0] },
+        ],
+        guards: [TemplateRelation { relation: ValidatorRelation::AtMost, left: 0, right: 1 }],
+        body: TemplateRelation { relation: ValidatorRelation::Equal, left: 2, right: 1 },
+    };
+    if !templateWellFormed(&validTpl) { return fail(String::fromStr("templateWellFormed rejected valid template")); };
+    ctx = emptyValidatorContext();
+    let binds: List<LocalBindingPair> = [];
+    blks = [ExecutionBlock { id: 0, steps: [ExecutionStep::AssumeForall { template: clone(validTpl) }], end: ExecutionEnd::Done }];
+    wireStr = encodeWireFunctionWithBindings(0, &ctx, &binds, 3, 0, &blks, wireMaxScopeDepth());
+    dec = decodeWireFunctionStr(&wireStr, wireMaxScopeDepth());
+    if !dec.ok || size(&dec.value.blocks) != 1 { return fail(String::fromStr("valid template wire rejected")); };
+    decBlk0 = get(&dec.value.blocks, 0);
+    if size(&decBlk0.steps) != 1 { return fail(String::fromStr("decoded block 0 step count mismatch")); };
+    decStep = get(&decBlk0.steps, 0);
+    if !(decStep is ExecutionStep::AssumeForall) { return fail(String::fromStr("decoded step not AssumeForall")); };
+    decAf = decStep as ExecutionStep::AssumeForall;
+    if decAf.template.id != 7 || size(&decAf.template.nodes) != 3 || size(&decAf.template.guards) != 1 || decAf.template.body.left != 2 || decAf.template.body.right != 1 {
+        return fail(String::fromStr("decoded valid template fields mismatch"));
+    };
+
+    // 7. End-to-end validator distinction: Valid vs Unproved vs Malformed
+    if hasVal {
+        // Valid template with satisfied guard Eq(0,0), body Eq(0,1) proves Check Eq(term 1, term 2) -> Valid (0)
+        validProofTpl = String::fromStr("1 2 1 1 0 1 1 0 1 1 0 1 2 0 1 0 0 0 0 0 1");
+        validProofWire = buildFnWire(&validProofTpl, 1, 2);
+        vv = runWireVerdict(&validProofWire, &valPath);
+        if !vv.eqStr("0 0 -1 -1 -1") { return fail(String::fromStr("valid template proof verdict=").concat(&vv)); };
+
+        // Valid template with unsatisfied guard Eq(0,1), body Eq(0,1) on Check Eq(term 1, term 2) -> Unproved (1), distinct from Malformed (2)
+        unprovedTpl = String::fromStr("1 2 1 1 0 1 1 0 1 1 0 1 2 0 1 0 0 1 0 0 1");
+        unprovedWire = buildFnWire(&unprovedTpl, 1, 2);
+        vu = runWireVerdict(&unprovedWire, &valPath);
+        if !vu.startsWith("1 ") { return fail(String::fromStr("unproved source goal verdict=").concat(&vu)); };
+    };
+
+    // 8. templateWellFormed runtime defense-in-depth rejects all malformed in-memory templates
+    badEmpty = ForallTemplate { id: 1, nodes: [], guards: [], body: TemplateRelation { relation: ValidatorRelation::Less, left: 0, right: 0 } };
+    if templateWellFormed(&badEmpty) { return fail(String::fromStr("templateWellFormed accepted empty nodes")); };
+    badBody = ForallTemplate {
+        id: 2,
+        nodes: [TemplateNode { kind: TemplateNodeKind::Value, function: fnSymbol(0), value: ValueRef::Term { term: 1 }, arguments: [] }],
+        guards: [],
+        body: TemplateRelation { relation: ValidatorRelation::Equal, left: 0, right: 1 },
+    };
+    if templateWellFormed(&badBody) { return fail(String::fromStr("templateWellFormed accepted oob body")); };
+    badGuard = ForallTemplate {
+        id: 3,
+        nodes: [TemplateNode { kind: TemplateNodeKind::Value, function: fnSymbol(0), value: ValueRef::Term { term: 1 }, arguments: [] }],
+        guards: [TemplateRelation { relation: ValidatorRelation::Equal, left: 0, right: 1 }],
+        body: TemplateRelation { relation: ValidatorRelation::Equal, left: 0, right: 0 },
+    };
+    if templateWellFormed(&badGuard) { return fail(String::fromStr("templateWellFormed accepted oob guard")); };
+    badArg = ForallTemplate {
+        id: 4,
+        nodes: [
+            TemplateNode { kind: TemplateNodeKind::Value, function: fnSymbol(0), value: ValueRef::Term { term: 1 }, arguments: [] },
+            TemplateNode { kind: TemplateNodeKind::Call, function: fnSymbol(10), value: ValueRef::Term { term: 0 }, arguments: [1] },
+        ],
+        guards: [],
+        body: TemplateRelation { relation: ValidatorRelation::Equal, left: 0, right: 1 },
+    };
+    if templateWellFormed(&badArg) { return fail(String::fromStr("templateWellFormed accepted self-ref call arg")); };
+
+    return 0;
+};
+
+return testAll();
