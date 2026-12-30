@@ -1,0 +1,1389 @@
+import std::word { toByte };
+
+import data::codec::codec { IntKind, catStrS, catSStr, pushIntDigits };
+import data::patternkeys::patternkeys { structuralCoverageIdentity };
+
+import elaborate::patbase {
+    TPat,
+    formatScalarWitness,
+    isUnsigned64Kind,
+    patDomainMax,
+    patDomainMin,
+    patHasOr,
+    patKey,
+    patPosOf,
+    patternCoverageBudget,
+    pushSignedInt,
+    unwrapAt
+};
+import elaborate::records { patternLineCol };
+import elaborate::state { St, failIn, newCoverageTrialMemo, render, typeErrorIn };
+
+// ---- Maranget matrix specialization, usefulness, and concrete witness ----
+
+fn isOrPat(pool: &List<TPat>, id: Int) -> Bool ~ {
+    uid = unwrapAt(pool, id);
+    return uid >= 0 && uid < size(pool) && get(*pool, uid) is TPat::Or;
+};
+
+fn isStructuredPat(pool: &List<TPat>, id: Int) -> Bool ~ {
+    uid = unwrapAt(pool, id);
+    if uid < 0 || uid >= size(pool) { return false; };
+    p = &get(*pool, uid);
+    if *p is TPat::Or {
+        op = (*p) as TPat::Or;
+        for i in 0..size(&op.alts) { if isStructuredPat(pool, get(&op.alts, i)) { return true; }; };
+        return false;
+    };
+    return (*p is TPat::Tuple) || (*p is TPat::Ctor) || (*p is TPat::BoolLit) || (*p is TPat::IntRange) || (*p is TPat::Seq) || (*p is TPat::StrLit);
+};
+
+fn flattenOrPats(pool: &List<TPat>, pid: Int, out: &mut List<Int>) -> Int ~ {
+    uid = unwrapAt(pool, pid);
+    if uid >= 0 && uid < size(pool) && get(*pool, uid) is TPat::Or {
+        op = get(*pool, uid) as TPat::Or;
+        for i in 0..size(&op.alts) { d = flattenOrPats(pool, get(&op.alts, i), out); };
+        return 0;
+    };
+    (*out).push(uid);
+    return 0;
+};
+
+fn matrixHasOrAt(pool: &List<TPat>, matrix: &List<List<Int>>, col: Int) -> Bool ~ {
+    for ri in 0..size(matrix) {
+        r = &get(*matrix, ri);
+        if col >= 0 && col < size(r) && isOrPat(pool, get(*r, col)) { return true; };
+    };
+    return false;
+};
+
+fn expandMatrixOrCol(pool: &List<TPat>, matrix: &List<List<Int>>, col: Int) -> List<List<Int>> ~ {
+    let out: List<List<Int>> = List::withCapacity(size(matrix));
+    for ri in 0..size(matrix) {
+        r = &get(*matrix, ri);
+        pid = if col >= 0 && col < size(r) { get(*r, col) } else { -1 };
+        if isOrPat(pool, pid) {
+            let flat: List<Int> = [];
+            d = flattenOrPats(pool, pid, &mut flat);
+            for ai in 0..size(&flat) {
+                nr = clone(*r);
+                if col >= 0 && col < size(&nr) { nr.set(col, get(&flat, ai)); };
+                out.push(nr);
+            };
+        } else { out.push(clone(*r)); };
+    };
+    return out;
+};
+
+struct ColShape {
+    pub kind: Int,  // 0 none/wild, 1 tuple, 2 ctor, 3 bool, 4 int/byte/word, 5 seqConst, 6 seqVar, 7 str
+    pub arity: Int,
+    pub family: String,
+    pub totalCtors: Int,
+    pub elemTys: List<Int>,
+    pub intKind: IntKind,
+    pub seqKind: Int,
+    pub constLen: Int,
+    pub elemSlotTy: Int,
+    pub elemIsCopy: Bool,
+    pub unwrappedTy: Int,
+};
+
+fn appendInts(dst: &mut List<Int>, src: &List<Int>) -> Int ~ {
+    for i in 0..size(src) { (*dst).push(get(src, i)); };
+    return 0;
+};
+
+fn emptyColShape() -> ColShape ~ {
+    return ColShape { kind: 0, arity: 0, family: String::new(), totalCtors: 0, elemTys: [], intKind: IntKind::I64, seqKind: 0, constLen: -1, elemSlotTy: -1, elemIsCopy: false, unwrappedTy: -1 };
+};
+
+fn colShapeOfPat(pool: &List<TPat>, pid: Int) -> ColShape ~ {
+    uid = unwrapAt(pool, pid);
+    if uid >= 0 && uid < size(pool) {
+        p = &get(*pool, uid);
+        if *p is TPat::Tuple {
+            tp = (*p) as TPat::Tuple;
+            return ColShape { kind: 1, arity: tp.arity, family: String::new(), totalCtors: 1, elemTys: clone(tp.elemTys), intKind: IntKind::I64, seqKind: 0, constLen: -1, elemSlotTy: -1, elemIsCopy: false, unwrappedTy: -1 };
+        };
+        if *p is TPat::Ctor {
+            cp = (*p) as TPat::Ctor;
+            return ColShape { kind: 2, arity: size(&cp.fieldNames), family: clone(cp.family), totalCtors: cp.totalCtors, elemTys: [], intKind: IntKind::I64, seqKind: 0, constLen: -1, elemSlotTy: -1, elemIsCopy: false, unwrappedTy: -1 };
+        };
+        if *p is TPat::BoolLit { return ColShape { kind: 3, arity: 0, family: String::new(), totalCtors: 2, elemTys: [], intKind: IntKind::I64, seqKind: 0, constLen: -1, elemSlotTy: -1, elemIsCopy: false, unwrappedTy: -1 }; };
+        if *p is TPat::IntRange {
+            ir = (*p) as TPat::IntRange;
+            return ColShape { kind: 4, arity: 0, family: String::new(), totalCtors: 0, elemTys: [], intKind: ir.kind, seqKind: 0, constLen: -1, elemSlotTy: -1, elemIsCopy: false, unwrappedTy: -1 };
+        };
+        if *p is TPat::Seq {
+            sp = (*p) as TPat::Seq;
+            k = if sp.seqKind = 1 { 5 } else { 6 };
+            return ColShape { kind: k, arity: sp.constLen, family: String::new(), totalCtors: 1, elemTys: [], intKind: IntKind::I64, seqKind: sp.seqKind, constLen: sp.constLen, elemSlotTy: sp.elemSlotTy, elemIsCopy: sp.elemIsCopy, unwrappedTy: sp.unwrappedTy };
+        };
+        if *p is TPat::StrLit {
+            return ColShape { kind: 7, arity: 0, family: clone(((*p) as TPat::StrLit).typeName), totalCtors: 0, elemTys: [], intKind: IntKind::I64, seqKind: 0, constLen: -1, elemSlotTy: -1, elemIsCopy: false, unwrappedTy: -1 };
+        };
+    };
+    return emptyColShape();
+};
+
+fn inspectCol(pool: &List<TPat>, matrix: &List<List<Int>>, row: &List<Int>, col: Int) -> ColShape ~ {
+    if col >= 0 && col < size(row) {
+        s = colShapeOfPat(pool, get(row, col));
+        if s.kind != 0 { return s; };
+    };
+    for ri in 0..size(matrix) {
+        r = &get(*matrix, ri);
+        if col >= 0 && col < size(r) {
+            s = colShapeOfPat(pool, get(*r, col));
+            if s.kind != 0 { return s; };
+        };
+    };
+    return emptyColShape();
+};
+
+fn chooseCoverageCol(pool: &List<TPat>, matrix: &List<List<Int>>, row: &List<Int>) -> Int ~ {
+    ncols = size(row);
+    for c in 0..ncols {
+        if isOrPat(pool, get(row, c)) || isStructuredPat(pool, get(row, c)) { return c; };
+    };
+    bestCol = -1;
+    bestCount = 0;
+    for c in 0..ncols {
+        cnt = 0;
+        for ri in 0..size(matrix) {
+            r = &get(*matrix, ri);
+            if c < size(r) && (isOrPat(pool, get(*r, c)) || isStructuredPat(pool, get(*r, c))) { cnt = cnt +| 1; };
+        };
+        if cnt > bestCount { bestCount = cnt; bestCol = c; };
+    };
+    return bestCol;
+};
+
+fn rowMatchesTuple(pool: &List<TPat>, row: &List<Int>, col: Int, arity: Int) -> Bool ~ {
+    pid = unwrapAt(pool, if col >= 0 && col < size(row) { get(row, col) } else { -1 });
+    if pid < 0 || pid >= size(pool) { return true; };
+    if !isStructuredPat(pool, pid) { return true; };
+    p = &get(*pool, pid);
+    if *p is TPat::Tuple { return ((*p) as TPat::Tuple).arity = arity; };
+    return false;
+};
+
+fn expandRowTuple(pool: &List<TPat>, row: &List<Int>, col: Int, arity: Int) -> List<Int> ~ {
+    ar = if arity > 0 { arity } else { 0 };
+    outCap1 = size(row) +| ar;
+    if outCap1 < 0 { outCap1 = 0; };
+    let out: List<Int> = List::withCapacity(outCap1);
+    pid = unwrapAt(pool, if col >= 0 && col < size(row) { get(row, col) } else { -1 });
+    if pid >= 0 && pid < size(pool) && get(*pool, pid) is TPat::Tuple {
+        tp = get(*pool, pid) as TPat::Tuple;
+        for i in 0..size(&tp.elems) { out.push(get(&tp.elems, i)); };
+    } else if !isStructuredPat(pool, pid) {
+        for i in 0..ar { out.push(-1); };
+    };
+    for c in 0..size(row) {
+        if c != col { out.push(get(row, c)); };
+    };
+    return out;
+};
+
+fn rowMatchesCtor(pool: &List<TPat>, row: &List<Int>, col: Int, family: &String, ordinal: Int) -> Bool ~ {
+    pid = unwrapAt(pool, if col >= 0 && col < size(row) { get(row, col) } else { -1 });
+    if pid < 0 || pid >= size(pool) { return true; };
+    if !isStructuredPat(pool, pid) { return true; };
+    p = &get(*pool, pid);
+    if *p is TPat::Ctor {
+        cp = (*p) as TPat::Ctor;
+        return cp.family = *family && cp.ordinal = ordinal;
+    };
+    return false;
+};
+
+fn expandRowCtor(pool: &List<TPat>, row: &List<Int>, col: Int, family: &String, fieldArity: Int) -> List<Int> ~ {
+    fa = if fieldArity > 0 { fieldArity } else { 0 };
+    outCap2 = size(row) +| fa;
+    if outCap2 < 0 { outCap2 = 0; };
+    let out: List<Int> = List::withCapacity(outCap2);
+    pid = unwrapAt(pool, if col >= 0 && col < size(row) { get(row, col) } else { -1 });
+    if pid >= 0 && pid < size(pool) && get(*pool, pid) is TPat::Ctor {
+        cp = get(*pool, pid) as TPat::Ctor;
+        if cp.family = *family {
+            for i in 0..fa {
+                if i < size(&cp.fieldPats) { out.push(get(&cp.fieldPats, i)); }
+                else { out.push(-1); };
+            };
+        };
+    } else if !isStructuredPat(pool, pid) {
+        for i in 0..fa { out.push(-1); };
+    };
+    for c in 0..size(row) {
+        if c != col { out.push(get(row, c)); };
+    };
+    return out;
+};
+
+fn dropRowCol(row: &List<Int>, col: Int) -> List<Int> ~ {
+    let out: List<Int> = List::withCapacity(size(row));
+    for c in 0..size(row) {
+        if c != col { out.push(get(row, c)); };
+    };
+    return out;
+};
+
+fn specializeMatrixTuple(pool: &List<TPat>, matrix: &List<List<Int>>, col: Int, arity: Int) -> List<List<Int>> ~ {
+    let out: List<List<Int>> = [];
+    for ri in 0..size(matrix) {
+        r = &get(*matrix, ri);
+        if rowMatchesTuple(pool, r, col, arity) {
+            out.push(expandRowTuple(pool, r, col, arity));
+        };
+    };
+    return out;
+};
+
+fn specializeMatrixCtor(pool: &List<TPat>, matrix: &List<List<Int>>, col: Int, family: &String, ordinal: Int, fieldArity: Int) -> List<List<Int>> ~ {
+    let out: List<List<Int>> = [];
+    for ri in 0..size(matrix) {
+        r = &get(*matrix, ri);
+        if rowMatchesCtor(pool, r, col, family, ordinal) {
+            out.push(expandRowCtor(pool, r, col, family, fieldArity));
+        };
+    };
+    return out;
+};
+
+fn rowMatchesBool(pool: &List<TPat>, row: &List<Int>, col: Int, want: Bool) -> Bool ~ {
+    pid = unwrapAt(pool, if col >= 0 && col < size(row) { get(row, col) } else { -1 });
+    if pid < 0 || pid >= size(pool) { return true; };
+    if !isStructuredPat(pool, pid) { return true; };
+    p = &get(*pool, pid);
+    if *p is TPat::BoolLit { return ((*p) as TPat::BoolLit).v = want; };
+    return false;
+};
+
+fn specializeMatrixBool(pool: &List<TPat>, matrix: &List<List<Int>>, col: Int, want: Bool) -> List<List<Int>> ~ {
+    let out: List<List<Int>> = [];
+    for ri in 0..size(matrix) {
+        r = &get(*matrix, ri);
+        if rowMatchesBool(pool, r, col, want) {
+            out.push(dropRowCol(r, col));
+        };
+    };
+    return out;
+};
+
+fn boolColSeen(pool: &List<TPat>, matrix: &List<List<Int>>, col: Int) -> (Bool, Bool) ~ {
+    seenFalse = false;
+    seenTrue = false;
+    for ri in 0..size(matrix) {
+        mr = &get(*matrix, ri);
+        pid = unwrapAt(pool, if col >= 0 && col < size(mr) { get(*mr, col) } else { -1 });
+        if pid >= 0 && pid < size(pool) && get(*pool, pid) is TPat::BoolLit {
+            if (get(*pool, pid) as TPat::BoolLit).v { seenTrue = true; } else { seenFalse = true; };
+        };
+    };
+    return (seenFalse, seenTrue);
+};
+
+fn sortDedupInts(xs: List<Int>) -> List<Int> ~ {
+    n = size(&xs);
+    if n <= 1 { return xs; };
+    for i in 1..n {
+        if i < size(&xs) {
+            key = get(&xs, i);
+            j = i - 1;
+            while j >= 0 && j < size(&xs) && get(&xs, j) > key
+                [{ affirm j >= 0 - 1; affirm j < size(xs); }] ~ {
+                vj = get(&xs, j);
+                if j + 1 < size(&xs) { xs.set(j + 1, vj); };
+                j = j - 1;
+            };
+            if j + 1 >= 0 && j + 1 < size(&xs) { xs.set(j + 1, key); };
+        };
+    };
+    let out: List<Int> = List::withCapacity(n);
+    for k in 0..size(&xs) {
+        v = get(&xs, k);
+        if size(&out) = 0 || get(&out, size(&out) - 1) != v { out.push(v); };
+    };
+    return out;
+};
+
+fn collectIntStartsFromPat(pool: &List<TPat>, pid: Int, domainMax: Int, starts: &mut List<Int>) -> Int writes(starts) ~ {
+    uid = unwrapAt(pool, pid);
+    if uid >= 0 && uid < size(pool) && get(*pool, uid) is TPat::IntRange {
+        ir = get(*pool, uid) as TPat::IntRange;
+        (*starts).push(ir.lo);
+        if ir.hi < domainMax { (*starts).push(ir.hi + 1); };
+    };
+    return 0;
+};
+
+// Sorted start cutpoints over [domainMin, domainMax] without ever computing domainMin - 1 or domainMax + 1.
+fn intPartitionStarts(pool: &List<TPat>, matrix: &List<List<Int>>, row: &List<Int>, col: Int, intKind: IntKind) -> List<Int> ~ {
+    dMin = patDomainMin(intKind);
+    dMax = patDomainMax(intKind);
+    let starts: List<Int> = [dMin];
+    for ri in 0..size(matrix) {
+        r = &get(*matrix, ri);
+        if col >= 0 && col < size(r) {
+            d = collectIntStartsFromPat(pool, get(*r, col), dMax, &mut starts);
+        };
+    };
+    if col >= 0 && col < size(row) {
+        d = collectIntStartsFromPat(pool, get(row, col), dMax, &mut starts);
+    };
+    return sortDedupInts(starts);
+};
+
+fn partitionHi(starts: &List<Int>, k: Int, domainMax: Int) -> Int ~ {
+    if k >= 0 && k < size(starts) - 1 {
+        nxt = get(starts, k + 1) -| 1;
+        return if nxt < domainMax { nxt } else { domainMax };
+    };
+    return domainMax;
+};
+
+fn rowMatchesIntInterval(pool: &List<TPat>, row: &List<Int>, col: Int, lo: Int, hi: Int) -> Bool ~ {
+    pid = unwrapAt(pool, if col >= 0 && col < size(row) { get(row, col) } else { -1 });
+    if pid < 0 || pid >= size(pool) { return true; };
+    if !isStructuredPat(pool, pid) { return true; };
+    p = &get(*pool, pid);
+    if *p is TPat::IntRange {
+        ir = (*p) as TPat::IntRange;
+        return ir.lo <= lo && hi <= ir.hi;
+    };
+    return false;
+};
+
+fn specializeMatrixIntInterval(pool: &List<TPat>, matrix: &List<List<Int>>, col: Int, lo: Int, hi: Int) -> List<List<Int>> ~ {
+    let out: List<List<Int>> = [];
+    for ri in 0..size(matrix) {
+        r = &get(*matrix, ri);
+        if rowMatchesIntInterval(pool, r, col, lo, hi) {
+            out.push(dropRowCol(r, col));
+        };
+    };
+    return out;
+};
+
+fn intRowMaskKey(pool: &List<TPat>, matrix: &List<List<Int>>, col: Int, lo: Int, hi: Int) -> String ~ {
+    let out = String { bytes: List::withCapacity(32) };
+    for ri in 0..size(matrix) {
+        r = &get(*matrix, ri);
+        if rowMatchesIntInterval(pool, r, col, lo, hi) {
+            d0 = pushIntDigits(&mut out, ri);
+            d1 = out.pushStrView(",");
+        };
+    };
+    return out;
+};
+
+fn pickIntWitness(lo: Int, hi: Int, k: IntKind) -> String ~ {
+    if isUnsigned64Kind(k) { return formatScalarWitness(lo, k); };
+    dMin = patDomainMin(k);
+    if lo <= 0 && 0 <= hi { return formatScalarWitness(0, k); };
+    if lo > dMin { return formatScalarWitness(lo, k); };
+    return formatScalarWitness(hi, k);
+};
+
+// Validate that all structured patterns sharing a structural column resolve to the exact same Deref depth and type.
+// Runs in linear time over the pattern AST (no exponential matrix splitting).
+fn rowMatchesConstArr(pool: &List<TPat>, row: &List<Int>, col: Int, constLen: Int) -> Bool ~ {
+    pid = unwrapAt(pool, if col >= 0 && col < size(row) { get(row, col) } else { -1 });
+    if pid < 0 || pid >= size(pool) || !isStructuredPat(pool, pid) { return true; };
+    p = &get(*pool, pid);
+    if *p is TPat::Seq { sp = (*p) as TPat::Seq; return sp.seqKind = 1 && sp.constLen = constLen; };
+    return false;
+};
+
+fn expandRowSeq(pool: &List<TPat>, row: &List<Int>, col: Int, pMax: Int, sMax: Int) -> List<Int> ~ {
+    pm = if pMax > 0 { pMax } else { 0 };
+    sm = if sMax > 0 { sMax } else { 0 };
+    tot = pm +| sm;
+    outCapSeq = size(row) +| tot;
+    if outCapSeq < 0 { outCapSeq = 0; };
+    let out: List<Int> = List::withCapacity(outCapSeq);
+    pid = unwrapAt(pool, if col >= 0 && col < size(row) { get(row, col) } else { -1 });
+    if pid >= 0 && pid < size(pool) && get(*pool, pid) is TPat::Seq {
+        sp = get(*pool, pid) as TPat::Seq;
+        a = size(&sp.prefix);
+        b = size(&sp.suffix);
+        gap = tot -| a -| b;
+        for i in 0..a { out.push(get(&sp.prefix, i)); };
+        if gap > 0 { for g in 0..gap { out.push(-1); }; };
+        for j in 0..b { out.push(get(&sp.suffix, j)); };
+    } else if !isStructuredPat(pool, pid) {
+        if tot > 0 { for i in 0..tot { out.push(-1); }; };
+    };
+    for c in 0..size(row) { if c != col { out.push(get(row, c)); }; };
+    return out;
+};
+
+fn specializeMatrixConstArr(pool: &List<TPat>, matrix: &List<List<Int>>, col: Int, constLen: Int) -> List<List<Int>> ~ {
+    let out: List<List<Int>> = [];
+    for ri in 0..size(matrix) {
+        r = &get(*matrix, ri);
+        if rowMatchesConstArr(pool, r, col, constLen) { out.push(expandRowSeq(pool, r, col, constLen, 0)); };
+    };
+    return out;
+};
+
+fn rowMatchesSeqExact(pool: &List<TPat>, row: &List<Int>, col: Int, exactLen: Int) -> Bool ~ {
+    pid = unwrapAt(pool, if col >= 0 && col < size(row) { get(row, col) } else { -1 });
+    if pid < 0 || pid >= size(pool) || !isStructuredPat(pool, pid) { return true; };
+    p = &get(*pool, pid);
+    if *p is TPat::Seq {
+        sp = (*p) as TPat::Seq;
+        if sp.hasRest { return size(&sp.prefix) + size(&sp.suffix) <= exactLen; };
+        return size(&sp.prefix) = exactLen;
+    };
+    return false;
+};
+
+fn specializeMatrixSeqExact(pool: &List<TPat>, matrix: &List<List<Int>>, col: Int, exactLen: Int) -> List<List<Int>> ~ {
+    let out: List<List<Int>> = [];
+    for ri in 0..size(matrix) {
+        r = &get(*matrix, ri);
+        if rowMatchesSeqExact(pool, r, col, exactLen) { out.push(expandRowSeq(pool, r, col, exactLen, 0)); };
+    };
+    return out;
+};
+
+fn rowMatchesSeqTail(pool: &List<TPat>, row: &List<Int>, col: Int) -> Bool ~ {
+    pid = unwrapAt(pool, if col >= 0 && col < size(row) { get(row, col) } else { -1 });
+    if pid < 0 || pid >= size(pool) || !isStructuredPat(pool, pid) { return true; };
+    p = &get(*pool, pid);
+    if *p is TPat::Seq { return ((*p) as TPat::Seq).hasRest; };
+    return false;
+};
+
+fn specializeMatrixSeqTail(pool: &List<TPat>, matrix: &List<List<Int>>, col: Int, pMax: Int, sMax: Int) -> List<List<Int>> ~ {
+    let out: List<List<Int>> = [];
+    for ri in 0..size(matrix) {
+        r = &get(*matrix, ri);
+        if rowMatchesSeqTail(pool, r, col) { out.push(expandRowSeq(pool, r, col, pMax, sMax)); };
+    };
+    return out;
+};
+
+struct SeqBounds { pub kMax: Int, pub pMax: Int, pub sMax: Int };
+
+fn seqColBounds(pool: &List<TPat>, matrix: &List<List<Int>>, row: &List<Int>, col: Int) -> SeqBounds ~ {
+    kMax = 0; pMax = 0; sMax = 0;
+    for ri in 0..size(matrix) {
+        r = &get(*matrix, ri);
+        pid = unwrapAt(pool, if col >= 0 && col < size(r) { get(*r, col) } else { -1 });
+        if pid >= 0 && pid < size(pool) && get(*pool, pid) is TPat::Seq {
+            sp = get(*pool, pid) as TPat::Seq;
+            a = size(&sp.prefix); b = size(&sp.suffix);
+            if a + b > kMax { kMax = a + b; };
+            if sp.hasRest {
+                if a > pMax { pMax = a; };
+                if b > sMax { sMax = b; };
+            };
+        };
+    };
+    rid = unwrapAt(pool, if col >= 0 && col < size(row) { get(row, col) } else { -1 });
+    if rid >= 0 && rid < size(pool) && get(*pool, rid) is TPat::Seq {
+        sp = get(*pool, rid) as TPat::Seq;
+        a = size(&sp.prefix); b = size(&sp.suffix);
+        if a + b > kMax { kMax = a + b; };
+        if sp.hasRest {
+            if a > pMax { pMax = a; };
+            if b > sMax { sMax = b; };
+        };
+    };
+    if pMax +| sMax > kMax { kMax = pMax +| sMax; };
+    return SeqBounds { kMax: kMax, pMax: pMax, sMax: sMax };
+};
+
+// mode: 0 = exact length `cnt`, 1 = open-tail prefix 0..cnt, 2 = open-tail suffix 0..cnt from end.
+fn validateSeqPos(st: &mut St, pool: &List<TPat>, pats: &List<Int>, cnt: Int, mode: Int) -> Int ~ {
+    if cnt <= 0 { return 0; };
+    for pos in 0..cnt {
+        if (*st).status = 0 {
+            let posPats: List<Int> = [];
+            for i in 0..size(pats) {
+                pid = unwrapAt(pool, get(pats, i));
+                if pid >= 0 && pid < size(pool) && get(*pool, pid) is TPat::Seq {
+                    sp = get(*pool, pid) as TPat::Seq;
+                    a = size(&sp.prefix);
+                    b = size(&sp.suffix);
+                    ep = -1;
+                    if mode = 0 {
+                        if (!sp.hasRest && a = cnt) || (sp.hasRest && a + b <= cnt) {
+                            if pos < a { ep = get(&sp.prefix, pos); }
+                            else if sp.hasRest && pos >= cnt - b && pos - (cnt - b) < b { ep = get(&sp.suffix, pos - (cnt - b)); };
+                        };
+                    } else if sp.hasRest {
+                        if mode = 1 && pos < a { ep = get(&sp.prefix, pos); }
+                        else if mode = 2 && pos < b { ep = get(&sp.suffix, b - 1 - pos); };
+                    };
+                    if ep >= 0 { posPats.push(ep); };
+                };
+            };
+            if size(&posPats) > 0 { d = validateColumnPats(st, pool, &posPats); };
+        };
+    };
+    return 0;
+};
+
+fn rowMatchesStr(pool: &List<TPat>, row: &List<Int>, col: Int, want: &String) -> Bool ~ {
+    pid = unwrapAt(pool, if col >= 0 && col < size(row) { get(row, col) } else { -1 });
+    if pid < 0 || pid >= size(pool) { return true; };
+    if !isStructuredPat(pool, pid) { return true; };
+    p = &get(*pool, pid);
+    if *p is TPat::StrLit {
+        return ((*p) as TPat::StrLit).text = *want;
+    };
+    return false;
+};
+
+fn specializeMatrixStr(pool: &List<TPat>, matrix: &List<List<Int>>, col: Int, want: &String) -> List<List<Int>> ~ {
+    let out: List<List<Int>> = [];
+    for ri in 0..size(matrix) {
+        r = &get(*matrix, ri);
+        if rowMatchesStr(pool, r, col, want) {
+            out.push(dropRowCol(r, col));
+        };
+    };
+    return out;
+};
+
+fn pickStrWitness(seen: &HashSet<String>) -> String ~ {
+    empty = String::new();
+    if !HashSet::contains(seen, &empty) {
+        return String::fromStr("\"\"");
+    };
+    // Bijective base-26 over 'a'..'z': 1 -> "a", ..., 26 -> "z", 27 -> "aa", ...
+    n = 1;
+    limit = (*seen).size() + 2;
+    while n <= limit [{ affirm n >= 1; }] shrinks limit - n + 1 {
+        let rev: List<Byte> = [];
+        k = n;
+        while k > 0 [{ affirm k >= 0; }] shrinks k {
+            rem = (k - 1) % 26;
+            rev.push(toByte(97 + rem));
+            k = (k - 1) / 26;
+        };
+        let candBytes: List<Byte> = List::withCapacity(size(&rev));
+        j = size(&rev) - 1;
+        while j >= 0 [{ affirm j < size(rev); affirm j >= -1; }] shrinks j + 1 {
+            candBytes.push(get(&rev, j));
+            j = j - 1;
+        };
+        cand = String { bytes: candBytes };
+        if !HashSet::contains(seen, &cand) {
+            return catSStr(catStrS("\"", cand), "\"");
+        };
+        n = n + 1;
+    };
+    return String::fromStr("\"_\"");
+};
+
+fn validateColumnPats(st: &mut St, pool: &List<TPat>, rawPats: &List<Int>) -> Int ~ {
+    let pats: List<Int> = List::withCapacity(size(rawPats));
+    for i in 0..size(rawPats) { d = flattenOrPats(pool, get(rawPats, i), &mut pats); };
+    expKind = 0;
+    expArity = 0;
+    expFamily = String::new();
+    expTotal = 0;
+    expIntKind = IntKind::I64;
+    for i in 0..size(&pats) {
+        pid = get(&pats, i);
+        s = colShapeOfPat(pool, pid);
+        if s.kind != 0 {
+            sFam = if s.kind = 5 || s.kind = 6 { render(st, s.unwrappedTy) } else { s.family };
+            if expKind = 0 {
+                expKind = s.kind; expArity = s.arity; expFamily = sFam; expTotal = s.totalCtors; expIntKind = s.intKind;
+            } else if expKind != s.kind || (s.kind = 1 && s.arity != expArity) || (s.kind = 4 && s.intKind != expIntKind) || ((s.kind = 2 || s.kind = 5 || s.kind = 6 || s.kind = 7) && sFam != expFamily) {
+                pos = patPosOf(pool, pid, ((*st).curLine, (*st).curCol));
+                (*st).curLine = pos.0; (*st).curCol = pos.1;
+                return typeErrorIn(st, String::fromStr("patterns in the same match column must match the same Deref depth and type"));
+            };
+        };
+    };
+    if expKind = 1 {
+        ar = if expArity > 0 { expArity } else { 0 };
+        for j in 0..ar {
+            if (*st).status = 0 {
+                let childPats: List<Int> = [];
+                for i in 0..size(&pats) {
+                    pid = get(&pats, i);
+                    if pid >= 0 && pid < size(pool) {
+                        p = &get(*pool, pid);
+                        if *p is TPat::Tuple {
+                            tp = (*p) as TPat::Tuple;
+                            if j < size(&tp.elems) { childPats.push(get(&tp.elems, j)); };
+                        };
+                    };
+                };
+                if size(&childPats) > 0 { d = validateColumnPats(st, pool, &childPats); };
+            };
+        };
+    } else if expKind = 2 {
+        seen = HashSet::new();
+        for i in 0..size(&pats) {
+            pid = get(&pats, i);
+            if pid >= 0 && pid < size(pool) {
+                p = &get(*pool, pid);
+                if *p is TPat::Ctor {
+                    cp = (*p) as TPat::Ctor;
+                    if cp.family = expFamily { seen.insert(cp.ordinal); };
+                };
+            };
+        };
+        total = if expTotal > 0 { expTotal } else { 0 };
+        for ord in 0..total {
+            if (*st).status = 0 && seen.contains(&ord) {
+                rawFa = ctorArityInFamily(st, &expFamily, ord);
+                fa = if rawFa > 0 { rawFa } else { 0 };
+                for j in 0..fa {
+                    if (*st).status = 0 {
+                        let fieldPats: List<Int> = [];
+                        for i in 0..size(&pats) {
+                            pid = get(&pats, i);
+                            if pid >= 0 && pid < size(pool) {
+                                p = &get(*pool, pid);
+                                if *p is TPat::Ctor {
+                                    cp = (*p) as TPat::Ctor;
+                                    if cp.family = expFamily && cp.ordinal = ord && j < size(&cp.fieldPats) {
+                                        fp = get(&cp.fieldPats, j);
+                                        if fp >= 0 { fieldPats.push(fp); };
+                                    };
+                                };
+                            };
+                        };
+                        if size(&fieldPats) > 0 { d = validateColumnPats(st, pool, &fieldPats); };
+                    };
+                };
+            };
+        };
+    } else if expKind = 5 {
+        d = validateSeqPos(st, pool, &pats, expArity, 0);
+    } else if expKind = 6 {
+        pMax = 0; sMax = 0;
+        let rawLens: List<Int> = [];
+        for i in 0..size(&pats) {
+            pid = get(&pats, i);
+            if pid >= 0 && pid < size(pool) && get(*pool, pid) is TPat::Seq {
+                sp = get(*pool, pid) as TPat::Seq;
+                a = size(&sp.prefix); b = size(&sp.suffix);
+                if !sp.hasRest {
+                    if a > 0 { rawLens.push(a); };
+                } else {
+                    if a > pMax { pMax = a; };
+                    if b > sMax { sMax = b; };
+                };
+            };
+        };
+        if pMax +| sMax > 1 { for l in 1..(pMax +| sMax) { rawLens.push(l); }; };
+        lens = sortDedupInts(rawLens);
+        for li in 0..size(&lens) {
+            if (*st).status = 0 { d = validateSeqPos(st, pool, &pats, get(&lens, li), 0); };
+        };
+        if (*st).status = 0 { d1 = validateSeqPos(st, pool, &pats, pMax, 1); };
+        if (*st).status = 0 { d2 = validateSeqPos(st, pool, &pats, sMax, 2); };
+    };
+    return 0;
+};
+
+fn defaultMatrixCol(pool: &List<TPat>, matrix: &List<List<Int>>, col: Int) -> List<List<Int>> ~ {
+    let out: List<List<Int>> = [];
+    for ri in 0..size(matrix) {
+        r = &get(*matrix, ri);
+        pid = if col >= 0 && col < size(r) { get(*r, col) } else { -1 };
+        if !isStructuredPat(pool, pid) {
+            out.push(dropRowCol(r, col));
+        };
+    };
+    return out;
+};
+
+fn ctorArityInFamily(st: &St, family: &String, ordinal: Int) -> Int ~ {
+    fi = st.types.lookupIndex(family);
+    if fi < 0 { return 0; };
+    decls = st.types.valueRefAt(fi);
+    if ordinal < 0 || ordinal >= size(decls) { return 0; };
+    cname = &get(*decls, ordinal);
+    ci = st.ctors.lookupIndex(cname);
+    if ci < 0 { return 0; };
+    return size(&(*st.ctors.valueRefAt(ci)).names);
+};
+
+fn ctorNameInFamily(st: &St, family: &String, ordinal: Int) -> String ~ {
+    fi = st.types.lookupIndex(family);
+    if fi < 0 { return String::new(); };
+    decls = st.types.valueRefAt(fi);
+    if ordinal < 0 || ordinal >= size(decls) { return String::new(); };
+    return clone(get(*decls, ordinal));
+};
+
+fn ctorFieldNamesInFamily(st: &St, family: &String, ordinal: Int) -> List<String> ~ {
+    fi = st.types.lookupIndex(family);
+    if fi < 0 { return []; };
+    decls = st.types.valueRefAt(fi);
+    if ordinal < 0 || ordinal >= size(decls) { return []; };
+    cname = &get(*decls, ordinal);
+    ci = st.ctors.lookupIndex(cname);
+    if ci < 0 { return []; };
+    return clone((*st.ctors.valueRefAt(ci)).names);
+};
+
+struct UsefulnessOut { pub ok: Bool, pub useful: Bool };
+fn coverageMemoKey(matrix: &List<List<Int>>, row: &List<Int>) -> String ~ {
+    let out = String { bytes: List::withCapacity(64) };
+    for ri in 0..size(matrix) {
+        r = &get(*matrix, ri);
+        for ci in 0..size(r) {
+            d0 = pushSignedInt(&mut out, get(*r, ci));
+            d1 = out.pushStrView(",");
+        };
+        d2 = out.pushStrView("|");
+    };
+    d3 = out.pushStrView("#");
+    for ci in 0..size(row) {
+        d4 = pushSignedInt(&mut out, get(*row, ci));
+        d5 = out.pushStrView(",");
+    };
+    return out;
+};
+
+fn isUsefulScalar(st: &St, pool: &List<TPat>, matrix: &List<List<Int>>, row: &List<Int>, col: Int, isInt: Bool, intKind: IntKind, steps: &mut Int, memo: &mut HashMap<String, Bool>) -> UsefulnessOut ~ {
+    rid = unwrapAt(pool, if col >= 0 && col < size(row) { get(row, col) } else { -1 });
+    subR = dropRowCol(row, col);
+    if !isInt {
+        if rid >= 0 && rid < size(pool) && get(*pool, rid) is TPat::BoolLit {
+            subM = specializeMatrixBool(pool, matrix, col, (get(*pool, rid) as TPat::BoolLit).v);
+            return isUseful(st, pool, &subM, &subR, steps, memo);
+        };
+        (seenFalse, seenTrue) = boolColSeen(pool, matrix, col);
+        if seenFalse && seenTrue {
+            subMF = specializeMatrixBool(pool, matrix, col, false);
+            resF = isUseful(st, pool, &subMF, &subR, steps, memo);
+            if !resF.ok || resF.useful { return resF; };
+            subMT = specializeMatrixBool(pool, matrix, col, true);
+            return isUseful(st, pool, &subMT, &subR, steps, memo);
+        };
+        defM = defaultMatrixCol(pool, matrix, col);
+        return isUseful(st, pool, &defM, &subR, steps, memo);
+    };
+    dMin = patDomainMin(intKind);
+    dMax = patDomainMax(intKind);
+    hasRowRange = false; rLo = dMin; rHi = dMax;
+    if rid >= 0 && rid < size(pool) && get(*pool, rid) is TPat::IntRange {
+        ir = get(*pool, rid) as TPat::IntRange;
+        hasRowRange = true; rLo = ir.lo; rHi = ir.hi;
+    };
+    starts = intPartitionStarts(pool, matrix, row, col, intKind);
+    seenMasks = HashSet::new();
+    for pi in 0..size(&starts) {
+        lo = get(&starts, pi);
+        hi = partitionHi(&starts, pi, dMax);
+        if lo >= dMin && lo <= hi && (!hasRowRange || (rLo <= lo && hi <= rHi)) && seenMasks.insert(intRowMaskKey(pool, matrix, col, lo, hi)) {
+            subM = specializeMatrixIntInterval(pool, matrix, col, lo, hi);
+            res = isUseful(st, pool, &subM, &subR, steps, memo);
+            if !res.ok || res.useful { return res; };
+        };
+    };
+    return UsefulnessOut { ok: true, useful: false };
+};
+
+fn seenCtorOrdinals(pool: &List<TPat>, matrix: &List<List<Int>>, col: Int, family: &String) -> HashSet<Int> ~ {
+    seen = HashSet::new();
+    for ri in 0..size(matrix) {
+        mr = &get(*matrix, ri);
+        pid = unwrapAt(pool, if col >= 0 && col < size(mr) { get(*mr, col) } else { -1 });
+        if pid >= 0 && pid < size(pool) {
+            p = &get(*pool, pid);
+            if *p is TPat::Ctor {
+                cp = (*p) as TPat::Ctor;
+                if cp.family = *family { seen.insert(cp.ordinal); };
+            };
+        };
+    };
+    return seen;
+};
+
+fn isUsefulSeqVar(st: &St, pool: &List<TPat>, matrix: &List<List<Int>>, row: &List<Int>, col: Int, steps: &mut Int, memo: &mut HashMap<String, Bool>) -> UsefulnessOut ~ {
+    rid = unwrapAt(pool, if col >= 0 && col < size(row) { get(row, col) } else { -1 });
+    minL = 0;
+    if rid >= 0 && rid < size(pool) && get(*pool, rid) is TPat::Seq {
+        qsp = get(*pool, rid) as TPat::Seq;
+        if !qsp.hasRest {
+            exactL = size(&qsp.prefix);
+            subM = specializeMatrixSeqExact(pool, matrix, col, exactL);
+            subR = expandRowSeq(pool, row, col, exactL, 0);
+            return isUseful(st, pool, &subM, &subR, steps, memo);
+        };
+        minL = size(&qsp.prefix) + size(&qsp.suffix);
+    };
+    b = seqColBounds(pool, matrix, row, col);
+    l = minL;
+    while l <= b.kMax [{ affirm l >= 0; }] ~ {
+        subM = specializeMatrixSeqExact(pool, matrix, col, l);
+        subR = expandRowSeq(pool, row, col, l, 0);
+        res = isUseful(st, pool, &subM, &subR, steps, memo);
+        if !res.ok || res.useful { return res; };
+        if l < 9223372036854775807 { l = l + 1; } else { break; };
+    };
+    tailM = specializeMatrixSeqTail(pool, matrix, col, b.pMax, b.sMax);
+    tailR = expandRowSeq(pool, row, col, b.pMax, b.sMax);
+    return isUseful(st, pool, &tailM, &tailR, steps, memo);
+};
+
+fn isUseful(st: &St, pool: &List<TPat>, matrix: &List<List<Int>>, row: &List<Int>, steps: &mut Int, memo: &mut HashMap<String, Bool>) -> UsefulnessOut ~ {
+    *steps = *steps +| 1;
+    if *steps > patternCoverageBudget() { return UsefulnessOut { ok: false, useful: false }; };
+    if size(matrix) = 0 { return UsefulnessOut { ok: true, useful: true }; };
+    if size(row) = 0 { return UsefulnessOut { ok: true, useful: false }; };
+    col = chooseCoverageCol(pool, matrix, row);
+    if col < 0 { return UsefulnessOut { ok: true, useful: false }; };
+    key = coverageMemoKey(matrix, row);
+    mi = (*memo).lookupIndex(&key);
+    if mi >= 0 { return UsefulnessOut { ok: true, useful: *(*memo).valueRefAt(mi) }; };
+    rid0 = if col >= 0 && col < size(row) { get(row, col) } else { -1 };
+    if isOrPat(pool, rid0) {
+        let flatAlts: List<Int> = [];
+        dF = flattenOrPats(pool, rid0, &mut flatAlts);
+        let accM: List<List<Int>> = clone(*matrix);
+        for ai in 0..size(&flatAlts) {
+            altRow = clone(*row);
+            if col >= 0 && col < size(&altRow) { altRow.set(col, get(&flatAlts, ai)); };
+            res = isUseful(st, pool, &accM, &altRow, steps, memo);
+            if !res.ok { return res; };
+            if res.useful {
+                (*memo).insert(key, true);
+                return res;
+            };
+            accM.push(altRow);
+        };
+        (*memo).insert(key, false);
+        return UsefulnessOut { ok: true, useful: false };
+    };
+    if matrixHasOrAt(pool, matrix, col) {
+        expM = expandMatrixOrCol(pool, matrix, col);
+        *steps = *steps -| 1;
+        res = isUseful(st, pool, &expM, row, steps, memo);
+        if res.ok { (*memo).insert(key, res.useful); };
+        return res;
+    };
+    shape = inspectCol(pool, matrix, row, col);
+    res = UsefulnessOut { ok: true, useful: false };
+    if shape.kind = 1 {
+        subM = specializeMatrixTuple(pool, matrix, col, shape.arity);
+        subR = expandRowTuple(pool, row, col, shape.arity);
+        res = isUseful(st, pool, &subM, &subR, steps, memo);
+    } else if shape.kind = 2 {
+        rid = unwrapAt(pool, if col >= 0 && col < size(row) { get(row, col) } else { -1 });
+        if rid >= 0 && rid < size(pool) && get(*pool, rid) is TPat::Ctor {
+            cp = get(*pool, rid) as TPat::Ctor;
+            fa = size(&cp.fieldNames);
+            subM = specializeMatrixCtor(pool, matrix, col, &cp.family, cp.ordinal, fa);
+            subR = expandRowCtor(pool, row, col, &cp.family, fa);
+            res = isUseful(st, pool, &subM, &subR, steps, memo);
+        } else {
+            seen = seenCtorOrdinals(pool, matrix, col, &shape.family);
+            if seen.size() = shape.totalCtors && shape.totalCtors > 0 {
+                done = false;
+                for ord in 0..shape.totalCtors {
+                    if !done {
+                        fa = ctorArityInFamily(st, &shape.family, ord);
+                        subM = specializeMatrixCtor(pool, matrix, col, &shape.family, ord, fa);
+                        subR = expandRowCtor(pool, row, col, &shape.family, fa);
+                        r = isUseful(st, pool, &subM, &subR, steps, memo);
+                        if !r.ok || r.useful { res = r; done = true; };
+                    };
+                };
+            } else {
+                defM = defaultMatrixCol(pool, matrix, col);
+                defR = dropRowCol(row, col);
+                res = isUseful(st, pool, &defM, &defR, steps, memo);
+            };
+        };
+    } else if shape.kind = 3 || shape.kind = 4 {
+        res = isUsefulScalar(st, pool, matrix, row, col, shape.kind = 4, shape.intKind, steps, memo);
+    } else if shape.kind = 5 {
+        subM = specializeMatrixConstArr(pool, matrix, col, shape.constLen);
+        subR = expandRowSeq(pool, row, col, shape.constLen, 0);
+        res = isUseful(st, pool, &subM, &subR, steps, memo);
+    } else if shape.kind = 6 {
+        res = isUsefulSeqVar(st, pool, matrix, row, col, steps, memo);
+    } else if shape.kind = 7 {
+        rid = unwrapAt(pool, rid0);
+        if rid >= 0 && rid < size(pool) && get(*pool, rid) is TPat::StrLit {
+            want = (get(*pool, rid) as TPat::StrLit).text;
+            subM = specializeMatrixStr(pool, matrix, col, &want);
+            subR = dropRowCol(row, col);
+            res = isUseful(st, pool, &subM, &subR, steps, memo);
+        } else {
+            // Byte* is countably infinite, so D(P) is both necessary and sufficient for a Wild/Bind row.
+            defM = defaultMatrixCol(pool, matrix, col);
+            defR = dropRowCol(row, col);
+            res = isUseful(st, pool, &defM, &defR, steps, memo);
+        };
+    };
+    if res.ok { (*memo).insert(key, res.useful); };
+    return res;
+};
+
+struct WitnessOut { pub ok: Bool, pub found: Bool, pub cols: List<String> };
+
+fn formatTupleWitness(parts: &List<String>) -> String ~ {
+    n = size(parts);
+    if n = 0 { return String::fromStr("()"); };
+    if n = 1 { return catSStr(catStrS("(", clone(get(parts, 0))), ",)"); };
+    out = String::fromStr("(");
+    for i in 0..n {
+        if i > 0 { d = out.pushStrView(", "); };
+        d2 = out.pushStr(&get(*parts, i));
+    };
+    d3 = out.pushStrView(")");
+    return out;
+};
+
+fn formatCtorWitness(ctorName: &String, fieldNames: &List<String>, fieldWits: &List<String>) -> String ~ {
+    anyNonWild = false;
+    for i in 0..size(fieldWits) {
+        if !get(fieldWits, i).eqStr("_") { anyNonWild = true; };
+    };
+    if !anyNonWild {
+        if size(fieldNames) = 0 { return clone(ctorName); };
+        return catSStr(ctorName, " { .. }");
+    };
+    out = catSStr(ctorName, " { ");
+    written = 0;
+    omitted = false;
+    for i in 0..size(fieldNames) {
+        w = if i < size(fieldWits) { clone(get(fieldWits, i)) } else { String::fromStr("_") };
+        if !w.eqStr("_") {
+            if written > 0 { d = out.pushStrView(", "); };
+            d1 = out.pushStr(&get(*fieldNames, i));
+            d2 = out.pushStrView(": ");
+            d3 = out.pushStr(&w);
+            written = written +| 1;
+        } else { omitted = true; };
+    };
+    if omitted {
+        if written > 0 { d = out.pushStrView(", "); };
+        d4 = out.pushStrView("..");
+    };
+    d5 = out.pushStrView(" }");
+    return out;
+};
+
+fn formatSeqWitness(parts: &List<String>) -> String ~ {
+    n = size(parts);
+    if n = 0 { return String::fromStr("[]"); };
+    out = String::fromStr("[");
+    for i in 0..n {
+        if i > 0 { d = out.pushStrView(", "); };
+        d2 = out.pushStr(&get(*parts, i));
+    };
+    d3 = out.pushStrView("]");
+    return out;
+};
+
+fn insertColWitness(rest: &List<String>, col: Int, val: String) -> List<String> ~ {
+    let out: List<String> = List::withCapacity(size(rest) + 1);
+    ri = 0;
+    for c in 0..(size(rest) + 1) [{ affirm ri >= 0; }] {
+        if c = col { out.push(clone(val)); }
+        else {
+            if ri < size(rest) { out.push(clone(get(rest, ri))); ri = ri + 1; };
+        };
+    };
+    return out;
+};
+
+fn findWitnessScalar(st: &St, pool: &List<TPat>, matrix: &List<List<Int>>, ncols: Int, col: Int, isInt: Bool, intKind: IntKind, steps: &mut Int) -> WitnessOut ~ {
+    if !isInt {
+        (seenFalse, seenTrue) = boolColSeen(pool, matrix, col);
+        if seenFalse && seenTrue {
+            subMF = specializeMatrixBool(pool, matrix, col, false);
+            subWF = findWitness(st, pool, &subMF, ncols -| 1, steps);
+            if !subWF.ok || subWF.found {
+                if subWF.found { return WitnessOut { ok: true, found: true, cols: insertColWitness(&subWF.cols, col, String::fromStr("false")) }; };
+                return subWF;
+            };
+            subMT = specializeMatrixBool(pool, matrix, col, true);
+            subWT = findWitness(st, pool, &subMT, ncols -| 1, steps);
+            if !subWT.ok || !subWT.found { return subWT; };
+            return WitnessOut { ok: true, found: true, cols: insertColWitness(&subWT.cols, col, String::fromStr("true")) };
+        };
+        defM = defaultMatrixCol(pool, matrix, col);
+        defW = findWitness(st, pool, &defM, ncols -| 1, steps);
+        if !defW.ok || !defW.found { return defW; };
+        return WitnessOut { ok: true, found: true, cols: insertColWitness(&defW.cols, col, if !seenFalse { String::fromStr("false") } else { String::fromStr("true") }) };
+    };
+    let emptyRow: List<Int> = [];
+    dMin = patDomainMin(intKind);
+    dMax = patDomainMax(intKind);
+    starts = intPartitionStarts(pool, matrix, &emptyRow, col, intKind);
+    seenMasks = HashSet::new();
+    for pass in 0..2 {
+        for pi in 0..size(&starts) {
+            lo = get(&starts, pi);
+            hi = partitionHi(&starts, pi, dMax);
+            isInterior = lo > dMin && hi < dMax;
+            if lo >= dMin && lo <= hi && ((pass = 0 && isInterior) || (pass = 1 && !isInterior)) && seenMasks.insert(intRowMaskKey(pool, matrix, col, lo, hi)) {
+                subM = specializeMatrixIntInterval(pool, matrix, col, lo, hi);
+                subW = findWitness(st, pool, &subM, ncols -| 1, steps);
+                if !subW.ok { return subW; };
+                if subW.found { return WitnessOut { ok: true, found: true, cols: insertColWitness(&subW.cols, col, pickIntWitness(lo, hi, intKind)) }; };
+            };
+        };
+    };
+    return WitnessOut { ok: true, found: false, cols: [] };
+};
+
+fn splitWitnessCols(cols: &List<String>, ar: Int) -> (List<String>, List<String>) ~ {
+    n = if ar > 0 { ar } else { 0 };
+    let head: List<String> = List::withCapacity(n);
+    for i in 0..n {
+        if i < size(cols) { head.push(clone(get(cols, i))); }
+        else { head.push(String::fromStr("_")); };
+    };
+    let rest: List<String> = [];
+    for i in 0..size(cols) { if i >= n { rest.push(clone(get(cols, i))); }; };
+    return (head, rest);
+};
+
+fn findWitnessSeqVar(st: &St, pool: &List<TPat>, matrix: &List<List<Int>>, wildRow: &List<Int>, ncols: Int, col: Int, steps: &mut Int) -> WitnessOut ~ {
+    b = seqColBounds(pool, matrix, wildRow, col);
+    l = 0;
+    while l <= b.kMax [{ affirm l >= 0; }] ~ {
+        subM = specializeMatrixSeqExact(pool, matrix, col, l);
+        subW = findWitness(st, pool, &subM, ncols -| 1 +| l, steps);
+        if !subW.ok { return subW; };
+        if subW.found {
+            (seqParts, rest) = splitWitnessCols(&subW.cols, l);
+            return WitnessOut { ok: true, found: true, cols: insertColWitness(&rest, col, formatSeqWitness(&seqParts)) };
+        };
+        if l < 9223372036854775807 { l = l + 1; } else { break; };
+    };
+    pm = if b.pMax > 0 { b.pMax } else { 0 };
+    sm = if b.sMax > 0 { b.sMax } else { 0 };
+    ar = pm +| sm;
+    tailM = specializeMatrixSeqTail(pool, matrix, col, pm, sm);
+    tailW = findWitness(st, pool, &tailM, ncols -| 1 +| ar, steps);
+    if !tailW.ok || !tailW.found { return tailW; };
+    (psParts, rest) = splitWitnessCols(&tailW.cols, ar);
+    let seqParts: List<String> = [];
+    for i in 0..pm {
+        if i < size(&psParts) { seqParts.push(clone(get(&psParts, i))); }
+        else { seqParts.push(String::fromStr("_")); };
+    };
+    if b.kMax > ar {
+        for pi in ar..b.kMax { seqParts.push(String::fromStr("_")); };
+    };
+    seqParts.push(String::fromStr("_"));
+    for j in 0..sm {
+        idx = pm +| j;
+        if idx >= 0 && idx < size(&psParts) { seqParts.push(clone(get(&psParts, idx))); }
+        else { seqParts.push(String::fromStr("_")); };
+    };
+    return WitnessOut { ok: true, found: true, cols: insertColWitness(&rest, col, formatSeqWitness(&seqParts)) };
+};
+
+fn findWitness(st: &St, pool: &List<TPat>, matrix: &List<List<Int>>, ncols: Int, steps: &mut Int) -> WitnessOut ~ {
+    *steps = *steps +| 1;
+    if *steps > patternCoverageBudget() { return WitnessOut { ok: false, found: false, cols: [] }; };
+    if ncols < 0 { return WitnessOut { ok: true, found: false, cols: [] }; };
+    if size(matrix) = 0 {
+        let ws: List<String> = List::withCapacity(ncols);
+        for i in 0..ncols { ws.push(String::fromStr("_")); };
+        return WitnessOut { ok: true, found: true, cols: ws };
+    };
+    if ncols = 0 { return WitnessOut { ok: true, found: false, cols: [] }; };
+    let wildRow: List<Int> = List::withCapacity(ncols);
+    for i in 0..ncols { wildRow.push(-1); };
+    col = chooseCoverageCol(pool, matrix, &wildRow);
+    if col < 0 { return WitnessOut { ok: true, found: false, cols: [] }; };
+    if matrixHasOrAt(pool, matrix, col) {
+        expM = expandMatrixOrCol(pool, matrix, col);
+        *steps = *steps -| 1;
+        return findWitness(st, pool, &expM, ncols, steps);
+    };
+    shape = inspectCol(pool, matrix, &wildRow, col);
+    if shape.kind = 1 {
+        ar = if shape.arity > 0 { shape.arity } else { 0 };
+        subM = specializeMatrixTuple(pool, matrix, col, ar);
+        subW = findWitness(st, pool, &subM, ncols -| 1 +| ar, steps);
+        if !subW.ok || !subW.found { return subW; };
+        (tupParts, rest) = splitWitnessCols(&subW.cols, ar);
+        return WitnessOut { ok: true, found: true, cols: insertColWitness(&rest, col, formatTupleWitness(&tupParts)) };
+    };
+    if shape.kind = 2 {
+        seen = seenCtorOrdinals(pool, matrix, col, &shape.family);
+        if seen.size() = shape.totalCtors && shape.totalCtors > 0 {
+            for ord in 0..shape.totalCtors {
+                rawFa = ctorArityInFamily(st, &shape.family, ord);
+                fa = if rawFa > 0 { rawFa } else { 0 };
+                subM = specializeMatrixCtor(pool, matrix, col, &shape.family, ord, fa);
+                subW = findWitness(st, pool, &subM, ncols -| 1 +| fa, steps);
+                if !subW.ok { return subW; };
+                if subW.found {
+                    (fWits, rest) = splitWitnessCols(&subW.cols, fa);
+                    cname = ctorNameInFamily(st, &shape.family, ord);
+                    fnames = ctorFieldNamesInFamily(st, &shape.family, ord);
+                    return WitnessOut { ok: true, found: true, cols: insertColWitness(&rest, col, formatCtorWitness(&cname, &fnames, &fWits)) };
+                };
+            };
+            return WitnessOut { ok: true, found: false, cols: [] };
+        };
+        defM = defaultMatrixCol(pool, matrix, col);
+        defW = findWitness(st, pool, &defM, ncols -| 1, steps);
+        if !defW.ok || !defW.found { return defW; };
+        missOrd = 0;
+        foundMiss = false;
+        total = if shape.totalCtors > 0 { shape.totalCtors } else { 0 };
+        for ord in 0..total {
+            if !foundMiss && !seen.contains(&ord) { missOrd = ord; foundMiss = true; };
+        };
+        cname = ctorNameInFamily(st, &shape.family, missOrd);
+        fnames = ctorFieldNamesInFamily(st, &shape.family, missOrd);
+        let noWits: List<String> = [];
+        return WitnessOut { ok: true, found: true, cols: insertColWitness(&defW.cols, col, formatCtorWitness(&cname, &fnames, &noWits)) };
+    };
+    if shape.kind = 3 || shape.kind = 4 {
+        return findWitnessScalar(st, pool, matrix, ncols, col, shape.kind = 4, shape.intKind, steps);
+    };
+    if shape.kind = 5 {
+        ar = if shape.constLen > 0 { shape.constLen } else { 0 };
+        subM = specializeMatrixConstArr(pool, matrix, col, ar);
+        subW = findWitness(st, pool, &subM, ncols -| 1 +| ar, steps);
+        if !subW.ok || !subW.found { return subW; };
+        (seqParts, rest) = splitWitnessCols(&subW.cols, ar);
+        return WitnessOut { ok: true, found: true, cols: insertColWitness(&rest, col, formatSeqWitness(&seqParts)) };
+    };
+    if shape.kind = 6 {
+        return findWitnessSeqVar(st, pool, matrix, &wildRow, ncols, col, steps);
+    };
+    if shape.kind = 7 {
+        seen = HashSet::new();
+        for ri in 0..size(matrix) {
+            mr = &get(*matrix, ri);
+            pid = unwrapAt(pool, if col >= 0 && col < size(mr) { get(*mr, col) } else { -1 });
+            if pid >= 0 && pid < size(pool) && get(*pool, pid) is TPat::StrLit {
+                dIns = seen.insert(clone((get(*pool, pid) as TPat::StrLit).text));
+            };
+        };
+        defM = defaultMatrixCol(pool, matrix, col);
+        defW = findWitness(st, pool, &defM, ncols -| 1, steps);
+        if !defW.ok || !defW.found { return defW; };
+        return WitnessOut { ok: true, found: true, cols: insertColWitness(&defW.cols, col, pickStrWitness(&seen)) };
+    };
+    return WitnessOut { ok: true, found: false, cols: [] };
+};
+
+fn coverageTrialHit(st: &mut St, key: &String) -> Bool ~ {
+    if size(&(*st).coverageTrial) = 0 { (*st).coverageTrial.push(newCoverageTrialMemo()); };
+    if size(&(*st).coverageTrial) <= 0 { d = failIn(st, String::fromStr("missing pattern coverage memo")); return true; };
+    memo = &mut get((*st).coverageTrial, 0);
+    if (*memo).successful.contains(key) { (*memo).hits = (*memo).hits +| 1; return true; };
+    return false;
+};
+
+fn coverageTrialRecord(st: &mut St, key: String) -> Int ~ {
+    if size(&(*st).coverageTrial) > 0 {
+        memo = &mut get((*st).coverageTrial, 0);
+        d = (*memo).successful.insert(key);
+        (*memo).checks = (*memo).checks +| 1;
+    };
+    return 0;
+};
+
+fn checkRichMatrixCoverage(st: &mut St, pool: &mut List<TPat>, armPats: &List<Int>, armPatNodes: &List<Int>, armHasGuard: &List<Bool>, subjTy: Int) -> Int ~ {
+    if size(armPats) = 0 || size(armPatNodes) = 0 { return typeErrorIn(st, String::fromStr("A match needs at least one arm")); };
+    firstPos = patternLineCol(&(*st).nodes, get(armPatNodes, 0));
+    if (*st).trialRound {
+        let armKeys: List<String> = List::withCapacity(size(armPats));
+        for i in 0..size(armPats) {
+            guarded = i < size(armHasGuard) && get(armHasGuard, i);
+            let k = if guarded { String::fromStr("G:") } else { String::fromStr("U:") };
+            d = patKey(pool, get(armPats, i), &mut k);
+            armKeys.push(k);
+        };
+        subjKey = render(st, subjTy);
+        key = structuralCoverageIdentity(&(*st).unitKey, &(*st).current, firstPos.0, firstPos.1, &subjKey, &armKeys);
+        if coverageTrialHit(st, &key) { return 0; };
+        dR = runRichMatrixCheck(st, pool, armPats, armPatNodes, armHasGuard, firstPos);
+        if (*st).status != 0 { return 0; };
+        return coverageTrialRecord(st, key);
+    };
+    return runRichMatrixCheck(st, pool, armPats, armPatNodes, armHasGuard, firstPos);
+};
+
+fn replacePatList(pool: &mut List<TPat>, ids: &List<Int>, targetId: Int, replacementId: Int) -> (Bool, List<Int>) ~ {
+    changed = false;
+    let out: List<Int> = List::withCapacity(size(ids));
+    for i in 0..size(ids) {
+        old = get(ids, i);
+        nw = if old >= 0 { replacePatNode(pool, old, targetId, replacementId) } else { old };
+        if nw != old { changed = true; };
+        out.push(nw);
+    };
+    return (changed, out);
+};
+
+fn replacePatNode(pool: &mut List<TPat>, rootId: Int, targetId: Int, replacementId: Int) -> Int ~ {
+    if rootId = targetId { return replacementId; };
+    if rootId < 0 || rootId >= size(pool) { return rootId; };
+    p = clone(get(*pool, rootId));
+    if p is TPat::Tuple {
+        tp = p as TPat::Tuple;
+        (changed, newElems) = replacePatList(pool, &tp.elems, targetId, replacementId);
+        if !changed { return rootId; };
+        nid = size(pool);
+        (*pool).push(TPat::Tuple { arity: tp.arity, elems: newElems, elemTys: clone(tp.elemTys), unwrappedTy: tp.unwrappedTy, isGhost: tp.isGhost, line: tp.line, col: tp.col });
+        return nid;
+    };
+    if p is TPat::Ctor {
+        cp = p as TPat::Ctor;
+        (changed, newFields) = replacePatList(pool, &cp.fieldPats, targetId, replacementId);
+        if !changed { return rootId; };
+        nid = size(pool);
+        (*pool).push(TPat::Ctor {
+            family: clone(cp.family), ctor: clone(cp.ctor), base: clone(cp.base), ordinal: cp.ordinal, totalCtors: cp.totalCtors,
+            fieldNames: clone(cp.fieldNames), fieldTys: clone(cp.fieldTys), fieldPats: newFields,
+            unwrappedTy: cp.unwrappedTy, isGhost: cp.isGhost, line: cp.line, col: cp.col
+        });
+        return nid;
+    };
+    if p is TPat::Or {
+        op = p as TPat::Or;
+        (changed, newAlts) = replacePatList(pool, &op.alts, targetId, replacementId);
+        if !changed { return rootId; };
+        nid = size(pool);
+        (*pool).push(TPat::Or { alts: newAlts, line: op.line, col: op.col });
+        return nid;
+    };
+    if p is TPat::Seq {
+        sp = p as TPat::Seq;
+        (ch1, newPre) = replacePatList(pool, &sp.prefix, targetId, replacementId);
+        (ch2, newSuf) = replacePatList(pool, &sp.suffix, targetId, replacementId);
+        if !ch1 && !ch2 { return rootId; };
+        nid = size(pool);
+        (*pool).push(TPat::Seq {
+            seqKind: sp.seqKind, constLen: sp.constLen, elemTy: sp.elemTy, elemSlotTy: sp.elemSlotTy, elemIsCopy: sp.elemIsCopy,
+            prefix: newPre, hasRest: sp.hasRest, restBindId: sp.restBindId, restTy: sp.restTy,
+            suffix: newSuf, unwrappedTy: sp.unwrappedTy, isGhost: sp.isGhost, line: sp.line, col: sp.col
+        });
+        return nid;
+    };
+    if p is TPat::At {
+        pa = p as TPat::At;
+        nxt = replacePatNode(pool, pa.inner, targetId, replacementId);
+        if nxt = pa.inner { return rootId; };
+        nid = size(pool);
+        (*pool).push(TPat::At { name: clone(pa.name), nameNode: pa.nameNode, ty: pa.ty, isGhost: pa.isGhost, inner: nxt, line: pa.line, col: pa.col });
+        return nid;
+    };
+    return rootId;
+};
+
+fn checkNestedOrRedundancy(
+    st: &mut St, pool: &mut List<TPat>, curId: Int, rootId: Int,
+    priorRows: &List<List<Int>>, fallbackPos: (Int, Int),
+    steps: &mut Int, memo: &mut HashMap<String, Bool>
+) -> Int ~ {
+    if curId < 0 || curId >= size(pool) { return 0; };
+    p = clone(get(*pool, curId));
+    if p is TPat::Or {
+        let flatAlts: List<Int> = [];
+        dF = flattenOrPats(pool, curId, &mut flatAlts);
+        let accRows: List<List<Int>> = clone(*priorRows);
+        for ai in 0..size(&flatAlts) {
+            aid = get(&flatAlts, ai);
+            cand = replacePatNode(pool, rootId, curId, aid);
+            candRow = [cand];
+            u = isUseful(st, pool, &accRows, &candRow, steps, memo);
+            if !u.ok {
+                (*st).curLine = fallbackPos.0; (*st).curCol = fallbackPos.1;
+                return typeErrorIn(st, String::fromStr("pattern coverage analysis exceeded complexity budget"));
+            };
+            if !u.useful {
+                pos = patPosOf(pool, aid, fallbackPos);
+                (*st).curLine = pos.0; (*st).curCol = pos.1;
+                return typeErrorIn(st, String::fromStr("or-pattern alternative is redundant (already covered by earlier patterns)"));
+            };
+            altFallback = patPosOf(pool, aid, fallbackPos);
+            dN = checkNestedOrRedundancy(st, pool, aid, cand, &accRows, altFallback, steps, memo);
+            if (*st).status != 0 { return 0; };
+            accRows.push(candRow);
+        };
+        return 0;
+    };
+    if p is TPat::Tuple {
+        tp = p as TPat::Tuple;
+        for i in 0..size(&tp.elems) {
+            dN = checkNestedOrRedundancy(st, pool, get(&tp.elems, i), rootId, priorRows, fallbackPos, steps, memo);
+            if (*st).status != 0 { return 0; };
+        };
+        return 0;
+    };
+    if p is TPat::Ctor {
+        cp = p as TPat::Ctor;
+        for i in 0..size(&cp.fieldPats) {
+            fp = get(&cp.fieldPats, i);
+            if fp >= 0 {
+                dN = checkNestedOrRedundancy(st, pool, fp, rootId, priorRows, fallbackPos, steps, memo);
+                if (*st).status != 0 { return 0; };
+            };
+        };
+    } else if p is TPat::Seq {
+        sp = p as TPat::Seq;
+        for i in 0..size(&sp.prefix) {
+            dN = checkNestedOrRedundancy(st, pool, get(&sp.prefix, i), rootId, priorRows, fallbackPos, steps, memo);
+            if (*st).status != 0 { return 0; };
+        };
+        for j in 0..size(&sp.suffix) {
+            dN = checkNestedOrRedundancy(st, pool, get(&sp.suffix, j), rootId, priorRows, fallbackPos, steps, memo);
+            if (*st).status != 0 { return 0; };
+        };
+    } else if p is TPat::At {
+        pa = p as TPat::At;
+        if patHasOr(pool, pa.inner) {
+            return checkNestedOrRedundancy(st, pool, pa.inner, rootId, priorRows, fallbackPos, steps, memo);
+        };
+    };
+    return 0;
+};
+
+fn runRichMatrixCheck(st: &mut St, pool: &mut List<TPat>, armPats: &List<Int>, armPatNodes: &List<Int>, armHasGuard: &List<Bool>, firstPos: (Int, Int)) -> Int ~ {
+    steps = 0;
+    let memo: HashMap<String, Bool> = HashMap::new();
+    let seenRows: List<List<Int>> = List::withCapacity(size(armPats));
+    for i in 0..size(armPats) {
+        pid = get(armPats, i);
+        guarded = i < size(armHasGuard) && get(armHasGuard, i);
+        pos = if i < size(armPatNodes) { patternLineCol(&(*st).nodes, get(armPatNodes, i)) } else { firstPos };
+        row = [pid];
+        u = isUseful(st, pool, &seenRows, &row, &mut steps, &mut memo);
+        if !u.ok {
+            (*st).curLine = firstPos.0; (*st).curCol = firstPos.1;
+            return typeErrorIn(st, String::fromStr("pattern coverage analysis exceeded complexity budget"));
+        };
+        if !u.useful {
+            (*st).curLine = pos.0; (*st).curCol = pos.1;
+            return typeErrorIn(st, String::fromStr("match arm is redundant (already covered by earlier arms)"));
+        };
+        if patHasOr(pool, pid) {
+            dN = checkNestedOrRedundancy(st, pool, pid, pid, &seenRows, pos, &mut steps, &mut memo);
+            if (*st).status != 0 { return 0; };
+        };
+        if !guarded { seenRows.push(row); };
+    };
+    w = findWitness(st, pool, &seenRows, 1, &mut steps);
+    if !w.ok {
+        (*st).curLine = firstPos.0; (*st).curCol = firstPos.1;
+        return typeErrorIn(st, String::fromStr("pattern coverage analysis exceeded complexity budget"));
+    };
+    if w.found && size(&w.cols) > 0 {
+        (*st).curLine = firstPos.0; (*st).curCol = firstPos.1;
+        return typeErrorIn(st, catStrS("match is not exhaustive; missing pattern: ", clone(get(&w.cols, 0))));
+    };
+    return 0;
+};

@@ -1,0 +1,2276 @@
+import std::word { toInt };
+
+import data::ast::ast {
+    AstExpression,
+    AstNode,
+    AstProof,
+    AstStatement,
+    AstValidation,
+    AstValue,
+    AstValues
+};
+import data::codec::codec { IntKind, catStrS, catSStr, catStrings, pushIntDigits };
+import data::intrinsics::intrinsics { AstPrim, AstRel };
+import data::meta::meta { stripLocalPrefix };
+
+import elaborate::builtins { primBuiltinValue, relBuiltinValue };
+import elaborate::calls { bindInner, popScope, pushScope, scopeLookup, teHead };
+import elaborate::check {
+    bindCheckedLet,
+    checkStatement,
+    checkStatementLet,
+    flatPatternExpr,
+    freshMatchName,
+    recordWithLocal
+};
+import elaborate::expr {
+    derefProviderCall,
+    emitFieldValue,
+    emitVariantBuiltinValue,
+    implementsMarker,
+    inferBorrowCall,
+    inferExpr,
+    stringLiteralTarget,
+    unwrapVariantOwnerTy,
+    variantView
+};
+import elaborate::out {
+    emitCall,
+    emitIn,
+    emitName,
+    emitProofs,
+    emitVal,
+    emitVar,
+    emitPrimCall,
+    emitRelCall
+};
+import elaborate::patbase {
+    ArmBinder,
+    DagBuild,
+    DagCaseData,
+    DagRow,
+    DagStepData,
+    SlotState,
+    SlotStep,
+    StrSlotInfo,
+    TPat,
+    patDomainMax,
+    patDomainMin,
+    patNeedsLeafCommit,
+    patternEmissionBudget,
+    pushSignedInt,
+    scalarOrdDecimal,
+    strSlotShape,
+    unwrapAt
+};
+import elaborate::patcov {
+    ColShape,
+    appendInts,
+    colShapeOfPat,
+    collectIntStartsFromPat,
+    ctorNameInFamily,
+    dropRowCol,
+    emptyColShape,
+    expandRowCtor,
+    expandRowSeq,
+    expandRowTuple,
+    isOrPat,
+    isStructuredPat,
+    partitionHi,
+    rowMatchesBool,
+    rowMatchesConstArr,
+    rowMatchesCtor,
+    rowMatchesIntInterval,
+    rowMatchesSeqExact,
+    rowMatchesSeqTail,
+    rowMatchesStr,
+    rowMatchesTuple,
+    sortDedupInts
+};
+import elaborate::patguard { checkGuardExpr, substGuardExpr };
+import elaborate::records { mentionsVariable, nameText };
+import elaborate::refs { joinBranchReferences, refsOf, resetBranchReferences };
+import elaborate::state {
+    Refs,
+    St,
+    TE,
+    TyKind,
+    activeContextRegion,
+    argAt,
+    defaultRegions,
+    expect,
+    fail,
+    intKindTy,
+    intText,
+    kindOf,
+    resolve,
+    simpleTy,
+    tyAt,
+    takeTE,
+    typeErrorStr,
+    cat3S
+};
+
+fn stepPathSegment(step: &SlotStep) -> String ~ {
+    if step.stepKind = 1 {
+        return catStrS(".", intText(step.idx));
+    };
+    if step.stepKind = 2 {
+        return catSStr(catStrS(".[", intText(step.idx)), "]");
+    };
+    if step.stepKind = 3 {
+        return catSStr(catStrS(".[-", intText(step.idx)), "]");
+    };
+    if step.stepKind = 4 {
+        return catSStr(cat3S(catStrS(".[", intText(step.idx)), "..-", intText(step.hi)), "]");
+    };
+    return cat3S(catStrS(".", step.ctor), ".", step.field);
+};
+
+fn emptyDagStep() -> DagStepData ~ {
+    return DagStepData { isBind: false, bindStmt: -1, bindTypes: [], next: -1, cases: [], fallback: -1 };
+};
+
+fn isGuardedArm(db: &DagBuild, armIdx: Int) -> Bool ~ {
+    return armIdx >= 0 && armIdx < size(&(*db).armGuards) && get(&(*db).armGuards, armIdx) >= 0;
+};
+
+fn initDagBuildWithGuards(st: &St, pool: &List<TPat>, armPats: &List<Int>, armGuards: List<Int>, nArms: Int) -> DagBuild ~ {
+    n = if nArms > 0 { nArms } else { 0 };
+    let ab: List<List<ArmBinder>> = List::withCapacity(n);
+    let ar: List<Bool> = List::withCapacity(n);
+    let ho: List<Bool> = List::withCapacity(n);
+    let ri: List<Bool> = List::withCapacity(n);
+    let rf: List<Refs> = List::withCapacity(n);
+    baseRefs = refsOf(st);
+    for i in 0..n {
+        ab.push([]);
+        ar.push(false);
+        ho.push(i < size(armPats) && patNeedsLeafCommit(pool, get(armPats, i)));
+        ri.push(false);
+        rf.push(clone(baseRefs));
+    };
+    return DagBuild {
+        steps: [], memo: HashMap::new(), pathLocals: HashMap::new(),
+        armBinders: ab, armRecorded: ar, armHasOr: ho, armGuards: armGuards,
+        armRefsInit: ri, armRefs: rf, target: -1
+    };
+};
+
+fn initDagBuild(st: &St, pool: &List<TPat>, armPats: &List<Int>, nArms: Int) -> DagBuild ~ {
+    return initDagBuildWithGuards(st, pool, armPats, [], nArms);
+};
+
+fn bindOrArmCommitted(st: St, db: &DagBuild, armIdx: Int) -> St ~ {
+    if armIdx >= 0 && armIdx < size(&(*db).armRefsInit) && get(&(*db).armRefsInit, armIdx) && armIdx < size(&(*db).armRefs) {
+        st = resetBranchReferences(st, &get((*db).armRefs, armIdx));
+    };
+    if armIdx >= 0 && armIdx < size(&(*db).armBinders) {
+        cbs = &get((*db).armBinders, armIdx);
+        for bi in 0..size(*cbs) {
+            cb = &get(*cbs, bi);
+            st = activeContextRegion(st);
+            r = st.ty;
+            st = defaultRegions(st, (*cb).slot.ty, r);
+            bt = st.ty;
+            st = bindInner(st, &(*cb).name, bt);
+            st = recordWithLocal(st, &(*cb).name);
+        };
+    };
+    return st;
+};
+
+fn bindArmResult(st: St, db: &DagBuild, armIdx: Int, lets: &mut List<Int>, types: &mut List<Int>) -> St ~ {
+    if (armIdx >= 0 && armIdx < size(&(*db).armHasOr) && get(&(*db).armHasOr, armIdx)) || isGuardedArm(db, armIdx) {
+        return bindOrArmCommitted(st, db, armIdx);
+    };
+    if armIdx >= 0 && armIdx < size(&(*db).armBinders) {
+        let unusedCounts: List<Int> = [];
+        return emitArmBindings(st, &get((*db).armBinders, armIdx), lets, types, &mut unusedCounts);
+    };
+    return st;
+};
+
+fn emitIntLitExpr(st: &mut St, n: Int) -> Int writes(st) ~ {
+    nm = emitName(st, intText(n));
+    valId = emitIn(st, AstNode::Value { value: AstValue::VInt { n: nm } });
+    return emitVal(st, valId);
+};
+
+fn resolveStorageHelper(st: &St, mangled: String, bare: String) -> String ~ {
+    if HashMap::contains(&st.templates, &mangled) || HashMap::contains(&st.fns, &mangled) { return mangled; };
+    if st.defState.unitPkg.eqStr("std") && (HashMap::contains(&st.templates, &bare) || HashMap::contains(&st.fns, &bare)) { return bare; };
+    return String::new();
+};
+
+fn isVarRef(st: &St, baseVar: &String) -> Bool ~ {
+    bt = resolve(st, scopeLookup(st, baseVar));
+    k = kindOf(st, bt);
+    return k = TyKind::Ref || k = TyKind::MutRef;
+};
+
+fn emitPrim1(st: &mut St, op: AstPrim, a: Int) -> Int writes(st) ~ {
+    xs = [a];
+    return emitPrimCall(st, op, &xs);
+};
+
+fn emitPrim2(st: &mut St, op: AstPrim, a: Int, b: Int) -> Int writes(st) ~ {
+    xs = [a, b];
+    return emitPrimCall(st, op, &xs);
+};
+
+fn emitRel2(st: &mut St, r: AstRel, a: Int, b: Int) -> Int writes(st) ~ {
+    xs = [a, b];
+    return emitRelCall(st, r, &xs);
+};
+
+fn emitDerefIfRef(st: &mut St, baseVar: &String, exprId: Int) -> Int writes(st) ~ {
+    if isVarRef(st, baseVar) { return emitPrim1(st, AstPrim::DerefOf, exprId); };
+    return exprId;
+};
+
+fn emitSeqLenExpr(st: St, baseVar: &String, seqKind: Int) -> St ~ {
+    dV = emitVar(&mut st, clone(baseVar));
+    baseId = st.nid;
+    if seqKind = 2 {
+        args1 = [baseId];
+        st = emitFieldValue(st, String::new(), String::fromStr("len"));
+        fv = st.nid;
+        dF = emitVal(&mut st, fv);
+        fExpr = st.nid;
+        dC = emitCall(&mut st, fExpr, &args1);
+        return inferExpr(st, st.nid);
+    };
+    if seqKind = 4 { baseId = emitDerefIfRef(&mut st, baseVar, baseId); };
+    dS = emitPrim1(&mut st, AstPrim::Size, baseId);
+    return inferExpr(st, st.nid);
+};
+
+fn emitSeqLenLeTest(st: St, lenVar: &String, bound: Int) -> St ~ {
+    dV = emitVar(&mut st, clone(lenVar));
+    lv = st.nid;
+    bv = emitIntLitExpr(&mut st, bound);
+    dR = emitRel2(&mut st, AstRel::LtEq, lv, bv);
+    return inferExpr(st, st.nid);
+};
+
+fn emitSeqSubExpr(st: St, baseVar: &String, step: &SlotStep) -> St ~ {
+    subName = resolveStorageHelper(&st, String::fromStr("std$core$storage$sliceSub"), String::fromStr("sliceSub"));
+    if size(&subName.bytes) = 0 {
+        return typeErrorStr(st, "named '..rest' sequence patterns require std::core::storage::sliceSub (not available under --no-prelude)");
+    };
+    loExpr = emitIntLitExpr(&mut st, step.idx);
+    dLv = emitVar(&mut st, clone(step.lenVar));
+    lv = st.nid;
+    hiExpr = if step.hi = 0 { lv } else {
+        hv = emitIntLitExpr(&mut st, step.hi);
+        emitPrim2(&mut st, AstPrim::Minus, lv, hv)
+    };
+    baseIsRef = isVarRef(&st, baseVar);
+    dB = emitVar(&mut st, clone(baseVar));
+    bv = st.nid;
+    sliceExpr = -1;
+    if step.seqKind = 2 {
+        sliceExpr = emitDerefIfRef(&mut st, baseVar, bv);
+    } else {
+        asName = resolveStorageHelper(&st, String::fromStr("std$core$storage$listAsSlice"), String::fromStr("listAsSlice"));
+        if size(&asName.bytes) = 0 {
+            return typeErrorStr(st, "named '..rest' on List requires std::core::storage::listAsSlice (not available under --no-prelude)");
+        };
+        listArg = if baseIsRef { bv } else { emitPrim1(&mut st, AstPrim::BorrowOf, bv) };
+        dA = emitVar(&mut st, asName);
+        av = st.nid;
+        aArgs = [listArg];
+        sliceExpr = emitCall(&mut st, av, &aArgs);
+    };
+    dSub = emitVar(&mut st, subName);
+    sv = st.nid;
+    sArgs = [sliceExpr, loExpr, hiExpr];
+    dCall = emitCall(&mut st, sv, &sArgs);
+    return inferExpr(st, st.nid);
+};
+
+fn emitStepProjection(st: St, baseVar: &String, step: &SlotStep) -> St ~ {
+    if step.stepKind = 1 {
+        dP4r1 = emitVar(&mut st, clone(baseVar));
+        tgt = st.nid;
+        d = emitIn(&mut st, AstNode::Expression { value: AstExpression::TupleIndex { target: tgt, index: step.idx } });
+        return inferExpr(st, st.nid);
+    };
+    if step.stepKind = 2 || step.stepKind = 3 {
+        idxExpr = if step.stepKind = 2 {
+            emitIntLitExpr(&mut st, step.idx)
+        } else {
+            dLv = emitVar(&mut st, clone(step.lenVar));
+            lv = st.nid;
+            kv = emitIntLitExpr(&mut st, step.idx);
+            emitPrim2(&mut st, AstPrim::Minus, lv, kv)
+        };
+        if step.seqKind = 2 {
+            hName = if isVarRef(&st, baseVar) {
+                resolveStorageHelper(&st, String::fromStr("std$core$storage$sliceGetRef"), String::fromStr("sliceGetRef"))
+            } else {
+                resolveStorageHelper(&st, String::fromStr("std$core$storage$sliceGetRefVal"), String::fromStr("sliceGetRefVal"))
+            };
+            if size(&hName.bytes) = 0 {
+                return typeErrorStr(st, "Slice sequence patterns require std::core::storage::sliceGetRef (not available under --no-prelude)");
+            };
+            dB = emitVar(&mut st, clone(baseVar));
+            bv = st.nid;
+            dH = emitVar(&mut st, hName);
+            hv = st.nid;
+            cArgs = [bv, idxExpr];
+            refCall = emitCall(&mut st, hv, &cArgs);
+            resExpr = if step.elemIsCopy { emitPrim1(&mut st, AstPrim::DerefOf, refCall) } else { refCall };
+            return inferExpr(st, resExpr);
+        };
+        dB = emitVar(&mut st, clone(baseVar));
+        bv = st.nid;
+        if step.seqKind = 1 || step.seqKind = 4 { bv = emitDerefIfRef(&mut st, baseVar, bv); };
+        getExpr = emitPrim2(&mut st, AstPrim::Get, bv, idxExpr);
+        resExpr = if !step.elemIsCopy { emitPrim1(&mut st, AstPrim::BorrowOf, getExpr) } else { getExpr };
+        return inferExpr(st, resExpr);
+    };
+    if step.stepKind = 4 { return emitSeqSubExpr(st, baseVar, step); };
+    key = String::fromStr("Project");
+    st = flatPatternExpr(st, &key, baseVar, &step.ctor, clone(step.field));
+    return inferExpr(st, st.nid);
+};
+
+fn canonicalSlotLocal(st: St, db: &mut DagBuild, pathKey: &String, outName: &mut String) -> St ~ {
+    idx = (*db).pathLocals.lookupIndex(pathKey);
+    if idx >= 0 {
+        *outName = clone(*(*db).pathLocals.valueRefAt(idx));
+        return st;
+    };
+    st = freshMatchName(st);
+    vname = nameText(&st.nodes, st.nid);
+    (*db).pathLocals.insert(clone(pathKey), clone(vname));
+    *outName = vname;
+    return st;
+};
+
+fn bindSlotStep(st: St, db: &mut DagBuild, path: &String, rhs: TE, bindChain: &mut List<Int>, outVar: &mut String) -> St ~ {
+    st = canonicalSlotLocal(st, db, path, outVar);
+    nameId = emitName(&mut st, clone(*outVar));
+    st = bindCheckedLet(st, nameId, clone(*outVar), rhs);
+    if st.status != 0 { return st; };
+    letTE = takeTE(&mut st);
+    return appendBindStep(st, db, letTE.node, letTE.types, bindChain);
+};
+
+fn appendProofAssertStep(st: St, db: &mut DagBuild, proofNode: Int, nextTarget: Int) -> St ~ {
+    vNode = emitIn(&mut st, AstNode::Validation { value: AstValidation::ProofAssert { p: proofNode } });
+    stmtNode = emitIn(&mut st, AstNode::Statement { value: AstStatement::ValidationStatement { v: vNode } });
+    st = checkStatement(st, false, stmtNode);
+    if st.status != 0 { return st; };
+    vTE = takeTE(&mut st);
+    if size(&(*db).steps) >= patternEmissionBudget() {
+        return typeErrorStr(st, "pattern decision graph exceeded emission budget");
+    };
+    idx = size(&(*db).steps);
+    (*db).steps.push(DagStepData { isBind: true, bindStmt: vTE.node, bindTypes: vTE.types, next: nextTarget, cases: [], fallback: -1 });
+    (*db).target = idx;
+    return st;
+};
+
+fn emitVariantAssertStep(st: St, db: &mut DagBuild, vname: &String, varTy: Int, cname: &String, nextTarget: Int) -> St ~ {
+    dNm = emitName(&mut st, clone(vname));
+    nmId = st.nid;
+    varAtom = emitIn(&mut st, AstNode::Proof { value: AstProof::ATerm { n: nmId } });
+    argProof = varAtom;
+    vt = resolve(&st, varTy);
+    if kindOf(&st, vt) = TyKind::Ref || kindOf(&st, vt) = TyKind::MutRef {
+        dv = primBuiltinValue(&st, AstPrim::DerefOf);
+        if dv >= 0 {
+            dHead = emitIn(&mut st, AstNode::Proof { value: AstProof::CTerm { v: dv } });
+            dArgs = [varAtom];
+            dPs = emitProofs(&mut st, &dArgs);
+            dPsId = st.nid;
+            argProof = emitIn(&mut st, AstNode::Proof { value: AstProof::FApp { f: dHead, xs: dPsId } });
+        };
+    };
+    st = emitVariantBuiltinValue(st, "Is", clone(cname), String::new());
+    isValId = st.nid;
+    isHead = emitIn(&mut st, AstNode::Proof { value: AstProof::CTerm { v: isValId } });
+    isArgs = [argProof];
+    dPs2 = emitProofs(&mut st, &isArgs);
+    isXsId = st.nid;
+    isProof = emitIn(&mut st, AstNode::Proof { value: AstProof::FApp { f: isHead, xs: isXsId } });
+    return appendProofAssertStep(st, db, isProof, nextTarget);
+};
+
+fn emitLenBoundAssertStep(st: St, db: &mut DagBuild, lenVar: &String, r: AstRel, bound: Int, nextTarget: Int) -> St ~ {
+    dNm = emitName(&mut st, clone(lenVar));
+    lenNmId = st.nid;
+    lenAtom = emitIn(&mut st, AstNode::Proof { value: AstProof::ATerm { n: lenNmId } });
+    dBn = emitName(&mut st, intText(bound));
+    bNmId = st.nid;
+    bValId = emitIn(&mut st, AstNode::Value { value: AstValue::VInt { n: bNmId } });
+    bTerm = emitIn(&mut st, AstNode::Proof { value: AstProof::CTerm { v: bValId } });
+    rv = relBuiltinValue(&st, r);
+    if rv < 0 { return fail(st, String::fromStr("missing relation builtin for length proof assert")); };
+    relHead = emitIn(&mut st, AstNode::Proof { value: AstProof::CTerm { v: rv } });
+    rArgs = [lenAtom, bTerm];
+    dPs = emitProofs(&mut st, &rArgs);
+    rXsId = st.nid;
+    relProof = emitIn(&mut st, AstNode::Proof { value: AstProof::FApp { f: relHead, xs: rXsId } });
+    return appendProofAssertStep(st, db, relProof, nextTarget);
+};
+
+fn appendBindStep(st: St, db: &mut DagBuild, bindStmt: Int, bindTypes: List<Int>, bindChain: &mut List<Int>) -> St ~ {
+    if size(&(*db).steps) >= patternEmissionBudget() {
+        return typeErrorStr(st, "pattern decision graph exceeded emission budget");
+    };
+    idx = size(&(*db).steps);
+    (*db).steps.push(DagStepData { isBind: true, bindStmt: bindStmt, bindTypes: bindTypes, next: -1, cases: [], fallback: -1 });
+    (*bindChain).push(idx);
+    return st;
+};
+
+fn emitBoolTest(st: &mut St, boolTy: Int, varName: &String, wantTrue: Bool) -> TE writes(st) ~ {
+    varNode = emitVar(st, clone(varName));
+    if wantTrue { return TE { node: varNode, types: [boolTy] }; };
+    nid = emitPrimCall(st, AstPrim::Not, [varNode]);
+    return TE { node: nid, types: [boolTy, boolTy] };
+};
+
+fn emitScalarLitTE(st: &mut St, valTy: Int, ordVal: Int, k: IntKind) -> TE writes(st) ~ {
+    nid = emitName(st, scalarOrdDecimal(ordVal, k));
+    vid = if k is IntKind::I64 {
+        emitIn(st, AstNode::Value { value: AstValue::VInt { n: nid } })
+    } else {
+        emitIn(st, AstNode::Value { value: AstValue::VTypedInt { n: nid, kind: k } })
+    };
+    eid = emitVal(st, vid);
+    return TE { node: eid, types: [valTy] };
+};
+
+fn emitIntRelTE(st: &mut St, boolTy: Int, r: AstRel, lhsTE: TE, rhsTE: TE) -> TE writes(st) ~ {
+    nid = emitRelCall(st, r, [lhsTE.node, rhsTE.node]);
+    return boolPairTE(nid, boolTy, lhsTE, rhsTE);
+};
+fn emitBoolAndTE(st: &mut St, boolTy: Int, lhsTE: TE, rhsTE: TE) -> TE writes(st) ~ {
+    nid = emitPrimCall(st, AstPrim::And, [lhsTE.node, rhsTE.node]);
+    return boolPairTE(nid, boolTy, lhsTE, rhsTE);
+};
+fn boolPairTE(nid: Int, boolTy: Int, lhsTE: TE, rhsTE: TE) -> TE ~ {
+    let ts: List<Int> = [boolTy];
+    for t in &lhsTE.types { ts.push(t); };
+    for t in &rhsTE.types { ts.push(t); };
+    return TE { node: nid, types: ts };
+};
+
+fn emitScalarRangeTest(st: &mut St, valTy: Int, boolTy: Int, varName: &String, lo: Int, hi: Int, knownLo: Int, hasKnownLo: Bool, preferEqPoint: Bool, k: IntKind) -> TE writes(st) ~ {
+    dMax = patDomainMax(k);
+    hasDomainHi = !(k is IntKind::I64);
+    loKnown = hasKnownLo && lo <= knownLo;
+    hiKnown = hasDomainHi && hi >= dMax;
+    if lo = hi && (preferEqPoint || !loKnown) {
+        v1 = emitVar(st, clone(varName));
+        litTE = emitScalarLitTE(st, valTy, lo, k);
+        return emitIntRelTE(st, boolTy, AstRel::Eq, TE { node: v1, types: [valTy] }, litTE);
+    };
+    if loKnown && hiKnown {
+        vid = emitIn(st, AstNode::Value { value: AstValue::VBool { b: true } });
+        eid = emitVal(st, vid);
+        return TE { node: eid, types: [boolTy] };
+    };
+    if loKnown {
+        v1 = emitVar(st, clone(varName));
+        hiTE = emitScalarLitTE(st, valTy, hi, k);
+        return emitIntRelTE(st, boolTy, AstRel::LtEq, TE { node: v1, types: [valTy] }, hiTE);
+    };
+    if hiKnown {
+        v1 = emitVar(st, clone(varName));
+        loTE = emitScalarLitTE(st, valTy, lo, k);
+        return emitIntRelTE(st, boolTy, AstRel::GtEq, TE { node: v1, types: [valTy] }, loTE);
+    };
+    loTE = emitScalarLitTE(st, valTy, lo, k);
+    v1 = emitVar(st, clone(varName));
+    lhs = emitIntRelTE(st, boolTy, AstRel::LtEq, loTE, TE { node: v1, types: [valTy] });
+    v2 = emitVar(st, clone(varName));
+    hiTE = emitScalarLitTE(st, valTy, hi, k);
+    rhs = emitIntRelTE(st, boolTy, AstRel::LtEq, TE { node: v2, types: [valTy] }, hiTE);
+    return emitBoolAndTE(st, boolTy, lhs, rhs);
+};
+
+fn mkTupleStep(idx: Int, ty: Int) -> SlotStep ~ {
+    return SlotStep { stepKind: 1, idx: idx, hi: 0, seqKind: 0, elemIsCopy: false, lenVar: String::new(), ctor: String::new(), field: String::new(), ty: ty };
+};
+fn mkCtorStep(ctor: String, field: String, ty: Int) -> SlotStep ~ {
+    return SlotStep { stepKind: 0, idx: 0, hi: 0, seqKind: 0, elemIsCopy: false, lenVar: String::new(), ctor: ctor, field: field, ty: ty };
+};
+fn mkSeqFrontStep(idx: Int, seqKind: Int, elemIsCopy: Bool, ty: Int) -> SlotStep ~ {
+    return SlotStep { stepKind: 2, idx: idx, hi: 0, seqKind: seqKind, elemIsCopy: elemIsCopy, lenVar: String::new(), ctor: String::new(), field: String::new(), ty: ty };
+};
+fn mkSeqBackStep(backOff: Int, seqKind: Int, elemIsCopy: Bool, lenVar: String, ty: Int) -> SlotStep ~ {
+    return SlotStep { stepKind: 3, idx: backOff, hi: 0, seqKind: seqKind, elemIsCopy: elemIsCopy, lenVar: lenVar, ctor: String::new(), field: String::new(), ty: ty };
+};
+fn mkSeqSubStep(lo: Int, hi: Int, seqKind: Int, lenVar: String, ty: Int) -> SlotStep ~ {
+    return SlotStep { stepKind: 4, idx: lo, hi: hi, seqKind: seqKind, elemIsCopy: false, lenVar: lenVar, ctor: String::new(), field: String::new(), ty: ty };
+};
+
+fn emitByteListVal(st: &mut St, lit: &String) -> Int writes(st) ~ {
+    let vIds: List<Int> = List::withCapacity(size(&(*lit).bytes));
+    for i in 0..size(&(*lit).bytes) {
+        nid = emitName(st, intText(toInt(get(&(*lit).bytes, i))));
+        vid = emitIn(st, AstNode::Value { value: AstValue::VInt { n: nid } });
+        vIds.push(vid);
+    };
+    tail = emitIn(st, AstNode::Values { value: AstValues::End });
+    j = size(&vIds) - 1;
+    while j >= 0 [{ affirm j < size(vIds); affirm j >= -1; }] shrinks j + 1 {
+        tail = emitIn(st, AstNode::Values { value: AstValues::Cons { head: get(&vIds, j), tail: tail } });
+        j = j - 1;
+    };
+    return emitIn(st, AstNode::Value { value: AstValue::VList { xs: tail } });
+};
+
+fn emitStrBytesFieldExpr(st: St, varName: &String, fieldName: &String) -> St ~ {
+    st = emitFieldValue(st, String::new(), clone(fieldName));
+    f = emitVal(&mut st, st.nid);
+    recv = emitVar(&mut st, clone(varName));
+    vty = resolve(&st, scopeLookup(&st, varName));
+    vk = kindOf(&st, vty);
+    if vk = TyKind::Ref || vk = TyKind::MutRef {
+        recv = emitPrimCall(&mut st, AstPrim::DerefOf, [recv]);
+    };
+    args1 = [recv];
+    dC = emitCall(&mut st, f, &args1);
+    return st;
+};
+
+fn emitStrLenExpr(st: St, varName: &String, strKind: Int, fieldName: &String) -> St ~ {
+    st = emitStrBytesFieldExpr(st, varName, fieldName);
+    bytesExpr = st.nid;
+    if strKind = 1 {
+        st = emitFieldValue(st, String::new(), String::fromStr("len"));
+        f = emitVal(&mut st, st.nid);
+        args1 = [bytesExpr];
+        dC = emitCall(&mut st, f, &args1);
+        return inferExpr(st, st.nid);
+    };
+    borrowBytes = emitPrimCall(&mut st, AstPrim::BorrowOf, [bytesExpr]);
+    szNode = emitPrimCall(&mut st, AstPrim::Size, [borrowBytes]);
+    return inferExpr(st, szNode);
+};
+
+fn hasFnInSt(st: &St, name: &String) -> Bool ~ {
+    return st.fns.lookupIndex(name) >= 0 || st.templates.lookupIndex(name) >= 0;
+};
+
+fn emitStrInlineBytesTest(st: St, varName: &String, strKind: Int, fieldName: &String, lit: &String) -> St ~ {
+    n = size(&(*lit).bytes);
+    if n <= 0 {
+        bv = emitIn(&mut st, AstNode::Value { value: AstValue::VBool { b: true } });
+        ve = emitVal(&mut st, bv);
+        return inferExpr(st, ve);
+    };
+    sliceGetFn = String::fromStr("std$core$storage$sliceGetByte");
+    if strKind = 1 && !hasFnInSt(&st, &sliceGetFn) {
+        return typeErrorStr(st, "string literal pattern on Str requires std::core::storage::sliceGetByte");
+    };
+    acc = -1;
+    for i in 0..n {
+        st = emitStrBytesFieldExpr(st, varName, fieldName);
+        bytesExpr = st.nid;
+        borrowBytes = emitPrimCall(&mut st, AstPrim::BorrowOf, [bytesExpr]);
+        iNameId = emitName(&mut st, intText(i));
+        iValId = emitIn(&mut st, AstNode::Value { value: AstValue::VInt { n: iNameId } });
+        idxExpr = emitVal(&mut st, iValId);
+        getExpr = -1;
+        if strKind = 1 {
+            fnVar = emitVar(&mut st, clone(sliceGetFn));
+            callArgs = [borrowBytes, idxExpr];
+            getExpr = emitCall(&mut st, fnVar, &callArgs);
+        } else {
+            getExpr = emitPrimCall(&mut st, AstPrim::Get, [borrowBytes, idxExpr]);
+        };
+        bNameId = emitName(&mut st, intText(toInt(get(&(*lit).bytes, i))));
+        bValId = emitIn(&mut st, AstNode::Value { value: AstValue::VTypedInt { n: bNameId, kind: IntKind::U8 } });
+        byteLit = emitVal(&mut st, bValId);
+        eqExpr = emitRelCall(&mut st, AstRel::Eq, [getExpr, byteLit]);
+        if acc < 0 {
+            acc = eqExpr;
+        } else {
+            acc = emitPrimCall(&mut st, AstPrim::And, [acc, eqExpr]);
+        };
+    };
+    return inferExpr(st, acc);
+};
+
+fn emitStrEqTest(st: St, varName: &String, info: &StrSlotInfo, lit: &String) -> St ~ {
+    n = size(&(*lit).bytes);
+    if n <= 8 {
+        return emitStrInlineBytesTest(st, varName, (*info).kind, &(*info).fieldName, lit);
+    };
+    tgt = stringLiteralTarget(&st);
+    sameFn = String::fromStr("<std$string$string$Str>::same");
+    if (*info).kind = 1 && (*info).typeName.eqStr("std$string$string$Str") && tgt.ok && tgt.isStr && hasFnInSt(&st, &sameFn) {
+        slValId = emitByteListVal(&mut st, lit);
+        litExpr = emitIn(&mut st, AstNode::Expression { value: AstExpression::StringLit { v: slValId } });
+        fnVar = emitVar(&mut st, sameFn);
+        recvVar = emitVar(&mut st, clone(varName));
+        vty = resolve(&st, scopeLookup(&st, varName));
+        vk = kindOf(&st, vty);
+        if vk = TyKind::Ref || vk = TyKind::MutRef {
+            recvVar = emitPrimCall(&mut st, AstPrim::DerefOf, [recvVar]);
+        };
+        callArgs = [recvVar, litExpr];
+        callNode = emitCall(&mut st, fnVar, &callArgs);
+        return inferExpr(st, callNode);
+    };
+    eqStrFn = String::fromStr("<std$string$string$String>::eqStr");
+    if (*info).kind = 2 && (*info).typeName.eqStr("std$string$string$String") && tgt.ok && tgt.isStr && hasFnInSt(&st, &eqStrFn) {
+        slValId = emitByteListVal(&mut st, lit);
+        litExpr = emitIn(&mut st, AstNode::Expression { value: AstExpression::StringLit { v: slValId } });
+        fnVar = emitVar(&mut st, eqStrFn);
+        recvVar = emitVar(&mut st, clone(varName));
+        callArgs = [recvVar, litExpr];
+        callNode = emitCall(&mut st, fnVar, &callArgs);
+        return inferExpr(st, callNode);
+    };
+    if n <= 64 {
+        return emitStrInlineBytesTest(st, varName, (*info).kind, &(*info).fieldName, lit);
+    };
+    return typeErrorStr(st, "string literal pattern over 64 bytes requires std::string (Str::same / String::eqStr)");
+};
+
+fn slotMatchesKind(st: &St, unwrapped: Int, uxKind: TyKind, uxName: &String, wantKind: Int, targetBase: &String) -> Bool ~ {
+    match wantKind {
+        0 => { return uxKind = TyKind::Named && (size(&targetBase.bytes) = 0 || *uxName = *targetBase); },
+        1 => { return uxKind = TyKind::Tuple; },
+        2 => { return uxKind = TyKind::Bool; },
+        3 => {
+            match uxKind {
+                TyKind::Int | TyKind::Byte | TyKind::Word => { return true; },
+                _ => { return false; },
+            };
+        },
+        4 => { return uxKind = TyKind::Array || (uxKind = TyKind::Named && (uxName.eqStr("std$core$types$Slice") || uxName.eqStr("Slice") || uxName.eqStr("std$core$types$List") || uxName.eqStr("List"))); },
+        5 => { return strSlotShape(st, unwrapped).kind > 0; },
+        _ => { return false; },
+    };
+};
+
+fn setSlotAnchor(st: &St, cur: &mut SlotState, path: String, varName: String, clearOwned: Bool) -> Int ~ {
+    (*cur).anchorPath = path;
+    (*cur).anchorVar = varName;
+    (*cur).anchorTy = scopeLookup(st, &(*cur).anchorVar);
+    (*cur).ty = (*cur).anchorTy;
+    if clearOwned {
+        (*cur).ownedRoot = String::new();
+        (*cur).ownedSteps = [];
+    };
+    return 0;
+};
+
+fn materializeScalarDeref(st: St, db: &mut DagBuild, cur: &mut SlotState, recv: Int, t: Int, bindChain: &mut List<Int>) -> St ~ {
+    referent = resolve(&st, argAt(&st, t, 0));
+    dn = emitPrimCall(&mut st, AstPrim::DerefOf, [recv]);
+    derefTE = TE { node: dn, types: [referent, t] };
+    spath = catSStr(clone((*cur).anchorPath), ".$s");
+    let sname = String::new();
+    st = bindSlotStep(st, db, &spath, derefTE, bindChain, &mut sname);
+    if st.status = 0 { d = setSlotAnchor(&st, cur, spath, sname, true); };
+    return st;
+};
+
+// wantKind: 0 = Ctor (Named), 1 = Tuple, 2 = Bool, 3 = Int.
+fn materializeAndStabilizeSlot(st: St, db: &mut DagBuild, cur: &mut SlotState, wantKind: Int, targetBase: &String, bindChain: &mut List<Int>) -> St ~ {
+    // 1. Materialize any pending lazy field/tuple steps using canonical paths from cur.anchorPath.
+    if size(&(*cur).pendingSteps) > 0 {
+        curVar = clone((*cur).anchorVar);
+        curPath = clone((*cur).anchorPath);
+        for si in 0..size(&(*cur).pendingSteps) {
+            if st.status = 0 {
+                stp = &get((*cur).pendingSteps, si);
+                stepPath = catStrings(curPath, stepPathSegment(stp));
+                st = emitStepProjection(st, &curVar, stp);
+                if st.status = 0 {
+                    projTE = takeTE(&mut st);
+                    let vname = String::new();
+                    st = bindSlotStep(st, db, &stepPath, projTE, bindChain, &mut vname);
+                    if st.status = 0 { curVar = vname; curPath = stepPath; };
+                };
+            };
+        };
+        if st.status = 0 {
+            d = setSlotAnchor(&st, cur, curPath, curVar, false);
+            (*cur).pendingSteps = [];
+        };
+    };
+    // 2. Peel nested references via variantView and invoke Deref::deref at most once per step until matching shape.
+    rounds = 0;
+    while rounds < 32 && st.status = 0 && !(*cur).stabilized ~ {
+        recv = emitVar(&mut st, clone((*cur).anchorVar));
+        st = variantView(st, TE { node: recv, types: [(*cur).anchorTy] });
+        if st.status = 0 {
+            view = takeTE(&mut st);
+            if view.node != recv {
+                vpath = cat3S(clone((*cur).anchorPath), ".$v", intText(rounds));
+                let vname = String::new();
+                st = bindSlotStep(st, db, &vpath, view, bindChain, &mut vname);
+                if st.status = 0 {
+                    d = setSlotAnchor(&st, cur, vpath, vname, true);
+                    recv = emitVar(&mut st, clone((*cur).anchorVar));
+                };
+            };
+        };
+        if st.status = 0 {
+            t = resolve(&st, (*cur).anchorTy);
+            unwrapped = unwrapVariantOwnerTy(&st, t);
+            ux = tyAt(&st, unwrapped);
+            if slotMatchesKind(&st, unwrapped, ux.kind, &ux.name, wantKind, targetBase) {
+                if (wantKind = 2 || wantKind = 3) && (kindOf(&st, t) = TyKind::Ref || kindOf(&st, t) = TyKind::MutRef) {
+                    st = materializeScalarDeref(st, db, cur, recv, t, bindChain);
+                };
+                if st.status = 0 { (*cur).stabilized = true; };
+            } else {
+                recvTE = TE { node: recv, types: [t] };
+                if kindOf(&st, t) = TyKind::Ref || kindOf(&st, t) = TyKind::MutRef {
+                    referent = resolve(&st, argAt(&st, t, 0));
+                    dn = emitPrimCall(&mut st, AstPrim::DerefOf, [recv]);
+                    recvTE = TE { node: dn, types: [referent, t] };
+                };
+                st = derefProviderCall(st, recvTE);
+                if st.status = 0 {
+                    if !st.ok { (*cur).stabilized = true; }
+                    else {
+                        actual = takeTE(&mut st);
+                        dpath = cat3S(clone((*cur).anchorPath), ".$d", intText(rounds));
+                        let dname = String::new();
+                        st = bindSlotStep(st, db, &dpath, actual, bindChain, &mut dname);
+                        if st.status = 0 {
+                            d = setSlotAnchor(&st, cur, dpath, dname, true);
+                            dk = kindOf(&st, resolve(&st, (*cur).anchorTy));
+                            if dk != TyKind::Ref && dk != TyKind::MutRef {
+                                // By-value Deref temporary is the new owned anchor; never re-call deref().
+                                (*cur).ownedRoot = clone((*cur).anchorVar);
+                            };
+                        };
+                    };
+                };
+            };
+        };
+        rounds = rounds +| 1;
+    };
+    if st.status = 0 && !(*cur).stabilized {
+        st = typeErrorStr(st, "too many Deref steps in pattern");
+    };
+    return st;
+};
+
+fn linkBindChain(db: &mut DagBuild, bindChain: &List<Int>, tailTarget: Int) -> Int ~ {
+    if size(bindChain) = 0 { return tailTarget; };
+    i = size(bindChain) - 1;
+    curNext = tailTarget;
+    while i >= 0 [{ affirm i < size(bindChain); affirm i >= -1; }] shrinks i + 1 {
+        si = get(bindChain, i);
+        if si >= 0 && si < size(&(*db).steps) {
+            sref = &mut get((*db).steps, si);
+            (*sref).next = curNext;
+        };
+        curNext = si;
+        i = i - 1;
+    };
+    return curNext;
+};
+
+fn dagRowColKind(pool: &List<TPat>, rows: &List<DagRow>, col: Int) -> ColShape ~ {
+    for ri in 0..size(rows) {
+        r = &get(*rows, ri);
+        if col >= 0 && col < size(&(*r).pats) {
+            s = colShapeOfPat(pool, get(&(*r).pats, col));
+            if s.kind != 0 { return s; };
+        };
+    };
+    return emptyColShape();
+};
+
+fn chooseDagCol(pool: &List<TPat>, rows: &List<DagRow>) -> Int ~ {
+    if size(rows) = 0 { return -1; };
+    r0 = &get(*rows, 0);
+    ncols = size(&(*r0).pats);
+    // Prefer columns where row 0 is structured (guarantees row 0 never loads/derefs a wildcard column!).
+    bestCol = -1;
+    bestCount = -1;
+    for c in 0..ncols {
+        if isStructuredPat(pool, get(&(*r0).pats, c)) {
+            cnt = 0;
+            for ri in 0..size(rows) {
+                rr = &get(*rows, ri);
+                if c < size(&(*rr).pats) && isStructuredPat(pool, get(&(*rr).pats, c)) { cnt = cnt +| 1; };
+            };
+            if cnt > bestCount { bestCount = cnt; bestCol = c; };
+        };
+    };
+    return bestCol;
+};
+
+fn sameSlotSteps(a: &List<SlotStep>, b: &List<SlotStep>) -> Bool ~ {
+    if size(a) != size(b) { return false; };
+    for i in 0..size(a) {
+        if i >= size(b) { return false; };
+        sa = &get(*a, i);
+        sb = &get(*b, i);
+        if (*sa).stepKind != (*sb).stepKind || (*sa).idx != (*sb).idx || (*sa).hi != (*sb).hi
+            || (*sa).seqKind != (*sb).seqKind || (*sa).elemIsCopy != (*sb).elemIsCopy
+            || (*sa).lenVar != (*sb).lenVar || (*sa).ctor != (*sb).ctor || (*sa).field != (*sb).field {
+            return false;
+        };
+    };
+    return true;
+};
+
+fn sameSlotBinding(a: &SlotState, b: &SlotState) -> Bool ~ {
+    if a.anchorVar != b.anchorVar || a.ownedRoot != b.ownedRoot { return false; };
+    if !sameSlotSteps(&a.pendingSteps, &b.pendingSteps) { return false; };
+    return sameSlotSteps(&a.ownedSteps, &b.ownedSteps);
+};
+
+fn sameArmBinders(a: &List<ArmBinder>, b: &List<ArmBinder>) -> Bool ~ {
+    if size(a) != size(b) { return false; };
+    for i in 0..size(a) {
+        ba = &get(*a, i);
+        found = false;
+        for j in 0..size(b) {
+            bb = &get(*b, j);
+            if (*ba).name = (*bb).name {
+                if !sameSlotBinding(&(*ba).slot, &(*bb).slot) { return false; };
+                found = true;
+            };
+        };
+        if !found { return false; };
+    };
+    return true;
+};
+
+fn pushArmBindersKey(out: &mut String, bs: &List<ArmBinder>) -> Int writes(out) ~ {
+    for bi in 0..size(bs) {
+        bd = &get(*bs, bi);
+        d0 = (*out).pushStr(&(*bd).name);
+        d1 = (*out).pushStrView("=");
+        d2 = (*out).pushStr(&(*bd).slot.pathKey);
+        d3 = (*out).pushStrView("#");
+        d4 = (*out).pushStr(&(*bd).slot.anchorVar);
+        d5 = (*out).pushStrView("/");
+        d6 = pushSignedInt(out, size(&(*bd).slot.pendingSteps));
+        d7 = (*out).pushStrView("@");
+        d8 = (*out).pushStr(&(*bd).slot.ownedRoot);
+        d9 = (*out).pushStrView("/");
+        d10 = pushSignedInt(out, size(&(*bd).slot.ownedSteps));
+        d11 = (*out).pushStrView(",");
+    };
+    return 0;
+};
+
+fn dagMemoKey(rows: &List<DagRow>, slots: &List<SlotState>) -> String ~ {
+    let out = String { bytes: List::withCapacity(96) };
+    for ri in 0..size(rows) {
+        r = &get(*rows, ri);
+        d0 = pushSignedInt(&mut out, (*r).armIdx);
+        d1 = out.pushStrView(":");
+        for ci in 0..size(&(*r).pats) {
+            d2 = pushSignedInt(&mut out, get(&(*r).pats, ci));
+            d3 = out.pushStrView(",");
+        };
+        d3b = out.pushStrView("[");
+        d3k = pushArmBindersKey(&mut out, &(*r).binders);
+        d4 = out.pushStrView("]|");
+    };
+    d5 = out.pushStrView("@");
+    for si in 0..size(slots) {
+        s = &get(*slots, si);
+        d6 = out.pushStr(&(*s).pathKey);
+        d7 = out.pushStrView("=");
+        d8 = out.pushStr(&(*s).anchorVar);
+        d9 = out.pushStrView(",");
+        d10 = pushSignedInt(&mut out, size(&(*s).pendingSteps));
+        d11 = out.pushStrView(";");
+    };
+    return out;
+};
+
+fn childSlot(st: &St, parent: &SlotState, step: SlotStep) -> SlotState ~ {
+    nextPath = catStrings(parent.pathKey, stepPathSegment(&step));
+    pend = clone(parent.pendingSteps);
+    pend.push(clone(step));
+    sk = kindOf(st, resolve(st, step.ty));
+    keepOwned = size(&parent.ownedRoot.bytes) > 0 && sk != TyKind::Ref && sk != TyKind::MutRef && step.stepKind < 2;
+    ownRoot = if keepOwned { clone(parent.ownedRoot) } else { String::new() };
+    ownSteps = if keepOwned {
+        os = clone(parent.ownedSteps);
+        os.push(clone(step));
+        os
+    } else { [] };
+    return SlotState {
+        pathKey: nextPath,
+        anchorPath: clone(parent.anchorPath),
+        anchorVar: clone(parent.anchorVar),
+        anchorTy: parent.anchorTy,
+        pendingSteps: pend,
+        ty: step.ty,
+        stabilized: false,
+        ownedRoot: ownRoot,
+        ownedSteps: ownSteps,
+    };
+};
+
+fn appendRowColBinders(pool: &List<TPat>, pid: Int, slot: &SlotState, out: &mut List<ArmBinder>) -> Int ~ {
+    cur = pid;
+    while cur >= 0 && cur < size(pool) ~ {
+        p = &get(*pool, cur);
+        if *p is TPat::At {
+            pa = (*p) as TPat::At;
+            (*out).push(ArmBinder { nameNode: pa.nameNode, name: clone(pa.name), slot: clone(*slot) });
+            cur = pa.inner;
+        } else if *p is TPat::Or {
+            op = (*p) as TPat::Or;
+            if size(&op.alts) = 0 { return 0; };
+            cur = get(&op.alts, 0);
+        } else if *p is TPat::Bind {
+            pb = (*p) as TPat::Bind;
+            (*out).push(ArmBinder { nameNode: pb.nameNode, name: clone(pb.name), slot: clone(*slot) });
+            return 0;
+        } else {
+            return 0;
+        };
+    };
+    return 0;
+};
+
+fn recordRowBindOnDrop(pool: &List<TPat>, row: &DagRow, col: Int, slot: &SlotState) -> List<ArmBinder> ~ {
+    out = clone(row.binders);
+    pid = if col >= 0 && col < size(&row.pats) { get(&row.pats, col) } else { -1 };
+    d = appendRowColBinders(pool, pid, slot, &mut out);
+    return out;
+};
+
+fn sameIntList(a: &List<Int>, b: &List<Int>) -> Bool ~ {
+    if size(a) != size(b) { return false; };
+    for i in 0..size(a) {
+        if i >= size(b) || get(a, i) != get(b, i) { return false; };
+    };
+    return true;
+};
+
+fn rowRestAllNonStructured(pool: &List<TPat>, pats: &List<Int>, skipCol: Int) -> Bool ~ {
+    for c in 0..size(pats) {
+        if c != skipCol && isStructuredPat(pool, get(pats, c)) { return false; };
+    };
+    return true;
+};
+
+fn dagEffectiveIntRows(db: &DagBuild, pool: &List<TPat>, rows: &List<DagRow>, col: Int, lo: Int, hi: Int, defaultOnly: Bool) -> List<Int> ~ {
+    let out: List<Int> = [];
+    for ri in 0..size(rows) {
+        r = &get(*rows, ri);
+        okRow = if defaultOnly {
+            pid = if col >= 0 && col < size(&(*r).pats) { get(&(*r).pats, col) } else { -1 };
+            !isStructuredPat(pool, pid)
+        } else {
+            rowMatchesIntInterval(pool, &(*r).pats, col, lo, hi)
+        };
+        if okRow {
+            out.push(ri);
+            if !isGuardedArm(db, (*r).armIdx) && rowRestAllNonStructured(pool, &(*r).pats, col) { return out; };
+        };
+    };
+    return out;
+};
+
+fn dagEffectiveStrRows(db: &DagBuild, pool: &List<TPat>, rows: &List<DagRow>, col: Int, want: &String) -> List<Int> ~ {
+    let out: List<Int> = [];
+    for ri in 0..size(rows) {
+        r = &get(*rows, ri);
+        if rowMatchesStr(pool, &(*r).pats, col, want) {
+            out.push(ri);
+            if !isGuardedArm(db, (*r).armIdx) && rowRestAllNonStructured(pool, &(*r).pats, col) { return out; };
+        };
+    };
+    return out;
+};
+
+fn buildDagSubRowsByIdx(pool: &List<TPat>, rows: &List<DagRow>, idxs: &List<Int>, col: Int, preMatSlot: &SlotState) -> List<DagRow> ~ {
+    let out: List<DagRow> = List::withCapacity(size(idxs));
+    for i in 0..size(idxs) {
+        ri = get(idxs, i);
+        if ri >= 0 && ri < size(rows) {
+            r = &get(*rows, ri);
+            bs = recordRowBindOnDrop(pool, r, col, preMatSlot);
+            out.push(DagRow { armIdx: (*r).armIdx, pats: dropRowCol(&(*r).pats, col), binders: bs });
+        };
+    };
+    return out;
+};
+
+// Pure partition builder for scalar integer DAG columns (no St copies).
+// Returns (caseLo, caseHi, caseRows, fbRows, usedDefault, ok).
+fn partitionDagIntCol(db: &DagBuild, pool: &List<TPat>, rows: &List<DagRow>, col: Int, intKind: IntKind) -> (List<Int>, List<Int>, List<List<Int>>, List<Int>, Bool, Bool) ~ {
+    dMin = patDomainMin(intKind);
+    dMax = patDomainMax(intKind);
+    let starts0: List<Int> = [dMin];
+    for ri in 0..size(rows) {
+        rr = &get(*rows, ri);
+        if col >= 0 && col < size(&(*rr).pats) {
+            d = collectIntStartsFromPat(pool, get(&(*rr).pats, col), dMax, &mut starts0);
+        };
+    };
+    starts = sortDedupInts(starts0);
+    defEff = dagEffectiveIntRows(db, pool, rows, col, 0, 0, true);
+    let mLo: List<Int> = [];
+    let mHi: List<Int> = [];
+    let mRows: List<List<Int>> = [];
+    for pi in 0..size(&starts) {
+        lo = get(&starts, pi);
+        hi = partitionHi(&starts, pi, dMax);
+        if lo >= dMin && lo <= hi {
+            eff = dagEffectiveIntRows(db, pool, rows, col, lo, hi, false);
+            gLen = size(&mRows);
+            if gLen > 0 && gLen <= size(&mHi) && sameIntList(&get(mRows, gLen - 1), &eff) {
+                mHi.set(gLen - 1, hi);
+            } else {
+                mLo.push(lo); mHi.push(hi); mRows.push(eff);
+            };
+        };
+    };
+    hasDef = false;
+    let cLo: List<Int> = [];
+    let cHi: List<Int> = [];
+    let cRows: List<List<Int>> = [];
+    for gi in 0..size(&mRows) {
+        if size(&defEff) > 0 && sameIntList(&get(mRows, gi), &defEff) { hasDef = true; }
+        else if gi < size(&mLo) && gi < size(&mHi) {
+            cLo.push(get(&mLo, gi));
+            cHi.push(get(&mHi, gi));
+            cRows.push(clone(get(&mRows, gi)));
+        };
+    };
+    hasDomainLo = !(intKind is IntKind::I64);
+    if hasDef || (!hasDomainLo && size(&defEff) > 0) { return (cLo, cHi, cRows, defEff, true, true); };
+    nc = size(&cRows);
+    if nc <= 0 { return ([], [], [], [], false, false); };
+    fb = clone(get(&cRows, nc - 1));
+    if size(&cLo) > 0 { cLo.pop(); };
+    if size(&cHi) > 0 { cHi.pop(); };
+    cRows.pop();
+    return (cLo, cHi, cRows, fb, false, true);
+};
+
+fn compileDagScalar(
+    st: St, db: &mut DagBuild, pool: &List<TPat>, rows: &List<DagRow>, slots: &List<SlotState>,
+    col: Int, isInt: Bool, intKind: IntKind, anchorVar: &String, preMatSlot: &SlotState, bindChain: &List<Int>, mkey: String
+) -> St ~ {
+    if size(&(*db).steps) >= patternEmissionBudget() {
+        return typeErrorStr(st, "pattern decision graph exceeded emission budget");
+    };
+    swIdx = size(&(*db).steps);
+    (*db).steps.push(emptyDagStep());
+    let nextSlots: List<SlotState> = List::withCapacity(size(slots));
+    dS = appendOtherSlots(&mut nextSlots, slots, col);
+    st = simpleTy(st, TyKind::Bool);
+    boolTy = st.ty;
+    let cases: List<DagCaseData> = [];
+    let fbSubRows: List<DagRow> = [];
+    if !isInt {
+        seenTrue = false; seenFalse = false;
+        for ri in 0..size(rows) {
+            rr = &get(*rows, ri);
+            pid = unwrapAt(pool, if col >= 0 && col < size(&(*rr).pats) { get(&(*rr).pats, col) } else { -1 });
+            if pid >= 0 && pid < size(pool) && get(*pool, pid) is TPat::BoolLit {
+                if (get(*pool, pid) as TPat::BoolLit).v { seenTrue = true; } else { seenFalse = true; };
+            };
+        };
+        wantVal = seenTrue;
+        testTE = emitBoolTest(&mut st, boolTy, anchorVar, wantVal);
+        let yesRows: List<DagRow> = [];
+        for ri in 0..size(rows) {
+            r = &get(*rows, ri);
+            if rowMatchesBool(pool, &(*r).pats, col, wantVal) {
+                yesRows.push(DagRow { armIdx: (*r).armIdx, pats: dropRowCol(&(*r).pats, col), binders: recordRowBindOnDrop(pool, r, col, preMatSlot) });
+            };
+            takeNo = if seenTrue && seenFalse { rowMatchesBool(pool, &(*r).pats, col, false) }
+                else { !isStructuredPat(pool, if col >= 0 && col < size(&(*r).pats) { get(&(*r).pats, col) } else { -1 }) };
+            if takeNo {
+                fbSubRows.push(DagRow { armIdx: (*r).armIdx, pats: dropRowCol(&(*r).pats, col), binders: recordRowBindOnDrop(pool, r, col, preMatSlot) });
+            };
+        };
+        if st.status = 0 {
+            st = compileDagMatrix(st, db, pool, &yesRows, &nextSlots);
+            cases.push(DagCaseData { testNode: testTE.node, testTypes: testTE.types, target: (*db).target });
+        };
+    } else {
+        st = intKindTy(st, intKind);
+        valTy = st.ty;
+        dMin = patDomainMin(intKind);
+        dMax = patDomainMax(intKind);
+        hasDomainLo = !(intKind is IntKind::I64);
+        (cLo, cHi, cRows, fbIdxs, usedDefault, okPart) = partitionDagIntCol(db, pool, rows, col, intKind);
+        if !okPart { st = fail(st, String::fromStr("empty integer partition in pattern lowering")); }
+        else {
+            knownLo = dMin;
+            for ci in 0..size(&cRows) {
+                if st.status = 0 && ci < size(&cLo) && ci < size(&cHi) {
+                    lo = get(&cLo, ci);
+                    hi = get(&cHi, ci);
+                    testTE = if usedDefault {
+                        emitScalarRangeTest(&mut st, valTy, boolTy, anchorVar, lo, hi, dMin, hasDomainLo, true, intKind)
+                    } else {
+                        emitScalarRangeTest(&mut st, valTy, boolTy, anchorVar, lo, hi, knownLo, true, false, intKind)
+                    };
+                    if !usedDefault && hi < dMax { knownLo = hi + 1; };
+                    if st.status = 0 {
+                        subRows = buildDagSubRowsByIdx(pool, rows, &get(cRows, ci), col, preMatSlot);
+                        st = compileDagMatrix(st, db, pool, &subRows, &nextSlots);
+                        cases.push(DagCaseData { testNode: testTE.node, testTypes: testTE.types, target: (*db).target });
+                    };
+                };
+            };
+            fbSubRows = buildDagSubRowsByIdx(pool, rows, &fbIdxs, col, preMatSlot);
+        };
+    };
+    if st.status = 0 {
+        st = compileDagMatrix(st, db, pool, &fbSubRows, &nextSlots);
+        if st.status = 0 {
+            if swIdx >= 0 && swIdx < size(&(*db).steps) {
+                (*db).steps.set(swIdx, DagStepData { isBind: false, bindStmt: -1, bindTypes: [], next: -1, cases: cases, fallback: (*db).target });
+            };
+            dF = finishDagEntry(db, bindChain, mkey, swIdx);
+        };
+    };
+    return st;
+};
+
+fn appendOtherSlots(dst: &mut List<SlotState>, slots: &List<SlotState>, skipCol: Int) -> Int ~ {
+    for c in 0..size(slots) { if c != skipCol { (*dst).push(clone(get(*slots, c))); }; };
+    return 0;
+};
+
+fn finishDagEntry(db: &mut DagBuild, bindChain: &List<Int>, mkey: String, target: Int) -> Int ~ {
+    entry = linkBindChain(db, bindChain, target);
+    (*db).memo.insert(mkey, entry);
+    (*db).target = entry;
+    return 0;
+};
+
+fn compileCtorSubMatrix(
+    st: St, db: &mut DagBuild, pool: &List<TPat>, rows: &List<DagRow>, slots: &List<SlotState>,
+    col: Int, family: &String, ord: Int, cname: &String, curSlot: &SlotState, preMatSlot: &SlotState
+) -> St ~ {
+    ciIdx = st.ctors.lookupIndex(cname);
+    if ciIdx < 0 { return fail(st, String::fromStr("missing constructor info in pattern lowering")); };
+    cinfo = clone(*st.ctors.valueRefAt(ciIdx));
+    fa = if size(&cinfo.names) < size(&cinfo.types) { size(&cinfo.names) } else { size(&cinfo.types) };
+    ssCap = size(slots) +| fa;
+    if ssCap < 0 { ssCap = 0; };
+    let subSlots: List<SlotState> = List::withCapacity(ssCap);
+    for j in 0..fa {
+        stp = mkCtorStep(clone(*cname), clone(get(&cinfo.names, j)), get(&cinfo.types, j));
+        subSlots.push(childSlot(&st, curSlot, stp));
+    };
+    dS = appendOtherSlots(&mut subSlots, slots, col);
+    let subRows: List<DagRow> = [];
+    for ri in 0..size(rows) {
+        r = &get(*rows, ri);
+        if rowMatchesCtor(pool, &(*r).pats, col, family, ord) {
+            bs = recordRowBindOnDrop(pool, r, col, preMatSlot);
+            subRows.push(DagRow { armIdx: (*r).armIdx, pats: expandRowCtor(pool, &(*r).pats, col, family, fa), binders: bs });
+        };
+    };
+    return compileDagMatrix(st, db, pool, &subRows, &subSlots);
+};
+
+fn firstLeafBind(pool: &List<TPat>, row: &DagRow) -> Int ~ {
+    for c in 0..size(&row.pats) {
+        if isOrPat(pool, get(&row.pats, c)) { return c; };
+    };
+    return -1;
+};
+
+fn dagRowsHaveOrAt(pool: &List<TPat>, rows: &List<DagRow>, col: Int) -> Bool ~ {
+    for ri in 0..size(rows) {
+        r = &get(*rows, ri);
+        if col >= 0 && col < size(&(*r).pats) && isOrPat(pool, get(&(*r).pats, col)) { return true; };
+    };
+    return false;
+};
+
+fn flattenDagOrPats(pool: &List<TPat>, pid: Int, slot: &SlotState, row: &DagRow, col: Int, accBinders: &List<ArmBinder>, out: &mut List<DagRow>) -> Int ~ {
+    bs = clone(*accBinders);
+    cur = pid;
+    while cur >= 0 && cur < size(pool) && get(*pool, cur) is TPat::At && isOrPat(pool, cur) ~ {
+        pa = get(*pool, cur) as TPat::At;
+        bs.push(ArmBinder { nameNode: pa.nameNode, name: clone(pa.name), slot: clone(*slot) });
+        cur = pa.inner;
+    };
+    if cur >= 0 && cur < size(pool) && get(*pool, cur) is TPat::Or {
+        op = get(*pool, cur) as TPat::Or;
+        for ai in 0..size(&op.alts) {
+            d = flattenDagOrPats(pool, get(&op.alts, ai), slot, row, col, &bs, out);
+        };
+        return 0;
+    };
+    np = clone(row.pats);
+    if col >= 0 && col < size(&np) { np.set(col, cur); };
+    (*out).push(DagRow { armIdx: row.armIdx, pats: np, binders: bs });
+    return 0;
+};
+
+fn expandDagRowsOrCol(pool: &List<TPat>, rows: &List<DagRow>, col: Int, slot: &SlotState) -> List<DagRow> ~ {
+    let out: List<DagRow> = List::withCapacity(size(rows));
+    for ri in 0..size(rows) {
+        r = &get(*rows, ri);
+        pid = if col >= 0 && col < size(&(*r).pats) { get(&(*r).pats, col) } else { -1 };
+        if isOrPat(pool, pid) {
+            d = flattenDagOrPats(pool, pid, slot, r, col, &(*r).binders, &mut out);
+        } else { out.push(clone(*r)); };
+    };
+    return out;
+};
+
+fn commitOrArmLeaf(st: St, db: &mut DagBuild, armIdx: Int, bs: &List<ArmBinder>) -> St ~ {
+    if size(bs) = 0 {
+        (*db).target = 0 - 1 -| armIdx;
+        return st;
+    };
+    let lkey = String::fromStr("L:");
+    dK0 = pushSignedInt(&mut lkey, armIdx);
+    dK1 = lkey.pushStrView(":");
+    dK2 = pushArmBindersKey(&mut lkey, bs);
+    lmi = (*db).memo.lookupIndex(&lkey);
+    if lmi >= 0 {
+        (*db).target = *(*db).memo.valueRefAt(lmi);
+        return st;
+    };
+    savedRefs = refsOf(&st);
+    st = pushScope(st);
+    let bLets: List<Int> = [];
+    let bTypes: List<Int> = [];
+    let bCounts: List<Int> = [];
+    st = emitArmBindings(st, bs, &mut bLets, &mut bTypes, &mut bCounts);
+    if st.status != 0 { return st; };
+    if armIdx >= 0 && armIdx < size(&(*db).armRecorded) && !get(&(*db).armRecorded, armIdx) {
+        let cbs: List<ArmBinder> = List::withCapacity(size(bs));
+        for bi in 0..size(bs) {
+            bd = clone(get(*bs, bi));
+            vt = scopeLookup(&st, &bd.name);
+            if vt >= 0 { bd.slot.ty = vt; };
+            cbs.push(bd);
+        };
+        if armIdx < size(&(*db).armBinders) { (*db).armBinders.set(armIdx, cbs); };
+        if armIdx >= 0 && armIdx < size(&(*db).armRecorded) { (*db).armRecorded.set(armIdx, true); };
+    };
+    if armIdx >= 0 && armIdx < size(&(*db).armRefsInit) && armIdx < size(&(*db).armRefs) {
+        if !get(&(*db).armRefsInit, armIdx) {
+            (*db).armRefs.set(armIdx, refsOf(&st));
+            if armIdx >= 0 && armIdx < size(&(*db).armRefsInit) { (*db).armRefsInit.set(armIdx, true); };
+        } else {
+            st = joinBranchReferences(st, &get((*db).armRefs, armIdx));
+            if armIdx >= 0 && armIdx < size(&(*db).armRefs) { (*db).armRefs.set(armIdx, refsOf(&st)); };
+        };
+    };
+    st = popScope(st);
+    st = resetBranchReferences(st, &savedRefs);
+    let leafChain: List<Int> = [];
+    tOff = 0;
+    for li in 0..size(&bLets) {
+        if st.status = 0 {
+            rawCnt = if li < size(&bCounts) { get(&bCounts, li) } else { 0 };
+            cnt = if rawCnt > 0 { rawCnt } else { 0 };
+            let stTys: List<Int> = List::withCapacity(cnt);
+            for k in 0..cnt {
+                if tOff >= 0 && tOff <= size(&bTypes) && k < size(&bTypes) - tOff { stTys.push(get(&bTypes, tOff + k)); };
+            };
+            tOff = tOff +| cnt;
+            st = appendBindStep(st, db, get(&bLets, li), stTys, &mut leafChain);
+        };
+    };
+    if st.status != 0 { return st; };
+    leafTarget = linkBindChain(db, &leafChain, 0 - 1 -| armIdx);
+    (*db).memo.insert(lkey, leafTarget);
+    (*db).target = leafTarget;
+    return st;
+};
+
+fn seqLenActiveKey(pool: &List<TPat>, rows: &List<DagRow>, col: Int, l: Int) -> (Bool, String) ~ {
+    let out = String::new();
+    trivial = true;
+    for ri in 0..size(rows) {
+        r = &get(*rows, ri);
+        if rowMatchesSeqExact(pool, &(*r).pats, col, l) {
+            d0 = pushIntDigits(&mut out, ri);
+            d1 = out.pushStrView(",");
+            pid = unwrapAt(pool, if col >= 0 && col < size(&(*r).pats) { get(&(*r).pats, col) } else { -1 });
+            if pid >= 0 && pid < size(pool) && get(*pool, pid) is TPat::Seq {
+                sp = get(*pool, pid) as TPat::Seq;
+                if !sp.hasRest || size(&sp.prefix) > 0 || size(&sp.suffix) > 0 { trivial = false; };
+            };
+        };
+    };
+    return (trivial, out);
+};
+
+// mode: 0 = trivial interval (filterExact if lo >= 0), 1 = exact length lo, 2 = open tail.
+fn compileDagSeqSub(
+    st: St, db: &mut DagBuild, pool: &List<TPat>, rows: &List<DagRow>, slots: &List<SlotState>,
+    col: Int, shape: &ColShape, preMatSlot: &SlotState, curSlot: &SlotState, lenVar: &String, mode: Int, lo: Int
+) -> St ~ {
+    n = if lo > 0 { lo } else { 0 };
+    nP = 0;
+    nS = 0;
+    if mode != 0 {
+        for ri in 0..size(rows) {
+            r = &get(*rows, ri);
+            matchOk = if mode = 2 { rowMatchesSeqTail(pool, &(*r).pats, col) } else { rowMatchesSeqExact(pool, &(*r).pats, col, n) };
+            if matchOk {
+                pid = unwrapAt(pool, if col >= 0 && col < size(&(*r).pats) { get(&(*r).pats, col) } else { -1 });
+                if pid >= 0 && pid < size(pool) && get(*pool, pid) is TPat::Seq {
+                    sp = get(*pool, pid) as TPat::Seq;
+                    if !sp.hasRest {
+                        if n > nP { nP = n; };
+                    } else {
+                        if size(&sp.prefix) > nP { nP = size(&sp.prefix); };
+                        if size(&sp.suffix) > nS { nS = size(&sp.suffix); };
+                    };
+                };
+            };
+        };
+    };
+    unifiedExact = mode = 1 && nP +| nS > n;
+    frontCnt = if unifiedExact { n } else { nP };
+    backCnt = if unifiedExact { 0 } else { nS };
+    subCapSeq = size(slots) +| frontCnt +| backCnt;
+    if subCapSeq < 0 { subCapSeq = 0; };
+    let subSlots: List<SlotState> = List::withCapacity(subCapSeq);
+    for j in 0..frontCnt {
+        subSlots.push(childSlot(&st, curSlot, mkSeqFrontStep(j, shape.seqKind, shape.elemIsCopy, shape.elemSlotTy)));
+    };
+    for j in 0..backCnt {
+        subSlots.push(childSlot(&st, curSlot, mkSeqBackStep(backCnt - j, shape.seqKind, shape.elemIsCopy, clone(lenVar), shape.elemSlotTy)));
+    };
+    dS = appendOtherSlots(&mut subSlots, slots, col);
+    let subRows: List<DagRow> = [];
+    for ri in 0..size(rows) {
+        r = &get(*rows, ri);
+        matchOk = if mode = 2 { rowMatchesSeqTail(pool, &(*r).pats, col) }
+            else if mode = 0 && lo < 0 { true }
+            else { rowMatchesSeqExact(pool, &(*r).pats, col, n) };
+        if matchOk {
+            bs = recordRowBindOnDrop(pool, r, col, preMatSlot);
+            pid = unwrapAt(pool, if col >= 0 && col < size(&(*r).pats) { get(&(*r).pats, col) } else { -1 });
+            if pid >= 0 && pid < size(pool) && get(*pool, pid) is TPat::Seq {
+                sp = get(*pool, pid) as TPat::Seq;
+                if sp.restBindId >= 0 && sp.restBindId < size(pool) && get(*pool, sp.restBindId) is TPat::Bind {
+                    rb = get(*pool, sp.restBindId) as TPat::Bind;
+                    rSlot = childSlot(&st, curSlot, mkSeqSubStep(size(&sp.prefix), size(&sp.suffix), shape.seqKind, clone(lenVar), sp.restTy));
+                    bs.push(ArmBinder { nameNode: rb.nameNode, name: clone(rb.name), slot: rSlot });
+                };
+            };
+            rowPats = if mode = 0 { dropRowCol(&(*r).pats, col) } else { expandRowSeq(pool, &(*r).pats, col, frontCnt, backCnt) };
+            subRows.push(DagRow { armIdx: (*r).armIdx, pats: rowPats, binders: bs });
+        };
+    };
+    return compileDagMatrix(st, db, pool, &subRows, &subSlots);
+};
+
+fn computeSeqTailStart(pool: &List<TPat>, rows: &List<DagRow>, col: Int) -> Int ~ {
+    maxExact = -1; maxRestMin = 0;
+    for ri in 0..size(rows) {
+        r = &get(*rows, ri);
+        pid = unwrapAt(pool, if col >= 0 && col < size(&(*r).pats) { get(&(*r).pats, col) } else { -1 });
+        if pid >= 0 && pid < size(pool) && get(*pool, pid) is TPat::Seq {
+            sp = get(*pool, pid) as TPat::Seq;
+            a = size(&sp.prefix); b = size(&sp.suffix);
+            if !sp.hasRest { if a > maxExact { maxExact = a; }; }
+            else { if a + b > maxRestMin { maxRestMin = a + b; }; };
+        };
+    };
+    tailStart = 0;
+    if maxExact >= 0 && maxExact +| 1 > tailStart { tailStart = maxExact +| 1; };
+    if maxRestMin > tailStart { tailStart = maxRestMin; };
+    return tailStart;
+};
+
+fn compileSeqBranch(
+    st: St, db: &mut DagBuild, pool: &List<TPat>, rows: &List<DagRow>, slots: &List<SlotState>,
+    col: Int, shape: &ColShape, preMatSlot: &SlotState, curSlot: &SlotState, lenVar: &String,
+    lo: Int, hi: Int, isTriv: Bool, isTail: Bool, minLo: Int, needUpper: Bool
+) -> St ~ {
+    mode = if isTail { 2 } else if isTriv { 0 } else { 1 };
+    st = compileDagSeqSub(st, db, pool, rows, slots, col, shape, preMatSlot, curSlot, lenVar, mode, lo);
+    if st.status != 0 { return st; };
+    target = (*db).target;
+    if needUpper && !isTail {
+        st = emitLenBoundAssertStep(st, db, lenVar, AstRel::LtEq, hi, target);
+        if st.status != 0 { return st; };
+        target = (*db).target;
+    };
+    if lo > minLo {
+        st = emitLenBoundAssertStep(st, db, lenVar, AstRel::GtEq, lo, target);
+        if st.status != 0 { return st; };
+        target = (*db).target;
+    };
+    (*db).target = target;
+    return st;
+};
+
+fn collectSeqBranches(pool: &List<TPat>, rows: &List<DagRow>, col: Int, tailStart: Int) -> List<Int> ~ {
+    let brs: List<Int> = [];
+    lCur = 0;
+    while lCur < tailStart [{ affirm lCur >= 0; }] ~ {
+        (triv, sig) = seqLenActiveKey(pool, rows, col, lCur);
+        lEnd = lCur;
+        if triv {
+            while lEnd < tailStart -| 1 [{ affirm lEnd >= 0; }] ~ {
+                (trivN, sigN) = seqLenActiveKey(pool, rows, col, lEnd +| 1);
+                if trivN && sigN = sig && lEnd < 9223372036854775807 { lEnd = lEnd + 1; } else { break; };
+            };
+        };
+        if size(&sig.bytes) > 0 {
+            brs.push(lCur); brs.push(lEnd); brs.push(if triv { 1 } else { 0 }); brs.push(0);
+        };
+        if lEnd < 9223372036854775807 { lCur = lEnd + 1; } else { break; };
+    };
+    tailActive = false;
+    for ri in 0..size(rows) {
+        r = &get(*rows, ri);
+        if rowMatchesSeqTail(pool, &(*r).pats, col) { tailActive = true; };
+    };
+    if tailActive { brs.push(tailStart); brs.push(-1); brs.push(0); brs.push(1); };
+    return brs;
+};
+
+fn compileDagSeqSwitch(
+    st: St, db: &mut DagBuild, pool: &List<TPat>, rows: &List<DagRow>, slots: &List<SlotState>,
+    col: Int, shape: &ColShape, preMatSlot: &SlotState, curSlot: &SlotState, lenVar: &String, brs: &List<Int>
+) -> St ~ {
+    nBr = size(brs) / 4;
+    if nBr = 0 { return fail(st, String::fromStr("empty sequence decision branches after exhaustiveness check")); };
+    if nBr = 1 {
+        if size(brs) < 4 { return fail(st, String::fromStr("internal sequence branch table error")); };
+        return compileSeqBranch(st, db, pool, rows, slots, col, shape, preMatSlot, curSlot, lenVar,
+            get(brs, 0), get(brs, 1), get(brs, 2) != 0, get(brs, 3) != 0, 0, true);
+    };
+    if size(&(*db).steps) >= patternEmissionBudget() {
+        return typeErrorStr(st, "pattern decision graph exceeded emission budget");
+    };
+    swIdx = size(&(*db).steps);
+    (*db).steps.push(emptyDagStep());
+    let cases: List<DagCaseData> = List::withCapacity(if nBr > 1 { nBr - 1 } else { 0 });
+    prevNextLo = 0;
+    for ii in 0..(nBr - 1) {
+        base = ii *| 4;
+        if base < 0 || base > size(brs) - 4 { return fail(st, String::fromStr("internal sequence branch table error")); };
+        lo = get(brs, base); hi = get(brs, base + 1);
+        st = emitSeqLenLeTest(st, lenVar, hi);
+        if st.status != 0 { return st; };
+        testTE = takeTE(&mut st);
+        st = compileSeqBranch(st, db, pool, rows, slots, col, shape, preMatSlot, curSlot, lenVar,
+            lo, hi, get(brs, base + 2) != 0, false, prevNextLo, false);
+        if st.status != 0 { return st; };
+        cases.push(DagCaseData { testNode: testTE.node, testTypes: testTE.types, target: (*db).target });
+        prevNextLo = hi +| 1;
+    };
+    lastBase = (nBr -| 1) *| 4;
+    if lastBase < 0 || lastBase > size(brs) - 4 { return fail(st, String::fromStr("internal sequence branch table error")); };
+    st = compileSeqBranch(st, db, pool, rows, slots, col, shape, preMatSlot, curSlot, lenVar,
+        get(brs, lastBase), get(brs, lastBase + 1), get(brs, lastBase + 2) != 0, get(brs, lastBase + 3) != 0, prevNextLo, true);
+    if st.status != 0 { return st; };
+    fbTarget = (*db).target;
+    if swIdx >= 0 && swIdx < size(&(*db).steps) {
+        (*db).steps.set(swIdx, DagStepData { isBind: false, bindStmt: -1, bindTypes: [], next: -1, cases: cases, fallback: fbTarget });
+    };
+    (*db).target = swIdx;
+    return st;
+};
+
+fn compileDagSeqCol(
+    st: St, db: &mut DagBuild, pool: &List<TPat>, rows: &List<DagRow>, slots: &List<SlotState>,
+    col: Int, shape: &ColShape, preMatSlot: &SlotState, curSlot: &SlotState, bindChain: &mut List<Int>, mkey: String
+) -> St ~ {
+    lenPath = catSStr(curSlot.anchorPath, ".$len");
+    st = emitSeqLenExpr(st, &curSlot.anchorVar, shape.seqKind);
+    if st.status != 0 { return st; };
+    lenTE = takeTE(&mut st);
+    let lenVar = String::new();
+    st = bindSlotStep(st, db, &lenPath, lenTE, bindChain, &mut lenVar);
+    if st.status != 0 { return st; };
+    tailStart = computeSeqTailStart(pool, rows, col);
+    if tailStart = 0 {
+        st = compileDagSeqSub(st, db, pool, rows, slots, col, shape, preMatSlot, curSlot, &lenVar, 0, -1);
+    } else {
+        brs = collectSeqBranches(pool, rows, col, tailStart);
+        st = compileDagSeqSwitch(st, db, pool, rows, slots, col, shape, preMatSlot, curSlot, &lenVar, &brs);
+    };
+    if st.status = 0 { subT = (*db).target; dF = finishDagEntry(db, bindChain, mkey, subT); };
+    return st;
+};
+
+struct ArmBindStep { pub stmt: Int, pub types: List<Int> };
+impl Clone for ArmBindStep { };
+
+struct OrderBindersOut { pub st: St, pub ordered: List<ArmBinder> };
+
+// Order all Copy binders strictly before non-Copy binders (and deeper pathKey before shallower)
+// so every `$match` Peek projection completes and ends its borrows before any Move/TakeField/`&mut`.
+fn orderBindersPostOrder(st: St, binders: &List<ArmBinder>) -> OrderBindersOut ~ {
+    n = size(binders);
+    if n <= 1 { return OrderBindersOut { st: st, ordered: clone(*binders) }; };
+    let isCopyFlags: List<Bool> = List::withCapacity(n);
+    for i in 0..n {
+        b = &get(*binders, i);
+        bty = resolve(&st, (*b).slot.ty);
+        if kindOf(&st, bty) = TyKind::MutRef {
+            isCopyFlags.push(false);
+        } else {
+            st = implementsMarker(st, String::fromStr("Copy"), bty);
+            if st.status != 0 { return OrderBindersOut { st: st, ordered: clone(*binders) }; };
+            isCopyFlags.push(st.ok);
+        };
+    };
+    let out: List<ArmBinder> = List::withCapacity(n);
+    let outCopy: List<Bool> = List::withCapacity(n);
+    for i in 0..n {
+        cur = clone(get(*binders, i));
+        curCopy = get(&isCopyFlags, i);
+        curLen = size(&cur.slot.pathKey.bytes);
+        out.push(cur);
+        outCopy.push(curCopy);
+        j = size(&out) - 1;
+        while j > 0
+            [{ affirm j >= 0; affirm j < size(out); affirm size(outCopy) = size(out); }]
+            shrinks j
+        {
+            prevCopy = get(&outCopy, j - 1);
+            prevLen = size(&get(out, j - 1).slot.pathKey.bytes);
+            earlier = (curCopy && !prevCopy) || (curCopy = prevCopy && prevLen < curLen);
+            if earlier {
+                tmp = clone(get(&out, j - 1));
+                curVal = clone(get(&out, j));
+                out.set(j, tmp);
+                out.set(j - 1, curVal);
+                outCopy.set(j, prevCopy);
+                outCopy.set(j - 1, curCopy);
+                j = j - 1;
+            } else {
+                j = 0;
+            };
+        };
+    };
+    return OrderBindersOut { st: st, ordered: out };
+};
+
+struct GuardViewOut { pub st: St, pub steps: List<ArmBindStep>, pub varMap: HashMap<String, Int>, pub viewNames: HashMap<String, String> };
+
+// Emit strictly read-only `$match` (LocalKind::MatchScrutinee) guard-view bindings so MIR ownership
+// treats every guard projection as a zero-move, zero-drop Peek before committing on the true edge.
+fn emitGuardViewBindings(st: St, binders: &List<ArmBinder>, guardNode: Int) -> GuardViewOut ~ {
+    let steps: List<ArmBindStep> = [];
+    let varMap: HashMap<String, Int> = HashMap::new();
+    let viewNames: HashMap<String, String> = HashMap::new();
+    let sharedInterm: HashMap<String, String> = HashMap::new();
+    OrderBindersOut { st: stO, ordered: ordered } = orderBindersPostOrder(st, binders);
+    st = stO;
+    if st.status != 0 { return GuardViewOut { st: st, steps: steps, varMap: varMap, viewNames: viewNames }; };
+    for bi in 0..size(&ordered) {
+        b = &get(ordered, bi);
+        if mentionsVariable(&st.nodes, guardNode, &(*b).name) {
+            slot = &(*b).slot;
+            if size(&(*slot).pendingSteps) > 0 {
+                curVar = clone((*slot).anchorVar);
+                prefix = clone((*slot).anchorVar);
+                nSteps = size(&(*slot).pendingSteps);
+                for si in 0..nSteps {
+                    stp = &get((*slot).pendingSteps, si);
+                    seg = stepPathSegment(stp);
+                    prefix = catStrings(prefix, seg);
+                    if si < nSteps - 1 {
+                        ei = sharedInterm.lookupIndex(&prefix);
+                        if ei >= 0 {
+                            curVar = clone(*sharedInterm.valueRefAt(ei));
+                        } else {
+                            st = emitStepProjection(st, &curVar, stp);
+                            if st.status != 0 { return GuardViewOut { st: st, steps: steps, varMap: varMap, viewNames: viewNames }; };
+                            pTE = takeTE(&mut st);
+                            st = freshMatchName(st);
+                            nid = st.nid;
+                            vname = nameText(&st.nodes, nid);
+                            st = bindCheckedLet(st, nid, clone(vname), pTE);
+                            if st.status != 0 { return GuardViewOut { st: st, steps: steps, varMap: varMap, viewNames: viewNames }; };
+                            letTE = takeTE(&mut st);
+                            steps.push(ArmBindStep { stmt: letTE.node, types: letTE.types });
+                            sharedInterm.insert(clone(prefix), clone(vname));
+                            curVar = vname;
+                        };
+                    } else {
+                        st = emitStepProjection(st, &curVar, stp);
+                        if st.status != 0 { return GuardViewOut { st: st, steps: steps, varMap: varMap, viewNames: viewNames }; };
+                        pTE = takeTE(&mut st);
+                        st = freshMatchName(st);
+                        nid = st.nid;
+                        vname = nameText(&st.nodes, nid);
+                        st = bindCheckedLet(st, nid, clone(vname), pTE);
+                        if st.status != 0 { return GuardViewOut { st: st, steps: steps, varMap: varMap, viewNames: viewNames }; };
+                        letTE = takeTE(&mut st);
+                        steps.push(ArmBindStep { stmt: letTE.node, types: letTE.types });
+                        varMap.insert(clone((*b).name), nid);
+                        viewNames.insert(vname, stripLocalPrefix(&(*b).name));
+                    };
+                };
+            } else {
+                dEv = emitVar(&mut st, clone((*slot).anchorVar));
+                vExpr = st.nid;
+                if kindOf(&st, resolve(&st, (*slot).anchorTy)) = TyKind::MutRef {
+                    dD = emitPrimCall(&mut st, AstPrim::DerefOf, [vExpr]);
+                    bArgs = [dD];
+                    st = inferBorrowCall(st, false, &bArgs);
+                    if st.status != 0 { return GuardViewOut { st: st, steps: steps, varMap: varMap, viewNames: viewNames }; };
+                    rbTE = takeTE(&mut st);
+                    st = freshMatchName(st);
+                    nid = st.nid;
+                    vname = nameText(&st.nodes, nid);
+                    st = bindCheckedLet(st, nid, clone(vname), rbTE);
+                    if st.status != 0 { return GuardViewOut { st: st, steps: steps, varMap: varMap, viewNames: viewNames }; };
+                    letTE = takeTE(&mut st);
+                    steps.push(ArmBindStep { stmt: letTE.node, types: letTE.types });
+                    varMap.insert(clone((*b).name), nid);
+                    viewNames.insert(vname, stripLocalPrefix(&(*b).name));
+                } else {
+                    st = freshMatchName(st);
+                    nid = st.nid;
+                    vname = nameText(&st.nodes, nid);
+                    st = checkStatementLet(st, nid, vExpr);
+                    if st.status != 0 { return GuardViewOut { st: st, steps: steps, varMap: varMap, viewNames: viewNames }; };
+                    letTE = takeTE(&mut st);
+                    steps.push(ArmBindStep { stmt: letTE.node, types: letTE.types });
+                    varMap.insert(clone((*b).name), nid);
+                    viewNames.insert(vname, stripLocalPrefix(&(*b).name));
+                };
+            };
+        };
+    };
+    return GuardViewOut { st: st, steps: steps, varMap: varMap, viewNames: viewNames };
+};
+
+fn compileGuardLeaf(st: St, db: &mut DagBuild, pool: &List<TPat>, rows: &List<DagRow>, slots: &List<SlotState>, armIdx: Int, bs: &List<ArmBinder>) -> St ~ {
+    if armIdx < 0 || armIdx >= size(&(*db).armGuards) {
+        return fail(st, String::fromStr("invalid guarded arm index in pattern lowering"));
+    };
+    mkey = dagMemoKey(rows, slots);
+    mi = (*db).memo.lookupIndex(&mkey);
+    if mi >= 0 {
+        (*db).target = *(*db).memo.valueRefAt(mi);
+        return st;
+    };
+    guardNode = get(&(*db).armGuards, armIdx);
+    savedScopes = clone(st.scopes);
+    savedRefs = refsOf(&st);
+    GuardViewOut { st: stV, steps: vSteps, varMap: varMap, viewNames: viewNames } = emitGuardViewBindings(st, bs, guardNode);
+    st = stV;
+    if st.status != 0 { return st; };
+    substG = substGuardExpr(&mut st, guardNode, &varMap);
+    if st.status != 0 { return st; };
+    st = inferExpr(st, substG);
+    if st.status != 0 { return st; };
+    guardTE = takeTE(&mut st);
+    st = simpleTy(st, TyKind::Bool);
+    st = expect(st, String::fromStr("match guard"), st.ty, teHead(&guardTE));
+    if st.status != 0 { return st; };
+    typeCursor = 0;
+    let guardLocals: HashSet<String> = HashSet::new();
+    st = checkGuardExpr(st, db, guardTE.node, &guardTE.types, &mut typeCursor, &mut guardLocals, &viewNames);
+    if st.status != 0 { return st; };
+    // End all guard views/loans before entering either true (commit) or false (next arm) edge.
+    st.scopes = savedScopes;
+    st = resetBranchReferences(st, &savedRefs);
+
+    let viewChain: List<Int> = [];
+    for si in 0..size(&vSteps) {
+        vs = &get(vSteps, si);
+        st = appendBindStep(st, db, (*vs).stmt, clone((*vs).types), &mut viewChain);
+        if st.status != 0 { return st; };
+    };
+    if size(&(*db).steps) >= patternEmissionBudget() {
+        return typeErrorStr(st, "pattern decision graph exceeded emission budget");
+    };
+    swIdx = size(&(*db).steps);
+    (*db).steps.push(emptyDagStep());
+
+    // True edge: commit this winning alternative's bindings from its own predecessor, then enter arm body.
+    st = commitOrArmLeaf(st, db, armIdx, bs);
+    if st.status != 0 { return st; };
+    commitTarget = (*db).target;
+
+    // False edge (PAT-8): drop ALL remaining rows of `armIdx` so control falls through to the NEXT ARM,
+    // never to a later alternative of the same arm's or-pattern.
+    let afterArmRows: List<DagRow> = List::withCapacity(size(rows));
+    for ri in 0..size(rows) {
+        r = &get(*rows, ri);
+        if (*r).armIdx != armIdx { afterArmRows.push(clone(*r)); };
+    };
+    st = compileDagMatrix(st, db, pool, &afterArmRows, slots);
+    if st.status != 0 { return st; };
+    fbTarget = (*db).target;
+
+    let cases: List<DagCaseData> = [DagCaseData { testNode: guardTE.node, testTypes: guardTE.types, target: commitTarget }];
+    if swIdx >= 0 && swIdx < size(&(*db).steps) {
+        (*db).steps.set(swIdx, DagStepData { isBind: false, bindStmt: -1, bindTypes: [], next: -1, cases: cases, fallback: fbTarget });
+    };
+    entry = linkBindChain(db, &viewChain, swIdx);
+    (*db).memo.insert(mkey, entry);
+    (*db).target = entry;
+    return st;
+};
+
+fn compileDagMatrix(st: St, db: &mut DagBuild, pool: &List<TPat>, rows: &List<DagRow>, slots: &List<SlotState>) -> St ~ {
+    if st.status != 0 { return st; };
+    if size(rows) = 0 {
+        return fail(st, String::fromStr("empty decision matrix after exhaustiveness check"));
+    };
+    col = chooseDagCol(pool, rows);
+    if col < 0 || col >= size(slots) {
+        // Check if row 0 still has an all-wild/bind Or pattern (e.g. `x | x`); expand left-to-right.
+        orCol = firstLeafBind(pool, &get(*rows, 0));
+        if orCol >= 0 && orCol < size(slots) {
+            expRows = expandDagRowsOrCol(pool, rows, orCol, &get(*slots, orCol));
+            return compileDagMatrix(st, db, pool, &expRows, slots);
+        };
+        // Row 0 is all Wild/Bind: arm 0 wins!
+        r0 = &get(*rows, 0);
+        armIdx = (*r0).armIdx;
+        bs = clone((*r0).binders);
+        for ci in 0..size(&(*r0).pats) {
+            if ci < size(slots) {
+                dB = appendRowColBinders(pool, get(&(*r0).pats, ci), &get(*slots, ci), &mut bs);
+            };
+        };
+        if isGuardedArm(db, armIdx) {
+            return compileGuardLeaf(st, db, pool, rows, slots, armIdx, &bs);
+        };
+        if armIdx >= 0 && armIdx < size(&(*db).armRecorded) && armIdx < size(&(*db).armBinders) {
+            if armIdx < size(&(*db).armHasOr) && get(&(*db).armHasOr, armIdx) {
+                return commitOrArmLeaf(st, db, armIdx, &bs);
+            };
+            if !get(&(*db).armRecorded, armIdx) {
+                (*db).armBinders.set(armIdx, bs);
+                (*db).armRecorded.set(armIdx, true);
+            } else if !sameArmBinders(&get((*db).armBinders, armIdx), &bs) {
+                return fail(st, String::fromStr("internal error: non-dominating arm binding slot across decision paths"));
+            };
+        };
+        (*db).target = 0 -| 1 -| armIdx;
+        return st;
+    };
+    if dagRowsHaveOrAt(pool, rows, col) {
+        expRows = expandDagRowsOrCol(pool, rows, col, &get(*slots, col));
+        return compileDagMatrix(st, db, pool, &expRows, slots);
+    };
+    mkey = dagMemoKey(rows, slots);
+    mi = (*db).memo.lookupIndex(&mkey);
+    if mi >= 0 {
+        (*db).target = *(*db).memo.valueRefAt(mi);
+        return st;
+    };
+    shape = dagRowColKind(pool, rows, col);
+    wantKind = if shape.kind = 1 { 1 }
+        else if shape.kind = 3 { 2 }
+        else if shape.kind = 4 { 3 }
+        else if shape.kind = 5 || shape.kind = 6 { 4 }
+        else if shape.kind = 7 { 5 }
+        else { 0 };
+    targetBase = if shape.kind = 2 {
+        b = String::new();
+        for ri in 0..size(rows) {
+            rr = &get(*rows, ri);
+            pid = unwrapAt(pool, if col < size(&(*rr).pats) { get(&(*rr).pats, col) } else { -1 });
+            if size(&b.bytes) = 0 && pid >= 0 && pid < size(pool) && get(*pool, pid) is TPat::Ctor {
+                b = clone((get(*pool, pid) as TPat::Ctor).base);
+            };
+        };
+        b
+    } else { String::new() };
+    let bindChain: List<Int> = [];
+    // Keep the pre-materialization slot so Wild/Bind rows never bind per-path or post-Deref temporaries.
+    preMatSlot = clone(get(*slots, col));
+    curSlot = clone(preMatSlot);
+    needMat = (shape.kind = 2 && shape.totalCtors > 1) || shape.kind = 3 || shape.kind = 4 || shape.kind = 6 || shape.kind = 7 || !curSlot.stabilized;
+    if needMat {
+        slotT = resolve(&st, curSlot.ty);
+        uT = unwrapVariantOwnerTy(&st, slotT);
+        ux = tyAt(&st, uT);
+        alreadyDirect = slotMatchesKind(&st, uT, ux.kind, &ux.name, wantKind, &targetBase);
+        if shape.kind = 6 || (shape.kind = 2 && shape.totalCtors > 1) || size(&curSlot.pendingSteps) > 0 || !alreadyDirect || kindOf(&st, slotT) = TyKind::Ref || kindOf(&st, slotT) = TyKind::MutRef {
+            st = materializeAndStabilizeSlot(st, db, &mut curSlot, wantKind, &targetBase, &mut bindChain);
+            if st.status != 0 { return st; };
+        } else {
+            curSlot.stabilized = true;
+        };
+    };
+
+    if shape.kind = 1 {
+        arity = size(&shape.elemTys);
+        nsCap1 = size(slots) +| arity;
+        if nsCap1 < 0 { nsCap1 = 0; };
+        let nextSlots: List<SlotState> = List::withCapacity(nsCap1);
+        for j in 0..arity {
+            stp = mkTupleStep(j, get(&shape.elemTys, j));
+            nextSlots.push(childSlot(&st, &curSlot, stp));
+        };
+        dS = appendOtherSlots(&mut nextSlots, slots, col);
+        let nextRows: List<DagRow> = List::withCapacity(size(rows));
+        for ri in 0..size(rows) {
+            r = &get(*rows, ri);
+            if rowMatchesTuple(pool, &(*r).pats, col, arity) {
+                bs = recordRowBindOnDrop(pool, r, col, &preMatSlot);
+                nextRows.push(DagRow { armIdx: (*r).armIdx, pats: expandRowTuple(pool, &(*r).pats, col, arity), binders: bs });
+            };
+        };
+        st = compileDagMatrix(st, db, pool, &nextRows, &nextSlots);
+        if st.status = 0 { subT = (*db).target; dF = finishDagEntry(db, &bindChain, mkey, subT); };
+        return st;
+    };
+
+    if shape.kind = 2 && shape.totalCtors = 1 {
+        cname = ctorNameInFamily(&st, &shape.family, 0);
+        st = compileCtorSubMatrix(st, db, pool, rows, slots, col, &shape.family, 0, &cname, &curSlot, &preMatSlot);
+        if st.status = 0 { subT = (*db).target; dF = finishDagEntry(db, &bindChain, mkey, subT); };
+        return st;
+    };
+
+    if shape.kind = 3 || shape.kind = 4 {
+        return compileDagScalar(st, db, pool, rows, slots, col, shape.kind = 4, shape.intKind, &curSlot.anchorVar, &preMatSlot, &bindChain, mkey);
+    };
+
+    if shape.kind = 5 {
+        ar = if shape.constLen > 0 { shape.constLen } else { 0 };
+        nextCapArr = size(slots) +| ar;
+        if nextCapArr < 0 { nextCapArr = 0; };
+        let nextSlots: List<SlotState> = List::withCapacity(nextCapArr);
+        for j in 0..ar {
+            nextSlots.push(childSlot(&st, &curSlot, mkSeqFrontStep(j, 1, shape.elemIsCopy, shape.elemSlotTy)));
+        };
+        dS = appendOtherSlots(&mut nextSlots, slots, col);
+        let nextRows: List<DagRow> = List::withCapacity(size(rows));
+        for ri in 0..size(rows) {
+            r = &get(*rows, ri);
+            if rowMatchesConstArr(pool, &(*r).pats, col, ar) {
+                bs = recordRowBindOnDrop(pool, r, col, &preMatSlot);
+                nextRows.push(DagRow { armIdx: (*r).armIdx, pats: expandRowSeq(pool, &(*r).pats, col, ar, 0), binders: bs });
+            };
+        };
+        st = compileDagMatrix(st, db, pool, &nextRows, &nextSlots);
+        if st.status = 0 { subT = (*db).target; dF = finishDagEntry(db, &bindChain, mkey, subT); };
+        return st;
+    };
+
+    if shape.kind = 6 {
+        return compileDagSeqCol(st, db, pool, rows, slots, col, &shape, &preMatSlot, &curSlot, &mut bindChain, mkey);
+    };
+
+    if shape.kind = 7 {
+        return compileDagStr(st, db, pool, rows, slots, col, &preMatSlot, &curSlot, &mut bindChain, mkey);
+    };
+
+    return compileDagEnumSwitch(st, db, pool, rows, slots, col, &shape, &curSlot, &preMatSlot, &bindChain, mkey);
+};
+
+fn compileDagStr(
+    st: St, db: &mut DagBuild, pool: &List<TPat>, rows: &List<DagRow>, slots: &List<SlotState>,
+    col: Int, preMatSlot: &SlotState, curSlot: &SlotState, bindChain: &mut List<Int>, mkey: String
+) -> St ~ {
+    slotT = resolve(&st, (*curSlot).anchorTy);
+    uT = unwrapVariantOwnerTy(&st, slotT);
+    strInfo = strSlotShape(&st, uT);
+    if strInfo.kind = 0 {
+        return fail(st, String::fromStr("expected Str/String slot in string pattern lowering"));
+    };
+    // Extract byte length once into a canonical $match local so the validator shares len facts across every branch.
+    lenPath = catSStr(clone((*curSlot).anchorPath), ".$len");
+    let lenVar = String::new();
+    st = canonicalSlotLocal(st, db, &lenPath, &mut lenVar);
+    st = emitStrLenExpr(st, &(*curSlot).anchorVar, strInfo.kind, &strInfo.fieldName);
+    if st.status != 0 { return st; };
+    lenTE = takeTE(&mut st);
+    lenNameId = emitName(&mut st, clone(lenVar));
+    st = bindCheckedLet(st, lenNameId, clone(lenVar), lenTE);
+    if st.status != 0 { return st; };
+    lenLetTE = takeTE(&mut st);
+    st = appendBindStep(st, db, lenLetTE.node, lenLetTE.types, bindChain);
+    if st.status != 0 { return st; };
+
+    if size(&(*db).steps) >= patternEmissionBudget() {
+        return typeErrorStr(st, "pattern decision graph exceeded emission budget");
+    };
+    outerSwIdx = size(&(*db).steps);
+    (*db).steps.push(emptyDagStep());
+
+    st = simpleTy(st, TyKind::Int);
+    intTy = st.ty;
+    st = simpleTy(st, TyKind::Bool);
+    boolTy = st.ty;
+
+    let rawLens: List<Int> = [];
+    for ri in 0..size(rows) {
+        rr = &get(*rows, ri);
+        pid = unwrapAt(pool, if col >= 0 && col < size(&(*rr).pats) { get(&(*rr).pats, col) } else { -1 });
+        if pid >= 0 && pid < size(pool) && get(*pool, pid) is TPat::StrLit {
+            rawLens.push(size(&(get(*pool, pid) as TPat::StrLit).text.bytes));
+        };
+    };
+    lens = sortDedupInts(rawLens);
+
+    let nextSlots: List<SlotState> = List::withCapacity(size(slots));
+    dS = appendOtherSlots(&mut nextSlots, slots, col);
+
+    defEff = dagEffectiveIntRows(db, pool, rows, col, 0, 0, true);
+    if size(&defEff) = 0 {
+        return fail(st, String::fromStr("empty string fallback in pattern lowering"));
+    };
+    defSubRows = buildDagSubRowsByIdx(pool, rows, &defEff, col, preMatSlot);
+    st = compileDagMatrix(st, db, pool, &defSubRows, &nextSlots);
+    if st.status != 0 { return st; };
+    defTarget = (*db).target;
+
+    let outerCases: List<DagCaseData> = List::withCapacity(size(&lens));
+    for li in 0..size(&lens) {
+        wantLen = get(&lens, li);
+        if wantLen = 0 {
+            emptyStr = String::new();
+            eff0 = dagEffectiveStrRows(db, pool, rows, col, &emptyStr);
+            if !sameIntList(&eff0, &defEff) {
+                subRows0 = buildDagSubRowsByIdx(pool, rows, &eff0, col, preMatSlot);
+                st = compileDagMatrix(st, db, pool, &subRows0, &nextSlots);
+                if st.status != 0 { return st; };
+                t0 = (*db).target;
+                testTE = emitScalarRangeTest(&mut st, intTy, boolTy, &lenVar, 0, 0, 0, false, true, IntKind::I64);
+                outerCases.push(DagCaseData { testNode: testTE.node, testTypes: testTE.types, target: t0 });
+            };
+        } else {
+            let litsOfLen: List<String> = [];
+            seenLits = HashSet::new();
+            for ri in 0..size(rows) {
+                rr = &get(*rows, ri);
+                pid = unwrapAt(pool, if col >= 0 && col < size(&(*rr).pats) { get(&(*rr).pats, col) } else { -1 });
+                if pid >= 0 && pid < size(pool) && get(*pool, pid) is TPat::StrLit {
+                    txt = clone((get(*pool, pid) as TPat::StrLit).text);
+                    if size(&txt.bytes) = wantLen && seenLits.insert(clone(txt)) {
+                        litsOfLen.push(txt);
+                    };
+                };
+            };
+            let innerCases: List<DagCaseData> = List::withCapacity(size(&litsOfLen));
+            for ki in 0..size(&litsOfLen) {
+                lit = &get(litsOfLen, ki);
+                eff = dagEffectiveStrRows(db, pool, rows, col, lit);
+                if !sameIntList(&eff, &defEff) {
+                    st = emitStrEqTest(st, &(*curSlot).anchorVar, &strInfo, lit);
+                    if st.status != 0 { return st; };
+                    eqTE = takeTE(&mut st);
+                    subRows = buildDagSubRowsByIdx(pool, rows, &eff, col, preMatSlot);
+                    st = compileDagMatrix(st, db, pool, &subRows, &nextSlots);
+                    if st.status != 0 { return st; };
+                    innerCases.push(DagCaseData { testNode: eqTE.node, testTypes: eqTE.types, target: (*db).target });
+                };
+            };
+            if size(&innerCases) > 0 {
+                if size(&(*db).steps) >= patternEmissionBudget() {
+                    return typeErrorStr(st, "pattern decision graph exceeded emission budget");
+                };
+                innerSwIdx = size(&(*db).steps);
+                (*db).steps.push(DagStepData { isBind: false, bindStmt: -1, bindTypes: [], next: -1, cases: innerCases, fallback: defTarget });
+                lenTestTE = emitScalarRangeTest(&mut st, intTy, boolTy, &lenVar, wantLen, wantLen, 0, false, true, IntKind::I64);
+                outerCases.push(DagCaseData { testNode: lenTestTE.node, testTypes: lenTestTE.types, target: innerSwIdx });
+            };
+        };
+    };
+    if outerSwIdx >= 0 && outerSwIdx < size(&(*db).steps) {
+        (*db).steps.set(outerSwIdx, DagStepData { isBind: false, bindStmt: -1, bindTypes: [], next: -1, cases: outerCases, fallback: defTarget });
+    };
+    dF = finishDagEntry(db, bindChain, mkey, outerSwIdx);
+    return st;
+};
+
+fn compileDagEnumSwitch(
+    st: St, db: &mut DagBuild, pool: &List<TPat>, rows: &List<DagRow>, slots: &List<SlotState>,
+    col: Int, shape: &ColShape, curSlot: &SlotState, preMatSlot: &SlotState, bindChain: &List<Int>, mkey: String
+) -> St ~ {
+    // Multi-constructor enum: emit ONE atomic DecisionSwitch step (private linear isvariant chain at lowering time!).
+    if size(&(*db).steps) >= patternEmissionBudget() {
+        return typeErrorStr(st, "pattern decision graph exceeded emission budget");
+    };
+    swIdx = size(&(*db).steps);
+    (*db).steps.push(emptyDagStep());
+    seen = HashSet::new();
+    hasDefRow = false;
+    for ri in 0..size(rows) {
+        rr = &get(*rows, ri);
+        pid = unwrapAt(pool, if col >= 0 && col < size(&(*rr).pats) { get(&(*rr).pats, col) } else { -1 });
+        if !isStructuredPat(pool, pid) { hasDefRow = true; };
+        if pid >= 0 && pid < size(pool) && get(*pool, pid) is TPat::Ctor {
+            cp = get(*pool, pid) as TPat::Ctor;
+            if cp.family = shape.family { seen.insert(cp.ordinal); };
+        };
+    };
+    totalCtors = if shape.totalCtors > 0 { shape.totalCtors } else { 0 };
+    complete = (seen.size() = totalCtors && totalCtors > 0) || !hasDefRow;
+    let testedOrds: List<Int> = [];
+    fallbackOrd = -1;
+    for ord in 0..totalCtors { if seen.contains(&ord) { testedOrds.push(ord); }; };
+    if complete && size(&testedOrds) > 0 {
+        fallbackOrd = get(&testedOrds, size(&testedOrds) - 1);
+        testedOrds.pop();
+    };
+    let cases: List<DagCaseData> = List::withCapacity(size(&testedOrds));
+    for ti in 0..size(&testedOrds) {
+        ord = get(&testedOrds, ti);
+        cname = ctorNameInFamily(&st, &shape.family, ord);
+        isKey = String::fromStr("Is");
+        st = flatPatternExpr(st, &isKey, &curSlot.anchorVar, &cname, String::new());
+        st = inferExpr(st, st.nid);
+        if st.status != 0 { return st; };
+        testTE = takeTE(&mut st);
+        st = compileCtorSubMatrix(st, db, pool, rows, slots, col, &shape.family, ord, &cname, curSlot, preMatSlot);
+        if st.status != 0 { return st; };
+        cases.push(DagCaseData { testNode: testTE.node, testTypes: testTE.types, target: (*db).target });
+    };
+    fbTarget = -1;
+    if complete && fallbackOrd >= 0 {
+        cname = ctorNameInFamily(&st, &shape.family, fallbackOrd);
+        st = compileCtorSubMatrix(st, db, pool, rows, slots, col, &shape.family, fallbackOrd, &cname, curSlot, preMatSlot);
+        if st.status != 0 { return st; };
+        fbTarget = (*db).target;
+        if seen.size() < totalCtors && !hasDefRow {
+            st = emitVariantAssertStep(st, db, &curSlot.anchorVar, curSlot.anchorTy, &cname, fbTarget);
+            if st.status != 0 { return st; };
+            fbTarget = (*db).target;
+        };
+    } else {
+        let defSlots: List<SlotState> = List::withCapacity(size(slots));
+        dS = appendOtherSlots(&mut defSlots, slots, col);
+        let defRows: List<DagRow> = [];
+        for ri in 0..size(rows) {
+            r = &get(*rows, ri);
+            pid = if col >= 0 && col < size(&(*r).pats) { get(&(*r).pats, col) } else { -1 };
+            if !isStructuredPat(pool, pid) {
+                bs = recordRowBindOnDrop(pool, r, col, preMatSlot);
+                defRows.push(DagRow { armIdx: (*r).armIdx, pats: dropRowCol(&(*r).pats, col), binders: bs });
+            };
+        };
+        st = compileDagMatrix(st, db, pool, &defRows, &defSlots);
+        if st.status != 0 { return st; };
+        fbTarget = (*db).target;
+    };
+    if swIdx >= 0 && swIdx < size(&(*db).steps) {
+        (*db).steps.set(swIdx, DagStepData { isBind: false, bindStmt: -1, bindTypes: [], next: -1, cases: cases, fallback: fbTarget });
+    };
+    dF = finishDagEntry(db, bindChain, mkey, swIdx);
+    return st;
+};
+
+// Emit binder Let statements inside a winning arm, using ordinary non-MatchScrutinee intermediates for owned depth >= 2
+// so ownership/rewrite.tersus::takesField chains TakeField on moves and Peek on read-only uses without hidden clones.
+fn freshArmBindName(st: St) -> St ~ {
+    name = catSStr(catStrS("$local ", intText(st.next)), " $patbind");
+    st.next = st.next +| 1;
+    dP4r8 = emitName(&mut st, name);
+    return st;
+};
+
+fn emitArmStepChain(
+    st: St, b: &ArmBinder, rootVar: String, stepsRef: &List<SlotStep>, useOwnedChain: Bool,
+    sharedInterm: &mut HashMap<String, String>, lets: &mut List<Int>, types: &mut List<Int>, counts: &mut List<Int>
+) -> St ~ {
+    curVar = rootVar;
+    prefix = clone(curVar);
+    nSteps = size(stepsRef);
+    for si in 0..nSteps {
+        stp = &get(*stepsRef, si);
+        seg = stepPathSegment(stp);
+        prefix = catStrings(prefix, seg);
+        if si < nSteps - 1 {
+            ei = (*sharedInterm).lookupIndex(&prefix);
+            if ei >= 0 {
+                curVar = clone(*(*sharedInterm).valueRefAt(ei));
+            } else {
+                st = emitStepProjection(st, &curVar, stp);
+                if st.status != 0 { return st; };
+                pTE = takeTE(&mut st);
+                st = if useOwnedChain { freshArmBindName(st) } else { freshMatchName(st) };
+                nid = st.nid;
+                vname = nameText(&st.nodes, nid);
+                st = bindCheckedLet(st, nid, clone(vname), pTE);
+                if st.status != 0 { return st; };
+                (*lets).push(st.te.node);
+                (*counts).push(size(&st.te.types));
+                dT = appendInts(types, &st.te.types);
+                (*sharedInterm).insert(clone(prefix), clone(vname));
+                curVar = vname;
+            };
+        } else {
+            st = emitStepProjection(st, &curVar, stp);
+            if st.status != 0 { return st; };
+            pTE = takeTE(&mut st);
+            st = bindCheckedLet(st, (*b).nameNode, clone((*b).name), pTE);
+            if st.status != 0 { return st; };
+            (*lets).push(st.te.node);
+            (*counts).push(size(&st.te.types));
+            dT = appendInts(types, &st.te.types);
+        };
+    };
+    return st;
+};
+
+fn emitArmBindings(st: St, binders: &List<ArmBinder>, lets: &mut List<Int>, types: &mut List<Int>, counts: &mut List<Int>) -> St ~ {
+    let sharedOwnedInterm: HashMap<String, String> = HashMap::new();
+    let sharedPeekInterm: HashMap<String, String> = HashMap::new();
+    OrderBindersOut { st: stO, ordered: ordered } = orderBindersPostOrder(st, binders);
+    st = stO;
+    if st.status != 0 { return st; };
+    for bi in 0..size(&ordered) {
+        b = &get(ordered, bi);
+        slot = &(*b).slot;
+        useOwnedChain = false;
+        if size(&(*slot).ownedRoot.bytes) > 0 && size(&(*slot).ownedSteps) >= 2 {
+            slotTy = resolve(&st, (*slot).ty);
+            st = implementsMarker(st, String::fromStr("Copy"), slotTy);
+            if st.status != 0 { return st; };
+            useOwnedChain = !st.ok;
+        };
+        if useOwnedChain {
+            st = emitArmStepChain(st, b, clone((*slot).ownedRoot), &(*slot).ownedSteps, true, &mut sharedOwnedInterm, lets, types, counts);
+            if st.status != 0 { return st; };
+        } else if size(&(*slot).pendingSteps) > 0 {
+            st = emitArmStepChain(st, b, clone((*slot).anchorVar), &(*slot).pendingSteps, false, &mut sharedPeekInterm, lets, types, counts);
+            if st.status != 0 { return st; };
+        } else {
+            dP4r9 = emitVar(&mut st, clone((*slot).anchorVar));
+            st = checkStatementLet(st, (*b).nameNode, st.nid);
+            if st.status != 0 { return st; };
+            (*lets).push(st.te.node);
+            (*counts).push(size(&st.te.types));
+            dT = appendInts(types, &st.te.types);
+        };
+    };
+    return st;
+};
+
+fn emitDecisionPlan(st: St, steps: &List<DagStepData>, stepTypes: &mut List<Int>) -> St ~ {
+    // Emit DecisionStep list in order 0..N-1 so lowering claims types in exact step order.
+    for i in 0..size(steps) {
+        s = &get(*steps, i);
+        if (*s).isBind {
+            d0 = appendInts(stepTypes, &(*s).bindTypes);
+        } else {
+            for ci in 0..size(&(*s).cases) {
+                d1 = appendInts(stepTypes, &get((*s).cases, ci).testTypes);
+            };
+        };
+    };
+    dEnd = emitIn(&mut st, AstNode::DecisionStepEnd);
+    tail = st.nid;
+    i = size(steps) - 1;
+    while i >= 0 [{ affirm i < size(steps); affirm i >= -1; }] shrinks i + 1 {
+        s = &get(*steps, i);
+        if (*s).isBind {
+            dB = emitIn(&mut st, AstNode::DecisionBind { stmt: (*s).bindStmt, next: (*s).next, tail: tail });
+            tail = st.nid;
+        } else {
+            dCE = emitIn(&mut st, AstNode::DecisionCaseEnd);
+            ctail = st.nid;
+            ci = size(&(*s).cases) - 1;
+            while ci >= 0 [{ affirm ci < size((*s).cases); affirm ci >= -1; }] shrinks ci + 1 {
+                c = &get((*s).cases, ci);
+                dC = emitIn(&mut st, AstNode::DecisionCase { test: (*c).testNode, target: (*c).target, tail: ctail });
+                ctail = st.nid;
+                ci = ci - 1;
+            };
+            dS = emitIn(&mut st, AstNode::DecisionSwitch { cases: ctail, fallback: (*s).fallback, tail: tail });
+            tail = st.nid;
+        };
+        i = i - 1;
+    };
+    st.nid = tail;
+    return st;
+};
+
+// Topologically order DAG steps rooted at `entryIdx` so step 0 is `entryIdx` and every
+// DecisionBind precedes every DecisionSwitch/DecisionBind reachable from it.
+fn normalizeDagOrder(steps: List<DagStepData>, entryIdx: Int) -> List<DagStepData> ~ {
+    n = size(&steps);
+    if n = 0 || entryIdx < 0 || entryIdx >= n { return steps; };
+    let inDeg: List<Int> = List::withCapacity(n);
+    let adj: List<List<Int>> = List::withCapacity(n);
+    for i in 0..n { inDeg.push(0); adj.push([]); };
+    for i in 0..n {
+        s = &get(steps, i);
+        let outs: List<Int> = [];
+        if (*s).isBind {
+            if (*s).next >= 0 && (*s).next < n { outs.push((*s).next); };
+        } else {
+            for ci in 0..size(&(*s).cases) {
+                ct = get((*s).cases, ci).target;
+                if ct >= 0 && ct < n { outs.push(ct); };
+            };
+            if (*s).fallback >= 0 && (*s).fallback < n { outs.push((*s).fallback); };
+        };
+        for oi in 0..size(&outs) {
+            dst = get(&outs, oi);
+            if dst >= 0 && dst < size(&inDeg) {
+                prevDeg = get(&inDeg, dst);
+                inDeg.set(dst, prevDeg +| 1);
+            };
+        };
+        if i < size(&adj) { adj.set(i, outs); };
+    };
+    let order: List<Int> = List::withCapacity(n);
+    if entryIdx >= 0 && entryIdx < size(&inDeg) && get(&inDeg, entryIdx) = 0 { order.push(entryIdx); };
+    for i in 0..size(&inDeg) {
+        if i != entryIdx && get(&inDeg, i) = 0 { order.push(i); };
+    };
+    qi = 0;
+    while qi < size(&order) [{ affirm qi >= 0; }] ~ {
+        u = get(&order, qi);
+        qi = qi + 1;
+        if u >= 0 && u < size(&adj) {
+            edges = &get(adj, u);
+            for ei in 0..size(*edges) {
+                v = get(*edges, ei);
+                if v >= 0 && v < size(&inDeg) {
+                    nd = get(&inDeg, v) -| 1;
+                    inDeg.set(v, nd);
+                    if nd = 0 { order.push(v); };
+                };
+            };
+        };
+    };
+    if size(&order) != n { return steps; };
+    let oldToNew: List<Int> = List::withCapacity(n);
+    for i in 0..n { oldToNew.push(i); };
+    for pos in 0..size(&order) {
+        orig = get(&order, pos);
+        if orig >= 0 && orig < size(&oldToNew) { oldToNew.set(orig, pos); };
+    };
+    let out: List<DagStepData> = List::withCapacity(n);
+    for pos in 0..size(&order) {
+        srcIdx = get(&order, pos);
+        if srcIdx >= 0 && srcIdx < size(&steps) {
+            s = clone(get(&steps, srcIdx));
+            if s.isBind {
+                if s.next >= 0 && s.next < size(&oldToNew) { s.next = get(&oldToNew, s.next); };
+            } else {
+                if s.fallback >= 0 && s.fallback < size(&oldToNew) { s.fallback = get(&oldToNew, s.fallback); };
+                let newCases: List<DagCaseData> = List::withCapacity(size(&s.cases));
+                for ci in 0..size(&s.cases) {
+                    c = clone(get(&s.cases, ci));
+                    if c.target >= 0 && c.target < size(&oldToNew) { c.target = get(&oldToNew, c.target); };
+                    newCases.push(c);
+                };
+                s.cases = newCases;
+            };
+            out.push(s);
+        };
+    };
+    return out;
+};
