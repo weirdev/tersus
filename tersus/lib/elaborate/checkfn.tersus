@@ -1,0 +1,1545 @@
+import std::core::types { Option };
+
+import data::ast::ast {
+    AstBody,
+    AstBuiltin,
+    AstExpression,
+    AstNode,
+    AstOptTermination,
+    AstProof,
+    AstRel,
+    AstRule,
+    AstSignature,
+    AstStatement,
+    AstTermination,
+    AstValidation,
+    AstValue
+};
+import data::codec::codec {
+    catStrS,
+    catSStr,
+    catStrings,
+    isRegionParamName,
+    regionParamBase,
+    isLifetimeParamName,
+    isInterfaceParamName
+};
+import data::defs::defs { physicalRefSlotDepthLimit, physicalRefSlotLimit };
+import data::intrinsics::intrinsics { isMutatingAstPrim };
+
+import elaborate::asyncfn { isHiddenAsyncAssocName };
+import elaborate::builtins { builtinPrimAt };
+import elaborate::calls {
+    assignVar,
+    bindIn,
+    builtinHead,
+    head,
+    inScope,
+    lookupVar,
+    scopeLookup,
+    teHead,
+    typedChild
+};
+import elaborate::consteval { ConstVal, emitConstValExpr, emitConstValProof, evalConstExpr };
+import elaborate::core { checkType, holdsRef, readField, unrefOf };
+import elaborate::dyn { isDynRefMutTy };
+import elaborate::expr { derefExpr, inferAssignLhs, inferExpected, inferExpr };
+import elaborate::out {
+    emit,
+    emitIn,
+    emitName,
+    emitNames,
+    emitProofs,
+    emitStatements,
+    emitType,
+    emitTypes,
+    emitVal,
+    emitValidations
+};
+import elaborate::proofs { inferProof };
+import elaborate::records {
+    codecTypeAt,
+    codecTypesAt,
+    exprOf,
+    fromCodec,
+    fromCodecs,
+    isVar,
+    listItems,
+    nameText,
+    namesText,
+    nodeIn,
+    signatureOf,
+    varName,
+    flatArms
+};
+import elaborate::refs {
+    assignPlaceForm,
+    refsOf,
+    withRefs,
+    derefRoot,
+    derefSteps,
+    expressionPlaces,
+    placeSteps,
+    recordPlaceReferences,
+    resolveRefPlaces,
+    withinWrites,
+    writesTarget,
+    writesText
+};
+import elaborate::state {
+    TyKind,
+    isBoxTy,
+    isListTy,
+    isLifetimeKind,
+    isNonTypeKind,
+    ConstInfo,
+    FnSig,
+    LifetimeOutlivesBound,
+    St,
+    TE,
+    Ty,
+    TypeOutlivesBound,
+    addTyIn,
+    collectLifetimesInTy,
+    expectStr,
+    fail,
+    fnTy,
+    indexIn,
+    isPrimitiveTypeName,
+    isRegion,
+    isSize,
+    joinWith,
+    kindOf,
+    lParam,
+    lStatic,
+    lifetimeNameOutlives,
+    lifetimeText,
+    mentionsLocalRegion,
+    normalizeTy,
+    nth,
+    oneScope,
+    protocolIs,
+    protocolStr,
+    rParamIn,
+    rSystemIn,
+    rawInstanceName,
+    refLifetimeOf,
+    render,
+    resolve,
+    argAt,
+    simpleTy,
+    storageShape,
+    tyAt,
+    tyHasScopedLifetime,
+    tyMentionsNamedRegion,
+    typeError,
+    typeOutlives,
+    zonk,
+    isLifetime,
+    isStaticRefTy,
+    takeTE,
+    truncateSizeScope,
+    isModelSliceStruct,
+    typeErrorStr,
+    cat3S,
+    typeError3S,
+    typeErrorStrS,
+    typeErrorSStr,
+    typeErrorCat
+};
+
+fn typeMayHaveUserDrop(st: &St, t0: Int, depth: Int) -> Bool ~ {
+    if depth > 12 || t0 < 0 { return true; };
+    t = resolve(st, t0);
+    x = tyAt(st, t);
+    if x.kind = TyKind::Param { return true; };
+    if x.kind = TyKind::Array || x.kind = TyKind::Uninit { return typeMayHaveUserDrop(st, nth(&x.args, 0), depth +| 1); };
+    if x.kind = TyKind::Fn {
+        for a in &x.args { if typeMayHaveUserDrop(st, a, depth +| 1) { return true; }; };
+        return false;
+    };
+    shD = storageShape(st, t);
+    if shD.ok {
+        return typeMayHaveUserDrop(st, shD.elem, depth +| 1);
+    };
+    if x.kind = TyKind::Named {
+        if HashSet::contains(&st.drops, &x.name) { return true; };
+        inst = rawInstanceName(st, t);
+        if HashSet::contains(&st.drops, &inst) { return true; };
+        tIdx = st.types.lookupIndex(&x.name);
+        if tIdx >= 0 {
+            csRef = st.types.valueRefAt(tIdx);
+            for ci in 0..size(csRef) {
+                if ci < size(csRef) {
+                    cName = &get(*csRef, ci);
+                    ciIdx = st.ctors.lookupIndex(cName);
+                    if ciIdx >= 0 {
+                        ciRef = st.ctors.valueRefAt(ciIdx);
+                        for fi in 0..size(&(*ciRef).types) { if fi < size(&(*ciRef).types) && typeMayHaveUserDrop(st, get((*ciRef).types, fi), depth +| 1) { return true; }; };
+                    };
+                };
+            };
+        };
+        if size(&x.args) > 0 {
+            for a in &x.args {
+                if !isSize(st, a) && !isRegion(st, a) && typeMayHaveUserDrop(st, a, depth +| 1) { return true; };
+            };
+        };
+        return false;
+    };
+    return false;
+};
+
+// Emit a hidden terminating function `$const_init$<name>() -> ty [{ }] [{ affirm return = <val>; <extraEns> }] { return <expr>; }`
+// so `lib/validation/` formally re-proves every compile-time evaluated constant (zero TCB expansion).
+fn emitConstInitFn(st: St, initName: String, cty: Int, exprNode: Int, exprTypes: &List<Int>, cv: &ConstVal, extraEnsIds: &List<Int>) -> St ~ {
+    dP4v4 = emitName(&mut st, clone(initName));
+    fnNameNode = st.nid;
+    noNames = [];
+    dP4v5 = emitNames(&mut st, &noNames);
+    emptyNames = st.nid;
+    noTys = [];
+    dP4v6 = emitTypes(&mut st, &noTys);
+    emptyTys = st.nid;
+    dP4v7 = emitType(&mut st, cty);
+    retTyNode = st.nid;
+    dEm9 = emitIn(&mut st, AstNode::Signature { value: AstSignature { ts: emptyTys, ret: retTyNode, ss: emptyNames, ps: emptyNames, ws: emptyNames, fs: emptyNames } });
+    sigNode = st.nid;
+    noIns = [];
+    dP4v8 = emitValidations(&mut st, &noIns);
+    emptyIns = st.nid;
+    noProofs = [];
+    dP4v9 = emitProofs(&mut st, &noProofs);
+    emptyExports = st.nid;
+    ensIds = [];
+    st = emitConstValProof(st, cv);
+    valProof = st.nid;
+    if valProof >= 0 {
+        dP4v10 = emitName(&mut st, String::fromStr("return"));
+        retTerm = st.nid;
+        dEm9 = emitIn(&mut st, AstNode::Proof { value: AstProof::ATerm { n: retTerm } });
+        retProof = st.nid;
+        dEm9 = emitIn(&mut st, AstNode::Builtin { value: AstBuiltin::Rel { r: AstRel::Eq } });
+        relB = st.nid;
+        dEm9 = emitIn(&mut st, AstNode::Body { value: AstBody::BuiltinFunct { b: relB } });
+        relBody = st.nid;
+        pnames = [String::fromStr("a"), String::fromStr("b")];
+        dP4v11 = emitNames(&mut st, &pnames);
+        relPs = st.nid;
+        dP4v12 = emitValidations(&mut st, &noIns);
+        relIns = st.nid;
+        dP4v13 = emitValidations(&mut st, &noIns);
+        relOuts = st.nid;
+        dP4v14 = emitProofs(&mut st, &noProofs);
+        relExports = st.nid;
+        dEm9 = emitIn(&mut st, AstNode::Value { value: AstValue::VFunct { ps: relPs, ins: relIns, outs: relOuts, body: relBody, exports: relExports } });
+        ndEm9 = AstNode::Proof { value: AstProof::CTerm { v: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
+        relHead = st.nid;
+        pargs = [retProof, valProof];
+        dP4v15 = emitProofs(&mut st, &pargs);
+        ndEm9 = AstNode::Proof { value: AstProof::FApp { f: relHead, xs: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
+        ndEm9 = AstNode::Validation { value: AstValidation::ProofAssert { p: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
+        ensIds.push(st.nid);
+    };
+    for eid in extraEnsIds { ensIds.push(eid); };
+    dP4v16 = emitValidations(&mut st, &ensIds);
+    outsNode = st.nid;
+    dEm9 = emitIn(&mut st, AstNode::OptTermination { value: AstOptTermination::NoTermination });
+    noTerm = st.nid;
+    dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::Return { e: exprNode } });
+    retStmt = st.nid;
+    bodyStmts = [retStmt];
+    dP4v17 = emitStatements(&mut st, &bodyStmts);
+    bodyNode = st.nid;
+    dEm9 = emitIn(&mut st, AstNode::Body { value: AstBody::NativeFunct { sig: sigNode, term: noTerm, stmts: bodyNode } });
+    bodyRef = st.nid;
+    dEm9 = emitIn(&mut st, AstNode::Value { value: AstValue::VFunct { ps: emptyNames, ins: emptyIns, outs: outsNode, body: bodyRef, exports: emptyExports } });
+    pr4a18 = st.nid; dP4v19 = emitVal(&mut st, pr4a18);
+    fnExpr = st.nid;
+    dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::Assign { n: fnNameNode, e: fnExpr } });
+    assignNode = st.nid;
+    st = fnTy(st, [], cty);
+    fnTyId = st.ty;
+    st.fns.insert(initName, fnTyId);
+    allTypes = [];
+    for t in exprTypes { allTypes.push(t); };
+    st.nid = assignNode; stu28 = TE { node: assignNode, types: allTypes }; st.te = stu28;
+    return st;
+};
+fn checkConstDefItem(st: St, top: Bool, n: Int, tyNode: Int, eNode: Int, isPub: Bool) -> St ~ {
+    if !top { return fail(st, String::fromStr("Type error: const declarations are only allowed at the top level or in an impl")); };
+    cname = nameText(&st.nodes, n);
+    if HashMap::contains(&st.consts, &cname) {
+        return typeErrorSStr(st, catStrS("const ", cname), " is already defined");
+    };
+    if indexIn(&st.constEvalStack, &cname) >= 0 {
+        return typeErrorStrS(st, "cycle while evaluating const ", cname);
+    };
+    st.constEvalStack.push(clone(cname));
+    tyC = codecTypeAt(&st.nodes, tyNode);
+    cty = fromCodec(&mut st, &tyC);
+    st = checkType(st, cty);
+    if st.status != 0 { return st; };
+    st = normalizeTy(st, cty);
+    if st.status != 0 { return st; };
+    cty = st.ty;
+    if kindOf(&st, cty) = TyKind::Ref || kindOf(&st, cty) = TyKind::MutRef {
+        return typeErrorSStr(st, catStrS("const ", cname), ": borrowed reference types are not allowed in const");
+    };
+    st = inferExpected(st, String::fromStr("const initializer"), cty, eNode, false);
+    if st.status != 0 { return st; };
+    texpr = takeTE(&mut st);
+    ev = evalConstExpr(&st, texpr.node);
+    if !ev.ok {
+        return typeErrorCat(st, catStrS("const ", cname), catStrS(": ", ev.err));
+    };
+    st = emitConstValExpr(st, &ev.val);
+    if st.status != 0 { return st; };
+    valNode = st.nid;
+    hasI = ev.val is ConstVal::CVInt;
+    iv = if ev.val is ConstVal::CVInt { (ev.val as ConstVal::CVInt).v } else { 0 };
+    st.consts.insert(clone(cname), ConstInfo { ty: cty, tyNode: tyNode, valNode: valNode, hasInt: hasI, intVal: iv, isPub: isPub });
+    if hasI && iv >= 0 { st.hasProjections = true; };
+    if size(&st.constEvalStack) > 0 { st.constEvalStack.pop(); };
+    initName = catStrS("$const_init$", cname);
+    noEns = [];
+    st = emitConstInitFn(st, initName, cty, texpr.node, &texpr.types, &ev.val, &noEns);
+    p9v6 = [st.nid]; st.outs = p9v6;
+    return st;
+};
+fn checkConstFnDefItem(st: St, n: Int) -> St ~ {
+    fname = nameText(&st.nodes, n);
+    if !HashMap::contains(&st.fns, &fname) && !HashMap::contains(&st.templates, &fname) {
+        return typeErrorSStr(st, catStrS("const fn ", fname), " has no matching function definition");
+    };
+    if HashMap::contains(&st.fns, &fname) {
+        ft = HashMap::lookup(&st.fns, &fname, 0 - 1);
+        fx = tyAt(&st, resolve(&st, ft));
+        if fx.kind = TyKind::Fn {
+            i = 0;
+            while i < size(&fx.args) - 1 [{ affirm i >= 0; }] shrinks size(fx.args) - i {
+                if kindOf(&st, get(&fx.args, i)) = TyKind::MutRef {
+                    return typeErrorSStr(st, catStrS("const fn ", fname), " cannot take &mut parameters");
+                };
+                i = i + 1;
+            };
+        };
+    };
+    if !HashMap::contains(&st.constFnDefs, &fname) && !HashMap::contains(&st.templates, &fname) {
+        return typeErrorSStr(st, catStrS("const fn ", fname), " must terminate; remove ~");
+    };
+    st.constFns.insert(fname);
+    stu29 = []; st.outs = stu29; stu30 = TE { node: 0 - 1, types: [] }; st.te = stu30;
+    return st;
+};
+
+// The value of a function definition, x = fn ...: the VFunct record with a native body (or -1)
+fn functionValue(st: &St, e: Int) -> Int ~ {
+    ex = exprOf(st, e);
+    if !(ex is AstExpression::Val) { return 0 - 1; };
+    v = (ex as AstExpression::Val).v;
+    node = nodeIn(&st.nodes, v);
+    if !(node is AstNode::Value) { return 0 - 1; };
+    value = (node as AstNode::Value).value;
+    if !(value is AstValue::VFunct) { return 0 - 1; };
+    body = nodeIn(&st.nodes, (value as AstValue::VFunct).body);
+    if body is AstNode::Body && (body as AstNode::Body).value is AstBody::NativeFunct { return v; };
+    return 0 - 1;
+};
+
+// The type of a function of a signature
+fn fnTypeOf(st: St, fs: &FnSig) -> St ~ {
+    st = fnTy(st, clone(fs.ptys), fs.rty);
+    if size(fs.sizes) = 0 && size(fs.types) = 0 { return st; };
+    tyAt9 = Ty { kind: TyKind::Forall, name: String::new(), args: [st.ty], n: 0, flag: false, sizes: clone(fs.sizes), types: clone(fs.types) }; dAt9 = addTyIn(&mut st, tyAt9);
+    return st;
+};
+
+// Elaborate a function signature with unannotated container regions defaulting to System
+// (used for async fn whose generated Future/State structs are not region-parameterized).
+fn fnSigOfSystemRegion(st: &mut St, ps: Int, sigNode: Int) -> FnSig writes(st) ~ {
+    outerReg = st.currentRegion;
+    if outerReg < 0 {
+        p9v25 = rSystemIn(st); st.currentRegion = p9v25;
+    };
+    fs = fnSigOf(st, ps, sigNode);
+    st.currentRegion = outerReg;
+    return fs;
+};
+
+// The parameters and signature of a function value, with its types made in the arena
+fn fnSigOf(st: &mut St, ps: Int, sigNode: Int) -> FnSig writes(st) ~ {
+    sig = signatureOf(&st.nodes, sigNode);
+    sizes = namesText(&st.nodes, sig.ss);
+    allocProto = protocolStr(st, "Allocator");
+    hasAlloc = !st.implicitRegions.isEmpty() || !allocProto.isEmpty();
+    addCtx = !st.inTrait && st.currentRegion < 0 && hasAlloc;
+    outerSigReg = st.currentRegion;
+    pushedCtx = false;
+    if addCtx {
+        firstReg = String::new();
+        for s in &sizes { if isRegionParamName(s) && size(firstReg.bytes) = 0 { firstReg = regionParamBase(s); }; };
+        if size(firstReg.bytes) > 0 {
+            p9v26 = rParamIn(st, firstReg); st.currentRegion = p9v26;
+        } else {
+            p9v27 = rParamIn(st, String::fromStr("ctx")); st.currentRegion = p9v27;
+            sizes.push(String::fromStr("@ctx"));
+            pushedCtx = true;
+        };
+    };
+    outerSigRegScope = clone(st.regionScope);
+    outerSigSizeLen = size(&st.sizeScope);
+    for s in &sizes {
+        if isRegionParamName(s) {
+            rb = regionParamBase(s);
+            if indexIn(&st.regionScope, &rb) < 0 { st.regionScope.push(rb); };
+        } else if !isLifetimeParamName(s) && !isInterfaceParamName(s) {
+            if indexIn(&st.sizeScope, s) < 0 { st.sizeScope.push(clone(s)); };
+        };
+    };
+    tycs = codecTypesAt(&st.nodes, sig.ts);
+    ptys = fromCodecs(st, &tycs);
+    tyc = codecTypeAt(&st.nodes, sig.ret);
+    retTy = fromCodec(st, &tyc);
+    st.currentRegion = outerSigReg; st.regionScope = outerSigRegScope;
+    dTrSig = truncateSizeScope(st, outerSigSizeLen);
+    if pushedCtx {
+        ctxNm = String::fromStr("ctx");
+        usesCtx = tyMentionsNamedRegion(st, retTy, &ctxNm);
+        for pty in &ptys { if tyMentionsNamedRegion(st, pty, &ctxNm) { usesCtx = true; }; };
+        if !usesCtx && size(&sizes) > 0 {
+            dropped = sizes.pop();
+        };
+    };
+    return FnSig { params: namesText(&st.nodes, ps), ptys: ptys, rty: retTy, sizes: sizes, types: namesText(&st.nodes, sig.ps), writes: namesText(&st.nodes, sig.ws), froms: namesText(&st.nodes, sig.fs) };
+};
+
+// Whether a non-reference return type carries a non-'static lifetime parameter and can carry transitive loans (`from(...)`)
+fn isLoanCarryingHandleTy(st: &St, t: Int) -> Bool ~ {
+    r = resolve(st, t);
+    x = tyAt(st, r);
+    if x.kind = TyKind::Named {
+        for i in 0..size(&x.args) {
+            if i < size(&x.args) {
+                a = resolve(st, get(&x.args, i));
+                if isLifetime(st, a) && kindOf(st, a) != TyKind::LifetimeStatic {
+                    return true;
+                };
+            };
+        };
+    };
+    return false;
+};
+
+// The parameters a reference result is from (refResultFrom): st.names
+fn collectTyParamNamesIn(st: &St, t: Int, inProj: Bool, out: List<String>, depth: Int) -> List<String> ~ {
+    if depth > 48 { return out; };
+    r = resolve(st, t);
+    x = tyAt(st, r);
+    if x.kind = TyKind::Param {
+        if inProj && indexIn(&out, &x.name) < 0 { out.push(clone(x.name)); };
+        return out;
+    };
+    if x.kind = TyKind::Proj {
+        for a in &x.args { out = collectTyParamNamesIn(st, a, true, out, depth + 1); };
+        return out;
+    };
+    for a in &x.args { out = collectTyParamNamesIn(st, a, inProj, out, depth + 1); };
+    return out;
+};
+fn tyMentionsAnyParam(st: &St, t: Int, names: &List<String>, depth: Int) -> Bool ~ {
+    if depth > 48 || size(names) = 0 { return false; };
+    r = resolve(st, t);
+    x = tyAt(st, r);
+    if x.kind = TyKind::Param && indexIn(names, &x.name) >= 0 { return true; };
+    for a in &x.args { if tyMentionsAnyParam(st, a, names, depth +| 1) { return true; }; };
+    return false;
+};
+fn refResultFrom(st: St, name: &String, params: &List<String>, ptys: &List<Int>, rty: Int, froms: &List<String>) -> St ~ {
+    rk = kindOf(st, rty);
+    isRefResult = false;
+    if rk = TyKind::Ref || rk = TyKind::MutRef {
+        st = checkType(st, argAt(st, rty, 0));
+        isRefResult = !(rk = TyKind::Ref && isStaticRefTy(&st, rty));
+    } else {
+        st = holdsRef(st, rty);
+        isRefResult = st.ok;
+    };
+    if st.status != 0 { return st; };
+    rRes = resolve(&st, rty);
+    isHiddenAsyncProj = rRes >= 0 && rRes < size(&st.tys) && (*(&get(st.tys, rRes))).kind = TyKind::Proj && isHiddenAsyncAssocName(&(*(&get(st.tys, rRes))).name);
+    loanHandle = !isRefResult && (isLoanCarryingHandleTy(&st, rty) || isHiddenAsyncProj);
+    from = [];
+    if !isRefResult && !loanHandle {
+        if size(froms) > 0 {
+            return typeErrorSStr(st, cat3S(name, " is written from ", joinWith(froms, ", ")), ", but its result is not a reference");
+        };
+    } else if loanHandle {
+        if size(froms) > 0 {
+            for p in froms {
+                at = indexIn(params, p);
+                ok = false;
+                if at >= 0 && at < size(ptys) {
+                    pt = get(ptys, at);
+                    pk = kindOf(st, pt);
+                    pRes = resolve(&st, pt);
+                    ptHiddenAsyncProj = pRes >= 0 && pRes < size(&st.tys) && (*(&get(st.tys, pRes))).kind = TyKind::Proj && isHiddenAsyncAssocName(&(*(&get(st.tys, pRes))).name);
+                    if pk = TyKind::Ref || pk = TyKind::MutRef || pk = TyKind::Param || isLoanCarryingHandleTy(&st, pt) || ptHiddenAsyncProj {
+                        ok = true;
+                    } else {
+                        st = mayHoldRef(st, pt);
+                        if st.status != 0 { return st; };
+                        ok = st.ok;
+                    };
+                };
+                if !ok { return typeErrorSStr(st, cat3S(name, " is written from ", p), ", which cannot carry a borrow"); };
+            };
+            from = clone(froms);
+        };
+    } else {
+        if size(froms) > 0 {
+            projParamsExp = collectTyParamNamesIn(&st, rty, false, [], 0);
+            for p in froms {
+                at = indexIn(params, p);
+                ok = false;
+                if at >= 0 && at < size(ptys) {
+                    pt = get(ptys, at);
+                    pk = kindOf(st, pt);
+                    if (pk = TyKind::Ref && !isStaticRefTy(&st, pt)) || pk = TyKind::MutRef { ok = true; }
+                    else if size(&projParamsExp) > 0 && tyMentionsAnyParam(&st, pt, &projParamsExp, 0) { ok = true; }
+                    else { st = holdsRef(st, pt); if st.status != 0 { return st; }; ok = st.ok; };
+                };
+                if !ok { return typeErrorSStr(st, cat3S(name, " is written from ", p), ", which is not a reference parameter of it"); };
+            };
+            from = clone(froms);
+        } else {
+            retLts = collectLifetimesInTy(&st, rty, [], 0);
+            if size(&retLts) > 0 && !tyHasScopedLifetime(&st, rty, 0) {
+                projParams = collectTyParamNamesIn(&st, rty, false, [], 0);
+                matchedParams = [];
+                mi = 0;
+                while mi < size(params) && mi < size(ptys) [{ affirm mi >= 0; }] ~ {
+                    pt = get(ptys, mi);
+                    pk = kindOf(st, pt);
+                    isRefP = (pk = TyKind::Ref && !isStaticRefTy(&st, pt)) || pk = TyKind::MutRef;
+                    if !isRefP { st = holdsRef(st, pt); if st.status != 0 { return st; }; isRefP = st.ok; };
+                    if isRefP {
+                        pLts = collectLifetimesInTy(&st, pt, [], 0);
+                        carries = false;
+                        for pl in &pLts {
+                            for rl in &retLts {
+                                if pl = rl || lifetimeNameOutlives(&st, &pl, &rl) { carries = true; };
+                            };
+                        };
+                        if !carries && size(&projParams) > 0 && tyMentionsAnyParam(&st, pt, &projParams, 0) {
+                            carries = true;
+                        };
+                        if !carries && size(&st.activeBounds) > 0 {
+                            innerPt = if pk = TyKind::Ref || pk = TyKind::MutRef { resolve(&st, argAt(&st, pt, 0)) } else { resolve(&st, pt) };
+                            if kindOf(&st, innerPt) = TyKind::Param {
+                                tpNm = tyAt(&st, innerPt).name;
+                                for ab in &st.activeBounds {
+                                    if ab.p = tpNm {
+                                        for abArg in &ab.ts {
+                                            abLts = collectLifetimesInTy(&st, abArg, [], 0);
+                                            for abl in &abLts {
+                                                for rl in &retLts {
+                                                    if abl = rl || lifetimeNameOutlives(&st, &abl, &rl) { carries = true; };
+                                                };
+                                            };
+                                        };
+                                    };
+                                };
+                            };
+                        };
+                        if !carries && st.inTrait && get(params, mi).eqStr("self") {
+                            tpIdx = st.traitParams.lookupIndex(&st.currentTrait);
+                            if tpIdx >= 0 {
+                                tps = st.traitParams.valueRefAt(tpIdx);
+                                for rl in &retLts {
+                                    if indexIn(tps, &rl) >= 0 { carries = true; };
+                                };
+                            };
+                        };
+                        if carries { matchedParams.push(clone(get(params, mi))); };
+                    } else if size(&projParams) > 0 && tyMentionsAnyParam(&st, pt, &projParams, 0) {
+                        matchedParams.push(clone(get(params, mi)));
+                    };
+                    mi = mi + 1;
+                };
+                if size(&matchedParams) = 0 {
+                    return typeError3S(st, name, " returns named lifetime ", catSStr(joinWith(&retLts, ", "), ", which is not carried by any parameter"));
+                };
+                from = matchedParams;
+            } else {
+                refParams = [];
+                i = 0;
+                while i < size(params) && i < size(ptys) [{ affirm i >= 0; }] ~ {
+                    pt = get(ptys, i);
+                    pk = kindOf(st, pt);
+                    isRefParam = (pk = TyKind::Ref && !isStaticRefTy(&st, pt)) || pk = TyKind::MutRef;
+                    if !isRefParam { st = holdsRef(st, pt); if st.status != 0 { return st; }; isRefParam = st.ok; };
+                    if isRefParam { refParams.push(clone(get(params, i))); };
+                    i = i + 1;
+                };
+                if size(refParams) = 0 {
+                    return typeErrorSStr(st, name, " returns a reference, but no parameter of it is a reference for the result to be from: write the result as -> &T from <parameter>");
+                };
+                if size(refParams) > 1 {
+                    return typeErrorSStr(st, name, " returns a reference and has more than one reference parameter: say which the result is from, as in -> &T from (a, b)");
+                };
+                from = refParams;
+            };
+        };
+    };
+    st.names = from;
+    return st;
+};
+fn checkWriteTargets(st: St, name: &String, params: &List<String>, ptys: &List<Int>, writes: &List<String>) -> St ~ {
+    for w in writes {
+        root = clone(w);
+        field = String::new();
+        dot = indexOfByte(w, 46);
+        if dot >= 0 && dot < size(w.bytes) { root = w.slice(0, dot); field = w.slice(dot + 1, size(w.bytes)); };
+        at = indexIn(params, &root);
+        isMutRefP = at >= 0 && at < size(ptys) && kindOf(st, get(ptys, at)) = TyKind::MutRef;
+        isDynMutP = at >= 0 && at < size(ptys) && isDynRefMutTy(&st, get(ptys, at));
+        if !isMutRefP && !isDynMutP {
+            return typeErrorSStr(st, cat3S(catStrS("writes(", w), ") in ", name), " does not name an update parameter (&mut T or DynRefMut<I>) of the function");
+        };
+        if dot >= 0 {
+            if isDynMutP {
+                return typeErrorSStr(st, cat3S(catStrS("writes(", w), ") in ", name), " cannot name a field of DynRefMut");
+            };
+            if at >= 0 && at < size(ptys) {
+                st = readField(st, String::new(), &field, argAt(st, get(ptys, at), 0));
+                if st.status != 0 { return st; };
+                pr4a47 = st.ty; dP4v48 = zonk(&mut st, pr4a47);
+            };
+        };
+    };
+    return st;
+};
+fn bindOldParams(st: St, params: &List<String>, ptys: &List<Int>) -> St ~ {
+    oldMap = HashMap::new();
+    i = 0;
+    while i < size(params) && i < size(ptys) [{ affirm i >= 0; }] ~ {
+        if kindOf(st, get(ptys, i)) = TyKind::MutRef {
+            oldMap.insert(clone(get(params, i)), unrefOf(st, get(ptys, i)));
+        } else if isDynRefMutTy(&st, get(ptys, i)) {
+            oldMap.insert(clone(get(params, i)), get(ptys, i));
+        };
+        i = i + 1;
+    };
+    st.contractParams.old = oldMap;
+    return st;
+};
+fn proofExpression(st: &St, e: Int) -> Bool ~ {
+    ex = exprOf(st, e);
+    if ex is AstExpression::IfExpr || ex is AstExpression::BlockExpr || ex is AstExpression::MatchExpr || ex is AstExpression::IfLetExpr || ex is AstExpression::MatchPlanExpr { return false; };
+    if ex is AstExpression::Ascribed { return proofExpression(st, (ex as AstExpression::Ascribed).e); };
+    if ex is AstExpression::Rebind { return proofExpression(st, (ex as AstExpression::Rebind).e); };
+    if ex is AstExpression::F {
+        a = ex as AstExpression::F;
+        if !proofExpression(st, a.f) { return false; };
+        for x in listItems(&st.nodes, a.xs) { if !proofExpression(st, x) { return false; }; };
+    };
+    if ex is AstExpression::TupleLit {
+        for x in listItems(&st.nodes, (ex as AstExpression::TupleLit).xs) { if !proofExpression(st, x) { return false; }; };
+    };
+    if ex is AstExpression::TupleIndex {
+        return proofExpression(st, (ex as AstExpression::TupleIndex).target);
+    };
+    if ex is AstExpression::Range {
+        rg = ex as AstExpression::Range;
+        return proofExpression(st, rg.start) && proofExpression(st, rg.end);
+    };
+    return true;
+};
+fn containsListMutation(st: &St, e: Int) -> Bool ~ {
+    ex = exprOf(st, e);
+    if ex is AstExpression::Ascribed { return containsListMutation(st, (ex as AstExpression::Ascribed).e); };
+    if ex is AstExpression::Rebind { return containsListMutation(st, (ex as AstExpression::Rebind).e); };
+    if ex is AstExpression::TupleLit {
+        for arg in listItems(&st.nodes, (ex as AstExpression::TupleLit).xs) { if containsListMutation(st, arg) { return true; }; };
+        return false;
+    };
+    if ex is AstExpression::TupleIndex { return containsListMutation(st, (ex as AstExpression::TupleIndex).target); };
+    if ex is AstExpression::Range { rg = ex as AstExpression::Range; return containsListMutation(st, rg.start) || containsListMutation(st, rg.end); };
+    if !(ex is AstExpression::F) { return false; };
+    call = ex as AstExpression::F;
+    hp = builtinPrimAt(st, builtinHead(st, call.f));
+    if (hp is Option::Some && isMutatingAstPrim((hp as Option::Some).value)) || containsListMutation(st, call.f) { return true; };
+    for arg in listItems(&st.nodes, call.xs) { if containsListMutation(st, arg) { return true; }; };
+    return false;
+};
+
+// What shrinks is an Int, which counts down to 0, or a struct or enum value, which loses a field at a time (resolveTermination)
+fn resolveTermination(st: St, t: Int) -> St ~ {
+    node = nodeIn(&st.nodes, t);
+    if !(node is AstNode::OptTermination) { st.nid = t; return st; };
+    ot = (node as AstNode::OptTermination).value;
+    if !(ot is AstOptTermination::SomeTermination) { st.nid = t; return st; };
+    termNode = nodeIn(&st.nodes, (ot as AstOptTermination::SomeTermination).t);
+    if !(termNode is AstNode::Termination) { st.nid = t; return st; };
+    term = (termNode as AstNode::Termination).value;
+    if !(term is AstTermination::Shrinks) { st.nid = t; return st; };
+    variant = (term as AstTermination::Shrinks).e;
+    if !proofExpression(st, variant) { return typeErrorStr(st, "a termination measure cannot contain expression control flow"); };
+    st = inferExpr(st, variant);
+    if st.status != 0 { return st; };
+    if containsListMutation(&st, st.te.node) { return typeErrorStr(st, "a mutable List operation cannot be used in a shrinks clause"); };
+    teD = takeTE(&mut st);
+    st = derefExpr(st, teD);
+    if st.status != 0 { return st; };
+    v0 = takeTE(&mut st);
+    dP4v49 = zonk(&mut st, head(&v0.types));
+    ty = st.ty;
+    k = kindOf(st, ty);
+    if k = TyKind::Int {
+        dEm9 = emitIn(&mut st, AstNode::Termination { value: AstTermination::Counting { e: v0.node } });
+    } else {
+        if k = TyKind::Named || k = TyKind::Variant {
+            dEm9 = emitIn(&mut st, AstNode::Termination { value: AstTermination::Parts { e: v0.node } });
+        } else {
+            return typeError(st, catStrS("shrinks needs an Int, an enum or a struct, got ", render(st, ty)));
+        };
+    };
+    ndEm9 = AstNode::OptTermination { value: AstOptTermination::SomeTermination { t: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
+    return st;
+};
+fn checkValidations(st: St, vs: Int) -> St ~ {
+    savedIgn = st.ignoreRegions;
+    st.ignoreRegions = true;
+    out = [];
+    for v in listItems(&st.nodes, vs) {
+        st = checkValidation(st, v);
+        if st.status != 0 { st.ignoreRegions = savedIgn; return st; };
+        out.push(st.nid);
+    };
+    st.ignoreRegions = savedIgn;
+    dP4v50 = emitValidations(&mut st, &out);
+    return st;
+};
+
+// The invariant of a struct is written with the names of its fields (checkInvariant); st.nid the checked invariant
+fn checkInvariant(st: St, names: &List<String>, types: &List<Int>, vs: Int) -> St ~ {
+    if size(listItems(&st.nodes, vs)) = 0 { st.nid = vs; return st; };
+    scope = oneScope();
+    i = 0;
+    while i < size(names) && i < size(types) [{ affirm i >= 0; }] ~ {
+        scope = bindIn(scope, &get(names, i), get(types, i));
+        i = i + 1;
+    };
+    outerScopes = mem::replace(&mut st.scopes, scope);
+    if validationsUseLiveRef(&st, vs) {
+        st.scopes = outerScopes;
+        return typeErrorStr(st, "affirm live(...) is only allowed as a statement in a function body, not in loop invariants");
+    };
+    st = checkValidations(st, vs);
+    st.scopes = outerScopes;
+    return st;
+};
+fn validationOf(st: &St, v: Int) -> AstValidation ~ {
+    node = nodeIn(&st.nodes, v);
+    if node is AstNode::Validation { return clone((node as AstNode::Validation).value); };
+    return AstValidation::Assume { p: 0 - 1 };
+};
+
+fn proofLifetimeOpName(nodes: &List<AstNode>, p: Int) -> String ~ {
+    nd = nodeIn(nodes, p);
+    if !(nd is AstNode::Proof) { return String::new(); };
+    pv = (nd as AstNode::Proof).value;
+    if !(pv is AstProof::FApp) { return String::new(); };
+    fnNd = nodeIn(nodes, (pv as AstProof::FApp).f);
+    if !(fnNd is AstNode::Proof) { return String::new(); };
+    fpv = (fnNd as AstNode::Proof).value;
+    if !(fpv is AstProof::ATerm) { return String::new(); };
+    return nameText(nodes, (fpv as AstProof::ATerm).n);
+};
+fn proofStringArgsOf(nodes: &List<AstNode>, p: Int) -> List<String> ~ {
+    let out: List<String> = [];
+    nd = nodeIn(nodes, p);
+    if !(nd is AstNode::Proof) { return out; };
+    pv = (nd as AstNode::Proof).value;
+    if !(pv is AstProof::FApp) { return out; };
+    for argId in listItems(nodes, (pv as AstProof::FApp).xs) {
+        an = nodeIn(nodes, argId);
+        if an is AstNode::Proof {
+            apv = (an as AstNode::Proof).value;
+            if apv is AstProof::StringLit { out.push(nameText(nodes, (apv as AstProof::StringLit).v)); }
+            else if apv is AstProof::ATerm { out.push(nameText(nodes, (apv as AstProof::ATerm).n)); };
+        };
+    };
+    return out;
+};
+fn exprUsesLifetimeRebind(nodes: &List<AstNode>, e: Int) -> Bool ~ {
+    nd = nodeIn(nodes, e);
+    if !(nd is AstNode::Expression) { return false; };
+    ex = (nd as AstNode::Expression).value;
+    if ex is AstExpression::Rebind { return true; };
+    if ex is AstExpression::Ascribed { return exprUsesLifetimeRebind(nodes, (ex as AstExpression::Ascribed).e); };
+    if ex is AstExpression::IfExpr {
+        a = ex as AstExpression::IfExpr;
+        return exprUsesLifetimeRebind(nodes, a.c) || exprUsesLifetimeRebind(nodes, a.a) || exprUsesLifetimeRebind(nodes, a.b);
+    };
+    if ex is AstExpression::BlockExpr {
+        a = ex as AstExpression::BlockExpr;
+        blkXs = listItems(nodes, a.xs);
+        return stmtsUseLifetimeRebind(nodes, &blkXs) || exprUsesLifetimeRebind(nodes, a.e);
+    };
+    if ex is AstExpression::F {
+        a = ex as AstExpression::F;
+        if exprUsesLifetimeRebind(nodes, a.f) { return true; };
+        for x in listItems(nodes, a.xs) { if exprUsesLifetimeRebind(nodes, x) { return true; }; };
+        return false;
+    };
+    if ex is AstExpression::MethodCall {
+        a = ex as AstExpression::MethodCall;
+        if exprUsesLifetimeRebind(nodes, a.target) { return true; };
+        for x in listItems(nodes, a.args) { if exprUsesLifetimeRebind(nodes, x) { return true; }; };
+        return false;
+    };
+    if ex is AstExpression::TupleLit {
+        for x in listItems(nodes, (ex as AstExpression::TupleLit).xs) { if exprUsesLifetimeRebind(nodes, x) { return true; }; };
+        return false;
+    };
+    if ex is AstExpression::TupleIndex { return exprUsesLifetimeRebind(nodes, (ex as AstExpression::TupleIndex).target); };
+    if ex is AstExpression::Range { rg = ex as AstExpression::Range; return exprUsesLifetimeRebind(nodes, rg.start) || exprUsesLifetimeRebind(nodes, rg.end); };
+    if ex is AstExpression::MatchExpr {
+        m = ex as AstExpression::MatchExpr;
+        if exprUsesLifetimeRebind(nodes, m.subject) { return true; };
+        for arm in flatArms(nodes, m.arms) {
+            if exprUsesLifetimeRebind(nodes, arm.body) { return true; };
+        };
+        return false;
+    };
+    if ex is AstExpression::IfLetExpr {
+        il = ex as AstExpression::IfLetExpr;
+        if exprUsesLifetimeRebind(nodes, il.subject) || exprUsesLifetimeRebind(nodes, il.no) { return true; };
+        for arm in flatArms(nodes, il.arm) {
+            if exprUsesLifetimeRebind(nodes, arm.body) { return true; };
+        };
+        return false;
+    };
+    if ex is AstExpression::MatchPlanExpr {
+        mp = ex as AstExpression::MatchPlanExpr;
+        mpSetup = listItems(nodes, mp.setup);
+        if stmtsUseLifetimeRebind(nodes, &mpSetup) || decisionPlanUsesLifetimeRebind(nodes, mp.plan) { return true; };
+        for x in listItems(nodes, mp.arms) { if exprUsesLifetimeRebind(nodes, x) { return true; }; };
+        return false;
+    };
+    return false;
+};
+// Checked pattern plans keep binds and case tests in the decision chain, outside setup and arms.
+fn decisionPlanUsesLifetimeRebind(nodes: &List<AstNode>, start: Int) -> Bool ~ {
+    cur = start;
+    while cur >= 0 && cur < size(nodes) [{}] ~ {
+        nd = &get(*nodes, cur);
+        if (*nd) is AstNode::DecisionBind {
+            db = &((*nd) as AstNode::DecisionBind);
+            bindStmt = [(*db).stmt];
+            if stmtsUseLifetimeRebind(nodes, &bindStmt) { return true; };
+            cur = (*db).tail;
+        } else if (*nd) is AstNode::DecisionSwitch {
+            ds = &((*nd) as AstNode::DecisionSwitch);
+            if decisionCasesUseLifetimeRebind(nodes, (*ds).cases) { return true; };
+            cur = (*ds).tail;
+        } else {
+            return false;
+        };
+    };
+    return false;
+};
+fn decisionCasesUseLifetimeRebind(nodes: &List<AstNode>, start: Int) -> Bool ~ {
+    cur = start;
+    while cur >= 0 && cur < size(nodes) [{}] ~ {
+        nd = &get(*nodes, cur);
+        if !((*nd) is AstNode::DecisionCase) { return false; };
+        dc = &((*nd) as AstNode::DecisionCase);
+        if exprUsesLifetimeRebind(nodes, (*dc).test) { return true; };
+        cur = (*dc).tail;
+    };
+    return false;
+};
+struct SlotExpandRes { pub ok: Bool, pub slots: List<String> };
+impl Clone for SlotExpandRes { };
+
+fn tyHasAnyLifetime(st: &St, t0: Int, depth: Int) -> Bool ~ {
+    if depth > 16 || t0 < 0 { return true; };
+    r = resolve(st, t0);
+    x = tyAt(st, r);
+    if x.kind = TyKind::Ref || x.kind = TyKind::MutRef || isLifetimeKind(x.kind) { return true; };
+    if x.kind = TyKind::Int || x.kind = TyKind::Byte || x.kind = TyKind::Bool || x.kind = TyKind::Word || x.kind = TyKind::Addr || x.kind = TyKind::Float || isNonTypeKind(x.kind) { return false; };
+    for a in &x.args {
+        if tyHasAnyLifetime(st, a, depth +| 1) { return true; };
+    };
+    return false;
+};
+struct InsOutlivesRes {
+    pub ltReqs: List<String>,
+    pub tyReqs: List<String>
+};
+impl Clone for InsOutlivesRes { };
+
+fn extractInsOutlives(nodes: &List<AstNode>, vListId: Int) -> InsOutlivesRes ~ {
+    let ltReqs: List<String> = [];
+    let tyReqs: List<String> = [];
+    if vListId < 0 { return InsOutlivesRes { ltReqs: ltReqs, tyReqs: tyReqs }; };
+    for vid in listItems(nodes, vListId) {
+        vn = nodeIn(nodes, vid);
+        if vn is AstNode::Validation {
+            vv = (vn as AstNode::Validation).value;
+            if vv is AstValidation::ProofAssert {
+                pId = (vv as AstValidation::ProofAssert).p;
+                op = proofLifetimeOpName(nodes, pId);
+                if op.eqStr("$outlives") {
+                    args = proofStringArgsOf(nodes, pId);
+                    if size(&args) = 2 {
+                        ltReqs.push(clone(get(&args, 0)));
+                        ltReqs.push(clone(get(&args, 1)));
+                    };
+                } else if op.eqStr("$ty_outlives") {
+                    argsT = proofStringArgsOf(nodes, pId);
+                    if size(&argsT) = 2 {
+                        tyReqs.push(clone(get(&argsT, 0)));
+                        tyReqs.push(clone(get(&argsT, 1)));
+                    };
+                };
+            };
+        };
+    };
+    return InsOutlivesRes { ltReqs: ltReqs, tyReqs: tyReqs };
+};
+
+fn expandPhysicalRefSlotsTopMut(st: &St, t0: Int) -> SlotExpandRes ~ {
+    if t0 < 0 { return SlotExpandRes { ok: false, slots: [] }; };
+    r = resolve(st, t0);
+    x = tyAt(st, r);
+    if x.kind = TyKind::MutRef && size(&x.args) >= 1 {
+        rl = refLifetimeOf(st, r);
+        ltStr = if rl >= 0 { lifetimeText(st, rl, true) } else { String::fromStr("'_") };
+        innerR = resolve(st, nth(&x.args, 0));
+        ix = tyAt(st, innerR);
+        if ix.kind = TyKind::Ref || ix.kind = TyKind::MutRef || ix.kind = TyKind::Forall || ix.kind = TyKind::Fn || ix.kind = TyKind::Closure {
+            return SlotExpandRes { ok: false, slots: [] };
+        };
+        if tyHasAnyLifetime(st, innerR, 0) {
+            return SlotExpandRes { ok: false, slots: [] };
+        };
+        return SlotExpandRes { ok: true, slots: [ltStr] };
+    };
+    return expandPhysicalRefSlots(st, t0, [], 0);
+};
+
+// Canonical physical field-order expansion of reference/lifetime slots for a type.
+// Shared between `$lt_param_idx` and `$rebind_lt` so slot indices match `makedata`/`readfield` 1-to-1.
+// `mir::encode::lifetimes::countTypeRefSlots` walks the same shapes with the same depth and fails closed
+// at the same places: nested `&mut`, fns, lifetime-carrying tuples/arrays/containers/enums, other type
+// parameters, undeclared named types, or more than `physicalRefSlotLimit()` slots.
+fn expandPhysicalRefSlots(st: &St, t0: Int, accIn: List<String>, depth: Int) -> SlotExpandRes ~ {
+    acc = accIn;
+    slotLimit = physicalRefSlotLimit();
+    if depth > physicalRefSlotDepthLimit() || t0 < 0 { return SlotExpandRes { ok: false, slots: acc }; };
+    r = resolve(st, t0);
+    x = tyAt(st, r);
+    match x.kind {
+        TyKind::Int | TyKind::Byte | TyKind::Bool | TyKind::Word | TyKind::Addr | TyKind::Float
+        | TyKind::SizeConst | TyKind::SizeParam | TyKind::SizeVar | TyKind::SizeAssoc
+        | TyKind::RegionSystem | TyKind::RegionParam | TyKind::RegionLocal | TyKind::RegionVar | TyKind::RegionKind
+        | TyKind::LifetimeScoped | TyKind::LifetimeStatic | TyKind::LifetimeParam | TyKind::LifetimeVar
+        | TyKind::IfaceParam | TyKind::IfaceTrait | TyKind::IfaceVar => { return SlotExpandRes { ok: true, slots: acc }; },
+        TyKind::Ref => {
+            rl = refLifetimeOf(st, r);
+            acc.push(if rl >= 0 { lifetimeText(st, rl, true) } else { String::fromStr("'_") });
+            if size(&acc) > slotLimit { return SlotExpandRes { ok: false, slots: acc }; };
+            // Reject pointees that themselves carry lifetimes/refs (e.g., &'a RefBox<'b>, &'a Str<'b>)
+            // so inner lifetimes behind a reference cannot be silently ignored by `$rebind_lt`.
+            return SlotExpandRes { ok: refPointeeLifetimeFree(st, nth(&x.args, 0)), slots: acc };
+        },
+        TyKind::Tuple | TyKind::Array | TyKind::Block | TyKind::Uninit => {
+            return SlotExpandRes { ok: slotFreeTypeArgs(st, &x.args, depth), slots: acc };
+        },
+        TyKind::Param => { return SlotExpandRes { ok: paramOutlivesStatic(st, &x.name), slots: acc }; },
+        TyKind::Named => { },
+        _ => { return SlotExpandRes { ok: false, slots: acc }; },
+    };
+    if isListTy(st, r) || isBoxTy(st, r) {
+        return SlotExpandRes { ok: slotFreeTypeArgs(st, &x.args, depth), slots: acc };
+    };
+    rn = rawInstanceName(st, r);
+    tIdx = st.types.lookupIndex(&rn);
+    if tIdx < 0 { return SlotExpandRes { ok: false, slots: acc }; };
+    ctors = clone(*st.types.valueRefAt(tIdx));
+    isStructDecl = false;
+    if size(&ctors) = 1 { c0 = get(&ctors, 0); isStructDecl = c0 = rn; };
+    if !isStructDecl {
+        // Enum (any variant count): every variant field must hold no slot, or the type is not rebindable.
+        for vi in 0..size(&ctors) {
+            vName = get(&ctors, vi);
+            vIdx = st.ctors.lookupIndex(&vName);
+            if vIdx < 0 { return SlotExpandRes { ok: false, slots: acc }; };
+            vTys = clone((*st.ctors.valueRefAt(vIdx)).types);
+            for vt in &vTys {
+                vSub = expandPhysicalRefSlots(st, vt, [], depth +| 1);
+                if !vSub.ok || size(&vSub.slots) > 0 { return SlotExpandRes { ok: false, slots: acc }; };
+            };
+        };
+        return SlotExpandRes { ok: true, slots: acc };
+    };
+    cIdx = st.ctors.lookupIndex(&rn);
+    if cIdx < 0 { return SlotExpandRes { ok: false, slots: acc }; };
+    ctor = st.ctors.valueRefAt(cIdx);
+    if isModelSliceStruct(st, &x.name) {
+        // A validated `@model(slice)` view's only slot is its `blk: &'a Block<T>` field, read from the
+        // instance itself so the generic parameter order cannot pick the wrong lifetime.
+        for fi in 0..size(&(*ctor).names) {
+            if fi < size(&(*ctor).names) && fi < size(&(*ctor).types) && get(&(*ctor).names, fi).eqStr("blk") {
+                blkR = resolve(st, get(&(*ctor).types, fi));
+                if kindOf(st, blkR) != TyKind::Ref { return SlotExpandRes { ok: false, slots: acc }; };
+                blkLt = refLifetimeOf(st, blkR);
+                acc.push(if blkLt >= 0 { lifetimeText(st, blkLt, true) } else { String::fromStr("'_") });
+                blkX = tyAt(st, blkR);
+                blkOk = refPointeeLifetimeFree(st, nth(&blkX.args, 0));
+                return SlotExpandRes { ok: blkOk && size(&acc) <= slotLimit, slots: acc };
+            };
+        };
+        return SlotExpandRes { ok: false, slots: acc };
+    };
+    ftys = clone((*ctor).types);
+    for ft in &ftys {
+        sub = expandPhysicalRefSlots(st, ft, acc, depth +| 1);
+        if !sub.ok { return sub; };
+        acc = sub.slots;
+    };
+    return SlotExpandRes { ok: size(&acc) <= slotLimit, slots: acc };
+};
+// The pointee of a slot reference may carry no lifetime of its own (it would escape the rebind).
+fn refPointeeLifetimeFree(st: &St, pointee: Int) -> Bool ~ {
+    innerR = resolve(st, pointee);
+    ik = kindOf(st, innerR);
+    if ik = TyKind::Ref || ik = TyKind::MutRef || ik = TyKind::Forall || ik = TyKind::Fn || ik = TyKind::Closure { return false; };
+    return !tyHasAnyLifetime(st, innerR, 0);
+};
+// Tuple elements and container/array/block element types must hold no slot; size and region
+// arguments are skipped and a lifetime argument makes the container unmodelled.
+fn slotFreeTypeArgs(st: &St, args: &List<Int>, depth: Int) -> Bool ~ {
+    for a in args {
+        if isLifetime(st, a) { return false; };
+        if !isSize(st, a) && !isRegion(st, a) {
+            sub = expandPhysicalRefSlots(st, a, [], depth +| 1);
+            if !sub.ok || size(&sub.slots) > 0 { return false; };
+        };
+    };
+    return true;
+};
+// A type parameter holds no slot only when it outlives 'static (`T: NoRef` implies it); the frontend
+// emits that fact as `$ty_outlives T 'static`, which is what the encoder keys on.
+fn paramOutlivesStatic(st: &St, name: &String) -> Bool ~ {
+    for ab in &st.activeBounds {
+        if ab.p = *name && protocolIs(st, "NoRef", &ab.n) { return true; };
+    };
+    for tb in &st.typeOutlives {
+        tbx = tyAt(st, resolve(st, tb.ty));
+        if tbx.kind = TyKind::Param && tbx.name = *name && kindOf(st, resolve(st, tb.lt)) = TyKind::LifetimeStatic { return true; };
+    };
+    return false;
+};
+fn validationsUseLiveRef(st: &St, vs: Int) -> Bool ~ {
+    if vs < 0 { return false; };
+    for vid in listItems(&st.nodes, vs) {
+        vn = nodeIn(&st.nodes, vid);
+        if vn is AstNode::Validation {
+            vv = (vn as AstNode::Validation).value;
+            if vv is AstValidation::ProofAssert {
+                op = proofLifetimeOpName(&st.nodes, (vv as AstValidation::ProofAssert).p);
+                if op.eqStr("$live_ref") { return true; };
+                if op.eqStr("live") && !inScope(st, &op) && !HashMap::contains(&st.fns, &op) && !HashMap::contains(&st.templates, &op) && !HashSet::contains(&st.ghostFns, &op) {
+                    return true;
+                };
+            };
+        };
+    };
+    return false;
+};
+fn validationsUseLifetimeOutlives(nodes: &List<AstNode>, vs: Int) -> Bool ~ {
+    for vid in listItems(nodes, vs) {
+        vn = nodeIn(nodes, vid);
+        if vn is AstNode::Validation {
+            vv = (vn as AstNode::Validation).value;
+            if vv is AstValidation::ProofAssert {
+                op = proofLifetimeOpName(nodes, (vv as AstValidation::ProofAssert).p);
+                if op.eqStr("$outlives") || op.eqStr("$ty_outlives") { return true; };
+            };
+        };
+    };
+    return false;
+};
+fn emitAssumeListStmt(st: St, opName: String, strArgs: &List<String>) -> St ~ {
+    dP4r1 = emitName(&mut st, opName);
+    hn0 = st.nid;
+    ndH = AstNode::Proof { value: AstProof::ATerm { n: hn0 } };
+    dH = emitIn(&mut st, ndH);
+    hdId = st.nid;
+    let pIds: List<Int> = [];
+    for a in strArgs {
+        dP4r2 = emitName(&mut st, clone(a));
+        an = st.nid;
+        ndA = AstNode::Proof { value: AstProof::ATerm { n: an } };
+        dA = emitIn(&mut st, ndA);
+        pIds.push(st.nid);
+    };
+    dP4r3 = emitProofs(&mut st, &pIds);
+    xsId = st.nid;
+    ndFa = AstNode::Proof { value: AstProof::FApp { f: hdId, xs: xsId } };
+    dFa = emitIn(&mut st, ndFa);
+    faId = st.nid;
+    ndVa = AstNode::Validation { value: AstValidation::Assume { p: faId } };
+    dVa = emitIn(&mut st, ndVa);
+    vaId = st.nid;
+    ndSt = AstNode::Statement { value: AstStatement::ValidationStatement { v: vaId } };
+    dSt = emitIn(&mut st, ndSt);
+    return st;
+};
+fn emitProofAssertPair(st: St, opName: String, arg1: String, arg2: String) -> St ~ {
+    dP4r4 = emitName(&mut st, opName);
+    hn0 = st.nid;
+    ndH = AstNode::Proof { value: AstProof::ATerm { n: hn0 } };
+    dH = emitIn(&mut st, ndH);
+    hdId = st.nid;
+    dP4r5 = emitName(&mut st, arg1);
+    an1 = st.nid;
+    ndA1 = AstNode::Proof { value: AstProof::ATerm { n: an1 } };
+    dA1 = emitIn(&mut st, ndA1);
+    p1Id = st.nid;
+    dP4r6 = emitName(&mut st, arg2);
+    an2 = st.nid;
+    ndA2 = AstNode::Proof { value: AstProof::ATerm { n: an2 } };
+    dA2 = emitIn(&mut st, ndA2);
+    p2Id = st.nid;
+    outArgs = [p1Id, p2Id];
+    dP4r7 = emitProofs(&mut st, &outArgs);
+    xsId = st.nid;
+    ndFa = AstNode::Proof { value: AstProof::FApp { f: hdId, xs: xsId } };
+    dFa = emitIn(&mut st, ndFa);
+    faId = st.nid;
+    ndVa = AstNode::Validation { value: AstValidation::ProofAssert { p: faId } };
+    dVa = emitIn(&mut st, ndVa);
+    return st;
+};
+fn stmtsUseLifetimeRebind(nodes: &List<AstNode>, stmts: &List<Int>) -> Bool ~ {
+    for sid in stmts {
+        nd = nodeIn(nodes, sid);
+        if nd is AstNode::Statement {
+            stV = (nd as AstNode::Statement).value;
+            if stV is AstStatement::ValidationStatement {
+                vn = nodeIn(nodes, (stV as AstStatement::ValidationStatement).v);
+                if vn is AstNode::Validation {
+                    vv = (vn as AstNode::Validation).value;
+                    if vv is AstValidation::ProofAssert {
+                        op = proofLifetimeOpName(nodes, (vv as AstValidation::ProofAssert).p);
+                        if op.eqStr("$outlives") || op.eqStr("$ty_outlives") || op.eqStr("$rebind_lt") || op.eqStr("$live_ref") { return true; };
+                    };
+                };
+            } else if stV is AstStatement::Assign {
+                if exprUsesLifetimeRebind(nodes, (stV as AstStatement::Assign).e) { return true; };
+            } else if stV is AstStatement::AssignDeref {
+                ad = stV as AstStatement::AssignDeref;
+                if exprUsesLifetimeRebind(nodes, ad.a) || exprUsesLifetimeRebind(nodes, ad.b) { return true; };
+            } else if stV is AstStatement::Let {
+                if exprUsesLifetimeRebind(nodes, (stV as AstStatement::Let).e) { return true; };
+            } else if stV is AstStatement::Return {
+                if exprUsesLifetimeRebind(nodes, (stV as AstStatement::Return).e) { return true; };
+            } else if stV is AstStatement::Block {
+                xsB = listItems(nodes, (stV as AstStatement::Block).xs);
+                if stmtsUseLifetimeRebind(nodes, &xsB) { return true; };
+            } else if stV is AstStatement::If {
+                ifs = stV as AstStatement::If;
+                xsA = listItems(nodes, ifs.a);
+                xsB2 = listItems(nodes, ifs.b);
+                if exprUsesLifetimeRebind(nodes, ifs.e) || stmtsUseLifetimeRebind(nodes, &xsA) || stmtsUseLifetimeRebind(nodes, &xsB2) { return true; };
+            } else if stV is AstStatement::While {
+                wh = stV as AstStatement::While;
+                xsW = listItems(nodes, wh.xs);
+                if exprUsesLifetimeRebind(nodes, wh.e) || validationsUseLifetimeOutlives(nodes, wh.vs) || stmtsUseLifetimeRebind(nodes, &xsW) { return true; };
+            } else if stV is AstStatement::WhileLet {
+                wl = stV as AstStatement::WhileLet;
+                xsWl = listItems(nodes, wl.xs);
+                if exprUsesLifetimeRebind(nodes, wl.subject) || validationsUseLifetimeOutlives(nodes, wl.vs) || stmtsUseLifetimeRebind(nodes, &xsWl) { return true; };
+            } else if stV is AstStatement::PackLoop {
+                pl = stV as AstStatement::PackLoop;
+                xsPl = listItems(nodes, pl.xs);
+                if validationsUseLifetimeOutlives(nodes, pl.inv) || stmtsUseLifetimeRebind(nodes, &xsPl) { return true; };
+            } else if stV is AstStatement::With {
+                wi = stV as AstStatement::With;
+                xsWi = listItems(nodes, wi.xs);
+                if exprUsesLifetimeRebind(nodes, wi.target) || stmtsUseLifetimeRebind(nodes, &xsWi) { return true; };
+            } else if stV is AstStatement::Match {
+                ms = stV as AstStatement::Match;
+                if exprUsesLifetimeRebind(nodes, ms.subject) { return true; };
+                for arm in flatArms(nodes, ms.arms) {
+                    armXs = listItems(nodes, arm.body);
+                    if stmtsUseLifetimeRebind(nodes, &armXs) { return true; };
+                };
+            } else if stV is AstStatement::IfLet {
+                ils = stV as AstStatement::IfLet;
+                xsYes = listItems(nodes, ils.yes);
+                xsNo = listItems(nodes, ils.no);
+                if exprUsesLifetimeRebind(nodes, ils.subject) || stmtsUseLifetimeRebind(nodes, &xsYes) || stmtsUseLifetimeRebind(nodes, &xsNo) { return true; };
+            } else if stV is AstStatement::MatchPlan {
+                mps = stV as AstStatement::MatchPlan;
+                xsMpSetup = listItems(nodes, mps.setup);
+                xsMpArms = listItems(nodes, mps.arms);
+                if stmtsUseLifetimeRebind(nodes, &xsMpSetup) || decisionPlanUsesLifetimeRebind(nodes, mps.plan) || stmtsUseLifetimeRebind(nodes, &xsMpArms) { return true; };
+            } else if stV is AstStatement::LetElsePlan {
+                lep = stV as AstStatement::LetElsePlan;
+                xsLeSetup = listItems(nodes, lep.setup);
+                xsLeBinders = listItems(nodes, lep.binders);
+                xsLeElse = listItems(nodes, lep.otherwise);
+                if stmtsUseLifetimeRebind(nodes, &xsLeSetup) || decisionPlanUsesLifetimeRebind(nodes, lep.plan) || stmtsUseLifetimeRebind(nodes, &xsLeBinders) || stmtsUseLifetimeRebind(nodes, &xsLeElse) { return true; };
+            } else if stV is AstStatement::WhileLetPlan {
+                wlp = stV as AstStatement::WhileLetPlan;
+                xsWlSetup = listItems(nodes, wlp.setup);
+                xsWlBinders = listItems(nodes, wlp.binders);
+                xsWlBody = listItems(nodes, wlp.xs);
+                if stmtsUseLifetimeRebind(nodes, &xsWlSetup) || decisionPlanUsesLifetimeRebind(nodes, wlp.plan) || stmtsUseLifetimeRebind(nodes, &xsWlBinders) || validationsUseLifetimeOutlives(nodes, wlp.vs) || stmtsUseLifetimeRebind(nodes, &xsWlBody) { return true; };
+            };
+        };
+    };
+    return false;
+};
+fn emitAssumeOutlivesStmt(st: St, opName: String, arg1: String, arg2: String) -> St ~ {
+    dP4r8 = emitName(&mut st, opName);
+    hn0 = st.nid;
+    ndH = AstNode::Proof { value: AstProof::ATerm { n: hn0 } };
+    dH = emitIn(&mut st, ndH);
+    hdId = st.nid;
+    dP4r9 = emitName(&mut st, arg1);
+    an1 = st.nid;
+    ndA1 = AstNode::Proof { value: AstProof::ATerm { n: an1 } };
+    dA1 = emitIn(&mut st, ndA1);
+    p1Id = st.nid;
+    dP4r10 = emitName(&mut st, arg2);
+    an2 = st.nid;
+    ndA2 = AstNode::Proof { value: AstProof::ATerm { n: an2 } };
+    dA2 = emitIn(&mut st, ndA2);
+    p2Id = st.nid;
+    outArgs = [p1Id, p2Id];
+    dP4r11 = emitProofs(&mut st, &outArgs);
+    xsId = st.nid;
+    ndFa = AstNode::Proof { value: AstProof::FApp { f: hdId, xs: xsId } };
+    dFa = emitIn(&mut st, ndFa);
+    faId = st.nid;
+    ndVa = AstNode::Validation { value: AstValidation::Assume { p: faId } };
+    dVa = emitIn(&mut st, ndVa);
+    vaId = st.nid;
+    ndSt = AstNode::Statement { value: AstStatement::ValidationStatement { v: vaId } };
+    dSt = emitIn(&mut st, ndSt);
+    return st;
+};
+// checkValidation: st.nid the checked validation statement
+fn checkValidation(st: St, v: Int) -> St ~ {
+    scrutinee = validationOf(st, v);
+    match scrutinee {
+        AstValidation::ProofAssert { p: p } => {
+            opName = proofLifetimeOpName(&st.nodes, p);
+            if opName.eqStr("$outlives") {
+                args = proofStringArgsOf(&st.nodes, p);
+                if size(&args) != 2 { return typeErrorStr(st, "malformed lifetime outlives assertion"); };
+                lhsL = clone(get(&args, 0));
+                rhsL = clone(get(&args, 1));
+                if lhsL.eqStr("'_") || rhsL.eqStr("'_") {
+                    return typeErrorStr(st, "anonymous lifetime '_ is not allowed in affirm outlives");
+                };
+                if !lhsL.eqStr("'static") && indexIn(&st.lifetimeScope, &lhsL) < 0 {
+                    return typeErrorStrS(st, "undeclared lifetime in affirm outlives: ", lhsL);
+                };
+                if !rhsL.eqStr("'static") && indexIn(&st.lifetimeScope, &rhsL) < 0 {
+                    return typeErrorStrS(st, "undeclared lifetime in affirm outlives: ", rhsL);
+                };
+                st.lifetimeOutlives.push(LifetimeOutlivesBound { lhs: lhsL, rhs: rhsL });
+                dEm9 = emitIn(&mut st, AstNode::Validation { value: AstValidation::ProofAssert { p: p } });
+                return st;
+            };
+            if opName.eqStr("$ty_outlives") {
+                args = proofStringArgsOf(&st.nodes, p);
+                if size(&args) != 2 { return typeErrorStr(st, "malformed type outlives assertion"); };
+                tyNm = clone(get(&args, 0));
+                rhsLT = clone(get(&args, 1));
+                if rhsLT.eqStr("'_") {
+                    return typeErrorStr(st, "anonymous lifetime '_ is not allowed in affirm outlives");
+                };
+                if !rhsLT.eqStr("'static") && indexIn(&st.lifetimeScope, &rhsLT) < 0 {
+                    return typeErrorStrS(st, "undeclared lifetime in affirm outlives: ", rhsLT);
+                };
+                isTParam = indexIn(&st.typeScope, &tyNm) >= 0;
+                isSelfTy = tyNm.eqStr("Self");
+                isPrimTy = isPrimitiveTypeName(&tyNm);
+                isConcTy = HashMap::contains(&st.types, &tyNm);
+                if !isTParam && !isSelfTy && !isPrimTy && !isConcTy {
+                    if HashMap::contains(&st.generics, &tyNm) {
+                        return typeErrorSStr(st, catStrS("generic type ", tyNm), " requires type/lifetime arguments in affirm outlives");
+                    };
+                    return typeErrorStrS(st, "unknown type in affirm outlives: ", tyNm);
+                };
+                if isTParam {
+                    dTyO = addTyIn(&mut st, Ty { kind: TyKind::Param, name: clone(tyNm), args: [], n: 0, flag: false, sizes: [], types: [] });
+                } else {
+                    dTyO = addTyIn(&mut st, Ty { kind: TyKind::Named, name: clone(tyNm), args: [], n: 0, flag: false, sizes: [], types: [] });
+                };
+                lhsTyId = st.ty;
+                // Decided before the bound below is pushed, or the assertion would justify itself.
+                isStaticConcrete = false;
+                if !isTParam && !isSelfTy {
+                    st = lStatic(st);
+                    statLtId = st.ty;
+                    isStaticConcrete = isPrimTy || typeOutlives(&st, lhsTyId, statLtId, 0);
+                };
+                if rhsLT.eqStr("'static") { st = lStatic(st); } else { st = lParam(st, clone(rhsLT)); };
+                rhsLtId = st.ty;
+                st.typeOutlives.push(TypeOutlivesBound { ty: lhsTyId, lt: rhsLtId });
+                if isStaticConcrete {
+                    return emitProofAssertPair(st, String::fromStr("$ty_outlives"), String::fromStr("$static_concrete"), rhsLT);
+                };
+                dEm9 = emitIn(&mut st, AstNode::Validation { value: AstValidation::ProofAssert { p: p } });
+                return st;
+            };
+            if opName.eqStr("$live_ref") || (opName.eqStr("live") && !inScope(&st, &opName) && !HashMap::contains(&st.fns, &opName) && !HashMap::contains(&st.templates, &opName) && !HashSet::contains(&st.ghostFns, &opName)) {
+                argsL = proofStringArgsOf(&st.nodes, p);
+                if size(&argsL) != 1 { return typeErrorStr(st, "affirm live(r) expects a single reference or view variable name"); };
+                varNmL = clone(get(&argsL, 0));
+                if !inScope(&st, &varNmL) {
+                    return typeErrorStrS(st, "unknown variable in affirm live(...): ", varNmL);
+                };
+                vTyL = scopeLookup(&st, &varNmL);
+                vTyZ = zonk(&mut st, vTyL);
+                vKindL = kindOf(&st, vTyZ);
+                if vKindL = TyKind::Forall || vKindL = TyKind::Fn || vKindL = TyKind::Closure {
+                    return typeError(st, catStrS("affirm live(...) requires a reference or lifetime-carrying view variable, got ", render(&st, vTyZ)));
+                };
+                // Only treat `varNmL` as an unwrapped reference parameter if it was NOT shadowed by an inner local binding
+                varBindCnt = 0;
+                for snL in &st.scopes.names {
+                    if snL = varNmL { varBindCnt = varBindCnt +| 1; };
+                };
+                isShadowedLocal = varBindCnt > 1;
+                isRefParamL = !isShadowedLocal && (indexIn(&st.readOnly, &varNmL) >= 0 || indexIn(&st.mutParams, &varNmL) >= 0);
+                slotResL = expandPhysicalRefSlotsTopMut(&st, vTyZ);
+                if !isRefParamL && (!slotResL.ok || size(&slotResL.slots) = 0) {
+                    return typeError(st, catStrS("affirm live(...) requires a reference or lifetime-carrying view variable, got ", render(&st, vTyZ)));
+                };
+                hnL = emitName(&mut st, String::fromStr("$live_ref"));
+                dHL = emitIn(&mut st, AstNode::Proof { value: AstProof::ATerm { n: hnL } });
+                hdL = st.nid;
+                anL = emitName(&mut st, varNmL);
+                dAL = emitIn(&mut st, AstNode::Proof { value: AstProof::ATerm { n: anL } });
+                a1L = st.nid;
+                outArgsL = [a1L];
+                xsL = emitProofs(&mut st, &outArgsL);
+                dFaL = emitIn(&mut st, AstNode::Proof { value: AstProof::FApp { f: hdL, xs: xsL } });
+                faL = st.nid;
+                dEm9 = emitIn(&mut st, AstNode::Validation { value: AstValidation::ProofAssert { p: faL } });
+                return st;
+            };
+            st = inferProof(st, p);
+            if st.status != 0 { return st; };
+            checked = st.nid;
+            t = st.ty;
+            st = simpleTy(st, TyKind::Bool);
+            st = expectStr(st, "affirmed proof", st.ty, t);
+            dEm9 = emitIn(&mut st, AstNode::Validation { value: AstValidation::ProofAssert { p: checked } });
+            return st;
+        },
+        AstValidation::Assume { p: p } => {
+            st = inferProof(st, p);
+            if st.status != 0 { return st; };
+            checked = st.nid;
+            t = st.ty;
+            st = simpleTy(st, TyKind::Bool);
+            st = expectStr(st, "assumed proof", st.ty, t);
+            dEm9 = emitIn(&mut st, AstNode::Validation { value: AstValidation::Assume { p: checked } });
+            return st;
+        },
+        AstValidation::AssignProofVar { n: n, e: e } => {
+            name = nameText(&st.nodes, n);
+            outer = st.inGhost;
+            st.inGhost = true;
+            st = inferExpr(st, e);
+            st.inGhost = outer;
+            if st.status != 0 { return st; };
+            texpr = takeTE(&mut st);
+            st = assignVar(st, &name, head(&texpr.types));
+            dEm9 = emitIn(&mut st, AstNode::Validation { value: AstValidation::AssignProofVar { n: n, e: texpr.node } });
+            return st;
+        },
+        AstValidation::Rewrite { r: r } => {
+            st = checkRule(st, r);
+            if st.status != 0 { return st; };
+            ndEm9 = AstNode::Validation { value: AstValidation::Rewrite { r: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
+            return st;
+        },
+    };
+    return st;
+};
+fn checkRule(st: St, r: Int) -> St ~ {
+    node = nodeIn(&st.nodes, r);
+    if !(node is AstNode::Rule) { st.nid = r; return st; };
+    scrutinee = (node as AstNode::Rule).value;
+    match scrutinee {
+        AstRule::Refl { p: p } => { st = inferProof(st, p); pr4a51 = AstNode::Rule { value: AstRule::Refl { p: st.nid } }; dP4v52 = emit(&mut st, pr4a51); return st; },
+        AstRule::Eval { n: n } => { termName = nameText(&st.nodes, n); st = lookupVar(st, &termName); st.nid = r; return st; },
+        AstRule::EvalAll => { st.nid = r; return st; },
+        AstRule::CheckGtZero { p: p } => { st = inferProof(st, p); pr4a53 = AstNode::Rule { value: AstRule::CheckGtZero { p: st.nid } }; dP4v54 = emit(&mut st, pr4a53); return st; },
+        AstRule::CheckRel { p: p } => { st = inferProof(st, p); pr4a55 = AstNode::Rule { value: AstRule::CheckRel { p: st.nid } }; dP4v56 = emit(&mut st, pr4a55); return st; },
+        AstRule::UserRewrite { n: n, xs: xs } => {
+            out = [];
+            for p in listItems(&st.nodes, xs) {
+                st = inferProof(st, p);
+                if st.status != 0 { return st; };
+                out.push(st.nid);
+            };
+            dP4v57 = emitProofs(&mut st, &out);
+            ndEm9 = AstNode::Rule { value: AstRule::UserRewrite { n: n, xs: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
+            return st;
+        },
+    };
+    return st;
+};
+fn indexOfByte(text: &String, b: Int) -> Int ~ {
+    i = 0;
+    for c in &text.bytes {
+        if toInt(c) = b { return i; };
+        i = i +| 1;
+    };
+    return 0 - 1;
+};
+
+// *r = value;, (*r).field = value;, and direct field/tuple mutation s.field = value; / t.0 = value;:
+// the value is evaluated before the replacement, so its types come first (checkStatement, AssignDeref)
+fn checkAssignDeref(st: St, lhs: Int, value: Int) -> St ~ {
+    beforeRefs = refsOf(&st);
+    st = inferAssignLhs(st, lhs);
+    if st.status != 0 { return st; };
+    targetTy = teHead(&st.te);
+    if st.inLocalOpen && typeMayHaveUserDrop(&st, targetTy, 0) {
+        return typeErrorStr(st, "cannot overwrite a value with a Drop destructor inside a local(...) invariant block (must be non-reentrant)");
+    };
+    st = withRefs(st, beforeRefs);
+    st = inferExpected(st, String::fromStr("expression result"), targetTy, value, false);
+    if st.status != 0 { return st; };
+    exprT = takeTE(&mut st);
+    st = inferAssignLhs(st, lhs);
+    if st.status != 0 { return st; };
+    lhsT = takeTE(&mut st);
+    if !assignPlaceForm(&st, lhsT.node) {
+        return typeErrorStr(st, "cannot mutate a field through a Deref impl: deref returns a value, not a mutable place");
+    };
+    refExpr = derefRoot(st, lhsT.node);
+    targets = [];
+    if refExpr >= 0 {
+        mutable = false;
+        refName = varName(st, refExpr);
+        if isVar(st, refExpr) && indexIn(&st.mutParams, &refName) >= 0 {
+            mutable = true;
+        } else {
+            reference = typedChild(st, &lhsT, refExpr);
+            if reference.node < 0 || size(reference.types) = 0 { return typeErrorStr(st, "an assignment reference has no recorded expression type"); };
+            dP4v58 = zonk(&mut st, teHead(&reference));
+            mutable = kindOf(st, st.ty) = TyKind::MutRef;
+        };
+        if !mutable { return fail(st, String::fromStr("Type error: assignment is through a read reference (&T), which does not allow updating what it is to: borrow the place with &mut")); };
+        places = expressionPlaces(st, refExpr);
+        suffix = derefSteps(st, lhsT.node);
+        for beforePlace in &places {
+            path = clone(beforePlace.steps);
+            for step in &suffix { path.push(clone(step)); };
+            place = clone(beforePlace); place.steps = path;
+            if size(st.writes) > 0 && indexIn(&st.mutParams, &place.root) >= 0 && !withinWrites(&st.writes, &place) {
+                return typeError(st, cat3S(catStrS("this assignment changes ", writesTarget(&place)), ", which the writes clause of the function does not allow ", writesText(st)));
+            };
+            targets.push(place);
+        };
+    } else {
+        place = placeSteps(&st, lhsT.node);
+        if !place.ok || size(place.steps) = 0 {
+            return fail(st, String::fromStr("Type error: assignment through a reference is written *r = value; or (*r).field = value;"));
+        };
+        root = clone(place.root);
+        if indexIn(&st.withTargets, &root) >= 0 {
+            return typeErrorSStr(st, root, " is lent by its with block and cannot be mutated inside it");
+        };
+        if indexIn(&st.readOnly, &root) >= 0 {
+            return typeErrorSStr(st, root, " is borrowed (&), so its fields cannot be mutated");
+        };
+        if indexIn(&st.sizeScope, &root) >= 0 {
+            return typeErrorSStr(st, root, " is a size parameter of the function and cannot be mutated");
+        };
+        existing = scopeLookup(st, &root);
+        rootKind = TyKind::Invalid;
+        if existing >= 0 {
+            dP4v59 = zonk(&mut st, existing);
+            existing = st.ty;
+            rootKind = kindOf(st, existing);
+            if rootKind = TyKind::Ref {
+                return fail(st, String::fromStr("Type error: assignment is through a read reference (&T), which does not allow updating what it is to: borrow the place with &mut"));
+            };
+            for locReg in &st.activeLocals {
+                if locReg >= 0 && locReg < size(st.tys) {
+                    locId = get(st.tys, locReg).n;
+                    if mentionsLocalRegion(&st, head(&exprT.types), locId) && !mentionsLocalRegion(&st, existing, locId) {
+                        rname = clone(get(st.tys, locReg).name);
+                        return typeError(st, catSStr(catStrings(cat3S(root, " is a ", render(&st, existing)), catStrS(", and cannot hold a value in ", rname)), "; clone it"));
+                    };
+                };
+            };
+        };
+        if rootKind = TyKind::MutRef {
+            resolved = resolveRefPlaces(&st, clone(root), clone(place.steps));
+            for rp in &resolved {
+                if size(st.writes) > 0 && indexIn(&st.mutParams, &rp.root) >= 0 && !withinWrites(&st.writes, rp) {
+                    return typeError(st, cat3S(catStrS("this assignment changes ", writesTarget(rp)), ", which the writes clause of the function does not allow ", writesText(st)));
+                };
+                targets.push(clone(rp));
+            };
+        } else {
+            if size(st.writes) > 0 && indexIn(&st.mutParams, &place.root) >= 0 && !withinWrites(&st.writes, &place) {
+                return typeError(st, cat3S(catStrS("this assignment changes ", writesTarget(&place)), ", which the writes clause of the function does not allow ", writesText(st)));
+            };
+            targets.push(place);
+        };
+    };
+    st = recordPlaceReferences(st, &targets, &exprT);
+    if st.status != 0 { return st; };
+    dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::AssignDeref { a: lhsT.node, b: exprT.node } });
+    types = clone(exprT.types);
+    for t in &lhsT.types { types.push(t); };
+    p9v29 = TE { node: st.nid, types: types }; st.te = p9v29;
+    return st;
+};
+
+// Whether a type holds the type of an element of the pack made from the counter on (one of a loop over the pack, or of a read
+// of the pack in its body)
+fn heldElement(st: &St, t: Int, from: Int) -> Bool ~ {
+    x = tyAt(st, resolve(st, t));
+    if x.kind = TyKind::Param {
+        xn = x.name.asStr();
+        ptv = st.packType.asStr();
+        ptLen = ptv.bytes.len;
+        xLen = xn.bytes.len;
+        if ptLen >= 0 && xLen - 1 > ptLen && xn.startsWith(ptv) && xn.get(ptLen) = toByte(64) {
+            n = 0;
+            i = ptLen + 1;
+            while i < xLen
+                [{ affirm i >= 0; affirm i <= xLen; affirm xLen = xn.bytes.len; }]
+                shrinks xLen - i
+            {
+                n = n *| 10 +| (toInt(xn.get(i)) -| 48);
+                i = i + 1;
+            };
+            return n >= from;
+        };
+        return false;
+    };
+    for g in &x.args { if heldElement(st, g, from) { return true; }; };
+    return false;
+};
