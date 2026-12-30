@@ -32,6 +32,7 @@ import data::codec::codec {
     boxedClosureKey,
     boxedClosureInSpan,
     isInterfaceParamName,
+    interfaceParamBase,
     isLifetimeParamName,
     isRegionParamName,
     regionParamBase,
@@ -572,6 +573,8 @@ struct St {
     pub ghostTypes: HashSet<String>,
     pub ghostFns: HashSet<String>,
     pub drops: HashSet<String>,
+    pub pendingDrops: HashSet<String>,
+    pub relaxedDropParams: List<String>,
     pub traits: HashSet<String>,
     pub traitFns: HashMap<String, List<Int>>,
     pub traitParams: HashMap<String, List<String>>,
@@ -759,6 +762,8 @@ fn copyState(st: &St) -> St ~ {
         ghostTypes: clone(st.ghostTypes),
         ghostFns: clone(st.ghostFns),
         drops: clone(st.drops),
+        pendingDrops: clone(st.pendingDrops),
+        relaxedDropParams: clone(st.relaxedDropParams),
         traits: clone(st.traits),
         traitFns: clone(st.traitFns),
         traitParams: clone(st.traitParams),
@@ -3404,7 +3409,7 @@ fn stateWhereSelfSupers(nodes: &List<AstNode>, whNode: Int) -> List<String> ~ {
                                                                 if bitem is AstNode::Bound {
                                                                     nid = (bitem as AstNode::Bound).value.n;
                                                                     sname = stateNameText(nodes, nid);
-                                                                    if size(&sname.bytes) > 0 { out.push(sname); };
+                                                                    if size(&sname.bytes) > 0 && !sname.startsWith("?") { out.push(sname); };
                                                                 };
                                                             };
                                                             bcur = bt;
@@ -3706,6 +3711,394 @@ fn specsSatisfyTraitInState(st: &mut St, trName: &String, owner: &String, r: Int
     };
     return false;
 };
+fn isDropBoundName(st: &St, name: &String) -> Bool ~ {
+    if (*name).eqStr("$Drop") { return true; };
+    if protocolIs(st, "Drop", name) { return true; };
+    if (*name).eqStr("Drop") {
+        dropP = protocolName(st, "Drop");
+        return size(&dropP.bytes) = 0;
+    };
+    return false;
+};
+fn dropCapabilityName(st: &St) -> String ~ {
+    prov = protocolName(st, "Drop");
+    if size(&prov.bytes) > 0 { return prov; };
+    return String::fromStr("$Drop");
+};
+fn traitImpliesDropInState(st: &St, trName: &String, depth: Int) -> Bool ~ {
+    if depth <= 0 { return false; };
+    if isDropBoundName(st, trName) || protocolIs(st, "Copy", trName) { return true; };
+    sIdx = st.traitSupers.lookupIndex(trName);
+    if sIdx >= 0 {
+        sups = st.traitSupers.valueRefAt(sIdx);
+        for i in 0..size(*sups) {
+            if i < size(*sups) && traitImpliesDropInState(st, &(*(&get(*sups, i))).name, depth - 1) { return true; };
+        };
+    };
+    whIdx = st.traitWhere.lookupIndex(trName);
+    if whIdx >= 0 {
+        whNode = *st.traitWhere.valueRefAt(whIdx);
+        for wsup in stateWhereSelfSupers(&st.nodes, whNode) {
+            if traitImpliesDropInState(st, &wsup, depth - 1) { return true; };
+        };
+    };
+    return false;
+};
+fn paramHasDropOrCopyInState(st: &St, pName: &String) -> Bool ~ {
+    for ai in 0..size(&st.activeBounds) {
+        if ai < size(&st.activeBounds) {
+            ab = &get(st.activeBounds, ai);
+            if (*ab).p = *pName && traitImpliesDropInState(st, &(*ab).n, 16) { return true; };
+        };
+    };
+    if st.defChecking {
+        pOwner = if isProjOwnerKey(pName) { clone(*pName) } else { parameterOwner(pName) };
+        dropProv = protocolName(st, "Drop");
+        if size(&dropProv.bytes) > 0 && st.impls.contains(StrPair { a: dropProv.asStr(), b: pOwner.asStr() }) { return true; };
+        if st.impls.contains(StrPair { a: "$Drop", b: pOwner.asStr() }) { return true; };
+        if size(&dropProv.bytes) = 0 && st.impls.contains(StrPair { a: "Drop", b: pOwner.asStr() }) { return true; };
+        copyProv = protocolName(st, "Copy");
+        if size(&copyProv.bytes) > 0 && st.impls.contains(StrPair { a: copyProv.asStr(), b: pOwner.asStr() }) { return true; };
+    };
+    return false;
+};
+fn genericBindKeysVals(params: &List<String>, args: &List<Int>) -> (List<String>, List<Int>) ~ {
+    let bNames: List<String> = [];
+    let bVals: List<Int> = [];
+    i = 0;
+    while i < size(params) && i < size(args) [{ affirm i >= 0; }] shrinks size(params) - i {
+        p = &get(*params, i);
+        a = get(*args, i);
+        if isRegionParamName(p) {
+            rb = regionParamBase(p);
+            bNames.push(patBindKey(TyKind::RegionParam, &rb));
+        } else if isLifetimeParamName(p) {
+            bNames.push(patBindKey(TyKind::LifetimeParam, p));
+        } else if isInterfaceParamName(p) {
+            ib = interfaceParamBase(p);
+            bNames.push(patBindKey(TyKind::IfaceParam, &ib));
+        } else if isTypeName(p) {
+            bNames.push(patBindKey(TyKind::Param, p));
+        } else {
+            bNames.push(patBindKey(TyKind::SizeParam, p));
+        };
+        bVals.push(a);
+        i = i + 1;
+    };
+    return (bNames, bVals);
+};
+fn ownsHeapInState(st: &mut St, t0: Int, seen: &mut HashSet<String>, depth: Int) -> Bool writes(st, seen) ~ {
+    if depth <= 0 { return true; };
+    r = resolve(st, t0);
+    if r < 0 || r >= size(&st.tys) { return false; };
+    if isStorageTy(st, r) { return true; };
+    k = (*(&get(st.tys, r))).kind;
+    if k = TyKind::Closure { return true; };
+    if isTrivialDropKind(k) { return false; };
+    x = tyAt(st, r);
+    res = false;
+    match x.kind {
+        TyKind::Array | TyKind::Uninit => {
+            if size(&x.args) > 0 { res = ownsHeapInState(st, get(&x.args, 0), seen, depth - 1); };
+        },
+        TyKind::Tuple => {
+            for ai in 0..size(&x.args) {
+                if !res && ownsHeapInState(st, get(&x.args, ai), seen, depth - 1) { res = true; };
+            };
+        },
+        TyKind::Named => {
+            if !x.name.eqStr("Self") {
+                if HashSet::contains(&st.drops, &x.name) || HashSet::contains(&st.pendingDrops, &x.name) {
+                    res = true;
+                } else {
+                    inst = instanceName(st, r);
+                    if !HashSet::contains(seen, &inst) {
+                        seen.insert(clone(inst));
+                        tIdx = st.types.lookupIndex(&inst);
+                        if tIdx >= 0 {
+                            ctors = clone(*st.types.valueRefAt(tIdx));
+                            for ci in 0..size(&ctors) {
+                                if !res {
+                                    cIdx = st.ctors.lookupIndex(&get(ctors, ci));
+                                    if cIdx >= 0 {
+                                        fts = clone((*st.ctors.valueRefAt(cIdx)).types);
+                                        for fi in 0..size(&fts) {
+                                            if !res && ownsHeapInState(st, get(&fts, fi), seen, depth - 1) { res = true; };
+                                        };
+                                    };
+                                };
+                            };
+                        } else {
+                            gIdx = st.generics.lookupIndex(&x.name);
+                            if gIdx >= 0 {
+                                g = clone(*st.generics.valueRefAt(gIdx));
+                                (bNames, bVals) = genericBindKeysVals(&g.params, &x.args);
+                                if !g.isEnum {
+                                    for fi in 0..size(&g.types) {
+                                        if !res {
+                                            sft = substAssocTyIn(st, get(&g.types, fi), &bNames, &bVals);
+                                            if ownsHeapInState(st, sft, seen, depth - 1) { res = true; };
+                                        };
+                                    };
+                                } else {
+                                    for vi in 0..size(&g.variantFieldTypes) {
+                                        if !res {
+                                            vfts = &get(g.variantFieldTypes, vi);
+                                            for fi in 0..size(vfts) {
+                                                if !res {
+                                                    sft = substAssocTyIn(st, get(*vfts, fi), &bNames, &bVals);
+                                                    if ownsHeapInState(st, sft, seen, depth - 1) { res = true; };
+                                                };
+                                            };
+                                        };
+                                    };
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        },
+        TyKind::Variant => {
+            if !HashSet::contains(seen, &x.name) {
+                seen.insert(clone(x.name));
+                cIdx = st.ctors.lookupIndex(&x.name);
+                if cIdx >= 0 {
+                    ci = st.ctors.valueRefAt(cIdx);
+                    ownerBase = baseNameOf(&(*ci).owner).toString();
+                    if HashSet::contains(&st.drops, &ownerBase) || HashSet::contains(&st.pendingDrops, &ownerBase) {
+                        res = true;
+                    } else {
+                        fts = clone((*ci).types);
+                        for fi in 0..size(&fts) {
+                            if !res && ownsHeapInState(st, get(&fts, fi), seen, depth - 1) { res = true; };
+                        };
+                    };
+                };
+            };
+        },
+        _ => { },
+    };
+    return res;
+};
+fn isTrivialDropKind(k: TyKind) -> Bool ~ {
+    match k {
+        TyKind::Int | TyKind::Byte | TyKind::Bool | TyKind::Word | TyKind::Float
+        | TyKind::Addr | TyKind::Fn | TyKind::Closure | TyKind::Ref | TyKind::MutRef => { return true; },
+        _ => { return false; },
+    };
+};
+fn isDroppableNamedVariant(st: &mut St, name: &String, args: &List<Int>, depth: Int, seen: &mut HashSet<String>, stack: &List<String>, fuel: Int, varOk: Bool) -> Bool writes(st, seen) ~ {
+    nNm = size(&name.bytes);
+    vCol = 0 - 1;
+    vDepth = 0;
+    vci = 0;
+    while vci < nNm [{ affirm vci >= 0; }] ~ {
+        vb = toInt(get(&name.bytes, vci));
+        if vb = 60 { vDepth = vDepth +| 1; vci = vci + 1; }
+        else if vb = 62 && vDepth > 0 { vDepth = vDepth -| 1; vci = vci + 1; }
+        else if vDepth = 0 && vb = 58 && vci < nNm - 1 && toInt(get(&name.bytes, vci + 1)) = 58 { vCol = vci; vci = vci + 2; }
+        else { vci = vci + 1; };
+    };
+    res = false;
+    if vCol > 0 && nNm > 2 && vCol < nNm - 2 {
+        vOwnRaw = name.slice(0, vCol);
+        vOwn = baseNameOf(&vOwnRaw).toString();
+        vSuf = name.slice(vCol + 2, nNm);
+        if !HashSet::contains(&st.linearTypes, &vOwn) {
+            if HashSet::contains(&st.drops, &vOwn) || HashSet::contains(&st.pendingDrops, &vOwn) {
+                res = true;
+            } else {
+                foundV = false;
+                vgIdx = st.generics.lookupIndex(&vOwn);
+                if vgIdx >= 0 {
+                    vg = clone(*st.generics.valueRefAt(vgIdx));
+                    if vg.isEnum {
+                        (vbNames, vbVals) = genericBindKeysVals(&vg.params, args);
+                        for vi in 0..size(&vg.variantNames) {
+                            if !foundV && vi < size(&vg.variantFieldTypes) {
+                                vn = &get(vg.variantNames, vi);
+                                vnLen = size(&(*vn).bytes);
+                                sufLen = size(&vSuf.bytes);
+                                if vnLen >= 2 && vnLen - 2 >= sufLen && (*vn).endsWith(vSuf.asStr()) && (*vn).sub(vnLen - sufLen - 2, vnLen - sufLen).same("::") {
+                                    foundV = true;
+                                    okV = true;
+                                    vfts = &get(vg.variantFieldTypes, vi);
+                                    if size(args) > 0 {
+                                        for fi in 0..size(vfts) {
+                                            if okV {
+                                                sft = substAssocTyIn(st, get(*vfts, fi), &vbNames, &vbVals);
+                                                if !isDroppableInStateEx(st, sft, depth -| 1, seen, stack, fuel, varOk) { okV = false; };
+                                            };
+                                        };
+                                    } else {
+                                        savedABV = mem::replace(&mut st.activeBounds, clone(vg.bounds));
+                                        savedDefV = st.defChecking;
+                                        st.defChecking = true;
+                                        for fi in 0..size(vfts) {
+                                            if okV && !isDroppableInStateEx(st, get(*vfts, fi), depth -| 1, seen, stack, fuel, varOk) { okV = false; };
+                                        };
+                                        st.activeBounds = savedABV;
+                                        st.defChecking = savedDefV;
+                                    };
+                                    res = okV;
+                                };
+                            };
+                        };
+                    };
+                };
+                if !foundV {
+                    vcIdx = st.ctors.lookupIndex(name);
+                    if vcIdx >= 0 {
+                        okV0 = true;
+                        vfts0 = clone((*st.ctors.valueRefAt(vcIdx)).types);
+                        for fi in 0..size(&vfts0) {
+                            if okV0 && !isDroppableInStateEx(st, get(&vfts0, fi), depth -| 1, seen, stack, fuel, varOk) { okV0 = false; };
+                        };
+                        res = okV0;
+                    };
+                };
+            };
+        };
+    };
+    return res;
+};
+fn isDroppableInState(st: &mut St, t0: Int, depth: Int, seen: &mut HashSet<String>, stack: &List<String>, fuel: Int) -> Bool writes(st, seen) ~ {
+    return isDroppableInStateEx(st, t0, depth, seen, stack, fuel, false);
+};
+fn isDroppableInStateEx(st: &mut St, t0: Int, depth: Int, seen: &mut HashSet<String>, stack: &List<String>, fuel: Int, varOk: Bool) -> Bool writes(st, seen) ~ {
+    if st.status != StatusOk || depth <= 0 { return false; };
+    r = resolve(st, t0);
+    if r < 0 || r >= size(&st.tys) { return false; };
+    k = (*(&get(st.tys, r))).kind;
+    if isTrivialDropKind(k) { return true; };
+    if k = TyKind::Var { return varOk; };
+    if k = TyKind::Block { return false; };
+    x = tyAt(st, r);
+    res = false;
+    match x.kind {
+        TyKind::Uninit => {
+            if size(&x.args) > 0 {
+                inner = get(&x.args, 0);
+                let ohSeen: HashSet<String> = HashSet::new();
+                if !ownsHeapInState(st, inner, &mut ohSeen, depth - 1) {
+                    res = isDroppableInStateEx(st, inner, depth - 1, seen, stack, fuel, varOk);
+                };
+            };
+        },
+        TyKind::Array => {
+            if size(&x.args) > 0 { res = isDroppableInStateEx(st, get(&x.args, 0), depth - 1, seen, stack, fuel, varOk); };
+        },
+        TyKind::Tuple => {
+            res = true;
+            for ai in 0..size(&x.args) {
+                if res && !isDroppableInStateEx(st, get(&x.args, ai), depth - 1, seen, stack, fuel, varOk) { res = false; };
+            };
+        },
+        TyKind::Param => {
+            if isPackTypeName(&x.name) || paramHasDropOrCopyInState(st, &x.name) { res = true; }
+            else if !(x.name.eqStr("Self") || indexIn(&st.relaxedDropParams, &x.name) >= 0 || st.defChecking) { res = true; };
+        },
+        TyKind::Proj => {
+            res = true;
+            if fuel > 0 {
+                (normOk, normT) = tryNormalizeInState(st, r, stack, fuel - 1);
+                if normOk && normT != r && !sameTy(st, normT, r) {
+                    res = isDroppableInStateEx(st, normT, depth - 1, seen, stack, fuel - 1, varOk);
+                };
+            };
+        },
+        TyKind::Named => {
+            sh = storageShape(st, r);
+            if sh.ok {
+                res = isDroppableInStateEx(st, sh.elem, depth - 1, seen, stack, fuel, varOk);
+            } else if x.name.eqStr("Self") {
+                res = paramHasDropOrCopyInState(st, &x.name);
+            } else if HashSet::contains(&st.linearTypes, &x.name) {
+                res = false;
+            } else if HashSet::contains(&st.drops, &x.name) || HashSet::contains(&st.pendingDrops, &x.name) || (x.name.endsWith("$Spec") && HashSet::contains(&st.ghostTypes, &x.name)) {
+                res = true;
+            } else {
+                inst = instanceName(st, r);
+                if HashSet::contains(seen, &inst) {
+                    res = true;
+                } else {
+                    seen.insert(clone(inst));
+                    tIdx = st.types.lookupIndex(&inst);
+                    if tIdx >= 0 {
+                        res = true;
+                        ctors = clone(*st.types.valueRefAt(tIdx));
+                        for ci in 0..size(&ctors) {
+                            if res {
+                                cIdx = st.ctors.lookupIndex(&get(ctors, ci));
+                                if cIdx >= 0 {
+                                    fts = clone((*st.ctors.valueRefAt(cIdx)).types);
+                                    for fi in 0..size(&fts) {
+                                        if res && !isDroppableInStateEx(st, get(&fts, fi), depth - 1, seen, stack, fuel, varOk) { res = false; };
+                                    };
+                                };
+                            };
+                        };
+                    } else {
+                        gIdx = st.generics.lookupIndex(&x.name);
+                        if gIdx >= 0 {
+                            res = true;
+                            g = clone(*st.generics.valueRefAt(gIdx));
+                            (bNames, bVals) = genericBindKeysVals(&g.params, &x.args);
+                            if !g.isEnum {
+                                for fi in 0..size(&g.types) {
+                                    if res {
+                                        sft = substAssocTyIn(st, get(&g.types, fi), &bNames, &bVals);
+                                        if !isDroppableInStateEx(st, sft, depth - 1, seen, stack, fuel, varOk) { res = false; };
+                                    };
+                                };
+                            } else {
+                                for vi in 0..size(&g.variantFieldTypes) {
+                                    if res {
+                                        vfts = &get(g.variantFieldTypes, vi);
+                                        for fi in 0..size(vfts) {
+                                            if res {
+                                                sft = substAssocTyIn(st, get(*vfts, fi), &bNames, &bVals);
+                                                if !isDroppableInStateEx(st, sft, depth - 1, seen, stack, fuel, varOk) { res = false; };
+                                            };
+                                        };
+                                    };
+                                };
+                            };
+                        } else {
+                            res = isDroppableNamedVariant(st, &x.name, &x.args, depth, seen, stack, fuel, varOk);
+                        };
+                    };
+                };
+            };
+        },
+        TyKind::Variant => {
+            if HashSet::contains(seen, &x.name) {
+                res = true;
+            } else {
+                seen.insert(clone(x.name));
+                cIdx = st.ctors.lookupIndex(&x.name);
+                if cIdx >= 0 {
+                    ci = st.ctors.valueRefAt(cIdx);
+                    ownerBase = baseNameOf(&(*ci).owner).toString();
+                    if HashSet::contains(&st.drops, &ownerBase) || HashSet::contains(&st.pendingDrops, &ownerBase) {
+                        res = true;
+                    } else if !HashSet::contains(&st.linearTypes, &ownerBase) {
+                        res = true;
+                        fts = clone((*ci).types);
+                        for fi in 0..size(&fts) {
+                            if res && !isDroppableInStateEx(st, get(&fts, fi), depth - 1, seen, stack, fuel, varOk) { res = false; };
+                        };
+                    };
+                } else {
+                    res = isDroppableNamedVariant(st, &x.name, &x.args, depth, seen, stack, fuel, varOk);
+                };
+            };
+        },
+        _ => { },
+    };
+    return res;
+};
 fn typeSatisfiesTraitInState(st: &mut St, trName: &String, t: Int, wantedArgs: &List<Int>, sysReg: Int, scopedLt: Int, depth: Int, stack: &List<String>, fuel: Int) -> Bool writes(st) ~ {
     if depth <= 0 { return false; };
     r = resolve(st, t);
@@ -3715,6 +4108,15 @@ fn typeSatisfiesTraitInState(st: &mut St, trName: &String, t: Int, wantedArgs: &
         if size(wantedArgs) != 0 { return false; };
         verdict = evaluateTransfer(st, r, (transferNeed as Option::Some).value, depth +| 64);
         return verdict = TransferVerdict::Proved;
+    };
+    if isDropBoundName(st, trName) {
+        if size(wantedArgs) != 0 { return false; };
+        dk = (*(&get(st.tys, r))).kind;
+        if dk = TyKind::Int || dk = TyKind::Byte || dk = TyKind::Bool || dk = TyKind::Word || dk = TyKind::Float || dk = TyKind::Addr || dk = TyKind::Ref || dk = TyKind::MutRef || dk = TyKind::Fn || dk = TyKind::Closure {
+            return true;
+        };
+        let dropSeen: HashSet<String> = HashSet::new();
+        return isDroppableInState(st, r, depth +| 80, &mut dropSeen, stack, fuel);
     };
     tk = (*(&get(st.tys, r))).kind;
     tFlag = (*(&get(st.tys, r))).flag;
@@ -4725,7 +5127,7 @@ fn normalizeTyGoIn(st: &mut St, t: Int, stack: &List<String>, fuel: Int) -> Int 
     if size(trName.bytes) > 0 && kindOf(st, selfN) != TyKind::Var {
         let ownersToTry: List<String> = [];
         if size(ownerHead.bytes) > 0 { ownersToTry.push(clone(ownerHead)); };
-        if !ownerHead.eqStr("$blanket") && (size(ownerHead.bytes) > 0 || isCurrentBlanketSelfParam(st, selfN) || kindOf(st, selfN) != TyKind::Param) {
+        if !ownerHead.eqStr("$blanket") && (size(ownerHead.bytes) > 0 || isCurrentBlanketSelfParam(st, selfN) || kindOf(st, selfN) != TyKind::Param || size(&st.activeBounds) > 0) {
             ownersToTry.push(String::fromStr("$blanket"));
         };
         hasAngle = indexOfByteIn(&trName, 60) >= 0;

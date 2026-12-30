@@ -486,6 +486,99 @@ fn validationDefineReads(st: &St, id: Int, name: &String) -> Bool ~ {
 };
 struct InvParam { pub name: String, pub ty: Type, pub isPub: Bool, pub isGhost: Bool };
 impl Clone for InvParam { };
+fn parseInvariantParams(sourceText: &lex::LexedSource, st: St, label: &String) -> Res<List<InvParam>> ~ {
+    s = st;
+    if !atKind(sourceText, &s, lex::TokenKind::LParen) { return fail(s, catStrS("expected ( after ", catSStr(clone(*label), " name"))); };
+    s.pos = s.pos +| 1;
+    params = [];
+    if !atKind(sourceText, &s, lex::TokenKind::RParen) {
+        ploop = true;
+        while ploop ~ {
+            isPub = atKind(sourceText, &s, lex::TokenKind::KwPub);
+            if isPub { s.pos = s.pos +| 1; };
+            isGhost = atKind(sourceText, &s, lex::TokenKind::KwGhost);
+            if isGhost { s.pos = s.pos +| 1; };
+            Res { st: pnState, out: pnOk } = parseVariable(sourceText, s);
+            if pnOk is Option::None { return fail(pnState, catStrS("expected parameter name in ", clone(*label))); };
+            s = pnState;
+            if !atKind(sourceText, &s, lex::TokenKind::Colon) { return failStr(s, "expected : after parameter name"); };
+            s.pos = s.pos +| 1;
+            Res { st: tyState, out: tyOk } = typeAnnotation(sourceText, s);
+            if tyOk is Option::None { return Res<List<InvParam>> { st: tyState, out: Option::None }; };
+            ty = (tyOk as Option::Some).value;
+            s = tyState;
+            if isGhost && !ghostTypeOf(clone(ty)) { return fail(s, String::fromStr("ghost is written before a type that is a permission or a ghost type")); };
+            if !atKind(sourceText, &s, lex::TokenKind::Comma) && !atKind(sourceText, &s, lex::TokenKind::RParen) {
+                return fail(s, catStrS("expected , or ) after parameter type in ", clone(*label)));
+            };
+            params.push(InvParam { name: (pnOk as Option::Some).value, ty: ty, isPub: isPub, isGhost: isGhost });
+            if atKind(sourceText, &s, lex::TokenKind::Comma) { s.pos = s.pos +| 1; } else { ploop = false; };
+        };
+    };
+    if !atKind(sourceText, &s, lex::TokenKind::RParen) { return fail(s, String::fromStr("expected )")); };
+    s.pos = s.pos +| 1;
+    return ok(s, params);
+};
+fn parseInvariantBody(sourceText: &lex::LexedSource, st: St, label: &String) -> Res<(Bool, Bool, Bool, List<Int>, List<Int>)> ~ {
+    s = st;
+    if !atKind(sourceText, &s, lex::TokenKind::LBrace) { return fail(s, catStrS("expected { for ", catSStr(clone(*label), " body"))); };
+    s.pos = s.pos +| 1;
+    hasInv = false;
+    hasStep = false;
+    monotonic = false;
+    invIds = [];
+    stepIds = [];
+    bloop = true;
+    while bloop ~ {
+        if atEnd(sourceText, &s) || atKind(sourceText, &s, lex::TokenKind::RBrace) { bloop = false; }
+        else if atKind(sourceText, &s, lex::TokenKind::KwInvariant) {
+            s.pos = s.pos +| 1;
+            Res { st: ivState, out: ivOk } = validationBlock(sourceText, s);
+            if ivOk is Option::None { return Res<(Bool, Bool, Bool, List<Int>, List<Int>)> { st: ivState, out: Option::None }; };
+            invIds = (ivOk as Option::Some).value;
+            hasInv = true;
+            s = ivState;
+            if atKind(sourceText, &s, lex::TokenKind::Semi) { s.pos = s.pos +| 1; };
+        } else if atContextual(sourceText, &s, "monotonic") || atContextual(sourceText, &s, "step") {
+            if atContextual(sourceText, &s, "monotonic") { monotonic = true; s.pos = s.pos +| 1; };
+            if !atContextual(sourceText, &s, "step") { return failStr(s, "expected step after monotonic"); };
+            s.pos = s.pos +| 1;
+            Res { st: spState, out: spOk } = validationBlock(sourceText, s);
+            if spOk is Option::None { return Res<(Bool, Bool, Bool, List<Int>, List<Int>)> { st: spState, out: Option::None }; };
+            stepIds = (spOk as Option::Some).value;
+            hasStep = true;
+            s = spState;
+            if atKind(sourceText, &s, lex::TokenKind::Semi) { s.pos = s.pos +| 1; };
+        } else {
+            return fail(s, catStrS("expected invariant or step inside ", clone(*label)));
+        };
+    };
+    if !atKind(sourceText, &s, lex::TokenKind::RBrace) { return fail(s, catStrS("expected } closing ", clone(*label))); };
+    s.pos = s.pos +| 1;
+    return ok(s, (hasInv, hasStep, monotonic, invIds, stepIds));
+};
+fn validateInvariantClauses(st: St, label: &String, atomic: Bool, hasInv: Bool, hasStep: Bool, stateParam: &String, params: &List<InvParam>, invIds: &List<Int>, stepIds: &List<Int>) -> Res<Int> ~ {
+    s = st;
+    if atomic && (!hasInv || !hasStep) { return failStr(s, "atomic_invariant requires both invariant [{ ... }] and step [{ ... }]"); };
+    if !hasInv { return failStr(s, "local_invariant requires invariant [{ ... }]"); };
+    for sv in stepIds {
+        if !validationIsAffirm(&s, sv) { return fail(s, catSStr(clone(*label), " step clauses must be affirm statements")); };
+    };
+    paramNames = HashSet::new();
+    for prm in params { paramNames.insert(clone(prm.name)); };
+    for iv in invIds {
+        if HashSet::contains(&paramNames, stateParam) && validationDefineReads(&s, iv, stateParam) {
+            return fail(s, catStrings(catSStr(clone(*label), " invariant: a define cannot read the state parameter "), clone(*stateParam)));
+        };
+        evalName = validationEvalName(&s, iv);
+        if HashSet::contains(&paramNames, &evalName) {
+            return fail(s, catStrings(catSStr(clone(*label), " invariant: rewrite eval cannot name the parameter "), evalName));
+        };
+        defName = validationDefineName(&s, iv);
+        dp = paramNames.remove(&defName);
+    };
+    return ok(s, 0);
+};
 fn invariantStatement(sourceText: &lex::LexedSource, st: St, atomic: Bool) -> Res<List<Int>> ~ {
     label = if atomic { String::fromStr("atomic_invariant") } else { String::fromStr("local_invariant") };
     s = st; s.pos = s.pos +| 3;
@@ -513,35 +606,10 @@ fn invariantStatement(sourceText: &lex::LexedSource, st: St, atomic: Bool) -> Re
     scoped = clone(outerParams);
     for tp in &tparams { scoped.push(clone(tp)); };
     s.typeParams = scoped;
-    if !atKind(sourceText, &s, lex::TokenKind::LParen) { return fail(s, catStrS("expected ( after ", catSStr(clone(label), " name"))); };
-    s.pos = s.pos +| 1;
-    params = [];
-    if !atKind(sourceText, &s, lex::TokenKind::RParen) {
-        ploop = true;
-        while ploop ~ {
-            isPub = atKind(sourceText, &s, lex::TokenKind::KwPub);
-            if isPub { s.pos = s.pos +| 1; };
-            isGhost = atKind(sourceText, &s, lex::TokenKind::KwGhost);
-            if isGhost { s.pos = s.pos +| 1; };
-            Res { st: pnState, out: pnOk } = parseVariable(sourceText, s);
-            if pnOk is Option::None { return fail(pnState, catStrS("expected parameter name in ", clone(label))); };
-            s = pnState;
-            if !atKind(sourceText, &s, lex::TokenKind::Colon) { return failStr(s, "expected : after parameter name"); };
-            s.pos = s.pos +| 1;
-            Res { st: tyState, out: tyOk } = typeAnnotation(sourceText, s);
-            if tyOk is Option::None { return Res<List<Int>> { st: tyState, out: Option::None }; };
-            ty = (tyOk as Option::Some).value;
-            s = tyState;
-            if isGhost && !ghostTypeOf(clone(ty)) { return fail(s, String::fromStr("ghost is written before a type that is a permission or a ghost type")); };
-            if !atKind(sourceText, &s, lex::TokenKind::Comma) && !atKind(sourceText, &s, lex::TokenKind::RParen) {
-                return fail(s, catStrS("expected , or ) after parameter type in ", clone(label)));
-            };
-            params.push(InvParam { name: (pnOk as Option::Some).value, ty: ty, isPub: isPub, isGhost: isGhost });
-            if atKind(sourceText, &s, lex::TokenKind::Comma) { s.pos = s.pos +| 1; } else { ploop = false; };
-        };
-    };
-    if !atKind(sourceText, &s, lex::TokenKind::RParen) { return fail(s, String::fromStr("expected )")); };
-    s.pos = s.pos +| 1;
+    Res { st: pState, out: pOk } = parseInvariantParams(sourceText, s, &label);
+    if pOk is Option::None { return Res<List<Int>> { st: pState, out: Option::None }; };
+    params = (pOk as Option::Some).value;
+    s = pState;
     stateParam = String::new();
     stateOk = false;
     first = true;
@@ -569,58 +637,12 @@ fn invariantStatement(sourceText: &lex::LexedSource, st: St, atomic: Bool) -> Re
         };
     };
     if !stateOk { return fail(s, catSStr(clone(label), " first parameter must be a runtime Int state")); };
-    if !atKind(sourceText, &s, lex::TokenKind::LBrace) { return fail(s, catStrS("expected { for ", catSStr(clone(label), " body"))); };
-    s.pos = s.pos +| 1;
-    hasInv = false;
-    hasStep = false;
-    monotonic = false;
-    invIds = [];
-    stepIds = [];
-    bloop = true;
-    while bloop ~ {
-        if atEnd(sourceText, &s) || atKind(sourceText, &s, lex::TokenKind::RBrace) { bloop = false; }
-        else if atKind(sourceText, &s, lex::TokenKind::KwInvariant) {
-            s.pos = s.pos +| 1;
-            Res { st: ivState, out: ivOk } = validationBlock(sourceText, s);
-            if ivOk is Option::None { return Res<List<Int>> { st: ivState, out: Option::None }; };
-            invIds = (ivOk as Option::Some).value;
-            hasInv = true;
-            s = ivState;
-            if atKind(sourceText, &s, lex::TokenKind::Semi) { s.pos = s.pos +| 1; };
-        } else if atContextual(sourceText, &s, "monotonic") || atContextual(sourceText, &s, "step") {
-            if atContextual(sourceText, &s, "monotonic") { monotonic = true; s.pos = s.pos +| 1; };
-            if !atContextual(sourceText, &s, "step") { return failStr(s, "expected step after monotonic"); };
-            s.pos = s.pos +| 1;
-            Res { st: spState, out: spOk } = validationBlock(sourceText, s);
-            if spOk is Option::None { return Res<List<Int>> { st: spState, out: Option::None }; };
-            stepIds = (spOk as Option::Some).value;
-            hasStep = true;
-            s = spState;
-            if atKind(sourceText, &s, lex::TokenKind::Semi) { s.pos = s.pos +| 1; };
-        } else {
-            return fail(s, catStrS("expected invariant or step inside ", clone(label)));
-        };
-    };
-    if !atKind(sourceText, &s, lex::TokenKind::RBrace) { return fail(s, catStrS("expected } closing ", clone(label))); };
-    s.pos = s.pos +| 1;
-    if atomic && (!hasInv || !hasStep) { return failStr(s, "atomic_invariant requires both invariant [{ ... }] and step [{ ... }]"); };
-    if !hasInv { return failStr(s, "local_invariant requires invariant [{ ... }]"); };
-    for sv in &stepIds {
-        if !validationIsAffirm(&s, sv) { return fail(s, catSStr(clone(label), " step clauses must be affirm statements")); };
-    };
-    paramNames = HashSet::new();
-    for prm in &params { paramNames.insert(clone(prm.name)); };
-    for iv in &invIds {
-        if HashSet::contains(&paramNames, &stateParam) && validationDefineReads(&s, iv, &stateParam) {
-            return fail(s, catStrings(catSStr(clone(label), " invariant: a define cannot read the state parameter "), clone(stateParam)));
-        };
-        evalName = validationEvalName(&s, iv);
-        if HashSet::contains(&paramNames, &evalName) {
-            return fail(s, catStrings(catSStr(clone(label), " invariant: rewrite eval cannot name the parameter "), evalName));
-        };
-        defName = validationDefineName(&s, iv);
-        dp = paramNames.remove(&defName);
-    };
+    Res { st: bState, out: bOk } = parseInvariantBody(sourceText, s, &label);
+    if bOk is Option::None { return Res<List<Int>> { st: bState, out: Option::None }; };
+    (hasInv, hasStep, monotonic, invIds, stepIds) = (bOk as Option::Some).value;
+    Res { st: vState, out: vOk } = validateInvariantClauses(bState, &label, atomic, hasInv, hasStep, &stateParam, &params, &invIds, &stepIds);
+    if vOk is Option::None { return Res<List<Int>> { st: vState, out: Option::None }; };
+    s = vState;
     s.typeParams = outerParams;
     stateFields.push(clone(stateParam));
     for cn in &ctxNames { stateFields.push(clone(cn)); };
@@ -630,8 +652,7 @@ fn invariantStatement(sourceText: &lex::LexedSource, st: St, atomic: Bool) -> Re
     if hasStep { s.preds.push(PredInfo { name: catStrS("step", clone(invName)), params: [String::fromStr("old"), String::fromStr("new")], clauses: clone(stepIds) }); };
     Res { st: dtState, out: dtOk } = declareInvariantTypes(s, atomic, shared, hasStep, monotonic, &invName, &tparams, &stateFields, &stateTypes, &ctxNames, &ctxTypes);
     if dtOk is Option::None { return Res<List<Int>> { st: dtState, out: Option::None }; };
-    s = dtState;
-    Res { st: n1, out: nameOk } = putName(s, &invName);
+    Res { st: n1, out: nameOk } = putName(dtState, &invName);
     Res { st: n2, out: psOk } = namesList(n1, &tparams);
     Res { st: n3, out: stateNameOk } = putName(n2, &stateParam);
     Res { st: n4, out: ctxOk } = structFieldsNodes(n3, &ctxNames, &ctxTypes, &ctxGhost);
@@ -765,7 +786,12 @@ fn linearStatements(sourceText: &lex::LexedSource, st: St) -> Res<List<Int>> ~ {
     if resultPartsdeclaredOk is Option::None { return Res<List<Int>> { st: resultPartsdeclaredState, out: Option::None }; };
     resultPartsdeclaredValue = (resultPartsdeclaredOk as Option::Some).value;
     s = resultPartsdeclaredState;
-    n = nodeAt(s, resultPartsdeclaredValue);
+    innerId = resultPartsdeclaredValue;
+    n = nodeAt(s, innerId);
+    while n is AstNode::Statement && (n as AstNode::Statement).value is AstStatement::WhereDef ~ {
+        innerId = ((n as AstNode::Statement).value as AstStatement::WhereDef).s;
+        n = nodeAt(s, innerId);
+    };
     name = String::new();
     isStruct = false;
     if n is AstNode::Statement {
@@ -866,7 +892,12 @@ fn ghostStatements(sourceText: &lex::LexedSource, st: St) -> Res<List<Int>> ~ {
     if dOk is Option::None { return Res<List<Int>> { st: dState, out: Option::None }; };
     dVal = (dOk as Option::Some).value;
     s = dState;
-    n = nodeAt(s, dVal);
+    innerIdG = dVal;
+    n = nodeAt(s, innerIdG);
+    while n is AstNode::Statement && (n as AstNode::Statement).value is AstStatement::WhereDef ~ {
+        innerIdG = ((n as AstNode::Statement).value as AstStatement::WhereDef).s;
+        n = nodeAt(s, innerIdG);
+    };
     name = String::new();
     isType = false;
     if n is AstNode::Statement {

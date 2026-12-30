@@ -27,6 +27,9 @@ import elaborate::state {
     TraitLookup,
     isNonTypeKind,
     isProjOwnerKey,
+    isTrivialDropKind,
+    isDroppableInStateEx,
+    ownsHeapInState,
     ConstEq,
     CtorInfo,
     Generic,
@@ -39,6 +42,7 @@ import elaborate::state {
     argAt,
     argsLen,
     checkRefWellFormed,
+    dropCapabilityName,
     expect,
     expectField,
     expectNamed,
@@ -47,10 +51,12 @@ import elaborate::state {
     freshInterface,
     freshSize,
     freshVar,
+    genericBindKeysVals,
     iParam,
     indexIn,
     instanceName,
     intText,
+    isDropBoundName,
     isInterface,
     isPackTypeName,
     isRegion,
@@ -67,6 +73,7 @@ import elaborate::state {
     normalizeTy,
     normalizeTyIn,
     nth,
+    paramHasDropOrCopyInState,
     parseIntCount,
     patBindKey,
     projOwnerKey,
@@ -79,6 +86,7 @@ import elaborate::state {
     sameTy,
     storageShape,
     substAssocTy,
+    substAssocTyIn,
     traitDeclaresAssoc,
     traitDeclaresConst,
     tupleTy,
@@ -460,11 +468,30 @@ fn checkGenericOutlives(st: St, instName: &String, g: &Generic, args: &List<Int>
     };
     return st;
 };
+fn genericBoundsTriviallyOk(st: &St, g: &Generic, args: &List<Int>) -> Bool ~ {
+    if size(&g.projEqs) > 0 || size(&g.quantBounds) > 0 || g.whereNode >= 0 { return false; };
+    for bi in 0..size(&g.bounds) {
+        if bi < size(&g.bounds) {
+            b = &get(g.bounds, bi);
+            if !isDropBoundName(st, &(*b).n) || size(&(*b).ts) > 0 { return false; };
+            pIdx = indexIn(&g.params, &(*b).p);
+            if pIdx < 0 || pIdx >= size(args) { return false; };
+            r = resolve(st, get(*args, pIdx));
+            if r < 0 || r >= size(&st.tys) { return false; };
+            k = (*(&get(st.tys, r))).kind;
+            okK = isTrivialDropKind(k) || k = TyKind::Var || (k = TyKind::Param && size(&st.relaxedDropParams) = 0);
+            if !okK { return false; };
+        };
+    };
+    return true;
+};
+
 fn checkGenericBounds(st: St, instName: &String, g: &Generic, args: &List<Int>) -> St ~ {
     if !hasAnyRequirements(&g.bounds, &g.projEqs, &g.quantBounds, g.whereNode >= 0) { return st; };
     if size(&g.quantBounds) > 0 {
         return typeErrorStrS(st, "generic type ", catSStr(clone(*instName), ": higher-ranked lifetime bounds are not yet supported"));
     };
+    if genericBoundsTriviallyOk(&st, g, args) { return st; };
     let sizeNames: List<String> = [];
     let sizeVals: List<Int> = [];
     let typeNames: List<String> = [];
@@ -501,8 +528,12 @@ fn checkGenericBounds(st: St, instName: &String, g: &Generic, args: &List<Int>) 
             dP4v1 = zonk(&mut st, subj);
             subj = st.ty;
             if !tyContainsVar(&st, subj) {
-                st = checkBound(st, instName, &sizeNames, &sizeVals, &typeNames, &typeVals, b, subj);
-                if st.status != 0 { return st; };
+                sk = kindOf(&st, subj);
+                fastDropOk = isDropBoundName(&st, &b.n) && size(&b.ts) = 0 && isTrivialDropKind(sk);
+                if !fastDropOk {
+                    st = checkBound(st, instName, &sizeNames, &sizeVals, &typeNames, &typeVals, b, subj);
+                    if st.status != 0 { return st; };
+                };
             };
         };
     };
@@ -577,6 +608,162 @@ fn ensureInstanceAt(st: St, t: Int, sourceUse: Bool) -> St ~ {
     st.ty = savedTy;
     return st;
 };
+fn ensureEnumInstance(st: St, t: Int, x: &Ty, name: &String, scopedKey: &String, g: &Generic, effArgs: &List<Int>) -> St ~ {
+    instVariants = [];
+    instFieldNames = [];
+    instFieldTypes = [];
+    enumFieldsChangedByEq = false;
+    vi = 0;
+    while vi < size(g.variantNames)
+        [{
+            affirm vi >= 0;
+            affirm size(instVariants) = vi;
+            affirm size(instFieldNames) = vi;
+            affirm size(instFieldTypes) = vi;
+        }] ~ {
+        vname = replaceVariantOwner(get(&g.variantNames, vi), name);
+        vFieldNames = [];
+        if vi < size(g.variantFieldNames) { vFieldNames = clone(get(&g.variantFieldNames, vi)); };
+        vFieldTys = [];
+        if vi < size(g.variantFieldTypes) { vFieldTys = clone(get(&g.variantFieldTypes, vi)); };
+        st = instanceFields(st, &g.params, effArgs, &vFieldTys);
+        if !st.ok {
+            parts = [];
+            for p in &g.params {
+                if isTypeName(p) { parts.push(catSStr(p, " is a type")); } else if isInterfaceParamName(p) { parts.push(catSStr(p, " is an interface")); } else { parts.push(catSStr(p, " is a size")); };
+            };
+            return typeErrorSStr(st, catStrings(cat3S(name, " gives a size where ", catSStr(x.name, " wants a type, or a type where it wants a size (")), joinWith(&parts, ", ")), ")");
+        };
+        normVFields = takeTeTypes(&mut st);
+        if st.hasProjections {
+            let nvf: List<Int> = [];
+            for ft in &normVFields {
+                st = normalizeTy(st, ft);
+                if st.status != 0 { return st; };
+                if st.ty != ft { enumFieldsChangedByEq = true; };
+                nvf.push(st.ty);
+            };
+            normVFields = nvf;
+        };
+        instVariants.push(vname);
+        instFieldNames.push(vFieldNames);
+        instFieldTypes.push(normVFields);
+        vi = vi + 1;
+    };
+    if st.eqScopeId > 0 && enumFieldsChangedByEq {
+        hadTypeE = HashMap::contains(&st.types, name);
+        let addedScopedKeys: List<String> = [];
+        vi = 0;
+        while vi < size(instVariants) [{ affirm vi >= 0; }] ~ {
+            vname = get(&instVariants, vi);
+            vsk = cat3S(intText(st.eqScopeId), " ", vname);
+            addedScopedKeys.push(clone(vsk));
+            vfNames = clone(get(&instFieldNames, vi));
+            st.scopedCtors.insert(vsk, CtorInfo { owner: clone(*name), ownerTy: t, pubFlags: allTrueFlags(size(&vfNames)), imported: false, names: vfNames, types: clone(get(&instFieldTypes, vi)) });
+            vi = vi + 1;
+        };
+        if !hadTypeE { st.types.insert(clone(*name), clone(instVariants)); };
+        st.scopedInsts.insertBorrowed(scopedKey);
+        seenE1 = [clone(*name)];
+        for vftList in &instFieldTypes {
+            for vftChk in vftList {
+                st = checkInstantiatedFieldTy(st, vftChk, vftChk, &seenE1, 0);
+                if st.status != 0 {
+                    st.scopedInsts.remove(scopedKey);
+                    if !hadTypeE { st.types.remove(name); };
+                    for skRm in &addedScopedKeys { st.scopedCtors.remove(skRm); };
+                    return st;
+                };
+            };
+        };
+        stu2 = HashMap::new(); st.storeCache = stu2; stu2r = HashMap::new(); st.refWfGenCache = stu2r;
+        return st;
+    };
+    if st.trialRound && !HashMap::contains(&st.types, name) { st.trialTypes.push(clone(*name)); };
+    vi = 0;
+    while vi < size(instVariants) [{ affirm vi >= 0; }] ~ {
+        vname = get(&instVariants, vi);
+        if st.trialRound && !HashMap::contains(&st.ctors, vname) { st.trialCtors.push(clone(vname)); };
+        vfNames = clone(get(&instFieldNames, vi));
+        st.ctors.insert(clone(vname), CtorInfo { owner: clone(*name), ownerTy: t, pubFlags: allTrueFlags(size(&vfNames)), imported: false, names: vfNames, types: clone(get(&instFieldTypes, vi)) });
+        vi = vi + 1;
+    };
+    st.types.insert(clone(*name), clone(instVariants));
+    if st.eqScopeId > 0 { st.scopedInsts.insertBorrowed(scopedKey); };
+    seenE2 = [clone(*name)];
+    for vftList in &instFieldTypes {
+        for vftChk in vftList {
+            st = checkInstantiatedFieldTy(st, vftChk, vftChk, &seenE2, 0);
+            if st.status != 0 {
+                if st.eqScopeId > 0 { st.scopedInsts.remove(scopedKey); };
+                st.types.remove(name);
+                for rv in &instVariants { st.ctors.remove(rv); };
+                return st;
+            };
+        };
+    };
+    stu3 = HashMap::new(); st.storeCache = stu3; stu3r = HashMap::new(); st.refWfGenCache = stu3r;
+    return st;
+};
+fn ensureStructInstance(st: St, t: Int, x: &Ty, name: &String, scopedKey: &String, g: &Generic, effArgs: &List<Int>) -> St ~ {
+    st = instanceFields(st, &g.params, effArgs, &g.types);
+    if !st.ok {
+        parts = [];
+        for p in &g.params {
+            if isTypeName(p) { parts.push(catSStr(p, " is a type")); } else if isInterfaceParamName(p) { parts.push(catSStr(p, " is an interface")); } else { parts.push(catSStr(p, " is a size")); };
+        };
+        return typeErrorSStr(st, catStrings(cat3S(name, " gives a size where ", catSStr(x.name, " wants a type, or a type where it wants a size (")), joinWith(&parts, ", ")), ")");
+    };
+    fields = takeTeTypes(&mut st);
+    fieldsChangedByEq = false;
+    if st.hasProjections {
+        normFields = [];
+        for ft in &fields {
+            st = normalizeTy(st, ft);
+            if st.status != 0 { return st; };
+            if st.ty != ft { fieldsChangedByEq = true; };
+            normFields.push(st.ty);
+        };
+        fields = normFields;
+    };
+    if st.eqScopeId > 0 && fieldsChangedByEq {
+        hadTypeS = HashMap::contains(&st.types, name);
+        st.scopedCtors.insert(clone(*scopedKey), CtorInfo { owner: clone(*name), ownerTy: t, names: clone(g.names), types: clone(fields), pubFlags: clone(g.pubFlags), imported: g.imported });
+        st.scopedInsts.insertBorrowed(scopedKey);
+        if !hadTypeS { st.types.insert(clone(*name), [clone(*name)]); };
+        seenS1 = [clone(*name)];
+        for ftChkS in &fields {
+            st = checkInstantiatedFieldTy(st, ftChkS, ftChkS, &seenS1, 0);
+            if st.status != 0 {
+                st.scopedCtors.remove(scopedKey);
+                st.scopedInsts.remove(scopedKey);
+                if !hadTypeS { st.types.remove(name); };
+                return st;
+            };
+        };
+        stu4 = HashMap::new(); st.storeCache = stu4; stu4r = HashMap::new(); st.refWfGenCache = stu4r;
+        return st;
+    };
+    if st.trialRound {
+        if !HashMap::contains(&st.types, name) { st.trialTypes.push(clone(*name)); };
+        if !HashMap::contains(&st.ctors, name) { st.trialCtors.push(clone(*name)); };
+    };
+    st.types.insert(clone(*name), [clone(*name)]);
+    st.ctors.insert(clone(*name), CtorInfo { owner: clone(*name), ownerTy: t, names: clone(g.names), types: clone(fields), pubFlags: clone(g.pubFlags), imported: g.imported });
+    if st.eqScopeId > 0 { st.scopedInsts.insertBorrowed(scopedKey); };
+    seenS2 = [clone(*name)];
+    for ftChk in &fields {
+        st = checkInstantiatedFieldTy(st, ftChk, ftChk, &seenS2, 0);
+        if st.status != 0 {
+            if st.eqScopeId > 0 { st.scopedInsts.remove(scopedKey); };
+            st.types.remove(name);
+            st.ctors.remove(name);
+            return st;
+        };
+    };
+    stu5 = HashMap::new(); st.storeCache = stu5; stu5r = HashMap::new(); st.refWfGenCache = stu5r;
+    return st;
+};
 fn ensureInstanceAtCore(st: St, t: Int, sourceUse: Bool) -> St ~ {
     if st.status != 0 { return st; };
     x = tyAt(st, t);
@@ -616,6 +803,11 @@ fn ensureInstanceAtCore(st: St, t: Int, sourceUse: Bool) -> St ~ {
         if size(&(*gRef).params) != 1 { return st; };
         if !isRegionParamName(&get((*gRef).params, 0)) { return st; };
     };
+    if cached && !sourceUse {
+        if !mentionsParameter(&st, t) { return st; };
+        if size(&(*gRef).bounds) = 0 && size(&(*gRef).projEqs) = 0 && (*gRef).whereNode < 0 { return st; };
+        if size(&x.args) = size(&(*gRef).params) && genericBoundsTriviallyOk(&st, gRef, &x.args) { return st; };
+    };
     g = clone(*gRef);
     effArgs = clone(x.args);
     if size(effArgs) + 1 = size(g.params) {
@@ -640,8 +832,12 @@ fn ensureInstanceAtCore(st: St, t: Int, sourceUse: Bool) -> St ~ {
                 if st.status != 0 { return st; };
                 i = i + 1;
             };
-            if hasAnyRequirements(&g.bounds, &g.projEqs, &g.quantBounds, g.whereNode >= 0) {
-                st = checkGenericBounds(st, &name, &g, &effArgs);
+            if mentionsParameter(&st, t) || tyContainsVar(&st, t) || size(&g.quantBounds) > 0 {
+                if hasAnyRequirements(&g.bounds, &g.projEqs, &g.quantBounds, g.whereNode >= 0) {
+                    st = checkGenericBounds(st, &name, &g, &effArgs);
+                };
+            } else if g.whereNode >= 0 {
+                st = checkGenericOutlives(st, &name, &g, &effArgs);
             };
             return st;
         };
@@ -663,159 +859,9 @@ fn ensureInstanceAtCore(st: St, t: Int, sourceUse: Bool) -> St ~ {
     st = checkGenericBounds(st, &name, &g, &effArgs);
     if st.status != 0 { return st; };
     if g.isEnum {
-        instVariants = [];
-        instFieldNames = [];
-        instFieldTypes = [];
-        enumFieldsChangedByEq = false;
-        vi = 0;
-        while vi < size(g.variantNames)
-            [{
-                affirm vi >= 0;
-                affirm size(instVariants) = vi;
-                affirm size(instFieldNames) = vi;
-                affirm size(instFieldTypes) = vi;
-            }] ~ {
-            vname = replaceVariantOwner(get(&g.variantNames, vi), &name);
-            vFieldNames = [];
-            if vi < size(g.variantFieldNames) { vFieldNames = clone(get(&g.variantFieldNames, vi)); };
-            vFieldTys = [];
-            if vi < size(g.variantFieldTypes) { vFieldTys = clone(get(&g.variantFieldTypes, vi)); };
-            st = instanceFields(st, &g.params, &effArgs, &vFieldTys);
-            if !st.ok {
-                parts = [];
-                for p in &g.params {
-                    if isTypeName(p) { parts.push(catSStr(p, " is a type")); } else if isInterfaceParamName(p) { parts.push(catSStr(p, " is an interface")); } else { parts.push(catSStr(p, " is a size")); };
-                };
-                return typeErrorSStr(st, catStrings(cat3S(name, " gives a size where ", catSStr(x.name, " wants a type, or a type where it wants a size (")), joinWith(&parts, ", ")), ")");
-            };
-            normVFields = takeTeTypes(&mut st);
-            if st.hasProjections {
-                let nvf: List<Int> = [];
-                for ft in &normVFields {
-                    st = normalizeTy(st, ft);
-                    if st.status != 0 { return st; };
-                    if st.ty != ft { enumFieldsChangedByEq = true; };
-                    nvf.push(st.ty);
-                };
-                normVFields = nvf;
-            };
-            instVariants.push(vname);
-            instFieldNames.push(vFieldNames);
-            instFieldTypes.push(normVFields);
-            vi = vi + 1;
-        };
-        if st.eqScopeId > 0 && enumFieldsChangedByEq {
-            hadTypeE = HashMap::contains(&st.types, &name);
-            let addedScopedKeys: List<String> = [];
-            vi = 0;
-            while vi < size(instVariants) [{ affirm vi >= 0; }] ~ {
-                vname = get(&instVariants, vi);
-                vsk = cat3S(intText(st.eqScopeId), " ", vname);
-                addedScopedKeys.push(clone(vsk));
-                vfNames = clone(get(&instFieldNames, vi));
-                st.scopedCtors.insert(vsk, CtorInfo { owner: clone(name), ownerTy: t, pubFlags: allTrueFlags(size(&vfNames)), imported: false, names: vfNames, types: clone(get(&instFieldTypes, vi)) });
-                vi = vi + 1;
-            };
-            if !hadTypeE { st.types.insert(clone(name), clone(instVariants)); };
-            st.scopedInsts.insertBorrowed(&scopedKey);
-            seenE1 = [clone(name)];
-            for vftList in &instFieldTypes {
-                for vftChk in vftList {
-                    st = checkInstantiatedFieldTy(st, vftChk, vftChk, &seenE1, 0);
-                    if st.status != 0 {
-                        st.scopedInsts.remove(&scopedKey);
-                        if !hadTypeE { st.types.remove(&name); };
-                        for skRm in &addedScopedKeys { st.scopedCtors.remove(skRm); };
-                        return st;
-                    };
-                };
-            };
-            stu2 = HashMap::new(); st.storeCache = stu2; stu2r = HashMap::new(); st.refWfGenCache = stu2r;
-            return st;
-        };
-        if st.trialRound && !HashMap::contains(&st.types, &name) { st.trialTypes.push(clone(name)); };
-        vi = 0;
-        while vi < size(instVariants) [{ affirm vi >= 0; }] ~ {
-            vname = get(&instVariants, vi);
-            if st.trialRound && !HashMap::contains(&st.ctors, vname) { st.trialCtors.push(clone(vname)); };
-            vfNames = clone(get(&instFieldNames, vi));
-            st.ctors.insert(clone(vname), CtorInfo { owner: clone(name), ownerTy: t, pubFlags: allTrueFlags(size(&vfNames)), imported: false, names: vfNames, types: clone(get(&instFieldTypes, vi)) });
-            vi = vi + 1;
-        };
-        st.types.insert(clone(name), clone(instVariants));
-        if st.eqScopeId > 0 { st.scopedInsts.insertBorrowed(&scopedKey); };
-        seenE2 = [clone(name)];
-        for vftList in &instFieldTypes {
-            for vftChk in vftList {
-                st = checkInstantiatedFieldTy(st, vftChk, vftChk, &seenE2, 0);
-                if st.status != 0 {
-                    if st.eqScopeId > 0 { st.scopedInsts.remove(&scopedKey); };
-                    st.types.remove(&name);
-                    for rv in &instVariants { st.ctors.remove(rv); };
-                    return st;
-                };
-            };
-        };
-        stu3 = HashMap::new(); st.storeCache = stu3; stu3r = HashMap::new(); st.refWfGenCache = stu3r;
-        return st;
+        return ensureEnumInstance(st, t, &x, &name, &scopedKey, &g, &effArgs);
     };
-    st = instanceFields(st, &g.params, &effArgs, &g.types);
-    if !st.ok {
-        parts = [];
-        for p in &g.params {
-            if isTypeName(p) { parts.push(catSStr(p, " is a type")); } else if isInterfaceParamName(p) { parts.push(catSStr(p, " is an interface")); } else { parts.push(catSStr(p, " is a size")); };
-        };
-        return typeErrorSStr(st, catStrings(cat3S(name, " gives a size where ", catSStr(x.name, " wants a type, or a type where it wants a size (")), joinWith(&parts, ", ")), ")");
-    };
-    fields = takeTeTypes(&mut st);
-    fieldsChangedByEq = false;
-    if st.hasProjections {
-        normFields = [];
-        for ft in &fields {
-            st = normalizeTy(st, ft);
-            if st.status != 0 { return st; };
-            if st.ty != ft { fieldsChangedByEq = true; };
-            normFields.push(st.ty);
-        };
-        fields = normFields;
-    };
-    if st.eqScopeId > 0 && fieldsChangedByEq {
-        hadTypeS = HashMap::contains(&st.types, &name);
-        st.scopedCtors.insert(clone(scopedKey), CtorInfo { owner: clone(name), ownerTy: t, names: clone(g.names), types: clone(fields), pubFlags: clone(g.pubFlags), imported: g.imported });
-        st.scopedInsts.insertBorrowed(&scopedKey);
-        if !hadTypeS { st.types.insert(clone(name), [clone(name)]); };
-        seenS1 = [clone(name)];
-        for ftChkS in &fields {
-            st = checkInstantiatedFieldTy(st, ftChkS, ftChkS, &seenS1, 0);
-            if st.status != 0 {
-                st.scopedCtors.remove(&scopedKey);
-                st.scopedInsts.remove(&scopedKey);
-                if !hadTypeS { st.types.remove(&name); };
-                return st;
-            };
-        };
-        stu4 = HashMap::new(); st.storeCache = stu4; stu4r = HashMap::new(); st.refWfGenCache = stu4r;
-        return st;
-    };
-    if st.trialRound {
-        if !HashMap::contains(&st.types, &name) { st.trialTypes.push(clone(name)); };
-        if !HashMap::contains(&st.ctors, &name) { st.trialCtors.push(clone(name)); };
-    };
-    st.types.insert(clone(name), [clone(name)]);
-    st.ctors.insert(clone(name), CtorInfo { owner: clone(name), ownerTy: t, names: clone(g.names), types: clone(fields), pubFlags: clone(g.pubFlags), imported: g.imported });
-    if st.eqScopeId > 0 { st.scopedInsts.insertBorrowed(&scopedKey); };
-    seenS2 = [clone(name)];
-    for ftChk in &fields {
-        st = checkInstantiatedFieldTy(st, ftChk, ftChk, &seenS2, 0);
-        if st.status != 0 {
-            if st.eqScopeId > 0 { st.scopedInsts.remove(&scopedKey); };
-            st.types.remove(&name);
-            st.ctors.remove(&name);
-            return st;
-        };
-    };
-    stu5 = HashMap::new(); st.storeCache = stu5; stu5r = HashMap::new(); st.refWfGenCache = stu5r;
-    return st;
+    return ensureStructInstance(st, t, &x, &name, &scopedKey, &g, &effArgs);
 };
 fn regionInScope(st: St, r: Int) -> St ~ {
     rr = resolve(st, r);
@@ -1288,6 +1334,33 @@ fn checkConstruct(st: St, ty0: Int, fields: &List<String>, argTys0: &List<Int>) 
         st = expect(st, cat3S(catStrS("field ", clone(get(fields, i))), " of ", ctorName), get(declTypes, i), get(argTys, i));
         if st.status != 0 { return st; };
         i = i + 1;
+    };
+    dCgb = zonk(&mut st, ty);
+    tyZ = st.ty;
+    if tyZ >= 0 && tyZ < size(&st.tys) {
+        txZR = &get(st.tys, tyZ);
+        if (*txZR).kind = TyKind::Named && size(&(*txZR).args) > 0 {
+            gCIdx = st.generics.lookupIndex(&(*txZR).name);
+            if gCIdx >= 0 {
+                gCRef = st.generics.valueRefAt(gCIdx);
+                if (size(&(*gCRef).bounds) > 0 || size(&(*gCRef).projEqs) > 0 || (*gCRef).whereNode >= 0) && !genericBoundsTriviallyOk(&st, gCRef, &(*txZR).args) {
+                    gCopy = clone(*gCRef);
+                    effCArgs = clone((*txZR).args);
+                    if size(&effCArgs) < size(&gCopy.params) && size(&effCArgs) + 1 = size(&gCopy.params) {
+                        lastCP = get(&gCopy.params, size(&effCArgs));
+                        if isRegionParamName(&lastCP) {
+                            st = rSystem(st);
+                            effCArgs.push(st.ty);
+                        };
+                    };
+                    if size(&effCArgs) = size(&gCopy.params) {
+                        instNmC = rawInstanceName(&st, tyZ);
+                        st = checkGenericBounds(st, &instNmC, &gCopy, &effCArgs);
+                        if st.status != 0 { return st; };
+                    };
+                };
+            };
+        };
     };
     st.ty = ty;
     return st;
@@ -1972,6 +2045,33 @@ fn noGhostIn(st: St, what: String, t: Int) -> St ~ {
     if st.ok {
         return typeError(st, catSStr(cat3S(catStrS("a permission and a value of a linear type are used exactly once, so ", what), " cannot hold ", render(st, t2)), ", which is or holds one"));
     };
+    if mentionsParameter(&st, t2) {
+        st = isDroppable(st, t2);
+        if !st.ok {
+            return typeError(st, catSStr(catStrings(catSStr(catStrS("a value without Drop cannot be stored in ", what), ": "), render(st, t2)), " does not satisfy Drop"));
+        };
+    };
+    return st;
+};
+
+fn paramHasDropOrCopy(st: &St, pName: &String) -> Bool ~ {
+    return paramHasDropOrCopyInState(st, pName);
+};
+
+fn isDroppable(st: St, t: Int) -> St ~ {
+    r0 = resolve(&st, t);
+    if r0 >= 0 && r0 < size(&st.tys) {
+        k0 = (*(&get(st.tys, r0))).kind;
+        if isTrivialDropKind(k0) || k0 = TyKind::Var || (k0 = TyKind::Param && size(&st.relaxedDropParams) = 0) {
+            st.ok = true;
+            return st;
+        };
+        if k0 = TyKind::Block { st.ok = false; return st; };
+    };
+    let seenD: HashSet<String> = HashSet::new();
+    let emptyStack: List<String> = [];
+    okD = isDroppableInStateEx(&mut st, t, 96, &mut seenD, &emptyStack, 8, true);
+    st.ok = okD;
     return st;
 };
 
@@ -2054,7 +2154,7 @@ fn ghostGo(st: St, t0: Int) -> St ~ {
     };
 };
 fn ghostNamed(st: St, t: Int, x: &Ty, n: &String) -> St ~ {
-    if HashSet::contains(&st.drops, &x.name) { st.ok = false; return st; };
+    if HashSet::contains(&st.drops, &x.name) || HashSet::contains(&st.pendingDrops, &x.name) { st.ok = false; return st; };
     if HashSet::contains(&st.linearTypes, &x.name) { st.ok = true; return st; };
     if size(x.args) > 0 && !HashMap::contains(&st.types, n) { st = ensureInstance(st, t); };
     st.seen.push(clone(n));
@@ -2376,65 +2476,9 @@ fn refGo(st: St, t0: Int, unknownCanHoldRef: Bool) -> St ~ {
 
 // Whether a value of a type owns something on the heap (ownsHeap); st.ok
 fn ownsHeap(st: St, t: Int) -> St ~ {
-    return ownsGo(st, t, []);
-};
-fn ownsGo(st: St, t0: Int, seen: List<String>) -> St ~ {
     if st.status != 0 { st.ok = false; return st; };
-    dP4v12 = zonk(&mut st, t0);
-    t = st.ty;
-    x = tyAt(st, t);
-    if x.kind = TyKind::Closure || isStorageTy(&st, t) { st.ok = true; return st; };
-    if x.kind = TyKind::Array || x.kind = TyKind::Uninit { return ownsGo(st, nth(&x.args, 0), seen); };
-    if x.kind = TyKind::Tuple {
-        owns = false;
-        for a in x.args {
-            st = ownsGo(st, a, clone(seen));
-            if st.ok { owns = true; };
-        };
-        st.ok = owns;
-        return st;
-    };
-    if x.kind = TyKind::Named {
-        n = instanceName(st, t);
-        if indexIn(&seen, &n) >= 0 || x.name.eqStr("Self") { st.ok = false; return st; };
-        if HashSet::contains(&st.drops, &x.name) { st.ok = true; return st; };
-        if size(x.args) > 0 && !HashMap::contains(&st.types, &n) { st = ensureInstance(st, t); };
-        inner = clone(seen); inner.push(clone(n));
-        owns = false;
-        tIdx = st.types.lookupIndex(&n);
-        if tIdx >= 0 {
-            ctors = clone(*st.types.valueRefAt(tIdx));
-            for c in &ctors {
-                cIdx = st.ctors.lookupIndex(c);
-                if cIdx >= 0 {
-                    fts = clone((*st.ctors.valueRefAt(cIdx)).types);
-                    for ft in &fts {
-                        st = ownsGo(st, ft, clone(inner));
-                        if st.ok { owns = true; };
-                    };
-                };
-            };
-        };
-        st.ok = owns;
-        return st;
-    };
-    if x.kind = TyKind::Variant {
-        owns = false;
-        cIdx = st.ctors.lookupIndex(&x.name);
-        if cIdx >= 0 {
-            ci = st.ctors.valueRefAt(cIdx);
-            ownerBase = baseNameOf(&(*ci).owner);
-            if HashSet::contains(&st.drops, &ownerBase) { st.ok = true; return st; };
-            fts = clone((*ci).types);
-            for ft in &fts {
-                st = ownsGo(st, ft, clone(seen));
-                if st.ok { owns = true; };
-            };
-        };
-        st.ok = owns;
-        return st;
-    };
-    st.ok = false;
+    let ohSeen: HashSet<String> = HashSet::new();
+    st.ok = ownsHeapInState(&mut st, t, &mut ohSeen, 64);
     return st;
 };
 fn checkFieldType(st: St, t0: Int) -> St ~ {

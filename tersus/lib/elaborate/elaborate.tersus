@@ -38,9 +38,11 @@ import data::codec::codec {
     tokenize
 };
 import data::codec::codec {
+    catStrS,
     isInterfaceParamName,
     isLifetimeParamName,
     isRegionParamName,
+    isTupleOwnerKey,
     regionParamBase,
     tupleOwnerKey
 };
@@ -173,6 +175,7 @@ import elaborate::state {
     TyKind,
     Way,
     BoundInfo,
+    ConstEq,
     ConstInfo,
     CtorInfo,
     DefState,
@@ -196,6 +199,7 @@ import elaborate::state {
     allTrueFlags,
     collectLifetimesInTy,
     drainPendingOutlives,
+    dropCapabilityName,
     emptyDefState,
     enumGeneric,
     genericHasTrailingRegion,
@@ -204,6 +208,9 @@ import elaborate::state {
     indexIn,
     initialSingletons,
     intText,
+    isDropBoundName,
+    isPackTypeName,
+    isTypeName,
     kindOf,
     loadImpliedParamOutlives,
     modelSliceName,
@@ -217,6 +224,7 @@ import elaborate::state {
     protocolStr,
     pushSizeParams,
     rParam,
+    resolve,
     structGeneric,
     structGenericWith,
     takeNames,
@@ -241,17 +249,21 @@ import elaborate::traits {
     argListOf,
     checkDefinitions,
     checkImplOverlap,
+    collectTypeParamsInTySimple,
+    defaultDropBoundsForParams,
     drainPendingBoundCalls,
     emitInstances,
     finishImplHeaders,
     implFunctionName,
     isClosureValue,
     loadOutlivesFromWhere,
+    normalizeRelaxedDropBounds,
     optName,
     parseImplFnParts,
     recordImplHeader,
     selfOf,
     boundsWithQuantOf,
+    validateLoadedDropProvider,
     wherePredsWithQuantOf
 };
 import elaborate::units { answerLoad, answerLoadWith, answerLoadWithCache };
@@ -274,7 +286,7 @@ fn newState() -> St ~ {
     return St {
         nodes: [], tys: initialSingletons(), subst: HashMap::new(), sizeSubst: HashMap::new(), regionSubst: HashMap::new(), lifetimeSubst: HashMap::new(), next: 0, localNames: HashMap::new(), rewrittenNodes: [], trialRound: false, trialLent: false, coverageTrial: [], trialTypes: [], trialCtors: [], trialFns: [],
         wireProtocols: HashMap::new(), wireOwnership: HashMap::new(), unitKey: String::new(), templateFacts: [], ordinaryFrames: [], ownTypes: HashSet::new(), genericCalls: [], genericBodies: HashMap::new(), genericNested: [], way: Way { functions: [], params: [], given: [] },
-        types: HashMap::new(), ctors: HashMap::new(), generics: HashMap::new(), linearTypes: HashSet::new(), ghostTypes: HashSet::new(), ghostFns: HashSet::new(), drops: HashSet::new(),
+        types: HashMap::new(), ctors: HashMap::new(), generics: HashMap::new(), linearTypes: HashSet::new(), ghostTypes: HashSet::new(), ghostFns: HashSet::new(), drops: HashSet::new(), pendingDrops: HashSet::new(), relaxedDropParams: [],
         traits: HashSet::new(), traitFns: HashMap::new(), traitParams: HashMap::new(), traitSupers: HashMap::new(), traitWhere: HashMap::new(), traitAssocTypes: HashMap::new(), implAssocTypes: HashMap::new(), consts: HashMap::new(), constFns: HashSet::new(), constFnDefs: HashMap::new(), traitAssocConsts: HashMap::new(), implAssocConsts: HashMap::new(), constEqs: [], constEvalStack: [], projEqs: [], pendingProjEqs: [], activeBounds: [], currentTrait: String::new(), currentImplTrait: String::new(), currentImplOwner: String::new(), currentImplSelfParam: String::new(), eqScopeId: 0, hasProjections: false, normFatal: false, scopedCtors: HashMap::new(), scopedInsts: HashSet::new(), traitSelf: [], defState: emptyDefState(), declAttrs: HashMap::new(), declSpans: HashMap::new(), contractParams: ContractParams { old: HashMap::new(), mutHolders: [] }, curLine: 0, curCol: 0, derivedFns: [], inTrait: false, assoc: HashMap::new(), implHeaders: emptyImplHeaders(), implArgs: HashMap::new(), implBounds: HashMap::new(), implBoundsNodes: HashMap::new(), implWhereNodes: HashMap::new(), implProjEqs: HashMap::new(), implSpecs: HashMap::new(), blanketStack: [], ownerViews: [], logging: false, implDefined: [], ghostCache: HashMap::new(), refCache: HashMap::new(), refWfGenCache: HashMap::new(), storeCache: HashMap::new(), boundedParts: noBoundedParts(), big: [], undo: [], sizeUndo: [], regionUndo: [], lifetimeUndo: [], templates: HashMap::new(), references: HashMap::new(), referenceList: [], boundStubs: HashMap::new(), boundStubSigs: [], boundMethodWhere: HashMap::new(), genericOut: [], genericTypes: [], fns: HashMap::new(), scopes: oneScope(),
         ret: 0 - 1, programReturn: 0 - 1, sizeScope: [], typeScope: [], regionScope: [], lifetimeScope: [], paramLifetimes: HashMap::new(), lifetimeOutlives: [], typeOutlives: [], pendingLtOutlives: [], pendingTyOutlives: [], fnLtRequires: HashMap::new(), fnTyRequires: HashMap::new(), currentRegion: 0 - 1, activeLocals: [], withTargets: [], withLocals: [], escapedLocals: HashMap::new(), implicitRegions: HashSet::new(), ignoreRegions: false, readOnly: [], mutParams: [], writes: [], aliasNames: [], aliasPlaces: [], originNames: [], originRoots: [], refResultNames: [], refResultParams: [], refResultFroms: [], resultFrom: [], params: [], current: String::new(), inGhost: false, inLocalOpen: false, loopJumps: [],
         predeclared: HashSet::new(), impls: HashSet::new(), builtinByKey: [], builtinValues: [], builtinSchemes: [],
@@ -612,7 +624,28 @@ fn loadInterfaceDefs(st: St, nodes: &List<AstNode>, defsNode: Int) -> St ~ {
     return st;
 };
 
-fn loadInterfaceTemplates(st: St, nodes: &List<AstNode>, templatesNode: Int, base: Int) -> St ~ {
+fn normalizeLoadedBounds<'a>(st: &mut St, typeParams: &List<String>, bounds: List<BoundInfo>, dropCap: &String, skipSelfDefault: Bool, wherePrefix: Str<'a>, whereName: &String) -> List<BoundInfo> writes(st) ~ {
+    needsFull = false;
+    bi = 0;
+    nB = size(&bounds);
+    while bi < nB && !needsFull [{ affirm bi >= 0; }] shrinks nB - bi {
+        if bi < size(&bounds) {
+            bn = &get(bounds, bi).n;
+            if (*bn).startsWith("?") || isDropBoundName(st, bn) { needsFull = true; };
+        };
+        bi = bi + 1;
+    };
+    if needsFull {
+        (normB, relUnused) = normalizeRelaxedDropBounds(st, typeParams, &bounds, skipSelfDefault, catStrS(wherePrefix, clone(*whereName)));
+        return normB;
+    };
+    out = bounds;
+    let noRel: List<String> = [];
+    for db in defaultDropBoundsForParams(typeParams, dropCap, &noRel) { out.push(clone(db)); };
+    return out;
+};
+
+fn loadInterfaceTemplates(st: St, nodes: &List<AstNode>, templatesNode: Int, base: Int, dropCapIface: &String) -> St ~ {
     for e in listItems(nodes, templatesNode) {
         entry = entryOf(nodes, e);
         if entry is AstEntry::TemplateEntry {
@@ -649,13 +682,33 @@ fn loadInterfaceTemplates(st: St, nodes: &List<AstNode>, templatesNode: Int, bas
                     st = wherePredsWithQuantOf(st, tWhNode);
                     st.activeBounds = outerAB;
                     if st.status != 0 { st.lifetimeScope = outerTmLt; st.currentRegion = outerTmReg; return st; };
-                    for wb in &st.boundsRes.bounds { bounds.push(clone(wb)); };
+                    bsLenTm = size(&bounds);
+                    for wb in &st.boundsRes.bounds {
+                        dupRelTm = false;
+                        if wb.n.startsWith("?") {
+                            for biTm in 0..bsLenTm {
+                                if biTm < size(&bounds) {
+                                    ebTm = &get(bounds, biTm);
+                                    if (*ebTm).p = wb.p && (*ebTm).n = wb.n { dupRelTm = true; };
+                                };
+                            };
+                        };
+                        if !dupRelTm { bounds.push(clone(wb)); };
+                    };
                     for we in &st.boundsRes.projEqs { tEqs.push(clone(we)); };
                     for wc in &st.boundsRes.constEqs { tConstEqs.push(clone(wc)); };
                     for wqb in &st.defState.quantBoundsOut { tQBounds.push(clone(wqb)); };
                 };
                 st.lifetimeScope = outerTmLt;
                 st.currentRegion = outerTmReg;
+                let normTmBounds: List<BoundInfo> = [];
+                if size(&fsTypes) > 0 {
+                    normTmBounds = normalizeLoadedBounds(&mut st, &fsTypes, bounds, dropCapIface, true, " of ", &name);
+                    if st.status != 0 { return st; };
+                } else {
+                    normTmBounds = bounds;
+                };
+                bounds = normTmBounds;
                 tmFrom = fsFroms;
                 if size(&tmFrom) = 0 {
                     rkTm = kindOf(&st, fsRty);
@@ -684,7 +737,7 @@ fn loadInterfaceTemplates(st: St, nodes: &List<AstNode>, templatesNode: Int, bas
     return st;
 };
 
-fn loadInterfaceGenericBounds(st: St, nodes: &List<AstNode>, genericBoundsNode: Int, base: Int) -> St ~ {
+fn loadInterfaceGenericBounds(st: St, nodes: &List<AstNode>, genericBoundsNode: Int, base: Int, dropCapIface: &String) -> St ~ {
     for e in listItems(nodes, genericBoundsNode) {
         entry = entryOf(nodes, e);
         if entry is AstEntry::GenericBoundsEntry {
@@ -708,7 +761,13 @@ fn loadInterfaceGenericBounds(st: St, nodes: &List<AstNode>, genericBoundsNode: 
                 gqb = takeQuantBoundsOut(&mut st);
                 gIdxB = st.generics.lookupIndex(&gname);
                 if gIdxB >= 0 {
-                    dGb = mapSetGenericBoundsAt(&mut st.generics, gIdxB, gb, ge, gqb, whAbs);
+                    gPsB = clone((*st.generics.valueRefAt(gIdxB)).params);
+                    normGb = normalizeLoadedBounds(&mut st, &gPsB, gb, dropCapIface, false, " of ", &gname);
+                    if st.status != 0 { return st; };
+                    gIdxB2 = st.generics.lookupIndex(&gname);
+                    if gIdxB2 >= 0 {
+                        dGb = mapSetGenericBoundsAt(&mut st.generics, gIdxB2, normGb, ge, gqb, whAbs);
+                    };
                 };
             };
         };
@@ -771,11 +830,13 @@ struct LoadedProducerArgs {
     pub idx: HashMap<(String, String), Int>,
     pub vals: List<ImplArgs>,
     pub boundsNodes: List<(Int, Int)>,
+    pub blanketTupleKeys: List<(String, String)>,
 };
 fn loadInterfaceImplArgs(st: St, nodes: &List<AstNode>, implArgsNode: Int, base: Int) -> LoadedProducerArgs ~ {
     let producerArgsIdx: HashMap<(String, String), Int> = HashMap::new();
     let producerArgsVals: List<ImplArgs> = [];
     let producerBoundsNodes: List<(Int, Int)> = [];
+    let blanketTupleKeys: List<(String, String)> = [];
     curIa = implArgsNode;
     while curIa >= 0 && curIa < size(nodes) [{}] ~ {
         (e, nxt) = nodeConsPair(&get(*nodes, curIa));
@@ -789,6 +850,9 @@ fn loadInterfaceImplArgs(st: St, nodes: &List<AstNode>, implArgsNode: Int, base:
                     iaTy = (((*en) as AstNode::Entry).value as AstEntry::ImplArgsEntry).ty;
                     iaArgs = (((*en) as AstNode::Entry).value as AstEntry::ImplArgsEntry).args;
                     key = (nameText(nodes, iaA), nameText(nodes, iaB));
+                    if key.1.eqStr("$blanket") || isTupleOwnerKey(&key.1) {
+                        blanketTupleKeys.push(clone(key));
+                    };
                     outerIaReg = st.currentRegion;
                     if genericHasTrailingRegion(&st, &key.1) {
                         st = rParam(st, String::fromStr("$r"));
@@ -805,12 +869,12 @@ fn loadInterfaceImplArgs(st: St, nodes: &List<AstNode>, implArgsNode: Int, base:
                     st.currentRegion = outerIaReg;
                     if !validImplReceiver(&st, &key.1, &key.0, selfTy) {
                         st = notModelled(st, catStrS("inconsistent trait impl header: ", clone(key.1)));
-                        return LoadedProducerArgs { st: st, idx: producerArgsIdx, vals: producerArgsVals, boundsNodes: producerBoundsNodes };
+                        return LoadedProducerArgs { st: st, idx: producerArgsIdx, vals: producerArgsVals, boundsNodes: producerBoundsNodes, blanketTupleKeys: blanketTupleKeys };
                     };
                     for ta in &argTypes {
                         if !validImplReceiverArg(&st, ta) {
                             st = notModelled(st, catStrS("inconsistent trait impl header: ", clone(key.1)));
-                            return LoadedProducerArgs { st: st, idx: producerArgsIdx, vals: producerArgsVals, boundsNodes: producerBoundsNodes };
+                            return LoadedProducerArgs { st: st, idx: producerArgsIdx, vals: producerArgsVals, boundsNodes: producerBoundsNodes, blanketTupleKeys: blanketTupleKeys };
                         };
                     };
                     st = selfOf(st, &key.1, selfTy);
@@ -835,7 +899,7 @@ fn loadInterfaceImplArgs(st: St, nodes: &List<AstNode>, implArgsNode: Int, base:
                             baseTrOwned = baseTrName.toString();
                             st = checkImplOverlap(st, &baseTrOwned, &key.0, &key.1, selfTy, &argTypes);
                             if st.status != 0 {
-                                return LoadedProducerArgs { st: st, idx: producerArgsIdx, vals: producerArgsVals, boundsNodes: producerBoundsNodes };
+                                return LoadedProducerArgs { st: st, idx: producerArgsIdx, vals: producerArgsVals, boundsNodes: producerBoundsNodes, blanketTupleKeys: blanketTupleKeys };
                             };
                         };
                         st.implArgs.insert(clone(key), ImplArgs { ty: selfTy, selfTy: checkedSelfTy, args: argTypes, tyNode: base +| iaTy, argsNode: base +| iaArgs });
@@ -858,9 +922,31 @@ fn loadInterfaceImplArgs(st: St, nodes: &List<AstNode>, implArgsNode: Int, base:
             curIa = nxt;
         };
     };
-    return LoadedProducerArgs { st: st, idx: producerArgsIdx, vals: producerArgsVals, boundsNodes: producerBoundsNodes };
+    return LoadedProducerArgs { st: st, idx: producerArgsIdx, vals: producerArgsVals, boundsNodes: producerBoundsNodes, blanketTupleKeys: blanketTupleKeys };
 };
-fn loadInterfaceImplBounds(st: St, nodes: &List<AstNode>, implBoundsNode: Int, base: Int, producerArgsIdx: &HashMap<(String, String), Int>, producerBoundsNodes: &mut List<(Int, Int)>) -> St writes(producerBoundsNodes) ~ {
+fn loadInterfaceUnboundedImplDrops(st: &mut St, blanketTupleKeys: &List<(String, String)>, dropCapIface: &String) -> Int writes(st) ~ {
+    let noRelU: List<String> = [];
+    for ki in 0..size(blanketTupleKeys) {
+        keyU = &get(*blanketTupleKeys, ki);
+        if !HashMap::contains(&st.implBounds, keyU) {
+            iaIdxU = st.implArgs.lookupIndex(StrPair { a: (*keyU).0.asStr(), b: (*keyU).1.asStr() });
+            if iaIdxU >= 0 {
+                let uTNs: List<String> = [];
+                iaRefU = st.implArgs.valueRefAt(iaIdxU);
+                dU0 = collectTypeParamsInTySimple(st, (*iaRefU).ty, &mut uTNs);
+                for ai in 0..size(&(*iaRefU).args) {
+                    dU1 = collectTypeParamsInTySimple(st, get(&(*iaRefU).args, ai), &mut uTNs);
+                };
+                if size(&uTNs) > 0 {
+                    normUBounds = defaultDropBoundsForParams(&uTNs, dropCapIface, &noRelU);
+                    if size(&normUBounds) > 0 { st.implBounds.insert(clone(*keyU), normUBounds); };
+                };
+            };
+        };
+    };
+    return 0;
+};
+fn loadInterfaceImplBounds(st: St, nodes: &List<AstNode>, implBoundsNode: Int, base: Int, producerArgsIdx: &HashMap<(String, String), Int>, producerBoundsNodes: &mut List<(Int, Int)>, dropCapIface: &String) -> St writes(producerBoundsNodes) ~ {
     curIb = implBoundsNode;
     while curIb >= 0 && curIb < size(nodes) [{}] ~ {
         (e, nxt) = nodeConsPair(&get(*nodes, curIb));
@@ -903,7 +989,21 @@ fn loadInterfaceImplBounds(st: St, nodes: &List<AstNode>, implBoundsNode: Int, b
                             for wqb in &st.defState.quantBoundsOut { qbounds.push(clone(wqb)); };
                             st.implWhereNodes.insert(clone(key), base +| ibWh);
                         };
-                        st.implBounds.insert(clone(key), bounds); st.implBoundsNodes.insert(clone(key), base +| ibBs);
+                        let ibTNs: List<String> = [];
+                        iaIdxIb = st.implArgs.lookupIndex(StrPair { a: key.0.asStr(), b: key.1.asStr() });
+                        if iaIdxIb >= 0 {
+                            iaRefIb = st.implArgs.valueRefAt(iaIdxIb);
+                            dIb0 = collectTypeParamsInTySimple(&st, (*iaRefIb).ty, &mut ibTNs);
+                            for iaArgIb in &(*iaRefIb).args {
+                                dIb1 = collectTypeParamsInTySimple(&st, iaArgIb, &mut ibTNs);
+                            };
+                        };
+                        for eqIb in &eqs {
+                            dIb2 = collectTypeParamsInTySimple(&st, eqIb.rhs, &mut ibTNs);
+                        };
+                        normIbBounds = normalizeLoadedBounds(&mut st, &ibTNs, bounds, dropCapIface, false, " of impl for ", &key.1);
+                        if st.status != 0 { return st; };
+                        st.implBounds.insert(clone(key), normIbBounds); st.implBoundsNodes.insert(clone(key), base +| ibBs);
                         if size(&eqs) > 0 { st.implProjEqs.insert(clone(key), eqs); };
                         if size(&constants) > 0 { st.defState.implConstEqs.insert(clone(key), constants); };
                         if size(&qbounds) > 0 { dIq = setImplQuantBounds(&mut st, key, qbounds); };
@@ -1017,6 +1117,7 @@ fn loadInterface(st: St, iface: &AstProgram, base: Int, collectBindings: Bool) -
     if !(root is AstNode::Interface) { return notModelled(st, String::fromStr("an interface the data does not give")); };
     v = (root as AstNode::Interface).value;
     nodes = &iface.nodes;
+    dropCapIface = dropCapabilityName(&st);
     for e in listItems(nodes, v.types) {
         entry = entryOf(nodes, e);
         if entry is AstEntry::NamesEntry {
@@ -1056,11 +1157,13 @@ fn loadInterface(st: St, iface: &AstProgram, base: Int, collectBindings: Bool) -
             };
             if needsFill {
                 gPs = namesText(nodes, ge.ps);
+                geFNames = fieldNames(nodes, ge.fs);
+                geFPubs = fieldPubs(nodes, ge.fs);
                 outerGeReg = st.currentRegion;
                 geReg = String::new();
                 for gp in &gPs { if isRegionParamName(gp) && size(geReg.bytes) = 0 { geReg = regionParamBase(gp); }; };
                 if geReg.eqStr("$r") { st.implicitRegions.insertBorrowed(&name); };
-                st.generics.insert(clone(name), structGenericWith(clone(gPs), fieldNames(nodes, ge.fs), [], fieldPubs(nodes, ge.fs), true));
+                st.generics.insert(clone(name), structGenericWith(clone(gPs), clone(geFNames), [], clone(geFPubs), true));
                 if size(geReg.bytes) > 0 {
                     st = rParam(st, geReg);
                     p9v1 = st.ty; st.currentRegion = p9v1;
@@ -1069,7 +1172,12 @@ fn loadInterface(st: St, iface: &AstProgram, base: Int, collectBindings: Bool) -
                 tycs = fieldCodecTypes(nodes, ge.fs);
                 fieldTypes = fromCodecs(&mut st, &tycs);
                 st.currentRegion = outerGeReg; dTrGeL = truncateSizeScope(&mut st, outerGeSizes); stu2 = HashMap::new(); st.storeCache = stu2; stu2r = HashMap::new(); st.refWfGenCache = stu2r;
-                st.generics.insert(name, structGenericWith(gPs, fieldNames(nodes, ge.fs), fieldTypes, fieldPubs(nodes, ge.fs), true));
+                let noRelGe: List<String> = [];
+                geVal = structGenericWith(gPs, geFNames, fieldTypes, geFPubs, true);
+                if !name.endsWith("$Spec") {
+                    geVal.bounds = defaultDropBoundsForParams(&geVal.params, &dropCapIface, &noRelGe);
+                };
+                st.generics.insert(name, geVal);
             };
         };
         if entry is AstEntry::GenericEnumEntry {
@@ -1107,7 +1215,10 @@ fn loadInterface(st: St, iface: &AstProgram, base: Int, collectBindings: Bool) -
                     };
                 };
                 st.currentRegion = outerGeeReg; dTrGeeL = truncateSizeScope(&mut st, outerGeeSizes); stu3 = HashMap::new(); st.storeCache = stu3; stu3r = HashMap::new(); st.refWfGenCache = stu3r;
-                st.generics.insert(name, enumGeneric(gPs, variantNames, variantFieldNames, variantFieldTypes));
+                let noRelGee: List<String> = [];
+                geeVal = enumGeneric(gPs, variantNames, variantFieldNames, variantFieldTypes);
+                geeVal.bounds = defaultDropBoundsForParams(&geeVal.params, &dropCapIface, &noRelGee);
+                st.generics.insert(name, geeVal);
             };
         };
     };
@@ -1226,10 +1337,12 @@ fn loadInterface(st: St, iface: &AstProgram, base: Int, collectBindings: Bool) -
     producerArgsIdx = loadedPa.idx;
     producerArgsVals = loadedPa.vals;
     producerBoundsNodes = loadedPa.boundsNodes;
+    blanketTupleKeys = loadedPa.blanketTupleKeys;
     // Load module and impl associated constants before any bounds/where evaluation (implBounds, templates, genericBounds).
     if v.consts >= 0 { st = loadInterfaceConsts(st, nodes, v.consts, base); };
-    st = loadInterfaceImplBounds(st, nodes, v.implBounds, base, &producerArgsIdx, &mut producerBoundsNodes);
+    st = loadInterfaceImplBounds(st, nodes, v.implBounds, base, &producerArgsIdx, &mut producerBoundsNodes, &dropCapIface);
     if st.status != 0 { return st; };
+    dUid = loadInterfaceUnboundedImplDrops(&mut st, &blanketTupleKeys, &dropCapIface);
     st = loadInterfaceFunctions(st, nodes, v.functions);
     for e in listItems(nodes, v.impls) {
         entry = entryOf(nodes, e);
@@ -1262,18 +1375,20 @@ fn loadInterface(st: St, iface: &AstProgram, base: Int, collectBindings: Bool) -
             if entry is AstEntry::AttrsEntry {
                 ae = entry as AstEntry::AttrsEntry;
                 aname = nameText(nodes, ae.n);
-                parsedAttrs = readAstAttrs(nodes, ae.attrs);
-                for a in &parsedAttrs {
-                    if (a.name.eqStr("$localInvariantObs") || a.name.eqStr("$atomicInvariantObs") || a.name.eqStr("$atomicInvariantPeek")) && a.argKind = 1 && size(&a.arg.bytes) > 0 {
-                        st.defState.localInvObsOwner.insertIfAbsentBorrowed(&aname, clone(a.arg));
-                        if a.name.eqStr("$atomicInvariantPeek") {
-                            st.defState.localInvMethodRole.insertIfAbsentBorrowed(&aname, String::fromStr("atomicPeek"));
+                if !HashMap::contains(&st.declAttrs, &aname) {
+                    parsedAttrs = readAstAttrs(nodes, ae.attrs);
+                    for a in &parsedAttrs {
+                        if (a.name.eqStr("$localInvariantObs") || a.name.eqStr("$atomicInvariantObs") || a.name.eqStr("$atomicInvariantPeek")) && a.argKind = 1 && size(&a.arg.bytes) > 0 {
+                            st.defState.localInvObsOwner.insertIfAbsentBorrowed(&aname, clone(a.arg));
+                            if a.name.eqStr("$atomicInvariantPeek") {
+                                st.defState.localInvMethodRole.insertIfAbsentBorrowed(&aname, String::fromStr("atomicPeek"));
+                            };
+                        } else if (a.name.eqStr("$localInvariantGen") || a.name.eqStr("$atomicInvariantGen")) && a.argKind = 2 && size(&a.arg.bytes) > 0 {
+                            st.defState.localInvMethodRole.insertIfAbsentBorrowed(&aname, clone(a.arg));
                         };
-                    } else if (a.name.eqStr("$localInvariantGen") || a.name.eqStr("$atomicInvariantGen")) && a.argKind = 2 && size(&a.arg.bytes) > 0 {
-                        st.defState.localInvMethodRole.insertIfAbsentBorrowed(&aname, clone(a.arg));
                     };
+                    st.declAttrs.insert(aname, parsedAttrs);
                 };
-                st.declAttrs.insert(aname, parsedAttrs);
             };
         };
     };
@@ -1287,7 +1402,7 @@ fn loadInterface(st: St, iface: &AstProgram, base: Int, collectBindings: Bool) -
         };
     };
     if v.defs >= 0 { st = loadInterfaceDefs(st, nodes, v.defs); };
-    st = loadInterfaceTemplates(st, nodes, v.templates, base);
+    st = loadInterfaceTemplates(st, nodes, v.templates, base, &dropCapIface);
     if st.status != 0 { return st; };
     if v.implAssocTypes >= 0 {
         for e in listItems(nodes, v.implAssocTypes) {
@@ -1368,10 +1483,12 @@ fn loadInterface(st: St, iface: &AstProgram, base: Int, collectBindings: Bool) -
         };
     };
     if v.genericBounds >= 0 {
-        st = loadInterfaceGenericBounds(st, nodes, v.genericBounds, base);
+        st = loadInterfaceGenericBounds(st, nodes, v.genericBounds, base, &dropCapIface);
         if st.status != 0 { return st; };
     };
-    return loadImplHeaders(st, nodes, &v, base, collectBindings, &producerArgsIdx, &producerArgsVals, &producerBoundsNodes);
+    st = loadImplHeaders(st, nodes, &v, base, collectBindings, &producerArgsIdx, &producerArgsVals, &producerBoundsNodes);
+    if st.status != 0 { return st; };
+    return validateLoadedDropProvider(st);
 };
 fn validImplReceiverArg(st: &St, t: Int) -> Bool ~ {
     r = resolve(st, t);
@@ -1755,6 +1872,201 @@ fn loadImplHeaders(st: St, nodes: &List<AstNode>, v: &AstInterface, base: Int, c
 // signature and bounds of a function with bounds it calls may name: a call of one is checked against them, and nothing
 // is made visible by a name the module can write (its functions and associated functions are not taken; its canonical
 // templates are, only under version 2)
+fn mergeContextGenerics(src: &HashMap<String, Generic>, dst: &mut HashMap<String, Generic>) -> Int writes(dst) ~ {
+    for i in 0..(*src).size() {
+        if i < (*src).size() {
+            e = (*src).entryRef(i);
+            if canonicalName(&(*e).key) {
+                idx = (*dst).lookupIndex(&(*e).key);
+                if idx < 0 { (*dst).insert(clone((*e).key), clone((*e).value)); } else {
+                    prev = (*dst).valueRefAt(idx);
+                    incoming = &(*e).value;
+                    fillStruct = size(&(*prev).types) = 0 && size(&(*prev).names) > 0 && size(&(*incoming).types) > 0;
+                    fillEnum = size(&(*prev).variantNames) = 0 && size(&(*incoming).variantNames) > 0;
+                    fillBounds = (*prev).whereNode < 0 && (*incoming).whereNode >= 0;
+                    if fillStruct || fillEnum || fillBounds {
+                        merged = clone(*prev);
+                        if fillStruct { merged.types = clone((*incoming).types); };
+                        if fillEnum {
+                            merged.variantNames = clone((*incoming).variantNames);
+                            merged.variantFieldNames = clone((*incoming).variantFieldNames);
+                            merged.variantFieldTypes = clone((*incoming).variantFieldTypes);
+                        };
+                        if fillBounds {
+                            merged.bounds = clone((*incoming).bounds);
+                            merged.projEqs = clone((*incoming).projEqs);
+                            merged.quantBounds = clone((*incoming).quantBounds);
+                            merged.whereNode = (*incoming).whereNode;
+                        };
+                        (*dst).insert(clone((*e).key), merged);
+                    };
+                };
+            };
+        };
+    };
+    return 0;
+};
+fn backfillContextGatParams(traitAssocTypes: &HashMap<String, List<TraitAssocType>>, implAssocTypes: &mut HashMap<(String, String), List<ImplAssocType>>) -> Int writes(implAssocTypes) ~ {
+    let iatUpdates: List<((String, String), List<ImplAssocType>)> = [];
+    for ii in 0..(*implAssocTypes).size() {
+        if ii < (*implAssocTypes).size() {
+            e = (*implAssocTypes).entryRef(ii);
+            baseTrB = baseNameOf(&(*e).key.0);
+            taIdxB = (*traitAssocTypes).lookupIndex(&baseTrB);
+            if taIdxB >= 0 {
+                tasB = (*traitAssocTypes).valueRefAt(taIdxB);
+                if size(tasB) > 0 {
+                    changedB = false;
+                    updatedB = [];
+                    for iaiB in 0..size(&(*e).value) {
+                        if iaiB < size(&(*e).value) {
+                            iaB = &get((*e).value, iaiB);
+                            if size(&(*iaB).gatParams) = 0 {
+                                foundGPs = [];
+                                for taiB in 0..size(tasB) {
+                                    if taiB < size(tasB) {
+                                        taB = &get(*tasB, taiB);
+                                        if (*taB).name = (*iaB).name && size(&(*taB).gatParams) > 0 { foundGPs = clone((*taB).gatParams); };
+                                    };
+                                };
+                                if size(&foundGPs) > 0 {
+                                    changedB = true;
+                                    iaC = clone(*iaB); iaC.gatParams = foundGPs; updatedB.push(iaC);
+                                } else {
+                                    updatedB.push(clone(*iaB));
+                                };
+                            } else {
+                                updatedB.push(clone(*iaB));
+                            };
+                        };
+                    };
+                    if changedB { iatUpdates.push((clone((*e).key), updatedB)); };
+                };
+            };
+        };
+    };
+    for u in &iatUpdates { (*implAssocTypes).insert(clone(u.0), clone(u.1)); };
+    return 0;
+};
+fn mergeContextImplSpecs(src: &HashMap<(String, String), List<String>>, dst: &mut HashMap<(String, String), List<String>>) -> Int writes(dst) ~ {
+    for i in 0..(*src).size() {
+        if i >= 0 && i < (*src).size() {
+            e = (*src).entryRef(i);
+            if canonicalName(&(*e).key.0) || canonicalName(&(*e).key.1) {
+                isIdx = (*dst).lookupIndex(&(*e).key);
+                cur = if isIdx >= 0 && isIdx < (*dst).size() { clone(*(*dst).valueRefAt(isIdx)) } else { [] };
+                for spi in 0..size(&(*e).value) {
+                    if spi >= 0 && spi < size(&(*e).value) {
+                        sp = &get((*e).value, spi);
+                        if indexIn(&cur, sp) < 0 { cur.push(clone(*sp)); };
+                    };
+                };
+                (*dst).insert(clone((*e).key), cur);
+            };
+        };
+    };
+    return 0;
+};
+fn mergeContextWireProtocols(src: &HashMap<String, List<String>>, types: &HashMap<String, List<String>>, generics: &HashMap<String, Generic>, traits: &HashSet<String>, dst: &mut HashMap<String, List<String>>) -> Int writes(dst) ~ {
+    for wi in 0..(*src).size() {
+        if wi < (*src).size() {
+            we = (*src).entryRef(wi);
+            role = &(*we).key;
+            if !HashMap::contains(dst, role) {
+                provs = &(*we).value;
+                vis = [];
+                for pi in 0..size(provs) {
+                    if pi < size(provs) {
+                        pr = &get(*provs, pi);
+                        if canonicalName(pr) && (HashMap::contains(types, pr) || HashMap::contains(generics, pr) || HashSet::contains(traits, pr)) {
+                            vis.push(clone(*pr));
+                        };
+                    };
+                };
+                if size(&vis) > 0 { (*dst).insert(clone(*role), vis); };
+            };
+        };
+    };
+    return 0;
+};
+
+fn mergeCanonStrSet(src: &HashSet<String>, dst: &mut HashSet<String>) -> Int writes(dst) ~ {
+    for i in 0..(*src).size() {
+        if i >= 0 && i < (*src).size() {
+            k = (*src).elementRef(i);
+            if canonicalName(k) { (*dst).insert(clone(*k)); };
+        };
+    };
+    return 0;
+};
+fn mergeCanonStrIntMap(src: &HashMap<String, Int>, dst: &mut HashMap<String, Int>) -> Int writes(dst) ~ {
+    for i in 0..(*src).size() {
+        if i >= 0 && i < (*src).size() {
+            e = (*src).entryRef(i);
+            if canonicalName(&(*e).key) { (*dst).insertIfAbsent(clone((*e).key), (*e).value); };
+        };
+    };
+    return 0;
+};
+fn mergeCanonStrListMap(src: &HashMap<String, List<String>>, dst: &mut HashMap<String, List<String>>) -> Int writes(dst) ~ {
+    for i in 0..(*src).size() {
+        if i >= 0 && i < (*src).size() {
+            e = (*src).entryRef(i);
+            if canonicalName(&(*e).key) && !HashMap::contains(dst, &(*e).key) { (*dst).insert(clone((*e).key), clone((*e).value)); };
+        };
+    };
+    return 0;
+};
+fn mergeCanonPairIntMap(src: &HashMap<(String, String), Int>, dst: &mut HashMap<(String, String), Int>) -> Int writes(dst) ~ {
+    for i in 0..(*src).size() {
+        if i >= 0 && i < (*src).size() {
+            e = (*src).entryRef(i);
+            if canonicalName(&(*e).key.0) || canonicalName(&(*e).key.1) { (*dst).insertIfAbsent(clone((*e).key), (*e).value); };
+        };
+    };
+    return 0;
+};
+fn mergeContextImpls(
+    st: &St,
+    traitAssocTypes: &HashMap<String, List<TraitAssocType>>,
+    impls: &mut HashSet<(String, String)>,
+    implArgs: &mut HashMap<(String, String), ImplArgs>,
+    implBounds: &mut HashMap<(String, String), List<BoundInfo>>,
+    implBoundsNodes: &mut HashMap<(String, String), Int>,
+    implWhereNodes: &mut HashMap<(String, String), Int>,
+    implProjEqs: &mut HashMap<(String, String), List<ProjEq>>,
+    implConstEqs: &mut HashMap<(String, String), List<ConstEq>>,
+    implQuantIdx: &mut HashMap<(String, String), Int>,
+    implQuantPool: &mut List<List<QuantBoundInfo>>,
+    implAssocTypes: &mut HashMap<(String, String), List<ImplAssocType>>,
+    implAssocConsts: &mut HashMap<(String, String), List<ImplAssocConst>>,
+    implSpecs: &mut HashMap<(String, String), List<String>>
+) -> Int writes(impls, implArgs, implBounds, implBoundsNodes, implWhereNodes, implProjEqs, implConstEqs, implQuantIdx, implQuantPool, implAssocTypes, implAssocConsts, implSpecs) ~ {
+    for i in 0..(*st).impls.size() { if i >= 0 && i < (*st).impls.size() { k = (*st).impls.elementRef(i); if canonicalName(&(*k).0) || canonicalName(&(*k).1) { (*impls).insert(clone(*k)); }; }; };
+    for i in 0..(*st).implArgs.size() { if i >= 0 && i < (*st).implArgs.size() { e = (*st).implArgs.entryRef(i); if (canonicalName(&(*e).key.0) || canonicalName(&(*e).key.1)) && !HashMap::contains(implArgs, &(*e).key) { (*implArgs).insert(clone((*e).key), clone((*e).value)); }; }; };
+    for i in 0..(*st).defState.implQuantIdx.size() {
+        if i >= 0 && i < (*st).defState.implQuantIdx.size() {
+            e = (*st).defState.implQuantIdx.entryRef(i);
+            slotQ = (*e).value;
+            if (canonicalName(&(*e).key.0) || canonicalName(&(*e).key.1)) && !HashMap::contains(implBounds, &(*e).key) && !HashMap::contains(implQuantIdx, &(*e).key) && slotQ >= 0 && slotQ < size(&(*st).defState.implQuantPool) {
+                newSlotQ = size(&*implQuantPool);
+                (*implQuantPool).push(clone(get((*st).defState.implQuantPool, slotQ)));
+                (*implQuantIdx).insert(clone((*e).key), newSlotQ);
+            };
+        };
+    };
+    for i in 0..(*st).implBounds.size() { if i >= 0 && i < (*st).implBounds.size() { e = (*st).implBounds.entryRef(i); if (canonicalName(&(*e).key.0) || canonicalName(&(*e).key.1)) && !HashMap::contains(implBounds, &(*e).key) { (*implBounds).insert(clone((*e).key), clone((*e).value)); }; }; };
+    dMibn = mergeCanonPairIntMap(&(*st).implBoundsNodes, &mut *implBoundsNodes);
+    dMiwn = mergeCanonPairIntMap(&(*st).implWhereNodes, &mut *implWhereNodes);
+    for i in 0..(*st).implProjEqs.size() { if i >= 0 && i < (*st).implProjEqs.size() { e = (*st).implProjEqs.entryRef(i); if (canonicalName(&(*e).key.0) || canonicalName(&(*e).key.1)) && !HashMap::contains(implProjEqs, &(*e).key) { (*implProjEqs).insert(clone((*e).key), clone((*e).value)); }; }; };
+    for i in 0..(*st).defState.implConstEqs.size() { if i >= 0 && i < (*st).defState.implConstEqs.size() { e = (*st).defState.implConstEqs.entryRef(i); if (canonicalName(&(*e).key.0) || canonicalName(&(*e).key.1)) && !HashMap::contains(implConstEqs, &(*e).key) { (*implConstEqs).insert(clone((*e).key), clone((*e).value)); }; }; };
+    for i in 0..(*st).implAssocTypes.size() { if i >= 0 && i < (*st).implAssocTypes.size() { e = (*st).implAssocTypes.entryRef(i); if (canonicalName(&(*e).key.0) || canonicalName(&(*e).key.1)) && !HashMap::contains(implAssocTypes, &(*e).key) { (*implAssocTypes).insert(clone((*e).key), clone((*e).value)); }; }; };
+    dBgat = backfillContextGatParams(traitAssocTypes, &mut *implAssocTypes);
+    for i in 0..(*st).implAssocConsts.size() { if i >= 0 && i < (*st).implAssocConsts.size() { e = (*st).implAssocConsts.entryRef(i); if (canonicalName(&(*e).key.0) || canonicalName(&(*e).key.1)) && !HashMap::contains(implAssocConsts, &(*e).key) { (*implAssocConsts).insert(clone((*e).key), clone((*e).value)); }; }; };
+    dMis = mergeContextImplSpecs(&(*st).implSpecs, &mut *implSpecs);
+    return 0;
+};
+
 fn contextFacts(st: St, iface: &AstProgram, base: Int) -> St ~ {
     types = mem::replace(&mut st.types, HashMap::new());
     wireProtocols = clone(st.wireProtocols);
@@ -1798,146 +2110,27 @@ fn contextFacts(st: St, iface: &AstProgram, base: Int) -> St ~ {
     st = wireOwnerBindings(st, iface); if st.status != 0 { return st; };
     st = loadInterface(st, iface, base, false);
     if st.status != 0 { return st; };
-    for i in 0..st.templates.size() { if i < st.templates.size() { e = st.templates.entryRef(i); if canonicalName(&(*e).key) && !HashMap::contains(&templates, &(*e).key) { templates.insert(clone((*e).key), clone((*e).value)); }; }; };
-    for i in 0..st.fns.size() { if i < st.fns.size() { e = st.fns.entryRef(i); if canonicalName(&(*e).key) { fns.insertIfAbsent(clone((*e).key), (*e).value); }; }; };
-    for i in 0..st.fnLtRequires.size() { if i < st.fnLtRequires.size() { e = st.fnLtRequires.entryRef(i); if canonicalName(&(*e).key) && !HashMap::contains(&fnLtRequires, &(*e).key) { fnLtRequires.insert(clone((*e).key), clone((*e).value)); }; }; };
-    for i in 0..st.fnTyRequires.size() { if i < st.fnTyRequires.size() { e = st.fnTyRequires.entryRef(i); if canonicalName(&(*e).key) && !HashMap::contains(&fnTyRequires, &(*e).key) { fnTyRequires.insert(clone((*e).key), clone((*e).value)); }; }; };
-    for i in 0..st.types.size() { if i < st.types.size() { e = st.types.entryRef(i); if canonicalName(&(*e).key) && !HashMap::contains(&types, &(*e).key) { types.insert(clone((*e).key), clone((*e).value)); }; }; };
-    for i in 0..st.ctors.size() { if i < st.ctors.size() { e = st.ctors.entryRef(i); if canonicalName(&(*e).key) && !HashMap::contains(&ctors, &(*e).key) { ctors.insert(clone((*e).key), clone((*e).value)); }; }; };
-    for i in 0..st.generics.size() {
-        if i < st.generics.size() {
-            e = st.generics.entryRef(i);
-            if canonicalName(&(*e).key) {
-                idx = generics.lookupIndex(&(*e).key);
-                if idx < 0 { generics.insert(clone((*e).key), clone((*e).value)); } else {
-                    prev = generics.valueRefAt(idx);
-                    incoming = &(*e).value;
-                    fillStruct = size(&(*prev).types) = 0 && size(&(*prev).names) > 0 && size(&(*incoming).types) > 0;
-                    fillEnum = size(&(*prev).variantNames) = 0 && size(&(*incoming).variantNames) > 0;
-                    fillBounds = (*prev).whereNode < 0 && (*incoming).whereNode >= 0;
-                    if fillStruct || fillEnum || fillBounds {
-                        merged = clone(*prev);
-                        if fillStruct { merged.types = clone((*incoming).types); };
-                        if fillEnum {
-                            merged.variantNames = clone((*incoming).variantNames);
-                            merged.variantFieldNames = clone((*incoming).variantFieldNames);
-                            merged.variantFieldTypes = clone((*incoming).variantFieldTypes);
-                        };
-                        if fillBounds {
-                            merged.bounds = clone((*incoming).bounds);
-                            merged.projEqs = clone((*incoming).projEqs);
-                            merged.quantBounds = clone((*incoming).quantBounds);
-                            merged.whereNode = (*incoming).whereNode;
-                        };
-                        generics.insert(clone((*e).key), merged);
-                    };
-                };
-            };
-        };
-    };
-    for i in 0..st.linearTypes.size() { if i < st.linearTypes.size() { k = st.linearTypes.elementRef(i); if canonicalName(k) { linearTypes.insert(clone(*k)); }; }; };
-    for i in 0..st.ghostTypes.size() { if i < st.ghostTypes.size() { k = st.ghostTypes.elementRef(i); if canonicalName(k) { ghostTypes.insert(clone(*k)); }; }; };
-    for i in 0..st.ghostFns.size() { if i < st.ghostFns.size() { k = st.ghostFns.elementRef(i); if canonicalName(k) { ghostFns.insert(clone(*k)); }; }; };
-    for i in 0..st.drops.size() { if i < st.drops.size() { k = st.drops.elementRef(i); if canonicalName(k) { drops.insert(clone(*k)); }; }; };
-    for i in 0..st.traits.size() { if i < st.traits.size() { k = st.traits.elementRef(i); if canonicalName(k) { traits.insert(clone(*k)); }; }; };
-    for i in 0..st.traitFns.size() { if i < st.traitFns.size() { e = st.traitFns.entryRef(i); if canonicalName(&(*e).key) && !HashMap::contains(&traitFns, &(*e).key) { traitFns.insert(clone((*e).key), clone((*e).value)); }; }; };
-    for i in 0..st.traitParams.size() { if i < st.traitParams.size() { e = st.traitParams.entryRef(i); if canonicalName(&(*e).key) && !HashMap::contains(&traitParams, &(*e).key) { traitParams.insert(clone((*e).key), clone((*e).value)); }; }; };
-    for i in 0..st.traitSupers.size() { if i < st.traitSupers.size() { e = st.traitSupers.entryRef(i); if canonicalName(&(*e).key) && !HashMap::contains(&traitSupers, &(*e).key) { traitSupers.insert(clone((*e).key), clone((*e).value)); }; }; };
-    for i in 0..st.traitWhere.size() { if i < st.traitWhere.size() { e = st.traitWhere.entryRef(i); if canonicalName(&(*e).key) { traitWhere.insertIfAbsent(clone((*e).key), (*e).value); }; }; };
-    for i in 0..st.traitAssocTypes.size() { if i < st.traitAssocTypes.size() { e = st.traitAssocTypes.entryRef(i); if canonicalName(&(*e).key) && !HashMap::contains(&traitAssocTypes, &(*e).key) { traitAssocTypes.insert(clone((*e).key), clone((*e).value)); }; }; };
-    for i in 0..st.traitAssocConsts.size() { if i < st.traitAssocConsts.size() { e = st.traitAssocConsts.entryRef(i); if canonicalName(&(*e).key) && !HashMap::contains(&traitAssocConsts, &(*e).key) { traitAssocConsts.insert(clone((*e).key), clone((*e).value)); }; }; };
-    for i in 0..st.consts.size() { if i < st.consts.size() { e = st.consts.entryRef(i); if canonicalName(&(*e).key) && !HashMap::contains(&consts, &(*e).key) { consts.insert(clone((*e).key), clone((*e).value)); }; }; };
-    for i in 0..st.impls.size() { if i < st.impls.size() { k = st.impls.elementRef(i); if canonicalName(&(*k).0) || canonicalName(&(*k).1) { impls.insert(clone(*k)); }; }; };
-    for i in 0..st.implArgs.size() { if i < st.implArgs.size() { e = st.implArgs.entryRef(i); if (canonicalName(&(*e).key.0) || canonicalName(&(*e).key.1)) && !HashMap::contains(&implArgs, &(*e).key) { implArgs.insert(clone((*e).key), clone((*e).value)); }; }; };
-    for i in 0..st.defState.implQuantIdx.size() {
-        if i < st.defState.implQuantIdx.size() {
-            e = st.defState.implQuantIdx.entryRef(i);
-            slotQ = (*e).value;
-            if (canonicalName(&(*e).key.0) || canonicalName(&(*e).key.1)) && !HashMap::contains(&implBounds, &(*e).key) && !HashMap::contains(&implQuantIdx, &(*e).key) && slotQ >= 0 && slotQ < size(&st.defState.implQuantPool) {
-                newSlotQ = size(&implQuantPool);
-                implQuantPool.push(clone(get(st.defState.implQuantPool, slotQ)));
-                implQuantIdx.insert(clone((*e).key), newSlotQ);
-            };
-        };
-    };
-    for i in 0..st.implBounds.size() { if i < st.implBounds.size() { e = st.implBounds.entryRef(i); if (canonicalName(&(*e).key.0) || canonicalName(&(*e).key.1)) && !HashMap::contains(&implBounds, &(*e).key) { implBounds.insert(clone((*e).key), clone((*e).value)); }; }; };
-    for i in 0..st.implBoundsNodes.size() { if i < st.implBoundsNodes.size() { e = st.implBoundsNodes.entryRef(i); if canonicalName(&(*e).key.0) || canonicalName(&(*e).key.1) { implBoundsNodes.insertIfAbsent(clone((*e).key), (*e).value); }; }; };
-    for i in 0..st.implWhereNodes.size() { if i < st.implWhereNodes.size() { e = st.implWhereNodes.entryRef(i); if canonicalName(&(*e).key.0) || canonicalName(&(*e).key.1) { implWhereNodes.insertIfAbsent(clone((*e).key), (*e).value); }; }; };
-    for i in 0..st.implProjEqs.size() { if i < st.implProjEqs.size() { e = st.implProjEqs.entryRef(i); if (canonicalName(&(*e).key.0) || canonicalName(&(*e).key.1)) && !HashMap::contains(&implProjEqs, &(*e).key) { implProjEqs.insert(clone((*e).key), clone((*e).value)); }; }; };
-    for i in 0..st.defState.implConstEqs.size() { if i < st.defState.implConstEqs.size() { e = st.defState.implConstEqs.entryRef(i); if (canonicalName(&(*e).key.0) || canonicalName(&(*e).key.1)) && !HashMap::contains(&implConstEqs, &(*e).key) { implConstEqs.insert(clone((*e).key), clone((*e).value)); }; }; };
-    for i in 0..st.implAssocTypes.size() { if i < st.implAssocTypes.size() { e = st.implAssocTypes.entryRef(i); if (canonicalName(&(*e).key.0) || canonicalName(&(*e).key.1)) && !HashMap::contains(&implAssocTypes, &(*e).key) { implAssocTypes.insert(clone((*e).key), clone((*e).value)); }; }; };
-    // Backfill GAT params on cross-module implAssocTypes regardless of interface load order
-    let iatUpdates: List<((String, String), List<ImplAssocType>)> = [];
-    for ii in 0..implAssocTypes.size() {
-        if ii < implAssocTypes.size() {
-            e = implAssocTypes.entryRef(ii);
-            baseTrB = baseNameOf(&(*e).key.0);
-            taIdxB = traitAssocTypes.lookupIndex(&baseTrB);
-            if taIdxB >= 0 {
-                tasB = traitAssocTypes.valueRefAt(taIdxB);
-                if size(tasB) > 0 {
-                    changedB = false;
-                    updatedB = [];
-                    for iaiB in 0..size(&(*e).value) {
-                        if iaiB < size(&(*e).value) {
-                            iaB = &get((*e).value, iaiB);
-                            if size(&(*iaB).gatParams) = 0 {
-                                foundGPs = [];
-                                for taiB in 0..size(tasB) {
-                                    if taiB < size(tasB) {
-                                        taB = &get(*tasB, taiB);
-                                        if (*taB).name = (*iaB).name && size(&(*taB).gatParams) > 0 { foundGPs = clone((*taB).gatParams); };
-                                    };
-                                };
-                                if size(&foundGPs) > 0 {
-                                    changedB = true;
-                                    iaC = clone(*iaB); iaC.gatParams = foundGPs; updatedB.push(iaC);
-                                } else {
-                                    updatedB.push(clone(*iaB));
-                                };
-                            } else {
-                                updatedB.push(clone(*iaB));
-                            };
-                        };
-                    };
-                    if changedB { iatUpdates.push((clone((*e).key), updatedB)); };
-                };
-            };
-        };
-    };
-    for u in &iatUpdates { implAssocTypes.insert(clone(u.0), clone(u.1)); };
-    for i in 0..st.implAssocConsts.size() { e = st.implAssocConsts.entryRef(i); if (canonicalName(&(*e).key.0) || canonicalName(&(*e).key.1)) && !HashMap::contains(&implAssocConsts, &(*e).key) { implAssocConsts.insert(clone((*e).key), clone((*e).value)); }; };
-    for i in 0..st.implSpecs.size() {
-        e = st.implSpecs.entryRef(i);
-        if canonicalName(&(*e).key.0) || canonicalName(&(*e).key.1) {
-            isIdx = implSpecs.lookupIndex(&(*e).key);
-            cur = if isIdx >= 0 { clone(*implSpecs.valueRefAt(isIdx)) } else { [] };
-            for spi in 0..size(&(*e).value) {
-                if spi < size(&(*e).value) {
-                    sp = &get((*e).value, spi);
-                    if indexIn(&cur, sp) < 0 { cur.push(clone(*sp)); };
-                };
-            };
-            implSpecs.insert(clone((*e).key), cur);
-        };
-    };
-    for wi in 0..st.wireProtocols.size() {
-        we = st.wireProtocols.entryRef(wi);
-        role = &(*we).key;
-        if !HashMap::contains(&wireProtocols, role) {
-            provs = &(*we).value;
-            vis = [];
-            for pi in 0..size(provs) {
-                if pi < size(provs) {
-                    pr = &get(*provs, pi);
-                    if canonicalName(pr) && (HashMap::contains(&types, pr) || HashMap::contains(&generics, pr) || HashSet::contains(&traits, pr)) {
-                        vis.push(clone(*pr));
-                    };
-                };
-            };
-            if size(&vis) > 0 { wireProtocols.insert(clone(*role), vis); };
-        };
-    };
+    for i in 0..st.templates.size() { if i >= 0 && i < st.templates.size() { e = st.templates.entryRef(i); if canonicalName(&(*e).key) && !HashMap::contains(&templates, &(*e).key) { templates.insert(clone((*e).key), clone((*e).value)); }; }; };
+    dMfns = mergeCanonStrIntMap(&st.fns, &mut fns);
+    for i in 0..st.fnLtRequires.size() { if i >= 0 && i < st.fnLtRequires.size() { e = st.fnLtRequires.entryRef(i); if canonicalName(&(*e).key) && !HashMap::contains(&fnLtRequires, &(*e).key) { fnLtRequires.insert(clone((*e).key), clone((*e).value)); }; }; };
+    for i in 0..st.fnTyRequires.size() { if i >= 0 && i < st.fnTyRequires.size() { e = st.fnTyRequires.entryRef(i); if canonicalName(&(*e).key) && !HashMap::contains(&fnTyRequires, &(*e).key) { fnTyRequires.insert(clone((*e).key), clone((*e).value)); }; }; };
+    dMty = mergeCanonStrListMap(&st.types, &mut types);
+    for i in 0..st.ctors.size() { if i >= 0 && i < st.ctors.size() { e = st.ctors.entryRef(i); if canonicalName(&(*e).key) && !HashMap::contains(&ctors, &(*e).key) { ctors.insert(clone((*e).key), clone((*e).value)); }; }; };
+    dMcg = mergeContextGenerics(&st.generics, &mut generics);
+    dMlt = mergeCanonStrSet(&st.linearTypes, &mut linearTypes);
+    dMgt = mergeCanonStrSet(&st.ghostTypes, &mut ghostTypes);
+    dMgf = mergeCanonStrSet(&st.ghostFns, &mut ghostFns);
+    dMdr = mergeCanonStrSet(&st.drops, &mut drops);
+    dMtr = mergeCanonStrSet(&st.traits, &mut traits);
+    for i in 0..st.traitFns.size() { if i >= 0 && i < st.traitFns.size() { e = st.traitFns.entryRef(i); if canonicalName(&(*e).key) && !HashMap::contains(&traitFns, &(*e).key) { traitFns.insert(clone((*e).key), clone((*e).value)); }; }; };
+    dMtp = mergeCanonStrListMap(&st.traitParams, &mut traitParams);
+    for i in 0..st.traitSupers.size() { if i >= 0 && i < st.traitSupers.size() { e = st.traitSupers.entryRef(i); if canonicalName(&(*e).key) && !HashMap::contains(&traitSupers, &(*e).key) { traitSupers.insert(clone((*e).key), clone((*e).value)); }; }; };
+    dMtw = mergeCanonStrIntMap(&st.traitWhere, &mut traitWhere);
+    for i in 0..st.traitAssocTypes.size() { if i >= 0 && i < st.traitAssocTypes.size() { e = st.traitAssocTypes.entryRef(i); if canonicalName(&(*e).key) && !HashMap::contains(&traitAssocTypes, &(*e).key) { traitAssocTypes.insert(clone((*e).key), clone((*e).value)); }; }; };
+    for i in 0..st.traitAssocConsts.size() { if i >= 0 && i < st.traitAssocConsts.size() { e = st.traitAssocConsts.entryRef(i); if canonicalName(&(*e).key) && !HashMap::contains(&traitAssocConsts, &(*e).key) { traitAssocConsts.insert(clone((*e).key), clone((*e).value)); }; }; };
+    for i in 0..st.consts.size() { if i >= 0 && i < st.consts.size() { e = st.consts.entryRef(i); if canonicalName(&(*e).key) && !HashMap::contains(&consts, &(*e).key) { consts.insert(clone((*e).key), clone((*e).value)); }; }; };
+    dMci = mergeContextImpls(&st, &traitAssocTypes, &mut impls, &mut implArgs, &mut implBounds, &mut implBoundsNodes, &mut implWhereNodes, &mut implProjEqs, &mut implConstEqs, &mut implQuantIdx, &mut implQuantPool, &mut implAssocTypes, &mut implAssocConsts, &mut implSpecs);
+    dMwp = mergeContextWireProtocols(&st.wireProtocols, &types, &generics, &traits, &mut wireProtocols);
     st.wireProtocols = wireProtocols;
     st.types = types;
     st.ctors = ctors;

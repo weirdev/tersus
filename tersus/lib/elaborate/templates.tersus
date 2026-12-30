@@ -27,7 +27,7 @@ import elaborate::calls {
 };
 import elaborate::calls { OuterLtConstraint, solveCallOuterLifetimes };
 import elaborate::closures { synthesizeClosureArgs };
-import elaborate::core { hasFunction, holdsGhost, tupleType, unrefOf };
+import elaborate::core { hasFunction, holdsGhost, isDroppable, tupleType, unrefOf };
 import elaborate::dyn { tyMayHoldMutDyn };
 import elaborate::expr {
     inferExpr,
@@ -192,6 +192,204 @@ fn internalInvCallError(st: &St, callee: &String) -> String ~ {
     };
     return String::new();
 };
+fn deferPendingBoundCall(st: St, name: &String, tm: &Template, sizeVars: &List<Int>, typeVars: &List<Int>, args: &List<TE>, result: Int) -> St ~ {
+    st = templateSizeArguments(st, name, tm, sizeVars);
+    if st.status != 0 { return st; };
+    sizeArgsD = takeTes(&mut st);
+    dZonkD = zonk(&mut st, result);
+    st = normalizeTy(st, st.ty);
+    if st.status != 0 { return st; };
+    resultTyD = st.ty;
+    allD = clone(*args);
+    for a in &sizeArgsD { allD.push(clone(a)); };
+    dVarD = emitVar(&mut st, clone(*name));
+    functNodeD = st.nid;
+    argNodesD = nodesOf(&allD);
+    dCallD = emitCall(&mut st, functNodeD, &argNodesD);
+    callNodeIdD = st.nid;
+    st = activeContextRegion(st);
+    ctxRegD = st.ty;
+    st.defState.pendingBoundCalls.push(PendingBoundCall { name: clone(*name), tm: clone(*tm), sizeVars: clone(*sizeVars), typeVars: clone(*typeVars), functNode: functNodeD, ctxReg: ctxRegD });
+    return typed(st, callNodeIdD, resultTyD, &allD);
+};
+fn emitForwardedPackTemplateRef(st: St, name: &String, tm: &Template, concrete: &List<Int>, bounded: &List<String>, boundedValues: &List<Int>, forwardAt: Int, calleePackParam: &String) -> St ~ {
+    refTm = clone(*tm);
+    packTy = scopeLookup(&st, &st.pack);
+    repSuffix = String::new();
+    rHash = indexOfByteIn(&st.forwardRep, 35);
+    rAt = indexOfByteIn(&st.forwardRep, 64);
+    if rHash >= 0 && rHash < size(st.forwardRep.bytes) { repSuffix = st.forwardRep.slice(rHash, size(st.forwardRep.bytes)); }
+    else if rAt >= 0 && rAt < size(st.forwardRep.bytes) { repSuffix = st.forwardRep.slice(rAt, size(st.forwardRep.bytes)); };
+    refTypes = [];
+    for c in concrete {
+        dP4v126 = zonk(&mut st, c);
+        cz = st.ty;
+        cx = tyAt(&st, cz);
+        if cx.kind = TyKind::Param && cx.name = st.forwardRep {
+            refTypes.push(packTy);
+        } else if cx.kind = TyKind::Param && size(repSuffix.bytes) > 0 && size(repSuffix.bytes) <= size(cx.name.bytes) && cx.name.endsWith(repSuffix.asStr()) {
+            baseRp = cx.name.slice(0, size(cx.name.bytes) - size(repSuffix.bytes));
+            if indexIn(&st.packTuples.results, &baseRp) >= 0 {
+                dAt9 = addTyIn(&mut st, Ty { kind: TyKind::Param, name: baseRp, args: [], n: 0, flag: false, sizes: [], types: [] });
+                refTypes.push(st.ty);
+            } else {
+                refTypes.push(cz);
+            };
+        } else {
+            refTypes.push(cz);
+        };
+    };
+    st = simpleTy(st, TyKind::Int);
+    intTy = st.ty;
+    params = [];
+    ptys = [];
+    i = 0;
+    while i < size(tm.params) && i < size(tm.ptys) [{ affirm i >= 0; }] ~ {
+        if i = forwardAt {
+            params.push(clone(*calleePackParam)); params.push(catSStr(*calleePackParam, " lo")); params.push(catSStr(*calleePackParam, " hi"));
+            p4v2 = get(tm.ptys, i); ptys.push(p4v2); ptys.push(intTy); ptys.push(intTy);
+        } else {
+            p4v3 = clone(get(tm.params, i)); params.push(p4v3);
+            p4v4 = get(tm.ptys, i); ptys.push(p4v4);
+        };
+        i = i + 1;
+    };
+    refTm.params = params; refTm.ptys = ptys;
+    return templateReference(st, name, &refTm, &refTypes, bounded, boundedValues);
+};
+fn inferTemplateInstanceRefResults(st: St, instance: &String, tm: &Template, sizeVars: &List<Int>, concrete: &List<Int>, resultTy: Int) -> St ~ {
+    resKindI = kindOf(&st, resultTy);
+    if size(&tm.params) = 0 || size(&tm.ptys) = 0 || resKindI = TyKind::Int || resKindI = TyKind::Byte || resKindI = TyKind::Bool || resKindI = TyKind::Word || resKindI = TyKind::Float {
+        return st;
+    };
+    savedRefNames = takeNames(&mut st);
+    st = holdsRef(st, resultTy);
+    if st.status != 0 { return st; };
+    if st.ok {
+        curRrIdx = refResultIndex(&st, instance);
+        retLtsInst = collectLifetimesInTy(&st, resultTy, [], 0);
+        useRetLts = size(&retLtsInst) > 0 && !tyHasScopedLifetime(&st, resultTy, 0);
+        inferredInstFrom = if curRrIdx >= 0 && curRrIdx < size(&st.refResultFroms) { clone(get(&st.refResultFroms, curRrIdx)) } else { [] };
+        addedAny = false;
+        piI = 0;
+        while piI < size(&tm.params) && piI < size(&tm.ptys) [{ affirm piI >= 0; }] ~ {
+            pNmI = get(&tm.params, piI);
+            if indexIn(&inferredInstFrom, &pNmI) < 0 {
+                st = substitute(st, get(&tm.ptys, piI), &tm.sizes, sizeVars, &tm.types, concrete);
+                dZInst = zonk(&mut st, st.ty);
+                instPty = st.ty;
+                if useRetLts {
+                    pLtsI = collectLifetimesInTy(&st, instPty, [], 0);
+                    matchedI = false;
+                    for plI in &pLtsI {
+                        for rlI in &retLtsInst {
+                            if plI = rlI || lifetimeNameOutlives(&st, &plI, &rlI) { matchedI = true; };
+                        };
+                    };
+                    if matchedI { inferredInstFrom.push(clone(pNmI)); addedAny = true; };
+                } else {
+                    pkI = kindOf(&st, instPty);
+                    isRefI = (pkI = TyKind::Ref && !isStaticRefTy(&st, instPty)) || pkI = TyKind::MutRef;
+                    if curRrIdx >= 0 {
+                        if isRefI {
+                            st = holdsRef(st, argAt(&st, resolve(&st, instPty), 0));
+                            if st.status != 0 { return st; };
+                            if st.ok { inferredInstFrom.push(clone(pNmI)); addedAny = true; };
+                        } else if tyHasProj(&st, tm.rty, 0) {
+                            st = holdsRef(st, instPty);
+                            if st.status != 0 { return st; };
+                            if st.ok { inferredInstFrom.push(clone(pNmI)); addedAny = true; };
+                        };
+                    } else {
+                        if !isRefI {
+                            st = holdsRef(st, instPty);
+                            if st.status != 0 { return st; };
+                            isRefI = st.ok;
+                        };
+                        if isRefI { inferredInstFrom.push(clone(pNmI)); addedAny = true; };
+                    };
+                };
+            };
+            piI = piI + 1;
+        };
+        if addedAny && size(&inferredInstFrom) > 0 {
+            st = putRefResult(st, clone(*instance), clone(tm.params), inferredInstFrom);
+        };
+    };
+    st.names = savedRefNames;
+    return st;
+};
+fn resolveForwardedPackResultTy(st: St, resultTy0: Int) -> (St, Int, String) ~ {
+    resultTy = resultTy0;
+    fwdLoStr = String::new();
+    rInner = resolve(&st, argAt(&st, resultTy, 0));
+    rIx = tyAt(&st, rInner);
+    rHash2 = indexOfByteIn(&st.forwardRep, 35);
+    rAt2 = indexOfByteIn(&st.forwardRep, 64);
+    repSuf2 = String::new();
+    if rHash2 >= 0 && rHash2 < size(st.forwardRep.bytes) { repSuf2 = st.forwardRep.slice(rHash2, size(st.forwardRep.bytes)); }
+    else if rAt2 >= 0 && rAt2 < size(st.forwardRep.bytes) { repSuf2 = st.forwardRep.slice(rAt2, size(st.forwardRep.bytes)); };
+    if rIx.kind = TyKind::Param && size(repSuf2.bytes) > 0 && size(repSuf2.bytes) <= size(rIx.name.bytes) && rIx.name.endsWith(repSuf2.asStr()) {
+        baseRp2 = rIx.name.slice(0, size(rIx.name.bytes) - size(repSuf2.bytes));
+        if indexIn(&st.packTuples.results, &baseRp2) >= 0 {
+            dAt9 = addTyIn(&mut st, Ty { kind: TyKind::Param, name: baseRp2, args: [], n: 0, flag: false, sizes: [], types: [] });
+            rpTyId = st.ty;
+            st = namedTy(st, String::fromStr("$packtuple"), [rpTyId]);
+            resultTy = st.ty;
+        };
+    } else if rIx.kind = TyKind::Proj && size(&rIx.args) > 0 && size(repSuf2.bytes) > 0 {
+        rSelf = tyAt(&st, resolve(&st, get(&rIx.args, 0)));
+        if rSelf.kind = TyKind::Param && size(repSuf2.bytes) <= size(rSelf.name.bytes) && rSelf.name.endsWith(repSuf2.asStr()) {
+            baseRp3 = rSelf.name.slice(0, size(rSelf.name.bytes) - size(repSuf2.bytes));
+            if isWholePackName(&baseRp3) {
+                dAt9 = addTyIn(&mut st, Ty { kind: TyKind::Param, name: baseRp3, args: [], n: 0, flag: false, sizes: [], types: [] });
+                newProjArgs = clone(rIx.args);
+                newProjArgs.set(0, st.ty);
+                rIx.args = newProjArgs; dAt9 = addTyIn(&mut st, rIx);
+                st = namedTy(st, String::fromStr("$packtuple"), [st.ty]);
+                resultTy = st.ty;
+            };
+        };
+    };
+    if st.forwardLo < 0 {
+        fwdLoStr = String::fromStr("0");
+    } else {
+        litLo = intLiteral(&st, st.forwardLo);
+        if litLo.ok { fwdLoStr = intText(litLo.value); };
+    };
+    return (st, resultTy, fwdLoStr);
+};
+fn buildForwardedPackCallArgs(st: St, args: &List<TE>, forwardAt: Int) -> (St, List<TE>) ~ {
+    lo = st.forwardLo;
+    hi = st.forwardHi;
+    all = [];
+    i = 0;
+    while i < forwardAt && i < size(args) [{ affirm i >= 0; }] ~ { all.push(clone(get(*args, i))); i = i + 1; };
+    st = packArgument(st);
+    all.push(takeTE(&mut st));
+    if lo >= 0 && hi >= 0 {
+        sliceBounds = [lo, hi];
+        for b in &sliceBounds {
+            st = inferExpr(st, b);
+            if st.status != 0 { return (st, all); };
+            bound = takeTE(&mut st);
+            st = simpleTy(st, TyKind::Int);
+            st = expect(st, String::fromStr("a bound of slice on a pack"), st.ty, teHead(&bound));
+            if st.status != 0 { return (st, all); };
+            all.push(bound);
+        };
+    } else {
+        st = emitIntValue(st, 0);
+        pr4a128 = st.nid; dP4v129 = emitVal(&mut st, pr4a128);
+        node = st.nid;
+        st = simpleTy(st, TyKind::Int);
+        all.push(TE { node: node, types: [st.ty] });
+        st = packSize(st);
+        all.push(takeTE(&mut st));
+    };
+    st.forwardUsed = true;
+    return (st, all);
+};
 fn templateCallSeeded(st: St, name: String, tm0: Template, inferred: &List<TE>, seedTys: &List<Int>, seedSizes: &List<Int>) -> St ~ {
     if st.inLocalOpen && !isAllowedInLocalOpen(&st, &name) {
         return typeErrorSStr(st, catStrS("cannot call ", name), " inside a local(...) invariant block (must be non-reentrant)");
@@ -254,9 +452,7 @@ fn templateCallSeeded(st: St, name: String, tm0: Template, inferred: &List<TE>, 
         shrinks size(seedTys) - si
     {
         sv = get(seedTys, si);
-        if sv >= 0 {
-            st = unify(st, get(&typeVars, si), sv);
-        };
+        if sv >= 0 { st = unify(st, get(&typeVars, si), sv); };
         si = si + 1;
     };
     szi = 0;
@@ -265,9 +461,7 @@ fn templateCallSeeded(st: St, name: String, tm0: Template, inferred: &List<TE>, 
         shrinks size(seedSizes) - szi
     {
         szv = get(seedSizes, szi);
-        if szv >= 0 {
-            st = unifyArg(st, get(&sizeVars, szi), szv);
-        };
+        if szv >= 0 { st = unifyArg(st, get(&sizeVars, szi), szv); };
         szi = szi + 1;
     };
     x = tyAt(st, instantiated);
@@ -288,24 +482,7 @@ fn templateCallSeeded(st: St, name: String, tm0: Template, inferred: &List<TE>, 
     if st.status != 0 { return st; };
     args = takeTes(&mut st);
     if hasUnknownTypeVar(&st, &typeVars) && kindOf(&st, resolve(&st, result)) != TyKind::Var && canDeferBoundCall(&st, &name, &tm, forwardAt) {
-        st = templateSizeArguments(st, &name, &tm, &sizeVars);
-        if st.status != 0 { return st; };
-        sizeArgsD = takeTes(&mut st);
-        dZonkD = zonk(&mut st, result);
-        st = normalizeTy(st, st.ty);
-        if st.status != 0 { return st; };
-        resultTyD = st.ty;
-        allD = clone(args);
-        for a in &sizeArgsD { allD.push(clone(a)); };
-        dVarD = emitVar(&mut st, clone(name));
-        functNodeD = st.nid;
-        argNodesD = nodesOf(&allD);
-        dCallD = emitCall(&mut st, functNodeD, &argNodesD);
-        callNodeIdD = st.nid;
-        st = activeContextRegion(st);
-        ctxRegD = st.ty;
-        st.defState.pendingBoundCalls.push(PendingBoundCall { name: clone(name), tm: clone(tm), sizeVars: clone(sizeVars), typeVars: clone(typeVars), functNode: functNodeD, ctxReg: ctxRegD });
-        return typed(st, callNodeIdD, resultTyD, &allD);
+        return deferPendingBoundCall(st, &name, &tm, &sizeVars, &typeVars, &args, result);
     };
     st = activeContextRegion(st);
     ctxRegNow = st.ty;
@@ -332,56 +509,11 @@ fn templateCallSeeded(st: St, name: String, tm0: Template, inferred: &List<TE>, 
     bounded = takeNames(&mut st);
     boundedValues = takeTeTypes(&mut st);
     if forwardAt >= 0 {
-        refTm = clone(tm);
-        // (the copy a forward names has the caller's pack in place of the element standing for it, given as the pack and the
-        // bounds of the part forwarded: `g[K, '..T]` with the parameters `rest`, `rest lo` and `rest hi`)
-        packTy = scopeLookup(&st, &st.pack);
-        repSuffix = String::new();
-        rHash = indexOfByteIn(&st.forwardRep, 35);
-        rAt = indexOfByteIn(&st.forwardRep, 64);
-        if rHash >= 0 && rHash < size(st.forwardRep.bytes) { repSuffix = st.forwardRep.slice(rHash, size(st.forwardRep.bytes)); }
-        else if rAt >= 0 && rAt < size(st.forwardRep.bytes) { repSuffix = st.forwardRep.slice(rAt, size(st.forwardRep.bytes)); };
-        refTypes = [];
-        for c in &concrete {
-            dP4v126 = zonk(&mut st, c);
-            cz = st.ty;
-            cx = tyAt(&st, cz);
-            if cx.kind = TyKind::Param && cx.name = st.forwardRep {
-                refTypes.push(packTy);
-            } else if cx.kind = TyKind::Param && size(repSuffix.bytes) > 0 && size(repSuffix.bytes) <= size(cx.name.bytes) && cx.name.endsWith(repSuffix.asStr()) {
-                baseRp = cx.name.slice(0, size(cx.name.bytes) - size(repSuffix.bytes));
-                if indexIn(&st.packTuples.results, &baseRp) >= 0 {
-                    dAt9 = addTyIn(&mut st, Ty { kind: TyKind::Param, name: baseRp, args: [], n: 0, flag: false, sizes: [], types: [] });
-                    refTypes.push(st.ty);
-                } else {
-                    refTypes.push(cz);
-                };
-            } else {
-                refTypes.push(cz);
-            };
-        };
-        st = simpleTy(st, TyKind::Int);
-        intTy = st.ty;
-        params = [];
-        ptys = [];
-        i = 0;
-        while i < size(tm.params) && i < size(tm.ptys) [{ affirm i >= 0; }] ~ {
-            if i = forwardAt {
-                params.push(clone(calleePackParam)); params.push(catSStr(calleePackParam, " lo")); params.push(catSStr(calleePackParam, " hi"));
-                p4v2 = get(tm.ptys, i); ptys.push(p4v2); ptys.push(intTy); ptys.push(intTy);
-            } else {
-                p4v3 = clone(get(tm.params, i)); params.push(p4v3);
-                p4v4 = get(tm.ptys, i); ptys.push(p4v4);
-            };
-            i = i + 1;
-        };
-        refTm.params = params; refTm.ptys = ptys;
-        st = templateReference(st, &name, &refTm, &refTypes, &bounded, &boundedValues);
+        st = emitForwardedPackTemplateRef(st, &name, &tm, &concrete, &bounded, &boundedValues, forwardAt, &calleePackParam);
     } else {
         st = templateReference(st, &name, &tm, &concrete, &bounded, &boundedValues);
     };
     instance = firstText(&st.names);
-    // (what a reference the callee returns is from, as its signature names it)
     named = refResultIndex(&st, &name);
     if refResultIndex(&st, &instance) < 0 && named >= 0 && named < size(st.refResultParams) && named < size(st.refResultFroms) {
         st = putRefResult(st, clone(instance), clone(get(st.refResultParams, named)), clone(get(st.refResultFroms, named)));
@@ -394,133 +526,18 @@ fn templateCallSeeded(st: St, name: String, tm0: Template, inferred: &List<TE>, 
     st = normalizeTy(st, st.ty);
     if st.status != 0 { return st; };
     resultTy = st.ty;
-    resKindI = kindOf(&st, resultTy);
-    if size(&tm.params) > 0 && size(&tm.ptys) > 0 && resKindI != TyKind::Int && resKindI != TyKind::Byte && resKindI != TyKind::Bool && resKindI != TyKind::Word && resKindI != TyKind::Float {
-        savedRefNames = takeNames(&mut st);
-        st = holdsRef(st, resultTy);
-        if st.status != 0 { return st; };
-        if st.ok {
-            curRrIdx = refResultIndex(&st, &instance);
-            retLtsInst = collectLifetimesInTy(&st, resultTy, [], 0);
-            useRetLts = size(&retLtsInst) > 0 && !tyHasScopedLifetime(&st, resultTy, 0);
-            inferredInstFrom = if curRrIdx >= 0 && curRrIdx < size(&st.refResultFroms) { clone(get(&st.refResultFroms, curRrIdx)) } else { [] };
-            addedAny = false;
-            piI = 0;
-            while piI < size(&tm.params) && piI < size(&tm.ptys) [{ affirm piI >= 0; }] ~ {
-                pNmI = get(&tm.params, piI);
-                if indexIn(&inferredInstFrom, &pNmI) < 0 {
-                    st = substitute(st, get(&tm.ptys, piI), &tm.sizes, &sizeVars, &tm.types, &concrete);
-                    dZInst = zonk(&mut st, st.ty);
-                    instPty = st.ty;
-                    if useRetLts {
-                        pLtsI = collectLifetimesInTy(&st, instPty, [], 0);
-                        matchedI = false;
-                        for plI in &pLtsI {
-                            for rlI in &retLtsInst {
-                                if plI = rlI || lifetimeNameOutlives(&st, &plI, &rlI) { matchedI = true; };
-                            };
-                        };
-                        if matchedI { inferredInstFrom.push(clone(pNmI)); addedAny = true; };
-                    } else {
-                        pkI = kindOf(&st, instPty);
-                        isRefI = (pkI = TyKind::Ref && !isStaticRefTy(&st, instPty)) || pkI = TyKind::MutRef;
-                        if curRrIdx >= 0 {
-                            if isRefI {
-                                st = holdsRef(st, argAt(&st, resolve(&st, instPty), 0));
-                                if st.status != 0 { return st; };
-                                if st.ok { inferredInstFrom.push(clone(pNmI)); addedAny = true; };
-                            } else if tyHasProj(&st, tm.rty, 0) {
-                                st = holdsRef(st, instPty);
-                                if st.status != 0 { return st; };
-                                if st.ok { inferredInstFrom.push(clone(pNmI)); addedAny = true; };
-                            };
-                        } else {
-                            if !isRefI {
-                                st = holdsRef(st, instPty);
-                                if st.status != 0 { return st; };
-                                isRefI = st.ok;
-                            };
-                            if isRefI { inferredInstFrom.push(clone(pNmI)); addedAny = true; };
-                        };
-                    };
-                };
-                piI = piI + 1;
-            };
-            if addedAny && size(&inferredInstFrom) > 0 {
-                st = putRefResult(st, clone(instance), clone(tm.params), inferredInstFrom);
-            };
-        };
-        st.names = savedRefNames;
-    };
+    st = inferTemplateInstanceRefResults(st, &instance, &tm, &sizeVars, &concrete, resultTy);
+    if st.status != 0 { return st; };
     fwdLoStr = String::new();
     if forwardAt >= 0 && isPackTupleTy(&st, resultTy) {
-        rInner = resolve(&st, argAt(&st, resultTy, 0));
-        rIx = tyAt(&st, rInner);
-        rHash2 = indexOfByteIn(&st.forwardRep, 35);
-        rAt2 = indexOfByteIn(&st.forwardRep, 64);
-        repSuf2 = String::new();
-        if rHash2 >= 0 && rHash2 < size(st.forwardRep.bytes) { repSuf2 = st.forwardRep.slice(rHash2, size(st.forwardRep.bytes)); }
-        else if rAt2 >= 0 && rAt2 < size(st.forwardRep.bytes) { repSuf2 = st.forwardRep.slice(rAt2, size(st.forwardRep.bytes)); };
-        if rIx.kind = TyKind::Param && size(repSuf2.bytes) > 0 && size(repSuf2.bytes) <= size(rIx.name.bytes) && rIx.name.endsWith(repSuf2.asStr()) {
-            baseRp2 = rIx.name.slice(0, size(rIx.name.bytes) - size(repSuf2.bytes));
-            if indexIn(&st.packTuples.results, &baseRp2) >= 0 {
-                dAt9 = addTyIn(&mut st, Ty { kind: TyKind::Param, name: baseRp2, args: [], n: 0, flag: false, sizes: [], types: [] });
-                rpTyId = st.ty;
-                st = namedTy(st, String::fromStr("$packtuple"), [rpTyId]);
-                resultTy = st.ty;
-            };
-        } else if rIx.kind = TyKind::Proj && size(&rIx.args) > 0 && size(repSuf2.bytes) > 0 {
-            rSelf = tyAt(&st, resolve(&st, get(&rIx.args, 0)));
-            if rSelf.kind = TyKind::Param && size(repSuf2.bytes) <= size(rSelf.name.bytes) && rSelf.name.endsWith(repSuf2.asStr()) {
-                baseRp3 = rSelf.name.slice(0, size(rSelf.name.bytes) - size(repSuf2.bytes));
-                if isWholePackName(&baseRp3) {
-                    dAt9 = addTyIn(&mut st, Ty { kind: TyKind::Param, name: baseRp3, args: [], n: 0, flag: false, sizes: [], types: [] });
-                    newProjArgs = clone(rIx.args);
-                    newProjArgs.set(0, st.ty);
-                    rIx.args = newProjArgs; dAt9 = addTyIn(&mut st, rIx);
-                    st = namedTy(st, String::fromStr("$packtuple"), [st.ty]);
-                    resultTy = st.ty;
-                };
-            };
-        };
-        if st.forwardLo < 0 {
-            fwdLoStr = String::fromStr("0");
-        } else {
-            litLo = intLiteral(&st, st.forwardLo);
-            if litLo.ok { fwdLoStr = intText(litLo.value); };
-        };
+        (st, resultTy, fwdLoStr) = resolveForwardedPackResultTy(st, resultTy);
     };
-    all = clone(args);
+    all = [];
     if forwardAt >= 0 {
-        // (the pack, then the bounds of the part of it forwarded: 0 and size(args) for all of it)
-        lo = st.forwardLo;
-        hi = st.forwardHi;
-        all = [];
-        i = 0;
-        while i < forwardAt && i < size(args) [{ affirm i >= 0; }] ~ { all.push(clone(get(args, i))); i = i + 1; };
-        st = packArgument(st);
-        all.push(takeTE(&mut st));
-        if lo >= 0 && hi >= 0 {
-            sliceBounds = [lo, hi];
-            for b in &sliceBounds {
-                st = inferExpr(st, b);
-                if st.status != 0 { return st; };
-                bound = takeTE(&mut st);
-                st = simpleTy(st, TyKind::Int);
-                st = expect(st, String::fromStr("a bound of slice on a pack"), st.ty, teHead(&bound));
-                if st.status != 0 { return st; };
-                all.push(bound);
-            };
-        } else {
-            st = emitIntValue(st, 0);
-            pr4a128 = st.nid; dP4v129 = emitVal(&mut st, pr4a128);
-            node = st.nid;
-            st = simpleTy(st, TyKind::Int);
-            all.push(TE { node: node, types: [st.ty] });
-            st = packSize(st);
-            all.push(takeTE(&mut st));
-        };
-        st.forwardUsed = true;
+        (st, all) = buildForwardedPackCallArgs(st, &args, forwardAt);
+        if st.status != 0 { return st; };
+    } else {
+        all = args;
     };
     for a in &sizeArgs { all.push(clone(a)); };
     dP4v130 = emitVar(&mut st, clone(instance));
@@ -1174,11 +1191,11 @@ fn templateConcrete(st: St, name: &String, tm: &Template, concrete: &List<Int>) 
         if mentionsTypeOrSizeParameter(&st, t) && !st.defChecking {
             return typeError(st, catSStr(cat3S(catStrings(catSStr(catStrS("the type ", clone(get(tm.types, i))), " of "), name), " would be ", render(st, t)), ", which is made of a type parameter of the function that calls: a function with bounds is made for types a call writes"));
         };
-        // (as for a function written for any type: a copy may drop or keep a value of its type parameter)
-        if !st.defChecking {
-            st = holdsGhost(st, t);
-            if st.ok {
-                return typeError(st, catSStr(catStrings(cat3S(catStrS("the type ", clone(get(tm.types, i))), " of ", name), catStrS(" would be ", render(st, t))), ", which holds a permission, and a type parameter is not one (a function that takes any type may drop or keep a value of it, and a permission is used exactly once)"));
+        // Pack parameters are not normalized to Drop bounds in tm.bounds; regular type parameters are checked via tm.bounds.
+        if isPackTypeName(&get(tm.types, i)) {
+            st = isDroppable(st, t);
+            if !st.ok {
+                return typeError(st, catSStr(catStrings(cat3S(catStrS("the type ", clone(get(tm.types, i))), " of ", name), catStrS(" would be ", render(st, t))), ", which does not satisfy Drop (it holds a permission or linear value)"));
             };
         };
         i = i + 1;

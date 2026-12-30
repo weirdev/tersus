@@ -223,6 +223,7 @@ import elaborate::state {
     collectLifetimesInTy,
     defaultRegions,
     drainPendingOutlives,
+    dropCapabilityName,
     enumGeneric,
     expect,
     expectStr,
@@ -232,6 +233,7 @@ import elaborate::state {
     indexIn,
     instanceName,
     intText,
+    isDropBoundName,
     isPackTupleTy,
     isPackTypeName,
     isPrimitiveTypeName,
@@ -306,12 +308,15 @@ import elaborate::traits {
     checkImplDefWithWhere,
     checkTrait,
     declareTemplate,
+    defaultDropBoundsForParams,
     drainPendingBoundCalls,
     emitAsyncSpecDefs,
     expandImpliedBound,
     isClosureExpr,
     isMayDiverge,
     loadOutlivesFromWhere,
+    normalizeRelaxedDropBounds,
+    optName,
     templateOf,
     whereNodeHasConstEq,
     wherePredsOf
@@ -327,6 +332,7 @@ fn stmtOf(st: &St, s: Int) -> AstStatement ~ {
 
 // Statements: each gives back the statement it stands for (st.nid) and the types of its code (st.te.types)
 fn checkStatements(st: St, top: Bool, stmts: &List<Int>) -> St ~ {
+    outerPendingDrops = if top { clone(st.pendingDrops) } else { HashSet::new() };
     if top {
         for s0 in stmts {
             st0 = stmtOf(st, s0);
@@ -336,6 +342,23 @@ fn checkStatements(st: St, top: Bool, stmts: &List<Int>) -> St ~ {
             if st0 is AstStatement::GhostFnDef {
                 st.ghostFns.insert(nameText(&st.nodes, (st0 as AstStatement::GhostFnDef).n));
             };
+            cur0 = s0;
+            curSt0 = stmtOf(&st, cur0);
+            while curSt0 is AstStatement::AttrDef || curSt0 is AstStatement::WhereDef ~ {
+                if curSt0 is AstStatement::AttrDef { cur0 = (curSt0 as AstStatement::AttrDef).s; }
+                else if curSt0 is AstStatement::WhereDef { cur0 = (curSt0 as AstStatement::WhereDef).s; };
+                curSt0 = stmtOf(&st, cur0);
+            };
+            if curSt0 is AstStatement::ImplDef {
+                id0 = curSt0 as AstStatement::ImplDef;
+                trN0 = optName(&st, id0.traitName);
+                if size(&trN0.bytes) > 0 && isDropBoundName(&st, &trN0) {
+                    tyN0 = nameText(&st.nodes, id0.n);
+                    if size(&tyN0.bytes) > 0 && !tyN0.eqStr("$blanket") {
+                        st.pendingDrops.insert(tyN0);
+                    };
+                };
+            };
         };
     };
     out = [];
@@ -344,7 +367,10 @@ fn checkStatements(st: St, top: Bool, stmts: &List<Int>) -> St ~ {
     let savedJumps: List<LoopJumpRefs> = [];
     for s in stmts {
         st = checkItem(st, top, s);
-        if st.status != 0 { return st; };
+        if st.status != 0 {
+            if top { st.pendingDrops = outerPendingDrops; };
+            return st;
+        };
         for o in &st.outs { out.push(o); };
         for t in &st.te.types { types.push(t); };
         if dead is Option::None && size(st.loopJumps) > 0 {
@@ -365,7 +391,10 @@ fn checkStatements(st: St, top: Bool, stmts: &List<Int>) -> St ~ {
         out2 = [];
         for s1 in &out {
             st = finishDeferredStructInv(st, s1);
-            if st.status != 0 { return st; };
+            if st.status != 0 {
+                st.pendingDrops = outerPendingDrops;
+                return st;
+            };
             out2.push(st.nid);
         };
         out = out2;
@@ -374,8 +403,12 @@ fn checkStatements(st: St, top: Bool, stmts: &List<Int>) -> St ~ {
         gInit = HashSet::new();
         rInit = HashSet::new();
         gRes = checkGhostStmts(&st, false, 0 - 1, &out, gInit, rInit);
-        if size(&gRes.err.bytes) > 0 { return typeError(st, gRes.err); };
+        if size(&gRes.err.bytes) > 0 {
+            st.pendingDrops = outerPendingDrops;
+            return typeError(st, gRes.err);
+        };
     };
+    if top { st.pendingDrops = outerPendingDrops; };
     dP4v1 = emitStatements(&mut st, &out);
     p9v2 = TE { node: st.nid, types: types }; st.te = p9v2;
     return st;
@@ -653,7 +686,9 @@ fn checkItem(st: St, top: Bool, s: Int) -> St ~ {
             } else if inner is AstStatement::EnumDef {
                 gName = nameText(&st.nodes, (inner as AstStatement::EnumDef).n);
             };
-            for wb in &wBounds {
+            (normWBounds, gRelaxed) = normalizeRelaxedDropBounds(&mut st, &gParams, &wBounds, false, catStrS(" of ", clone(gName)));
+            if st.status != 0 { return st; };
+            for wb in &normWBounds {
                 if !isProjOwnerKey(&wb.p) && indexIn(&gParams, &wb.p) < 0 {
                     return typeError3S(st, catStrings(catSStr(wb.p, " is bounded by "), wb.n), " but is not a type parameter of ", gName);
                 };
@@ -668,18 +703,19 @@ fn checkItem(st: St, top: Bool, s: Int) -> St ~ {
             outerScopedInsts = cloneScopedInsts(&st.scopedInsts);
             outerLtOut = clone(st.lifetimeOutlives);
             outerTyOut = clone(st.typeOutlives);
-            stu8 = clone(wBounds); st.activeBounds = stu8; stu9 = clone(wEqs); st.projEqs = stu9; st.constEqs = wConstEqs;
+            outerRelaxedG = clone(st.relaxedDropParams);
+            stu8 = clone(normWBounds); st.activeBounds = stu8; stu9 = clone(wEqs); st.projEqs = stu9; st.constEqs = wConstEqs; st.relaxedDropParams = gRelaxed;
             nextWhereEqScope = if size(&st.projEqs) > 0 || size(&st.constEqs) > 0 { st.eqScopeId +| 1 } else { st.eqScopeId };
             st.eqScopeId = nextWhereEqScope;
             st = loadOutlivesFromWhere(st, wd.wh);
             st = checkStatement(st, top, wd.s);
-            st.activeBounds = outerAB; st.projEqs = outerPE; st.constEqs = outerCE; st.eqScopeId = outerEqScope; st.scopedCtors = outerScopedCtors; st.scopedInsts = outerScopedInsts; st.lifetimeOutlives = outerLtOut; st.typeOutlives = outerTyOut;
+            st.activeBounds = outerAB; st.projEqs = outerPE; st.constEqs = outerCE; st.eqScopeId = outerEqScope; st.scopedCtors = outerScopedCtors; st.scopedInsts = outerScopedInsts; st.lifetimeOutlives = outerLtOut; st.typeOutlives = outerTyOut; st.relaxedDropParams = outerRelaxedG;
             if st.status != 0 { return st; };
             if size(&gParams) > 0 {
                 gIdx = st.generics.lookupIndex(&gName);
                 if gIdx >= 0 {
                     slot = st.generics.valueMutAt(gIdx);
-                    (*slot).bounds = wBounds;
+                    (*slot).bounds = normWBounds;
                     (*slot).projEqs = wEqs;
                     (*slot).whereNode = wd.wh;
                 };
@@ -2742,7 +2778,8 @@ fn removeKeysFns(m: HashMap<String, Int>, keys: &List<String>) -> HashMap<String
 };
 fn loopNeedsRefFixpoint(st: St) -> St ~ {
     needRefFix = false;
-    start = if size(&st.scopes.marks) > 0 { get(&st.scopes.marks, 0) } else { 0 };
+    marks0 = &st.scopes.marks;
+    start = if size(marks0) > 0 { get(*marks0, 0) } else { 0 };
     nSc = size(&st.scopes.names);
     if start < 0 { start = 0; };
     if start > nSc { start = nSc; };
@@ -4629,12 +4666,15 @@ fn declareGeneric(st: St, name: &String, params: &List<String>, names: &List<Str
         };
         i = i + 1;
     };
+    dropCapG = dropCapabilityName(&st);
+    gNew = structGeneric(clone(params), clone(names), clone(types));
+    gNew.bounds = defaultDropBoundsForParams(params, &dropCapG, &st.relaxedDropParams);
     if predeclared {
-        stu59 = HashMap::new(); st.storeCache = stu59; stu59r = HashMap::new(); st.refWfGenCache = stu59r; st.generics.insert(clone(name), structGeneric(clone(params), clone(names), clone(types))); st.predeclared.remove(name);
+        stu59 = HashMap::new(); st.storeCache = stu59; stu59r = HashMap::new(); st.refWfGenCache = stu59r; st.generics.insert(clone(name), gNew); st.predeclared.remove(name);
         if !distinct { return typeErrorSStr(st, name, " names a parameter twice"); };
     } else {
         if !distinct { return typeErrorSStr(st, name, " names a parameter twice"); };
-        stu60 = HashMap::new(); st.storeCache = stu60; stu60r = HashMap::new(); st.refWfGenCache = stu60r; st.generics.insert(clone(name), structGeneric(clone(params), clone(names), clone(types)));
+        stu60 = HashMap::new(); st.storeCache = stu60; stu60r = HashMap::new(); st.refWfGenCache = stu60r; st.generics.insert(clone(name), gNew);
     };
     if isModelSliceStruct(&st, name) && !modelSliceDeclCanonical(&st, params, names, types) {
         return typeErrorSStr(st, catStrS("@model(slice) struct ", name), " must declare exactly <'a, T> with blk: &'a Block<T>");
@@ -4680,7 +4720,9 @@ fn declareGenericEnum(st: St, name: &String, params: &List<String>, variantNames
         };
         i = i + 1;
     };
+    dropCapGE = dropCapabilityName(&st);
     g = enumGeneric(clone(params), clone(variantNames), clone(variantFieldNames), clone(variantFieldTypes));
+    g.bounds = defaultDropBoundsForParams(params, &dropCapGE, &st.relaxedDropParams);
     if predeclared {
         stu61 = HashMap::new(); st.storeCache = stu61; stu61r = HashMap::new(); st.refWfGenCache = stu61r; st.generics.insert(clone(name), g); st.predeclared.remove(name);
         if !distinct { return typeErrorSStr(st, name, " names a parameter twice"); };
