@@ -244,6 +244,8 @@ run_loop_meta() {
         export TERSUS_VAL_WORKERS="$workers"
         run_zero "$compiler" -O1 --package-root data="$PWD/lib/data" --package-root mir="$PWD/lib/mir" \
             --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/loop_cutpoint_validation.tersus
+        run_zero "$compiler" -O1 --package-root data="$PWD/lib/data" --package-root compiler="$PWD/compiler" \
+            --freestanding-checked run tests/integration/wire_template_bounds.tersus
         run_zero "$compiler" -O1 --package-root data="$PWD/lib/data" --package-root mir="$PWD/lib/mir" \
             --freestanding-checked run tests/integration/loop_exit_metadata.tersus
         python3 tests/integration/loop_exit_metadata.py "$compiler"
