@@ -158,7 +158,7 @@ class ManifestTest(unittest.TestCase):
              'test_supervisor', 'differential_backends', 'differential_codec'],
             ['cache_and_seed_refusal:checked', 'failure_stages', 'unit', 'test_reports', 'test_schedule:checked',
              'test_weights', 'test_integration_worker', 'test_ir_coverage', 'test_mutations',
-             'mutation_baselines'],
+             'mutation_baselines', 'layout_offsets_step1'],
         ])
         self.assertEqual(runtime_a.lanes[0].suites[1].argv[1:], ['scripts/update_raw_task_source.py', '--check'])
         self.assertEqual([s.name for s in runtime_b.lanes[0].suites[-2:]],

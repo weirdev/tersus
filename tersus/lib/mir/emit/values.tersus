@@ -21,12 +21,14 @@ import mir::emit::types {
     Held,
     LT,
     allocaAlign,
+    boxAddrOffsetIn,
     bytesIn,
     cloneFieldKindsIn,
     cloneImplKindsIn,
     cloneImplName,
     cloneTakesPtr,
     ctorIndex,
+    declTagIn,
     derefAddrElem,
     dropKindsIn,
     dropSymbol,
@@ -49,7 +51,10 @@ import mir::emit::types {
     resolveAllocLocalWith,
     sequenceElem,
     slotsIn,
+    storageAddrOffsetIn,
+    tagLlvmType,
     tupleElemOffset,
+    tupleLayoutIn,
     Gen,
     failG,
     failGS,
@@ -266,10 +271,11 @@ fn cloneValueAt(g: &mut Gen, cx: &Ctx, f: &Function, t: &Type, to: &String, from
     if t is Type::TTuple {
         if !needsCloneDispatch(g, cx, t) { nBytes = bytesIn(g, cx, t); return copyWords(g, to, from, nBytes); };
         es = (t as Type::TTuple).elems;
+        tl = tupleLayoutIn(g, cx, &es);
         curSlot = slotOffset;
         for i in 0..size(&es) {
             et = canonical(&cx.types, get(&es, i));
-            off = tupleElemOffset(g, cx, &es, i);
+            off = if i < size(&tl.elemOffsets) { get(&tl.elemOffsets, i) } else { 0 };
             toElem = gepConst(g, "td", to, off);
             fromElem = gepConst(g, "ts", from, off);
             if needsCloneDispatch(g, cx, &et) {
@@ -565,6 +571,41 @@ fn constantWords(g: &mut Gen, pool: &mut ConstPool, elementTy: &Type, cs: &List<
 };
 
 struct StaticInitOut { pub tyText: String, pub valText: String, pub bytes: Int };
+struct StaticPiece { pub offset: Int, pub bytes: Int, pub tyText: String, pub valText: String };
+fn sortStaticPieceOrder(pieces: &List<StaticPiece>) -> List<Int> ~ {
+    n = size(pieces);
+    let order: List<Int> = [];
+    for pi in 0..n { order.push(pi); };
+    if n <= 1 || size(&order) != n || size(pieces) != n { return order; };
+    oi = 1;
+    while oi < n
+        [{ affirm oi >= 1; affirm oi <= n; affirm size(order) = n; affirm size(*pieces) = n; }] ~ {
+        keyIdx = get(&order, oi);
+        keyOff = if keyIdx >= 0 && keyIdx < n { get(*pieces, keyIdx).offset } else { 0 };
+        oj = oi;
+        shifting = true;
+        while oj > 0 && shifting
+            [{
+                affirm oj >= 0;
+                affirm oj <= oi;
+                affirm oi < n;
+                affirm size(order) = n;
+                affirm size(*pieces) = n;
+            }] ~ {
+            prevIdx = get(&order, oj - 1);
+            prevOff = if prevIdx >= 0 && prevIdx < n { get(*pieces, prevIdx).offset } else { 0 };
+            if prevOff > keyOff {
+                order.set(oj, prevIdx);
+                oj = oj - 1;
+            } else {
+                shifting = false;
+            };
+        };
+        order.set(oj, keyIdx);
+        oi = oi + 1;
+    };
+    return order;
+};
 fn staticRecHashHex(s: &String) -> String ~ {
     h1 = 1469598103934665603;
     h2 = 2166136261;
@@ -667,13 +708,14 @@ fn staticConstInit(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, ty: &Type, c: &C
         return StaticInitOut { tyText: String::new(), valText: String::new(), bytes: 0 };
     };
     ctor = &get(cx.ctors, k);
-    tyParts = noStrings();
-    valParts = noStrings();
-    pos = 0;
-    if (*ctor).tagged {
-        tyParts.push(String::fromStr("i32"));
-        valParts.push("i32 ".thenString(showInt((*ctor).tag)));
-        pos = 4;
+    tag = declTagIn(g, cx, (*ctor).declIdx);
+    if size((*g).error.bytes) > 0 {
+        return StaticInitOut { tyText: String::new(), valText: String::new(), bytes: 0 };
+    };
+    let pieces: List<StaticPiece> = [];
+    if tag.tagged && tag.bytes > 0 {
+        tt = tagLlvmType(tag.bytes);
+        pieces.push(StaticPiece { offset: tag.offset, bytes: tag.bytes, tyText: tt.toString(), valText: tt.concat(" ").then(showInt((*ctor).tag)) });
     };
     fi = 0;
     while fi < size(&(*ctor).fields) [{ affirm fi >= 0; affirm fi <= size((*ctor).fields); }] ~ {
@@ -687,15 +729,32 @@ fn staticConstInit(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, ty: &Type, c: &C
         if size((*g).error.bytes) > 0 { return StaticInitOut { tyText: String::new(), valText: String::new(), bytes: 0 }; };
         if sub.bytes > 0 {
             off = fieldOffset(g, cx, ctor, fi);
-            if off > pos {
-                dPad = staticPadPart(off -| pos, &mut tyParts, &mut valParts);
-                pos = off;
-            };
-            tyParts.push(sub.tyText);
-            valParts.push(sub.valText);
-            pos = pos +| sub.bytes;
+            if size((*g).error.bytes) > 0 { return StaticInitOut { tyText: String::new(), valText: String::new(), bytes: 0 }; };
+            pieces.push(StaticPiece { offset: off, bytes: sub.bytes, tyText: sub.tyText, valText: sub.valText });
         };
         fi = fi + 1;
+    };
+    // Emit fields in ascending memory offset order so packed static records match the layout table even when fields are reordered.
+    order = sortStaticPieceOrder(&pieces);
+    tyParts = noStrings();
+    valParts = noStrings();
+    pos = 0;
+    for pi in 0..size(&order) {
+        idx = get(&order, pi);
+        if idx >= 0 && idx < size(&pieces) {
+            pc = &get(pieces, idx);
+            if (*pc).offset < pos {
+                dOv = failG(g, "Overlapping static record field layout in ".thenString(&cd.name));
+                return StaticInitOut { tyText: String::new(), valText: String::new(), bytes: 0 };
+            };
+            if (*pc).offset > pos {
+                dPad = staticPadPart((*pc).offset -| pos, &mut tyParts, &mut valParts);
+                pos = (*pc).offset;
+            };
+            tyParts.push(clone((*pc).tyText));
+            valParts.push(clone((*pc).valText));
+            pos = pos +| (*pc).bytes;
+        };
     };
     total = bytesIn(g, cx, ty);
     if total > pos {
@@ -805,7 +864,14 @@ fn writeConstant(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, ty: &Type, at: &St
     ki = constructorG(g, cx, name);
     if size((*g).error.bytes) > 0 || ki < 0 || ki >= size(&cx.ctors) { return 0; };
     ctor = &get(cx.ctors, ki);
-    if (*ctor).tagged { dt = emit(g, "store i32 ".thenString(showInt((*ctor).tag)).concatStr(", ptr ").then(at)); };
+    if (*ctor).tagged {
+        tag = declTagIn(g, cx, (*ctor).declIdx);
+        if size((*g).error.bytes) > 0 { return 0; };
+        if tag.bytes > 0 {
+            tagPtr = gepConst(g, "tp", at, tag.offset);
+            dt = emit(g, "store ".concat(tagLlvmType(tag.bytes)).concatStr(" ").then(showInt((*ctor).tag)).concatStr(", ptr ").then(&tagPtr));
+        };
+    };
     i = 0;
     while i < size(&(*ctor).fields) [{ affirm i >= 0; affirm i <= size((*ctor).fields); }] ~ {
         field = &get((*ctor).fields, i);
@@ -925,7 +991,9 @@ fn dataBase(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, ty: &Type
     if !derefAddrElem(cx, ty).ok {
         h = derefAddrElem(cx, &curTy);
         while h.ok ~ {
-            at = ins(g, "b", "load ptr, ptr ".thenString(&at));
+            addrOff = boxAddrOffsetIn(g, cx, &curTy);
+            addrPtr = gepConst(g, "ap", &at, addrOff);
+            at = ins(g, "b", "load ptr, ptr ".thenString(&addrPtr));
             curTy = h.ty;
             h = derefAddrElem(cx, &curTy);
         };
@@ -977,11 +1045,19 @@ fn arrayPtr(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, elementTy
         inner = Type::TInt;
         if lt.ty is Type::TRef { inner = Box::unbox((lt.ty as Type::TRef).inner); }
         else if lt.ty is Type::TMutRef { inner = Box::unbox((lt.ty as Type::TMutRef).inner); };
-        if isListLayout(cx, &inner) || isDerefArray(cx, &inner) { return ins(g, "a", "load ptr, ptr ".thenString(&at)); };
+        if isListLayout(cx, &inner) || isDerefArray(cx, &inner) {
+            addrOff = storageAddrOffsetIn(g, cx, &inner);
+            addrPtr = gepConst(g, "ap", &at, addrOff);
+            return ins(g, "a", "load ptr, ptr ".thenString(&addrPtr));
+        };
         return at;
     };
     slotAddr = localAddress(g, l);
-    if isListLayout(cx, &lt.ty) || isDerefArray(cx, &lt.ty) { return ins(g, "a", "load ptr, ptr ".thenString(&slotAddr)); };
+    if isListLayout(cx, &lt.ty) || isDerefArray(cx, &lt.ty) {
+        addrOff = storageAddrOffsetIn(g, cx, &lt.ty);
+        addrPtr = gepConst(g, "ap", &slotAddr, addrOff);
+        return ins(g, "a", "load ptr, ptr ".thenString(&addrPtr));
+    };
     return slotAddr;
 };
 
@@ -1073,7 +1149,9 @@ fn placeAddress(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, root:
             fieldName = (step as RefStep::Field).field;
             h = derefAddrElem(cx, &ty);
             while h.ok && ctorName != typeNamedKey(&ty) ~ {
-                at = ins(g, "p", "load ptr, ptr ".thenString(&at));
+                addrOff = boxAddrOffsetIn(g, cx, &ty);
+                addrPtr = gepConst(g, "ap", &at, addrOff);
+                at = ins(g, "p", "load ptr, ptr ".thenString(&addrPtr));
                 ty = h.ty;
                 h = derefAddrElem(cx, &ty);
             };
@@ -1090,7 +1168,9 @@ fn placeAddress(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, root:
             idx = (step as RefStep::TupleIndex).index;
             h = derefAddrElem(cx, &ty);
             while h.ok ~ {
-                at = ins(g, "p", "load ptr, ptr ".thenString(&at));
+                addrOff = boxAddrOffsetIn(g, cx, &ty);
+                addrPtr = gepConst(g, "ap", &at, addrOff);
+                at = ins(g, "p", "load ptr, ptr ".thenString(&addrPtr));
                 ty = h.ty;
                 h = derefAddrElem(cx, &ty);
             };
@@ -1120,7 +1200,12 @@ fn placeAddress(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, root:
             };
             if !elem.ok { return failGS(g, String::fromStr("A reference to an element of this is not made by native code")); };
             index = operandValue(g, pool, cx, f, Type::TInt, o);
-            base = if loadAddr { ins(g, "a", "load ptr, ptr ".thenString(&at)) } else { at };
+            base = at;
+            if loadAddr {
+                addrOff = storageAddrOffsetIn(g, cx, &ty);
+                addrPtr = gepConst(g, "ap", &base, addrOff);
+                base = ins(g, "a", "load ptr, ptr ".thenString(&addrPtr));
+            };
             nBytes = bytesIn(g, cx, elem.ty);
             at = elementAddress(g, base, index, nBytes);
             ty = clone(elem.ty);

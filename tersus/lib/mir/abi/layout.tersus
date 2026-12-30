@@ -306,8 +306,46 @@ fn badNativeLayout(t: &Type, g: &LayoutGraph) -> Result<AbiLayout, String> ~ {
 
 // Inline frame layouts of every declaration, settled once by `frameLayouts` and then only read.
 // A declaration that names an unknown type or holds itself inline records an error, never a guessed word.
-struct FrameLayouts { pub owners: HashMap<String, Int>, pub state: List<Int>, pub shapes: List<Layout>, pub errors: List<String> };
+// Each settled declaration also keeps its tag placement (`TagLayout`) and per-variant field byte
+// offsets indexed by declaration order so every emitter consumer reads from one table.
+struct TagLayout { pub tagged: Bool, pub offset: Int, pub bytes: Int };
+impl Clone for TagLayout { };
+struct DeclLayout { pub tag: TagLayout, pub variantOffsets: List<List<Int>> };
+impl Clone for DeclLayout { };
+struct TupleLayout { pub layout: Layout, pub elemOffsets: List<Int> };
+impl Clone for TupleLayout { };
+struct FrameLayouts { pub owners: HashMap<String, Int>, pub state: List<Int>, pub shapes: List<Layout>, pub decls: List<DeclLayout>, pub errors: List<String> };
 enum FrameShape { Ready { layout: Layout }, Pending { decl: Int }, Failed { error: String } };
+enum SettledFields { Ready { layout: Layout, offsets: List<Int> }, Failed { error: String } };
+enum SettledDecl { Ready { layout: Layout, decl: DeclLayout }, Failed { error: String } };
+
+fn emptyDeclLayout() -> DeclLayout [{}] [{}] {
+    return DeclLayout { tag: TagLayout { tagged: false, offset: 0, bytes: 0 }, variantOffsets: [] };
+};
+
+fn tagLlvmType(bytes: Int) -> Str<'static> [{}] [{}] {
+    if bytes = 1 { return "i8"; };
+    if bytes = 2 { return "i16"; };
+    if bytes = 8 { return "i64"; };
+    return "i32";
+};
+
+// Place a sequence of already-laid-out fields/elements in declaration order, returning both
+// the aggregate Layout and per-field byte offsets indexed by declaration order.
+fn packFieldLayouts(layouts: &List<Layout>) -> TupleLayout ~ {
+    n = size(layouts);
+    align = 1;
+    end = 0;
+    let offs: List<Int> = List::withCapacity(n);
+    for i in 0..n {
+        l = &get(*layouts, i);
+        if (*l).align > align { align = (*l).align; };
+        off = roundUp(end, (*l).align);
+        offs.push(off);
+        end = off +| (*l).size;
+    };
+    return TupleLayout { layout: Layout { size: roundUp(end, align), align: align }, elemOffsets: offs };
+};
 
 // Declaration states: 0 unvisited, 1 being laid out, 2 laid out, 3 failed.
 fn frameLayouts(types: &List<TypeDecl>, index: &HashMap<String, Int>) -> FrameLayouts ~ {
@@ -326,13 +364,15 @@ fn frameLayouts(types: &List<TypeDecl>, index: &HashMap<String, Int>) -> FrameLa
     };
     let state: List<Int> = List::withCapacity(n);
     let shapes: List<Layout> = List::withCapacity(n);
+    let decls: List<DeclLayout> = List::withCapacity(n);
     let errors: List<String> = List::withCapacity(n);
     for i in 0..n {
         state.push(0);
         shapes.push(wordLayout());
+        decls.push(emptyDeclLayout());
         errors.push(String::new());
     };
-    fl = FrameLayouts { owners: owners, state: state, shapes: shapes, errors: errors };
+    fl = FrameLayouts { owners: owners, state: state, shapes: shapes, decls: decls, errors: errors };
     for i in 0..n {
         if i < size(&fl.state) && get(&fl.state, i) = 0 { d0 = settleFrameDecl(types, index, &mut fl, i); };
     };
@@ -361,16 +401,16 @@ fn frameShapeOf(index: &HashMap<String, Int>, fl: &FrameLayouts, t: &Type) -> Fr
         return FrameShape::Ready { layout: Layout { size: arr.length *| e.size, align: e.align } };
     };
     if t is Type::TTuple {
-        align = 1;
-        end = 0;
-        for e in (t as Type::TTuple).elems {
-            shape = frameShapeOf(index, fl, e);
+        es = (t as Type::TTuple).elems;
+        n = size(&es);
+        let elemLayouts: List<Layout> = List::withCapacity(n);
+        for ei in 0..n {
+            shape = frameShapeOf(index, fl, get(&es, ei));
             if !(shape is FrameShape::Ready) { return shape; };
-            l = (shape as FrameShape::Ready).layout;
-            if l.align > align { align = l.align; };
-            end = roundUp(end, l.align) +| l.size;
+            elemLayouts.push((shape as FrameShape::Ready).layout);
         };
-        return FrameShape::Ready { layout: Layout { size: roundUp(end, align), align: align } };
+        packed = packFieldLayouts(&elemLayouts);
+        return FrameShape::Ready { layout: packed.layout };
     };
     if !(t is Type::TNamed) && !(t is Type::TVariant) { return FrameShape::Ready { layout: wordLayout() }; };
     i = frameDeclIndex(index, fl, t);
@@ -389,25 +429,111 @@ fn frameLayoutOf(index: &HashMap<String, Int>, fl: &FrameLayouts, t: &Type) -> R
     return Result::Err { error: "Unsettled native layout: ".concatString(renderType(t)) };
 };
 
+fn frameTupleLayout(index: &HashMap<String, Int>, fl: &FrameLayouts, elems: &List<Type>) -> Result<TupleLayout, String> ~ {
+    n = size(elems);
+    let elemLayouts: List<Layout> = List::withCapacity(n);
+    for ei in 0..n {
+        r = frameLayoutOf(index, fl, get(elems, ei));
+        if r is Result::Err { return Result::Err { error: (r as Result::Err).error }; };
+        elemLayouts.push((r as Result::Ok).value);
+    };
+    return Result::Ok { value: packFieldLayouts(&elemLayouts) };
+};
+
+fn frameTupleElemOffset(index: &HashMap<String, Int>, fl: &FrameLayouts, elems: &List<Type>, elemIdx: Int) -> Result<Int, String> ~ {
+    tl = frameTupleLayout(index, fl, elems);
+    if tl is Result::Err { return Result::Err { error: (tl as Result::Err).error }; };
+    offs = (tl as Result::Ok).value.elemOffsets;
+    if elemIdx >= 0 && elemIdx < size(&offs) { return Result::Ok { value: get(&offs, elemIdx) }; };
+    return Result::Err { error: "Tuple element index out of bounds: ".concatString(showInt(elemIdx)) };
+};
+
+fn frameDeclReady(fl: &FrameLayouts, declIdx: Int) -> Bool
+    [{}]
+    [{ affirm return => declIdx >= 0 && declIdx < size(fl.state) && declIdx < size(fl.decls); }]
+{
+    return declIdx >= 0 && declIdx < size(&fl.state) && declIdx < size(&fl.decls) && get(&fl.state, declIdx) = 2;
+};
+
+fn frameDeclError(fl: &FrameLayouts, declIdx: Int) -> String ~ {
+    if declIdx < 0 || declIdx >= size(&fl.state) || declIdx >= size(&fl.errors) {
+        return String::fromStr("Unresolved declaration in native layout");
+    };
+    if get(&fl.state, declIdx) = 2 { return String::new(); };
+    err = clone(get(&fl.errors, declIdx));
+    if size(&err.bytes) = 0 { return String::fromStr("Unsettled declaration in native layout"); };
+    return err;
+};
+
+fn frameDeclTag(fl: &FrameLayouts, declIdx: Int) -> Result<TagLayout, String> ~ {
+    if !frameDeclReady(fl, declIdx) {
+        return Result::Err { error: frameDeclError(fl, declIdx) };
+    };
+    dl = &get(fl.decls, declIdx);
+    return Result::Ok { value: clone((*dl).tag) };
+};
+
+fn frameFieldOffsetAt(fl: &FrameLayouts, declIdx: Int, variantIdx: Int, fieldIdx: Int) -> Result<Int, String> ~ {
+    if !frameDeclReady(fl, declIdx) {
+        return Result::Err { error: frameDeclError(fl, declIdx) };
+    };
+    dl = &get(fl.decls, declIdx);
+    if variantIdx < 0 || variantIdx >= size(&(*dl).variantOffsets) {
+        return Result::Err { error: "Variant index out of bounds in native layout: ".concatString(showInt(variantIdx)) };
+    };
+    voffs = &get((*dl).variantOffsets, variantIdx);
+    if fieldIdx < 0 || fieldIdx >= size(voffs) {
+        return Result::Err { error: "Field index out of bounds in native layout: ".concatString(showInt(fieldIdx)) };
+    };
+    return Result::Ok { value: get(*voffs, fieldIdx) };
+};
+
+fn frameVariantFieldOffsets(fl: &FrameLayouts, declIdx: Int, variantIdx: Int) -> Result<List<Int>, String> ~ {
+    if !frameDeclReady(fl, declIdx) {
+        return Result::Err { error: frameDeclError(fl, declIdx) };
+    };
+    dl = &get(fl.decls, declIdx);
+    if variantIdx < 0 || variantIdx >= size(&(*dl).variantOffsets) {
+        return Result::Err { error: "Variant index out of bounds in native layout: ".concatString(showInt(variantIdx)) };
+    };
+    return Result::Ok { value: clone(get(&(*dl).variantOffsets, variantIdx)) };
+};
+
+fn frameDeclTagByName(index: &HashMap<String, Int>, fl: &FrameLayouts, name: &String) -> Result<TagLayout, String> ~ {
+    i = index.lookup(name, 0 - 1);
+    return frameDeclTag(fl, i);
+};
+
+fn frameVariantFieldOffsetsByName(index: &HashMap<String, Int>, fl: &FrameLayouts, name: &String, variantIdx: Int) -> Result<List<Int>, String> ~ {
+    i = index.lookup(name, 0 - 1);
+    return frameVariantFieldOffsets(fl, i, variantIdx);
+};
+
 fn settleFrameDecl(types: &List<TypeDecl>, index: &HashMap<String, Int>, fl: &mut FrameLayouts, i: Int) -> Int ~ {
-    if i < 0 || i >= size(&fl.state) || i >= size(&fl.shapes) || i >= size(&fl.errors) { return 0; };
+    if i < 0 || i >= size(&fl.state) || i >= size(&fl.shapes) || i >= size(&fl.decls) || i >= size(&fl.errors) { return 0; };
     if i >= size(types) {
         fl.errors.set(i, String::fromStr("Unresolved declaration in native layout"));
         fl.state.set(i, 3);
         return 0;
     };
     fl.state.set(i, 1);
-    shape = frameDeclShape(types, index, &mut *fl, get(types, i));
-    if i >= size(&fl.state) || i >= size(&fl.shapes) || i >= size(&fl.errors) { return 0; };
-    if shape is FrameShape::Ready {
-        fl.shapes.set(i, (shape as FrameShape::Ready).layout);
-        fl.state.set(i, 2);
-        return 0;
+    settled = frameDeclSettled(types, index, &mut *fl, get(types, i));
+    if i >= size(&fl.state) || i >= size(&fl.shapes) || i >= size(&fl.decls) || i >= size(&fl.errors) { return 0; };
+    match settled {
+        SettledDecl::Ready { layout, decl } => {
+            fl.shapes.set(i, layout);
+            fl.decls.set(i, decl);
+            fl.state.set(i, 2);
+            return 0;
+        },
+        SettledDecl::Failed { error } => {
+            err = error;
+            if size(&err.bytes) = 0 { err = "Unsettled native layout: ".concatString(declName(get(types, i))); };
+            fl.errors.set(i, err);
+            fl.state.set(i, 3);
+            return 0;
+        },
     };
-    err = if shape is FrameShape::Failed { (shape as FrameShape::Failed).error } else { "Unsettled native layout: ".concatString(declName(get(types, i))) };
-    fl.errors.set(i, err);
-    fl.state.set(i, 3);
-    return 0;
 };
 
 // Each `Pending` settles one more unvisited declaration, so the retries end.
@@ -420,32 +546,79 @@ fn settledFrameShape(types: &List<TypeDecl>, index: &HashMap<String, Int>, fl: &
     return shape;
 };
 
-fn frameFieldsShape(types: &List<TypeDecl>, index: &HashMap<String, Int>, fl: &mut FrameLayouts, fields: &List<Field>) -> FrameShape ~ {
-    align = 1;
-    end = 0;
-    for f in fields {
-        shape = settledFrameShape(types, index, &mut *fl, &f.ty);
-        if !(shape is FrameShape::Ready) { return shape; };
-        l = (shape as FrameShape::Ready).layout;
-        if l.align > align { align = l.align; };
-        end = roundUp(end, l.align) +| l.size;
+fn frameFieldsLayout(types: &List<TypeDecl>, index: &HashMap<String, Int>, fl: &mut FrameLayouts, fields: &List<Field>) -> SettledFields ~ {
+    n = size(fields);
+    let fieldLayouts: List<Layout> = List::withCapacity(n);
+    for fi in 0..n {
+        f = &get(*fields, fi);
+        shape = settledFrameShape(types, index, &mut *fl, &(*f).ty);
+        if shape is FrameShape::Ready {
+            fieldLayouts.push((shape as FrameShape::Ready).layout);
+        } else {
+            err = if shape is FrameShape::Failed { (shape as FrameShape::Failed).error } else { String::fromStr("Unsettled native layout") };
+            return SettledFields::Failed { error: err };
+        };
     };
-    return FrameShape::Ready { layout: Layout { size: roundUp(end, align), align: align } };
+    packed = packFieldLayouts(&fieldLayouts);
+    return SettledFields::Ready { layout: packed.layout, offsets: packed.elemOffsets };
 };
 
-fn frameDeclShape(types: &List<TypeDecl>, index: &HashMap<String, Int>, fl: &mut FrameLayouts, decl: &TypeDecl) -> FrameShape ~ {
-    if decl is TypeDecl::DStruct { return frameFieldsShape(types, index, &mut *fl, (decl as TypeDecl::DStruct).fields); };
+fn shiftOffsetsIn(offs: &mut List<Int>, delta: Int) -> Int writes(offs)
+    [{}]
+    [{ affirm size(*offs) = old(size(*offs)); }]
+~ {
+    n = size(&(*offs));
+    for fi in 0..n [{ affirm size(*offs) = n; }] {
+        v = get(&(*offs), fi) +| delta;
+        (*offs).set(fi, v);
+    };
+    return 0;
+};
+
+fn frameDeclSettled(types: &List<TypeDecl>, index: &HashMap<String, Int>, fl: &mut FrameLayouts, decl: &TypeDecl) -> SettledDecl ~ {
+    if decl is TypeDecl::DStruct {
+        fs = frameFieldsLayout(types, index, &mut *fl, (decl as TypeDecl::DStruct).fields);
+        match fs {
+            SettledFields::Failed { error } => { return SettledDecl::Failed { error: error }; },
+            SettledFields::Ready { layout, offsets } => {
+                let voffs: List<List<Int>> = List::withCapacity(1);
+                voffs.push(offsets);
+                return SettledDecl::Ready {
+                    layout: layout,
+                    decl: DeclLayout { tag: TagLayout { tagged: false, offset: 0, bytes: 0 }, variantOffsets: voffs }
+                };
+            },
+        };
+    };
+    variants = (decl as TypeDecl::DEnum).variants;
+    nv = size(&variants);
     payload = 1;
     widest = 0;
-    for v in (decl as TypeDecl::DEnum).variants {
-        shape = frameFieldsShape(types, index, &mut *fl, &v.fields);
-        if !(shape is FrameShape::Ready) { return shape; };
-        l = (shape as FrameShape::Ready).layout;
-        if l.align > payload { payload = l.align; };
-        if l.size > widest { widest = l.size; };
+    let voffs: List<List<Int>> = List::withCapacity(nv);
+    for vi in 0..nv {
+        v = &get(variants, vi);
+        fs = frameFieldsLayout(types, index, &mut *fl, &(*v).fields);
+        match fs {
+            SettledFields::Failed { error } => { return SettledDecl::Failed { error: error }; },
+            SettledFields::Ready { layout, offsets } => {
+                if layout.align > payload { payload = layout.align; };
+                if layout.size > widest { widest = layout.size; };
+                voffs.push(offsets);
+            },
+        };
     };
-    align = if payload < 4 { 4 } else { payload };
-    return FrameShape::Ready { layout: Layout { size: roundUp(roundUp(4, payload) +| widest, align), align: align } };
+    tagOffset = 0;
+    tagBytes = 4;
+    payloadStart = roundUp(tagOffset +| tagBytes, payload);
+    align = if payload < tagBytes { tagBytes } else { payload };
+    nvOff = size(&voffs);
+    for vi in 0..nvOff [{ affirm size(voffs) = nvOff; }] {
+        dSh = shiftOffsetsIn(&mut get(voffs, vi), payloadStart);
+    };
+    return SettledDecl::Ready {
+        layout: Layout { size: roundUp(payloadStart +| widest, align), align: align },
+        decl: DeclLayout { tag: TagLayout { tagged: true, offset: tagOffset, bytes: tagBytes }, variantOffsets: voffs }
+    };
 };
 
 fn llvmType(t: &Type) -> Result<Str<'static>, String> ~ {
