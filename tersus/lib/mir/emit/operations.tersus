@@ -189,8 +189,23 @@ fn binary(g: &mut Gen, cx: &Ctx, op: MirBinOp, ty: &Type, x: &String, y: &String
         };
         return ins(g, "c", "icmp ".concat(predicate(op, signed)).concatStr(" ").concatStr(dt).concatStr(" ").then(x).concatStr(", ").then(y));
     };
+    if ty is Type::TAddr {
+        l = addressWord(g, x);
+        r = addressWord(g, y);
+        return ins(g, "c", "icmp ".concat(predicate(op, false)).concatStr(" i64 ").then(&l).concatStr(", ").then(&r));
+    };
     t = typeText(g, ty);
     return ins(g, "c", "icmp ".concat(predicate(op, true)).concatStr(" ").then(&t).concatStr(" ").then(x).concatStr(", ").then(y));
+};
+
+// The word of an address, as a program sees it. A proof decides that two addresses are equal by this word alone, and LLVM
+// takes an address that comes from an allocation to differ from that of any stack slot or global, whatever the offset
+// between them, and two stack slots to differ that it then gives one place. The empty asm keeps it from looking at where the
+// word came from; it touches no memory, so equal calls can still be merged and moved.
+fn addressWord(g: &mut Gen, p: &String) -> String writes(g) [{}] [{}] {
+    if p.eqStr("null") { return String::fromStr("0"); };
+    w = ins(g, "ai", "ptrtoint ptr ".thenString(p).concatStr(" to i64"));
+    return ins(g, "aw", "call i64 asm \"\", \"=r,0\"(i64 ".thenString(&w).concatStr(") memory(none) nounwind"));
 };
 
 // An element of an array that is a word, or its length
@@ -228,21 +243,18 @@ fn addressElement(f: &Function, o: &Operand) -> LT [{}] [{}] {
     return LT { ok: false, ty: Type::TInt };
 };
 
-// The address of the slot i of the memory at p, as an LLVM ptr (using getelementptr inbounds, zero inttoptr)
-fn slotAddress(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, p: &Operand, i: &Operand) -> String ~ {
+// The address of the slot i of the memory at p, as an LLVM ptr (zero inttoptr). A slot that is read or written is inside
+// the allocation; Addr::offset promises no such thing, and with inbounds LLVM reads `Addr::offset(p, i) = Addr::null()` as `p = Addr::null()`.
+fn slotAddress(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, inside: Bool, p: &Operand, i: &Operand) -> String ~ {
     e = addressElement(f, p);
     if !e.ok { return failGS(g, String::fromStr("Not an address")); };
     bytes = bytesIn(g, cx, e.ty);
     addrTy = Type::TAddr { inner: Box::new(clone(e.ty)) };
     base = operandValue(g, pool, cx, f, addrTy, p);
     x = operandValue(g, pool, cx, f, Type::TInt, i);
-    if bytes = 1 {
-        if x.eqStr("0") { return base; };
-        return ins(g, "p", "getelementptr inbounds i8, ptr ".thenString(&base).concatStr(", i64 ").then(&x));
-    };
     if x.eqStr("0") { return base; };
-    o = ins(g, "o", "mul i64 ".thenString(&x).concatStr(", ").then(showInt(bytes)));
-    return ins(g, "p", "getelementptr inbounds i8, ptr ".thenString(&base).concatStr(", i64 ").then(&o));
+    o = if bytes = 1 { x } else { ins(g, "o", "mul i64 ".thenString(&x).concatStr(", ").then(showInt(bytes))) };
+    return ins(g, "p", (if inside { "getelementptr inbounds i8, ptr " } else { "getelementptr i8, ptr " }).thenString(&base).concatStr(", i64 ").then(&o));
 };
 
 // The operations on addresses (POINTERS.md), whose permissions are erased: an address is an LLVM ptr,
@@ -251,7 +263,7 @@ fn addressOp(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, destType
     n = size(args);
     match op {
         MirIntrinsic::AddrNull if n = 0 => { return String::fromStr("null"); },
-        MirIntrinsic::AddrOffset | MirIntrinsic::AddrGetRef | MirIntrinsic::AddrGetRefAt if n = 2 => { return slotAddress(g, pool, cx, f, get(args, 0), get(args, 1)); },
+        MirIntrinsic::AddrOffset | MirIntrinsic::AddrGetRef | MirIntrinsic::AddrGetRefAt if n = 2 => { return slotAddress(g, pool, cx, f, !(op is MirIntrinsic::AddrOffset), get(args, 0), get(args, 1)); },
         MirIntrinsic::AddrCast if n = 1 => {
             lt = operandLocalType(f, get(args, 0));
             srcTy = if lt.ok { lt.ty } else { clone(destType) };
@@ -261,7 +273,7 @@ fn addressOp(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, destType
             lt = operandLocalType(f, get(args, 0));
             srcTy = if lt.ok { lt.ty } else { Type::TAddr { inner: Box::new(Type::TInt) } };
             v = operandValue(g, pool, cx, f, srcTy, get(args, 0));
-            return ins(g, "ai", "ptrtoint ptr ".thenString(&v).concatStr(" to i64"));
+            return addressWord(g, &v);
         },
         MirIntrinsic::AddrFromInt if n = 1 => {
             v = operandValue(g, pool, cx, f, Type::TInt, get(args, 0));
@@ -294,8 +306,8 @@ fn addressOp(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, destType
             if !e.ok { return failGS(g, String::fromStr("Not an address")); };
             bytes = bytesIn(g, cx, e.ty);
             if bytes = 0 { return String::fromStr("0"); };
-            dstP = slotAddress(g, pool, cx, f, get(args, 0), get(args, 1));
-            srcP = slotAddress(g, pool, cx, f, get(args, 2), get(args, 3));
+            dstP = slotAddress(g, pool, cx, f, true, get(args, 0), get(args, 1));
+            srcP = slotAddress(g, pool, cx, f, true, get(args, 2), get(args, 3));
             cnt = operandValue(g, pool, cx, f, Type::TInt, get(args, 4));
             if bytes = 1 {
                 d = emit(g, "call void @llvm.memcpy.p0.p0.i64(ptr ".thenString(&dstP).concatStr(", ptr ").then(&srcP).concatStr(", i64 ").then(&cnt).concatStr(", i1 false)"));
@@ -306,13 +318,13 @@ fn addressOp(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, destType
             return String::fromStr("0");
         },
         MirIntrinsic::AddrGet | MirIntrinsic::AddrGetAt | MirIntrinsic::AddrTake if n = 2 => {
-            p = slotAddress(g, pool, cx, f, get(args, 0), get(args, 1));
+            p = slotAddress(g, pool, cx, f, true, get(args, 0), get(args, 1));
             return loadAt(g, destType, &p);
         },
         MirIntrinsic::AddrWrite if n = 3 => {
             e = addressElement(f, get(args, 0));
             if !e.ok { return failGS(g, String::fromStr("Not an address")); };
-            at = slotAddress(g, pool, cx, f, get(args, 0), get(args, 1));
+            at = slotAddress(g, pool, cx, f, true, get(args, 0), get(args, 1));
             value = elementValue(g, pool, cx, f, e.ty, get(args, 2));
             bytes = bytesIn(g, cx, e.ty);
             if isAggregate(e.ty) { d = copyWords(g, &at, &value, bytes); return String::fromStr("0"); };
@@ -323,7 +335,7 @@ fn addressOp(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, destType
             e = addressElement(f, get(args, 0));
             if !e.ok { return failGS(g, String::fromStr("Not an address")); };
             if !ownsIn(g, cx, e.ty) { return String::fromStr("0"); };
-            at = slotAddress(g, pool, cx, f, get(args, 0), get(args, 1));
+            at = slotAddress(g, pool, cx, f, true, get(args, 0), get(args, 1));
             dd = descriptor(g, cx, e.ty);
             dExtra = emitDropCallExtraArgs(g, cx, f, e.ty, operandLocalId(get(args, 0)));
             de = emit(g, "call void ".thenString(dropSymbol(&cx.symbolPrefix, &cx.types, e.ty)).concatStr("(ptr ").then(&at).then(&dExtra).concatStr(")"));
@@ -333,7 +345,7 @@ fn addressOp(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, destType
             e = addressElement(f, get(args, 0));
             if !e.ok { return failGS(g, String::fromStr("Not an address")); };
             if !ownsIn(g, cx, e.ty) { return String::fromStr("0"); };
-            at = slotAddress(g, pool, cx, f, get(args, 0), get(args, 1));
+            at = slotAddress(g, pool, cx, f, true, get(args, 0), get(args, 1));
             count = operandValue(g, pool, cx, f, Type::TInt, get(args, 2));
             dd = descriptor(g, cx, e.ty);
             dExtra = emitDropCallExtraArgs(g, cx, f, e.ty, operandLocalId(get(args, 0)));
@@ -777,7 +789,7 @@ fn machineIntrinsicOp(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function,
         },
         MirIntrinsic::RefAddr if n = 1 => {
             p = operandPointer(g, pool, cx, f, get(args, 0));
-            return ins(g, "ra", "ptrtoint ptr ".thenString(&p).concatStr(" to i64"));
+            return addressWord(g, &p);
         },
         MirIntrinsic::DynRefToAddr if n = 1 => {
             return operandPointer(g, pool, cx, f, get(args, 0));
@@ -1214,7 +1226,7 @@ fn assignAggregate(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, is
                 },
                 // (the value held inline in a slot of memory, which is read or taken: the slot is empty after, which only the permission says)
                 MirIntrinsic::AddrGet | MirIntrinsic::AddrGetAt | MirIntrinsic::AddrTake if n = 2 => {
-                    at = slotAddress(g, pool, cx, f, get(args, 0), get(args, 1));
+                    at = slotAddress(g, pool, cx, f, true, get(args, 0), get(args, 1));
                     return fromPart(g, cx, f, dropsOld, ty, dest, &at);
                 },
                 // Array::fromList: the elements of the list move into the array, and only the buffer of the list is freed when cap > 0
@@ -1776,7 +1788,7 @@ fn emitPeekPtr(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, dest: 
             return emit(g, "store ptr ".thenString(&addr).concatStr(", ptr ").then(slot(dest)));
         };
         if (op is MirIntrinsic::AddrGet || op is MirIntrinsic::AddrGetAt) && n = 2 {
-            addr = slotAddress(g, pool, cx, f, get(args, 0), get(args, 1));
+            addr = slotAddress(g, pool, cx, f, true, get(args, 0), get(args, 1));
             return emit(g, "store ptr ".thenString(&addr).concatStr(", ptr ").then(slot(dest)));
         };
         if op is MirIntrinsic::UninitGet && n = 1 {

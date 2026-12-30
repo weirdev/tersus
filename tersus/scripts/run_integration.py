@@ -202,6 +202,8 @@ def manifest(compiler):
                 *both('env_time_freestanding', ('alpha', '', 'beta'), ('one', 'two')),
                 native('pool_freestanding'),
                 native('thread_launch_failure'),
+                native('address_words', expect_marker='ADDRESS_WORDS_OK'),
+                python('imported_eq_trait'),
                 python('thread_launch_ir'),
                 native('positioned_io_freestanding', expect_marker='POSITIONED_IO_OK'),
                 Suite('owned-blocking', ['bash', 'scripts/check-owned-blocking-integration.sh', compiler]),

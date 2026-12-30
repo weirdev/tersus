@@ -22,6 +22,7 @@ import mir::analysis::fninfo {
     prependSplitEnv
 };
 import mir::analysis::types { FieldSpec, TypeDeclInfo, baseNameOf, boxContent, listElement };
+import mir::copies::keys { sameTokens };
 import mir::encode::calls {
     assumeTypeIntAndFieldBounds,
     checkProofArgBounds,
@@ -35,11 +36,23 @@ import mir::encode::calls {
     proofCalleeAdmitted,
     proofSingleCalleePure,
     resolveProofFnIndex,
+    argsForCopy,
+    calleeForTypes,
+    knowingPlace,
+    knownAt,
+    ofPack,
+    packPlaceOf,
+    placeAt,
+    proofCallStep,
+    slotAtCall,
+    typesOfBlanket,
+    typesAtCall,
     uniqueSuffixFn
 };
+import mir::encode::checks { localTypeOf };
 import mir::encode::composites { bindEnvEntry, typeIntKindBounded };
 import mir::encode::constants { constantValueTokens, sequenceConstant };
-import mir::encode::notes { maybeNotedProof, maybeWithNote };
+import mir::encode::notes { astNames, maybeNotedProof, maybeWithNote };
 import mir::encode::recipes { buildRecipe, instantiateRecipe, snapshotRecipe };
 import mir::encode::sequence {
     applyStep,
@@ -66,14 +79,14 @@ import mir::encode::types {
 };
 import mir::encode::variants {
     assumeVariantPredSteps,
-    variantFamily,
+    isEnumVariantName,
     variantPredicate,
     variantRequirement
 };
 import mir::encode::wire {
-    ArenaStepsResult, BuildState, CtorFieldId, EncStep, LambdaInfo, ProofSeqEntry, ScalarRelShape, StepsResult, ValidatorSymbol,
+    ArenaStepsResult, BuildState, CtorFieldId, EncStep, IdResult, LambdaInfo, ProofSeqEntry, ScalarRelShape, StepsResult, ValidatorSymbol,
     addProofHint, applyBuiltinStep, applySymStep, arraySizeSteps, assignStep, assumeStep, checkStep, checkStepRel, encStep, encStepRel, encStepTag, expectedValidatorRel, fieldSymbol, freshLocal, freshLocalIn,
-    havocStep, internSymbol, literalBigInt, literalInt, localRef,
+    havocStep, internSymbol, literalBigInt, literalInt, localRef, nullAddress, slotKey, slotSymbol,
     operandAt, prependCtorFields, scalarRelOfProof, splitConjuncts, splitImpliesParts, splitNameValue, splitTermItems, splitTermView, splitTransportNames, stripEncSteps, termRef, trimRecipes, validatorSymbol
 };
 import mir::full::records { splitNodeRef, EnvEntry, entryAt };
@@ -88,7 +101,7 @@ import mir::full::tokens {
     wordIs
 };
 import mir::instances::names { instanceNameAt };
-import mir::pack::proofs { PackTerm };
+import mir::pack::proofs { PackTerm, slotTypeOf };
 
 struct ProofValue { pub ok: Bool, pub value: ValueRef, pub state: BuildState };
 struct ProofResult { pub ok: Bool, pub extra: List<AstNode>, pub steps: List<EncStep>, pub value: ValueRef, pub tyHint: Int, pub state: BuildState };
@@ -255,11 +268,13 @@ fn proofOperand(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, id: Int
         head = splitTermView(&penv.baseArena, &extra, call.f);
         if !(head is PackTerm::Atom) { return unmodeledProof(extra, state); };
         name = splitNameValue(&penv.baseArena, &extra, (head as PackTerm::Atom).n);
+        known = typesAtCall(penv, &extra, env, (head as PackTerm::Atom).n);
         lu = splitEnvLookup(&penv.sharedData, env, &name);
         if lu.found {
             if isFnConstTokens(&lu.value) {
                 target = textAt(&lu.value, 2);
-                return proofUserFnCall(penv, extra, env, &target, &args, state);
+                known = typesOfBlanket(penv, &name, &target, known);
+                return proofUserFnCall(penv, extra, env, &target, &known, &args, state);
             };
             return unmodeledProof(extra, state);
         };
@@ -269,12 +284,13 @@ fn proofOperand(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, id: Int
             ilu = splitEnvLookup(&penv.sharedData, env, tRef);
             if ilu.found && isFnConstTokens(&ilu.value) {
                 itarget = textAt(&ilu.value, 2);
-                return proofUserFnCall(penv, extra, env, &itarget, &args, state);
+                known = typesOfBlanket(penv, tRef, &itarget, known);
+                return proofUserFnCall(penv, extra, env, &itarget, &known, &args, state);
             };
-            return proofUserFnCall(penv, extra, env, tRef, &args, state);
+            return proofUserFnCall(penv, extra, env, tRef, &known, &args, state);
         };
         if fnTableContains(&penv.functions, &name) {
-            return proofUserFnCall(penv, extra, env, &name, &args, state);
+            return proofUserFnCall(penv, extra, env, &name, &known, &args, state);
         };
         if name.eqStr("size") { return sizeOperand(penv, extra, env, &args, state); };
         if name.eqStr("get") { return proofGetOperand(penv, extra, env, &args, state); };
@@ -291,7 +307,7 @@ fn proofOperand(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, id: Int
             uf = uniqueSuffixFn(penv, env, &name);
             if uf is Option::Some {
                 uv = (uf as Option::Some).value;
-                return proofUserFnCall(penv, extra, env, &uv, &args, state);
+                return proofUserFnCall(penv, extra, env, &uv, &known, &args, state);
             };
         };
         return unmodeledProof(extra, state);
@@ -424,6 +440,17 @@ fn proofOperand(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, id: Int
         if fltOp is Option::Some {
             return proofBuiltinCall(penv, extra, env, (fltOp as Option::Some).value, &args, state);
         };
+        if op is AstPrim::AddrNull && size(&args) = 0 {
+            slot = termSlot(penv, &extra, env, call.f);
+            if size(&slot.bytes) = 0 { return someAddress(extra, literalInt(0, state)); };
+            null = nullAddress(&slot, state);
+            return ProofResult { ok: null.ok, extra: extra, steps: [], value: termRef(null.id), tyHint: 0, state: null.state };
+        };
+        if (op is AstPrim::AddrCast || op is AstPrim::AddrFromInt) && size(&args) = 1 {
+            return madeAddress(penv, extra, env, op, call.f, &args, state);
+        };
+        if op is AstPrim::AddrToInt && size(&args) = 1 { return addressWordOperand(penv, extra, env, get(&args, 0), state); };
+        if op is AstPrim::AddrOffset { return offsetOperand(penv, extra, env, call.f, &args, state); };
         accSym = proofAccessorSymbol(op);
         if accSym.found {
             sized = op is AstPrim::BlockFilled || op is AstPrim::BlockContents;
@@ -452,6 +479,48 @@ fn proofOperand(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, id: Int
     };
     if biOpt is Option::None { return unmodeledProof(extra, state); };
     return binaryOperand(penv, extra, env, (biOpt as Option::Some).value, &args, state);
+};
+// Addr::toInt(x). The word of an address written in the proof is known from how it is made, inside a forall too, where
+// the fact that madeAddress gives cannot be assumed.
+fn addressWordOperand(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, id: Int, state: BuildState) -> ProofResult ~ {
+    p = splitTermView(&penv.baseArena, &extra, id);
+    if p is PackTerm::Call {
+        call = p as PackTerm::Call;
+        symbol = proofBuiltin(&penv.baseArena, &extra, call.f);
+        if symbol.found && symbol.value is AstBuiltin::Primitive {
+            op = (symbol.value as AstBuiltin::Primitive).op;
+            args = splitTermItems(&penv.baseArena, &extra, call.xs);
+            if op is AstPrim::AddrNull && size(&args) = 0 {
+                zero = literalInt(0, state);
+                return ProofResult { ok: zero.ok, extra: extra, steps: [], value: termRef(zero.id), tyHint: 0, state: zero.state };
+            };
+            if op is AstPrim::AddrFromInt && size(&args) = 1 { return proofOperand(penv, extra, env, get(&args, 0), state); };
+            if op is AstPrim::AddrCast && size(&args) = 1 { return addressWordOperand(penv, extra, env, get(&args, 0), state); };
+        };
+    };
+    return proofAccessor(penv, extra, env, ValidatorSymbol::GhostOp { name: "addrtoint" }, false, [id], state);
+};
+// Addr::cast(p) or Addr::fromInt(n) in a proof, with the word it holds
+fn madeAddress(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, op: AstPrim, head: Int, ids: &List<Int>, state: BuildState) -> ProofResult ~ {
+    args = factOperands(penv, extra, env, ids, state);
+    if !args.ok || size(&args.values) != 1 { return unmodeledProof(args.extra, args.state); };
+    st = args.state;
+    slot = termSlot(penv, &args.extra, env, head);
+    held = get(&args.values, 0);
+    made = if size(&slot.bytes) = 0 { anyAddress(args.extra, args.steps, st) }
+        else { finishApplication(args.extra, fnSymbol(slotSymbol(proofAccessorSymbol(op).name, &slot, &mut st)), args.steps, args.values, st) };
+    if made.state.inTemplate { return made; };
+    if op is AstPrim::AddrCast { held = addressWord(held, &mut made.steps, &mut made.state); };
+    word = addressWord(clone(made.value), &mut made.steps, &mut made.state);
+    made.steps.push(assumeStep(0, word, held));
+    return made;
+};
+fn addressWord(address: ValueRef, steps: &mut List<EncStep>, state: &mut BuildState) -> ValueRef writes(steps, state) ~ {
+    toInt = internSymbol(ValidatorSymbol::GhostOp { name: "addrtoint" }, state);
+    word = (*state).nextTempLocal;
+    (*state).nextTempLocal = word +| 1;
+    (*steps).push(applySymStep(word, toInt, [address]));
+    return localRef(word);
 };
 fn proofSequenceName(name: &String) -> Str<'static> ~ {
     if name.eqStr("first") { return "First"; };
@@ -486,10 +555,74 @@ fn appendEncSteps(out: List<EncStep>, more: &List<EncStep>) -> List<EncStep> ~ {
     for s in more { out.push(clone(s)); };
     return out;
 };
+// known, with the places that its types have in the pack of the function that is checked. For an element, a proof says the place where it
+// reads the pack (get(args, i)). A name for an element has it in the env (packEnvOf), and so do the types of a call whose contract
+// this is, with where the callee's pack starts (callPlaces).
+struct ProofPlaces { pub known: List<Token>, pub extra: List<AstNode>, pub steps: List<EncStep>, pub state: BuildState };
+fn proofPlaces(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, callee: &String, known: &List<Token>, ids: &List<Int>, state: BuildState) -> ProofPlaces ~ {
+    out = clone(*known);
+    let steps: List<EncStep> = [];
+    fi = resolveProofFnIndex(penv, callee);
+    if fi < 0 || fi >= size(&penv.functions.items) { return ProofPlaces { known: out, extra: extra, steps: steps, state: state }; };
+    f = &get(penv.functions.items, fi);
+    called = entryAt(&env.own, String::fromStr("$types"));
+    inCallee = called >= 0 && called < size(&env.own);
+    ctx = if called >= 0 && called < size(&env.own) { clone(get(&env.own, called).value) } else { [] };
+    start = if inCallee { placeAt(&ctx, String::fromStr("from")) } else { [] };
+    for t in &(*f).typeParams {
+        place = packPlaceOf(knownAt(&out, t));
+        if place.startsWith("@") && size(placeAt(&out, &place)) = 0 {
+            at = if inCallee { placeAt(&ctx, &place) } else { splitEnvLookup(&penv.sharedData, env, "$place ".concatString(&place)).value };
+            for j in 0..size(ids) {
+                pTy = if j < size(&(*f).params) { unwrapRefTokens(localTypeOf(f, get(&(*f).params, j)).unwrapOr([])) } else { [] };
+                isElement = size(&pTy) = 3 && wordIs(&pTy, 0, "param") && textAt(&pTy, 1) = t;
+                read = if size(&at) = 0 && isElement { packReadIn(penv, &extra, env, get(*ids, j)) } else { 0 - 1 };
+                if read >= 0 {
+                    index = proofOperand(penv, extra, env, read, state);
+                    extra = index.extra;
+                    state = index.state;
+                    steps = appendEncSteps(steps, &index.steps);
+                    if index.ok && (!inCallee || (wordIs(&start, 1, "int") && textAt(&start, 2).eqStr("0"))) {
+                        at = refOperandTokens(&state, index.value).tokens;
+                    } else if index.ok && size(&start) > 0 {
+                        lo = operandAt(&start, 0, size(&start), state);
+                        sum = freshLocal(lo.state);
+                        state = sum.state;
+                        if lo.ok {
+                            steps.push(applyBuiltinStep(sum.id, ValidatorBuiltin::Add, [lo.refVal, index.value]));
+                            at = [word(String::fromStr("copy")), intToken(sum.id)];
+                        };
+                    };
+                };
+            };
+            if size(&at) > 0 { out = knowingPlace(out, &place, &at); };
+        };
+    };
+    return ProofPlaces { known: out, extra: extra, steps: steps, state: state };
+};
+// The index of a read of the pack, or -1 for another term
+fn packReadIn(penv: &ProgramEnv, extra: &List<AstNode>, env: &SplitEnv, id: Int) -> Int ~ {
+    p = splitTermView(&penv.baseArena, extra, id);
+    if !(p is PackTerm::Call) { return 0 - 1; };
+    call = p as PackTerm::Call;
+    args = splitTermItems(&penv.baseArena, extra, call.xs);
+    if size(&args) != 2 { return 0 - 1; };
+    b = proofBuiltin(&penv.baseArena, extra, call.f);
+    head = splitTermView(&penv.baseArena, extra, call.f);
+    isGet = if b.found { b.value is AstBuiltin::Primitive && (b.value as AstBuiltin::Primitive).op is AstPrim::Get } else { head is PackTerm::Atom && splitNameValue(&penv.baseArena, extra, (head as PackTerm::Atom).n).eqStr("get") };
+    list = splitTermView(&penv.baseArena, extra, get(&args, 0));
+    if !isGet || !(list is PackTerm::Atom) { return 0 - 1; };
+    read = splitEnvLookup(&penv.sharedData, env, splitNameValue(&penv.baseArena, extra, (list as PackTerm::Atom).n));
+    pack = splitEnvLookup(&penv.sharedData, env, String::fromStr("$pack"));
+    return if pack.found && read.found && sameTokens(&read.value, &pack.value) { get(&args, 1) } else { 0 - 1 };
+};
 fn proofResolvedFnCallArgs(
     penv: &ProgramEnv,
     extra: List<AstNode>,
+    env: &SplitEnv,
     callee: &String,
+    known: &List<Token>,
+    ids: &List<Int>,
     argVals: List<ValueRef>,
     argTys: &List<List<Token>>,
     argOldAmbig: &List<Bool>,
@@ -536,33 +669,36 @@ fn proofResolvedFnCallArgs(
         steps.push(applyBuiltinStep(gLoc, ValidatorBuiltin::Get, [clone(a0Ref), clone(get(&argVals, 1))]));
         return finishProofGetResult(penv, &a0Ref, ProofResult { ok: true, extra: extra, steps: steps, value: localRef(gLoc), tyHint: 0, state: curState });
     };
-    vSym = clone(vSym0);
-    vSymChanged = false;
-    if vSym0 != callee {
+    placed = proofPlaces(penv, extra, env, callee, known, ids, curState);
+    for s in &placed.steps { steps.push(clone(s)); };
+    curExtra = placed.extra;
+    curState = placed.state;
+    callCallee = clone(*callee);
+    if size(&placed.known) < 3 && vSym0 != callee {
         rImpl = resolveProofCallee(penv, &curState, &vSym0, &argVals, argTys, argOldAmbig, argUntyped);
         if rImpl is Option::Some {
             candSym = (rImpl as Option::Some).value;
             if candSym != vSym0 {
-                vSym = candSym;
-                vSymChanged = true;
+                if !proofSingleCalleePure(penv, &candSym) {
+                    curState.hardRefusal = true;
+                    return unmodeledProof(curExtra, curState);
+                };
+                callCallee = candSym;
             };
         };
     };
-    if vSymChanged && !proofSingleCalleePure(penv, &vSym) {
-        curState.hardRefusal = true;
-        return unmodeledProof(extra, curState);
-    };
-    calledId = internSymbol(ValidatorSymbol::Call { name: vSym.asStr() }, &mut curState);
-    local = freshLocalIn(&mut curState);
+    applied = proofCallStep(penv, &callCallee, &placed.known, &argVals, curState);
+    curState = applied.state;
+    local = applied.id;
     dRt = recordFnRetType(penv, &mut curState, local, callee);
-    steps.push(applySymStep(local, calledId, clone(argVals)));
+    steps.push(applied.step);
     snappedRefs = snapshotProofCallFactArgs(penv, callee, argVals, argTys, &mut steps, &mut curState);
-    facts = proofCallFacts(penv, extra, callee, &snappedRefs, local, curState);
+    facts = proofCallFacts(penv, curExtra, callee, &placed.known, &snappedRefs, local, curState);
     if !facts.ok { return unmodeledProof(facts.extra, facts.state); };
     outSteps = appendEncSteps(steps, &facts.steps);
     return ProofResult { ok: true, extra: facts.extra, steps: outSteps, value: localRef(local), tyHint: 0, state: facts.state };
 };
-fn proofResolvedFnCall(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, callee: &String, ids: &List<Int>, state: BuildState) -> ProofResult
+fn proofResolvedFnCall(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, callee: &String, known: &List<Token>, ids: &List<Int>, state: BuildState) -> ProofResult
     [{}]
     [{
         affirm return.ok === true => proofCalleeAdmitted(penv, callee) === true;
@@ -633,11 +769,16 @@ fn proofResolvedFnCall(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, 
         };
         argVals.push(r.value);
     };
-    return proofResolvedFnCallArgs(penv, curExtra, callee, argVals, &argTys, &argOldAmbig, &argUntyped, firstHint, steps, curState);
+    return proofResolvedFnCallArgs(penv, curExtra, env, callee, known, ids, argVals, &argTys, &argOldAmbig, &argUntyped, firstHint, steps, curState);
 };
-fn proofUserFnCall(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, named: &String, ids: &List<Int>, state: BuildState) -> ProofResult ~ {
+fn proofUserFnCall(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, named: &String, known: &List<Token>, ids: &List<Int>, state: BuildState) -> ProofResult ~ {
+    if size(known) >= 3 {
+        callee = calleeForTypes(penv, state.isGeneric, named, clone(*named), known);
+        callIds = if state.isGeneric { clone(*ids) } else { argsForCopy(named, &callee, known, ids) };
+        return proofResolvedFnCall(penv, extra, env, &callee, known, &callIds, state);
+    };
     if state.isGeneric || !penv.aux.monoByBase.contains(named) {
-        return proofResolvedFnCall(penv, extra, env, named, ids, state);
+        return proofResolvedFnCall(penv, extra, env, named, known, ids, state);
     };
     curExtra = extra;
     curState = state;
@@ -662,7 +803,7 @@ fn proofUserFnCall(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, name
     resolved = resolveProofCallee(penv, &curState, named, &argVals, &argTys, &argOldAmbig, &argUntyped);
     if resolved is Option::None { return unmodeledProof(curExtra, curState); };
     callee = (resolved as Option::Some).value;
-    return proofResolvedFnCallArgs(penv, curExtra, &callee, argVals, &argTys, &argOldAmbig, &argUntyped, firstHint, steps, curState);
+    return proofResolvedFnCallArgs(penv, curExtra, env, &callee, known, ids, argVals, &argTys, &argOldAmbig, &argUntyped, firstHint, steps, curState);
 };
 
 fn enumLastColonSplit(name: &String) -> Int ~ {
@@ -926,7 +1067,8 @@ fn proofCtor(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, nameId: In
     if !stEval.inTemplate && !stEval.symbols.skipIntRangeChecks {
         lookupName = enumOwnerOf(&cname);
         cb = baseNameOf(&lookupName);
-        ctorChecked = false;
+        isVariant = isEnumVariantName(&cname);
+        ctorChecked = isVariant && size(&fields) = 0 && size(&evalArgs.values) = 0;
         di1 = penv.table.decls.lookupIndex(&lookupName);
         isVerifiedStruct = false;
         if di1 >= 0 {
@@ -938,7 +1080,7 @@ fn proofCtor(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, nameId: In
             if (*d1).isStruct && structCtorAllFieldsVerified(penv, stEval.physical, &(*d1).structFields, &fields, &evalArgs.values) {
                 isVerifiedStruct = true;
             };
-            ctorChecked = !penv.aux.genericStructParams.contains(&lookupName);
+            if !penv.aux.genericStructParams.contains(&lookupName) { ctorChecked = true; };
         } else {
             di2 = penv.table.decls.lookupIndex(&cb);
             if di2 >= 0 {
@@ -946,11 +1088,11 @@ fn proofCtor(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, nameId: In
                 if !chk2.ok { return unmodeledProof(curExtra, chk2.state); };
                 steps = chk2.steps;
                 stEval = chk2.state;
-                ctorChecked = !penv.aux.genericStructParams.contains(&cb);
+                if !penv.aux.genericStructParams.contains(&cb) { ctorChecked = true; };
             };
         };
         if !stEval.inCalleeEnsures {
-            if variantFamily(&cname) = cname {
+            if !isVariant {
                 invRes = checkProofCtorInvariants(penv, &lookupName, &cb, &fields, &evalArgs.values, curExtra, steps, stEval);
                 if !invRes.ok { return unmodeledProof(invRes.extra, invRes.state); };
                 curExtra = invRes.extra;
@@ -968,7 +1110,7 @@ fn proofCtor(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, nameId: In
     if size(&checkedCtorType.bytes) > 0 && local >= 0 && local < 9223372036854775807 {
         stEval.symbols.structLocalTypes.insert(0 - 1 - local, checkedCtorType);
     };
-    if variantFamily(&cname) != cname {
+    if isEnumVariantName(&cname) {
         vp = assumeVariantPredSteps(&cname, localRef(local), true, stEval);
         if vp.ok {
             for s in &vp.steps { steps.push(clone(s)); };
@@ -1056,8 +1198,6 @@ fn proofAccessorSymbol(op: AstPrim) -> StaticSym ~ {
     if op is AstPrim::DynQuery { return staticOpSym("dynquery"); };
     if op is AstPrim::CellPermFrac { return staticOpSym("cellpermfrac"); };
     if op is AstPrim::CellPermAt { return staticOpSym("cellpermat"); };
-    if op is AstPrim::AddrNull { return staticGhostSym("addrnull"); };
-    if op is AstPrim::AddrOffset { return staticGhostSym("addroffset"); };
     if op is AstPrim::AddrBase { return staticOpSym("addrbase"); };
     if op is AstPrim::AddrIdx { return staticOpSym("addridx"); };
     if op is AstPrim::AddrCast { return staticGhostSym("addrcast"); };
@@ -1120,14 +1260,59 @@ fn proofBlockFull(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, ids: 
     if !lit.ok { return unmodeledProof(args.extra, lit.state); };
     return okProof(args.extra, args.steps, termRef(lit.id), lit.state);
 };
+// The type of a slot that the head of an address made in a proof is written with (slotted in elaborate::out), or none when that
+// is a parameter whose type here is not known
+fn termSlot(penv: &ProgramEnv, extra: &List<AstNode>, env: &SplitEnv, head: Int) -> String ~ {
+    base = &penv.baseArena;
+    p = splitTermView(base, extra, head);
+    if !(p is PackTerm::Constant) { return String::new(); };
+    id = (p as PackTerm::Constant).v;
+    if id < 0 || id >= size(base) + size(extra) { return String::new(); };
+    v = splitNodeRef(base, extra, id);
+    if !((*v) is AstNode::Value) || !(((*v) as AstNode::Value).value is AstValue::VFunct) { return String::new(); };
+    names = astNames(base, extra, (((*v) as AstNode::Value).value as AstValue::VFunct).ps);
+    if size(&names) = 0 { return String::new(); };
+    slot = slotTypeOf(&get(names, size(&names) - 1));
+    called = entryAt(&env.own, String::fromStr("$types"));
+    if called >= 0 && called < size(&env.own) { slot = slotAtCall(penv, &slot, &get(env.own, called).value); };
+    return if ofPack(&slot) { String::new() } else { slotKey(&slot) };
+};
+// An address of a type that is not known, which nothing makes equal to another: a symbol would make two such addresses one
+fn anyAddress(extra: List<AstNode>, steps: List<EncStep>, state: BuildState) -> ProofResult ~ {
+    some = freshLocal(state);
+    steps.push(havocStep(some.id));
+    return okProof(extra, steps, localRef(some.id), some.state);
+};
+// Addr::null() of a type that is not known: its word is still 0
+fn someAddress(extra: List<AstNode>, zero: IdResult) -> ProofResult ~ {
+    if !zero.ok { return unmodeledProof(extra, zero.state); };
+    some = anyAddress(extra, [], zero.state);
+    if some.state.inTemplate { return some; };
+    word = addressWord(clone(some.value), &mut some.steps, &mut some.state);
+    some.steps.push(assumeStep(0, word, termRef(zero.id)));
+    return some;
+};
+fn offsetOperand(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, head: Int, ids: &List<Int>, state: BuildState) -> ProofResult ~ {
+    slot = termSlot(penv, &extra, env, head);
+    if size(&slot.bytes) > 0 { return symbolAccessor(penv, extra, env, slotSymbol("addroffset", &slot, &mut state), false, ids, state); };
+    args = emptyProofArgs(extra, state);
+    for id in ids {
+        args = proofArg(penv, env, id, args);
+        if !args.ok { return unmodeledProof(args.extra, args.state); };
+    };
+    return anyAddress(args.extra, args.steps, args.state);
+};
 fn proofAccessor<'a>(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, symbol: ValidatorSymbol<'a>, sized: Bool, ids: &List<Int>, state: BuildState) -> ProofResult ~ {
+    called = internSymbol(symbol, &mut state);
+    return symbolAccessor(penv, extra, env, called, sized, ids, state);
+};
+fn symbolAccessor(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, calledId: Int, sized: Bool, ids: &List<Int>, state: BuildState) -> ProofResult ~ {
     args = emptyProofArgs(extra, state);
     for id in ids {
         args = proofArg(penv, env, id, args);
         if !args.ok { return unmodeledProof(args.extra, args.state); };
     };
     stArgs = args.state;
-    calledId = internSymbol(symbol, &mut stArgs);
     if sized && size(&args.values) = 1 {
         blockRef = get(&args.values, 0);
         result = finishApplication(args.extra, fnSymbol(calledId), args.steps, args.values, stArgs);
@@ -1233,7 +1418,7 @@ fn builtinContractClause(penv: &ProgramEnv, env: &SplitEnv, clauseId: Int, assum
 };
 fn builtinCallFacts<'a>(penv: &ProgramEnv, extra: List<AstNode>, opName: Str<'a>, refs: &List<ValueRef>, resultLocal: Int, state: BuildState) -> ArenaStepsResult ~ {
     if state.inlineDepth > 0 || state.inTemplate { return ArenaStepsResult { ok: true, extra: extra, steps: [], state: state }; };
-    spec = builtinSpecForMode(&penv.baseArena, extra, opName, state.useAddrAlgebra);
+    spec = builtinSpecForMode(&penv.baseArena, extra, opName, String::new(), state.useAddrAlgebra);
     specExtra = spec.extra;
     specParams = spec.params;
     specIns = spec.ins;

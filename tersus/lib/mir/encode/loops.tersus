@@ -54,6 +54,11 @@ import mir::encode::calls {
     checkProofArgBounds,
     markProofCallReturn,
     markStored,
+    argsForCopy,
+    calleeForTypes,
+    proofCallStep,
+    typesAtCall,
+    typesOfBlanket,
     proofCallFnAdmitted,
     proofCallVariantSteps,
     proofCalleeAdmitted,
@@ -62,7 +67,8 @@ import mir::encode::calls {
     resolveEnvCallee,
     resolveEnvRawCallee,
     resolveProofCalleeName,
-    resolveProofFnIndex
+    resolveProofFnIndex,
+    withCallTypes
 };
 import mir::encode::checks { localTypeOf };
 import mir::encode::composites { TypedSteps, typeSteps };
@@ -79,7 +85,7 @@ import mir::encode::contracts {
 import mir::encode::lifetimes { LifetimeModel, lifetimeLoopHavocs };
 import mir::encode::notes { maybeNotedProof, maybeWithNote };
 import mir::encode::proofbuilders { mkAssert };
-import mir::encode::proofs { ProofCheckResult, proofCheck, refOperandTokens };
+import mir::encode::proofs { ProofCheckResult, proofCheck, proofPlaces, refOperandTokens };
 import mir::encode::quantifiers { assumedForall, assumedImplies };
 import mir::encode::references {
     DeferredInvMap,
@@ -242,7 +248,7 @@ fn remapProofCallEnv(penv: &ProgramEnv, baseEnv: &SplitEnv, bindings: &HashMap<I
     };
     return bindSplitLocal(SplitEnv { own: own, oldOwn: clone(baseEnv.oldOwn), sharedIdx: 0 - 1, onlyFnShared: false }, String::fromStr("return"), resultLocal);
 };
-fn exprProofCallFactsFor(penv: &ProgramEnv, callee: &String, fnInfo: &FnInfo, refs: &List<ValueRef>, resultLocal: Int, extra: List<AstNode>, state: BuildState) -> RuleState
+fn exprProofCallFactsFor(penv: &ProgramEnv, callee: &String, fnInfo: &FnInfo, known: &List<Token>, refs: &List<ValueRef>, resultLocal: Int, extra: List<AstNode>, state: BuildState) -> RuleState
     [{}]
     [{
         affirm return.ok === true => proofFnInfoPure(penv, callee, fnInfo) === true;
@@ -302,7 +308,7 @@ fn exprProofCallFactsFor(penv: &ProgramEnv, callee: &String, fnInfo: &FnInfo, re
             bindings.insert(get(&fnInfo.params, i), clone(get(&argOps, i)));
         };
     };
-    env = remapProofCallEnv(penv, &fnInfo.env, &bindings, resultLocal);
+    env = withCallTypes(remapProofCallEnv(penv, &fnInfo.env, &bindings, resultLocal), fnInfo, known);
     savedDepth = state.inlineDepth;
     deeper = withInlineDepth(state, savedDepth +| 1);
     let rangeSteps: List<EncStep> = tagSteps;
@@ -359,13 +365,13 @@ fn exprProofCallFactsFor(penv: &ProgramEnv, callee: &String, fnInfo: &FnInfo, re
     pState = promRs.state;
     implName = validatorSymbol(&penv.checkToImpl, callee);
     if implName != callee && !pState.isCopy && fnTableContains(&penv.functions, &implName) {
-        implFacts = exprProofCallFacts(penv, &implName, refs, resultLocal, pExtra, withInlineDepth(pState, savedDepth));
+        implFacts = exprProofCallFacts(penv, &implName, known, refs, resultLocal, pExtra, withInlineDepth(pState, savedDepth));
         if !implFacts.ok { return implFacts; };
         return factsResult(true, implFacts.extra, appendSteps(pSteps, &implFacts.steps), withInlineDepth(implFacts.state, savedDepth));
     };
     return factsResult(true, pExtra, pSteps, withInlineDepth(pState, savedDepth));
 };
-fn exprProofCallFacts(penv: &ProgramEnv, callee: &String, refs: &List<ValueRef>, resultLocal: Int, extra: List<AstNode>, state: BuildState) -> RuleState
+fn exprProofCallFacts(penv: &ProgramEnv, callee: &String, known: &List<Token>, refs: &List<ValueRef>, resultLocal: Int, extra: List<AstNode>, state: BuildState) -> RuleState
     [{}]
     [{
         affirm return.ok === true => proofCalleeAdmitted(penv, callee) === true;
@@ -378,12 +384,12 @@ fn exprProofCallFacts(penv: &ProgramEnv, callee: &String, refs: &List<ValueRef>,
     if !proofCalleeAdmitted(penv, callee) { return factsResult(false, extra, [], state); };
     fiDirect = fnTableIndex(&penv.functions, callee);
     if fiDirect >= 0 && fiDirect < size(&penv.functions.items) {
-        return exprProofCallFactsFor(penv, callee, &get(penv.functions.items, fiDirect), refs, resultLocal, extra, state);
+        return exprProofCallFactsFor(penv, callee, &get(penv.functions.items, fiDirect), known, refs, resultLocal, extra, state);
     };
     implSym = validatorSymbol(&penv.checkToImpl, callee);
     fi = fnTableIndex(&penv.functions, &implSym);
     if fi < 0 || fi >= size(&penv.functions.items) { return factsResult(false, extra, [], state); };
-    return exprProofCallFactsFor(penv, &implSym, &get(penv.functions.items, fi), refs, resultLocal, extra, state);
+    return exprProofCallFactsFor(penv, &implSym, &get(penv.functions.items, fi), known, refs, resultLocal, extra, state);
 };
 fn exprApply1(penv: &ProgramEnv, env: &SplitEnv, fnVal: ValidatorFn, argId: Int, extra: List<AstNode>, state: BuildState) -> ExprResult ~ {
     arg = exprOperand(penv, env, argId, extra, state);
@@ -415,7 +421,9 @@ fn exprField(penv: &ProgramEnv, env: &SplitEnv, hasOwner: Bool, owner: &String, 
 };
 fn exprResolvedFnCallArgs(
     penv: &ProgramEnv,
+    env: &SplitEnv,
     callee: &String,
+    known: &List<Token>,
     argValues: List<ValueRef>,
     argTypes: &List<List<Token>>,
     argOldAmbig: &List<Bool>,
@@ -443,30 +451,33 @@ fn exprResolvedFnCallArgs(
         h0 = boxDerefProofHint(penv, &mut argState, &v0, firstHint);
         return ExprResult { ok: true, extra: extra, steps: argSteps, value: v0, tyHint: h0, state: argState };
     };
-    vSym = clone(vSym0);
-    vSymChanged = false;
-    if vSym0 != callee {
+    // (args are not terms of a proof)
+    placed = proofPlaces(penv, extra, env, callee, known, [], argState);
+    argExtra = placed.extra;
+    argState = placed.state;
+    callCallee = clone(*callee);
+    if size(&placed.known) < 3 && vSym0 != callee {
         rImpl = resolveProofCallee(penv, &argState, &vSym0, &argValues, argTypes, argOldAmbig, argUntyped);
         if rImpl is Option::Some {
             candSym = (rImpl as Option::Some).value;
             if candSym != vSym0 {
-                vSym = candSym;
-                vSymChanged = true;
+                if !proofSingleCalleePure(penv, &candSym) { return unmodeledExpr(argExtra, argState); };
+                callCallee = candSym;
             };
         };
     };
-    if vSymChanged && !proofSingleCalleePure(penv, &vSym) { return unmodeledExpr(extra, argState); };
-    namedId = internSymbol(ValidatorSymbol::Call { name: vSym.asStr() }, &mut argState);
-    local = freshLocalIn(&mut argState);
+    applied = proofCallStep(penv, &callCallee, &placed.known, &argValues, argState);
+    argState = applied.state;
+    local = applied.id;
     dRt = recordFnRetType(penv, &mut argState, local, callee);
-    argSteps.push(applySymStep(local, namedId, clone(argValues)));
+    argSteps.push(applied.step);
     snappedRefs = snapshotProofCallFactArgs(penv, callee, argValues, argTypes, &mut argSteps, &mut argState);
-    facts = exprProofCallFacts(penv, callee, &snappedRefs, local, extra, argState);
+    facts = exprProofCallFacts(penv, callee, &placed.known, &snappedRefs, local, argExtra, argState);
     if !facts.ok { return unmodeledExpr(facts.extra, facts.state); };
     steps = appendSteps(argSteps, &facts.steps);
     return ExprResult { ok: true, extra: facts.extra, steps: steps, value: localRef(local), tyHint: 0, state: facts.state };
 };
-fn exprResolvedFnCall(penv: &ProgramEnv, env: &SplitEnv, callee: &String, args: &List<Int>, extra: List<AstNode>, state: BuildState) -> ExprResult
+fn exprResolvedFnCall(penv: &ProgramEnv, env: &SplitEnv, callee: &String, known: &List<Token>, args: &List<Int>, extra: List<AstNode>, state: BuildState) -> ExprResult
     [{}]
     [{
         affirm return.ok === true => proofCalleeAdmitted(penv, callee) === true;
@@ -504,7 +515,7 @@ fn exprResolvedFnCall(penv: &ProgramEnv, env: &SplitEnv, callee: &String, args: 
         argUntyped.push(isUntypedIntProofArg(&argState, &ra.value, ra.tyHint));
         argValues.push(ra.value);
     };
-    return exprResolvedFnCallArgs(penv, callee, argValues, &argTypes, &argOldAmbig, &argUntyped, firstHint, argSteps, argExtra, argState);
+    return exprResolvedFnCallArgs(penv, env, callee, known, argValues, &argTypes, &argOldAmbig, &argUntyped, firstHint, argSteps, argExtra, argState);
 };
 fn exprOperandExpr(penv: &ProgramEnv, env: &SplitEnv, expr: &AstExpression, extra: List<AstNode>, state: BuildState) -> ExprResult ~ {
     if (*expr) is AstExpression::Var {
@@ -565,8 +576,19 @@ fn exprOperandExpr(penv: &ProgramEnv, env: &SplitEnv, expr: &AstExpression, extr
         rawOpt = resolveEnvRawCallee(penv, env, &fname);
         if rawOpt is Option::Some {
             rawCallee = (rawOpt as Option::Some).value;
+            stub = clone(fname);
+            if !splitEnvHas(&penv.sharedData, env, &fname) {
+                it = penv.instanceTargets.lookupIndex(&fname);
+                if it >= 0 { stub = clone(*penv.instanceTargets.valueRefAt(it)); };
+            };
+            known = typesOfBlanket(penv, &stub, &rawCallee, typesAtCall(penv, &extra, env, varNameId));
+            if size(&known) >= 3 {
+                callee = calleeForTypes(penv, state.isGeneric, &rawCallee, clone(rawCallee), &known);
+                callArgs = if state.isGeneric { args } else { argsForCopy(&rawCallee, &callee, &known, &args) };
+                return exprResolvedFnCall(penv, env, &callee, &known, &callArgs, extra, state);
+            };
             if state.isGeneric || !penv.aux.monoByBase.contains(&rawCallee) {
-                return exprResolvedFnCall(penv, env, &rawCallee, &args, extra, state);
+                return exprResolvedFnCall(penv, env, &rawCallee, &known, &args, extra, state);
             };
             argExtra = extra;
             argState = state;
@@ -591,7 +613,7 @@ fn exprOperandExpr(penv: &ProgramEnv, env: &SplitEnv, expr: &AstExpression, extr
             resolved = resolveProofCallee(penv, &argState, &rawCallee, &argValues, &argTypes, &argOldAmbig, &argUntyped);
             if resolved is Option::None { return unmodeledExpr(argExtra, argState); };
             callee = (resolved as Option::Some).value;
-            return exprResolvedFnCallArgs(penv, &callee, argValues, &argTypes, &argOldAmbig, &argUntyped, firstHint, argSteps, argExtra, argState);
+            return exprResolvedFnCallArgs(penv, env, &callee, &known, argValues, &argTypes, &argOldAmbig, &argUntyped, firstHint, argSteps, argExtra, argState);
         };
         if !splitEnvHas(&penv.sharedData, env, &fname) && !penv.instanceTargets.contains(&fname) && fname.eqStr("size") && size(&args) = 1 {
             return exprApply1(penv, env, fnBuiltin(ValidatorBuiltin::Size), get(&args, 0), extra, state);

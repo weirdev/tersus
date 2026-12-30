@@ -14,7 +14,7 @@ import data::validator::validator { ValidatorBuiltin, ValueRef, fnSymbol };
 import mir::analysis::fninfo { SplitEnv, bindSplitLocal, emptySplitEnv };
 import mir::encode::contracts { RuleState, appendSteps, contractSteps };
 import mir::encode::sequence { applyStep };
-import mir::encode::specs { BuiltinSpec, builtinSpecFor, builtinSpecForMode };
+import mir::encode::specs { BuiltinSpec, builtinSpecForMode };
 import mir::encode::types { ProgramEnv };
 import mir::encode::wire {
     ArenaStepsResult,
@@ -32,7 +32,9 @@ import mir::encode::wire {
     internSymbol,
     literalInt,
     localRef,
+    nullAddress,
     operandAt,
+    slotSymbol,
     termRef
 };
 import mir::full::tokens { operandEnd, word, wordIs };
@@ -166,7 +168,7 @@ fn frameSteps(opOpt: Option<MirIntrinsic>, dest: Int, snappedLocals: &List<Int>,
     };
     return StepsResult { ok: true, steps: [], state: state };
 };
-fn pointerStatement(penv: &ProgramEnv, op: &String, dest: Int, row: &List<Token>, argStart: Int, argc: Int, extra: List<AstNode>, state: BuildState) -> ArenaStepsResult ~ {
+fn pointerStatement(penv: &ProgramEnv, op: &String, dest: Int, row: &List<Token>, argStart: Int, argc: Int, slot: &String, extra: List<AstNode>, state: BuildState) -> ArenaStepsResult ~ {
     if dest < 0 { return refusedPointerArenaStep(extra, state); };
     miOpt = mirIntrinsicFromWord(op);
     let symOpt: Option<PointerOpSym> = Option::None;
@@ -182,7 +184,7 @@ fn pointerStatement(penv: &ProgramEnv, op: &String, dest: Int, row: &List<Token>
     };
     if symOpt is Option::None { return refusedPointerArenaStep(extra, state); };
     opView = op.asStr();
-    spec = builtinSpecForMode(&penv.baseArena, extra, opView, state.useAddrAlgebra);
+    spec = builtinSpecForMode(&penv.baseArena, extra, opView, slot, state.useAddrAlgebra);
     if !spec.found || size(&spec.params) != argc { return refusedPointerArenaStep(spec.extra, state); };
     snapped = Snapshots { ok: true, env: emptySplitEnv(), locals: [], refs: [], steps: [], state: state, at: argStart };
     for param in &spec.params {
@@ -194,28 +196,37 @@ fn pointerStatement(penv: &ProgramEnv, op: &String, dest: Int, row: &List<Token>
     opSym = (symOpt as Option::Some).value;
     sym = if opSym.isGhost { ValidatorSymbol::GhostOp { name: opSym.name.asStr() } } else { ValidatorSymbol::Op { name: opSym.name.asStr() } };
     stSnap = snapped.state;
-    calleeId = internSymbol(sym, &mut stSnap);
+    typed = opView.same("addrNull") || opView.same("addrCast") || opView.same("addrFromInt") || opView.same("addrOffset");
+    if typed && size(&slot.bytes) = 0 { return refusedPointerArenaStep(spec.extra, stSnap); };
+    calleeId = if typed { slotSymbol(opSym.name.asStr(), slot, &mut stSnap) } else { internSymbol(sym, &mut stSnap) };
     if allocTagged {
         tag = fresh(stSnap);
         key = literalInt(tag.id, tag.state);
         if !key.ok { return refusedPointerArenaStep(spec.extra, key.state); };
         snapped.refs.push(termRef(key.id)); p4t3 = mem::replace(&mut snapped.refs, []);
-        return finishPointerStatement(penv, miOpt, spec, dest, calleeId, p4t3, &snapped.locals, env, snapped.steps, key.state);
+        return finishPointerStatement(penv, miOpt, spec, dest, calleeId, slot, p4t3, &snapped.locals, env, snapped.steps, key.state);
     };
-    return finishPointerStatement(penv, miOpt, spec, dest, calleeId, snapped.refs, &snapped.locals, env, snapped.steps, stSnap);
+    return finishPointerStatement(penv, miOpt, spec, dest, calleeId, slot, snapped.refs, &snapped.locals, env, snapped.steps, stSnap);
 };
-fn finishPointerStatement(penv: &ProgramEnv, opOpt: Option<MirIntrinsic>, spec: BuiltinSpec, dest: Int, symbol: Int, args: List<ValueRef>, snappedLocals: &List<Int>, env: SplitEnv, steps0: List<EncStep>, state0: BuildState) -> ArenaStepsResult ~ {
+fn finishPointerStatement(penv: &ProgramEnv, opOpt: Option<MirIntrinsic>, spec: BuiltinSpec, dest: Int, symbol: Int, slot: &String, args: List<ValueRef>, snappedLocals: &List<Int>, env: SplitEnv, steps0: List<EncStep>, state0: BuildState) -> ArenaStepsResult ~ {
     initial = RuleState { ok: true, extra: spec.extra, steps: steps0, state: state0, env: env, nextLocal: 0 };
     required = contractSteps(penv, false, &spec.ins, initial);
     if !required.ok { return refusedPointerArenaStep(required.extra, required.state); };
-    required.steps.push(applyStep(dest, fnSymbol(symbol), args)); p4t4 = mem::replace(&mut required.steps, []); steps = p4t4;
-    keep = required.state.keepForalls;
-    dKf1 = mem::replace(&mut required.state.keepForalls, false);
+    st = required.state;
+    if opOpt is Option::Some && (opOpt as Option::Some).value is MirIntrinsic::AddrNull {
+        null = nullAddress(slot, st);
+        if !null.ok { return refusedPointerArenaStep(required.extra, null.state); };
+        st = null.state;
+        required.steps.push(assignStep(dest, termRef(null.id)));
+    } else { required.steps.push(applyStep(dest, fnSymbol(symbol), args)); };
+    p4t4 = mem::replace(&mut required.steps, []); steps = p4t4;
+    keep = st.keepForalls;
+    dKf1 = mem::replace(&mut st.keepForalls, false);
     promised = contractSteps(penv, true, &spec.outs, RuleState {
         ok: required.ok,
         extra: required.extra,
         steps: steps,
-        state: required.state,
+        state: st,
         env: required.env,
         nextLocal: required.nextLocal
     });

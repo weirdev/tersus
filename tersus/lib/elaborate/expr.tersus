@@ -236,6 +236,7 @@ import elaborate::expplace {
 import elaborate::exprmethods { autoBorrowMethodReceiver, inferDotArgs, inferMethodCall };
 import elaborate::exprnumeric { inferCheckedArith, inferIntOp, inferNotOp, inferOrdering };
 import elaborate::out {
+    emitCallee,
     emitIn,
     emitCall,
     emitExpressions,
@@ -3051,14 +3052,42 @@ fn regionMethodCall(st: St, rname: String, method: String, args: &List<Int>) -> 
     return typed(st, st.nid, retZ, &checkedArgs);
 };
 
+// `p = q` on two addresses is `Addr::toInt(p) = Addr::toInt(q)`, in code and in proofs. Addresses with one word can still
+// differ in what a proof knows of them (addrBase, addrIdx, the memory a permission is for), so equal words never make them
+// one value. It is written out here, where the types are known: what lowers and encodes it sees two Ints.
+fn addressEquality(st: St, negated: Bool, operands: &List<TE>) -> St ~ {
+    words = [];
+    for e in operands {
+        read = clone(e);
+        st = zonkNorm(st, teHead(e));
+        if st.status != 0 { return st; };
+        k = kindOf(&st, st.ty);
+        if k = TyKind::Ref || k = TyKind::MutRef {
+            held = argAt(&st, st.ty, 0);
+            deref = emitPrimCall(&mut st, AstPrim::DerefOf, [e.node]);
+            st = typed(st, deref, held, [read]);
+            read = takeTE(&mut st);
+        };
+        word = emitPrimCall(&mut st, AstPrim::AddrToInt, [read.node]);
+        st = simpleTy(st, TyKind::Int);
+        st = typed(st, word, st.ty, [read]);
+        words.push(takeTE(&mut st));
+    };
+    nodes = nodesOf(&words);
+    eq = emitRelCall(&mut st, if negated { AstRel::NotEq } else { AstRel::Eq }, &nodes);
+    st = simpleTy(st, TyKind::Bool);
+    return typed(st, eq, st.ty, &words);
+};
 // a = b and a != b in code: the words of a primitive value are compared, and any other value by its Eq
 fn inferEquality(st: St, funct: Int, negated: Bool, args: &List<Int>) -> St ~ {
     st = inferAll(st, args);
     if st.status != 0 { return st; };
     inferred = takeTes(&mut st);
-    dP4v147 = zonk(&mut st, teHeadAt(&inferred, 0));
+    st = zonkNorm(st, teHeadAt(&inferred, 0));
+    if st.status != 0 { return st; };
     at = unrefOf(st, st.ty);
-    dP4v148 = zonk(&mut st, teHeadAt(&inferred, 1));
+    st = zonkNorm(st, teHeadAt(&inferred, 1));
+    if st.status != 0 { return st; };
     bt = unrefOf(st, st.ty);
     st = expectStr(st, "argument 2 of the comparison", at, bt);
     if st.status != 0 { return st; };
@@ -3084,11 +3113,13 @@ fn inferEquality(st: St, funct: Int, negated: Bool, args: &List<Int>) -> St ~ {
             };
             operands = unboxed;
             t = inner;
-            dP4v152 = zonk(&mut st, t);
+            st = zonkNorm(st, t);
+            if st.status != 0 { return st; };
             t = st.ty;
             unboxing = true;
         };
     };
+    if kindOf(&st, t) = TyKind::Addr { return addressEquality(st, negated, &operands); };
     if primitiveEq(st, t) {
         st = inferExpr(st, funct);
         if st.status != 0 { return st; };
@@ -3169,12 +3200,14 @@ fn inferGhostEquality(st: St, funct: Int, negated: Bool, args: &List<Int>) -> St
             };
             operands = unboxed;
             t = inner;
-            dP4v158 = zonk(&mut st, t);
+            st = zonkNorm(st, t);
+            if st.status != 0 { return st; };
             t = st.ty;
             unboxing = true;
         };
     };
     compared = [t];
+    if kindOf(&st, t) = TyKind::Addr { return addressEquality(st, negated, &operands); };
     st = comparing(st, funct, &compared);
     if st.status != 0 { return st; };
     st = satisfiesExactEq(st, t);
@@ -3555,7 +3588,9 @@ fn generalCall(st: St, funct: Int, args: &List<Int>) -> St ~ {
             if tposG < size(&allVarsG) { tyVarsG.push(get(&allVarsG, tposG)); };
         };
         argNodes = nodesOf(&argsG);
-        dP4v193 = emitCall(&mut st, functT.node, &argNodes);
+        fnode = functT.node;
+        if isVar(&st, fnode) && (st.inGhost || st.ghostFns.contains(&st.current)) { headName = varName(&st, fnode); dCallee = emitCallee(&mut st, &headName, &ftz.sizes, &ftz.types, &allVarsG); fnode = st.nid; };
+        dP4v193 = emitCall(&mut st, fnode, &argNodes);
         all = headTExpr(st, &functT);
         for a in &argsG { all.push(clone(a)); };
         st = typed(st, st.nid, resultT, &all);

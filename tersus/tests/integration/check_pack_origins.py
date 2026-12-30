@@ -151,7 +151,7 @@ def check_late_origins(binary, mode):
         require(len(set(results)) == 1, f"mode {mode}: native paths disagree on origin: {results!r}")
         decisions.append(results[0])
     tuple_job = invoke(binary, mode, "1", "llvm", source=TUPLE_SOURCE)
-    only(r'^pack-origin-late lateJob<&\(Int,\)> linked-def \d+ .+\| function args \[ \(ref tuple 1 int\)\] \| thunk args \[\]$', tuple_job.stderr.decode())
+    only(r'^pack-origin-late lateJob<\(Int,\)> linked-def \d+ .+\| function args \[ \(tuple 1 int\)\] \| thunk args \[\]$', tuple_job.stderr.decode())
     missing = invoke(binary, mode, "1", "llvm", source=UNTYPED_INT_SOURCE)
     require(tuple_job.returncode == missing.returncode == 0, f"mode {mode}: control fixture failed")
     require(traces(missing) == ["pack-origin-unavailable lateJob<Int> block 0 target 4"], f"mode {mode}: lossy literal got an origin: {traces(missing)!r}")
