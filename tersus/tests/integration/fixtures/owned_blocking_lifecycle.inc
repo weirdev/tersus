@@ -192,7 +192,7 @@ fn ownedLifecycleWakeB(p: Addr<Byte>) -> Int [{ }] [{ }] {
     bridge = load64Ord(data +% 8, Ordering::Acquire);
     closed = sysFcntl(fd, 1, 0) < 0;
     unlocked = ownedLifecycleTryLock(bridge);
-    return store64Ord(data + 16, if closed && unlocked { 1 } else { 0 - 1 }, Ordering::Release);
+    return store64Ord(data +% 16, if closed && unlocked { 1 } else { 0 - 1 }, Ordering::Release);
 };
 fn ownedLifecycleWaker(data: Int, tag: Int, wakeOp: fn(Addr<Byte>) -> Int) -> Waker [{ }] [{ }] {
     return Waker::fromRaw(RawWaker { data: Addr::fromInt(data), vtable: RawWakerVTable {

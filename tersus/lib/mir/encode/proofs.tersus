@@ -1,7 +1,7 @@
 import std::core::types { Option };
 
 import data::ast::ast { AstNode, AstValue, AstBuiltin, AstOptName, AstRel, AstValidation };
-import data::codec::codec { Token, IntKind, intKindMinDecimal, intKindMaxPlusOneDecimal };
+import data::codec::codec { Token, IntKind, intKindMinDecimal, intKindMaxDecimal };
 import data::intrinsics::intrinsics { AstPrim, astPrimWord, astPrimCastTarget };
 import data::validator::validator {
     ConstantKind, ExecutionStep, ForallTemplate, TemplateNode, TemplateNodeKind, ValInt, ValidatorBuiltin, ValidatorFn, ValidatorRelation, ValueRef, fnBuiltin, fnSymbol, isBuiltinFn
@@ -26,6 +26,7 @@ import mir::encode::calls {
     assumeTypeIntAndFieldBounds,
     checkProofArgBounds,
     indexInstances,
+    isModelStorageName,
     isProofSeqLocal,
     isStoredValue,
     markStored,
@@ -36,7 +37,7 @@ import mir::encode::calls {
     resolveProofFnIndex,
     uniqueSuffixFn
 };
-import mir::encode::composites { typeIntKindBounded };
+import mir::encode::composites { bindEnvEntry, typeIntKindBounded };
 import mir::encode::constants { constantValueTokens, sequenceConstant };
 import mir::encode::notes { maybeWithNote };
 import mir::encode::recipes { buildRecipe, instantiateRecipe, snapshotRecipe };
@@ -56,7 +57,7 @@ import mir::encode::sequencefacts {
     constantSequenceFact, pairSequenceFact, lambdaSequenceFact
 };
 import mir::encode::specs { BuiltinSpec, builtinSpecForMode };
-import mir::encode::types { ProgramEnv, splitEnvLookup };
+import mir::encode::types { ProgramEnv, invariantSplitEnv, lookupInvariantClauses, splitEnvLookup };
 import mir::encode::variants {
     assumeVariantPredSteps,
     variantFamily,
@@ -65,7 +66,7 @@ import mir::encode::variants {
 };
 import mir::encode::wire {
     ArenaStepsResult, BuildState, CtorFieldId, EncStep, LambdaInfo, ProofSeqEntry, ScalarRelShape, StepsResult, ValidatorSymbol,
-    applyBuiltinStep, applySymStep, arraySizeSteps, assumeStep, checkStep, checkStepRel, encStep, encStepRel, encStepTag, expectedValidatorRel, fieldSymbol, freshLocal,
+    applyBuiltinStep, applySymStep, arraySizeSteps, assignStep, assumeStep, checkStep, checkStepRel, encStep, encStepRel, encStepTag, expectedValidatorRel, fieldSymbol, freshLocal,
     havocStep, internSymbol, literalBigInt, literalInt, localRef,
     operandAt, prependCtorFields, scalarRelOfProof, splitConjuncts, splitImpliesParts, splitNameValue, splitTermItems, splitTermView, splitTransportNames, stripEncSteps, termRef, trimRecipes, validatorSymbol
 };
@@ -179,13 +180,13 @@ fn intKindConversion(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, ar
     value = proofOperand(penv, extra, env, arg, state);
     if !value.ok { return value; };
     loDec = intKindMinDecimal(dst);
-    hiDec = intKindMaxPlusOneDecimal(dst);
+    hiDec = intKindMaxDecimal(dst);
     low = literalBigInt(loDec.toString(), value.state);
     if !low.ok { return ProofResult { ok: false, extra: value.extra, steps: [], value: termRef(0), state: low.state }; };
     high = literalBigInt(hiDec.toString(), low.state);
     if !high.ok { return ProofResult { ok: false, extra: value.extra, steps: [], value: termRef(0), state: high.state }; };
     value.steps.push(checkStep(3, termRef(low.id), clone(value.value))); p4t0b = mem::replace(&mut value.steps, []); steps = p4t0b;
-    steps.push(checkStep(2, clone(value.value), termRef(high.id)));
+    steps.push(checkStep(3, clone(value.value), termRef(high.id)));
     return ProofResult { ok: true, extra: value.extra, steps: steps, value: value.value, state: high.state };
 };
 fn proofOperand(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, id: Int, state: BuildState) -> ProofResult ~ {
@@ -527,6 +528,75 @@ fn checkProofCtorDeclBounds(penv: &ProgramEnv, decl: &TypeDeclInfo, cname: &Stri
     };
     return StepsResult { ok: true, steps: steps, state: state };
 };
+fn checkProofCtorInvariants(
+    penv: &ProgramEnv,
+    lookupName: &String,
+    cb: &String,
+    fields: &List<String>,
+    values: &List<ValueRef>,
+    extra: List<AstNode>,
+    stepsIn: List<EncStep>,
+    stateIn: BuildState
+) -> ArenaStepsResult ~ {
+    if size(fields) != size(values) {
+        return ArenaStepsResult { ok: true, extra: extra, steps: stepsIn, state: stateIn };
+    };
+    clauses = lookupInvariantClauses(penv, lookupName, cb);
+    if size(&clauses) = 0 || (!stateIn.physical && isModelStorageName(&penv.storage, cb)) {
+        return ArenaStepsResult { ok: true, extra: extra, steps: stepsIn, state: stateIn };
+    };
+    if stateIn.inlineDepth >= 4 {
+        return ArenaStepsResult { ok: false, extra: extra, steps: [], state: stateIn };
+    };
+    curExtra = extra;
+    steps = stepsIn;
+    st = stateIn;
+    savedDepth = st.inlineDepth;
+    st.inlineDepth = savedDepth +| 1;
+    fieldEnv = [];
+    nf = size(fields);
+    nv = size(values);
+    for fi in 0..nf {
+        if fi < nv {
+            fVal = clone(get(values, fi));
+            fLoc = if fVal is ValueRef::Local {
+                (fVal as ValueRef::Local).local
+            } else {
+                fa = freshLocal(st);
+                steps.push(assignStep(fa.id, fVal));
+                st = fa.state;
+                fa.id
+            };
+            fieldEnv = bindEnvEntry(fieldEnv, clone(get(fields, fi)), [word(String::fromStr("copy")), intToken(fLoc)]);
+        };
+    };
+    invEnv = invariantSplitEnv(penv, fieldEnv);
+    for cid in &clauses {
+        if cid >= 0 && cid < size(&penv.baseArena) + size(&curExtra) {
+            vn = splitNodeRef(&penv.baseArena, &curExtra, cid);
+            if (*vn) is AstNode::Validation {
+                v = clone(((*vn) as AstNode::Validation).value);
+                if v is AstValidation::ProofAssert {
+                    chk = proofCheck(penv, curExtra, &invEnv, (v as AstValidation::ProofAssert).p, st);
+                    if !chk.ok {
+                        stBad = chk.state;
+                        stBad.inlineDepth = savedDepth;
+                        return ArenaStepsResult { ok: false, extra: chk.extra, steps: [], state: stBad };
+                    };
+                    curExtra = chk.extra;
+                    for cs in &chk.steps { steps.push(clone(cs)); };
+                    steps.push(chk.value);
+                    st = chk.state;
+                } else {
+                    st.inlineDepth = savedDepth;
+                    return ArenaStepsResult { ok: false, extra: curExtra, steps: [], state: st };
+                };
+            };
+        };
+    };
+    st.inlineDepth = savedDepth;
+    return ArenaStepsResult { ok: true, extra: curExtra, steps: steps, state: st };
+};
 fn proofCtor(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, nameId: Int, fieldsId: Int, ids: &List<Int>, state: BuildState) -> ProofResult ~ {
     cname = splitNameValue(&penv.baseArena, &extra, nameId);
     fields = splitTransportNames(&penv.baseArena, &extra, fieldsId);
@@ -546,24 +616,32 @@ fn proofCtor(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, nameId: In
     st = reg.state;
     nextFields = prependCtorFields(&reg.added, &st.ctorFields);
     dCf = mem::replace(&mut st.ctorFields, nextFields);
+    curExtra = evalArgs.extra;
     steps = evalArgs.steps;
     if !st.inTemplate {
         lookupName = enumOwnerOf(&cname);
+        cb = baseNameOf(&lookupName);
         di1 = penv.table.decls.lookupIndex(&lookupName);
         if di1 >= 0 {
             chk1 = checkProofCtorDeclBounds(penv, penv.table.decls.valueRefAt(di1), &cname, &fields, &evalArgs.values, steps, st);
-            if !chk1.ok { return unmodeledProof(evalArgs.extra, chk1.state); };
+            if !chk1.ok { return unmodeledProof(curExtra, chk1.state); };
             steps = chk1.steps;
             st = chk1.state;
         } else {
-            cb = baseNameOf(&lookupName);
             di2 = penv.table.decls.lookupIndex(&cb);
             if di2 >= 0 {
                 chk2 = checkProofCtorDeclBounds(penv, penv.table.decls.valueRefAt(di2), &cname, &fields, &evalArgs.values, steps, st);
-                if !chk2.ok { return unmodeledProof(evalArgs.extra, chk2.state); };
+                if !chk2.ok { return unmodeledProof(curExtra, chk2.state); };
                 steps = chk2.steps;
                 st = chk2.state;
             };
+        };
+        if !st.inCalleeEnsures && !st.symbols.skipIntRangeChecks && variantFamily(&cname) = cname {
+            invRes = checkProofCtorInvariants(penv, &lookupName, &cb, &fields, &evalArgs.values, curExtra, steps, st);
+            if !invRes.ok { return unmodeledProof(invRes.extra, invRes.state); };
+            curExtra = invRes.extra;
+            steps = invRes.steps;
+            st = invRes.state;
         };
     };
     apply = applySymStep(local, ctorId, evalArgs.values);
@@ -573,9 +651,9 @@ fn proofCtor(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, nameId: In
         if vp.ok {
             for s in &vp.steps { steps.push(clone(s)); };
         };
-        return ProofResult { ok: true, extra: evalArgs.extra, steps: steps, value: localRef(local), state: vp.state };
+        return ProofResult { ok: true, extra: curExtra, steps: steps, value: localRef(local), state: vp.state };
     };
-    return ProofResult { ok: true, extra: evalArgs.extra, steps: steps, value: localRef(local), state: st };
+    return ProofResult { ok: true, extra: curExtra, steps: steps, value: localRef(local), state: st };
 };
 fn floatBuiltinProofOp(op: AstPrim) -> Option<ValidatorBuiltin> ~ {
     if op is AstPrim::FloatIsNan { return Option::Some { value: ValidatorBuiltin::FloatIsNan }; };
@@ -733,11 +811,14 @@ fn refOperandTokens(state: &BuildState, refVal: ValueRef) -> RefTokens ~ {
             if entry.id = n {
                 if entry.kind is ConstantKind::IntConst {
                     if entry.value is ValInt::Small {
-                        return RefTokens { found: true, tokens: [word(String::fromStr("const")), word(String::fromStr("int")), intToken((entry.value as ValInt::Small).v)] };
+                        sv = (entry.value as ValInt::Small).v;
+                        if sv >= -9223372036854775808i128 && sv <= 9223372036854775807i128 {
+                            return RefTokens { found: true, tokens: [word(String::fromStr("const")), word(String::fromStr("int")), intToken(intrinsic::castI64(sv))] };
+                        };
                     };
                     return bad;
                 };
-                btext = if entry.value is ValInt::Small && (entry.value as ValInt::Small).v != 0 { "true" } else { "false" };
+                btext = if entry.value is ValInt::Small && (entry.value as ValInt::Small).v != 0i128 { "true" } else { "false" };
                 return RefTokens { found: true, tokens: [word(String::fromStr("const")), word(String::fromStr("bool")), word(btext.toString())] };
             };
         };

@@ -32,10 +32,10 @@ fn useIt(v: Int) -> Int [{ }] [{ }] {
 return useIt(3);
 '''
 
-BROKEN_CONTRACT_WITH_GHOST = '''ghost fn doubleVal(x: Int) -> Int [{ }] [{ affirm return = x + x; }] {
+BROKEN_CONTRACT_WITH_GHOST = '''ghost fn doubleVal(x: Int) -> Int [{ affirm x >= -1000000; affirm x <= 1000000; }] [{ affirm return = x + x; }] {
     return x + x;
 };
-fn broken(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return = doubleVal(x) + 1; }] {
+fn broken(x: Int) -> Int [{ affirm x >= 0; affirm x <= 1000000; }] [{ affirm return = doubleVal(x) + 1; }] {
     return x + x;
 };
 return broken(4);
@@ -46,7 +46,7 @@ impl Tag for Int { fn tag(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] { 
 ghost fn goodLemma<T: Tag>(x: T) -> Int [{ }] [{ affirm return >= 0; }] {
     return x.tag();
 };
-fn doublePos(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return >= x; }] {
+fn doublePos(x: Int) -> Int [{ affirm x >= 0; affirm x <= 1000000; }] [{ affirm return >= x; }] {
     affirm goodLemma(x) >= 0;
     return x + x;
 };

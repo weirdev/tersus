@@ -14,32 +14,33 @@ from pathlib import Path
 
 
 SOURCE = '''\
-fn step(x: Int) -> Int {
-    y = x * 3;
+fn step(x: Int) -> Int [{ affirm x >= -1000000; affirm x <= 1000000; }] [{ affirm return >= -1000000000007; affirm return <= 1000000000007; }] {
+    y = x * x;
     return y + 7;
 };
 
 @inline(always)
-fn marker() -> Int {
+fn marker() -> Int [{ }] [{ affirm return = 0; }] {
     first = letter(80u8);
     second = letter(81u8);
     return first + second;
 };
 
 @noinline
-fn scan(n: Int) -> Int {
+fn scan(n: Int) -> Int [{ affirm n >= -1000000; affirm n <= 1000000; }] [{ }] {
     a = step(n);
     effect = marker();
     return a + 11 + effect;
 };
 
 @noinline
-fn letter(b: Byte) -> Int {
+fn letter(b: Byte) -> Int [{ }] [{ affirm return = 0; }] {
     writeByte(b);
     return 0;
 };
 
-result = scan(argCount());
+ac = argCount();
+result = if ac <= 1000000 { scan(ac) } else { 0 };
 return result;
 '''
 
@@ -65,12 +66,12 @@ def check_ir(ir, path):
     def locations(op):
         return [nodes[i] for i in re.findall(rf'^ *[^\n]*{re.escape(op)}[^\n]*, !dbg !(\d+)$', scan, re.M)]
 
-    loc, = locations('smul.with.overflow')
+    loc, = locations('mul nsw i64')
     innermost, call_site = re.search(r'line: 2, column: 5, scope: !(\d+), inlinedAt: !(\d+)', loc).groups()
     assert 'name: "step"' in nodes[innermost]
     assert f'line: 15, column: 5, scope: !{scan_scope})' in nodes[call_site]
     assert any(f'line: 16, column: 5, scope: !{scan_scope})' in location for location in locations('marker'))
-    assert any(f'line: 17, column: 5, scope: !{scan_scope})' in location for location in locations('sadd.with.overflow'))
+    assert any(f'line: 17, column: 5, scope: !{scan_scope})' in location for location in locations('add nsw i64'))
 
 
 def check_split(ir, tmp, clang):
@@ -106,11 +107,11 @@ def check_package(compiler, tmp, profile):
     dep = tmp / 'vendor' / 'actual'
     dep.mkdir(parents=True)
     (dep / 'package.tersus').write_text('noPrelude = true;\n')
-    (dep / 'origin.v1.tersus').write_text('@noinline\nfn probe(x: Int) -> Int {\n    return x + 39;\n};\n')
+    (dep / 'origin.v1.tersus').write_text('@noinline\nfn probe(x: Int) -> Int {\n    return x +| 39;\n};\n')
     (pkg / 'main.tersus').write_text('import app::left::wire as left;\n'
                                      'import app::right::wire as right;\n'
                                      'import dep::origin { probe };\n'
-                                     'return probe(left::number() + right::number());\n')
+                                     'return probe(left::number() +| right::number());\n')
     repo = Path(__file__).resolve().parents[2]
     ir = run([compiler, '--repo-root', repo, '--package-root', 'dep=vendor/actual',
               'llvm', 'app/main.tersus'], cwd=tmp, env=profile)
@@ -122,7 +123,7 @@ def check_package(compiler, tmp, profile):
     scope = nodes[probe[1]]
     file = re.search(r'file: !(\d+)', scope).group(1)
     assert 'filename: "vendor/actual/origin.v1.tersus"' in nodes[file], nodes[file]
-    inst = re.search(r'\b(?:add (?:nsw )?i64|sadd\.with\.overflow)[^\n]*!dbg !(\d+)', probe[2])
+    inst = re.search(r'\b(?:add (?:nsw )?i64|sadd\.(?:with\.overflow|sat\.i64))[^\n]*!dbg !(\d+)', probe[2])
     assert inst, 'missing location on the imported arithmetic instruction'
     loc = nodes[inst[1]]
     assert f'line: 3, column: 5, scope: !{probe[1]})' in loc, loc

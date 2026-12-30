@@ -21,7 +21,7 @@ import data::codec::codec {
     closureModeTag,
     dynTypeTag,
     intKindMinDecimal,
-    intKindMaxPlusOneDecimal,
+    intKindMaxDecimal,
     parseInt
 };
 import data::defs::defs { parseRegionAllocCall };
@@ -83,6 +83,9 @@ import mir::analysis::types {
 };
 import mir::copies::keys { copyFind, sameTokens };
 import mir::encode::analysis {
+    isSeqPushModelTag,
+    isTrapStmt,
+    isUncheckedSeqGrowStmt,
     HeldParam,
     heldParams,
     identityResult,
@@ -465,12 +468,12 @@ fn assumeStructFieldBounds(penv: &ProgramEnv, decl: &TypeDeclInfo, targetLocal: 
             k = (fbk as Option::Some).value;
             low = literalBigInt(intKindMinDecimal(k).toString(), fAlloc.state);
             if !low.ok { return StepsResult { ok: false, steps: [], state: low.state }; };
-            high = literalBigInt(intKindMaxPlusOneDecimal(k).toString(), low.state);
+            high = literalBigInt(intKindMaxDecimal(k).toString(), low.state);
             if !high.ok { return StepsResult { ok: false, steps: [], state: high.state }; };
             st = high.state;
             steps.push(applySymStep(floc, frId, [localRef(targetLocal)]));
             steps.push(assumeStep(3, termRef(low.id), localRef(floc)));
-            steps.push(assumeStep(2, localRef(floc), termRef(high.id)));
+            steps.push(assumeStep(3, localRef(floc), termRef(high.id)));
         } else if depth > 1 && wordIs(&f.ty, 0, "named") {
             fbase = textAt(&f.ty, 1);
             if st.physical || (!isModelSequenceName(&penv.storage, &fbase) && !isModelBoxName(&penv.storage, &fbase) && !isModelSliceName(&penv.storage, &fbase)) {
@@ -516,10 +519,10 @@ fn assumeTypeIntAndFieldBounds(penv: &ProgramEnv, ty: &List<Token>, targetLocal:
         k = (bk as Option::Some).value;
         low = literalBigInt(intKindMinDecimal(k).toString(), state);
         if !low.ok { return StepsResult { ok: false, steps: [], state: low.state }; };
-        high = literalBigInt(intKindMaxPlusOneDecimal(k).toString(), low.state);
+        high = literalBigInt(intKindMaxDecimal(k).toString(), low.state);
         if !high.ok { return StepsResult { ok: false, steps: [], state: high.state }; };
         steps.push(assumeStep(3, termRef(low.id), localRef(targetLocal)));
-        steps.push(assumeStep(2, localRef(targetLocal), termRef(high.id)));
+        steps.push(assumeStep(3, localRef(targetLocal), termRef(high.id)));
         return StepsResult { ok: true, steps: steps, state: high.state };
     };
     if wordIs(&rt, 0, "named") {
@@ -655,10 +658,10 @@ fn checkProofArgBoundsAt(penv: &ProgramEnv, ty: &List<Token>, argRef: &ValueRef,
         k = (bk as Option::Some).value;
         low = literalBigInt(intKindMinDecimal(k).toString(), state);
         if !low.ok { return StepsResult { ok: false, steps: [], state: low.state }; };
-        high = literalBigInt(intKindMaxPlusOneDecimal(k).toString(), low.state);
+        high = literalBigInt(intKindMaxDecimal(k).toString(), low.state);
         if !high.ok { return StepsResult { ok: false, steps: [], state: high.state }; };
         steps.push(checkStep(3, termRef(low.id), clone(*argRef)));
-        steps.push(checkStep(2, clone(*argRef), termRef(high.id)));
+        steps.push(checkStep(3, clone(*argRef), termRef(high.id)));
         return StepsResult { ok: true, steps: steps, state: high.state };
     };
     bc = if state.physical && depth < proofArgBoundsDepth() { Option::None } else { boxContent(&penv.storage, ty) };
@@ -746,6 +749,182 @@ fn isStoredValue(state: &BuildState, value: &ValueRef) -> Bool ~ {
 fn markStored(state: BuildState, local: Int) -> BuildState ~ {
     isNew = state.symbols.storedLocals.insert(local);
     return state;
+};
+fn typeHasParamToken(ty: &List<Token>) -> Bool ~ {
+    n = size(ty);
+    for i in 0..n {
+        if wordIs(ty, i, "param") { return true; };
+    };
+    return false;
+};
+fn markProofCallReturn(fnInfo: &FnInfo, refs: &List<ValueRef>, resultLocal: Int, state: BuildState) -> BuildState ~ {
+    st = state;
+    if !typeHasParamToken(&fnInfo.retType) {
+        st = markStored(st, resultLocal);
+    };
+    matchCount = 0;
+    foundEnt = ProofSeqEntry { local: resultLocal, hasElem: false, elem: localRef(0), hasParent: false, parent: localRef(0), extracted: true };
+    nParams = size(&fnInfo.params);
+    nRefs = size(refs);
+    for i in 0..nParams {
+        if i < nRefs {
+            lt = localTypeOf(fnInfo, get(&fnInfo.params, i));
+            if lt is Option::Some {
+                pt = (lt as Option::Some).value;
+                if typeHasParamToken(&pt) {
+                    rv = clone(get(refs, i));
+                    if rv is ValueRef::Local {
+                        rlid = (rv as ValueRef::Local).local;
+                        nSeq = size(&st.symbols.proofSeqs);
+                        for si in 0..nSeq {
+                            ent = get(&st.symbols.proofSeqs, si);
+                            if ent.local = rlid {
+                                matchCount = matchCount +| 1;
+                                if matchCount = 1 {
+                                    foundEnt = ProofSeqEntry {
+                                        local: resultLocal,
+                                        hasElem: ent.hasElem,
+                                        elem: clone(ent.elem),
+                                        hasParent: ent.hasParent,
+                                        parent: clone(ent.parent),
+                                        extracted: ent.extracted
+                                    };
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    if matchCount > 0 {
+        if matchCount = 1 && wordIs(&fnInfo.retType, 0, "param") {
+            st.symbols.proofSeqs.push(foundEnt);
+        } else {
+            st.symbols.proofSeqs.push(ProofSeqEntry { local: resultLocal, hasElem: false, elem: localRef(0), hasParent: false, parent: localRef(0), extracted: true });
+        };
+    };
+    return st;
+};
+fn erasedSeqExtendCapSteps(args: &List<List<Token>>, state: BuildState) -> StepsResult ~ {
+    if size(args) != 2 { return StepsResult { ok: false, steps: [], state: state }; };
+    a0 = get(args, 0);
+    a1 = get(args, 1);
+    r0 = operandAt(a0, 0, size(a0), state);
+    if !r0.ok { return StepsResult { ok: false, steps: [], state: r0.state }; };
+    r1 = operandAt(a1, 0, size(a1), r0.state);
+    if !r1.ok { return StepsResult { ok: false, steps: [], state: r1.state }; };
+    s0 = freshLocal(r1.state);
+    s1 = freshLocal(s0.state);
+    sumLoc = freshLocal(s1.state);
+    capLit = literalBigInt(String::fromStr("281474976710656"), sumLoc.state);
+    if !capLit.ok { return StepsResult { ok: false, steps: [], state: capLit.state }; };
+    steps = [
+        applyBuiltinStep(s0.id, ValidatorBuiltin::Size, [r0.refVal]),
+        applyBuiltinStep(s1.id, ValidatorBuiltin::Size, [r1.refVal]),
+        applyBuiltinStep(sumLoc.id, ValidatorBuiltin::Add, [localRef(s0.id), localRef(s1.id)]),
+        checkStep(3, localRef(sumLoc.id), termRef(capLit.id)),
+    ];
+    return StepsResult { ok: true, steps: steps, state: capLit.state };
+};
+fn isLengthPreservingCloneName(nm: &String) -> Bool ~ {
+    if nm.startsWith("std$core$storage$listClone")
+        || nm.startsWith("std$core$storage$listSliceCopy")
+        || nm.startsWith("std$core$clone$arrayFilled")
+    {
+        return true;
+    };
+    return nm.contains(" as std$core$ownership$Clone>::clone");
+};
+fn fnInfoDirectlyAborts(penv: &ProgramEnv, info: &FnInfo) -> Bool ~ {
+    if info.meta.kind = FnKind::ExternFn { return true; };
+    if isLengthPreservingCloneName(&info.name) { return false; };
+    bn = baseNameOf(&info.name);
+    isGhost = HashSet::contains(&penv.ghostFns, &info.name)
+        || HashSet::contains(&penv.ghostFns, &bn)
+        || info.meta.kind = FnKind::TraitStub;
+    if isGhost {
+        for blk in &info.blocks {
+            n = size(&blk.lines);
+            if n > 0 {
+                for i in 0..n - 1 {
+                    if isTrapStmt(get(&blk.lines, i)) { return true; };
+                };
+            };
+        };
+        return false;
+    };
+    mtag = mirModelAttr(&info.meta.attrs);
+    if isSeqPushModelTag(&mtag) || mtag.eqStr("seqExtend") || info.name.startsWith("std$core$storage$listFilled") {
+        return true;
+    };
+    for blk in &info.blocks {
+        n = size(&blk.lines);
+        if n > 0 {
+            term = get(&blk.lines, n - 1);
+            if wordIs(term, 0, "call") && !(wordIs(term, 1, "const") && wordIs(term, 2, "fn")) {
+                return true;
+            };
+            for i in 0..n - 1 {
+                line = get(&blk.lines, i);
+                if isTrapStmt(line) || isUncheckedSeqGrowStmt(line) { return true; };
+            };
+        };
+    };
+    return false;
+};
+fn calleeMayAbort(penv: &ProgramEnv, callee: &FnInfo) -> Bool ~ {
+    // Fast O(1) pre-filter: every aborting fn is in penv.inputReaders.
+    if !HashSet::contains(&penv.inputReaders, &callee.name) { return false; };
+    let seen: HashSet<String> = HashSet::new();
+    seen.insertBorrowed(&callee.name);
+    let queue: List<String> = [clone(callee.name)];
+    head = 0;
+    limit = size(&penv.functions.items) + 4;
+    while head < size(&queue) && head < limit [{ affirm head >= 0; affirm head <= limit; }] ~ {
+        nm = clone(get(&queue, head));
+        head = head + 1;
+        fi = fnTableIndex(&penv.functions, &nm);
+        if fi >= 0 && fi < size(&penv.functions.items) {
+            info = &get(penv.functions.items, fi);
+            if isLengthPreservingCloneName(&(*info).name) {
+                // Length-preserving Clone::clone cannot exceed 2^48; do not traverse its internal list allocation.
+            } else {
+            if fnInfoDirectlyAborts(penv, info) { return true; };
+            bn2 = baseNameOf(&(*info).name);
+            isGhost = HashSet::contains(&penv.ghostFns, &(*info).name)
+                || HashSet::contains(&penv.ghostFns, &bn2)
+                || (*info).meta.kind = FnKind::TraitStub;
+            cgi = penv.callGraph.lookupIndex(&nm);
+            if cgi >= 0 {
+                deps = penv.callGraph.valueRefAt(cgi);
+                for dep in deps {
+                    dfi = fnTableIndex(&penv.functions, dep);
+                    skipGhostPush = false;
+                    if isGhost && dfi >= 0 && dfi < size(&penv.functions.items) {
+                        dm = mirModelAttr(&get(penv.functions.items, dfi).meta.attrs);
+                        if isSeqPushModelTag(&dm) { skipGhostPush = true; };
+                    };
+                    if !skipGhostPush && seen.insertBorrowed(dep) {
+                        queue.push(clone(dep));
+                    };
+                };
+            };
+            };
+        };
+    };
+    return false;
+};
+fn isErasedCallSite(penv: &ProgramEnv, erasedLocals: &HashSet<Int>, caller: &FnInfo, dest: Int, args: &List<List<Token>>) -> Bool ~ {
+    if isGhostLocalOrFn(penv, caller, dest) || erasedLocals.contains(&dest) { return true; };
+    for a in args {
+        al = operandLocalTok(a);
+        if al is Option::Some {
+            lv = (al as Option::Some).value;
+            if isGhostLocalOrFn(penv, caller, lv) || erasedLocals.contains(&lv) { return true; };
+        };
+    };
+    return false;
 };
 fn checkProofArgBounds(penv: &ProgramEnv, ty: &List<Token>, argRef: &ValueRef, steps: List<EncStep>, state: BuildState) -> StepsResult ~ {
     if isStoredValue(&state, argRef) { return StepsResult { ok: true, steps: steps, state: state }; };
@@ -967,7 +1146,7 @@ fn proofCallFactsForAdmitted(penv: &ProgramEnv, extra: List<AstNode>, callee: &S
     withRet = if reqRs.state.symbols.skipIntRangeChecks {
         StepsResult { ok: true, steps: reqRs.steps, state: reqRs.state }
     } else {
-        assumeReturnIntBounds(penv, fnInfo, resultLocal, reqRs.steps, markStored(reqRs.state, resultLocal))
+        assumeReturnIntBounds(penv, fnInfo, resultLocal, reqRs.steps, markProofCallReturn(fnInfo, refs, resultLocal, reqRs.state))
     };
     if !withRet.ok {
         return ArenaStepsResult { ok: false, extra: reqRs.extra, steps: [], state: withInlineDepthState(withRet.state, savedDepth) };
@@ -1846,6 +2025,7 @@ fn traceDynCallWitnessInBlock(blk: &FullBlock, ptrLoc: Int) -> DynCallWitnessTra
 
 fn indirectCall(
     penv: &ProgramEnv,
+    erasedLocals: &HashSet<Int>,
     caller: &FnInfo,
     blk: &FullBlock,
     calleeLocal: Int,
@@ -1855,6 +2035,9 @@ fn indirectCall(
     extra: List<AstNode>,
     state: BuildState
 ) -> CallProofResult ~ {
+    if !state.physical && HashSet::contains(&penv.ghostFns, &caller.name) {
+        return badCallProof(extra, state);
+    };
     lt = localTypeOf(caller, calleeLocal);
     if lt is Option::None { return badCallProof(extra, state); };
     ltTy = (lt as Option::Some).value;
@@ -3174,6 +3357,7 @@ fn maybeExactEqSteps(caller: &FnInfo, dest: Int, snapRefs: &List<ValueRef>, stat
 };
 fn directCall(
     penv: &ProgramEnv,
+    erasedLocals: &HashSet<Int>,
     caller: &FnInfo,
     callee: &FnInfo,
     args: &List<List<Token>>,
@@ -3187,6 +3371,9 @@ fn directCall(
     if size(args) != size(&callee.params) { return badCallProof(extra, state); };
     if !validDirectSizeArgs(caller, callee, args) { return badCallProof(extra, state); };
     if !callee.hasReturn { return badCallProof(extra, state); };
+    if !state.physical && isErasedCallSite(penv, erasedLocals, caller, dest, args) && calleeMayAbort(penv, callee) {
+        return badCallProof(extra, state);
+    };
 
     // Validate specFrom (SelfHostedMir.hs:1911-1918).
     pNameLocals = paramNameLocalsOf(callee);
@@ -3420,6 +3607,7 @@ fn directCall(
 };
 fn modelCallProof(
     penv: &ProgramEnv,
+    erasedLocals: &HashSet<Int>,
     caller: &FnInfo,
     callee: &FnInfo,
     mtag: &String,
@@ -3565,7 +3753,7 @@ fn modelCallProof(
         if !r0.ok { return badCallProof(extra, r0.state); };
         r1 = operandAt(a1, 0, size(a1), r0.state);
         if !r1.ok { return badCallProof(extra, r1.state); };
-        res = if isGhostLocalOrFn(penv, caller, dest) {
+        res = if isErasedCallSite(penv, erasedLocals, caller, dest, args) {
             proofPushSteps(dest, r0.refVal, r1.refVal, r1.state)
         } else {
             pushSteps(dest, r0.refVal, r1.refVal, r1.state)
@@ -3715,9 +3903,7 @@ fn modelCallProof(
             a1 = get(args, 1);
             r1 = operandAt(a1, 0, size(a1), pa.state);
             if !r1.ok { StepsResult { ok: false, steps: [], state: r1.state } } else {
-                a0Loc = operandLocalTok(a0);
-                mutIsGhost = isGhostLocalOrFn(penv, caller, dest)
-                    || (a0Loc is Option::Some && isGhostLocalOrFn(penv, caller, (a0Loc as Option::Some).value));
+                mutIsGhost = isErasedCallSite(penv, erasedLocals, caller, dest, args);
                 if mutIsGhost {
                     proofPushSteps(postLocal, r0.refVal, r1.refVal, r1.state)
                 } else {
@@ -3763,6 +3949,14 @@ fn modelCallProof(
         };
     };
     if mtag.eqStr("seqExtend") || mtag.eqStr("seqSliceCopy") || mtag.eqStr("sliceSub") {
+        capRes = if mtag.eqStr("seqExtend") && size(args) = 2 && !state.physical && isErasedCallSite(penv, erasedLocals, caller, dest, args) {
+            erasedSeqExtendCapSteps(args, state)
+        } else {
+            StepsResult { ok: true, steps: [], state: state }
+        };
+        if !capRes.ok { return badCallProof(extra, capRes.state); };
+        capSteps = capRes.steps;
+        stExt = capRes.state;
         opName = if mtag.eqStr("seqExtend") { String::fromStr("listExtend") } else { String::fromStr("listSliceCopy") };
         synRow = [
             word(String::fromStr("assign")),
@@ -3772,10 +3966,11 @@ fn modelCallProof(
             intToken(n),
         ];
         for a in args { synRow = appendTokens(synRow, a); };
-        ps = pointerStatement(penv, &opName, dest, &synRow, 5, n, extra, state);
+        ps = pointerStatement(penv, &opName, dest, &synRow, 5, n, extra, stExt);
         if !ps.ok { return badCallProof(ps.extra, ps.state); };
+        allExtSteps = if size(&capSteps) > 0 { appendSteps(capSteps, &ps.steps) } else { ps.steps };
         return CallProofResult {
-            ok: true, extra: ps.extra, steps: ps.steps,
+            ok: true, extra: ps.extra, steps: allExtSteps,
             posts: [], heldPosts: [], state: ps.state, dest: dest, target: target,
             isDirect: true, calleeName: clone(callee.name), args: clone(args)
         };
@@ -3784,6 +3979,7 @@ fn modelCallProof(
 };
 fn callProof(
     penv: &ProgramEnv,
+    erasedLocals: &HashSet<Int>,
     caller: &FnInfo,
     termInfo: &TermInfo,
     blk: &FullBlock,
@@ -3827,11 +4023,11 @@ fn callProof(
                     for p in &(*calleeFn).params {
                         if narrowedValueParam(calleeFn, p) is Option::Some { return badCallProof(extra, state); };
                     };
-                    return modelCallProof(penv, caller, calleeFn, &mtag, &args, (dest as Option::Some).value, (target as Option::Some).value, extra, state);
+                    return modelCallProof(penv, erasedLocals, caller, calleeFn, &mtag, &args, (dest as Option::Some).value, (target as Option::Some).value, extra, state);
                 };
             };
             rec = reachesNameGraph(&penv.callGraph, caller, &cname, &caller.name);
-            return directCall(penv, caller, calleeFn, &args, (dest as Option::Some).value, (target as Option::Some).value, termInfo, rec, extra, state);
+            return directCall(penv, erasedLocals, caller, calleeFn, &args, (dest as Option::Some).value, (target as Option::Some).value, termInfo, rec, extra, state);
         };
         // Generic region allocator call `<@r as <allocTrait>>::alloc|resize|free`: encode with Allocator's trait contract via System's impl
         rac = parseRegionAllocCall(&penv.storage.allocTraitName, &cname);
@@ -3850,7 +4046,7 @@ fn callProof(
                     ];
                     withSelf = [sysSelf];
                     for a in &args { withSelf.push(clone(a)); };
-                    return directCall(penv, caller, &get(penv.functions.items, sfi), &withSelf, (dest as Option::Some).value, (target as Option::Some).value, termInfo, false, extra, state);
+                    return directCall(penv, erasedLocals, caller, &get(penv.functions.items, sfi), &withSelf, (dest as Option::Some).value, (target as Option::Some).value, termInfo, false, extra, state);
                 };
             };
         };
@@ -3864,7 +4060,7 @@ fn callProof(
     if wordIs(row, 1, "copy") && ce = 3 {
         calleeLoc = integerAt(row, 2);
         if calleeLoc is Option::None { return badCallProof(extra, state); };
-        return indirectCall(penv, caller, blk, (calleeLoc as Option::Some).value, &args, (dest as Option::Some).value, (target as Option::Some).value, extra, state);
+        return indirectCall(penv, erasedLocals, caller, blk, (calleeLoc as Option::Some).value, &args, (dest as Option::Some).value, (target as Option::Some).value, extra, state);
     };
     return badCallProof(extra, state);
 };

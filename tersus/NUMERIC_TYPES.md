@@ -157,7 +157,7 @@ Every phase targets `github.com/weirdev/tersus` alone, ships with unit/corpus te
 
 ### Phase 6: Compile-Time No-Overflow Proofs on `I64`
 - **Scope**: `lib/mir/encode/`, `lib/mir/opt/arith.tersus`, `lib/mir/emit/`, `lib/std/`, `lib/data/`, `lib/parser/`, `lib/elaborate/`, `lib/mir/`, `lib/validation/`, `compiler/`, `examples/`, `tests/corpus/`, `tests/integration/`.
-- **Outcome**: Enable compile-time no-overflow proofs on `I64` checked `+`, `-`, `*`, `/`, unary `-`. Add bounds contracts or switch intentional wrap-around math (hashing, checksums, bit tricks) to `+%`/`-%`/`*%` across the compiler, stdlib, and corpus. Retire runtime `@tersus_overflow` trap emission and simplify `lib/mir/opt/arith.tersus`.
+- **Outcome**: Enable compile-time no-overflow proofs on `I64` checked `+`, `-`, `*`, `/`, unary `-`. Add bounds contracts or switch intentional wrap-around math (hashing, checksums, bit tricks) to `+%`/`-%`/`*%` across the compiler, stdlib, and corpus. Retire runtime `@tersus_overflow` trap emission and simplify `lib/mir/opt/arith.tersus`. Enforce the uniform bounded-integer rule across runtime, ghost, and proof calls (`proofCtor` checks field bounds and struct invariants, generic proof calls preserve unchecked return bounds and proof-sequence tracking, and erased ghost code cannot invoke aborting runtime sequence-growers or `intrinsic::trap` and proves the `2^48` sequence-length cap statically).
 
 ### Phase 7: `USize` Sequence/Memory Indexing & Retire `Int` / `Byte`
 - **Scope**: Full repository (`lib/`, `compiler/`, `examples/`, `tests/`, `LANGUAGE.md`, `MIR.md`, `POINTERS.md`, `DATA_MODEL.md`, `README.md`, `bootstrap/`).
