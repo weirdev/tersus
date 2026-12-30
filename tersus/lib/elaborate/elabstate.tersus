@@ -1,0 +1,2599 @@
+import std::core::storage { listPopValue };
+import std::core::types { Option };
+
+import data::ast::ast { AstNode, AstWherePred, AstWherePreds };
+import data::codec::codec {
+    ClosureMode,
+    closureModeTag,
+    catStrS,
+    catSStr,
+    FnContract,
+    Token,
+    WordKind,
+    IntKind,
+    wordKindFromName,
+    wordKindSigned,
+    wordKindName,
+    wordKindTag,
+    wordKindFromTag,
+    wordKindToIntKind,
+    wordSpecName,
+    primitiveFromName,
+    catStrings,
+    countAt,
+    fnClausesAt,
+    namesAt,
+    parseInt,
+    pushIntDigits,
+    pushQuotedBytes,
+    renderFnClauses,
+    tokenize,
+    boxedClosureKey,
+    boxedClosureInSpan,
+    isInterfaceParamName,
+    isLifetimeParamName,
+    isRegionParamName,
+    regionParamBase,
+    FloatKind,
+    floatKindFromName,
+    floatKindIsRaw,
+    floatKindName,
+    floatKindTag,
+    floatKindFromTag,
+    isDeclaredLifetimeParamName
+};
+import data::defs::defs { DefEntry, FnTraitKind, ModelKind, modelKindFromWord };
+import data::meta::meta { Span, mirModelAttr };
+
+import elaborate::calls { BoundCallInfo, teHead };
+import elaborate::out { typeTokenText };
+
+enum TyKind {
+    Int,
+    Byte,
+    Bool,
+    Word,
+    Named,
+    Variant,
+    Array,
+    Addr,
+    Block,
+    Uninit,
+    Ref,
+    MutRef,
+    Param,
+    Forall,
+    Fn,
+    Var,
+    Closure,
+    Tuple,
+    Proj,
+    Float,
+    SizeConst,
+    SizeParam,
+    SizeVar,
+    SizeAssoc,
+    RegionSystem,
+    RegionParam,
+    RegionLocal,
+    RegionVar,
+    RegionKind,
+    LifetimeScoped,
+    LifetimeStatic,
+    LifetimeParam,
+    LifetimeVar,
+    IfaceParam,
+    IfaceTrait,
+    IfaceVar,
+    ValueError,
+    Dynamic,
+    Invalid,
+};
+impl Clone for TyKind { };
+impl Copy for TyKind { };
+impl Eq for TyKind { };
+fn isSizeKind(k: TyKind) -> Bool [{}] [{}] {
+    match k {
+        TyKind::SizeConst | TyKind::SizeParam | TyKind::SizeVar => { return true; },
+        _ => { return false; },
+    };
+};
+fn isRegionKind(k: TyKind) -> Bool [{}] [{}] {
+    match k {
+        TyKind::RegionSystem | TyKind::RegionParam | TyKind::RegionLocal | TyKind::RegionVar | TyKind::RegionKind => { return true; },
+        _ => { return false; },
+    };
+};
+fn isLifetimeKind(k: TyKind) -> Bool [{}] [{}] {
+    match k {
+        TyKind::LifetimeScoped | TyKind::LifetimeStatic | TyKind::LifetimeParam | TyKind::LifetimeVar => { return true; },
+        _ => { return false; },
+    };
+};
+fn isInterfaceKind(k: TyKind) -> Bool [{}] [{}] {
+    match k {
+        TyKind::IfaceParam | TyKind::IfaceTrait | TyKind::IfaceVar => { return true; },
+        _ => { return false; },
+    };
+};
+fn isNonTypeKind(k: TyKind) -> Bool [{}] [{}] {
+    match k {
+        TyKind::SizeConst | TyKind::SizeParam | TyKind::SizeVar | TyKind::SizeAssoc
+        | TyKind::RegionSystem | TyKind::RegionParam | TyKind::RegionLocal | TyKind::RegionVar | TyKind::RegionKind
+        | TyKind::LifetimeScoped | TyKind::LifetimeStatic | TyKind::LifetimeParam | TyKind::LifetimeVar
+        | TyKind::IfaceParam | TyKind::IfaceTrait | TyKind::IfaceVar => { return true; },
+        _ => { return false; },
+    };
+};
+
+// A function of an impl, as the checks against its trait read it
+struct Defined { pub name: String, pub params: List<String>, pub ptys: List<Int>, pub rty: Int, pub sizes: Int, pub term: Int, pub sigNode: Int, pub outsNode: Int };
+impl Clone for Defined { };
+
+struct Ty { pub kind: TyKind, pub name: String, pub args: List<Int>, pub n: Int, pub flag: Bool, pub sizes: List<String>, pub types: List<String> };
+impl Clone for Ty { };
+
+// An expression with the types of it and of the expressions inside it, in the order the lowering visits them
+struct TE { pub node: Int, pub types: List<Int> };
+impl Clone for TE { };
+
+// A constructor: the type it makes (ownerTy >= 0 when made for a generic instance) and its fields
+struct CtorInfo { pub owner: String, pub ownerTy: Int, pub names: List<String>, pub types: List<Int>, pub pubFlags: List<Bool>, pub imported: Bool };
+impl Clone for CtorInfo { };
+fn allTrueFlags(n: Int) -> List<Bool> ~ {
+    out = [];
+    i = 0;
+    while i < n [{ affirm i >= 0; }] ~ {
+        out.push(true);
+        i = i + 1;
+    };
+    return out;
+};
+
+// An active `where T::Assoc = Ty` or inline `Trait<Assoc = Ty>` equality assumption
+struct ProjEq { pub lhs: Int, pub rhs: Int };
+impl Clone for ProjEq { };
+struct ConstEq { pub lhs: Int, pub rhs: Int };
+impl Clone for ConstEq { };
+
+// A bound on a type parameter (or rigid projection): p is param name or "$proj ..." owner key
+struct BoundInfo { pub p: String, pub n: String, pub ts: List<Int>, pub fnKind: Option<FnTraitKind> };
+impl Clone for BoundInfo { };
+
+// A higher-ranked lifetime-quantified trait requirement (`for 'a: ...`): preserves typed subject and scoped equalities
+struct QuantBoundInfo {
+    pub lts: List<String>,
+    pub p: String,
+    pub subjTy: Int,
+    pub n: String,
+    pub ts: List<Int>,
+    pub fnKind: Option<FnTraitKind>,
+    pub projEqs: List<ProjEq>,
+};
+impl Clone for QuantBoundInfo { };
+
+struct BoundMethodWhere { pub whNode: Int, pub tname: String, pub selfTy: Int, pub tparams: List<String>, pub targs: List<Int>, pub mtypes: List<String> };
+impl Clone for BoundMethodWhere { };
+
+// A struct or enum with parameters: the parameters, its bounds/equalities, and its fields (or variants) with them in their types
+struct Generic {
+    pub params: List<String>,
+    pub names: List<String>,
+    pub types: List<Int>,
+    pub pubFlags: List<Bool>,
+    pub imported: Bool,
+    pub isEnum: Bool,
+    pub variantNames: List<String>,
+    pub variantFieldNames: List<List<String>>,
+    pub variantFieldTypes: List<List<Int>>,
+    pub bounds: List<BoundInfo>,
+    pub projEqs: List<ProjEq>,
+    pub quantBounds: List<QuantBoundInfo>,
+    pub whereNode: Int,
+};
+impl Clone for Generic { };
+fn noGeneric() -> Generic ~ {
+    return Generic { params: [], names: [], types: [], pubFlags: [], imported: false, isEnum: false, variantNames: [], variantFieldNames: [], variantFieldTypes: [], bounds: [], projEqs: [], quantBounds: [], whereNode: 0 - 1 };
+};
+fn structGenericWith(params: List<String>, names: List<String>, types: List<Int>, pubFlags: List<Bool>, imported: Bool) -> Generic ~ {
+    return Generic { params: params, names: names, types: types, pubFlags: pubFlags, imported: imported, isEnum: false, variantNames: [], variantFieldNames: [], variantFieldTypes: [], bounds: [], projEqs: [], quantBounds: [], whereNode: 0 - 1 };
+};
+fn structGeneric(params: List<String>, names: List<String>, types: List<Int>) -> Generic ~ {
+    pf = allTrueFlags(size(&names));
+    return Generic { params: params, names: names, types: types, pubFlags: pf, imported: false, isEnum: false, variantNames: [], variantFieldNames: [], variantFieldTypes: [], bounds: [], projEqs: [], quantBounds: [], whereNode: 0 - 1 };
+};
+fn enumGeneric(params: List<String>, variantNames: List<String>, variantFieldNames: List<List<String>>, variantFieldTypes: List<List<Int>>) -> Generic ~ {
+    return Generic { params: params, names: [], types: [], pubFlags: [], imported: false, isEnum: true, variantNames: variantNames, variantFieldNames: variantFieldNames, variantFieldTypes: variantFieldTypes, bounds: [], projEqs: [], quantBounds: [], whereNode: 0 - 1 };
+};
+
+// The variables in scope: a stack of scopes, each the bindings from its mark to the next one's
+struct Scopes { pub names: List<String>, pub types: List<Int>, pub marks: List<Int> };
+impl Clone for Scopes { };
+fn oneScope() -> Scopes ~ {
+    return Scopes { names: [], types: [], marks: [0] };
+};
+
+// A trait's associated type declaration (and optional default)
+struct TraitAssocType { pub name: String, pub gatParams: List<String>, pub boundsNode: Int, pub whereNode: Int, pub hasDefault: Bool, pub defaultTyNode: Int };
+impl Clone for TraitAssocType { };
+
+struct TraitSuper { pub lts: List<String>, pub name: String, pub argsNode: Int, pub csNode: Int };
+impl Clone for TraitSuper { };
+
+// An impl's associated type definition (with impl pattern SelfTy for substitution)
+struct ImplAssocType { pub name: String, pub gatParams: List<String>, pub selfPatTy: Int, pub rhsTy: Int, pub rhsNode: Int };
+impl Clone for ImplAssocType { };
+
+// For a trait and a type that implements it, the impl's type and the types (and sizes) it gives the trait
+struct ImplArgs { pub ty: Int, pub selfTy: Int, pub args: List<Int>, pub tyNode: Int, pub argsNode: Int };
+impl Clone for ImplArgs { };
+
+struct ImplHeader {
+    pub pkg: String, pub modu: String, pub id: Int,
+    pub traitSpec: String, pub owner: String, pub method: String, pub target: String,
+    pub pattern: ImplArgs,
+};
+impl Clone for ImplHeader { };
+struct HeaderScope {
+    pub sizes: List<String>, pub bounds: List<BoundInfo>, pub projections: List<ProjEq>, pub constants: List<ConstEq>,
+};
+impl Clone for HeaderScope { };
+fn emptyHeaderScope() -> HeaderScope ~ {
+    return HeaderScope { sizes: [], bounds: [], projections: [], constants: [] };
+};
+struct ImplWitness { pub pattern: ImplArgs, pub scope: HeaderScope };
+impl Clone for ImplWitness { };
+struct ImplHeaders {
+    pub packageOrder: Bool,
+    pub nextOriginId: Int,
+    pub receivers: HashMap<Int, Int>,
+    pub pending: List<(ImplHeader, HeaderScope)>,
+    pub witnesses: List<(ImplHeader, ImplWitness)>,
+    pub pendingTargets: HashSet<String>,
+    pub records: List<ImplHeader>,
+    pub originMods: HashMap<String, List<Int>>,
+    pub inherent: HashMap<(String, String), Int>,
+    pub nominal: HashSet<String>,
+};
+impl Clone for ImplHeaders { };
+fn emptyImplHeaders() -> ImplHeaders ~ {
+    return ImplHeaders { packageOrder: false, nextOriginId: 0, receivers: HashMap::new(), pending: [], witnesses: [], pendingTargets: HashSet::new(), records: [], originMods: HashMap::new(), inherent: HashMap::new(), nominal: HashSet::new() };
+};
+fn implModuleKey(pkg: &String, modu: &String) -> String ~ {
+    out = String { bytes: List::withCapacity(size(&pkg.bytes) + size(&modu.bytes) + 1) };
+    d0 = out.pushStr(pkg); d1 = out.pushByte(toByte(0)); d2 = out.pushStr(modu);
+    return out;
+};
+fn lookupImplOriginSlot(m: &HashMap<String, List<Int>>, modKey: &String, id: Int) -> Int ~ {
+    mIdx = m.lookupIndex(modKey);
+    if mIdx < 0 { return 0 - 1; };
+    slots = m.valueRefAt(mIdx);
+    if id < 0 || id >= size(slots) { return 0 - 1; };
+    return get(*slots, id);
+};
+fn setImplOriginSlot(m: &mut HashMap<String, List<Int>>, modKey: &String, id: Int, recIdx: Int) -> Int writes(m) ~ {
+    if id < 0 { return 0; };
+    mIdx = (*m).lookupIndex(modKey);
+    if mIdx >= 0 {
+        slots = (*m).valueMutAt(mIdx);
+        while size(slots) <= id [{ affirm size(*slots) >= 0; }] shrinks id + 1 - size(*slots) {
+            (*slots).push(0 - 1);
+        };
+        if id < size(slots) { (*slots).set(id, recIdx); };
+        return 0;
+    };
+    slotCap = id +| 1;
+    if slotCap < 0 { slotCap = 0; };
+    let slots: List<Int> = List::withCapacity(slotCap);
+    while size(&slots) < id [{ affirm size(slots) >= 0; }] shrinks id - size(slots) {
+        slots.push(0 - 1);
+    };
+    slots.push(recIdx);
+    (*m).insert(clone(*modKey), slots);
+    return 0;
+};
+fn cloneScopedCtors(m: &HashMap<String, CtorInfo>) -> HashMap<String, CtorInfo> ~ {
+    if m.size() > 0 { return clone(*m); };
+    return HashMap::new();
+};
+fn cloneScopedInsts(s: &HashSet<String>) -> HashSet<String> ~ {
+    if s.size() > 0 { return clone(*s); };
+    return HashSet::new();
+};
+fn cloneConstEqs(xs: &List<ConstEq>) -> List<ConstEq> ~ {
+    if size(xs) > 0 { return clone(*xs); };
+    return [];
+};
+fn cloneImplConstEqs(m: &HashMap<(String, String), List<ConstEq>>) -> HashMap<(String, String), List<ConstEq>> ~ {
+    if m.size() > 0 { return clone(*m); };
+    return HashMap::new();
+};
+
+struct BoundsResult { pub bounds: List<BoundInfo>, pub projEqs: List<ProjEq>, pub constEqs: List<ConstEq> };
+impl Clone for BoundsResult { };
+fn emptyBoundsResult() -> BoundsResult ~ { return BoundsResult { bounds: [], projEqs: [], constEqs: [] }; };
+
+// A function with bounds on its types (Template): its bounds, its parameters, its signature as types, and the records of
+// its contracts, termination and body (an imported one has only its signature and bounds)
+struct Template {
+    pub bounds: List<BoundInfo>, pub projEqs: List<ProjEq>, pub constEqs: List<ConstEq>, pub quantBounds: List<QuantBoundInfo>, pub params: List<String>, pub ptys: List<Int>, pub rty: Int,
+    pub sizes: List<String>, pub types: List<String>, pub from: List<String>, pub ins: Int, pub outs: Int, pub term: Int, pub body: Int,
+    pub boundsNode: Int, pub whereNode: Int, pub paramsNode: Int, pub sigNode: Int, pub retNode: Int
+};
+impl Clone for Template { };
+
+
+// A function's parameters and signature, its types as types of the arena (Signature)
+struct FnSig { pub params: List<String>, pub ptys: List<Int>, pub rty: Int, pub sizes: List<String>, pub types: List<String>, pub writes: List<String>, pub froms: List<String> };
+impl Clone for FnSig { };
+
+// A copy of a function with bounds that the module names (templateReference): the function, its types and the sizes its
+// bounds name, and the copy's signature
+struct Reference { pub f: String, pub types: List<Int>, pub sizes: List<Int>, pub sig: FnSig };
+impl Clone for Reference { };
+
+// A call of a generic function: where it is, what it calls, and the unknowns its sizes and types are (wireInstantiations)
+struct GenericCall { pub caller: String, pub callee: String, pub sizeNames: List<String>, pub typeNames: List<String>, pub vars: List<Int> };
+impl Clone for GenericCall { };
+
+// The functions on the way to a frame of a generic function, their type parameters, and the types the frame's function
+// is given in each one's parameters (wireInstantiations)
+struct Way { pub functions: List<String>, pub params: List<List<String>>, pub given: List<List<Int>> };
+impl Clone for Way { };
+
+// A place as the root it starts from and its steps: a field's name, or "" for an element
+struct Place { pub ok: Bool, pub root: String, pub steps: List<String> };
+impl Clone for Place { };
+
+struct DeclAttr { pub name: String, pub argKind: Int, pub arg: String };
+impl Clone for DeclAttr { };
+
+// The reference facts a branch, a loop body or a call starts from: where each reference may point and the roots each
+// value may borrow from. They are saved and restored apart from the rest of the state, whose node arena is as large as
+// the whole input.
+struct Refs { pub aliasNames: List<String>, pub aliasPlaces: List<Place>, pub originNames: List<String>, pub originRoots: List<List<String>> };
+impl Clone for Refs { };
+
+struct LoopJumpRefs { pub breaks: List<Refs>, pub continues: List<Refs> };
+impl Clone for LoopJumpRefs { };
+
+// A node of the arena that checking replaced in place during a trial round of a loop, as it was before, so that the
+// round can give the arena back as it found it
+struct NodeRewrite { pub at: Int, pub was: AstNode };
+impl Clone for NodeRewrite { };
+
+// The functions of an impl with bounds as its checking goes: their names, values, signatures and how the checks against
+// the trait read them, and the functions that make those checks (the trait functions they check, values and names)
+struct BoundedParts { pub names: List<String>, pub values: List<Int>, pub sigs: List<FnSig>, pub defined: List<Defined>, pub wrapperOf: List<String>, pub wrapperValues: List<Int>, pub wrapperNames: List<String> };
+impl Clone for BoundedParts { };
+fn noBoundedParts() -> BoundedParts ~ { return BoundedParts { names: [], values: [], sigs: [], defined: [], wrapperOf: [], wrapperValues: [], wrapperNames: [] }; };
+
+const StatusOk: Int = 0;
+const StatusRefused: Int = 1;
+const StatusUnmodelled: Int = 2;
+
+// The checker's state. status: 0 checking, 1 refused, 2 not modelled, 3 interface refused, 4 unresolved; msg says why. defQueue holds the functions with bounds the module defines, which are checked against their bounds alone once
+// it is checked, and defChecking is set while one is; genericOut and genericTypes are the checked bodies and their
+// expression types, references the copies the module names and boundStubs the functions bounds give (all given to the
+// program after it is checked); sequenceTraits holds the library's Sequence and Growable when the module has them, which lists, arrays and Boxes of
+// arrays implement with the builtins.
+// ty is the result of the last function that makes a type, ok of the last unify, te of the last inference.
+struct PackTupleInfo {
+    pub results: List<String>,
+    pub varNames: List<String>,
+    pub varLos: List<String>,
+    pub nodeIds: List<Int>,
+    pub nodeLos: List<String>
+};
+impl Clone for PackTupleInfo { };
+fn noPackTuples() -> PackTupleInfo ~ {
+    return PackTupleInfo { results: [], varNames: [], varLos: [], nodeIds: [], nodeLos: [] };
+};
+
+struct ConstInfo { pub ty: Int, pub tyNode: Int, pub valNode: Int, pub hasInt: Bool, pub intVal: Int, pub isPub: Bool };
+impl Clone for ConstInfo { };
+
+struct ConstFnInfo { pub params: List<String>, pub body: Int };
+impl Clone for ConstFnInfo { };
+
+struct TraitAssocConst { pub name: String, pub tyNode: Int, pub insNode: Int, pub hasDefault: Bool, pub defaultExprNode: Int };
+impl Clone for TraitAssocConst { };
+
+struct ImplAssocConst { pub name: String, pub selfPatTy: Int, pub ty: Int, pub valNode: Int, pub hasInt: Bool, pub intVal: Int, pub symSize: Int };
+impl Clone for ImplAssocConst { };
+
+struct EqImplBody {
+    pub fnNode: Int,
+    pub traitSpec: String,
+    pub selfInput: Int,
+    pub tyNode: Int,
+    pub argsNode: Int,
+    pub bounds: List<BoundInfo>,
+    pub projEqs: List<ProjEq>,
+    pub boundsNode: Int,
+    pub whereNode: Int,
+    pub hasIdentityContract: Bool,
+    pub isDiverging: Bool,
+};
+impl Clone for EqImplBody { };
+
+struct PendingBoundCall {
+    pub name: String,
+    pub tm: Template,
+    pub sizeVars: List<Int>,
+    pub typeVars: List<Int>,
+    pub functNode: Int,
+    pub ctxReg: Int
+};
+impl Clone for PendingBoundCall { };
+
+struct DefState {
+    pub unitPkg: String,
+    pub unitModu: String,
+    pub unitTrustedStd: Bool,
+    pub traitWrappers: HashSet<String>,
+    pub traitStubs: HashSet<String>,
+    pub traitImplFns: HashSet<String>,
+    pub closureThunks: HashSet<String>,
+    pub closureStructs: HashSet<String>,
+    pub fnOwnerName: HashMap<String, String>,
+    pub fnMethodName: HashMap<String, String>,
+    pub fnTraitName: HashMap<String, String>,
+    pub fnTargetName: HashMap<String, String>,
+    pub localInvObsOwner: HashMap<String, String>,
+    pub localInvMethodRole: HashMap<String, String>,
+    pub boundCalls: HashMap<String, BoundCallInfo>,
+    pub importedDefs: HashMap<String, DefEntry>,
+    pub fnTraitKinds: HashMap<String, FnTraitKind>,
+    pub pendingBoundCalls: List<PendingBoundCall>,
+    pub allowDeferBoundCalls: Bool,
+    pub tryPendingBoundCallsLens: List<Int>,
+    pub forallBinderTys: HashMap<String, Int>,
+    pub asyncStubOutTys: HashMap<String, Int>,
+    pub implConstEqs: HashMap<(String, String), List<ConstEq>>,
+    pub implQuantIdx: HashMap<(String, String), Int>,
+    pub implQuantPool: List<List<QuantBoundInfo>>,
+    pub quantBoundsOut: List<QuantBoundInfo>,
+};
+fn emptyDefState() -> DefState ~ {
+    return DefState {
+        unitPkg: String::new(),
+        unitModu: String::new(),
+        unitTrustedStd: false,
+        traitWrappers: HashSet::new(),
+        traitStubs: HashSet::new(),
+        traitImplFns: HashSet::new(),
+        closureThunks: HashSet::new(),
+        closureStructs: HashSet::new(),
+        fnOwnerName: HashMap::new(),
+        fnMethodName: HashMap::new(),
+        fnTraitName: HashMap::new(),
+        fnTargetName: HashMap::new(),
+        localInvObsOwner: HashMap::new(),
+        localInvMethodRole: HashMap::new(),
+        boundCalls: HashMap::new(),
+        importedDefs: HashMap::new(),
+        fnTraitKinds: HashMap::new(),
+        pendingBoundCalls: [],
+        allowDeferBoundCalls: true,
+        tryPendingBoundCallsLens: [],
+        forallBinderTys: HashMap::new(),
+        asyncStubOutTys: HashMap::new(),
+        implConstEqs: HashMap::new(),
+        implQuantIdx: HashMap::new(),
+        implQuantPool: [],
+        quantBoundsOut: [],
+    };
+};
+fn copyDefState(ds: &DefState) -> DefState ~ {
+    return DefState {
+        unitPkg: clone(ds.unitPkg),
+        unitModu: clone(ds.unitModu),
+        unitTrustedStd: ds.unitTrustedStd,
+        traitWrappers: clone(ds.traitWrappers),
+        traitStubs: clone(ds.traitStubs),
+        traitImplFns: clone(ds.traitImplFns),
+        closureThunks: clone(ds.closureThunks),
+        closureStructs: clone(ds.closureStructs),
+        fnOwnerName: clone(ds.fnOwnerName),
+        fnMethodName: clone(ds.fnMethodName),
+        fnTraitName: clone(ds.fnTraitName),
+        fnTargetName: clone(ds.fnTargetName),
+        localInvObsOwner: clone(ds.localInvObsOwner),
+        localInvMethodRole: clone(ds.localInvMethodRole),
+        boundCalls: clone(ds.boundCalls),
+        importedDefs: clone(ds.importedDefs),
+        fnTraitKinds: clone(ds.fnTraitKinds),
+        pendingBoundCalls: clone(ds.pendingBoundCalls),
+        allowDeferBoundCalls: ds.allowDeferBoundCalls,
+        tryPendingBoundCallsLens: clone(ds.tryPendingBoundCallsLens),
+        forallBinderTys: clone(ds.forallBinderTys),
+        asyncStubOutTys: clone(ds.asyncStubOutTys),
+        implConstEqs: cloneImplConstEqs(&ds.implConstEqs),
+        implQuantIdx: clone(ds.implQuantIdx),
+        implQuantPool: clone(ds.implQuantPool),
+        quantBoundsOut: clone(ds.quantBoundsOut),
+    };
+};
+
+struct LifetimeOutlivesBound { pub lhs: String, pub rhs: String };
+impl Clone for LifetimeOutlivesBound { };
+struct TypeOutlivesBound { pub ty: Int, pub lt: Int };
+impl Clone for TypeOutlivesBound { };
+
+struct CoverageTrialMemo {
+    pub successful: HashSet<String>, pub checks: Int, pub hits: Int
+};
+fn newCoverageTrialMemo() -> CoverageTrialMemo ~ {
+    return CoverageTrialMemo { successful: HashSet::new(), checks: 0, hits: 0 };
+};
+
+struct ContractParams { pub old: HashMap<String, Int>, pub mutHolders: List<String> };
+
+struct St {
+    pub nodes: List<AstNode>,
+    pub tys: List<Ty>,
+    pub subst: HashMap<Int, Int>,
+    pub sizeSubst: HashMap<Int, Int>,
+    pub regionSubst: HashMap<Int, Int>,
+    pub lifetimeSubst: HashMap<Int, Int>,
+    pub next: Int,
+    pub unitKey: String,
+    pub wireProtocols: HashMap<String, List<String>>,
+    pub wireOwnership: HashMap<String, List<String>>,
+    pub localNames: HashMap<String, Int>,
+    pub rewrittenNodes: List<NodeRewrite>,
+    pub trialRound: Bool,
+    pub trialLent: Bool,
+    pub hasProjections: Bool,
+    pub normFatal: Bool,
+    pub inTrait: Bool,
+    pub logging: Bool,
+    // An empty slot has no allocation until a trial actually checks a match.
+    pub coverageTrial: List<CoverageTrialMemo>,
+    pub trialTypes: List<String>,
+    pub trialCtors: List<String>,
+    pub trialFns: List<String>,
+    pub templateFacts: List<String>,
+    pub ordinaryFrames: List<String>,
+    pub ownTypes: HashSet<String>,
+    pub genericCalls: List<GenericCall>,
+    pub genericBodies: HashMap<String, List<Int>>,
+    pub genericNested: List<Int>,
+    pub way: Way,
+    pub types: HashMap<String, List<String>>,
+    pub ctors: HashMap<String, CtorInfo>,
+    pub generics: HashMap<String, Generic>,
+    pub linearTypes: HashSet<String>,
+    pub ghostTypes: HashSet<String>,
+    pub ghostFns: HashSet<String>,
+    pub drops: HashSet<String>,
+    pub pendingDrops: HashSet<String>,
+    pub relaxedDropParams: List<String>,
+    pub traits: HashSet<String>,
+    pub traitFns: HashMap<String, List<Int>>,
+    pub traitParams: HashMap<String, List<String>>,
+    pub traitSupers: HashMap<String, List<TraitSuper>>,
+    pub traitWhere: HashMap<String, Int>,
+    pub traitAssocTypes: HashMap<String, List<TraitAssocType>>,
+    pub implAssocTypes: HashMap<(String, String), List<ImplAssocType>>,
+    pub consts: HashMap<String, ConstInfo>,
+    pub constFns: HashSet<String>,
+    pub constFnDefs: HashMap<String, ConstFnInfo>,
+    pub traitAssocConsts: HashMap<String, List<TraitAssocConst>>,
+    pub implAssocConsts: HashMap<(String, String), List<ImplAssocConst>>,
+    pub constEqs: List<ConstEq>,
+    pub constEvalStack: List<String>,
+    pub projEqs: List<ProjEq>,
+    pub pendingProjEqs: List<ProjEq>,
+    pub activeBounds: List<BoundInfo>,
+    pub currentTrait: String,
+    pub currentImplTrait: String,
+    pub currentImplOwner: String,
+    pub currentImplSelfParam: String,
+    pub eqScopeId: Int,
+    pub scopedCtors: HashMap<String, CtorInfo>,
+    pub scopedInsts: HashSet<String>,
+    pub traitSelf: List<Int>,
+    pub defState: DefState,
+    pub declAttrs: HashMap<String, List<DeclAttr>>,
+    pub declSpans: HashMap<String, Span>,
+    pub contractParams: ContractParams,
+    pub curLine: Int,
+    pub curCol: Int,
+    pub derivedFns: List<String>,
+    pub assoc: HashMap<String, List<String>>,
+    pub implHeaders: ImplHeaders,
+    pub implArgs: HashMap<(String, String), ImplArgs>,
+    pub implBounds: HashMap<(String, String), List<BoundInfo>>,
+    pub implBoundsNodes: HashMap<(String, String), Int>,
+    pub implWhereNodes: HashMap<(String, String), Int>,
+    pub implProjEqs: HashMap<(String, String), List<ProjEq>>,
+    pub implSpecs: HashMap<(String, String), List<String>>,
+    pub blanketStack: List<String>,
+    pub ownerViews: List<String>,
+    pub implDefined: List<Defined>,
+    pub ghostCache: HashMap<String, Bool>,
+    pub refCache: HashMap<String, Bool>,
+    pub refWfGenCache: HashMap<String, Bool>,
+    pub storeCache: HashMap<String, Bool>,
+    pub boundedParts: BoundedParts,
+    pub big: List<Int>,
+    pub undo: List<Int>,
+    pub sizeUndo: List<Int>,
+    pub regionUndo: List<Int>,
+    pub lifetimeUndo: List<Int>,
+    pub templates: HashMap<String, Template>,
+    pub references: HashMap<String, Int>,
+    pub referenceList: List<Reference>,
+    pub boundStubs: HashMap<String, Int>,
+    pub boundStubSigs: List<FnSig>,
+    pub boundMethodWhere: HashMap<String, BoundMethodWhere>,
+    pub genericOut: List<Int>,
+    pub genericTypes: List<Int>,
+    pub fns: HashMap<String, Int>,
+    pub scopes: Scopes,
+    pub ret: Int,
+    pub programReturn: Int,
+    pub sizeScope: List<String>,
+    pub typeScope: List<String>,
+    pub regionScope: List<String>,
+    pub lifetimeScope: List<String>,
+    pub paramLifetimes: HashMap<String, Int>,
+    pub lifetimeOutlives: List<LifetimeOutlivesBound>,
+    pub typeOutlives: List<TypeOutlivesBound>,
+    pub pendingLtOutlives: List<ConstEq>,
+    pub pendingTyOutlives: List<TypeOutlivesBound>,
+    pub fnLtRequires: HashMap<String, List<String>>,
+    pub fnTyRequires: HashMap<String, List<String>>,
+    pub currentRegion: Int,
+    pub activeLocals: List<Int>,
+    pub withTargets: List<String>,
+    pub withLocals: List<List<String>>,
+    pub escapedLocals: HashMap<String, String>,
+    pub implicitRegions: HashSet<String>,
+    pub ignoreRegions: Bool,
+    pub readOnly: List<String>,
+    pub mutParams: List<String>,
+    pub writes: List<String>,
+    pub aliasNames: List<String>,
+    pub aliasPlaces: List<Place>,
+    pub originNames: List<String>,
+    pub originRoots: List<List<String>>,
+    pub refResultNames: List<String>,
+    pub refResultParams: List<List<String>>,
+    pub refResultFroms: List<List<String>>,
+    pub resultFrom: List<String>,
+    pub params: List<String>,
+    pub current: String,
+    pub inGhost: Bool,
+    pub inLocalOpen: Bool,
+    pub loopJumps: List<LoopJumpRefs>,
+    pub predeclared: HashSet<String>,
+    pub impls: HashSet<(String, String)>,
+    pub builtinByKey: List<Int>,
+    pub builtinValues: List<Int>,
+    pub builtinSchemes: List<Int>,
+    pub stdNames: HashMap<String, Int>,
+    pub pointer: HashMap<String, Int>,
+    pub intrinsics: HashMap<String, Int>,
+    pub ghostNames: HashMap<String, Int>,
+    pub methods: HashMap<String, Int>,
+    pub methodOf: HashMap<Int, String>,
+    pub ty: Int,
+    pub ok: Bool,
+    pub te: TE,
+    pub tes: List<TE>,
+    pub outs: List<Int>,
+    pub nid: Int,
+    pub n: Int,
+    pub gen: Generic,
+    pub ctor: CtorInfo,
+    pub names: List<String>,
+    pub fnSig: FnSig,
+    pub boundsRes: BoundsResult,
+    pub sigNode: Int,
+    pub seen: List<String>,
+    pub defQueue: List<String>,
+    pub defChecking: Bool,
+    pub hasGenericAsync: Bool,
+    pub defAddedStubKeys: List<String>,
+    pub defAddedCallKeys: List<String>,
+    pub defAddedRefKeys: List<String>,
+    pub pack: String,
+    pub packType: String,
+    pub packLent: Bool,
+    pub packBounds: List<BoundInfo>,
+    pub packTuples: PackTupleInfo,
+    pub packIndexNames: List<String>,
+    pub packIndexTypes: List<Int>,
+    pub packElements: List<String>,
+    pub packElementTexts: List<String>,
+    pub packCounter: Int,
+    pub packCallOffset: Int,
+    pub forwardNode: Int,
+    pub forwardUsed: Bool,
+    pub forwardLo: Int,
+    pub forwardHi: Int,
+    pub forwardRep: String,
+    pub eqImplBodies: HashMap<String, EqImplBody>,
+    pub exactEqCalls: HashSet<Int>,
+    pub explicitExactEqTypes: HashSet<String>,
+    pub inDynInternal: Bool,
+    pub status: Int,
+    pub msg: String
+};
+
+// A pack of types of a variadic function (`..T`) and its elements' types (`..T#0`, `..T@1`) keep the dots, which no other
+// type parameter has
+fn isPackTypeName(name: &String) -> Bool ~ {
+    return size(name.bytes) >= 2 && get(name.bytes, 0) = toByte(46) && get(name.bytes, 1) = toByte(46);
+};
+
+// A whole pack parameter (`..T`, `..R`), not an indexed element (`..T#0`, `..T@1`)
+fn isWholePackName(name: &String) -> Bool ~ {
+    if !isPackTypeName(name) { return false; };
+    for b in &name.bytes { if b = toByte(35) || b = toByte(64) { return false; }; };
+    return true;
+};
+struct StrPair<'a, 'b> { pub a: Str<'a>, pub b: Str<'b> };
+impl<'a, 'b> Eq for StrPair<'a, 'b> { };
+impl<'a, 'b> Hash for StrPair<'a, 'b> {
+    fn hash(self: &Self) -> Int
+        [{}]
+        [{
+            affirm return >= 0;
+            affirm return < 2147483647;
+            affirm return = hashCombine(Hash::hash(self.a), Hash::hash(self.b));
+        }]
+    {
+        return hashCombine(self.a.hash(), self.b.hash());
+    };
+    ghost fn hashEq(self: &Self, other: &Self) -> Int
+        [{ affirm self = other; }]
+        [{ affirm Hash::hash(self) = Hash::hash(other); }]
+    {
+        return 0;
+    };
+};
+impl<'a, 'b> Equivalent<(String, String)> for StrPair<'a, 'b> {
+    fn equivalent(self: &Self, key: &(String, String)) -> Bool [{}] [{}] {
+        return self.a.sameString(&key.0) && self.b.sameString(&key.1);
+    };
+};
+
+fn isPackTupleTy(st: &St, t: Int) -> Bool ~ {
+    r = tyRef(st, resolve(st, t));
+    if !(r is Option::Some) { return false; };
+    x = (r as Option::Some).value;
+    return (*x).kind = TyKind::Named && (*x).name.eqStr("$packtuple") && size(&(*x).args) = 1;
+};
+fn recordPackTupleNodeLo(st: St, nid: Int, lo: String) -> St ~ {
+    st.packTuples.nodeIds.push(nid);
+    st.packTuples.nodeLos.push(lo);
+    return st;
+};
+fn packTupleNodeLo(st: &St, nid: Int) -> String ~ {
+    i = size(st.packTuples.nodeIds) - 1;
+    while i >= 0 [{ affirm i < size(st.packTuples.nodeIds); }] shrinks i + 1 {
+        if get(st.packTuples.nodeIds, i) = nid && i < size(st.packTuples.nodeLos) { return clone(get(st.packTuples.nodeLos, i)); };
+        i = i - 1;
+    };
+    return String::new();
+};
+fn recordPackTupleVarLo(st: St, name: String, lo: String) -> St ~ {
+    st.packTuples.varNames.push(name);
+    st.packTuples.varLos.push(lo);
+    return st;
+};
+fn packTupleVarLo(st: &St, name: &String) -> String ~ {
+    i = size(st.packTuples.varNames) - 1;
+    while i >= 0 [{ affirm i < size(st.packTuples.varNames); }] shrinks i + 1 {
+        if (&get(st.packTuples.varNames, i)).eq(name) && i < size(st.packTuples.varLos) { return clone(get(st.packTuples.varLos, i)); };
+        i = i - 1;
+    };
+    return String::new();
+};
+fn emptyTE() -> TE ~ {
+    return TE { node: 0 - 1, types: [] };
+};
+fn emptyFnSig() -> FnSig ~ {
+    return FnSig { params: [], ptys: [], rty: 0 - 1, sizes: [], types: [], writes: [], froms: [] };
+};
+fn takeTE(st: &mut St) -> TE writes(st) ~ {
+    return mem::replace(&mut st.te, emptyTE());
+};
+fn takeTes(st: &mut St) -> List<TE> writes(st) ~ {
+    return mem::replace(&mut st.tes, []);
+};
+fn takeFnSig(st: &mut St) -> FnSig writes(st) ~ {
+    return mem::replace(&mut st.fnSig, emptyFnSig());
+};
+fn takeNames(st: &mut St) -> List<String> writes(st) ~ {
+    return mem::replace(&mut st.names, []);
+};
+fn takeTeTypes(st: &mut St) -> List<Int> writes(st) ~ {
+    return mem::replace(&mut st.te.types, []);
+};
+fn prependTE(first: TE, rest: List<TE>) -> List<TE> ~ {
+    rev = [];
+    cur = rest;
+    while size(&cur) > 0 [{}] ~ {
+        (cur2, item) = listPopValue(cur);
+        cur = cur2;
+        rev.push(item);
+    };
+    out = [first];
+    while size(&rev) > 0 [{}] ~ {
+        (rev2, item) = listPopValue(rev);
+        rev = rev2;
+        out.push(item);
+    };
+    return out;
+};
+fn takeBoundsOut(st: &mut St) -> List<BoundInfo> writes(st) ~ {
+    return mem::replace(&mut st.boundsRes.bounds, []);
+};
+fn takeProjEqsOut(st: &mut St) -> List<ProjEq> writes(st) ~ {
+    return mem::replace(&mut st.boundsRes.projEqs, []);
+};
+fn takeConstEqsOut(st: &mut St) -> List<ConstEq> writes(st) ~ {
+    return mem::replace(&mut st.boundsRes.constEqs, []);
+};
+fn truncateStringList(xs: &mut List<String>, keep: Int) -> Int writes(xs) ~ {
+    while size(xs) > keep && size(xs) > 0 [{ affirm size(*xs) >= 0; }] shrinks size(*xs) {
+        dPopSz = (*xs).pop();
+    };
+    return 0;
+};
+@noinline
+fn truncateSizeScope(st: &mut St, keep: Int) -> Int writes(st) ~ {
+    return truncateStringList(&mut st.sizeScope, keep);
+};
+@noinline
+fn pushSizeParams(st: &mut St, params: &List<String>) -> Int writes(st) ~ {
+    keep = size(&st.sizeScope);
+    for p in params {
+        if !isTypeName(p) && !isRegionParamName(p) && !isLifetimeParamName(p) && !isInterfaceParamName(p) && indexIn(&st.sizeScope, p) < 0 { st.sizeScope.push(clone(p)); };
+    };
+    return keep;
+};
+fn takeQuantBoundsOut(st: &mut St) -> List<QuantBoundInfo> writes(st) ~ {
+    return mem::replace(&mut st.defState.quantBoundsOut, []);
+};
+fn traitHasQuantSuper(st: &St, trName: &String) -> Bool ~ {
+    sIdx = st.traitSupers.lookupIndex(trName);
+    if sIdx < 0 { return false; };
+    sups = st.traitSupers.valueRefAt(sIdx);
+    for i in 0..size(sups) {
+        if i < size(sups) && size(&get(*sups, i).lts) > 0 { return true; };
+    };
+    return false;
+};
+fn validateQuantBinderListInScope(st: &St, lts: &List<String>) -> String ~ {
+    baseErr = validateQuantBinderList(lts);
+    if size(&baseErr.bytes) > 0 { return baseErr; };
+    for i in 0..size(lts) {
+        nm = &get(*lts, i);
+        if indexIn(&st.lifetimeScope, nm) >= 0 {
+            return catStrS("higher-ranked lifetime parameter shadows in-scope lifetime: ", clone(*nm));
+        };
+    };
+    return String::new();
+};
+fn validateQuantBinderList(lts: &List<String>) -> String ~ {
+    n = size(lts);
+    if n <= 0 { return String::fromStr("higher-ranked lifetime binder must declare at least one lifetime parameter"); };
+    for i in 0..n {
+        nm = &get(*lts, i);
+        if (*nm).eqStr("'static") { return String::fromStr("cannot declare 'static in a higher-ranked lifetime binder"); };
+        if (*nm).eqStr("'_") { return String::fromStr("cannot declare '_ in a higher-ranked lifetime binder"); };
+        if !isDeclaredLifetimeParamName(nm) {
+            return catStrS("higher-ranked lifetime parameter must start with a lowercase letter: ", clone(*nm));
+        };
+        for j in 0..i {
+            if get(*lts, j) = *nm {
+                return catStrS("duplicate lifetime parameter in higher-ranked binder: ", clone(*nm));
+            };
+        };
+    };
+    return String::new();
+};
+struct RequirementSet {
+    pub bounds: List<BoundInfo>,
+    pub projEqs: List<ProjEq>,
+    pub constEqs: List<ConstEq>,
+    pub quantBounds: List<QuantBoundInfo>,
+    pub whereNode: Int,
+};
+fn stateWhereHasOutlives(nodes: &List<AstNode>, whNode: Int) -> Bool ~ {
+    if whNode < 0 { return false; };
+    cur = whNode;
+    steps = size(nodes) + 1;
+    while steps > 0 && cur >= 0 && cur < size(nodes) [{ affirm steps >= 0; }] shrinks steps {
+        nd = &get(*nodes, cur);
+        if !(*nd is AstNode::WherePreds) { return false; };
+        match ((*nd) as AstNode::WherePreds).value {
+            AstWherePreds::End => { return false; },
+            AstWherePreds::Cons { head: pid, tail: next } => {
+                if pid >= 0 && pid < size(nodes) {
+                    pn = &get(*nodes, pid);
+                    if *pn is AstNode::WherePred {
+                        wp = ((*pn) as AstNode::WherePred).value;
+                        if wp is AstWherePred::LifetimeOutlives || wp is AstWherePred::TypeOutlives { return true; };
+                    };
+                };
+                cur = next;
+                steps = steps - 1;
+            },
+        };
+    };
+    return false;
+};
+fn hasAnyRequirements(bounds: &List<BoundInfo>, projEqs: &List<ProjEq>, quantBounds: &List<QuantBoundInfo>, hasOutlives: Bool) -> Bool ~ {
+    return size(bounds) > 0 || size(projEqs) > 0 || size(quantBounds) > 0 || hasOutlives;
+};
+fn requirementSetNonEmpty(nodes: &List<AstNode>, rs: &RequirementSet) -> Bool ~ {
+    return size(&(*rs).constEqs) > 0 || hasAnyRequirements(&(*rs).bounds, &(*rs).projEqs, &(*rs).quantBounds, stateWhereHasOutlives(nodes, (*rs).whereNode));
+};
+fn templateRequirementSet(tm: &Template) -> RequirementSet ~ {
+    return RequirementSet { bounds: clone((*tm).bounds), projEqs: clone((*tm).projEqs), constEqs: cloneConstEqs(&(*tm).constEqs), quantBounds: clone((*tm).quantBounds), whereNode: (*tm).whereNode };
+};
+fn genericRequirementSet(g: &Generic) -> RequirementSet ~ {
+    return RequirementSet { bounds: clone((*g).bounds), projEqs: clone((*g).projEqs), constEqs: [], quantBounds: clone((*g).quantBounds), whereNode: (*g).whereNode };
+};
+fn implRequirementSet<'a, 'b>(st: &St, key: &StrPair<'a, 'b>) -> RequirementSet ~ {
+    bIdx = st.implBounds.lookupIndex(key);
+    eIdx = st.implProjEqs.lookupIndex(key);
+    wIdx = st.implWhereNodes.lookupIndex(key);
+    bs = if bIdx >= 0 { clone(*st.implBounds.valueRefAt(bIdx)) } else { [] };
+    es = if eIdx >= 0 { clone(*st.implProjEqs.valueRefAt(eIdx)) } else { [] };
+    cIdx = st.defState.implConstEqs.lookupIndex(key);
+    cs = if cIdx >= 0 { cloneConstEqs(st.defState.implConstEqs.valueRefAt(cIdx)) } else { [] };
+    let qbs: List<QuantBoundInfo> = [];
+    if size(&st.defState.implQuantPool) > 0 {
+        qIdx = st.defState.implQuantIdx.lookupIndex(key);
+        if qIdx >= 0 {
+            slot = *st.defState.implQuantIdx.valueRefAt(qIdx);
+            if slot >= 0 && slot < size(&st.defState.implQuantPool) { qbs = clone(get(st.defState.implQuantPool, slot)); };
+        };
+    };
+    wn = if wIdx >= 0 { *st.implWhereNodes.valueRefAt(wIdx) } else { 0 - 1 };
+    return RequirementSet { bounds: bs, projEqs: es, constEqs: cs, quantBounds: qbs, whereNode: wn };
+};
+fn templateHasRequirements(tm: &Template) -> Bool ~ {
+    return size(&(*tm).constEqs) > 0 || hasAnyRequirements(&(*tm).bounds, &(*tm).projEqs, &(*tm).quantBounds, (*tm).whereNode >= 0);
+};
+fn setImplQuantBounds(st: &mut St, key: (String, String), qbs: List<QuantBoundInfo>) -> Int writes(st) ~ {
+    slot = size(&st.defState.implQuantPool);
+    st.defState.implQuantPool.push(qbs);
+    st.defState.implQuantIdx.insert(key, slot);
+    return slot;
+};
+fn implHasQuantBounds<'a, 'b>(st: &St, key: &StrPair<'a, 'b>) -> Bool ~ {
+    if size(&st.defState.implQuantPool) = 0 { return false; };
+    idx = st.defState.implQuantIdx.lookupIndex(key);
+    if idx < 0 { return false; };
+    slot = *st.defState.implQuantIdx.valueRefAt(idx);
+    return slot >= 0 && slot < size(&st.defState.implQuantPool) && size(&get(st.defState.implQuantPool, slot)) > 0;
+};
+fn implHasAnyRequirements<'a, 'b>(st: &St, key: &StrPair<'a, 'b>, bounds: &List<BoundInfo>, hasOutlives: Bool) -> Bool ~ {
+    if size(bounds) > 0 || hasOutlives { return true; };
+    pIdx = st.implProjEqs.lookupIndex(key);
+    if pIdx >= 0 && size(st.implProjEqs.valueRefAt(pIdx)) > 0 { return true; };
+    if st.defState.implConstEqs.lookupIndex(key) >= 0 { return true; };
+    return implHasQuantBounds(st, key);
+};
+fn pushUniqueName(out: &mut List<String>, nm: &String) -> Int writes(out) ~ {
+    if indexIn(out, nm) < 0 { out.push(clone(*nm)); };
+    return 0;
+};
+fn collectFreeDepsInTyGo(st: &St, t: Int, boundLts: &List<String>, boundSizes: &List<String>, boundRegs: &List<String>, boundTypes: &List<String>, sizesOut: &mut List<String>, typesOut: &mut List<String>, regionsOut: &mut List<String>, lifetimesOut: &mut List<String>, depth: Int) -> Bool writes(sizesOut, typesOut, regionsOut, lifetimesOut) ~ {
+    if t < 0 { return true; };
+    if depth <= 0 { return false; };
+    r = resolve(st, t);
+    xr = tyRef(st, r);
+    if !(xr is Option::Some) { return true; };
+    x = (xr as Option::Some).value;
+    k = (*x).kind;
+    if k = TyKind::SizeParam {
+        if indexIn(boundSizes, &(*x).name) < 0 { d = pushUniqueName(sizesOut, &(*x).name); };
+        return true;
+    };
+    if k = TyKind::Param {
+        if indexIn(boundTypes, &(*x).name) < 0 { d = pushUniqueName(typesOut, &(*x).name); };
+        return true;
+    };
+    if k = TyKind::IfaceParam {
+        ipKey = catStrS("^", clone((*x).name));
+        if indexIn(boundTypes, &ipKey) < 0 { d = pushUniqueName(typesOut, &ipKey); };
+        return true;
+    };
+    if k = TyKind::RegionParam {
+        if indexIn(boundRegs, &(*x).name) < 0 { d = pushUniqueName(regionsOut, &(*x).name); };
+        return true;
+    };
+    if k = TyKind::LifetimeParam {
+        if indexIn(boundLts, &(*x).name) < 0 { d = pushUniqueName(lifetimesOut, &(*x).name); };
+        return true;
+    };
+    if k = TyKind::Forall {
+        nextSizes = clone(*boundSizes);
+        nextRegs = clone(*boundRegs);
+        nextLts = clone(*boundLts);
+        nextTypes = clone(*boundTypes);
+        for s in &(*x).sizes {
+            if isLifetimeParamName(&s) { nextLts.push(clone(s)); }
+            else if isRegionParamName(&s) { nextRegs.push(regionParamBase(&s)); }
+            else { nextSizes.push(clone(s)); };
+        };
+        for tp in &(*x).types { nextTypes.push(clone(tp)); };
+        for i in 0..size(&(*x).args) {
+            if i < size(&(*x).args) {
+                if !collectFreeDepsInTyGo(st, get(&(*x).args, i), &nextLts, &nextSizes, &nextRegs, &nextTypes, sizesOut, typesOut, regionsOut, lifetimesOut, depth -| 1) { return false; };
+            };
+        };
+        return true;
+    };
+    for i in 0..size(&(*x).args) {
+        if i < size(&(*x).args) {
+            if !collectFreeDepsInTyGo(st, get(&(*x).args, i), boundLts, boundSizes, boundRegs, boundTypes, sizesOut, typesOut, regionsOut, lifetimesOut, depth -| 1) { return false; };
+        };
+    };
+    return true;
+};
+fn collectFreeDepsInQuantBound(st: &St, qb: &QuantBoundInfo, sizesOut: &mut List<String>, typesOut: &mut List<String>, regionsOut: &mut List<String>, lifetimesOut: &mut List<String>) -> Bool writes(sizesOut, typesOut, regionsOut, lifetimesOut) ~ {
+    let noS: List<String> = [];
+    let noR: List<String> = [];
+    let noT: List<String> = [];
+    if !collectFreeDepsInTyGo(st, (*qb).subjTy, &(*qb).lts, &noS, &noR, &noT, sizesOut, typesOut, regionsOut, lifetimesOut, 64) { return false; };
+    for i in 0..size(&(*qb).ts) {
+        if i < size(&(*qb).ts) {
+            if !collectFreeDepsInTyGo(st, get(&(*qb).ts, i), &(*qb).lts, &noS, &noR, &noT, sizesOut, typesOut, regionsOut, lifetimesOut, 64) { return false; };
+        };
+    };
+    for i in 0..size(&(*qb).projEqs) {
+        if i < size(&(*qb).projEqs) {
+            pe = &get((*qb).projEqs, i);
+            if !collectFreeDepsInTyGo(st, (*pe).lhs, &(*qb).lts, &noS, &noR, &noT, sizesOut, typesOut, regionsOut, lifetimesOut, 64) { return false; };
+            if !collectFreeDepsInTyGo(st, (*pe).rhs, &(*qb).lts, &noS, &noR, &noT, sizesOut, typesOut, regionsOut, lifetimesOut, 64) { return false; };
+        };
+    };
+    return true;
+};
+fn sameTyAlphaLtsGo(st: &St, a: Int, b: Int, ltsA: &List<String>, ltsB: &List<String>, depth: Int) -> Bool ~ {
+    if depth <= 0 { return false; };
+    ra = resolve(st, a);
+    rb = resolve(st, b);
+    xar = tyRef(st, ra);
+    xbr = tyRef(st, rb);
+    if !(xar is Option::Some) || !(xbr is Option::Some) { return ra = rb; };
+    xa = (xar as Option::Some).value;
+    xb = (xbr as Option::Some).value;
+    if (*xa).kind = TyKind::LifetimeParam && (*xb).kind = TyKind::LifetimeParam {
+        ia = indexIn(ltsA, &(*xa).name);
+        ib = indexIn(ltsB, &(*xb).name);
+        if ia >= 0 || ib >= 0 { return ia = ib; };
+        return (*xa).name = (*xb).name;
+    };
+    if (*xa).kind != (*xb).kind || (*xa).n != (*xb).n || (*xa).flag != (*xb).flag || (*xa).name != (*xb).name { return false; };
+    if (*xa).sizes != (*xb).sizes || (*xa).types != (*xb).types { return false; };
+    if (*xa).kind = TyKind::Forall {
+        let nextA: List<String> = [];
+        let nextB: List<String> = [];
+        for li in 0..size(ltsA) {
+            if li < size(ltsB) {
+                la = &get(*ltsA, li);
+                lb = &get(*ltsB, li);
+                nextA.push(if indexIn(&(*xa).sizes, la) >= 0 { String::new() } else { clone(*la) });
+                nextB.push(if indexIn(&(*xb).sizes, lb) >= 0 { String::new() } else { clone(*lb) });
+            };
+        };
+        naF = size(&(*xa).args);
+        nbF = size(&(*xb).args);
+        if naF != nbF { return false; };
+        for i in 0..naF {
+            if i < nbF && !sameTyAlphaLtsGo(st, get(&(*xa).args, i), get(&(*xb).args, i), &nextA, &nextB, depth -| 1) { return false; };
+        };
+        return true;
+    };
+    if (*xa).kind = TyKind::Ref || (*xa).kind = TyKind::MutRef {
+        na = size(&(*xa).args);
+        nb = size(&(*xb).args);
+        if na = 0 || nb = 0 { return na = nb; };
+        if !sameTyAlphaLtsGo(st, get(&(*xa).args, 0), get(&(*xb).args, 0), ltsA, ltsB, depth -| 1) { return false; };
+        hasLa = na >= 2;
+        hasLb = nb >= 2;
+        if hasLa && hasLb {
+            return sameTyAlphaLtsGo(st, get(&(*xa).args, 1), get(&(*xb).args, 1), ltsA, ltsB, depth -| 1);
+        };
+        if hasLa { return kindOf(st, resolve(st, get(&(*xa).args, 1))) = TyKind::LifetimeScoped; };
+        if hasLb { return kindOf(st, resolve(st, get(&(*xb).args, 1))) = TyKind::LifetimeScoped; };
+        return true;
+    };
+    na2 = size(&(*xa).args);
+    nb2 = size(&(*xb).args);
+    if na2 != nb2 { return false; };
+    for i in 0..na2 {
+        if i < nb2 && !sameTyAlphaLtsGo(st, get(&(*xa).args, i), get(&(*xb).args, i), ltsA, ltsB, depth -| 1) { return false; };
+    };
+    return true;
+};
+fn sameQuantBoundAlpha(st: &St, a: &QuantBoundInfo, b: &QuantBoundInfo) -> Bool ~ {
+    if size(&(*a).lts) != size(&(*b).lts) { return false; };
+    if (*a).n != (*b).n || (*a).fnKind != (*b).fnKind { return false; };
+    if size(&(*a).ts) != size(&(*b).ts) { return false; };
+    if size(&(*a).projEqs) != size(&(*b).projEqs) { return false; };
+    if !sameTyAlphaLtsGo(st, (*a).subjTy, (*b).subjTy, &(*a).lts, &(*b).lts, 64) { return false; };
+    for i in 0..size(&(*a).ts) {
+        if i < size(&(*b).ts) && !sameTyAlphaLtsGo(st, get(&(*a).ts, i), get(&(*b).ts, i), &(*a).lts, &(*b).lts, 64) { return false; };
+    };
+    for i in 0..size(&(*a).projEqs) {
+        if i < size(&(*b).projEqs) {
+            pa = &get((*a).projEqs, i);
+            pb = &get((*b).projEqs, i);
+            if !sameTyAlphaLtsGo(st, (*pa).lhs, (*pb).lhs, &(*a).lts, &(*b).lts, 64) { return false; };
+            if !sameTyAlphaLtsGo(st, (*pa).rhs, (*pb).rhs, &(*a).lts, &(*b).lts, 64) { return false; };
+        };
+    };
+    return true;
+};
+fn failIn(st: &mut St, msg: String) -> Int writes(st) ~ {
+    if st.status != StatusOk { return 0; };
+    st.status = StatusRefused; st.msg = msg;
+    return 0;
+};
+fn typeErrorIn(st: &mut St, what: String) -> Int writes(st) ~ {
+    return failIn(st, "Type error: ".concatString(what));
+};
+// A normalization error that no other impl candidate can repair (a depth limit, a cycle, a broken rule in an impl's
+// associated type): tryNormalizeInState keeps it instead of reading it as a candidate that does not match.
+fn normFatalIn(st: &mut St, what: String) -> Int writes(st) ~ {
+    if st.status != StatusOk { return 0; };
+    st.normFatal = true;
+    return typeErrorIn(st, what);
+};
+// After a speculative normalization (impl selection) that failed: a fatal error stays and true is returned, while a
+// candidate miss is rolled back. The caller clears `normFatal` before normalizing, so a stale flag is never read.
+fn keepFatalNormIn(st: &mut St) -> Bool writes(st) ~ {
+    if st.normFatal { return true; };
+    st.status = StatusOk;
+    emptyM = String::new();
+    st.msg = emptyM;
+    return false;
+};
+fn fail(st: St, msg: String) -> St ~ {
+    dF = failIn(&mut st, msg);
+    return st;
+};
+fn notModelledIn(st: &mut St, what: String) -> Int writes(st) ~ {
+    if st.status != StatusOk { return 0; };
+    st.status = StatusUnmodelled; st.msg = what;
+    return 0;
+};
+fn notModelled(st: St, what: String) -> St ~ {
+    dNm = notModelledIn(&mut st, what);
+    return st;
+};
+fn typeError(st: St, what: String) -> St ~ {
+    return fail(st, "Type error: ".concatString(what));
+};
+@noinline
+fn typeErrorStr(st: St, msg: Str<'_>) -> St ~ { return typeError(st, msg.toString()); };
+@noinline
+fn cat3S<'a>(a: &String, mid: Str<'a>, b: &String) -> String [{}] [{}] { return catStrings(catSStr(a, mid), b); };
+@noinline
+fn typeError3S<'a>(st: St, a: &String, mid: Str<'a>, b: &String) -> St ~ { return typeError(st, cat3S(a, mid, b)); };
+@noinline
+fn typeErrorStrS<'a>(st: St, a: Str<'a>, b: &String) -> St ~ { return typeError(st, catStrS(a, b)); };
+@noinline
+fn typeErrorSStr<'a>(st: St, a: &String, b: Str<'a>) -> St ~ { return typeError(st, catSStr(a, b)); };
+@noinline
+fn typeErrorCat(st: St, a: &String, b: &String) -> St ~ { return typeError(st, catStrings(a, b)); };
+
+enum TraitLookup { NotFound, Found { name: String }, Ambiguous };
+impl Clone for TraitLookup { };
+fn traitLookupMerge(cur: TraitLookup, next: TraitLookup) -> TraitLookup ~ {
+    if cur is TraitLookup::Ambiguous || next is TraitLookup::Ambiguous { return TraitLookup::Ambiguous; };
+    if cur is TraitLookup::NotFound { return next; };
+    if next is TraitLookup::NotFound { return cur; };
+    if cur is TraitLookup::Found && next is TraitLookup::Found {
+        cName = (cur as TraitLookup::Found).name;
+        nName = (next as TraitLookup::Found).name;
+        if cName = nName { return TraitLookup::Found { name: cName }; };
+    };
+    return TraitLookup::Ambiguous;
+};
+
+enum OwnerKeyKind { Concrete, Param { name: String }, Proj { inner: String } };
+impl Clone for OwnerKeyKind { };
+fn isProjOwnerKey(key: &String) -> Bool [{}] [{}] { return key.startsWith("$proj "); };
+fn isParamOwnerKey(key: &String) -> Bool [{}] [{}] { return key.startsWith("$param "); };
+fn isSyntheticOwnerKey(key: &String) -> Bool [{}] [{}] { return isParamOwnerKey(key) || isProjOwnerKey(key); };
+fn classifyOwnerKey(key: &String) -> OwnerKeyKind ~ {
+    n = size(&key.bytes);
+    if n > 7 && key.startsWith("$param ") { return OwnerKeyKind::Param { name: key.slice(7, n) }; };
+    if n > 6 && key.startsWith("$proj ") { return OwnerKeyKind::Proj { inner: key.slice(6, n) }; };
+    return OwnerKeyKind::Concrete;
+};
+
+// What a bound of the type parameter p is an impl for while a body is checked against its bounds: a name no program
+// writes, so that no type or function of the program is taken for one of the bound's
+fn parameterOwner(p: &String) -> String ~ { return catStrS("$param ", clone(p)); };
+
+// The type parameter that parameterOwner made the owner for, or ""
+fn ownedParameter(owner: &String) -> Str from owner ~ {
+    if size(&owner.bytes) <= 7 || !isParamOwnerKey(owner) { return ""; };
+    return owner.sub(7, size(&owner.bytes));
+};
+fn withTy(st: St, t: Int) -> St ~ {
+    if st.ty = t { return st; };
+    st.ty = t;
+    return st;
+};
+fn noTy() -> Ty ~ {
+    return Ty { kind: TyKind::Invalid, name: String::new(), args: [], n: 0, flag: false, sizes: [], types: [] };
+};
+fn tyAt(st: &St, t: Int) -> Ty ~ {
+    if t < 0 || t >= size(st.tys) { return noTy(); };
+    return clone(get(st.tys, t));
+};
+fn tyRef(st: &St, t: Int) -> Option<&Ty> from st ~ {
+    if t < 0 || t >= size(&st.tys) { return Option::None; };
+    return Option::Some { value: &get(st.tys, t) };
+};
+fn kindOf(st: &St, t: Int) -> TyKind ~ {
+    if t < 0 || t >= size(&st.tys) { return TyKind::Invalid; };
+    return (*(&get(st.tys, t))).kind;
+};
+fn nameOf(st: &St, t: Int) -> String ~ {
+    if t < 0 || t >= size(&st.tys) { return String::new(); };
+    return clone((*(&get(st.tys, t))).name);
+};
+fn tyNameStr(st: &St, t: Int) -> Str from st ~ {
+    if t < 0 || t >= size(&st.tys) { return ""; };
+    return get(st.tys, t).name.asStr();
+};
+fn argsLen(st: &St, t: Int) -> Int
+    [{}]
+    [{ affirm return >= 0; affirm return <= 281474976710656; }]
+{
+    if t < 0 || t >= size(&st.tys) { return 0; };
+    tr = &get(st.tys, t);
+    return size(&(*tr).args);
+};
+fn flagOf(st: &St, t: Int) -> Bool ~ {
+    if t < 0 || t >= size(&st.tys) { return false; };
+    return (*(&get(st.tys, t))).flag;
+};
+
+// The i-th of a list of nodes, -1 when there is none (tyAt and the readers of nodes take -1 for "nothing")
+fn nth(xs: &List<Int>, i: Int) -> Int ~ {
+    if i < 0 || i >= size(xs) { return 0 - 1; };
+    return get(xs, i);
+};
+fn builtinValueAt(st: &St, i: Int) -> Int ~ {
+    if i < 0 || i >= size(st.builtinValues) { return 0 - 1; };
+    return get(st.builtinValues, i);
+};
+fn teHeadAt(xs: &List<TE>, i: Int) -> Int ~ {
+    if i < 0 || i >= size(xs) { return 0 - 1; };
+    return teHead(&get(xs, i));
+};
+
+// What holdsGhost and holdsRef found no longer holds once a type, its constructors, a linear type or a drop is declared
+fn typesChanged(st: St) -> St ~ { stu1 = HashMap::new(); st.ghostCache = stu1; stu2 = HashMap::new(); st.refCache = stu2; stu2r = HashMap::new(); st.refWfGenCache = stu2r; stu3 = HashMap::new(); st.storeCache = stu3; return st; };
+fn firstText(xs: &List<String>) -> String ~ {
+    if size(xs) = 0 { return String::new(); };
+    return clone(get(xs, 0));
+};
+fn argAt(st: &St, t: Int, i: Int) -> Int ~ {
+    if t < 0 || t >= size(&st.tys) { return 0 - 1; };
+    tyRef = &get(st.tys, t);
+    if i < 0 || i >= size(&(*tyRef).args) { return 0 - 1; };
+    return get(&(*tyRef).args, i);
+};
+fn numberOf(st: &St, t: Int) -> Int ~ {
+    if t < 0 || t >= size(&st.tys) { return 0; };
+    return (*(&get(st.tys, t))).n;
+};
+fn addTy(st: St, t: Ty) -> St ~ {
+    id = size(st.tys);
+    st.tys.push(t); st.ty = id;
+    return st;
+};
+fn addTyIn(st: &mut St, t: Ty) -> Int ~ {
+    id = size(&st.tys);
+    st.tys.push(t);
+    st.ty = id;
+    return id;
+};
+fn initialSingletons() -> List<Ty> ~ {
+    return [
+        Ty { kind: TyKind::Int, name: String::new(), args: [], n: 0, flag: false, sizes: [], types: [] },
+        Ty { kind: TyKind::Bool, name: String::new(), args: [], n: 0, flag: false, sizes: [], types: [] },
+        Ty { kind: TyKind::Byte, name: String::new(), args: [], n: 0, flag: false, sizes: [], types: [] },
+        Ty { kind: TyKind::ValueError, name: String::new(), args: [], n: 0, flag: false, sizes: [], types: [] },
+        Ty { kind: TyKind::LifetimeScoped, name: String::fromStr("'_"), args: [], n: 0, flag: false, sizes: [], types: [] },
+        Ty { kind: TyKind::LifetimeStatic, name: String::fromStr("'static"), args: [], n: 0, flag: false, sizes: [], types: [] },
+        Ty { kind: TyKind::RegionSystem, name: String::fromStr("System"), args: [], n: 0, flag: false, sizes: [], types: [] },
+    ];
+};
+fn simpleTyIn(st: &mut St, kind: TyKind) -> Int writes(st) ~ {
+    if size(&st.tys) >= 7 {
+        if kind = TyKind::Int { st.ty = 0; return 0; };
+        if kind = TyKind::Bool { st.ty = 1; return 1; };
+        if kind = TyKind::Byte { st.ty = 2; return 2; };
+        if kind = TyKind::ValueError { st.ty = 3; return 3; };
+    };
+    return addTyIn(st, Ty { kind: kind, name: String::new(), args: [], n: 0, flag: false, sizes: [], types: [] });
+};
+fn wrapTyIn(st: &mut St, kind: TyKind, inner: Int) -> Int writes(st) ~ {
+    return addTyIn(st, Ty { kind: kind, name: String::new(), args: [inner], n: 0, flag: false, sizes: [], types: [] });
+};
+fn namedTyIn(st: &mut St, base: String, args: List<Int>) -> Int writes(st) ~ {
+    return addTyIn(st, Ty { kind: TyKind::Named, name: base, args: args, n: 0, flag: false, sizes: [], types: [] });
+};
+fn tupleTyIn(st: &mut St, elems: List<Int>) -> Int writes(st) ~ {
+    return addTyIn(st, Ty { kind: TyKind::Tuple, name: String::new(), args: elems, n: 0, flag: false, sizes: [], types: [] });
+};
+fn simpleTy(st: St, kind: TyKind) -> St ~ {
+    dAt9 = simpleTyIn(&mut st, kind);
+    return st;
+};
+fn wrapTy(st: St, kind: TyKind, inner: Int) -> St ~ {
+    dAt9 = wrapTyIn(&mut st, kind, inner);
+    return st;
+};
+fn namedTy(st: St, base: String, args: List<Int>) -> St ~ {
+    dAt9 = namedTyIn(&mut st, base, args);
+    return st;
+};
+fn tupleTy(st: St, elems: List<Int>) -> St ~ {
+    dAt9 = tupleTyIn(&mut st, elems);
+    return st;
+};
+fn protocolStr<'a>(st: &St, role: Str<'a>) -> Str from st ~ {
+    idx = st.wireProtocols.lookupIndex(&role);
+    if idx >= 0 {
+        providers = st.wireProtocols.valueRefAt(idx);
+        if size(providers) = 1 { return get(providers, 0).asStr(); };
+    };
+    return "";
+};
+fn protocolName<'a>(st: &St, role: Str<'a>) -> String ~ {
+    p5i29 = st.wireProtocols.lookupIndex(&role);
+    if p5i29 >= 0 {
+        providers = st.wireProtocols.valueRefAt(p5i29);
+        if size(providers) = 1 { return clone(get(providers, 0)); };
+    };
+    return String::new();
+};
+fn isProtocolName<'a>(st: &St, role: Str<'a>, name: &String) -> Bool ~ {
+    p5i30 = st.wireProtocols.lookupIndex(&role);
+    if p5i30 >= 0 {
+        providers = st.wireProtocols.valueRefAt(p5i30);
+        if size(providers) = 1 { return name = get(providers, 0); };
+    };
+    return false;
+};
+fn protocolIs<'a>(st: &St, role: Str<'a>, provider: &String) -> Bool ~ {
+    return isProtocolName(st, role, provider);
+};
+fn isModelSliceStruct(st: &St, name: &String) -> Bool ~ {
+    daIdx = st.declAttrs.lookupIndex(name);
+    if daIdx >= 0 {
+        attrs = st.declAttrs.valueRefAt(daIdx);
+        for i in 0..size(attrs) {
+            if i < size(attrs) {
+                a = &get(*attrs, i);
+                if (*a).name.eqStr("model") && (*a).argKind != 0 {
+                    mk = modelKindFromWord(&(*a).arg);
+                    if mk is Option::Some && (mk as Option::Some).value = ModelKind::Slice { return true; };
+                };
+            };
+        };
+    };
+    diIdx = st.defState.importedDefs.lookupIndex(name);
+    if diIdx >= 0 {
+        de = st.defState.importedDefs.valueRefAt(diIdx);
+        ma = mirModelAttr(&(*de).attrs);
+        mk = modelKindFromWord(&ma);
+        if mk is Option::Some && (mk as Option::Some).value = ModelKind::Slice { return true; };
+    };
+    return false;
+};
+fn modelSliceName(st: &St) -> String ~ {
+    for ai in 0..st.declAttrs.size() {
+        e = st.declAttrs.entryRef(ai);
+        attrs = &(*e).value;
+        for i in 0..size(attrs) {
+            if i < size(attrs) {
+                a = &get(*attrs, i);
+                if (*a).name.eqStr("model") && (*a).argKind != 0 {
+                    mk = modelKindFromWord(&(*a).arg);
+                    if mk is Option::Some && (mk as Option::Some).value = ModelKind::Slice {
+                        return clone((*e).key);
+                    };
+                };
+            };
+        };
+    };
+    for di in 0..st.defState.importedDefs.size() {
+        e = st.defState.importedDefs.entryRef(di);
+        ma = mirModelAttr(&(*e).value.attrs);
+        mk = modelKindFromWord(&ma);
+        if mk is Option::Some && (mk as Option::Some).value = ModelKind::Slice {
+            return clone((*e).key);
+        };
+    };
+    return String::new();
+};
+struct StorageShape { pub ok: Bool, pub isList: Bool, pub isBox: Bool, pub elem: Int, pub hasRegion: Bool, pub region: Int };
+impl Clone for StorageShape { };
+fn noStorageShape() -> StorageShape ~ {
+    return StorageShape { ok: false, isList: false, isBox: false, elem: 0 - 1, hasRegion: false, region: 0 - 1 };
+};
+fn storageShape(st: &St, t: Int) -> StorageShape ~ {
+    r = resolve(st, t);
+    if r < 0 || r >= size(&st.tys) { return noStorageShape(); };
+    x = &get(st.tys, r);
+    if (*x).kind != TyKind::Named { return noStorageShape(); };
+    isL = isProtocolName(st, "List", &(*x).name);
+    isB = !isL && isProtocolName(st, "Box", &(*x).name);
+    if !isL && !isB { return noStorageShape(); };
+    n = size(&(*x).args);
+    if n < 1 || n > 2 { return noStorageShape(); };
+    e = get(&(*x).args, 0);
+    if isSize(st, e) || isRegion(st, e) || isLifetime(st, e) { return noStorageShape(); };
+    if n = 2 {
+        rg = get(&(*x).args, 1);
+        if !isRegion(st, rg) { return noStorageShape(); };
+        return StorageShape { ok: true, isList: isL, isBox: isB, elem: e, hasRegion: true, region: rg };
+    };
+    return StorageShape { ok: true, isList: isL, isBox: isB, elem: e, hasRegion: false, region: 0 - 1 };
+};
+fn isStorageTy(st: &St, t: Int) -> Bool ~ {
+    return storageShape(st, t).ok;
+};
+fn isListTy(st: &St, t: Int) -> Bool ~ {
+    return storageShape(st, t).isList;
+};
+fn isBoxTy(st: &St, t: Int) -> Bool ~ {
+    return storageShape(st, t).isBox;
+};
+fn shortTypeName(name: &String) -> String ~ {
+    n = size(&name.bytes);
+    last = 0 - 1;
+    for i in 0..n {
+        if get(&name.bytes, i) = toByte(36) { last = i; };
+    };
+    if last >= 0 && last < n - 1 { return name.slice(last + 1, n); };
+    return clone(name);
+};
+fn genericHasTrailingRegion(st: &St, base: &String) -> Bool ~ {
+    gIdx = st.generics.lookupIndex(base);
+    if gIdx < 0 { return false; };
+    g = st.generics.valueRefAt(gIdx);
+    n = size(&(*g).params);
+    return n > 0 && isRegionParamName(&get((*g).params, n - 1));
+};
+fn listTyIn(st: St, elem: Int, reg: Int) -> St ~ {
+    provider = protocolName(&st, "List");
+    if size(provider.bytes) = 0 { return typeError(st, String::fromStr("List syntax requires its checked provider")); };
+    if genericHasTrailingRegion(&st, &provider) { return namedTy(st, provider, [elem, reg]); };
+    return namedTy(st, provider, [elem]);
+};
+fn boxTyIn(st: St, inner: Int, reg: Int) -> St ~ {
+    provider = protocolName(&st, "Box");
+    if size(provider.bytes) = 0 { return typeError(st, String::fromStr("Box syntax requires its checked provider")); };
+    if genericHasTrailingRegion(&st, &provider) { return namedTy(st, provider, [inner, reg]); };
+    return namedTy(st, provider, [inner]);
+};
+fn listTyMut(st: &mut St, elem: Int) -> Int writes(st) ~ {
+    provider = protocolName(st, "List");
+    if size(provider.bytes) = 0 { dE = typeErrorIn(st, String::fromStr("List syntax requires its checked provider")); return st.ty; };
+    if genericHasTrailingRegion(st, &provider) {
+        reg = activeContextRegionIn(st);
+        return namedTyIn(st, provider, [elem, reg]);
+    };
+    return namedTyIn(st, provider, [elem]);
+};
+fn listTy(st: St, elem: Int) -> St ~ {
+    dAt = listTyMut(&mut st, elem);
+    return st;
+};
+fn boxTy(st: St, inner: Int) -> St ~ {
+    provider = protocolName(&st, "Box");
+    if size(provider.bytes) = 0 { return typeError(st, String::fromStr("Box syntax requires its checked provider")); };
+    if genericHasTrailingRegion(&st, &provider) {
+        reg = activeContextRegionIn(&mut st);
+        return namedTy(st, provider, [inner, reg]);
+    };
+    return namedTy(st, provider, [inner]);
+};
+fn rawCellTyIn(st: &mut St, inner: Int) -> Int writes(st) ~ {
+    provider = protocolName(st, "RawCell");
+    if size(provider.bytes) = 0 { dE = typeErrorIn(st, String::fromStr("RawCell operations require a @lang(\"raw_cell\") struct (import std::cell)")); return st.ty; };
+    return namedTyIn(st, provider, [inner]);
+};
+fn cellPermTyIn(st: &mut St, inner: Int) -> Int writes(st) ~ {
+    provider = protocolName(st, "CellPerm");
+    if size(provider.bytes) = 0 { dE = typeErrorIn(st, String::fromStr("CellPerm operations require a @lang(\"cell_perm\") struct (import std::cell)")); return st.ty; };
+    return namedTyIn(st, provider, [inner]);
+};
+fn fnTyIn(st: &mut St, params: List<Int>, ret: Int) -> Int writes(st) ~ {
+    return fnTyWithContractIn(st, params, ret, String::new());
+};
+fn fnTyWithContractIn(st: &mut St, params: List<Int>, ret: Int, suffix: String) -> Int writes(st) ~ {
+    p4t0 = params; p4t0.push(ret);
+    return addTyIn(st, Ty { kind: TyKind::Fn, name: suffix, args: p4t0, n: 0, flag: false, sizes: [], types: [] });
+};
+fn dynSharedWitnessTyIn(st: &mut St, lt: Int, vtable: Int) -> Int writes(st) ~ {
+    provider = protocolName(st, "DynSharedWitness");
+    if size(provider.bytes) = 0 { dE = typeErrorIn(st, String::fromStr("dyn shared witness operations require a @lang(\"dyn_shared_witness\") ghost struct")); return st.ty; };
+    return namedTyIn(st, provider, [lt, vtable]);
+};
+fn dynExclusiveWitnessTyIn(st: &mut St, lt: Int, vtable: Int) -> Int writes(st) ~ {
+    nm = protocolName(st, "DynExclusiveWitness");
+    return addTyIn(st, Ty { kind: TyKind::Named, name: nm, args: [lt, vtable], n: 0, flag: false, sizes: [], types: [] });
+};
+fn dynOwnedWitnessTyIn(st: &mut St, vtable: Int) -> Int writes(st) ~ {
+    provider = protocolName(st, "DynOwnedWitness");
+    if size(provider.bytes) = 0 { dE = typeErrorIn(st, String::fromStr("dyn owned witness operations require a @lang(\"dyn_owned_witness\") ghost linear struct")); return st.ty; };
+    return namedTyIn(st, provider, [vtable]);
+};
+fn dynExclusiveWitnessTy(st: St, lt: Int, vtable: Int) -> St ~ {
+    provider = protocolName(&st, "DynExclusiveWitness");
+    if size(provider.bytes) = 0 { return typeError(st, String::fromStr("dyn exclusive witness operations require a @lang(\"dyn_exclusive_witness\") ghost struct")); };
+    return namedTy(st, provider, [lt, vtable]);
+};
+fn dynOwnedWitnessTy(st: St, vtable: Int) -> St ~ {
+    provider = protocolName(&st, "DynOwnedWitness");
+    if size(provider.bytes) = 0 { return typeError(st, String::fromStr("dyn owned witness operations require a @lang(\"dyn_owned_witness\") ghost linear struct")); };
+    return namedTy(st, provider, [vtable]);
+};
+fn fnTy(st: St, params: List<Int>, ret: Int) -> St ~ {
+    dAt = fnTyIn(&mut st, params, ret);
+    return st;
+};
+fn fnContractSuffix(c: &FnContract) -> String ~ {
+    out = String::new();
+    d0 = out.pushByte(toByte(32));
+    d1 = pushIntDigits(&mut out, size(c.names));
+    for name in &c.names {
+        d2 = out.pushByte(toByte(32));
+        d3 = pushQuotedBytes(&mut out, name);
+    };
+    d4 = pushFnClauseTokens(&mut out, &c.requires);
+    d5 = pushFnClauseTokens(&mut out, &c.ensures);
+    return out;
+};
+fn pushFnClauseTokens(out: &mut String, clauses: &List<List<Token>>) -> Int writes(out) ~ {
+    d0 = out.pushByte(toByte(32));
+    d1 = pushIntDigits(out, size(clauses));
+    for clause in clauses {
+        d2 = out.pushByte(toByte(32));
+        d3 = pushIntDigits(out, size(clause));
+        for token in clause {
+            if token.quoted {
+                d4 = out.pushStrView(" q ");
+                d5 = pushQuotedBytes(out, &token.text);
+            } else {
+                d4 = out.pushStrView(" w ");
+                d5 = out.pushStr(&token.text);
+            };
+        };
+    };
+    return 0;
+};
+fn arrayTyIn(st: &mut St, elem: Int, sz: Int) -> Int writes(st) ~ {
+    return addTyIn(st, Ty { kind: TyKind::Array, name: String::new(), args: [elem, sz], n: 0, flag: false, sizes: [], types: [] });
+};
+fn arrayTy(st: St, elem: Int, sz: Int) -> St ~ {
+    dAt9 = arrayTyIn(&mut st, elem, sz);
+    return st;
+};
+fn wordTyIn(st: &mut St, k: WordKind) -> Int writes(st) ~ {
+    return addTyIn(st, Ty { kind: TyKind::Word, name: wordKindName(k).toString(), args: [], n: wordKindTag(k), flag: wordKindSigned(k), sizes: [], types: [] });
+};
+fn wordTy(st: St, k: WordKind) -> St ~ {
+    dAt9 = wordTyIn(&mut st, k);
+    return st;
+};
+fn wordKindOfTy(x: &Ty) -> WordKind ~ {
+    wk = wordKindFromTag(x.n);
+    if wk is Option::Some { return (wk as Option::Some).value; };
+    return WordKind::I8;
+};
+fn intKindOfTy(x: &Ty) -> Option<IntKind> ~ {
+    if x.kind = TyKind::Int { return Option::Some { value: IntKind::I64 }; };
+    if x.kind = TyKind::Byte { return Option::Some { value: IntKind::U8 }; };
+    if x.kind = TyKind::Word { return Option::Some { value: wordKindToIntKind(wordKindOfTy(x)) }; };
+    return Option::None;
+};
+fn intKindTy(st: St, k: IntKind) -> St ~ {
+    match k {
+        IntKind::I64 => { dIk = simpleTyIn(&mut st, TyKind::Int); return st; },
+        IntKind::U8 => { dIk = simpleTyIn(&mut st, TyKind::Byte); return st; },
+        IntKind::I8 => { dIk = wordTyIn(&mut st, WordKind::I8); return st; },
+        IntKind::I16 => { dIk = wordTyIn(&mut st, WordKind::I16); return st; },
+        IntKind::I32 => { dIk = wordTyIn(&mut st, WordKind::I32); return st; },
+        IntKind::I128 => { dIk = wordTyIn(&mut st, WordKind::I128); return st; },
+        IntKind::ISize => { dIk = wordTyIn(&mut st, WordKind::ISize); return st; },
+        IntKind::U16 => { dIk = wordTyIn(&mut st, WordKind::U16); return st; },
+        IntKind::U32 => { dIk = wordTyIn(&mut st, WordKind::U32); return st; },
+        IntKind::U64 => { dIk = wordTyIn(&mut st, WordKind::U64); return st; },
+        IntKind::U128 => { dIk = wordTyIn(&mut st, WordKind::U128); return st; },
+        IntKind::USize => { dIk = wordTyIn(&mut st, WordKind::USize); return st; },
+    };
+};
+fn wordNameOfTy(x: &Ty) -> String ~ {
+    return wordKindName(wordKindOfTy(x)).toString();
+};
+fn floatTyIn(st: &mut St, k: FloatKind) -> Int writes(st) ~ {
+    return addTyIn(st, Ty { kind: TyKind::Float, name: floatKindName(k).toString(), args: [], n: floatKindTag(k), flag: floatKindIsRaw(k), sizes: [], types: [] });
+};
+fn floatTy(st: St, k: FloatKind) -> St ~ {
+    dAt9 = floatTyIn(&mut st, k);
+    return st;
+};
+fn floatKindOfTy(x: &Ty) -> Option<FloatKind> ~ {
+    if x.kind = TyKind::Float { return floatKindFromTag(x.n); };
+    return Option::None;
+};
+fn floatNameOfTy(x: &Ty) -> String ~ {
+    fk = floatKindOfTy(x);
+    if fk is Option::Some { return floatKindName((fk as Option::Some).value).toString(); };
+    return String::fromStr("F64");
+};
+fn isFloatTypeName(name: &String) -> Bool ~ {
+    return floatKindFromName(name) is Option::Some;
+};
+fn floatTyOfName(st: St, name: &String) -> St ~ {
+    fk = floatKindFromName(name);
+    if fk is Option::Some { return floatTy(st, (fk as Option::Some).value); };
+    return typeError(st, catStrS("unknown floating-point type: ", clone(name)));
+};
+fn sizeConstIn(st: &mut St, n: Int) -> Int writes(st) ~ {
+    if n > 281474976710656 {
+        return failIn(st, String::fromStr("Type error: array size exceeds the maximum sequence length (281474976710656)"));
+    };
+    return addTyIn(st, Ty { kind: TyKind::SizeConst, name: String::new(), args: [], n: n, flag: false, sizes: [], types: [] });
+};
+fn sizeConst(st: St, n: Int) -> St ~ {
+    dAt9 = sizeConstIn(&mut st, n);
+    return st;
+};
+
+fn stubTraitParameter(st: &St, name: &String) -> Bool ~ {
+    if !st.inTrait || (*name).eqStr("Self") { return false; };
+    // A method parameter can have its own where bound, independent of the trait's parameters.
+    idx = st.traitParams.lookupIndex(&st.currentTrait);
+    if idx >= 0 && indexIn(st.traitParams.valueRefAt(idx), name) < 0 {
+        for b in &st.activeBounds { if b.p = *name { return false; }; };
+    };
+    return true;
+};
+fn freshVar(st: St) -> St ~ {
+    n = st.next;
+    stu4 = n +| 1; st.next = stu4;
+    dAt9 = addTyIn(&mut st, Ty { kind: TyKind::Var, name: String::new(), args: [], n: n, flag: false, sizes: [], types: [] });
+    return st;
+};
+fn freshSize(st: St) -> St ~ {
+    n = st.next;
+    stu5 = n +| 1; st.next = stu5;
+    dAt9 = addTyIn(&mut st, Ty { kind: TyKind::SizeVar, name: String::new(), args: [], n: n, flag: false, sizes: [], types: [] });
+    return st;
+};
+fn isSize(st: &St, t: Int) -> Bool ~ {
+    return isSizeKind(kindOf(st, t));
+};
+fn isSizeArgument(st: &St, t: Int) -> Bool ~ {
+    return isSize(st, t) || kindOf(st, t) = TyKind::SizeAssoc;
+};
+fn isRegion(st: &St, t: Int) -> Bool ~ {
+    return isRegionKind(kindOf(st, t));
+};
+fn isLifetime(st: &St, t: Int) -> Bool ~ {
+    return isLifetimeKind(kindOf(st, t));
+};
+fn isInterface(st: &St, t: Int) -> Bool ~ {
+    return isInterfaceKind(kindOf(st, t));
+};
+fn iParamIn(st: &mut St, name: String) -> Int writes(st) ~ {
+    return addTyIn(st, Ty { kind: TyKind::IfaceParam, name: name, args: [], n: 0, flag: false, sizes: [], types: [] });
+};
+fn iParam(st: St, name: String) -> St ~ {
+    dAt9 = iParamIn(&mut st, name);
+    return st;
+};
+fn iTraitIn(st: &mut St, name: String, traitArgs: List<Int>, eqNames: List<String>, eqTypes: List<Int>) -> Int writes(st) ~ {
+    allArgs = [];
+    for a in &traitArgs { allArgs.push(a); };
+    for e in &eqTypes { allArgs.push(e); };
+    return addTyIn(st, Ty { kind: TyKind::IfaceTrait, name: name, args: allArgs, n: size(&traitArgs), flag: false, sizes: [], types: eqNames });
+};
+fn iTrait(st: St, name: String, traitArgs: List<Int>, eqNames: List<String>, eqTypes: List<Int>) -> St ~ {
+    dAt9 = iTraitIn(&mut st, name, traitArgs, eqNames, eqTypes);
+    return st;
+};
+fn freshInterface(st: St) -> St ~ {
+    n = st.next;
+    stu6 = n +| 1; st.next = stu6;
+    dAt9 = addTyIn(&mut st, Ty { kind: TyKind::IfaceVar, name: String::new(), args: [], n: n, flag: false, sizes: [], types: [] });
+    return st;
+};
+fn interfaceText(st: &St, t: Int, deep: Bool) -> String ~ {
+    r = if deep { resolve(st, t) } else { t };
+    x = tyAt(st, r);
+    if x.kind = TyKind::IfaceParam { return clone(x.name); };
+    if x.kind = TyKind::IfaceVar { return catStrS("?i", intText(x.n)); };
+    if x.kind = TyKind::IfaceTrait {
+        na = if x.n > 0 { x.n } else { 0 };
+        if na > size(&x.args) { na = size(&x.args); };
+        ne = size(&x.types);
+        if na <= 0 && ne <= 0 { return clone(x.name); };
+        out = clone(x.name);
+        d0 = out.pushByte(toByte(60));
+        em = 0;
+        for i in 0..na {
+            if i < size(&x.args) {
+                if em > 0 { d1 = out.pushStrView(", "); };
+                argStr = render(st, get(&x.args, i));
+                d2 = out.pushStr(&argStr);
+                em = em +| 1;
+            };
+        };
+        for j in 0..ne {
+            if na + j < size(&x.args) {
+                if em > 0 { d3 = out.pushStrView(", "); };
+                d4 = out.pushStr(get(&x.types, j));
+                d5 = out.pushStrView(" = ");
+                eqStr = render(st, get(&x.args, na + j));
+                d6 = out.pushStr(&eqStr);
+                em = em +| 1;
+            };
+        };
+        d7 = out.pushByte(toByte(62));
+        return out;
+    };
+    return String::new();
+};
+fn lScopedIn(st: &mut St) -> Int writes(st) ~ {
+    if size(&st.tys) >= 7 { st.ty = 4; return 4; };
+    return addTyIn(st, Ty { kind: TyKind::LifetimeScoped, name: String::fromStr("'_"), args: [], n: 0, flag: false, sizes: [], types: [] });
+};
+fn lStaticIn(st: &mut St) -> Int writes(st) ~ {
+    if size(&st.tys) >= 7 { st.ty = 5; return 5; };
+    return addTyIn(st, Ty { kind: TyKind::LifetimeStatic, name: String::fromStr("'static"), args: [], n: 0, flag: false, sizes: [], types: [] });
+};
+fn lParamIn(st: &mut St, name: String) -> Int writes(st) ~ {
+    return addTyIn(st, Ty { kind: TyKind::LifetimeParam, name: name, args: [], n: 0, flag: false, sizes: [], types: [] });
+};
+fn lScoped(st: St) -> St ~ {
+    dAt9 = lScopedIn(&mut st);
+    return st;
+};
+fn lStatic(st: St) -> St ~ {
+    dAt9 = lStaticIn(&mut st);
+    return st;
+};
+fn lParam(st: St, name: String) -> St ~ {
+    dAt9 = lParamIn(&mut st, name);
+    return st;
+};
+fn freshLifetime(st: St) -> St ~ {
+    n = st.next;
+    stu6 = n +| 1; st.next = stu6;
+    dAt9 = addTyIn(&mut st, Ty { kind: TyKind::LifetimeVar, name: String::new(), args: [], n: n, flag: false, sizes: [], types: [] });
+    return st;
+};
+fn isStaticRefTy(st: &St, t: Int) -> Bool ~ {
+    r = resolve(st, t);
+    xr = tyRef(st, r);
+    if !(xr is Option::Some) { return false; };
+    x = (xr as Option::Some).value;
+    if (*x).kind != TyKind::Ref || size(&(*x).args) < 2 { return false; };
+    return kindOf(st, resolve(st, get(&(*x).args, 1))) = TyKind::LifetimeStatic;
+};
+fn refLifetimeOf(st: &St, t: Int) -> Int ~ {
+    r = resolve(st, t);
+    xr = tyRef(st, r);
+    if !(xr is Option::Some) { return 0 - 1; };
+    x = (xr as Option::Some).value;
+    if ((*x).kind = TyKind::Ref || (*x).kind = TyKind::MutRef) && size(&(*x).args) >= 2 { return resolve(st, get(&(*x).args, 1)); };
+    return 0 - 1;
+};
+// `active` holds the named types on the current path, so a recursive one ends the walk; the depth cap answers "may".
+// `throughFns` also looks into function, generic function and closure signatures, whose references a value never holds
+// but whose types are checked.
+fn fieldMayHoldRefOrNamedGo(st: &St, t: Int, active: &mut List<String>, depth: Int, throughFns: Bool) -> Bool writes(active) ~ {
+    if t < 0 { return false; };
+    if depth > 64 { return true; };
+    r = resolve(st, t);
+    if r < 0 || r >= size(&st.tys) { return false; };
+    match get(&st.tys, r).kind {
+        TyKind::Int | TyKind::Byte | TyKind::Bool | TyKind::Word | TyKind::Float
+        | TyKind::Param | TyKind::Var
+        | TyKind::SizeConst | TyKind::SizeParam | TyKind::SizeVar | TyKind::SizeAssoc
+        | TyKind::RegionSystem | TyKind::RegionParam | TyKind::RegionLocal | TyKind::RegionVar => { return false; },
+        TyKind::Forall | TyKind::Fn | TyKind::Closure => { if !throughFns { return false; }; },
+        TyKind::LifetimeParam | TyKind::LifetimeScoped | TyKind::LifetimeStatic => { return true; },
+        TyKind::Ref | TyKind::MutRef => {
+            rt = &get(st.tys, r);
+            if size(&(*rt).args) >= 2 { return true; };
+        },
+        _ => { },
+    };
+    x = tyAt(st, r);
+    for a in &x.args {
+        if isLifetime(st, a) { return true; };
+        if !isNonTypeKind(kindOf(st, a)) && fieldMayHoldRefOrNamedGo(st, a, active, depth +| 1, throughFns) { return true; };
+    };
+    if x.kind = TyKind::Named && size(&x.name.bytes) > 0 && indexIn(active, &x.name) < 0 {
+        active.push(clone(x.name));
+        found = false;
+        gIdx = st.generics.lookupIndex(&x.name);
+        if gIdx >= 0 {
+            gRef = st.generics.valueRefAt(gIdx);
+            if (*gRef).isEnum {
+                for vfts in &(*gRef).variantFieldTypes {
+                    for ft in vfts {
+                        if !found && fieldMayHoldRefOrNamedGo(st, ft, active, depth +| 1, throughFns) { found = true; };
+                    };
+                };
+            } else {
+                for ft in &(*gRef).types {
+                    if !found && fieldMayHoldRefOrNamedGo(st, ft, active, depth +| 1, throughFns) { found = true; };
+                };
+            };
+        } else {
+            tIdx = st.types.lookupIndex(&x.name);
+            if tIdx >= 0 {
+                ctors = st.types.valueRefAt(tIdx);
+                for ciIdx in 0..size(ctors) {
+                    if ciIdx < size(ctors) {
+                        cIdx = st.ctors.lookupIndex(&get(*ctors, ciIdx));
+                        if cIdx >= 0 {
+                            ci = st.ctors.valueRefAt(cIdx);
+                            for fi in 0..size(&(*ci).types) {
+                                if !found && fi < size(&(*ci).types) && fieldMayHoldRefOrNamedGo(st, get(&(*ci).types, fi), active, depth +| 1, throughFns) { found = true; };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+        if size(active) > 0 { dPop = active.pop(); };
+        if found { return true; };
+    };
+    return false;
+};
+
+fn fieldMayHoldRefOrNamed(st: &St, t: Int, skipName: &String, depth: Int) -> Bool ~ {
+    let active: List<String> = [clone(*skipName)];
+    return fieldMayHoldRefOrNamedGo(st, t, &mut active, depth, false);
+};
+
+fn genericFieldsMayHoldRefIn(st: &mut St, gName: &String) -> Bool ~ {
+    cIdx = (*st).refWfGenCache.lookupIndex(gName);
+    if cIdx >= 0 { return *(*st).refWfGenCache.valueRefAt(cIdx); };
+    gIdx = (*st).generics.lookupIndex(gName);
+    if gIdx < 0 { return false; };
+    res = false;
+    gRef = (*st).generics.valueRefAt(gIdx);
+    if (*gRef).isEnum {
+        for v0 in &(*gRef).variantFieldTypes {
+            if !res {
+                for ft0 in v0 {
+                    if !res && fieldMayHoldRefOrNamed(st, ft0, gName, 0) { res = true; };
+                };
+            };
+        };
+    } else {
+        for ft0 in &(*gRef).types {
+            if !res && fieldMayHoldRefOrNamed(st, ft0, gName, 0) { res = true; };
+        };
+    };
+    if !HashSet::contains(&(*st).predeclared, gName) {
+        (*st).refWfGenCache.insert(clone(*gName), res);
+    };
+    return res;
+};
+
+// Whether the fields of generic `gName` can hold a `&'static` position once its arguments are put in: the cached test
+// above, or a reference in a function signature, which it skips.
+fn genericFieldsReachRefIn(st: &mut St, gName: &String) -> Bool ~ {
+    if genericFieldsMayHoldRefIn(st, gName) { return true; };
+    gIdx = (*st).generics.lookupIndex(gName);
+    if gIdx < 0 { return false; };
+    g = (*st).generics.valueRefAt(gIdx);
+    let fieldTys: List<Int> = [];
+    if (*g).isEnum {
+        for vfts in &(*g).variantFieldTypes { for ft in vfts { fieldTys.push(ft); }; };
+    } else {
+        for ft in &(*g).types { fieldTys.push(ft); };
+    };
+    for ft in &fieldTys {
+        let active: List<String> = [clone(*gName)];
+        if fieldMayHoldRefOrNamedGo(st, ft, &mut active, 0, true) { return true; };
+    };
+    return false;
+};
+fn lifetimeText(st: &St, t: Int, deep: Bool) -> String ~ {
+    r = t;
+    if deep { r = resolve(st, t); };
+    xr = tyRef(st, r);
+    if !(xr is Option::Some) { return String::fromStr("?l0"); };
+    x = (xr as Option::Some).value;
+    match (*x).kind {
+        TyKind::LifetimeScoped => { return String::fromStr("'_"); },
+        TyKind::LifetimeStatic => { return String::fromStr("'static"); },
+        TyKind::LifetimeParam => { return clone((*x).name); },
+        _ => { return catStrS("?l", intText((*x).n)); },
+    };
+};
+fn rSystemIn(st: &mut St) -> Int writes(st) ~ {
+    if size(&st.tys) >= 7 { st.ty = 6; return 6; };
+    return addTyIn(st, Ty { kind: TyKind::RegionSystem, name: String::fromStr("System"), args: [], n: 0, flag: false, sizes: [], types: [] });
+};
+fn rParamIn(st: &mut St, name: String) -> Int writes(st) ~ {
+    return addTyIn(st, Ty { kind: TyKind::RegionParam, name: name, args: [], n: 0, flag: false, sizes: [], types: [] });
+};
+fn rLocalIn(st: &mut St, id: Int, name: String, kindTy: Int) -> Int writes(st) ~ {
+    return addTyIn(st, Ty { kind: TyKind::RegionLocal, name: name, args: [kindTy], n: id, flag: false, sizes: [], types: [] });
+};
+fn rKindIn(st: &mut St, name: String) -> Int writes(st) ~ {
+    return addTyIn(st, Ty { kind: TyKind::RegionKind, name: name, args: [], n: 0, flag: false, sizes: [], types: [] });
+};
+fn activeContextRegionIn(st: &mut St) -> Int writes(st) ~ {
+    if st.currentRegion >= 0 { st.ty = st.currentRegion; return st.currentRegion; };
+    return rSystemIn(st);
+};
+fn rSystem(st: St) -> St ~ {
+    dAt9 = rSystemIn(&mut st);
+    return st;
+};
+fn rParam(st: St, name: String) -> St ~ {
+    dAt9 = rParamIn(&mut st, name);
+    return st;
+};
+fn rLocal(st: St, id: Int, name: String, kindTy: Int) -> St ~ {
+    dAt9 = rLocalIn(&mut st, id, name, kindTy);
+    return st;
+};
+fn freshRegion(st: St) -> St ~ {
+    n = st.next;
+    stu7 = n +| 1; st.next = stu7;
+    dAt9 = addTyIn(&mut st, Ty { kind: TyKind::RegionVar, name: String::new(), args: [], n: n, flag: false, sizes: [], types: [] });
+    return st;
+};
+fn activeContextRegion(st: St) -> St ~ {
+    dAt9 = activeContextRegionIn(&mut st);
+    return st;
+};
+fn regionText(st: &St, t: Int, deep: Bool) -> String ~ {
+    r = t;
+    if deep { r = resolve(st, t); };
+    xr = tyRef(st, r);
+    if !(xr is Option::Some) { return String::fromStr("?r0"); };
+    x = (xr as Option::Some).value;
+    if (*x).kind = TyKind::RegionSystem { return String::fromStr("System"); };
+    if (*x).kind = TyKind::RegionParam || (*x).kind = TyKind::RegionLocal || (*x).kind = TyKind::RegionKind { return clone((*x).name); };
+    return catStrS("?r", intText((*x).n));
+};
+fn regionKeyText(st: &St, t: Int, deep: Bool) -> String ~ {
+    r = t;
+    if deep { r = resolve(st, t); };
+    xr = tyRef(st, r);
+    if !(xr is Option::Some) { return String::fromStr("?r0"); };
+    x = (xr as Option::Some).value;
+    if (*x).kind = TyKind::RegionSystem { return String::fromStr("System"); };
+    if (*x).kind = TyKind::RegionLocal { return catStrings(catSStr(clone((*x).name), "#"), intText((*x).n)); };
+    if (*x).kind = TyKind::RegionParam || (*x).kind = TyKind::RegionKind { return clone((*x).name); };
+    return catStrS("?r", intText((*x).n));
+};
+
+// What an unknown or an unknown size or region has come to, followed to the end
+fn resolve(st: &St, t: Int) -> Int ~ {
+    if st.subst.size() = 0 && st.sizeSubst.size() = 0 && st.regionSubst.size() = 0 && st.lifetimeSubst.size() = 0 { return t; };
+    r = t;
+    going = true;
+    while going [{}] ~ {
+        if r < 0 || r >= size(&st.tys) { return r; };
+        tr = &get(st.tys, r);
+        k = (*tr).kind;
+        if (k = TyKind::Var || k = TyKind::IfaceVar) && st.subst.size() > 0 {
+            next = HashMap::lookup(&st.subst, (*tr).n, 0 - 1);
+            if next >= 0 { r = next; } else { going = false; };
+        } else if k = TyKind::SizeVar && st.sizeSubst.size() > 0 {
+            next = HashMap::lookup(&st.sizeSubst, (*tr).n, 0 - 1);
+            if next >= 0 { r = next; } else { going = false; };
+        } else if k = TyKind::RegionVar && st.regionSubst.size() > 0 {
+            next = HashMap::lookup(&st.regionSubst, (*tr).n, 0 - 1);
+            if next >= 0 { r = next; } else { going = false; };
+        } else if k = TyKind::LifetimeVar && st.lifetimeSubst.size() > 0 {
+            next = HashMap::lookup(&st.lifetimeSubst, (*tr).n, 0 - 1);
+            if next >= 0 { r = next; } else { going = false; };
+        } else {
+            going = false;
+        };
+    };
+    return r;
+};
+
+// Whether zonk would give another type than t (most types it is given are already resolved, and finding that out
+// needs no new state)
+fn zonkChanges(st: &St, t: Int) -> Bool ~ {
+    if st.subst.size() = 0 && st.sizeSubst.size() = 0 && st.regionSubst.size() = 0 && st.lifetimeSubst.size() = 0 { return false; };
+    if resolve(st, t) != t { return true; };
+    if t < 0 || t >= size(&st.tys) { return false; };
+    tt = &get(st.tys, t);
+    nArgs = size(&(*tt).args);
+    i = 0;
+    while i < nArgs [{ affirm i >= 0; affirm nArgs = size((*tt).args); }] ~ {
+        if zonkChanges(st, get(&(*tt).args, i)) { return true; };
+        i = i + 1;
+    };
+    return false;
+};
+
+// The type with everything known of its unknowns put in, as a type of its own
+fn zonkIn(st: &mut St, t: Int) -> Int writes(st) ~ {
+    return zonk(st, t);
+};
+fn zonk(st: &mut St, t: Int) -> Int writes(st) ~ {
+    if !zonkChanges(st, t) { st.ty = t; return t; };
+    r = resolve(st, t);
+    x = tyAt(st, r);
+    if size(x.args) = 0 { st.ty = r; return r; };
+    args = List::withCapacity(size(x.args));
+    changed = false;
+    for a in x.args {
+        za = zonk(st, a);
+        if za != a { changed = true; };
+        args.push(za);
+    };
+    if !changed { st.ty = r; return r; };
+    x.args = args;
+    return addTyIn(st, x);
+};
+
+fn renderArgText(st: &St, a: Int) -> String ~ {
+    if isSize(st, a) { return renderSize(st, a); };
+    if isRegion(st, a) { return regionText(st, a, true); };
+    if isLifetime(st, a) { return lifetimeText(st, a, true); };
+    if isInterface(st, a) { return interfaceText(st, a, true); };
+    return render(st, a);
+};
+
+struct PatMatchOut { pub ok: Bool, pub names: List<String>, pub vals: List<Int> };
+impl Clone for PatMatchOut { };
+fn parseIntCount(s: &String) -> Int ~ {
+    acc = 0;
+    for i in 0..size(&s.bytes) {
+        b = toInt(get(&s.bytes, i));
+        if b >= 48 && b <= 57 { acc = acc *| 10 +| (b -| 48); } else { return 0; };
+    };
+    return acc;
+};
+fn indexIn(names: &List<String>, name: &String) -> Int ~ {
+    i = 0;
+    for n in names {
+        if n = name { return i; };
+        i = i +| 1;
+    };
+    return 0 - 1;
+};
+fn indexInStr<'a>(names: &List<String>, name: Str<'a>) -> Int ~ {
+    i = 0;
+    for n in names {
+        if n.eqStr(name) { return i; };
+        i = i + 1;
+    };
+    return 0 - 1;
+};
+fn joinWith<'a>(parts: &List<String>, sep: Str<'a>) -> String ~ {
+    out = String::new();
+    i = 0;
+    for p in parts {
+        if i > 0 { out.pushStrView(sep); };
+        out.pushStr(p);
+        i = i +| 1;
+    };
+    return out;
+};
+fn maxInt() -> Int ~ { return 9223372036854775807; };
+fn minInt() -> Int ~ { return -9223372036854775808; };
+fn productFits(a: Int, c: Int) -> Bool ~ {
+    if a = 0 || c = 0 { return true; };
+    if a = -9223372036854775808 { return c = 1; };
+    if c = -9223372036854775808 { return a = 1; };
+    ua = if a < 0 { 0 - a } else { a };
+    uc = if c < 0 { 0 - c } else { c };
+    if uc <= 0 { return false; };
+    if (a < 0) = (c < 0) { return ua <= 9223372036854775807 / uc; };
+    // (a negative product may be the least Int, 2^63 below zero)
+    return ua <= 9223372036854775807 / uc || (9223372036854775807 % uc = uc - 1 && ua = 9223372036854775807 / uc +| 1);
+};
+fn intText(n: Int) -> String ~ {
+    return String::fromInt(n);
+};
+fn wordName(signed: Bool, bits: Int) -> String ~ {
+    wn = wordSpecName(signed, bits);
+    if wn is Option::Some { return (wn as Option::Some).value.toString(); };
+    if signed { return catStrS("I", intText(bits)); };
+    return catStrS("U", intText(bits));
+};
+fn isWordTypeName(name: &String) -> Bool ~ {
+    return wordKindFromName(name) is Option::Some;
+};
+fn isPrimitiveTypeName(name: &String) -> Bool ~ {
+    return primitiveFromName(name) is Option::Some;
+};
+fn wordTyOfName(st: St, name: &String) -> St ~ {
+    wk = wordKindFromName(name);
+    if wk is Option::Some {
+        k = (wk as Option::Some).value;
+        return wordTy(st, k);
+    };
+    return typeError(st, catStrS("unknown fixed-width integer type: ", clone(name)));
+};
+fn renderSize(st: &St, t: Int) -> String ~ {
+    return sizeText(st, t, true);
+};
+fn sizeText(st: &St, t: Int, deep: Bool) -> String ~ {
+    r = t;
+    if deep { r = resolve(st, t); };
+    x = tyAt(st, r);
+    match x.kind {
+        TyKind::SizeConst => { return intText(x.n); },
+        TyKind::SizeParam => { return clone(x.name); },
+        _ => { return catStrS("_", intText(x.n)); },
+    };
+};
+fn isUpperByte(c: Int) -> Bool ~ { return c >= 65 && c <= 90; };
+
+// A parameter that starts with a capital letter is a type, and any other is a size
+fn isTypeName(name: &String) -> Bool ~ {
+    return size(name.bytes) > 0 && isUpperByte(toInt(get(name.bytes, 0)));
+};
+
+// The rendered name of an instance (Types.instanceName)
+fn instanceName(st: &St, t: Int) -> String ~ {
+    return instanceTextWith(st, t, true, true);
+};
+
+// The name of an instance as the type is, its unknowns not looked up (as Haskell names one it has not zonked)
+fn rawInstanceName(st: &St, t: Int) -> String ~ {
+    return instanceTextWith(st, t, false, true);
+};
+fn allRegionsSystem(st: &St, args: &List<Int>, deep: Bool) -> Bool ~ {
+    hasAny = false;
+    for a in args {
+        if isRegion(st, a) {
+            hasAny = true;
+            ra = a;
+            if deep { ra = resolve(st, a); };
+            if kindOf(st, ra) != TyKind::RegionSystem { return false; };
+        };
+    };
+    return hasAny;
+};
+fn instanceText(st: &St, t: Int, deep: Bool) -> String ~ {
+    return instanceTextWith(st, t, deep, true);
+};
+fn instanceTextWith(st: &St, t: Int, deep: Bool, includeLocalId: Bool) -> String ~ {
+    r = t;
+    if deep { r = resolve(st, t); };
+    xr = tyRef(st, r);
+    if !(xr is Option::Some) { return String::new(); };
+    x = (xr as Option::Some).value;
+    if size(&(*x).args) = 0 { return clone((*x).name); };
+    hideSys = allRegionsSystem(st, &(*x).args, deep);
+    parts = [];
+    for i in 0..size(&(*x).args) {
+        a = nth(&(*x).args, i);
+        if isSize(st, a) { parts.push(sizeText(st, a, deep)); }
+        else if isRegion(st, a) {
+            if !hideSys {
+                if includeLocalId { parts.push(regionKeyText(st, a, deep)); }
+                else { parts.push(regionText(st, a, deep)); };
+            };
+        }
+        else if isLifetime(st, a) { parts.push(lifetimeText(st, a, deep)); }
+        else if isInterface(st, a) { parts.push(interfaceInstanceTextWith(st, a, deep, includeLocalId)); }
+        else { parts.push(instanceArgNameWith(st, a, deep, includeLocalId)); };
+    };
+    if size(parts) = 0 { return clone((*x).name); };
+    return catSStr(catStrings(catSStr(clone((*x).name), "<"), joinWith(&parts, ", ")), ">");
+};
+fn interfaceInstanceTextWith(st: &St, t: Int, deep: Bool, includeLocalId: Bool) -> String ~ {
+    r = if deep { resolve(st, t) } else { t };
+    x = tyAt(st, r);
+    if x.kind = TyKind::IfaceParam { return clone(x.name); };
+    if x.kind = TyKind::IfaceVar { return catStrS("?i", intText(x.n)); };
+    if x.kind = TyKind::IfaceTrait {
+        na = if x.n > 0 { x.n } else { 0 };
+        if na > size(&x.args) { na = size(&x.args); };
+        ne = size(&x.types);
+        if na <= 0 && ne <= 0 { return clone(x.name); };
+        out = clone(x.name);
+        d0 = out.pushByte(toByte(60));
+        em = 0;
+        for i in 0..na {
+            if i < size(&x.args) {
+                if em > 0 { d1 = out.pushStrView(", "); };
+                argStr = instanceArgNameWith(st, get(&x.args, i), deep, includeLocalId);
+                d2 = out.pushStr(&argStr);
+                em = em +| 1;
+            };
+        };
+        for j in 0..ne {
+            if na + j < size(&x.args) {
+                if em > 0 { d3 = out.pushStrView(", "); };
+                d4 = out.pushStr(get(&x.types, j));
+                d5 = out.pushStrView(" = ");
+                eqStr = instanceArgNameWith(st, get(&x.args, na + j), deep, includeLocalId);
+                d6 = out.pushStr(&eqStr);
+                em = em +| 1;
+            };
+        };
+        d7 = out.pushByte(toByte(62));
+        return out;
+    };
+    return String::new();
+};
+fn instanceArgName(st: &St, t: Int, deep: Bool) -> String ~ {
+    return instanceArgNameWith(st, t, deep, true);
+};
+fn instanceArgNameWith(st: &St, t: Int, deep: Bool, includeLocalId: Bool) -> String ~ {
+    if hasBoxedType(st, t, deep) {
+        tokens = tokenize(typeTokenText(st, t));
+        if tokens.out is Option::Some { tv = (tokens.out as Option::Some).value; if boxedClosureInSpan(&tv, 0, size(&tv)) { return boxedClosureKey(&tv, 0, size(&tv)); }; };
+    };
+    if !includeLocalId {
+        r = t;
+        if deep { r = resolve(st, t); };
+        xr = tyRef(st, r);
+        if xr is Option::Some {
+            x = (xr as Option::Some).value;
+            if (*x).kind = TyKind::Named { return instanceTextWith(st, r, deep, false); };
+            if (*x).kind = TyKind::Block && size(&(*x).args) >= 2 {
+                rg = resolve(st, nth(&(*x).args, 1));
+                if kindOf(st, rg) != TyKind::RegionSystem {
+                    return wrapped("Block<", catStrings(catSStr(instanceArgNameWith(st, nth(&(*x).args, 0), deep, false), ", "), regionText(st, rg, deep)), ">");
+                };
+            };
+        };
+    };
+    return typeNameText(st, t, deep);
+};
+fn hasBoxedType(st: &St, t: Int, deep: Bool) -> Bool ~ {
+    r = t;
+    if deep { r = resolve(st, t); };
+    xr = tyRef(st, r);
+    if !(xr is Option::Some) { return false; };
+    x = (xr as Option::Some).value;
+    if (*x).kind = TyKind::Closure { return true; };
+    for i in 0..size(&(*x).args) { if hasBoxedType(st, nth(&(*x).args, i), deep) { return true; }; };
+    return false;
+};
+fn wrapped<'a, 'b>(prefix: Str<'a>, inner: String, suffix: Str<'b>) -> String ~ {
+    out = prefix.concatString(&inner);
+    d = out.pushStrView(suffix);
+    return out;
+};
+fn fnNameWithContract(parts: List<String>, ret: &String, suffix: &String) -> String ~ {
+    if size(suffix.bytes) = 0 { return catStrings(wrapped("fn(", joinWith(&parts, ", "), ") -> "), ret); };
+    tokens = tokenize(suffix);
+    if tokens.out is Option::None { return String::fromStr("fn with malformed contract"); };
+    tokVal = (tokens.out as Option::Some).value;
+    ts = &tokVal;
+    if size(ts) = 0 { return String::fromStr("fn with malformed contract"); };
+    count = countAt(ts, 0);
+    if count.out is Option::None { return String::fromStr("fn with malformed contract"); };
+    cn = (count.out as Option::Some).value;
+    names = namesAt(ts, count.pos, cn);
+    if names.out is Option::None { return String::fromStr("fn with malformed contract"); };
+    namesVal = (names.out as Option::Some).value;
+    requires = fnClausesAt(ts, names.pos);
+    if requires.out is Option::None { return String::fromStr("fn with malformed contract"); };
+    ensures = fnClausesAt(ts, requires.pos);
+    if ensures.out is Option::None { return String::fromStr("fn with malformed contract"); };
+    i = 0;
+    while i < size(parts) && i < size(&namesVal) [{ affirm i >= 0; }] shrinks size(parts) - i {
+        name = get(&namesVal, i);
+        if size(name.bytes) > 0 { p4v1 = catStrings(catSStr(name, ": "), get(parts, i)); parts.set(i, p4v1); };
+        i = i + 1;
+    };
+    out = catStrings(wrapped("fn(", joinWith(&parts, ", "), ") -> "), ret);
+    reqVal = (requires.out as Option::Some).value;
+    ensVal = (ensures.out as Option::Some).value;
+    requiresText = renderFnClauses(&reqVal, 1);
+    ensuresText = renderFnClauses(&ensVal, 1);
+    if size(requiresText.bytes) = 0 { d1 = out.pushStrView(" [{}]"); } else { d1 = out.pushStr(&requiresText); };
+    if size(ensuresText.bytes) = 0 { d2 = out.pushStrView(" [{}]"); } else { d2 = out.pushStr(&ensuresText); };
+    return out;
+};
+
+// A type as the rendered name of an instance writes it (Types.renderTypeForName)
+fn typeNameText(st: &St, t: Int, deep: Bool) -> String ~ {
+    r = t;
+    if deep { r = resolve(st, t); };
+    xr = tyRef(st, r);
+    if !(xr is Option::Some) { return String::fromStr("?0"); };
+    x = (xr as Option::Some).value;
+    match (*x).kind {
+        TyKind::IfaceParam | TyKind::IfaceTrait | TyKind::IfaceVar => { return interfaceText(st, r, deep); },
+        TyKind::Int => { return String::fromStr("Int"); },
+        TyKind::Byte => { return String::fromStr("Byte"); },
+        TyKind::Bool => { return String::fromStr("Bool"); },
+        TyKind::Word => { return wordNameOfTy(x); },
+        TyKind::Float => { return floatNameOfTy(x); },
+        TyKind::Named => { return instanceText(st, r, deep); },
+        TyKind::Variant => { return clone((*x).name); },
+        TyKind::Array => { return wrapped("Array<", catStrings(catSStr(typeNameText(st, nth(&(*x).args, 0), deep), ", "), sizeText(st, nth(&(*x).args, 1), deep)), ">"); },
+        TyKind::Addr => { return wrapped("Addr<", typeNameText(st, nth(&(*x).args, 0), deep), ">"); },
+        TyKind::Block => {
+            if size(&(*x).args) >= 2 {
+                rg = nth(&(*x).args, 1);
+                if deep { rg = resolve(st, rg); };
+                if kindOf(st, rg) != TyKind::RegionSystem {
+                    return wrapped("Block<", catStrings(catSStr(typeNameText(st, nth(&(*x).args, 0), deep), ", "), regionKeyText(st, rg, deep)), ">");
+                };
+            };
+            return wrapped("Block<", typeNameText(st, nth(&(*x).args, 0), deep), ">");
+        },
+        TyKind::Uninit => { return wrapped("Uninit<", typeNameText(st, nth(&(*x).args, 0), deep), ">"); },
+        TyKind::Ref => {
+            if isStaticRefTy(st, r) { return catStrS("&'static ", typeNameText(st, nth(&(*x).args, 0), deep)); };
+            return catStrS("&", typeNameText(st, nth(&(*x).args, 0), deep));
+        },
+        TyKind::MutRef => { return catStrS("&mut ", typeNameText(st, nth(&(*x).args, 0), deep)); },
+        TyKind::Param => { return catStrS("'", clone((*x).name)); },
+        TyKind::LifetimeScoped | TyKind::LifetimeStatic | TyKind::LifetimeParam | TyKind::LifetimeVar => { return lifetimeText(st, r, deep); },
+        TyKind::Forall => { return typeNameText(st, nth(&(*x).args, 0), deep); },
+        TyKind::Closure => {
+            tokens = tokenize(typeTokenText(st, r));
+            if tokens.out is Option::Some {
+                tOut = tokens.out;
+                tv = (tOut as Option::Some).value;
+                return boxedClosureKey(&tv, 0, size(&tv));
+            };
+            let emptyTv: List<Token> = [];
+            return boxedClosureKey(&emptyTv, 0, 0);
+        },
+        TyKind::Tuple => {
+            if size(&(*x).args) = 0 { return String::fromStr("()"); };
+            if size(&(*x).args) = 1 { return wrapped("(", instanceArgName(st, nth(&(*x).args, 0), deep), ",)"); };
+            parts = [];
+            for i in 0..size(&(*x).args) { parts.push(instanceArgName(st, nth(&(*x).args, i), deep)); };
+            return wrapped("(", joinWith(&parts, ", "), ")");
+        },
+        TyKind::Fn => {
+            parts = [];
+            i = 0;
+            while i < size(&(*x).args) - 1 [{ affirm i >= 0; }] ~ {
+                parts.push(typeNameText(st, nth(&(*x).args, i), deep));
+                i = i + 1;
+            };
+            return fnNameWithContract(parts, typeNameText(st, nth(&(*x).args, size(&(*x).args) - 1), deep), &(*x).name);
+        },
+        TyKind::Proj => {
+            stText = if size(&(*x).args) > 0 { typeNameText(st, nth(&(*x).args, 0), deep) } else { String::fromStr("?") };
+            trText = if size(&(*x).types) > 0 { clone(get(&(*x).types, 0)) } else { String::new() };
+            trArgCount = if size(&(*x).sizes) > 0 { parseInt(get(&(*x).sizes, 0)).out.unwrapOr(0) } else { 0 };
+            if trArgCount < 0 { trArgCount = 0; };
+            if trArgCount > 0 && trArgCount <= size(&(*x).args) - 1 {
+                tparts = [];
+                ti = 0;
+                while ti < trArgCount [{ affirm ti >= 0; }] ~ {
+                    tparts.push(instanceArgName(st, nth(&(*x).args, 1 + ti), deep));
+                    ti = ti + 1;
+                };
+                trText = catSStr(catStrings(catSStr(trText, "<"), joinWith(&tparts, ", ")), ">");
+            };
+            assocText = clone((*x).name);
+            if trArgCount < size(&(*x).args) - 1 {
+                aparts = [];
+                ai = 1 + trArgCount;
+                while ai < size(&(*x).args) [{ affirm ai >= 0; }] ~ {
+                    aparts.push(instanceArgName(st, nth(&(*x).args, ai), deep));
+                    ai = ai + 1;
+                };
+                assocText = catSStr(catStrings(catSStr(assocText, "<"), joinWith(&aparts, ", ")), ">");
+            };
+            if size(trText.bytes) = 0 { return catStrings(catSStr(stText, "::"), assocText); };
+            return catStrings(catStrings(catSStr(catStrS("<", stText), " as "), trText), catStrS(">::", assocText));
+        },
+        _ => { return catStrS("?", intText((*x).n)); },
+    };
+};
+fn isImplicitRenderRegion(st: &St, rg: Int) -> Bool ~ {
+    r = resolve(st, rg);
+    k = kindOf(st, r);
+    if k = TyKind::RegionSystem || k = TyKind::RegionVar { return true; };
+    if k = TyKind::RegionParam {
+        nm = tyNameStr(st, r);
+        return nm.same("ctx") || nm.same("$r");
+    };
+    return false;
+};
+fn renderInstanceText(st: &St, t: Int) -> String ~ {
+    r = resolve(st, t);
+    xr = tyRef(st, r);
+    if !(xr is Option::Some) { return String::new(); };
+    x = (xr as Option::Some).value;
+    if size(&(*x).args) = 0 { return clone((*x).name); };
+    parts = [];
+    for i in 0..size(&(*x).args) {
+        a = nth(&(*x).args, i);
+        if isSize(st, a) { parts.push(renderSize(st, a)); }
+        else if isRegion(st, a) {
+            if !isImplicitRenderRegion(st, a) { parts.push(regionText(st, a, true)); };
+        }
+        else if isLifetime(st, a) { parts.push(lifetimeText(st, a, true)); }
+        else if isInterface(st, a) { parts.push(interfaceText(st, a, true)); }
+        else if kindOf(st, resolve(st, a)) = TyKind::Param { parts.push(catStrS("'", render(st, a))); }
+        else { parts.push(render(st, a)); };
+    };
+    if size(parts) = 0 { return clone((*x).name); };
+    return catSStr(catStrings(catSStr(clone((*x).name), "<"), joinWith(&parts, ", ")), ">");
+};
+
+// A type in Tersus syntax, as messages write it (Pretty.renderType)
+fn render(st: &St, t: Int) -> String ~ {
+    r = resolve(st, t);
+    xr = tyRef(st, r);
+    if !(xr is Option::Some) { return String::fromStr("?"); };
+    x = (xr as Option::Some).value;
+    match (*x).kind {
+        TyKind::IfaceParam | TyKind::IfaceTrait | TyKind::IfaceVar => { return interfaceText(st, r, true); },
+        TyKind::Int => { return String::fromStr("Int"); },
+        TyKind::Byte => { return String::fromStr("Byte"); },
+        TyKind::Bool => { return String::fromStr("Bool"); },
+        TyKind::Word => { return wordNameOfTy(x); },
+        TyKind::Float => { return floatNameOfTy(x); },
+        TyKind::Named => {
+            sh = storageShape(st, r);
+            if sh.ok {
+                disp = shortTypeName(&(*x).name);
+                if sh.hasRegion {
+                    rg = resolve(st, sh.region);
+                    if !isImplicitRenderRegion(st, rg) {
+                        return catSStr(catStrings(catSStr(disp, "<"), catStrings(catSStr(render(st, sh.elem), ", "), regionText(st, rg, true))), ">");
+                    };
+                };
+                return catSStr(catStrings(catSStr(disp, "<"), render(st, sh.elem)), ">");
+            };
+            return renderInstanceText(st, r);
+        },
+        TyKind::Variant => { return clone((*x).name); },
+        TyKind::Array => { return wrapped("Array<", catStrings(catSStr(render(st, nth(&(*x).args, 0)), ", "), renderSize(st, nth(&(*x).args, 1))), ">"); },
+        TyKind::Addr => { return wrapped("Addr<", render(st, nth(&(*x).args, 0)), ">"); },
+        TyKind::Block => {
+            if size(&(*x).args) >= 2 {
+                rg = resolve(st, nth(&(*x).args, 1));
+                if kindOf(st, rg) != TyKind::RegionSystem { return wrapped("Block<", catStrings(catSStr(render(st, nth(&(*x).args, 0)), ", "), regionText(st, rg, true)), ">"); };
+            };
+            return wrapped("Block<", render(st, nth(&(*x).args, 0)), ">");
+        },
+        TyKind::Uninit => { return wrapped("Uninit<", render(st, nth(&(*x).args, 0)), ">"); },
+        TyKind::Ref => {
+            if size(&(*x).args) >= 2 {
+                rl10 = resolve(st, nth(&(*x).args, 1));
+                match kindOf(st, rl10) {
+                    TyKind::LifetimeStatic => { return catStrS("&'static ", render(st, nth(&(*x).args, 0))); },
+                    TyKind::LifetimeParam => { return catStrings(catSStr(catStrS("&", tyNameStr(st, rl10).toString()), " "), render(st, nth(&(*x).args, 0))); },
+                    _ => { },
+                };
+            };
+            return catStrS("&", render(st, nth(&(*x).args, 0)));
+        },
+        TyKind::MutRef => {
+            if size(&(*x).args) >= 2 {
+                rl11 = resolve(st, nth(&(*x).args, 1));
+                if kindOf(st, rl11) = TyKind::LifetimeParam { return catStrings(catSStr(catStrS("&", tyNameStr(st, rl11).toString()), " mut "), render(st, nth(&(*x).args, 0))); };
+            };
+            return catStrS("&mut ", render(st, nth(&(*x).args, 0)));
+        },
+        TyKind::Closure => {
+            tag = "Closure<";
+            if (*x).n = 1 { tag = "ClosureMut<"; } else if (*x).n = 2 { tag = "ClosureOnce<"; }
+            else if (*x).n = closureModeTag(ClosureMode::SendOnce) { tag = "SendClosureOnce<"; };
+            return wrapped(tag, render(st, nth(&(*x).args, 0)), ">");
+        },
+        TyKind::Tuple => {
+            if size(&(*x).args) = 0 { return String::fromStr("()"); };
+            if size(&(*x).args) = 1 { return wrapped("(", render(st, nth(&(*x).args, 0)), ",)"); };
+            parts = [];
+            for i in 0..size(&(*x).args) { parts.push(render(st, nth(&(*x).args, i))); };
+            return wrapped("(", joinWith(&parts, ", "), ")");
+        },
+        TyKind::Proj => {
+            stText = if size(&(*x).args) > 0 { render(st, nth(&(*x).args, 0)) } else { String::fromStr("?") };
+            trText = if size(&(*x).types) > 0 { clone(get(&(*x).types, 0)) } else { String::new() };
+            nTrR = if size(&(*x).sizes) > 0 { parseIntCount(get(&(*x).sizes, 0)) } else { 0 };
+            if nTrR < 0 { nTrR = 0; };
+            if nTrR > 0 && 1 +| nTrR <= size(&(*x).args) && indexOfByteIn(&trText, 60) < 0 {
+                tpR = [];
+                for ti in 0..nTrR {
+                    tIdx = 1 +| ti;
+                    if tIdx >= 0 && tIdx < size(&(*x).args) { tpR.push(renderArgText(st, get(&(*x).args, tIdx))); };
+                };
+                trText = catStrings(catSStr(trText, "<"), catSStr(joinWith(&tpR, ", "), ">"));
+            };
+            baseR = if size(trText.bytes) = 0 {
+                catStrings(catSStr(stText, "::"), clone((*x).name))
+            } else {
+                catStrings(catStrings(catSStr(catStrS("<", stText), " as "), trText), catStrS(">::", clone((*x).name)))
+            };
+            startA = 1 +| nTrR;
+            nArgsR = size(&(*x).args);
+            if startA >= 0 && startA < nArgsR {
+                apR = [];
+                for ai in startA..nArgsR {
+                    apR.push(renderArgText(st, nth(&(*x).args, ai)));
+                };
+                return catStrings(catSStr(baseR, "<"), catSStr(joinWith(&apR, ", "), ">"));
+            };
+            return baseR;
+        },
+        TyKind::Param => {
+            if isPackTypeName(&(*x).name) && size(st.pack.bytes) > 0 {
+                hash = indexOfByteIn(&(*x).name, 35);
+                if hash > 0 && hash < size(&(*x).name.bytes) {
+                    idxV = (*x).name.asStr().sub(hash + 1, size(&(*x).name.bytes));
+                    out = String::new();
+                    d0 = out.pushStrView("the type of get(");
+                    d1 = out.pushStr(&st.pack);
+                    d2 = out.pushStrView(", ");
+                    d3 = out.pushStrView(idxV);
+                    d4 = out.pushByte(toByte(41));
+                    return out;
+                };
+                if indexOfByteIn(&(*x).name, 64) > 0 {
+                    i = 0;
+                    while i < size(st.packElements) && i < size(st.packElementTexts)
+                        [{ affirm i >= 0; }] ~ {
+                        if get(st.packElements, i) = (*x).name { return catStrS("the type of ", clone(get(st.packElementTexts, i))); };
+                        i = i + 1;
+                    };
+                    return catStrS("the type of an element of ", clone(st.pack));
+                };
+            };
+            return clone((*x).name);
+        },
+        TyKind::Forall => {
+            names = clone((*x).types);
+            for i in 0..size(&(*x).sizes) { if i < size(&(*x).sizes) { names.push(clone(get(&(*x).sizes, i))); }; };
+            return catStrings(wrapped("<", joinWith(&names, ", "), ">"), render(st, nth(&(*x).args, 0)));
+        },
+        TyKind::Fn => {
+            parts = [];
+            i = 0;
+            while i < size(&(*x).args) - 1 [{ affirm i >= 0; }] ~ {
+                parts.push(render(st, nth(&(*x).args, i)));
+                i = i + 1;
+            };
+            return fnNameWithContract(parts, render(st, nth(&(*x).args, size(&(*x).args) - 1)), &(*x).name);
+        },
+        _ => { return String::fromStr("?"); },
+    };
+};
+fn indexOfByteIn(text: &String, b: Int) -> Int ~ {
+    i = 0;
+    for c in &text.bytes {
+        if toInt(c) = b { return i; };
+        i = i + 1;
+    };
+    return 0 - 1;
+};
+
+// What a contract, a validation statement or a define that forwards the pack is told
+fn forwardInProofText(pack: &String) -> String ~ {
+    return catStrings(catSStr(catStrS("forwarding ", clone(pack)), " in a contract or a validation statement is not supported yet: a contract uses size("), catStrings(catSStr(clone(pack), ") and get("), catSStr(clone(pack), ", i)")));
+};
