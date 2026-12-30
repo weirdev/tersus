@@ -21,10 +21,11 @@ import mir::analysis::fninfo {
     ownSplitEnv,
     prependSplitEnv
 };
-import mir::analysis::types { FieldSpec, TypeDeclInfo, baseNameOf, listElement };
+import mir::analysis::types { FieldSpec, TypeDeclInfo, baseNameOf, boxContent, listElement };
 import mir::encode::calls {
     assumeTypeIntAndFieldBounds,
     checkProofArgBounds,
+    checkProofArgBoundsStrict,
     indexInstances,
     isModelStorageName,
     isProofSeqLocal,
@@ -497,6 +498,36 @@ fn enumVariantOf(name: &String) -> String ~ {
     };
     return String::fromBytes(out);
 };
+fn fieldTyDirectBoundedInt(penv: &ProgramEnv, physical: Bool, ty: &List<Token>) -> Bool ~ {
+    inner = unwrapRefTokens(ty);
+    if typeIntKindBounded(&inner) is Option::Some { return true; };
+    if !physical {
+        bc = boxContent(&penv.storage, &inner);
+        if bc is Option::Some {
+            bv = (bc as Option::Some).value;
+            return typeIntKindBounded(&bv) is Option::Some;
+        };
+    };
+    return false;
+};
+fn structCtorAllFieldsVerified(
+    penv: &ProgramEnv,
+    physical: Bool,
+    specs: &List<FieldSpec>,
+    fields: &List<String>,
+    values: &List<ValueRef>
+) -> Bool ~ {
+    if size(fields) != size(values) || size(fields) != size(specs) { return false; };
+    for idx in 0..size(fields) {
+        if idx < size(specs) {
+            sf = &get(*specs, idx);
+            if get(*fields, idx) != (*sf).name || !fieldTyDirectBoundedInt(penv, physical, &(*sf).ty) {
+                return false;
+            };
+        };
+    };
+    return true;
+};
 fn checkFieldSpecListBounds(penv: &ProgramEnv, specs: &List<FieldSpec>, fields: &List<String>, values: &List<ValueRef>, steps: List<EncStep>, state: BuildState) -> StepsResult ~ {
     st = state;
     for idx in 0..size(fields) {
@@ -505,7 +536,11 @@ fn checkFieldSpecListBounds(penv: &ProgramEnv, specs: &List<FieldSpec>, fields: 
             for sf in specs {
                 if sf.name = fnm {
                     vref = get(values, idx);
-                    chk = checkProofArgBounds(penv, &sf.ty, &vref, steps, st);
+                    chk = if fieldTyDirectBoundedInt(penv, st.physical, &sf.ty) {
+                        checkProofArgBoundsStrict(penv, &sf.ty, &vref, steps, st)
+                    } else {
+                        checkProofArgBounds(penv, &sf.ty, &vref, steps, st)
+                    };
                     if !chk.ok { return chk; };
                     steps = chk.steps;
                     st = chk.state;
@@ -618,15 +653,21 @@ fn proofCtor(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, nameId: In
     dCf = mem::replace(&mut st.ctorFields, nextFields);
     curExtra = evalArgs.extra;
     steps = evalArgs.steps;
-    if !st.inTemplate {
+    checkedCtorType = String::new();
+    if !st.inTemplate && !st.symbols.skipIntRangeChecks {
         lookupName = enumOwnerOf(&cname);
         cb = baseNameOf(&lookupName);
         di1 = penv.table.decls.lookupIndex(&lookupName);
+        isVerifiedStruct = false;
         if di1 >= 0 {
-            chk1 = checkProofCtorDeclBounds(penv, penv.table.decls.valueRefAt(di1), &cname, &fields, &evalArgs.values, steps, st);
+            d1 = penv.table.decls.valueRefAt(di1);
+            chk1 = checkProofCtorDeclBounds(penv, d1, &cname, &fields, &evalArgs.values, steps, st);
             if !chk1.ok { return unmodeledProof(curExtra, chk1.state); };
             steps = chk1.steps;
             st = chk1.state;
+            if (*d1).isStruct && structCtorAllFieldsVerified(penv, st.physical, &(*d1).structFields, &fields, &evalArgs.values) {
+                isVerifiedStruct = true;
+            };
         } else {
             di2 = penv.table.decls.lookupIndex(&cb);
             if di2 >= 0 {
@@ -636,16 +677,22 @@ fn proofCtor(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, nameId: In
                 st = chk2.state;
             };
         };
-        if !st.inCalleeEnsures && !st.symbols.skipIntRangeChecks && variantFamily(&cname) = cname {
+        if !st.inCalleeEnsures && variantFamily(&cname) = cname {
             invRes = checkProofCtorInvariants(penv, &lookupName, &cb, &fields, &evalArgs.values, curExtra, steps, st);
             if !invRes.ok { return unmodeledProof(invRes.extra, invRes.state); };
             curExtra = invRes.extra;
             steps = invRes.steps;
             st = invRes.state;
         };
+        if isVerifiedStruct {
+            checkedCtorType = lookupName;
+        };
     };
     apply = applySymStep(local, ctorId, evalArgs.values);
     steps.push(apply);
+    if size(&checkedCtorType.bytes) > 0 && local >= 0 && local < 9223372036854775807 {
+        st.symbols.structLocalTypes.insert(0 - 1 - local, checkedCtorType);
+    };
     if variantFamily(&cname) != cname {
         vp = assumeVariantPredSteps(&cname, localRef(local), true, st);
         if vp.ok {
