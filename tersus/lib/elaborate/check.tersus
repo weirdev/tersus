@@ -108,6 +108,7 @@ import elaborate::core {
     unrefOf
 };
 import elaborate::dyn { isDynBoxTy, isDynRefMutTy, isDynRefTy, tyMayHoldMutDyn };
+import elaborate::elabstate { isModelSliceStruct };
 import elaborate::expr {
     freshElementType,
     hasDynOrConvertExpr,
@@ -238,10 +239,56 @@ import elaborate::traits {
     isClosureExpr,
     isMayDiverge,
     loadOutlivesFromWhere,
+    normalizeRelaxedBoundsWithScope,
     normalizeRelaxedDropBounds,
     optName,
+    recordNonDropAttrs,
+    repeatedName,
     templateOf,
     wherePredsOf
+};
+
+fn paramGhostInvariantInRelaxed(st: &St, t: Int, relaxed: &List<String>, depth: Int) -> Bool ~ {
+    if depth > 32 { return false; };
+    r = resolve(st, t);
+    if r < 0 || r >= size(&st.tys) { return false; };
+    x = tyAt(st, r);
+    match x.kind {
+        TyKind::Int
+        | TyKind::Byte
+        | TyKind::Bool
+        | TyKind::Word
+        | TyKind::Float
+        | TyKind::Addr
+        | TyKind::Block
+        | TyKind::Uninit
+        | TyKind::SizeConst
+        | TyKind::SizeParam
+        | TyKind::RegionSystem
+        | TyKind::RegionParam
+        | TyKind::RegionVar
+        | TyKind::LifetimeStatic
+        | TyKind::LifetimeParam
+        | TyKind::LifetimeVar => { return true; },
+        TyKind::Param => { return indexIn(relaxed, &x.name) < 0; },
+        TyKind::Ref | TyKind::MutRef => {
+            return size(&x.args) > 0 && paramGhostInvariantInRelaxed(st, get(&x.args, 0), relaxed, depth +| 1);
+        },
+        TyKind::Named => {
+            if isModelSliceStruct(st, &x.name) { return true; };
+            for a in &x.args {
+                if !paramGhostInvariantInRelaxed(st, a, relaxed, depth +| 1) { return false; };
+            };
+            return true;
+        },
+        TyKind::Tuple | TyKind::Array => {
+            for a in &x.args {
+                if !paramGhostInvariantInRelaxed(st, a, relaxed, depth +| 1) { return false; };
+            };
+            return true;
+        },
+        _ => { return false; },
+    };
 };
 
 // Statements: each gives back the statement it stands for (st.nid) and the types of its code (st.te.types)
@@ -389,7 +436,7 @@ fn checkItem(st: St, top: Bool, s: Int) -> St ~ {
         };
         st = checkItem(st, top, ad.s);
         if st.status != 0 { return st; };
-        if !(innerStmt is AstStatement::ImplDef) && !(innerStmt is AstStatement::TraitDef) && !(innerStmt is AstStatement::BoundedDef) && !(innerStmt is AstStatement::PredDef) {
+        if !(innerStmt is AstStatement::ImplDef) && !(innerStmt is AstStatement::TraitDef) && !(innerStmt is AstStatement::PredDef) {
             outs = clone(st.outs);
             if size(&outs) > 0 {
                 firstOut = get(&outs, 0);
@@ -613,6 +660,70 @@ fn checkItem(st: St, top: Bool, s: Int) -> St ~ {
                 bounds = takeBoundsOut(&mut st);
                 eqs = takeProjEqsOut(&mut st);
                 ceqs = mem::replace(&mut st.boundsRes.constEqs, []);
+                // Top-level generic functions whose only bounds are ?Drop/Drop relaxations have no
+                // trait dispatch, so check them as ordinary polymorphic functions with $nondrop
+                // attrs rather than templates (allowing ordinary generic functions and ?Drop impls
+                // to call them with their own type parameters).
+                onlyDropSyntax = size(&bounds) > 0 && size(&eqs) = 0 && size(&ceqs) = 0 && !isAsyncDecl(&st, &fnNameBd);
+                hasRelaxedSyntax = false;
+                if onlyDropSyntax {
+                    for b in &bounds {
+                        if b.n.startsWith("?") {
+                            baseB = b.n.slice(1, size(b.n.bytes));
+                            if isDropBoundName(&st, &baseB) && size(&b.ts) = 0 && !isProjOwnerKey(&b.p) && indexIn(&fs.types, &b.p) >= 0 {
+                                hasRelaxedSyntax = true;
+                            } else {
+                                onlyDropSyntax = false;
+                            };
+                        } else if !isDropBoundName(&st, &b.n) || size(&b.ts) != 0 || isProjOwnerKey(&b.p) || indexIn(&fs.types, &b.p) < 0 {
+                            onlyDropSyntax = false;
+                        };
+                    };
+                    for tp in &fs.types {
+                        if isPackTypeName(tp) { onlyDropSyntax = false; };
+                    };
+                };
+                if onlyDropSyntax && hasRelaxedSyntax && st.hasGenericAsync {
+                    let seenAsyncBd: HashSet<String> = HashSet::new();
+                    seenAsyncBd.insertBorrowed(&fnNameBd);
+                    if bodyMentionsAsyncTemplate(&st, value.stmts, &mut seenAsyncBd, 64) {
+                        onlyDropSyntax = false;
+                    };
+                };
+                if onlyDropSyntax && hasRelaxedSyntax {
+                    let candRel: List<String> = [];
+                    for b in &bounds {
+                        if b.n.startsWith("?") && indexIn(&candRel, &b.p) < 0 {
+                            candRel.push(clone(b.p));
+                        };
+                    };
+                    for pt in &fs.ptys {
+                        if !paramGhostInvariantInRelaxed(&st, pt, &candRel, 0) {
+                            onlyDropSyntax = false;
+                        };
+                    };
+                };
+                if onlyDropSyntax && hasRelaxedSyntax {
+                    if HashMap::contains(&st.fns, &fnNameBd) || HashMap::contains(&st.templates, &fnNameBd) || HashMap::contains(&st.stdNames, &fnNameBd) {
+                        return typeErrorSStr(st, fnNameBd, " is already defined");
+                    };
+                    bdParams = clone(fs.types);
+                    for z in &fs.sizes { bdParams.push(clone(z)); };
+                    twiceBd = repeatedName(&bdParams);
+                    if size(twiceBd.bytes) > 0 {
+                        return typeErrorSStr(st, catStrings(cat3S(fnNameBd, " names ", twiceBd), String::fromStr(" twice among its type and size parameters")), ": give one of them another name");
+                    };
+                    (normBdUnused, bdRelaxed) = normalizeRelaxedBoundsWithScope(&mut st, &fs.types, &bounds, &fnNameBd);
+                    if st.status != 0 { return st; };
+                    dNdBd = recordNonDropAttrs(&mut st, &fnNameBd, &bdRelaxed);
+                    outerBdRelaxed = clone(st.relaxedDropParams);
+                    st.relaxedDropParams = bdRelaxed;
+                    st = checkFunctionWith(st, top, fnNameBd, a.n, v, fs, false);
+                    st.relaxedDropParams = outerBdRelaxed;
+                    if st.status != 0 { return st; };
+                    p9vBd = [st.te.node]; st.outs = p9vBd;
+                    return st;
+                };
                 tm = templateOf(st, v, &bounds, bd.bs, &fs, 0 - 1);
                 tm.projEqs = eqs; tm.constEqs = ceqs;
                 st = declareTemplate(st, fnNameBd, bounds, tm);

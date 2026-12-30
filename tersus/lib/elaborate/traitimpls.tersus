@@ -71,6 +71,7 @@ import elaborate::check {
     fnSigOf,
     fnSigOfSystemRegion,
     functionValue,
+    paramGhostInvariantInRelaxed,
     stmtOf
 };
 import elaborate::consteval { ConstVal, emitConstValExpr, evalConstExpr };
@@ -3584,6 +3585,64 @@ fn checkImplFunctions(st: St, tname: &String, typeName: &String, selfName: &Stri
         };
         v = 0 - 1;
         bounded = (stmt is AstStatement::BoundedDef) || (stmt is AstStatement::WhereDef);
+        let methodRelaxed: List<String> = [];
+        hasMethodRelaxed = false;
+        if stmt is AstStatement::BoundedDef {
+            bdM = stmt as AstStatement::BoundedDef;
+            innerM = stmtOf(st, bdM.s);
+            if innerM is AstStatement::Assign {
+                aM = innerM as AstStatement::Assign;
+                vM = functionValue(st, aM.e);
+                isAsyncBdM = methodAttrs >= 0 && attrsHaveAsync(&st.nodes, methodAttrs);
+                if vM >= 0 && !isAsyncBdM {
+                    st = boundsWithEqsOf(st, bdM.bs);
+                    if st.status != 0 { return st; };
+                    mBs = takeBoundsOut(&mut st);
+                    mEqs = takeProjEqsOut(&mut st);
+                    mCeqs = takeConstEqsOut(&mut st);
+                    fsM = implFnSigWithAsync(&mut st, vM, selfName, selfType, false);
+                    if st.status != 0 { return st; };
+                    onlyDropM = size(&mBs) > 0 && size(&mEqs) = 0 && size(&mCeqs) = 0;
+                    hasRelM = false;
+                    let candRelM: List<String> = [];
+                    if onlyDropM {
+                        for b in &mBs {
+                            if b.n.startsWith("?") {
+                                baseBM = b.n.slice(1, size(b.n.bytes));
+                                if isDropBoundName(&st, &baseBM) && size(&b.ts) = 0 && !isProjOwnerKey(&b.p) && indexIn(&fsM.types, &b.p) >= 0 {
+                                    hasRelM = true;
+                                    if indexIn(&candRelM, &b.p) < 0 { candRelM.push(clone(b.p)); };
+                                } else {
+                                    onlyDropM = false;
+                                };
+                            } else if !isDropBoundName(&st, &b.n) || size(&b.ts) != 0 || isProjOwnerKey(&b.p) || indexIn(&fsM.types, &b.p) < 0 {
+                                onlyDropM = false;
+                            };
+                        };
+                        for tp in &fsM.types {
+                            if isPackTypeName(tp) { onlyDropM = false; };
+                        };
+                        if onlyDropM && hasRelM {
+                            for pt in &fsM.ptys {
+                                if !paramGhostInvariantInRelaxed(&st, pt, &candRelM, 0) {
+                                    onlyDropM = false;
+                                };
+                            };
+                        };
+                    };
+                    if onlyDropM && hasRelM {
+                        mNameBd = nameText(&st.nodes, aM.n);
+                        (normMBUnused, relM) = normalizeRelaxedBoundsWithScope(&mut st, &fsM.types, &mBs, &mNameBd);
+                        if st.status != 0 { return st; };
+                        methodRelaxed = relM;
+                        hasMethodRelaxed = true;
+                        bounded = false;
+                        curS = bdM.s;
+                        stmt = innerM;
+                    };
+                };
+            };
+        };
         if bounded {
             let noEqs: List<ProjEq> = [];
             st = boundedMethod(st, tname, typeName, selfName, selfType, curS, &noBounds, &noEqs, 0 - 1, 0 - 1);
@@ -3610,6 +3669,12 @@ fn checkImplFunctions(st: St, tname: &String, typeName: &String, selfName: &Stri
                 fs = implFnSigWithAsync(&mut st, v, selfName, selfType, isAsyncM);
                 rewritten = st.ok;
                 native = nativeFn(&st.nodes, v);
+                outerMethodRel = clone(st.relaxedDropParams);
+                if hasMethodRelaxed {
+                    for mr in &methodRelaxed {
+                        if indexIn(&st.relaxedDropParams, mr) < 0 { st.relaxedDropParams.push(clone(mr)); };
+                    };
+                };
                 if size(&st.relaxedDropParams) > 0 {
                     let implMRel: List<String> = [];
                     for mtp in &fs.types {
@@ -3628,9 +3693,11 @@ fn checkImplFunctions(st: St, tname: &String, typeName: &String, selfName: &Stri
                 if size(tname.bytes) > 0 {
                     expectAsync = traitMethodIsAsync(&st, tname, &part);
                     if expectAsync && !isAsyncM {
+                        st.relaxedDropParams = outerMethodRel;
                         return typeErrorCat(st, catStrS("impl of ", clone(*tname)), catStrS("::", catSStr(part, " must be async fn")));
                     };
                     if !expectAsync && isAsyncM {
+                        st.relaxedDropParams = outerMethodRel;
                         return typeError3S(st, clone(*tname), "::", catSStr(part, " is not an async fn in its trait"));
                     };
                 };
@@ -3644,7 +3711,7 @@ fn checkImplFunctions(st: St, tname: &String, typeName: &String, selfName: &Stri
                         sigNodeM = st.nid;
                         tmM = templateOf(st, v, &noBsM, emptyBsM, &fs, sigNodeM);
                         st = declareTemplate(st, clone(name), noBsM, tmM);
-                        if st.status != 0 { return st; };
+                        if st.status != 0 { st.relaxedDropParams = outerMethodRel; return st; };
                         if size(tname.bytes) > 0 {
                             futNameM = asyncFutureName(&name);
                             st = asyncGenericParams(st, &fs.sizes, &fs.types);
@@ -3660,7 +3727,7 @@ fn checkImplFunctions(st: St, tname: &String, typeName: &String, selfName: &Stri
                         hasSpecM = hasInsM || hasPostM;
                         spPredM = if hasPostM { asyncSpecPredSpec(&st, fs.rty) } else { String::new() };
                         st = preRegisterAsyncFnWith(st, clone(name), &fs, isMayDiverge(&st, native.term), hasSpecM, hasPostM, spPredM, native.ins, native.outs, native.stmts);
-                        if st.status != 0 { return st; };
+                        if st.status != 0 { st.relaxedDropParams = outerMethodRel; return st; };
                         asyncStructM = st.nid;
                         if size(tname.bytes) > 0 {
                             futNameM = asyncFutureName(&name);
@@ -3670,6 +3737,7 @@ fn checkImplFunctions(st: St, tname: &String, typeName: &String, selfName: &Stri
                 };
                 if v >= 0 {
                     st = checkFunctionWith(st, true, clone(name), a.n, v, clone(fs), rewritten);
+                    st.relaxedDropParams = outerMethodRel;
                     if st.status != 0 { return st; };
                     fnOutNodeM = st.nid;
                     fnOutTysM = takeTeTypes(&mut st);
@@ -3684,6 +3752,8 @@ fn checkImplFunctions(st: St, tname: &String, typeName: &String, selfName: &Stri
                         for stM in &st.te.types { types.push(stM); };
                     };
                     st.nid = fnOutNodeM; st.te = TE { node: 0 - 1, types: fnOutTysM };
+                } else {
+                    st.relaxedDropParams = outerMethodRel;
                 };
             };
         };
