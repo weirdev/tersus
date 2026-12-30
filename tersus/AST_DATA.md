@@ -709,9 +709,9 @@ declaration records; `AstData` depends on `Syntax`, not the checker.
 Immutable input is indexed once; consumed state uses lightweight checkpoints
 and append-only arena rollback. Flat arena-list emission is iterative.
 `lib/data/unicode/unicode.tersus` is checked in: balanced comparisons over the
-Unicode 15.0 general categories (letter is L*, upper is Lu or Lt, lower is Ll,
-alphanum is L* or N*), split into functions of at most 32 intervals so that each
-validates. `dev/parser-unicode/generate.py` writes it and refuses to run on a
+Unicode 15.0 general categories (letter is L*, upper is Lu or Lt), split into
+functions of at most 32 intervals so that each validates.
+`dev/parser-unicode/generate.py` writes it and refuses to run on a
 Python whose `unicodedata` is not Unicode 15.0, so a regeneration cannot change
 the tables unnoticed; moving to another Unicode version is a change of that
 script. P1, the elaborator's in-process parser and the frontend fingerprint all
