@@ -105,6 +105,7 @@ def manifest(compiler):
                 native('elf_audit_test', ('compiler',), entry_finish=True),
                 python('direct_loop_guards'),
                 python('clone_elision'),
+                python('owned_row_keys'),
                 python('worker_wire'),
             ]),
             # Part C inherits four workers for setup, then runs D3 with two.

@@ -23,6 +23,7 @@ import data::codec::codec {
     Token,
     Type,
     boxedClosureKey,
+    catSStr,
     closureModeTag,
     countAt,
     floatKindWire,
@@ -45,6 +46,13 @@ import elaborate::common::common { TyKind };
 pub import elaborate::common::common { hexText, quotedName };
 import elaborate::state {
     St,
+    Ty,
+    addTyIn,
+    instanceName,
+    lScopedIn,
+    rSystemIn,
+    simpleTyIn,
+    tyRef,
     allRegionsSystem,
     builtinValueAt,
     intText,
@@ -60,6 +68,7 @@ import elaborate::state {
     nth,
     resolve,
     tyAt,
+    typeErrorIn,
     wordKindOfTy,
     zonk,
     isLifetime,
@@ -818,9 +827,128 @@ fn tyToCodecType(st: &St, t: Int) -> Option<Type> ~ {
     };
 };
 fn emitTypeInNoProj(st: &mut St, t: Int) -> Int ~ {
-    built = tyToCodecType(st, t);
+    tc = canonicalVariantsIn(st, t);
+    built = tyToCodecType(st, tc);
     if built is Option::None { d = notModelledIn(st, String::fromStr("a type the data cannot write")); return 0; };
     return emitIn(st, AstNode::Type { value: (built as Option::Some).value });
+};
+// A variant type's name is its owner's instance name as the check first saw it, unknowns and all. This is the type with
+// each variant renamed after its constructor's owner at that owner's final type, unknowns as the lowering defaults them.
+fn canonicalVariantsIn(st: &mut St, t: Int) -> Int writes(st) ~ {
+    if !mentionsVariant(st, t) { return t; };
+    let expanding: HashSet<String> = HashSet::new();
+    let done: HashMap<Int, Int> = HashMap::new();
+    return renameVariantsIn(st, t, &mut expanding, &mut done);
+};
+fn mentionsVariant(st: &St, t: Int) -> Bool ~ {
+    xr = tyRef(st, resolve(st, t));
+    if !(xr is Option::Some) { return false; };
+    x = (xr as Option::Some).value;
+    if (*x).kind = TyKind::Variant { return true; };
+    for i in 0..size(&(*x).args) { if mentionsVariant(st, nth(&(*x).args, i)) { return true; }; };
+    return false;
+};
+// (expanding: the variants whose owners are being renamed, so an owner naming its own variant cannot loop; done: the
+// result for each type already renamed, so a type shared across arguments is renamed once)
+fn renameVariantsIn(st: &mut St, t: Int, expanding: &mut HashSet<String>, done: &mut HashMap<Int, Int>) -> Int writes(st, expanding, done) ~ {
+    dIdx = done.lookupIndex(&t);
+    if dIdx >= 0 { return *done.valueRefAt(dIdx); };
+    r = resolve(st, t);
+    xr = tyRef(st, r);
+    if !(xr is Option::Some) {
+        d0 = done.insert(t, r);
+        return r;
+    };
+    xRef = (xr as Option::Some).value;
+    if (*xRef).kind != TyKind::Variant && size(&(*xRef).args) = 0 {
+        d0 = done.insert(t, r);
+        return r;
+    };
+    x = tyAt(st, r);
+    out = r;
+    if x.kind = TyKind::Variant {
+        if !expanding.contains(&x.name) {
+            cIdx = st.ctors.lookupIndex(&x.name);
+            if cIdx >= 0 {
+                ownerTy = (*st.ctors.valueRefAt(cIdx)).ownerTy;
+                ownerLen = size(&(*st.ctors.valueRefAt(cIdx)).owner.bytes);
+                if ownerTy >= 0 && ownerLen < size(&x.name.bytes) {
+                    let path: HashSet<String> = HashSet::new();
+                    dP = path.insertBorrowed(&x.name);
+                    if variantNamesItself(st, ownerTy, &mut path) {
+                        dE = typeErrorIn(st, catSStr(&x.name, " is a variant of a type that holds it, so its type would never end"));
+                    } else {
+                        zOwner = zonk(st, ownerTy);
+                        dOwner = defaultedUnknownsIn(st, zOwner, false);
+                        d1 = expanding.insertBorrowed(&x.name);
+                        owner = renameVariantsIn(st, dOwner, expanding, done);
+                        d2 = expanding.remove(&x.name);
+                        name = instanceName(st, owner);
+                        suffix = x.name.slice(ownerLen, size(&x.name.bytes));
+                        d3 = name.pushStr(&suffix);
+                        if name != x.name {
+                            out = addTyIn(st, Ty { kind: TyKind::Variant, name: name, args: [], n: 0, flag: false, sizes: [], types: [] });
+                        };
+                    };
+                };
+            };
+        };
+    } else {
+        args = List::withCapacity(size(&x.args));
+        changed = false;
+        for a in &x.args {
+            ra = renameVariantsIn(st, a, expanding, done);
+            if ra != a { changed = true; };
+            args.push(ra);
+        };
+        if changed {
+            x.args = args;
+            out = addTyIn(st, x);
+        };
+    };
+    d = done.insert(t, out);
+    return out;
+};
+// (path: the variants whose owners are being walked; a variant met again on it is named after itself, endlessly)
+fn variantNamesItself(st: &St, t: Int, path: &mut HashSet<String>) -> Bool writes(path) ~ {
+    xr = tyRef(st, resolve(st, t));
+    if !(xr is Option::Some) { return false; };
+    x = (xr as Option::Some).value;
+    if (*x).kind = TyKind::Variant {
+        if path.contains(&(*x).name) { return true; };
+        cIdx = st.ctors.lookupIndex(&(*x).name);
+        if cIdx < 0 { return false; };
+        ownerTy = (*st.ctors.valueRefAt(cIdx)).ownerTy;
+        if ownerTy < 0 { return false; };
+        d1 = path.insertBorrowed(&(*x).name);
+        cyclic = variantNamesItself(st, ownerTy, path);
+        d2 = path.remove(&(*x).name);
+        return cyclic;
+    };
+    for i in 0..size(&(*x).args) { if variantNamesItself(st, nth(&(*x).args, i), path) { return true; }; };
+    return false;
+};
+pub fn defaultedUnknownsIn(st: &mut St, t: Int, defaultRegions: Bool) -> Int writes(st) ~ {
+    r = resolve(st, t);
+    x = tyAt(st, r);
+    match x.kind {
+        TyKind::Var => { return simpleTyIn(st, TyKind::Int); },
+        TyKind::LifetimeVar => { return lScopedIn(st); },
+        TyKind::RegionVar => { return rSystemIn(st); },
+        TyKind::RegionParam | TyKind::RegionLocal => { if defaultRegions { return rSystemIn(st); }; },
+        _ => { },
+    };
+    if size(&x.args) = 0 { return r; };
+    args = List::withCapacity(size(&x.args));
+    changed = false;
+    for a in &x.args {
+        da = defaultedUnknownsIn(st, a, defaultRegions);
+        if da != a { changed = true; };
+        args.push(da);
+    };
+    if !changed { return r; };
+    x.args = args;
+    return addTyIn(st, x);
 };
 fn emitTypeRecord(st: &mut St, t: Int) -> Int writes(st) ~ {
     return emitTypeInNoProj(st, t);
