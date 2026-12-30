@@ -13,7 +13,6 @@ import data::codec::codec {
     intKindFromWire,
     intKindMinDecimal,
     intKindMaxDecimal,
-    intKindMaxPlusOneDecimal,
     decimalCmp,
     FloatKind,
     floatKindBits,
@@ -204,14 +203,14 @@ fn checkDestIntRange(fnInfo: &FnInfo, dest: Int, steps: List<EncStep>, state: Bu
     if dkOpt is Option::Some {
         dk = (dkOpt as Option::Some).value;
         loDec = intKindMinDecimal(dk);
-        hiDec = intKindMaxPlusOneDecimal(dk);
+        hiDec = intKindMaxDecimal(dk);
         low = literalBigInt(loDec.toString(), state);
         if !low.ok { return badBinary(steps, low.state); };
         high = literalBigInt(hiDec.toString(), low.state);
         if !high.ok { return badBinary(steps, high.state); };
         s2 = steps;
         s2.push(checkStep(3, termRef(low.id), localRef(dest)));
-        s2.push(checkStep(2, localRef(dest), termRef(high.id)));
+        s2.push(checkStep(3, localRef(dest), termRef(high.id)));
         return BinaryResult { ok: true, steps: s2, state: high.state, isCompare: false, rel: 0 - 1, leftLocal: 0, rightLocal: 0 };
     };
     return BinaryResult { ok: true, steps: steps, state: state, isCompare: false, rel: 0 - 1, leftLocal: 0, rightLocal: 0 };
@@ -376,6 +375,82 @@ fn disqualifyBlockNonArith(blk: &FullBlock, disqualified: &mut HashSet<Int>) -> 
 };
 // In a ghost fn, an unnamed int temp whose defs and uses stay inside exact binary arithmetic
 // or comparisons is never stored, passed, or assumed in range, so it evaluates in exact integers.
+fn rowUsesErasedLocal(row: &List<Token>, erased: &HashSet<Int>, start: Int) -> Bool ~ {
+    nr = size(row);
+    if start < 0 || start >= nr { return false; };
+    if wordIs(row, start, "borrow") || wordIs(row, start, "borrowmut") || wordIs(row, start, "takefield") || wordIs(row, start, "taketupleindex") {
+        if start +| 1 < nr {
+            rl = integerAt(row, start +| 1);
+            if rl is Option::Some {
+                lv = (rl as Option::Some).value;
+                if erased.contains(&lv) { return true; };
+            };
+        };
+    };
+    k = start;
+    while k + 1 < nr [{ affirm k >= 0; affirm k <= nr; }] shrinks nr - k {
+        if wordIs(row, k, "copy") || wordIs(row, k, "move") {
+            lo = integerAt(row, k + 1);
+            if lo is Option::Some {
+                lv = (lo as Option::Some).value;
+                if erased.contains(&lv) { return true; };
+            };
+        };
+        k = k + 1;
+    };
+    return false;
+};
+fn erasedLocalsPass(info: &FnInfo, erased: &mut HashSet<Int>) -> Bool writes(erased) ~ {
+    changed = false;
+    for blk in &info.blocks {
+        for row in &blk.lines {
+            if wordIs(row, 0, "assign") {
+                dOpt = integerAt(row, 1);
+                if dOpt is Option::Some {
+                    d = (dOpt as Option::Some).value;
+                    if !erased.contains(&d) && rowUsesErasedLocal(row, erased, 2) {
+                        erased.insert(d);
+                        changed = true;
+                    };
+                };
+            } else if wordIs(row, 0, "call") {
+                nr = size(row);
+                if nr >= 3 {
+                    dOpt = integerAt(row, nr - 2);
+                    if dOpt is Option::Some {
+                        d = (dOpt as Option::Some).value;
+                        if !erased.contains(&d) && rowUsesErasedLocal(row, erased, 1) {
+                            erased.insert(d);
+                            changed = true;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return changed;
+};
+fn computeErasedLocals(info: &FnInfo) -> HashSet<Int> ~ {
+    let erased: HashSet<Int> = HashSet::new();
+    for lid in &info.localIds {
+        li = info.locals.lookupIndex(&lid);
+        if li >= 0 && ((*info.locals.valueRefAt(li)).kind is LocalKind::Ghost) {
+            erased.insert(lid);
+        };
+    };
+    if erased.size() = 0 { return erased; };
+    maxPass = size(&info.localIds) + 1;
+    pass = 0;
+    changed = true;
+    while changed && pass < maxPass
+        [{ affirm pass >= 0; affirm pass <= maxPass; }]
+        shrinks maxPass - pass
+    {
+        changed = erasedLocalsPass(info, &mut erased);
+        pass = pass + 1;
+    };
+    return erased;
+};
 fn computeExactGhostTemps(penv: &ProgramEnv, info: &FnInfo) -> HashSet<Int> ~ {
     let out: HashSet<Int> = HashSet::new();
     if !HashSet::contains(&penv.ghostFns, &info.name) { return out; };
@@ -533,14 +608,14 @@ fn assumeDestIntRange(fnInfo: &FnInfo, dest: Int, steps: List<EncStep>, state: B
     if dkOpt is Option::Some {
         dk = (dkOpt as Option::Some).value;
         loDec = intKindMinDecimal(dk);
-        hiDec = intKindMaxPlusOneDecimal(dk);
+        hiDec = intKindMaxDecimal(dk);
         low = literalBigInt(loDec.toString(), state);
         if !low.ok { return StepsResult { ok: false, steps: steps, state: low.state }; };
         high = literalBigInt(hiDec.toString(), low.state);
         if !high.ok { return StepsResult { ok: false, steps: steps, state: high.state }; };
         s2 = steps;
         s2.push(assumeStep(3, termRef(low.id), localRef(dest)));
-        s2.push(assumeStep(2, localRef(dest), termRef(high.id)));
+        s2.push(assumeStep(3, localRef(dest), termRef(high.id)));
         return StepsResult { ok: true, steps: s2, state: high.state };
     };
     return StepsResult { ok: true, steps: steps, state: state };
@@ -968,10 +1043,10 @@ fn scalarListOp(penv: &ProgramEnv, fnInfo: &FnInfo, op: &String, dest: Int, row:
                                 };
                                 low = literalBigInt(intKindMinDecimal(dk).toString(), st); st = low.state;
                                 if low.ok {
-                                    high = literalBigInt(intKindMaxPlusOneDecimal(dk).toString(), st); st = high.state;
+                                    high = literalBigInt(intKindMaxDecimal(dk).toString(), st); st = high.state;
                                     if high.ok {
                                         if needLo { steps.push(checkStep(3, termRef(low.id), clone(val.refVal))); };
-                                        if needHi { steps.push(checkStep(2, clone(val.refVal), termRef(high.id))); };
+                                        if needHi { steps.push(checkStep(3, clone(val.refVal), termRef(high.id))); };
                                         steps.push(assignStep(dest, val.refVal));
                                         ok = true;
                                     };
@@ -998,10 +1073,10 @@ fn scalarListOp(penv: &ProgramEnv, fnInfo: &FnInfo, op: &String, dest: Int, row:
                                 ok = false;
                                 low = literalBigInt(intKindMinDecimal(dk).toString(), st); st = low.state;
                                 if low.ok {
-                                    high = literalBigInt(intKindMaxPlusOneDecimal(dk).toString(), st); st = high.state;
+                                    high = literalBigInt(intKindMaxDecimal(dk).toString(), st); st = high.state;
                                     if high.ok {
                                         steps.push(assumeStep(3, termRef(low.id), localRef(dest)));
-                                        steps.push(assumeStep(2, localRef(dest), termRef(high.id)));
+                                        steps.push(assumeStep(3, localRef(dest), termRef(high.id)));
                                         ok = true;
                                     };
                                 };
@@ -1215,6 +1290,7 @@ struct BlockEncoding { pub ok: Bool, pub extra: List<AstNode>, pub value: EncBlo
 struct ScalarBlocksAcc { pub ok: Bool, pub extra: List<AstNode>, pub blocks: List<EncBlock>, pub state: BuildState, pub nextSynthBlock: Int };
 
 struct ScalarContext {
+    pub erasedLocals: HashSet<Int>,
     pub refs: RefContext,
     pub regions: HashMap<Int, HashSet<Int>>,
     pub guardGraph: LoopGuardGraph,
@@ -1231,6 +1307,27 @@ struct ScalarContext {
 };
 
 struct BuildCtxResult { pub ok: Bool, pub ctx: ScalarContext };
+fn useSourceHasDestIntRange(fnInfo: &FnInfo, destId: Int, row: &List<Token>, state: &BuildState) -> Bool ~ {
+    dIdx = fnInfo.locals.lookupIndex(&destId);
+    if dIdx < 0 { return false; };
+    if !((*fnInfo.locals.valueRefAt(dIdx)).kind is LocalKind::Temp) { return false; };
+    dkOpt = destIntKind(fnInfo, destId);
+    if !(dkOpt is Option::Some) { return false; };
+    dk = (dkOpt as Option::Some).value;
+    if wordIs(row, 3, "const") {
+        return wordIs(row, 4, "int") || wordIs(row, 4, "byte") || wordIs(row, 4, "typedint");
+    };
+    if (wordIs(row, 3, "copy") || wordIs(row, 3, "move")) && size(row) = 5 {
+        srcOpt = integerAt(row, 4);
+        if srcOpt is Option::Some {
+            srcId = (srcOpt as Option::Some).value;
+            if state.symbols.exactGhostTemps.contains(&srcId) { return false; };
+            skOpt = destIntKind(fnInfo, srcId);
+            if skOpt is Option::Some { return (skOpt as Option::Some).value = dk; };
+        };
+    };
+    return false;
+};
 fn finishTypedBlockSteps(
     penv: &ProgramEnv,
     fnInfo: &FnInfo,
@@ -1287,7 +1384,7 @@ fn scalarAssignment(
         conds = acc.conditions; conds.remove(&destId);
         return finishTypedBlockSteps(penv, fnInfo, destId, true, ctx.refs.modelled, sr.extra, StepsResult { ok: sr.ok, steps: appendSteps(acc.steps, &sr.steps), state: sr.state }, conds);
     };
-    comp = encodeCompositeAssignment(penv, fnInfo, destId, row, TypedSteps { ok: acc.ok, extra: acc.extra, steps: acc.steps, state: acc.state });
+    comp = encodeCompositeAssignment(penv, &ctx.erasedLocals, fnInfo, destId, row, TypedSteps { ok: acc.ok, extra: acc.extra, steps: acc.steps, state: acc.state });
     if comp.handled {
         exempt = wordIs(row, 2, "makedata") || wordIs(row, 2, "maketuple") || (wordIs(row, 2, "listop") && (textStrAt(row, 3).same("fromList") || textStrAt(row, 3).same("newArray")));
         ok = comp.ok && (exempt || ctx.refs.modelled);
@@ -1309,8 +1406,13 @@ fn scalarAssignment(
         if bin.isCompare {
             nextConds.insert(destId, CondEntry { relation: bin.rel, leftLocal: bin.leftLocal, rightLocal: bin.rightLocal });
         };
-        if !bin.isCompare && ctx.refs.modelled && bin.state.symbols.exactGhostTemps.contains(&destId) {
-            return BlockSteps { ok: true, extra: comp.extra, steps: bin.steps, state: bin.state, conditions: nextConds };
+        if !bin.isCompare && ctx.refs.modelled {
+            if bin.state.symbols.exactGhostTemps.contains(&destId) {
+                return BlockSteps { ok: true, extra: comp.extra, steps: bin.steps, state: bin.state, conditions: nextConds };
+            };
+            if !wordIs(row, 3, "mod") && (destIntKind(fnInfo, destId) is Option::Some) {
+                return BlockSteps { ok: true, extra: comp.extra, steps: bin.steps, state: bin.state, conditions: nextConds };
+            };
         };
         return finishTypedBlockSteps(penv, fnInfo, destId, !bin.isCompare, ctx.refs.modelled, comp.extra, StepsResult { ok: true, steps: bin.steps, state: bin.state }, nextConds);
     };
@@ -1322,6 +1424,9 @@ fn scalarAssignment(
     assign = assignStep(destId, source.refVal);
     comp.steps.push(assign); p4t14 = mem::replace(&mut comp.steps, []); result = StepsResult { ok: true, steps: p4t14, state: source.state };
     conds = acc.conditions; conds.remove(&destId);
+    if ctx.refs.modelled && useSourceHasDestIntRange(fnInfo, destId, row, &result.state) {
+        return BlockSteps { ok: true, extra: comp.extra, steps: result.steps, state: result.state, conditions: conds };
+    };
     return finishTypedBlockSteps(penv, fnInfo, destId, true, ctx.refs.modelled, comp.extra, result, conds);
 };
 fn rejectedBlock(extra: List<AstNode>, state: BuildState) -> BlockEncoding ~ {
@@ -1346,7 +1451,7 @@ fn scalarCall(
     cBlkIdx = blockIndexById(caller, id);
     emptyBlk = FullBlock { id: id, lines: [] };
     cBlkRef = if cBlkIdx >= 0 && cBlkIdx < size(&caller.blocks) { &get(caller.blocks, cBlkIdx) } else { &emptyBlk };
-    called = callProof(penv, caller, termInfo, cBlkRef, row, accExtra, accState);
+    called = callProof(penv, &ctx.erasedLocals, caller, termInfo, cBlkRef, row, accExtra, accState);
     target = called.target;
     fx = finishCallEffects(penv, &ctx.refs, caller, ctx.trackDefined, endDefined, row, called);
     if !fx.ok { return rejectedBlock(fx.extra, fx.state); };
@@ -2087,6 +2192,7 @@ fn buildScalarContextFrom(
     return BuildCtxResult {
         ok: live.ok,
         ctx: ScalarContext {
+            erasedLocals: computeErasedLocals(info),
             refs: refs,
             regions: regions,
             guardGraph: loopGuardGraph(info),
