@@ -85,10 +85,12 @@ def manifest(compiler):
                 native('worker_pack_origins', mir, (compiler,), entry_finish=True),
                 python('check_pack_origins'),
                 Suite('raw-task-source', ['python3', 'scripts/update_raw_task_source.py', '--check']),
+                python('native_declarations'),
             ]),
             Lane(2, [
                 python('protected_payloads'),
                 native('protected_payload_units', ('data', 'mir'), entry_finish=True),
+                native('selected_imports', mir, checked=False, entry_finish=True),
             ]),
         ]),
         Bucket('integration-heavy-b2', [
@@ -119,8 +121,6 @@ def manifest(compiler):
                 native('property_models'),
                 *both('inproc_workers'),
                 *both('os_linux_freestanding'),
-                native('native_interfaces', mir, checked=False, entry_finish=True),
-                native('selected_imports', mir, checked=False, entry_finish=True),
             ]),
         ]),
         Bucket('integration-patterns-a', [Lane(4, [
@@ -138,7 +138,7 @@ def manifest(compiler):
             Lane(2, [native('mir_passes_and_cli_p2', mir, entry_finish=True)]),
         ]),
         Bucket('integration-patterns-b2', [
-            Lane(2, [patterns('b2')]),
+            Lane(2, [patterns('b2b')]),
             Lane(2, [Suite('check_max_flow_certificate', ['bash', 'tests/integration/check_max_flow_certificate.sh', compiler])]),
         ]),
         Bucket('integration-runtime-a', [
@@ -153,7 +153,6 @@ def manifest(compiler):
                 python('clone_elision'),
                 python('worker_wire'),
                 python('source_fixtures'),
-                python('native_declarations'),
                 python('test_reports'),
                 native('test_schedule', ('testrun',)),
                 Suite('test_weights', ['python3', 'tests/integration/test_weights.py']),
@@ -178,6 +177,7 @@ def manifest(compiler):
                 native('os_threads_posix', checked=False, opt=False),
                 native('io_pool_teardown'),
                 *both('io_pool_teardown_posix'),
+                native('native_interfaces', mir, checked=False, entry_finish=True),
             ]),
             Lane(2, [
                 Suite('check-alloc', ['python3', 'scripts/perf_guard.py', 'check-alloc', compiler]),
@@ -193,6 +193,7 @@ def manifest(compiler):
                     'python3', '-O', 'tests/integration/loop_observation.py',
                     compiler, str(ROOT), os.environ.get('RUNNER_TEMP') or tempfile.gettempdir(),
                 ]),
+                patterns('b2a'),
             ]),
         ]),
     ]

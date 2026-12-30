@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Same entrypoint for the flat-patterns CI buckets (--part=a / --part=b / --part=b1 / --part=b2 / --part=c) and local runs (--part=all).
+# Same entrypoint for the flat-patterns CI buckets (--part=a / --part=b / --part=b1 / --part=b2 / --part=b2a / --part=b2b / --part=c) and local runs (--part=all).
 set -euo pipefail
 repo=$(cd -- "$(dirname -- "$0")/.." && pwd)
 part="all"
@@ -17,7 +17,7 @@ while [[ $# -gt 0 ]]; do
             ;;
         --part)
             if [[ $# -lt 2 ]]; then
-                printf 'missing value for --part (expected all, a, b, b1, b2, or c)\n' >&2
+                printf 'missing value for --part (expected all, a, b, b1, b2, b2a, b2b, or c)\n' >&2
                 exit 2
             fi
             part="$2"
@@ -49,9 +49,9 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 case "$part" in
-    all|a|b|b1|b2|c) ;;
+    all|a|b|b1|b2|b2a|b2b|c) ;;
     *)
-        printf 'invalid --part value: %s (expected all, a, b, b1, b2, or c)\n' "$part" >&2
+        printf 'invalid --part value: %s (expected all, a, b, b1, b2, b2a, b2b, or c)\n' "$part" >&2
         exit 2
         ;;
 esac
@@ -236,7 +236,7 @@ run_rest() {
     ) > "$WORK_TMP/rest.log" 2>&1
 }
 
-run_loop_meta() {
+run_loop_meta_a() {
     local workers="$1"
     (
         set -euo pipefail
@@ -246,9 +246,28 @@ run_loop_meta() {
             --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/loop_cutpoint_validation.tersus
         run_zero "$compiler" -O1 --package-root data="$PWD/lib/data" --package-root compiler="$PWD/compiler" \
             --freestanding-checked run tests/integration/wire_template_bounds.tersus
+    ) > "$WORK_TMP/loop_meta_a.log" 2>&1
+}
+
+run_loop_meta_b() {
+    local workers="$1"
+    (
+        set -euo pipefail
+        export TERSUS_VALIDATOR_BIN="$VAL_BIN"
+        export TERSUS_VAL_WORKERS="$workers"
         run_zero "$compiler" -O1 --package-root data="$PWD/lib/data" --package-root mir="$PWD/lib/mir" \
             --freestanding-checked run tests/integration/loop_exit_metadata.tersus
         python3 tests/integration/loop_exit_metadata.py "$compiler"
+    ) > "$WORK_TMP/loop_meta_b.log" 2>&1
+}
+
+run_loop_meta() {
+    local workers="$1"
+    (
+        set -euo pipefail
+        trap 'cat "$WORK_TMP"/loop_meta_a.log "$WORK_TMP"/loop_meta_b.log 2>/dev/null || true' EXIT
+        run_loop_meta_a "$workers"
+        run_loop_meta_b "$workers"
     ) > "$WORK_TMP/loop_meta.log" 2>&1
 }
 
@@ -338,6 +357,16 @@ case "$part" in
         run_loop_meta "${TERSUS_VAL_WORKERS:-4}" & p_loop_meta=$!
         wait "$p_loop_meta" || fail=1
         cat "$WORK_TMP/loop_meta.log"
+        ;;
+    b2a)
+        run_loop_meta_a "${TERSUS_VAL_WORKERS:-4}" & p_loop_meta_a=$!
+        wait "$p_loop_meta_a" || fail=1
+        cat "$WORK_TMP/loop_meta_a.log"
+        ;;
+    b2b)
+        run_loop_meta_b "${TERSUS_VAL_WORKERS:-4}" & p_loop_meta_b=$!
+        wait "$p_loop_meta_b" || fail=1
+        cat "$WORK_TMP/loop_meta_b.log"
         ;;
     c)
         run_loop_d3 2 & p_loop_d3=$!

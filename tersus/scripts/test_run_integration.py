@@ -91,7 +91,7 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(files, direct | delegated | helpers | manual)
         self.assertTrue(direct.isdisjoint(delegated | helpers | manual))
         parts = [s.argv[2] for s in self.suites if s.argv[1] == 'scripts/check-flat-pattern-integration.sh']
-        self.assertEqual(parts, ['--part=c', '--part=a', '--part=b1', '--part=b2'])
+        self.assertEqual(parts, ['--part=c', '--part=a', '--part=b1', '--part=b2b', '--part=b2a'])
 
     def test_parallel_lanes_and_checks(self):
         buckets = {b.name: b for b in self.buckets}
@@ -119,10 +119,10 @@ class ManifestTest(unittest.TestCase):
             ['flat-patterns-b1', 'profile_build', 'profile_entry'], ['mir_passes_and_cli_p2:checked'],
         ])
         self.assertEqual([s.name for s in heavy_b1.lanes[0].suites],
-                         ['worker_pack_origins:checked', 'check_pack_origins', 'raw-task-source'])
-        self.assertEqual(heavy_b1.lanes[0].suites[-1].argv[1:], ['scripts/update_raw_task_source.py', '--check'])
+                         ['worker_pack_origins:checked', 'check_pack_origins', 'raw-task-source', 'native_declarations'])
+        self.assertEqual(heavy_b1.lanes[0].suites[-2].argv[1:], ['scripts/update_raw_task_source.py', '--check'])
         self.assertEqual([s.name for s in heavy_b1.lanes[1].suites],
-                         ['protected_payloads', 'protected_payload_units:checked'])
+                         ['protected_payloads', 'protected_payload_units:checked', 'selected_imports:fast'])
         self.assertEqual([[s.name for s in lane.suites] for lane in heavy_b2.lanes], [
             ['mir_passes_cli_subproc:checked'],
         ])
@@ -138,7 +138,6 @@ class ManifestTest(unittest.TestCase):
             'parallel_passes_regression:checked', 'property_models:checked',
             'inproc_workers:checked', 'inproc_workers:fast',
             'os_linux_freestanding:checked', 'os_linux_freestanding:fast',
-            'native_interfaces:fast', 'selected_imports:fast',
         ])
         patterns_a = buckets['integration-patterns-a']
         self.assertEqual([s.name for s in patterns_a.lanes[0].suites], [
@@ -146,16 +145,17 @@ class ManifestTest(unittest.TestCase):
             'native_threads:checked', 'native_threads:fast',
         ])
         self.assertEqual([[s.name for s in lane.suites] for lane in patterns_b2.lanes], [
-            ['flat-patterns-b2'], ['check_max_flow_certificate'],
+            ['flat-patterns-b2b'], ['check_max_flow_certificate'],
         ])
         self.assertEqual([[s.name for s in lane.suites] for lane in runtime_a.lanes], [
             ['cache_and_seed_refusal:checked', 'failure_workers:checked', 'test_supervisor'],
             ['failure_stages', 'direct_loop_guards', 'clone_elision', 'worker_wire',
-             'source_fixtures', 'native_declarations', 'test_reports', 'test_schedule:checked', 'test_weights', 'test_integration_worker'],
+             'source_fixtures', 'test_reports', 'test_schedule:checked', 'test_weights', 'test_integration_worker'],
         ])
+        self.assertEqual([s.name for s in runtime_b.lanes[0].suites[-1:]], ['native_interfaces:fast'])
         self.assertEqual(runtime_b.lanes[1].suites[0].argv[1:3], ['scripts/perf_guard.py', 'check-alloc'])
-        self.assertEqual([s.name for s in runtime_b.lanes[1].suites[-2:]],
-                         ['validator_observation_launcher', 'loop_observation'])
+        self.assertEqual([s.name for s in runtime_b.lanes[1].suites[-3:]],
+                         ['validator_observation_launcher', 'loop_observation', 'flat-patterns-b2a'])
 
     def test_ci_latency_guardrails(self):
         # 1. No CI-default integration suite may pass --with-* or compile full lib/elaborate unconditionally.
@@ -376,12 +376,12 @@ if sys.argv[1] == os.environ.get('FAIL'):
         result = self.run_cli('worker_pack_origins', stdout='', stderr='worker diagnostic\n')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('worker diagnostic', result.stdout)
-        result = self.run_cli('freestanding_sys', stdout='0\n', fail='-O1')
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn('FAILED: freestanding_sys:checked (status 9)', result.stdout)
         result = self.run_cli('native_interfaces', stdout='0\n', fail='-O1')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('FAILED: native_interfaces:fast (status 9)', result.stdout)
+        result = self.run_cli('mir_passes_cli_subproc', stdout='0\n', fail='-O1')
         self.assertEqual(result.returncode, 9, result.stderr)
-        self.assertIn('FAILED: native_interfaces:fast (status 9)', result.stderr)
+        self.assertIn('FAILED: mir_passes_cli_subproc:checked (status 9)', result.stderr)
 
     def test_runtime_lane_separates_stdout_from_stderr_and_replays_both(self):
         result = self.run_cli('mt_alloc_cache', stdout='diagnostic\n7\n', stderr='0\n')
