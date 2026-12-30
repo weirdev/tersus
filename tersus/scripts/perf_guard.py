@@ -538,10 +538,27 @@ LOOKUP_CALL_RE = re.compile(r"(?:\bHashMap::lookup|\.\s*lookup)\s*\(")
 NONCOPY_DEFAULT_RE = re.compile(
     r"^(?:\[\s*\]|String::new\(\)|String::fromStr\(|HashMap::new\(\)|HashSet::new\(\)|Option::None|[A-Z][A-Za-z0-9_]*\s*\{)"
 )
+ALLOW_MARKER_RE = re.compile(r"perf-lint: allow\b")
+STR_CMP_METHOD = r"(?:eqStr|same|startsWith|endsWith|contains)"
+STD_PATH_CMP_RE = re.compile(
+    rf'\.\s*{STR_CMP_METHOD}\s*\(\s*"std\$'
+    rf'|"std\$[^"]*"\s*(?:\.\s*{STR_CMP_METHOD}\s*\(|==|!=|=(?![=>]))'
+)
+STD_PATH_RHS_EQ_RE = re.compile(r'(?:==|!=|(?<![=!<>])=(?!=))\s*"std\$')
+ASSIGNMENT_TARGET_RE = re.compile(
+    r"^\s*(?:(?:let|const)\s+(?:mut\s+)?)?\**\(?\**[A-Za-z_]\w*\)?(?:\.[A-Za-z_]\w*|\[[^\]]*\])*(?:\s*:[^=]*)?\s*$"
+)
+TEST_HARNESS_FILES = frozenset(
+    f"tersus/compiler/{name}.tersus" for name in ("nativetests", "testbatch", "testselection", "corpus")
+)
+TEST_HARNESS_DIRS = ("tersus/compiler/fixtures/", "tersus/compiler/testrunner/", "tersus/lib/std/testing/")
+DIAGNOSTIC_SNIFF_RE = re.compile(
+    r'\.\s*(?:startsWith|endsWith|contains)\s*\(\s*"(?:Type error:|Parse error|Lowering failed:|Move error:|internal:)'
+)
 
 
-def strip_strings_and_comments(line: str) -> str:
-    """Replace string literal contents and strip trailing // comments so lint avoids false positives."""
+def strip_strings_and_comments(line: str, keep_strings: bool = False) -> str:
+    """Strip trailing // comments and, unless keep_strings, blank string literal contents so lint avoids false positives."""
     out = []
     in_str = False
     esc = False
@@ -556,7 +573,8 @@ def strip_strings_and_comments(line: str) -> str:
                 esc = True
             elif c == '"':
                 in_str = False
-                out.append('"')
+            if keep_strings or not in_str:
+                out.append(c)
         else:
             if c == '"':
                 in_str = True
@@ -567,6 +585,10 @@ def strip_strings_and_comments(line: str) -> str:
                 out.append(c)
         i += 1
     return "".join(out)
+
+
+def find_line_comment(line: str) -> int:
+    return len(strip_strings_and_comments(line, keep_strings=True))
 
 
 def has_struct_spread(code: str, head_re: re.Pattern[str]) -> bool:
@@ -635,14 +657,43 @@ def has_noncopy_lookup(code: str) -> bool:
     return False
 
 
+def is_test_source(rel_path: str) -> bool:
+    """The test harness compares diagnostic text against expectations by design."""
+    return rel_path in TEST_HARNESS_FILES or rel_path.startswith(TEST_HARNESS_DIRS) or "tests" in rel_path.split("/")[:-1]
+
+
+def has_std_path_comparison(code: str) -> bool:
+    """Return True if a mangled `"std$..."` literal is compared, ignoring assignments such as `st.x = "std$..."`."""
+    if STD_PATH_CMP_RE.search(code):
+        return True
+    for m in STD_PATH_RHS_EQ_RE.finditer(code):
+        statement = re.split(r"[;{}]", code[: m.start()])[-1]
+        if not (m.group().startswith("=") and ASSIGNMENT_TARGET_RE.match(statement)):
+            return True
+    return False
+
+
 def check_line_antipatterns(rel_path: str, lineno: int, line: str) -> list[str]:
-    if "perf-lint: allow" in line:
+    comment_at = find_line_comment(line)
+    if ALLOW_MARKER_RE.search(line[comment_at:]):
         return []
     code = strip_strings_and_comments(line)
     stripped = code.lstrip()
     if not stripped:
         return []
     issues = []
+    if rel_path.startswith(("tersus/lib/", "tersus/compiler/")) and not is_test_source(rel_path):
+        literal_code = line[:comment_at]
+        if has_std_path_comparison(literal_code):
+            issues.append(
+                f"{rel_path}:{lineno}: mangled `\"std$...\"` path compared as a string — dispatch on a typed key "
+                f"(`LangItem`, `MirIntrinsic`, or a `defId` from `builtintable`/`langItemAt`) or annotate with `// perf-lint: allow`"
+            )
+        if DIAGNOSTIC_SNIFF_RE.search(literal_code):
+            issues.append(
+                f"{rel_path}:{lineno}: English diagnostic text matched by prefix/substring — branch on a structured status "
+                f"or annotate with `// perf-lint: allow`"
+            )
     if (
         rel_path.startswith("tersus/lib/elaborate/")
         or rel_path.startswith("tersus/lib/mir/")

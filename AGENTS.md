@@ -14,6 +14,17 @@ Every clone of a non-`Copy` value in Tersus must be explicit (`clone(x)`, `x.clo
 - Never generate structural `clone.*` helpers in `lib/mir/emit/`. Runtime copies dispatch to checked `Clone::clone` impls (or bitwise `copyWords` for `Copy`/non-`Clone`-dispatch types); `tersus.ll` must contain zero `define .*@.*clone\.` helper definitions.
 - Views of non-`Copy` values must be `Peek`ed in place with undisturbed owners enforced uniformly by `MirMoves` (`viewsDisturbed`) and `ownership` (`viewErrors`), never silently copied.
 
+## Anti-Special-Casing & Soundness Invariants
+Compiler, validator, and stdlib behavior must follow from typed identity, never from how a name or message renders. On newly added lines in `compiler/` and `lib/`, `perf_guard.py lint` rejects comparisons against mangled `"std$..."` literals (`eqStr`/`same`/`startsWith`/`endsWith`/`contains` or `=`/`!=`, in either operand order) and prefix/substring matching of English diagnostic text (`"Type error:"`, `"Parse error"`, `"Lowering failed:"`, `"Move error:"`, `"internal:"`). The test harness (`compiler/{nativetests,testbatch,testselection,corpus}.tersus`, `compiler/fixtures/`, `compiler/testrunner/`, `lib/std/testing/`) and `tests/` directories are exempt; mark an unavoidable case with a `// perf-lint: allow` comment.
+- **Typed keys and single tables over string dispatch**: dispatch builtins, intrinsics, lang items, model tags, and closure modes on typed enums (`AstPrim`, `MirIntrinsic`, `LangItem`, `ModelKind`, `ClosureMode`) or on an integer `defId` (declaration identity) resolved through one canonical table (`lib/elaborate/builtintable.tersus`, `langItemAt`).
+  - Never branch on rendered type or symbol strings (`"std$core$types$Option"`, `"Box<"`, `"Slice"`), and never keep a parallel name list beside the table: add a row, not a second matcher.
+- **Fail closed, never silently degrade**: an unknown tag, malformed wire or metadata record, unmaterialized generic variant, or exhausted budget returns an explicit error or diagnostic.
+  - Never fall back to `false`, empty facts, a `1`-word size, `clone(rec)` pass-through, or silent truncation.
+  - Guard recursive structural walks with an explicit active `seen` set, not a `fuel = N` cap that silently returns uncanonicalized output on deep inputs.
+- **Canonical names across module boundaries**: never bake unresolved inference variables (`?0`, `?l0`, `?r0`) into rendered names stored in AST, MIR, or ownership rows. Metadata emission and MIR lowering share one canonicalizer.
+- **Exact identity over prefix or substring sniffing**: classify user vs. std items, diagnostics, and vtable slots by typed definitions and structured statuses, never by bare names, `startsWith`/`endsWith`/`contains`, or English error text (`"Type error: "`, `"Lowering failed:"`, `"internal:"`).
+- **Delete retired paths completely**: removing a builtin, opcode, flag, or legacy representation removes its table row, wire tag, helpers, and dead tests in the same PR.
+
 ## Project Structure & Module Organization
 Tersus is self-hosted in Tersus under `tersus/`. There is no Haskell implementation or MIR interpreter (`MirEval` and `TERSUS_PARSER=interpreted` are retired; the only non-lowered MIR evaluation is the validator in `lib/validation/`).
 
