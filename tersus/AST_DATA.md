@@ -610,6 +610,13 @@ existing interface record. The two metadata references point to ascending
 Drop, Clone and Deref provider/callee pairs. Empty pairs mean checked absence;
 a half-empty pair is malformed. Legacy DTOs carry `Nothing`, not a checked
 empty map. Readers and printers preserve this distinction.
+Ownership entries are keyed by declared type names and by instances at their
+final types. An unknown lifetime in an instance is written `'_`, as the lowered
+MIR writes it, so no key names a unit-local inference variable (`?lN`), whose
+number would name a different lifetime in every other unit at link time. A
+variant type (`E<'_>::A`) is named the same way in keys and in the lowered MIR:
+by its constructor's owner at the owner's final type, with an unknown type
+argument as `Int` and an unknown lifetime as `'_`.
 
 The native elaborator produces this metadata only for version-2 requests,
 through its existing checked impl and bounded-call machinery. A selected callee

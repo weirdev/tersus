@@ -51,7 +51,15 @@ import elaborate::builtins { substitute };
 import elaborate::check { attrTargetName, mapExtendDeclAttrs, readAstAttrs, stmtOf };
 import elaborate::common::common { DeclAttr, TyKind };
 import elaborate::invariants { langTraitRefItem };
-import elaborate::out { emitIn, emitName, emitNames, pushTypeTokenText, typeTokenText };
+import elaborate::out {
+    canonicalVariantsIn,
+    defaultedUnknownsIn,
+    emitIn,
+    emitName,
+    emitNames,
+    pushTypeTokenText,
+    typeTokenText
+};
 import elaborate::records { codecTypeAt, listItems, nameText, nodeIn };
 import elaborate::state {
     StrPair,
@@ -597,7 +605,7 @@ fn wireFillRoleFact(dst: &mut RoleFact, src: &RoleFact) -> Int writes(dst) ~ {
 // (a size no use decided is kept by the lowering as it is, which the type's facts can name)
 fn wireDeferred(st: &St, t: Int) -> Bool ~ {
     ty = tyAt(st, resolve(st, t));
-    if ty.kind = TyKind::Param || ty.kind = TyKind::Var || ty.kind = TyKind::SizeParam || ty.kind = TyKind::RegionParam || ty.kind = TyKind::RegionLocal || ty.kind = TyKind::RegionVar { return true; };
+    if ty.kind = TyKind::Param || ty.kind = TyKind::Var || ty.kind = TyKind::SizeParam || ty.kind = TyKind::RegionParam || ty.kind = TyKind::RegionLocal || ty.kind = TyKind::RegionVar || ty.kind = TyKind::LifetimeVar { return true; };
     for a in &ty.args { if wireDeferred(st, a) { return true; }; };
     return false;
 };
@@ -608,24 +616,6 @@ fn wireGenericIn(st: &St, t: Int) -> Bool ~ {
     return false;
 };
 
-// The type with each unknown in it an Int, as the lowering makes it (lowerstate.defaultTy)
-fn wireDefaulted(st: St, t: Int) -> St ~ {
-    r = resolve(&st, t);
-    ty = tyAt(&st, r);
-    match ty.kind {
-        TyKind::Var => { return simpleTy(st, TyKind::Int); },
-        TyKind::RegionParam | TyKind::RegionLocal | TyKind::RegionVar => { return rSystem(st); },
-        _ => { },
-    };
-    if size(ty.args) = 0 { st.ty = r; return st; };
-    args = [];
-    for a in &ty.args {
-        st = wireDefaulted(st, a);
-        args.push(st.ty);
-    };
-    ty.args = args; dAt9 = addTyIn(&mut st, ty);
-    return st;
-};
 fn mergeWireBaseFactsAt(m: &mut HashMap<String, OwnershipFacts>, idx: Int, candidate: &OwnershipFacts) -> Int writes(m) ~ {
     if idx < 0 || idx >= m.size() { return 0; };
     factsMut = m.valueMutAt(idx);
@@ -639,7 +629,12 @@ fn wireComplete(st: St) -> St ~ {
     original = takeTE(&mut st);
     checked = clone(st.wireOwnership);
     bases = [];
-    for ti in 0..st.types.size() { bases.push(clone((*st.types.entryRef(ti)).key)); };
+    // (an instance the check declared while an unknown in it was undecided is keyed by that unknown's `?` number, which
+    // is this unit's own: its row is the one made for its final type below)
+    for ti in 0..st.types.size() {
+        key = &(*st.types.entryRef(ti)).key;
+        if (*key).find(toByte(63), 0) >= size(&(*key).bytes) { bases.push(clone(*key)); };
+    };
     for gi in 0..st.generics.size() { e = st.generics.entryRef(gi); if !st.types.contains(&(*e).key) { bases.push(clone((*e).key)); }; };
     for owner in &bases {
         candidate = wireBaseFacts(&st, owner);
@@ -660,8 +655,7 @@ fn wireComplete(st: St) -> St ~ {
         ty = tyAt(&st, t);
         // (an unknown is lowered as an Int, so the type lowered is that one)
         if ty.kind = TyKind::Named && wireDeferred(&st, t) && !wireGenericIn(&st, t) {
-            st = wireDefaulted(st, t);
-            t = st.ty;
+            t = defaultedUnknownsIn(&mut st, t, true);
             ty = tyAt(&st, t);
         };
         // (the facts are of declared types: the language's own, an array among them, have none)
@@ -684,7 +678,9 @@ fn wireComplete(st: St) -> St ~ {
                 t = st.ty;
                 ty = tyAt(&st, t);
             };
-            owner = rawInstanceName(&st, t);
+            keyTy = canonicalVariantsIn(&mut st, t);
+            if st.status != 0 { return st; };
+            owner = rawInstanceName(&st, keyTy);
             if !checked.contains(&owner) && seen.insertBorrowed(&owner) {
                 (st, wFacts) = wireFactsOf(st, t);
                 if st.status != 0 { return st; };
