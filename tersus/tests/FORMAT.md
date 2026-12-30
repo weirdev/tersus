@@ -1,5 +1,12 @@
 # `.tests` corpus format
 
+For ordinary text programs, use [source fixtures and Markdown doctests](../compiler/fixtures/README.md).
+The runner also discovers `.md` files and runs only explicitly annotated fences.
+`--bless` updates selected diagnostic snapshots after the expected stage and message match.
+It never updates the byte-framed cases below. Generated rerun commands omit
+`--bless`. Global `--no-prelude` and `--package-root` apply to both annotated
+fixtures and byte-framed cases; a case can also disable the prelude with `OPT no-prelude`.
+
 A suite is a sequence of cases. Blank lines and `#` comments may appear between
 cases. Blob lengths count **bytes**, not characters. Follow each blob with one
 newline that is not part of the blob. This lets a source contain `END`, CRLF,
@@ -29,29 +36,43 @@ END
 ## Discovery and selection
 
 ```text
-tersus test [--list] [--filter TEXT | --exact ID] [--skip TEXT]... [--shard k/n] [--allow-empty] [PATH...]
+tersus test [--list] [--bless] [--filter TEXT | --exact ID] [--skip TEXT]... [--shard k/n] [--allow-empty] [PATH...]
 ```
 
 With no paths, `test` reads `tests/corpus` under the Tersus root. Each path
-must be a `.tests` or `.tersus` file, or a directory with at least one such
-file directly inside it. Directory discovery ignores other extensions and does
-not recurse. Files run in sorted absolute path order, cases in file order.
+must be a `.tests`, `.tersus` or `.md` file, or a directory with at least one
+such file directly inside it. Directory discovery ignores other extensions
+and does not recurse. An unannotated `.tersus` runs as an integration program;
+an unannotated `.md` contributes no tests. Each Markdown fence marked
+`tersus test:<kind>` contributes a separate test. Files are discovered in
+sorted absolute path order, cases in file order.
 Overlapping inputs (including links to the same file) are errors. Write `./-name`
 for a path starting with `-`.
 
 `--list` prints one selected ID per line without starting the compiler workers
 or running tests. A `.tersus` file's ID is its normalized path relative to the
-Tersus root, or its absolute path outside that root. A corpus ID appends `::`
-and the literal `CASE` name to the `.tests` path. Split only at the first `::`:
+Tersus root, or its absolute path outside that root. A doctest ID appends `:`
+and the one-based opening fence line to the Markdown path, e.g.
+`tests/fixtures/source/examples/guide.md:8`. Moving the fence changes that ID
+and its optional snapshot path. A corpus ID appends `::` and the literal
+`CASE` name to the `.tests` path. Split only at the first `::`:
 the name may contain `::`, the path portion may not. Names must be nonblank
 and unique within a file. Neither part may contain ASCII control characters.
-Reordering cases changes shard assignments but not IDs.
+Reordering corpus cases changes shard assignments but not IDs.
 
+Discovery validates every fixture before selection, even with `--list` or
+`--exact`. An error substring must be specific (`expected Int, got Bool`,
+not just `Type error`). Two fixtures cannot claim the same snapshot, even
+if it does not exist yet. For example, a block at `guide.md:8` and a file
+named `guide.md:8.tersus` would both write `guide.md:8.stderr`.
+
+- `--bless` creates or updates snapshots only for selected fixtures whose
+  phase and inline error match. `--list` never writes snapshots.
 - `--shard k/n` uses one-based decimal numbers, `1 <= k <= n` (up to 12 digits
   each). Case index `i`, starting at zero across all inputs, goes to shard
   `1 + i % n` **before** any filters or skips.
-- `--filter` keeps a case if its name contains the text, or a `.tersus` file
-  if its absolute path contains the text. `--exact` instead compares the whole
+- `--filter` matches a corpus case name, an absolute `.tersus` path or an
+  absolute Markdown path with `:opening-line`. `--exact` compares the whole
   ID from `--list`, not a bare case name. Supply the same input roots or the
   specific file if it's outside the default corpus.
 - Each `--skip` excludes IDs containing that text. All matches are literal and

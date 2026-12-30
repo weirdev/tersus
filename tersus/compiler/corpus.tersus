@@ -8,7 +8,6 @@ import compiler::bootstrap { Toolchain, buildAndRunIrCaptured };
 import compiler::capture {
     CaptureOpts,
     CaptureOut,
-    PkgRoot,
     StdSnapshot,
     buildStdSnapshot,
     captureFileEntrySync,
@@ -19,6 +18,7 @@ import compiler::capture {
 };
 import compiler::cliargs { CliArgs };
 import compiler::clioutput { renderAssumptions, writeTestOutput };
+import compiler::fixtures { finishFixture };
 import compiler::os {
     parseNonNegInt,
     Worker,
@@ -176,18 +176,18 @@ fn runDataCaseCaptured(tc: &Toolchain, ir: String, c: &TestCase, caseIdx: Int, h
     return statusOk(String::new());
 };
 
-fn runOneTestCase(tc: &Toolchain, f0: &Worker, e0: &Worker, val: &ValInfo, c: &TestCase, caseIdx: Int, checked: Bool, stdSnap: &StdSnapshot, sc: &RefCell<StdLibCache>, ws: &RefCell<WorkerCacheState>) -> StatusOut ~ {
+fn runOneTestCase(tc: &Toolchain, f0: &Worker, e0: &Worker, val: &ValInfo, c: &TestCase, caseIdx: Int, cli: &CliArgs, stdSnap: &StdSnapshot, sc: &RefCell<StdLibCache>, ws: &RefCell<WorkerCacheState>) -> StatusOut ~ {
     problem = caseError(c);
     if size(&problem.bytes) > 0 { return statusErr(problem); };
     isPkg = c.kind.startsWith("pkg-");
     kind = caseKind(c);
-    let noRoots: List<PkgRoot> = [];
-    catStr = selectCatalogFromCells(sc, ws, c.noPrelude, String::new());
+    noPrelude = cli.noPrelude || c.noPrelude;
+    catStr = selectCatalogFromCells(sc, ws, noPrelude, String::new());
     usedCat = size(&catStr.bytes) > 0;
     opts = CaptureOpts {
-        noPrelude: c.noPrelude,
+        noPrelude: noPrelude,
         stdRoot: tc.stdRoot.clone(),
-        pkgRoots: noRoots,
+        pkgRoots: clone((*cli).pkgRoots),
         catalog: catStr
     };
 
@@ -228,7 +228,7 @@ fn runOneTestCase(tc: &Toolchain, f0: &Worker, e0: &Worker, val: &ValInfo, c: &T
     ir = lowerAndEmitFused(e0, linked.linkedProg, false, cap.hasStd);
     if !ir.ok { return matchRefusal(c, "build-fail", ir.refused, ir.error); };
     if kind.same("build-fail") { return statusErr(String::fromStr("expected failure, but code generation succeeded")); };
-    return runDataCaseCaptured(tc, ir.ir, c, caseIdx, ir.hosted, checked);
+    return runDataCaseCaptured(tc, ir.ir, c, caseIdx, ir.hosted, cli.checked);
 };
 fn compileEntryToIr(tc: &Toolchain, f0: &Worker, e0: &Worker, val: &ValInfo, opts: CaptureOpts, target: String, skipCache: Bool) -> EmitOut ~ {
     cap = if target.eqStr("-") { captureStdinSync(&opts) } else { captureFileEntrySync(&opts, &target) };
@@ -310,16 +310,25 @@ fn runTestCommand(tc: &Toolchain, f0: &Worker, e0: &Worker, val: &ValInfo, cli: 
         res = if corpus {
             ci = pick.localIndex;
             if ci < 0 || ci >= size(&group.cases) { return 2; };
-            runOneTestCase(tc, f0, e0, val, get(&group.cases, ci), pick.globalIndex, cli.checked, &stdSnap, &sc, &ws)
+            runOneTestCase(tc, f0, e0, val, get(&group.cases, ci), pick.globalIndex, cli, &stdSnap, &sc, &ws)
+        } else if size(&group.fixtures) > 0 {
+            fi = pick.localIndex;
+            if fi < 0 || fi >= size(&group.fixtures) { return 2; };
+            fixture = get(&group.fixtures, fi);
+            verdict = runOneTestCase(tc, f0, e0, val, &fixture.test, pick.globalIndex, cli, &stdSnap, &sc, &ws);
+            finishFixture(fixture, &verdict, group.bless)
         } else {
             runTestFile(tc, f0, e0, val, cli, &group.path)
         };
         if batch {
-            if !emitVerdict(&pick.id, res.ok, false, monotonicMs() -| start, &res.error) { return 2; };
+            if res.ok && size(&group.fixtures) > 0 {
+                if !emitVerdict(&pick.id, true, false, monotonicMs() -| start, &res.value) { return 2; };
+            } else if !emitVerdict(&pick.id, res.ok, false, monotonicMs() -| start, &res.error) { return 2; };
         } else {
             if res.ok {
                 passed = passed +| 1; gPass = gPass +| 1;
                 if !corpus && !writeTestOutput("[PASS] ".concatString(&pick.id).concatStr("\n")) { return 2; };
+                if size(&group.fixtures) > 0 && size(&res.value.bytes) > 0 && !writeTestOutput(res.value.thenStr("\n")) { return 2; };
             } else {
                 failures.pushStr(&pick.id); failures.pushByte(toByte(10));
                 failed = failed +| 1; gFail = gFail +| 1;

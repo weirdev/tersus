@@ -1,8 +1,9 @@
-import std::fs { File };
-
 import compiler::clioutput { writeTestOutput };
+import compiler::fixtures { Fixture, loadFixtures };
 import compiler::os {
     absPath,
+    baseName,
+    dirName,
     isDir,
     isFile,
     joinPath,
@@ -16,6 +17,7 @@ import compiler::testrunner { TestCase, loadCorpusFile };
 
 struct TestOptions {
     pub listOnly: Bool,
+    pub bless: Bool,
     pub allowEmpty: Bool,
     pub shard: Int,
     pub total: Int,
@@ -33,6 +35,8 @@ fn parseTestOptions(argv: &List<String>, opts: &mut TestOptions) -> String write
         i = i + 1;
         if a.eqStr("--list") && !opts.listOnly {
             opts.listOnly = true;
+        } else if a.eqStr("--bless") && !opts.bless {
+            opts.bless = true;
         } else if a.eqStr("--allow-empty") && !opts.allowEmpty {
             opts.allowEmpty = true;
         } else if a.eqStr("--shard") || a.eqStr("--filter") || a.eqStr("--exact") || a.eqStr("--skip") {
@@ -85,7 +89,7 @@ fn selectedTest(opts: &TestOptions, id: &String, legacyName: &String, index: Int
 };
 
 fn testFile(path: &String) -> Bool ~ {
-    return path.endsWith(".tests") || path.endsWith(".tersus");
+    return path.endsWith(".tests") || path.endsWith(".tersus") || path.endsWith(".md");
 };
 
 fn collectTestPaths(inputs: &List<String>, files: &mut List<String>) -> String writes(files) ~ {
@@ -105,11 +109,11 @@ fn collectTestPaths(inputs: &List<String>, files: &mut List<String>) -> String w
             for name in &listing.files {
                 if testFile(name) { files.push(joinPath(&path, name)); };
             };
-            if before = size(files) { return "no .tests or .tersus files in: ".concatString(&path); };
+            if before = size(files) { return "no .tests, .tersus or .md files in: ".concatString(&path); };
         } else if testFile(&path) {
             files.push(path);
         } else {
-            return "expected .tests or .tersus file: ".concatString(input);
+            return "expected .tests, .tersus or .md file: ".concatString(input);
         };
     };
     return String::new();
@@ -132,7 +136,7 @@ fn validIdPart(text: &String) -> Bool ~ {
 };
 
 struct TestPick { pub id: String, pub localIndex: Int, pub globalIndex: Int };
-struct TestGroup { pub path: String, pub cases: List<TestCase>, pub picks: List<TestPick> };
+struct TestGroup { pub path: String, pub cases: List<TestCase>, pub picks: List<TestPick>, pub fixtures: List<Fixture>, pub bless: Bool };
 
 // Keep parsed cases so execution cannot drift from the checked inventory.
 fn discoverTests(root: &String, opts: &TestOptions, groups: &mut List<TestGroup>) -> String writes(groups) ~ {
@@ -142,6 +146,7 @@ fn discoverTests(root: &String, opts: &TestOptions, groups: &mut List<TestGroup>
     sorted = sortStrings(files);
     prefix = if root.endsWith("/") { clone(root) } else { clone(root).concatStr("/") };
     let seen: HashSet<String> = HashSet::new();
+    let snapshots: HashSet<String> = HashSet::new();
     index = 0;
     for path in &sorted {
         ident = pathIdentity(path);
@@ -152,6 +157,7 @@ fn discoverTests(root: &String, opts: &TestOptions, groups: &mut List<TestGroup>
         if !validIdPart(&base) || base.contains("::") { return "invalid test ID path: ".concatString(path); };
         let picks: List<TestPick> = [];
         let cases: List<TestCase> = [];
+        let fixtures: List<Fixture> = [];
         if path.endsWith(".tests") {
             corp = loadCorpusFile(path);
             if !corp.ok { return clone(path).concatStr(": ").concat(&corp.error); };
@@ -169,20 +175,39 @@ fn discoverTests(root: &String, opts: &TestOptions, groups: &mut List<TestGroup>
             };
             cases = corp.cases;
         } else {
-            if File::open(path.asStr()) is Result::Err { return "unreadable test file: ".concatString(path); };
-            if selectedTest(opts, &base, path, index) {
-                picks.push(TestPick { id: base, localIndex: 0, globalIndex: index });
+            parsed = loadFixtures(path);
+            if !parsed.ok { return parsed.error; };
+            fixtures = parsed.fixtures;
+            if size(&fixtures) = 0 && path.endsWith(".tersus") {
+                if selectedTest(opts, &base, path, index) {
+                    picks.push(TestPick { id: base, localIndex: 0, globalIndex: index });
+                };
+                index = index +| 1;
             };
-            index = index +| 1;
+            for fi in 0..size(&fixtures) {
+                f = get(&fixtures, fi);
+                if size(&f.snapshot.bytes) > 0 {
+                    // Atomic replacement targets a directory entry, even before the file exists.
+                    parent = pathIdentity(dirName(&f.snapshot));
+                    if !parent.ok { return "invalid snapshot directory: ".concatString(&f.snapshot); };
+                    target = String::fromInt(parent.dev).concatStr(":").concat(String::fromInt(parent.ino)).concatStr(":").concat(baseName(&f.snapshot));
+                    if !snapshots.insert(target) { return "duplicate snapshot path: ".concatString(&f.snapshot); };
+                };
+                id = testPathId(&f.test.name, &prefix);
+                if selectedTest(opts, &id, &f.test.name, index) {
+                    picks.push(TestPick { id: id, localIndex: fi, globalIndex: index });
+                };
+                index = index +| 1;
+            };
         };
-        if size(&picks) > 0 { groups.push(TestGroup { path: clone(path), cases: cases, picks: picks }); };
+        if size(&picks) > 0 { groups.push(TestGroup { path: clone(path), cases: cases, picks: picks, fixtures: fixtures, bless: opts.bless }); };
     };
     if size(groups) = 0 && !opts.allowEmpty { return "no tests selected (use --allow-empty to permit this)".toString(); };
     return String::new();
 };
 
 fn prepareTests(root: &String, argv: &List<String>, groups: &mut List<TestGroup>) -> Result<Bool, String> writes(groups) ~ {
-    opts = TestOptions { listOnly: false, allowEmpty: false, shard: 0, total: 1, filter: String::new(), exact: String::new(), skips: [], paths: [] };
+    opts = TestOptions { listOnly: false, bless: false, allowEmpty: false, shard: 0, total: 1, filter: String::new(), exact: String::new(), skips: [], paths: [] };
     parseError = parseTestOptions(argv, &mut opts);
     if size(&parseError.bytes) > 0 { return Result::Err { error: parseError }; };
     if opts.shard = 0 { opts.shard = 1; };

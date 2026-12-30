@@ -1,0 +1,175 @@
+import compiler::os { parseNonNegIntStr, readFileAll };
+import compiler::testrunner { TestCase, caseError, emptyCase };
+
+struct Fixture { pub test: TestCase, pub snapshot: String };
+impl Clone for Fixture { };
+struct ParsedFixtures { pub ok: Bool, pub error: String, pub fixtures: List<Fixture> };
+
+fn invalidFixtures(path: &String, reason: String) -> ParsedFixtures ~ {
+    return ParsedFixtures { ok: false, error: path.clone().concatStr(": ").concat(&reason), fixtures: [] };
+};
+
+fn diagnosticKind(kind: &String) -> Bool ~ {
+    return kind.eqStr("parse-fail") || kind.eqStr("check-fail") || kind.eqStr("proof-fail") ||
+        kind.eqStr("build-fail") || kind.eqStr("run-trap");
+};
+
+// Only one separating space belongs to the directive. The rest belongs to stdout.
+fn payload<'a>(s: Str<'a>) -> Str<'a> from s ~ {
+    let Option::Some { value } = s.stripPrefix(" ") else { return s; };
+    return value;
+};
+
+fn addSource(name: &String, source: String, kind: String, out: &mut List<Fixture>) -> String writes(out) ~ {
+    tc = emptyCase(name.clone());
+    tc.kind = kind;
+    snapshot = String::new();
+    hasError = false;
+    hasExit = false;
+    hasStdout = false;
+    exact = false;
+    text = source.asStr();
+    cursor = text.lines();
+    header = true;
+    while header && cursor.pos < text.bytes.len ~ {
+        line = cursor.nextLine(text).trimStart();
+        if !line.isEmpty() && !line.startsWith("//") { header = false; };
+        test = line.stripPrefix("// test:");
+        err = line.stripPrefix("// error:");
+        stdout = line.stripPrefix("// stdout:");
+        tail = line.stripPrefix("// stdout-exact:");
+        exit = line.stripPrefix("// exit:");
+        stderr = line.stripPrefix("// stderr:");
+        if test is Option::Some {
+            if size(&tc.kind.bytes) > 0 { return String::fromStr("duplicate test kind"); };
+            tc.kind = (test as Option::Some).value.trim().toString();
+            if size(&tc.kind.bytes) = 0 { return String::fromStr("missing test kind"); };
+        } else if err is Option::Some {
+            if hasError { return String::fromStr("duplicate error directive"); };
+            hasError = true;
+            tc.expect = payload((err as Option::Some).value).toString();
+            if tc.expect.asStr().trim().isEmpty() { return String::fromStr("empty error substring"); };
+        } else if stdout is Option::Some || tail is Option::Some {
+            if exact { return String::fromStr("stdout-exact must be the last stdout directive"); };
+            hasStdout = true;
+            if stdout is Option::Some {
+                d = tc.expect.pushStrView(payload((stdout as Option::Some).value));
+                nl = tc.expect.pushByte(toByte(10));
+            } else if tail is Option::Some {
+                exact = true;
+                d = tc.expect.pushStrView(payload((tail as Option::Some).value));
+            };
+        } else if exit is Option::Some {
+            if hasExit { return String::fromStr("duplicate exit directive"); };
+            hasExit = true;
+            code = parseNonNegIntStr((exit as Option::Some).value.trim());
+            if !code.ok || code.value < 1 || code.value > 255 { return String::fromStr("expected exit code 1..255"); };
+            tc.expect = String::fromInt(code.value);
+        } else if stderr is Option::Some {
+            if size(&snapshot.bytes) > 0 || !(stderr as Option::Some).value.trim().same("snapshot") {
+                return String::fromStr("expected one // stderr: snapshot");
+            };
+            n = size(&name.bytes);
+            snapshot = if n >= 7 && name.endsWith(".tersus") {
+                name.sub(0, n - 7).concat(".stderr")
+            } else { name.clone().concatStr(".stderr") };
+        };
+    };
+    tc.hasExpect = hasError || hasStdout || hasExit;
+    if size(&tc.kind.bytes) = 0 {
+        if tc.hasExpect || size(&snapshot.bytes) > 0 { return String::fromStr("missing // test: directive"); };
+        return String::new();
+    };
+    if !diagnosticKind(&tc.kind) && !tc.kind.eqStr("run-exit") && !tc.kind.eqStr("check-pass") && !tc.kind.eqStr("run-eq") {
+        return "unsupported test kind: ".concatString(&tc.kind);
+    };
+    if diagnosticKind(&tc.kind) != hasError { return String::fromStr("// error: required only for diagnostic failures"); };
+    if tc.kind.eqStr("run-eq") != hasStdout { return String::fromStr("// stdout: or // stdout-exact: required only for run-eq"); };
+    if tc.kind.eqStr("run-exit") != hasExit { return String::fromStr("// exit: required only for run-exit"); };
+    if !hasError && size(&snapshot.bytes) > 0 { return String::fromStr("stderr snapshot requires a diagnostic failure"); };
+    tc.hasSource = true;
+    tc.source = source;
+    error = caseError(&tc);
+    if size(&error.bytes) > 0 { return error; };
+    out.push(Fixture { test: tc, snapshot: snapshot });
+    return String::new();
+};
+
+fn fenceWidth<'a>(s: Str<'a>) -> Int [{}] [{ affirm return >= 0; affirm return <= s.bytes.len; }] ~ {
+    if !s.startsWith("```") && !s.startsWith("~~~") { return 0; };
+    n = s.bytes.len;
+    if n < 3 { return 0; };
+    i = 3;
+    while i < n && s.get(i) = s.get(0)
+        [{ affirm i >= 3; affirm i <= n; affirm n = s.bytes.len; }]
+        shrinks n - i
+    {
+        i = i + 1;
+    };
+    return i;
+};
+
+fn parseMarkdown(path: &String, text: &String) -> ParsedFixtures ~ {
+    let fixtures: List<Fixture> = [];
+    src = text.asStr();
+    ls = src.lines();
+    number = 0;
+    width = 0;
+    marker = toByte(0);
+    kind = String::new();
+    name = String::new();
+    start = 0;
+    while ls.pos < src.bytes.len
+        [{ affirm start >= 0; affirm start <= ls.pos; affirm number <= ls.pos; }] ~ {
+        number = number + 1;
+        before = ls.pos;
+        raw = ls.nextLine(src);
+        indent = 0;
+        while indent < 3 && indent < raw.bytes.len && raw.get(indent) = toByte(32)
+            [{ affirm indent >= 0; affirm indent <= raw.bytes.len; }] ~ {
+            indent = indent + 1;
+        };
+        line = raw.sub(indent, raw.bytes.len);
+        count = fenceWidth(line);
+        if count > 0 {
+            info = line.sub(count, line.bytes.len).trim();
+            // A backtick in a backtick fence's info string makes it inline text.
+            if width = 0 && !(line.startsWith("```") && info.contains("`")) {
+                // Track *all* fences so examples inside longer documentation fences stay inert.
+                width = count;
+                marker = line.get(0);
+                opt = info.stripPrefix("tersus test:");
+                if opt is Option::Some {
+                    name = path.clone().concatStr(":").concat(String::fromInt(number));
+                    kind = (opt as Option::Some).value.trim().toString();
+                    if size(&kind.bytes) = 0 { return invalidFixtures(&name, String::fromStr("missing doctest kind")); };
+                    start = ls.pos;
+                };
+            } else if count >= width && marker = line.get(0) && info.isEmpty() {
+                width = 0;
+                if size(&kind.bytes) > 0 {
+                    error = addSource(&name, src.sub(start, before).toString(), kind, &mut fixtures);
+                    if size(&error.bytes) > 0 { return invalidFixtures(&name, error); };
+                    kind = String::new();
+                };
+            };
+        };
+    };
+    if size(&kind.bytes) > 0 { return invalidFixtures(&name, String::fromStr("unclosed doctest fence")); };
+    return ParsedFixtures { ok: true, error: String::new(), fixtures: fixtures };
+};
+
+fn parseFixtures(path: &String, text: &String) -> ParsedFixtures ~ {
+    if path.endsWith(".md") { return parseMarkdown(path, text); };
+    if !path.endsWith(".tersus") { return invalidFixtures(path, String::fromStr("expected .tersus or .md")); };
+    let fixtures: List<Fixture> = [];
+    error = addSource(path, text.clone(), String::new(), &mut fixtures);
+    if size(&error.bytes) > 0 { return invalidFixtures(path, error); };
+    return ParsedFixtures { ok: true, error: String::new(), fixtures: fixtures };
+};
+
+fn loadFixtures(path: &String) -> ParsedFixtures ~ {
+    rd = readFileAll(path);
+    if !rd.ok { return invalidFixtures(path, String::fromStr("could not read fixture")); };
+    return parseFixtures(path, &rd.value);
+};

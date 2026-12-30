@@ -1,0 +1,114 @@
+import std::fs { createDir, exists, removeDirAll, removeFile, symlink };
+import std::process { id };
+import std::sys::exit { rtEntryFinish };
+
+import compiler::fixtures { parseFixtures, loadFixtures, finishFixture, normalizeStderr };
+import compiler::os { readFileAll, statusErr, statusOk };
+
+fn fail<'a>(what: Str<'a>) -> Int ~ {
+    "FAIL fixtures: ".printError(); what.printError(); "\n".printError();
+    return 1;
+};
+
+fn invalid<'a>(text: Str<'a>) -> Bool ~ {
+    parsed = parseFixtures(String::fromStr("bad.tersus"), text.toString());
+    return !parsed.ok && parsed.error.contains("bad.tersus:") && size(&parsed.fixtures) = 0;
+};
+
+fn testSource() -> Int ~ {
+    name = String::fromStr("example.tersus");
+    src = String::fromStr("// intro\r\n  // test: run-eq\r\n// stdout:  two spaces  \r\n// stdout:\r\n// stdout-exact: end\r\nreturn 2;\r\n// stdout: ignored");
+    parsed = parseFixtures(&name, &src);
+    if !parsed.ok || size(&parsed.fixtures) != 1 { return fail("run-eq not parsed"); };
+    f = &get(parsed.fixtures, 0);
+    if (*f).test.name != name || (*f).test.source != src || !(*f).test.hasSource || !(*f).test.kind.eqStr("run-eq") ||
+        !(*f).test.hasExpect || !(*f).test.expect.eqStr(" two spaces  \n\nend") { return fail("lossy stdout or source"); };
+    ordinary = parseFixtures(&name, String::fromStr("return true;\n// test: check-fail\n"));
+    if !ordinary.ok || size(&ordinary.fixtures) != 0 { return fail("integration mistaken for fixture"); };
+    empty = parseFixtures(&name, String::fromStr("// test: run-eq\n// stdout-exact:\n"));
+    if !empty.ok || size(&empty.fixtures) != 1 || !get(&empty.fixtures, 0).test.expect.eqStr("") { return fail("empty stdout"); };
+    ex = parseFixtures(&name, String::fromStr("// test: run-exit\n// exit: 23\n"));
+    if !ex.ok || size(&ex.fixtures) != 1 || !get(&ex.fixtures, 0).test.expect.eqStr("23") { return fail("exit not captured"); };
+    if !invalid("// test: unknown") || !invalid("// test: check-pass\n// test: check-pass") ||
+        !invalid("// test: run-eq") || !invalid("// test: run-eq\n// stdout-exact: x\n// stdout: y") ||
+        !invalid("// test: check-pass\n// stdout: x") || !invalid("// test: check-fail\n// error:  ") ||
+        !invalid("// test: run-trap\n// error: x\n// error: y") || !invalid("// test: run-exit\n// exit: 0") ||
+        !invalid("// error: missing test") || !invalid("// test: proof-fail\n// stderr: snapshot") ||
+        !invalid("// test: check-pass\n// stderr: snapshot") || !invalid("// test: check-fail\n// error: x\n// stderr: ../bad") {
+        return fail("accepted malformed fixture");
+    };
+    return 0;
+};
+
+fn testMarkdown() -> Int ~ {
+    path = String::fromStr("guide.md");
+    doc = String::fromStr("````md\n```tersus test:run-eq\n```\n````\n```tersus\n// test: check-pass\n```\n~~~tersus test:check-pass\r\nreturn 42;\r\n~~~~\n```tersus test:parse-fail\n// error: bad\n// stderr: snapshot\nbad\n```\n");
+    parsed = parseFixtures(&path, &doc);
+    if !parsed.ok || size(&parsed.fixtures) != 2 { return fail("doctest opt-in or nesting"); };
+    a = &get(parsed.fixtures, 0);
+    b = &get(parsed.fixtures, 1);
+    if !(*a).test.name.eqStr("guide.md:8") || !(*a).test.source.eqStr("return 42;\r\n") ||
+        !(*b).test.kind.eqStr("parse-fail") || !(*b).test.expect.eqStr("bad") || !(*b).snapshot.eqStr("guide.md:11.stderr") {
+        return fail("doctest names, source, or expectations");
+    };
+    bad = parseFixtures(&path, String::fromStr("```tersus test:check-pass\n```\n```tersus test:run-eq\n~~~\n"));
+    if bad.ok || !bad.error.contains("guide.md:3") || size(&bad.fixtures) != 0 { return fail("unclosed fence or partial success"); };
+    unknown = parseFixtures(&path, String::fromStr("```tersus test:typo\n```"));
+    if unknown.ok { return fail("unknown doctest mode"); };
+    spans = String::fromStr("```tersus test:run-eq``` is inline.\n\t```tersus test:run-eq\n\t```\n   ```tersus test:check-pass\nreturn 1;\n\t```\n   ```\n");
+    real = parseFixtures(&path, &spans);
+    if !real.ok || size(&real.fixtures) != 1 { return fail("inline span or tab mistaken for a fence"); };
+    picked = &get(real.fixtures, 0);
+    if !(*picked).test.name.eqStr("guide.md:4") || !(*picked).test.source.eqStr("return 1;\n\t```\n") {
+        return fail("invalid opener hid the real fence or tab closed it early");
+    };
+    broad = parseFixtures(&path, String::fromStr("```tersus test:check-pass\n```\n```tersus test:check-fail\n// error: Type error\n```\n"));
+    if broad.ok || !broad.error.contains("guide.md:3") || size(&broad.fixtures) != 0 { return fail("generic diagnostic admitted"); };
+    return 0;
+};
+
+fn testSnapshots(dir: &String) -> Int ~ {
+    normalized = normalizeStderr(String::fromStr("x\r\r\ny\r\n"));
+    if !normalized.eqStr("x\r\r\ny\n") || normalizeStderr(&normalized) != normalized { return fail("unstable CR normalization"); };
+    path = dir.clone().concatStr("/test.tersus");
+    snap = dir.clone().concatStr("/test.stderr");
+    parsed = parseFixtures(&path, String::fromStr("// test: check-fail\n// error: bad\n// stderr: snapshot\n"));
+    if !parsed.ok || size(&parsed.fixtures) != 1 { return fail("snapshot parse"); };
+    f = &get(parsed.fixtures, 0);
+    if (*f).snapshot != snap { return fail("snapshot path"); };
+    wrong = statusErr(String::fromStr("wrong phase: bad"));
+    if finishFixture(f, &wrong, true).ok || exists(snap.asStr()) { return fail("blessed wrong phase"); };
+    if finishFixture(f, statusOk(String::fromStr("different")), true).ok || exists(snap.asStr()) { return fail("blessed wrong error"); };
+    matched = statusOk(String::fromStr("bad: 42\r\n  at 1:2  \r\n\r\nend\r"));
+    missing = finishFixture(f, &matched, false);
+    if missing.ok || !missing.error.contains("--bless") || exists(snap.asStr()) { return fail("silent creation"); };
+    made = finishFixture(f, &matched, true);
+    if !made.ok || !made.value.contains(snap.asStr()) { return fail("explicit creation"); };
+    rd = readFileAll(&snap);
+    if !rd.ok || !rd.value.eqStr("bad: 42\n  at 1:2  \n\nend\r") { return fail("lossy normalization"); };
+    same = finishFixture(f, &matched, false);
+    if !same.ok || !same.value.eqStr("") { return fail("comparison"); };
+    changed = statusOk(String::fromStr("bad: 42\n  at 1:3  \n\nend\n"));
+    diff = finishFixture(f, &changed, false);
+    if diff.ok || !diff.error.contains(":2:8") || !diff.error.contains("-  at 1:2  ") || !diff.error.contains("+  at 1:3  ") ||
+        !diff.error.contains("No newline") { return fail("unhelpful diff"); };
+    denied = finishFixture(f, &wrong, true);
+    if denied.ok || denied.error != wrong.error || readFileAll(&snap).value != rd.value { return fail("overwrote snapshot on failure"); };
+    if !finishFixture(f, &changed, true).ok || readFileAll(&snap).value != changed.value { return fail("explicit update"); };
+    if removeFile(snap.asStr()) is Result::Err || symlink(path.asStr(), snap.asStr()) is Result::Err { return fail("symlink setup"); };
+    if finishFixture(f, &matched, true).ok || exists(path.asStr()) { return fail("blessed symlink"); };
+    return 0;
+};
+
+fn testAll() -> Int ~ {
+    if testSource() != 0 || testMarkdown() != 0 { return 1; };
+    doc = loadFixtures(String::fromStr("tests/fixtures/source/examples/guide.md"));
+    if !doc.ok || size(&doc.fixtures) != 2 { return fail("example load"); };
+    dir = "/tmp/tersus-fixtures-".concatString(String::fromInt(id()));
+    if createDir(dir.asStr()) is Result::Err { return fail("temporary directory"); };
+    code = testSnapshots(&dir);
+    if removeDirAll(dir.asStr()) is Result::Err { return fail("cleanup"); };
+    return code;
+};
+
+rtEntryFinish(testAll());

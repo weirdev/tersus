@@ -1,0 +1,80 @@
+import std::fs { FileType, symlinkMetadata, writeAtomic };
+import std::io { IoErrorKind };
+
+import compiler::fixtures::fixtures { Fixture, diagnosticKind };
+import compiler::os { StatusOut, readFileAll, statusErr, statusOk };
+
+// Do not erase locations, numbers, trailing spaces, blank lines or a missing final LF.
+fn normalizeStderr(text: &String) -> String ~ {
+    out = String::new();
+    src = text.asStr();
+    n = src.bytes.len;
+    for i in 0..n {
+        b = src.get(i);
+        // Repeated CR is data: dropping one on every comparison would destabilize a blessed file.
+        crlf = b = toByte(13) && i + 1 < n && src.get(i + 1) = toByte(10) && (i = 0 || src.get(i - 1) != toByte(13));
+        if !crlf { d = out.pushByte(b); };
+    };
+    return out;
+};
+
+fn diffBody<'a>(out: &mut String, text: &String, prefix: Str<'a>) -> Int writes(out) ~ {
+    src = text.asStr();
+    start = true;
+    for i in 0..src.bytes.len {
+        b = src.get(i);
+        if start { p = out.pushStrView(prefix); };
+        if b = toByte(13) { d = out.pushStrView("\\r"); }
+        else if b = toByte(0) { d = out.pushStrView("\\0"); }
+        else if b = toByte(92) { d = out.pushStrView("\\\\"); }
+        else { d = out.pushByte(b); };
+        start = b = toByte(10);
+    };
+    if !start { d = out.pushStrView("\n\\ No newline at end of file\n"); };
+    return 0;
+};
+
+fn stderrDiff(path: &String, expected: &String, actual: &String) -> String ~ {
+    line = 1;
+    column = 1;
+    n = size(&expected.bytes);
+    m = size(&actual.bytes);
+    i = 0;
+    while i < n && i < m && get(&expected.bytes, i) = get(&actual.bytes, i)
+        [{ affirm i >= 0; affirm n = size(expected.bytes); affirm m = size(actual.bytes); }] ~ {
+        b = get(&expected.bytes, i);
+        if b = toByte(10) { line = line +| 1; column = 1; } else { column = column +| 1; };
+        i = i + 1;
+    };
+    msg = "stderr mismatch at ".concatString(path).concatStr(":").concat(String::fromInt(line)).concatStr(":").concat(String::fromInt(column));
+    header = msg.pushStrView(" (line:byte)\n--- expected\n+++ actual\n");
+    minus = diffBody(&mut msg, expected, "-");
+    plus = diffBody(&mut msg, actual, "+");
+    return msg;
+};
+
+fn finishFixture(f: &Fixture, verdict: &StatusOut, bless: Bool) -> StatusOut ~ {
+    // The runner, not a substring match against arbitrary stderr, establishes the phase.
+    if !verdict.ok { return verdict.clone(); };
+    path = &f.snapshot;
+    if size(&f.snapshot.bytes) = 0 { return statusOk(String::new()); };
+    if !diagnosticKind(&f.test.kind) || !f.test.hasExpect || f.test.expect.asStr().trim().isEmpty() ||
+        !verdict.value.contains(f.test.expect.asStr()) {
+        return statusErr("missing matched diagnostic for ".concatString(path));
+    };
+    actual = normalizeStderr(&verdict.value);
+    stat = symlinkMetadata(path.asStr());
+    if stat is Result::Ok {
+        if !((stat as Result::Ok).value.fileType is FileType::File) { return statusErr("not a regular snapshot: ".concatString(path)); };
+        rd = readFileAll(path);
+        if !rd.ok { return statusErr("cannot read snapshot: ".concatString(path)); };
+        expected = normalizeStderr(&rd.value);
+        if actual = expected { return statusOk(String::new()); };
+        if !bless { return statusErr(stderrDiff(path, &expected, &actual)); };
+    } else {
+        if !((stat as Result::Err).error.kind is IoErrorKind::NotFound) { return statusErr("cannot inspect snapshot: ".concatString(path)); };
+        if !bless { return statusErr("missing snapshot (create with --bless): ".concatString(path).concatStr("\n").concat(&actual)); };
+    };
+    if writeAtomic(path.asStr(), &actual.bytes, 420) is Result::Err { return statusErr("cannot write snapshot: ".concatString(path)); };
+    return statusOk("blessed ".concatString(path));
+};
