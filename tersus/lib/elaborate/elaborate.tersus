@@ -152,7 +152,7 @@ import elaborate::resolve {
     wordIs
 };
 import elaborate::rewrite { Prepared, declaredTypeNames, prepareModule, storageBound };
-import elaborate::state {
+import elaborate::state { fnTraitKindTag,
     fnTraitConflicts,
     resolve,
     tyAt,
@@ -547,7 +547,7 @@ fn loadInterfaceDefs(st: St, nodes: &List<AstNode>, defsNode: Int) -> St ~ {
                     };
                     fnKindVal = defFlagsFnKind(deFlags);
                     if fnKindVal is Option::Some {
-                        st.defState.fnTraitKinds.insert(clone(canName), (fnKindVal as Option::Some).value);
+                        st.defState.fnTraitKinds.insert(clone(canName), fnTraitKindTag((fnKindVal as Option::Some).value));
                     };
                     dispCs = nameStr(nodes, deDisp);
                     if deOwner >= 0 && !st.defState.fnOwnerName.contains(&canName) {
@@ -971,7 +971,34 @@ fn loadInterfaceAssoc(st: St, nodes: &List<AstNode>, assocNode: Int) -> St ~ {
     };
     return st;
 };
-fn loadInterfaceFunctions(st: St, nodes: &List<AstNode>, fnsNode: Int) -> St ~ {
+@noinline
+fn mergeCanonicalImportedFns(dstIdx: &mut HashMap<String, Int>, dstPool: &mut List<Int>, srcIdx: &HashMap<String, Int>, srcPool: &List<Int>) -> Int writes(dstIdx, dstPool) ~ {
+    for i in 0..srcIdx.size() {
+        if i < srcIdx.size() {
+            e = srcIdx.entryRef(i);
+            off = (*e).value;
+            if canonicalName(&(*e).key) && off >= 0 && off + 5 < size(srcPool) {
+                dIfm = pushImportedFnRec(dstIdx, dstPool, clone((*e).key),
+                    get(srcPool, off), get(srcPool, off + 1),
+                    get(srcPool, off + 2), get(srcPool, off + 3),
+                    get(srcPool, off + 4), get(srcPool, off + 5));
+            };
+        };
+    };
+    return 0;
+};
+@noinline
+fn pushImportedFnRec(idxMap: &mut HashMap<String, Int>, pool: &mut List<Int>, key: String, ps: Int, sig: Int, ins: Int, outs: Int, term: Int, exports: Int) -> Int writes(idxMap, pool) ~ {
+    if idxMap.lookupIndex(&key) < 0 {
+        off = size(pool);
+        pool.push(ps); pool.push(sig); pool.push(ins); pool.push(outs); pool.push(term); pool.push(exports);
+        idxMap.insert(key, off);
+    };
+    return 0;
+};
+fn rebaseOptId(id: Int, base: Int) -> Int ~ { if id >= 0 { return id + base; }; return 0 - 1; };
+@noinline
+fn loadInterfaceFunctions(st: St, nodes: &List<AstNode>, fnsNode: Int, base: Int) -> St ~ {
     curFn = fnsNode;
     while curFn >= 0 && curFn < size(nodes) [{}] ~ {
         (e, nxtFn) = nodeConsPair(&get(*nodes, curFn));
@@ -980,14 +1007,20 @@ fn loadInterfaceFunctions(st: St, nodes: &List<AstNode>, fnsNode: Int) -> St ~ {
             if er is Option::Some {
                 en = (er as Option::Some).value;
                 if *en is AstNode::Entry && ((*en) as AstNode::Entry).value is AstEntry::FunctionEntry {
-                    feN = (((*en) as AstNode::Entry).value as AstEntry::FunctionEntry).n;
-                    fePs = (((*en) as AstNode::Entry).value as AstEntry::FunctionEntry).ps;
-                    feSig = (((*en) as AstNode::Entry).value as AstEntry::FunctionEntry).sig;
-                    feIns = (((*en) as AstNode::Entry).value as AstEntry::FunctionEntry).ins;
+                    feVal = (((*en) as AstNode::Entry).value as AstEntry::FunctionEntry);
+                    feN = feVal.n;
+                    fePs = feVal.ps;
+                    feSig = feVal.sig;
+                    feIns = feVal.ins;
                     nameCs = nameStr(nodes, feN);
                     if st.fns.lookupIndex(&nameCs) < 0 {
                         sd = sigData(nodes, feSig); st = functionTypeFrom(st, &sd);
                         st.fns.insert(nameCs.asStr().toString(), st.ty);
+                    };
+                    if st.defState.importedFnIdx.lookupIndex(&nameCs) < 0 {
+                        dIf = pushImportedFnRec(&mut st.defState.importedFnIdx, &mut st.defState.importedFnPool, nameCs.asStr().toString(),
+                            rebaseOptId(fePs, base), rebaseOptId(feSig, base), rebaseOptId(feIns, base),
+                            rebaseOptId(feVal.outs, base), rebaseOptId(feVal.term, base), rebaseOptId(feVal.exports, base));
                     };
                     fsNode = 0 - 1;
                     sr = nodeRef(nodes, feSig);
@@ -1251,7 +1284,7 @@ fn loadInterface(st: St, iface: &AstProgram, base: Int, collectBindings: Bool) -
     if v.consts >= 0 { st = loadInterfaceConsts(st, nodes, v.consts, base); };
     st = loadInterfaceImplBounds(st, nodes, v.implBounds, base, &producerArgsIdx, &mut producerBoundsNodes);
     if st.status != 0 { return st; };
-    st = loadInterfaceFunctions(st, nodes, v.functions);
+    st = loadInterfaceFunctions(st, nodes, v.functions, base);
     for e in listItems(nodes, v.impls) {
         entry = entryOf(nodes, e);
         if entry is AstEntry::PairEntry {
@@ -1809,6 +1842,8 @@ fn contextFacts(st: St, iface: &AstProgram, base: Int) -> St ~ {
     implSpecs = mem::replace(&mut st.implSpecs, HashMap::new());
     templates = mem::replace(&mut st.templates, HashMap::new());
     fns = mem::replace(&mut st.fns, HashMap::new());
+    importedFnIdx = mem::replace(&mut st.defState.importedFnIdx, HashMap::new());
+    importedFnPool = mem::replace(&mut st.defState.importedFnPool, []);
     fnLtRequires = mem::replace(&mut st.fnLtRequires, HashMap::new());
     fnTyRequires = mem::replace(&mut st.fnTyRequires, HashMap::new());
     refResultNames = mem::replace(&mut st.refResultNames, []);
@@ -1821,6 +1856,7 @@ fn contextFacts(st: St, iface: &AstProgram, base: Int) -> St ~ {
     if st.status != 0 { return st; };
     for i in 0..st.templates.size() { if i < st.templates.size() { e = st.templates.entryRef(i); if canonicalName(&(*e).key) && !HashMap::contains(&templates, &(*e).key) { templates.insert(clone((*e).key), clone((*e).value)); }; }; };
     for i in 0..st.fns.size() { if i < st.fns.size() { e = st.fns.entryRef(i); if canonicalName(&(*e).key) { fns.insertIfAbsent(clone((*e).key), (*e).value); }; }; };
+    dMif = mergeCanonicalImportedFns(&mut importedFnIdx, &mut importedFnPool, &st.defState.importedFnIdx, &st.defState.importedFnPool);
     for i in 0..st.fnLtRequires.size() { if i < st.fnLtRequires.size() { e = st.fnLtRequires.entryRef(i); if canonicalName(&(*e).key) && !HashMap::contains(&fnLtRequires, &(*e).key) { fnLtRequires.insert(clone((*e).key), clone((*e).value)); }; }; };
     for i in 0..st.fnTyRequires.size() { if i < st.fnTyRequires.size() { e = st.fnTyRequires.entryRef(i); if canonicalName(&(*e).key) && !HashMap::contains(&fnTyRequires, &(*e).key) { fnTyRequires.insert(clone((*e).key), clone((*e).value)); }; }; };
     for i in 0..st.types.size() { if i < st.types.size() { e = st.types.entryRef(i); if canonicalName(&(*e).key) && !HashMap::contains(&types, &(*e).key) { types.insert(clone((*e).key), clone((*e).value)); }; }; };
@@ -1992,6 +2028,8 @@ fn contextFacts(st: St, iface: &AstProgram, base: Int) -> St ~ {
     st.implSpecs = implSpecs;
     st.templates = templates;
     st.fns = fns;
+    st.defState.importedFnIdx = importedFnIdx;
+    st.defState.importedFnPool = importedFnPool;
     st.fnLtRequires = fnLtRequires;
     st.fnTyRequires = fnTyRequires;
     st.refResultNames = refResultNames;

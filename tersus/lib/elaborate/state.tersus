@@ -460,7 +460,7 @@ struct DefState {
     pub localInvMethodRole: HashMap<String, String>,
     pub boundCalls: HashMap<String, BoundCallInfo>,
     pub importedDefs: HashMap<String, DefEntry>,
-    pub fnTraitKinds: HashMap<String, FnTraitKind>,
+    pub fnTraitKinds: HashMap<String, Int>,
     pub pendingBoundCalls: List<PendingBoundCall>,
     pub allowDeferBoundCalls: Bool,
     pub tryPendingBoundCallsLens: List<Int>,
@@ -473,6 +473,22 @@ struct DefState {
     pub activeQuantBounds: List<QuantBoundInfo>,
     // How many universal proofs are open: rigid lifetimes exist only while this is above zero.
     pub rigidScope: Int,
+    pub importedFnIdx: HashMap<String, Int>,
+    pub importedFnPool: List<Int>,
+};
+fn fnTraitKindTag(k: FnTraitKind) -> Int ~ {
+    match k {
+        FnTraitKind::FnThin => { return 0; },
+        FnTraitKind::Fn => { return 1; },
+        FnTraitKind::FnMut => { return 2; },
+        FnTraitKind::FnOnce => { return 3; },
+    };
+};
+fn fnTraitKindFromTag(tag: Int) -> FnTraitKind ~ {
+    if tag = 0 { return FnTraitKind::FnThin; };
+    if tag = 1 { return FnTraitKind::Fn; };
+    if tag = 2 { return FnTraitKind::FnMut; };
+    return FnTraitKind::FnOnce;
 };
 fn emptyDefState() -> DefState ~ {
     return DefState {
@@ -504,6 +520,8 @@ fn emptyDefState() -> DefState ~ {
         quantBoundsOut: [],
         activeQuantBounds: [],
         rigidScope: 0,
+        importedFnIdx: HashMap::new(),
+        importedFnPool: [],
     };
 };
 fn copyDefState(ds: &DefState) -> DefState ~ {
@@ -536,6 +554,8 @@ fn copyDefState(ds: &DefState) -> DefState ~ {
         quantBoundsOut: clone(ds.quantBoundsOut),
         activeQuantBounds: clone(ds.activeQuantBounds),
         rigidScope: ds.rigidScope,
+        importedFnIdx: clone(ds.importedFnIdx),
+        importedFnPool: clone(ds.importedFnPool),
     };
 };
 
@@ -2954,6 +2974,7 @@ fn drainPendingOutlives(st: St) -> St ~ {
     };
     return st;
 };
+@noinline
 fn lifetimeText(st: &St, t: Int, deep: Bool) -> String ~ {
     r = t;
     if deep { r = resolve(st, t); };
@@ -3441,12 +3462,17 @@ fn unifyTyArgsN(st: St, x: Int, y: Int, n: Int, args: Bool) -> St ~ {
     st.ok = true;
     return st;
 };
-fn projTy(st: St, selfTy: Int, traitName: String, traitDef: Int, traitArgs: List<Int>, assoc: String, assocArgs: List<Int>) -> St ~ {
+@noinline
+fn projTyIn(st: &mut St, selfTy: Int, traitName: String, traitDef: Int, traitArgs: List<Int>, assoc: String, assocArgs: List<Int>) -> Int writes(st) ~ {
     allArgs = [selfTy];
     for a in &traitArgs { allArgs.push(a); };
     for a in &assocArgs { allArgs.push(a); };
-    dAt9 = addTyIn(&mut st, Ty { kind: TyKind::Proj, name: assoc, args: allArgs, n: traitDef, flag: false, sizes: [intText(size(&traitArgs))], types: [traitName] });
+    dAt9 = addTyIn(st, Ty { kind: TyKind::Proj, name: assoc, args: allArgs, n: traitDef, flag: false, sizes: [intText(size(&traitArgs))], types: [traitName] });
     st.hasProjections = true;
+    return st.ty;
+};
+fn projTy(st: St, selfTy: Int, traitName: String, traitDef: Int, traitArgs: List<Int>, assoc: String, assocArgs: List<Int>) -> St ~ {
+    dPt = projTyIn(&mut st, selfTy, traitName, traitDef, traitArgs, assoc, assocArgs);
     return st;
 };
 fn projTraitName(st: &St, t: Int) -> String ~ {
@@ -5978,6 +6004,7 @@ fn render(st: &St, t: Int) -> String ~ {
 // Fails with the context if the types cannot be made equal
 @noinline
 fn expectStr(st: St, context: Str<'_>, expected: Int, actual: Int) -> St ~ { return expect(st, context.toString(), expected, actual); };
+@noinline
 fn expect(st: St, context: String, expected: Int, actual: Int) -> St ~ {
     if st.status != StatusOk { return st; };
     st = unify(st, expected, actual);
@@ -6085,7 +6112,7 @@ fn pushCanonFnType(t: Type, params: &List<String>, out: &mut String) -> Int writ
     };
     return 0;
 };
-fn fnTraitCanonKey(nodes: &List<AstNode>, params: &List<String>, fns: &List<Int>) -> String ~ {
+fn fnTraitCanonKey(nodes: &List<AstNode>, params: &List<String>, fns: &List<Int>, includeFrom: Bool) -> String ~ {
     out = String::fromStr("FN(");
     d0 = pushIntDigits(&mut out, size(params));
     d1 = out.pushStrView("|");
@@ -6109,7 +6136,7 @@ fn fnTraitCanonKey(nodes: &List<AstNode>, params: &List<String>, fns: &List<Int>
             ssN = namesText(nodes, sig.ss); d9 = pushCanonNameList(&ssN, &mut out);
             psN = namesText(nodes, sig.ps); d10 = pushCanonNameList(&psN, &mut out);
             wsN = namesText(nodes, sig.ws); d11 = pushCanonNameList(&wsN, &mut out);
-            fsN = namesText(nodes, sig.fs); d12 = pushCanonNameList(&fsN, &mut out);
+            if includeFrom { fsN = namesText(nodes, sig.fs); d12 = pushCanonNameList(&fsN, &mut out); };
             d13 = out.pushStrView("IN[");
             for iid in listItems(nodes, tf.ins) { if !pushCanonContractNode(nodes, iid, &mut out, 0) { return String::new(); }; d15 = out.pushStrView(";"); };
             d16 = out.pushStrView("]OUT[");
@@ -6127,8 +6154,9 @@ fn fnTraitConflicts(st: &St, name: &String, impNodes: &List<AstNode>, impParams:
     exFns = clone(*st.traitFns.valueRefAt(exFi));
     exTi = st.traitParams.lookupIndex(name);
     exParams = if exTi >= 0 { clone(*st.traitParams.valueRefAt(exTi)) } else { [] };
-    k1 = fnTraitCanonKey(&st.nodes, &exParams, &exFns);
-    k2 = fnTraitCanonKey(impNodes, impParams, impFns);
+    incF = name.contains("$f_");
+    k1 = fnTraitCanonKey(&st.nodes, &exParams, &exFns, incF);
+    k2 = fnTraitCanonKey(impNodes, impParams, impFns, incF);
     if size(&k1.bytes) = 0 || size(&k2.bytes) = 0 { return true; };
     return k1 != k2;
 };

@@ -10,11 +10,20 @@ import data::ast::ast {
     AstStatement,
     AstValue
 };
-import data::codec::codec { GenericArg, Type, catSStr, catStrS, catStrings, pushIntDigits };
+import data::codec::codec {
+    GenericArg,
+    Type,
+    catSStr,
+    catStrS,
+    catStrings,
+    isLifetimeParamName,
+    pushIntDigits
+};
 import data::defs::defs { FnTraitKind };
 
 import elaborate::calls { argsOfFn, scopeLookup, teHead };
 import elaborate::check { fnSigOf, mentionsParameter };
+import elaborate::closures { isClosureExpr };
 import elaborate::core { holdsRef, unrefOf };
 import elaborate::expr { emitCtorValue, nodesOf, typed, typesHeads };
 import elaborate::out {
@@ -39,7 +48,7 @@ import elaborate::records {
     nativeFn,
     signatureOf
 };
-import elaborate::state {
+import elaborate::state { collectLifetimesInTy,
     StrPair,
     BoundInfo,
     FnSig,
@@ -75,12 +84,14 @@ import elaborate::traits {
     closureHasUnknown,
     closureKindRank,
     directFnArgRecord,
+    directFnArgRecordWithImported,
     emitImplSelfType,
     emitSignature,
     emitTraitArgs,
     fnTraitKindOf,
     implFunctionNameStr,
     isFnTrait,
+    isMayDiverge,
     matchTraitArg,
     namedFnRecord,
     ownerOfValue,
@@ -190,7 +201,7 @@ fn matchingFnTraitForOwner(st: &St, owner: &String, targetTrait: &String, target
     targetHasContract = size(listItems(&st.nodes, targetTf.ins)) > 0 || size(listItems(&st.nodes, targetTf.outs)) > 0;
     for fi in 0..st.defState.fnTraitKinds.size() {
         e = st.defState.fnTraitKinds.entryRef(fi);
-        if ((*e).value = FnTraitKind::Fn || (*e).value = FnTraitKind::FnThin) && st.implArgs.contains(StrPair { a: (*e).key.asStr(), b: owner.asStr() }) {
+        if ((*e).value = 1 || (*e).value = 0) && st.implArgs.contains(StrPair { a: (*e).key.asStr(), b: owner.asStr() }) {
             cpIdx = st.traitParams.lookupIndex(&(*e).key);
             cfIdx = st.traitFns.lookupIndex(&(*e).key);
             candTfAt = if cfIdx >= 0 { traitFnNamed(st, st.traitFns.valueRefAt(cfIdx), "call") } else { 0 - 1 };
@@ -219,6 +230,7 @@ fn matchingFnTraitForOwner(st: &St, owner: &String, targetTrait: &String, target
     };
     return String::new();
 };
+@noinline
 fn wrapRefFnArg(st: St, b: &BoundInfo, expected: Int, argTE: TE, refTy: Int) -> St ~ {
     dP4v7 = zonk(&mut st, expected);
     ek = kindOf(&st, st.ty);
@@ -392,31 +404,48 @@ fn wrapRefFnArg(st: St, b: &BoundInfo, expected: Int, argTE: TE, refTy: Int) -> 
     fieldNames = [String::fromStr("$target")];
     return wrapperValue(st, &wrapperName, wrapperTy, expected, &captures, &fieldNames);
 };
+@noinline
 fn wrapFnArg(st: St, b: &BoundInfo, expected: Int, argTE: TE) -> St ~ {
-    dP4v25 = zonk(&mut st, teHead(&argTE));
-    valueTy = st.ty;
-    value = tyAt(&st, valueTy);
-    if value.kind = TyKind::Ref { return wrapRefFnArg(st, b, expected, argTE, valueTy); };
-    if value.kind != TyKind::Fn { st.ok = false; return st; };
+    isDeferred = size(&argTE.types) = 0 && !isClosureExpr(&st, argTE.node);
+    valueTy = 0 - 1;
+    let valuePtys: List<Int> = [];
+    valueRty = 0 - 1;
+    if !isDeferred {
+        dP4v25 = zonk(&mut st, teHead(&argTE));
+        valueTy = st.ty;
+        value = tyAt(&st, valueTy);
+        if value.kind = TyKind::Ref { return wrapRefFnArg(st, b, expected, argTE, valueTy); };
+        if value.kind != TyKind::Fn { st.ok = false; return st; };
+        valuePtys = argsOfFn(&value);
+        valueRty = nth(&value.args, size(value.args) - 1);
+    };
     ex = exprOf(&st, argTE.node);
     fnName = String::new();
     if ex is AstExpression::Var { fnName = nameText(&st.nodes, (ex as AstExpression::Var).n); };
     inScopeTy = scopeLookup(&st, &fnName);
-    direct = HashMap::contains(&st.fns, &fnName) && (inScopeTy < 0 || (size(st.current.bytes) = 0 && inScopeTy = HashMap::lookup(&st.fns, &fnName, 0 - 1)));
+    direct = (HashMap::contains(&st.fns, &fnName) || st.defState.importedFnIdx.contains(&fnName))
+        && (inScopeTy < 0 || (size(st.current.bytes) = 0 && inScopeTy = HashMap::lookup(&st.fns, &fnName, 0 - 1)));
+    if isDeferred && !direct { st.ok = false; return st; };
     rec = nativeFn(&st.nodes, 0 - 1);
-    valuePtys = argsOfFn(&value);
-    valueRty = nth(&value.args, size(value.args) - 1);
     sourceParams = [];
+    hasHrDirect = false;
+    let namedLtParams: List<String> = [];
     if direct {
         if st.defChecking || HashMap::contains(&st.templates, &fnName) { st.ok = false; return st; };
-        rec = directFnArgRecord(&st, &fnName);
+        rec = directFnArgRecordWithImported(&st, &fnName);
         if !rec.ok { st.ok = false; return st; };
         namedFs = fnSigOf(&mut st, rec.ps, rec.sig);
         if st.status != 0 { st.ok = false; st.status = 0; stu23 = String::new(); st.msg = stu23; return st; };
-        if size(namedFs.sizes) > 0 || size(namedFs.types) > 0 || size(namedFs.writes) > 0 || size(namedFs.froms) > 0 { st.ok = false; return st; };
+        if size(namedFs.types) > 0 { st.ok = false; return st; };
+        for szN in &namedFs.sizes {
+            if !isLifetimeParamName(szN) { st.ok = false; return st; };
+        };
+        namedLtParams = clone(namedFs.sizes);
         valuePtys = namedFs.ptys;
         valueRty = namedFs.rty;
         sourceParams = namedFs.params;
+        hasHrDirect = size(&namedFs.sizes) > 0 || size(&namedFs.writes) > 0 || size(&namedFs.froms) > 0
+            || st.fnLtRequires.contains(&fnName) || st.fnTyRequires.contains(&fnName);
     } else {
         if st.defChecking || mentionsParameter(&st, valueTy) || closureHasUnknown(&st, valueTy) { return typeErrorStr(st, "adapting a function value to a function trait requires a concrete signature outside a bounded function body"); };
         for t in &valuePtys {
@@ -435,6 +464,7 @@ fn wrapFnArg(st: St, b: &BoundInfo, expected: Int, argTE: TE) -> St ~ {
     callFs = fnSigOf(&mut st, tf.ps, tf.sig);
     if st.status != 0 { st.ok = false; st.status = 0; stu24 = String::new(); st.msg = stu24; return st; };
     if size(valuePtys) + 1 != size(callFs.ptys) { st.ok = false; return st; };
+    if direct && (size(&callFs.sizes) > 0 || size(&callFs.writes) > 0 || size(&callFs.froms) > 0) { hasHrDirect = true; };
     argNames = [];
     argVals = [];
     j = 1;
@@ -456,7 +486,15 @@ fn wrapFnArg(st: St, b: &BoundInfo, expected: Int, argTE: TE) -> St ~ {
     for p in &traitParams {
         at = indexIn(&argNames, p);
         if at < 0 || at >= size(argVals) { st.ok = false; return st; };
-        traitArgs.push(get(argVals, at));
+        ta = get(argVals, at);
+        // Never allow a named function's own lifetime parameter to escape into the Fn$ trait arguments.
+        if direct && size(&namedLtParams) > 0 {
+            taLts = collectLifetimesInTy(&st, ta, [], 0);
+            for lt in &taLts {
+                if indexIn(&namedLtParams, lt) >= 0 { st.ok = false; return st; };
+            };
+        };
+        traitArgs.push(ta);
     };
     wrapperName = String::new();
     fieldNames = [];
@@ -481,8 +519,9 @@ fn wrapFnArg(st: St, b: &BoundInfo, expected: Int, argTE: TE) -> St ~ {
     dInTmp = namedTyIn(&mut st, clone(wrapperName), []);
     wrapperTy = st.ty;
     if !st.impls.contains(StrPair { a: b.n.asStr(), b: wrapperName.asStr() }) {
+        useTraitContract = direct && hasHrDirect;
         wrapperParams = clone(callFs.params);
-        if direct {
+        if direct && !useTraitContract {
             wrapperParams = [];
             if size(callFs.params) > 0 { wrapperParams.push(clone(get(callFs.params, 0))); };
             for p in &sourceParams { wrapperParams.push(clone(p)); };
@@ -499,7 +538,11 @@ fn wrapFnArg(st: St, b: &BoundInfo, expected: Int, argTE: TE) -> St ~ {
             i = i + 1;
         };
         st = substWithPlan(st, wrapperTy, &fnPlan2, callFs.rty);
-        wrapperFs = FnSig { params: wrapperParams, ptys: clone(wrapperPtys), rty: st.ty, sizes: [], types: [], writes: [], froms: [] };
+        wSizes = if useTraitContract { clone(callFs.sizes) } else { [] };
+        wTypes = if useTraitContract { clone(callFs.types) } else { [] };
+        wWrites = if useTraitContract { clone(callFs.writes) } else { [] };
+        wFroms = if useTraitContract { clone(callFs.froms) } else { [] };
+        wrapperFs = FnSig { params: wrapperParams, ptys: clone(wrapperPtys), rty: st.ty, sizes: wSizes, types: wTypes, writes: wWrites, froms: wFroms };
         noNames = [];
         noVals = [];
         noProofs = [];
@@ -525,6 +568,14 @@ fn wrapFnArg(st: St, b: &BoundInfo, expected: Int, argTE: TE) -> St ~ {
         ins = rec.ins;
         outs = rec.outs;
         if direct {
+            if useTraitContract {
+                if !isMayDiverge(&st, rec.term) {
+                    dEm9 = emitNoTerm(&mut st);
+                    term = st.nid;
+                };
+                ins = tf.ins;
+                outs = tf.outs;
+            };
             dP4v31 = emitVar(&mut st, clone(fnName));
         } else {
             dEm9 = emitNoTerm(&mut st);
@@ -542,7 +593,13 @@ fn wrapFnArg(st: St, b: &BoundInfo, expected: Int, argTE: TE) -> St ~ {
             shrinks size(wrapperFs.params) - at
         {
             dP4v32 = emitVar(&mut st, clone(get(wrapperFs.params, at)));
-            callArgs.push(st.nid);
+            argNode = st.nid;
+            if at < size(callFs.ptys) && kindOf(&st, get(callFs.ptys, at)) = TyKind::MutRef {
+                oneArgM = [argNode];
+                dBm = emitBuiltinCall(&mut st, "BorrowMutOf", &oneArgM);
+                argNode = st.nid;
+            };
+            callArgs.push(argNode);
             at = at + 1;
         };
         dP4v33 = emitCall(&mut st, callFunct, &callArgs);
@@ -586,11 +643,11 @@ fn wrapFnArg(st: St, b: &BoundInfo, expected: Int, argTE: TE) -> St ~ {
     };
     return wrapperValue(st, &wrapperName, wrapperTy, expected, &captures, &fieldNames);
 };
+@noinline
 fn wrapFnArgs(st: St, tm: &Template, pts: &List<Int>, inferred: &List<TE>) -> St ~ {
     args = clone(inferred);
     for b in &tm.bounds {
         if isFnTrait(&st, &b.n) && !isWholePackName(&b.p) {
-            found = 0 - 1;
             i = 0;
             while i < size(tm.ptys) && i < size(args)
                 [{ affirm i >= 0; affirm i <= size(tm.ptys); affirm i <= size(args); }]
@@ -598,13 +655,12 @@ fn wrapFnArgs(st: St, tm: &Template, pts: &List<Int>, inferred: &List<TE>) -> St
             {
                 dP4v43 = zonk(&mut st, get(tm.ptys, i));
                 u = unrefOf(st, st.ty);
-                if kindOf(st, u) = TyKind::Param && tyAt(st, u).name = clone(b.p) { found = i; };
+                if kindOf(st, u) = TyKind::Param && tyAt(st, u).name = clone(b.p) && i < size(pts) {
+                    st = wrapFnArg(st, b, get(pts, i), clone(get(args, i)));
+                    if st.status != 0 { return st; };
+                    if st.ok { args.set(i, takeTE(&mut st)); };
+                };
                 i = i + 1;
-            };
-            if found >= 0 && found < size(args) && found < size(pts) {
-                st = wrapFnArg(st, b, get(pts, found), clone(get(args, found)));
-                if st.status != 0 { return st; };
-                if st.ok { args.set(found, takeTE(&mut st)); };
             };
         };
     };
