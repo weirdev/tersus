@@ -1,0 +1,469 @@
+import std::core::types { Option };
+
+import data::ast::ast {
+    AstBody,
+    AstName,
+    AstNode,
+    AstProof,
+    AstSignature,
+    AstValidation,
+    AstValue
+};
+import data::codec::codec {
+    FnContract,
+    Lifetime,
+    Region,
+    Size,
+    Token,
+    Type,
+    catSStr,
+    catStrS,
+    catStrings,
+    countAt,
+    fnClausesAt,
+    namesAt,
+    pushIntDigits,
+    pushQuotedBytes,
+    quoteName,
+    renderFnClauses,
+    tokenize
+};
+import data::reader::reader { nameValue, nodeConsPair };
+
+pub enum TyKind {
+    Int,
+    Byte,
+    Bool,
+    Word,
+    Named,
+    Variant,
+    Array,
+    Addr,
+    Block,
+    Uninit,
+    Ref,
+    MutRef,
+    Param,
+    Forall,
+    Fn,
+    Var,
+    Closure,
+    Tuple,
+    Proj,
+    Float,
+    SizeConst,
+    SizeParam,
+    SizeVar,
+    SizeAssoc,
+    RegionSystem,
+    RegionParam,
+    RegionLocal,
+    RegionVar,
+    RegionKind,
+    LifetimeScoped,
+    LifetimeStatic,
+    LifetimeParam,
+    LifetimeVar,
+    IfaceParam,
+    IfaceTrait,
+    IfaceVar,
+    ValueError,
+    Dynamic,
+    Invalid,
+};
+impl Clone for TyKind { };
+impl Copy for TyKind { };
+impl Eq for TyKind { };
+pub fn isNonTypeKind(k: TyKind) -> Bool [{}] [{}] {
+    match k {
+        TyKind::SizeConst | TyKind::SizeParam | TyKind::SizeVar | TyKind::SizeAssoc
+        | TyKind::RegionSystem | TyKind::RegionParam | TyKind::RegionLocal | TyKind::RegionVar | TyKind::RegionKind
+        | TyKind::LifetimeScoped | TyKind::LifetimeStatic | TyKind::LifetimeParam | TyKind::LifetimeVar
+        | TyKind::IfaceParam | TyKind::IfaceTrait | TyKind::IfaceVar => { return true; },
+        _ => { return false; },
+    };
+};
+
+pub struct DeclAttr { pub name: String, pub argKind: Int, pub arg: String };
+impl Clone for DeclAttr { };
+@noinline
+pub fn cat3S<'a>(a: &String, mid: Str<'a>, b: &String) -> String [{}] [{}] { return catStrings(catSStr(a, mid), b); };
+pub fn fnContractSuffix(c: &FnContract) -> String ~ {
+    out = String::new();
+    d0 = out.pushByte(toByte(32));
+    d1 = pushIntDigits(&mut out, size(c.names));
+    for name in &c.names {
+        d2 = out.pushByte(toByte(32));
+        d3 = pushQuotedBytes(&mut out, name);
+    };
+    d4 = pushFnClauseTokens(&mut out, &c.requires);
+    d5 = pushFnClauseTokens(&mut out, &c.ensures);
+    return out;
+};
+pub fn pushFnClauseTokens(out: &mut String, clauses: &List<List<Token>>) -> Int writes(out) ~ {
+    d0 = out.pushByte(toByte(32));
+    d1 = pushIntDigits(out, size(clauses));
+    for clause in clauses {
+        d2 = out.pushByte(toByte(32));
+        d3 = pushIntDigits(out, size(clause));
+        for token in clause {
+            if token.quoted {
+                d4 = out.pushStrView(" q ");
+                d5 = pushQuotedBytes(out, &token.text);
+            } else {
+                d4 = out.pushStrView(" w ");
+                d5 = out.pushStr(&token.text);
+            };
+        };
+    };
+    return 0;
+};
+pub fn parseIntCount(s: &String) -> Int ~ {
+    acc = 0;
+    for i in 0..size(&s.bytes) {
+        b = toInt(get(&s.bytes, i));
+        if b >= 48 && b <= 57 { acc = acc *| 10 +| (b -| 48); } else { return 0; };
+    };
+    return acc;
+};
+pub fn joinWith<'a>(parts: &List<String>, sep: Str<'a>) -> String ~ {
+    out = String::new();
+    i = 0;
+    for p in parts {
+        if i > 0 { out.pushStrView(sep); };
+        out.pushStr(p);
+        i = i +| 1;
+    };
+    return out;
+};
+pub fn intText(n: Int) -> String ~ {
+    return String::fromInt(n);
+};
+pub fn wrapped<'a, 'b>(prefix: Str<'a>, inner: String, suffix: Str<'b>) -> String ~ {
+    out = prefix.concatString(&inner);
+    d = out.pushStrView(suffix);
+    return out;
+};
+pub fn fnNameWithContract(parts: List<String>, ret: &String, suffix: &String) -> String ~ {
+    if size(suffix.bytes) = 0 { return catStrings(wrapped("fn(", joinWith(&parts, ", "), ") -> "), ret); };
+    tokens = tokenize(suffix);
+    if tokens.out is Option::None { return String::fromStr("fn with malformed contract"); };
+    tokVal = (tokens.out as Option::Some).value;
+    ts = &tokVal;
+    if size(ts) = 0 { return String::fromStr("fn with malformed contract"); };
+    count = countAt(ts, 0);
+    if count.out is Option::None { return String::fromStr("fn with malformed contract"); };
+    cn = (count.out as Option::Some).value;
+    names = namesAt(ts, count.pos, cn);
+    if names.out is Option::None { return String::fromStr("fn with malformed contract"); };
+    namesVal = (names.out as Option::Some).value;
+    requires = fnClausesAt(ts, names.pos);
+    if requires.out is Option::None { return String::fromStr("fn with malformed contract"); };
+    ensures = fnClausesAt(ts, requires.pos);
+    if ensures.out is Option::None { return String::fromStr("fn with malformed contract"); };
+    i = 0;
+    while i < size(parts) && i < size(&namesVal) [{ affirm i >= 0; }] shrinks size(parts) - i {
+        name = get(&namesVal, i);
+        if size(name.bytes) > 0 { p4v1 = catStrings(catSStr(name, ": "), get(parts, i)); parts.set(i, p4v1); };
+        i = i + 1;
+    };
+    out = catStrings(wrapped("fn(", joinWith(&parts, ", "), ") -> "), ret);
+    reqVal = (requires.out as Option::Some).value;
+    ensVal = (ensures.out as Option::Some).value;
+    requiresText = renderFnClauses(&reqVal, 1);
+    ensuresText = renderFnClauses(&ensVal, 1);
+    if size(requiresText.bytes) = 0 { d1 = out.pushStrView(" [{}]"); } else { d1 = out.pushStr(&requiresText); };
+    if size(ensuresText.bytes) = 0 { d2 = out.pushStrView(" [{}]"); } else { d2 = out.pushStr(&ensuresText); };
+    return out;
+};
+
+pub struct BoundCallInfo {
+    pub param: String,
+    pub traitName: String,
+    pub method: String,
+    pub stubName: String,
+};
+impl Clone for BoundCallInfo { };
+// The elements of a list record of an arena, in order
+pub fn listItems(nodes: &List<AstNode>, start: Int) -> List<Int> ~ {
+    out = [];
+    id = start;
+    while id >= 0 && id < size(nodes) [{}] ~ {
+        (h, t) = nodeConsPair(&get(nodes, id));
+        if h < 0 { return out; };
+        out.push(h);
+        id = t;
+    };
+    return out;
+};
+pub fn nodeRef(nodes: &List<AstNode>, id: Int) -> Option<&AstNode> from nodes ~ {
+    if id < 0 || id >= size(nodes) { return Option::None; };
+    return Option::Some { value: &get(nodes, id) };
+};
+pub fn nodeIn(nodes: &List<AstNode>, id: Int) -> AstNode ~ {
+    if id < 0 || id >= size(nodes) { return AstNode::Name { value: AstName::End }; };
+    return clone(get(nodes, id));
+};
+pub fn nameStr(nodes: &List<AstNode>, id: Int) -> CowStr from nodes ~ {
+    if id < 0 || id >= size(nodes) { return CowStr::Borrowed { value: "" }; };
+    if !(get(nodes, id) is AstNode::Name) { return CowStr::Borrowed { value: "" }; };
+    if (get(nodes, id) as AstNode::Name).value is AstName::End { return CowStr::Borrowed { value: "" }; };
+    if (get(nodes, id) as AstNode::Name).value is AstName::Part {
+        tail = (((get(nodes, id) as AstNode::Name).value) as AstName::Part).tail;
+        if tail < 0 || tail >= size(nodes) {
+            return CowStr::Borrowed { value: (((get(nodes, id) as AstNode::Name).value) as AstName::Part).text.asStr() };
+        };
+        if !(get(nodes, tail) is AstNode::Name) || (get(nodes, tail) as AstNode::Name).value is AstName::End {
+            return CowStr::Borrowed { value: (((get(nodes, id) as AstNode::Name).value) as AstName::Part).text.asStr() };
+        };
+    };
+    return CowStr::Owned { value: nameValue(nodes, id) };
+};
+pub fn nameText(nodes: &List<AstNode>, id: Int) -> String ~ {
+    return nameStr(nodes, id).intoOwned();
+};
+pub fn namesText(nodes: &List<AstNode>, id: Int) -> List<String> ~ {
+    out = [];
+    for n in listItems(nodes, id) { out.push(nameText(nodes, n)); };
+    return out;
+};
+
+// The codec type of a Type record
+pub fn codecTypeRef(nodes: &List<AstNode>, id: Int) -> Option<&Type> from nodes ~ {
+    if id < 0 || id >= size(nodes) { return Option::None; };
+    if get(nodes, id) is AstNode::Type { return Option::Some { value: &(get(nodes, id) as AstNode::Type).value }; };
+    return Option::None;
+};
+pub fn codecTypeAt(nodes: &List<AstNode>, id: Int) -> Type ~ {
+    r = codecTypeRef(nodes, id);
+    if r is Option::Some { return clone(*(r as Option::Some).value); };
+    return Type::TInt;
+};
+
+// The codec size of a Size record
+pub fn codecSizeAt(nodes: &List<AstNode>, id: Int) -> Size ~ {
+    r = nodeRef(nodes, id);
+    if r is Option::Some {
+        node = (r as Option::Some).value;
+        if *node is AstNode::Size { return clone(((*node) as AstNode::Size).value); };
+    };
+    return Size::SConst { n: 0 };
+};
+pub fn codecLifetimeAt(nodes: &List<AstNode>, id: Int) -> Lifetime ~ {
+    r = nodeRef(nodes, id);
+    if r is Option::Some {
+        node = (r as Option::Some).value;
+        if *node is AstNode::Lifetime { return clone(((*node) as AstNode::Lifetime).value); };
+    };
+    return Lifetime::LScoped;
+};
+pub fn codecRegionAt(nodes: &List<AstNode>, id: Int) -> Region ~ {
+    r = nodeRef(nodes, id);
+    if r is Option::Some {
+        node = (r as Option::Some).value;
+        if *node is AstNode::Region { return clone(((*node) as AstNode::Region).value); };
+    };
+    return Region::RSystem;
+};
+pub fn signatureOf(nodes: &List<AstNode>, id: Int) -> AstSignature ~ {
+    nr = nodeRef(nodes, id);
+    if nr is Option::Some {
+        node = (nr as Option::Some).value;
+        if *node is AstNode::Signature { return clone(((*node) as AstNode::Signature).value); };
+    };
+    return AstSignature { ts: 0 - 1, ret: 0 - 1, ss: 0 - 1, ps: 0 - 1, ws: 0 - 1, fs: 0 - 1 };
+};
+
+// A function value record whose body is written in Tersus, its parts -1 when the record is not one
+pub struct NativeFn { pub ok: Bool, pub ps: Int, pub ins: Int, pub outs: Int, pub body: Int, pub exports: Int, pub sig: Int, pub term: Int, pub stmts: Int };
+pub fn nativeFn(nodes: &List<AstNode>, v: Int) -> NativeFn ~ {
+    none = NativeFn { ok: false, ps: 0 - 1, ins: 0 - 1, outs: 0 - 1, body: 0 - 1, exports: 0 - 1, sig: 0 - 1, term: 0 - 1, stmts: 0 - 1 };
+    vr = nodeRef(nodes, v);
+    if !(vr is Option::Some) { return none; };
+    node = (vr as Option::Some).value;
+    if !(*node is AstNode::Value) { return none; };
+    value = &((*node) as AstNode::Value).value;
+    if !(*value is AstValue::VFunct) { return none; };
+    f = &((*value) as AstValue::VFunct);
+    br = nodeRef(nodes, (*f).body);
+    if !(br is Option::Some) { return none; };
+    bodyNode = (br as Option::Some).value;
+    if !(*bodyNode is AstNode::Body) { return none; };
+    b = &((*bodyNode) as AstNode::Body).value;
+    if !(*b is AstBody::NativeFunct) { return none; };
+    nf = &((*b) as AstBody::NativeFunct);
+    return NativeFn { ok: true, ps: (*f).ps, ins: (*f).ins, outs: (*f).outs, body: (*f).body, exports: (*f).exports, sig: (*nf).sig, term: (*nf).term, stmts: (*nf).stmts };
+};
+pub fn decisionSteps(nodes: &List<AstNode>, start: Int) -> List<Int> ~ {
+    out = [];
+    at = start;
+    while at >= 0 ~ {
+        n = nodeIn(nodes, at);
+        if n is AstNode::DecisionBind {
+            out.push(at);
+            at = (n as AstNode::DecisionBind).tail;
+        } else if n is AstNode::DecisionSwitch {
+            out.push(at);
+            at = (n as AstNode::DecisionSwitch).tail;
+        } else { return out; };
+    };
+    return out;
+};
+pub fn decisionCases(nodes: &List<AstNode>, start: Int) -> List<Int> ~ {
+    out = [];
+    at = start;
+    while at >= 0 ~ {
+        n = nodeIn(nodes, at);
+        if !(n is AstNode::DecisionCase) { return out; };
+        out.push(at);
+        at = (n as AstNode::DecisionCase).tail;
+    };
+    return out;
+};
+
+pub fn isFutureSpecFnNameAt(name: &String, pos: Int, futureProto: &String) -> Bool ~ {
+    fpLen = size(&(*futureProto).bytes);
+    nLen = size(&(*name).bytes);
+    if pos < 0 || pos > nLen { return false; };
+    if pos = fpLen && (*name).sub(0, fpLen).sameString(futureProto) { return true; };
+    if pos >= 1 && pos - 1 >= fpLen && toInt(get(&(*name).bytes, pos - 1 - fpLen)) = 36 && (*name).sub(pos - fpLen, pos).sameString(futureProto) { return true; };
+    if pos >= 5 && pos - 5 >= fpLen && toInt(get(&(*name).bytes, pos - 1)) = 62 && (*name).sub(pos - 1 - fpLen, pos - 1).sameString(futureProto) && (*name).sub(pos - 5 - fpLen, pos - 1 - fpLen).same(" as ") { return true; };
+    return false;
+};
+
+pub fn isFutureSpecFnName(name: &String, futureProto: &String) -> Bool ~ {
+    fpLen = size(&(*futureProto).bytes);
+    nLen = size(&(*name).bytes);
+    if fpLen = 0 || nLen < 6 { return false; };
+    if (*name).endsWith("::spec") && isFutureSpecFnNameAt(name, nLen - 6, futureProto) { return true; };
+    bPos = (*name).findStr("::spec[", 0);
+    if bPos >= 0 && isFutureSpecFnNameAt(name, bPos, futureProto) { return true; };
+    return false;
+};
+
+pub fn isSpecPredHoldsFnName(name: &String, specPredName: &String) -> Bool ~ {
+    if !(*name).startsWith("<") || !(*name).endsWith(">::holds") { return false; };
+    kn = size(&(*name).bytes);
+    if kn <= 5 { return false; };
+    asPos = (*name).findStr(" as ", 1);
+    if asPos <= 1 || asPos > kn - 4 { return false; };
+    afterAs = asPos + 4;
+    spLen = size(&(*specPredName).bytes);
+    if spLen > 0 {
+        if afterAs < kn && spLen < kn - afterAs && (*name).sub(afterAs, afterAs + spLen).sameString(specPredName) {
+            nextB = toInt(get(&(*name).bytes, afterAs + spLen));
+            return nextB = 60 || nextB = 62;
+        };
+        return false;
+    };
+    return (*name).findStr("SpecPred", afterAs) >= 0;
+};
+
+pub fn proofMentionsFutureSpecOfReturn(nodes: &List<AstNode>, p: Int, futureProto: &String, depth: Int) -> Bool ~ {
+    if depth > 16 || p < 0 { return false; };
+    nd = nodeIn(nodes, p);
+    if !(nd is AstNode::Proof) { return false; };
+    pr = (nd as AstNode::Proof).value;
+    match pr {
+        AstProof::FApp { f: f, xs: xs } => {
+            args = listItems(nodes, xs);
+            if size(&args) = 1 {
+                fnd = nodeIn(nodes, f);
+                a0nd = nodeIn(nodes, get(&args, 0));
+                if fnd is AstNode::Proof && (fnd as AstNode::Proof).value is AstProof::ATerm && a0nd is AstNode::Proof && (a0nd as AstNode::Proof).value is AstProof::ATerm {
+                    fnm = nameText(nodes, ((fnd as AstNode::Proof).value as AstProof::ATerm).n);
+                    anm = nameText(nodes, ((a0nd as AstNode::Proof).value as AstProof::ATerm).n);
+                    if anm.eqStr("return") && isFutureSpecFnName(&fnm, futureProto) { return true; };
+                };
+            };
+            if proofMentionsFutureSpecOfReturn(nodes, f, futureProto, depth + 1) { return true; };
+            for ai in 0..size(&args) {
+                if proofMentionsFutureSpecOfReturn(nodes, get(&args, ai), futureProto, depth + 1) { return true; };
+            };
+            return false;
+        },
+        AstProof::Implies { lhs: lhs, rhs: rhs } => {
+            return proofMentionsFutureSpecOfReturn(nodes, lhs, futureProto, depth + 1) || proofMentionsFutureSpecOfReturn(nodes, rhs, futureProto, depth + 1);
+        },
+        AstProof::Forall { n: n, gs: gs, b: b } => {
+            gIds = listItems(nodes, gs);
+            for gi in 0..size(&gIds) {
+                if proofMentionsFutureSpecOfReturn(nodes, get(&gIds, gi), futureProto, depth + 1) { return true; };
+            };
+            return proofMentionsFutureSpecOfReturn(nodes, b, futureProto, depth + 1);
+        },
+        AstProof::TupleIndex { target: target, index: index } => {
+            return proofMentionsFutureSpecOfReturn(nodes, target, futureProto, depth + 1);
+        },
+        _ => { return false; },
+    };
+    return false;
+};
+
+pub fn validationsMentionFutureSpecOfReturn(nodes: &List<AstNode>, vs: Int, futureProto: &String) -> Bool ~ {
+    if size(&(*futureProto).bytes) = 0 || vs < 0 { return false; };
+    items = listItems(nodes, vs);
+    for i in 0..size(&items) {
+        vnd = nodeIn(nodes, get(&items, i));
+        if vnd is AstNode::Validation && (vnd as AstNode::Validation).value is AstValidation::ProofAssert {
+            pId = ((vnd as AstNode::Validation).value as AstValidation::ProofAssert).p;
+            if proofMentionsFutureSpecOfReturn(nodes, pId, futureProto, 0) { return true; };
+        };
+    };
+    return false;
+};
+
+// A name as the data quotes it: printable ASCII as it is, apart from " and \, and every other byte as \xHH
+pub fn quotedName(name: &String) -> String ~ {
+    return quoteName(name);
+};
+pub fn hexText(text: &String) -> String ~ {
+    bytes = [];
+    for b in &text.bytes {
+        c = toInt(b);
+        bytes.push(hexByte(c / 16)); bytes.push(hexByte(c % 16));
+    };
+    return String { bytes: bytes };
+};
+pub fn hexByte(d: Int) -> Byte ~ {
+    if d >= 0 && d < 10 { return toByte(48 + d); };
+    if d >= 10 && d < 16 { return toByte(55 + d); };
+    return toByte(48);
+};
+pub fn asyncSanitizeName(name: &String) -> String ~ {
+    out = [];
+    for b in &name.bytes {
+        c = toInt(b);
+        if c = 60 || c = 62 || c = 58 || c = 32 || c = 91 || c = 93 || c = 44 || c = 40 || c = 41 || c = 38 {
+            out.push(toByte(36));
+        } else {
+            out.push(b);
+        };
+    };
+    return String { bytes: out };
+};
+pub fn asyncFutureName(name: &String) -> String ~ { return catSStr(asyncSanitizeName(name), "$Future"); };
+pub fn asyncStateName(name: &String) -> String ~ { return catSStr(asyncSanitizeName(name), "$State"); };
+pub fn asyncSpecName(name: &String) -> String ~ { return catSStr(asyncSanitizeName(name), "$Spec"); };
+pub fn asyncImplFnName(owner: &String, traitName: &String, method: &String) -> String ~ {
+    return catStrings(cat3S(catStrS("<", clone(*owner)), " as ", clone(*traitName)), catStrS(">::", clone(*method)));
+};
+pub fn attrsHaveAsync(nodes: &List<AstNode>, attrsNode: Int) -> Bool ~ {
+    if attrsNode < 0 { return false; };
+    for id in listItems(nodes, attrsNode) {
+        nd = nodeIn(nodes, id);
+        if nd is AstNode::Attr {
+            if nameText(nodes, (nd as AstNode::Attr).value.n).eqStr("$async") { return true; };
+        };
+    };
+    return false;
+};
+pub fn baseNameOf(name: &String) -> Str from name ~ {
+    n = size(&name.bytes);
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; affirm n = size(name.bytes); }] shrinks n - i {
+        if get(&name.bytes, i) = toByte(60) { return name.sub(0, i); };
+        i = i + 1;
+    };
+    return name.asStr();
+};
