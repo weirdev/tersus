@@ -108,7 +108,8 @@ import data::codec::codec {
     pushIntDigits,
     typeAt,
     renderTypeForName,
-    typeNamedKey
+    typeNamedKey,
+    WordKind
 };
 import data::defs::defs {
     LangItem,
@@ -163,7 +164,18 @@ import data::validator::verdict {
     outcomeToCode,
     parseVerdictInts
 };
-import mir::abi::layout { frameLayoutOf, frameLayouts };
+import mir::abi::layout {
+    frameDeclTag,
+    frameDeclTagByName,
+    frameFieldOffsetAt,
+    frameLayoutOf,
+    frameLayouts,
+    frameTupleElemOffset,
+    frameTupleLayout,
+    frameVariantFieldOffsets,
+    frameVariantFieldOffsetsByName,
+    tagLlvmType
+};
 import mir::abi::nativecalls {
     NativeMode,
     NativeParam,
@@ -987,11 +999,20 @@ fn frameField(name: Str<'static>, ty: Type) -> Field ~ {
     return Field { name: String::fromStr(name), ty: ty };
 };
 
+fn sameIntList(xs: &List<Int>, want: &List<Int>) -> Bool ~ {
+    if size(xs) != size(want) { return false; };
+    for i in 0..size(xs) {
+        if get(*xs, i) != get(*want, i) { return false; };
+    };
+    return true;
+};
+
 // Emitter frame layouts are settled once per program and fail closed: an unknown type or an
 // inline cycle is an error, never a one-word guess, while a cycle through a pointer is fine.
 fn testFrameLayouts() -> String ~ {
     pair = frameNamed(0, "Pair");
     loopTy = frameNamed(2, "Loop");
+    wideTy = Type::TWord { kind: WordKind::I128 };
     types = [
         TypeDecl::DStruct { defId: 0, name: String::fromStr("Pair"), fields: [frameField("a", Type::TByte), frameField("b", Type::TInt)] },
         TypeDecl::DEnum { defId: 1, name: String::fromStr("E"), variants: [
@@ -1001,7 +1022,21 @@ fn testFrameLayouts() -> String ~ {
         TypeDecl::DStruct { defId: 2, name: String::fromStr("Loop"), fields: [frameField("next", clone(loopTy))] },
         TypeDecl::DStruct { defId: 3, name: String::fromStr("Node"), fields: [frameField("next", Type::TAddr { inner: Box::new(frameNamed(3, "Node")) }), frameField("v", Type::TInt)] },
         TypeDecl::DStruct { defId: 4, name: String::fromStr("Lost"), fields: [frameField("x", frameNamed(9, "Missing"))] },
-        TypeDecl::DStruct { defId: 5, name: String::fromStr("Outer"), fields: [frameField("l", clone(loopTy))] }
+        TypeDecl::DStruct { defId: 5, name: String::fromStr("Outer"), fields: [frameField("l", clone(loopTy))] },
+        TypeDecl::DStruct { defId: 6, name: String::fromStr("Empty"), fields: [] },
+        TypeDecl::DStruct { defId: 7, name: String::fromStr("WideStruct"), fields: [frameField("a", Type::TByte), frameField("w", clone(wideTy)), frameField("z", Type::TBool)] },
+        TypeDecl::DEnum { defId: 8, name: String::fromStr("SmallEnum"), variants: [
+            Variant { name: String::fromStr("SA"), fields: [frameField("x", Type::TByte), frameField("y", Type::TBool)] },
+            Variant { name: String::fromStr("SB"), fields: [] }
+        ] },
+        TypeDecl::DEnum { defId: 9, name: String::fromStr("WideEnum"), variants: [
+            Variant { name: String::fromStr("WA"), fields: [] },
+            Variant { name: String::fromStr("WB"), fields: [frameField("b", Type::TByte), frameField("w", clone(wideTy))] },
+            Variant { name: String::fromStr("WC"), fields: [frameField("n", Type::TInt)] }
+        ] },
+        TypeDecl::DEnum { defId: 10, name: String::fromStr("SingleEnum"), variants: [
+            Variant { name: String::fromStr("Only"), fields: [frameField("b", Type::TByte), frameField("n", Type::TInt)] }
+        ] }
     ];
     let index: HashMap<String, Int> = HashMap::new();
     names = [
@@ -1011,6 +1046,11 @@ fn testFrameLayouts() -> String ~ {
         String::fromStr("Node"),
         String::fromStr("Lost"),
         String::fromStr("Outer"),
+        String::fromStr("Empty"),
+        String::fromStr("WideStruct"),
+        String::fromStr("SmallEnum"),
+        String::fromStr("WideEnum"),
+        String::fromStr("SingleEnum"),
     ];
     for i in 0..size(&names) { index.insertIfAbsent(clone(get(&names, i)), i); };
     fl = frameLayouts(&types, &index);
@@ -1019,14 +1059,20 @@ fn testFrameLayouts() -> String ~ {
         frameOk(frameNamed(1, "E"), 24, 8),
         frameOk(Type::TVariant { name: String::fromStr("EB") }, 24, 8),
         frameOk(frameNamed(3, "Node"), 16, 8),
+        frameOk(frameNamed(6, "Empty"), 0, 1),
+        frameOk(frameNamed(7, "WideStruct"), 48, 16),
+        frameOk(frameNamed(8, "SmallEnum"), 8, 4),
+        frameOk(frameNamed(9, "WideEnum"), 48, 16),
+        frameOk(frameNamed(10, "SingleEnum"), 24, 8),
         frameOk(Type::TTuple { elems: [Type::TByte, clone(pair)] }, 24, 8),
+        frameOk(Type::TTuple { elems: [Type::TByte, clone(wideTy), Type::TBool] }, 48, 16),
         frameOk(Type::TUninit { inner: Box::new(clone(pair)) }, 16, 8),
         frameOk(Type::TBlock { inner: Box::new(clone(pair)), region: Region::RSystem }, 0, 1),
         frameOk(Type::TArray { elem: Box::new(clone(pair)), size: Size::SConst { n: 3 } }, 48, 8),
         frameErr(clone(loopTy), "Recursive inline native layout"),
         frameErr(frameNamed(5, "Outer"), "Recursive inline native layout"),
         frameErr(frameNamed(4, "Lost"), "Unresolved type in native layout"),
-        frameErr(frameNamed(9, "Missing"), "Unresolved type in native layout"),
+        frameErr(frameNamed(99, "Missing"), "Unresolved type in native layout"),
         frameErr(Type::TVariant { name: String::fromStr("Nope") }, "Unresolved type in native layout")
     ];
     for c in &cases {
@@ -1040,6 +1086,82 @@ fn testFrameLayouts() -> String ~ {
             l = (r as Result::Ok).value;
             if l.size != c.size || l.align != c.align { return "frame layout changed for ".concatString(renderTypeForName(&c.ty)); };
         };
+    };
+    // Verify per-field offsets and tag placement/width in the shared layout table.
+    pairTag = frameDeclTagByName(&index, &fl, String::fromStr("Pair"));
+    if pairTag is Result::Err { return String::fromStr("Pair tag query failed"); };
+    pt = (pairTag as Result::Ok).value;
+    if pt.tagged || pt.offset != 0 || pt.bytes != 0 { return String::fromStr("struct must have untagged zero-width TagLayout"); };
+    pairOffs = frameVariantFieldOffsetsByName(&index, &fl, String::fromStr("Pair"), 0);
+    if pairOffs is Result::Err || !sameIntList(&(pairOffs as Result::Ok).value, [0, 8]) {
+        return String::fromStr("Pair field offsets must be [0, 8]");
+    };
+    emptyOffs = frameVariantFieldOffsetsByName(&index, &fl, String::fromStr("Empty"), 0);
+    if emptyOffs is Result::Err || size(&(emptyOffs as Result::Ok).value) != 0 {
+        return String::fromStr("Empty struct field offsets must be []");
+    };
+    wideOffs = frameVariantFieldOffsetsByName(&index, &fl, String::fromStr("WideStruct"), 0);
+    if wideOffs is Result::Err || !sameIntList(&(wideOffs as Result::Ok).value, [0, 16, 32]) {
+        return String::fromStr("WideStruct field offsets must be [0, 16, 32]");
+    };
+    eTag = frameDeclTagByName(&index, &fl, String::fromStr("E"));
+    if eTag is Result::Err { return String::fromStr("E tag query failed"); };
+    et = (eTag as Result::Ok).value;
+    if !et.tagged || et.offset != 0 || et.bytes != 4 || !tagLlvmType(et.bytes).same("i32") {
+        return String::fromStr("enum E tag must be 4 bytes at offset 0 (i32)");
+    };
+    if !tagLlvmType(1).same("i8") || !tagLlvmType(2).same("i16") || !tagLlvmType(8).same("i64") {
+        return String::fromStr("tagLlvmType width mapping mismatch");
+    };
+    eaOffs = frameVariantFieldOffsetsByName(&index, &fl, String::fromStr("E"), 0);
+    ebOffs = frameVariantFieldOffsetsByName(&index, &fl, String::fromStr("E"), 1);
+    if eaOffs is Result::Err || size(&(eaOffs as Result::Ok).value) != 0 {
+        return String::fromStr("E::EA offsets must be []");
+    };
+    if ebOffs is Result::Err || !sameIntList(&(ebOffs as Result::Ok).value, [8]) {
+        return String::fromStr("E::EB offsets must be [8]");
+    };
+    saOffs = frameVariantFieldOffsetsByName(&index, &fl, String::fromStr("SmallEnum"), 0);
+    if saOffs is Result::Err || !sameIntList(&(saOffs as Result::Ok).value, [4, 5]) {
+        return String::fromStr("SmallEnum::SA offsets must be [4, 5]");
+    };
+    wbOffs = frameVariantFieldOffsetsByName(&index, &fl, String::fromStr("WideEnum"), 1);
+    wcOffs = frameVariantFieldOffsetsByName(&index, &fl, String::fromStr("WideEnum"), 2);
+    if wbOffs is Result::Err || !sameIntList(&(wbOffs as Result::Ok).value, [16, 32]) {
+        return String::fromStr("WideEnum::WB offsets must be [16, 32]");
+    };
+    if wcOffs is Result::Err || !sameIntList(&(wcOffs as Result::Ok).value, [16]) {
+        return String::fromStr("WideEnum::WC offsets must be [16]");
+    };
+    seTag = frameDeclTagByName(&index, &fl, String::fromStr("SingleEnum"));
+    seOffs = frameVariantFieldOffsetsByName(&index, &fl, String::fromStr("SingleEnum"), 0);
+    if seTag is Result::Err || !(seTag as Result::Ok).value.tagged || (seTag as Result::Ok).value.bytes != 4 {
+        return String::fromStr("SingleEnum tag must remain 4 bytes in Step 1");
+    };
+    if seOffs is Result::Err || !sameIntList(&(seOffs as Result::Ok).value, [8, 16]) {
+        return String::fromStr("SingleEnum::Only offsets must be [8, 16]");
+    };
+    // Tuple layouts & element offsets from the shared table.
+    tElems = [Type::TByte, clone(wideTy), Type::TBool];
+    tl = frameTupleLayout(&index, &fl, &tElems);
+    if tl is Result::Err { return String::fromStr("frameTupleLayout failed on valid tuple"); };
+    tlv = (tl as Result::Ok).value;
+    if tlv.layout.size != 48 || tlv.layout.align != 16 || !sameIntList(&tlv.elemOffsets, [0, 16, 32]) {
+        return String::fromStr("tuple (Byte, I128, Bool) layout/offsets mismatch");
+    };
+    te1 = frameTupleElemOffset(&index, &fl, &tElems, 1);
+    if te1 is Result::Err || (te1 as Result::Ok).value != 16 {
+        return String::fromStr("frameTupleElemOffset(1) must be 16");
+    };
+    if !(frameTupleElemOffset(&index, &fl, &tElems, 3) is Result::Err) {
+        return String::fromStr("out-of-bounds tuple element offset must fail closed");
+    };
+    // Fail closed on failed declarations and out-of-bounds indices.
+    if !(frameDeclTag(&fl, 2) is Result::Err) || !(frameFieldOffsetAt(&fl, 2, 0, 0) is Result::Err) {
+        return String::fromStr("cyclic decl tag/offset lookup must fail closed");
+    };
+    if !(frameVariantFieldOffsets(&fl, 4, 0) is Result::Err) || !(frameFieldOffsetAt(&fl, 0, 0, 5) is Result::Err) || !(frameFieldOffsetAt(&fl, 1, 9, 0) is Result::Err) {
+        return String::fromStr("unresolved or out-of-bounds field/variant offset lookup must fail closed");
     };
     return String::new();
 };

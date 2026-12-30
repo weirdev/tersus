@@ -3,10 +3,17 @@ import data::codec::codec { Type, wordKindSigned, wordKindBits, floatKindBits, p
 import mir::emit::types {
     Ctx,
     Gen,
+    boxAddrOffsetAt,
     closurePayloadSlot,
+    declIndex,
+    declLayoutError,
+    declTagIn,
+    declaredIn,
     dropKindsIn,
     dropRangeSymbol,
     dropSymbol,
+    failGS,
+    frameDeclReady,
     functionSymbolIn,
     lookupFnRegionKinds,
     helperLinkage,
@@ -16,11 +23,13 @@ import mir::emit::types {
     layoutIn,
     needsDropIn,
     printSymbol,
-    printVariantLabel
+    printVariantLabel,
+    seqOffsetsAt,
+    tagLlvmType,
+    tupleLayoutIn
 };
 import mir::reader::reader {
     Field,
-    Variant,
     TypeDecl,
     Program,
     ProgramDropTable,
@@ -32,11 +41,8 @@ import mir::support::support {
     noStrings,
     showInt,
     variantsOf,
-    isEnum,
     sizedArray,
     isAggregate,
-    declaredName,
-    roundUp,
     simpleLayout
 };
 fn dropRegParamDecl(kinds: &List<String>) -> String ~ {
@@ -59,14 +65,6 @@ fn dropRegSliceArgs(baseIdx: Int, count: Int) -> String ~ {
     };
     return out;
 };
-fn fieldsAlignIn(g: &mut Gen, cx: &Ctx, fields: &List<Field>) -> Int ~ {
-    align = 1;
-    for f in fields {
-        l = layoutIn(g, cx, &f.ty);
-        if l.align > align { align = l.align; };
-    };
-    return align;
-};
 fn variantDropKindCount(g: &mut Gen, cx: &Ctx, fields: &List<Field>) -> Int ~ {
     total = 0;
     for f in fields {
@@ -78,29 +76,32 @@ fn variantDropKindCount(g: &mut Gen, cx: &Ctx, fields: &List<Field>) -> Int ~ {
     return total;
 };
 
-// The lines that free the fields of one variant of a value at %slot, the fields from the byte `start`
-fn dropFieldLines(g: &mut Gen, cx: &Ctx, variantIndex: Int, fields: &List<Field>, start: Int, regOffset: Int) -> List<String> ~ {
+// The lines that free the fields of one variant of a value at %slot, using byte offsets from `cx.layouts`
+fn dropFieldLines(g: &mut Gen, cx: &Ctx, variantIndex: Int, fields: &List<Field>, offsets: &List<Int>, regOffset: Int) -> List<String> ~ {
     symPrefix = &cx.symbolPrefix;
     types = &cx.types;
     out = noStrings();
-    offset = 0;
-    i = 0;
+    n = size(fields);
+    if size(offsets) < n {
+        dErr = failGS(g, String::fromStr("Missing field offsets in drop helper"));
+        return out;
+    };
     curReg = regOffset;
-    for f in fields {
-        l = layoutIn(g, cx, &f.ty);
-        offset = roundUp(offset, l.align);
-        if needsDropIn(g, cx, &f.ty) {
+    for i in 0..n {
+        f = &get(*fields, i);
+        if needsDropIn(g, cx, &(*f).ty) {
+            off = get(*offsets, i);
             reg = String::new();
-            if start +| offset = 0 {
+            if off = 0 {
                 reg = String::fromStr("%slot");
             } else {
                 dr0 = reg.pushStrView("%df"); dr1 = pushIntDigits(&mut reg, variantIndex); dr2 = reg.pushByte(toByte(46)); dr3 = pushIntDigits(&mut reg, i);
                 gep = String::new();
-                dg0 = gep.pushStrView("    "); dg1 = gep.pushStr(&reg); dg2 = gep.pushStrView(" = getelementptr i8, ptr %slot, i64 "); dg3 = pushIntDigits(&mut gep, start +| offset);
+                dg0 = gep.pushStrView("    "); dg1 = gep.pushStr(&reg); dg2 = gep.pushStrView(" = getelementptr i8, ptr %slot, i64 "); dg3 = pushIntDigits(&mut gep, off);
                 out.push(gep);
             };
-            fks = dropKindsIn(g, cx, &f.ty);
-            dsym = dropSymbol(symPrefix, types, &f.ty);
+            fks = dropKindsIn(g, cx, &(*f).ty);
+            dsym = dropSymbol(symPrefix, types, &(*f).ty);
             dargs = dropRegSliceArgs(curReg, size(&fks));
             callCap = size(&dsym.bytes) +| size(&reg.bytes) +| size(&dargs.bytes) +| 20;
             if callCap < 0 { callCap = 0; };
@@ -109,8 +110,6 @@ fn dropFieldLines(g: &mut Gen, cx: &Ctx, variantIndex: Int, fields: &List<Field>
             out.push(callLn);
             curReg = curReg +| size(&fks);
         };
-        offset = offset +| l.size;
-        i = i +| 1;
     };
     return out;
 };
@@ -171,24 +170,26 @@ fn dropFunctionBodyLines(g: &mut Gen, cx: &Ctx, p: &Program, tbl: &ProgramDropTa
         return out;
     };
     if t is Type::TTuple {
-        fields = [];
         es = (t as Type::TTuple).elems;
+        tl = tupleLayoutIn(g, cx, &es);
+        fields = [];
         for i in 0..size(&es) { fields.push(Field { name: showInt(i), ty: clone(get(&es, i)) }); };
-        for l in dropFieldLines(g, cx, 0, &fields, 0, 0) { out.push(clone(l)); };
+        for l in dropFieldLines(g, cx, 0, &fields, &tl.elemOffsets, 0) { out.push(clone(l)); };
         out.push(String::fromStr("    ret void"));
         return out;
     };
-    n = declaredName(types, t);
+    n = declaredIn(cx, t);
     if !n.ok { return noStrings(); };
-    variants = variantsOf(types, n.text);
-    isEnumKind = isEnum(types, n.text);
-    payload = 1;
-    for v in variants {
-        la = fieldsAlignIn(g, cx, &v.fields);
-        if la > payload { payload = la; };
+    di = declIndex(cx, &n.text);
+    if !frameDeclReady(&cx.layouts, di) || di < 0 || di >= size(&cx.layouts.decls) {
+        err = declLayoutError(cx, di);
+        dErr = failGS(g, &err);
+        return noStrings();
     };
-    start = 0;
-    if isEnumKind { start = roundUp(4, payload); };
+    variants = variantsOf(types, n.text);
+    tag = declTagIn(g, cx, di);
+    isEnumKind = tag.tagged;
+    declOffsets = &get(cx.layouts.decls, di).variantOffsets;
     dropFn = dropOf(p, n.text);
     selfRegCount = 0;
     if size(dropFn.bytes) > 0 && !isDropFnElidedIn(p, tbl, &n.text) {
@@ -197,27 +198,38 @@ fn dropFunctionBodyLines(g: &mut Gen, cx: &Ctx, p: &Program, tbl: &ProgramDropTa
         dfExtra = dropRegSliceArgs(0, selfRegCount);
         out.push("    %dr = call i64 ".thenString(functionSymbolIn(cx, dropFn)).concatStr("(ptr %slot").then(&dfExtra).concatStr(")"));
     };
-    if isEnumKind {
-        out.push(String::fromStr("    %tag = load i32, ptr %slot"));
+    if isEnumKind && tag.bytes > 0 {
+        tagTy = tagLlvmType(tag.bytes);
+        if tag.offset = 0 {
+            out.push("    %tag = load ".concat(tagTy).concatStr(", ptr %slot"));
+        } else {
+            out.push("    %tagp = getelementptr i8, ptr %slot, i64 ".thenString(showInt(tag.offset)));
+            out.push("    %tag = load ".concat(tagTy).concatStr(", ptr %tagp"));
+        };
         cases = String::new();
         j = 0;
         for v in &variants {
             js = showInt(j);
-            cases.pushStrView(" i32 ");
+            cases.pushStrView(" ");
+            cases.pushStrView(tagTy);
+            cases.pushStrView(" ");
             cases.pushStr(&js);
             cases.pushStrView(", label %v");
             cases.pushStr(&js);
             j = j +| 1;
         };
-        out.push("    switch i32 %tag, label %done [".thenString(&cases).concatStr(" ]"));
-        j = 0;
+        out.push("    switch ".concat(tagTy).concatStr(" %tag, label %done [").then(&cases).concatStr(" ]"));
         varOff = selfRegCount;
-        for v in &variants {
+        for j in 0..size(&variants) {
+            v = &get(variants, j);
             out.push("v".thenString(showInt(j)).concatStr(":"));
-            for l in dropFieldLines(g, cx, j, &v.fields, start, varOff) { out.push(clone(l)); };
-            varOff = varOff +| variantDropKindCount(g, cx, &v.fields);
+            if j < size(declOffsets) {
+                for l in dropFieldLines(g, cx, j, &(*v).fields, &get(*declOffsets, j), varOff) { out.push(clone(l)); };
+            } else {
+                dErr2 = failGS(g, String::fromStr("Missing variant field offsets in drop helper"));
+            };
+            varOff = varOff +| variantDropKindCount(g, cx, &(*v).fields);
             out.push(String::fromStr("    br label %done"));
-            j = j +| 1;
         };
         out.push(String::fromStr("done:"));
         out.push(String::fromStr("    ret void"));
@@ -225,7 +237,11 @@ fn dropFunctionBodyLines(g: &mut Gen, cx: &Ctx, p: &Program, tbl: &ProgramDropTa
     };
     if size(&variants) > 0 {
         v0 = get(&variants, 0);
-        for l in dropFieldLines(g, cx, 0, &v0.fields, start, selfRegCount) { out.push(clone(l)); };
+        if size(declOffsets) > 0 {
+            for l in dropFieldLines(g, cx, 0, &v0.fields, &get(*declOffsets, 0), selfRegCount) { out.push(clone(l)); };
+        } else {
+            dErr3 = failGS(g, String::fromStr("Missing struct field offsets in drop helper"));
+        };
     };
     out.push(String::fromStr("    ret void"));
     return out;
@@ -449,17 +465,6 @@ fn printDecimalLines(signed: Bool) -> List<String> ~ {
     return out;
 };
 
-// The offset of each field of a variant (after the tag of an enum)
-fn printFieldStart(g: &mut Gen, cx: &Ctx, variants: &List<Variant>, isEnumKind: Bool) -> Int ~ {
-    payload = 1;
-    for v in variants {
-        la = fieldsAlignIn(g, cx, &v.fields);
-        if la > payload { payload = la; };
-    };
-    if isEnumKind { return roundUp(4, payload); };
-    return 0;
-};
-
 // The lines that print a 128-bit integer whose pointer is in %w, in decimal
 fn printDecimal128Lines(signed: Bool) -> List<String> ~ {
     out = noStrings();
@@ -589,20 +594,18 @@ fn printFunctionBodyLines(g: &mut Gen, cx: &Ctx, t: &Type) -> List<String> ~ {
     };
     if t is Type::TTuple {
         es = (t as Type::TTuple).elems;
+        tl = tupleLayoutIn(g, cx, &es);
         out.push(String::fromStr("    %slot = inttoptr i64 %w to ptr"));
         for l in printTextLines(String::fromStr("to"), String::fromStr("(")) { out.push(clone(l)); };
-        offset = 0;
         for i in 0..size(&es) {
             et = get(&es, i);
-            l = layoutIn(g, cx, et);
-            offset = roundUp(offset, l.align);
+            offset = if i < size(&tl.elemOffsets) { get(&tl.elemOffsets, i) } else { 0 };
             if i > 0 {
                 for l2 in printTextLines("ts".thenString(showInt(i)), String::fromStr(", ")) { out.push(clone(l2)); };
             };
             tag = "tx".thenString(showInt(i));
             out.push("    %".thenString(&tag).concatStr("p = getelementptr i8, ptr %slot, i64 ").then(showInt(offset)));
             for l2 in printCallLines(symPrefix, types, &tag, et) { out.push(clone(l2)); };
-            offset = offset +| l.size;
         };
         if size(&es) = 1 {
             for l in printTextLines(String::fromStr("t1"), String::fromStr(",")) { out.push(clone(l)); };
@@ -611,39 +614,38 @@ fn printFunctionBodyLines(g: &mut Gen, cx: &Ctx, t: &Type) -> List<String> ~ {
         out.push(String::fromStr("    ret void"));
         return out;
     };
-    n = declaredName(types, t);
+    n = declaredIn(cx, t);
     if !n.ok {
         out.push(String::fromStr("    ret void"));
         return out;
     };
+    di = declIndex(cx, &n.text);
+    if !frameDeclReady(&cx.layouts, di) || di < 0 || di >= size(&cx.layouts.decls) {
+        err = declLayoutError(cx, di);
+        dErr = failGS(g, &err);
+        out.push(String::fromStr("    ret void"));
+        return out;
+    };
     variants = variantsOf(types, n.text);
-    enumKind = isEnum(types, n.text);
-    start = printFieldStart(g, cx, variants, enumKind);
+    tag = declTagIn(g, cx, di);
+    enumKind = tag.tagged;
+    declOffsets = &get(cx.layouts.decls, di).variantOffsets;
     out.push(String::fromStr("    %slot = inttoptr i64 %w to ptr"));
     if size(variants) > 0 && size(get(variants, 0).fields) > 0 && isTrustedStorageDeclName(st, &n.text) {
         fields = get(variants, 0).fields;
-        offset0 = 0;
-        lenOffset = 0;
-        offset = 0;
-        i = 0;
-        for f in fields {
-            l = layoutIn(g, cx, &f.ty);
-            offset = roundUp(offset, l.align);
-            if i = 0 { offset0 = start +| offset; };
-            if i = 1 { lenOffset = start +| offset; };
-            offset = offset +| l.size;
-            i = i +| 1;
-        };
         held = get(fields, 0).ty;
         if held is Type::TAddr {
             elem = Box::unbox((held as Type::TAddr).inner);
-            out.push("    %addrp = getelementptr i8, ptr %slot, i64 ".thenString(showInt(offset0)));
             if isSeqDeclName(st, &n.text) {
+                so = seqOffsetsAt(g, cx, di);
+                out.push("    %addrp = getelementptr i8, ptr %slot, i64 ".thenString(showInt(so.addrOff)));
                 out.push(String::fromStr("    %base = load ptr, ptr %addrp"));
-                out.push("    %lenp = getelementptr i8, ptr %slot, i64 ".thenString(showInt(lenOffset)));
+                out.push("    %lenp = getelementptr i8, ptr %slot, i64 ".thenString(showInt(so.lenOff)));
                 out.push(String::fromStr("    %count = load i64, ptr %lenp"));
                 for l in printElementsLines(g, cx, String::fromStr("l"), elem) { out.push(clone(l)); };
             } else {
+                offset0 = boxAddrOffsetAt(g, cx, di);
+                out.push("    %addrp = getelementptr i8, ptr %slot, i64 ".thenString(showInt(offset0)));
                 out.push(String::fromStr("    %eheldp = load ptr, ptr %addrp"));
                 for l in printCallLines(symPrefix, types, String::fromStr("eheld"), elem) { out.push(clone(l)); };
             };
@@ -651,47 +653,63 @@ fn printFunctionBodyLines(g: &mut Gen, cx: &Ctx, t: &Type) -> List<String> ~ {
             return out;
         };
     };
-    if enumKind {
-        out.push(String::fromStr("    %tag = load i32, ptr %slot"));
+    useTagSwitch = enumKind && tag.bytes > 0;
+    if useTagSwitch {
+        tagTy = tagLlvmType(tag.bytes);
+        if tag.offset = 0 {
+            out.push("    %tag = load ".concat(tagTy).concatStr(", ptr %slot"));
+        } else {
+            out.push("    %tagp = getelementptr i8, ptr %slot, i64 ".thenString(showInt(tag.offset)));
+            out.push("    %tag = load ".concat(tagTy).concatStr(", ptr %tagp"));
+        };
         cases = String::new();
         j = 0;
         for v in variants {
             js = showInt(j);
-            cases.pushStrView(" i32 ");
+            cases.pushStrView(" ");
+            cases.pushStrView(tagTy);
+            cases.pushStrView(" ");
             cases.pushStr(&js);
             cases.pushStrView(", label %v");
             cases.pushStr(&js);
             j = j +| 1;
         };
-        out.push("    switch i32 %tag, label %done [".thenString(&cases).concatStr(" ]"));
+        out.push("    switch ".concat(tagTy).concatStr(" %tag, label %done [").then(&cases).concatStr(" ]"));
     };
-    j = 0;
-    for v in variants {
-        if enumKind { out.push("v".thenString(showInt(j)).concatStr(":")); };
-        for l in printTextLines("n".thenString(showInt(j)), printVariantLabel(st, &n.text, &v.name, enumKind)) { out.push(clone(l)); };
-        if size(v.fields) > 0 {
+    for j in 0..size(&variants) {
+        v = &get(variants, j);
+        if useTagSwitch { out.push("v".thenString(showInt(j)).concatStr(":")); };
+        for l in printTextLines("n".thenString(showInt(j)), printVariantLabel(st, &n.text, &(*v).name, enumKind)) { out.push(clone(l)); };
+        nFields = size(&(*v).fields);
+        if nFields > 0 {
+            if j >= size(declOffsets) {
+                dErr2 = failGS(g, String::fromStr("Missing field offsets in print helper"));
+                out.push(String::fromStr("    ret void"));
+                return out;
+            };
+            voffs = &get(*declOffsets, j);
+            if size(voffs) < nFields {
+                dErr2 = failGS(g, String::fromStr("Missing field offsets in print helper"));
+                out.push(String::fromStr("    ret void"));
+                return out;
+            };
             for l in printTextLines("o".thenString(showInt(j)), String::fromStr(" { ")) { out.push(clone(l)); };
-            offset = 0;
-            i = 0;
-            for f in v.fields {
-                l = layoutIn(g, cx, &f.ty);
-                offset = roundUp(offset, l.align);
+            for i in 0..nFields {
+                f = &get((*v).fields, i);
+                off = get(*voffs, i);
                 if i > 0 {
                     for l2 in printTextLines("s".thenString(showInt(j)).concatStr(".").then(showInt(i)), String::fromStr(", ")) { out.push(clone(l2)); };
                 };
-                for l2 in printTextLines("f".thenString(showInt(j)).concatStr(".").then(showInt(i)), f.name.thenStr(": ")) { out.push(clone(l2)); };
-                tag = "x".thenString(showInt(j)).concatStr(".").then(showInt(i));
-                out.push("    %".thenString(&tag).concatStr("p = getelementptr i8, ptr %slot, i64 ").then(showInt(offset +| start)));
-                for l2 in printCallLines(symPrefix, types, &tag, f.ty) { out.push(clone(l2)); };
-                offset = offset +| l.size;
-                i = i +| 1;
+                for l2 in printTextLines("f".thenString(showInt(j)).concatStr(".").then(showInt(i)), (*f).name.thenStr(": ")) { out.push(clone(l2)); };
+                ptag = "x".thenString(showInt(j)).concatStr(".").then(showInt(i));
+                out.push("    %".thenString(&ptag).concatStr("p = getelementptr i8, ptr %slot, i64 ").then(showInt(off)));
+                for l2 in printCallLines(symPrefix, types, &ptag, &(*f).ty) { out.push(clone(l2)); };
             };
             for l in printTextLines("c".thenString(showInt(j)), String::fromStr(" }")) { out.push(clone(l)); };
         };
-        if enumKind { out.push(String::fromStr("    br label %done")); };
-        j = j +| 1;
+        if useTagSwitch { out.push(String::fromStr("    br label %done")); };
     };
-    if enumKind { out.push(String::fromStr("done:")); };
+    if useTagSwitch { out.push(String::fromStr("done:")); };
     out.push(String::fromStr("    ret void"));
     return out;
 };

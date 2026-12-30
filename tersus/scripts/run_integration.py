@@ -189,6 +189,7 @@ def manifest(compiler):
                 Suite('mutation_baselines', [
                     'python3', '-B', 'scripts/testing/mutations.py', '--compiler', compiler, '--baseline', 'cli_flags',
                 ]),
+                python('layout_offsets_step1'),
             ]),
         ]),
         Bucket('integration-runtime-b', [
