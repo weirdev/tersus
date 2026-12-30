@@ -9,17 +9,19 @@
 
 ## Traits
 
-- `Read::read(&mut self, dst: &mut List<Byte>, maxBytes: Int) -> Result<Int, IoError>`: appends `0..=maxBytes` bytes to `dst` and proves `size(*dst) >= old(size(*dst))` and `size(*dst) <= old(size(*dst)) + maxBytes`.
-- `Write::write<'a>(&mut self, src: Slice<'a, Byte>) -> Result<Int, IoError>` and `Write::flush(&mut self) -> Result<Int, IoError>`: writes `0..=src.len` bytes directly from the borrowed `Slice<'a, Byte>` (using `std::core::storage::sliceBytePtr` for zero-copy syscall-backed writers with no staging buffer).
+- `Read`:
+  - Required: `Read::read(&mut self, dst: &mut List<Byte>, maxBytes: Int) -> Result<Int, IoError>`: appends `0..=maxBytes` bytes to `dst` and proves `size(*dst) >= old(size(*dst))` and `size(*dst) <= old(size(*dst)) + maxBytes`.
+  - Default methods (marked `~`): `readAll(self: &mut Self, limit: Int) -> Result<List<Byte>, IoError>` (reads up to `limit` bytes, proving `size(out) <= limit`) and `readExact(self: &mut Self, dst: &mut List<Byte>, n: Int) -> Result<Int, IoError>` (`UnexpectedEof` on short stream, proving `size(*dst) = old(size(*dst)) + n` on `Ok`).
+- `Write`:
+  - Required: `Write::write<'a>(&mut self, src: Slice<'a, Byte>) -> Result<Int, IoError>` and `Write::flush(&mut self) -> Result<Int, IoError>`: writes `0..=src.len` bytes directly from the borrowed `Slice<'a, Byte>` (using `std::core::storage::sliceBytePtr` for zero-copy syscall-backed writers with no staging buffer).
+  - Default methods (marked `~`): `writeAll<'a>(self: &mut Self, src: Slice<'a, Byte>) -> Result<Int, IoError>` (`WriteZero` on `Ok(0)`, proving `value = src.len` on `Ok`), `writeSlice<'a>(self: &mut Self, s: Slice<'a, Byte>)`, `writeStrView<'a>(self: &mut Self, s: Str<'a>)`, and `writeStr(self: &mut Self, s: &String)`. `Cursor` and `BufWriter<W>` override `writeSlice` and `writeStrView` for direct/buffered fast paths.
 - `Seek::seek(&mut self, pos: SeekFrom) -> Result<Int, IoError>`: seeks with `SeekFrom::{Start, Current, End}`.
 
-Trait declarations carry no `~`; syscall-backed implementations and generic loop helpers are openly `~`.
+Required trait declarations carry no `~`; syscall-backed implementations, default loop methods, and free delegating helpers are openly `~`.
 
 ## Helpers & Adapters
 
-- `readAll<R: Read>(r, limit)` (reads up to `limit` bytes)
-- `readExact<R: Read>(r, dst, n)` (`UnexpectedEof` on short stream)
-- `writeAll<'a, W: Write>(w, src: Slice<'a, Byte>)`, `writeSlice`, `writeStrView`, `writeStr` (`WriteZero` on `Ok(0)`)
+- Free helpers delegating to the `Read`/`Write` trait methods: `readAll<R: Read>(r, limit)`, `readExact<R: Read>(r, dst, n)`, `writeAll<'a, W: Write>(w, src: Slice<'a, Byte>)`, `writeSlice`, `writeStrView`, `writeStr`.
 - `copy<R: Read, W: Write>(src, dst, limit)` (copies up to `limit` bytes)
 - `Cursor`: in-memory `Read` + `Write` + `Seek` over `List<Byte>`
 - `BufReader<R: Read>`: buffered `Read`, `readUntil(delim, out, limit)`, `readLine(limit)`
