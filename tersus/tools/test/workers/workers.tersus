@@ -1,0 +1,218 @@
+import std::core::storage { listPopValue };
+import std::core::types { Option, Result };
+import std::os::linux { Memfd };
+import std::process { Child, Command, Stdio, pollPipeEvents };
+import std::sys::linux { errIntr, sysKill, sigKill, sysFcntl, fSetfd };
+import std::time { Duration, Instant, sleep };
+
+import testrun::workers::framing { frameHeader };
+
+struct Batch {
+    pub lane: Int,
+    pub first: Int,
+    pub ids: String
+};
+struct Completed {
+    pub lane: Int,
+    pub first: Int,
+    pub status: String,
+    pub detail: String,
+    pub records: String,
+    pub lastMs: Int
+};
+struct Running {
+    lane: Int, first: Int, child: Child, out: Memfd, err: Memfd,
+    ids: String, cursor: Int, seen: Int, progress: Int, since: Instant
+};
+
+fn launch(cmd: &Command, batch: &Batch) -> Result<Running, String> ~ {
+    let Result::Ok { value: input } = Memfd::fromString("test-plan", &batch.ids, false) else { return Result::Err { error: "cannot stage test plan".toString() }; };
+    let Result::Ok { value: out } = Memfd::create("test-events", false) else { return Result::Err { error: "cannot open event stream".toString() }; };
+    let Result::Ok { value: err } = Memfd::create("test-errors", false) else { return Result::Err { error: "cannot capture worker stderr".toString() }; };
+    // Keep the sole writer of the watchdog pipe in Child. Even SIGKILL of
+    // the supervisor then delivers EOF inside this worker's private group.
+    fd = input.asRawFd();
+    if fd < 3 || sysFcntl(fd, fSetfd(), 0) < 0 { return Result::Err { error: "cannot pass test plan".toString() }; };
+    planFd = String::fromInt(fd);
+    configured = cmd.clone().env("TERSUS_PLAN_FD", planFd.asStr()).stdin(Stdio::piped())
+        .stdout(Stdio::fromRawFd(out.asRawFd())).stderr(Stdio::fromRawFd(err.asRawFd()));
+    let Result::Ok { value: child } = configured.spawn() else { return Result::Err { error: "cannot launch worker".toString() }; };
+    return Result::Ok { value: Running { lane: batch.lane, first: batch.first, child: child,
+        out: out, err: err, ids: clone(batch.ids), cursor: 0, seen: 0, progress: 0, since: Instant::now() } };
+};
+
+fn contents(file: &Memfd, limit: Int) -> Result<String, String> ~ {
+    let Result::Ok { value: n } = file.len() else { return Result::Err { error: "cannot size worker stream".toString() }; };
+    if n < 0 || n > limit { return Result::Err { error: "worker output exceeded limit".toString() }; };
+    let bytes: List<Byte> = [];
+    if n > 0 {
+        got = file.readAt(0, &mut bytes, n);
+        if got is Result::Err || size(&bytes) != n { return Result::Err { error: "cannot read worker stream".toString() }; };
+    };
+    return Result::Ok { value: String::fromBytes(bytes) };
+};
+
+fn finish(r: &Running, state: String, message: String) -> Completed ~ {
+    result = Completed { lane: r.lane, first: r.first, status: state, detail: message,
+        records: String::new(), lastMs: r.since.elapsed().asMillis() };
+    match contents(&r.out, 134217728) {
+        Result::Ok { value } => { result.records = value; },
+        Result::Err { error } => { result.status = "error".toString(); result.detail = error; }
+    };
+    match contents(&r.err, 16777216) {
+        Result::Ok { value } => {
+            if size(&value.bytes) > 0 {
+                if size(&result.detail.bytes) > 0 { d = result.detail.pushStrView("\n"); };
+                d2 = result.detail.pushStr(&value);
+            };
+        },
+        Result::Err { error } => { result.status = "error".toString(); result.detail = error; }
+    };
+    return result;
+};
+
+// Linux x86-64 waitid(P_PID, ..., WEXITED | WNOHANG | WNOWAIT). Unlike
+// tryWait, this pins the leader's PID until after the group signal.
+fn exited(pid: Int) -> Int ~ {
+    if pid <= 1 { return 0 - 1; };
+    (info, ghost block) = Addr::alloc(16);
+    ptr = Addr::toInt(info);
+    d = intrinsic::rawStoreInt(ptr +% 16, 0);
+    rc = errIntr();
+    while rc = errIntr() ~ { rc = intrinsic::syscall5(247, 1, pid, ptr, 16777221, 0); };
+    found = intrinsic::bitAnd(intrinsic::rawLoadInt(ptr +% 16), 4294967295);
+    free = Addr::free(info, block);
+    return if rc < 0 { rc } else { found };
+};
+
+fn cancel(r: &mut Running) -> Bool ~ {
+    pid = r.child.id();
+    if pid <= 1 { return false; };
+    // Kill the leader first: setsid may not have run at the time of cancellation.
+    single = r.child.kill();
+    group = sysKill(0 - pid, sigKill());
+    waited = r.child.wait();
+    return waited is Result::Ok && (group = 0 || group = 0 - 3);
+};
+
+fn advance(r: &mut Running, n: Int) -> Bool ~ {
+    if n <= r.seen { return n = r.seen; };
+    r.seen = n;
+    plan = r.ids.asStr();
+    pos = r.progress;
+    cursor = r.cursor;
+    while cursor >= 0 && cursor < plan.bytes.len && pos >= 0 && pos < n ~ {
+        end = plan.find(toByte(10), cursor);
+        if end = plan.bytes.len { break; };
+        // At most 21 header bytes, two newlines and the expected ID.
+        cap = end - cursor +| 23;
+        take = if n - pos < cap { n - pos } else { cap };
+        let bytes: List<Byte> = [];
+        if take <= 0 || r.out.readAt(pos, &mut bytes, take) is Result::Err || size(&bytes) != take { return false; };
+        data = String::fromBytes(bytes);
+        frame = frameHeader(data.asStr(), 0, plan.sub(cursor, end));
+        if frame is Option::None { break; };
+        next = frame.unwrap().next;
+        if next <= 0 || next > n - pos { break; };
+        pos = pos + next;
+        cursor = end + 1;
+    };
+    if pos != r.progress { r.progress = pos; r.cursor = cursor; r.since = Instant::now(); };
+    return true;
+};
+
+fn pollWorker(r: &mut Running, timeoutMs: Int) -> Option<Completed> ~ {
+    pid = r.child.id();
+    state = exited(pid);
+    if pid <= 1 || state < 0 {
+        // Never target an unowned PID (ECHILD). Dropping Child closes the lifeline.
+        return Option::Some { value: finish(r, "error".toString(), "wait failed".toString()) };
+    };
+    if state = pid {
+        group = sysKill(0 - pid, sigKill());
+        let Result::Ok { value: st } = r.child.wait() else {
+            return Option::Some { value: finish(r, "error".toString(), "wait failed".toString()) };
+        };
+        if group < 0 && group != 0 - 3 { return Option::Some { value: finish(r, "error".toString(), "group cleanup failed".toString()) }; };
+        if st.success() { return Option::Some { value: finish(r, "ok".toString(), String::new()) }; };
+        if st.signal() is Option::Some {
+            // A verdict and the next case's crash can arrive in one poll.
+            n = r.out.len().unwrapOr(0 - 1);
+            if n > 134217728 || !advance(r, n) {
+                return Option::Some { value: finish(r, "error".toString(), "cannot read worker stream".toString()) };
+            };
+            return Option::Some { value: finish(r, "crash".toString(), "worker signal ".concatString(String::fromInt(st.signal().unwrap()))) };
+        };
+        return Option::Some { value: finish(r, "error".toString(), "worker exit ".concatString(String::fromInt(st.exitCodeCompat()))) };
+    };
+    let Result::Ok { value: n } = r.out.len() else {
+        stopped = cancel(r);
+        return Option::Some { value: finish(r, "error".toString(), "worker output unavailable".toString()) };
+    };
+    if n > 134217728 || r.err.len().unwrapOr(16777217) > 16777216 {
+        stopped = cancel(r);
+        return Option::Some { value: finish(r, "error".toString(), "worker output exceeded limit".toString()) };
+    };
+    if !advance(r, n) {
+        stopped = cancel(r);
+        return Option::Some { value: finish(r, "error".toString(), "cannot read worker stream".toString()) };
+    };
+    if timeoutMs > 0 && r.since.elapsed().asMillis() >= timeoutMs {
+        if !cancel(r) { return Option::Some { value: finish(r, "error".toString(), "worker cancellation failed".toString()) }; };
+        return Option::Some { value: finish(r, "timeout".toString(), "case deadline exceeded".toString()) };
+    };
+    return Option::None;
+};
+
+// The public CLI never writes data, so any event (including HUP) is terminal.
+fn cliGone() -> Bool ~ {
+    return pollPipeEvents(0 - 1, 0, 0 - 1, 0).unwrapOr(1) != 0;
+};
+
+fn execute(program: &String, arguments: &List<String>, batches: &List<Batch>, timeoutMs: Int) -> List<Completed> ~ {
+    return executeLanes(program, arguments, batches, timeoutMs, false).unwrapOr([]);
+};
+
+fn executeLanes(program: &String, arguments: &List<String>, batches: &List<Batch>, timeoutMs: Int,
+    watchCli: Bool) -> Result<List<Completed>, String> ~ {
+    // Never interpolate worker arguments in shell code. The watchdog can only
+    // signal its own group and exec preserves the real worker's exit status.
+    script = "exec {watch}<&0; exec 0<&$TERSUS_PLAN_FD {TERSUS_PLAN_FD}<&-; unset TERSUS_PLAN_FD; "
+        .concat("(read -r _ || kill -KILL 0) <&$watch & exec {watch}<&-; ")
+        .concatStr("export TERSUS_WORKER_PGID=$$; exec \"$@\"");
+    cmd = Command::new("/usr/bin/setsid").arg("/bin/bash").arg("-pec").arg(script.asStr())
+        .arg("testrun").arg(program.asStr()).args(arguments);
+    let active: List<Running> = [];
+    let done: List<Completed> = [];
+    for batch in batches {
+        if watchCli && cliGone() { break; };
+        match launch(&cmd, batch) {
+            Result::Ok { value } => { active.push(value); },
+            Result::Err { error } => {
+                done.push(Completed { lane: batch.lane, first: batch.first, status: "error".toString(),
+                    detail: error, records: String::new(), lastMs: 0 });
+            }
+        };
+    };
+    while true ~ {
+        if watchCli && cliGone() {
+            while size(&active) > 0 ~ {
+                (active, abandoned) = listPopValue(active);
+                stopped = cancel(&mut abandoned);
+            };
+            return Result::Err { error: "test CLI disconnected".toString() };
+        };
+        if size(&active) = 0 { break; };
+        let pending: List<Running> = [];
+        while size(&active) > 0 ~ {
+            (active, worker) = listPopValue(active);
+            match pollWorker(&mut worker, timeoutMs) {
+                Option::Some { value } => { done.push(value); },
+                Option::None => { pending.push(worker); }
+            };
+        };
+        active = pending;
+        if size(&active) > 0 { d = sleep(Duration::fromMillis(5)); };
+    };
+    return Result::Ok { value: done };
+};

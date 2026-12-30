@@ -1,0 +1,220 @@
+import std::fs { readToString, writeAtomic };
+import std::io { Write, stdout, writeStr };
+
+struct TestResult {
+    pub name: String, pub status: String, pub elapsedMs: Int,
+    pub detail: String, pub rerun: String
+};
+impl Clone for TestResult { };
+
+fn failed(r: &TestResult) -> Bool {
+    return !r.status.eqStr("pass") && !r.status.eqStr("skip");
+};
+
+enum Style { Text, Detail, Json, Xml };
+
+// Consume only a well-formed scalar. A bad lead byte must not hide a following quote.
+fn scalarWidth(s: &String, i: Int, xml: Bool) -> Int
+    [{ affirm i >= 0; affirm i < size(s.bytes); }]
+    [{}] ~ {
+    c = toInt(s.get(i));
+    if c < 128 { return 1; };
+    if c < 194 || c > 244 { return 0; };
+    width = if c < 224 { 2 } else { if c < 240 { 3 } else { 4 } };
+    if width > size(s.bytes) - i { return 0; };
+    for j in 1..width {
+        b = toInt(s.get(i + j));
+        if b < 128 || b > 191 { return 0; };
+    };
+    second = toInt(s.get(i + 1));
+    if (c = 224 && second < 160) || (c = 237 && second > 159) ||
+       (c = 240 && second < 144) || (c = 244 && second > 143) { return 0; };
+    // XML 1.0 excludes U+FFFE and U+FFFF even as numeric references.
+    if xml && c = 239 && second = 191 && i + 2 < size(s.bytes) && toInt(s.get(i + 2)) >= 190 { return 0; };
+    return width;
+};
+
+fn hexByte(out: &mut String, c: Int) -> Int writes(out) ~ {
+    digits = "0123456789abcdef";
+    if c >= 0 && c <= 255 {
+        out.pushByte(digits.get(c / 16));
+        out.pushByte(digits.get(c % 16));
+    };
+    return 0;
+};
+
+fn escaped(s: &String, style: Style) -> String ~ {
+    out = String::new();
+    i = 0;
+    while i < size(s.bytes) [{ affirm i >= 0; affirm i <= size(s.bytes); }] ~ {
+        c = toInt(s.get(i));
+        width = scalarWidth(s, i, style is Style::Xml);
+        if width < 1 || width > size(s.bytes) - i {
+            if style is Style::Json { out.pushStrView("\\\\x"); } else { out.pushStrView("\\x"); };
+            hexByte(&mut out, c);
+            width = 1;
+        } else if style is Style::Json && (c = 34 || c = 92) {
+            out.pushByte(toByte(92)); out.pushByte(toByte(c));
+        } else if style is Style::Json && c < 32 {
+            out.pushStrView("\\u00"); hexByte(&mut out, c);
+        } else if style is Style::Xml && c = 38 { out.pushStrView("&amp;"); }
+        else if style is Style::Xml && c = 60 { out.pushStrView("&lt;"); }
+        else if style is Style::Xml && c = 62 { out.pushStrView("&gt;"); }
+        else if style is Style::Xml && c = 34 { out.pushStrView("&quot;"); }
+        else if style is Style::Xml && c = 39 { out.pushStrView("&apos;"); }
+        else if style is Style::Xml && (c = 9 || c = 10 || c = 13) { "&#{};".formatInto(&mut out, c); }
+        else if style is Style::Detail && c = 10 { out.pushStrView("\n  "); }
+        else if c < 32 || (c = 127 && (style is Style::Text || style is Style::Detail)) {
+            out.pushStrView("\\x"); hexByte(&mut out, c);
+        } else {
+            scalar = s.sub(i, i + width);
+            // Some JSONL readers also split at Unicode line boundaries.
+            if style is Style::Json && scalar.same("\u{85}") { out.pushStrView("\\u0085"); }
+            else if style is Style::Json && scalar.same("\u{2028}") { out.pushStrView("\\u2028"); }
+            else if style is Style::Json && scalar.same("\u{2029}") { out.pushStrView("\\u2029"); }
+            else { out.pushStrView(scalar); };
+        };
+        i = i + width;
+    };
+    return out;
+};
+
+fn jsonLine(r: &TestResult) -> String ~ {
+    return "{{\"name\":\"{}\",\"status\":\"{}\",\"elapsedMs\":{},\"detail\":\"{}\",\"rerun\":\"{}\"}}\n".format(
+        escaped(&r.name, Style::Json), escaped(&r.status, Style::Json), r.elapsedMs,
+        escaped(&r.detail, Style::Json), escaped(&r.rerun, Style::Json));
+};
+
+fn seconds(ms: Int) -> String ~ {
+    n = if ms < 0 { 0 } else { ms };
+    return "{}.{}{}{}".format(n / 1000, n / 100 % 10, n / 10 % 10, n % 10);
+};
+
+fn junitCase(r: &TestResult) -> String ~ {
+    out = "  <testcase name=\"{}\" time=\"{}\">".format(escaped(&r.name, Style::Xml), seconds(r.elapsedMs));
+    detail = escaped(&r.detail, Style::Xml);
+    if failed(r) {
+        tag = if r.status.eqStr("fail") { "failure" } else { "error" };
+        "<{} type=\"{}\">{}</{}>".formatInto(&mut out, tag, escaped(&r.status, Style::Xml), detail, tag);
+    } else if r.status.eqStr("skip") {
+        "<skipped message=\"{}\"/>".formatInto(&mut out, detail);
+    };
+    log = String::new();
+    if r.status.eqStr("pass") { log.pushStr(&detail); };
+    if size(r.rerun.bytes) > 0 {
+        if size(log.bytes) > 0 { log.pushStrView("\n"); };
+        "rerun: {}".formatInto(&mut log, escaped(&r.rerun, Style::Xml));
+    };
+    if size(log.bytes) > 0 { "<system-out>{}</system-out>".formatInto(&mut out, log); };
+    out.pushStrView("</testcase>\n");
+    return out;
+};
+
+fn textCase(r: &TestResult) -> String ~ {
+    out = "{} {} ({} ms)\n".format(escaped(&r.status, Style::Text), escaped(&r.name, Style::Text), r.elapsedMs);
+    if size(r.detail.bytes) > 0 { "  {}\n".formatInto(&mut out, escaped(&r.detail, Style::Detail)); };
+    if size(r.rerun.bytes) > 0 { "  rerun: {}\n".formatInto(&mut out, escaped(&r.rerun, Style::Text)); };
+    return out;
+};
+
+fn writeOutput(text: &String) -> Bool ~ {
+    out = stdout();
+    if writeStr(&mut out, text) is Result::Err || out.flush() is Result::Err {
+        "cannot write test output\n".printError();
+        return false;
+    };
+    return true;
+};
+
+struct Timing { ms: Int, index: Int };
+fn printSlowest(results: &List<TestResult>, limit: Int) -> Bool ~ {
+    let times: List<Timing> = [];
+    for i in 0..size(results) {
+        if !get(results, i).status.eqStr("skip") {
+            times.push(Timing { ms: get(results, i).elapsedMs, index: i });
+        };
+    };
+    sortByInPlace(&mut times, fn(a: &Timing, b: &Timing) -> Bool {
+        return a.ms > b.ms || (a.ms = b.ms && a.index < b.index);
+    });
+    if size(&times) > 0 && !writeOutput("Slowest:\n".toString()) { return false; };
+    for i in 0..size(&times) {
+        if i >= limit { return true; };
+        index = get(&times, i).index;
+        if index >= 0 && index < size(results) {
+            line = "  {} ms {}\n".format(get(&times, i).ms, escaped(&get(results, index).name, Style::Text));
+            if !writeOutput(&line) { return false; };
+        };
+    };
+    return true;
+};
+
+fn report(results: &List<TestResult>, format: &String, slowest: Int) -> Int ~ {
+    xml = format.eqStr("junit");
+    text = format.eqStr("text");
+    if !xml && !text && !format.eqStr("jsonl") && !format.eqStr("json") {
+        writeOutput("unknown report format: {} (expected text, jsonl, json or junit)\n".format(escaped(format, Style::Text)));
+        return 2;
+    };
+    failures = 0; errors = 0; skipped = 0;
+    for i in 0..size(results)
+        [{
+            affirm skipped >= 0;
+            affirm failures >= 0;
+            affirm errors >= 0;
+            affirm skipped + failures + errors <= i;
+        }]
+    {
+        r = get(results, i);
+        if r.status.eqStr("skip") { skipped = skipped + 1; }
+        else if r.status.eqStr("fail") { failures = failures + 1; }
+        else if failed(r) { errors = errors + 1; };
+    };
+    if xml {
+        header = "<testsuite name=\"tersus\" tests=\"{}\" failures=\"{}\" errors=\"{}\" skipped=\"{}\">\n".format(size(results), failures, errors, skipped);
+        if !writeOutput(&header) { return 2; };
+    };
+    for r in results {
+        line = if xml { junitCase(r) } else { if text { textCase(r) } else { jsonLine(r) } };
+        if !writeOutput(&line) { return 2; };
+    };
+    if xml && !writeOutput("</testsuite>\n".toString()) { return 2; };
+    if text {
+        summary = "{} passed, {} failed, {} skipped\n".format(size(results) - skipped - failures - errors, failures + errors, skipped);
+        if !writeOutput(&summary) { return 2; };
+        if slowest > 0 && !printSlowest(results, slowest) { return 2; };
+    };
+    return if failures + errors > 0 { 1 } else { 0 };
+};
+
+fn validId(name: &String) -> Bool {
+    return size(name.bytes) > 0 && !name.contains("\r") && !name.contains("\n");
+};
+
+fn failedIds(path: &String) -> Result<List<String>, String> ~ {
+    data = readToString(path.asStr(), 9223372036854775807);
+    if data is Result::Err { return Result::Err { error: "cannot read failure history: {}".format(path) }; };
+    text = data.unwrap();
+    let ids: HashSet<String> = HashSet::new();
+    pos = 0;
+    while pos < size(text.bytes) [{ affirm pos >= 0; affirm pos <= size(text.bytes); }] ~ {
+        end = text.find(toByte(10), pos);
+        name = text.slice(pos, end);
+        if !validId(&name) { return Result::Err { error: "invalid failure id in {}".format(path) }; };
+        if !ids.insert(name) { return Result::Err { error: "duplicate failure id in {}".format(path) }; };
+        pos = if end < size(text.bytes) { end + 1 } else { end };
+    };
+    return Result::Ok { value: ids.elements() };
+};
+
+fn saveFailures(path: &String, results: &List<TestResult>) -> Bool ~ {
+    let ids: HashSet<String> = HashSet::new();
+    out = String::new();
+    for r in results {
+        if failed(r) {
+            if !validId(&r.name) { return false; };
+            if ids.insert(clone(r.name)) { out.pushStr(&r.name); out.pushByte(toByte(10)); };
+        };
+    };
+    return writeAtomic(path.asStr(), &out.bytes, 384) is Result::Ok;
+};

@@ -52,9 +52,11 @@ options fail before any tests run.
 
 Every command must exit successfully. When `tersus run` prints the fixture's
 return value, as it does for `property_models`, the last stdout line must also
-be exactly `0`. Fixtures that call `rtEntryFinish` signal failure through the
-exit status. The runner unsets `PYTHONOPTIMIZE` so Python assertions
-remain active, including in scripts launched by the flat-pattern checks.
+be exactly `0`. For suites with a required marker, stdout must contain only the
+marker line followed by `0` and a newline. Fixtures that call `rtEntryFinish`
+signal failure through the exit status. The runner unsets `PYTHONOPTIMIZE` so
+Python assertions remain active, including in scripts launched by the flat-pattern
+checks.
 
 Local runs take one bucket at a time. Each bucket warms the validator with
 four workers. Heavy A, heavy B1, patterns B1 and B2, and both runtime buckets
@@ -84,6 +86,19 @@ how paths, filters, skips and shards interact. Negative cases now name the
 [stage that must fail](tests/FORMAT.md#migrating-negative-cases). Run
 `python3 scripts/run_integration.py failure_stages failure_workers` to check
 how the runner distinguishes compiler refusals, runtime traps and normal exits.
+
+The [test supervisor](tools/test/README.md) adds parallel workers, failure replay,
+deadlines, timing weights and machine-readable reports. `--integration` uses the
+same manifest and CI worker counts as `scripts/run_integration.py`. Use the full
+ID, including `:checked` or `:fast` where applicable, with `--exact`.
+
+```sh
+./tersus test -j 4 --slowest 10 tests/corpus
+./tersus test --failed tests/corpus
+./tersus test --integration --filter worker_wire --format jsonl
+./tersus test --integration --exact integration::os_threads:checked
+./tersus test --all -j 4 --format junit > results.xml
+```
 
 Use `./tersus bootstrap --parallel --check-fixpoints` to rebuild and verify the
 unified stage-1/stage-2 fixpoints (`T1 == T2`, `R1 == R2`).
