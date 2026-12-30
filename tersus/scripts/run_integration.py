@@ -74,7 +74,6 @@ def manifest(compiler):
         Bucket('integration-heavy-a', [
             Lane(2, [native('mir_passes_and_cli', mir, entry_finish=True)]),
             Lane(2, [
-                native('d2a_partition_stripe', mir, expect_marker='D2A_PARTITION_STRIPE_OK'),
                 python('opt_replay'),
                 python('counted_loops'),
                 python('native_build_options', env=('TERSUS_THINLTO_JOBS=2',)),
@@ -96,8 +95,18 @@ def manifest(compiler):
             Lane(4, [native('mir_passes_cli_subproc', mir, entry_finish=True)]),
         ]),
         Bucket('integration-proof-helper', [
-            Lane(1, [python('validation_sites'), python('proofedit_overlay')]),
-            Lane(1, [python('proof_entry_provenance'), python('proof_helper')]),
+            Lane(1, [
+                python('validation_sites'),
+                python('proofedit_overlay'),
+                native('parser_unicode', ('data', 'parser'), entry_finish=True),
+                python('formatter_cli'),
+                python('check_format'),
+            ]),
+            Lane(1, [
+                python('proof_entry_provenance'),
+                python('proof_helper'),
+                native('elf_audit_test', ('compiler',), entry_finish=True),
+            ]),
             # Part C inherits four workers for setup, then runs D3 with two.
             Lane(4, [patterns('c')]),
         ], warm_proof=True),
@@ -106,11 +115,19 @@ def manifest(compiler):
                 python('proof_program_cache'),
                 python('ghost_validation_modes'),
                 python('validation_state_local_laws'),
+                native('parallel_passes_regression'),
+                native('property_models'),
+                *both('inproc_workers'),
+                *both('os_linux_freestanding'),
+                native('native_interfaces', mir, checked=False, entry_finish=True),
+                native('selected_imports', mir, checked=False, entry_finish=True),
             ]),
         ]),
         Bucket('integration-patterns-a', [Lane(4, [
             patterns('a'),
             Suite('impl-headers', ['bash', 'scripts/check-impl-header-integration.sh', compiler]),
+            native('d2a_partition_stripe', mir, expect_marker='D2A_PARTITION_STRIPE_OK'),
+            *both('native_threads'),
         ])]),
         Bucket('integration-patterns-b1', [
             Lane(2, [
@@ -161,24 +178,13 @@ def manifest(compiler):
                 native('os_threads_posix', checked=False, opt=False),
                 native('io_pool_teardown'),
                 *both('io_pool_teardown_posix'),
-                *both('native_threads'),
-                native('parser_unicode', ('data', 'parser'), entry_finish=True),
-                python('formatter_cli'),
-                python('check_format'),
-                native('elf_audit_test', ('compiler',), entry_finish=True),
-                native('native_interfaces', mir, checked=False, entry_finish=True),
-                native('selected_imports', mir, checked=False, entry_finish=True),
             ]),
             Lane(2, [
                 Suite('check-alloc', ['python3', 'scripts/perf_guard.py', 'check-alloc', compiler]),
-                native('parallel_passes_regression'),
-                native('property_models'),
                 python('test_selection'),
                 *both('mt_alloc_cache'),
                 python('alloc_attribution'),
                 *both('alloc_reclaim_freestanding', entry_finish=True),
-                *both('inproc_workers'),
-                *both('os_linux_freestanding'),
                 Suite('validator_observation_launcher', [
                     'bash', 'tests/integration/check_validator_observation_launcher.sh',
                     compiler, str(ROOT), os.environ.get('RUNNER_TEMP') or tempfile.gettempdir(),

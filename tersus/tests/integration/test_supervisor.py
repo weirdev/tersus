@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the native supervisor and its compiler worker as a black box."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -125,24 +126,43 @@ def exercise(compiler, tmp):
     subprocess.run([sys.executable, 'tests/fixtures/worker_safety.py', '--cli', compiler, cache],
                    check=True, timeout=330)
 
+    repo_root = Path.cwd().resolve()
+    history = cache / f'failed-tests-{hashlib.sha256(str(repo_root).encode()).hexdigest()}'
+
     def run(*args, status=0):
         env = os.environ.copy()
         # This test has its own isolated cache and exercises top-level replay.
         env.pop('TERSUS_INTEGRATION_WORKER_ACTIVE', None)
-        proc = subprocess.run([compiler, '--cache-dir', cache, 'test', *args, filename],
+        proc = subprocess.run([compiler, '--repo-root', repo_root, '--cache-dir', cache, 'test', *args, filename],
                               capture_output=True, timeout=300, env=env)
         if proc.returncode != status:
             raise AssertionError((args, proc.returncode, proc.stdout, proc.stderr))
         return proc.stdout
 
+    def run_driver(*args, status=0):
+        # Reuse the already-built testrun binary for repeated supervisor flag/list checks
+        # so we don't recompile tools/testrun.tersus 15+ times; run() above still exercises the
+        # full compiler -> supervise() handoff across all supervised routing flags.
+        env = os.environ.copy()
+        env.pop('TERSUS_INTEGRATION_WORKER_ACTIVE', None)
+        cmd = [driver, compiler, repo_root, history, '4',
+               '--repo-root', repo_root, '--cache-dir', cache, 'test', *args, filename]
+        proc = subprocess.run(cmd, capture_output=True, timeout=300, env=env)
+        if proc.returncode != status:
+            raise AssertionError((args, proc.returncode, proc.stdout, proc.stderr))
+        if status == 2:
+            assert proc.stderr and b'invalid or missing command' not in proc.stderr, (args, proc.stderr)
+        return proc.stdout
+
     for args in (('-j', '0'), ('--repeat', '-1'), ('--format', 'invalid'),
                  ('-j', '1', '--slowest', 'x'), ('--timeout-ms', '0')):
-        run(*args, status=2)
+        run_driver(*args, status=2)
     shuffled = run('--list', '--shuffle', '123')
-    assert shuffled == run('--list', '--shuffle', '123')
+    assert shuffled == run_driver('--list', '--shuffle', '123')
     assert sorted(shuffled.decode().splitlines()) == sorted(ids)
     records = [json.loads(line) for line in run('-j', '2', '--format', 'jsonl',
-                                               '--repeat', '2', status=1).splitlines()]
+                                               '--repeat', '2', '--timeout-ms', '60000',
+                                               '--slowest', '2', status=1).splitlines()]
     assert [r['name'] for r in records] == [ids[0], ids[2], ids[1]] * 2, records
     for record in records:
         assert record['elapsedMs'] >= 0
@@ -151,25 +171,25 @@ def exercise(compiler, tmp):
             assert '--exact' in record['rerun']
         else:
             assert record['status'] == 'pass'
-    assert run('--list', '--failed').decode().splitlines() == [ids[1]]
+    assert run_driver('--list', '--failed').decode().splitlines() == [ids[1]]
     run(status=1)
-    assert run('--list', '--failed').decode().splitlines() == [ids[1]]
-    assert run('--list', '-j', '2', '--shard', '1/65537').decode().splitlines() == ids[:1]
+    assert run_driver('--list', '--failed').decode().splitlines() == [ids[1]]
+    assert run_driver('--list', '-j', '2', '--shard', '1/65537').decode().splitlines() == ids[:1]
     standalone = tmp / 'standalone.tersus'
     for body, code in [('return 7;', 1), ('return 0;', 0),
                        ('import std::sys::exit { rtEntryFinish }; rtEntryFinish(0);', 0),
                        ('import std::sys::exit { rtEntryFinish }; rtEntryFinish(7);', 1)]:
         standalone.write_text(body)
-        proc = subprocess.run([compiler, '--cache-dir', cache, 'test', standalone],
+        proc = subprocess.run([compiler, '--repo-root', repo_root, '--cache-dir', cache, 'test', standalone],
                               env=dict(os.environ, TERSUS_INTEGRATION_WORKER_ACTIVE='1'),
                               timeout=300, capture_output=True)
         assert proc.returncode == code, (body, proc)
-    assert run('--list', '--failed').decode().splitlines() == [ids[1]]
+    assert run_driver('--list', '--failed').decode().splitlines() == [ids[1]]
     filename.write_text(case('one', 7) + case('two', 7) + case('three', 7))
     doc = ET.fromstring(run('--failed', '--format', 'junit'))
     assert [node.attrib['name'] for node in doc.iter('testcase')] == [ids[1]]
-    run('--failed', status=2)
-    assert run('--failed', '--allow-empty', '--format', 'jsonl') == b''
+    run_driver('--failed', status=2)
+    assert run_driver('--failed', '--allow-empty', '--format', 'jsonl') == b''
     weights = tmp / 'durations.tsv'
     weights.write_text(''.join(f'{cost}\t{name}\n' for cost, name in zip((8, 1, 2), ids)))
     assert run('--weights', weights, '--shard', '1/2', '--list').decode().splitlines() == ids[:1]

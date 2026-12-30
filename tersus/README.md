@@ -635,7 +635,7 @@ Running (from this (tersus/) directory):
 Tests:
     0. ./tersus test tests/corpus
 Examples:
-    0. See examples/README.md; `./tersus test tests/corpus/examples.tests` checks every program in examples/
+    0. See examples/README.md; `./tersus test tests/corpus/examples.tests` checks the programs in examples/ (`examples/max_flow.tersus` is checked by `tests/integration/check_max_flow_certificate.sh`)
 
 Notes:
 - Input validation statements form the function's contract

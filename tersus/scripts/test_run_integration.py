@@ -79,12 +79,14 @@ class ManifestTest(unittest.TestCase):
             'f0_lower_arena.tersus', 'f0_lower_arena.expected.mir',  # check-f0-lower-arena.sh
             'impl_header_context.tersus',  # check-impl-header-integration.sh --with-context (compiles full lib/elaborate)
             'out_serializer.tersus',  # check-out-serializer.sh (compiles full lib/elaborate)
+            'hrtb_elaborate_pr1.tersus',  # check-hrtb-pr1.sh --with-elaborate (compiles full lib/elaborate)
             'handoff_spawn_failure.py',  # strace/prlimit on an already-built MIR fixture
             # check-formatter-integration.sh (offline unit fixtures; CI keeps formatter_cli.py)
             'formatter_trivia.tersus', 'formatter_imports.tersus', 'formatter_contracts.tersus',
             'formatter_headers.tersus', 'formatter_lists.tersus', 'formatter_conditionals.tersus',
             'formatter_marker.tersus', 'formatter_source.tersus',
         }
+        delegated -= manual
         files = {p.name for p in (runner.ROOT / 'tests/integration').iterdir() if p.is_file()}
         self.assertEqual(files, direct | delegated | helpers | manual)
         self.assertTrue(direct.isdisjoint(delegated | helpers | manual))
@@ -108,7 +110,7 @@ class ManifestTest(unittest.TestCase):
                 'env', 'TERSUS_THINLTO_JOBS=2', 'python3', f'tests/integration/{suite.name}.py', './tersus',
             ])
         self.assertEqual([[s.name for s in lane.suites] for lane in heavy_a.lanes], [
-            ['mir_passes_and_cli:checked'], ['d2a_partition_stripe:checked', 'opt_replay', 'counted_loops', 'native_build_options', 'hrtb-pr1'],
+            ['mir_passes_and_cli:checked'], ['opt_replay', 'counted_loops', 'native_build_options', 'hrtb-pr1'],
         ])
         self.assertEqual(heavy_a.lanes[1].suites[-2].argv, [
             'env', 'TERSUS_THINLTO_JOBS=2', 'python3', 'tests/integration/native_build_options.py', './tersus',
@@ -124,8 +126,25 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual([[s.name for s in lane.suites] for lane in heavy_b2.lanes], [
             ['mir_passes_cli_subproc:checked'],
         ])
-        self.assertEqual([s.name for s in proof_cache.lanes[0].suites],
-                         ['proof_program_cache', 'ghost_validation_modes', 'validation_state_local_laws'])
+        proof_helper = buckets['integration-proof-helper']
+        self.assertEqual([s.name for s in proof_helper.lanes[0].suites], [
+            'validation_sites', 'proofedit_overlay', 'parser_unicode:checked', 'formatter_cli', 'check_format',
+        ])
+        self.assertEqual([s.name for s in proof_helper.lanes[1].suites], [
+            'proof_entry_provenance', 'proof_helper', 'elf_audit_test:checked',
+        ])
+        self.assertEqual([s.name for s in proof_cache.lanes[0].suites], [
+            'proof_program_cache', 'ghost_validation_modes', 'validation_state_local_laws',
+            'parallel_passes_regression:checked', 'property_models:checked',
+            'inproc_workers:checked', 'inproc_workers:fast',
+            'os_linux_freestanding:checked', 'os_linux_freestanding:fast',
+            'native_interfaces:fast', 'selected_imports:fast',
+        ])
+        patterns_a = buckets['integration-patterns-a']
+        self.assertEqual([s.name for s in patterns_a.lanes[0].suites], [
+            'flat-patterns-a', 'impl-headers', 'd2a_partition_stripe:checked',
+            'native_threads:checked', 'native_threads:fast',
+        ])
         self.assertEqual([[s.name for s in lane.suites] for lane in patterns_b2.lanes], [
             ['flat-patterns-b2'], ['check_max_flow_certificate'],
         ])
@@ -134,11 +153,73 @@ class ManifestTest(unittest.TestCase):
             ['failure_stages', 'direct_loop_guards', 'clone_elision', 'worker_wire',
              'source_fixtures', 'native_declarations', 'test_reports', 'test_schedule:checked', 'test_weights', 'test_integration_worker'],
         ])
-        self.assertEqual([s.name for s in runtime_b.lanes[0].suites[-2:]],
-                         ['native_interfaces:fast', 'selected_imports:fast'])
         self.assertEqual(runtime_b.lanes[1].suites[0].argv[1:3], ['scripts/perf_guard.py', 'check-alloc'])
         self.assertEqual([s.name for s in runtime_b.lanes[1].suites[-2:]],
                          ['validator_observation_launcher', 'loop_observation'])
+
+    def test_ci_latency_guardrails(self):
+        # 1. No CI-default integration suite may pass --with-* or compile full lib/elaborate unconditionally.
+        for s in self.suites:
+            self.assertFalse(
+                any(a.startswith('--with-') for a in s.argv),
+                f'{s.name} passes opt-in --with-* flag in CI: {s.argv}',
+            )
+        scripts = sorted({
+            arg for s in self.suites for arg in s.argv
+            if arg.endswith('.sh') and (runner.ROOT / arg).is_file()
+        })
+        for script in scripts:
+            lines = (runner.ROOT / script).read_text().splitlines()
+            in_opt_in = False
+            for lineno, raw in enumerate(lines, 1):
+                stripped = raw.strip()
+                if stripped.startswith('#'):
+                    continue
+                if re.match(r'^if\b.*\$with_[a-z0-9_]+', stripped):
+                    in_opt_in = True
+                elif stripped == 'fi':
+                    in_opt_in = False
+                if ('lib/elaborate' in stripped or 'elaborate.tersus' in stripped) and not in_opt_in:
+                    self.fail(
+                        f'{script}:{lineno} references lib/elaborate outside an opt-in `if [[ $with_* ]]` block '
+                        f'(duplicates full frontend F1 on every PR): {stripped}'
+                    )
+        # 2. Prevent bucket/lane pile-ups: <= 32 suites per bucket, <= 1 checked & <= 2 fast compiler+MIR builds per lane.
+        for bucket in self.buckets:
+            total = sum(len(lane.suites) for lane in bucket.lanes)
+            self.assertLessEqual(
+                total, 32,
+                f'{bucket.name} has {total} suites (> 32); rebalance across lighter buckets',
+            )
+            for idx, lane in enumerate(bucket.lanes):
+                mir_builds = [
+                    s for s in lane.suites
+                    if any(a.startswith('mir=') for a in s.argv)
+                    and any(a.startswith('compiler=') for a in s.argv)
+                ]
+                heavy_checked = [s.name for s in mir_builds if '--freestanding-checked' in s.argv]
+                heavy_fast = [s.name for s in mir_builds if '--freestanding-checked' not in s.argv]
+                self.assertLessEqual(
+                    len(heavy_checked), 1,
+                    f'{bucket.name} lane {idx + 1} stacks {len(heavy_checked)} checked compiler+MIR builds: {heavy_checked}',
+                )
+                self.assertLessEqual(
+                    len(heavy_fast), 2,
+                    f'{bucket.name} lane {idx + 1} stacks {len(heavy_fast)} fast compiler+MIR builds: {heavy_fast}',
+                )
+        # 3. Prevent single-case corpus shard skew: every CASE in tests/corpus/*.tests must be <= 2,000 lines.
+        oversized = []
+        for path in sorted((runner.ROOT / 'tests/corpus').glob('*.tests')):
+            lines = path.read_text(encoding='utf-8', errors='replace').splitlines()
+            starts = [i for i, l in enumerate(lines) if l.startswith('CASE ')]
+            starts.append(len(lines))
+            for a, b in zip(starts, starts[1:]):
+                if b - a > 2000:
+                    oversized.append((b - a, path.name, lines[a]))
+        self.assertEqual(
+            oversized, [],
+            f'Oversized corpus CASE (>2000 lines) skews 1-worker shards; move to a dedicated integration test: {oversized}',
+        )
 
     def test_selection_uses_requested_compiler_in_runtime_bucket(self):
         compiler = '/tmp/alternate compiler'
@@ -208,7 +289,7 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(calls[:2], [('check', '4', False), ('proof', '4', True)])
         self.assertCountEqual(calls[2:], [
             ('validation_sites', '1', False), ('proof_entry_provenance', '1', False),
-            ('proof_helper', '1', False), ('--part=c', '4', False),
+            ('proof_helper', '1', False), ('-O1', '1', False), ('--part=c', '4', False),
         ])
         self.assertLess(log.index(b'FAILED: validation_sites'), log.index(b'proof_entry_provenance'))
         self.assertLess(log.index(b'proof_helper'), log.index(b'--part=c'))
@@ -295,9 +376,12 @@ if sys.argv[1] == os.environ.get('FAIL'):
         result = self.run_cli('worker_pack_origins', stdout='', stderr='worker diagnostic\n')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('worker diagnostic', result.stdout)
-        result = self.run_cli('native_interfaces', stdout='0\n', fail='-O1')
+        result = self.run_cli('freestanding_sys', stdout='0\n', fail='-O1')
         self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn('FAILED: native_interfaces:fast (status 9)', result.stdout)
+        self.assertIn('FAILED: freestanding_sys:checked (status 9)', result.stdout)
+        result = self.run_cli('native_interfaces', stdout='0\n', fail='-O1')
+        self.assertEqual(result.returncode, 9, result.stderr)
+        self.assertIn('FAILED: native_interfaces:fast (status 9)', result.stderr)
 
     def test_runtime_lane_separates_stdout_from_stderr_and_replays_both(self):
         result = self.run_cli('mt_alloc_cache', stdout='diagnostic\n7\n', stderr='0\n')

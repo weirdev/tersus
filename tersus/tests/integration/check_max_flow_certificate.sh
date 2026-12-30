@@ -118,7 +118,7 @@ LIB_FILE="$WORK_TMP/max_flow_lib.tersus"
 awk -v marker="$MARKER" '$0 == marker { exit } { print }' "$SRC_FILE" > "$LIB_FILE"
 
 CASES_EXECUTED=0
-EXPECTED_CASES=9
+EXPECTED_CASES=10
 
 check_no_assumptions() {
     local label="$1"
@@ -640,10 +640,19 @@ exact dense: V=4 E=8 value=7 aug=3 steps=203 cert_ok=1
 0
 EOF_EXP
 
+EXPECT_EXAMPLE="$WORK_TMP/expected_example.txt"
+cat > "$EXPECT_EXAMPLE" <<'EOF_EX'
+max flow = 2, min cut = 2
+reverse edge, tampered certificates, and edge cases: OK
+0
+EOF_EX
+
 check_no_assumptions "examples/max_flow.tersus assumptions" "$SRC_FILE"
 check_no_assumptions "positive harness assumptions" "$POS_FILE"
 # Run fast positive suite first to populate shared LIB_FILE verdicts in TERSUS_CACHE_DIR.
 run_exact_stdout "positive symbolic, certificate & exact step-count fixtures (fast)" "$EXPECT_POS" "$WORK_TMP/pos_fast.out" "$compiler" run "$POS_FILE"
+# Run examples/max_flow.tersus itself using the already-warmed LIB_FILE verdicts (replaces the duplicate 11k-line corpus entry).
+run_exact_stdout "examples/max_flow.tersus top-level runner (fast)" "$EXPECT_EXAMPLE" "$WORK_TMP/example_fast.out" "$compiler" run "$SRC_FILE"
 
 # ---------------------------------------------------------------------------
 # 2. Category 1 — Contract-strength negative controls (what callers can derive)
