@@ -1,3 +1,5 @@
+import std::slice { sortByInPlace };
+
 import data::codec::codec { pushIntDigits };
 
 import parser::format::conditionals { formatConditionals };
@@ -22,7 +24,8 @@ import parser::lexer::lexer {
     tokEndAt,
     tokIsText,
     tokKindAt,
-    tokStartAt
+    tokStartAt,
+    tokStr
 };
 
 struct RejectSpan { pub start: Int, pub end: Int, pub eol: Int, pub next: Int };
@@ -178,7 +181,7 @@ fn maskRejectBodies(original: &String, spans: &List<RejectSpan>, prefix: &String
     copied = 0;
     index = 0;
     for span in spans {
-        if out.overflow || span.start < copied || span.end < span.start || span.end > size(original.bytes) {
+        if out.failed || span.start < copied || span.end < span.start || span.end > size(original.bytes) {
             return skipped(String::new());
         };
         out.range(original, copied, span.start);
@@ -188,7 +191,7 @@ fn maskRejectBodies(original: &String, spans: &List<RejectSpan>, prefix: &String
         index = index +| 1;
     };
     out.range(original, copied, size(original.bytes));
-    if out.overflow { return skipped(String::new()); };
+    if out.failed { return skipped(String::new()); };
     return TriviaResult { text: out.text, supported: true, changed: true };
 };
 
@@ -199,7 +202,7 @@ fn restoreRejectBodies(original: String, formatted: &String, spans: &List<Reject
     n = size(formatted.bytes);
     index = 0;
     for span in spans {
-        if out.overflow || cursor < 0 || cursor > n { return skipped(original); };
+        if out.failed || cursor < 0 || cursor > n { return skipped(original); };
         writeRejectMarker(&mut marker, prefix, index, span.eol);
         at = formatted.findStr(marker.asStr(), cursor);
         if at < cursor || at > n { return skipped(original); };
@@ -209,7 +212,7 @@ fn restoreRejectBodies(original: String, formatted: &String, spans: &List<Reject
         cursor = at +| size(&marker.bytes);
         index = index +| 1;
     };
-    if out.overflow || cursor < 0 || cursor > n { return skipped(original); };
+    if out.failed || cursor < 0 || cursor > n { return skipped(original); };
     if formatted.sub(cursor, n).contains(prefix.asStr()) { return skipped(original); };
     out.range(formatted, cursor, n);
     return out.finish(original);
@@ -251,6 +254,151 @@ fn importLayoutGrowth(src: &LexedSource) -> Int ~ {
     return growth;
 };
 
+struct Piece { pub start: Int, pub end: Int, pub comment: Bool, pub ident: Bool };
+impl Clone for Piece { };
+impl Copy for Piece { };
+
+// Imports and the comments around them may be reordered, so they compare as one sorted list.
+struct NonLayout { pub text: String, pub header: List<String>, pub body: List<Piece> };
+
+fn byteAt(text: &String, at: Int) -> Int ~ {
+    if at < 0 || at >= size(&text.bytes) { return -1; };
+    return toInt(get(&text.bytes, at));
+};
+
+fn pieceText(text: &String, piece: &Piece) -> Str from text ~ {
+    if piece.start < 0 || piece.end < piece.start || piece.end > size(&text.bytes) { return ""; };
+    return text.sub(piece.start, piece.end);
+};
+
+fn samePiece(a: &NonLayout, i: Int, b: &NonLayout, j: Int) -> Bool ~ {
+    if i < 0 || i >= size(&a.body) || j < 0 || j >= size(&b.body) { return false; };
+    pa = get(&a.body, i);
+    pb = get(&b.body, j);
+    return pa.comment = pb.comment && pieceText(&a.text, &pa).same(pieceText(&b.text, &pb));
+};
+
+fn pieceIs<'a>(layout: &NonLayout, i: Int, text: Str<'a>) -> Bool ~ {
+    if i < 0 || i >= size(&layout.body) { return false; };
+    piece = get(&layout.body, i);
+    return !piece.comment && pieceText(&layout.text, &piece).same(text);
+};
+
+fn nextTokenPiece(layout: &NonLayout, i: Int) -> Int ~ {
+    at = i;
+    while at >= 0 && at < size(&layout.body) && get(&layout.body, at).comment ~ { at = at + 1; };
+    return at;
+};
+
+fn prevTokenPiece(layout: &NonLayout, i: Int) -> Int ~ {
+    at = i;
+    while at >= 0 && at < size(&layout.body) && get(&layout.body, at).comment ~ { at = at - 1; };
+    return at;
+};
+
+// The list pass only rewrites a literal after `return` or `name =`, so an index such as `xs[i]` never gains a comma.
+fn listLiteralSite(layout: &NonLayout, open: Int) -> Bool ~ {
+    before = prevTokenPiece(layout, open -| 1);
+    if pieceIs(layout, before, "return") { return true; };
+    if !pieceIs(layout, before, "=") { return false; };
+    lhs = prevTokenPiece(layout, before -| 1);
+    return lhs >= 0 && lhs < size(&layout.body) && get(&layout.body, lhs).ident;
+};
+
+fn spansLines(layout: &NonLayout, open: Int, close: Int) -> Bool ~ {
+    if open < 0 || close <= open || close >= size(&layout.body) { return false; };
+    k = get(&layout.body, open).end;
+    stop = get(&layout.body, close).start;
+    while k < stop ~ {
+        if byteAt(&layout.text, k) = 10 { return true; };
+        k = k +| 1;
+    };
+    return false;
+};
+
+fn pushComments(text: &String, start: Int, end: Int, pieces: &mut List<Piece>) -> Int writes(pieces) ~ {
+    i = start;
+    while i >= 0 && i < end ~ {
+        if byteAt(text, i) = 47 && byteAt(text, i + 1) = 47 {
+            stop = i;
+            while stop < end && byteAt(text, stop) != 10 ~ { stop = stop + 1; };
+            last = stop;
+            while last > i && byteAt(text, last - 1) = 13 ~ { last = last - 1; };
+            pieces.push(Piece { start: i, end: last, comment: true, ident: false });
+            i = stop;
+        } else { i = i + 1; };
+    };
+    return 0;
+};
+
+fn nonLayout(text: String) -> NonLayout ~ {
+    src = lexSource(text);
+    n = size(&src.tokens);
+    let header: List<String> = [];
+    first = 0;
+    while first < n ~ {
+        at = if tokKindAt(&src, first) is TokenKind::KwPub { first + 1 } else { first };
+        if !(tokKindAt(&src, at) is TokenKind::KwImport) { break; };
+        while at < n && !(tokKindAt(&src, at) is TokenKind::Semi) && !(tokKindAt(&src, at) is TokenKind::Eof) ~ { at = at + 1; };
+        if at < first || !(tokKindAt(&src, at) is TokenKind::Semi) { break; };
+        decl = String::new();
+        for k in first..at {
+            decl.pushStrView(tokStr(&src, k));
+            decl.pushStrView(" ");
+        };
+        decl.pushStrView(tokStr(&src, at));
+        header.push(decl);
+        first = at +| 1;
+    };
+    headerEnd = tokStartAt(&src, first);
+    let pieces: List<Piece> = [];
+    prevEnd = 0;
+    for t in &src.tokens {
+        pushComments(&src.text, prevEnd, t.start, &mut pieces);
+        if !(t.kind is TokenKind::Eof) { pieces.push(Piece { start: t.start, end: t.end, comment: false, ident: t.kind is TokenKind::Ident }); };
+        prevEnd = t.end;
+    };
+    let body: List<Piece> = [];
+    for piece in &pieces {
+        if piece.start >= headerEnd { body.push(piece); }
+        else if piece.comment { header.push(pieceText(&src.text, &piece).toString()); };
+    };
+    sortByInPlace(&mut header, fn(a: &String, b: &String) -> Bool { return a.cmp(b) < 0; });
+    return NonLayout { text: src.text, header: header, body: body };
+};
+
+// Besides layout, the formatter only reorders imports and ends a multiline list outside a proof with a comma.
+fn preservesNonLayout(before: &String, after: &String) -> Bool ~ {
+    a = nonLayout(before.clone());
+    b = nonLayout(after.clone());
+    if a.header != b.header { return false; };
+    depth = 0;
+    proofDepth = 0;
+    let opens: List<Int> = [];
+    i = 0;
+    j = 0;
+    while i < size(&a.body) || j < size(&b.body) ~ {
+        if samePiece(&a, i, &b, j) {
+            if pieceIs(&a, i, "[") {
+                depth = depth +| 1;
+                opens.push(j);
+                if proofDepth = 0 && pieceIs(&a, nextTokenPiece(&a, i +| 1), "{") { proofDepth = depth; };
+            } else if pieceIs(&a, i, "]") {
+                if proofDepth = depth { proofDepth = 0; };
+                depth = depth -| 1;
+                if size(&opens) > 0 { opens.pop(); };
+            };
+            i = i +| 1;
+            j = j +| 1;
+        } else if proofDepth = 0 && size(&opens) > 0 && pieceIs(&b, j, ",") && pieceIs(&b, j +| 1, "]") && pieceIs(&a, i, "]")
+            && !pieceIs(&b, prevTokenPiece(&b, j -| 1), ",") && !pieceIs(&b, prevTokenPiece(&b, j -| 1), "[")
+            && listLiteralSite(&b, get(&opens, size(&opens) - 1)) && spansLines(&b, get(&opens, size(&opens) - 1), j +| 1) {
+            j = j +| 1;
+        } else { return false; };
+    };
+    return true;
+};
+
 fn formatOnce(text: String, packageName: &String) -> TriviaResult ~ {
     src = lexSource(text);
     importGrowth = importLayoutGrowth(&src);
@@ -278,7 +426,10 @@ fn formatUnmasked(text: String, packageName: &String) -> TriviaResult ~ {
     for pass in 0..7 {
         next = formatOnce(current.clone(), packageName);
         if !next.supported { return skipped(text); };
-        if next.text = current { return TriviaResult { text: current, supported: true, changed: true }; };
+        if next.text = current {
+            if !preservesNonLayout(&text, &current) { return skipped(text); };
+            return TriviaResult { text: current, supported: true, changed: true };
+        };
         current = next.text;
     };
     return skipped(text);

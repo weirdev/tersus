@@ -156,7 +156,9 @@ The formatter sorts and wraps imports, lays out recognized proof clauses and
 list literals, breaks long `where` and `impl` headers, compacts short `if`
 expressions, splits supported same-line statements, and normalizes trailing
 comment spacing. It preserves layouts outside those rules; `fmt --check` is not
-a syntax or type check. A file named `package.tersus` uses the compiler's package
+a syntax or type check. Before reporting a change, it lexes its output again and
+skips the file if the tokens or comments differ from the input in anything but
+import order and the final comma it adds to a multiline list. A file named `package.tersus` uses the compiler's package
 marker grammar and leaves marker fields and module order unchanged.
 
 Pull request CI checks each added, modified, or renamed `.tersus` file. Run
