@@ -487,7 +487,7 @@ fn seedInterfaceGenerics(st: St, iface: &AstProgram, collectBindings: Bool, cano
 
 fn loadInterfaceDefs(st: St, nodes: &List<AstNode>, defsNode: Int) -> St ~ {
     if !isListNonEmpty(nodes, defsNode) { return st; };
-    let idToCanNode: HashMap<Int, Int> = HashMap::new();
+    let idToCanNode: HashMap<Int, Int> = HashMap::withCapacity(256);
     cur1 = defsNode;
     while cur1 >= 0 && cur1 < size(nodes) [{}] ~ {
         (e, nxt1) = nodeConsPair(&get(*nodes, cur1));
@@ -529,6 +529,8 @@ fn loadInterfaceDefs(st: St, nodes: &List<AstNode>, defsNode: Int) -> St ~ {
                     kOpt = defKindFromTag(deKind);
                     kVal = if kOpt is Option::Some { (kOpt as Option::Some).value } else { DefKind::Other };
                     canName = nameText(nodes, deCan);
+                    impEx = st.defState.importedDefs.lookupIndex(&canName);
+                    needImpDef = impEx < 0 || ((*st.defState.importedDefs.valueRefAt(impEx)).kind = DefKind::Other && kVal != DefKind::Other);
                     dAttrs = [];
                     if isListNonEmpty(nodes, deAttrs) {
                         rawAttrs = readAstAttrs(nodes, deAttrs);
@@ -542,7 +544,7 @@ fn loadInterfaceDefs(st: St, nodes: &List<AstNode>, defsNode: Int) -> St ~ {
                                 if !st.defState.localInvMethodRole.contains(&canName) { st.defState.localInvMethodRole.insert(clone(canName), clone(a.arg)); };
                             };
                         };
-                        dAttrs = declAttrsToMir(&rawAttrs);
+                        if needImpDef { dAttrs = declAttrsToMir(&rawAttrs); };
                     };
                     fnKindVal = defFlagsFnKind(deFlags);
                     if fnKindVal is Option::Some {
@@ -577,8 +579,7 @@ fn loadInterfaceDefs(st: St, nodes: &List<AstNode>, defsNode: Int) -> St ~ {
                             };
                         };
                     };
-                    impEx = st.defState.importedDefs.lookupIndex(&canName);
-                    if impEx < 0 || ((*st.defState.importedDefs.valueRefAt(impEx)).kind = DefKind::Other && kVal != DefKind::Other) {
+                    if needImpDef {
                         impDef = DefEntry {
                             id: 0 - 1,
                             kind: kVal,
@@ -611,33 +612,83 @@ fn loadInterfaceDefs(st: St, nodes: &List<AstNode>, defsNode: Int) -> St ~ {
 };
 
 fn normalizeLoadedBounds<'a>(st: &mut St, typeParams: &List<String>, bounds: List<BoundInfo>, dropCap: &String, skipSelfDefault: Bool, wherePrefix: Str<'a>, whereName: &String) -> List<BoundInfo> writes(st) ~ {
-    needsFull = false;
+    hasQ = false;
+    hasDrop = false;
     bi = 0;
     nB = size(&bounds);
-    while bi < nB && !needsFull [{ affirm bi >= 0; }] shrinks nB - bi {
+    while bi < nB && !(hasQ && hasDrop) [{ affirm bi >= 0; }] shrinks nB - bi {
         if bi < size(&bounds) {
             bn = &get(bounds, bi).n;
-            if (*bn).startsWith("?") || isDropBoundName(st, bn) { needsFull = true; };
+            if (*bn).startsWith("?") { hasQ = true; } else if isDropBoundName(st, bn) { hasDrop = true; };
         };
         bi = bi + 1;
     };
-    if needsFull {
-        (normB, relUnused) = normalizeRelaxedDropBounds(st, typeParams, &bounds, skipSelfDefault, catStrS(wherePrefix, clone(*whereName)));
-        return normB;
+    if !hasQ && !hasDrop {
+        out = bounds;
+        for p in typeParams {
+            if isTypeName(p) && !isInterfaceParamName(p) && !isPackTypeName(p) && !isRegionParamName(p) && !isLifetimeParamName(p) && !p.eqStr("Self") {
+                out.push(BoundInfo { p: clone(p), n: clone(*dropCap), ts: [], fnKind: Option::None });
+            };
+        };
+        return out;
     };
-    out = bounds;
-    let noRel: List<String> = [];
-    for db in defaultDropBoundsForParams(typeParams, dropCap, &noRel) { out.push(clone(db)); };
-    return out;
+    // Fast path for valid loaded interfaces with ?Drop (no explicit Drop conflict, no bad ?X):
+    if hasQ && !hasDrop {
+        allClean = true;
+        for i in 0..size(&bounds) {
+            if allClean && i < size(&bounds) {
+                b = &get(bounds, i);
+                if (*b).n.startsWith("?") {
+                    base = (*b).n.slice(1, size((*b).n.bytes));
+                    if !isDropBoundName(st, &base) || size(&(*b).ts) > 0 || !isTypeName(&(*b).p) || isInterfaceParamName(&(*b).p) || isPackTypeName(&(*b).p) || isRegionParamName(&(*b).p) || isLifetimeParamName(&(*b).p) || (*b).p.eqStr("Self") {
+                        allClean = false;
+                    };
+                };
+            };
+        };
+        if allClean {
+            let relaxed: List<String> = [];
+            outCap = size(&bounds) +| size(typeParams);
+            if outCap < 0 { outCap = 0; };
+            let out: List<BoundInfo> = List::withCapacity(outCap);
+            dup = false;
+            for i in 0..size(&bounds) {
+                if !dup && i < size(&bounds) {
+                    b = &get(bounds, i);
+                    if (*b).n.startsWith("?") {
+                        if indexIn(&relaxed, &(*b).p) >= 0 { dup = true; } else { relaxed.push(clone((*b).p)); };
+                    } else {
+                        out.push(clone(*b));
+                    };
+                };
+            };
+            if !dup {
+                for p in typeParams {
+                    if isTypeName(p) && !isInterfaceParamName(p) && !isPackTypeName(p) && !isRegionParamName(p) && !isLifetimeParamName(p) && !p.eqStr("Self") {
+                        if indexIn(&relaxed, p) < 0 {
+                            out.push(BoundInfo { p: clone(p), n: clone(*dropCap), ts: [], fnKind: Option::None });
+                        };
+                    };
+                };
+                return out;
+            };
+        };
+    };
+    (normB, relUnused) = normalizeRelaxedDropBounds(st, typeParams, &bounds, skipSelfDefault, catStrS(wherePrefix, clone(*whereName)));
+    return normB;
 };
 
 fn loadInterfaceTemplates(st: St, nodes: &List<AstNode>, templatesNode: Int, base: Int, dropCapIface: &String) -> St ~ {
-    for e in listItems(nodes, templatesNode) {
-        entry = entryOf(nodes, e);
-        if entry is AstEntry::TemplateEntry {
-            tme = entry as AstEntry::TemplateEntry;
-            name = nameText(nodes, tme.n);
-            if !HashMap::contains(&st.templates, &name) {
+    curTm = templatesNode;
+    while curTm >= 0 && curTm < size(nodes) [{}] ~ {
+        (e, nxtTm) = nodeConsPair(&get(*nodes, curTm));
+        if e < 0 { curTm = 0 - 1; } else {
+            entry = entryOf(nodes, e);
+            if entry is AstEntry::TemplateEntry {
+                tme = entry as AstEntry::TemplateEntry;
+                nameCs = nameStr(nodes, tme.n);
+                if st.templates.lookupIndex(nameCs.asStr()) < 0 {
+                    name = nameCs.intoOwned();
                 // (a call of an imported function with bounds is checked against its signature and bounds alone, so what
                 // else an interface written by an older elaborator carries is not read)
                 fs = fnSigOf(&mut st, base +| tme.ps, base +| tme.sig);
@@ -698,8 +749,12 @@ fn loadInterfaceTemplates(st: St, nodes: &List<AstNode>, templatesNode: Int, bas
                 tmFrom = fsFroms;
                 if size(&tmFrom) = 0 {
                     rkTm = kindOf(&st, fsRty);
-                    retLtsTm = collectLifetimesInTy(&st, fsRty, [], 0);
-                    if rkTm = TyKind::Ref || rkTm = TyKind::MutRef || size(&retLtsTm) > 0 {
+                    needRefCheck = rkTm = TyKind::Ref || rkTm = TyKind::MutRef;
+                    if !needRefCheck && rkTm != TyKind::Int && rkTm != TyKind::Byte && rkTm != TyKind::Bool && rkTm != TyKind::Word && rkTm != TyKind::Float {
+                        retLtsTm = collectLifetimesInTy(&st, fsRty, [], 0);
+                        needRefCheck = size(&retLtsTm) > 0;
+                    };
+                    if needRefCheck {
                         outerLtL = clone(st.lifetimeOutlives);
                         outerTyL = clone(st.typeOutlives);
                         if tWhNode >= 0 { st = loadOutlivesFromWhere(st, tWhNode); };
@@ -716,8 +771,10 @@ fn loadInterfaceTemplates(st: St, nodes: &List<AstNode>, templatesNode: Int, bas
                 if size(&tmInsOut.ltReqs) > 0 && !st.fnLtRequires.contains(&name) { st.fnLtRequires.insert(clone(name), tmInsOut.ltReqs); };
                 if size(&tmInsOut.tyReqs) > 0 && !st.fnTyRequires.contains(&name) { st.fnTyRequires.insert(clone(name), tmInsOut.tyReqs); };
                 if isAsyncDecl(&st, &name) { st.hasGenericAsync = true; };
-                st.templates.insert(name, tm);
+                    st.templates.insert(name, tm);
+                };
             };
+            curTm = nxtTm;
         };
     };
     return st;
@@ -989,10 +1046,15 @@ fn loadInterfaceImplBounds(st: St, nodes: &List<AstNode>, implBoundsNode: Int, b
                         };
                         normIbBounds = normalizeLoadedBounds(&mut st, &ibTNs, bounds, dropCapIface, false, " of impl for ", &key.1);
                         if st.status != 0 { return st; };
-                        st.implBounds.insert(clone(key), normIbBounds); st.implBoundsNodes.insert(clone(key), base +| ibBs);
+                        st.implBounds.insert(clone(key), normIbBounds);
                         if size(&eqs) > 0 { st.implProjEqs.insert(clone(key), eqs); };
                         if size(&constants) > 0 { st.defState.implConstEqs.insert(clone(key), constants); };
-                        if size(&qbounds) > 0 { dIq = setImplQuantBounds(&mut st, key, qbounds); };
+                        if size(&qbounds) > 0 {
+                            st.implBoundsNodes.insert(clone(key), base +| ibBs);
+                            dIq = setImplQuantBounds(&mut st, key, qbounds);
+                        } else {
+                            st.implBoundsNodes.insert(key, base +| ibBs);
+                        };
                     };
                 };
             };
@@ -1330,25 +1392,32 @@ fn loadInterface(st: St, iface: &AstProgram, base: Int, collectBindings: Bool) -
     if st.status != 0 { return st; };
     dUid = loadInterfaceUnboundedImplDrops(&mut st, &blanketTupleKeys, &dropCapIface);
     st = loadInterfaceFunctions(st, nodes, v.functions);
-    for e in listItems(nodes, v.impls) {
-        entry = entryOf(nodes, e);
-        if entry is AstEntry::PairEntry {
-            pe = entry as AstEntry::PairEntry;
-            k = (nameText(nodes, pe.a), nameText(nodes, pe.b));
-            st.impls.insertBorrowed(&k);
-            baseTrK = baseNameOf(&k.0);
-            spIdxK = st.implSpecs.lookupIndex(StrPair { a: baseTrK.sub(0, baseTrK.bytes.len), b: k.1.asStr() });
-            if spIdxK >= 0 {
-                if indexIn(st.implSpecs.valueRefAt(spIdxK), &k.0) < 0 {
-                    curSpK = clone(*st.implSpecs.valueRefAt(spIdxK));
-                    baseTrKIns1 = baseTrK.toString();
-                    curSpK.push(k.0);
-                    st.implSpecs.insert((baseTrKIns1, clone(k.1)), curSpK);
+    curIm = v.impls;
+    while curIm >= 0 && curIm < size(nodes) [{}] ~ {
+        (e, nxtIm) = nodeConsPair(&get(*nodes, curIm));
+        if e < 0 { curIm = 0 - 1; } else {
+            entry = entryOf(nodes, e);
+            if entry is AstEntry::PairEntry {
+                pe = entry as AstEntry::PairEntry;
+                aCsIm = nameStr(nodes, pe.a);
+                bCsIm = nameStr(nodes, pe.b);
+                if !st.impls.contains(StrPair { a: aCsIm.asStr(), b: bCsIm.asStr() }) {
+                    k0 = aCsIm.intoOwned();
+                    k1 = bCsIm.intoOwned();
+                    st.impls.insert((clone(k0), clone(k1)));
+                    baseTrK = baseNameOf(&k0);
+                    spIdxK = st.implSpecs.lookupIndex(StrPair { a: baseTrK.sub(0, baseTrK.bytes.len), b: k1.asStr() });
+                    if spIdxK >= 0 {
+                        if indexIn(st.implSpecs.valueRefAt(spIdxK), &k0) < 0 {
+                            (*st.implSpecs.valueMutAt(spIdxK)).push(k0);
+                        };
+                    } else {
+                        baseTrKIns = baseTrK.toString();
+                        st.implSpecs.insert((baseTrKIns, k1), [k0]);
+                    };
                 };
-            } else {
-                baseTrKIns = baseTrK.toString();
-                st.implSpecs.insert((baseTrKIns, clone(k.1)), [k.0]);
             };
+            curIm = nxtIm;
         };
     };
     for n in namesText(nodes, v.linearTypes) { st.linearTypes.insertBorrowed(&n); };
