@@ -49,13 +49,20 @@ sorted absolute path order, cases in file order.
 Overlapping inputs (including links to the same file) are errors. Write `./-name`
 for a path starting with `-`.
 
-`--list` prints one selected ID per line without starting the compiler workers
-or running tests. A `.tersus` file's ID is its normalized path relative to the
-Tersus root, or its absolute path outside that root. A doctest ID appends `:`
-and the one-based opening fence line to the Markdown path, e.g.
-`tests/fixtures/source/examples/guide.md:8`. Moving the fence changes that ID
-and its optional snapshot path. A corpus ID appends `::` and the literal
-`CASE` name to the `.tests` path. Split only at the first `::`:
+`--list` prints one selected ID per line without building or running tests.
+The embedded parser scans `.tersus` declarations without loading imports,
+checking proofs or invoking clang. A `.tersus` file's ID is its normalized path
+relative to the Tersus root, or its absolute path outside that root. A named
+[test declaration](../LANGUAGE.md#tests-in-source-files) appends `::` and its
+decoded description. A file with declarations runs those tests instead of its
+main program. `--unit` selects only named declarations (default `tests/unit`);
+it never runs a plain program. `--all` applies the same rule under `tests/unit`.
+Do not mix fixture headers and named declarations in one file; discovery
+rejects this combination. A `package.tersus` marker is not a test.
+A doctest ID appends `:` and the one-based opening fence line to the Markdown
+path, e.g. `tests/fixtures/source/examples/guide.md:8`. Moving the fence changes
+that ID and its optional snapshot path. A corpus ID appends `::` and the
+literal `CASE` name to the `.tests` path. Split only at the first `::`:
 the name may contain `::`, the path portion may not. Names must be nonblank
 and unique within a file. Neither part may contain ASCII control characters.
 Reordering corpus cases changes shard assignments but not IDs.
@@ -71,8 +78,9 @@ named `guide.md:8.tersus` would both write `guide.md:8.stderr`.
 - `--shard k/n` uses one-based decimal numbers, `1 <= k <= n` (up to 12 digits
   each). Case index `i`, starting at zero across all inputs, goes to shard
   `1 + i % n` **before** any filters or skips.
-- `--filter` matches a corpus case name, an absolute `.tersus` path or an
-  absolute Markdown path with `:opening-line`. `--exact` compares the whole
+- `--filter` matches a corpus case name, a named declaration's description, a
+  plain `.tersus` file's absolute path or an absolute Markdown path with
+  `:opening-line`. `--exact` compares the whole
   ID from `--list`, not a bare case name. Supply the same input roots or the
   specific file if it's outside the default corpus.
 - Each `--skip` excludes IDs containing that text. All matches are literal and

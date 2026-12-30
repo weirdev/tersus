@@ -22,6 +22,58 @@ affirm y = 4;
 
 Whitespace can be spaces, tabs, or newlines. Identifiers start with a Unicode letter and continue with Unicode letters or ASCII digits (`Data.Char.isLetter` and `isDigit` in the serving oracle). Accented and CJK names are valid; emoji, combining marks and underscores are not identifier characters. Uppercase type parameters use that oracle's `isUpper` predicate. The parser's native comparisons are generated from the same Unicode version.
 
+## Tests in source files
+
+A test belongs to the file that declares it. For example, `tersus test counter.tersus`
+can check a private field without making it public:
+
+```tersus
+struct Counter { value: Int };
+fn increment(n: Int) -> Int [{ affirm n < 9223372036854775807; }] [{ affirm return = n + 1; }] { return n + 1; };
+
+test "increments a private counter" {
+    c = Counter { value: increment(41) };
+    if c.value != 42 { return 1; };
+};
+proof test "increment grows" (n: Int) {
+    x = n / 2;
+    next = increment(x);
+    affirm next > x;
+};
+reject test "cannot prove a false equality" {
+    affirm 1 = 2;
+} expect proof "1 = 2";
+```
+
+Write the declarations at file scope and end each one with `;`. `test` and
+`reject` remain ordinary identifiers elsewhere. Names are string literals,
+nonblank, unique within the file after escape decoding, and free of control
+characters. Braces in comments and strings do not delimit a test body.
+
+Ordinary commands read the declaration header and balanced braces, but do not
+parse, resolve, validate or emit its body. A test can therefore contain an
+intentional syntax or type error without breaking a production build. Listing
+uses the same scanner and does not load imports or compile code. The test
+target keeps the file's imports, private declarations and package context;
+it replaces top-level program statements, so it does not run the application
+or capture its local variables. Testing a file does not run tests in its imports.
+
+- `test` runs a block of statements. Falling through or returning `0` passes;
+  `77` skips; another nonzero exit or a crash fails. Returning an integer
+  outside `0..255` fails instead of wrapping to an 8-bit exit code. Normal
+  runtime teardown still checks leaks in checked builds. The runner builds one
+  dispatcher for the selected runtime cases in a file and starts a fresh
+  process for each. A build failure prevents those cases from running.
+- `proof test` validates a function without executing it. The optional typed
+  parameters stand for arbitrary inputs. Include a top-level `affirm` and
+  do not `return` early. An empty body, an assumption or a missing obligation
+  does not count as a proof. The runner checks proof cases separately, so a
+  failed proof doesn't stop a runtime case.
+- `reject test` checks an isolated block of statements against a required
+  stage (`parse`, `check` or `proof`) and a specific diagnostic substring.
+  The rest of the target must first validate without the block. Acceptance,
+  the wrong stage or message, and compiler or harness faults all fail the test.
+
 ## Reserved Keywords
 
 The lexer reserves the following keywords, which cannot be used as variable, parameter, field, function, or type names:

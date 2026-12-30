@@ -558,7 +558,7 @@ that imported `tersuslib::name` and kept its bare names (which the elaborator re
 
 ## Load kinds
 
-The elaborator answers two load kinds (`load graph` and `load package`), both over the ordinary package snapshot (`Modules.withInstalledStd` mounts the embedded `std` package at `<std>` unless `--std-root`, `--package-root std=...`, a sibling `std/`, or package `std` itself is present). Standalone files and stdin use the same `load package` path as packages, with an empty package name (`""`). When effective `noPrelude` is `false`, `lib/elaborate/load.tersus` inserts a single implicit prelude import from `std::prelude` (whose `lib/std/prelude/prelude.tersus` declares all prelude re-exports via `pub import`) before import discovery and seeding. Optional `libraries` catalog entries carry precompiled `std` interfaces that `load package` reuses only when the snapshot uses the exact built-in installed `std` mount (`<std>`). Legacy `load program`, `load libraries`, `load parse`, `load equality`, and `assembly` recipe sections are removed.
+The elaborator accepts `load graph`, `load package`, `load tests` and `load proof-test:NAME` over the ordinary package snapshot (`Modules.withInstalledStd` mounts the embedded `std` package at `<std>` unless `--std-root`, `--package-root std=...`, a sibling `std/`, or package `std` itself is present). Standalone files and stdin use the same `load package` path as packages, with an empty package name (`""`). When effective `noPrelude` is `false`, `lib/elaborate/load.tersus` inserts a single implicit prelude import from `std::prelude` (whose `lib/std/prelude/prelude.tersus` declares all prelude re-exports via `pub import`) before import discovery and seeding. Optional `libraries` catalog entries carry precompiled `std` interfaces that `load package` reuses only when the snapshot uses the exact built-in installed `std` mount (`<std>`). Legacy `load program`, `load libraries`, `load parse`, `load equality`, and `assembly` recipe sections are removed.
 
 The link selection walks the compiled catalog over the closure of the original
 library selection. `types` is eligible only when directly selected. This is not
@@ -566,6 +566,26 @@ the lowering interface list: the latter also carries defining contexts and
 module dependencies and applies its own Eq filter. A module with effective
 `noPrelude` contributes no implicit libraries. The failed-library diagnostic's
 separate graph request is unchanged.
+
+`load tests` and `load proof-test:NAME` are package loads with a compiler-generated
+entry overlay. Both keep the `protocols 0` line immediately after the load line.
+In the entry module the loader retains declarations and only the final generated
+entry statement; imported modules still have to contain only declarations.
+Unselected test declarations contribute no nodes, including location marks.
+Selected bodies become ordinary functions, so there is no test-only AST or
+MIR variant. Source files on disk are never rewritten.
+
+The frontend also accepts `tersus-elaborate 2` followed by `discover-tests N`,
+then N source bytes and a newline (and `end-request` under worker framing).
+Discovery returns `tests 1` and one record per declaration, or a diagnostic.
+A record holds kind, 1-based line, byte offsets for the declaration start,
+optional parameters (or opening brace), opening brace, closing brace and
+semicolon, followed by the quoted name, rejection stage and expectation.
+`discover-tests N fixture` tolerates an intentionally malformed fixture payload,
+but still returns complete declarations so mixed inputs can be rejected. The
+compiler matches offsets to the exact discovered bytes before building. For
+`load proof-test:NAME`, the loader checks the generated `NAME` function's parsed
+block for a direct assertion and rejects returns belonging to that block.
 
 ## Versioned ownership transport
 

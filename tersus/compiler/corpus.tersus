@@ -19,6 +19,7 @@ import compiler::capture {
 import compiler::cliargs { CliArgs };
 import compiler::clioutput { renderAssumptions, writeTestOutput };
 import compiler::fixtures { finishFixture };
+import compiler::nativetests { NativeTarget, emptyNativeTarget, runNativePick };
 import compiler::os {
     parseNonNegInt,
     Worker,
@@ -260,10 +261,11 @@ fn printTestFailure(tc: &Toolchain, cli: &CliArgs, path: &String, id: &String, e
     return writeTestOutput(out.concatStr(" test --exact ").concat(shellWord(id)).concatStr(" ").concat(shellWord(path)).concatStr("\n"));
 };
 
-fn printCounts(prefix: String, passed: Int, failed: Int, start: Int) -> Bool ~ {
+fn printCounts(prefix: String, passed: Int, failed: Int, skipped: Int, start: Int) -> Bool ~ {
     seconds = (monotonicMs() -| start) / 1000;
-    return writeTestOutput(prefix.concat(String::fromInt(passed)).concatStr(" passed, ")
-        .concat(String::fromInt(failed)).concatStr(" failed (").concat(String::fromInt(seconds)).concatStr("s)\n"));
+    text = prefix.concat(String::fromInt(passed)).concatStr(" passed, ").concat(String::fromInt(failed)).concatStr(" failed");
+    if skipped > 0 { text = text.concatStr(", ").concat(String::fromInt(skipped)).concatStr(" skipped"); };
+    return writeTestOutput(text.concatStr(" (").concat(String::fromInt(seconds)).concatStr("s)\n"));
 };
 
 fn runTestFile(tc: &Toolchain, f0: &Worker, e0: &Worker, val: &ValInfo, cli: &CliArgs, path: &String) -> StatusOut ~ {
@@ -293,10 +295,28 @@ fn runTestCommand(tc: &Toolchain, f0: &Worker, e0: &Worker, val: &ValInfo, cli: 
             for p in 0..size(&group.picks) { order.push(Address { group: g, pick: p }); };
         };
     };
+    // The supervised inventory is unfiltered. Compile exactly the runtime cases
+    // requested by the batch, even for shuffled, repeated or interleaved picks.
+    let targets: List<RefCell<NativeTarget>> = [];
+    for g in groups { targets.push(RefCell::new(emptyNativeTarget())); };
+    for at in &order {
+        if at.group < 0 || at.group >= size(groups) || at.group >= size(targets) { return 2; };
+        group = get(groups, at.group);
+        if size(&group.native.cases) > 0 {
+            if at.pick < 0 || at.pick >= size(&group.picks) { return 2; };
+            i = get(&group.picks, at.pick).localIndex;
+            if i < 0 || i >= size(&group.native.cases) { return 2; };
+            guard = get(&targets, at.group).borrowMut();
+            t = guard.getMut();
+            (*t).remaining = (*t).remaining +| 1;
+            if get(&group.native.cases, i).kind.eqStr("test") { (*t).enabled.insert(i); };
+        };
+    };
+    opts = CaptureOpts { noPrelude: cli.noPrelude, stdRoot: tc.stdRoot.clone(), pkgRoots: clone((*cli).pkgRoots), catalog: String::new() };
     stdSnap = buildStdSnapshot(&tc.stdRoot);
     sc = RefCell::new(ensureStdCache(tc, &tc.e0Path, f0, e0, false));
     ws = RefCell::new(emptyWorkerCache());
-    passed = 0; failed = 0; gPass = 0; gFail = 0;
+    passed = 0; failed = 0; skippedCount = 0; gPass = 0; gFail = 0;
     failures = String::new();
     tStart = monotonicMs();
     gStart = tStart;
@@ -307,7 +327,17 @@ fn runTestCommand(tc: &Toolchain, f0: &Worker, e0: &Worker, val: &ValInfo, cli: 
         pick = get(&group.picks, at.pick);
         start = monotonicMs();
         corpus = group.path.endsWith(".tests");
-        res = if corpus {
+        skipped = false;
+        res = if size(&group.native.cases) > 0 {
+            if at.group >= size(targets) { return 2; };
+            guard = get(&targets, at.group).borrowMut();
+            target = guard.getMut();
+            result = runNativePick(tc, f0, e0, val, &opts, &group.path, &group.native, pick.localIndex, cli.checked, target);
+            (*target).remaining = (*target).remaining -| 1;
+            if (*target).remaining = 0 { *target = emptyNativeTarget(); };
+            skipped = result.skipped;
+            if result.ok { statusOk(String::new()) } else { statusErr(result.error) }
+        } else if corpus {
             ci = pick.localIndex;
             if ci < 0 || ci >= size(&group.cases) { return 2; };
             runOneTestCase(tc, f0, e0, val, get(&group.cases, ci), pick.globalIndex, cli, &stdSnap, &sc, &ws)
@@ -323,9 +353,12 @@ fn runTestCommand(tc: &Toolchain, f0: &Worker, e0: &Worker, val: &ValInfo, cli: 
         if batch {
             if res.ok && size(&group.fixtures) > 0 {
                 if !emitVerdict(&pick.id, true, false, monotonicMs() -| start, &res.value) { return 2; };
-            } else if !emitVerdict(&pick.id, res.ok, false, monotonicMs() -| start, &res.error) { return 2; };
+            } else if !emitVerdict(&pick.id, res.ok, skipped, monotonicMs() -| start, &res.error) { return 2; };
         } else {
-            if res.ok {
+            if skipped {
+                skippedCount = skippedCount +| 1;
+                if !writeTestOutput("[SKIP] ".concatString(&pick.id).concatStr(" ").concat(&res.error).concatStr("\n")) { return 2; };
+            } else if res.ok {
                 passed = passed +| 1; gPass = gPass +| 1;
                 if !corpus && !writeTestOutput("[PASS] ".concatString(&pick.id).concatStr("\n")) { return 2; };
                 if size(&group.fixtures) > 0 && size(&res.value.bytes) > 0 && !writeTestOutput(res.value.thenStr("\n")) { return 2; };
@@ -335,13 +368,13 @@ fn runTestCommand(tc: &Toolchain, f0: &Worker, e0: &Worker, val: &ValInfo, cli: 
                 if !printTestFailure(tc, cli, &group.path, &pick.id, &res.error) { return 2; };
             };
             if at.pick +| 1 = size(&group.picks) {
-                if corpus && !printCounts("[GROUP] ".concatString(&group.path).concatStr(" "), gPass, gFail, gStart) { return 2; };
+                if corpus && !printCounts("[GROUP] ".concatString(&group.path).concatStr(" "), gPass, gFail, 0, gStart) { return 2; };
                 gPass = 0; gFail = 0; gStart = monotonicMs();
             };
         };
     };
     if batch { return 0; };
-    if !printCounts("Summary: ".toString(), passed, failed, tStart) { return 2; };
+    if !printCounts("Summary: ".toString(), passed, failed, skippedCount, tStart) { return 2; };
     if var("TERSUS_INTEGRATION_WORKER_ACTIVE") is Option::None &&
         !writeFileAtomic(historyPath(&tc.cacheDir, &tc.repoDir), &failures, 384) {
         "cannot save test failure history\n".printError();
