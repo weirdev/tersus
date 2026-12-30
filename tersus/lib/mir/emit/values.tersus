@@ -62,7 +62,8 @@ import mir::support::support {
     renderType,
     sizedArray,
     isAggregate,
-    canonical
+    canonical,
+    unwrapUninit
 };
 
 // The code of a function
@@ -239,6 +240,7 @@ fn descriptor(g: &mut Gen, cx: &Ctx, t: &Type) -> Int ~ {
 // copies of its parts, as the impl the language makes for `impl Clone for T { };` is) and the made function
 // of the type when it does not
 fn needsCloneDispatch(cx: &Ctx, t: &Type) -> Bool ~ {
+    if t is Type::TUninit { return false; };
     if !isAggregate(t) { return false; };
     if ownsIn(cx, t) { return true; };
     if cloneImplName(cx, t).ok { return true; };
@@ -288,6 +290,7 @@ fn emitDropCallExtraArgs(g: &mut Gen, cx: &Ctx, f: &Function, t: &Type, l: Int) 
     return emitAllocExtraArgs(g, f, &ks, l, 0, false);
 };
 fn cloneValueAt(g: &mut Gen, cx: &Ctx, f: &Function, t: &Type, to: &String, from: &String, destLocal: Int, slotOffset: Int) -> Int ~ {
+    if t is Type::TUninit { return copyWords(g, to, from, bytesIn(cx, t)); };
     if t is Type::TBoxedClosure { return failG(g, String::fromStr("a boxed closure cannot be cloned")); };
     if !isAggregate(t) { return copyWords(g, to, from, bytesIn(cx, t)); };
     if t is Type::TTuple {
@@ -408,42 +411,45 @@ fn constructorG(g: &mut Gen, cx: &Ctx, name: &String) -> Int writes(g) [{}] [{}]
 };
 
 // The LLVM type a number of the type is stored as
-fn memoryType(t: &Type) -> Str<'static> [{}] [{}] {
-    if t is Type::TBool { return "i8"; };
-    ik = intKindOf(t);
+fn memoryType(t: &Type) -> Str<'static> ~ {
+    u = unwrapUninit(t);
+    if (*u) is Type::TBool { return "i8"; };
+    ik = intKindOf(u);
     if ik is Option::Some { return intKindLlvmType((ik as Option::Some).value); };
-    fk = floatKindOf(t);
+    fk = floatKindOf(u);
     if fk is Option::Some { return floatKindLlvmType((fk as Option::Some).value); };
     return "i64";
 };
 
 // A value in memory is as many bytes as its type has (layoutOf): an integer uses its native width (i8, i16, i32, i64, i128),
 // a Bool is stored as i8 (0 or 1) and held in registers as i1, and a pointer is ptr.
-fn storeAt(g: &mut Gen, t: &Type, p: &String, value: &String) -> Int writes(g) [{}] [{}] {
-    ik = intKindOf(t);
+fn storeAt(g: &mut Gen, t: &Type, p: &String, value: &String) -> Int writes(g) ~ {
+    u = unwrapUninit(t);
+    ik = intKindOf(u);
     if ik is Option::Some {
         return emit(g, "store ".then(intKindLlvmType((ik as Option::Some).value)).concatStr(" ").then(value).concatStr(", ptr ").then(p));
     };
-    fk = floatKindOf(t);
+    fk = floatKindOf(u);
     if fk is Option::Some {
         return emit(g, "store ".then(floatKindLlvmType((fk as Option::Some).value)).concatStr(" ").then(value).concatStr(", ptr ").then(p));
     };
-    if t is Type::TBool {
+    if (*u) is Type::TBool {
         w = ins(g, "w", "zext i1 ".thenString(value).concatStr(" to i8"));
         return emit(g, "store i8 ".thenString(&w).concatStr(", ptr ").then(p));
     };
     return emit(g, "store ptr ".thenString(value).concatStr(", ptr ").then(p));
 };
-fn loadAt(g: &mut Gen, t: &Type, p: &String) -> String writes(g) [{}] [{}] {
-    ik = intKindOf(t);
+fn loadAt(g: &mut Gen, t: &Type, p: &String) -> String writes(g) ~ {
+    u = unwrapUninit(t);
+    ik = intKindOf(u);
     if ik is Option::Some {
         return ins(g, "v", "load ".then(intKindLlvmType((ik as Option::Some).value)).concatStr(", ptr ").then(p));
     };
-    fk = floatKindOf(t);
+    fk = floatKindOf(u);
     if fk is Option::Some {
         return ins(g, "v", "load ".then(floatKindLlvmType((fk as Option::Some).value)).concatStr(", ptr ").then(p));
     };
-    if t is Type::TBool {
+    if (*u) is Type::TBool {
         w = ins(g, "w", "load i8, ptr ".thenString(p));
         return ins(g, "b", "icmp ne i8 ".thenString(&w).concatStr(", 0"));
     };
@@ -456,7 +462,7 @@ fn storeSlot(g: &mut Gen, cx: &Ctx, t: &Type, object: &String, offset: Int, valu
     if isAggregate(t) { return copyWords(g, p, value, bytesIn(cx, t)); };
     return storeAt(g, t, p, value);
 };
-fn loadSlot(g: &mut Gen, t: &Type, object: &String, offset: Int) -> String writes(g) [{}] [{}] {
+fn loadSlot(g: &mut Gen, t: &Type, object: &String, offset: Int) -> String writes(g) ~ {
     p = gepConst(g, "p", object, offset);
     return loadAt(g, t, p);
 };
@@ -496,14 +502,16 @@ fn flattenConstant(ws: List<String>, c: &Constant) -> List<String> ~ {
 
 // The type of what is innermost in an array of arrays, or the type itself
 fn innermostElement(t: &Type) -> Type ~ {
-    if t is Type::TArray { return innermostElement(Box::unbox((t as Type::TArray).elem)); };
-    return clone(t);
+    u = unwrapUninit(t);
+    if (*u) is Type::TArray { return innermostElement(Box::unbox(((*u) as Type::TArray).elem)); };
+    return clone(*u);
 };
 
 // The element type of an array type, or the type itself
 fn arrayElement(t: &Type) -> Type ~ {
-    if t is Type::TArray { return Box::unbox(clone((t as Type::TArray).elem)); };
-    return clone(t);
+    u = unwrapUninit(t);
+    if (*u) is Type::TArray { return Box::unbox(clone(((*u) as Type::TArray).elem)); };
+    return clone(*u);
 };
 fn hexNibble(n: Int) -> Byte [{}] [{}] {
     if n >= 0 && n < 10 { return toByte(48 + n); };
@@ -531,6 +539,7 @@ fn formatLlvmByteString(ws: &List<String>) -> String ~ {
 // `.rodata` words carry no shape or type, so each nested array must have exactly the length its type
 // gives and each leaf must be a scalar constant of its slot's kind.
 fn flatConstantFits(t: &Type, c: &Constant) -> Bool ~ {
+    if t is Type::TUninit { return flatConstantFits(Box::unbox((t as Type::TUninit).inner), c); };
     if t is Type::TArray {
         if !(c is Constant::CArray) { return false; };
         at = t as Type::TArray;
@@ -623,6 +632,7 @@ fn staticPadPart(n: Int, tyParts: &mut List<String>, valParts: &mut List<String>
     return 0;
 };
 fn staticConstInit(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, ty: &Type, c: &Constant) -> StaticInitOut ~ {
+    if ty is Type::TUninit { return staticConstInit(g, pool, cx, Box::unbox((ty as Type::TUninit).inner), c); };
     if ty is Type::TRef {
         inner = Box::unbox((ty as Type::TRef).inner);
         sym = constantStaticRecord(g, pool, cx, &inner, c);
@@ -761,6 +771,7 @@ fn constantStaticRecord(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, ty: &Type, 
 
 // Writes a constant into the words at an address, of the type that it is
 fn writeConstant(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, ty: &Type, at: &String, c: &Constant) -> Int ~ {
+    if ty is Type::TUninit { return writeConstant(g, pool, cx, Box::unbox((ty as Type::TUninit).inner), at, c); };
     if c is Constant::CInt { return emit(g, "store ".concat(memoryType(ty)).concatStr(" ").then(showInt((c as Constant::CInt).n)).concatStr(", ptr ").then(at)); };
     if c is Constant::CBigInt { return emit(g, "store ".concat(memoryType(ty)).concatStr(" ").then(&(c as Constant::CBigInt).text).concatStr(", ptr ").then(at)); };
     if c is Constant::CFloat {
