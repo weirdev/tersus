@@ -17,6 +17,7 @@ import data::defs::defs { DefEntry };
 import data::meta::meta { FnMeta };
 
 import mir::abi::selected { SelectedBinding };
+import mir::full::names { instanceNameAt };
 import mir::full::read { parseFull, parseFullFrom };
 import mir::full::tokens {
     appendTokens,
@@ -1252,4 +1253,115 @@ fn normalizeRecordAssocWithSys(r: FullRecord, assocTypes: &List<FullRecord>, sys
     newToks = normalizeProjTypeWithSys(&r.tokens, assocTypes, sysAlloc, 64);
     r.tokens = newToks;
     return r;
+};
+
+// `path` is the types on the way down, outermost first, and `target` the one of them met again.
+fn valueCycleError(path: &List<String>, target: &String) -> String ~ {
+    chain = String::new();
+    for n in path {
+        if size(&chain.bytes) > 0 || n = *target { d = chain.pushStr(&n); d2 = chain.pushStrView(" -> "); };
+    };
+    return catStrings(catSStr(target, " holds itself by value, so it would have no size: hold the recursion in a Box (cycle: "), catSStr(catStrings(chain, clone(*target)), ")"));
+};
+
+// The first type that holds itself by value, as an error that names the cycle, or "". `holds` is the indices of the types
+// each type holds.
+fn firstValueCycle(names: &List<String>, holds: &List<List<Int>>) -> String ~ {
+    let color: List<Int> = List::withCapacity(size(names));
+    for i in 0..size(names) { color.push(0); };
+    let path: List<String> = [];
+    for i in 0..size(names) {
+        err = valueCycleAt(names, holds, i, &mut color, &mut path);
+        if size(&err.bytes) > 0 { return err; };
+    };
+    return String::new();
+};
+fn valueCycleAt(names: &List<String>, holds: &List<List<Int>>, at: Int, color: &mut List<Int>, path: &mut List<String>) -> String ~ {
+    if at < 0 || at >= size(names) || at >= size(holds) || at >= size(color) || get(color, at) = 2 { return String::new(); };
+    if get(color, at) = 1 { return valueCycleError(path, &get(*names, at)); };
+    color.set(at, 1);
+    path.push(clone(get(*names, at)));
+    for h in &get(*holds, at) {
+        err = valueCycleAt(names, holds, h, color, path);
+        if size(&err.bytes) > 0 { return err; };
+    };
+    if size(path) > 0 { dPop = path.pop(); };
+    if at < size(color) { color.set(at, 2); };
+    return String::new();
+};
+
+// Adds the types that the type at `at` holds by value.
+fn pushHeldDecls(declIdx: &HashMap<String, Int>, variantOwner: &HashMap<String, Int>, ts: &List<Token>, at: Int, out: &mut List<Int>) -> Int ~ {
+    if at < 0 || at >= size(ts) { return 0; };
+    tag = textStrAt(ts, at);
+    if tag.same("array") || tag.same("uninit") { return pushHeldDecls(declIdx, variantOwner, ts, at +| 1, out); };
+    if tag.same("tuple") {
+        p = at +| 2;
+        n = numberAt(ts, at +| 1);
+        if n <= 0 { return 0; };
+        for i in 0..n {
+            d = pushHeldDecls(declIdx, variantOwner, ts, p, out);
+            nextP = typeEnd(ts, p);
+            if nextP <= p { return 0; };
+            p = nextP;
+        };
+        return 0;
+    };
+    i = 0 - 1;
+    if tag.same("variant") {
+        ctor = textAt(ts, at +| 1);
+        i = variantOwner.lookup(&ctor, 0 - 1);
+    };
+    if tag.same("named") {
+        inst = instanceNameAt(ts, at);
+        i = declIdx.lookup(&inst, 0 - 1);
+    };
+    if i >= 0 { out.push(i); };
+    return 0;
+};
+// The same for the fields whose count is at `at`. Returns where they end.
+fn pushHeldByFields(declIdx: &HashMap<String, Int>, variantOwner: &HashMap<String, Int>, ts: &List<Token>, at: Int, out: &mut List<Int>) -> Int ~ {
+    p = at +| 1;
+    n = numberAt(ts, at);
+    if n <= 0 { return p; };
+    for i in 0..n {
+        d = pushHeldDecls(declIdx, variantOwner, ts, p +| 1, out);
+        nextP = typeEnd(ts, p +| 1);
+        if nextP <= p +| 1 { return size(ts); };
+        p = nextP;
+    };
+    return p;
+};
+
+// The types that type `i` holds by value, noting it as the owner of its variants.
+fn heldByDecl(declIdx: &HashMap<String, Int>, variantOwner: &mut HashMap<String, Int>, ts: &List<Token>, i: Int) -> List<Int> ~ {
+    let held: List<Int> = [];
+    if wordIs(ts, 0, "struct") { d = pushHeldByFields(declIdx, &*variantOwner, ts, 2, &mut held); };
+    n = numberAt(ts, 2);
+    if wordIs(ts, 0, "enum") && n > 0 {
+        p = 3;
+        for vi in 0..n {
+            variantOwner.insertIfAbsent(textAt(ts, p), i);
+            p = pushHeldByFields(declIdx, &*variantOwner, ts, p +| 1, &mut held);
+        };
+    };
+    return held;
+};
+
+fn findFullValueTypeCycle(program: &FullProgram) -> String ~ {
+    n = size(&program.types);
+    if n = 0 { return String::new(); };
+    let declIdx: HashMap<String, Int> = HashMap::withCapacity(n);
+    let variantOwner: HashMap<String, Int> = HashMap::new();
+    let names: List<String> = List::withCapacity(n);
+    let holds: List<List<Int>> = List::withCapacity(n);
+    for i in 0..n {
+        rec = &get(program.types, i);
+        declIdx.insertIfAbsentBorrowed(&(*rec).name, i);
+        names.push(clone((*rec).name));
+    };
+    // The first pass only finds which enum each variant is of.
+    for i in 0..n { d = heldByDecl(&declIdx, &mut variantOwner, &get(program.types, i).tokens, i); };
+    for i in 0..n { holds.push(heldByDecl(&declIdx, &mut variantOwner, &get(program.types, i).tokens, i)); };
+    return firstValueCycle(&names, &holds);
 };
