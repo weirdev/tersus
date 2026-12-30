@@ -120,9 +120,9 @@ fn ownedLifecycleClaimWins() -> Bool [{ }] [{ }] ~ {
     e = started.recv();
     d = reconcileOwnedBlocking(&*fixture.inner, rejected);
     cx = Context::fromWaker(Waker::noop());
-    pending = future.poll(&mut cx) is Poll::Pending;
+    pending = future.poll(&cx) is Poll::Pending;
     close = file.close();
-    closePending = close.poll(&mut cx) is Poll::Pending;
+    closePending = close.poll(&cx) is Poll::Pending;
     released = gate.send(1);
     j = t.join();
     closed = blockOn(close);
@@ -218,20 +218,20 @@ fn ownedLifecycleQueueDiscard() -> Bool [{ }] [{ }] ~ {
     dReset = store64Ord(wakeData +% 16, 0, Ordering::Release);
     cxA = Context::fromWaker(ownedLifecycleWaker(hitsA.rawAddr(), 1, ownedLifecycleWakeA));
     cxB = Context::fromWaker(ownedLifecycleWaker(wakeData, 2, ownedLifecycleWakeB));
-    pA = future.poll(&mut cxA) is Poll::Pending;
-    pB = future.poll(&mut cxB) is Poll::Pending;
+    pA = future.poll(&cxA) is Poll::Pending;
+    pB = future.poll(&cxB) is Poll::Pending;
     t = Thread::spawn(move fn(self) -> Int ~ { return releaseOwnedBlockingValue(q); });
     j = t.join();
     wakePassed = load64Ord(wakeData +% 16, Ordering::Acquire) = 1;
     dData = pageFree(wakeData, 4096);
-    r = future.poll(&mut cxA);
+    r = future.poll(&cxA);
     if !(r is Poll::Ready) { return false; };
     res = (r as Poll::Ready).value;
     if !(res is Result::Err) { return false; };
     (input, err) = (res as Result::Err).error;
     id = input.id;
     dropped = releaseOwnedBlockingValue(input);
-    pAgain = future.poll(&mut cxB) is Poll::Pending;
+    pAgain = future.poll(&cxB) is Poll::Pending;
     return id = 73 && err is PoolError::Shutdown && pA && pB && pAgain
         && hitsA.load(Ordering::Acquire) = 0 && wakePassed
         && (*calls).load(Ordering::Acquire) = 0 && (*drops).load(Ordering::Acquire) = 1;
