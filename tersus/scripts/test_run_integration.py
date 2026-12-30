@@ -129,9 +129,12 @@ class ManifestTest(unittest.TestCase):
             ['flat-patterns-b2'], ['check_max_flow_certificate'],
         ])
         self.assertEqual([[s.name for s in lane.suites] for lane in runtime_a.lanes], [
-            ['cache_and_seed_refusal:checked', 'failure_workers:checked', 'test_supervisor'],
+            ['cache_and_seed_refusal:checked', 'failure_workers:checked', 'test_supervisor',
+             'differential_backends', 'differential_codec'],
             ['failure_stages', 'direct_loop_guards', 'clone_elision', 'worker_wire',
-             'source_fixtures', 'native_declarations', 'test_reports', 'test_schedule:checked', 'test_weights', 'test_integration_worker'],
+             'source_fixtures', 'native_declarations', 'unit', 'test_reports', 'test_schedule:checked',
+             'test_weights', 'test_integration_worker', 'test_ir_coverage', 'test_mutations',
+             'mutation_baselines'],
         ])
         self.assertEqual([s.name for s in runtime_b.lanes[0].suites[-2:]],
                          ['native_interfaces:fast', 'selected_imports:fast'])
@@ -156,6 +159,20 @@ class ManifestTest(unittest.TestCase):
              '--freestanding-checked', 'run', 'tests/integration/test_schedule.tersus'],
             ['python3', 'tests/integration/test_weights.py'],
             ['python3', '-B', 'scripts/test_integration_worker.py'],
+        ])
+
+    def test_unit_and_testing_commands_use_requested_compiler(self):
+        compiler = '/tmp/alternate compiler'
+        names = ['unit', 'test_ir_coverage', 'test_mutations', 'mutation_baselines',
+                 'differential_backends', 'differential_codec']
+        bucket, = runner.select(runner.manifest(compiler), 'integration-runtime-a', names)
+        self.assertEqual([s.argv for lane in bucket.lanes for s in lane.suites], [
+            ['python3', '-B', 'scripts/testing/differential.py', compiler, '--suite', 'backends'],
+            ['python3', '-B', 'scripts/testing/differential.py', compiler, '--suite', 'codec'],
+            ['env', 'TERSUS_INTEGRATION_WORKER_ACTIVE=1', compiler, '--freestanding-checked', 'test', '--unit'],
+            ['env', f'TERSUS_BIN={compiler}', 'python3', '-B', 'scripts/testing/test_ir_coverage.py'],
+            ['python3', '-B', 'scripts/testing/test_mutations.py'],
+            ['python3', '-B', 'scripts/testing/mutations.py', '--compiler', compiler, '--baseline', 'cli_flags'],
         ])
 
     def test_checked_and_fast_variants(self):

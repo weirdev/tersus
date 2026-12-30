@@ -129,6 +129,8 @@ def manifest(compiler):
                 native('cache_and_seed_refusal', ('compiler',), entry_finish=True),
                 native('failure_workers', mir),
                 python('test_supervisor'),
+                Suite('differential_backends', ['python3', '-B', 'scripts/testing/differential.py', compiler, '--suite', 'backends']),
+                Suite('differential_codec', ['python3', '-B', 'scripts/testing/differential.py', compiler, '--suite', 'codec']),
             ]),
             Lane(2, [
                 python('failure_stages'),
@@ -137,10 +139,16 @@ def manifest(compiler):
                 python('worker_wire'),
                 python('source_fixtures'),
                 python('native_declarations'),
+                Suite('unit', ['env', 'TERSUS_INTEGRATION_WORKER_ACTIVE=1', compiler, '--freestanding-checked', 'test', '--unit']),
                 python('test_reports'),
                 native('test_schedule', ('testrun',)),
                 Suite('test_weights', ['python3', 'tests/integration/test_weights.py']),
                 Suite('test_integration_worker', ['python3', '-B', 'scripts/test_integration_worker.py']),
+                Suite('test_ir_coverage', ['env', f'TERSUS_BIN={compiler}', 'python3', '-B', 'scripts/testing/test_ir_coverage.py']),
+                Suite('test_mutations', ['python3', '-B', 'scripts/testing/test_mutations.py']),
+                Suite('mutation_baselines', [
+                    'python3', '-B', 'scripts/testing/mutations.py', '--compiler', compiler, '--baseline', 'cli_flags',
+                ]),
             ]),
         ]),
         Bucket('integration-runtime-b', [
