@@ -6,7 +6,7 @@ import data::ast::ast { AstBuiltin, AstNode, AstValidation };
 import data::codec::codec { Token };
 import data::intrinsics::intrinsics { AstPrim };
 import data::meta::meta { FnKind, mirModelAttr };
-import data::validator::validator { ValidatorBuiltin, ValueRef };
+import data::validator::validator { ExecutionStep, ValidatorBuiltin, ValueRef };
 
 import mir::analysis::fninfo { FnInfo, SplitEnv, fnTableContains, fnTableIndex, isFnConstTokens };
 import mir::analysis::rows {
@@ -271,7 +271,19 @@ fn localOnlyRefTokens(refVal: ValueRef) -> List<Token> ~ {
     return [];
 };
 struct FieldRefsAcc { pub ok: Bool, pub steps: List<EncStep>, pub refs: List<ValueRef>, pub state: BuildState };
-fn stepReplaceFieldArg(ctor: &String, field: &String, f: &String, rootRef: ValueRef, changed: ValueRef, acc: FieldRefsAcc) -> FieldRefsAcc ~ {
+fn stepReplaceFieldArg(ctor: &String, field: &String, f: &String, rootRef: ValueRef, changed: ValueRef, acc: FieldRefsAcc) -> FieldRefsAcc
+    [{}]
+    [{
+        affirm acc.ok === false => return.ok === false;
+        affirm acc.ok === true => *f === *field => return.ok === true;
+        affirm acc.ok === true => *f === *field => return.steps === acc.steps;
+        affirm acc.ok === true => *f === *field => size(return.refs) = size(acc.refs) + 1;
+        affirm acc.ok === true => *f === *field => get(return.refs, size(acc.refs)) === changed;
+        affirm forall i in 0..size(acc.refs): acc.ok === true
+            => return.ok === true
+            => get(return.refs, i) === get(acc.refs, i);
+        affirm acc.ok === true => return.ok === true => size(return.refs) = size(acc.refs) + 1;
+    }] ~ {
     if !acc.ok { return acc; };
     if f = field {
         acc.refs.push(changed); p4t0 = mem::replace(&mut acc.refs, []);
@@ -284,13 +296,28 @@ fn stepReplaceFieldArg(ctor: &String, field: &String, f: &String, rootRef: Value
     return FieldRefsAcc { ok: true, steps: appendSteps(acc.steps, &fr.steps), refs: p4t1, state: fr.state };
 };
 struct CtorRegAcc { pub addedCfs: List<CtorFieldId>, pub state: BuildState };
-fn stepRegisterCtorField(ctorId: Int, fname: &String, idx: Int, acc: CtorRegAcc) -> CtorRegAcc ~ {
+fn stepRegisterCtorField(ctorId: Int, fname: &String, idx: Int, acc: CtorRegAcc) -> CtorRegAcc
+    [{}]
+    [{
+        affirm size(return.addedCfs) = size(acc.addedCfs) + 1;
+        affirm forall i in 0..size(acc.addedCfs): get(return.addedCfs, i) === get(acc.addedCfs, i);
+        affirm get(return.addedCfs, size(acc.addedCfs)).ctor = ctorId;
+        affirm get(return.addedCfs, size(acc.addedCfs)).index = idx;
+    }] ~ {
     stAcc = acc.state;
     fId = internSymbol(ValidatorSymbol::Field { name: fname.asStr() }, &mut stAcc);
     acc.addedCfs.push(CtorFieldId { ctor: ctorId, field: fId, index: idx }); p4t2 = mem::replace(&mut acc.addedCfs, []);
     return CtorRegAcc { addedCfs: p4t2, state: stAcc };
 };
-fn stepReplaceProject(ctor: &String, fname: &String, newRef: ValueRef, origRef: ValueRef, acc: StepsResult) -> StepsResult ~ {
+fn stepReplaceProject(ctor: &String, fname: &String, newRef: ValueRef, origRef: ValueRef, acc: StepsResult) -> StepsResult
+    [{}]
+    [{
+        affirm acc.ok === false => return.ok === false;
+        affirm acc.ok === true => return.ok === true => size(return.steps) >= size(acc.steps) + 1;
+        affirm acc.ok === true
+            => return.ok === true
+            => get(return.steps, size(return.steps) - 1).step is ExecutionStep::Assume;
+    }] ~ {
     if !acc.ok { return acc; };
     pstep = [RefStepVal::RefField { owner: clone(ctor), field: clone(fname) }];
     pr = placeRefOf(false, newRef, &pstep, acc.state);
@@ -321,7 +348,18 @@ fn maybeReplaceInvariants(
     if !rs.ok { return badTypedSteps(rs.extra, rs.state); };
     return TypedStepsAcc { ok: true, extra: rs.extra, steps: rs.steps, state: rs.state };
 };
-fn stepUpdateFieldArg(field: &String, f: &String, rootRef: ValueRef, changed: ValueRef, acc: FieldRefsAcc) -> FieldRefsAcc ~ {
+fn stepUpdateFieldArg(field: &String, f: &String, rootRef: ValueRef, changed: ValueRef, acc: FieldRefsAcc) -> FieldRefsAcc
+    [{}]
+    [{
+        affirm return.ok === true;
+        affirm size(return.refs) = size(acc.refs) + 1;
+        affirm forall i in 0..size(acc.refs): get(return.refs, i) === get(acc.refs, i);
+        affirm *f === *field => return.steps === acc.steps;
+        affirm *f === *field => get(return.refs, size(acc.refs)) === changed;
+        affirm *f !== *field => size(return.steps) = size(acc.steps) + 1;
+        affirm *f !== *field
+            => get(return.steps, size(acc.steps)).step is ExecutionStep::ApplyFresh;
+    }] ~ {
     if f = field {
         acc.refs.push(changed); p4t3 = mem::replace(&mut acc.refs, []);
         return FieldRefsAcc { ok: true, steps: acc.steps, refs: p4t3, state: acc.state };
@@ -345,13 +383,33 @@ fn stepUpdateFieldArg(field: &String, f: &String, rootRef: ValueRef, changed: Va
         state: stNext
     };
 };
-fn stepUpdateProject(fname: &String, newRef: ValueRef, argRef: ValueRef, acc: StepsResult) -> StepsResult ~ {
-    stAcc = acc.state;
+fn pushUpdateProjectSteps(pLocal: Int, fnId: Int, newRef: ValueRef, argRef: ValueRef, stepsIn: List<EncStep>) -> List<EncStep>
+    [{}]
+    [{
+        affirm size(return) = size(stepsIn) + 2;
+        affirm forall i in 0..size(stepsIn): get(return, i) === get(stepsIn, i);
+        affirm get(return, size(stepsIn)).step is ExecutionStep::ApplyFresh;
+        affirm get(return, size(stepsIn) + 1).step is ExecutionStep::Assume;
+    }]
+{
+    steps = stepsIn;
+    steps.push(applySymStep(pLocal, fnId, [newRef]));
+    steps.push(assumeStep(0, localRef(pLocal), argRef));
+    return steps;
+};
+fn stepUpdateProject(fname: &String, newRef: ValueRef, argRef: ValueRef, acc: StepsResult) -> StepsResult
+    [{}]
+    [{
+        affirm return.ok === true;
+        affirm size(return.steps) = size(acc.steps) + 2;
+        affirm forall i in 0..size(acc.steps): get(return.steps, i) === get(acc.steps, i);
+        affirm get(return.steps, size(acc.steps)).step is ExecutionStep::ApplyFresh;
+        affirm get(return.steps, size(acc.steps) + 1).step is ExecutionStep::Assume;
+    }] ~ {
+    StepsResult { steps: steps0, state: stAcc, ok: ignOk } = acc;
     fnId = internSymbol(ValidatorSymbol::Field { name: fname.asStr() }, &mut stAcc);
     pAlloc = freshLocal(stAcc);
-    pLocal = pAlloc.id;
-    acc.steps.push(applySymStep(pLocal, fnId, [newRef])); p4t6 = mem::replace(&mut acc.steps, []); steps = p4t6;
-    steps.push(assumeStep(0, localRef(pLocal), argRef));
+    steps = pushUpdateProjectSteps(pAlloc.id, fnId, newRef, argRef, steps0);
     return StepsResult { ok: true, steps: steps, state: pAlloc.state };
 };
 fn maybeUpdateInvariants(

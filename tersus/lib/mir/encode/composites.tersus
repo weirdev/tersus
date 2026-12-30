@@ -15,6 +15,7 @@ import data::validator::validator {
     ExecutionEnd,
     ExecutionStep,
     ValidatorBuiltin,
+    ValidatorRelation,
     ValueRef,
     fnBuiltin,
     fnSymbol
@@ -31,6 +32,7 @@ import mir::analysis::fninfo {
     ownSplitEnv
 };
 import mir::analysis::types {
+    FieldSpec,
     TypeDeclInfo,
     TypeTable,
     VariantFields,
@@ -91,18 +93,29 @@ import mir::encode::wire {
     applySymStep,
     assignStep,
     assumeStep,
+    assumeStepRel,
     checkStep,
     cloneBuildState,
     encStep,
     fieldSymbol,
+    firstZeroArgCtorInRange,
     freshLocal,
+    ghostSnapSteps,
+    hasNoZeroArgCtorInRange,
     havocStep,
     internSymbol,
+    isAssumeEqLocalStep,
+    isAssumeVariantEncStep,
+    isOpaqueZeroFieldBase,
+    isOpaqueZeroFieldCtorName,
+    isZeroArgCtorApply,
+    lemmaExtendNoZeroArgCtor2,
     literalBigInt,
     literalBool,
     literalInt,
     localRef,
     operandAt,
+    operandAtIn,
     prependCtorFields,
     stripEncSteps,
     termRef
@@ -146,19 +159,6 @@ fn buildInvariantsMapFiltered(prog: &FullProgram, storage: &StorageInfo, include
 fn buildInvariantsMap(prog: &FullProgram) -> InvariantsMap ~ {
     empty = noStorage();
     return buildInvariantsMapFiltered(prog, &empty, true);
-};
-fn hasDoubleColon(s: &String) -> Bool ~ {
-    n = size(s.bytes);
-    i = 0;
-    while i + 1 < n [{ affirm i >= 0; }] ~ {
-        if get(s.bytes, i) = toByte(58) && get(s.bytes, i + 1) = toByte(58) { return true; };
-        i = i + 1;
-    };
-    return false;
-};
-fn firstColonIsDouble(s: &String) -> Bool ~ {
-    p = s.find(toByte(58), 0);
-    return p + 1 < size(s.bytes) && get(s.bytes, p + 1) = toByte(58);
 };
 fn validOperand(tokens: &List<Token>, start: Int, end: Int) -> Bool ~ {
     if start < 0 || end <= start || end > size(tokens) { return false; };
@@ -300,9 +300,84 @@ fn sizedByParamSteps(fnInfo: &FnInfo, local: Int, name: &String, acc: TypedSteps
     return TypedSteps { ok: true, extra: acc.extra, steps: steps, state: alloc.state };
 };
 
-struct StructProjAcc { pub steps: List<EncStep>, pub env: List<EnvEntry>, pub fieldIds: List<Int>, pub state: BuildState };
-fn projectStructField(local: Int, field: &String, acc: StructProjAcc) -> StructProjAcc ~ {
-    stAcc = acc.state;
+struct StructProjAcc { pub steps: List<EncStep>, pub env: List<EnvEntry>, pub fieldIds: List<Int>, pub fieldLocals: List<Int>, pub state: BuildState };
+
+fn canEmitZeroFieldSingleton(storage: &StorageInfo, table: &TypeTable, decl: &TypeDeclInfo, inst: &String, bn: &String) -> Bool
+    [{}]
+    [{
+        affirm return === true => decl.isStruct === true;
+        affirm return === true => size(decl.structFields) = 0;
+        affirm return === true => isOpaqueZeroFieldBase(storage, table, inst, bn) === false;
+        affirm decl.isStruct === false => return === false;
+        affirm size(decl.structFields) > 0 => return === false;
+        affirm isOpaqueZeroFieldBase(storage, table, inst, bn) === true => return === false;
+    }]
+{
+    if !decl.isStruct { return false; };
+    if size(&decl.structFields) != 0 { return false; };
+    if isOpaqueZeroFieldBase(storage, table, inst, bn) { return false; };
+    return true;
+};
+
+fn localRefList(locals: &List<Int>) -> List<ValueRef>
+    [{}]
+    [{
+        affirm size(return) = size(locals);
+        affirm forall i in 0..size(locals): get(return, i) === localRef(get(locals, i));
+    }]
+{
+    n = size(locals);
+    let out: List<ValueRef> = [];
+    i = 0;
+    while i < n
+        [{
+            affirm i >= 0;
+            affirm i <= n;
+            affirm n = size(locals);
+            affirm size(out) = i;
+            affirm forall k in 0..i: get(out, k) === localRef(get(locals, k));
+        }]
+        shrinks n - i
+    {
+        out.push(localRef(get(locals, i)));
+        i = i + 1;
+    };
+    return out;
+};
+
+fn buildCtorFieldIds(ctorId: Int, fieldIds: &List<Int>) -> List<CtorFieldId> [{}] [{
+    affirm size(return) = size(fieldIds);
+    affirm forall i in 0..size(fieldIds): get(return, i) === CtorFieldId { ctor: ctorId, field: get(fieldIds, i), index: i };
+}] {
+    n = size(fieldIds);
+    let out: List<CtorFieldId> = [];
+    i = 0;
+    while i < n [{
+        affirm i >= 0; affirm i <= n; affirm n = size(fieldIds);
+        affirm size(out) = i;
+        affirm forall k in 0..i: get(out, k) === CtorFieldId { ctor: ctorId, field: get(fieldIds, k), index: k };
+    }] shrinks n - i {
+        out.push(CtorFieldId { ctor: ctorId, field: get(fieldIds, i), index: i });
+        i = i + 1;
+    };
+    return out;
+};
+
+fn projectStructField(local: Int, field: &String, acc: StructProjAcc) -> StructProjAcc
+    [{}]
+    [{
+        affirm size(return.steps) = size(acc.steps) + 1;
+        affirm forall i in 0..size(acc.steps): get(return.steps, i) === get(acc.steps, i);
+        affirm get(return.steps, size(acc.steps)).step is ExecutionStep::ApplyFresh;
+        affirm size((get(return.steps, size(acc.steps)).step as ExecutionStep::ApplyFresh).arguments)
+            = 1;
+        affirm isZeroArgCtorApply(get(return.steps, size(acc.steps))) === false;
+        affirm size(return.fieldIds) = size(acc.fieldIds) + 1;
+        affirm size(return.fieldLocals) = size(acc.fieldLocals) + 1;
+        affirm (get(return.steps, size(acc.steps)).step as ExecutionStep::ApplyFresh).local
+            = get(return.fieldLocals, size(acc.fieldLocals));
+    }] ~ {
+    StructProjAcc { steps: pSteps, env: pEnv, fieldIds: pFieldIds, fieldLocals: pFieldLocals, state: stAcc } = acc;
     fnId = internSymbol(ValidatorSymbol::Field { name: field.asStr() }, &mut stAcc);
     alloc = freshLocal(stAcc);
     fieldLocal = alloc.id;
@@ -311,14 +386,103 @@ fn projectStructField(local: Int, field: &String, acc: StructProjAcc) -> StructP
         isNewStored = stNext.symbols.storedLocals.insert(fieldLocal);
     };
     apply = applySymStep(fieldLocal, fnId, [localRef(local)]);
-    nextEnv = bindRuleLocal(acc.env, clone(field), fieldLocal);
-    acc.steps.push(apply); p4t2 = mem::replace(&mut acc.steps, []); acc.fieldIds.push(fnId); p4t3 = mem::replace(&mut acc.fieldIds, []);
+    affirm isZeroArgCtorApply(apply) === false;
+    nextEnv = bindRuleLocal(pEnv, clone(field), fieldLocal);
+    pSteps.push(apply);
+    pFieldIds.push(fnId);
+    pFieldLocals.push(fieldLocal);
     return StructProjAcc {
-        steps: p4t2,
+        steps: pSteps,
         env: nextEnv,
-        fieldIds: p4t3,
+        fieldIds: pFieldIds,
+        fieldLocals: pFieldLocals,
         state: stNext
     };
+};
+ghost fn lemmaExtendNoZeroArgCtorSuffix(prev: &List<EncStep>, next: &List<EncStep>, lo: Int, local: Int) -> Int
+    [{
+        affirm lo >= 0;
+        affirm lo < size(prev);
+        affirm size(next) >= size(prev);
+        affirm forall i in 0..size(prev): get(next, i) === get(prev, i);
+        affirm hasNoZeroArgCtorInRange(prev, lo, size(prev)) === true;
+        affirm isAssumeEqLocalStep(get(prev, size(prev) - 1), local) === true;
+        affirm forall j in size(prev)..size(next): isZeroArgCtorApply(get(next, j)) === false;
+    }]
+    [{
+        affirm hasNoZeroArgCtorInRange(next, lo, size(next)) === true;
+        affirm isAssumeEqLocalStep(get(next, size(prev) - 1), local) === true;
+    }]
+{
+    mid = size(prev);
+    hi = size(next);
+    hPrev = hasNoZeroArgCtorInRange(prev, lo, mid);
+    affirm hPrev === true;
+    affirm get(next, mid - 1) === get(prev, mid - 1);
+    p = firstZeroArgCtorInRange(next, lo, hi);
+    if p < mid {
+        affirm p >= lo;
+        affirm get(next, p) === get(prev, p);
+        affirm isZeroArgCtorApply(get(prev, p)) === false;
+    };
+    if p >= mid && p < hi {
+        affirm isZeroArgCtorApply(get(next, p)) === false;
+    };
+    affirm p = hi;
+    ok = hasNoZeroArgCtorInRange(next, lo, hi);
+    return 0;
+};
+ghost fn lemmaPrefixTransNoZero(orig: &List<EncStep>, prev: &List<EncStep>, next: &List<EncStep>, n0: Int) -> Int
+    [{
+        affirm n0 >= 0;
+        affirm n0 = size(orig);
+        affirm size(prev) >= n0;
+        affirm size(next) >= size(prev);
+        affirm forall i in 0..n0: get(prev, i) === get(orig, i);
+        affirm forall j in n0..size(prev): isZeroArgCtorApply(get(prev, j)) === false;
+        affirm forall i in 0..size(prev): get(next, i) === get(prev, i);
+        affirm forall j in size(prev)..size(next): isZeroArgCtorApply(get(next, j)) === false;
+    }]
+    [{
+        affirm size(next) >= n0;
+        affirm forall i in 0..n0: get(next, i) === get(orig, i);
+        affirm forall j in n0..size(next): isZeroArgCtorApply(get(next, j)) === false;
+    }]
+{
+    k = 0;
+    while k < n0
+        [{
+            affirm k >= 0;
+            affirm k <= n0;
+            affirm forall i in 0..k: get(next, i) === get(orig, i);
+        }]
+        shrinks n0 - k
+    {
+        affirm get(next, k) === get(prev, k);
+        affirm get(prev, k) === get(orig, k);
+        k = k + 1;
+    };
+    mid = size(prev);
+    hi = size(next);
+    m = n0;
+    while m < hi
+        [{
+            affirm m >= n0;
+            affirm m <= hi;
+            affirm hi = size(next);
+            affirm forall j in n0..m: isZeroArgCtorApply(get(next, j)) === false;
+        }]
+        shrinks hi - m
+    {
+        if m < mid {
+            affirm get(next, m) === get(prev, m);
+            affirm isZeroArgCtorApply(get(prev, m)) === false;
+        } else {
+            affirm isZeroArgCtorApply(get(next, m)) === false;
+        };
+        m = m + 1;
+    };
+    return 0;
 };
 fn typeIntKindNonI64(ty: &List<Token>) -> Option<IntKind> ~ {
     if size(ty) != 1 { return Option::None; };
@@ -365,6 +529,237 @@ fn structHasAnyBoundedIntField(penv: &ProgramEnv, decl: &TypeDeclInfo, depth: In
     };
     return false;
 };
+ghost fn lemmaPushOneNonZero(orig: &List<EncStep>, prev: &List<EncStep>, next: &List<EncStep>) -> Int
+    [{
+        affirm size(prev) >= size(orig);
+        affirm size(next) = size(prev) + 1;
+        affirm forall i in 0..size(orig): get(prev, i) === get(orig, i);
+        affirm forall j in size(orig)..size(prev): isZeroArgCtorApply(get(prev, j)) === false;
+        affirm forall i in 0..size(prev): get(next, i) === get(prev, i);
+        affirm isZeroArgCtorApply(get(next, size(prev))) === false;
+    }]
+    [{
+        affirm size(next) >= size(orig);
+        affirm forall i in 0..size(orig): get(next, i) === get(orig, i);
+        affirm forall j in size(orig)..size(next): isZeroArgCtorApply(get(next, j)) === false;
+    }]
+{
+    n0 = size(orig);
+    k = 0;
+    while k < n0
+        [{
+            affirm k >= 0;
+            affirm k <= n0;
+            affirm forall i in 0..k: get(next, i) === get(orig, i);
+        }]
+        shrinks n0 - k
+    {
+        affirm get(next, k) === get(prev, k);
+        affirm get(prev, k) === get(orig, k);
+        k = k + 1;
+    };
+    mid = size(prev);
+    hi = size(next);
+    m = n0;
+    while m < hi
+        [{
+            affirm m >= n0;
+            affirm m <= hi;
+            affirm hi = size(next);
+            affirm forall j in n0..m: isZeroArgCtorApply(get(next, j)) === false;
+        }]
+        shrinks hi - m
+    {
+        if m < mid {
+            affirm get(next, m) === get(prev, m);
+            affirm isZeroArgCtorApply(get(prev, m)) === false;
+        } else {
+            affirm m = mid;
+            affirm isZeroArgCtorApply(get(next, mid)) === false;
+        };
+        m = m + 1;
+    };
+    return 0;
+};
+struct FieldLocalStepRes {
+    pub local: Int,
+    pub steps: List<EncStep>,
+    pub state: BuildState
+};
+fn resolveStructFieldLocal(
+    local: Int,
+    fname: &String,
+    projEnv: &List<EnvEntry>,
+    useProjEnv: Bool,
+    stepsIn: List<EncStep>,
+    state: BuildState
+) -> FieldLocalStepRes
+    [{}]
+    [{
+        affirm size(return.steps) >= size(stepsIn);
+        affirm forall i in 0..size(stepsIn): get(return.steps, i) === get(stepsIn, i);
+        affirm forall j in size(stepsIn)..size(return.steps): isZeroArgCtorApply(get(return.steps, j)) === false;
+    }] ~ {
+    floc = 0 - 1;
+    if useProjEnv {
+        idx = entryAt(projEnv, fname);
+        if idx >= 0 && idx < size(projEnv) {
+            loc = integerAt(&get(projEnv, idx).value, 1);
+            if loc is Option::Some { floc = (loc as Option::Some).value; };
+        };
+    };
+    if floc >= 0 {
+        return FieldLocalStepRes { local: floc, steps: stepsIn, state: state };
+    };
+    st = state;
+    frId = internSymbol(ValidatorSymbol::Field { name: fname.asStr() }, &mut st);
+    fAlloc = freshLocal(st);
+    fApp = applySymStep(fAlloc.id, frId, [localRef(local)]);
+    affirm isZeroArgCtorApply(fApp) === false;
+    steps = stepsIn;
+    steps.push(fApp);
+    return FieldLocalStepRes { local: fAlloc.id, steps: steps, state: fAlloc.state };
+};
+fn pushTwoNonZeroSteps(
+    s1: EncStep,
+    s2: EncStep,
+    stepsIn: List<EncStep>
+) -> List<EncStep>
+    [{ affirm isZeroArgCtorApply(s1) === false; affirm isZeroArgCtorApply(s2) === false; }]
+    [{
+        affirm size(return) >= size(stepsIn);
+        affirm forall i in 0..size(stepsIn): get(return, i) === get(stepsIn, i);
+        affirm forall j in size(stepsIn)..size(return): isZeroArgCtorApply(get(return, j)) === false;
+    }]
+{
+    ghost orig = ghostSnapSteps(&stepsIn);
+    steps = stepsIn;
+    ghost pre1 = ghostSnapSteps(&steps);
+    steps.push(s1);
+    ghost d1 = lemmaPushOneNonZero(&orig, &pre1, &steps);
+    ghost pre2 = ghostSnapSteps(&steps);
+    steps.push(s2);
+    ghost d2 = lemmaPushOneNonZero(&orig, &pre2, &steps);
+    return steps;
+};
+fn assumeDirectIntField(
+    local: Int,
+    fname: &String,
+    k: IntKind,
+    projEnv: &List<EnvEntry>,
+    useProjEnv: Bool,
+    stepsIn: List<EncStep>,
+    state: BuildState
+) -> StepsResult
+    [{}]
+    [{
+        affirm return.ok === true => size(return.steps) >= size(stepsIn);
+        affirm forall i in 0..size(stepsIn): return.ok === true
+            => get(return.steps, i) === get(stepsIn, i);
+        affirm forall j in size(stepsIn)..size(return.steps): return.ok === true
+            => isZeroArgCtorApply(get(return.steps, j)) === false;
+    }] ~ {
+    n0 = size(&stepsIn);
+    ghost origSteps = ghostSnapSteps(&stepsIn);
+    flRes1 = resolveStructFieldLocal(local, fname, projEnv, useProjEnv, stepsIn, state);
+    floc = flRes1.local;
+    steps = flRes1.steps;
+    st = flRes1.state;
+    low = literalBigInt(intKindMinDecimal(k).toString(), st);
+    if !low.ok { return StepsResult { ok: false, steps: [], state: low.state }; };
+    high = literalBigInt(intKindMaxDecimal(k).toString(), low.state);
+    if !high.ok { return StepsResult { ok: false, steps: [], state: high.state }; };
+    st = high.state;
+    aLo = assumeStep(3, termRef(low.id), localRef(floc));
+    aHi = assumeStep(3, localRef(floc), termRef(high.id));
+    affirm isZeroArgCtorApply(aLo) === false;
+    affirm isZeroArgCtorApply(aHi) === false;
+    ghost preTwo = ghostSnapSteps(&steps);
+    stepsOut = pushTwoNonZeroSteps(aLo, aHi, steps);
+    ghost dTwo = lemmaPrefixTransNoZero(&origSteps, &preTwo, &stepsOut, n0);
+    return StepsResult { ok: true, steps: stepsOut, state: st };
+};
+fn assumeNestedStructIntField(
+    penv: &ProgramEnv,
+    f: &FieldSpec,
+    includeI64: Bool,
+    local: Int,
+    projEnv: &List<EnvEntry>,
+    useProjEnv: Bool,
+    isParam: Bool,
+    depth: Int,
+    stepsIn: List<EncStep>,
+    state: BuildState
+) -> StepsResult
+    [{ affirm depth > 1; }]
+    [{
+        affirm return.ok === true => size(return.steps) >= size(stepsIn);
+        affirm forall i in 0..size(stepsIn): return.ok === true
+            => get(return.steps, i) === get(stepsIn, i);
+        affirm forall j in size(stepsIn)..size(return.steps): return.ok === true
+            => isZeroArgCtorApply(get(return.steps, j)) === false;
+    }] ~ {
+    fbase = textAt(&(*f).ty, 1);
+    if !state.physical && (isModelSequenceName(&penv.storage, &fbase) || isModelBoxName(&penv.storage, &fbase) || isModelSliceName(&penv.storage, &fbase)) {
+        return StepsResult { ok: true, steps: stepsIn, state: state };
+    };
+    finst = instanceNameAt(&(*f).ty, 0);
+    fdi = penv.table.decls.lookupIndex(&finst);
+    if fdi < 0 { fdi = penv.table.decls.lookupIndex(&fbase); };
+    if fdi < 0 { return StepsResult { ok: true, steps: stepsIn, state: state }; };
+    subDecl = penv.table.decls.valueRefAt(fdi);
+    want = (isParam && includeI64 && size(&(*subDecl).structFields) <= 12 && structHasAnyBoundedIntField(penv, subDecl, depth - 1)) || structHasBoundedIntField(subDecl);
+    if !want { return StepsResult { ok: true, steps: stepsIn, state: state }; };
+    n0 = size(&stepsIn);
+    ghost origSteps = ghostSnapSteps(&stepsIn);
+    flRes2 = resolveStructFieldLocal(local, &(*f).name, projEnv, useProjEnv, stepsIn, state);
+    floc = flRes2.local;
+    steps = flRes2.steps;
+    st = flRes2.state;
+    ghost preSub = ghostSnapSteps(&steps);
+    sub = assumeStructIntFieldFacts(penv, subDecl, floc, projEnv, false, isParam, depth - 1, steps, st);
+    if !sub.ok { return sub; };
+    steps = sub.steps;
+    st = sub.state;
+    ghost dTr = lemmaPrefixTransNoZero(&origSteps, &preSub, &steps, n0);
+    return StepsResult { ok: true, steps: steps, state: st };
+};
+fn assumeOneStructIntField(
+    penv: &ProgramEnv,
+    f: &FieldSpec,
+    includeI64: Bool,
+    local: Int,
+    projEnv: &List<EnvEntry>,
+    useProjEnv: Bool,
+    isParam: Bool,
+    depth: Int,
+    stepsIn: List<EncStep>,
+    state: BuildState
+) -> StepsResult
+    [{ affirm depth > 0; }]
+    [{
+        affirm return.ok === true => size(return.steps) >= size(stepsIn);
+        affirm forall i in 0..size(stepsIn): return.ok === true
+            => get(return.steps, i) === get(stepsIn, i);
+        affirm forall j in size(stepsIn)..size(return.steps): return.ok === true
+            => isZeroArgCtorApply(get(return.steps, j)) === false;
+    }] ~ {
+    bk = if includeI64 { typeIntKindBounded(&(*f).ty) } else { typeIntKindNonI64(&(*f).ty) };
+    if bk is Option::None && !state.physical {
+        bc = boxContent(&penv.storage, &(*f).ty);
+        if bc is Option::Some {
+            bv = (bc as Option::Some).value;
+            bk = if includeI64 { typeIntKindBounded(&bv) } else { typeIntKindNonI64(&bv) };
+        };
+    };
+    if bk is Option::Some {
+        return assumeDirectIntField(local, &(*f).name, (bk as Option::Some).value, projEnv, useProjEnv, stepsIn, state);
+    };
+    if depth > 1 && wordIs(&(*f).ty, 0, "named") {
+        return assumeNestedStructIntField(penv, f, includeI64, local, projEnv, useProjEnv, isParam, depth, stepsIn, state);
+    };
+    return StepsResult { ok: true, steps: stepsIn, state: state };
+};
 fn assumeStructIntFieldFacts(
     penv: &ProgramEnv,
     decl: &TypeDeclInfo,
@@ -373,105 +768,253 @@ fn assumeStructIntFieldFacts(
     useProjEnv: Bool,
     isParam: Bool,
     depth: Int,
-    steps: List<EncStep>,
+    stepsIn: List<EncStep>,
     state: BuildState
-) -> StepsResult ~ {
-    if depth <= 0 || !(*decl).isStruct { return StepsResult { ok: true, steps: steps, state: state }; };
+) -> StepsResult
+    [{}]
+    [{
+        affirm return.ok === true => size(return.steps) >= size(stepsIn);
+        affirm forall i in 0..size(stepsIn): return.ok === true
+            => get(return.steps, i) === get(stepsIn, i);
+        affirm forall j in size(stepsIn)..size(return.steps): return.ok === true
+            => isZeroArgCtorApply(get(return.steps, j)) === false;
+    }] ~ {
+    if depth <= 0 || !(*decl).isStruct { return StepsResult { ok: true, steps: stepsIn, state: state }; };
+    n0 = size(&stepsIn);
+    ghost origSteps = ghostSnapSteps(&stepsIn);
+    steps = stepsIn;
     st = state;
+    nF = size(&(*decl).structFields);
     // Cap I64 field assumptions on >12-field structs so large compiler structs stay under the slice cap.
-    includeI64 = size(&(*decl).structFields) <= 12;
-    for f in &(*decl).structFields {
-        bk = if includeI64 { typeIntKindBounded(&f.ty) } else { typeIntKindNonI64(&f.ty) };
-        if bk is Option::None && !st.physical {
-            bc = boxContent(&penv.storage, &f.ty);
-            if bc is Option::Some {
-                bv = (bc as Option::Some).value;
-                bk = if includeI64 { typeIntKindBounded(&bv) } else { typeIntKindNonI64(&bv) };
-            };
-        };
-        if bk is Option::Some {
-            floc = 0 - 1;
-            if useProjEnv {
-                idx = entryAt(projEnv, &f.name);
-                if idx >= 0 && idx < size(projEnv) {
-                    loc = integerAt(&get(projEnv, idx).value, 1);
-                    if loc is Option::Some { floc = (loc as Option::Some).value; };
-                };
-            };
-            if floc < 0 {
-                frId = internSymbol(ValidatorSymbol::Field { name: f.name.asStr() }, &mut st);
-                fAlloc = freshLocal(st);
-                floc = fAlloc.id;
-                st = fAlloc.state;
-                steps.push(applySymStep(floc, frId, [localRef(local)]));
-            };
-            k = (bk as Option::Some).value;
-            low = literalBigInt(intKindMinDecimal(k).toString(), st);
-            if !low.ok { return StepsResult { ok: false, steps: [], state: low.state }; };
-            high = literalBigInt(intKindMaxDecimal(k).toString(), low.state);
-            if !high.ok { return StepsResult { ok: false, steps: [], state: high.state }; };
-            st = high.state;
-            steps.push(assumeStep(3, termRef(low.id), localRef(floc)));
-            steps.push(assumeStep(3, localRef(floc), termRef(high.id)));
-        } else if depth > 1 && wordIs(&f.ty, 0, "named") {
-            fbase = textAt(&f.ty, 1);
-            if st.physical || (!isModelSequenceName(&penv.storage, &fbase) && !isModelBoxName(&penv.storage, &fbase) && !isModelSliceName(&penv.storage, &fbase)) {
-                finst = instanceNameAt(&f.ty, 0);
-                fdi1 = penv.table.decls.lookupIndex(&finst);
-                if fdi1 >= 0 {
-                    subDecl = penv.table.decls.valueRefAt(fdi1);
-                    if (isParam && includeI64 && size(&(*subDecl).structFields) <= 12 && structHasAnyBoundedIntField(penv, subDecl, depth - 1)) || structHasBoundedIntField(subDecl) {
-                        floc = 0 - 1;
-                        if useProjEnv {
-                            idx = entryAt(projEnv, &f.name);
-                            if idx >= 0 && idx < size(projEnv) {
-                                loc = integerAt(&get(projEnv, idx).value, 1);
-                                if loc is Option::Some { floc = (loc as Option::Some).value; };
-                            };
-                        };
-                        if floc < 0 {
-                            frId = internSymbol(ValidatorSymbol::Field { name: f.name.asStr() }, &mut st);
-                            fAlloc = freshLocal(st);
-                            floc = fAlloc.id;
-                            st = fAlloc.state;
-                            steps.push(applySymStep(floc, frId, [localRef(local)]));
-                        };
-                        sub = assumeStructIntFieldFacts(penv, subDecl, floc, projEnv, false, isParam, depth - 1, steps, st);
-                        if !sub.ok { return sub; };
-                        steps = sub.steps;
-                        st = sub.state;
-                    };
-                } else {
-                    fdi2 = penv.table.decls.lookupIndex(&fbase);
-                    if fdi2 >= 0 {
-                        subDecl = penv.table.decls.valueRefAt(fdi2);
-                        if (isParam && includeI64 && size(&(*subDecl).structFields) <= 12 && structHasAnyBoundedIntField(penv, subDecl, depth - 1)) || structHasBoundedIntField(subDecl) {
-                            floc = 0 - 1;
-                            if useProjEnv {
-                                idx = entryAt(projEnv, &f.name);
-                                if idx >= 0 && idx < size(projEnv) {
-                                    loc = integerAt(&get(projEnv, idx).value, 1);
-                                    if loc is Option::Some { floc = (loc as Option::Some).value; };
-                                };
-                            };
-                            if floc < 0 {
-                                frId = internSymbol(ValidatorSymbol::Field { name: f.name.asStr() }, &mut st);
-                                fAlloc = freshLocal(st);
-                                floc = fAlloc.id;
-                                st = fAlloc.state;
-                                steps.push(applySymStep(floc, frId, [localRef(local)]));
-                            };
-                            sub = assumeStructIntFieldFacts(penv, subDecl, floc, projEnv, false, isParam, depth - 1, steps, st);
-                            if !sub.ok { return sub; };
-                            steps = sub.steps;
-                            st = sub.state;
-                        };
-                    };
-                };
-            };
-        };
+    includeI64 = nF <= 12;
+    fi = 0;
+    while fi < nF
+        [{
+            affirm fi >= 0;
+            affirm fi <= nF;
+            affirm nF = size(decl.structFields);
+            affirm n0 = size(stepsIn);
+            affirm origSteps === stepsIn;
+            affirm size(steps) >= n0;
+            affirm forall i in 0..n0: get(steps, i) === get(stepsIn, i);
+            affirm forall j in n0..size(steps): isZeroArgCtorApply(get(steps, j)) === false;
+        }] ~ {
+        f = &get((*decl).structFields, fi);
+        ghost preF = ghostSnapSteps(&steps);
+        fRes = assumeOneStructIntField(penv, f, includeI64, local, projEnv, useProjEnv, isParam, depth, steps, st);
+        if !fRes.ok { return fRes; };
+        steps = fRes.steps;
+        st = fRes.state;
+        ghost dF = lemmaPrefixTransNoZero(&origSteps, &preF, &steps, n0);
+        fi = fi + 1;
     };
     return StepsResult { ok: true, steps: steps, state: st };
+};
+
+fn appendNonEmptyCtorEqSteps(
+    steps: List<EncStep>,
+    baseLen: Int,
+    nFields: Int,
+    local: Int,
+    ctorStep: EncStep,
+    eqStep: EncStep
+) -> List<EncStep>
+    [{
+        affirm baseLen >= 0;
+        affirm nFields > 0;
+        affirm size(steps) = baseLen + nFields;
+        affirm forall j in baseLen..(baseLen + nFields): isZeroArgCtorApply(get(steps, j)) === false;
+        affirm ctorStep.step is ExecutionStep::ApplyFresh;
+        affirm size((ctorStep.step as ExecutionStep::ApplyFresh).arguments) = nFields;
+        affirm eqStep.step is ExecutionStep::Assume;
+        affirm (eqStep.step as ExecutionStep::Assume).relation === ValidatorRelation::Equal;
+        affirm (eqStep.step as ExecutionStep::Assume).left === localRef(local);
+    }]
+    [{
+        affirm size(return) = baseLen + nFields + 2;
+        affirm hasNoZeroArgCtorInRange(return, baseLen, size(return)) === true;
+        affirm isAssumeEqLocalStep(get(return, size(return) - 1), local) === true;
+    }]
+{
+    ghost prevSteps = ghostSnapSteps(&steps);
+    out = steps;
+    out.push(ctorStep);
+    out.push(eqStep);
+    affirm isZeroArgCtorApply(ctorStep) === false;
+    affirm isZeroArgCtorApply(eqStep) === false;
+    affirm isAssumeEqLocalStep(eqStep, local) === true;
+    ghost dNoZero = lemmaExtendNoZeroArgCtor2(&prevSteps, &out, baseLen, baseLen + nFields);
+    return out;
+};
+
+fn finishNonEmptyStructCtorFacts(
+    penv: &ProgramEnv,
+    decl: &TypeDeclInfo,
+    clauses: &List<Int>,
+    local: Int,
+    isParam: Bool,
+    baseLen: Int,
+    nFields: Int,
+    projSteps: List<EncStep>,
+    projEnv: List<EnvEntry>,
+    ctorStep: EncStep,
+    eqStep: EncStep,
+    extra: List<AstNode>,
+    stIn: BuildState
+) -> TypedSteps
+    [{
+        affirm baseLen >= 0;
+        affirm nFields > 0;
+        affirm nFields = size(decl.structFields);
+        affirm size(projSteps) = baseLen + nFields;
+        affirm forall j in baseLen..(baseLen + nFields): isZeroArgCtorApply(get(projSteps, j)) === false;
+        affirm ctorStep.step is ExecutionStep::ApplyFresh;
+        affirm size((ctorStep.step as ExecutionStep::ApplyFresh).arguments) = nFields;
+        affirm eqStep.step is ExecutionStep::Assume;
+        affirm (eqStep.step as ExecutionStep::Assume).relation === ValidatorRelation::Equal;
+        affirm (eqStep.step as ExecutionStep::Assume).left === localRef(local);
+    }]
+    [{
+        affirm return.ok === true
+            => size(clauses) = 0
+            => size(return.steps) >= baseLen + nFields + 2;
+        affirm return.ok === true
+            => size(clauses) = 0
+            => hasNoZeroArgCtorInRange(return.steps, baseLen, size(return.steps)) === true;
+        affirm return.ok === true
+            => size(clauses) = 0
+            => isAssumeEqLocalStep(get(return.steps, baseLen + nFields + 1), local) === true;
+    }] ~ {
+    steps1 = appendNonEmptyCtorEqSteps(projSteps, baseLen, nFields, local, ctorStep, eqStep);
+    ghost preInt = ghostSnapSteps(&steps1);
+    fieldIntRes = assumeStructIntFieldFacts(penv, decl, local, &projEnv, true, isParam, structIntBoundsDepth(), steps1, stIn);
+    if !fieldIntRes.ok { return TypedSteps { ok: false, extra: extra, steps: [], state: fieldIntRes.state }; };
+    steps = fieldIntRes.steps;
+    st = fieldIntRes.state;
+    ghost dExt = lemmaExtendNoZeroArgCtorSuffix(&preInt, &steps, baseLen, local);
+    if size(clauses) = 0 {
+        return TypedSteps { ok: true, extra: extra, steps: steps, state: st };
+    };
+    rs = contractSteps(penv, true, clauses, RuleState { ok: true, extra: extra, steps: steps, state: st, env: invariantSplitEnv(penv, projEnv), nextLocal: 0 });
+    return TypedSteps { ok: rs.ok, extra: rs.extra, steps: rs.steps, state: rs.state };
+};
+
+fn emitStructCtorFacts(
+    penv: &ProgramEnv,
+    inst: &String,
+    clauses: &List<Int>,
+    decl: &TypeDeclInfo,
+    local: Int,
+    isParam: Bool,
+    acc: TypedSteps
+) -> TypedSteps
+    [{}]
+    [{
+        affirm return.ok === true
+            => size(clauses) = 0
+            => size(return.steps) >= size(acc.steps) + size(decl.structFields) + 2;
+        affirm return.ok === true
+            => size(decl.structFields) > 0
+            => size(clauses) = 0
+            => hasNoZeroArgCtorInRange(return.steps, size(acc.steps), size(return.steps)) === true;
+        affirm return.ok === true
+            => size(clauses) = 0
+            => isAssumeEqLocalStep(get(return.steps, size(acc.steps) + size(decl.structFields) + 1), local) === true;
+    }] ~ {
+    nFields = size(&decl.structFields);
+    baseLen = size(&acc.steps);
+    proj = StructProjAcc { steps: acc.steps, env: [], fieldIds: [], fieldLocals: [], state: acc.state };
+    fi = 0;
+    while fi < nFields
+        [{
+            affirm fi >= 0;
+            affirm fi <= nFields;
+            affirm nFields = size(decl.structFields);
+            affirm size(proj.steps) = baseLen + fi;
+            affirm size(proj.fieldIds) = fi;
+            affirm size(proj.fieldLocals) = fi;
+            affirm forall j in baseLen..(baseLen + fi): isZeroArgCtorApply(get(proj.steps, j)) === false;
+        }] ~ {
+        fItem = &get(decl.structFields, fi);
+        proj = projectStructField(local, &(*fItem).name, proj);
+        fi = fi + 1;
+    };
+    StructProjAcc { steps: projSteps, env: projEnv, fieldIds: projFieldIds, fieldLocals: projFieldLocals, state: stProj } = proj;
+    ctorId = internSymbol(ValidatorSymbol::Ctor { name: inst.asStr() }, &mut stProj);
+    alloc = freshLocal(stProj);
+    clocal = alloc.id;
+    argRefs = localRefList(&projFieldLocals);
+    ctorStep = applySymStep(clocal, ctorId, argRefs);
+    eqStep = assumeStepRel(ValidatorRelation::Equal, localRef(local), localRef(clocal));
+    added = buildCtorFieldIds(ctorId, &projFieldIds);
+    st = alloc.state;
+    nextCtorFields = prependCtorFields(&added, &st.ctorFields);
+    dCf = mem::replace(&mut st.ctorFields, nextCtorFields);
+    if nFields > 0 {
+        return finishNonEmptyStructCtorFacts(penv, decl, clauses, local, isParam, baseLen, nFields, projSteps, projEnv, ctorStep, eqStep, acc.extra, st);
+    };
+    steps0 = projSteps;
+    steps0.push(ctorStep);
+    steps0.push(eqStep);
+    if size(clauses) = 0 {
+        affirm isAssumeEqLocalStep(eqStep, local) === true;
+        return TypedSteps { ok: true, extra: acc.extra, steps: steps0, state: st };
+    };
+    rs0 = contractSteps(penv, true, clauses, RuleState { ok: true, extra: acc.extra, steps: steps0, state: st, env: invariantSplitEnv(penv, projEnv), nextLocal: 0 });
+    return TypedSteps { ok: rs0.ok, extra: rs0.extra, steps: rs0.steps, state: rs0.state };
+};
+
+fn structTypeFactsForDeclWithBase(
+    penv: &ProgramEnv,
+    inst: &String,
+    bnW: &String,
+    clauses: &List<Int>,
+    decl: &TypeDeclInfo,
+    local: Int,
+    isParam: Bool,
+    acc: TypedSteps
+) -> TypedSteps
+    [{}]
+    [{
+        affirm decl.isStruct === false => size(clauses) = 0 => return.steps === acc.steps;
+        affirm decl.isStruct === false => size(clauses) > 0 => return.ok === false;
+        affirm decl.isStruct === true
+            => size(decl.structFields) = 0
+            => isOpaqueZeroFieldBase(penv.storage, penv.table, inst, bnW) === true
+            => size(clauses) = 0
+            => return.steps === acc.steps;
+        affirm return.ok === true
+            => decl.isStruct === true
+            => size(decl.structFields) > 0
+            => size(clauses) = 0
+            => size(return.steps) >= size(acc.steps) + size(decl.structFields) + 2;
+        affirm return.ok === true
+            => decl.isStruct === true
+            => size(decl.structFields) > 0
+            => size(clauses) = 0
+            => hasNoZeroArgCtorInRange(return.steps, size(acc.steps), size(return.steps)) === true;
+        affirm return.ok === true
+            => decl.isStruct === true
+            => size(decl.structFields) > 0
+            => size(clauses) = 0
+            => isAssumeEqLocalStep(get(return.steps, size(acc.steps) + size(decl.structFields) + 1), local) === true;
+    }] ~ {
+    if !decl.isStruct {
+        if size(clauses) = 0 { return acc; };
+        acc.ok = false;
+        return acc;
+    };
+    if size(&decl.structFields) = 0 {
+        if !canEmitZeroFieldSingleton(&penv.storage, &penv.table, decl, inst, bnW) {
+            if size(clauses) = 0 {
+                return acc;
+            };
+            rsOpaque = contractSteps(penv, true, clauses, RuleState { ok: true, extra: acc.extra, steps: acc.steps, state: acc.state, env: invariantSplitEnv(penv, []), nextLocal: 0 });
+            return TypedSteps { ok: rsOpaque.ok, extra: rsOpaque.extra, steps: rsOpaque.steps, state: rsOpaque.state };
+        };
+        return emitStructCtorFacts(penv, inst, clauses, decl, local, isParam, acc);
+    };
+    return emitStructCtorFacts(penv, inst, clauses, decl, local, isParam, acc);
 };
 fn structTypeFactsForDecl(
     penv: &ProgramEnv,
@@ -482,60 +1025,8 @@ fn structTypeFactsForDecl(
     isParam: Bool,
     acc: TypedSteps
 ) -> TypedSteps ~ {
-    if !decl.isStruct {
-        if size(clauses) = 0 { return acc; };
-        acc.ok = false;
-        return acc;
-    };
-    // Zero-field opaque ghost witness structs (SharedWitness, ExclusiveWitness, OwnedWitness, CellPerm, RawCell)
-    // carry hidden logical state queried by uninterpreted accessors (witnessAddr/Table/Type/State, cellPerm*).
-    // Never emit `assume(local = Ctor())` on them or distinct witnesses collapse into one singleton!
-    if size(&decl.structFields) = 0 {
-        bnW = baseNameOf(inst);
-        stW = &penv.storage;
-        isOpaqueW = (size(&(*stW).dynNames.sharedWitness.bytes) > 0 && bnW = (*stW).dynNames.sharedWitness)
-            || (size(&(*stW).dynNames.exclusiveWitness.bytes) > 0 && bnW = (*stW).dynNames.exclusiveWitness)
-            || (size(&(*stW).dynNames.ownedWitness.bytes) > 0 && bnW = (*stW).dynNames.ownedWitness)
-            || (size(&(*stW).cellPermName.bytes) > 0 && bnW = (*stW).cellPermName)
-            || (size(&(*stW).rawCellName.bytes) > 0 && bnW = (*stW).rawCellName);
-        if isOpaqueW && size(clauses) = 0 {
-            return acc;
-        };
-    };
-    proj = StructProjAcc { steps: acc.steps, env: [], fieldIds: [], state: acc.state };
-    for f in &decl.structFields {
-        proj = projectStructField(local, &f.name, proj);
-    };
-    stProj = proj.state;
-    ctorId = internSymbol(ValidatorSymbol::Ctor { name: inst.asStr() }, &mut stProj);
-    alloc = freshLocal(stProj);
-    clocal = alloc.id;
-    argRefs = [];
-    for f in &decl.structFields {
-        idx = entryAt(&proj.env, &f.name);
-        if idx >= 0 && idx < size(&proj.env) {
-            loc = integerAt(&get(proj.env, idx).value, 1);
-            if loc is Option::Some { argRefs.push(localRef((loc as Option::Some).value)); };
-        };
-    };
-    proj.steps.push(applySymStep(clocal, ctorId, argRefs)); p4t4 = mem::replace(&mut proj.steps, []); steps = p4t4;
-    steps.push(assumeStep(0, localRef(local), localRef(clocal)));
-    added = [];
-    for i in 0..size(&proj.fieldIds) {
-        added.push(CtorFieldId { ctor: ctorId, field: get(&proj.fieldIds, i), index: i });
-    };
-    st = alloc.state;
-    nextCtorFields = prependCtorFields(&added, &st.ctorFields);
-    dCf = mem::replace(&mut st.ctorFields, nextCtorFields);
-    fieldIntRes = assumeStructIntFieldFacts(penv, decl, local, &proj.env, true, isParam, structIntBoundsDepth(), steps, st);
-    if !fieldIntRes.ok { return TypedSteps { ok: false, extra: acc.extra, steps: [], state: fieldIntRes.state }; };
-    steps = fieldIntRes.steps;
-    st = fieldIntRes.state;
-    if size(clauses) = 0 {
-        return TypedSteps { ok: true, extra: acc.extra, steps: steps, state: st };
-    };
-    rs = contractSteps(penv, true, clauses, RuleState { ok: true, extra: acc.extra, steps: steps, state: st, env: invariantSplitEnv(penv, proj.env), nextLocal: 0 });
-    return TypedSteps { ok: rs.ok, extra: rs.extra, steps: rs.steps, state: rs.state };
+    bnW = baseNameOf(inst);
+    return structTypeFactsForDeclWithBase(penv, inst, &bnW, clauses, decl, local, isParam, acc);
 };
 fn structTypeFacts(
     penv: &ProgramEnv,
@@ -584,6 +1075,7 @@ fn addElementInvariant(
         steps: [applyBuiltinStep(elemLocal, ValidatorBuiltin::Get, [localRef(listLocal), localRef(marker)])],
         env: [],
         fieldIds: [],
+        fieldLocals: [],
         state: eAlloc.state
     };
     for f in &decl.structFields {
@@ -647,13 +1139,43 @@ fn typeIntKindBounded(ty: &List<Token>) -> Option<IntKind> ~ {
     if t0.quoted { return Option::None; };
     return intKindFromWire(&t0.text);
 };
+fn tokIsWord<'a>(ts: &List<Token>, i: Int, w: Str<'a>) -> Bool
+    [{}]
+    [{
+        affirm return === true => i >= 0;
+        affirm return === true => i < size(ts);
+        affirm return === true => get(ts, i).quoted === false;
+        affirm return === true => String::eqStr(get(ts, i).text, w) === true;
+    }]
+{
+    if i < 0 || i >= size(ts) { return false; };
+    t = &get(*ts, i);
+    if (*t).quoted { return false; };
+    return (*t).text.eqStr(w);
+};
+fn isOwnershipBearingPrimitiveTag(ty: &List<Token>) -> Bool
+    [{}]
+    [{
+        affirm tokIsWord(ty, 0, "block") === true => return === true;
+        affirm tokIsWord(ty, 0, "blockr") === true => return === true;
+        affirm tokIsWord(ty, 0, "addr") === true => return === true;
+    }]
+{
+    if tokIsWord(ty, 0, "block") { return true; };
+    if tokIsWord(ty, 0, "blockr") { return true; };
+    if tokIsWord(ty, 0, "addr") { return true; };
+    return false;
+};
 fn typeFacts(
     penv: &ProgramEnv,
     fnInfo: &FnInfo,
     local: Int,
     ty: &List<Token>,
     acc: TypedSteps
-) -> TypedSteps ~ {
+) -> TypedSteps
+    [{}]
+    [{ affirm isOwnershipBearingPrimitiveTag(ty) === true => return.steps === acc.steps; }] ~ {
+    if isOwnershipBearingPrimitiveTag(ty) { return acc; };
     bk = typeIntKindBounded(ty);
     if bk is Option::Some {
         k = (bk as Option::Some).value;
@@ -719,36 +1241,56 @@ fn typeFacts(
     };
     return acc;
 };
-fn tupleTypeFacts(ty: &List<Token>, local: Int, acc: TypedSteps) -> TypedSteps ~ {
-    n = numberAt(ty, 1);
+fn tupleTypeFactsWithArity(n: Int, local: Int, acc: TypedSteps) -> TypedSteps
+    [{}]
+    [{
+        affirm n < 0 => return.steps === acc.steps;
+        affirm n >= 0 => return.ok === true;
+        affirm n >= 0 => size(return.steps) = size(acc.steps) + n + 2;
+        affirm n > 0
+            => hasNoZeroArgCtorInRange(return.steps, size(acc.steps), size(return.steps)) === true;
+        affirm n >= 0
+            => isAssumeEqLocalStep(get(return.steps, size(return.steps) - 1), local) === true;
+    }] ~ {
     if n < 0 { return acc; };
-    proj = StructProjAcc { steps: acc.steps, env: [], fieldIds: [], state: acc.state };
-    for i in 0..n {
-        proj = projectStructField(local, String::fromInt(i), proj);
+    baseLen = size(&acc.steps);
+    proj = StructProjAcc { steps: acc.steps, env: [], fieldIds: [], fieldLocals: [], state: acc.state };
+    ti = 0;
+    while ti < n
+        [{
+            affirm ti >= 0;
+            affirm ti <= n;
+            affirm size(proj.steps) = baseLen + ti;
+            affirm size(proj.fieldIds) = ti;
+            affirm size(proj.fieldLocals) = ti;
+            affirm forall j in baseLen..(baseLen + ti): isZeroArgCtorApply(get(proj.steps, j)) === false;
+        }] ~ {
+        proj = projectStructField(local, String::fromInt(ti), proj);
+        ti = ti + 1;
     };
-    stProj = proj.state;
+    StructProjAcc { steps: projSteps, env: unusedEnv, fieldIds: projFieldIds, fieldLocals: projFieldLocals, state: stProj } = proj;
     ctorId = internSymbol(ValidatorSymbol::TupleCtor { arity: n }, &mut stProj);
     alloc = freshLocal(stProj);
     clocal = alloc.id;
-    argRefs = [];
-    for i in 0..n {
-        fname = String::fromInt(i);
-        idx = entryAt(&proj.env, &fname);
-        if idx >= 0 && idx < size(&proj.env) {
-            loc = integerAt(&get(proj.env, idx).value, 1);
-            if loc is Option::Some { argRefs.push(localRef((loc as Option::Some).value)); };
-        };
-    };
-    proj.steps.push(applySymStep(clocal, ctorId, argRefs)); p4t = mem::replace(&mut proj.steps, []); steps = p4t;
-    steps.push(assumeStep(0, localRef(local), localRef(clocal)));
-    added = [];
-    for i in 0..size(&proj.fieldIds) {
-        added.push(CtorFieldId { ctor: ctorId, field: get(&proj.fieldIds, i), index: i });
-    };
+    argRefs = localRefList(&projFieldLocals);
+    ctorStep = applySymStep(clocal, ctorId, argRefs);
+    eqStep = assumeStepRel(ValidatorRelation::Equal, localRef(local), localRef(clocal));
+    added = buildCtorFieldIds(ctorId, &projFieldIds);
     st = alloc.state;
     nextCfs = prependCtorFields(&added, &st.ctorFields);
     dCf = mem::replace(&mut st.ctorFields, nextCfs);
-    return TypedSteps { ok: true, extra: acc.extra, steps: steps, state: st };
+    if n > 0 {
+        steps = appendNonEmptyCtorEqSteps(projSteps, baseLen, n, local, ctorStep, eqStep);
+        return TypedSteps { ok: true, extra: acc.extra, steps: steps, state: st };
+    };
+    steps0 = projSteps;
+    steps0.push(ctorStep);
+    steps0.push(eqStep);
+    affirm isAssumeEqLocalStep(eqStep, local) === true;
+    return TypedSteps { ok: true, extra: acc.extra, steps: steps0, state: st };
+};
+fn tupleTypeFacts(ty: &List<Token>, local: Int, acc: TypedSteps) -> TypedSteps ~ {
+    return tupleTypeFactsWithArity(numberAt(ty, 1), local, acc);
 };
 fn localIsOpaque(fnInfo: &FnInfo, local: Int) -> Bool ~ {
     for l in &fnInfo.meta.opaqueLocals {
@@ -789,8 +1331,161 @@ fn lastSteps(dest: Int, sequence: ValueRef, state: BuildState) -> StepsResult ~ 
 struct MakeDataField { pub name: String, pub op: List<Token> };
 impl Clone for MakeDataField { };
 
+fn makeDataFieldOccursBefore(fields: &List<MakeDataField>, limit: Int, target: &String) -> Bool
+    [{ affirm limit >= 0; affirm limit <= size(fields); }]
+    [{ affirm forall k in 0..limit: return === false => get(fields, k).name !== *target; }]
+{
+    i = 0;
+    while i < limit
+        [{
+            affirm i >= 0;
+            affirm i <= limit;
+            affirm limit <= size(fields);
+            affirm forall k in 0..i: get(fields, k).name !== *target;
+        }]
+        shrinks limit - i
+    {
+        if get(fields, i).name = *target { return true; };
+        i = i + 1;
+    };
+    return false;
+};
+
+fn hasDistinctMakeDataFields(fields: &List<MakeDataField>) -> Bool
+    [{}]
+    [{
+        affirm forall i in 0..size(fields): return === true
+            => makeDataFieldOccursBefore(fields, i, get(fields, i).name) === false;
+    }]
+{
+    n = size(fields);
+    i = 0;
+    while i < n
+        [{
+            affirm i >= 0;
+            affirm i <= n;
+            affirm n = size(fields);
+            affirm forall k in 0..i: makeDataFieldOccursBefore(fields, k, get(fields, k).name) === false;
+        }]
+        shrinks n - i
+    {
+        fCur = &get(*fields, i);
+        if makeDataFieldOccursBefore(fields, i, &(*fCur).name) { return false; };
+        i = i + 1;
+    };
+    return true;
+};
+
+fn fieldSpecsMatchMakeData(declFields: &List<FieldSpec>, parsedFields: &List<MakeDataField>) -> Bool
+    [{}]
+    [{
+        affirm return === true => size(parsedFields) = size(declFields);
+        affirm forall i in 0..size(declFields): return === true
+            => get(parsedFields, i).name === get(declFields, i).name;
+    }]
+{
+    n = size(declFields);
+    if size(parsedFields) != n { return false; };
+    i = 0;
+    while i < n
+        [{
+            affirm i >= 0;
+            affirm i <= n;
+            affirm n = size(declFields);
+            affirm size(parsedFields) = n;
+            affirm forall k in 0..i: get(parsedFields, k).name === get(declFields, k).name;
+        }]
+        shrinks n - i
+    {
+        if get(*parsedFields, i).name != get(*declFields, i).name { return false; };
+        i = i + 1;
+    };
+    return true;
+};
+
+fn variantFieldNamesMatchMakeData(declNames: &List<String>, parsedFields: &List<MakeDataField>) -> Bool
+    [{}]
+    [{
+        affirm return === true => size(parsedFields) = size(declNames);
+        affirm forall i in 0..size(declNames): return === true
+            => get(parsedFields, i).name === get(declNames, i);
+    }]
+{
+    n = size(declNames);
+    if size(parsedFields) != n { return false; };
+    i = 0;
+    while i < n
+        [{
+            affirm i >= 0;
+            affirm i <= n;
+            affirm n = size(declNames);
+            affirm size(parsedFields) = n;
+            affirm forall k in 0..i: get(parsedFields, k).name === get(declNames, k);
+        }]
+        shrinks n - i
+    {
+        if get(*parsedFields, i).name != get(*declNames, i) { return false; };
+        i = i + 1;
+    };
+    return true;
+};
+
+fn makeDataFieldsMatchDecl(penv: &ProgramEnv, ctorName: &String, parsedFields: &List<MakeDataField>) -> Bool ~ {
+    if !isEnumVariantName(ctorName) {
+        di = penv.table.decls.lookupIndex(ctorName);
+        if di >= 0 {
+            decl = penv.table.decls.valueRefAt(di);
+            if !(*decl).isStruct { return false; };
+            return fieldSpecsMatchMakeData(&(*decl).structFields, parsedFields);
+        };
+        base = baseNameOf(ctorName);
+        bi = penv.table.decls.lookupIndex(&base);
+        if bi >= 0 {
+            decl = penv.table.decls.valueRefAt(bi);
+            if !(*decl).isStruct { return false; };
+            return fieldSpecsMatchMakeData(&(*decl).structFields, parsedFields);
+        };
+        return true;
+    };
+    fam = variantFamily(ctorName);
+    canonTarget = canonicalVariantName(ctorName);
+    fi = penv.table.decls.lookupIndex(&fam);
+    if fi >= 0 {
+        decl = penv.table.decls.valueRefAt(fi);
+        if (*decl).isStruct { return false; };
+        for vi in 0..size(&(*decl).enumVariants) {
+            if vi < size(&(*decl).enumVariants) {
+                v = &get((*decl).enumVariants, vi);
+                vFull = if isEnumVariantName(&(*v).name) { clone((*v).name) } else { clone(fam).concatStr("::").concat(&(*v).name) };
+                if canonicalVariantName(&vFull) = canonTarget {
+                    return fieldSpecsMatchMakeData(&(*v).fields, parsedFields);
+                };
+            };
+        };
+        return false;
+    };
+    canonFam = canonicalVariantFamily(ctorName);
+    bIdx = penv.table.baseEnumDecls.lookupIndex(&canonFam);
+    if bIdx >= 0 {
+        baseVars = penv.table.baseEnumDecls.valueRefAt(bIdx);
+        for bi in 0..size(*baseVars) {
+            if bi < size(*baseVars) {
+                bv = &get(*baseVars, bi);
+                vFull = if isEnumVariantName(&(*bv).name) { clone((*bv).name) } else { clone(fam).concatStr("::").concat(&(*bv).name) };
+                if canonicalVariantName(&vFull) = canonTarget {
+                    return variantFieldNamesMatchMakeData(&(*bv).fields, parsedFields);
+                };
+            };
+        };
+        return false;
+    };
+    return true;
+};
+
 struct ParsedMakeData { pub ok: Bool, pub name: String, pub fields: List<MakeDataField> };
-fn parseMakeDataRow(row: &List<Token>) -> ParsedMakeData ~ {
+fn parseMakeDataRow(row: &List<Token>) -> ParsedMakeData
+    [{}]
+    [{ affirm return.ok === true => hasDistinctMakeDataFields(return.fields) === true; }] ~ {
     bad = ParsedMakeData { ok: false, name: String::new(), fields: [] };
     if !quotedAt(row, 3) { return bad; };
     cname = textAt(row, 3);
@@ -809,6 +1504,7 @@ fn parseMakeDataRow(row: &List<Token>) -> ParsedMakeData ~ {
         };
     };
     if at != size(row) { return bad; };
+    if !hasDistinctMakeDataFields(&fields) { return bad; };
     return ParsedMakeData { ok: true, name: cname, fields: fields };
 };
 fn bindEnvEntry(env: List<EnvEntry>, name: String, op: List<Token>) -> List<EnvEntry> ~ {
@@ -820,13 +1516,13 @@ fn bindEnvEntry(env: List<EnvEntry>, name: String, op: List<Token>) -> List<EnvE
 };
 
 struct MakeDataSnapAcc { pub ok: Bool, pub names: List<String>, pub refs: List<ValueRef>, pub steps: List<EncStep>, pub state: BuildState };
-fn snapshotMakeDataField(field: &MakeDataField, acc: MakeDataSnapAcc) -> MakeDataSnapAcc ~ {
+fn snapshotMakeDataField(penv: &ProgramEnv, field: &MakeDataField, acc: MakeDataSnapAcc) -> MakeDataSnapAcc ~ {
     if !acc.ok { return acc; };
     accNames = acc.names;
     accRefs = acc.refs;
     accSteps = acc.steps;
     accState = acc.state;
-    val = operandAt(&field.op, 0, size(&field.op), accState);
+    val = operandAtIn(&penv.storage, &penv.table, &field.op, 0, size(&field.op), accState);
     if !val.ok { return MakeDataSnapAcc { ok: false, names: accNames, refs: accRefs, steps: accSteps, state: val.state }; };
     alloc = freshLocal(val.state);
     local = alloc.id;
@@ -842,15 +1538,34 @@ fn snapshotMakeDataField(field: &MakeDataField, acc: MakeDataSnapAcc) -> MakeDat
 };
 
 struct MakeDataProjAcc { pub steps: List<EncStep>, pub ctorFields: List<CtorFieldId>, pub state: BuildState };
-fn projectMakeDataField(dest: Int, ctorId: Int, field: &String, origRef: ValueRef, index: Int, acc: MakeDataProjAcc) -> MakeDataProjAcc ~ {
-    stAcc = acc.state;
+fn projectMakeDataField(dest: Int, ctorId: Int, field: &String, origRef: ValueRef, index: Int, acc: MakeDataProjAcc) -> MakeDataProjAcc
+    [{}]
+    [{
+        affirm size(return.steps) = size(acc.steps) + 2;
+        affirm forall i in 0..size(acc.steps): get(return.steps, i) === get(acc.steps, i);
+        affirm get(return.steps, size(acc.steps)).step is ExecutionStep::ApplyFresh;
+        affirm size((get(return.steps, size(acc.steps)).step as ExecutionStep::ApplyFresh).arguments)
+            = 1;
+        affirm get(return.steps, size(acc.steps) + 1).step is ExecutionStep::Assume;
+        affirm (get(return.steps, size(acc.steps) + 1).step as ExecutionStep::Assume).relation === ValidatorRelation::Equal;
+        affirm (get(return.steps, size(acc.steps) + 1).step as ExecutionStep::Assume).right === origRef;
+        affirm size(return.ctorFields) = size(acc.ctorFields) + 1;
+        affirm forall i in 0..size(acc.ctorFields): get(return.ctorFields, i) === get(acc.ctorFields, i);
+        affirm get(return.ctorFields, size(acc.ctorFields)).ctor = ctorId;
+        affirm get(return.ctorFields, size(acc.ctorFields)).index = index;
+    }] ~ {
+    MakeDataProjAcc { steps: steps, ctorFields: cfs, state: stAcc } = acc;
+    n0 = size(&steps);
     fnId = internSymbol(ValidatorSymbol::Field { name: field.asStr() }, &mut stAcc);
     alloc = freshLocal(stAcc);
     local = alloc.id;
     readStep = applySymStep(local, fnId, [localRef(dest)]);
-    known = assumeStep(0, localRef(local), origRef);
-    acc.steps.push(readStep); acc.steps.push(known); p4t10 = mem::replace(&mut acc.steps, []); steps = p4t10;
-    cfs = acc.ctorFields; cfs.push(CtorFieldId { ctor: ctorId, field: fnId, index: index });
+    known = assumeStepRel(ValidatorRelation::Equal, localRef(local), origRef);
+    steps.push(readStep);
+    steps.push(known);
+    affirm get(steps, n0) === readStep;
+    affirm get(steps, n0 + 1) === known;
+    cfs.push(CtorFieldId { ctor: ctorId, field: fnId, index: index });
     return MakeDataProjAcc { steps: steps, ctorFields: cfs, state: alloc.state };
 };
 
@@ -883,8 +1598,14 @@ fn encodeMakeDataInvariants(
     tagged = tagStepsContext(rs.state.keepNotes, rs.steps, startLen, &ctxText);
     return TypedSteps { ok: rs.ok, extra: rs.extra, steps: tagged, state: rs.state };
 };
-fn maybeAssumeMakeDataVariant(name: &String, dest: Int, steps: List<EncStep>, state: BuildState) -> StepsResult ~ {
-    if !firstColonIsDouble(name) {
+fn maybeAssumeMakeDataVariant(name: &String, dest: Int, steps: List<EncStep>, state: BuildState) -> StepsResult
+    [{}]
+    [{
+        affirm return.ok === true => size(return.steps) >= size(steps);
+        affirm forall i in 0..size(steps): return.ok === true
+            => get(return.steps, i) === get(steps, i);
+    }] ~ {
+    if !isEnumVariantName(name) {
         return StepsResult { ok: true, steps: steps, state: state };
     };
     st = state;
@@ -894,9 +1615,9 @@ fn maybeAssumeMakeDataVariant(name: &String, dest: Int, steps: List<EncStep>, st
     varId = internSymbol(ValidatorSymbol::Variant { name: varName.asStr() }, &mut st);
     vpred = assumeVariantPredSteps(name, localRef(dest), true, st);
     if !vpred.ok { return StepsResult { ok: false, steps: steps, state: vpred.state }; };
-    nextSteps = steps;
-    nextSteps.push(encStep(ExecutionStep::AssumeVariant { object: localRef(dest), family: famId, constructor: varId, matches: true }));
-    for ps in &vpred.steps { nextSteps.push(clone(ps)); };
+    added = [encStep(ExecutionStep::AssumeVariant { object: localRef(dest), family: famId, constructor: varId, matches: true })];
+    added = appendSteps(added, &vpred.steps);
+    nextSteps = appendSteps(steps, &added);
     return StepsResult { ok: true, steps: nextSteps, state: vpred.state };
 };
 fn encodeMakeData(
@@ -908,6 +1629,9 @@ fn encodeMakeData(
 ) -> CompositeStmtResult ~ {
     parsed = parseMakeDataRow(row);
     if !parsed.ok { return CompositeStmtResult { handled: true, ok: false, extra: acc.extra, steps: acc.steps, state: acc.state }; };
+    if !makeDataFieldsMatchDecl(penv, &parsed.name, &parsed.fields) {
+        return CompositeStmtResult { handled: true, ok: false, extra: acc.extra, steps: acc.steps, state: acc.state };
+    };
     base = baseNameOf(&parsed.name);
     clauses = lookupInvariantClauses(penv, &parsed.name, &base);
     cur = encodeMakeDataInvariants(penv, &parsed.name, &clauses, &parsed.fields, acc);
@@ -917,20 +1641,41 @@ fn encodeMakeData(
     curState = cur.state;
     snaps = MakeDataSnapAcc { ok: true, names: [], refs: [], steps: [], state: curState };
     for f in &parsed.fields {
-        snaps = snapshotMakeDataField(f, snaps);
+        snaps = snapshotMakeDataField(penv, f, snaps);
     };
     if !snaps.ok { return CompositeStmtResult { handled: true, ok: false, extra: curExtra, steps: curSteps, state: snaps.state }; };
     snapNames = snaps.names;
     snapRefs = snaps.refs;
     snapSteps = snaps.steps;
     snapState = snaps.state;
+    if size(&snapRefs) = 0 && isOpaqueZeroFieldCtorName(&penv.storage, &penv.table, &parsed.name) {
+        steps = appendSteps(curSteps, &snapSteps);
+        steps.push(havocStep(dest));
+        varStep0 = maybeAssumeMakeDataVariant(&parsed.name, dest, steps, snapState);
+        if !varStep0.ok { return badComposite(curExtra, varStep0.state); };
+        return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: curExtra, steps: varStep0.steps, state: varStep0.state });
+    };
     ctorId = internSymbol(ValidatorSymbol::Ctor { name: parsed.name.asStr() }, &mut snapState);
     create = applySymStep(dest, ctorId, clone(snapRefs));
     proj = MakeDataProjAcc { steps: [], ctorFields: [], state: snapState };
-    for i in 0..size(&snapNames) {
-        if i < size(&snapRefs) {
-            proj = projectMakeDataField(dest, ctorId, get(&snapNames, i), clone(get(&snapRefs, i)), i, proj);
+    nSnap = size(&snapNames);
+    pi = 0;
+    while pi < nSnap
+        [{
+            affirm pi >= 0;
+            affirm pi <= nSnap;
+            affirm nSnap = size(snapNames);
+            affirm size(proj.steps) = 2 * pi;
+            affirm size(proj.ctorFields) = pi;
+            affirm forall k in 0..pi: get(proj.ctorFields, k).ctor = ctorId;
+            affirm forall k in 0..pi: get(proj.ctorFields, k).index = k;
+        }] ~ {
+        if pi < size(&snapRefs) {
+            proj = projectMakeDataField(dest, ctorId, get(&snapNames, pi), clone(get(&snapRefs, pi)), pi, proj);
+        } else {
+            return badComposite(curExtra, proj.state);
         };
+        pi = pi + 1;
     };
     projSteps = proj.steps;
     projCtorFields = proj.ctorFields;
@@ -1170,6 +1915,16 @@ fn narrowedInputFacts(info: &FnInfo, param: Int, acc: TypedSteps) -> TypedSteps 
     return TypedSteps { ok: true, extra: acc.extra, steps: steps, state: fact.state };
 };
 
+fn isSoleDeclaredVariant(table: &TypeTable, owner: &String) -> Bool ~ {
+    family = variantFamily(owner);
+    fi = table.decls.lookupIndex(&family);
+    if fi < 0 { return false; };
+    decl = table.decls.valueRefAt(fi);
+    if (*decl).isStruct || size(&(*decl).enumVariants) != 1 { return false; };
+    sole = &get((*decl).enumVariants, 0);
+    soleFull = if isEnumVariantName(&(*sole).name) { clone((*sole).name) } else { clone(family).concatStr("::").concat(&(*sole).name) };
+    return canonicalVariantName(&soleFull) = canonicalVariantName(owner);
+};
 fn encodeCompositeAssignment(
     penv: &ProgramEnv,
     erasedLocals: &HashSet<Int>,
@@ -1201,7 +1956,7 @@ fn encodeCompositeAssignment(
             return CompositeStmtResult { handled: true, ok: false, extra: acc.extra, steps: acc.steps, state: acc.state };
         };
         snap = MakeDataSnapAcc { ok: true, names: [], refs: [], steps: [], state: acc.state };
-        for f in &fields { snap = snapshotMakeDataField(f, snap); };
+        for f in &fields { snap = snapshotMakeDataField(penv, f, snap); };
         if !snap.ok { return CompositeStmtResult { handled: true, ok: false, extra: acc.extra, steps: acc.steps, state: snap.state }; };
         stSnap = snap.state;
         ctorId = internSymbol(ValidatorSymbol::TupleCtor { arity: n }, &mut stSnap);
@@ -1270,15 +2025,7 @@ fn encodeCompositeAssignment(
         };
         state = src.state;
         if isEnumVariantName(&owner) {
-            family = variantFamily(&owner);
-            fi = penv.table.decls.lookupIndex(&family);
-            // The sole constructor of a closed family has no dynamic payload choice.
-            unique = false;
-            if fi >= 0 {
-                decl = penv.table.decls.valueRefAt(fi);
-                unique = !(*decl).isStruct && size(&(*decl).enumVariants) = 1;
-            };
-            if !unique {
+            if !isSoleDeclaredVariant(&penv.table, &owner) {
                 req = variantRequirement(&owner, clone(src.refVal), state);
                 acc.steps.push(maybeWithNote(req.state.keepNotes, "value is ".concatString(&owner), req.value));
                 state = req.state;
@@ -1310,7 +2057,7 @@ fn encodeCompositeAssignment(
         src = operandAt(row, 3, opEnd, acc.state);
         if !src.ok { return CompositeStmtResult { handled: true, ok: false, extra: acc.extra, steps: acc.steps, state: src.state }; };
         acc.steps.push(assignStep(dest, src.refVal)); p4t18 = mem::replace(&mut acc.steps, []); steps = p4t18;
-        if !hasDoubleColon(&vname) {
+        if !isEnumVariantName(&vname) {
             return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: src.state });
         };
         req = variantRequirement(&vname, localRef(dest), src.state);
@@ -1338,7 +2085,7 @@ fn variantTestAt(lines: &List<List<Token>>, stmtCount: Int, local: Int) -> Varia
     lastAt = 0 - 1;
     for k in 0..stmtCount {
         row = get(lines, k);
-        if wordIs(row, 0, "assign") {
+        if wordIs(row, 0, "assign") || wordIs(row, 0, "peek") || wordIs(row, 0, "drop") {
             d = integerAt(row, 1);
             if d is Option::Some && (d as Option::Some).value = local { lastAt = k; };
         };
@@ -1350,7 +2097,7 @@ fn variantTestAt(lines: &List<List<Token>>, stmtCount: Int, local: Int) -> Varia
         if wordIs(row, 0, "assign") && wordIs(row, 2, "listop") && wordIs(row, 3, "swapRef") { return none; };
     };
     row = get(lines, lastAt);
-    if size(row) != 6 || !wordIs(row, 2, "isvariant") || !wordIs(row, 3, "copy") || !quotedAt(row, 5) {
+    if size(row) != 6 || !wordIs(row, 0, "assign") || !wordIs(row, 2, "isvariant") || !wordIs(row, 3, "copy") || !quotedAt(row, 5) {
         return none;
     };
     obj = integerAt(row, 4);
@@ -1364,7 +2111,7 @@ fn variantTestAt(lines: &List<List<Token>>, stmtCount: Int, local: Int) -> Varia
     };
     for k in 0..stmtCount {
         r = get(lines, k);
-        if wordIs(r, 0, "assign") {
+        if wordIs(r, 0, "assign") || wordIs(r, 0, "peek") || wordIs(r, 0, "drop") {
             d = integerAt(r, 1);
             if d is Option::Some && (d as Option::Some).value = (obj as Option::Some).value {
                 if k > lastAt { return none; };
@@ -1388,8 +2135,9 @@ fn testedBeforeGo(fnInfo: &FnInfo, preds: &HashMap<Int, Int>, source: Int, here:
             term = &get((*blk).lines, n - 1);
             if size(term) = 5 && wordIs(term, 0, "switch") && wordIs(term, 1, "copy") {
                 cond = integerAt(term, 2);
+                yesT = integerAt(term, 3);
                 no = integerAt(term, 4);
-                if cond is Option::Some && no is Option::Some && (no as Option::Some).value = here {
+                if cond is Option::Some && yesT is Option::Some && no is Option::Some && (no as Option::Some).value = here && (yesT as Option::Some).value != here {
                     vt = variantTestAt(&(*blk).lines, n - 1, (cond as Option::Some).value);
                     if vt.found && vt.object = source {
                         matchCount = matchCount +| 1;
@@ -1433,7 +2181,17 @@ fn testedBefore(fnInfo: &FnInfo, preds: &HashMap<Int, Int>, source: Int, here: I
 };
 
 struct ConstructedAcc { pub steps: List<EncStep>, pub refs: List<ValueRef>, pub state: BuildState };
-fn readConstructedField(object: ValueRef, ctorId: Int, index: Int, field: &String, acc: ConstructedAcc) -> ConstructedAcc ~ {
+fn readConstructedField(object: ValueRef, ctorId: Int, index: Int, field: &String, acc: ConstructedAcc) -> ConstructedAcc
+    [{}]
+    [{
+        affirm size(return.steps) = size(acc.steps) + 1;
+        affirm forall i in 0..size(acc.steps): get(return.steps, i) === get(acc.steps, i);
+        affirm get(return.steps, size(acc.steps)).step is ExecutionStep::ApplyFresh;
+        affirm size((get(return.steps, size(acc.steps)).step as ExecutionStep::ApplyFresh).arguments)
+            = 1;
+        affirm size(return.refs) = size(acc.refs) + 1;
+        affirm forall i in 0..size(acc.refs): get(return.refs, i) === get(acc.refs, i);
+    }] ~ {
     stAcc = acc.state;
     fnId = internSymbol(ValidatorSymbol::Field { name: field.asStr() }, &mut stAcc);
     alloc = freshLocal(stAcc);
@@ -1450,41 +2208,168 @@ fn readConstructedField(object: ValueRef, ctorId: Int, index: Int, field: &Strin
         state: st
     };
 };
-fn constructedSteps(object: ValueRef, ctor: &String, fields: &List<String>, state: BuildState) -> StepsResult ~ {
+fn constructedSteps(object: ValueRef, ctor: &String, fields: &List<String>, state: BuildState) -> StepsResult
+    [{}]
+    [{
+        affirm return.ok === true;
+        affirm size(return.steps) = size(fields) + 2;
+        affirm get(return.steps, size(fields)).step is ExecutionStep::ApplyFresh;
+        affirm size((get(return.steps, size(fields)).step as ExecutionStep::ApplyFresh).arguments)
+            = size(fields);
+        affirm get(return.steps, size(fields) + 1).step is ExecutionStep::Assume;
+        affirm (get(return.steps, size(fields) + 1).step as ExecutionStep::Assume).relation === ValidatorRelation::Equal;
+        affirm (get(return.steps, size(fields) + 1).step as ExecutionStep::Assume).left === object;
+    }] ~ {
     st = state;
     ctorId = internSymbol(ValidatorSymbol::Ctor { name: ctor.asStr() }, &mut st);
+    n = size(fields);
     acc = ConstructedAcc { steps: [], refs: [], state: st };
-    for i in 0..size(fields) {
-        acc = readConstructedField(object, ctorId, i, get(fields, i), acc);
+    ci = 0;
+    while ci < n
+        [{
+            affirm ci >= 0;
+            affirm ci <= n;
+            affirm n = size(fields);
+            affirm size(acc.steps) = ci;
+            affirm size(acc.refs) = ci;
+        }] ~ {
+        acc = readConstructedField(object, ctorId, ci, get(fields, ci), acc);
+        ci = ci + 1;
     };
-    alloc = freshLocal(acc.state);
+    ConstructedAcc { steps: steps, refs: accRefs, state: accState } = acc;
+    alloc = freshLocal(accState);
     builtLocal = alloc.id;
-    acc.steps.push(applySymStep(builtLocal, ctorId, acc.refs)); p4t21 = mem::replace(&mut acc.steps, []); steps = p4t21;
-    steps.push(assumeStep(0, object, localRef(builtLocal)));
+    ctorStep = applySymStep(builtLocal, ctorId, accRefs);
+    eqStep = assumeStepRel(ValidatorRelation::Equal, object, localRef(builtLocal));
+    steps.push(ctorStep);
+    steps.push(eqStep);
+    affirm get(steps, n) === ctorStep;
+    affirm get(steps, n + 1) === eqStep;
     return StepsResult { ok: true, steps: steps, state: alloc.state };
+};
+
+fn strInList(xs: &List<String>, target: &String) -> Bool
+    [{}]
+    [{
+        affirm forall k in 0..size(xs): return === false => get(xs, k) !== *target;
+        affirm size(xs) > 0 => *target === get(xs, 0) => return === true;
+    }]
+{
+    n = size(xs);
+    i = 0;
+    while i < n
+        [{
+            affirm i >= 0;
+            affirm i <= n;
+            affirm n = size(xs);
+            affirm forall k in 0..i: get(xs, k) !== *target;
+        }]
+        shrinks n - i
+    {
+        if get(*xs, i) = *target { return true; };
+        i = i + 1;
+    };
+    return false;
+};
+
+fn buildCanonExcluded(canonTarget: &String, prior: &List<String>) -> List<String>
+    [{}]
+    [{ affirm size(return) >= 1; affirm get(return, 0) === *canonTarget; }] ~ {
+    out = [clone(*canonTarget)];
+    n = size(prior);
+    i = 0;
+    while i < n
+        [{
+            affirm i >= 0;
+            affirm i <= n;
+            affirm n = size(prior);
+            affirm size(out) >= 1;
+            affirm get(out, 0) === *canonTarget;
+        }] ~ {
+        out.push(canonicalVariantName(&get(*prior, i)));
+        i = i + 1;
+    };
+    return out;
+};
+
+struct FilteredVariants { pub remaining: List<VariantFields>, pub remCanon: List<String> };
+fn filterRemainingVariants(
+    variants: &List<VariantFields>,
+    canonVariants: &List<String>,
+    canonExcluded: &List<String>
+) -> FilteredVariants
+    [{ affirm size(variants) = size(canonVariants); affirm size(canonExcluded) > 0; }]
+    [{
+        affirm size(return.remaining) = size(return.remCanon);
+        affirm forall k in 0..size(return.remCanon): strInList(canonExcluded, get(return.remCanon, k)) === false;
+        affirm forall k in 0..size(return.remCanon): get(return.remCanon, k) !== get(canonExcluded, 0);
+    }]
+{
+    n = size(variants);
+    let rem: List<VariantFields> = [];
+    let remC: List<String> = [];
+    i = 0;
+    while i < n
+        [{
+            affirm i >= 0;
+            affirm i <= n;
+            affirm n = size(variants);
+            affirm size(canonVariants) = n;
+            affirm size(canonExcluded) > 0;
+            affirm size(rem) = size(remC);
+            affirm forall k in 0..size(remC): strInList(canonExcluded, get(remC, k)) === false;
+            affirm forall k in 0..size(remC): get(remC, k) !== get(canonExcluded, 0);
+        }]
+        shrinks n - i
+    {
+        cv = &get(*canonVariants, i);
+        if !strInList(canonExcluded, cv) {
+            rem.push(clone(get(*variants, i)));
+            remC.push(clone(*cv));
+        };
+        i = i + 1;
+    };
+    return FilteredVariants { remaining: rem, remCanon: remC };
 };
 
 struct EnumSwitchResult { pub matched: Bool, pub ok: Bool, pub steps: List<EncStep>, pub ending: ExecutionEnd, pub state: BuildState };
 fn maybeLastVariant(
+    storage: &StorageInfo,
+    table: &TypeTable,
     remaining: &List<VariantFields>,
     object: ValueRef,
     famId: Int,
     state: BuildState
-) -> StepsResult ~ {
+) -> StepsResult
+    [{}]
+    [{
+        affirm size(remaining) != 1 => return.ok === true;
+        affirm size(remaining) != 1 => size(return.steps) = 0;
+        affirm size(remaining) = 1 => return.ok === true => size(return.steps) >= 1;
+        affirm size(remaining) = 1
+            => return.ok === true
+            => isAssumeVariantEncStep(get(return.steps, 0)) === true;
+    }] ~ {
     if size(remaining) != 1 { return StepsResult { ok: true, steps: [], state: state }; };
     last = get(remaining, 0);
     st = state;
     lastVarName = canonicalVariantName(&last.name);
     lastVarId = internSymbol(ValidatorSymbol::Variant { name: lastVarName.asStr() }, &mut st);
-    built = constructedSteps(object, &last.name, &last.fields, st);
+    skipCtor = size(&last.fields) = 0 && isOpaqueZeroFieldCtorName(storage, table, &last.name);
+    built = if skipCtor { StepsResult { ok: true, steps: [], state: st } } else { constructedSteps(object, &last.name, &last.fields, st) };
     vpred = assumeVariantPredSteps(&last.name, object, true, built.state);
     if !vpred.ok { return StepsResult { ok: false, steps: [], state: vpred.state }; };
-    extra = [encStep(ExecutionStep::AssumeVariant { object: object, family: famId, constructor: lastVarId, matches: true })];
+    firstStep = encStep(ExecutionStep::AssumeVariant { object: object, family: famId, constructor: lastVarId, matches: true });
+    affirm isAssumeVariantEncStep(firstStep) === true;
+    extra = [firstStep];
     extra = appendSteps(extra, &vpred.steps);
+    affirm get(extra, 0) === firstStep;
     extra = appendSteps(extra, &built.steps);
+    affirm get(extra, 0) === firstStep;
     return StepsResult { ok: true, steps: extra, state: vpred.state };
 };
 fn enumSwitchBranch(
+    storage: &StorageInfo,
     table: &TypeTable,
     fnInfo: &FnInfo,
     preds: &HashMap<Int, Int>,
@@ -1514,7 +2399,7 @@ fn enumSwitchBranch(
         if !decl.isStruct {
             for v in &decl.enumVariants {
                 fullName = clone(v.name);
-                if !hasDoubleColon(&fullName) { fullName = clone(family).concatStr("::").concat(&v.name); };
+                if !isEnumVariantName(&fullName) { fullName = clone(family).concatStr("::").concat(&v.name); };
                 fnames = [];
                 for f in &v.fields { fnames.push(clone(f.name)); };
                 variants.push(VariantFields { name: fullName, fields: fnames });
@@ -1533,21 +2418,36 @@ fn enumSwitchBranch(
             };
         };
     };
-    canonExcluded = [clone(canonTarget)];
-    if !vt.reassignedBefore {
-        prior = testedBefore(fnInfo, preds, vt.object, block.id);
-        for v in &prior { canonExcluded.push(canonicalVariantName(v)); };
-    };
-    remaining = [];
+    prior = if !vt.reassignedBefore { testedBefore(fnInfo, preds, vt.object, block.id) } else { [] };
+    canonExcluded = buildCanonExcluded(&canonTarget, &prior);
+    let canonVariants: List<String> = [];
     yesFields = [];
     matchedYes = false;
-    for v in &variants {
-        canonV = canonicalVariantName(&v.name);
-        if canonV = canonTarget { yesFields = clone(v.fields); matchedYes = true; };
-        if !listHasString(&canonExcluded, &canonV) { remaining.push(clone(v)); };
+    nVars = size(&variants);
+    vi = 0;
+    while vi < nVars
+        [{
+            affirm vi >= 0;
+            affirm vi <= nVars;
+            affirm nVars = size(variants);
+            affirm size(canonVariants) = vi;
+            affirm size(canonExcluded) >= 1;
+            affirm get(canonExcluded, 0) === canonTarget;
+        }] ~ {
+        v = &get(variants, vi);
+        canonV = canonicalVariantName(&(*v).name);
+        if canonV = canonTarget { yesFields = clone((*v).fields); matchedYes = true; };
+        canonVariants.push(canonV);
+        vi = vi + 1;
     };
-    yesBuilt = if matchedYes { constructedSteps(object, &vt.variantName, &yesFields, stSw) } else { StepsResult { ok: true, steps: [], state: stSw } };
-    noStepsRes = maybeLastVariant(&remaining, object, famId, yesBuilt.state);
+    filtered = filterRemainingVariants(&variants, &canonVariants, &canonExcluded);
+    remaining = filtered.remaining;
+    if size(&remaining) = 1 {
+        affirm get(filtered.remCanon, 0) !== canonTarget;
+    };
+    skipYesCtor = size(&yesFields) = 0 && isOpaqueZeroFieldCtorName(storage, table, &vt.variantName);
+    yesBuilt = if matchedYes && !skipYesCtor { constructedSteps(object, &vt.variantName, &yesFields, stSw) } else { StepsResult { ok: true, steps: [], state: stSw } };
+    noStepsRes = maybeLastVariant(storage, table, &remaining, object, famId, yesBuilt.state);
     if !noStepsRes.ok {
         return EnumSwitchResult { matched: true, ok: false, steps: steps, ending: ExecutionEnd::Unsupported, state: noStepsRes.state };
     };

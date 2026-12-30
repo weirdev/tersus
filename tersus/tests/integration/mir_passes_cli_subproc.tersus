@@ -1,6 +1,7 @@
 import std::async::block { blockOn };
 import std::io { Cursor };
 import std::process { id };
+import std::set { HashSet };
 import std::sys::exit { rtEntryFinish };
 
 import compiler::backend { completeErasedInstancesProgram, isValidatorOnlyFnWithDefs };
@@ -61,7 +62,13 @@ import data::intrinsics::intrinsics {
 };
 import data::meta::meta { FnKind, MirAttr, defaultFnMeta };
 import data::reader::reader { parseAstLines, tokenizeMir };
-import data::validator::validator { ExecutionStep, ValidatorBuiltin, ValueRef, isBuiltinFn };
+import data::validator::validator {
+    ExecutionEnd,
+    ExecutionStep,
+    ValidatorBuiltin,
+    ValueRef,
+    isBuiltinFn
+};
 import mir::abi::nativecalls {
     NativeMode,
     NativeParam,
@@ -79,10 +86,12 @@ import mir::analysis::fninfo {
     isSliceFromSeqFn,
     isSliceGetFn,
     ownSplitEnv,
+    parseFnInfo,
     protocolStorageOf
 };
 import mir::analysis::types { FieldSpec, TypeDeclInfo };
 import mir::copies::worklist { makeCopiesWithPolicy };
+import mir::encode::checks { refStepsContainFn };
 import mir::encode::proofs { proofUserFnCall };
 import mir::encode::refstate {
     atomIsGet,
@@ -93,9 +102,23 @@ import mir::encode::refstate {
     proofTermListElemSafe,
     resolveAtomFn
 };
+import mir::encode::scalarblocks {
+    binaryAssignment,
+    blockWire,
+    scalarListOp,
+    scalarShiftOp,
+    singleSnapshotWrites
+};
 import mir::encode::sequencefacts { binaryProof };
 import mir::encode::types { ProgramEnv, SharedEnvData, ruleProgramEnv };
-import mir::encode::wire { emptyBuildWithLocals };
+import mir::encode::wire {
+    EncBlock,
+    EncStep,
+    StepsResult,
+    assignStep,
+    emptyBuildWithLocals,
+    localRef
+};
 import mir::full::full {
     FullBlock,
     FullFunction,
@@ -2210,6 +2233,120 @@ fn testPhase17b(e0: &Worker, binPath: &String, repo: &String, cacheDir: &String)
     return String::new();
 };
 
+fn testE2ChecksAndScalarblocks() -> String ~ {
+    // 1. checks::refStepsContainFn: tupleindex / asvariant / deref followed by index const fn, and fail-closed on malformed step.
+    rTup = mirRow("2 tupleindex 0 index const fn \"cb\"");
+    sTup = refStepsContainFn(&rTup, 0);
+    if !sTup.ok || !sTup.found {
+        return String::fromStr("E2: refStepsContainFn missed fn step after tupleindex");
+    };
+    rVarDeref = mirRow("3 asvariant 0 deref index const fn \"cb\"");
+    sVarDeref = refStepsContainFn(&rVarDeref, 0);
+    if !sVarDeref.ok || !sVarDeref.found {
+        return String::fromStr("E2: refStepsContainFn missed fn step after asvariant+deref");
+    };
+    rMalformed = mirRow("1 bogus_step 0");
+    sMalformed = refStepsContainFn(&rMalformed, 0);
+    if sMalformed.ok {
+        return String::fromStr("E2: refStepsContainFn failed to fail closed on malformed step");
+    };
+
+    // 2. scalarblocks::scalarListOp floatFromBits: reject non-raw f64 dest, accept raw rf64 dest.
+    mirText = String::fromStr("tersus-mir 4\nownership 0\n")
+        .concatStr("main \"e2\" params 2 1 2 returns some int sizeparams 0 typeparams 0 borrowed 0\n")
+        .concatStr("fnmeta kind entry span 0 0 extern none flags 0 0 attrs 0\n")
+        .concatStr("spec requires 0 ensures 1 termination none writes 0 mutparams 0 from 0\n")
+        .concatStr("env none 0\n")
+        .concatStr("local 0 return none int\n")
+        .concatStr("local 1 user some \"a\" int\n")
+        .concatStr("local 2 user some \"b\" int\n")
+        .concatStr("local 3 temp none u64\n")
+        .concatStr("local 4 temp none f64\n")
+        .concatStr("local 5 temp none rawf64\n")
+        .concatStr("block 0\n")
+        .concatStr("assign 0 use const int 0\n")
+        .concatStr("return\n")
+        .concatStr("end\n")
+        .concatStr("copies 0\nlinear 0\ndrops 0\nstubs 0\ndeclared 0\nnested 0\nassumes 0\n")
+        .concatStr("data 9\ntersus-ast 2 mir\nStatementsEnd\nStatementsEnd\nBlock 1\nStatementsCons 2 0\nStatementsEnd\nBlock 4\nStatementsCons 5 3\nroot 6\n");
+    rows = tokenizeMirText(&mirText);
+    fp = fullAt(&rows);
+    if fp.out is Option::None {
+        return String::fromStr("E2: failed to parse synthetic MIR for scalarblocks test");
+    };
+    fprog = (fp.out as Option::Some).value;
+    let penv = ruleProgramEnv([], HashMap::new());
+    fnInfo = parseFnInfo(&fprog.entry);
+
+    // floatFromBits into non-raw f64 (local 4) must fail closed.
+    fbBadRow = mirRow("assign 4 listop floatFromBits 1 copy 3");
+    fbBadAcc = StepsResult { ok: true, steps: [], state: emptyBuildWithLocals(6) };
+    fbBadOp = String::fromStr("floatFromBits");
+    fbBad = scalarListOp(&penv, &fnInfo, &fbBadOp, 4, &fbBadRow, 1, [], fbBadAcc);
+    if fbBad.ok {
+        return String::fromStr("E2: scalarListOp accepted floatFromBits into non-raw f64 without NaN check");
+    };
+    // floatFromBits into non-float int (local 0, destFloatKind = None) must fail closed.
+    fbIntRow = mirRow("assign 0 listop floatFromBits 1 copy 3");
+    fbIntAcc = StepsResult { ok: true, steps: [], state: emptyBuildWithLocals(6) };
+    fbInt = scalarListOp(&penv, &fnInfo, &fbBadOp, 0, &fbIntRow, 1, [], fbIntAcc);
+    if fbInt.ok {
+        return String::fromStr("E2: scalarListOp accepted floatFromBits into non-float int destination");
+    };
+    // floatSqrt into non-float int (local 0, destFloatKind = None) must fail closed.
+    sqIntRow = mirRow("assign 0 listop floatSqrt 1 copy 4");
+    sqIntAcc = StepsResult { ok: true, steps: [], state: emptyBuildWithLocals(6) };
+    sqOp = String::fromStr("floatSqrt");
+    sqInt = scalarListOp(&penv, &fnInfo, &sqOp, 0, &sqIntRow, 1, [], sqIntAcc);
+    if sqInt.ok {
+        return String::fromStr("E2: scalarListOp accepted floatSqrt into non-float int destination");
+    };
+    // floatFromBits into raw rawf64 (local 5) succeeds.
+    fbRawRow = mirRow("assign 5 listop floatFromBits 1 copy 3");
+    fbRawAcc = StepsResult { ok: true, steps: [], state: emptyBuildWithLocals(6) };
+    fbRaw = scalarListOp(&penv, &fnInfo, &fbBadOp, 5, &fbRawRow, 1, [], fbRawAcc);
+    if !fbRaw.ok {
+        return String::fromStr("E2: scalarListOp rejected valid floatFromBits into raw rf64");
+    };
+
+    // 3. binaryAssignment(div) emits Check before ApplyFresh/Assume.
+    divRow = mirRow("assign 0 binary div copy 1 copy 2");
+    divAcc = StepsResult { ok: true, steps: [], state: emptyBuildWithLocals(6) };
+    divRes = binaryAssignment(&penv, &fnInfo, 0, &divRow, divAcc);
+    if !divRes.ok || size(&divRes.steps) < 2 || !(get(&divRes.steps, 0).step is ExecutionStep::Check) {
+        return String::fromStr("E2: binaryAssignment(div) did not emit Check first");
+    };
+
+    // 4. scalarShiftOp(shl) emits 2 Checks before ApplyFresh.
+    shlRow = mirRow("assign 3 listop shl 2 copy 3 copy 1");
+    shlAcc = StepsResult { ok: true, steps: [], state: emptyBuildWithLocals(6) };
+    shlOp = String::fromStr("shl");
+    shlRes = scalarShiftOp(&fnInfo, &shlOp, 3, &shlRow, 2, shlAcc);
+    if !shlRes.ok || size(&shlRes.steps) < 3
+        || !(get(&shlRes.steps, 0).step is ExecutionStep::Check)
+        || !(get(&shlRes.steps, 1).step is ExecutionStep::Check)
+        || !(get(&shlRes.steps, 2).step is ExecutionStep::ApplyFresh) {
+        return String::fromStr("E2: scalarShiftOp(shl) did not emit 2 Checks before ApplyFresh");
+    };
+
+    // 5. singleSnapshotWrites rejects duplicate snapshot write & Unsupported end, accepts single Assign.
+    let prot: HashSet<Int> = HashSet::new();
+    prot.insert(42);
+    blksOk = [blockWire(0, [assignStep(42, localRef(1))], ExecutionEnd::Jump { target: 1 })];
+    blksDup = [blockWire(0, [assignStep(42, localRef(1)), assignStep(42, localRef(2))], ExecutionEnd::Jump { target: 1 })];
+    blksUnsup = [blockWire(0, [assignStep(42, localRef(1))], ExecutionEnd::Unsupported)];
+    if !singleSnapshotWrites(&blksOk, &prot) {
+        return String::fromStr("E2: singleSnapshotWrites rejected valid single snapshot assign");
+    };
+    if singleSnapshotWrites(&blksDup, &prot) {
+        return String::fromStr("E2: singleSnapshotWrites accepted duplicate snapshot write");
+    };
+    if singleSnapshotWrites(&blksUnsup, &prot) {
+        return String::fromStr("E2: singleSnapshotWrites accepted ExecutionEnd::Unsupported");
+    };
+    return String::new();
+};
+
 fn testAll() -> Int ~ {
     repo = findRepo();
     stdRoot = joinPath(&repo, String::fromStr("lib/std"));
@@ -2302,6 +2439,9 @@ fn testAll() -> Int ~ {
         dc = e0.close();
         return fail(&uaErr);
     };
+
+    e2Err = testE2ChecksAndScalarblocks();
+    if size(&e2Err.bytes) > 0 { return fail(&e2Err); };
 
     p17aErr = testPhase17a(&e0);
     dcE = e0.close();
