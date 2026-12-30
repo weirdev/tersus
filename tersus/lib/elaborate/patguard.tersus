@@ -1,0 +1,2360 @@
+import data::ast::ast {
+    AstBody,
+    AstBuiltin,
+    AstExpression,
+    AstNode,
+    AstOptName,
+    AstOptTermination,
+    AstProof,
+    AstRule,
+    AstStatement,
+    AstTermination,
+    AstValidation,
+    AstValue
+};
+import data::codec::codec { catStrS, catSStr };
+import data::defs::defs { DefKind, FnTraitKind };
+import data::intrinsics::intrinsics { AstPrim, AstRel, astPrimWord, astRelTag, sameAstPrim };
+import data::meta::meta { stripLocalPrefix };
+
+import elaborate::builtins { builtinAt, builtinOfIndex, builtinOfValue, builtinText };
+import elaborate::calls { bodyFunction, scopeLookup };
+import elaborate::core { baseNameOf };
+import elaborate::expr { implementsMarker };
+import elaborate::out {
+    emitCall,
+    emitExpressions,
+    emitIn,
+    emitProofs,
+    emitStatements,
+    emitValidations
+};
+import elaborate::patbase { DagBuild };
+import elaborate::records {
+    FlatArmView,
+    decisionCases,
+    decisionSteps,
+    exprOf,
+    flatBindings,
+    listItems,
+    nameText,
+    namesText,
+    nativeFn,
+    nodeIn,
+    patFields,
+    patItems
+};
+import elaborate::state {
+    St,
+    TyKind,
+    instanceName,
+    kindOf,
+    protocolName,
+    render,
+    resolve,
+    tyAt,
+    typeError,
+    typeErrorStr,
+    typeErrorSStr
+};
+import elaborate::traits { implFunctionName, isClosureValue };
+
+struct GuardCall { pub ok: Bool, pub head: Int, pub args: List<Int>, pub bi: Option<AstBuiltin>, pub callee: String, pub field: String };
+impl Clone for GuardCall { };
+
+fn guardCallOf(st: &St, e: Int) -> GuardCall ~ {
+    ex = exprOf(st, e);
+    if !(ex is AstExpression::F) {
+        return GuardCall { ok: false, head: -1, args: [], bi: Option::None, callee: String::new(), field: String::new() };
+    };
+    f = ex as AstExpression::F;
+    args = listItems(&st.nodes, f.xs);
+    hd = exprOf(st, f.f);
+    if hd is AstExpression::Var {
+        return GuardCall { ok: true, head: f.f, args: args, bi: Option::None, callee: nameText(&st.nodes, (hd as AstExpression::Var).n), field: String::new() };
+    };
+    if hd is AstExpression::Val {
+        b = builtinOfValue(st, (hd as AstExpression::Val).v);
+        if b >= 0 {
+            field = String::new();
+            bnd = nodeIn(&st.nodes, b);
+            if bnd is AstNode::Builtin {
+                rec = (bnd as AstNode::Builtin).value;
+                if rec is AstBuiltin::FieldBuiltin { field = nameText(&st.nodes, (rec as AstBuiltin::FieldBuiltin).n); };
+            };
+            return GuardCall { ok: true, head: f.f, args: args, bi: builtinAt(st, b), callee: String::new(), field: field };
+        };
+    };
+    return GuardCall { ok: true, head: f.f, args: args, bi: Option::None, callee: String::new(), field: String::new() };
+};
+
+fn isMayDivergeOpt(st: &St, optTerm: Int) -> Bool ~ {
+    nd = nodeIn(&st.nodes, optTerm);
+    if !(nd is AstNode::OptTermination) { return false; };
+    ot = (nd as AstNode::OptTermination).value;
+    if !(ot is AstOptTermination::SomeTermination) { return false; };
+    tnd = nodeIn(&st.nodes, (ot as AstOptTermination::SomeTermination).t);
+    if !(tnd is AstNode::Termination) { return false; };
+    return (tnd as AstNode::Termination).value is AstTermination::MayDiverge;
+};
+
+fn stripGuardGenericSuffix(name: &String) -> String ~ {
+    n = size(&name.bytes);
+    start = 0;
+    i = 0;
+    while i + 1 < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
+        if get(&name.bytes, i) = 58u8 && get(&name.bytes, i + 1) = 58u8 {
+            start = i + 2;
+        };
+        i = i + 1;
+    };
+    j = start;
+    while j < n [{ affirm j >= 0; affirm j <= n; }] shrinks n - j {
+        b = get(&name.bytes, j);
+        if b = 60u8 || b = 91u8 {
+            return name.slice(0, j);
+        };
+        j = j + 1;
+    };
+    return clone(*name);
+};
+
+fn isGuardLocalCallee(st: &St, name: &String) -> Bool ~ {
+    if name.startsWith("$local ") { return true; };
+    if size(&st.current.bytes) > 0 && scopeLookup(st, name) >= 0 { return true; };
+    return bodyFunction(st, name);
+};
+
+fn isGuardCloneGetterAllowlisted(callee: &String) -> Bool ~ {
+    base = stripGuardGenericSuffix(callee);
+    return base.eqStr("std$core$storage$listGet")
+        || base.eqStr("std$core$storage$listFirst")
+        || base.eqStr("std$core$storage$listLast")
+        || base.eqStr("std$core$storage$sliceGet")
+        || base.eqStr("<std$core$types$Slice>::get")
+        || base.eqStr("<std$core$types$Slice as std$ops$ops$Sequence>::get")
+        || base.eqStr("<std$core$types$List as std$ops$ops$Sequence>::get");
+};
+
+// Explicit fail-closed allowlist of strictly pure, terminating, non-mutating, non-I/O
+// Copy/ref/byte-returning imported stdlib functions (element-cloning getters are handled separately).
+fn isGuardStdReadOnlyAllowlisted(callee: &String) -> Bool ~ {
+    base = stripGuardGenericSuffix(callee);
+    v = base.asStr();
+    return v.same("<std$core$types$Box as std$core$ownership$Deref>::deref")
+        || v.same("<std$rc$rc$Rc as std$core$ownership$Deref>::deref")
+        || v.same("<std$arc$arc$Arc as std$core$ownership$Deref>::deref")
+        || v.same("<std$string$string$String>::len")
+        || v.same("<std$string$string$String>::size")
+        || v.same("<std$string$string$String>::isEmpty")
+        || v.same("<std$string$string$String>::eqStr")
+        || v.same("<std$string$string$String>::startsWith")
+        || v.same("<std$string$string$String>::endsWith")
+        || v.same("<std$string$string$String>::get")
+        || v.same("<std$string$string$String>::asStr")
+        || v.same("<std$string$string$String>::same")
+        || v.same("<std$string$string$String as std$eq$Eq>::eq")
+        || v.same("<std$string$string$String as std$ops$ops$Sequence>::size")
+        || v.same("<std$string$string$String as std$ops$ops$Sequence>::get")
+        || v.same("<std$string$string$Str>::len")
+        || v.same("<std$string$string$Str>::size")
+        || v.same("<std$string$string$Str>::isEmpty")
+        || v.same("<std$string$string$Str>::same")
+        || v.same("<std$string$string$Str>::get")
+        || v.same("<std$string$string$Str>::startsWith")
+        || v.same("<std$string$string$Str>::endsWith")
+        || v.same("<std$string$string$Str as std$eq$Eq>::eq")
+        || v.same("<std$string$string$Str as std$ops$ops$Sequence>::size")
+        || v.same("<std$string$string$Str as std$ops$ops$Sequence>::get")
+        || v.same("<std$string$string$CowStr>::len")
+        || v.same("<std$string$string$CowStr>::size")
+        || v.same("<std$string$string$CowStr>::isEmpty")
+        || v.same("<std$string$string$CowStr>::asStr")
+        || v.same("<std$core$types$Option>::isSome")
+        || v.same("<std$core$types$Option>::isNone")
+        || v.same("<std$core$types$Result>::isOk")
+        || v.same("<std$core$types$Result>::isErr")
+        || v.same("<std$core$types$Slice>::len")
+        || v.same("<std$core$types$Slice>::isEmpty")
+        || v.same("<std$core$types$Slice>::getByte")
+        || v.same("<std$core$types$Slice as std$ops$ops$Sequence>::size")
+        || v.same("<std$core$types$List>::len")
+        || v.same("<std$core$types$List>::isEmpty")
+        || v.same("<std$core$types$List as std$ops$ops$Sequence>::size")
+        || v.same("std$core$storage$listLen")
+        || v.same("std$core$storage$sliceGetByte")
+        || v.same("std$core$storage$sliceSub")
+        || v.same("std$core$storage$listAsSlice")
+        || v.same("std$core$storage$sliceGetRef")
+        || v.same("std$core$storage$sliceGetRefVal")
+        || v.same("<std$cell$cell$Cell>::get")
+        || v.same("<std$atomic$atomic$AtomicInt>::load")
+        || v.same("<std$atomic$atomic$AtomicU32>::load")
+        || v.same("<std$atomic$atomic$AtomicBool>::load")
+        || v.same("std$word$word$toInt")
+        || v.same("std$word$word$toByte");
+};
+
+fn isAsyncFnForGuard(st: &St, name: &String) -> Bool ~ {
+    daIdx = st.declAttrs.lookupIndex(name);
+    if daIdx >= 0 {
+        attrs = st.declAttrs.valueRefAt(daIdx);
+        for i in 0..size(*attrs) {
+            if get(*attrs, i).name.eqStr("$async") { return true; };
+        };
+    };
+    return false;
+};
+
+fn isMutatingOrConsumingFnTrait(st: &St, callee: &String) -> Bool ~ {
+    ti = st.defState.fnTraitName.lookupIndex(callee);
+    if ti >= 0 {
+        tname = st.defState.fnTraitName.valueRefAt(ti);
+        ki = st.defState.fnTraitKinds.lookupIndex(tname);
+        if ki >= 0 {
+            fk = *st.defState.fnTraitKinds.valueRefAt(ki);
+            if fk = FnTraitKind::FnMut || fk = FnTraitKind::FnOnce { return true; };
+        };
+    };
+    return false;
+};
+
+fn isElemAccessPrim(op: AstPrim) -> Bool ~ { return op is AstPrim::Get || op is AstPrim::First || op is AstPrim::Last; };
+fn guardCallAllowed(c: &GuardCall) -> Bool ~ {
+    if !((*c).bi is Option::Some) { return false; };
+    return guardAllowedBuiltin(&((*c).bi as Option::Some).value);
+};
+fn guardAllowedBuiltin(b: &AstBuiltin) -> Bool ~ {
+    if !((*b) is AstBuiltin::Primitive) { return true; };
+    v = astPrimWord(((*b) as AstBuiltin::Primitive).op);
+    return v.same("And") || v.same("Or") || v.same("Not") || v.same("Within")
+        || v.startsWith("Cast") || v.startsWith("BitCast") || v.startsWith("Float")
+        || v.same("Plus") || v.same("Minus") || v.same("Times") || v.same("Div") || v.same("Mod")
+        || v.same("WrapAdd") || v.same("WrapSub") || v.same("WrapMul") || v.same("WrapNeg")
+        || v.same("SatAdd") || v.same("SatSub") || v.same("SatMul")
+        || v.same("BitAnd") || v.same("BitOr") || v.same("BitXor") || v.same("BitNot")
+        || v.same("Shl") || v.same("Lshr") || v.same("Shr")
+        || v.same("Ctlz") || v.same("Cttz") || v.same("Ctpop") || v.same("Bswap") || v.same("Rotl") || v.same("Rotr")
+        || v.same("BorrowOf") || v.same("DerefOf") || v.same("Size") || v.same("First") || v.same("Last") || v.same("Get")
+        || v.same("StaticBytes") || v.same("Unsize");
+};
+fn guardIsBuiltin(c: &GuardCall) -> Bool ~ { return (*c).bi is Option::Some; };
+fn guardPrimIs(c: &GuardCall, op: AstPrim) -> Bool ~ {
+    if !((*c).bi is Option::Some) { return false; };
+    b = &((*c).bi as Option::Some).value;
+    return (*b) is AstBuiltin::Primitive && sameAstPrim(((*b) as AstBuiltin::Primitive).op, op);
+};
+fn guardRelIs(c: &GuardCall, r: AstRel) -> Bool ~ {
+    if !((*c).bi is Option::Some) { return false; };
+    b = &((*c).bi as Option::Some).value;
+    return (*b) is AstBuiltin::Rel && astRelTag(((*b) as AstBuiltin::Rel).r) = astRelTag(r);
+};
+fn guardIsCtor(c: &GuardCall) -> Bool ~ { return (*c).bi is Option::Some && ((*c).bi as Option::Some).value is AstBuiltin::Ctor; };
+fn guardIsField(c: &GuardCall) -> Bool ~ { return (*c).bi is Option::Some && ((*c).bi as Option::Some).value is AstBuiltin::FieldBuiltin; };
+fn guardIsProject(c: &GuardCall) -> Bool ~ { return (*c).bi is Option::Some && ((*c).bi as Option::Some).value is AstBuiltin::Project; };
+fn guardIsCast(c: &GuardCall) -> Bool ~ { return (*c).bi is Option::Some && ((*c).bi as Option::Some).value is AstBuiltin::Cast; };
+fn guardIsVariantTest(c: &GuardCall) -> Bool ~ { return (*c).bi is Option::Some && ((*c).bi as Option::Some).value is AstBuiltin::Is; };
+fn guardBuiltinText(c: &GuardCall) -> String ~ {
+    if !((*c).bi is Option::Some) { return String::new(); };
+    return builtinText(&((*c).bi as Option::Some).value);
+};
+
+fn ctorNameOfHead(st: &St, headExpr: Int) -> String ~ {
+    hd = exprOf(st, headExpr);
+    if !(hd is AstExpression::Val) { return String::new(); };
+    b = builtinOfValue(st, (hd as AstExpression::Val).v);
+    if b < 0 { return String::new(); };
+    bnd = nodeIn(&st.nodes, b);
+    if bnd is AstNode::Builtin {
+        rec = (bnd as AstNode::Builtin).value;
+        if rec is AstBuiltin::Ctor {
+            return nameText(&st.nodes, (rec as AstBuiltin::Ctor).n);
+        };
+    };
+    return String::new();
+};
+
+// Returns empty String if expression does not move an outer/guard-view place, else the raw variable name moved.
+fn guardMovedPlaceName(st: &St, e: Int, guardLocals: &HashSet<String>, viewNames: &HashMap<String, String>) -> String ~ {
+    ex = exprOf(st, e);
+    if ex is AstExpression::Ascribed { return guardMovedPlaceName(st, (ex as AstExpression::Ascribed).e, guardLocals, viewNames); };
+    if ex is AstExpression::Rebind { return guardMovedPlaceName(st, (ex as AstExpression::Rebind).e, guardLocals, viewNames); };
+    if ex is AstExpression::Var {
+        vn = nameText(&st.nodes, (ex as AstExpression::Var).n);
+        if guardLocals.contains(&vn) { return String::new(); };
+        vi = viewNames.lookupIndex(&vn);
+        if vi >= 0 { return clone(*viewNames.valueRefAt(vi)); };
+        if size(&st.current.bytes) > 0 && scopeLookup(st, &vn) >= 0 { return stripLocalPrefix(&vn); };
+        if bodyFunction(st, &vn) { return stripLocalPrefix(&vn); };
+        if st.consts.contains(&vn) || st.fns.contains(&vn) { return String::new(); };
+        if scopeLookup(st, &vn) >= 0 { return stripLocalPrefix(&vn); };
+        return String::new();
+    };
+    if ex is AstExpression::TupleIndex {
+        return guardMovedPlaceName(st, (ex as AstExpression::TupleIndex).target, guardLocals, viewNames);
+    };
+    if ex is AstExpression::IfExpr {
+        ie = ex as AstExpression::IfExpr;
+        a = guardMovedPlaceName(st, ie.a, guardLocals, viewNames);
+        if size(&a.bytes) > 0 { return a; };
+        return guardMovedPlaceName(st, ie.b, guardLocals, viewNames);
+    };
+    if ex is AstExpression::BlockExpr {
+        return guardMovedPlaceName(st, (ex as AstExpression::BlockExpr).e, guardLocals, viewNames);
+    };
+    if ex is AstExpression::MatchPlanExpr {
+        mp = ex as AstExpression::MatchPlanExpr;
+        for arm in listItems(&st.nodes, mp.arms) {
+            r = guardMovedPlaceName(st, arm, guardLocals, viewNames);
+            if size(&r.bytes) > 0 { return r; };
+        };
+        return String::new();
+    };
+    c = guardCallOf(st, e);
+    if c.ok && size(&c.args) = 1 && (guardIsField(&c) || guardIsProject(&c) || guardIsCast(&c) || guardPrimIs(&c, AstPrim::DerefOf)) {
+        return guardMovedPlaceName(st, get(&c.args, 0), guardLocals, viewNames);
+    };
+    return String::new();
+};
+
+fn checkGuardNoMove(st: St, argExpr: Int, argTy: Int, guardLocals: &HashSet<String>, viewNames: &HashMap<String, String>) -> St ~ {
+    if st.status != 0 || argTy < 0 { return st; };
+    moved = guardMovedPlaceName(&st, argExpr, guardLocals, viewNames);
+    if size(&moved.bytes) = 0 { return st; };
+    rty = resolve(&st, argTy);
+    k = kindOf(&st, rty);
+    if k = TyKind::Ref || k = TyKind::MutRef { return st; };
+    st = implementsMarker(st, String::fromStr("Copy"), rty);
+    if st.status != 0 { return st; };
+    if !st.ok {
+        return typeErrorSStr(st, catStrS("match guard cannot move or consume non-Copy value '", moved), "'");
+    };
+    return st;
+};
+
+fn checkGuardPlan(st: St, db: &mut DagBuild, plan: Int, types: &List<Int>, idx: &mut Int, guardLocals: &mut HashSet<String>, viewNames: &HashMap<String, String>) -> St ~ {
+    for sid in decisionSteps(&st.nodes, plan) {
+        if st.status != 0 { return st; };
+        snd = nodeIn(&st.nodes, sid);
+        if snd is AstNode::DecisionBind {
+            st = checkGuardStmt(st, db, (snd as AstNode::DecisionBind).stmt, types, idx, guardLocals, viewNames);
+        } else if snd is AstNode::DecisionSwitch {
+            for cid in decisionCases(&st.nodes, (snd as AstNode::DecisionSwitch).cases) {
+                if st.status != 0 { return st; };
+                cnd = nodeIn(&st.nodes, cid);
+                if cnd is AstNode::DecisionCase {
+                    st = checkGuardExpr(st, db, (cnd as AstNode::DecisionCase).test, types, idx, guardLocals, viewNames);
+                };
+            };
+        };
+    };
+    return st;
+};
+
+fn checkGuardStmts(st: St, db: &mut DagBuild, xs: Int, types: &List<Int>, idx: &mut Int, guardLocals: &mut HashSet<String>, viewNames: &HashMap<String, String>) -> St ~ {
+    for sid in listItems(&st.nodes, xs) {
+        if st.status != 0 { return st; };
+        st = checkGuardStmt(st, db, sid, types, idx, guardLocals, viewNames);
+    };
+    return st;
+};
+
+fn checkGuardStmt(st: St, db: &mut DagBuild, s: Int, types: &List<Int>, idx: &mut Int, guardLocals: &mut HashSet<String>, viewNames: &HashMap<String, String>) -> St ~ {
+    if st.status != 0 { return st; };
+    nd = nodeIn(&st.nodes, s);
+    if !(nd is AstNode::Statement) { return st; };
+    stmt = (nd as AstNode::Statement).value;
+    if stmt is AstStatement::ValidationStatement || stmt is AstStatement::Mark { return st; };
+    if stmt is AstStatement::Let {
+        l = stmt as AstStatement::Let;
+        rhsTy = if *idx >= 0 && *idx < size(types) { get(types, *idx) } else { -1 };
+        st = checkGuardExpr(st, db, l.e, types, idx, guardLocals, viewNames);
+        if st.status != 0 { return st; };
+        st = checkGuardNoMove(st, l.e, rhsTy, guardLocals, viewNames);
+        if st.status != 0 { return st; };
+        (*guardLocals).insert(nameText(&st.nodes, l.n));
+        return st;
+    };
+    if stmt is AstStatement::Block {
+        let blkLocals: HashSet<String> = clone(*guardLocals);
+        return checkGuardStmts(st, db, (stmt as AstStatement::Block).xs, types, idx, &mut blkLocals, viewNames);
+    };
+    if stmt is AstStatement::LoopStep {
+        return checkGuardStmt(st, db, (stmt as AstStatement::LoopStep).s, types, idx, guardLocals, viewNames);
+    };
+    if stmt is AstStatement::Break || stmt is AstStatement::Continue {
+        return typeErrorStr(st, "match guard cannot contain loops");
+    };
+    if stmt is AstStatement::If {
+        x = stmt as AstStatement::If;
+        st = checkGuardExpr(st, db, x.e, types, idx, guardLocals, viewNames);
+        if st.status != 0 { return st; };
+        let aLocals: HashSet<String> = clone(*guardLocals);
+        st = checkGuardStmts(st, db, x.a, types, idx, &mut aLocals, viewNames);
+        if st.status != 0 { return st; };
+        let bLocals: HashSet<String> = clone(*guardLocals);
+        return checkGuardStmts(st, db, x.b, types, idx, &mut bLocals, viewNames);
+    };
+    if stmt is AstStatement::MatchPlan {
+        mp = stmt as AstStatement::MatchPlan;
+        st = checkGuardStmts(st, db, mp.setup, types, idx, guardLocals, viewNames);
+        if st.status != 0 { return st; };
+        st = checkGuardPlan(st, db, mp.plan, types, idx, guardLocals, viewNames);
+        if st.status != 0 { return st; };
+        return checkGuardStmts(st, db, mp.arms, types, idx, guardLocals, viewNames);
+    };
+    if stmt is AstStatement::LetElsePlan {
+        le = stmt as AstStatement::LetElsePlan;
+        st = checkGuardStmts(st, db, le.setup, types, idx, guardLocals, viewNames);
+        if st.status != 0 { return st; };
+        st = checkGuardPlan(st, db, le.plan, types, idx, guardLocals, viewNames);
+        if st.status != 0 { return st; };
+        st = checkGuardStmts(st, db, le.otherwise, types, idx, guardLocals, viewNames);
+        if st.status != 0 { return st; };
+        return checkGuardStmts(st, db, le.binders, types, idx, guardLocals, viewNames);
+    };
+    if stmt is AstStatement::Return {
+        return typeErrorStr(st, "match guard cannot contain return");
+    };
+    if stmt is AstStatement::Assign || stmt is AstStatement::AssignDeref || stmt is AstStatement::Dissolve {
+        return typeErrorStr(st, "match guard must be read-only and cannot assign or mutate state");
+    };
+    if stmt is AstStatement::While || stmt is AstStatement::WhileLet || stmt is AstStatement::WhileLetPlan || stmt is AstStatement::PackLoop {
+        return typeErrorStr(st, "match guard cannot contain loops");
+    };
+    return typeErrorStr(st, "match guard must be read-only and cannot contain this statement");
+};
+
+// Returns: 0 = user/template call (paramKinds filled), 1 = stdName builtin ok, 2 = error message in .1.
+fn checkGuardCallSig(st: &St, c: &GuardCall, paramKinds: &mut List<TyKind>) -> (Int, String) ~ {
+    if size(&c.callee.bytes) = 0 { return (2, String::fromStr("match guard cannot perform indirect or unsupported calls")); };
+    if c.callee.eqStr("$await") { return (2, String::fromStr("match guard cannot contain await")); };
+    if isGuardLocalCallee(st, &c.callee) {
+        return (2, catSStr(catStrS("match guard cannot call indirect or local function value '", stripLocalPrefix(&c.callee)), "'"));
+    };
+    ii = st.defState.importedDefs.lookupIndex(&c.callee);
+    if ii >= 0 {
+        entry = st.defState.importedDefs.valueRefAt(ii);
+        if (*entry).kind = DefKind::ExternFn || size(&(*entry).externSymbol.bytes) > 0 {
+            return (2, catSStr(catStrS("match guard cannot call extern function '", c.callee), "'"));
+        };
+    };
+    if isAsyncFnForGuard(st, &c.callee) {
+        return (2, catSStr(catStrS("match guard cannot call async function '", c.callee), "'"));
+    };
+    if isMutatingOrConsumingFnTrait(st, &c.callee) {
+        return (2, String::fromStr("match guard cannot call a mutating or consuming closure"));
+    };
+    fi = st.fns.lookupIndex(&c.callee);
+    if fi >= 0 {
+        ft = resolve(st, *st.fns.valueRefAt(fi));
+        fx = tyAt(st, ft);
+        if fx.kind = TyKind::Forall && size(&fx.args) > 0 {
+            ft = resolve(st, get(&fx.args, 0));
+            fx = tyAt(st, ft);
+        };
+        if fx.kind != TyKind::Fn {
+            return (2, catSStr(catStrS("match guard cannot call unsupported function '", stripLocalPrefix(&c.callee)), "'"));
+        };
+        nParams = if size(&fx.args) > 0 { size(&fx.args) - 1 } else { 0 };
+        for pi in 0..nParams {
+            pk = kindOf(st, resolve(st, get(&fx.args, pi)));
+            if pk = TyKind::MutRef {
+                return (2, catSStr(catStrS("match guard cannot call function with &mut parameter '", stripLocalPrefix(&c.callee)), "'"));
+            };
+            (*paramKinds).push(pk);
+        };
+        return (0, String::new());
+    };
+    si = st.stdNames.lookupIndex(&c.callee);
+    if si >= 0 {
+        bIdx = *st.stdNames.valueRefAt(si);
+        bOpt = builtinOfIndex(st, bIdx);
+        if bOpt is Option::Some {
+            bRec = (bOpt as Option::Some).value;
+            if !guardAllowedBuiltin(&bRec) {
+                return (2, catSStr(catStrS("match guard cannot perform effectful or unsupported operation '", builtinText(&bRec)), "'"));
+            };
+            return (1, String::new());
+        };
+    };
+    baseName = stripGuardGenericSuffix(&c.callee);
+    ti = st.templates.lookupIndex(&baseName);
+    if ti < 0 {
+        return (2, catSStr(catStrS("match guard cannot call indirect or unsupported function '", stripLocalPrefix(&c.callee)), "'"));
+    };
+    tmPtys = clone((*st.templates.valueRefAt(ti)).ptys);
+    for pi in 0..size(&tmPtys) {
+        pk = kindOf(st, resolve(st, get(&tmPtys, pi)));
+        if pk = TyKind::MutRef {
+            return (2, catSStr(catStrS("match guard cannot call function with &mut parameter '", stripLocalPrefix(&c.callee)), "'"));
+        };
+        (*paramKinds).push(pk);
+    };
+    return (0, String::new());
+};
+
+// Inline guard check during elaboration: enforces read-only syntax/builtins, local/parameter shadowing,
+// &mut parameter bans, and non-Copy move bans. Transitive callee, Drop, Clone, and closure purity run
+// post-elaboration in `verifyMatchGuardsPostElab` once all elaborated bodies exist.
+fn checkGuardExpr(st: St, db: &mut DagBuild, e: Int, types: &List<Int>, idx: &mut Int, guardLocals: &mut HashSet<String>, viewNames: &HashMap<String, String>) -> St ~ {
+    if st.status != 0 { return st; };
+    ex = exprOf(&st, e);
+    if ex is AstExpression::Ascribed {
+        return checkGuardExpr(st, db, (ex as AstExpression::Ascribed).e, types, idx, guardLocals, viewNames);
+    };
+    if *idx < size(types) { *idx = *idx + 1; };
+    if ex is AstExpression::Rebind {
+        return checkGuardExpr(st, db, (ex as AstExpression::Rebind).e, types, idx, guardLocals, viewNames);
+    };
+    if ex is AstExpression::Var || ex is AstExpression::StringLit {
+        return st;
+    };
+    if ex is AstExpression::Val {
+        nf = nativeFn(&st.nodes, (ex as AstExpression::Val).v);
+        if nf.ok && isMayDivergeOpt(&st, nf.term) {
+            return typeErrorStr(st, "match guard cannot contain potentially non-terminating (~) closure");
+        };
+        return st;
+    };
+    if ex is AstExpression::TupleIndex {
+        return checkGuardExpr(st, db, (ex as AstExpression::TupleIndex).target, types, idx, guardLocals, viewNames);
+    };
+    if ex is AstExpression::TupleLit {
+        for a in listItems(&st.nodes, (ex as AstExpression::TupleLit).xs) {
+            elemTy = if *idx >= 0 && *idx < size(types) { get(types, *idx) } else { -1 };
+            st = checkGuardExpr(st, db, a, types, idx, guardLocals, viewNames);
+            if st.status != 0 { return st; };
+            st = checkGuardNoMove(st, a, elemTy, guardLocals, viewNames);
+            if st.status != 0 { return st; };
+        };
+        return st;
+    };
+    if ex is AstExpression::IfExpr {
+        ie = ex as AstExpression::IfExpr;
+        st = checkGuardExpr(st, db, ie.c, types, idx, guardLocals, viewNames);
+        if st.status != 0 { return st; };
+        aTy = if *idx >= 0 && *idx < size(types) { get(types, *idx) } else { -1 };
+        st = checkGuardExpr(st, db, ie.a, types, idx, guardLocals, viewNames);
+        if st.status != 0 { return st; };
+        st = checkGuardNoMove(st, ie.a, aTy, guardLocals, viewNames);
+        if st.status != 0 { return st; };
+        bTy = if *idx >= 0 && *idx < size(types) { get(types, *idx) } else { -1 };
+        st = checkGuardExpr(st, db, ie.b, types, idx, guardLocals, viewNames);
+        if st.status != 0 { return st; };
+        return checkGuardNoMove(st, ie.b, bTy, guardLocals, viewNames);
+    };
+    if ex is AstExpression::BlockExpr {
+        be = ex as AstExpression::BlockExpr;
+        let blkLocals: HashSet<String> = clone(*guardLocals);
+        st = checkGuardStmts(st, db, be.xs, types, idx, &mut blkLocals, viewNames);
+        if st.status != 0 { return st; };
+        eTy = if *idx >= 0 && *idx < size(types) { get(types, *idx) } else { -1 };
+        st = checkGuardExpr(st, db, be.e, types, idx, &mut blkLocals, viewNames);
+        if st.status != 0 { return st; };
+        return checkGuardNoMove(st, be.e, eTy, &mut blkLocals, viewNames);
+    };
+    if ex is AstExpression::MatchPlanExpr {
+        mp = ex as AstExpression::MatchPlanExpr;
+        st = checkGuardStmts(st, db, mp.setup, types, idx, guardLocals, viewNames);
+        if st.status != 0 { return st; };
+        st = checkGuardPlan(st, db, mp.plan, types, idx, guardLocals, viewNames);
+        if st.status != 0 { return st; };
+        for arm in listItems(&st.nodes, mp.arms) {
+            armTy = if *idx >= 0 && *idx < size(types) { get(types, *idx) } else { -1 };
+            st = checkGuardExpr(st, db, arm, types, idx, guardLocals, viewNames);
+            if st.status != 0 { return st; };
+            st = checkGuardNoMove(st, arm, armTy, guardLocals, viewNames);
+            if st.status != 0 { return st; };
+        };
+        return st;
+    };
+    if ex is AstExpression::F {
+        f = ex as AstExpression::F;
+        c = guardCallOf(&st, e);
+        hd = exprOf(&st, f.f);
+        if !(hd is AstExpression::Var) && !(hd is AstExpression::Val) {
+            st = checkGuardExpr(st, db, f.f, types, idx, guardLocals, viewNames);
+            if st.status != 0 { return st; };
+            return typeErrorStr(st, "match guard cannot perform indirect function calls");
+        };
+        if guardIsBuiltin(&c) {
+            if guardPrimIs(&c, AstPrim::AwaitOf) || guardPrimIs(&c, AstPrim::AsyncBlock) {
+                return typeErrorStr(st, "match guard cannot contain await or async block");
+            };
+            if guardPrimIs(&c, AstPrim::BorrowMutOf) {
+                return typeErrorStr(st, "match guard cannot take a mutable borrow (&mut)");
+            };
+            if !guardCallAllowed(&c) {
+                return typeErrorSStr(st, catStrS("match guard cannot perform effectful or unsupported operation '", guardBuiltinText(&c)), "'");
+            };
+            isCtor = guardIsCtor(&c);
+            for ai in 0..size(&c.args) {
+                a = get(&c.args, ai);
+                argTy = if *idx >= 0 && *idx < size(types) { get(types, *idx) } else { -1 };
+                st = checkGuardExpr(st, db, a, types, idx, guardLocals, viewNames);
+                if st.status != 0 { return st; };
+                if isCtor {
+                    st = checkGuardNoMove(st, a, argTy, guardLocals, viewNames);
+                    if st.status != 0 { return st; };
+                };
+            };
+            return st;
+        };
+        let paramKinds: List<TyKind> = [];
+        (sigMode, sigErr) = checkGuardCallSig(&st, &c, &mut paramKinds);
+        if sigMode = 2 { return typeError(st, sigErr); };
+        if sigMode = 1 {
+            for ai in 0..size(&c.args) {
+                a = get(&c.args, ai);
+                st = checkGuardExpr(st, db, a, types, idx, guardLocals, viewNames);
+                if st.status != 0 { return st; };
+            };
+            return st;
+        };
+        for ai in 0..size(&c.args) {
+            a = get(&c.args, ai);
+            argTy = if *idx >= 0 && *idx < size(types) { get(types, *idx) } else { -1 };
+            st = checkGuardExpr(st, db, a, types, idx, guardLocals, viewNames);
+            if st.status != 0 { return st; };
+            pk = if ai < size(&paramKinds) { get(&paramKinds, ai) } else { TyKind::Invalid };
+            if pk != TyKind::Ref && pk != TyKind::MutRef {
+                st = checkGuardNoMove(st, a, argTy, guardLocals, viewNames);
+                if st.status != 0 { return st; };
+            };
+        };
+        return st;
+    };
+    return typeErrorStr(st, "unsupported expression in match guard");
+};
+
+// ---- Post-elaboration transitive guard purity checker (runs after checkDefinitions; +0 B on St) ----
+
+struct GuardPostCtx {
+    pub externFns: HashSet<String>,
+    pub fnBodies: HashMap<String, Int>,
+    pub fnTypeStarts: HashMap<String, Int>,
+    pub fnTypeIsGen: HashMap<String, Bool>,
+    pub pureCache: HashMap<String, Bool>,
+    pub dropPureCache: HashMap<String, Bool>,
+    pub clonePureCache: HashMap<String, Bool>,
+};
+
+fn isTrivialStrFieldBorrow(st: &St, e: Int) -> Bool ~ {
+    c = guardCallOf(st, e);
+    if !c.ok || !guardPrimIs(&c, AstPrim::BorrowOf) || size(&c.args) != 1 { return false; };
+    cf = guardCallOf(st, get(&c.args, 0));
+    if !cf.ok || !guardIsField(&cf) || size(&cf.args) != 1 { return false; };
+    recv = exprOf(st, get(&cf.args, 0));
+    if recv is AstExpression::Var { return true; };
+    cd = guardCallOf(st, get(&cf.args, 0));
+    return cd.ok && guardPrimIs(&cd, AstPrim::DerefOf) && size(&cd.args) = 1 && (exprOf(st, get(&cd.args, 0)) is AstExpression::Var);
+};
+
+fn isTrivialStrByteRead(st: &St, e: Int) -> Bool ~ {
+    c = guardCallOf(st, e);
+    if !c.ok || size(&c.args) != 2 { return false; };
+    if !(exprOf(st, get(&c.args, 1)) is AstExpression::Val) { return false; };
+    if guardPrimIs(&c, AstPrim::Get) { return isTrivialStrFieldBorrow(st, get(&c.args, 0)); };
+    if !guardIsBuiltin(&c) && (c.callee.eqStr("std$core$storage$sliceGetByte") || c.callee.startsWith("std$core$storage$sliceGetByte<")) {
+        return isTrivialStrFieldBorrow(st, get(&c.args, 0));
+    };
+    return false;
+};
+
+fn isTrivialStrStaticLit(st: &St, e: Int) -> Bool ~ {
+    c = guardCallOf(st, e);
+    if !c.ok || !guardIsCtor(&c) || size(&c.args) != 1 { return false; };
+    cs = guardCallOf(st, get(&c.args, 0));
+    return cs.ok && guardPrimIs(&cs, AstPrim::StaticBytes) && size(&cs.args) = 1 && (exprOf(st, get(&cs.args, 0)) is AstExpression::Val);
+};
+
+fn isTrivialStrEqCall(st: &St, e: Int) -> Bool ~ {
+    c = guardCallOf(st, e);
+    if !c.ok || guardIsBuiltin(&c) || size(&c.args) != 2 { return false; };
+    if !(c.callee.eqStr("<std$string$string$Str>::same")
+        || c.callee.startsWith("<std$string$string$Str>::same<")
+        || c.callee.eqStr("<std$string$string$String>::eqStr")
+        || c.callee.startsWith("<std$string$string$String>::eqStr<")) {
+        return false;
+    };
+    a0 = get(&c.args, 0);
+    a0Ok = exprOf(st, a0) is AstExpression::Var;
+    if !a0Ok {
+        cd = guardCallOf(st, a0);
+        a0Ok = cd.ok && guardPrimIs(&cd, AstPrim::DerefOf) && size(&cd.args) = 1 && (exprOf(st, get(&cd.args, 0)) is AstExpression::Var);
+    };
+    return a0Ok && isTrivialStrStaticLit(st, get(&c.args, 1));
+};
+
+fn isTrivialPatternTest(st: &St, e: Int) -> Bool ~ {
+    ex = exprOf(st, e);
+    if ex is AstExpression::Var || ex is AstExpression::Val { return true; };
+    if !(ex is AstExpression::F) { return false; };
+    if isTrivialStrEqCall(st, e) { return true; };
+    c = guardCallOf(st, e);
+    if !guardIsBuiltin(&c) { return false; };
+    if guardIsVariantTest(&c) && size(&c.args) = 1 { return exprOf(st, get(&c.args, 0)) is AstExpression::Var; };
+    if guardPrimIs(&c, AstPrim::Not) && size(&c.args) = 1 { return isTrivialPatternTest(st, get(&c.args, 0)); };
+    if (guardRelIs(&c, AstRel::Eq) || guardRelIs(&c, AstRel::Lt) || guardRelIs(&c, AstRel::LtEq) || guardRelIs(&c, AstRel::GtEq)) && size(&c.args) = 2 {
+        a0 = exprOf(st, get(&c.args, 0));
+        a1 = exprOf(st, get(&c.args, 1));
+        if (a0 is AstExpression::Var || a0 is AstExpression::Val) && (a1 is AstExpression::Var || a1 is AstExpression::Val) { return true; };
+        if guardRelIs(&c, AstRel::Eq) && (a1 is AstExpression::Val) && isTrivialStrByteRead(st, get(&c.args, 0)) { return true; };
+        return false;
+    };
+    if guardPrimIs(&c, AstPrim::And) && size(&c.args) = 2 {
+        return isTrivialPatternTest(st, get(&c.args, 0)) && isTrivialPatternTest(st, get(&c.args, 1));
+    };
+    return false;
+};
+
+fn planHasNonTrivialTest(st: &St, plan: Int) -> Bool ~ {
+    for sid in decisionSteps(&st.nodes, plan) {
+        snd = nodeIn(&st.nodes, sid);
+        if snd is AstNode::DecisionBind {
+            if stmtHasNonTrivialPlanTest(st, (snd as AstNode::DecisionBind).stmt) { return true; };
+        } else if snd is AstNode::DecisionSwitch {
+            for cid in decisionCases(&st.nodes, (snd as AstNode::DecisionSwitch).cases) {
+                cnd = nodeIn(&st.nodes, cid);
+                if cnd is AstNode::DecisionCase {
+                    t = (cnd as AstNode::DecisionCase).test;
+                    if !isTrivialPatternTest(st, t) { return true; };
+                };
+            };
+        };
+    };
+    return false;
+};
+
+fn exprHasNonTrivialPlanTest(st: &St, e: Int) -> Bool ~ {
+    ex = exprOf(st, e);
+    if ex is AstExpression::Rebind { return exprHasNonTrivialPlanTest(st, (ex as AstExpression::Rebind).e); };
+    if ex is AstExpression::IfExpr {
+        x = ex as AstExpression::IfExpr;
+        return exprHasNonTrivialPlanTest(st, x.c) || exprHasNonTrivialPlanTest(st, x.a) || exprHasNonTrivialPlanTest(st, x.b);
+    };
+    if ex is AstExpression::BlockExpr {
+        x = ex as AstExpression::BlockExpr;
+        xs = listItems(&st.nodes, x.xs);
+        return stmtsHaveNonTrivialPlanTest(st, &xs) || exprHasNonTrivialPlanTest(st, x.e);
+    };
+    if ex is AstExpression::MatchPlanExpr {
+        mp = ex as AstExpression::MatchPlanExpr;
+        setup = listItems(&st.nodes, mp.setup);
+        if stmtsHaveNonTrivialPlanTest(st, &setup) || planHasNonTrivialTest(st, mp.plan) { return true; };
+        for arm in listItems(&st.nodes, mp.arms) {
+            if exprHasNonTrivialPlanTest(st, arm) { return true; };
+        };
+        return false;
+    };
+    if ex is AstExpression::TupleLit {
+        for a in listItems(&st.nodes, (ex as AstExpression::TupleLit).xs) {
+            if exprHasNonTrivialPlanTest(st, a) { return true; };
+        };
+        return false;
+    };
+    if ex is AstExpression::TupleIndex { return exprHasNonTrivialPlanTest(st, (ex as AstExpression::TupleIndex).target); };
+    if ex is AstExpression::F {
+        c = ex as AstExpression::F;
+        hd = exprOf(st, c.f);
+        if !(hd is AstExpression::Var) && !(hd is AstExpression::Val) && exprHasNonTrivialPlanTest(st, c.f) { return true; };
+        for a in listItems(&st.nodes, c.xs) {
+            if exprHasNonTrivialPlanTest(st, a) { return true; };
+        };
+        return false;
+    };
+    return false;
+};
+
+fn stmtHasNonTrivialPlanTest(st: &St, s: Int) -> Bool ~ {
+    nd = nodeIn(&st.nodes, s);
+    if !(nd is AstNode::Statement) { return false; };
+    stmt = (nd as AstNode::Statement).value;
+    if stmt is AstStatement::AttrDef { return stmtHasNonTrivialPlanTest(st, (stmt as AstStatement::AttrDef).s); };
+    if stmt is AstStatement::BoundedDef { return stmtHasNonTrivialPlanTest(st, (stmt as AstStatement::BoundedDef).s); };
+    if stmt is AstStatement::Assign {
+        ae = (stmt as AstStatement::Assign).e;
+        ex = exprOf(st, ae);
+        if ex is AstExpression::Val {
+            nf = nativeFn(&st.nodes, (ex as AstExpression::Val).v);
+            if nf.ok {
+                bxs = listItems(&st.nodes, nf.stmts);
+                return stmtsHaveNonTrivialPlanTest(st, &bxs);
+            };
+        };
+        return exprHasNonTrivialPlanTest(st, ae);
+    };
+    if stmt is AstStatement::Let { return exprHasNonTrivialPlanTest(st, (stmt as AstStatement::Let).e); };
+    if stmt is AstStatement::Return { return exprHasNonTrivialPlanTest(st, (stmt as AstStatement::Return).e); };
+    if stmt is AstStatement::AssignDeref {
+        d = stmt as AstStatement::AssignDeref;
+        return exprHasNonTrivialPlanTest(st, d.a) || exprHasNonTrivialPlanTest(st, d.b);
+    };
+    if stmt is AstStatement::Block {
+        xs = listItems(&st.nodes, (stmt as AstStatement::Block).xs);
+        return stmtsHaveNonTrivialPlanTest(st, &xs);
+    };
+    if stmt is AstStatement::LoopStep { return stmtHasNonTrivialPlanTest(st, (stmt as AstStatement::LoopStep).s); };
+    if stmt is AstStatement::With {
+        xs = listItems(&st.nodes, (stmt as AstStatement::With).xs);
+        return stmtsHaveNonTrivialPlanTest(st, &xs);
+    };
+    if stmt is AstStatement::If {
+        x = stmt as AstStatement::If;
+        axs = listItems(&st.nodes, x.a);
+        bxs = listItems(&st.nodes, x.b);
+        return exprHasNonTrivialPlanTest(st, x.e) || stmtsHaveNonTrivialPlanTest(st, &axs) || stmtsHaveNonTrivialPlanTest(st, &bxs);
+    };
+    if stmt is AstStatement::While {
+        w = stmt as AstStatement::While;
+        xs = listItems(&st.nodes, w.xs);
+        return exprHasNonTrivialPlanTest(st, w.e) || stmtsHaveNonTrivialPlanTest(st, &xs);
+    };
+    if stmt is AstStatement::PackLoop {
+        pl = stmt as AstStatement::PackLoop;
+        xs = listItems(&st.nodes, pl.xs);
+        return exprHasNonTrivialPlanTest(st, pl.lo) || exprHasNonTrivialPlanTest(st, pl.hi) || stmtsHaveNonTrivialPlanTest(st, &xs);
+    };
+    if stmt is AstStatement::MatchPlan {
+        mp = stmt as AstStatement::MatchPlan;
+        sxs = listItems(&st.nodes, mp.setup);
+        axs = listItems(&st.nodes, mp.arms);
+        return stmtsHaveNonTrivialPlanTest(st, &sxs) || planHasNonTrivialTest(st, mp.plan) || stmtsHaveNonTrivialPlanTest(st, &axs);
+    };
+    if stmt is AstStatement::LetElsePlan {
+        le = stmt as AstStatement::LetElsePlan;
+        sxs = listItems(&st.nodes, le.setup);
+        oxs = listItems(&st.nodes, le.otherwise);
+        bxs = listItems(&st.nodes, le.binders);
+        return stmtsHaveNonTrivialPlanTest(st, &sxs) || planHasNonTrivialTest(st, le.plan) || stmtsHaveNonTrivialPlanTest(st, &oxs) || stmtsHaveNonTrivialPlanTest(st, &bxs);
+    };
+    if stmt is AstStatement::WhileLetPlan {
+        wl = stmt as AstStatement::WhileLetPlan;
+        sxs = listItems(&st.nodes, wl.setup);
+        bxs = listItems(&st.nodes, wl.binders);
+        xxs = listItems(&st.nodes, wl.xs);
+        return stmtsHaveNonTrivialPlanTest(st, &sxs) || planHasNonTrivialTest(st, wl.plan) || stmtsHaveNonTrivialPlanTest(st, &bxs) || stmtsHaveNonTrivialPlanTest(st, &xxs);
+    };
+    return false;
+};
+
+fn stmtsHaveNonTrivialPlanTest(st: &St, stmts: &List<Int>) -> Bool ~ {
+    for s in stmts {
+        if stmtHasNonTrivialPlanTest(st, s) { return true; };
+    };
+    return false;
+};
+
+fn postExprTypesCount(st: &St, e: Int) -> Int ~ {
+    ex = exprOf(st, e);
+    if ex is AstExpression::IfExpr {
+        a = ex as AstExpression::IfExpr;
+        return 1 +| postExprTypesCount(st, a.c) +| postExprTypesCount(st, a.a) +| postExprTypesCount(st, a.b);
+    };
+    if ex is AstExpression::BlockExpr {
+        a = ex as AstExpression::BlockExpr;
+        xs = listItems(&st.nodes, a.xs);
+        return 1 +| postStmtsTypesCount(st, &xs) +| postExprTypesCount(st, a.e);
+    };
+    if ex is AstExpression::MatchPlanExpr {
+        mp = ex as AstExpression::MatchPlanExpr;
+        sxs = listItems(&st.nodes, mp.setup);
+        count = 1 +| postStmtsTypesCount(st, &sxs) +| postPlanTypesCount(st, mp.plan);
+        for arm in listItems(&st.nodes, mp.arms) { count = count +| postExprTypesCount(st, arm); };
+        return count;
+    };
+    if ex is AstExpression::Ascribed { return postExprTypesCount(st, (ex as AstExpression::Ascribed).e); };
+    if ex is AstExpression::Rebind { return 1 +| postExprTypesCount(st, (ex as AstExpression::Rebind).e); };
+    if ex is AstExpression::F {
+        a = ex as AstExpression::F;
+        count = 1;
+        hd = exprOf(st, a.f);
+        if !(hd is AstExpression::Var) && !(hd is AstExpression::Val) { count = count +| postExprTypesCount(st, a.f); };
+        for x in listItems(&st.nodes, a.xs) { count = count +| postExprTypesCount(st, x); };
+        return count;
+    };
+    if ex is AstExpression::TupleLit {
+        count = 1;
+        for x in listItems(&st.nodes, (ex as AstExpression::TupleLit).xs) { count = count +| postExprTypesCount(st, x); };
+        return count;
+    };
+    if ex is AstExpression::TupleIndex { return 1 +| postExprTypesCount(st, (ex as AstExpression::TupleIndex).target); };
+    return 1;
+};
+
+fn postPlanTypesCount(st: &St, plan: Int) -> Int ~ {
+    count = 0;
+    for sid in decisionSteps(&st.nodes, plan) {
+        snd = nodeIn(&st.nodes, sid);
+        if snd is AstNode::DecisionBind {
+            count = count +| postSingleStmtTypesCount(st, (snd as AstNode::DecisionBind).stmt);
+        } else if snd is AstNode::DecisionSwitch {
+            for cid in decisionCases(&st.nodes, (snd as AstNode::DecisionSwitch).cases) {
+                cnd = nodeIn(&st.nodes, cid);
+                if cnd is AstNode::DecisionCase {
+                    count = count +| postExprTypesCount(st, (cnd as AstNode::DecisionCase).test);
+                };
+            };
+        };
+    };
+    return count;
+};
+
+fn postSingleStmtTypesCount(st: &St, s: Int) -> Int ~ {
+    nd = nodeIn(&st.nodes, s);
+    if !(nd is AstNode::Statement) { return 0; };
+    a = (nd as AstNode::Statement).value;
+    if a is AstStatement::AttrDef { return postSingleStmtTypesCount(st, (a as AstStatement::AttrDef).s); };
+    if a is AstStatement::BoundedDef { return postSingleStmtTypesCount(st, (a as AstStatement::BoundedDef).s); };
+    if a is AstStatement::Assign {
+        e = (a as AstStatement::Assign).e;
+        ex = exprOf(st, e);
+        if ex is AstExpression::Val {
+            nf = nativeFn(&st.nodes, (ex as AstExpression::Val).v);
+            if nf.ok {
+                bxs = listItems(&st.nodes, nf.stmts);
+                return postStmtsTypesCount(st, &bxs);
+            };
+        };
+        return postExprTypesCount(st, e);
+    };
+    if a is AstStatement::Let { return postExprTypesCount(st, (a as AstStatement::Let).e); };
+    if a is AstStatement::Return { return postExprTypesCount(st, (a as AstStatement::Return).e); };
+    if a is AstStatement::AssignDeref {
+        d = a as AstStatement::AssignDeref;
+        return postExprTypesCount(st, d.b) +| postExprTypesCount(st, d.a);
+    };
+    if a is AstStatement::Block {
+        xs = listItems(&st.nodes, (a as AstStatement::Block).xs);
+        return postStmtsTypesCount(st, &xs);
+    };
+    if a is AstStatement::LoopStep { return postSingleStmtTypesCount(st, (a as AstStatement::LoopStep).s); };
+    if a is AstStatement::With {
+        xs = listItems(&st.nodes, (a as AstStatement::With).xs);
+        return postStmtsTypesCount(st, &xs);
+    };
+    if a is AstStatement::If {
+        x = a as AstStatement::If;
+        axs = listItems(&st.nodes, x.a);
+        bxs = listItems(&st.nodes, x.b);
+        return postExprTypesCount(st, x.e) +| postStmtsTypesCount(st, &axs) +| postStmtsTypesCount(st, &bxs);
+    };
+    if a is AstStatement::While {
+        w = a as AstStatement::While;
+        xs = listItems(&st.nodes, w.xs);
+        return postExprTypesCount(st, w.e) +| postStmtsTypesCount(st, &xs);
+    };
+    if a is AstStatement::PackLoop {
+        pl = a as AstStatement::PackLoop;
+        xs = listItems(&st.nodes, pl.xs);
+        return 1 +| postExprTypesCount(st, pl.lo) +| postExprTypesCount(st, pl.hi) +| postStmtsTypesCount(st, &xs);
+    };
+    if a is AstStatement::MatchPlan {
+        mp = a as AstStatement::MatchPlan;
+        sxs = listItems(&st.nodes, mp.setup);
+        axs = listItems(&st.nodes, mp.arms);
+        return postStmtsTypesCount(st, &sxs) +| postPlanTypesCount(st, mp.plan) +| postStmtsTypesCount(st, &axs);
+    };
+    if a is AstStatement::LetElsePlan {
+        le = a as AstStatement::LetElsePlan;
+        sxs = listItems(&st.nodes, le.setup);
+        oxs = listItems(&st.nodes, le.otherwise);
+        bxs = listItems(&st.nodes, le.binders);
+        return postStmtsTypesCount(st, &sxs) +| postPlanTypesCount(st, le.plan) +| postStmtsTypesCount(st, &oxs) +| postStmtsTypesCount(st, &bxs);
+    };
+    if a is AstStatement::WhileLetPlan {
+        wl = a as AstStatement::WhileLetPlan;
+        sxs = listItems(&st.nodes, wl.setup);
+        bxs = listItems(&st.nodes, wl.binders);
+        xxs = listItems(&st.nodes, wl.xs);
+        return postStmtsTypesCount(st, &sxs) +| postPlanTypesCount(st, wl.plan) +| postStmtsTypesCount(st, &bxs) +| postStmtsTypesCount(st, &xxs);
+    };
+    return 0;
+};
+
+fn postStmtsTypesCount(st: &St, stmts: &List<Int>) -> Int ~ {
+    count = 0;
+    for s in stmts { count = count +| postSingleStmtTypesCount(st, s); };
+    return count;
+};
+
+fn indexElaboratedStmts(st: &St, stmts: &List<Int>, isGen: Bool, gcx: &mut GuardPostCtx) -> Int ~ {
+    offset = 0;
+    for s in stmts {
+        cur = s;
+        nd = nodeIn(&st.nodes, cur);
+        unwrapping = true;
+        while unwrapping ~ {
+            if nd is AstNode::Statement && (nd as AstNode::Statement).value is AstStatement::AttrDef {
+                cur = ((nd as AstNode::Statement).value as AstStatement::AttrDef).s;
+                nd = nodeIn(&st.nodes, cur);
+            } else if nd is AstNode::Statement && (nd as AstNode::Statement).value is AstStatement::BoundedDef {
+                cur = ((nd as AstNode::Statement).value as AstStatement::BoundedDef).s;
+                nd = nodeIn(&st.nodes, cur);
+            } else {
+                unwrapping = false;
+            };
+        };
+        if nd is AstNode::Statement {
+            sv = (nd as AstNode::Statement).value;
+            if sv is AstStatement::ExternDef {
+                (*gcx).externFns.insert(nameText(&st.nodes, (sv as AstStatement::ExternDef).n));
+            } else if sv is AstStatement::Assign {
+                a = sv as AstStatement::Assign;
+                ex = exprOf(st, a.e);
+                if ex is AstExpression::Val {
+                    v = (ex as AstExpression::Val).v;
+                    if nativeFn(&st.nodes, v).ok {
+                        fname = nameText(&st.nodes, a.n);
+                        (*gcx).fnBodies.insert(clone(fname), v);
+                        (*gcx).fnTypeStarts.insert(clone(fname), offset);
+                        (*gcx).fnTypeIsGen.insert(fname, isGen);
+                    };
+                };
+            };
+        };
+        offset = offset +| postSingleStmtTypesCount(st, s);
+    };
+    return 0;
+};
+
+fn isPostExternFn(st: &St, gcx: &GuardPostCtx, name: &String) -> Bool ~ {
+    if gcx.externFns.contains(name) { return true; };
+    ii = st.defState.importedDefs.lookupIndex(name);
+    if ii >= 0 {
+        entry = st.defState.importedDefs.valueRefAt(ii);
+        if (*entry).kind = DefKind::ExternFn || size(&(*entry).externSymbol.bytes) > 0 { return true; };
+    };
+    return false;
+};
+
+fn isGuardDropTrivialKind(k: TyKind) -> Bool [{}] [{}] {
+    match k {
+        TyKind::Int | TyKind::Byte | TyKind::Bool | TyKind::Word
+        | TyKind::Addr | TyKind::Block | TyKind::Uninit
+        | TyKind::Ref | TyKind::MutRef
+        | TyKind::Forall | TyKind::Fn | TyKind::Float
+        | TyKind::SizeConst | TyKind::SizeParam | TyKind::SizeVar | TyKind::SizeAssoc
+        | TyKind::RegionSystem | TyKind::RegionParam | TyKind::RegionLocal | TyKind::RegionVar | TyKind::RegionKind
+        | TyKind::LifetimeScoped | TyKind::LifetimeStatic | TyKind::LifetimeParam | TyKind::LifetimeVar
+        | TyKind::IfaceParam | TyKind::IfaceTrait | TyKind::IfaceVar
+        | TyKind::ValueError | TyKind::Dynamic | TyKind::Invalid => { return true; },
+        _ => { return false; },
+    };
+};
+
+fn isGuardValueTypeArgKind(k: TyKind) -> Bool [{}] [{}] {
+    match k {
+        TyKind::SizeConst | TyKind::SizeParam | TyKind::SizeVar | TyKind::SizeAssoc
+        | TyKind::RegionSystem | TyKind::RegionParam | TyKind::RegionLocal | TyKind::RegionVar | TyKind::RegionKind
+        | TyKind::LifetimeScoped | TyKind::LifetimeStatic | TyKind::LifetimeParam | TyKind::LifetimeVar
+        | TyKind::IfaceParam | TyKind::IfaceTrait | TyKind::IfaceVar
+        | TyKind::ValueError | TyKind::Dynamic | TyKind::Invalid => { return false; },
+        _ => { return true; },
+    };
+};
+
+fn checkGuardTypeDropPure(st: St, gcx: &mut GuardPostCtx, t0: Int, dropSeen: &mut HashSet<String>, callSeen: &mut HashSet<String>, mainTypes: &List<Int>, genTypes: &List<Int>) -> St ~ {
+    if st.status != 0 { return st; };
+    if t0 < 0 { return typeErrorStr(st, "match guard cannot verify Drop purity of unknown type"); };
+    t = resolve(&st, t0);
+    ty = tyAt(&st, t);
+    if isGuardDropTrivialKind(ty.kind) {
+        return st;
+    };
+    key = render(&st, t);
+    ci = (*gcx).dropPureCache.lookupIndex(&key);
+    if ci >= 0 {
+        if *(*gcx).dropPureCache.valueRefAt(ci) { return st; };
+        return typeErrorSStr(st, catStrS("match guard cannot construct or drop value of type '", key), "' with impure Drop");
+    };
+    if (*dropSeen).contains(&key) { return st; };
+    if ty.kind = TyKind::Param || ty.kind = TyKind::Var || ty.kind = TyKind::Proj {
+        st = implementsMarker(st, String::fromStr("Copy"), t);
+        if st.status != 0 { return st; };
+        if !st.ok {
+            return typeErrorSStr(st, catStrS("match guard cannot construct or drop generic non-Copy type '", key), "'");
+        };
+        (*gcx).dropPureCache.insert(key, true);
+        return st;
+    };
+    (*dropSeen).insert(clone(key));
+    if ty.kind = TyKind::Tuple {
+        args = clone(ty.args);
+        for a in &args {
+            st = checkGuardTypeDropPure(st, gcx, a, dropSeen, callSeen, mainTypes, genTypes);
+            if st.status != 0 { return st; };
+        };
+        (*gcx).dropPureCache.insert(key, true);
+        return st;
+    };
+    if ty.kind = TyKind::Array {
+        if size(&ty.args) > 0 {
+            st = checkGuardTypeDropPure(st, gcx, get(&ty.args, 0), dropSeen, callSeen, mainTypes, genTypes);
+            if st.status != 0 { return st; };
+        };
+        (*gcx).dropPureCache.insert(key, true);
+        return st;
+    };
+    if ty.kind = TyKind::Variant {
+        vname = clone(ty.name);
+        cti = st.ctors.lookupIndex(&vname);
+        if cti < 0 {
+            return typeErrorSStr(st, catStrS("match guard cannot verify Drop purity of unknown variant '", key), "'");
+        };
+        ownerName = clone((*st.ctors.valueRefAt(cti)).owner);
+        ownerBase = String::fromStr(baseNameOf(&ownerName));
+        ftys = clone((*st.ctors.valueRefAt(cti)).types);
+        if st.drops.contains(&ownerName) || st.drops.contains(&ownerBase) {
+            dropOwner = if st.drops.contains(&ownerName) { clone(ownerName) } else { clone(ownerBase) };
+            dropProto = protocolName(&st, "Drop");
+            dropMethod = String::fromStr("drop");
+            dropFn = implFunctionName(&dropOwner, &dropProto, &dropMethod);
+            st = checkGuardCalleePure(st, gcx, &dropFn, callSeen, mainTypes, genTypes);
+            if st.status != 0 { return st; };
+        };
+        for ft in &ftys {
+            st = checkGuardTypeDropPure(st, gcx, ft, dropSeen, callSeen, mainTypes, genTypes);
+            if st.status != 0 { return st; };
+        };
+        (*gcx).dropPureCache.insert(key, true);
+        return st;
+    };
+    if ty.kind = TyKind::Named {
+        tname = clone(ty.name);
+        targs = clone(ty.args);
+        if st.drops.contains(&tname) {
+            if tname.eqStr("std$string$string$String") {
+                (*gcx).dropPureCache.insert(key, true);
+                return st;
+            };
+            if tname.eqStr("std$core$types$Box") || tname.eqStr("std$core$types$List") || tname.eqStr("std$rc$rc$Rc") || tname.eqStr("std$arc$arc$Arc") {
+                for a in &targs {
+                    if isGuardValueTypeArgKind(kindOf(&st, resolve(&st, a))) {
+                        st = checkGuardTypeDropPure(st, gcx, a, dropSeen, callSeen, mainTypes, genTypes);
+                        if st.status != 0 { return st; };
+                    };
+                };
+                (*gcx).dropPureCache.insert(key, true);
+                return st;
+            };
+            dropProto = protocolName(&st, "Drop");
+            dropMethod = String::fromStr("drop");
+            dropFn = implFunctionName(&tname, &dropProto, &dropMethod);
+            st = checkGuardCalleePure(st, gcx, &dropFn, callSeen, mainTypes, genTypes);
+            if st.status != 0 { return st; };
+        };
+        for a in &targs {
+            if isGuardValueTypeArgKind(kindOf(&st, resolve(&st, a))) {
+                st = checkGuardTypeDropPure(st, gcx, a, dropSeen, callSeen, mainTypes, genTypes);
+                if st.status != 0 { return st; };
+            };
+        };
+        fam = instanceName(&st, t);
+        fi = st.types.lookupIndex(&fam);
+        if fi < 0 { fi = st.types.lookupIndex(&tname); };
+        if fi >= 0 {
+            ctors = clone(*st.types.valueRefAt(fi));
+            for cname in &ctors {
+                cti = st.ctors.lookupIndex(&cname);
+                if cti >= 0 {
+                    ftys = clone((*st.ctors.valueRefAt(cti)).types);
+                    for ft in &ftys {
+                        st = checkGuardTypeDropPure(st, gcx, ft, dropSeen, callSeen, mainTypes, genTypes);
+                        if st.status != 0 { return st; };
+                    };
+                };
+            };
+        };
+        (*gcx).dropPureCache.insert(key, true);
+        return st;
+    };
+    return typeErrorSStr(st, catStrS("match guard cannot verify Drop purity of unmodelled type '", key), "'");
+};
+
+fn checkGuardTypeClonePure(st: St, gcx: &mut GuardPostCtx, t0: Int, cloneSeen: &mut HashSet<String>, callSeen: &mut HashSet<String>, mainTypes: &List<Int>, genTypes: &List<Int>) -> St ~ {
+    if st.status != 0 { return st; };
+    if t0 < 0 { return typeErrorStr(st, "match guard cannot verify Clone purity of unknown type"); };
+    t = resolve(&st, t0);
+    ty = tyAt(&st, t);
+    if ty.kind = TyKind::Ref || ty.kind = TyKind::MutRef { return st; };
+    st = implementsMarker(st, String::fromStr("Copy"), t);
+    if st.status != 0 { return st; };
+    if st.ok { return st; };
+    key = render(&st, t);
+    ci = (*gcx).clonePureCache.lookupIndex(&key);
+    if ci >= 0 {
+        if *(*gcx).clonePureCache.valueRefAt(ci) { return st; };
+        return typeErrorSStr(st, catStrS("match guard cannot clone value of type '", key), "' with impure Clone");
+    };
+    if (*cloneSeen).contains(&key) { return st; };
+    if ty.kind = TyKind::Param || ty.kind = TyKind::Var || ty.kind = TyKind::Proj {
+        return typeErrorSStr(st, catStrS("match guard cannot clone generic non-Copy type '", key), "'");
+    };
+    (*cloneSeen).insert(clone(key));
+    if ty.kind = TyKind::Tuple {
+        args = clone(ty.args);
+        for a in &args {
+            st = checkGuardTypeClonePure(st, gcx, a, cloneSeen, callSeen, mainTypes, genTypes);
+            if st.status != 0 { return st; };
+        };
+        (*gcx).clonePureCache.insert(key, true);
+        return st;
+    };
+    if ty.kind = TyKind::Array {
+        if size(&ty.args) > 0 {
+            st = checkGuardTypeClonePure(st, gcx, get(&ty.args, 0), cloneSeen, callSeen, mainTypes, genTypes);
+            if st.status != 0 { return st; };
+        };
+        (*gcx).clonePureCache.insert(key, true);
+        return st;
+    };
+    if ty.kind = TyKind::Named {
+        tname = clone(ty.name);
+        targs = clone(ty.args);
+        if tname.eqStr("std$string$string$String") {
+            (*gcx).clonePureCache.insert(key, true);
+            return st;
+        };
+        if tname.eqStr("std$core$types$Box") || tname.eqStr("std$core$types$List") || tname.eqStr("std$core$types$Option") || tname.eqStr("std$core$types$Result") || tname.eqStr("std$rc$rc$Rc") || tname.eqStr("std$arc$arc$Arc") {
+            for a in &targs {
+                if isGuardValueTypeArgKind(kindOf(&st, resolve(&st, a))) {
+                    st = checkGuardTypeClonePure(st, gcx, a, cloneSeen, callSeen, mainTypes, genTypes);
+                    if st.status != 0 { return st; };
+                };
+            };
+            (*gcx).clonePureCache.insert(key, true);
+            return st;
+        };
+        cloneProto = protocolName(&st, "Clone");
+        cloneMethod = String::fromStr("clone");
+        cloneFn = implFunctionName(&tname, &cloneProto, &cloneMethod);
+        st = checkGuardCalleePure(st, gcx, &cloneFn, callSeen, mainTypes, genTypes);
+        if st.status != 0 { return st; };
+        (*gcx).clonePureCache.insert(key, true);
+        return st;
+    };
+    return typeErrorSStr(st, catStrS("match guard cannot clone unverified type '", key), "'");
+};
+
+fn checkGuardElemAccessPure(st: St, gcx: &mut GuardPostCtx, elemTy: Int, callSeen: &mut HashSet<String>, mainTypes: &List<Int>, genTypes: &List<Int>) -> St ~ {
+    if st.status != 0 { return st; };
+    if elemTy < 0 { return typeErrorStr(st, "match guard cannot verify element Copy/Clone purity of unknown type"); };
+    let cloneSeen: HashSet<String> = HashSet::new();
+    st = checkGuardTypeClonePure(st, gcx, elemTy, &mut cloneSeen, callSeen, mainTypes, genTypes);
+    if st.status != 0 { return st; };
+    let dropSeen: HashSet<String> = HashSet::new();
+    return checkGuardTypeDropPure(st, gcx, elemTy, &mut dropSeen, callSeen, mainTypes, genTypes);
+};
+
+fn checkPureBodyPlan(st: St, gcx: &mut GuardPostCtx, plan: Int, types: &List<Int>, idx: &mut Int, bodyLocals: &mut HashSet<String>, callSeen: &mut HashSet<String>, mainTypes: &List<Int>, genTypes: &List<Int>) -> St ~ {
+    for sid in decisionSteps(&st.nodes, plan) {
+        if st.status != 0 { return st; };
+        snd = nodeIn(&st.nodes, sid);
+        if snd is AstNode::DecisionBind {
+            st = checkPureBodyStmt(st, gcx, (snd as AstNode::DecisionBind).stmt, types, idx, bodyLocals, callSeen, mainTypes, genTypes);
+        } else if snd is AstNode::DecisionSwitch {
+            for cid in decisionCases(&st.nodes, (snd as AstNode::DecisionSwitch).cases) {
+                if st.status != 0 { return st; };
+                cnd = nodeIn(&st.nodes, cid);
+                if cnd is AstNode::DecisionCase {
+                    st = checkPureBodyExpr(st, gcx, (cnd as AstNode::DecisionCase).test, types, idx, bodyLocals, callSeen, mainTypes, genTypes);
+                };
+            };
+        };
+    };
+    return st;
+};
+
+fn checkPureBodyStmts(st: St, gcx: &mut GuardPostCtx, xs: Int, types: &List<Int>, idx: &mut Int, bodyLocals: &mut HashSet<String>, callSeen: &mut HashSet<String>, mainTypes: &List<Int>, genTypes: &List<Int>) -> St ~ {
+    for sid in listItems(&st.nodes, xs) {
+        if st.status != 0 { return st; };
+        st = checkPureBodyStmt(st, gcx, sid, types, idx, bodyLocals, callSeen, mainTypes, genTypes);
+    };
+    return st;
+};
+
+fn checkPureBodyStmt(st: St, gcx: &mut GuardPostCtx, s: Int, types: &List<Int>, idx: &mut Int, bodyLocals: &mut HashSet<String>, callSeen: &mut HashSet<String>, mainTypes: &List<Int>, genTypes: &List<Int>) -> St ~ {
+    if st.status != 0 { return st; };
+    nd = nodeIn(&st.nodes, s);
+    if !(nd is AstNode::Statement) { return st; };
+    stmt = (nd as AstNode::Statement).value;
+    if stmt is AstStatement::ValidationStatement || stmt is AstStatement::Mark { return st; };
+    if stmt is AstStatement::Return {
+        return checkPureBodyExpr(st, gcx, (stmt as AstStatement::Return).e, types, idx, bodyLocals, callSeen, mainTypes, genTypes);
+    };
+    if stmt is AstStatement::Let {
+        l = stmt as AstStatement::Let;
+        rhsTy = if *idx >= 0 && *idx < size(types) { get(types, *idx) } else { -1 };
+        st = checkPureBodyExpr(st, gcx, l.e, types, idx, bodyLocals, callSeen, mainTypes, genTypes);
+        if st.status != 0 { return st; };
+        let dropSeen: HashSet<String> = HashSet::new();
+        st = checkGuardTypeDropPure(st, gcx, rhsTy, &mut dropSeen, callSeen, mainTypes, genTypes);
+        if st.status != 0 { return st; };
+        (*bodyLocals).insert(nameText(&st.nodes, l.n));
+        return st;
+    };
+    if stmt is AstStatement::Assign {
+        a = stmt as AstStatement::Assign;
+        rhsTy = if *idx >= 0 && *idx < size(types) { get(types, *idx) } else { -1 };
+        st = checkPureBodyExpr(st, gcx, a.e, types, idx, bodyLocals, callSeen, mainTypes, genTypes);
+        if st.status != 0 { return st; };
+        let dropSeen: HashSet<String> = HashSet::new();
+        st = checkGuardTypeDropPure(st, gcx, rhsTy, &mut dropSeen, callSeen, mainTypes, genTypes);
+        if st.status != 0 { return st; };
+        (*bodyLocals).insert(nameText(&st.nodes, a.n));
+        return st;
+    };
+    if stmt is AstStatement::Block {
+        let blkLocals: HashSet<String> = clone(*bodyLocals);
+        return checkPureBodyStmts(st, gcx, (stmt as AstStatement::Block).xs, types, idx, &mut blkLocals, callSeen, mainTypes, genTypes);
+    };
+    if stmt is AstStatement::Break || stmt is AstStatement::Continue { return st; };
+    if stmt is AstStatement::LoopStep {
+        return checkPureBodyStmt(st, gcx, (stmt as AstStatement::LoopStep).s, types, idx, bodyLocals, callSeen, mainTypes, genTypes);
+    };
+    if stmt is AstStatement::If {
+        x = stmt as AstStatement::If;
+        st = checkPureBodyExpr(st, gcx, x.e, types, idx, bodyLocals, callSeen, mainTypes, genTypes);
+        if st.status != 0 { return st; };
+        let aLocals: HashSet<String> = clone(*bodyLocals);
+        st = checkPureBodyStmts(st, gcx, x.a, types, idx, &mut aLocals, callSeen, mainTypes, genTypes);
+        if st.status != 0 { return st; };
+        let bLocals: HashSet<String> = clone(*bodyLocals);
+        return checkPureBodyStmts(st, gcx, x.b, types, idx, &mut bLocals, callSeen, mainTypes, genTypes);
+    };
+    if stmt is AstStatement::MatchPlan {
+        mp = stmt as AstStatement::MatchPlan;
+        st = checkPureBodyStmts(st, gcx, mp.setup, types, idx, bodyLocals, callSeen, mainTypes, genTypes);
+        if st.status != 0 { return st; };
+        st = checkPureBodyPlan(st, gcx, mp.plan, types, idx, bodyLocals, callSeen, mainTypes, genTypes);
+        if st.status != 0 { return st; };
+        let armLocals: HashSet<String> = clone(*bodyLocals);
+        return checkPureBodyStmts(st, gcx, mp.arms, types, idx, &mut armLocals, callSeen, mainTypes, genTypes);
+    };
+    if stmt is AstStatement::LetElsePlan {
+        le = stmt as AstStatement::LetElsePlan;
+        st = checkPureBodyStmts(st, gcx, le.setup, types, idx, bodyLocals, callSeen, mainTypes, genTypes);
+        if st.status != 0 { return st; };
+        st = checkPureBodyPlan(st, gcx, le.plan, types, idx, bodyLocals, callSeen, mainTypes, genTypes);
+        if st.status != 0 { return st; };
+        let oLocals: HashSet<String> = clone(*bodyLocals);
+        st = checkPureBodyStmts(st, gcx, le.otherwise, types, idx, &mut oLocals, callSeen, mainTypes, genTypes);
+        if st.status != 0 { return st; };
+        return checkPureBodyStmts(st, gcx, le.binders, types, idx, bodyLocals, callSeen, mainTypes, genTypes);
+    };
+    return typeErrorStr(st, "match guard cannot call function containing mutating, looping, or effectful statements");
+};
+
+fn checkPureBodyExpr(st: St, gcx: &mut GuardPostCtx, e: Int, types: &List<Int>, idx: &mut Int, bodyLocals: &mut HashSet<String>, callSeen: &mut HashSet<String>, mainTypes: &List<Int>, genTypes: &List<Int>) -> St ~ {
+    if st.status != 0 { return st; };
+    ex = exprOf(&st, e);
+    if ex is AstExpression::Ascribed {
+        return checkPureBodyExpr(st, gcx, (ex as AstExpression::Ascribed).e, types, idx, bodyLocals, callSeen, mainTypes, genTypes);
+    };
+    myTy = if *idx >= 0 && *idx < size(types) { get(types, *idx) } else { -1 };
+    if *idx < size(types) { *idx = *idx + 1; };
+    if ex is AstExpression::Rebind {
+        return checkPureBodyExpr(st, gcx, (ex as AstExpression::Rebind).e, types, idx, bodyLocals, callSeen, mainTypes, genTypes);
+    };
+    if ex is AstExpression::Var || ex is AstExpression::StringLit { return st; };
+    if ex is AstExpression::Val {
+        nf = nativeFn(&st.nodes, (ex as AstExpression::Val).v);
+        if nf.ok {
+            return typeErrorStr(st, "match guard cannot contain unlowered closure value");
+        };
+        return st;
+    };
+    if ex is AstExpression::TupleIndex {
+        return checkPureBodyExpr(st, gcx, (ex as AstExpression::TupleIndex).target, types, idx, bodyLocals, callSeen, mainTypes, genTypes);
+    };
+    if ex is AstExpression::TupleLit {
+        for a in listItems(&st.nodes, (ex as AstExpression::TupleLit).xs) {
+            st = checkPureBodyExpr(st, gcx, a, types, idx, bodyLocals, callSeen, mainTypes, genTypes);
+            if st.status != 0 { return st; };
+        };
+        let dropSeen: HashSet<String> = HashSet::new();
+        return checkGuardTypeDropPure(st, gcx, myTy, &mut dropSeen, callSeen, mainTypes, genTypes);
+    };
+    if ex is AstExpression::IfExpr {
+        ie = ex as AstExpression::IfExpr;
+        st = checkPureBodyExpr(st, gcx, ie.c, types, idx, bodyLocals, callSeen, mainTypes, genTypes);
+        if st.status != 0 { return st; };
+        st = checkPureBodyExpr(st, gcx, ie.a, types, idx, bodyLocals, callSeen, mainTypes, genTypes);
+        if st.status != 0 { return st; };
+        return checkPureBodyExpr(st, gcx, ie.b, types, idx, bodyLocals, callSeen, mainTypes, genTypes);
+    };
+    if ex is AstExpression::BlockExpr {
+        be = ex as AstExpression::BlockExpr;
+        let blkLocals: HashSet<String> = clone(*bodyLocals);
+        st = checkPureBodyStmts(st, gcx, be.xs, types, idx, &mut blkLocals, callSeen, mainTypes, genTypes);
+        if st.status != 0 { return st; };
+        return checkPureBodyExpr(st, gcx, be.e, types, idx, &mut blkLocals, callSeen, mainTypes, genTypes);
+    };
+    if ex is AstExpression::MatchPlanExpr {
+        mp = ex as AstExpression::MatchPlanExpr;
+        let mpLocals: HashSet<String> = clone(*bodyLocals);
+        st = checkPureBodyStmts(st, gcx, mp.setup, types, idx, &mut mpLocals, callSeen, mainTypes, genTypes);
+        if st.status != 0 { return st; };
+        st = checkPureBodyPlan(st, gcx, mp.plan, types, idx, &mut mpLocals, callSeen, mainTypes, genTypes);
+        if st.status != 0 { return st; };
+        for arm in listItems(&st.nodes, mp.arms) {
+            let armLocals: HashSet<String> = clone(mpLocals);
+            st = checkPureBodyExpr(st, gcx, arm, types, idx, &mut armLocals, callSeen, mainTypes, genTypes);
+            if st.status != 0 { return st; };
+        };
+        return st;
+    };
+    if ex is AstExpression::F {
+        f = ex as AstExpression::F;
+        c = guardCallOf(&st, e);
+        hd = exprOf(&st, f.f);
+        if !(hd is AstExpression::Var) && !(hd is AstExpression::Val) {
+            return typeErrorStr(st, "match guard cannot perform indirect function calls");
+        };
+        if guardIsBuiltin(&c) {
+            if guardPrimIs(&c, AstPrim::AwaitOf) || guardPrimIs(&c, AstPrim::AsyncBlock) {
+                return typeErrorStr(st, "match guard cannot call function containing await or async block");
+            };
+            if guardPrimIs(&c, AstPrim::BorrowMutOf) {
+                return typeErrorStr(st, "match guard cannot call function taking a mutable borrow (&mut)");
+            };
+            if !guardCallAllowed(&c) {
+                return typeErrorSStr(st, catStrS("match guard cannot call function performing effectful operation '", guardBuiltinText(&c)), "'");
+            };
+            for ai in 0..size(&c.args) {
+                st = checkPureBodyExpr(st, gcx, get(&c.args, ai), types, idx, bodyLocals, callSeen, mainTypes, genTypes);
+                if st.status != 0 { return st; };
+            };
+            if guardIsCtor(&c) {
+                let dropSeen: HashSet<String> = HashSet::new();
+                st = checkGuardTypeDropPure(st, gcx, myTy, &mut dropSeen, callSeen, mainTypes, genTypes);
+                if st.status != 0 { return st; };
+                cname = ctorNameOfHead(&st, c.head);
+                if size(&cname.bytes) > 0 && st.defState.closureStructs.contains(&cname) {
+                    bodyFn = catSStr(cname, "$body");
+                    st = checkGuardCalleePure(st, gcx, &bodyFn, callSeen, mainTypes, genTypes);
+                    if st.status != 0 { return st; };
+                };
+            } else if guardPrimIs(&c, AstPrim::Get) || guardPrimIs(&c, AstPrim::First) || guardPrimIs(&c, AstPrim::Last) {
+                st = checkGuardElemAccessPure(st, gcx, myTy, callSeen, mainTypes, genTypes);
+                if st.status != 0 { return st; };
+            };
+            return st;
+        };
+        if size(&c.callee.bytes) = 0 {
+            return typeErrorStr(st, "match guard cannot perform indirect or unsupported calls");
+        };
+        if c.callee.eqStr("$await") {
+            return typeErrorStr(st, "match guard cannot call function containing await");
+        };
+        // Reject calls through parameters or local variables even if they shadow a pure global function.
+        if (*bodyLocals).contains(&c.callee) || c.callee.startsWith("$local ") {
+            return typeErrorSStr(st, catStrS("match guard cannot call indirect or local function value '", stripLocalPrefix(&c.callee)), "'");
+        };
+        for ai in 0..size(&c.args) {
+            st = checkPureBodyExpr(st, gcx, get(&c.args, ai), types, idx, bodyLocals, callSeen, mainTypes, genTypes);
+            if st.status != 0 { return st; };
+        };
+        si = st.stdNames.lookupIndex(&c.callee);
+        if si >= 0 && st.fns.lookupIndex(&c.callee) < 0 {
+            bIdx = *st.stdNames.valueRefAt(si);
+            bOpt = builtinOfIndex(&st, bIdx);
+            if bOpt is Option::Some {
+                bRec = (bOpt as Option::Some).value;
+                if !guardAllowedBuiltin(&bRec) {
+                    return typeErrorSStr(st, catStrS("match guard cannot perform effectful or unsupported operation '", builtinText(&bRec)), "'");
+                };
+                if bRec is AstBuiltin::Primitive && isElemAccessPrim((bRec as AstBuiltin::Primitive).op) {
+                    return checkGuardElemAccessPure(st, gcx, myTy, callSeen, mainTypes, genTypes);
+                };
+                return st;
+            };
+        };
+        if isGuardCloneGetterAllowlisted(&c.callee) {
+            return checkGuardElemAccessPure(st, gcx, myTy, callSeen, mainTypes, genTypes);
+        };
+        st = checkGuardCalleePure(st, gcx, &c.callee, callSeen, mainTypes, genTypes);
+        if st.status != 0 { return st; };
+        let dropSeen: HashSet<String> = HashSet::new();
+        return checkGuardTypeDropPure(st, gcx, myTy, &mut dropSeen, callSeen, mainTypes, genTypes);
+    };
+    return typeErrorStr(st, "match guard cannot call function containing unsupported expressions");
+};
+
+fn checkGuardCalleePure(st: St, gcx: &mut GuardPostCtx, callee: &String, callSeen: &mut HashSet<String>, mainTypes: &List<Int>, genTypes: &List<Int>) -> St ~ {
+    if st.status != 0 { return st; };
+    ci = (*gcx).pureCache.lookupIndex(callee);
+    if ci >= 0 {
+        if *(*gcx).pureCache.valueRefAt(ci) { return st; };
+        return typeErrorSStr(st, catStrS("match guard cannot call impure or effectful function '", stripLocalPrefix(callee)), "'");
+    };
+    if (*callSeen).contains(callee) { return st; };
+    if isPostExternFn(&st, gcx, callee) {
+        return typeErrorSStr(st, catStrS("match guard cannot call extern function '", clone(*callee)), "'");
+    };
+    if isAsyncFnForGuard(&st, callee) {
+        return typeErrorSStr(st, catStrS("match guard cannot call async function '", clone(*callee)), "'");
+    };
+    if isMutatingOrConsumingFnTrait(&st, callee) {
+        return typeErrorStr(st, "match guard cannot call a mutating or consuming closure");
+    };
+    fi = st.fns.lookupIndex(callee);
+    if fi >= 0 {
+        ft = resolve(&st, *st.fns.valueRefAt(fi));
+        fx = tyAt(&st, ft);
+        if fx.kind = TyKind::Forall && size(&fx.args) > 0 {
+            ft = resolve(&st, get(&fx.args, 0));
+            fx = tyAt(&st, ft);
+        };
+        if fx.kind = TyKind::Fn {
+            nParams = if size(&fx.args) > 0 { size(&fx.args) - 1 } else { 0 };
+            for pi in 0..nParams {
+                if kindOf(&st, resolve(&st, get(&fx.args, pi))) = TyKind::MutRef {
+                    return typeErrorSStr(st, catStrS("match guard cannot call function with &mut parameter '", stripLocalPrefix(callee)), "'");
+                };
+            };
+        };
+    };
+    // Inspect ONLY elaborated concrete bodies in `gcx.fnBodies` (never parsed bodies or unelaborated templates).
+    bi = (*gcx).fnBodies.lookupIndex(callee);
+    if bi >= 0 {
+        vNode = *(*gcx).fnBodies.valueRefAt(bi);
+        nf = nativeFn(&st.nodes, vNode);
+        if nf.ok {
+            if isMayDivergeOpt(&st, nf.term) {
+                return typeErrorSStr(st, catStrS("match guard cannot call potentially non-terminating (~) function '", stripLocalPrefix(callee)), "'");
+            };
+            tsIdx = (*gcx).fnTypeStarts.lookupIndex(callee);
+            igIdx = (*gcx).fnTypeIsGen.lookupIndex(callee);
+            bodyStart = if tsIdx >= 0 { *(*gcx).fnTypeStarts.valueRefAt(tsIdx) } else { 0 };
+            isGen = igIdx >= 0 && *(*gcx).fnTypeIsGen.valueRefAt(igIdx);
+            let bLocals: HashSet<String> = HashSet::new();
+            for pnm in namesText(&st.nodes, nf.ps) { bLocals.insert(clone(pnm)); };
+            (*callSeen).insert(clone(*callee));
+            bodyCursor = bodyStart;
+            if isGen {
+                st = checkPureBodyStmts(st, gcx, nf.stmts, genTypes, &mut bodyCursor, &mut bLocals, callSeen, mainTypes, genTypes);
+            } else {
+                st = checkPureBodyStmts(st, gcx, nf.stmts, mainTypes, &mut bodyCursor, &mut bLocals, callSeen, mainTypes, genTypes);
+            };
+            if st.status != 0 { return st; };
+            (*gcx).pureCache.insert(clone(*callee), true);
+            return st;
+        };
+    };
+    if isGuardStdReadOnlyAllowlisted(callee) {
+        (*gcx).pureCache.insert(clone(*callee), true);
+        return st;
+    };
+    return typeErrorSStr(st, catStrS("match guard cannot call unverified or potentially effectful function '", stripLocalPrefix(callee)), "'");
+};
+
+fn walkPostPlan(st: St, gcx: &mut GuardPostCtx, plan: Int, types: &List<Int>, idx: &mut Int, curLocals: &mut HashSet<String>, mainTypes: &List<Int>, genTypes: &List<Int>) -> St ~ {
+    for sid in decisionSteps(&st.nodes, plan) {
+        if st.status != 0 { return st; };
+        snd = nodeIn(&st.nodes, sid);
+        if snd is AstNode::DecisionBind {
+            st = walkPostStmt(st, gcx, (snd as AstNode::DecisionBind).stmt, types, idx, curLocals, mainTypes, genTypes);
+        } else if snd is AstNode::DecisionSwitch {
+            for cid in decisionCases(&st.nodes, (snd as AstNode::DecisionSwitch).cases) {
+                if st.status != 0 { return st; };
+                cnd = nodeIn(&st.nodes, cid);
+                if cnd is AstNode::DecisionCase {
+                    t = (cnd as AstNode::DecisionCase).test;
+                    if isTrivialPatternTest(&st, t) {
+                        *idx = *idx +| postExprTypesCount(&st, t);
+                    } else {
+                        let callSeen: HashSet<String> = HashSet::new();
+                        let gLocals: HashSet<String> = clone(*curLocals);
+                        st = checkPureBodyExpr(st, gcx, t, types, idx, &mut gLocals, &mut callSeen, mainTypes, genTypes);
+                        if st.status != 0 { return st; };
+                    };
+                };
+            };
+        };
+    };
+    return st;
+};
+
+fn walkPostExpr(st: St, gcx: &mut GuardPostCtx, e: Int, types: &List<Int>, idx: &mut Int, curLocals: &mut HashSet<String>, mainTypes: &List<Int>, genTypes: &List<Int>) -> St ~ {
+    if st.status != 0 { return st; };
+    ex = exprOf(&st, e);
+    if ex is AstExpression::Ascribed {
+        return walkPostExpr(st, gcx, (ex as AstExpression::Ascribed).e, types, idx, curLocals, mainTypes, genTypes);
+    };
+    if *idx < size(types) { *idx = *idx + 1; };
+    if ex is AstExpression::Rebind {
+        return walkPostExpr(st, gcx, (ex as AstExpression::Rebind).e, types, idx, curLocals, mainTypes, genTypes);
+    };
+    if ex is AstExpression::IfExpr {
+        ie = ex as AstExpression::IfExpr;
+        st = walkPostExpr(st, gcx, ie.c, types, idx, curLocals, mainTypes, genTypes);
+        if st.status != 0 { return st; };
+        st = walkPostExpr(st, gcx, ie.a, types, idx, curLocals, mainTypes, genTypes);
+        if st.status != 0 { return st; };
+        return walkPostExpr(st, gcx, ie.b, types, idx, curLocals, mainTypes, genTypes);
+    };
+    if ex is AstExpression::BlockExpr {
+        be = ex as AstExpression::BlockExpr;
+        xs = listItems(&st.nodes, be.xs);
+        let blkLocals: HashSet<String> = clone(*curLocals);
+        st = walkPostStmts(st, gcx, &xs, types, idx, &mut blkLocals, mainTypes, genTypes);
+        if st.status != 0 { return st; };
+        return walkPostExpr(st, gcx, be.e, types, idx, &mut blkLocals, mainTypes, genTypes);
+    };
+    if ex is AstExpression::MatchPlanExpr {
+        mp = ex as AstExpression::MatchPlanExpr;
+        sxs = listItems(&st.nodes, mp.setup);
+        let mpLocals: HashSet<String> = clone(*curLocals);
+        st = walkPostStmts(st, gcx, &sxs, types, idx, &mut mpLocals, mainTypes, genTypes);
+        if st.status != 0 { return st; };
+        st = walkPostPlan(st, gcx, mp.plan, types, idx, &mut mpLocals, mainTypes, genTypes);
+        if st.status != 0 { return st; };
+        for arm in listItems(&st.nodes, mp.arms) {
+            let armLocals: HashSet<String> = clone(mpLocals);
+            st = walkPostExpr(st, gcx, arm, types, idx, &mut armLocals, mainTypes, genTypes);
+            if st.status != 0 { return st; };
+        };
+        return st;
+    };
+    if ex is AstExpression::TupleLit {
+        for a in listItems(&st.nodes, (ex as AstExpression::TupleLit).xs) {
+            st = walkPostExpr(st, gcx, a, types, idx, curLocals, mainTypes, genTypes);
+            if st.status != 0 { return st; };
+        };
+        return st;
+    };
+    if ex is AstExpression::TupleIndex {
+        return walkPostExpr(st, gcx, (ex as AstExpression::TupleIndex).target, types, idx, curLocals, mainTypes, genTypes);
+    };
+    if ex is AstExpression::F {
+        c = ex as AstExpression::F;
+        hd = exprOf(&st, c.f);
+        if !(hd is AstExpression::Var) && !(hd is AstExpression::Val) {
+            st = walkPostExpr(st, gcx, c.f, types, idx, curLocals, mainTypes, genTypes);
+            if st.status != 0 { return st; };
+        };
+        for a in listItems(&st.nodes, c.xs) {
+            st = walkPostExpr(st, gcx, a, types, idx, curLocals, mainTypes, genTypes);
+            if st.status != 0 { return st; };
+        };
+        return st;
+    };
+    return st;
+};
+
+fn walkPostStmt(st: St, gcx: &mut GuardPostCtx, s: Int, types: &List<Int>, idx: &mut Int, curLocals: &mut HashSet<String>, mainTypes: &List<Int>, genTypes: &List<Int>) -> St ~ {
+    if st.status != 0 { return st; };
+    nd = nodeIn(&st.nodes, s);
+    if !(nd is AstNode::Statement) { return st; };
+    stmt = (nd as AstNode::Statement).value;
+    if stmt is AstStatement::AttrDef {
+        return walkPostStmt(st, gcx, (stmt as AstStatement::AttrDef).s, types, idx, curLocals, mainTypes, genTypes);
+    };
+    if stmt is AstStatement::BoundedDef {
+        return walkPostStmt(st, gcx, (stmt as AstStatement::BoundedDef).s, types, idx, curLocals, mainTypes, genTypes);
+    };
+    if stmt is AstStatement::Assign {
+        a = stmt as AstStatement::Assign;
+        ex = exprOf(&st, a.e);
+        if ex is AstExpression::Val {
+            nf = nativeFn(&st.nodes, (ex as AstExpression::Val).v);
+            if nf.ok {
+                let fnLocals: HashSet<String> = HashSet::new();
+                for pnm in namesText(&st.nodes, nf.ps) { fnLocals.insert(clone(pnm)); };
+                bxs = listItems(&st.nodes, nf.stmts);
+                return walkPostStmts(st, gcx, &bxs, types, idx, &mut fnLocals, mainTypes, genTypes);
+            };
+        };
+        st = walkPostExpr(st, gcx, a.e, types, idx, curLocals, mainTypes, genTypes);
+        if st.status != 0 { return st; };
+        (*curLocals).insert(nameText(&st.nodes, a.n));
+        return st;
+    };
+    if stmt is AstStatement::Let {
+        l = stmt as AstStatement::Let;
+        st = walkPostExpr(st, gcx, l.e, types, idx, curLocals, mainTypes, genTypes);
+        if st.status != 0 { return st; };
+        (*curLocals).insert(nameText(&st.nodes, l.n));
+        return st;
+    };
+    if stmt is AstStatement::Return {
+        return walkPostExpr(st, gcx, (stmt as AstStatement::Return).e, types, idx, curLocals, mainTypes, genTypes);
+    };
+    if stmt is AstStatement::AssignDeref {
+        d = stmt as AstStatement::AssignDeref;
+        st = walkPostExpr(st, gcx, d.b, types, idx, curLocals, mainTypes, genTypes);
+        if st.status != 0 { return st; };
+        return walkPostExpr(st, gcx, d.a, types, idx, curLocals, mainTypes, genTypes);
+    };
+    if stmt is AstStatement::Block {
+        xs = listItems(&st.nodes, (stmt as AstStatement::Block).xs);
+        let blkLocals: HashSet<String> = clone(*curLocals);
+        return walkPostStmts(st, gcx, &xs, types, idx, &mut blkLocals, mainTypes, genTypes);
+    };
+    if stmt is AstStatement::Break || stmt is AstStatement::Continue { return st; };
+    if stmt is AstStatement::LoopStep {
+        return walkPostStmt(st, gcx, (stmt as AstStatement::LoopStep).s, types, idx, curLocals, mainTypes, genTypes);
+    };
+    if stmt is AstStatement::With {
+        xs = listItems(&st.nodes, (stmt as AstStatement::With).xs);
+        let wLocals: HashSet<String> = clone(*curLocals);
+        return walkPostStmts(st, gcx, &xs, types, idx, &mut wLocals, mainTypes, genTypes);
+    };
+    if stmt is AstStatement::If {
+        x = stmt as AstStatement::If;
+        st = walkPostExpr(st, gcx, x.e, types, idx, curLocals, mainTypes, genTypes);
+        if st.status != 0 { return st; };
+        axs = listItems(&st.nodes, x.a);
+        let aLocals: HashSet<String> = clone(*curLocals);
+        st = walkPostStmts(st, gcx, &axs, types, idx, &mut aLocals, mainTypes, genTypes);
+        if st.status != 0 { return st; };
+        bxs = listItems(&st.nodes, x.b);
+        let bLocals: HashSet<String> = clone(*curLocals);
+        return walkPostStmts(st, gcx, &bxs, types, idx, &mut bLocals, mainTypes, genTypes);
+    };
+    if stmt is AstStatement::While {
+        w = stmt as AstStatement::While;
+        st = walkPostExpr(st, gcx, w.e, types, idx, curLocals, mainTypes, genTypes);
+        if st.status != 0 { return st; };
+        xs = listItems(&st.nodes, w.xs);
+        let wLocals: HashSet<String> = clone(*curLocals);
+        return walkPostStmts(st, gcx, &xs, types, idx, &mut wLocals, mainTypes, genTypes);
+    };
+    if stmt is AstStatement::PackLoop {
+        pl = stmt as AstStatement::PackLoop;
+        if *idx < size(types) { *idx = *idx + 1; };
+        st = walkPostExpr(st, gcx, pl.lo, types, idx, curLocals, mainTypes, genTypes);
+        if st.status != 0 { return st; };
+        st = walkPostExpr(st, gcx, pl.hi, types, idx, curLocals, mainTypes, genTypes);
+        if st.status != 0 { return st; };
+        xs = listItems(&st.nodes, pl.xs);
+        let pLocals: HashSet<String> = clone(*curLocals);
+        return walkPostStmts(st, gcx, &xs, types, idx, &mut pLocals, mainTypes, genTypes);
+    };
+    if stmt is AstStatement::MatchPlan {
+        mp = stmt as AstStatement::MatchPlan;
+        sxs = listItems(&st.nodes, mp.setup);
+        st = walkPostStmts(st, gcx, &sxs, types, idx, curLocals, mainTypes, genTypes);
+        if st.status != 0 { return st; };
+        st = walkPostPlan(st, gcx, mp.plan, types, idx, curLocals, mainTypes, genTypes);
+        if st.status != 0 { return st; };
+        axs = listItems(&st.nodes, mp.arms);
+        let aLocals: HashSet<String> = clone(*curLocals);
+        return walkPostStmts(st, gcx, &axs, types, idx, &mut aLocals, mainTypes, genTypes);
+    };
+    if stmt is AstStatement::LetElsePlan {
+        le = stmt as AstStatement::LetElsePlan;
+        sxs = listItems(&st.nodes, le.setup);
+        st = walkPostStmts(st, gcx, &sxs, types, idx, curLocals, mainTypes, genTypes);
+        if st.status != 0 { return st; };
+        st = walkPostPlan(st, gcx, le.plan, types, idx, curLocals, mainTypes, genTypes);
+        if st.status != 0 { return st; };
+        oxs = listItems(&st.nodes, le.otherwise);
+        let oLocals: HashSet<String> = clone(*curLocals);
+        st = walkPostStmts(st, gcx, &oxs, types, idx, &mut oLocals, mainTypes, genTypes);
+        if st.status != 0 { return st; };
+        bxs = listItems(&st.nodes, le.binders);
+        return walkPostStmts(st, gcx, &bxs, types, idx, curLocals, mainTypes, genTypes);
+    };
+    if stmt is AstStatement::WhileLetPlan {
+        wl = stmt as AstStatement::WhileLetPlan;
+        sxs = listItems(&st.nodes, wl.setup);
+        st = walkPostStmts(st, gcx, &sxs, types, idx, curLocals, mainTypes, genTypes);
+        if st.status != 0 { return st; };
+        st = walkPostPlan(st, gcx, wl.plan, types, idx, curLocals, mainTypes, genTypes);
+        if st.status != 0 { return st; };
+        bxs = listItems(&st.nodes, wl.binders);
+        let wLocals: HashSet<String> = clone(*curLocals);
+        st = walkPostStmts(st, gcx, &bxs, types, idx, &mut wLocals, mainTypes, genTypes);
+        if st.status != 0 { return st; };
+        xxs = listItems(&st.nodes, wl.xs);
+        return walkPostStmts(st, gcx, &xxs, types, idx, &mut wLocals, mainTypes, genTypes);
+    };
+    return st;
+};
+
+fn walkPostStmts(st: St, gcx: &mut GuardPostCtx, stmts: &List<Int>, types: &List<Int>, idx: &mut Int, curLocals: &mut HashSet<String>, mainTypes: &List<Int>, genTypes: &List<Int>) -> St ~ {
+    for s in stmts {
+        if st.status != 0 { return st; };
+        st = walkPostStmt(st, gcx, s, types, idx, curLocals, mainTypes, genTypes);
+    };
+    return st;
+};
+
+fn verifyMatchGuardsPostElab(st: St, mainStmts: &List<Int>, mainTypes: &List<Int>, genStmts: &List<Int>, genTypes: &List<Int>) -> St ~ {
+    if st.status != 0 { return st; };
+    if !stmtsHaveNonTrivialPlanTest(&st, mainStmts) && !stmtsHaveNonTrivialPlanTest(&st, genStmts) {
+        return st;
+    };
+    let gcx = GuardPostCtx {
+        externFns: HashSet::new(),
+        fnBodies: HashMap::new(),
+        fnTypeStarts: HashMap::new(),
+        fnTypeIsGen: HashMap::new(),
+        pureCache: HashMap::new(),
+        dropPureCache: HashMap::new(),
+        clonePureCache: HashMap::new(),
+    };
+    d1 = indexElaboratedStmts(&st, mainStmts, false, &mut gcx);
+    d2 = indexElaboratedStmts(&st, genStmts, true, &mut gcx);
+    mIdx = 0;
+    let topLocals: HashSet<String> = HashSet::new();
+    st = walkPostStmts(st, &mut gcx, mainStmts, mainTypes, &mut mIdx, &mut topLocals, mainTypes, genTypes);
+    if st.status != 0 { return st; };
+    gIdx = 0;
+    let genLocals: HashSet<String> = HashSet::new();
+    return walkPostStmts(st, &mut gcx, genStmts, genTypes, &mut gIdx, &mut genLocals, mainTypes, genTypes);
+};
+
+fn collectGuardPatNames(nodes: &List<AstNode>, patId: Int, out: &mut HashSet<String>) -> Int ~ {
+    nd = nodeIn(nodes, patId);
+    if nd is AstNode::FlatPattern {
+        for bi in flatBindings(nodes, patId) {
+            bnd = nodeIn(nodes, bi);
+            if bnd is AstNode::FlatBinding {
+                (*out).insert(nameText(nodes, (bnd as AstNode::FlatBinding).binder));
+            };
+        };
+        return 0;
+    };
+    if nd is AstNode::PatBind {
+        (*out).insert(nameText(nodes, (nd as AstNode::PatBind).name));
+        return 0;
+    };
+    if nd is AstNode::PatAt {
+        pa = nd as AstNode::PatAt;
+        (*out).insert(nameText(nodes, pa.name));
+        return collectGuardPatNames(nodes, pa.pattern, out);
+    };
+    if nd is AstNode::PatOr {
+        for item in patItems(nodes, (nd as AstNode::PatOr).items) {
+            d0 = collectGuardPatNames(nodes, item, out);
+        };
+        return 0;
+    };
+    if nd is AstNode::PatTuple {
+        for item in patItems(nodes, (nd as AstNode::PatTuple).items) {
+            d0 = collectGuardPatNames(nodes, item, out);
+        };
+        return 0;
+    };
+    if nd is AstNode::PatSeq {
+        ps = nd as AstNode::PatSeq;
+        for item in patItems(nodes, ps.prefix) { d0 = collectGuardPatNames(nodes, item, out); };
+        rNd = nodeIn(nodes, ps.rest);
+        if rNd is AstNode::OptName && (rNd as AstNode::OptName).value is AstOptName::SomeName {
+            (*out).insert(nameText(nodes, ((rNd as AstNode::OptName).value as AstOptName::SomeName).n));
+        };
+        for item in patItems(nodes, ps.suffix) { d0 = collectGuardPatNames(nodes, item, out); };
+        return 0;
+    };
+    if nd is AstNode::PatCtor {
+        for fi in patFields(nodes, (nd as AstNode::PatCtor).fields) {
+            fnd = nodeIn(nodes, fi);
+            if fnd is AstNode::PatField {
+                d0 = collectGuardPatNames(nodes, (fnd as AstNode::PatField).pattern, out);
+            };
+        };
+        return 0;
+    };
+    return 0;
+};
+
+fn guardMapWithoutName(varMap: &HashMap<String, Int>, name: &String) -> HashMap<String, Int> ~ {
+    out = clone(*varMap);
+    out.remove(name);
+    return out;
+};
+
+fn guardMapWithoutPat(nodes: &List<AstNode>, varMap: &HashMap<String, Int>, patId: Int) -> HashMap<String, Int> ~ {
+    out = clone(*varMap);
+    if out.size() = 0 { return out; };
+    let bound: HashSet<String> = HashSet::new();
+    d0 = collectGuardPatNames(nodes, patId, &mut bound);
+    for bi in 0..bound.size() {
+        if bi < bound.size() { out.remove(bound.elementRef(bi)); };
+    };
+    return out;
+};
+
+fn guardMapRemovePat(nodes: &List<AstNode>, curMap: &mut HashMap<String, Int>, patId: Int) -> Int ~ {
+    if (*curMap).size() = 0 { return 0; };
+    let bound: HashSet<String> = HashSet::new();
+    d0 = collectGuardPatNames(nodes, patId, &mut bound);
+    for bi in 0..bound.size() {
+        if bi < bound.size() { (*curMap).remove(bound.elementRef(bi)); };
+    };
+    return 0;
+};
+
+fn substGuardProofs(st: &mut St, ps: Int, varMap: &HashMap<String, Int>) -> Int ~ {
+    if varMap.size() = 0 { return ps; };
+    items = listItems(&(*st).nodes, ps);
+    let out: List<Int> = List::withCapacity(size(&items));
+    changed = false;
+    for p in &items {
+        np = substGuardProof(st, p, varMap);
+        if np != p { changed = true; };
+        out.push(np);
+    };
+    if !changed { return ps; };
+    return emitProofs(st, &out);
+};
+
+fn substGuardProof(st: &mut St, p: Int, varMap: &HashMap<String, Int>) -> Int ~ {
+    if varMap.size() = 0 { return p; };
+    nd = nodeIn(&(*st).nodes, p);
+    if !(nd is AstNode::Proof) { return p; };
+    pr = (nd as AstNode::Proof).value;
+    match pr {
+        AstProof::ATerm { n: n } => {
+            vn = nameText(&(*st).nodes, n);
+            vi = varMap.lookupIndex(&vn);
+            if vi >= 0 { return emitIn(st, AstNode::Proof { value: AstProof::ATerm { n: *varMap.valueRefAt(vi) } }); };
+            return p;
+        },
+        AstProof::OldTerm { n: n } => {
+            vn = nameText(&(*st).nodes, n);
+            vi = varMap.lookupIndex(&vn);
+            if vi >= 0 { return emitIn(st, AstNode::Proof { value: AstProof::OldTerm { n: *varMap.valueRefAt(vi) } }); };
+            return p;
+        },
+        AstProof::FApp { f: f, xs: xs } => {
+            nxs = substGuardProofs(st, xs, varMap);
+            if nxs = xs { return p; };
+            return emitIn(st, AstNode::Proof { value: AstProof::FApp { f: f, xs: nxs } });
+        },
+        AstProof::Forall { n: n, gs: gs, b: b } => {
+            qn = nameText(&(*st).nodes, n);
+            qMap = guardMapWithoutName(varMap, &qn);
+            ngs = substGuardProofs(st, gs, &qMap);
+            nb = substGuardProof(st, b, &qMap);
+            if ngs = gs && nb = b { return p; };
+            return emitIn(st, AstNode::Proof { value: AstProof::Forall { n: n, gs: ngs, b: nb } });
+        },
+        AstProof::Implies { lhs: lhs, rhs: rhs } => {
+            nl = substGuardProof(st, lhs, varMap);
+            nr = substGuardProof(st, rhs, varMap);
+            if nl = lhs && nr = rhs { return p; };
+            return emitIn(st, AstNode::Proof { value: AstProof::Implies { lhs: nl, rhs: nr } });
+        },
+        AstProof::TupleIndex { target: target, index: index } => {
+            nt = substGuardProof(st, target, varMap);
+            if nt = target { return p; };
+            return emitIn(st, AstNode::Proof { value: AstProof::TupleIndex { target: nt, index: index } });
+        },
+        _ => { return p; },
+    };
+};
+
+fn substGuardRule(st: &mut St, r: Int, varMap: &HashMap<String, Int>) -> Int ~ {
+    if varMap.size() = 0 { return r; };
+    nd = nodeIn(&(*st).nodes, r);
+    if !(nd is AstNode::Rule) { return r; };
+    rv = (nd as AstNode::Rule).value;
+    match rv {
+        AstRule::Refl { p: p0 } => {
+            np = substGuardProof(st, p0, varMap);
+            if np = p0 { return r; };
+            return emitIn(st, AstNode::Rule { value: AstRule::Refl { p: np } });
+        },
+        AstRule::CheckGtZero { p: p0 } => {
+            np = substGuardProof(st, p0, varMap);
+            if np = p0 { return r; };
+            return emitIn(st, AstNode::Rule { value: AstRule::CheckGtZero { p: np } });
+        },
+        AstRule::CheckRel { p: p0 } => {
+            np = substGuardProof(st, p0, varMap);
+            if np = p0 { return r; };
+            return emitIn(st, AstNode::Rule { value: AstRule::CheckRel { p: np } });
+        },
+        AstRule::UserRewrite { n: n, xs: xs } => {
+            nxs = substGuardProofs(st, xs, varMap);
+            if nxs = xs { return r; };
+            return emitIn(st, AstNode::Rule { value: AstRule::UserRewrite { n: n, xs: nxs } });
+        },
+        _ => { return r; },
+    };
+};
+
+fn substGuardValidation(st: &mut St, v: Int, varMap: &HashMap<String, Int>) -> Int ~ {
+    if varMap.size() = 0 { return v; };
+    nd = nodeIn(&(*st).nodes, v);
+    if !(nd is AstNode::Validation) { return v; };
+    vv = (nd as AstNode::Validation).value;
+    match vv {
+        AstValidation::ProofAssert { p: p0 } => {
+            np = substGuardProof(st, p0, varMap);
+            if np = p0 { return v; };
+            return emitIn(st, AstNode::Validation { value: AstValidation::ProofAssert { p: np } });
+        },
+        AstValidation::Assume { p: p0 } => {
+            np = substGuardProof(st, p0, varMap);
+            if np = p0 { return v; };
+            return emitIn(st, AstNode::Validation { value: AstValidation::Assume { p: np } });
+        },
+        AstValidation::AssignProofVar { n: n, e: e0 } => {
+            ne = substGuardProof(st, e0, varMap);
+            if ne = e0 { return v; };
+            return emitIn(st, AstNode::Validation { value: AstValidation::AssignProofVar { n: n, e: ne } });
+        },
+        AstValidation::Rewrite { r: r0 } => {
+            nr = substGuardRule(st, r0, varMap);
+            if nr = r0 { return v; };
+            return emitIn(st, AstNode::Validation { value: AstValidation::Rewrite { r: nr } });
+        },
+    };
+};
+
+fn substGuardValidations(st: &mut St, vs: Int, varMap: &HashMap<String, Int>) -> Int ~ {
+    if varMap.size() = 0 { return vs; };
+    items = listItems(&(*st).nodes, vs);
+    let out: List<Int> = List::withCapacity(size(&items));
+    changed = false;
+    for v in &items {
+        nv = substGuardValidation(st, v, varMap);
+        if nv != v { changed = true; };
+        out.push(nv);
+    };
+    if !changed { return vs; };
+    return emitValidations(st, &out);
+};
+
+fn substGuardOptTerm(st: &mut St, ot: Int, varMap: &HashMap<String, Int>) -> Int ~ {
+    if varMap.size() = 0 { return ot; };
+    nd = nodeIn(&(*st).nodes, ot);
+    if !(nd is AstNode::OptTermination) { return ot; };
+    ov = (nd as AstNode::OptTermination).value;
+    if !(ov is AstOptTermination::SomeTermination) { return ot; };
+    tid = (ov as AstOptTermination::SomeTermination).t;
+    tnd = nodeIn(&(*st).nodes, tid);
+    if !(tnd is AstNode::Termination) { return ot; };
+    tv = (tnd as AstNode::Termination).value;
+    match tv {
+        AstTermination::Shrinks { e: e0 } => {
+            ne = substGuardExpr(st, e0, varMap);
+            if ne = e0 { return ot; };
+            nt = emitIn(st, AstNode::Termination { value: AstTermination::Shrinks { e: ne } });
+            return emitIn(st, AstNode::OptTermination { value: AstOptTermination::SomeTermination { t: nt } });
+        },
+        AstTermination::Counting { e: e0 } => {
+            ne = substGuardExpr(st, e0, varMap);
+            if ne = e0 { return ot; };
+            nt = emitIn(st, AstNode::Termination { value: AstTermination::Counting { e: ne } });
+            return emitIn(st, AstNode::OptTermination { value: AstOptTermination::SomeTermination { t: nt } });
+        },
+        AstTermination::Parts { e: e0 } => {
+            ne = substGuardExpr(st, e0, varMap);
+            if ne = e0 { return ot; };
+            nt = emitIn(st, AstNode::Termination { value: AstTermination::Parts { e: ne } });
+            return emitIn(st, AstNode::OptTermination { value: AstOptTermination::SomeTermination { t: nt } });
+        },
+        _ => { return ot; },
+    };
+};
+
+fn substGuardExpr(st: &mut St, e: Int, varMap: &HashMap<String, Int>) -> Int ~ {
+    if (*st).status != 0 || varMap.size() = 0 { return e; };
+    nd = nodeIn(&(*st).nodes, e);
+    if !(nd is AstNode::Expression) { return e; };
+    ex = (nd as AstNode::Expression).value;
+    match ex {
+        AstExpression::Var { n: n } => {
+            vn = nameText(&(*st).nodes, n);
+            vi = varMap.lookupIndex(&vn);
+            if vi >= 0 { return emitIn(st, AstNode::Expression { value: AstExpression::Var { n: *varMap.valueRefAt(vi) } }); };
+            return e;
+        },
+        AstExpression::Val { v: vid } => {
+            nf = nativeFn(&(*st).nodes, vid);
+            if nf.ok && isClosureValue(st, vid) {
+                fnMap = clone(*varMap);
+                for pnm in namesText(&(*st).nodes, nf.ps) { fnMap.remove(&pnm); };
+                if fnMap.size() = 0 { return e; };
+                nins = substGuardValidations(st, nf.ins, &fnMap);
+                nouts = substGuardValidations(st, nf.outs, &fnMap);
+                nterm = substGuardOptTerm(st, nf.term, &fnMap);
+                nstmts = substGuardStmts(st, nf.stmts, &fnMap);
+                if nins = nf.ins && nouts = nf.outs && nterm = nf.term && nstmts = nf.stmts { return e; };
+                nb = emitIn(st, AstNode::Body { value: AstBody::NativeFunct { sig: nf.sig, term: nterm, stmts: nstmts } });
+                nv = emitIn(st, AstNode::Value { value: AstValue::VFunct { ps: nf.ps, ins: nins, outs: nouts, body: nb, exports: nf.exports } });
+                return emitIn(st, AstNode::Expression { value: AstExpression::Val { v: nv } });
+            };
+            return e;
+        },
+        AstExpression::Ascribed { e: e0, ty: ty } => {
+            ne = substGuardExpr(st, e0, varMap);
+            if ne = e0 { return e; };
+            return emitIn(st, AstNode::Expression { value: AstExpression::Ascribed { e: ne, ty: ty } });
+        },
+        AstExpression::Rebind { e: e0, ty: ty, slots: slots } => {
+            ne = substGuardExpr(st, e0, varMap);
+            if ne = e0 { return e; };
+            return emitIn(st, AstNode::Expression { value: AstExpression::Rebind { e: ne, ty: ty, slots: slots } });
+        },
+        AstExpression::TupleIndex { target: target, index: index } => {
+            nt = substGuardExpr(st, target, varMap);
+            if nt = target { return e; };
+            return emitIn(st, AstNode::Expression { value: AstExpression::TupleIndex { target: nt, index: index } });
+        },
+        AstExpression::Range { start: start, end: end } => {
+            ns = substGuardExpr(st, start, varMap);
+            ne = substGuardExpr(st, end, varMap);
+            if ns = start && ne = end { return e; };
+            return emitIn(st, AstNode::Expression { value: AstExpression::Range { start: ns, end: ne } });
+        },
+        AstExpression::TupleLit { xs: xs0 } => {
+            xs = listItems(&(*st).nodes, xs0);
+            let out: List<Int> = List::withCapacity(size(&xs));
+            changed = false;
+            for a in &xs {
+                na = substGuardExpr(st, a, varMap);
+                if na != a { changed = true; };
+                out.push(na);
+            };
+            if !changed { return e; };
+            nxs = emitExpressions(st, &out);
+            return emitIn(st, AstNode::Expression { value: AstExpression::TupleLit { xs: nxs } });
+        },
+        AstExpression::F { f: f0, xs: xs0 } => {
+            nf = substGuardExpr(st, f0, varMap);
+            changed = nf != f0;
+            xs = listItems(&(*st).nodes, xs0);
+            let out: List<Int> = List::withCapacity(size(&xs));
+            for a in &xs {
+                na = substGuardExpr(st, a, varMap);
+                if na != a { changed = true; };
+                out.push(na);
+            };
+            if !changed { return e; };
+            return emitCall(st, nf, &out);
+        },
+        AstExpression::MethodCall { target: target, method: method, args: args0 } => {
+            nt = substGuardExpr(st, target, varMap);
+            changed = nt != target;
+            xs = listItems(&(*st).nodes, args0);
+            let out: List<Int> = List::withCapacity(size(&xs));
+            for a in &xs {
+                na = substGuardExpr(st, a, varMap);
+                if na != a { changed = true; };
+                out.push(na);
+            };
+            if !changed { return e; };
+            nargs = emitExpressions(st, &out);
+            return emitIn(st, AstNode::Expression { value: AstExpression::MethodCall { target: nt, method: method, args: nargs } });
+        },
+        AstExpression::IfExpr { c: c, a: a, b: b } => {
+            nc = substGuardExpr(st, c, varMap);
+            na = substGuardExpr(st, a, varMap);
+            nb = substGuardExpr(st, b, varMap);
+            if nc = c && na = a && nb = b { return e; };
+            return emitIn(st, AstNode::Expression { value: AstExpression::IfExpr { c: nc, a: na, b: nb } });
+        },
+        AstExpression::BlockExpr { xs: xs0, e: e0 } => {
+            blockMap = clone(*varMap);
+            nxs = substGuardStmtsIn(st, xs0, &mut blockMap);
+            ne = substGuardExpr(st, e0, &blockMap);
+            if nxs = xs0 && ne = e0 { return e; };
+            return emitIn(st, AstNode::Expression { value: AstExpression::BlockExpr { xs: nxs, e: ne } });
+        },
+        AstExpression::MatchExpr { subject: subject, arms: arms } => {
+            ns = substGuardExpr(st, subject, varMap);
+            na = substGuardArms(st, arms, true, varMap);
+            if ns = subject && na = arms { return e; };
+            return emitIn(st, AstNode::Expression { value: AstExpression::MatchExpr { subject: ns, arms: na } });
+        },
+        AstExpression::IfLetExpr { subject: subject, arm: arm, no: no } => {
+            ns = substGuardExpr(st, subject, varMap);
+            na = substGuardArms(st, arm, true, varMap);
+            nn = substGuardExpr(st, no, varMap);
+            if ns = subject && na = arm && nn = no { return e; };
+            return emitIn(st, AstNode::Expression { value: AstExpression::IfLetExpr { subject: ns, arm: na, no: nn } });
+        },
+        _ => { return e; },
+    };
+};
+
+fn substGuardArms(st: &mut St, armsId: Int, valueForm: Bool, varMap: &HashMap<String, Int>) -> Int ~ {
+    if varMap.size() = 0 { return armsId; };
+    arms = flatArms(&(*st).nodes, armsId);
+    let out: List<FlatArmView> = List::withCapacity(size(&arms));
+    changed = false;
+    for i in 0..size(&arms) {
+        a = &get(arms, i);
+        armMap = guardMapWithoutPat(&(*st).nodes, varMap, (*a).pattern);
+        ng = (*a).guard;
+        if ng >= 0 {
+            ng = substGuardExpr(st, ng, &armMap);
+            if ng != (*a).guard { changed = true; };
+        };
+        nb = if valueForm { substGuardExpr(st, (*a).body, &armMap) } else { substGuardStmts(st, (*a).body, &armMap) };
+        if nb != (*a).body { changed = true; };
+        out.push(FlatArmView { pattern: (*a).pattern, guard: ng, body: nb });
+    };
+    if !changed { return armsId; };
+    end = if valueForm { AstNode::FlatExprArmEnd } else { AstNode::FlatStmtArmEnd };
+    tail = emitIn(st, end);
+    i = size(&out) - 1;
+    while i >= 0 [{ affirm i < size(out); affirm i >= -1; }] shrinks i + 1 {
+        a = &get(out, i);
+        arm = if valueForm {
+            if (*a).guard >= 0 { AstNode::GuardedExprArm { pattern: (*a).pattern, guard: (*a).guard, body: (*a).body, tail: tail } }
+            else { AstNode::FlatExprArm { pattern: (*a).pattern, body: (*a).body, tail: tail } }
+        } else {
+            if (*a).guard >= 0 { AstNode::GuardedStmtArm { pattern: (*a).pattern, guard: (*a).guard, body: (*a).body, tail: tail } }
+            else { AstNode::FlatStmtArm { pattern: (*a).pattern, body: (*a).body, tail: tail } }
+        };
+        tail = emitIn(st, arm);
+        i = i - 1;
+    };
+    return tail;
+};
+
+fn substGuardStmtsIn(st: &mut St, xs: Int, curMap: &mut HashMap<String, Int>) -> Int ~ {
+    if (*curMap).size() = 0 { return xs; };
+    items = listItems(&(*st).nodes, xs);
+    let out: List<Int> = List::withCapacity(size(&items));
+    changed = false;
+    for s in &items {
+        ns = substGuardStmt(st, s, curMap);
+        if ns != s { changed = true; };
+        out.push(ns);
+    };
+    if !changed { return xs; };
+    return emitStatements(st, &out);
+};
+
+fn substGuardStmts(st: &mut St, xs: Int, varMap: &HashMap<String, Int>) -> Int ~ {
+    if varMap.size() = 0 { return xs; };
+    blockMap = clone(*varMap);
+    return substGuardStmtsIn(st, xs, &mut blockMap);
+};
+
+fn substGuardStmt(st: &mut St, s: Int, curMap: &mut HashMap<String, Int>) -> Int ~ {
+    if (*curMap).size() = 0 { return s; };
+    nd = nodeIn(&(*st).nodes, s);
+    if !(nd is AstNode::Statement) { return s; };
+    stmt = (nd as AstNode::Statement).value;
+    match stmt {
+        AstStatement::Let { n: n, e: e0 } => {
+            ne = substGuardExpr(st, e0, curMap);
+            ln = nameText(&(*st).nodes, n);
+            (*curMap).remove(&ln);
+            if ne = e0 { return s; };
+            return emitIn(st, AstNode::Statement { value: AstStatement::Let { n: n, e: ne } });
+        },
+        AstStatement::Assign { n: n, e: e0 } => {
+            ne = substGuardExpr(st, e0, curMap);
+            ex0 = exprOf(st, e0);
+            if ex0 is AstExpression::Val && nativeFn(&(*st).nodes, (ex0 as AstExpression::Val).v).ok {
+                fnNm = nameText(&(*st).nodes, n);
+                (*curMap).remove(&fnNm);
+            };
+            if ne = e0 { return s; };
+            return emitIn(st, AstNode::Statement { value: AstStatement::Assign { n: n, e: ne } });
+        },
+        AstStatement::AssignDeref { a: a0, b: b0 } => {
+            na = substGuardExpr(st, a0, curMap);
+            nb = substGuardExpr(st, b0, curMap);
+            if na = a0 && nb = b0 { return s; };
+            return emitIn(st, AstNode::Statement { value: AstStatement::AssignDeref { a: na, b: nb } });
+        },
+        AstStatement::Return { e: e0 } => {
+            ne = substGuardExpr(st, e0, curMap);
+            if ne = e0 { return s; };
+            return emitIn(st, AstNode::Statement { value: AstStatement::Return { e: ne } });
+        },
+        AstStatement::Block { xs: xs0 } => {
+            nxs = substGuardStmts(st, xs0, curMap);
+            if nxs = xs0 { return s; };
+            return emitIn(st, AstNode::Statement { value: AstStatement::Block { xs: nxs } });
+        },
+        AstStatement::LoopStep { s: s0 } => {
+            ns0 = substGuardStmt(st, s0, curMap);
+            if ns0 = s0 { return s; };
+            return emitIn(st, AstNode::Statement { value: AstStatement::LoopStep { s: ns0 } });
+        },
+        AstStatement::If { e: e0, a: a0, b: b0 } => {
+            ne = substGuardExpr(st, e0, curMap);
+            na = substGuardStmts(st, a0, curMap);
+            nb = substGuardStmts(st, b0, curMap);
+            if ne = e0 && na = a0 && nb = b0 { return s; };
+            return emitIn(st, AstNode::Statement { value: AstStatement::If { e: ne, a: na, b: nb } });
+        },
+        AstStatement::Match { subject: subject, arms: arms } => {
+            ns = substGuardExpr(st, subject, curMap);
+            na = substGuardArms(st, arms, false, curMap);
+            if ns = subject && na = arms { return s; };
+            return emitIn(st, AstNode::Statement { value: AstStatement::Match { subject: ns, arms: na } });
+        },
+        AstStatement::IfLet { subject: subject, pattern: pat, yes: yes, no: no } => {
+            ns = substGuardExpr(st, subject, curMap);
+            yesMap = guardMapWithoutPat(&(*st).nodes, curMap, pat);
+            ny = substGuardStmts(st, yes, &yesMap);
+            nn = substGuardStmts(st, no, curMap);
+            if ns = subject && ny = yes && nn = no { return s; };
+            return emitIn(st, AstNode::Statement { value: AstStatement::IfLet { subject: ns, pattern: pat, yes: ny, no: nn } });
+        },
+        AstStatement::LetPattern { pattern: pat, subject: subject } => {
+            ns = substGuardExpr(st, subject, curMap);
+            d0 = guardMapRemovePat(&(*st).nodes, curMap, pat);
+            if ns = subject { return s; };
+            return emitIn(st, AstNode::Statement { value: AstStatement::LetPattern { pattern: pat, subject: ns } });
+        },
+        AstStatement::LetElse { pattern: pat, subject: subject, otherwise: otherwise } => {
+            ns = substGuardExpr(st, subject, curMap);
+            no = substGuardStmts(st, otherwise, curMap);
+            d0 = guardMapRemovePat(&(*st).nodes, curMap, pat);
+            if ns = subject && no = otherwise { return s; };
+            return emitIn(st, AstNode::Statement { value: AstStatement::LetElse { pattern: pat, subject: ns, otherwise: no } });
+        },
+        AstStatement::ValidationStatement { v: v0 } => {
+            nv = substGuardValidation(st, v0, curMap);
+            if nv = v0 { return s; };
+            return emitIn(st, AstNode::Statement { value: AstStatement::ValidationStatement { v: nv } });
+        },
+        AstStatement::While { e: e0, vs: vs0, t: t0, xs: xs0 } => {
+            ne = substGuardExpr(st, e0, curMap);
+            nvs = substGuardValidations(st, vs0, curMap);
+            nt = substGuardOptTerm(st, t0, curMap);
+            nxs = substGuardStmts(st, xs0, curMap);
+            if ne = e0 && nvs = vs0 && nt = t0 && nxs = xs0 { return s; };
+            return emitIn(st, AstNode::Statement { value: AstStatement::While { e: ne, vs: nvs, t: nt, xs: nxs } });
+        },
+        AstStatement::WhileLet { pattern: pat, subject: subject, vs: vs0, t: t0, xs: xs0 } => {
+            ns = substGuardExpr(st, subject, curMap);
+            nvs = substGuardValidations(st, vs0, curMap);
+            nt = substGuardOptTerm(st, t0, curMap);
+            bodyMap = guardMapWithoutPat(&(*st).nodes, curMap, pat);
+            nxs = substGuardStmts(st, xs0, &bodyMap);
+            if ns = subject && nvs = vs0 && nt = t0 && nxs = xs0 { return s; };
+            return emitIn(st, AstNode::Statement { value: AstStatement::WhileLet { pattern: pat, subject: ns, vs: nvs, t: nt, xs: nxs } });
+        },
+        AstStatement::PackLoop { i: pi, a: pa, p: pp, lo: lo0, hi: hi0, take: take, inv: inv0, xs: xs0 } => {
+            nlo = substGuardExpr(st, lo0, curMap);
+            nhi = substGuardExpr(st, hi0, curMap);
+            bodyMap = clone(*curMap);
+            iNm = nameText(&(*st).nodes, pi);
+            aNm = nameText(&(*st).nodes, pa);
+            bodyMap.remove(&iNm);
+            bodyMap.remove(&aNm);
+            ninv = substGuardValidations(st, inv0, &bodyMap);
+            nxs = substGuardStmts(st, xs0, &bodyMap);
+            if nlo = lo0 && nhi = hi0 && ninv = inv0 && nxs = xs0 { return s; };
+            return emitIn(st, AstNode::Statement { value: AstStatement::PackLoop { i: pi, a: pa, p: pp, lo: nlo, hi: nhi, take: take, inv: ninv, xs: nxs } });
+        },
+        AstStatement::With { target: target, xs: xs0 } => {
+            nt = target;
+            tn = nameText(&(*st).nodes, target);
+            ti = (*curMap).lookupIndex(&tn);
+            if ti >= 0 { nt = *(*curMap).valueRefAt(ti); };
+            nxs = substGuardStmts(st, xs0, curMap);
+            if nt = target && nxs = xs0 { return s; };
+            return emitIn(st, AstNode::Statement { value: AstStatement::With { target: nt, xs: nxs } });
+        },
+        _ => { return s; },
+    };
+};
