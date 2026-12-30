@@ -1,0 +1,1819 @@
+import std::core::types { Option };
+
+import data::ast::ast {
+    AstArg,
+    AstArgs,
+    AstBody,
+    AstBuiltin,
+    AstExpression,
+    AstNode,
+    AstOptName,
+    AstStatement,
+    AstValue
+};
+import data::codec::codec {
+    GenericArg,
+    Type,
+    catStrS,
+    catSStr,
+    catStrings,
+    isInterfaceParamName,
+    isRegionParamName,
+    isLifetimeParamName,
+    floatKindTag,
+    wordKindTag
+};
+import data::defs::defs { wireOwnershipRole };
+import data::intrinsics::intrinsics { AstPrim, astRelIsEq };
+
+import elaborate::builtins { builtinPrimAt, builtinRelAt };
+import elaborate::calls {
+    OuterLtConstraint,
+    solveCallOuterLifetimes,
+    argContext,
+    argsOfFn,
+    bodyFunction,
+    builtinHead,
+    checkCall,
+    coerce,
+    emitIntValue,
+    head,
+    instantiateGenerics,
+    intLiteral,
+    sizeArgument,
+    teHead,
+    withResultType
+};
+import elaborate::check { emitProofAssertPair, fnSigOf };
+import elaborate::core {
+    baseNameOf,
+    ctorInfo,
+    ctorInfoRef,
+    ensureInstance,
+    hasFunction,
+    holdsGhost,
+    isDroppable,
+    ownsHeap,
+    tupleType,
+    typeCtors,
+    typeCtorsRef,
+    unrefOf
+};
+import elaborate::dyn {
+    isDynBoxExpr,
+    isDynRefBorrowExpr,
+    isDynRefFromExpr,
+    isDynRefMutBorrowExpr,
+    isDynRefMutFromExpr,
+    tyMayHoldMutDyn
+};
+import elaborate::out {
+    emitIn,
+    emitName,
+    emitNames,
+    emitProofs,
+    emitRegion,
+    emitSize,
+    emitType,
+    emitVal,
+    emitValidations,
+    emitLifetime,
+    emitStatements,
+    emitPrimCall
+};
+import elaborate::records {
+    codecTypeAt,
+    exprOf,
+    isVar,
+    listItems,
+    nameText,
+    signatureOf,
+    varName,
+    flatArms
+};
+import elaborate::refs {
+    checkDynMutWrites,
+    CallView,
+    biPrim,
+    callIsCast,
+    callIsField,
+    callPrim,
+    callViewOf,
+    checkCallWrites,
+    copyExpressionOrigins,
+    refResultIndex,
+    refResultIndexStr
+};
+import elaborate::state {
+    StrPair,
+    TyKind,
+    isNonTypeKind,
+    checkRefWellFormed,
+    collectLifetimesInTy,
+    isStaticRefTy,
+    lStatic,
+    lifetimeText,
+    refLifetimeOf,
+    tyHasScopedLifetime,
+    typeOutlives,
+    isPrimitiveTypeName,
+    GenericCall,
+    NodeRewrite,
+    St,
+    TE,
+    Ty,
+    activeContextRegion,
+    addTyIn,
+    argAt,
+    arrayTy,
+    boxTy,
+    copyState,
+    defaultRegions,
+    expectArg,
+    expectStr,
+    fail,
+    firstText,
+    fnTy,
+    freshVar,
+    indexIn,
+    instanceName,
+    intText,
+    isBoxTy,
+    isInterface,
+    isRegion,
+    isSize,
+    kindOf,
+    namedTy,
+    nth,
+    parameterOwner,
+    parametersClone,
+    productFits,
+    projOwnerKey,
+    render,
+    resolve,
+    sameTy,
+    simpleTy,
+    sizeConst,
+    storageShape,
+    tyAt,
+    typeError,
+    unify,
+    withTy,
+    wrapTy,
+    zonk,
+    protocolName,
+    protocolStr,
+    protocolIs,
+    isLifetime,
+    takeTE,
+    takeNames,
+    takeTeTypes,
+    cat3S,
+    typeError3S,
+    typeErrorSStr,
+    typeErrorCat
+};
+import elaborate::traits {
+    assocKey,
+    callResolved,
+    fnTraitKindOf,
+    hasNonDropAttr,
+    implFunctionNameStr,
+    secondTextOr,
+    traitArguments,
+    traitArgumentsMatching,
+    traitArgumentsOf,
+    traitFnNamed,
+    traitFnOf,
+    traitOwner,
+    whereNodeHasRelaxedParam
+};
+
+// A typed expression of a node, its type, and the typed expressions inside it in visit order
+fn typed(st: St, node: Int, t: Int, inner: &List<TE>) -> St ~ {
+    types = [t];
+    for te in inner { for x in &te.types { types.push(x); }; };
+    stu2 = TE { node: node, types: types }; st.te = stu2;
+    return st;
+};
+fn nodesOf(tes: &List<TE>) -> List<Int> ~ {
+    return map(tes, fn(te: &TE) => (*te).node);
+};
+fn typesHeads(tes: &List<TE>) -> List<Int> ~ {
+    return map(tes, fn(te: &TE) -> Int {
+        if size((*te).types) = 0 { return 0 - 1; };
+        return get((*te).types, 0);
+    });
+};
+
+// A list-typed parameter gives its type to an argument that writes out a list (inferArg);
+// generic trait methods whose return type depends on a trait type parameter infer target args bidirectionally.
+fn codecMentionsAnyParam(t: &Type, params: &List<String>) -> Bool ~ {
+    match t {
+        Type::TParam { name: name } => { return indexIn(params, name) >= 0; },
+        Type::TRef { inner: e } => { return codecMentionsAnyParam(&*e, params); },
+        Type::TMutRef { inner: e } => { return codecMentionsAnyParam(&*e, params); },
+        Type::TAddr { inner: e } => { return codecMentionsAnyParam(&*e, params); },
+        Type::TBlock { inner: e } => { return codecMentionsAnyParam(&*e, params); },
+        Type::TUninit { inner: e } => { return codecMentionsAnyParam(&*e, params); },
+        Type::TArray { elem: e } => { return codecMentionsAnyParam(&*e, params); },
+        Type::TNamed { args: args } => {
+            for arg in args {
+                if arg is GenericArg::TypeArg {
+                    ta = arg as GenericArg::TypeArg;
+                    if codecMentionsAnyParam(&ta.ty, params) { return true; };
+                };
+            };
+            return false;
+        },
+        Type::TTuple { elems: elems } => {
+            for e in elems { if codecMentionsAnyParam(e, params) { return true; }; };
+            return false;
+        },
+        Type::TFn { args: args, ret: r } => {
+            for a in args { if codecMentionsAnyParam(a, params) { return true; }; };
+            return codecMentionsAnyParam(&*r, params);
+        },
+        Type::TFnContract { args: args, ret: r } => {
+            for a in args { if codecMentionsAnyParam(a, params) { return true; }; };
+            return codecMentionsAnyParam(&*r, params);
+        },
+        Type::TBoxedClosure { signature: sig } => { return codecMentionsAnyParam(&*sig, params); },
+        Type::TForall { body: body } => { return codecMentionsAnyParam(&*body, params); },
+        Type::TProj { selfTy: sTy, traitArgs: tArgs, assocArgs: aArgs } => {
+            if codecMentionsAnyParam(&*sTy, params) { return true; };
+            for arg in tArgs {
+                if arg is GenericArg::TypeArg {
+                    ta = arg as GenericArg::TypeArg;
+                    if codecMentionsAnyParam(&ta.ty, params) { return true; };
+                };
+            };
+            for arg in aArgs {
+                if arg is GenericArg::TypeArg {
+                    ta = arg as GenericArg::TypeArg;
+                    if codecMentionsAnyParam(&ta.ty, params) { return true; };
+                };
+            };
+            return false;
+        },
+        Type::TInt => { return false; },
+        Type::TByte => { return false; },
+        Type::TBool => { return false; },
+        Type::TWord { kind: ignoredW } => { return false; },
+        Type::TFloat { kind: ignoredF } => { return false; },
+        Type::TVariant { name: ignoredV } => { return false; },
+        Type::TVar { n: ignoredN } => { return false; },
+    };
+};
+fn matchCodecToTy(st: &St, pat: &Type, actual0: Int, tparams: &List<String>, bound: &mut List<Int>) -> Bool ~ {
+    actual = resolve(st, actual0);
+    ax = tyAt(st, actual);
+    match pat {
+        Type::TParam { name: name } => {
+            idx = indexIn(tparams, name);
+            if idx >= 0 && idx < size(bound) {
+                if ax.kind = TyKind::Var { return false; };
+                prev = get(bound, idx);
+                if prev < 0 {
+                    bound.set(idx, actual);
+                    return true;
+                };
+                return sameTy(st, prev, actual);
+            };
+            return true;
+        },
+        Type::TRef { inner: e } => {
+            if ax.kind != TyKind::Ref || size(&ax.args) = 0 { return false; };
+            return matchCodecToTy(st, &*e, get(&ax.args, 0), tparams, bound);
+        },
+        Type::TMutRef { inner: e } => {
+            if ax.kind != TyKind::MutRef || size(&ax.args) = 0 { return false; };
+            return matchCodecToTy(st, &*e, get(&ax.args, 0), tparams, bound);
+        },
+        Type::TAddr { inner: e } => {
+            if ax.kind != TyKind::Addr || size(&ax.args) = 0 { return false; };
+            return matchCodecToTy(st, &*e, get(&ax.args, 0), tparams, bound);
+        },
+        Type::TBlock { inner: e } => {
+            if ax.kind != TyKind::Block || size(&ax.args) = 0 { return false; };
+            return matchCodecToTy(st, &*e, get(&ax.args, 0), tparams, bound);
+        },
+        Type::TUninit { inner: e } => {
+            if ax.kind != TyKind::Uninit || size(&ax.args) = 0 { return false; };
+            return matchCodecToTy(st, &*e, get(&ax.args, 0), tparams, bound);
+        },
+        Type::TArray { elem: e } => {
+            if ax.kind != TyKind::Array || size(&ax.args) = 0 { return false; };
+            return matchCodecToTy(st, &*e, get(&ax.args, 0), tparams, bound);
+        },
+        Type::TNamed { base: base, args: args } => {
+            if ax.kind != TyKind::Named || ax.name != base { return false; };
+            let patTys: List<Type> = [];
+            for arg in args {
+                if arg is GenericArg::TypeArg { patTys.push(clone((arg as GenericArg::TypeArg).ty)); };
+            };
+            let actTys: List<Int> = [];
+            for a in &ax.args {
+                if !isLifetime(st, a) && !isRegion(st, a) && !isSize(st, a) { actTys.push(a); };
+            };
+            return size(&patTys) = size(&actTys) && matchCodecsToTys(st, &patTys, &actTys, tparams, bound);
+        },
+        Type::TTuple { elems: elems } => { return ax.kind = TyKind::Tuple && size(elems) = size(&ax.args) && matchCodecsToTys(st, elems, &ax.args, tparams, bound); },
+        Type::TInt => { return ax.kind = TyKind::Int; },
+        Type::TByte => { return ax.kind = TyKind::Byte; },
+        Type::TBool => { return ax.kind = TyKind::Bool; },
+        Type::TWord { kind: wk } => { return ax.kind = TyKind::Word && wordKindTag(wk) = ax.n; },
+        Type::TFloat { kind: fk } => { return ax.kind = TyKind::Float && floatKindTag(fk) = ax.n; },
+        Type::TVariant { name: vn } => { return ax.kind = TyKind::Variant && ax.name = vn; },
+        Type::TVar { n: ignoredV } => { return true; },
+        Type::TFn { args: fas, ret: fr } => { return ax.kind = TyKind::Fn && size(&ax.args) - 1 = size(fas) && matchCodecsToTys(st, fas, &ax.args, tparams, bound) && matchCodecToTy(st, &*fr, get(&ax.args, size(fas)), tparams, bound); },
+        Type::TFnContract { args: fas2, ret: fr2 } => { return ax.kind = TyKind::Fn && size(&ax.args) - 1 = size(fas2) && matchCodecsToTys(st, fas2, &ax.args, tparams, bound) && matchCodecToTy(st, &*fr2, get(&ax.args, size(fas2)), tparams, bound); },
+        Type::TBoxedClosure { signature: sig } => { return ax.kind = TyKind::Closure && size(&ax.args) > 0 && matchCodecToTy(st, &*sig, get(&ax.args, 0), tparams, bound); },
+        Type::TForall { body: ignoredB } => { return ax.kind = TyKind::Forall; },
+        Type::TProj { selfTy: ignoredP } => { return true; },
+    };
+};
+// Each pattern against the actual type at its position (a function type's parameters precede its result)
+fn matchCodecsToTys(st: &St, pats: &List<Type>, acts: &List<Int>, tparams: &List<String>, bound: &mut List<Int>) -> Bool ~ {
+    for i in 0..size(pats) {
+        if i < size(pats) && i < size(acts) && !matchCodecToTy(st, &get(pats, i), get(acts, i), tparams, bound) { return false; };
+    };
+    return true;
+};
+fn methodCallParts(st: &St, e: Int, cOk: Bool, cHead: Int, cArgs: &List<Int>) -> (String, Int, List<Int>) ~ {
+    ex = exprOf(st, e);
+    if ex is AstExpression::MethodCall {
+        mc = ex as AstExpression::MethodCall;
+        return (nameText(&st.nodes, mc.method), mc.target, listItems(&st.nodes, mc.args));
+    };
+    if cOk && size(cArgs) >= 1 && isVar(st, cHead) {
+        vn = varName(st, cHead);
+        if size(&vn.bytes) > 1 && get(&vn.bytes, 0) = toByte(46) {
+            let rest: List<Int> = [];
+            i = 1;
+            while i < size(cArgs) [{ affirm i >= 1; }] shrinks size(cArgs) - i {
+                rest.push(get(cArgs, i));
+                i = i + 1;
+            };
+            return (vn.slice(1, size(&vn.bytes)), get(cArgs, 0), rest);
+        };
+    };
+    return (String::new(), 0 - 1, []);
+};
+fn validatedConversionMethod<'a>(st: &St, tr: &String, preferred: Str<'a>) -> String ~ {
+    if size(&tr.bytes) = 0 { return String::new(); };
+    tfIdx = st.traitFns.lookupIndex(tr);
+    if tfIdx < 0 { return String::new(); };
+    fns = st.traitFns.valueRefAt(tfIdx);
+    pNode = traitFnNamed(st, fns, preferred);
+    if pNode >= 0 {
+        tf = traitFnOf(st, pNode);
+        sig = signatureOf(&st.nodes, tf.sig);
+        if size(listItems(&st.nodes, sig.ts)) = 1 { return nameText(&st.nodes, tf.n); };
+    };
+    if size(fns) = 1 {
+        tf = traitFnOf(st, get(*fns, 0));
+        sig = signatureOf(&st.nodes, tf.sig);
+        if size(listItems(&st.nodes, sig.ts)) = 1 { return nameText(&st.nodes, tf.n); };
+    };
+    return String::new();
+};
+fn fromBridgeMethod(st: &St, mname: &String, extraCount: Int) -> (Bool, String, String) ~ {
+    if extraCount != 0 { return (false, String::new(), String::new()); };
+    fromTr = convertTraitName(st, "From");
+    if size(&fromTr.bytes) = 0 { return (false, String::new(), String::new()); };
+    fromMethod = validatedConversionMethod(st, &fromTr, "from");
+    if size(&fromMethod.bytes) = 0 { return (false, String::new(), String::new()); };
+    intoTr = convertTraitName(st, "Into");
+    if size(&intoTr.bytes) > 0 {
+        intoMethod = validatedConversionMethod(st, &intoTr, "into");
+        if size(&intoMethod.bytes) > 0 && mname = intoMethod {
+            return (true, fromTr, fromMethod);
+        };
+        return (false, String::new(), String::new());
+    };
+    if mname.eqStr("into") { return (true, fromTr, fromMethod); };
+    return (false, String::new(), String::new());
+};
+// The expressions whose values an if, if let, match or block expression gives as its own
+fn resultExprs(st: &St, e: Int) -> List<Int> ~ {
+    out = [];
+    ex = exprOf(st, e);
+    if ex is AstExpression::MatchExpr {
+        for arm in flatArms(&st.nodes, (ex as AstExpression::MatchExpr).arms) { out.push(arm.body); };
+    } else if ex is AstExpression::IfLetExpr {
+        a = ex as AstExpression::IfLetExpr;
+        for arm in flatArms(&st.nodes, a.arm) { out.push(arm.body); };
+        out.push(a.no);
+    } else if ex is AstExpression::IfExpr {
+        a = ex as AstExpression::IfExpr;
+        out.push(a.a); out.push(a.b);
+    } else if ex is AstExpression::BlockExpr { out.push((ex as AstExpression::BlockExpr).e); };
+    return out;
+};
+fn hasDynOrConvertExpr(st: &St, e: Int) -> Bool ~ {
+    if isDynRefBorrowExpr(st, e) || isDynRefFromExpr(st, e) || isDynRefMutBorrowExpr(st, e) || isDynRefMutFromExpr(st, e) || isDynBoxExpr(st, e) || isExpectedTraitMethod(st, e) { return true; };
+    for r in resultExprs(st, e) { if hasDynOrConvertExpr(st, r) { return true; }; };
+    ex = exprOf(st, e);
+    if ex is AstExpression::TupleLit {
+        for tp in listItems(&st.nodes, (ex as AstExpression::TupleLit).xs) {
+            if hasDynOrConvertExpr(st, tp) { return true; };
+        };
+    };
+    return false;
+};
+fn isExpectedTraitMethod(st: &St, e: Int) -> Bool ~ {
+    c = callViewOf(st, e);
+    (mname, recvNode, extraArgs) = methodCallParts(st, e, c.ok, c.head, &c.args);
+    if recvNode < 0 || size(&mname.bytes) = 0 || mname.eqStr("clone") || HashMap::contains(&st.methods, &mname) { return false; };
+    (canBridge, ignoredFT, ignoredFM) = fromBridgeMethod(st, &mname, size(&extraArgs));
+    if canBridge { return true; };
+    arity = 1 + size(&extraArgs);
+    for ti in 0..st.traitParams.size() {
+        pe = st.traitParams.entryRef(ti);
+        tparams = &(*pe).value;
+        if size(tparams) > 0 {
+            tr = &(*pe).key;
+            if fnTraitKindOf(st, tr) is Option::None {
+                tfIdx = st.traitFns.lookupIndex(tr);
+                if tfIdx >= 0 {
+                    fns = st.traitFns.valueRefAt(tfIdx);
+                    for fi in 0..size(fns) {
+                        if fi < size(fns) {
+                            tf = traitFnOf(st, get(*fns, fi));
+                            if nameText(&st.nodes, tf.n) = mname {
+                                sig = signatureOf(&st.nodes, tf.sig);
+                                if size(listItems(&st.nodes, sig.ts)) = arity {
+                                    retc = codecTypeAt(&st.nodes, sig.ret);
+                                    if codecMentionsAnyParam(&retc, tparams) { return true; };
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return false;
+};
+// `truncated`: the type nests past the depth both this scan and collectLifetimesInTy stop at, so the parameters and
+// lifetimes found may be short of the ones in it.
+struct TyParamScan {
+    pub params: List<String>,
+    pub hasProj: Bool,
+    pub truncated: Bool
+};
+impl Clone for TyParamScan { };
+
+fn collectTyParamsAndProjInTy(st: &St, t: Int, acc0: TyParamScan, depth: Int) -> TyParamScan ~ {
+    acc = acc0;
+    if depth > 16 { acc.truncated = true; return acc; };
+    r = resolve(st, t);
+    x = tyAt(st, r);
+    if x.kind = TyKind::Proj {
+        acc.hasProj = true;
+        return acc;
+    };
+    if x.kind = TyKind::Param && size(&x.name.bytes) > 0 {
+        if indexIn(&acc.params, &x.name) < 0 { acc.params.push(clone(x.name)); };
+        return acc;
+    };
+    if x.kind = TyKind::Named && x.name.eqStr("Self") {
+        if indexIn(&acc.params, &x.name) < 0 { acc.params.push(clone(x.name)); };
+        return acc;
+    };
+    if depth = 16 && size(&x.args) > 0 { acc.truncated = true; return acc; };
+    for a in &x.args {
+        if !isNonTypeKind(kindOf(st, a)) {
+            acc = collectTyParamsAndProjInTy(st, a, acc, depth +| 1);
+        };
+    };
+    return acc;
+};
+
+fn wrapCallWithLtPreconditions(
+    st: St,
+    calleeName: &String,
+    sizeNames: &List<String>,
+    sizeVars: &List<Int>,
+    typeNames: &List<String>,
+    typeVars: &List<Int>,
+    callTE: TE
+) -> St ~ {
+    // O(1) fast path: skip completely when no function in scope declares lifetime preconditions
+    if st.fnLtRequires.size() = 0 && st.fnTyRequires.size() = 0 { st.te = callTE; return st; };
+    ltIdxW = st.fnLtRequires.lookupIndex(calleeName);
+    tyIdxW = st.fnTyRequires.lookupIndex(calleeName);
+    let ltReqs: List<String> = if ltIdxW >= 0 { clone(*st.fnLtRequires.valueRefAt(ltIdxW)) } else { [] };
+    let tyReqs: List<String> = if tyIdxW >= 0 { clone(*st.fnTyRequires.valueRefAt(tyIdxW)) } else { [] };
+    if size(&ltReqs) = 0 && size(&tyReqs) = 0 {
+        tgtIdxW = st.defState.fnTargetName.lookupIndex(calleeName);
+        if tgtIdxW >= 0 {
+            tgtKey = clone(*st.defState.fnTargetName.valueRefAt(tgtIdxW));
+            if size(&tgtKey.bytes) > 0 {
+                tLtIdx = st.fnLtRequires.lookupIndex(&tgtKey);
+                tTyIdx = st.fnTyRequires.lookupIndex(&tgtKey);
+                if tLtIdx >= 0 { ltReqs = clone(*st.fnLtRequires.valueRefAt(tLtIdx)); };
+                if tTyIdx >= 0 { tyReqs = clone(*st.fnTyRequires.valueRefAt(tTyIdx)); };
+            };
+        };
+    };
+    if size(&ltReqs) = 0 && size(&tyReqs) = 0 { st.te = callTE; return st; };
+    let valStmts: List<Int> = [];
+    li = 0;
+    while li + 1 < size(&ltReqs)
+        [{ affirm li >= 0; affirm li <= size(ltReqs); }]
+        shrinks size(&ltReqs) - li
+    {
+        lrLhs = get(&ltReqs, li);
+        lrRhs = get(&ltReqs, li + 1);
+        lhsName = clone(lrLhs);
+        rhsName = clone(lrRhs);
+        if !lhsName.eqStr("'static") {
+            lhsIdx = indexIn(sizeNames, &lhsName);
+            if lhsIdx >= 0 && lhsIdx < size(sizeVars) {
+                zLhs = zonk(&mut st, get(sizeVars, lhsIdx));
+                lhsName = lifetimeText(&st, zLhs, true);
+            } else {
+                return typeErrorCat(st, catStrS("call to ", clone(*calleeName)), catStrS(": could not resolve lifetime parameter ", lrLhs));
+            };
+        };
+        if !rhsName.eqStr("'static") {
+            rhsIdx = indexIn(sizeNames, &rhsName);
+            if rhsIdx >= 0 && rhsIdx < size(sizeVars) {
+                zRhs = zonk(&mut st, get(sizeVars, rhsIdx));
+                rhsName = lifetimeText(&st, zRhs, true);
+            } else {
+                return typeErrorCat(st, catStrS("call to ", clone(*calleeName)), catStrS(": could not resolve lifetime parameter ", lrRhs));
+            };
+        };
+        if lhsName.eqStr("'_") {
+            return typeErrorCat(st, catStrings(catStrS("call to ", clone(*calleeName)), catStrS(" requires lifetime ", lrLhs)), catStrS(": ", catSStr(lrRhs, ", but argument has scoped lifetime '_")));
+        };
+        if !rhsName.eqStr("'_") {
+            st = emitProofAssertPair(st, String::fromStr("$outlives"), lhsName, rhsName);
+            vId = st.nid;
+            dVs = emitIn(&mut st, AstNode::Statement { value: AstStatement::ValidationStatement { v: vId } });
+            valStmts.push(st.nid);
+        };
+        li = li + 2;
+    };
+    ti = 0;
+    while ti + 1 < size(&tyReqs)
+        [{ affirm ti >= 0; affirm ti <= size(tyReqs); }]
+        shrinks size(&tyReqs) - ti
+    {
+        trTyName = get(&tyReqs, ti);
+        trLtName = get(&tyReqs, ti + 1);
+        rhsLtT = clone(trLtName);
+        if !rhsLtT.eqStr("'static") {
+            rIdxT = indexIn(sizeNames, &rhsLtT);
+            if rIdxT >= 0 && rIdxT < size(sizeVars) {
+                zRhsT = zonk(&mut st, get(sizeVars, rIdxT));
+                rhsLtT = lifetimeText(&st, zRhsT, true);
+            } else {
+                return typeErrorCat(st, catStrS("call to ", clone(*calleeName)), catStrS(": could not resolve lifetime parameter ", trLtName));
+            };
+        };
+        tIdxT = indexIn(typeNames, &trTyName);
+        if tIdxT >= 0 && tIdxT < size(typeVars) {
+            actTy = zonk(&mut st, get(typeVars, tIdxT));
+            if tyHasScopedLifetime(&st, actTy, 0) {
+                return typeErrorCat(st, catStrS("call to ", clone(*calleeName)), catStrS(" requires ", catStrings(trTyName, catStrS(": ", catSStr(trLtName, ", but type argument contains scoped lifetime '_")))));
+            };
+            if !rhsLtT.eqStr("'_") {
+                actX = tyAt(&st, resolve(&st, actTy));
+                if (actX.kind = TyKind::Param || (actX.kind = TyKind::Named && actX.name.eqStr("Self"))) && size(&actX.name.bytes) > 0 {
+                    st = emitProofAssertPair(st, String::fromStr("$ty_outlives"), clone(actX.name), rhsLtT);
+                    vIdT1 = st.nid;
+                    dVsT1 = emitIn(&mut st, AstNode::Statement { value: AstStatement::ValidationStatement { v: vIdT1 } });
+                    valStmts.push(st.nid);
+                } else {
+                    st = lStatic(st);
+                    statIdT = st.ty;
+                    if typeOutlives(&st, actTy, statIdT, 0) {
+                        st = emitProofAssertPair(st, String::fromStr("$ty_outlives"), String::fromStr("$static_concrete"), rhsLtT);
+                        vIdT2 = st.nid;
+                        dVsT2 = emitIn(&mut st, AstNode::Statement { value: AstStatement::ValidationStatement { v: vIdT2 } });
+                        valStmts.push(st.nid);
+                    } else {
+                        carriedLts = collectLifetimesInTy(&st, actTy, [], 0);
+                        tpScan = collectTyParamsAndProjInTy(&st, actTy, TyParamScan { params: [], hasProj: false, truncated: false }, 0);
+                        if tpScan.truncated {
+                            return typeError(st, catStrings(catStrS("call to ", clone(*calleeName)), catStrS(" requires a type that nests too deeply to check its lifetimes: ", render(&st, actTy))));
+                        };
+                        if tpScan.hasProj || (size(&carriedLts) = 0 && size(&tpScan.params) = 0) {
+                            return typeError(st, catStrings(catStrS("call to ", clone(*calleeName)), catStrS(" requires ", catStrings(render(&st, actTy), catStrS(": ", rhsLtT)))));
+                        };
+                        for clt in &carriedLts {
+                            st = emitProofAssertPair(st, String::fromStr("$outlives"), clone(clt), clone(rhsLtT));
+                            vIdT3 = st.nid;
+                            dVsT3 = emitIn(&mut st, AstNode::Statement { value: AstStatement::ValidationStatement { v: vIdT3 } });
+                            valStmts.push(st.nid);
+                        };
+                        for ctp in &tpScan.params {
+                            st = emitProofAssertPair(st, String::fromStr("$ty_outlives"), clone(ctp), clone(rhsLtT));
+                            vIdT5 = st.nid;
+                            dVsT5 = emitIn(&mut st, AstNode::Statement { value: AstStatement::ValidationStatement { v: vIdT5 } });
+                            valStmts.push(st.nid);
+                        };
+                    };
+                };
+            };
+        } else if trTyName.eqStr("$static_concrete") || isPrimitiveTypeName(&trTyName) {
+            if !rhsLtT.eqStr("'_") {
+                st = emitProofAssertPair(st, String::fromStr("$ty_outlives"), String::fromStr("$static_concrete"), rhsLtT);
+                vIdT4 = st.nid;
+                dVsT4 = emitIn(&mut st, AstNode::Statement { value: AstStatement::ValidationStatement { v: vIdT4 } });
+                valStmts.push(st.nid);
+            };
+        } else if HashMap::contains(&st.types, &trTyName) {
+            if !rhsLtT.eqStr("'_") {
+                dConcT = addTyIn(&mut st, Ty { kind: TyKind::Named, name: clone(trTyName), args: [], n: 0, flag: false, sizes: [], types: [] });
+                concTyId = st.ty;
+                st = lStatic(st);
+                statIdC = st.ty;
+                if typeOutlives(&st, concTyId, statIdC, 0) {
+                    st = emitProofAssertPair(st, String::fromStr("$ty_outlives"), String::fromStr("$static_concrete"), rhsLtT);
+                    vIdT6 = st.nid;
+                    dVsT6 = emitIn(&mut st, AstNode::Statement { value: AstStatement::ValidationStatement { v: vIdT6 } });
+                    valStmts.push(st.nid);
+                } else {
+                    return typeErrorCat(st, catStrS("call to ", clone(*calleeName)), catStrS(" requires ", catStrings(trTyName, catStrS(": ", rhsLtT))));
+                };
+            };
+        } else {
+            return typeErrorCat(st, catStrS("call to ", clone(*calleeName)), catStrS(": could not resolve type parameter ", trTyName));
+        };
+        ti = ti + 2;
+    };
+    if size(&valStmts) = 0 { st.te = callTE; return st; };
+    xsIdW = emitStatements(&mut st, &valStmts);
+    callNodeW = callTE.node;
+    callTyW = teHead(&callTE);
+    dBlkW = emitIn(&mut st, AstNode::Expression { value: AstExpression::BlockExpr { xs: xsIdW, e: callNodeW } });
+    blkNodeW = st.nid;
+    innerListW = [callTE];
+    return typed(st, blkNodeW, callTyW, &innerListW);
+};
+fn convertTraitName<'a>(st: &St, role: Str<'a>) -> String ~ {
+    tr = protocolStr(st, role);
+    if !tr.isEmpty() && st.traitFns.contains(&tr) { return tr.toString(); };
+    return String::new();
+};
+struct ExpectedTraitCand {
+    pub traitName: String,
+    pub wantedArgs: List<Int>,
+    pub selfKind: Int,
+};
+impl Clone for ExpectedTraitCand { };
+struct ExpectedTraitHit {
+    pub traitName: String,
+    pub spec: String,
+    pub isBlanket: Bool,
+    pub selfKind: Int,
+    pub methodName: String,
+    pub targetIsOwner: Bool,
+};
+impl Clone for ExpectedTraitHit { };
+fn selfParamBorrowKind(st: &St, sigTsNode: Int) -> Int ~ {
+    ts = listItems(&st.nodes, sigTsNode);
+    if size(&ts) = 0 { return 0; };
+    c0 = codecTypeAt(&st.nodes, get(&ts, 0));
+    if c0 is Type::TRef { return 1; };
+    if c0 is Type::TMutRef { return 2; };
+    return 0;
+};
+fn collectExpectedTraitCands(st: &St, mname: &String, arity: Int, target: Int) -> List<ExpectedTraitCand> ~ {
+    let cands: List<ExpectedTraitCand> = [];
+    for ti in 0..st.traitParams.size() {
+        pe = st.traitParams.entryRef(ti);
+        tparams = &(*pe).value;
+        nTp = size(tparams);
+        if nTp > 0 {
+            tr = &(*pe).key;
+            if fnTraitKindOf(st, tr) is Option::None {
+                tfIdx = st.traitFns.lookupIndex(tr);
+                if tfIdx >= 0 {
+                    fns = st.traitFns.valueRefAt(tfIdx);
+                    for fi in 0..size(fns) {
+                        if fi < size(fns) {
+                            tf = traitFnOf(st, get(*fns, fi));
+                            if nameText(&st.nodes, tf.n) = mname {
+                                sig = signatureOf(&st.nodes, tf.sig);
+                                if size(listItems(&st.nodes, sig.ts)) = arity {
+                                    retc = codecTypeAt(&st.nodes, sig.ret);
+                                    if codecMentionsAnyParam(&retc, tparams) {
+                                        let bound: List<Int> = [];
+                                        for bi in 0..nTp { bound.push(0 - 1); };
+                                        if matchCodecToTy(st, &retc, target, tparams, &mut bound) {
+                                            allBound = size(&bound) = nTp;
+                                            for bi in 0..size(&bound) {
+                                                if bi < size(&bound) && get(&bound, bi) < 0 { allBound = false; };
+                                            };
+                                            if allBound {
+                                                sk = selfParamBorrowKind(st, sig.ts);
+                                                cands.push(ExpectedTraitCand { traitName: clone(*tr), wantedArgs: bound, selfKind: sk });
+                                            };
+                                        };
+                                    };
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return cands;
+};
+fn findExpectedTraitHits(specSt: &St, cands: &List<ExpectedTraitCand>, mname: &String, specSrcVal: Int, target: Int, canBridgeFrom: Bool, fromTr: &String, fromMethod: &String) -> List<ExpectedTraitHit> ~ {
+    let hits: List<ExpectedTraitHit> = [];
+    for ci in 0..size(cands) {
+        if ci < size(cands) {
+            cand = &get(cands, ci);
+            checkSt = copyState(specSt);
+            checkSt.names = [];
+            checkSt = traitArgumentsMatching(checkSt, clone((*cand).traitName), specSrcVal, &(*cand).wantedArgs);
+            if checkSt.status = 0 && checkSt.ok && size(&checkSt.te.types) = size(&(*cand).wantedArgs) && size(&checkSt.names) > 0 {
+                allSame = true;
+                for wi in 0..size(&(*cand).wantedArgs) {
+                    if wi < size(&checkSt.te.types) && wi < size(&(*cand).wantedArgs) {
+                        if !sameTy(&checkSt, resolve(&checkSt, get(&checkSt.te.types, wi)), get(&(*cand).wantedArgs, wi)) {
+                            allSame = false;
+                        };
+                    };
+                };
+                if allSame {
+                    hits.push(ExpectedTraitHit {
+                        traitName: clone((*cand).traitName),
+                        spec: firstText(&checkSt.names),
+                        isBlanket: secondTextOr(&checkSt.names, String::new()).eqStr("$blanket"),
+                        selfKind: (*cand).selfKind,
+                        methodName: clone(mname),
+                        targetIsOwner: false,
+                    });
+                };
+            };
+        };
+    };
+    if size(&hits) = 0 && canBridgeFrom {
+        wantSrc = [specSrcVal];
+        checkSt = copyState(specSt);
+        checkSt.names = [];
+        checkSt = traitArgumentsMatching(checkSt, clone(fromTr), target, &wantSrc);
+        if checkSt.status = 0 && checkSt.ok && size(&checkSt.te.types) = 1
+            && sameTy(&checkSt, resolve(&checkSt, teHead(&checkSt.te)), specSrcVal) && size(&checkSt.names) > 0 {
+            hits.push(ExpectedTraitHit {
+                traitName: clone(fromTr),
+                spec: firstText(&checkSt.names),
+                isBlanket: secondTextOr(&checkSt.names, String::new()).eqStr("$blanket"),
+                selfKind: 0,
+                methodName: clone(fromMethod),
+                targetIsOwner: true,
+            });
+        };
+    };
+    return hits;
+};
+fn concreteMethodPreemptsExpected(st: &St, specOwner: &String, mname: &String, hit: &ExpectedTraitHit) -> Bool ~ {
+    if size(&specOwner.bytes) = 0 { return false; };
+    cKey = assocKey(specOwner, mname);
+    cIdx = st.assoc.lookupIndex(&cKey);
+    if cIdx < 0 { return false; };
+    origins = st.assoc.valueRefAt(cIdx);
+    if size(origins) = 0 { return false; };
+    if hit.targetIsOwner {
+        intoTr = convertTraitName(st, "Into");
+        for oi in 0..size(origins) {
+            if oi < size(origins) {
+                o = &get(*origins, oi);
+                if size(&(*o).bytes) = 0 || size(&intoTr.bytes) = 0 || !baseNameOf(o).sameString(&intoTr) { return true; };
+            };
+        };
+        return false;
+    };
+    if hit.isBlanket { return true; };
+    for oi in 0..size(origins) {
+        if oi < size(origins) {
+            o = &get(*origins, oi);
+            if size(&(*o).bytes) = 0 || !baseNameOf(o).sameString(&hit.traitName) { return true; };
+        };
+    };
+    return false;
+};
+fn emitVariantBuiltinValue<'a>(st: St, key: Str<'a>, variant: String, field: String) -> St ~ {
+    dP4v33 = emitName(&mut st, variant);
+    vnode = st.nid;
+    if key.same("Is") {
+        dEm9 = emitIn(&mut st, AstNode::Builtin { value: AstBuiltin::Is { n: vnode } });
+    } else if key.same("Cast") {
+        dEm9 = emitIn(&mut st, AstNode::Builtin { value: AstBuiltin::Cast { n: vnode } });
+    } else {
+        dP4v34 = emitName(&mut st, field);
+        ndEm9 = AstNode::Builtin { value: AstBuiltin::Project { n: vnode, f: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
+    };
+    params = [String::fromStr("value")];
+    return emitBuiltinValue(st, st.nid, &params);
+};
+// A call of a function a bound gives, written as the call of the trait's function (Tr::f), whose signature says what a
+// reference it returns is from
+fn throughTrait(st: St, head: Int, owner: &String, function: &String) -> St ~ {
+    ak = cat3S(owner, " ", function);
+    aIdx = st.assoc.lookupIndex(&ak);
+    if aIdx < 0 { return st; };
+    origins = st.assoc.valueRefAt(aIdx);
+    if size(origins) != 1 { return st; };
+    traitName = clone(get(*origins, 0));
+    dP4v146 = emitName(&mut st, cat3S(traitName, "::", function));
+    if head < 0 || head >= size(st.nodes) { return st; };
+    node = AstNode::Expression { value: AstExpression::Var { n: st.nid } };
+    if st.trialRound {
+        prevNode = clone(get(&st.nodes, head));
+        st.rewrittenNodes.push(NodeRewrite { at: head, was: prevNode });
+    };
+    if head >= 0 && head < size(st.nodes) { st.nodes.set(head, node); };
+    return st;
+};
+fn primitiveEq(st: &St, t: Int) -> Bool ~ {
+    k = kindOf(st, t);
+    return k = TyKind::Int || k = TyKind::Byte || k = TyKind::Bool || k = TyKind::Word || k = TyKind::Addr || k = TyKind::Float;
+};
+
+// A comparison of values of a type that implements Eq: a call of its eq (equalityCall)
+fn equalityCall(st: St, t: Int, operands: &List<TE>) -> St ~ {
+    provider = protocolName(&st, "Eq");
+    if !HashSet::contains(&st.traits, &provider) {
+        return typeError(st, catSStr(render(st, t), " is compared with =, which needs the trait the Eq role is bound to: std's (lib/std/eq/eq.tersus), or the one a package marker binds"));
+    };
+    st = traitArguments(st, String::fromStr("Eq"), t);
+    if st.status != 0 { return st; };
+    if !st.ok {
+        x = tyAt(st, t);
+        if x.kind = TyKind::Var { return fail(st, String::fromStr("Type error: the type of the values compared is not known yet; annotate it")); };
+        if x.kind = TyKind::Param { return typeErrorSStr(st, catSStr(cat3S(x.name, " is compared with =, which needs it to implement Eq: bound it, as in <", x.name), ": Eq>"), ""); };
+        st = missingEq(st, t);
+        if st.status != 0 { return st; };
+        return typeError(st, cat3S(render(st, t), " is compared with =, which needs it to implement Eq, and ", firstText(&st.names)));
+    };
+    st = traitOwner(st, String::fromStr("eq"), t);
+    if st.status != 0 { return st; };
+    owner = firstText(&st.names);
+    return callResolved(st, implFunctionNameStr(&owner, &provider, "eq"), operands);
+};
+
+// Which part of a type has no Eq, to say what to write (missingEq); st.names
+fn missingEq(st: St, t: Int) -> St ~ {
+    x = tyAt(st, t);
+    shEq = storageShape(&st, t);
+    if shEq.ok || x.kind = TyKind::Array {
+        e = if shEq.ok { shEq.elem } else { nth(&x.args, 0) };
+        st = traitArguments(st, String::fromStr("Eq"), e);
+        if st.status != 0 { return st; };
+        if st.ok {
+            shown = render(st, t);
+            stu10 = [catSStr(shown, " does not")]; st.names = stu10;
+            return st;
+        };
+        dP4v162 = zonk(&mut st, e);
+        return missingEq(st, st.ty);
+    };
+    if x.kind = TyKind::Named {
+        eqProvider = protocolStr(&st, "Eq");
+        if st.impls.contains(StrPair { a: eqProvider, b: x.name.asStr() }) {
+            lacking = [];
+            for a in x.args {
+                if !isSize(st, a) {
+                    st = traitArguments(st, String::fromStr("Eq"), a);
+                    if st.status != 0 { return st; };
+                    if !st.ok { lacking.push(a); };
+                };
+            };
+            if size(lacking) > 0 { return missingEq(st, get(lacking, 0)); };
+            shown = render(st, t);
+            stu11 = [catSStr(shown, " does not")]; st.names = stu11;
+            return st;
+        };
+        stu12 = [
+            catSStr(cat3S(x.name, " does not: write impl Eq for ", x.name), " { }; to compare its fields"),
+        ]; st.names = stu12;
+        return st;
+    };
+    if x.kind = TyKind::Variant {
+        enumName = String::new();
+        crM = ctorInfoRef(&st, &x.name);
+        if crM is Option::Some {
+            enumName = clone((*(crM as Option::Some).value).owner);
+        } else {
+            st = ctorInfo(st, &x.name);
+            if st.status != 0 { return st; };
+            enumName = clone(st.ctor.owner);
+        };
+        stu13 = [
+            catSStr(cat3S(enumName, " does not: write impl Eq for ", enumName), " { }; to compare its fields"),
+        ]; st.names = stu13;
+        return st;
+    };
+    shown = render(st, t);
+    stu14 = [catSStr(shown, " does not")]; st.names = stu14;
+    return st;
+};
+fn boundedByClone(st: &St, t: Int) -> Bool ~ {
+    x = tyAt(st, resolve(st, t));
+    if x.kind = TyKind::Param {
+        provider = protocolStr(st, "Clone");
+        if provider.isEmpty() { return false; };
+        po = parameterOwner(&x.name);
+        return st.impls.contains(StrPair { a: provider, b: po.asStr() });
+    };
+    if x.kind = TyKind::Var { return false; };
+    for a in &x.args { if !boundedByClone(st, a) { return false; }; };
+    return true;
+};
+fn cloneWrap(st: St, x: TE, xt: Int) -> St ~ {
+    callArgs = [x.node];
+    dP4v166 = emitPrimCall(&mut st, AstPrim::CloneOf, &callArgs);
+    parts = [x];
+    return typed(st, st.nid, xt, &parts);
+};
+fn cloneTraitInput(st: St, fns: &List<Int>, x: TE) -> St ~ {
+    f = traitFnNamed(st, fns, "clone");
+    if f < 0 { st.te = x; return st; };
+    tf = traitFnOf(st, f);
+    fsC = fnSigOf(&mut st, tf.ps, tf.sig);
+    ptys = fsC.ptys;
+    if size(ptys) = 1 {
+        p = tyAt(st, nth(&ptys, 0));
+        if p.kind = TyKind::Ref {
+            q = tyAt(st, nth(&p.args, 0));
+            if q.kind = TyKind::Named && q.name.eqStr("Self") && size(q.args) = 0 { return cloneInput(st, x); };
+        };
+    };
+    st.te = x;
+    return st;
+};
+
+// Whether a type, after any reference, is a Box: a value read through one (throughBox, over the types of the subexpressions)
+fn crossesBox(st: St, types: &List<Int>, from: Int) -> St ~ {
+    i = from;
+    if i < 0 { i = 0; };
+    while i < size(types) [{ affirm i >= 0; }] ~ {
+        dP4v167 = zonk(&mut st, get(types, i));
+        if isBoxTy(st, unrefOf(st, st.ty)) { st.ok = true; return st; };
+        i = i + 1;
+    };
+    st.ok = false;
+    return st;
+};
+
+// A lent Clone input: a place is lent to the impl's clone by a borrow, not moved (cloneInput)
+fn cloneInput(st: St, x: TE) -> St ~ {
+    CallView { ok: cOk, head: cHeadX, args: cArgs, bi: cBi, callee: cCalleeX, field: cFieldX } = callViewOf(&st, x.node);
+    if cOk && biPrim(&cBi, AstPrim::UnBox) && size(&cArgs) = 1 && clonePlace(st, nth(&cArgs, 0)) {
+        ty = teHead(&x);
+        dP4v168 = zonk(&mut st, ty);
+        arrayPayload = kindOf(st, st.ty) = TyKind::Array;
+        st = crossesBox(st, &x.types, 2);
+        if arrayPayload || st.ok { st.te = x; return st; };
+        derefArgs = [nth(&cArgs, 0)];
+        dP4v169 = emitPrimCall(&mut st, AstPrim::DerefOf, &derefArgs);
+        pointee = TE { node: st.nid, types: clone(x.types) };
+        borrowArgs = [pointee.node];
+        dP4v170 = emitPrimCall(&mut st, AstPrim::BorrowOf, &borrowArgs);
+        borrowNode = st.nid;
+        st = wrapTy(st, TyKind::Ref, ty);
+        types = [st.ty];
+        for t in &pointee.types { types.push(t); };
+        stu15 = TE { node: borrowNode, types: types }; st.te = stu15;
+        return st;
+    };
+    st = crossesBox(st, &x.types, 1);
+    boxed = st.ok;
+    projection = !isVar(st, x.node) && clonePlace(st, x.node);
+    if projection && !boxed {
+        borrowArgs = [x.node];
+        dP4v171 = emitPrimCall(&mut st, AstPrim::BorrowOf, &borrowArgs);
+        borrowNode = st.nid;
+        st = wrapTy(st, TyKind::Ref, teHead(&x));
+        types = [st.ty];
+        for t in &x.types { types.push(t); };
+        stu16 = TE { node: borrowNode, types: types }; st.te = stu16;
+        return st;
+    };
+    st.te = x;
+    return st;
+};
+fn clonePlace(st: &St, e: Int) -> Bool ~ {
+    if isVar(st, e) { return true; };
+    c = callViewOf(st, e);
+    if !c.ok { return false; };
+    if (callIsField(&c) || callIsCast(&c)) && size(&c.args) = 1 { return clonePlace(st, nth(&c.args, 0)); };
+    if size(&c.args) = 2 {
+        gp = builtinPrimAt(st, builtinHead(st, c.head));
+        if gp is Option::Some && (gp as Option::Some).value is AstPrim::Get { return clonePlace(st, nth(&c.args, 0)); };
+    };
+    return callPrim(&c, AstPrim::DerefOf) && size(&c.args) = 1;
+};
+
+// A copy is made of a type that has the marker (requireMarker)
+fn requireMarker(st: St, marker: String, t: Int) -> St ~ {
+    if st.status != 0 { return st; };
+    st = implementsMarker(st, clone(marker), t);
+    if st.ok { return st; };
+    dP4v172 = zonk(&mut st, t);
+    st = lackingMarker(st, &marker, st.ty);
+    lt = st.ty;
+    k = kindOf(st, lt);
+    if k = TyKind::Block { return typeError(st, catSStr(render(st, lt), " is a permission, which is never copied: there is only ever one for a piece of memory")); };
+    if k = TyKind::Uninit { return typeError(st, catSStr(render(st, lt), " holds a value that owns something, or nothing, and native code cannot tell which: it is not copied (take the value out with Uninit::take, and copy that)")); };
+    tail = String::new();
+    if kindOf(st, lt) = TyKind::Param {
+        tail = catSStr(cat3S(catStrS(": bound it, as in <", render(st, lt)), ": ", marker), ">");
+    } else { if protocolIs(&st, "Clone", &marker) || marker.eqStr("Clone") {
+        x = tyAt(st, lt);
+        owner = render(st, lt);
+        if x.kind = TyKind::Named { owner = clone(x.name); };
+        if x.kind = TyKind::Variant { owner = clone(x.name); };
+        tail = catSStr(catStrS(", so a copy of it is not made: write impl Clone for ", owner), " { }; (its fields have to be Clone) if it should be");
+    }; };
+    return typeError(st, catStrings(cat3S(render(st, lt), " does not implement ", marker), tail));
+};
+
+// (the type inside a list, a Box or an array that is the one without it; Copy only unwraps Array, since List/Box are never Copy)
+fn lackingMarker(st: St, marker: &String, t: Int) -> St ~ {
+    x = tyAt(st, t);
+    isCopy = marker.eqStr("Copy");
+    shMk = storageShape(&st, t);
+    if (!isCopy && shMk.ok) || x.kind = TyKind::Array {
+        e = if !isCopy && shMk.ok { shMk.elem } else { nth(&x.args, 0) };
+        st = implementsMarker(st, clone(marker), e);
+        if st.ok { return withTy(st, t); };
+        dP4v173 = zonk(&mut st, e);
+        return lackingMarker(st, marker, st.ty);
+    };
+    st.ty = t;
+    return st;
+};
+
+// The value a builtin field read is, as the checker writes one (StdLib.builtinFunct (Field owner field)): owner "" for none
+fn emitFieldValue(st: St, owner: String, field: String) -> St ~ {
+    if size(owner.bytes) = 0 {
+        dEm9 = emitIn(&mut st, AstNode::OptName { value: AstOptName::NoName });
+    } else {
+        dP4v174 = emitName(&mut st, owner);
+        ndEm9 = AstNode::OptName { value: AstOptName::SomeName { n: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
+    };
+    ownerNode = st.nid;
+    dP4v175 = emitName(&mut st, field);
+    ndEm9 = AstNode::Builtin { value: AstBuiltin::FieldBuiltin { owner: ownerNode, n: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
+    params = [String::fromStr("struct")];
+    return emitBuiltinValue(st, st.nid, &params);
+};
+
+// The value a constructor is, as the checker writes one (StdLib.builtinFunct (Ctor name args fields))
+fn emitCtorValue(st: St, name: String, args: &List<Int>, fields: &List<String>) -> St ~ {
+    argNodes = [];
+    for a in args {
+        if isSize(&st, a) {
+            dP4v176 = emitSize(&mut st, a);
+            ndEm9 = AstNode::Arg { value: AstArg::ArgSize { s: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
+        } else if isRegion(&st, a) {
+            dP4v177 = emitRegion(&mut st, a);
+            ndEm9 = AstNode::Arg { value: AstArg::ArgRegion { r: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
+        } else if isLifetime(&st, a) {
+            dP4v178 = emitLifetime(&mut st, a);
+            ndEm9 = AstNode::Arg { value: AstArg::ArgLifetime { l: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
+        } else {
+            dP4v179 = emitType(&mut st, a);
+            ndEm9 = AstNode::Arg { value: AstArg::ArgType { t: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
+        };
+        argNodes.push(st.nid);
+    };
+    dEm9 = emitIn(&mut st, AstNode::Args { value: AstArgs::End });
+    tail = st.nid;
+    i = size(argNodes) - 1;
+    while i >= 0 [{ affirm i < size(argNodes); }] shrinks i + 1 {
+        dEm9 = emitIn(&mut st, AstNode::Args { value: AstArgs::Cons { head: get(argNodes, i), tail: tail } });
+        tail = st.nid;
+        i = i - 1;
+    };
+    argsNode = tail;
+    dP4v180 = emitName(&mut st, name);
+    nameNode = st.nid;
+    dP4v181 = emitNames(&mut st, fields);
+    ndEm9 = AstNode::Builtin { value: AstBuiltin::Ctor { n: nameNode, args: argsNode, fs: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
+    return emitBuiltinValue(st, st.nid, fields);
+};
+fn emitBuiltinValue(st: St, builtinId: Int, params: &List<String>) -> St ~ {
+    dEm9 = emitIn(&mut st, AstNode::Body { value: AstBody::BuiltinFunct { b: builtinId } });
+    bodyNode = st.nid;
+    dP4v182 = emitNames(&mut st, params);
+    paramsNode = st.nid;
+    noValidations = [];
+    dP4v183 = emitValidations(&mut st, &noValidations);
+    insNode = st.nid;
+    dP4v184 = emitValidations(&mut st, &noValidations);
+    outsNode = st.nid;
+    noProofs = [];
+    dP4v185 = emitProofs(&mut st, &noProofs);
+    ndEm9 = AstNode::Value { value: AstValue::VFunct { ps: paramsNode, ins: insNode, outs: outsNode, body: bodyNode, exports: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
+    return st;
+};
+fn defaultUnknown(st: St, t: Int) -> St ~ {
+    x = tyAt(st, t);
+    if x.kind = TyKind::Var {
+        st = simpleTy(st, TyKind::Int);
+        return unify(st, t, st.ty);
+    };
+    if x.kind = TyKind::Array { return defaultUnknown(st, nth(&x.args, 0)); };
+    if x.kind = TyKind::Named || x.kind = TyKind::Tuple {
+        for a in x.args { if !isSize(&st, a) && !isRegion(&st, a) { st = defaultUnknown(st, a); }; };
+    };
+    return st;
+};
+
+// A reference result has to come from a function whose signature names what it is from, called by name
+fn refResultKnown(st: St, funct: Int) -> St ~ {
+    if st.status != 0 { return st; };
+    fex = exprOf(st, funct);
+    k = kindOf(st, head(&st.te.types));
+    if k = TyKind::Ref && isStaticRefTy(&st, head(&st.te.types)) { return st; };
+    if k = TyKind::Ref || k = TyKind::MutRef {
+        named = false;
+        if fex is AstExpression::Var {
+            callee = nameText(&st.nodes, (fex as AstExpression::Var).n);
+            named = refResultIndex(st, &callee) >= 0 || callee = st.current;
+        };
+        // (or the function the call was resolved to: the copy of a function with bounds, or a function a bound gives)
+        emitted = callViewOf(&st, st.te.node);
+        if emitted.ok && !emitted.callee.isEmpty() {
+            ecv = emitted.callee.asStr();
+            if refResultIndexStr(&st, ecv) >= 0 { named = true; };
+        };
+        if !(named || st.inDynInternal || fex is AstExpression::Val) {
+            return fail(st, String::fromStr("Type error: this call returns a reference, but what the result is from is not known: a reference result comes from a function whose signature names it (as in -> &T from xs), called by name"));
+        };
+    };
+    return st;
+};
+fn describe(st: &St, funct: Int) -> String ~ {
+    if isVar(st, funct) { return varName(st, funct); };
+    return String::fromStr("call");
+};
+
+// The head of a call is visited when it is itself computed (not a name or a value)
+fn headTExpr(st: &St, functT: &TE) -> List<TE> ~ {
+    ex = exprOf(st, functT.node);
+    if !(ex is AstExpression::Var) && !(ex is AstExpression::Val) { return [clone(functT)]; };
+    return [];
+};
+fn arraySetMutType(st: St, boxed: Bool, sz: Int) -> St ~ {
+    st = freshVar(st);
+    a = st.ty;
+    st = arrayTy(st, a, sz);
+    seq = st.ty;
+    if boxed { st = boxTy(st, seq); seq = st.ty; };
+    st = wrapTy(st, TyKind::MutRef, seq);
+    mutRefSeq = st.ty;
+    st = simpleTy(st, TyKind::Int);
+    intTy = st.ty;
+    return fnTy(st, [mutRefSeq, intTy, a], intTy);
+};
+
+// The arguments of a call of a function of the program, with the conversions its parameters ask for (coerceArguments)
+fn coerceArguments(st: St, ft: Int, inferred: &List<TE>) -> St ~ {
+    dP4v197 = zonk(&mut st, ft);
+    x = tyAt(st, st.ty);
+    if x.kind != TyKind::Fn || size(x.args) - 1 != size(inferred) { stu17 = clone(inferred); st.tes = stu17; return st; };
+    out = [];
+    let caLtCs: List<OuterLtConstraint> = [];
+    i = 0;
+    while i < size(inferred) && i < size(x.args) [{ affirm i >= 0; }] ~ {
+        arg = clone(get(inferred, i));
+        dP4v198 = zonk(&mut st, get(x.args, i));
+        ptz = st.ty;
+        dP4v199 = zonk(&mut st, head(&arg.types));
+        atz = st.ty;
+        pk = kindOf(st, ptz);
+        ak = kindOf(st, atz);
+        if pk = TyKind::Ref && (ak = TyKind::Ref || ak = TyKind::MutRef) {
+            prevIr = st.ignoreRegions;
+            p0r = argAt(st, ptz, 0);
+            a0r = argAt(st, atz, 0);
+            st.ignoreRegions = true;
+            st = expectStr(st, "reference argument", p0r, a0r);
+            st.ignoreRegions = prevIr;
+            if st.status != 0 { return st; };
+            pLtC = refLifetimeOf(&st, ptz);
+            aLtC = refLifetimeOf(&st, atz);
+            errMsgC = catStrings(catStrS("reference argument: expected ", render(&st, ptz)), catStrS(", got ", render(&st, atz)));
+            caLtCs.push(OuterLtConstraint { pLt: pLtC, aLt: aLtC, mutToStatic: ak = TyKind::MutRef, msg: errMsgC });
+            if ak = TyKind::Ref { arg = withResultType(st, &arg, ptz); };
+        } else {
+            if pk = TyKind::MutRef && ak = TyKind::MutRef {
+                st = expectStr(st, "reference argument", argAt(st, ptz, 0), argAt(st, atz, 0));
+                if st.status != 0 { return st; };
+                pLtC11 = refLifetimeOf(&st, ptz);
+                aLtC11 = refLifetimeOf(&st, atz);
+                errMsgC11 = catStrings(catStrS("reference argument: expected ", render(&st, ptz)), catStrS(", got ", render(&st, atz)));
+                caLtCs.push(OuterLtConstraint { pLt: pLtC11, aLt: aLtC11, mutToStatic: false, msg: errMsgC11 });
+                st = checkCallWrites(st, arg.node);
+                arg = withResultType(st, &arg, ptz);
+            } else {
+                if pk = TyKind::MutRef && ak = TyKind::Ref {
+                    return fail(st, String::fromStr("Type error: a read reference (&T) cannot be given where an update reference (&mut T) is wanted: borrow the place for updating, as in &mut x"));
+                };
+                if pk = TyKind::MutRef {
+                    st = expectStr(st, "reference argument", argAt(st, ptz, 0), head(&arg.types));
+                    if st.status != 0 { return st; };
+                    argName = varName(st, arg.node);
+                    if !(isVar(st, arg.node) && indexIn(&st.mutParams, &argName) >= 0) {
+                        return fail(st, String::fromStr("Type error: an update reference (&mut T) is not lent silently: write &mut and the place, as in &mut x"));
+                    };
+                    st = checkCallWrites(st, arg.node);
+                    tLtM = refLifetimeOf(&st, ptz);
+                    pLtM = 0 - 1;
+                    pLtMIdx = st.paramLifetimes.lookupIndex(&argName);
+                    if pLtMIdx >= 0 { pLtM = *st.paramLifetimes.valueRefAt(pLtMIdx); };
+                    errMsgCM = catStrings(catStrS("reference argument: expected ", render(&st, ptz)), catStrS(", got ", argName));
+                    caLtCs.push(OuterLtConstraint { pLt: tLtM, aLt: pLtM, mutToStatic: false, msg: errMsgCM });
+                    child = clone(arg);
+                    sourceNode = child.node;
+                    args = [child.node];
+                    dP4v200 = emitPrimCall(&mut st, AstPrim::BorrowMutOf, &args);
+                    children = [child];
+                    st = typed(st, st.nid, ptz, &children);
+                    st = copyExpressionOrigins(st, sourceNode, st.te.node);
+                    arg = takeTE(&mut st);
+                } else {
+                    if pk = TyKind::Ref {
+                        tLt10 = refLifetimeOf(&st, ptz);
+                        pLt10 = 0 - 1;
+                        argLabel10 = render(&st, atz);
+                        if isVar(st, arg.node) {
+                            argNm10 = varName(st, arg.node);
+                            argLabel10 = clone(argNm10);
+                            pLt10Idx = st.paramLifetimes.lookupIndex(&argNm10);
+                            if pLt10Idx >= 0 { pLt10 = *st.paramLifetimes.valueRefAt(pLt10Idx); };
+                        };
+                        errMsgC10 = catStrings(catStrS("reference argument: expected ", render(&st, ptz)), catStrS(", got ", argLabel10));
+                        caLtCs.push(OuterLtConstraint { pLt: tLt10, aLt: pLt10, mutToStatic: false, msg: errMsgC10 });
+                        if tLt10 >= 0 && isVar(st, arg.node) && (indexIn(&st.readOnly, &argLabel10) >= 0 || indexIn(&st.mutParams, &argLabel10) >= 0) {
+                            st = coerce(st, unrefOf(st, ptz), arg);
+                            if st.status != 0 { return st; };
+                            childR = takeTE(&mut st);
+                            srcNodeR = childR.node;
+                            bArgsR = [childR.node];
+                            dP4v201 = emitPrimCall(&mut st, AstPrim::BorrowOf, &bArgsR);
+                            bNodeR = st.nid;
+                            ptzZ = zonk(&mut st, ptz);
+                            if kindOf(&st, ptzZ) = TyKind::Ref && kindOf(&st, resolve(&st, argAt(&st, ptzZ, 0))) = TyKind::Var {
+                                st = wrapTy(st, TyKind::Ref, teHead(&childR));
+                                ptzZ = st.ty;
+                            };
+                            childrenR = [childR];
+                            st = typed(st, bNodeR, ptzZ, &childrenR);
+                            st = copyExpressionOrigins(st, srcNodeR, st.te.node);
+                            arg = takeTE(&mut st);
+                        } else {
+                            st = coerce(st, unrefOf(st, ptz), arg);
+                            arg = takeTE(&mut st);
+                        };
+                    } else {
+                        if size(&st.writes) > 0 && pk != TyKind::Ref && tyMayHoldMutDyn(&st, atz) {
+                            st = checkDynMutWrites(st, arg.node);
+                            if st.status != 0 { return st; };
+                        };
+                        st = coerce(st, unrefOf(st, ptz), arg);
+                        arg = takeTE(&mut st);
+                    };
+                };
+            };
+        };
+        if st.status != 0 { return st; };
+        out.push(arg);
+        i = i + 1;
+    };
+    st = solveCallOuterLifetimes(st, &caLtCs);
+    if st.status != 0 { return st; };
+    st.tes = out;
+    return st;
+};
+
+// size, first, last, get, set and replace on an array, and is/as of a Box (checkBuiltinCall)
+fn checkBuiltinCall(st: St, biOpt: Option<AstBuiltin>, name: String, ft: Int, ats: &List<Int>) -> St ~ {
+    if size(ats) > 0 && biOpt is Option::Some && (biOpt as Option::Some).value is AstBuiltin::Primitive {
+        op = ((biOpt as Option::Some).value as AstBuiltin::Primitive).op;
+        if op is AstPrim::Size || op is AstPrim::First || op is AstPrim::Last || op is AstPrim::Get || op is AstPrim::Set || op is AstPrim::SetMut || op is AstPrim::ListSet || op is AstPrim::Replace {
+            mzD5500x1 = zonk(&mut st, nth(ats, 0));
+            t = st.ty;
+            if op is AstPrim::Set || op is AstPrim::SetMut { t = unrefOf(st, t); };
+            x = tyAt(st, t);
+            if x.kind = TyKind::Array { return arrayCall(st, op, &name, false, nth(&x.args, 1), ats); };
+            if isBoxTy(st, t) && kindOf(st, nth(&x.args, 0)) = TyKind::Array { return arrayCall(st, op, &name, true, argAt(st, nth(&x.args, 0), 1), ats); };
+            return checkCall(st, &name, ft, ats);
+        };
+    };
+    return checkCall(st, &name, ft, ats);
+};
+fn arrayCall(st: St, op: AstPrim, name: &String, boxed: Bool, sz: Int, ats: &List<Int>) -> St ~ {
+    st = freshVar(st);
+    a = st.ty;
+    st = arrayTy(st, a, sz);
+    seq = st.ty;
+    if boxed { st = boxTy(st, seq); seq = st.ty; };
+    st = wrapTy(st, TyKind::Ref, seq);
+    refSeq = st.ty;
+    st = simpleTy(st, TyKind::Int);
+    intTy = st.ty;
+    if op is AstPrim::Size { st = fnTy(st, [refSeq], intTy); };
+    if op is AstPrim::Get { st = fnTy(st, [refSeq, intTy], a); };
+    if op is AstPrim::Set || op is AstPrim::SetMut {
+        st = wrapTy(st, TyKind::MutRef, seq);
+        st = fnTy(st, [st.ty, intTy, a], intTy);
+    };
+    if op is AstPrim::ListSet { st = fnTy(st, [seq, intTy, a], seq); };
+    if op is AstPrim::Replace {
+        pair = [seq, a];
+        st = tupleType(st, &pair);
+        st = fnTy(st, [seq, intTy, a], st.ty);
+    };
+    if op is AstPrim::First || op is AstPrim::Last { st = fnTy(st, [refSeq], a); };
+    return checkCall(st, name, st.ty, ats);
+};
+
+// Equality is structural, which functions do not have (comparing): only the first argument of = and != is looked at
+fn comparing(st: St, funct: Int, ats: &List<Int>) -> St ~ {
+    if st.status != 0 { return st; };
+    ex = exprOf(st, funct);
+    if !(ex is AstExpression::Val) || size(ats) = 0 { return st; };
+    rOpt = builtinRelAt(&st, builtinHead(&st, funct));
+    if !(rOpt is Option::Some) || !astRelIsEq((rOpt as Option::Some).value) { return st; };
+    mzD5544x1 = zonk(&mut st, nth(ats, 0));
+    t = st.ty;
+    k = kindOf(st, t);
+    if k = TyKind::Fn { return fail(st, String::fromStr("Type error: functions cannot be compared")); };
+    if k = TyKind::Uninit { return fail(st, String::fromStr("Type error: an Uninit cannot be compared, since it may hold nothing: what it holds is compared, as in Uninit::get(a) === Uninit::get(b)")); };
+    st = holdsGhost(st, t);
+    if st.ok {
+        return typeError(st, catSStr(render(st, t), " holds a permission, which cannot be compared: what a permission says is compared, as in at(a, 0) === at(b, 0)"));
+    };
+    return st;
+};
+
+// The size of an array made by array(n, x): a constant, or a size parameter of the function (arraySize); st.ty the
+// size and st.nid the argument as it is written in the result
+fn arraySize(st: St, n: Int) -> St ~ {
+    if isVar(st, n) {
+        v = varName(st, n);
+        if indexIn(&st.sizeScope, &v) >= 0 {
+            dAt9 = addTyIn(&mut st, Ty { kind: TyKind::SizeParam, name: v, args: [], n: 0, flag: false, sizes: [], types: [] });
+            st.nid = n;
+            return st;
+        };
+    };
+    c = constantInt(st, n);
+    if c.status = 1 { return fail(st, noConstantSize()); };
+    if c.status = 2 { return fail(st, c.msg); };
+    st = sizeConst(st, c.value);
+    sz = st.ty;
+    st = emitIntValue(st, c.value);
+    pr4a204 = st.nid; dP4v205 = emitVal(&mut st, pr4a204);
+    st.ty = sz;
+    return st;
+};
+fn noConstantSize() -> String ~ {
+    return String::fromStr("Type error: the size of an array must be a constant (a number, arithmetic on numbers, or a size parameter of the function), since the array is held inline (for a size that the program works out, use BoxSlice::filled(n, x))");
+};
+
+// The value of an expression made of numbers and arithmetic (constantInt): status 0 a value, 1 not one, 2 an error
+struct Folded { pub value: Int, pub status: Int, pub msg: String };
+impl Clone for Folded { };
+fn constantInt(st: &St, e: Int) -> Folded ~ {
+    lit = intLiteral(st, e);
+    if lit.ok { return Folded { value: lit.value, status: 0, msg: String::new() }; };
+    ex = exprOf(st, e);
+    if !(ex is AstExpression::F) { return Folded { value: 0, status: 1, msg: String::new() }; };
+    call = ex as AstExpression::F;
+    fex = exprOf(st, call.f);
+    if !(fex is AstExpression::Val) { return Folded { value: 0, status: 1, msg: String::new() }; };
+    pOpt = builtinPrimAt(st, builtinHead(st, call.f));
+    if !(pOpt is Option::Some) { return Folded { value: 0, status: 1, msg: String::new() }; };
+    op = (pOpt as Option::Some).value;
+    args = listItems(&st.nodes, call.xs);
+    if size(args) != 2 || !(op is AstPrim::Plus || op is AstPrim::Minus || op is AstPrim::Times || op is AstPrim::Div || op is AstPrim::Mod) { return Folded { value: 0, status: 1, msg: String::new() }; };
+    a = constantInt(st, nth(&args, 0));
+    if a.status = 1 { return a; };
+    c = constantInt(st, nth(&args, 1));
+    if c.status = 1 { return c; };
+    if a.status = 2 { return a; };
+    if c.status = 2 { return c; };
+    return constantArithmetic(op, a.value, c.value);
+};
+
+// One step of the arithmetic of a size, which has to stay in the Int range and not divide by zero, as when the
+// program runs (constantArithmetic)
+fn constantArithmetic(op: AstPrim, a: Int, c: Int) -> Folded ~ {
+    if op is AstPrim::Plus { return foldedPlus(a, c); };
+    if op is AstPrim::Minus { return foldedMinus(a, c); };
+    if op is AstPrim::Times { return foldedTimes(a, c); };
+    if op is AstPrim::Div { return foldedDiv(a, c); };
+    return foldedMod(a, c);
+};
+fn sizeOverflow() -> Folded ~ { return Folded { value: 0, status: 2, msg: String::fromStr("Type error: integer overflow in the size of an array (an Int is 64 bits)") }; };
+
+// (the bounds of an Int are written out: the validator sees a constant, where maxInt() says nothing of its result)
+fn foldedPlus(a: Int, c: Int) -> Folded ~ {
+    if c > 0 && a > 9223372036854775807 -| c { return sizeOverflow(); };
+    if c < 0 && a < -9223372036854775808 -| c { return sizeOverflow(); };
+    return Folded { value: a +| c, status: 0, msg: String::new() };
+};
+fn foldedMinus(a: Int, c: Int) -> Folded ~ {
+    if c > 0 && a < -9223372036854775808 +| c { return sizeOverflow(); };
+    if c < 0 && a > 9223372036854775807 +| c { return sizeOverflow(); };
+    return Folded { value: a -| c, status: 0, msg: String::new() };
+};
+fn foldedTimes(a: Int, c: Int) -> Folded ~ {
+    if !productFits(a, c) { return sizeOverflow(); };
+    return Folded { value: a *| c, status: 0, msg: String::new() };
+};
+fn foldedDiv(a: Int, c: Int) -> Folded ~ {
+    if c = 0 { return Folded { value: 0, status: 2, msg: String::fromStr("Type error: division by zero in the size of an array") }; };
+    if c = -1 {
+        if a = -9223372036854775808 { return sizeOverflow(); };
+        return Folded { value: 0 - a, status: 0, msg: String::new() };
+    };
+    return Folded { value: a / c, status: 0, msg: String::new() };
+};
+fn foldedMod(a: Int, c: Int) -> Folded ~ {
+    if c = 0 { return Folded { value: 0, status: 2, msg: String::fromStr("Type error: modulo by zero in the size of an array") }; };
+    if c = -1 { return Folded { value: 0, status: 0, msg: String::new() }; };
+    return Folded { value: a % c, status: 0, msg: String::new() };
+};
+
+fn isLangBoxMethod<'a>(st: &St, name: &String, method: Str<'a>) -> Bool ~ {
+    boxProv = protocolName(st, "Box");
+    if size(&boxProv.bytes) = 0 { return false; };
+    empty = String::new();
+    return *name = implFunctionNameStr(&boxProv, &empty, method);
+};
+// A call of a function with size and type parameters (genericCall): st.ty the result, st.tes the arguments and the sizes
+fn genericCall(st: St, name: String, names: &List<String>, types: &List<String>, inner: Int, inferred: &List<TE>) -> St ~ {
+    st = instantiateGenerics(st, names, types, inner);
+    instantiated = st.ty;
+    vars = takeTeTypes(&mut st);
+    realSizeCount = 0;
+    for nm in names { if !isRegionParamName(nm) && !isLifetimeParamName(nm) { realSizeCount = realSizeCount +| 1; }; };
+    // (a function in a body is known by its name there, which is not the unit's function of that name)
+    if !bodyFunction(&st, &name) && (realSizeCount > 0 || size(types) > 0) { st.genericCalls.push(GenericCall { caller: clone(st.current), callee: clone(name), sizeNames: clone(names), typeNames: clone(types), vars: clone(vars) }); };
+    x = tyAt(st, instantiated);
+    if x.kind != TyKind::Fn { return typeErrorSStr(st, name, " is not a function"); };
+    pts = argsOfFn(&x);
+    if realSizeCount < 0 || size(pts) < realSizeCount || size(pts) - realSizeCount != size(inferred) {
+        return typeError3S(st, catStrings(catSStr(name, " takes "), intText(size(pts) -| realSizeCount)), " arguments, got ", intText(size(inferred)));
+    };
+    out = [];
+    let genLtCs: List<OuterLtConstraint> = [];
+    i = 0;
+    while i < size(inferred) && i < size(pts) [{ affirm i >= 0; }] ~ {
+        dP4v206 = zonk(&mut st, get(pts, i));
+        ptz = st.ty;
+        st = checkRefWellFormed(st, ptz, 0);
+        if st.status != 0 { return st; };
+        pk0 = kindOf(st, ptz);
+        arg = clone(get(inferred, i));
+        if pk0 != TyKind::MutRef {
+            st = coerce(st, unrefOf(st, ptz), arg);
+            if st.status != 0 { return st; };
+            arg = takeTE(&mut st);
+        };
+        dP4v207 = zonk(&mut st, head(&arg.types));
+        atz = st.ty;
+        pk = kindOf(st, ptz);
+        ak = kindOf(st, atz);
+        preserveRefReg = HashSet::contains(&st.defState.traitWrappers, &st.current) || isCloneImplFn(&st, &name);
+        if pk = TyKind::Ref && (ak = TyKind::Ref || ak = TyKind::MutRef) {
+            if !preserveRefReg {
+                prevIg = st.ignoreRegions;
+                p0 = argAt(st, ptz, 0);
+                a0 = argAt(st, atz, 0);
+                st.ignoreRegions = true;
+                st = expectArg(st, &name, i + 1, p0, a0);
+                st.ignoreRegions = prevIg;
+            } else {
+                st = expectArg(st, &name, i + 1, argAt(st, ptz, 0), argAt(st, atz, 0));
+            };
+            if st.status != 0 { return st; };
+            pLtG = refLifetimeOf(&st, ptz);
+            aLtG = refLifetimeOf(&st, atz);
+            errMsgG = cat3S(argContext(&name, i +| 1), ": expected ", catStrings(render(&st, ptz), catStrS(", got ", render(&st, atz))));
+            genLtCs.push(OuterLtConstraint { pLt: pLtG, aLt: aLtG, mutToStatic: ak = TyKind::MutRef, msg: errMsgG });
+        } else if pk = TyKind::MutRef && ak = TyKind::MutRef {
+            st = expectArg(st, &name, i + 1, argAt(st, ptz, 0), argAt(st, atz, 0));
+            if st.status != 0 { return st; };
+            pLtG11 = refLifetimeOf(&st, ptz);
+            aLtG11 = refLifetimeOf(&st, atz);
+            errMsgG11 = cat3S(argContext(&name, i +| 1), ": expected ", catStrings(render(&st, ptz), catStrS(", got ", render(&st, atz))));
+            genLtCs.push(OuterLtConstraint { pLt: pLtG11, aLt: aLtG11, mutToStatic: false, msg: errMsgG11 });
+            if pk = TyKind::MutRef { st = checkCallWrites(st, arg.node); };
+        } else {
+            if pk = TyKind::MutRef && ak = TyKind::Ref {
+                return fail(st, String::fromStr("Type error: a read reference (&T) cannot be given where an update reference (&mut T) is wanted: borrow the place for updating, as in &mut x"));
+            };
+            if pk = TyKind::MutRef {
+                st = expectArg(st, &name, i + 1, argAt(st, ptz, 0), atz);
+                if st.status != 0 { return st; };
+                argName = varName(st, arg.node);
+                if !(isVar(st, arg.node) && indexIn(&st.mutParams, &argName) >= 0) {
+                    return fail(st, String::fromStr("Type error: an update reference (&mut T) is not lent silently: write &mut and the place, as in &mut x"));
+                };
+                tLtGM = refLifetimeOf(&st, ptz);
+                pLtGM = 0 - 1;
+                pLtGMIdx = st.paramLifetimes.lookupIndex(&argName);
+                if pLtGMIdx >= 0 { pLtGM = *st.paramLifetimes.valueRefAt(pLtGMIdx); };
+                errMsgGM = cat3S(argContext(&name, i +| 1), ": expected ", catStrings(render(&st, ptz), catStrS(", got ", argName)));
+                genLtCs.push(OuterLtConstraint { pLt: tLtGM, aLt: pLtGM, mutToStatic: false, msg: errMsgGM });
+                st = checkCallWrites(st, arg.node);
+                child = clone(arg);
+                sourceNode = child.node;
+                bArgs = [child.node];
+                dP4v208 = emitPrimCall(&mut st, AstPrim::BorrowMutOf, &bArgs);
+                children = [child];
+                st = typed(st, st.nid, ptz, &children);
+                st = copyExpressionOrigins(st, sourceNode, st.te.node);
+                arg = takeTE(&mut st);
+            } else if pk = TyKind::Ref && !preserveRefReg {
+                prevIg = st.ignoreRegions;
+                pu = unrefOf(st, ptz);
+                st.ignoreRegions = true;
+                st = expectArg(st, &name, i + 1, pu, atz);
+                st.ignoreRegions = prevIg;
+                if st.status != 0 { return st; };
+                tLtG10 = refLifetimeOf(&st, ptz);
+                pLtG10 = 0 - 1;
+                argLblG = render(&st, atz);
+                if isVar(st, arg.node) {
+                    argNmG = varName(st, arg.node);
+                    argLblG = clone(argNmG);
+                    pLtG10Idx = st.paramLifetimes.lookupIndex(&argNmG);
+                    if pLtG10Idx >= 0 { pLtG10 = *st.paramLifetimes.valueRefAt(pLtG10Idx); };
+                };
+                errMsgG10 = cat3S(argContext(&name, i +| 1), ": expected ", catStrings(render(&st, ptz), catStrS(", got ", argLblG)));
+                genLtCs.push(OuterLtConstraint { pLt: tLtG10, aLt: pLtG10, mutToStatic: false, msg: errMsgG10 });
+            } else if ak = TyKind::Ref && pk != TyKind::Ref && pk != TyKind::MutRef && isLangBoxMethod(&st, &name, "unbox") {
+                st = expectArg(st, &name, i + 1, ptz, argAt(st, atz, 0));
+                if st.status != 0 { return st; };
+            } else {
+                if size(&st.writes) > 0 && pk != TyKind::Ref && tyMayHoldMutDyn(&st, atz) {
+                    st = checkDynMutWrites(st, arg.node);
+                    if st.status != 0 { return st; };
+                };
+                st = expectArg(st, &name, i + 1, unrefOf(st, ptz), atz);
+                if st.status != 0 { return st; };
+                if pk = TyKind::Ref {
+                    tLtG2 = refLifetimeOf(&st, ptz);
+                    pLtG2 = 0 - 1;
+                    argLblG2 = render(&st, atz);
+                    if isVar(st, arg.node) {
+                        argNmG2 = varName(st, arg.node);
+                        argLblG2 = clone(argNmG2);
+                        pLtG2Idx = st.paramLifetimes.lookupIndex(&argNmG2);
+                        if pLtG2Idx >= 0 { pLtG2 = *st.paramLifetimes.valueRefAt(pLtG2Idx); };
+                    };
+                    errMsgG2 = cat3S(argContext(&name, i +| 1), ": expected ", catStrings(render(&st, ptz), catStrS(", got ", argLblG2)));
+                    genLtCs.push(OuterLtConstraint { pLt: tLtG2, aLt: pLtG2, mutToStatic: false, msg: errMsgG2 });
+                };
+            };
+        };
+        if st.status != 0 { return st; };
+        out.push(arg);
+        i = i + 1;
+    };
+    st = solveCallOuterLifetimes(st, &genLtCs);
+    if st.status != 0 { return st; };
+    // Box::new / Box::unbox leave an open region for the statement to decide, as the NewBox builtin's fresh region did.
+    isBoxStorageOp = isLangBoxMethod(&st, &name, "new") || isLangBoxMethod(&st, &name, "unbox");
+    given = [];
+    j = 0;
+    while j < size(names) && j < size(vars) [{ affirm j >= 0; }] ~ {
+        if isRegionParamName(&get(names, j)) || isLifetimeParamName(&get(names, j)) {
+            dP4v209 = zonk(&mut st, get(vars, j));
+            if kindOf(st, st.ty) = TyKind::RegionVar && !isBoxStorageOp {
+                st = activeContextRegion(st);
+                ctxReg = st.ty;
+                st = defaultRegions(st, get(vars, j), ctxReg);
+            };
+        } else {
+            dP4v210 = zonk(&mut st, get(vars, j));
+            st = sizeArgument(st, &name, &get(names, j), st.ty);
+            if st.status != 0 { return st; };
+            given.push(st.nid);
+        };
+        j = j + 1;
+    };
+    k = 0;
+    while k < size(types) [{ affirm k >= 0; }] ~ {
+        dP4v211 = zonk(&mut st, nth(&vars, size(names) + k));
+        t = st.ty;
+        n = get(types, k);
+        if !isBoxStorageOp && hasFunction(st, t) {
+            return typeError(st, catSStr(catStrings(cat3S(catStrS("the type ", n), " of ", name), catStrS(" would be ", render(st, t))), ", and a type parameter is not a function"));
+        };
+        skipDropCheck = isInterfaceParamName(&n) || isInterface(&st, t) || name.startsWith("$closure$") || hasNonDropAttr(&st, &name, &n);
+        if !skipDropCheck {
+            bmwIdxG = st.boundMethodWhere.lookupIndex(&name);
+            if bmwIdxG >= 0 {
+                bmwG = st.boundMethodWhere.valueRefAt(bmwIdxG);
+                if whereNodeHasRelaxedParam(&st.nodes, (*bmwG).whNode, &n) { skipDropCheck = true; };
+            };
+        };
+        if !skipDropCheck {
+            st = isDroppable(st, t);
+            if !st.ok {
+                return typeError(st, catSStr(catStrings(cat3S(catStrS("the type ", n), " of ", name), catStrS(" would be ", render(st, t))), ", which does not satisfy Drop (it holds a permission or linear value; add : ?Drop if the function preserves ownership)"));
+            };
+        };
+        if st.current = name && isExpanding(st, &st.typeScope, t) {
+            return typeError(st, catSStr(catStrings(cat3S(name, " calls itself with the type ", render(st, t)), catStrS(" for ", n)), ", which is made of its own type parameters: a call of itself gives each type parameter as it is, or a type that does not use them, since a copy of the function is made for each type and would be needed for each depth"));
+        };
+        k = k + 1;
+    };
+    dP4v212 = zonk(&mut st, nth(&x.args, size(x.args) - 1));
+    resultT = st.ty;
+    st = simpleTy(st, TyKind::Int);
+    intTy = st.ty;
+    for g in given { out.push(TE { node: g, types: [intTy] }); };
+    st.ty = resultT; st.tes = out; st.te = TE { node: 0 - 1, types: vars };
+    return st;
+};
+fn isExpanding(st: &St, scope: &List<String>, t: Int) -> Bool ~ {
+    if kindOf(st, resolve(st, t)) = TyKind::Param { return false; };
+    return usesParam(st, scope, t);
+};
+fn usesParam(st: &St, scope: &List<String>, t: Int) -> Bool ~ {
+    x = tyAt(st, resolve(st, t));
+    match x.kind {
+        TyKind::Param => { return indexIn(scope, &x.name) >= 0; },
+        TyKind::Array => { return usesParam(st, scope, nth(&x.args, 0)); },
+        TyKind::Named | TyKind::Fn | TyKind::Tuple | TyKind::Addr | TyKind::Block | TyKind::Uninit | TyKind::Ref | TyKind::MutRef => {
+            for a in x.args { if !isSize(st, a) && usesParam(st, scope, a) { return true; }; };
+            return false;
+        },
+        _ => { return false; },
+    };
+};
+fn isCloneImplFn(st: &St, name: &String) -> Bool ~ {
+    cloneProto = protocolStr(st, "Clone");
+    if cloneProto.isEmpty() { return false; };
+    trIdx = st.defState.fnTraitName.lookupIndex(name);
+    if trIdx >= 0 && cloneProto.sameString(st.defState.fnTraitName.valueRefAt(trIdx)) {
+        tgtIdx = st.defState.fnTargetName.lookupIndex(name);
+        if tgtIdx >= 0 {
+            tgt = st.defState.fnTargetName.valueRefAt(tgtIdx);
+            return (*tgt).startsWith(cloneProto) && size(&(*tgt).bytes) = cloneProto.size() + 7 && (*tgt).endsWith("::clone");
+        };
+        return false;
+    };
+    bcIdx = st.defState.boundCalls.lookupIndex(name);
+    if bcIdx >= 0 {
+        bc = st.defState.boundCalls.valueRefAt(bcIdx);
+        return baseNameOf(&(*bc).traitName).same(cloneProto) && (*bc).method.eqStr("clone");
+    };
+    return false;
+};
+
+// A copy is made of a type that implements Clone (requireClone, implementsMarker)
+fn requireClone(st: St, t: Int) -> St ~ {
+    if st.status != 0 { return st; };
+    return requireMarker(st, String::fromStr("Clone"), t);
+};
+fn implementsMarker(st: St, marker: String, t0: Int) -> St ~ {
+    let seen: HashSet<String> = HashSet::new();
+    return implementsMarkerIn(st, marker, t0, &seen);
+};
+fn implementsMarkerIn(st: St, marker: String, t0: Int, seen: &HashSet<String>) -> St ~ {
+    if wireOwnershipRole(&marker) { mv = marker.asStr(); marker = protocolName(&st, mv); };
+    cloning = protocolIs(&st, "Clone", &marker);
+    dP4v213 = zonk(&mut st, t0);
+    t = st.ty;
+    x = tyAt(st, t);
+    match x.kind {
+        TyKind::Int | TyKind::Byte | TyKind::Bool | TyKind::Word | TyKind::Fn | TyKind::Var | TyKind::Addr | TyKind::Float => { st.ok = true; return st; },
+        TyKind::Ref => {
+            if cloning || protocolIs(&st, "Copy", &marker) { st.ok = true; return st; };
+            return implementsMarkerIn(st, marker, nth(&x.args, 0), seen);
+        },
+        TyKind::Param => {
+            if cloning && st.defChecking {
+                allClone = parametersClone(&st, t);
+                st.ok = allClone;
+                return st;
+            };
+            if st.defChecking {
+                po = parameterOwner(&x.name);
+                if st.impls.contains(StrPair { a: marker.asStr(), b: po.asStr() }) { st.ok = true; return st; };
+            };
+            if !st.defChecking {
+                for ab in &st.activeBounds {
+                    if ab.p = x.name && (ab.n = marker || (cloning && protocolIs(&st, "Copy", &ab.n))) { st.ok = true; return st; };
+                };
+            };
+            st.ok = false;
+            return st;
+        },
+        TyKind::Proj => {
+            pk = projOwnerKey(&st, t);
+            if st.defChecking && st.impls.contains(StrPair { a: marker.asStr(), b: pk.asStr() }) { st.ok = true; return st; };
+            if !st.defChecking {
+                for ab in &st.activeBounds {
+                    if ab.p = pk && (ab.n = marker || (cloning && protocolIs(&st, "Copy", &ab.n))) { st.ok = true; return st; };
+                };
+            };
+            st.ok = false;
+            return st;
+        },
+        TyKind::Array => { return implementsMarkerIn(st, marker, nth(&x.args, 0), seen); },
+        TyKind::Block => { st.ok = false; return st; },
+        TyKind::Uninit => {
+            st = ownsHeap(st, nth(&x.args, 0));
+            if st.ok { st.ok = false; return st; };
+            return implementsMarkerIn(st, marker, nth(&x.args, 0), seen);
+        },
+        TyKind::Tuple => {
+            for a in x.args {
+                st = implementsMarkerIn(st, clone(marker), a, seen);
+                if !st.ok { return st; };
+            };
+            st.ok = true;
+            return st;
+        },
+        TyKind::Named => {
+            if cloning || protocolIs(&st, "Copy", &marker) {
+                dwProvM = protocolName(&st, "DynSharedWitness");
+                if size(&dwProvM.bytes) > 0 && x.name = dwProvM { st.ok = true; return st; };
+            };
+            if x.name.eqStr("Self") { st.ok = cloning; return st; };
+            st = ensureInstance(st, t);
+            if st.status != 0 { return st; };
+            return declaredMarker(st, marker, seen, t, instanceName(st, t));
+        },
+        TyKind::Variant => {
+            owner = String::new();
+            ownerTy = 0 - 1;
+            crIm = ctorInfoRef(&st, &x.name);
+            if crIm is Option::Some {
+                ciIm = (crIm as Option::Some).value;
+                owner = clone((*ciIm).owner);
+                ownerTy = (*ciIm).ownerTy;
+            } else {
+                st = ctorInfo(st, &x.name);
+                if st.status != 0 { return st; };
+                owner = clone(st.ctor.owner);
+                ownerTy = st.ctor.ownerTy;
+            };
+            if ownerTy < 0 { st = namedTy(st, clone(owner), []); ownerTy = st.ty; };
+            return declaredMarker(st, marker, seen, ownerTy, owner);
+        },
+        _ => { st.ok = false; return st; },
+    };
+};
+fn declaredMarker(st: St, marker: String, seen: &HashSet<String>, ownerTy: Int, name: String) -> St ~ {
+    base = baseNameOf(&name);
+    isInst = !base.sameString(&name);
+    if !st.impls.contains(StrPair { a: marker.asStr(), b: base }) { st.ok = false; return st; };
+    let noWanted: List<Int> = [];
+    st = traitArgumentsOf(st, clone(marker), ownerTy, &noWanted);
+    if st.status != 0 || !st.ok { return st; };
+    // (a struct with types is Copy for the types that are, and a Clone one is checked where its impl is)
+    if protocolIs(&st, "Copy", &marker) && isInst {
+        if HashSet::contains(seen, &name) { st.ok = true; return st; };
+        nextSeen = clone(seen);
+        nextSeen.insertBorrowed(&name);
+        let ctors: List<String> = [];
+        trDm = typeCtorsRef(&st, &name);
+        if trDm is Option::Some {
+            ctors = clone(*(trDm as Option::Some).value);
+        } else {
+            st = typeCtors(st, &name);
+            if st.status != 0 { return st; };
+            ctors = takeNames(&mut st);
+        };
+        for c in ctors {
+            let fts: List<Int> = [];
+            crDm = ctorInfoRef(&st, &c);
+            if crDm is Option::Some {
+                fts = clone((*(crDm as Option::Some).value).types);
+            } else {
+                st = ctorInfo(st, &c);
+                if st.status != 0 { return st; };
+                fts = clone(st.ctor.types);
+            };
+            for t in fts {
+                st = implementsMarkerIn(st, clone(marker), t, &nextSeen);
+                if st.status != 0 || !st.ok { return st; };
+            };
+        };
+    };
+    st.ok = true;
+    return st;
+};
