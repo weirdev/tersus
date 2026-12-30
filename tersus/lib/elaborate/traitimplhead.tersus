@@ -1,0 +1,1771 @@
+import std::core::types { Option };
+
+import data::ast::ast {
+    AstArg,
+    AstArgs,
+    AstAssocConstraint,
+    AstBody,
+    AstBounds,
+    AstBuiltin,
+    AstNode,
+    AstOptName,
+    AstOptTermination,
+    AstProof,
+    AstSignature,
+    AstStatement,
+    AstTermination,
+    AstTraitFn,
+    AstValidation,
+    AstValue,
+    AstWherePred,
+    AstWherePreds
+};
+import data::codec::codec {
+    catStrS,
+    catSStr,
+    Lifetime,
+    Type,
+    catStrings,
+    isTupleOwnerKey,
+    isRegionParamName,
+    isLifetimeParamName,
+    isInterfaceParamName
+};
+import data::intrinsics::intrinsics { AstPrim };
+
+import elaborate::asyncfn { asyncAssocFutureName };
+import elaborate::builtins { builtinOfValue, substitute };
+import elaborate::check { fnSigOf, fnSigOfSystemRegion };
+import elaborate::core { baseNameOf, ctorInfo, ctorInfoRef, typeCtors, typeCtorsRef };
+import elaborate::expr { implementsMarker };
+import elaborate::out {
+    emitIn,
+    emitCall,
+    emitLifetime,
+    emitName,
+    emitNames,
+    emitProofs,
+    emitRegion,
+    emitSizeRecord,
+    emitStatements,
+    emitType,
+    emitTypeRecord,
+    emitTypes,
+    emitValidations,
+    emitVar,
+    emitPrimCall
+};
+import elaborate::records {
+    codecTypeAt,
+    codecTypesAt,
+    fromCodec,
+    listItems,
+    nameText,
+    namesText,
+    nativeFn,
+    nodeIn,
+    signatureOf,
+    codecLifetime,
+    codecLifetimeAt
+};
+import elaborate::state {
+    StrPair,
+    TyKind,
+    TraitLookup,
+    isProjOwnerKey,
+    isSyntheticOwnerKey,
+    isWordTypeName,
+    wordTyOfName,
+    BoundInfo,
+    ConstEq,
+    Defined,
+    FnSig,
+    ImplArgs,
+    ImplHeader,
+    HeaderScope,
+    resolveShorthandConstTrait,
+    ImplAssocType,
+    LifetimeOutlivesBound,
+    ProjEq,
+    St,
+    TE,
+    Ty,
+    TypeOutlivesBound,
+    addTy,
+    addTyIn,
+    arrayTy,
+    beginTry,
+    findConstTraitInSuper,
+    freshInterface,
+    freshLifetime,
+    freshRegion,
+    freshSize,
+    freshVar,
+    implModuleKey,
+    lookupImplOriginSlot,
+    setImplOriginSlot,
+    cloneScopedCtors,
+    cloneScopedInsts,
+    cloneConstEqs,
+    indexIn,
+    intText,
+    isDropBoundName,
+    isLifetime,
+    isRegion,
+    isSize,
+    isSizeArgument,
+    isStorageTy,
+    joinWith,
+    kindOf,
+    namedTy,
+    normalizeSize,
+    normalizeTy,
+    notModelled,
+    nth,
+    projOwnerKey,
+    projTy,
+    protocolStr,
+    protocolIs,
+    rParam,
+    rawInstanceName,
+    render,
+    resolve,
+    sameTy,
+    simpleTy,
+    sizeText,
+    storageShape,
+    traitDeclaresConst,
+    tyAt,
+    typeError,
+    typesChanged,
+    undoTry,
+    unify,
+    unifyArg,
+    withTy,
+    zonk,
+    isFloatTypeName,
+    floatTyOfName,
+    takeNames,
+    takeTeTypes,
+    takeBoundsOut,
+    takeProjEqsOut,
+    takeConstEqsOut,
+    cat3S,
+    typeError3S,
+    typeErrorStrS,
+    typeErrorSStr,
+    typeErrorCat
+};
+import elaborate::templates { findProjTyByKey, mentionsTypeOrSizeParameter };
+import elaborate::traitresolve { checkConstEqs, displayImplOwner, traitArgumentsMatching };
+import elaborate::traits {
+    TraitSubstPlan,
+    argListOf,
+    boundsWithEqsOf,
+    buildTraitSubstPlan,
+    checkWhereOutlives,
+    collectActiveBoundSuperArgs,
+    collectTypeParamsInTySimple,
+    computeRelaxedDropParams,
+    expandBoundsAndImpliedEqs,
+    fnTraitKindOf,
+    headerArgListOf,
+    implFunctionName,
+    isFnTrait,
+    makeAssocConstEq,
+    matchesImplFunctionName,
+    normalizeRelaxedDropBounds,
+    rebaseConstEqOwner,
+    rebaseProjOwner,
+    sameTyList,
+    substSelfAndTraitArgs,
+    substSelfAsIn,
+    substWithPlan,
+    traitSpecOf,
+    whereNodeHasOutlives,
+    wherePredsOf
+};
+
+// The check of `impl Clone for T { };` and `impl Copy for T { };` (checkMarkerImpl)
+fn checkMarkerImpl(st: St, tname: &String, typeName: &String) -> St ~ {
+    here = catSStr(cat3S(catStrS("impl ", tname), " for ", typeName), ": ");
+    if HashSet::contains(&st.linearTypes, typeName) {
+        return typeErrorSStr(st, catStrings(here, typeName), " is linear, so a value of it is used exactly once and is never copied");
+    };
+    if HashSet::contains(&st.drops, typeName) {
+        return typeErrorSStr(st, catStrings(here, typeName), " has a drop, and a copy of a value with a drop would be dropped twice");
+    };
+    cloneProvider = protocolStr(&st, "Clone");
+    if protocolIs(&st, "Copy", tname) && !st.impls.contains(StrPair { a: cloneProvider, b: typeName.asStr() }) {
+        return typeError3S(st, catStrings(catSStr(catStrS("impl Copy for ", typeName), ": "), typeName), " is Copy only if it is Clone, so write impl Clone for ", catSStr(typeName, " { }; first"));
+    };
+    ctorNames = [];
+    fieldNamesOf = [];
+    fieldTypesOf = [];
+    gIdx = st.generics.lookupIndex(typeName);
+    if gIdx >= 0 {
+        g = st.generics.valueRefAt(gIdx);
+        if (*g).isEnum {
+            vi = 0;
+            while vi < size(&(*g).variantNames) [{ affirm vi >= 0; }] ~ {
+                ctorNames.push(clone(get(&(*g).variantNames, vi)));
+                if vi < size(&(*g).variantFieldNames) { fieldNamesOf.push(clone(get(&(*g).variantFieldNames, vi))); } else { fieldNamesOf.push([]); };
+                if vi < size(&(*g).variantFieldTypes) { fieldTypesOf.push(clone(get(&(*g).variantFieldTypes, vi))); } else { fieldTypesOf.push([]); };
+                vi = vi + 1;
+            };
+        } else {
+            ctorNames.push(clone(typeName));
+            fieldNamesOf.push(clone((*g).names));
+            fieldTypesOf.push(clone((*g).types));
+        };
+    } else {
+        let cmCtors: List<String> = [];
+        trCm = typeCtorsRef(&st, typeName);
+        if trCm is Option::Some {
+            cmCtors = clone(*(trCm as Option::Some).value);
+        } else {
+            st = typeCtors(st, typeName);
+            if st.status != 0 { return st; };
+            cmCtors = takeNames(&mut st);
+        };
+        for c in cmCtors {
+            crCm = ctorInfoRef(&st, &c);
+            if crCm is Option::Some {
+                ciCm = (crCm as Option::Some).value;
+                ctorNames.push(clone(c));
+                fieldNamesOf.push(clone((*ciCm).names));
+                fieldTypesOf.push(clone((*ciCm).types));
+            } else {
+                st = ctorInfo(st, &c);
+                if st.status != 0 { return st; };
+                ctorNames.push(clone(c));
+                fieldNamesOf.push(clone(st.ctor.names));
+                fieldTypesOf.push(clone(st.ctor.types));
+            };
+        };
+    };
+    i = 0;
+    while i < size(ctorNames) && i < size(fieldNamesOf) && i < size(fieldTypesOf)
+        [{ affirm i >= 0; }] ~ {
+        names = get(fieldNamesOf, i);
+        types = get(fieldTypesOf, i);
+        j = 0;
+        while j < size(names) && j < size(types) [{ affirm j >= 0; }] ~ {
+            st = parameterOk(st, tname, get(types, j));
+            if st.status != 0 { return st; };
+            if !st.ok {
+                dP4v196 = zonk(&mut st, get(types, j));
+                return typeError(st, catStrings(cat3S(catStrings(catSStr(catStrings(catSStr(here, "the field "), clone(get(names, j))), " of "), clone(get(ctorNames, i))), " is ", render(st, st.ty)), catStrS(", which is not ", tname)));
+            };
+            j = j + 1;
+        };
+        i = i + 1;
+    };
+    return st;
+};
+
+// (a type parameter is accepted: the type has the trait for the types that do)
+fn parameterOk(st: St, tname: &String, t: Int) -> St ~ {
+    dP4v197 = zonk(&mut st, t);
+    x = tyAt(st, st.ty);
+    if x.kind = TyKind::Param { st.ok = true; return st; };
+    if x.kind = TyKind::Ref && (protocolIs(&st, "Copy", tname) || protocolIs(&st, "Clone", tname)) { st.ok = true; return st; };
+    if protocolIs(&st, "Clone", tname) && isStorageTy(&st, st.ty) { return parameterOk(st, tname, storageShape(&st, st.ty).elem); };
+    if x.kind = TyKind::Array { return parameterOk(st, tname, nth(&x.args, 0)); };
+    if x.kind = TyKind::Tuple {
+        for a in x.args {
+            st = parameterOk(st, tname, a);
+            if st.status != 0 || !st.ok { return st; };
+        };
+        st.ok = true;
+        return st;
+    };
+    return implementsMarker(st, clone(tname), st.ty);
+};
+fn optName(st: &St, id: Int) -> String ~ {
+    node = nodeIn(&st.nodes, id);
+    if node is AstNode::OptName && (node as AstNode::OptName).value is AstOptName::SomeName {
+        return nameText(&st.nodes, ((node as AstNode::OptName).value as AstOptName::SomeName).n);
+    };
+    return String::new();
+};
+
+// The name of an impl's type, and Self as a type (checkImpl's selfName and selfType); st.names, st.ty
+fn selfOf(st: St, typeName: &String, selfInput: Int) -> St ~ {
+    x = tyAt(st, selfInput);
+    selfName = render(st, selfInput);
+    if x.kind = TyKind::Named { selfName = rawInstanceName(st, selfInput); };
+    if typeName.eqStr("Array") && x.kind = TyKind::Named && size(x.args) = 2 && !isSize(st, nth(&x.args, 0)) && isSize(st, nth(&x.args, 1)) {
+        st = arrayTy(st, nth(&x.args, 0), nth(&x.args, 1));
+    } else {
+        if typeName.eqStr("Int") { st = simpleTy(st, TyKind::Int); } else {
+            if typeName.eqStr("Byte") { st = simpleTy(st, TyKind::Byte); } else {
+                if typeName.eqStr("Bool") { st = simpleTy(st, TyKind::Bool); } else {
+                    if isWordTypeName(typeName) { st = wordTyOfName(st, typeName); } else if isFloatTypeName(typeName) { st = floatTyOfName(st, typeName); } else if x.kind = TyKind::Named {
+                        gsIdx = st.generics.lookupIndex(&x.name);
+                        if gsIdx >= 0 {
+                            gSelf = st.generics.valueRefAt(gsIdx);
+                            gn = size(&(*gSelf).params);
+                            xn = size(&x.args);
+                            padReg = false;
+                            if xn >= 0 && xn + 1 = gn {
+                                if isRegionParamName(&get((*gSelf).params, xn)) { padReg = true; };
+                            };
+                            replaceReg = false;
+                            if !padReg && xn = gn && xn > 0 {
+                                if isRegionParamName(&get((*gSelf).params, xn - 1)) && kindOf(&st, get(&x.args, xn - 1)) = TyKind::RegionSystem && HashSet::contains(&st.implicitRegions, &x.name) {
+                                    replaceReg = true;
+                                };
+                            };
+                            if padReg {
+                                st = rParam(st, String::fromStr("$r"));
+                                sArgs = clone(x.args); sArgs.push(st.ty);
+                                st = namedTy(st, clone(x.name), sArgs);
+                            } else if replaceReg && xn > 0 && xn <= size(&x.args) {
+                                st = rParam(st, String::fromStr("$r"));
+                                sArgs = clone(x.args); sArgs.set(xn - 1, st.ty);
+                                st = namedTy(st, clone(x.name), sArgs);
+                            } else { st = withTy(st, selfInput); };
+                        } else { st = withTy(st, selfInput); };
+                    } else { st = withTy(st, selfInput); };
+                };
+            };
+        };
+    };
+    stu69 = [selfName]; st.names = stu69;
+    return st;
+};
+
+// A function of an impl: its value record and its signature with Self the type the impl is for; st.ok says whether
+// anything was replaced
+fn implFnSigWithAsync(st: &mut St, v: Int, selfName: &String, selfType: Int, isAsync: Bool) -> FnSig writes(st) ~ {
+    value = nativeFn(&st.nodes, v);
+    selfReg = 0 - 1;
+    selfRegName = String::new();
+    sx = tyAt(st, resolve(st, selfType));
+    if sx.kind = TyKind::Named && size(sx.args) > 0 {
+        lastA = get(&sx.args, size(sx.args) - 1);
+        if isRegion(st, lastA) {
+            selfReg = resolve(st, lastA);
+            srx = tyAt(st, selfReg);
+            if srx.kind = TyKind::RegionParam { selfRegName = catStrS("@", &srx.name); };
+        };
+    };
+    outerImplFnReg = st.currentRegion;
+    if selfReg >= 0 { st.currentRegion = selfReg; };
+    fs = if isAsync && selfReg < 0 { fnSigOfSystemRegion(st, value.ps, value.sig) } else { fnSigOf(st, value.ps, value.sig) };
+    st.currentRegion = outerImplFnReg;
+    sizes = clone(fs.sizes);
+    if size(selfRegName.bytes) > 0 && indexIn(&sizes, &selfRegName) < 0 {
+        sizes.push(selfRegName);
+    };
+    changed = size(&sizes) != size(&fs.sizes);
+    ptys = [];
+    for p in &fs.ptys {
+        sp = substSelfAsIn(st, selfName, selfType, p);
+        if sp != p { changed = true; };
+        ptys.push(sp);
+    };
+    sr = substSelfAsIn(st, selfName, selfType, fs.rty);
+    if sr != fs.rty { changed = true; };
+    types = clone(fs.types);
+    if sx.kind = TyKind::Param {
+        spIdx = indexIn(&types, &sx.name);
+        if spIdx > 0 {
+            reord = [clone(sx.name)];
+            for ti in 0..size(&types) {
+                if ti != spIdx { reord.push(clone(get(&types, ti))); };
+            };
+            types = reord;
+            changed = true;
+        };
+    };
+    st.ok = changed;
+    fs.ptys = ptys; fs.rty = sr; fs.sizes = sizes; fs.types = types;
+    return fs;
+};
+fn implFnSig(st: &mut St, v: Int, selfName: &String, selfType: Int) -> FnSig writes(st) ~ {
+    return implFnSigWithAsync(st, v, selfName, selfType, false);
+};
+
+fn renameProofVar(name: &String, froms: &List<String>, tos: &List<String>, shadowed: &List<String>) -> String ~ {
+    if indexIn(shadowed, name) >= 0 { return clone(name); };
+    idx = indexIn(froms, name);
+    if idx >= 0 && idx < size(tos) { return clone(get(tos, idx)); };
+    return clone(name);
+};
+
+fn proofCTermSafeForWrapper(st: &St, v: Int) -> Bool ~ {
+    bId = builtinOfValue(st, v);
+    if bId >= 0 {
+        bn = nodeIn(&st.nodes, bId);
+        if bn is AstNode::Builtin {
+            bv = (bn as AstNode::Builtin).value;
+            if bv is AstBuiltin::Is { return false; };
+            if bv is AstBuiltin::Ctor && nameText(&st.nodes, (bv as AstBuiltin::Ctor).n).eqStr("Self") {
+                return false;
+            };
+        };
+    };
+    return true;
+};
+
+fn substProofParamNames(st: St, p: Int, froms: &List<String>, tos: &List<String>, shadowed: &List<String>) -> (St, Int, Bool) ~ {
+    nd = nodeIn(&st.nodes, p);
+    if !(nd is AstNode::Proof) { return (st, p, false); };
+    pr = (nd as AstNode::Proof).value;
+    match pr {
+        AstProof::ATerm { n: n } => {
+            nm = nameText(&st.nodes, n);
+            if nm.eqStr("Self") || nm.startsWith("Self::") { return (st, p, false); };
+            if indexIn(shadowed, &nm) < 0 && indexIn(froms, &nm) < 0 && indexIn(tos, &nm) >= 0 { return (st, p, false); };
+            rn = renameProofVar(&nm, froms, tos, shadowed);
+            if rn = nm { return (st, p, true); };
+            dNm = emitName(&mut st, rn);
+            nId = st.nid;
+            dEm = emitIn(&mut st, AstNode::Proof { value: AstProof::ATerm { n: nId } });
+            return (st, dEm, true);
+        },
+        AstProof::BVar { n: n } => {
+            nm = nameText(&st.nodes, n);
+            if nm.eqStr("Self") || nm.startsWith("Self::") { return (st, p, false); };
+            if indexIn(shadowed, &nm) < 0 && indexIn(froms, &nm) < 0 && indexIn(tos, &nm) >= 0 { return (st, p, false); };
+            rn = renameProofVar(&nm, froms, tos, shadowed);
+            if rn = nm { return (st, p, true); };
+            dNm = emitName(&mut st, rn);
+            nId = st.nid;
+            dEm = emitIn(&mut st, AstNode::Proof { value: AstProof::BVar { n: nId } });
+            return (st, dEm, true);
+        },
+        AstProof::OldTerm { n: n } => {
+            nm = nameText(&st.nodes, n);
+            if nm.eqStr("Self") || nm.startsWith("Self::") { return (st, p, false); };
+            if indexIn(shadowed, &nm) < 0 && indexIn(froms, &nm) < 0 && indexIn(tos, &nm) >= 0 { return (st, p, false); };
+            rn = renameProofVar(&nm, froms, tos, shadowed);
+            if rn = nm { return (st, p, true); };
+            dNm = emitName(&mut st, rn);
+            nId = st.nid;
+            dEm = emitIn(&mut st, AstNode::Proof { value: AstProof::OldTerm { n: nId } });
+            return (st, dEm, true);
+        },
+        AstProof::CTerm { v: v } => {
+            if !proofCTermSafeForWrapper(&st, v) { return (st, p, false); };
+            return (st, p, true);
+        },
+        AstProof::StringLit { v: v } => { return (st, p, true); },
+        AstProof::TupleIndex { target: target, index: index } => {
+            (st, nt, ok) = substProofParamNames(st, target, froms, tos, shadowed);
+            if !ok { return (st, p, false); };
+            if nt = target { return (st, p, true); };
+            dEm = emitIn(&mut st, AstNode::Proof { value: AstProof::TupleIndex { target: nt, index: index } });
+            return (st, dEm, true);
+        },
+        AstProof::Implies { lhs: lhs, rhs: rhs } => {
+            (st, nl, okl) = substProofParamNames(st, lhs, froms, tos, shadowed);
+            if !okl { return (st, p, false); };
+            (st, nr, okr) = substProofParamNames(st, rhs, froms, tos, shadowed);
+            if !okr { return (st, p, false); };
+            if nl = lhs && nr = rhs { return (st, p, true); };
+            dEm = emitIn(&mut st, AstNode::Proof { value: AstProof::Implies { lhs: nl, rhs: nr } });
+            return (st, dEm, true);
+        },
+        AstProof::Forall { n: n, gs: gs, b: b } => {
+            bn = nameText(&st.nodes, n);
+            if indexIn(tos, &bn) >= 0 { return (st, p, false); };
+            sh2 = clone(shadowed);
+            sh2.push(bn);
+            gItems = listItems(&st.nodes, gs);
+            newGs = [];
+            changed = false;
+            for g in &gItems {
+                (st, ng, okg) = substProofParamNames(st, g, froms, tos, &sh2);
+                if !okg { return (st, p, false); };
+                if ng != g { changed = true; };
+                newGs.push(ng);
+            };
+            (st, nb, okb) = substProofParamNames(st, b, froms, tos, &sh2);
+            if !okb { return (st, p, false); };
+            if !changed && nb = b { return (st, p, true); };
+            dPr = emitProofs(&mut st, &newGs);
+            gsNode = st.nid;
+            dEm = emitIn(&mut st, AstNode::Proof { value: AstProof::Forall { n: n, gs: gsNode, b: nb } });
+            return (st, dEm, true);
+        },
+        AstProof::FApp { f: f, xs: xs } => {
+            fnd = nodeIn(&st.nodes, f);
+            if !(fnd is AstNode::Proof) { return (st, p, false); };
+            fpr = (fnd as AstNode::Proof).value;
+            if fpr is AstProof::ATerm {
+                fnm = nameText(&st.nodes, (fpr as AstProof::ATerm).n);
+                if fnm.eqStr("Self") || fnm.startsWith("Self::") { return (st, p, false); };
+                if indexIn(shadowed, &fnm) < 0 && (indexIn(froms, &fnm) >= 0 || indexIn(tos, &fnm) >= 0) { return (st, p, false); };
+            } else if fpr is AstProof::CTerm {
+                if !proofCTermSafeForWrapper(&st, (fpr as AstProof::CTerm).v) { return (st, p, false); };
+            } else {
+                return (st, p, false);
+            };
+            aItems = listItems(&st.nodes, xs);
+            newAs = [];
+            changed = false;
+            for a in &aItems {
+                (st, na, oka) = substProofParamNames(st, a, froms, tos, shadowed);
+                if !oka { return (st, p, false); };
+                if na != a { changed = true; };
+                newAs.push(na);
+            };
+            if !changed { return (st, p, true); };
+            dPr = emitProofs(&mut st, &newAs);
+            xsNode = st.nid;
+            dEm = emitIn(&mut st, AstNode::Proof { value: AstProof::FApp { f: f, xs: xsNode } });
+            return (st, dEm, true);
+        },
+    };
+    return (st, p, false);
+};
+
+fn mergeImplEnsures(st: St, tf: &AstTraitFn, tfPs: &List<String>, d: &Defined, declPs: Int) -> (St, Int) ~ {
+    implOutItems = if (*d).outsNode >= 0 { listItems(&st.nodes, (*d).outsNode) } else { [] };
+    if size(&implOutItems) = 0 || size(listItems(&st.nodes, tf.outs)) > 0 || size(namesText(&st.nodes, declPs)) > 0 || (*d).sizes < 0 || size(tfPs) +| (*d).sizes != size(&(*d).params) {
+        return (st, tf.outs);
+    };
+    froms = [];
+    tos = [];
+    pi = 0;
+    while pi < size(tfPs) && pi < size(&(*d).params) [{ affirm pi >= 0; }] shrinks size(tfPs) - pi {
+        ip = get(&(*d).params, pi);
+        tp = get(tfPs, pi);
+        if ip != tp { froms.push(clone(ip)); tos.push(clone(tp)); };
+        pi = pi + 1;
+    };
+    mergedOuts = listItems(&st.nodes, tf.outs);
+    let noShadow: List<String> = [];
+    for vId in &implOutItems {
+        vn = nodeIn(&st.nodes, vId);
+        if !(vn is AstNode::Validation) { return (st, tf.outs); };
+        vv = (vn as AstNode::Validation).value;
+        if !(vv is AstValidation::ProofAssert) { return (st, tf.outs); };
+        origP = (vv as AstValidation::ProofAssert).p;
+        (st, np, okp) = substProofParamNames(st, origP, &froms, &tos, &noShadow);
+        if !okp { return (st, tf.outs); };
+        if np = origP {
+            mergedOuts.push(vId);
+        } else {
+            dEmP = emitIn(&mut st, AstNode::Validation { value: AstValidation::ProofAssert { p: np } });
+            mergedOuts.push(dEmP);
+        };
+    };
+    dVal = emitValidations(&mut st, &mergedOuts);
+    return (st, st.nid);
+};
+
+// function (traitCheckWrapper). st.nid is the VFunct value, st.n its name record.
+fn traitCheckWrapper(st: St, tname: &String, owner: &String, tf: &AstTraitFn, params: &List<String>, d: &Defined, diverges: Bool) -> St ~ {
+    fname = nameText(&st.nodes, tf.n);
+    dP4v358 = emitNames(&mut st, params);
+    paramsNode = st.nid;
+    if diverges {
+        dEm9 = emitIn(&mut st, AstNode::Termination { value: AstTermination::MayDiverge });
+        ndEm9 = AstNode::OptTermination { value: AstOptTermination::SomeTermination { t: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
+    } else {
+        dEm9 = emitIn(&mut st, AstNode::OptTermination { value: AstOptTermination::NoTermination });
+    };
+    termNode = st.nid;
+    implementation = signatureOf(&st.nodes, (*d).sigNode);
+    declaration = signatureOf(&st.nodes, tf.sig);
+    sigW1 = clone(implementation); sigW1.ws = declaration.ws; sigW1.fs = declaration.fs; dEm9 = emitIn(&mut st, AstNode::Signature { value: sigW1 });
+    wrapperSig = st.nid;
+    dP4v359 = emitVar(&mut st, implFunctionName(owner, tname, &fname));
+    functNode = st.nid;
+    implParamTypes = codecTypesAt(&st.nodes, implementation.ts);
+    tfPs = namesText(&st.nodes, tf.ps);
+    argNodes = [];
+    for ai in 0..size(&tfPs) {
+        p = get(&tfPs, ai);
+        dP4v360 = emitVar(&mut st, clone(p));
+        argNode = st.nid;
+        if ai < size(&implParamTypes) && get(&implParamTypes, ai) is Type::TMutRef {
+            oneArg = [argNode];
+            dP4v361 = emitPrimCall(&mut st, AstPrim::BorrowMutOf, &oneArg);
+            argNode = st.nid;
+        };
+        argNodes.push(argNode);
+    };
+    dP4v362 = emitCall(&mut st, functNode, &argNodes);
+    ndEm9 = AstNode::Statement { value: AstStatement::Return { e: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
+    bodyStmts = [st.nid];
+    dP4v363 = emitStatements(&mut st, &bodyStmts);
+    ndEm9 = AstNode::Body { value: AstBody::NativeFunct { sig: wrapperSig, term: termNode, stmts: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
+    bodyNode = st.nid;
+    // Append the impl's proved ensures clauses onto TraitCheck so monomorphic bound calls observe stronger impl postconditions.
+    (st, wrapperOuts) = mergeImplEnsures(st, tf, &tfPs, d, declaration.ps);
+    noProofs = [];
+    dP4v364 = emitProofs(&mut st, &noProofs);
+    ndEm9 = AstNode::Value { value: AstValue::VFunct { ps: paramsNode, ins: tf.ins, outs: wrapperOuts, body: bodyNode, exports: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
+    valueNode = st.nid;
+    wrapperName = cat3S(catStrings(catSStr(tname, " for "), owner), "::", fname);
+    dP4v365 = emitName(&mut st, clone(wrapperName));
+    st.defState.traitWrappers.insertBorrowed(&wrapperName);
+    st.defState.fnOwnerName.insert(clone(wrapperName), clone(owner));
+    st.defState.fnMethodName.insert(clone(wrapperName), clone(fname));
+    st.defState.fnTraitName.insert(clone(wrapperName), baseNameOf(tname).toString());
+    st.defState.fnTargetName.insert(clone(wrapperName), implFunctionName(owner, tname, &fname));
+    st.n = st.nid;
+    st.nid = valueNode;
+    return st;
+};
+
+fn implOrigin(h: &ImplHeader) -> String ~ {
+    path = if size(h.pkg.bytes) = 0 { String::fromStr("<entry>") } else { clone(h.pkg) };
+    if size(h.modu.bytes) > 0 { path = cat3S(path, "::", h.modu); };
+    return cat3S(path, "#", intText(h.id));
+};
+fn sameImplHeader(st: &St, a: &ImplHeader, b: &ImplHeader) -> Bool ~ {
+    if a.owner != b.owner || a.traitSpec != b.traitSpec || a.method != b.method || a.target != b.target { return false; };
+    return sameImplPattern(st, &a.pattern, &b.pattern);
+};
+fn sameImplPattern(st: &St, a: &ImplArgs, b: &ImplArgs) -> Bool ~ {
+    if !sameTy(st, a.ty, b.ty) || size(&a.args) != size(&b.args) { return false; };
+    for i in 0..size(&a.args) {
+        if i < size(&b.args) && !sameTy(st, get(&a.args, i), get(&b.args, i)) { return false; };
+    };
+    return true;
+};
+fn recordImplHeaderWithKey(st: St, h: ImplHeader, modKey: &String) -> St ~ {
+    inherent = size(h.traitSpec.bytes) = 0;
+    if h.id < 0 || size(h.owner.bytes) = 0 || (size(h.method.bytes) = 0) != (size(h.target.bytes) = 0) ||
+        (inherent && (size(h.method.bytes) = 0 || size(h.pattern.args) != 0 || !matchesImplFunctionName(h.target.asStr(), h.owner.asStr(), h.traitSpec.asStr(), h.method.asStr()))) {
+        return notModelled(st, String::fromStr("invalid impl header"));
+    };
+    prior = lookupImplOriginSlot(&st.implHeaders.originMods, modKey, h.id);
+    if prior >= 0 && prior < size(&st.implHeaders.records) {
+        if sameImplHeader(&st, &get(st.implHeaders.records, prior), &h) { return st; };
+        return notModelled(st, catStrS("inconsistent impl header for ", implOrigin(&h)));
+    };
+    idx = size(&st.implHeaders.records);
+    if inherent {
+        otherPos = st.implHeaders.inherent.lookupIndex(StrPair { a: h.owner.asStr(), b: h.method.asStr() });
+        if otherPos >= 0 {
+            other = *st.implHeaders.inherent.valueRefAt(otherPos);
+            if other >= 0 && other < size(&st.implHeaders.records) {
+                prev = &get(st.implHeaders.records, other);
+                oldTy = (*prev).pattern.ty;
+                both = cat3S(implOrigin(prev), " and ", implOrigin(&h));
+                let empty: List<Int> = [];
+                (st, overlap) = implHeadersOverlap(st, oldTy, &empty, h.pattern.ty, &empty, true);
+                label = cat3S(h.owner, "::", h.method);
+                message = if overlap { catStrS("overlapping inherent impls of ", label) } else {
+                    catSStr(catStrS("multiple disjoint sized inherent impls of ", label), " are not yet supported")
+                };
+                return typeError3S(st, message, ": ", both);
+            };
+        };
+        st.implHeaders.inherent.insert((clone(h.owner), clone(h.method)), idx);
+    };
+    dSlot = setImplOriginSlot(&mut st.implHeaders.originMods, modKey, h.id, idx);
+    st.implHeaders.records.push(h);
+    return st;
+};
+fn recordImplHeader(st: St, h: ImplHeader) -> St ~ {
+    modKey = implModuleKey(&h.pkg, &h.modu);
+    return recordImplHeaderWithKey(st, h, &modKey);
+};
+// A size projection must see checked inputs before normal lookup, including
+// constants nested in the trait arguments and arguments supplied by a bound.
+fn normalizeHeaderTy(st: St, t: Int) -> St ~ {
+    r = resolve(&st, t);
+    x = tyAt(&st, r);
+    if x.kind = TyKind::SizeParam { return normalizeSize(st, r); };
+    if size(&x.args) = 0 { return withTy(st, r); };
+    args = [];
+    changed = false;
+    for a in &x.args {
+        st = normalizeHeaderTy(st, a);
+        if st.status != 0 { return st; };
+        changed = changed || st.ty != a;
+        args.push(st.ty);
+    };
+    if x.kind = TyKind::Named && x.name.eqStr("Array") && size(&args) = 2 && !isSizeArgument(&st, get(&args, 0)) && isSizeArgument(&st, get(&args, 1)) {
+        return arrayTy(st, get(&args, 0), get(&args, 1));
+    };
+    typesOut = clone(x.types);
+    if x.kind = TyKind::SizeAssoc {
+        tr = if size(&typesOut) > 0 { clone(get(&typesOut, 0)) } else { String::new() };
+        if size(&args) = 1 {
+            owner = get(&args, 0);
+            if kindOf(&st, owner) = TyKind::Param || kindOf(&st, owner) = TyKind::Proj {
+                if size(tr.bytes) = 0 {
+                    trLookup = resolveShorthandConstTrait(&st, owner, &x.name);
+                    if trLookup is TraitLookup::Ambiguous {
+                        return typeError(st, catStrings(catStrS("ambiguous associated constant ", render(&st, owner)), catStrS("::", x.name)));
+                    };
+                    if trLookup is TraitLookup::Found { tr = (trLookup as TraitLookup::Found).name; };
+                };
+                key = projOwnerKey(&st, owner);
+                bounds = clone(st.activeBounds);
+                foundSup = false;
+                let matchedSup: List<Int> = [];
+                for b in &bounds {
+                    if b.p = key && size(tr.bytes) > 0 {
+                        let supListH: List<List<Int>> = [];
+                        st = collectActiveBoundSuperArgs(st, &b.n, &b.ts, &tr, 16, &mut supListH);
+                        for shi in 0..size(&supListH) {
+                            supHArgs = &get(supListH, shi);
+                            normSup = [];
+                            for input in supHArgs {
+                                st = normalizeHeaderTy(st, input);
+                                if st.status != 0 { return st; };
+                                normSup.push(st.ty);
+                            };
+                            if !foundSup { foundSup = true; matchedSup = normSup; }
+                            else if !sameTyList(&st, &matchedSup, &normSup) {
+                                return typeError(st, catStrings(catStrS("ambiguous associated constant ", render(&st, owner)), catStrS("::", x.name)));
+                            };
+                        };
+                    };
+                };
+                if foundSup {
+                    for input in &matchedSup {
+                        args.push(input);
+                        changed = true;
+                    };
+                };
+            };
+        };
+        if size(&args) > 0 && size(tr.bytes) > 0 {
+            defTrLookup = findConstTraitInSuper(&st, &tr, &x.name, 16);
+            if defTrLookup is TraitLookup::Ambiguous {
+                owner = get(&args, 0);
+                return typeError(st, catStrings(catStrS("ambiguous associated constant ", render(&st, owner)), catStrS("::", x.name)));
+            };
+            defTr = if defTrLookup is TraitLookup::Found { (defTrLookup as TraitLookup::Found).name } else { String::new() };
+            if size(defTr.bytes) > 0 && defTr != tr {
+                subArgs = [];
+                for ai in 1..size(&args) {
+                    if ai < size(&args) { subArgs.push(get(&args, ai)); };
+                };
+                let supListH2: List<List<Int>> = [];
+                st = collectActiveBoundSuperArgs(st, &tr, &subArgs, &defTr, 16, &mut supListH2);
+                foundSup2 = false;
+                let matchedSup2: List<Int> = [];
+                for sh2i in 0..size(&supListH2) {
+                    supH2Args = &get(supListH2, sh2i);
+                    normSup2 = [];
+                    for sa in supH2Args {
+                        st = normalizeHeaderTy(st, sa);
+                        if st.status != 0 { return st; };
+                        normSup2.push(st.ty);
+                    };
+                    if !foundSup2 { foundSup2 = true; matchedSup2 = normSup2; }
+                    else if !sameTyList(&st, &matchedSup2, &normSup2) {
+                        owner = get(&args, 0);
+                        return typeError(st, catStrings(catStrS("ambiguous associated constant ", render(&st, owner)), catStrS("::", x.name)));
+                    };
+                };
+                if foundSup2 {
+                    newArgs = [get(&args, 0)];
+                    for sa in &matchedSup2 { newArgs.push(sa); };
+                    args = newArgs;
+                    typesOut = [defTr];
+                    changed = true;
+                };
+            };
+        };
+    };
+    k = x.kind;
+    if changed { x.args = args; x.types = typesOut; st = addTy(st, x); r = st.ty; };
+    if k = TyKind::SizeAssoc { return normalizeSize(st, r); };
+    if k = TyKind::Proj {
+        st = normalizeTy(st, r);
+        if st.status != 0 { return st; };
+        if kindOf(&st, st.ty) != TyKind::Proj && !sameTy(&st, st.ty, r) { return normalizeHeaderTy(st, st.ty); };
+        return st;
+    };
+    return withTy(st, r);
+};
+fn hasHeaderProj(st: &St, t: Int) -> Bool ~ {
+    r = resolve(st, t);
+    if r < 0 || r >= size(&st.tys) { return false; };
+    x = &get(st.tys, r);
+    if (*x).kind = TyKind::Proj { return true; };
+    for a in &(*x).args { if hasHeaderProj(st, a) { return true; }; };
+    return false;
+};
+fn unresolvedHeaderSize(st: &St, t: Int) -> Bool ~ {
+    r = resolve(st, t);
+    if r < 0 || r >= size(&st.tys) { return false; };
+    x = &get(st.tys, r);
+    if (*x).kind = TyKind::SizeParam { return indexIn(&st.sizeScope, &(*x).name) < 0; };
+    if (*x).kind = TyKind::SizeConst { return (*x).n < 0; };
+    if (*x).kind = TyKind::SizeAssoc {
+        if size(&(*x).types) = 0 || !traitDeclaresConst(st, &get((*x).types, 0), &(*x).name, 16) { return true; };
+        dependent = false;
+        for a in &(*x).args { if mentionsTypeOrSizeParameter(st, a) { dependent = true; }; };
+        if !dependent { return true; };
+    };
+    for a in &(*x).args { if unresolvedHeaderSize(st, a) { return true; }; };
+    return false;
+};
+fn patternHasHeaderProj(st: &St, p: &ImplArgs) -> Bool ~ {
+    if hasHeaderProj(st, p.ty) { return true; };
+    for a in &p.args { if hasHeaderProj(st, a) { return true; }; };
+    return false;
+};
+fn patternUnresolvedHeaderSize(st: &St, p: &ImplArgs) -> Bool ~ {
+    if unresolvedHeaderSize(st, p.ty) { return true; };
+    for a in &p.args { if unresolvedHeaderSize(st, a) { return true; }; };
+    return false;
+};
+fn swapHeaderScope(st: St, scope: HeaderScope) -> (St, HeaderScope) ~ {
+    sizes = mem::replace(&mut st.sizeScope, scope.sizes);
+    bounds = mem::replace(&mut st.activeBounds, scope.bounds);
+    projections = mem::replace(&mut st.projEqs, scope.projections);
+    constants = mem::replace(&mut st.constEqs, scope.constants);
+    return (st, HeaderScope { sizes: sizes, bounds: bounds, projections: projections, constants: constants });
+};
+fn witnessTyMatches(st: &St, rawT: Int, hdrT: Int) -> Bool ~ {
+    r = resolve(st, rawT);
+    c = resolve(st, hdrT);
+    if sameTy(st, r, c) { return true; };
+    rx = tyAt(st, r);
+    cx = tyAt(st, c);
+    if rx.kind = TyKind::SizeConst { return false; };
+    if rx.kind = TyKind::SizeParam {
+        return cx.kind = TyKind::SizeConst && cx.n >= 0;
+    };
+    if rx.kind = TyKind::SizeAssoc {
+        if cx.kind = TyKind::SizeConst { return cx.n >= 0; };
+        return cx.kind = TyKind::SizeAssoc && rx.name = cx.name;
+    };
+    if rx.kind != cx.kind || rx.name != cx.name || rx.n != cx.n || rx.flag != cx.flag || size(&rx.args) != size(&cx.args) || rx.sizes != cx.sizes || rx.types != cx.types { return false; };
+    for i in 0..size(&rx.args) {
+        if i < size(&cx.args) && !witnessTyMatches(st, get(&rx.args, i), get(&cx.args, i)) { return false; };
+    };
+    return true;
+};
+// A dependency providing a constant or projection can follow its user in the interface list.
+fn verifyImplWitnesses(st: St) -> St ~ {
+    checks = mem::replace(&mut st.implHeaders.witnesses, []);
+    for pair in &checks {
+        h = &pair.0;
+        (st, outer) = swapHeaderScope(st, clone(pair.1.scope));
+        pattern = clone(pair.1.pattern);
+        st = normalizeHeaderTy(st, pattern.ty);
+        pattern.ty = st.ty;
+        normTraitArgs = [];
+        if st.status = 0 {
+            for ta in &pattern.args {
+                if st.status = 0 {
+                    st = normalizeHeaderTy(st, ta);
+                    if st.status = 0 { normTraitArgs.push(st.ty); };
+                };
+            };
+        };
+        (st, used) = swapHeaderScope(st, outer);
+        if st.status != 0 { return st; };
+        ok = size(&(*h).pattern.args) = size(&normTraitArgs) && witnessTyMatches(&st, pattern.ty, (*h).pattern.ty);
+        for ai in 0..size(&normTraitArgs) {
+            if ok && ai < size(&(*h).pattern.args) && ai < size(&normTraitArgs) {
+                if !witnessTyMatches(&st, get(&normTraitArgs, ai), get(&(*h).pattern.args, ai)) { ok = false; };
+            };
+        };
+        if !ok { return notModelled(st, String::fromStr("inconsistent trait impl header")); };
+    };
+    return st;
+};
+fn emitHeaderArgList(st: St, args: &List<Int>) -> St ~ {
+    argNodes = [];
+    for a in args {
+        if isSizeArgument(&st, a) {
+            sId = emitSizeRecord(&mut st, a);
+            if st.status != 0 { return st; };
+            nd = AstNode::Arg { value: AstArg::ArgSize { s: sId } }; d = emitIn(&mut st, nd);
+        } else if isRegion(&st, a) {
+            rId = emitRegion(&mut st, a);
+            if st.status != 0 { return st; };
+            nd = AstNode::Arg { value: AstArg::ArgRegion { r: rId } }; d = emitIn(&mut st, nd);
+        } else if isLifetime(&st, a) {
+            lId = emitLifetime(&mut st, a);
+            if st.status != 0 { return st; };
+            nd = AstNode::Arg { value: AstArg::ArgLifetime { l: lId } }; d = emitIn(&mut st, nd);
+        } else {
+            tId = emitTypeRecord(&mut st, a);
+            if st.status != 0 { return st; };
+            nd = AstNode::Arg { value: AstArg::ArgType { t: tId } }; d = emitIn(&mut st, nd);
+        };
+        argNodes.push(st.nid);
+    };
+    d = emitIn(&mut st, AstNode::Args { value: AstArgs::End });
+    tail = st.nid;
+    i = size(&argNodes) - 1;
+    while i >= 0 [{ affirm i < size(argNodes); }] shrinks i + 1 {
+        d = emitIn(&mut st, AstNode::Args { value: AstArgs::Cons { head: get(argNodes, i), tail: tail } });
+        tail = st.nid;
+        i = i - 1;
+    };
+    st.nid = tail;
+    return st;
+};
+fn checkedImplHeader(st: St, h: ImplHeader) -> St ~ {
+    tyId = emitTypeRecord(&mut st, h.pattern.ty);
+    if st.status != 0 { return st; };
+    h.pattern.tyNode = tyId;
+    st = emitHeaderArgList(st, &h.pattern.args);
+    if st.status != 0 { return st; };
+    h.pattern.argsNode = st.nid;
+    return recordImplHeader(st, h);
+};
+fn finishImplHeaders(st: St) -> St ~ {
+    if size(&st.implHeaders.pending) = 0 { return st; };
+    pending = mem::replace(&mut st.implHeaders.pending, []);
+    st.implHeaders.pendingTargets = HashSet::new();
+    saved = mem::replace(&mut st.te, TE { node: 0 - 1, types: [] });
+    for pair in &pending {
+        h = clone(pair.0);
+        (st, outer) = swapHeaderScope(st, clone(pair.1));
+        st = normalizeHeaderTy(st, h.pattern.ty);
+        if st.status != 0 { (st, used) = swapHeaderScope(st, outer); st.te = saved; return st; };
+        h.pattern.ty = st.ty;
+        normArgs = [];
+        for ta in &h.pattern.args {
+            st = normalizeHeaderTy(st, ta);
+            if st.status != 0 { (st, used) = swapHeaderScope(st, outer); st.te = saved; return st; };
+            normArgs.push(st.ty);
+        };
+        h.pattern.args = normArgs;
+        if patternUnresolvedHeaderSize(&st, &h.pattern) {
+            (st, used) = swapHeaderScope(st, outer);
+            st.te = saved;
+            return typeErrorStrS(st, "unresolved size in impl for ", h.owner);
+        };
+        if h.id >= 0 { st = checkedImplHeader(st, h); };
+        (st, used) = swapHeaderScope(st, outer);
+        if st.status != 0 { st.te = saved; return st; };
+    };
+    st.te = saved;
+    return st;
+};
+fn localImplHeader(st: St, spec: &String, owner: &String, method: String, target: String, pattern: ImplArgs, allowDefer: Bool) -> St ~ {
+    if st.trialRound { return st; };
+    id = st.implHeaders.nextOriginId;
+    st.implHeaders.nextOriginId = id +| 1;
+    h = ImplHeader { pkg: clone(st.defState.unitPkg), modu: clone(st.defState.unitModu), id: id,
+        traitSpec: clone(spec), owner: clone(owner), method: method, target: target, pattern: pattern };
+    unresolved = patternUnresolvedHeaderSize(&st, &h.pattern);
+    if (st.implHeaders.packageOrder && st.implHeaders.pendingTargets.contains(&h.target)) ||
+        ((st.implHeaders.packageOrder || allowDefer) && (unresolved || patternHasHeaderProj(&st, &h.pattern))) {
+        if st.implHeaders.packageOrder && size(spec.bytes) = 0 { st.implHeaders.pendingTargets.insert(clone(h.target)); };
+        scope = HeaderScope { sizes: clone(st.sizeScope), bounds: clone(st.activeBounds), projections: clone(st.projEqs), constants: clone(st.constEqs) };
+        st.implHeaders.pending.push((h, scope));
+        return st;
+    };
+    if unresolved {
+        return typeErrorStrS(st, "unresolved size in impl for ", h.owner);
+    };
+    return checkedImplHeader(st, h);
+};
+fn checkUnboundedImplEqs(st: St, typeName: &String, projEqs: &List<ProjEq>, constEqs: &List<ConstEq>) -> St ~ {
+    for pe in projEqs {
+        st = normalizeTy(st, pe.lhs);
+        if st.status != 0 { return st; };
+        lhsN = st.ty;
+        st = normalizeTy(st, pe.rhs);
+        if st.status != 0 { return st; };
+        rhsN = st.ty;
+        st = unify(st, lhsN, rhsN);
+        if !st.ok {
+            return typeError(st, cat3S(catStrS("impl for ", clone(*typeName)), ": associated type constraint not satisfied: ", catStrings(catSStr(render(&st, lhsN), " != "), render(&st, rhsN))));
+        };
+    };
+    if size(constEqs) > 0 {
+        let noCs: List<String> = [];
+        let noCi: List<Int> = [];
+        ceLabelI = catStrS("impl for ", clone(*typeName));
+        st = checkConstEqs(st, &ceLabelI, constEqs, &noCs, &noCi, &noCs, &noCi, false);
+    };
+    return st;
+};
+fn collectImplTypeParams(st: &St, selfInput: Int, traitArgs: &List<Int>, projEqs: &List<ProjEq>) -> List<String> ~ {
+    let out: List<String> = [];
+    d0 = collectTypeParamsInTySimple(st, selfInput, &mut out);
+    for ai in 0..size(traitArgs) { d1 = collectTypeParamsInTySimple(st, get(*traitArgs, ai), &mut out); };
+    for pi in 0..size(projEqs) { d2 = collectTypeParamsInTySimple(st, get(*projEqs, pi).rhs, &mut out); };
+    return out;
+};
+fn implNeedsBoundedDrop(st: &St, tname: &String, typeName: &String, selfInput: Int, bounds: &List<BoundInfo>, implProjEqs: &List<ProjEq>, isBlanket: Bool, implHasOutlives: Bool) -> Bool ~ {
+    hasNonDrop = false;
+    hasDrop = false;
+    for bi in 0..size(bounds) {
+        b0 = &get(*bounds, bi);
+        if isDropBoundName(st, &(*b0).n) { hasDrop = true; } else { hasNonDrop = true; };
+    };
+    addsDropOverOwner = false;
+    if size(&tname.bytes) > 0 && hasDrop {
+        if isTupleOwnerKey(typeName) {
+            addsDropOverOwner = true;
+        } else {
+            let selfTNs: List<String> = [];
+            dS = collectTypeParamsInTySimple(st, selfInput, &mut selfTNs);
+            for bi in 0..size(bounds) {
+                b = &get(*bounds, bi);
+                if !addsDropOverOwner && isDropBoundName(st, &(*b).n) && !isProjOwnerKey(&(*b).p) && indexIn(&selfTNs, &(*b).p) < 0 {
+                    addsDropOverOwner = true;
+                };
+            };
+            if !addsDropOverOwner && !typeName.eqStr("Array") && !protocolIs(st, "List", typeName) && !protocolIs(st, "Box", typeName) {
+                gOwnIdx = st.generics.lookupIndex(typeName);
+                if gOwnIdx >= 0 {
+                    gOwnRef = st.generics.valueRefAt(gOwnIdx);
+                    gOwnRel = computeRelaxedDropParams(st, &(*gOwnRef).params, &(*gOwnRef).bounds, false);
+                    if size(&gOwnRel) > 0 { addsDropOverOwner = true; };
+                };
+            };
+        };
+    };
+    if size(&tname.bytes) > 0 && protocolIs(st, "Copy", tname) && size(bounds) = 0 && !isBlanket && !implHasOutlives && size(implProjEqs) = 0 {
+        return false;
+    };
+    return hasNonDrop || addsDropOverOwner || isBlanket || implHasOutlives || size(implProjEqs) > 0;
+};
+fn loadImplWhereOutlives(st: &mut St, whereNode: Int, sName: &String, sType: Int) -> Int writes(st) ~ {
+    if whereNode >= 0 && whereNodeHasOutlives(&(*st).nodes, whereNode) {
+        for wpIdIA in listItems(&(*st).nodes, whereNode) {
+            ndIA = nodeIn(&(*st).nodes, wpIdIA);
+            if ndIA is AstNode::WherePred {
+                wpIA = (ndIA as AstNode::WherePred).value;
+                if wpIA is AstWherePred::LifetimeOutlives {
+                    loIA = wpIA as AstWherePred::LifetimeOutlives;
+                    lLtIA = codecLifetimeAt(&(*st).nodes, loIA.lhs);
+                    rLtIA = codecLifetimeAt(&(*st).nodes, loIA.rhs);
+                    lNmIA = if lLtIA is Lifetime::LStatic { String::fromStr("'static") } else if lLtIA is Lifetime::LParam { clone((lLtIA as Lifetime::LParam).name) } else { String::fromStr("'_") };
+                    rNmIA = if rLtIA is Lifetime::LStatic { String::fromStr("'static") } else if rLtIA is Lifetime::LParam { clone((rLtIA as Lifetime::LParam).name) } else { String::fromStr("'_") };
+                    if !lNmIA.eqStr("'_") && !rNmIA.eqStr("'_") {
+                        (*st).lifetimeOutlives.push(LifetimeOutlivesBound { lhs: lNmIA, rhs: rNmIA });
+                    };
+                } else if wpIA is AstWherePred::TypeOutlives {
+                    toIA = wpIA as AstWherePred::TypeOutlives;
+                    tcIA = codecTypeAt(&(*st).nodes, toIA.ty);
+                    tcIAT = fromCodec(st, &tcIA);
+                    tyResIA = substSelfAsIn(st, sName, sType, tcIAT);
+                    ltIA = codecLifetimeAt(&(*st).nodes, toIA.lt);
+                    ltIdIA = codecLifetime(st, &ltIA);
+                    ltResIA = resolve(&*st, ltIdIA);
+                    (*st).typeOutlives.push(TypeOutlivesBound { ty: tyResIA, lt: ltResIA });
+                };
+            };
+        };
+    };
+    return 0;
+};
+fn elaborateImplCoherencePattern(st: St, typeName: &String, tyNode: Int, headerTyNode: Int, argsNode: Int, sType: Int, hasImplReg: Bool, outerImplReg: Int) -> (St, ImplArgs) ~ {
+    emptyPat = ImplArgs { ty: sType, selfTy: sType, args: [], tyNode: headerTyNode, argsNode: argsNode };
+    coherenceSelf = sType;
+    if headerTyNode != tyNode {
+        htyc = codecTypeAt(&st.nodes, headerTyNode);
+        if hasImplReg {
+            st = rParam(st, String::fromStr("$r"));
+            hReg = st.ty;
+            st.currentRegion = hReg;
+        };
+        hInput = fromCodec(&mut st, &htyc);
+        if hasImplReg {
+            st.currentRegion = outerImplReg;
+        };
+        if st.status != 0 { return (st, emptyPat); };
+        st = selfOf(st, typeName, hInput);
+        coherenceSelf = st.ty;
+    };
+    st = normalizeHeaderTy(st, coherenceSelf);
+    if st.status != 0 { return (st, emptyPat); };
+    headerSelf = st.ty;
+    st = headerArgListOf(st, argsNode);
+    if st.status != 0 { return (st, emptyPat); };
+    rawHeaderArgs = clone(st.te.types);
+    headerTraitArgs = [];
+    for ta in &rawHeaderArgs {
+        st = normalizeHeaderTy(st, ta);
+        if st.status != 0 { return (st, emptyPat); };
+        headerTraitArgs.push(st.ty);
+    };
+    return (st, ImplArgs { ty: headerSelf, selfTy: headerSelf, args: headerTraitArgs, tyNode: headerTyNode, argsNode: argsNode });
+};
+
+fn collectParamNamesInTy(st: &St, t: Int, tnames: List<String>, snames: List<String>, rnames: List<String>, lnames: List<String>) -> (List<String>, List<String>, List<String>, List<String>) ~ {
+    r = resolve(st, t);
+    x = tyAt(st, r);
+    if x.kind = TyKind::Param {
+        if indexIn(&tnames, &x.name) < 0 { tnames.push(clone(x.name)); };
+        return (tnames, snames, rnames, lnames);
+    };
+    if x.kind = TyKind::SizeParam {
+        if indexIn(&snames, &x.name) < 0 { snames.push(clone(x.name)); };
+        return (tnames, snames, rnames, lnames);
+    };
+    if x.kind = TyKind::RegionParam {
+        if indexIn(&rnames, &x.name) < 0 { rnames.push(clone(x.name)); };
+        return (tnames, snames, rnames, lnames);
+    };
+    if x.kind = TyKind::LifetimeParam {
+        if indexIn(&lnames, &x.name) < 0 { lnames.push(clone(x.name)); };
+        return (tnames, snames, rnames, lnames);
+    };
+    if x.kind = TyKind::IfaceParam {
+        ik = catStrS("^", x.name);
+        if indexIn(&tnames, &ik) < 0 { tnames.push(ik); };
+        return (tnames, snames, rnames, lnames);
+    };
+    for a in &x.args {
+        (tnames, snames, rnames, lnames) = collectParamNamesInTy(st, a, tnames, snames, rnames, lnames);
+    };
+    return (tnames, snames, rnames, lnames);
+};
+
+@noinline
+fn emitImplSelfType(st: &mut St, t: Int, traitArgs: &List<Int>) -> Int writes(st) ~ {
+    let tns: List<String> = [];
+    let sns: List<String> = [];
+    let rns: List<String> = [];
+    let lns: List<String> = [];
+    (tns, sns, rns, lns) = collectParamNamesInTy(st, t, tns, sns, rns, lns);
+    for a in traitArgs { (tns, sns, rns, lns) = collectParamNamesInTy(st, a, tns, sns, rns, lns); };
+    if size(&sns) > 0 {
+        ft = addTyIn(st, Ty { kind: TyKind::Forall, name: String::new(), args: [t], n: 0, flag: false, sizes: sns, types: [] });
+        return emitType(st, ft);
+    };
+    return emitType(st, t);
+};
+
+fn freshenImplHeader(st: St, selfTy: Int, traitArgs: &List<Int>) -> (St, Int, List<Int>) ~ {
+    let tnames: List<String> = [];
+    let snames: List<String> = [];
+    let rnames: List<String> = [];
+    let lnames: List<String> = [];
+    (tnames, snames, rnames, lnames) = collectParamNamesInTy(&st, selfTy, tnames, snames, rnames, lnames);
+    for a in traitArgs { (tnames, snames, rnames, lnames) = collectParamNamesInTy(&st, a, tnames, snames, rnames, lnames); };
+    if size(&tnames) = 0 && size(&snames) = 0 && size(&rnames) = 0 && size(&lnames) = 0 {
+        return (st, selfTy, clone(traitArgs));
+    };
+    tvars = [];
+    for tn in &tnames {
+        if isInterfaceParamName(tn) { st = freshInterface(st); } else { st = freshVar(st); };
+        tvars.push(st.ty);
+    };
+    svars = [];
+    allSNames = clone(snames);
+    for sn in &snames { st = freshSize(st); svars.push(st.ty); };
+    for rn in &rnames {
+        allSNames.push(catStrS("@", rn));
+        st = freshRegion(st);
+        svars.push(st.ty);
+    };
+    for ln in &lnames {
+        allSNames.push(clone(ln));
+        st = freshLifetime(st);
+        svars.push(st.ty);
+    };
+    st = substitute(st, selfTy, &allSNames, &svars, &tnames, &tvars);
+    newSelf = st.ty;
+    newArgs = [];
+    for a in traitArgs {
+        st = substitute(st, a, &allSNames, &svars, &tnames, &tvars);
+        newArgs.push(st.ty);
+    };
+    return (st, newSelf, newArgs);
+};
+
+fn containsProjTy(st: &St, t: Int) -> Bool ~ {
+    r = resolve(st, t);
+    if r < 0 || r >= size(&st.tys) { return false; };
+    tr = &get(st.tys, r);
+    if (*tr).kind = TyKind::Proj { return true; };
+    for i in 0..size(&(*tr).args) {
+        if containsProjTy(st, get(&(*tr).args, i)) { return true; };
+    };
+    return false;
+};
+
+// An unresolved projection cannot prove disjointness. Open it only for the
+// overlap probe, keeping equal occurrences tied and the stored type intact.
+fn openSizeProjections(st: St, t: Int, seen: &mut List<(Int, Int)>) -> St writes(seen) ~ {
+    x = tyAt(&st, t);
+    if x.kind = TyKind::SizeAssoc {
+        for pair in seen { if sameTy(&st, pair.0, t) { return withTy(st, pair.1); }; };
+        st = freshSize(st);
+        seen.push((t, st.ty));
+        return st;
+    };
+    args = [];
+    changed = false;
+    for a in &x.args {
+        st = openSizeProjections(st, a, seen);
+        changed = changed || st.ty != a;
+        args.push(st.ty);
+    };
+    if !changed { return withTy(st, t); };
+    x.args = args;
+    return addTy(st, x);
+};
+fn implHeadersOverlap(st: St, selfA: Int, argsA: &List<Int>, selfB: Int, argsB: &List<Int>, inherent: Bool) -> (St, Bool) ~ {
+    if size(argsA) != size(argsB) { return (st, false); };
+    next = st.next;
+    savedPending = clone(st.pendingProjEqs);
+    prevIr = st.ignoreRegions;
+    st = beginTry(st);
+    st.ignoreRegions = true;
+    (st, newSelf, newArgs) = freshenImplHeader(st, selfA, argsA);
+    (st, oldSelf, oldArgs) = freshenImplHeader(st, selfB, argsB);
+    if inherent && st.hasProjections {
+        left = [];
+        right = [];
+        st = openSizeProjections(st, newSelf, &mut left);
+        newSelf = st.ty;
+        st = openSizeProjections(st, oldSelf, &mut right);
+        oldSelf = st.ty;
+    };
+    overlaps = true;
+    if !containsProjTy(&st, newSelf) && !containsProjTy(&st, oldSelf) {
+        st = unify(st, newSelf, oldSelf);
+        overlaps = st.ok;
+    };
+    i = 0;
+    while overlaps && i < size(&newArgs) && i < size(&oldArgs) [{ affirm i >= 0; }] ~ {
+        naI = get(&newArgs, i);
+        oaI = get(&oldArgs, i);
+        if !containsProjTy(&st, naI) && !containsProjTy(&st, oaI) {
+            st = unifyArg(st, naI, oaI);
+            overlaps = st.ok;
+        };
+        i = i + 1;
+    };
+    st = undoTry(st, next);
+    st.ignoreRegions = prevIr;
+    st.pendingProjEqs = savedPending;
+    return (st, overlaps);
+};
+
+struct OverlapCand { pub owner: String, pub spec: String, pub ty: Int, pub args: List<Int> };
+impl Clone for OverlapCand { };
+fn pushOverlapCandsForOwner(st: &St, otherOwner: &String, otherSpecs: &List<String>, skipOwner: &String, skipSpec: &String, nArgs: Int, cands: List<OverlapCand>) -> List<OverlapCand> ~ {
+    for osIdx in 0..size(otherSpecs) {
+        otherSpec = &get(*otherSpecs, osIdx);
+        if !(*otherOwner = *skipOwner && *otherSpec = *skipSpec) {
+            iaIdx = st.implArgs.lookupIndex(StrPair { a: (*otherSpec).asStr(), b: (*otherOwner).asStr() });
+            if iaIdx >= 0 {
+                iaRef = st.implArgs.valueRefAt(iaIdx);
+                if (*iaRef).ty >= 0 && size(&(*iaRef).args) = nArgs {
+                    cands.push(OverlapCand { owner: clone(*otherOwner), spec: clone(*otherSpec), ty: (*iaRef).ty, args: clone((*iaRef).args) });
+                };
+            };
+        };
+    };
+    return cands;
+};
+fn collectBlanketOverlapCands(st: &St, tname: &String, traitSpec: &String, nArgs: Int) -> List<OverlapCand> ~ {
+    let cands: List<OverlapCand> = [];
+    bOwner = String::fromStr("$blanket");
+    for ki in 0..st.implSpecs.size() {
+        e = st.implSpecs.entryRef(ki);
+        if (*e).key.0 = *tname {
+            otherOwner = &(*e).key.1;
+            if !isSyntheticOwnerKey(*otherOwner) {
+                cands = pushOverlapCandsForOwner(st, otherOwner, &(*e).value, &bOwner, traitSpec, nArgs, cands);
+            };
+        };
+    };
+    return cands;
+};
+fn collectConcreteOverlapCands(st: &St, tname: &String, traitSpec: &String, typeName: &String, nArgs: Int) -> List<OverlapCand> ~ {
+    let cands: List<OverlapCand> = [];
+    cSpKey = StrPair { a: tname.asStr(), b: typeName.asStr() };
+    cSpIdx = st.implSpecs.lookupIndex(&cSpKey);
+    hadConcrete = false;
+    if cSpIdx >= 0 {
+        cSpRef = st.implSpecs.valueRefAt(cSpIdx);
+        if size(*cSpRef) > 0 {
+            hadConcrete = true;
+            cands = pushOverlapCandsForOwner(st, typeName, cSpRef, typeName, traitSpec, nArgs, cands);
+        };
+    };
+    if !hadConcrete && (st.implArgs.lookupIndex(&cSpKey) >= 0 || st.impls.contains(&cSpKey)) {
+        let singleSpec: List<String> = [clone(*tname)];
+        cands = pushOverlapCandsForOwner(st, typeName, &singleSpec, typeName, traitSpec, nArgs, cands);
+    };
+    bSpIdx = st.implSpecs.lookupIndex(StrPair { a: tname.asStr(), b: "$blanket" });
+    if bSpIdx >= 0 {
+        bOwner = String::fromStr("$blanket");
+        bSpecs = st.implSpecs.valueRefAt(bSpIdx);
+        noSkip = String::new();
+        cands = pushOverlapCandsForOwner(st, &bOwner, bSpecs, &noSkip, &noSkip, nArgs, cands);
+    };
+    return cands;
+};
+fn checkImplOverlap(st: St, tname: &String, traitSpec: &String, typeName: &String, selfInput: Int, traitArgs: &List<Int>) -> St ~ {
+    st = selfOf(st, typeName, selfInput);
+    newSelfNorm = st.ty;
+    nArgs = size(traitArgs);
+    isBlanketSelf = kindOf(&st, newSelfNorm) = TyKind::Param;
+    cands = if isBlanketSelf {
+        collectBlanketOverlapCands(&st, tname, traitSpec, nArgs)
+    } else {
+        collectConcreteOverlapCands(&st, tname, traitSpec, typeName, nArgs)
+    };
+    for ci in 0..size(&cands) {
+        cand = &get(cands, ci);
+        st = selfOf(st, &(*cand).owner, (*cand).ty);
+        otherSelfNorm = st.ty;
+        (st, overlaps) = implHeadersOverlap(st, newSelfNorm, traitArgs, otherSelfNorm, &(*cand).args, false);
+        if overlaps {
+            return typeError3S(st, catStrS("conflicting implementations of trait ", tname), " for ", catStrings(displayImplOwner(typeName), catStrS(": ", catStrings(traitSpec, catStrS(" overlaps with ", catStrings(clone((*cand).spec), catStrS(" for ", displayImplOwner(&(*cand).owner))))))));
+        };
+    };
+    return st;
+};
+
+fn wrongTraitArity(st: St, tname: &String, params: &List<String>, typeName: &String, count: Int) -> St ~ {
+    return typeErrorCat(st, cat3S(catStrings(catSStr(catStrings(catSStr(catStrS("trait ", tname), " has parameters <"), joinWith(params, ", ")), ">, which impl "), tname), " for ", typeName), catStrS(" gives ", intText(count)));
+};
+fn bindImplAsyncAssocFutureWithArgs(st: St, traitSpec: &String, typeName: &String, selfType: Int, method: &String, futName: &String, futArgs: &List<Int>) -> St ~ {
+    assocName = asyncAssocFutureName(method);
+    st = namedTy(st, clone(*futName), clone(*futArgs));
+    futTy = st.ty;
+    dP4v379 = emitType(&mut st, futTy);
+    futTyNode = st.nid;
+    key = (clone(*traitSpec), clone(*typeName));
+    let updated: List<ImplAssocType> = [];
+    replaced = false;
+    idx = st.implAssocTypes.lookupIndex(&key);
+    if idx >= 0 {
+        existing = st.implAssocTypes.valueRefAt(idx);
+        for i in 0..size(existing) {
+            cur = &get(*existing, i);
+            if (*cur).name = assocName {
+                updated.push(ImplAssocType { name: clone(assocName), gatParams: [], selfPatTy: selfType, rhsTy: futTy, rhsNode: futTyNode });
+                replaced = true;
+            } else {
+                updated.push(clone(*cur));
+            };
+        };
+    };
+    if !replaced {
+        updated.push(ImplAssocType { name: assocName, gatParams: [], selfPatTy: selfType, rhsTy: futTy, rhsNode: futTyNode });
+    };
+    st.implAssocTypes.insert(key, updated);
+    st.hasProjections = true;
+    return st;
+};
+fn bindImplAsyncAssocFuture(st: St, traitSpec: &String, typeName: &String, selfType: Int, method: &String, futName: &String) -> St ~ {
+    let noArgs: List<Int> = [];
+    return bindImplAsyncAssocFutureWithArgs(st, traitSpec, typeName, selfType, method, futName, &noArgs);
+};
+fn resolveWhereSubjTy(st: St, key: &String, tparams: &List<String>, traitArgs: &List<Int>, selfType: Int) -> St ~ {
+    if (*key).eqStr("Self") { return withTy(st, selfType); };
+    idx = indexIn(tparams, key);
+    if idx >= 0 && idx < size(traitArgs) { return withTy(st, get(traitArgs, idx)); };
+    if isProjOwnerKey(key) {
+        pt = findProjTyByKey(&st, key);
+        if pt >= 0 {
+            st = substSelfAndTraitArgs(st, selfType, tparams, traitArgs, pt);
+            return st;
+        };
+    };
+    dAt9 = addTyIn(&mut st, Ty { kind: TyKind::Param, name: clone(key), args: [], n: 0, flag: false, sizes: [], types: [] });
+    return st;
+};
+fn takeErrMsg(st: &mut St, errMsg: &mut String) -> Bool writes(st, errMsg) ~ {
+    if st.status != 0 {
+        *errMsg = mem::replace(&mut st.msg, String::new());
+        st.status = 0;
+        return true;
+    };
+    return false;
+};
+fn implSuperErr(tname: &String, typeName: &String, detail: String) -> String ~ {
+    return catStrings(cat3S(catStrS("impl ", clone(*tname)), " for ", clone(*typeName)), catStrS(": ", detail));
+};
+fn verifyImplConstEq(st: St, selfType: Int, visPlan: &TraitSubstPlan, rawLhs: Int, rawRhs: Int, tname: &String, typeName: &String, errMsg: &mut String) -> St writes(errMsg) ~ {
+    st = substWithPlan(st, selfType, visPlan, rawLhs);
+    st = normalizeSize(st, st.ty);
+    if !takeErrMsg(&mut st, errMsg) {
+        lhsN = st.ty;
+        st = substWithPlan(st, selfType, visPlan, rawRhs);
+        st = normalizeSize(st, st.ty);
+        if !takeErrMsg(&mut st, errMsg) {
+            rhsN = st.ty;
+            dZ1 = zonk(&mut st, lhsN); lhsZ = st.ty;
+            dZ2 = zonk(&mut st, rhsN); rhsZ = st.ty;
+            if !sameTy(&st, lhsZ, rhsZ) {
+                *errMsg = implSuperErr(tname, typeName, catStrings(catStrS("associated constant constraint not satisfied: ", sizeText(&st, lhsZ, true)), catStrS(" != ", sizeText(&st, rhsZ, true))));
+            };
+        };
+    };
+    return st;
+};
+fn verifyTraitMatch(st: St, trName: String, subjTy: Int, wantArgs: &List<Int>, errMsg: &mut String) -> St writes(errMsg) ~ {
+    st = traitArgumentsMatching(st, trName, subjTy, wantArgs);
+    ok = false;
+    if !takeErrMsg(&mut st, errMsg) {
+        ok = st.ok;
+        if ok {
+            actualArgs = takeTeTypes(&mut st);
+            if size(&actualArgs) != size(wantArgs) {
+                ok = false;
+            } else {
+                ai = 0;
+                while ok && size(&(*errMsg).bytes) = 0 && ai < size(&actualArgs) && ai < size(wantArgs)
+                    [{ affirm ai >= 0; }] ~ {
+                    dZ1 = zonk(&mut st, get(&actualArgs, ai));
+                    hv = st.ty;
+                    if st.hasProjections { st = normalizeTy(st, hv); if !takeErrMsg(&mut st, errMsg) { hv = st.ty; }; };
+                    dZ2 = zonk(&mut st, get(wantArgs, ai));
+                    wv = st.ty;
+                    if st.hasProjections && size(&(*errMsg).bytes) = 0 { st = normalizeTy(st, wv); if !takeErrMsg(&mut st, errMsg) { wv = st.ty; }; };
+                    if size(&(*errMsg).bytes) = 0 && !sameTy(&st, hv, wv) { ok = false; };
+                    ai = ai + 1;
+                };
+            };
+        };
+    };
+    st.ok = ok;
+    return st;
+};
+fn verifyImplSupers(st: St, tname: &String, traitArgs: &List<Int>, typeName: &String, selfType: Int, bounds: &List<BoundInfo>, projEqs: &List<ProjEq>) -> St ~ {
+    tsIdxV = st.traitSupers.lookupIndex(tname);
+    hasSupersV = tsIdxV >= 0 && size(st.traitSupers.valueRefAt(tsIdxV)) > 0;
+    whNode = HashMap::lookup(&st.traitWhere, tname, 0 - 1);
+    tpIdxV = st.traitParams.lookupIndex(tname);
+    tparams = if tpIdxV >= 0 { clone(*st.traitParams.valueRefAt(tpIdxV)) } else { [] };
+    hasNormTParams = !isFnTrait(&st, tname) && size(&tparams) > 0;
+    if !hasSupersV && whNode < 0 && !hasNormTParams { return st; };
+    supers = if tsIdxV >= 0 { clone(*st.traitSupers.valueRefAt(tsIdxV)) } else { [] };
+    visPlan = buildTraitSubstPlan(&st, &tparams, traitArgs);
+    savedImpls = clone(st.impls);
+    savedImplArgs = clone(st.implArgs);
+    savedImplSpecs = clone(st.implSpecs);
+    savedAssoc = clone(st.assoc);
+    savedFns = clone(st.fns);
+    savedBoundCalls = clone(st.defState.boundCalls);
+    savedBoundStubs = clone(st.boundStubs);
+    savedBoundStubSigs = clone(st.boundStubSigs);
+    savedRefNames = clone(st.refResultNames);
+    savedRefParams = clone(st.refResultParams);
+    savedRefFroms = clone(st.refResultFroms);
+    savedDefChecking = st.defChecking;
+    savedActiveBounds = clone(st.activeBounds);
+    savedProjEqs = clone(st.projEqs);
+    savedConstEqs = cloneConstEqs(&st.constEqs);
+    savedEqScopeId = st.eqScopeId;
+    savedScopedCtors = cloneScopedCtors(&st.scopedCtors);
+    savedScopedInsts = cloneScopedInsts(&st.scopedInsts);
+    if size(bounds) > 0 {
+        nextEq = if size(projEqs) > 0 || size(&st.constEqs) > 0 { st.eqScopeId +| 1 } else { st.eqScopeId };
+        st.defChecking = true; stu82 = clone(bounds); st.activeBounds = stu82; stu83 = clone(projEqs); st.projEqs = stu83; st.eqScopeId = nextEq;
+        st = expandBoundsAndImpliedEqs(st, bounds, false);
+    };
+    errMsg = String::new();
+    for sup in &supers {
+        if size(&errMsg.bytes) = 0 {
+            if size(&sup.lts) > 0 {
+                errMsg = cat3S(catStrS("impl ", tname), " for ", catSStr(typeName, ": higher-ranked lifetime supertraits are not yet supported"));
+            };
+        };
+        if size(&errMsg.bytes) = 0 {
+            st = argListOf(st, sup.argsNode);
+            rawSupArgs = takeTeTypes(&mut st);
+            wantArgs = [];
+            for sa in &rawSupArgs {
+                st = substWithPlan(st, selfType, &visPlan, sa);
+                if st.hasProjections {
+                    st = normalizeTy(st, st.ty);
+                    dE = takeErrMsg(&mut st, &mut errMsg);
+                };
+                wantArgs.push(st.ty);
+            };
+            supSpec = traitSpecOf(&st, &sup.name, &wantArgs);
+            if size(&errMsg.bytes) = 0 {
+                st = verifyTraitMatch(st, clone(sup.name), selfType, &wantArgs, &mut errMsg);
+                if !st.ok && size(&errMsg.bytes) = 0 {
+                    errMsg = implSuperErr(tname, typeName, catStrings(typeName, catStrS(" must implement ", supSpec)));
+                };
+            };
+            // Verify supertrait associated constraints (TypeEq / TypeBound / ConstEq)
+            if size(&errMsg.bytes) = 0 {
+                for cid in listItems(&st.nodes, sup.csNode) {
+                    if size(&errMsg.bytes) = 0 {
+                        cnod = nodeIn(&st.nodes, cid);
+                        if cnod is AstNode::AssocConstraint {
+                            ac = (cnod as AstNode::AssocConstraint).value;
+                            match ac {
+                                AstAssocConstraint::TypeEq { n: an, ty: rhsNode } => {
+                                    aname = nameText(&st.nodes, an);
+                                    st = projTy(st, selfType, clone(sup.name), 0 - 1, clone(wantArgs), clone(aname), []);
+                                    st = normalizeTy(st, st.ty);
+                                    if !takeErrMsg(&mut st, &mut errMsg) {
+                                        lhsN = st.ty;
+                                        rc = codecTypeAt(&st.nodes, rhsNode);
+                                        rcT = fromCodec(&mut st, &rc);
+                                        st = substWithPlan(st, selfType, &visPlan, rcT);
+                                        st = normalizeTy(st, st.ty);
+                                        if !takeErrMsg(&mut st, &mut errMsg) {
+                                            rhsN = st.ty;
+                                            dP4v382 = zonk(&mut st, lhsN); lhsZ = st.ty;
+                                            dP4v383 = zonk(&mut st, rhsN); rhsZ = st.ty;
+                                            if !sameTy(&st, lhsZ, rhsZ) {
+                                                errMsg = implSuperErr(tname, typeName, catStrings(catStrS("supertrait constraint ", catStrings(sup.name, catStrS("::", catSStr(aname, " = ")))), catStrings(render(&st, rhsZ), catStrS(" not satisfied (got ", catSStr(render(&st, lhsZ), ")")))));
+                                            };
+                                        };
+                                    };
+                                },
+                                AstAssocConstraint::TypeBound { n: an, bs: bsNode } => {
+                                    aname = nameText(&st.nodes, an);
+                                    st = projTy(st, selfType, clone(sup.name), 0 - 1, clone(wantArgs), clone(aname), []);
+                                    st = normalizeTy(st, st.ty);
+                                    if !takeErrMsg(&mut st, &mut errMsg) {
+                                        assocTy = st.ty;
+                                        st = boundsWithEqsOf(st, bsNode);
+                                        if !takeErrMsg(&mut st, &mut errMsg) {
+                                            subBounds = takeBoundsOut(&mut st);
+                                            subEqs = takeProjEqsOut(&mut st);
+                                            subConstEqs = takeConstEqsOut(&mut st);
+                                            for sb in &subBounds {
+                                                if size(&errMsg.bytes) = 0 {
+                                                    sbArgs = [];
+                                                    for sba in &sb.ts {
+                                                        st = substWithPlan(st, selfType, &visPlan, sba);
+                                                        if st.hasProjections { st = normalizeTy(st, st.ty); dE = takeErrMsg(&mut st, &mut errMsg); };
+                                                        sbArgs.push(st.ty);
+                                                    };
+                                                    sbSpec = traitSpecOf(&st, &sb.n, &sbArgs);
+                                                    if size(&errMsg.bytes) = 0 {
+                                                        st = verifyTraitMatch(st, clone(sb.n), assocTy, &sbArgs, &mut errMsg);
+                                                        if !st.ok && size(&errMsg.bytes) = 0 {
+                                                            errMsg = implSuperErr(tname, typeName, catStrings(catStrS("supertrait associated type ", aname), catStrS(" (", catStrings(render(&st, assocTy), catStrS(") must implement ", sbSpec)))));
+                                                        };
+                                                    };
+                                                };
+                                            };
+                                            for se in &subEqs {
+                                                if size(&errMsg.bytes) = 0 {
+                                                    st = rebaseProjOwner(st, se.lhs, &aname, assocTy);
+                                                    st = substWithPlan(st, selfType, &visPlan, st.ty);
+                                                    st = normalizeTy(st, st.ty);
+                                                    if !takeErrMsg(&mut st, &mut errMsg) {
+                                                        lhsN = st.ty;
+                                                        st = substWithPlan(st, selfType, &visPlan, se.rhs);
+                                                        st = normalizeTy(st, st.ty);
+                                                        if !takeErrMsg(&mut st, &mut errMsg) {
+                                                            rhsN = st.ty;
+                                                            dP4v386 = zonk(&mut st, lhsN); lhsZ = st.ty;
+                                                            dP4v387 = zonk(&mut st, rhsN); rhsZ = st.ty;
+                                                            if !sameTy(&st, lhsZ, rhsZ) {
+                                                                errMsg = implSuperErr(tname, typeName, catStrings(catStrS("supertrait nested constraint on ", aname), catStrS(" = ", catStrings(render(&st, rhsZ), catStrS(" not satisfied (got ", catSStr(render(&st, lhsZ), ")"))))));
+                                                            };
+                                                        };
+                                                    };
+                                                };
+                                            };
+                                            for sce in &subConstEqs {
+                                                if size(&errMsg.bytes) = 0 {
+                                                    st = rebaseConstEqOwner(st, sce.lhs, assocTy);
+                                                    st = verifyImplConstEq(st, selfType, &visPlan, st.ty, sce.rhs, tname, typeName, &mut errMsg);
+                                                };
+                                            };
+                                        };
+                                    };
+                                },
+                                AstAssocConstraint::ConstEq { n: an, e: eNode } => {
+                                    let supCe: List<ConstEq> = [];
+                                    st = makeAssocConstEq(st, selfType, &sup.name, &wantArgs, an, eNode, true, &mut supCe);
+                                    if !takeErrMsg(&mut st, &mut errMsg) {
+                                        for ce in &supCe {
+                                            if size(&errMsg.bytes) = 0 {
+                                                st = verifyImplConstEq(st, selfType, &visPlan, ce.lhs, ce.rhs, tname, typeName, &mut errMsg);
+                                            };
+                                        };
+                                    };
+                                },
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    // Verify trait-level where predicates and implicit Drop bounds on unmarked trait type parameters
+    if size(&errMsg.bytes) = 0 && (whNode >= 0 || hasNormTParams) {
+        let rawWBounds: List<BoundInfo> = [];
+        let wEqs: List<ProjEq> = [];
+        let wConstEqs: List<ConstEq> = [];
+        if whNode >= 0 {
+            outerWAB = clone(st.activeBounds);
+            trWAB = clone(outerWAB);
+            trWAB.push(BoundInfo { p: String::fromStr("Self"), n: clone(tname), ts: clone(traitArgs), fnKind: fnTraitKindOf(&st, tname) });
+            for sup in &supers {
+                st = argListOf(st, sup.argsNode);
+                sAs = [];
+                for sa in takeTeTypes(&mut st) {
+                    st = substWithPlan(st, selfType, &visPlan, sa);
+                    sAs.push(st.ty);
+                };
+                trWAB.push(BoundInfo { p: String::fromStr("Self"), n: clone(sup.name), ts: sAs, fnKind: fnTraitKindOf(&st, &sup.name) });
+            };
+            st.activeBounds = trWAB;
+            st = wherePredsOf(st, whNode);
+            st.activeBounds = outerWAB;
+            if !takeErrMsg(&mut st, &mut errMsg) {
+                rawWBounds = takeBoundsOut(&mut st);
+                wEqs = takeProjEqsOut(&mut st);
+                wConstEqs = takeConstEqsOut(&mut st);
+            };
+        };
+        if size(&errMsg.bytes) = 0 {
+            let wBounds: List<BoundInfo> = [];
+            if hasNormTParams {
+                (wBounds, visRelUnused) = normalizeRelaxedDropBounds(&mut st, &tparams, &rawWBounds, true, catStrS(" of trait ", clone(tname)));
+                dNormErr = takeErrMsg(&mut st, &mut errMsg);
+            } else {
+                wBounds = rawWBounds;
+            };
+            if size(&errMsg.bytes) = 0 {
+                for wb in &wBounds {
+                    if size(&errMsg.bytes) = 0 && !wb.n.startsWith("?") {
+                        st = resolveWhereSubjTy(st, &wb.p, &tparams, traitArgs, selfType);
+                        subjTy = st.ty;
+                        if st.hasProjections { st = normalizeTy(st, subjTy); if !takeErrMsg(&mut st, &mut errMsg) { subjTy = st.ty; }; };
+                        wbArgs = [];
+                        for wba in &wb.ts {
+                            if size(&errMsg.bytes) = 0 {
+                                st = substWithPlan(st, selfType, &visPlan, wba);
+                                if st.hasProjections { st = normalizeTy(st, st.ty); dE = takeErrMsg(&mut st, &mut errMsg); };
+                                wbArgs.push(st.ty);
+                            };
+                        };
+                        wbSpec = traitSpecOf(&st, &wb.n, &wbArgs);
+                        if size(&errMsg.bytes) = 0 {
+                            st = verifyTraitMatch(st, clone(wb.n), subjTy, &wbArgs, &mut errMsg);
+                            if !st.ok && size(&errMsg.bytes) = 0 {
+                                errMsg = implSuperErr(tname, typeName, catStrings(catStrS("trait where bound ", render(&st, subjTy)), catStrS(": ", catSStr(clone(wbSpec), " not satisfied"))));
+                            };
+                        };
+                    };
+                };
+                for we in &wEqs {
+                    if size(&errMsg.bytes) = 0 {
+                        st = substWithPlan(st, selfType, &visPlan, we.lhs);
+                        st = normalizeTy(st, st.ty);
+                        if !takeErrMsg(&mut st, &mut errMsg) {
+                            lhsN = st.ty;
+                            st = substWithPlan(st, selfType, &visPlan, we.rhs);
+                            st = normalizeTy(st, st.ty);
+                            if !takeErrMsg(&mut st, &mut errMsg) {
+                                rhsN = st.ty;
+                                dP4v390 = zonk(&mut st, lhsN); lhsZ = st.ty;
+                                dP4v391 = zonk(&mut st, rhsN); rhsZ = st.ty;
+                                if !sameTy(&st, lhsZ, rhsZ) {
+                                    errMsg = implSuperErr(tname, typeName, catStrings(catStrS("trait where equality ", render(&st, lhsZ)), catStrS(" = ", catSStr(render(&st, rhsZ), " not satisfied"))));
+                                };
+                            };
+                        };
+                    };
+                };
+                for wc in &wConstEqs {
+                    if size(&errMsg.bytes) = 0 {
+                        st = verifyImplConstEq(st, selfType, &visPlan, wc.lhs, wc.rhs, tname, typeName, &mut errMsg);
+                    };
+                };
+                if size(&errMsg.bytes) = 0 && whNode >= 0 && whereNodeHasOutlives(&st.nodes, whNode) {
+                    let twSNames: List<String> = [];
+                    let twSVals: List<Int> = [];
+                    let twTNames: List<String> = [String::fromStr("Self")];
+                    let twTVals: List<Int> = [selfType];
+                    twi = 0;
+                    while twi < size(&tparams) && twi < size(traitArgs) [{ affirm twi >= 0; }] ~ {
+                        tpN = get(&tparams, twi);
+                        taV = get(traitArgs, twi);
+                        if isLifetimeParamName(&tpN) || isLifetime(&st, taV) || isSize(&st, taV) || isRegion(&st, taV) {
+                            twSNames.push(clone(tpN));
+                            twSVals.push(taV);
+                        } else {
+                            twTNames.push(clone(tpN));
+                            twTVals.push(taV);
+                        };
+                        twi = twi + 1;
+                    };
+                    st = checkWhereOutlives(st, cat3S(catStrS("impl ", tname), " for ", typeName), whNode, &twSNames, &twSVals, &twTNames, &twTVals);
+                    dE = takeErrMsg(&mut st, &mut errMsg);
+                };
+            };
+        };
+    };
+    st.defState.boundCalls = savedBoundCalls;
+    st.impls = savedImpls; st.implArgs = savedImplArgs; st.implSpecs = savedImplSpecs; st.assoc = savedAssoc; st.fns = savedFns; st.boundStubs = savedBoundStubs; st.boundStubSigs = savedBoundStubSigs; st.refResultNames = savedRefNames; st.refResultParams = savedRefParams; st.refResultFroms = savedRefFroms; st.defChecking = savedDefChecking; st.activeBounds = savedActiveBounds; st.projEqs = savedProjEqs; st.constEqs = savedConstEqs; st.eqScopeId = savedEqScopeId; st.scopedCtors = savedScopedCtors; st.scopedInsts = savedScopedInsts;
+    if size(&errMsg.bytes) > 0 { return typeError(st, errMsg); };
+    return st;
+};
+fn wordEq(st: &St, tname: &String, typeName: &String) -> Bool ~ {
+    if protocolIs(st, "Eq", tname) && (typeName.eqStr("F32") || typeName.eqStr("F64")) { return true; };
+    return (protocolIs(st, "Eq", tname) || protocolIs(st, "ExactEq", tname)) && (typeName.eqStr("Int") || typeName.eqStr("Byte") || typeName.eqStr("Bool") || isWordTypeName(typeName));
+};
+fn implMarks(st: St, tname: &String, typeName: &String, marker: Bool) -> St ~ {
+    if (protocolIs(&st, "Clone", tname) || protocolIs(&st, "Copy", tname)) && marker {
+        st = checkMarkerImpl(st, tname, typeName);
+        if st.status != 0 { return st; };
+    };
+    if protocolIs(&st, "Drop", tname) { return checkDropImpl(st, typeName); };
+    return st;
+};
+fn checkDropImpl(st: St, typeName: &String) -> St ~ {
+    here = cat3S(catStrS("impl Drop for ", typeName), ": ", typeName);
+    if typeName.eqStr("Int") || typeName.eqStr("Byte") || typeName.eqStr("Bool") || isWordTypeName(typeName) || isFloatTypeName(typeName) {
+        return typeErrorSStr(st, here, " is Copy, and a copy of a value with a drop would be dropped twice");
+    };
+    if typeName.eqStr("Array") || isTupleOwnerKey(typeName) {
+        return typeErrorSStr(st, here, " is a built-in type, and only a struct or enum can implement Drop");
+    };
+    if HashSet::contains(&st.linearTypes, typeName) { return typeErrorSStr(st, here, " is linear, so it is used by the program and not dropped"); };
+    if HashSet::contains(&st.ghostTypes, typeName) { return typeErrorSStr(st, here, " is a ghost type, so it is erased before runtime and cannot implement Drop"); };
+    copyProvider = protocolStr(&st, "Copy");
+    if st.impls.contains(StrPair { a: copyProvider, b: typeName.asStr() }) { return typeErrorSStr(st, here, " is Copy, and a copy of a value with a drop would be dropped twice"); };
+    st.drops.insertBorrowed(&typeName);
+    return typesChanged(st);
+};
+
+// A function's signature record with the types an impl's Self is replaced in (st.nid)
+fn rewrittenSignature(st: St, sigNode: Int, fs: &FnSig) -> St ~ {
+    dP4v394 = emitTypes(&mut st, &fs.ptys);
+    tsNode = st.nid;
+    dP4v395 = emitType(&mut st, fs.rty);
+    retNode = st.nid;
+    dP4v396 = emitNames(&mut st, &fs.sizes);
+    ssNode = st.nid;
+    dP4v397 = emitNames(&mut st, &fs.types);
+    psNode = st.nid;
+    sig = signatureOf(&st.nodes, sigNode);
+    dEm9 = emitIn(&mut st, AstNode::Signature { value: AstSignature { ts: tsNode, ret: retNode, ss: ssNode, ps: psNode, ws: sig.ws, fs: sig.fs } });
+    return st;
+};
+fn concatWhereNodes(st: St, a: Int, b: Int) -> St ~ {
+    if a < 0 { st.nid = b; return st; };
+    if b < 0 { st.nid = a; return st; };
+    ids = [];
+    for x in listItems(&st.nodes, a) { ids.push(x); };
+    for x in listItems(&st.nodes, b) { ids.push(x); };
+    dEm9 = emitIn(&mut st, AstNode::WherePreds { value: AstWherePreds::End });
+    i = size(ids);
+    while i > 0 [{ affirm i <= size(ids); }] shrinks i {
+        i = i - 1;
+        ndEm9 = AstNode::WherePreds { value: AstWherePreds::Cons { head: get(&ids, i), tail: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
+    };
+    return st;
+};
+
+// A bounds record of the bound records given (st.nid)
+fn boundsListNode(st: St, parts: List<List<Int>>) -> St ~ {
+    ids = [];
+    for xs in &parts { for x in xs { ids.push(x); }; };
+    dEm9 = emitIn(&mut st, AstNode::Bounds { value: AstBounds::End });
+    i = size(ids);
+    while i > 0 [{ affirm i <= size(ids); }] shrinks i {
+        i = i - 1;
+        ndEm9 = AstNode::Bounds { value: AstBounds::Cons { head: get(ids, i), tail: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
+    };
+    return st;
+};
