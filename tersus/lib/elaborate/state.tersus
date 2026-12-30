@@ -1,8 +1,18 @@
 import std::core::storage { listPopValue };
 import std::core::types { Option };
 
-import data::ast::ast { AstBounds, AstName, AstNode, AstWherePred, AstWherePreds };
-import data::codec::codec {
+import data::ast::ast { AstBounds, AstName, AstNode,
+    pushCanonContractNode,
+    AstTraitFn,
+    AstValues,
+    AstValue,
+    AstValidation,
+    AstRule,
+    AstProofs,
+    AstProof,
+    AstExpressions,
+    AstExpression, AstWherePred, AstWherePreds };
+import data::codec::codec { paramKindAt,
     ClosureMode,
     closureModeTag,
     catStrS,
@@ -26,6 +36,8 @@ import data::codec::codec {
     namesAt,
     parseInt,
     pushIntDigits,
+    typeToTokens,
+    renderTypeForName,
     pushQuotedBytes,
     renderFnClauses,
     tokenize,
@@ -1825,13 +1837,13 @@ fn genericHasTrailingRegion(st: &St, base: &String) -> Bool ~ {
 };
 fn listTyIn(st: St, elem: Int, reg: Int) -> St ~ {
     provider = protocolName(&st, "List");
-    if size(provider.bytes) = 0 { return typeError(st, String::fromStr("List syntax requires its checked provider")); };
+    if size(provider.bytes) = 0 { return typeErrorStr(st, "List syntax requires its checked provider"); };
     if genericHasTrailingRegion(&st, &provider) { return namedTy(st, provider, [elem, reg]); };
     return namedTy(st, provider, [elem]);
 };
 fn boxTyIn(st: St, inner: Int, reg: Int) -> St ~ {
     provider = protocolName(&st, "Box");
-    if size(provider.bytes) = 0 { return typeError(st, String::fromStr("Box syntax requires its checked provider")); };
+    if size(provider.bytes) = 0 { return typeErrorStr(st, "Box syntax requires its checked provider"); };
     if genericHasTrailingRegion(&st, &provider) { return namedTy(st, provider, [inner, reg]); };
     return namedTy(st, provider, [inner]);
 };
@@ -1850,7 +1862,7 @@ fn listTy(st: St, elem: Int) -> St ~ {
 };
 fn boxTy(st: St, inner: Int) -> St ~ {
     provider = protocolName(&st, "Box");
-    if size(provider.bytes) = 0 { return typeError(st, String::fromStr("Box syntax requires its checked provider")); };
+    if size(provider.bytes) = 0 { return typeErrorStr(st, "Box syntax requires its checked provider"); };
     if genericHasTrailingRegion(&st, &provider) {
         reg = activeContextRegionIn(&mut st);
         return namedTy(st, provider, [inner, reg]);
@@ -3860,7 +3872,8 @@ fn specsSatisfyTraitInState(st: &mut St, trName: &String, owner: &String, r: Int
                 };
             };
         };
-    } else if !isRigidOwner && size(wantedArgs) = 0 && !(*owner).eqStr("$blanket") && st.impls.contains(StrPair { a: trName.asStr(), b: owner.asStr() }) {
+    };
+    if !isRigidOwner && size(wantedArgs) = 0 && !(*owner).eqStr("$blanket") && st.impls.contains(StrPair { a: trName.asStr(), b: owner.asStr() }) {
         let emptyN: List<String> = [];
         let emptyV: List<Int> = [];
         if implBoundsMetInState(st, trName, owner, &emptyN, &emptyV, sysReg, scopedLt, depth - 1, stack, fuel) { return true; };
@@ -4006,8 +4019,20 @@ fn typeSatisfiesTraitInState(st: &mut St, trName: &String, t: Int, wantedArgs: &
                     if (*ab).p = okKey {
                         if size(wantedArgs) = 0 {
                             if traitHasSuperInState(st, &(*ab).n, trName, 8) { return true; };
-                        } else if (*ab).n = *trName && tyArgsMatchRigid(st, &(*ab).ts, wantedArgs) {
-                            return true;
+                        } else if (*ab).n = *trName {
+                            if tyArgsMatchRigid(st, &(*ab).ts, wantedArgs) { return true; };
+                            if st.hasProjections {
+                                abTs = clone((*ab).ts);
+                                abNormOk = true;
+                                let abNorm: List<Int> = [];
+                                for abi in 0..size(&abTs) {
+                                    if abNormOk && abi < size(&abTs) {
+                                        (okA, naA) = tryNormalizeInState(st, get(&abTs, abi), stack, fuel - 1);
+                                        if okA { abNorm.push(naA); } else { abNormOk = false; };
+                                    };
+                                };
+                                if abNormOk && tyArgsMatchRigid(st, &abNorm, wantedArgs) { return true; };
+                            };
                         };
                     };
                 };
@@ -4036,6 +4061,8 @@ fn typeSatisfiesTraitInState(st: &mut St, trName: &String, t: Int, wantedArgs: &
     h = headOwnerOfTy(st, r);
     if size(&h.bytes) > 0 {
         if specsSatisfyTraitInState(st, trName, &h, r, wantedArgs, false, sysReg, scopedLt, depth, stack, fuel) { return true; };
+        // Closure impls for ordinary Fn$ traits are synthesized lazily by checkBound at call/use sites.
+        if h.startsWith("$closure$") && trName.startsWith("Fn$") { return true; };
     };
     bOwner = String::fromStr("$blanket");
     return specsSatisfyTraitInState(st, trName, &bOwner, r, wantedArgs, false, sysReg, scopedLt, depth, stack, fuel);
@@ -4930,7 +4957,7 @@ fn staticRulesCheck(st: St, t: Int) -> St ~ {
     let active: List<String> = [];
     v = staticPositionsIn(&mut st, t, &mut active, 64, &mut refs);
     if st.status != StatusOk { return st; };
-    if v = 1 { return typeError(st, String::fromStr("&mut references do not support 'static lifetimes")); };
+    if v = 1 { return typeErrorStr(st, "&mut references do not support 'static lifetimes"); };
     if v = 3 { return typeError(st, staticCheckTooDeep(&st, t)); };
     for rf in &refs {
         st = checkNoInteriorMutability(st, rf);
@@ -5240,7 +5267,7 @@ fn settleLifetimeProjs(st: St) -> St ~ {
         for pe in &kept { st.pendingProjEqs.push(clone(pe)); };
     };
     if going && size(&st.pendingProjEqs) > 0 {
-        return typeError(st, String::fromStr("an associated type nests too deeply to compare"));
+        return typeErrorStr(st, "an associated type nests too deeply to compare");
     };
     return st;
 };
@@ -6024,4 +6051,84 @@ fn indexOfByteIn(text: &String, b: Int) -> Int ~ {
 // What a contract, a validation statement or a define that forwards the pack is told
 fn forwardInProofText(pack: &String) -> String ~ {
     return catStrings(catSStr(catStrS("forwarding ", pack), " in a contract or a validation statement is not supported yet: a contract uses size("), catStrings(catSStr(pack, ") and get("), catSStr(pack, ", i)")));
+};
+
+// Canonical structural key for a minted Fn$ trait (node-ID independent, alpha-normalized over trait params).
+fn pushCanonNameList(xs: &List<String>, out: &mut String) -> Int writes(out) ~ {
+    d0 = out.pushStrView("[");
+    for x in xs { d1 = pushIntDigits(out, size(&x.bytes)); d2 = out.pushStrView(":"); d3 = out.pushStr(x); d4 = out.pushStrView(","); };
+    d5 = out.pushStrView("]");
+    return 0;
+};
+fn pushCanonFnType(t: Type, params: &List<String>, out: &mut String) -> Int writes(out) ~ {
+    toks = typeToTokens(&t);
+    i = 0;
+    while i < size(&toks) [{ affirm i >= 0; affirm i <= size(toks); }] shrinks size(toks) - i {
+        tok = get(&toks, i);
+        if !tok.quoted && tok.text.eqStr("param") && i + 1 < size(&toks) {
+            tok1 = get(&toks, i + 1);
+            pname = &tok1.text;
+            at = indexIn(params, pname);
+            d0 = out.pushStrView("P");
+            if at >= 0 { d1 = pushIntDigits(out, at); } else { d1 = out.pushStr(pname); };
+            d2 = out.pushStrView(" ");
+            if i + 2 < size(&toks) {
+                kp = paramKindAt(&toks, i + 2);
+                if kp.out is Option::Some { i = kp.pos; } else { i = i + 2; };
+            } else { i = i + 2; };
+        } else {
+            if tok.quoted { d0 = out.pushStrView("Q:"); } else { d0 = out.pushStrView("W:"); };
+            d1 = out.pushStr(&tok.text);
+            d2 = out.pushStrView(" ");
+            i = i + 1;
+        };
+    };
+    return 0;
+};
+fn fnTraitCanonKey(nodes: &List<AstNode>, params: &List<String>, fns: &List<Int>) -> String ~ {
+    out = String::fromStr("FN(");
+    d0 = pushIntDigits(&mut out, size(params));
+    d1 = out.pushStrView("|");
+    for fid in fns {
+        fnd = nodeIn(nodes, fid);
+        if fnd is AstNode::TraitFn {
+            tf = (fnd as AstNode::TraitFn).value;
+            fnm = nameText(nodes, tf.n);
+            d2 = out.pushStr(&fnm);
+            tfPsN = namesText(nodes, tf.ps);
+            d3 = pushCanonNameList(&tfPsN, &mut out);
+            sig = signatureOf(nodes, tf.sig);
+            d4 = out.pushStrView("(");
+            tcs = codecTypesAt(nodes, sig.ts);
+            for tc in &tcs {
+                d5 = pushCanonFnType(clone(tc), params, &mut out);
+                d6 = out.pushStrView(",");
+            };
+            d7 = out.pushStrView(")->");
+            d8 = pushCanonFnType(codecTypeAt(nodes, sig.ret), params, &mut out);
+            ssN = namesText(nodes, sig.ss); d9 = pushCanonNameList(&ssN, &mut out);
+            psN = namesText(nodes, sig.ps); d10 = pushCanonNameList(&psN, &mut out);
+            wsN = namesText(nodes, sig.ws); d11 = pushCanonNameList(&wsN, &mut out);
+            fsN = namesText(nodes, sig.fs); d12 = pushCanonNameList(&fsN, &mut out);
+            d13 = out.pushStrView("IN[");
+            for iid in listItems(nodes, tf.ins) { if !pushCanonContractNode(nodes, iid, &mut out, 0) { return String::new(); }; d15 = out.pushStrView(";"); };
+            d16 = out.pushStrView("]OUT[");
+            for oid in listItems(nodes, tf.outs) { if !pushCanonContractNode(nodes, oid, &mut out, 0) { return String::new(); }; d18 = out.pushStrView(";"); };
+            d19 = out.pushStrView("];");
+        };
+    };
+    d20 = out.pushStrView(")");
+    return out;
+};
+@noinline
+fn fnTraitConflicts(st: &St, name: &String, impNodes: &List<AstNode>, impParams: &List<String>, impFns: &List<Int>) -> Bool ~ {
+    exFi = st.traitFns.lookupIndex(name);
+    if exFi < 0 { return false; };
+    exFns = clone(*st.traitFns.valueRefAt(exFi));
+    exTi = st.traitParams.lookupIndex(name);
+    exParams = if exTi >= 0 { clone(*st.traitParams.valueRefAt(exTi)) } else { [] };
+    k1 = fnTraitCanonKey(&st.nodes, &exParams, &exFns);
+    k2 = fnTraitCanonKey(impNodes, impParams, impFns);
+    if size(&k1.bytes) = 0 || size(&k2.bytes) = 0 { return true; };
+    return k1 != k2;
 };

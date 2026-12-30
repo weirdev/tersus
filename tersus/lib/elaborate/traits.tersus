@@ -143,8 +143,9 @@ import elaborate::records {
     codecLifetime,
     codecLifetimeAt
 };
-import elaborate::refs { fromsOfStr, putRefResult };
+import elaborate::refs { fromsOfStr, putRefResult , putRefResultIn };
 import elaborate::state {
+    fnTraitConflicts,
     StrPair,
     TyKind,
     TraitLookup,
@@ -1529,13 +1530,40 @@ fn checkTrait(st: St, name: String, params: List<String>, supers: List<TraitSupe
     };
     if fnKind is Option::Some { st.defState.fnTraitKinds.insert(clone(name), (fnKind as Option::Some).value); };
     if !(fnKind is Option::None) && HashSet::contains(&st.traits, &name) {
-        tpIdx = st.traitParams.lookupIndex(&name);
-        tpLen = if tpIdx >= 0 { size(st.traitParams.valueRefAt(tpIdx)) } else { 0 };
-        if tpLen = size(params) {
-            st.outs = [];
-            st.te = TE { node: 0 - 1, types: [] };
-            return st;
+        if fnTraitConflicts(&st, &name, &st.nodes, &params, &fns) {
+            return typeErrorStrS(st, "conflicting Fn trait definition for ", name);
         };
+        if HashSet::contains(&st.predeclared, &name) {
+            st.predeclared.remove(&name);
+            savedPreLts = clone(st.lifetimeScope);
+            savedPreTys = clone(st.typeScope);
+            selfNmP = String::fromStr("Self");
+            if indexIn(&st.typeScope, &selfNmP) < 0 { st.typeScope.push(selfNmP); };
+            for tpLtP in &params {
+                if isLifetimeParamName(tpLtP) {
+                    if indexIn(&st.lifetimeScope, tpLtP) < 0 { st.lifetimeScope.push(clone(tpLtP)); };
+                } else if indexIn(&st.typeScope, tpLtP) < 0 {
+                    st.typeScope.push(clone(tpLtP));
+                };
+            };
+            for fidP in &fns {
+                tfP = traitFnOf(&st, fidP);
+                tfKeyP = cat3S(name, "::", nameText(&st.nodes, tfP.n));
+                if refResultIndex(&st, &tfKeyP) < 0 {
+                    fsP = fnSigOf(&mut st, tfP.ps, tfP.sig);
+                    if st.status != 0 { st.lifetimeScope = savedPreLts; st.typeScope = savedPreTys; return st; };
+                    st = refResultFrom(st, &tfKeyP, &fsP.params, &fsP.ptys, fsP.rty, &fsP.froms);
+                    if st.status != 0 { st.lifetimeScope = savedPreLts; st.typeScope = savedPreTys; return st; };
+                    frP = takeNames(&mut st);
+                    if size(&frP) > 0 { dPrP = putRefResultIn(&mut st, tfKeyP, fsP.params, frP); };
+                };
+            };
+            st.lifetimeScope = savedPreLts;
+            st.typeScope = savedPreTys;
+        };
+        st.outs = [];
+        st.te = TE { node: 0 - 1, types: [] };
+        return st;
     };
     wasPredeclared = HashSet::contains(&st.predeclared, &name);
     if wasPredeclared { st.predeclared.remove(&name); };
@@ -1745,7 +1773,7 @@ fn checkTrait(st: St, name: String, params: List<String>, supers: List<TraitSupe
     if fnKind is Option::Some { st.defState.fnTraitKinds.insert(clone(name), (fnKind as Option::Some).value); };
     i = 0;
     while i < size(refNames) && i < size(refParams) && i < size(refFroms) [{ affirm i >= 0; }] ~ {
-        st = putRefResult(st, clone(get(refNames, i)), clone(get(refParams, i)), clone(get(refFroms, i)));
+        dInV = putRefResultIn(&mut st, clone(get(refNames, i)), clone(get(refParams, i)), clone(get(refFroms, i)));
         i = i + 1;
     };
     for fiStub in 0..size(&stubFns) {
@@ -1889,7 +1917,7 @@ fn traitDefaultTemplate(st: St, tname: &String, tparams: &List<String>, f: Int, 
     st.defState.fnMethodName.insert(clone(dname), clone(fname));
     st.defState.fnTraitName.insert(clone(dname), clone(tname));
     st.defState.fnTargetName.insert(clone(dname), cat3S(tname, "::", fname));
-    if size(&tmFroms) > 0 { st = putRefResult(st, clone(dname), clone(defFs.params), tmFroms); };
+    if size(&tmFroms) > 0 { dInV = putRefResultIn(&mut st, clone(dname), clone(defFs.params), tmFroms); };
     return st;
 };
 
@@ -3294,7 +3322,7 @@ fn declareTemplate(st: St, name: String, bounds: List<BoundInfo>, tm: Template) 
     if size(&tmInsOutD.ltReqs) > 0 { st.fnLtRequires.insert(clone(name), tmInsOutD.ltReqs); };
     if size(&tmInsOutD.tyReqs) > 0 { st.fnTyRequires.insert(clone(name), tmInsOutD.tyReqs); };
     // (what a reference it returns is from, which a call of it reads by its name)
-    if size(tm.from) > 0 { st = putRefResult(st, clone(name), clone(tm.params), clone(tm.from)); };
+    if size(tm.from) > 0 { dInV = putRefResultIn(&mut st, clone(name), clone(tm.params), clone(tm.from)); };
     st.templates.insert(clone(name), tm);
     st.defQueue.push(name);
     return st;
@@ -4161,6 +4189,11 @@ fn boundAsImpl(st: St, p: &String, pty: Int, tname: &String, args: &List<Int>) -
         for a in args { ownerAndArgs.push(a); };
         boundSizes = quantSlotsIn(&st, &ownerAndArgs);
         for z in &fs.sizes { boundSizes.push(clone(z)); };
+        traitKeyPre = cat3S(tname, "::", fname);
+        if !isAsyncB && size(&boundFroms) = 0 {
+            traitFromPre = fromsOfStr(&st, traitKeyPre.asStr());
+            if traitFromPre.ok && size(&traitFromPre.froms) > 0 { boundFroms = clone(traitFromPre.froms); };
+        };
         boundSig = FnSig { params: clone(fs.params), ptys: ptys, rty: boundRetTy, sizes: boundSizes, types: clone(fs.types), writes: boundWrites, froms: clone(boundFroms) };
         st = fnTypeOf(st, &boundSig);
         fty = st.ty;
@@ -4179,15 +4212,14 @@ fn boundAsImpl(st: St, p: &String, pty: Int, tname: &String, args: &List<Int>) -
             st.boundMethodWhere.insert(clone(bname), BoundMethodWhere { whNode: tf.wh, tname: clone(tname), selfTy: pty, tparams: clone(params), targs: clone(args), mtypes: clone(fs.types) });
         };
         // (from what the trait's check recorded for its function: the signature read here does not carry its from)
-        traitKey = cat3S(tname, "::", fname);
         if isAsyncB {
-            if size(&boundFroms) > 0 { st = putRefResult(st, clone(bname), clone(fs.params), boundFroms); };
+            if size(&boundFroms) > 0 { dInV = putRefResultIn(&mut st, clone(bname), clone(fs.params), boundFroms); };
         } else {
-            traitFrom = fromsOfStr(&st, traitKey.asStr());
-            if traitFrom.ok { st = putRefResult(st, clone(bname), traitFrom.params, traitFrom.froms); };
+            traitFrom = fromsOfStr(&st, traitKeyPre.asStr());
+            if traitFrom.ok { dInV = putRefResultIn(&mut st, clone(bname), traitFrom.params, traitFrom.froms); };
         };
         // Link bound method to traitKey so wrapCallWithLtPreconditions resolves trait preconditions via implArgs + method vars
-        st.defState.fnTargetName.insertIfAbsentBorrowed(&bname, traitKey);
+        st.defState.fnTargetName.insertIfAbsentBorrowed(&bname, traitKeyPre);
     };
     tcIdxBa = st.traitAssocConsts.lookupIndex(tname);
     traitConstsBa = if tcIdxBa >= 0 { clone(*st.traitAssocConsts.valueRefAt(tcIdxBa)) } else { [] };
