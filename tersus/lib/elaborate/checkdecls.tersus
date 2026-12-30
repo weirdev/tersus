@@ -1,0 +1,1778 @@
+import std::core::types { Option };
+
+import data::ast::ast {
+    AstAttrArg,
+    AstAttrs,
+    AstBody,
+    AstBuiltin,
+    AstExpression,
+    AstExpressions,
+    AstField,
+    AstFields,
+    AstNode,
+    AstOptTermination,
+    AstStatement,
+    AstStatements,
+    AstTermination,
+    AstValidation,
+    AstValidations,
+    AstValue,
+    AstVariant,
+    AstVariants
+};
+import data::codec::codec {
+    catStrS,
+    catSStr,
+    isRegionParamName,
+    regionParamBase,
+    isLifetimeParamName,
+    isInterfaceParamName,
+    interfaceParamBase
+};
+import data::defs::defs { splitDefPath };
+import data::intrinsics::intrinsics { AstPrim };
+import data::meta::meta { stripLocalPrefix, isRuntimeExportOwner, isRuntimeProvidedSymbol };
+import data::patternkeys::patternkeys { flatCoverageIdentity };
+
+import elaborate::calls { bindInner, coerce, head, popScope, scopeLookup };
+import elaborate::checkfn { checkInvariant };
+import elaborate::core {
+    baseNameOf,
+    checkFieldType,
+    checkFinite,
+    ctorInfo,
+    ctorInfoRef,
+    declareTypeWith,
+    enforceFieldPrivacy,
+    ensureInstance,
+    holdsRef,
+    invariantDestructureError,
+    registerCtors,
+    fieldOf,
+    isFieldPrivate,
+    splitVariantName,
+    typeCtors
+};
+import elaborate::expr {
+    inferExpected,
+    inferExpr,
+    derefProviderCall,
+    derefTarget,
+    variantView,
+    unwrapVariantOwnerTy,
+    emitVariantBuiltinValue
+};
+import elaborate::out {
+    emitIn,
+    emitName,
+    emitNames,
+    emitStatements,
+    emitType,
+    emitVal,
+    emitCall,
+    emitVar,
+    emitPrimCall
+};
+import elaborate::records {
+    exprOf,
+    fieldCodecTypes,
+    fieldNames,
+    fromCodecs,
+    isVar,
+    listItems,
+    nameText,
+    namesText,
+    nodeIn,
+    nodeRef,
+    varName,
+    FlatArmView,
+    flatBindings,
+    patFields,
+    patternLineCol
+};
+import elaborate::refs {
+    CallView,
+    biIsCtor,
+    biPrim,
+    callViewOf,
+    declaredOrigin,
+    refsOf,
+    exprRefOrigins,
+    ownParameterSources,
+    recordAlias,
+    recordOrigins
+};
+import elaborate::state {
+    BoundInfo,
+    ProjEq,
+    TyKind,
+    CtorInfo,
+    DeclAttr,
+    cloneConstEqs,
+    cloneScopedCtors,
+    cloneScopedInsts,
+    Place,
+    St,
+    TE,
+    Ty,
+    activeContextRegion,
+    addTyIn,
+    defaultRegions,
+    dropCapabilityName,
+    enumGeneric,
+    expect,
+    expectStr,
+    fail,
+    firstLocalRegionName,
+    indexIn,
+    instanceName,
+    intText,
+    isPackTupleTy,
+    isPackTypeName,
+    isProjOwnerKey,
+    isRegion,
+    isSize,
+    isTypeName,
+    joinWith,
+    kindOf,
+    lifetimeText,
+    loadImpliedParamOutlives,
+    normalizeTy,
+    nth,
+    packTupleNodeLo,
+    packTupleVarLo,
+    pushSizeParams,
+    rParam,
+    refLifetimeOf,
+    render,
+    resolve,
+    argAt,
+    storageShape,
+    structGeneric,
+    tyAt,
+    typeError,
+    zonk,
+    newCoverageTrialMemo,
+    takeTE,
+    takeBoundsOut,
+    takeProjEqsOut,
+    takeConstEqsOut,
+    truncateSizeScope,
+    isModelSliceStruct,
+    typeErrorStr,
+    cat3S,
+    typeErrorStrS,
+    typeErrorSStr,
+    typeErrorCat
+};
+import elaborate::traits {
+    defaultDropBoundsForParams,
+    expandImpliedBound,
+    loadOutlivesFromWhere,
+    whereNodeHasConstEq,
+    wherePredsOf
+};
+
+fn stmtOf(st: &St, s: Int) -> AstStatement ~ {
+    nr = nodeRef(&st.nodes, s);
+    if nr is Option::Some {
+        node = (nr as Option::Some).value;
+        if *node is AstNode::Statement { return clone(((*node) as AstNode::Statement).value); };
+    };
+    return AstStatement::Mark { line: 0, col: 0 };
+};
+fn readAstAttrs(nodes: &List<AstNode>, attrsId: Int) -> List<DeclAttr> ~ {
+    let out: List<DeclAttr> = [];
+    cur = attrsId;
+    while cur >= 0 && cur < size(nodes) ~ {
+        cn = &get(*nodes, cur);
+        if !((*cn) is AstNode::Attrs) { return out; };
+        avList = &((*cn) as AstNode::Attrs).value;
+        if (*avList) is AstAttrs::End { return out; };
+        ac = (*avList) as AstAttrs::Cons;
+        if ac.head >= 0 && ac.head < size(nodes) {
+            nd = &get(*nodes, ac.head);
+            if (*nd) is AstNode::Attr {
+                av = &((*nd) as AstNode::Attr).value;
+                aname = nameText(nodes, (*av).n);
+                argKind = 0;
+                argText = String::new();
+                match (*av).arg {
+                    AstAttrArg::NoArg => { argKind = 0; },
+                    AstAttrArg::StrArg { v: sv } => { argKind = 1; argText = nameText(nodes, sv); },
+                    AstAttrArg::IdentArg { n: id } => { argKind = 2; argText = nameText(nodes, id); },
+                };
+                out.push(DeclAttr { name: aname, argKind: argKind, arg: argText });
+            };
+        };
+        cur = ac.tail;
+    };
+    return out;
+};
+fn attrTargetName(nodes: &List<AstNode>, s: Int) -> String ~ {
+    stmt = stmtOfNodes(nodes, s);
+    if stmt is AstStatement::AttrDef { return attrTargetName(nodes, (stmt as AstStatement::AttrDef).s); };
+    if stmt is AstStatement::WhereDef { return attrTargetName(nodes, (stmt as AstStatement::WhereDef).s); };
+    if stmt is AstStatement::BoundedDef { return attrTargetName(nodes, (stmt as AstStatement::BoundedDef).s); };
+    if stmt is AstStatement::StructDef { return nameText(nodes, (stmt as AstStatement::StructDef).n); };
+    if stmt is AstStatement::EnumDef { return nameText(nodes, (stmt as AstStatement::EnumDef).n); };
+    if stmt is AstStatement::GenericEnumDef { return nameText(nodes, (stmt as AstStatement::GenericEnumDef).n); };
+    if stmt is AstStatement::TraitDef { return nameText(nodes, (stmt as AstStatement::TraitDef).n); };
+    if stmt is AstStatement::Assign { return nameText(nodes, (stmt as AstStatement::Assign).n); };
+    if stmt is AstStatement::AxiomDef { return nameText(nodes, (stmt as AstStatement::AxiomDef).n); };
+    if stmt is AstStatement::ProofDef { return nameText(nodes, (stmt as AstStatement::ProofDef).n); };
+    if stmt is AstStatement::PredDef { return nameText(nodes, (stmt as AstStatement::PredDef).n); };
+    return String::new();
+};
+fn stmtOfNodes(nodes: &List<AstNode>, s: Int) -> AstStatement ~ {
+    node = nodeIn(nodes, s);
+    if node is AstNode::Statement { return clone((node as AstNode::Statement).value); };
+    return AstStatement::Mark { line: 0, col: 0 };
+};
+fn recordDeclAttrs(st: St, attrsNode: Int, targetName: &String) -> St ~ {
+    if size(targetName.bytes) = 0 { return st; };
+    parsed = readAstAttrs(&st.nodes, attrsNode);
+    if size(&parsed) = 0 { return st; };
+    if toInt(get(&targetName.bytes, 0)) = 60 {
+        for a in &parsed {
+            if a.name.eqStr("lang") { return typeErrorStr(st, "@lang cannot be applied to an impl method"); };
+            if a.name.eqStr("sharedMutable") { return typeErrorStr(st, "@sharedMutable can only be applied to a struct or enum"); };
+        };
+    };
+    hasRuntimeProvided = false;
+    hasNamedExport = false;
+    hasRuntimeSymExport = false;
+    for a in &parsed {
+        if a.name.eqStr("export") {
+            if a.argKind = 2 || (a.argKind = 1 && size(&a.arg.bytes) = 0) {
+                return typeErrorStr(st, "@export takes either no argument or a non-empty string symbol name");
+            };
+            if a.argKind = 1 && size(&a.arg.bytes) > 0 {
+                hasNamedExport = true;
+                if isRuntimeProvidedSymbol(&a.arg) { hasRuntimeSymExport = true; };
+            };
+        };
+        if a.name.eqStr("runtimeProvided") {
+            if a.argKind != 0 {
+                return typeErrorStr(st, "@runtimeProvided takes no arguments");
+            };
+            hasRuntimeProvided = true;
+        };
+    };
+    if hasRuntimeProvided || hasRuntimeSymExport {
+        path = splitDefPath(targetName, &st.defState.unitPkg, &st.defState.unitModu, String::new());
+        if !isRuntimeExportOwner(st.defState.unitTrustedStd, &st.defState.unitPkg, &st.defState.unitModu, &path.fileStem) {
+            return typeErrorStr(st, "runtime exports are reserved for std::sys::runtime");
+        };
+    };
+    if hasRuntimeProvided && !hasNamedExport {
+        return typeError(st, String::fromStr("@runtimeProvided requires a named @export(\"...\") attribute"));
+    };
+    for a in &parsed {
+        if (a.name.eqStr("$localInvariantObs") || a.name.eqStr("$atomicInvariantObs") || a.name.eqStr("$atomicInvariantPeek")) && a.argKind = 1 && size(&a.arg.bytes) > 0 {
+            st.defState.localInvObsOwner.insert(clone(targetName), clone(a.arg));
+            if a.name.eqStr("$atomicInvariantPeek") {
+                st.defState.localInvMethodRole.insert(clone(targetName), String::fromStr("atomicPeek"));
+            };
+        } else if (a.name.eqStr("$localInvariantGen") || a.name.eqStr("$atomicInvariantGen")) && a.argKind = 2 && size(&a.arg.bytes) > 0 {
+            st.defState.localInvMethodRole.insert(clone(targetName), clone(a.arg));
+        };
+    };
+    dDa = mapExtendDeclAttrs(&mut st.declAttrs, targetName, parsed);
+    return st;
+};
+fn declAttrListContains(xs: &List<DeclAttr>, attr: &DeclAttr) -> Bool ~ {
+    for ea in xs {
+        if ea.name = attr.name && ea.argKind = attr.argKind && ea.arg = attr.arg { return true; };
+    };
+    return false;
+};
+fn mapExtendDeclAttrs(m: &mut HashMap<String, List<DeclAttr>>, targetName: &String, parsed: List<DeclAttr>) -> Int writes(m) ~ {
+    daIdx = (*m).lookupIndex(targetName);
+    if daIdx >= 0 {
+        let toAdd: List<DeclAttr> = [];
+        for a in &parsed {
+            if !declAttrListContains((*m).valueRefAt(daIdx), a) && !declAttrListContains(&toAdd, a) {
+                toAdd.push(clone(a));
+            };
+        };
+        if size(&toAdd) > 0 {
+            daMut = (*m).valueMutAt(daIdx);
+            for a in &toAdd { (*daMut).push(clone(a)); };
+        };
+    } else {
+        let deduped: List<DeclAttr> = [];
+        for a in &parsed {
+            if !declAttrListContains(&deduped, a) { deduped.push(clone(a)); };
+        };
+        (*m).insert(clone(targetName), deduped);
+    };
+    return 0;
+};
+fn recordWithLocal(st: St, name: &String) -> St ~ {
+    n = size(st.withLocals);
+    if n <= 0 { return st; };
+    topIdx = n - 1;
+    cur = clone(get(&st.withLocals, topIdx));
+    cur.push(clone(name));
+    st.withLocals.set(topIdx, cur);
+    return st;
+};
+fn checkStatementLet(st: St, n: Int, e: Int) -> St ~ {
+    name = nameText(&st.nodes, n);
+    st = notSize(st, &name);
+    st = inferExpr(st, e);
+    if st.status != 0 { return st; };
+    texpr = takeTE(&mut st);
+    return bindCheckedLet(st, n, name, texpr);
+};
+fn bindCheckedLet(st: St, n: Int, name: String, texpr: TE) -> St ~ {
+    letTy = head(&texpr.types);
+    if st.hasProjections {
+        st = normalizeTy(st, letTy);
+        if st.status != 0 { return st; };
+        letTy = st.ty;
+    };
+    st = recordAlias(st, &name, letTy, texpr.node);
+    st = recordOrigins(st, &name, letTy, texpr.node);
+    if st.status != 0 { return st; };
+    st = bindInner(st, &name, letTy);
+    st = activeContextRegion(st);
+    ctxReg = st.ty;
+    st = defaultRegions(st, letTy, ctxReg);
+    st = recordWithLocal(st, &name);
+    dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::Let { n: n, e: texpr.node } });
+    p9v9 = TE { node: st.nid, types: texpr.types }; st.te = p9v9;
+    return st;
+};
+fn exprRefFreeReturn(st: St, e: Int) -> St ~ {
+    CallView { ok: cOk, head: cHeadR, args: cArgs, bi: cBi, callee: cCalleeR, field: cFieldR } = callViewOf(&st, e);
+    if !cOk { st.ok = false; return st; };
+    if biPrim(&cBi, AstPrim::Trap) { st.ok = true; return st; };
+    if !biIsCtor(&cBi) { st.ok = false; return st; };
+    for a in &cArgs {
+        st = inferExpr(st, a);
+        if st.status != 0 { st.ok = false; return st; };
+        aty = head(&st.te.types);
+        k = kindOf(st, aty);
+        if k = TyKind::Ref || k = TyKind::MutRef { st.ok = false; return st; };
+        st = holdsRef(st, aty);
+        if st.status != 0 || st.ok { st.ok = false; return st; };
+    };
+    st.ok = true;
+    return st;
+};
+fn checkStatementReturn(st: St, s: Int, e: Int) -> St ~ {
+    if st.ret >= 0 { st = inferExpected(st, String::fromStr("returned value"), st.ret, e, true); } else { st = inferExpr(st, e); };
+    if st.status != 0 { return st; };
+    inferred = takeTE(&mut st);
+    st = activeContextRegion(st);
+    ctxRegRet = st.ty;
+    st = defaultRegions(st, head(&inferred.types), ctxRegRet);
+    if size(st.activeLocals) > 0 {
+        esc = firstLocalRegionName(&st, head(&inferred.types), 0 - 1);
+        if size(esc.bytes) > 0 {
+            return typeErrorSStr(st, catStrS("a value in ", esc), " cannot be returned from the with block that opened it; clone it into another region first");
+        };
+    };
+    if st.ret >= 0 {
+        rty = st.ret;
+        texpr = clone(inferred);
+        st = coerce(st, rty, texpr);
+        if st.status != 0 { return st; };
+        texpr = takeTE(&mut st);
+        st = expectStr(st, "returned value", rty, head(&texpr.types));
+        if st.status != 0 { return st; };
+        // (a trait's stub, traitStub, returns what the call through its bound does, and is never run)
+        if size(st.resultFrom) > 0 && !HashSet::contains(&st.defState.traitStubs, &st.current) {
+            own = ownParameterSources(st, &texpr);
+            if size(own) > 0 { return typeErrorStr(st, "a reference to a by-value parameter's own storage cannot escape the function"); };
+            st = holdsRef(st, rty);
+            if st.status != 0 { return st; };
+            retHoldsRef = kindOf(st, rty) = TyKind::Ref || kindOf(st, rty) = TyKind::MutRef || st.ok;
+            if retHoldsRef {
+                allFrom = false;
+                if exprOf(&st, texpr.node) is AstExpression::Rebind {
+                    allFrom = true;
+                } else {
+                    st = exprRefOrigins(st, texpr.node);
+                    if st.status != 0 { return st; };
+                    allFrom = size(st.names) > 0;
+                    if !allFrom {
+                        st = exprRefFreeReturn(st, texpr.node);
+                        if st.status != 0 { return st; };
+                        if st.ok { allFrom = true; };
+                    };
+                    for o in &st.names { root = declaredOrigin(st, o); if indexIn(&st.resultFrom, &root) < 0 { allFrom = false; }; };
+                };
+                if !allFrom {
+                    functionName = clone(st.current);
+                    if size(functionName.bytes) = 0 { functionName = String::fromStr("function"); };
+                    return typeError(st, cat3S(catStrS("the value returned is not a reference from ", joinWith(&st.resultFrom, ", ")), ", which the signature names: return a reference to a place of one of them", catSStr(catStrS(" (in ", functionName), ")")));
+                };
+            };
+        };
+        if isPackTupleTy(&st, rty) {
+            retLo = packTupleNodeLo(&st, texpr.node);
+            if size(retLo.bytes) = 0 && isVar(&st, texpr.node) { rvn = varName(&st, texpr.node); retLo = packTupleVarLo(&st, &rvn); };
+            if size(retLo.bytes) = 0 || (!retLo.eqStr("0") && !retLo.eqStr("$empty")) {
+                if size(retLo.bytes) = 0 {
+                    return typeErrorStr(st, "returned pack tuple must come from () or a slice/spread starting at index 0");
+                };
+                return typeErrorStrS(st, "returned pack tuple starts at index ", catSStr(retLo, " instead of 0"));
+            };
+        };
+        dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::Return { e: texpr.node } });
+        p9v10 = TE { node: st.nid, types: texpr.types }; st.te = p9v10;
+        return st;
+    };
+    t = head(&inferred.types);
+    k = kindOf(st, t);
+    if k = TyKind::Ref || k = TyKind::MutRef { return fail(st, String::fromStr("Type error: the program cannot return a reference: a reference is from a place in the program, and no place outlives it")); };
+    if st.programReturn < 0 { st.programReturn = t; } else { st = expect(st, String::fromStr("returned value of the program"), st.programReturn, t); };
+    if st.status != 0 { return st; };
+    dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::Return { e: inferred.node } });
+    p9v11 = TE { node: st.nid, types: inferred.types }; st.te = p9v11;
+    return st;
+};
+fn rewriteFieldsWithNormalizedTypes(st: St, fs: Int, fieldTys: &List<Int>) -> St ~ {
+    items = listItems(&st.nodes, fs);
+    if size(&items) != size(fieldTys) { st.nid = fs; return st; };
+    let newIds: List<Int> = [];
+    i = 0;
+    while i < size(&items) && i < size(fieldTys) [{ affirm i >= 0; }] ~ {
+        fnod = nodeIn(&st.nodes, get(&items, i));
+        if fnod is AstNode::Field {
+            fv = (fnod as AstNode::Field).value;
+            dP4v20 = emitType(&mut st, get(fieldTys, i));
+            if st.status != 0 { return st; };
+            ndEm9 = AstNode::Field { value: AstField { n: fv.n, ty: st.nid, isPub: fv.isPub } }; dEm9 = emitIn(&mut st, ndEm9);
+            newIds.push(st.nid);
+        } else {
+            newIds.push(get(&items, i));
+        };
+        i = i + 1;
+    };
+    dEm9 = emitIn(&mut st, AstNode::Fields { value: AstFields::End });
+    tail = st.nid;
+    j = size(&newIds) - 1;
+    while j >= 0 [{ affirm j < size(newIds); }] shrinks j + 1 {
+        dEm9 = emitIn(&mut st, AstNode::Fields { value: AstFields::Cons { head: get(&newIds, j), tail: tail } });
+        tail = st.nid;
+        j = j - 1;
+    };
+    st.nid = tail;
+    return st;
+};
+fn rewriteVariantsWithNormalizedTypes(st: St, vs: Int, variantFieldTypes: &List<List<Int>>) -> St ~ {
+    items = listItems(&st.nodes, vs);
+    if size(&items) != size(variantFieldTypes) { st.nid = vs; return st; };
+    let newIds: List<Int> = [];
+    i = 0;
+    while i < size(&items) && i < size(variantFieldTypes) [{ affirm i >= 0; }] ~ {
+        vnod = nodeIn(&st.nodes, get(&items, i));
+        if vnod is AstNode::Variant {
+            vv = (vnod as AstNode::Variant).value;
+            st = rewriteFieldsWithNormalizedTypes(st, vv.fs, &get(variantFieldTypes, i));
+            if st.status != 0 { return st; };
+            ndEm9 = AstNode::Variant { value: AstVariant { n: vv.n, fs: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
+            newIds.push(st.nid);
+        } else {
+            newIds.push(get(&items, i));
+        };
+        i = i + 1;
+    };
+    dEm9 = emitIn(&mut st, AstNode::Variants { value: AstVariants::End });
+    tail = st.nid;
+    j = size(&newIds) - 1;
+    while j >= 0 [{ affirm j < size(newIds); }] shrinks j + 1 {
+        dEm9 = emitIn(&mut st, AstNode::Variants { value: AstVariants::Cons { head: get(&newIds, j), tail: tail } });
+        tail = st.nid;
+        j = j - 1;
+    };
+    st.nid = tail;
+    return st;
+};
+fn checkGenericStructInvariant(st: St, params: &List<String>, fieldNamesList: &List<String>, fieldTys: &List<Int>, invBounds: &List<BoundInfo>, invProjEqs: &List<ProjEq>, whereNode: Int, vs: Int) -> St ~ {
+    if size(listItems(&st.nodes, vs)) = 0 { st.nid = vs; return st; };
+    sizes = [];
+    types = [];
+    regions = [];
+    lifetimes = [];
+    for p in params {
+        if isTypeName(p) || isInterfaceParamName(p) { types.push(clone(p)); }
+        else if isRegionParamName(p) { regions.push(regionParamBase(p)); }
+        else if isLifetimeParamName(p) { lifetimes.push(clone(p)); }
+        else { sizes.push(clone(p)); };
+    };
+    outerSizes = clone(st.sizeScope);
+    outerTypes = clone(st.typeScope);
+    outerRegions = clone(st.regionScope);
+    outerLifetimes = clone(st.lifetimeScope);
+    outerLtOut = clone(st.lifetimeOutlives);
+    outerTyOut = clone(st.typeOutlives);
+    outerDefChk = st.defChecking;
+    outerAB = clone(st.activeBounds);
+    outerPE = clone(st.projEqs);
+    outerCE = cloneConstEqs(&st.constEqs);
+    outerEqScope = st.eqScopeId;
+    hasInvBounds = size(invBounds) > 0;
+    outerScopedCtors = if hasInvBounds { cloneScopedCtors(&st.scopedCtors) } else { HashMap::new() };
+    outerScopedInsts = if hasInvBounds { cloneScopedInsts(&st.scopedInsts) } else { HashSet::new() };
+    savedImpls = if hasInvBounds { clone(st.impls) } else { HashSet::new() };
+    savedImplArgs = if hasInvBounds { clone(st.implArgs) } else { HashMap::new() };
+    savedImplSpecs = if hasInvBounds { clone(st.implSpecs) } else { HashMap::new() };
+    savedAssoc = if hasInvBounds { clone(st.assoc) } else { HashMap::new() };
+    savedFns = if hasInvBounds { clone(st.fns) } else { HashMap::new() };
+    savedGhostFns = if hasInvBounds { clone(st.ghostFns) } else { HashSet::new() };
+    savedBMW = if hasInvBounds { clone(st.boundMethodWhere) } else { HashMap::new() };
+    savedRefNames = if hasInvBounds { clone(st.refResultNames) } else { [] };
+    savedRefParams = if hasInvBounds { clone(st.refResultParams) } else { [] };
+    savedRefFroms = if hasInvBounds { clone(st.refResultFroms) } else { [] };
+    st.sizeScope = sizes; st.typeScope = types; st.regionScope = regions; st.lifetimeScope = lifetimes;
+    if whereNode >= 0 { st = loadOutlivesFromWhere(st, whereNode); };
+    if hasInvBounds {
+        st.activeBounds = clone(invBounds);
+        st.projEqs = clone(invProjEqs);
+        if whereNode >= 0 && whereNodeHasConstEq(&st.nodes, whereNode) {
+            st = wherePredsOf(st, whereNode);
+            if st.status = 0 { dIb = takeBoundsOut(&mut st); dIp = takeProjEqsOut(&mut st); st.constEqs = takeConstEqsOut(&mut st); }
+            else { st.status = 0; st.msg = String::new(); };
+        };
+        nextInvEqScope = if size(&st.projEqs) > 0 || size(&st.constEqs) > 0 { st.eqScopeId +| 1 } else { st.eqScopeId };
+        st.eqScopeId = nextInvEqScope;
+        st.defChecking = true;
+        let invVis: HashSet<String> = HashSet::new();
+        for ab in clone(invBounds) {
+            if !isProjOwnerKey(&ab.p) && !isPackTypeName(&ab.p) {
+                dAt9 = addTyIn(&mut st, Ty { kind: TyKind::Param, name: clone(ab.p), args: [], n: 0, flag: false, sizes: [], types: [] });
+                st = expandImpliedBound(st, &ab.p, st.ty, &ab.n, &ab.ts, &mut invVis, 16);
+            };
+        };
+    };
+    st = checkInvariant(st, fieldNamesList, fieldTys, vs);
+    if hasInvBounds {
+        st.activeBounds = outerAB; st.projEqs = outerPE; st.constEqs = outerCE;
+        st.eqScopeId = outerEqScope; st.scopedCtors = outerScopedCtors; st.scopedInsts = outerScopedInsts;
+        st.defChecking = outerDefChk; st.impls = savedImpls; st.implArgs = savedImplArgs; st.implSpecs = savedImplSpecs; st.assoc = savedAssoc; st.fns = savedFns;
+        st.ghostFns = savedGhostFns; st.boundMethodWhere = savedBMW; st.refResultNames = savedRefNames; st.refResultParams = savedRefParams; st.refResultFroms = savedRefFroms;
+    };
+    st.sizeScope = outerSizes; st.typeScope = outerTypes; st.regionScope = outerRegions;
+    st.lifetimeScope = outerLifetimes; st.lifetimeOutlives = outerLtOut; st.typeOutlives = outerTyOut;
+    return st;
+};
+fn finishDeferredStructInv(st: St, s: Int) -> St ~ {
+    stmt = stmtOf(st, s);
+    if stmt is AstStatement::AttrDef {
+        ad = stmt as AstStatement::AttrDef;
+        st = finishDeferredStructInv(st, ad.s);
+        if st.status != 0 || st.nid = ad.s { st.nid = s; return st; };
+        innerNid = st.nid;
+        dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::AttrDef { attrs: ad.attrs, s: innerNid } });
+        return st;
+    };
+    if stmt is AstStatement::StructDef {
+        sd = stmt as AstStatement::StructDef;
+        if size(listItems(&st.nodes, sd.vs)) > 0 {
+            name = nameText(&st.nodes, sd.n);
+            gIdx = st.generics.lookupIndex(&name);
+            if gIdx >= 0 {
+                g = clone(*st.generics.valueRefAt(gIdx));
+                if size(&g.params) > 0 && size(&g.bounds) > 0 {
+                    st = checkGenericStructInvariant(st, &g.params, &g.names, &g.types, &g.bounds, &g.projEqs, g.whereNode, sd.vs);
+                    if st.status != 0 { return st; };
+                    newVs = st.nid;
+                    dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::StructDef { n: sd.n, ps: sd.ps, fs: sd.fs, vs: newVs } });
+                    return st;
+                };
+            };
+        };
+    };
+    st.nid = s;
+    return st;
+};
+fn checkStatementStructDef(st: St, top: Bool, n: Int, ps: Int, fs: Int, vs: Int) -> St ~ {
+    name = nameText(&st.nodes, n);
+    params = namesText(&st.nodes, ps);
+    outerDefReg = st.currentRegion;
+    if HashSet::contains(&st.implicitRegions, &name) {
+        hasReg = false;
+        for p in &params { if isRegionParamName(p) { hasReg = true; }; };
+        if !hasReg { params.push(String::fromStr("@$r")); };
+        st = rParam(st, String::fromStr("$r"));
+        p9v13 = st.ty; st.currentRegion = p9v13;
+    };
+    outerDefSizeLen = pushSizeParams(&mut st, &params);
+    fieldNamesList = fieldNames(&st.nodes, fs);
+    tycs = fieldCodecTypes(&st.nodes, fs);
+    fieldTys = fromCodecs(&mut st, &tycs);
+    st.currentRegion = outerDefReg; dTrDef = truncateSizeScope(&mut st, outerDefSizeLen);
+    outFs = fs;
+    if size(params) > 0 {
+        st = declareGeneric(st, &name, &params, &fieldNamesList, &fieldTys);
+        if st.status != 0 { return st; };
+        if st.hasProjections {
+            st = rewriteFieldsWithNormalizedTypes(st, fs, &fieldTys);
+            if st.status != 0 { return st; };
+            outFs = st.nid;
+        };
+        if top && size(&st.activeBounds) > 0 && size(listItems(&st.nodes, vs)) > 0 {
+            st.nid = vs;
+        } else {
+            invBs = clone(st.activeBounds);
+            invPEs = clone(st.projEqs);
+            st = checkGenericStructInvariant(st, &params, &fieldNamesList, &fieldTys, &invBs, &invPEs, 0 - 1, vs);
+        };
+    } else {
+        if st.hasProjections {
+            st = rewriteFieldsWithNormalizedTypes(st, fs, &fieldTys);
+            if st.status != 0 { return st; };
+            outFs = st.nid;
+        };
+        st = declareTypeWith(st, &name, [clone(name)]);
+        for t in &fieldTys { st = checkFieldType(st, t); };
+        ctorNames = [clone(name)];
+        ctorFieldNames = [clone(fieldNamesList)];
+        ctorFieldTypes = [clone(fieldTys)];
+        st = registerCtors(st, &name, &ctorNames, &ctorFieldNames, &ctorFieldTypes);
+        variantTypes = [clone(fieldTys)];
+        st = checkFinite(st, &name, &variantTypes);
+        st = checkInvariant(st, &fieldNamesList, &fieldTys, vs);
+    };
+    if st.status != 0 { return st; };
+    vsOut = st.nid;
+    psOut = ps;
+    fsOut = outFs;
+    if HashSet::contains(&st.implicitRegions, &name) {
+        dP4v21 = emitNames(&mut st, &params);
+        psOut = st.nid;
+        st = rewriteFieldsWithNormalizedTypes(st, outFs, &fieldTys);
+        if st.status != 0 { return st; };
+        fsOut = st.nid;
+    };
+    dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::StructDef { n: n, ps: psOut, fs: fsOut, vs: vsOut } });
+    p9v14 = TE { node: st.nid, types: [] }; st.te = p9v14;
+    return st;
+};
+fn checkStatementEnumDef(st: St, s: Int, n: Int, vs: Int) -> St ~ {
+    name = nameText(&st.nodes, n);
+    if HashSet::contains(&st.implicitRegions, &name) {
+        outerDefReg = st.currentRegion;
+        st = rParam(st, String::fromStr("$r"));
+        p9v15 = st.ty; st.currentRegion = p9v15;
+        variantNames = [];
+        variantFieldNames = [];
+        variantFieldTypes = [];
+        for v in listItems(&st.nodes, vs) {
+            vn = nodeIn(&st.nodes, v);
+            if vn is AstNode::Variant {
+                variant = (vn as AstNode::Variant).value;
+                variantNames.push(nameText(&st.nodes, variant.n));
+                variantFieldNames.push(fieldNames(&st.nodes, variant.fs));
+                tycs = fieldCodecTypes(&st.nodes, variant.fs);
+                variantFieldTypes.push(fromCodecs(&mut st, &tycs));
+            };
+        };
+        st.currentRegion = outerDefReg;
+        implParams = [String::fromStr("@$r")];
+        st = declareGenericEnum(st, &name, &implParams, &variantNames, &variantFieldNames, &variantFieldTypes);
+        if st.status != 0 { return st; };
+        dP4v22 = emitNames(&mut st, &implParams);
+        psOut = st.nid;
+        st = rewriteVariantsWithNormalizedTypes(st, vs, &variantFieldTypes);
+        vsOutE = st.nid;
+        dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::GenericEnumDef { n: n, ps: psOut, vs: vsOutE } });
+        p9v16 = TE { node: st.nid, types: [] }; st.te = p9v16;
+        return st;
+    };
+    variantNames = [];
+    variantFieldNames = [];
+    variantFieldTypes = [];
+    for v in listItems(&st.nodes, vs) {
+        vn = nodeIn(&st.nodes, v);
+        if vn is AstNode::Variant {
+            variant = (vn as AstNode::Variant).value;
+            variantNames.push(nameText(&st.nodes, variant.n));
+            variantFieldNames.push(fieldNames(&st.nodes, variant.fs));
+            tycs = fieldCodecTypes(&st.nodes, variant.fs);
+            variantFieldTypes.push(fromCodecs(&mut st, &tycs));
+        };
+    };
+    st = declareTypeWith(st, &name, clone(variantNames));
+    for tys in &variantFieldTypes { for t in tys { st = checkFieldType(st, t); }; };
+    st = registerCtors(st, &name, &variantNames, &variantFieldNames, &variantFieldTypes);
+    st = checkFinite(st, &name, &variantFieldTypes);
+    if st.status != 0 { return st; };
+    st.nid = s; stu31 = TE { node: s, types: [] }; st.te = stu31;
+    return st;
+};
+fn checkStatementGenericEnumDef(st: St, s: Int, n: Int, ps: Int, vs: Int) -> St ~ {
+    name = nameText(&st.nodes, n);
+    params = namesText(&st.nodes, ps);
+    outerDefReg = st.currentRegion;
+    if HashSet::contains(&st.implicitRegions, &name) {
+        hasReg = false;
+        for p in &params { if isRegionParamName(p) { hasReg = true; }; };
+        if !hasReg { params.push(String::fromStr("@$r")); };
+        st = rParam(st, String::fromStr("$r"));
+        p9v17 = st.ty; st.currentRegion = p9v17;
+    };
+    outerDefESizeLen = pushSizeParams(&mut st, &params);
+    variantNames = [];
+    variantFieldNames = [];
+    variantFieldTypes = [];
+    for v in listItems(&st.nodes, vs) {
+        vn = nodeIn(&st.nodes, v);
+        if vn is AstNode::Variant {
+            variant = (vn as AstNode::Variant).value;
+            variantNames.push(nameText(&st.nodes, variant.n));
+            variantFieldNames.push(fieldNames(&st.nodes, variant.fs));
+            tycs = fieldCodecTypes(&st.nodes, variant.fs);
+            variantFieldTypes.push(fromCodecs(&mut st, &tycs));
+        };
+    };
+    st.currentRegion = outerDefReg; dTrDefE = truncateSizeScope(&mut st, outerDefESizeLen);
+    st = declareGenericEnum(st, &name, &params, &variantNames, &variantFieldNames, &variantFieldTypes);
+    if st.status != 0 { return st; };
+    if st.hasProjections || HashSet::contains(&st.implicitRegions, &name) {
+        psOutGE = ps;
+        if HashSet::contains(&st.implicitRegions, &name) {
+            dP4v23 = emitNames(&mut st, &params);
+            psOutGE = st.nid;
+        };
+        st = rewriteVariantsWithNormalizedTypes(st, vs, &variantFieldTypes);
+        if st.status != 0 { return st; };
+        ndEm9 = AstNode::Statement { value: AstStatement::GenericEnumDef { n: n, ps: psOutGE, vs: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
+        p9v18 = TE { node: st.nid, types: [] }; st.te = p9v18;
+        return st;
+    };
+    st.nid = s; stu32 = TE { node: s, types: [] }; st.te = stu32;
+    return st;
+};
+struct FlatSubject {
+    pub name: String, pub ty: Int, pub lets: List<Int>, pub types: List<Int>
+};
+impl Clone for FlatSubject { };
+struct FlatSubjectResult { pub state: St, pub subject: FlatSubject };
+
+fn freshMatchName(st: St) -> St ~ {
+    name = catSStr(catStrS("$local ", intText(st.next)), " $match");
+    st.next = st.next +| 1;
+    dP4v26 = emitName(&mut st, name);
+    return st;
+};
+fn prepareFlatSubject(st: St, initializer: Int) -> FlatSubjectResult ~ {
+    st = freshMatchName(st);
+    n = st.nid;
+    name = nameText(&st.nodes, n);
+    ty = -1;
+    if isVar(&st, initializer) {
+        original = varName(&st, initializer);
+        ty = resolve(&st, scopeLookup(&st, &original));
+    };
+    if kindOf(&st, ty) = TyKind::MutRef {
+        // Keep a reborrow of the original holder, not a move of its permission.
+        st = variantView(st, TE { node: initializer, types: [ty] });
+        if st.status = 0 {
+            view = takeTE(&mut st);
+            st = bindCheckedLet(st, n, clone(name), view);
+        };
+    } else {
+        st = checkStatementLet(st, n, initializer);
+    };
+    if st.status != 0 { return FlatSubjectResult { state: st, subject: FlatSubject { name: name, ty: -1, lets: [], types: [] } }; };
+    bound = takeTE(&mut st);
+    if isVar(&st, initializer) {
+        origRO = varName(&st, initializer);
+        if indexIn(&st.readOnly, &origRO) >= 0 {
+            st.aliasNames.push(clone(name));
+            st.aliasPlaces.push(Place { ok: true, root: origRO, steps: [] });
+        };
+    };
+    t = scopeLookup(&st, &name);
+    return FlatSubjectResult { state: st, subject: FlatSubject { name: name, ty: t, lets: [bound.node], types: bound.types } };
+};
+
+fn saveFlatView(st: St, subject: FlatSubject, actual: TE) -> FlatSubjectResult ~ {
+    st = freshMatchName(st);
+    id = st.nid;
+    name = nameText(&st.nodes, id);
+    st = bindCheckedLet(st, id, clone(name), actual);
+    if st.status != 0 { return FlatSubjectResult { state: st, subject: subject }; };
+    subject.lets.push(st.te.node);
+    for ty in &st.te.types { subject.types.push(ty); };
+    subject.ty = scopeLookup(&st, &name);
+    subject.name = name;
+    return FlatSubjectResult { state: st, subject: subject };
+};
+fn stabilizeFlatSubject(st: St, subject: FlatSubject) -> FlatSubjectResult ~ {
+    rounds = 0;
+    while rounds < 32 ~ {
+        dP4v27 = emitVar(&mut st, clone(subject.name));
+        recv = st.nid;
+        st = variantView(st, TE { node: recv, types: [subject.ty] });
+        if st.status != 0 { return FlatSubjectResult { state: st, subject: subject }; };
+        view = takeTE(&mut st);
+        if view.node != recv {
+            result = saveFlatView(st, subject, view);
+            st = result.state;
+            subject = result.subject;
+            if st.status != 0 { return FlatSubjectResult { state: st, subject: subject }; };
+            dP4v28 = emitVar(&mut st, clone(subject.name));
+            recv = st.nid;
+        };
+        t = resolve(&st, subject.ty);
+        recvTE = TE { node: recv, types: [t] };
+        if kindOf(&st, t) = TyKind::Ref || kindOf(&st, t) = TyKind::MutRef {
+            referent = resolve(&st, argAt(&st, t, 0));
+            dP4v29 = emitPrimCall(&mut st, AstPrim::DerefOf, [recv]);
+            recvTE = TE { node: st.nid, types: [referent, t] };
+        };
+        st = derefProviderCall(st, recvTE);
+        if st.status != 0 || !st.ok { return FlatSubjectResult { state: st, subject: subject }; };
+        actual = takeTE(&mut st);
+        result = saveFlatView(st, subject, actual);
+        st = result.state;
+        subject = result.subject;
+        if st.status != 0 { return FlatSubjectResult { state: st, subject: subject }; };
+        rounds = rounds + 1;
+    };
+    return FlatSubjectResult { state: typeErrorStr(st, "too many Deref steps in pattern"), subject: subject };
+};
+
+fn flatSubjectType(st: St, rawTy: Int) -> St ~ {
+    st = normalizeTy(st, rawTy);
+    if st.status != 0 { return st; };
+    t = unwrapVariantOwnerTy(&st, st.ty);
+    ty = tyAt(&st, t);
+    if ty.kind = TyKind::Variant {
+        crF = ctorInfoRef(&st, &ty.name);
+        if crF is Option::Some {
+            ciF = (crF as Option::Some).value;
+            if (*ciF).ownerTy >= 0 { st.ty = (*ciF).ownerTy; return st; };
+            ownF = clone((*ciF).owner);
+            return namedTy(st, ownF, []);
+        };
+        st = ctorInfo(st, &ty.name);
+        if st.status != 0 { return st; };
+        if st.ctor.ownerTy >= 0 { st.ty = st.ctor.ownerTy; return st; };
+        return namedTy(st, clone(st.ctor.owner), []);
+    };
+    st.ty = t;
+    return st;
+};
+struct FlatHeadView { pub ok: Bool, pub ctor: Int, pub bindings: Int, pub isPatCtor: Bool, pub line: Int, pub col: Int };
+fn flatHeadOf(nodes: &List<AstNode>, patId: Int) -> FlatHeadView ~ {
+    nd = nodeIn(nodes, patId);
+    if nd is AstNode::FlatPattern {
+        p = nd as AstNode::FlatPattern;
+        return FlatHeadView { ok: true, ctor: p.ctor, bindings: p.bindings, isPatCtor: false, line: p.line, col: p.col };
+    };
+    if nd is AstNode::PatCtor {
+        p = nd as AstNode::PatCtor;
+        return FlatHeadView { ok: true, ctor: p.ctor, bindings: p.fields, isPatCtor: true, line: p.line, col: p.col };
+    };
+    return FlatHeadView { ok: false, ctor: -1, bindings: -1, isPatCtor: false, line: 0, col: 0 };
+};
+fn flatTaglessSubjectType(st: St, rawTy: Int, patId: Int) -> St ~ {
+    h = flatHeadOf(&st.nodes, patId);
+    if !h.ok { return fail(st, String::fromStr("malformed flat pattern")); };
+    spelling = nameText(&st.nodes, h.ctor);
+    parts = splitVariantName(&spelling);
+    owner = if size(&parts) = 2 { firstText(&parts) } else { spelling };
+    base = baseNameOf(&owner);
+    t = rawTy;
+    rounds = 0;
+    // Resolve only the type: a tagless, binderless arm does not need a runtime view.
+    while rounds < 32 ~ {
+        st = flatSubjectType(st, t);
+        if st.status != 0 { return st; };
+        t = st.ty;
+        ty = tyAt(&st, t);
+        if ty.kind = TyKind::Named && base.sameString(&ty.name) { return st; };
+        st = derefTarget(st, t);
+        if st.status != 0 { return st; };
+        if !st.ok { st.ty = t; return st; };
+        t = st.ty;
+        rounds = rounds + 1;
+    };
+    return typeErrorStr(st, "too many Deref steps in pattern");
+};
+fn prepareFlatFamily(st: St, rawTy: Int, site: Int, tagless: Bool) -> St ~ {
+    h = flatHeadOf(&st.nodes, site);
+    if !h.ok { return fail(st, String::fromStr("malformed flat pattern")); };
+    oldLine = st.curLine; oldCol = st.curCol;
+    st.curLine = h.line; st.curCol = h.col;
+    st = if tagless { flatTaglessSubjectType(st, rawTy, site) } else { flatSubjectType(st, rawTy) };
+    if st.status != 0 { return st; };
+    t = st.ty;
+    if kindOf(&st, t) != TyKind::Named { return typeError(st, catStrS("cannot match a pattern against ", render(&st, t))); };
+    st = ensureInstance(st, t);
+    if st.status != 0 { return st; };
+    st.curLine = oldLine; st.curCol = oldCol;
+    st.ty = t;
+    return st;
+};
+struct FlatBindingIssue { pub line: Int, pub col: Int, pub error: String };
+fn checkFlatFields(nodes: &List<AstNode>, start: Int, isPatCtor: Bool, ctor: &CtorInfo, can: &String) -> FlatBindingIssue ~ {
+    fields = HashSet::new(); names = HashSet::new();
+    at = start;
+    while at >= 0 ~ {
+        nd = nodeIn(nodes, at);
+        if isPatCtor {
+            if nd is AstNode::PatFieldEnd { return FlatBindingIssue { line: 0, col: 0, error: String::new() }; };
+            if !(nd is AstNode::PatField) {
+                return FlatBindingIssue { line: -1, col: -1, error: String::fromStr("malformed flat binding") };
+            };
+            pf = nd as AstNode::PatField;
+            sub = nodeIn(nodes, pf.pattern);
+            if !(sub is AstNode::PatBind) {
+                return FlatBindingIssue { line: -1, col: -1, error: String::fromStr("malformed flat binding") };
+            };
+            f = nameText(nodes, pf.field);
+            binder = nameText(nodes, (sub as AstNode::PatBind).name);
+            bn = stripLocalPrefix(&binder);
+            error = if fields.contains(&f) || !names.insert(bn) {
+                String::fromStr("a pattern repeats a field or binding")
+            } else if fieldOf(ctor, &f) < 0 {
+                cat3S(catStrS("Variant ", can), " has no field ", f)
+            } else if enforceFieldPrivacy() && isFieldPrivate(ctor, &f) {
+                catSStr(cat3S(catStrS("field ", f), " of ", can), " is private")
+            } else { String::new() };
+            if size(&error.bytes) > 0 { return FlatBindingIssue { line: pf.line, col: pf.col, error: error }; };
+            d = fields.insert(f);
+            at = pf.tail;
+        } else {
+            if nd is AstNode::FlatBindingEnd { return FlatBindingIssue { line: 0, col: 0, error: String::new() }; };
+            if !(nd is AstNode::FlatBinding) {
+                return FlatBindingIssue { line: -1, col: -1, error: String::fromStr("malformed flat binding") };
+            };
+            b = nd as AstNode::FlatBinding;
+            f = nameText(nodes, b.field);
+            binder = nameText(nodes, b.binder);
+            bn = stripLocalPrefix(&binder);
+            error = if fields.contains(&f) || !names.insert(bn) {
+                String::fromStr("a pattern repeats a field or binding")
+            } else if fieldOf(ctor, &f) < 0 {
+                cat3S(catStrS("Variant ", can), " has no field ", f)
+            } else if enforceFieldPrivacy() && isFieldPrivate(ctor, &f) {
+                catSStr(cat3S(catStrS("field ", f), " of ", can), " is private")
+            } else { String::new() };
+            if size(&error.bytes) > 0 { return FlatBindingIssue { line: b.line, col: b.col, error: error }; };
+            d = fields.insert(f);
+            at = b.tail;
+        };
+    };
+    return FlatBindingIssue { line: 0, col: 0, error: String::new() };
+};
+struct FlatArmCtor { pub state: St, pub name: String, pub ordinal: Int };
+fn badFlatArmCtor(st: St) -> FlatArmCtor ~ {
+    return FlatArmCtor { state: st, name: String::new(), ordinal: -1 };
+};
+fn flatVariantIn(st: St, id: Int, base: &String, family: &String, familyIndex: Int, laterArm: Bool) -> FlatArmCtor ~ {
+    h = flatHeadOf(&st.nodes, id);
+    if !h.ok { return badFlatArmCtor(fail(st, String::fromStr("malformed flat pattern"))); };
+    oldLine = st.curLine; oldCol = st.curCol;
+    st.curLine = h.line; st.curCol = h.col;
+    if familyIndex < 0 { return badFlatArmCtor(typeCtors(st, family)); };
+    if familyIndex >= st.types.size() { return badFlatArmCtor(fail(st, String::fromStr("malformed flat family"))); };
+    spelling = nameText(&st.nodes, h.ctor);
+    parts = splitVariantName(&spelling);
+    can = if size(&parts) = 2 && get(&parts, 0) = base {
+        cat3S(family, "::", get(&parts, 1))
+    } else if spelling = base { clone(family) }
+    else { spelling };
+    declared = st.types.valueRefAt(familyIndex);
+    ordinal = indexIn(declared, &can);
+    if ordinal < 0 {
+        if size(&parts) != 2 {
+            rawCtor = nameText(&st.nodes, h.ctor);
+            bareCand = cat3S(family, "::", rawCtor);
+            if indexIn(declared, &bareCand) >= 0 {
+                qual = cat3S(base, "::", rawCtor);
+                msg = cat3S(catStrS("bare variant '", rawCtor), "' in pattern; write '", catSStr(qual, "' to match the variant"));
+                return badFlatArmCtor(typeError(st, msg));
+            };
+            if st.ctors.lookupIndex(&rawCtor) < 0 {
+                return badFlatArmCtor(typeErrorStrS(st, "Unknown struct or variant ", rawCtor));
+            };
+        };
+        error = if laterArm { catSStr(catStrS("A match over ", family), " has an arm of another type") }
+            else { cat3S(catStrS("Pattern ", nameText(&st.nodes, h.ctor)), " is not a constructor of ", family) };
+        return badFlatArmCtor(typeError(st, error));
+    };
+    invFlatErr = invariantDestructureError(&st, base);
+    if size(&invFlatErr.bytes) > 0 { return badFlatArmCtor(typeError(st, invFlatErr)); };
+    hasAnyField = if h.isPatCtor { !(nodeIn(&st.nodes, h.bindings) is AstNode::PatFieldEnd) }
+        else { !(nodeIn(&st.nodes, h.bindings) is AstNode::FlatBindingEnd) };
+    if hasAnyField {
+        crFl = ctorInfoRef(&st, &can);
+        issue = if crFl is Option::Some {
+            checkFlatFields(&st.nodes, h.bindings, h.isPatCtor, (crFl as Option::Some).value, &can)
+        } else {
+            // A generic constructor may need the ordinary lookup fallback.
+            st = ctorInfo(st, &can);
+            if st.status != 0 { return badFlatArmCtor(st); };
+            checkFlatFields(&st.nodes, h.bindings, h.isPatCtor, &st.ctor, &can)
+        };
+        if size(&issue.error.bytes) > 0 {
+            if issue.line < 0 { return badFlatArmCtor(fail(st, issue.error)); };
+            st.curLine = issue.line; st.curCol = issue.col;
+            return badFlatArmCtor(typeError(st, issue.error));
+        };
+    };
+    st.curLine = oldLine; st.curCol = oldCol;
+    return FlatArmCtor { state: st, name: can, ordinal: ordinal };
+};
+fn flatVariant(st: St, id: Int, rawTy: Int) -> FlatArmCtor ~ {
+    st = prepareFlatFamily(st, rawTy, id, false);
+    if st.status != 0 { return badFlatArmCtor(st); };
+    t = st.ty;
+    family = instanceName(&st, t);
+    base = tyAt(&st, t).name;
+    fi = st.types.lookupIndex(&family);
+    return flatVariantIn(st, id, &base, &family, fi, false);
+};
+fn flatPatternExpr(st: St, key: &String, subject: &String, variant: &String, field: String) -> St ~ {
+    kv = key.asStr();
+    st = emitVariantBuiltinValue(st, kv, clone(variant), field);
+    pr4a30 = st.nid; dP4v31 = emitVal(&mut st, pr4a30);
+    f = st.nid;
+    dP4v32 = emitVar(&mut st, clone(subject));
+    args = [st.nid];
+    dP4v33 = emitCall(&mut st, f, &args);
+    return st;
+};
+fn flatBinderLets(st: St, pattern: Int, subject: &String, actual: &String) -> St ~ {
+    out = [];
+    h = flatHeadOf(&st.nodes, pattern);
+    if h.ok && h.isPatCtor {
+        for fi in patFields(&st.nodes, h.bindings) {
+            nd = nodeIn(&st.nodes, fi);
+            if !(nd is AstNode::PatField) { return fail(st, String::fromStr("malformed flat binding")); };
+            pf = nd as AstNode::PatField;
+            sub = nodeIn(&st.nodes, pf.pattern);
+            if !(sub is AstNode::PatBind) { return fail(st, String::fromStr("malformed flat binding")); };
+            field = nameText(&st.nodes, pf.field);
+            key = String::fromStr("Project");
+            st = flatPatternExpr(st, &key, subject, actual, field);
+            ndLet = AstNode::Statement { value: AstStatement::Let { n: (sub as AstNode::PatBind).name, e: st.nid } };
+            d = emitIn(&mut st, ndLet);
+            out.push(st.nid);
+        };
+    } else {
+        for bi in flatBindings(&st.nodes, pattern) {
+            nd = nodeIn(&st.nodes, bi);
+            if !(nd is AstNode::FlatBinding) { return fail(st, String::fromStr("malformed flat binding")); };
+            b = nd as AstNode::FlatBinding;
+            field = nameText(&st.nodes, b.field);
+            key = String::fromStr("Project");
+            st = flatPatternExpr(st, &key, subject, actual, field);
+            nd = AstNode::Statement { value: AstStatement::Let { n: b.binder, e: st.nid } };
+            d = emitIn(&mut st, nd);
+            out.push(st.nid);
+        };
+    };
+    st.outs = out;
+    return st;
+};
+fn coverageKey(st: &St, site: Int, family: &String, declared: &List<String>, arms: &List<String>) -> String ~ {
+    pos = patternLineCol(&st.nodes, site);
+    return flatCoverageIdentity(&st.unitKey, &st.current, pos.0, pos.1, family, declared, arms);
+};
+fn flatHasBindings(st: &St, pattern: Int) -> Bool ~ {
+    h = flatHeadOf(&st.nodes, pattern);
+    if !h.ok { return false; };
+    if h.isPatCtor { return nodeIn(&st.nodes, h.bindings) is AstNode::PatField; };
+    return nodeIn(&st.nodes, h.bindings) is AstNode::FlatBinding;
+};
+fn firstFlatPattern(arms: &List<FlatArmView>) -> Int ~ {
+    for arm in arms { return arm.pattern; };
+    return -1;
+};
+fn flatCoverageIssue(declared: &List<String>, ordinals: &List<Int>) -> String ~ {
+    seen = HashSet::new();
+    for i in ordinals {
+        if !seen.insert(i) { return String::fromStr(" repeats a variant"); };
+    };
+    missing = String::new();
+    ordinal = 0;
+    for name in declared {
+        if !seen.contains(&ordinal) {
+            if size(&missing.bytes) = 0 { missing.pushStrView(" does not cover "); }
+            else { missing.pushStrView(" "); };
+            missing.pushStr(name);
+        };
+        ordinal = ordinal +| 1;
+    };
+    return missing;
+};
+fn flatCoverage(st: St, subject: &FlatSubject, arms: &List<FlatArmView>) -> St ~ {
+    site = firstFlatPattern(arms);
+    if site < 0 { return typeErrorStr(st, "A match needs at least one arm"); };
+    tagless = size(arms) = 1 && !flatHasBindings(&st, site);
+    st = prepareFlatFamily(st, subject.ty, site, tagless);
+    if st.status != 0 { return st; };
+    t = st.ty;
+    family = instanceName(&st, t);
+    base = tyAt(&st, t).name;
+    fi = st.types.lookupIndex(&family);
+    found = List::withCapacity(size(arms));
+    ordinals = List::withCapacity(size(arms));
+    for arm in arms {
+        later = size(&found) > 0;
+        FlatArmCtor { state: st, name: can, ordinal: ordinal } = flatVariantIn(st, arm.pattern, &base, &family, fi, later);
+        if st.status != 0 { return st; };
+        found.push(can);
+        ordinals.push(ordinal);
+    };
+    declIndex = st.types.lookupIndex(&family);
+    if declIndex < 0 { return typeCtors(st, &family); };
+    declared = st.types.valueRefAt(declIndex);
+    if st.trialRound {
+        key = coverageKey(&st, site, &family, declared, &found);
+        if size(&st.coverageTrial) = 0 { st.coverageTrial.push(newCoverageTrialMemo()); };
+        if size(&st.coverageTrial) <= 0 { return fail(st, String::fromStr("missing pattern coverage memo")); };
+        memo = &mut get(st.coverageTrial, 0);
+        if (*memo).successful.contains(&key) {
+            (*memo).hits = (*memo).hits +| 1;
+        } else {
+            issue = flatCoverageIssue(declared, &ordinals);
+            if size(&issue.bytes) > 0 { return typeErrorCat(st, catStrS("A match over ", family), issue); };
+            d = (*memo).successful.insert(key);
+            (*memo).checks = (*memo).checks +| 1;
+        };
+    } else {
+        issue = flatCoverageIssue(declared, &ordinals);
+        if size(&issue.bytes) > 0 { return typeErrorCat(st, catStrS("A match over ", family), issue); };
+    };
+    st.names = found;
+    return st;
+};
+fn flatStatementChain(st: St, subject: &FlatSubject, arms: &List<FlatArmView>, ctors: &List<String>) -> St ~ {
+    let rest: List<Int> = [];
+    i = size(arms) - 1;
+    while i >= 0 ~ {
+        if i >= size(arms) || i >= size(ctors) { return fail(st, String::fromStr("malformed flat match")); };
+        arm = &get(arms, i);
+        actual = &get(ctors, i);
+        st = flatBinderLets(st, (*arm).pattern, &subject.name, actual);
+        yes = mem::replace(&mut st.outs, []);
+        for item in listItems(&st.nodes, (*arm).body) { yes.push(item); };
+        if i = size(arms) - 1 { rest = yes; }
+        else {
+            dP4v36 = emitStatements(&mut st, &yes);
+            y = st.nid;
+            dP4v37 = emitStatements(&mut st, &rest);
+            n = st.nid;
+            key = String::fromStr("Is");
+            st = flatPatternExpr(st, &key, &subject.name, actual, String::new());
+            nd = AstNode::Statement { value: AstStatement::If { e: st.nid, a: y, b: n } };
+            d = emitIn(&mut st, nd);
+            rest = [st.nid];
+        };
+        i = i - 1;
+    };
+    st.outs = rest;
+    return st;
+};
+fn flatMatchDemand(st: &St, arms: &List<FlatArmView>) -> Bool ~ {
+    if size(arms) != 1 { return size(arms) > 1; };
+    return flatHasBindings(st, get(arms, 0).pattern);
+};
+fn finishFlatStatement(st: St, subject: FlatSubject, branch: TE, wrapped: Bool) -> St ~ {
+    stmts = subject.lets;
+    types = subject.types;
+    for s in listItems(&st.nodes, branch.node) { stmts.push(s); };
+    for t in &branch.types { types.push(t); };
+    if wrapped {
+        st = popScope(st);
+        dP4v38 = emitStatements(&mut st, &stmts);
+        nd = AstNode::Statement { value: AstStatement::Block { xs: st.nid } };
+        d = emitIn(&mut st, nd);
+        st.outs = [st.nid];
+    } else { st.outs = stmts; };
+    st.te = TE { node: st.nid, types: types };
+    return st;
+};
+
+fn flatExpressionArm(st: St, subj: &FlatSubject, pattern: Int, body: Int, actual: &String) -> St ~ {
+    st = flatBinderLets(st, pattern, &subj.name, actual);
+    bindings = mem::replace(&mut st.outs, []);
+    dP4v39 = emitStatements(&mut st, &bindings);
+    nd = AstNode::Expression { value: AstExpression::BlockExpr { xs: st.nid, e: body } };
+    d = emitIn(&mut st, nd);
+    return st;
+};
+fn flatExpressionChain(st: St, subj: &FlatSubject, arms: &List<FlatArmView>, ctors: &List<String>) -> St ~ {
+    rest = -1;
+    i = size(arms) - 1;
+    while i >= 0 ~ {
+        if i >= size(arms) || i >= size(ctors) { return fail(st, String::fromStr("malformed flat match")); };
+        a = &get(arms, i);
+        actual = &get(ctors, i);
+        st = flatExpressionArm(st, subj, (*a).pattern, (*a).body, actual);
+        if rest < 0 { rest = st.nid; }
+        else {
+            yes = st.nid;
+            key = String::fromStr("Is");
+            st = flatPatternExpr(st, &key, &subj.name, actual, String::new());
+            nd = AstNode::Expression { value: AstExpression::IfExpr { c: st.nid, a: yes, b: rest } };
+            d = emitIn(&mut st, nd);
+            rest = st.nid;
+        };
+        i = i - 1;
+    };
+    return st;
+};
+fn checkLoopJump(st: St, s: Int, goesNext: Bool) -> St ~ {
+    keyword = if goesNext { "continue" } else { "break" };
+    if st.inLocalOpen {
+        return typeError(st, String::fromStr(keyword).concatStr(" is not allowed inside a local(...) invariant block"));
+    };
+    saved = mem::replace(&mut st.loopJumps, []);
+    if size(saved) <= 0 {
+        return typeError(st, String::fromStr(keyword).concatStr(" is only allowed inside a loop body and cannot jump out of a value block"));
+    };
+    jumps = clone(get(saved, 0));
+    here = refsOf(&st);
+    if goesNext { jumps.continues.push(here); } else { jumps.breaks.push(here); };
+    next = [jumps]; st.loopJumps = next;
+    st.nid = s;
+    out = TE { node: s, types: [] }; st.te = out;
+    return st;
+};
+// A loop's guard is part of its header, not a body with a jump target.
+fn inferWhileGuard(st: St, e: Int) -> St ~ {
+    outer = mem::replace(&mut st.loopJumps, []);
+    st = inferExpr(st, e);
+    st.loopJumps = outer;
+    return st;
+};
+fn valIsDeclOrAsync(nodes: &List<AstNode>, v: Int) -> Bool ~ {
+    if v < 0 || v >= size(nodes) { return false; };
+    nd = &get(*nodes, v);
+    if !((*nd) is AstNode::Value) { return false; };
+    val = ((*nd) as AstNode::Value).value;
+    if !(val is AstValue::VFunct) { return false; };
+    bid = (val as AstValue::VFunct).body;
+    if bid < 0 || bid >= size(nodes) { return false; };
+    bnd = &get(*nodes, bid);
+    if !((*bnd) is AstNode::Body) { return false; };
+    bv = ((*bnd) as AstNode::Body).value;
+    if bv is AstBody::NativeFunct { return true; };
+    if bv is AstBody::BuiltinFunct {
+        btId = (bv as AstBody::BuiltinFunct).b;
+        if btId >= 0 && btId < size(nodes) {
+            btNd = &get(*nodes, btId);
+            if (*btNd) is AstNode::Builtin {
+                bt = ((*btNd) as AstNode::Builtin).value;
+                if bt is AstBuiltin::Primitive && (bt as AstBuiltin::Primitive).op is AstPrim::AsyncBlock { return true; };
+            };
+        };
+    };
+    return false;
+};
+fn exprListHaveDecl(nodes: &List<AstNode>, start: Int) -> Bool ~ {
+    cur = start;
+    while cur >= 0 && cur < size(nodes) [{}] ~ {
+        nd = &get(*nodes, cur);
+        if !((*nd) is AstNode::Expressions) { return false; };
+        es = ((*nd) as AstNode::Expressions).value;
+        if !(es is AstExpressions::Cons) { return false; };
+        c = es as AstExpressions::Cons;
+        if exprHaveDecl(nodes, c.head) { return true; };
+        cur = c.tail;
+    };
+    return false;
+};
+fn flatExprArmsHaveDecl(nodes: &List<AstNode>, start: Int) -> Bool ~ {
+    cur = start;
+    while cur >= 0 && cur < size(nodes) [{}] ~ {
+        nd = &get(*nodes, cur);
+        if (*nd) is AstNode::FlatExprArm {
+            arm = &((*nd) as AstNode::FlatExprArm);
+            if exprHaveDecl(nodes, (*arm).body) { return true; };
+            cur = (*arm).tail;
+        } else if (*nd) is AstNode::GuardedExprArm {
+            arm = &((*nd) as AstNode::GuardedExprArm);
+            if exprHaveDecl(nodes, (*arm).guard) || exprHaveDecl(nodes, (*arm).body) { return true; };
+            cur = (*arm).tail;
+        } else { return false; };
+    };
+    return false;
+};
+fn flatStmtArmsHaveDecl(nodes: &List<AstNode>, start: Int) -> Bool ~ {
+    cur = start;
+    while cur >= 0 && cur < size(nodes) [{}] ~ {
+        nd = &get(*nodes, cur);
+        if (*nd) is AstNode::FlatStmtArm {
+            arm = &((*nd) as AstNode::FlatStmtArm);
+            if stmtListHaveDecl(nodes, (*arm).body) { return true; };
+            cur = (*arm).tail;
+        } else if (*nd) is AstNode::GuardedStmtArm {
+            arm = &((*nd) as AstNode::GuardedStmtArm);
+            if exprHaveDecl(nodes, (*arm).guard) || stmtListHaveDecl(nodes, (*arm).body) { return true; };
+            cur = (*arm).tail;
+        } else { return false; };
+    };
+    return false;
+};
+fn decisionCasesHaveDecl(nodes: &List<AstNode>, start: Int) -> Bool ~ {
+    cur = start;
+    while cur >= 0 && cur < size(nodes) [{}] ~ {
+        nd = &get(*nodes, cur);
+        if !((*nd) is AstNode::DecisionCase) { return false; };
+        dc = &((*nd) as AstNode::DecisionCase);
+        if exprHaveDecl(nodes, (*dc).test) { return true; };
+        cur = (*dc).tail;
+    };
+    return false;
+};
+fn decisionPlanHaveDecl(nodes: &List<AstNode>, start: Int) -> Bool ~ {
+    cur = start;
+    while cur >= 0 && cur < size(nodes) [{}] ~ {
+        nd = &get(*nodes, cur);
+        if (*nd) is AstNode::DecisionBind {
+            db = &((*nd) as AstNode::DecisionBind);
+            if stmtNodeHaveDecl(nodes, (*db).stmt) { return true; };
+            cur = (*db).tail;
+        } else if (*nd) is AstNode::DecisionSwitch {
+            ds = &((*nd) as AstNode::DecisionSwitch);
+            if decisionCasesHaveDecl(nodes, (*ds).cases) { return true; };
+            cur = (*ds).tail;
+        } else {
+            return false;
+        };
+    };
+    return false;
+};
+fn exprHaveDecl(nodes: &List<AstNode>, e: Int) -> Bool ~ {
+    if e < 0 || e >= size(nodes) { return false; };
+    nd = &get(*nodes, e);
+    if !((*nd) is AstNode::Expression) { return false; };
+    ex = ((*nd) as AstNode::Expression).value;
+    match ex {
+        AstExpression::Val { v: v } => { return valIsDeclOrAsync(nodes, v); },
+        AstExpression::Var { n: vn } => { return false; },
+        AstExpression::StringLit { v: sv } => { return false; },
+        AstExpression::F { f: f, xs: xs } => {
+            if exprHaveDecl(nodes, f) { return true; };
+            return exprListHaveDecl(nodes, xs);
+        },
+        AstExpression::MethodCall { target: t, method: mm, args: args } => {
+            if exprHaveDecl(nodes, t) { return true; };
+            return exprListHaveDecl(nodes, args);
+        },
+        AstExpression::TupleLit { xs: xs } => { return exprListHaveDecl(nodes, xs); },
+        AstExpression::TupleIndex { target: t, index: ti } => { return exprHaveDecl(nodes, t); },
+        AstExpression::IfExpr { c: c, a: a, b: b } => {
+            if exprHaveDecl(nodes, c) { return true; };
+            if exprHaveDecl(nodes, a) { return true; };
+            return exprHaveDecl(nodes, b);
+        },
+        AstExpression::BlockExpr { xs: xs, e: tail } => {
+            if stmtListHaveDecl(nodes, xs) { return true; };
+            return exprHaveDecl(nodes, tail);
+        },
+        AstExpression::Ascribed { e: inner, ty: ty } => { return exprHaveDecl(nodes, inner); },
+        AstExpression::MatchExpr { subject: subj, arms: arms } => {
+            if exprHaveDecl(nodes, subj) { return true; };
+            return flatExprArmsHaveDecl(nodes, arms);
+        },
+        AstExpression::IfLetExpr { subject: subj, arm: arm, no: no } => {
+            if exprHaveDecl(nodes, subj) { return true; };
+            if flatExprArmsHaveDecl(nodes, arm) { return true; };
+            return exprHaveDecl(nodes, no);
+        },
+        AstExpression::Rebind { e: inner, ty: ty, slots: slots } => { return exprHaveDecl(nodes, inner); },
+        AstExpression::MatchPlanExpr { setup: setup, plan: plan, arms: arms } => {
+            if stmtListHaveDecl(nodes, setup) { return true; };
+            if decisionPlanHaveDecl(nodes, plan) { return true; };
+            return exprListHaveDecl(nodes, arms);
+        },
+        AstExpression::InvOpen { target: target, binders: binders, body: body } => { return exprHaveDecl(nodes, target) || exprHaveDecl(nodes, body); },
+        AstExpression::Range { start: start, end: end } => { return exprHaveDecl(nodes, start) || exprHaveDecl(nodes, end); },
+    };
+};
+fn validationHaveDecl(nodes: &List<AstNode>, v: Int) -> Bool ~ {
+    if v < 0 || v >= size(nodes) { return false; };
+    nd = &get(*nodes, v);
+    if !((*nd) is AstNode::Validation) { return false; };
+    val = ((*nd) as AstNode::Validation).value;
+    match val {
+        AstValidation::AssignProofVar { n: vn, e: ve } => { return exprHaveDecl(nodes, ve); },
+        AstValidation::Rewrite { r: vr } => { return false; },
+        AstValidation::ProofAssert { p: vp } => { return false; },
+        AstValidation::Assume { p: vp } => { return false; },
+    };
+};
+fn validationsHaveDecl(nodes: &List<AstNode>, start: Int) -> Bool ~ {
+    cur = start;
+    while cur >= 0 && cur < size(nodes) [{}] ~ {
+        nd = &get(*nodes, cur);
+        if !((*nd) is AstNode::Validations) { return false; };
+        vs = ((*nd) as AstNode::Validations).value;
+        if !(vs is AstValidations::Cons) { return false; };
+        c = vs as AstValidations::Cons;
+        if validationHaveDecl(nodes, c.head) { return true; };
+        cur = c.tail;
+    };
+    return false;
+};
+fn terminationHaveDecl(nodes: &List<AstNode>, t: Int) -> Bool ~ {
+    cur = t;
+    while cur >= 0 && cur < size(nodes) [{}] ~ {
+        nd = &get(*nodes, cur);
+        if !((*nd) is AstNode::Termination) { return false; };
+        tm = ((*nd) as AstNode::Termination).value;
+        match tm {
+            AstTermination::Shrinks { e: te } => { return exprHaveDecl(nodes, te); },
+            AstTermination::Counting { e: te } => { return exprHaveDecl(nodes, te); },
+            AstTermination::Parts { e: te } => { return exprHaveDecl(nodes, te); },
+            AstTermination::MayDiverge => { return false; },
+            AstTermination::Recursing { t: inner } => { cur = inner; },
+        };
+    };
+    return false;
+};
+fn optTerminationHaveDecl(nodes: &List<AstNode>, ot: Int) -> Bool ~ {
+    if ot < 0 || ot >= size(nodes) { return false; };
+    nd = &get(*nodes, ot);
+    if !((*nd) is AstNode::OptTermination) { return false; };
+    v = ((*nd) as AstNode::OptTermination).value;
+    match v {
+        AstOptTermination::NoTermination => { return false; },
+        AstOptTermination::SomeTermination { t: tid } => { return terminationHaveDecl(nodes, tid); },
+    };
+};
+fn stmtNodeHaveDecl(nodes: &List<AstNode>, s: Int) -> Bool ~ {
+    if s < 0 || s >= size(nodes) { return false; };
+    snd = &get(*nodes, s);
+    if !((*snd) is AstNode::Statement) { return false; };
+    stmt = ((*snd) as AstNode::Statement).value;
+    match stmt {
+        AstStatement::Assign { n: an, e: ae } => {
+            return exprHaveDecl(nodes, ae);
+        },
+        AstStatement::AssignDeref { a: aa, b: ab } => {
+            return exprHaveDecl(nodes, aa) || exprHaveDecl(nodes, ab);
+        },
+        AstStatement::Let { n: ln, e: le } => {
+            return exprHaveDecl(nodes, le);
+        },
+        AstStatement::Return { e: re } => {
+            return exprHaveDecl(nodes, re);
+        },
+        AstStatement::ValidationStatement { v: vv } => {
+            return validationHaveDecl(nodes, vv);
+        },
+        AstStatement::Block { xs: bxs } => {
+            return stmtListHaveDecl(nodes, bxs);
+        },
+        AstStatement::If { e: ie, a: ia, b: ib } => {
+            return exprHaveDecl(nodes, ie) || stmtListHaveDecl(nodes, ia) || stmtListHaveDecl(nodes, ib);
+        },
+        AstStatement::Match { subject: subj, arms: arms } => {
+            return exprHaveDecl(nodes, subj) || flatStmtArmsHaveDecl(nodes, arms);
+        },
+        AstStatement::IfLet { subject: subj, pattern: pat, yes: yes, no: no } => {
+            return exprHaveDecl(nodes, subj) || stmtListHaveDecl(nodes, yes) || stmtListHaveDecl(nodes, no);
+        },
+        AstStatement::MatchPlan { setup: setup, plan: plan, arms: arms, wrapped: wrapped } => {
+            return stmtListHaveDecl(nodes, setup) || decisionPlanHaveDecl(nodes, plan) || stmtListHaveDecl(nodes, arms);
+        },
+        AstStatement::LetPattern { pattern: pat, subject: subj } => {
+            return exprHaveDecl(nodes, subj);
+        },
+        AstStatement::LetElse { pattern: pat, subject: subj, otherwise: otherwise } => {
+            return exprHaveDecl(nodes, subj) || stmtListHaveDecl(nodes, otherwise);
+        },
+        AstStatement::LetElsePlan { setup: setup, plan: plan, binders: binders, otherwise: otherwise } => {
+            return stmtListHaveDecl(nodes, setup) || decisionPlanHaveDecl(nodes, plan) || stmtListHaveDecl(nodes, binders) || stmtListHaveDecl(nodes, otherwise);
+        },
+        AstStatement::WhileLet { pattern: pat, subject: subj, vs: wvs, t: wt, xs: wxs } => {
+            return exprHaveDecl(nodes, subj) || validationsHaveDecl(nodes, wvs) || optTerminationHaveDecl(nodes, wt) || stmtListHaveDecl(nodes, wxs);
+        },
+        AstStatement::WhileLetPlan { setup: setup, plan: plan, binders: binders, vs: wvs, t: wt, xs: wxs } => {
+            return stmtListHaveDecl(nodes, setup) || decisionPlanHaveDecl(nodes, plan) || stmtListHaveDecl(nodes, binders) || validationsHaveDecl(nodes, wvs) || optTerminationHaveDecl(nodes, wt) || stmtListHaveDecl(nodes, wxs);
+        },
+        AstStatement::While { e: we, vs: wvs, t: wt, xs: wxs } => {
+            return exprHaveDecl(nodes, we) || validationsHaveDecl(nodes, wvs) || optTerminationHaveDecl(nodes, wt) || stmtListHaveDecl(nodes, wxs);
+        },
+        AstStatement::With { target: wt, xs: wxs } => {
+            return stmtListHaveDecl(nodes, wxs);
+        },
+        AstStatement::Break => { return false; },
+        AstStatement::Continue => { return false; },
+        AstStatement::LoopStep { s: step } => { return stmtNodeHaveDecl(nodes, step); },
+        AstStatement::Dissolve { n: dn } => { return false; },
+        AstStatement::Mark { line: ml, col: mc } => { return false; },
+        AstStatement::StructDef { n: d1, ps: d2, fs: d3, vs: d4 } => { return true; },
+        AstStatement::EnumDef { n: d1, vs: d2 } => { return true; },
+        AstStatement::GenericEnumDef { n: d1, ps: d2, vs: d3 } => { return true; },
+        AstStatement::AxiomDef { n: d1, ps: d2, ins: d3, outs: d4 } => { return true; },
+        AstStatement::ProofDef { n: d1, ps: d2, ins: d3, outs: d4, body: d5 } => { return true; },
+        AstStatement::TraitDef { n: d1, ps: d2, supers: d3, fs: d4, items: d5, fnKind: d6 } => { return true; },
+        AstStatement::ImplDef { traitName: d1, args: d2, n: d3, ty: d4, bs: d5, xs: d6 } => { return true; },
+        AstStatement::BoundedDef { bs: d1, s: d2 } => { return true; },
+        AstStatement::CopyDef { n: d1 } => { return true; },
+        AstStatement::LinearDef { n: d1 } => { return true; },
+        AstStatement::ExternDef { n: d1, line: d2, col: d3 } => { return true; },
+        AstStatement::DropDef { n: d1 } => { return true; },
+        AstStatement::GhostDef { n: d1 } => { return true; },
+        AstStatement::GhostFnDef { n: d1 } => { return true; },
+        AstStatement::Instance { n: d1, f: d2, args: d3, ps: d4, sig: d5, isBuiltin: d6 } => { return true; },
+        AstStatement::PackLoop { i: d1, a: d2, p: d3, lo: d4, hi: d5, take: d6, inv: d7, xs: d8 } => { return true; },
+        AstStatement::AttrDef { attrs: d1, s: d2 } => { return true; },
+        AstStatement::PredDef { n: d1, ps: d2, vs: d3 } => { return true; },
+        AstStatement::WhereDef { wh: d1, s: d2 } => { return true; },
+        AstStatement::TraitTypeDef { n: d1, ps: d2, bs: d3, wh: d4, defTy: d5 } => { return true; },
+        AstStatement::TraitConstDef { n: d1, ty: d2, ins: d3, defExpr: d4 } => { return true; },
+        AstStatement::ImplTypeDef { n: d1, ps: d2, wh: d3, ty: d4 } => { return true; },
+        AstStatement::ImplConstDef { n: d1, ty: d2, e: d3 } => { return true; },
+        AstStatement::ConstDef { n: d1, ty: d2, e: d3, isPub: d4 } => { return true; },
+        AstStatement::ConstFnDef { n: d1 } => { return true; },
+        AstStatement::InvariantDef { atomic: atomic, shared: shared, n: n, ps: ps, state: state, ctx: ctx, ghosts: ghosts, inv: inv, step: step, hasStep: hasStep, monotonic: monotonic } => { return true; },
+    };
+};
+fn stmtListHaveDecl(nodes: &List<AstNode>, start: Int) -> Bool ~ {
+    cur = start;
+    while cur >= 0 && cur < size(nodes) [{}] ~ {
+        nd = &get(*nodes, cur);
+        if !((*nd) is AstNode::Statements) { return false; };
+        ss = ((*nd) as AstNode::Statements).value;
+        if !(ss is AstStatements::Cons) { return false; };
+        c = ss as AstStatements::Cons;
+        if stmtNodeHaveDecl(nodes, c.head) { return true; };
+        cur = c.tail;
+    };
+    return false;
+};
+fn loopNeedsRefFixpoint(st: St) -> St ~ {
+    needRefFix = false;
+    marks0 = &st.scopes.marks;
+    start = if size(marks0) > 0 { get(*marks0, 0) } else { 0 };
+    nSc = size(&st.scopes.names);
+    if start < 0 { start = 0; };
+    if start > nSc { start = nSc; };
+    for si in start..nSc {
+        if !needRefFix && si >= 0 && si < size(&st.scopes.names) && si < size(&st.scopes.types) {
+            isRoParam = indexIn(&st.readOnly, &get(st.scopes.names, si)) >= 0;
+            vTy = get(&st.scopes.types, si);
+            dP4v40 = zonk(&mut st, vTy);
+            if st.status != 0 { return st; };
+            zt = st.ty;
+            vk = kindOf(st, zt);
+            if vk != TyKind::Word && vk != TyKind::Forall {
+                if (vk = TyKind::Ref || vk = TyKind::MutRef) && isRoParam {
+                    // Read-only &T / &mut T binding cannot be reassigned; it can only update
+                    // origin roots if its pointee T may itself hold a reference (e.g. &mut fields).
+                    st = mayHoldRef(st, argAt(st, zt, 0));
+                    if st.status != 0 { return st; };
+                    if st.ok { needRefFix = true; };
+                } else if (vk = TyKind::Ref || vk = TyKind::MutRef) && !isRoParam {
+                    // Mutable outer reference binding (including &'static T) can be reassigned.
+                    needRefFix = true;
+                } else {
+                    st = mayHoldRef(st, zt);
+                    if st.status != 0 { return st; };
+                    if st.ok { needRefFix = true; };
+                };
+            };
+        };
+    };
+    st.ok = needRefFix;
+    return st;
+};
+
+// A size, a borrowed parameter and an update parameter are not assigned (notSize)
+fn notSize(st: St, name: &String) -> St ~ {
+    if st.status != 0 { return st; };
+    if indexIn(&st.readOnly, name) >= 0 {
+        return typeErrorSStr(st, name, " is borrowed (&), so it is only read: a copy of it can be assigned to another variable");
+    };
+    if indexIn(&st.mutParams, name) >= 0 {
+        return typeErrorSStr(st, cat3S(name, " is borrowed (&mut), so it is assigned through it, as in *", name), " = value;: the parameter itself cannot be assigned");
+    };
+    if indexIn(&st.sizeScope, name) >= 0 {
+        return typeErrorSStr(st, name, " is a size parameter of the function, which a call gives, and it cannot be assigned");
+    };
+    return st;
+};
+
+// Borrow checking and the ref-slot layout read a `@model(slice)` view's lifetime as its generic
+// parameter 0, so that parameter must be the lifetime of its `blk` field (the validator erases lifetimes).
+fn modelSliceDeclCanonical(st: &St, params: &List<String>, names: &List<String>, types: &List<Int>) -> Bool ~ {
+    if size(params) != 2 { return false; };
+    p0 = get(params, 0);
+    p1 = get(params, 1);
+    if !isLifetimeParamName(&p0) || !isTypeName(&p1) { return false; };
+    for i in 0..size(names) {
+        if i < size(names) && i < size(types) && get(names, i).eqStr("blk") {
+            bt = resolve(st, get(types, i));
+            if kindOf(st, bt) != TyKind::Ref { return false; };
+            bl = refLifetimeOf(st, bt);
+            if bl < 0 { return false; };
+            blText = lifetimeText(st, bl, true);
+            return blText = p0;
+        };
+    };
+    return false;
+};
+// A struct with sizes and types (declareGeneric)
+fn declareGeneric(st: St, name: &String, params: &List<String>, names: &List<String>, types: &List<Int>) -> St ~ {
+    if st.status != 0 { return st; };
+    predeclared = HashSet::contains(&st.predeclared, name);
+    if !predeclared && (HashMap::contains(&st.types, name) || HashSet::contains(&st.traits, name) || HashMap::contains(&st.generics, name)) {
+        return fail(st, catStrS("Type already defined: ", name));
+    };
+    distinct = true;
+    i = 0;
+    while i < size(params) [{ affirm i >= 0; }] shrinks size(params) - i {
+        j = i + 1;
+        while j < size(params) [{ affirm j > i; }] shrinks size(params) - j {
+            if sameParamBase(get(params, i), get(params, j)) { distinct = false; };
+            j = j + 1;
+        };
+        i = i + 1;
+    };
+    dropCapG = dropCapabilityName(&st);
+    gNew = structGeneric(clone(params), clone(names), clone(types));
+    gNew.bounds = defaultDropBoundsForParams(params, &dropCapG, &st.relaxedDropParams);
+    if predeclared {
+        stu59 = HashMap::new(); st.storeCache = stu59; stu59r = HashMap::new(); st.refWfGenCache = stu59r; st.generics.insert(clone(name), gNew); st.predeclared.remove(name);
+        if !distinct { return typeErrorSStr(st, name, " names a parameter twice"); };
+    } else {
+        if !distinct { return typeErrorSStr(st, name, " names a parameter twice"); };
+        stu60 = HashMap::new(); st.storeCache = stu60; stu60r = HashMap::new(); st.refWfGenCache = stu60r; st.generics.insert(clone(name), gNew);
+    };
+    if isModelSliceStruct(&st, name) && !modelSliceDeclCanonical(&st, params, names, types) {
+        return typeErrorSStr(st, catStrS("@model(slice) struct ", name), " must declare exactly <'a, T> with blk: &'a Block<T>");
+    };
+    for t in types {
+        if selfExpands(st, name, t) {
+            return typeErrorSStr(st, name, " uses itself with a type made of its own parameters, which would make a struct for each depth (Node<List<T>> inside Node<T>): a struct that holds itself gives its own parameters as they are");
+        };
+    };
+    sizes = [];
+    typeNames = [];
+    regions = [];
+    for p in params {
+        if isTypeName(p) || isInterfaceParamName(p) { typeNames.push(clone(p)); }
+        else if isRegionParamName(p) { regions.push(regionParamBase(p)); }
+        else if !isLifetimeParamName(p) { sizes.push(clone(p)); };
+    };
+    outerSizes = clone(st.sizeScope);
+    outerTypes = clone(st.typeScope);
+    outerRegions = clone(st.regionScope);
+    outerGsLtOut = clone(st.lifetimeOutlives);
+    outerGsTyOut = clone(st.typeOutlives);
+    st.sizeScope = sizes; st.typeScope = typeNames; st.regionScope = regions;
+    st = loadImpliedParamOutlives(st, types);
+    for t in types { st = checkFieldType(st, t); };
+    st.sizeScope = outerSizes; st.typeScope = outerTypes; st.regionScope = outerRegions; st.lifetimeOutlives = outerGsLtOut; st.typeOutlives = outerGsTyOut;
+    variantTypes = [clone(types)];
+    return checkFinite(st, name, &variantTypes);
+};
+fn declareGenericEnum(st: St, name: &String, params: &List<String>, variantNames: &List<String>, variantFieldNames: &List<List<String>>, variantFieldTypes: &List<List<Int>>) -> St ~ {
+    if st.status != 0 { return st; };
+    predeclared = HashSet::contains(&st.predeclared, name);
+    if !predeclared && (HashMap::contains(&st.types, name) || HashSet::contains(&st.traits, name) || HashMap::contains(&st.generics, name)) {
+        return fail(st, catStrS("Type already defined: ", name));
+    };
+    distinct = true;
+    i = 0;
+    while i < size(params) [{ affirm i >= 0; }] shrinks size(params) - i {
+        j = i + 1;
+        while j < size(params) [{ affirm j > i; }] shrinks size(params) - j {
+            if sameParamBase(get(params, i), get(params, j)) { distinct = false; };
+            j = j + 1;
+        };
+        i = i + 1;
+    };
+    dropCapGE = dropCapabilityName(&st);
+    g = enumGeneric(clone(params), clone(variantNames), clone(variantFieldNames), clone(variantFieldTypes));
+    g.bounds = defaultDropBoundsForParams(params, &dropCapGE, &st.relaxedDropParams);
+    if predeclared {
+        stu61 = HashMap::new(); st.storeCache = stu61; stu61r = HashMap::new(); st.refWfGenCache = stu61r; st.generics.insert(clone(name), g); st.predeclared.remove(name);
+        if !distinct { return typeErrorSStr(st, name, " names a parameter twice"); };
+    } else {
+        if !distinct { return typeErrorSStr(st, name, " names a parameter twice"); };
+        stu62 = HashMap::new(); st.storeCache = stu62; stu62r = HashMap::new(); st.refWfGenCache = stu62r; st.generics.insert(clone(name), g);
+    };
+    for tys in variantFieldTypes {
+        for t in tys {
+            if selfExpands(st, name, t) {
+                return typeErrorSStr(st, name, " uses itself with a type made of its own parameters, which would make an enum for each depth: an enum that holds itself gives its own parameters as they are");
+            };
+        };
+    };
+    sizes = [];
+    typeNames = [];
+    regions = [];
+    for p in params {
+        if isTypeName(p) || isInterfaceParamName(p) { typeNames.push(clone(p)); }
+        else if isRegionParamName(p) { regions.push(regionParamBase(p)); }
+        else if !isLifetimeParamName(p) { sizes.push(clone(p)); };
+    };
+    outerSizes = clone(st.sizeScope);
+    outerTypes = clone(st.typeScope);
+    outerRegions = clone(st.regionScope);
+    outerGeLtOut = clone(st.lifetimeOutlives);
+    outerGeTyOut = clone(st.typeOutlives);
+    st.sizeScope = sizes; st.typeScope = typeNames; st.regionScope = regions;
+    for tys in variantFieldTypes { st = loadImpliedParamOutlives(st, tys); };
+    for tys in variantFieldTypes { for t in tys { st = checkFieldType(st, t); }; };
+    st.sizeScope = outerSizes; st.typeScope = outerTypes; st.regionScope = outerRegions; st.lifetimeOutlives = outerGeLtOut; st.typeOutlives = outerGeTyOut;
+    return checkFinite(st, name, variantFieldTypes);
+};
+fn sameParamBase(a: &String, b: &String) -> Bool ~ {
+    ba = if isInterfaceParamName(a) { interfaceParamBase(a) } else if isRegionParamName(a) { regionParamBase(a) } else { clone(a) };
+    bb = if isInterfaceParamName(b) { interfaceParamBase(b) } else if isRegionParamName(b) { regionParamBase(b) } else { clone(b) };
+    return ba = bb;
+};
+fn selfExpands(st: &St, name: &String, t: Int) -> Bool ~ {
+    x = tyAt(st, t);
+    // (a list and a Box are looked into before their names are, as Haskell's TList and TBox patterns are)
+    shE = storageShape(st, t);
+    if shE.ok { return selfExpands(st, name, shE.elem); };
+    match x.kind {
+        TyKind::Named => {
+            if x.name = clone(name) {
+                for a in x.args {
+                    ak = kindOf(st, a);
+                    if !isSize(st, a) && !isRegion(st, a) && ak != TyKind::Param && ak != TyKind::IfaceParam && mentionsParameter(st, a) { return true; };
+                };
+            };
+            for a in x.args { if !isSize(st, a) && !isRegion(st, a) && selfExpands(st, name, a) { return true; }; };
+            return false;
+        },
+        TyKind::IfaceTrait | TyKind::Fn | TyKind::Tuple => {
+            for a in x.args { if selfExpands(st, name, a) { return true; }; };
+            return false;
+        },
+        TyKind::Array | TyKind::Addr | TyKind::Block | TyKind::Uninit | TyKind::Ref => { return selfExpands(st, name, nth(&x.args, 0)); },
+        _ => { return false; },
+    };
+};
+fn mentionsParameter(st: &St, t: Int) -> Bool ~ {
+    x = tyAt(st, resolve(st, t));
+    match x.kind {
+        TyKind::Param | TyKind::LifetimeParam | TyKind::IfaceParam => { return true; },
+        TyKind::IfaceTrait | TyKind::Fn | TyKind::Tuple | TyKind::Addr | TyKind::Block | TyKind::Uninit | TyKind::Ref | TyKind::MutRef => {
+            for a in &x.args { if mentionsParameter(st, a) { return true; }; };
+            return false;
+        },
+        TyKind::Array => { return mentionsParameter(st, nth(&x.args, 0)) || kindOf(st, resolve(st, nth(&x.args, 1))) = TyKind::SizeParam; },
+        TyKind::Named | TyKind::Proj => {
+            for a in &x.args {
+                if isSize(st, a) { if kindOf(st, resolve(st, a)) = TyKind::SizeParam { return true; }; }
+                else if isRegion(st, a) { }
+                else if mentionsParameter(st, a) { return true; };
+            };
+            return false;
+        },
+        _ => { return false; },
+    };
+};
