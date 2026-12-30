@@ -101,10 +101,16 @@ import mir::encode::analysis {
 import mir::encode::checks {
     FnConversion,
     callNamesOf,
+    dynProgramCheckInit,
+    fnConversions,
+    fnIsInCallCycle,
     localTypeOf,
     reachesNameGraph,
     resolveProofCalleeNameInTable,
-    uniqueSuffixFnInTable
+    uniqueSuffixFnInTable,
+    reachesCanonical,
+    reachesInGraph,
+    traitStubDefaultName
 };
 import mir::encode::composites {
     TypedSteps,
@@ -197,10 +203,14 @@ import mir::encode::wire {
     checkStep,
     encStep,
     fresh,
+    currentFnTerm,
     freshLocal,
     freshLocalIn,
+    getTermCheckState,
     havocStep,
     internSymbol,
+    isEvalShrinks,
+    setEvalShrinks,
     literalBigInt,
     literalInt,
     localRef,
@@ -1232,78 +1242,260 @@ ghost fn proofPurityLegalControl(penv: &ProgramEnv, callee: &String, fnInfo: &Fn
 {
     return proofFnInfoPure(penv, callee, fnInfo);
 };
-fn proofCallVariantSteps(
+struct ProofTermResult {
+    pub ok: Bool,
+    pub skipPost: Bool,
+    pub extra: List<AstNode>,
+    pub steps: List<EncStep>,
+    pub state: BuildState
+};
+fn isUnvalidatedCyclicTraitStub(penv: &ProgramEnv, eff: &FnInfo) -> Bool ~ {
+    // Non-stub functions are validated directly, and a TraitStub with a default method
+    // `<Tr>::$default::<m>` is validated through that default method (which checks both body and
+    // ensures against the stub->default cycle). An abstract TraitStub in a cycle is never validated
+    // on its own, so refuse it unconditionally even if it declares `shrinks`.
+    if (*eff).meta.kind != FnKind::TraitStub { return false; };
+    if !fnIsInCallCycle(&penv.callGraph, &penv.checkToImpl, eff) { return false; };
+    defOpt = traitStubDefaultName(&(*eff).name);
+    if defOpt is Option::Some {
+        defName = (defOpt as Option::Some).value;
+        if fnTableContains(&penv.functions, &defName) { return false; };
+    };
+    return true;
+};
+fn proofCallIsUnvalidatedCyclicStub(penv: &ProgramEnv, callee: &String, fnInfo: &FnInfo) -> Bool ~ {
+    if !fnInfo.hasTerm {
+        canon = validatorSymbol(&penv.checkToImpl, callee);
+        if canon != *callee {
+            effIdx = fnTableIndex(&penv.functions, &canon);
+            if effIdx >= 0 && effIdx < size(&penv.functions.items) {
+                return isUnvalidatedCyclicTraitStub(penv, &get(penv.functions.items, effIdx));
+            };
+        };
+    };
+    return isUnvalidatedCyclicTraitStub(penv, fnInfo);
+};
+fn proofCallNeedsTermCheck(penv: &ProgramEnv, callee: &String, state: &BuildState) -> Bool ~ {
+    if state.inCalleeEnsures { return false; };
+    curFn = currentFnTerm(state);
+    if size(&curFn.bytes) = 0 { return false; };
+    canonCallee = validatorSymbol(&penv.checkToImpl, callee);
+    return reachesInGraph(&penv.callGraph, &canonCallee, &curFn);
+};
+fn failProofShrinksCheck(note: String, extra: List<AstNode>, state: BuildState) -> ProofTermResult ~ {
+    zero = literalInt(0, state);
+    if !zero.ok {
+        stF = zero.state;
+        stF.hardRefusal = true;
+        return ProofTermResult { ok: false, skipPost: true, extra: extra, steps: [], state: stF };
+    };
+    stZ = zero.state;
+    stZ.hasProofCallPre = true;
+    stZ.hasSelectedCallPre = true;
+    return ProofTermResult {
+        ok: true,
+        skipPost: true,
+        extra: extra,
+        steps: [maybeWithNote(stZ.keepNotes, note, checkStep(2, termRef(zero.id), termRef(zero.id)))],
+        state: stZ
+    };
+};
+fn proofCallVariantStepsFor(
     penv: &ProgramEnv,
-    callee: &FnInfo,
+    eff: &FnInfo,
+    known: &List<Token>,
+    useImpl: Bool,
+    argOps: &List<List<Token>>,
     env: &SplitEnv,
+    resultLocal: Int,
+    savedDepth: Int,
     extra: List<AstNode>,
     state: BuildState
-) -> ArenaStepsResult ~ {
-    ct = state.proofDiag.callerTerm;
-    if ct.callerFnIdx < 0 || ct.callerFnIdx >= size(&penv.functions.items) {
-        return ArenaStepsResult { ok: true, extra: extra, steps: [], state: state };
+) -> ProofTermResult ~ {
+    if isEvalShrinks(&state) {
+        stRec = state;
+        stRec.hardRefusal = true;
+        return ProofTermResult { ok: false, skipPost: true, extra: extra, steps: [], state: stRec };
     };
-    callerFn = &get(penv.functions.items, ct.callerFnIdx);
-    rec = callee.name = (*callerFn).name;
-    if !rec && ct.callerRecursive != 0 {
-        rec = reachesNameGraph(&penv.callGraph, callerFn, &callee.name, &(*callerFn).name);
+    tc = getTermCheckState(&state);
+    termOpt = if (*eff).hasTerm { terminationAt(&penv.baseArena, &extra, (*eff).termNode) } else { Option::None };
+    if !(*eff).hasTerm || termOpt is Option::None {
+        shrinksNote2 = "a shrinks clause of ".concatString(&(*eff).name).concatStr(", which calls itself (directly or through another function) and says nothing shrinks");
+        return failProofShrinksCheck(shrinksNote2, extra, state);
     };
-    if !rec {
-        return ArenaStepsResult { ok: true, extra: extra, steps: [], state: state };
+    ctVal = (termOpt as Option::Some).value;
+    if ctVal is AstTermination::MayDiverge {
+        stD = state;
+        stD.hardRefusal = true;
+        return ProofTermResult { ok: false, skipPost: true, extra: extra, steps: [], state: stD };
     };
-    ti = TermInfo { hasTerm: ct.hasTerm, isParts: ct.isParts, callerRef: ct.callerRef };
-    if !ti.hasTerm && (*callerFn).hasTerm && !mayDivergeFn(&penv.baseArena, &extra, callerFn) {
-        return failHardProofCall(extra, state);
+    calleeIsParts = ctVal is AstTermination::Parts;
+    if tc.isParts != calleeIsParts {
+        kindNote = "a shrinks clause of ".concatString(&(*eff).name).concatStr(" matching ").concat(&tc.currentFn);
+        return failProofShrinksCheck(kindNote, extra, state);
     };
-    varStep = directCallVariantSteps(penv, callerFn, callee, env, &ti, true, extra, state);
-    if !varStep.ok {
-        return failHardProofCall(varStep.extra, varStep.state);
+    expr = 0 - 1;
+    if ctVal is AstTermination::Counting {
+        expr = (ctVal as AstTermination::Counting).e;
+    } else if ctVal is AstTermination::Parts {
+        expr = (ctVal as AstTermination::Parts).e;
+    } else {
+        stU = state;
+        stU.hardRefusal = true;
+        return ProofTermResult { ok: false, skipPost: true, extra: extra, steps: [], state: stU };
     };
-    return varStep;
+    evalEnv = if useImpl {
+        let implBindings: HashMap<Int, List<Token>> = HashMap::new();
+        for i in 0..size(&(*eff).params) {
+            if i < size(argOps) {
+                implBindings.insert(get(&(*eff).params, i), clone(get(argOps, i)));
+            };
+        };
+        withCallTypes(remapProofCallEnv(penv, &(*eff).env, &implBindings, resultLocal), eff, known)
+    } else {
+        clone(*env)
+    };
+    // Evaluate callee shrinks at `savedDepth` so pure non-recursive helper functions inside `shrinks`
+    // keep their postconditions, while `setEvalShrinks(true)` prevents re-entering cyclic shrinks.
+    evalSt = withInlineDepthState(setEvalShrinks(state, true), savedDepth);
+    ev = exprOperand(penv, &evalEnv, expr, extra, evalSt);
+    if !ev.ok {
+        stE = withInlineDepthState(setEvalShrinks(ev.state, false), savedDepth +| 1);
+        stE.hardRefusal = true;
+        return ProofTermResult { ok: false, skipPost: true, extra: ev.extra, steps: [], state: stE };
+    };
+    stEv = withInlineDepthState(setEvalShrinks(ev.state, false), savedDepth +| 1);
+    stEv.hasProofCallPre = true;
+    stEv.hasSelectedCallPre = true;
+    measureNote = "the measure of ".concatString(&(*eff).name).concatStr(" (its shrinks) is smaller at this call");
+    callerRef = clone(tc.callerRef);
+    chk = if tc.isParts {
+        maybeWithNote(stEv.keepNotes, measureNote, encStep(ExecutionStep::CheckWithin { inner: ev.value, outer: callerRef }))
+    } else {
+        maybeWithNote(stEv.keepNotes, measureNote, checkStep(2, ev.value, callerRef))
+    };
+    ev.steps.push(chk);
+    p4tTerm = mem::replace(&mut ev.steps, []);
+    return ProofTermResult { ok: true, skipPost: false, extra: ev.extra, steps: p4tTerm, state: stEv };
 };
-fn proofCallFactsForAdmitted(penv: &ProgramEnv, extra: List<AstNode>, callee: &String, fnInfo: &FnInfo, known: &List<Token>, refs: &List<ValueRef>, resultLocal: Int, state: BuildState) -> ArenaStepsResult ~ {
+fn proofCallEarlyTermCheck(penv: &ProgramEnv, callee: &String, fnInfo: &FnInfo, extra: List<AstNode>, state: BuildState) -> ProofTermResult ~ {
+    if proofCallIsUnvalidatedCyclicStub(penv, callee, fnInfo) {
+        shrinksNoteC = "a shrinks clause of ".concatString(&fnInfo.name).concatStr(", which calls itself (directly or through another function) and says nothing shrinks");
+        return failProofShrinksCheck(shrinksNoteC, extra, state);
+    };
+    if !proofCallNeedsTermCheck(penv, callee, &state) {
+        return ProofTermResult { ok: true, skipPost: false, extra: extra, steps: [], state: state };
+    };
+    tc = getTermCheckState(&state);
+    if !tc.ready {
+        shrinksNoteR = "a shrinks clause of ".concatString(&tc.currentFn).concatStr(" is not yet established in requires or shrinks");
+        return failProofShrinksCheck(shrinksNoteR, extra, state);
+    };
+    return ProofTermResult { ok: true, skipPost: false, extra: extra, steps: [], state: state };
+};
+fn proofCallVariantSteps(
+    penv: &ProgramEnv,
+    callee: &String,
+    fnInfo: &FnInfo,
+    known: &List<Token>,
+    argOps: &List<List<Token>>,
+    env: &SplitEnv,
+    resultLocal: Int,
+    savedDepth: Int,
+    extra: List<AstNode>,
+    state: BuildState
+) -> ProofTermResult ~ {
+    if proofCallIsUnvalidatedCyclicStub(penv, callee, fnInfo) {
+        shrinksNoteC = "a shrinks clause of ".concatString(&fnInfo.name).concatStr(", which calls itself (directly or through another function) and says nothing shrinks");
+        return failProofShrinksCheck(shrinksNoteC, extra, state);
+    };
+    if !proofCallNeedsTermCheck(penv, callee, &state) {
+        return ProofTermResult { ok: true, skipPost: false, extra: extra, steps: [], state: state };
+    };
+    tc = getTermCheckState(&state);
+    if !tc.ready {
+        shrinksNoteR = "a shrinks clause of ".concatString(&tc.currentFn).concatStr(" is not yet established in requires or shrinks");
+        return failProofShrinksCheck(shrinksNoteR, extra, state);
+    };
+    if !tc.hasTerm {
+        shrinksNote = "a shrinks clause of ".concatString(&tc.currentFn).concatStr(", which calls itself (directly or through another function) and says nothing shrinks");
+        return failProofShrinksCheck(shrinksNote, extra, state);
+    };
+    if !fnInfo.hasTerm {
+        canon = validatorSymbol(&penv.checkToImpl, callee);
+        if canon != *callee {
+            effIdx = fnTableIndex(&penv.functions, &canon);
+            if effIdx >= 0 && effIdx < size(&penv.functions.items) {
+                return proofCallVariantStepsFor(penv, &get(penv.functions.items, effIdx), known, true, argOps, env, resultLocal, savedDepth, extra, state);
+            };
+        };
+    };
+    return proofCallVariantStepsFor(penv, fnInfo, known, false, argOps, env, resultLocal, savedDepth, extra, state);
+};
+fn failProofCallMode(isExpr: Bool, extra: List<AstNode>, state: BuildState) -> ArenaStepsResult ~ {
+    if isExpr { return ArenaStepsResult { ok: false, extra: extra, steps: [], state: state }; };
+    return failHardProofCall(extra, state);
+};
+fn proofCallFactsForAdmittedMode(penv: &ProgramEnv, extra: List<AstNode>, callee: &String, fnInfo: &FnInfo, known: &List<Token>, refs: &List<ValueRef>, resultLocal: Int, state: BuildState, isExpr: Bool) -> ArenaStepsResult ~ {
     if fnInfo.hasTerm {
         term = terminationAt(&penv.baseArena, &extra, fnInfo.termNode);
         if term is Option::Some && (term as Option::Some).value is AstTermination::MayDiverge {
-            return failHardProofCall(extra, state);
+            return failProofCallMode(isExpr, extra, state);
         };
     };
+    earlyTerm = proofCallEarlyTermCheck(penv, callee, fnInfo, extra, state);
+    if !earlyTerm.ok {
+        return failProofCallMode(isExpr, earlyTerm.extra, earlyTerm.state);
+    };
+    if earlyTerm.skipPost {
+        return ArenaStepsResult { ok: true, extra: earlyTerm.extra, steps: earlyTerm.steps, state: earlyTerm.state };
+    };
+    extra = earlyTerm.extra;
+    state = earlyTerm.state;
+    needsTerm = proofCallNeedsTermCheck(penv, callee, &state);
     tags = requireNarrowedProofArgs(fnInfo, refs, state);
     tagSteps = tags.steps;
     state = tags.state;
     if !tags.ok {
+        if isExpr { return ArenaStepsResult { ok: false, extra: extra, steps: tagSteps, state: state }; };
         return failHardProofCall(extra, state);
     };
     paramCount = size(&fnInfo.params) -| realSizeParamCount(&fnInfo.sizeParams);
     bindCount = if size(refs) = size(&fnInfo.params) { size(&fnInfo.params) } else { paramCount };
     if (paramCount != size(refs) && size(&fnInfo.params) != size(refs)) || paramCount < 0 || bindCount < 0 {
-        return failHardProofCall(extra, state);
+        return failProofCallMode(isExpr, extra, state);
     };
     reqClauses = contractClauses(&penv.baseArena, &extra, fnInfo.requiresNode);
     if !reqClauses.ok {
-        return failHardProofCall(extra, state);
+        return failProofCallMode(isExpr, extra, state);
     };
-    hasMandatoryPre = size(&reqClauses.items) > 0;
+    hasMandatoryPre = size(&reqClauses.items) > 0 || needsTerm;
     argOps = [];
     for r in refs {
         tok = refOperandTokens(&state, r);
         if !tok.found {
-            if hasMandatoryPre && !(state.inCalleeEnsures && !fnInfo.isSelected) { return failHardProofCall(extra, state); };
+            if hasMandatoryPre && (isExpr || !(state.inCalleeEnsures && !fnInfo.isSelected)) {
+                return failProofCallMode(isExpr, extra, state);
+            };
             return ArenaStepsResult { ok: true, extra: extra, steps: tagSteps, state: state };
         };
         argOps.push(tok.tokens);
     };
-    implName0 = validatorSymbol(&penv.checkToImpl, callee);
-    maxDepth = if implName0 != callee { 2 } else { 1 };
-    if maxDepth = 1 && !state.inTemplate && state.inlineDepth = 1 && fnInfo.isSelected && !ensuresHasUserCall(penv, &extra, &fnInfo.env, fnInfo.ensuresNode) {
-        maxDepth = 2;
+    omitPost = if isExpr {
+        state.inlineDepth > 0
+    } else {
+        implName0 = validatorSymbol(&penv.checkToImpl, callee);
+        maxDepth = if implName0 != callee { 2 } else { 1 };
+        if maxDepth = 1 && !state.inTemplate && state.inlineDepth = 1 && fnInfo.isSelected && !ensuresHasUserCall(penv, &extra, &fnInfo.env, fnInfo.ensuresNode) {
+            maxDepth = 2;
+        };
+        state.inTemplate || state.inlineDepth >= maxDepth
     };
-    omitPost = state.inTemplate || state.inlineDepth >= maxDepth;
     if omitPost && (!hasMandatoryPre || (state.inCalleeEnsures && !fnInfo.isSelected)) {
         return ArenaStepsResult { ok: true, extra: extra, steps: tagSteps, state: state };
     };
     if state.inlineDepth >= 8 {
-        return failHardProofCall(extra, state);
+        return failProofCallMode(isExpr, extra, state);
     };
     let bindings: HashMap<Int, List<Token>> = HashMap::new();
     for i in 0..bindCount {
@@ -1311,12 +1503,11 @@ fn proofCallFactsForAdmitted(penv: &ProgramEnv, extra: List<AstNode>, callee: &S
             bindings.insert(get(&fnInfo.params, i), clone(get(&argOps, i)));
         };
     };
-    env = remapProofCallEnv(penv, &fnInfo.env, &bindings, resultLocal);
-    env = withCallTypes(env, fnInfo, known);
+    env = withCallTypes(remapProofCallEnv(penv, &fnInfo.env, &bindings, resultLocal), fnInfo, known);
     savedDepth = state.inlineDepth;
     deeper = withInlineDepthState(state, savedDepth +| 1);
     let rangeSteps: List<EncStep> = tagSteps;
-    if !deeper.symbols.skipIntRangeChecks {
+    if isExpr || !deeper.symbols.skipIntRangeChecks {
         for i in 0..bindCount {
             if i < size(refs) && i < size(&fnInfo.params) {
                 lt = localTypeOf(fnInfo, get(&fnInfo.params, i));
@@ -1333,51 +1524,73 @@ fn proofCallFactsForAdmitted(penv: &ProgramEnv, extra: List<AstNode>, callee: &S
     required = functionContractWithDefs(penv, fnInfo.requiresNode, false, RuleState { ok: true, extra: extra, steps: rangeSteps, state: deeper, env: clone(env), nextLocal: 0 });
     reqRs = required.ruleState;
     if !reqRs.ok {
+        if isExpr { return ArenaStepsResult { ok: false, extra: reqRs.extra, steps: reqRs.steps, state: withInlineDepthState(reqRs.state, savedDepth) }; };
         return failHardProofCall(reqRs.extra, withInlineDepthState(reqRs.state, savedDepth));
     };
     if hasMandatoryPre && size(&reqRs.steps) > 0 {
         reqRs.state.hasProofCallPre = true;
         if fnInfo.isSelected { reqRs.state.hasSelectedCallPre = true; };
     };
-    if omitPost {
-        return ArenaStepsResult { ok: true, extra: reqRs.extra, steps: reqRs.steps, state: withInlineDepthState(reqRs.state, savedDepth) };
+    termRes = proofCallVariantSteps(penv, callee, fnInfo, known, &argOps, &env, resultLocal, savedDepth, reqRs.extra, reqRs.state);
+    if !termRes.ok {
+        return failProofCallMode(isExpr, termRes.extra, withInlineDepthState(termRes.state, savedDepth));
     };
-    varStep = proofCallVariantSteps(penv, fnInfo, &env, reqRs.extra, reqRs.state);
-    if !varStep.ok {
-        return ArenaStepsResult { ok: false, extra: varStep.extra, steps: [], state: withInlineDepthState(varStep.state, savedDepth) };
+    preExtra = termRes.extra;
+    preSteps = appendSteps(reqRs.steps, &termRes.steps);
+    preState = termRes.state;
+    if omitPost || termRes.skipPost {
+        return ArenaStepsResult { ok: true, extra: preExtra, steps: preSteps, state: withInlineDepthState(preState, savedDepth) };
     };
-    vExtra = varStep.extra;
-    vSteps = if size(&varStep.steps) > 0 { appendSteps(reqRs.steps, &varStep.steps) } else { reqRs.steps };
-    vState = varStep.state;
-    withRet = if vState.symbols.skipIntRangeChecks {
-        StepsResult { ok: true, steps: vSteps, state: vState }
+    withRet = if preState.symbols.skipIntRangeChecks {
+        StepsResult { ok: true, steps: preSteps, state: preState }
     } else {
-        assumeReturnIntBounds(penv, fnInfo, resultLocal, vSteps, markProofCallReturn(&penv.storage, fnInfo, refs, resultLocal, vState))
+        assumeReturnIntBounds(penv, fnInfo, resultLocal, preSteps, markProofCallReturn(&penv.storage, fnInfo, refs, resultLocal, preState))
     };
     if !withRet.ok {
-        return ArenaStepsResult { ok: false, extra: vExtra, steps: [], state: withInlineDepthState(withRet.state, savedDepth) };
+        return ArenaStepsResult { ok: false, extra: preExtra, steps: [], state: withInlineDepthState(withRet.state, savedDepth) };
     };
     savedEns = mem::replace(&mut withRet.state.inCalleeEnsures, true);
     savedSkip = mem::replace(&mut withRet.state.symbols.skipIntRangeChecks, true);
-    promised = calleeEnsuresContractWithDefs(penv, &required.defs, fnInfo.ensuresNode, RuleState { ok: true, extra: vExtra, steps: withRet.steps, state: withRet.state, env: env, nextLocal: 0 });
+    promised = calleeEnsuresContractWithDefs(penv, &required.defs, fnInfo.ensuresNode, RuleState { ok: true, extra: preExtra, steps: withRet.steps, state: withRet.state, env: env, nextLocal: 0 });
     promRs = promised.ruleState;
     dSkip = mem::replace(&mut promRs.state.symbols.skipIntRangeChecks, savedSkip);
     dEns = mem::replace(&mut promRs.state.inCalleeEnsures, savedEns);
     if !promRs.ok {
-        return ArenaStepsResult { ok: false, extra: promRs.extra, steps: [], state: withInlineDepthState(promRs.state, savedDepth) };
+        return ArenaStepsResult { ok: false, extra: promRs.extra, steps: if isExpr { promRs.steps } else { [] }, state: withInlineDepthState(promRs.state, savedDepth) };
     };
     pExtra = promRs.extra;
     pSteps = promRs.steps;
     pState = promRs.state;
     implName = validatorSymbol(&penv.checkToImpl, callee);
     if implName != callee && !pState.isCopy && fnTableContains(&penv.functions, &implName) {
-        implFacts = proofCallFacts(penv, pExtra, &implName, known, refs, resultLocal, withInlineDepthState(pState, 0));
+        nextDepth = if isExpr { savedDepth } else { 0 };
+        implFacts = proofCallFactsMode(penv, pExtra, &implName, known, refs, resultLocal, withInlineDepthState(pState, nextDepth), isExpr);
         if !implFacts.ok {
-            return ArenaStepsResult { ok: false, extra: implFacts.extra, steps: [], state: withInlineDepthState(implFacts.state, savedDepth) };
+            return ArenaStepsResult { ok: false, extra: implFacts.extra, steps: if isExpr { implFacts.steps } else { [] }, state: withInlineDepthState(implFacts.state, savedDepth) };
         };
         return ArenaStepsResult { ok: true, extra: implFacts.extra, steps: appendSteps(pSteps, &implFacts.steps), state: withInlineDepthState(implFacts.state, savedDepth) };
     };
     return ArenaStepsResult { ok: true, extra: pExtra, steps: pSteps, state: withInlineDepthState(pState, savedDepth) };
+};
+fn proofCallFactsMode(penv: &ProgramEnv, extra: List<AstNode>, callee: &String, known: &List<Token>, refs: &List<ValueRef>, resultLocal: Int, state: BuildState, isExpr: Bool) -> ArenaStepsResult ~ {
+    if !isExpr {
+        return proofCallFacts(penv, extra, callee, known, refs, resultLocal, state);
+    };
+    if !proofCalleeAdmitted(penv, callee) {
+        return ArenaStepsResult { ok: true, extra: extra, steps: [], state: state };
+    };
+    fi = fnTableIndex(&penv.functions, callee);
+    if fi < 0 || fi >= size(&penv.functions.items) {
+        return ArenaStepsResult { ok: true, extra: extra, steps: [], state: state };
+    };
+    fnInfo = &get(penv.functions.items, fi);
+    if !proofCallFnAdmitted(penv, callee, fnInfo) {
+        return ArenaStepsResult { ok: true, extra: extra, steps: [], state: state };
+    };
+    return proofCallFactsForAdmittedMode(penv, extra, callee, fnInfo, known, refs, resultLocal, state, true);
+};
+fn proofCallFactsForAdmitted(penv: &ProgramEnv, extra: List<AstNode>, callee: &String, fnInfo: &FnInfo, known: &List<Token>, refs: &List<ValueRef>, resultLocal: Int, state: BuildState) -> ArenaStepsResult ~ {
+    return proofCallFactsForAdmittedMode(penv, extra, callee, fnInfo, known, refs, resultLocal, state, false);
 };
 fn proofCallFactsFor(penv: &ProgramEnv, extra: List<AstNode>, callee: &String, fnInfo: &FnInfo, known: &List<Token>, refs: &List<ValueRef>, resultLocal: Int, state: BuildState) -> ArenaStepsResult
     [{}]
@@ -2741,45 +2954,69 @@ fn entryVariantSteps(
     extra: List<AstNode>,
     state: BuildState
 ) -> EntryVariantResult ~ {
-    if !fnInfo.hasTerm {
-        return EntryVariantResult { ok: true, extra: extra, steps: [], termInfo: noTermInfo(), callerRecursive: 0 - 1, state: state };
+    recursive = fnIsInCallCycle(&penv.callGraph, &penv.checkToImpl, fnInfo);
+    hasTerm = fnInfo.hasTerm;
+    termNode = fnInfo.termNode;
+    evalEnv = clone(*specEnv);
+    if !hasTerm && fnInfo.meta.kind = FnKind::TraitCheck && recursive {
+        implName = validatorSymbol(&penv.checkToImpl, &fnInfo.name);
+        if implName != fnInfo.name {
+            ifi = fnTableIndex(&penv.functions, &implName);
+            if ifi >= 0 && ifi < size(&penv.functions.items) {
+                implFn = &get(penv.functions.items, ifi);
+                if (*implFn).hasTerm && size(&(*implFn).params) = size(&fnInfo.params) {
+                    hasTerm = true;
+                    termNode = (*implFn).termNode;
+                    evalEnv = remapCalleeEnv(penv, implFn, &fnInfo.params);
+                };
+            };
+        };
     };
-    term = terminationAt(&penv.baseArena, &extra, fnInfo.termNode);
+    if !hasTerm {
+        return EntryVariantResult { ok: true, extra: extra, steps: [], termInfo: noTermInfo(), callerRecursive: if recursive { 1 } else { 0 }, state: state };
+    };
+    term = terminationAt(&penv.baseArena, &extra, termNode);
     if term is Option::None {
         return EntryVariantResult { ok: true, extra: extra, steps: [], termInfo: noTermInfo(), callerRecursive: 0 - 1, state: state };
     };
     termVal = (term as Option::Some).value;
-    recursive = false;
-    cgIdx = penv.callGraph.lookupIndex(&fnInfo.name);
-    if cgIdx >= 0 {
-        cgRef = penv.callGraph.valueRefAt(cgIdx);
-        for ci in 0..size(cgRef) {
-            if ci < size(cgRef) && !recursive && reachesNameGraph(&penv.callGraph, fnInfo, &get(*cgRef, ci), &fnInfo.name) { recursive = true; };
-        };
-    } else {
-        cnames = callNamesOf(fnInfo);
-        for c in &cnames {
-            if !recursive && reachesNameGraph(&penv.callGraph, fnInfo, c, &fnInfo.name) { recursive = true; };
-        };
-    };
     recFlag = if recursive { 1 } else { 0 };
     if termVal is AstTermination::Counting {
         expr = (termVal as AstTermination::Counting).e;
-        ev = exprOperand(penv, specEnv, expr, extra, state);
+        ev = exprOperand(penv, &evalEnv, expr, extra, state);
         if !ev.ok { return EntryVariantResult { ok: false, extra: ev.extra, steps: [], termInfo: noTermInfo(), callerRecursive: recFlag, state: ev.state }; };
         zero = literalInt(0, ev.state);
         if !zero.ok { return EntryVariantResult { ok: false, extra: ev.extra, steps: [], termInfo: noTermInfo(), callerRecursive: recFlag, state: zero.state }; };
-        ev.steps.push(checkStep(3, termRef(zero.id), clone(ev.value))); p4t6 = mem::replace(&mut ev.steps, []); steps = p4t6;
+        ev.steps.push(checkStep(3, termRef(zero.id), clone(ev.value)));
+        callerVal = ev.value;
+        stFinal = zero.state;
+        // Snapshot mutable entry locals so parameter reassignment cannot inflate the baseline measure.
+        if recursive && callerVal is ValueRef::Local {
+            snap = freshLocal(stFinal);
+            ev.steps.push(assignStep(snap.id, clone(callerVal)));
+            callerVal = localRef(snap.id);
+            stFinal = snap.state;
+        };
+        p4t6 = mem::replace(&mut ev.steps, []); steps = p4t6;
         ti = noTermInfo();
-        if recursive { ti = TermInfo { hasTerm: true, isParts: false, callerRef: ev.value }; };
-        return EntryVariantResult { ok: true, extra: ev.extra, steps: steps, termInfo: ti, callerRecursive: recFlag, state: zero.state };
+        if recursive { ti = TermInfo { hasTerm: true, isParts: false, callerRef: callerVal }; };
+        return EntryVariantResult { ok: true, extra: ev.extra, steps: steps, termInfo: ti, callerRecursive: recFlag, state: stFinal };
     };
     if termVal is AstTermination::Parts && recursive {
         expr = (termVal as AstTermination::Parts).e;
-        ev = exprOperand(penv, specEnv, expr, extra, state);
+        ev = exprOperand(penv, &evalEnv, expr, extra, state);
         if !ev.ok { return EntryVariantResult { ok: false, extra: ev.extra, steps: [], termInfo: noTermInfo(), callerRecursive: recFlag, state: ev.state }; };
-        ti = TermInfo { hasTerm: true, isParts: true, callerRef: ev.value };
-        return EntryVariantResult { ok: true, extra: ev.extra, steps: ev.steps, termInfo: ti, callerRecursive: recFlag, state: ev.state };
+        callerValP = ev.value;
+        stFinalP = ev.state;
+        if callerValP is ValueRef::Local {
+            snapP = freshLocal(stFinalP);
+            ev.steps.push(assignStep(snapP.id, clone(callerValP)));
+            callerValP = localRef(snapP.id);
+            stFinalP = snapP.state;
+        };
+        p4t6p = mem::replace(&mut ev.steps, []);
+        ti = TermInfo { hasTerm: true, isParts: true, callerRef: callerValP };
+        return EntryVariantResult { ok: true, extra: ev.extra, steps: p4t6p, termInfo: ti, callerRecursive: recFlag, state: stFinalP };
     };
     return EntryVariantResult { ok: true, extra: extra, steps: [], termInfo: noTermInfo(), callerRecursive: recFlag, state: state };
 };
@@ -3810,31 +4047,48 @@ fn maybeTagReaderCall(penv: &ProgramEnv, calleeName: &String, argRefs: List<Valu
     p4t10 = argRefs; p4t10.push(termRef(tagLit.id));
     return ReaderTagStep { ok: true, argRefs: p4t10, state: tagLit.state };
 };
-fn directCallVariantSteps(
+fn directCallVariantStepsFor(
     penv: &ProgramEnv,
     caller: &FnInfo,
-    callee: &FnInfo,
+    eff: &FnInfo,
+    useImpl: Bool,
+    snapLocals: &List<Int>,
     env: &SplitEnv,
     termInfo: &TermInfo,
     recursiveCall: Bool,
     extra: List<AstNode>,
     state: BuildState
 ) -> ArenaStepsResult ~ {
-    calleeHasTerm = callee.hasTerm;
-    calleeTerm = terminationAt(&penv.baseArena, &extra, callee.termNode);
+    calleeHasTerm = (*eff).hasTerm;
+    calleeTerm = if calleeHasTerm { terminationAt(&penv.baseArena, &extra, (*eff).termNode) } else { Option::None };
+    if isUnvalidatedCyclicTraitStub(penv, eff) {
+        zeroS = literalInt(0, state);
+        if !zeroS.ok { return ArenaStepsResult { ok: false, extra: extra, steps: [], state: zeroS.state }; };
+        stubNote = "a shrinks clause of ".concatString(&(*eff).name).concatStr(", which calls itself (directly or through another function) and says nothing shrinks");
+        return ArenaStepsResult { ok: true, extra: extra, steps: [maybeWithNote(zeroS.state.keepNotes, stubNote, checkStep(2, termRef(zeroS.id), termRef(zeroS.id)))], state: zeroS.state };
+    };
     if termInfo.hasTerm && recursiveCall && calleeHasTerm && calleeTerm is Option::Some {
         ctVal = (calleeTerm as Option::Some).value;
         expr = 0 - 1;
+        calleeIsParts = false;
         if ctVal is AstTermination::Counting {
             expr = (ctVal as AstTermination::Counting).e;
         } else if ctVal is AstTermination::Parts {
             expr = (ctVal as AstTermination::Parts).e;
+            calleeIsParts = true;
         } else {
             return ArenaStepsResult { ok: false, extra: extra, steps: [], state: state };
         };
-        ev = exprOperand(penv, env, expr, extra, state);
+        if termInfo.isParts != calleeIsParts {
+            zeroK = literalInt(0, state);
+            if !zeroK.ok { return ArenaStepsResult { ok: false, extra: extra, steps: [], state: zeroK.state }; };
+            kindNote = "a shrinks clause of ".concatString(&(*eff).name).concatStr(" matching ").concat(&caller.name);
+            return ArenaStepsResult { ok: true, extra: extra, steps: [maybeWithNote(zeroK.state.keepNotes, kindNote, checkStep(2, termRef(zeroK.id), termRef(zeroK.id)))], state: zeroK.state };
+        };
+        evalEnv = if useImpl { remapCalleeEnv(penv, eff, snapLocals) } else { clone(*env) };
+        ev = exprOperand(penv, &evalEnv, expr, extra, state);
         if !ev.ok { return ArenaStepsResult { ok: false, extra: ev.extra, steps: [], state: ev.state }; };
-        measureNote = "the measure of ".concatString(&callee.name).concatStr(" (its shrinks) is smaller at this call");
+        measureNote = "the measure of ".concatString(&(*eff).name).concatStr(" (its shrinks) is smaller at this call");
         chk = checkStep(2, ev.value, termInfo.callerRef);
         if termInfo.isParts {
             chk = maybeWithNote(ev.state.keepNotes, measureNote, encStep(ExecutionStep::CheckWithin { inner: ev.value, outer: termInfo.callerRef }));
@@ -3847,16 +4101,44 @@ fn directCallVariantSteps(
     if recursiveCall && (!calleeHasTerm || calleeTerm is Option::None) {
         zero = literalInt(0, state);
         if !zero.ok { return ArenaStepsResult { ok: false, extra: extra, steps: [], state: zero.state }; };
-        shrinksNote = "a shrinks clause of ".concatString(&callee.name).concatStr(", which calls itself (directly or through another function) and says nothing shrinks");
+        shrinksNote = "a shrinks clause of ".concatString(&(*eff).name).concatStr(", which calls itself (directly or through another function) and says nothing shrinks");
         return ArenaStepsResult { ok: true, extra: extra, steps: [maybeWithNote(zero.state.keepNotes, shrinksNote, checkStep(2, termRef(zero.id), termRef(zero.id)))], state: zero.state };
     };
     if calleeHasTerm && calleeTerm is Option::Some && (calleeTerm as Option::Some).value is AstTermination::MayDiverge && !mayDivergeFn(&penv.baseArena, &extra, caller) {
         zero = literalInt(0, state);
         if !zero.ok { return ArenaStepsResult { ok: false, extra: extra, steps: [], state: zero.state }; };
-        divNote = "that ".concatString(&callee.name).concatStr(" ends: it may diverge, and ").concat(&caller.name).concatStr(" may not");
+        divNote = "that ".concatString(&(*eff).name).concatStr(" ends: it may diverge, and ").concat(&caller.name).concatStr(" may not");
         return ArenaStepsResult { ok: true, extra: extra, steps: [maybeWithNote(zero.state.keepNotes, divNote, checkStep(2, termRef(zero.id), termRef(zero.id)))], state: zero.state };
     };
+    if recursiveCall && !termInfo.hasTerm && !mayDivergeFn(&penv.baseArena, &extra, caller) {
+        zeroC = literalInt(0, state);
+        if !zeroC.ok { return ArenaStepsResult { ok: false, extra: extra, steps: [], state: zeroC.state }; };
+        shrinksNoteC = "a shrinks clause of ".concatString(&caller.name).concatStr(", which calls itself (directly or through another function) and says nothing shrinks");
+        return ArenaStepsResult { ok: true, extra: extra, steps: [maybeWithNote(zeroC.state.keepNotes, shrinksNoteC, checkStep(2, termRef(zeroC.id), termRef(zeroC.id)))], state: zeroC.state };
+    };
     return ArenaStepsResult { ok: true, extra: extra, steps: [], state: state };
+};
+fn directCallVariantSteps(
+    penv: &ProgramEnv,
+    caller: &FnInfo,
+    callee: &FnInfo,
+    snapLocals: &List<Int>,
+    env: &SplitEnv,
+    termInfo: &TermInfo,
+    recursiveCall: Bool,
+    extra: List<AstNode>,
+    state: BuildState
+) -> ArenaStepsResult ~ {
+    if !callee.hasTerm {
+        canon = validatorSymbol(&penv.checkToImpl, &callee.name);
+        if canon != callee.name {
+            effIdx = fnTableIndex(&penv.functions, &canon);
+            if effIdx >= 0 && effIdx < size(&penv.functions.items) {
+                return directCallVariantStepsFor(penv, caller, &get(penv.functions.items, effIdx), true, snapLocals, env, termInfo, recursiveCall, extra, state);
+            };
+        };
+    };
+    return directCallVariantStepsFor(penv, caller, callee, false, snapLocals, env, termInfo, recursiveCall, extra, state);
 };
 fn localIsExactEq(caller: &FnInfo, local: Int) -> Bool ~ {
     for l in &caller.meta.exactEqLocals {
@@ -4015,7 +4297,7 @@ fn directCall(
     reqState = reqRs.state;
 
     // 5. Termination variant checks (SelfHostedMir.hs:1936-1947).
-    varStep = directCallVariantSteps(penv, caller, callee, &env, termInfo, recursiveCall, reqExtra, reqState);
+    varStep = directCallVariantSteps(penv, caller, callee, &snapLocals, &env, termInfo, recursiveCall, reqExtra, reqState);
     if !varStep.ok { return badCallProof(varStep.extra, varStep.state); };
     variantSteps = varStep.steps;
     vExtra2 = varStep.extra;
@@ -4574,7 +4856,10 @@ fn callProof(
                     return modelCallProof(penv, erasedLocals, caller, calleeFn, &mtag, &args, (dest as Option::Some).value, (target as Option::Some).value, extra, state);
                 };
             };
-            rec = reachesNameGraph(&penv.callGraph, caller, &cname, &caller.name);
+            canonCaller = validatorSymbol(&penv.checkToImpl, &caller.name);
+            canonCallee = validatorSymbol(&penv.checkToImpl, &cname);
+            isTraitCheckDelegation = caller.meta.kind = FnKind::TraitCheck && canonCallee = canonCaller;
+            rec = !isTraitCheckDelegation && reachesCanonical(&penv.callGraph, &penv.checkToImpl, &canonCallee, &canonCaller);
             return directCall(penv, erasedLocals, caller, calleeFn, &args, (dest as Option::Some).value, (target as Option::Some).value, termInfo, rec, extra, state);
         };
         // Generic region allocator call `<@r as <allocTrait>>::alloc|resize|free`: encode with Allocator's trait contract via System's impl

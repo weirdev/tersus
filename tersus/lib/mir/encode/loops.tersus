@@ -56,11 +56,11 @@ import mir::encode::calls {
     markStored,
     argsForCopy,
     calleeForTypes,
+    proofCallFactsForAdmittedMode,
+    proofCallFnAdmitted,
     proofCallStep,
     typesAtCall,
     typesOfBlanket,
-    proofCallFnAdmitted,
-    proofCallVariantSteps,
     proofCalleeAdmitted,
     proofFnInfoPure,
     proofSingleCalleePure,
@@ -248,6 +248,10 @@ fn remapProofCallEnv(penv: &ProgramEnv, baseEnv: &SplitEnv, bindings: &HashMap<I
     };
     return bindSplitLocal(SplitEnv { own: own, oldOwn: clone(baseEnv.oldOwn), sharedIdx: 0 - 1, onlyFnShared: false }, String::fromStr("return"), resultLocal);
 };
+fn exprProofCallFactsForAdmitted(penv: &ProgramEnv, callee: &String, fnInfo: &FnInfo, known: &List<Token>, refs: &List<ValueRef>, resultLocal: Int, extra: List<AstNode>, state: BuildState) -> RuleState ~ {
+    res = proofCallFactsForAdmittedMode(penv, extra, callee, fnInfo, known, refs, resultLocal, state, true);
+    return factsResult(res.ok, res.extra, res.steps, res.state);
+};
 fn exprProofCallFactsFor(penv: &ProgramEnv, callee: &String, fnInfo: &FnInfo, known: &List<Token>, refs: &List<ValueRef>, resultLocal: Int, extra: List<AstNode>, state: BuildState) -> RuleState
     [{}]
     [{
@@ -264,112 +268,7 @@ fn exprProofCallFactsFor(penv: &ProgramEnv, callee: &String, fnInfo: &FnInfo, kn
     if !proofCallFnAdmitted(penv, callee, fnInfo) {
         return factsResult(false, extra, [], state);
     };
-    if fnInfo.hasTerm {
-        term = terminationAt(&penv.baseArena, &extra, fnInfo.termNode);
-        if term is Option::Some && (term as Option::Some).value is AstTermination::MayDiverge {
-            return factsResult(false, extra, [], state);
-        };
-    };
-    tags = requireNarrowedProofArgs(fnInfo, refs, state);
-    tagSteps = tags.steps;
-    state = tags.state;
-    if !tags.ok { return factsResult(false, extra, tagSteps, state); };
-    realSp = 0;
-    for sp in &fnInfo.sizeParams {
-        if !(size(&sp.bytes) > 0 && (get(&sp.bytes, 0) = toByte(64) || get(&sp.bytes, 0) = toByte(39))) {
-            realSp = realSp +| 1;
-        };
-    };
-    paramCount = size(&fnInfo.params) -| realSp;
-    bindCount = if size(refs) = size(&fnInfo.params) { size(&fnInfo.params) } else { paramCount };
-    if (paramCount != size(refs) && size(&fnInfo.params) != size(refs)) || paramCount < 0 || bindCount < 0 {
-        return factsResult(false, extra, [], state);
-    };
-    reqClauses = contractClauses(&penv.baseArena, &extra, fnInfo.requiresNode);
-    if !reqClauses.ok {
-        return factsResult(false, extra, [], state);
-    };
-    hasMandatoryPre = size(&reqClauses.items) > 0;
-    argOps = [];
-    for r in refs {
-        tok = refOperandTokens(&state, r);
-        if !tok.found {
-            if hasMandatoryPre { return factsResult(false, extra, [], state); };
-            return factsResult(true, extra, tagSteps, state);
-        };
-        argOps.push(tok.tokens);
-    };
-    omitPost = state.inlineDepth > 0;
-    if omitPost && (!hasMandatoryPre || (state.inCalleeEnsures && !fnInfo.isSelected)) { return factsResult(true, extra, tagSteps, state); };
-    if state.inlineDepth >= 8 { return factsResult(false, extra, [], state); };
-    let bindings: HashMap<Int, List<Token>> = HashMap::new();
-    for i in 0..bindCount {
-        if i < size(&argOps) && i < size(&fnInfo.params) {
-            bindings.insert(get(&fnInfo.params, i), clone(get(&argOps, i)));
-        };
-    };
-    env = withCallTypes(remapProofCallEnv(penv, &fnInfo.env, &bindings, resultLocal), fnInfo, known);
-    savedDepth = state.inlineDepth;
-    deeper = withInlineDepth(state, savedDepth +| 1);
-    let rangeSteps: List<EncStep> = tagSteps;
-    for i in 0..bindCount {
-        if i < size(refs) && i < size(&fnInfo.params) {
-            lt = localTypeOf(fnInfo, get(&fnInfo.params, i));
-            if lt is Option::Some {
-                pt = (lt as Option::Some).value;
-                chk = checkProofArgBounds(penv, &pt, get(refs, i), rangeSteps, deeper);
-                if !chk.ok { return factsResult(false, extra, [], withInlineDepth(chk.state, savedDepth)); };
-                rangeSteps = chk.steps;
-                deeper = chk.state;
-            };
-        };
-    };
-    required = functionContractWithDefs(penv, fnInfo.requiresNode, false, RuleState { ok: true, extra: extra, steps: rangeSteps, state: deeper, env: clone(env), nextLocal: 0 });
-    reqRs = required.ruleState;
-    if !reqRs.ok {
-        return factsResult(false, reqRs.extra, reqRs.steps, withInlineDepth(reqRs.state, savedDepth));
-    };
-    if hasMandatoryPre && size(&reqRs.steps) > 0 {
-        reqRs.state.hasProofCallPre = true;
-        if fnInfo.isSelected { reqRs.state.hasSelectedCallPre = true; };
-    };
-    if omitPost {
-        return factsResult(true, reqRs.extra, reqRs.steps, withInlineDepth(reqRs.state, savedDepth));
-    };
-    varStep = proofCallVariantSteps(penv, fnInfo, &env, reqRs.extra, reqRs.state);
-    if !varStep.ok {
-        return factsResult(false, varStep.extra, [], withInlineDepth(varStep.state, savedDepth));
-    };
-    vExtra = varStep.extra;
-    vSteps = if size(&varStep.steps) > 0 { appendSteps(reqRs.steps, &varStep.steps) } else { reqRs.steps };
-    vState = varStep.state;
-    withRet = if vState.symbols.skipIntRangeChecks {
-        StepsResult { ok: true, steps: vSteps, state: vState }
-    } else {
-        assumeReturnIntBounds(penv, fnInfo, resultLocal, vSteps, markProofCallReturn(&penv.storage, fnInfo, refs, resultLocal, vState))
-    };
-    if !withRet.ok {
-        return factsResult(false, vExtra, [], withInlineDepth(withRet.state, savedDepth));
-    };
-    savedEns = mem::replace(&mut withRet.state.inCalleeEnsures, true);
-    savedSkip = mem::replace(&mut withRet.state.symbols.skipIntRangeChecks, true);
-    promised = calleeEnsuresContractWithDefs(penv, &required.defs, fnInfo.ensuresNode, RuleState { ok: true, extra: vExtra, steps: withRet.steps, state: withRet.state, env: env, nextLocal: 0 });
-    promRs = promised.ruleState;
-    dSkip = mem::replace(&mut promRs.state.symbols.skipIntRangeChecks, savedSkip);
-    dEns = mem::replace(&mut promRs.state.inCalleeEnsures, savedEns);
-    if !promRs.ok {
-        return factsResult(false, promRs.extra, promRs.steps, withInlineDepth(promRs.state, savedDepth));
-    };
-    pExtra = promRs.extra;
-    pSteps = promRs.steps;
-    pState = promRs.state;
-    implName = validatorSymbol(&penv.checkToImpl, callee);
-    if implName != callee && !pState.isCopy && fnTableContains(&penv.functions, &implName) {
-        implFacts = exprProofCallFacts(penv, &implName, known, refs, resultLocal, pExtra, withInlineDepth(pState, savedDepth));
-        if !implFacts.ok { return implFacts; };
-        return factsResult(true, implFacts.extra, appendSteps(pSteps, &implFacts.steps), withInlineDepth(implFacts.state, savedDepth));
-    };
-    return factsResult(true, pExtra, pSteps, withInlineDepth(pState, savedDepth));
+    return exprProofCallFactsForAdmitted(penv, callee, fnInfo, known, refs, resultLocal, extra, state);
 };
 fn exprProofCallFacts(penv: &ProgramEnv, callee: &String, known: &List<Token>, refs: &List<ValueRef>, resultLocal: Int, extra: List<AstNode>, state: BuildState) -> RuleState
     [{}]

@@ -23,6 +23,7 @@ import mir::analysis::fninfo {
     SplitEnv,
     bindSplitEnv,
     bindSplitLocal,
+    fnTableContains,
     isFnConstTokens,
     ownSeenBefore,
     sourceSuffix
@@ -1072,6 +1073,9 @@ fn isCallName(penv: &ProgramEnv, env: &SplitEnv, name: &String) -> Bool ~ {
     if lu.found {
         return isFnConstTokens(&lu.value);
     };
+    if penv.instanceTargets.contains(name) || fnTableContains(&penv.functions, name) {
+        return true;
+    };
     matches = 0;
     nOwn = size(&env.own);
     for i in 0..nOwn {
@@ -1139,7 +1143,7 @@ fn appendAssumedPrefix(out: List<EncStep>, prefix: &List<EncStep>, keepAllPrefix
         }] ~ {
         part = &get(prefix, k);
         if isKeptStep(&(*part).step) || (*part).step is ExecutionStep::Scoped { res.push(clone(*part)); }
-        else if !((*part).step is ExecutionStep::Check) && !((*part).step is ExecutionStep::RequireVariant) {
+        else if !((*part).step is ExecutionStep::Check) && !((*part).step is ExecutionStep::CheckWithin) && !((*part).step is ExecutionStep::RequireVariant) {
             return AssumedSteps { ok: false, steps: res };
         };
         k = k + 1;
@@ -1219,7 +1223,7 @@ fn ruleAssertionAssumeScalar(penv: &ProgramEnv, proofId: Int, relG: GhostRel, in
     resVal = result.value;
     resState = result.state;
     resState.symbols.inAssume = savedAssume;
-    keepAll = callsFunction(penv, &resExtra, &inEnv, proofId);
+    keepAll = callsFunction(penv, &resExtra, &inEnv, proofId) || resState.hasSelectedCallPre;
     assumed = assumedSteps(inSteps, &resSteps, &resVal, true, keepAll);
     return RuleState { ok: assumed.ok, extra: resExtra, steps: assumed.steps, state: resState, env: inEnv, nextLocal: inNextLocal };
 };
@@ -1264,7 +1268,7 @@ fn ruleAssertionAssumeGeneral(penv: &ProgramEnv, proofId: Int, input: RuleState)
             if result.ok {
                 resSteps = result.steps;
                 resVal = result.value;
-                keepAll = callsFunction(penv, &outExtra, &inEnv, proofId);
+                keepAll = callsFunction(penv, &outExtra, &inEnv, proofId) || outState.hasSelectedCallPre;
                 assumed = assumedSteps(outSteps, &resSteps, &resVal, true, keepAll);
                 outOk = assumed.ok;
                 outSteps = assumed.steps;
@@ -1490,6 +1494,7 @@ fn appendAssumedDefSteps(out: List<EncStep>, more: &List<EncStep>) -> AssumedSte
         part = &get(more, k);
         if isKeptStep(&(*part).step) { res.push(clone(*part)); }
         else if !((*part).step is ExecutionStep::Check)
+            && !((*part).step is ExecutionStep::CheckWithin)
             && !((*part).step is ExecutionStep::RequireVariant)
             && !((*part).step is ExecutionStep::Scoped) {
             return AssumedSteps { ok: false, steps: res };
@@ -1498,13 +1503,13 @@ fn appendAssumedDefSteps(out: List<EncStep>, more: &List<EncStep>) -> AssumedSte
     };
     return AssumedSteps { ok: true, steps: res };
 };
-fn appendDefAssignStep(inSteps: List<EncStep>, more: &List<EncStep>, assumeMode: Bool, local: Int, val: ValueRef) -> AssumedSteps
+fn appendDefAssignStep(inSteps: List<EncStep>, more: &List<EncStep>, assumeMode: Bool, keepAll: Bool, local: Int, val: ValueRef) -> AssumedSteps
     [{}]
     [{
         affirm size(return.steps) >= size(inSteps);
         affirm forall i in 0..size(inSteps): get(return.steps, i) === get(inSteps, i);
     }] ~ {
-    if assumeMode {
+    if assumeMode && !keepAll {
         kept = appendAssumedDefSteps(inSteps, more);
         if !kept.ok { return kept; };
         out = kept.steps;
@@ -1698,15 +1703,18 @@ fn applyRuleSectionDefWithNotes(
     converted = exprToProof(&penv.baseArena, outExtra, defE);
     outExtra = converted.extra;
     if converted.ok && ruleProofClosedTop(penv, &outEnv, forAxiom, &outExtra, &boundNames, converted.id) {
+        savedDefSelPre = mem::replace(&mut outState.hasSelectedCallPre, false);
         res = proofOperand(penv, outExtra, &outEnv, converted.id, outState);
         outExtra = res.extra;
         outState = res.state;
+        keepDefPre = outState.hasSelectedCallPre;
+        outState.hasSelectedCallPre = savedDefSelPre || keepDefPre;
         if res.ok {
             saved = freshLocal(outState);
             defLocal = saved.id;
             outState = saved.state;
             dDt0 = recordTempTypeFromHint(penv, &mut outState, defLocal, &res.value, res.tyHint);
-            app = appendDefAssignStep(outSteps, &res.steps, assumeMode, defLocal, res.value);
+            app = appendDefAssignStep(outSteps, &res.steps, assumeMode, keepDefPre, defLocal, res.value);
             outSteps = app.steps;
             if app.ok {
                 if outState.keepNotes {
@@ -2002,16 +2010,19 @@ fn bindRuleCallArgs(
             ok = false;
         } else {
             argId = get(args, i);
+            savedArgSelPre = mem::replace(&mut curState.hasSelectedCallPre, false);
             evalArg = proofOperand(penv, curExtra, inEnv, argId, curState);
             curExtra = evalArg.extra;
             curState = evalArg.state;
+            keepArgPre = curState.hasSelectedCallPre;
+            curState.hasSelectedCallPre = savedArgSelPre || keepArgPre;
             if !evalArg.ok {
                 ok = false;
             } else {
                 alloc = freshLocal(curState);
                 argLocal = alloc.id;
                 curState = copyProofValueMeta(alloc.state, &evalArg.value, argLocal);
-                app = appendDefAssignStep(curSteps, &evalArg.steps, assumeInputs, argLocal, evalArg.value);
+                app = appendDefAssignStep(curSteps, &evalArg.steps, assumeInputs, keepArgPre, argLocal, evalArg.value);
                 curSteps = app.steps;
                 if !app.ok {
                     ok = false;
@@ -2542,7 +2553,8 @@ fn assumeProof(penv: &ProgramEnv, proofId: Int, input: RuleState) -> RuleState
     inNextLocal = input.nextLocal;
     result = proofCheck(penv, inExtra, &inEnv, proofId, inState);
     if !result.ok { return RuleState { ok: false, extra: result.extra, steps: inSteps, state: result.state, env: inEnv, nextLocal: inNextLocal }; };
-    assumed = assumedSteps(inSteps, &result.steps, &result.value, false, false);
+    keepProofPre = callsFunction(penv, &result.extra, &inEnv, proofId) || result.state.hasSelectedCallPre;
+    assumed = assumedSteps(inSteps, &result.steps, &result.value, false, keepProofPre);
     return RuleState { ok: assumed.ok, extra: result.extra, steps: assumed.steps, state: result.state, env: inEnv, nextLocal: inNextLocal };
 };
 fn assumeRewrite(penv: &ProgramEnv, nameId: Int, argsId: Int, input: RuleState) -> RuleState
@@ -2921,9 +2933,12 @@ fn contractStepAssignProofVarWithDefs(penv: &ProgramEnv, assumeMode: Bool, nameI
         converted = exprToProof(&penv.baseArena, outExtra, exprId);
         outExtra = converted.extra;
         if converted.ok {
+            savedDefSelPre2 = mem::replace(&mut outState.hasSelectedCallPre, false);
             res = proofOperand(penv, outExtra, &outEnv, converted.id, outState);
             outExtra = res.extra;
             outState = res.state;
+            keepDefPre2 = outState.hasSelectedCallPre;
+            outState.hasSelectedCallPre = savedDefSelPre2 || keepDefPre2;
             if res.ok {
                 resSteps = res.steps;
                 resVal = res.value;
@@ -2931,7 +2946,7 @@ fn contractStepAssignProofVarWithDefs(penv: &ProgramEnv, assumeMode: Bool, nameI
                 local = saved.id;
                 outState = copyProofValueMeta(saved.state, &resVal, local);
                 dDt1 = recordTempTypeFromHint(penv, &mut outState, local, &resVal, res.tyHint);
-                app = appendDefAssignStep(outSteps, &resSteps, assumeMode, local, resVal);
+                app = appendDefAssignStep(outSteps, &resSteps, assumeMode, keepDefPre2, local, resVal);
                 outSteps = app.steps;
                 if app.ok {
                     if outState.keepNotes {
