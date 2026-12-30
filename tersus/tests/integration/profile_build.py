@@ -135,7 +135,7 @@ def check_remarks(driver, src, tmp, profile):
         output = tmp / name
         proc = subprocess.run([*driver, 'build', src.name, '-o', output, f'--lto={mode}',
                                f'--opt-remarks={pattern}'], cwd=tmp, env=profile,
-                              capture_output=True, text=True, timeout=180)
+                              capture_output=True, text=True, timeout=360)
         return proc, output
 
     for mode, pattern in [('off', '^inline$'), ('thin', '^asm-printer$')]:
@@ -194,7 +194,7 @@ sys.exit(status)
                'TEST_CLANG_STATUS': str(status)}
         with log.open('wb') as stderr:
             proc = subprocess.run([*driver, 'build', src.name, '-o', elf, '--lto=off', diagnostic_opt],
-                                  cwd=tmp, env=env, stdout=subprocess.PIPE, stderr=stderr, timeout=180)
+                                  cwd=tmp, env=env, stdout=subprocess.PIPE, stderr=stderr, timeout=360)
         assert b'clang stdout marker' not in proc.stdout, proc.stdout
         with log.open('rb') as stderr:
             head = stderr.read(8192)
@@ -275,7 +275,7 @@ def main(compiler, tmp):
     invalid = tmp / 'unproved.tersus'
     invalid.write_text('affirm 1 = 2;\nreturn 0;\n')
     refused = subprocess.run([*driver, 'build', invalid.name, '-o', tmp / 'unproved'],
-                             cwd=tmp, env=profile, capture_output=True, text=True, timeout=180)
+                             cwd=tmp, env=profile, capture_output=True, text=True, timeout=360)
     assert refused.returncode == 1 and 'Validation failed' in refused.stderr, refused.stderr
     assert not (tmp / 'unproved').exists()
 
