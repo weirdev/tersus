@@ -1,0 +1,87 @@
+import std::env { args };
+import std::process { Command, Stdio };
+import std::sys::linux { sysClose };
+
+import compiler::clioutput { writeTestOutput };
+import compiler::os { getExePath, joinPathStr, readStdinBlocking, sha256String, waitPidExit };
+import compiler::testselection { TestGroup };
+
+// Keep scheduling/reporting out of the bootstrap image. The checked-in
+// supervisor is an ordinary freestanding Tersus program, built by this binary.
+fn supervisedTest(extra: &List<String>) -> Bool ~ {
+    for a in extra {
+        if a.eqStr("-j") || a.eqStr("--format") || a.eqStr("--failed") || a.eqStr("--slowest") ||
+            a.eqStr("--shuffle") || a.eqStr("--repeat") || a.eqStr("--weights") || a.eqStr("--timeout-ms") ||
+            a.eqStr("--integration") || a.eqStr("--all") || a.eqStr("--corpus") { return true; };
+    };
+    return false;
+};
+fn historyPath(cache: &String, root: &String) -> String ~ {
+    return joinPathStr(cache, "failed-tests-").concat(sha256String(root));
+};
+fn supervise(root: &String, cache: &String, extra: &List<String>) -> Int ~ {
+    exe = getExePath();
+    if !exe.ok { return 2; };
+    argv = args();
+    stop = size(&argv) -| size(extra) -| 1;
+    pkg = "testrun=".concatString(joinPathStr(root, "tools/test"));
+    pass = [
+        "--repo-root".toString(),
+        clone(root),
+        "--cache-dir".toString(),
+        clone(cache),
+        "--package-root".toString(),
+        pkg,
+        "-O0".toString(),
+        "run".toString(),
+        joinPathStr(root, "tools/testrun.tersus"),
+        clone(exe.value),
+        clone(root),
+        historyPath(cache, root),
+        "--cli-pipe".toString(),
+        String::fromInt(stop),
+    ];
+    for a in &argv { pass.push(clone(a)); };
+    cmd = Command::new(exe.value.asStr()).args(&pass).stdin(Stdio::piped());
+    let Result::Ok { value: child } = cmd.spawn() else { return 2; };
+    // Child.wait closes stdin first. Keep the only writer alive across the
+    // intermediate `run` process so CLI death reaches the supervisor on fd 0.
+    (pid, writer, outFd, errFd) = child.intoRawParts();
+    rc = waitPidExit(pid);
+    closed = sysClose(writer);
+    return if rc < 0 { 2 } else { rc };
+};
+
+struct Address { pub group: Int, pub pick: Int };
+impl Clone for Address { };
+impl Copy for Address { };
+fn batchOrder(groups: &List<TestGroup>) -> Result<List<Address>, String> ~ {
+    input = readStdinBlocking(67108864);
+    if !input.ok || !input.value.endsWith("\n") { return Result::Err { error: "invalid test plan".toString() }; };
+    let lookup: HashMap<String, Address> = HashMap::new();
+    for g in 0..size(groups) {
+        group = get(groups, g);
+        for p in 0..size(&group.picks) {
+            pick = get(&group.picks, p);
+            if !lookup.insertIfAbsent(clone(pick.id), Address { group: g, pick: p }) {
+                return Result::Err { error: "ambiguous test plan".toString() };
+            };
+        };
+    };
+    let order: List<Address> = [];
+    source = input.value.asStr();
+    lines = source.lines();
+    while lines.pos < source.bytes.len ~ {
+        id = lines.nextLine(source).toString();
+        entry = lookup.lookup(&id, Address { group: 0 -| 1, pick: 0 });
+        if entry.group < 0 { return Result::Err { error: "unknown worker test: ".concatString(&id) }; };
+        order.push(entry);
+    };
+    return Result::Ok { value: order };
+};
+fn emitVerdict(id: &String, ok: Bool, skipped: Bool, ms: Int, detail: &String) -> Bool ~ {
+    tag = if skipped { "S " } else { if ok { "P " } else { "F " } };
+    header = tag.concatString(String::fromInt(ms)).concatStr(" ").concat(String::fromInt(size(&detail.bytes)))
+        .concatStr("\n").concat(id).concatStr("\n");
+    return writeTestOutput(&header) && writeTestOutput(detail);
+};

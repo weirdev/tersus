@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+"""Exercise the native supervisor and its compiler worker as a black box."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+from tempfile import TemporaryDirectory
+import xml.etree.ElementTree as ET
+
+from test_selection import path_id
+
+
+def case(name, expected):
+    return (f'CASE {name}\nKIND run-eq\nEXPECT 2\n{expected}\n\n'
+            'SOURCE 9\nreturn 7;\nEND\n')
+
+
+def exercise_recovery(compiler, tmp):
+    driver = tmp / 'testrun'
+    subprocess.run([compiler, '--package-root', f'testrun={Path.cwd()}/tools/test',
+                    '-O0', 'build', 'tools/testrun.tersus', '-o', driver], check=True)
+    fake = tmp / 'fake-compiler'
+    fake.write_text('''#!/usr/bin/env python3
+import os, signal, sys, time
+if '--list' in sys.argv:
+    print('one', 'two', 'three', sep='\\n')
+else:
+    for key in sys.stdin.read().splitlines():
+        if os.environ['FAULT'] == 'untimed':
+            if key == 'one':
+                time.sleep(.8)
+                with open(os.environ['FIRST_DONE'], 'w') as stamp:
+                    stamp.write(str(time.monotonic_ns()))
+            if key == 'two':
+                time.sleep(.08)
+        if key == 'two':
+            if os.environ['FAULT'] == 'corrupt':
+                print('P 1 0', 'other', sep='\\n', flush=True)
+            if os.environ['FAULT'] == 'timeout':
+                time.sleep(20)
+            os.kill(os.getpid(), signal.SIGKILL)
+        print('P 1 0', key, sep='\\n', flush=True)
+''')
+    fake.chmod(0o700)
+    history = tmp / 'failed'
+    for fault in ('timeout', 'crash', 'corrupt', 'untimed'):
+        history.write_text('previous\n')
+        deadline = [] if fault == 'untimed' else ['--timeout-ms', '2000']
+        run = subprocess.run([driver, fake, tmp, history, '0', 'test', '--format', 'jsonl',
+                              *deadline], env=dict(os.environ, FAULT=fault, FIRST_DONE=str(tmp / 'stamp')),
+                             stdin=subprocess.DEVNULL,
+                             timeout=15, capture_output=True)
+        records = [json.loads(line) for line in run.stdout.splitlines()]
+        if fault == 'corrupt':
+            assert run.returncode == 2 and history.read_text() == 'previous\n', run
+            assert [r['status'] for r in records] == ['pass', 'error'], records
+        else:
+            assert run.returncode == 1, run
+            assert [r['name'] for r in records] == ['one', 'two', 'three'], records
+            status = 'crash' if fault == 'untimed' else fault
+            assert [r['status'] for r in records] == ['pass', status, 'pass'], records
+            if fault == 'untimed':
+                # Compare to an observed interval, not a scheduling deadline: the
+                # second case cannot have started before the first verdict.
+                since_first = time.monotonic_ns() - int((tmp / 'stamp').read_text())
+                assert 0 <= records[1]['elapsedMs'] <= since_first // 1_000_000 + 1, records
+                assert '--timeout-ms' not in records[1]['rerun']
+            else:
+                assert '--timeout-ms 2000' in records[1]['rerun']
+
+
+def exercise(compiler, tmp):
+    exercise_recovery(compiler, tmp)
+    subprocess.run([compiler, '--package-root', f'testrun={Path.cwd()}/tools/test',
+                    '--freestanding-checked', 'run', 'tests/fixtures/test_workers.tersus'], check=True)
+    safety = tmp / 'worker-safety'
+    subprocess.run([compiler, '--package-root', f'testrun={Path.cwd()}/tools/test',
+                    '--freestanding-checked', 'build', 'tests/fixtures/worker_safety.tersus',
+                    '-o', safety], check=True)
+    subprocess.run([sys.executable, 'tests/fixtures/worker_safety.py', '--test', safety], check=True)
+    filename = tmp / "doesn't need shell quoting.tests"
+    filename.write_text(case('one', 7) + case('two', 8) + case('three', 7))
+    ids = [f'{path_id(filename)}::{key}' for key in ('one', 'two', 'three')]
+    # Keep replay state out of the developer's cache without rebuilding the compiler.
+    cache = tmp / 'cache'
+    cache.mkdir()
+    if original := os.environ.get('TERSUS_CACHE_DIR'):
+        for path in Path(original).resolve().iterdir():
+            if path.name.startswith(('validator-', 'std-cache-')) or path.suffix == '.o':
+                (cache / path.name).symlink_to(path)
+
+    subprocess.run([sys.executable, 'tests/fixtures/worker_safety.py', '--cli', compiler, cache],
+                   check=True, timeout=330)
+
+    def run(*args, status=0):
+        env = os.environ.copy()
+        # This test has its own isolated cache and exercises top-level replay.
+        env.pop('TERSUS_INTEGRATION_WORKER_ACTIVE', None)
+        proc = subprocess.run([compiler, '--cache-dir', cache, 'test', *args, filename],
+                              capture_output=True, timeout=300, env=env)
+        if proc.returncode != status:
+            raise AssertionError((args, proc.returncode, proc.stdout, proc.stderr))
+        return proc.stdout
+
+    for args in (('-j', '0'), ('--repeat', '-1'), ('--format', 'invalid'),
+                 ('-j', '1', '--slowest', 'x'), ('--timeout-ms', '0')):
+        run(*args, status=2)
+    shuffled = run('--list', '--shuffle', '123')
+    assert shuffled == run('--list', '--shuffle', '123')
+    assert sorted(shuffled.decode().splitlines()) == sorted(ids)
+    records = [json.loads(line) for line in run('-j', '2', '--format', 'jsonl',
+                                               '--repeat', '2', status=1).splitlines()]
+    assert [r['name'] for r in records] == [ids[0], ids[2], ids[1]] * 2, records
+    for record in records:
+        assert record['elapsedMs'] >= 0
+        if record['name'] == ids[1]:
+            assert record['status'] == 'fail' and 'stdout mismatch' in record['detail']
+            assert '--exact' in record['rerun']
+        else:
+            assert record['status'] == 'pass'
+    assert run('--list', '--failed').decode().splitlines() == [ids[1]]
+    run(status=1)
+    assert run('--list', '--failed').decode().splitlines() == [ids[1]]
+    assert run('--list', '-j', '2', '--shard', '1/65537').decode().splitlines() == ids[:1]
+    standalone = tmp / 'standalone.tersus'
+    for body, code in [('return 7;', 1), ('return 0;', 0),
+                       ('import std::sys::exit { rtEntryFinish }; rtEntryFinish(0);', 0),
+                       ('import std::sys::exit { rtEntryFinish }; rtEntryFinish(7);', 1)]:
+        standalone.write_text(body)
+        proc = subprocess.run([compiler, '--cache-dir', cache, 'test', standalone],
+                              env=dict(os.environ, TERSUS_INTEGRATION_WORKER_ACTIVE='1'),
+                              timeout=300, capture_output=True)
+        assert proc.returncode == code, (body, proc)
+    assert run('--list', '--failed').decode().splitlines() == [ids[1]]
+    filename.write_text(case('one', 7) + case('two', 7) + case('three', 7))
+    doc = ET.fromstring(run('--failed', '--format', 'junit'))
+    assert [node.attrib['name'] for node in doc.iter('testcase')] == [ids[1]]
+    run('--failed', status=2)
+    assert run('--failed', '--allow-empty', '--format', 'jsonl') == b''
+    weights = tmp / 'durations.tsv'
+    weights.write_text(''.join(f'{cost}\t{name}\n' for cost, name in zip((8, 1, 2), ids)))
+    assert run('--weights', weights, '--shard', '1/2', '--list').decode().splitlines() == ids[:1]
+    print('test supervisor: OK')
+
+
+if __name__ == '__main__':
+    if not __debug__:
+        raise SystemExit('test_supervisor requires Python assertions')
+    with TemporaryDirectory() as temp:
+        exercise(Path(sys.argv[1]).resolve(), Path(temp).resolve())

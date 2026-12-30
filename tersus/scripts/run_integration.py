@@ -42,7 +42,8 @@ def manifest(compiler):
         if opt:
             argv.append('-O1')
         for package in packages:
-            path = ROOT / 'compiler' if package == 'compiler' else ROOT / 'lib' / package
+            path = {'compiler': ROOT / 'compiler', 'testrun': ROOT / 'tools/test'}.get(
+                package, ROOT / 'lib' / package)
             argv.extend(['--package-root', f'{package}={path}'])
         if checked:
             argv.append('--freestanding-checked')
@@ -127,12 +128,17 @@ def manifest(compiler):
             Lane(2, [
                 native('cache_and_seed_refusal', ('compiler',), entry_finish=True),
                 native('failure_workers', mir),
+                python('test_supervisor'),
             ]),
             Lane(2, [
                 python('failure_stages'),
                 python('direct_loop_guards'),
                 python('clone_elision'),
                 python('worker_wire'),
+                python('test_reports'),
+                native('test_schedule', ('testrun',)),
+                Suite('test_weights', ['python3', 'tests/integration/test_weights.py']),
+                Suite('test_integration_worker', ['python3', '-B', 'scripts/test_integration_worker.py']),
             ]),
         ]),
         Bucket('integration-runtime-b', [

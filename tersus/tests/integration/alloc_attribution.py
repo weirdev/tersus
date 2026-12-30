@@ -18,13 +18,22 @@ na = '(allocs=n/a; unavailable)'
 def run(args, timeout=180):
     # `run` executes a separate ELF. Killing just the compiler can leave that
     # child blocked in a futex with our captured pipes still open.
+    group = os.getpgrp()
+    supervised = (os.environ.get('TERSUS_INTEGRATION_WORKER_ACTIVE') == '1'
+                  and os.environ.get('TERSUS_WORKER_PGID') == str(group)
+                  and group == os.getsid(0))
     with subprocess.Popen(args, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          text=True, start_new_session=True) as proc:
+                          text=True, start_new_session=not supervised) as proc:
         try:
             out, err = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
-            os.killpg(proc.pid, signal.SIGKILL)
-            proc.communicate()
+            # In a private lane the inner deadline must also stop the worker;
+            # the supervisor attributes the signal and resumes the remaining IDs.
+            if supervised:
+                os.killpg(group, signal.SIGKILL)
+            else:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.communicate()
             raise
         if proc.returncode or out != '0\n':
             raise AssertionError(f'{args}: {proc.returncode}\n{out}\n{err}')

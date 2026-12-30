@@ -1,0 +1,69 @@
+import std::core::types { Option, Result };
+
+import testrun::options { Options };
+import testrun::reports { TestResult };
+import testrun::workers { Batch, Completed };
+import testrun::workers::framing { Record, readRecord };
+
+fn quote(text: &String) -> String ~ {
+    out = "'".toString();
+    for b in &text.bytes {
+        if toInt(b) = 39 { out.pushStrView("'\\''"); } else { out.pushByte(b); };
+    };
+    out.pushByte(toByte(39));
+    return out;
+};
+fn rerun(program: &String, opts: &Options, id: &String) -> String ~ {
+    cmd = quote(program);
+    for flag in &opts.globals { cmd.pushStrView(" "); cmd.pushStr(quote(flag)); };
+    cmd.pushStrView(" test");
+    if opts.timeoutMs > 0 { cmd.pushStrView(" --timeout-ms "); cmd.pushStr(String::fromInt(opts.timeoutMs)); };
+    cmd.pushStrView(" --exact "); cmd.pushStr(quote(id));
+    for suite in &opts.suites { cmd.pushStrView(" "); cmd.pushStr(suite); };
+    for path in &opts.roots { cmd.pushStrView(" "); cmd.pushStr(quote(path)); };
+    return cmd;
+};
+
+fn batchFor(ids: &List<String>, lane: &List<Int>, slot: Int, first: Int) -> Batch ~ {
+    text = String::new();
+    if first >= 0 && first < size(lane) {
+        for i in first..size(lane) {
+            k = get(lane, i);
+            if k >= 0 && k < size(ids) { text.pushStr(get(ids, k)); text.pushByte(toByte(10)); };
+        };
+    };
+    return Batch { lane: slot, first: first, ids: text };
+};
+
+// After a crash, resume only the cases after the interrupted one. An invalid
+// stream or failed worker setup is an infrastructure error, not a test result.
+fn reconcile(program: &String, opts: &Options, ids: &List<String>, lane: &List<Int>,
+    done: &Completed, results: &mut List<TestResult>) -> Result<Int, String> writes(results) ~ {
+    i = done.first;
+    bytes = done.records.asStr();
+    pos = 0;
+    while i >= 0 && i < size(lane) ~ {
+        k = get(lane, i);
+        if k < 0 || k >= size(ids) { return Result::Err { error: "invalid worker selection".toString() }; };
+        id = get(ids, k);
+        record = readRecord(bytes, pos, id);
+        if record is Option::None {
+            if pos != bytes.bytes.len || (!done.status.eqStr("timeout") && !done.status.eqStr("crash")) {
+                return Result::Err { error: "incomplete or invalid worker event for ".concatString(id).concatStr(": ").concat(&done.detail) };
+            };
+            results.push(TestResult { name: clone(id), status: clone(done.status), elapsedMs: done.lastMs,
+                detail: clone(done.detail), rerun: rerun(program, opts, id) });
+            return Result::Ok { value: i + 1 };
+        };
+        r = (record as Option::Some).value;
+        pos = r.next;
+        cmd = if r.status.eqStr("fail") { rerun(program, opts, id) } else { String::new() };
+        results.push(TestResult { name: clone(id), status: r.status, elapsedMs: r.elapsed,
+            detail: r.detail, rerun: cmd });
+        i = i + 1;
+    };
+    if pos != bytes.bytes.len || !done.status.eqStr("ok") {
+        return Result::Err { error: "bad worker termination: ".concatString(&done.detail) };
+    };
+    return Result::Ok { value: i };
+};

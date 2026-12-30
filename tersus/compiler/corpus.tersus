@@ -1,5 +1,5 @@
 import std::cell { RefCell };
-import std::env { args };
+import std::env { args, var };
 import std::process { id };
 
 import data::codec::codec { pushIntDigits };
@@ -18,7 +18,7 @@ import compiler::capture {
     captureStdinSync
 };
 import compiler::cliargs { CliArgs };
-import compiler::clioutput { renderAssumptions };
+import compiler::clioutput { renderAssumptions, writeTestOutput };
 import compiler::os {
     parseNonNegInt,
     Worker,
@@ -30,6 +30,7 @@ import compiler::os {
     monotonicMs,
     removeTree,
     writeFileMode,
+    writeFileAtomic,
     StatusOut,
     statusErr,
     statusOk
@@ -49,6 +50,7 @@ import compiler::stdcache {
     emptyWorkerCache,
     selectCatalogFromCells
 };
+import compiler::testbatch { Address, batchOrder, emitVerdict, historyPath };
 import compiler::testrunner { TestCase, TestFile, caseError, caseKind, trapDiagnostic };
 import compiler::testselection { TestGroup };
 import compiler::validate { ValInfo, validateLinkedProgram };
@@ -247,74 +249,94 @@ fn shellWord(text: &String) -> String ~ {
     return out;
 };
 
-fn printTestFailure(tc: &Toolchain, cli: &CliArgs, path: &String, id: &String, error: &String) -> Int ~ {
-    "[FAIL] ".print(); id.print(); ": ".print(); error.print(); "\n".print();
-    "[RERUN] ".print(); shellWord(&tc.f0Path).print();
+fn printTestFailure(tc: &Toolchain, cli: &CliArgs, path: &String, id: &String, error: &String) -> Bool ~ {
+    out = "[FAIL] ".concatString(id).concatStr(": ").concat(error).concatStr("\n[RERUN] ").concat(shellWord(&tc.f0Path));
     // Preserve global options, but never carry a shard or skip into a single-case rerun.
     argv = args();
     stop = size(&argv) -| size(&cli.extraArgs) -| 1;
     if stop > 0 && stop <= size(&argv) {
-        for i in 0..stop { " ".print(); shellWord(get(&argv, i)).print(); };
+        for i in 0..stop { out.pushStrView(" "); out.pushStr(shellWord(get(&argv, i))); };
     };
-    " test --exact ".print(); shellWord(id).print(); " ".print(); shellWord(path).print(); "\n".print();
-    return 0;
+    return writeTestOutput(out.concatStr(" test --exact ").concat(shellWord(id)).concatStr(" ").concat(shellWord(path)).concatStr("\n"));
 };
 
-fn runTestCommand(tc: &Toolchain, f0: &Worker, e0: &Worker, val: &ValInfo, cli: &CliArgs, groups: &List<TestGroup>) -> Int ~ {
+fn printCounts(prefix: String, passed: Int, failed: Int, start: Int) -> Bool ~ {
+    seconds = (monotonicMs() -| start) / 1000;
+    return writeTestOutput(prefix.concat(String::fromInt(passed)).concatStr(" passed, ")
+        .concat(String::fromInt(failed)).concatStr(" failed (").concat(String::fromInt(seconds)).concatStr("s)\n"));
+};
+
+fn runTestFile(tc: &Toolchain, f0: &Worker, e0: &Worker, val: &ValInfo, cli: &CliArgs, path: &String) -> StatusOut ~ {
+    opts = CaptureOpts { noPrelude: cli.noPrelude, stdRoot: tc.stdRoot.clone(), pkgRoots: clone((*cli).pkgRoots), catalog: String::new() };
+    ir = compileEntryToIr(tc, f0, e0, val, opts, clone(path), false);
+    if !ir.ok { return statusErr(ir.error); };
+    let noArgs: List<String> = [];
+    ran = buildAndRunIrCaptured(tc, ir.ir, noArgs, String::new(), String::new(), ir.hosted, true);
+    if !ran.ok { return statusErr("test process failed: ".concatString(&ran.stderr)); };
+    if !ran.exitedZero || ran.code != 0 { return statusErr("test exit ".concatString(String::fromInt(ran.code)).concatStr(": ").concat(&ran.stderr)); };
+    // Ordinary integer returns are printed, not reflected in the exit status.
+    if size(&ran.stdout.bytes) > 0 && !ran.stdout.eqStr("0\n") && !ran.stdout.endsWith("\n0\n") {
+        return statusErr("expected silent success or a final line of 0, got: ".concatString(&ran.stdout));
+    };
+    return statusOk(String::new());
+};
+
+fn runTestCommand(tc: &Toolchain, f0: &Worker, e0: &Worker, val: &ValInfo, cli: &CliArgs, groups: &List<TestGroup>, batch: Bool) -> Int ~ {
+    let order: List<Address> = [];
+    if batch {
+        req = batchOrder(groups);
+        if req is Result::Err { (req as Result::Err).error.printError(); return 2; };
+        order = req.unwrap();
+    } else {
+        for g in 0..size(groups) {
+            group = get(groups, g);
+            for p in 0..size(&group.picks) { order.push(Address { group: g, pick: p }); };
+        };
+    };
     stdSnap = buildStdSnapshot(&tc.stdRoot);
     sc = RefCell::new(ensureStdCache(tc, &tc.e0Path, f0, e0, false));
     ws = RefCell::new(emptyWorkerCache());
-    passed = 0;
-    failed = 0;
+    passed = 0; failed = 0; gPass = 0; gFail = 0;
+    failures = String::new();
     tStart = monotonicMs();
-    for group in groups {
-        gStart = monotonicMs();
-        gPass = 0;
-        gFail = 0;
-        for pick in &group.picks {
-            if group.path.endsWith(".tests") {
-                ci = pick.localIndex;
-                if ci < 0 || ci >= size(&group.cases) { return 2; };
-                c = get(&group.cases, ci);
-                res = runOneTestCase(tc, f0, e0, val, c, pick.globalIndex, cli.checked, &stdSnap, &sc, &ws);
-                if res.ok {
-                    gPass = gPass +| 1;
-                } else {
-                    gFail = gFail +| 1;
-                    d = printTestFailure(tc, cli, &group.path, &pick.id, &res.error);
-                };
+    gStart = tStart;
+    for at in &order {
+        if at.group < 0 || at.group >= size(groups) { return 2; };
+        group = get(groups, at.group);
+        if at.pick < 0 || at.pick >= size(&group.picks) { return 2; };
+        pick = get(&group.picks, at.pick);
+        start = monotonicMs();
+        corpus = group.path.endsWith(".tests");
+        res = if corpus {
+            ci = pick.localIndex;
+            if ci < 0 || ci >= size(&group.cases) { return 2; };
+            runOneTestCase(tc, f0, e0, val, get(&group.cases, ci), pick.globalIndex, cli.checked, &stdSnap, &sc, &ws)
+        } else {
+            runTestFile(tc, f0, e0, val, cli, &group.path)
+        };
+        if batch {
+            if !emitVerdict(&pick.id, res.ok, false, monotonicMs() -| start, &res.error) { return 2; };
+        } else {
+            if res.ok {
+                passed = passed +| 1; gPass = gPass +| 1;
+                if !corpus && !writeTestOutput("[PASS] ".concatString(&pick.id).concatStr("\n")) { return 2; };
             } else {
-                opts = CaptureOpts { noPrelude: cli.noPrelude, stdRoot: tc.stdRoot.clone(), pkgRoots: clone((*cli).pkgRoots), catalog: String::new() };
-                ir = compileEntryToIr(tc, f0, e0, val, opts, clone(group.path), false);
-                if !ir.ok {
-                    gFail = gFail +| 1;
-                    d = printTestFailure(tc, cli, &group.path, &pick.id, &ir.error);
-                } else {
-                    let noArgs: List<String> = [];
-                    ran = buildAndRunIrCaptured(tc, ir.ir, noArgs, String::new(), String::new(), ir.hosted, true);
-                    if !ran.ok || !ran.exitedZero || ran.code != 0 {
-                        gFail = gFail +| 1;
-                        d = printTestFailure(tc, cli, &group.path, &pick.id, &ran.stderr);
-                    } else {
-                        gPass = gPass +| 1;
-                        "[PASS] ".print(); pick.id.print(); "\n".print();
-                    };
-                };
+                failures.pushStr(&pick.id); failures.pushByte(toByte(10));
+                failed = failed +| 1; gFail = gFail +| 1;
+                if !printTestFailure(tc, cli, &group.path, &pick.id, &res.error) { return 2; };
+            };
+            if at.pick +| 1 = size(&group.picks) {
+                if corpus && !printCounts("[GROUP] ".concatString(&group.path).concatStr(" "), gPass, gFail, gStart) { return 2; };
+                gPass = 0; gFail = 0; gStart = monotonicMs();
             };
         };
-        passed = passed +| gPass;
-        failed = failed +| gFail;
-        if group.path.endsWith(".tests") {
-            elapsed = (monotonicMs() -| gStart) / 1000;
-            "[GROUP] ".print(); group.path.print(); " ".print();
-            String::fromInt(gPass).print(); " passed, ".print();
-            String::fromInt(gFail).print(); " failed (".print();
-            String::fromInt(elapsed).print(); "s)\n".print();
-        };
     };
-    totalSec = (monotonicMs() -| tStart) / 1000;
-    "Summary: ".print(); String::fromInt(passed).print(); " passed, ".print();
-    String::fromInt(failed).print(); " failed (".print();
-    String::fromInt(totalSec).print(); "s)\n".print();
+    if batch { return 0; };
+    if !printCounts("Summary: ".toString(), passed, failed, tStart) { return 2; };
+    if var("TERSUS_INTEGRATION_WORKER_ACTIVE") is Option::None &&
+        !writeFileAtomic(historyPath(&tc.cacheDir, &tc.repoDir), &failures, 384) {
+        "cannot save test failure history\n".printError();
+        return 2;
+    };
     return if failed = 0 { 0 } else { 1 };
 };

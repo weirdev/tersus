@@ -119,8 +119,9 @@ class ManifestTest(unittest.TestCase):
             ['flat-patterns-b2'], ['check_max_flow_certificate'],
         ])
         self.assertEqual([[s.name for s in lane.suites] for lane in runtime_a.lanes], [
-            ['cache_and_seed_refusal:checked', 'failure_workers:checked'],
-            ['failure_stages', 'direct_loop_guards', 'clone_elision', 'worker_wire'],
+            ['cache_and_seed_refusal:checked', 'failure_workers:checked', 'test_supervisor'],
+            ['failure_stages', 'direct_loop_guards', 'clone_elision', 'worker_wire',
+             'test_reports', 'test_schedule:checked', 'test_weights', 'test_integration_worker'],
         ])
         self.assertEqual([s.name for s in runtime_b.lanes[0].suites[-2:]],
                          ['native_interfaces:fast', 'selected_imports:fast'])
@@ -133,6 +134,19 @@ class ManifestTest(unittest.TestCase):
         bucket, = runner.select(runner.manifest(compiler), 'integration-runtime-b', ['test_selection'])
         suite, = [s for lane in bucket.lanes for s in lane.suites]
         self.assertEqual(suite.argv, ['python3', 'tests/integration/test_selection.py', compiler])
+
+    def test_supervisor_commands(self):
+        compiler = '/tmp/alternate compiler'
+        names = ['test_supervisor', 'test_reports', 'test_schedule', 'test_weights', 'test_integration_worker']
+        bucket, = runner.select(runner.manifest(compiler), 'integration-runtime-a', names)
+        self.assertEqual([s.argv for lane in bucket.lanes for s in lane.suites], [
+            ['python3', 'tests/integration/test_supervisor.py', compiler],
+            ['python3', 'tests/integration/test_reports.py', compiler],
+            [compiler, '-O1', '--package-root', f'testrun={runner.ROOT}/tools/test',
+             '--freestanding-checked', 'run', 'tests/integration/test_schedule.tersus'],
+            ['python3', 'tests/integration/test_weights.py'],
+            ['python3', '-B', 'scripts/test_integration_worker.py'],
+        ])
 
     def test_checked_and_fast_variants(self):
         native = [s for s in self.suites if s.argv[0] == './tersus']
