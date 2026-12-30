@@ -26,7 +26,7 @@ import data::intrinsics::intrinsics { AstPrim };
 import elaborate::builtins { builtinAt, builtinOfValue, substitute, primBuiltinValue };
 import elaborate::calls { head, scopeLookup };
 import elaborate::check { checkItem, fnSigOf, stmtOf };
-import elaborate::core { ctorInfo, ctorInfoRef, holdsGhost, unrefOf };
+import elaborate::core { ctorInfo, ctorInfoRef, holdsGhost, isDroppable, unrefOf };
 import elaborate::expr { emitCtorValue, emitFieldValue, implementsMarker, inferExpr, typesHeads };
 import elaborate::out {
     emitCall,
@@ -63,6 +63,7 @@ import elaborate::state {
     Template,
     Ty,
     addTy,
+    dropCapabilityName,
     firstText,
     fnTy,
     indexIn,
@@ -104,6 +105,7 @@ import elaborate::traits {
     isFnTrait,
     matchTraitArg,
     namedFnRecord,
+    recordNonDropAttrs,
     substTraitArgs,
     substWithPlan,
     traitFnNamed,
@@ -1176,6 +1178,10 @@ fn synthesizeClosure(st: St, v: Int, hasBound: Bool, b: BoundInfo, traitArgTys: 
         moved = closureCapMoved(&st, &ids, nm);
         st = holdsGhost(st, capTy);
         lin = st.ok;
+        if !lin {
+            st = isDroppable(st, capTy);
+            if !st.ok { lin = true; };
+        };
         st = implementsMarker(st, String::fromStr("Copy"), capTy);
         isCopy = st.ok;
         field = capTy;
@@ -1307,14 +1313,25 @@ fn synthesizeClosure(st: St, v: Int, hasBound: Bool, b: BoundInfo, traitArgTys: 
     bodyNameNode = st.nid;
     dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::Assign { n: bodyNameNode, e: bodyExpr } });
     bodyStmt = st.nid;
-    // If synthesized inside a bounded generic function whose active bounds constrain `typeParams`,
+    // If synthesized inside a bounded generic function whose active bounds or relaxed ?Drop params constrain `typeParams`,
     // emit `$closure$N$body` as a `BoundedDef` so `MirCopies` specializes it per call site.
-    if st.defChecking && size(&st.activeBounds) > 0 && size(&bodyFs.types) > 0 {
+    let clRelaxed: List<String> = [];
+    for bt in &bodyFs.types {
+        if indexIn(&st.relaxedDropParams, bt) >= 0 && indexIn(&clRelaxed, bt) < 0 {
+            clRelaxed.push(clone(bt));
+        };
+    };
+    isBoundedClosureBody = false;
+    if st.defChecking && size(&bodyFs.types) > 0 && (size(&st.activeBounds) > 0 || size(&clRelaxed) > 0) {
         bodyBounds = [];
         for ab in &st.activeBounds {
             if indexIn(&bodyFs.types, &ab.p) >= 0 { bodyBounds.push(clone(ab)); };
         };
+        for cr in &clRelaxed {
+            bodyBounds.push(BoundInfo { p: clone(cr), n: catStrS("?", dropCapabilityName(&st)), ts: [], fnKind: Option::None });
+        };
         if size(&bodyBounds) > 0 {
+            isBoundedClosureBody = true;
             dEm9 = emitIn(&mut st, AstNode::Bounds { value: AstBounds::End });
             bsTail = st.nid;
             bi = size(&bodyBounds) - 1;
@@ -1337,6 +1354,9 @@ fn synthesizeClosure(st: St, v: Int, hasBound: Bool, b: BoundInfo, traitArgTys: 
             dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::BoundedDef { bs: bsTail, s: bodyStmt } });
             bodyStmt = st.nid;
         };
+    };
+    if !isBoundedClosureBody && size(&clRelaxed) > 0 {
+        dNdCl = recordNonDropAttrs(&mut st, &bodyName, &clRelaxed);
     };
     outerOuts2 = clone(st.outs);
     outerTe2 = takeTE(&mut st);

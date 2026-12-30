@@ -591,6 +591,7 @@ struct MoveProgram {
     pub futurePollBoundCalls: HashSet<String>,
     pub ghostFns: HashSet<String>,
     pub ghostStructs: HashSet<String>,
+    pub nonDropParams: HashMap<String, List<String>>,
     pub localCloseFns: HashSet<String>,
     pub fnDefIds: HashMap<String, Int>,
     pub typeDefIds: HashMap<String, Int>,
@@ -923,8 +924,21 @@ fn buildMoveProgram(program: &FullProgram) -> MoveProgram ~ {
     let instTypeArgs: HashMap<String, List<List<Token>>> = HashMap::new();
     let ltSeen: HashSet<String> = HashSet::new();
     let ltWork: List<List<Token>> = [];
+    let nonDropParams: HashMap<String, List<String>> = HashMap::new();
     for fi in 0..size(&fns.items) {
         fnInfo = &get(fns.items, fi);
+        if size(&(*fnInfo).meta.attrs) > 0 {
+            let ndList: List<String> = [];
+            for ai in 0..size(&(*fnInfo).meta.attrs) {
+                a = &get((*fnInfo).meta.attrs, ai);
+                if (*a).name.eqStr("$nondrop") && (*a).hasArg && size(&(*a).arg.bytes) > 0 {
+                    ndList.push(clone((*a).arg));
+                };
+            };
+            if size(&ndList) > 0 {
+                nonDropParams.insert(clone((*fnInfo).name), ndList);
+            };
+        };
         fLocs = &(*fnInfo).locals;
         for lid in &(*fnInfo).localIds {
             pLoc = fLocs.lookupIndex(lid);
@@ -1073,6 +1087,7 @@ fn buildMoveProgram(program: &FullProgram) -> MoveProgram ~ {
         futurePollBoundCalls: futurePollBoundCalls,
         ghostFns: ghostFns,
         ghostStructs: ghostStructs,
+        nonDropParams: nonDropParams,
         localCloseFns: localCloseFns,
         fnDefIds: fnDefIds,
         typeDefIds: typeDefIds,
@@ -1141,6 +1156,7 @@ fn ownerOf(mp: &MoveProgram, v: &String) -> String ~ {
 //   256 = nonLinearGhost, 512 = mayHoldUpdate, 1024 = ghostSnapUnsafe,
 //   2048 = hasRuntimeLinearPart (runtime linear / local_invariant / RawCell / Thread / Uninit).
 struct MoveCache {
+    pub baseLinearCount: Int,
     pub flags: HashMap<String, Int>,
     pub refFieldNames: HashMap<String, List<String>>
 };
@@ -1203,69 +1219,76 @@ fn buildMoveCache(
         };
     };
     return MoveCache {
+        baseLinearCount: linearTypes.size(),
         flags: flags,
         refFieldNames: rfn
     };
 };
-fn cachedHasRuntimeLinearPart(mp: &MoveProgram, cache: &MoveCache, linearTypes: &HashSet<String>, drops: &HashSet<String>, ty: &List<Token>) -> Bool ~ {
+fn cacheFlagsBits(cache: &MoveCache, ty: &List<Token>) -> Int ~ {
     k = typeKey(ty);
     p = cache.flags.lookupIndex(&k);
-    if p >= 0 { return intrinsic::bitAnd(*cache.flags.valueRefAt(p), 2048) != 0; };
+    if p >= 0 { return *cache.flags.valueRefAt(p); };
+    return 0 - 1;
+};
+fn cacheFlagsIndex(cache: &MoveCache, linearTypes: &HashSet<String>, k: &String) -> Int ~ {
+    if linearTypes.size() != cache.baseLinearCount { return 0 - 1; };
+    return cache.flags.lookupIndex(k);
+};
+fn cachedHasRuntimeLinearPart(mp: &MoveProgram, cache: &MoveCache, linearTypes: &HashSet<String>, drops: &HashSet<String>, ty: &List<Token>) -> Bool ~ {
+    if linearTypes.size() = cache.baseLinearCount {
+        f = cacheFlagsBits(cache, ty);
+        if f >= 0 { return intrinsic::bitAnd(f, 2048) != 0; };
+    };
     return hasRuntimeLinearPart(mp, linearTypes, drops, ty);
 };
 fn cachedIsNonLinearGhostType(mp: &MoveProgram, cache: &MoveCache, linearTypes: &HashSet<String>, ty: &List<Token>) -> Bool ~ {
     if !wordIs(ty, 0, "named") { return false; };
-    k = typeKey(ty);
-    p = cache.flags.lookupIndex(&k);
-    if p >= 0 { return intrinsic::bitAnd(*cache.flags.valueRefAt(p), 256) != 0; };
+    if linearTypes.size() = cache.baseLinearCount {
+        f = cacheFlagsBits(cache, ty);
+        if f >= 0 { return intrinsic::bitAnd(f, 256) != 0; };
+    };
     return isNonLinearGhostType(mp, linearTypes, ty);
 };
 fn cachedMayHoldUpdate(mp: &MoveProgram, cache: &MoveCache, ty: &List<Token>) -> Bool ~ {
-    k = typeKey(ty);
-    p = cache.flags.lookupIndex(&k);
-    if p >= 0 { return intrinsic::bitAnd(*cache.flags.valueRefAt(p), 512) != 0; };
+    f = cacheFlagsBits(cache, ty);
+    if f >= 0 { return intrinsic::bitAnd(f, 512) != 0; };
     return mayHoldUpdate(mp, ty);
 };
 fn cachedMayHoldThreadHandle(mp: &MoveProgram, cache: &MoveCache, ty: &List<Token>) -> Bool ~ {
-    k = typeKey(ty);
-    p = cache.flags.lookupIndex(&k);
-    if p >= 0 { return intrinsic::bitAnd(*cache.flags.valueRefAt(p), 16) != 0; };
+    f = cacheFlagsBits(cache, ty);
+    if f >= 0 { return intrinsic::bitAnd(f, 16) != 0; };
     return mayHoldThreadHandle(mp, ty);
 };
 fn cachedHoldsPermRefs(mp: &MoveProgram, cache: &MoveCache, ty: &List<Token>) -> Bool ~ {
-    k = typeKey(ty);
-    p = cache.flags.lookupIndex(&k);
-    if p >= 0 { return intrinsic::bitAnd(*cache.flags.valueRefAt(p), 32) != 0; };
+    f = cacheFlagsBits(cache, ty);
+    if f >= 0 { return intrinsic::bitAnd(f, 32) != 0; };
     return holdsPermissionReferences(mp, ty);
 };
 fn cachedHoldsDrop(mp: &MoveProgram, cache: &MoveCache, drops: &HashSet<String>, ty: &List<Token>) -> Bool ~ {
-    k = typeKey(ty);
-    p = cache.flags.lookupIndex(&k);
-    if p >= 0 { return intrinsic::bitAnd(*cache.flags.valueRefAt(p), 8) != 0; };
+    f = cacheFlagsBits(cache, ty);
+    if f >= 0 { return intrinsic::bitAnd(f, 8) != 0; };
     return holdsDrop(mp, drops, ty);
 };
 fn cachedMayHoldRef(mp: &MoveProgram, cache: &MoveCache, ty: &List<Token>) -> Bool ~ {
-    k = typeKey(ty);
-    p = cache.flags.lookupIndex(&k);
-    if p >= 0 { return intrinsic::bitAnd(*cache.flags.valueRefAt(p), 1) != 0; };
+    f = cacheFlagsBits(cache, ty);
+    if f >= 0 { return intrinsic::bitAnd(f, 1) != 0; };
     return mayHoldReference(mp, ty);
 };
 fn cachedRefContents(mp: &MoveProgram, cache: &MoveCache, ty: &List<Token>) -> Bool ~ {
-    k = typeKey(ty);
-    p = cache.flags.lookupIndex(&k);
-    if p >= 0 { return intrinsic::bitAnd(*cache.flags.valueRefAt(p), 2) != 0; };
+    f = cacheFlagsBits(cache, ty);
+    if f >= 0 { return intrinsic::bitAnd(f, 2) != 0; };
     return referenceContentsBy(false, mp, ty);
 };
 fn cachedIsCopy(mp: &MoveProgram, cache: &MoveCache, copies: &HashSet<String>, ty: &List<Token>) -> Bool ~ {
-    k = typeKey(ty);
-    p = cache.flags.lookupIndex(&k);
-    if p >= 0 { return intrinsic::bitAnd(*cache.flags.valueRefAt(p), 4) != 0; };
+    f = cacheFlagsBits(cache, ty);
+    if f >= 0 { return intrinsic::bitAnd(f, 4) != 0; };
     return isCopyType(copies, mp, ty);
 };
 fn cachedHasLinearParts(mp: &MoveProgram, cache: &MoveCache, linearTypes: &HashSet<String>, drops: &HashSet<String>, ty: &List<Token>) -> Bool ~ {
-    k = typeKey(ty);
-    p = cache.flags.lookupIndex(&k);
-    if p >= 0 { return intrinsic::bitAnd(*cache.flags.valueRefAt(p), 64) != 0; };
+    if linearTypes.size() = cache.baseLinearCount {
+        f = cacheFlagsBits(cache, ty);
+        if f >= 0 { return intrinsic::bitAnd(f, 64) != 0; };
+    };
     return size(linearParts(mp, linearTypes, drops, ty)) > 0;
 };
 // Returns >= 0 (index in cache.refFieldNames to borrow via valueRefAt), -1 (cached empty), or -2 (miss).

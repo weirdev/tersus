@@ -23,6 +23,7 @@ import data::codec::codec {
     Lifetime,
     catStrings,
     intKindBits,
+    isInterfaceParamName,
     isRegionParamName,
     isLifetimeParamName,
     floatKindBits,
@@ -127,7 +128,9 @@ import elaborate::core {
     hasFunction,
     holdsGhost,
     holdsRef,
+    isDroppable,
     literalOk,
+    noGhostIn,
     ownsHeap,
     readField,
     readTupleIndex,
@@ -293,6 +296,7 @@ import elaborate::state {
     instanceName,
     intText,
     isBoxTy,
+    isInterface,
     isListTy,
     isModelSliceStruct,
     isPackTupleTy,
@@ -366,6 +370,7 @@ import elaborate::traits {
     findProjTyByKey,
     fnBoundCall,
     fnTraitKindOf,
+    hasNonDropAttr,
     hasOwnerArg0Candidate,
     implFunctionName,
     implFunctionNameStr,
@@ -392,7 +397,8 @@ import elaborate::traits {
     traitArgumentsOf,
     traitFnNamed,
     traitFnOf,
-    traitOwner
+    traitOwner,
+    whereNodeHasRelaxedParam
 };
 fn leaf(st: St, t: Int, node: Int) -> St ~ {
     stu1 = TE { node: node, types: [t] }; st.te = stu1;
@@ -3357,6 +3363,8 @@ fn inferArrayFromList(st: St, args: &List<Int>) -> St ~ {
     shAl = storageShape(&st, xt);
     if shAl.isList {
         elem = shAl.elem;
+        st = noGhostIn(st, String::fromStr("an array"), elem);
+        if st.status != 0 { return st; };
         st = freshSize(st);
         st = arrayTy(st, elem, st.ty);
         t = st.ty;
@@ -3798,6 +3806,18 @@ fn pointerCallInferred(st: St, name: String, index: Int, bIdxOpt: Option<AstBuil
     st = checkBuiltinCall(st, bIdxOpt, clone(name), ft, &argTys);
     if st.status != 0 { return st; };
     resultT = st.ty;
+    if hasPrimIdx && (primIdx is AstPrim::AddrDropValue || primIdx is AstPrim::AddrDropRange) && size(&argTys) > 0 {
+        dAdZ = zonk(&mut st, get(&argTys, 0));
+        addrTyD = st.ty;
+        addrX = tyAt(&st, addrTyD);
+        if addrX.kind = TyKind::Addr && size(&addrX.args) > 0 {
+            dropElemT = argAt(&st, addrTyD, 0);
+            st = isDroppable(st, dropElemT);
+            if !st.ok {
+                return typeError(st, catSStr(catStrings(catSStr(clone(name), " requires a Drop element type, and "), render(&st, dropElemT)), " does not satisfy Drop"));
+            };
+        };
+    };
     if size(argTys) = 1 && hasPrimIdx {
             primOp = primIdx;
             ctOpt = astPrimCastTarget(primOp);
@@ -6154,6 +6174,14 @@ fn ordinaryBuiltin(st: St, funct: Int, functT: TE, ft: Int, inferred0: &List<TE>
     st = checkBuiltinCall(st, hbOpt, describe(st, funct), ft, &ats);
     if st.status != 0 { return st; };
     resultT = st.ty;
+    if hasPrim && (primOp is AstPrim::ListPush || primOp is AstPrim::Push) && size(&ats) >= 2 {
+        st = noGhostIn(st, String::fromStr("a list"), get(&ats, 1));
+        if st.status != 0 { return st; };
+    };
+    if hasPrim && primOp is AstPrim::NewBox && size(&ats) >= 1 {
+        st = noGhostIn(st, String::fromStr("a Box"), get(&ats, 0));
+        if st.status != 0 { return st; };
+    };
     st = comparing(st, funct, &ats);
     if st.status != 0 { return st; };
     argNodes = nodesOf(&inferred);
@@ -6622,9 +6650,19 @@ fn genericCall(st: St, name: String, names: &List<String>, types: &List<String>,
         if !isBoxStorageOp && hasFunction(st, t) {
             return typeError(st, catSStr(catStrings(cat3S(catStrS("the type ", n), " of ", name), catStrS(" would be ", render(st, t))), ", and a type parameter is not a function"));
         };
-        st = holdsGhost(st, t);
-        if st.ok {
-            return typeError(st, catSStr(catStrings(cat3S(catStrS("the type ", n), " of ", name), catStrS(" would be ", render(st, t))), ", which holds a permission, and a type parameter is not one (a function that takes any type may drop or keep a value of it, and a permission is used exactly once)"));
+        skipDropCheck = isInterfaceParamName(&n) || isInterface(&st, t) || name.startsWith("$closure$") || hasNonDropAttr(&st, &name, &n);
+        if !skipDropCheck {
+            bmwIdxG = st.boundMethodWhere.lookupIndex(&name);
+            if bmwIdxG >= 0 {
+                bmwG = st.boundMethodWhere.valueRefAt(bmwIdxG);
+                if whereNodeHasRelaxedParam(&st.nodes, (*bmwG).whNode, &n) { skipDropCheck = true; };
+            };
+        };
+        if !skipDropCheck {
+            st = isDroppable(st, t);
+            if !st.ok {
+                return typeError(st, catSStr(catStrings(cat3S(catStrS("the type ", n), " of ", name), catStrS(" would be ", render(st, t))), ", which does not satisfy Drop (it holds a permission or linear value; add : ?Drop if the function preserves ownership)"));
+            };
         };
         if st.current = name && isExpanding(st, &st.typeScope, t) {
             return typeError(st, catSStr(catStrings(cat3S(name, " calls itself with the type ", render(st, t)), catStrS(" for ", n)), ", which is made of its own type parameters: a call of itself gives each type parameter as it is, or a type that does not use them, since a copy of the function is made for each type and would be needed for each depth"));
