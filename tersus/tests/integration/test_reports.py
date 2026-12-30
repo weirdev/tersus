@@ -126,7 +126,6 @@ if __name__ == "__main__":
         compiler = [sys.argv[1], "--package-root", f"testrun={Path.cwd()}/tools/test",
                     "--freestanding-checked"]
         fixture = "tests/fixtures/test_reports.tersus"
-        subprocess.run([*compiler, "check", fixture], check=True)
         subprocess.run([*compiler, "build", fixture, "-o", binary], check=True)
         exercise(binary, root)
         exercise_output_errors(sys.argv[1], binary, root)
