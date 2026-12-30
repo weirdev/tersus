@@ -75,6 +75,7 @@ import compiler::os {
     joinPath,
     monotonicMs,
     removeTree,
+    sha256String,
     splitLines,
     startWorker,
     trimAscii,
@@ -97,6 +98,16 @@ import data::codec::codec {
     typeNamedKey
 };
 import data::defs::defs { LangItem, defIsLocalCell, langItemTag, langTypeOf, modelTypeOf };
+import data::meta::meta {
+    FnMeta,
+    fnMetaAt,
+    fnMetaLine,
+    proofFnMetaAt,
+    proofFnMetaLine,
+    pushProofFnMeta,
+    sameFnMeta,
+    sameBoundRegionEvidence
+};
 import data::reader::reader { parseAstLines, parseAstStr, tokenizeMir };
 import data::validator::decimal { viParseDecimalStr };
 import data::validator::validator {
@@ -152,10 +163,11 @@ import mir::abi::nativecalls {
 import mir::analysis::types { TypeTable, buildTypeTable, buildTypeTableFiltered, fieldPaths };
 import mir::copies::keys { sameTokens };
 import mir::encode::lifetimes { parseLifetimeProofOp };
-import mir::full::full { FullBlock, FullRecord, fullAt };
+import mir::full::full { FullBlock, FullProgram, FullRecord, fullAt, retainProgramBoundSites };
 import mir::full::read { noFull, noFunction };
 import mir::full::write { outputFull, writeFull, writeProgram };
 import mir::moves::base { buildMoveProgram, lookupFieldInType, mayHoldReference, ownerOfStr };
+import mir::ownership::mono { ownershipRows };
 import mir::reader::reader { Field, TypeDecl, ghostProgramAt, programAt, typeDeclDefId };
 import mir::verify::verify { verifyProgram };
 import mir::writer::writer { writeProgramWithGhosts };
@@ -370,6 +382,92 @@ fn testStructuredErasedLayouts() -> String ~ {
     e = expectStructuredDifferent("named \"Foo\" 1 type lref \"'a\" named \"Vec\" 1 type int", "named \"Foo\" 1 type lref \"'a\" named \"Vec\" 1 type bool");
     if size(&e.bytes) > 0 { return e; };
     return expectStructuredDifferent("named \"Foo\" 1 type uninit named \"Vec\" 1 type int", "named \"Foo\" 1 type block named \"Vec\" 1 type int");
+};
+
+fn proofMetaDigest(meta: &FnMeta) -> String ~ {
+    bytes = String::new();
+    d = pushProofFnMeta(&mut bytes, meta);
+    return sha256String(&bytes);
+};
+
+fn writeBoundSiteFixture(p: &FullProgram) -> String ~ {
+    out = Cursor::new([]);
+    r = writeProgram(&mut out, p);
+    if r is Result::Err { return String::new(); };
+    return String::fromBytes(out.intoInner());
+};
+
+fn testBoundRegionSiteCodec(sample: &String) -> String ~ {
+    legacy = String::fromStr("fnmeta kind entry span 1 1 extern none flags 0 0 attrs 0 copy mono def 0");
+    suffix = String::fromStr(" 0 0 0 1 \"wrap\" fn named \"List\" 2 type int region rsys unlinked 9 call const fn \"wrap[Int]\" 1 move 1 0 1");
+    encoded = clone(legacy);
+    d = encoded.pushStrView(" boundregions 1 1");
+    d = encoded.pushStr(&suffix);
+    duplicate = clone(legacy);
+    d1 = duplicate.pushStrView(" boundregions 1 2");
+    d1 = duplicate.pushStr(&suffix);
+    d2 = duplicate.pushStr(&suffix);
+    legacyRow = mirRow(legacy.asStr());
+    row = mirRow(encoded.asStr());
+    let Option::Some { value: old } = fnMetaAt(&legacyRow).out else { return String::fromStr("legacy metadata failed to parse"); };
+    let Option::Some { value: withSite } = proofFnMetaAt(&row).out else { return String::fromStr("bound-region metadata failed to parse"); };
+    if proofFnMetaLine(&old) != legacy || proofFnMetaLine(&withSite) != encoded || fnMetaLine(&withSite) != legacy || fnMetaAt(&row).out is Option::Some {
+        return String::fromStr("bound-region proof/legacy wire formats were not kept separate");
+    };
+    if !sameFnMeta(&old, &withSite) || sameBoundRegionEvidence(&old, &withSite) {
+        return String::fromStr("link compatibility and evidence equality disagree with the metadata contract");
+    };
+    malformed = [
+        replaceFirst(&encoded, String::fromStr("boundregions 1 1"), String::fromStr("boundregions 2 1")),
+        replaceFirst(&encoded, String::fromStr("boundregions 1 1"), String::fromStr("boundregions 1 2")),
+        replaceFirst(&encoded, String::fromStr("region rsys"), String::fromStr("region rparam \"$r\"")),
+        replaceFirst(&encoded, String::fromStr(" 0 0 0 1 \"wrap\""), String::fromStr(" 0 0 0 0 \"wrap\"")),
+        replaceFirst(&encoded, String::fromStr("unlinked 9"), String::fromStr("unlinked 999")),
+        duplicate,
+        clone(encoded).concatStr(" trailing"),
+    ];
+    for text in &malformed {
+        wrong = mirRow(text.asStr());
+        if proofFnMetaAt(&wrong).out is Option::Some { return "accepted malformed bound-region metadata: ".concatString(text); };
+    };
+    src = replaceFirst(sample, String::fromStr("assign 0 use copy 1\nreturn\n"), String::fromStr("call const fn \"wrap[Int]\" 1 move 1 0 1\nblock 1\nreturn\n"));
+    srcBound = replaceFirst(&src, &legacy, &encoded);
+    plainRows = tokenizeMirText(&src); framedRows = tokenizeMirText(&srcBound);
+    let Option::Some { value: plain } = fullAt(&plainRows).out else { return String::fromStr("missing legacy proof MIR fixture"); };
+    let Option::Some { value: framed } = fullAt(&framedRows).out else { return String::fromStr("could not read bound-region proof MIR"); };
+    if !sameBoundRegionEvidence(&withSite, &framed.entry.meta) { return String::fromStr("proof reader lost the live bound-region site"); };
+    direct = clone(plain);
+    direct.entry.meta = clone(withSite);
+    direct = retainProgramBoundSites(direct);
+    boundHash = proofMetaDigest(&direct.entry.meta);
+    if boundHash = proofMetaDigest(&plain.entry.meta) || boundHash != proofMetaDigest(&framed.entry.meta) {
+        return String::fromStr("bound-region metadata was not hashed consistently on direct and framed paths");
+    };
+    linked = replaceFirst(&encoded, String::fromStr("unlinked"), String::fromStr("linked 0 1 2 \"$r\""));
+    linkedRow = mirRow(linked.asStr());
+    let Option::Some { value: linkedMeta } = proofFnMetaAt(&linkedRow).out else { return String::fromStr("could not read linked site"); };
+    direct.entry.meta = linkedMeta;
+    emitted = writeBoundSiteFixture(&direct);
+    if !emitted.contains(linked.asStr()) { return String::fromStr("proof writer did not preserve the linked anchor"); };
+    emittedRows = tokenizeMirText(&emitted);
+    let Option::Some { value: roundTrip } = fullAt(&emittedRows).out else { return String::fromStr("proof writer emitted unreadable linked metadata"); };
+    if !sameBoundRegionEvidence(&direct.entry.meta, &roundTrip.entry.meta) { return String::fromStr("linked wire site did not round-trip"); };
+    fullOut = outputFull(&direct);
+    let noMeta: List<List<Token>> = [];
+    legacyOwned = ownershipRows(&fullOut, &noMeta);
+    if ghostProgramAt(&legacyOwned).out is Option::None { return String::fromStr("proof-only metadata leaked into ownership MIR 2"); };
+    staleLine = replaceFirst(&encoded, String::fromStr(" 1 1 0 0 0 1"), String::fromStr(" 1 1 0 2 0 1"));
+    staleRow = mirRow(staleLine.asStr());
+    let Option::Some { value: staleMeta } = proofFnMetaAt(&staleRow).out else { return String::fromStr("stale anchor was mistaken for malformed encoding"); };
+    direct.entry.meta = staleMeta;
+    staleFrame = writeBoundSiteFixture(&direct);
+    staleRows = tokenizeMirText(&staleFrame);
+    let Option::Some { value: filteredFrame } = fullAt(&staleRows).out else { return String::fromStr("stale anchor broke proof MIR parsing"); };
+    filteredDirect = retainProgramBoundSites(direct);
+    if size(&filteredDirect.entry.meta.boundRegions) != 0 || size(&filteredFrame.entry.meta.boundRegions) != 0 {
+        return String::fromStr("stale bound-region anchor survived a handoff");
+    };
+    return String::new();
 };
 
 fn testWorkerErasureBinding() -> String ~ {
@@ -1579,6 +1677,8 @@ fn testAll() -> Int ~ {
         return fail("persistent F0 reused stale std.fileDecls for <std> entry request: ".concatString(&isoRes.stderr).concatStr(" / ").concat(&isoRes.stdout));
     };
 
+    boundRegionErr = testBoundRegionSiteCodec(&sampleMir3);
+    if size(&boundRegionErr.bytes) > 0 { return fail(&boundRegionErr); };
     workerErasureErr = testWorkerErasureBinding();
     if size(&workerErasureErr.bytes) > 0 { return fail(&workerErasureErr); };
     erasedRowErr = testErasedRowMerge();

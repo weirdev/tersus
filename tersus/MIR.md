@@ -557,6 +557,16 @@ data N
 N lines of AST data, stage mir
 ```
 
+Proof MIR may follow `fnmeta` with `boundregions 1 N SITE...`. Each `SITE`
+contains the site ID, block ID, type-argument index, region-argument index,
+quoted template name, function kind, original type (with explicit trailing
+`region rsys`), and either `unlinked` or `linked CALLER TEMPLATE TARGET "formal"`.
+It ends with a token count and the exact direct-call terminator. Version 1
+allows one site per block. The suffix is omitted when empty; MIR 1/2 do not
+use it. Readers discard stale sites. Until linking can remap a site's identity,
+linking drops input sites. A record does not establish compiler provenance or
+approve a transfer.
+
 The `exit` field records the block at the lexical boundary of the loop in
 that function. `pruned` means that no single corresponding block survives;
 `absorbed` means an inlining merge removed the entry of the exit block. In
