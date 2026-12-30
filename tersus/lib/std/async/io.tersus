@@ -460,31 +460,65 @@ impl<W: AsyncWrite> AsyncWrite for AsyncBufWriter<W> {
 // These own the stream (`R` / `W`) and return it on completion (`(R, Result<..., IoError>)`),
 // so they compose cleanly with `await`, `join2`, `select2`, and `blockOn` without lifetime issues!
 
+pub ghost struct ReadChunkSpec<R> { pub maxBytes: Int };
+
+impl<R: AsyncRead> SpecPred<Result<(R, List<Byte>), (R, IoError)>> for ReadChunkSpec<R> {
+    ghost fn holds(self: &Self, out: Result<(R, List<Byte>), (R, IoError)>) -> Bool
+        [{}]
+        [{
+            affirm return = true
+                => out is Result::Ok
+                => size((out as Result::Ok).value.1) <= self.maxBytes;
+            affirm out is Result::Err => return = true;
+            affirm out is Result::Ok
+                => size((out as Result::Ok).value.1) <= self.maxBytes
+                => return = true;
+        }]
+    {
+        if out is Result::Err { return true; };
+        if size(&(out as Result::Ok).value.1) <= self.maxBytes { return true; };
+        return false;
+    };
+};
+
 struct ReadChunkFuture<R: AsyncRead> {
     reader: Option<R>,
     dst: List<Byte>,
     maxBytes: Int,
-} invariant [{ affirm maxBytes >= 0; }];
+} invariant [{ affirm maxBytes >= 0; affirm size(dst) <= maxBytes; }];
 
 fn readChunkAsync<R: AsyncRead>(reader: R, maxBytes: Int) -> ReadChunkFuture<R>
     [{ affirm maxBytes >= 0; }]
-    [{}]
+    [{ affirm Future::spec(return) === Option::Some { value: ReadChunkSpec<R> { maxBytes: maxBytes } }; }]
 {
     let b: List<Byte> = [];
     return ReadChunkFuture<R> { reader: Option::Some { value: reader }, dst: b, maxBytes: maxBytes };
 };
 
-impl<R: AsyncRead> Future for ReadChunkFuture<R>  {
+impl<R: AsyncRead> Future for ReadChunkFuture<R> {
     type Output = Result<(R, List<Byte>), (R, IoError)>;
+    type Spec = ReadChunkSpec<R>;
+    ghost fn spec(self: &Self) -> Option<ReadChunkSpec<R>> [{}] [{
+        affirm return === Option::Some { value: ReadChunkSpec<R> { maxBytes: self.maxBytes } };
+    }] {
+        return Option::Some { value: ReadChunkSpec<R> { maxBytes: self.maxBytes } };
+    };
     fn poll(self: &mut Self, cx: &mut Context) -> Poll<Result<(R, List<Byte>), (R, IoError)>> writes(self, cx)
         [{}]
-        [{}] ~ {
+        [{
+            affirm Future::spec(*self) === old(Future::spec(*self));
+            affirm return is Poll::Ready
+                => Future::spec(*self) is Option::Some
+                => SpecPred::holds((Future::spec(*self) as Option::Some).value, (return as Poll::Ready).value)
+                    = true;
+        }] ~ {
         rOpt = mem::replace(&mut self.reader, Option::None);
         match rOpt {
             Option::None => { return Poll::Pending; },
             Option::Some { value: rVal } => {
                 r = rVal;
-                pr = r.pollRead(cx, &mut self.dst, self.maxBytes);
+                rem = self.maxBytes - size(&self.dst);
+                pr = r.pollRead(cx, &mut self.dst, rem);
                 match pr {
                     Poll::Pending => {
                         self.reader = Option::Some { value: r };
@@ -710,32 +744,73 @@ fn readExactAsync<R: AsyncRead>(reader: R, n: Int) -> ReadExactFuture<R>
 };
 
 // Owned-stream WriteAllFuture<W>: writes all bytes of `data` then returns `W`.
+// When `size(data) = 0`, no `pollWrite` call is needed so completion is guaranteed `Result::Ok`.
+pub ghost struct WriteAllSpec<W> { pub total: Int };
+
+impl<W: AsyncWrite> SpecPred<Result<W, (W, IoError)>> for WriteAllSpec<W> {
+    ghost fn holds(self: &Self, out: Result<W, (W, IoError)>) -> Bool
+        [{}]
+        [{
+            affirm return = true => out is Result::Err => self.total >= 1;
+            affirm out is Result::Ok => return = true;
+            affirm self.total >= 1 => return = true;
+        }]
+    {
+        if self.total >= 1 { return true; };
+        if out is Result::Ok { return true; };
+        return false;
+    };
+};
+
 struct WriteAllFuture<W: AsyncWrite> {
     writer: Option<W>,
     data: List<Byte>,
     pos: Int,
 } invariant [{ affirm pos >= 0; affirm pos <= size(data); }];
 
-fn writeAllAsync<W: AsyncWrite>(writer: W, data: List<Byte>) -> WriteAllFuture<W> [{}] [{}] {
+fn writeAllAsync<W: AsyncWrite>(writer: W, data: List<Byte>) -> WriteAllFuture<W>
+    [{}]
+    [{ affirm Future::spec(return) === Option::Some { value: WriteAllSpec<W> { total: size(data) } }; }]
+{
     return WriteAllFuture<W> { writer: Option::Some { value: writer }, data: data, pos: 0 };
 };
 
-fn writeStrAsync<W: AsyncWrite>(writer: W, s: String) -> WriteAllFuture<W> [{}] [{}] {
+fn writeStrAsync<W: AsyncWrite>(writer: W, s: String) -> WriteAllFuture<W>
+    [{}]
+    [{ affirm Future::spec(return) === Option::Some { value: WriteAllSpec<W> { total: size(s.bytes) } }; }]
+{
     return writeAllAsync(writer, s.bytes);
 };
 
-impl<W: AsyncWrite> Future for WriteAllFuture<W>  {
+impl<W: AsyncWrite> Future for WriteAllFuture<W> {
     type Output = Result<W, (W, IoError)>;
+    type Spec = WriteAllSpec<W>;
+    ghost fn spec(self: &Self) -> Option<WriteAllSpec<W>> [{}] [{
+        affirm return === Option::Some { value: WriteAllSpec<W> { total: size(self.data) } };
+    }] {
+        return Option::Some { value: WriteAllSpec<W> { total: size(&self.data) } };
+    };
     fn poll(self: &mut Self, cx: &mut Context) -> Poll<Result<W, (W, IoError)>> writes(self, cx)
         [{}]
-        [{}] ~ {
+        [{
+            affirm Future::spec(*self) === old(Future::spec(*self));
+            affirm return is Poll::Ready
+                => Future::spec(*self) is Option::Some
+                => SpecPred::holds((Future::spec(*self) as Option::Some).value, (return as Poll::Ready).value)
+                    = true;
+        }] ~ {
+        ghost origTotal = size(&self.data);
         wOpt = mem::replace(&mut self.writer, Option::None);
         match wOpt {
             Option::None => { return Poll::Pending; },
             Option::Some { value: wVal } => {
                 w = wVal;
                 while self.pos < size(&self.data)
-                    [{ affirm self.pos >= 0; affirm self.pos <= size(self.data); }] ~ {
+                    [{
+                        affirm self.pos >= 0;
+                        affirm self.pos <= size(self.data);
+                        affirm size(self.data) = origTotal;
+                    }] ~ {
                     rem = size(&self.data) - self.pos;
                     affirm rem > 0;
                     pw = w.pollWrite(cx, listSubSlice(&self.data, self.pos, size(&self.data)));
@@ -765,19 +840,45 @@ impl<W: AsyncWrite> Future for WriteAllFuture<W>  {
 };
 
 // Owned-stream FlushFuture<W>: flushes `W` and returns it.
+pub ghost struct FlushSpec<W> { };
+
+impl<W: AsyncWrite> SpecPred<Result<W, (W, IoError)>> for FlushSpec<W> {
+    ghost fn holds(self: &Self, out: Result<W, (W, IoError)>) -> Bool
+        [{}]
+        [{ affirm return = true; }]
+    {
+        return true;
+    };
+};
+
 struct FlushFuture<W: AsyncWrite> {
     writer: Option<W>,
 };
 
-fn flushAsync<W: AsyncWrite>(writer: W) -> FlushFuture<W> [{}] [{}] {
+fn flushAsync<W: AsyncWrite>(writer: W) -> FlushFuture<W>
+    [{}]
+    [{ affirm Future::spec(return) === Option::Some { value: FlushSpec<W> { } }; }]
+{
     return FlushFuture<W> { writer: Option::Some { value: writer } };
 };
 
-impl<W: AsyncWrite> Future for FlushFuture<W>  {
+impl<W: AsyncWrite> Future for FlushFuture<W> {
     type Output = Result<W, (W, IoError)>;
+    type Spec = FlushSpec<W>;
+    ghost fn spec(self: &Self) -> Option<FlushSpec<W>> [{}] [{
+        affirm return === Option::Some { value: FlushSpec<W> { } };
+    }] {
+        return Option::Some { value: FlushSpec<W> { } };
+    };
     fn poll(self: &mut Self, cx: &mut Context) -> Poll<Result<W, (W, IoError)>> writes(self, cx)
         [{}]
-        [{}] ~ {
+        [{
+            affirm Future::spec(*self) === old(Future::spec(*self));
+            affirm return is Poll::Ready
+                => Future::spec(*self) is Option::Some
+                => SpecPred::holds((Future::spec(*self) as Option::Some).value, (return as Poll::Ready).value)
+                    = true;
+        }] ~ {
         wOpt = mem::replace(&mut self.writer, Option::None);
         match wOpt {
             Option::None => { return Poll::Pending; },
