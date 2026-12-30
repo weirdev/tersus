@@ -61,3 +61,38 @@ python3 scripts/test_weights.py < timings.jsonl > durations.tsv
 Give every runner the same weights file. `--weights` assigns the longest cases
 first to the least loaded shard, then balances its lanes. Without weights, shard
 assignment is round-robin. See [the scheduling rules](schedule/README.md).
+
+### CI corpus experiment
+
+By default each of the seven runners runs four of the 28 round-robin shards
+(`k`, `k+7`, `k+14`, `k+21`). To try weighting, put `ci-weighted-corpus` on the
+PR before its next synchronize or reopen event. Adding the label alone does
+not trigger CI. Removing `codex-precheck` also starts a weighted run if
+`ci-weighted-corpus` is still present. All seven jobs use the same event's labels.
+To reproduce runner `k` locally, add `--list` to the final command to inspect
+its IDs or run it as written to execute them:
+
+```bash
+set -eo pipefail
+k=1  # 1 through 7
+./tersus check examples/hello.tersus
+./tersus test --list tests/corpus | python3 scripts/ci_weights.py > corpus.tsv
+TERSUS_VAL_WORKERS=1 ./tersus test --shard "$k/7" -j 4 --weights corpus.tsv tests/corpus
+```
+
+The script assigns relative costs, not milliseconds. We used one Linux run of
+`219308c2` (7,144 passes, 12 lanes, one validation worker per lane). To refresh
+the table, collect a green JSONL run with those settings, check one result per
+listed ID, and group by path before the first `::`. For each file with at least
+five cases, round its mean `elapsedMs` divided by the overall mean to the nearest
+integer. Keep values above one. New cases inherit their file's weight; unlisted
+files cost one. Never use runner-local timing files to partition the same run.
+
+On the **previous nine-runner layout**, replaying the original timings gave a
+slowest lane of 176.3 s weighted versus 177.1 s round-robin. The weighted
+result got worse on all five held-out replays (181.8 s average). Each replay
+shuffled case indices with `random.Random(seed)` for seeds 0–4, split them
+into five folds by position modulo five, and predicted each fold's weights
+from the other four. The experiment also builds a supervisor on each runner
+and changes which cases share a verdict cache. These simulated lane totals
+are not measured CI times or estimates for the new seven-runner layout.

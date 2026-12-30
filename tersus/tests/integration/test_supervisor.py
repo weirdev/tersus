@@ -18,10 +18,36 @@ def case(name, expected):
             'SOURCE 9\nreturn 7;\nEND\n')
 
 
-def exercise_recovery(compiler, tmp):
-    driver = tmp / 'testrun'
-    subprocess.run([compiler, '--package-root', f'testrun={Path.cwd()}/tools/test',
-                    '-O0', 'build', 'tools/testrun.tersus', '-o', driver], check=True)
+def exercise_ci_partitions(compiler, tmp, driver):
+    def expand(ids):
+        return subprocess.check_output([sys.executable, 'scripts/ci_weights.py'], input=ids)
+
+    heavy = b'tests/corpus/async_io.tests::first::case  \n'
+    new = b'tests/corpus/new.tests::another\n'
+    assert expand(heavy + new) == b'5\t' + heavy + b'1\t' + new
+    inventory = subprocess.check_output([compiler, 'test', '--list', 'tests/corpus'])
+    weights = tmp / 'ci.tsv'
+    weights.write_bytes(expand(inventory))
+    costs, ids = zip(*(row.split(b'\t', 1) for row in weights.read_bytes().splitlines()))
+    assert list(ids) == inventory.splitlines()
+    assert min(map(int, costs)) == 1 < max(map(int, costs))
+
+    # Use the actual supervisor, built once, rather than reimplementing its two heaps.
+    selected = []
+    differs_from_modulo = False
+    for shard in range(1, 8):
+        command = [driver, compiler, Path.cwd(), tmp / 'history', '0', 'test', '--list',
+                   '--shard', f'{shard}/7', '-j', '4', '--weights', weights, 'tests/corpus']
+        output = subprocess.check_output(command)
+        assert output == subprocess.check_output(command)
+        members = output.splitlines()
+        differs_from_modulo |= set(members) != set(ids[shard - 1::7])
+        selected.extend(members)
+    assert differs_from_modulo
+    assert sorted(selected) == sorted(ids)
+
+
+def exercise_recovery(compiler, tmp, driver):
     fake = tmp / 'fake-compiler'
     fake.write_text('''#!/usr/bin/env python3
 import os, signal, sys, time
@@ -73,7 +99,11 @@ else:
 
 
 def exercise(compiler, tmp):
-    exercise_recovery(compiler, tmp)
+    driver = tmp / 'testrun'
+    subprocess.run([compiler, '--package-root', f'testrun={Path.cwd()}/tools/test',
+                    '-O0', 'build', 'tools/testrun.tersus', '-o', driver], check=True)
+    exercise_ci_partitions(compiler, tmp, driver)
+    exercise_recovery(compiler, tmp, driver)
     subprocess.run([compiler, '--package-root', f'testrun={Path.cwd()}/tools/test',
                     '--freestanding-checked', 'run', 'tests/fixtures/test_workers.tersus'], check=True)
     safety = tmp / 'worker-safety'
