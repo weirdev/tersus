@@ -24,6 +24,16 @@ class ManifestTest(unittest.TestCase):
 
     def test_ci_buckets(self):
         workflow = (runner.ROOT.parent / '.github/workflows/ci.yml').read_text()
+        # Both corpus plans must cover every shard with the same numeric matrix.
+        matrix, = re.findall(r'^\s*shard: (\[.*\])$', workflow, re.MULTILINE)
+        runners = json.loads(matrix)
+        self.assertEqual(runners, list(range(1, 8)))
+        count = len(runners)
+        self.assertIn('--shard "${{ matrix.shard }}/%d" -j 4 --weights' % count, workflow)
+        self.assertEqual(workflow.count('for i in 0 1 2 3; do'), 2)  # launch and log
+        self.assertEqual(workflow.count('sub=$(( ${{ matrix.shard }} + i * %d ))' % count), 2)
+        self.assertIn('--shard "${sub}/%d" tests/corpus' % (4 * count), workflow)
+
         shards = re.findall(r'^\s*- shard: (integration-\S+)$', workflow, re.MULTILINE)
         self.assertEqual([b.name for b in self.buckets], shards)
         self.assertEqual(len(shards), len(set(shards)))
