@@ -1,7 +1,7 @@
 import std::slice { sortByInPlace };
 
 import parser::format::lists { onlyLayoutSpace };
-import parser::format::source { TriviaResult };
+import parser::format::source { FormatOutput, TriviaResult, formatLineWidth };
 import parser::lexer::lexer {
     LexedSource,
     TokenKind,
@@ -115,7 +115,7 @@ fn overlongImportLine(text: &String, start: Int, end: Int) -> Bool ~ {
         if b = 9 { width = width +| 8 -| width % 8; }
         else if b < 128 || b >= 192 { width = width +| 1; };
     };
-    return width > 100;
+    return width > formatLineWidth();
 };
 
 fn onlyImportSpace(text: &String, start: Int, end: Int) -> Bool ~ {
@@ -151,33 +151,25 @@ fn selectiveImportOpen(src: &LexedSource, imp: &FileImport, first: Int, close: I
     return open;
 };
 
-fn pushImportRange(out: &mut String, text: &String, start: Int, end: Int) -> Bool writes(out) ~ {
-    if start < 0 || end < start || end > size(&text.bytes) { return false; };
-    out.pushStrView(text.sub(start, end));
-    return true;
-};
-
-fn appendImport<'a>(out: &mut String, src: &LexedSource, span: &ImportSpan, lineBreak: Str<'a>) -> Bool writes(out) ~ {
-    if span.open < 0 { return pushImportRange(out, &src.text, span.start, span.end); };
-    indentStart = span.indentStart;
-    tokenStart = span.tokenStart;
-    if indentStart < 0 || tokenStart < indentStart || tokenStart > size(&src.text.bytes) { return false; };
-    indent = src.text.sub(indentStart, tokenStart);
+fn appendImport<'a>(out: &mut FormatOutput, src: &LexedSource, span: &ImportSpan, lineBreak: Str<'a>) -> Int writes(out) ~ {
+    if span.open < 0 { return out.range(&src.text, span.start, span.end); };
     first = span.open +| 1;
-    close = span.close;
-    if first > close { return false; };
-    if !pushImportRange(out, &src.text, span.start, tokEndAt(src, span.open)) { return false; };
-    for p in first..close {
-        if tokKindAt(src, p) is TokenKind::Ident {
-            out.pushStrView(lineBreak);
-            out.pushStrView(indent);
-            out.pushStrView("    ");
-        };
-        if !pushImportRange(out, &src.text, tokStartAt(src, p), tokEndAt(src, p)) { return false; };
+    if first > span.close {
+        out.failed = true;
+        return 0;
     };
-    out.pushStrView(lineBreak);
-    out.pushStrView(indent);
-    return pushImportRange(out, &src.text, tokStartAt(src, span.close), span.end);
+    out.range(&src.text, span.start, tokEndAt(src, span.open));
+    for p in first..span.close {
+        if tokKindAt(src, p) is TokenKind::Ident {
+            out.append(lineBreak);
+            out.range(&src.text, span.indentStart, span.tokenStart);
+            out.append("    ");
+        };
+        out.range(&src.text, tokStartAt(src, p), tokEndAt(src, p));
+    };
+    out.append(lineBreak);
+    out.range(&src.text, span.indentStart, span.tokenStart);
+    return out.range(&src.text, tokStartAt(src, span.close), span.end);
 };
 
 fn unchangedImports(text: String, supported: Bool) -> TriviaResult ~ {
@@ -237,22 +229,21 @@ fn sortImports(text: String, packageName: &String) -> TriviaResult ~ {
     };
     lineBreak = importSeparator(&src.text, suffixStart);
     sorted = sortImportSpans(spans);
-    out = String { bytes: List::withCapacity(n) };
-    out.pushStrView(src.text.sub(0, prefixEnd));
+    out = FormatOutput { text: String { bytes: List::withCapacity(n) }, failed: false };
+    out.range(&src.text, 0, prefixEnd);
     previous = -1;
     for span in &sorted {
         if span.start < prefixEnd || span.end < span.start || span.end > suffixStart || span.end > n {
             return unchangedImports(src.text, false);
         };
         if previous >= 0 {
-            out.pushStrView(lineBreak);
-            if previous != span.group { out.pushStrView(lineBreak); };
+            out.append(lineBreak);
+            if previous != span.group { out.append(lineBreak); };
         };
-        if !appendImport(&mut out, &src, span, lineBreak) { return unchangedImports(src.text, false); };
+        appendImport(&mut out, &src, span, lineBreak);
         previous = span.group;
     };
-    if bodyOnImportLine && size(&sorted) > 1 { out.pushStrView(lineBreak); };
-    out.pushStrView(src.text.sub(suffixStart, n));
-    if out.eqStr(src.text.asStr()) { return unchangedImports(src.text, true); };
-    return TriviaResult { text: out, supported: true, changed: true };
+    if bodyOnImportLine && size(&sorted) > 1 { out.append(lineBreak); };
+    out.range(&src.text, suffixStart, n);
+    return out.finish(src.text);
 };
