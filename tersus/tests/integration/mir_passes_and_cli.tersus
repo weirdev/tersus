@@ -38,13 +38,16 @@ import std::sys::mem {
 };
 
 import compiler::backend {
+    buildGhostStructNames,
     emitMirForEraseTo,
     emitMirForOwnershipTo,
     emitMirForVerifyTo,
     emitOwnedMir1ForEmitterTo,
     mergeErasedProgram,
     mergeFnErased,
-    parseMir12Text
+    parseMir12Text,
+    scrubRecordFields,
+    withoutGenericProgram
 };
 import compiler::bootstrap {
     bootstrapUnitSpecs,
@@ -107,7 +110,14 @@ import data::codec::codec {
     renderTypeForName,
     typeNamedKey
 };
-import data::defs::defs { LangItem, defIsLocalCell, langItemTag, langTypeOf, modelTypeOf };
+import data::defs::defs {
+    LangItem,
+    defHasAttr,
+    defIsLocalCell,
+    langItemTag,
+    langTypeOf,
+    modelTypeOf
+};
 import data::reader::reader { parseAstLines, parseAstStr, tokenizeMir };
 import data::validator::decimal { viParseDecimalStr };
 import data::validator::validator {
@@ -425,6 +435,23 @@ fn testWorkerErasureBinding() -> String ~ {
     if !rebound.ok || size(&rebound.program.types) != 1 || get(&rebound.program.types, 0).defId != 1 {
         return String::fromStr("the merged type must retain the original nominal identity");
     };
+    plainPayload = String::fromStr("def 1 struct \"Payload\" \"Payload\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0");
+    markedPayload = String::fromStr("def 1 struct \"Payload\" \"Payload\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 1 \"erasedBorrow\" none");
+    markedAfter = replaceFirst(&after, &plainPayload, &markedPayload);
+    markedReply = parseMir12Text(&markedAfter, "1");
+    if !markedReply.ok || !defHasAttr(&markedReply.defs, 1, "erasedBorrow") { return String::fromStr("the marked receipt fixture did not parse"); };
+    marked = mergeErasedProgram(clone(source), &markedReply);
+    if !marked.ok || !defHasAttr(&marked.program.defs, 1, "erasedBorrow") {
+        return "an aligned erasedBorrow mark was not merged: ".concatString(&marked.error);
+    };
+    misaligned = replaceFirst(&markedAfter, String::fromStr("def 1 struct \"Payload\""), String::fromStr("def 1 struct \"Other\""));
+    misaligned = replaceFirst(&misaligned, String::fromStr("def 2 struct \"Other\""), String::fromStr("def 2 struct \"Payload\""));
+    misalignedReply = parseMir12Text(&misaligned, "1");
+    if !misalignedReply.ok { return misalignedReply.error; };
+    refusedMark = mergeErasedProgram(clone(source), &misalignedReply);
+    if refusedMark.ok || !refusedMark.error.eqStr("the eraser marked a definition that the program does not have") {
+        return "a misaligned erasedBorrow mark was not refused: ".concatString(&refusedMark.error);
+    };
 
     // A declaration without an exact type entry resolves to its type stem, not a same-named function.
     stemDef = String::fromStr("def 5 fn \"Payload<Int>\" \"Payload<Int>\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0\nstruct \"Payload<Int>\" 1");
@@ -467,6 +494,108 @@ fn testWorkerErasureBinding() -> String ~ {
     return String::new();
 };
 
+fn nestedRefField(depth: Int) -> String ~ {
+    out = String::fromStr("struct \"S\" 1 \"f\"");
+    if depth < 0 { return out; };
+    for i in 0..depth { out.pushStrView(" ref"); };
+    out.pushStrView(" named \"G\" 0");
+    return out;
+};
+
+fn scrubbedRecord<'a>(line: Str<'a>, ghosts: &HashSet<String>, permissionsOnly: Bool) -> Result<FullRecord, String> ~ {
+    rec = FullRecord { name: String::fromStr("S"), defId: 0 - 1, tokens: mirRow(line) };
+    return scrubRecordFields(&rec, ghosts, permissionsOnly);
+};
+
+fn testBackendFailClosed() -> String ~ {
+    let ghosts: HashSet<String> = HashSet::new();
+    ghosts.insert(String::fromStr("G"));
+    kept = scrubbedRecord("generic \"P\" 1 \"T\" type 3 \"g\" named \"G\" 0 \"b\" ref block int \"x\" param \"T\" type", &ghosts, false);
+    if kept is Result::Err || (kept as Result::Ok).value.tokens != mirRow("generic \"P\" 1 \"T\" type 1 \"x\" param \"T\" type") {
+        return String::fromStr("scrubRecordFields did not drop exactly the ghost fields");
+    };
+    permissions = scrubbedRecord("enum \"E\" 2 \"A\" 2 \"p\" blockr int rsys \"g\" named \"G\" 0 \"B\" 0", &ghosts, true);
+    if permissions is Result::Err || (permissions as Result::Ok).value.tokens != mirRow("enum \"E\" 2 \"A\" 1 \"g\" named \"G\" 0 \"B\" 0") {
+        return String::fromStr("scrubRecordFields did not drop exactly the permission fields");
+    };
+    malformed = [
+        "struct \"S\" 2 \"a\" int",
+        "struct \"S\" 1 \"a\" named",
+        "struct \"S\" 1 \"a\" int \"b\"",
+        "struct \"S\" 1 a int",
+        "struct \"S\" -1",
+        "enum \"E\" 1 \"V\" 2 \"a\" int",
+        "genericenum \"E\" 1 \"T\" type 1 \"V\" 1 \"a\" named",
+        "generic \"P\" 9 \"T\" type 0",
+        "generic \"P\" 1 \"T\" bogus 0",
+        "alias \"S\" 0",
+    ];
+    for line in &malformed {
+        if scrubbedRecord(line, &ghosts, false) is Result::Ok || scrubbedRecord(line, &ghosts, true) is Result::Ok {
+            return String::fromStr("scrubRecordFields accepted a malformed record: ").concatStr(line);
+        };
+    };
+    atCap = nestedRefField(16);
+    if scrubbedRecord(atCap.asStr(), &ghosts, false) is Result::Err {
+        return String::fromStr("scrubRecordFields refused a type nested 16 deep");
+    };
+    deep = nestedRefField(17);
+    if scrubbedRecord(deep.asStr(), &ghosts, false) is Result::Ok {
+        return String::fromStr("scrubRecordFields treated a type nested past the cap as known");
+    };
+    let noSeeds: List<FullRecord> = [];
+    deepTypes = [FullRecord { name: String::fromStr("S"), defId: 0 - 1, tokens: mirRow(deep.asStr()) }];
+    if buildGhostStructNames(&deepTypes, &noSeeds) is Result::Ok {
+        return String::fromStr("buildGhostStructNames treated a type nested past the cap as non-ghost");
+    };
+    shortTypes = [FullRecord { name: String::fromStr("S"), defId: 0 - 1, tokens: mirRow("struct \"S\" 2 \"p\" block int") }];
+    if buildGhostStructNames(&shortTypes, &noSeeds) is Result::Ok {
+        return String::fromStr("buildGhostStructNames accepted a struct with a missing field");
+    };
+
+    let shared: List<List<Token>> = [];
+    let sharedOpaque: List<Bool> = [];
+    erased = noFunction();
+    badEnvs = ["env 3 0", "env none 2 \"x\" copy 1", "env", "env x 0", "env none 0 \"x\" copy 1"];
+    for env in &badEnvs {
+        orig = noFunction();
+        orig.env = mirRow(env);
+        if mergeFnErased(&ghosts, &shared, &sharedOpaque, &orig, &erased) is Result::Ok {
+            return String::fromStr("mergeFnErased kept a malformed environment row: ").concatStr(env);
+        };
+    };
+    deepLocal = noFunction();
+    deepLocalRow = String::fromStr("local 1 ghost none");
+    for i in 0..17 { deepLocalRow.pushStrView(" ref"); };
+    deepLocalRow.pushStrView(" int");
+    deepLocal.locals = [FullRecord { name: String::fromStr("1"), defId: 0 - 1, tokens: mirRow(deepLocalRow.asStr()) }];
+    if mergeFnErased(&ghosts, &shared, &sharedOpaque, &deepLocal, &erased) is Result::Ok {
+        return String::fromStr("mergeFnErased treated a local type nested past the cap as non-ghost");
+    };
+    badLocals = ["local x ghost none int", "local 1 ghost bogus int"];
+    for row in &badLocals {
+        badLocal = noFunction();
+        badLocal.locals = [FullRecord { name: String::fromStr("1"), defId: 0 - 1, tokens: mirRow(row) }];
+        if mergeFnErased(&ghosts, &shared, &sharedOpaque, &badLocal, &erased) is Result::Ok {
+            return String::fromStr("mergeFnErased treated a malformed local row as non-ghost: ").concatStr(row);
+        };
+    };
+    goodShared = noFull();
+    goodShared.shared = [mirRow("none 1 \"x\" copy 1")];
+    if !withoutGenericProgram(goodShared).ok {
+        return String::fromStr("withoutGenericProgram refused a well-formed shared environment table");
+    };
+    badShared = ["none 2 \"x\" copy 1", "none 0 \"x\" copy 1", "none"];
+    for tbl in &badShared {
+        prog = noFull();
+        prog.shared = [mirRow(tbl)];
+        if withoutGenericProgram(prog).ok {
+            return String::fromStr("withoutGenericProgram kept a malformed shared environment table: ").concatStr(tbl);
+        };
+    };
+    return String::new();
+};
+
 fn testErasedRowMerge() -> String ~ {
     orig = noFunction();
     orig.locals = [FullRecord { name: String::fromStr("2"), defId: 0 - 1, tokens: mirRow("local 2 ghost none block int") }];
@@ -498,7 +627,9 @@ fn testErasedRowMerge() -> String ~ {
     let ghostStructs: HashSet<String> = HashSet::new();
     let shared: List<List<Token>> = [];
     let sharedOpaque: List<Bool> = [];
-    merged = mergeFnErased(&ghostStructs, &shared, &sharedOpaque, &orig, &erased);
+    mergedR = mergeFnErased(&ghostStructs, &shared, &sharedOpaque, &orig, &erased);
+    if mergedR is Result::Err { return "erased-row merge failed: ".concatString(&(mergedR as Result::Err).error); };
+    merged = (mergedR as Result::Ok).value;
     want = [
         mirRow("dissolve 1"),
         mirRow("ghost validation none 0 10"),
@@ -1318,6 +1449,8 @@ fn testAll() -> Int ~ {
     if size(&abiLifetimeErr.bytes) > 0 { return fail(&abiLifetimeErr); };
     ltOpErr = testLifetimeProofOpDecoding();
     if size(&ltOpErr.bytes) > 0 { return fail(&ltOpErr); };
+    backendFailErr = testBackendFailClosed();
+    if size(&backendFailErr.bytes) > 0 { return fail(&backendFailErr); };
     repo = findRepo();
     stdRoot = joinPath(&repo, String::fromStr("lib/std"));
     evCache = getEnv(String::fromStr("TERSUS_CACHE_DIR"));
