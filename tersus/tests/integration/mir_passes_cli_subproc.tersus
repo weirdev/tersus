@@ -23,7 +23,20 @@ import compiler::os {
     trimAscii,
     writeFileMode
 };
-import data::ast::ast { AstName, AstNode, AstProof, AstProofs };
+import data::ast::ast {
+    AstBody,
+    AstBuiltin,
+    AstExpression,
+    AstExpressions,
+    AstName,
+    AstNames,
+    AstNode,
+    AstProof,
+    AstProofs,
+    AstRel,
+    AstValidations,
+    AstValue
+};
 import data::codec::codec { Token, pushIntDigits };
 import data::defs::defs {
     DefEntry,
@@ -54,6 +67,7 @@ import data::defs::defs {
     langItemTag
 };
 import data::intrinsics::intrinsics {
+    AstPrim,
     MirIntrinsic,
     isGhostIntrinsic,
     mirIntrinsicFromWord,
@@ -61,7 +75,13 @@ import data::intrinsics::intrinsics {
 };
 import data::meta::meta { FnKind, MirAttr, defaultFnMeta };
 import data::reader::reader { parseAstLines, tokenizeMir };
-import data::validator::validator { ExecutionStep, ValidatorBuiltin, ValueRef, isBuiltinFn };
+import data::validator::validator {
+    ExecutionStep,
+    ValidatorBuiltin,
+    ValidatorRelation,
+    ValueRef,
+    isBuiltinFn
+};
 import mir::abi::nativecalls {
     NativeMode,
     NativeParam,
@@ -78,24 +98,78 @@ import mir::analysis::fninfo {
     insertFnTable,
     isSliceFromSeqFn,
     isSliceGetFn,
+    noStorage,
     ownSplitEnv,
     protocolStorageOf
 };
-import mir::analysis::types { FieldSpec, TypeDeclInfo };
+import mir::analysis::rows { RefStepVal };
+import mir::analysis::types { FieldSpec, TypeDeclInfo, emptyTypeTable };
 import mir::copies::worklist { makeCopiesWithPolicy };
-import mir::encode::proofs { proofUserFnCall };
+import mir::encode::analysis {
+    AliasEffects,
+    PlaceVal,
+    SeqGrowSets,
+    TrackedBorrows,
+    WorldReaderNode,
+    WorldReadersAcc,
+    addWorldReaderInfo,
+    closeWorldReaders,
+    isWorldEffectIntrinsic,
+    predecessorEdges
+};
+import mir::encode::candidates {
+    CandidatePoint,
+    calleeReturnsWholeMutHolderFromParam0,
+    calleeSummaryMutatesLeaf,
+    candidateStabilize,
+    computeCalleeParamMutSummary
+};
+import mir::encode::lifetimes { emptyLifetimeModel };
+import mir::encode::loops {
+    collectLoopHavocs,
+    fastGuardRows,
+    hasIntIn,
+    loopAssigned,
+    loopHeldOnly,
+    mayDivergeFn,
+    normalRelation,
+    terminationAt
+};
+import mir::encode::proofs {
+    builtinCallFacts,
+    checkForall,
+    forallFactSteps,
+    proofOperand,
+    proofUserFnCall
+};
+import mir::encode::quantifiers {
+    assumedForall,
+    assumedImplies,
+    finishForallGuarded,
+    prepareForallTemplate
+};
 import mir::encode::refstate {
     atomIsGet,
     fnElemFieldContractSafe,
     fnModelTag,
     getOnElemListAtomTy,
     invariantClauseEnv,
+    placeRefOf,
     proofTermListElemSafe,
-    resolveAtomFn
+    replacePlaceAggregate,
+    resolveAtomFn,
+    updateRefOfAggregate
 };
 import mir::encode::sequencefacts { binaryProof };
 import mir::encode::types { ProgramEnv, SharedEnvData, ruleProgramEnv };
-import mir::encode::wire { emptyBuildWithLocals };
+import mir::encode::wire {
+    assumeStep,
+    checkStep,
+    emptyBuildWithLocals,
+    literalBigInt,
+    localRef,
+    termRef
+};
 import mir::full::full {
     FullBlock,
     FullFunction,
@@ -2210,7 +2284,458 @@ fn testPhase17b(e0: &Worker, binPath: &String, repo: &String, cacheDir: &String)
     return String::new();
 };
 
+fn testE6CandidatesAnalysisRefstate() -> String ~ {
+    // 1. analysis.tersus: predecessorEdges seeds entry block 0 even on empty blocks.
+    emptyInfo = emptyFnInfo();
+    emptyInfo.name = String::fromStr("e6_empty");
+    preds = predecessorEdges(&emptyInfo);
+    k0 = 0;
+    if !preds.contains(&k0) || preds.lookup(&k0, 0) < 1 {
+        return String::fromStr("E6: predecessorEdges failed to seed entry block 0");
+    };
+
+    // 2. analysis.tersus: world writers included for BOTH includeAlloc=false and true.
+    for op in [MirIntrinsic::WriteByte, MirIntrinsic::CellBorrowMut, MirIntrinsic::CellReplace] {
+        if !isWorldEffectIntrinsic(op, false) || !isWorldEffectIntrinsic(op, true) {
+            return String::fromStr("E6: world writer intrinsic not classified for both includeAlloc modes");
+        };
+    };
+    if isWorldEffectIntrinsic(MirIntrinsic::AddrAlloc, false) || !isWorldEffectIntrinsic(MirIntrinsic::AddrAlloc, true) {
+        return String::fromStr("E6: AddrAlloc classification broke includeAlloc split");
+    };
+
+    // 3. analysis.tersus: ExternFn & incomplete TraitStub marked in worldReaders (includeAlloc=true) + transitive closure.
+    extInfo = emptyFnInfo();
+    kExt = String::fromStr("e6_ext");
+    extInfo.name = kExt.clone();
+    extInfo.meta.kind = FnKind::ExternFn;
+    stubInfo = emptyFnInfo();
+    kStub = String::fromStr("e6_stub");
+    stubInfo.name = kStub.clone();
+    stubInfo.meta.kind = FnKind::TraitStub;
+    stubInfo.meta.hasDispatch = false;
+    let emptyDefs: List<DefEntry> = [];
+    let fnNames: HashSet<String> = HashSet::new();
+    let emptyGhost: HashSet<String> = HashSet::new();
+    emptySeqGrow = SeqGrowSets { all: HashSet::new(), modelPush: HashSet::new() };
+    let acc0 = WorldReadersAcc { known: HashSet::new(), nodes: [] };
+    acc1 = addWorldReaderInfo(&emptyDefs, [], &fnNames, &emptyGhost, &emptySeqGrow, true, &extInfo, acc0);
+    acc2 = addWorldReaderInfo(&emptyDefs, [], &fnNames, &emptyGhost, &emptySeqGrow, true, &stubInfo, acc1);
+    if !acc2.known.contains(&kExt) {
+        return String::fromStr("E6: ExternFn missing from worldReaders (includeAlloc=true)");
+    };
+    if !acc2.known.contains(&kStub) {
+        return String::fromStr("E6: incomplete TraitStub missing from worldReaders");
+    };
+    kMid = String::fromStr("e6_mid");
+    kTop = String::fromStr("e6_top");
+    nodes = [
+        WorldReaderNode { name: kMid.clone(), deps: [kExt.clone()] },
+        WorldReaderNode { name: kTop.clone(), deps: [kMid.clone()] }
+    ];
+    closed = closeWorldReaders(acc2.known, &nodes);
+    if !closed.contains(&kMid) || !closed.contains(&kTop) {
+        return String::fromStr("E6: closeWorldReaders did not propagate transitive world-reader deps");
+    };
+
+    // 4. candidates.tersus: ExternFn/TraitStub fail closed to allMutatedSummary even with non-empty stub blocks.
+    extInfo.blocks = [FullBlock { id: 0, lines: [mirRow("unreachable")] }];
+    stubInfo.blocks = [FullBlock { id: 0, lines: [mirRow("unreachable")] }];
+    extSum = computeCalleeParamMutSummary(&extInfo, 1);
+    stubSum = computeCalleeParamMutSummary(&stubInfo, 1);
+    if !extSum.allMutated || !stubSum.allMutated {
+        return String::fromStr("E6: computeCalleeParamMutSummary did not fail closed on ExternFn/TraitStub");
+    };
+    leafPath = [RefStepVal::RefField { owner: String::fromStr("S"), field: String::fromStr("r") }];
+    if !calleeSummaryMutatesLeaf(&extSum, &leafPath) || !calleeSummaryMutatesLeaf(&stubSum, &leafPath) {
+        return String::fromStr("E6: calleeSummaryMutatesLeaf did not report mutation for allMutated summary");
+    };
+    let emptyTbl = emptyFnTable();
+    let emptyArena: List<AstNode> = [];
+    penv0 = ruleProgramEnv(emptyArena, HashMap::new());
+    if calleeReturnsWholeMutHolderFromParam0(&penv0.storage, &penv0.table, &emptyTbl, &extInfo) {
+        return String::fromStr("E6: calleeReturnsWholeMutHolderFromParam0 accepted ExternFn");
+    };
+
+    // 5. candidates.tersus: candidateStabilize degrades unstable index locals and keeps stable ones.
+    let unstable: HashSet<Int> = HashSet::new();
+    dU = unstable.insert(7);
+    ptUnstable = CandidatePoint {
+        root: 3,
+        known: true,
+        path: [RefStepVal::RefIndex { op: mirRow("copy 7") }]
+    };
+    stUnstable = candidateStabilize(&ptUnstable, &unstable);
+    if stUnstable.known || stUnstable.root != 3 || size(&stUnstable.path) != 0 {
+        return String::fromStr("E6: candidateStabilize did not degrade unstable RefIndex local");
+    };
+    ptStable = CandidatePoint {
+        root: 3,
+        known: true,
+        path: [RefStepVal::RefIndex { op: mirRow("copy 9") }]
+    };
+    stStable = candidateStabilize(&ptStable, &unstable);
+    if !stStable.known || stStable.root != 3 || size(&stStable.path) != 1 {
+        return String::fromStr("E6: candidateStabilize dropped stable RefIndex local");
+    };
+
+    // 6. refstate.tersus: placeRefOf fails closed on negative tuple index and empty field name.
+    b0 = emptyBuildWithLocals(4);
+    negStep = [RefStepVal::RefTupleIndex { index: 0 - 1 }];
+    prNeg = placeRefOf(false, localRef(1), &negStep, b0);
+    if prNeg.ok || size(&prNeg.steps) != 0 {
+        return String::fromStr("E6: placeRefOf accepted negative tuple index");
+    };
+    b1 = emptyBuildWithLocals(4);
+    emptyFieldStep = [RefStepVal::RefField { owner: String::fromStr("Pair"), field: String::new() }];
+    prEmpty = placeRefOf(false, localRef(1), &emptyFieldStep, b1);
+    if prEmpty.ok || size(&prEmpty.steps) != 0 {
+        return String::fromStr("E6: placeRefOf accepted empty field name");
+    };
+    b2 = emptyBuildWithLocals(4);
+    goodSteps = [
+        RefStepVal::RefField { owner: String::fromStr("Pair"), field: String::fromStr("a") },
+        RefStepVal::RefTupleIndex { index: 0 }
+    ];
+    prGood = placeRefOf(false, localRef(1), &goodSteps, b2);
+    if !prGood.ok || size(&prGood.steps) < 2 || !(prGood.value is ValueRef::Local) {
+        return String::fromStr("E6: placeRefOf rejected valid projection steps");
+    };
+
+    // 7. refstate.tersus: replacePlaceAggregate & updateRefOfAggregate fail closed on unknown field name.
+    let childTy: List<Token> = mirRow("int");
+    badHead = RefStepVal::RefField { owner: String::fromStr("Pair"), field: String::fromStr("bogus") };
+    let emptyRest: List<RefStepVal> = [];
+    pairNames = [String::fromStr("a"), String::fromStr("b")];
+    pairCtor = String::fromStr("Pair");
+    badField = String::fromStr("bogus");
+    let noExtra: List<AstNode> = [];
+    b3 = emptyBuildWithLocals(4);
+    rpBad = replacePlaceAggregate(false, &penv0, &childTy, &badHead, &emptyRest, localRef(1), localRef(2), false, 0, &pairCtor, &badField, &pairNames, noExtra, b3);
+    if rpBad.ok || size(&rpBad.steps) != 0 {
+        return String::fromStr("E6: replacePlaceAggregate silently succeeded on unknown field");
+    };
+    let noExtra2: List<AstNode> = [];
+    b4 = emptyBuildWithLocals(4);
+    upBad = updateRefOfAggregate(&penv0, &childTy, &badHead, &emptyRest, localRef(1), localRef(2), false, 0, &pairCtor, &badField, &pairNames, noExtra2, b4);
+    if upBad.ok || size(&upBad.steps) != 0 {
+        return String::fromStr("E6: updateRefOfAggregate silently succeeded on unknown field");
+    };
+
+    return String::new();
+};
+
+fn testE5LoopsProofsQuant() -> String ~ {
+    // 1. loops.tersus: peek in loop body must be collected in loopAssigned (including staleAfter),
+    //    excluded from loopHeldOnly, included in collectLoopHavocs, and rejected by fastGuardRows.
+    peekFn = emptyFnInfo();
+    peekBlk = FullBlock {
+        id: 1,
+        lines: [
+            mirRow("peek 5 use copy 2"),
+            mirRow("goto 1"),
+        ],
+    };
+    peekFn.blocks = [clone(peekBlk)];
+    let escapedSet: HashSet<Int> = HashSet::new();
+    escapedSet.insert(5);
+    let placesMap: HashMap<Int, PlaceVal> = HashMap::new();
+    placesMap.insert(7, PlaceVal { root: 5, steps: [] });
+    let unplacedSet: HashSet<Int> = HashSet::new();
+    unplacedSet.insert(7);
+    let alias = AliasEffects {
+        borrows: TrackedBorrows { places: placesMap, keys: [7] },
+        escaped: escapedSet,
+        mutEscaped: HashSet::new(),
+        escapedPaths: HashMap::new(),
+        unplaced: unplacedSet,
+        refRoots: HashSet::new(),
+        holders: HashSet::new(),
+        callChanges: HashMap::new(),
+    };
+    let region: List<Int> = [1];
+    assigned = loopAssigned(&peekFn, &alias, &region);
+    if !hasIntIn(&assigned, 5) || !hasIntIn(&assigned, 7) {
+        return String::fromStr("E5 loops: loopAssigned missed peek dest 5 or stale alias 7");
+    };
+    let loopDef: HashSet<Int> = HashSet::new();
+    loopDef.insert(5);
+    loopDef.insert(7);
+    let noStor = noStorage();
+    let noTy = emptyTypeTable();
+    let noFns = emptyFnTable();
+    heldOnly = loopHeldOnly(&noStor, &noTy, &noFns, &peekFn, &alias, &region, &loopDef, &assigned);
+    if hasIntIn(&heldOnly, 5) {
+        return String::fromStr("E5 loops: loopHeldOnly misclassified peek-written local 5 as shape-preserving heldOnly");
+    };
+    let emptyLt = emptyLifetimeModel();
+    havocked = collectLoopHavocs(&assigned, &heldOnly, &emptyLt);
+    if !hasIntIn(&havocked, 5) {
+        return String::fromStr("E5 loops: collectLoopHavocs missed peek-written local 5");
+    };
+    let defMap: HashMap<Int, HashSet<Int>> = HashMap::new();
+    defMap.insert(1, clone(loopDef));
+    if fastGuardRows(&defMap, &peekBlk) {
+        return String::fromStr("E5 loops: fastGuardRows accepted peek of definitely-assigned local 5");
+    };
+    nrGt = normalRelation(4, localRef(1), localRef(2));
+    nrGe = normalRelation(5, localRef(1), localRef(2));
+    if !(nrGt.relation is ValidatorRelation::Less) || !(nrGt.left is ValueRef::Local) || (nrGt.left as ValueRef::Local).local != 2
+        || !(nrGe.relation is ValidatorRelation::AtMost) || !(nrGe.left is ValueRef::Local) || (nrGe.left as ValueRef::Local).local != 2 {
+        return String::fromStr("E5 loops: normalRelation did not flip gt/gteq operands");
+    };
+    let emptyAst: List<AstNode> = [];
+    if !(terminationAt(&emptyAst, &emptyAst, 0 - 1) is Option::None) || !(terminationAt(&emptyAst, &emptyAst, 0) is Option::None) {
+        return String::fromStr("E5 loops: terminationAt accepted negative or out-of-range payloadId");
+    };
+    if mayDivergeFn(&emptyAst, &emptyAst, &peekFn) {
+        return String::fromStr("E5 loops: mayDivergeFn returned true for non-main function without termination");
+    };
+
+    // 2. proofs.tersus: bare "toByte" fallback in proofOperand must emit [0 <= x, x < 256] checks.
+    toByteArena = [
+        AstNode::Name { value: AstName::End },
+        AstNode::Name { value: AstName::Part { text: String::fromStr("x"), tail: 0 } },
+        AstNode::Proof { value: AstProof::ATerm { n: 1 } },
+        AstNode::Name { value: AstName::Part { text: String::fromStr("toByte"), tail: 0 } },
+        AstNode::Proof { value: AstProof::ATerm { n: 3 } },
+        AstNode::Proofs { value: AstProofs::End },
+        AstNode::Proofs { value: AstProofs::Cons { head: 2, tail: 5 } },
+        AstNode::Proof { value: AstProof::FApp { f: 4, xs: 6 } },
+    ];
+    let tbEnv = ruleProgramEnv(toByteArena, HashMap::new());
+    tbSplit = ownSplitEnv([EnvEntry { name: String::fromStr("x"), value: mirRow("copy 1") }]);
+    tbRes = proofOperand(&tbEnv, [], &tbSplit, 7, emptyBuildWithLocals(10));
+    if !tbRes.ok || size(&tbRes.steps) != 2
+        || !(get(&tbRes.steps, 0).step is ExecutionStep::Check)
+        || !((get(&tbRes.steps, 0).step as ExecutionStep::Check).relation is ValidatorRelation::AtMost)
+        || !(get(&tbRes.steps, 1).step is ExecutionStep::Check)
+        || !((get(&tbRes.steps, 1).step as ExecutionStep::Check).relation is ValidatorRelation::Less) {
+        return String::fromStr("E5 proofs: bare toByte fallback in proofOperand did not emit [0 <= x, x < 256] checks");
+    };
+
+    // 3. proofs.tersus: builtinCallFacts must fail closed on unknown op, wrong arity, and unrepresentable BigInt
+    //    when spec.ins is non-empty, and must check spec.ins even when inlineDepth > 0 or inTemplate = true.
+    let emptyEnv = ruleProgramEnv([], HashMap::new());
+    let oneRef: List<ValueRef> = [localRef(1)];
+    bcfUnknown = builtinCallFacts(&emptyEnv, [], "noSuchBuiltinOp", &oneRef, 5, emptyBuildWithLocals(10));
+    if bcfUnknown.ok {
+        return String::fromStr("E5 proofs: builtinCallFacts returned ok=true for unknown op");
+    };
+    bcfArity = builtinCallFacts(&emptyEnv, [], "BlockSplitLo", &oneRef, 5, emptyBuildWithLocals(10));
+    if bcfArity.ok {
+        return String::fromStr("E5 proofs: builtinCallFacts returned ok=true on wrong arity for BlockSplitLo");
+    };
+    bigLit = literalBigInt(String::fromStr("999999999999999999999999999999"), emptyBuildWithLocals(10));
+    if !bigLit.ok {
+        return String::fromStr("E5 proofs: literalBigInt setup failed");
+    };
+    let bigRefs: List<ValueRef> = [localRef(1), termRef(bigLit.id)];
+    stBigUnrep = bigLit.state;
+    stBigUnrep.literalTokens.remove(&bigLit.id);
+    bcfBig = builtinCallFacts(&emptyEnv, [], "BlockSplitLo", &bigRefs, 5, stBigUnrep);
+    if bcfBig.ok {
+        return String::fromStr("E5 proofs: builtinCallFacts silently dropped mandatory preconditions on unrepresentable ValInt::Big argument");
+    };
+    let twoRefs: List<ValueRef> = [localRef(1), localRef(2)];
+    stInline = emptyBuildWithLocals(10);
+    stInline.inlineDepth = 1;
+    bcfInline = builtinCallFacts(&emptyEnv, [], "BlockSplitLo", &twoRefs, 5, stInline);
+    if !bcfInline.ok || size(&bcfInline.steps) = 0 || !bcfInline.state.hasProofCallPre {
+        return String::fromStr("E5 proofs: builtinCallFacts skipped mandatory BlockSplitLo preconditions at inlineDepth=1");
+    };
+    stTpl = emptyBuildWithLocals(10);
+    stTpl.inTemplate = true;
+    bcfTpl = builtinCallFacts(&emptyEnv, [], "BlockSplitLo", &twoRefs, 5, stTpl);
+    if !bcfTpl.ok || size(&bcfTpl.steps) = 0 || !bcfTpl.state.hasProofCallPre {
+        return String::fromStr("E5 proofs: builtinCallFacts skipped mandatory BlockSplitLo preconditions when inTemplate=true");
+    };
+
+    // 4. proofs.tersus + quantifiers.tersus: capture avoidance across AstNode::Proof, AstNode::Expression/Expressions,
+    //    split AstName::Part chunks, and discriminating constantSequenceFact for forallFactSteps.
+    capArena = [
+        AstNode::Name { value: AstName::End },  // 0
+        AstNode::Name { value: AstName::Part { text: String::fromStr("i"), tail: 0 } },  // 1: "i"
+        AstNode::Name { value: AstName::Part { text: String::fromStr("j"), tail: 0 } },  // 2: "j"
+        AstNode::Proof { value: AstProof::ATerm { n: 1 } },  // 3: ATerm("i")
+        AstNode::Proof { value: AstProof::BVar { n: 1 } },  // 4: BVar("i")
+        AstNode::Proof { value: AstProof::BVar { n: 2 } },  // 5: BVar("j")
+        AstNode::Names { value: AstNames::End },  // 6
+        AstNode::Validations { value: AstValidations::End },  // 7
+        AstNode::Proofs { value: AstProofs::End },  // 8
+        AstNode::Builtin { value: AstBuiltin::Rel { r: AstRel::Lt } },  // 9: <
+        AstNode::Body { value: AstBody::BuiltinFunct { b: 9 } },  // 10
+        AstNode::Value { value: AstValue::VFunct { ps: 6, ins: 7, outs: 7, body: 10, exports: 8 } },  // 11
+        AstNode::Proof { value: AstProof::CTerm { v: 11 } },  // 12: (<)
+        // Capturing guard: BVar("i") < ATerm("i") -> node 15, list -> node 16
+        AstNode::Proofs { value: AstProofs::Cons { head: 3, tail: 8 } },  // 13
+        AstNode::Proofs { value: AstProofs::Cons { head: 4, tail: 13 } },  // 14
+        AstNode::Proof { value: AstProof::FApp { f: 12, xs: 14 } },  // 15
+        AstNode::Proofs { value: AstProofs::Cons { head: 15, tail: 8 } },  // 16
+        // Non-capturing guard/body: BVar("j") < ATerm("i") -> node 18, list -> node 19
+        AstNode::Proofs { value: AstProofs::Cons { head: 5, tail: 13 } },  // 17
+        AstNode::Proof { value: AstProof::FApp { f: 12, xs: 17 } },  // 18
+        AstNode::Proofs { value: AstProofs::Cons { head: 18, tail: 8 } },  // 19
+        // Expression/Expressions capture: F(<, [BVar("i"), Expression::Var("i")]) -> node 24, list -> node 25
+        AstNode::Expression { value: AstExpression::Var { n: 1 } },  // 20: Expression::Var("i")
+        AstNode::Expressions { value: AstExpressions::End },  // 21
+        AstNode::Expressions { value: AstExpressions::Cons { head: 20, tail: 21 } },  // 22
+        AstNode::Expressions { value: AstExpressions::Cons { head: 4, tail: 22 } },  // 23
+        AstNode::Expression { value: AstExpression::F { f: 12, xs: 23 } },  // 24
+        AstNode::Expressions { value: AstExpressions::Cons { head: 24, tail: 21 } },  // 25
+        // Split-chunk AstName capture: binder "ab" (Part("a", Part("b", End))) vs ATerm("ab") (Part("ab", End))
+        AstNode::Name { value: AstName::Part { text: String::fromStr("b"), tail: 0 } },  // 26: "b"
+        AstNode::Name { value: AstName::Part { text: String::fromStr("a"), tail: 26 } },  // 27: "a"+"b"
+        AstNode::Name { value: AstName::Part { text: String::fromStr("ab"), tail: 0 } },  // 28: "ab"
+        AstNode::Proof { value: AstProof::ATerm { n: 28 } },  // 29: ATerm("ab")
+        AstNode::Proof { value: AstProof::BVar { n: 27 } },  // 30: BVar("a"+"b")
+        AstNode::Proofs { value: AstProofs::Cons { head: 29, tail: 8 } },  // 31
+        AstNode::Proofs { value: AstProofs::Cons { head: 30, tail: 31 } },  // 32
+        AstNode::Proof { value: AstProof::FApp { f: 12, xs: 32 } },  // 33: BVar("a"+"b") < ATerm("ab")
+        AstNode::Proofs { value: AstProofs::Cons { head: 33, tail: 8 } },  // 34
+        // Discriminating sequence fact for forallFactSteps:
+        //   guards: [BVar(idx) >= 0, BVar(idx) < ATerm("i")]
+        //   body:   get(xs, BVar(idx)) = 0
+        AstNode::Name { value: AstName::Part { text: String::fromStr("0"), tail: 0 } },  // 35: "0"
+        AstNode::Value { value: AstValue::VInt { n: 35 } },  // 36: 0
+        AstNode::Proof { value: AstProof::CTerm { v: 36 } },  // 37: CTerm(0)
+        AstNode::Builtin { value: AstBuiltin::Rel { r: AstRel::GtEq } },  // 38: >=
+        AstNode::Body { value: AstBody::BuiltinFunct { b: 38 } },  // 39
+        AstNode::Value { value: AstValue::VFunct { ps: 6, ins: 7, outs: 7, body: 39, exports: 8 } },  // 40
+        AstNode::Proof { value: AstProof::CTerm { v: 40 } },  // 41: (>=)
+        AstNode::Builtin { value: AstBuiltin::Rel { r: AstRel::Eq } },  // 42: =
+        AstNode::Body { value: AstBody::BuiltinFunct { b: 42 } },  // 43
+        AstNode::Value { value: AstValue::VFunct { ps: 6, ins: 7, outs: 7, body: 43, exports: 8 } },  // 44
+        AstNode::Proof { value: AstProof::CTerm { v: 44 } },  // 45: (=)
+        AstNode::Name { value: AstName::Part { text: String::fromStr("get"), tail: 0 } },  // 46: "get"
+        AstNode::Proof { value: AstProof::ATerm { n: 46 } },  // 47: ATerm("get")
+        AstNode::Name { value: AstName::Part { text: String::fromStr("xs"), tail: 0 } },  // 48: "xs"
+        AstNode::Proof { value: AstProof::ATerm { n: 48 } },  // 49: ATerm("xs")
+        AstNode::Proofs { value: AstProofs::Cons { head: 37, tail: 8 } },  // 50: [0]
+        // Capturing seq fact (binder "i"):
+        AstNode::Proofs { value: AstProofs::Cons { head: 4, tail: 50 } },  // 51: [BVar("i"), 0]
+        AstNode::Proof { value: AstProof::FApp { f: 41, xs: 51 } },  // 52: BVar("i") >= 0
+        AstNode::Proofs { value: AstProofs::Cons { head: 4, tail: 8 } },  // 53: [BVar("i")]
+        AstNode::Proofs { value: AstProofs::Cons { head: 49, tail: 53 } },  // 54: [xs, BVar("i")]
+        AstNode::Proof { value: AstProof::FApp { f: 79, xs: 54 } },  // 55: get(xs, BVar("i"))
+        AstNode::Proofs { value: AstProofs::Cons { head: 55, tail: 50 } },  // 56: [get(xs, BVar("i")), 0]
+        AstNode::Proof { value: AstProof::FApp { f: 45, xs: 56 } },  // 57: get(xs, BVar("i")) = 0
+        // Non-capturing seq fact (binder "j"):
+        AstNode::Proofs { value: AstProofs::Cons { head: 5, tail: 50 } },  // 58: [BVar("j"), 0]
+        AstNode::Proof { value: AstProof::FApp { f: 41, xs: 58 } },  // 59: BVar("j") >= 0
+        AstNode::Proofs { value: AstProofs::Cons { head: 5, tail: 8 } },  // 60: [BVar("j")]
+        AstNode::Proofs { value: AstProofs::Cons { head: 49, tail: 60 } },  // 61: [xs, BVar("j")]
+        AstNode::Proof { value: AstProof::FApp { f: 79, xs: 61 } },  // 62: get(xs, BVar("j"))
+        AstNode::Proofs { value: AstProofs::Cons { head: 62, tail: 50 } },  // 63: [get(xs, BVar("j")), 0]
+        AstNode::Proof { value: AstProof::FApp { f: 45, xs: 63 } },  // 64: get(xs, BVar("j")) = 0
+        // Impure extern fn call: noisy(BVar("j")) = 0 -> node 70, noisy(ATerm("i")) = 0 -> node 74
+        AstNode::Name { value: AstName::Part { text: String::fromStr("noisy"), tail: 0 } },  // 65: "noisy"
+        AstNode::Proof { value: AstProof::ATerm { n: 65 } },  // 66: ATerm("noisy")
+        AstNode::Proofs { value: AstProofs::Cons { head: 5, tail: 8 } },  // 67: [BVar("j")]
+        AstNode::Proof { value: AstProof::FApp { f: 66, xs: 67 } },  // 68: noisy(BVar("j"))
+        AstNode::Proofs { value: AstProofs::Cons { head: 68, tail: 50 } },  // 69: [noisy(BVar("j")), 0]
+        AstNode::Proof { value: AstProof::FApp { f: 45, xs: 69 } },  // 70: noisy(BVar("j")) = 0
+        AstNode::Proofs { value: AstProofs::Cons { head: 3, tail: 8 } },  // 71: [ATerm("i")]
+        AstNode::Proof { value: AstProof::FApp { f: 66, xs: 71 } },  // 72: noisy(ATerm("i"))
+        AstNode::Proofs { value: AstProofs::Cons { head: 72, tail: 50 } },  // 73: [noisy(ATerm("i")), 0]
+        AstNode::Proof { value: AstProof::FApp { f: 45, xs: 73 } },  // 74: noisy(ATerm("i")) = 0
+        AstNode::Proofs { value: AstProofs::Cons { head: 18, tail: 8 } },  // 75: [BVar("j") < ATerm("i")]
+        AstNode::Builtin { value: AstBuiltin::Primitive { op: AstPrim::Get } },  // 76: get primitive
+        AstNode::Body { value: AstBody::BuiltinFunct { b: 76 } },  // 77
+        AstNode::Value { value: AstValue::VFunct { ps: 6, ins: 7, outs: 7, body: 77, exports: 8 } },  // 78
+        AstNode::Proof { value: AstProof::CTerm { v: 78 } },  // 79: (get)
+    ];
+    let capEnv = ruleProgramEnv(capArena, HashMap::new());
+    noisyName = String::fromStr("e5$noisy");
+    noisyInfo = emptyFnInfo();
+    noisyInfo.name = clone(noisyName);
+    noisyInfo.meta.kind = FnKind::ExternFn;
+    capEnv.functions = insertFnTable(emptyFnTable(), clone(noisyName), noisyInfo);
+    capSplit = ownSplitEnv([
+        EnvEntry { name: String::fromStr("i"), value: mirRow("copy 1") },
+        EnvEntry { name: String::fromStr("ab"), value: mirRow("copy 2") },
+        EnvEntry { name: String::fromStr("xs"), value: mirRow("copy 3") },
+        EnvEntry { name: String::fromStr("noisy"), value: mirRow("const fn \"e5$noisy\"") },
+    ]);
+    chkCap = checkForall(&capEnv, [], &capSplit, 1, 16, 15, emptyBuildWithLocals(10));
+    if chkCap.ok {
+        return String::fromStr("E5 proofs: checkForall accepted free ATerm(\"i\") colliding with binder \"i\"");
+    };
+    chkExprCap = checkForall(&capEnv, [], &capSplit, 1, 25, 24, emptyBuildWithLocals(10));
+    if chkExprCap.ok {
+        return String::fromStr("E5 proofs: checkForall accepted free AstExpression::Var(\"i\") colliding with binder \"i\"");
+    };
+    chkChunkCap = checkForall(&capEnv, [], &capSplit, 27, 34, 33, emptyBuildWithLocals(10));
+    if chkChunkCap.ok {
+        return String::fromStr("E5 proofs: checkForall missed capture across split AstName::Part chunks");
+    };
+    idxI = String::fromStr("i");
+    idxJ = String::fromStr("j");
+    let capSeqGuards: List<Int> = [52, 15];
+    ffCap = forallFactSteps(&capEnv, [], &capSplit, &idxI, &capSeqGuards, 57, emptyBuildWithLocals(10));
+    if ffCap.matched || ffCap.ok {
+        return String::fromStr("E5 proofs: forallFactSteps matched capturing constantSequenceFact ATerm(\"i\") under binder \"i\"");
+    };
+    let cleanSeqGuards: List<Int> = [59, 18];
+    ffClean = forallFactSteps(&capEnv, [], &capSplit, &idxJ, &cleanSeqGuards, 64, emptyBuildWithLocals(10));
+    if !ffClean.matched || !ffClean.ok {
+        return String::fromStr("E5 proofs: forallFactSteps failed positive control on non-capturing constantSequenceFact");
+    };
+    let exprGuardList: List<Int> = [24];
+    tplExprCap = prepareForallTemplate(&capEnv, [], &capSplit, true, true, false, &idxI, &exprGuardList, 24, emptyBuildWithLocals(10));
+    if !tplExprCap.omitted {
+        return String::fromStr("E5 quantifiers: prepareForallTemplate built template capturing AstExpression::Var(\"i\") under binder \"i\"");
+    };
+    let capGuardList: List<Int> = [15];
+    tplCap = prepareForallTemplate(&capEnv, [], &capSplit, true, true, false, &idxI, &capGuardList, 15, emptyBuildWithLocals(10));
+    if !tplCap.omitted {
+        return String::fromStr("E5 quantifiers: prepareForallTemplate built template capturing ATerm(\"i\") under binder \"i\"");
+    };
+    // Positive control: non-capturing Forall("j", [BVar("j") < ATerm("i")], BVar("j") < ATerm("i")) succeeds.
+    chkClean = checkForall(&capEnv, [], &capSplit, 2, 19, 18, emptyBuildWithLocals(10));
+    if !chkClean.ok || !(chkClean.value.step is ExecutionStep::Scoped) {
+        return String::fromStr("E5 proofs: checkForall rejected clean non-capturing forall");
+    };
+    // Assume-mode hard-refusal propagation: impure extern fn inside assumedImplies and assumedForall must return ok=false.
+    impBad = assumedImplies(&capEnv, [], &capSplit, 52, 74, emptyBuildWithLocals(10));
+    if impBad.ok {
+        return String::fromStr("E5 quantifiers: assumedImplies swallowed hard refusal on impure extern callee");
+    };
+    faBad = assumedForall(&capEnv, [], &capSplit, 2, 75, 70, emptyBuildWithLocals(10));
+    if faBad.ok {
+        return String::fromStr("E5 quantifiers: assumedForall swallowed hard refusal on impure extern callee");
+    };
+
+    // 5. quantifiers.tersus: finishForallGuarded preserves exact guard count and rejects gc < 0 and gc >= size(checks).
+    let twoChecks = [checkStep(0, localRef(1), localRef(2)), checkStep(2, localRef(1), localRef(3))];
+    let oneAssume = [assumeStep(0, localRef(2), localRef(3))];
+    let badNegGuards = [0 - 1];
+    fgNeg = finishForallGuarded([], false, 9, [], &twoChecks, &oneAssume, &badNegGuards, emptyBuildWithLocals(10));
+    if !fgNeg.omitted {
+        return String::fromStr("E5 quantifiers: finishForallGuarded accepted negative gc < 0");
+    };
+    let badStepGuards = [2];
+    fgBad = finishForallGuarded([], false, 9, [], &twoChecks, &oneAssume, &badStepGuards, emptyBuildWithLocals(10));
+    if !fgBad.omitted {
+        return String::fromStr("E5 quantifiers: finishForallGuarded accepted out-of-range gc == size(checks)");
+    };
+    let goodStepGuards = [1];
+    fgOk = finishForallGuarded([], false, 9, [], &twoChecks, &oneAssume, &goodStepGuards, emptyBuildWithLocals(10));
+    if fgOk.omitted || !fgOk.result.ok || size(&fgOk.result.steps) < 1 {
+        return String::fromStr("E5 quantifiers: finishForallGuarded rejected valid guarded implies");
+    };
+    lastStep = get(&fgOk.result.steps, size(&fgOk.result.steps) - 1);
+    if !(lastStep.step is ExecutionStep::AssumeForall)
+        || size(&(lastStep.step as ExecutionStep::AssumeForall).template.guards) != 1 {
+        return String::fromStr("E5 quantifiers: finishForallGuarded did not preserve exact guard count");
+    };
+    return String::new();
+};
+
 fn testAll() -> Int ~ {
+    e6Err = testE6CandidatesAnalysisRefstate();
+    if size(&e6Err.bytes) > 0 { return fail(&e6Err); };
+
     repo = findRepo();
     stdRoot = joinPath(&repo, String::fromStr("lib/std"));
     evCache = getEnv(String::fromStr("TERSUS_CACHE_DIR"));
@@ -2309,6 +2834,9 @@ fn testAll() -> Int ~ {
 
     d9Err = testPhase21d9();
     if size(&d9Err.bytes) > 0 { return fail(&d9Err); };
+
+    e5Err = testE5LoopsProofsQuant();
+    if size(&e5Err.bytes) > 0 { return fail(&e5Err); };
 
     return 0;
 };

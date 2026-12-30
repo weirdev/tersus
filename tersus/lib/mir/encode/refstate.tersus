@@ -117,73 +117,151 @@ struct PlaceResult { pub ok: Bool, pub steps: List<EncStep>, pub value: ValueRef
 struct TypedPlaceResult { pub ok: Bool, pub extra: List<AstNode>, pub steps: List<EncStep>, pub value: ValueRef, pub state: BuildState };
 struct TypedStepsAcc { pub ok: Bool, pub extra: List<AstNode>, pub steps: List<EncStep>, pub state: BuildState };
 @noinline
-fn badPlace(state: BuildState) -> PlaceResult ~ {
+fn badPlace(state: BuildState) -> PlaceResult
+    [{}]
+    [{ affirm return.ok === false; affirm size(return.steps) = 0; }] ~
+{
     return PlaceResult { ok: false, steps: [], value: termRef(0), state: state };
 };
 @noinline
-fn badTypedPlace(extra: List<AstNode>, state: BuildState) -> TypedPlaceResult ~ {
+fn badTypedPlace(extra: List<AstNode>, state: BuildState) -> TypedPlaceResult
+    [{}]
+    [{ affirm return.ok === false; affirm size(return.steps) = 0; }] ~
+{
     return TypedPlaceResult { ok: false, extra: extra, steps: [], value: termRef(0), state: state };
 };
 @noinline
-fn badTypedSteps(extra: List<AstNode>, state: BuildState) -> TypedStepsAcc ~ {
+fn badTypedSteps(extra: List<AstNode>, state: BuildState) -> TypedStepsAcc
+    [{}]
+    [{ affirm return.ok === false; affirm size(return.steps) = 0; }] ~
+{
     return TypedStepsAcc { ok: false, extra: extra, steps: [], state: state };
 };
 fn emptyTypeDeclRef() -> TypeDeclInfo ~ {
     return TypeDeclInfo { name: String::new(), isStruct: false, structFields: [], enumVariants: [] };
 };
-fn sliceRefSteps(steps: &List<RefStepVal>, start: Int) -> List<RefStepVal> ~ {
+fn sliceRefSteps(steps: &List<RefStepVal>, start: Int) -> List<RefStepVal>
+    [{}]
+    [{
+        affirm start < 0 => size(return) = 0;
+        affirm start >= size(steps) => size(return) = 0;
+        affirm start >= 0 => start < size(steps) => size(return) = size(steps) - start;
+    }] ~
+{
     out = [];
     n = size(steps);
     if start < 0 || start >= n { return out; };
-    for i in start..n { out.push(clone(get(steps, i))); };
+    i = start;
+    while i < n
+        [{
+            affirm i >= start;
+            affirm i <= n;
+            affirm size(out) = i - start;
+        }] ~
+    {
+        out.push(clone(get(steps, i)));
+        i = i + 1;
+    };
     return out;
 };
+ghost fn isLocalRef(v: &ValueRef) -> Bool [{}] [{}] { return (*v) is ValueRef::Local; };
+fn placeRefStep(checked: Bool, curRef: ValueRef, st: &RefStepVal, outIn: List<EncStep>, curStateIn: BuildState) -> PlaceResult
+    [{}]
+    [{
+        affirm return.ok === false => size(return.steps) = 0;
+        affirm return.ok === true => size(return.steps) >= size(outIn) + 1;
+        affirm return.ok === true => isLocalRef(return.value) === true;
+    }] ~
+{
+    out = outIn;
+    curState = curStateIn;
+    match st {
+        RefStepVal::RefField { owner: uo, field: field } => {
+            if size(&field.bytes) = 0 { return badPlace(curState); };
+            if checked && isEnumVariantName(&uo) {
+                vr = variantRequirement(&uo, curRef, curState);
+                out.push(vr.value);
+                curState = vr.state;
+                fnId1 = internSymbol(ValidatorSymbol::Field { name: field.asStr() }, &mut curState);
+                alloc1 = freshLocal(curState);
+                local1 = alloc1.id;
+                out.push(applySymStep(local1, fnId1, [curRef]));
+                nextRef1 = ValueRef::Local { local: local1 };
+                affirm isLocalRef(nextRef1) === true;
+                return PlaceResult { ok: true, steps: out, value: nextRef1, state: alloc1.state };
+            };
+            fnId = internSymbol(ValidatorSymbol::Field { name: field.asStr() }, &mut curState);
+            alloc = freshLocal(curState);
+            local = alloc.id;
+            out.push(applySymStep(local, fnId, [curRef]));
+            nextRef = ValueRef::Local { local: local };
+            affirm isLocalRef(nextRef) === true;
+            return PlaceResult { ok: true, steps: out, value: nextRef, state: alloc.state };
+        },
+        RefStepVal::RefTupleIndex { index: idx } => {
+            if idx < 0 { return badPlace(curState); };
+            idxStr = String::fromInt(idx);
+            fnId = internSymbol(ValidatorSymbol::Field { name: idxStr.asStr() }, &mut curState);
+            alloc = freshLocal(curState);
+            local = alloc.id;
+            out.push(applySymStep(local, fnId, [curRef]));
+            nextRef = ValueRef::Local { local: local };
+            affirm isLocalRef(nextRef) === true;
+            return PlaceResult { ok: true, steps: out, value: nextRef, state: alloc.state };
+        },
+        RefStepVal::RefIndex { op: op } => {
+            idxRes = operandAt(op, 0, size(op), curState);
+            if !idxRes.ok { return badPlace(idxRes.state); };
+            alloc = freshLocal(idxRes.state);
+            local = alloc.id;
+            if checked {
+                got = getSteps(local, curRef, idxRes.refVal, alloc.state);
+                if !got.ok || size(&got.steps) = 0 { return badPlace(got.state); };
+                out = appendSteps(out, &got.steps);
+                nextRef1 = ValueRef::Local { local: local };
+                affirm isLocalRef(nextRef1) === true;
+                return PlaceResult { ok: true, steps: out, value: nextRef1, state: got.state };
+            };
+            out.push(applyBuiltinStep(local, ValidatorBuiltin::Get, [curRef, idxRes.refVal]));
+            nextRef = ValueRef::Local { local: local };
+            affirm isLocalRef(nextRef) === true;
+            return PlaceResult { ok: true, steps: out, value: nextRef, state: alloc.state };
+        },
+    };
+};
 // Matches SelfHostedMir.placeRefOf and SelfHostedMir.readPlace.
-fn placeRefOf(checked: Bool, rootRef: ValueRef, steps: &List<RefStepVal>, b0: BuildState) -> PlaceResult ~ {
+fn placeRefOf(checked: Bool, rootRef: ValueRef, steps: &List<RefStepVal>, b0: BuildState) -> PlaceResult
+    [{}]
+    [{
+        affirm size(steps) = 0 => return.ok === true;
+        affirm size(steps) = 0 => size(return.steps) = 0;
+        affirm size(steps) = 0 => return.value === rootRef;
+        affirm return.ok === false => size(return.steps) = 0;
+        affirm return.ok === true => size(return.steps) >= size(steps);
+        affirm return.ok === true => size(steps) > 0 => isLocalRef(return.value) === true;
+    }] ~
+{
     curRef = rootRef;
     curState = b0;
     out = [];
-    for st in steps {
-        match st {
-            RefStepVal::RefField { owner: uo, field: field } => {
-                if checked && isEnumVariantName(&uo) {
-                    vr = variantRequirement(&uo, curRef, curState);
-                    out.push(vr.value);
-                    curState = vr.state;
-                };
-                fnId = internSymbol(ValidatorSymbol::Field { name: field.asStr() }, &mut curState);
-                alloc = freshLocal(curState);
-                local = alloc.id;
-                out.push(applySymStep(local, fnId, [curRef]));
-                curRef = localRef(local);
-                curState = alloc.state;
-            },
-            RefStepVal::RefTupleIndex { index: idx } => {
-                idxStr = String::fromInt(idx);
-                fnId = internSymbol(ValidatorSymbol::Field { name: idxStr.asStr() }, &mut curState);
-                alloc = freshLocal(curState);
-                local = alloc.id;
-                out.push(applySymStep(local, fnId, [curRef]));
-                curRef = localRef(local);
-                curState = alloc.state;
-            },
-            RefStepVal::RefIndex { op: op } => {
-                idxRes = operandAt(op, 0, size(op), curState);
-                if !idxRes.ok { return badPlace(idxRes.state); };
-                alloc = freshLocal(idxRes.state);
-                local = alloc.id;
-                if checked {
-                    got = getSteps(local, curRef, idxRes.refVal, alloc.state);
-                    if !got.ok { return badPlace(got.state); };
-                    out = appendSteps(out, &got.steps);
-                    curState = got.state;
-                } else {
-                    out.push(applyBuiltinStep(local, ValidatorBuiltin::Get, [curRef, idxRes.refVal]));
-                    curState = alloc.state;
-                };
-                curRef = localRef(local);
-            },
-        };
+    ns = size(steps);
+    si = 0;
+    while si < ns
+        [{
+            affirm si >= 0;
+            affirm si <= ns;
+            affirm si = 0 => size(out) = 0;
+            affirm si = 0 => curRef === rootRef;
+            affirm size(out) >= si;
+            affirm si > 0 => isLocalRef(curRef) === true;
+        }] ~
+    {
+        stepRes = placeRefStep(checked, curRef, get(steps, si), out, curState);
+        if !stepRes.ok { return stepRes; };
+        out = stepRes.steps;
+        curRef = stepRes.value;
+        curState = stepRes.state;
+        si = si + 1;
     };
     return PlaceResult { ok: true, steps: out, value: curRef, state: curState };
 };
@@ -428,7 +506,18 @@ fn replacePlaceAggregate(
     names: &List<String>,
     extra: List<AstNode>,
     b0: BuildState
-) -> TypedPlaceResult ~ {
+) -> TypedPlaceResult
+    [{}]
+    [{
+        affirm size(names) = 0 => return.ok === false;
+        affirm return.ok === false => size(return.steps) = 0;
+        affirm return.ok === true => isLocalRef(return.value) === true;
+    }] ~
+{
+    if size(names) = 0 { return badTypedPlace(extra, b0); };
+    matchedField = false;
+    for fnm in names { if fnm = *field { matchedField = true; }; };
+    if !matchedField { return badTypedPlace(extra, b0); };
     oneStep = [clone(head)];
     r1 = placeRefOf(false, rootRef, &oneStep, b0);
     if !r1.ok { return badTypedPlace(extra, r1.state); };
@@ -444,7 +533,8 @@ fn replacePlaceAggregate(
     ctorId = internSymbol(sym, &mut stFa);
     alloc = freshLocal(stFa);
     local = alloc.id;
-    newRef = localRef(local);
+    newRef = ValueRef::Local { local: local };
+    affirm isLocalRef(newRef) === true;
     create = applySymStep(local, ctorId, clone(fa.refs));
     reg = CtorRegAcc { addedCfs: [], state: alloc.state };
     for idx in 0..size(names) {
@@ -464,6 +554,7 @@ fn replacePlaceAggregate(
         allSteps = appendSteps(allSteps, &fa.steps);
         allSteps.push(create);
         allSteps = appendSteps(allSteps, &proj.steps);
+        affirm isLocalRef(newRef) === true;
         return TypedPlaceResult { ok: true, extra: r2.extra, steps: allSteps, value: newRef, state: proj.state };
     };
     base = baseNameOf(ctor);
@@ -477,6 +568,7 @@ fn replacePlaceAggregate(
     if !varStep.ok { return badTypedPlace(invRes.extra, varStep.state); };
     allSteps = appendSteps(varStep.steps, &proj.steps);
     allSteps = appendSteps(allSteps, &invRes.steps);
+    affirm isLocalRef(newRef) === true;
     return TypedPlaceResult { ok: true, extra: invRes.extra, steps: allSteps, value: newRef, state: varStep.state };
 };
 fn replacePlace(
@@ -488,7 +580,15 @@ fn replacePlace(
     valueRef: ValueRef,
     extra: List<AstNode>,
     b0: BuildState
-) -> TypedPlaceResult ~ {
+) -> TypedPlaceResult
+    [{}]
+    [{
+        affirm size(path) = 0 => return.ok === true;
+        affirm size(path) = 0 => size(return.steps) = 0;
+        affirm size(path) = 0 => return.value === valueRef;
+        affirm return.ok === false => size(return.steps) = 0;
+    }] ~
+{
     if size(path) = 0 {
         return TypedPlaceResult { ok: true, extra: extra, steps: [], value: valueRef, state: b0 };
     };
@@ -528,7 +628,7 @@ fn replacePlace(
             if !r2.ok { return r2; };
             alloc = freshLocal(r2.state);
             local = alloc.id;
-            newRef = localRef(local);
+            newRef = ValueRef::Local { local: local };
             s3 = setSteps(local, rootRef, idxRes.refVal, r2.value, alloc.state);
             if !s3.ok { return badTypedPlace(r2.extra, s3.state); };
             allSteps = appendSteps(r1.steps, &r2.steps);
@@ -551,7 +651,18 @@ fn updateRefOfAggregate(
     names: &List<String>,
     extra: List<AstNode>,
     b0: BuildState
-) -> TypedPlaceResult ~ {
+) -> TypedPlaceResult
+    [{}]
+    [{
+        affirm size(names) = 0 => return.ok === false;
+        affirm return.ok === false => size(return.steps) = 0;
+        affirm return.ok === true => isLocalRef(return.value) === true;
+    }] ~
+{
+    if size(names) = 0 { return badTypedPlace(extra, b0); };
+    matchedField = false;
+    for fnm in names { if fnm = *field { matchedField = true; }; };
+    if !matchedField { return badTypedPlace(extra, b0); };
     oneStep = [clone(head)];
     r1 = placeRefOf(false, rootRef, &oneStep, b0);
     if !r1.ok { return badTypedPlace(extra, r1.state); };
@@ -566,7 +677,8 @@ fn updateRefOfAggregate(
     ctorId = internSymbol(sym, &mut stFa);
     alloc = freshLocal(stFa);
     local = alloc.id;
-    newRef = localRef(local);
+    newRef = ValueRef::Local { local: local };
+    affirm isLocalRef(newRef) === true;
     create = applySymStep(local, ctorId, clone(fa.refs));
     proj = StepsResult { ok: true, steps: [], state: alloc.state };
     for idx in 0..size(names) {
@@ -579,6 +691,7 @@ fn updateRefOfAggregate(
         allSteps = appendSteps(allSteps, &fa.steps);
         allSteps.push(create);
         allSteps = appendSteps(allSteps, &proj.steps);
+        affirm isLocalRef(newRef) === true;
         return TypedPlaceResult { ok: true, extra: r2.extra, steps: allSteps, value: newRef, state: proj.state };
     };
     base = baseNameOf(ctor);
@@ -592,6 +705,7 @@ fn updateRefOfAggregate(
     if !varStep.ok { return badTypedPlace(invRes.extra, varStep.state); };
     allSteps = appendSteps(varStep.steps, &proj.steps);
     allSteps = appendSteps(allSteps, &invRes.steps);
+    affirm isLocalRef(newRef) === true;
     return TypedPlaceResult { ok: true, extra: invRes.extra, steps: allSteps, value: newRef, state: varStep.state };
 };
 // Matches SelfHostedMir.updateRefOf.
@@ -603,7 +717,15 @@ fn updateRefOf(
     valueRef: ValueRef,
     extra: List<AstNode>,
     b0: BuildState
-) -> TypedPlaceResult ~ {
+) -> TypedPlaceResult
+    [{}]
+    [{
+        affirm size(steps) = 0 => return.ok === true;
+        affirm size(steps) = 0 => size(return.steps) = 0;
+        affirm size(steps) = 0 => return.value === valueRef;
+        affirm return.ok === false => size(return.steps) = 0;
+    }] ~
+{
     if size(steps) = 0 {
         return TypedPlaceResult { ok: true, extra: extra, steps: [], value: valueRef, state: b0 };
     };
@@ -643,7 +765,7 @@ fn updateRefOf(
             if !r2.ok { return r2; };
             alloc = freshLocal(r2.state);
             local = alloc.id;
-            newRef = localRef(local);
+            newRef = ValueRef::Local { local: local };
             s3 = setSteps(local, rootRef, idxRes.refVal, r2.value, alloc.state);
             if !s3.ok { return badTypedPlace(r2.extra, s3.state); };
             allSteps = appendSteps(r1.steps, &r2.steps);
@@ -684,7 +806,13 @@ fn viewsThrough(alias: &AliasEffects, root: Int) -> List<ViewBinding> ~ {
     };
     return out;
 };
-fn bindView(view: &ViewBinding, acc: StepsResult) -> StepsResult ~ {
+fn bindView(view: &ViewBinding, acc: StepsResult) -> StepsResult
+    [{}]
+    [{
+        affirm acc.ok === false => return.ok === false;
+        affirm return.ok === true => size(return.steps) >= size(acc.steps) + 1;
+    }] ~
+{
     if !acc.ok { return acc; };
     pr = placeRefOf(false, localRef(view.top), &view.steps, acc.state);
     if !pr.ok { return StepsResult { ok: false, steps: acc.steps, state: pr.state }; };
@@ -692,7 +820,13 @@ fn bindView(view: &ViewBinding, acc: StepsResult) -> StepsResult ~ {
     steps.push(assignStep(view.refLocal, pr.value));
     return StepsResult { ok: true, steps: steps, state: pr.state };
 };
-fn maybeBindView(hasDefined: Bool, defined: &HashSet<Int>, view: &ViewBinding, acc: StepsResult) -> StepsResult ~ {
+fn maybeBindView(hasDefined: Bool, defined: &HashSet<Int>, view: &ViewBinding, acc: StepsResult) -> StepsResult
+    [{}]
+    [{
+        affirm acc.ok === false => return.ok === false;
+        affirm return.ok === true => size(return.steps) >= size(acc.steps);
+    }] ~
+{
     if !acc.ok { return acc; };
     if hasDefined && !defined.contains(&view.refLocal) { return acc; };
     return bindView(view, acc);
@@ -706,24 +840,44 @@ fn rebindThrough(alias: &AliasEffects, hasDefined: Bool, defined: &HashSet<Int>,
     return acc;
 };
 struct CompleteTargetsResult { pub ok: Bool, pub points: List<PlaceVal> };
-fn completeTargets(ctx: &RefContext, refLocal: Int) -> CompleteTargetsResult ~ {
+fn completeTargets(ctx: &RefContext, refLocal: Int) -> CompleteTargetsResult
+    [{}]
+    [{
+        affirm ctx.candidates.ok === false => return.ok === false;
+        affirm return.ok === false => size(return.points) = 0;
+        affirm return.ok === true => ctx.candidates.ok === true;
+        affirm return.ok === true
+            => HashMap::contains(ctx.candidates.places.targets, refLocal) === true;
+        affirm return.ok === true => size(return.points) > 0;
+    }] ~
+{
     none = CompleteTargetsResult { ok: false, points: [] };
     if !ctx.candidates.ok { return none; };
     tIdx = ctx.candidates.places.targets.lookupIndex(&refLocal);
     if tIdx < 0 { return none; };
     pts = ctx.candidates.places.targets.valueRefAt(tIdx);
-    if size(pts) = 0 { return none; };
+    np = size(pts);
+    if np = 0 { return none; };
     out = [];
-    for pi in 0..size(pts) {
-        if pi < size(pts) {
-            p = &get(*pts, pi);
-            if !(*p).known { return none; };
-            out.push(PlaceVal { root: (*p).root, steps: clone((*p).path) });
-        };
+    pi = 0;
+    while pi < np
+        [{
+            affirm pi >= 0;
+            affirm pi <= np;
+            affirm size(out) = pi;
+        }] ~
+    {
+        p = &get(*pts, pi);
+        if !(*p).known { return none; };
+        out.push(PlaceVal { root: (*p).root, steps: clone((*p).path) });
+        pi = pi + 1;
     };
     return CompleteTargetsResult { ok: true, points: out };
 };
-fn describedHolders(ctx: &RefContext, hasDefined: Bool, defined: &HashSet<Int>, roots: &List<Int>) -> List<CandidateMember> ~ {
+fn describedHolders(ctx: &RefContext, hasDefined: Bool, defined: &HashSet<Int>, roots: &List<Int>) -> List<CandidateMember>
+    [{}]
+    [{ affirm ctx.candidates.ok === false => size(return) = 0; }] ~
+{
     if !ctx.candidates.ok { return []; };
     out = [];
     for row in &ctx.candidates.places.members {
@@ -774,12 +928,22 @@ fn closeLive(ctx: &RefContext, live: &HashSet<Int>) -> HashSet<Int> ~ {
     };
     return cur;
 };
-fn observed(ctx: &RefContext, b: &BuildState, local: Int) -> Bool ~ {
+fn observed(ctx: &RefContext, b: &BuildState, local: Int) -> Bool
+    [{}]
+    [{ affirm b.hasLive === false => return === true; }] ~
+{
     if !b.hasLive { return true; };
     closed = closeLive(ctx, &b.live);
     return closed.contains(&local);
 };
-fn invariantFree(penv: &ProgramEnv, startTy: &List<Token>) -> Bool ~ {
+fn invariantFree(penv: &ProgramEnv, startTy: &List<Token>) -> Bool
+    [{}]
+    [{ affirm size(startTy) = 0 => return === false; }] ~
+{
+    if size(startTy) = 0 { return false; };
+    return invariantFreeBody(penv, startTy);
+};
+fn invariantFreeBody(penv: &ProgramEnv, startTy: &List<Token>) -> Bool ~ {
     let seen: HashSet<String> = HashSet::new();
     work = [clone(startTy)];
     while size(&work) > 0 ~ {
@@ -803,15 +967,21 @@ fn invariantFree(penv: &ProgramEnv, startTy: &List<Token>) -> Bool ~ {
             if !seen.contains(&k) {
                 hasInv = false;
                 if wordIs(&ty, 0, "named") {
+                    instInv = instanceNameAt(&ty, 0);
                     base = textStrAt(&ty, 1);
                     bname = baseNameViewStr(base);
-                    i1 = penv.invariants.lookupIndex(&base);
-                    if i1 >= 0 && size(penv.invariants.valueRefAt(i1)) > 0 {
+                    i0 = penv.invariants.lookupIndex(&instInv);
+                    if i0 >= 0 && size(penv.invariants.valueRefAt(i0)) > 0 {
                         hasInv = true;
                     } else {
-                        i2 = penv.invariants.lookupIndex(&bname);
-                        if i2 >= 0 && size(penv.invariants.valueRefAt(i2)) > 0 {
+                        i1 = penv.invariants.lookupIndex(&base);
+                        if i1 >= 0 && size(penv.invariants.valueRefAt(i1)) > 0 {
                             hasInv = true;
+                        } else {
+                            i2 = penv.invariants.lookupIndex(&bname);
+                            if i2 >= 0 && size(penv.invariants.valueRefAt(i2)) > 0 {
+                                hasInv = true;
+                            };
                         };
                     };
                 };
@@ -825,6 +995,18 @@ fn invariantFree(penv: &ProgramEnv, startTy: &List<Token>) -> Bool ~ {
                     seen.insert(k);
                     work.push((be as Option::Some).value);
                 } else if wordIs(&ty, 0, "named") {
+                    if size(&ty) < 3 { return false; };
+                    argc = numberAt(&ty, 2);
+                    if argc < 0 { return false; };
+                    curA = 3;
+                    for ai in 0..argc {
+                        nxtA = argEnd(&ty, curA);
+                        if nxtA <= curA || nxtA > size(&ty) { return false; };
+                        if wordIs(&ty, curA, "type") {
+                            work.push(sliceTokens(&ty, curA +| 1, nxtA));
+                        };
+                        curA = nxtA;
+                    };
                     inst = instanceNameAt(&ty, 0);
                     base = textStrAt(&ty, 1);
                     di1 = penv.table.decls.lookupIndex(&inst);
@@ -877,7 +1059,13 @@ fn invariantFree(penv: &ProgramEnv, startTy: &List<Token>) -> Bool ~ {
     };
     return true;
 };
-fn mayHoldInto(ctx: &RefContext, roots: &List<Int>, local: Int) -> Bool ~ {
+fn mayHoldInto(ctx: &RefContext, roots: &List<Int>, local: Int) -> Bool
+    [{}]
+    [{
+        affirm ctx.candidates.ok === false => return === true;
+        affirm return === false => ctx.candidates.ok === true;
+    }] ~
+{
     if !ctx.candidates.ok { return true; };
     tIdx = ctx.candidates.places.targets.lookupIndex(&local);
     described = tIdx >= 0;
@@ -1294,25 +1482,24 @@ fn fnElemFieldIndependent(
         let elemListAtoms: HashMap<String, List<Token>> = HashMap::new();
         for p in &(*callee).params {
             lt = localTypeOf(callee, p);
-            if lt is Option::Some {
-                pty = (lt as Option::Some).value;
-                if tyMayReachStructBase(penv, &pty, elemBase) {
-                    li = (*callee).locals.lookupIndex(&p);
-                    if li >= 0 {
-                        d = (*callee).locals.valueRefAt(li);
-                        if (*d).hasName {
-                            pName = clone((*d).name);
-                            elemAtoms.insert(clone(pName));
-                            uTy = unref(&pty);
-                            if isDirectNamedBase(penv, &uTy, elemBase) {
-                                directElemAtoms.insert(pName, uTy);
-                            } else {
-                                le = listElement(&penv.storage, &uTy);
-                                if le is Option::Some {
-                                    et = (le as Option::Some).value;
-                                    if isDirectNamedBase(penv, &et, elemBase) {
-                                        elemListAtoms.insert(pName, et);
-                                    };
+            if lt is Option::None { return false; };
+            pty = (lt as Option::Some).value;
+            if tyMayReachStructBase(penv, &pty, elemBase) {
+                li = (*callee).locals.lookupIndex(&p);
+                if li >= 0 {
+                    d = (*callee).locals.valueRefAt(li);
+                    if (*d).hasName {
+                        pName = clone((*d).name);
+                        elemAtoms.insert(clone(pName));
+                        uTy = unref(&pty);
+                        if isDirectNamedBase(penv, &uTy, elemBase) {
+                            directElemAtoms.insert(pName, uTy);
+                        } else {
+                            le = listElement(&penv.storage, &uTy);
+                            if le is Option::Some {
+                                et = (le as Option::Some).value;
+                                if isDirectNamedBase(penv, &et, elemBase) {
+                                    elemListAtoms.insert(pName, et);
                                 };
                             };
                         };
@@ -1327,7 +1514,7 @@ fn fnElemFieldIndependent(
     };
     for blk in &(*callee).blocks {
         for line in &blk.lines {
-            if wordIs(line, 0, "assign") {
+            if wordIs(line, 0, "assign") || wordIs(line, 0, "peek") {
                 if wordIs(line, 2, "readfield") || wordIs(line, 2, "takefield") {
                     opEnd = operandEnd(line, 3);
                     if opEnd <= 3 || opEnd > size(line) - 2 { return false; };
@@ -1349,14 +1536,14 @@ fn fnElemFieldIndependent(
                         op1 = operandLocalTok(sliceTokens(line, 4, e1));
                         if op1 is Option::Some {
                             lt1 = localTypeOf(callee, (op1 as Option::Some).value);
-                            if lt1 is Option::Some && tyMayReachStructBase(penv, &(lt1 as Option::Some).value, elemBase) { return false; };
+                            if lt1 is Option::None || tyMayReachStructBase(penv, &(lt1 as Option::Some).value, elemBase) { return false; };
                         };
                         if e1 < size(line) {
                             e2 = operandEnd(line, e1);
                             op2 = operandLocalTok(sliceTokens(line, e1, e2));
                             if op2 is Option::Some {
                                 lt2 = localTypeOf(callee, (op2 as Option::Some).value);
-                                if lt2 is Option::Some && tyMayReachStructBase(penv, &(lt2 as Option::Some).value, elemBase) { return false; };
+                                if lt2 is Option::None || tyMayReachStructBase(penv, &(lt2 as Option::Some).value, elemBase) { return false; };
                             };
                         };
                     };
@@ -1378,7 +1565,8 @@ fn fnElemFieldIndependent(
                     al = operandLocalTok(argTok);
                     if al is Option::Some {
                         alt = localTypeOf(callee, (al as Option::Some).value);
-                        if alt is Option::Some && tyMayReachStructBase(penv, &(alt as Option::Some).value, elemBase) { passesElem = true; };
+                        if alt is Option::None { return false; };
+                        if tyMayReachStructBase(penv, &(alt as Option::Some).value, elemBase) { passesElem = true; };
                     };
                 };
                 if passesElem {
@@ -2004,7 +2192,13 @@ fn holderTypeSafeForStep(
     let visited: HashSet<String> = HashSet::new();
     return holderTypeSafeForStepGo(penv, holderTy, steps, &mut visited, 0);
 };
-fn sameSafeProjShape(a: &List<RefStepVal>, b: &List<RefStepVal>) -> Bool ~ {
+fn sameSafeProjShape(a: &List<RefStepVal>, b: &List<RefStepVal>) -> Bool
+    [{}]
+    [{
+        affirm size(a) != size(b) => return === false;
+        affirm return === true => size(a) = size(b);
+    }] ~
+{
     if size(a) != size(b) { return false; };
     for i in 0..size(a) {
         sa = get(a, i);
@@ -2028,7 +2222,14 @@ struct SafeProjResult {
     pub topField: String
 };
 @noinline
-fn badSafeProj() -> SafeProjResult ~ {
+fn badSafeProj() -> SafeProjResult
+    [{}]
+    [{
+        affirm return.ok === false;
+        affirm return.hasSteps === false;
+        affirm size(return.steps) = 0;
+    }] ~
+{
     return SafeProjResult { ok: false, hasSteps: false, targetKey: String::new(), steps: [], topField: String::new() };
 };
 fn typeIsWholeMutHolder(penv: &ProgramEnv, ty: &List<Token>) -> Bool ~ {
@@ -2114,7 +2315,20 @@ fn collectHolderExtractedLocals(penv: &ProgramEnv, callee: &FnInfo, p0: Int) -> 
     };
     return HolderExtracted { holderLocs: holderLocs, holderTypes: holderTypes, mutLeafLocs: mutLeafLocs };
 };
-fn safeInvMutProjectorInfo(penv: &ProgramEnv, fnName: &String, depth: Int) -> SafeProjResult ~ {
+fn safeInvMutProjectorInfo(penv: &ProgramEnv, fnName: &String, depth: Int) -> SafeProjResult
+    [{}]
+    [{
+        affirm depth > 6 => return.ok === false;
+        affirm return.ok === false => return.hasSteps === false;
+        affirm return.ok === false => size(return.steps) = 0;
+    }] ~
+{
+    if depth > 6 { return badSafeProj(); };
+    res = safeInvMutProjectorInfoBody(penv, fnName, depth);
+    if !res.ok { return badSafeProj(); };
+    return res;
+};
+fn safeInvMutProjectorInfoBody(penv: &ProgramEnv, fnName: &String, depth: Int) -> SafeProjResult ~ {
     if depth > 6 { return badSafeProj(); };
     fi = fnTableIndex(&penv.functions, fnName);
     if fi < 0 || fi >= size(&penv.functions.items) { return badSafeProj(); };
@@ -2293,8 +2507,15 @@ fn holderPointsOnlyToWholeOwner(
     fnInfo: &FnInfo,
     holderLocal: Int,
     ownerLocal: Int
-) -> Bool ~ {
-    if !ctx.candidates.ok || !ctx.alias.holders.contains(&holderLocal) { return false; };
+) -> Bool
+    [{}]
+    [{
+        affirm ctx.candidates.ok === false => return === false;
+        affirm HashSet::contains(ctx.alias.holders, holderLocal) === false => return === false;
+    }] ~
+{
+    if !ctx.candidates.ok { return false; };
+    if !ctx.alias.holders.contains(&holderLocal) { return false; };
     let emptyMut: List<Int> = [];
     if !isWholeObjectMutEscapedOwner(ctx, &emptyMut, ownerLocal) { return false; };
     ownerTyOpt = localTypeOf(fnInfo, ownerLocal);
@@ -2418,7 +2639,10 @@ fn isWholeObjectMutEscapedOwner(
     ctx: &RefContext,
     mutCallArgs: &List<Int>,
     ownerLocal: Int
-) -> Bool ~ {
+) -> Bool
+    [{}]
+    [{ affirm HashSet::contains(ctx.alias.mutEscaped, ownerLocal) === false => return === false; }] ~
+{
     if !ctx.alias.mutEscaped.contains(&ownerLocal) { return false; };
     epIdx = ctx.alias.escapedPaths.lookupIndex(&ownerLocal);
     if epIdx < 0 { return false; };
@@ -2441,7 +2665,10 @@ fn holderArgWholeForOwner(
     argLocal: Int,
     ownerLocal: Int,
     ownerKey: &String
-) -> Bool ~ {
+) -> Bool
+    [{}]
+    [{ affirm ctx.candidates.ok === false => return === false; }] ~
+{
     if !ctx.candidates.ok { return false; };
     leaves = localReferenceLeaves(&penv.storage, &penv.table, caller, argLocal);
     if !leaves.ok || size(&leaves.leaves) = 0 { return false; };
@@ -2478,7 +2705,10 @@ fn isWholeObjectMutEscapeCall(
     callArgs: &List<List<Token>>,
     mutCallArgs: &List<Int>,
     ownerLocal: Int
-) -> Bool ~ {
+) -> Bool
+    [{}]
+    [{ affirm callIsDirect === false => return === false; }] ~
+{
     if !callIsDirect { return false; };
     fi = fnTableIndex(&penv.functions, callCallee);
     if fi < 0 || fi >= size(&penv.functions.items) { return false; };
@@ -2528,7 +2758,7 @@ fn isWholeObjectMutEscapeCall(
 fn isLocalWrittenInFn(fnInfo: &FnInfo, local: Int) -> Bool ~ {
     for blk in &fnInfo.blocks {
         for line in &blk.lines {
-            if (wordIs(line, 0, "assign") || wordIs(line, 0, "assignref")) && integerAt(line, 1).unwrapOr(0 - 1) = local {
+            if (wordIs(line, 0, "assign") || wordIs(line, 0, "peek") || wordIs(line, 0, "assignref")) && integerAt(line, 1).unwrapOr(0 - 1) = local {
                 return true;
             } else if wordIs(line, 0, "assign") && wordIs(line, 2, "borrowmut") && integerAt(line, 3).unwrapOr(0 - 1) = local {
                 return true;
@@ -2586,7 +2816,13 @@ fn escapedOnlyWholeValue(alias: &AliasEffects, local: Int) -> Bool ~ {
     };
     return true;
 };
-fn checkedWhenStale(penv: &ProgramEnv, ctx: &RefContext, fnInfo: &FnInfo, hasDefined: Bool, defined: &HashSet<Int>, roots: &List<Int>, local: Int) -> Bool ~ {
+fn checkedWhenStale(penv: &ProgramEnv, ctx: &RefContext, fnInfo: &FnInfo, hasDefined: Bool, defined: &HashSet<Int>, roots: &List<Int>, local: Int) -> Bool
+    [{}]
+    [{
+        affirm hasDefined === false => return === true;
+        affirm HashSet::contains(defined, local) === false => return === true;
+    }] ~
+{
     if !(hasDefined && defined.contains(&local)) { return true; };
     lt = localTypeOf(fnInfo, local);
     if lt is Option::None { return false; };

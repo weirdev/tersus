@@ -97,10 +97,14 @@ import mir::encode::wire {
     applyBuiltinStep,
     applySymStep,
     checkStep,
+    checkStepRel,
     encStep,
+    encStepTag,
     fieldSymbol,
     freshLocal,
+    ghostSnapInts,
     internSymbol,
+    isCheckEncStep,
     literalInt,
     localRef,
     mayDivergeInBase,
@@ -137,7 +141,10 @@ fn loopType(
 ) -> TypedSteps ~ {
     return typeSteps(penv, fnInfo, local, acc);
 };
-fn compareRel<'a>(op: Str<'a>) -> Int ~ {
+fn compareRel<'a>(op: Str<'a>) -> Int
+    [{}]
+    [{ affirm return >= 0 - 1; affirm return <= 5; }]
+{
     if op.same("eq") { return 0; };
     if op.same("noteq") { return 1; };
     if op.same("lt") { return 2; };
@@ -148,32 +155,74 @@ fn compareRel<'a>(op: Str<'a>) -> Int ~ {
 };
 
 struct NormalRel { pub relation: ValidatorRelation, pub left: ValueRef, pub right: ValueRef };
-fn normalRelation(rel: Int, a: ValueRef, b: ValueRef) -> NormalRel ~ {
+fn normalRelation(rel: Int, a: ValueRef, b: ValueRef) -> NormalRel
+    [{}]
+    [{
+        affirm rel = 0 => return === NormalRel { relation: ValidatorRelation::Equal, left: a, right: b };
+        affirm rel = 1 => return === NormalRel { relation: ValidatorRelation::Different, left: a, right: b };
+        affirm rel = 2 => return === NormalRel { relation: ValidatorRelation::Less, left: a, right: b };
+        affirm rel = 3 => return === NormalRel { relation: ValidatorRelation::AtMost, left: a, right: b };
+        affirm rel = 4 => return === NormalRel { relation: ValidatorRelation::Less, left: b, right: a };
+        affirm rel = 5 => return === NormalRel { relation: ValidatorRelation::AtMost, left: b, right: a };
+    }]
+{
     if rel = 4 { return NormalRel { relation: ValidatorRelation::Less, left: b, right: a }; };
     if rel = 5 { return NormalRel { relation: ValidatorRelation::AtMost, left: b, right: a }; };
     return NormalRel { relation: relOfInt(rel), left: a, right: b };
 };
-fn terminationAt(base: &List<AstNode>, extra: &List<AstNode>, payloadId: Int) -> Option<AstTermination> ~ {
-    if payloadId < 0 { return Option::None; };
-    stmt = splitStatementAt(base, extra, payloadId);
-    if !(stmt is AstStatement::While) { return Option::None; };
-    snId1 = (stmt as AstStatement::While).t;
-    if snId1 >= 0 && snId1 < size(base) + size(extra) {
+fn terminationAt(base: &List<AstNode>, extra: &List<AstNode>, payloadId: Int) -> Option<AstTermination>
+    [{}]
+    [{
+        affirm payloadId < 0 => return === Option::None;
+        affirm payloadId >= size(base) + size(extra) => return === Option::None;
+    }]
+{
+    total = size(base) + size(extra);
+    if payloadId < 0 || payloadId >= total { return Option::None; };
+    stmtNode = splitNodeRef(base, extra, payloadId);
+    if !((*stmtNode) is AstNode::Statement) { return Option::None; };
+    stmt = &(((*stmtNode) as AstNode::Statement).value);
+    if !((*stmt) is AstStatement::While) { return Option::None; };
+    snId1 = ((*stmt) as AstStatement::While).t;
+    if snId1 >= 0 && snId1 < total {
         optNode = splitNodeRef(base, extra, snId1);
         if !((*optNode) is AstNode::OptTermination) || !(((*optNode) as AstNode::OptTermination).value is AstOptTermination::SomeTermination) { return Option::None; };
         tId = (((*optNode) as AstNode::OptTermination).value as AstOptTermination::SomeTermination).t;
-        if tId >= 0 && tId < size(base) + size(extra) {
+        if tId >= 0 && tId < total {
             termNode = splitNodeRef(base, extra, tId);
             if !((*termNode) is AstNode::Termination) { return Option::None; };
             return Option::Some { value: clone(((*termNode) as AstNode::Termination).value) };
         } else { return Option::None; };
     } else { return Option::None; };
 };
-fn mayDivergeFn(base: &List<AstNode>, extra: &List<AstNode>, info: &FnInfo) -> Bool ~ {
+fn mayDivergeFn(base: &List<AstNode>, extra: &List<AstNode>, info: &FnInfo) -> Bool
+    [{}]
+    [{
+        affirm info.isMain === true => return === true;
+        affirm info.isMain === false => info.hasTerm === false => return === false;
+        affirm info.isMain === false
+            => info.hasTerm === true
+            => terminationAt(base, extra, info.termNode) is Option::None
+            => return === false;
+        affirm info.isMain === false
+            => info.hasTerm === true
+            => terminationAt(base, extra, info.termNode) is Option::Some
+            => ((terminationAt(base, extra, info.termNode) as Option::Some).value is AstTermination::MayDiverge)
+            => return === true;
+        affirm info.isMain === false
+            => info.hasTerm === true
+            => terminationAt(base, extra, info.termNode) is Option::Some
+            => !((terminationAt(base, extra, info.termNode) as Option::Some).value is AstTermination::MayDiverge)
+            => return === false;
+    }]
+{
     if info.isMain { return true; };
     if !info.hasTerm { return false; };
     term = terminationAt(base, extra, info.termNode);
-    return term is Option::Some && (term as Option::Some).value is AstTermination::MayDiverge;
+    if term is Option::Some {
+        if (term as Option::Some).value is AstTermination::MayDiverge { return true; };
+    };
+    return false;
 };
 
 struct CondEntry { pub relation: Int, pub leftLocal: Int, pub rightLocal: Int };
@@ -841,6 +890,9 @@ fn fastGuardRows(defAssigned: &HashMap<Int, HashSet<Int>>, block: &FullBlock) ->
             d = integerAt(row, 1);
             if d is Option::None || defRef.contains(&(d as Option::Some).value) { return false; };
             if wordIs(row, 2, "binary") && (wordIs(row, 3, "div") || wordIs(row, 3, "mod")) { return false; };
+        } else if wordIs(row, 0, "peek") {
+            d = integerAt(row, 1);
+            if d is Option::None || defRef.contains(&(d as Option::Some).value) { return false; };
         };
     };
     return true;
@@ -884,6 +936,173 @@ fn sortedInts(set: &HashSet<Int>) -> List<Int> ~ {
     d = sortIntsInPlace(&mut out);
     return out;
 };
+ghost fn intIndexIn(xs: &List<Int>, target: Int) -> Int
+    [{}]
+    [{
+        affirm return >= 0 - 1;
+        affirm return < size(xs);
+        affirm return >= 0 => get(xs, return) = target;
+        affirm forall i where return < 0, i >= 0, i < size(xs): get(xs, i) != target;
+    }]
+{
+    for i in 0..size(xs)
+        [{
+            affirm i >= 0;
+            affirm i <= size(xs);
+            affirm forall k in 0..i: get(xs, k) != target;
+        }]
+    {
+        if get(xs, i) = target { return i; };
+    };
+    return 0 - 1;
+};
+ghost fn lemmaIntIndexFound(xs: &List<Int>, target: Int, i: Int) -> Int
+    [{
+        affirm i >= 0;
+        affirm i < size(xs);
+        affirm get(xs, i) = target;
+    }]
+    [{ affirm intIndexIn(xs, target) >= 0; }]
+{
+    idx = intIndexIn(xs, target);
+    if idx < 0 { affirm get(xs, i) != target; };
+    return 0;
+};
+fn hasIntIn(xs: &List<Int>, target: Int) -> Bool
+    [{}]
+    [{
+        affirm forall i where return === false, i >= 0, i < size(xs): get(xs, i) != target;
+        affirm return === true => intIndexIn(xs, target) >= 0;
+    }]
+{
+    for i in 0..size(xs)
+        [{
+            affirm i >= 0;
+            affirm i <= size(xs);
+            affirm forall k in 0..i: get(xs, k) != target;
+        }]
+    {
+        if get(xs, i) = target {
+            ghost dIdx = lemmaIntIndexFound(xs, target, i);
+            return true;
+        };
+    };
+    return false;
+};
+ghost fn lemmaHasIntAt(xs: &List<Int>, idx: Int) -> Int
+    [{ affirm idx >= 0; affirm idx < size(xs); }]
+    [{ affirm hasIntIn(xs, get(xs, idx)) === true; }]
+{
+    if !hasIntIn(xs, get(xs, idx)) {
+        affirm get(xs, idx) != get(xs, idx);
+    };
+    return 0;
+};
+ghost fn lemmaHasIntPrefix(a: &List<Int>, b: &List<Int>, x: Int) -> Int
+    [{
+        affirm size(b) >= size(a);
+        affirm forall i in 0..size(a): get(b, i) === get(a, i);
+        affirm hasIntIn(a, x) === true;
+    }]
+    [{ affirm hasIntIn(b, x) === true; }]
+{
+    idx = intIndexIn(a, x);
+    affirm idx >= 0;
+    affirm idx < size(a);
+    affirm get(b, idx) === get(a, idx);
+    d = lemmaHasIntAt(b, idx);
+    return 0;
+};
+ghost fn lemmaPreserveAllIn(prev: &List<Int>, cur: &List<Int>, more: &List<Int>, n: Int) -> Int
+    [{
+        affirm n >= 0;
+        affirm n <= size(more);
+        affirm size(cur) >= size(prev);
+        affirm forall i in 0..size(prev): get(cur, i) === get(prev, i);
+        affirm forall j in 0..n: hasIntIn(prev, get(more, j)) === true;
+    }]
+    [{ affirm forall j in 0..n: hasIntIn(cur, get(more, j)) === true; }]
+{
+    for j in 0..n
+        [{
+            affirm j >= 0;
+            affirm j <= n;
+            affirm forall m in 0..j: hasIntIn(cur, get(more, m)) === true;
+        }]
+    {
+        dp = lemmaHasIntPrefix(prev, cur, get(more, j));
+    };
+    return 0;
+};
+ghost fn lemmaPreserveHavocCoverage(prev: &List<Int>, cur: &List<Int>, assigned: &List<Int>, heldOnly: &List<Int>, n: Int) -> Int
+    [{
+        affirm n >= 0;
+        affirm n <= size(assigned);
+        affirm size(cur) >= size(prev);
+        affirm forall i in 0..size(prev): get(cur, i) === get(prev, i);
+        affirm forall k in 0..n: hasIntIn(heldOnly, get(assigned, k)) === false
+            => hasIntIn(prev, get(assigned, k)) === true;
+    }]
+    [{
+        affirm forall k in 0..n: hasIntIn(heldOnly, get(assigned, k)) === false
+            => hasIntIn(cur, get(assigned, k)) === true;
+    }]
+{
+    for k in 0..n
+        [{
+            affirm k >= 0;
+            affirm k <= n;
+            affirm forall m in 0..k: hasIntIn(heldOnly, get(assigned, m)) === false
+                => hasIntIn(cur, get(assigned, m)) === true;
+        }]
+    {
+        if !hasIntIn(heldOnly, get(assigned, k)) {
+            dp = lemmaHasIntPrefix(prev, cur, get(assigned, k));
+        };
+    };
+    return 0;
+};
+fn pushUniqueLocal(xs: List<Int>, v: Int) -> List<Int>
+    [{}]
+    [{
+        affirm size(return) >= size(xs);
+        affirm forall i in 0..size(xs): get(return, i) === get(xs, i);
+        affirm hasIntIn(return, v) === true;
+    }]
+{
+    if hasIntIn(&xs, v) { return xs; };
+    idx = size(&xs);
+    xs.push(v);
+    ghost d0 = lemmaHasIntAt(&xs, idx);
+    return xs;
+};
+fn pushAllUniqueLocals(xs: List<Int>, more: &List<Int>) -> List<Int>
+    [{}]
+    [{
+        affirm size(return) >= size(xs);
+        affirm forall i in 0..size(xs): get(return, i) === get(xs, i);
+        affirm forall j in 0..size(more): hasIntIn(return, get(more, j)) === true;
+    }]
+{
+    origLen = size(&xs);
+    ghost xsSnap = ghostSnapInts(&xs);
+    out = xs;
+    for i in 0..size(more)
+        [{
+            affirm i >= 0;
+            affirm i <= size(more);
+            affirm size(out) >= origLen;
+            affirm forall k in 0..origLen: get(out, k) === get(xsSnap, k);
+            affirm forall j in 0..i: hasIntIn(out, get(more, j)) === true;
+        }]
+    {
+        ghost prev = ghostSnapInts(&out);
+        v = get(more, i);
+        out = pushUniqueLocal(out, v);
+        ghost dp = lemmaPreserveAllIn(&prev, &out, more, i);
+    };
+    return out;
+};
 fn loopAssigned(fnInfo: &FnInfo, alias: &AliasEffects, regionSorted: &List<Int>) -> List<Int> ~ {
     assigned = [];
     for member in regionSorted {
@@ -897,20 +1116,29 @@ fn loopAssigned(fnInfo: &FnInfo, alias: &AliasEffects, regionSorted: &List<Int>)
                     if wordIs(row, 0, "assign") {
                         d = integerAt(row, 1);
                         if d is Option::Some {
-                            assigned = pushUniqueInt(assigned, (d as Option::Some).value);
-                            for s in staleAfter(alias, true, (d as Option::Some).value) { assigned = pushUniqueInt(assigned, s); };
+                            dv = (d as Option::Some).value;
+                            assigned = pushUniqueLocal(assigned, dv);
+                            stale = staleAfter(alias, true, dv);
+                            assigned = pushAllUniqueLocals(assigned, &stale);
                         };
                         sr = swapRefRootTok(row);
                         if sr is Option::Some {
-                            for w in writeReach(alias, (sr as Option::Some).value) { assigned = pushUniqueInt(assigned, w); };
+                            wr = writeReach(alias, (sr as Option::Some).value);
+                            assigned = pushAllUniqueLocals(assigned, &wr);
                         };
                     } else if wordIs(row, 0, "peek") {
                         d = integerAt(row, 1);
-                        if d is Option::Some { assigned = pushUniqueInt(assigned, (d as Option::Some).value); };
+                        if d is Option::Some {
+                            dv = (d as Option::Some).value;
+                            assigned = pushUniqueLocal(assigned, dv);
+                            stale = staleAfter(alias, true, dv);
+                            assigned = pushAllUniqueLocals(assigned, &stale);
+                        };
                     } else if wordIs(row, 0, "assignref") {
                         r = integerAt(row, 1);
                         if r is Option::Some {
-                            for w in writeReach(alias, (r as Option::Some).value) { assigned = pushUniqueInt(assigned, w); };
+                            wr = writeReach(alias, (r as Option::Some).value);
+                            assigned = pushAllUniqueLocals(assigned, &wr);
                         };
                     };
                 };
@@ -918,15 +1146,16 @@ fn loopAssigned(fnInfo: &FnInfo, alias: &AliasEffects, regionSorted: &List<Int>)
                 if wordIs(term, 0, "call") {
                     call = parseCallTerm(term);
                     if call.isCall {
-                        assigned = pushUniqueInt(assigned, call.dest);
-                        for s in staleAfter(alias, true, call.dest) { assigned = pushUniqueInt(assigned, s); };
+                        assigned = pushUniqueLocal(assigned, call.dest);
+                        stale = staleAfter(alias, true, call.dest);
+                        assigned = pushAllUniqueLocals(assigned, &stale);
                     };
                 };
             };
             ccIdx = alias.callChanges.lookupIndex(&member);
             if ccIdx >= 0 {
                 ccRef = alias.callChanges.valueRefAt(ccIdx);
-                for ci in 0..size(ccRef) { if ci < size(ccRef) { assigned = pushUniqueInt(assigned, get(*ccRef, ci)); }; };
+                assigned = pushAllUniqueLocals(assigned, *ccRef);
             };
         };
     };
@@ -956,7 +1185,12 @@ fn addCallDirectLocalsFor(
     };
     return out;
 };
-fn loopHeldOnly(storage: &StorageInfo, table: &TypeTable, functions: &FnTable, fnInfo: &FnInfo, alias: &AliasEffects, regionSorted: &List<Int>, loopDefined: &HashSet<Int>, assigned: &List<Int>) -> List<Int> ~ {
+fn loopHeldOnly(storage: &StorageInfo, table: &TypeTable, functions: &FnTable, fnInfo: &FnInfo, alias: &AliasEffects, regionSorted: &List<Int>, loopDefined: &HashSet<Int>, assigned: &List<Int>) -> List<Int>
+    [{}]
+    [{
+        affirm forall i in 0..size(return): hasIntIn(assigned, get(return, i)) === true;
+        affirm forall i in 0..size(return): HashSet::contains(loopDefined, get(return, i)) === true;
+    }] ~ {
     let direct: HashSet<Int> = HashSet::new();
     for member in regionSorted {
         blkIdx = blockIndexById(fnInfo, member);
@@ -971,6 +1205,9 @@ fn loopHeldOnly(storage: &StorageInfo, table: &TypeTable, functions: &FnTable, f
                         if d is Option::Some { direct.insert((d as Option::Some).value); };
                         sr = swapRefRootTok(row);
                         if sr is Option::Some { direct.insert(resolveRef(&alias.borrows.places, (sr as Option::Some).value).root); };
+                    } else if wordIs(row, 0, "peek") {
+                        d = integerAt(row, 1);
+                        if d is Option::Some { direct.insert((d as Option::Some).value); };
                     } else if wordIs(row, 0, "assignref") {
                         r = integerAt(row, 1);
                         if r is Option::Some { direct.insert(resolveRef(&alias.borrows.places, (r as Option::Some).value).root); };
@@ -997,8 +1234,17 @@ fn loopHeldOnly(storage: &StorageInfo, table: &TypeTable, functions: &FnTable, f
         };
     };
     out = [];
-    for l in assigned {
+    for ai in 0..size(assigned)
+        [{
+            affirm ai >= 0;
+            affirm ai <= size(assigned);
+            affirm forall k in 0..size(out): hasIntIn(assigned, get(out, k)) === true;
+            affirm forall k in 0..size(out): HashSet::contains(loopDefined, get(out, k)) === true;
+        }]
+    {
+        l = get(assigned, ai);
         if keepsShape(alias, l) && !direct.contains(&l) && loopDefined.contains(&l) {
+            ghost dMem = lemmaHasIntAt(assigned, ai);
             out.push(l);
         };
     };
@@ -1057,14 +1303,47 @@ fn expandDefinitions(penv: &ProgramEnv, env: &SplitEnv, extra: List<AstNode>, cl
 
 struct InvariantAcc { pub ok: Bool, pub extra: List<AstNode>, pub checks: List<EncStep>, pub assumptions: List<EncStep>, pub state: BuildState };
 // Entry and latch replay the check tape, not the post-havoc assumptions.
-fn checkInvariant(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, proofId: Int, keep: Int, state: BuildState) -> ProofCheckResult ~ {
+ghost fn ghostSnapEncStep(s: &EncStep) -> EncStep [{}] [{ affirm return === *s; }] {
+    return clone(*s);
+};
+ghost fn lemmaNotedIsCheck(orig: &EncStep, noted: &EncStep) -> Int
+    [{
+        affirm encStepTag(orig) >= 1;
+        affirm encStepTag(orig) <= 3;
+        affirm noted.step === orig.step;
+    }]
+    [{ affirm isCheckEncStep(noted) === true; }]
+{
+    t0 = encStepTag(orig);
+    t1 = encStepTag(noted);
+    c1 = isCheckEncStep(noted);
+    return 0;
+};
+fn checkInvariant(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, proofId: Int, keep: Int, state: BuildState) -> ProofCheckResult
+    [{}]
+    [{
+        affirm return.ok === true => encStepTag(return.value) >= 1;
+        affirm return.ok === true => encStepTag(return.value) <= 3;
+    }] ~ {
     saved = clone(state.lambdas);
     d0 = trimRecipes(&mut state, keep);
     checked = proofCheck(penv, extra, env, proofId, state);
     d1 = mem::replace(&mut checked.state.lambdas, saved);
     return checked;
 };
-fn encodeInvariantClause(penv: &ProgramEnv, env: &SplitEnv, clauseId: Int, keep: Int, acc: InvariantAcc) -> InvariantAcc ~ {
+fn encodeInvariantClause(penv: &ProgramEnv, env: &SplitEnv, clauseId: Int, keep: Int, acc: InvariantAcc) -> InvariantAcc
+    [{}]
+    [{
+        affirm acc.ok === false => return.ok === false;
+        affirm return.ok === true => size(return.checks) > size(acc.checks);
+        affirm forall i where return.ok === true, i >= 0, i
+            < size(acc.checks): get(return.checks, i) === get(acc.checks, i);
+        affirm return.ok === true
+            => isCheckEncStep(get(return.checks, size(return.checks) - 1)) === true;
+        affirm return.ok === true => size(return.assumptions) >= size(acc.assumptions);
+        affirm forall i where return.ok === true, i >= 0, i
+            < size(acc.assumptions): get(return.assumptions, i) === get(acc.assumptions, i);
+    }] ~ {
     if !acc.ok { return acc; };
     accExtra = acc.extra;
     accChecks = acc.checks;
@@ -1095,7 +1374,9 @@ fn encodeInvariantClause(penv: &ProgramEnv, env: &SplitEnv, clauseId: Int, keep:
         chkSteps = checked.steps;
         chkVal = checked.value;
         chkState = checked.state;
+        ghost orig1 = ghostSnapEncStep(&chkVal);
         notedCheck = maybeNotedProof(chkState.keepNotes, &penv.baseArena, &chkExtra, p, chkVal);
+        ghost dChk1 = lemmaNotedIsCheck(&orig1, &notedCheck);
         checks = appendSteps(accChecks, &chkSteps); checks.push(notedCheck);
         assumptions = appendSteps(accAssumptions, &assSteps);
         return InvariantAcc { ok: true, extra: chkExtra, checks: checks, assumptions: assumptions, state: chkState };
@@ -1113,7 +1394,9 @@ fn encodeInvariantClause(penv: &ProgramEnv, env: &SplitEnv, clauseId: Int, keep:
         chkSteps = checked.steps;
         chkVal = checked.value;
         chkState = checked.state;
+        ghost orig2 = ghostSnapEncStep(&chkVal);
         notedCheck = maybeNotedProof(chkState.keepNotes, &penv.baseArena, &chkExtra, p, chkVal);
+        ghost dChk2 = lemmaNotedIsCheck(&orig2, &notedCheck);
         checks = appendSteps(accChecks, &chkSteps); checks.push(notedCheck);
         assumptions = appendSteps(accAssumptions, &assSteps);
         return InvariantAcc { ok: true, extra: chkExtra, checks: checks, assumptions: assumptions, state: chkState };
@@ -1129,7 +1412,9 @@ fn encodeInvariantClause(penv: &ProgramEnv, env: &SplitEnv, clauseId: Int, keep:
     };
     chk = chkVal.step as ExecutionStep::Check;
     assumption = encStep(ExecutionStep::Assume { relation: chk.relation, left: chk.left, right: chk.right });
+    ghost orig3 = ghostSnapEncStep(&chkVal);
     notedCheck = maybeNotedProof(chkState.keepNotes, &penv.baseArena, &chkExtra, p, chkVal);
+    ghost dChk3 = lemmaNotedIsCheck(&orig3, &notedCheck);
     checks = appendSteps(accChecks, &chkSteps); checks.push(notedCheck);
     assumptions = appendSteps(accAssumptions, &chkSteps); assumptions.push(assumption);
     return InvariantAcc { ok: true, extra: chkExtra, checks: checks, assumptions: assumptions, state: chkState };
@@ -1143,7 +1428,12 @@ fn evalLoopGenVariant(
     assigned: &List<Int>,
     extra: List<AstNode>,
     state: BuildState
-) -> GenVariantResult ~ {
+) -> GenVariantResult
+    [{}]
+    [{
+        affirm return.hasGenVariant === true => return.ok === true;
+        affirm return.hasGenVariant === true => (*termVal) is AstTermination::Counting;
+    }] ~ {
     if termVal is AstTermination::Counting {
         exprId = (termVal as AstTermination::Counting).e;
         v = matchExprVar(&penv.baseArena, &extra, exprId);
@@ -1166,7 +1456,12 @@ fn evalLoopVariantRef(
     genSteps: List<EncStep>,
     variantToks: &List<Token>,
     state: BuildState
-) -> VariantRefResult ~ {
+) -> VariantRefResult
+    [{}]
+    [{
+        affirm hasGenVariant === true => return.ok === true;
+        affirm hasGenVariant === true => return.refVal === genRef;
+    }] ~ {
     if hasGenVariant {
         return VariantRefResult { ok: true, steps: genSteps, refVal: genRef, state: state };
     };
@@ -1191,7 +1486,10 @@ fn evalLoopUpper(
 };
 
 struct LoopEncoding { pub ok: Bool, pub extra: List<AstNode>, pub checkNotes: List<String>, pub ending: ExecutionEnd, pub state: BuildState };
-fn rejectedLoop(extra: List<AstNode>, state: BuildState) -> LoopEncoding ~ {
+fn rejectedLoop(extra: List<AstNode>, state: BuildState) -> LoopEncoding
+    [{}]
+    [{ affirm return.ok === false; affirm return.ending === ExecutionEnd::Unsupported; }]
+{
     return LoopEncoding { ok: false, extra: extra, checkNotes: [], ending: ExecutionEnd::Unsupported, state: state };
 };
 struct LoopCore {
@@ -1209,7 +1507,10 @@ struct LoopCore {
     pub zeroRef: ValueRef,
     pub state: BuildState,
 };
-fn rejectedLoopCore(extra: List<AstNode>, state: BuildState) -> LoopCore ~ {
+fn rejectedLoopCore(extra: List<AstNode>, state: BuildState) -> LoopCore
+    [{}]
+    [{ affirm return.ok === false; }]
+{
     return LoopCore {
         ok: false,
         extra: extra,
@@ -1226,6 +1527,108 @@ fn rejectedLoopCore(extra: List<AstNode>, state: BuildState) -> LoopCore ~ {
         state: state,
     };
 };
+fn collectLoopHavocs(assigned: &List<Int>, heldOnly: &List<Int>, lifetimes: &LifetimeModel) -> List<Int>
+    [{}]
+    [{
+        affirm forall k in 0..size(assigned): hasIntIn(heldOnly, get(assigned, k)) === false
+            => hasIntIn(return, get(assigned, k)) === true;
+    }] ~ {
+    havocked = [];
+    for i in 0..size(assigned)
+        [{
+            affirm i >= 0;
+            affirm i <= size(assigned);
+            affirm forall k in 0..i: hasIntIn(heldOnly, get(assigned, k)) === false
+                => hasIntIn(havocked, get(assigned, k)) === true;
+        }]
+    {
+        l = get(assigned, i);
+        if !hasIntIn(heldOnly, l) {
+            ghost prev = ghostSnapInts(&havocked);
+            havocked = pushUniqueLocal(havocked, l);
+            ghost dp = lemmaPreserveHavocCoverage(&prev, &havocked, assigned, heldOnly, i);
+        };
+    };
+    if (*lifetimes).enabled {
+        ltHavocs = lifetimeLoopHavocs(lifetimes, assigned);
+        ghost prevLt = ghostSnapInts(&havocked);
+        havocked = pushAllUniqueLocals(havocked, &ltHavocs);
+        ghost dpLt = lemmaPreserveHavocCoverage(&prevLt, &havocked, assigned, heldOnly, size(assigned));
+    };
+    return havocked;
+};
+fn appendMayDivergeCheck(
+    base: &List<AstNode>,
+    extra: &List<AstNode>,
+    fnInfo: &FnInfo,
+    effectiveMode: LoopVariantMode,
+    zeroRef: ValueRef,
+    checks: List<EncStep>
+) -> List<EncStep>
+    [{}]
+    [{
+        affirm size(return) >= size(checks);
+        affirm effectiveMode is LoopVariantMode::MayDiverge => mayDivergeFn(base, extra, fnInfo) === false => size(return) = size(checks) + 1;
+        affirm effectiveMode is LoopVariantMode::MayDiverge => mayDivergeFn(base, extra, fnInfo) === false => get(return, size(return) - 1).step === ExecutionStep::Check { relation: ValidatorRelation::Less, left: zeroRef, right: zeroRef, quiet: false };
+    }]
+{
+    if effectiveMode is LoopVariantMode::MayDiverge && !mayDivergeFn(base, extra, fnInfo) {
+        checks.push(checkStepRel(ValidatorRelation::Less, clone(zeroRef), clone(zeroRef)));
+        return checks;
+    };
+    return checks;
+};
+fn finishLoopCore(
+    penv: &ProgramEnv,
+    fnInfo: &FnInfo,
+    specHasTerm: Bool,
+    invExtra: List<AstNode>,
+    regionSorted: List<Int>,
+    havocked: List<Int>,
+    invChecksIn: List<EncStep>,
+    invAssumptions: List<EncStep>,
+    measureSteps: List<EncStep>,
+    variantRef: ValueRef,
+    effectiveMode: LoopVariantMode,
+    upperRef: ValueRef,
+    zeroRef: ValueRef,
+    invState: BuildState
+) -> LoopCore
+    [{ affirm specHasTerm === true; }]
+    [{
+        affirm return.ok === true;
+        affirm size(return.checkNotes) = size(return.checks);
+        affirm return.effectiveMode is LoopVariantMode::MayDiverge => mayDivergeFn(penv.baseArena, return.extra, fnInfo) === false => size(return.checks) >= 1;
+        affirm return.effectiveMode is LoopVariantMode::MayDiverge => mayDivergeFn(penv.baseArena, return.extra, fnInfo) === false => get(return.checks, size(return.checks) - 1) === ExecutionStep::Check { relation: ValidatorRelation::Less, left: return.zeroRef, right: return.zeroRef, quiet: false };
+    }] ~ {
+    invChecks = appendMayDivergeCheck(&penv.baseArena, &invExtra, fnInfo, effectiveMode, zeroRef, invChecksIn);
+    checkNotes = [];
+    for ci in 0..size(&invChecks)
+        [{
+            affirm ci >= 0;
+            affirm ci <= size(invChecks);
+            affirm size(checkNotes) = ci;
+        }]
+    {
+        checkNotes.push(clone(get(&invChecks, ci).note));
+    };
+    wireChecks = stripEncSteps(&invChecks);
+    return LoopCore {
+        ok: true,
+        extra: invExtra,
+        regionSorted: regionSorted,
+        havocked: havocked,
+        checks: wireChecks,
+        assumptions: stripEncSteps(&invAssumptions),
+        measureSteps: stripEncSteps(&measureSteps),
+        checkNotes: checkNotes,
+        variantRef: variantRef,
+        effectiveMode: effectiveMode,
+        upperRef: upperRef,
+        zeroRef: zeroRef,
+        state: invState,
+    };
+};
 fn encodeLoopCore(
     penv: &ProgramEnv,
     refs: &RefContext,
@@ -1239,16 +1642,22 @@ fn encodeLoopCore(
     dummyLocal: Int,
     extra: List<AstNode>,
     withCondition: BuildState
-) -> LoopCore ~ {
+) -> LoopCore
+    [{}]
+    [{
+        affirm return.ok === true => spec.hasTerm === true;
+        affirm return.ok === true => size(return.checkNotes) = size(return.checks);
+        affirm return.ok === true => return.effectiveMode is LoopVariantMode::MayDiverge => mayDivergeFn(penv.baseArena, return.extra, fnInfo) === false => size(return.checks) >= 1;
+        affirm return.ok === true => return.effectiveMode is LoopVariantMode::MayDiverge => mayDivergeFn(penv.baseArena, return.extra, fnInfo) === false => get(return.checks, size(return.checks) - 1) === ExecutionStep::Check { relation: ValidatorRelation::Less, left: return.zeroRef, right: return.zeroRef, quiet: false };
+    }] ~ {
     keep = withCondition.recipeBlockEntry;
     d0 = trimRecipes(&mut withCondition, keep);
     rIdx = regions.lookupIndex(&blockId);
     let regSet: HashSet<Int> = HashSet::new();
     if rIdx >= 0 {
         for m in sortedInts(regions.valueRefAt(rIdx)) { regSet.insert(m); };
-    } else {
-        regSet.insert(blockId);
     };
+    regSet.insert(blockId);
     for cb in condBlocks { regSet.insert(cb); };
     regionSorted = sortedInts(&regSet);
     assigned = loopAssigned(fnInfo, &refs.alias, &regionSorted);
@@ -1257,16 +1666,7 @@ fn encodeLoopCore(
     loopDefinedRef = if daIdx >= 0 { defAssigned.valueRefAt(daIdx) } else { &emptyDefSet };
     rebound = loopReboundViews(&refs.alias, loopDefinedRef, &assigned);
     heldOnly = loopHeldOnly(&penv.storage, &penv.table, &penv.functions, fnInfo, &refs.alias, &regionSorted, loopDefinedRef, &assigned);
-    havocked = [];
-    for l in &assigned {
-        if !intListHas(&heldOnly, l) { havocked.push(l); };
-    };
-    if (*lifetimes).enabled {
-        ltHavocs = lifetimeLoopHavocs(lifetimes, &assigned);
-        for lh in &ltHavocs {
-            if !intListHas(&havocked, lh) { havocked.push(lh); };
-        };
-    };
+    havocked = collectLoopHavocs(&assigned, &heldOnly, lifetimes);
 
     if !spec.hasTerm { return rejectedLoopCore(extra, withCondition); };
     term = terminationAt(&penv.baseArena, &extra, spec.termNode);
@@ -1286,39 +1686,42 @@ fn encodeLoopCore(
     variantLocal = dummyLocal;
     hasUpperExpr = false;
     upperExprId = 0 - 1;
-    isMayDiverge = false;
     if termVal is AstTermination::Counting {
         exprId = (termVal as AstTermination::Counting).e;
-        v = matchExprVar(&penv.baseArena, &ex1, exprId);
-        if v is Option::Some {
-            vName = (v as Option::Some).value;
-            lu = splitEnvLookup(&penv.sharedData, &spec.env, &vName);
-            if !lu.found { return rejectedLoopCore(ex1, st1); };
-            loc = integerAt(&lu.value, 1);
-            if !wordIs(&lu.value, 0, "copy") || loc is Option::None { return rejectedLoopCore(ex1, st1); };
+        if hasGenVariant {
             mode = LoopVariantMode::CountingDown;
-            variantToks = lu.value;
-            variantLocal = (loc as Option::Some).value;
+            variantToks = [
+                word(String::fromStr("const")),
+                word(String::fromStr("int")),
+                intToken(0),
+            ];
+            variantLocal = dummyLocal;
         } else {
-            umv = matchUpperMinusVar(&penv.baseArena, &ex1, exprId);
-            if umv.matched {
-                lu = splitEnvLookup(&penv.sharedData, &spec.env, &umv.varName);
+            v = matchExprVar(&penv.baseArena, &ex1, exprId);
+            if v is Option::Some {
+                vName = (v as Option::Some).value;
+                lu = splitEnvLookup(&penv.sharedData, &spec.env, &vName);
                 if !lu.found { return rejectedLoopCore(ex1, st1); };
                 loc = integerAt(&lu.value, 1);
                 if !wordIs(&lu.value, 0, "copy") || loc is Option::None { return rejectedLoopCore(ex1, st1); };
-                mode = LoopVariantMode::CountingUp;
+                mode = LoopVariantMode::CountingDown;
                 variantToks = lu.value;
                 variantLocal = (loc as Option::Some).value;
-                hasUpperExpr = true;
-                upperExprId = umv.upperId;
             } else {
-                mode = LoopVariantMode::CountingDown;
-                variantToks = [
-                    word(String::fromStr("const")),
-                    word(String::fromStr("int")),
-                    intToken(0),
-                ];
-                variantLocal = dummyLocal;
+                umv = matchUpperMinusVar(&penv.baseArena, &ex1, exprId);
+                if umv.matched {
+                    lu = splitEnvLookup(&penv.sharedData, &spec.env, &umv.varName);
+                    if !lu.found { return rejectedLoopCore(ex1, st1); };
+                    loc = integerAt(&lu.value, 1);
+                    if !wordIs(&lu.value, 0, "copy") || loc is Option::None { return rejectedLoopCore(ex1, st1); };
+                    mode = LoopVariantMode::CountingUp;
+                    variantToks = lu.value;
+                    variantLocal = (loc as Option::Some).value;
+                    hasUpperExpr = true;
+                    upperExprId = umv.upperId;
+                } else {
+                    return rejectedLoopCore(ex1, st1);
+                };
             };
         };
     } else if termVal is AstTermination::Parts {
@@ -1337,7 +1740,6 @@ fn encodeLoopCore(
         mode = LoopVariantMode::MayDiverge;
         variantToks = [word(String::fromStr("const")), word(String::fromStr("int")), intToken(0)];
         variantLocal = dummyLocal;
-        isMayDiverge = true;
     } else {
         return rejectedLoopCore(ex1, st1);
     };
@@ -1418,31 +1820,25 @@ fn encodeLoopCore(
     invState = invAcc.state;
     dR = trimRecipes(&mut invState, keep);
 
-    if isMayDiverge && !mayDivergeFn(&penv.baseArena, &invExtra, fnInfo) {
-        invChecks.push(checkStep(2, clone(zeroRef), clone(zeroRef)));
-    };
-
-    measureSteps = appendSteps(variantSteps, &upperSteps);
     effectiveMode = mode;
     if hasGenVariant { effectiveMode = LoopVariantMode::CountingDown; };
-    checkNotes = [];
-    for cs in &invChecks { checkNotes.push(clone(cs.note)); };
-
-    return LoopCore {
-        ok: true,
-        extra: invExtra,
-        regionSorted: regionSorted,
-        havocked: havocked,
-        checks: stripEncSteps(&invChecks),
-        assumptions: stripEncSteps(&invAssumptions),
-        measureSteps: stripEncSteps(&measureSteps),
-        checkNotes: checkNotes,
-        variantRef: variantRef,
-        effectiveMode: effectiveMode,
-        upperRef: upperRef,
-        zeroRef: zeroRef,
-        state: invState,
-    };
+    measureSteps = appendSteps(variantSteps, &upperSteps);
+    return finishLoopCore(
+        penv,
+        fnInfo,
+        spec.hasTerm,
+        invExtra,
+        regionSorted,
+        havocked,
+        invChecks,
+        invAssumptions,
+        measureSteps,
+        variantRef,
+        effectiveMode,
+        upperRef,
+        zeroRef,
+        invState
+    );
 };
 fn encodeLoop(
     penv: &ProgramEnv,
@@ -1461,7 +1857,23 @@ fn encodeLoop(
     rightRef: ValueRef,
     extra: List<AstNode>,
     withCondition: BuildState
-) -> LoopEncoding ~ {
+) -> LoopEncoding
+    [{}]
+    [{
+        affirm return.ok === true => yes = spec.body;
+        affirm return.ok === true => yes != blockId;
+        affirm return.ok === true => no != blockId;
+        affirm return.ok === true => no != yes;
+        affirm return.ok === true => return.ending is ExecutionEnd::Loop;
+        affirm return.ok === true => (return.ending as ExecutionEnd::Loop).body = yes;
+        affirm return.ok === true => (return.ending as ExecutionEnd::Loop).exit = no;
+        affirm return.ok === true
+            => size((return.ending as ExecutionEnd::Loop).checks) = size(return.checkNotes);
+        affirm return.ok === true
+            => (return.ending as ExecutionEnd::Loop).variantMode is LoopVariantMode::MayDiverge
+            => mayDivergeFn(penv.baseArena, return.extra, fnInfo) === false
+            => size((return.ending as ExecutionEnd::Loop).checks) >= 1;
+    }] ~ {
     if yes != spec.body || yes = blockId || no = blockId || no = yes { return rejectedLoop(extra, withCondition); };
 
     let noCondBlocks: List<Int> = [];
@@ -1502,7 +1914,26 @@ fn encodeLoopCfg(
     cfg: &CondCfgInfo,
     extra: List<AstNode>,
     preState: BuildState
-) -> LoopEncoding ~ {
+) -> LoopEncoding
+    [{}]
+    [{
+        affirm (*cfg).ok === false => return.ok === false;
+        affirm return.ok === true => return.ending is ExecutionEnd::LoopCfg;
+        affirm return.ok === true => (return.ending as ExecutionEnd::LoopCfg).testEntry = testEntry;
+        affirm return.ok === true
+            => (return.ending as ExecutionEnd::LoopCfg).exit = (*cfg).exitBlock;
+        affirm return.ok === true => (return.ending as ExecutionEnd::LoopCfg).body = spec.body;
+        affirm return.ok === true
+            => size((return.ending as ExecutionEnd::LoopCfg).checks) = size(return.checkNotes);
+        affirm return.ok === true => size((return.ending as ExecutionEnd::LoopCfg).region) >= 1;
+        affirm return.ok === true
+            => get((return.ending as ExecutionEnd::LoopCfg).region, size((return.ending as ExecutionEnd::LoopCfg).region) - 1)
+                = testEntry;
+        affirm return.ok === true
+            => (return.ending as ExecutionEnd::LoopCfg).variantMode is LoopVariantMode::MayDiverge
+            => mayDivergeFn(penv.baseArena, return.extra, fnInfo) === false
+            => size((return.ending as ExecutionEnd::LoopCfg).checks) >= 1;
+    }] ~ {
     if !(*cfg).ok { return rejectedLoop(extra, preState); };
 
     dummyLocal = if size(&fnInfo.localIds) > 0 { get(&fnInfo.localIds, 0) } else { 0 };
