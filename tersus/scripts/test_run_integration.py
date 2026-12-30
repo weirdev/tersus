@@ -68,6 +68,7 @@ class ManifestTest(unittest.TestCase):
         manual = {
             'f0_lower_arena.tersus', 'f0_lower_arena.expected.mir',  # check-f0-lower-arena.sh
             'impl_header_context.tersus',  # check-impl-header-integration.sh --with-context (compiles full lib/elaborate)
+            'bound_region_lowering.tersus',  # check-bound-region-lowering.sh (compiles full lib/elaborate)
             'handoff_spawn_failure.py',  # strace/prlimit on an already-built MIR fixture
             # check-formatter-integration.sh (offline unit fixtures; CI keeps formatter_cli.py)
             'formatter_trivia.tersus', 'formatter_imports.tersus', 'formatter_contracts.tersus',
@@ -106,7 +107,7 @@ class ManifestTest(unittest.TestCase):
             ['flat-patterns-b1', 'profile_build', 'profile_entry'], ['mir_passes_and_cli_p2:checked'],
         ])
         self.assertEqual([s.name for s in heavy_b1.lanes[0].suites],
-                         ['worker_pack_origins:checked', 'check_pack_origins', 'raw-task-source'])
+                         ['worker_pack_origins:checked', 'check_pack_origins', 'check_bound_region_sites', 'raw-task-source'])
         self.assertEqual(heavy_b1.lanes[0].suites[-1].argv[1:], ['scripts/update_raw_task_source.py', '--check'])
         self.assertEqual([s.name for s in heavy_b1.lanes[1].suites],
                          ['protected_payloads', 'protected_payload_units:checked'])

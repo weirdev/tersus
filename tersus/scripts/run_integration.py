@@ -84,6 +84,7 @@ def manifest(compiler):
             Lane(2, [
                 native('worker_pack_origins', mir, (compiler,), entry_finish=True),
                 python('check_pack_origins'),
+                python('check_bound_region_sites'),
                 Suite('raw-task-source', ['python3', 'scripts/update_raw_task_source.py', '--check']),
             ]),
             Lane(2, [

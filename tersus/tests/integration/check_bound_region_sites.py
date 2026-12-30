@@ -2,7 +2,7 @@
 """Probe bounded-call region sites using only the ordinary CLI and pass replays.
 
 Usage: python3 tests/integration/check_bound_region_sites.py /path/to/tersus
-       [--baseline /path/to/d1-tersus]
+       [--baseline /path/to/d1-tersus] [--typed-finish /path/to/typed-helper]
 Run from tersus/ (or set TERSUS_ROOT) with the usual runtime/toolchain env.
 """
 
@@ -35,18 +35,23 @@ STRING = f'wrap[{STRING_NAME}]'
 NESTED = f'wrap[{LIST_NAME}<{LIST_NAME}<Int>>]'
 TRAIT_LIST = f'RegionProbe::$default::byValue[{LIST_NAME}<Int>]'
 TRAIT_DEFAULT = b"""\
-trait RegionProbe { fn byValue(self: Self) -> Int { return 42; }; };
+trait RegionProbe { fn byValue(self: Self) -> Self { return self; }; };
 impl RegionProbe for List<Int> { };
-return RegionProbe::byValue([19]);
+xs = RegionProbe::byValue([19]);
+return size(&xs) + 41;
 """
+# The live outer reference forces the ref trial; the match exposes it in F0's profile.
 LOOP_BODY = WRAP + b"""\
+left = 1;
+r = &left;
 n = 0;
 for i in 0..2 {
     task = wrap([19]);
     xs = task();
-    n = size(&xs);
+    add = match i { 1 => 40, _ => 39 };
+    n = size(&xs) +| add;
 };
-return n;
+return n +| *r;
 """
 REGION_TYPES = {
     LIST: (1, f'named "{LIST_NAME}" 2 type int region rsys'),
@@ -66,6 +71,7 @@ FIXTURES = (
     ("loop-body", LOOP_BODY, (LIST,), (LIST,)),
 )
 
+POSITION = re.compile(r'(?m)^ghost (?:position|continuation) ')
 BOUND_SUFFIX = re.compile(r'(?m)^fnmeta [^\n]* boundregions(?= |$).*$')
 SITE = re.compile(
     r'(\d+) (\d+) (\d+) (\d+) "wrap" fn '
@@ -176,8 +182,15 @@ def inspect(binary, source, expected_calls, expected_sites, dump, label, typed_f
     linked = invoke(binary, "0", ("mir", "--ghost-data", "-"), source, dump)
     check_route(linked, "0", label)
     fe = only(sorted(dump.glob("*_fe_elaborate.req")), f"{label}: F0 request")
-    raw = user_mir(invoke(binary, "0", ("replay-pass", "fe", fe, "-o", "-")).stdout, label)
-    sites = check_sites(raw, expected_calls, expected_sites, f"{label}: F0 reply", loop_body=source == LOOP_BODY)
+    f0 = invoke(binary, "0", ("replay-pass", "fe", fe, "-o", "-"))
+    raw = user_mir(f0.stdout, label)
+    loop_body = source == LOOP_BODY
+    if loop_body:
+        # Match the stdin module's profile, rather than a trial from loading std.
+        require(re.search(rb'^\[PROF:F0\] pattern coverage rounds=[1-9]\d* checks=[1-9]\d* hits=\d+\n'
+                          rb'\[PROF:F0\] fe_elaborate::', f0.stderr, re.MULTILINE),
+                f"{label}: F0 did not report a speculative ref trial for the fixture")
+    sites = check_sites(raw, expected_calls, expected_sites, f"{label}: F0 reply", loop_body=loop_body)
 
     requests = [(p, p.read_text()) for p in sorted(dump.glob("*_em_finish-lowered.req"))]
     finish, req = only([(p, text) for p, text in requests
@@ -188,6 +201,8 @@ def inspect(binary, source, expected_calls, expected_sites, dump, label, typed_f
     require(lines[0] == "pass finish-lowered" and header, f"{label}: wrong finish request framing")
     before = counted_mir(lines, 2, header[1], label)
     after = invoke(binary, "0", ("replay-pass", "em", finish, "-o", "-")).stdout.decode()
+    require(POSITION.search(before), f"{label}: finish input lacks positions; the probe could accept an echo")
+    require(not POSITION.search(after), f"{label}: framed finish-lowered did not strip positions")
     for phase, mir in (("finish request", before), ("finish replay", after)):
         require(check_sites(mir, expected_calls, expected_sites, f"{label}: {phase}") == sites,
                 f"{label}: site identity changed at {phase}")
@@ -196,8 +211,8 @@ def inspect(binary, source, expected_calls, expected_sites, dump, label, typed_f
         typed_input = dump / "user-finish-input.mir"
         typed_input.write_text(before)
         typed_out = invoke(typed_finish, "1", (typed_input,)).stdout.decode()
-        require(check_sites(typed_out, expected_calls, expected_sites, f"{label}: typed E0 finish-lowered") == sites,
-                f"{label}: typed finish changed the original call evidence")
+        require(not POSITION.search(typed_out), f"{label}: typed finish-lowered did not strip positions")
+        require(typed_out == after, f"{label}: typed finish-lowered MIR differs from framed finish-lowered MIR")
 
     link = only(sorted(dump.glob("*_em_link.req")), f"{label}: link request").read_text().split("\n")
     user = only([(i, m[1]) for i, line in enumerate(link) if (m := re.fullmatch(r'unit "" none (\d+)', line))],
@@ -256,7 +271,7 @@ def main():
     if typed_finish is None:
         print("Typed E0 route proved by no-dump profile markers; no direct typed finish-lowered site readout.")
     else:
-        print("The real typed E0 finish-lowered entry retained the same sites as framed E0.")
+        print("Typed E0 finish-lowered matched framed E0 byte for byte, including position removal and site preservation.")
 
 
 if __name__ == "__main__":
