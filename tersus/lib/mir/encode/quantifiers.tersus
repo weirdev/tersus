@@ -1,6 +1,7 @@
 import std::set::set { HashSet };
 
-import data::ast::ast { AstNode, AstValue };
+import data::ast::ast { AstBuiltin, AstNode, AstValue };
+import data::intrinsics::intrinsics { AstPrim };
 import data::validator::validator {
     ExecutionStep,
     ForallTemplate,
@@ -15,6 +16,7 @@ import data::validator::validator {
 };
 
 import mir::analysis::fninfo { SplitEnv, isFnConstTokens };
+import mir::copies::keys { sameTokens };
 import mir::encode::proofs {
     forallFactSteps,
     isVariantProofName,
@@ -27,6 +29,8 @@ import mir::encode::sequencefacts {
     binaryProof,
     indexedRead,
     lambdaSequenceFact,
+    mentionsIndex,
+    proofBuiltin,
     rangeBounds
 };
 import mir::encode::templatenodes {
@@ -206,6 +210,16 @@ fn indexScale(penv: &ProgramEnv, env: &SplitEnv, extra: &List<AstNode>, id: Int,
     return splitNameValue(base, extra, (term as PackTerm::Bound).n) = index;
 };
 
+// The p of Addr::toInt(p), or -1
+fn addressOfWord(base: &List<AstNode>, extra: &List<AstNode>, id: Int) -> Int ~ {
+    p = splitTermView(base, extra, id);
+    if !(p is PackTerm::Call) { return 0 - 1; };
+    call = p as PackTerm::Call;
+    symbol = proofBuiltin(base, extra, call.f);
+    args = splitTermItems(base, extra, call.xs);
+    if !symbol.found || !(symbol.value is AstBuiltin::Primitive) || size(&args) != 1 { return 0 - 1; };
+    return if (symbol.value as AstBuiltin::Primitive).op is AstPrim::AddrToInt { get(&args, 0) } else { 0 - 1 };
+};
 fn inlineResultTemplate(penv: &ProgramEnv, env: &SplitEnv, extra: &List<AstNode>, guards: &List<Int>, body: Int, index: &String, allowModelSliceGet: Bool, isGeneric: Bool) -> Bool ~ {
     base = &penv.baseArena;
     if isResultRecurrence(penv, env, extra, guards, body, index, allowModelSliceGet, isGeneric) { return true; };
@@ -213,7 +227,21 @@ fn inlineResultTemplate(penv: &ProgramEnv, env: &SplitEnv, extra: &List<AstNode>
     bounds = rangeBounds(penv, env, extra, guards, index, allowModelSliceGet, isGeneric);
     if !bounds.ok || bounds.excluded { return false; };
     rel = binaryProof(penv, env, extra, body, allowModelSliceGet, isGeneric);
-    if (rel.relation != 4 && rel.relation != 5) || size(&rel.args) != 2 { return false; };
+    if size(&rel.args) != 2 { return false; };
+    if rel.relation = 0 || rel.relation = 1 {
+        // The words of the addresses in a result: get(return, j) != Addr::null(), get(return, j) = get(ys, j)
+        for side in 0..2 {
+            at = indexedRead(penv, env, extra, addressOfWord(base, extra, get(&rel.args, side)), index, allowModelSliceGet, isGeneric);
+            if at.sequence >= 0 && at.offset < 0 && resultAtom(base, extra, at.sequence) {
+                other = get(&rel.args, 1 - side);
+                if !mentionsIndex(base, extra, other, index) { return true; };
+                read = indexedRead(penv, env, extra, addressOfWord(base, extra, other), index, allowModelSliceGet, isGeneric);
+                if read.sequence >= 0 && !mentionsIndex(base, extra, read.sequence, index) { return true; };
+            };
+        };
+        return false;
+    };
+    if rel.relation != 4 && rel.relation != 5 { return false; };
     read = indexedRead(penv, env, extra, get(&rel.args, 0), index, allowModelSliceGet, isGeneric);
     if read.sequence < 0 || read.offset >= 0 || !resultAtom(base, extra, read.sequence) { return false; };
     return indexScale(penv, env, extra, get(&rel.args, 1), index, true, allowModelSliceGet, isGeneric);
@@ -299,8 +327,15 @@ fn buildForallBoundEnv(penv: &ProgramEnv, env: &SplitEnv, hasBinder: Bool, index
     if hasBinder { own.push(EnvEntry { name: clone(index), value: [word(String::fromStr("copy")), intToken(marker)] }); };
     for entry in captured { own.push(clone(entry)); };
     for entry in &env.own {
-        if isFnConstTokens(&entry.value) && entryAt(&own, &entry.name) < 0 {
+        if (isFnConstTokens(&entry.value) || entry.name.eqStr("$types")) && entryAt(&own, &entry.name) < 0 {
             own.push(clone(entry));
+        };
+    };
+    // (the pack is what its name is here)
+    pack = splitEnvLookup(&penv.sharedData, env, String::fromStr("$pack"));
+    if pack.found {
+        for entry in captured {
+            if sameTokens(splitEnvLookup(&penv.sharedData, env, &entry.name).value, &pack.value) { own.push(EnvEntry { name: String::fromStr("$pack"), value: clone(entry.value) }); };
         };
     };
     if env.sharedIdx >= 0 && env.sharedIdx < size(&penv.sharedData) {
@@ -347,6 +382,7 @@ fn buildForallTemplate(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, 
 fn prepareForallTemplate(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, hasBinder: Bool, setInTemplate: Bool, skipPreCheck: Bool, index: &String, guardIds: &List<Int>, body: Int, state: BuildState) -> TemplateAttempt ~ {
     names = addFreeNames(penv, &extra, env, body, []);
     for id in guardIds { names = addFreeNames(penv, &extra, env, id, names); };
+    for e in &env.own { if e.name.startsWith("$place ") { names.push(clone(e.name)); }; };
     capture = Capture { ok: true, state: state, env: [], steps: [] };
     for key in &names {
         capture = copyFreeName(penv, env, key, capture);

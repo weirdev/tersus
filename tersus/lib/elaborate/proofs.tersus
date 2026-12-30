@@ -33,7 +33,7 @@ import elaborate::calls {
     checkCall,
     ctorArgTypes,
     emitIntValue,
-    inScope,
+    scopeLookup,
     lookupProofVar,
     lookupVar,
     popScope,
@@ -62,6 +62,7 @@ import elaborate::core {
 };
 import elaborate::dyn { isDynBoxTy, isDynRefMutTy, isDynRefTy, proofDynIs, tryProofDynQuery };
 import elaborate::expr {
+    zonkNorm,
     stringLiteralTarget,
     elementTypeNamed,
     freshElementType,
@@ -86,7 +87,18 @@ import elaborate::expr {
     unwrapVariantOwnerTy,
     cellPermPrimFor
 };
-import elaborate::out { emit, emitName, emitProofs, emitVal, emitValidations };
+import elaborate::out {
+    calleeName,
+    emitIn,
+    slottedPrim,
+    slotted,
+    addressWordProofs,
+    emit,
+    emitName,
+    emitProofs,
+    emitVal,
+    emitValidations
+};
 import elaborate::records { exprOf, listItems, nameStr, nameText, namesText, nodeIn, varName };
 import elaborate::refs { CallView, callViewOf };
 import elaborate::state {
@@ -143,6 +155,7 @@ import elaborate::state {
     typeErrorSStr,
     builtinValueAt
 };
+import elaborate::traitresolve { wordsMeetEqTrait };
 import elaborate::traits {
     argListOf,
     bareRelValueOf,
@@ -763,7 +776,9 @@ fn inferProofHead(st: St, funct: Int, args: &List<Int>) -> St ~ {
         if !shadowedByFunction(st, &name) && !HashMap::contains(&st.fns, &name) && !HashMap::contains(&st.templates, &name) && HashMap::contains(&st.ghostNames, &name) {
             return ghostProof(st, funct, name, HashMap::lookup(&st.ghostNames, &name, 0 - 1), args);
         };
-        if !inScope(st, &name) { return proofOrdinaryCall(st, funct, name, args); };
+        // (a function of the program's own statements is in their scope)
+        at = scopeLookup(&st, &name);
+        if at < 0 || kindOf(&st, resolve(&st, at)) = TyKind::Forall { return proofOrdinaryCall(st, funct, name, args); };
     };
     return inferProofOther(st, funct, args);
 };
@@ -1039,7 +1054,11 @@ fn ghostProof(st: St, funct: Int, name: String, index: Int, args: &List<Int>) ->
     st = checkCall(st, &name, ft, &argTys);
     if st.status != 0 { return st; };
     resultT = st.ty;
-    st = emitBuiltinIndexTerm(st, index);
+    slot = slottedPrim(&st, index);
+    if slot is Option::Some {
+        v = slotted(&mut st, index, if (slot as Option::Some).value is AstPrim::AddrOffset { nth(&argTys, 0) } else { resultT });
+        dHd = emitIn(&mut st, AstNode::Proof { value: AstProof::CTerm { v: v } });
+    } else { st = emitBuiltinIndexTerm(st, index); };
     st = emitFApp(st, st.nid, &argNodes);
     st.ty = resultT;
     return st;
@@ -1217,17 +1236,21 @@ fn proofOrdinaryCall(st: St, funct: Int, name: String, args: &List<Int>) -> St ~
             function = functionV.toString();
             fns = clone(*st.traitFns.valueRefAt(p5i23));
             if protocolIs(&st, "Eq", &path) && function.eqStr("eq") && size(&argTys) = 2 {
-                dP4v12 = zonk(&mut st, nth(&argTys, 0));
+                st = zonkNorm(st, nth(&argTys, 0));
+                if st.status != 0 { return st; };
                 at = unrefOf(&st, st.ty);
-                dP4v13 = zonk(&mut st, nth(&argTys, 1));
+                st = zonkNorm(st, nth(&argTys, 1));
+                if st.status != 0 { return st; };
                 bt = unrefOf(&st, st.ty);
                 st = expect(st, String::fromStr("argument 2 of Eq::eq"), at, bt);
                 if st.status != 0 { return st; };
                 dP4v14 = zonk(&mut st, at);
                 t = st.ty;
+                isAddr = kindOf(&st, t) = TyKind::Addr && wordsMeetEqTrait(&st);
                 st = satisfiesExactEq(st, t);
                 if st.status != 0 { return st; };
-                if st.ok {
+                if st.ok || isAddr {
+                    if isAddr { argNodes = addressWordProofs(&mut st, &argNodes); };
                     st = bareRelValueOf(st, AstRel::Eq);
                     if st.status != 0 { return st; };
                     ndEm9 = AstNode::Proof { value: AstProof::CTerm { v: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
@@ -1411,6 +1434,14 @@ fn wrapProofParamLifetimes(st: St, argTys: &List<Int>, argNodes: &List<Int>, pts
     return st;
 };
 
+// The head of a call of a function with bounds, with the types that its call, the first that genericCalls got since before, has
+fn emitCallHead(st: St, instance: String, before: Int) -> St ~ {
+    if before < 0 || before >= size(&st.genericCalls) { return emitATerm(st, instance); };
+    c = clone(get(&st.genericCalls, before));
+    n = calleeName(&mut st, instance, &c.sizeNames, &c.typeNames, &c.vars);
+    dHd = emitIn(&mut st, AstNode::Proof { value: AstProof::ATerm { n: n } });
+    return st;
+};
 // A call of a function with bounds in a proof: the function made for the types of the arguments
 fn templateProofCall(st: St, name: String, argTys: &List<Int>, argNodes: &List<Int>) -> St ~ {
     tmIdx = st.templates.lookupIndex(&name);
@@ -1421,6 +1452,7 @@ fn templateProofCall(st: St, name: String, argTys: &List<Int>, argNodes: &List<I
     fakes = takeTes(&mut st);
     prevDefer = st.defState.allowDeferBoundCalls;
     st.defState.allowDeferBoundCalls = false;
+    before = size(&st.genericCalls);
     st = templateCall(st, clone(name), tm, &fakes);
     st.defState.allowDeferBoundCalls = prevDefer;
     if st.status != 0 { return st; };
@@ -1430,7 +1462,7 @@ fn templateProofCall(st: St, name: String, argTys: &List<Int>, argNodes: &List<I
     st = sizeProofs(st, &cArgs, size(argTys));
     all = clone(argNodes);
     for n in &st.outs { all.push(n); };
-    st = emitATerm(st, instance);
+    st = emitCallHead(st, instance, before);
     st = emitFApp(st, st.nid, &all);
     st.ty = t;
     return st;
@@ -1444,6 +1476,7 @@ fn defaultTemplateProofCall(st: St, defName: String, owner: &String, traitSpec: 
     fakes = takeTes(&mut st);
     prevDefer = st.defState.allowDeferBoundCalls;
     st.defState.allowDeferBoundCalls = false;
+    before = size(&st.genericCalls);
     st = defaultTemplateCall(st, defName, owner, traitSpec, &fakes);
     st.defState.allowDeferBoundCalls = prevDefer;
     if st.status != 0 { return st; };
@@ -1453,7 +1486,7 @@ fn defaultTemplateProofCall(st: St, defName: String, owner: &String, traitSpec: 
     st = sizeProofs(st, &cArgs, size(argTys));
     all = clone(argNodes);
     for n in &st.outs { all.push(n); };
-    st = emitATerm(st, instance);
+    st = emitCallHead(st, instance, before);
     st = emitFApp(st, st.nid, &all);
     st.ty = t;
     return st;
@@ -1489,10 +1522,12 @@ fn ghostCall(st: St, funct: Int, name: String, argTys: &List<Int>, argNodes: &Li
         if st.status != 0 { return st; };
         t = st.ty;
         given = nodesOf(&st.tes);
+        vars = clone(st.te.types);
         st = sizeProofs(st, &given, size(argTys));
         all = clone(argNodes);
         for n in &st.outs { all.push(n); };
-        st = emitATerm(st, name);
+        n = calleeName(&mut st, name, &x.sizes, &x.types, &vars);
+        dHd = emitIn(&mut st, AstNode::Proof { value: AstProof::ATerm { n: n } });
         st = emitFApp(st, st.nid, &all);
         st.ty = t;
         return st;
@@ -1503,7 +1538,8 @@ fn ghostCall(st: St, funct: Int, name: String, argTys: &List<Int>, argNodes: &Li
     st = checkCall(st, &name, ft, &effArgTysC);
     if st.status != 0 { return st; };
     t = st.ty;
-    st = emitATerm(st, name);
+    n = calleeName(&mut st, name, [], [], []);
+    dHd = emitIn(&mut st, AstNode::Proof { value: AstProof::ATerm { n: n } });
     st = emitFApp(st, st.nid, argNodes);
     st.ty = t;
     return st;
@@ -1572,10 +1608,12 @@ fn inferProofEquality(st: St, funct: Int, negated: Bool, argTys: &List<Int>, arg
     compared = [t];
     st = comparingProof(st, funct, &compared);
     if st.status != 0 { return st; };
+    isAddr = kindOf(&st, t) = TyKind::Addr;
     st = satisfiesExactEq(st, t);
     if st.status != 0 { return st; };
-    if st.ok {
+    if st.ok || isAddr {
         pairNodes = [n0, n1];
+        if isAddr { pairNodes = addressWordProofs(&mut st, &pairNodes); };
         st = emitFApp(st, funct, &pairNodes);
         relNode = st.nid;
         st = simpleTy(st, TyKind::Bool);

@@ -4,6 +4,7 @@ import data::ast::ast {
     AstBody,
     AstBuiltin,
     AstExpression,
+    AstName,
     AstNames,
     AstNode,
     AstOptName,
@@ -18,17 +19,35 @@ import data::ast::ast {
     AstValidations,
     AstValue
 };
+import data::codec::codec { Token, isLifetimeParamName, isRegionParamName };
+import data::defs::defs { LangItem };
 import data::intrinsics::intrinsics { AstPrim };
-import data::reader::reader { nameValue };
+import data::reader::reader { nameValue, transportNames };
 
-import mir::copies::calls { CopyTarget, target };
+import mir::copies::calls {
+    CopyTarget,
+    copyRoleIs,
+    matchCallTypes,
+    resolveProjParamType,
+    specTypes,
+    target,
+    typeParams,
+    unref
+};
 import mir::copies::keys { CopyCx, CopyNeed, DispatchEdge, appendDispatch };
-import mir::copies::keys { boundCallOf, copyLookup, instanceAtListIndexed };
-import mir::copies::types { typeNameIn };
-import mir::full::full { FullProgram };
+import mir::copies::keys { boundCallOf, copyLookup, instanceAtListIndexed, traitBaseOf };
+import mir::copies::types { renameVariantTokens, substituteType, typeNameIn };
+import mir::full::full { FullProgram, normalizeProjTypeWithSys };
 import mir::full::read { noFunction };
 import mir::full::records { listItems, nodeAt, statementAt };
+import mir::full::tokens { appendTokens, intToken, word, wordIs };
 import mir::pack::proofs {
+    knowing,
+    nameTypesOf,
+    nameTypesPart,
+    nameTypesText,
+    slotNameOf,
+    slotTypeOf,
     PackTerm,
     addAtom,
     addCall,
@@ -71,14 +90,18 @@ fn proofBuiltin(arena: List<AstNode>, method: &String, inProof: Bool) -> CopyPro
     names = [String::fromStr("list")];
     if method.eqStr("get") || method.eqStr("atSpec") || method.eqStr("set") { names.push(String::fromStr("index")); };
     if method.eqStr("set") || method.eqStr("push") { names.push(String::fromStr("x")); };
+    return builtinHead(arena, AstBuiltin::Primitive { op: primitiveOp(method) }, &names, inProof);
+};
+// The builtin b as the head of a call
+fn builtinHead(arena: List<AstNode>, b: AstBuiltin, names: &List<String>, inProof: Bool) -> CopyProof ~ {
     ps = size(arena); arena.push(AstNode::Names { value: AstNames::End });
     for i in 0..size(names) {
-        n = addName(arena, clone(get(&names, size(names) - 1 - i))); head = n.id;
+        n = addName(arena, clone(get(names, size(names) - 1 - i))); head = n.id;
         tail = ps; ps = size(n.arena);
         n.arena.push(AstNode::Names { value: AstNames::Cons { head: head, tail: tail } }); p4t0 = mem::replace(&mut n.arena, []); arena = p4t0;
     };
-    b = size(arena); arena.push(AstNode::Builtin { value: AstBuiltin::Primitive { op: primitiveOp(method) } });
-    body = size(arena); arena.push(AstNode::Body { value: AstBody::BuiltinFunct { b: b } });
+    bId = size(arena); arena.push(AstNode::Builtin { value: b });
+    body = size(arena); arena.push(AstNode::Body { value: AstBody::BuiltinFunct { b: bId } });
     ins = size(arena); arena.push(AstNode::Validations { value: AstValidations::End });
     outs = size(arena); arena.push(AstNode::Validations { value: AstValidations::End });
     exports = size(arena); arena.push(AstNode::Proofs { value: AstProofs::End });
@@ -88,24 +111,27 @@ fn proofBuiltin(arena: List<AstNode>, method: &String, inProof: Bool) -> CopyPro
     p4t2 = arena; p4t2.push(AstNode::Expression { value: AstExpression::Val { v: v } });
     return kept(p4t2, id);
 };
-fn proofRelBuiltin(arena: List<AstNode>, r: AstRel, inProof: Bool) -> CopyProof ~ {
-    names = [String::fromStr("a"), String::fromStr("b")];
-    ps = size(arena); arena.push(AstNode::Names { value: AstNames::End });
-    for i in 0..size(names) {
-        n = addName(arena, clone(get(&names, size(names) - 1 - i))); head = n.id;
-        tail = ps; ps = size(n.arena);
-        n.arena.push(AstNode::Names { value: AstNames::Cons { head: head, tail: tail } }); p4t0 = mem::replace(&mut n.arena, []); arena = p4t0;
+// Whether f is the eq of a bound whose type is an address here
+fn comparesAddresses(program: &FullProgram, cx: &CopyCx, arena: &List<AstNode>, f: Int) -> Bool ~ {
+    term = termView(arena, f);
+    if !(term is PackTerm::Atom) { return false; };
+    bound = boundCallOf((*cx.sh).defs, (*cx.sh).boundCalls, nameValue(arena, (term as PackTerm::Atom).n));
+    if bound is Option::None { return false; };
+    bv = (bound as Option::Some).value;
+    return bv.method.eqStr("eq") && copyRoleIs(program, LangItem::Eq, traitBaseOf(&bv.traitName))
+        && wordIs(unref(resolveProjParamType(program, cx, &bv.param)), 0, "addr");
+};
+// The arguments of a comparison of addresses, which is of their words (addressEquality in elaborate::expr)
+fn addressWords(arena: List<AstNode>, xs: Int, inProof: Bool) -> CopyProof ~ {
+    ids = [];
+    for x in termItems(&arena, xs) {
+        head = builtinHead(arena, AstBuiltin::Primitive { op: AstPrim::AddrToInt }, [String::fromStr("p")], inProof);
+        one = addTermList(head.arena, [x], inProof);
+        w = addCall(one.arena, head.node, one.id, inProof);
+        ids.push(w.id); arena = w.arena;
     };
-    b = size(arena); arena.push(AstNode::Builtin { value: AstBuiltin::Rel { r: r } });
-    body = size(arena); arena.push(AstNode::Body { value: AstBody::BuiltinFunct { b: b } });
-    ins = size(arena); arena.push(AstNode::Validations { value: AstValidations::End });
-    outs = size(arena); arena.push(AstNode::Validations { value: AstValidations::End });
-    exports = size(arena); arena.push(AstNode::Proofs { value: AstProofs::End });
-    v = size(arena); arena.push(AstNode::Value { value: AstValue::VFunct { ps: ps, ins: ins, outs: outs, body: body, exports: exports } });
-    id = size(arena);
-    if inProof { p4t1 = arena; p4t1.push(AstNode::Proof { value: AstProof::CTerm { v: v } }); return kept(p4t1, id); };
-    p4t2 = arena; p4t2.push(AstNode::Expression { value: AstExpression::Val { v: v } });
-    return kept(p4t2, id);
+    out = addTermList(arena, &ids, inProof);
+    return kept(out.arena, out.id);
 };
 fn rewriteName(program: &FullProgram, cx: &CopyCx, arena: List<AstNode>, id: Int, n: &String, inProof: Bool, fnRef: Bool) -> CopyProof ~ {
     bound = boundCallOf((*cx.sh).defs, (*cx.sh).boundCalls, n);
@@ -135,29 +161,11 @@ fn rewriteName(program: &FullProgram, cx: &CopyCx, arena: List<AstNode>, id: Int
         return CopyProof { needs: result.needs, dispatch: result.dispatch, ..out };
     };
     if call is CopyTarget::InlineEq {
-        out = proofRelBuiltin(arena, AstRel::Eq, inProof);
+        out = builtinHead(arena, AstBuiltin::Rel { r: AstRel::Eq }, [String::fromStr("a"), String::fromStr("b")], inProof);
         return CopyProof { needs: result.needs, dispatch: result.dispatch, ..out };
     };
     if call is CopyTarget::InlineFloatEq {
-        names = [String::fromStr("a"), String::fromStr("b")];
-        ps = size(arena); arena.push(AstNode::Names { value: AstNames::End });
-        for i in 0..size(names) {
-            nv = addName(arena, clone(get(&names, size(names) - 1 - i))); head = nv.id;
-            tail = ps; ps = size(nv.arena);
-            nv.arena.push(AstNode::Names { value: AstNames::Cons { head: head, tail: tail } }); p4t0 = mem::replace(&mut nv.arena, []); arena = p4t0;
-        };
-        b = size(arena); arena.push(AstNode::Builtin { value: AstBuiltin::Primitive { op: AstPrim::FloatEq } });
-        body = size(arena); arena.push(AstNode::Body { value: AstBody::BuiltinFunct { b: b } });
-        ins = size(arena); arena.push(AstNode::Validations { value: AstValidations::End });
-        outs = size(arena); arena.push(AstNode::Validations { value: AstValidations::End });
-        exports = size(arena); arena.push(AstNode::Proofs { value: AstProofs::End });
-        v = size(arena); arena.push(AstNode::Value { value: AstValue::VFunct { ps: ps, ins: ins, outs: outs, body: body, exports: exports } });
-        oid = size(arena);
-        out = if inProof {
-            p4t1 = arena; p4t1.push(AstNode::Proof { value: AstProof::CTerm { v: v } }); kept(p4t1, oid)
-        } else {
-            p4t2 = arena; p4t2.push(AstNode::Expression { value: AstExpression::Val { v: v } }); kept(p4t2, oid)
-        };
+        out = builtinHead(arena, AstBuiltin::Primitive { op: AstPrim::FloatEq }, [String::fromStr("a"), String::fromStr("b")], inProof);
         return CopyProof { needs: result.needs, dispatch: result.dispatch, ..out };
     };
     return CopyProof { node: id, arena: arena, needs: [], dispatch: [], error: String::fromStr("internal compiler error: ").concat(n).concatStr(" is in a proof in ").concat(&cx.copy).concatStr(", which has no proof form for the type it is copied for") };
@@ -215,6 +223,94 @@ fn rewriteVariantBuiltin(arena: List<AstNode>, id: Int, vId: Int, renames: &Hash
     r = addPayload(r.arena, AstNode::Expression { value: AstExpression::Val { v: newV } });
     return kept(r.arena, r.id);
 };
+// A type of a proof in the copy
+fn typeInCopy(program: &FullProgram, cx: &CopyCx, renames: &HashMap<String, String>, ty: &List<Token>) -> List<Token> ~ {
+    out = substituteType(ty, &cx.sizes, &cx.types);
+    if size(&program.assocTypes) > 0 { out = normalizeProjTypeWithSys(&out, &program.assocTypes, (*cx.sh).sysAlloc, 64); };
+    return renameVariantTokens(&out, renames);
+};
+// The name that a proof calls, as r has it, with the types that part of the old name says the callee has (calleeName in
+// elaborate::out)
+fn rewriteCallee(program: &FullProgram, cx: &CopyCx, renames: &HashMap<String, String>, r: CopyProof, part: Int, inProof: Bool) -> CopyProof ~ {
+    if part < 0 || !r.error.eqStr("") { return r; };
+    term = termView(&r.arena, r.node);
+    node = nodeAt(&r.arena, part);
+    if !(term is PackTerm::Atom) || !(node is AstNode::Name) || !((node as AstNode::Name).value is AstName::Part) { return r; };
+    text = ((node as AstNode::Name).value as AstName::Part).text;
+    old = nameTypesOf(&text);
+    ty = typeInCopy(program, cx, renames, &old);
+    if ty = old && nameTypesPart(&r.arena, (term as PackTerm::Atom).n) >= 0 { return r; };
+    return withTypes(r, &ty, inProof);
+};
+// What the parameters are of the function that r calls for a bound, when the type with the bound is ty: of the impl's function, or
+// of the function of the bound itself, which has those of the trait, when the name does not have them (spec is the trait then)
+fn implTypes(program: &FullProgram, cx: &CopyCx, r: &CopyProof, ty: &List<Token>, spec: &String) -> List<Token> ~ {
+    term = termView(&r.arena, r.node);
+    if !(term is PackTerm::Atom) { return []; };
+    named = nameValue(&r.arena, (term as PackTerm::Atom).n);
+    copied = [];
+    if size(&r.needs) = 1 {
+        need = &get(r.needs, 0);
+        copied = clone((*need).key.types);
+        named = clone((*need).key.function);
+    };
+    stub = named.contains(" for $Self::");
+    if stub && spec.eqStr("") { return []; };
+    i = HashMap::lookup((*cx.sh).functions, &named, 0 - 1);
+    if i < 0 || i >= size(&program.functions) { return [word(String::fromStr("tuple")), intToken(0)]; };
+    fun = get(&program.functions, i);
+    params = typeParams(&fun.header);
+    witness = Option::Some { value: clone(*ty) };
+    found = matchCallTypes(noFunction(), fun, &witness, [], Option::None, false);
+    known = [];
+    count = 0;
+    given = copied;
+    if stub {
+        given = [clone(*ty)];
+        for t in specTypes(program, cx, spec) { given.push(clone(t)); };
+    };
+    for j in 0..size(&params) {
+        p = get(&params, j);
+        t = if j < size(&given) && (stub || size(&given) = size(&params)) { clone(get(&given, j)) } else { copyLookup(&found, &p) };
+        if size(&t) > 0 { known = knowing(known, clone(p), appendTokens([word(String::fromStr("type"))], &t)); count = count +| 1; };
+    };
+    sizes = matchCallTypes(noFunction(), fun, &witness, [], Option::None, true);
+    for s in &sizes {
+        if !isRegionParamName(&s.name) && !isLifetimeParamName(&s.name) {
+            known = knowing(known, clone(s.name), appendTokens([word(String::fromStr("size"))], &s.tokens));
+            count = count +| 1;
+        };
+    };
+    return appendTokens([word(String::fromStr("tuple")), intToken(count)], &known);
+};
+fn withTypes(r: CopyProof, ty: &List<Token>, inProof: Bool) -> CopyProof ~ {
+    term = termView(&r.arena, r.node);
+    if !(term is PackTerm::Atom) { return r; };
+    named = nameValue(&r.arena, (term as PackTerm::Atom).n);
+    e = changed(r, AstNode::Name { value: AstName::End });
+    t = changed(e, AstNode::Name { value: AstName::Part { text: nameTypesText(ty), tail: e.node } });
+    f = changed(t, AstNode::Name { value: AstName::Part { text: named, tail: t.node } });
+    return changed(f, if inProof { AstNode::Proof { value: AstProof::ATerm { n: f.node } } } else { AstNode::Expression { value: AstExpression::Var { n: f.node } } });
+};
+// An address made in a proof, for the type that its slots have in the copy (slotted in elaborate::out)
+fn rewriteSlot(program: &FullProgram, cx: &CopyCx, renames: &HashMap<String, String>, arena: List<AstNode>, id: Int, vId: Int, inProof: Bool) -> CopyProof ~ {
+    node = nodeAt(&arena, vId);
+    if !(node is AstNode::Value) || !((node as AstNode::Value).value is AstValue::VFunct) { return kept(arena, id); };
+    vf = (node as AstNode::Value).value as AstValue::VFunct;
+    names = transportNames(&arena, vf.ps);
+    n = size(&names);
+    if n = 0 { return kept(arena, id); };
+    slot = slotTypeOf(&get(names, n - 1));
+    if size(&slot) = 0 { return kept(arena, id); };
+    ty = typeInCopy(program, cx, renames, &slot);
+    if ty = slot { return kept(arena, id); };
+    names.set(n - 1, slotNameOf(&ty));
+    body = nodeAt(&arena, vf.body);
+    if !(body is AstNode::Body) || !((body as AstNode::Body).value is AstBody::BuiltinFunct) { return kept(arena, id); };
+    b = nodeAt(&arena, ((body as AstNode::Body).value as AstBody::BuiltinFunct).b);
+    if !(b is AstNode::Builtin) { return kept(arena, id); };
+    return builtinHead(arena, (b as AstNode::Builtin).value, &names, inProof);
+};
 fn rewriteTermGroup(program: &FullProgram, cx: &CopyCx, renames: &HashMap<String, String>, arena: List<AstNode>, id: Int, inProof: Bool) -> CopyProof ~ {
     old = termItems(&arena, id); ids = []; needs = []; dispatch = [];
     for p in &old {
@@ -229,8 +325,18 @@ fn rewriteTermGroup(program: &FullProgram, cx: &CopyCx, renames: &HashMap<String
 fn rewriteTerm(program: &FullProgram, cx: &CopyCx, renames: &HashMap<String, String>, arena: List<AstNode>, id: Int, inProof: Bool) -> CopyProof ~ {
     term = termView(&arena, id);
     if term is PackTerm::Atom {
-        n = nameValue(&arena, (term as PackTerm::Atom).n);
-        return rewriteName(program, cx, arena, id, &n, inProof, false);
+        at = (term as PackTerm::Atom).n;
+        n = nameValue(&arena, at);
+        part = nameTypesPart(&arena, at);
+        bound = boundCallOf((*cx.sh).defs, (*cx.sh).boundCalls, &n);
+        r = rewriteName(program, cx, arena, id, &n, inProof, false);
+        if bound is Option::Some && r.node != id {
+            // (the types of a function of a bound are of the trait's parameters, which are not those of the impl it is in the copy)
+            bv = (bound as Option::Some).value;
+            types = implTypes(program, cx, &r, resolveProjParamType(program, cx, &bv.param), if part < 0 { clone(bv.traitName) } else { String::new() });
+            if size(&types) > 0 { return withTypes(r, &types, inProof); };
+        };
+        return rewriteCallee(program, cx, renames, r, part, inProof);
     };
     if term is PackTerm::Constant {
         vId = (term as PackTerm::Constant).v;
@@ -244,7 +350,9 @@ fn rewriteTerm(program: &FullProgram, cx: &CopyCx, renames: &HashMap<String, Str
                 };
             };
         };
-        return rewriteVariantBuiltin(arena, id, vId, renames, inProof);
+        typed = rewriteSlot(program, cx, renames, arena, id, vId, inProof);
+        if typed.node != id { return typed; };
+        return rewriteVariantBuiltin(typed.arena, id, vId, renames, inProof);
     };
     if term is PackTerm::Call {
         call = term as PackTerm::Call;
@@ -254,6 +362,7 @@ fn rewriteTerm(program: &FullProgram, cx: &CopyCx, renames: &HashMap<String, Str
         if !xs.error.eqStr("") { return xs; };
         needs = proofNeeds(f.needs, &xs.needs); dispatch = appendDispatch(f.dispatch, &xs.dispatch);
         if nameId = call.f && xs.node = call.xs { return CopyProof { node: id, needs: needs, dispatch: dispatch, ..xs }; };
+        if nameId != call.f && comparesAddresses(program, cx, &xs.arena, call.f) { xs = addressWords(xs.arena, xs.node, inProof); };
         r = addCall(xs.arena, nameId, xs.node, inProof);
         return CopyProof { node: r.id, needs: needs, dispatch: dispatch, arena: r.arena, error: String::new() };
     };

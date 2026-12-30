@@ -6,12 +6,16 @@ import data::ast::ast {
     AstName,
     AstNames,
     AstNode,
+    AstProof,
     AstProofs,
     AstStatements,
     AstTypes,
-    AstValidations
+    AstValidations,
+    AstValue
 };
 import data::codec::codec {
+    isLifetimeParamName,
+    isRegionParamName,
     ClosureMode,
     FloatKind,
     FnContract,
@@ -41,8 +45,16 @@ import data::codec::codec {
 };
 import data::intrinsics::intrinsics { AstPrim, AstRel, astPrimWord, astRelWord };
 
-import elaborate::builtins { primBuiltinValue, relBuiltinValue };
+import elaborate::builtins { builtinPrimOfIndex, primBuiltinValue, relBuiltinValue };
+import elaborate::core { baseNameOf };
+import elaborate::records { nameText, namesText, nodeIn };
 import elaborate::state {
+    addTyIn,
+    Ty,
+    GenericCall,
+    StrPair,
+    isSyntheticOwnerKey,
+    argAt,
     TyKind,
     St,
     allRegionsSystem,
@@ -65,6 +77,8 @@ import elaborate::state {
     isLifetime,
     floatKindOfTy
 };
+import elaborate::traitresolve { parseImplFnParts };
+import elaborate::traits { unknownIn };
 
 // A new record of the arena; st.nid is its number
 fn emit(st: &mut St, node: AstNode) -> Int writes(st) ~ {
@@ -103,6 +117,12 @@ fn emitValIn(st: &mut St, value: Int) -> Int writes(st) ~ {
 };
 fn emitVal(st: &mut St, value: Int) -> Int writes(st) ~ {
     return emitValIn(st, value);
+};
+// The variable for a function that is called, in the body of a ghost function (a define) or in a proof with its types
+fn emitCallee(st: &mut St, name: &String, sizes: &List<String>, types: &List<String>, vars: &List<Int>) -> Int writes(st) ~ {
+    if !st.inGhost && !st.ghostFns.contains(&st.current) { return emitVar(st, clone(*name)); };
+    n = calleeName(st, clone(*name), sizes, types, vars);
+    return emitIn(st, AstNode::Expression { value: AstExpression::Var { n: n } });
 };
 fn emitVar(st: &mut St, name: String) -> Int writes(st) ~ {
     n = emitNameIn(st, name);
@@ -189,6 +209,155 @@ fn emitBuiltinIndexCall(st: &mut St, index: Int, args: &List<Int>) -> Int writes
     v = builtinValueAt(st, index);
     if v < 0 { dNm = notModelledIn(st, String::fromStr("a builtin the table does not have")); return st.nid; };
     return emitBuiltinValueCall(st, v, args);
+};
+
+// The builtin at an index (Addr::null, cast, fromInt or offset: slottedPrim) in a proof, for an address or a block of type t. The address it gives is
+// one of that type, which nothing else in a proof term says, and how far a slot is depends on it. So its last parameter name is
+// `$slot` and the type of a slot as data tokens (slotTypeOf in mir::pack::proofs). Its uses may decide the type only later: then
+// slotsResolved writes it.
+fn slottedPrim(st: &St, index: Int) -> Option<AstPrim> ~ {
+    op = builtinPrimOfIndex(st, index);
+    if op is Option::None { return op; };
+    p = (op as Option::Some).value;
+    return if p is AstPrim::AddrOffset || p is AstPrim::AddrNull || p is AstPrim::AddrCast || p is AstPrim::AddrFromInt { op } else { Option::None };
+};
+fn slotted(st: &mut St, index: Int, t: Int) -> Int writes(st) ~ {
+    v = builtinValueAt(st, index);
+    n = nodeIn(&st.nodes, v);
+    if !(n is AstNode::Value) || !((n as AstNode::Value).value is AstValue::VFunct) { return v; };
+    vf = (n as AstNode::Value).value as AstValue::VFunct;
+    names = namesText(&st.nodes, vf.ps);
+    names.push("$slot".thenString(slotText(st, t, false)));
+    slot = size(&st.nodes) + 2 * size(&names) - 1;
+    ps = emitNames(st, &names);
+    st.genericCalls.push(GenericCall { caller: String::fromStr("$slot"), callee: String::new(), sizeNames: [], typeNames: [], vars: [slot, t] });
+    return emitIn(st, AstNode::Value { value: AstValue::VFunct { ps: ps, ..vf } });
+};
+// A type with () for each type in it that nothing says, which can be any, and 0 for each such size
+fn decided(st: &mut St, t: Int) -> Int writes(st) ~ {
+    if !unknownIn(st, t) { return t; };
+    x = tyAt(st, resolve(st, t));
+    unit = Ty { kind: TyKind::Tuple, name: String::new(), args: [], n: 0, flag: false, sizes: [], types: [] };
+    if x.kind = TyKind::Var || x.kind = TyKind::IfaceVar { return addTyIn(st, unit); };
+    if x.kind = TyKind::SizeVar { return addTyIn(st, Ty { kind: TyKind::SizeConst, ..unit }); };
+    args = [];
+    for a in &x.args { args.push(decided(st, a)); };
+    x.args = args;
+    return addTyIn(st, x);
+};
+// The type of a slot of an address or block of type t, or nothing when it is not known yet (or, at the end, when t is no such type)
+fn slotText(st: &mut St, t: Int, atEnd: Bool) -> String writes(st) ~ {
+    d0 = zonk(st, t);
+    d1 = normalizeTyIn(st, st.ty);
+    r = st.ty;
+    if atEnd { r = decided(st, r); };
+    k = kindOf(st, r);
+    if k = TyKind::Ref || k = TyKind::MutRef { r = resolve(st, argAt(st, r, 0)); };
+    k = kindOf(st, r);
+    if k != TyKind::Addr && k != TyKind::Block || unknownIn(st, r) { return String::new(); };
+    return typeTokenText(st, argAt(st, r, 0));
+};
+// The name of a function that a proof calls, with what the parameters of the function are in that call. The name of a generic
+// function alone would be one symbol for all of its types. vars are of the sizes and then of the types. The text is a tuple
+// of types named after the parameters (nameTypesOf in mir::pack::proofs), written by slotsResolved.
+fn calleeName(st: &mut St, name: String, sizes: &List<String>, types: &List<String>, vars: &List<Int>) -> Int writes(st) ~ {
+    names = [];
+    ids = [];
+    if size(&vars) = size(sizes) + size(types) {
+        for s in sizes { names.push(clone(s)); };
+        for t in types { names.push(clone(t)); };
+        for v in vars { ids.push(v); };
+    };
+    // (a function of a bound has the parameters of its trait too, and the type that has the bound as Self)
+    parts = parseImplFnParts(&name);
+    owner = if size(&parts) = 3 { clone(get(&parts, 0)) } else { String::new() };
+    spec = if size(&parts) = 3 { clone(get(&parts, 1)) } else { String::new() };
+    if isSyntheticOwnerKey(&owner) {
+        at = st.implArgs.lookupIndex(StrPair { a: spec.asStr(), b: owner.asStr() });
+        if at >= 0 {
+            given = clone(*st.implArgs.valueRefAt(at));
+            names.push(String::fromStr("Self"));
+            ids.push(given.ty);
+            pIdx = st.traitParams.lookupIndex(baseNameOf(&spec));
+            if pIdx >= 0 {
+                params = clone(*st.traitParams.valueRefAt(pIdx));
+                for i in 0..size(&params) { if i < size(&given.args) { names.push(clone(get(&params, i))); ids.push(get(&given.args, i)); }; };
+            };
+        };
+    };
+    real = 0;
+    for n in &names { if !isRegionParamName(n) && !isLifetimeParamName(n) { real = real +| 1; }; };
+    if real = 0 { return emitNameIn(st, name); };
+    end = emitIn(st, AstNode::Name { value: AstName::End });
+    at = emitIn(st, AstNode::Name { value: AstName::Part { text: String::fromStr("$types"), tail: end } });
+    ids.push(at);
+    st.genericCalls.push(GenericCall { caller: String::fromStr("$slot"), callee: String::fromStr("$types"), sizeNames: [], typeNames: names, vars: ids });
+    return emitIn(st, AstNode::Name { value: AstName::Part { text: name, tail: at } });
+};
+fn calleeTypesText(st: &mut St, c: &GenericCall) -> String writes(st) ~ {
+    out = String::new();
+    count = 0;
+    for at in 0..size(&c.typeNames) {
+        name = clone(get(&c.typeNames, at));
+        if !isRegionParamName(&name) && !isLifetimeParamName(&name) {
+            v = nth(&c.vars, at);
+            isSize = isSizeArgument(st, v);
+            d0 = out.pushStrView(" named ");
+            d1 = pushQuotedBytes(&mut out, "$at ".thenString(name));
+            if isSize {
+                d2 = out.pushStrView(" 1 size");
+                known = decided(st, v);
+                d3 = pushSizeTokenText(&mut out, st, known);
+            } else {
+                d4 = zonk(st, v);
+                d5 = normalizeTyIn(st, st.ty);
+                r = decided(st, st.ty);
+                d6 = out.pushStrView(" 1 type");
+                d7 = out.pushStr(typeTokenText(st, r));
+            };
+            count = count +| 1;
+        };
+    };
+    return "$types tuple ".concatString(intText(count)).concat(&out);
+};
+fn slotsResolved(st: &mut St) -> Int writes(st) ~ {
+    calls = [];
+    for c in clone(st.genericCalls) {
+        if !c.caller.eqStr("$slot") { calls.push(clone(c)); } else if c.callee.eqStr("$types") {
+            id = nth(&c.vars, size(&c.vars) - 1);
+            n = nodeIn(&st.nodes, id);
+            if n is AstNode::Name && (n as AstNode::Name).value is AstName::Part {
+                part = (n as AstNode::Name).value as AstName::Part;
+                node = AstNode::Name { value: AstName::Part { text: calleeTypesText(st, &c), tail: part.tail } };
+                if id >= 0 && id < size(&st.nodes) { st.nodes.set(id, node); };
+            };
+        } else if size(&c.vars) = 2 {
+            id = get(&c.vars, 0);
+            n = nodeIn(&st.nodes, id);
+            if n is AstNode::Name && nameText(&st.nodes, id).eqStr("$slot") {
+                text = slotText(st, get(&c.vars, 1), true);
+                // (a type that nothing decides, as in addrIdx(Addr::null()) = 0, can be any: it is ())
+                if size(&text.bytes) = 0 { text = String::fromStr(" tuple 0"); };
+                node = AstNode::Name { value: AstName::Part { text: "$slot".thenString(text), tail: id -| 1 } };
+                if id >= 0 && id < size(&st.nodes) { st.nodes.set(id, node); };
+            };
+        };
+    };
+    st.genericCalls = calls;
+    return 0;
+};
+
+// The words of two addresses that a proof compares with = (addressEquality in elaborate::expr)
+fn addressWordProofs(st: &mut St, args: &List<Int>) -> List<Int> writes(st) ~ {
+    out = [];
+    v = primBuiltinValue(st, AstPrim::AddrToInt);
+    for a in args {
+        xs = emitProofsIn(st, [a]);
+        f = emitIn(st, AstNode::Proof { value: AstProof::CTerm { v: v } });
+        w = emitIn(st, AstNode::Proof { value: AstProof::FApp { f: f, xs: xs } });
+        out.push(w);
+    };
+    return out;
 };
 
 // The data tokens of a type, which the codec reads into its type record
