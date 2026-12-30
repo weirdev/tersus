@@ -584,6 +584,15 @@ fn checkInstantiatedFieldTy(st: St, t: Int, root: Int, seen: &List<String>, dept
         st = checkRefWellFormed(st, r, 0);
         if st.status != 0 { return st; };
     };
+    sh = storageShape(&st, r);
+    if sh.ok || x.kind = TyKind::Array {
+        what = if sh.ok {
+            if sh.isList { String::fromStr("a list") } else { String::fromStr("a Box") }
+        } else { String::fromStr("an array") };
+        elem = if sh.ok { sh.elem } else { nth(&x.args, 0) };
+        st = noGhostIn(st, what, elem);
+        if st.status != 0 { return st; };
+    };
     if x.kind = TyKind::Named && size(&x.args) > 0 && !tyContainsVar(&st, r) {
         rn = rawInstanceName(&st, r);
         if indexIn(seen, &rn) < 0 {
@@ -849,6 +858,7 @@ fn ensureInstanceAtCore(st: St, t: Int, sourceUse: Bool) -> St ~ {
         };
         return st;
     };
+    provisional = declareWhileChecking(&mut st, t, &name, &g, &effArgs);
     i = 0;
     while i < size(g.params) [{ affirm i >= 0; affirm size(g.params) = size(effArgs); }] ~ {
         if i = 0 && isStorageTy(&st, t) {
@@ -856,15 +866,74 @@ fn ensureInstanceAtCore(st: St, t: Int, sourceUse: Bool) -> St ~ {
         } else {
             st = argKnown(st, get(g.params, i), get(effArgs, i), &name);
         };
-        if st.status != 0 { return st; };
+        if st.status != 0 { dU = undeclareAfterChecking(&mut st, &name, &provisional); return st; };
         i = i + 1;
     };
     st = checkGenericBounds(st, &name, &g, &effArgs);
+    dU2 = undeclareAfterChecking(&mut st, &name, &provisional);
     if st.status != 0 { return st; };
     if g.isEnum {
         return ensureEnumInstance(st, t, &x, &name, &g, &effArgs);
     };
     return ensureStructInstance(st, t, &x, &name, &g, &effArgs);
+};
+// Checking an instance's arguments can reach the instance again (Option<Box<N>> in a field of N). While
+// they are checked it is declared with its substituted fields, so that use sees them instead of declaring
+// it again without end. Returns the constructors it declared.
+fn insertProvisionalCtor(st: &mut St, ctorNames: &mut List<String>, cn: String, owner: &String, t: Int, names: List<String>, types: List<Int>, pubFlags: List<Bool>, imported: Bool) -> Int writes(st, ctorNames) ~ {
+    (*st).ctors.insert(clone(cn), CtorInfo { owner: clone(*owner), ownerTy: t, names: names, types: types, pubFlags: pubFlags, imported: imported });
+    ctorNames.push(cn);
+    return 0;
+};
+fn declareWhileChecking(st: &mut St, t: Int, name: &String, g: &Generic, effArgs: &List<Int>) -> List<String> writes(st) ~ {
+    if HashMap::contains(&(*st).types, name) { return []; };
+    let ctorNames: List<String> = [];
+    okAll = true;
+    if g.isEnum {
+        vi = 0;
+        while vi < size(g.variantNames) && okAll [{ affirm vi >= 0; }] ~ {
+            cn = replaceVariantOwner(get(&g.variantNames, vi), name);
+            if HashMap::contains(&(*st).ctors, &cn) {
+                okAll = false;
+            } else {
+                vFieldTys = if vi < size(g.variantFieldTypes) { clone(get(&g.variantFieldTypes, vi)) } else { [] };
+                (ok, fields) = instanceFieldsIn(st, &g.params, effArgs, &vFieldTys);
+                if !ok {
+                    okAll = false;
+                } else {
+                    vFieldNames = if vi < size(g.variantFieldNames) { clone(get(&g.variantFieldNames, vi)) } else { [] };
+                    pFlags = allTrueFlags(size(&vFieldNames));
+                    dI = insertProvisionalCtor(st, &mut ctorNames, cn, name, t, vFieldNames, fields, pFlags, false);
+                };
+            };
+            vi = vi + 1;
+        };
+    } else {
+        if HashMap::contains(&(*st).ctors, name) {
+            okAll = false;
+        } else {
+            (ok, fields) = instanceFieldsIn(st, &g.params, effArgs, &g.types);
+            if !ok {
+                okAll = false;
+            } else {
+                dI = insertProvisionalCtor(st, &mut ctorNames, clone(*name), name, t, clone(g.names), fields, clone(g.pubFlags), g.imported);
+            };
+        };
+    };
+    if !okAll || size(&ctorNames) = 0 {
+        for c in &ctorNames { (*st).ctors.remove(c); };
+        return [];
+    };
+    (*st).types.insert(clone(*name), clone(ctorNames));
+    if (*st).eqScopeId > 0 { (*st).scopedInsts.insertBorrowed(IntStrKey { a: (*st).eqScopeId, b: (*name).asStr() }); };
+    return ctorNames;
+};
+fn undeclareAfterChecking(st: &mut St, name: &String, ctorNames: &List<String>) -> Int writes(st) ~ {
+    if size(ctorNames) = 0 { return 0; };
+    (*st).types.remove(name);
+    for c in ctorNames { (*st).ctors.remove(c); };
+    if (*st).eqScopeId > 0 { (*st).scopedInsts.remove(IntStrKey { a: (*st).eqScopeId, b: (*name).asStr() }); };
+    return 0;
 };
 fn regionInScope(st: St, r: Int) -> St ~ {
     rr = resolve(st, r);
@@ -1582,33 +1651,77 @@ fn registerCtors(st: St, typeName: &String, ctors: &List<String>, fieldNames: &L
     return typesChanged(st);
 };
 
+// A variant of a generic enum whose instance is not declared (E<Int>::V or E::V written as a type): its
+// fields are not known, so nothing can be said of what it holds.
+fn undeclaredGenericVariantMsg(st: &St, name: &String) -> String ~ {
+    if ctorInfoRef(st, name) is Option::Some { return String::new(); };
+    parts = splitVariantName(name);
+    if size(parts) != 2 { return String::new(); };
+    owner = get(&parts, 0);
+    ownerBase = baseNameOf(&owner).toString();
+    gIdx = st.generics.lookupIndex(&ownerBase);
+    if gIdx < 0 || !(*st.generics.valueRefAt(gIdx)).isEnum { return String::new(); };
+    return catSStr(cat3S(name, " is a variant of ", &owner), ", whose fields are not known here: give it the type of the enum");
+};
 // A struct or an enum that holds itself by value would have no size (checkFinite)
-fn holdsRoot(st: &St, root: &String, t: Int) -> Bool ~ {
+fn holdsRoot(st: &St, root: &String, t: Int, seen: &mut HashSet<String>, undeclared: &mut String) -> Bool writes(seen, undeclared) ~ {
     xr = tyRef(st, t);
     if !(xr is Option::Some) { return false; };
     x = (xr as Option::Some).value;
-    if (*x).kind = TyKind::Named { return (*x).name = *root; };
-    if (*x).kind = TyKind::Variant {
-        cIdx = st.ctors.lookupIndex(&(*x).name);
-        if cIdx < 0 { return false; };
-        return (*st.ctors.valueRefAt(cIdx)).owner = *root;
+    if (*x).kind = TyKind::Named {
+        if (*x).name = *root { return true; };
+        if isStorageTy(st, t) { return false; };
+        return fieldsHoldRoot(st, root, instanceName(st, t), seen, undeclared);
     };
-    if (*x).kind = TyKind::Array { return holdsRoot(st, root, nth(&(*x).args, 0)); };
+    if (*x).kind = TyKind::Variant {
+        ciRef = ctorInfoRef(st, &(*x).name);
+        if !(ciRef is Option::Some) {
+            if size(&undeclared.bytes) = 0 {
+                msg = undeclaredGenericVariantMsg(st, &(*x).name);
+                if size(&msg.bytes) > 0 { d = undeclared.pushStr(&msg); };
+            };
+            return false;
+        };
+        owner = &(*(ciRef as Option::Some).value).owner;
+        if baseNameOf(owner).toString() = *root { return true; };
+        return fieldsHoldRoot(st, root, clone(*owner), seen, undeclared);
+    };
+    if (*x).kind = TyKind::Array || (*x).kind = TyKind::Uninit { return holdsRoot(st, root, nth(&(*x).args, 0), seen, undeclared); };
     if (*x).kind = TyKind::Tuple {
-        for i in 0..size(&(*x).args) { if holdsRoot(st, root, nth(&(*x).args, i)) { return true; }; };
+        for i in 0..size(&(*x).args) { if holdsRoot(st, root, nth(&(*x).args, i), seen, undeclared) { return true; }; };
         return false;
+    };
+    return false;
+};
+fn fieldsHoldRoot(st: &St, root: &String, name: String, seen: &mut HashSet<String>, undeclared: &mut String) -> Bool writes(seen, undeclared) ~ {
+    if seen.contains(&name) { return false; };
+    ctorsRef = typeCtorsRef(st, &name);
+    seen.insert(name);
+    if !(ctorsRef is Option::Some) { return false; };
+    ctors = (ctorsRef as Option::Some).value;
+    for c in ctors {
+        ciRef = ctorInfoRef(st, c);
+        if ciRef is Option::Some {
+            ci = (ciRef as Option::Some).value;
+            for ft in &(*ci).types {
+                if holdsRoot(st, root, ft, seen, undeclared) { return true; };
+            };
+        };
     };
     return false;
 };
 fn checkFinite(st: St, root: &String, variants: &List<List<Int>>) -> St ~ {
     if st.status != 0 { return st; };
+    let seen: HashSet<String> = HashSet::new();
+    undeclared = String::new();
     for fields in variants {
         for t in fields {
-            if holdsRoot(st, root, t) {
+            if holdsRoot(&st, root, t, &mut seen, &mut undeclared) {
                 return typeErrorSStr(st, cat3S(root, " holds itself, so it would have no size: hold the recursion in a Box, as in Box<", root), ">");
             };
         };
     };
+    if size(&undeclared.bytes) > 0 { return typeError(st, undeclared); };
     return st;
 };
 fn hasFunction(st: &St, t: Int) -> Bool ~ {
@@ -2118,6 +2231,12 @@ fn ghostGo(st: St, t0: Int) -> St ~ {
         },
         TyKind::Variant => {
             if indexIn(&st.seen, &x.name) >= 0 { st.ok = false; return st; };
+            uMsg = undeclaredGenericVariantMsg(&st, &x.name);
+            if size(&uMsg.bytes) > 0 {
+                st = typeError(st, uMsg);
+                st.ok = false;
+                return st;
+            };
             st.seen.push(clone(x.name));
             cIdx = st.ctors.lookupIndex(&x.name);
             if cIdx >= 0 {
@@ -2538,7 +2657,10 @@ fn arrayOk(st: St, t: Int) -> St ~ {
     if sz.kind = TyKind::SizeConst {
         if sz.n < 0 { return typeErrorStrS(st, "the size of an array cannot be negative, got ", intText(sz.n)); };
         if !arrayElement(st, e) { return fail(st, notAnElement(st, e)); };
-        st = typeWords(st, t);
+        let sizing: HashSet<String> = HashSet::new();
+        noHolder = String::new();
+        st = typeWords(st, t, &mut sizing, &noHolder);
+        if st.status != 0 { return st; };
         words = clone(st.big);
         limit = bigOf(8192);
         if bigLess(&limit, &words) {
@@ -2560,7 +2682,8 @@ fn literalOk(st: St, e0: Int) -> St ~ {
 
 // The 8-byte words a value of the type takes where it is held (typeWords), counted without bound as Haskell's
 // Integer does: st.big, base-10000 digits from the lowest
-fn typeWords(st: St, t0: Int) -> St ~ {
+// `sizing` holds the instances being sized, and `holder` the one whose fields are, to name a value cycle.
+fn typeWords(st: St, t0: Int, sizing: &mut HashSet<String>, holder: &String) -> St writes(sizing) ~ {
     if st.status != 0 { stu12 = bigOf(1); st.big = stu12; return st; };
     dP4v17 = zonk(&mut st, t0);
     t = st.ty;
@@ -2568,7 +2691,7 @@ fn typeWords(st: St, t0: Int) -> St ~ {
     if x.kind = TyKind::Array {
         sz = tyAt(st, resolve(st, nth(&x.args, 1)));
         if sz.kind = TyKind::SizeConst {
-            st = typeWords(st, nth(&x.args, 0));
+            st = typeWords(st, nth(&x.args, 0), sizing, holder);
             count = bigOf(sz.n);
             product = bigMul(&count, &st.big);
             st.big = product;
@@ -2580,7 +2703,7 @@ fn typeWords(st: St, t0: Int) -> St ~ {
     if x.kind = TyKind::Tuple {
         total = bigOf(0);
         for a in x.args {
-            st = typeWords(st, a);
+            st = typeWords(st, a, sizing, holder);
             total = bigAdd(&total, &st.big);
         };
         st.big = total;
@@ -2588,17 +2711,25 @@ fn typeWords(st: St, t0: Int) -> St ~ {
     };
     if x.kind = TyKind::Named {
         st = ensureInstance(st, t);
-        return wordsOfType(st, instanceName(st, t));
+        n = instanceName(st, t);
+        if sizing.contains(&n) {
+            stu13 = bigOf(1); st.big = stu13;
+            return typeErrorSStr(st, cat3S(holder, " holds itself, so it would have no size: hold the recursion in a Box, as in Box<", holder), ">");
+        };
+        sizing.insertBorrowed(&n);
+        st = wordsOfType(st, clone(n), sizing, &x.name);
+        sizing.remove(&n);
+        return st;
     };
     if x.kind = TyKind::Variant {
         cIdx = st.ctors.lookupIndex(&x.name);
         if cIdx >= 0 {
             ci = st.ctors.valueRefAt(cIdx);
             ownTy = (*ci).ownerTy;
-            if ownTy >= 0 { return typeWords(st, ownTy); };
+            if ownTy >= 0 { return typeWords(st, ownTy, sizing, holder); };
             ownName = clone((*ci).owner);
             st = namedTy(st, ownName, []);
-            return typeWords(st, st.ty);
+            return typeWords(st, st.ty, sizing, holder);
         };
         stu15 = bigOf(1); st.big = stu15;
         return st;
@@ -2606,7 +2737,7 @@ fn typeWords(st: St, t0: Int) -> St ~ {
     stu16 = bigOf(1); st.big = stu16;
     return st;
 };
-fn wordsOfType(st: St, name: String) -> St ~ {
+fn wordsOfType(st: St, name: String, sizing: &mut HashSet<String>, holder: &String) -> St writes(sizing) ~ {
     tIdx = st.types.lookupIndex(&name);
     if tIdx < 0 { stu17 = bigOf(1); st.big = stu17; return st; };
     ctors = clone(*st.types.valueRefAt(tIdx));
@@ -2616,7 +2747,7 @@ fn wordsOfType(st: St, name: String) -> St ~ {
             fts = clone((*st.ctors.valueRefAt(cIdx)).types);
             total = bigOf(0);
             for ft in &fts {
-                st = typeWords(st, ft);
+                st = typeWords(st, ft, sizing, holder);
                 total = bigAdd(&total, &st.big);
             };
             st.big = total;
@@ -2630,7 +2761,7 @@ fn wordsOfType(st: St, name: String) -> St ~ {
         if cIdx >= 0 {
             fts = clone((*st.ctors.valueRefAt(cIdx)).types);
             for ft in &fts {
-                st = typeWords(st, ft);
+                st = typeWords(st, ft, sizing, holder);
                 width = bigAdd(&width, &st.big);
             };
         };
