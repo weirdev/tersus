@@ -2,10 +2,23 @@ import std::core::types { Option };
 import std::map::map { HashMap };
 import std::set::set { HashSet };
 
-import data::ast::ast { AstNode, AstRel, AstValidation };
+import data::ast::ast {
+    AstExpression,
+    AstExpressions,
+    AstNode,
+    AstProof,
+    AstProofs,
+    AstRel,
+    AstRule,
+    AstStatement,
+    AstValidation,
+    AstValidations
+};
 import data::codec::codec { Token };
+import data::defs::defs { ModelKind, defKindIsFn, defKindIsType, modelKindFromWord };
 import data::intrinsics::intrinsics { AstPrim };
 import data::meta::meta { FnKind, mirModelAttr };
+import data::reader::reader { nameValue };
 
 import mir::analysis::fninfo {
     FnInfo,
@@ -14,10 +27,12 @@ import mir::analysis::fninfo {
     fnTableIndex,
     fnTableIndexStr,
     isBoxDerefFn,
+    isFnConstTokens,
     isSliceCloneFn,
     isModelBoxName,
     isModelSequenceName,
-    isModelSliceName
+    isModelSliceName,
+    sourceSuffix
 };
 import mir::analysis::types {
     FieldSpec,
@@ -45,11 +60,14 @@ import mir::encode::proofbuilders {
     mkRel,
     mkTupleIndex
 };
+import mir::encode::variants { narrowedValueParam };
 import mir::encode::wire { SplitPayload, splitValidationAt, validatorSymbol };
-import mir::full::full { FullProgram };
-import mir::full::records { splitNodeRef };
+import mir::full::full { FullFunction, FullProgram };
+import mir::full::records { envEnd, nodeRef, splitNodeRef, statementRef };
+import mir::full::records { EnvEntry, envEntries };
 import mir::full::tokens {
     genericParamsEnd,
+    integerAt,
     isSharedRefAt,
     numberAt,
     sliceTokens,
@@ -75,8 +93,12 @@ struct ModelClausesResult { pub ok: Bool, pub extra: List<AstNode>, pub clauses:
 struct ModelInvsResult { pub extra: List<AstNode>, pub invariants: HashMap<String, List<Int>> };
 struct ModelTypeElem { pub ok: Bool, pub base: String, pub elem: List<Token> };
 struct ModelClausesAcc { pub extra: List<AstNode>, pub clauses: List<Int> };
-fn modelOk() -> ModelCheckResult ~ { return ModelCheckResult { ok: true, error: String::new() }; };
-fn modelErr(msg: String) -> ModelCheckResult ~ { return ModelCheckResult { ok: false, error: msg }; };
+fn modelOk() -> ModelCheckResult [{}] [{ affirm return.ok === true; }] {
+    return ModelCheckResult { ok: true, error: String::new() };
+};
+fn modelErr(msg: String) -> ModelCheckResult [{}] [{ affirm return.ok === false; }] {
+    return ModelCheckResult { ok: false, error: msg };
+};
 fn tokensEqual(a: &List<Token>, b: &List<Token>) -> Bool ~ {
     n = size(a);
     if n != size(b) { return false; };
@@ -87,15 +109,210 @@ fn tokensEqual(a: &List<Token>, b: &List<Token>) -> Bool ~ {
     };
     return true;
 };
-fn isKnownFnModelTag(m: &String) -> Bool ~ {
-    return m.eqStr("seqNew") || m.eqStr("seqWithCapacity") || m.eqStr("seqLen")
-        || m.eqStr("seqGetRef") || m.eqStr("seqFirstRef") || m.eqStr("seqLastRef")
-        || m.eqStr("seqGet") || m.eqStr("seqFirst") || m.eqStr("seqLast")
-        || m.eqStr("seqPush") || m.eqStr("seqPop")
-        || m.eqStr("seqSet") || m.eqStr("seqReplace") || m.eqStr("seqSwapRemove") || m.eqStr("seqPushMut")
-        || m.eqStr("seqSetMut") || m.eqStr("seqPopMut") || m.eqStr("seqExtend")
-        || m.eqStr("seqSliceCopy") || m.eqStr("boxNew") || m.eqStr("boxUnbox")
-        || m.eqStr("boxDeref") || m.eqStr("sliceFromSeq") || m.eqStr("sliceClone") || m.eqStr("sliceSub") || m.eqStr("sliceGet") || m.eqStr("sliceGetRef") || m.eqStr("physicalBridge");
+
+fn isSupportedFnModelKind(k: ModelKind) -> Bool
+    [{}]
+    [{
+        affirm k is ModelKind::Sequence => return === false;
+        affirm k is ModelKind::Box => return === false;
+        affirm k is ModelKind::Slice => return === false;
+        affirm k is ModelKind::SliceWrite => return === false;
+        affirm k is ModelKind::PhysicalBridge => return === true;
+        affirm !(k is ModelKind::Sequence)
+            => !(k is ModelKind::Box)
+            => !(k is ModelKind::Slice)
+            => !(k is ModelKind::SliceWrite)
+            => return === true;
+    }]
+{
+    match k {
+        ModelKind::Sequence | ModelKind::Box | ModelKind::Slice | ModelKind::SliceWrite => { return false; },
+        _ => { return true; },
+    };
+};
+
+fn parseModelFnKind(m: &String) -> Option<ModelKind>
+    [{}]
+    [{
+        affirm size(m.bytes) = 0 => return is Option::None;
+        affirm return is Option::Some
+            => isSupportedFnModelKind((return as Option::Some).value) === true;
+    }]
+{
+    if size(&m.bytes) = 0 { return Option::None; };
+    mk = modelKindFromWord(m);
+    if mk is Option::Some {
+        if isSupportedFnModelKind((mk as Option::Some).value) { return mk; };
+    };
+    return Option::None;
+};
+
+fn modelKindIsMutOp(k: ModelKind) -> Bool
+    [{}]
+    [{
+        affirm k is ModelKind::SeqPushMut => return === true;
+        affirm k is ModelKind::SeqSetMut => return === true;
+        affirm k is ModelKind::SeqPopMut => return === true;
+        affirm k is ModelKind::PhysicalBridge => return === false;
+        affirm k is ModelKind::Sequence => return === false;
+        affirm k is ModelKind::Box => return === false;
+        affirm k is ModelKind::Slice => return === false;
+        affirm k is ModelKind::SliceWrite => return === false;
+    }]
+{
+    match k {
+        ModelKind::SeqPushMut | ModelKind::SeqSetMut | ModelKind::SeqPopMut => { return true; },
+        _ => { return false; },
+    };
+};
+
+fn modelKindNeedsFrom0(k: ModelKind) -> Bool
+    [{}]
+    [{
+        affirm k is ModelKind::BoxDeref => return === true;
+        affirm k is ModelKind::SeqGetRef => return === true;
+        affirm k is ModelKind::SeqFirstRef => return === true;
+        affirm k is ModelKind::SeqLastRef => return === true;
+        affirm k is ModelKind::SliceGetRef => return === true;
+        affirm k is ModelKind::PhysicalBridge => return === false;
+        affirm k is ModelKind::Sequence => return === false;
+        affirm k is ModelKind::Box => return === false;
+        affirm k is ModelKind::Slice => return === false;
+        affirm k is ModelKind::SliceWrite => return === false;
+    }]
+{
+    match k {
+        ModelKind::BoxDeref | ModelKind::SeqGetRef | ModelKind::SeqFirstRef | ModelKind::SeqLastRef | ModelKind::SliceGetRef => { return true; },
+        _ => { return false; },
+    };
+};
+
+fn modelKindArity(k: ModelKind) -> Int
+    [{}]
+    [{
+        affirm isSupportedFnModelKind(k) === false => return = -1;
+        affirm k is ModelKind::PhysicalBridge => return = -2;
+        affirm isSupportedFnModelKind(k) === true
+            => !(k is ModelKind::PhysicalBridge)
+            => return >= 0;
+        affirm return >= -2;
+        affirm return <= 3;
+    }]
+{
+    if k is ModelKind::PhysicalBridge { return -2; };
+    if !isSupportedFnModelKind(k) { return -1; };
+    match k {
+        ModelKind::Sequence | ModelKind::Box | ModelKind::Slice | ModelKind::SliceWrite => { return -1; },
+        ModelKind::PhysicalBridge => { return -2; },
+        ModelKind::SeqNew => { return 0; },
+        ModelKind::SeqWithCapacity | ModelKind::SeqLen | ModelKind::SeqFirstRef | ModelKind::SeqLastRef
+            | ModelKind::SeqFirst | ModelKind::SeqLast | ModelKind::SeqPop | ModelKind::SeqPopMut
+            | ModelKind::BoxNew | ModelKind::BoxUnbox | ModelKind::BoxDeref
+            | ModelKind::SliceFromSeq | ModelKind::SliceClone => { return 1; },
+        ModelKind::SeqGetRef | ModelKind::SeqGet | ModelKind::SliceGet | ModelKind::SliceGetRef
+            | ModelKind::SeqPush | ModelKind::SeqSwapRemove | ModelKind::SeqPushMut | ModelKind::SeqExtend => { return 2; },
+        ModelKind::SeqSet | ModelKind::SeqReplace | ModelKind::SeqSetMut
+            | ModelKind::SeqSliceCopy | ModelKind::SliceSub => { return 3; },
+    };
+};
+
+fn modelKindPreCount(k: ModelKind) -> Int
+    [{}]
+    [{
+        affirm isSupportedFnModelKind(k) === false => return = -1;
+        affirm k is ModelKind::PhysicalBridge => return = -1;
+        affirm isSupportedFnModelKind(k) === true
+            => !(k is ModelKind::PhysicalBridge)
+            => return >= 0;
+        affirm return >= -1;
+        affirm return <= 3;
+    }]
+{
+    if !isSupportedFnModelKind(k) { return -1; };
+    match k {
+        ModelKind::Sequence | ModelKind::Box | ModelKind::Slice | ModelKind::SliceWrite | ModelKind::PhysicalBridge => { return -1; },
+        ModelKind::BoxNew | ModelKind::BoxUnbox | ModelKind::BoxDeref
+            | ModelKind::SeqNew | ModelKind::SeqLen | ModelKind::SeqPush | ModelKind::SeqPushMut
+            | ModelKind::SliceFromSeq | ModelKind::SliceClone => { return 0; },
+        ModelKind::SeqWithCapacity | ModelKind::SeqFirstRef | ModelKind::SeqLastRef
+            | ModelKind::SeqFirst | ModelKind::SeqLast | ModelKind::SeqPop | ModelKind::SeqPopMut
+            | ModelKind::SeqExtend => { return 1; },
+        ModelKind::SeqGetRef | ModelKind::SeqGet | ModelKind::SeqSet | ModelKind::SeqReplace
+            | ModelKind::SeqSwapRemove | ModelKind::SeqSetMut | ModelKind::SliceGet | ModelKind::SliceGetRef => { return 2; },
+        ModelKind::SeqSliceCopy | ModelKind::SliceSub => { return 3; },
+    };
+};
+
+fn modelKindPostCount(k: ModelKind) -> Int
+    [{}]
+    [{
+        affirm isSupportedFnModelKind(k) === false => return = -1;
+        affirm k is ModelKind::PhysicalBridge => return = -1;
+        affirm isSupportedFnModelKind(k) === true
+            => !(k is ModelKind::PhysicalBridge)
+            => return >= 1;
+        affirm return >= -1;
+        affirm return <= 4;
+    }]
+{
+    if !isSupportedFnModelKind(k) { return -1; };
+    match k {
+        ModelKind::Sequence | ModelKind::Box | ModelKind::Slice | ModelKind::SliceWrite | ModelKind::PhysicalBridge => { return -1; },
+        ModelKind::SeqNew | ModelKind::SeqWithCapacity | ModelKind::BoxNew | ModelKind::BoxUnbox
+            | ModelKind::BoxDeref | ModelKind::SeqLen | ModelKind::SeqFirstRef | ModelKind::SeqFirst
+            | ModelKind::SeqLastRef | ModelKind::SeqLast | ModelKind::SliceGet | ModelKind::SliceGetRef
+            | ModelKind::SeqGetRef | ModelKind::SeqGet => { return 1; },
+        ModelKind::SliceFromSeq | ModelKind::SliceClone | ModelKind::SeqPop
+            | ModelKind::SliceSub | ModelKind::SeqSliceCopy => { return 2; },
+        ModelKind::SeqPopMut | ModelKind::SeqPush | ModelKind::SeqExtend | ModelKind::SeqSet => { return 3; },
+        ModelKind::SeqPushMut | ModelKind::SeqSwapRemove | ModelKind::SeqReplace | ModelKind::SeqSetMut => { return 4; },
+    };
+};
+
+fn optModelKindPreCount(mk: Option<ModelKind>) -> Int
+    [{}]
+    [{
+        affirm mk is Option::None => return = -1;
+        affirm mk is Option::Some => return = modelKindPreCount((mk as Option::Some).value);
+    }]
+{
+    if mk is Option::Some { return modelKindPreCount((mk as Option::Some).value); };
+    return -1;
+};
+
+fn optModelKindPostCount(mk: Option<ModelKind>) -> Int
+    [{}]
+    [{
+        affirm mk is Option::None => return = -1;
+        affirm mk is Option::Some => return = modelKindPostCount((mk as Option::Some).value);
+    }]
+{
+    if mk is Option::Some { return modelKindPostCount((mk as Option::Some).value); };
+    return -1;
+};
+
+fn isKnownFnModelTag(m: &String) -> Bool
+    [{}]
+    [{ affirm return === (parseModelFnKind(m) is Option::Some); }]
+{
+    return parseModelFnKind(m) is Option::Some;
+};
+
+ghost fn lemmaModelKindDispatchComplete(k: ModelKind) -> Int
+    [{ affirm isSupportedFnModelKind(k) === true; affirm !(k is ModelKind::PhysicalBridge); }]
+    [{
+        affirm modelKindArity(k) >= 0;
+        affirm modelKindPreCount(k) >= 0;
+        affirm modelKindPostCount(k) >= 1;
+    }]
+{
+    a = modelKindArity(k);
+    pre = modelKindPreCount(k);
+    post = modelKindPostCount(k);
+    affirm a >= 0;
+    affirm pre >= 0;
+    affirm post >= 1;
+    return 0;
 };
 fn effectiveModelTag(storage: &StorageInfo, checkToImpl: &HashMap<String, String>, fnInfo: &FnInfo) -> String ~ {
     m = mirModelAttr(&fnInfo.meta.attrs);
@@ -243,7 +460,30 @@ fn firstGenericTypeParam(ts: &List<Token>) -> Option<String> ~ {
     };
     return Option::None;
 };
-fn checkModelStructFields(name: &String, isSeq: Bool, fields: &List<FieldSpec>, hasTp: Bool, tp: &String) -> ModelCheckResult ~ {
+fn checkModelStructFields(name: &String, isSeq: Bool, fields: &List<FieldSpec>, hasTp: Bool, tp: &String) -> ModelCheckResult
+    [{}]
+    [{
+        affirm return.ok === true => isSeq === true => size(fields) = 4;
+        affirm return.ok === true
+            => isSeq === true
+            => String::eqStr(get(fields, 0).name, "addr") === true;
+        affirm return.ok === true
+            => isSeq === true
+            => String::eqStr(get(fields, 1).name, "len") === true;
+        affirm return.ok === true
+            => isSeq === true
+            => String::eqStr(get(fields, 2).name, "cap") === true;
+        affirm return.ok === true
+            => isSeq === true
+            => String::eqStr(get(fields, 3).name, "blk") === true;
+        affirm return.ok === true => isSeq === false => size(fields) = 2;
+        affirm return.ok === true
+            => isSeq === false
+            => String::eqStr(get(fields, 0).name, "addr") === true;
+        affirm return.ok === true
+            => isSeq === false
+            => String::eqStr(get(fields, 1).name, "blk") === true;
+    }] ~ {
     if isSeq {
         if size(fields) != 4 {
             return modelErr("@model(sequence) struct ".concatString(name).concatStr(" must have exact fields (addr, len, cap, blk)"));
@@ -334,64 +574,412 @@ fn refBlockElemOf(ty: &List<Token>) -> Option<List<Token>> ~ {
     };
     return Option::None;
 };
+fn checkModelSliceFields(name: &String, fields: &List<FieldSpec>, hasTp: Bool, tp: &String) -> ModelCheckResult
+    [{}]
+    [{
+        affirm return.ok === true => size(fields) = 3;
+        affirm return.ok === true => String::eqStr(get(fields, 0).name, "addr") === true;
+        affirm return.ok === true => String::eqStr(get(fields, 1).name, "len") === true;
+        affirm return.ok === true => String::eqStr(get(fields, 2).name, "blk") === true;
+    }] ~ {
+    if size(fields) != 3 { return modelErr("@model(slice) struct ".concatString(name).concatStr(" must have exact fields (addr, len, blk)")); };
+    f0 = get(fields, 0); f1 = get(fields, 1); f2 = get(fields, 2);
+    if !f0.name.eqStr("addr") || !wordIs(&f0.ty, 0, "addr") || size(&f0.ty) <= 1 { return modelErr(String::fromStr("@model(slice) field 0 must be addr: Addr<T>")); };
+    if !f1.name.eqStr("len") || !isIntType(&f1.ty) { return modelErr(String::fromStr("@model(slice) field 1 must be len: Int")); };
+    be = refBlockElemOf(&f2.ty);
+    if !f2.name.eqStr("blk") || be is Option::None { return modelErr(String::fromStr("@model(slice) field 2 must be blk: &Block<T>")); };
+    elemTy = sliceTokens(&f0.ty, 1, size(&f0.ty));
+    if hasTp {
+        if !(wordIs(&elemTy, 0, "param") && textStrAt(&elemTy, 1).sameString(tp)) {
+            return modelErr("@model(slice) struct ".concatString(name).concatStr(" addr element type must match first type parameter"));
+        };
+    };
+    blkVal = (be as Option::Some).value;
+    if !tokensEqual(&elemTy, &blkVal) { return modelErr(String::fromStr("@model(slice) blk element type must match addr")); };
+    return modelOk();
+};
 fn validateModelSliceStruct(prog: &FullProgram, name: &String) -> ModelCheckResult ~ {
     for rec in &prog.generics {
         if rec.name = name && (wordIs(&rec.tokens, 0, "generic") || wordIs(&rec.tokens, 0, "genericstruct")) {
             fStart = genericParamsEnd(&rec.tokens, 2);
             if fStart < 0 { return modelErr("@model(slice) struct ".concatString(name).concatStr(" has malformed generic parameters")); };
             pf = parseFieldList(&rec.tokens, fStart);
-            if size(&pf.fields) != 3 { return modelErr("@model(slice) struct ".concatString(name).concatStr(" must have exact fields (addr, len, blk)")); };
-            f0 = get(&pf.fields, 0); f1 = get(&pf.fields, 1); f2 = get(&pf.fields, 2);
-            if !f0.name.eqStr("addr") || !wordIs(&f0.ty, 0, "addr") || size(&f0.ty) <= 1 { return modelErr(String::fromStr("@model(slice) field 0 must be addr: Addr<T>")); };
-            if !f1.name.eqStr("len") || !isIntType(&f1.ty) { return modelErr(String::fromStr("@model(slice) field 1 must be len: Int")); };
-            be = refBlockElemOf(&f2.ty);
-            if !f2.name.eqStr("blk") || be is Option::None { return modelErr(String::fromStr("@model(slice) field 2 must be blk: &Block<T>")); };
-            elemTy = sliceTokens(&f0.ty, 1, size(&f0.ty));
             tpOpt = firstGenericTypeParam(&rec.tokens);
-            if tpOpt is Option::Some {
-                tp = (tpOpt as Option::Some).value;
-                if !(wordIs(&elemTy, 0, "param") && textStrAt(&elemTy, 1).sameString(&tp)) {
-                    return modelErr("@model(slice) struct ".concatString(name).concatStr(" addr element type must match first type parameter"));
-                };
-            };
-            blkVal = (be as Option::Some).value;
-            if !tokensEqual(&elemTy, &blkVal) { return modelErr(String::fromStr("@model(slice) blk element type must match addr")); };
-            return modelOk();
+            hasTp = tpOpt is Option::Some;
+            tp = if hasTp { (tpOpt as Option::Some).value } else { String::new() };
+            return checkModelSliceFields(name, &pf.fields, hasTp, &tp);
         };
     };
     return modelErr("@model(slice) struct ".concatString(name).concatStr(" has no generic struct declaration"));
 };
-fn clausesContainAssume(arena: &List<AstNode>, root: Int) -> Bool ~ {
+struct ProofRuleCheck { pub name: String, pub ins: Int, pub body: Int, pub outs: Int };
+impl Clone for ProofRuleCheck { };
+struct UnverifiedEscapes { pub rules: HashSet<String>, pub fns: HashSet<String> };
+
+fn collectRulesInFn(arena: &List<AstNode>, fnValue: &FullFunction, unverifiedRules: &mut HashSet<String>, proofRules: &mut List<ProofRuleCheck>) -> Int ~ {
+    for blk in &fnValue.blocks {
+        for row in &blk.lines {
+            if wordIs(row, 0, "ghost") && (wordIs(row, 1, "axiom") || wordIs(row, 1, "proof")) {
+                isProof = wordIs(row, 1, "proof");
+                pos = envEnd(row, 2);
+                payload = integerAt(row, pos);
+                if pos >= 0 && pos < size(row) && pos + 1 = size(row) && payload is Option::Some {
+                    stOpt = statementRef(arena, (payload as Option::Some).value);
+                    if stOpt is Option::Some {
+                        decl = (stOpt as Option::Some).value;
+                        if !isProof && (*decl) is AstStatement::AxiomDef {
+                            nm = nameValue(arena, ((*decl) as AstStatement::AxiomDef).n);
+                            (*unverifiedRules).insert(nm);
+                        } else if isProof && (*decl) is AstStatement::ProofDef {
+                            pd = (*decl) as AstStatement::ProofDef;
+                            (*proofRules).push(ProofRuleCheck { name: nameValue(arena, pd.n), ins: pd.ins, body: pd.body, outs: pd.outs });
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return 0;
+};
+
+fn astSubtreeCallsBadFn(arena: &List<AstNode>, badFns: &HashSet<String>, rootId: Int) -> Bool ~ {
+    if badFns.size() = 0 || rootId < 0 || rootId >= size(arena) { return false; };
+    nArena = size(arena);
+    let visited: HashSet<Int> = HashSet::new();
+    work = [rootId];
+    fuel = nArena * 4 + 1;
+    while size(&work) > 0 && fuel > 0
+        [{ affirm fuel >= 0; affirm nArena = size(arena); }]
+        shrinks fuel
+    {
+        id = get(&work, size(&work) - 1);
+        work.pop();
+        fuel = fuel - 1;
+        if id >= 0 && id < nArena && visited.insert(id) {
+            nd = &get(*arena, id);
+            if (*nd) is AstNode::Proof {
+                pv = &(((*nd) as AstNode::Proof).value);
+                if (*pv) is AstProof::FApp {
+                    fa = (*pv) as AstProof::FApp;
+                    if fa.f >= 0 && fa.f < nArena {
+                        fnNd = &get(*arena, fa.f);
+                        if (*fnNd) is AstNode::Proof {
+                            fpv = &(((*fnNd) as AstNode::Proof).value);
+                            if (*fpv) is AstProof::ATerm {
+                                fnNm = nameValue(arena, ((*fpv) as AstProof::ATerm).n);
+                                if badFns.contains(&fnNm) { return true; };
+                            };
+                        };
+                    };
+                    work.push(fa.f);
+                    work.push(fa.xs);
+                } else if (*pv) is AstProof::Forall {
+                    fo = (*pv) as AstProof::Forall;
+                    work.push(fo.gs);
+                    work.push(fo.b);
+                } else if (*pv) is AstProof::Implies {
+                    im = (*pv) as AstProof::Implies;
+                    work.push(im.lhs);
+                    work.push(im.rhs);
+                } else if (*pv) is AstProof::TupleIndex {
+                    work.push(((*pv) as AstProof::TupleIndex).target);
+                };
+            } else if (*nd) is AstNode::Proofs {
+                psv = &(((*nd) as AstNode::Proofs).value);
+                if (*psv) is AstProofs::Cons {
+                    pc = (*psv) as AstProofs::Cons;
+                    work.push(pc.head);
+                    work.push(pc.tail);
+                };
+            } else if (*nd) is AstNode::Expression {
+                ev = &(((*nd) as AstNode::Expression).value);
+                if (*ev) is AstExpression::F {
+                    ef = (*ev) as AstExpression::F;
+                    if ef.f >= 0 && ef.f < nArena {
+                        fnNd = &get(*arena, ef.f);
+                        if (*fnNd) is AstNode::Expression {
+                            fev = &(((*fnNd) as AstNode::Expression).value);
+                            if (*fev) is AstExpression::Var {
+                                fnNm = nameValue(arena, ((*fev) as AstExpression::Var).n);
+                                if badFns.contains(&fnNm) { return true; };
+                            };
+                        };
+                    };
+                    work.push(ef.f);
+                    work.push(ef.xs);
+                } else if (*ev) is AstExpression::MethodCall {
+                    mc = (*ev) as AstExpression::MethodCall;
+                    mnm = nameValue(arena, mc.method);
+                    if badFns.contains(&mnm) { return true; };
+                    work.push(mc.target);
+                    work.push(mc.args);
+                } else if (*ev) is AstExpression::TupleLit {
+                    work.push(((*ev) as AstExpression::TupleLit).xs);
+                } else if (*ev) is AstExpression::TupleIndex {
+                    work.push(((*ev) as AstExpression::TupleIndex).target);
+                } else if (*ev) is AstExpression::IfExpr {
+                    ie = (*ev) as AstExpression::IfExpr;
+                    work.push(ie.c);
+                    work.push(ie.a);
+                    work.push(ie.b);
+                } else if (*ev) is AstExpression::Ascribed {
+                    work.push(((*ev) as AstExpression::Ascribed).e);
+                } else if (*ev) is AstExpression::Rebind {
+                    work.push(((*ev) as AstExpression::Rebind).e);
+                } else if (*ev) is AstExpression::BlockExpr {
+                    be = (*ev) as AstExpression::BlockExpr;
+                    work.push(be.xs);
+                    work.push(be.e);
+                };
+            } else if (*nd) is AstNode::Expressions {
+                esv = &(((*nd) as AstNode::Expressions).value);
+                if (*esv) is AstExpressions::Cons {
+                    ec = (*esv) as AstExpressions::Cons;
+                    work.push(ec.head);
+                    work.push(ec.tail);
+                };
+            };
+        };
+    };
+    return size(&work) > 0;
+};
+
+fn validationNodeIsUnverified(arena: &List<AstNode>, unverifiedRules: &HashSet<String>, badFns: &HashSet<String>, vid: Int) -> Bool ~ {
+    if vid < 0 || vid >= size(arena) { return false; };
+    let emptyExtra: List<AstNode> = [];
+    node = splitNodeRef(arena, &emptyExtra, vid);
+    if !((*node) is AstNode::Validation) { return false; };
+    val = &(((*node) as AstNode::Validation).value);
+    if (*val) is AstValidation::Assume { return true; };
+    if (*val) is AstValidation::Rewrite {
+        rn = nodeRef(arena, ((*val) as AstValidation::Rewrite).r);
+        if rn is Option::Some {
+            rnode = (rn as Option::Some).value;
+            if (*rnode) is AstNode::Rule {
+                rv = &(((*rnode) as AstNode::Rule).value);
+                if (*rv) is AstRule::UserRewrite {
+                    ur = (*rv) as AstRule::UserRewrite;
+                    rname = nameValue(arena, ur.n);
+                    if unverifiedRules.contains(&rname) { return true; };
+                    if astSubtreeCallsBadFn(arena, badFns, ur.xs) { return true; };
+                } else if (*rv) is AstRule::Refl {
+                    return astSubtreeCallsBadFn(arena, badFns, ((*rv) as AstRule::Refl).p);
+                } else if (*rv) is AstRule::CheckGtZero {
+                    return astSubtreeCallsBadFn(arena, badFns, ((*rv) as AstRule::CheckGtZero).p);
+                } else if (*rv) is AstRule::CheckRel {
+                    return astSubtreeCallsBadFn(arena, badFns, ((*rv) as AstRule::CheckRel).p);
+                } else if (*rv) is AstRule::Eval {
+                    enm = nameValue(arena, ((*rv) as AstRule::Eval).n);
+                    if badFns.contains(&enm) { return true; };
+                };
+            };
+        };
+        return false;
+    };
+    if (*val) is AstValidation::ProofAssert {
+        return astSubtreeCallsBadFn(arena, badFns, ((*val) as AstValidation::ProofAssert).p);
+    };
+    if (*val) is AstValidation::AssignProofVar {
+        return astSubtreeCallsBadFn(arena, badFns, ((*val) as AstValidation::AssignProofVar).e);
+    };
+    return false;
+};
+
+fn validationsListIsUnverified(arena: &List<AstNode>, unverifiedRules: &HashSet<String>, badFns: &HashSet<String>, root: Int) -> Bool ~ {
+    cur = root;
+    fuel = size(arena);
+    while fuel > 0 [{ affirm fuel >= 0; }] shrinks fuel {
+        if cur < 0 || cur >= size(arena) { return false; };
+        nd = &get(*arena, cur);
+        if !((*nd) is AstNode::Validations) { return false; };
+        vs = &(((*nd) as AstNode::Validations).value);
+        if (*vs) is AstValidations::Cons {
+            c = (*vs) as AstValidations::Cons;
+            if validationNodeIsUnverified(arena, unverifiedRules, badFns, c.head) { return true; };
+            cur = c.tail;
+        } else {
+            return false;
+        };
+        fuel = fuel - 1;
+    };
+    return cur >= 0 && cur < size(arena);
+};
+
+fn clausesContainUnverified(arena: &List<AstNode>, unverifiedRules: &HashSet<String>, badFns: &HashSet<String>, root: Int) -> Bool ~ {
     let emptyExtra: List<AstNode> = [];
     cls = contractClauses(arena, &emptyExtra, root);
     if !cls.ok { return true; };
     for cid in &cls.items {
-        if cid >= 0 && cid < size(arena) + size(&emptyExtra) {
-            node = splitNodeRef(arena, &emptyExtra, cid);
-            if (*node) is AstNode::Validation && (((*node) as AstNode::Validation).value is AstValidation::Assume) {
-                return true;
-            };
-        };
+        if validationNodeIsUnverified(arena, unverifiedRules, badFns, cid) { return true; };
     };
     return false;
 };
-fn fnContainsAssume(arena: &List<AstNode>, fnInfo: &FnInfo) -> Bool ~ {
+
+fn baseFnName(n: &String) -> String ~ {
+    len = size(&n.bytes);
+    start = 0;
+    i = 0;
+    while i + 1 < len [{ affirm i >= 0; affirm i <= len; affirm len = size(n.bytes); }] ~ {
+        if get(&n.bytes, i) = toByte(58) && get(&n.bytes, i + 1) = toByte(58) {
+            start = i + 2;
+        };
+        i = i + 1;
+    };
+    j = start;
+    while j < len [{ affirm j >= 0; affirm j <= len; affirm len = size(n.bytes); }] ~ {
+        b = get(&n.bytes, j);
+        if b = toByte(60) || b = toByte(91) {
+            return n.asStr().sub(0, j).toString();
+        };
+        j = j + 1;
+    };
+    return clone(*n);
+};
+
+fn isTrustedStdCoreAllocFn(storage: &StorageInfo, checkToImpl: &HashMap<String, String>, fnInfo: &FnInfo) -> Bool ~ {
+    vs = validatorSymbol(checkToImpl, &fnInfo.name);
+    bn = baseFnName(&vs);
+    if size(&bn.bytes) = 0 { return false; };
+    if size(&storage.sysAllocFn.bytes) > 0 && bn = storage.sysAllocFn { return true; };
+    if size(&storage.sysResizeFn.bytes) > 0 && bn = storage.sysResizeFn { return true; };
+    if size(&storage.sysFreeFn.bytes) > 0 && bn = storage.sysFreeFn { return true; };
+    return false;
+};
+
+fn fnHasDirectUnverifiedEscape(
+    storage: &StorageInfo,
+    checkToImpl: &HashMap<String, String>,
+    arena: &List<AstNode>,
+    unverifiedRules: &HashSet<String>,
+    badFns: &HashSet<String>,
+    fnInfo: &FnInfo,
+    allowStdAllocRaw: Bool
+) -> Bool ~ {
     let emptyExtra: List<AstNode> = [];
-    if clausesContainAssume(arena, fnInfo.requiresNode) { return true; };
-    if clausesContainAssume(arena, fnInfo.ensuresNode) { return true; };
+    if clausesContainUnverified(arena, unverifiedRules, badFns, fnInfo.requiresNode) { return true; };
+    if clausesContainUnverified(arena, unverifiedRules, badFns, fnInfo.ensuresNode) { return true; };
+    for lp in &fnInfo.loops {
+        if clausesContainUnverified(arena, unverifiedRules, badFns, lp.invariantNode) { return true; };
+    };
     for blk in &fnInfo.blocks {
         for row in &blk.lines {
             if wordIs(row, 0, "ghost") && wordIs(row, 1, "validation") {
                 payload = ghostValidationAt(row);
                 vid = splitValidationAt(arena, &emptyExtra, payload);
-                if vid >= 0 && vid < size(arena) + size(&emptyExtra) {
-                    node = splitNodeRef(arena, &emptyExtra, vid);
-                    if (*node) is AstNode::Validation && (((*node) as AstNode::Validation).value is AstValidation::Assume) {
-                        return true;
-                    };
+                if validationNodeIsUnverified(arena, unverifiedRules, badFns, vid) { return true; };
+            } else if wordIs(row, 0, "assign") && wordIs(row, 2, "listop") {
+                op = textStrAt(row, 3);
+                if op.same("blockAssumeShared") { return true; };
+                if op.same("blockAssume") && !(allowStdAllocRaw && isTrustedStdCoreAllocFn(storage, checkToImpl, fnInfo)) { return true; };
+            } else if wordIs(row, 0, "call") && wordIs(row, 1, "const") && wordIs(row, 2, "fn") {
+                cn = textStrAt(row, 3);
+                if badFns.contains(&cn) { return true; };
+            };
+        };
+    };
+    return false;
+};
+
+fn markBadFnName(name: &String, suffixCounts: &HashMap<String, Int>, badFns: &mut HashSet<String>) -> Bool ~ {
+    if size(&name.bytes) = 0 { return false; };
+    added = (*badFns).insertBorrowed(name);
+    bn = baseFnName(name);
+    if size(&bn.bytes) > 0 && (*badFns).insert(clone(bn)) { added = true; };
+    suf = sourceSuffix(&bn);
+    if size(&suf.bytes) > 0 && suffixCounts.lookup(&suf, 0) = 1 {
+        if (*badFns).insert(suf) { added = true; };
+    };
+    return added;
+};
+
+fn propagateEnvBadAliases(entries: &List<EnvEntry>, suffixCounts: &HashMap<String, Int>, badFns: &mut HashSet<String>) -> Bool ~ {
+    added = false;
+    for ei in 0..size(entries) {
+        e = &get(*entries, ei);
+        if isFnConstTokens(&(*e).value) {
+            target = textAt(&(*e).value, 2);
+            tbn = baseFnName(&target);
+            if (*badFns).contains(&target) || (size(&tbn.bytes) > 0 && (*badFns).contains(&tbn)) {
+                if markBadFnName(&(*e).name, suffixCounts, badFns) { added = true; };
+            };
+        };
+    };
+    return added;
+};
+
+fn collectUnverifiedEscapes(prog: &FullProgram, storage: &StorageInfo, checkToImpl: &HashMap<String, String>, allFns: &FnTable) -> UnverifiedEscapes ~ {
+    let unverifiedRules: HashSet<String> = HashSet::new();
+    let proofRules: List<ProofRuleCheck> = [];
+    d0 = collectRulesInFn(&prog.arena, &prog.entry, &mut unverifiedRules, &mut proofRules);
+    for fnValue in &prog.functions {
+        d1 = collectRulesInFn(&prog.arena, fnValue, &mut unverifiedRules, &mut proofRules);
+    };
+    let suffixCounts: HashMap<String, Int> = HashMap::new();
+    let seenBaseNames: HashSet<String> = HashSet::new();
+    for fi in 0..size(&allFns.items) {
+        f = &get(allFns.items, fi);
+        if !((*f).meta.kind is FnKind::TraitStub) {
+            bn = baseFnName(&(*f).name);
+            if size(&bn.bytes) > 0 && seenBaseNames.insert(clone(bn)) {
+                suf = sourceSuffix(&bn);
+                if size(&suf.bytes) > 0 {
+                    prev = suffixCounts.lookup(&suf, 0);
+                    suffixCounts.insert(suf, prev +| 1);
                 };
             };
         };
+    };
+    let sharedEnvLists: List<List<EnvEntry>> = [];
+    for si in 0..size(&prog.shared) {
+        sharedEnvLists.push(envEntries(&get(prog.shared, si), 0));
+    };
+    let badFns: HashSet<String> = HashSet::new();
+    for fi in 0..size(&allFns.items) {
+        f = &get(allFns.items, fi);
+        if (*f).meta.kind is FnKind::ExternFn {
+            dM = markBadFnName(&(*f).name, &suffixCounts, &mut badFns);
+        };
+    };
+    changed = true;
+    while changed ~ {
+        changed = false;
+        for si in 0..size(&sharedEnvLists) {
+            if propagateEnvBadAliases(&get(sharedEnvLists, si), &suffixCounts, &mut badFns) { changed = true; };
+        };
+        for fi in 0..size(&allFns.items) {
+            f = &get(allFns.items, fi);
+            if propagateEnvBadAliases(&(*f).env.own, &suffixCounts, &mut badFns) { changed = true; };
+        };
+        for pi in 0..size(&proofRules) {
+            pr = &get(proofRules, pi);
+            if !unverifiedRules.contains(&(*pr).name) {
+                if validationsListIsUnverified(&prog.arena, &unverifiedRules, &badFns, (*pr).ins)
+                    || validationsListIsUnverified(&prog.arena, &unverifiedRules, &badFns, (*pr).body)
+                    || validationsListIsUnverified(&prog.arena, &unverifiedRules, &badFns, (*pr).outs) {
+                    unverifiedRules.insertBorrowed(&(*pr).name);
+                    changed = true;
+                };
+            };
+        };
+        for fi in 0..size(&allFns.items) {
+            f = &get(allFns.items, fi);
+            if !badFns.contains(&(*f).name) {
+                if fnHasDirectUnverifiedEscape(storage, checkToImpl, &prog.arena, &unverifiedRules, &badFns, f, true) {
+                    if markBadFnName(&(*f).name, &suffixCounts, &mut badFns) { changed = true; };
+                };
+            };
+        };
+    };
+    return UnverifiedEscapes { rules: unverifiedRules, fns: badFns };
+};
+
+fn fnContainsUnverifiedEscape(prog: &FullProgram, storage: &StorageInfo, checkToImpl: &HashMap<String, String>, escapes: &UnverifiedEscapes, fnInfo: &FnInfo) -> Bool ~ {
+    if escapes.fns.contains(&fnInfo.name) { return true; };
+    return fnHasDirectUnverifiedEscape(storage, checkToImpl, &prog.arena, &escapes.rules, &escapes.fns, fnInfo, false);
+};
+fn fnHasNarrowedParam(fnInfo: &FnInfo) -> Bool ~ {
+    for p in &fnInfo.params {
+        if narrowedValueParam(fnInfo, p) is Option::Some { return true; };
     };
     return false;
 };
@@ -411,26 +999,72 @@ fn fnParamTypeAt(fnInfo: &FnInfo, idx: Int) -> Option<List<Token>> ~ {
     if li < 0 { return Option::None; };
     return Option::Some { value: clone((*fnInfo.locals.valueRefAt(li)).ty) };
 };
-fn intInList(xs: &List<Int>, target: Int) -> Bool ~ {
-    for x in xs { if x = target { return true; }; };
+fn intInList(xs: &List<Int>, target: Int) -> Bool [{}] [{}] {
+    n = size(xs);
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; affirm n = size(xs); }] shrinks n - i {
+        if get(*xs, i) = target { return true; };
+        i = i + 1;
+    };
     return false;
 };
-fn paramIsByValue(fnInfo: &FnInfo, idx: Int) -> Bool ~ {
+fn paramIsByValue(fnInfo: &FnInfo, idx: Int) -> Bool
+    [{}]
+    [{
+        affirm return === true => idx >= 0;
+        affirm return === true => idx < size(fnInfo.params);
+        affirm return === true => intInList(fnInfo.borrowed, get(fnInfo.params, idx)) === false;
+        affirm return === true => intInList(fnInfo.mutBorrowed, get(fnInfo.params, idx)) === false;
+    }]
+{
     if idx < 0 || idx >= size(&fnInfo.params) { return false; };
     pid = get(&fnInfo.params, idx);
-    return !intInList(&fnInfo.borrowed, pid) && !intInList(&fnInfo.mutBorrowed, pid);
+    if intInList(&fnInfo.borrowed, pid) { return false; };
+    if intInList(&fnInfo.mutBorrowed, pid) { return false; };
+    return true;
 };
-fn paramIsBorrowed(fnInfo: &FnInfo, idx: Int) -> Bool ~ {
+fn paramIsBorrowed(fnInfo: &FnInfo, idx: Int) -> Bool
+    [{}]
+    [{
+        affirm return === true => idx >= 0;
+        affirm return === true => idx < size(fnInfo.params);
+        affirm return === true => intInList(fnInfo.borrowed, get(fnInfo.params, idx)) === true;
+        affirm return === true => intInList(fnInfo.mutBorrowed, get(fnInfo.params, idx)) === false;
+        affirm idx >= 0
+            => idx < size(fnInfo.params)
+            => intInList(fnInfo.borrowed, get(fnInfo.params, idx)) === false
+            => return === false;
+        affirm idx >= 0
+            => idx < size(fnInfo.params)
+            => intInList(fnInfo.mutBorrowed, get(fnInfo.params, idx)) === true
+            => return === false;
+    }]
+{
     if idx < 0 || idx >= size(&fnInfo.params) { return false; };
     pid = get(&fnInfo.params, idx);
-    return intInList(&fnInfo.borrowed, pid) && !intInList(&fnInfo.mutBorrowed, pid);
+    if !intInList(&fnInfo.borrowed, pid) { return false; };
+    if intInList(&fnInfo.mutBorrowed, pid) { return false; };
+    return true;
 };
-fn paramIsMutBorrowed(fnInfo: &FnInfo, idx: Int) -> Bool ~ {
+fn paramIsMutBorrowed(fnInfo: &FnInfo, idx: Int) -> Bool
+    [{}]
+    [{
+        affirm return === true => idx >= 0;
+        affirm return === true => idx < size(fnInfo.params);
+        affirm return === true => intInList(fnInfo.mutBorrowed, get(fnInfo.params, idx)) === true;
+        affirm idx >= 0
+            => idx < size(fnInfo.params)
+            => intInList(fnInfo.mutBorrowed, get(fnInfo.params, idx)) === false
+            => return === false;
+    }]
+{
     if idx < 0 || idx >= size(&fnInfo.params) { return false; };
     pid = get(&fnInfo.params, idx);
     return intInList(&fnInfo.mutBorrowed, pid);
 };
-fn borrowedSeqElem(prog: &FullProgram, storage: &StorageInfo, fnInfo: &FnInfo, idx: Int, pTy: &List<Token>) -> ModelTypeElem ~ {
+fn borrowedSeqElem(prog: &FullProgram, storage: &StorageInfo, fnInfo: &FnInfo, idx: Int, pTy: &List<Token>) -> ModelTypeElem
+    [{}]
+    [{ affirm return.ok === true => paramIsMutBorrowed(fnInfo, idx) === false; }] ~ {
     bad = ModelTypeElem { ok: false, base: String::new(), elem: [] };
     if paramIsBorrowed(fnInfo, idx) { return seqTypeElem(prog, storage, pTy); };
     if paramIsByValue(fnInfo, idx) {
@@ -442,7 +1076,9 @@ fn borrowedSeqElem(prog: &FullProgram, storage: &StorageInfo, fnInfo: &FnInfo, i
     };
     return bad;
 };
-fn borrowedSliceElem(prog: &FullProgram, storage: &StorageInfo, fnInfo: &FnInfo, idx: Int, pTy: &List<Token>) -> ModelTypeElem ~ {
+fn borrowedSliceElem(prog: &FullProgram, storage: &StorageInfo, fnInfo: &FnInfo, idx: Int, pTy: &List<Token>) -> ModelTypeElem
+    [{}]
+    [{ affirm return.ok === true => paramIsMutBorrowed(fnInfo, idx) === false; }] ~ {
     bad = ModelTypeElem { ok: false, base: String::new(), elem: [] };
     if paramIsBorrowed(fnInfo, idx) { return sliceTypeElem(prog, storage, pTy); };
     if paramIsByValue(fnInfo, idx) {
@@ -454,7 +1090,9 @@ fn borrowedSliceElem(prog: &FullProgram, storage: &StorageInfo, fnInfo: &FnInfo,
     };
     return bad;
 };
-fn mutBorrowedSeqElem(prog: &FullProgram, storage: &StorageInfo, fnInfo: &FnInfo, idx: Int, pTy: &List<Token>) -> ModelTypeElem ~ {
+fn mutBorrowedSeqElem(prog: &FullProgram, storage: &StorageInfo, fnInfo: &FnInfo, idx: Int, pTy: &List<Token>) -> ModelTypeElem
+    [{}]
+    [{ affirm return.ok === true => paramIsBorrowed(fnInfo, idx) === false; }] ~ {
     bad = ModelTypeElem { ok: false, base: String::new(), elem: [] };
     if paramIsMutBorrowed(fnInfo, idx) { return seqTypeElem(prog, storage, pTy); };
     if paramIsByValue(fnInfo, idx) {
@@ -466,7 +1104,9 @@ fn mutBorrowedSeqElem(prog: &FullProgram, storage: &StorageInfo, fnInfo: &FnInfo
     };
     return bad;
 };
-fn borrowedBoxElem(prog: &FullProgram, storage: &StorageInfo, fnInfo: &FnInfo, idx: Int, pTy: &List<Token>) -> ModelTypeElem ~ {
+fn borrowedBoxElem(prog: &FullProgram, storage: &StorageInfo, fnInfo: &FnInfo, idx: Int, pTy: &List<Token>) -> ModelTypeElem
+    [{}]
+    [{ affirm return.ok === true => paramIsMutBorrowed(fnInfo, idx) === false; }] ~ {
     bad = ModelTypeElem { ok: false, base: String::new(), elem: [] };
     if paramIsBorrowed(fnInfo, idx) { return boxTypeElem(prog, storage, pTy); };
     if paramIsByValue(fnInfo, idx) {
@@ -478,254 +1118,453 @@ fn borrowedBoxElem(prog: &FullProgram, storage: &StorageInfo, fnInfo: &FnInfo, i
     };
     return bad;
 };
-fn hasFromParam0(fnInfo: &FnInfo) -> Bool ~ {
+fn hasFromParam0(fnInfo: &FnInfo) -> Bool
+    [{}]
+    [{
+        affirm return === true => size(fnInfo.params) > 0;
+        affirm return === true => size(fnInfo.fromLocals) = 1;
+        affirm return === true => get(fnInfo.fromLocals, 0) = get(fnInfo.params, 0);
+    }]
+{
     if size(&fnInfo.params) = 0 { return false; };
     p0 = get(&fnInfo.params, 0);
     return size(&fnInfo.fromLocals) = 1 && get(&fnInfo.fromLocals, 0) = p0;
 };
-fn hasWritesParam0Only(fnInfo: &FnInfo, p0Name: &String) -> Bool ~ {
+fn hasWritesParam0Only(fnInfo: &FnInfo, p0Name: &String) -> Bool
+    [{}]
+    [{
+        affirm return === true => size(fnInfo.specWrites) = 1;
+        affirm return === true => get(fnInfo.specWrites, 0) === *p0Name;
+    }] ~ {
     return size(&fnInfo.specWrites) = 1 && get(&fnInfo.specWrites, 0) = p0Name && listHasString(&fnInfo.specMutParams, p0Name);
 };
-fn validateModelFn(prog: &FullProgram, storage: &StorageInfo, checkToImpl: &HashMap<String, String>, fnInfo: &FnInfo) -> ModelCheckResult ~ {
-    mtag = effectiveModelTag(storage, checkToImpl, fnInfo);
-    if size(&mtag.bytes) = 0 { return modelOk(); };
-    if !isKnownFnModelTag(&mtag) {
-        return modelErr("unknown @model(".concatString(&mtag).concatStr(") on ").concat(&fnInfo.name));
-    };
-    if fnInfo.meta.kind = FnKind::ExternFn || fnInfo.meta.kind = FnKind::BuiltinWrapper || fnInfo.meta.kind = FnKind::TraitStub {
-        return modelErr("@model(".concatString(&mtag).concatStr(") cannot be applied to extern/stub function ").concat(&fnInfo.name));
-    };
-    let emptyExtra: List<AstNode> = [];
-    if mayDivergeFn(&prog.arena, &emptyExtra, fnInfo) {
-        return modelErr("@model(".concatString(&mtag).concatStr(") function ").concat(&fnInfo.name).concatStr(" cannot be potentially diverging (~)"));
-    };
-    if fnContainsAssume(&prog.arena, fnInfo) {
-        return modelErr("@model(".concatString(&mtag).concatStr(") function ").concat(&fnInfo.name).concatStr(" cannot use assume"));
-    };
-    if !fnInfo.hasReturn {
-        return modelErr("invalid @model(".concatString(&mtag).concatStr(") signature in ").concat(&fnInfo.name));
-    };
-    nParams = size(&fnInfo.params);
-    let pTys: List<List<Token>> = [];
-    let pNames: List<String> = [];
-    for i in 0..nParams {
+fn checkModelWrites(mutOp: Bool, nWrites: Int) -> Bool
+    [{}]
+    [{
+        affirm return === true => mutOp === false => nWrites = 0;
+        affirm return === true => mutOp === true => nWrites = 1;
+    }]
+{
+    if mutOp { return nWrites = 1; };
+    return nWrites = 0;
+};
+fn checkModelNeedsFrom(req: Bool, hasFrom: Bool) -> Bool
+    [{}]
+    [{ affirm return === true => req === true => hasFrom === true; }]
+{
+    if !req { return true; };
+    return hasFrom;
+};
+fn checkModelNonMutReceiver(mutOp: Bool, arity: Int, isMut0: Bool) -> Bool
+    [{}]
+    [{ affirm return === true => mutOp === false => arity >= 1 => isMut0 === false; }]
+{
+    if mutOp { return true; };
+    if arity < 1 { return true; };
+    return !isMut0;
+};
+
+struct ModelParamsAcc { pub ok: Bool, pub tys: List<List<Token>>, pub names: List<String> };
+fn collectModelParams(fnInfo: &FnInfo) -> ModelParamsAcc
+    [{}]
+    [{
+        affirm return.ok === true => size(return.tys) = size(fnInfo.params);
+        affirm return.ok === true => size(return.names) = size(fnInfo.params);
+    }] ~ {
+    n = size(&fnInfo.params);
+    let tys: List<List<Token>> = [];
+    let names: List<String> = [];
+    i = 0;
+    while i < n
+        [{
+            affirm i >= 0;
+            affirm i <= n;
+            affirm n = size(fnInfo.params);
+            affirm size(tys) = i;
+            affirm size(names) = i;
+        }] ~ {
         pt = fnParamTypeAt(fnInfo, i);
         pn = fnParamNameAt(fnInfo, i);
         if pt is Option::None || pn is Option::None {
-            return modelErr("invalid @model(".concatString(&mtag).concatStr(") parameter in ").concat(&fnInfo.name));
+            return ModelParamsAcc { ok: false, tys: [], names: [] };
         };
-        pTys.push((pt as Option::Some).value);
-        pNames.push((pn as Option::Some).value);
+        tys.push((pt as Option::Some).value);
+        names.push((pn as Option::Some).value);
+        i = i + 1;
     };
+    return ModelParamsAcc { ok: true, tys: tys, names: names };
+};
+
+fn validateModelFnFrontGate(
+    prog: &FullProgram,
+    storage: &StorageInfo,
+    checkToImpl: &HashMap<String, String>,
+    escapes: &UnverifiedEscapes,
+    fnInfo: &FnInfo,
+    mtag: &String,
+    kindOpt: Option<ModelKind>
+) -> ModelCheckResult
+    [{}]
+    [{
+        affirm size(mtag.bytes) > 0 => return.ok === true => kindOpt is Option::Some;
+        affirm size(mtag.bytes) > 0
+            => return.ok === true
+            => !(fnInfo.meta.kind is FnKind::ExternFn);
+        affirm size(mtag.bytes) > 0
+            => return.ok === true
+            => !(fnInfo.meta.kind is FnKind::BuiltinWrapper);
+        affirm size(mtag.bytes) > 0
+            => return.ok === true
+            => !(fnInfo.meta.kind is FnKind::TraitStub);
+        affirm size(mtag.bytes) > 0 => return.ok === true => fnInfo.hasReturn === true;
+        affirm size(mtag.bytes) > 0
+            => return.ok === true
+            => kindOpt is Option::Some
+            => modelKindIsMutOp((kindOpt as Option::Some).value) === false
+            => size(fnInfo.specWrites) = 0;
+        affirm size(mtag.bytes) > 0
+            => return.ok === true
+            => kindOpt is Option::Some
+            => modelKindIsMutOp((kindOpt as Option::Some).value) === true
+            => size(fnInfo.specWrites) = 1;
+        affirm size(mtag.bytes) > 0
+            => return.ok === true
+            => kindOpt is Option::Some
+            => !((kindOpt as Option::Some).value is ModelKind::PhysicalBridge)
+            => size(fnInfo.params) = modelKindArity((kindOpt as Option::Some).value);
+        affirm size(mtag.bytes) > 0
+            => return.ok === true
+            => kindOpt is Option::Some
+            => modelKindNeedsFrom0((kindOpt as Option::Some).value) === true
+            => hasFromParam0(fnInfo) === true;
+        affirm size(mtag.bytes) > 0
+            => return.ok === true
+            => kindOpt is Option::Some
+            => modelKindIsMutOp((kindOpt as Option::Some).value) === false
+            => !((kindOpt as Option::Some).value is ModelKind::PhysicalBridge)
+            => modelKindArity((kindOpt as Option::Some).value) >= 1
+            => paramIsMutBorrowed(fnInfo, 0) === false;
+    }] ~ {
+    if size(&mtag.bytes) = 0 { return modelOk(); };
+    if kindOpt is Option::None {
+        return modelErr("unknown @model(".concatString(mtag).concatStr(") on ").concat(&fnInfo.name));
+    };
+    kind = (kindOpt as Option::Some).value;
+    if !isSupportedFnModelKind(kind) {
+        return modelErr("unknown @model(".concatString(mtag).concatStr(") on ").concat(&fnInfo.name));
+    };
+    if fnInfo.meta.kind is FnKind::ExternFn { return modelErr("@model(".concatString(mtag).concatStr(") cannot be applied to extern/stub function ").concat(&fnInfo.name)); };
+    if fnInfo.meta.kind is FnKind::BuiltinWrapper { return modelErr("@model(".concatString(mtag).concatStr(") cannot be applied to extern/stub function ").concat(&fnInfo.name)); };
+    if fnInfo.meta.kind is FnKind::TraitStub { return modelErr("@model(".concatString(mtag).concatStr(") cannot be applied to extern/stub function ").concat(&fnInfo.name)); };
+    let emptyExtra: List<AstNode> = [];
+    if mayDivergeFn(&prog.arena, &emptyExtra, fnInfo) {
+        return modelErr("@model(".concatString(mtag).concatStr(") function ").concat(&fnInfo.name).concatStr(" cannot be potentially diverging (~)"));
+    };
+    if fnContainsUnverifiedEscape(prog, storage, checkToImpl, escapes, fnInfo) {
+        return modelErr("@model(".concatString(mtag).concatStr(") function ").concat(&fnInfo.name).concatStr(" cannot use unverified escapes (assume/axiom/assumeRaw/extern)"));
+    };
+    sigBad = "invalid @model(".concatString(mtag).concatStr(") signature in ").concat(&fnInfo.name);
+    if fnHasNarrowedParam(fnInfo) { return modelErr(sigBad); };
+    if !fnInfo.hasReturn { return modelErr(sigBad); };
+    isMutOp = modelKindIsMutOp(kind);
+    if !checkModelWrites(isMutOp, size(&fnInfo.specWrites)) { return modelErr(sigBad); };
+    if !checkModelNeedsFrom(modelKindNeedsFrom0(kind), hasFromParam0(fnInfo)) { return modelErr(sigBad); };
+    if kind is ModelKind::PhysicalBridge { return modelOk(); };
+    ghost dComplete = lemmaModelKindDispatchComplete(kind);
+    arity = modelKindArity(kind);
+    if size(&fnInfo.params) != arity { return modelErr(sigBad); };
+    if !checkModelNonMutReceiver(isMutOp, arity, paramIsMutBorrowed(fnInfo, 0)) { return modelErr(sigBad); };
+    return modelOk();
+};
+
+fn validateModelFnSignature(
+    prog: &FullProgram,
+    storage: &StorageInfo,
+    fnInfo: &FnInfo,
+    tag: ModelKind,
+    pTys: &List<List<Token>>,
+    pNames: &List<String>,
+    sigBad: &String
+) -> ModelCheckResult
+    [{ affirm size(pTys) = size(fnInfo.params); affirm size(pNames) = size(fnInfo.params); }]
+    [{}] ~ {
+    nParams = size(&fnInfo.params);
     retTy = &fnInfo.retType;
-    sigBad = "invalid @model(".concatString(&mtag).concatStr(") signature in ").concat(&fnInfo.name);
-
-    isMutOp = match &mtag {
-        "seqPushMut" | "seqSetMut" | "seqPopMut" => true,
-        _ => false,
-    };
-    if !isMutOp && size(&fnInfo.specWrites) != 0 {
-        return modelErr(sigBad);
-    };
-    if mtag.eqStr("physicalBridge") { return modelOk(); };
-
-    if mtag.eqStr("boxNew") {
-        if nParams != 1 || !paramIsByValue(fnInfo, 0) { return modelErr(sigBad); };
+    if tag is ModelKind::BoxNew {
+        if nParams != 1 || !paramIsByValue(fnInfo, 0) { return modelErr(clone(sigBad)); };
         rb = boxTypeElem(prog, storage, retTy);
-        if !rb.ok || !tokensEqual(get(&pTys, 0), &rb.elem) { return modelErr(sigBad); };
+        if !rb.ok || !tokensEqual(get(pTys, 0), &rb.elem) { return modelErr(clone(sigBad)); };
         return modelOk();
     };
-    if mtag.eqStr("boxUnbox") {
-        if nParams != 1 || !paramIsByValue(fnInfo, 0) { return modelErr(sigBad); };
-        pb = boxTypeElem(prog, storage, get(&pTys, 0));
-        if !pb.ok || !tokensEqual(&pb.elem, retTy) { return modelErr(sigBad); };
+    if tag is ModelKind::BoxUnbox {
+        if nParams != 1 || !paramIsByValue(fnInfo, 0) { return modelErr(clone(sigBad)); };
+        pb = boxTypeElem(prog, storage, get(pTys, 0));
+        if !pb.ok || !tokensEqual(&pb.elem, retTy) { return modelErr(clone(sigBad)); };
         return modelOk();
     };
-    if mtag.eqStr("boxDeref") {
-        if nParams != 1 || !hasFromParam0(fnInfo) { return modelErr(sigBad); };
+    if tag is ModelKind::BoxDeref {
+        if nParams != 1 || !hasFromParam0(fnInfo) { return modelErr(clone(sigBad)); };
         rr = stripRefType(retTy);
-        if rr is Option::None { return modelErr(sigBad); };
+        if rr is Option::None { return modelErr(clone(sigBad)); };
         rrv = (rr as Option::Some).value;
-        pb = borrowedBoxElem(prog, storage, fnInfo, 0, get(&pTys, 0));
-        if !pb.ok || !tokensEqual(&pb.elem, &rrv) { return modelErr(sigBad); };
+        pb = borrowedBoxElem(prog, storage, fnInfo, 0, get(pTys, 0));
+        if !pb.ok || !tokensEqual(&pb.elem, &rrv) { return modelErr(clone(sigBad)); };
         return modelOk();
     };
-    if mtag.eqStr("seqNew") {
-        if nParams != 0 { return modelErr(sigBad); };
+    if tag is ModelKind::SeqNew {
+        if nParams != 0 { return modelErr(clone(sigBad)); };
         rs = seqTypeElem(prog, storage, retTy);
-        if !rs.ok { return modelErr(sigBad); };
+        if !rs.ok { return modelErr(clone(sigBad)); };
         return modelOk();
     };
-    if mtag.eqStr("seqWithCapacity") {
-        if nParams != 1 || !paramIsByValue(fnInfo, 0) || !isIntType(get(&pTys, 0)) { return modelErr(sigBad); };
+    if tag is ModelKind::SeqWithCapacity {
+        if nParams != 1 || !paramIsByValue(fnInfo, 0) || !isIntType(get(pTys, 0)) { return modelErr(clone(sigBad)); };
         rs = seqTypeElem(prog, storage, retTy);
-        if !rs.ok { return modelErr(sigBad); };
+        if !rs.ok { return modelErr(clone(sigBad)); };
         return modelOk();
     };
-    if mtag.eqStr("seqLen") {
-        if nParams != 1 || !isIntType(retTy) { return modelErr(sigBad); };
-        ps = borrowedSeqElem(prog, storage, fnInfo, 0, get(&pTys, 0));
-        if !ps.ok { return modelErr(sigBad); };
+    if tag is ModelKind::SeqLen {
+        if nParams != 1 || !isIntType(retTy) { return modelErr(clone(sigBad)); };
+        ps = borrowedSeqElem(prog, storage, fnInfo, 0, get(pTys, 0));
+        if !ps.ok { return modelErr(clone(sigBad)); };
         return modelOk();
     };
-    if mtag.eqStr("seqGetRef") {
-        if nParams != 2 || !hasFromParam0(fnInfo) || !paramIsByValue(fnInfo, 1) || !isIntType(get(&pTys, 1)) { return modelErr(sigBad); };
+    if tag is ModelKind::SeqGetRef {
+        if nParams != 2 || !hasFromParam0(fnInfo) || !paramIsByValue(fnInfo, 1) || !isIntType(get(pTys, 1)) { return modelErr(clone(sigBad)); };
         rr = stripRefType(retTy);
-        if rr is Option::None { return modelErr(sigBad); };
+        if rr is Option::None { return modelErr(clone(sigBad)); };
         rrv = (rr as Option::Some).value;
-        ps = borrowedSeqElem(prog, storage, fnInfo, 0, get(&pTys, 0));
-        if !ps.ok || !tokensEqual(&ps.elem, &rrv) { return modelErr(sigBad); };
+        ps = borrowedSeqElem(prog, storage, fnInfo, 0, get(pTys, 0));
+        if !ps.ok || !tokensEqual(&ps.elem, &rrv) { return modelErr(clone(sigBad)); };
         return modelOk();
     };
-    if mtag.eqStr("seqFirstRef") || mtag.eqStr("seqLastRef") {
-        if nParams != 1 || !hasFromParam0(fnInfo) { return modelErr(sigBad); };
+    if tag is ModelKind::SeqFirstRef || tag is ModelKind::SeqLastRef {
+        if nParams != 1 || !hasFromParam0(fnInfo) { return modelErr(clone(sigBad)); };
         rr = stripRefType(retTy);
-        if rr is Option::None { return modelErr(sigBad); };
+        if rr is Option::None { return modelErr(clone(sigBad)); };
         rrv = (rr as Option::Some).value;
-        ps = borrowedSeqElem(prog, storage, fnInfo, 0, get(&pTys, 0));
-        if !ps.ok || !tokensEqual(&ps.elem, &rrv) { return modelErr(sigBad); };
+        ps = borrowedSeqElem(prog, storage, fnInfo, 0, get(pTys, 0));
+        if !ps.ok || !tokensEqual(&ps.elem, &rrv) { return modelErr(clone(sigBad)); };
         return modelOk();
     };
-    if mtag.eqStr("sliceFromSeq") {
-        if nParams != 1 { return modelErr(sigBad); };
-        ps = borrowedSeqElem(prog, storage, fnInfo, 0, get(&pTys, 0));
+    if tag is ModelKind::SliceFromSeq {
+        if nParams != 1 { return modelErr(clone(sigBad)); };
+        ps = borrowedSeqElem(prog, storage, fnInfo, 0, get(pTys, 0));
         rs = sliceTypeElem(prog, storage, retTy);
-        if !ps.ok || !rs.ok || !tokensEqual(&ps.elem, &rs.elem) { return modelErr(sigBad); };
+        if !ps.ok || !rs.ok || !tokensEqual(&ps.elem, &rs.elem) { return modelErr(clone(sigBad)); };
         return modelOk();
     };
-    if mtag.eqStr("sliceClone") {
-        if nParams != 1 { return modelErr(sigBad); };
-        ps = borrowedSliceElem(prog, storage, fnInfo, 0, get(&pTys, 0));
+    if tag is ModelKind::SliceClone {
+        if nParams != 1 { return modelErr(clone(sigBad)); };
+        ps = borrowedSliceElem(prog, storage, fnInfo, 0, get(pTys, 0));
         rs = sliceTypeElem(prog, storage, retTy);
-        if !ps.ok || !rs.ok || !tokensEqual(&ps.elem, &rs.elem) { return modelErr(sigBad); };
+        if !ps.ok || !rs.ok || !tokensEqual(&ps.elem, &rs.elem) { return modelErr(clone(sigBad)); };
         return modelOk();
     };
-    if mtag.eqStr("seqGet") {
-        if nParams != 2 || !paramIsByValue(fnInfo, 1) || !isIntType(get(&pTys, 1)) { return modelErr(sigBad); };
-        ps = borrowedSeqElem(prog, storage, fnInfo, 0, get(&pTys, 0));
-        if !ps.ok || !tokensEqual(&ps.elem, retTy) { return modelErr(sigBad); };
+    if tag is ModelKind::SeqGet {
+        if nParams != 2 || !paramIsByValue(fnInfo, 1) || !isIntType(get(pTys, 1)) { return modelErr(clone(sigBad)); };
+        ps = borrowedSeqElem(prog, storage, fnInfo, 0, get(pTys, 0));
+        if !ps.ok || !tokensEqual(&ps.elem, retTy) { return modelErr(clone(sigBad)); };
         return modelOk();
     };
-    if mtag.eqStr("sliceGet") {
-        if nParams != 2 || !paramIsByValue(fnInfo, 1) || !isIntType(get(&pTys, 1)) { return modelErr(sigBad); };
-        ps = borrowedSliceElem(prog, storage, fnInfo, 0, get(&pTys, 0));
-        if !ps.ok || !tokensEqual(&ps.elem, retTy) { return modelErr(sigBad); };
+    if tag is ModelKind::SliceGet {
+        if nParams != 2 || !paramIsByValue(fnInfo, 1) || !isIntType(get(pTys, 1)) { return modelErr(clone(sigBad)); };
+        ps = borrowedSliceElem(prog, storage, fnInfo, 0, get(pTys, 0));
+        if !ps.ok || !tokensEqual(&ps.elem, retTy) { return modelErr(clone(sigBad)); };
         return modelOk();
     };
-    if mtag.eqStr("sliceGetRef") {
-        if nParams != 2 || !hasFromParam0(fnInfo) || !paramIsByValue(fnInfo, 1) || !isIntType(get(&pTys, 1)) { return modelErr(sigBad); };
+    if tag is ModelKind::SliceGetRef {
+        if nParams != 2 || !hasFromParam0(fnInfo) || !paramIsByValue(fnInfo, 1) || !isIntType(get(pTys, 1)) { return modelErr(clone(sigBad)); };
         rr = stripRefType(retTy);
-        if rr is Option::None { return modelErr(sigBad); };
+        if rr is Option::None { return modelErr(clone(sigBad)); };
         rrv = (rr as Option::Some).value;
-        ps = borrowedSliceElem(prog, storage, fnInfo, 0, get(&pTys, 0));
-        if !ps.ok || !tokensEqual(&ps.elem, &rrv) { return modelErr(sigBad); };
+        ps = borrowedSliceElem(prog, storage, fnInfo, 0, get(pTys, 0));
+        if !ps.ok || !tokensEqual(&ps.elem, &rrv) { return modelErr(clone(sigBad)); };
         return modelOk();
     };
-    if mtag.eqStr("seqFirst") || mtag.eqStr("seqLast") {
-        if nParams != 1 { return modelErr(sigBad); };
-        ps = borrowedSeqElem(prog, storage, fnInfo, 0, get(&pTys, 0));
-        if !ps.ok || !tokensEqual(&ps.elem, retTy) { return modelErr(sigBad); };
+    if tag is ModelKind::SeqFirst || tag is ModelKind::SeqLast {
+        if nParams != 1 { return modelErr(clone(sigBad)); };
+        ps = borrowedSeqElem(prog, storage, fnInfo, 0, get(pTys, 0));
+        if !ps.ok || !tokensEqual(&ps.elem, retTy) { return modelErr(clone(sigBad)); };
         return modelOk();
     };
-    if mtag.eqStr("seqPush") {
-        if nParams != 2 || !paramIsByValue(fnInfo, 0) || !paramIsByValue(fnInfo, 1) { return modelErr(sigBad); };
-        ps = seqTypeElem(prog, storage, get(&pTys, 0));
+    if tag is ModelKind::SeqPush {
+        if nParams != 2 || !paramIsByValue(fnInfo, 0) || !paramIsByValue(fnInfo, 1) { return modelErr(clone(sigBad)); };
+        ps = seqTypeElem(prog, storage, get(pTys, 0));
         rs = seqTypeElem(prog, storage, retTy);
-        if !ps.ok || !rs.ok || ps.base != rs.base || !tokensEqual(&ps.elem, get(&pTys, 1)) || !tokensEqual(&ps.elem, &rs.elem) {
-            return modelErr(sigBad);
+        if !ps.ok || !rs.ok || ps.base != rs.base || !tokensEqual(&ps.elem, get(pTys, 1)) || !tokensEqual(&ps.elem, &rs.elem) {
+            return modelErr(clone(sigBad));
         };
         return modelOk();
     };
-    if mtag.eqStr("seqPop") {
-        if nParams != 1 || !paramIsByValue(fnInfo, 0) { return modelErr(sigBad); };
-        ps = seqTypeElem(prog, storage, get(&pTys, 0));
+    if tag is ModelKind::SeqPop {
+        if nParams != 1 || !paramIsByValue(fnInfo, 0) { return modelErr(clone(sigBad)); };
+        ps = seqTypeElem(prog, storage, get(pTys, 0));
         rs = seqTypeElem(prog, storage, retTy);
         if !ps.ok || !rs.ok || ps.base != rs.base || !tokensEqual(&ps.elem, &rs.elem) {
-            return modelErr(sigBad);
+            return modelErr(clone(sigBad));
         };
         return modelOk();
     };
-    if mtag.eqStr("seqSet") {
-        if nParams != 3 || !paramIsByValue(fnInfo, 0) || !paramIsByValue(fnInfo, 1) || !paramIsByValue(fnInfo, 2) || !isIntType(get(&pTys, 1)) { return modelErr(sigBad); };
-        ps = seqTypeElem(prog, storage, get(&pTys, 0));
+    if tag is ModelKind::SeqSet {
+        if nParams != 3 || !paramIsByValue(fnInfo, 0) || !paramIsByValue(fnInfo, 1) || !paramIsByValue(fnInfo, 2) || !isIntType(get(pTys, 1)) { return modelErr(clone(sigBad)); };
+        ps = seqTypeElem(prog, storage, get(pTys, 0));
         rs = seqTypeElem(prog, storage, retTy);
-        if !ps.ok || !rs.ok || ps.base != rs.base || !tokensEqual(&ps.elem, get(&pTys, 2)) || !tokensEqual(&ps.elem, &rs.elem) {
-            return modelErr(sigBad);
+        if !ps.ok || !rs.ok || ps.base != rs.base || !tokensEqual(&ps.elem, get(pTys, 2)) || !tokensEqual(&ps.elem, &rs.elem) {
+            return modelErr(clone(sigBad));
         };
         return modelOk();
     };
-    if mtag.eqStr("seqReplace") {
-        if nParams != 3 || !paramIsByValue(fnInfo, 0) || !paramIsByValue(fnInfo, 1) || !paramIsByValue(fnInfo, 2) || !isIntType(get(&pTys, 1)) { return modelErr(sigBad); };
-        ps = seqTypeElem(prog, storage, get(&pTys, 0));
+    if tag is ModelKind::SeqReplace {
+        if nParams != 3 || !paramIsByValue(fnInfo, 0) || !paramIsByValue(fnInfo, 1) || !paramIsByValue(fnInfo, 2) || !isIntType(get(pTys, 1)) { return modelErr(clone(sigBad)); };
+        ps = seqTypeElem(prog, storage, get(pTys, 0));
         ets = tupleElemTypes(retTy);
-        if !ps.ok || size(&ets) != 2 { return modelErr(sigBad); };
+        if !ps.ok || size(&ets) != 2 { return modelErr(clone(sigBad)); };
         rs = seqTypeElem(prog, storage, get(&ets, 0));
-        if !rs.ok || ps.base != rs.base || !tokensEqual(&ps.elem, get(&pTys, 2)) || !tokensEqual(&ps.elem, &rs.elem) || !tokensEqual(&ps.elem, get(&ets, 1)) {
-            return modelErr(sigBad);
+        if !rs.ok || ps.base != rs.base || !tokensEqual(&ps.elem, get(pTys, 2)) || !tokensEqual(&ps.elem, &rs.elem) || !tokensEqual(&ps.elem, get(&ets, 1)) {
+            return modelErr(clone(sigBad));
         };
         return modelOk();
     };
-    if mtag.eqStr("seqSwapRemove") {
-        if nParams != 2 || !paramIsByValue(fnInfo, 0) || !paramIsByValue(fnInfo, 1) || !isIntType(get(&pTys, 1)) { return modelErr(sigBad); };
-        ps = seqTypeElem(prog, storage, get(&pTys, 0));
+    if tag is ModelKind::SeqSwapRemove {
+        if nParams != 2 || !paramIsByValue(fnInfo, 0) || !paramIsByValue(fnInfo, 1) || !isIntType(get(pTys, 1)) { return modelErr(clone(sigBad)); };
+        ps = seqTypeElem(prog, storage, get(pTys, 0));
         ets = tupleElemTypes(retTy);
-        if !ps.ok || size(&ets) != 2 { return modelErr(sigBad); };
+        if !ps.ok || size(&ets) != 2 { return modelErr(clone(sigBad)); };
         rs = seqTypeElem(prog, storage, get(&ets, 0));
         if !rs.ok || ps.base != rs.base || !tokensEqual(&ps.elem, &rs.elem) || !tokensEqual(&ps.elem, get(&ets, 1)) {
-            return modelErr(sigBad);
+            return modelErr(clone(sigBad));
         };
         return modelOk();
     };
-    if mtag.eqStr("seqPushMut") {
-        if nParams != 2 || !paramIsByValue(fnInfo, 1) || !isIntType(retTy) || !hasWritesParam0Only(fnInfo, get(&pNames, 0)) { return modelErr(sigBad); };
-        ps = mutBorrowedSeqElem(prog, storage, fnInfo, 0, get(&pTys, 0));
-        if !ps.ok || !tokensEqual(&ps.elem, get(&pTys, 1)) { return modelErr(sigBad); };
+    if tag is ModelKind::SeqPushMut {
+        if nParams != 2 || !paramIsByValue(fnInfo, 1) || !isIntType(retTy) || !hasWritesParam0Only(fnInfo, get(pNames, 0)) { return modelErr(clone(sigBad)); };
+        ps = mutBorrowedSeqElem(prog, storage, fnInfo, 0, get(pTys, 0));
+        if !ps.ok || !tokensEqual(&ps.elem, get(pTys, 1)) { return modelErr(clone(sigBad)); };
         return modelOk();
     };
-    if mtag.eqStr("seqSetMut") {
-        if nParams != 3 || !paramIsByValue(fnInfo, 1) || !paramIsByValue(fnInfo, 2) || !isIntType(get(&pTys, 1)) || !isIntType(retTy) || !hasWritesParam0Only(fnInfo, get(&pNames, 0)) { return modelErr(sigBad); };
-        ps = mutBorrowedSeqElem(prog, storage, fnInfo, 0, get(&pTys, 0));
-        if !ps.ok || !tokensEqual(&ps.elem, get(&pTys, 2)) { return modelErr(sigBad); };
+    if tag is ModelKind::SeqSetMut {
+        if nParams != 3 || !paramIsByValue(fnInfo, 1) || !paramIsByValue(fnInfo, 2) || !isIntType(get(pTys, 1)) || !isIntType(retTy) || !hasWritesParam0Only(fnInfo, get(pNames, 0)) { return modelErr(clone(sigBad)); };
+        ps = mutBorrowedSeqElem(prog, storage, fnInfo, 0, get(pTys, 0));
+        if !ps.ok || !tokensEqual(&ps.elem, get(pTys, 2)) { return modelErr(clone(sigBad)); };
         return modelOk();
     };
-    if mtag.eqStr("seqPopMut") {
-        if nParams != 1 || !isIntType(retTy) || !hasWritesParam0Only(fnInfo, get(&pNames, 0)) { return modelErr(sigBad); };
-        ps = mutBorrowedSeqElem(prog, storage, fnInfo, 0, get(&pTys, 0));
-        if !ps.ok { return modelErr(sigBad); };
+    if tag is ModelKind::SeqPopMut {
+        if nParams != 1 || !isIntType(retTy) || !hasWritesParam0Only(fnInfo, get(pNames, 0)) { return modelErr(clone(sigBad)); };
+        ps = mutBorrowedSeqElem(prog, storage, fnInfo, 0, get(pTys, 0));
+        if !ps.ok { return modelErr(clone(sigBad)); };
         return modelOk();
     };
-    if mtag.eqStr("seqExtend") {
-        if nParams != 2 || !paramIsByValue(fnInfo, 0) { return modelErr(sigBad); };
-        ps = seqTypeElem(prog, storage, get(&pTys, 0));
-        os = borrowedSeqElem(prog, storage, fnInfo, 1, get(&pTys, 1));
+    if tag is ModelKind::SeqExtend {
+        if nParams != 2 || !paramIsByValue(fnInfo, 0) { return modelErr(clone(sigBad)); };
+        ps = seqTypeElem(prog, storage, get(pTys, 0));
+        os = borrowedSeqElem(prog, storage, fnInfo, 1, get(pTys, 1));
         rs = seqTypeElem(prog, storage, retTy);
-        if !ps.ok || !os.ok || !rs.ok || ps.base != rs.base || !tokensEqual(&ps.elem, &os.elem) || !tokensEqual(&ps.elem, &rs.elem) { return modelErr(sigBad); };
+        if !ps.ok || !os.ok || !rs.ok || ps.base != rs.base || !tokensEqual(&ps.elem, &os.elem) || !tokensEqual(&ps.elem, &rs.elem) { return modelErr(clone(sigBad)); };
         return modelOk();
     };
-    if mtag.eqStr("seqSliceCopy") {
-        if nParams != 3 || !paramIsByValue(fnInfo, 1) || !paramIsByValue(fnInfo, 2) || !isIntType(get(&pTys, 1)) || !isIntType(get(&pTys, 2)) { return modelErr(sigBad); };
-        ps = borrowedSeqElem(prog, storage, fnInfo, 0, get(&pTys, 0));
+    if tag is ModelKind::SeqSliceCopy {
+        if nParams != 3 || !paramIsByValue(fnInfo, 1) || !paramIsByValue(fnInfo, 2) || !isIntType(get(pTys, 1)) || !isIntType(get(pTys, 2)) { return modelErr(clone(sigBad)); };
+        ps = borrowedSeqElem(prog, storage, fnInfo, 0, get(pTys, 0));
         rs = seqTypeElem(prog, storage, retTy);
-        if !ps.ok || !rs.ok || !tokensEqual(&ps.elem, &rs.elem) { return modelErr(sigBad); };
+        if !ps.ok || !rs.ok || !tokensEqual(&ps.elem, &rs.elem) { return modelErr(clone(sigBad)); };
         return modelOk();
     };
-    if mtag.eqStr("sliceSub") {
-        if nParams != 3 || !paramIsByValue(fnInfo, 1) || !paramIsByValue(fnInfo, 2) || !isIntType(get(&pTys, 1)) || !isIntType(get(&pTys, 2)) { return modelErr(sigBad); };
-        ps = borrowedSliceElem(prog, storage, fnInfo, 0, get(&pTys, 0));
-        if !ps.ok { ps = sliceTypeElem(prog, storage, get(&pTys, 0)); };
+    if tag is ModelKind::SliceSub {
+        if nParams != 3 || !paramIsByValue(fnInfo, 1) || !paramIsByValue(fnInfo, 2) || !isIntType(get(pTys, 1)) || !isIntType(get(pTys, 2)) { return modelErr(clone(sigBad)); };
+        ps = borrowedSliceElem(prog, storage, fnInfo, 0, get(pTys, 0));
+        if !ps.ok && paramIsByValue(fnInfo, 0) { ps = sliceTypeElem(prog, storage, get(pTys, 0)); };
         rs = sliceTypeElem(prog, storage, retTy);
-        if !ps.ok || !rs.ok || !tokensEqual(&ps.elem, &rs.elem) { return modelErr(sigBad); };
+        if !ps.ok || !rs.ok || !tokensEqual(&ps.elem, &rs.elem) { return modelErr(clone(sigBad)); };
         return modelOk();
     };
-    return modelErr(sigBad);
+    return modelErr(clone(sigBad));
+};
+
+fn validateModelFnWithTag(
+    prog: &FullProgram,
+    storage: &StorageInfo,
+    checkToImpl: &HashMap<String, String>,
+    escapes: &UnverifiedEscapes,
+    fnInfo: &FnInfo,
+    mtag: &String
+) -> ModelCheckResult
+    [{}]
+    [{
+        affirm size(mtag.bytes) > 0 => return.ok === true => parseModelFnKind(mtag) is Option::Some;
+        affirm size(mtag.bytes) > 0
+            => return.ok === true
+            => !(fnInfo.meta.kind is FnKind::ExternFn);
+        affirm size(mtag.bytes) > 0
+            => return.ok === true
+            => !(fnInfo.meta.kind is FnKind::BuiltinWrapper);
+        affirm size(mtag.bytes) > 0
+            => return.ok === true
+            => !(fnInfo.meta.kind is FnKind::TraitStub);
+        affirm size(mtag.bytes) > 0 => return.ok === true => fnInfo.hasReturn === true;
+        affirm size(mtag.bytes) > 0
+            => return.ok === true
+            => parseModelFnKind(mtag) is Option::Some
+            => modelKindIsMutOp((parseModelFnKind(mtag) as Option::Some).value) === false
+            => size(fnInfo.specWrites) = 0;
+        affirm size(mtag.bytes) > 0
+            => return.ok === true
+            => parseModelFnKind(mtag) is Option::Some
+            => modelKindIsMutOp((parseModelFnKind(mtag) as Option::Some).value) === true
+            => size(fnInfo.specWrites) = 1;
+        affirm size(mtag.bytes) > 0
+            => return.ok === true
+            => parseModelFnKind(mtag) is Option::Some
+            => !((parseModelFnKind(mtag) as Option::Some).value is ModelKind::PhysicalBridge)
+            => size(fnInfo.params) = modelKindArity((parseModelFnKind(mtag) as Option::Some).value);
+        affirm size(mtag.bytes) > 0
+            => return.ok === true
+            => parseModelFnKind(mtag) is Option::Some
+            => modelKindNeedsFrom0((parseModelFnKind(mtag) as Option::Some).value) === true
+            => hasFromParam0(fnInfo) === true;
+        affirm size(mtag.bytes) > 0
+            => return.ok === true
+            => parseModelFnKind(mtag) is Option::Some
+            => modelKindIsMutOp((parseModelFnKind(mtag) as Option::Some).value) === false
+            => !((parseModelFnKind(mtag) as Option::Some).value is ModelKind::PhysicalBridge)
+            => modelKindArity((parseModelFnKind(mtag) as Option::Some).value) >= 1
+            => paramIsMutBorrowed(fnInfo, 0) === false;
+    }] ~ {
+    kindOpt = parseModelFnKind(mtag);
+    fg = validateModelFnFrontGate(prog, storage, checkToImpl, escapes, fnInfo, mtag, kindOpt);
+    if !fg.ok { return fg; };
+    if size(&mtag.bytes) = 0 { return fg; };
+    if kindOpt is Option::None {
+        return modelErr("unknown @model(".concatString(mtag).concatStr(") on ").concat(&fnInfo.name));
+    };
+    kind = (kindOpt as Option::Some).value;
+    mp = collectModelParams(fnInfo);
+    if !mp.ok {
+        return modelErr("invalid @model(".concatString(mtag).concatStr(") parameter in ").concat(&fnInfo.name));
+    };
+    if kind is ModelKind::PhysicalBridge { return fg; };
+    sigBad = "invalid @model(".concatString(mtag).concatStr(") signature in ").concat(&fnInfo.name);
+    return validateModelFnSignature(prog, storage, fnInfo, kind, &mp.tys, &mp.names, &sigBad);
+};
+fn validateModelFn(prog: &FullProgram, storage: &StorageInfo, checkToImpl: &HashMap<String, String>, escapes: &UnverifiedEscapes, fnInfo: &FnInfo) -> ModelCheckResult ~ {
+    mtag = effectiveModelTag(storage, checkToImpl, fnInfo);
+    return validateModelFnWithTag(prog, storage, checkToImpl, escapes, fnInfo, &mtag);
 };
 fn validateProgramModels(prog: &FullProgram, storage: &StorageInfo, checkToImpl: &HashMap<String, String>, allFns: &FnTable) -> ModelCheckResult ~ {
     let checkedSeq: HashSet<String> = HashSet::new();
     let checkedBox: HashSet<String> = HashSet::new();
+    let checkedSlice: HashSet<String> = HashSet::new();
+    entryTag = mirModelAttr(&prog.entry.meta.attrs);
+    if size(&entryTag.bytes) > 0 {
+        return modelErr("@model(".concatString(&entryTag).concatStr(") cannot be applied to main"));
+    };
     for de in &prog.defs {
         m = mirModelAttr(&de.attrs);
         if size(&m.bytes) > 0 {
             if m.eqStr("sequence") {
+                if !defKindIsType(de.kind) {
+                    return modelErr("@model(sequence) can only be applied to a struct: ".concatString(&de.canonicalName));
+                };
                 bn = baseNameView(&de.canonicalName);
                 if checkedSeq.insertBorrowed(&bn) {
                     bnS = bn.toString();
@@ -733,6 +1572,9 @@ fn validateProgramModels(prog: &FullProgram, storage: &StorageInfo, checkToImpl:
                     if !res.ok { return res; };
                 };
             } else if m.eqStr("box") {
+                if !defKindIsType(de.kind) {
+                    return modelErr("@model(box) can only be applied to a struct: ".concatString(&de.canonicalName));
+                };
                 bn = baseNameView(&de.canonicalName);
                 if checkedBox.insertBorrowed(&bn) {
                     bnS = bn.toString();
@@ -740,13 +1582,20 @@ fn validateProgramModels(prog: &FullProgram, storage: &StorageInfo, checkToImpl:
                     if !res.ok { return res; };
                 };
             } else if m.eqStr("slice") {
+                if !defKindIsType(de.kind) {
+                    return modelErr("@model(slice) can only be applied to a struct: ".concatString(&de.canonicalName));
+                };
                 bn = baseNameView(&de.canonicalName);
-                if checkedSeq.insertBorrowed(&bn) {
+                if checkedSlice.insertBorrowed(&bn) {
                     bnS = bn.toString();
                     res = validateModelSliceStruct(prog, &bnS);
                     if !res.ok { return res; };
                 };
-            } else if !isKnownFnModelTag(&m) {
+            } else if isKnownFnModelTag(&m) {
+                if !defKindIsFn(de.kind) {
+                    return modelErr("@model(".concatString(&m).concatStr(") can only be applied to a function: ").concat(&de.canonicalName));
+                };
+            } else {
                 return modelErr("unknown @model(".concatString(&m).concatStr(") on ").concat(&de.canonicalName));
             };
         };
@@ -763,15 +1612,63 @@ fn validateProgramModels(prog: &FullProgram, storage: &StorageInfo, checkToImpl:
             if !res.ok { return res; };
         };
     };
+    for sln in &storage.sliceNames {
+        if checkedSlice.insertBorrowed(sln) {
+            res = validateModelSliceStruct(prog, sln);
+            if !res.ok { return res; };
+        };
+    };
+    escapes = collectUnverifiedEscapes(prog, storage, checkToImpl, allFns);
+    for invRec in &prog.invariants {
+        ibn = baseNameView(&invRec.name);
+        if checkedSeq.contains(&ibn) || checkedBox.contains(&ibn) || checkedSlice.contains(&ibn) {
+            invId = integerAt(&invRec.tokens, 2);
+            if invId is Option::None || clausesContainUnverified(&prog.arena, &escapes.rules, &escapes.fns, (invId as Option::Some).value) {
+                return modelErr("@model struct ".concatString(&invRec.name).concatStr(" invariant cannot use unverified escapes (assume/axiom/extern)"));
+            };
+        };
+    };
     for fnInfo in &allFns.items {
-        res = validateModelFn(prog, storage, checkToImpl, fnInfo);
+        res = validateModelFn(prog, storage, checkToImpl, &escapes, fnInfo);
         if !res.ok { return res; };
     };
     return modelOk();
 };
 
 // AST proof builders for canonical @model struct invariants, preconditions, and postconditions.
-fn pushModelClause(base: &List<AstNode>, acc: ModelClausesAcc, pId: Int) -> ModelClausesAcc ~ {
+fn modelClauses1(base: &List<AstNode>, extra: List<AstNode>, p0: Int) -> ModelClausesResult
+    [{}]
+    [{ affirm return.ok === true; affirm size(return.clauses) = 1; }] ~ {
+    a0 = mkAssert(base, extra, p0);
+    return ModelClausesResult { ok: true, extra: a0.extra, clauses: [a0.id] };
+};
+fn modelClauses2(base: &List<AstNode>, extra: List<AstNode>, p0: Int, p1: Int) -> ModelClausesResult
+    [{}]
+    [{ affirm return.ok === true; affirm size(return.clauses) = 2; }] ~ {
+    a0 = mkAssert(base, extra, p0);
+    a1 = mkAssert(base, a0.extra, p1);
+    return ModelClausesResult { ok: true, extra: a1.extra, clauses: [a0.id, a1.id] };
+};
+fn modelClauses3(base: &List<AstNode>, extra: List<AstNode>, p0: Int, p1: Int, p2: Int) -> ModelClausesResult
+    [{}]
+    [{ affirm return.ok === true; affirm size(return.clauses) = 3; }] ~ {
+    a0 = mkAssert(base, extra, p0);
+    a1 = mkAssert(base, a0.extra, p1);
+    a2 = mkAssert(base, a1.extra, p2);
+    return ModelClausesResult { ok: true, extra: a2.extra, clauses: [a0.id, a1.id, a2.id] };
+};
+fn modelClauses4(base: &List<AstNode>, extra: List<AstNode>, p0: Int, p1: Int, p2: Int, p3: Int) -> ModelClausesResult
+    [{}]
+    [{ affirm return.ok === true; affirm size(return.clauses) = 4; }] ~ {
+    a0 = mkAssert(base, extra, p0);
+    a1 = mkAssert(base, a0.extra, p1);
+    a2 = mkAssert(base, a1.extra, p2);
+    a3 = mkAssert(base, a2.extra, p3);
+    return ModelClausesResult { ok: true, extra: a3.extra, clauses: [a0.id, a1.id, a2.id, a3.id] };
+};
+fn pushModelClause(base: &List<AstNode>, acc: ModelClausesAcc, pId: Int) -> ModelClausesAcc
+    [{}]
+    [{ affirm size(return.clauses) = size(acc.clauses) + 1; }] ~ {
     a = mkAssert(base, acc.extra, pId);
     clauses = acc.clauses;
     clauses.push(a.id);
@@ -1022,49 +1919,66 @@ fn addCanonicalModelInvariants(base: &List<AstNode>, extra: List<AstNode>, stora
     };
     return ModelInvsResult { extra: curExtra, invariants: out };
 };
-fn badModelClauses(extra: List<AstNode>) -> ModelClausesResult ~ {
+fn badModelClauses(extra: List<AstNode>) -> ModelClausesResult
+    [{}]
+    [{ affirm return.ok === false; affirm size(return.clauses) = 0; }]
+{
     return ModelClausesResult { ok: false, extra: extra, clauses: [] };
 };
-fn modelPreClauses(base: &List<AstNode>, extra: List<AstNode>, mtag: &String, fnInfo: &FnInfo) -> ModelClausesResult ~ {
-    if mtag.eqStr("boxNew") || mtag.eqStr("boxUnbox") || mtag.eqStr("boxDeref")
-        || mtag.eqStr("seqNew") || mtag.eqStr("seqLen") || mtag.eqStr("seqPush") || mtag.eqStr("seqPushMut")
-        || mtag.eqStr("sliceFromSeq") || mtag.eqStr("sliceClone") {
+fn isNonEmptyPreKind(k: ModelKind) -> Bool
+    [{}]
+    [{ affirm return === true => modelKindPreCount(k) = 1; }]
+{
+    if modelKindPreCount(k) != 1 { return false; };
+    match k {
+        ModelKind::SeqFirstRef | ModelKind::SeqLastRef | ModelKind::SeqFirst | ModelKind::SeqLast
+            | ModelKind::SeqPop | ModelKind::SeqPopMut => { return true; },
+        _ => { return false; },
+    };
+};
+
+fn modelPreClausesForKind(base: &List<AstNode>, extra: List<AstNode>, tag: ModelKind, fnInfo: &FnInfo) -> ModelClausesResult
+    [{}]
+    [{
+        affirm return.ok === true => modelKindPreCount(tag) >= 0;
+        affirm return.ok === true => size(return.clauses) = modelKindPreCount(tag);
+        affirm modelKindPreCount(tag) < 0 => return.ok === false;
+    }] ~ {
+    expectedPre = modelKindPreCount(tag);
+    if expectedPre < 0 { return badModelClauses(extra); };
+    if expectedPre = 0 {
         return ModelClausesResult { ok: true, extra: extra, clauses: [] };
     };
     p0Opt = fnParamNameAt(fnInfo, 0);
     if p0Opt is Option::None { return badModelClauses(extra); };
     p0 = (p0Opt as Option::Some).value;
-    if mtag.eqStr("seqWithCapacity") {
+    if tag is ModelKind::SeqWithCapacity && expectedPre = 1 {
         vc = mkAtom(base, extra, p0);
         z = mkInt(base, vc.extra, 0);
         r = mkRel(base, z.extra, AstRel::GtEq, vc.id, z.id);
-        acc = pushModelClause(base, ModelClausesAcc { extra: r.extra, clauses: [] }, r.id);
-        return ModelClausesResult { ok: true, extra: acc.extra, clauses: acc.clauses };
+        return modelClauses1(base, r.extra, r.id);
     };
-    if mtag.eqStr("seqFirstRef") || mtag.eqStr("seqLastRef") || mtag.eqStr("seqFirst") || mtag.eqStr("seqLast") || mtag.eqStr("seqPop") || mtag.eqStr("seqPopMut") {
+    if isNonEmptyPreKind(tag) {
         vl = mkAtom(base, extra, p0);
         lenF = mkFieldStr(base, vl.extra, vl.id, "len");
         z = mkInt(base, lenF.extra, 0);
         r = mkRel(base, z.extra, AstRel::Gt, lenF.id, z.id);
-        acc = pushModelClause(base, ModelClausesAcc { extra: r.extra, clauses: [] }, r.id);
-        return ModelClausesResult { ok: true, extra: acc.extra, clauses: acc.clauses };
+        return modelClauses1(base, r.extra, r.id);
     };
     p1Opt = fnParamNameAt(fnInfo, 1);
     if p1Opt is Option::None { return badModelClauses(extra); };
     p1 = (p1Opt as Option::Some).value;
-    if mtag.eqStr("seqGetRef") || mtag.eqStr("seqGet") || mtag.eqStr("seqSet") || mtag.eqStr("seqReplace") || mtag.eqStr("seqSwapRemove") || mtag.eqStr("seqSetMut") || mtag.eqStr("sliceGet") || mtag.eqStr("sliceGetRef") {
+    if expectedPre = 2 {
         vi1 = mkAtom(base, extra, clone(p1));
         z = mkInt(base, vi1.extra, 0);
         r1 = mkRel(base, z.extra, AstRel::GtEq, vi1.id, z.id);
-        acc = pushModelClause(base, ModelClausesAcc { extra: r1.extra, clauses: [] }, r1.id);
-        vi2 = mkAtom(base, acc.extra, p1);
+        vi2 = mkAtom(base, r1.extra, p1);
         vl = mkAtom(base, vi2.extra, p0);
         lenF = mkFieldStr(base, vl.extra, vl.id, "len");
         r2 = mkRel(base, lenF.extra, AstRel::Lt, vi2.id, lenF.id);
-        acc = pushModelClause(base, ModelClausesAcc { extra: r2.extra, clauses: acc.clauses }, r2.id);
-        return ModelClausesResult { ok: true, extra: acc.extra, clauses: acc.clauses };
+        return modelClauses2(base, r2.extra, r1.id, r2.id);
     };
-    if mtag.eqStr("seqExtend") {
+    if tag is ModelKind::SeqExtend && expectedPre = 1 {
         vo = mkAtom(base, extra, p1);
         oLen = mkFieldStr(base, vo.extra, vo.id, "len");
         mx = mkInt(base, oLen.extra, 9223372036854775807);
@@ -1072,78 +1986,138 @@ fn modelPreClauses(base: &List<AstNode>, extra: List<AstNode>, mtag: &String, fn
         lLen = mkFieldStr(base, vl.extra, vl.id, "len");
         room = mkPrimOp(base, lLen.extra, AstPrim::Minus, [mx.id, lLen.id]);
         r = mkRel(base, room.extra, AstRel::LtEq, oLen.id, room.id);
-        acc = pushModelClause(base, ModelClausesAcc { extra: r.extra, clauses: [] }, r.id);
-        return ModelClausesResult { ok: true, extra: acc.extra, clauses: acc.clauses };
+        return modelClauses1(base, r.extra, r.id);
     };
-    if mtag.eqStr("seqSliceCopy") || mtag.eqStr("sliceSub") {
+    if expectedPre = 3 {
         p2Opt = fnParamNameAt(fnInfo, 2);
         if p2Opt is Option::None { return badModelClauses(extra); };
         p2 = (p2Opt as Option::Some).value;
         vf1 = mkAtom(base, extra, clone(p1));
         z = mkInt(base, vf1.extra, 0);
         r1 = mkRel(base, z.extra, AstRel::GtEq, vf1.id, z.id);
-        acc = pushModelClause(base, ModelClausesAcc { extra: r1.extra, clauses: [] }, r1.id);
-        vf2 = mkAtom(base, acc.extra, p1);
+        vf2 = mkAtom(base, r1.extra, p1);
         vt1 = mkAtom(base, vf2.extra, clone(p2));
         r2 = mkRel(base, vt1.extra, AstRel::LtEq, vf2.id, vt1.id);
-        acc = pushModelClause(base, ModelClausesAcc { extra: r2.extra, clauses: acc.clauses }, r2.id);
-        vt2 = mkAtom(base, acc.extra, p2);
+        vt2 = mkAtom(base, r2.extra, p2);
         vl = mkAtom(base, vt2.extra, p0);
         lLen = mkFieldStr(base, vl.extra, vl.id, "len");
         r3 = mkRel(base, lLen.extra, AstRel::LtEq, vt2.id, lLen.id);
-        acc = pushModelClause(base, ModelClausesAcc { extra: r3.extra, clauses: acc.clauses }, r3.id);
-        return ModelClausesResult { ok: true, extra: acc.extra, clauses: acc.clauses };
+        return modelClauses3(base, r3.extra, r1.id, r2.id, r3.id);
     };
     return badModelClauses(extra);
 };
-fn modelPostClauses(base: &List<AstNode>, extra: List<AstNode>, mtag: &String, fnInfo: &FnInfo) -> ModelClausesResult ~ {
-    if mtag.eqStr("seqNew") || mtag.eqStr("seqWithCapacity") {
+fn modelPreClauses(base: &List<AstNode>, extra: List<AstNode>, mtag: &String, fnInfo: &FnInfo) -> ModelClausesResult
+    [{}]
+    [{
+        affirm return.ok === true => optModelKindPreCount(parseModelFnKind(mtag)) >= 0;
+        affirm return.ok === true
+            => size(return.clauses) = optModelKindPreCount(parseModelFnKind(mtag));
+        affirm optModelKindPreCount(parseModelFnKind(mtag)) < 0 => return.ok === false;
+    }] ~ {
+    mk = parseModelFnKind(mtag);
+    if mk is Option::None { return badModelClauses(extra); };
+    return modelPreClausesForKind(base, extra, (mk as Option::Some).value, fnInfo);
+};
+fn modelPostClauses1(base: &List<AstNode>, extra: List<AstNode>, tag: ModelKind, fnInfo: &FnInfo) -> ModelClausesResult
+    [{}]
+    [{ affirm return.ok === true => size(return.clauses) = 1; }] ~ {
+    if tag is ModelKind::SeqNew || tag is ModelKind::SeqWithCapacity {
         vr = mkAtomStr(base, extra, "return");
         rLen = mkFieldStr(base, vr.extra, vr.id, "len");
         z = mkInt(base, rLen.extra, 0);
         eq = mkRel(base, z.extra, AstRel::Eq, rLen.id, z.id);
-        acc = pushModelClause(base, ModelClausesAcc { extra: eq.extra, clauses: [] }, eq.id);
-        return ModelClausesResult { ok: true, extra: acc.extra, clauses: acc.clauses };
+        return modelClauses1(base, eq.extra, eq.id);
     };
     p0Opt = fnParamNameAt(fnInfo, 0);
     if p0Opt is Option::None { return badModelClauses(extra); };
     p0 = (p0Opt as Option::Some).value;
-    if mtag.eqStr("boxNew") {
+    if tag is ModelKind::BoxNew {
         vr = mkAtomStr(base, extra, "return");
         rBlk = mkFieldStr(base, vr.extra, vr.id, "blk");
         z = mkInt(base, rBlk.extra, 0);
         el = pBlkAt(base, z.extra, rBlk.id, z.id);
         vx = mkAtom(base, el.extra, p0);
         eq = mkRel(base, vx.extra, AstRel::Eq, el.id, vx.id);
-        acc = pushModelClause(base, ModelClausesAcc { extra: eq.extra, clauses: [] }, eq.id);
-        return ModelClausesResult { ok: true, extra: acc.extra, clauses: acc.clauses };
+        return modelClauses1(base, eq.extra, eq.id);
     };
-    if mtag.eqStr("boxUnbox") || mtag.eqStr("boxDeref") {
+    if tag is ModelKind::BoxUnbox || tag is ModelKind::BoxDeref {
         vr = mkAtomStr(base, extra, "return");
         vb = mkAtom(base, vr.extra, p0);
         bBlk = mkFieldStr(base, vb.extra, vb.id, "blk");
         z = mkInt(base, bBlk.extra, 0);
         el = pBlkAt(base, z.extra, bBlk.id, z.id);
         eq = mkRel(base, el.extra, AstRel::Eq, vr.id, el.id);
-        acc = pushModelClause(base, ModelClausesAcc { extra: eq.extra, clauses: [] }, eq.id);
-        return ModelClausesResult { ok: true, extra: acc.extra, clauses: acc.clauses };
+        return modelClauses1(base, eq.extra, eq.id);
     };
-    if mtag.eqStr("seqLen") {
+    if tag is ModelKind::SeqLen {
         vr = mkAtomStr(base, extra, "return");
         vl = mkAtom(base, vr.extra, p0);
         lLen = mkFieldStr(base, vl.extra, vl.id, "len");
         eq = mkRel(base, lLen.extra, AstRel::Eq, vr.id, lLen.id);
-        acc = pushModelClause(base, ModelClausesAcc { extra: eq.extra, clauses: [] }, eq.id);
-        return ModelClausesResult { ok: true, extra: acc.extra, clauses: acc.clauses };
+        return modelClauses1(base, eq.extra, eq.id);
     };
-    if mtag.eqStr("sliceFromSeq") || mtag.eqStr("sliceClone") {
+    if tag is ModelKind::SeqFirstRef || tag is ModelKind::SeqFirst {
+        vr = mkAtomStr(base, extra, "return");
+        vl = mkAtom(base, vr.extra, p0);
+        lBlk = mkFieldStr(base, vl.extra, vl.id, "blk");
+        z = mkInt(base, lBlk.extra, 0);
+        el = pBlkAt(base, z.extra, lBlk.id, z.id);
+        eq = mkRel(base, el.extra, AstRel::Eq, vr.id, el.id);
+        return modelClauses1(base, eq.extra, eq.id);
+    };
+    if tag is ModelKind::SeqLastRef || tag is ModelKind::SeqLast {
+        vr = mkAtomStr(base, extra, "return");
+        vl1 = mkAtom(base, vr.extra, clone(p0));
+        lBlk = mkFieldStr(base, vl1.extra, vl1.id, "blk");
+        vl2 = mkAtom(base, lBlk.extra, p0);
+        lLen = mkFieldStr(base, vl2.extra, vl2.id, "len");
+        one = mkInt(base, lLen.extra, 1);
+        idx = mkPrimOp(base, one.extra, AstPrim::Minus, [lLen.id, one.id]);
+        el = pBlkAt(base, idx.extra, lBlk.id, idx.id);
+        eq = mkRel(base, el.extra, AstRel::Eq, vr.id, el.id);
+        return modelClauses1(base, eq.extra, eq.id);
+    };
+    p1Opt = fnParamNameAt(fnInfo, 1);
+    if p1Opt is Option::None { return badModelClauses(extra); };
+    p1 = (p1Opt as Option::Some).value;
+    if tag is ModelKind::SliceGet || tag is ModelKind::SliceGetRef {
+        vr = mkAtomStr(base, extra, "return");
+        vs = mkAtom(base, vr.extra, clone(p0));
+        sBlk = mkFieldStr(base, vs.extra, vs.id, "blk");
+        vs2 = mkAtom(base, sBlk.extra, p0);
+        sAddr = mkFieldStr(base, vs2.extra, vs2.id, "addr");
+        sIdx = mkPrimOp(base, sAddr.extra, AstPrim::AddrIdx, [sAddr.id]);
+        vi = mkAtom(base, sIdx.extra, p1);
+        idx = mkPrimOp(base, vi.extra, AstPrim::Plus, [sIdx.id, vi.id]);
+        aS = pBlkAt(base, idx.extra, sBlk.id, idx.id);
+        eq = mkRel(base, aS.extra, AstRel::Eq, vr.id, aS.id);
+        return modelClauses1(base, eq.extra, eq.id);
+    };
+    if tag is ModelKind::SeqGetRef || tag is ModelKind::SeqGet {
+        vr = mkAtomStr(base, extra, "return");
+        vl = mkAtom(base, vr.extra, p0);
+        lBlk = mkFieldStr(base, vl.extra, vl.id, "blk");
+        vi = mkAtom(base, lBlk.extra, p1);
+        el = pBlkAt(base, vi.extra, lBlk.id, vi.id);
+        eq = mkRel(base, el.extra, AstRel::Eq, vr.id, el.id);
+        return modelClauses1(base, eq.extra, eq.id);
+    };
+    return badModelClauses(extra);
+};
+
+fn modelPostClauses2(base: &List<AstNode>, extra: List<AstNode>, tag: ModelKind, fnInfo: &FnInfo) -> ModelClausesResult
+    [{}]
+    [{ affirm return.ok === true => size(return.clauses) = 2; }] ~ {
+    p0Opt = fnParamNameAt(fnInfo, 0);
+    if p0Opt is Option::None { return badModelClauses(extra); };
+    p0 = (p0Opt as Option::Some).value;
+    if tag is ModelKind::SliceFromSeq || tag is ModelKind::SliceClone {
         vr1 = mkAtomStr(base, extra, "return");
         rLen1 = mkFieldStr(base, vr1.extra, vr1.id, "len");
         vl1 = mkAtom(base, rLen1.extra, clone(p0));
         lLen1 = mkFieldStr(base, vl1.extra, vl1.id, "len");
         r1 = mkRel(base, lLen1.extra, AstRel::Eq, rLen1.id, lLen1.id);
-        acc = pushModelClause(base, ModelClausesAcc { extra: r1.extra, clauses: [] }, r1.id);
-        z = mkInt(base, acc.extra, 0);
+        z = mkInt(base, r1.extra, 0);
         vr2 = mkAtomStr(base, z.extra, "return");
         rLen2 = mkFieldStr(base, vr2.extra, vr2.id, "len");
         vr3 = mkAtomStr(base, rLen2.extra, "return");
@@ -1157,7 +2131,7 @@ fn modelPostClauses(base: &List<AstNode>, extra: List<AstNode>, mtag: &String, f
         vl2 = mkAtom(base, aR.extra, clone(p0));
         lBlk = mkFieldStr(base, vl2.extra, vl2.id, "blk");
         vj2 = mkBVarStr(base, lBlk.extra, "j");
-        if mtag.eqStr("sliceClone") {
+        if tag is ModelKind::SliceClone {
             vl3 = mkAtom(base, vj2.extra, p0);
             lAddr = mkFieldStr(base, vl3.extra, vl3.id, "addr");
             lIdx = mkPrimOp(base, lAddr.extra, AstPrim::AddrIdx, [lAddr.id]);
@@ -1165,39 +2139,14 @@ fn modelPostClauses(base: &List<AstNode>, extra: List<AstNode>, mtag: &String, f
             aL = pBlkAt(base, srcIdx.extra, lBlk.id, srcIdx.id);
             eq = mkRel(base, aL.extra, AstRel::Eq, aR.id, aL.id);
             fa = pRangeForall(base, eq.extra, String::fromStr("j"), z.id, rLen2.id, eq.id);
-            acc = pushModelClause(base, ModelClausesAcc { extra: fa.extra, clauses: acc.clauses }, fa.id);
-            return ModelClausesResult { ok: true, extra: acc.extra, clauses: acc.clauses };
+            return modelClauses2(base, fa.extra, r1.id, fa.id);
         };
         aL = pBlkAt(base, vj2.extra, lBlk.id, vj2.id);
         eq = mkRel(base, aL.extra, AstRel::Eq, aR.id, aL.id);
         fa = pRangeForall(base, eq.extra, String::fromStr("j"), z.id, rLen2.id, eq.id);
-        acc = pushModelClause(base, ModelClausesAcc { extra: fa.extra, clauses: acc.clauses }, fa.id);
-        return ModelClausesResult { ok: true, extra: acc.extra, clauses: acc.clauses };
+        return modelClauses2(base, fa.extra, r1.id, fa.id);
     };
-    if mtag.eqStr("seqFirstRef") || mtag.eqStr("seqFirst") {
-        vr = mkAtomStr(base, extra, "return");
-        vl = mkAtom(base, vr.extra, p0);
-        lBlk = mkFieldStr(base, vl.extra, vl.id, "blk");
-        z = mkInt(base, lBlk.extra, 0);
-        el = pBlkAt(base, z.extra, lBlk.id, z.id);
-        eq = mkRel(base, el.extra, AstRel::Eq, vr.id, el.id);
-        acc = pushModelClause(base, ModelClausesAcc { extra: eq.extra, clauses: [] }, eq.id);
-        return ModelClausesResult { ok: true, extra: acc.extra, clauses: acc.clauses };
-    };
-    if mtag.eqStr("seqLastRef") || mtag.eqStr("seqLast") {
-        vr = mkAtomStr(base, extra, "return");
-        vl1 = mkAtom(base, vr.extra, clone(p0));
-        lBlk = mkFieldStr(base, vl1.extra, vl1.id, "blk");
-        vl2 = mkAtom(base, lBlk.extra, p0);
-        lLen = mkFieldStr(base, vl2.extra, vl2.id, "len");
-        one = mkInt(base, lLen.extra, 1);
-        idx = mkPrimOp(base, one.extra, AstPrim::Minus, [lLen.id, one.id]);
-        el = pBlkAt(base, idx.extra, lBlk.id, idx.id);
-        eq = mkRel(base, el.extra, AstRel::Eq, vr.id, el.id);
-        acc = pushModelClause(base, ModelClausesAcc { extra: eq.extra, clauses: [] }, eq.id);
-        return ModelClausesResult { ok: true, extra: acc.extra, clauses: acc.clauses };
-    };
-    if mtag.eqStr("seqPop") {
+    if tag is ModelKind::SeqPop {
         vr1 = mkAtomStr(base, extra, "return");
         rLen1 = mkFieldStr(base, vr1.extra, vr1.id, "len");
         vl1 = mkAtom(base, rLen1.extra, clone(p0));
@@ -1205,8 +2154,7 @@ fn modelPostClauses(base: &List<AstNode>, extra: List<AstNode>, mtag: &String, f
         one = mkInt(base, lLen1.extra, 1);
         diff = mkPrimOp(base, one.extra, AstPrim::Minus, [lLen1.id, one.id]);
         r1 = mkRel(base, diff.extra, AstRel::Eq, rLen1.id, diff.id);
-        acc = pushModelClause(base, ModelClausesAcc { extra: r1.extra, clauses: [] }, r1.id);
-        z = mkInt(base, acc.extra, 0);
+        z = mkInt(base, r1.extra, 0);
         vr2 = mkAtomStr(base, z.extra, "return");
         rLen2 = mkFieldStr(base, vr2.extra, vr2.id, "len");
         vr3 = mkAtomStr(base, rLen2.extra, "return");
@@ -1219,362 +2167,22 @@ fn modelPostClauses(base: &List<AstNode>, extra: List<AstNode>, mtag: &String, f
         aL = pBlkAt(base, vj2.extra, lBlk.id, vj2.id);
         eq = mkRel(base, aL.extra, AstRel::Eq, aR.id, aL.id);
         fa = pRangeForall(base, eq.extra, String::fromStr("j"), z.id, rLen2.id, eq.id);
-        acc = pushModelClause(base, ModelClausesAcc { extra: fa.extra, clauses: acc.clauses }, fa.id);
-        return ModelClausesResult { ok: true, extra: acc.extra, clauses: acc.clauses };
-    };
-    if mtag.eqStr("seqPopMut") {
-        vr = mkAtomStr(base, extra, "return");
-        z0 = mkInt(base, vr.extra, 0);
-        r0 = mkRel(base, z0.extra, AstRel::Eq, vr.id, z0.id);
-        acc = pushModelClause(base, ModelClausesAcc { extra: r0.extra, clauses: [] }, r0.id);
-        vc1 = mkAtom(base, acc.extra, clone(p0));
-        cLen1 = mkFieldStr(base, vc1.extra, vc1.id, "len");
-        vo1 = mkOld(base, cLen1.extra, clone(p0));
-        oLen1 = mkFieldStr(base, vo1.extra, vo1.id, "len");
-        one = mkInt(base, oLen1.extra, 1);
-        diff = mkPrimOp(base, one.extra, AstPrim::Minus, [oLen1.id, one.id]);
-        r1 = mkRel(base, diff.extra, AstRel::Eq, cLen1.id, diff.id);
-        acc = pushModelClause(base, ModelClausesAcc { extra: r1.extra, clauses: acc.clauses }, r1.id);
-        z = mkInt(base, acc.extra, 0);
-        vc2 = mkAtom(base, z.extra, clone(p0));
-        cLen2 = mkFieldStr(base, vc2.extra, vc2.id, "len");
-        vc3 = mkAtom(base, cLen2.extra, clone(p0));
-        cBlk = mkFieldStr(base, vc3.extra, vc3.id, "blk");
-        vo2 = mkOld(base, cBlk.extra, p0);
-        oBlk = mkFieldStr(base, vo2.extra, vo2.id, "blk");
-        vj1 = mkBVarStr(base, oBlk.extra, "j");
-        aC = pBlkAt(base, vj1.extra, cBlk.id, vj1.id);
-        vj2 = mkBVarStr(base, aC.extra, "j");
-        aO = pBlkAt(base, vj2.extra, oBlk.id, vj2.id);
-        eq = mkRel(base, aO.extra, AstRel::Eq, aC.id, aO.id);
-        fa = pRangeForall(base, eq.extra, String::fromStr("j"), z.id, cLen2.id, eq.id);
-        acc = pushModelClause(base, ModelClausesAcc { extra: fa.extra, clauses: acc.clauses }, fa.id);
-        return ModelClausesResult { ok: true, extra: acc.extra, clauses: acc.clauses };
+        return modelClauses2(base, fa.extra, r1.id, fa.id);
     };
     p1Opt = fnParamNameAt(fnInfo, 1);
     if p1Opt is Option::None { return badModelClauses(extra); };
     p1 = (p1Opt as Option::Some).value;
-    if mtag.eqStr("sliceGet") || mtag.eqStr("sliceGetRef") {
-        vr = mkAtomStr(base, extra, "return");
-        vs = mkAtom(base, vr.extra, clone(p0));
-        sBlk = mkFieldStr(base, vs.extra, vs.id, "blk");
-        vs2 = mkAtom(base, sBlk.extra, p0);
-        sAddr = mkFieldStr(base, vs2.extra, vs2.id, "addr");
-        sIdx = mkPrimOp(base, sAddr.extra, AstPrim::AddrIdx, [sAddr.id]);
-        vi = mkAtom(base, sIdx.extra, p1);
-        idx = mkPrimOp(base, vi.extra, AstPrim::Plus, [sIdx.id, vi.id]);
-        aS = pBlkAt(base, idx.extra, sBlk.id, idx.id);
-        eq = mkRel(base, aS.extra, AstRel::Eq, vr.id, aS.id);
-        acc = pushModelClause(base, ModelClausesAcc { extra: eq.extra, clauses: [] }, eq.id);
-        return ModelClausesResult { ok: true, extra: acc.extra, clauses: acc.clauses };
-    };
-    if mtag.eqStr("seqGetRef") || mtag.eqStr("seqGet") {
-        vr = mkAtomStr(base, extra, "return");
-        vl = mkAtom(base, vr.extra, p0);
-        lBlk = mkFieldStr(base, vl.extra, vl.id, "blk");
-        vi = mkAtom(base, lBlk.extra, p1);
-        el = pBlkAt(base, vi.extra, lBlk.id, vi.id);
-        eq = mkRel(base, el.extra, AstRel::Eq, vr.id, el.id);
-        acc = pushModelClause(base, ModelClausesAcc { extra: eq.extra, clauses: [] }, eq.id);
-        return ModelClausesResult { ok: true, extra: acc.extra, clauses: acc.clauses };
-    };
-    if mtag.eqStr("seqPush") {
-        vr1 = mkAtomStr(base, extra, "return");
-        rLen = mkFieldStr(base, vr1.extra, vr1.id, "len");
-        vl1 = mkAtom(base, rLen.extra, clone(p0));
-        lLen1 = mkFieldStr(base, vl1.extra, vl1.id, "len");
-        one = mkInt(base, lLen1.extra, 1);
-        plus1 = mkPrimOp(base, one.extra, AstPrim::Plus, [lLen1.id, one.id]);
-        r1 = mkRel(base, plus1.extra, AstRel::Eq, rLen.id, plus1.id);
-        acc = pushModelClause(base, ModelClausesAcc { extra: r1.extra, clauses: [] }, r1.id);
-        vr2 = mkAtomStr(base, acc.extra, "return");
-        rBlk1 = mkFieldStr(base, vr2.extra, vr2.id, "blk");
-        vl2 = mkAtom(base, rBlk1.extra, clone(p0));
-        lLen2 = mkFieldStr(base, vl2.extra, vl2.id, "len");
-        aLast = pBlkAt(base, lLen2.extra, rBlk1.id, lLen2.id);
-        vx = mkAtom(base, aLast.extra, p1);
-        r2 = mkRel(base, vx.extra, AstRel::Eq, aLast.id, vx.id);
-        acc = pushModelClause(base, ModelClausesAcc { extra: r2.extra, clauses: acc.clauses }, r2.id);
-        z = mkInt(base, acc.extra, 0);
-        vl3 = mkAtom(base, z.extra, clone(p0));
-        lLen3 = mkFieldStr(base, vl3.extra, vl3.id, "len");
-        vr3 = mkAtomStr(base, lLen3.extra, "return");
-        rBlk2 = mkFieldStr(base, vr3.extra, vr3.id, "blk");
-        vl4 = mkAtom(base, rBlk2.extra, p0);
-        lBlk = mkFieldStr(base, vl4.extra, vl4.id, "blk");
-        vj1 = mkBVarStr(base, lBlk.extra, "j");
-        aR = pBlkAt(base, vj1.extra, rBlk2.id, vj1.id);
-        vj2 = mkBVarStr(base, aR.extra, "j");
-        aL = pBlkAt(base, vj2.extra, lBlk.id, vj2.id);
-        eq = mkRel(base, aL.extra, AstRel::Eq, aR.id, aL.id);
-        fa = pRangeForall(base, eq.extra, String::fromStr("j"), z.id, lLen3.id, eq.id);
-        acc = pushModelClause(base, ModelClausesAcc { extra: fa.extra, clauses: acc.clauses }, fa.id);
-        return ModelClausesResult { ok: true, extra: acc.extra, clauses: acc.clauses };
-    };
-    if mtag.eqStr("seqPushMut") {
-        vr = mkAtomStr(base, extra, "return");
-        z0 = mkInt(base, vr.extra, 0);
-        r0 = mkRel(base, z0.extra, AstRel::Eq, vr.id, z0.id);
-        acc = pushModelClause(base, ModelClausesAcc { extra: r0.extra, clauses: [] }, r0.id);
-        vc1 = mkAtom(base, acc.extra, clone(p0));
-        cLen = mkFieldStr(base, vc1.extra, vc1.id, "len");
-        vo1 = mkOld(base, cLen.extra, clone(p0));
-        oLen1 = mkFieldStr(base, vo1.extra, vo1.id, "len");
-        one = mkInt(base, oLen1.extra, 1);
-        plus1 = mkPrimOp(base, one.extra, AstPrim::Plus, [oLen1.id, one.id]);
-        r1 = mkRel(base, plus1.extra, AstRel::Eq, cLen.id, plus1.id);
-        acc = pushModelClause(base, ModelClausesAcc { extra: r1.extra, clauses: acc.clauses }, r1.id);
-        vc2 = mkAtom(base, acc.extra, clone(p0));
-        cBlk1 = mkFieldStr(base, vc2.extra, vc2.id, "blk");
-        vo2 = mkOld(base, cBlk1.extra, clone(p0));
-        oLen2 = mkFieldStr(base, vo2.extra, vo2.id, "len");
-        aLast = pBlkAt(base, oLen2.extra, cBlk1.id, oLen2.id);
-        vx = mkAtom(base, aLast.extra, p1);
-        r2 = mkRel(base, vx.extra, AstRel::Eq, aLast.id, vx.id);
-        acc = pushModelClause(base, ModelClausesAcc { extra: r2.extra, clauses: acc.clauses }, r2.id);
-        z = mkInt(base, acc.extra, 0);
-        vo3 = mkOld(base, z.extra, clone(p0));
-        oLen3 = mkFieldStr(base, vo3.extra, vo3.id, "len");
-        vc3 = mkAtom(base, oLen3.extra, clone(p0));
-        cBlk2 = mkFieldStr(base, vc3.extra, vc3.id, "blk");
-        vo4 = mkOld(base, cBlk2.extra, p0);
-        oBlk = mkFieldStr(base, vo4.extra, vo4.id, "blk");
-        vj1 = mkBVarStr(base, oBlk.extra, "j");
-        aC = pBlkAt(base, vj1.extra, cBlk2.id, vj1.id);
-        vj2 = mkBVarStr(base, aC.extra, "j");
-        aO = pBlkAt(base, vj2.extra, oBlk.id, vj2.id);
-        eq = mkRel(base, aO.extra, AstRel::Eq, aC.id, aO.id);
-        fa = pRangeForall(base, eq.extra, String::fromStr("j"), z.id, oLen3.id, eq.id);
-        acc = pushModelClause(base, ModelClausesAcc { extra: fa.extra, clauses: acc.clauses }, fa.id);
-        return ModelClausesResult { ok: true, extra: acc.extra, clauses: acc.clauses };
-    };
-    if mtag.eqStr("seqExtend") {
-        vr1 = mkAtomStr(base, extra, "return");
-        rLen1 = mkFieldStr(base, vr1.extra, vr1.id, "len");
-        vl1 = mkAtom(base, rLen1.extra, clone(p0));
-        lLen1 = mkFieldStr(base, vl1.extra, vl1.id, "len");
-        vo1 = mkAtom(base, lLen1.extra, clone(p1));
-        oLen1 = mkFieldStr(base, vo1.extra, vo1.id, "len");
-        sumL = mkPrimOp(base, oLen1.extra, AstPrim::Plus, [lLen1.id, oLen1.id]);
-        r1 = mkRel(base, sumL.extra, AstRel::Eq, rLen1.id, sumL.id);
-        acc = pushModelClause(base, ModelClausesAcc { extra: r1.extra, clauses: [] }, r1.id);
-        // forall j in 0..l.len: at(return.blk, j) = at(l.blk, j)
-        z = mkInt(base, acc.extra, 0);
-        vl2 = mkAtom(base, z.extra, clone(p0));
-        lLen2 = mkFieldStr(base, vl2.extra, vl2.id, "len");
-        vr2 = mkAtomStr(base, lLen2.extra, "return");
-        rBlk1 = mkFieldStr(base, vr2.extra, vr2.id, "blk");
-        vl3 = mkAtom(base, rBlk1.extra, clone(p0));
-        lBlk = mkFieldStr(base, vl3.extra, vl3.id, "blk");
-        vj1 = mkBVarStr(base, lBlk.extra, "j");
-        aR1 = pBlkAt(base, vj1.extra, rBlk1.id, vj1.id);
-        vj2 = mkBVarStr(base, aR1.extra, "j");
-        aL1 = pBlkAt(base, vj2.extra, lBlk.id, vj2.id);
-        eq1 = mkRel(base, aL1.extra, AstRel::Eq, aR1.id, aL1.id);
-        fa1 = pRangeForall(base, eq1.extra, String::fromStr("j"), z.id, lLen2.id, eq1.id);
-        acc = pushModelClause(base, ModelClausesAcc { extra: fa1.extra, clauses: acc.clauses }, fa1.id);
-        // forall j in l.len..return.len: at(return.blk, j) = at(other.blk, j - l.len)
-        vl4 = mkAtom(base, acc.extra, clone(p0));
-        lLen3 = mkFieldStr(base, vl4.extra, vl4.id, "len");
-        vr3 = mkAtomStr(base, lLen3.extra, "return");
-        rLen2 = mkFieldStr(base, vr3.extra, vr3.id, "len");
-        vr4 = mkAtomStr(base, rLen2.extra, "return");
-        rBlk2 = mkFieldStr(base, vr4.extra, vr4.id, "blk");
-        vo2 = mkAtom(base, rBlk2.extra, p1);
-        oBlk = mkFieldStr(base, vo2.extra, vo2.id, "blk");
-        vl5 = mkAtom(base, oBlk.extra, p0);
-        lLen4 = mkFieldStr(base, vl5.extra, vl5.id, "len");
-        vj3 = mkBVarStr(base, lLen4.extra, "j");
-        aR2 = pBlkAt(base, vj3.extra, rBlk2.id, vj3.id);
-        vj4 = mkBVarStr(base, aR2.extra, "j");
-        subIdx = mkPrimOp(base, vj4.extra, AstPrim::Minus, [vj4.id, lLen4.id]);
-        aO = pBlkAt(base, subIdx.extra, oBlk.id, subIdx.id);
-        eq2 = mkRel(base, aO.extra, AstRel::Eq, aR2.id, aO.id);
-        fa2 = pRangeForall(base, eq2.extra, String::fromStr("j"), lLen3.id, rLen2.id, eq2.id);
-        acc = pushModelClause(base, ModelClausesAcc { extra: fa2.extra, clauses: acc.clauses }, fa2.id);
-        return ModelClausesResult { ok: true, extra: acc.extra, clauses: acc.clauses };
-    };
-    if mtag.eqStr("seqSwapRemove") {
-        // return.0.len = l.len - 1
-        vr1 = mkAtomStr(base, extra, "return");
-        rt0a = mkTupleIndex(base, vr1.extra, vr1.id, 0);
-        rLen1 = mkFieldStr(base, rt0a.extra, rt0a.id, "len");
-        vl1 = mkAtom(base, rLen1.extra, clone(p0));
-        lLen1 = mkFieldStr(base, vl1.extra, vl1.id, "len");
-        one1 = mkInt(base, lLen1.extra, 1);
-        diff1 = mkPrimOp(base, one1.extra, AstPrim::Minus, [lLen1.id, one1.id]);
-        r1 = mkRel(base, diff1.extra, AstRel::Eq, rLen1.id, diff1.id);
-        acc = pushModelClause(base, ModelClausesAcc { extra: r1.extra, clauses: [] }, r1.id);
-        // return.1 = at(l.blk, i)
-        vr2 = mkAtomStr(base, acc.extra, "return");
-        rt1 = mkTupleIndex(base, vr2.extra, vr2.id, 1);
-        vl2 = mkAtom(base, rt1.extra, clone(p0));
-        lBlk1 = mkFieldStr(base, vl2.extra, vl2.id, "blk");
-        vi1 = mkAtom(base, lBlk1.extra, clone(p1));
-        aOld = pBlkAt(base, vi1.extra, lBlk1.id, vi1.id);
-        r2 = mkRel(base, aOld.extra, AstRel::Eq, rt1.id, aOld.id);
-        acc = pushModelClause(base, ModelClausesAcc { extra: r2.extra, clauses: acc.clauses }, r2.id);
-        // forall j in 0..return.0.len, j != i: at(return.0.blk, j) = at(l.blk, j)
-        z = mkInt(base, acc.extra, 0);
-        vr3 = mkAtomStr(base, z.extra, "return");
-        rt0b = mkTupleIndex(base, vr3.extra, vr3.id, 0);
-        rLen2 = mkFieldStr(base, rt0b.extra, rt0b.id, "len");
-        vi2 = mkAtom(base, rLen2.extra, clone(p1));
-        vr4 = mkAtomStr(base, vi2.extra, "return");
-        rt0c = mkTupleIndex(base, vr4.extra, vr4.id, 0);
-        rBlk1 = mkFieldStr(base, rt0c.extra, rt0c.id, "blk");
-        vl3 = mkAtom(base, rBlk1.extra, clone(p0));
-        lBlk2 = mkFieldStr(base, vl3.extra, vl3.id, "blk");
-        vj1 = mkBVarStr(base, lBlk2.extra, "j");
-        aR1 = pBlkAt(base, vj1.extra, rBlk1.id, vj1.id);
-        vj2 = mkBVarStr(base, aR1.extra, "j");
-        aL1 = pBlkAt(base, vj2.extra, lBlk2.id, vj2.id);
-        eq1 = mkRel(base, aL1.extra, AstRel::Eq, aR1.id, aL1.id);
-        fa = pRangeNeForall(base, eq1.extra, String::fromStr("j"), z.id, rLen2.id, vi2.id, eq1.id);
-        acc = pushModelClause(base, ModelClausesAcc { extra: fa.extra, clauses: acc.clauses }, fa.id);
-        // i < return.0.len => at(return.0.blk, i) = at(l.blk, l.len - 1)
-        vi3 = mkAtom(base, acc.extra, clone(p1));
-        vr5 = mkAtomStr(base, vi3.extra, "return");
-        rt0d = mkTupleIndex(base, vr5.extra, vr5.id, 0);
-        rLen3 = mkFieldStr(base, rt0d.extra, rt0d.id, "len");
-        lhs = mkRel(base, rLen3.extra, AstRel::Lt, vi3.id, rLen3.id);
-        vr6 = mkAtomStr(base, lhs.extra, "return");
-        rt0e = mkTupleIndex(base, vr6.extra, vr6.id, 0);
-        rBlk2 = mkFieldStr(base, rt0e.extra, rt0e.id, "blk");
-        vi4 = mkAtom(base, rBlk2.extra, p1);
-        aR2 = pBlkAt(base, vi4.extra, rBlk2.id, vi4.id);
-        vl4 = mkAtom(base, aR2.extra, clone(p0));
-        lBlk3 = mkFieldStr(base, vl4.extra, vl4.id, "blk");
-        vl5 = mkAtom(base, lBlk3.extra, p0);
-        lLen2 = mkFieldStr(base, vl5.extra, vl5.id, "len");
-        one2 = mkInt(base, lLen2.extra, 1);
-        lastIdx = mkPrimOp(base, one2.extra, AstPrim::Minus, [lLen2.id, one2.id]);
-        aL2 = pBlkAt(base, lastIdx.extra, lBlk3.id, lastIdx.id);
-        rhs = mkRel(base, aL2.extra, AstRel::Eq, aR2.id, aL2.id);
-        imp = mkImplies(base, rhs.extra, lhs.id, rhs.id);
-        acc = pushModelClause(base, ModelClausesAcc { extra: imp.extra, clauses: acc.clauses }, imp.id);
-        return ModelClausesResult { ok: true, extra: acc.extra, clauses: acc.clauses };
-    };
     p2Opt = fnParamNameAt(fnInfo, 2);
     if p2Opt is Option::None { return badModelClauses(extra); };
     p2 = (p2Opt as Option::Some).value;
-    if mtag.eqStr("seqSet") {
-        vr1 = mkAtomStr(base, extra, "return");
-        rLen = mkFieldStr(base, vr1.extra, vr1.id, "len");
-        vl1 = mkAtom(base, rLen.extra, clone(p0));
-        lLen1 = mkFieldStr(base, vl1.extra, vl1.id, "len");
-        r1 = mkRel(base, lLen1.extra, AstRel::Eq, rLen.id, lLen1.id);
-        acc = pushModelClause(base, ModelClausesAcc { extra: r1.extra, clauses: [] }, r1.id);
-        vr2 = mkAtomStr(base, acc.extra, "return");
-        rBlk1 = mkFieldStr(base, vr2.extra, vr2.id, "blk");
-        vi1 = mkAtom(base, rBlk1.extra, clone(p1));
-        aAt = pBlkAt(base, vi1.extra, rBlk1.id, vi1.id);
-        vx = mkAtom(base, aAt.extra, p2);
-        r2 = mkRel(base, vx.extra, AstRel::Eq, aAt.id, vx.id);
-        acc = pushModelClause(base, ModelClausesAcc { extra: r2.extra, clauses: acc.clauses }, r2.id);
-        z = mkInt(base, acc.extra, 0);
-        vl2 = mkAtom(base, z.extra, clone(p0));
-        lLen2 = mkFieldStr(base, vl2.extra, vl2.id, "len");
-        vi2 = mkAtom(base, lLen2.extra, p1);
-        vr3 = mkAtomStr(base, vi2.extra, "return");
-        rBlk2 = mkFieldStr(base, vr3.extra, vr3.id, "blk");
-        vl3 = mkAtom(base, rBlk2.extra, p0);
-        lBlk = mkFieldStr(base, vl3.extra, vl3.id, "blk");
-        vj1 = mkBVarStr(base, lBlk.extra, "j");
-        aR = pBlkAt(base, vj1.extra, rBlk2.id, vj1.id);
-        vj2 = mkBVarStr(base, aR.extra, "j");
-        aL = pBlkAt(base, vj2.extra, lBlk.id, vj2.id);
-        eq = mkRel(base, aL.extra, AstRel::Eq, aR.id, aL.id);
-        fa = pRangeNeForall(base, eq.extra, String::fromStr("j"), z.id, lLen2.id, vi2.id, eq.id);
-        acc = pushModelClause(base, ModelClausesAcc { extra: fa.extra, clauses: acc.clauses }, fa.id);
-        return ModelClausesResult { ok: true, extra: acc.extra, clauses: acc.clauses };
-    };
-    if mtag.eqStr("seqReplace") {
-        vr1 = mkAtomStr(base, extra, "return");
-        rt0a = mkTupleIndex(base, vr1.extra, vr1.id, 0);
-        rLen = mkFieldStr(base, rt0a.extra, rt0a.id, "len");
-        vl1 = mkAtom(base, rLen.extra, clone(p0));
-        lLen1 = mkFieldStr(base, vl1.extra, vl1.id, "len");
-        r1 = mkRel(base, lLen1.extra, AstRel::Eq, rLen.id, lLen1.id);
-        acc = pushModelClause(base, ModelClausesAcc { extra: r1.extra, clauses: [] }, r1.id);
-        vr2 = mkAtomStr(base, acc.extra, "return");
-        rt1 = mkTupleIndex(base, vr2.extra, vr2.id, 1);
-        vl2 = mkAtom(base, rt1.extra, clone(p0));
-        lBlk1 = mkFieldStr(base, vl2.extra, vl2.id, "blk");
-        vi1 = mkAtom(base, lBlk1.extra, clone(p1));
-        aOld = pBlkAt(base, vi1.extra, lBlk1.id, vi1.id);
-        r2 = mkRel(base, aOld.extra, AstRel::Eq, rt1.id, aOld.id);
-        acc = pushModelClause(base, ModelClausesAcc { extra: r2.extra, clauses: acc.clauses }, r2.id);
-        vr3 = mkAtomStr(base, acc.extra, "return");
-        rt0b = mkTupleIndex(base, vr3.extra, vr3.id, 0);
-        rBlk1 = mkFieldStr(base, rt0b.extra, rt0b.id, "blk");
-        vi2 = mkAtom(base, rBlk1.extra, clone(p1));
-        aNew = pBlkAt(base, vi2.extra, rBlk1.id, vi2.id);
-        vx = mkAtom(base, aNew.extra, p2);
-        r3 = mkRel(base, vx.extra, AstRel::Eq, aNew.id, vx.id);
-        acc = pushModelClause(base, ModelClausesAcc { extra: r3.extra, clauses: acc.clauses }, r3.id);
-        z = mkInt(base, acc.extra, 0);
-        vl3 = mkAtom(base, z.extra, clone(p0));
-        lLen2 = mkFieldStr(base, vl3.extra, vl3.id, "len");
-        vi3 = mkAtom(base, lLen2.extra, p1);
-        vr4 = mkAtomStr(base, vi3.extra, "return");
-        rt0c = mkTupleIndex(base, vr4.extra, vr4.id, 0);
-        rBlk2 = mkFieldStr(base, rt0c.extra, rt0c.id, "blk");
-        vl4 = mkAtom(base, rBlk2.extra, p0);
-        lBlk2 = mkFieldStr(base, vl4.extra, vl4.id, "blk");
-        vj1 = mkBVarStr(base, lBlk2.extra, "j");
-        aR = pBlkAt(base, vj1.extra, rBlk2.id, vj1.id);
-        vj2 = mkBVarStr(base, aR.extra, "j");
-        aL = pBlkAt(base, vj2.extra, lBlk2.id, vj2.id);
-        eq = mkRel(base, aL.extra, AstRel::Eq, aR.id, aL.id);
-        fa = pRangeNeForall(base, eq.extra, String::fromStr("j"), z.id, lLen2.id, vi3.id, eq.id);
-        acc = pushModelClause(base, ModelClausesAcc { extra: fa.extra, clauses: acc.clauses }, fa.id);
-        return ModelClausesResult { ok: true, extra: acc.extra, clauses: acc.clauses };
-    };
-    if mtag.eqStr("seqSetMut") {
-        vr = mkAtomStr(base, extra, "return");
-        z0 = mkInt(base, vr.extra, 0);
-        r0 = mkRel(base, z0.extra, AstRel::Eq, vr.id, z0.id);
-        acc = pushModelClause(base, ModelClausesAcc { extra: r0.extra, clauses: [] }, r0.id);
-        vc1 = mkAtom(base, acc.extra, clone(p0));
-        cLen = mkFieldStr(base, vc1.extra, vc1.id, "len");
-        vo1 = mkOld(base, cLen.extra, clone(p0));
-        oLen1 = mkFieldStr(base, vo1.extra, vo1.id, "len");
-        r1 = mkRel(base, oLen1.extra, AstRel::Eq, cLen.id, oLen1.id);
-        acc = pushModelClause(base, ModelClausesAcc { extra: r1.extra, clauses: acc.clauses }, r1.id);
-        vc2 = mkAtom(base, acc.extra, clone(p0));
-        cBlk1 = mkFieldStr(base, vc2.extra, vc2.id, "blk");
-        vi1 = mkAtom(base, cBlk1.extra, clone(p1));
-        aAt = pBlkAt(base, vi1.extra, cBlk1.id, vi1.id);
-        vx = mkAtom(base, aAt.extra, p2);
-        r2 = mkRel(base, vx.extra, AstRel::Eq, aAt.id, vx.id);
-        acc = pushModelClause(base, ModelClausesAcc { extra: r2.extra, clauses: acc.clauses }, r2.id);
-        z = mkInt(base, acc.extra, 0);
-        vo2 = mkOld(base, z.extra, clone(p0));
-        oLen2 = mkFieldStr(base, vo2.extra, vo2.id, "len");
-        vi2 = mkAtom(base, oLen2.extra, p1);
-        vc3 = mkAtom(base, vi2.extra, clone(p0));
-        cBlk2 = mkFieldStr(base, vc3.extra, vc3.id, "blk");
-        vo3 = mkOld(base, cBlk2.extra, p0);
-        oBlk = mkFieldStr(base, vo3.extra, vo3.id, "blk");
-        vj1 = mkBVarStr(base, oBlk.extra, "j");
-        aC = pBlkAt(base, vj1.extra, cBlk2.id, vj1.id);
-        vj2 = mkBVarStr(base, aC.extra, "j");
-        aO = pBlkAt(base, vj2.extra, oBlk.id, vj2.id);
-        eq = mkRel(base, aO.extra, AstRel::Eq, aC.id, aO.id);
-        fa = pRangeNeForall(base, eq.extra, String::fromStr("j"), z.id, oLen2.id, vi2.id, eq.id);
-        acc = pushModelClause(base, ModelClausesAcc { extra: fa.extra, clauses: acc.clauses }, fa.id);
-        return ModelClausesResult { ok: true, extra: acc.extra, clauses: acc.clauses };
-    };
-    if mtag.eqStr("sliceSub") {
+    if tag is ModelKind::SliceSub {
         vr1 = mkAtomStr(base, extra, "return");
         rLen1 = mkFieldStr(base, vr1.extra, vr1.id, "len");
         vt = mkAtom(base, rLen1.extra, p2);
         vf1 = mkAtom(base, vt.extra, clone(p1));
         diff = mkPrimOp(base, vf1.extra, AstPrim::Minus, [vt.id, vf1.id]);
         r1 = mkRel(base, diff.extra, AstRel::Eq, rLen1.id, diff.id);
-        acc = pushModelClause(base, ModelClausesAcc { extra: r1.extra, clauses: [] }, r1.id);
-        z = mkInt(base, acc.extra, 0);
+        z = mkInt(base, r1.extra, 0);
         vr2 = mkAtomStr(base, z.extra, "return");
         rLen2 = mkFieldStr(base, vr2.extra, vr2.id, "len");
         vr3 = mkAtomStr(base, rLen2.extra, "return");
@@ -1597,18 +2205,16 @@ fn modelPostClauses(base: &List<AstNode>, extra: List<AstNode>, mtag: &String, f
         aS = pBlkAt(base, srcIdx.extra, sBlk.id, srcIdx.id);
         eq = mkRel(base, aS.extra, AstRel::Eq, aR.id, aS.id);
         fa = pRangeForall(base, eq.extra, String::fromStr("j"), z.id, rLen2.id, eq.id);
-        acc = pushModelClause(base, ModelClausesAcc { extra: fa.extra, clauses: acc.clauses }, fa.id);
-        return ModelClausesResult { ok: true, extra: acc.extra, clauses: acc.clauses };
+        return modelClauses2(base, fa.extra, r1.id, fa.id);
     };
-    if mtag.eqStr("seqSliceCopy") {
+    if tag is ModelKind::SeqSliceCopy {
         vr1 = mkAtomStr(base, extra, "return");
         rLen1 = mkFieldStr(base, vr1.extra, vr1.id, "len");
         vt = mkAtom(base, rLen1.extra, p2);
         vf1 = mkAtom(base, vt.extra, clone(p1));
         diff = mkPrimOp(base, vf1.extra, AstPrim::Minus, [vt.id, vf1.id]);
         r1 = mkRel(base, diff.extra, AstRel::Eq, rLen1.id, diff.id);
-        acc = pushModelClause(base, ModelClausesAcc { extra: r1.extra, clauses: [] }, r1.id);
-        z = mkInt(base, acc.extra, 0);
+        z = mkInt(base, r1.extra, 0);
         vr2 = mkAtomStr(base, z.extra, "return");
         rLen2 = mkFieldStr(base, vr2.extra, vr2.id, "len");
         vr3 = mkAtomStr(base, rLen2.extra, "return");
@@ -1623,10 +2229,346 @@ fn modelPostClauses(base: &List<AstNode>, extra: List<AstNode>, mtag: &String, f
         aL = pBlkAt(base, srcIdx.extra, lBlk.id, srcIdx.id);
         eq = mkRel(base, aL.extra, AstRel::Eq, aR.id, aL.id);
         fa = pRangeForall(base, eq.extra, String::fromStr("j"), z.id, rLen2.id, eq.id);
-        acc = pushModelClause(base, ModelClausesAcc { extra: fa.extra, clauses: acc.clauses }, fa.id);
-        return ModelClausesResult { ok: true, extra: acc.extra, clauses: acc.clauses };
+        return modelClauses2(base, fa.extra, r1.id, fa.id);
     };
     return badModelClauses(extra);
+};
+
+fn modelPostClauses3(base: &List<AstNode>, extra: List<AstNode>, tag: ModelKind, fnInfo: &FnInfo) -> ModelClausesResult
+    [{}]
+    [{ affirm return.ok === true => size(return.clauses) = 3; }] ~ {
+    p0Opt = fnParamNameAt(fnInfo, 0);
+    if p0Opt is Option::None { return badModelClauses(extra); };
+    p0 = (p0Opt as Option::Some).value;
+    if tag is ModelKind::SeqPopMut {
+        vr = mkAtomStr(base, extra, "return");
+        z0 = mkInt(base, vr.extra, 0);
+        r0 = mkRel(base, z0.extra, AstRel::Eq, vr.id, z0.id);
+        vc1 = mkAtom(base, r0.extra, clone(p0));
+        cLen1 = mkFieldStr(base, vc1.extra, vc1.id, "len");
+        vo1 = mkOld(base, cLen1.extra, clone(p0));
+        oLen1 = mkFieldStr(base, vo1.extra, vo1.id, "len");
+        one = mkInt(base, oLen1.extra, 1);
+        diff = mkPrimOp(base, one.extra, AstPrim::Minus, [oLen1.id, one.id]);
+        r1 = mkRel(base, diff.extra, AstRel::Eq, cLen1.id, diff.id);
+        z = mkInt(base, r1.extra, 0);
+        vc2 = mkAtom(base, z.extra, clone(p0));
+        cLen2 = mkFieldStr(base, vc2.extra, vc2.id, "len");
+        vc3 = mkAtom(base, cLen2.extra, clone(p0));
+        cBlk = mkFieldStr(base, vc3.extra, vc3.id, "blk");
+        vo2 = mkOld(base, cBlk.extra, p0);
+        oBlk = mkFieldStr(base, vo2.extra, vo2.id, "blk");
+        vj1 = mkBVarStr(base, oBlk.extra, "j");
+        aC = pBlkAt(base, vj1.extra, cBlk.id, vj1.id);
+        vj2 = mkBVarStr(base, aC.extra, "j");
+        aO = pBlkAt(base, vj2.extra, oBlk.id, vj2.id);
+        eq = mkRel(base, aO.extra, AstRel::Eq, aC.id, aO.id);
+        fa = pRangeForall(base, eq.extra, String::fromStr("j"), z.id, cLen2.id, eq.id);
+        return modelClauses3(base, fa.extra, r0.id, r1.id, fa.id);
+    };
+    p1Opt = fnParamNameAt(fnInfo, 1);
+    if p1Opt is Option::None { return badModelClauses(extra); };
+    p1 = (p1Opt as Option::Some).value;
+    if tag is ModelKind::SeqPush {
+        vr1 = mkAtomStr(base, extra, "return");
+        rLen = mkFieldStr(base, vr1.extra, vr1.id, "len");
+        vl1 = mkAtom(base, rLen.extra, clone(p0));
+        lLen1 = mkFieldStr(base, vl1.extra, vl1.id, "len");
+        one = mkInt(base, lLen1.extra, 1);
+        plus1 = mkPrimOp(base, one.extra, AstPrim::Plus, [lLen1.id, one.id]);
+        r1 = mkRel(base, plus1.extra, AstRel::Eq, rLen.id, plus1.id);
+        vr2 = mkAtomStr(base, r1.extra, "return");
+        rBlk1 = mkFieldStr(base, vr2.extra, vr2.id, "blk");
+        vl2 = mkAtom(base, rBlk1.extra, clone(p0));
+        lLen2 = mkFieldStr(base, vl2.extra, vl2.id, "len");
+        aLast = pBlkAt(base, lLen2.extra, rBlk1.id, lLen2.id);
+        vx = mkAtom(base, aLast.extra, p1);
+        r2 = mkRel(base, vx.extra, AstRel::Eq, aLast.id, vx.id);
+        z = mkInt(base, r2.extra, 0);
+        vl3 = mkAtom(base, z.extra, clone(p0));
+        lLen3 = mkFieldStr(base, vl3.extra, vl3.id, "len");
+        vr3 = mkAtomStr(base, lLen3.extra, "return");
+        rBlk2 = mkFieldStr(base, vr3.extra, vr3.id, "blk");
+        vl4 = mkAtom(base, rBlk2.extra, p0);
+        lBlk = mkFieldStr(base, vl4.extra, vl4.id, "blk");
+        vj1 = mkBVarStr(base, lBlk.extra, "j");
+        aR = pBlkAt(base, vj1.extra, rBlk2.id, vj1.id);
+        vj2 = mkBVarStr(base, aR.extra, "j");
+        aL = pBlkAt(base, vj2.extra, lBlk.id, vj2.id);
+        eq = mkRel(base, aL.extra, AstRel::Eq, aR.id, aL.id);
+        fa = pRangeForall(base, eq.extra, String::fromStr("j"), z.id, lLen3.id, eq.id);
+        return modelClauses3(base, fa.extra, r1.id, r2.id, fa.id);
+    };
+    if tag is ModelKind::SeqExtend {
+        vr1 = mkAtomStr(base, extra, "return");
+        rLen1 = mkFieldStr(base, vr1.extra, vr1.id, "len");
+        vl1 = mkAtom(base, rLen1.extra, clone(p0));
+        lLen1 = mkFieldStr(base, vl1.extra, vl1.id, "len");
+        vo1 = mkAtom(base, lLen1.extra, clone(p1));
+        oLen1 = mkFieldStr(base, vo1.extra, vo1.id, "len");
+        sumL = mkPrimOp(base, oLen1.extra, AstPrim::Plus, [lLen1.id, oLen1.id]);
+        r1 = mkRel(base, sumL.extra, AstRel::Eq, rLen1.id, sumL.id);
+        z = mkInt(base, r1.extra, 0);
+        vl2 = mkAtom(base, z.extra, clone(p0));
+        lLen2 = mkFieldStr(base, vl2.extra, vl2.id, "len");
+        vr2 = mkAtomStr(base, lLen2.extra, "return");
+        rBlk1 = mkFieldStr(base, vr2.extra, vr2.id, "blk");
+        vl3 = mkAtom(base, rBlk1.extra, clone(p0));
+        lBlk = mkFieldStr(base, vl3.extra, vl3.id, "blk");
+        vj1 = mkBVarStr(base, lBlk.extra, "j");
+        aR1 = pBlkAt(base, vj1.extra, rBlk1.id, vj1.id);
+        vj2 = mkBVarStr(base, aR1.extra, "j");
+        aL1 = pBlkAt(base, vj2.extra, lBlk.id, vj2.id);
+        eq1 = mkRel(base, aL1.extra, AstRel::Eq, aR1.id, aL1.id);
+        fa1 = pRangeForall(base, eq1.extra, String::fromStr("j"), z.id, lLen2.id, eq1.id);
+        vl4 = mkAtom(base, fa1.extra, clone(p0));
+        lLen3 = mkFieldStr(base, vl4.extra, vl4.id, "len");
+        vr3 = mkAtomStr(base, lLen3.extra, "return");
+        rLen2 = mkFieldStr(base, vr3.extra, vr3.id, "len");
+        vr4 = mkAtomStr(base, rLen2.extra, "return");
+        rBlk2 = mkFieldStr(base, vr4.extra, vr4.id, "blk");
+        vo2 = mkAtom(base, rBlk2.extra, p1);
+        oBlk = mkFieldStr(base, vo2.extra, vo2.id, "blk");
+        vl5 = mkAtom(base, oBlk.extra, p0);
+        lLen4 = mkFieldStr(base, vl5.extra, vl5.id, "len");
+        vj3 = mkBVarStr(base, lLen4.extra, "j");
+        aR2 = pBlkAt(base, vj3.extra, rBlk2.id, vj3.id);
+        vj4 = mkBVarStr(base, aR2.extra, "j");
+        subIdx = mkPrimOp(base, vj4.extra, AstPrim::Minus, [vj4.id, lLen4.id]);
+        aO = pBlkAt(base, subIdx.extra, oBlk.id, subIdx.id);
+        eq2 = mkRel(base, aO.extra, AstRel::Eq, aR2.id, aO.id);
+        fa2 = pRangeForall(base, eq2.extra, String::fromStr("j"), lLen3.id, rLen2.id, eq2.id);
+        return modelClauses3(base, fa2.extra, r1.id, fa1.id, fa2.id);
+    };
+    p2Opt = fnParamNameAt(fnInfo, 2);
+    if p2Opt is Option::None { return badModelClauses(extra); };
+    p2 = (p2Opt as Option::Some).value;
+    if tag is ModelKind::SeqSet {
+        vr1 = mkAtomStr(base, extra, "return");
+        rLen = mkFieldStr(base, vr1.extra, vr1.id, "len");
+        vl1 = mkAtom(base, rLen.extra, clone(p0));
+        lLen1 = mkFieldStr(base, vl1.extra, vl1.id, "len");
+        r1 = mkRel(base, lLen1.extra, AstRel::Eq, rLen.id, lLen1.id);
+        vr2 = mkAtomStr(base, r1.extra, "return");
+        rBlk1 = mkFieldStr(base, vr2.extra, vr2.id, "blk");
+        vi1 = mkAtom(base, rBlk1.extra, clone(p1));
+        aAt = pBlkAt(base, vi1.extra, rBlk1.id, vi1.id);
+        vx = mkAtom(base, aAt.extra, p2);
+        r2 = mkRel(base, vx.extra, AstRel::Eq, aAt.id, vx.id);
+        z = mkInt(base, r2.extra, 0);
+        vl2 = mkAtom(base, z.extra, clone(p0));
+        lLen2 = mkFieldStr(base, vl2.extra, vl2.id, "len");
+        vi2 = mkAtom(base, lLen2.extra, p1);
+        vr3 = mkAtomStr(base, vi2.extra, "return");
+        rBlk2 = mkFieldStr(base, vr3.extra, vr3.id, "blk");
+        vl3 = mkAtom(base, rBlk2.extra, p0);
+        lBlk = mkFieldStr(base, vl3.extra, vl3.id, "blk");
+        vj1 = mkBVarStr(base, lBlk.extra, "j");
+        aR = pBlkAt(base, vj1.extra, rBlk2.id, vj1.id);
+        vj2 = mkBVarStr(base, aR.extra, "j");
+        aL = pBlkAt(base, vj2.extra, lBlk.id, vj2.id);
+        eq = mkRel(base, aL.extra, AstRel::Eq, aR.id, aL.id);
+        fa = pRangeNeForall(base, eq.extra, String::fromStr("j"), z.id, lLen2.id, vi2.id, eq.id);
+        return modelClauses3(base, fa.extra, r1.id, r2.id, fa.id);
+    };
+    return badModelClauses(extra);
+};
+
+fn modelPostClauses4(base: &List<AstNode>, extra: List<AstNode>, tag: ModelKind, fnInfo: &FnInfo) -> ModelClausesResult
+    [{}]
+    [{ affirm return.ok === true => size(return.clauses) = 4; }] ~ {
+    p0Opt = fnParamNameAt(fnInfo, 0);
+    if p0Opt is Option::None { return badModelClauses(extra); };
+    p0 = (p0Opt as Option::Some).value;
+    p1Opt = fnParamNameAt(fnInfo, 1);
+    if p1Opt is Option::None { return badModelClauses(extra); };
+    p1 = (p1Opt as Option::Some).value;
+    if tag is ModelKind::SeqPushMut {
+        vr = mkAtomStr(base, extra, "return");
+        z0 = mkInt(base, vr.extra, 0);
+        r0 = mkRel(base, z0.extra, AstRel::Eq, vr.id, z0.id);
+        vc1 = mkAtom(base, r0.extra, clone(p0));
+        cLen = mkFieldStr(base, vc1.extra, vc1.id, "len");
+        vo1 = mkOld(base, cLen.extra, clone(p0));
+        oLen1 = mkFieldStr(base, vo1.extra, vo1.id, "len");
+        one = mkInt(base, oLen1.extra, 1);
+        plus1 = mkPrimOp(base, one.extra, AstPrim::Plus, [oLen1.id, one.id]);
+        r1 = mkRel(base, plus1.extra, AstRel::Eq, cLen.id, plus1.id);
+        vc2 = mkAtom(base, r1.extra, clone(p0));
+        cBlk1 = mkFieldStr(base, vc2.extra, vc2.id, "blk");
+        vo2 = mkOld(base, cBlk1.extra, clone(p0));
+        oLen2 = mkFieldStr(base, vo2.extra, vo2.id, "len");
+        aLast = pBlkAt(base, oLen2.extra, cBlk1.id, oLen2.id);
+        vx = mkAtom(base, aLast.extra, p1);
+        r2 = mkRel(base, vx.extra, AstRel::Eq, aLast.id, vx.id);
+        z = mkInt(base, r2.extra, 0);
+        vo3 = mkOld(base, z.extra, clone(p0));
+        oLen3 = mkFieldStr(base, vo3.extra, vo3.id, "len");
+        vc3 = mkAtom(base, oLen3.extra, clone(p0));
+        cBlk2 = mkFieldStr(base, vc3.extra, vc3.id, "blk");
+        vo4 = mkOld(base, cBlk2.extra, p0);
+        oBlk = mkFieldStr(base, vo4.extra, vo4.id, "blk");
+        vj1 = mkBVarStr(base, oBlk.extra, "j");
+        aC = pBlkAt(base, vj1.extra, cBlk2.id, vj1.id);
+        vj2 = mkBVarStr(base, aC.extra, "j");
+        aO = pBlkAt(base, vj2.extra, oBlk.id, vj2.id);
+        eq = mkRel(base, aO.extra, AstRel::Eq, aC.id, aO.id);
+        fa = pRangeForall(base, eq.extra, String::fromStr("j"), z.id, oLen3.id, eq.id);
+        return modelClauses4(base, fa.extra, r0.id, r1.id, r2.id, fa.id);
+    };
+    if tag is ModelKind::SeqSwapRemove {
+        vr1 = mkAtomStr(base, extra, "return");
+        rt0a = mkTupleIndex(base, vr1.extra, vr1.id, 0);
+        rLen1 = mkFieldStr(base, rt0a.extra, rt0a.id, "len");
+        vl1 = mkAtom(base, rLen1.extra, clone(p0));
+        lLen1 = mkFieldStr(base, vl1.extra, vl1.id, "len");
+        one1 = mkInt(base, lLen1.extra, 1);
+        diff1 = mkPrimOp(base, one1.extra, AstPrim::Minus, [lLen1.id, one1.id]);
+        r1 = mkRel(base, diff1.extra, AstRel::Eq, rLen1.id, diff1.id);
+        vr2 = mkAtomStr(base, r1.extra, "return");
+        rt1 = mkTupleIndex(base, vr2.extra, vr2.id, 1);
+        vl2 = mkAtom(base, rt1.extra, clone(p0));
+        lBlk1 = mkFieldStr(base, vl2.extra, vl2.id, "blk");
+        vi1 = mkAtom(base, lBlk1.extra, clone(p1));
+        aOld = pBlkAt(base, vi1.extra, lBlk1.id, vi1.id);
+        r2 = mkRel(base, aOld.extra, AstRel::Eq, rt1.id, aOld.id);
+        z = mkInt(base, r2.extra, 0);
+        vr3 = mkAtomStr(base, z.extra, "return");
+        rt0b = mkTupleIndex(base, vr3.extra, vr3.id, 0);
+        rLen2 = mkFieldStr(base, rt0b.extra, rt0b.id, "len");
+        vi2 = mkAtom(base, rLen2.extra, clone(p1));
+        vr4 = mkAtomStr(base, vi2.extra, "return");
+        rt0c = mkTupleIndex(base, vr4.extra, vr4.id, 0);
+        rBlk1 = mkFieldStr(base, rt0c.extra, rt0c.id, "blk");
+        vl3 = mkAtom(base, rBlk1.extra, clone(p0));
+        lBlk2 = mkFieldStr(base, vl3.extra, vl3.id, "blk");
+        vj1 = mkBVarStr(base, lBlk2.extra, "j");
+        aR1 = pBlkAt(base, vj1.extra, rBlk1.id, vj1.id);
+        vj2 = mkBVarStr(base, aR1.extra, "j");
+        aL1 = pBlkAt(base, vj2.extra, lBlk2.id, vj2.id);
+        eq1 = mkRel(base, aL1.extra, AstRel::Eq, aR1.id, aL1.id);
+        fa = pRangeNeForall(base, eq1.extra, String::fromStr("j"), z.id, rLen2.id, vi2.id, eq1.id);
+        vi3 = mkAtom(base, fa.extra, clone(p1));
+        vr5 = mkAtomStr(base, vi3.extra, "return");
+        rt0d = mkTupleIndex(base, vr5.extra, vr5.id, 0);
+        rLen3 = mkFieldStr(base, rt0d.extra, rt0d.id, "len");
+        lhs = mkRel(base, rLen3.extra, AstRel::Lt, vi3.id, rLen3.id);
+        vr6 = mkAtomStr(base, lhs.extra, "return");
+        rt0e = mkTupleIndex(base, vr6.extra, vr6.id, 0);
+        rBlk2 = mkFieldStr(base, rt0e.extra, rt0e.id, "blk");
+        vi4 = mkAtom(base, rBlk2.extra, p1);
+        aR2 = pBlkAt(base, vi4.extra, rBlk2.id, vi4.id);
+        vl4 = mkAtom(base, aR2.extra, clone(p0));
+        lBlk3 = mkFieldStr(base, vl4.extra, vl4.id, "blk");
+        vl5 = mkAtom(base, lBlk3.extra, p0);
+        lLen2 = mkFieldStr(base, vl5.extra, vl5.id, "len");
+        one2 = mkInt(base, lLen2.extra, 1);
+        lastIdx = mkPrimOp(base, one2.extra, AstPrim::Minus, [lLen2.id, one2.id]);
+        aL2 = pBlkAt(base, lastIdx.extra, lBlk3.id, lastIdx.id);
+        rhs = mkRel(base, aL2.extra, AstRel::Eq, aR2.id, aL2.id);
+        imp = mkImplies(base, rhs.extra, lhs.id, rhs.id);
+        return modelClauses4(base, imp.extra, r1.id, r2.id, fa.id, imp.id);
+    };
+    p2Opt = fnParamNameAt(fnInfo, 2);
+    if p2Opt is Option::None { return badModelClauses(extra); };
+    p2 = (p2Opt as Option::Some).value;
+    if tag is ModelKind::SeqReplace {
+        vr1 = mkAtomStr(base, extra, "return");
+        rt0a = mkTupleIndex(base, vr1.extra, vr1.id, 0);
+        rLen = mkFieldStr(base, rt0a.extra, rt0a.id, "len");
+        vl1 = mkAtom(base, rLen.extra, clone(p0));
+        lLen1 = mkFieldStr(base, vl1.extra, vl1.id, "len");
+        r1 = mkRel(base, lLen1.extra, AstRel::Eq, rLen.id, lLen1.id);
+        vr2 = mkAtomStr(base, r1.extra, "return");
+        rt1 = mkTupleIndex(base, vr2.extra, vr2.id, 1);
+        vl2 = mkAtom(base, rt1.extra, clone(p0));
+        lBlk1 = mkFieldStr(base, vl2.extra, vl2.id, "blk");
+        vi1 = mkAtom(base, lBlk1.extra, clone(p1));
+        aOld = pBlkAt(base, vi1.extra, lBlk1.id, vi1.id);
+        r2 = mkRel(base, aOld.extra, AstRel::Eq, rt1.id, aOld.id);
+        vr3 = mkAtomStr(base, r2.extra, "return");
+        rt0b = mkTupleIndex(base, vr3.extra, vr3.id, 0);
+        rBlk1 = mkFieldStr(base, rt0b.extra, rt0b.id, "blk");
+        vi2 = mkAtom(base, rBlk1.extra, clone(p1));
+        aNew = pBlkAt(base, vi2.extra, rBlk1.id, vi2.id);
+        vx = mkAtom(base, aNew.extra, p2);
+        r3 = mkRel(base, vx.extra, AstRel::Eq, aNew.id, vx.id);
+        z = mkInt(base, r3.extra, 0);
+        vl3 = mkAtom(base, z.extra, clone(p0));
+        lLen2 = mkFieldStr(base, vl3.extra, vl3.id, "len");
+        vi3 = mkAtom(base, lLen2.extra, p1);
+        vr4 = mkAtomStr(base, vi3.extra, "return");
+        rt0c = mkTupleIndex(base, vr4.extra, vr4.id, 0);
+        rBlk2 = mkFieldStr(base, rt0c.extra, rt0c.id, "blk");
+        vl4 = mkAtom(base, rBlk2.extra, p0);
+        lBlk2 = mkFieldStr(base, vl4.extra, vl4.id, "blk");
+        vj1 = mkBVarStr(base, lBlk2.extra, "j");
+        aR = pBlkAt(base, vj1.extra, rBlk2.id, vj1.id);
+        vj2 = mkBVarStr(base, aR.extra, "j");
+        aL = pBlkAt(base, vj2.extra, lBlk2.id, vj2.id);
+        eq = mkRel(base, aL.extra, AstRel::Eq, aR.id, aL.id);
+        fa = pRangeNeForall(base, eq.extra, String::fromStr("j"), z.id, lLen2.id, vi3.id, eq.id);
+        return modelClauses4(base, fa.extra, r1.id, r2.id, r3.id, fa.id);
+    };
+    if tag is ModelKind::SeqSetMut {
+        vr = mkAtomStr(base, extra, "return");
+        z0 = mkInt(base, vr.extra, 0);
+        r0 = mkRel(base, z0.extra, AstRel::Eq, vr.id, z0.id);
+        vc1 = mkAtom(base, r0.extra, clone(p0));
+        cLen = mkFieldStr(base, vc1.extra, vc1.id, "len");
+        vo1 = mkOld(base, cLen.extra, clone(p0));
+        oLen1 = mkFieldStr(base, vo1.extra, vo1.id, "len");
+        r1 = mkRel(base, oLen1.extra, AstRel::Eq, cLen.id, oLen1.id);
+        vc2 = mkAtom(base, r1.extra, clone(p0));
+        cBlk1 = mkFieldStr(base, vc2.extra, vc2.id, "blk");
+        vi1 = mkAtom(base, cBlk1.extra, clone(p1));
+        aAt = pBlkAt(base, vi1.extra, cBlk1.id, vi1.id);
+        vx = mkAtom(base, aAt.extra, p2);
+        r2 = mkRel(base, vx.extra, AstRel::Eq, aAt.id, vx.id);
+        z = mkInt(base, r2.extra, 0);
+        vo2 = mkOld(base, z.extra, clone(p0));
+        oLen2 = mkFieldStr(base, vo2.extra, vo2.id, "len");
+        vi2 = mkAtom(base, oLen2.extra, p1);
+        vc3 = mkAtom(base, vi2.extra, clone(p0));
+        cBlk2 = mkFieldStr(base, vc3.extra, vc3.id, "blk");
+        vo3 = mkOld(base, cBlk2.extra, p0);
+        oBlk = mkFieldStr(base, vo3.extra, vo3.id, "blk");
+        vj1 = mkBVarStr(base, oBlk.extra, "j");
+        aC = pBlkAt(base, vj1.extra, cBlk2.id, vj1.id);
+        vj2 = mkBVarStr(base, aC.extra, "j");
+        aO = pBlkAt(base, vj2.extra, oBlk.id, vj2.id);
+        eq = mkRel(base, aO.extra, AstRel::Eq, aC.id, aO.id);
+        fa = pRangeNeForall(base, eq.extra, String::fromStr("j"), z.id, oLen2.id, vi2.id, eq.id);
+        return modelClauses4(base, fa.extra, r0.id, r1.id, r2.id, fa.id);
+    };
+    return badModelClauses(extra);
+};
+
+fn modelPostClausesForKind(base: &List<AstNode>, extra: List<AstNode>, tag: ModelKind, fnInfo: &FnInfo) -> ModelClausesResult
+    [{}]
+    [{
+        affirm return.ok === true => modelKindPostCount(tag) >= 1;
+        affirm return.ok === true => size(return.clauses) = modelKindPostCount(tag);
+        affirm modelKindPostCount(tag) < 0 => return.ok === false;
+    }] ~ {
+    expectedPost = modelKindPostCount(tag);
+    if expectedPost = 1 { return modelPostClauses1(base, extra, tag, fnInfo); };
+    if expectedPost = 2 { return modelPostClauses2(base, extra, tag, fnInfo); };
+    if expectedPost = 3 { return modelPostClauses3(base, extra, tag, fnInfo); };
+    if expectedPost = 4 { return modelPostClauses4(base, extra, tag, fnInfo); };
+    return badModelClauses(extra);
+};
+fn modelPostClauses(base: &List<AstNode>, extra: List<AstNode>, mtag: &String, fnInfo: &FnInfo) -> ModelClausesResult
+    [{}]
+    [{
+        affirm return.ok === true => optModelKindPostCount(parseModelFnKind(mtag)) >= 1;
+        affirm return.ok === true
+            => size(return.clauses) = optModelKindPostCount(parseModelFnKind(mtag));
+        affirm optModelKindPostCount(parseModelFnKind(mtag)) < 0 => return.ok === false;
+    }] ~ {
+    mk = parseModelFnKind(mtag);
+    if mk is Option::None { return badModelClauses(extra); };
+    return modelPostClausesForKind(base, extra, (mk as Option::Some).value, fnInfo);
 };
 fn modelClosureNames(storage: &StorageInfo, checkToImpl: &HashMap<String, String>, allFns: &FnTable) -> HashSet<String> ~ {
     let closure: HashSet<String> = HashSet::new();
