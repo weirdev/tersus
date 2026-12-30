@@ -235,13 +235,15 @@ run_rest() {
         fi
         VAL_MODS="$WORK_TMP/validation"
         mkdir -p "$VAL_MODS"
-        for vf in package.tersus differences.tersus valint.tersus model.tersus relations.tersus context.tersus; do
+        for vf in package.tersus differences.tersus valint.tersus model.tersus relations.tersus context.tersus linear.tersus; do
             ln -s "$PWD/lib/validation/$vf" "$VAL_MODS/$vf"
         done
         run_zero "$compiler" -O1 --package-root data="$PWD/lib/data" --package-root validation="$VAL_MODS" \
             --freestanding-checked run tests/integration/difference_valuation_invariant.tersus
         run_zero "$compiler" -O1 --package-root data="$PWD/lib/data" --package-root validation="$VAL_MODS" \
             --freestanding-checked run tests/integration/validation_d6_open_edges.tersus
+        run_zero "$compiler" -O1 --package-root data="$PWD/lib/data" --package-root validation="$VAL_MODS" \
+            --freestanding-checked run tests/integration/validation_linear_soundness.tersus
     ) > "$WORK_TMP/rest.log" 2>&1
 }
 
