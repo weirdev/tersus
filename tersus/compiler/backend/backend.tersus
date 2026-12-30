@@ -5,7 +5,7 @@ import data::defs::defs { DefEntry, DefKind, LangItem, defNameByLangItem, defIsT
 import data::meta::meta { FnKind };
 import data::reader::reader { tokenizeMirStr };
 import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord, fullAt };
-import mir::full::records { EnvEntry, envEnd, envEntries, envStart, envTokens, orderEntries };
+import mir::full::records { EnvEntry, envEnd, envEntries, envTokens, replaceEnv };
 import mir::full::tokens {
     integerAt,
     intsEnd,
@@ -23,12 +23,13 @@ pub import compiler::backend::erase {
     buildGhostStructNames,
     mergeErasedProgram,
     mergeCheckedErasure,
-    mergeFnErased
+    mergeFnErased,
+    scrubRecordFields
 };
+import compiler::backend::erase { flattenEnvRow, readEnvRow };
 pub import compiler::backend::ownership {
     completeErasedInstancesProgram,
-    restoreOwnershipProgram,
-    scrubPermissionFieldsInRecord
+    restoreOwnershipProgram
 };
 import compiler::backend::ownership { checkOwnershipAgreement };
 pub import compiler::backend::wire {
@@ -86,46 +87,27 @@ fn stripEnvEntriesForWg(entries: &List<EnvEntry>, goneNames: &HashSet<String>) -
     };
     return out;
 };
-fn envRowStripForWg(row: &List<Token>, strippedShared: &List<List<Token>>, goneNames: &HashSet<String>) -> List<Token> ~ {
-    es = envStart(row);
-    if es < 0 || es > size(row) { return clone(row); };
-    ee = envEnd(row, es);
-    if ee < es || ee > size(row) { return clone(row); };
-    ownEntries = envEntries(row, es);
+fn envRowStripForWg(row: &List<Token>, strippedShared: &List<List<Token>>, goneNames: &HashSet<String>) -> Result<List<Token>, String> ~ {
+    read = readEnvRow(row, strippedShared);
+    if read is Result::Err { return Result::Err { error: (read as Result::Err).error }; };
+    env = (read as Result::Ok).value;
     ownNeeds = false;
-    for e in &ownEntries {
+    for e in &env.own {
         if envEntryIsGone(e, goneNames) { ownNeeds = true; };
     };
-    if !ownNeeds { return clone(row); };
-    let combined: List<EnvEntry> = [];
-    if !wordIs(row, es, "none") {
-        sid = integerAt(row, es);
-        if sid is Option::Some {
-            sidv = (sid as Option::Some).value;
-            if sidv >= 0 && sidv < size(strippedShared) {
-                for be in envEntries(get(strippedShared, sidv), 0) {
-                    combined.push(clone(be));
-                };
-            };
-        };
-    };
-    for oe in &ownEntries {
-        combined.push(clone(oe));
-    };
-    ordered = orderEntries(combined);
-    kept = stripEnvEntriesForWg(&ordered, goneNames);
-    etoks = envTokens(&kept);
-    let out: List<Token> = [];
-    for i in 0..es [{ affirm es <= size(row); }] { out.push(clone(get(row, i))); };
-    for t in &etoks { out.push(clone(t)); };
-    for i in ee..size(row) [{ affirm ee >= 0; }] { out.push(clone(get(row, i))); };
-    return out;
+    if !ownNeeds { return Result::Ok { value: clone(row) }; };
+    flat = flattenEnvRow(&env, strippedShared);
+    kept = stripEnvEntriesForWg(&flat, goneNames);
+    return Result::Ok { value: replaceEnv(row, &kept) };
 };
-fn stripFnForWg(fun: &FullFunction, strippedShared: &List<List<Token>>, goneNames: &HashSet<String>) -> FullFunction ~ {
-    newEnv = envRowStripForWg(&fun.env, strippedShared, goneNames);
+fn stripFnForWg(fun: &FullFunction, strippedShared: &List<List<Token>>, goneNames: &HashSet<String>) -> Result<FullFunction, String> ~ {
+    envR = envRowStripForWg(&fun.env, strippedShared, goneNames);
+    if envR is Result::Err { return Result::Err { error: (envR as Result::Err).error }; };
     let newLoops: List<FullRecord> = [];
     for lp in &fun.loops {
-        newLoops.push(FullRecord { name: clone(lp.name), defId: lp.defId, tokens: envRowStripForWg(&lp.tokens, strippedShared, goneNames) });
+        loopR = envRowStripForWg(&lp.tokens, strippedShared, goneNames);
+        if loopR is Result::Err { return Result::Err { error: (loopR as Result::Err).error }; };
+        newLoops.push(FullRecord { name: clone(lp.name), defId: lp.defId, tokens: (loopR as Result::Ok).value });
     };
     let newBlocks: List<FullBlock> = [];
     for b in &fun.blocks {
@@ -141,7 +123,9 @@ fn stripFnForWg(fun: &FullFunction, strippedShared: &List<List<Token>>, goneName
             };
             if !dropRow {
                 if wordIs(row, 0, "ghost") {
-                    newLines.push(envRowStripForWg(row, strippedShared, goneNames));
+                    rowR = envRowStripForWg(row, strippedShared, goneNames);
+                    if rowR is Result::Err { return Result::Err { error: (rowR as Result::Err).error }; };
+                    newLines.push((rowR as Result::Ok).value);
                 } else {
                     newLines.push(clone(row));
                 };
@@ -151,11 +135,11 @@ fn stripFnForWg(fun: &FullFunction, strippedShared: &List<List<Token>>, goneName
     };
     m = clone(fun.meta);
     m.isCovered = false;
-    return FullFunction {
+    return Result::Ok { value: FullFunction {
         defId: fun.defId,
-        header: clone(fun.header), meta: m, spec: clone(fun.spec), env: newEnv,
+        header: clone(fun.header), meta: m, spec: clone(fun.spec), env: (envR as Result::Ok).value,
         locals: clone(fun.locals), loops: newLoops, blocks: newBlocks
-    };
+    } };
 };
 fn eraseFncSpan(row: &List<Token>, start: Int, end: Int) -> List<Token> ~ {
     let out: List<Token> = [];
@@ -276,6 +260,7 @@ fn withoutGenericProgram(p: FullProgram) -> BackendResult ~ {
 
     let strippedShared: List<List<Token>> = List::withCapacity(size(&p.shared));
     for tbl in &p.shared {
+        if envEnd(tbl, 0) != size(tbl) { return backendErr(String::fromStr("malformed shared environment table")); };
         ents = envEntries(tbl, 0);
         keptEnts = stripEnvEntriesForWg(&ents, &goneNames);
         strippedShared.push(envTokens(&keptEnts));
@@ -294,10 +279,14 @@ fn withoutGenericProgram(p: FullProgram) -> BackendResult ~ {
     for f in &p.functions {
         fname = textStrAt(&f.header, 1);
         if !goneNames.contains(&fname) {
-            keptFns.push(stripFnForWg(f, &strippedShared, &goneNames));
+            stripped = stripFnForWg(f, &strippedShared, &goneNames);
+            if stripped is Result::Err { return backendErr((stripped as Result::Err).error); };
+            keptFns.push((stripped as Result::Ok).value);
         };
     };
-    entryOut = stripFnForWg(&p.entry, &strippedShared, &goneNames);
+    entryR = stripFnForWg(&p.entry, &strippedShared, &goneNames);
+    if entryR is Result::Err { return backendErr((entryR as Result::Err).error); };
+    entryOut = (entryR as Result::Ok).value;
 
     stripped = p;
     stripped.types = keptTypes;
