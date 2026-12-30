@@ -1,0 +1,322 @@
+import std::os::linux { SealedMemfd };
+
+import data::ast::ast { AstNode, AstStatement, AstValidation };
+import data::codec::codec { pushIntDigits, tokenize, validUtf8 };
+import mir::full::full { FullProgram };
+import mir::full::records { nodeRef, statementRef };
+import mir::full::tokens { integerAt, quotedAt, textAt, wordIs };
+
+import compiler::bootstrap { Toolchain, buildCapturedIr, defaultEmitUnitOpts, sealCapturedIr };
+import compiler::capture {
+    CaptureOpts,
+    CaptureOut,
+    captureEntry,
+    captureFileEntrySync,
+    captureSlice,
+    captureTestOverlay
+};
+import compiler::clioutput { renderAssumptions };
+import compiler::os { Worker, callF0Worker, execSealedFdCaptured, readFileAll, splitLines };
+import compiler::pipeline { elaborateAndLink, elaborateProofTarget, lowerAndEmitFusedWithOpts };
+import compiler::testrunner { meaningfulDiagnostic };
+import compiler::validate { ValInfo, validateLinkedProgram };
+
+struct NativeCase {
+    pub name: String, pub kind: String, pub line: Int, pub stage: String, pub expected: String,
+    start: Int, params: Int, open: Int, close: Int, end: Int
+};
+struct NativeSuite { pub ok: Bool, pub error: String, pub cases: List<NativeCase>, source: String };
+struct NativeResult { pub ok: Bool, pub skipped: Bool, pub error: String };
+
+fn discoveryError(message: String) -> NativeSuite ~ {
+    return NativeSuite { ok: false, error: message, cases: [], source: String::new() };
+};
+
+fn discoverNativeTests(f0: &Worker, path: &String, fixture: Bool) -> NativeSuite ~ {
+    rd = readFileAll(path);
+    if !rd.ok { return discoveryError("cannot read test source: ".concatString(path)); };
+    return discoverNativeSource(f0, rd.value, fixture);
+};
+
+fn discoverNativeSource(f0: &Worker, source: String, fixture: Bool) -> NativeSuite ~ {
+    if !validUtf8(&source) { return discoveryError(String::fromStr("invalid UTF-8 in test source")); };
+    request = String::fromStr("tersus-elaborate 2\ndiscover-tests ");
+    pushIntDigits(&mut request, size(source.bytes));
+    if fixture { request.pushStrView(" fixture"); };
+    request.pushStrView("\n"); request.pushStr(&source); request.pushStrView("\n");
+    reply = callF0Worker(f0, &request);
+    if !reply.ok || !reply.exitedZero { return discoveryError("test discovery failed: ".concatString(&reply.stderr)); };
+    if !reply.stdout.startsWith("tests 1\n") { return discoveryError(reply.stdout); };
+    lines = splitLines(&reply.stdout);
+    if size(lines) = 0 { return discoveryError(String::fromStr("empty test discovery response")); };
+    cases = [];
+    let seen: HashSet<String> = HashSet::new();
+    previous = 0;
+    for i in 1..size(lines) {
+        parsed = tokenize(get(&lines, i));
+        if parsed.out is Option::None { return discoveryError(String::fromStr("malformed test discovery response")); };
+        row = (parsed.out as Option::Some).value;
+        kind = textAt(&row, 0);
+        line = integerAt(&row, 1).unwrapOr(-1);
+        start = integerAt(&row, 2).unwrapOr(-1);
+        params = integerAt(&row, 3).unwrapOr(-1);
+        open = integerAt(&row, 4).unwrapOr(-1);
+        close = integerAt(&row, 5).unwrapOr(-1);
+        end = integerAt(&row, 6).unwrapOr(-1);
+        if size(row) < 10 || (!kind.eqStr("test") && !kind.eqStr("proof") && !kind.eqStr("reject")) ||
+            line < 1 || start < previous || params <= start || open < params || close <= open ||
+            end <= close || end >= size(source.bytes) || !quotedAt(&row, 7) || !quotedAt(&row, 8) || !quotedAt(&row, 9) {
+            return discoveryError(String::fromStr("invalid native test record"));
+        };
+        previous = end +| 1;
+        name = textAt(&row, 7);
+        if name.asStr().trim().isEmpty() { return discoveryError(String::fromStr("test name must not be blank")); };
+        for b in &name.bytes { if toInt(b) < 32 || toInt(b) = 127 { return discoveryError(String::fromStr("control character in test name")); }; };
+        if seen.contains(&name) { return discoveryError("duplicate test name: ".concatString(&name)); };
+        seen.insert(clone(name));
+        expected = textAt(&row, 9);
+        if kind.eqStr("reject") && !meaningfulDiagnostic(&expected) { return discoveryError("reject test needs a specific diagnostic: ".concatString(&name)); };
+        cases.push(NativeCase { name: name, kind: kind, line: line, stage: textAt(&row, 8), expected: expected, start: start, params: params, open: open, close: close, end: end });
+    };
+    return NativeSuite { ok: true, error: String::new(), cases: cases, source: source };
+};
+
+// Only compiler-generated ordinals, never display names, become identifiers or argv selectors.
+fn nativePrefix(cap: &CaptureOut) -> String ~ {
+    // The package snapshot includes sibling files sharing the entry namespace.
+    prefix = String::fromStr("tersusNative");
+    while cap.request.contains(prefix.asStr()) ~ { prefix.pushStrView("X"); };
+    return prefix;
+};
+fn nativeSource(suite: &NativeSuite, selected: &HashSet<Int>, runtime: Bool, prefix: &String) -> String ~ {
+    src = suite.source.asStr();
+    generated = String::new();
+    dispatch = String::new();
+    if runtime {
+        dispatch.pushStrView("\n; fn "); dispatch.pushStr(prefix); dispatch.pushStrView("Dispatch() -> Int ~ { ");
+        // A package can import a function named argByte. Bind the selector locally.
+        dispatch.pushStrView("builtin fn argByte(i: Int, j: Int) -> Int; ");
+    };
+    cursor = 0;
+    for i in 0..size(suite.cases) {
+        if selected.contains(&i) {
+            c = &get(suite.cases, i);
+            generated.pushStrView(captureSlice(src, cursor, (*c).start));
+            fnName = prefix.thenStr("Case").concat(String::fromInt(i));
+            generated.pushStrView("fn "); generated.pushStr(&fnName);
+            if (*c).params < (*c).open { generated.pushStrView(captureSlice(src, (*c).params, (*c).open)); }
+            else { generated.pushStrView("()"); };
+            generated.pushStrView(if (*c).kind.eqStr("proof") { " -> Int { " } else { " -> Int ~ { " });
+            generated.pushStrView(captureSlice(src, (*c).open, (*c).close +| 1));
+            generated.pushStrView("; return 0; }");
+            cursor = (*c).end;
+            if runtime {
+                dispatch.pushStrView("if ");
+                selector = String::fromInt(i);
+                for j in 0..size(selector.bytes) {
+                    dispatch.pushStrView("argByte(0, "); pushIntDigits(&mut dispatch, j); dispatch.pushStrView(") = ");
+                    pushIntDigits(&mut dispatch, toInt(get(&selector.bytes, j))); dispatch.pushStrView(" && ");
+                };
+                dispatch.pushStrView("argByte(0, "); pushIntDigits(&mut dispatch, size(selector.bytes));
+                dispatch.pushStrView(") < 0 { return "); dispatch.pushStr(&fnName); dispatch.pushStrView("(); }; ");
+            };
+        };
+    };
+    generated.pushStrView(captureSlice(src, cursor, src.bytes.len));
+    if runtime {
+        dispatch.pushStrView("return 2; }; return "); dispatch.pushStr(prefix); dispatch.pushStrView("Dispatch();\n");
+        generated.pushStr(&dispatch);
+    } else { generated.pushStrView("\n; return 0;\n"); };
+    return generated;
+};
+
+fn nativeFailure(error: String) -> NativeResult ~ {
+    return NativeResult { ok: false, skipped: false, error: error };
+};
+fn nativePass() -> NativeResult ~ {
+    return NativeResult { ok: true, skipped: false, error: String::new() };
+};
+// A filename, module label or generated function name is not a diagnostic.
+fn nativeReason(message: &String) -> String ~ {
+    n = size(message.bytes);
+    start = 0;
+    if message.startsWith("Parse error ") {
+        marker = message.findStr(": line ", 0);
+        if marker < 0 || marker +| 7 >= n { return String::new(); };
+        start = marker +| 7;
+        while start >= 0 && start < n ~ {
+            next = message.findStr(": line ", start);
+            if next < start || next +| 7 >= n { break; };
+            start = next +| 7;
+        };
+        if start < 0 || start >= n { return String::new(); };
+        start = message.findStr(": ", start) +| 2;
+    } else if message.startsWith("in module ") {
+        start = message.findStr(": ", 0) +| 2;
+    };
+    if start < 0 || start >= n { return String::new(); };
+    reason = captureSlice(message.asStr(), start, n);
+    if let Option::Some { value: rest } = reason.stripPrefix("Lowering failed: ") { reason = rest; };
+    if let Option::Some { value: rest } = reason.stripPrefix("Move error: ") {
+        if !rest.startsWith("in ") { return rest.toString(); };
+        frame = rest.toString();
+        colon = frame.findStr(": ", 0);
+        if colon < 0 { return String::new(); };
+        return captureSlice(frame.asStr(), colon +| 2, size(frame.bytes)).toString();
+    };
+    if let Option::Some { value: rest } = reason.stripPrefix("Validation failed: ") {
+        body = rest.toString();
+        stop = body.findStr(" (in ", 0);
+        if stop < 0 { return body; };
+        return captureSlice(body.asStr(), 0, stop).toString();
+    };
+    if let Option::Some { value: rest } = reason.stripPrefix("Type error: ") { return rest.toString(); };
+    return reason.toString();
+};
+fn nativeRefusal<'a>(c: &NativeCase, stage: Str<'a>, refused: Bool, message: String) -> NativeResult ~ {
+    if !c.kind.eqStr("reject") { return nativeFailure(message); };
+    if !refused { return nativeFailure("compiler or harness failure: ".concatString(&message)); };
+    if c.stage.eqStr(stage) {
+        // Each outstanding permission has its own function and location frame.
+        if message.startsWith("Lowering failed: Move error: ") || message.startsWith("Move error: ") {
+            for line in splitLines(&message) {
+                if (line.startsWith("Lowering failed: Move error: ") || line.startsWith("Move error: ")) &&
+                    nativeReason(line).contains(c.expected.asStr()) { return nativePass(); };
+            };
+        } else if nativeReason(&message).contains(c.expected.asStr()) { return nativePass(); };
+    };
+    return nativeFailure("expected ".concatString(&c.stage).concatStr(" rejection containing ").concat(&c.expected).concatStr(", got ").concatStr(stage).concatStr(": ").concat(&message));
+};
+
+// A comment, a nested declaration or a discarded body must not certify a proof.
+fn hasNativeObligation(p: &FullProgram, name: &String) -> Bool ~ {
+    for f in &p.functions {
+        if textAt(&f.header, 1) = *name {
+            for b in &f.blocks {
+                for row in &b.lines {
+                    if wordIs(row, 0, "ghost") && wordIs(row, 1, "validation") {
+                        id = integerAt(row, size(row) -| 1).unwrapOr(-1);
+                        let Option::Some { value: stmt } = statementRef(&p.arena, id) else { return false; };
+                        if (*stmt) is AstStatement::ValidationStatement {
+                            v = ((*stmt) as AstStatement::ValidationStatement).v;
+                            let Option::Some { value: node } = nodeRef(&p.arena, v) else { return false; };
+                            if (*node) is AstNode::Validation && ((*node) as AstNode::Validation).value is AstValidation::ProofAssert { return true; };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return false;
+};
+
+// Validate a clean target before testing refusals, so unrelated errors cannot count as a pass.
+fn checkNativeCase(tc: &Toolchain, f0: &Worker, e0: &Worker, val: &ValInfo, cap: &CaptureOut, suite: &NativeSuite, c: &NativeCase, index: Int) -> NativeResult ~ {
+    let enabled: HashSet<Int> = HashSet::new();
+    if index >= 0 { enabled.insert(index); };
+    prefix = nativePrefix(cap);
+    proofName = if c.kind.eqStr("proof") { prefix.thenStr("Case").concat(String::fromInt(index)) } else { String::new() };
+    overlay = captureTestOverlay(cap, nativeSource(suite, &enabled, false, &prefix), &proofName);
+    if !overlay.ok { return nativeFailure(overlay.error); };
+    linked = if c.kind.eqStr("proof") { elaborateProofTarget(f0, e0, overlay.request, overlay.hasStd) }
+        else { elaborateAndLink(f0, e0, overlay.request, overlay.hasStd) };
+    if !linked.ok {
+        if index < 0 { return nativeFailure("reject baseline: ".concatString(&linked.error)); };
+        stage = if linked.error.startsWith("Parse error ") { "parse" } else { "check" };
+        return nativeRefusal(c, stage, linked.refused, linked.error);
+    };
+    proved = validateLinkedProgram(e0, val, &tc.cacheDir, &linked, false);
+    if !proved.ok {
+        if index < 0 { return nativeFailure("reject baseline: ".concatString(&proved.error)); };
+        return nativeRefusal(c, "proof", proved.refused, proved.error);
+    };
+    if index < 0 { return nativePass(); };
+    if c.kind.eqStr("reject") { return nativeFailure("expected rejection, but the test was accepted: ".concatString(&c.expected)); };
+    if !hasNativeObligation(&linked.linkedProg, &proofName) { return nativeFailure(String::fromStr("no proof obligation reached validation")); };
+    for row in &linked.linkedProg.trailer {
+        if wordIs(row, 0, "assumes") && size(row) > 2 { return nativeFailure(String::fromStr("proof target contains assumptions")); };
+    };
+    assumptions = renderAssumptions(&linked.linkedProg);
+    if !assumptions.eqStr("No assumptions\n") { return nativeFailure("proof depends on assumptions:\n".concatString(&assumptions)); };
+    return nativePass();
+};
+
+fn buildNativeTests(tc: &Toolchain, f0: &Worker, e0: &Worker, val: &ValInfo, cap: &CaptureOut, suite: &NativeSuite, enabled: &HashSet<Int>, checked: Bool) -> Result<SealedMemfd, String> ~ {
+    overlay = captureTestOverlay(cap, nativeSource(suite, enabled, true, nativePrefix(cap)), String::new());
+    if !overlay.ok { return Result::Err { error: overlay.error }; };
+    linked = elaborateAndLink(f0, e0, overlay.request, overlay.hasStd);
+    if !linked.ok { return Result::Err { error: linked.error }; };
+    proved = validateLinkedProgram(e0, val, &tc.cacheDir, &linked, false);
+    if !proved.ok { return Result::Err { error: proved.error }; };
+    opts = defaultEmitUnitOpts();
+    opts.trustedStd = overlay.hasStd;
+    opts.entrySymbol = String::fromStr("<test-status>");
+    ir = lowerAndEmitFusedWithOpts(e0, linked.linkedProg, false, &opts, String::new());
+    if !ir.ok { return Result::Err { error: ir.error }; };
+    built = buildCapturedIr(tc, ir.ir, ir.hosted, checked);
+    if !built.ok { return Result::Err { error: built.error }; };
+    return sealCapturedIr(&built.value, ir.hosted);
+};
+
+fn runNativeCase(image: &SealedMemfd, index: Int) -> NativeResult ~ {
+    args = [String::fromInt(index)];
+    ran = execSealedFdCaptured(image.asRawFd(), String::fromStr("tersus-test"), &args, String::new(), String::new());
+    if !ran.ok { return nativeFailure("could not execute test: ".concatString(&ran.stderr)); };
+    if ran.exitedZero && ran.code = 0 { return nativePass(); };
+    if ran.signaled { return nativeFailure("signal ".concatString(String::fromInt(ran.code -| 128)).concatStr(": ").concat(&ran.stderr)); };
+    message = ran.stderr.concat(&ran.stdout);
+    if ran.code = 77 { return NativeResult { ok: false, skipped: true, error: message }; };
+    return nativeFailure("exit ".concatString(String::fromInt(ran.code)).concatStr(": ").concat(&message));
+};
+
+fn emptyNativeSuite() -> NativeSuite ~ {
+    return NativeSuite { ok: true, error: String::new(), cases: [], source: String::new() };
+};
+
+// A batch can interleave files and repeat a case. Each file keeps its snapshot and
+// sealed executable until its last pick; no case is run ahead of the batch order.
+struct NativeTarget {
+    pub enabled: HashSet<Int>, pub remaining: Int,
+    captured: Bool, cap: CaptureOut,
+    built: Bool, image: Result<SealedMemfd, String>,
+    checkedBaseline: Bool, baseline: NativeResult
+};
+fn emptyNativeTarget() -> NativeTarget ~ {
+    return NativeTarget { enabled: HashSet::new(), remaining: 0,
+        captured: false, cap: CaptureOut { ok: false, error: String::new(), request: String::new(), hasStd: false },
+        built: false, image: Result::Err { error: String::new() }, checkedBaseline: false, baseline: nativePass() };
+};
+fn runNativePick(tc: &Toolchain, f0: &Worker, e0: &Worker, val: &ValInfo, opts: &CaptureOpts, path: &String,
+    suite: &NativeSuite, i: Int, checked: Bool, target: &mut NativeTarget) -> NativeResult writes(target) ~ {
+    if i < 0 || i >= size(suite.cases) { return nativeFailure(String::fromStr("invalid native test index")); };
+    if !target.captured {
+        cap = captureFileEntrySync(opts, path);
+        if cap.ok {
+            entry = captureEntry(&cap);
+            if !entry.ok { cap.ok = false; cap.error = entry.error; }
+            else if entry.source != suite.source { cap.ok = false; cap.error = String::fromStr("test source changed after discovery"); };
+        };
+        target.cap = cap;
+        target.captured = true;
+    };
+    if !target.cap.ok { return nativeFailure(clone(target.cap.error)); };
+    c = &get(suite.cases, i);
+    if (*c).kind.eqStr("test") {
+        if !target.built {
+            image = buildNativeTests(tc, f0, e0, val, &target.cap, suite, &target.enabled, checked);
+            target.image = image;
+            target.built = true;
+        };
+        if target.image is Result::Ok { return runNativeCase(&(target.image as Result::Ok).value, i); };
+        return nativeFailure(clone((target.image as Result::Err).error));
+    };
+    if (*c).kind.eqStr("reject") {
+        if !target.checkedBaseline {
+            baseline = checkNativeCase(tc, f0, e0, val, &target.cap, suite, c, -1);
+            target.baseline = baseline;
+            target.checkedBaseline = true;
+        };
+        if !target.baseline.ok { return nativeFailure(clone(target.baseline.error)); };
+    };
+    return checkNativeCase(tc, f0, e0, val, &target.cap, suite, c, i);
+};

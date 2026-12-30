@@ -136,6 +136,7 @@ def manifest(compiler):
                 python('clone_elision'),
                 python('worker_wire'),
                 python('source_fixtures'),
+                python('native_declarations'),
                 python('test_reports'),
                 native('test_schedule', ('testrun',)),
                 Suite('test_weights', ['python3', 'tests/integration/test_weights.py']),

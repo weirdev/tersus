@@ -121,7 +121,7 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual([[s.name for s in lane.suites] for lane in runtime_a.lanes], [
             ['cache_and_seed_refusal:checked', 'failure_workers:checked', 'test_supervisor'],
             ['failure_stages', 'direct_loop_guards', 'clone_elision', 'worker_wire',
-             'source_fixtures', 'test_reports', 'test_schedule:checked', 'test_weights', 'test_integration_worker'],
+             'source_fixtures', 'native_declarations', 'test_reports', 'test_schedule:checked', 'test_weights', 'test_integration_worker'],
         ])
         self.assertEqual([s.name for s in runtime_b.lanes[0].suites[-2:]],
                          ['native_interfaces:fast', 'selected_imports:fast'])

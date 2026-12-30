@@ -1,6 +1,13 @@
 import compiler::clioutput { writeTestOutput };
 import compiler::fixtures { Fixture, loadFixtures };
+import compiler::nativetests {
+    NativeSuite,
+    discoverNativeSource,
+    discoverNativeTests,
+    emptyNativeSuite
+};
 import compiler::os {
+    Worker,
     absPath,
     baseName,
     dirName,
@@ -18,6 +25,8 @@ import compiler::testrunner { TestCase, loadCorpusFile };
 struct TestOptions {
     pub listOnly: Bool,
     pub bless: Bool,
+    pub unitOnly: Bool,
+    pub allSuites: Bool,
     pub allowEmpty: Bool,
     pub shard: Int,
     pub total: Int,
@@ -35,6 +44,10 @@ fn parseTestOptions(argv: &List<String>, opts: &mut TestOptions) -> String write
         i = i + 1;
         if a.eqStr("--list") && !opts.listOnly {
             opts.listOnly = true;
+        } else if a.eqStr("--unit") && !opts.unitOnly && !opts.allSuites {
+            opts.unitOnly = true;
+        } else if a.eqStr("--internal-all") && !opts.allSuites && !opts.unitOnly {
+            opts.allSuites = true;
         } else if a.eqStr("--bless") && !opts.bless {
             opts.bless = true;
         } else if a.eqStr("--allow-empty") && !opts.allowEmpty {
@@ -136,10 +149,13 @@ fn validIdPart(text: &String) -> Bool ~ {
 };
 
 struct TestPick { pub id: String, pub localIndex: Int, pub globalIndex: Int };
-struct TestGroup { pub path: String, pub cases: List<TestCase>, pub picks: List<TestPick>, pub fixtures: List<Fixture>, pub bless: Bool };
+struct TestGroup {
+    pub path: String, pub cases: List<TestCase>, pub picks: List<TestPick>,
+    pub fixtures: List<Fixture>, pub native: NativeSuite, pub bless: Bool
+};
 
 // Keep parsed cases so execution cannot drift from the checked inventory.
-fn discoverTests(root: &String, opts: &TestOptions, groups: &mut List<TestGroup>) -> String writes(groups) ~ {
+fn discoverTests(f0: &Worker, root: &String, opts: &TestOptions, groups: &mut List<TestGroup>) -> String writes(groups) ~ {
     let files: List<String> = [];
     err = collectTestPaths(&opts.paths, &mut files);
     if size(&err.bytes) > 0 { return err; };
@@ -158,6 +174,9 @@ fn discoverTests(root: &String, opts: &TestOptions, groups: &mut List<TestGroup>
         let picks: List<TestPick> = [];
         let cases: List<TestCase> = [];
         let fixtures: List<Fixture> = [];
+        native = emptyNativeSuite();
+        unitOnly = opts.unitOnly || (opts.allSuites && base.startsWith("tests/unit/"));
+        if path.endsWith("/package.tersus") || (unitOnly && !path.endsWith(".tersus")) { continue; };
         if path.endsWith(".tests") {
             corp = loadCorpusFile(path);
             if !corp.ok { return clone(path).concatStr(": ").concat(&corp.error); };
@@ -178,11 +197,31 @@ fn discoverTests(root: &String, opts: &TestOptions, groups: &mut List<TestGroup>
             parsed = loadFixtures(path);
             if !parsed.ok { return parsed.error; };
             fixtures = parsed.fixtures;
-            if size(&fixtures) = 0 && path.endsWith(".tersus") {
-                if selectedTest(opts, &base, path, index) {
-                    picks.push(TestPick { id: base, localIndex: 0, globalIndex: index });
+            for fixture in &fixtures {
+                nested = discoverNativeSource(f0, clone(fixture.test.source), true);
+                if !nested.ok { return clone(fixture.test.name).concatStr(": ").concat(&nested.error); };
+                if size(&nested.cases) > 0 {
+                    return "cannot mix fixture headers with named tests: ".concatString(&fixture.test.name);
                 };
-                index = index +| 1;
+            };
+            if unitOnly && size(&fixtures) > 0 { continue; };
+            if path.endsWith(".tersus") && size(&fixtures) = 0 {
+                native = discoverNativeTests(f0, path, false);
+                if !native.ok { return clone(path).concatStr(": ").concat(&native.error); };
+                for i in 0..size(&native.cases) {
+                    c = get(&native.cases, i);
+                    id = clone(base).concatStr("::").concat(&c.name);
+                    if selectedTest(opts, &id, &c.name, index) {
+                        picks.push(TestPick { id: id, localIndex: i, globalIndex: index });
+                    };
+                    index = index +| 1;
+                };
+                if !unitOnly && size(&native.cases) = 0 {
+                    if selectedTest(opts, &base, path, index) {
+                        picks.push(TestPick { id: base, localIndex: 0, globalIndex: index });
+                    };
+                    index = index +| 1;
+                };
             };
             for fi in 0..size(&fixtures) {
                 f = get(&fixtures, fi);
@@ -200,19 +239,23 @@ fn discoverTests(root: &String, opts: &TestOptions, groups: &mut List<TestGroup>
                 index = index +| 1;
             };
         };
-        if size(&picks) > 0 { groups.push(TestGroup { path: clone(path), cases: cases, picks: picks, fixtures: fixtures, bless: opts.bless }); };
+        if size(&picks) > 0 { groups.push(TestGroup { path: clone(path), cases: cases, picks: picks, fixtures: fixtures, native: native, bless: opts.bless }); };
     };
     if size(groups) = 0 && !opts.allowEmpty { return "no tests selected (use --allow-empty to permit this)".toString(); };
     return String::new();
 };
 
-fn prepareTests(root: &String, argv: &List<String>, groups: &mut List<TestGroup>) -> Result<Bool, String> writes(groups) ~ {
-    opts = TestOptions { listOnly: false, bless: false, allowEmpty: false, shard: 0, total: 1, filter: String::new(), exact: String::new(), skips: [], paths: [] };
+fn prepareTests(f0: &Worker, root: &String, argv: &List<String>, groups: &mut List<TestGroup>) -> Result<Bool, String> writes(groups) ~ {
+    opts = TestOptions { listOnly: false, bless: false, unitOnly: false, allSuites: false, allowEmpty: false, shard: 0, total: 1, filter: String::new(), exact: String::new(), skips: [], paths: [] };
     parseError = parseTestOptions(argv, &mut opts);
     if size(&parseError.bytes) > 0 { return Result::Err { error: parseError }; };
     if opts.shard = 0 { opts.shard = 1; };
-    if size(&opts.paths) = 0 { opts.paths.push(joinPathStr(root, "tests/corpus")); };
-    err = discoverTests(root, &opts, groups);
+    if opts.allSuites {
+        if size(&opts.paths) > 0 { return Result::Err { error: "--internal-all does not accept paths".toString() }; };
+        opts.paths.push(joinPathStr(root, "tests/corpus"));
+        opts.paths.push(joinPathStr(root, "tests/unit"));
+    } else if size(&opts.paths) = 0 { opts.paths.push(joinPathStr(root, if opts.unitOnly { "tests/unit" } else { "tests/corpus" })); };
+    err = discoverTests(f0, root, &opts, groups);
     if size(&err.bytes) > 0 { return Result::Err { error: err }; };
     if opts.listOnly {
         for group in groups {

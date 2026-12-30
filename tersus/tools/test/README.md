@@ -23,9 +23,11 @@ small machine. A selected integration command retains its CI worker count.
   integer returns print their value; a printed `7` is a failure, even though
   the executable exits successfully. The integration manifest declares the
   return convention separately for each suite.
-* `--corpus` selects the default compiler corpus. `--integration` selects the
+* `--corpus` selects the default compiler corpus. `--unit` discovers named
+  declarations in `tests/unit` or the supplied files and directories, without
+  running a file's top-level entry point. `--integration` selects the
   [manifest](../../scripts/run_integration.py) by `integration::<name>`.
-  `--all` runs both. Use one suite switch or explicit paths, not both. Suite
+  `--all` runs all three repository suites. Only `--unit` accepts paths alongside a suite switch. Suite
   commands own their package roots and build flags; custom compiler options
   apply to native test inputs, not to manifest entries.
 * `--list`, `--filter`, `--exact`, `--skip`, `--allow-empty` and `--shard k/n`

@@ -2,7 +2,7 @@ import std::async::block { blockOn };
 import std::async::combinators { join2 };
 import std::async::fs { readToString };
 import std::core::storage { listReplace };
-import std::os::linux { Memfd };
+import std::os::linux { Memfd, SealedMemfd };
 import std::sync::locks { OnceCell };
 
 import compiler::bootstrap::abi { combineUnifiedSeed };
@@ -221,39 +221,43 @@ fn buildAndRunIrWithOpt(tc: &Toolchain, ir: String, progArgs: List<String>, host
     return statusOk(String::fromInt(rc));
 };
 
-fn buildAndRunIrCaptured(tc: &Toolchain, ir: String, progArgs: List<String>, stdinText: String, workDir: String, hosted: Bool, checked: Bool) -> ExecOut ~ {
+fn buildCapturedIr(tc: &Toolchain, ir: String, hosted: Bool, checked: Bool) -> StatusOut ~ {
     tmpDir = joinPathStr(&tc.cacheDir, "tmp");
-    if !ensureDir(&tmpDir) { return execErr(String::fromStr("could not create temp dir")); };
-    tag = makeTag();
-    runName = "trun-".concatString(&tag);
-    exePath = joinPath(&tmpDir, &runName);
+    if !ensureDir(&tmpDir) { return statusErr(String::fromStr("could not create temp dir")); };
+    exePath = joinPath(&tmpDir, "trun-".concatString(makeTag()));
     built = materializeExecutable(tc, ir, clone(exePath), hosted, checked, String::fromStr("-O0"));
-    if !built.ok { return execErr(built.error); };
+    if !built.ok { return built; };
+    return statusOk(exePath);
+};
 
+// Seal and audit once, even when several child processes will run the same image.
+fn sealCapturedIr(exePath: &String, hosted: Bool) -> Result<SealedMemfd, String> ~ {
+    rd = readFileAll(exePath);
+    d1 = unlinkPath(exePath);
+    if !rd.ok { return Result::Err { error: String::fromStr("could not read built executable") }; };
+    mfdR = Memfd::fromString("tersus-trun", &rd.value, true);
+    if mfdR is Result::Err { return Result::Err { error: String::fromStr("kernel refused sealable memfd") }; };
+    sealedR = mfdR.unwrap().sealImmutable();
+    if sealedR is Result::Err { return Result::Err { error: String::fromStr("could not stage or seal executable memfd") }; };
+    sealed = sealedR.unwrap();
+    if !hosted {
+        aud = auditElfSealedMemfd(&sealed);
+        if !aud.ok { return Result::Err { error: "sealed run audit failed: ".concatString(&aud.error) }; };
+    };
+    return Result::Ok { value: sealed };
+};
+
+fn buildAndRunIrCaptured(tc: &Toolchain, ir: String, progArgs: List<String>, stdinText: String, workDir: String, hosted: Bool, checked: Bool) -> ExecOut ~ {
+    built = buildCapturedIr(tc, ir, hosted, checked);
+    if !built.ok { return execErr(built.error); };
     if hosted {
-        res = execMemfdInDir(&exePath, &progArgs, &stdinText, false, &workDir);
-        d0 = unlinkPath(&exePath);
+        res = execMemfdInDir(&built.value, &progArgs, &stdinText, false, &workDir);
+        d0 = unlinkPath(&built.value);
         return res;
     };
-
-    rd = readFileAll(&exePath);
-    d1 = unlinkPath(&exePath);
-    if !rd.ok {
-        return execErr(String::fromStr("could not read built executable"));
-    };
-    mfdR = Memfd::fromString("tersus-trun", &rd.value, true);
-    if mfdR is Result::Err {
-        return execErr(String::fromStr("kernel refused sealable memfd"));
-    };
-    sealedR = mfdR.unwrap().sealImmutable();
-    if sealedR is Result::Err {
-        return execErr(String::fromStr("could not stage or seal executable memfd"));
-    };
-    sealed = sealedR.unwrap();
-    aud = auditElfSealedMemfd(&sealed);
-    if !aud.ok {
-        return execErr("sealed run audit failed: ".concatString(&aud.error));
-    };
+    sealedR = sealCapturedIr(&built.value, false);
+    if sealedR is Result::Err { return execErr((sealedR as Result::Err).error); };
+    sealed = (sealedR as Result::Ok).value;
     return execSealedFdCaptured(sealed.asRawFd(), String::fromStr("tersus-prog"), &progArgs, &stdinText, &workDir);
 };
 
