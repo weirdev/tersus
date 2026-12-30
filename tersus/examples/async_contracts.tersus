@@ -1,0 +1,499 @@
+// Verified async contracts with zero `assume` and zero runtime bound checks:
+//   - Trait `BoundedWork` with polymorphic `async fn` `requires`/`ensures`
+//     (`SpecPred` + `Future::Spec`), two workers strengthening `&Self`
+//     postconditions, concrete (`probeOffsetExact`) and generic (`probeWorker`)
+//     `&Self` drivers, and a generic `async fn runPair<A: BoundedWork, B: BoundedWork>`
+//     proving the combined two-sided bound across both generic `await` calls.
+//   - Composable `async fn` I/O pipeline over `AsyncCursor` using `yieldNow`,
+//     `ready`, `join2(readAllAsync, readAllAsync)`, `select2(ready, ready)`,
+//     `timeout(dur, readExactAsync)`, and `copyAsync`, proving all output bounds
+//     statically via `affirm`, struct invariants, and function postconditions.
+
+import std::async::block { blockOn };
+import std::async::combinators { Either, join2, select2, yieldNow };
+import std::async::io {
+    AsyncCursor,
+    ReadAllSpec,
+    ReadExactSpec,
+    copyAsync,
+    readAllAsync,
+    readExactAsync
+};
+import std::async::timer { timeout };
+import std::future::future { SpecPred, ready };
+import std::testing { expectEqual };
+import std::time { Duration };
+
+// ---- Generic `async fn` and trait `async fn` contracts ----
+
+trait BoundedWork {
+    // Upper bounds keep checked `+` overflow-free in generic callers.
+    async fn probe(self: &Self, input: Int) -> Int
+        [{ affirm input >= 0; affirm input <= 1000000; }]
+        [{ affirm return >= input; affirm return <= input + 100; }];
+
+    // Carrying `input` and `cap` as parameter atoms lets the coroutine state
+    // machine preserve both bounds across subsequent `await` suspension points.
+    async fn run(self: Self, input: Int, cap: Int) -> Int
+        [{ affirm input >= 0; affirm input <= cap; affirm cap <= 1000000; }]
+        [{ affirm return >= input; affirm return <= cap; }];
+};
+
+struct OffsetWorker {
+    bonus: Int,
+} invariant [{ affirm bonus >= 0; affirm bonus <= 100; }];
+
+impl BoundedWork for OffsetWorker {
+    async fn probe(self: &Self, input: Int) -> Int
+        [{ affirm input >= 0; affirm input <= 1000000; }]
+        [{ affirm return = input + self.bonus; }]
+    {
+        y = await yieldNow();
+        affirm y = 0;
+        return input + self.bonus;
+    };
+
+    async fn run(self: Self, input: Int, cap: Int) -> Int
+        [{ affirm input >= 0; affirm input <= cap; affirm cap <= 1000000; }]
+        [{ affirm return >= input; affirm return <= cap; }]
+    {
+        y = await yieldNow();
+        affirm y = 0;
+        next = input + self.bonus;
+        return if next <= cap { next } else { cap };
+    };
+};
+
+struct DoubleStepWorker {
+    step: Int,
+} invariant [{ affirm step >= 1; affirm step <= 50; }];
+
+impl BoundedWork for DoubleStepWorker {
+    async fn probe(self: &Self, input: Int) -> Int
+        [{ affirm input >= 0; affirm input <= 1000000; }]
+        [{ affirm return = input + self.step + self.step; }]
+    {
+        y = await yieldNow();
+        affirm y = 0;
+        return input + self.step + self.step;
+    };
+
+    async fn run(self: Self, input: Int, cap: Int) -> Int
+        [{ affirm input >= 0; affirm input <= cap; affirm cap <= 1000000; }]
+        [{ affirm return >= input; affirm return <= cap; }]
+    {
+        y = await yieldNow();
+        affirm y = 0;
+        next = input + self.step + self.step;
+        return if next <= cap { next } else { cap };
+    };
+};
+
+// `blockOn` is marked `~` in stdlib because polling an arbitrary future may not terminate.
+fn probeWorker<T: BoundedWork>(w: &T, input: Int) -> Int
+    [{ affirm input >= 0; affirm input <= 1000000; }]
+    [{ affirm return >= input; affirm return <= input + 100; }]
+~ {
+    out = blockOn(w.probe(input));
+    affirm out >= input;
+    affirm out <= input + 100;
+    return out;
+};
+
+// Direct concrete `blockOn(w.probe(...))` exposes `OffsetWorker`'s strengthened `&Self`
+// postcondition (`return = input + w.bonus`), whereas generic `probeWorker` only sees the trait bound.
+fn probeOffsetExact(w: &OffsetWorker, input: Int) -> Int
+    [{ affirm input >= 0; affirm input <= 1000000; }]
+    [{ affirm return = input + w.bonus; }]
+~ {
+    out = blockOn(w.probe(input));
+    affirm out = input + w.bonus;
+    return out;
+};
+
+struct PairSummary {
+    pub minBound: Int,
+    pub maxBound: Int,
+    pub total: Int,
+};
+
+async fn runPair<A: BoundedWork, B: BoundedWork>(
+    wa: A,
+    wb: B,
+    x: Int,
+    capX: Int,
+    y: Int,
+    capY: Int
+) -> PairSummary
+    [{
+        affirm x >= 0;
+        affirm x <= capX;
+        affirm capX <= 1000000;
+        affirm y >= 0;
+        affirm y <= capY;
+        affirm capY <= 1000000;
+    }]
+    [{
+        affirm return.minBound = x + y;
+        affirm return.maxBound = capX + capY;
+        affirm return.total >= x + y;
+        affirm return.total <= capX + capY;
+    }]
+{
+    ra = await wa.run(x, capX);
+    rb = await wb.run(y, capY);
+    minB = x + y;
+    maxB = capX + capY;
+    affirm ra >= x;
+    affirm ra <= capX;
+    affirm rb >= y;
+    affirm rb <= capY;
+    total = ra + rb;
+    affirm total >= minB;
+    affirm total <= maxB;
+    return PairSummary { minBound: minB, maxBound: maxB, total: total };
+};
+
+// ---- Polymorphic combinators and I/O future `await` propagation ----
+
+struct JoinedReads {
+    pub lim1: Int,
+    pub lim2: Int,
+    pub n1: Int,
+    pub n2: Int,
+} invariant
+    [{
+        affirm lim1 >= 0;
+        affirm lim1 <= 10000;
+        affirm lim2 >= 0;
+        affirm lim2 <= 10000;
+        affirm n1 >= 0;
+        affirm n1 <= lim1;
+        affirm n2 >= 0;
+        affirm n2 <= lim2;
+    }];
+
+struct ExactRead {
+    pub target: Int,
+    pub ok: Bool,
+    pub len: Int,
+} invariant
+    [{
+        affirm target >= 0;
+        affirm target <= 10000;
+        affirm len >= 0;
+        affirm len <= target;
+        affirm ok = true => len = target;
+        affirm ok = false => len = 0;
+    }];
+
+struct CopyStats {
+    pub lim: Int,
+    pub copied: Int,
+} invariant
+    [{
+        affirm lim >= 0;
+        affirm lim <= 10000;
+        affirm copied >= 0;
+        affirm copied <= lim;
+    }];
+
+struct RacedVal {
+    pub lo: Int,
+    pub hi: Int,
+    pub val: Int,
+} invariant
+    [{
+        affirm lo >= 0;
+        affirm lo <= hi;
+        affirm hi <= 10000;
+        affirm val >= lo;
+        affirm val <= hi;
+    }];
+
+struct ReadRaceStage {
+    pub joined: JoinedReads,
+    pub raced: RacedVal,
+};
+
+struct ExactCopyStage {
+    pub exact: ExactRead,
+    pub copy: CopyStats,
+};
+
+struct PipelineSummary {
+    pub joined: JoinedReads,
+    pub raced: RacedVal,
+    pub exact: ExactRead,
+    pub copy: CopyStats,
+};
+
+// Stdlib I/O and timer futures (`ReadAllFuture`, `Timeout`, `ReadExactFuture`,
+// `CopyFuture`) mark `poll` as `~`, so callers that await them carry `~`;
+// `selectReady` and `echoTag` await only terminating combinators and omit `~`.
+async fn readJoined(r1: AsyncCursor, lim1: Int, r2: AsyncCursor, lim2: Int) -> JoinedReads
+    [{
+        affirm lim1 >= 0;
+        affirm lim1 <= 10000;
+        affirm lim2 >= 0;
+        affirm lim2 <= 10000;
+    }]
+    [{ affirm return.lim1 = lim1; affirm return.lim2 = lim2; }]
+~ {
+    y = await yieldNow();
+    affirm y = 0;
+    (res1, res2) = await join2(readAllAsync(r1, lim1), readAllAsync(r2, lim2));
+    // Naming each arm's inner SpecPred connects Join2Spec to ReadAllSpec for the validator.
+    affirm SpecPred::holds(ReadAllSpec<AsyncCursor> { limit: lim1 }, res1) = true;
+    affirm SpecPred::holds(ReadAllSpec<AsyncCursor> { limit: lim2 }, res2) = true;
+    n1 = match res1 {
+        Result::Ok { value: (_, b1) } => {
+            affirm size(b1) <= lim1;
+            size(&b1)
+        },
+        Result::Err { error: _ } => 0,
+    };
+    n2 = match res2 {
+        Result::Ok { value: (_, b2) } => {
+            affirm size(b2) <= lim2;
+            size(&b2)
+        },
+        Result::Err { error: _ } => 0,
+    };
+    return JoinedReads { lim1: lim1, lim2: lim2, n1: n1, n2: n2 };
+};
+
+async fn selectReady(lo: Int, hi: Int) -> RacedVal
+    [{ affirm lo >= 0; affirm lo <= hi; affirm hi <= 10000; }]
+    [{ affirm return.lo = lo; affirm return.hi = hi; }]
+{
+    y = await yieldNow();
+    affirm y = 0;
+    race = await select2(ready(lo), ready(hi));
+    picked = match race {
+        Either::Left { value: v } => {
+            affirm v = lo;
+            v
+        },
+        Either::Right { value: v } => {
+            affirm v = hi;
+            v
+        },
+    };
+    return RacedVal { lo: lo, hi: hi, val: picked };
+};
+
+async fn readExactTimed(r: AsyncCursor, target: Int, dur: Duration) -> ExactRead
+    [{ affirm target >= 0; affirm target <= 10000; }]
+    [{ affirm return.target = target; }]
+~ {
+    tRes = await timeout(dur, readExactAsync(r, target));
+    match tRes {
+        Result::Ok { value: inner } => {
+            affirm SpecPred::holds(ReadExactSpec<AsyncCursor> { target: target }, inner) = true;
+            match inner {
+                Result::Ok { value: (_, exact) } => {
+                    affirm size(exact) = target;
+                    return ExactRead { target: target, ok: true, len: size(&exact) };
+                },
+                Result::Err { error: _ } => {
+                    return ExactRead { target: target, ok: false, len: 0 };
+                },
+            };
+        },
+        Result::Err { error: _ } => {
+            return ExactRead { target: target, ok: false, len: 0 };
+        },
+    };
+};
+
+async fn copyBounded(src: AsyncCursor, dst: AsyncCursor, copyLim: Int) -> CopyStats
+    [{ affirm copyLim >= 0; affirm copyLim <= 10000; }]
+    [{ affirm return.lim = copyLim; }]
+~ {
+    y = await yieldNow();
+    affirm y = 0;
+    cpRes = await copyAsync(src, dst, copyLim);
+    copied = match cpRes {
+        Result::Ok { value: (_, _, n) } => {
+            affirm 0 <= n;
+            affirm n <= copyLim;
+            n
+        },
+        Result::Err { error: _ } => 0,
+    };
+    return CopyStats { lim: copyLim, copied: copied };
+};
+
+async fn echoTag(tag: Int) -> Int
+    [{ affirm tag >= 0; affirm tag <= 10000; }]
+    [{ affirm return = tag; }]
+{
+    y = await yieldNow();
+    affirm y = 0;
+    r = await selectReady(tag, tag);
+    return r.val;
+};
+
+// Stage drivers run each `async fn` stage via `blockOn` so all parametric struct
+// postconditions remain live together and propagate to `runIoPipeline`.
+fn verifyReadAndRace(
+    r1: AsyncCursor<System>,
+    lim1: Int,
+    r2: AsyncCursor<System>,
+    lim2: Int,
+    lo: Int,
+    hi: Int
+) -> ReadRaceStage
+    [{
+        affirm lim1 >= 0;
+        affirm lim1 <= 10000;
+        affirm lim2 >= 0;
+        affirm lim2 <= 10000;
+        affirm lo >= 0;
+        affirm lo <= hi;
+        affirm hi <= 10000;
+    }]
+    [{
+        affirm return.joined.lim1 = lim1;
+        affirm return.joined.lim2 = lim2;
+        affirm return.raced.lo = lo;
+        affirm return.raced.hi = hi;
+    }]
+~ {
+    joined = blockOn(readJoined(r1, lim1, r2, lim2));
+    raced = blockOn(selectReady(lo, hi));
+    return ReadRaceStage { joined: joined, raced: raced };
+};
+
+fn verifyExactAndCopy(
+    r3: AsyncCursor<System>,
+    target: Int,
+    dur: Duration,
+    r4: AsyncCursor<System>,
+    w: AsyncCursor<System>,
+    copyLim: Int
+) -> ExactCopyStage
+    [{
+        affirm target >= 0;
+        affirm target <= 10000;
+        affirm copyLim >= 0;
+        affirm copyLim <= 10000;
+    }]
+    [{ affirm return.exact.target = target; affirm return.copy.lim = copyLim; }]
+~ {
+    exact = blockOn(readExactTimed(r3, target, dur));
+    copy = blockOn(copyBounded(r4, w, copyLim));
+    return ExactCopyStage { exact: exact, copy: copy };
+};
+
+fn verifyIoPipeline(
+    r1: AsyncCursor<System>,
+    lim1: Int,
+    r2: AsyncCursor<System>,
+    lim2: Int,
+    r3: AsyncCursor<System>,
+    target: Int,
+    r4: AsyncCursor<System>,
+    w: AsyncCursor<System>,
+    copyLim: Int,
+    dur: Duration
+) -> PipelineSummary
+    [{
+        affirm lim1 >= 0;
+        affirm lim1 <= 10000;
+        affirm lim2 >= 0;
+        affirm lim2 <= 10000;
+        affirm target >= 0;
+        affirm target <= 10000;
+        affirm copyLim >= 0;
+        affirm copyLim <= 10000;
+    }]
+    [{
+        affirm return.joined.lim1 = lim1;
+        affirm return.joined.lim2 = lim2;
+        affirm return.raced.lo = 10;
+        affirm return.raced.hi = 20;
+        affirm return.exact.target = target;
+        affirm return.copy.lim = copyLim;
+    }]
+~ {
+    stage1 = verifyReadAndRace(r1, lim1, r2, lim2, 10, 20);
+    stage2 = verifyExactAndCopy(r3, target, dur, r4, w, copyLim);
+    return PipelineSummary {
+        joined: stage1.joined,
+        raced: stage1.raced,
+        exact: stage2.exact,
+        copy: stage2.copy,
+    };
+};
+
+// ---- Drive both pipelines via `blockOn` and verify exact output ----
+
+fn runWorkers() -> Int
+    [{}]
+    [{ affirm return >= 330; affirm return <= 640; }]
+~ {
+    w1 = OffsetWorker { bonus: 15 };
+    w2 = DoubleStepWorker { step: 20 };
+
+    // Concrete `&Self` dispatch proves the exact strengthened result (`10 + 15 = 25`).
+    exact1 = probeOffsetExact(&w1, 10);
+    affirm exact1 = 25;
+
+    // Borrowed `&Self` generic trait dispatch via `blockOn`, then owned `runPair` via `await`.
+    p1 = probeWorker(&w1, 10);
+    p2 = probeWorker(&w2, 20);
+    affirm p1 >= 10 && p1 <= 110;
+    affirm p2 >= 20 && p2 <= 120;
+
+    pair = blockOn(runPair(w1, w2, 100, 150, 200, 260));
+    affirm pair.minBound = 300;
+    affirm pair.maxBound = 410;
+    affirm pair.total >= 300 && pair.total <= 410;
+
+    expectEqual(exact1, 25);
+    expectEqual(p1, 25);
+    expectEqual(p2, 60);
+    expectEqual(pair.total, 355);
+    return p1 + p2 + pair.total;
+};
+
+fn runIoPipeline() -> Int
+    [{}]
+    [{ affirm return >= 1010; affirm return <= 1050; }]
+~ {
+    r1 = AsyncCursor::new(String::fromStr("hello").bytes);
+    r2 = AsyncCursor::new(String::fromStr("tersus").bytes);
+    r3 = AsyncCursor::new(String::fromStr("header:payload").bytes);
+    r4 = AsyncCursor::new(String::fromStr("0123456789").bytes);
+    w = AsyncCursor::empty();
+    dur = Duration::fromMillis(1000);
+
+    tagVal = blockOn(echoTag(1000));
+    affirm tagVal = 1000;
+
+    summary = verifyIoPipeline(r1, 8, r2, 9, r3, 6, r4, w, 7, dur);
+    PipelineSummary { joined: joined, raced: raced, exact: exact, copy: copy } = summary;
+    affirm joined.n1 >= 0 && joined.n1 <= 8;
+    affirm joined.n2 >= 0 && joined.n2 <= 9;
+    affirm raced.val >= 10 && raced.val <= 20;
+    affirm exact.len >= 0 && exact.len <= 6;
+    affirm exact.ok = true => exact.len = 6;
+    affirm copy.copied >= 0 && copy.copied <= 7;
+
+    expectEqual(joined.n1, 5);
+    expectEqual(joined.n2, 6);
+    expectEqual(raced.val, 10);
+    expectEqual(exact.len, 6);
+    expectEqual(copy.copied, 7);
+    return tagVal + joined.n1 + joined.n2 + raced.val + exact.len + copy.copied;
+};
+
+workersTotal = runWorkers();
+ioTotal = runIoPipeline();
+affirm workersTotal >= 330 && workersTotal <= 640;
+affirm ioTotal >= 1010 && ioTotal <= 1050;
+total = workersTotal + ioTotal;
+expectEqual(total, 1474);
+return total;
