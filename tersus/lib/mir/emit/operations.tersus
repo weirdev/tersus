@@ -31,11 +31,13 @@ import mir::emit::types {
     Ctx,
     LT,
     assignRefType,
+    boxAddrOffsetIn,
     bytesIn,
     closureHeaderBytes,
     closurePayloadSlot,
     workerJobPayloadOffset,
     constructedType,
+    declTagIn,
     derefAddrElem,
     dropRangeSymbol,
     dropSymbol,
@@ -50,11 +52,15 @@ import mir::emit::types {
     onceTrampolineSymbol,
     ownsIn,
     refTargetOf,
+    seqOffsetsIn,
     sequenceElem,
     sharedType,
     sigIndex,
+    sliceOffsetsIn,
+    tagLlvmType,
     threadTrampolineSymbol,
     tupleElemOffset,
+    tupleLayoutIn,
     Gen,
     failG,
     failGS
@@ -865,7 +871,9 @@ fn rvalue(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, destType: &
             if derefAddrElem(cx, &pt).ok && (destType is Type::TRef || destType is Type::TMutRef) {
                 wanted = refTargetOf(destType);
                 if !derefAddrElem(cx, &wanted).ok {
-                    return ins(g, "p", "load ptr, ptr ".thenString(&p));
+                    addrOff = boxAddrOffsetIn(g, cx, &pt);
+                    addrPtr = gepConst(g, "ap", &p, addrOff);
+                    return ins(g, "p", "load ptr, ptr ".thenString(&addrPtr));
                 };
             };
             return p;
@@ -1052,9 +1060,14 @@ fn rvalue(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, destType: &
             ctor = &get(cx.ctors, ki);
             // (a struct has no tag, and a value of its type is that struct)
             if !(*ctor).tagged { return String::fromStr("true"); };
+            tag = declTagIn(g, cx, (*ctor).declIdx);
+            if size((*g).error.bytes) > 0 { return String::new(); };
+            if tag.bytes <= 0 { return String::fromStr("true"); };
             base = dataBase(g, pool, cx, f, constructedType(cx, name), (rv as Rvalue::IsVariant).o);
-            found = ins(g, "t", "load i32, ptr ".thenString(&base));
-            return ins(g, "c", "icmp eq i32 ".thenString(&found).concatStr(", ").then(showInt((*ctor).tag)));
+            tagPtr = gepConst(g, "tp", &base, tag.offset);
+            tagTy = tagLlvmType(tag.bytes);
+            found = ins(g, "t", "load ".concat(tagTy).concatStr(", ptr ").then(&tagPtr));
+            return ins(g, "c", "icmp eq ".concat(tagTy).concatStr(" ").then(&found).concatStr(", ").then(showInt((*ctor).tag)));
         },
         // the field is moved out of the value
         Rvalue::TakeField { .. } => {
@@ -1212,13 +1225,18 @@ fn assignAggregate(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, is
                     if ty is Type::TArray && get(args, 0) is Operand::Move {
                         o = get(args, 0);
                         l = (o as Operand::Move).local;
+                        listLt = localTypeOf(f, l);
+                        if !listLt.ok { return failG(g, "Undeclared local ".thenString(showInt(l))); };
+                        so = seqOffsetsIn(g, cx, &listLt.ty);
+                        if !so.ok { return 0; };
                         elem = clone(Box::unbox((ty as Type::TArray).elem));
                         elemBytes = bytesIn(g, cx, elem);
                         listSlot = localAddress(g, l);
-                        p = ins(g, "p", "load ptr, ptr ".thenString(&listSlot));
-                        countAddress = ins(g, "q", "getelementptr i8, ptr ".thenString(&listSlot).concatStr(", i64 8"));
+                        addrPtr = gepConst(g, "ap", &listSlot, so.addrOff);
+                        p = ins(g, "p", "load ptr, ptr ".thenString(&addrPtr));
+                        countAddress = gepConst(g, "q", &listSlot, so.lenOff);
                         count = ins(g, "c", "load i64, ptr ".thenString(&countAddress));
-                        capAddress = ins(g, "cp", "getelementptr i8, ptr ".thenString(&listSlot).concatStr(", i64 16"));
+                        capAddress = gepConst(g, "cp", &listSlot, so.capOff);
                         cap = ins(g, "cap", "load i64, ptr ".thenString(&capAddress));
                         total = ins(g, "b", "mul i64 ".thenString(&count).concatStr(", ").then(showInt(elemBytes)));
                         df = freeOld(g, cx, f, dropsOld, ty, dest);
@@ -1248,7 +1266,9 @@ fn assignAggregate(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, is
                         value = elementValue(g, pool, cx, f, &ba.elem, get(args, 2));
                         df = freeOld(g, cx, f, dropsOld, ty, dest);
                         dc = copyWords(g, &target, &src, bytes);
-                        base = ins(g, "bp", "load ptr, ptr ".thenString(&target));
+                        addrOff = boxAddrOffsetIn(g, cx, ty);
+                        addrPtr = gepConst(g, "ap", &target, addrOff);
+                        base = ins(g, "bp", "load ptr, ptr ".thenString(&addrPtr));
                         slotOff = boxedElementSlot(g, cx, ty, &ba.elem);
                         dd = dropElement(g, cx, f, &ba.elem, &base, &index, operandLocalId(get(args, 0)), slotOff);
                         return writeElement(g, cx, &ba.elem, &base, &index, &value);
@@ -1277,15 +1297,19 @@ fn assignAggregate(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, is
                     src = operandAddress(g, pool, cx, f, &arrTy, get(args, 0));
                     index = operandValue(g, pool, cx, f, Type::TInt, get(args, 1));
                     value = elementValue(g, pool, cx, f, &elemTy, get(args, 2));
-                    lay = layoutIn(g, cx, ty);
-                    room = entryTemp(g, (bytes +| 7) / 8, lay.align);
-                    elemOff = tupleElemOffset(g, cx, &es, 0);
-                    f0 = gepConst(g, "p", &room, elemOff);
-                    elemOff = tupleElemOffset(g, cx, &es, 1);
-                    f1 = gepConst(g, "p", &room, elemOff);
+                    tl = tupleLayoutIn(g, cx, &es);
+                    if size(&tl.elemOffsets) < 2 { return failG(g, String::fromStr("replace destination layout has fewer than two elements")); };
+                    room = entryTemp(g, (bytes +| 7) / 8, tl.layout.align);
+                    f0 = gepConst(g, "p", &room, get(&tl.elemOffsets, 0));
+                    f1 = gepConst(g, "p", &room, get(&tl.elemOffsets, 1));
                     nBytes = bytesIn(g, cx, &arrTy);
                     dc0 = copyWords(g, &f0, &src, nBytes);
-                    basePtr = if isBoxArr { ins(g, "bp", "load ptr, ptr ".thenString(&f0)) } else { f0 };
+                    basePtr = f0;
+                    if isBoxArr {
+                        addrOff = boxAddrOffsetIn(g, cx, &arrTy);
+                        addrPtr = gepConst(g, "ap", &basePtr, addrOff);
+                        basePtr = ins(g, "bp", "load ptr, ptr ".thenString(&addrPtr));
+                    };
                     nBytes = bytesIn(g, cx, &elemTy);
                     ep = elementAddress(g, &basePtr, &index, nBytes);
                     if isAggregate(&elemTy) {
@@ -1352,11 +1376,11 @@ fn assignAggregate(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, is
                     d5 = label(g, doneLbl);
                     slotOut = ins(g, "tslot_out", "select i1 ".thenString(&thOk).concatStr(", ptr ").then(&slotPtr).concatStr(", ptr null"));
                     df = freeOld(g, cx, f, dropsOld, ty, dest);
-                    elemOff = tupleElemOffset(g, cx, &es, 0);
-                    p0 = gepConst(g, "tp0", &target, elemOff);
+                    tl = tupleLayoutIn(g, cx, &es);
+                    if size(&tl.elemOffsets) < 2 { return failG(g, String::fromStr("thread spawn destination layout has fewer than two elements")); };
+                    p0 = gepConst(g, "tp0", &target, get(&tl.elemOffsets, 0));
                     d6 = emit(g, "store i64 ".thenString(&hVal).concatStr(", ptr ").then(&p0));
-                    elemOff = tupleElemOffset(g, cx, &es, 1);
-                    p1 = gepConst(g, "tp1", &target, elemOff);
+                    p1 = gepConst(g, "tp1", &target, get(&tl.elemOffsets, 1));
                     return emit(g, "store ptr ".thenString(&slotOut).concatStr(", ptr ").then(&p1));
                 },
                 MirIntrinsic::JoinTask if n = 2 => {
@@ -1388,14 +1412,17 @@ fn assignAggregate(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, is
                     if n != 1 { return failG(g, String::fromStr("staticBytes requires one constant array")); };
                     o = get(args, 0);
                     if !(o is Operand::Const) || !((o as Operand::Const).value is Constant::CArray) { return failG(g, String::fromStr("staticBytes requires a constant array")); };
+                    sl = sliceOffsetsIn(g, cx, ty);
+                    if !sl.ok { return 0; };
                     count = size(((o as Operand::Const).value as Constant::CArray).items);
                     df = freeOld(g, cx, f, dropsOld, ty, dest);
                     m = String::fromStr("null");
                     if count > 0 {
                         m = operandAddress(g, pool, cx, f, Type::TArray { elem: Box::new(Type::TByte), size: Size::SConst { n: count } }, o);
                     };
-                    d0 = emit(g, "store ptr ".thenString(&m).concatStr(", ptr ").then(&target));
-                    qAddr = ins(g, "q", "getelementptr i8, ptr ".thenString(&target).concatStr(", i64 8"));
+                    addrPtr = gepConst(g, "ap", &target, sl.addrOff);
+                    d0 = emit(g, "store ptr ".thenString(&m).concatStr(", ptr ").then(&addrPtr));
+                    qAddr = gepConst(g, "q", &target, sl.lenOff);
                     return emit(g, "store i64 ".thenString(showInt(count)).concatStr(", ptr ").then(&qAddr));
                 },
                 // StaticList: constant scalar List<T> — read-only { ptr @.cK, i64 N, i64 N } when peeked, else mutable heap copy { ptr %p, i64 N, i64 N }
@@ -1405,6 +1432,8 @@ fn assignAggregate(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, is
                     element = sequenceElem(cx, ty);
                     if !element.ok { return failG(g, String::fromStr("staticList destination has no element type")); };
                     if !(o is Operand::Const) || !((o as Operand::Const).value is Constant::CArray) { return failG(g, String::fromStr("staticList requires a constant array")); };
+                    so = seqOffsetsIn(g, cx, ty);
+                    if !so.ok { return 0; };
                     count = size(((o as Operand::Const).value as Constant::CArray).items);
                     df = freeOld(g, cx, f, dropsOld, ty, dest);
                     m = String::fromStr("null");
@@ -1421,10 +1450,11 @@ fn assignAggregate(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, is
                             cap = count;
                         };
                     };
-                    d0 = emit(g, "store ptr ".thenString(&m).concatStr(", ptr ").then(&target));
-                    lengthAddress = ins(g, "q", "getelementptr i8, ptr ".thenString(&target).concatStr(", i64 8"));
+                    addrPtr = gepConst(g, "ap", &target, so.addrOff);
+                    d0 = emit(g, "store ptr ".thenString(&m).concatStr(", ptr ").then(&addrPtr));
+                    lengthAddress = gepConst(g, "q", &target, so.lenOff);
                     d1 = emit(g, "store i64 ".thenString(showInt(count)).concatStr(", ptr ").then(&lengthAddress));
-                    capacityAddress = ins(g, "q", "getelementptr i8, ptr ".thenString(&target).concatStr(", i64 16"));
+                    capacityAddress = gepConst(g, "q", &target, so.capOff);
                     return emit(g, "store i64 ".thenString(showInt(cap)).concatStr(", ptr ").then(&capacityAddress));
                 },
                 _ => {},
@@ -1482,10 +1512,11 @@ fn assignAggregate(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, is
                 i = i + 1;
             };
             df = freeOld(g, cx, f, dropsOld, ty, dest);
+            tl = tupleLayoutIn(g, cx, &es);
             i = 0;
             while i < size(&es) && i < size(texts)
                 [{ affirm i >= 0; affirm i <= size(es); affirm i <= size(texts); }] ~ {
-                elemOff = tupleElemOffset(g, cx, &es, i);
+                elemOff = if i < size(&tl.elemOffsets) { get(&tl.elemOffsets, i) } else { 0 };
                 ds = storeSlot(g, cx, get(&es, i), &target, elemOff, get(texts, i));
                 i = i + 1;
             };
@@ -1545,7 +1576,14 @@ fn assignAggregate(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, is
                 i = i + 1;
             };
             df = freeOld(g, cx, f, dropsOld, ty, dest);
-            if (*ctor).tagged { dt = emit(g, "store i32 ".thenString(showInt((*ctor).tag)).concatStr(", ptr ").then(&target)); };
+            if (*ctor).tagged {
+                tag = declTagIn(g, cx, (*ctor).declIdx);
+                if size((*g).error.bytes) > 0 { return 0; };
+                if tag.bytes > 0 {
+                    tagPtr = gepConst(g, "tp", &target, tag.offset);
+                    dt = emit(g, "store ".concat(tagLlvmType(tag.bytes)).concatStr(" ").then(showInt((*ctor).tag)).concatStr(", ptr ").then(&tagPtr));
+                };
+            };
             i = 0;
             while i < size(&(*ctor).fields) && i < size(&texts)
                 [{ affirm i >= 0; affirm i <= size((*ctor).fields); affirm i <= size(texts); }] ~ {
@@ -1564,7 +1602,9 @@ fn assignAggregate(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, is
                 if o is Operand::Copy { l = (o as Operand::Copy).local; };
                 if o is Operand::Move { l = (o as Operand::Move).local; };
                 boxSlot = localAddress(g, l);
-                block = ins(g, "b", "load ptr, ptr ".thenString(&boxSlot));
+                addrOff = boxAddrOffsetIn(g, cx, &held.ty);
+                addrPtr = gepConst(g, "ap", &boxSlot, addrOff);
+                block = ins(g, "b", "load ptr, ptr ".thenString(&addrPtr));
                 if o is Operand::Move {
                     df = freeOld(g, cx, f, dropsOld, ty, dest);
                     dc = copyWords(g, &target, &block, bytes);
@@ -1633,7 +1673,9 @@ fn emitListMutation(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, t
     if op is MirIntrinsic::SetMut && size(args) = 2 && bhMut.ok {
         ba = sizedArray(&bhMut.ty);
         if !ba.ok { return failG(g, String::fromStr("mutable boxed array set requires an element type")); };
-        base = ins(g, "p", "load ptr, ptr ".thenString(place));
+        addrOff = boxAddrOffsetIn(g, cx, ty);
+        addrPtr = gepConst(g, "ap", place, addrOff);
+        base = ins(g, "p", "load ptr, ptr ".thenString(&addrPtr));
         index = operandValue(g, pool, cx, f, Type::TInt, get(args, 0));
         value = elementValue(g, pool, cx, f, &ba.elem, get(args, 1));
         slotOff = boxedElementSlot(g, cx, ty, &ba.elem);

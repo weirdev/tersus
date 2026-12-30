@@ -157,6 +157,7 @@ def manifest(compiler):
                 native('test_schedule', ('testrun',)),
                 Suite('test_weights', ['python3', 'tests/integration/test_weights.py']),
                 Suite('test_integration_worker', ['python3', '-B', 'scripts/test_integration_worker.py']),
+                python('layout_offsets_step1'),
             ]),
         ]),
         Bucket('integration-runtime-b', [
