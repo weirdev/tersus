@@ -88,6 +88,107 @@ CI enforces **deterministic** ceilings from `bootstrap/perf_budgets.json` (zero 
    python3 scripts/perf_guard.py ab --base-bin /path/to/master-tersus --head-bin ./tersus --bootstrap
    ```
 
+### Synchronization baseline (D0b, `5186d6db6`)
+
+Run `python3 tests/integration/sync_baseline.py ./tersus` with the usual warmed CI cache. Add `--full-compiler --verbose` to elaborate the entire compiler and list individual origins. For the separate bootstrap measurement, use `python3 tests/integration/sync_baseline.py ./tersus --measure-bootstrap --out /tmp/sync-baseline`. Keep the `.ll` files, unit profiles, guard reports, `alloc.json` and `headroom.json` together. The command reports all measured gaps before failing on any overrun.
+
+#### Trust by defining body
+
+The audit reads the installed library's unpruned proof MIR, including ghost statements and generated-function metadata. It follows direct calls, concrete closure construction and function-valued operands across imports. Indirect calls stay visible as boundaries: the graph is not a proof that every dynamic dispatch or implicit destructor has been resolved. CI elaborates `compiler::os` and checks every compiler source for changes to the direct sites, including the two in `pipeline.tersus`. The full run below checks those two against MIR as well. The fixture's linked `assumes` row is empty, yet `clean → relay → authority` reaches a raw atomic load and `installed → AtomicInt::load → load64Ord` reaches three. Reporting just `tersus assumptions` would miss both.
+
+Counts below are static sites, not executions. The first two columns count distinct defining bodies and the union of those bodies with their transitive callers, respectively. Caller sets overlap. Raw and integer-address atomic columns include generated operations. The allocator includes `System`, `std::alloc`, `sys/alloc` and `sys/allocstats`; runtime excludes the three `sys` rows shown separately.
+
+| Origin | Bodies | With callers | Raw loads / stores | Atomic loads / stores / RMW / CAS | Syscalls |
+|---|---:|---:|---:|---:|---:|
+| Synchronization, atomic, Arc, thread, async, pool, task | 124 | 844 | 0 / 0 | 33 / 8 / 86 / 38 | 0 |
+| Allocator | 73 | 309 | 124 / 131 | 23 / 22 / 11 / 3 | 1 |
+| `sys/mem` | 14 | 545 | 10 / 15 | 2 / 1 / 2 / 0 | 0 |
+| `sys/linux` | 57 | 1,205 | 2 / 5 | 0 / 2 / 2 / 3 | 67 |
+| `sys/exit` | 6 | 13 | 4 / 0 | 20 / 6 / 9 / 5 | 0 |
+| Remaining runtime | 53 | 263 | 52 / 36 | 6 / 5 / 0 / 0 | 2 |
+| Other std | 43 | 672 | 49 / 27 | 0 / 0 / 2 / 0 | 0 |
+| Compiler | 12 | 163 | 22 / 24 | 5 / 6 / 1 / 1 | 0 |
+| Total | 382 | — | 263 / 238 | 89 / 50 / 113 / 50 | 70 |
+
+- `readFileWithHint` owns both `assume` statements and one `Block::assumeRaw`. The allocator owns the other nine `assumeRaw`, all nine explicit `assumeResized` and nine `retire` sites. A tenth `blockResized` is the result of `Addr::resize`, not another explicit assumption. Zero axioms, `extern fn` or `assumeShared` sites.
+- Raw loads are 206 Int and 57 Byte; stores are 215 Int and 23 Byte. There is one `addrFillRaw`, 21 `addrFromInt` and 18 `refAddr` sites (five allocator, one filesystem, twelve generated local-invariant). Syscall arities 0–6 have 4 / 7 / 17 / 16 / 19 / 1 / 6 sites. The runtime also has 31 `runtimeProvided` bodies and seven `runtimeState` sites.
+- 32/64-bit atomic sites: loads 33/56, stores 18/32, RMW 53/60, CAS 28/22, plus five fences. Seven atomic invariants produce 54 bodies: seven each of new, load, CAS and drop; four each of attach, raw word address and share; three into-inner; eleven peek. These account for **10 loads, 12 RMWs and 7 CASes** already in the 64-bit counts. Keep the 18 local-invariant bodies separate. Across both kinds there are 29 ghost deposits, 14 reads and seven swaps.
+- One `Waker::fromRaw`, 14 indirect calls, three `spawnTask`, four `joinTask`, three `threadSpawn` and eight `threadJoin` sites. The last count includes the compiler's direct worker dispatch; it does not mean eight threads are joined per operation.
+
+#### Static LLVM instruction sites
+
+Each cell is **current / control**. Count each reachable helper definition once per root, including callbacks, branches for both parking backends and slow paths. Calls include LLVM intrinsics, inline assembly and allocator calls. Allocations count heap allocation/resize calls, not stack `alloca`. These are not dynamic operation counts or timings. Lock controls use the same raw lock/unlock pairs without the payload protocol. Count controls cover only the strong-word operations: relaxed increment, release decrement with an acquire fence at zero, and an acquire load plus nonzero acquire CAS. They do not model destruction, reclamation or retries.
+
+| Root (`Int`) | `atomicrmw` | `cmpxchg` | `load atomic` | `store atomic` | Fence | Alloc | Call |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `Mutex::withLock` | 3 / 3 | 3 / 2 | 4 / 3 | 0 / 0 | 0 / 0 | 0 / 0 | 42 / 25 |
+| `RwLock::withRead` | 1 / 1 | 2 / 1 | 4 / 3 | 0 / 0 | 0 / 0 | 0 / 0 | 50 / 25 |
+| `RwLock::withWrite` | 0 / 0 | 4 / 3 | 4 / 3 | 1 / 1 | 0 / 0 | 0 / 0 | 51 / 24 |
+| `Arc::clone` | 0 / 1 | 1 / 0 | 1 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | 13 / 0 |
+| `Arc::drop` | 0 / 1 | 1 / 0 | 1 / 0 | 0 / 0 | 0 / 1 | 0 / 0 | 28 / 0 |
+| `Weak::upgrade` | 0 / 0 | 1 / 1 | 1 / 1 | 0 / 0 | 0 / 0 | 0 / 0 | 14 / 0 |
+
+#### Measured compiler headroom
+
+**Two of 65 ceilings failed on the unchanged base.** Compiler validation ran 11.355 s over budget and frontend RSS peaked 185,932 KB over budget. The tightest passing driver count, `link_prune`, has just 171 allocations left. The historical `baseline_commit` (`7317d9d5`) is stale. For example, its frontend IR gap is 5,021,917 bytes; the measured gap is only 1,095,829. Do not spend the historical gaps printed by the fast check.
+
+One local Linux x86-64 run on `5186d6db6`, four validation workers, LLVM 21. Each sequential `bootstrap --emit-unit` used a fresh cache, `TERSUS_PROFILE=1` and `/usr/bin/time -v`. `summarize-unit` sums all `val_run` records, including cold validation. RSS and elapsed validation time are host-sensitive observations, not a matched regression estimate. `--combine-seed` reproduced the pinned `tersus.ll`; `check-ir` found no structural clone helpers. `check-alloc` passed both workloads. No ceilings changed.
+
+Each triple below is **measured / ceiling / remaining**. Negative remaining means failure. IR uses exact bytes and occurrences of `llvm.memcpy`, as in `perf_guard.py`.
+
+| Unit | IR bytes | `llvm.memcpy` | Peak RSS (KB) | `val_run` (s) |
+|---|---:|---:|---:|---:|
+| `compiler` | 18,392,380 / 22,963,814 / 4,571,434 | 23,023 / 28,100 / 5,077 | 4,355,924 / 4,600,000 / 244,076 | **191.355 / 180 / -11.355** |
+| `frontend` | 58,568,145 / 59,663,974 / 1,095,829 | 74,226 / 76,800 / 2,574 | **8,585,932 / 8,400,000 / -185,932** | 219.031 / 420 / 200.969 |
+| `emitter` | 59,979,137 / 62,809,702 / 2,830,565 | 71,118 / 73,100 / 1,982 | 6,989,412 / 7,200,000 / 210,588 | 259.193 / 300 / 40.807 |
+| `tersus` | 136,942,479 / 145,332,633 / 8,390,154 | 168,367 / 177,900 / 9,533 | — | — |
+
+Driver: `llvm lib/validation/driver.tersus`. Large counts are allocations over 1 MiB.
+
+| Driver phase | Allocations | Bytes | Large |
+|---|---:|---:|---:|
+| `fe_pkg_decls` | 249,130 / 268,000 / 18,870 | 13,774,096 / 14,800,000 / 1,025,904 | 1 / 3 / 2 |
+| `fe_elaborate:validation` | 24,854,829 / 25,800,000 / 945,171 | 1,480,455,164 / 1,555,000,000 / 74,544,836 | 9 / 11 / 2 |
+| `fe_lower:validation` | 3,317,314 / 3,670,000 / 352,686 | 220,238,317 / 240,000,000 / 19,761,683 | 6 / 7 / 1 |
+| `link_merge` | 2,179,733 / 2,310,000 / 130,267 | 121,570,294 / 132,000,000 / 10,429,706 | 1 / 3 / 2 |
+| `link_copies` | 14,989,717 / 15,660,000 / 670,283 | 709,102,984 / 826,000,000 / 116,897,016 | 4 / 6 / 2 |
+| `link_prune` | 786,829 / 787,000 / 171 | 52,286,620 / 53,500,000 / 1,213,380 | 0 / 2 / 2 |
+| `emit_mono` | 10,906,010 / 12,720,000 / 1,813,990 | 790,986,804 / 805,000,000 / 14,013,196 | 10 / 12 / 2 |
+| `emit_prune` | 2,329,060 / 2,440,000 / 110,940 | 153,788,606 / 159,000,000 / 5,211,394 | 1 / 3 / 2 |
+| `opt_index` | 85,567 / 96,000 / 10,433 | 6,463,455 / 8,200,000 / 1,736,545 | 0 / 2 / 2 |
+| `opt_borrow` | 765,586 / 838,000 / 72,414 | 148,281,879 / 156,000,000 / 7,718,121 | 4 / 6 / 2 |
+| `opt_inline` | 349,714 / 357,000 / 7,286 | 103,123,773 / 106,000,000 / 2,876,227 | 1 / 3 / 2 |
+| `opt_arith` | 509,942 / 605,000 / 95,058 | 147,581,780 / 167,000,000 / 19,418,220 | 1 / 3 / 2 |
+| `ir_helpers` | 44,243 / 48,000 / 3,757 | 12,553,548 / 14,600,000 / 2,046,452 | 0 / 2 / 2 |
+
+Corpus: `test --shard 1/16 tests/corpus/control.tests`, one worker. Divide each phase total by its own invocation count, rounding down. The guard flagged `emit_mono` allocations/invocation for ratchet review (24.6% below the historical baseline, two invocations).
+
+| Corpus phase | Invocations | Allocations/inv | Bytes/inv |
+|---|---:|---:|---:|
+| `fe_pkg_decls` | 18 | 133,596 / 139,000 / 5,404 | 5,833,638 / 6,000,000 / 166,362 |
+| `fe_elaborate` | 19 | 270,885 / 273,000 / 2,115 | 41,758,329 / 42,600,000 / 841,671 |
+| `fe_lower` | 19 | 134,419 / 137,000 / 2,581 | 21,437,836 / 26,000,000 / 4,562,164 |
+| `link_merge` | 18 | 395,875 / 406,000 / 10,125 | 27,378,608 / 28,100,000 / 721,392 |
+| `link_copies` | 18 | 777,737 / 810,000 / 32,263 | 38,018,113 / 39,400,000 / 1,381,887 |
+| `emit_mono` | 2 | 89,620 / 131,000 / 41,380 | 16,159,725 / 18,000,000 / 1,840,275 |
+
+#### Proposed incremental phase budgets, not increases to CI limits
+
+Resolve the two cold-profile overruns before admitting growth. Allocate at most 80% of each positive measured gap, reserving 20% for overlap and drift. Apply the phase share independently to **each** IR byte, memcpy, driver allocation/byte and corpus per-invocation allocation/byte gap above, rounding down. Do not pool savings across rows. Budget zero new large mappings in every phase, and no growth in RSS or validation time. The table gives the IR byte caps and two tight allocation examples. Phase 2 gets the largest share because it adds both event encoding and checking.
+
+| Phase | Share | Compiler B | Frontend B | Emitter B | Combined B | Driver `link_prune` allocs | Corpus `fe_elaborate` allocs/inv |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 0 Models and measurement | 0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| 1 Sequence and math | 10% | 457,143 | 109,582 | 283,056 | 839,015 | 17 | 211 |
+| 2 Authority and SC events | 20% | 914,286 | 219,165 | 566,113 | 1,678,030 | 34 | 423 |
+| 3 Registry and ordering | 15% | 685,715 | 164,374 | 424,584 | 1,258,523 | 25 | 317 |
+| 4 Lending and cleanup | 15% | 685,715 | 164,374 | 424,584 | 1,258,523 | 25 | 317 |
+| 5 Locks and counts | 10% | 457,143 | 109,582 | 283,056 | 839,015 | 17 | 211 |
+| 6 Protocol | 5% | 228,571 | 54,791 | 141,528 | 419,507 | 8 | 105 |
+| 7 Notification and retirement | 5% | 228,571 | 54,791 | 141,528 | 419,507 | 8 | 105 |
+
+Record deltas per slice. Charge shared `lib/data` changes to all three consumers and the combined seed. Measure the peak while both encodings coexist; do not credit future deletions. Before Phase 3 and each cutover, if measured or projected peak exceeds any ceiling, certify a reduction slice first. Keep every guard and workload enabled.
+
 ### F0 unit lowering
 
 `lowerUnit` returns System-owned MIR to a worker. `lowerUnitAndPrint` formats and reorders in the caller's Arena, prints the whole frame, then resets it. Both consume the joined System node list. When changing this path, check both writer and `reorderArena` specializations in emitted frontend IR and the System list drop in each writer. An empty Arena after reset alone cannot detect a switch to System formatting.

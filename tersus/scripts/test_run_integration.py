@@ -227,6 +227,12 @@ class ManifestTest(unittest.TestCase):
         suite, = [s for lane in bucket.lanes for s in lane.suites]
         self.assertEqual(suite.argv, ['python3', 'tests/integration/test_selection.py', compiler])
 
+    def test_sync_baseline_uses_fast_path(self):
+        compiler = '/tmp/test compiler'
+        bucket, = runner.select(runner.manifest(compiler), 'integration-runtime-b', ['sync_baseline'])
+        suite, = [s for lane in bucket.lanes for s in lane.suites]
+        self.assertEqual(suite.argv, ['python3', 'tests/integration/sync_baseline.py', compiler])
+
     def test_supervisor_commands(self):
         compiler = '/tmp/alternate compiler'
         names = ['test_supervisor', 'test_reports', 'test_schedule', 'test_weights', 'test_integration_worker']

@@ -286,6 +286,12 @@ def cmd_check_alloc(args: argparse.Namespace) -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
+    if args.stats_json:
+        # The human-readable report rounds bytes to MiB. Preserve exact counters
+        # from the same invocations for headroom calculations, even on overrun.
+        stats = {"alloc_workload": phases, "corpus_workload": corpus_phases}
+        args.stats_json.write_text(json.dumps(stats, indent=2) + "\n")
+
     failures = []
     ratchet_notices = []
     rows = [
@@ -920,6 +926,7 @@ def main() -> int:
     p_alloc.add_argument("tersus_bin")
     p_alloc.add_argument("--budgets", default=str(DEFAULT_BUDGETS))
     p_alloc.add_argument("--skip-corpus", action="store_true", help="Skip the corpus per-invocation allocation check.")
+    p_alloc.add_argument("--stats-json", type=Path, help="Write unrounded driver and corpus phase totals.")
     p_alloc.set_defaults(func=cmd_check_alloc)
 
     p_ratchet = sub.add_parser("ratchet", help="Measure current binary and tighten perf_budgets.json ceilings.")
