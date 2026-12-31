@@ -4,19 +4,16 @@ KIND run-eq
 EXPECT 2
 6
 
-SOURCE 336
+SOURCE 334
 // Lists, builtins, arithmetic, and a nested block that updates an outer variable.
 xs = [3, 6, 9, 12];
 n = size(xs);
-head = first(xs);
-tail = last(xs);
-span = tail - head;
 {
-    inner = span + 1;
-    // xs already exists in the outer scope, so this updates it rather than shadowing it.
-    xs = [1, 2];
+    // span is local to this block, but assigning to xs updates the outer list.
+    span = last(xs) - first(xs);
+    xs = [span, span + 1];
 };
-// 4 + 2
+// The original length plus the new length: 4 + 2.
 return n + size(xs);
 
 END
@@ -25,28 +22,31 @@ KIND run-eq
 EXPECT 3
 21
 
-SOURCE 522
-// Functions with one and several arguments, and one that relies on an input contract.
-fn add1(i: Int) -> Int {
-    return i +% 1;
+SOURCE 730
+// Widen before adding: even three Int values fit in an I128 when summed.
+fn add1(i: Int) -> I128 [{}] [{ affirm return = I128::from(i) + 1; }] {
+    return I128::from(i) + 1;
 };
 
-fn addThree(a: Int, b: Int, c: Int) -> Int {
-    return a +% b +% c;
+fn addThree(a: Int, b: Int, c: Int) -> I128
+    [{}]
+    [{ affirm return = I128::from(a) + I128::from(b) + I128::from(c); }]
+{
+    return I128::from(a) + I128::from(b) + I128::from(c);
 };
 
-// first and last need a non-empty list, so the contract has to show size(lst) > 0.
-fn sumFirstLast(lst: &List<Int>) -> Int [{
-    define s = size(lst);
-    rewrite eqToGtZero s;
-    affirm s > 0;
-}] {
-    return first(lst) +% last(lst);
+// Borrow the list. Its input contract makes both reads safe.
+fn sumFirstLast(lst: &List<Int>) -> I128
+    [{ affirm size(lst) > 0; }]
+    [{ affirm return = I128::from(first(lst)) + I128::from(last(lst)); }]
+{
+    return I128::from(first(lst)) + I128::from(last(lst));
 };
 
 x = add1(4);
-y = sumFirstLast([3, 6, 9, 12]);
-return addThree(x, y, 1);
+y = addThree(1, 2, 3);
+z = sumFirstLast([2, 4, 6, 8]);
+return x + y + z;
 
 END
 CASE examples/closures.tersus
@@ -1825,13 +1825,12 @@ CASE examples/proofs.tersus
 KIND run-eq
 EXPECT 0
 
-SOURCE 444
+SOURCE 358
 // affirm, define, and the eval / eqToGtZero / eqToLtPlus1 rewrites.
 x = 5;
 y = x + 1;
 affirm x = 5;
-// Infix operators share one precedence level, so parenthesize the right-hand side.
-affirm y = (x + 1);
+affirm y = x + 1;
 affirm y = 6;
 
 define s = size([1, 2, 3]);
@@ -1869,22 +1868,21 @@ KIND run-eq
 EXPECT 3
 38
 
-SOURCE 399
-// spread only accepts non-empty lists, which makes first and last safe inside it.
-// The input contract is assumed in the body and checked at every call.
-fn spread(lst: &List<Int>) -> Int [{
-    define s = size(lst);
-    rewrite eqToGtZero s;
-    affirm s > 0;
-}] [{
-    affirm s > 0;
-}] {
-    return last(lst) -% first(lst);
+SOURCE 465
+// Nonempty is enough for both reads. The difference of two Int values can
+// exceed Int's range, so widen the endpoints before subtracting.
+fn spread(lst: &List<Int>) -> I128
+    [{ affirm size(lst) > 0; }]
+    [{ affirm size(lst) > 0; affirm return = I128::from(last(lst)) - I128::from(first(lst)); }]
+{
+    return I128::from(last(lst)) - I128::from(first(lst));
 };
 
 a = spread([4, 8, 15, 16, 23, 42]);
 b = spread([7]);
-return a +% b;
+affirm a = 38;
+affirm b = 0;
+return a + b;
 
 END
 CASE examples/contracts.tersus
@@ -1892,24 +1890,21 @@ KIND run-eq
 EXPECT 2
 8
 
-SOURCE 719
-// The output contract is checked against the body, then instantiated at each call.
-// The empty input contract [{}] is required to write an output contract alone.
-fn add1(i: Int) -> Int [{ affirm i >= -1000000; affirm i <= 1000000; }] [{
-    affirm return = (i + 1);
-}] {
+SOURCE 625
+// Only the largest Int has no successor. The caller proves the input contract;
+// the body proves the output contract, which the caller can then use.
+fn add1(i: Int) -> Int
+    [{ affirm i < 9_223_372_036_854_775_807; }]
+    [{ affirm return = i + 1; }]
+{
     return i + 1;
 };
 
-// Proof variables defined in a contract (here s) are exported to the caller.
-fn firstWithSize(lst: &List<Int>) -> Int [{
-    define s = size(lst);
-    rewrite eqToGtZero s;
-    affirm s > 0;
-}] [{
-    affirm s > 0;
-    affirm return = first(lst);
-}] {
+// A proof variable defined in a contract is also available to the caller.
+fn firstWithSize(lst: &List<Int>) -> Int
+    [{ define s = size(lst); affirm s > 0; }]
+    [{ affirm s > 0; affirm return = first(lst); }]
+{
     return first(lst);
 };
 
@@ -1917,8 +1912,7 @@ x = add1(4);
 affirm x = 5;
 y = firstWithSize([3, 6, 9, 12]);
 affirm y = 3;
-// s came from firstWithSize's contract.
-affirm s > 0;
+affirm s = 4;
 return y + x;
 
 END
@@ -1926,33 +1920,21 @@ CASE examples/rules.tersus
 KIND run-eq
 EXPECT 0
 
-SOURCE 497
-// User-defined rewrite rules.
-
-// An axiom's output is trusted, but its input is checked at every rewrite site.
-axiom positiveMeansOne(x) [{
-    affirm x > 0;
-}] [{
-    affirm x = 1;
-}];
-
-// A proof rule's body is validated once, when the rule is defined.
-proof keepPositive(x) [{
-    affirm x > 0;
-}] [{
-    affirm x > 0;
-}] {
-    affirm x > 0;
+SOURCE 488
+// A proof rule must establish its output for every allowed input.
+proof positiveSuccessor(x) [{ affirm x >= 0; }] [{ affirm x + 1 > 0; }] {
+    affirm x + 1 >= 1;
 };
 
 x = 5;
-rewrite eqToGtZero x;
-rewrite keepPositive x;
-affirm x > 0;
+rewrite positiveSuccessor x;
+affirm x + 1 > 0;
+
+// Deliberately false: the validator trusts an axiom once its input is proved.
+// Run ./tersus assumptions examples/rules.tersus to see the trust boundary.
+axiom positiveMeansOne(x) [{ affirm x > 0; }] [{ affirm x = 1; }];
 rewrite positiveMeansOne x;
 affirm x = 1;
-rewrite eqToLtPlus1 x;
-affirm x < 6;
 
 END
 CASE examples/branching.tersus
@@ -1960,21 +1942,21 @@ KIND run-eq
 EXPECT 4
 106
 
-SOURCE 752
-// if/else, and a guard that makes first() safe for a list only known at runtime.
-fn firstOr(lst: &List<Int>, fallback: Int) -> Int {
-    // r has to exist before the if: a variable first assigned inside a branch is local to it.
-    r = fallback;
+SOURCE 754
+// The guard proves first is safe, even when the list is only known at runtime.
+fn firstOr(lst: &List<Int>, fallback: Int) -> Int
+    [{}]
+    [{ affirm size(lst) = 0 => return = fallback; affirm size(lst) > 0 => return = get(lst, 0); }]
+{
+    // Initialize outside the branch so both paths have a result.
+    result = fallback;
     if size(lst) > 0 {
-        // The validator knows size(lst) > 0 inside this branch, which is what first() needs.
-        define s = size(lst);
-        rewrite eqToGtZero s;
-        r = first(lst);
+        result = first(lst);
     };
-    return r;
+    return result;
 };
 
-fn classify(n: Int) -> Int {
+fn classify(n: Int) -> Int [{}] [{ affirm return >= 1; affirm return <= 3; }] {
     label = 0;
     if n < 10 {
         label = 1;
@@ -1988,8 +1970,9 @@ fn classify(n: Int) -> Int {
 
 a = firstOr([4, 8, 15], 0);
 b = firstOr([], 100);
-// 4 + 100 + 2
-return a +% b +% classify(50);
+affirm a = 4;
+affirm b = 100;
+return a + b + classify(50);
 
 END
 CASE examples/language_ergonomics.tersus
@@ -2030,11 +2013,14 @@ KIND run-eq
 EXPECT 2
 6
 
-SOURCE 734
+SOURCE 743
 // Multiplication, division and negative literals.
 // `*` and `/` bind tighter than `+`, `-` and the relations; division rounds down.
 // `/` requires a divisor the validator can show is non-zero.
-fn average(total: Int, count: Int) -> Int [{ affirm count > 0; }] [{ affirm return = total / count; }] {
+fn average(total: Int, count: Int) -> Int
+    [{ affirm count > 0; }]
+    [{ affirm return = total / count; }]
+{
     return total / count;
 };
 
@@ -2043,14 +2029,15 @@ fn scale(n: Int) -> Int [{ affirm n > 0; }] [{ affirm return > 0; affirm return 
 };
 
 offset = -4;
-sum = 2 + 3 * 4;          // 14
+sum = 2 + 3 * 4;  // 14
 affirm sum = 14;
-shifted = sum + offset;   // 10
+shifted = sum + offset;  // 10
 affirm shifted = 10;
-mean = average(shifted, 4);   // 10 / 4 rounds down to 2
+mean = average(shifted, 4);  // 10 / 4 rounds down to 2
 affirm mean = 2;
-below = average(-7, 2);       // -7 / 2 rounds down to -4
-return scale(mean) + below * -1;   // 2 + 4
+below = average(-7, 2);  // -7 / 2 rounds down to -4
+affirm below = -4;
+return scale(mean) - below;  // 2 - (-4)
 
 END
 CASE examples/types.tersus
@@ -2058,28 +2045,30 @@ KIND run-eq
 EXPECT 2
 6
 
-SOURCE 709
-// Every parameter and return value has a type, and the program is type checked before it is validated.
-// Types: Int, Bool, List<Int>, and fn(Int) -> Int for a function value. Locals take the type of their first assignment.
-fn isPositive(n: Int) -> Bool {
+SOURCE 628
+// Functions declare their parameter and return types. Locals can infer theirs.
+fn isPositive(n: I128) -> Bool {
     return n > 0;
 };
 
-// (a caller knows a function by its contracts, so the one thing the program needs of scale is said in one)
-fn scale(values: &List<Int>, factor: Int) -> List<Int> [{ }] [{ affirm size(return) = size(values); }] {
-    out = [];
+// A product of two Int values fits in I128. The caller needs the length
+// promise to know that first and last are safe on the result.
+fn scale(values: &List<Int>, factor: Int) -> List<I128>
+    [{}]
+    [{ affirm size(return) = size(values); }]
+{
+    let out: List<I128> = [];
     for value in values {
-        out.push(value *% factor);
+        out.push(I128::from(value) * I128::from(factor));
     };
     return out;
 };
 
 scaled = scale([1, 2, 3], 2);
-total = 0;
 if isPositive(first(scaled)) {
-    total = last(scaled);
+    return last(scaled);
 };
-return total;
+return 0i128;
 
 END
 CASE examples/structs.tersus
@@ -2087,18 +2076,18 @@ KIND run-eq
 EXPECT 3
 11
 
-SOURCE 1480
-// A struct is a named record with fields fixed at compile time. Values are immutable:
-// `Node { next: 5, ..n }` is a new Node whose other fields are copied from n.
+SOURCE 1438
+// A struct update like Node { next: 5, ..n } builds a new Node.
+// In contrast, n.next = 5 changes the existing node.
 struct Node { value: Int, prev: Int, next: Int };
 
-// A struct is moved to where it is wanted, unless it says it can be copied: a Node is made of numbers, so it is Copy (which needs Clone)
+// All three fields are Copy, so Node can opt into Copy too. Copy requires Clone.
 impl Clone for Node { };
 impl Copy for Node { };
 
 // Updating one field leaves the others as they were, which the contract states and the validator proves.
 fn relink(n: Node, target: Int) -> Node
-    [{ }]
+    [{}]
     [{
         affirm return.next = target;
         affirm return.value = n.value;
@@ -2115,10 +2104,13 @@ fn relinkAt(nodes: List<Node>, i: Int, target: Int) -> List<Node>
         affirm size(return) = size(nodes);
         affirm get(return, i).next = target;
         affirm get(return, i).value = get(nodes, i).value;
+        affirm get(return, i).prev = get(nodes, i).prev;
         affirm forall j where j >= 0, j < size(nodes), j != i: get(return, j) === get(nodes, j);
     }]
 {
-    p4v0 = Node { next: target, ..get(nodes, i) }; nodes.set(i, p4v0); return nodes;
+    updated = relink(get(nodes, i), target);
+    nodes.set(i, updated);
+    return nodes;
 };
 
 a = Node { value: 10, prev: 0, next: 1 };
@@ -2135,53 +2127,58 @@ KIND run-eq
 EXPECT 2
 9
 
-SOURCE 3027
-// A doubly linked list stored in an array: the links are indexes into the list.
-// Index 0 is a sentinel, and a list with one node points to itself both ways.
-//
-// What the validator proves is that the list is well formed: every link is a valid index, so following a
-// link with `get` can never fail, and the two directions agree (the node after i has i before it, and the
-// node before i has i after it). The operations keep both true. The invariant is six foralls.
+SOURCE 2696
+// A doubly linked ring stored in a list. The links are indices.
+// wellLinked proves local consistency: links are in range and each has a reverse.
+// It doesn't assert that all nodes belong to one connected ring.
 struct Node { value: Int, prev: Int, next: Int };
 
 impl Clone for Node { };
 impl Copy for Node { };
 
-// The links of every node are inside the list and agree with each other
-fn insertAfter(nodes: List<Node>, p: Int, v: Int) -> List<Node>
+pred wellLinked(nodes)
     [{
-        affirm size(nodes) > 0;
-        affirm p >= 0; affirm p < size(nodes);
         affirm forall i in 0..size(nodes): get(nodes, i).next >= 0;
         affirm forall i in 0..size(nodes): get(nodes, i).next < size(nodes);
         affirm forall i in 0..size(nodes): get(nodes, i).prev >= 0;
         affirm forall i in 0..size(nodes): get(nodes, i).prev < size(nodes);
         affirm forall i in 0..size(nodes): get(nodes, get(nodes, i).next).prev = i;
         affirm forall i in 0..size(nodes): get(nodes, get(nodes, i).prev).next = i;
+    }];
+
+fn insertAfter(nodes: List<Node>, p: Int, v: Int) -> List<Node>
+    [{
+        affirm size(nodes) > 0;
+        affirm p >= 0;
+        affirm p < size(nodes);
+        affirm wellLinked(nodes);
     }]
     [{
         affirm size(return) = size(nodes) + 1;
-        affirm forall i in 0..size(return): get(return, i).next >= 0;
-        affirm forall i in 0..size(return): get(return, i).next < size(return);
-        affirm forall i in 0..size(return): get(return, i).prev >= 0;
-        affirm forall i in 0..size(return): get(return, i).prev < size(return);
-        affirm forall i in 0..size(return): get(return, get(return, i).next).prev = i;
-        affirm forall i in 0..size(return): get(return, get(return, i).prev).next = i;
+        affirm wellLinked(return);
+        affirm get(return, size(nodes)).value = v;
+        affirm get(return, size(nodes)).prev = p;
+        affirm get(return, size(nodes)).next = get(nodes, p).next;
+        affirm get(return, p).next = size(nodes);
     }]
 {
-    q = get(nodes, p).next;           // the node after p, which is a valid index by the invariant
-    n = size(nodes);                  // the new node goes at the end
+    q = get(nodes, p).next;  // the node after p, which is a valid index by the invariant
+    n = size(nodes);  // the new node goes at the end
     out = nodes;
     out.push(Node { value: v, prev: p, next: q });
-    p4v0 = Node { next: n, ..get(out, p) }; out.set(p, p4v0);
-    p4v1 = Node { prev: n, ..get(out, q) }; out.set(q, p4v1);
+    predecessor = Node { next: n, ..get(out, p) };
+    out.set(p, predecessor);
+    // In a one-node ring p and q coincide, so read q after updating p.
+    successor = Node { prev: n, ..get(out, q) };
+    out.set(q, successor);
     return out;
 };
 
 // Following links is safe, however many times: cur is always a valid index
 fn walk(nodes: &List<Node>, start: Int, steps: Int) -> Int
     [{
-        affirm start >= 0; affirm start < size(nodes);
+        affirm start >= 0;
+        affirm start < size(nodes);
         affirm forall i in 0..size(nodes): get(nodes, i).next >= 0;
         affirm forall i in 0..size(nodes): get(nodes, i).next < size(nodes);
     }]
@@ -2189,7 +2186,10 @@ fn walk(nodes: &List<Node>, start: Int, steps: Int) -> Int
 {
     cur = start;
     taken = 0;
-    while taken < steps [{ affirm taken >= 0; affirm cur >= 0; affirm cur < size(nodes); }] shrinks steps - taken {
+    while taken < steps
+        [{ affirm taken >= 0; affirm cur >= 0; affirm cur < size(nodes); }]
+        shrinks steps - taken
+    {
         cur = get(nodes, cur).next;
         taken = taken + 1;
     };
@@ -2200,6 +2200,7 @@ fn walk(nodes: &List<Node>, start: Int, steps: Int) -> Int
 single = [Node { value: 7, prev: 0, next: 0 }];
 two = insertAfter(single, 0, 8);
 three = insertAfter(two, 1, 9);
+affirm get(three, 2).value = 9;
 return get(three, walk(three, 0, 2)).value;
 
 END
@@ -2272,7 +2273,7 @@ KIND run-eq
 EXPECT 3
 55
 
-SOURCE 2302
+SOURCE 2245
 // A trait names the functions a type has to provide, with the contracts every implementation must meet. An impl gives a
 // type its functions, which are called by the type's name, as Shape::unit(), on a value, as s.sides(), or through the
 // trait, as Measure::sides(s): the argument that the trait calls Self says which type's function it is. Self stands for
@@ -2286,13 +2287,14 @@ enum Shape {
 struct Counter { value: Int };
 
 trait Measure {
-    fn sides(self: &Self) -> Int [{ }] [{ affirm return >= 0; }];
+    fn sides(self: &Self) -> Int [{}] [{ affirm return >= 0; }];
 };
 
 trait Step {
     fn start() -> Self;
     fn current(self: &Self) -> Int;
-    fn advance(self: Self, by: Int) -> Self [{ affirm by > 0; affirm by <= 1000000; affirm Step::current(self) >= -1000000; affirm Step::current(self) <= 1000000; }];
+    fn advance(self: Self, by: Int) -> Self
+        [{ affirm by > 0; affirm Step::current(self) + by <= 9223372036854775807; }];
 };
 
 // Functions of a type that belong to no trait
@@ -2303,20 +2305,23 @@ impl Shape {
 // An impl may promise more than the trait does (the output contract of sides is stronger here, and start promises a value
 // the trait says nothing about), and may ask for less. A caller knows what the impl's contracts say and nothing else.
 impl Measure for Shape {
-    fn sides(self: &Self) -> Int [{ }] [{ affirm return >= 0; affirm return <= 4; }] {
+    fn sides(self: &Self) -> Int [{}] [{ affirm return >= 0; affirm return <= 4; }] {
         return match self {
-            Self::Circle { radius: r } => 1,
-            Self::Rect { width: w, height: h } => 4,
+            Self::Circle { radius: _ } => 1,
+            Self::Rect { width: _, height: _ } => 4,
             Self::Empty => 0,
         };
     };
 };
 
 impl Step for Counter {
-    fn start() -> Self [{ }] [{ affirm return.value = 0; }] { return Self { value: 0 }; };
-    fn current(self: &Self) -> Int [{ }] [{ affirm return = self.value; }] { return self.value; };
+    fn start() -> Self [{}] [{ affirm return.value = 0; }] { return Self { value: 0 }; };
+    fn current(self: &Self) -> Int [{}] [{ affirm return = self.value; }] { return self.value; };
     // the trait only allows a positive step; this accepts 0 too, and says what the new value is
-    fn advance(self: Self, by: Int) -> Self [{ affirm by >= 0; affirm by <= 1000000; affirm self.value >= -1000000; affirm self.value <= 1000000; }] [{ affirm return.value = self.value + by; }] {
+    fn advance(self: Self, by: Int) -> Self
+        [{ affirm by >= 0; affirm self.value + by <= 9223372036854775807; }]
+        [{ affirm return.value = self.value + by; }]
+    {
         return Self { value: self.value + by };
     };
 };
@@ -2689,43 +2694,38 @@ KIND run-eq
 EXPECT 3
 42
 
-SOURCE 1541
-// Array<T, N> holds N elements, and the size is part of the type. An array is held inline, wherever it is made: in the frame of
-// a function, with no pointer to it, so it costs no allocation. The size is a constant (array(5, 0), #[7, 8, 9]), and an
-// element is an Int, a Bool or another array.
-//
-// size, get, first, last and set work on it as on a list (set gives a new array and leaves its argument alone, and in a loop
-// that assigns the array back to itself it is a store into the array). There is no push: the size never changes.
-//
-// The validator knows the size of every array from its type, so no contract or loop invariant has to say it.
+SOURCE 1027
+// Array<T, n> stores its elements inline. The length is part of the type,
+// so an index in range for a is also in range for b. Neither array can grow.
+// This dot product uses modular arithmetic: keep the low 64 bits.
 fn dot(a: &Array<Int, 5>, b: &Array<Int, 5>) -> Int {
     total = 0;
-    i = 0;
-    while i < size(a) [{ affirm i >= 0; affirm i <= size(a); }] shrinks size(a) - i {
+    for i in 0..size(a) {
         total = total +% get(a, i) *% get(b, i);
-        i = i + 1;
     };
     return total;
 };
 
-// An array comes back from a function by value, as any other value
-fn squares() -> Array<Int, 5> {
+// set changes one slot in place. Only the contents need an invariant, not the length.
+fn squares() -> Array<Int, 5>
+    [{}]
+    [{ affirm forall j in 0..5: get(return, j) = j * j; }]
+{
     out = array(5, 0);
-    i = 0;
-    while i < 5 [{ affirm i >= 0; affirm i <= 5; }] shrinks 5 - i {
+    for i in 0..size(out) [{ affirm forall j in 0..i: get(out, j) = j * j; }] {
         out.set(i, i * i);
-        i = i + 1;
     };
     return out;
 };
 
-s = squares();                  // #[0, 1, 4, 9, 16]
+s = squares();  // #[0, 1, 4, 9, 16]
 ones = array(5, 1);
-total = dot(s, ones);           // 30
+total = dot(s, ones);  // 30
 
-// Arrays nest inline: a grid of 2 rows of 3 is six words
+// Borrow a row for writing instead of copying it out and putting it back.
 grid = array(2, array(3, 1));
-p4t0 = get(grid, 1); p4t0.set(2, 9); grid.set(1, p4t0);       // #[#[1, 1, 1], #[1, 1, 9]]
+row = grid.getMut(1);
+(*row).set(2, 9);
 return total +% get(get(grid, 1), 2) +% size(#[7, 8, 9]);
 
 END
@@ -2734,30 +2734,41 @@ KIND run-eq
 EXPECT 3
 45
 
-SOURCE 1457
-// An array is a value like a number, so it can be a field of a struct or an enum, and an element of a list. It is held where it
-// is: a struct that has an array field has its words in line, and a list of arrays has them one after another.
+SOURCE 1844
+// An array can be stored inline in a struct, an enum variant or a list.
 struct Image { id: Int, pixels: Array<Int, 4>, tag: Int };
 
-enum Tile { Empty, Row { cells: Array<Int, 2> }, Block { id: Int, cells: Array<Int, 4> } };
+enum Tile { Empty, Row { cells: Array<I32, 2> }, Block { id: I32, cells: Array<I32, 4> } };
 
-// Reading the field gives a copy of the array, and the update builds a new Image around the new array
-fn brighten(img: &Image) -> Image {
-    px = img.pixels;
-    i = 0;
-    while i < 4 [{ affirm i >= 0; affirm i <= 4; }] shrinks 4 - i {
-        p4v0 = get(px, i) +% 10; px.set(i, p4v0);
-        i = i + 1;
+// The pixel array is Copy. Update the local copy and keep the original metadata.
+fn brighten(img: &Image) -> Image
+    [{ affirm forall j in 0..4: get(img.pixels, j) + 10 <= 9223372036854775807; }]
+    [{
+        affirm return.id = img.id;
+        affirm return.tag = img.tag;
+        affirm forall j in 0..4: get(return.pixels, j) = get(img.pixels, j) + 10;
+    }]
+{
+    pixels = img.pixels;
+    for i in 0..size(pixels)
+        [{
+            affirm forall j in 0..i: get(pixels, j) = get(img.pixels, j) + 10;
+            affirm forall j in i..4: get(pixels, j) = get(img.pixels, j);
+        }]
+    {
+        brighter = get(pixels, i) + 10;
+        pixels.set(i, brighter);
     };
-    return Image { pixels: px, ..img };
+    return Image { pixels: pixels, ..img };
 };
 
-// The variants of an enum are as wide as their fields
-fn weight(t: &Tile) -> Int {
+// Each match arm knows the length of its variant's array.
+fn weight(t: &Tile) -> Int
+{
     return match t {
         Tile::Empty => 0,
-        Tile::Row { cells: c } => get(c, 0) +% get(c, 1),
-        Tile::Block { id: id, cells: c } => id +% get(c, 3)
+        Tile::Row { cells: c } => Int::from(get(c, 0)) + Int::from(get(c, 1)),
+        Tile::Block { id: id, cells: c } => Int::from(id) + Int::from(get(c, 3))
     };
 };
 
@@ -2768,8 +2779,12 @@ images.push(brighten(Image { id: 2, pixels: array(4, 0), tag: 8 }));
 board = [#[1, 2], #[3, 4]];
 board.set(0, #[5, 6]);
 
-total = get(get(images, 1).pixels, 3) +% weight(Tile::Block { id: 5, cells: #[1, 2, 3, 4] }) +% weight(Tile::Row { cells: #[7, 8] });
-return total +% get(last(board), 1) +% get(first(board), 0) +% size(images);
+block = Tile::Block { id: 5, cells: array(4, 4i32) };
+cells = array(2, 7i32);
+cells.set(1, 8i32);
+row = Tile::Row { cells: cells };
+total = I128::from(get(get(images, 1).pixels, 3)) + I128::from(weight(block)) + I128::from(weight(row));
+return total + I128::from(get(last(board), 1)) + I128::from(get(first(board), 0)) + I128::from(size(images));
 
 END
 CASE examples/rejected/array_size_mismatch.tersus
@@ -2816,27 +2831,26 @@ KIND run-eq
 EXPECT 3
 34
 
-SOURCE 1095
-// BoxSlice<T>: a fixed-length heap-allocated slice whose length is carried at runtime.
-// BoxSlice::filled(n, x) builds a slice of n copies of x; BoxSlice::fromArray(a) and From::from
-// convert a fixed-size Array<T, N> or List<T> into a BoxSlice<T>. Sequence<T> methods (`size`, `get`, `set`)
-// work uniformly across BoxSlice<T>, Array<T, N>, and List<T>.
-fn total(a: &BoxSlice<Int>) -> Int [{ define s = size(a); affirm s >= 0; }] [{ }] {
+SOURCE 792
+// A BoxSlice has a fixed length chosen at runtime. Like an array, it supports
+// size, get and set, but not push.
+fn total(a: &BoxSlice<Int>) -> Int {
     sum = 0;
-    i = 0;
-    while i < size(a) [{ affirm i >= 0; affirm i <= size(a); }] shrinks size(a) - i {
+    for i in 0..size(a) {
         sum = sum +% get(a, i);
-        i = i + 1;
     };
     return sum;
 };
 
-fn squares(n: Int) -> BoxSlice<Int> [{ define s = n; affirm s >= 0; affirm s <= 10000; }] [{ }] {
+// The last index is n - 1. The largest index whose square fits in Int is 3037000499.
+fn squares(n: Int) -> BoxSlice<Int>
+    [{ affirm n >= 0; affirm n <= 3037000500; }]
+    [{ affirm size(return) = n; }]
+{
     out = BoxSlice::filled(n, 0);
-    i = 0;
-    while i < n [{ define s = n; affirm i >= 0; affirm i <= n; affirm size(out) = n; }] shrinks n - i {
+    for i in 0..n [{ affirm size(out) = n; }] {
         out.set(i, i * i);
-        i = i + 1;
+        affirm get(out, i) = i * i;
     };
     return out;
 };
@@ -2844,7 +2858,8 @@ fn squares(n: Int) -> BoxSlice<Int> [{ define s = n; affirm s >= 0; affirm s <= 
 fixed = BoxSlice::fromArray(#[1, 2, 3, 4]);
 five = BoxSlice::filled(5, 2);
 sq = squares(4);
-return total(&fixed) +% total(&five) +% total(&sq);
+affirm size(sq) = 4;
+return total(fixed) +% total(five) +% total(sq);
 
 END
 CASE examples/array_sizes.tersus
@@ -2852,41 +2867,40 @@ KIND run-eq
 EXPECT 3
 42
 
-SOURCE 1582
-// A function can be written for arrays of any size. `fn dot<n>(...)` declares a size n that a call gives: the arguments decide
-// it (Array<Int, n> given an Array<Int, 3> makes n 3) and every parameter that uses n has to agree. Inside the function n is an
-// Int, so a loop can run to it, a contract can speak of it, and array(n, x) makes an array of it. The sizes are not written in a
-// call; it is the type of the arguments that carries them.
-//
-// The function is validated once, for an n it knows nothing of but that it is the size of the arrays it is given. Native code is
-// made for each size the program calls it with (dot<3>, dot<1>), since an array is held inline and needs its size.
+SOURCE 1090
+// The caller supplies n through the array types. Both lengths must agree.
+// The same loop works for any n, including zero.
+// This dot product uses modular arithmetic: keep the low 64 bits.
 fn dot<n>(a: &Array<Int, n>, b: &Array<Int, n>) -> Int {
     total = 0;
-    i = 0;
-    while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
+    for i in 0..n {
         total = total +% get(a, i) *% get(b, i);
-        i = i + 1;
     };
     return total;
 };
 
-// The size can be the size of the result, and two sizes can be declared
+// The size parameter also determines the return type.
 fn ones<n>(a: &Array<Int, n>) -> Array<Int, n> {
     return array(n, 1);
 };
 
-fn cells<rows, columns>(grid: &Array<Array<Int, columns>, rows>) -> Int [{ affirm rows <= 1000000; affirm columns <= 1000000; }] [{ affirm return = rows * columns; }] {
+// Sizes are nonnegative. The product, rather than either dimension alone, must fit in Int.
+fn cells<rows, columns>(grid: &Array<Array<Int, columns>, rows>) -> Int
+    [{ affirm rows * columns <= 9223372036854775807; }]
+    [{ affirm return = rows * columns; }]
+{
     return rows * columns;
 };
 
-// A function with sizes can call another with its own
+// Both arguments to dot have length m. Borrow the same array twice.
 fn lengthOfOnes<m>(a: &Array<Int, m>) -> Int {
-    return dot(ones(a), ones(a));
+    values = ones(a);
+    return dot(values, values);
 };
 
-return dot(#[1, 2, 3], #[4, 5, 6])          // 32
-    +% lengthOfOnes(#[7, 8, 9, 10])        // 4
-    +% cells(array(3, array(2, 0)));         // 6
+return dot(#[1, 2, 3], #[4, 5, 6])  // 32
+    +% lengthOfOnes(#[7, 8, 9, 10])  // 4
+    +% cells(array(3, array(2, 0)));  // 6
 
 END
 CASE examples/type_parameters.tersus
@@ -2894,55 +2908,61 @@ KIND run-eq
 EXPECT 5
 2045
 
-SOURCE 2438
-// A function can be written for any type. `fn head<T>(...)` declares a type T (a name that starts with a capital letter between the
-// <>; one that does not is a size, as in array_sizes.tersus), and the types of the arguments decide it: head of a List<Int> is an Int,
-// and head of a List<List<Int>> is a List<Int>. A call does not write the types.
-//
-// A function with no bounds is validated once, for a T it knows nothing of: it can pass a value of T around and keep it in a list, an
-// array or a Box, and that is all, so `a + 1` for a T is an error, and so is `a = b` without the bound `T: Eq`. Native code is made for
-// each type the program calls it with, which is also how it knows whether a T owns something to free.
-//
-// Copying a T needs a bound too: `clone(x)` of a T, or of a list of them, and `Array::filled(n, x)`, which makes n clones, need `T: Clone` (`array(n, x)` requires `T: Copy`).
-// A function with a bound is checked once against it, and made and validated for each list of types it is called with (head[Int],
-// head[List<Int>]), each of which has to be Clone.
-fn head<T: Clone>(items: &List<T>) -> T [{ define s = size(items); rewrite eqToGtZero s; affirm s > 0; }] [{ }] {
-    return clone(get(items, 0));
+SOURCE 1522
+// The arguments determine T. head returns an owned element from a borrowed
+// list, so it needs Clone. Proof identity (===) doesn't require T: Eq.
+fn head<T: Clone>(items: &List<T>) -> T
+    [{ affirm size(items) > 0; }]
+    [{ affirm return === get(items, 0); }]
+{
+    return clone(first(items));
 };
 
-// The type can be in the result, in a Box, and in an array of a size
-fn repeat<T: Clone>(x: &T, n: Int) -> List<T> [{ define s = n; affirm s >= 0; }] [{ affirm size(return) = n; }] {
+fn repeat<T: Clone>(x: &T, n: Int) -> List<T>
+    [{ affirm n >= 0; }]
+    [{ affirm size(return) = n; affirm forall j in 0..n: get(return, j) === x; }]
+{
     out = [];
-    i = 0;
-    while i < n [{ affirm i >= 0; affirm i <= n; affirm size(out) = i; }] shrinks n - i {
+    for i in 0..n [{ affirm forall j in 0..i: get(out, j) === x; }] {
         out.push(clone(x));
-        i = i + 1;
     };
     return out;
 };
 
+// Moving x into a Box needs no Clone bound.
 fn boxed<T>(x: T) -> Box<T> {
     return Box::new(x);
 };
 
-fn pair<T: Clone>(a: T, b: T) -> Array<T, 2> {
-    p4r0 = Array::filled(2, a); p4r0.set(1, b); return p4r0;
+// Array::filled clones its argument, whereas array(n, x) requires Copy.
+fn pair<T: Clone>(a: T, b: T) -> Array<T, 2>
+    [{}]
+    [{ affirm get(return, 0) === a; affirm get(return, 1) === b; }]
+{
+    items = Array::filled(2, a);
+    items.set(1, b);
+    return items;
 };
 
-// Two types, and a type with a size
 fn second<A, B>(a: A, b: B) -> B {
     return b;
 };
 
-fn setFirst<T, n>(a: Array<T, n>, x: T) -> Array<T, n> [{ define k = n; rewrite eqToGtZero k; affirm k > 0; }] [{ }] {
-    a.set(0, x); return a;
+// T is a type parameter and n is a size parameter.
+fn setFirst<T, n>(a: Array<T, n>, x: T) -> Array<T, n>
+    [{ affirm n > 0; }]
+    [{ affirm get(return, 0) === x; }]
+{
+    a.set(0, x);
+    return a;
 };
 
-lists = repeat([1, 2], 3);                      // three copies of [1, 2]
-firstList = head(lists);                                         // a List<Int>
-flags = setFirst(pair(true, true), false);                    // [false, true]
+lists = repeat([1, 2], 3);
+firstList = head(lists);  // T is List<Int>.
+flags = setFirst(pair(true, true), false);
+affirm get(flags, 0) = false;
 return head([40]) +% size(firstList) +% size(Box::unbox(boxed(lists))) +% second(true, 0)
-    +% size(flags) *% 1000;                                      // 40 + 2 + 3 + 0 + 2000
+    +% size(flags) *% 1000;  // 40 + 2 + 3 + 0 + 2000
 
 END
 CASE examples/variadic.tersus
@@ -3012,52 +3032,59 @@ KIND run-eq
 EXPECT 5
 2224
 
-SOURCE 1780
-// A struct can have types as well as sizes: `struct Pair<T>` is a struct for each type, written Pair<Int>, and `struct Vec<T, n>` one for
-// each type and size. A parameter that starts with a capital letter is a type and any other is a size, as for a function. A literal
-// and a type write them (`Pair<Int> { a: 1, b: 2 }`), a function with type parameters takes any of them (`fn swap<U>(p: Pair<U>)`),
-// and native code is made for each (Pair<Int> and Pair<List<Int>> are structs of their own, so a Pair<List<Int>> owns its lists).
+SOURCE 1364
+// Pair<Int> holds two integers. Pair<List<Int>> owns two lists.
 struct Pair<T> {
     a: T,
     b: T,
 };
 
-fn swap<U>(p: Pair<U>) -> Pair<U> {
+// Destructuring moves both fields, so swapping even two lists needs no Clone bound.
+fn swap<U>(p: Pair<U>) -> Pair<U>
+    [{}]
+    [{ affirm return.a === p.b; affirm return.b === p.a; }]
+{
     Pair { a: x, b: y } = p;
     return Pair<U> { a: y, b: x };
 };
 
-// A field can be a BoxSlice of the type: the start of a list that is a library type
+// A BoxSlice carries its own runtime length.
 struct Holder<T> {
     items: BoxSlice<T>,
-    len: Int,
 };
 
-// (BoxSlice::filled(n, x) makes n copies of x, so T is bounded by Clone)
-fn holder<T: Clone>(x: T, n: Int) -> Holder<T> [{ define s = n; rewrite eqToGtZero s; affirm s > 0; }] [{ affirm return.items.len = n; }] {
-    return Holder<T> { items: BoxSlice::filled(n, x), len: n };
+fn holder<T: Clone>(x: T, n: Int) -> Holder<T>
+    [{ affirm n >= 0; }]
+    [{ affirm return.items.len = n; }]
+{
+    return Holder<T> { items: BoxSlice::filled(n, x) };
 };
 
-fn at<T>(h: &Holder<T>, i: Int) -> &T from h [{ define s = h.items.len; affirm i >= 0; affirm i < s; }] [{ }] {
+// Reading an element by reference doesn't require a clone.
+fn at<T>(h: &Holder<T>, i: Int) -> &T from h
+    [{ affirm i >= 0; affirm i < h.items.len; }]
+{
     return h.items.atRef(i);
 };
 
-// A type and a size together
+// In contrast, the array capacity n is part of the type.
 struct Vec<T, n> {
     cells: Array<T, n>,
     used: Int,
 };
 
-fn capacity<T, m>(v: &Vec<T, m>) -> Int {
+fn capacity<T, m>(v: &Vec<T, m>) -> Int [{}] [{ affirm return = m; }] {
     return m;
 };
 
 lists = Pair<List<Int>> { a: [1], b: [2, 3] };
-turned = swap(lists);                                   // a is [2, 3] now
-ints = swap(Pair<Int> { a: 10, b: 20 });                // a is 20
+turned = swap(lists);
+affirm size(turned.a) = 2;
+ints = swap(Pair<Int> { a: 10, b: 20 });
+affirm ints.a = 20;
 h = holder([7, 8], 3);
 v = Vec<Bool, 4> { cells: array(4, false), used: 0 };
-return size(turned.a) *% 1000 +% ints.a +% size(*at(h, 2)) *% 100 +% capacity(v);    // 2000 + 20 + 200 + 4
+return size(turned.a) * 1000 + ints.a + size(*at(h, 2)) * 100 + capacity(v);  // 2000 + 20 + 200 + 4
 
 END
 CASE examples/files.tersus
@@ -3127,24 +3154,27 @@ KIND run-eq
 EXPECT 7
 275020
 
-SOURCE 1151
-// Bytes. A `Byte` is a whole number from 0 to 255 and a type of its own, so one is never made by accident: `toByte(x)` is x as a Byte and asks
-// for a proof that x is from 0 to 255, and `toInt(b)` is b as an Int (a Byte is not added or compared with `<`: it is turned into an Int first).
-// The validator knows that every Byte, wherever it came from (a parameter, a field, an element of a list), is from 0 to 255.
-
+SOURCE 916
+// Widen each Byte before adding: three channels can sum to more than 255.
 struct Pixel {
     red: Byte,
     green: Byte,
     blue: Byte,
 };
 
-// A sum of Bytes has no contract to prove: each is known to be from 0 to 255, so the result is from 0 to 765
-fn brightness(p: Pixel) -> Int [{ }] [{ affirm return >= 0; affirm return <= 765; }] {
+fn brightness(p: &Pixel) -> Int [{}] [{ affirm return >= 0; affirm return <= 765; }] {
     return toInt(p.red) + toInt(p.green) + toInt(p.blue);
 };
 
-// An Int that is read from somewhere is a Byte only where it has been tested
-fn clamp(x: Int) -> Byte [{ }] [{ }] {
+// The two guards establish the range required by toByte on the remaining path.
+fn clamp(x: Int) -> Byte
+    [{}]
+    [{
+        affirm x < 0 => toInt(return) = 0;
+        affirm x > 255 => toInt(return) = 255;
+        affirm x >= 0 && x <= 255 => toInt(return) = x;
+    }]
+{
     if x < 0 {
         return toByte(0);
     };
@@ -3154,7 +3184,9 @@ fn clamp(x: Int) -> Byte [{ }] [{ }] {
     return toByte(x);
 };
 
-pixel = Pixel { red: clamp(300), green: toByte(20), blue: clamp(0 - 5) };
+pixel = Pixel { red: clamp(300), green: toByte(20), blue: clamp(-5) };
+affirm toInt(pixel.red) = 255;
+affirm toInt(pixel.blue) = 0;
 shades = [pixel.green, pixel.red];
 return brightness(pixel) * 1000 + toInt(first(shades));
 
@@ -3188,37 +3220,34 @@ KIND run-eq
 EXPECT 4
 980
 
-SOURCE 1141
-// Strings. A literal is a `String` of the UTF-8 bytes of its text (the library is lib/std/string/string.tersus, which a program that writes a literal or
-// mentions `String` has in front of it), so `size` counts bytes: "caf\u{e9}" is 5 long. A String is a Sequence<Byte> and a Growable<Byte> of its
-// bytes, so `size`, `get`, `set` and `push` work on it and a function on any Sequence<Byte> takes one, and `concat` joins two.
-
-import std::core::storage { sliceGetByte };
-
-fn total<S: Sequence<Elem = Byte>>(s: &S) -> Int [{ }] [{ }] {
-    sum = 0;
-    i = 0;
-    while i < size(s) [{ affirm i >= 0; affirm i <= size(s); }] shrinks size(s) - i {
-        sum = sum +% toInt(*s.getRef(i));
-        i = i + 1;
+SOURCE 812
+// A literal is a borrowed Str. Its length counts UTF-8 bytes, not characters.
+// concat builds an owned String that we can extend in place.
+// Even 255 times the largest possible Int length fits in I128.
+fn total<S: Sequence<Elem = Byte>>(s: &S) -> I128
+    [{}]
+    [{ affirm return >= 0; affirm return <= 255 * I128::from(size(s)); }]
+{
+    let sum: I128 = 0;
+    for i in 0..size(s) [{ affirm sum >= 0; affirm sum <= 255 * I128::from(i); }] {
+        sum = sum + I128::from(toInt(*s.getRef(i)));
     };
     return sum;
 };
 
 name = "caf\u{e9}";
-affirm name.bytes.len = 5;
-affirm toInt(sliceGetByte(name.bytes, 3)) = 195;
+affirm size(name) = 5;
+affirm toInt(get(name, 3)) = 195;
 
-greeting = "hi, ".concat(name); greeting.push(toByte(33));
-// (`concat` promises the size of the result and not yet what is in it)
+greeting = "hi, ".concat(name);
+greeting.push(toByte(33));
 affirm size(greeting) = 10;
 affirm toInt(get(greeting, 9)) = 33;
 
-// Strings compare by their bytes
 if ("ab".concat("c")).eqStr("abc") {
     return total(greeting);
 };
-return 0;
+return 0i128;
 
 END
 CASE examples/upper.tersus
@@ -3257,13 +3286,10 @@ width
 -120
 504
 
-SOURCE 946
-// Text helpers (lib/std/string/string.tersus) and the connectives `&&`, `||` and `!`. `String::fromInt(n)` is the decimal text of an Int, `s.find(b, from)` the index of the first
-// Byte b at or after an index (the size of the string when there is none), `s.slice(from, to)` the bytes between two indexes and `s.startsWith(prefix)` whether it starts
-// with another string. `a && b` does not evaluate b when a is false, and the validator knows a when it checks b: the slices below are in range because the test
-// that `=` was found came first.
-
-line = "width=".concatString(String::fromInt(0 - 120));
+SOURCE 523
+// Guard the slices with a search for '='. If find returns the length, there
+// is no separator and no value to read after it.
+line = "width=".concatString(String::fromInt(-120));
 equals = line.find(toByte(61), 0);
 affirm equals >= 0 && equals <= size(line);
 
@@ -3465,31 +3491,32 @@ KIND run-eq
 EXPECT 7
 218420
 
-SOURCE 1176
-// A HashMap from the standard library (lib/std/map/map.tersus, which a program has when it mentions HashMap): the entries
-// with one key are in a bucket chosen by the hash of the key, and a key type needs an impl of Hash, which Int and
-// String have already. Insert and remove give a new map, lookup gives the value at a key or the fallback when there
-// is none, and size is how many keys there are.
-//
-// Counting the words: how many times each word is there, read back with lookup (fetch is the read for a caller
-// that has the key being there as a precondition, which a count written by hand here is not).
+SOURCE 940
+// Combine the fixture results without overflowing even for large counts.
+fn score(the: Int, cat: Int, words: Int, keys: Int, missing: Int, found: Int) -> I128 {
+    return I128::from(the) * 100000 + I128::from(cat) * 10000 + I128::from(words) * 1000
+        + I128::from(keys) * 100 + I128::from(missing) + I128::from(found);
+};
 
+// insert updates the map in place. Inserting the same key again replaces
+// its count without adding another key.
 counts = HashMap::new();
 counts.insert("the", 1);
 counts.insert("cat", 1);
 counts.insert("the", 2);
+theCount = counts.lookup("the", 0);
+affirm theCount = 2;
 counts.insert("hat", 1);
 
-// Squares by their root, past the count where the table grows, and one removed again
+// Integer keys work too. After removal, lookup returns its fallback.
 squares = HashMap::new();
-i = 0;
-while i < 40 [{ affirm i >= 0; affirm i <= 40; }] shrinks 40 - i {
+for i in 0..40 {
     squares.insert(i, i * i);
-    i = i + 1;
 };
 squares.remove(7);
+missing = squares.lookup(7, -1);
 
-return counts.lookup("the", 0) *% 100000 +% counts.lookup("cat", 0) *% 10000 +% counts.size() *% 1000 +% squares.size() *% 100 +% squares.lookup(7, 0 - 1) +% squares.lookup(39, 0);
+return score(theCount, counts.lookup("cat", 0), counts.size(), squares.size(), missing, squares.lookup(39, 0));
 
 END
 CASE examples/spec_functions.tersus
@@ -3497,25 +3524,35 @@ KIND run-eq
 EXPECT 6
 25070
 
-SOURCE 1878
-// A contract can call the functions of the program, and a struct can promise something of every value of it.
-//
-// `width` and `inside` are ordinary functions. Their promises are what a contract knows of a call: `inside(r, x)` in the contract of `clamp`
-// is checked against the input contract of `inside` where it is written, and is known to be `x - r.lo` from its promise. The invariant of
-// `Interval` is proved where a Interval is made, and every Interval a function is given has it, so `width` never asks for `lo <= hi`.
-struct Interval { lo: Int, hi: Int } invariant [{ affirm lo >= -1000000; affirm hi <= 1000000; affirm lo <= hi; }];
+SOURCE 1813
+// Each constructor must prove the endpoints are ordered and the width fits in an Int.
+// Every function borrowing an Interval can then rely on both facts.
+struct Interval { lo: Int, hi: Int } invariant
+    [{ affirm lo <= hi; affirm hi - lo <= 9_223_372_036_854_775_807; }];
 
-fn width(r: &Interval) -> Int [{ }] [{ affirm return = r.hi - r.lo; affirm return >= 0; }] {
+fn width(r: &Interval) -> Int [{}] [{ affirm return = r.hi - r.lo; affirm return >= 0; }] {
     return r.hi - r.lo;
 };
 
-// How far a value is from the start of the range, which is only asked of a value in it
-fn offset(r: &Interval, x: Int) -> Int [{ affirm x >= r.lo; affirm x <= r.hi; }] [{ affirm return = x - r.lo; affirm return <= width(r); }] {
+fn offset(r: &Interval, x: Int) -> Int
+    [{ affirm x >= r.lo; affirm x <= r.hi; }]
+    [{ affirm return = x - r.lo; affirm return <= width(r); }]
+{
     return x - r.lo;
 };
 
-// A value moved into the range: the result is in it, and the contract says so with a call
-fn clamp(r: &Interval, x: Int) -> Int [{ }] [{ affirm return >= r.lo; affirm return <= r.hi; affirm offset(r, return) <= width(r); }] {
+// The first two promises establish the input contract of offset in the third.
+fn clamp(r: &Interval, x: Int) -> Int
+    [{}]
+    [{
+        affirm return >= r.lo;
+        affirm return <= r.hi;
+        affirm offset(r, return) <= width(r);
+        affirm x < r.lo => return = r.lo;
+        affirm x > r.hi => return = r.hi;
+        affirm x >= r.lo && x <= r.hi => return = x;
+    }]
+{
     if x < r.lo {
         return r.lo;
     };
@@ -3525,17 +3562,32 @@ fn clamp(r: &Interval, x: Int) -> Int [{ }] [{ affirm return >= r.lo; affirm ret
     return x;
 };
 
-// The range grown by n on both sides: the result is a Interval, so it meets the invariant, which is proved from n >= 0
-fn grow(r: Interval, n: Int) -> Interval
-    [{ affirm n >= 0; affirm n <= 1000000; affirm r.lo - n >= -1000000; affirm r.hi + n <= 1000000; }]
-    [{ affirm width(return) = width(r) + 2 * n; }]
+// Growing both ends needs room for each endpoint and for the new width.
+fn grow(r: &Interval, n: Int) -> Interval
+    [{
+        affirm n >= 0;
+        affirm r.lo - n >= -9_223_372_036_854_775_808;
+        affirm r.hi + n <= 9_223_372_036_854_775_807;
+        affirm width(r) + 2 * n <= 9_223_372_036_854_775_807;
+    }]
+    [{
+        affirm return.lo = r.lo - n;
+        affirm return.hi = r.hi + n;
+        affirm width(return) = width(r) + 2 * n;
+    }]
 {
     return Interval { lo: r.lo - n, hi: r.hi + n };
 };
 
 r = Interval { lo: 10, hi: 20 };
 big = grow(r, 5);
-return clamp(big, 100) * 1000 + clamp(big, 0) * 10 + width(big);    // 25 * 1000 + 5 * 10 + 20
+high = clamp(big, 100);
+low = clamp(big, 0);
+affirm clamp(big, 12) = 12;
+affirm high = 25;
+affirm low = 5;
+affirm width(big) = 20;
+return high * 1000 + low * 10 + width(big);
 
 END
 CASE examples/list_methods.tersus
@@ -3543,34 +3595,36 @@ KIND run-eq
 EXPECT 7
 508221
 
-SOURCE 1177
-// The functions of a list are written as methods too: `l.push(x)` is `push(l, x)`, `l.size()` is `size(l)`, and the same for `first`, `last`,
-// `get`, `set` and `pop`, on a list, an array and a Box of an array. `pop` takes the last element out, and the contract of it asks for
-// one to take: a list that is empty is refused where it is popped.
-//
-// The loop builds the squares by pushing, and says what it keeps with `size`. Native code makes each list of an array and a count
-// (lib/std/lists/lists.tersus), which is why pushing is cheap.
+SOURCE 861
+// push and pop change the list in place. Each pop needs a nonempty list.
 squares = [];
-i = 0;
-while i < 10 [{ affirm i >= 0; affirm i <= 10; affirm size(squares) = i; }] shrinks 10 - i {
+for i in 0..10
+    [{
+        affirm size(squares) = i;
+        affirm forall j in 0..i: get(squares, j) >= 0;
+        affirm forall j in 0..i: get(squares, j) <= 81;
+    }]
+{
     squares.push(i * i);
-    i = i + 1;
 };
 
-top = squares.last();                    // 81
+top = squares.last();  // 81
 squares.pop();
-squares.pop();                           // eight squares are left
+squares.pop();
+affirm size(squares) = 8;
 total = 0;
-for x in squares {
-    total = total +% x;                   // 0 + 1 + 4 + 9 + 16 + 25 + 36 + 49 = 140
+for i, square in squares [{ affirm total >= 0; affirm total <= 81 * i; }] {
+    total = total + square;  // 0 + 1 + 4 + 9 + 16 + 25 + 36 + 49 = 140
 };
 
+// Both arrays and lists support set. Replacing a row can change its length.
 grid = #[1, 2, 3];
 grid.set(1, 20);
 rows = [[1, 2], [3]];
 rows.set(1, [4, 5, 6]);
 
-return top +% total +% squares.size() *% 1000 +% grid.get(1) *% 10000 +% rows.get(1).size() *% 100000;    // 81 + 140 + 8000 + 200000 + 300000
+return I128::from(top) + I128::from(total) + I128::from(squares.size()) * 1000
+    + I128::from(grid.get(1)) * 10000 + I128::from(rows.get(1).size()) * 100000;
 
 END
 CASE examples/array_owners.tersus
@@ -3578,13 +3632,9 @@ KIND run-eq
 EXPECT 4
 207
 
-SOURCE 1287
-// An array can hold values that own something: lists, structs that hold lists, Boxes, and arrays of those. The array owns them as a
-// struct owns its fields: a copy of the array shares nothing with it, replacing an element frees the one it held, and the array's
-// elements are freed with it.
-//
-// Array::filled(n, x) puts a clone of x in each slot (so x has to be Clone); an element is read in place by get, and clone(get(a, i)) is a copy of
-// it, so changing the copy does not change the array.
+SOURCE 1083
+// Each Player owns a list. Array::filled clones the player for each slot,
+// and replacing a player with set drops the old player and its list.
 struct Player {
     name: Int,
     scores: List<Int>,
@@ -3594,10 +3644,9 @@ impl Clone for Player { };
 
 fn total(players: &Array<Player, 3>) -> Int {
     sum = 0;
-    i = 0;
-    while i < 3 [{ affirm i >= 0; affirm i <= 3; }] shrinks 3 - i {
-        sum = sum +% size(get(players, i).scores);
-        i = i + 1;
+    // Iteration reads each player in place, without cloning the scores.
+    for player in players {
+        sum = sum +% size(player.scores);
     };
     return sum;
 };
@@ -3605,15 +3654,19 @@ fn total(players: &Array<Player, 3>) -> Int {
 players = Array::filled(3, Player { name: 0, scores: [10] });
 players.set(1, Player { name: 1, scores: [20, 30] });
 
-// a clone of an element is its own: the player in the array has not changed
+// Clone one player to change its scores independently.
 copy = clone(get(players, 0));
 copy.scores.push(99);
+affirm size(get(players, 0).scores) = 1;
+affirm size(copy.scores) = 2;
 
-// and an array is cloned as a whole
+// Clone the whole array to keep a snapshot across a replacement.
 backup = clone(players);
 players.set(2, Player { name: 2, scores: [] });
+affirm size(get(backup, 2).scores) = 1;
+affirm size(get(players, 2).scores) = 0;
 
-return total(players) +% total(backup) +% size(copy.scores) *% 100;    // (1 + 2 + 0) + (1 + 2 + 1) + 200
+return total(players) +% total(backup) +% size(copy.scores) *% 100;  // (1 + 2 + 0) + (1 + 2 + 1) + 200
 
 END
 CASE examples/borrowing.tersus
@@ -3621,43 +3674,53 @@ KIND run-eq
 EXPECT 4
 138
 
-SOURCE 1500
-// A parameter written `&T` is lent: the function only reads it, so a call does not copy it and the caller keeps it. The parameter has
-// the type T in the function, and a function cannot assign to it. Without the &, a list that the caller uses again is copied for the
-// call; with it, a million calls cost nothing for the list.
-//
-// A value that a function with a lent parameter needs for itself is a copy it makes where it uses it, and says so: returning the parameter,
-// giving it to a parameter that is not lent, or pushing to it is `clone(a)`, and the caller's value is as it was.
-fn total(a: &List<Int>) -> Int [{ define s = size(a); affirm s >= 0; }] [{ }] {
+SOURCE 1366
+// &List<Int> borrows the list for reading. Passing it by value instead
+// would move it, not silently make a copy for the caller.
+// The total and its double are modular sums over arbitrary Int values.
+fn total(a: &List<Int>) -> Int {
     sum = 0;
-    i = 0;
-    while i < size(a) [{ affirm i >= 0; affirm i <= size(a); }] shrinks size(a) - i {
-        sum = sum +% get(a, i);
-        i = i + 1;
+    for value in a {
+        sum = sum +% value;
     };
     return sum;
 };
 
-// An array that is lent is read where the caller has it, and a new array comes back by value
-fn bumped(a: &Array<Int, 3>) -> Array<Int, 3> {
-    out = clone(a);
-    out.set(0, get(a, 0) +% 1);
-    return out;
-};
-
-// A lent parameter can be given on to another that is lent, and to one that is not by cloning it
+// A shared borrow can be passed on as often as needed.
 fn twice(a: &List<Int>) -> Int {
     return total(a) +% total(a);
 };
 
-fn longer(a: &List<Int>) -> List<Int> {
-    p4r1 = clone(a); p4r1.push(100); return p4r1;
+// Array<Int, 3> is Copy, so the local array can be changed independently.
+fn bumped(a: &Array<Int, 3>) -> Array<Int, 3>
+    [{ affirm get(a, 0) < 9223372036854775807; }]
+    [{ affirm get(return, 0) = get(a, 0) + 1; }]
+{
+    out = *a;
+    out.set(0, get(a, 0) + 1);
+    return out;
+};
+
+// A list isn't Copy. Clone it because we need both the original and a longer list.
+fn longer(a: &List<Int>) -> List<Int>
+    [{}]
+    [{
+        affirm size(return) = size(a) + 1;
+        affirm forall j in 0..size(a): get(return, j) = get(a, j);
+        affirm get(return, size(a)) = 100;
+    }]
+{
+    out = clone(a);
+    out.push(100);
+    return out;
 };
 
 xs = [1, 2, 3];
 grid = bumped(#[10, 20, 30]);
 more = longer(xs);
-return total(xs) +% twice(xs) +% size(xs) +% get(grid, 0) +% total(more);    // 6 + 12 + 3 + 11 + 106
+affirm size(xs) = 3;
+affirm get(more, 3) = 100;
+return I128::from(total(xs)) + I128::from(twice(xs)) + I128::from(size(xs)) + I128::from(get(grid, 0)) + I128::from(total(more));  // 6 + 12 + 3 + 11 + 106
 
 END
 CASE examples/sized_structs.tersus
@@ -3776,27 +3839,36 @@ KIND run-eq
 EXPECT 25
 [[1, 2], [3, 4], [1, 2]]
 
-SOURCE 828
-// Lists hold any one type of element: List<Int>, List<Bool>, List<List<Int>>.
-// An element is a term like any other, so contracts and foralls work on them.
-fn flags(values: &List<Int>) -> List<Bool> [{ }] [{ affirm size(return) = size(values); }] {
+SOURCE 945
+// The output list can have a different element type from the input.
+fn flags(values: &List<Int>) -> List<Bool>
+    [{}]
+    [{
+        affirm size(return) = size(values);
+        affirm forall j in 0..size(values): get(return, j) = (get(values, j) > 0);
+    }]
+{
     out = [];
-    for value in values {
+    for i, value in values [{ affirm forall j in 0..i: get(out, j) = (get(values, j) > 0); }] {
         out.push(value > 0);
     };
     return out;
 };
 
-// Appends a copy of the first row (the row is cloned, since the list still holds it); the new last row is known to be that copy.
+// The list owns its first row. Clone it before pushing so both rows own their contents.
 fn repeatFirst(rows: List<List<Int>>) -> List<List<Int>>
     [{ affirm size(rows) > 0; }]
     [{ affirm size(return) = size(rows) + 1; affirm get(return, size(rows)) = get(rows, 0); }]
 {
-    p4v0 = clone(first(rows)); rows.push(p4v0); return rows;
+    firstRow = clone(first(rows));
+    rows.push(firstRow);
+    return rows;
 };
 
 marks = flags([3, -1]);
 affirm size(marks) = 2;
+affirm get(marks, 0) = true;
+affirm get(marks, 1) = false;
 rows = [[1, 2], [3, 4]];
 return repeatFirst(rows);
 
@@ -3806,24 +3878,31 @@ KIND run-eq
 EXPECT 3
 11
 
-SOURCE 918
-// Functions that call functions defined before them.
-// A function is visible by its name to the functions defined after it, and a call is checked
-// against the callee's contract, and only against it: `positive` needs n > 0 and promises return > 0 and return = n.
+SOURCE 767
+// A caller gets the callee's promises, not its implementation.
 fn positive(n: Int) -> Int [{ affirm n > 0; }] [{ affirm return > 0; affirm return = n; }] {
     return n;
 };
 
-fn inc(n: Int) -> Int [{ affirm n >= -1000000; affirm n <= 1000000; }] [{ affirm return = n + 1; }] {
+fn inc(n: Int) -> Int
+    [{ affirm n < 9_223_372_036_854_775_807; }]
+    [{ affirm return = n + 1; }]
+{
     return n + 1;
 };
 
-// The caller's own contract is proved from the callees' contracts.
-fn incTwice(n: Int) -> Int [{ affirm n >= -1000000; affirm n <= 999999; }] [{ affirm return = n + 2; }] {
+// Leave room for both increments. The first call proves the input of the second.
+fn incTwice(n: Int) -> Int
+    [{ affirm n + 2 <= 9_223_372_036_854_775_807; }]
+    [{ affirm return = n + 2; }]
+{
     return inc(inc(n));
 };
 
-fn bump(n: Int) -> Int [{ affirm n >= 5; affirm n <= 1000000; }] [{ affirm return > 5; affirm return = n + 1; }] {
+fn bump(n: Int) -> Int
+    [{ affirm n >= 5; affirm n < 9_223_372_036_854_775_807; }]
+    [{ affirm return > 5; affirm return = n + 1; }]
+{
     return positive(inc(n));
 };
 
@@ -3837,25 +3916,32 @@ KIND run-eq
 EXPECT 3
 26
 
-SOURCE 1460
-// A function can call itself.
-// The body is validated assuming the function's output contract, and the contract is then checked
-// against the body. Every recursive call must meet the input contract, which is where "the argument
-// gets closer to the base case" is shown. Termination itself is not checked (partial correctness).
+SOURCE 1406
+// Each recursive call has to meet the input contract and decrease the measure.
+// The caller can then use the output contract for that smaller call.
 
 // Counts up to n: the call's input contract i + 1 <= n follows from the branch condition i < n.
 fn upTo(i: Int, n: Int) -> Int [{ affirm i <= n; }] [{ affirm return = n; }] shrinks n - i {
     if i < n { return upTo(i + 1, n); } else { return n; };
 };
 
-// Adds up the elements of l from index i on (l is lent, so the recursion does not move it).
-fn sumFrom(l: &List<Int>, i: Int) -> Int [{ affirm i >= 0; affirm i <= size(l); }] [{ affirm size(l) >= 0; }] shrinks size(l) - i {
+// Sum a suffix modulo 2^64. We prove termination, safe reads and the empty
+// case here, not the value of the sum for a nonempty suffix.
+fn sumFrom(l: &List<Int>, i: Int) -> Int
+    [{ affirm i >= 0; affirm i <= size(l); }]
+    [{ affirm i = size(l) => return = 0; }]
+    shrinks size(l) - i
+{
     if i < size(l) { return get(l, i) +% sumFrom(l, i + 1); } else { return 0; };
 };
 
 // Walks to the last element. The arithmetic knows i = size(l) - 1 in the last step, but the term
 // get(l, i) is only linked to get(l, size(l) - 1) once that is affirmed, and affirms become facts.
-fn endOf(l: &List<Int>, i: Int) -> Int [{ affirm i >= 0; affirm i < size(l); }] [{ affirm return = get(l, size(l) - 1); }] shrinks size(l) - i {
+fn endOf(l: &List<Int>, i: Int) -> Int
+    [{ affirm i >= 0; affirm i < size(l); }]
+    [{ affirm return = get(l, size(l) - 1); }]
+    shrinks size(l) - i
+{
     if i + 1 < size(l) {
         return endOf(l, i + 1);
     } else {
@@ -3865,7 +3951,9 @@ fn endOf(l: &List<Int>, i: Int) -> Int [{ affirm i >= 0; affirm i < size(l); }] 
 };
 
 values = [4, 5, 6];
-return upTo(0, 5) +% sumFrom(values, 0) +% endOf(values, 0);
+lastValue = endOf(values, 0);
+affirm lastValue = 6;
+return upTo(0, 5) +% sumFrom(values, 0) +% lastValue;
 
 END
 CASE examples/termination.tersus
@@ -3983,40 +4071,44 @@ KIND run-eq
 EXPECT 3
 33
 
-SOURCE 1697
-// for i in lo..hi { ... } counts i from lo up to hi - 1. The end of the range is read once, i is an
-// ordinary variable that is hi once the loop is over, and the loop is a while loop for the validator:
-// it knows lo <= i <= hi, that i < hi inside the body (so get(a, i) is in range when hi is size(a)), and
-// that the loop ends. A for loop needs no invariant or termination clause, but can add an invariant.
-// for x in list { ... } goes through the elements, and for i, x in list { ... } also has the index.
-
-fn total(a: &List<Int>) -> Int {
-    s = 0;
+SOURCE 1798
+// A for loop supplies its own index bounds and termination proof.
+// Both checksums deliberately keep only the low 64 bits of the sum.
+fn checksum(a: &List<Int>) -> Int {
+    sum = 0;
     for x in a {
-        s = s +% x;
+        sum +%= x;
     };
-    return s;
+    return sum;
 };
 
-// With the index, a range loop and an element loop are the same loop: x is get(a, i).
-fn weighted(a: &List<Int>) -> Int {
-    s = 0;
+// With an index, x is the element at position i.
+fn weightedChecksum(a: &List<Int>) -> Int {
+    sum = 0;
     for i, x in a {
-        s = s +% i *% x;
+        sum +%= i *% x;
     };
-    return s;
+    return sum;
 };
 
-// A return in the body leaves the function, as in a while loop.
-fn firstOver(a: &List<Int>, limit: Int) -> Int {
-    for i in 0..size(a) {
+// The upper bound is exclusive, so get is safe. A return leaves the function.
+fn firstOver(a: &List<Int>, limit: Int) -> Int
+    [{}]
+    [{
+        affirm return >= -1;
+        affirm return < size(a);
+        affirm return >= 0 => get(a, return) > limit;
+        affirm forall j in 0..size(a) where j < return: get(a, j) <= limit;
+        affirm forall j in 0..size(a) where return = -1: get(a, j) <= limit;
+    }]
+{
+    for i in 0..size(a) [{ affirm forall j in 0..i: get(a, j) <= limit; }] {
         if get(a, i) > limit { return i; };
     };
     return -1;
 };
 
-// The validator works out that out gets one element per iteration, so size(out) = i, and with i = n after
-// the loop the output contract holds without an invariant.
+// One push per iteration proves the length without an explicit invariant.
 fn zeros(n: Int) -> List<Int> [{ affirm n >= 0; }] [{ affirm size(return) = n; }] {
     out = [];
     for i in 0..n {
@@ -4025,18 +4117,24 @@ fn zeros(n: Int) -> List<Int> [{ affirm n >= 0; }] [{ affirm size(return) = n; }
     return out;
 };
 
-// Loops nest, and a range can start anywhere.
+// Count pairs with i <= j. Unlike a checksum, the count must not wrap.
 fn pairs(n: Int) -> Int [{ affirm n >= 0; }] {
     count = 0;
     for i in 0..n {
         for j in i..n {
-            count = count +% 1;
+            if count = 9_223_372_036_854_775_807 { return -1; };
+            count += 1;
         };
     };
     return count;
 };
 
-return total([4, 5, 6]) +% firstOver([1, 7, 3], 5) +% size(zeros(3)) +% pairs(3) +% weighted([1, 2, 3]);
+count = pairs(3);
+if count < 0 { return -1i128; };
+plain = I128::from(checksum([4, 5, 6]));
+indexed = I128::from(weightedChecksum([1, 2, 3]));
+index = firstOver([1, 7, 3], 5);
+return plain + indexed + I128::from(count) + I128::from(index + size(zeros(3)));
 
 END
 CASE examples/linear.tersus
@@ -4101,14 +4199,14 @@ KIND run-eq
 EXPECT 4
 711
 
-SOURCE 3622
-// A parser for binary messages, written the way untrusted input has to be handled. A buffer is
+SOURCE 3576
+// Parse one message at the start of an untrusted buffer. Ignore trailing data. The message is
 //
 //     [ version, length, payload (length numbers), checksum ]
 //
 // where the checksum is the sum of everything before it, modulo 256. The parser gets any buffer at all, so it
 // has to check before it reads, and the validator proves that it does: every `get` below is in range, whatever
-// the buffer is, and all the loops end. Nothing here is tested; the proofs hold for every input.
+// the buffer is, and all the loops end. The calls below exercise all four outcomes.
 
 enum Parsed {
     Message { version: Int, payload: List<Int> },
@@ -4123,6 +4221,7 @@ fn checksum(buf: &List<Int>, lo: Int, hi: Int) -> Int
     [{ affirm 0 <= lo; affirm lo <= hi; affirm hi <= size(buf); }]
     [{ affirm 0 <= return; affirm return < 256; }]
 {
+    // Wrapping preserves the low eight bits, which are all the checksum uses.
     total = 0;
     for i in lo..hi {
         total = total +% get(buf, i);
@@ -4151,7 +4250,7 @@ fn parse(buf: &List<Int>) -> Parsed {
     len = get(buf, 1);
     if len < 0 || len > size(buf) - 3 { return Parsed::BadLength; };
     end = 2 + len;
-    if end + 1 > size(buf) { return Parsed::BadLength; };
+    affirm end < size(buf);
     if checksum(buf, 0, end) != get(buf, end) { return Parsed::BadChecksum; };
     return Parsed::Message { version: version, payload: slice(buf, 2, end) };
 };
@@ -4160,7 +4259,7 @@ fn parse(buf: &List<Int>) -> Parsed {
 // carries its invariants: element properties are not inferred, so the length field's place is stated with the
 // bound its read needs.
 fn encode(version: Int, payload: &List<Int>) -> List<Int>
-    [{ }]
+    [{}]
     [{ affirm size(return) = size(payload) + 3; affirm get(return, 1) = size(payload); }]
 {
     out = [version, size(payload)];
@@ -4168,10 +4267,11 @@ fn encode(version: Int, payload: &List<Int>) -> List<Int>
         out.push(get(payload, i));
     };
     sum = checksum(out, 0, size(out));
-    out.push(sum); return out;
+    out.push(sum);
+    return out;
 };
 
-// What parse says about a few buffers, one of each outcome (the program is evaluated as it is validated)
+// Give each outcome a distinct result for the sample inputs.
 fn describe(buf: &List<Int>) -> Int {
     return match parse(buf) {
         Parsed::Message { version: v, payload: p } => v *% 100 +% size(p),
@@ -4183,11 +4283,11 @@ fn describe(buf: &List<Int>) -> Int {
 
 sent = encode(7, [10, 20, 30]);
 affirm size(sent) = 6;
-a = describe(sent);                // 703: version 7, three numbers
-b = describe([1, 3]);              // 1: too short
-c = describe([1, 5, 0, 0, 5]);     // 2: the length says five numbers, there are two
-d = describe([1, -1, 0]);       // 2: a negative length
-e = describe([1, 1, 9, 0]);        // 3: the checksum is not 11
+a = describe(sent);  // 703: version 7, three numbers
+b = describe([1, 3]);  // 1: too short
+c = describe([1, 5, 0, 0, 5]);  // 2: the length says five numbers, there are two
+d = describe([1, -1, 0]);  // 2: a negative length
+e = describe([1, 1, 9, 0]);  // 3: the checksum is not 11
 return a +% b +% c +% d +% e;
 
 END
@@ -4196,21 +4296,18 @@ KIND run-eq
 EXPECT 3
 30
 
-SOURCE 577
-// A while loop checked with an invariant. The validator reasons about integer comparisons
-// and x + 1 itself, so it sees that i < 3 gives i + 1 <= 3 and that i = 0 gives i <= 3.
-
+SOURCE 389
 i = 0;
 total = 0;
-// The invariant must hold before the first iteration, is assumed at the start of the body,
-// and must hold again at the end of the body.
+// The invariant holds on entry and after each iteration. The number of
+// iterations left, 3 - i, decreases every time the body runs.
 while i < 3 [{ affirm i >= 0; affirm i <= 3; affirm total = i * 10; }] shrinks 3 - i {
-    i = i + 1;
-    total = total + 10;
+    i += 1;
+    total += 10;
 };
-// After the loop the invariant holds and the condition does not.
-affirm i <= 3;
-affirm i >= 3;
+// The invariant gives i <= 3, and the failed condition gives i >= 3.
+affirm i = 3;
+affirm total = 30;
 return total;
 
 END
@@ -4219,25 +4316,25 @@ KIND run-eq
 EXPECT 4
 104
 
-SOURCE 814
-// Early return. `return` ends the function (or the program) where it runs, so a guard clause
-// can leave the rest of the function to a case that is already known to be safe.
-fn firstOr(lst: &List<Int>, fallback: Int) -> Int {
-    // Guard clause: the else branch returns, so the statements below only run when
-    // size(lst) > 0, and the validator checks them under that assumption.
-    if size(lst) > 0 {
-    } else {
+SOURCE 691
+// Returning on the empty path leaves a nonempty list for first.
+fn firstOr(lst: &List<Int>, fallback: Int) -> Int
+    [{}]
+    [{ affirm size(lst) = 0 => return = fallback; affirm size(lst) > 0 => return = get(lst, 0); }]
+{
+    if size(lst) = 0 {
         return fallback;
     };
-    define s = size(lst);
-    rewrite eqToGtZero s;
     return first(lst);
 };
 
-// A chain of guard clauses, one per case.
-fn sign(n: Int) -> Int {
+// Each return only needs to prove the contract on its own path.
+fn sign(n: Int) -> Int
+    [{}]
+    [{ affirm n < 0 => return = -1; affirm n > 0 => return = 1; affirm n = 0 => return = 0; }]
+{
     if n < 0 {
-        return 0 - 1;
+        return -1;
     };
     if n > 0 {
         return 1;
@@ -4245,8 +4342,9 @@ fn sign(n: Int) -> Int {
     return 0;
 };
 
-// 4 + 100 + (-1) + 1 + 0
-return firstOr([4, 8], 0) +% firstOr([], 100) +% sign(0 - 5) +% sign(7) +% sign(0);
+a = firstOr([4, 8], 0);
+b = firstOr([], 100);
+return a + b + sign(-5) + sign(7) + sign(0);
 
 END
 CASE examples/loop_return.tersus
@@ -4254,21 +4352,34 @@ KIND run-eq
 EXPECT 2
 7
 
-SOURCE 739
-// return inside a while body: a bounded search that stops at the first hit.
-
-// The smallest i in 0..3 with i + i > n, or 3 if there is none.
-fn firstOver(n: Int) -> Int [{ }] [{ affirm return >= 0; affirm return <= 3; }] {
+SOURCE 770
+// Find the smallest i in 0..3 with i + i > n, or return 3 if there is none.
+fn firstOver(n: Int) -> Int
+    [{}]
+    [{
+        affirm return >= 0;
+        affirm return <= 3;
+        affirm return < 3 => return + return > n;
+        affirm return > 0 => 2 * (return - 1) <= n;
+    }]
+{
     i = 0;
-    while i < 3 [{ affirm i >= 0; affirm i <= 3; }] shrinks 3 - i {
-        if (i + i) > n {
-            // Leaves the function. i <= 3 holds here, which the output contract needs.
+    while i < 3
+        [{
+            affirm i >= 0;
+            affirm i <= 3;
+            affirm i > 0 => 2 * (i - 1) <= n;
+        }]
+        shrinks 3 - i
+    {
+        if i + i > n {
+            // The invariant rules out every earlier index.
             return i;
         };
-        // Reached only when the loop keeps going, so the invariant must hold again here.
-        i = i + 1;
+        // Only this path must extend the invariant to cover i.
+        i += 1;
     };
-    // The loop ended without returning: the invariant holds and the condition does not.
+    affirm i = 3;
     return i;
 };
 
@@ -4281,59 +4392,39 @@ KIND run-eq
 EXPECT 13
 [11, 22, 33]
 
-SOURCE 2236
-// Parallel iteration: pairSums walks two lists of the same length with one index and builds
-// a list of the sums of each element pair. get is only legal for 0 <= index < size(list), so
-// the validator has to show that for both lists. The loop condition gives index < size(a), and
-// the input contract (size(a) = size(b)) carries it over to b. push's output contract lets the
-// invariant track the size of the result, which becomes the function's output contract.
-// The invariant also says, with a forall, that the elements built so far are the sums of the
-// matching pairs, and the output contract states that for every element of the result.
-// The counter facts (0 <= i <= size(a), and i = size(a) after the loop) come with the for loop,
-// and so does size(out) = i, which the validator works out from how out and i start and change.
+SOURCE 1044
+// Bound the sums rather than the operands: even large values can cancel.
+pred sumsFit(a, b, n)
+    [{
+        affirm forall j in 0..n: get(a, j) + get(b, j) >= -9223372036854775808;
+        affirm forall j in 0..n: get(a, j) + get(b, j) <= 9223372036854775807;
+    }];
 
-fn pairSums(a: &List<Int>, b: &List<Int>) -> List<Int> [{
-    affirm size(a) = size(b);
-    affirm forall j in 0..size(a): get(a, j) >= -1000000;
-    affirm forall j in 0..size(a): get(a, j) <= 1000000;
-    affirm forall j in 0..size(b): get(b, j) >= -1000000;
-    affirm forall j in 0..size(b): get(b, j) <= 1000000;
-}] [{
-    affirm size(return) = size(a);
-    affirm forall j in 0..size(a): get(return, j) = (get(a, j) + get(b, j));
-}] {
+fn pairSums(a: &List<Int>, b: &List<Int>) -> List<Int>
+    [{ affirm size(a) = size(b); affirm sumsFit(a, b, size(a)); }]
+    [{
+        affirm size(return) = size(a);
+        affirm forall j in 0..size(a): get(return, j) = get(a, j) + get(b, j);
+    }]
+{
     out = [];
-    for i in 0..size(a) [{
-        affirm forall j in 0..i: get(out, j) = (get(a, j) + get(b, j));
-    }] {
-        va = get(a, i);
-        vb = get(b, i);
-        affirm va >= -1000000;
-        affirm va <= 1000000;
-        affirm vb >= -1000000;
-        affirm vb <= 1000000;
-        out.push(va + vb);
+    // Equal lengths make i valid for both reads. Each push extends the proved prefix by one.
+    for i in 0..size(a) [{ affirm forall j in 0..i: get(out, j) = get(a, j) + get(b, j); }] {
+        out.push(get(a, i) + get(b, i));
     };
     return out;
 };
 
 x = [];
 y = [];
-for i in 0..3 [{
-    affirm forall j in 0..i: get(x, j) >= -1000000;
-    affirm forall j in 0..i: get(x, j) <= 1000000;
-    affirm forall j in 0..i: get(y, j) >= -1000000;
-    affirm forall j in 0..i: get(y, j) <= 1000000;
-}] {
+for i in 0..3 [{ affirm sumsFit(x, y, i); }] {
     x.push(i + 1);
     y.push((i + 1) * 10);
 };
-// The call site has to show the contract: both lists have three elements.
 affirm size(x) = size(y);
 sums = pairSums(x, y);
-// The output contract says the result is as long as the inputs, and each element is a pair's sum.
 affirm size(sums) = size(x);
-affirm get(sums, 2) = (get(x, 2) + get(y, 2));
+affirm get(sums, 2) = get(x, 2) + get(y, 2);
 return sums;
 
 END
@@ -4342,44 +4433,38 @@ KIND run-eq
 EXPECT 10
 [2, 4, 6]
 
-SOURCE 1389
-// Building a list: doubled returns a new list with every element twice as large. push has an
-// output contract (size(return) = size(list) + 1). The loop gets size(out) = i without it being
-// written, because out starts empty, i starts at 0, and both grow by one each time, and with
-// i = size(a) after the loop that becomes the function's own output contract,
-// size(return) = size(a). The invariant written here has a forall that says the elements built
-// so far are the doubles of the matching elements, which becomes the output contract's
-// elementwise fact. The counter facts (0 <= i <= size(a), and i = size(a) after the loop) come
-// with the for loop.
+SOURCE 975
+// Proof arithmetic is unbounded. Check that every double fits in an Int
+// before the loop uses checked addition.
+pred doublesFit(a, n)
+    [{
+        affirm forall j in 0..n: get(a, j) + get(a, j) >= -9223372036854775808;
+        affirm forall j in 0..n: get(a, j) + get(a, j) <= 9223372036854775807;
+    }];
 
-fn doubled(a: &List<Int>) -> List<Int> [{
-    affirm forall j in 0..size(a): get(a, j) >= -1000000;
-    affirm forall j in 0..size(a): get(a, j) <= 1000000;
-}] [{
-    affirm size(return) = size(a);
-    affirm forall j in 0..size(a): get(return, j) = (get(a, j) + get(a, j));
-}] {
+fn doubled(a: &List<Int>) -> List<Int>
+    [{ affirm doublesFit(a, size(a)); }]
+    [{
+        affirm size(return) = size(a);
+        affirm forall j in 0..size(a): get(return, j) = get(a, j) + get(a, j);
+    }]
+{
     out = [];
-    for i in 0..size(a) [{
-        affirm forall j in 0..i: get(out, j) = (get(a, j) + get(a, j));
-    }] {
-        v = get(a, i);
-        affirm v >= -1000000;
-        affirm v <= 1000000;
-        out.push(v + v);
+    // One push per iteration gives size(out) = i. The invariant describes that prefix.
+    for i in 0..size(a) [{ affirm forall j in 0..i: get(out, j) = get(a, j) + get(a, j); }] {
+        value = get(a, i);
+        out.push(value + value);
     };
     return out;
 };
 
 xs = [];
-for i in 0..3 [{
-    affirm forall j in 0..i: get(xs, j) >= -1000000;
-    affirm forall j in 0..i: get(xs, j) <= 1000000;
-}] {
+for i in 0..3 [{ affirm doublesFit(xs, i); }] {
     xs.push(i + 1);
 };
-r = doubled(xs);
-return r;
+result = doubled(xs);
+affirm get(result, 2) = get(xs, 2) + get(xs, 2);
+return result;
 
 END
 CASE examples/update_list.tersus
@@ -4387,50 +4472,38 @@ KIND run-eq
 EXPECT 16
 [101, 102, 103]
 
-SOURCE 1924
-// Updating a list: set(list, index, x) returns a new list with one element replaced, and the
-// old list is unchanged. Like get it needs 0 <= index < size(list), and its output contract
-// says the result has the same size, which the loop invariant carries so that every get and set
-// in the loop is provably in range. bumpAll is lent its argument, starts from a copy of it (clone) and rewrites
-// each element in place, so its result is as long as its input, and every element of the result
-// is 100 more than the matching element of the input. The loop invariant carries that fact with
-// a forall: the elements below i are done, and the ones from i on are untouched.
-// The counter facts come with the for loop, and the validator works out that out keeps the size of a:
-// out starts as a copy of a, and set does not change a size.
-
-fn bumpAll(a: &List<Int>) -> List<Int> [{
-    affirm forall j in 0..size(a): get(a, j) >= -1000000;
-    affirm forall j in 0..size(a): get(a, j) <= 1000000;
-}] [{
-    affirm size(return) = size(a);
-    affirm forall j in 0..size(a): get(return, j) = (get(a, j) + 100);
-}] {
+SOURCE 1090
+// set updates its receiver in place. Clone the borrowed input so the caller
+// keeps the original list. Adding a positive number needs only an upper bound.
+fn bumpAll(a: &List<Int>) -> List<Int>
+    [{ affirm forall j in 0..size(a): get(a, j) + 100 <= 9223372036854775807; }]
+    [{
+        affirm size(return) = size(a);
+        affirm forall j in 0..size(a): get(return, j) = get(a, j) + 100;
+    }]
+{
     out = clone(a);
-    for i in 0..size(a) [{
-        // the elements already visited are bumped, and the rest are as they were
-        affirm size(out) = size(a);
-        affirm forall j in 0..i: get(out, j) = (get(a, j) + 100);
-        affirm forall j in i..size(a): get(out, j) = get(a, j);
-    }] {
-        v = get(out, i);
-        affirm v = get(a, i);
-        affirm v >= -1000000;
-        affirm v <= 1000000;
-        p4v0 = v + 100; out.set(i, p4v0);
+    // The untouched suffix proves that the next read still sees the original value.
+    for i in 0..size(a)
+        [{
+            affirm size(out) = size(a);
+            affirm forall j in 0..i: get(out, j) = get(a, j) + 100;
+            affirm forall j in i..size(a): get(out, j) = get(a, j);
+        }]
+    {
+        value = get(out, i);
+        affirm value = get(a, i);
+        out.set(i, value + 100);
     };
     return out;
 };
 
 original = [];
-for i in 0..3 [{
-    affirm forall j in 0..i: get(original, j) >= -1000000;
-    affirm forall j in 0..i: get(original, j) <= 1000000;
-}] {
+for i in 0..3 [{ affirm forall j in 0..i: get(original, j) + 100 <= 9223372036854775807; }] {
     original.push(i + 1);
 };
 bumped = bumpAll(original);
-// The elementwise contract reaches the caller.
-affirm get(bumped, 1) = (get(original, 1) + 100);
+affirm get(bumped, 1) = get(original, 1) + 100;
 return bumped;
 
 END
@@ -4439,34 +4512,36 @@ KIND run-eq
 EXPECT 4
 106
 
-SOURCE 909
-// What set and push say about elements. set(list, index, x) leaves x at that index and
-// push(list, x) leaves x at the old size, and both facts reach the caller of a function whose
-// output contract repeats them. Nothing yet says the other elements are unchanged, so a
-// program can only rely on the element it just wrote.
-fn replace(l: List<Int>, i: Int, x: Int) -> List<Int> [{
-    rewrite checkRel i >= 0;
-    rewrite checkRel i < size(l);
-    affirm i >= 0;
-    affirm i < size(l);
-}] [{
-    affirm get(return, i) = x;
-    affirm size(return) = size(l);
-}] {
-    l.set(i, x); return l;
+SOURCE 890
+// set writes an existing index. push writes at the old size and keeps the prefix.
+// The caller can use the facts each function exports in its output contract.
+fn replace(items: List<Int>, i: Int, x: Int) -> List<Int>
+    [{ affirm i >= 0; affirm i < size(items); }]
+    [{ affirm size(return) = size(items); affirm get(return, i) = x; }]
+{
+    items.set(i, x);
+    return items;
 };
 
-fn append(l: List<Int>, x: Int) -> List<Int> [{ }] [{ affirm get(return, size(l)) = x; affirm size(return) = size(l) + 1; }] {
-    l.push(x); return l;
+fn append(items: List<Int>, x: Int) -> List<Int>
+    [{}]
+    [{
+        affirm size(return) = size(items) + 1;
+        affirm get(return, size(items)) = x;
+        affirm forall j in 0..size(items): get(return, j) = get(items, j);
+    }]
+{
+    items.push(x);
+    return items;
 };
 
-a = [10, 20, 30];
-b = replace(a, 1, 99);
-affirm get(b, 1) = 99;
-c = append(b, 7);
-define n = size(b);
-affirm get(c, n) = 7;
-return get(c, 1) +% get(c, 3);
+updated = replace([10, 20, 30], 1, 99);
+affirm get(updated, 1) = 99;
+define end = size(updated);
+result = append(updated, 7);
+affirm get(result, end) = 7;
+affirm get(result, 1) = 99;
+return get(result, 1) + get(result, 3);
 
 END
 CASE examples/frame_facts.tersus
@@ -4474,21 +4549,19 @@ KIND run-eq
 EXPECT 4
 149
 
-SOURCE 561
-// What push and set leave alone. Their contracts say that every element the list already had is
-// unchanged: forall j in 0..size(list): get(return, j) = get(list, j) for push, and the same
-// for set except at j = index. A program gets these facts for any element it reads.
-fn appendKeeping(l: List<Int>, x: Int) -> List<Int> [{ }] [{ }] {
-    l.push(x); return l;
-};
+SOURCE 456
+// A proof snapshot records the old elements without copying the list at runtime.
+items = [10, 20, 30];
+define beforePush = items;
+items.push(40);
+affirm get(items, 1) = get(beforePush, 1);
 
-a = [10, 20, 30];
-b = a; b.push(40);
-affirm get(b, 1) = get(a, 1);
-c = b; c.set(2, 99);
-affirm get(c, 0) = get(b, 0);
-affirm get(c, 3) = get(b, 3);
-return get(c, 0) + get(c, 2) + get(c, 3);
+// set changes one element. Both an original element and the appended one survive.
+define beforeSet = items;
+items.set(2, 99);
+affirm get(items, 0) = get(beforeSet, 0);
+affirm get(items, 3) = get(beforeSet, 3);
+return get(items, 0) + get(items, 2) + get(items, 3);
 
 END
 CASE examples/forall_facts.tersus
@@ -4496,39 +4569,35 @@ KIND run-eq
 EXPECT 2
 5
 
-SOURCE 1392
-// forall states a fact about every index in a range: forall j in 0..n: P holds P for each j with
-// 0 <= j < n. The validator proves one for an arbitrary index in the range, and uses one at the
-// elements the program reads with get.
-//
-// allZero is a trusted axiom here, standing for a list built or checked elsewhere.
-axiom allZero(l) [{ }] [{ affirm forall j in 0..size(l): get(l, j) = 0; }];
-
-// readZero's input contract demands the forall, so its body may rely on it: reading any valid
-// index gives 0.
-fn readZero(l: &List<Int>, i: Int) -> Int [{
-    affirm forall j in 0..size(l): get(l, j) = 0;
-    rewrite checkRel i >= 0;
-    rewrite checkRel i < size(l);
-    affirm i >= 0;
-    affirm i < size(l);
-}] [{ affirm return = 0; }] {
-    return get(l, i);
+SOURCE 978
+// A forall over 0..n covers every index j with 0 <= j < n.
+// The bounds on i let readZero use that fact at one particular index.
+fn readZero(items: &List<Int>, i: Int) -> Int
+    [{
+        affirm forall j in 0..size(items): get(items, j) = 0;
+        affirm i >= 0;
+        affirm i < size(items);
+    }]
+    [{ affirm return = 0; }]
+{
+    return get(items, i);
 };
 
-// keep returns its argument, and its output contract passes the forall on to the caller.
-fn keep(l: List<Int>) -> List<Int> [{ affirm forall j in 0..size(l): get(l, j) = 0; }] [{ affirm forall j in 0..size(return): get(return, j) = 0; affirm size(return) = size(l); }] {
-    return l;
+// Passing the list on by value also passes the proof on through the output contract.
+fn keep(items: List<Int>) -> List<Int>
+    [{ affirm forall j in 0..size(items): get(items, j) = 0; }]
+    [{ affirm size(return) = size(items); affirm forall j in 0..size(return): get(return, j) = 0; }]
+{
+    return items;
 };
 
-a = [0, 0, 0];
-rewrite allZero a;
-b = keep(a);
-// The caller gets the forall about the result (the name of the index does not matter) ...
-affirm forall k in 0..size(b): get(b, k) = 0;
-// ... and a forall over a range that is empty or known to be small needs no list at all.
+zeros = [0, 0, 0];
+// Prove the premise from the literal, then use the result with a different index name.
+affirm forall j in 0..size(zeros): get(zeros, j) = 0;
+kept = keep(zeros);
+affirm forall k in 0..size(kept): get(kept, k) = 0;
 affirm forall j in 0..3: j < 3;
-return readZero(b, 2) + 5;
+return readZero(kept, 2) + 5;
 
 END
 CASE examples/rejected/forall_wrong_element.tersus
@@ -4570,30 +4639,27 @@ END
 CASE examples/rejected/forall_invariant_gap.tersus
 KIND proof-fail
 EXPECT 133
-Validation failed: Could not prove: the invariant forall j in 0..i: get(out, j) = get(a, j) + 100 of the loop at block 2 (in bumpAll)
-SOURCE 1004
-// Rejected: bumpAll's invariant says the elements below i are bumped, but not that the ones from
-// i on are untouched, so the element at i that the body reads is unknown and the invariant is
-// not preserved. update_list.tersus has the second forall.
-fn bumpAll(a: List<Int>) -> List<Int>
-    [{ affirm forall j in 0..size(a): get(a, j) >= -1000000; affirm forall j in 0..size(a): get(a, j) <= 1000000; }]
-    [{ affirm forall j in 0..size(a): get(return, j) = (get(a, j) + 100); }] {
-    n = size(a);
-    i = 0;
-    out = a;
-    while i < n [{
-        affirm i >= 0;
-        affirm i <= n;
-        affirm size(out) = size(a);
-        affirm forall j in 0..i: get(out, j) = (get(a, j) + 100);
-        affirm forall j in i..n: get(out, j) >= -1000000;
-        affirm forall j in i..n: get(out, j) <= 1000000;
-    }] shrinks n - i {
-        v = get(out, i);
-        affirm v >= -1000000;
-        affirm v <= 1000000;
-        p4v0 = v + 100; out.set(i, p4v0);
-        i = i + 1;
+Validation failed: Could not prove: the invariant forall j in 0..i: get(out, j) = get(a, j) + 100 of the loop at block 3 (in bumpAll)
+SOURCE 764
+// Compare update_list.tersus: this loop cannot extend the prefix invariant.
+fn bumpAll(a: &List<Int>) -> List<Int>
+    [{ affirm forall j in 0..size(a): get(a, j) + 100 <= 9223372036854775807; }]
+    [{
+        affirm size(return) = size(a);
+        affirm forall j in 0..size(a): get(return, j) = get(a, j) + 100;
+    }]
+{
+    out = clone(a);
+    // A bound proves addition is safe, but not that the value is still the original.
+    for i in 0..size(a)
+        [{
+            affirm size(out) = size(a);
+            affirm forall j in 0..i: get(out, j) = get(a, j) + 100;
+            affirm forall j in i..size(a): get(out, j) + 100 <= 9223372036854775807;
+        }]
+    {
+        value = get(out, i);
+        out.set(i, value + 100);
     };
     return out;
 };
@@ -4621,11 +4687,11 @@ CASE examples/rejected/frame_changed_index.tersus
 KIND proof-fail
 EXPECT 38
 Could not prove: get(b, 1) = get(a, 1)
-SOURCE 209
-// set changes the element at its index, so the frame facts do not cover it: they need j != index,
-// and here j = index.
-a = [10, 20, 30];
-b = a; b.set(1, 99);
+SOURCE 180
+// Unlike the untouched elements in frame_facts.tersus, index 1 now holds 99, not 20.
+b = [10, 20, 30];
+define a = b;
+b.set(1, 99);
 affirm get(b, 1) = get(a, 1);
 return get(b, 1);
 
@@ -4821,14 +4887,15 @@ CASE examples/rejected/linked_list_link_out_of_range.tersus
 KIND proof-fail
 EXPECT 80
 Could not prove: forall i in 0..size(return): get(return, i).next < size(return)
-SOURCE 1346
+SOURCE 1361
 // Rejected: the new node links to n + 1, one past its own index, so following its link would fail.
 struct Node { value: Int, prev: Int, next: Int };
 
 fn insertAfter(nodes: List<Node>, p: Int, v: Int) -> List<Node>
     [{
         affirm size(nodes) > 0;
-        affirm p >= 0; affirm p < size(nodes);
+        affirm p >= 0;
+        affirm p < size(nodes);
         affirm forall i in 0..size(nodes): get(nodes, i).next >= 0;
         affirm forall i in 0..size(nodes): get(nodes, i).next < size(nodes);
         affirm forall i in 0..size(nodes): get(nodes, i).prev >= 0;
@@ -4842,12 +4909,14 @@ fn insertAfter(nodes: List<Node>, p: Int, v: Int) -> List<Node>
         affirm forall i in 0..size(return): get(return, i).prev < size(return);
     }]
 {
-    q = get(nodes, p).next;           // the node after p, which is a valid index by the invariant
-    n = size(nodes);                  // the new node goes at the end
+    q = get(nodes, p).next;  // the node after p, which is a valid index by the invariant
+    n = size(nodes);  // the new node goes at the end
     out = nodes;
     out.push(Node { value: v, prev: p, next: n + 1 });
-    p4v0 = Node { next: n, ..get(out, p) }; out.set(p, p4v0);
-    p4v1 = Node { prev: n, ..get(out, q) }; out.set(q, p4v1);
+    predecessor = Node { next: n, ..get(out, p) };
+    out.set(p, predecessor);
+    successor = Node { prev: n, ..get(out, q) };
+    out.set(q, successor);
     return out;
 };
 
@@ -4857,7 +4926,7 @@ CASE examples/rejected/linked_list_link_disagrees.tersus
 KIND proof-fail
 EXPECT 87
 Could not prove: forall i in 0..size(return): get(return, get(return, i).next).prev = i
-SOURCE 1861
+SOURCE 1862
 // Inserting a node after p must also point the old next node back at it. This insertion forgets that, so
 // the links are all in range but the node after the new one still has p before it, and the validator rejects
 // the agreement of `prev` and `next`.
@@ -4867,7 +4936,8 @@ struct Node { value: Int, prev: Int, next: Int };
 fn insertAfter(nodes: List<Node>, p: Int, v: Int) -> List<Node>
     [{
         affirm size(nodes) > 0;
-        affirm p >= 0; affirm p < size(nodes);
+        affirm p >= 0;
+        affirm p < size(nodes);
         affirm forall i in 0..size(nodes): get(nodes, i).next >= 0;
         affirm forall i in 0..size(nodes): get(nodes, i).next < size(nodes);
         affirm forall i in 0..size(nodes): get(nodes, i).prev >= 0;
@@ -4885,11 +4955,12 @@ fn insertAfter(nodes: List<Node>, p: Int, v: Int) -> List<Node>
         affirm forall i in 0..size(return): get(return, get(return, i).prev).next = i;
     }]
 {
-    q = get(nodes, p).next;           // the node after p, which is a valid index by the invariant
-    n = size(nodes);                  // the new node goes at the end
+    q = get(nodes, p).next;  // the node after p, which is a valid index by the invariant
+    n = size(nodes);  // the new node goes at the end
     out = nodes;
     out.push(Node { value: v, prev: p, next: q });
-    p4v0 = Node { next: n, ..get(out, p) }; out.set(p, p4v0);
+    predecessor = Node { next: n, ..get(out, p) };
+    out.set(p, predecessor);
     return out;
 };
 
@@ -5267,17 +5338,25 @@ KIND run-eq
 EXPECT 3
 42
 
-SOURCE 386
-// A function can call a function defined after it: the signatures of the functions
-// at the top of the program are gathered before any body is checked.
-fn firstUse(n: Int) -> Int [{ affirm n >= -1000000; affirm n <= 1000000; }] [{ }] {
+SOURCE 400
+// Top-level signatures and contracts are visible before any body is checked.
+fn firstUse(n: Int) -> Int
+    [{ affirm n < 9_223_372_036_854_775_807; }]
+    [{ affirm return = n + 1; }]
+{
     return later(n);
 };
 
-fn later(n: Int) -> Int [{ affirm n >= -1000000; affirm n <= 1000000; }] [{ }] {
+fn later(n: Int) -> Int
+    [{ affirm n < 9_223_372_036_854_775_807; }]
+    [{ affirm return = n + 1; }]
+{
     return n + 1;
 };
-return firstUse(41);
+
+answer = firstUse(41);
+affirm answer = 42;
+return answer;
 
 END
 CASE examples/mutual_recursion.tersus
@@ -5584,14 +5663,13 @@ CASE examples/rejected/unmet_contract.tersus
 KIND proof-fail
 EXPECT 59
 Validation failed: Could not prove: size(lst) > 0 (in main)
-SOURCE 255
-// Rejected: the call cannot show size([]) > 0, so it fails spread's input contract.
-fn spread(lst: List<Int>) -> Int [{
-    define s = size(lst);
-    rewrite eqToGtZero s;
-    affirm s > 0;
-}] {
-    return last(lst) -% first(lst);
+SOURCE 309
+// Rejected: the caller must prove that the list is nonempty.
+fn spread(lst: &List<Int>) -> I128
+    [{ affirm size(lst) > 0; }]
+    [{ affirm size(lst) > 0; affirm return = I128::from(last(lst)) - I128::from(first(lst)); }]
+{
+    return I128::from(last(lst)) - I128::from(first(lst));
 };
 
 return spread([]);
@@ -5601,9 +5679,9 @@ CASE examples/rejected/missing_contract.tersus
 KIND proof-fail
 EXPECT 31
 Could not prove: size(list) > 0
-SOURCE 168
+SOURCE 169
 // Rejected: nothing in firstOf shows lst is non-empty, so first(lst) is unsafe.
-fn firstOf(lst: List<Int>) -> Int {
+fn firstOf(lst: &List<Int>) -> Int {
     return first(lst);
 };
 
