@@ -82,9 +82,6 @@ def manifest(compiler):
         ]),
         Bucket('integration-heavy-b1', [
             Lane(2, [
-                native('worker_pack_origins', mir, (compiler,), entry_finish=True),
-                python('check_pack_origins'),
-                Suite('raw-task-source', ['python3', 'scripts/update_raw_task_source.py', '--check']),
                 python('native_declarations'),
             ]),
             Lane(2, [
@@ -124,7 +121,6 @@ def manifest(compiler):
                 native('property_models'),
                 *both('inproc_workers'),
                 *both('os_linux_freestanding'),
-                native('cache_and_seed_refusal', ('compiler',), entry_finish=True),
                 native('failure_workers', mir),
             ]),
         ]),
@@ -151,11 +147,15 @@ def manifest(compiler):
         ]),
         Bucket('integration-runtime-a', [
             Lane(2, [
+                native('worker_pack_origins', mir, (compiler,), entry_finish=True),
+                python('check_pack_origins'),
+                Suite('raw-task-source', ['python3', 'scripts/update_raw_task_source.py', '--check']),
                 python('test_supervisor'),
                 Suite('differential_backends', ['python3', '-B', 'scripts/testing/differential.py', compiler, '--suite', 'backends']),
                 Suite('differential_codec', ['python3', '-B', 'scripts/testing/differential.py', compiler, '--suite', 'codec']),
             ]),
             Lane(2, [
+                native('cache_and_seed_refusal', ('compiler',), entry_finish=True),
                 python('failure_stages'),
                 Suite('unit', ['env', 'TERSUS_INTEGRATION_WORKER_ACTIVE=1', compiler, '--freestanding-checked', 'test', '--unit']),
                 python('test_reports'),
