@@ -176,6 +176,9 @@ def manifest(compiler):
                 python('test_supervisor'),
                 Suite('differential_backends', ['python3', '-B', 'scripts/testing/differential.py', compiler, '--suite', 'backends']),
                 Suite('differential_codec', ['python3', '-B', 'scripts/testing/differential.py', compiler, '--suite', 'codec']),
+                native('address_words', expect_marker='ADDRESS_WORDS_OK'),
+                python('imported_eq_trait'),
+                *both('zero_sized_permissions'),
             ]),
             Lane(2, [
                 native('cache_and_seed_refusal', ('compiler',), entry_finish=True),
@@ -202,8 +205,6 @@ def manifest(compiler):
                 *both('env_time_freestanding', ('alpha', '', 'beta'), ('one', 'two')),
                 native('pool_freestanding'),
                 native('thread_launch_failure'),
-                native('address_words', expect_marker='ADDRESS_WORDS_OK'),
-                python('imported_eq_trait'),
                 python('thread_launch_ir'),
                 native('positioned_io_freestanding', expect_marker='POSITIONED_IO_OK'),
                 Suite('owned-blocking', ['bash', 'scripts/check-owned-blocking-integration.sh', compiler]),

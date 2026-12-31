@@ -688,13 +688,13 @@ return x + y;                       // both reads are known: 20 + 10
 
 | Operation | Needs besides | Gives |
 |---|---|---|
-| `Addr::alloc(n)` | `n >= 0` | `(p, b)`: `n` empty slots of a new allocation, whole |
+| `Addr::alloc(n)` | `n >= 0` | `(p, b)`: `n` empty slots of a new allocation, whole, at a `p` that is not null when `n > 0` |
 | `Addr::get(p, i, b)` | slot `i` filled | `at(b, i)`, a view: `b` is lent, and the view is gone once `b` is changed or freed |
 | `Addr::write(p, i, x, b)` | slot `i` empty | the permission with `x` in slot `i` |
 | `Addr::take(p, i, b)` | slot `i` filled | `(at(b, i), b2)`: the value, moved out, and the permission with the slot empty |
 | `Addr::dropValue(p, i, b)` | slot `i` filled | the permission with the slot empty; the value is dropped (what it owns is freed) |
 | `Addr::dropRange(p, i, n, b)` | slots `i..i + n` filled | the permission with them empty |
-| `Addr::resize(p, n, b)` | `whole(b)`, the slots from `n` empty | `(q, b2)`: the slots moved to a new allocation of `n`, at `q` |
+| `Addr::resize(p, n, b)` | `whole(b)`, the slots from `n` empty | `(q, b2)`: the slots moved to a new allocation of `n`, at a `q` that is not null when `n > 0` |
 | `Addr::free(p, b)` | `whole(b)`, `count(b) = 0` | `0`; the memory is given back |
 | `Block::split(b, i)` | `0 <= i <= cap(b)` | `(lo, hi)`: slots `0..i` and `i..cap(b)` (at `Addr::offset(base(b), i)`), of the same allocation |
 | `Block::join(lo, hi)` | the same origin, `start(hi) = start(lo) + cap(lo)` | one block of both |
@@ -707,6 +707,8 @@ An address is of the type of its slots: the `Addr::null()` of `Addr<Int>` and th
 **`p = q` on addresses is `Addr::toInt(p) = Addr::toInt(q)`**, in code, in proofs and in a function generic over `T: Eq`. It says that the words are equal and nothing else. Two addresses can hold one word and still be different values: `p` and `Addr::offset(p, 1)` when a `T` has no bytes, or the end of one allocation and the start of the next. They differ in `addrIdx`, in `addrBase`, and in the memory they may be used for. `p === q` in a proof says that they are the same value. It gives `p = q`, and `p != q` gives `p !== q`, but never the other way.
 
 The operations need `base(b) === p`, so write `===` in a contract or an invariant that ties an address to its permission (`affirm base(blk) === addr;`). After `if p = q`, a permission for `q` is used at `q`, not at `p`: native code takes memory of different allocations to be apart, so a write through `p` may not be seen through `q`. A type that holds an address has an `Eq` that compares the words, and is not `ExactEq`, so its `impl Eq for T { };` gives `a = b` and not `a === b`. The contract of a `hash` that goes in a `HashMap` has to say what it hashes (`affirm return = hashCombine(17, Addr::toInt(self.p));`) for `hashEq` to follow.
+
+**A permission to slots is never at null.** `Addr::alloc` and `Addr::resize` promise it, with `n > 0 => p != Addr::null()`, and an assumed permission has to be proved: `Block::assumeRaw(p, n)`, `Block::assumeShared(p, n)` and `Block::assumeResized(b, p, n)` need `n > 0 => p != Addr::null()`. So a reference to a slot is not null, for a type of no bytes too, whose slots are written without touching memory. A test proves it (`if p = Addr::null() { return 0; };`), and so does `Addr::fromInt(n)` of an `n` that is not 0. (The validator does not use a `=>` to rule out a branch: after `Addr::alloc(1)`, say `affirm p != Addr::null();` before an `if p = Addr::null() { ... }` that cannot run.) A permission to no slots can be at null: `Block::empty()` is, and it can be resized and freed there. When the system refuses memory, the program ends with `Out of memory` and status 1, and no address is given. (A method of a custom allocator that only generic code calls is not proved yet, so it can still break this; see `ALLOCATORS.md`.)
 
 What this proves, for a program that uses no assumption: every access is in bounds, no slot is read before it is written or written over, nothing is used after it is freed or freed twice, the address given is the one the permission is for, and no value is lost when memory is freed (`free` needs every slot empty, since natively nothing records which are filled, so it cannot drop them).
 
@@ -842,18 +844,20 @@ What the validator cannot prove, a program says explicitly:
 | Form | What is taken on trust |
 |---|---|
 | `assume e;` | a fact, which the rest of the path then knows, as after an `affirm` |
-| `Block::assumeRaw(p, n)` | the permission to `n` empty slots at `p`, a whole allocation of its own, for memory the program did not allocate |
-| `Block::assumeShared(p, n)` | the permission to `n` initialized shared-reference slots in an exclusively owned allocation at `p`; each is non-null and aligned, and points to a valid immutable scalar in Tersus’s native layout, separate from the buffer and live for the whole program |
+| `Block::assumeRaw(p, n)` | the permission to `n` empty slots at `p`, a whole allocation of its own, for memory the program did not allocate. That `p` is not null when `n > 0` is proved, not trusted |
+| `Block::assumeShared(p, n)` | the permission to `n` initialized shared-reference slots in an exclusively owned allocation at `p`, which is proved not null as for `assumeRaw`; each reference is non-null and aligned, and points to a valid immutable scalar in Tersus’s native layout, separate from the buffer and live for the whole program |
+| `Block::assumeResized(b, q, n)` | in an allocator, that the slots of `b` are now the first of the `n` slots at `q`. That `b` is whole, that no slot from `n` on is filled, `n >= 0`, and that `q` is not null when `n > 0` are proved |
 | `extern fn` | the contract of a function of C, which has no body: `extern fn labs(x: Int) -> Int [{ affirm x > -9223372036854775808; }] [{ affirm return >= 0; }];` |
 | `axiom` | a rule of proof (see Axioms And Proof Rules) |
 
-An `extern fn` passes machine values such as `Int`, `Byte`, `Bool` and addresses to foreign code. Ghost permissions are erased. The caller must prove the input contract and may rely on the output contract without seeing a body. This check-only example illustrates the trust boundary, not a binding to libc: it requires external functions with the declared signatures, including an allocator that succeeds and returns fresh, aligned storage. `Block::assumeRaw` trusts that the returned address really owns two empty slots. A successful check does not link the functions or establish those facts.
+An `extern fn` passes machine values such as `Int`, `Byte`, `Bool` and addresses to foreign code. Ghost permissions are erased. The caller must prove the input contract and may rely on the output contract without seeing a body. This check-only example illustrates the trust boundary, not a binding to libc: it requires external functions with the declared signatures, including an allocator that succeeds and returns fresh, aligned storage. `Block::assumeRaw` trusts that the returned address really owns two empty slots, after a check for null. A successful check does not link the functions or establish those facts.
 
 ```tersus test:check-pass
 extern fn allocBytes(bytes: Int) -> Addr<Int> [{ affirm bytes > 0; }] [{ }];
-extern fn releaseBytes(p: Addr<Int>, ghost b: Block<Int>) -> Int [{ affirm base(b) = p; affirm whole(b); affirm count(b) = 0; }] [{ }];
+extern fn releaseBytes(p: Addr<Int>, ghost b: Block<Int>) -> Int [{ affirm base(b) === p; affirm whole(b); affirm count(b) = 0; }] [{ }];
 
 p = allocBytes(16);
+if p = Addr::null() { return 1; };
 b = Block::assumeRaw(p, 2);
 b = Addr::write(p, 0, 7, b);
 (x, b) = Addr::take(p, 0, b);
@@ -866,10 +870,10 @@ return x;
 ```text
 line 1:1: extern fn allocBytes
 line 2:1: extern fn releaseBytes
-line 5:1: Block::assumeRaw
+line 6:1: Block::assumeRaw
 ```
 
-It lists every `extern fn` of the program, then every `axiom` (as `axiom name`, qualified as `pkg::module::file::name` outside the entry module), `assume e;` statement, `Block::assumeRaw` and `Block::assumeShared` of the other modules of the entry's package, of any other package it imports and of the entry module, in lowering order within a module (dead code included, and an assumption inside any expression, such as `return (p, Block::assumeRaw(p, n));`). The assumptions of the installed standard library are not listed: a module is trusted only when it is loaded from the installed `std` root (the compiler's own, or `--std-root`), not because its package is named `std`, so a package mapped with `--package-root std=dir` is listed like any other. That list, the installed standard library and the builtins are everything the program's proofs rest on. A line and column is the position of the statement in its own file. Memory the program did not allocate (from C, or the system) is reached with `Block::assumeRaw`, and a structure spread over many blocks (a linked list of nodes allocated one by one) needs one too, until the language has ghost collections of permissions.
+It lists every `extern fn` of the program, then every `axiom` (as `axiom name`, qualified as `pkg::module::file::name` outside the entry module), `assume e;` statement, `Block::assumeRaw`, `Block::assumeShared` and `Block::assumeResized` of the other modules of the entry's package, of any other package it imports and of the entry module, in lowering order within a module (dead code included, and an assumption inside any expression, such as `return (p, Block::assumeRaw(p, n));`). The assumptions of the installed standard library are not listed: a module is trusted only when it is loaded from the installed `std` root (the compiler's own, or `--std-root`), not because its package is named `std`, so a package mapped with `--package-root std=dir` is listed like any other. That list, the installed standard library and the builtins are everything the program's proofs rest on. A line and column is the position of the statement in its own file. Memory the program did not allocate (from C, or the system) is reached with `Block::assumeRaw`, and a structure spread over many blocks (a linked list of nodes allocated one by one) needs one too, until the language has ghost collections of permissions.
 
 ## Traits And Impls
 
@@ -3205,7 +3209,7 @@ Custom allocators and region types let code parameterize allocation by a region 
   - `System`: zero-sized global allocator; erased to direct `Addr::alloc`/`Addr::resize`/`Addr::free` during monomorphization (backed by 43 homogeneous per-class slabs covering 16 B–1 MiB with O(1) automatic `munmap` past a bounded warm reserve, plus direct `mmap`/`munmap` for >1 MiB blocks). `trimHeap()` unmaps all globally cached warm empty slabs back to the OS (exiting threads also flush their per-thread caches via `allocThreadExit`), and `liveSlabBytes()` reports total OS-mapped bytes currently held in pooled `System` slabs.
 - **Region parameters and implicit regions**: the library types `List<T, a: Alloc>` and `Box<T, a: Alloc>` (and any struct or enum containing them, such as `String`, `HashMap`, `HashSet`, or user records) carry an implicit region parameter when a region is omitted. Functions that mention a region-bearing type receive an implicit context region (`ctx`), while top-level code defaults to `System`. Inside `with ar { ... }`, allocations for lists, owned strings, `Box::new`, clones and region-polymorphic calls default to `ar`. A quoted literal is still a `Str<'static>` view and needs no allocation. Explicit region parameters (`a: Alloc`) can still be written on types and functions (`struct Slab<T, a: Alloc> { ... }`, `fn makeSlab<a: Alloc>(...) -> Slab<Int, a>`). Borrows (`&T`) accept any region of `T`; `&mut T` preserves region identity. Inside a region-polymorphic function, `a.alloc(n)`, `a.resize(p, n, b)`, and `a.free(p, b)` dispatch to the specialized allocator kind (`&K` handle threaded automatically during specialization; erased for `System`).
 - **The `with` block**: `with ar { ... }` lends `ar` immutably for the block and introduces a fresh scoped region named `ar`. Values whose type mentions `ar` (including `Block<T, ar>`) cannot escape via `return`, assignment to an outer variable, or use after the block, and are dropped on every exit. `with System { ... }` switches the context back to `System`.
-- **Permission helpers & CLI**: `Block::assumeResized(b, q, n)` and `Block::retire(b)` support custom `Allocator` implementations; `tersus sig <file> <function>` prints a function's elaborated signature including its region parameters.
+- **Permission helpers & CLI**: `Block::assumeResized(b, q, n)` and `Block::retire(b)` support custom `Allocator` implementations (`assumeResized` is an assumption; see Assumptions); `tersus sig <file> <function>` prints a function's elaborated signature including its region parameters.
 
 ## Current Limitations
 

@@ -92,6 +92,7 @@ enum BtProof {
     Sym { b: AstBuiltin },
     App { f: Box<BtProof>, args: List<BtProof> },
     Forall { var: BtName, guards: List<BtProof>, body: Box<BtProof> },
+    Implies { lhs: Box<BtProof>, rhs: Box<BtProof> },
 };
 impl Clone for BtProof { };
 
@@ -234,6 +235,13 @@ fn btPutProof(st: BtState, p: &BtProof) -> BtState ~ {
             st = btPutProofs(st, args);
             xsId = st.id;
             return btEmit(st, AstNode::Proof { value: AstProof::FApp { f: fId, xs: xsId } });
+        },
+        BtProof::Implies { lhs: lhs, rhs: rhs } => {
+            st = btPutProof(st, Box::unbox(lhs));
+            lId = st.id;
+            st = btPutProof(st, Box::unbox(rhs));
+            rId = st.id;
+            return btEmit(st, AstNode::Proof { value: AstProof::Implies { lhs: lId, rhs: rId } });
         },
         BtProof::Forall { var: var, guards: gs, body: body } => {
             st = btPutNameStr(st, btNameText(var));
@@ -591,6 +599,22 @@ fn isWholeVals(b: BtName) -> List<BtVal> ~ {
     out.push(vAssert(pEq(pFrac(pA(b)), pFull(pA(b)))));
     return out;
 };
+// The address of n slots is not null, unless there are none
+fn pNotNullIfSlots(p: BtName) -> BtProof ~ {
+    return BtProof::Implies { lhs: Box::new(pGt(pA(BtName::N), pI(0))), rhs: Box::new(pNeq(pAddrToInt(pA(p)), pI(0))) };
+};
+// What an assumed permission to n slots at an address needs
+fn slotsAtVals(p: BtName) -> List<BtVal> ~ {
+    out = [vAssert(pGe(pA(BtName::N), pI(0)))];
+    out.push(vAssert(pNotNullIfSlots(p)));
+    return out;
+};
+// Whether b can be resized to n slots: it is whole, and no slot from n on is filled
+fn resizableVals() -> List<BtVal> ~ {
+    out = isWholeVals(BtName::B);
+    out.push(vAssert(pIndexIn(BtName::J, pA(BtName::N), pCap(pA(BtName::B)), pEq(pFilled(pA(BtName::B), pB(BtName::J)), pBool(false)))));
+    return out;
+};
 fn allEmptyProof(b: BtName) -> BtProof ~ {
     return pIndexIn(BtName::J, pI(0), pCap(pA(b)), pEq(pFilled(pA(b), pB(BtName::J)), pBool(false)));
 };
@@ -635,7 +659,7 @@ fn cAddrFromInt() -> BtContract ~ {
     return BtContract { ins: [], outs: [pEq(pAddrToInt(pA(BtName::Return)), pA(BtName::N))] };
 };
 fn cAddrAlloc() -> BtContract ~ {
-    return BtContract { ins: [vAssert(pGe(pA(BtName::N), pI(0)))], outs: [pSame(pAddrBase(pA(BtName::Return)), pA(BtName::Return)), pEq(pAddrIdx(pA(BtName::Return)), pI(0))] };
+    return BtContract { ins: [vAssert(pGe(pA(BtName::N), pI(0)))], outs: [pNotNullIfSlots(BtName::Return), pSame(pAddrBase(pA(BtName::Return)), pA(BtName::Return)), pEq(pAddrIdx(pA(BtName::Return)), pI(0))] };
 };
 fn cBlockNew() -> BtContract ~ {
     return BtContract { ins: [], outs: newBlockProofs(pA(BtName::P), pA(BtName::N)) };
@@ -763,9 +787,8 @@ fn cAddrFillRaw() -> BtContract ~ {
 };
 fn cAddrResize() -> BtContract ~ {
     ins = [vAssert(pSame(pBase(pA(BtName::B)), pA(BtName::P))), vAssert(pGe(pA(BtName::N), pI(0)))];
-    ins = appendVals(ins, isWholeVals(BtName::B));
-    ins.push(vAssert(pIndexIn(BtName::J, pA(BtName::N), pCap(pA(BtName::B)), pEq(pFilled(pA(BtName::B), pB(BtName::J)), pBool(false)))));
-    return BtContract { ins: ins, outs: [pSame(pAddrBase(pA(BtName::Return)), pA(BtName::Return)), pEq(pAddrIdx(pA(BtName::Return)), pI(0))] };
+    ins = appendVals(ins, resizableVals());
+    return BtContract { ins: ins, outs: [pNotNullIfSlots(BtName::Return), pSame(pAddrBase(pA(BtName::Return)), pA(BtName::Return)), pEq(pAddrIdx(pA(BtName::Return)), pI(0))] };
 };
 fn cBlockResized() -> BtContract ~ {
     gs = [
@@ -779,7 +802,7 @@ fn cBlockResized() -> BtContract ~ {
     outs.push(pForall(BtName::J, clone(gs), pEq(pFilled(pA(BtName::Return), pB(BtName::J)), pFilled(pA(BtName::B), pB(BtName::J)))));
     outs.push(pForall(BtName::J, gs, pEq(pAt(pA(BtName::Return), pB(BtName::J)), pAt(pA(BtName::B), pB(BtName::J)))));
     outs.push(pForall(BtName::J, gs2, pEq(pFilled(pA(BtName::Return), pB(BtName::J)), pBool(false))));
-    return BtContract { ins: [], outs: outs };
+    return BtContract { ins: appendVals(slotsAtVals(BtName::Q), resizableVals()), outs: outs };
 };
 fn cBlockRetire() -> BtContract ~ {
     ins = isWholeVals(BtName::B); ins.push(vAssert(pEq(pCount(pA(BtName::B)), pI(0))));
@@ -885,13 +908,13 @@ fn cBlockFull() -> BtContract ~ {
     return BtContract { ins: [], outs: [pEq(pA(BtName::Return), pI(1073741824))] };
 };
 fn cBlockAssume() -> BtContract ~ {
-    return BtContract { ins: [vAssert(pGe(pA(BtName::N), pI(0)))], outs: newBlockProofs(pA(BtName::P), pA(BtName::N)) };
+    return BtContract { ins: slotsAtVals(BtName::P), outs: newBlockProofs(pA(BtName::P), pA(BtName::N)) };
 };
 fn cBlockAssumeShared() -> BtContract ~ {
     outs = newBlockFacts(pA(BtName::P), pA(BtName::N));
     outs.push(pEq(pCount(pA(BtName::Return)), pA(BtName::N)));
     outs.push(pIndexIn(BtName::J, pI(0), pA(BtName::N), pEq(pFilled(pA(BtName::Return), pB(BtName::J)), pBool(true))));
-    return BtContract { ins: [vAssert(pGe(pA(BtName::N), pI(0)))], outs: outs };
+    return BtContract { ins: slotsAtVals(BtName::P), outs: outs };
 };
 fn cBlockCast() -> BtContract ~ {
     ins = [
