@@ -24,13 +24,14 @@ a check may come after some of the statement has already been lowered.
 Try it from `tersus/` on a copy of [frame_facts.tersus](examples/frame_facts.tersus):
 
 ```sh
-cp examples/frame_facts.tersus work.tersus
-./tersus proof explain work.tersus --at 10:1
+work=$(mktemp -d)/work.tersus
+cp examples/frame_facts.tersus "$work"
+./tersus proof explain "$work" --at 10:1
 ```
 
 The `affirm` about element zero has both a boundary and a check. Now change
-`items.set(2, 99)` to `items.set(0, 99)` in `work.tersus` and run
-`./tersus proof explain work.tersus` without a location. The write overwrote
+`items.set(2, 99)` to `items.set(0, 99)` in the copy and run
+`./tersus proof explain "$work"` without a location. The write overwrote
 `10` with `99`, so the assertion that element zero is unchanged is false.
 For a symbolic write index, the explanation instead names the missing fact:
 the read and write indices must differ. See [Writing Tersus](WRITING_TERSUS.md)

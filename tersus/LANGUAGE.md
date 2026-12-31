@@ -501,7 +501,7 @@ affirm m.next = 5;
 affirm m.value = 1;
 ```
 
-For a list of `Copy` nodes, first build `updated = Node { next: 5, ..get(nodes, i) };`, then call `nodes.set(i, updated);`. The `forall` in the postcondition of `set` says the other elements are unchanged. See [`relinkAt` in structs.tersus](examples/structs.tersus).
+For a list of `Copy` nodes, first build `updated = relink(get(nodes, i), target);`, then call `nodes.set(i, updated);`. The `forall` in the postcondition of `relinkAt` says the other elements are unchanged. See [`relinkAt` in structs.tersus](examples/structs.tersus).
 
 ### Invariants
 
@@ -1134,7 +1134,8 @@ The impl is written for the shape, with `call` taking the receiver the kind says
 
 A closure is an anonymous function written where a value is wanted, which captures the variables of the enclosing function that its body uses:
 
-```tersus test:check-pass
+```tersus test:run-eq
+// stdout: (15, (true, false))
 fn apply<F: Fn(&self, x: Byte) -> Int>(f: &F, x: Byte) -> Int { return f(x); };
 fn twice<F: Fn(&mut self) -> Bool>(f: &mut F) -> (Bool, Bool) {
     a = f();
@@ -1182,7 +1183,7 @@ fn find<T, F: Fn(&self, &T) -> Bool>(xs: &List<T>, f: &F) -> Int [{ }] [{ affirm
 fn sortBy<T: Clone, F: Fn(&self, &T, &T) -> Bool>(xs: &List<T>, less: &F) -> List<T> [{ }] [{ affirm size(return) = size(xs); }];
 ```
 
-What a caller can prove is said without calling the closure (a contract may not call one): `map` keeps the size, `filter` keeps at most the size, `find` gives the index of the first element that passes or -1, and `sortBy` (a stable bottom-up merge sort by the `less` closure, taking `&T, &T`) keeps the size. The array forms are named for the array, since a function name is defined once, and borrow elements by `&T` in the same way: `mapArray` and `sortArrayBy` give an `Array<U, n>` and an `Array<T, n>` of the same size, `filterArray` gives a `List<T>`, and `foldArray`, `anyArray`, `allArray` and `findArray` are the array forms of the rest, with the same contracts. See [higher_order.tersus](examples/higher_order.tersus).
+The contracts describe results without calling the closure. `map` and `sortBy` preserve the size, and `filter` cannot increase it. `sortBy` uses a stable bottom-up merge sort with a `less` closure taking `&T, &T`. At runtime `find` and `findArray` return the first matching index or `-1`. Their contracts promise only `return >= -1` and `return < size(xs)`. A caller cannot prove firstness from those bounds. The array forms are named for the array, since a function name is defined once, and borrow elements by `&T` in the same way: `mapArray` and `sortArrayBy` give an `Array<U, n>` and an `Array<T, n>` of the same size, `filterArray` gives a `List<T>`, and `foldArray`, `anyArray`, `allArray` and `findArray` are the array forms of the rest, with the same contracts. See [higher_order.tersus](examples/higher_order.tersus).
 
 `HashMap` and `HashSet` have the same three as free functions in their libraries, in bucket order as `entries()` and `elements()` are: `hashMapForEach(map, f)` and `hashSetForEach(set, f)` take an `Fn(&mut self, &K, &V) -> Int` (for a set, `Fn(&mut self, &K) -> Int`) through `&mut`, call it on every entry or key and give the count; a read-only closure is given as one too. `hashMapFold(map, init, f)` and `hashSetFold(set, init, f)` take an `Fn(&self, A, &K, &V) -> A` (for a set, `Fn(&self, A, &K) -> A`) and give the fold of it from the initial value. `hashMapRetainIf(map, f)` and `hashSetRetainIf(set, f)` take an `Fn(&self, &K, &V) -> Bool` (for a set, `Fn(&self, &K) -> Bool`), take the map or set by value and give a new one of what passes; they promise no count, as `entries()` promises nothing of what a scan finds. Updating closures bound to a variable (`f = fn(&mut self, k: &K, v: &V) -> Int { ... }; hashMapForEach(&m, &mut f);`) work through the validator as well as read-only closures.
 
@@ -1312,7 +1313,7 @@ The invariant supplies the lower bound on `i`. The left test supplies the upper 
 
 Both tests of `&&` hold on entry to the true branch. A true `||` can have different explanations. At a join, rely only on facts common to both paths: `a > 0 || b > 0` doesn't establish which number is positive. A loop invariant must hold whichever path led back to the header.
 
-In contracts, invariants and program proofs, `affirm a > 0 && b > 0;` states two obligations, just like `affirm a > 0; affirm b > 0;`. Don't use `||` or prefix `!` as proof connectives. Split the cases with `if` instead.
+In contracts, invariants and program proofs, `affirm a > 0 && b > 0;` states two obligations, just like `affirm a > 0; affirm b > 0;`. Use `!` to negate a Boolean proof term, as in `affirm !(x = 5);`. A proof cannot use `||`. Use [implication](#forall) (`guard => claim`) to state a conditional guarantee, or split the cases with `if` in the body.
 
 ## Builtins
 
@@ -1674,7 +1675,7 @@ The validator proposes facts from the state on entry, then tests which ones surv
 - **Offsets and sums.** In `slice` in [packet_parser.tersus](examples/packet_parser.tersus), `i` starts at `lo` and `out` starts empty. One push per step preserves `i = size(out) + lo`. Transferring one unit from `i` to `s` can preserve `s + i = n` or `s + i = n + 5` (see `countOut` in [linear.tersus](examples/linear.tersus)).
 - **Comparisons.** The validator tries `=`, `<=` and `>=` against unchanged variables the loop reads, values related by an earlier copy and a list's entry length. For example, `i <= n` holds initially when `i` is zero and `n` is a length. Updating a clone with `set` preserves `size(out) = size(a)`.
 
-Inference is bounded. The validator searches nearby facts at the largest check budget (see [README](README.md)), not the entire function. A value with too many facts may be kept without exploring those facts. It tries at most eight numeric or length terms, twelve comparison variables and thirty-two candidates. For a body without a `return`, it removes unpreserved candidates and retries for up to four rounds. With a `return`, it can drop one failed candidate at a time, up to twelve. A retained fact must hold on entry and on every backedge, just like an explicit invariant. It need not hold at a `break`.
+Inference is bounded. The validator searches nearby facts at the largest check budget (see [README](README.md)), not the entire function. A value with too many facts may be kept without exploring those facts. It considers a bounded set of candidate invariants, removes candidates that the body fails to preserve and retries. State the invariant explicitly if inference misses a fact you need. A retained fact must hold on entry and on every backedge, just like an explicit invariant. It need not hold at a `break`.
 
 List **elements** are not candidates. State the element fact and the bound that makes its index valid. A `get` in an invariant is a proof term, not a runtime bounds check. Whether the validator carries a fact across a `push`, traces a later read back through it or splits a goal at the write, the old index must be in the old list. For example, `encode` in [packet_parser.tersus](examples/packet_parser.tersus) keeps `size(out) = i + 2` and `get(out, 1) = size(payload)` while appending the payload.
 
@@ -1832,7 +1833,7 @@ fn settleTwice(n: Int) -> Int ~ {
 };
 ```
 
-Place the termination clause after the loop invariant or function contracts, before the body. A `while` needs a clause, as does a self-recursive function. A `for` supplies its own. Unreachable calls don't count: a path requiring both `n > 0` and `n < 0` cannot call a diverging function at runtime. `shrinks` is an ordinary name outside its clause.
+Place the termination clause after the loop invariant or function contracts, before the body. A `while` needs a clause, as does a self-recursive function. A `for` supplies its own. Unreachable calls don't count: a path requiring both `n > 0` and `n < 0` cannot call a diverging function at runtime. `shrinks` is a reserved keyword.
 
 For [mutual recursion](examples/mutual_recursion.tersus), each call within the cycle must decrease the callee's measure relative to the caller's. All members must use the same kind of measure (integer or structural), or all declare `~`. The check includes calls through other names. A local function may call its enclosing function only if both declare `~`. A proof in a contract can't call its own function or a member of its recursive cycle.
 
@@ -1857,7 +1858,7 @@ return larger(4, 5);
 By contrast, a function that unconditionally adds one can't return an `Int` for every `Int` input. At `9223372036854775807` there is no representable successor:
 
 ```tersus test:proof-fail
-// error: in add1, block 0, step 2
+// error: an obligation could not be proved by the Tersus validator (in add1,
 fn add1(i: Int) -> Int {
     return i + 1;
 };
@@ -1947,7 +1948,7 @@ return (x, xs, ys);
 
 #### References
 
-A *place* is a variable, a field, an indexed element or a place reached through another reference. `&place` makes a shared reference (`&T`); `&mut place` makes an exclusive update reference (`&mut T`). Read the target with `*r`. A reference can be a local, a parameter, a field of a struct or enum variant, a list or array element, a boxed value or a result with a `from` bound. The borrow follows it wherever it's held.
+A *place* is a variable, a field, an indexed element or a place reached through another reference. `&place` makes a shared reference (`&T`); `&mut place` makes an exclusive update reference (`&mut T`). Read the target with `*r`. A reference can be a local, a parameter, a field of a struct or enum variant, a list element, a boxed value or a result with a `from` bound. An array may hold a struct containing a reference but cannot have `&T` or `&mut T` as its element type. The borrow follows the reference wherever it's held.
 
 ```tersus test:check-pass
 xs = [1, 2, 3];
@@ -2083,7 +2084,7 @@ return (p.x, q.y);
 **Views and owned elements.** Reading a field, `get(rows, i)`, `first`, `last`, a `Box` payload, a `match` subject or a `for` source needn't take ownership. `row = get(rows, i);` can name a non-`Copy` view for later reads. You can't move the element out of a list that still holds it, or a field out of a lent owner. Use `clone(get(rows, i))` or `clone(p.name)` to get an owned value.
 
 - A direct clone of a place lends it to `Clone` without first cloning its owner or making an extra clone of the selected part. Each custom `Clone` on that path runs once, including in a derived implementation. Index expressions run left to right before borrowing the element. If an index expression changes the collection, selection uses the updated collection. A variant field still needs proof of its tag. A user-defined function called `get` is a call, not an indexed place: its result is evaluated before cloning.
-- A terminal Box field can be lent as a handle. For a non-array payload with a lent `Clone` implementation, `clone(Box::unbox(place))` borrows the pointee of a stable Box place through `&*place`. It doesn't first clone or consume the Box. Recursive derived and library Box clones visit each child once. Sized boxed arrays retain whole-array materialization because native storage represents their elements as a list, not an inline array in a Box slot. Other Box traversals and named intermediate views follow the ordinary materialization rules. Incidental native copies aren't additional logical clones; two explicit calls still request two clones. For a shared reference, `clone(r)` copies the reference and `clone(*r)` clones its target.
+- A terminal Box field can be lent as a handle. For a non-array payload with a lent `Clone` implementation, `clone(Box::unbox(place))` borrows the pointee of a stable Box place through `&*place`. It doesn't first clone or consume the Box. Recursive derived and library Box clones visit each child once. A `Box<Array<T, N>>` holds the whole array in one slot. A `BoxSlice<T>` uses list storage instead. Other Box traversals and named intermediate views follow the ordinary materialization rules. Incidental native copies aren't additional logical clones; two explicit calls still request two clones. For a shared reference, `clone(r)` copies the reference and `clone(*r)` clones its target.
 - **Struct updates.** `P { n: 5, ..clone(p) }` clones only the omitted fields. Those fields must implement `Clone`, not necessarily `P`. Without `clone`, the omitted fields are taken from the base by value.
 - **`array(n, x)`** requires `x`'s type to be `Copy` (making `n` bitwise copies of `x`). **`Array::filled(n, x)`** (inline `Array<T, n>`) and **`BoxSlice::filled(n, x)`** (heap `BoxSlice<T>`) are standard-library constructors for any `T: Clone`, calling `x.clone()` `n` times and moving `x` in.
 - **Type parameters.** Cloning a generic `T` requires `T: Clone` or `T: Copy`. A function such as `fn twice<T: Clone>(x: T) -> List<T>` uses the actual type's implementation when specialized. A call with a non-`Clone` type is rejected. `array(n, x)` needs `T: Copy`, whereas `Array::filled` and `BoxSlice::filled` need `T: Clone`. In [storage.tersus](lib/std/core/storage.tersus), operations that clone elements (`listGet`, `listFirst`, `listLast`, `listSliceCopy`, `listExtend`) declare the bound explicitly. These are distinct from reading a view.
@@ -2501,7 +2502,8 @@ See [examples/arrays.tersus](examples/arrays.tersus) for a grid and a dot produc
 
 Fixed-size arrays always require a size (`Array<T, N>`); unsized `Array<T>` and `Array<T, ?>` are not part of the language. For a fixed-length heap-allocated buffer whose length is decided at runtime, use `BoxSlice<T>` (in `std::slice` and re-exported in the prelude):
 
-```tersus test:check-pass
+```tersus test:run-eq
+// stdout: (4, 0)
 fn countZeros(a: &BoxSlice<Int>) -> Int {
     count = 0;
     i = 0;
@@ -2722,7 +2724,8 @@ Use `entryRef(n)` or `elementRef(n)` to inspect one entry or key without cloning
 
 `Thread<'a, T>` (usually written `Thread<T>`, eliding the leading lifetime to `'_`) runs a closure and gives its result when joined. It is re-exported by the prelude from [std::thread](lib/std/thread/thread.tersus). Here the loop proves a bound on each partial sum. The invariant on `Partial` makes that bound available even after `join`, so the final addition is checked too:
 
-```tersus test:check-pass
+```tersus test:run-eq
+// stdout: 499500
 struct Partial { value: Int } invariant [{ affirm value >= 0; affirm value <= 1000000; }];
 
 fn sumRange(lo: Int, hi: Int) -> Partial
@@ -2822,7 +2825,7 @@ return x.toInt() + h.kind.toInt();                // 12
 - **Checked arithmetic with compile-time no-overflow proofs**: All 12 integer types support checked `+`, `-`, `*`, `/`, `%`, and unary `-` (`-x` desugars to `0 - x`) with bidirectional unsuffixed literal coercion. Across all 12 integer types (`I8`..`I128`, `ISize`, `U8`..`U128`, `USize`, including `I64` / `Int`), the validator proves at compile time that the mathematical result lies in `[MIN(T), MAX(T)]` (plus `divisor != 0` and signed `!(a = MIN && b = -1)`), so ordinary arithmetic needs no runtime overflow trap. A loop over valid indexes can still fail validation if an accumulated sum is unbounded. Inside proof contexts (`affirm`, `define`, `rewrite`, `invariant`, `shrinks`), ordinary arithmetic is mathematical: intermediate proof expressions need not fit the runtime type.
 - **Wrapping, saturating, bitwise, and compound-assignment operators**: All 12 integer types support Zig-style wrapping (`+%`, `-%`, `*%`, unary `-%`), saturating (`+|`, `-|`, `*|`), and bitwise (`&`, `|`, `^`, unary `!` overloaded with `Bool` logical NOT, `<<`, `>>` — arithmetic right shift on signed types and logical right shift on unsigned types) operators with bidirectional contextual literal coercion. Precedence (lowest to highest): `||` < `&&` < `= != < <= > >= is` < `|` < `^` < `&` < `<< >>` < `+ - +% -% +| -|` < `* / % *% *|` < unary `! -% & &mut *`. Compound assignment (`+=`, `-=`, `*=`, `/=`, `%=`, `+%=`, `-%=`, `*%=`, `+|=`, `-|=`, `*|=`, `&=`, `|=`, `^=`, `<<=`, `>>=`) works on variables, `&mut` derefs, direct struct fields, and tuple parts. Both `<<`/`<<=` and `>>`/`>>=` combine adjacent zero-whitespace `<`/`>` tokens in the parser so nested generics (`List<List<I32>>`) and nested projections (`<<X as Outer>::Mid as Inner>::Leaf`) never collide.
 - **Shift-count proofs and bit-manipulation methods**: Shifts (`<<`, `>>`, `intrinsic::shl`, `intrinsic::lshr`, `intrinsic::shr`) require the validator to prove `0 <= shift < width(T)` where `width(T)` is the bit width of the left operand (`8`, `16`, `32`, `64`, or `128`). All 12 integer types also provide `minValue`, `maxValue`, `leadingZeros`, `trailingZeros`, `countOnes`, `swapBytes`, `rotateLeft`, and `rotateRight` in `std::word` (backed by native LLVM intrinsics with zero libcalls), plus range-checked `intrinsic::cast*` and equal-width `intrinsic::bitCast*`.
-- **Freestanding OS intrinsics (`std::sys`)**: Effectful freestanding kernel/memory intrinsics (`intrinsic::syscall0`..`syscall6`, `runtimeState`, `rawLoadInt`, `rawStoreInt`, `rawLoadByte`, `rawStoreByte`, refused in proofs) back `std::sys` (`lib/std/sys/{mem,linux,console,alloc,io,sha256,runtime}.tersus`). On Linux x86-64, `--freestanding` and `--freestanding-checked` link executables statically with `-nostdlib -static` and zero libc/libgcc/CRT dependencies (including pure-Tersus 128-bit division/remainder).
+- **Freestanding OS intrinsics (`std::sys`)**: Effectful freestanding kernel/memory intrinsics (`intrinsic::syscall0`..`syscall6`, `runtimeState`, `rawLoadInt`, `rawStoreInt`, `rawLoadByte`, `rawStoreByte`, refused in proofs) back `std::sys` (`lib/std/sys/{mem,linux,console,alloc,io,sha256,runtime}.tersus`). On Linux x86-64, programs without foreign calls are freestanding by default. Both the default and `--freestanding-checked` builds of these programs link statically with `-nostdlib -static` and have no libc/libgcc/CRT dependencies (including pure-Tersus 128-bit division/remainder).
 - **The validator knows the exact range of each integer type** (`[MIN(T), MAX(T)]` using arbitrary-precision `ValInt`) wherever it comes from (a parameter, a field, an element, or a result), so, for example, converting an `I32` to `Int` gives a value below 2147483648 without an extra input contract.
 - **Natively**, every integer type uses its native LLVM width (`i8`, `i16`, `i32`, `i64`, `i128`) in registers and memory (see Layout).
 

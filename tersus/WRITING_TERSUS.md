@@ -74,7 +74,7 @@ When updating an existing list, you may need a second `forall`. In [update_list.
 
 ## When a proof fails
 
-Save the program as `work.tersus`. Start with `./tersus check work.tersus`. For a validation refusal, run `./tersus proof explain work.tersus`. Read the first failed goal before changing code.
+For a scratch example, use a temporary directory outside the checkout. Start with `./tersus check /tmp/work.tersus`. For a validation refusal, run `./tersus proof explain /tmp/work.tersus`. Read the first failed goal before changing code.
 
 | Symptom | What to check |
 | --- | --- |
@@ -88,6 +88,6 @@ Keep the original claim. Don't add `assume`, `axiom`, a narrower input contract,
 
 ## Check the result
 
-Run `./tersus check work.tersus` again at the ordinary budget. A successful probe on one path or a deep proof is not a verdict on the file. Compare `./tersus assumptions work.tersus` before and after a proof change. It reports user trust points, not those in the installed standard library.
+Run `./tersus check /tmp/work.tersus` again at the ordinary budget. A successful probe on one path or a deep proof is not a verdict on the file. Compare `./tersus assumptions /tmp/work.tersus` before and after a proof change. It reports user trust points, not those in the installed standard library.
 
-Run `./tersus test work.tersus` for [in-file tests](LANGUAGE.md#tests-in-source-files). Ordinary `check` skips their bodies. Use `proof test` for arbitrary inputs, `reject test` to show a specific bad claim fails at the intended stage, and `test` for behavior at runtime. [counter.tersus](tests/unit/counter.tersus) shows all three.
+Run `./tersus test /tmp/work.tersus` for [in-file tests](LANGUAGE.md#tests-in-source-files). Ordinary `check` skips their bodies. Use `proof test` for arbitrary inputs, `reject test` to show a specific bad claim fails at the intended stage, and `test` for behavior at runtime. [counter.tersus](tests/unit/counter.tersus) shows all three.
