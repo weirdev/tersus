@@ -130,6 +130,8 @@ class ManifestTest(unittest.TestCase):
         proof_helper = buckets['integration-proof-helper']
         self.assertEqual([s.name for s in proof_helper.lanes[0].suites], [
             'validation_sites', 'proofedit_overlay', 'parser_unicode:checked', 'formatter_cli', 'check_format',
+            'unit', 'test_ir_coverage', 'test_mutations', 'mutation_baselines',
+            'differential_backends', 'differential_codec',
         ])
         self.assertEqual([s.name for s in proof_helper.lanes[1].suites], [
             'proof_entry_provenance', 'proof_helper', 'elf_audit_test:checked',
@@ -156,11 +158,9 @@ class ManifestTest(unittest.TestCase):
             'env', 'TERSUS_THINLTO_JOBS=2', 'python3', 'tests/integration/native_build_options.py', './tersus',
         ])
         self.assertEqual([[s.name for s in lane.suites] for lane in runtime_a.lanes], [
-            ['worker_pack_origins:checked', 'raw-task-source',
-             'test_supervisor', 'differential_backends', 'differential_codec'],
-            ['cache_and_seed_refusal:checked', 'failure_stages', 'unit', 'test_reports', 'test_schedule:checked',
-             'test_weights', 'test_integration_worker', 'test_ir_coverage', 'test_mutations',
-             'mutation_baselines', 'layout_offsets_step1'],
+            ['worker_pack_origins:checked', 'raw-task-source', 'test_supervisor'],
+            ['cache_and_seed_refusal:checked', 'failure_stages', 'test_reports', 'test_schedule:checked',
+             'test_weights', 'test_integration_worker', 'layout_offsets_step1'],
         ])
         self.assertEqual(runtime_a.lanes[0].suites[1].argv[1:], ['scripts/update_raw_task_source.py', '--check'])
         self.assertEqual([s.name for s in runtime_b.lanes[0].suites[-2:]],
@@ -256,14 +256,14 @@ class ManifestTest(unittest.TestCase):
         compiler = '/tmp/alternate compiler'
         names = ['unit', 'test_ir_coverage', 'test_mutations', 'mutation_baselines',
                  'differential_backends', 'differential_codec']
-        bucket, = runner.select(runner.manifest(compiler), 'integration-runtime-a', names)
+        bucket, = runner.select(runner.manifest(compiler), 'integration-proof-helper', names)
         self.assertEqual([s.argv for lane in bucket.lanes for s in lane.suites], [
-            ['python3', '-B', 'scripts/testing/differential.py', compiler, '--suite', 'backends'],
-            ['python3', '-B', 'scripts/testing/differential.py', compiler, '--suite', 'codec'],
             ['env', 'TERSUS_INTEGRATION_WORKER_ACTIVE=1', compiler, '--freestanding-checked', 'test', '--unit'],
             ['env', f'TERSUS_BIN={compiler}', 'python3', '-B', 'scripts/testing/test_ir_coverage.py'],
             ['python3', '-B', 'scripts/testing/test_mutations.py'],
             ['python3', '-B', 'scripts/testing/mutations.py', '--compiler', compiler, '--baseline', 'cli_flags'],
+            ['python3', '-B', 'scripts/testing/differential.py', compiler, '--suite', 'backends'],
+            ['python3', '-B', 'scripts/testing/differential.py', compiler, '--suite', 'codec'],
         ])
 
     def test_checked_and_fast_variants(self):
