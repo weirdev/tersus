@@ -3,6 +3,7 @@ import std::sync::parallel { parallel };
 
 import data::codec::codec { Token, pushIntDigits, isRegionParamName, regionParamBase };
 import data::defs::defs {
+    DefEntry,
     DefKind,
     defBaseDef,
     defCoroDoneVariantName,
@@ -10,7 +11,9 @@ import data::defs::defs {
     defIsCoroSpec,
     defIsCoroState,
     defIsCoroType,
-    defTableHasCoroTypes
+    defFnIndexMap,
+    defTableHasCoroTypes,
+    defTypeIndexMap
 };
 import data::meta::meta { FnKind, LocalKind };
 import data::prof::prof { profIsEnabled, profWorkerStart, profJoinedStart, profEnd };
@@ -48,7 +51,6 @@ import mir::instances::complete { completeInstances };
 import mir::instances::names { instanceNameAt, renderCopyType };
 import mir::mono::functions { monoGeneric, monoRealSizeCountHeader, monoSection, monoSectionCount };
 import mir::mono::mono { monomorphizeForMoves };
-import mir::mono::tokens { stripLifetimeFromName };
 import mir::mono::types { monoSymbolic };
 import mir::moves::base {
     CaptureTransferIssue,
@@ -59,7 +61,6 @@ import mir::moves::base {
     MoveCache,
     buildMoveProgram,
     buildMoveCache,
-    baseNameOfStr,
     ownerOf,
     ownsHeap,
     holdsDrop,
@@ -1085,21 +1086,25 @@ fn checkConcreteBoxPacks(program: &FullProgram, original: &HashSet<String>, symb
 };
 struct PolyGhostRecheck {
     pub setA: HashSet<String>,
-    pub setBNames: HashSet<String>,
-    pub setBDefIds: HashSet<Int>,
     pub setBBaseDefs: HashSet<Int>,
-    pub ghostFns: HashSet<String>
+    pub ghostFns: HashSet<String>,
+    pub error: String
 };
 fn emptyPolyGhostRecheck() -> PolyGhostRecheck ~ {
-    return PolyGhostRecheck {
-        setA: HashSet::new(),
-        setBNames: HashSet::new(),
-        setBDefIds: HashSet::new(),
-        setBBaseDefs: HashSet::new(),
-        ghostFns: HashSet::new()
-    };
+    return PolyGhostRecheck { setA: HashSet::new(), setBBaseDefs: HashSet::new(), ghostFns: HashSet::new(), error: String::new() };
 };
-fn fnUsesPolyGhostStruct(f: &FullFunction, polyGhostBases: &HashSet<String>, requireInstantiated: Bool) -> Bool ~ {
+fn typeBaseDef(defs: &List<DefEntry>, typeIdx: &HashMap<String, Int>, name: &String) -> Int ~ {
+    return defBaseDef(defs, HashMap::lookup(typeIdx, name, 0 - 1));
+};
+// A function row need not carry its definition id (`fnmeta ... def N`); its name then names it in the def table,
+// as MirMono's registerMonoFnDef finds the base of each specialization.
+fn functionBaseDef(defs: &List<DefEntry>, fnIdx: &HashMap<String, Int>, f: &FullFunction) -> Int ~ {
+    if f.defId >= 0 { return defBaseDef(defs, f.defId); };
+    name = textAt(&f.header, 1);
+    return defBaseDef(defs, HashMap::lookup(fnIdx, &name, 0 - 1));
+};
+// An unregistered named type counts as a use, so the recheck runs rather than being skipped.
+fn fnUsesPolyGhostStruct(f: &FullFunction, polyGhostDefs: &HashSet<Int>, defs: &List<DefEntry>, typeIdx: &HashMap<String, Int>, requireInstantiated: Bool) -> Bool ~ {
     for li in 0..size(&f.locals) {
         locToks = &(*(&get(f.locals, li))).tokens;
         n = size(locToks);
@@ -1107,37 +1112,12 @@ fn fnUsesPolyGhostStruct(f: &FullFunction, polyGhostBases: &HashSet<String>, req
         if start < n {
             for i in start..n {
                 if i +| 1 < n && wordIs(locToks, i, "named") {
-                    nm = textStrAt(locToks, i +| 1);
-                    base = baseNameOfStr(nm);
-                    if polyGhostBases.contains(&base) {
-                        if !requireInstantiated || nm.contains("<") || (i +| 2 < n && numberAt(locToks, i +| 2) > 0) {
+                    nm = textAt(locToks, i +| 1);
+                    id = HashMap::lookup(typeIdx, &nm, 0 - 1);
+                    base = defBaseDef(defs, id);
+                    if base < 0 || polyGhostDefs.contains(&base) {
+                        if !requireInstantiated || base < 0 || id != base || (i +| 2 < n && numberAt(locToks, i +| 2) > 0) {
                             return true;
-                        };
-                    };
-                };
-            };
-        };
-    };
-    for bi in 0..size(&f.blocks) {
-        blk = &get(f.blocks, bi);
-        for ri in 0..size(&(*blk).lines) {
-            row = &get((*blk).lines, ri);
-            if wordIs(row, 0, "assign") && size(row) > 3 && wordIs(row, 2, "makedata") {
-                md = textStrAt(row, 3);
-                base = baseNameOfStr(md);
-                if polyGhostBases.contains(&base) && (!requireInstantiated || md.contains("<")) {
-                    return true;
-                };
-            } else if wordIs(row, 0, "assignref") {
-                rn = size(row);
-                if rn > 3 {
-                    for j in 3..rn {
-                        if j +| 1 < rn && wordIs(row, j, "makedata") {
-                            md = textStrAt(row, j +| 1);
-                            base = baseNameOfStr(md);
-                            if polyGhostBases.contains(&base) && (!requireInstantiated || md.contains("<")) {
-                                return true;
-                            };
                         };
                     };
                 };
@@ -1197,30 +1177,74 @@ fn genericGhostHasPolyField(tokens: &List<Token>, gCount: Int) -> Bool ~ {
     };
     return false;
 };
+// Generic types reaching a polymorphic ghost struct through their fields, by base definition.
+fn closePolyGhostDefs(program: &FullProgram, typeIdx: &HashMap<String, Int>, seeds: HashSet<Int>) -> HashSet<Int> ~ {
+    let users: HashMap<Int, List<Int>> = HashMap::new();
+    for gi in 0..size(&program.generics) {
+        g = &get(program.generics, gi);
+        gid = if (*g).defId >= 0 { (*g).defId } else { HashMap::lookup(typeIdx, &(*g).name, 0 - 1) };
+        gBase = defBaseDef(&program.defs, gid);
+        if gBase >= 0 {
+            toks = &(*g).tokens;
+            for ti in 0..size(toks) {
+                if ti +| 1 < size(toks) && wordIs(toks, ti, "named") {
+                    fieldName = textAt(toks, ti +| 1);
+                    fieldBase = typeBaseDef(&program.defs, typeIdx, &fieldName);
+                    if fieldBase >= 0 && fieldBase != gBase {
+                        ui = users.lookupIndex(&fieldBase);
+                        if ui < 0 { users.insert(fieldBase, [gBase]); } else { users.valueMutAt(ui).push(gBase); };
+                    };
+                };
+            };
+        };
+    };
+    closed = seeds;
+    work = closed.elements();
+    wi = 0;
+    while wi < size(&work) [{ affirm wi >= 0; }] ~ {
+        cur = get(&work, wi);
+        wi = wi + 1;
+        ui = users.lookupIndex(&cur);
+        if ui >= 0 {
+            for u in users.valueRefAt(ui) {
+                if closed.insert(u) { work.push(u); };
+            };
+        };
+    };
+    return closed;
+};
 fn scanPolyGhostRecheck(program: &FullProgram) -> PolyGhostRecheck ~ {
     if size(&program.generics) = 0 { return emptyPolyGhostRecheck(); };
-    let ghostStructDefs: HashSet<String> = HashSet::new();
-    let coroSpecNames: HashSet<String> = HashSet::new();
+    typeIdx = defTypeIndexMap(&program.defs);
+    let ghostStructDefs: HashSet<Int> = HashSet::new();
+    let coroSpecDefs: HashSet<Int> = HashSet::new();
     for di in 0..size(&program.defs) {
         d = &get(program.defs, di);
         if (*d).isGhost && ((*d).kind = DefKind::Struct || (*d).kind = DefKind::Enum) {
-            if defIsCoroSpec(&program.defs, di) { coroSpecNames.insertBorrowed(&(*d).canonicalName); }
-            else { ghostStructDefs.insertBorrowed(&(*d).canonicalName); };
+            if defIsCoroSpec(&program.defs, di) { coroSpecDefs.insert(defBaseDef(&program.defs, di)); }
+            else { ghostStructDefs.insert(defBaseDef(&program.defs, di)); };
         };
     };
     for gti in 0..size(&program.ghostTypes) {
         gt = &get(program.ghostTypes, gti);
-        if !defIsCoroSpec(&program.defs, (*gt).defId) && !coroSpecNames.contains(&(*gt).name) {
-            ghostStructDefs.insertBorrowed(&(*gt).name);
+        gtId = if (*gt).defId >= 0 { (*gt).defId } else { HashMap::lookup(&typeIdx, &(*gt).name, 0 - 1) };
+        gtBase = defBaseDef(&program.defs, gtId);
+        if gtBase < 0 {
+            failed = emptyPolyGhostRecheck();
+            failed.error = "ghost type has no definition: ".concatString(&(*gt).name);
+            return failed;
         };
+        if !defIsCoroSpec(&program.defs, gtId) && !coroSpecDefs.contains(&gtBase) { ghostStructDefs.insert(gtBase); };
     };
     if ghostStructDefs.size() = 0 { return emptyPolyGhostRecheck(); };
     linearSet = trailerNameSet(&program.trailer, 1);
-    let polyGhostBases: HashSet<String> = HashSet::new();
+    let polyGhostSeeds: HashSet<Int> = HashSet::new();
     for gi in 0..size(&program.generics) {
         g = &get(program.generics, gi);
+        gid = if (*g).defId >= 0 { (*g).defId } else { HashMap::lookup(&typeIdx, &(*g).name, 0 - 1) };
+        gBase = defBaseDef(&program.defs, gid);
         if (wordIs(&(*g).tokens, 0, "generic") || wordIs(&(*g).tokens, 0, "genericstruct") || wordIs(&(*g).tokens, 0, "genericenum"))
-            && ghostStructDefs.contains(&(*g).name)
+            && gBase >= 0 && ghostStructDefs.contains(&gBase)
             && !linearSet.contains(&(*g).name) {
             gCount = numberAt(&(*g).tokens, 2);
             if gCount > 0 {
@@ -1229,17 +1253,17 @@ fn scanPolyGhostRecheck(program: &FullProgram) -> PolyGhostRecheck ~ {
                     if wordIs(&(*g).tokens, 4 +| (2 *| j), "type") { hasTypeParam = true; };
                 };
                 if hasTypeParam && genericGhostHasPolyField(&(*g).tokens, gCount) {
-                    polyGhostBases.insert(clone((*g).name));
+                    polyGhostSeeds.insert(gBase);
                 };
             };
         };
     };
-    if polyGhostBases.size() = 0 { return emptyPolyGhostRecheck(); };
+    if polyGhostSeeds.size() = 0 { return emptyPolyGhostRecheck(); };
+    polyGhostDefs = closePolyGhostDefs(program, &typeIdx, polyGhostSeeds);
     let ghostFns: HashSet<String> = HashSet::new();
     for gf in &program.ghostFns { ghostFns.insert(clone(gf.name)); };
+    fnIdx = defFnIndexMap(&program.defs);
     let setA: HashSet<String> = HashSet::new();
-    let setBNames: HashSet<String> = HashSet::new();
-    let setBDefIds: HashSet<Int> = HashSet::new();
     let setBBaseDefs: HashSet<Int> = HashSet::new();
     for fi in 0..size(&program.functions) {
         f = &get(program.functions, fi);
@@ -1247,70 +1271,39 @@ fn scanPolyGhostRecheck(program: &FullProgram) -> PolyGhostRecheck ~ {
         isStub = (*f).meta.kind = FnKind::TraitStub || (*f).meta.kind = FnKind::ExternFn || size(&(*f).blocks) = 0;
         if !ghostFns.contains(&fname) && !isStub {
             if monoGeneric(f) {
-                if fnUsesPolyGhostStruct(f, &polyGhostBases, false) {
-                    fnameOwned = fname.toString();
-                    strippedFname = stripLifetimeFromName(&fnameOwned);
-                    setBNames.insert(fnameOwned);
-                    setBNames.insert(strippedFname);
-                    if (*f).defId >= 0 {
-                        setBDefIds.insert((*f).defId);
-                        if !(*f).meta.isCopy && (*f).defId < size(&program.defs) {
-                            setBBaseDefs.insert(defBaseDef(&program.defs, (*f).defId));
-                        };
+                if fnUsesPolyGhostStruct(f, &polyGhostDefs, &program.defs, &typeIdx, false) {
+                    fBase = functionBaseDef(&program.defs, &fnIdx, f);
+                    if fBase < 0 {
+                        failed = emptyPolyGhostRecheck();
+                        failed.error = "generic function using a polymorphic ghost struct has no definition: ".concat(fname);
+                        return failed;
                     };
+                    setBBaseDefs.insert(fBase);
                 };
             } else if (*f).meta.isCopy {
-                if fnUsesPolyGhostStruct(f, &polyGhostBases, true) {
+                if fnUsesPolyGhostStruct(f, &polyGhostDefs, &program.defs, &typeIdx, true) {
                     setA.insert(fname.toString());
                 };
             };
         };
     };
-    return PolyGhostRecheck {
-        setA: setA,
-        setBNames: setBNames,
-        setBDefIds: setBDefIds,
-        setBBaseDefs: setBBaseDefs,
-        ghostFns: ghostFns
-    };
+    return PolyGhostRecheck { setA: setA, setBBaseDefs: setBBaseDefs, ghostFns: ghostFns, error: String::new() };
 };
-fn stripTrailingMonoArgs<'a>(s: Str<'a>) -> Str<'a> from s ~ {
-    n = s.bytes.len;
-    if n < 3 || s.get(n - 1) != toByte(62) { return s; };
-    depth = 0;
-    i = n - 1;
-    while i >= 0 [{ affirm i >= 0 - 1; affirm i < n; }] shrinks i + 1 {
-        b = s.get(i);
-        if b = toByte(62) {
-            if !(i > 0 && s.get(i - 1) = toByte(45)) { depth = depth +| 1; };
-        } else if b = toByte(60) {
-            depth = depth -| 1;
-            if depth = 0 {
-                if i > 0 { return s.sub(0, i); };
-                return s;
-            };
-        };
-        i = i - 1;
-    };
-    return s;
-};
-fn collectPolyGhostMonoTargets(monoProg: &FullProgram, scan: &PolyGhostRecheck) -> HashSet<String> ~ {
+// Instances inherit the base definition of the generic they specialize.
+fn collectPolyGhostMonoTargets(monoProg: &FullProgram, scan: &PolyGhostRecheck) -> Result<HashSet<String>, String> ~ {
     let out: HashSet<String> = HashSet::new();
+    fnIdx = defFnIndexMap(&monoProg.defs);
     for fi in 0..size(&monoProg.functions) {
         mf = &get(monoProg.functions, fi);
         mfName = textStrAt(&(*mf).header, 1);
         isStub = (*mf).meta.kind = FnKind::TraitStub || (*mf).meta.kind = FnKind::ExternFn || size(&(*mf).blocks) = 0;
         if !scan.ghostFns.contains(&mfName) && !isStub && !monoGeneric(mf) {
-            stem = stripTrailingMonoArgs(mfName);
-            matched = scan.setBNames.contains(&mfName) || scan.setBNames.contains(&stem);
-            if !matched && (*mf).defId >= 0 && (*mf).defId < size(&monoProg.defs) {
-                bdef = defBaseDef(&monoProg.defs, (*mf).defId);
-                matched = scan.setBDefIds.contains(&(*mf).defId) || scan.setBBaseDefs.contains(&bdef);
-            };
-            if matched { out.insert(mfName.toString()); };
+            mfBase = functionBaseDef(&monoProg.defs, &fnIdx, mf);
+            if mfBase < 0 { return Result::Err { error: "specialized function has no definition: ".concat(mfName) }; };
+            if scan.setBBaseDefs.contains(&mfBase) { out.insert(mfName.toString()); };
         };
     };
-    return out;
+    return Result::Ok { value: out };
 };
 // The pre-mono coroutine check lets a still-generic future, state or contract spec through; only its instances are concrete.
 fn coroTemplateMayHoldGeneric(program: &FullProgram, mp: &MoveProgram) -> Bool ~ {
@@ -1334,8 +1327,11 @@ fn checkSpawns(program: FullProgram) -> MoveCheckResult ~ {
     hasSpawn = programHasSpawnOrPack(&program);
     hasEntryThread = entryMayHoldThreadHandle(&program);
     polyScan = scanPolyGhostRecheck(&program);
+    if size(&polyScan.error.bytes) > 0 {
+        return MoveCheckResult { ok: false, program: program, error: polyScan.error };
+    };
     hasPolyA = polyScan.setA.size() > 0;
-    hasPolyB = polyScan.setBNames.size() > 0;
+    hasPolyB = polyScan.setBBaseDefs.size() > 0;
     if !hasCoro && !hasSpawn && !hasEntryThread && !hasPolyA && !hasPolyB {
         return MoveCheckResult { ok: true, program: program, error: String::new() };
     };
@@ -1382,7 +1378,11 @@ fn checkSpawns(program: FullProgram) -> MoveCheckResult ~ {
             };
         };
         if size(&errs) = 0 && hasPolyB {
-            monoTargets = collectPolyGhostMonoTargets(&monoProg, &polyScan);
+            monoTargetsRes = collectPolyGhostMonoTargets(&monoProg, &polyScan);
+            if monoTargetsRes is Result::Err {
+                return MoveCheckResult { ok: false, program: program, error: (monoTargetsRes as Result::Err).error };
+            };
+            monoTargets = (monoTargetsRes as Result::Ok).value;
             if monoTargets.size() > 0 {
                 copiesB = trailerNameSet(&monoProg.trailer, 0);
                 linearB = trailerNameSet(&monoProg.trailer, 1);

@@ -27,7 +27,9 @@ import compiler::os {
     getEnv,
     isFile,
     joinPath,
+    listDirectory,
     monotonicMs,
+    readFileAll,
     removeTree,
     splitLines,
     startWorker,
@@ -178,10 +180,11 @@ import mir::encode::calls { fnValueSignature, mentionsParameter, permissionFree 
 import mir::encode::program { validAnnotation };
 import mir::erase::erase { castLayoutAt, plainName };
 import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord, fullAt };
-import mir::full::read { noFull };
-import mir::full::tokens { tokenLine };
+import mir::full::read { noFull, noFunction };
+import mir::full::tokens { textAt, tokenLine };
+import mir::mono::mono { MonoResult, monomorphize };
 import mir::mono::tokens { monoNamedName };
-import mir::moves::moves { checkSpawns };
+import mir::moves::moves { checkSpawns, collectPolyGhostMonoTargets, scanPolyGhostRecheck };
 import mir::reader::reader { Field, TypeDecl, Variant };
 
 fn fail(msg: &String) -> Int ~ {
@@ -1794,6 +1797,64 @@ fn testSpawnCaptureLocals() -> String ~ {
     };
     return String::new();
 };
+fn polyGhostFn<'a, 'b, 'c>(defId: Int, header: Str<'a>, local: Str<'b>, name: Str<'c>) -> FullFunction ~ {
+    f = noFunction();
+    f.defId = defId;
+    f.header = mirRow(header);
+    f.locals = [FullRecord { name: name.toString(), defId: 0 - 1, tokens: mirRow(local) }];
+    f.blocks = [FullBlock { id: 0, lines: [mirRow("return")] }];
+    return f;
+};
+// A ghost generic struct reached only through another generic's field still selects its users, and their
+// specializations are found by definition, whatever they are named. A function row without `def N` (a
+// trait-impl method handed over in memory rather than read from text) is found by name in the def table.
+fn testPolyGhostRecheckByDef() -> String ~ {
+    base = emptyDefEntry();
+    prog = noFull();
+    prog.defs = [
+        DefEntry { id: 0, kind: DefKind::Struct, canonicalName: String::fromStr("G"), displayName: String::fromStr("G"), isGhost: true, isGeneric: true, ..clone(base) },
+        DefEntry { id: 1, kind: DefKind::Struct, canonicalName: String::fromStr("W"), displayName: String::fromStr("W"), isGeneric: true, ..clone(base) },
+        DefEntry { id: 2, kind: DefKind::Fn, canonicalName: String::fromStr("useW"), displayName: String::fromStr("useW"), isGeneric: true, ..clone(base) },
+        DefEntry { id: 3, kind: DefKind::Fn, canonicalName: String::fromStr("plain"), displayName: String::fromStr("plain"), ..clone(base) },
+        DefEntry { id: 4, kind: DefKind::Fn, canonicalName: String::fromStr("spec$7"), displayName: String::fromStr("useW"), originDef: 2, ..clone(base) },
+        DefEntry { id: 5, kind: DefKind::TraitImpl, canonicalName: String::fromStr("<R as F>::poll"), displayName: String::fromStr("<R as F>::poll"), isGeneric: true, ..clone(base) },
+        DefEntry { id: 6, kind: DefKind::TraitImpl, canonicalName: String::fromStr("<R as F>::poll[Int]"), displayName: String::fromStr("<R as F>::poll"), originDef: 5, ..clone(base) }
+    ];
+    prog.generics = [
+        FullRecord { name: String::fromStr("G"), defId: 0, tokens: mirRow("generic \"G\" 1 \"T\" type 1 \"v\" param \"T\" type") },
+        FullRecord { name: String::fromStr("W"), defId: 1, tokens: mirRow("generic \"W\" 1 \"T\" type 1 \"g\" named \"G\" 1 type param \"T\" type") }
+    ];
+    prog.functions = [
+        polyGhostFn(2, "fn \"useW\" params 0 returns some int sizeparams 0 typeparams 1 \"T\" borrowed 0", "local 1 user some \"w\" named \"W\" 1 type param \"T\" type", "w"),
+        polyGhostFn(3, "fn \"plain\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0", "local 1 user some \"x\" int", "x"),
+        polyGhostFn(0 - 1, "function \"<R as F>::poll\" params 0 returns some int sizeparams 0 typeparams 1 \"T\" borrowed 0", "local 1 user some \"self\" named \"W\" 1 type param \"T\" type", "self")
+    ];
+    scan = scanPolyGhostRecheck(&prog);
+    if size(&scan.error.bytes) > 0 { return "poly ghost scan failed: ".concatString(&scan.error); };
+    useWDef = 2;
+    pollDef = 5;
+    if !scan.setBBaseDefs.contains(&useWDef) || !scan.setBBaseDefs.contains(&pollDef) || scan.setBBaseDefs.size() != 2 {
+        return String::fromStr("poly ghost scan missed a generic or trait-impl method using a ghost struct through a generic field");
+    };
+    monoProg = noFull();
+    monoProg.defs = clone(prog.defs);
+    monoProg.functions = [
+        polyGhostFn(4, "fn \"spec$7\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0", "local 1 user some \"w\" named \"W\" 1 type int", "w"),
+        polyGhostFn(3, "fn \"plain\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0", "local 1 user some \"x\" int", "x"),
+        polyGhostFn(0 - 1, "function \"<R as F>::poll[Int]\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0", "local 1 user some \"self\" named \"W\" 1 type int", "self")
+    ];
+    targets = collectPolyGhostMonoTargets(&monoProg, &scan);
+    if targets is Result::Err { return "poly ghost targets failed: ".concatString(&(targets as Result::Err).error); };
+    found = (targets as Result::Ok).value;
+    if found.size() != 2 || !HashSet::contains(&found, String::fromStr("spec$7")) || !HashSet::contains(&found, String::fromStr("<R as F>::poll[Int]")) {
+        return String::fromStr("poly ghost recheck did not select the specializations by their definitions");
+    };
+    monoProg.functions.push(polyGhostFn(0 - 1, "fn \"orphan\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0", "local 1 user some \"x\" int", "x"));
+    if collectPolyGhostMonoTargets(&monoProg, &scan) is Result::Ok {
+        return String::fromStr("poly ghost recheck accepted a specialization without a definition");
+    };
+    return String::new();
+};
 fn testPhase18c(f0: &Worker, e0: &Worker, stdRoot: &String, workBase: &String) -> String ~ {
     baseDef = emptyDefEntry();
 
@@ -2399,6 +2460,79 @@ fn testFailureKinds(tool: &String, repo: &String, cacheDir: &String, tmpBase: &S
     };
     return String::new();
 };
+// The linked program MirMono specializes, as the compiler hands it to `mono-ownership-emit` (dumped before the pass
+// runs, so a compiler that refuses the program still yields it).
+fn monoOfSource<'a>(tool: &String, repo: &String, cacheDir: &String, dir: &String, name: Str<'a>, src: &String) -> (Bool, String, MonoResult) ~ {
+    path = joinPath(dir, name.concat(".tersus"));
+    dumpDir = joinPath(dir, name.concat(".dump"));
+    failed = MonoResult { ok: false, error: String::new(), program: noFull(), generatedFnDefs: [], origins: [] };
+    if !writeFileMode(&path, src, 420) { return (false, String::fromStr("could not write source"), failed); };
+    let args: List<String> = [
+        "TERSUS_DUMP_PASS_DIR=".concat(dumpDir.asStr()), clone(tool),
+        String::fromStr("--repo-root"), clone(repo), String::fromStr("--cache-dir"), clone(cacheDir),
+        String::fromStr("--no-prelude"), String::fromStr("llvm"), clone(path)
+    ];
+    res = execMemfd(String::fromStr("/usr/bin/env"), &args, String::new(), true);
+    if !res.ok { return (false, String::fromStr("could not run the compiler"), failed); };
+    listing = listDirectory(&dumpDir);
+    reqPath = String::new();
+    for f in &listing.files { if f.endsWith("_em_mono-ownership-emit.req") { reqPath = joinPath(&dumpDir, f); }; };
+    if size(&reqPath.bytes) = 0 { return (false, "no mono-ownership-emit request was dumped: ".concatString(&res.stderr), failed); };
+    rd = readFileAll(&reqPath);
+    if !rd.ok { return (false, String::fromStr("could not read the dumped request"), failed); };
+    lines = splitLines(&rd.value);
+    let rows: List<List<Token>> = [];
+    header = true;
+    for line in &lines {
+        if header {
+            header = false;
+        } else {
+            tk = tokenizeMir(line);
+            if tk.out is Option::None { return (false, String::fromStr("dumped request does not tokenize"), failed); };
+            rows.push((tk.out as Option::Some).value);
+        };
+    };
+    parsed = fullAt(rows);
+    if parsed.out is Option::None { return (false, String::fromStr("dumped request does not decode"), failed); };
+    return (true, String::new(), monomorphize((parsed.out as Option::Some).value));
+};
+// A drop provider whose body names the next type in a chain takes one discovery round per link; one that names a
+// type growing with its own parameter never stops and is refused. Both compile without the prelude, and the growing
+// case is refused by the compiler itself: this checked binary keeps every freed block mapped, so sixteen rounds here
+// would cost gigabytes and exhaust the CI runner's memory mappings.
+fn testImplicitDropRounds(tool: &String, repo: &String, cacheDir: &String, tmpBase: &String) -> String ~ {
+    pidText = String::fromInt(id());
+    dir = joinPath(tmpBase, "tersus-mono-rounds-".concatString(&pidText));
+    dRm0 = removeTree(&dir, 4);
+    if !ensureDir(&dir) { return String::fromStr("mono rounds: could not create temp dir"); };
+    chainSrc = String::fromStr("import std::core::ownership { Drop };\nimport std::core::types { Box, Option };\nstruct A1<T> { v: T };\nstruct A2<T> { v: T };\nstruct A3<T> { v: T };\nstruct A4<T> { v: T };\nstruct A5<T> { v: T };\nstruct A6<T> { v: T };\nstruct A7<T> { v: T };\nimpl<T> Drop for A1<T> { fn drop(self: Self) -> Int { let next: Option<A2<T>> = Option::None; return 0; }; };\nimpl<T> Drop for A2<T> { fn drop(self: Self) -> Int { let next: Option<A3<T>> = Option::None; return 0; }; };\nimpl<T> Drop for A3<T> { fn drop(self: Self) -> Int { let next: Option<A4<T>> = Option::None; return 0; }; };\nimpl<T> Drop for A4<T> { fn drop(self: Self) -> Int { let next: Option<A5<T>> = Option::None; return 0; }; };\nimpl<T> Drop for A5<T> { fn drop(self: Self) -> Int { let next: Option<A6<T>> = Option::None; return 0; }; };\nimpl<T> Drop for A6<T> { fn drop(self: Self) -> Int { let next: Option<A7<T>> = Option::None; return 0; }; };\nimpl<T> Drop for A7<T> { fn drop(self: Self) -> Int { return 0; }; };\nfn run<T>(x: T) -> Int { a = A1 { v: x }; return 7; };\nreturn run(Box::new(5));\n");
+    (chainOk, chainErr, chainMono) = monoOfSource(tool, repo, cacheDir, &dir, "chain", &chainSrc);
+    if !chainOk { dRm1 = removeTree(&dir, 4); return "mono rounds: drop chain: ".concatString(&chainErr); };
+    if !chainMono.ok { dRm2 = removeTree(&dir, 4); return "mono rounds: a drop chain needing seven rounds did not specialize: ".concatString(&chainMono.error); };
+    found = 0;
+    for f in &chainMono.program.functions {
+        fname = textAt(&f.header, 1);
+        for i in 1..8 {
+            want = "<A".concat(String::fromInt(i).asStr()).concatStr(" as std$core$ownership$Drop>::drop<std$core$types$Box<Int>>");
+            if fname = want { found = found +| 1; };
+        };
+    };
+    foundText = String::fromInt(found);
+    if found != 7 { dRm3 = removeTree(&dir, 4); return "mono rounds: specialized ".concatString(&foundText).concatStr(" of 7 implicit drops"); };
+    growSrc = String::fromStr("import std::core::ownership { Drop };\nimport std::core::types { Box, Option };\nstruct D<T> { v: T };\nimpl<T> Drop for D<T> { fn drop(self: Self) -> Int { let next: Option<D<(T, Int)>> = Option::None; return 0; }; };\nfn run<T>(x: T) -> Int { d = D { v: x }; return 7; };\nreturn run(Box::new(5));\n");
+    growPath = joinPath(&dir, String::fromStr("grow.tersus"));
+    if !writeFileMode(&growPath, &growSrc, 420) { dRm4 = removeTree(&dir, 4); return String::fromStr("mono rounds: could not write the growing drop source"); };
+    let growArgs: List<String> = [
+        String::fromStr("--repo-root"), clone(repo), String::fromStr("--cache-dir"), clone(cacheDir),
+        String::fromStr("--no-prelude"), String::fromStr("llvm"), clone(growPath)
+    ];
+    grow = execMemfd(tool, &growArgs, String::new(), true);
+    dRm5 = removeTree(&dir, 4);
+    if !grow.ok || grow.code != 1 || !grow.stderr.contains("MirMono implicit drop/clone discovery did not converge within 16 rounds") {
+        return "mono rounds: a growing implicit drop chain was not refused: ".concatString(&grow.stderr);
+    };
+    return String::new();
+};
 fn testValidatorExitGate(tmpBase: &String) -> String ~ {
     dir = joinPath(tmpBase, "tersus-valgate-".concatString(String::fromInt(id())));
     dRm0 = removeTree(&dir, 4);
@@ -2659,6 +2793,9 @@ fn testAll() -> Int ~ {
     spawnLocalsErr = testSpawnCaptureLocals();
     if size(&spawnLocalsErr.bytes) > 0 { return fail(&spawnLocalsErr); };
 
+    polyGhostErr = testPolyGhostRecheckByDef();
+    if size(&polyGhostErr.bytes) > 0 { return fail(&polyGhostErr); };
+
     repo = findRepo();
     stdRoot = joinPath(&repo, String::fromStr("lib/std"));
     evCache = getEnv(String::fromStr("TERSUS_CACHE_DIR"));
@@ -2693,6 +2830,8 @@ fn testAll() -> Int ~ {
     if size(&gateErr.bytes) > 0 { dcFg = f0.close(); return fail(&gateErr); };
     rtfErr = testFailureKinds(&tc.e0Path, &repo, &cacheDir, &isoTmpBase);
     if size(&rtfErr.bytes) > 0 { dcFr = f0.close(); return fail(&rtfErr); };
+    monoRoundsErr = testImplicitDropRounds(&tc.e0Path, &repo, &cacheDir, &isoTmpBase);
+    if size(&monoRoundsErr.bytes) > 0 { dcFm = f0.close(); return fail(&monoRoundsErr); };
 
     p16bErr = testPhase16b(&tc.e0Path, &f0, &stdRoot, &isoTmpBase, &isoPid, &isoTs);
     if size(&p16bErr.bytes) > 0 {
