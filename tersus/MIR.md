@@ -347,6 +347,26 @@ leave the unit.
 
 ## Ownership
 
+In a checked full MIR 4 `ownership` table, a generic declaration's `owned`
+row may have a `dropif N SLOT...` suffix after the seven ownership facts.
+`N` is positive. The slots are strictly increasing, zero-based positions in
+the full declared argument list and must name distinct type binders.
+
+The owner must be a non-ghost generic struct or enum, not a concrete
+instance. Its Copy fact must be empty. The family cannot also appear in
+`copies`, `linear` or `drops`. The hook must be a non-ghost generic trait
+implementation owned by this declaration. Its target must be the only method
+on the unique Drop language-item trait, `drop`. Slots describe a candidate, not a
+proof that they cover its bounds or that an instance may be discarded.
+
+This is reader support only. No source lowering emits this suffix. Full MIR
+inputs to compiler passes and direct E0 requests reject extended ownership
+rows. Runtime MIR and `boundedfacts` retain the original seven facts.
+`python3 scripts/check_drop_reader.py ./tersus` captures a real producer's
+ordinary row. The fixture synthesizes a second input by adding the suffix
+and removing the nominal Drop mark, then replays both through the direct
+dispatcher.
+
 The production transformations are `insertOwnership` and `expandRefWrites` in
 `lib/mir/ownership/`, dispatched by `compiler/backend/` through
 `lib/mir/emit/emit.tersus` (`pass expand`, `pass ownership`, `pass mono-ownership`,
