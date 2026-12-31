@@ -1,5 +1,6 @@
 import data::codec::codec { Type, wordKindSigned, wordKindBits, floatKindBits, pushIntDigits };
 
+import mir::emit::tags { emitTagSwitchLines };
 import mir::emit::types {
     Ctx,
     Gen,
@@ -25,7 +26,6 @@ import mir::emit::types {
     printSymbol,
     printVariantLabel,
     seqOffsetsAt,
-    tagLlvmType,
     tupleLayoutIn
 };
 import mir::reader::reader {
@@ -181,14 +181,15 @@ fn dropFunctionBodyLines(g: &mut Gen, cx: &Ctx, p: &Program, tbl: &ProgramDropTa
     n = declaredIn(cx, t);
     if !n.ok { return noStrings(); };
     di = declIndex(cx, &n.text);
-    if !frameDeclReady(&cx.layouts, di) || di < 0 || di >= size(&cx.layouts.decls) {
+    if !frameDeclReady(&cx.layouts, di) || di < 0 || di >= size(&cx.layouts.decls) || di >= size(types) {
         err = declLayoutError(cx, di);
         dErr = failGS(g, &err);
         return noStrings();
     };
     variants = variantsOf(types, n.text);
     tag = declTagIn(g, cx, di);
-    isEnumKind = tag.tagged;
+    if size((*g).error.bytes) > 0 { return noStrings(); };
+    isEnumKind = get(*types, di) is TypeDecl::DEnum;
     declOffsets = &get(cx.layouts.decls, di).variantOffsets;
     dropFn = dropOf(p, n.text);
     selfRegCount = 0;
@@ -198,27 +199,8 @@ fn dropFunctionBodyLines(g: &mut Gen, cx: &Ctx, p: &Program, tbl: &ProgramDropTa
         dfExtra = dropRegSliceArgs(0, selfRegCount);
         out.push("    %dr = call i64 ".thenString(functionSymbolIn(cx, dropFn)).concatStr("(ptr %slot").then(&dfExtra).concatStr(")"));
     };
-    if isEnumKind && tag.bytes > 0 {
-        tagTy = tagLlvmType(tag.bytes);
-        if tag.offset = 0 {
-            out.push("    %tag = load ".concat(tagTy).concatStr(", ptr %slot"));
-        } else {
-            out.push("    %tagp = getelementptr i8, ptr %slot, i64 ".thenString(showInt(tag.offset)));
-            out.push("    %tag = load ".concat(tagTy).concatStr(", ptr %tagp"));
-        };
-        cases = String::new();
-        j = 0;
-        for v in &variants {
-            js = showInt(j);
-            cases.pushStrView(" ");
-            cases.pushStrView(tagTy);
-            cases.pushStrView(" ");
-            cases.pushStr(&js);
-            cases.pushStrView(", label %v");
-            cases.pushStr(&js);
-            j = j +| 1;
-        };
-        out.push("    switch ".concat(tagTy).concatStr(" %tag, label %done [").then(&cases).concatStr(" ]"));
+    if isEnumKind && tag.tagged && tag.bytes > 0 {
+        dSw = emitTagSwitchLines(g, &mut out, &tag, "%slot", size(&variants), "done");
         varOff = selfRegCount;
         for j in 0..size(&variants) {
             v = &get(variants, j);
@@ -620,7 +602,7 @@ fn printFunctionBodyLines(g: &mut Gen, cx: &Ctx, t: &Type) -> List<String> ~ {
         return out;
     };
     di = declIndex(cx, &n.text);
-    if !frameDeclReady(&cx.layouts, di) || di < 0 || di >= size(&cx.layouts.decls) {
+    if !frameDeclReady(&cx.layouts, di) || di < 0 || di >= size(&cx.layouts.decls) || di >= size(types) {
         err = declLayoutError(cx, di);
         dErr = failGS(g, &err);
         out.push(String::fromStr("    ret void"));
@@ -628,7 +610,11 @@ fn printFunctionBodyLines(g: &mut Gen, cx: &Ctx, t: &Type) -> List<String> ~ {
     };
     variants = variantsOf(types, n.text);
     tag = declTagIn(g, cx, di);
-    enumKind = tag.tagged;
+    if size((*g).error.bytes) > 0 {
+        out.push(String::fromStr("    ret void"));
+        return out;
+    };
+    enumKind = get(*types, di) is TypeDecl::DEnum;
     declOffsets = &get(cx.layouts.decls, di).variantOffsets;
     out.push(String::fromStr("    %slot = inttoptr i64 %w to ptr"));
     if size(variants) > 0 && size(get(variants, 0).fields) > 0 && isTrustedStorageDeclName(st, &n.text) {
@@ -638,6 +624,10 @@ fn printFunctionBodyLines(g: &mut Gen, cx: &Ctx, t: &Type) -> List<String> ~ {
             elem = Box::unbox((held as Type::TAddr).inner);
             if isSeqDeclName(st, &n.text) {
                 so = seqOffsetsAt(g, cx, di);
+                if !so.ok {
+                    out.push(String::fromStr("    ret void"));
+                    return out;
+                };
                 out.push("    %addrp = getelementptr i8, ptr %slot, i64 ".thenString(showInt(so.addrOff)));
                 out.push(String::fromStr("    %base = load ptr, ptr %addrp"));
                 out.push("    %lenp = getelementptr i8, ptr %slot, i64 ".thenString(showInt(so.lenOff)));
@@ -645,6 +635,10 @@ fn printFunctionBodyLines(g: &mut Gen, cx: &Ctx, t: &Type) -> List<String> ~ {
                 for l in printElementsLines(g, cx, String::fromStr("l"), elem) { out.push(clone(l)); };
             } else {
                 offset0 = boxAddrOffsetAt(g, cx, di);
+                if size((*g).error.bytes) > 0 {
+                    out.push(String::fromStr("    ret void"));
+                    return out;
+                };
                 out.push("    %addrp = getelementptr i8, ptr %slot, i64 ".thenString(showInt(offset0)));
                 out.push(String::fromStr("    %eheldp = load ptr, ptr %addrp"));
                 for l in printCallLines(symPrefix, types, String::fromStr("eheld"), elem) { out.push(clone(l)); };
@@ -653,28 +647,9 @@ fn printFunctionBodyLines(g: &mut Gen, cx: &Ctx, t: &Type) -> List<String> ~ {
             return out;
         };
     };
-    useTagSwitch = enumKind && tag.bytes > 0;
+    useTagSwitch = enumKind && tag.tagged && tag.bytes > 0;
     if useTagSwitch {
-        tagTy = tagLlvmType(tag.bytes);
-        if tag.offset = 0 {
-            out.push("    %tag = load ".concat(tagTy).concatStr(", ptr %slot"));
-        } else {
-            out.push("    %tagp = getelementptr i8, ptr %slot, i64 ".thenString(showInt(tag.offset)));
-            out.push("    %tag = load ".concat(tagTy).concatStr(", ptr %tagp"));
-        };
-        cases = String::new();
-        j = 0;
-        for v in variants {
-            js = showInt(j);
-            cases.pushStrView(" ");
-            cases.pushStrView(tagTy);
-            cases.pushStrView(" ");
-            cases.pushStr(&js);
-            cases.pushStrView(", label %v");
-            cases.pushStr(&js);
-            j = j +| 1;
-        };
-        out.push("    switch ".concat(tagTy).concatStr(" %tag, label %done [").then(&cases).concatStr(" ]"));
+        dSw = emitTagSwitchLines(g, &mut out, &tag, "%slot", size(&variants), "done");
     };
     for j in 0..size(&variants) {
         v = &get(variants, j);

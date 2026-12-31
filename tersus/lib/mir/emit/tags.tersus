@@ -1,0 +1,145 @@
+import std::core::types { Option, Result };
+
+import data::codec::codec { pushIntDigits };
+
+import mir::emit::types {
+    Ctx,
+    Gen,
+    TagLayout,
+    blockLabel,
+    emit,
+    failG,
+    frameDeclTag,
+    gepConst,
+    ins,
+    tagLlvmType
+};
+import mir::support::support { showInt };
+
+// Single source of LLVM IR emission for enum tags (loads, variant tests, switches, stores, and static pieces).
+struct StaticPiece { pub offset: Int, pub bytes: Int, pub tyText: String, pub valText: String };
+
+// Validated LLVM integer type for a non-zero enum tag width; fails closed in `g` otherwise.
+fn tagTypeText(g: &mut Gen, bytes: Int) -> Str<'static> writes(g) ~ {
+    r = tagLlvmType(bytes);
+    if r is Result::Ok { return (r as Result::Ok).value; };
+    d = failG(g, &(r as Result::Err).error);
+    return "";
+};
+
+// Whether a settled declaration stores a non-empty tag in memory (excludes structs and tagless enums).
+fn declHasStoredTag(cx: &Ctx, declIdx: Int) -> Bool ~ {
+    tr = frameDeclTag(&cx.layouts, declIdx);
+    if !(tr is Result::Ok) { return false; };
+    tag = (tr as Result::Ok).value;
+    return tag.tagged && tag.bytes > 0;
+};
+
+fn emitTagLoadTyped<'a>(g: &mut Gen, tagTy: Str<'a>, offset: Int, base: &String) -> String writes(g) ~ {
+    tagPtr = gepConst(g, "tp", base, offset);
+    return ins(g, "t", "load ".concat(tagTy).concatStr(", ptr ").then(&tagPtr));
+};
+
+// Load an enum's tag value from `base` at `tag.offset` using the validated width `tag.bytes`.
+fn emitTagLoad(g: &mut Gen, tag: &TagLayout, base: &String) -> String writes(g) ~ {
+    tagTy = tagTypeText(g, tag.bytes);
+    if tagTy.isEmpty() { return String::new(); };
+    return emitTagLoadTyped(g, tagTy, tag.offset, base);
+};
+
+// Test an enum's tag at `base` against `variantTag`; tagless layouts (`!tagged || bytes == 0`) are always true.
+fn emitTagEq(g: &mut Gen, tag: &TagLayout, base: &String, variantTag: Int) -> String writes(g) ~ {
+    if !tag.tagged || tag.bytes = 0 { return String::fromStr("true"); };
+    tagTy = tagTypeText(g, tag.bytes);
+    if tagTy.isEmpty() { return String::new(); };
+    found = emitTagLoadTyped(g, tagTy, tag.offset, base);
+    return ins(g, "c", "icmp eq ".concat(tagTy).concatStr(" ").then(&found).concatStr(", ").then(showInt(variantTag)));
+};
+
+// Store `variantTag` into an enum's tag slot at `at + tag.offset`; no-op for tagless layouts.
+fn emitTagStore(g: &mut Gen, tag: &TagLayout, at: &String, variantTag: Int) -> Int writes(g) ~ {
+    if !tag.tagged || tag.bytes = 0 { return 0; };
+    tagTy = tagTypeText(g, tag.bytes);
+    if tagTy.isEmpty() { return 0; };
+    tagPtr = gepConst(g, "tp", at, tag.offset);
+    return emit(g, "store ".concat(tagTy).concatStr(" ").then(showInt(variantTag)).concatStr(", ptr ").then(&tagPtr));
+};
+
+fn appendTagSwitchCase<'a, 'b>(cases: &mut String, tagTy: Str<'a>, tagVal: Int, targetLabel: Str<'b>) -> Int writes(cases) ~ {
+    d0 = (*cases).pushStrView(" ");
+    d1 = (*cases).pushStrView(tagTy);
+    d2 = (*cases).pushStrView(" ");
+    d3 = pushIntDigits(cases, tagVal);
+    d4 = (*cases).pushStrView(", label %");
+    return (*cases).pushStrView(targetLabel);
+};
+
+fn formatTagSwitch<'a, 'b, 'c>(tagTy: Str<'a>, scrutinee: Str<'b>, defaultLabel: Str<'c>, cases: &String) -> String ~ {
+    cap = size(&cases.bytes) +| tagTy.bytes.len +| scrutinee.bytes.len +| defaultLabel.bytes.len +| 24;
+    if cap < 0 { cap = 0; };
+    out = String { bytes: List::withCapacity(cap) };
+    d0 = out.pushStrView("switch ");
+    d1 = out.pushStrView(tagTy);
+    d2 = out.pushByte(toByte(32));
+    d3 = out.pushStrView(scrutinee);
+    d4 = out.pushStrView(", label %");
+    d5 = out.pushStrView(defaultLabel);
+    d6 = out.pushStrView(" [");
+    d7 = out.pushStr(cases);
+    d8 = out.pushStrView(" ]");
+    return out;
+};
+
+// Load an enum's tag at `base` and emit a `switch` over `(armTags[i] -> bb<armTargets[i]>)` with `bb<defaultBlock>` fallback.
+fn emitTagSwitch(g: &mut Gen, tag: &TagLayout, base: &String, armTags: &List<Int>, armTargets: &List<Int>, defaultBlock: Int) -> Int writes(g) ~ {
+    if !tag.tagged || tag.bytes = 0 { return 0; };
+    tagTy = tagTypeText(g, tag.bytes);
+    if tagTy.isEmpty() { return 0; };
+    tagVal = emitTagLoadTyped(g, tagTy, tag.offset, base);
+    cases = String::new();
+    for ai in 0..size(armTags) {
+        if ai < size(armTargets) {
+            armLbl = blockLabel(get(*armTargets, ai));
+            dC = appendTagSwitchCase(&mut cases, tagTy, get(*armTags, ai), armLbl.asStr());
+        };
+    };
+    defLbl = blockLabel(defaultBlock);
+    return emit(g, formatTagSwitch(tagTy, tagVal.asStr(), defLbl.asStr(), &cases));
+};
+
+// Append raw IR lines to load `%tag` from `slotPtr` and `switch` to `%v0 .. %v<variantCount-1>` (for drop/print helpers).
+fn emitTagSwitchLines<'a, 'b>(g: &mut Gen, out: &mut List<String>, tag: &TagLayout, slotPtr: Str<'a>, variantCount: Int, defaultLabel: Str<'b>) -> Int writes(g, out) ~ {
+    if !tag.tagged || tag.bytes = 0 { return 0; };
+    tagTy = tagTypeText(g, tag.bytes);
+    if tagTy.isEmpty() { return 0; };
+    if tag.offset = 0 {
+        (*out).push("    %tag = load ".concat(tagTy).concatStr(", ptr ").concatStr(slotPtr));
+    } else {
+        (*out).push("    %tagp = getelementptr i8, ptr ".concat(slotPtr).concatStr(", i64 ").then(showInt(tag.offset)));
+        (*out).push("    %tag = load ".concat(tagTy).concatStr(", ptr %tagp"));
+    };
+    cases = String::new();
+    if variantCount > 0 {
+        for j in 0..variantCount {
+            vLbl = "v".thenString(showInt(j));
+            dC = appendTagSwitchCase(&mut cases, tagTy, j, vLbl.asStr());
+        };
+    };
+    (*out).push("    ".thenString(formatTagSwitch(tagTy, "%tag", defaultLabel, &cases)));
+    return 0;
+};
+
+// Build the static-record initializer piece for an enum tag, or `Option::None` for structs / tagless enums.
+fn staticTagPiece(g: &mut Gen, tag: &TagLayout, variantTag: Int) -> Option<StaticPiece> writes(g) ~ {
+    if !tag.tagged || tag.bytes = 0 { return Option::None; };
+    tt = tagTypeText(g, tag.bytes);
+    if tt.isEmpty() { return Option::None; };
+    return Option::Some {
+        value: StaticPiece {
+            offset: tag.offset,
+            bytes: tag.bytes,
+            tyText: tt.toString(),
+            valText: tt.concat(" ").then(showInt(variantTag))
+        }
+    };
+};
