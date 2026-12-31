@@ -177,6 +177,7 @@ import mir::copies::keys {
     CopyShared,
     RegionArity,
     blanketIndexKey,
+    packBoundCallDefs,
     sameTokens
 };
 import mir::copies::transform { opaqueType, transformFunction };
@@ -185,7 +186,9 @@ import mir::copies::worklist {
     buildFnSigTypesMap,
     buildOwnershipCloneMap,
     buildVariantOwnersMap,
-    copySources
+    copySources,
+    packBoundCallUses,
+    structInvRenamesFromField
 };
 import mir::encode::calls {
     ProofHead,
@@ -2941,9 +2944,141 @@ fn testSharedLayoutCalculators() -> String ~ {
     return String::new();
 };
 
+// MT-406: pack bound-call copies come only from the bound calls a generic uses, and struct invariant renames follow
+// nested generic fields to any depth while an exact self-reference ends the walk.
+fn testPackBoundCallsAndStructInvRenames() -> String ~ {
+    baseDef = emptyDefEntry();
+    defs = [
+        DefEntry { id: 0, kind: DefKind::Trait, canonicalName: String::fromStr("Show"), displayName: String::fromStr("Show"), ..clone(baseDef) },
+        DefEntry { id: 1, kind: DefKind::BoundCall, canonicalName: String::fromStr("<$param ..S@0 as Show>::show"), displayName: String::fromStr("show"), pkg: String::fromStr("..S@0"), traitDef: 0, ..clone(baseDef) },
+        DefEntry { id: 2, kind: DefKind::BoundCall, canonicalName: String::fromStr("<$param ..S@0 as Show>::fmt"), displayName: String::fromStr("fmt"), pkg: String::fromStr("..S@0"), traitDef: 0, ..clone(baseDef) },
+        DefEntry { id: 3, kind: DefKind::BoundCall, canonicalName: String::fromStr("<$param ..U@0 as Show>::show"), displayName: String::fromStr("show"), pkg: String::fromStr("..U@0"), traitDef: 0, ..clone(baseDef) }
+    ];
+    let noKnown: HashMap<String, Int> = HashMap::new();
+    pack = String::fromStr("..S");
+    used = [1, 3];
+    made = packBoundCallDefs(&defs, &noKnown, &used, &pack, 2);
+    if size(&made) != 2 { madeCount = String::fromInt(size(&made));
+        return "MT-406: expected 2 pack bound-call copies, got ".concatString(&madeCount); };
+    m0 = get(&made, 0); m1 = get(&made, 1);
+    if !m0.canonicalName.eqStr("<$param ..S#0 as Show>::show") || m0.id != 4 || m0.originDef != 1 || !m0.pkg.eqStr("..S#0") {
+        return "MT-406: wrong first pack bound-call copy ".concatString(&m0.canonicalName);
+    };
+    if !m1.canonicalName.eqStr("<$param ..S#1 as Show>::show") || m1.id != 5 {
+        return "MT-406: wrong second pack bound-call copy ".concatString(&m1.canonicalName);
+    };
+    let known: HashMap<String, Int> = HashMap::new();
+    known.insert(String::fromStr("<$param ..S#0 as Show>::show"), 7);
+    remade = packBoundCallDefs(&defs, &known, &used, &pack, 2);
+    if size(&remade) != 1 || !get(&remade, 0).canonicalName.eqStr("<$param ..S#1 as Show>::show") || get(&remade, 0).id != 4 {
+        return String::fromStr("MT-406: a pack bound-call copy the program already has was made again");
+    };
+    // A bound method named only by a unary `rewrite checkRel` in a ghost validation still gets its pack copies.
+    boundName = String::fromStr("<$param ..T@0 as Show>::show");
+    unaryProg = FullProgram {
+        defs: [
+            DefEntry { id: 0, kind: DefKind::Trait, canonicalName: String::fromStr("Show"), displayName: String::fromStr("Show"), ..clone(baseDef) },
+            DefEntry { id: 1, kind: DefKind::BoundCall, canonicalName: clone(boundName), displayName: String::fromStr("show"), pkg: String::fromStr("..T@0"), traitDef: 0, ..clone(baseDef) },
+            DefEntry { id: 2, kind: DefKind::BoundCall, canonicalName: String::fromStr("<$param ..T@0 as Show>::fmt"), displayName: String::fromStr("fmt"), pkg: String::fromStr("..T@0"), traitDef: 0, ..clone(baseDef) },
+            DefEntry { id: 3, kind: DefKind::Fn, canonicalName: String::fromStr("vfn"), displayName: String::fromStr("vfn"), ..clone(baseDef) }
+        ],
+        functions: [
+            FullFunction {
+                defId: 3,
+                header: mirRow("function \"vfn\" params 1 1 returns some int sizeparams 0 typeparams 1 \"..T\" borrowed 0"),
+                meta: defaultFnMeta(FnKind::Fn), spec: [], env: [], locals: [], loops: [],
+                blocks: [FullBlock { id: 0, lines: [mirRow("ghost validation none 0 10"), mirRow("return")] }]
+            }
+        ],
+        arena: [
+            AstNode::Name { value: AstName::End },
+            AstNode::Name { value: AstName::Part { text: clone(boundName), tail: 0 } },
+            AstNode::Proof { value: AstProof::ATerm { n: 1 } },
+            AstNode::Name { value: AstName::Part { text: String::fromStr("x"), tail: 0 } },
+            AstNode::Proof { value: AstProof::ATerm { n: 3 } },
+            AstNode::Proofs { value: AstProofs::End },
+            AstNode::Proofs { value: AstProofs::Cons { head: 4, tail: 5 } },
+            AstNode::Proof { value: AstProof::FApp { f: 2, xs: 6 } },
+            AstNode::Rule { value: AstRule::CheckRel { p: 7 } },
+            AstNode::Validation { value: AstValidation::Rewrite { r: 8 } },
+            AstNode::Statement { value: AstStatement::ValidationStatement { v: 9 } }
+        ],
+        ..noFull()
+    };
+    unarySources = copySources(&unaryProg);
+    vfnName = String::fromStr("vfn");
+    packT = String::fromStr("..T");
+    let noLifted: List<String> = [];
+    unaryUses = packBoundCallUses(&unaryProg, &unarySources, &vfnName, &noLifted, &unaryProg.arena, &packT);
+    if size(&unaryUses) != 1 || get(&unaryUses, 0) != 1 {
+        return String::fromStr("MT-406: a pack bound call named only in a unary checkRel rewrite was not collected");
+    };
+    unaryDefs = packBoundCallDefs(&unaryProg.defs, &unarySources.boundCalls, &unaryUses, &packT, 1);
+    if size(&unaryDefs) != 1 || !get(&unaryDefs, 0).canonicalName.eqStr("<$param ..T#0 as Show>::show") {
+        return String::fromStr("MT-406: the unary checkRel bound call got no #0 element copy");
+    };
+    let noUses: List<Int> = [];
+    unused = packBoundCallDefs(&defs, &noKnown, &noUses, &pack, 2);
+    if size(&unused) != 0 {
+        return String::fromStr("MT-406: pack bound-call copies were made for a generic that uses none");
+    };
+
+    let genericByName: HashMap<String, FullRecord> = HashMap::new();
+    rows = [
+        "generic \"W1\" 1 \"T\" type 1 \"f\" named \"W2\" 1 type param \"T\" type",
+        "generic \"W2\" 1 \"T\" type 1 \"f\" named \"W3\" 1 type param \"T\" type",
+        "generic \"W3\" 1 \"T\" type 1 \"f\" named \"W4\" 1 type param \"T\" type",
+        "generic \"W4\" 1 \"T\" type 2 \"x\" param \"T\" type \"next\" named \"Rec\" 1 type param \"T\" type",
+        "generic \"Rec\" 1 \"T\" type 1 \"next\" named \"Rec\" 1 type param \"T\" type",
+    ];
+    for ri in 0..size(&rows) {
+        toks = mirRow(get(&rows, ri));
+        genericByName.insert(textAt(&toks, 1), FullRecord { name: textAt(&toks, 1), defId: 0 - 1, tokens: toks });
+    };
+    prog = noFull();
+    let emptyNamed: HashMap<String, String> = HashMap::new();
+    let emptyInts: HashMap<String, Int> = HashMap::new();
+    let emptyRegArity: HashMap<String, RegionArity> = HashMap::new();
+    let emptyFns: List<Int> = [];
+    let emptyBlankets: HashMap<(Int, String), List<Int>> = HashMap::new();
+    let emptyCbfs: HashMap<String, CloneBoundFn> = HashMap::new();
+    let emptySigs: HashMap<String, List<List<Token>>> = HashMap::new();
+    emptySys = String::new();
+    sh = CopyShared {
+        named: &emptyNamed, defs: &prog.defs, instList: &prog.instances,
+        instances: &emptyInts, boundCalls: &emptyInts,
+        checkForImpl: &emptyNamed, fnDefs: &emptyInts, functions: &emptyInts, bounded: &emptyInts,
+        traitImplFns: &emptyFns, traitDefs: &emptyInts, typeDefs: &emptyInts, blanketFns: &emptyBlankets,
+        sysAlloc: &emptySys, boxName: &emptySys, regArity: &emptyRegArity,
+        cloneBoundFns: &emptyCbfs, ownershipClone: &emptyNamed, variantOwners: &emptyNamed,
+        fnSigTypes: &emptySigs, cloneProvider: &emptySys
+    };
+    cx = CopyCx {
+        sh: &sh,
+        types: [CopyBinding { name: String::fromStr("T"), tokens: mirRow("int") }],
+        sizes: [], lifted: HashMap::new(), copy: String::fromStr("testCopy"), chain: [],
+        blockTypes: HashMap::new(), localTypes: HashMap::new()
+    };
+    field = mirRow("named \"W1\" 1 type param \"T\" type");
+    let active: HashSet<String> = HashSet::new();
+    renames = structInvRenamesFromField(&prog, &genericByName, &field, &cx, HashMap::new(), &mut active);
+    if active.size() != 0 { return String::fromStr("MT-406: struct invariant rename walk left entries in its active set"); };
+    sawW4 = false; sawRec = false;
+    for k in renames.keys() {
+        if k.startsWith("W4<") { sawW4 = true; };
+        if k.startsWith("Rec<") { sawRec = true; };
+    };
+    if !sawW4 || !sawRec {
+        return String::fromStr("MT-406: struct invariant renames stopped before a field nested more than two generic structs deep");
+    };
+    return String::new();
+};
+
 fn testAll() -> Int ~ {
     sharedLayoutErr = testSharedLayoutCalculators();
     if size(&sharedLayoutErr.bytes) > 0 { return fail(&sharedLayoutErr); };
+    pbErr = testPackBoundCallsAndStructInvRenames();
+    if size(&pbErr.bytes) > 0 { return fail(&pbErr); };
 
     p15bErr = testPhase15b();
     if size(&p15bErr.bytes) > 0 { return fail(&p15bErr); };
