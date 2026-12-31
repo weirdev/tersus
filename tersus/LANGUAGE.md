@@ -1995,6 +1995,10 @@ rewrite positiveMeansOne x;
 affirm x = 1;
 ```
 
+What an output says is trusted, but the casts and calls in it are checked where the axiom is used. A cast `(x as E::A)` is refused (`Could not prove: value is E::A`) unless `x` is known to be that variant from the input contract, an earlier output clause (`affirm x is E::A;`), a condition before the cast (`affirm x is E::A => ...`) or the code that uses the axiom. A function that is called needs its input contract to hold there. `assume` is checked the same way.
+
+A cast of each element of a list needs its condition in the clause, `forall j in 0..size(xs): get(xs, j) is E::A => ...`: a `forall` known from elsewhere that every element is that variant is not enough.
+
 `proof` has the same input/output contract shape, but the body must validate when the rule is defined. Only validated exported output proofs are made available to callers:
 
 ```tersus

@@ -1,0 +1,163 @@
+import data::ast::ast { AstBuiltin, AstNode, AstRel, AstRule, AstValidation };
+import data::validator::validator { ExecutionStep };
+
+import mir::analysis::fninfo { SplitEnv, prependSplitEnv };
+import mir::encode::contracts {
+    RuleState,
+    SubstNode,
+    appendSteps,
+    assumedSteps,
+    exprToProof,
+    isCallName
+};
+import mir::encode::notes { maybeWithNote, renderVarProofSplit };
+import mir::encode::proofbuilders { mkRel };
+import mir::encode::proofs { proofCheck };
+import mir::encode::sequencefacts { proofBuiltin };
+import mir::encode::types { ProgramEnv, recordIntTempType };
+import mir::encode::wire {
+    ArenaStepsResult,
+    EncStep,
+    encStep,
+    freshLocalIn,
+    havocStep,
+    splitConjuncts,
+    splitImpliesParts,
+    splitNameValue,
+    splitTermItems,
+    splitTermView,
+    stripEncSteps,
+    trimRecipes
+};
+import mir::full::records { splitNodeRef };
+import mir::full::tokens { intToken, word };
+import mir::pack::proofs { PackTerm };
+
+// The outputs of an axiom and an `assume` are taken without proof, so nothing else shows that a value is the variant they
+// cast it to, and what is known of a field read through a cast that does not hold is false. A function they call may
+// cast in its precondition, and the template a `forall` or `=>` is assumed as does not keep that cast.
+
+// Whether a term calls a function or, if asked, casts to a variant
+fn callsOrCasts(penv: &ProgramEnv, extra: &List<AstNode>, env: &SplitEnv, casts: Bool, id: Int) -> Bool ~ {
+    base = &penv.baseArena;
+    term = splitTermView(base, extra, id);
+    if term is PackTerm::Call {
+        call = term as PackTerm::Call;
+        head = splitTermView(base, extra, call.f);
+        if head is PackTerm::Atom {
+            name = splitNameValue(base, extra, (head as PackTerm::Atom).n);
+            if isCallName(penv, env, &name) { return true; };
+        };
+        symbol = proofBuiltin(base, extra, call.f);
+        if casts && symbol.found && symbol.value is AstBuiltin::Cast { return true; };
+        return anyCallsOrCasts(penv, extra, env, casts, splitTermItems(base, extra, call.xs));
+    };
+    if term is PackTerm::Quantifier {
+        q = term as PackTerm::Quantifier;
+        return anyCallsOrCasts(penv, extra, env, casts, splitTermItems(base, extra, q.gs)) || callsOrCasts(penv, extra, env, casts, q.b);
+    };
+    if term is PackTerm::Implies {
+        imp = term as PackTerm::Implies;
+        return callsOrCasts(penv, extra, env, casts, imp.lhs) || callsOrCasts(penv, extra, env, casts, imp.rhs);
+    };
+    if term is PackTerm::TupleIndex { return callsOrCasts(penv, extra, env, casts, (term as PackTerm::TupleIndex).target); };
+    return false;
+};
+fn anyCallsOrCasts(penv: &ProgramEnv, extra: &List<AstNode>, env: &SplitEnv, casts: Bool, ids: List<Int>) -> Bool ~ {
+    for id in ids {
+        if callsOrCasts(penv, extra, env, casts, id) { return true; };
+    };
+    return false;
+};
+// The steps of a claim or a condition with the variants its casts need, then what it says as a fact for what follows it
+fn claimCasts(penv: &ProgramEnv, env: &SplitEnv, keepChecks: Bool, id: Int, acc: ArenaStepsResult) -> ArenaStepsResult ~ {
+    term = splitTermView(&penv.baseArena, &acc.extra, id);
+    if term is PackTerm::Implies {
+        imp = splitImpliesParts(&penv.baseArena, &acc.extra, (term as PackTerm::Implies).lhs, (term as PackTerm::Implies).rhs);
+        claims = splitConjuncts(&penv.baseArena, &acc.extra, imp.body, imp.guards);
+        return castsUnder(penv, env, keepChecks, id, &claims, [], acc);
+    };
+    if term is PackTerm::Quantifier {
+        q = term as PackTerm::Quantifier;
+        index = splitNameValue(&penv.baseArena, &acc.extra, q.n);
+        claims = splitConjuncts(&penv.baseArena, &acc.extra, q.b, splitTermItems(&penv.baseArena, &acc.extra, q.gs));
+        local = freshLocalIn(&mut acc.state);
+        dQt = recordIntTempType(penv, &mut acc.state, local);
+        bound = prependSplitEnv(env, index, [word(String::fromStr("copy")), intToken(local)]);
+        return castsUnder(penv, &bound, keepChecks, id, &claims, [havocStep(local)], acc);
+    };
+    checked = proofCheck(penv, acc.extra, env, id, acc.state);
+    if !checked.ok { return ArenaStepsResult { ok: false, extra: checked.extra, steps: acc.steps, state: checked.state }; };
+    needed = [];
+    for s in &checked.steps {
+        if keepChecks || !(s.step is ExecutionStep::Check) { needed.push(clone(s)); };
+    };
+    claimed = assumedSteps(acc.steps, &needed, &checked.value, true, true);
+    return ArenaStepsResult { ok: claimed.ok, extra: checked.extra, steps: claimed.steps, state: checked.state };
+};
+fn castsUnder(penv: &ProgramEnv, env: &SplitEnv, keepChecks: Bool, id: Int, claims: &List<Int>, first: List<EncStep>, acc: ArenaStepsResult) -> ArenaStepsResult ~ {
+    keep = size(&acc.state.lambdas);
+    outer = acc.steps;
+    inner = ArenaStepsResult { ok: true, extra: acc.extra, steps: first, state: acc.state };
+    for claimId in claims {
+        inner = claimCasts(penv, env, keepChecks, claimId, inner);
+        if !inner.ok { return inner; };
+    };
+    d = trimRecipes(&mut inner.state, keep);
+    note = if inner.state.keepNotes { "the casts and calls in ".concatString(renderVarProofSplit(&penv.baseArena, &inner.extra, id)) } else { String::new() };
+    outer.push(maybeWithNote(inner.state.keepNotes, note, encStep(ExecutionStep::Scoped { steps: stripEncSteps(&inner.steps) })));
+    return ArenaStepsResult { ok: true, extra: inner.extra, steps: outer, state: inner.state };
+};
+fn proveTrustedCasts(penv: &ProgramEnv, id: Int, input: RuleState) -> RuleState
+    [{}]
+    [{
+        affirm input.ok === false => return.ok === false;
+        affirm size(return.steps) >= size(input.steps);
+        affirm forall i in 0..size(input.steps): get(return.steps, i) === get(input.steps, i);
+    }] ~ {
+    if !input.ok || !callsOrCasts(penv, &input.extra, &input.env, true, id) { return input; };
+    RuleState { ok: ok, extra: extra, steps: steps, state: state, env: env, nextLocal: nextLocal } = input;
+    keepChecks = callsOrCasts(penv, &extra, &env, false, id);
+    savedAssume = state.symbols.inAssume;
+    state.symbols.inAssume = true;
+    casts = claimCasts(penv, &env, keepChecks, id, ArenaStepsResult { ok: true, extra: extra, steps: [], state: state });
+    casts.state.symbols.inAssume = savedAssume;
+    return RuleState { ok: casts.ok, extra: casts.extra, steps: appendSteps(steps, &casts.steps), state: casts.state, env: env, nextLocal: nextLocal };
+};
+// What an axiom's clause claims. The terms of a definition, and of `checkGtZero`, are those of what they equal.
+fn clauseClaim(base: &List<AstNode>, extra: List<AstNode>, clauseId: Int) -> SubstNode ~ {
+    operand = SubstNode { ok: false, extra: extra, id: 0 - 1 };
+    if clauseId < 0 || clauseId >= size(base) + size(&operand.extra) { return operand; };
+    node = clone(splitNodeRef(base, &operand.extra, clauseId));
+    if !(node is AstNode::Validation) { return operand; };
+    match (node as AstNode::Validation).value {
+        AstValidation::ProofAssert { p } => { return SubstNode { ok: true, extra: operand.extra, id: p }; },
+        AstValidation::AssignProofVar { n: _, e } => { operand = exprToProof(base, operand.extra, e); },
+        AstValidation::Rewrite { r } => {
+            if r < 0 || r >= size(base) + size(&operand.extra) { return operand; };
+            rule = clone(splitNodeRef(base, &operand.extra, r));
+            if !(rule is AstNode::Rule) { return operand; };
+            match (rule as AstNode::Rule).value {
+                AstRule::CheckRel { p } => { return SubstNode { ok: true, extra: operand.extra, id: p }; },
+                AstRule::CheckGtZero { p } => { operand = SubstNode { ok: true, extra: operand.extra, id: p }; },
+                _ => { },
+            };
+        },
+        _ => { },
+    };
+    if !operand.ok { return operand; };
+    same = mkRel(base, operand.extra, AstRel::Eq, operand.id, operand.id);
+    return SubstNode { ok: true, extra: same.extra, id: same.id };
+};
+fn proveClauseCasts(penv: &ProgramEnv, clauseId: Int, input: RuleState) -> RuleState
+    [{}]
+    [{
+        affirm input.ok === false => return.ok === false;
+        affirm size(return.steps) >= size(input.steps);
+        affirm forall i in 0..size(input.steps): get(return.steps, i) === get(input.steps, i);
+    }] ~ {
+    if !input.ok { return input; };
+    RuleState { ok: ok, extra: extra, steps: steps, state: state, env: env, nextLocal: nextLocal } = input;
+    claim = clauseClaim(&penv.baseArena, extra, clauseId);
+    return proveTrustedCasts(penv, claim.id, RuleState { ok: claim.ok, extra: claim.extra, steps: steps, state: state, env: env, nextLocal: nextLocal });
+};
