@@ -1,4 +1,4 @@
-import data::codec::codec { pushIntDigits, quoteName };
+import data::codec::codec { Token, pushIntDigits, quoteName };
 import data::defs::defs { DefKind };
 import data::reader::reader { tokenizeMirStr };
 import data::validator::validator { ValidationOutcome };
@@ -50,6 +50,14 @@ struct ProofOrigin { pub frame: String, pub pkg: String, pub moduleName: String,
 impl Clone for ProofOrigin { };
 
 struct ProofSites { pub error: String, pub truncated: Bool, pub sites: List<ProofSite>, pub origins: List<ProofOrigin> };
+
+struct ProofOrigins {
+    // markNums stores 5 ints per mark: block, stepStart, stepEnd, line, col.
+    pub markNums: List<Int>,
+    pub markLabels: List<String>,
+    pub symIds: List<Int>,
+    pub symNames: List<String>
+};
 
 fn proofInputError(error: String) -> ProofInput ~ {
     return ProofInput { error: error, mono: false, physical: false, mir: String::new(), encoded: String::new(), spans: [], kept: [] };
@@ -210,6 +218,449 @@ fn proofSitesQuery(e0: &Worker, input: &ProofInput, frame: &String, first: Int, 
     return ProofSites { error: String::new(), truncated: false, sites: sites, origins: origins };
 };
 
+fn nthSeg<'a>(packed: Str<'a>, idx: Int) -> Str<'a> ~ {
+    n = packed.bytes.len;
+    pos = 0;
+    cur = 0;
+    while pos <= n [{ affirm pos >= 0; affirm pos <= n; affirm n = packed.bytes.len; }] ~ {
+        semi = packed.find(toByte(59), pos);
+        stop = if semi >= pos && semi < n { semi } else { n };
+        if cur = idx { return packed.sub(pos, stop); };
+        if semi < pos || semi >= n { return packed.sub(n, n); };
+        pos = semi + 1;
+        cur = cur +| 1;
+    };
+    return packed.sub(n, n);
+};
+
+fn pushMarkTokens(markNums: &mut List<Int>, markLabels: &mut List<String>, ts: &List<Token>) -> Int writes(markNums, markLabels) ~ {
+    let vals: List<Int> = [];
+    for k in 1..6 {
+        let Option::Some { value: v } = integerAt(ts, k) else { return 0; };
+        vals.push(v);
+    };
+    if size(&vals) = 5 {
+        for j in 0..5 { markNums.push(get(&vals, j)); };
+        markLabels.push(textAt(ts, 6));
+    };
+    return 0;
+};
+
+fn proofOrigins(e0: &Worker, input: &ProofInput, frame: &String) -> ProofOrigins ~ {
+    let markNums: List<Int> = [];
+    let markLabels: List<String> = [];
+    let symIds: List<Int> = [];
+    let symNames: List<String> = [];
+    if size(&frame.bytes) > 0 {
+        lits = "pass validation-sites ;pass validation-mono-sites ;physical ;origins ;proof origin map;ORIGINS 1";
+        hdr = nthSeg(lits, if input.mono { 1 } else { 0 }).toString();
+        if input.physical { d0 = hdr.pushStrView(nthSeg(lits, 2)); };
+        d1 = hdr.pushStrView(nthSeg(lits, 3));
+        frameText = quoteName(frame);
+        d2 = hdr.pushStr(&frameText);
+        got = proofEncodeRequest(hdr, &input.mir, e0, nthSeg(lits, 4));
+        if got.ok {
+            sv = got.value.asStr();
+            ls = got.value.lines();
+            if ls.pos < sv.bytes.len && ls.nextLine(sv).same(nthSeg(lits, 5)) {
+                n = sv.bytes.len;
+                while ls.pos < n
+                    [{ affirm ls.pos >= 0; affirm ls.pos <= n; affirm n = sv.bytes.len; }] ~ {
+                    line = ls.nextLine(sv);
+                    if !line.isEmpty() {
+                        if let Option::Some { value: ts } = tokenizeMirStr(line).out {
+                            nts = size(&ts);
+                            if nts = 7 && quotedAt(&ts, 6) && wordIs(&ts, 0, "MARK") {
+                                dM = pushMarkTokens(&mut markNums, &mut markLabels, &ts);
+                            } else if nts = 3 && quotedAt(&ts, 2) && wordIs(&ts, 0, "SYM") {
+                                if let Option::Some { value: sid } = integerAt(&ts, 1) {
+                                    symIds.push(sid);
+                                    symNames.push(textAt(&ts, 2));
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return ProofOrigins { markNums: markNums, markLabels: markLabels, symIds: symIds, symNames: symNames };
+};
+
+fn lookupOriginMarkIdx(origins: &ProofOrigins, block: Int, step: Int) -> Int ~ {
+    nm = size(&origins.markLabels);
+    nn = size(&origins.markNums);
+    if step >= 0 {
+        for i in 0..nm {
+            base = i *| 5;
+            if base >= 0 && base <= nn - 5 {
+                if get(&origins.markNums, base) = block && step >= get(&origins.markNums, base + 1) && step <= get(&origins.markNums, base + 2) {
+                    return i;
+                };
+            };
+        };
+    };
+    for i in 0..nm {
+        base = i *| 5;
+        if base >= 0 && base <= nn - 5 {
+            if get(&origins.markNums, base) = block && get(&origins.markNums, base + 3) > 0 {
+                // Encode fallback (line/col only, no label) as -(i + 1).
+                return 0 -| (i +| 1);
+            };
+        };
+    };
+    return -1000000;
+};
+
+fn lookupSymbolNameIdx(origins: &ProofOrigins, sid: Int) -> Int ~ {
+    ns = size(&origins.symIds);
+    for i in 0..ns {
+        if get(&origins.symIds, i) = sid && i < size(&origins.symNames) { return i; };
+    };
+    return -1;
+};
+
+fn parseSignedAt<'a>(s: Str<'a>, pos: Int) -> Option<Int> ~ {
+    n = s.bytes.len;
+    if pos < 0 || pos >= n { return Option::None; };
+    neg = false;
+    at = pos;
+    if toInt(s.get(at)) = 45 {
+        neg = true;
+        at = at + 1;
+    };
+    if at >= n { return Option::None; };
+    c0 = toInt(s.get(at));
+    if c0 < 48 || c0 > 57 { return Option::None; };
+    val = 0;
+    digits = 0;
+    while at < n && digits < 15 [{ affirm at >= 0; affirm at <= n; affirm n = s.bytes.len; }] ~ {
+        c = toInt(s.get(at));
+        if c >= 48 && c <= 57 {
+            val = val *| 10 +| (c - 48);
+            digits = digits +| 1;
+            at = at + 1;
+        } else {
+            signed = if neg { 0 -| val } else { val };
+            return Option::Some { value: signed };
+        };
+    };
+    signedEnd = if neg { 0 -| val } else { val };
+    return Option::Some { value: signedEnd };
+};
+
+fn findFieldInt<'a>(obj: Str<'a>, key: Str<'static>) -> Option<Int> ~ {
+    at = obj.findStr(key, 0);
+    if at < 0 || at >= obj.bytes.len { return Option::None; };
+    return parseSignedAt(obj, at +| key.bytes.len);
+};
+
+fn findFieldStr<'a>(obj: Str<'a>, key: Str<'static>) -> String ~ {
+    at = obj.findStr(key, 0);
+    n = obj.bytes.len;
+    start = at +| key.bytes.len;
+    if at < 0 || start < 0 || start >= n { return String::new(); };
+    stop = obj.find(toByte(34), start);
+    if stop < start || stop >= n { return String::new(); };
+    return obj.sub(start, stop).toString();
+};
+
+fn markLineOf(origins: &ProofOrigins, idx: Int) -> Int ~ {
+    m = if idx >= 0 { idx } else if idx > -1000000 { (0 -| idx) -| 1 } else { -1 };
+    base = m *| 5;
+    if m >= 0 && base >= 0 && base <= size(&origins.markNums) - 5 { return get(&origins.markNums, base + 3); };
+    return 0;
+};
+
+fn markColOf(origins: &ProofOrigins, idx: Int) -> Int ~ {
+    m = if idx >= 0 { idx } else if idx > -1000000 { (0 -| idx) -| 1 } else { -1 };
+    base = m *| 5;
+    if m >= 0 && base >= 0 && base <= size(&origins.markNums) - 5 { return get(&origins.markNums, base + 4); };
+    return 0;
+};
+
+fn formatOriginLabel(phase: &String, origins: &ProofOrigins, idx: Int, ln: Int, cl: Int) -> String ~ {
+    if idx >= 0 && idx < size(&origins.markLabels) {
+        lblRef = &get(origins.markLabels, idx);
+        if size(&(*lblRef).bytes) > 0 { return clone(*lblRef); };
+    };
+    pLen = size(&phase.bytes);
+    p0 = if pLen > 0 { toInt(get(&phase.bytes, 0)) } else { 0 };
+    pIdx = if p0 = 101 && pLen = 18 { 0 }
+        else if p0 = 108 && pLen = 14 { 1 }
+        else if p0 = 105 && pLen = 18 { 2 }
+        else if p0 = 98 && pLen = 12 { 3 }
+        else if p0 = 98 && pLen = 11 { 4 }
+        else { -1 };
+    if pIdx >= 0 {
+        return nthSeg("entry precondition;loop invariant;inferred loop invariant;branch guard;branch join", pIdx).toString();
+    };
+    if ln > 0 {
+        out = String::fromStr("line ");
+        d0 = pushIntDigits(&mut out, ln);
+        if cl > 0 {
+            d1 = out.pushByte(toByte(58));
+            d2 = pushIntDigits(&mut out, cl);
+        };
+        return out;
+    };
+    return clone(phase);
+};
+
+fn enrichFlatObject<'a>(out: &mut String, obj: Str<'a>, origins: &ProofOrigins) -> Int writes(out) ~ {
+    n = obj.bytes.len;
+    if n < 2 || toInt(obj.get(0)) != 123 || toInt(obj.get(n - 1)) != 125 {
+        return out.pushStrView(obj);
+    };
+    d0 = out.pushStrView(obj.sub(0, n - 1));
+    ks = "\"block\":;\"step_start\":;\"step\":;\"phase\":\";,\"line\":;,\"column\":;,\"origin\":;\"primary_symbol\":;\"defining_symbol\":;,\"symbol_name\":;,\"defining_symbol_name\":";
+    if let Option::Some { value: blk } = findFieldInt(obj, nthSeg(ks, 0)) {
+        stp = findFieldInt(obj, nthSeg(ks, 1)).unwrapOr(-100);
+        if stp = -100 { stp = findFieldInt(obj, nthSeg(ks, 2)).unwrapOr(-1); };
+        phase = findFieldStr(obj, nthSeg(ks, 3));
+        mIdx = lookupOriginMarkIdx(origins, blk, stp);
+        mLine = markLineOf(origins, mIdx);
+        mCol = markColOf(origins, mIdx);
+        lbl = formatOriginLabel(&phase, origins, mIdx, mLine, mCol);
+        if mLine > 0 {
+            dL0 = out.pushStrView(nthSeg(ks, 4)); dL1 = pushIntDigits(out, mLine);
+            dC0 = out.pushStrView(nthSeg(ks, 5)); dC1 = pushIntDigits(out, mCol);
+        };
+        if size(&lbl.bytes) > 0 {
+            dO0 = out.pushStrView(nthSeg(ks, 6)); dO1 = appendProofJsonString(out, &lbl);
+        };
+    };
+    for si in 0..2 {
+        if let Option::Some { value: sid } = findFieldInt(obj, nthSeg(ks, 7 + si)) {
+            sIdx = lookupSymbolNameIdx(origins, sid);
+            if sIdx >= 0 && sIdx < size(&origins.symNames) {
+                dS0 = out.pushStrView(nthSeg(ks, 9 + si));
+                dS1 = appendProofJsonString(out, &get(origins.symNames, sIdx));
+            };
+        };
+    };
+    return out.pushByte(toByte(125));
+};
+
+fn enrichFlatArray<'a>(out: &mut String, arr: Str<'a>, origins: &ProofOrigins) -> Int writes(out) ~ {
+    n = arr.bytes.len;
+    i = 0;
+    first = true;
+    while i < n [{ affirm i >= 0; affirm n = arr.bytes.len; }] ~ {
+        if toInt(arr.get(i)) = 123 {
+            stop = arr.find(toByte(125), i);
+            if stop >= i && stop < n {
+                if !first { dC = out.pushByte(toByte(44)); };
+                first = false;
+                dE = enrichFlatObject(out, arr.sub(i, stop + 1), origins);
+                i = stop + 1;
+            } else {
+                return 0;
+            };
+        } else {
+            i = i + 1;
+        };
+    };
+    return 0;
+};
+
+fn addAt(xs: &mut List<Int>, idx: Int, delta: Int) -> Int writes(xs) ~ {
+    if idx >= 0 && idx < size(xs) {
+        v = get(xs, idx) +| delta;
+        xs.set(idx, v);
+    };
+    return 0;
+};
+
+fn mergeSliceAggAt(mNums: &mut List<Int>, base: Int, stp: Int, facts: Int, cost: Int, eqs: Int, apps: Int, ords: Int, diffs: Int, vars: Int, dfs: Int) -> Int writes(mNums) ~ {
+    if base < 0 || base > size(mNums) - 13 { return 0; };
+    curS0 = get(mNums, base + 1);
+    if stp >= 0 && (curS0 < 0 || stp < curS0) { mNums.set(base + 1, stp); };
+    if base + 2 < size(mNums) {
+        curS1 = get(mNums, base + 2);
+        if stp > curS1 { mNums.set(base + 2, stp); };
+    };
+    d5 = addAt(mNums, base + 5, facts);
+    d6 = addAt(mNums, base + 6, cost);
+    d7 = addAt(mNums, base + 7, eqs);
+    d8 = addAt(mNums, base + 8, apps);
+    d9 = addAt(mNums, base + 9, ords);
+    d10 = addAt(mNums, base + 10, diffs);
+    d11 = addAt(mNums, base + 11, vars);
+    d12 = addAt(mNums, base + 12, dfs);
+    return 0;
+};
+
+fn emitSliceAggAt(out: &mut String, mNums: &List<Int>, base: Int, phase: &String, orig: &String) -> Int writes(out) ~ {
+    if base < 0 || base > size(mNums) - 13 { return 0; };
+    ks = "{\"block\":;,\"step_start\":;,\"step_end\":;,\"line\":;,\"column\":;,\"facts\":;,\"admitted_cost\":;,\"equalities\":;,\"applications\":;,\"orders\":;,\"different\":;,\"variants\":;,\"differences\":;,\"phase\":;,\"origin\":";
+    for slot in 0..3 {
+        dK = out.pushStrView(nthSeg(ks, slot));
+        dV = pushIntDigits(out, get(mNums, base + slot));
+    };
+    dP0 = out.pushStrView(nthSeg(ks, 13)); dP1 = appendProofJsonString(out, phase);
+    if get(mNums, base + 3) > 0 {
+        for slot in 3..5 {
+            dK = out.pushStrView(nthSeg(ks, slot));
+            dV = pushIntDigits(out, get(mNums, base + slot));
+        };
+    };
+    if size(&orig.bytes) > 0 {
+        dO0 = out.pushStrView(nthSeg(ks, 14)); dO1 = appendProofJsonString(out, orig);
+    };
+    for slot in 5..13 {
+        dK = out.pushStrView(nthSeg(ks, slot));
+        dV = pushIntDigits(out, get(mNums, base + slot));
+    };
+    return out.pushByte(toByte(125));
+};
+
+fn emitMergedSliceOrigins<'a>(out: &mut String, arr: Str<'a>, origins: &ProofOrigins) -> Int writes(out) ~ {
+    // 13 ints per merged row: block, stepStart, stepEnd, line, col, facts, cost, eqs, apps, ords, diffs, vars, dfs.
+    let mNums: List<Int> = [];
+    let mPhases: List<String> = [];
+    let mOrigins: List<String> = [];
+    fKeys = "\"block\":;\"step\":;\"facts\":;\"admitted_cost\":;\"equalities\":;\"applications\":;\"orders\":;\"different\":;\"variants\":;\"differences\":";
+    fkn = fKeys.bytes.len;
+    n = arr.bytes.len;
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm n = arr.bytes.len; }] ~ {
+        if toInt(arr.get(i)) = 123 {
+            stop = arr.find(toByte(125), i);
+            if stop >= i && stop < n {
+                obj = arr.sub(i, stop + 1);
+                let fv: List<Int> = [];
+                kp = 0;
+                for fi in 0..10 {
+                    defVal = if fi = 0 { -2 } else if fi = 1 { -1 } else { 0 };
+                    if kp >= 0 && kp <= fkn {
+                        semi = fKeys.find(toByte(59), kp);
+                        ke = if semi >= kp && semi < fkn { semi } else { fkn };
+                        fv.push(findFieldInt(obj, fKeys.sub(kp, ke)).unwrapOr(defVal));
+                        kp = if semi >= kp && semi < fkn { semi + 1 } else { fkn };
+                    } else {
+                        fv.push(defVal);
+                    };
+                };
+                if size(&fv) = 10 {
+                    blk = get(&fv, 0);
+                    stp = get(&fv, 1);
+                    facts = get(&fv, 2);
+                    cost = get(&fv, 3);
+                    eqs = get(&fv, 4);
+                    apps = get(&fv, 5);
+                    ords = get(&fv, 6);
+                    diffs = get(&fv, 7);
+                    vars = get(&fv, 8);
+                    dfs = get(&fv, 9);
+                    phase = findFieldStr(obj, "\"phase\":\"");
+                    mIdx = lookupOriginMarkIdx(origins, blk, stp);
+                    mLine = markLineOf(origins, mIdx);
+                    mCol = markColOf(origins, mIdx);
+                    lbl = formatOriginLabel(&phase, origins, mIdx, mLine, mCol);
+                    foundIdx = -1;
+                    nm = size(&mPhases);
+                    for mi in 0..nm {
+                        if foundIdx < 0 {
+                            base = mi *| 13;
+                            if base >= 0 && base <= size(&mNums) - 5 && mi < size(&mOrigins) {
+                                if get(&mNums, base) = blk && get(&mNums, base + 3) = mLine && get(&mNums, base + 4) = mCol && get(&mOrigins, mi) = lbl && get(&mPhases, mi) = phase {
+                                    foundIdx = mi;
+                                };
+                            };
+                        };
+                    };
+                    if foundIdx >= 0 {
+                        dM = mergeSliceAggAt(&mut mNums, foundIdx *| 13, stp, facts, cost, eqs, apps, ords, diffs, vars, dfs);
+                    } else {
+                        mNums.push(blk);
+                        mNums.push(stp);
+                        mNums.push(stp);
+                        mNums.push(mLine);
+                        mNums.push(mCol);
+                        for si in 2..10 { mNums.push(get(&fv, si)); };
+                        mPhases.push(phase);
+                        mOrigins.push(lbl);
+                    };
+                };
+                i = stop + 1;
+            } else {
+                i = n;
+            };
+        } else {
+            i = i + 1;
+        };
+    };
+    nmTotal = size(&mPhases);
+    let mUsed: List<Int> = [];
+    for ui in 0..nmTotal { mUsed.push(0); };
+    lim = if nmTotal < 12 { nmTotal } else { 12 };
+    for rank in 0..lim {
+        best = -1;
+        bestCost = -1;
+        for mi in 0..nmTotal {
+            if mi < size(&mUsed) && get(&mUsed, mi) = 0 {
+                cIdx = mi *| 13 +| 6;
+                if cIdx >= 0 && cIdx < size(&mNums) {
+                    c = get(&mNums, cIdx);
+                    if best < 0 || c > bestCost { best = mi; bestCost = c; };
+                };
+            };
+        };
+        if best >= 0 && best < size(&mUsed) && best < size(&mPhases) && best < size(&mOrigins) {
+            mUsed.set(best, 1);
+            if rank > 0 { dC = out.pushByte(toByte(44)); };
+            dRow = emitSliceAggAt(out, &mNums, best *| 13, &get(mPhases, best), &get(mOrigins, best));
+        };
+    };
+    return 0;
+};
+
+fn enrichCrowdingSection(diag: &String, origins: &ProofOrigins) -> String ~ {
+    ks = "\"crowding\":{;\"slice\":{;\"by_origin\":[;\"top_hubs\":[;\"by_target\":[";
+    cAt = diag.findStr(nthSeg(ks, 0), 0);
+    if cAt < 0 { return clone(diag); };
+    s = diag.asStr();
+    n = s.bytes.len;
+    cap = n +| 2048;
+    if cap < 0 { cap = 0; };
+    out = String { bytes: List::withCapacity(cap) };
+    sliceSecAt = s.findStr(nthSeg(ks, 1), cAt);
+    pos = 0;
+    for ti in 0..5 [{ affirm pos >= 0; affirm pos <= n; }] {
+        tag = nthSeg(ks, if ti < 3 { 2 } else { ti });
+        searchFrom = if ti = 0 { cAt } else if ti = 2 && sliceSecAt >= pos { sliceSecAt } else { pos };
+        if searchFrom >= 0 && searchFrom <= n {
+            found = s.findStr(tag, searchFrom);
+            if found >= searchFrom && found < n {
+                arrStart = found +| tag.bytes.len;
+                if arrStart >= pos && arrStart <= n {
+                    arrEnd = s.find(toByte(93), arrStart);
+                    if arrEnd >= arrStart && arrEnd < n {
+                        dP = out.pushStrView(s.sub(pos, arrStart));
+                        body = s.sub(arrStart, arrEnd);
+                        if ti = 2 && sliceSecAt >= 0 && found > sliceSecAt {
+                            dM = emitMergedSliceOrigins(&mut out, body, origins);
+                        } else {
+                            dE = enrichFlatArray(&mut out, body, origins);
+                        };
+                        pos = arrEnd;
+                    };
+                };
+            };
+        };
+    };
+    dRest = out.pushStrView(s.sub(pos, n));
+    return out;
+};
+
+fn enrichDiagnosticIfCrowded(e0: &Worker, input: &ProofInput, frame: &String, diagnostic: String) -> String ~ {
+    if !diagnostic.contains("\"crowding\":{") { return diagnostic; };
+    origins = proofOrigins(e0, input, frame);
+    if size(&origins.markLabels) = 0 && size(&origins.symIds) = 0 { return diagnostic; };
+    return enrichCrowdingSection(&diagnostic, &origins);
+};
+
 fn proofProbe(valPath: &String, input: &ProofInput, idx: Int, block: Int, step: Int, deep: Bool) -> StatusOut ~ {
     if idx < 0 || idx >= size(&input.spans) { return statusErr(String::fromStr("proof: missing validation frame")); };
     frame = get(&input.spans, idx).view(input.encoded.asStr());
@@ -263,6 +714,61 @@ fn proofExplanationMessage(diagnostic: &String) -> Str from diagnostic ~ {
     return diagnostic.sub(start, stop);
 };
 
+fn appendCrowdingTextSummary(out: &mut String, diagnostic: &String) -> Int writes(out) ~ {
+    ks = "\"crowding\":{;\"caps_hit\":[;  Crowding caps hit: ;\"by_origin\":[;\"templates\":{;\"saturation\":{;\"slice\":{;\"row_splits\":{;\"origin\":\";\"symbol_name\":\";\"line\":;    Top template origin: ;    Top saturation origin: ;    Top slice origin: ;unknown; (line ; [";
+    cAt = diagnostic.findStr(nthSeg(ks, 0), 0);
+    if cAt < 0 { return 0; };
+    s = diagnostic.asStr();
+    n = s.bytes.len;
+    capsKey = nthSeg(ks, 1);
+    capsAt = s.findStr(capsKey, cAt);
+    if capsAt < 0 { return 0; };
+    capsStart = capsAt +| capsKey.bytes.len;
+    if capsStart < 0 || capsStart >= n { return 0; };
+    capsEnd = s.find(toByte(93), capsStart);
+    if capsEnd <= capsStart || capsEnd >= n { return 0; };
+    d0 = out.pushStrView(nthSeg(ks, 2));
+    d1 = out.pushStrView(s.sub(capsStart, capsEnd));
+    d2 = out.pushByte(toByte(10));
+    boKey = nthSeg(ks, 3);
+    for si in 0..3 {
+        sAt = s.findStr(nthSeg(ks, 4 + si), cAt);
+        if sAt >= cAt && sAt <= n {
+            secEnd = s.findStr(nthSeg(ks, 5 + si), sAt);
+            if secEnd < sAt || secEnd > n { secEnd = n; };
+            boAt = s.findStr(boKey, sAt);
+            if boAt >= sAt && boAt +| boKey.bytes.len < secEnd {
+                objStart = boAt +| boKey.bytes.len;
+                if objStart >= 0 && objStart < secEnd && toInt(s.get(objStart)) = 123 {
+                    objEnd = s.find(toByte(125), objStart);
+                    if objEnd > objStart && objEnd < secEnd {
+                        obj = s.sub(objStart, objEnd + 1);
+                        orig = findFieldStr(obj, nthSeg(ks, 8));
+                        sym = findFieldStr(obj, nthSeg(ks, 9));
+                        ln = findFieldInt(obj, nthSeg(ks, 10));
+                        if size(&orig.bytes) > 0 || size(&sym.bytes) > 0 {
+                            d3 = out.pushStrView(nthSeg(ks, 11 + si));
+                            if size(&orig.bytes) > 0 { d5 = out.pushStr(&orig); } else { d5 = out.pushStrView(nthSeg(ks, 14)); };
+                            if let Option::Some { value: lv } = ln {
+                                d6 = out.pushStrView(nthSeg(ks, 15));
+                                d7 = pushIntDigits(out, lv);
+                                d8 = out.pushByte(toByte(41));
+                            };
+                            if size(&sym.bytes) > 0 {
+                                d9 = out.pushStrView(nthSeg(ks, 16));
+                                d10 = out.pushStr(&sym);
+                                d11 = out.pushByte(toByte(93));
+                            };
+                            d12 = out.pushByte(toByte(10));
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return 0;
+};
+
 fn appendProofTextSite(out: &mut String, site: &ProofSite, diagnostic: &String) -> Int writes(out) ~ {
     d0 = out.pushStr(&site.frame);
     if site.line > 0 {
@@ -281,6 +787,7 @@ fn appendProofTextSite(out: &mut String, site: &ProofSite, diagnostic: &String) 
     d12 = out.pushStrView("\n");
     reason = proofExplanationMessage(diagnostic);
     if !reason.isEmpty() { d13 = out.pushStrView("  "); d14 = out.pushStrView(reason); d15 = out.pushStrView("\n"); };
+    dCr = appendCrowdingTextSummary(out, diagnostic);
     if diagnostic.contains("\"default\":\"proved\"") && diagnostic.contains("\"normal\":{") && !diagnostic.contains("\"normal\":{\"code\":0,") {
         dRef = out.pushStrView("  Ordinary validation refused this frame; the first visit is not the whole result.\n");
     };
@@ -377,8 +884,9 @@ fn explainProofAt(e0: &Worker, valPath: &String, query: &ProofQuery, snap: &Stri
                 };
                 observed = proofProbe(valPath, input, idx, site.block, site.step, query.deep);
                 if !observed.ok { d1 = eprintLine(&observed.error); return 1; };
+                enriched = enrichDiagnosticIfCrowded(e0, input, &site.frame, observed.value);
                 if count > 0 && query.json { d2 = entries.pushByte(toByte(44)); };
-                d3 = appendProofSite(&mut entries, site, &sites.origins, &observed.value, query.json);
+                d3 = appendProofSite(&mut entries, site, &sites.origins, &enriched, query.json);
                 count = count +| 1;
             };
         };
@@ -409,7 +917,8 @@ fn explainFirstRefusal(e0: &Worker, valPath: &String, query: &ProofQuery, snap: 
     moved = if observed && v.block >= 0 && v.step >= 0 { proofSites(e0, input, &frame, v.block, v.step) } else { proofSitesError(String::new()) };
     if !moved.truncated && size(&moved.error.bytes) = 0 && size(&moved.sites) = 1 { site = clone(get(&moved.sites, 0)); };
     out = String::new();
-    d3 = appendProofSite(&mut out, &site, &moved.origins, &result.value, query.json);
+    enriched = enrichDiagnosticIfCrowded(e0, input, &site.frame, result.value);
+    d3 = appendProofSite(&mut out, &site, &moved.origins, &enriched, query.json);
     detail = String::fromStr(if moved.truncated { "ordinary validation did not prove this obligation; source map truncated" } else { "ordinary validation did not prove this obligation" });
     return proofPrint(query, snap, "unproved", &out, &detail);
 };

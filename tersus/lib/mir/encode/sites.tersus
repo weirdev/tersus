@@ -1,4 +1,4 @@
-import data::codec::codec { quoteName };
+import data::codec::codec { pushIntDigits, quoteName };
 import data::defs::defs { DefKind };
 import data::meta::meta { Span };
 import data::validator::validator { ExecutionStep };
@@ -12,6 +12,7 @@ import mir::full::tokens { textAt };
 enum SiteQuery {
     Position { frame: String, line: Int, col: Int, entryOnly: Bool },
     Obligation { frame: String, block: Int, step: Int },
+    Origins { frame: String },
 };
 struct ValidationSite {
     pub frame: String,
@@ -30,8 +31,11 @@ fn siteMatches(query: &SiteQuery, mark: &SourceMark, stop: Int) -> Bool ~ {
         pos = query as SiteQuery::Position;
         return pos.line = mark.span.line && (pos.col = 0 || pos.col = mark.span.col);
     };
-    key = query as SiteQuery::Obligation;
-    return key.step >= mark.step && key.step < stop;
+    if query is SiteQuery::Obligation {
+        key = query as SiteQuery::Obligation;
+        return key.step >= mark.step && key.step < stop;
+    };
+    return false;
 };
 fn collectCheckSite(entry: &CoreEntry, block: &EncBlock, mark: &SourceMark, step: Int, byKey: Bool, sites: &mut List<ValidationSite>) -> Bool writes(sites) ~ {
     if step < 0 || step >= size(&block.steps) { return true; };
@@ -73,8 +77,11 @@ struct ValidationSites { pub truncated: Bool, pub rows: List<ValidationSite> };
 
 fn siteFrameMatches(query: &SiteQuery, name: &String) -> Bool ~ {
     if query is SiteQuery::Obligation { return (query as SiteQuery::Obligation).frame = name; };
-    pos = query as SiteQuery::Position;
-    return size(&pos.frame.bytes) = 0 || pos.frame = name;
+    if query is SiteQuery::Position {
+        pos = query as SiteQuery::Position;
+        return size(&pos.frame.bytes) = 0 || pos.frame = name;
+    };
+    return (query as SiteQuery::Origins).frame = name;
 };
 fn siteBlockMatches(query: &SiteQuery, id: Int) -> Bool ~ {
     if query is SiteQuery::Obligation { return (query as SiteQuery::Obligation).block = id; };
@@ -112,11 +119,105 @@ fn validationSites(prog: &FullProgram, entries: &List<CoreEntry>, query: &SiteQu
     };
     return ValidationSites { truncated: false, rows: sites };
 };
+fn stepOriginLabel(blockId: Int, note: &String) -> String ~ {
+    n = size(&note.bytes);
+    if n > 0 {
+        ns = note.asStr();
+        tab = ns.find(toByte(9), 0);
+        if tab >= 0 && tab < n - 1 {
+            tail = ns.sub(tab + 1, n);
+            if tail.bytes.len > 0 && tail.bytes.len <= 256 { return tail.toString(); };
+        };
+        if ns.startsWith("calling ") && n <= 256 { return clone(note); };
+    };
+    if blockId = -1 { return String::fromStr("entry precondition"); };
+    return String::new();
+};
+
+fn blockStepSpan(block: &EncBlock, step: Int) -> Span ~ {
+    nm = size(&block.sourceMarks);
+    for i in 0..nm {
+        mark = &get(block.sourceMarks, i);
+        m = *mark;
+        stop = if i + 1 < nm {
+            nextMark = &get(block.sourceMarks, i + 1);
+            (*nextMark).step
+        } else {
+            block.sourceStepLimit
+        };
+        if step >= m.step && step < stop && m.span.line > 0 {
+            return m.span;
+        };
+    };
+    return Span { line: 0, col: 0 };
+};
+
+fn appendMarkLine(out: &mut String, blkId: Int, s0: Int, s1: Int, ln: Int, cl: Int, lbl: &String) -> Int writes(out) ~ {
+    q = quoteName(lbl);
+    d0 = out.pushStrView("MARK ");
+    d1 = pushIntDigits(out, blkId);
+    d2 = out.pushByte(toByte(32));
+    d3 = pushIntDigits(out, s0);
+    d4 = out.pushByte(toByte(32));
+    d5 = pushIntDigits(out, s1);
+    d6 = out.pushByte(toByte(32));
+    d7 = pushIntDigits(out, ln);
+    d8 = out.pushByte(toByte(32));
+    d9 = pushIntDigits(out, cl);
+    d10 = out.pushByte(toByte(32));
+    d11 = out.pushStr(&q);
+    return out.pushByte(toByte(10));
+};
+
+fn printValidationOrigins(entries: &List<CoreEntry>, frame: &String) -> Bool ~ {
+    out = String::fromStr("ORIGINS 1\n");
+    for entry in entries {
+        if entry.name = frame {
+            for blk in &entry.blocks {
+                ns = size(&blk.steps);
+                hasRun = false;
+                runStart = 0;
+                runLine = 0;
+                runCol = 0;
+                runLabel = String::new();
+                for si in 0..ns {
+                    sp = blockStepSpan(blk, si);
+                    stRef = &get(blk.steps, si);
+                    lbl = stepOriginLabel(blk.id, &(*stRef).note);
+                    same = hasRun && sp.line = runLine && sp.col = runCol && lbl = runLabel;
+                    if !same {
+                        if hasRun && (runLine > 0 || size(&runLabel.bytes) > 0) {
+                            dM0 = appendMarkLine(&mut out, blk.id, runStart, si - 1, runLine, runCol, &runLabel);
+                        };
+                        hasRun = true;
+                        runStart = si;
+                        runLine = sp.line;
+                        runCol = sp.col;
+                        runLabel = lbl;
+                    };
+                };
+                if hasRun && (runLine > 0 || size(&runLabel.bytes) > 0) {
+                    dM1 = appendMarkLine(&mut out, blk.id, runStart, ns - 1, runLine, runCol, &runLabel);
+                };
+            };
+            dS = out.pushStr(&entry.text);
+            dP = out.print();
+            return true;
+        };
+    };
+    dP0 = out.print();
+    return true;
+};
+
 fn printValidationSites(prog: &FullProgram, physical: Bool, query: &SiteQuery) -> Bool ~ {
     res = encodeProgramCore(prog, physical, true);
     if !res.ok {
         res.error.printError(); "\n".printError();
         return false;
+    };
+    if query is SiteQuery::Origins {
+        oq = query as SiteQuery::Origins;
+        return printValidationOrigins(&res.entries, &oq.frame);
     };
     sites = validationSites(prog, &res.entries, query);
     "SITES 1\n".print();

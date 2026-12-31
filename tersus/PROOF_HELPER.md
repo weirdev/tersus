@@ -45,6 +45,13 @@ after a write or a shadowing declaration. Compare term IDs only within one
 visit. A branch join reports the joined state, not all the facts from each
 branch. When the tool can explain a failed check, `diagnostic.visit.explanation`
 reports a reason and, where known, the read index and the two integer values.
+When a check fails or hits a search budget (`slice`, `sat`, `row`, or
+`template`), `diagnostic.visit.crowding` attributes the pressure across all
+four budgets: stored and skipped templates (`templates.by_origin`),
+saturation instance producers (`saturation.by_origin`), admitted relevance
+slice facts and hub terms (`slice.by_kind`, `slice.by_origin`,
+`slice.top_hubs`), and read-over-write split targets (`row_splits.by_target`),
+annotated with source coordinates, call origins, and symbol names.
 
 `--json` emits one versioned object. `snapshot_sha256` identifies the captured
 compiler input. A source site includes its coordinates, frame and diagnostic;

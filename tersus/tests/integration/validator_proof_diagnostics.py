@@ -21,11 +21,23 @@ def run(*values):
     return got
 
 
-def function(*blocks, equalities=()):
+def function(*blocks, equalities=(), applications=(), orders=(), different=(), variants=(), differences=()):
     # Entry 10, initial context, local bindings, term/local limits, blocks.
-    return [10, len(equalities), *(v for pair in equalities for v in pair),
-            *([0] * 9), 0, 100_000, 0, len(blocks),
-            *(v for block in blocks for v in block)]
+    return [
+        10,
+        len(equalities), *(v for pair in equalities for v in pair),
+        len(applications), *(v for app in applications for v in app),
+        0,  # constants
+        len(orders), *(v for o in orders for v in o),
+        len(different), *(v for d in different for v in d),
+        len(variants), *(v for vf in variants for v in vf),
+        0,  # fieldFunctions
+        0,  # constructorFunctions
+        0,  # constructorFields
+        len(differences), *(v for df in differences for v in df),
+        0, 100_000, 0, len(blocks),
+        *(v for block in blocks for v in block),
+    ]
 
 
 def block(block_id, steps, end=(0,)):
@@ -102,7 +114,113 @@ assert result["normal"] == {"code": 1, "hints": 1, "block": 10, "step": 0}
 assert result["visit"]["default"] == "unproved"
 assert result["visit"]["deep"] == "proved"
 assert result["visit"]["trace"]["slice_capped"]
+assert "slice" in result["visit"]["crowding"]["caps_hit"]
+assert result["visit"]["crowding"]["slice"]["capped"]
+assert result["visit"]["crowding"]["slice"]["top_hubs"]
+scoped_diag = diagnose(scoped)
+assert scoped_diag["visit"]["goal"] is None
+assert scoped_diag["visit"]["crowding"]["inner_goal"] == {"kind": "equal", "left": 1, "right": 2}
 assert diagnose(deep_only)["visit"]["deep"] == "not_requested"
 assert diagnose(deep_only, 10, 1, deep=1)["visit"] is None
 assert diagnose(deep_only)["visit"]["stored_facts"]["state_counts"]["equalities"] == 501
+
+# B1: A check proved at rung 64 (below lastRung=1024) whose small rung capped
+# a heavy sibling term must emit crowding=None (no false caps_hit: ["slice"]).
+small_rung_eqs = [(1, 2), *((1, n) for n in range(10, 30))]
+small_rung = function(block(10, [check(1, 2)]), equalities=small_rung_eqs)
+assert run(1, *small_rung) == "0 0 -1 -1 -1\n" + BASE_SUFFIX
+sr_diag = diagnose(small_rung, 10, 0)
+assert sr_diag["visit"]["default"] == "proved"
+assert sr_diag["visit"]["trace"]["proved_rung"] == 64
+assert sr_diag["visit"]["trace"]["slice_capped"] is True
+assert sr_diag["visit"]["crowding"] is None
+
+# B3: Exact termCost() = 2 admission costs: 5 for eq/order/different/difference,
+# 3 + 2 * arity for applications, and 3 for variants.
+b3_payload = function(
+    block(10, [check(1, 2)]),
+    equalities=[(1, 3)],
+    applications=[(9, 1, 10, 2, 1, 11)],  # symbol 10, arity 2 -> cost 3 + 2*2 = 7
+    orders=[(1, 4, 0)],
+    different=[(1, 5)],
+    variants=[(1, 7, 8, 1)],
+    differences=[(1, 6, 0, 1)],
+)
+b3_diag = diagnose(b3_payload)
+b3_sl = b3_diag["visit"]["crowding"]["slice"]
+assert b3_sl["by_kind"] == {
+    "equalities": 1, "applications": 1, "orders": 1,
+    "different": 1, "variants": 1, "differences": 1, "constants": 0,
+}
+assert sum(o["facts"] for o in b3_sl["by_origin"]) == 6
+assert sum(o["admitted_cost"] for o in b3_sl["by_origin"]) == 5 + 7 + 5 + 5 + 3 + 5
+
+# B5: Exact slice.top_hubs[*].skipped_by_cap — a hop-0 goal hub expanded at
+# hop 0 (weight 305 <= 1024) has skipped_by_cap=False, while a hop-1 frontier
+# hub rejected by admitted + weight > 1024 (weight 1005) has skipped_by_cap=True.
+b5_eqs = [(1, 3), *((1, n) for n in range(100, 160)), *((3, n) for n in range(200, 400))]
+b5_payload = function(block(10, [check(1, 2)]), equalities=b5_eqs)
+b5_diag = diagnose(b5_payload)
+b5_cr = b5_diag["visit"]["crowding"]
+assert "slice" in b5_cr["caps_hit"]
+assert b5_cr["slice"]["capped"] is True
+hubs_by_term = {h["term"]: h for h in b5_cr["slice"]["top_hubs"]}
+assert 3 in hubs_by_term and hubs_by_term[3]["skipped_by_cap"] is True
+assert 1 in hubs_by_term and hubs_by_term[1]["skipped_by_cap"] is False
+
+# Sibling-branch fact-span isolation & branch-join rebasing:
+# Block 10 adds pre-branch equality (1, 10) then branches to block 20 (yes) and block 30 (no).
+# Block 20 adds 4 equalities on term 1 and succeeds; block 30 adds 1 equality on term 1 and fails.
+# Rewinding/restoring spans per arrival must attribute block 30's facts to blocks 10 and 30 only,
+# never leaking sibling block 20.
+def assume_eq(left, right):
+    return (12, 0, 1, left, 1, right)
+
+
+sibling_fork = function(
+    block(
+        10,
+        [assume_eq(1, 10)],
+        end=(
+            2, 20, 30,
+            1, *assume_eq(1, 20),
+            1, *assume_eq(1, 30),
+        ),
+    ),
+    block(20, [assume_eq(1, 21), assume_eq(1, 22), assume_eq(1, 23), assume_eq(1, 24)]),
+    block(30, [assume_eq(1, 31), check(1, 2)]),
+)
+sf_diag = diagnose(sibling_fork)
+assert sf_diag["normal"] == {"code": 1, "hints": 0, "block": 30, "step": 1}
+sf_blocks = {o["block"] for o in sf_diag["visit"]["crowding"]["slice"]["by_origin"]}
+assert 20 not in sf_blocks, sf_diag["visit"]["crowding"]["slice"]["by_origin"]
+assert 30 in sf_blocks and 10 in sf_blocks, sf_diag["visit"]["crowding"]["slice"]["by_origin"]
+
+# Diamond join: blocks 20 and 30 both jump to block 40 (which adds an equality and jumps to block 50).
+# Pre-branch fact (1, 10) keeps block 10 origin; joined fact (1, 99) shared by both arms is
+# attributed to block 40 branch_join, with zero leakage from block 20 or block 30.
+diamond_join = function(
+    block(
+        10,
+        [assume_eq(1, 10)],
+        end=(
+            2, 20, 30,
+            0,
+            0,
+        ),
+    ),
+    block(20, [assume_eq(1, 99), assume_eq(1, 21)], end=(1, 40)),
+    block(30, [assume_eq(1, 99), assume_eq(1, 31)], end=(1, 40)),
+    block(40, [assume_eq(1, 41), check(1, 2)], end=(1, 50)),
+    block(50, []),
+)
+dj_diag = diagnose(diamond_join)
+assert dj_diag["normal"] == {"code": 1, "hints": 0, "block": 40, "step": 1}
+dj_origins = dj_diag["visit"]["crowding"]["slice"]["by_origin"]
+dj_blocks = {o["block"] for o in dj_origins}
+assert 20 not in dj_blocks and 30 not in dj_blocks, dj_origins
+assert 10 in dj_blocks, dj_origins
+assert any(o["block"] == 40 and o["phase"] == "branch_join" for o in dj_origins), dj_origins
+assert any(o["block"] == 40 and o["phase"] == "block_step" for o in dj_origins), dj_origins
+
 print("validator proof diagnostics: passed")
