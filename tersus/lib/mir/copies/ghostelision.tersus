@@ -95,9 +95,72 @@ fn rowHasConstFnFrom(row: &List<Token>, start: Int) -> Bool ~ {
     };
     return false;
 };
+fn ghostElideAllowed(
+    inRetained: Bool,
+    hasMayDiv: Bool,
+    hasAssume: Bool,
+    hasUnmappedCycle: Bool,
+    proofCoveredByBody: Bool,
+    hasDisqualifyingType: Bool
+) -> Bool
+    [{}]
+    [{
+        affirm return === true => inRetained === true;
+        affirm return === true => hasMayDiv === false;
+        affirm return === true => hasAssume === false;
+        affirm return === true => hasUnmappedCycle === false;
+        affirm return === true => proofCoveredByBody === true;
+        affirm return === true => hasDisqualifyingType === false;
+    }]
+{
+    if !inRetained { return false; };
+    if hasMayDiv { return false; };
+    if hasAssume { return false; };
+    if hasUnmappedCycle { return false; };
+    if !proofCoveredByBody { return false; };
+    if hasDisqualifyingType { return false; };
+    return true;
+};
+ghost fn lemmaGhostElisionNonInterference(
+    inRetained: Bool,
+    hasMayDiv: Bool,
+    hasAssume: Bool,
+    hasUnmappedCycle: Bool,
+    proofCoveredByBody: Bool,
+    hasDisqualifyingType: Bool
+) -> Int
+    [{
+        affirm ghostElideAllowed(inRetained, hasMayDiv, hasAssume, hasUnmappedCycle, proofCoveredByBody, hasDisqualifyingType) === true;
+    }]
+    [{
+        affirm inRetained === true;
+        affirm hasMayDiv === false;
+        affirm hasAssume === false;
+        affirm hasUnmappedCycle === false;
+        affirm proofCoveredByBody === true;
+        affirm hasDisqualifyingType === false;
+    }]
+{
+    return 0;
+};
 fn validationIdIsAssume(arena: &List<AstNode>, id: Int) -> Bool ~ {
-    n = validationNode(arena, id);
-    return n is AstNode::Validation && (n as AstNode::Validation).value is AstValidation::Assume;
+    let seen: HashSet<Int> = HashSet::new();
+    let stack: List<Int> = [id];
+    while size(&stack) > 0 ~ {
+        (stack2, cur) = listPopValue(stack);
+        stack = stack2;
+        if seen.insert(cur) {
+            n = validationNode(arena, cur);
+            if n is AstNode::Validation && (n as AstNode::Validation).value is AstValidation::Assume { return true; };
+            s = statementAt(arena, cur);
+            if s is AstStatement::Block {
+                for vid in validationBlockItems(arena, cur) {
+                    if !seen.contains(&vid) { stack.push(vid); };
+                };
+            };
+        };
+    };
+    return false;
 };
 fn elideFrameKey(fnName: &String, curParams: &List<String>, paramMap: &HashMap<String, String>, inProof: Bool) -> String ~ {
     out = String::new();
@@ -281,6 +344,8 @@ fn elideAddTarget(
     program: &FullProgram,
     sources: &CopySources,
     instMap: &HashMap<String, Int>,
+    invGenerics: &HashSet<String>,
+    curBoundedSizes: &List<String>,
     ngCache: &HashSet<String>,
     curFnName: &String,
     curHeader: &List<Token>,
@@ -328,7 +393,10 @@ fn elideAddTarget(
             if wordIs(arg, 0, "size") {
                 if !(size(arg) = 3 && (wordIs(arg, 1, "c") || wordIs(arg, 1, "p"))) { return false; };
             };
-            if wordIs(arg, 0, "type") { typeArgs.push(clone(arg)); };
+            if wordIs(arg, 0, "type") {
+                if typeRangeDisqualifiesElision(arg, 1, size(arg), invGenerics, curBoundedSizes) { return false; };
+                typeArgs.push(clone(arg));
+            };
         };
         if size(&typeArgs) != size(&cParams) { return false; };
         let nextMap: HashMap<String, String> = HashMap::new();
@@ -363,6 +431,8 @@ fn analyzeProofRow(
     program: &FullProgram,
     sources: &CopySources,
     instMap: &HashMap<String, Int>,
+    invGenerics: &HashSet<String>,
+    curBoundedSizes: &List<String>,
     arena: &List<AstNode>,
     ngCache: &HashSet<String>,
     row: &List<Token>,
@@ -398,12 +468,12 @@ fn analyzeProofRow(
     for ni in 0..pns.size() {
         if ni < pns.size() {
             nm = pns.elementRef(ni);
-            if !elideAddTarget(program, sources, instMap, ngCache, curFnName, curHeader, curParams, curParamMap, nm, true, false, pending, edges, seenBodyBc, bodyBoundCalls, proofBcKeys) {
+            if !elideAddTarget(program, sources, instMap, invGenerics, curBoundedSizes, ngCache, curFnName, curHeader, curParams, curParamMap, nm, true, false, pending, edges, seenBodyBc, bodyBoundCalls, proofBcKeys) {
                 return false;
             };
             eIdx = curEnvFns.lookupIndex(nm);
             if eIdx >= 0 {
-                if !elideAddTarget(program, sources, instMap, ngCache, curFnName, curHeader, curParams, curParamMap, curEnvFns.valueRefAt(eIdx), true, true, pending, edges, seenBodyBc, bodyBoundCalls, proofBcKeys) {
+                if !elideAddTarget(program, sources, instMap, invGenerics, curBoundedSizes, ngCache, curFnName, curHeader, curParams, curParamMap, curEnvFns.valueRefAt(eIdx), true, true, pending, edges, seenBodyBc, bodyBoundCalls, proofBcKeys) {
                     return false;
                 };
             };
@@ -421,7 +491,7 @@ fn analyzeProofRow(
                     if eend >= 0 && eend > eat +| 1 {
                         if eat < size(row) && HashSet::contains(&pns, &get(row, eat).text) && eend = eat +| 4 && wordIs(row, eat +| 1, "const") && wordIs(row, eat +| 2, "fn") {
                             tn = textAt(row, eat +| 3);
-                            if !elideAddTarget(program, sources, instMap, ngCache, curFnName, curHeader, curParams, curParamMap, &tn, true, true, pending, edges, seenBodyBc, bodyBoundCalls, proofBcKeys) {
+                            if !elideAddTarget(program, sources, instMap, invGenerics, curBoundedSizes, ngCache, curFnName, curHeader, curParams, curParamMap, &tn, true, true, pending, edges, seenBodyBc, bodyBoundCalls, proofBcKeys) {
                                 return false;
                             };
                         };
@@ -693,7 +763,11 @@ fn analyzeGhostBodyElision(
     root: &String,
     ngCache: &mut HashSet<String>
 ) -> GhostElideInfo ~ {
-    if !HashSet::contains(retainedSet, root) { return noElideInfo(); };
+    inRetained = HashSet::contains(retainedSet, root);
+    if !inRetained { return noElideInfo(); };
+    hasMayDiv = false;
+    hasAssume = false;
+    hasDisqualType = false;
     rfi = HashMap::lookup(&sources.functions, root, 0 - 1);
     if rfi < 0 || rfi >= size(&program.functions) { return noElideInfo(); };
     rootFn = get(&program.functions, rfi);
@@ -741,6 +815,7 @@ fn analyzeGhostBodyElision(
                 return noElideInfo();
             };
             if hasMayDiverge(fun, arena) {
+                hasMayDiv = true;
                 return noElideInfo();
             };
             let curBoundedSizes: List<String> = [];
@@ -794,16 +869,22 @@ fn analyzeGhostBodyElision(
                 lid = integerAt(&d.tokens, 1).unwrapOr(0);
                 if !frame.isRoot || !HashSet::contains(&rootKeptLocals, &lid) {
                     lStart = if wordIs(&d.tokens, 3, "some") { 5 } else { 4 };
-                    if typeRangeDisqualifiesElision(&d.tokens, lStart, size(&d.tokens), invGenerics, &curBoundedSizes) { return noElideInfo(); };
+                    if typeRangeDisqualifiesElision(&d.tokens, lStart, size(&d.tokens), invGenerics, &curBoundedSizes) {
+                        hasDisqualType = true;
+                        return noElideInfo();
+                    };
                 };
             };
             if !frame.isRoot {
                 retAt = intsEnd(&fun.header, 3) +| 1;
                 if wordIs(&fun.header, retAt, "some") {
                     retEnd = typeEnd(&fun.header, retAt +| 1);
-                    if typeRangeDisqualifiesElision(&fun.header, retAt +| 1, retEnd, invGenerics, &curBoundedSizes) { return noElideInfo(); };
+                    if typeRangeDisqualifiesElision(&fun.header, retAt +| 1, retEnd, invGenerics, &curBoundedSizes) {
+                        hasDisqualType = true;
+                        return noElideInfo();
+                    };
                 };
-                if !analyzeProofRow(program, sources, instMap, arena, ngCache, &fun.spec, &curEnvFns, &frame.fnName, &fun.header, &curParams, &frame.paramMap, &mut pending, &mut edges, &mut seenBodyBc, &mut bodyBoundCalls, &mut proofBcKeys) {
+                if !analyzeProofRow(program, sources, instMap, invGenerics, &curBoundedSizes, arena, ngCache, &fun.spec, &curEnvFns, &frame.fnName, &fun.header, &curParams, &frame.paramMap, &mut pending, &mut edges, &mut seenBodyBc, &mut bodyBoundCalls, &mut proofBcKeys) {
                     return noElideInfo();
                 };
                 while checkedEdges < size(&edges)
@@ -821,18 +902,19 @@ fn analyzeGhostBodyElision(
             if skipBody { tainted.insertBorrowed(&frame.fnName); };
             if !skipBody {
                 for lp in &fun.loops {
-                    if !analyzeProofRow(program, sources, instMap, arena, ngCache, &lp.tokens, &curEnvFns, &frame.fnName, &fun.header, &curParams, &frame.paramMap, &mut pending, &mut edges, &mut seenBodyBc, &mut bodyBoundCalls, &mut proofBcKeys) {
+                    if !analyzeProofRow(program, sources, instMap, invGenerics, &curBoundedSizes, arena, ngCache, &lp.tokens, &curEnvFns, &frame.fnName, &fun.header, &curParams, &frame.paramMap, &mut pending, &mut edges, &mut seenBodyBc, &mut bodyBoundCalls, &mut proofBcKeys) {
                         return noElideInfo();
                     };
                 };
                 for b in &fun.blocks {
                     for row in &b.lines {
                         w0 = textStrAt(row, 0);
-                        if w0.same("assumes") || w0.same("assignref") { return noElideInfo(); };
+                        if w0.same("assumes") { hasAssume = true; return noElideInfo(); };
+                        if w0.same("assignref") { return noElideInfo(); };
                         if w0.same("ghost") {
-                            if wordIs(row, 1, "axiom") || wordIs(row, 1, "proof") || wordIs(row, 1, "function") { return noElideInfo(); };
+                            if wordIs(row, 1, "axiom") || wordIs(row, 1, "proof") || wordIs(row, 1, "function") { hasAssume = true; return noElideInfo(); };
                             if wordIs(row, 1, "validation") {
-                                if !analyzeProofRow(program, sources, instMap, arena, ngCache, row, &curEnvFns, &frame.fnName, &fun.header, &curParams, &frame.paramMap, &mut pending, &mut edges, &mut seenBodyBc, &mut bodyBoundCalls, &mut proofBcKeys) {
+                                if !analyzeProofRow(program, sources, instMap, invGenerics, &curBoundedSizes, arena, ngCache, row, &curEnvFns, &frame.fnName, &fun.header, &curParams, &frame.paramMap, &mut pending, &mut edges, &mut seenBodyBc, &mut bodyBoundCalls, &mut proofBcKeys) {
                                     return noElideInfo();
                                 };
                             };
@@ -851,7 +933,7 @@ fn analyzeGhostBodyElision(
                             if !(wordIs(row, 1, "const") && wordIs(row, 2, "fn")) || size(row) < 5 { return noElideInfo(); };
                             if rowHasConstFnFrom(row, 5) { return noElideInfo(); };
                             callee = textAt(row, 3);
-                            if !elideAddTarget(program, sources, instMap, ngCache, &frame.fnName, &fun.header, &curParams, &frame.paramMap, &callee, frame.inProof, true, &mut pending, &mut edges, &mut seenBodyBc, &mut bodyBoundCalls, &mut proofBcKeys) {
+                            if !elideAddTarget(program, sources, instMap, invGenerics, &curBoundedSizes, ngCache, &frame.fnName, &fun.header, &curParams, &frame.paramMap, &callee, frame.inProof, true, &mut pending, &mut edges, &mut seenBodyBc, &mut bodyBoundCalls, &mut proofBcKeys) {
                                 return noElideInfo();
                             };
                         } else if rowHasConstFnFrom(row, 1) {
@@ -869,12 +951,15 @@ fn analyzeGhostBodyElision(
             };
         };
     };
+    proofCovered = true;
     for pi in 0..proofBcKeys.size() {
         if pi < proofBcKeys.size() && !HashSet::contains(&seenBodyBc, proofBcKeys.elementRef(pi)) {
-            return noElideInfo();
+            proofCovered = false;
         };
     };
-    if elideHasUnmappedCycle(&edges) { return noElideInfo(); };
+    hasUnmapCyc = if proofCovered { elideHasUnmappedCycle(&edges) } else { true };
+    if !ghostElideAllowed(inRetained, hasMayDiv, hasAssume, hasUnmapCyc, proofCovered, hasDisqualType) { return noElideInfo(); };
+    ghost dElideOk = lemmaGhostElisionNonInterference(inRetained, hasMayDiv, hasAssume, hasUnmapCyc, proofCovered, hasDisqualType);
     // Cache pure non-generic, fact-free callees whose entire reachable subgraph passed elision.
     taintChanged = true;
     while taintChanged ~ {

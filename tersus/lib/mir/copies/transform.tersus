@@ -4,6 +4,7 @@ import std::core::types { Option };
 import data::ast::ast { AstNode };
 import data::codec::codec { Token, isClosureModeWord, isImplicitRegionParamStr, isRegionParamName };
 import data::defs::defs { DefKind, LangItem, defCanonicalName };
+import data::intrinsics::intrinsics { isGhostIntrinsic, isPureIntrinsic, mirIntrinsicFromWord };
 import data::meta::meta { FnMeta };
 
 import mir::copies::calls {
@@ -1954,9 +1955,172 @@ fn transformConstFnCall(program: &FullProgram, cx: &CopyRowCx, row: &List<Token>
     before.push(assignRow(dest, &prepared.value)); before.push(gotoRow(next));
     return before;
 };
-fn transformTerminator(program: &FullProgram, cx: &CopyRowCx, row: &List<Token>, before: List<List<Token>>, st: &mut CopyWalk) -> List<List<Token>> ~ {
+fn canMaterializeBoundBorrow(
+    isBorrow: Bool,
+    isMutBorrow: Bool,
+    isTemp: Bool,
+    useCount: Int,
+    envUsed: Bool,
+    disturbedAfter: Bool
+) -> Bool
+    [{}]
+    [{
+        affirm return === true => isBorrow === true;
+        affirm return === true => isMutBorrow === false;
+        affirm return === true => isTemp === true;
+        affirm return === true => useCount <= 1;
+        affirm return === true => envUsed === false;
+        affirm return === true => disturbedAfter === false;
+    }]
+{
+    if !isBorrow { return false; };
+    if isMutBorrow { return false; };
+    if !isTemp { return false; };
+    if useCount > 1 { return false; };
+    if envUsed { return false; };
+    if disturbedAfter { return false; };
+    return true;
+};
+ghost fn lemmaMaterializeNeverDropsLiveBorrow(
+    isBorrow: Bool,
+    isMutBorrow: Bool,
+    isTemp: Bool,
+    useCount: Int,
+    envUsed: Bool,
+    disturbedAfter: Bool
+) -> Int
+    [{
+        affirm canMaterializeBoundBorrow(isBorrow, isMutBorrow, isTemp, useCount, envUsed, disturbedAfter) === true;
+    }]
+    [{
+        affirm isBorrow === true;
+        affirm isMutBorrow === false;
+        affirm isTemp === true;
+        affirm useCount <= 1;
+        affirm envUsed === false;
+        affirm disturbedAfter === false;
+    }]
+{
+    return 0;
+};
+fn canReuseReadPlace(
+    at: Int,
+    limit: Int,
+    totalLen: Int,
+    baseMutatedAfter: Bool,
+    hasMemWriteAfter: Bool
+) -> Bool
+    [{}]
+    [{
+        affirm return === true => at >= 0;
+        affirm return === true => at < limit;
+        affirm return === true => limit <= totalLen;
+        affirm return === true => baseMutatedAfter === false;
+        affirm return === true => hasMemWriteAfter === false;
+    }]
+{
+    if at < 0 { return false; };
+    if at >= limit { return false; };
+    if limit > totalLen { return false; };
+    if baseMutatedAfter { return false; };
+    if hasMemWriteAfter { return false; };
+    return true;
+};
+ghost fn lemmaClonePlaceRespectsMutationBarrier(
+    at: Int,
+    limit: Int,
+    totalLen: Int,
+    baseMutatedAfter: Bool,
+    hasMemWriteAfter: Bool
+) -> Int
+    [{
+        affirm canReuseReadPlace(at, limit, totalLen, baseMutatedAfter, hasMemWriteAfter) === true;
+    }]
+    [{
+        affirm at >= 0;
+        affirm at < limit;
+        affirm baseMutatedAfter === false;
+        affirm hasMemWriteAfter === false;
+    }]
+{
+    return 0;
+};
+fn envRowUsesLocal(row: &List<Token>, id: Int) -> Bool ~ {
+    p = envStart(row);
+    if p < 0 { return false; };
+    n = numberAt(row, p +| 1);
+    if n <= 0 { return false; };
+    at = p +| 2;
+    if at < 0 { return false; };
+    for i in 0..n [{ affirm at >= 0; }] {
+        if !quotedAt(row, at) { return false; };
+        end = operandEnd(row, at +| 1);
+        if end < 0 { return false; };
+        ol = operandLocal(row, at +| 1);
+        if ol is Option::Some && (ol as Option::Some).value = id { return true; };
+        at = end;
+    };
+    return false;
+};
+fn localUsedInEnv(fun: &FullFunction, id: Int) -> Bool ~ {
+    if envRowUsesLocal(&fun.env, id) { return true; };
+    for lp in &fun.loops {
+        if envRowUsesLocal(&lp.tokens, id) { return true; };
+    };
+    for b in &fun.blocks {
+        for row in &b.lines {
+            if wordIs(row, 0, "ghost") && envRowUsesLocal(row, id) { return true; };
+        };
+    };
+    return false;
+};
+fn hasInterveningDisturbance(before: &List<List<Token>>, start: Int, end: Int, localA: Int, localB: Int) -> (Bool, Bool) ~ {
+    n = size(before);
+    lim = if end < n { end } else { n };
+    if start < 0 || start >= lim { return (false, false); };
+    targetMut = false;
+    memWrite = false;
+    for k in start..lim {
+        row = get(before, k);
+        w0 = textStrAt(row, 0);
+        if w0.same("assignref") || w0.same("drop") {
+            memWrite = true;
+            if w0.same("drop") {
+                dl = integerAt(row, 1).unwrapOr(0 - 1);
+                if dl = localA || dl = localB { targetMut = true; };
+            } else {
+                rl = integerAt(row, 1).unwrapOr(0 - 1);
+                if rl = localA || rl = localB { targetMut = true; };
+            };
+        } else if w0.same("assign") || w0.same("peek") {
+            dst = integerAt(row, 1).unwrapOr(0 - 1);
+            if dst = localA || dst = localB { targetMut = true; };
+            if wordIs(row, 2, "borrowmut") || wordIs(row, 2, "takefield") || wordIs(row, 2, "taketupleindex") {
+                memWrite = true;
+            } else if wordIs(row, 2, "listop") {
+                opOpt = if size(row) > 3 { mirIntrinsicFromWord(&get(row, 3).text) } else { Option::None };
+                if opOpt is Option::None {
+                    memWrite = true;
+                } else {
+                    opVal = (opOpt as Option::Some).value;
+                    if !isPureIntrinsic(opVal) && !isGhostIntrinsic(opVal) {
+                        memWrite = true;
+                    };
+                };
+            };
+            for site in rvalueSites([], row, 2) {
+                if site.kind is RowKind::Operand && wordIs(row, site.at, "move") {
+                    ml = integerAt(row, site.at +| 1).unwrapOr(0 - 1);
+                    if ml = localA || ml = localB { targetMut = true; };
+                };
+            };
+        };
+    };
+    return (targetMut, memWrite);
+};
+fn transformTerminator(program: &FullProgram, generic: &FullFunction, cx: &CopyRowCx, row: &List<Token>, before: List<List<Token>>, st: &mut CopyWalk) -> List<List<Token>> ~ {
     if !wordIs(row, 0, "call") { before.push(rewriteSites(program, cx, clone(row), &mut *st)); return before; };
-    materialized = materializeBoundClone(program, cx, parseCopyCall(row), before, &mut *st);
+    materialized = materializeBoundClone(program, generic, cx, parseCopyCall(row), before, &mut *st);
     call = materialized.call; before = materialized.before;
     if wordIs(&call.callee, 0, "const") && wordIs(&call.callee, 1, "fn") && 2 < size(&call.callee) {
         n = &get(call.callee, 2).text;
@@ -1977,6 +2141,23 @@ fn transformTerminator(program: &FullProgram, cx: &CopyRowCx, row: &List<Token>,
     };
     before.push(callRow(&callee, &args, [], call.dest, call.next));
     return before;
+};
+fn refDepth(ts: &List<Token>) -> Int ~ {
+    n = size(ts);
+    p = 0;
+    d = 0;
+    while p < n [{ affirm p >= 0; affirm p <= n; }] shrinks n - p {
+        if wordIs(ts, p, "ref") || wordIs(ts, p, "mutref") || wordIs(ts, p, "sref") {
+            p = p + 1;
+            d = d +| 1;
+        } else if p + 1 < n && (wordIs(ts, p, "lref") || wordIs(ts, p, "lmutref")) {
+            p = p + 2;
+            d = d +| 1;
+        } else {
+            return d;
+        };
+    };
+    return d;
 };
 struct WrittenBody { pub blocks: List<WrittenBlock>, pub arena: List<AstNode> };
 fn transformBlock(program: &FullProgram, bindings: &CopyCx, renames: &HashMap<String,String>, constants: &HashMap<Int,String>, generic: &FullFunction, fun: &FullFunction, block: &FullBlock, blocks: List<WrittenBlock>, arena: List<AstNode>, st: &mut CopyWalk) -> WrittenBody ~ {
@@ -2007,6 +2188,12 @@ fn transformBlock(program: &FullProgram, bindings: &CopyCx, renames: &HashMap<St
                     if t is CopyTarget::InlineCopy {
                         value = transformOperand(program, &cx, &a, &mut *st);
                         if !(*st).error.eqStr("") { return WrittenBody { blocks: blocks, arena: arena }; };
+                        srcTy = localTypeOf(fun, (id as Option::Some).value);
+                        if refDepth(&srcTy) > refDepth(&concrete) {
+                            plain = plainInput(fun, &value, &mut *st);
+                            before = appendRows(before, &plain.before);
+                            value = plain.value;
+                        };
                         useRv = appendTokens([word(String::fromStr("use"))], &value);
                         before.push(assignRow(dest, &useRv));
                         split = true;
@@ -2035,7 +2222,7 @@ fn transformBlock(program: &FullProgram, bindings: &CopyCx, renames: &HashMap<St
         if !(*st).error.eqStr("") { return WrittenBody { blocks: blocks, arena: arena }; };
     };
     term = get(&block.lines, n - 1);
-    before = transformTerminator(program, &cx, term, before, &mut *st);
+    before = transformTerminator(program, generic, &cx, term, before, &mut *st);
     inlined = false;
     if wordIs(term, 0, "call") && size(before) > 0 { inlined = wordIs(get(&before, size(before) - 1), 0, "goto"); };
     blocks.push(WrittenBlock { block: FullBlock { id: at, lines: before }, inlined: inlined });
@@ -2146,7 +2333,7 @@ fn placeRead(program: &FullProgram, root: Int, rootTy: &List<Token>, borrow: &Li
     };
     return InlineInput { before: before, value: value };
 };
-fn materializeBoundClone(program: &FullProgram, cx: &CopyRowCx, call: CopyCallRow, before: List<List<Token>>, st: &mut CopyWalk) -> MaterializedClone ~ {
+fn materializeBoundClone(program: &FullProgram, generic: &FullFunction, cx: &CopyRowCx, call: CopyCallRow, before: List<List<Token>>, st: &mut CopyWalk) -> MaterializedClone ~ {
     if wordIs(&call.callee, 0, "const") && wordIs(&call.callee, 1, "fn") && size(call.args) = 1 {
         arg = get(&call.args, 0);
         if wordIs(arg, 0, "copy") {
@@ -2161,15 +2348,30 @@ fn materializeBoundClone(program: &FullProgram, cx: &CopyRowCx, call: CopyCallRo
                         at = n - 1 - i;
                         row = get(&before, at);
                         if wordIs(row, 0, "assign") && integerAt(row, 1).unwrapOr(0) = local && (wordIs(row, 2, "borrow") || wordIs(row, 2, "borrowmut")) {
+                            isBor = wordIs(row, 2, "borrow");
+                            isMutBor = wordIs(row, 2, "borrowmut");
                             root = integerAt(row, 3).unwrapOr(0);
-                            rootTy = localTypeOf(cx.fun, root);
-                            if size(rootTy) > 0 && cloneByValue(program, &ty) {
-                                read = placeRead(program, root, &rootTy, row, &mut *st);
-                                if size(read.value) > 0 {
-                                    rows = []; for j in 0..at { rows.push(clone(get(&before, j))); };
-                                    rows = appendRows(rows, &read.before);
-                                    for j in at + 1..n { rows.push(clone(get(&before, j))); };
-                                    return MaterializedClone { call: CopyCallRow { args: [read.value], ..call }, before: rows };
+                            isTemp = localIsTemporary(generic, local);
+                            useCount = if isBor && isTemp { localUses(generic, local) } else { 2 };
+                            envUsed = if isBor && isTemp && useCount <= 1 { localUsedInEnv(generic, local) } else { true };
+                            (tMut, mWrite) = if isBor && isTemp && useCount <= 1 && !envUsed {
+                                hasInterveningDisturbance(&before, at +| 1, n, local, root)
+                            } else {
+                                (true, true)
+                            };
+                            disturbed = tMut || mWrite;
+                            if canMaterializeBoundBorrow(isBor, isMutBor, isTemp, useCount, envUsed, disturbed) {
+                                ghost dSafeMat = lemmaMaterializeNeverDropsLiveBorrow(isBor, isMutBor, isTemp, useCount, envUsed, disturbed);
+                                rootTy = localTypeOf(cx.fun, root);
+                                if size(rootTy) > 0 && cloneByValue(program, &ty) {
+                                    read = placeRead(program, root, &rootTy, row, &mut *st);
+                                    if size(read.value) > 0 {
+                                        rows = []; for j in 0..at { rows.push(clone(get(&before, j))); };
+                                        rows = appendRows(rows, &read.before);
+                                        for j in at + 1..n { rows.push(clone(get(&before, j))); };
+                                        call.args = [read.value];
+                                        return MaterializedClone { call: call, before: rows };
+                                    };
                                 };
                             };
                             return MaterializedClone { call: call, before: before };
@@ -2183,31 +2385,47 @@ fn materializeBoundClone(program: &FullProgram, cx: &CopyRowCx, call: CopyCallRo
     return MaterializedClone { call: call, before: before };
 };
 struct ClonePlace { pub found: Bool, pub root: Int, pub steps: List<List<Token>> };
-fn placeOfClone(before: &List<List<Token>>, local: Int) -> ClonePlace ~ {
+fn placeOfCloneUpTo(before: &List<List<Token>>, local: Int, limit: Int) -> ClonePlace
+    [{ affirm limit >= 0; affirm limit <= size(before); }]
+    [{}] ~ {
     n = size(before);
-    for i in 0..n {
-        row = get(before, n - 1 - i);
+    for i in 0..limit {
+        at = limit - 1 - i;
+        row = get(before, at);
         if (wordIs(row, 0, "assign") || wordIs(row, 0, "peek")) && integerAt(row, 1).unwrapOr(0) = local {
             if wordIs(row, 2, "readfield") && wordIs(row, 3, "copy") {
-                place = placeOfClone(before, integerAt(row, 4).unwrapOr(0));
-                if place.found {
-                    step = appendTokens([word(String::fromStr("field"))], sliceTokens(row, 5, 7));
-                    place.steps.push(step);
-                    return place;
+                base = integerAt(row, 4).unwrapOr(0);
+                (baseMut, memWr) = hasInterveningDisturbance(before, at +| 1, n, local, base);
+                if canReuseReadPlace(at, limit, n, baseMut, memWr) {
+                    ghost dBarrier1 = lemmaClonePlaceRespectsMutationBarrier(at, limit, n, baseMut, memWr);
+                    place = placeOfCloneUpTo(before, base, at);
+                    if place.found {
+                        step = appendTokens([word(String::fromStr("field"))], sliceTokens(row, 5, 7));
+                        place.steps.push(step);
+                        return place;
+                    };
                 };
             };
             if wordIs(row, 2, "listop") && wordIs(row, 3, "get") && numberAt(row, 4) = 2 && wordIs(row, 5, "copy") && wordIs(row, 7, "const") {
-                place = placeOfClone(before, integerAt(row, 6).unwrapOr(0));
-                if place.found {
-                    step = appendTokens([word(String::fromStr("index"))], sliceTokens(row, 7, size(row)));
-                    place.steps.push(step);
-                    return place;
+                base = integerAt(row, 6).unwrapOr(0);
+                (baseMut, memWr) = hasInterveningDisturbance(before, at +| 1, n, local, base);
+                if canReuseReadPlace(at, limit, n, baseMut, memWr) {
+                    ghost dBarrier2 = lemmaClonePlaceRespectsMutationBarrier(at, limit, n, baseMut, memWr);
+                    place = placeOfCloneUpTo(before, base, at);
+                    if place.found {
+                        step = appendTokens([word(String::fromStr("index"))], sliceTokens(row, 7, size(row)));
+                        place.steps.push(step);
+                        return place;
+                    };
                 };
             };
             return ClonePlace { found: false, root: local, steps: [] };
         };
     };
     return ClonePlace { found: true, root: local, steps: [] };
+};
+fn placeOfClone(before: &List<List<Token>>, local: Int) -> ClonePlace ~ {
+    return placeOfCloneUpTo(before, local, size(before));
 };
 fn cloneInput(cx: &CopyRowCx, before: &List<List<Token>>, value: &List<Token>, st: &mut CopyWalk) -> InlineInput ~ {
     if wordIs(value, 0, "copy") {
