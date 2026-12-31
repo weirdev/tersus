@@ -72,6 +72,20 @@ affirm get(xs, 2) = 0;
 
 When updating an existing list, you may need a second `forall`. In [update_list.tersus](examples/update_list.tersus), the suffix `i..size(a)` still matches the input. That's why the next read has the original value. A `continue` must restore the invariant and make progress. A `break` reaches the next statement without proving the loop condition false. See [loop invariants](LANGUAGE.md#loop-invariants) and [termination](LANGUAGE.md#termination).
 
+## Choose the arithmetic you mean
+
+For a sum that must fit, state `affirm Int::fits(a + b);` in the input contract. For a sum that may exceed `Int`, give the calculation a wider result type. For a sum that can fail, import `std::num` and use `a.checkedAdd(b)`. Reserve wrapping and saturating arithmetic for algorithms that actually require those results.
+
+```tersus test:run-eq
+// stdout: 18446744073709551615
+fn distance(lo: Int, hi: Int) -> I128 {
+    return hi - lo;
+};
+return distance(Int::MIN, Int::MAX);
+```
+
+The declared result widens both inputs before the subtraction. Casting the result with `(hi - lo) as I128` would be too late. [Choosing the width of a calculation](LANGUAGE.md#choosing-the-width-of-a-calculation) explains which operations take their width from the destination.
+
 ## When a proof fails
 
 For a scratch example, use a temporary directory outside the checkout. Start with `./tersus check /tmp/work.tersus`. For a validation refusal, run `./tersus proof explain /tmp/work.tersus`. Read the first failed goal before changing code.

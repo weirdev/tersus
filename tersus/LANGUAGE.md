@@ -29,7 +29,7 @@ A test belongs to the file that declares it, so it can inspect a private field w
 ```tersus test:check-pass
 struct Counter { value: Int };
 fn increment(n: Int) -> Int
-    [{ affirm n < 9223372036854775807; }]
+    [{ affirm n < Int::MAX; }]
     [{ affirm return = n + 1; }]
 {
     return n + 1;
@@ -285,7 +285,7 @@ So a fact a goal needs has to be within its reach. An `affirm` close to the goal
 
 ```tersus test:check-pass
 fn advanceSix(x: Int) -> Int
-    [{ affirm x <= 9223372036854775807 - 6; }]
+    [{ affirm x <= Int::MAX - 6; }]
     [{ affirm return > x; }]
 {
     a = x + 1;
@@ -324,9 +324,89 @@ Integer literals can be negative: `-1`, `[-1, 2]`.
 
 `Int` is a 64-bit signed integer, from `-9223372036854775808` to `9223372036854775807`.
 
-- A literal outside that range is a parse error (`Integer literal out of range`).
+- An unconstrained integer literal defaults to `Int`. An explicit suffix or expected type can select another width. The literal must fit that type.
 - Checked `+`, `-`, `*` and `/` whose result can leave `[MIN(T), MAX(T)]` (including `9223372036854775807 + 1` and `-9223372036854775808 / -1`) are rejected at compile time by the validator rather than trapping or silently wrapping at runtime. `%` cannot overflow (with divisor proven non-zero). Use explicit wrapping (`+%`, `-%`, `*%`) or saturating (`+|`, `-|`, `*|`) operators when wrap-around or clamping semantics are intended.
-- Inside proof contexts (`affirm`, `define`, `rewrite`, `invariant`, `shrinks`), arithmetic is mathematically unbounded. Checked arithmetic in runtime and `ghost` code proves its result stays in `[-9223372036854775808, 9223372036854775807]` using bounds or preconditions (`affirm n < 9223372036854775807;`); inside a `ghost fn`, unnamed arithmetic temps that only feed comparisons or further exact arithmetic remain exact.
+- Inside proof contexts (`affirm`, `define`, `rewrite`, `invariant`, `shrinks`), arithmetic is mathematically unbounded. Checked arithmetic in runtime and `ghost` code proves its result stays in `[-9223372036854775808, 9223372036854775807]` using bounds or preconditions (`affirm n < Int::MAX;`); inside a `ghost fn`, unnamed arithmetic temps that only feed comparisons or further exact arithmetic remain exact.
+
+### Choosing the width of a calculation
+
+A value can widen implicitly if **every** value of its source type fits in the destination. The compiler uses the type, not facts about the current value. `U32` can widen to `I64`; `I32` cannot widen to `U64`, even if you just proved it positive. A narrower conversion needs `as` and a proof. No integer-to-float conversion is implicit.
+
+A typed local, assignment, concrete parameter or function result gives checked arithmetic an expected type. The compiler widens the operands before evaluating `+`, `-`, `*`, `/`, `%` or unary minus. The result below is exact even though the same addition in `Int` would overflow:
+
+```tersus test:run-eq
+// stdout: 9223372036854775808
+fn next(n: Int) -> I128 [{}] [{ affirm return = n + 1; }] {
+    return n + 1;
+};
+return next(Int::MAX);
+```
+
+An explicit cast converts the operand **after** it has been evaluated. Use `(a as I128) + b` to widen before adding. `(a + b) as I128` cannot rescue a sum that already overflowed. An inferred local also fixes the type of its initializer. A caller cannot change how a function computes its own result.
+
+Without an expected type, ordinary arithmetic and comparisons on two typed integer operands use the smallest common lossless type. `I32` and `U32` meet at `I64`. There is no common type for `I128` and `U128`. Equal-range size and fixed-width operands use the fixed-width type when mixed. Value conversion does not make a `&U32` a `&I64` or a `List<U32>` a `List<I64>`.
+
+Wrapping, saturating, bitwise and shift operations keep their own width. A wider destination converts the result, not the operands:
+
+```tersus test:run-eq
+// stdout: (256, 0, 255)
+x = 255u8;
+let exact: U16 = x + 1;
+let wrapped: U16 = x +% 1;
+let clamped: U16 = x +| 1;
+return (exact, wrapped, clamped);
+```
+
+### Stating and handling range limits
+
+`T::MIN` and `T::MAX` are values of integer type `T`. `T::BITS` is the bit width as an `Int`. In proofs, `T::fits(e)` states both range bounds on the mathematical value of `e`. It doesn't evaluate a machine-width expression first, convert `e` or suppress other obligations such as a nonzero divisor.
+
+```tersus test:check-pass
+fn add(a: Int, b: Int) -> Int
+    [{ affirm Int::fits(a + b); }]
+    [{ affirm return = a + b; }]
+{
+    return a + b;
+};
+
+fn narrow(x: Int) -> U8
+    [{ affirm U8::fits(x); }]
+    [{ affirm return = x; }]
+{
+    return x as U8;
+};
+
+n = narrow(add(250, 5));
+affirm n = U8::MAX;
+```
+
+The predicate can describe a whole collection, as in [pairwise sums](examples/parallel_sum.tersus). A bound on the final result alone does not prove every intermediate fits. `Int::MAX + 1 - 1` is in range mathematically, but the first operation would overflow an `Int`.
+
+If out-of-range input is part of the API, import `std::num` and return an `Option` instead of imposing a precondition. `checkedAdd`, `checkedSub`, `checkedMul` and `checkedDiv` return `None` when the result cannot be represented. Division also returns `None` for a zero divisor. `checkedToU8` and its counterparts check conversions that aren't always lossless.
+
+```tersus test:run-eq
+// stdout: (true, true, 42)
+import std::num;
+large = Int::MAX;
+small = 42;
+return (large.checkedAdd(1).isNone(), small.checkedDiv(0).isNone(), small.checkedToU8().unwrapOr(0u8));
+```
+
+### Accumulating small integers
+
+A loop that adds one byte on each iteration can use the bounds `0 <= sum` and `sum <= 255 * i` after `i` iterations. The validator checks inferred bounds on entry and on paths that continue the loop. If it can't infer a needed bound, write it in the loop invariant.
+
+```tersus test:run-eq
+// stdout: 510
+fn sumBytes(bytes: &List<Byte>) -> I128
+    [{}] [{ affirm return >= 0; affirm return <= 255 * size(bytes); }]
+{
+    let sum: I128 = 0;
+    for byte in bytes { sum += byte; };
+    return sum;
+};
+return sumBytes([255u8, 255u8]);
+```
 
 ## Types
 
@@ -349,7 +429,7 @@ nothing of its argument and promises only the type of its result.
 
 ```tersus test:check-pass
 fn step(n: Int) -> Int
-    [{ affirm n >= 0; affirm n < 9223372036854775807; }]
+    [{ affirm n >= 0; affirm n < Int::MAX; }]
     [{ affirm return = n + 1; }]
 {
     return n + 1;
@@ -373,7 +453,8 @@ outer function's contract.
 
 Function type clauses currently support relational `affirm`s over `Int`
 arithmetic (`+`, `-`, `*`), `Bool` equality, and `size` of sequences. They may
-name only the formal arguments and, in the output, `return`. Indirect calls
+name only the formal arguments and, in the output, `return`. Use a literal
+rather than `Int::MAX` in the pointer type's restricted contract grammar. Indirect calls
 with update parameters, reference-bearing inputs other than a shared loan of
 reference-free data, reference results, or permissions are not supported.
 Diverging functions cannot be converted to pointers. Potential cycles through
@@ -877,7 +958,7 @@ impl Counter {
         return Self { value: value };
     };
     fn increment(self) -> Self
-        [{ affirm self.value < 9223372036854775807; }]
+        [{ affirm self.value < Int::MAX; }]
         [{ affirm return.value = self.value + 1; }]
     {
         return Self { value: self.value + 1 };
@@ -1210,7 +1291,7 @@ fn total<..T: Measure>(args: &..T) -> Option<Int> {
     sum = 0;
     for a in args {
         m = a.measure();
-        if sum > 9223372036854775807 - m { return Option::None; };
+        if sum > Int::MAX - m { return Option::None; };
         sum = sum + m;
     };
     return Option::Some { value: sum };
@@ -1547,7 +1628,7 @@ The join keeps facts about old values as facts about those versions, not about t
 
 ```tersus test:check-pass
 fn f(c: Int, y: Int) -> Int {
-    if y > 9223372036854775805 { return 0; };
+    if y > Int::MAX - 2 { return 0; };
     x = 0;
     if c > 0 { x = 1; } else { x = 2; };
     affirm x > 0;
@@ -1867,7 +1948,7 @@ fn add1(i: Int) -> Int {
 Exclude just that one input and the same body validates:
 
 ```tersus test:check-pass
-fn add1(i: Int) -> Int [{ affirm i < 9223372036854775807; }] {
+fn add1(i: Int) -> Int [{ affirm i < Int::MAX; }] {
     return i + 1;
 };
 ```
@@ -1882,7 +1963,7 @@ fn positive(n: Int) -> Int
     return n;
 };
 fn bump(n: Int) -> Int [{ affirm n >= 5; }] [{ affirm return > 5; }] {
-    if n = 9223372036854775807 { return n; };
+    if n = Int::MAX { return n; };
     return positive(n + 1);
 };
 return bump(5);
@@ -2334,14 +2415,14 @@ The input ranges below let both the multiplication in the body and the calls in 
 
 ```tersus test:check-pass
 fn double(x: Int) -> Int
-    [{ affirm x >= 0; affirm x <= 4611686018427387903; }]
+    [{ affirm x >= 0; affirm Int::fits(x * 2); }]
     [{ affirm return = x * 2; }]
 {
     return x * 2;
 };
 
 fn quadruple(a: Int) -> Int
-    [{ affirm a >= 0; affirm a <= 2305843009213693951; affirm double(a) > 4; }]
+    [{ affirm a >= 0; affirm Int::fits(a * 4); affirm double(a) > 4; }]
     [{ affirm return = double(double(a)); }]
 {
     return a * 4;
@@ -2400,7 +2481,7 @@ The expression `i + 1` in a proof denotes a mathematical sum. The same expressio
 
 ```tersus test:check-pass
 fn add1(i: Int) -> Int
-    [{ affirm i < 9223372036854775807; }]
+    [{ affirm i < Int::MAX; }]
     [{ affirm return = i + 1; }]
 {
     return i + 1;
@@ -2438,7 +2519,7 @@ fn g(x: Int, y: Int) -> Int [{ affirm x >= 1; affirm 2 * x <= y; }] [{ affirm re
 - `t = a % c` for a known `c` is `a - c * (a / c)`: from `0` to `c - 1` for a positive `c`, from `c + 1` to `0` for a negative one. So `n % 4 < 4`, `(n + m) % 2 = 0` when both are odd, and `n % 8 = n` when `n` is from `0` to `7` follow. A divisor that is not a known number but is known to be positive (or negative), such as `size(l)` under `size(l) > 0`, still bounds the remainder, which makes `get(l, i % size(l))` safe for any `i`.
 - `t = a / c` for a known `c` other than `1` rounds down: for `c > 0`, `c * t <= a <= c * t + c - 1`, and for `c < 0`, `a <= c * t <= a - c - 1`. So `n / 2 >= 0` and `n / 2 < n` follow from `n > 0`, `(i + j) / 2` is between `i` and `j` when `i < j`, and `n / 2 * 2 <= n <= n / 2 * 2 + 1` (but not `n / 2 * 2 = n`).
 - Whole numbers: `2 * x <= 1` gives `x <= 0`, and `2 * x = 2 * y + 1` has no solution (the facts contradict each other, so everything after it is vacuously true).
-- A product of two unknowns, `x * y`, and a division by an unknown, stay opaque. The step gives up, proving nothing, on a system of more than 300 constraints after elimination, so a long chain of sums with a goal that does not follow is slower and then refused.
+- Products and quotients with two unknown operands are generally opaque. One exception is a comparison with a known bound `c`: if `d > 0` and `x <= c / d`, then `x * d <= c`. For `d < 0` the order reverses. Equality at the floor quotient requires attention to the remainder. The step gives up, proving nothing, on a system of more than 300 constraints after elimination, so a long chain of sums with a goal that does not follow is slower and then refused.
 
 ```tersus test:check-pass
 s = 3;
@@ -2782,13 +2863,14 @@ return left.value + b.value;   // 499500
 
 ## Bytes
 
-`Byte` is the unsigned 8-bit integer type (`U8`), distinct from `Int`. Its values range from 0 to 255. Arithmetic and comparisons work on bytes. Widen to `Int` before an operation whose result might not fit in a byte:
+`Byte` is the unsigned 8-bit integer type (`U8`), distinct from `Int`. Its values range from 0 to 255. Arithmetic and comparisons work on bytes. Supply an `Int` destination before an operation whose result might not fit in a byte:
 
 ```tersus test:check-pass
 b = toByte(200);
 let bs: List<Byte> = [65, 66];
 bs.push(b);
-return (toInt(b) + 100, b < 255, last(bs));   // (300, true, 200)
+let total: Int = b + 100;
+return (total, b < 255, last(bs));   // (300, true, 200)
 ```
 
 `toByte(x)` requires proof that `0 <= x <= 255`. For example, `readByte()` returns an `Int` from -1 to 255. After `if x >= 0` the conversion is safe. `toInt(b)` preserves the value of `b`. The validator knows the range of every `Byte`, whether it came from a parameter, field, list or function result. No input contract is needed to bound this sum:
