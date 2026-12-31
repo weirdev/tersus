@@ -20,7 +20,7 @@ import data::codec::codec { catStrS, catSStr, IntKind, Lifetime, parseInt, parse
 import data::intrinsics::intrinsics { AstPrim };
 
 import elaborate::calls { headPrim };
-import elaborate::core { ctorInfo };
+import elaborate::core { ctorInfoIn };
 import elaborate::out {
     emitIn,
     emitExpressions,
@@ -70,6 +70,7 @@ impl Copy for ConstJump { };
 
 struct ConstEvalSt {
     pub ok: Bool,
+    pub unboundVar: Bool,
     pub err: String,
     pub steps: Int,
     pub depth: Int,
@@ -86,20 +87,25 @@ const ConstMaxWords: Int = 8192;
 const ConstIntMax: Int = 9223372036854775807;
 const ConstIntMin: Int = -9223372036854775808;
 
-fn ceFail(cs: ConstEvalSt, msg: String) -> ConstEvalSt ~ {
-    cs.ok = false; cs.err = msg;
-    return cs;
+fn ceFail(cs: &mut ConstEvalSt, msg: String) -> Int writes(cs) ~ {
+    (*cs).ok = false; (*cs).err = msg;
+    return 0;
+};
+fn ceFailStr(cs: &mut ConstEvalSt, msg: Str<'static>) -> Int writes(cs) ~ {
+    (*cs).ok = false; (*cs).err = String::fromStr(msg);
+    return 0;
 };
 fn ceStopped(cs: &ConstEvalSt) -> Bool {
     return !cs.ok || cs.returned || !(cs.jump is ConstJump::None);
 };
-fn ceStep(cs: ConstEvalSt) -> ConstEvalSt ~ {
-    if ceStopped(&cs) { return cs; };
-    if cs.steps >= ConstMaxSteps {
-        return ceFail(cs, String::fromStr("const evaluation exceeded step budget (100000)"));
+fn ceStep(cs: &mut ConstEvalSt) -> Bool writes(cs) ~ {
+    if ceStopped(cs) { return false; };
+    if (*cs).steps >= ConstMaxSteps {
+        d0 = ceFailStr(cs, "const evaluation exceeded step budget (100000)");
+        return false;
     };
-    cs.steps = cs.steps + 1;
-    return cs;
+    (*cs).steps = (*cs).steps + 1;
+    return true;
 };
 fn ceWordsOf(v: &ConstVal) -> Int ~ {
     if v is ConstVal::CVTuple {
@@ -141,83 +147,93 @@ fn ceLookup(cs: &ConstEvalSt, name: &String) -> Option<ConstVal> ~ {
     };
     return Option::None;
 };
-fn ceBind(cs: ConstEvalSt, name: String, val: ConstVal) -> ConstEvalSt ~ {
-    if size(&cs.frames) = 0 {
-        csu1 = [ConstFrame { names: [name], vals: [val] }]; cs.frames = csu1;
-        return cs;
-    };
-    top = size(&cs.frames) - 1;
-    fr = clone(get(&cs.frames, top));
+fn cePushFrame(cs: &mut ConstEvalSt) -> Int writes(cs) ~ { (*cs).frames.push(ConstFrame { names: [], vals: [] }); return 0; };
+fn cePopFrame(cs: &mut ConstEvalSt) -> Int writes(cs) ~ {
+    if size(&(*cs).frames) <= 1 { return ceFailStr(cs, "const evaluation frame stack underflow"); };
+    (*cs).frames.pop();
+    return 0;
+};
+fn ceDeclare(cs: &mut ConstEvalSt, name: String, val: ConstVal) -> Int writes(cs) ~ {
+    if size(&(*cs).frames) = 0 { (*cs).frames = [ConstFrame { names: [name], vals: [val] }]; return 0; };
+    top = size(&(*cs).frames) - 1;
+    fr = clone(get(&(*cs).frames, top));
     found = 0 - 1;
-    i = 0;
-    while i < size(&fr.names) [{ affirm i >= 0; }] shrinks size(fr.names) - i {
-        if get(&fr.names, i) = &name { found = i; };
-        i = i + 1;
-    };
-    if found >= 0 && found < size(&fr.vals) {
-        fr.vals.set(found, val);
-    } else {
-        fr.names.push(name);
-        fr.vals.push(val);
-    };
-    frames = clone(cs.frames);
-    frames.set(top, fr);
-    cs.frames = frames;
-    return cs;
+    for i in 0..size(&fr.names) { if get(&fr.names, i) = &name { found = i; }; };
+    if found >= 0 && found < size(&fr.vals) { fr.vals.set(found, val); } else { fr.names.push(name); fr.vals.push(val); };
+    (*cs).frames.set(top, fr);
+    return 0;
 };
-fn ceIntAdd(cs: ConstEvalSt, a: Int, b: Int) -> ConstEvalSt ~ {
+fn ceAssign(cs: &mut ConstEvalSt, name: String, val: ConstVal) -> Int writes(cs) ~ {
+    fi = size(&(*cs).frames) - 1;
+    while fi >= 0 [{ affirm fi < size((*cs).frames); }] shrinks fi + 1 {
+        frRef = &get((*cs).frames, fi);
+        j = size(&(*frRef).names) - 1;
+        while j >= 0 [{ affirm j < size((*frRef).names); }] shrinks j + 1 {
+            if get(&(*frRef).names, j) = &name && j < size(&(*frRef).vals) {
+                fr = clone(*frRef);
+                fr.vals.set(j, val);
+                (*cs).frames.set(fi, fr);
+                return 0;
+            };
+            j = j - 1;
+        };
+        fi = fi - 1;
+    };
+    return ceDeclare(cs, name, val);
+};
+fn ceIntAdd(cs: &mut ConstEvalSt, a: Int, b: Int) -> Int writes(cs) ~ {
     if b > 0 {
-        if a > ConstIntMax - b { return ceFail(cs, String::fromStr("integer overflow in const addition")); };
-        csu2a = ConstVal::CVInt { v: a + b }; cs.val = csu2a;
-        return cs;
+        if a > ConstIntMax - b { return ceFailStr(cs, "integer overflow in const addition"); };
+        (*cs).val = ConstVal::CVInt { v: a + b };
+        return 0;
     };
     if b < 0 {
-        if a < ConstIntMin - b { return ceFail(cs, String::fromStr("integer underflow in const addition")); };
-        csu2b = ConstVal::CVInt { v: a + b }; cs.val = csu2b;
-        return cs;
+        if a < ConstIntMin - b { return ceFailStr(cs, "integer underflow in const addition"); };
+        (*cs).val = ConstVal::CVInt { v: a + b };
+        return 0;
     };
-    csu2 = ConstVal::CVInt { v: a }; cs.val = csu2;
-    return cs;
+    (*cs).val = ConstVal::CVInt { v: a };
+    return 0;
 };
-fn ceIntSub(cs: ConstEvalSt, a: Int, b: Int) -> ConstEvalSt ~ {
+fn ceIntSub(cs: &mut ConstEvalSt, a: Int, b: Int) -> Int writes(cs) ~ {
     if b < 0 {
-        if a > ConstIntMax + b { return ceFail(cs, String::fromStr("integer overflow in const subtraction")); };
-        csu3a = ConstVal::CVInt { v: a - b }; cs.val = csu3a;
-        return cs;
+        if a > ConstIntMax + b { return ceFailStr(cs, "integer overflow in const subtraction"); };
+        (*cs).val = ConstVal::CVInt { v: a - b };
+        return 0;
     };
     if b > 0 {
-        if a < ConstIntMin + b { return ceFail(cs, String::fromStr("integer underflow in const subtraction")); };
-        csu3b = ConstVal::CVInt { v: a - b }; cs.val = csu3b;
-        return cs;
+        if a < ConstIntMin + b { return ceFailStr(cs, "integer underflow in const subtraction"); };
+        (*cs).val = ConstVal::CVInt { v: a - b };
+        return 0;
     };
-    csu3 = ConstVal::CVInt { v: a }; cs.val = csu3;
-    return cs;
+    (*cs).val = ConstVal::CVInt { v: a };
+    return 0;
 };
-fn ceIntMul(cs: ConstEvalSt, a: Int, b: Int) -> ConstEvalSt ~ {
-    if a = 0 || b = 0 { csu4 = ConstVal::CVInt { v: 0 }; cs.val = csu4; return cs; };
+fn ceIntMul(cs: &mut ConstEvalSt, a: Int, b: Int) -> Int writes(cs) ~ {
+    if a = 0 || b = 0 { (*cs).val = ConstVal::CVInt { v: 0 }; return 0; };
     if (a = ConstIntMin && b = 0 - 1) || (b = ConstIntMin && a = 0 - 1) {
-        return ceFail(cs, String::fromStr("integer overflow in const multiplication"));
+        return ceFailStr(cs, "integer overflow in const multiplication");
     };
     prod = a *% b;
     if b != 0 - 1 {
-        if prod / b != a { return ceFail(cs, String::fromStr("integer overflow in const multiplication")); };
+        if prod / b != a { return ceFailStr(cs, "integer overflow in const multiplication"); };
     } else if a = ConstIntMin {
-        return ceFail(cs, String::fromStr("integer overflow in const multiplication"));
+        return ceFailStr(cs, "integer overflow in const multiplication");
     };
-    csu5 = ConstVal::CVInt { v: prod }; cs.val = csu5;
-    return cs;
+    (*cs).val = ConstVal::CVInt { v: prod };
+    return 0;
 };
-fn ceIntDiv(cs: ConstEvalSt, a: Int, b: Int) -> ConstEvalSt ~ {
-    if b = 0 { return ceFail(cs, String::fromStr("division by zero in const expression")); };
-    if a = ConstIntMin && b = 0 - 1 { return ceFail(cs, String::fromStr("integer overflow in const division")); };
-    csu6 = ConstVal::CVInt { v: a / b }; cs.val = csu6;
-    return cs;
+fn ceIntDiv(cs: &mut ConstEvalSt, a: Int, b: Int) -> Int writes(cs) ~ {
+    if b = 0 { return ceFailStr(cs, "division by zero in const expression"); };
+    if a = ConstIntMin && b = 0 - 1 { return ceFailStr(cs, "integer overflow in const division"); };
+    (*cs).val = ConstVal::CVInt { v: a / b };
+    return 0;
 };
-fn ceIntMod(cs: ConstEvalSt, a: Int, b: Int) -> ConstEvalSt ~ {
-    if b = 0 { return ceFail(cs, String::fromStr("modulo by zero in const expression")); };
-    if a = ConstIntMin && b = 0 - 1 { csu7 = ConstVal::CVInt { v: 0 }; cs.val = csu7; return cs; };
-    csu8 = ConstVal::CVInt { v: a % b }; cs.val = csu8;
-    return cs;
+fn ceIntMod(cs: &mut ConstEvalSt, a: Int, b: Int) -> Int writes(cs) ~ {
+    if b = 0 { return ceFailStr(cs, "modulo by zero in const expression"); };
+    if a = ConstIntMin && b = 0 - 1 { (*cs).val = ConstVal::CVInt { v: 0 }; return 0; };
+    (*cs).val = ConstVal::CVInt { v: a % b };
+    return 0;
 };
 fn ceEq(a: &ConstVal, b: &ConstVal) -> Bool ~ {
     if a is ConstVal::CVInt && b is ConstVal::CVInt { return (a as ConstVal::CVInt).v = (b as ConstVal::CVInt).v; };
@@ -263,16 +279,16 @@ fn ceEq(a: &ConstVal, b: &ConstVal) -> Bool ~ {
     };
     return false;
 };
-fn ceEvalValue(st: &St, cs: ConstEvalSt, vid: Int) -> ConstEvalSt ~ {
+fn ceEvalValue(st: &St, cs: &mut ConstEvalSt, vid: Int) -> Int writes(cs) ~ {
     node = nodeIn(&st.nodes, vid);
-    if !(node is AstNode::Value) { return ceFail(cs, String::fromStr("invalid value node in const expression")); };
+    if !(node is AstNode::Value) { return ceFailStr(cs, "invalid value node in const expression"); };
     v = (node as AstNode::Value).value;
     if v is AstValue::VInt {
         txt = nameText(&st.nodes, (v as AstValue::VInt).n);
         p = parseInt(&txt);
         if p.out is Option::None { return ceFail(cs, catStrS("invalid integer literal in const expression: ", txt)); };
-        csu9 = ConstVal::CVInt { v: (p.out as Option::Some).value }; cs.val = csu9;
-        return cs;
+        (*cs).val = ConstVal::CVInt { v: (p.out as Option::Some).value };
+        return 0;
     };
     if v is AstValue::VTypedInt {
         vt = v as AstValue::VTypedInt;
@@ -280,32 +296,32 @@ fn ceEvalValue(st: &St, cs: ConstEvalSt, vid: Int) -> ConstEvalSt ~ {
         if vt.kind is IntKind::U64 || vt.kind is IntKind::USize {
             pu = parseU64(&txt);
             if pu.out is Option::None { return ceFail(cs, catStrS("invalid typed integer literal in const expression: ", txt)); };
-            csuU = ConstVal::CVU64 { v: (pu.out as Option::Some).value, kind: vt.kind }; cs.val = csuU;
-            return cs;
+            (*cs).val = ConstVal::CVU64 { v: (pu.out as Option::Some).value, kind: vt.kind };
+            return 0;
         };
         p = parseInt(&txt);
         if p.out is Option::None { return ceFail(cs, catStrS("invalid typed integer literal in const expression: ", txt)); };
         valN = (p.out as Option::Some).value;
-        if vt.kind is IntKind::U8 { csu10 = ConstVal::CVByte { v: valN }; cs.val = csu10; return cs; };
-        if vt.kind is IntKind::I64 { csu11 = ConstVal::CVInt { v: valN }; cs.val = csu11; return cs; };
-        csuW = ConstVal::CVWord { v: valN, kind: vt.kind }; cs.val = csuW;
-        return cs;
+        if vt.kind is IntKind::U8 { (*cs).val = ConstVal::CVByte { v: valN }; return 0; };
+        if vt.kind is IntKind::I64 { (*cs).val = ConstVal::CVInt { v: valN }; return 0; };
+        (*cs).val = ConstVal::CVWord { v: valN, kind: vt.kind };
+        return 0;
     };
     if v is AstValue::VBool {
-        csu12 = ConstVal::CVBool { v: (v as AstValue::VBool).b }; cs.val = csu12;
-        return cs;
+        (*cs).val = ConstVal::CVBool { v: (v as AstValue::VBool).b };
+        return 0;
     };
     if v is AstValue::VList {
         elems = [];
         for ev in listItems(&st.nodes, (v as AstValue::VList).xs) {
-            cs = ceEvalValue(st, cs, ev);
-            if ceStopped(&cs) { return cs; };
-            elems.push(clone(cs.val));
+            d0 = ceEvalValue(st, cs, ev);
+            if ceStopped(cs) { return 0; };
+            elems.push(clone((*cs).val));
         };
         arr = ConstVal::CVArray { elems: elems, count: 0 - 1 };
-        if ceWordsOf(&arr) > ConstMaxWords { return ceFail(cs, String::fromStr("const value exceeds 8192-word limit")); };
-        cs.val = arr;
-        return cs;
+        if ceWordsOf(&arr) > ConstMaxWords { return ceFailStr(cs, "const value exceeds 8192-word limit"); };
+        (*cs).val = arr;
+        return 0;
     };
     if v is AstValue::VData {
         vd = v as AstValue::VData;
@@ -315,17 +331,17 @@ fn ceEvalValue(st: &St, cs: ConstEvalSt, vid: Int) -> ConstEvalSt ~ {
             fnod = nodeIn(&st.nodes, fid);
             if fnod is AstNode::ValueField {
                 vf = (fnod as AstNode::ValueField).value;
-                cs = ceEvalValue(st, cs, vf.v);
-                if ceStopped(&cs) { return cs; };
-                fields.push(clone(cs.val));
+                d0 = ceEvalValue(st, cs, vf.v);
+                if ceStopped(cs) { return 0; };
+                fields.push(clone((*cs).val));
             };
         };
         sv = ConstVal::CVStruct { owner: owner, fields: fields };
-        if ceWordsOf(&sv) > ConstMaxWords { return ceFail(cs, String::fromStr("const value exceeds 8192-word limit")); };
-        cs.val = sv;
-        return cs;
+        if ceWordsOf(&sv) > ConstMaxWords { return ceFailStr(cs, "const value exceeds 8192-word limit"); };
+        (*cs).val = sv;
+        return 0;
     };
-    return ceFail(cs, String::fromStr("unsupported literal value in const expression"));
+    return ceFailStr(cs, "unsupported literal value in const expression");
 };
 fn ceWordMin(k: IntKind) -> Int [{}] [{}] {
     match k {
@@ -351,64 +367,56 @@ fn ceWordMax(k: IntKind) -> Int [{}] [{}] {
         _ => { return 9223372036854775807; },
     };
 };
-fn ceWordArith(cs: ConstEvalSt, op: &AstPrim, a: Int, b: Int, k: IntKind) -> ConstEvalSt ~ {
+fn ceWordArith(cs: &mut ConstEvalSt, op: &AstPrim, a: Int, b: Int, k: IntKind) -> Int writes(cs) ~ {
     match *op {
-        AstPrim::Plus => { cs = ceIntAdd(cs, a, b); },
-        AstPrim::Minus => { cs = ceIntSub(cs, a, b); },
-        AstPrim::Times => { cs = ceIntMul(cs, a, b); },
-        AstPrim::Div => { cs = ceIntDiv(cs, a, b); },
-        AstPrim::Mod => { cs = ceIntMod(cs, a, b); },
-        _ => { return ceFail(cs, String::fromStr("operation is not allowed in const evaluation")); },
+        AstPrim::Plus => { d0 = ceIntAdd(cs, a, b); },
+        AstPrim::Minus => { d0 = ceIntSub(cs, a, b); },
+        AstPrim::Times => { d0 = ceIntMul(cs, a, b); },
+        AstPrim::Div => { d0 = ceIntDiv(cs, a, b); },
+        AstPrim::Mod => { d0 = ceIntMod(cs, a, b); },
+        _ => { return ceFailStr(cs, "operation is not allowed in const evaluation"); },
     };
-    if ceStopped(&cs) { return cs; };
-    if !(cs.val is ConstVal::CVInt) { return ceFail(cs, String::fromStr("expected integer result in const evaluation")); };
-    rv = (cs.val as ConstVal::CVInt).v;
+    if ceStopped(cs) { return 0; };
+    if !((*cs).val is ConstVal::CVInt) { return ceFailStr(cs, "expected integer result in const evaluation"); };
+    rv = ((*cs).val as ConstVal::CVInt).v;
     if rv < ceWordMin(k) || rv > ceWordMax(k) {
-        return ceFail(cs, String::fromStr("fixed-width integer overflow in const expression"));
+        return ceFailStr(cs, "fixed-width integer overflow in const expression");
     };
-    if k is IntKind::U8 { csuB = ConstVal::CVByte { v: rv }; cs.val = csuB; return cs; };
-    csuW = ConstVal::CVWord { v: rv, kind: k }; cs.val = csuW;
-    return cs;
+    if k is IntKind::U8 { (*cs).val = ConstVal::CVByte { v: rv }; return 0; };
+    (*cs).val = ConstVal::CVWord { v: rv, kind: k };
+    return 0;
 };
-fn ceU64Arith(cs: ConstEvalSt, op: &AstPrim, a: U64, b: U64, k: IntKind) -> ConstEvalSt ~ {
+fn ceU64Arith(cs: &mut ConstEvalSt, op: &AstPrim, a: U64, b: U64, k: IntKind) -> Int writes(cs) ~ {
     maxU = 18446744073709551615u64;
     match *op {
         AstPrim::Plus => {
-            if a > maxU - b { return ceFail(cs, String::fromStr("unsigned integer overflow in const addition")); };
-            csuP = ConstVal::CVU64 { v: a + b, kind: k }; cs.val = csuP;
-            return cs;
+            if a > maxU - b { return ceFailStr(cs, "unsigned integer overflow in const addition"); };
+            (*cs).val = ConstVal::CVU64 { v: a + b, kind: k };
+            return 0;
         },
         AstPrim::Minus => {
-            if a < b { return ceFail(cs, String::fromStr("unsigned integer underflow in const subtraction")); };
-            csuM = ConstVal::CVU64 { v: a - b, kind: k }; cs.val = csuM;
-            return cs;
+            if a < b { return ceFailStr(cs, "unsigned integer underflow in const subtraction"); };
+            (*cs).val = ConstVal::CVU64 { v: a - b, kind: k };
+            return 0;
         },
         AstPrim::Times => {
-            if a = 0u64 || b = 0u64 { csuZ = ConstVal::CVU64 { v: 0u64, kind: k }; cs.val = csuZ; return cs; };
-            if a > maxU / b { return ceFail(cs, String::fromStr("unsigned integer overflow in const multiplication")); };
-            csuT = ConstVal::CVU64 { v: a *% b, kind: k }; cs.val = csuT;
-            return cs;
+            if a = 0u64 || b = 0u64 { (*cs).val = ConstVal::CVU64 { v: 0u64, kind: k }; return 0; };
+            if a > maxU / b { return ceFailStr(cs, "unsigned integer overflow in const multiplication"); };
+            (*cs).val = ConstVal::CVU64 { v: a *% b, kind: k };
+            return 0;
         },
         AstPrim::Div => {
-            if b = 0u64 { return ceFail(cs, String::fromStr("division by zero in const expression")); };
-            csuD = ConstVal::CVU64 { v: a / b, kind: k }; cs.val = csuD;
-            return cs;
+            if b = 0u64 { return ceFailStr(cs, "division by zero in const expression"); };
+            (*cs).val = ConstVal::CVU64 { v: a / b, kind: k };
+            return 0;
         },
         AstPrim::Mod => {
-            if b = 0u64 { return ceFail(cs, String::fromStr("modulo by zero in const expression")); };
-            csuR = ConstVal::CVU64 { v: a % b, kind: k }; cs.val = csuR;
-            return cs;
+            if b = 0u64 { return ceFailStr(cs, "modulo by zero in const expression"); };
+            (*cs).val = ConstVal::CVU64 { v: a % b, kind: k };
+            return 0;
         },
-        _ => { return ceFail(cs, String::fromStr("operation is not allowed in const evaluation")); },
+        _ => { return ceFailStr(cs, "operation is not allowed in const evaluation"); },
     };
-};
-fn ceCalleeMatches(callee: &String, base: Str<'static>) -> Bool [{}] [{}] {
-    if (*callee).eqStr(base) { return true; };
-    blen = base.bytes.len;
-    if size(&(*callee).bytes) > blen && (*callee).startsWith(base) && get(&(*callee).bytes, blen) = 60u8 {
-        return true;
-    };
-    return false;
 };
 fn ceBytesFromVal(v: &ConstVal) -> Option<String> ~ {
     if *v is ConstVal::CVStr {
@@ -465,101 +473,99 @@ fn ceBytesFromVList(st: &St, vid: Int) -> Option<String> ~ {
     };
     return Option::Some { value: String { bytes: bs } };
 };
-fn ceEvalPrim(st: &St, cs: ConstEvalSt, op: &AstPrim, argIds: &List<Int>) -> ConstEvalSt ~ {
-    if *op is AstPrim::And && size(argIds) = 2 {
-        cs = ceEvalExpr(st, cs, get(argIds, 0));
-        if ceStopped(&cs) { return cs; };
-        if !(cs.val is ConstVal::CVBool) { return ceFail(cs, String::fromStr("expected Bool in const &&")); };
-        if !(cs.val as ConstVal::CVBool).v { csu13 = ConstVal::CVBool { v: false }; cs.val = csu13; return cs; };
-        return ceEvalExpr(st, cs, get(argIds, 1));
+fn ceEvalShortCircuit(st: &St, cs: &mut ConstEvalSt, a0: Int, a1: Int, isAnd: Bool) -> Int writes(cs) ~ {
+    d0 = ceEvalExpr(st, cs, a0);
+    if ceStopped(cs) { return 0; };
+    if !((*cs).val is ConstVal::CVBool) {
+        return ceFailStr(cs, if isAnd { "expected Bool in const &&" } else { "expected Bool in const ||" });
     };
-    if *op is AstPrim::Or && size(argIds) = 2 {
-        cs = ceEvalExpr(st, cs, get(argIds, 0));
-        if ceStopped(&cs) { return cs; };
-        if !(cs.val is ConstVal::CVBool) { return ceFail(cs, String::fromStr("expected Bool in const ||")); };
-        if (cs.val as ConstVal::CVBool).v { csu14 = ConstVal::CVBool { v: true }; cs.val = csu14; return cs; };
-        return ceEvalExpr(st, cs, get(argIds, 1));
+    b = ((*cs).val as ConstVal::CVBool).v;
+    if (isAnd && !b) || (!isAnd && b) {
+        (*cs).val = ConstVal::CVBool { v: b };
+        return 0;
+    };
+    return ceEvalExpr(st, cs, a1);
+};
+fn ceEvalPrim(st: &St, cs: &mut ConstEvalSt, op: &AstPrim, argIds: &List<Int>) -> Int writes(cs) ~ {
+    if (*op is AstPrim::And || *op is AstPrim::Or) && size(argIds) = 2 {
+        return ceEvalShortCircuit(st, cs, get(argIds, 0), get(argIds, 1), *op is AstPrim::And);
     };
     vals = [];
     for aid in argIds {
-        cs = ceEvalExpr(st, cs, aid);
-        if ceStopped(&cs) { return cs; };
-        vals.push(clone(cs.val));
+        d0 = ceEvalExpr(st, cs, aid);
+        if ceStopped(cs) { return 0; };
+        vals.push(clone((*cs).val));
     };
     if *op is AstPrim::Not && size(&vals) = 1 && get(&vals, 0) is ConstVal::CVBool {
-        csu15 = ConstVal::CVBool { v: !(get(&vals, 0) as ConstVal::CVBool).v }; cs.val = csu15;
-        return cs;
+        (*cs).val = ConstVal::CVBool { v: !(get(&vals, 0) as ConstVal::CVBool).v };
+        return 0;
     };
-    if *op is AstPrim::CloneOf && size(&vals) = 1 {
-        csu16 = clone(get(&vals, 0)); cs.val = csu16;
-        return cs;
-    };
-    if *op is AstPrim::BorrowOf && size(&vals) = 1 {
-        csu17 = clone(get(&vals, 0)); cs.val = csu17;
-        return cs;
-    };
-    if *op is AstPrim::DerefOf && size(&vals) = 1 {
-        csu18 = clone(get(&vals, 0)); cs.val = csu18;
-        return cs;
+    if (*op is AstPrim::CloneOf || *op is AstPrim::BorrowOf || *op is AstPrim::DerefOf) && size(&vals) = 1 {
+        (*cs).val = clone(get(&vals, 0));
+        return 0;
     };
     if *op is AstPrim::ArrayFrom && size(&vals) = 1 && get(&vals, 0) is ConstVal::CVArray && (get(&vals, 0) as ConstVal::CVArray).count = 0 - 1 {
-        csu19 = ConstVal::CVArray { elems: clone((get(&vals, 0) as ConstVal::CVArray).elems), count: 0 - 2 }; cs.val = csu19;
-        return cs;
+        (*cs).val = ConstVal::CVArray { elems: clone((get(&vals, 0) as ConstVal::CVArray).elems), count: 0 - 2 };
+        return 0;
     };
     if *op is AstPrim::NewArray && size(&vals) = 2 && get(&vals, 0) is ConstVal::CVInt {
         cnt = (get(&vals, 0) as ConstVal::CVInt).v;
         elem = get(&vals, 1);
-        if cnt < 0 { return ceFail(cs, String::fromStr("const array size must not be negative")); };
+        if cnt < 0 { return ceFailStr(cs, "const array size must not be negative"); };
         elemWords = ceWordsOf(elem);
         if cnt > 0 && elemWords > 0 && cnt > ConstMaxWords / elemWords {
-            return ceFail(cs, String::fromStr("const value exceeds 8192-word limit"));
+            return ceFailStr(cs, "const value exceeds 8192-word limit");
         };
-        csu20 = ConstVal::CVArray { elems: [clone(elem)], count: cnt }; cs.val = csu20;
-        return cs;
+        (*cs).val = ConstVal::CVArray { elems: [clone(elem)], count: cnt };
+        return 0;
     };
     if *op is AstPrim::StaticBytes && size(&vals) = 1 {
         bs = ceBytesFromVal(&get(vals, 0));
-        if bs is Option::None { return ceFail(cs, String::fromStr("invalid StaticBytes literal in const expression")); };
-        csuSb = ConstVal::CVStr { v: (bs as Option::Some).value }; cs.val = csuSb;
-        return cs;
+        if bs is Option::None { return ceFailStr(cs, "invalid StaticBytes literal in const expression"); };
+        (*cs).val = ConstVal::CVStr { v: (bs as Option::Some).value };
+        return 0;
     };
     if *op is AstPrim::BytesFrom && size(&vals) = 1 {
         bs = ceBytesFromVal(&get(vals, 0));
-        if bs is Option::None { return ceFail(cs, String::fromStr("invalid BytesFrom literal in const expression")); };
+        if bs is Option::None { return ceFailStr(cs, "invalid BytesFrom literal in const expression"); };
         bstr = (bs as Option::Some).value;
         let elems: List<ConstVal> = List::withCapacity(size(&bstr.bytes));
         for bi in 0..size(&bstr.bytes) {
             elems.push(ConstVal::CVByte { v: toInt(get(&bstr.bytes, bi)) });
         };
-        csuBf = ConstVal::CVArray { elems: elems, count: 0 - 1 }; cs.val = csuBf;
-        return cs;
+        (*cs).val = ConstVal::CVArray { elems: elems, count: 0 - 1 };
+        return 0;
     };
-    if *op is AstPrim::Get && size(&vals) = 2 && get(&vals, 0) is ConstVal::CVArray && get(&vals, 1) is ConstVal::CVInt {
-        arr0 = clone(get(&vals, 0)) as ConstVal::CVArray;
+    if *op is AstPrim::Get && size(&vals) = 2 && get(&vals, 1) is ConstVal::CVInt {
         idx = (get(&vals, 1) as ConstVal::CVInt).v;
-        len = if arr0.count >= 0 { arr0.count } else { size(&arr0.elems) };
-        k = if arr0.count >= 0 { 0 } else { idx };
-        if idx < 0 || idx >= len || k < 0 || k >= size(&arr0.elems) { return ceFail(cs, String::fromStr("const array index out of bounds")); };
-        csu21 = clone(get(&arr0.elems, k)); cs.val = csu21;
-        return cs;
+        v0 = &get(vals, 0);
+        if *v0 is ConstVal::CVArray {
+            arr0 = (*v0) as ConstVal::CVArray;
+            len = if arr0.count >= 0 { arr0.count } else { size(&arr0.elems) };
+            k = if arr0.count >= 0 { 0 } else { idx };
+            if idx < 0 || idx >= len || k < 0 || k >= size(&arr0.elems) { return ceFailStr(cs, "const array index out of bounds"); };
+            (*cs).val = clone(get(&arr0.elems, k));
+            return 0;
+        };
+        if *v0 is ConstVal::CVStr {
+            s0 = ((*v0) as ConstVal::CVStr).v;
+            if idx < 0 || idx >= size(&s0.bytes) { return ceFailStr(cs, "const string index out of bounds"); };
+            (*cs).val = ConstVal::CVByte { v: toInt(get(&s0.bytes, idx)) };
+            return 0;
+        };
     };
-    if *op is AstPrim::Get && size(&vals) = 2 && get(&vals, 0) is ConstVal::CVStr && get(&vals, 1) is ConstVal::CVInt {
-        s0 = (get(&vals, 0) as ConstVal::CVStr).v;
-        idx = (get(&vals, 1) as ConstVal::CVInt).v;
-        if idx < 0 || idx >= size(&s0.bytes) { return ceFail(cs, String::fromStr("const string index out of bounds")); };
-        csuSg = ConstVal::CVByte { v: toInt(get(&s0.bytes, idx)) }; cs.val = csuSg;
-        return cs;
-    };
-    if *op is AstPrim::Size && size(&vals) = 1 && get(&vals, 0) is ConstVal::CVArray {
-        arr0 = clone(get(&vals, 0)) as ConstVal::CVArray;
-        len = if arr0.count >= 0 { arr0.count } else { size(&arr0.elems) };
-        csu22 = ConstVal::CVInt { v: len }; cs.val = csu22;
-        return cs;
-    };
-    if *op is AstPrim::Size && size(&vals) = 1 && get(&vals, 0) is ConstVal::CVStr {
-        s0 = (get(&vals, 0) as ConstVal::CVStr).v;
-        csuSs = ConstVal::CVInt { v: size(&s0.bytes) }; cs.val = csuSs;
-        return cs;
+    if *op is AstPrim::Size && size(&vals) = 1 {
+        v0 = &get(vals, 0);
+        if *v0 is ConstVal::CVArray {
+            arr0 = (*v0) as ConstVal::CVArray;
+            (*cs).val = ConstVal::CVInt { v: if arr0.count >= 0 { arr0.count } else { size(&arr0.elems) } };
+            return 0;
+        };
+        if *v0 is ConstVal::CVStr {
+            s0 = ((*v0) as ConstVal::CVStr).v;
+            (*cs).val = ConstVal::CVInt { v: size(&s0.bytes) };
+            return 0;
+        };
     };
     if size(&vals) = 2 && get(&vals, 0) is ConstVal::CVInt && get(&vals, 1) is ConstVal::CVInt {
         a = (get(&vals, 0) as ConstVal::CVInt).v;
@@ -574,80 +580,65 @@ fn ceEvalPrim(st: &St, cs: ConstEvalSt, op: &AstPrim, argIds: &List<Int>) -> Con
         };
     };
     if size(&vals) = 2 && get(&vals, 0) is ConstVal::CVByte && get(&vals, 1) is ConstVal::CVByte {
-        a = (get(&vals, 0) as ConstVal::CVByte).v;
-        b = (get(&vals, 1) as ConstVal::CVByte).v;
-        return ceWordArith(cs, op, a, b, IntKind::U8);
+        return ceWordArith(cs, op, (get(&vals, 0) as ConstVal::CVByte).v, (get(&vals, 1) as ConstVal::CVByte).v, IntKind::U8);
     };
     if size(&vals) = 2 && get(&vals, 0) is ConstVal::CVWord && get(&vals, 1) is ConstVal::CVWord {
         aw = get(&vals, 0) as ConstVal::CVWord;
         bw = get(&vals, 1) as ConstVal::CVWord;
-        if aw.kind = bw.kind {
-            return ceWordArith(cs, op, aw.v, bw.v, aw.kind);
-        };
+        if aw.kind = bw.kind { return ceWordArith(cs, op, aw.v, bw.v, aw.kind); };
     };
     if size(&vals) = 2 && get(&vals, 0) is ConstVal::CVU64 && get(&vals, 1) is ConstVal::CVU64 {
         au = get(&vals, 0) as ConstVal::CVU64;
         bu = get(&vals, 1) as ConstVal::CVU64;
-        if au.kind = bu.kind {
-            return ceU64Arith(cs, op, au.v, bu.v, au.kind);
-        };
+        if au.kind = bu.kind { return ceU64Arith(cs, op, au.v, bu.v, au.kind); };
     };
-    return ceFail(cs, String::fromStr("operation is not allowed in const evaluation"));
+    return ceFailStr(cs, "operation is not allowed in const evaluation");
 };
-fn ceEvalRel(cs: ConstEvalSt, rel: AstRel, a: &ConstVal, b: &ConstVal) -> ConstEvalSt ~ {
-    if rel = AstRel::Eq { csu23 = ConstVal::CVBool { v: ceEq(a, b) }; cs.val = csu23; return cs; };
-    if rel = AstRel::NotEq { csu24 = ConstVal::CVBool { v: !ceEq(a, b) }; cs.val = csu24; return cs; };
-    if a is ConstVal::CVInt && b is ConstVal::CVInt {
-        ai = (a as ConstVal::CVInt).v;
-        bi = (b as ConstVal::CVInt).v;
-        if rel = AstRel::Lt { csu25 = ConstVal::CVBool { v: ai < bi }; cs.val = csu25; return cs; };
-        if rel = AstRel::Gt { csu26 = ConstVal::CVBool { v: ai > bi }; cs.val = csu26; return cs; };
-        if rel = AstRel::LtEq { csu27 = ConstVal::CVBool { v: ai <= bi }; cs.val = csu27; return cs; };
-        if rel = AstRel::GtEq { csu28 = ConstVal::CVBool { v: ai >= bi }; cs.val = csu28; return cs; };
-    };
-    if a is ConstVal::CVByte && b is ConstVal::CVByte {
-        ai = (a as ConstVal::CVByte).v;
-        bi = (b as ConstVal::CVByte).v;
-        if rel = AstRel::Lt { csu29 = ConstVal::CVBool { v: ai < bi }; cs.val = csu29; return cs; };
-        if rel = AstRel::Gt { csu30 = ConstVal::CVBool { v: ai > bi }; cs.val = csu30; return cs; };
-        if rel = AstRel::LtEq { csu31 = ConstVal::CVBool { v: ai <= bi }; cs.val = csu31; return cs; };
-        if rel = AstRel::GtEq { csu32 = ConstVal::CVBool { v: ai >= bi }; cs.val = csu32; return cs; };
-    };
-    if a is ConstVal::CVWord && b is ConstVal::CVWord {
-        aw = a as ConstVal::CVWord;
-        bw = b as ConstVal::CVWord;
-        if aw.kind = bw.kind {
-            if rel = AstRel::Lt { csuW2 = ConstVal::CVBool { v: aw.v < bw.v }; cs.val = csuW2; return cs; };
-            if rel = AstRel::Gt { csuW3 = ConstVal::CVBool { v: aw.v > bw.v }; cs.val = csuW3; return cs; };
-            if rel = AstRel::LtEq { csuW4 = ConstVal::CVBool { v: aw.v <= bw.v }; cs.val = csuW4; return cs; };
-            if rel = AstRel::GtEq { csuW5 = ConstVal::CVBool { v: aw.v >= bw.v }; cs.val = csuW5; return cs; };
-        };
-    };
-    if a is ConstVal::CVU64 && b is ConstVal::CVU64 {
-        au = a as ConstVal::CVU64;
-        bu = b as ConstVal::CVU64;
-        if au.kind = bu.kind {
-            if rel = AstRel::Lt { csuU2 = ConstVal::CVBool { v: au.v < bu.v }; cs.val = csuU2; return cs; };
-            if rel = AstRel::Gt { csuU3 = ConstVal::CVBool { v: au.v > bu.v }; cs.val = csuU3; return cs; };
-            if rel = AstRel::LtEq { csuU4 = ConstVal::CVBool { v: au.v <= bu.v }; cs.val = csuU4; return cs; };
-            if rel = AstRel::GtEq { csuU5 = ConstVal::CVBool { v: au.v >= bu.v }; cs.val = csuU5; return cs; };
-        };
-    };
-    return ceFail(cs, String::fromStr("unsupported comparison in const expression"));
+fn ceRelInt(rel: AstRel, ai: Int, bi: Int) -> Bool [{}] [{}] {
+    if rel = AstRel::Lt { return ai < bi; };
+    if rel = AstRel::Gt { return ai > bi; };
+    if rel = AstRel::LtEq { return ai <= bi; };
+    return ai >= bi;
 };
-fn ceEvalDecisionPlan(st: &St, cs: ConstEvalSt, planId: Int, nArms: Int) -> (ConstEvalSt, Int) ~ {
+fn ceEvalRel(cs: &mut ConstEvalSt, rel: AstRel, a: &ConstVal, b: &ConstVal) -> Int writes(cs) ~ {
+    if rel = AstRel::Eq { (*cs).val = ConstVal::CVBool { v: ceEq(a, b) }; return 0; };
+    if rel = AstRel::NotEq { (*cs).val = ConstVal::CVBool { v: !ceEq(a, b) }; return 0; };
+    if rel = AstRel::Lt || rel = AstRel::Gt || rel = AstRel::LtEq || rel = AstRel::GtEq {
+        if a is ConstVal::CVInt && b is ConstVal::CVInt {
+            (*cs).val = ConstVal::CVBool { v: ceRelInt(rel, (a as ConstVal::CVInt).v, (b as ConstVal::CVInt).v) };
+            return 0;
+        };
+        if a is ConstVal::CVByte && b is ConstVal::CVByte {
+            (*cs).val = ConstVal::CVBool { v: ceRelInt(rel, (a as ConstVal::CVByte).v, (b as ConstVal::CVByte).v) };
+            return 0;
+        };
+        if a is ConstVal::CVWord && b is ConstVal::CVWord {
+            aw = a as ConstVal::CVWord; bw = b as ConstVal::CVWord;
+            if aw.kind = bw.kind { (*cs).val = ConstVal::CVBool { v: ceRelInt(rel, aw.v, bw.v) }; return 0; };
+        };
+        if a is ConstVal::CVU64 && b is ConstVal::CVU64 {
+            au = a as ConstVal::CVU64; bu = b as ConstVal::CVU64;
+            if au.kind = bu.kind {
+                res = if rel = AstRel::Lt { au.v < bu.v } else if rel = AstRel::Gt { au.v > bu.v } else if rel = AstRel::LtEq { au.v <= bu.v } else { au.v >= bu.v };
+                (*cs).val = ConstVal::CVBool { v: res };
+                return 0;
+            };
+        };
+    };
+    return ceFailStr(cs, "unsupported comparison in const expression");
+};
+fn ceEvalDecisionPlan(st: &St, cs: &mut ConstEvalSt, planId: Int, nArms: Int) -> Int writes(cs) ~ {
     steps = decisionSteps(&st.nodes, planId);
-    if size(&steps) = 0 { return (cs, 0); };
+    if size(&steps) = 0 { return 0; };
     cur = 0;
-    while cur >= 0 && cur < size(&steps) && cs.ok && !cs.returned [{}] ~ {
-        cs = ceStep(cs);
-        if !cs.ok || cs.returned { return (cs, 0 - 1); };
+    while cur >= 0 && cur < size(&steps) && (*cs).ok && !(*cs).returned [{}] ~ {
+        if !ceStep(cs) { return 0 - 1; };
         sid = get(&steps, cur);
         snd = nodeIn(&st.nodes, sid);
         if snd is AstNode::DecisionBind {
             db = snd as AstNode::DecisionBind;
-            cs = ceEvalStmt(st, cs, db.stmt);
-            if !cs.ok || cs.returned { return (cs, 0 - 1); };
+            d0 = ceEvalStmt(st, cs, db.stmt);
+            if !(*cs).ok || (*cs).returned { return 0 - 1; };
             cur = db.next;
         } else if snd is AstNode::DecisionSwitch {
             ds = snd as AstNode::DecisionSwitch;
@@ -655,141 +646,143 @@ fn ceEvalDecisionPlan(st: &St, cs: ConstEvalSt, planId: Int, nArms: Int) -> (Con
             matched = false;
             nextCur = ds.fallback;
             for ci in 0..size(&cases) {
-                if !matched && cs.ok {
+                if !matched && (*cs).ok {
                     cnd = nodeIn(&st.nodes, get(&cases, ci));
                     if cnd is AstNode::DecisionCase {
                         dc = cnd as AstNode::DecisionCase;
-                        cs = ceEvalExpr(st, cs, dc.test);
-                        if !cs.ok { return (cs, 0 - 1); };
-                        if !(cs.val is ConstVal::CVBool) { return (ceFail(cs, String::fromStr("expected Bool condition in const match")), 0 - 1); };
-                        if (cs.val as ConstVal::CVBool).v {
-                            matched = true;
-                            nextCur = dc.target;
-                        };
+                        d1 = ceEvalExpr(st, cs, dc.test);
+                        if !(*cs).ok { return 0 - 1; };
+                        if !((*cs).val is ConstVal::CVBool) { dF = ceFailStr(cs, "expected Bool condition in const match"); return 0 - 1; };
+                        if ((*cs).val as ConstVal::CVBool).v { matched = true; nextCur = dc.target; };
                     };
                 };
             };
             cur = nextCur;
         } else {
-            return (ceFail(cs, String::fromStr("invalid decision step in const evaluation")), 0 - 1);
+            dF = ceFailStr(cs, "invalid decision step in const evaluation");
+            return 0 - 1;
         };
     };
-    if !cs.ok || cs.returned { return (cs, 0 - 1); };
-    if cur >= 0 { return (ceFail(cs, String::fromStr("invalid decision target in const evaluation")), 0 - 1); };
+    if !(*cs).ok || (*cs).returned { return 0 - 1; };
+    if cur >= 0 { dF = ceFailStr(cs, "invalid decision target in const evaluation"); return 0 - 1; };
     armIdx = (0 - 1) - cur;
-    if armIdx < 0 || armIdx >= nArms { return (ceFail(cs, String::fromStr("invalid decision target in const evaluation")), 0 - 1); };
-    return (cs, armIdx);
+    if armIdx < 0 || armIdx >= nArms { dF = ceFailStr(cs, "invalid decision target in const evaluation"); return 0 - 1; };
+    return armIdx;
 };
 
-fn ceEvalMatchPlanArm(st: &St, cs: ConstEvalSt, setup: Int, plan: Int, arms: Int) -> (ConstEvalSt, Int) ~ {
-    for inner in listItems(&st.nodes, setup) {
-        cs = ceEvalStmt(st, cs, inner);
-        if !cs.ok || cs.returned { return (cs, -1); };
+fn ceEvalStmtList(st: &St, cs: &mut ConstEvalSt, listId: Int) -> Int writes(cs) ~ {
+    for inner in listItems(&st.nodes, listId) {
+        if !ceStopped(cs) { d0 = ceEvalStmt(st, cs, inner); };
     };
-    armList = listItems(&st.nodes, arms);
-    (cs, armIdx) = ceEvalDecisionPlan(st, cs, plan, size(&armList));
-    if !cs.ok || cs.returned { return (cs, -1); };
-    if armIdx < 0 || armIdx >= size(&armList) {
-        return (ceFail(cs, String::fromStr("invalid match arm in const evaluation")), -1);
-    };
-    return (cs, get(&armList, armIdx));
+    return 0;
 };
-fn ceEvalStmt(st: &St, cs: ConstEvalSt, sid: Int) -> ConstEvalSt ~ {
-    cs = ceStep(cs);
-    if ceStopped(&cs) { return cs; };
+
+fn ceEvalScopedList(st: &St, cs: &mut ConstEvalSt, listId: Int) -> Int writes(cs) ~ {
+    d0 = cePushFrame(cs);
+    d1 = ceEvalStmtList(st, cs, listId);
+    return cePopFrame(cs);
+};
+fn ceEvalStmt(st: &St, cs: &mut ConstEvalSt, sid: Int) -> Int writes(cs) ~ {
+    if !ceStep(cs) { return 0; };
     s = ceStmtOf(st, sid);
-    if s is AstStatement::Mark { return cs; };
-    if s is AstStatement::Break { cs.jump = ConstJump::Break; return cs; };
-    if s is AstStatement::Continue { cs.jump = ConstJump::Continue; return cs; };
+    if s is AstStatement::Mark || s is AstStatement::ValidationStatement { return 0; };
+    if s is AstStatement::Break { (*cs).jump = ConstJump::Break; return 0; };
+    if s is AstStatement::Continue { (*cs).jump = ConstJump::Continue; return 0; };
     if s is AstStatement::LoopStep { return ceEvalStmt(st, cs, (s as AstStatement::LoopStep).s); };
-    if s is AstStatement::ValidationStatement { return cs; };
-    if s is AstStatement::Assign {
-        a = s as AstStatement::Assign;
-        nm = nameText(&st.nodes, a.n);
-        cs = ceEvalExpr(st, cs, a.e);
-        if ceStopped(&cs) { return cs; };
-        return ceBind(cs, nm, clone(cs.val));
-    };
-    if s is AstStatement::Let {
-        lt = s as AstStatement::Let;
-        nm = nameText(&st.nodes, lt.n);
-        cs = ceEvalExpr(st, cs, lt.e);
-        if ceStopped(&cs) { return cs; };
-        return ceBind(cs, nm, clone(cs.val));
+    if s is AstStatement::Assign || s is AstStatement::Let {
+        isLet = false;
+        nid = 0;
+        eid = 0;
+        if s is AstStatement::Let {
+            lt = s as AstStatement::Let;
+            isLet = true; nid = lt.n; eid = lt.e;
+        } else if s is AstStatement::Assign {
+            a = s as AstStatement::Assign;
+            nid = a.n; eid = a.e;
+        };
+        nm = nameText(&st.nodes, nid);
+        d0 = ceEvalExpr(st, cs, eid);
+        if ceStopped(cs) { return 0; };
+        v = clone((*cs).val);
+        if isLet { return ceDeclare(cs, nm, v); };
+        return ceAssign(cs, nm, v);
     };
     if s is AstStatement::Return {
-        r = s as AstStatement::Return;
-        cs = ceEvalExpr(st, cs, r.e);
-        if ceStopped(&cs) { return cs; };
-        cs.returned = true;
-        ceRetV = clone(cs.val);
-        cs.retVal = ceRetV;
-        return cs;
+        d0 = ceEvalExpr(st, cs, (s as AstStatement::Return).e);
+        if ceStopped(cs) { return 0; };
+        (*cs).returned = true;
+        rv = clone((*cs).val);
+        (*cs).retVal = rv;
+        return 0;
     };
-    if s is AstStatement::Block {
-        b = s as AstStatement::Block;
-        for inner in listItems(&st.nodes, b.xs) {
-            cs = ceEvalStmt(st, cs, inner);
-            if ceStopped(&cs) { return cs; };
-        };
-        return cs;
-    };
+    if s is AstStatement::Block { return ceEvalScopedList(st, cs, (s as AstStatement::Block).xs); };
     if s is AstStatement::MatchPlan {
         mp = s as AstStatement::MatchPlan;
-        (cs, armNode) = ceEvalMatchPlanArm(st, cs, mp.setup, mp.plan, mp.arms);
-        if armNode < 0 { return cs; };
-        return ceEvalStmt(st, cs, armNode);
+        if mp.wrapped { d0 = cePushFrame(cs); };
+        d1 = ceEvalStmtList(st, cs, mp.setup);
+        if !ceStopped(cs) {
+            d2 = cePushFrame(cs);
+            armList = listItems(&st.nodes, mp.arms);
+            armIdx = ceEvalDecisionPlan(st, cs, mp.plan, size(&armList));
+            if !ceStopped(cs) {
+                if armIdx < 0 || armIdx >= size(&armList) {
+                    dF = ceFailStr(cs, "invalid match arm in const evaluation");
+                } else {
+                    d3 = cePushFrame(cs);
+                    d4 = ceEvalStmt(st, cs, get(&armList, armIdx));
+                    d5 = cePopFrame(cs);
+                };
+            };
+            d6 = cePopFrame(cs);
+        };
+        if mp.wrapped { d7 = cePopFrame(cs); };
+        return 0;
     };
     if s is AstStatement::LetElsePlan {
         le = s as AstStatement::LetElsePlan;
-        for inner in listItems(&st.nodes, le.setup) {
-            cs = ceEvalStmt(st, cs, inner);
-            if !cs.ok || cs.returned { return cs; };
+        d0 = ceEvalStmtList(st, cs, le.setup);
+        if ceStopped(cs) { return 0; };
+        armIdx = ceEvalDecisionPlan(st, cs, le.plan, 2);
+        if ceStopped(cs) { return 0; };
+        if armIdx = 0 { return ceEvalStmtList(st, cs, le.binders); };
+        d1 = ceEvalScopedList(st, cs, le.otherwise);
+        if !ceStopped(cs) {
+            return ceFailStr(cs, "let ... else failure block fell through in const evaluation");
         };
-        (cs, armIdx) = ceEvalDecisionPlan(st, cs, le.plan, 2);
-        if !cs.ok || cs.returned { return cs; };
-        branch = if armIdx = 0 { le.binders } else { le.otherwise };
-        for inner in listItems(&st.nodes, branch) {
-            cs = ceEvalStmt(st, cs, inner);
-            if !cs.ok || cs.returned { return cs; };
-        };
-        return cs;
+        return 0;
     };
     if s is AstStatement::If {
         ifs = s as AstStatement::If;
-        cs = ceEvalExpr(st, cs, ifs.e);
-        if ceStopped(&cs) { return cs; };
-        if !(cs.val is ConstVal::CVBool) { return ceFail(cs, String::fromStr("expected Bool condition in const if")); };
-        branch = if (cs.val as ConstVal::CVBool).v { ifs.a } else { ifs.b };
-        for inner in listItems(&st.nodes, branch) {
-            cs = ceEvalStmt(st, cs, inner);
-            if ceStopped(&cs) { return cs; };
-        };
-        return cs;
+        d0 = ceEvalExpr(st, cs, ifs.e);
+        if ceStopped(cs) { return 0; };
+        if !((*cs).val is ConstVal::CVBool) { return ceFailStr(cs, "expected Bool condition in const if"); };
+        branch = if ((*cs).val as ConstVal::CVBool).v { ifs.a } else { ifs.b };
+        return ceEvalScopedList(st, cs, branch);
     };
     if s is AstStatement::While {
         wh = s as AstStatement::While;
         stmts = listItems(&st.nodes, wh.xs);
         while true ~ {
-            cs = ceStep(cs);
-            if ceStopped(&cs) { return cs; };
-            cs = ceEvalExpr(st, cs, wh.e);
-            if ceStopped(&cs) { return cs; };
-            if !(cs.val is ConstVal::CVBool) { return ceFail(cs, String::fromStr("expected Bool condition in const while")); };
-            if !(cs.val as ConstVal::CVBool).v { return cs; };
+            if !ceStep(cs) { return 0; };
+            d0 = ceEvalExpr(st, cs, wh.e);
+            if ceStopped(cs) { return 0; };
+            if !((*cs).val is ConstVal::CVBool) { return ceFailStr(cs, "expected Bool condition in const while"); };
+            if !((*cs).val as ConstVal::CVBool).v { return 0; };
+            d1 = cePushFrame(cs);
             for inner in &stmts {
-                if !ceStopped(&cs) {
-                    cs = ceEvalStmt(st, cs, inner);
-                } else if cs.jump is ConstJump::Continue && ceStmtOf(st, inner) is AstStatement::LoopStep {
-                    cs.jump = ConstJump::None;
-                    cs = ceEvalStmt(st, cs, inner);
+                if !ceStopped(cs) {
+                    d2 = ceEvalStmt(st, cs, inner);
+                } else if (*cs).jump is ConstJump::Continue && ceStmtOf(st, inner) is AstStatement::LoopStep {
+                    (*cs).jump = ConstJump::None;
+                    d2 = ceEvalStmt(st, cs, inner);
                 };
             };
-            if !cs.ok || cs.returned { return cs; };
-            if cs.jump is ConstJump::Break { cs.jump = ConstJump::None; return cs; };
-            cs.jump = ConstJump::None;
+            d3 = cePopFrame(cs);
+            if !(*cs).ok || (*cs).returned { return 0; };
+            if (*cs).jump is ConstJump::Break { (*cs).jump = ConstJump::None; return 0; };
+            (*cs).jump = ConstJump::None;
         };
-        return cs;
+        return 0;
     };
     if s is AstStatement::WhileLetPlan {
         wl = s as AstStatement::WhileLetPlan;
@@ -797,228 +790,269 @@ fn ceEvalStmt(st: &St, cs: ConstEvalSt, sid: Int) -> ConstEvalSt ~ {
         binderStmts = listItems(&st.nodes, wl.binders);
         bodyStmts = listItems(&st.nodes, wl.xs);
         while true ~ {
-            cs = ceStep(cs);
-            if ceStopped(&cs) { return cs; };
-            for inner in &setupStmts {
-                cs = ceEvalStmt(st, cs, inner);
-                if ceStopped(&cs) { return cs; };
-            };
-            (cs, armIdx) = ceEvalDecisionPlan(st, cs, wl.plan, 2);
-            if ceStopped(&cs) { return cs; };
-            if armIdx != 0 { return cs; };
-            for inner in &binderStmts {
-                cs = ceEvalStmt(st, cs, inner);
-                if ceStopped(&cs) { return cs; };
-            };
-            for inner in &bodyStmts {
-                if !ceStopped(&cs) {
-                    cs = ceEvalStmt(st, cs, inner);
-                };
-            };
-            if !cs.ok || cs.returned { return cs; };
-            if cs.jump is ConstJump::Break { cs.jump = ConstJump::None; return cs; };
-            cs.jump = ConstJump::None;
+            if !ceStep(cs) { return 0; };
+            d0 = cePushFrame(cs);
+            for inner in &setupStmts { if !ceStopped(cs) { d1 = ceEvalStmt(st, cs, inner); }; };
+            if ceStopped(cs) { return cePopFrame(cs); };
+            armIdx = ceEvalDecisionPlan(st, cs, wl.plan, 2);
+            if ceStopped(cs) || armIdx != 0 { return cePopFrame(cs); };
+            d2 = cePushFrame(cs);
+            for inner in &binderStmts { if !ceStopped(cs) { d3 = ceEvalStmt(st, cs, inner); }; };
+            for inner in &bodyStmts { if !ceStopped(cs) { d4 = ceEvalStmt(st, cs, inner); }; };
+            d5 = cePopFrame(cs);
+            d6 = cePopFrame(cs);
+            if !(*cs).ok || (*cs).returned { return 0; };
+            if (*cs).jump is ConstJump::Break { (*cs).jump = ConstJump::None; return 0; };
+            (*cs).jump = ConstJump::None;
         };
-        return cs;
+        return 0;
     };
-    return ceFail(cs, String::fromStr("statement is not supported in const evaluation"));
+    return ceFailStr(cs, "statement is not supported in const evaluation");
 };
-fn ceEvalBuiltinCall(st: &St, cs: ConstEvalSt, bi: &AstBuiltin, argIds: &List<Int>) -> ConstEvalSt ~ {
+fn ceFindFieldName(names: &List<String>, fname: &String) -> Int [{}] [{}] {
+    fidx = 0 - 1;
+    fi = 0;
+    while fi < size(names) [{ affirm fi >= 0; }] shrinks size(*names) - fi {
+        if get(names, fi) = fname { fidx = fi; };
+        fi = fi + 1;
+    };
+    return fidx;
+};
+
+fn ceToWordVal(cs: &mut ConstEvalSt, signed: Bool, bits: Int, iv: Int) -> Int writes(cs) ~ {
+    if !signed && bits = 8 {
+        if iv < 0 || iv > 255 { return ceFailStr(cs, "const Byte value out of range (0..255)"); };
+        (*cs).val = ConstVal::CVByte { v: iv };
+        return 0;
+    };
+    if !signed && bits = 64 {
+        if iv < 0 { return ceFailStr(cs, "const U64 value out of range"); };
+        (*cs).val = ConstVal::CVU64 { v: U64::from(iv), kind: IntKind::U64 };
+        return 0;
+    };
+    k = if signed && bits = 8 { IntKind::I8 }
+        else if signed && bits = 16 { IntKind::I16 }
+        else if signed && bits = 32 { IntKind::I32 }
+        else if !signed && bits = 16 { IntKind::U16 }
+        else if !signed && bits = 32 { IntKind::U32 }
+        else { IntKind::I64 };
+    if k is IntKind::I64 { (*cs).val = ConstVal::CVInt { v: iv }; return 0; };
+    if iv < ceWordMin(k) || iv > ceWordMax(k) {
+        if k is IntKind::U16 { return ceFailStr(cs, "const U16 value out of range (0..=65535)"); };
+        return ceFailStr(cs, "const word value out of range");
+    };
+    (*cs).val = ConstVal::CVWord { v: iv, kind: k };
+    return 0;
+};
+
+fn ceEvalUnaryArg(st: &St, cs: &mut ConstEvalSt, argIds: &List<Int>, msg: Str<'static>) -> Bool writes(cs) ~ {
+    if size(argIds) != 1 { d0 = ceFailStr(cs, msg); return false; };
+    d1 = ceEvalExpr(st, cs, get(argIds, 0));
+    return !ceStopped(cs);
+};
+
+fn ceEvalBuiltinCall(st: &St, cs: &mut ConstEvalSt, bi: &AstBuiltin, argIds: &List<Int>) -> Int writes(cs) ~ {
     match *bi {
         AstBuiltin::Primitive { op: op } => { return ceEvalPrim(st, cs, &op, argIds); },
         AstBuiltin::Rel { r: r } => {
-            if size(argIds) != 2 { return ceFail(cs, String::fromStr("relation expects 2 arguments in const expression")); };
-            cs = ceEvalExpr(st, cs, get(argIds, 0));
-            if ceStopped(&cs) { return cs; };
-            lv = clone(cs.val);
-            cs = ceEvalExpr(st, cs, get(argIds, 1));
-            if ceStopped(&cs) { return cs; };
-            rv = clone(cs.val);
+            if size(argIds) != 2 { return ceFailStr(cs, "relation expects 2 arguments in const expression"); };
+            d0 = ceEvalExpr(st, cs, get(argIds, 0));
+            if ceStopped(cs) { return 0; };
+            lv = clone((*cs).val);
+            d1 = ceEvalExpr(st, cs, get(argIds, 1));
+            if ceStopped(cs) { return 0; };
+            rv = clone((*cs).val);
             return ceEvalRel(cs, r, &lv, &rv);
         },
         AstBuiltin::ToWord { signed: signed, bits: bits } => {
-            if size(argIds) != 1 { return ceFail(cs, String::fromStr("toWord expects 1 argument in const expression")); };
-            cs = ceEvalExpr(st, cs, get(argIds, 0));
-            if ceStopped(&cs) { return cs; };
-            if !(cs.val is ConstVal::CVInt) { return ceFail(cs, String::fromStr("expected Int in const word conversion")); };
-            iv = (cs.val as ConstVal::CVInt).v;
-            if !signed && bits = 8 {
-                if iv < 0 || iv > 255 { return ceFail(cs, String::fromStr("const Byte value out of range (0..255)")); };
-                csu36 = ConstVal::CVByte { v: iv }; cs.val = csu36;
-                return cs;
-            };
-            if signed && bits = 8 {
-                if iv < -128 || iv > 127 { return ceFail(cs, String::fromStr("const I8 value out of range (-128..=127)")); };
-                csuTw1 = ConstVal::CVWord { v: iv, kind: IntKind::I8 }; cs.val = csuTw1;
-                return cs;
-            };
-            if signed && bits = 16 {
-                if iv < -32768 || iv > 32767 { return ceFail(cs, String::fromStr("const I16 value out of range (-32768..=32767)")); };
-                csuTw2 = ConstVal::CVWord { v: iv, kind: IntKind::I16 }; cs.val = csuTw2;
-                return cs;
-            };
-            if signed && bits = 32 {
-                if iv < -2147483648 || iv > 2147483647 { return ceFail(cs, String::fromStr("const I32 value out of range")); };
-                csuTw3 = ConstVal::CVWord { v: iv, kind: IntKind::I32 }; cs.val = csuTw3;
-                return cs;
-            };
-            if !signed && bits = 16 {
-                if iv < 0 || iv > 65535 { return ceFail(cs, String::fromStr("const U16 value out of range (0..=65535)")); };
-                csuTw4 = ConstVal::CVWord { v: iv, kind: IntKind::U16 }; cs.val = csuTw4;
-                return cs;
-            };
-            if !signed && bits = 32 {
-                if iv < 0 || iv > 4294967295 { return ceFail(cs, String::fromStr("const U32 value out of range (0..=4294967295)")); };
-                csuTw5 = ConstVal::CVWord { v: iv, kind: IntKind::U32 }; cs.val = csuTw5;
-                return cs;
-            };
-            if !signed && bits = 64 {
-                if iv < 0 { return ceFail(cs, String::fromStr("const U64 value out of range")); };
-                csuTw6 = ConstVal::CVU64 { v: U64::from(iv), kind: IntKind::U64 }; cs.val = csuTw6;
-                return cs;
-            };
-            csu37 = ConstVal::CVInt { v: iv }; cs.val = csu37;
-            return cs;
+            if !ceEvalUnaryArg(st, cs, argIds, "toWord expects 1 argument in const expression") { return 0; };
+            if !((*cs).val is ConstVal::CVInt) { return ceFailStr(cs, "expected Int in const word conversion"); };
+            iv = ((*cs).val as ConstVal::CVInt).v;
+            return ceToWordVal(cs, signed, bits, iv);
         },
         AstBuiltin::FromWord { signed: signed, bits: bits } => {
-            if size(argIds) != 1 { return ceFail(cs, String::fromStr("fromWord expects 1 argument in const expression")); };
-            cs = ceEvalExpr(st, cs, get(argIds, 0));
-            if ceStopped(&cs) { return cs; };
-            if cs.val is ConstVal::CVByte { bv = (cs.val as ConstVal::CVByte).v; csu37b = ConstVal::CVInt { v: bv }; cs.val = csu37b; return cs; };
-            if cs.val is ConstVal::CVWord { wv = (cs.val as ConstVal::CVWord).v; csuFw2 = ConstVal::CVInt { v: wv }; cs.val = csuFw2; return cs; };
-            if cs.val is ConstVal::CVInt { return cs; };
-            return ceFail(cs, String::fromStr("expected word in const fromWord"));
+            if !ceEvalUnaryArg(st, cs, argIds, "fromWord expects 1 argument in const expression") { return 0; };
+            if (*cs).val is ConstVal::CVByte { (*cs).val = ConstVal::CVInt { v: ((*cs).val as ConstVal::CVByte).v }; return 0; };
+            if (*cs).val is ConstVal::CVWord { (*cs).val = ConstVal::CVInt { v: ((*cs).val as ConstVal::CVWord).v }; return 0; };
+            if (*cs).val is ConstVal::CVInt { return 0; };
+            return ceFailStr(cs, "expected word in const fromWord");
         },
         AstBuiltin::Ctor { n: n, args: ca, fs: cf } => {
             owner = nameText(&st.nodes, n);
             fields = [];
             for aid in argIds {
-                cs = ceEvalExpr(st, cs, aid);
-                if ceStopped(&cs) { return cs; };
-                fields.push(clone(cs.val));
+                d0 = ceEvalExpr(st, cs, aid);
+                if ceStopped(cs) { return 0; };
+                fields.push(clone((*cs).val));
             };
             sv = ConstVal::CVStruct { owner: owner, fields: fields };
-            if ceWordsOf(&sv) > ConstMaxWords { return ceFail(cs, String::fromStr("const value exceeds 8192-word limit")); };
-            cs.val = sv;
-            return cs;
+            if ceWordsOf(&sv) > ConstMaxWords { return ceFailStr(cs, "const value exceeds 8192-word limit"); };
+            (*cs).val = sv;
+            return 0;
         },
         AstBuiltin::FieldBuiltin { owner: fo, n: fn0 } => {
-            if size(argIds) != 1 { return ceFail(cs, String::fromStr("field read expects 1 argument in const expression")); };
-            cs = ceEvalExpr(st, cs, get(argIds, 0));
-            if ceStopped(&cs) { return cs; };
+            if !ceEvalUnaryArg(st, cs, argIds, "field read expects 1 argument in const expression") { return 0; };
             fname = nameText(&st.nodes, fn0);
-            if cs.val is ConstVal::CVStr && fname.eqStr("len") {
-                sLen = size(&(cs.val as ConstVal::CVStr).v.bytes);
-                csuFl = ConstVal::CVInt { v: sLen }; cs.val = csuFl;
-                return cs;
+            if (*cs).val is ConstVal::CVStr && fname.eqStr("len") {
+                s1 = ((*cs).val as ConstVal::CVStr).v;
+                (*cs).val = ConstVal::CVInt { v: size(&s1.bytes) };
+                return 0;
             };
-            if !(cs.val is ConstVal::CVStruct) { return ceFail(cs, String::fromStr("field read on non-struct in const expression")); };
-            sv = clone(cs.val) as ConstVal::CVStruct;
+            if !((*cs).val is ConstVal::CVStruct) { return ceFailStr(cs, "field read on non-struct in const expression"); };
+            sv = clone((*cs).val) as ConstVal::CVStruct;
             ctIdx = st.ctors.lookupIndex(&sv.owner);
-            if ctIdx < 0 {
-                gIdx = st.generics.lookupIndex(&sv.owner);
-                if gIdx >= 0 {
-                    gRef = st.generics.valueRefAt(gIdx);
-                    fidx = 0 - 1;
-                    fi = 0;
-                    while fi < size(&(*gRef).names)
-                        [{ affirm fi >= 0; }]
-                        shrinks size((*gRef).names) - fi
-                    {
-                        if get(&(*gRef).names, fi) = fname { fidx = fi; };
-                        fi = fi + 1;
-                    };
-                    if fidx >= 0 && fidx < size(&sv.fields) {
-                        csuG = clone(get(&sv.fields, fidx)); cs.val = csuG;
-                        return cs;
-                    };
-                };
-                return ceFail(cs, catStrS("unknown constructor in const field read: ", sv.owner));
-            };
-            ciRef = st.ctors.valueRefAt(ctIdx);
             fidx = 0 - 1;
-            fi = 0;
-            while fi < size(&(*ciRef).names)
-                [{ affirm fi >= 0; }]
-                shrinks size((*ciRef).names) - fi
-            {
-                if get(&(*ciRef).names, fi) = fname { fidx = fi; };
-                fi = fi + 1;
+            if ctIdx >= 0 {
+                fidx = ceFindFieldName(&(*st.ctors.valueRefAt(ctIdx)).names, &fname);
+            } else {
+                gIdx = st.generics.lookupIndex(&sv.owner);
+                if gIdx < 0 { return ceFail(cs, catStrS("unknown constructor in const field read: ", sv.owner)); };
+                fidx = ceFindFieldName(&(*st.generics.valueRefAt(gIdx)).names, &fname);
+                if fidx < 0 || fidx >= size(&sv.fields) { return ceFail(cs, catStrS("unknown constructor in const field read: ", sv.owner)); };
             };
             if fidx < 0 || fidx >= size(&sv.fields) { return ceFail(cs, catStrS("unknown field in const expression: ", fname)); };
-            csu38 = clone(get(&sv.fields, fidx)); cs.val = csu38;
-            return cs;
+            (*cs).val = clone(get(&sv.fields, fidx));
+            return 0;
         },
         AstBuiltin::Is { n: n } => {
-            if size(argIds) != 1 { return ceFail(cs, String::fromStr("is expects 1 argument in const expression")); };
-            cs = ceEvalExpr(st, cs, get(argIds, 0));
-            if ceStopped(&cs) { return cs; };
+            if !ceEvalUnaryArg(st, cs, argIds, "is expects 1 argument in const expression") { return 0; };
             want = nameText(&st.nodes, n);
-            matched = cs.val is ConstVal::CVStruct && (cs.val as ConstVal::CVStruct).owner = want;
-            csu39 = ConstVal::CVBool { v: matched }; cs.val = csu39;
-            return cs;
+            (*cs).val = ConstVal::CVBool { v: (*cs).val is ConstVal::CVStruct && ((*cs).val as ConstVal::CVStruct).owner = want };
+            return 0;
         },
         AstBuiltin::Cast { n: n } => {
-            if size(argIds) != 1 { return ceFail(cs, String::fromStr("as expects 1 argument in const expression")); };
-            cs = ceEvalExpr(st, cs, get(argIds, 0));
-            if ceStopped(&cs) { return cs; };
+            if !ceEvalUnaryArg(st, cs, argIds, "as expects 1 argument in const expression") { return 0; };
             want = nameText(&st.nodes, n);
-            if !(cs.val is ConstVal::CVStruct) || (cs.val as ConstVal::CVStruct).owner != want {
+            if !((*cs).val is ConstVal::CVStruct) || ((*cs).val as ConstVal::CVStruct).owner != want {
                 return ceFail(cs, catStrS("const cast mismatch: expected ", want));
             };
-            return cs;
+            return 0;
         },
-        _ => { return ceFail(cs, String::fromStr("builtin is not allowed in const expression")); },
+        _ => { return ceFailStr(cs, "builtin is not allowed in const expression"); },
     };
 };
-fn ceEvalConstFnCall(st: &St, cs: ConstEvalSt, head: Int, callee: String, argIds: &List<Int>) -> ConstEvalSt ~ {
-    if ceCalleeMatches(&callee, "std$core$storage$sliceGetByte") && size(argIds) = 2 {
-        cs = ceEvalExpr(st, cs, get(argIds, 0));
-        if ceStopped(&cs) { return cs; };
-        sVal = clone(cs.val);
-        cs = ceEvalExpr(st, cs, get(argIds, 1));
-        if ceStopped(&cs) { return cs; };
-        if !(cs.val is ConstVal::CVInt) { return ceFail(cs, String::fromStr("expected Int index in const sliceGetByte")); };
-        idx = (cs.val as ConstVal::CVInt).v;
-        bs = ceBytesFromVal(&sVal);
-        if bs is Option::None { return ceFail(cs, String::fromStr("expected byte slice in const sliceGetByte")); };
-        bstr = (bs as Option::Some).value;
-        if idx < 0 || idx >= size(&bstr.bytes) { return ceFail(cs, String::fromStr("const sliceGetByte index out of bounds")); };
-        csuGb = ConstVal::CVByte { v: toInt(get(&bstr.bytes, idx)) }; cs.val = csuGb;
-        return cs;
+fn ceIsAllowedPrim(op: &AstPrim) -> Bool [{}] [{}] {
+    match *op {
+        AstPrim::Plus
+        | AstPrim::Minus
+        | AstPrim::Times
+        | AstPrim::Div
+        | AstPrim::Mod
+        | AstPrim::And
+        | AstPrim::Or
+        | AstPrim::Not
+        | AstPrim::CloneOf
+        | AstPrim::BorrowOf
+        | AstPrim::DerefOf
+        | AstPrim::ArrayFrom
+        | AstPrim::NewArray
+        | AstPrim::StaticBytes
+        | AstPrim::BytesFrom
+        | AstPrim::Get
+        | AstPrim::Size => { return true; },
+        _ => { return false; },
     };
-    if (ceCalleeMatches(&callee, "<std$string$string$Str>::same") || ceCalleeMatches(&callee, "<std$string$string$String>::eqStr")) && size(argIds) = 2 {
-        cs = ceEvalExpr(st, cs, get(argIds, 0));
-        if ceStopped(&cs) { return cs; };
-        v0 = clone(cs.val);
-        cs = ceEvalExpr(st, cs, get(argIds, 1));
-        if ceStopped(&cs) { return cs; };
-        v1 = clone(cs.val);
+};
+
+fn ceIsAllowedBuiltin(bi: &AstBuiltin) -> Bool [{}] [{}] {
+    match *bi {
+        AstBuiltin::Primitive { op: op } => { return ceIsAllowedPrim(&op); },
+        AstBuiltin::Rel { .. }
+        | AstBuiltin::ToWord { .. }
+        | AstBuiltin::FromWord { .. }
+        | AstBuiltin::Ctor { .. }
+        | AstBuiltin::FieldBuiltin { .. }
+        | AstBuiltin::Is { .. }
+        | AstBuiltin::Cast { .. } => { return true; },
+        _ => { return false; },
+    };
+};
+
+fn ceConstHelperKind(st: &St, callee: &String, arity: Int) -> Int ~ {
+    di = st.defState.importedDefs.lookupIndex(callee);
+    if di < 0 { return 0; };
+    de = st.defState.importedDefs.valueRefAt(di);
+    if !(*de).pkg.eqStr("std") || (*de).isGhost || size(&(*de).externSymbol.bytes) > 0 { return 0; };
+    if (*de).modu.eqStr("core") && (*de).fileStem.eqStr("storage") && (*de).displayName.eqStr("sliceGetByte") && arity = 2 {
+        return 1;
+    };
+    if !(*de).modu.eqStr("string") { return 0; };
+    oi = st.defState.fnOwnerName.lookupIndex(callee);
+    if oi < 0 { return 0; };
+    odi = st.defState.importedDefs.lookupIndex(st.defState.fnOwnerName.valueRefAt(oi));
+    if odi < 0 { return 0; };
+    ode = st.defState.importedDefs.valueRefAt(odi);
+    if !(*ode).pkg.eqStr("std") || !(*ode).modu.eqStr("string") { return 0; };
+    n = size(&(*callee).bytes);
+    start = 0;
+    for i in 0..n {
+        j = i +| 1;
+        if j >= 0 && j < n && get(&(*callee).bytes, i) = 58u8 && get(&(*callee).bytes, j) = 58u8 {
+            next = j +| 1;
+            if next >= 0 && next <= n { start = next; };
+        };
+    };
+    end = n;
+    k = start;
+    while k < n [{ affirm k >= 0; affirm k <= n; affirm start >= 0; affirm start <= k; }] shrinks n - k {
+        if get(&(*callee).bytes, k) = 60u8 { end = k; break; };
+        k = k + 1;
+    };
+    if start < 0 || start > end || end > n { return 0; };
+    m = (*callee).slice(start, end);
+    if (*ode).displayName.eqStr("String") {
+        if m.eqStr("eqStr") && arity = 2 { return 2; };
+        if m.eqStr("fromStr") && arity = 1 { return 3; };
+        if m.eqStr("new") && arity = 0 { return 4; };
+    };
+    if (*ode).displayName.eqStr("Str") && m.eqStr("same") && arity = 2 { return 2; };
+    return 0;
+};
+
+fn ceEvalConstFnCall(st: &St, cs: &mut ConstEvalSt, head: Int, callee: String, argIds: &List<Int>) -> Int writes(cs) ~ {
+    hKind = ceConstHelperKind(st, &callee, size(argIds));
+    if hKind = 1 && size(argIds) = 2 {
+        d0 = ceEvalExpr(st, cs, get(argIds, 0));
+        if ceStopped(cs) { return 0; };
+        sVal = clone((*cs).val);
+        d1 = ceEvalExpr(st, cs, get(argIds, 1));
+        if ceStopped(cs) { return 0; };
+        if !((*cs).val is ConstVal::CVInt) { return ceFailStr(cs, "expected Int index in const sliceGetByte"); };
+        idx = ((*cs).val as ConstVal::CVInt).v;
+        bs = ceBytesFromVal(&sVal);
+        if bs is Option::None { return ceFailStr(cs, "expected byte slice in const sliceGetByte"); };
+        bstr = (bs as Option::Some).value;
+        if idx < 0 || idx >= size(&bstr.bytes) { return ceFailStr(cs, "const sliceGetByte index out of bounds"); };
+        (*cs).val = ConstVal::CVByte { v: toInt(get(&bstr.bytes, idx)) };
+        return 0;
+    };
+    if hKind = 2 && size(argIds) = 2 {
+        d0 = ceEvalExpr(st, cs, get(argIds, 0));
+        if ceStopped(cs) { return 0; };
+        v0 = clone((*cs).val);
+        d1 = ceEvalExpr(st, cs, get(argIds, 1));
+        if ceStopped(cs) { return 0; };
+        v1 = clone((*cs).val);
         b0 = ceBytesFromVal(&v0);
         b1 = ceBytesFromVal(&v1);
-        if b0 is Option::None || b1 is Option::None { return ceFail(cs, String::fromStr("expected string in const string equality")); };
-        eqRes = (b0 as Option::Some).value = (b1 as Option::Some).value;
-        csuEq = ConstVal::CVBool { v: eqRes }; cs.val = csuEq;
-        return cs;
+        if b0 is Option::None || b1 is Option::None { return ceFailStr(cs, "expected string in const string equality"); };
+        (*cs).val = ConstVal::CVBool { v: (b0 as Option::Some).value = (b1 as Option::Some).value };
+        return 0;
     };
-    if ceCalleeMatches(&callee, "<std$string$string$String>::fromStr") && size(argIds) = 1 {
-        cs = ceEvalExpr(st, cs, get(argIds, 0));
-        if ceStopped(&cs) { return cs; };
-        bs = ceBytesFromVal(&cs.val);
-        if bs is Option::None { return ceFail(cs, String::fromStr("expected Str in const String::fromStr")); };
-        bstr = (bs as Option::Some).value;
-        let elems: List<ConstVal> = List::withCapacity(size(&bstr.bytes));
-        for bi in 0..size(&bstr.bytes) {
-            elems.push(ConstVal::CVByte { v: toInt(get(&bstr.bytes, bi)) });
+    if (hKind = 3 && size(argIds) = 1) || (hKind = 4 && size(argIds) = 0) {
+        let elems: List<ConstVal> = [];
+        if hKind = 3 && size(argIds) = 1 {
+            d0 = ceEvalExpr(st, cs, get(argIds, 0));
+            if ceStopped(cs) { return 0; };
+            bs = ceBytesFromVal(&(*cs).val);
+            if bs is Option::None { return ceFailStr(cs, "expected Str in const String::fromStr"); };
+            bstr = (bs as Option::Some).value;
+            for bi in 0..size(&bstr.bytes) {
+                elems.push(ConstVal::CVByte { v: toInt(get(&bstr.bytes, bi)) });
+            };
         };
-        csuFs = ConstVal::CVStruct { owner: String::fromStr("std$string$string$String"), fields: [ConstVal::CVArray { elems: elems, count: 0 - 1 }] };
-        cs.val = csuFs;
-        return cs;
-    };
-    if ceCalleeMatches(&callee, "<std$string$string$String>::new") && size(argIds) = 0 {
-        csuSn = ConstVal::CVStruct { owner: String::fromStr("std$string$string$String"), fields: [ConstVal::CVArray { elems: [], count: 0 - 1 }] };
-        cs.val = csuSn;
-        return cs;
+        (*cs).val = ConstVal::CVStruct { owner: String::fromStr("std$string$string$String"), fields: [ConstVal::CVArray { elems: elems, count: 0 - 1 }] };
+        return 0;
     };
     defIdx = st.constFnDefs.lookupIndex(&callee);
     if !HashSet::contains(&st.constFns, &callee) || defIdx < 0 {
@@ -1029,120 +1063,126 @@ fn ceEvalConstFnCall(st: &St, cs: ConstEvalSt, head: Int, callee: String, argIds
         };
         return ceFail(cs, catSStr(catStrS("cannot call non-const function ", callee), " in a const expression"));
     };
-    if cs.depth >= ConstMaxDepth { return ceFail(cs, String::fromStr("const evaluation exceeded call depth limit (128)")); };
+    if (*cs).depth >= ConstMaxDepth { return ceFailStr(cs, "const evaluation exceeded call depth limit (128)"); };
     argVals = [];
     for aid in argIds {
-        cs = ceEvalExpr(st, cs, aid);
-        if ceStopped(&cs) { return cs; };
-        argVals.push(clone(cs.val));
+        d0 = ceEvalExpr(st, cs, aid);
+        if ceStopped(cs) { return 0; };
+        argVals.push(clone((*cs).val));
     };
     defRef = st.constFnDefs.valueRefAt(defIdx);
     if size(&(*defRef).params) != size(&argVals) {
         return ceFail(cs, catStrS("const fn argument count mismatch for ", callee));
     };
-    savedFrames = mem::replace(&mut cs.frames, [ConstFrame { names: clone((*defRef).params), vals: argVals }]);
-    savedDepth = cs.depth;
-    cs.depth = savedDepth +| 1;
-    cs.returned = false;
-    cs.jump = ConstJump::None;
-    for sid in listItems(&st.nodes, (*defRef).body) {
-        if !ceStopped(&cs) { cs = ceEvalStmt(st, cs, sid); };
-    };
-    if !cs.ok { cs.frames = savedFrames; return cs; };
-    if !(cs.jump is ConstJump::None) { cs.frames = savedFrames; return ceFail(cs, String::fromStr("loop control is only allowed inside a loop body")); };
-    if !cs.returned { cs.frames = savedFrames; return ceFail(cs, catStrS("const fn did not return a value: ", callee)); };
-    retValOut = clone(cs.retVal);
-    cs.depth = savedDepth;
-    cs.returned = false;
-    cs.val = retValOut;
-    cs.frames = savedFrames;
-    return cs;
+    savedFrames = mem::replace(&mut (*cs).frames, [ConstFrame { names: clone((*defRef).params), vals: argVals }]);
+    savedDepth = (*cs).depth;
+    (*cs).depth = savedDepth +| 1;
+    (*cs).returned = false;
+    (*cs).jump = ConstJump::None;
+    dB = ceEvalStmtList(st, cs, (*defRef).body);
+    (*cs).frames = savedFrames;
+    if !(*cs).ok { return 0; };
+    if !((*cs).jump is ConstJump::None) { return ceFailStr(cs, "loop control is only allowed inside a loop body"); };
+    if !(*cs).returned { return ceFail(cs, catStrS("const fn did not return a value: ", callee)); };
+    (*cs).depth = savedDepth;
+    (*cs).returned = false;
+    rv = clone((*cs).retVal);
+    (*cs).val = rv;
+    return 0;
 };
-fn ceEvalExpr(st: &St, cs: ConstEvalSt, eid: Int) -> ConstEvalSt ~ {
-    cs = ceStep(cs);
-    if ceStopped(&cs) { return cs; };
+fn ceEvalExpr(st: &St, cs: &mut ConstEvalSt, eid: Int) -> Int writes(cs) ~ {
+    if !ceStep(cs) { return 0; };
     ex = exprOf(st, eid);
     match ex {
         AstExpression::Val { v: v } => { return ceEvalValue(st, cs, v); },
         AstExpression::StringLit { v: v } => {
             bs = ceBytesFromVList(st, v);
             if bs is Option::Some {
-                csu33 = ConstVal::CVStr { v: (bs as Option::Some).value }; cs.val = csu33;
-                return cs;
+                (*cs).val = ConstVal::CVStr { v: (bs as Option::Some).value };
+                return 0;
             };
-            s = nameText(&st.nodes, v);
-            csu33 = ConstVal::CVStr { v: s }; cs.val = csu33;
-            return cs;
+            (*cs).val = ConstVal::CVStr { v: nameText(&st.nodes, v) };
+            return 0;
         },
-        AstExpression::Ascribed { e: e0, ty: ty0 } => { return ceEvalExpr(st, cs, e0); },
-        AstExpression::Rebind { e: e0, ty: ty0, slots: sl0 } => { return ceEvalExpr(st, cs, e0); },
+        AstExpression::Ascribed { e: e0, .. }
+        | AstExpression::Rebind { e: e0, .. } => { return ceEvalExpr(st, cs, e0); },
         AstExpression::Var { n: n } => {
             vn = nameText(&st.nodes, n);
-            found = ceLookup(&cs, &vn);
-            if found is Option::Some { csu34 = (found as Option::Some).value; cs.val = csu34; return cs; };
+            found = ceLookup(cs, &vn);
+            if found is Option::Some { (*cs).val = (found as Option::Some).value; return 0; };
             cIdx = st.consts.lookupIndex(&vn);
             if cIdx >= 0 {
                 valNode = (*st.consts.valueRefAt(cIdx)).valNode;
                 if valNode >= 0 { return ceEvalExpr(st, cs, valNode); };
             };
+            (*cs).unboundVar = true;
             return ceFail(cs, catStrS("unbound variable in const expression: ", vn));
         },
         AstExpression::TupleLit { xs: xs0 } => {
             elems = [];
             for aid in listItems(&st.nodes, xs0) {
-                cs = ceEvalExpr(st, cs, aid);
-                if ceStopped(&cs) { return cs; };
-                elems.push(clone(cs.val));
+                d0 = ceEvalExpr(st, cs, aid);
+                if ceStopped(cs) { return 0; };
+                elems.push(clone((*cs).val));
             };
             tv = ConstVal::CVTuple { elems: elems };
-            if ceWordsOf(&tv) > ConstMaxWords { return ceFail(cs, String::fromStr("const tuple exceeds 8192-word limit")); };
-            cs.val = tv;
-            return cs;
+            if ceWordsOf(&tv) > ConstMaxWords { return ceFailStr(cs, "const tuple exceeds 8192-word limit"); };
+            (*cs).val = tv;
+            return 0;
         },
-        AstExpression::Range { start: s0, end: e0 } => { return ceFail(cs, String::fromStr("unlowered range expression in const evaluation")); },
+        AstExpression::Range { .. } => { return ceFailStr(cs, "unlowered range expression in const evaluation"); },
         AstExpression::TupleIndex { target: target, index: index } => {
-            cs = ceEvalExpr(st, cs, target);
-            if ceStopped(&cs) { return cs; };
-            if !(cs.val is ConstVal::CVTuple) { return ceFail(cs, String::fromStr("tuple index on non-tuple in const expression")); };
-            tv0 = clone(cs.val) as ConstVal::CVTuple;
-            if index < 0 || index >= size(&tv0.elems) { return ceFail(cs, String::fromStr("tuple index out of bounds in const expression")); };
-            csu35 = clone(get(&tv0.elems, index)); cs.val = csu35;
-            return cs;
+            d0 = ceEvalExpr(st, cs, target);
+            if ceStopped(cs) { return 0; };
+            if !((*cs).val is ConstVal::CVTuple) { return ceFailStr(cs, "tuple index on non-tuple in const expression"); };
+            tv0 = clone((*cs).val) as ConstVal::CVTuple;
+            if index < 0 || index >= size(&tv0.elems) { return ceFailStr(cs, "tuple index out of bounds in const expression"); };
+            (*cs).val = clone(get(&tv0.elems, index));
+            return 0;
         },
         AstExpression::IfExpr { c: c, a: a, b: b } => {
-            cs = ceEvalExpr(st, cs, c);
-            if ceStopped(&cs) { return cs; };
-            if !(cs.val is ConstVal::CVBool) { return ceFail(cs, String::fromStr("expected Bool in const if expression")); };
-            if (cs.val as ConstVal::CVBool).v { return ceEvalExpr(st, cs, a); };
+            d0 = ceEvalExpr(st, cs, c);
+            if ceStopped(cs) { return 0; };
+            if !((*cs).val is ConstVal::CVBool) { return ceFailStr(cs, "expected Bool in const if expression"); };
+            if ((*cs).val as ConstVal::CVBool).v { return ceEvalExpr(st, cs, a); };
             return ceEvalExpr(st, cs, b);
         },
         AstExpression::BlockExpr { xs: xs0, e: e0 } => {
-            for sid in listItems(&st.nodes, xs0) {
-                cs = ceEvalStmt(st, cs, sid);
-                if ceStopped(&cs) { return cs; };
-            };
-            return ceEvalExpr(st, cs, e0);
+            d0 = cePushFrame(cs);
+            d1 = ceEvalStmtList(st, cs, xs0);
+            if !ceStopped(cs) { d2 = ceEvalExpr(st, cs, e0); };
+            return cePopFrame(cs);
         },
         AstExpression::MatchPlanExpr { setup: setup, plan: plan, arms: arms } => {
-            (cs, armNode) = ceEvalMatchPlanArm(st, cs, setup, plan, arms);
-            if armNode < 0 { return cs; };
-            return ceEvalExpr(st, cs, armNode);
+            d0 = cePushFrame(cs);
+            dS = ceEvalStmtList(st, cs, setup);
+            if !ceStopped(cs) {
+                armList = listItems(&st.nodes, arms);
+                armIdx = ceEvalDecisionPlan(st, cs, plan, size(&armList));
+                if !ceStopped(cs) {
+                    if armIdx < 0 || armIdx >= size(&armList) {
+                        dF = ceFailStr(cs, "invalid match arm in const evaluation");
+                    } else {
+                        d1 = cePushFrame(cs);
+                        d2 = ceEvalExpr(st, cs, get(&armList, armIdx));
+                        d3 = cePopFrame(cs);
+                    };
+                };
+            };
+            return cePopFrame(cs);
         },
         AstExpression::F { f: f0, xs: xs0 } => {
             argIds = listItems(&st.nodes, xs0);
             fex = exprOf(st, f0);
             if fex is AstExpression::Val {
                 fnod = nodeIn(&st.nodes, (fex as AstExpression::Val).v);
-                if fnod is AstNode::Value {
-                    fv = (fnod as AstNode::Value).value;
-                    if fv is AstValue::VFunct {
-                        bnod = nodeIn(&st.nodes, (fv as AstValue::VFunct).body);
-                        if bnod is AstNode::Body && (bnod as AstNode::Body).value is AstBody::BuiltinFunct {
-                            bn = nodeIn(&st.nodes, ((bnod as AstNode::Body).value as AstBody::BuiltinFunct).b);
-                            if bn is AstNode::Builtin {
-                                bi = (bn as AstNode::Builtin).value;
-                                return ceEvalBuiltinCall(st, cs, &bi, &argIds);
-                            };
+                if fnod is AstNode::Value && (fnod as AstNode::Value).value is AstValue::VFunct {
+                    bnod = nodeIn(&st.nodes, ((fnod as AstNode::Value).value as AstValue::VFunct).body);
+                    if bnod is AstNode::Body && (bnod as AstNode::Body).value is AstBody::BuiltinFunct {
+                        bn = nodeIn(&st.nodes, ((bnod as AstNode::Body).value as AstBody::BuiltinFunct).b);
+                        if bn is AstNode::Builtin {
+                            bi = (bn as AstNode::Builtin).value;
+                            return ceEvalBuiltinCall(st, cs, &bi, &argIds);
                         };
                     };
                 };
@@ -1151,19 +1191,19 @@ fn ceEvalExpr(st: &St, cs: ConstEvalSt, eid: Int) -> ConstEvalSt ~ {
                 callee = nameText(&st.nodes, (fex as AstExpression::Var).n);
                 return ceEvalConstFnCall(st, cs, f0, callee, &argIds);
             };
-            return ceFail(cs, String::fromStr("expression is not supported in const evaluation"));
+            return ceFailStr(cs, "expression is not supported in const evaluation");
         },
-        _ => { return ceFail(cs, String::fromStr("expression is not supported in const evaluation")); },
+        _ => { return ceFailStr(cs, "expression is not supported in const evaluation"); },
     };
 };
 fn evalConstExpr(st: &St, eid: Int) -> ConstEvalSt ~ {
-    init = ConstEvalSt {
-        ok: true, err: String::new(), steps: 0, depth: 0,
+    result = ConstEvalSt {
+        ok: true, unboundVar: false, err: String::new(), steps: 0, depth: 0,
         returned: false, jump: ConstJump::None, retVal: ConstVal::CVInt { v: 0 }, val: ConstVal::CVInt { v: 0 },
         frames: [ConstFrame { names: [], vals: [] }],
     };
-    result = ceEvalExpr(st, init, eid);
-    if !(result.jump is ConstJump::None) { return ceFail(result, String::fromStr("loop control is only allowed inside a loop body")); };
+    d0 = ceEvalExpr(st, &mut result, eid);
+    if !(result.jump is ConstJump::None) { d1 = ceFailStr(&mut result, "loop control is only allowed inside a loop body"); };
     return result;
 };
 
@@ -1183,230 +1223,174 @@ fn emitConstByteVList(st: &mut St, s: &String) -> Int writes(st) ~ {
     return emitIn(st, AstNode::Value { value: AstValue::VList { xs: tail } });
 };
 
-fn ceEmitFail(st: St, what: Str<'static>) -> St ~ {
-    dF = typeErrorIn(&mut st, catStrS("const value cannot be emitted: ", String::fromStr(what)));
-    stu0 = 0 - 1; st.nid = stu0;
-    return st;
-};
-fn ceResolveCtor(st: St, owner: &String, nFields: Int) -> St ~ {
-    st = ctorInfo(st, owner);
-    if st.status = 0 && size(&st.ctor.names) != nFields { return ceEmitFail(st, "a constructor whose fields do not match its definition"); };
-    return st;
+fn ceEmitFailIn(st: &mut St, what: Str<'static>) -> Int writes(st) ~ {
+    dF = typeErrorIn(st, catStrS("const value cannot be emitted: ", String::fromStr(what)));
+    (*st).nid = 0 - 1;
+    return 0 - 1;
 };
 
-// Emit an AST literal expression representing a `ConstVal`.
-fn emitConstValExpr(st: St, cv: &ConstVal) -> St ~ {
-    if cv is ConstVal::CVInt {
-        dP4v1 = emitName(&mut st, String::fromInt((cv as ConstVal::CVInt).v));
-        ndEm9 = AstNode::Value { value: AstValue::VInt { n: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
-        ndEm9 = AstNode::Expression { value: AstExpression::Val { v: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
-        return st;
+fn ceCtorNames(st: &mut St, owner: &String, nFields: Int, out: &mut List<String>) -> Bool writes(st, out) ~ {
+    if !ctorInfoIn(st, owner) { (*st).nid = 0 - 1; return false; };
+    if size(&(*st).ctor.names) != nFields {
+        d0 = ceEmitFailIn(st, "a constructor whose fields do not match its definition");
+        return false;
     };
-    if cv is ConstVal::CVBool {
-        dEm9 = emitIn(&mut st, AstNode::Value { value: AstValue::VBool { b: (cv as ConstVal::CVBool).v } });
-        ndEm9 = AstNode::Expression { value: AstExpression::Val { v: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
-        return st;
-    };
-    if cv is ConstVal::CVByte {
-        dP4v2 = emitName(&mut st, String::fromInt((cv as ConstVal::CVByte).v));
-        ndEm9 = AstNode::Value { value: AstValue::VTypedInt { n: st.nid, kind: IntKind::U8 } }; dEm9 = emitIn(&mut st, ndEm9);
-        ndEm9 = AstNode::Expression { value: AstExpression::Val { v: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
-        return st;
-    };
-    if cv is ConstVal::CVWord {
-        cw = cv as ConstVal::CVWord;
-        dEmW0 = emitName(&mut st, String::fromInt(cw.v));
-        ndEmW = AstNode::Value { value: AstValue::VTypedInt { n: st.nid, kind: cw.kind } }; dEmW = emitIn(&mut st, ndEmW);
-        ndEmW2 = AstNode::Expression { value: AstExpression::Val { v: st.nid } }; dEmW2 = emitIn(&mut st, ndEmW2);
-        return st;
-    };
-    if cv is ConstVal::CVU64 {
-        cu = cv as ConstVal::CVU64;
-        dEmU0 = emitName(&mut st, u64ToString(cu.v));
-        ndEmU = AstNode::Value { value: AstValue::VTypedInt { n: st.nid, kind: cu.kind } }; dEmU = emitIn(&mut st, ndEmU);
-        ndEmU2 = AstNode::Expression { value: AstExpression::Val { v: st.nid } }; dEmU2 = emitIn(&mut st, ndEmU2);
-        return st;
-    };
+    *out = clone((*st).ctor.names);
+    return true;
+};
+
+fn emitConstValExprIn(st: &mut St, cv: &ConstVal) -> Int writes(st) ~ {
     if cv is ConstVal::CVStr {
-        lv = emitConstByteVList(&mut st, &(cv as ConstVal::CVStr).v);
-        lvExpr = emitVal(&mut st, lv);
+        sVal = (cv as ConstVal::CVStr).v;
+        lv = emitConstByteVList(st, &sVal);
+        lvExpr = emitVal(st, lv);
         bytesArgs = [lvExpr];
-        dSb = emitPrimCall(&mut st, AstPrim::StaticBytes, &bytesArgs);
-        return st;
+        return emitPrimCall(st, AstPrim::StaticBytes, &bytesArgs);
     };
     if cv is ConstVal::CVTuple {
         tv = cv as ConstVal::CVTuple;
         ids = [];
         for e in &tv.elems {
-            st = emitConstValExpr(st, e);
-            if st.status != 0 { return st; };
-            ids.push(st.nid);
+            eid = emitConstValExprIn(st, e);
+            if (*st).status != 0 { return 0 - 1; };
+            ids.push(eid);
         };
-        dP4v4 = emitExpressions(&mut st, &ids);
-        ndEm9 = AstNode::Expression { value: AstExpression::TupleLit { xs: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
-        return st;
+        tXs = emitExpressions(st, &ids);
+        return emitIn(st, AstNode::Expression { value: AstExpression::TupleLit { xs: tXs } });
     };
     // Re-emitting `array(n, x)` keeps the element type even when `n` is 0.
     if cv is ConstVal::CVArray {
         av = cv as ConstVal::CVArray;
         if av.count >= 0 && size(&av.elems) > 0 {
             countVal = ConstVal::CVInt { v: av.count };
-            st = emitConstValExpr(st, &countVal);
-            countExpr = st.nid;
-            st = emitConstValExpr(st, get(&av.elems, 0));
-            if st.status != 0 { return st; };
-            shapeArgs = [countExpr, st.nid];
-            dEm9 = emitPrimCall(&mut st, AstPrim::NewArray, &shapeArgs);
-            return st;
+            countExpr = emitConstValExprIn(st, &countVal);
+            elemExpr = emitConstValExprIn(st, get(&av.elems, 0));
+            if (*st).status != 0 { return 0 - 1; };
+            shapeArgs = [countExpr, elemExpr];
+            return emitPrimCall(st, AstPrim::NewArray, &shapeArgs);
         };
         if av.count = 0 - 2 {
-            st = emitConstListNode(st, &av.elems);
-            if st.status != 0 { return st; };
-            ndEm9 = AstNode::Expression { value: AstExpression::Val { v: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
-            literalArgs = [st.nid];
-            dEm9 = emitPrimCall(&mut st, AstPrim::ArrayFrom, &literalArgs);
-            return st;
+            vId = emitConstListNodeIn(st, &av.elems);
+            if (*st).status != 0 { return 0 - 1; };
+            exprId = emitIn(st, AstNode::Expression { value: AstExpression::Val { v: vId } });
+            literalArgs = [exprId];
+            return emitPrimCall(st, AstPrim::ArrayFrom, &literalArgs);
         };
     };
     if cv is ConstVal::CVStruct {
         sv = cv as ConstVal::CVStruct;
-        st = ceResolveCtor(st, &sv.owner, size(&sv.fields));
-        if st.status != 0 { return st; };
-        ciNames = clone(st.ctor.names);
+        ciNames = [];
+        if !ceCtorNames(st, &sv.owner, size(&sv.fields), &mut ciNames) { return 0 - 1; };
         fieldExprs = [];
         for f in &sv.fields {
-            st = emitConstValExpr(st, f);
-            if st.status != 0 { return st; };
-            fieldExprs.push(st.nid);
+            fid = emitConstValExprIn(st, f);
+            if (*st).status != 0 { return 0 - 1; };
+            fieldExprs.push(fid);
         };
-        dEm9 = emitIn(&mut st, AstNode::Args { value: AstArgs::End });
-        argsNode = st.nid;
+        argsNode = emitIn(st, AstNode::Args { value: AstArgs::End });
         if sv.owner.eqStr("std$string$string$Str") && size(&sv.fields) = 1 && get(&sv.fields, 0) is ConstVal::CVStr {
-            ltId = emitIn(&mut st, AstNode::Lifetime { value: Lifetime::LStatic });
-            argId = emitIn(&mut st, AstNode::Arg { value: AstArg::ArgLifetime { l: ltId } });
-            argsNode = emitIn(&mut st, AstNode::Args { value: AstArgs::Cons { head: argId, tail: argsNode } });
+            ltId = emitIn(st, AstNode::Lifetime { value: Lifetime::LStatic });
+            argId = emitIn(st, AstNode::Arg { value: AstArg::ArgLifetime { l: ltId } });
+            argsNode = emitIn(st, AstNode::Args { value: AstArgs::Cons { head: argId, tail: argsNode } });
         };
-        dP4v5 = emitName(&mut st, clone(sv.owner));
-        nameNode = st.nid;
-        dP4v6 = emitNames(&mut st, &ciNames);
-        fsNode = st.nid;
-        dEm9 = emitIn(&mut st, AstNode::Builtin { value: AstBuiltin::Ctor { n: nameNode, args: argsNode, fs: fsNode } });
-        ctorB = st.nid;
-        dEm9 = emitIn(&mut st, AstNode::Body { value: AstBody::BuiltinFunct { b: ctorB } });
-        ctorBody = st.nid;
-        dP4v7 = emitNames(&mut st, &ciNames);
-        ctorPs = st.nid;
+        nameNode = emitName(st, clone(sv.owner));
+        fsNode = emitNames(st, &ciNames);
+        ctorB = emitIn(st, AstNode::Builtin { value: AstBuiltin::Ctor { n: nameNode, args: argsNode, fs: fsNode } });
+        ctorBody = emitIn(st, AstNode::Body { value: AstBody::BuiltinFunct { b: ctorB } });
+        ctorPs = emitNames(st, &ciNames);
         noV = [];
-        dP4v8 = emitValidations(&mut st, &noV);
-        cIns = st.nid;
-        dP4v9 = emitValidations(&mut st, &noV);
-        cOuts = st.nid;
+        cIns = emitValidations(st, &noV);
+        cOuts = emitValidations(st, &noV);
         noP = [];
-        dP4v10 = emitProofs(&mut st, &noP);
-        cExps = st.nid;
-        dEm9 = emitIn(&mut st, AstNode::Value { value: AstValue::VFunct { ps: ctorPs, ins: cIns, outs: cOuts, body: ctorBody, exports: cExps } });
-        pr4a11 = st.nid; dP4v12 = emitVal(&mut st, pr4a11);
-        ctorHead = st.nid;
-        dP4v13 = emitExpressions(&mut st, &fieldExprs);
-        ndEm9 = AstNode::Expression { value: AstExpression::F { f: ctorHead, xs: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
-        return st;
+        cExps = emitProofs(st, &noP);
+        fnVal = emitIn(st, AstNode::Value { value: AstValue::VFunct { ps: ctorPs, ins: cIns, outs: cOuts, body: ctorBody, exports: cExps } });
+        ctorHead = emitVal(st, fnVal);
+        xsId = emitExpressions(st, &fieldExprs);
+        return emitIn(st, AstNode::Expression { value: AstExpression::F { f: ctorHead, xs: xsId } });
     };
-    st = emitConstValNode(st, cv);
-    if st.status != 0 { return st; };
-    ndEm9 = AstNode::Expression { value: AstExpression::Val { v: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
+    vNodeId = emitConstValNodeIn(st, cv);
+    if (*st).status != 0 { return 0 - 1; };
+    return emitIn(st, AstNode::Expression { value: AstExpression::Val { v: vNodeId } });
+};
+
+fn emitConstValExpr(st: St, cv: &ConstVal) -> St ~ {
+    d0 = emitConstValExprIn(&mut st, cv);
     return st;
 };
-// Emit an AST literal value (a node a list or record literal can hold) representing a `ConstVal`.
-fn emitConstValNode(st: St, cv: &ConstVal) -> St ~ {
+
+fn emitConstValNodeIn(st: &mut St, cv: &ConstVal) -> Int writes(st) ~ {
     if cv is ConstVal::CVInt {
-        dP4v14 = emitName(&mut st, String::fromInt((cv as ConstVal::CVInt).v));
-        ndEm9 = AstNode::Value { value: AstValue::VInt { n: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
-        return st;
+        n = emitName(st, String::fromInt((cv as ConstVal::CVInt).v));
+        return emitIn(st, AstNode::Value { value: AstValue::VInt { n: n } });
     };
     if cv is ConstVal::CVBool {
-        dEm9 = emitIn(&mut st, AstNode::Value { value: AstValue::VBool { b: (cv as ConstVal::CVBool).v } });
-        return st;
+        return emitIn(st, AstNode::Value { value: AstValue::VBool { b: (cv as ConstVal::CVBool).v } });
     };
     if cv is ConstVal::CVByte {
-        dP4v15 = emitName(&mut st, String::fromInt((cv as ConstVal::CVByte).v));
-        ndEm9 = AstNode::Value { value: AstValue::VTypedInt { n: st.nid, kind: IntKind::U8 } }; dEm9 = emitIn(&mut st, ndEm9);
-        return st;
+        n = emitName(st, String::fromInt((cv as ConstVal::CVByte).v));
+        return emitIn(st, AstNode::Value { value: AstValue::VTypedInt { n: n, kind: IntKind::U8 } });
     };
     if cv is ConstVal::CVWord {
         cw = cv as ConstVal::CVWord;
-        dEmWN0 = emitName(&mut st, String::fromInt(cw.v));
-        ndEmW = AstNode::Value { value: AstValue::VTypedInt { n: st.nid, kind: cw.kind } }; dEmW = emitIn(&mut st, ndEmW);
-        return st;
+        n = emitName(st, String::fromInt(cw.v));
+        return emitIn(st, AstNode::Value { value: AstValue::VTypedInt { n: n, kind: cw.kind } });
     };
     if cv is ConstVal::CVU64 {
         cu = cv as ConstVal::CVU64;
-        dEmUN0 = emitName(&mut st, u64ToString(cu.v));
-        ndEmU = AstNode::Value { value: AstValue::VTypedInt { n: st.nid, kind: cu.kind } }; dEmU = emitIn(&mut st, ndEmU);
-        return st;
+        n = emitName(st, u64ToString(cu.v));
+        return emitIn(st, AstNode::Value { value: AstValue::VTypedInt { n: n, kind: cu.kind } });
     };
     if cv is ConstVal::CVArray {
         av = cv as ConstVal::CVArray;
-        if av.count = 0 - 1 { return emitConstListNode(st, &av.elems); };
+        if av.count = 0 - 1 { return emitConstListNodeIn(st, &av.elems); };
     };
     if cv is ConstVal::CVStruct {
         sv = cv as ConstVal::CVStruct;
-        st = ceResolveCtor(st, &sv.owner, size(&sv.fields));
-        if st.status != 0 { return st; };
-        ciNamesN = clone(st.ctor.names);
+        ciNamesN = [];
+        if !ceCtorNames(st, &sv.owner, size(&sv.fields), &mut ciNamesN) { return 0 - 1; };
         vfIds = [];
         i = 0;
-        while i < size(&sv.fields) && i < size(&ciNamesN)
-            [{ affirm i >= 0; }]
-            shrinks size(sv.fields) - i
-        {
-            dP4v16 = emitName(&mut st, clone(get(&ciNamesN, i)));
-            fnId = st.nid;
-            st = emitConstValNode(st, get(&sv.fields, i));
-            if st.status != 0 { return st; };
-            fvId = st.nid;
-            dEm9 = emitIn(&mut st, AstNode::ValueField { value: AstValueField { n: fnId, v: fvId } });
-            vfIds.push(st.nid);
+        while i < size(&sv.fields) && i < size(&ciNamesN) [{ affirm i >= 0; }] shrinks size(sv.fields) - i {
+            fnId = emitName(st, clone(get(&ciNamesN, i)));
+            fvId = emitConstValNodeIn(st, get(&sv.fields, i));
+            if (*st).status != 0 { return 0 - 1; };
+            vfIds.push(emitIn(st, AstNode::ValueField { value: AstValueField { n: fnId, v: fvId } }));
             i = i + 1;
         };
-        dEm9 = emitIn(&mut st, AstNode::ValueFields { value: AstValueFields::End });
-        tail = st.nid;
+        tail = emitIn(st, AstNode::ValueFields { value: AstValueFields::End });
         j = size(&vfIds) - 1;
         while j >= 0 [{ affirm j < size(vfIds); }] shrinks j + 1 {
-            dEm9 = emitIn(&mut st, AstNode::ValueFields { value: AstValueFields::Cons { head: get(&vfIds, j), tail: tail } });
-            tail = st.nid;
+            tail = emitIn(st, AstNode::ValueFields { value: AstValueFields::Cons { head: get(&vfIds, j), tail: tail } });
             j = j - 1;
         };
-        fsId = tail;
-        dP4v17 = emitName(&mut st, clone(sv.owner));
-        ndEm9 = AstNode::Value { value: AstValue::VData { n: st.nid, xs: fsId } }; dEm9 = emitIn(&mut st, ndEm9);
-        return st;
+        nId = emitName(st, clone(sv.owner));
+        return emitIn(st, AstNode::Value { value: AstValue::VData { n: nId, xs: tail } });
     };
-    return ceEmitFail(st, "a string, tuple or Array inside a list or record literal value");
+    return ceEmitFailIn(st, "a string, tuple or Array inside a list or record literal value");
 };
-fn emitConstListNode(st: St, elems: &List<ConstVal>) -> St ~ {
+
+fn emitConstListNodeIn(st: &mut St, elems: &List<ConstVal>) -> Int writes(st) ~ {
     vIds = [];
     for e in elems {
-        st = emitConstValNode(st, e);
-        if st.status != 0 { return st; };
-        vIds.push(st.nid);
+        vid = emitConstValNodeIn(st, e);
+        if (*st).status != 0 { return 0 - 1; };
+        vIds.push(vid);
     };
-    dEm9 = emitIn(&mut st, AstNode::Values { value: AstValues::End });
-    tail = st.nid;
+    tail = emitIn(st, AstNode::Values { value: AstValues::End });
     j = size(&vIds) - 1;
     while j >= 0 [{ affirm j < size(vIds); }] shrinks j + 1 {
-        dEm9 = emitIn(&mut st, AstNode::Values { value: AstValues::Cons { head: get(&vIds, j), tail: tail } });
-        tail = st.nid;
+        tail = emitIn(st, AstNode::Values { value: AstValues::Cons { head: get(&vIds, j), tail: tail } });
         j = j - 1;
     };
-    dEm9 = emitIn(&mut st, AstNode::Value { value: AstValue::VList { xs: tail } });
-    return st;
+    return emitIn(st, AstNode::Value { value: AstValue::VList { xs: tail } });
 };
+
 fn emitConstValProof(st: St, cv: &ConstVal) -> St ~ {
     if cv is ConstVal::CVInt || cv is ConstVal::CVBool || cv is ConstVal::CVByte || cv is ConstVal::CVWord || cv is ConstVal::CVU64 {
-        st = emitConstValNode(st, cv);
-        ndEm9 = AstNode::Proof { value: AstProof::CTerm { v: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
+        vn = emitConstValNodeIn(&mut st, cv);
+        dEm9 = emitIn(&mut st, AstNode::Proof { value: AstProof::CTerm { v: vn } });
         return st;
     };
-    stu1 = 0 - 1; st.nid = stu1;
+    st.nid = 0 - 1;
     return st;
 };

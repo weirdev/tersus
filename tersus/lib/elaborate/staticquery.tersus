@@ -1,0 +1,423 @@
+import std::core::types { Option };
+import std::set::set { HashSet };
+
+import data::ast::ast {
+    AstBody,
+    AstBuiltin,
+    AstExpression,
+    AstNode,
+    AstStatement,
+    AstValue
+};
+import data::codec::codec { catStrS, catSStr };
+
+import elaborate::calls { headPrim };
+import elaborate::common::common { TyKind, baseNameOf };
+import elaborate::consteval {
+    ConstVal,
+    ceConstHelperKind,
+    ceIsAllowedBuiltin,
+    ceIsAllowedPrim,
+    ceStmtOf,
+    evalConstExpr
+};
+import elaborate::elabstate { isProtocolName, isLifetime, isRegion, isSize, rawInstanceName, resolve, storageShape, tyAt };
+import elaborate::records { decisionCases, decisionSteps, exprOf, listItems, nameText, nodeIn };
+import elaborate::state { St };
+
+// Request-local ground constant query wrapper around `evalConstExpr`.
+// Audits the full reachable local call graph (including untaken branches and user Drop
+// destructors) before evaluating, keeping all query state outside `St`.
+
+enum StaticQueryStatus { Known, Residual, Error };
+impl Clone for StaticQueryStatus { };
+impl Copy for StaticQueryStatus { };
+impl Eq for StaticQueryStatus { };
+
+struct StaticQueryResult {
+    pub status: StaticQueryStatus,
+    pub val: ConstVal,
+    pub err: String,
+    pub hasPrecond: Bool,
+};
+
+struct StaticAuditSt {
+    pub ok: Bool,
+    pub hasPrecond: Bool,
+    pub err: String,
+    pub steps: Int,
+    pub inStack: HashSet<String>,
+    pub visitedFns: HashSet<String>,
+};
+
+const StaticAuditMaxSteps: Int = 100000;
+const StaticAuditMaxFns: Int = 1024;
+
+fn sqFail(au: &mut StaticAuditSt, msg: String) -> Int writes(au) ~ {
+    if (*au).ok {
+        (*au).ok = false;
+        (*au).err = msg;
+    };
+    return 0;
+};
+
+fn sqStep(au: &mut StaticAuditSt) -> Bool writes(au) ~ {
+    if !(*au).ok { return false; };
+    if (*au).steps >= StaticAuditMaxSteps {
+        d0 = sqFail(au, String::fromStr("const eligibility audit exceeded step budget (100000)"));
+        return false;
+    };
+    (*au).steps = (*au).steps +| 1;
+    return true;
+};
+
+fn sqOwnerBeforeVariant(name: &String) -> String ~ {
+    n = size(&(*name).bytes);
+    for i in 0..n {
+        j = i +| 1;
+        if j >= 0 && j < n && get(&(*name).bytes, i) = 58u8 && get(&(*name).bytes, j) = 58u8 {
+            return (*name).slice(0, i);
+        };
+    };
+    return clone(*name);
+};
+
+fn sqIsBuiltinContainerName(st: &St, name: &String) -> Bool ~ {
+    return isProtocolName(st, "String", name) || isProtocolName(st, "List", name);
+};
+
+fn sqTypeHasUserDrop(st: &St, t0: Int, skipString: Bool, seen: &mut HashSet<Int>) -> Bool writes(seen) ~ {
+    if t0 < 0 { return !skipString; };
+    t = resolve(st, t0);
+    if !(*seen).insert(t) { return false; };
+    x = tyAt(st, t);
+    if x.kind = TyKind::Param { return true; };
+    if x.kind = TyKind::Array || x.kind = TyKind::Uninit {
+        return size(&x.args) > 0 && sqTypeHasUserDrop(st, get(&x.args, 0), skipString, seen);
+    };
+    if x.kind = TyKind::Fn || x.kind = TyKind::Tuple {
+        for a in &x.args { if sqTypeHasUserDrop(st, a, skipString, seen) { return true; }; };
+        return false;
+    };
+    sh = storageShape(st, t);
+    if sh.ok { return sqTypeHasUserDrop(st, sh.elem, skipString, seen); };
+    if x.kind = TyKind::Named {
+        if !(skipString && sqIsBuiltinContainerName(st, &x.name)) {
+            if HashSet::contains(&st.drops, &x.name) { return true; };
+            inst = rawInstanceName(st, t);
+            if HashSet::contains(&st.drops, &inst) { return true; };
+            base = String::fromStr(baseNameOf(&x.name));
+            if HashSet::contains(&st.drops, &base) { return true; };
+            tIdx = st.types.lookupIndex(&x.name);
+            if tIdx >= 0 {
+                csRef = st.types.valueRefAt(tIdx);
+                for ci in 0..size(csRef) {
+                    ciIdx = st.ctors.lookupIndex(&get(*csRef, ci));
+                    if ciIdx >= 0 {
+                        for ft in &(*st.ctors.valueRefAt(ciIdx)).types {
+                            if sqTypeHasUserDrop(st, ft, skipString, seen) { return true; };
+                        };
+                    };
+                };
+            };
+        };
+        for a in &x.args {
+            if !isSize(st, a) && !isRegion(st, a) && !isLifetime(st, a) && sqTypeHasUserDrop(st, a, skipString, seen) { return true; };
+        };
+    };
+    return false;
+};
+
+fn sqCtorHasUserDrop(st: &St, owner: &String) -> Bool ~ {
+    ownerType = sqOwnerBeforeVariant(owner);
+    ownerBase = String::fromStr(baseNameOf(&ownerType));
+    if sqIsBuiltinContainerName(st, &ownerType) || sqIsBuiltinContainerName(st, &ownerBase) { return false; };
+    if HashSet::contains(&st.drops, owner) || HashSet::contains(&st.drops, &ownerType) || HashSet::contains(&st.drops, &ownerBase) {
+        return true;
+    };
+    ciIdx = st.ctors.lookupIndex(owner);
+    if ciIdx >= 0 {
+        ciRef = st.ctors.valueRefAt(ciIdx);
+        cOwner = &(*ciRef).owner;
+        cBase = String::fromStr(baseNameOf(cOwner));
+        if !sqIsBuiltinContainerName(st, cOwner) && !sqIsBuiltinContainerName(st, &cBase) {
+            if HashSet::contains(&st.drops, cOwner) || HashSet::contains(&st.drops, &cBase) { return true; };
+        };
+        let seen: HashSet<Int> = HashSet::new();
+        for ft in &(*ciRef).types {
+            if sqTypeHasUserDrop(st, ft, true, &mut seen) { return true; };
+        };
+    };
+    return false;
+};
+
+fn sqAuditStmtList(st: &St, au: &mut StaticAuditSt, listId: Int) -> Int writes(au) ~ {
+    for sid in listItems(&st.nodes, listId) {
+        d0 = sqAuditStmt(st, au, sid);
+        if !(*au).ok { return 0; };
+    };
+    return 0;
+};
+
+fn sqAuditExprList(st: &St, au: &mut StaticAuditSt, listId: Int) -> Int writes(au) ~ {
+    for eid in listItems(&st.nodes, listId) {
+        d0 = sqAuditExpr(st, au, eid);
+        if !(*au).ok { return 0; };
+    };
+    return 0;
+};
+
+fn sqAuditValue(st: &St, au: &mut StaticAuditSt, vid: Int) -> Int writes(au) ~ {
+    if !sqStep(au) { return 0; };
+    node = nodeIn(&st.nodes, vid);
+    if !(node is AstNode::Value) { return sqFail(au, String::fromStr("invalid value node in const expression")); };
+    v = (node as AstNode::Value).value;
+    if v is AstValue::VInt || v is AstValue::VTypedInt || v is AstValue::VBool { return 0; };
+    if v is AstValue::VList {
+        for ev in listItems(&st.nodes, (v as AstValue::VList).xs) {
+            d0 = sqAuditValue(st, au, ev);
+            if !(*au).ok { return 0; };
+        };
+        return 0;
+    };
+    if v is AstValue::VData {
+        vd = v as AstValue::VData;
+        owner = nameText(&st.nodes, vd.n);
+        if sqCtorHasUserDrop(st, &owner) {
+            return sqFail(au, catStrS("types with user Drop destructors are not allowed in const evaluation: ", owner));
+        };
+        for fid in listItems(&st.nodes, vd.xs) {
+            fnod = nodeIn(&st.nodes, fid);
+            if fnod is AstNode::ValueField {
+                d0 = sqAuditValue(st, au, ((fnod as AstNode::ValueField).value).v);
+                if !(*au).ok { return 0; };
+            };
+        };
+        return 0;
+    };
+    return sqFail(au, String::fromStr("unsupported literal value in const expression"));
+};
+
+fn sqAuditDecisionPlan(st: &St, au: &mut StaticAuditSt, planId: Int) -> Int writes(au) ~ {
+    for sid in decisionSteps(&st.nodes, planId) {
+        if !sqStep(au) { return 0; };
+        snd = nodeIn(&st.nodes, sid);
+        if snd is AstNode::DecisionBind {
+            d0 = sqAuditStmt(st, au, (snd as AstNode::DecisionBind).stmt);
+        } else if snd is AstNode::DecisionSwitch {
+            for cid in decisionCases(&st.nodes, (snd as AstNode::DecisionSwitch).cases) {
+                cnd = nodeIn(&st.nodes, cid);
+                if cnd is AstNode::DecisionCase {
+                    d1 = sqAuditExpr(st, au, (cnd as AstNode::DecisionCase).test);
+                    if !(*au).ok { return 0; };
+                };
+            };
+        } else {
+            return sqFail(au, String::fromStr("invalid decision step in const evaluation"));
+        };
+        if !(*au).ok { return 0; };
+    };
+    return 0;
+};
+
+fn sqAuditStmt(st: &St, au: &mut StaticAuditSt, sid: Int) -> Int writes(au) ~ {
+    if !sqStep(au) { return 0; };
+    s = ceStmtOf(st, sid);
+    match s {
+        AstStatement::Mark { .. }
+        | AstStatement::Break
+        | AstStatement::Continue
+        | AstStatement::ValidationStatement { .. } => { return 0; },
+        AstStatement::LoopStep { s: inner } => { return sqAuditStmt(st, au, inner); },
+        AstStatement::Assign { e: e0, .. }
+        | AstStatement::Let { e: e0, .. }
+        | AstStatement::Return { e: e0 } => { return sqAuditExpr(st, au, e0); },
+        AstStatement::Block { xs: xs0 } => { return sqAuditStmtList(st, au, xs0); },
+        AstStatement::If { e: e0, a: a0, b: b0 } => {
+            d0 = sqAuditExpr(st, au, e0);
+            if !(*au).ok { return 0; };
+            d1 = sqAuditStmtList(st, au, a0);
+            if !(*au).ok { return 0; };
+            return sqAuditStmtList(st, au, b0);
+        },
+        AstStatement::MatchPlan { setup: setup, plan: plan, arms: arms, .. } => {
+            d0 = sqAuditStmtList(st, au, setup);
+            if !(*au).ok { return 0; };
+            d1 = sqAuditDecisionPlan(st, au, plan);
+            if !(*au).ok { return 0; };
+            return sqAuditStmtList(st, au, arms);
+        },
+        AstStatement::LetElsePlan { setup: setup, plan: plan, binders: binders, otherwise: otherwise } => {
+            d0 = sqAuditStmtList(st, au, setup);
+            if !(*au).ok { return 0; };
+            d1 = sqAuditDecisionPlan(st, au, plan);
+            if !(*au).ok { return 0; };
+            d2 = sqAuditStmtList(st, au, otherwise);
+            if !(*au).ok { return 0; };
+            return sqAuditStmtList(st, au, binders);
+        },
+        AstStatement::While { e: e0, xs: xs0, .. } => {
+            d0 = sqAuditExpr(st, au, e0);
+            if !(*au).ok { return 0; };
+            return sqAuditStmtList(st, au, xs0);
+        },
+        AstStatement::WhileLetPlan { setup: setup, plan: plan, binders: binders, xs: xs0, .. } => {
+            d0 = sqAuditStmtList(st, au, setup);
+            if !(*au).ok { return 0; };
+            d1 = sqAuditDecisionPlan(st, au, plan);
+            if !(*au).ok { return 0; };
+            d2 = sqAuditStmtList(st, au, binders);
+            if !(*au).ok { return 0; };
+            return sqAuditStmtList(st, au, xs0);
+        },
+        _ => { return sqFail(au, String::fromStr("statement is not supported in const evaluation")); },
+    };
+};
+
+fn sqAuditConstFnBody(st: &St, au: &mut StaticAuditSt, callee: &String) -> Int writes(au) ~ {
+    defIdx = st.constFnDefs.lookupIndex(callee);
+    if !HashSet::contains(&st.constFns, callee) || defIdx < 0 {
+        return sqFail(au, catSStr(catStrS("cannot call non-const function ", clone(*callee)), " in a const expression"));
+    };
+    if (*au).visitedFns.contains(callee) || (*au).inStack.contains(callee) { return 0; };
+    if (*au).visitedFns.size() +| (*au).inStack.size() >= StaticAuditMaxFns {
+        return sqFail(au, String::fromStr("const eligibility audit exceeded function budget (1024)"));
+    };
+    dIns = (*au).inStack.insert(clone(*callee));
+    d0 = sqAuditStmtList(st, au, (*st.constFnDefs.valueRefAt(defIdx)).body);
+    dRm = (*au).inStack.remove(callee);
+    if (*au).ok { dVis = (*au).visitedFns.insert(clone(*callee)); };
+    return 0;
+};
+
+fn sqAuditExpr(st: &St, au: &mut StaticAuditSt, eid: Int) -> Int writes(au) ~ {
+    if !sqStep(au) { return 0; };
+    ex = exprOf(st, eid);
+    match ex {
+        AstExpression::Val { v: v } => { return sqAuditValue(st, au, v); },
+        AstExpression::StringLit { .. } | AstExpression::Var { .. } => { return 0; },
+        AstExpression::Ascribed { e: e0, .. }
+        | AstExpression::Rebind { e: e0, .. }
+        | AstExpression::TupleIndex { target: e0, .. } => { return sqAuditExpr(st, au, e0); },
+        AstExpression::TupleLit { xs: xs0 } => { return sqAuditExprList(st, au, xs0); },
+        AstExpression::Range { .. } => { return sqFail(au, String::fromStr("unlowered range expression in const evaluation")); },
+        AstExpression::IfExpr { c: c, a: a, b: b } => {
+            d0 = sqAuditExpr(st, au, c);
+            if !(*au).ok { return 0; };
+            d1 = sqAuditExpr(st, au, a);
+            if !(*au).ok { return 0; };
+            return sqAuditExpr(st, au, b);
+        },
+        AstExpression::BlockExpr { xs: xs0, e: e0 } => {
+            d0 = sqAuditStmtList(st, au, xs0);
+            if !(*au).ok { return 0; };
+            return sqAuditExpr(st, au, e0);
+        },
+        AstExpression::MatchPlanExpr { setup: setup, plan: plan, arms: arms } => {
+            d0 = sqAuditStmtList(st, au, setup);
+            if !(*au).ok { return 0; };
+            d1 = sqAuditDecisionPlan(st, au, plan);
+            if !(*au).ok { return 0; };
+            return sqAuditExprList(st, au, arms);
+        },
+        AstExpression::F { f: f0, xs: xs0 } => {
+            argIds = listItems(&st.nodes, xs0);
+            for aid in &argIds {
+                d0 = sqAuditExpr(st, au, aid);
+                if !(*au).ok { return 0; };
+            };
+            fex = exprOf(st, f0);
+            if fex is AstExpression::Val {
+                fnod = nodeIn(&st.nodes, (fex as AstExpression::Val).v);
+                if fnod is AstNode::Value && (fnod as AstNode::Value).value is AstValue::VFunct {
+                    bnod = nodeIn(&st.nodes, ((fnod as AstNode::Value).value as AstValue::VFunct).body);
+                    if bnod is AstNode::Body && (bnod as AstNode::Body).value is AstBody::BuiltinFunct {
+                        bn = nodeIn(&st.nodes, ((bnod as AstNode::Body).value as AstBody::BuiltinFunct).b);
+                        if bn is AstNode::Builtin {
+                            bi = (bn as AstNode::Builtin).value;
+                            if bi is AstBuiltin::Ctor {
+                                cName = nameText(&st.nodes, (bi as AstBuiltin::Ctor).n);
+                                if sqCtorHasUserDrop(st, &cName) {
+                                    return sqFail(au, catStrS("types with user Drop destructors are not allowed in const evaluation: ", cName));
+                                };
+                                return 0;
+                            };
+                            if ceIsAllowedBuiltin(&bi) { return 0; };
+                            if bi is AstBuiltin::Primitive {
+                                return sqFail(au, String::fromStr("operation is not allowed in const evaluation"));
+                            };
+                            return sqFail(au, String::fromStr("builtin is not allowed in const expression"));
+                        };
+                    };
+                };
+            };
+            if fex is AstExpression::Var {
+                callee = nameText(&st.nodes, (fex as AstExpression::Var).n);
+                if ceConstHelperKind(st, &callee, size(&argIds)) > 0 { return 0; };
+                defIdx = st.constFnDefs.lookupIndex(&callee);
+                if HashSet::contains(&st.constFns, &callee) && defIdx >= 0 {
+                    if (*st.constFnDefs.valueRefAt(defIdx)).hasPrecond { (*au).hasPrecond = true; };
+                    return sqAuditConstFnBody(st, au, &callee);
+                };
+                hp = headPrim(st, f0);
+                if hp is Option::Some {
+                    hOp = (hp as Option::Some).value;
+                    if ceIsAllowedPrim(&hOp) { return 0; };
+                    return sqFail(au, String::fromStr("operation is not allowed in const evaluation"));
+                };
+                return sqFail(au, catSStr(catStrS("cannot call non-const function ", callee), " in a const expression"));
+            };
+            return sqFail(au, String::fromStr("expression is not supported in const evaluation"));
+        },
+        _ => { return sqFail(au, String::fromStr("expression is not supported in const evaluation")); },
+    };
+};
+
+fn queryConstExpr(st: &St, eid: Int) -> StaticQueryResult ~ {
+    hasPre = false;
+    ex = exprOf(st, eid);
+    isLit = ex is AstExpression::StringLit;
+    if !isLit && ex is AstExpression::Val {
+        nd = nodeIn(&st.nodes, (ex as AstExpression::Val).v);
+        if nd is AstNode::Value {
+            v = (nd as AstNode::Value).value;
+            isLit = v is AstValue::VInt || v is AstValue::VTypedInt || v is AstValue::VBool;
+        };
+    };
+    if !isLit {
+        au = StaticAuditSt {
+            ok: true,
+            hasPrecond: false,
+            err: String::new(),
+            steps: 0,
+            inStack: HashSet::new(),
+            visitedFns: HashSet::new(),
+        };
+        d0 = sqAuditExpr(st, &mut au, eid);
+        if !au.ok {
+            return StaticQueryResult {
+                status: StaticQueryStatus::Error,
+                val: ConstVal::CVInt { v: 0 },
+                err: au.err,
+                hasPrecond: au.hasPrecond,
+            };
+        };
+        hasPre = au.hasPrecond;
+    };
+    ev = evalConstExpr(st, eid);
+    if !ev.ok {
+        failStatus = if ev.unboundVar { StaticQueryStatus::Residual } else { StaticQueryStatus::Error };
+        return StaticQueryResult {
+            status: failStatus,
+            val: ConstVal::CVInt { v: 0 },
+            err: ev.err,
+            hasPrecond: hasPre,
+        };
+    };
+    return StaticQueryResult {
+        status: StaticQueryStatus::Known,
+        val: ev.val,
+        err: String::new(),
+        hasPrecond: hasPre,
+    };
+};

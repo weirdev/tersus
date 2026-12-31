@@ -1023,6 +1023,12 @@ fn testFrameLayouts() -> String ~ {
         frameOk(Type::TUninit { inner: Box::new(clone(pair)) }, 16, 8),
         frameOk(Type::TBlock { inner: Box::new(clone(pair)), region: Region::RSystem }, 0, 1),
         frameOk(Type::TArray { elem: Box::new(clone(pair)), size: Size::SConst { n: 3 } }, 48, 8),
+        frameErr(Type::TArray { elem: Box::new(Type::TInt), size: Size::SConst { n: 0 - 1 } }, "Invalid array size in native layout"),
+        frameErr(Type::TArray { elem: Box::new(Type::TInt), size: Size::SConst { n: 1152921504606846976 } }, "Invalid array size in native layout"),
+        frameErr(Type::TTuple { elems: [
+            Type::TArray { elem: Box::new(Type::TByte), size: Size::SConst { n: 4611686018427387904 } },
+            Type::TArray { elem: Box::new(Type::TByte), size: Size::SConst { n: 4611686018427387904 } }
+        ] }, "Invalid tuple size in native layout"),
         frameErr(clone(loopTy), "Recursive inline native layout"),
         frameErr(frameNamed(5, "Outer"), "Recursive inline native layout"),
         frameErr(frameNamed(4, "Lost"), "Unresolved type in native layout"),
@@ -1121,6 +1127,104 @@ fn testVerifyFrameLayout() -> String ~ {
     if size(&linked.bytes) > 0 { return String::fromStr("mir/verify refused a struct that recurses through Addr: ").concat(&linked); };
     atCap = frameLayoutVerdict("", "array byte c 65536");
     if size(&atCap.bytes) > 0 { return String::fromStr("mir/verify refused a 65536-byte frame local: ").concat(&atCap); };
+    return String::new();
+};
+
+fn arrayCtorVerdict<'a, 'b, 'c>(fnHdr: Str<'a>, destTy: Str<'b>, assignLine: Str<'c>, extraLocal: Str<'static>) -> String ~ {
+    rows = [
+        mirRow("tersus-mir 1"),
+        mirRow("defs 1"),
+        mirRow("def 0 struct \"std$core$types$List\" \"List\" \"\" \"\" \"\" 0 0 -1 -1 -1 \"\" 0 1 0 1 \"lang\" str \"list_literal\" lang list_literal"),
+        mirRow("struct \"std$core$types$List<Int>\" 3 \"ptr\" addr int \"len\" int \"cap\" int"),
+        mirRow(fnHdr),
+        mirRow("fnmeta kind fn span 1 1 extern none flags 0 0 attrs 0"),
+        mirRow(String::fromStr("local 0 return none ").concatStr(destTy).asStr()),
+        mirRow("local 1 user some \"xs\" named \"std$core$types$List\" 1 type int")
+    ];
+    ex = extraLocal.toString();
+    if size(&ex.bytes) > 0 {
+        for el in splitLines(&ex) {
+            if size(&el.bytes) > 0 { rows.push(mirRow(el.asStr())); };
+        };
+    };
+    rows.push(mirRow("block 0"));
+    rows.push(mirRow(assignLine));
+    rows.push(mirRow("return"));
+    rows.push(mirRow("end"));
+    rows.push(mirRow("main \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0"));
+    rows.push(mirRow("fnmeta kind entry span 0 0 extern none flags 0 0 attrs 0"));
+    rows.push(mirRow("local 0 return none int"));
+    rows.push(mirRow("block 0"));
+    rows.push(mirRow("assign 0 use const int 0"));
+    rows.push(mirRow("return"));
+    rows.push(mirRow("end"));
+    parsed = programAt(&rows);
+    if parsed.out is Option::None { return String::fromStr("PARSE: arrayCtor"); };
+    return verifyProgram(&(parsed.out as Option::Some).value);
+};
+
+fn testVerifyArrayConstructionSizes() -> String ~ {
+    plainHdr = "function \"f\" params 1 1 returns some array int c 3 sizeparams 0 typeparams 0 borrowed 0";
+    vOkConst = arrayCtorVerdict(plainHdr, "array int c 3", "assign 0 listop fromList 1 move 1", "");
+    if size(&vOkConst.bytes) > 0 { return String::fromStr("mir/verify refused valid const Array::fromList: ").concat(&vOkConst); };
+    vOkVar = arrayCtorVerdict("function \"f\" params 1 1 returns some array int v 0 sizeparams 0 typeparams 0 borrowed 0", "array int v 0", "assign 0 listop fromList 1 move 1", "");
+    if size(&vOkVar.bytes) > 0 { return String::fromStr("mir/verify refused genuine unsized SVar Array::fromList: ").concat(&vOkVar); };
+    vOkParam = arrayCtorVerdict("function \"f\" params 2 1 2 returns some array int p \"n\" sizeparams 1 \"n\" typeparams 0 borrowed 0", "array int p \"n\"", "assign 0 listop fromList 1 move 1", "local 2 user some \"n\" int");
+    if size(&vOkParam.bytes) > 0 { return String::fromStr("mir/verify refused valid size-param Array::fromList: ").concat(&vOkParam); };
+
+    vNegConst = arrayCtorVerdict("function \"f\" params 1 1 returns some array int c -1 sizeparams 0 typeparams 0 borrowed 0", "array int c -1", "assign 0 listop fromList 1 move 1", "");
+    if !vNegConst.contains("no frame layout") {
+        return String::fromStr("mir/verify accepted negative const Array::fromList: ").concat(&vNegConst);
+    };
+    vMissParam = arrayCtorVerdict("function \"f\" params 1 1 returns some array int p \"MISSING\" sizeparams 0 typeparams 0 borrowed 0", "array int p \"MISSING\"", "assign 0 listop fromList 1 move 1", "");
+    if !vMissParam.contains("is not declared on function") {
+        return String::fromStr("mir/verify accepted undeclared size parameter in Array::fromList: ").concat(&vMissParam);
+    };
+    vNegVar = arrayCtorVerdict("function \"f\" params 1 1 returns some array int v -1 sizeparams 0 typeparams 0 borrowed 0", "array int v -1", "assign 0 listop fromList 1 move 1", "");
+    if !vNegVar.contains("fixed size") {
+        return String::fromStr("mir/verify accepted negative SVar in Array::fromList: ").concat(&vNegVar);
+    };
+    vSAssoc = arrayCtorVerdict("function \"f\" params 1 1 returns some array int sassoc param \"T\" type \"Fixed\" 0 0 \"LEN\" sizeparams 0 typeparams 1 \"T\" borrowed 0", "array int sassoc param \"T\" type \"Fixed\" 0 0 \"LEN\"", "assign 0 listop fromList 1 move 1", "");
+    if !vSAssoc.contains("unresolved associated constant size") {
+        return String::fromStr("mir/verify accepted unresolved SAssoc in Array::fromList: ").concat(&vSAssoc);
+    };
+    vNonList = arrayCtorVerdict("function \"f\" params 2 1 2 returns some array int c 3 sizeparams 0 typeparams 0 borrowed 0", "array int c 3", "assign 0 listop fromList 1 move 2", "local 2 user some \"arr\" array int c 3");
+    if !vNonList.contains("is not a list of Int") {
+        return String::fromStr("mir/verify accepted inline array operand in Array::fromList: ").concat(&vNonList);
+    };
+    vRefElem = arrayCtorVerdict("function \"f\" params 1 1 returns some array ref int c 1 sizeparams 0 typeparams 0 borrowed 0", "array ref int c 1", "assign 0 listop fromList 1 move 1", "");
+    if !vRefElem.contains("is not a list of") {
+        return String::fromStr("mir/verify accepted List<Int> into Array<&Int, 1>: ").concat(&vRefElem);
+    };
+    vBorrowedList = arrayCtorVerdict("function \"f\" params 1 1 returns some array int c 3 sizeparams 0 typeparams 0 borrowed 1 1", "array int c 3", "assign 0 listop fromList 1 move 1", "");
+    if !vBorrowedList.contains("borrowed list parameter") {
+        return String::fromStr("mir/verify accepted borrowed list parameter in Array::fromList: ").concat(&vBorrowedList);
+    };
+
+    vNewNeg = arrayCtorVerdict("function \"f\" params 1 1 returns some array int c -1 sizeparams 0 typeparams 0 borrowed 0", "array int c -1", "assign 0 listop newArray 2 const int -1 const int 0", "");
+    if !vNewNeg.contains("no frame layout") {
+        return String::fromStr("mir/verify accepted negative const NewArray: ").concat(&vNewNeg);
+    };
+    vNewMiss = arrayCtorVerdict("function \"f\" params 1 1 returns some array int p \"MISSING\" sizeparams 0 typeparams 0 borrowed 0", "array int p \"MISSING\"", "assign 0 listop newArray 2 copy 1 const int 0", "");
+    if !vNewMiss.contains("is not declared on function") {
+        return String::fromStr("mir/verify accepted undeclared size parameter in NewArray: ").concat(&vNewMiss);
+    };
+    vNewWrongLocal = arrayCtorVerdict("function \"f\" params 3 1 2 3 returns some array int p \"n\" sizeparams 1 \"n\" typeparams 0 borrowed 0", "array int p \"n\"", "assign 0 listop newArray 2 copy 2 const int 0", "local 2 user some \"other\" int\nlocal 3 user some \"n\" int");
+    if !vNewWrongLocal.contains("size that is a constant") {
+        return String::fromStr("mir/verify accepted unrelated local as size-param NewArray length: ").concat(&vNewWrongLocal);
+    };
+    vNewShadowLocal = arrayCtorVerdict("function \"f\" params 2 1 3 returns some array int p \"n\" sizeparams 1 \"n\" typeparams 0 borrowed 0", "array int p \"n\"", "assign 0 listop newArray 2 copy 2 const int 0", "local 2 user some \"n\" int\nlocal 3 user some \"n\" int");
+    if !vNewShadowLocal.contains("size that is a constant") {
+        return String::fromStr("mir/verify accepted non-parameter local shadowing size parameter in NewArray: ").concat(&vNewShadowLocal);
+    };
+    vNewBoolSizeParam = arrayCtorVerdict("function \"f\" params 2 1 2 returns some array int p \"n\" sizeparams 1 \"n\" typeparams 0 borrowed 0", "array int p \"n\"", "assign 0 listop newArray 2 copy 2 const int 0", "local 2 user some \"n\" bool");
+    if !vNewBoolSizeParam.contains("is not declared on function") {
+        return String::fromStr("mir/verify accepted Bool trailing size parameter in NewArray: ").concat(&vNewBoolSizeParam);
+    };
+    vNewVar = arrayCtorVerdict("function \"f\" params 1 1 returns some array int v 0 sizeparams 0 typeparams 0 borrowed 0", "array int v 0", "assign 0 listop newArray 2 const int 0 const int 0", "");
+    if !vNewVar.contains("fixed size") {
+        return String::fromStr("mir/verify accepted SVar in NewArray: ").concat(&vNewVar);
+    };
     return String::new();
 };
 
@@ -1439,6 +1543,8 @@ fn testAll() -> Int ~ {
     if size(&abiLayoutErr.bytes) > 0 { return fail(&abiLayoutErr); };
     frameLayoutErr = testVerifyFrameLayout();
     if size(&frameLayoutErr.bytes) > 0 { return fail(&frameLayoutErr); };
+    arrayCtorErr = testVerifyArrayConstructionSizes();
+    if size(&arrayCtorErr.bytes) > 0 { return fail(&arrayCtorErr); };
     abiGraphErr = testNativeGraphLayout();
     if size(&abiGraphErr.bytes) > 0 { return fail(&abiGraphErr); };
     frameTableErr = testFrameLayouts();

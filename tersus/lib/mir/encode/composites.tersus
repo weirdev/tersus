@@ -128,6 +128,7 @@ import mir::full::tokens {
     numberAt,
     operandEnd,
     quotedAt,
+    sizeEnd,
     sliceTokens,
     textAt,
     typeEnd,
@@ -184,22 +185,35 @@ fn validOperand(tokens: &List<Token>, start: Int, end: Int) -> Bool ~ {
 
 struct WordRange { pub isWord: Bool, pub low: Int, pub high: Int };
 
-// kind: 0 = none/any, 1 = SizeConst, 2 = SizeParam
+// kind: 0 = not an array, 1 = SizeConst (n >= 0), 2 = SizeParam, 3 = SizeVar (unsized, n >= 0), 4 = SizeAssoc, 5 = malformed array
 struct ArraySizeInfo { pub kind: Int, pub constSize: Int, pub paramName: String };
 fn arraySizeInfo(ty: &List<Token>) -> ArraySizeInfo ~ {
-    none = ArraySizeInfo { kind: 0, constSize: 0, paramName: String::new() };
-    if !wordIs(ty, 0, "array") { return none; };
+    out = ArraySizeInfo { kind: 0, constSize: 0, paramName: String::new() };
+    if !wordIs(ty, 0, "array") { return out; };
+    out.kind = 5;
     end = typeEnd(ty, 1);
-    if end < 0 || end >= size(ty) { return none; };
+    if end <= 1 || end >= size(ty) { return out; };
     if wordIs(ty, end, "c") {
         n = integerAt(ty, end +| 1);
-        if n is Option::Some { return ArraySizeInfo { kind: 1, constSize: (n as Option::Some).value, paramName: String::new() }; };
-        return none;
+        if end +| 2 = size(ty) && n is Option::Some && (n as Option::Some).value >= 0 {
+            out.kind = 1;
+            out.constSize = (n as Option::Some).value;
+        };
+    } else if wordIs(ty, end, "p") {
+        if end +| 2 = size(ty) && quotedAt(ty, end +| 1) {
+            out.kind = 2;
+            out.paramName = textAt(ty, end +| 1);
+        };
+    } else if wordIs(ty, end, "v") {
+        v = integerAt(ty, end +| 1);
+        if end +| 2 = size(ty) && v is Option::Some && (v as Option::Some).value >= 0 {
+            out.kind = 3;
+            out.constSize = (v as Option::Some).value;
+        };
+    } else if wordIs(ty, end, "sassoc") && sizeEnd(ty, end) = size(ty) {
+        out.kind = 4;
     };
-    if wordIs(ty, end, "p") && quotedAt(ty, end +| 1) {
-        return ArraySizeInfo { kind: 2, constSize: 0, paramName: textAt(ty, end +| 1) };
-    };
-    return none;
+    return out;
 };
 
 struct SizeParamLookup { pub found: Bool, pub local: Int };
@@ -670,6 +684,7 @@ fn typeFacts(
         return TypedSteps { ok: true, extra: acc.extra, steps: steps, state: stF };
     };
     asize = arraySizeInfo(ty);
+    if asize.kind = 5 { acc.ok = false; return acc; };
     if asize.kind = 1 {
         return sizedSteps(local, asize.constSize, acc);
     };
@@ -687,6 +702,7 @@ fn typeFacts(
     if bc is Option::Some {
         bv = (bc as Option::Some).value;
         bsize = arraySizeInfo(&bv);
+        if bsize.kind = 5 { acc.ok = false; return acc; };
         if bsize.kind = 1 { return sizedSteps(local, bsize.constSize, acc); };
         if bsize.kind = 2 { return sizedByParamSteps(fnInfo, local, &bsize.paramName, acc); };
         return typeFacts(penv, fnInfo, local, &bv, acc);
@@ -1056,6 +1072,9 @@ fn encodeSequenceListOp(
         if lt is Option::None { return badComposite(acc.extra, acc.state); };
         ltTy = (lt as Option::Some).value;
         asize = arraySizeInfo(&ltTy);
+        if (asize.kind != 1 && asize.kind != 2) || (asize.kind = 1 && asize.constSize > 281474976710656) {
+            return badComposite(acc.extra, acc.state);
+        };
         if asize.kind = 2 {
             found = findSizeParamLocal(fnInfo, &asize.paramName);
             if !found.found || mid != 7 || !wordIs(row, 5, "copy") { return badComposite(acc.extra, acc.state); };
@@ -1066,10 +1085,27 @@ fn encodeSequenceListOp(
         if !lenRef.ok { return badComposite(acc.extra, lenRef.state); };
         valRef = operandAt(row, mid, end, lenRef.state);
         if !valRef.ok { return badComposite(acc.extra, valRef.state); };
+        stN = valRef.state;
+        if asize.kind = 1 {
+            isExactLit = false;
+            if mid = 8 && wordIs(row, 5, "const") && wordIs(row, 6, "int") {
+                litN = integerAt(row, 7);
+                if litN is Option::Some {
+                    if (litN as Option::Some).value != asize.constSize { return badComposite(acc.extra, stN); };
+                    isExactLit = true;
+                };
+            };
+            if !isExactLit {
+                expected = literalInt(asize.constSize, stN);
+                if !expected.ok { return badComposite(acc.extra, expected.state); };
+                acc.steps.push(checkStep(0, clone(lenRef.refVal), termRef(expected.id)));
+                stN = expected.state;
+            };
+        };
         res = if isGhostLocalOrFn(penv, fnInfo, dest) || erasedLocals.contains(&dest) {
-            proofArraySteps(dest, lenRef.refVal, valRef.refVal, valRef.state)
+            proofArraySteps(dest, lenRef.refVal, valRef.refVal, stN)
         } else {
-            arraySteps(dest, lenRef.refVal, valRef.refVal, valRef.state)
+            arraySteps(dest, lenRef.refVal, valRef.refVal, stN)
         };
         if !res.ok { return badComposite(acc.extra, res.state); };
         steps = appendSteps(acc.steps, &res.steps);
@@ -1168,27 +1204,31 @@ fn encodeSequenceListOp(
         lt = localTypeOf(fnInfo, dest);
         if lt is Option::None { return badComposite(acc.extra, acc.state); };
         ltTy = (lt as Option::Some).value;
+        asize = arraySizeInfo(&ltTy);
+        if asize.kind != 1 && asize.kind != 2 && asize.kind != 3 { return badComposite(acc.extra, acc.state); };
         src = operandAt(row, 5, size(row), acc.state);
         if !src.ok { return badComposite(acc.extra, src.state); };
-        acc.steps.push(assignStep(dest, src.refVal)); p4t13 = mem::replace(&mut acc.steps, []); steps = p4t13;
-        si = freshLocal(src.state);
-        sizeLocal = si.id;
-        asize = arraySizeInfo(&ltTy);
-        if asize.kind = 1 {
-            expected = literalInt(asize.constSize, si.state);
-            if !expected.ok { return badComposite(acc.extra, expected.state); };
-            steps.push(applyBuiltinStep(sizeLocal, ValidatorBuiltin::Size, [localRef(dest)]));
-            steps.push(checkStep(0, localRef(sizeLocal), termRef(expected.id)));
-            return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: expected.state });
+        acc.steps.push(assignStep(dest, src.refVal));
+        stOut = src.state;
+        if asize.kind = 1 || asize.kind = 2 {
+            si = freshLocal(stOut);
+            sizeLocal = si.id;
+            stOut = si.state;
+            if asize.kind = 1 {
+                expected = literalInt(asize.constSize, stOut);
+                if !expected.ok { return badComposite(acc.extra, expected.state); };
+                acc.steps.push(applyBuiltinStep(sizeLocal, ValidatorBuiltin::Size, [localRef(dest)]));
+                acc.steps.push(checkStep(0, localRef(sizeLocal), termRef(expected.id)));
+                stOut = expected.state;
+            } else {
+                found = findSizeParamLocal(fnInfo, &asize.paramName);
+                if !found.found { return badComposite(acc.extra, stOut); };
+                acc.steps.push(applyBuiltinStep(sizeLocal, ValidatorBuiltin::Size, [localRef(dest)]));
+                acc.steps.push(checkStep(0, localRef(sizeLocal), localRef(found.local)));
+            };
         };
-        if asize.kind = 2 {
-            found = findSizeParamLocal(fnInfo, &asize.paramName);
-            if !found.found { return badComposite(acc.extra, si.state); };
-            steps.push(applyBuiltinStep(sizeLocal, ValidatorBuiltin::Size, [localRef(dest)]));
-            steps.push(checkStep(0, localRef(sizeLocal), localRef(found.local)));
-            return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: si.state });
-        };
-        return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: si.state });
+        p4t13 = mem::replace(&mut acc.steps, []);
+        return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: p4t13, state: stOut });
     };
     return CompositeStmtResult { handled: false, ok: acc.ok, extra: acc.extra, steps: acc.steps, state: acc.state };
 };
