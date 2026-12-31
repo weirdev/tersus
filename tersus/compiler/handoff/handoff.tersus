@@ -37,19 +37,19 @@ struct ElaboratedUnit {
 };
 impl Clone for ElaboratedUnit { };
 
-// Completion order must not let a source rejection hide a transport failure.
-fn moveRefusal(msg: &String) -> Bool ~ { return msg.startsWith("Lowering failed: Move error: "); };
-fn preferFinishError(first: String, next: String) -> String ~ {
-    if size(&next.bytes) = 0 { return String::fromStr("finish-lowered worker failed"); };
-    if size(&first.bytes) = 0 || (moveRefusal(&first) && !moveRefusal(&next)) { return next; };
-    return first;
+// Completion order must not let a source refusal hide a compiler fault. Errors are (refused, message).
+fn preferFinishError(firstRefused: Bool, first: String, nextRefused: Bool, next: String) -> (Bool, String) ~ {
+    if size(&next.bytes) = 0 { return (false, String::fromStr("finish-lowered worker failed")); };
+    if size(&first.bytes) = 0 || (firstRefused && !nextRefused) { return (nextRefused, next); };
+    return (firstRefused, first);
 };
-fn settledFinishError(first: String, received: Int, pushed: Int) -> String ~ {
-    if received != pushed { return String::fromStr("finish-lowered worker result count mismatch"); };
-    return first;
+fn settledFinishError(firstRefused: Bool, first: String, received: Int, pushed: Int) -> (Bool, String) ~ {
+    if received != pushed { return (false, String::fromStr("finish-lowered worker result count mismatch")); };
+    return (firstRefused, first);
 };
 
-struct ReplyParseResult { pub ok: Bool, pub refused: Bool, pub error: String, pub units: List<ElaboratedUnit> };
+// unparsed: the refusal is the loader's parse error rather than a check of the source.
+struct ReplyParseResult { pub ok: Bool, pub refused: Bool, pub unparsed: Bool, pub error: String, pub units: List<ElaboratedUnit> };
 impl Clone for ReplyParseResult { };
 
 struct TransportRow { pub key: String, pub values: List<String> };
@@ -220,10 +220,10 @@ fn renderModLabelCow(pkg: &String, hasSub: Bool, sub: &String) -> CowStr from pk
     return CowStr::Owned { value: out };
 };
 fn replyErr(msg: String) -> ReplyParseResult ~ {
-    return ReplyParseResult { refused: false, ok: false, error: msg, units: [] };
+    return ReplyParseResult { refused: false, unparsed: false, ok: false, error: msg, units: [] };
 };
 // Only an explicit, well-formed F0 refusal can satisfy a negative test. F0 statuses `refused`, `unresolved`,
-// `unmodelled` and `notLoaded` judge the source; `interfaceFault` and `internal` report a compiler fault.
+// `unmodelled`, `notLoaded` and `unparsed` judge the source; `interfaceFault` and `internal` report a compiler fault.
 fn statusMessage<'a>(mv: Str<'a>, source: Bool, refused: &mut Bool) -> String writes(refused) ~ {
     *refused = source && !mv.trim().isEmpty();
     if let Option::Some { value: rest } = mv.stripPrefix("parse error ") {
@@ -234,7 +234,7 @@ fn statusMessage<'a>(mv: Str<'a>, source: Bool, refused: &mut Bool) -> String wr
 fn readRefusal<'a>(line: Str<'a>, refused: &mut Bool) -> String writes(refused) ~ {
     if let Parsed { out: Option::Some { value: tv }, .. } = tokenizeMirStr(line) {
         if size(&tv) = 2 && quotedAt(&tv, 1) {
-            source = wordIs(&tv, 0, "refused") || wordIs(&tv, 0, "notLoaded") || wordIs(&tv, 0, "unmodelled") || wordIs(&tv, 0, "unresolved");
+            source = wordIs(&tv, 0, "refused") || wordIs(&tv, 0, "notLoaded") || wordIs(&tv, 0, "unparsed") || wordIs(&tv, 0, "unmodelled") || wordIs(&tv, 0, "unresolved");
             if source || wordIs(&tv, 0, "interfaceFault") || wordIs(&tv, 0, "internal") {
                 return statusMessage(textStrAt(&tv, 1), source, refused);
             };
@@ -389,7 +389,7 @@ fn replyEndsHere<'a>(tv: Str<'a>, pos: Int) -> Bool ~ {
 fn frameErr(msg: String) -> Result<Bool, String> ~ { return Result::Err { error: msg }; };
 
 // A framing refusal belongs *after* every preceding frame, including pending decodes.
-fn scanFrames<'a>(tv: Str<'a>, ls: &mut Lines, keepIface: Bool, checkInterfaces: Bool, frames: &mut List<ReplyFrame>, refused: &mut Bool) -> Result<Bool, String> writes(ls, frames, refused) ~ {
+fn scanFrames<'a>(tv: Str<'a>, ls: &mut Lines, keepIface: Bool, checkInterfaces: Bool, frames: &mut List<ReplyFrame>, refused: &mut Bool, unparsed: &mut Bool) -> Result<Bool, String> writes(ls, frames, refused, unparsed) ~ {
     n = tv.bytes.len;
     while ls.pos < n && size(frames) < 4 [{ affirm n = tv.bytes.len; }] ~ {
         start = ls.pos;
@@ -399,10 +399,11 @@ fn scanFrames<'a>(tv: Str<'a>, ls: &mut Lines, keepIface: Bool, checkInterfaces:
             return Result::Ok { value: true };
         };
         // Load failure is the entire package reply, not a module status.
-        if line.startsWith("notLoaded ") || line.startsWith("internal ") {
+        if line.startsWith("notLoaded ") || line.startsWith("unparsed ") || line.startsWith("internal ") {
             if start != "tersus-elaborated 1\n".bytes.len || ls.pos != n || !tv.endsWith("\n") {
                 return frameErr(String::fromStr("ownership handoff: malformed load refusal"));
             };
+            *unparsed = line.startsWith("unparsed ");
             return frameErr(readRefusal(line, refused));
         };
         let Parsed { out: Option::Some { value: mt }, .. } = tokenizeMirStr(line) else {
@@ -435,7 +436,7 @@ fn scanFrames<'a>(tv: Str<'a>, ls: &mut Lines, keepIface: Bool, checkInterfaces:
         if ls.pos >= n { return frameErr(String::fromStr("ownership handoff: truncated after lowering")); };
         statusLine = ls.nextLine(tv);
         if !statusLine.same("accepted") {
-            if statusLine.startsWith("notLoaded ") || !replyEndsHere(tv, ls.pos) {
+            if statusLine.startsWith("notLoaded ") || statusLine.startsWith("unparsed ") || !replyEndsHere(tv, ls.pos) {
                 return frameErr(String::fromStr("ownership handoff: malformed module refusal"));
             };
             errText = readRefusal(statusLine, refused);
@@ -602,6 +603,7 @@ fn decodeBatch(text: &String, frames: &List<ReplyFrame>, batchBytes: Int) -> Lis
 
 struct ReplyBatchOut {
     pub refused: Bool,
+    pub unparsed: Bool,
     pub ok: Bool,
     pub done: Bool,
     pub error: String,
@@ -609,7 +611,7 @@ struct ReplyBatchOut {
     pub nextPos: Int
 };
 fn replyBatchErr(msg: String) -> ReplyBatchOut ~ {
-    return ReplyBatchOut { refused: false, ok: false, done: true, error: msg, units: [], nextPos: 0 };
+    return ReplyBatchOut { refused: false, unparsed: false, ok: false, done: true, error: msg, units: [], nextPos: 0 };
 };
 fn parsePackageReplyHeader(text: &String) -> (Bool, Int, String) ~ {
     tv = text.asStr();
@@ -638,7 +640,8 @@ fn validRefusalPrefix<'a>(tv: Str<'a>, stop: Int) -> Bool ~ {
         start = cursor.pos;
         let prefix: List<ReplyFrame> = [];
         sourceError = false;
-        status = scanFrames(tv, &mut cursor, false, true, &mut prefix, &mut sourceError);
+        prefixUnparsed = false;
+        status = scanFrames(tv, &mut cursor, false, true, &mut prefix, &mut sourceError, &mut prefixUnparsed);
         if status is Result::Err { return sourceError && cursor.pos = stop; };
         if cursor.pos <= start { return false; };
     };
@@ -647,10 +650,10 @@ fn validRefusalPrefix<'a>(tv: Str<'a>, stop: Int) -> Bool ~ {
 
 // An accepted module can fail during lowering without stopping the producer.
 // Decode the suffix in bounded batches; any protocol fault overrides the first refusal.
-fn frameBatch(text: &String, ls: &mut Lines, keepIface: Bool, frames: &mut List<ReplyFrame>, refused: &mut Bool) -> Result<Bool, String> writes(ls, frames, refused) ~ {
+fn frameBatch(text: &String, ls: &mut Lines, keepIface: Bool, frames: &mut List<ReplyFrame>, refused: &mut Bool, unparsed: &mut Bool) -> Result<Bool, String> writes(ls, frames, refused, unparsed) ~ {
     tv = text.asStr();
     batchStart = ls.pos;
-    first = scanFrames(tv, ls, keepIface, false, frames, refused);
+    first = scanFrames(tv, ls, keepIface, false, frames, refused, unparsed);
     if !*refused || ls.pos >= tv.bytes.len { return first; };
     if (batchStart > "tersus-elaborated 1\n".bytes.len || size(frames) > 0) && !validRefusalPrefix(tv, ls.pos) {
         *refused = false;
@@ -660,7 +663,8 @@ fn frameBatch(text: &String, ls: &mut Lines, keepIface: Bool, frames: &mut List<
         start = ls.pos;
         let tail: List<ReplyFrame> = [];
         laterRefusal = false;
-        status = scanFrames(tv, ls, false, true, &mut tail, &mut laterRefusal);
+        laterUnparsed = false;
+        status = scanFrames(tv, ls, false, true, &mut tail, &mut laterRefusal, &mut laterUnparsed);
         if status is Result::Err && !laterRefusal { *refused = false; return status; };
         decoded = decodeBatch(text, &tail, ls.pos -| start);
         for result in &decoded {
@@ -683,12 +687,14 @@ fn parsePackageReplyNextBatch(text: &String, pos: Int, keepIface: Bool) -> Reply
     let frames: List<ReplyFrame> = [];
     start = ls.pos;
     refused = false;
-    status = frameBatch(text, &mut ls, keepIface, &mut frames, &mut refused);
+    unparsed = false;
+    status = frameBatch(text, &mut ls, keepIface, &mut frames, &mut refused, &mut unparsed);
     results = decodeBatch(text, &frames, ls.pos -| start);
     for res in &results { if !res.ok { return replyBatchErr(clone(res.error)); }; };
     if status is Result::Err {
         err = replyBatchErr((status as Result::Err).error);
         err.refused = refused;
+        err.unparsed = refused && unparsed;
         return err;
     };
     if size(&frames) != size(&results) { return replyBatchErr(String::fromStr("ownership handoff: incomplete decode batch")); };
@@ -704,7 +710,7 @@ fn parsePackageReplyNextBatch(text: &String, pos: Int, keepIface: Bool) -> Reply
         (rev, unit) = listPopValue(rev);
         units.push(unit);
     };
-    return ReplyBatchOut { refused: false, ok: true, done: (status as Result::Ok).value, error: String::new(), units: units, nextPos: ls.pos };
+    return ReplyBatchOut { refused: false, unparsed: false, ok: true, done: (status as Result::Ok).value, error: String::new(), units: units, nextPos: ls.pos };
 };
 fn parsePackageReplyText(text: &String) -> ReplyParseResult ~ {
     return parsePackageReplyTextWithIface(text, false);
@@ -719,12 +725,14 @@ fn parsePackageUnitsFromPos(text: &String, startPos: Int, keepIface: Bool) -> Re
         let frames: List<ReplyFrame> = [];
         start = ls.pos;
         refused = false;
-        status = frameBatch(text, &mut ls, keepIface, &mut frames, &mut refused);
+        unparsed = false;
+        status = frameBatch(text, &mut ls, keepIface, &mut frames, &mut refused, &mut unparsed);
         results = decodeBatch(text, &frames, ls.pos -| start);
         for res in &results { if !res.ok { return replyErr(clone(res.error)); }; };
         if status is Result::Err {
             err = replyErr((status as Result::Err).error);
             err.refused = refused;
+            err.unparsed = refused && unparsed;
             return err;
         };
         if size(&frames) != size(&results) { return replyErr(String::fromStr("ownership handoff: incomplete decode batch")); };
@@ -739,7 +747,7 @@ fn parsePackageUnitsFromPos(text: &String, startPos: Int, keepIface: Bool) -> Re
             (rev, unit) = listPopValue(rev);
             units.push(unit);
         };
-        if (status as Result::Ok).value { return ReplyParseResult { refused: false, ok: true, error: String::new(), units: units }; };
+        if (status as Result::Ok).value { return ReplyParseResult { refused: false, unparsed: false, ok: true, error: String::new(), units: units }; };
     };
     return replyErr(String::fromStr("ownership handoff: package reply missing end"));
 };

@@ -3,14 +3,11 @@ import std::core::types { Option, Result };
 import std::map::map { HashMap };
 import std::set::set { HashSet };
 
-import data::codec::codec { Token, Type, typeAt };
-import data::reader::reader { parseAstLines, tokenizeStrictStr };
-import mir::abi::nativecalls { NativeMode };
-import mir::abi::selected { SelectedBinding, SelectedImport, SelectedParam, SelectedParamBinding };
+import data::codec::codec { Type };
+import mir::abi::selected { SelectedBinding, SelectedImport, SelectedParam };
 import mir::full::full { FullProgram };
 import mir::full::read { noFull };
 import mir::full::selected { bindSelectedImports };
-import mir::full::tokens { integerAt, textAt, wordIs };
 import mir::reachability::prune { programUsedSelectedNames };
 
 import compiler::bootstrap { Toolchain };
@@ -18,6 +15,14 @@ import compiler::capture { CaptureOpts, captureFileEntrySync };
 import compiler::cliargs { CliArgs };
 import compiler::clioutput { eprintLine };
 import compiler::handoff { ElaboratedUnit, ReplyParseResult, parsePackageReplyText };
+import compiler::nativeabi::selectedfile {
+    LoadedSelectedFile,
+    SelectedExpectation,
+    loadSelectedErr,
+    parseNativeModeWord,
+    parseSelectedLines,
+    splitTextLines
+};
 import compiler::os { Worker, callF0Worker, readFileAll, startWorker };
 import compiler::pipeline {
     FinishUnitsOut, LinkOut, ParsedFinUnits, checkOwnershipVerifyDirect, ensureStdCache,
@@ -29,19 +34,6 @@ import compiler::stdcache {
     isStdCacheReady, mergeCachedStdUnitsCell, preloadNeededStd, selectCatalogFromCells
 };
 import compiler::validate { ProofDetailedOut, ValInfo, validateLinkedProgramDetailed };
-
-struct SelectedExpectation {
-    pub declaration: String,
-    pub contractFingerprint: String,
-    pub nativeFingerprint: String
-};
-
-struct LoadedSelectedFile {
-    pub ok: Bool,
-    pub error: String,
-    pub imports: List<SelectedImport>,
-    pub expectations: HashMap<String, SelectedExpectation>
-};
 
 struct SelectedCheckCfg {
     pub ok: Bool,
@@ -68,156 +60,10 @@ fn parseNonNegDigits(s: &String) -> Int ~ {
     return v;
 };
 
-fn parseNativeModeWord(s: &String) -> Option<NativeMode> ~ {
-    if s.eqStr("owned") { return Option::Some { value: NativeMode::Owned }; };
-    if s.eqStr("shared") { return Option::Some { value: NativeMode::Shared }; };
-    if s.eqStr("update") { return Option::Some { value: NativeMode::Update }; };
-    return Option::None;
-};
-
-fn splitTextLines(text: &String) -> List<String> ~ {
-    let lines: List<String> = [];
-    n = size(&text.bytes);
-    pos = 0;
-    while pos < n [{ affirm pos >= 0; }] ~ {
-        end = pos;
-        while end < n && get(&text.bytes, end) != toByte(10)
-            [{ affirm end >= pos; affirm end <= n; }] ~ { end = end + 1; };
-        lines.push(text.sub(pos, end).toString());
-        pos = end + 1;
-    };
-    return lines;
-};
-
-fn loadSelectedErr(msg: &Str<'static>) -> LoadedSelectedFile ~ {
-    return LoadedSelectedFile { ok: false, error: msg.toString(), imports: [], expectations: HashMap::new() };
-};
-
 fn loadSelectedFile(path: &String, dropSelects: &HashSet<String>) -> LoadedSelectedFile ~ {
     raw = readFileAll(path);
     if !raw.ok { return loadSelectedErr("could not read --selected-file"); };
-    lines = splitTextLines(&raw.value);
-    nLines = size(&lines);
-    let imports: List<SelectedImport> = [];
-    let expectByDecl: HashMap<String, SelectedExpectation> = HashMap::new();
-    li = 0;
-    while li < nLines [{ affirm li >= 0; }] ~ {
-        ln = get(&lines, li);
-        li = li + 1;
-        if size(&ln.bytes) = 0 {
-        } else {
-            pt = tokenizeStrictStr(ln.asStr());
-            if pt.out is Option::None { return loadSelectedErr("invalid header line in --selected-file"); };
-            ts = (pt.out as Option::Some).value;
-            if size(&ts) != 14 || !wordIs(&ts, 0, "SEL") {
-                return loadSelectedErr("expected SEL header in --selected-file");
-            };
-            decl = textAt(&ts, 1);
-            cFp = textAt(&ts, 2);
-            nFp = textAt(&ts, 3);
-            rWorld = integerAt(&ts, 4).unwrapOr(0) != 0;
-            rInput = integerAt(&ts, 5).unwrapOr(0) != 0;
-            reqId = integerAt(&ts, 6).unwrapOr(0 - 1);
-            ensId = integerAt(&ts, 7).unwrapOr(0 - 1);
-            termId = integerAt(&ts, 8).unwrapOr(0 - 1);
-            nParams = integerAt(&ts, 9).unwrapOr(0 - 1);
-            nFrom = integerAt(&ts, 10).unwrapOr(0 - 1);
-            nWrites = integerAt(&ts, 11).unwrapOr(0 - 1);
-            nBinds = integerAt(&ts, 12).unwrapOr(0 - 1);
-            nArena = integerAt(&ts, 13).unwrapOr(0 - 1);
-            if nParams < 0 || nFrom < 0 || nWrites < 0 || nBinds < 0 || nArena < 0 {
-                return loadSelectedErr("negative count in --selected-file");
-            };
-            let params: List<SelectedParam> = [];
-            for pi in 0..nParams [{ affirm li >= 0; }] {
-                if li >= nLines { return loadSelectedErr("unexpected EOF reading PARAM"); };
-                pLine = get(&lines, li);
-                li = li + 1;
-                pTok = tokenizeStrictStr(pLine.asStr());
-                if pTok.out is Option::None { return loadSelectedErr("invalid PARAM tokens"); };
-                pts = (pTok.out as Option::Some).value;
-                if size(&pts) < 5 || !wordIs(&pts, 0, "PARAM") { return loadSelectedErr("expected PARAM line"); };
-                pLoc = integerAt(&pts, 1).unwrapOr(0 - 1);
-                pName = textAt(&pts, 2);
-                pModeWord = textAt(&pts, 3);
-                pModeOpt = parseNativeModeWord(&pModeWord);
-                if pModeOpt is Option::None { return loadSelectedErr("invalid PARAM mode"); };
-                pTyRes = typeAt(&pts, 4);
-                if pTyRes.out is Option::None { return loadSelectedErr("invalid PARAM type"); };
-                params.push(SelectedParam { local: pLoc, name: pName, ty: (pTyRes.out as Option::Some).value, mode: (pModeOpt as Option::Some).value });
-            };
-            if li >= nLines { return loadSelectedErr("unexpected EOF reading RESULT"); };
-            rLine = get(&lines, li);
-            li = li + 1;
-            rTok = tokenizeStrictStr(rLine.asStr());
-            if rTok.out is Option::None { return loadSelectedErr("invalid RESULT tokens"); };
-            rts = (rTok.out as Option::Some).value;
-            if size(&rts) < 2 || !wordIs(&rts, 0, "RESULT") { return loadSelectedErr("expected RESULT line"); };
-            rTyRes = typeAt(&rts, 1);
-            if rTyRes.out is Option::None { return loadSelectedErr("invalid RESULT type"); };
-            resTy = (rTyRes.out as Option::Some).value;
-
-            if li >= nLines { return loadSelectedErr("unexpected EOF reading FROM"); };
-            fLine = get(&lines, li);
-            li = li + 1;
-            fTok = tokenizeStrictStr(fLine.asStr());
-            if fTok.out is Option::None { return loadSelectedErr("invalid FROM tokens"); };
-            fts = (fTok.out as Option::Some).value;
-            if size(&fts) < 1 || size(&fts) - 1 != nFrom || !wordIs(&fts, 0, "FROM") { return loadSelectedErr("expected FROM line"); };
-            let froms: List<Int> = [];
-            for fi in 0..nFrom { froms.push(integerAt(&fts, 1 + fi).unwrapOr(0 - 1)); };
-
-            if li >= nLines { return loadSelectedErr("unexpected EOF reading WRITES"); };
-            wLine = get(&lines, li);
-            li = li + 1;
-            wTok = tokenizeStrictStr(wLine.asStr());
-            if wTok.out is Option::None { return loadSelectedErr("invalid WRITES tokens"); };
-            wts = (wTok.out as Option::Some).value;
-            if size(&wts) < 1 || size(&wts) - 1 != nWrites || !wordIs(&wts, 0, "WRITES") { return loadSelectedErr("expected WRITES line"); };
-            let writes: List<Int> = [];
-            for wi in 0..nWrites { writes.push(integerAt(&wts, 1 + wi).unwrapOr(0 - 1)); };
-
-            let bindings: List<SelectedParamBinding> = [];
-            for bi in 0..nBinds [{ affirm li >= 0; }] {
-                if li >= nLines { return loadSelectedErr("unexpected EOF reading BIND"); };
-                bLine = get(&lines, li);
-                li = li + 1;
-                bTok = tokenizeStrictStr(bLine.asStr());
-                if bTok.out is Option::None { return loadSelectedErr("invalid BIND tokens"); };
-                bts = (bTok.out as Option::Some).value;
-                if size(&bts) != 3 || !wordIs(&bts, 0, "BIND") { return loadSelectedErr("expected BIND line"); };
-                bindings.push(SelectedParamBinding { name: textAt(&bts, 1), param: integerAt(&bts, 2).unwrapOr(0 - 1) });
-            };
-
-            if li > nLines || nArena > nLines - li { return loadSelectedErr("unexpected EOF reading arena"); };
-            let aLines: List<String> = [];
-            for ai in 0..nArena [{ affirm li >= 0; affirm li + nArena - ai <= nLines; }] {
-                aLines.push(clone(get(&lines, li)));
-                li = li + 1;
-            };
-            astRes = parseAstLines(&aLines);
-            if astRes.out is Option::None { return loadSelectedErr("invalid arena in --selected-file"); };
-            ast = (astRes.out as Option::Some).value;
-            if !dropSelects.contains(&decl) {
-                imports.push(SelectedImport {
-                    declaration: clone(decl),
-                    params: params,
-                    result: resTy,
-                    from: froms,
-                    writes: writes,
-                    bindings: bindings,
-                    arena: ast.nodes,
-                    requiresNode: reqId,
-                    ensuresNode: ensId,
-                    terminationNode: termId,
-                    readsWorld: rWorld,
-                    readsInput: rInput
-                });
-                expectByDecl.insert(clone(decl), SelectedExpectation { declaration: decl, contractFingerprint: cFp, nativeFingerprint: nFp });
-            };
-        };
-    };
-    return LoadedSelectedFile { ok: true, error: String::new(), imports: imports, expectations: expectByDecl };
+    return parseSelectedLines(splitTextLines(&raw.value), dropSelects);
 };
 
 fn parseSelectedCheckArgs(extra: &List<String>) -> SelectedCheckCfg ~ {

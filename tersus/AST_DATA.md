@@ -552,7 +552,8 @@ refusal (a program with no package is `notLoaded`); `program` answers one single
 clone and equality libraries it calls for, for `equality`), each library's statements as read in the libraries'
 order, then the program's; `libraries` answers each compiler library (and List and Box helper) with what it imports,
 its statements as read and its response. A load that fails answers `notLoaded "MESSAGE"` in the words the Haskell
-loader used (`internal "MESSAGE"` when the loader's own state is broken, which is no verdict on the source), and a program that does not parse `unparsed "MESSAGE"`. The compiler asks through a `Loader`
+loader used (`unparsed "MESSAGE"` when a file does not parse, which the compiler reports at the parse stage, and
+`internal "MESSAGE"` when the loader's own state or a parsed arena it reads is broken, which is no verdict on the source), and a program that does not parse `unparsed "MESSAGE"`. The compiler asks through a `Loader`
 (`Pipeline.loadFromEntry`, `PackageCompile.compileModulesUsing`, `Compile.lowerSourceUsing`,
 `LibPackage.compileLibPackageWith`), F0 for its own code and the source elaborator otherwise.
 
