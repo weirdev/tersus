@@ -23,7 +23,6 @@ import data::intrinsics::intrinsics {
     astPrimToMirIntrinsic,
     astPrimWord,
     isListMutationAstPrim,
-    isMutatingAstPrim,
     mirBinOpWord,
     mirIntrinsicNeedsLocalArg,
     mirIntrinsicWord
@@ -41,6 +40,7 @@ import elaborate::common::common {
     namesText,
     nodeIn,
     nodeRef,
+    isNonTypeKind,
     TyKind,
     intText
 };
@@ -104,7 +104,7 @@ import elaborate::lower::lowerbuild {
 };
 import elaborate::lower::lowerplace { fieldCtor, lowerPlace };
 import elaborate::lower::lowerstate {
-    defaultTy,
+    defaultTyIn,
     lwMalformed,
     swapBuilder,
     LowSt,
@@ -245,9 +245,39 @@ fn arrayConstant(ls: LowSt, src: &List<AstNode>, xs: Int) -> LowSt ~ {
     lsu4 = constOp(text); ls.op = lsu4;
     return ls;
 };
+@noinline
+fn resolveCtorNameIn(ls: &mut LowSt, rawName: &String, ty: Int, doDefault: Bool, variantOnly: Bool) -> String ~ {
+    resolved = clone(*rawName);
+    t = ty;
+    if doDefault && t >= 0 && t < size((*ls).tys) {
+        t = defaultTyIn(ls, t);
+    };
+    if t >= 0 && t < size((*ls).tys) && lwKind(ls, t) = TyKind::Named {
+        if !variantOnly || size(get((*ls).tys, t).args) > 0 {
+            vat = lwLastColons(rawName);
+            if vat >= 0 && vat <= size(rawName.bytes) - 2 {
+                rnv = rawName.asStr();
+                vowner = rnv.sub(0, vat);
+                if lwBaseNameStr(vowner).sameString(&get((*ls).tys, t).name) {
+                    suf = rnv.sub(vat, rnv.bytes.len);
+                    newName = typeNameOf(ls, t);
+                    d = newName.pushStrView(suf);
+                    resolved = newName;
+                };
+            } else if !variantOnly {
+                rnv = rawName.asStr();
+                if lwBaseNameStr(rnv).sameString(&get((*ls).tys, t).name) {
+                    resolved = typeNameOf(ls, t);
+                };
+            };
+        };
+    };
+    return resolved;
+};
 fn lowerStaticConst(ls: LowSt, src: &List<AstNode>, e: Int) -> LowSt ~ {
     ls = claim(ls);
     if !ls.ok { return ls; };
+    exprTy = ls.ty;
     if !(nodeIn(src, e) is AstNode::Expression) { return lwMalformed(ls, "a staticRef constant expression"); };
     x = exprAt(src, e);
     if x is AstExpression::Val {
@@ -306,8 +336,9 @@ fn lowerStaticConst(ls: LowSt, src: &List<AstNode>, e: Int) -> LowSt ~ {
         };
         if bi.kind = 1 {
             if size(&bi.fields) != size(&args) { return wrongArity(ls, &bi); };
+            ctorName = resolveCtorNameIn(&mut ls, &bi.name, exprTy, true, false);
             text = String::fromStr("data ");
-            d0 = pushQuotedBytes(&mut text, &bi.name);
+            d0 = pushQuotedBytes(&mut text, &ctorName);
             d1 = text.pushByte(toByte(32));
             d2 = pushIntDigits(&mut text, size(&args));
             for i in 0..size(&args) {
@@ -396,9 +427,20 @@ fn lowerListValue(ls: LowSt, src: &List<AstNode>, xs: Int, ty: Int) -> LowSt ~ {
     lsu7 = copyOp(tmp); ls.op = lsu7; ls.ty = ty;
     return ls;
 };
+@noinline
 fn fieldTypeInDecl(ls: &LowSt, owner: &String, fname: &String) -> Int ~ {
-    if HashMap::contains(&ls.types, owner) {
-        td = HashMap::lookupRef(&ls.types, owner);
+    fnIdx = ls.structFieldNames.lookupIndex(owner);
+    ftIdx = ls.typeFields.lookupIndex(owner);
+    if fnIdx >= 0 && ftIdx >= 0 {
+        fNames = ls.structFieldNames.valueRefAt(fnIdx);
+        fTypes = ls.typeFields.valueRefAt(ftIdx);
+        for i in 0..size(fNames) {
+            if get(*fNames, i) = fname && i < size(fTypes) { return get(*fTypes, i); };
+        };
+    };
+    ti = ls.types.lookupIndex(owner);
+    if ti >= 0 {
+        td = ls.types.valueRefAt(ti);
         for i in 0..size(&(*td).fieldNames) {
             if get(&(*td).fieldNames, i) = fname && i < size(&(*td).fieldTypes) { return get(&(*td).fieldTypes, i); };
         };
@@ -1268,23 +1310,7 @@ fn lowerBuiltin(ls: LowSt, src: &List<AstNode>, b: Int, args: &List<Int>, result
     rv = clone(ls.pend.rv);
     if (rv.kind is LRv::MakeData) && result >= 0 && result < size(ls.tys) && lwKind(&ls, result) = TyKind::Named {
         md = rv.kind as LRv::MakeData;
-        newMdName = clone(md.name);
-        vat = lwLastColons(&md.name);
-        if vat >= 0 && vat <= size(md.name.bytes) - 2 {
-            rnv = md.name.asStr();
-            vowner = rnv.sub(0, vat);
-            if lwBaseNameStr(vowner).sameString(&get(ls.tys, result).name) {
-                suf = rnv.sub(vat, rnv.bytes.len);
-                newName = typeNameOf(&ls, result);
-                d = newName.pushStrView(suf);
-                newMdName = newName;
-            };
-        } else {
-            rnv = md.name.asStr();
-            if lwBaseNameStr(rnv).sameString(&get(ls.tys, result).name) {
-                newMdName = typeNameOf(&ls, result);
-            };
-        };
+        newMdName = resolveCtorNameIn(&mut ls, &md.name, result, false, false);
         rv = Rv { kind: LRv::MakeData { name: newMdName, fields: clone(md.fields), ops: clone(md.ops) }, readsPack: rv.readsPack, packLocal: rv.packLocal };
     };
     lsu42 = rvPend(rv); ls.pend = lsu42; ls.ty = result;
@@ -1518,20 +1544,7 @@ fn variantRvalue(ls: LowSt, bi: &Bi, tys: &List<Int>, ops: &List<Op>) -> LowSt ~
             else { unwrapping = false; };
         };
         // (named as makedata names the constructor, after its owner's unknowns are defaulted)
-        if t >= 0 && t < size(ls.tys) { ls = defaultTy(ls, t); t = ls.ty; };
-        if t >= 0 && t < size(ls.tys) && lwKind(&ls, t) = TyKind::Named && size(get(ls.tys, t).args) > 0 {
-            vat = lwLastColons(&vname);
-            if vat >= 0 && vat <= size(vname.bytes) - 2 {
-                vnv = vname.asStr();
-                vowner = vnv.sub(0, vat);
-                if lwBaseNameStr(vowner).sameString(&get(ls.tys, t).name) {
-                    suf = vnv.sub(vat, vnv.bytes.len);
-                    newName = typeNameOf(&ls, t);
-                    d = newName.pushStrView(suf);
-                    vname = newName;
-                };
-            };
-        };
+        vname = resolveCtorNameIn(&mut ls, &vname, t, true, true);
     };
     if bi.kind = 3 { return setRv(ls, isVariantRv(o, vname)); };
     if bi.kind = 4 { return setRv(ls, readFieldRv(o, vname, clone(bi.field))); };
@@ -1579,7 +1592,6 @@ fn primitiveRest(ls: LowSt, bi: &Bi, tys: &List<Int>, ops: &List<Op>) -> LowSt ~
     };
     if p is AstPrim::LocalOpenBody && size(ops) = 1 { return setRv(ls, useRv(clone(get(ops, 0)))); };
     if p is AstPrim::Trap && size(ops) = 1 {
-        retTy = ls.ty;
         ls = simpleType(ls, TyKind::Int);
         intTy = ls.ty;
         ls = tempLocal(ls, intTy);
@@ -1587,11 +1599,7 @@ fn primitiveRest(ls: LowSt, bi: &Bi, tys: &List<Int>, ops: &List<Op>) -> LowSt ~
         trapOps = [clone(get(ops, 0))];
         ls = emitAssign(ls, tTmp, listRv("trap", &trapOps));
         ls = terminate(ls, unreachableTerm());
-        ls = newBlock(ls);
-        deadBlk = ls.id;
-        ls = openBlock(ls, deadBlk);
-        ls = tempLocal(ls, retTy);
-        return setRv(ls, useRv(copyOp(ls.root)));
+        return setRv(ls, useRv(copyOp(tTmp)));
     };
     if p is AstPrim::Within { return lfail(ls, String::fromStr("within only exists in proofs")); };
     mirOpt = astPrimToMirIntrinsic(p);
@@ -1674,42 +1682,173 @@ fn lwReferenceKind(ls: &LowSt, t: Int) -> Int ~ {
     return 0 - 1;
 };
 
+fn tyKindAlwaysMutable(k: TyKind) -> Bool
+    [{}]
+    [{
+        affirm k = TyKind::MutRef => return = true;
+        affirm k = TyKind::Param => return = true;
+        affirm k = TyKind::Var => return = true;
+        affirm k = TyKind::Closure => return = true;
+        affirm k = TyKind::Proj => return = true;
+        affirm k = TyKind::Addr => return = true;
+        affirm k = TyKind::Block => return = true;
+        affirm k = TyKind::Dynamic => return = true;
+        affirm (k != TyKind::MutRef && k != TyKind::Param && k != TyKind::Var && k != TyKind::Closure && k != TyKind::Proj && k != TyKind::Addr && k != TyKind::Block && k != TyKind::Dynamic)
+            => return = false;
+    }]
+{
+    if k = TyKind::MutRef { return true; };
+    if k = TyKind::Param { return true; };
+    if k = TyKind::Var { return true; };
+    if k = TyKind::Closure { return true; };
+    if k = TyKind::Proj { return true; };
+    if k = TyKind::Addr { return true; };
+    if k = TyKind::Block { return true; };
+    if k = TyKind::Dynamic { return true; };
+    return false;
+};
+fn calleeKindFailsClosed(k: TyKind, unrefK: TyKind) -> Bool
+    [{}]
+    [{
+        affirm (k != TyKind::Fn && k != TyKind::Forall) => return = true;
+        affirm unrefK = TyKind::Closure => return = true;
+        affirm (k = TyKind::Fn && unrefK != TyKind::Closure) => return = false;
+        affirm (k = TyKind::Forall && unrefK != TyKind::Closure) => return = false;
+    }]
+{
+    if k = TyKind::Fn { return unrefK = TyKind::Closure; };
+    if k = TyKind::Forall { return unrefK = TyKind::Closure; };
+    return true;
+};
+ghost fn lemmaMutableCalleeFailsClosed(k: TyKind) -> Int
+    [{}]
+    [{ affirm tyKindAlwaysMutable(k) = true => calleeKindFailsClosed(k, k) = true; }]
+{
+    m = tyKindAlwaysMutable(k);
+    c = calleeKindFailsClosed(k, k);
+    if k = TyKind::Fn {
+        affirm k != TyKind::MutRef; affirm k != TyKind::Param; affirm k != TyKind::Var; affirm k != TyKind::Closure;
+        affirm k != TyKind::Proj; affirm k != TyKind::Addr; affirm k != TyKind::Block; affirm k != TyKind::Dynamic;
+        affirm m = false;
+    } else if k = TyKind::Forall {
+        affirm k != TyKind::MutRef; affirm k != TyKind::Param; affirm k != TyKind::Var; affirm k != TyKind::Closure;
+        affirm k != TyKind::Proj; affirm k != TyKind::Addr; affirm k != TyKind::Block; affirm k != TyKind::Dynamic;
+        affirm m = false;
+    } else {
+        affirm c = true;
+    };
+    return 0;
+};
+@noinline
+fn primMayMutate(op: AstPrim) -> Bool [{}] [{}] {
+    match op {
+        AstPrim::Push | AstPrim::Set | AstPrim::Pop
+        | AstPrim::PushMut | AstPrim::SetMut | AstPrim::PopMut
+        | AstPrim::MemReplace
+        | AstPrim::CellReplacePair | AstPrim::CellReplace | AstPrim::CellBorrowMut
+        | AstPrim::AddrWrite | AstPrim::AddrTake | AstPrim::AddrDropValue | AstPrim::AddrDropRange
+        | AstPrim::AddrResize | AstPrim::AddrFree | AstPrim::AddrFillRaw
+        | AstPrim::TakePair | AstPrim::ResizePair
+        | AstPrim::RawStoreInt | AstPrim::RawStoreByte
+        | AstPrim::AtomicStore32 | AstPrim::AtomicRmw32 | AstPrim::AtomicCmpXchg32
+        | AstPrim::AtomicStore64 | AstPrim::AtomicRmw64 | AstPrim::AtomicCmpXchg64
+        | AstPrim::AtomicGhostDeposit | AstPrim::AtomicGhostSwap
+        | AstPrim::Syscall0 | AstPrim::Syscall1 | AstPrim::Syscall2 | AstPrim::Syscall3
+        | AstPrim::Syscall4 | AstPrim::Syscall5 | AstPrim::Syscall6
+        | AstPrim::DynDropOwned => { return true; },
+        _ => { return false; },
+    };
+};
+@noinline
+fn isMutableLangTypeName(ls: &LowSt, name: &String) -> Bool ~ {
+    if size(&ls.dynExclusiveWitnessName.bytes) > 0 && (*name) = ls.dynExclusiveWitnessName { return true; };
+    if size(&ls.rawCellName.bytes) > 0 && (*name) = ls.rawCellName { return true; };
+    if size(&ls.cellPermName.bytes) > 0 && (*name) = ls.cellPermName { return true; };
+    return false;
+};
+@noinline
+fn isStandardContainerName(ls: &LowSt, name: &String) -> Bool ~ {
+    if size(&ls.listName.bytes) > 0 && (*name) = ls.listName { return true; };
+    if size(&ls.boxName.bytes) > 0 && (*name) = ls.boxName { return true; };
+    if size(&ls.sliceName.bytes) > 0 && (*name) = ls.sliceName { return true; };
+    return false;
+};
+
 // Whether a value of the type can hold an update reference, or a type not known here (a type parameter, a type not yet
 // decided) that may be one
 fn mutableValueType(ls: &LowSt, seen: &List<String>, t: Int) -> Bool ~ {
-    match lwKind(ls, t) {
-        TyKind::MutRef | TyKind::Param | TyKind::Var => { return true; },
-        TyKind::Ref | TyKind::Array | TyKind::Uninit => { return mutableValueType(ls, seen, argOf(ls, t, 0)); },
+    stack = clone(seen);
+    return mutableValueTypeGo(ls, &mut stack, t, false);
+};
+@noinline
+fn mutableValueTypeGo(ls: &LowSt, seen: &mut List<String>, t: Int, inTemplate: Bool) -> Bool ~ {
+    k = lwKind(ls, t);
+    if inTemplate && k = TyKind::Param { return false; };
+    if tyKindAlwaysMutable(k) { return true; };
+    match k {
+        TyKind::Ref | TyKind::Array | TyKind::Uninit => { return mutableValueTypeGo(ls, seen, argOf(ls, t, 0), inTemplate); },
+        TyKind::Tuple => {
+            xr = ltyRef(ls, t);
+            if !(xr is Option::Some) { return false; };
+            return anyMutableGo(ls, seen, &(*(xr as Option::Some).value).args, inTemplate);
+        },
         TyKind::Variant => {
             vr = ltyRef(ls, t);
             if !(vr is Option::Some) { return false; };
             variant = &(*(vr as Option::Some).value).name;
             if hasText(seen, variant) { return false; };
-            inner = clone(seen); inner.push(clone(*variant));
             vi = ls.variantFields.lookupIndex(variant);
-            if vi >= 0 { return anyMutable(ls, &inner, ls.variantFields.valueRefAt(vi)); };
-            return false;
+            if vi < 0 { return false; };
+            seen.push(clone(*variant));
+            resV = anyMutableGo(ls, seen, ls.variantFields.valueRefAt(vi), inTemplate);
+            if size(seen) > 0 { dPopV = seen.pop(); };
+            return resV;
         },
         TyKind::Named => {
             xr = ltyRef(ls, t);
             if !(xr is Option::Some) { return false; };
             x = (xr as Option::Some).value;
-            name = lwInstanceText(ls, &(*x).name, &(*x).args);
+            if isMutableLangTypeName(ls, &(*x).name) { return true; };
+            if isStandardContainerName(ls, &(*x).name) {
+                for i in 0..size(&(*x).args) {
+                    a = intAt(&(*x).args, i);
+                    if !isNonTypeKind(lwKind(ls, a)) && mutableValueTypeGo(ls, seen, a, inTemplate) { return true; };
+                };
+                return false;
+            };
+            name = if size(&(*x).args) = 0 { clone((*x).name) } else { lwInstanceText(ls, &(*x).name, &(*x).args) };
             if hasText(seen, &name) { return false; };
-            inner = clone(seen); inner.push(clone(name));
+            seen.push(clone(name));
+            for i in 0..size(&(*x).args) {
+                a = intAt(&(*x).args, i);
+                if !isNonTypeKind(lwKind(ls, a)) && mutableValueTypeGo(ls, seen, a, inTemplate) {
+                    if size(seen) > 0 { dPopA = seen.pop(); };
+                    return true;
+                };
+            };
+            resN = false;
             p5i18 = ls.typeFields.lookupIndex(&name);
-            if p5i18 >= 0 { return anyMutable(ls, &inner, ls.typeFields.valueRefAt(p5i18)); };
-            p5i19 = ls.genericFields.lookupIndex(&(*x).name);
-            if p5i19 >= 0 { return anyMutable(ls, &inner, ls.genericFields.valueRefAt(p5i19)); };
-            for i in 0..size(&(*x).args) { a = intAt(&(*x).args, i); if lwKind(ls, a) != TyKind::SizeConst && mutableValueType(ls, seen, a) { return true; }; };
-            return false;
+            if p5i18 >= 0 {
+                resN = anyMutableGo(ls, seen, ls.typeFields.valueRefAt(p5i18), inTemplate);
+            } else {
+                p5i19 = ls.genericFields.lookupIndex(&(*x).name);
+                if p5i19 >= 0 {
+                    resN = anyMutableGo(ls, seen, ls.genericFields.valueRefAt(p5i19), true);
+                };
+            };
+            if size(seen) > 0 { dPopN = seen.pop(); };
+            return resN;
         },
         _ => { return false; },
     };
 };
-fn anyMutable(ls: &LowSt, seen: &List<String>, tys: &List<Int>) -> Bool ~ {
-    for t in tys { if mutableValueType(ls, seen, t) { return true; }; };
+fn anyMutableGo(ls: &LowSt, seen: &mut List<String>, tys: &List<Int>, inTemplate: Bool) -> Bool ~ {
+    for t in tys { if mutableValueTypeGo(ls, seen, t, inTemplate) { return true; }; };
     return false;
+};
+fn anyMutable(ls: &LowSt, seen: &List<String>, tys: &List<Int>) -> Bool ~ {
+    stack = clone(seen);
+    return anyMutableGo(ls, &mut stack, tys, false);
 };
 
 // Whether evaluating an expression can change a variable: an assignment, or a call of a function that can
@@ -1733,16 +1872,7 @@ fn exprEffects(ls: &LowSt, src: &List<AstNode>, e: Int) -> Bool ~ {
         mp = x as AstExpression::MatchPlanExpr;
         setup = listItems(src, mp.setup);
         if stmtsEffect(ls, src, &setup) { return true; };
-        for sid in decisionSteps(src, mp.plan) {
-            snd = nodeIn(src, sid);
-            if snd is AstNode::DecisionBind && stmtEffect(ls, src, (snd as AstNode::DecisionBind).stmt) { return true; };
-            if snd is AstNode::DecisionSwitch {
-                for cid in decisionCases(src, (snd as AstNode::DecisionSwitch).cases) {
-                    cnd = nodeIn(src, cid);
-                    if cnd is AstNode::DecisionCase && exprEffects(ls, src, (cnd as AstNode::DecisionCase).test) { return true; };
-                };
-            };
-        };
+        if decisionPlanEffects(ls, src, mp.plan) { return true; };
         arms = listItems(src, mp.arms);
         return anyEffects(ls, src, &arms);
     };
@@ -1771,7 +1901,7 @@ fn headMutates(ls: &LowSt, src: &List<AstNode>, f: Int) -> Bool ~ {
     b = builtinOfExpr(src, f);
     if b >= 0 {
         bi = biOf(src, b);
-        return bi.kind = 0 && isMutatingAstPrim(bi.prim);
+        return bi.kind = 0 && primMayMutate(bi.prim);
     };
     x = exprAt(src, f);
     if !(x is AstExpression::Var) { return true; };
@@ -1781,12 +1911,37 @@ fn headMutates(ls: &LowSt, src: &List<AstNode>, f: Int) -> Bool ~ {
     if found.found {
         t = found.b.ty;
     } else {
-        if !HashMap::contains(&ls.globalTys, &name) { return !HashMap::contains(&ls.std, &name); };
-        t = HashMap::lookup(&ls.globalTys, &name, 0 - 1);
+        gIdx = ls.globalTys.lookupIndex(&name);
+        if gIdx >= 0 {
+            t = *ls.globalTys.valueRefAt(gIdx);
+        } else {
+            sIdx = ls.std.lookupIndex(&name);
+            if sIdx >= 0 {
+                bi = biOf(src, *ls.std.valueRefAt(sIdx));
+                return bi.kind = 0 && primMayMutate(bi.prim);
+            };
+            return true;
+        };
     };
+    if t < 0 || calleeKindFailsClosed(lwKind(ls, t), lwKind(ls, unrefTy(ls, t))) { return true; };
     params = lwParameters(ls, t);
     none = [];
     return anyMutable(ls, &none, &params);
+};
+@noinline
+fn decisionPlanEffects(ls: &LowSt, src: &List<AstNode>, plan: Int) -> Bool ~ {
+    for sid in decisionSteps(src, plan) {
+        snd = nodeIn(src, sid);
+        if snd is AstNode::DecisionBind {
+            if stmtEffect(ls, src, (snd as AstNode::DecisionBind).stmt) { return true; };
+        } else if snd is AstNode::DecisionSwitch {
+            for cid in decisionCases(src, (snd as AstNode::DecisionSwitch).cases) {
+                cnd = nodeIn(src, cid);
+                if cnd is AstNode::DecisionCase && exprEffects(ls, src, (cnd as AstNode::DecisionCase).test) { return true; };
+            };
+        };
+    };
+    return false;
 };
 fn stmtsEffect(ls: &LowSt, src: &List<AstNode>, stmts: &List<Int>) -> Bool ~ {
     for s in stmts {
@@ -1794,9 +1949,23 @@ fn stmtsEffect(ls: &LowSt, src: &List<AstNode>, stmts: &List<Int>) -> Bool ~ {
     };
     return false;
 };
+@noinline
+fn unwrapMetaStmt(src: &List<AstNode>, s: Int) -> Int ~ {
+    cur = s;
+    steps = 0;
+    limit = size(src) +| 1;
+    while steps < limit [{ affirm steps >= 0; }] shrinks limit - steps {
+        st = stmtAt(src, cur);
+        if st is AstStatement::AttrDef { cur = (st as AstStatement::AttrDef).s; steps = steps + 1; }
+        else if st is AstStatement::WhereDef { cur = (st as AstStatement::WhereDef).s; steps = steps + 1; }
+        else if st is AstStatement::BoundedDef { cur = (st as AstStatement::BoundedDef).s; steps = steps + 1; }
+        else { return cur; };
+    };
+    return cur;
+};
 fn stmtEffect(ls: &LowSt, src: &List<AstNode>, s: Int) -> Bool ~ {
     // (stmtAt gives Mark for a node that is no statement, which no branch below takes, so the node is read once)
-    stmt = stmtAt(src, s);
+    stmt = stmtAt(src, unwrapMetaStmt(src, s));
     if stmt is AstStatement::Assign {
         if !isFunctionValue(src, (stmt as AstStatement::Assign).e) { return true; };
         f = definedFunction(src, clone(stmt));
@@ -1808,6 +1977,10 @@ fn stmtEffect(ls: &LowSt, src: &List<AstNode>, s: Int) -> Bool ~ {
     if stmt is AstStatement::Return { return exprEffects(ls, src, (stmt as AstStatement::Return).e); };
     if stmt is AstStatement::Block {
         inner = listItems(src, (stmt as AstStatement::Block).xs);
+        return stmtsEffect(ls, src, &inner);
+    };
+    if stmt is AstStatement::With {
+        inner = listItems(src, (stmt as AstStatement::With).xs);
         return stmtsEffect(ls, src, &inner);
     };
     if stmt is AstStatement::If {
@@ -1822,16 +1995,7 @@ fn stmtEffect(ls: &LowSt, src: &List<AstNode>, s: Int) -> Bool ~ {
         mp = stmt as AstStatement::MatchPlan;
         setup = listItems(src, mp.setup);
         if stmtsEffect(ls, src, &setup) { return true; };
-        for sid in decisionSteps(src, mp.plan) {
-            snd = nodeIn(src, sid);
-            if snd is AstNode::DecisionBind && stmtEffect(ls, src, (snd as AstNode::DecisionBind).stmt) { return true; };
-            if snd is AstNode::DecisionSwitch {
-                for cid in decisionCases(src, (snd as AstNode::DecisionSwitch).cases) {
-                    cnd = nodeIn(src, cid);
-                    if cnd is AstNode::DecisionCase && exprEffects(ls, src, (cnd as AstNode::DecisionCase).test) { return true; };
-                };
-            };
-        };
+        if decisionPlanEffects(ls, src, mp.plan) { return true; };
         arms = listItems(src, mp.arms);
         return stmtsEffect(ls, src, &arms);
     };
@@ -1839,16 +2003,7 @@ fn stmtEffect(ls: &LowSt, src: &List<AstNode>, s: Int) -> Bool ~ {
         le = stmt as AstStatement::LetElsePlan;
         setup = listItems(src, le.setup);
         if stmtsEffect(ls, src, &setup) { return true; };
-        for sid in decisionSteps(src, le.plan) {
-            snd = nodeIn(src, sid);
-            if snd is AstNode::DecisionBind && stmtEffect(ls, src, (snd as AstNode::DecisionBind).stmt) { return true; };
-            if snd is AstNode::DecisionSwitch {
-                for cid in decisionCases(src, (snd as AstNode::DecisionSwitch).cases) {
-                    cnd = nodeIn(src, cid);
-                    if cnd is AstNode::DecisionCase && exprEffects(ls, src, (cnd as AstNode::DecisionCase).test) { return true; };
-                };
-            };
-        };
+        if decisionPlanEffects(ls, src, le.plan) { return true; };
         other = listItems(src, le.otherwise);
         if stmtsEffect(ls, src, &other) { return true; };
         binds = listItems(src, le.binders);
@@ -1858,16 +2013,7 @@ fn stmtEffect(ls: &LowSt, src: &List<AstNode>, s: Int) -> Bool ~ {
         wl = stmt as AstStatement::WhileLetPlan;
         setup = listItems(src, wl.setup);
         if stmtsEffect(ls, src, &setup) { return true; };
-        for sid in decisionSteps(src, wl.plan) {
-            snd = nodeIn(src, sid);
-            if snd is AstNode::DecisionBind { if stmtEffect(ls, src, (snd as AstNode::DecisionBind).stmt) { return true; }; }
-            else if snd is AstNode::DecisionSwitch {
-                for cid in decisionCases(src, (snd as AstNode::DecisionSwitch).cases) {
-                    cnd = nodeIn(src, cid);
-                    if cnd is AstNode::DecisionCase && exprEffects(ls, src, (cnd as AstNode::DecisionCase).test) { return true; };
-                };
-            };
-        };
+        if decisionPlanEffects(ls, src, wl.plan) { return true; };
         binds = listItems(src, wl.binders);
         if stmtsEffect(ls, src, &binds) { return true; };
         body = listItems(src, wl.xs);
@@ -1983,6 +2129,20 @@ fn lowerOperands(ls: LowSt, src: &List<AstNode>, references: &List<Int>, args: &
 
 // ---- names an expression or statements assign, lend or name ----
 
+@noinline
+fn decisionPlanAssigned(src: &List<AstNode>, plan: Int, out: List<String>) -> List<String> ~ {
+    for sid in decisionSteps(src, plan) {
+        snd = nodeIn(src, sid);
+        if snd is AstNode::DecisionBind { out = statementAssigned(src, (snd as AstNode::DecisionBind).stmt, out); }
+        else if snd is AstNode::DecisionSwitch {
+            for cid in decisionCases(src, (snd as AstNode::DecisionSwitch).cases) {
+                cnd = nodeIn(src, cid);
+                if cnd is AstNode::DecisionCase { out = assignedInExpression(src, (cnd as AstNode::DecisionCase).test, out); };
+            };
+        };
+    };
+    return out;
+};
 // The variables an expression assigns or binds again
 fn assignedInExpression(src: &List<AstNode>, e: Int, out: List<String>) -> List<String> ~ {
     if !(nodeIn(src, e) is AstNode::Expression) { return out; };
@@ -2005,16 +2165,7 @@ fn assignedInExpression(src: &List<AstNode>, e: Int, out: List<String>) -> List<
     if x is AstExpression::MatchPlanExpr {
         mp = x as AstExpression::MatchPlanExpr;
         for s in listItems(src, mp.setup) { out = statementAssigned(src, s, out); };
-        for sid in decisionSteps(src, mp.plan) {
-            snd = nodeIn(src, sid);
-            if snd is AstNode::DecisionBind { out = statementAssigned(src, (snd as AstNode::DecisionBind).stmt, out); }
-            else if snd is AstNode::DecisionSwitch {
-                for cid in decisionCases(src, (snd as AstNode::DecisionSwitch).cases) {
-                    cnd = nodeIn(src, cid);
-                    if cnd is AstNode::DecisionCase { out = assignedInExpression(src, (cnd as AstNode::DecisionCase).test, out); };
-                };
-            };
-        };
+        out = decisionPlanAssigned(src, mp.plan, out);
         for a in listItems(src, mp.arms) { out = assignedInExpression(src, a, out); };
         return out;
     };
@@ -2027,8 +2178,13 @@ fn assignedInExpression(src: &List<AstNode>, e: Int, out: List<String>) -> List<
     if x is AstExpression::TupleIndex { return assignedInExpression(src, (x as AstExpression::TupleIndex).target, out); };
     return out;
 };
+@noinline
+fn stmtListAssigned(src: &List<AstNode>, xs: Int, out: List<String>) -> List<String> ~ {
+    for inner in listItems(src, xs) { out = statementAssigned(src, inner, out); };
+    return out;
+};
 fn statementAssigned(src: &List<AstNode>, s: Int, out: List<String>) -> List<String> ~ {
-    sr = stmtRef(src, s);
+    sr = stmtRef(src, unwrapMetaStmt(src, s));
     if !(sr is Option::Some) { return out; };
     stmt = (sr as Option::Some).value;
     if *stmt is AstStatement::Assign {
@@ -2048,86 +2204,63 @@ fn statementAssigned(src: &List<AstNode>, s: Int, out: List<String>) -> List<Str
     };
     if *stmt is AstStatement::LoopStep { return statementAssigned(src, ((*stmt) as AstStatement::LoopStep).s, out); };
     if *stmt is AstStatement::Return { return assignedInExpression(src, ((*stmt) as AstStatement::Return).e, out); };
-    if *stmt is AstStatement::Block {
-        for inner in listItems(src, ((*stmt) as AstStatement::Block).xs) { out = statementAssigned(src, inner, out); };
-        return out;
-    };
+    if *stmt is AstStatement::Block { return stmtListAssigned(src, ((*stmt) as AstStatement::Block).xs, out); };
     if *stmt is AstStatement::If {
         branch = &((*stmt) as AstStatement::If);
         out = assignedInExpression(src, (*branch).e, out);
-        for inner in listItems(src, (*branch).a) { out = statementAssigned(src, inner, out); };
-        for inner in listItems(src, (*branch).b) { out = statementAssigned(src, inner, out); };
-        return out;
+        out = stmtListAssigned(src, (*branch).a, out);
+        return stmtListAssigned(src, (*branch).b, out);
     };
     if *stmt is AstStatement::MatchPlan {
         mp = &((*stmt) as AstStatement::MatchPlan);
-        for inner in listItems(src, (*mp).setup) { out = statementAssigned(src, inner, out); };
-        for sid in decisionSteps(src, (*mp).plan) {
-            snd = nodeIn(src, sid);
-            if snd is AstNode::DecisionBind { out = statementAssigned(src, (snd as AstNode::DecisionBind).stmt, out); }
-            else if snd is AstNode::DecisionSwitch {
-                for cid in decisionCases(src, (snd as AstNode::DecisionSwitch).cases) {
-                    cnd = nodeIn(src, cid);
-                    if cnd is AstNode::DecisionCase { out = assignedInExpression(src, (cnd as AstNode::DecisionCase).test, out); };
-                };
-            };
-        };
-        for inner in listItems(src, (*mp).arms) { out = statementAssigned(src, inner, out); };
-        return out;
+        out = stmtListAssigned(src, (*mp).setup, out);
+        out = decisionPlanAssigned(src, (*mp).plan, out);
+        return stmtListAssigned(src, (*mp).arms, out);
     };
     if *stmt is AstStatement::LetElsePlan {
         le = &((*stmt) as AstStatement::LetElsePlan);
-        for inner in listItems(src, (*le).setup) { out = statementAssigned(src, inner, out); };
-        for sid in decisionSteps(src, (*le).plan) {
-            snd = nodeIn(src, sid);
-            if snd is AstNode::DecisionBind { out = statementAssigned(src, (snd as AstNode::DecisionBind).stmt, out); }
-            else if snd is AstNode::DecisionSwitch {
-                for cid in decisionCases(src, (snd as AstNode::DecisionSwitch).cases) {
-                    cnd = nodeIn(src, cid);
-                    if cnd is AstNode::DecisionCase { out = assignedInExpression(src, (cnd as AstNode::DecisionCase).test, out); };
-                };
-            };
-        };
-        for inner in listItems(src, (*le).otherwise) { out = statementAssigned(src, inner, out); };
-        for inner in listItems(src, (*le).binders) { out = statementAssigned(src, inner, out); };
-        return out;
+        out = stmtListAssigned(src, (*le).setup, out);
+        out = decisionPlanAssigned(src, (*le).plan, out);
+        out = stmtListAssigned(src, (*le).otherwise, out);
+        return stmtListAssigned(src, (*le).binders, out);
     };
     if *stmt is AstStatement::WhileLetPlan {
         wl = &((*stmt) as AstStatement::WhileLetPlan);
-        for inner in listItems(src, (*wl).setup) { out = statementAssigned(src, inner, out); };
-        for sid in decisionSteps(src, (*wl).plan) {
-            snd = nodeIn(src, sid);
-            if snd is AstNode::DecisionBind { out = statementAssigned(src, (snd as AstNode::DecisionBind).stmt, out); }
-            else if snd is AstNode::DecisionSwitch {
-                for cid in decisionCases(src, (snd as AstNode::DecisionSwitch).cases) {
-                    cnd = nodeIn(src, cid);
-                    if cnd is AstNode::DecisionCase { out = assignedInExpression(src, (cnd as AstNode::DecisionCase).test, out); };
-                };
-            };
-        };
-        for inner in listItems(src, (*wl).binders) { out = statementAssigned(src, inner, out); };
-        for inner in listItems(src, (*wl).xs) { out = statementAssigned(src, inner, out); };
-        return out;
+        out = stmtListAssigned(src, (*wl).setup, out);
+        out = decisionPlanAssigned(src, (*wl).plan, out);
+        out = stmtListAssigned(src, (*wl).binders, out);
+        return stmtListAssigned(src, (*wl).xs, out);
     };
     if *stmt is AstStatement::While {
         w = &((*stmt) as AstStatement::While);
         out = assignedInExpression(src, (*w).e, out);
-        for inner in listItems(src, (*w).xs) { out = statementAssigned(src, inner, out); };
-        return out;
+        return stmtListAssigned(src, (*w).xs, out);
     };
-    if *stmt is AstStatement::With {
-        for inner in listItems(src, ((*stmt) as AstStatement::With).xs) { out = statementAssigned(src, inner, out); };
-        return out;
-    };
+    if *stmt is AstStatement::With { return stmtListAssigned(src, ((*stmt) as AstStatement::With).xs, out); };
     if *stmt is AstStatement::PackLoop {
         pl = &((*stmt) as AstStatement::PackLoop);
+        out = assignedInExpression(src, (*pl).lo, out);
+        out = assignedInExpression(src, (*pl).hi, out);
         out.push(nameText(src, (*pl).i)); out.push(nameText(src, (*pl).a));
-        for inner in listItems(src, (*pl).xs) { out = statementAssigned(src, inner, out); };
-        return out;
+        return stmtListAssigned(src, (*pl).xs, out);
     };
     return out;
 };
 
+@noinline
+fn decisionPlanNames(src: &List<AstNode>, plan: Int, out: List<String>) -> List<String> ~ {
+    for sid in decisionSteps(src, plan) {
+        snd = nodeIn(src, sid);
+        if snd is AstNode::DecisionBind { out = statementNames(src, (snd as AstNode::DecisionBind).stmt, out); }
+        else if snd is AstNode::DecisionSwitch {
+            for cid in decisionCases(src, (snd as AstNode::DecisionSwitch).cases) {
+                cnd = nodeIn(src, cid);
+                if cnd is AstNode::DecisionCase { out = namesIn(src, (cnd as AstNode::DecisionCase).test, out); };
+            };
+        };
+    };
+    return out;
+};
 // Every variable an expression names
 fn namesIn(src: &List<AstNode>, e: Int, out: List<String>) -> List<String> ~ {
     xr = exprRef(src, e);
@@ -2152,16 +2285,7 @@ fn namesIn(src: &List<AstNode>, e: Int, out: List<String>) -> List<String> ~ {
     if *x is AstExpression::MatchPlanExpr {
         mp = &((*x) as AstExpression::MatchPlanExpr);
         for s in listItems(src, (*mp).setup) { out = statementNames(src, s, out); };
-        for sid in decisionSteps(src, (*mp).plan) {
-            snd = nodeIn(src, sid);
-            if snd is AstNode::DecisionBind { out = statementNames(src, (snd as AstNode::DecisionBind).stmt, out); }
-            else if snd is AstNode::DecisionSwitch {
-                for cid in decisionCases(src, (snd as AstNode::DecisionSwitch).cases) {
-                    cnd = nodeIn(src, cid);
-                    if cnd is AstNode::DecisionCase { out = namesIn(src, (cnd as AstNode::DecisionCase).test, out); };
-                };
-            };
-        };
+        out = decisionPlanNames(src, (*mp).plan, out);
         for a in listItems(src, (*mp).arms) { out = namesIn(src, a, out); };
         return out;
     };
@@ -2174,8 +2298,13 @@ fn namesIn(src: &List<AstNode>, e: Int, out: List<String>) -> List<String> ~ {
     if *x is AstExpression::TupleIndex { return namesIn(src, ((*x) as AstExpression::TupleIndex).target, out); };
     return out;
 };
+@noinline
+fn stmtListNames(src: &List<AstNode>, xs: Int, out: List<String>) -> List<String> ~ {
+    for inner in listItems(src, xs) { out = statementNames(src, inner, out); };
+    return out;
+};
 fn statementNames(src: &List<AstNode>, s: Int, out: List<String>) -> List<String> ~ {
-    sr = stmtRef(src, s);
+    sr = stmtRef(src, unwrapMetaStmt(src, s));
     if !(sr is Option::Some) { return out; };
     stmt = (sr as Option::Some).value;
     if *stmt is AstStatement::Assign {
@@ -2195,82 +2324,45 @@ fn statementNames(src: &List<AstNode>, s: Int, out: List<String>) -> List<String
     };
     if *stmt is AstStatement::LoopStep { return statementNames(src, ((*stmt) as AstStatement::LoopStep).s, out); };
     if *stmt is AstStatement::Return { return namesIn(src, ((*stmt) as AstStatement::Return).e, out); };
-    if *stmt is AstStatement::Block {
-        for inner in listItems(src, ((*stmt) as AstStatement::Block).xs) { out = statementNames(src, inner, out); };
-        return out;
-    };
+    if *stmt is AstStatement::Block { return stmtListNames(src, ((*stmt) as AstStatement::Block).xs, out); };
     if *stmt is AstStatement::If {
         branch = &((*stmt) as AstStatement::If);
         out = namesIn(src, (*branch).e, out);
-        for inner in listItems(src, (*branch).a) { out = statementNames(src, inner, out); };
-        for inner in listItems(src, (*branch).b) { out = statementNames(src, inner, out); };
-        return out;
+        out = stmtListNames(src, (*branch).a, out);
+        return stmtListNames(src, (*branch).b, out);
     };
     if *stmt is AstStatement::MatchPlan {
         mp = &((*stmt) as AstStatement::MatchPlan);
-        for inner in listItems(src, (*mp).setup) { out = statementNames(src, inner, out); };
-        for sid in decisionSteps(src, (*mp).plan) {
-            snd = nodeIn(src, sid);
-            if snd is AstNode::DecisionBind { out = statementNames(src, (snd as AstNode::DecisionBind).stmt, out); }
-            else if snd is AstNode::DecisionSwitch {
-                for cid in decisionCases(src, (snd as AstNode::DecisionSwitch).cases) {
-                    cnd = nodeIn(src, cid);
-                    if cnd is AstNode::DecisionCase { out = namesIn(src, (cnd as AstNode::DecisionCase).test, out); };
-                };
-            };
-        };
-        for inner in listItems(src, (*mp).arms) { out = statementNames(src, inner, out); };
-        return out;
+        out = stmtListNames(src, (*mp).setup, out);
+        out = decisionPlanNames(src, (*mp).plan, out);
+        return stmtListNames(src, (*mp).arms, out);
     };
     if *stmt is AstStatement::LetElsePlan {
         le = &((*stmt) as AstStatement::LetElsePlan);
-        for inner in listItems(src, (*le).setup) { out = statementNames(src, inner, out); };
-        for sid in decisionSteps(src, (*le).plan) {
-            snd = nodeIn(src, sid);
-            if snd is AstNode::DecisionBind { out = statementNames(src, (snd as AstNode::DecisionBind).stmt, out); }
-            else if snd is AstNode::DecisionSwitch {
-                for cid in decisionCases(src, (snd as AstNode::DecisionSwitch).cases) {
-                    cnd = nodeIn(src, cid);
-                    if cnd is AstNode::DecisionCase { out = namesIn(src, (cnd as AstNode::DecisionCase).test, out); };
-                };
-            };
-        };
-        for inner in listItems(src, (*le).otherwise) { out = statementNames(src, inner, out); };
-        for inner in listItems(src, (*le).binders) { out = statementNames(src, inner, out); };
-        return out;
+        out = stmtListNames(src, (*le).setup, out);
+        out = decisionPlanNames(src, (*le).plan, out);
+        out = stmtListNames(src, (*le).otherwise, out);
+        return stmtListNames(src, (*le).binders, out);
     };
     if *stmt is AstStatement::WhileLetPlan {
         wl = &((*stmt) as AstStatement::WhileLetPlan);
-        for inner in listItems(src, (*wl).setup) { out = statementNames(src, inner, out); };
-        for sid in decisionSteps(src, (*wl).plan) {
-            snd = nodeIn(src, sid);
-            if snd is AstNode::DecisionBind { out = statementNames(src, (snd as AstNode::DecisionBind).stmt, out); }
-            else if snd is AstNode::DecisionSwitch {
-                for cid in decisionCases(src, (snd as AstNode::DecisionSwitch).cases) {
-                    cnd = nodeIn(src, cid);
-                    if cnd is AstNode::DecisionCase { out = namesIn(src, (cnd as AstNode::DecisionCase).test, out); };
-                };
-            };
-        };
-        for inner in listItems(src, (*wl).binders) { out = statementNames(src, inner, out); };
-        for inner in listItems(src, (*wl).xs) { out = statementNames(src, inner, out); };
-        return out;
+        out = stmtListNames(src, (*wl).setup, out);
+        out = decisionPlanNames(src, (*wl).plan, out);
+        out = stmtListNames(src, (*wl).binders, out);
+        return stmtListNames(src, (*wl).xs, out);
     };
     if *stmt is AstStatement::While {
         w = &((*stmt) as AstStatement::While);
         out = namesIn(src, (*w).e, out);
-        for inner in listItems(src, (*w).xs) { out = statementNames(src, inner, out); };
-        return out;
+        return stmtListNames(src, (*w).xs, out);
     };
-    if *stmt is AstStatement::With {
-        for inner in listItems(src, ((*stmt) as AstStatement::With).xs) { out = statementNames(src, inner, out); };
-        return out;
-    };
+    if *stmt is AstStatement::With { return stmtListNames(src, ((*stmt) as AstStatement::With).xs, out); };
     if *stmt is AstStatement::PackLoop {
         pl = &((*stmt) as AstStatement::PackLoop);
+        out = namesIn(src, (*pl).lo, out);
+        out = namesIn(src, (*pl).hi, out);
         out.push(nameText(src, (*pl).i)); out.push(nameText(src, (*pl).a));
-        for inner in listItems(src, (*pl).xs) { out = statementNames(src, inner, out); };
-        return out;
+        return stmtListNames(src, (*pl).xs, out);
     };
     return out;
 };
@@ -2400,8 +2492,9 @@ fn lentNames(src: &List<AstNode>, stmts: &List<Int>) -> List<String> ~ {
     return out;
 };
 fn lentInStatement(src: &List<AstNode>, s: Int, acc: &mut LentAcc) -> Int ~ {
-    if !(nodeIn(src, s) is AstNode::Statement) { return 0; };
-    stmt = stmtAt(src, s);
+    us = unwrapMetaStmt(src, s);
+    if !(nodeIn(src, us) is AstNode::Statement) { return 0; };
+    stmt = stmtAt(src, us);
     if stmt is AstStatement::ValidationStatement {
         vid = (stmt as AstStatement::ValidationStatement).v;
         vnd = nodeIn(src, vid);
@@ -2465,7 +2558,10 @@ fn lentInStatement(src: &List<AstNode>, s: Int, acc: &mut LentAcc) -> Int ~ {
         return lentInStmtList(src, w.xs, acc);
     };
     if stmt is AstStatement::PackLoop {
-        return lentInStmtList(src, (stmt as AstStatement::PackLoop).xs, acc);
+        pl = stmt as AstStatement::PackLoop;
+        dLo = lentInExpression(src, pl.lo, acc);
+        dHi = lentInExpression(src, pl.hi, acc);
+        return lentInStmtList(src, pl.xs, acc);
     };
     return 0;
 };

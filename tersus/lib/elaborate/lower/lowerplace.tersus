@@ -19,13 +19,24 @@ import elaborate::lower::lowerbuild {
     useRv,
     varNameOf
 };
-import elaborate::lower::lowerexpr { captureOperand, exprEffects, lowerOperand };
+import elaborate::lower::lowerexpr {
+    LentAcc,
+    assignedInExpression,
+    captureOperand,
+    exprEffects,
+    lentInExpression,
+    lowerOperand
+};
 import elaborate::lower::lowerstate {
+    LDecl,
+    LRv,
+    LStmt,
     lwMalformed,
     LowSt,
     Op,
     Step,
     TDecl,
+    argOf,
     boxInner,
     claim,
     hasInt,
@@ -187,11 +198,99 @@ fn indexPlace(ls: LowSt, src: &List<AstNode>, form: &PlaceForm) -> LowSt ~ {
     return placeResult(ls, root, p4t2, elementTy);
 };
 
+fn shouldCaptureRefRoot(hasEffects: Bool, isPresent: Bool, isRef: Bool, isMutRef: Bool, mayMutateRoot: Bool) -> Bool
+    [{}]
+    [{
+        affirm !hasEffects => return = false;
+        affirm !isPresent => return = false;
+        affirm !isRef => return = false;
+        affirm (hasEffects && isPresent && isRef && !isMutRef) => return = true;
+        affirm (hasEffects && isPresent && isRef && mayMutateRoot) => return = true;
+        affirm (isMutRef && !mayMutateRoot) => return = false;
+    }]
+{
+    if !hasEffects { return false; };
+    if !isPresent { return false; };
+    if !isRef { return false; };
+    if !isMutRef { return true; };
+    return mayMutateRoot;
+};
+ghost fn lemmaCaptureRefRootDominance(hasEffects: Bool, isPresent: Bool, isRef: Bool, mayMut1: Bool, mayMut2: Bool) -> Int
+    [{ affirm mayMut1 => mayMut2; }]
+    [{
+        affirm shouldCaptureRefRoot(hasEffects, isPresent, isRef, true, mayMut1) = true
+            => shouldCaptureRefRoot(hasEffects, isPresent, isRef, true, mayMut2) = true;
+        affirm shouldCaptureRefRoot(hasEffects, isPresent, isRef, true, mayMut1) = true
+            => shouldCaptureRefRoot(hasEffects, isPresent, isRef, false, mayMut1) = true;
+    }]
+{
+    a = shouldCaptureRefRoot(hasEffects, isPresent, isRef, true, mayMut1);
+    b = shouldCaptureRefRoot(hasEffects, isPresent, isRef, true, mayMut2);
+    c = shouldCaptureRefRoot(hasEffects, isPresent, isRef, false, mayMut1);
+    if !hasEffects {
+        affirm a = false;
+    } else if !isPresent {
+        affirm a = false;
+    } else if !isRef {
+        affirm a = false;
+    } else if mayMut1 {
+        affirm mayMut2;
+        affirm b = true;
+        affirm c = true;
+    } else {
+        affirm a = false;
+    };
+    return 0;
+};
+fn stmtsDirectlyMutBorrowRef(ls: &LowSt, stmtIds: &List<Int>, root: Int) -> Bool ~ {
+    for i in 0..size(stmtIds) {
+        sid = get(*stmtIds, i);
+        if sid >= 0 && sid < size(&ls.stmts) {
+            st = &get(ls.stmts, sid);
+            if (*st).kind is LStmt::Assign {
+                asg = &((*st).kind as LStmt::Assign);
+                if (*asg).rv is LRv::Borrow {
+                    br = &((*asg).rv as LRv::Borrow);
+                    if (*br).mutable && (*br).root = root && size(&(*br).steps) = 0
+                        && (*asg).dest >= 0 && (*asg).dest < size(&ls.bLocals) {
+                        destTy = get(&ls.bLocals, (*asg).dest).ty;
+                        if isRefTy(ls, argOf(ls, destTy, 0)) { return true; };
+                    };
+                };
+            };
+        };
+    };
+    return false;
+};
+@noinline
+fn localDirectlyMutBorrowed(ls: &LowSt, root: Int) -> Bool ~ {
+    if stmtsDirectlyMutBorrowRef(ls, &ls.bOpenStmts, root) { return true; };
+    for bi in 0..size(&ls.bBlocks) {
+        blk = &get(ls.bBlocks, bi);
+        if (*blk).present && stmtsDirectlyMutBorrowRef(ls, &(*blk).stmts, root) { return true; };
+    };
+    return false;
+};
+@noinline
+fn rootMayBeMutatedBy(ls: &LowSt, src: &List<AstNode>, root: Int, d: &LDecl, later: Int) -> Bool ~ {
+    if !(*d).hasName || size(&(*d).name.bytes) = 0 { return true; };
+    if hasInt(&ls.bMutBorrowed, root) || localDirectlyMutBorrowed(ls, root) { return true; };
+    assigned = assignedInExpression(src, later, []);
+    if hasText(&assigned, &(*d).name) { return true; };
+    acc = LentAcc { lent: [], defNames: [], borrowedDefs: [], err: String::new() };
+    dL = lentInExpression(src, later, &mut acc);
+    return hasText(&acc.lent, &(*d).name);
+};
+
 // A reference the place starts from, copied before an index that can change it (ls.root)
 fn capturePlaceRoot(ls: LowSt, src: &List<AstNode>, root: Int, later: Int) -> LowSt ~ {
-    if exprEffects(&ls, src, later) && root >= 0 && root < size(ls.bLocals) {
+    hasEff = exprEffects(&ls, src, later);
+    if hasEff && root >= 0 && root < size(ls.bLocals) {
         d = clone(get(ls.bLocals, root));
-        if d.present && isRefTy(&ls, d.ty) {
+        isRef = isRefTy(&ls, d.ty);
+        isMut = isMutRefTy(&ls, d.ty);
+        mayMut = if d.present && isRef && isMut { rootMayBeMutatedBy(&ls, src, root, &d, later) } else { false };
+        if shouldCaptureRefRoot(hasEff, d.present, isRef, isMut, mayMut) {
             ls = captureOperand(ls, 0 - 1, copyOp(root), d.ty);
             if ls.op.k = 0 {
                 stable = ls.op.l;
@@ -283,12 +382,14 @@ fn lowerDerefPlace(ls: LowSt, src: &List<AstNode>, e: Int) -> LowSt ~ {
         if !ls.ok { return ls; };
         steps = clone(ls.steps);
         base = ls.root;
-    ls = capturePlaceRoot(ls, src, base, form.index);
+        ls = capturePlaceRoot(ls, src, base, form.index);
         root = ls.root;
         ls = lowerOperand(ls, src, form.index);
         if !ls.ok { return ls; };
         o = clone(ls.op);
-        p4t4 = steps; p4t4.push(indexStep(o));
+        ls = captureIndex(ls, o);
+        captured = clone(ls.op);
+        p4t4 = steps; p4t4.push(indexStep(captured));
         return placeResult(ls, root, p4t4, elementTy);
     };
     return lfail(ls, String::fromStr("Lowering failed: an assignment through a reference is to *r, (*r).field or (*r) at an index"));
@@ -323,6 +424,9 @@ fn lwDerefRoot(ls: LowSt, src: &List<AstNode>, inner: Int) -> LowSt ~ {
     if !lwIsVar(src, inner) {
         ls = lowerRefRoot(ls, src, inner);
         if !ls.ok { return ls; };
+        if isRefTy(&ls, ls.ty) && !isMutRefTy(&ls, ls.ty) {
+            return lfail(ls, String::fromStr("Lowering failed: cannot write through a shared reference"));
+        };
         root = ls.root;
         return placeResult(ls, root, [], t);
     };
@@ -378,6 +482,7 @@ fn structHasField(ls: &LowSt, cur: Int, field: &String) -> Bool ~ {
 // The constructor that a struct type has, or the variant a value is known to be (ls.name)
 fn fieldCtor(ls: LowSt, field: &String, t: Int) -> LowSt ~ {
     cur = t;
+    let seenTys: List<Int> = [];
     unwrapping = true;
     while unwrapping [{}] ~ {
         cur = unrefTy(&ls, cur);
@@ -385,7 +490,15 @@ fn fieldCtor(ls: LowSt, field: &String, t: Int) -> LowSt ~ {
             unwrapping = false;
         } else {
             bi = boxInner(&ls, cur);
-            if bi >= 0 { cur = bi; } else { unwrapping = false; };
+            if bi >= 0 {
+                if hasInt(&seenTys, cur) {
+                    return lfail(ls, String::fromStr("Lowering failed: cyclic Box wrapper while resolving field constructor"));
+                };
+                seenTys.push(cur);
+                cur = bi;
+            } else {
+                unwrapping = false;
+            };
         };
     };
     k = lwKind(&ls, cur);
