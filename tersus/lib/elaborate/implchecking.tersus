@@ -1,5 +1,13 @@
 import data::ast::ast { AstTraitFn };
-import data::codec::codec { catStrS, catSStr, catStrings, isRegionParamName, isLifetimeParamName };
+import data::codec::codec {
+    catStrS,
+    catSStr,
+    catStrings,
+    interfaceParamBase,
+    isInterfaceParamName,
+    isRegionParamName,
+    isLifetimeParamName
+};
 
 import elaborate::builtins { substitute };
 import elaborate::check { fnSigOf };
@@ -14,10 +22,12 @@ import elaborate::state {
     addTyIn,
     collectLifetimesInTy,
     fnTy,
+    iParamIn,
     indexIn,
     indexOfByteIn,
     intText,
     isRegion,
+    isTypeName,
     kindOf,
     lParam,
     lifetimeOutlives,
@@ -34,6 +44,7 @@ import elaborate::traits {
     buildTraitSubstPlan,
     implFunctionName,
     listMinus,
+    pairKey,
     rawSame,
     substWithPlan,
     traitFnOf,
@@ -254,6 +265,174 @@ fn checkTraitEffects(
     return st;
 };
 
+// Total refinement predicates for trait method impl conformance (proved, 0 assumptions).
+fn implGhostMatchesTrait(traitIsGhost: Bool, implIsGhost: Bool) -> Bool
+    [{}]
+    [{
+        affirm return => traitIsGhost = implIsGhost;
+        affirm traitIsGhost = implIsGhost => return;
+        affirm traitIsGhost != implIsGhost => !return;
+    }]
+{
+    if traitIsGhost = implIsGhost { return true; };
+    return false;
+};
+
+ghost fn lemmaGhostMatchSymmetric(a: Bool, b: Bool) -> Bool
+    [{}]
+    [{ affirm implGhostMatchesTrait(a, b) = implGhostMatchesTrait(b, a); }]
+{
+    if a = b {
+        affirm implGhostMatchesTrait(a, b);
+        affirm implGhostMatchesTrait(b, a);
+    } else {
+        affirm !implGhostMatchesTrait(a, b);
+        affirm !implGhostMatchesTrait(b, a);
+    };
+    return true;
+};
+
+ghost fn lemmaGhostMismatchRejected(a: Bool, b: Bool) -> Bool
+    [{ affirm a != b; }]
+    [{ affirm !implGhostMatchesTrait(a, b); }]
+{
+    return true;
+};
+
+fn implGenericArityMatches(
+    traitTyCount: Int, implOwnTyCount: Int,
+    traitLtCount: Int, implOwnLtCount: Int,
+    traitSizeCount: Int, implOwnSizeCount: Int,
+    traitRegCount: Int, implOwnRegCount: Int
+) -> Bool
+    [{}]
+    [{
+        affirm return => traitTyCount = implOwnTyCount;
+        affirm return => traitLtCount = implOwnLtCount;
+        affirm return => traitSizeCount = implOwnSizeCount;
+        affirm return => traitRegCount = implOwnRegCount;
+        affirm traitTyCount != implOwnTyCount => !return;
+        affirm traitLtCount != implOwnLtCount => !return;
+        affirm traitSizeCount != implOwnSizeCount => !return;
+        affirm traitRegCount != implOwnRegCount => !return;
+    }]
+{
+    if traitTyCount != implOwnTyCount { return false; };
+    if traitLtCount != implOwnLtCount { return false; };
+    if traitSizeCount != implOwnSizeCount { return false; };
+    if traitRegCount != implOwnRegCount { return false; };
+    return true;
+};
+
+ghost fn lemmaExtraOrMissingTyGenericRejected(tt: Int, it: Int, tl: Int, il: Int, ts: Int, isz: Int, tr: Int, ir: Int) -> Bool
+    [{ affirm tt != it; }]
+    [{ affirm !implGenericArityMatches(tt, it, tl, il, ts, isz, tr, ir); }]
+{
+    return true;
+};
+
+ghost fn lemmaExtraOrMissingLtGenericRejected(tt: Int, it: Int, tl: Int, il: Int, ts: Int, isz: Int, tr: Int, ir: Int) -> Bool
+    [{ affirm tl != il; }]
+    [{ affirm !implGenericArityMatches(tt, it, tl, il, ts, isz, tr, ir); }]
+{
+    return true;
+};
+
+ghost fn lemmaExtraOrMissingSizeGenericRejected(tt: Int, it: Int, tl: Int, il: Int, ts: Int, isz: Int, tr: Int, ir: Int) -> Bool
+    [{ affirm ts != isz; }]
+    [{ affirm !implGenericArityMatches(tt, it, tl, il, ts, isz, tr, ir); }]
+{
+    return true;
+};
+
+ghost fn lemmaExtraOrMissingRegGenericRejected(tt: Int, it: Int, tl: Int, il: Int, ts: Int, isz: Int, tr: Int, ir: Int) -> Bool
+    [{ affirm tr != ir; }]
+    [{ affirm !implGenericArityMatches(tt, it, tl, il, ts, isz, tr, ir); }]
+{
+    return true;
+};
+
+fn implTypeParamKindMatches(traitIsIface: Bool, implIsIface: Bool) -> Bool
+    [{}]
+    [{
+        affirm return => traitIsIface = implIsIface;
+        affirm traitIsIface != implIsIface => !return;
+    }]
+{
+    if traitIsIface = implIsIface { return true; };
+    return false;
+};
+
+ghost fn lemmaTypeIfaceKindMismatchRejected(a: Bool, b: Bool) -> Bool
+    [{ affirm a != b; }]
+    [{ affirm !implTypeParamKindMatches(a, b); }]
+{
+    return true;
+};
+
+@noinline
+fn collectFixedParamsInTy(st: &St, t: Int, out: &mut List<String>) -> Int writes(out) ~ {
+    r = resolve(st, t);
+    x = tyAt(st, r);
+    if x.kind = TyKind::Param || x.kind = TyKind::LifetimeParam || x.kind = TyKind::SizeParam {
+        if indexIn(out, &x.name) < 0 { (*out).push(clone(x.name)); };
+        return 0;
+    };
+    if x.kind = TyKind::IfaceParam {
+        ik = catStrS("^", &x.name);
+        if indexIn(out, &ik) < 0 { (*out).push(ik); };
+        return 0;
+    };
+    if x.kind = TyKind::RegionParam {
+        rk = catStrS("@", &x.name);
+        if indexIn(out, &rk) < 0 { (*out).push(rk); };
+        return 0;
+    };
+    for a in &x.args {
+        d0 = collectFixedParamsInTy(st, a, out);
+    };
+    return 0;
+};
+
+@noinline
+fn collectImplFixedParams(st: &St, selfType: Int, traitArgs: &List<Int>, trSpec0: &String, typeName: &String, out: &mut List<String>) -> Int writes(out) ~ {
+    *out = collectLifetimesInTy(st, selfType, clone(*out), 0);
+    for taL in traitArgs { *out = collectLifetimesInTy(st, taL, clone(*out), 0); };
+    d0 = collectFixedParamsInTy(st, selfType, out);
+    for ta in traitArgs { d1 = collectFixedParamsInTy(st, ta, out); };
+    for pe in &st.projEqs {
+        d2 = collectFixedParamsInTy(st, pe.lhs, out);
+        d3 = collectFixedParamsInTy(st, pe.rhs, out);
+    };
+    for ab in &st.activeBounds {
+        if (isTypeName(&ab.p) || isInterfaceParamName(&ab.p)) && indexIn(out, &ab.p) < 0 { (*out).push(clone(ab.p)); };
+        for abTs in &ab.ts { d4 = collectFixedParamsInTy(st, abTs, out); };
+    };
+    key = pairKey(trSpec0, typeName);
+    ibIdx = st.implBounds.lookupIndex(&key);
+    if ibIdx >= 0 {
+        for ab in *st.implBounds.valueRefAt(ibIdx) {
+            if (isTypeName(&ab.p) || isInterfaceParamName(&ab.p)) && indexIn(out, &ab.p) < 0 { (*out).push(clone(ab.p)); };
+            for abTs in &ab.ts { d5 = collectFixedParamsInTy(st, abTs, out); };
+        };
+    };
+    ipIdx = st.implProjEqs.lookupIndex(&key);
+    if ipIdx >= 0 {
+        for pe in *st.implProjEqs.valueRefAt(ipIdx) {
+            d6 = collectFixedParamsInTy(st, pe.lhs, out);
+            d7 = collectFixedParamsInTy(st, pe.rhs, out);
+        };
+    };
+    icIdx = st.defState.implConstEqs.lookupIndex(&key);
+    if icIdx >= 0 {
+        for ce in *st.defState.implConstEqs.valueRefAt(icIdx) {
+            d8 = collectFixedParamsInTy(st, ce.lhs, out);
+            d9 = collectFixedParamsInTy(st, ce.rhs, out);
+        };
+    };
+    return 0;
+};
+
 // The functions an impl defines are what its trait declares, with the types the trait gives them; st.n is -1 for none
 // missing, and st.names the wrappers' parameter lists are made from
 fn realSizeCount(ss: &List<String>) -> Int ~ {
@@ -261,6 +440,17 @@ fn realSizeCount(ss: &List<String>) -> Int ~ {
     for s in ss { if !isRegionParamName(s) && !isLifetimeParamName(s) { n = n +| 1; }; };
     return n;
 };
+@noinline
+fn substExpectedPair(st: St, expected: &List<Int>, expectedRet: Int, sNames: &List<String>, sVals: &List<Int>, tNames: &List<String>, tVals: &List<Int>) -> (St, List<Int>, Int) ~ {
+    let out: List<Int> = [];
+    for ep in expected {
+        st = substitute(st, ep, sNames, sVals, tNames, tVals);
+        out.push(st.ty);
+    };
+    st = substitute(st, expectedRet, sNames, sVals, tNames, tVals);
+    return (st, out, st.ty);
+};
+
 fn checkAgainstTraitOne(
     st: St, here: &String, tname: &String, typeName: &String,
     traitArgs: &List<Int>, traitParams: &List<String>, selfType: Int, selfRegTy: Int,
@@ -275,42 +465,72 @@ fn checkAgainstTraitOne(
     trSpec0 = traitSpecOf(&st, tname, traitArgs);
     fullImplFn = implFunctionName(typeName, &trSpec0, &fname);
     implIsGhost = HashSet::contains(&st.ghostFns, &fullImplFn);
-    if tf.isGhost && !implIsGhost {
-        return typeError3S(st, here, ": ", catSStr(fname, " must be declared ghost fn to match the trait"));
-    };
-    if !tf.isGhost && implIsGhost {
+    if !implGhostMatchesTrait(tf.isGhost, implIsGhost) {
+        if tf.isGhost {
+            return typeError3S(st, here, ": ", catSStr(fname, " must be declared ghost fn to match the trait"));
+        };
         return typeError3S(st, here, ": ", catSStr(fname, " cannot be declared ghost fn because the trait method is not ghost"));
     };
     expected = clone(fs.ptys);
     expectedRet = fs.rty;
-    let implFixedLts: List<String> = [];
-    implFixedLts = collectLifetimesInTy(&st, selfType, implFixedLts, 0);
-    for taFixed in traitArgs { implFixedLts = collectLifetimesInTy(&st, taFixed, implFixedLts, 0); };
+    let implFixed: List<String> = [];
+    dFix = collectImplFixedParams(&st, selfType, traitArgs, &trSpec0, typeName, &mut implFixed);
+    let trOwnTypes: List<String> = [];
+    let trMethodSizes: List<String> = [];
+    for ft0 in &fs.types {
+        if isTypeName(ft0) || isInterfaceParamName(ft0) { trOwnTypes.push(clone(ft0)); }
+        else { trMethodSizes.push(clone(ft0)); };
+    };
     let trMethodLts: List<String> = [];
-    for ms in &fs.sizes { if isLifetimeParamName(ms) { trMethodLts.push(clone(ms)); }; };
+    let trMethodRegs: List<String> = [];
+    for ms in &fs.sizes {
+        if isLifetimeParamName(ms) { trMethodLts.push(clone(ms)); }
+        else if isRegionParamName(ms) {
+            if !ms.eqStr("@ctx") { trMethodRegs.push(clone(ms)); };
+        } else if indexIn(&trMethodSizes, ms) < 0 { trMethodSizes.push(clone(ms)); };
+    };
     let sentLtNames: List<String> = [];
     let sentLtVals: List<Int> = [];
     let finalLtVals: List<Int> = [];
     let sentTyNames: List<String> = [];
     let sentTyVals: List<Int> = [];
     let finalTyVals: List<Int> = [];
-    if (size(&fs.types) > 0 || size(&trMethodLts) > 0) && d.sigNode >= 0 {
+    let dOwnTypes: List<String> = [];
+    let dOwnLts: List<String> = [];
+    let dOwnSizes: List<String> = [];
+    let dOwnRegs: List<String> = [];
+    if d.sigNode >= 0 {
         dSig = signatureOf(&st.nodes, d.sigNode);
         dTypes = namesText(&st.nodes, dSig.ps);
         dSizesAll = namesText(&st.nodes, dSig.ss);
-        let dMethodLts: List<String> = [];
-        for ds in &dSizesAll { if isLifetimeParamName(ds) { dMethodLts.push(clone(ds)); }; };
-        if size(&trMethodLts) > 0 {
-            let dOwnLts: List<String> = [];
-            for dl in &dMethodLts { if indexIn(&implFixedLts, dl) < 0 { dOwnLts.push(clone(dl)); }; };
+        for dt in &dTypes { if (isTypeName(dt) || isInterfaceParamName(dt)) && indexIn(&implFixed, dt) < 0 { dOwnTypes.push(clone(dt)); }; };
+        for ds in &dSizesAll {
+            if isLifetimeParamName(ds) {
+                if indexIn(&implFixed, ds) < 0 { dOwnLts.push(clone(ds)); };
+            } else if isRegionParamName(ds) {
+                if !ds.eqStr("@ctx") && indexIn(&implFixed, ds) < 0 { dOwnRegs.push(clone(ds)); };
+            } else {
+                if indexIn(&implFixed, ds) < 0 || indexIn(&trMethodSizes, ds) >= 0 { dOwnSizes.push(clone(ds)); };
+            };
+        };
+        if !implGenericArityMatches(size(&trOwnTypes), size(&dOwnTypes), size(&trMethodLts), size(&dOwnLts), size(&trMethodSizes), size(&dOwnSizes), size(&trMethodRegs), size(&dOwnRegs)) {
             if size(&dOwnLts) < size(&trMethodLts) {
                 return typeError3S(st, here, ": ", catSStr(fname, " must declare matching method lifetime parameters (not alias impl lifetimes)"));
             };
-            dMethodLts = dOwnLts;
+            if size(&dOwnLts) != size(&trMethodLts) {
+                return typeError3S(st, here, ": ", catSStr(fname, " has a different number of method lifetime parameters than the trait declares"));
+            };
+            if size(&dOwnSizes) != size(&trMethodSizes) {
+                return typeError3S(st, here, ": ", catSStr(fname, " has a different number of method size parameters than the trait declares"));
+            };
+            if size(&dOwnRegs) != size(&trMethodRegs) {
+                return typeError3S(st, here, ": ", catSStr(fname, " has a different number of method region parameters than the trait declares"));
+            };
+            return typeError3S(st, here, ": ", catSStr(fname, " has a different number of generic type parameters than the trait declares"));
         };
         if size(&trMethodLts) > 0 {
             mli = 0;
-            while mli < size(&trMethodLts) && mli < size(&dMethodLts)
+            while mli < size(&trMethodLts) && mli < size(&dOwnLts)
                 [{ affirm mli >= 0; }]
                 shrinks size(trMethodLts) - mli
             {
@@ -318,34 +538,46 @@ fn checkAgainstTraitOne(
                 sentLtNames.push(clone(sNmL));
                 st = lParam(st, sNmL);
                 sentLtVals.push(st.ty);
-                st = lParam(st, clone(get(&dMethodLts, mli)));
+                st = lParam(st, clone(get(&dOwnLts, mli)));
                 finalLtVals.push(st.ty);
                 mli = mli + 1;
             };
         };
         let mSubstNames: List<String> = [];
-        if size(&fs.types) > 0 && size(&dTypes) >= size(&fs.types) {
+        if size(&trOwnTypes) > 0 && size(&dOwnTypes) >= size(&trOwnTypes) {
             mi = 0;
-            while mi < size(&fs.types) [{ affirm mi >= 0; }] shrinks size(fs.types) - mi {
-                mSubstNames.push(clone(get(&fs.types, mi)));
-                sNmT = catStrS("$m_ty_", intText(mi));
-                sentTyNames.push(clone(sNmT));
-                dAt9 = addTyIn(&mut st, Ty { kind: TyKind::Param, name: sNmT, args: [], n: 0, flag: false, sizes: [], types: [] });
-                sentTyVals.push(st.ty);
-                dAt9 = addTyIn(&mut st, Ty { kind: TyKind::Param, name: clone(get(&dTypes, mi)), args: [], n: 0, flag: false, sizes: [], types: [] });
-                finalTyVals.push(st.ty);
+            while mi < size(&trOwnTypes) && mi < size(&dOwnTypes)
+                [{ affirm mi >= 0; }]
+                shrinks size(trOwnTypes) - mi
+            {
+                trTp = clone(get(&trOwnTypes, mi));
+                dTp = clone(get(&dOwnTypes, mi));
+                trIsIf = isInterfaceParamName(&trTp);
+                dIsIf = isInterfaceParamName(&dTp);
+                if !implTypeParamKindMatches(trIsIf, dIsIf) {
+                    return typeError3S(st, here, ": ", catSStr(fname, " has a generic parameter kind mismatch (type vs interface parameter) with the trait"));
+                };
+                mSubstNames.push(trTp);
+                if dIsIf {
+                    sBaseIf = catStrS("$m_if_", intText(mi));
+                    sentTyNames.push(catStrS("^", &sBaseIf));
+                    dIf0 = iParamIn(&mut st, sBaseIf);
+                    sentTyVals.push(st.ty);
+                    dIf1 = iParamIn(&mut st, interfaceParamBase(&dTp));
+                    finalTyVals.push(st.ty);
+                } else {
+                    sNmT = catStrS("$m_ty_", intText(mi));
+                    sentTyNames.push(clone(sNmT));
+                    dAt9 = addTyIn(&mut st, Ty { kind: TyKind::Param, name: sNmT, args: [], n: 0, flag: false, sizes: [], types: [] });
+                    sentTyVals.push(st.ty);
+                    dAt9 = addTyIn(&mut st, Ty { kind: TyKind::Param, name: dTp, args: [], n: 0, flag: false, sizes: [], types: [] });
+                    finalTyVals.push(st.ty);
+                };
                 mi = mi + 1;
             };
         };
         if size(&sentLtVals) > 0 || size(&sentTyVals) > 0 {
-            newExpectedM = [];
-            for ep in &expected {
-                st = substitute(st, ep, &trMethodLts, &sentLtVals, &mSubstNames, &sentTyVals);
-                newExpectedM.push(st.ty);
-            };
-            expected = newExpectedM;
-            st = substitute(st, expectedRet, &trMethodLts, &sentLtVals, &mSubstNames, &sentTyVals);
-            expectedRet = st.ty;
+            (st, expected, expectedRet) = substExpectedPair(st, &expected, expectedRet, &trMethodLts, &sentLtVals, &mSubstNames, &sentTyVals);
         };
     };
     implPlan = buildTraitSubstPlan(&st, traitParams, traitArgs);
@@ -358,14 +590,7 @@ fn checkAgainstTraitOne(
     st = substWithPlan(st, selfType, &implPlan, expectedRet);
     expectedRet = st.ty;
     if size(&sentLtNames) > 0 || size(&sentTyNames) > 0 {
-        finExpected = [];
-        for epf in &expected {
-            st = substitute(st, epf, &sentLtNames, &finalLtVals, &sentTyNames, &finalTyVals);
-            finExpected.push(st.ty);
-        };
-        expected = finExpected;
-        st = substitute(st, expectedRet, &sentLtNames, &finalLtVals, &sentTyNames, &finalTyVals);
-        expectedRet = st.ty;
+        (st, expected, expectedRet) = substExpectedPair(st, &expected, expectedRet, &sentLtNames, &finalLtVals, &sentTyNames, &finalTyVals);
     };
     actual = [];
     i = 0;
@@ -407,16 +632,7 @@ fn checkAgainstTraitOne(
         st = fnTy(st, expected, expectedRet);
         return typeError(st, catStrings(cat3S(catStrings(catSStr(catStrings(catSStr(here, ": "), fname), " is "), render(st, actualTy)), ", but ", tname), catStrS(" declares ", render(st, st.ty))));
     };
-    let dTypesForEff: List<String> = [];
-    let dMethodLtsForEff: List<String> = [];
-    if d.sigNode >= 0 {
-        dSigEff = signatureOf(&st.nodes, d.sigNode);
-        dTypesForEff = namesText(&st.nodes, dSigEff.ps);
-        for dsE in namesText(&st.nodes, dSigEff.ss) {
-            if isLifetimeParamName(&dsE) && indexIn(&implFixedLts, &dsE) < 0 { dMethodLtsForEff.push(clone(dsE)); };
-        };
-    };
-    return checkTraitEffects(st, here, &fname, &fullImplFn, &fs, d, selfType, traitParams, traitArgs, &trMethodLts, &dMethodLtsForEff, &dTypesForEff);
+    return checkTraitEffects(st, here, &fname, &fullImplFn, &fs, d, selfType, traitParams, traitArgs, &trMethodLts, &dOwnLts, &dOwnTypes);
 };
 fn checkAgainstTrait(st: St, tname: &String, typeName: &String, traitArgs: &List<Int>, traitParams: &List<String>, required: &List<Int>, defined: &List<Defined>, selfName: &String, selfType: Int) -> St ~ {
     here = cat3S(catStrS("impl ", tname), " for ", typeName);

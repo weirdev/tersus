@@ -20,19 +20,20 @@ import data::codec::codec {
 };
 import data::intrinsics::intrinsics { AstPrim };
 
-import elaborate::builtins { substitute };
 import elaborate::calls { assignVar, bodyFunction, popScope, pushScope, teHead };
 import elaborate::check { checkFunction, checkStatements, fnSigOf, fnTypeOf };
 import elaborate::common::common { TyKind };
 import elaborate::core { ensureInstance, holdsGhost, mayHoldRef };
 import elaborate::dynbase {
     dynBoxInterfaceArg,
+    dynEmitCheckedHelperFn,
     dynFindUnboundSelfAssoc,
     dynIsSelfTy,
     dynLastDoubleColon,
     dynMethodMayDiverge,
     dynReadOnlyDirectSuperNames,
     dynRefMutInterfaceArg,
+    dynSubstNormAssoc,
     dynSubstituteSelfAssocs,
     dynTakePrefix,
     dynTyHasUnresolvedParam,
@@ -147,7 +148,46 @@ import elaborate::state {
     typeErrorStrS,
     typeErrorSStr
 };
-import elaborate::traits { checkTypeImplementsInterface, implFunctionName, traitFnOf };
+import elaborate::traits {
+    checkTypeImplementsInterface,
+    implFunctionName,
+    substTraitArgs,
+    traitFnOf
+};
+
+// Total dispatch-admission predicate for DynBox / DynRefMut calls (proved, 0 assumptions).
+fn dynDispatchOutcomeReady(found: Bool, ambiguous: Bool, available: Bool, slotIsMut: Bool, receiverIsSharedRef: Bool) -> Bool
+    [{}]
+    [{
+        affirm !found => !return;
+        affirm ambiguous => !return;
+        affirm !available => !return;
+        affirm slotIsMut => (receiverIsSharedRef => !return);
+    }]
+{
+    if !found { return false; };
+    if ambiguous { return false; };
+    if !available { return false; };
+    if slotIsMut {
+        if receiverIsSharedRef { return false; };
+        return true;
+    };
+    return true;
+};
+
+ghost fn lemmaAmbiguousDynDispatchRejected(av: Bool, sm: Bool, rs: Bool) -> Bool
+    [{}]
+    [{ affirm !dynDispatchOutcomeReady(true, true, av, sm, rs); }]
+{
+    return true;
+};
+
+ghost fn lemmaMutSlotOnSharedRefRejected(found: Bool, amb: Bool, av: Bool) -> Bool
+    [{}]
+    [{ affirm !dynDispatchOutcomeReady(found, amb, av, true, true); }]
+{
+    return true;
+};
 
 // The parameters that a seed site's declared types may still name from their own, uninstantiated declaration:
 // type, size, region (@a), interface (^I), and lifetime ('a) binders; with ownLifetimes, every lifetime that is not
@@ -238,9 +278,9 @@ fn dynVariantNameMentionsBinder(name: &String, b: &DynSeedBinders) -> Bool ~ {
     return false;
 };
 
-fn dynTyMentionsBinder(st: &St, t0: Int, b: &DynSeedBinders, depth: Int) -> Bool ~ {
-    if depth <= 0 { return true; };
-    xo = tyRef(st, resolve(st, t0));
+fn dynTyMentionsBinder(st: &St, t0: Int, b: &DynSeedBinders) -> Bool ~ {
+    r = resolve(st, t0);
+    xo = tyRef(st, r);
     if !(xo is Option::Some) { return false; };
     x = (xo as Option::Some).value;
     if (*x).kind = TyKind::LifetimeParam && dynLifetimeIsBinder(b, &(*x).name) { return true; };
@@ -250,12 +290,12 @@ fn dynTyMentionsBinder(st: &St, t0: Int, b: &DynSeedBinders, depth: Int) -> Bool
         cIdx = st.ctors.lookupIndex(&(*x).name);
         ownerTy = if cIdx >= 0 { (*st.ctors.valueRefAt(cIdx)).ownerTy } else { 0 - 1 };
         if ownerTy >= 0 {
-            if dynTyMentionsBinder(st, ownerTy, b, depth - 1) { return true; };
+            if dynTyMentionsBinder(st, ownerTy, b) { return true; };
         } else if dynVariantNameMentionsBinder(&(*x).name, b) {
             return true;
         };
     };
-    for a in &(*x).args { if dynTyMentionsBinder(st, a, b, depth - 1) { return true; }; };
+    for a in &(*x).args { if dynTyMentionsBinder(st, a, b) { return true; }; };
     return false;
 };
 
@@ -264,7 +304,7 @@ fn dynTyMentionsBinder(st: &St, t0: Int, b: &DynSeedBinders, depth: Int) -> Bool
 fn dynSeedInterface(st: &St, declared: Int, b: &DynSeedBinders) -> Int ~ {
     ifc = if isDynRefMutTy(st, declared) { dynRefMutInterfaceArg(st, declared) } else { dynRefInterfaceArg(st, declared) };
     if ifc < 0 || kindOf(st, ifc) != TyKind::IfaceTrait { return 0 - 1; };
-    if (b.ownLifetimes || size(&b.names) > 0) && dynTyMentionsBinder(st, ifc, b, 32) { return 0 - 1; };
+    if (b.ownLifetimes || size(&b.names) > 0) && dynTyMentionsBinder(st, ifc, b) { return 0 - 1; };
     return ifc;
 };
 
@@ -295,8 +335,7 @@ fn dynEmitDissolveStmt(st: &mut St, varNm: String) -> Int writes(st) ~ {
 
 // Recursively verify every region parameter inside `t0` is System (pinning fresh RVar kind=33 to System,
 // rejecting RParam=31, RLocal=32, RKind=34).
-fn dynEnsureSystemRegions(st: St, t0: Int, seen: &mut HashSet<String>, depth: Int) -> (St, Bool) ~ {
-    if depth <= 0 { return (st, false); };
+fn dynEnsureSystemRegions(st: St, t0: Int, seen: &mut HashSet<String>) -> (St, Bool) ~ {
     r = resolve(&st, t0);
     x = tyAt(&st, r);
     if x.kind = TyKind::RegionSystem { return (st, true); };
@@ -308,7 +347,7 @@ fn dynEnsureSystemRegions(st: St, t0: Int, seen: &mut HashSet<String>, depth: In
     };
     if x.kind = TyKind::RegionParam || x.kind = TyKind::RegionLocal || x.kind = TyKind::RegionKind { return (st, false); };
     for a in &x.args {
-        (st, okA) = dynEnsureSystemRegions(st, a, seen, depth -| 1);
+        (st, okA) = dynEnsureSystemRegions(st, a, seen);
         if !okA { return (st, false); };
     };
     if x.kind = TyKind::Named {
@@ -323,7 +362,7 @@ fn dynEnsureSystemRegions(st: St, t0: Int, seen: &mut HashSet<String>, depth: In
                 if cIdx >= 0 {
                     fts = clone((*st.ctors.valueRefAt(cIdx)).types);
                     for ft in &fts {
-                        (st, okF) = dynEnsureSystemRegions(st, ft, seen, depth -| 1);
+                        (st, okF) = dynEnsureSystemRegions(st, ft, seen);
                         if !okF { return (st, false); };
                     };
                 };
@@ -338,7 +377,7 @@ fn dynEnsureSystemRegions(st: St, t0: Int, seen: &mut HashSet<String>, depth: In
 fn dynCheckOwnedPayload(st: St, context: &String, innerT: Int) -> St ~ {
     r = resolve(&st, innerT);
     let seenPar: HashSet<String> = HashSet::new();
-    if dynTyHasUnresolvedParam(&st, r, &mut seenPar, 32) {
+    if dynTyHasUnresolvedParam(&st, r, &mut seenPar) {
         return typeError(st, cat3S(context, " on a generic or unresolved type/size parameter is not yet supported, got ", render(&st, r)));
     };
     st = mayHoldRef(st, r);
@@ -347,7 +386,7 @@ fn dynCheckOwnedPayload(st: St, context: &String, innerT: Int) -> St ~ {
         return typeError(st, cat3S(context, " requires a deeply NoRef payload (cannot hold borrowed references), got ", render(&st, r)));
     };
     let seenReg: HashSet<String> = HashSet::new();
-    (st, sysOk) = dynEnsureSystemRegions(st, r, &mut seenReg, 32);
+    (st, sysOk) = dynEnsureSystemRegions(st, r, &mut seenReg);
     if !sysOk {
         return typeError(st, cat3S(context, " requires System-only ownership (non-System allocator regions are not yet supported), got ", render(&st, r)));
     };
@@ -401,7 +440,7 @@ fn dynEnsureBoxFromHelper(st: St, innerT: Int, ifaceTy: Int, dbProv: &String, vt
     st.fns.insert(clone(nm), st.ty);
 
     let vtMemo: HashMap<String, Int> = HashMap::new();
-    (st, srNode) = dynBuildVTableNode(st, innerT, ifaceTy, vtProv, 16, &mut vtMemo, true);
+    (st, srNode) = dynBuildVTableNode(st, innerT, ifaceTy, vtProv, &mut vtMemo, true);
     if st.status != 0 { return (st, String::new()); };
 
     let stmts: List<Int> = [];
@@ -477,26 +516,7 @@ fn dynEnsureBoxFromHelper(st: St, innerT: Int, ifaceTy: Int, dbProv: &String, vt
     dEv = emitValidations(&mut st, &wtBoxOutL);
     outsN = st.nid;
 
-    outerOuts = clone(st.outs);
-    outerTe = clone(st.te);
-    outerTes = clone(st.tes);
-    outerCurrent = clone(st.current);
-    outerNames = clone(st.names);
-    outerScopes = clone(st.scopes);
-    outerDefChecking = st.defChecking;
-    outerInDyn = st.inDynInternal;
-    st.defChecking = false;
-    st.inDynInternal = true;
-
-    st = checkFunction(st, &nm, clone(fs), insN, outsN, termNode, bodyNode);
-    if st.status != 0 {
-        st.outs = outerOuts; st.te = outerTe; st.tes = outerTes; st.current = outerCurrent; st.names = outerNames; st.scopes = outerScopes; st.defChecking = outerDefChecking; st.inDynInternal = outerInDyn;
-        return (st, String::new());
-    };
-    parts = clone(st.outs);
-    bodyTypes = clone(st.te.types);
-    st = emitSyncSpecializedDecl(st, &nm, &fs, &parts, &bodyTypes);
-    st.outs = outerOuts; st.te = outerTe; st.tes = outerTes; st.current = outerCurrent; st.names = outerNames; st.scopes = outerScopes; st.defChecking = outerDefChecking; st.inDynInternal = outerInDyn;
+    st = dynEmitCheckedHelperFn(st, &nm, &fs, insN, outsN, termNode, bodyNode, 1);
     if st.status != 0 { return (st, String::new()); };
     return (st, nm);
 };
@@ -995,26 +1015,7 @@ fn dynEnsureBoxFromImpl(st: St, subDynTy: Int, supDynTy: Int, forInto: Bool) -> 
     dEv = emitValidations(&mut st, &wtUpBoxL);
     outsN = st.nid;
 
-    outerOuts = clone(st.outs);
-    outerTe = clone(st.te);
-    outerTes = clone(st.tes);
-    outerCurrent = clone(st.current);
-    outerNames = clone(st.names);
-    outerScopes = clone(st.scopes);
-    outerDefChecking = st.defChecking;
-    outerInDyn = st.inDynInternal;
-    st.defChecking = false;
-    st.inDynInternal = true;
-
-    st = checkFunction(st, &implFn, clone(fsConcrete), insN, outsN, termNode, bodyNode);
-    if st.status != 0 {
-        st.outs = outerOuts; st.te = outerTe; st.tes = outerTes; st.current = outerCurrent; st.names = outerNames; st.scopes = outerScopes; st.defChecking = outerDefChecking; st.inDynInternal = outerInDyn;
-        return (st, false, String::new());
-    };
-    parts = clone(st.outs);
-    bodyTypes = clone(st.te.types);
-    st = emitSyncSpecializedDecl(st, &implFn, &fsConcrete, &parts, &bodyTypes);
-    st.outs = outerOuts; st.te = outerTe; st.tes = outerTes; st.current = outerCurrent; st.names = outerNames; st.scopes = outerScopes; st.defChecking = outerDefChecking; st.inDynInternal = outerInDyn;
+    st = dynEmitCheckedHelperFn(st, &implFn, &fsConcrete, insN, outsN, termNode, bodyNode, 1);
     if st.status != 0 { return (st, false, String::new()); };
     return (st, true, traitSpec);
 };
@@ -1035,14 +1036,17 @@ fn inferDynMutOrBoxMethodCall(st: St, isBox: Bool, receiver: TE, receiverKind: T
 
     (st, mres) = dynFindMethodPath(st, ifaceTy, method);
     if st.status != 0 { return st; };
-    if !mres.found {
-        return typeError(st, cat3S(catStrS("no method named ", clone(*method)), " on ", render(&st, receiverTy)));
-    };
     slot = mres.slot;
-    if !slot.available {
-        return typeError(st, clone(slot.reason));
-    };
-    if slot.isMut && receiverKind = TyKind::Ref {
+    if !dynDispatchOutcomeReady(mres.found, mres.ambiguous, slot.available, slot.isMut, receiverKind = TyKind::Ref) {
+        if !mres.found {
+            return typeError(st, cat3S(catStrS("no method named ", clone(*method)), " on ", render(&st, receiverTy)));
+        };
+        if mres.ambiguous {
+            return typeError(st, mres.ambigMsg);
+        };
+        if !slot.available {
+            return typeError(st, clone(slot.reason));
+        };
         return typeErrorSStr(st, catStrS("mutable method ", clone(*method)), if isBox { " requires receiver '&mut Self' and cannot be called through shared &DynBox" } else { " requires '&mut Self' and cannot be called through shared &DynRefMut" });
     };
     if slot.isMut {
@@ -1323,11 +1327,7 @@ fn dynParseNonNegInt(s: &String) -> Int ~ {
     return acc;
 };
 
-fn dynParseTargetTyDepth(st: St, rawName: &String, depth: Int) -> (St, Int) ~ {
-    if depth <= 0 {
-        st = typeErrorStrS(st, "dynamic is/as target type nested too deeply: ", rawName);
-        return (st, 0 - 1);
-    };
+fn dynParseTargetTy(st: St, rawName: &String) -> (St, Int) ~ {
     nm = dynTrimStr(rawName);
     if nm.eqStr("Int") || nm.eqStr("I64") { dTy = simpleTyIn(&mut st, TyKind::Int); return (st, st.ty); };
     if nm.eqStr("Byte") || nm.eqStr("U8") { dTy = simpleTyIn(&mut st, TyKind::Byte); return (st, st.ty); };
@@ -1399,7 +1399,7 @@ fn dynParseTargetTyDepth(st: St, rawName: &String, depth: Int) -> (St, Int) ~ {
                 dTy = sizeConstIn(&mut st, szV);
                 parsedArgs.push(st.ty);
             } else {
-                (st, subT) = dynParseTargetTyDepth(st, aStr, depth -| 1);
+                (st, subT) = dynParseTargetTy(st, aStr);
                 if st.status != 0 { return (st, 0 - 1); };
                 parsedArgs.push(subT);
             };
@@ -1435,7 +1435,7 @@ fn dynParseTargetTyDepth(st: St, rawName: &String, depth: Int) -> (St, Int) ~ {
 };
 
 fn dynResolveAndCheckCastTarget(st: St, opCtx: &String, ifaceTy: Int, targetName: &String) -> (St, Int, Int) ~ {
-    (st, targetTy) = dynParseTargetTyDepth(st, targetName, 16);
+    (st, targetTy) = dynParseTargetTy(st, targetName);
     if st.status != 0 { return (st, 0 - 1, 0); };
     dTy = normalizeTyIn(&mut st, targetTy);
     targetTy = resolve(&st, st.ty);
@@ -1603,26 +1603,7 @@ fn dynEnsureBoxIntoHelper(st: St, targetTy: Int, ifaceTy: Int, dbProv: &String, 
     dOut = emitIn(&mut st, AstNode::Validations { value: AstValidations::End });
     outsN = st.nid;
 
-    outerOuts = clone(st.outs);
-    outerTe = clone(st.te);
-    outerTes = clone(st.tes);
-    outerCurrent = clone(st.current);
-    outerNames = clone(st.names);
-    outerScopes = clone(st.scopes);
-    outerDefChecking = st.defChecking;
-    outerInDyn = st.inDynInternal;
-    st.defChecking = false;
-    st.inDynInternal = true;
-
-    st = checkFunction(st, &nm, clone(fs), insN, outsN, termNode, bodyNode);
-    if st.status != 0 {
-        st.outs = outerOuts; st.te = outerTe; st.tes = outerTes; st.current = outerCurrent; st.names = outerNames; st.scopes = outerScopes; st.defChecking = outerDefChecking; st.inDynInternal = outerInDyn;
-        return (st, String::new());
-    };
-    parts = clone(st.outs);
-    bodyTypes = clone(st.te.types);
-    st = emitSyncSpecializedDecl(st, &nm, &fs, &parts, &bodyTypes);
-    st.outs = outerOuts; st.te = outerTe; st.tes = outerTes; st.current = outerCurrent; st.names = outerNames; st.scopes = outerScopes; st.defChecking = outerDefChecking; st.inDynInternal = outerInDyn;
+    st = dynEmitCheckedHelperFn(st, &nm, &fs, insN, outsN, termNode, bodyNode, 1);
     if st.status != 0 { return (st, String::new()); };
     return (st, nm);
 };
@@ -1685,7 +1666,7 @@ fn inferDynIs(st: St, argTE: TE, targetName: &String) -> St ~ {
     };
 
     let memoOwn: HashMap<String, Int> = HashMap::new();
-    (st, vtOwnNode) = dynBuildVTableNode(st, targetTy, ifaceTy, &vtProv, 16, &mut memoOwn, true);
+    (st, vtOwnNode) = dynBuildVTableNode(st, targetTy, ifaceTy, &vtProv, &mut memoOwn, true);
     if st.status != 0 { return st; };
 
     let synthStmts: List<Int> = [];
@@ -1715,7 +1696,7 @@ fn inferDynIs(st: St, argTE: TE, targetName: &String) -> St ~ {
         tailNode = st.nid;
     } else {
         let memoRef: HashMap<String, Int> = HashMap::new();
-        (st, vtRefNode) = dynBuildVTableNode(st, targetTy, ifaceTy, &vtProv, 16, &mut memoRef, false);
+        (st, vtRefNode) = dynBuildVTableNode(st, targetTy, ifaceTy, &vtProv, &mut memoRef, false);
         if st.status != 0 { return st; };
         vRef = catStrS("$dyn_isvr_", &uid);
         dEm = dynEmitAssignStmt(&mut st, clone(vRef), vtRefNode);
@@ -2187,7 +2168,7 @@ fn tryDynRefMutBorrow(st: St, e: Int, cOk: Bool, cHead: Int, cArgs: &List<Int>, 
         return st;
     };
     let seenMutPar: HashSet<String> = HashSet::new();
-    if dynTyHasUnresolvedParam(&st, innerT, &mut seenMutPar, 32) {
+    if dynTyHasUnresolvedParam(&st, innerT, &mut seenMutPar) {
         st = typeErrorStr(st, "DynRefMut::borrow on a generic or unresolved type parameter is not yet supported");
         st.ok = true;
         return st;
@@ -2209,7 +2190,7 @@ fn tryDynRefMutBorrow(st: St, e: Int, cOk: Bool, cHead: Int, cArgs: &List<Int>, 
     };
 
     let vtMemo: HashMap<String, Int> = HashMap::new();
-    (st, srNode) = dynBuildVTableNode(st, innerT, ifaceTy, &vtProv, 16, &mut vtMemo, false);
+    (st, srNode) = dynBuildVTableNode(st, innerT, ifaceTy, &vtProv, &mut vtMemo, false);
     if st.status != 0 { st.ok = true; return st; };
     return dynEmitMutBorrowBlock(st, srcTe, srcRefTy, ifaceTy, &dmProv, srNode);
 };
@@ -2397,28 +2378,12 @@ fn tryProofDynQuery(st: St, fnName: &String, argTys: &List<Int>, argNodes: &List
                                         p0q = resolve(&st, get(&fs.ptys, 0));
                                         p0qx = tyAt(&st, p0q);
                                         if dynIsScopedSharedRef(&st, p0q) && size(&p0qx.args) > 0 && dynIsSelfTy(&st, get(&p0qx.args, 0)) {
-                                            let noSNq: List<String> = [];
-                                            let noSVq: List<Int> = [];
-                                            rtQ = fs.rty;
-                                            if size(&trParams) > 0 && size(&trParams) = size(&trArgTys) {
-                                                st = substitute(st, rtQ, &noSNq, &noSVq, &trParams, &trArgTys);
-                                                rtQ = st.ty;
-                                            };
-                                            st = dynSubstituteSelfAssocs(st, rtQ, &eqNs, &eqTs, 32);
-                                            rtQ = st.ty;
-                                            if st.hasProjections { dTy = normalizeTyIn(&mut st, rtQ); if st.status = 0 { rtQ = st.ty; } else { st.status = 0; st.msg = String::new(); }; };
-                                            badQ = size(dynFindUnboundSelfAssoc(&st, rtQ, 32).bytes) > 0 || dynTyMentionsSelf(&st, rtQ, 32);
+                                            (st, rtQ) = dynSubstNormAssoc(st, &trParams, &trArgTys, &eqNs, &eqTs, fs.rty);
+                                            badQ = size(dynFindUnboundSelfAssoc(&st, rtQ).bytes) > 0 || dynTyMentionsSelf(&st, rtQ);
                                             let curExtraTys: List<Int> = [];
                                             for pi in 1..size(&fs.ptys) {
-                                                ptQ = get(&fs.ptys, pi);
-                                                if size(&trParams) > 0 && size(&trParams) = size(&trArgTys) {
-                                                    st = substitute(st, ptQ, &noSNq, &noSVq, &trParams, &trArgTys);
-                                                    ptQ = st.ty;
-                                                };
-                                                st = dynSubstituteSelfAssocs(st, ptQ, &eqNs, &eqTs, 32);
-                                                ptQ = st.ty;
-                                                if st.hasProjections { dTy = normalizeTyIn(&mut st, ptQ); if st.status = 0 { ptQ = st.ty; } else { st.status = 0; st.msg = String::new(); }; };
-                                                if size(dynFindUnboundSelfAssoc(&st, ptQ, 32).bytes) > 0 || dynTyMentionsSelf(&st, ptQ, 32) { badQ = true; };
+                                                (st, ptQ) = dynSubstNormAssoc(st, &trParams, &trArgTys, &eqNs, &eqTs, get(&fs.ptys, pi));
+                                                if size(dynFindUnboundSelfAssoc(&st, ptQ).bytes) > 0 || dynTyMentionsSelf(&st, ptQ) { badQ = true; };
                                                 curExtraTys.push(ptQ);
                                             };
                                             if !badQ {

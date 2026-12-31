@@ -23,6 +23,8 @@ import elaborate::dynbase {
     DynSlot,
     dynCollectSlots,
     dynDirectSuperIfaces,
+    dynEmitCheckedHelperFn,
+    dynMethodMayDiverge,
     dynRefMutInterfaceArg,
     dynTakePrefix,
     dynTyHasUnresolvedParam,
@@ -64,6 +66,7 @@ import elaborate::state {
     isSize,
     joinWith,
     kindOf,
+    lifetimeOutlives,
     nth,
     protocolIs,
     protocolName,
@@ -94,9 +97,38 @@ import elaborate::traits {
     checkTypeImplementsInterface,
     implFunctionName,
     lookupInheritedDefault,
+    namedFnRecord,
     secondTextOr,
     traitArgumentsMatching,
     traitOwner
+};
+
+// Total lifetime-variance soundness predicate for DynRef/DynRefMut upcast bounds (proved, 0 assumptions).
+fn dynUpcastLifetimeAdmissible(subIsVar: Bool, supIsVar: Bool, subOutlivesSup: Bool) -> Bool
+    [{}]
+    [{
+        affirm subOutlivesSup => return;
+        affirm !subIsVar => (!supIsVar => (!subOutlivesSup => !return));
+    }]
+{
+    if subOutlivesSup { return true; };
+    if subIsVar { return true; };
+    if supIsVar { return true; };
+    return false;
+};
+
+ghost fn lemmaDynUpcastRejectsNonOutlivingLifetime() -> Bool
+    [{}]
+    [{ affirm !dynUpcastLifetimeAdmissible(false, false, false); }]
+{
+    return true;
+};
+
+ghost fn lemmaDynUpcastAllowsOutlivingLifetime(subIsVar: Bool, supIsVar: Bool) -> Bool
+    [{}]
+    [{ affirm dynUpcastLifetimeAdmissible(subIsVar, supIsVar, true); }]
+{
+    return true;
 };
 
 fn isDynRefTy(st: &St, t0: Int) -> Bool ~ {
@@ -204,8 +236,31 @@ fn dynEmitTupleIndex(st: &mut St, targetNode: Int, idx: Int) -> Int writes(st) ~
 // Fast path: uses the concrete impl function directly when it is already monomorphic in `st.fns`.
 // General path (default trait methods, generic struct/enum impls, blanket impls, parameterized traits):
 // synthesizes & validates a 1-line monomorphic wrapper function delegating via `callResolved`.
+@noinline
+fn dynImplMethodMayDiverge(st: &St, implFn: &String) -> Bool ~ {
+    tmIdx = st.templates.lookupIndex(implFn);
+    if tmIdx >= 0 {
+        return dynMethodMayDiverge(st, (*st.templates.valueRefAt(tmIdx)).term);
+    };
+    daIdx = st.declAttrs.lookupIndex(implFn);
+    if daIdx >= 0 {
+        for da in *st.declAttrs.valueRefAt(daIdx) {
+            if da.name.eqStr("$mayDiverge") { return true; };
+        };
+    };
+    rec = namedFnRecord(st, implFn);
+    if rec.ok {
+        return dynMethodMayDiverge(st, rec.term);
+    };
+    return false;
+};
+
 fn dynEnsureSlotFn(st: St, concreteSelfTy: Int, ifaceTy: Int, ownerName: &String, traitSpec: &String, slot: &DynSlot) -> (St, String) ~ {
     implFn = implFunctionName(ownerName, traitSpec, &slot.name);
+    if dynImplMethodMayDiverge(&st, &implFn) {
+        st = typeErrorSStr(st, catStrS("diverging (~) impl method ", &implFn), " cannot be erased into a dynamic vtable slot");
+        return (st, String::new());
+    };
     fnIdxI = st.fns.lookupIndex(&implFn);
     if fnIdxI >= 0 && !HashMap::contains(&st.templates, &implFn) {
         ft = resolve(&st, *st.fns.valueRefAt(fnIdxI));
@@ -332,33 +387,13 @@ fn dynEnsureSlotFn(st: St, concreteSelfTy: Int, ifaceTy: Int, ownerName: &String
         outsN = st.nid;
     };
 
-    outerOuts = clone(st.outs);
-    outerTe = clone(st.te);
-    outerTes = clone(st.tes);
-    outerCurrent = clone(st.current);
-    outerNames = clone(st.names);
-    outerScopes = clone(st.scopes);
-    outerDefChecking = st.defChecking;
-    outerInDyn = st.inDynInternal;
-    st.defChecking = false;
-    st.inDynInternal = false;
-
-    st = checkFunction(st, &thunkName, clone(fsConcrete), insN, outsN, termNode, bodyNode);
-    if st.status != 0 {
-        st.outs = outerOuts; st.te = outerTe; st.tes = outerTes; st.current = outerCurrent; st.names = outerNames; st.scopes = outerScopes; st.defChecking = outerDefChecking; st.inDynInternal = outerInDyn;
-        return (st, String::new());
-    };
-    parts = clone(st.outs);
-    bodyTypes = clone(st.te.types);
-    st = emitSyncSpecializedDecl(st, &thunkName, &fsConcrete, &parts, &bodyTypes);
-    st.outs = outerOuts; st.te = outerTe; st.tes = outerTes; st.current = outerCurrent; st.names = outerNames; st.scopes = outerScopes; st.defChecking = outerDefChecking; st.inDynInternal = outerInDyn;
+    st = dynEmitCheckedHelperFn(st, &thunkName, &fsConcrete, insN, outsN, termNode, bodyNode, 0);
     if st.status != 0 { return (st, String::new()); };
     return (st, thunkName);
 };
 
-fn dynCanonicalTypeNameDepth(st: &St, t: Int, depth: Int) -> String ~ {
+fn dynCanonicalTypeName(st: &St, t: Int) -> String ~ {
     r = resolve(st, t);
-    if depth <= 0 { return typeNameText(st, r, true); };
     x = tyAt(st, r);
     if x.kind = TyKind::Named {
         if size(&x.args) = 0 { return clone(x.name); };
@@ -373,16 +408,13 @@ fn dynCanonicalTypeNameDepth(st: &St, t: Int, depth: Int) -> String ~ {
             } else if isInterface(st, a) {
                 parts.push(interfaceInstanceTextWith(st, a, true, true));
             } else {
-                parts.push(dynCanonicalTypeNameDepth(st, a, depth -| 1));
+                parts.push(dynCanonicalTypeName(st, a));
             };
         };
         if size(&parts) = 0 { return clone(x.name); };
         return catSStr(cat3S(x.name, "<", joinWith(&parts, ", ")), ">");
     };
     return typeNameText(st, r, true);
-};
-fn dynCanonicalTypeName(st: &St, t: Int) -> String ~ {
-    return dynCanonicalTypeNameDepth(st, t, 32);
 };
 
 // Synthesize canonical `$dyn_noop_drop$<T>(p: Addr<Byte>) -> Int { return 0; }` once per concrete `T`
@@ -427,23 +459,7 @@ fn dynEnsureNoopDropFn(st: St, concreteSelfTy: Int) -> (St, String) ~ {
     insN = st.nid;
     dOut = emitIn(&mut st, AstNode::Validations { value: AstValidations::End });
     outsN = st.nid;
-    outerOuts = clone(st.outs);
-    outerTe = clone(st.te);
-    outerTes = clone(st.tes);
-    outerCurrent = clone(st.current);
-    outerNames = clone(st.names);
-    outerScopes = clone(st.scopes);
-    outerDefChecking = st.defChecking;
-    st.defChecking = false;
-    st = checkFunction(st, &nm, clone(fs), insN, outsN, termNode, bodyNode);
-    if st.status != 0 {
-        st.outs = outerOuts; st.te = outerTe; st.tes = outerTes; st.current = outerCurrent; st.names = outerNames; st.scopes = outerScopes; st.defChecking = outerDefChecking;
-        return (st, String::new());
-    };
-    parts = clone(st.outs);
-    bodyTypes = clone(st.te.types);
-    st = emitSyncSpecializedDecl(st, &nm, &fs, &parts, &bodyTypes);
-    st.outs = outerOuts; st.te = outerTe; st.tes = outerTes; st.current = outerCurrent; st.names = outerNames; st.scopes = outerScopes; st.defChecking = outerDefChecking;
+    st = dynEmitCheckedHelperFn(st, &nm, &fs, insN, outsN, termNode, bodyNode, 0 - 1);
     if st.status != 0 { return (st, String::new()); };
     return (st, nm);
 };
@@ -708,38 +724,22 @@ fn dynEnsureDropFn(st: St, concreteSelfTy: Int) -> (St, String) ~ {
     dNoTerm = emitIn(&mut st, AstNode::OptTermination { value: AstOptTermination::NoTermination });
     termNode = st.nid;
 
-    outerOuts = clone(st.outs);
-    outerTe = clone(st.te);
-    outerTes = clone(st.tes);
-    outerCurrent = clone(st.current);
-    outerNames = clone(st.names);
-    outerScopes = clone(st.scopes);
-    outerDefChecking = st.defChecking;
-    st.defChecking = false;
-    st = checkFunction(st, &nm, clone(fs), insN, outsN, termNode, bodyNode);
-    if st.status != 0 {
-        st.outs = outerOuts; st.te = outerTe; st.tes = outerTes; st.current = outerCurrent; st.names = outerNames; st.scopes = outerScopes; st.defChecking = outerDefChecking;
-        return (st, String::new());
-    };
-    parts = clone(st.outs);
-    bodyTypes = clone(st.te.types);
-    st = emitSyncSpecializedDecl(st, &nm, &fs, &parts, &bodyTypes);
-    st.outs = outerOuts; st.te = outerTe; st.tes = outerTes; st.current = outerCurrent; st.names = outerNames; st.scopes = outerScopes; st.defChecking = outerDefChecking;
+    st = dynEmitCheckedHelperFn(st, &nm, &fs, insN, outsN, termNode, bodyNode, 0 - 1);
     if st.status != 0 { return (st, String::new()); };
     return (st, nm);
 };
 
 // Recursively build `intrinsic::staticRef(VTable<ifaceTy> { drop_fn: ..., super_0: ..., slot_m: dynSharedSlot(...) })` for `innerT`,
 // memoizing shared diamond ancestors by canonical interface name + owned mode.
-fn dynBuildVTableNode(st: St, innerT: Int, ifaceTy: Int, vtProv: &String, depth: Int, memo: &mut HashMap<String, Int>, forOwned: Bool) -> (St, Int) ~ {
-    if depth <= 0 {
-        st = typeErrorStr(st, "supertrait hierarchy too deep for dynamic vtable synthesis");
-        return (st, 0 - 1);
-    };
+fn dynBuildVTableNodeSeen(st: St, innerT: Int, ifaceTy: Int, vtProv: &String, active: &mut HashSet<String>, memo: &mut HashMap<String, Int>, forOwned: Bool) -> (St, Int) ~ {
     ir = resolve(&st, ifaceTy);
     memoKey = catSStr(instanceName(&st, ir), if forOwned { "#own" } else { "#ref" });
     mIdx = memo.lookupIndex(&memoKey);
     if mIdx >= 0 { return (st, *memo.valueRefAt(mIdx)); };
+    if !(*active).insertBorrowed(&memoKey) {
+        st = typeErrorStr(st, "cyclic supertrait hierarchy in dynamic vtable synthesis");
+        return (st, 0 - 1);
+    };
     ix = tyAt(&st, ir);
     trName = clone(ix.name);
     trArgs = dynTakePrefix(&ix.args, ix.n);
@@ -787,7 +787,7 @@ fn dynBuildVTableNode(st: St, innerT: Int, ifaceTy: Int, vtProv: &String, depth:
     if st.status != 0 { return (st, 0 - 1); };
     for si in 0..size(&supIfaces) {
         supIf = get(&supIfaces, si);
-        (st, supSrNode) = dynBuildVTableNode(st, innerT, supIf, vtProv, depth -| 1, memo, forOwned);
+        (st, supSrNode) = dynBuildVTableNodeSeen(st, innerT, supIf, vtProv, active, memo, forOwned);
         if st.status != 0 { return (st, 0 - 1); };
         vtFieldNames.push(catStrS("super_", intText(si)));
         vtFieldExprs.push(supSrNode);
@@ -817,8 +817,14 @@ fn dynBuildVTableNode(st: St, innerT: Int, ifaceTy: Int, vtProv: &String, depth:
     vtLitNode = st.nid;
     srArgs = [vtLitNode];
     dEm = emitPrimCall(&mut st, AstPrim::StaticRef, &srArgs);
+    (*active).remove(&memoKey);
     memo.insert(memoKey, st.nid);
     return (st, st.nid);
+};
+
+fn dynBuildVTableNode(st: St, innerT: Int, ifaceTy: Int, vtProv: &String, memo: &mut HashMap<String, Int>, forOwned: Bool) -> (St, Int) ~ {
+    let active: HashSet<String> = HashSet::new();
+    return dynBuildVTableNodeSeen(st, innerT, ifaceTy, vtProv, &mut active, memo, forOwned);
 };
 
 // Emit the DynRef::borrow block reusing the already-inferred `srcTe` (ZERO double-elaboration,
@@ -1005,7 +1011,7 @@ fn tryDynRefBorrow(st: St, e: Int, cOk: Bool, cHead: Int, cArgs: &List<Int>, exp
         return st;
     };
     let seenRefPar: HashSet<String> = HashSet::new();
-    if dynTyHasUnresolvedParam(&st, innerT, &mut seenRefPar, 32) {
+    if dynTyHasUnresolvedParam(&st, innerT, &mut seenRefPar) {
         st = typeErrorStr(st, "DynRef::borrow on a generic or unresolved type parameter is not yet supported");
         st.ok = true;
         return st;
@@ -1023,7 +1029,7 @@ fn tryDynRefBorrow(st: St, e: Int, cOk: Bool, cHead: Int, cArgs: &List<Int>, exp
     };
 
     let vtMemo: HashMap<String, Int> = HashMap::new();
-    (st, srNode) = dynBuildVTableNode(st, innerT, ifaceTy, &vtProv, 16, &mut vtMemo, false);
+    (st, srNode) = dynBuildVTableNode(st, innerT, ifaceTy, &vtProv, &mut vtMemo, false);
     if st.status != 0 { st.ok = true; return st; };
     return dynEmitBorrowBlock(st, srcTe, srcRefTy, ifaceTy, &drProv, srNode);
 };
@@ -1358,10 +1364,14 @@ fn dynEnsureRefUpcastImpl(st: St, isMut: Bool, subDynTy: Int, supDynTy: Int, isI
     subDrX = tyAt(&st, resolve(&st, subDynTy));
     supDrX = tyAt(&st, resolve(&st, supDynTy));
     if size(&subDrX.args) >= 1 && size(&supDrX.args) >= 1 {
-        subLx = tyAt(&st, resolve(&st, get(&subDrX.args, 0)));
-        supLx = tyAt(&st, resolve(&st, get(&supDrX.args, 0)));
-        if supLx.kind = TyKind::LifetimeStatic && subLx.kind != TyKind::LifetimeStatic { return (st, false, String::new()); };
-        if subLx.kind = TyKind::LifetimeParam && supLx.kind = TyKind::LifetimeParam && subLx.name != supLx.name { return (st, false, String::new()); };
+        subLt = resolve(&st, get(&subDrX.args, 0));
+        supLt = resolve(&st, get(&supDrX.args, 0));
+        subLx = tyAt(&st, subLt);
+        supLx = tyAt(&st, supLt);
+        subIsVar = subLx.kind = TyKind::LifetimeVar;
+        supIsVar = supLx.kind = TyKind::LifetimeVar;
+        outlivesOk = if subIsVar || supIsVar { true } else { lifetimeOutlives(&st, subLt, supLt) };
+        if !dynUpcastLifetimeAdmissible(subIsVar, supIsVar, outlivesOk) { return (st, false, String::new()); };
     };
     (st, okPath, superPath) = dynFindSuperPath(st, subIf, supIf);
     if !okPath { return (st, false, String::new()); };
@@ -1493,26 +1503,7 @@ fn dynEnsureRefUpcastImpl(st: St, isMut: Bool, subDynTy: Int, supDynTy: Int, isI
     dEv = emitValidations(&mut st, &wtOutL);
     outsN = st.nid;
 
-    outerOuts = clone(st.outs);
-    outerTe = clone(st.te);
-    outerTes = clone(st.tes);
-    outerCurrent = clone(st.current);
-    outerNames = clone(st.names);
-    outerScopes = clone(st.scopes);
-    outerDefChecking = st.defChecking;
-    outerInDyn = st.inDynInternal;
-    st.defChecking = false;
-    st.inDynInternal = true;
-
-    st = checkFunction(st, &implFn, clone(fsConcrete), insN, outsN, termNode, bodyNode);
-    if st.status != 0 {
-        st.outs = outerOuts; st.te = outerTe; st.tes = outerTes; st.current = outerCurrent; st.names = outerNames; st.scopes = outerScopes; st.defChecking = outerDefChecking; st.inDynInternal = outerInDyn;
-        return (st, false, String::new());
-    };
-    parts = clone(st.outs);
-    bodyTypes = clone(st.te.types);
-    st = emitSyncSpecializedDecl(st, &implFn, &fsConcrete, &parts, &bodyTypes);
-    st.outs = outerOuts; st.te = outerTe; st.tes = outerTes; st.current = outerCurrent; st.names = outerNames; st.scopes = outerScopes; st.defChecking = outerDefChecking; st.inDynInternal = outerInDyn;
+    st = dynEmitCheckedHelperFn(st, &implFn, &fsConcrete, insN, outsN, termNode, bodyNode, 1);
     if st.status != 0 { return (st, false, String::new()); };
     st.defState.traitImplFns.insertBorrowed(&implFn);
     st.defState.fnOwnerName.insert(clone(implFn), ownerName);

@@ -17,14 +17,14 @@ import data::codec::codec { FnContract, Token, Type, catSStr, catStrS, catString
 import data::intrinsics::intrinsics { astPrimWord };
 
 import elaborate::asyncfn { emitPublicFields, traitMethodIsAsync };
-import elaborate::builtins { substitute };
-import elaborate::check { fnSigOf };
+import elaborate::check { checkFunction, fnSigOf };
 import elaborate::common::common { TyKind };
 import elaborate::core { mayHoldRef };
 import elaborate::out { emitIn, emitName, emitNames, emitProofs, emitVal };
 import elaborate::records { listIsEmpty, codecTypeAt, fromCodec, listItems, nameText, nodeIn };
 import elaborate::state {
     BoundInfo,
+    ConstEq,
     CtorInfo,
     FnSig,
     ProjEq,
@@ -70,6 +70,28 @@ import elaborate::traits {
     substTraitArgs,
     traitFnOf,
     wherePredsOf
+};
+
+@noinline
+fn dynEmitCheckedHelperFn(st: St, nm: &String, fs: &FnSig, insN: Int, outsN: Int, termNode: Int, bodyNode: Int, inDynMode: Int) -> St ~ {
+    outerOuts = clone(st.outs);
+    outerTe = clone(st.te);
+    outerTes = clone(st.tes);
+    outerCurrent = clone(st.current);
+    outerNames = clone(st.names);
+    outerScopes = clone(st.scopes);
+    outerDefChecking = st.defChecking;
+    outerInDyn = st.inDynInternal;
+    st.defChecking = false;
+    if inDynMode = 1 { st.inDynInternal = true; } else if inDynMode = 0 { st.inDynInternal = false; };
+    st = checkFunction(st, nm, clone(*fs), insN, outsN, termNode, bodyNode);
+    if st.status = 0 {
+        parts = clone(st.outs);
+        bodyTypes = clone(st.te.types);
+        st = emitSyncSpecializedDecl(st, nm, fs, &parts, &bodyTypes);
+    };
+    st.outs = outerOuts; st.te = outerTe; st.tes = outerTes; st.current = outerCurrent; st.names = outerNames; st.scopes = outerScopes; st.defChecking = outerDefChecking; st.inDynInternal = outerInDyn;
+    return st;
 };
 
 fn emitSyncSpecializedDecl(st: St, fnName: &String, fsConcrete: &FnSig, parts: &List<Int>, bodyTypes: &List<Int>) -> St ~ {
@@ -564,24 +586,128 @@ fn dynCollectReferencedQueries(st: &St, trName: &String, curIfaceKey: &String, t
     return qs;
 };
 
+// Total object-safety predicates for dyn vtable slot admission (proved, 0 assumptions).
+fn dynReceiverKindAdmissible(isRef: Bool, isMutRef: Bool, hasExplicitStaticOrNamedLt: Bool) -> Bool
+    [{}]
+    [{ affirm hasExplicitStaticOrNamedLt => !return; affirm !isRef => (!isMutRef => !return); }]
+{
+    if hasExplicitStaticOrNamedLt { return false; };
+    if isRef { return true; };
+    if isMutRef { return true; };
+    return false;
+};
+
+ghost fn lemmaDynRejectsExplicitLifetimeReceiver(isRef: Bool, isMutRef: Bool) -> Bool
+    [{}]
+    [{ affirm !dynReceiverKindAdmissible(isRef, isMutRef, true); }]
+{
+    return true;
+};
+
+fn dynSlotReceiversAdmissible(isScopedSharedSelf: Bool, isScopedMutSelf: Bool, isGhost: Bool, isAsync: Bool, mayDiverge: Bool, hasMethodWhere: Bool, hasGenerics: Bool) -> Bool
+    [{}]
+    [{
+        affirm isGhost => !return;
+        affirm isAsync => !return;
+        affirm mayDiverge => !return;
+        affirm hasMethodWhere => !return;
+        affirm hasGenerics => !return;
+        affirm !isScopedSharedSelf => (!isScopedMutSelf => !return);
+    }]
+{
+    if isGhost { return false; };
+    if isAsync { return false; };
+    if mayDiverge { return false; };
+    if hasMethodWhere { return false; };
+    if hasGenerics { return false; };
+    if isScopedSharedSelf { return true; };
+    if isScopedMutSelf { return true; };
+    return false;
+};
+
+ghost fn lemmaDynRejectsGhostMethod(sh: Bool, mu: Bool, asy: Bool, div: Bool, wh: Bool, gen: Bool) -> Bool
+    [{}]
+    [{ affirm !dynSlotReceiversAdmissible(sh, mu, true, asy, div, wh, gen); }]
+{
+    return true;
+};
+
+ghost fn lemmaDynRejectsDivergingMethod(sh: Bool, mu: Bool, gh: Bool, asy: Bool, wh: Bool, gen: Bool) -> Bool
+    [{}]
+    [{ affirm !dynSlotReceiversAdmissible(sh, mu, gh, asy, true, wh, gen); }]
+{
+    return true;
+};
+
+ghost fn lemmaDynRejectsGenericMethod(sh: Bool, mu: Bool, gh: Bool, asy: Bool, div: Bool, wh: Bool) -> Bool
+    [{}]
+    [{ affirm !dynSlotReceiversAdmissible(sh, mu, gh, asy, div, wh, true); }]
+{
+    return true;
+};
+
+ghost fn lemmaDynRequiresScopedSelfReceiver(gh: Bool, asy: Bool, div: Bool, wh: Bool, gen: Bool) -> Bool
+    [{}]
+    [{ affirm !dynSlotReceiversAdmissible(false, false, gh, asy, div, wh, gen); }]
+{
+    return true;
+};
+
+fn dynSlotEffectsAdmissible(isScopedSharedSelf: Bool, isScopedMutSelf: Bool, writesSelfOnly: Bool, writesEmpty: Bool, fromsEmpty: Bool, fromsSelfOnly: Bool) -> Bool
+    [{}]
+    [{
+        affirm !isScopedMutSelf => (!writesEmpty => !return);
+        affirm !fromsEmpty => (!isScopedSharedSelf => !return);
+        affirm !fromsEmpty => (!fromsSelfOnly => !return);
+    }]
+{
+    if !isScopedMutSelf {
+        if !writesEmpty { return false; };
+        if !fromsEmpty {
+            if !isScopedSharedSelf { return false; };
+            if !fromsSelfOnly { return false; };
+        };
+        return true;
+    };
+    if !writesEmpty {
+        if !writesSelfOnly { return false; };
+    };
+    if !fromsEmpty {
+        if !isScopedSharedSelf { return false; };
+        if !fromsSelfOnly { return false; };
+    };
+    return true;
+};
+
+ghost fn lemmaDynSharedCannotWrite(ws: Bool, fe: Bool, fs: Bool) -> Bool
+    [{}]
+    [{ affirm !dynSlotEffectsAdmissible(true, false, ws, false, fe, fs); }]
+{
+    return true;
+};
+
+ghost fn lemmaDynMutCannotReturnFromSelf(ws: Bool, we: Bool, fs: Bool) -> Bool
+    [{}]
+    [{ affirm !dynSlotEffectsAdmissible(false, true, ws, we, false, fs); }]
+{
+    return true;
+};
+
 fn dynIsSelfTy(st: &St, t0: Int) -> Bool ~ {
     r = resolve(st, t0);
     x = tyAt(st, r);
     return (x.kind = TyKind::Param || x.kind = TyKind::Named) && x.name.eqStr("Self");
 };
 
-// Fail-closed: if depth exhausts, conservatively report true so deep Self never leaks into VTable<I>.
-fn dynTyMentionsSelf(st: &St, t0: Int, depth: Int) -> Bool ~ {
-    if depth <= 0 { return true; };
+fn dynTyMentionsSelf(st: &St, t0: Int) -> Bool ~ {
     r = resolve(st, t0);
     x = tyAt(st, r);
     if (x.kind = TyKind::Param || x.kind = TyKind::Named) && x.name.eqStr("Self") { return true; };
-    for a in &x.args { if dynTyMentionsSelf(st, a, depth -| 1) { return true; }; };
+    for a in &x.args { if dynTyMentionsSelf(st, a) { return true; }; };
     return false;
 };
 
-fn dynFindUnboundSelfAssoc(st: &St, t0: Int, depth: Int) -> String ~ {
-    if depth <= 0 { return String::new(); };
+fn dynFindUnboundSelfAssoc(st: &St, t0: Int) -> String ~ {
     r = resolve(st, t0);
     x = tyAt(st, r);
     if x.kind = TyKind::Proj && size(&x.args) > 0 {
@@ -590,14 +716,13 @@ fn dynFindUnboundSelfAssoc(st: &St, t0: Int, depth: Int) -> String ~ {
         };
     };
     for a in &x.args {
-        found = dynFindUnboundSelfAssoc(st, a, depth -| 1);
+        found = dynFindUnboundSelfAssoc(st, a);
         if size(&found.bytes) > 0 { return found; };
     };
     return String::new();
 };
 
-fn dynSubstituteSelfAssocs(st: St, t0: Int, eqNames: &List<String>, eqTypes: &List<Int>, depth: Int) -> St ~ {
-    if depth <= 0 { st.ty = t0; return st; };
+fn dynSubstituteSelfAssocs(st: St, t0: Int, eqNames: &List<String>, eqTypes: &List<Int>) -> St ~ {
     r = resolve(&st, t0);
     x = tyAt(&st, r);
     if x.kind = TyKind::Proj && size(&x.args) > 0 {
@@ -613,7 +738,7 @@ fn dynSubstituteSelfAssocs(st: St, t0: Int, eqNames: &List<String>, eqTypes: &Li
     let newArgs: List<Int> = [];
     changed = false;
     for a in &x.args {
-        st = dynSubstituteSelfAssocs(st, a, eqNames, eqTypes, depth -| 1);
+        st = dynSubstituteSelfAssocs(st, a, eqNames, eqTypes);
         if st.ty != a { changed = true; };
         newArgs.push(st.ty);
     };
@@ -633,16 +758,108 @@ fn dynMethodMayDiverge(st: &St, termNode: Int) -> Bool ~ {
     return (inner as AstNode::Termination).value is AstTermination::MayDiverge;
 };
 
+@noinline
+fn dynSubstNormAssoc(st: St, trParams: &List<String>, trArgTys: &List<Int>, eqNames: &List<String>, eqTys: &List<Int>, t0: Int) -> (St, Int) ~ {
+    t = t0;
+    if size(trParams) > 0 && size(trParams) = size(trArgTys) {
+        st = substTraitArgs(st, trParams, trArgTys, t);
+        t = st.ty;
+    };
+    st = dynSubstituteSelfAssocs(st, t, eqNames, eqTys);
+    t = st.ty;
+    if st.hasProjections {
+        dTy = normalizeTyIn(&mut st, t);
+        if st.status = 0 { t = st.ty; } else { st.status = 0; st.msg = String::new(); };
+    };
+    return (st, t);
+};
+
+@noinline
+fn dynSubstTraitAndSelf(st: St, trParams: &List<String>, trArgTys: &List<Int>, eqNames: &List<String>, eqTys: &List<Int>, synthTy: Int, t0: Int) -> St ~ {
+    st = substTraitArgs(st, trParams, trArgTys, t0);
+    st = dynSubstituteSelfAssocs(st, st.ty, eqNames, eqTys);
+    return substSelfAs(st, String::fromStr("Self"), synthTy, st.ty);
+};
+
+@noinline
+fn dynHasExplicitStaticOrNamedLt(st: &St, r: Int, x: &Ty) -> Bool ~ {
+    if isStaticRefTy(st, r) { return true; };
+    if size(&x.args) >= 2 {
+        lk = kindOf(st, resolve(st, get(&x.args, 1)));
+        if lk = TyKind::LifetimeStatic || lk = TyKind::LifetimeParam { return true; };
+    };
+    return false;
+};
+
+@noinline
 fn dynIsScopedSharedRef(st: &St, t0: Int) -> Bool ~ {
     r = resolve(st, t0);
     x = tyAt(st, r);
-    if x.kind != TyKind::Ref { return false; };
-    if isStaticRefTy(st, r) { return false; };
-    if size(&x.args) >= 2 {
-        lk = kindOf(st, resolve(st, get(&x.args, 1)));
-        if lk = TyKind::LifetimeStatic || lk = TyKind::LifetimeParam { return false; };
+    return dynReceiverKindAdmissible(x.kind = TyKind::Ref, false, dynHasExplicitStaticOrNamedLt(st, r, &x));
+};
+
+@noinline
+fn dynIsScopedMutRef(st: &St, t0: Int) -> Bool ~ {
+    r = resolve(st, t0);
+    x = tyAt(st, r);
+    return dynReceiverKindAdmissible(false, x.kind = TyKind::MutRef, dynHasExplicitStaticOrNamedLt(st, r, &x));
+};
+
+fn dynTyContainsMutRefGo(st: &St, t0: Int, seenNamed: &mut HashSet<String>) -> Bool ~ {
+    if t0 < 0 { return false; };
+    r = resolve(st, t0);
+    if r < 0 || r >= size(&st.tys) { return false; };
+    x = tyAt(st, r);
+    if x.kind = TyKind::MutRef { return true; };
+    if x.kind = TyKind::Fn || x.kind = TyKind::Forall || x.kind = TyKind::Closure || x.kind = TyKind::Addr { return false; };
+    for a in &x.args { if dynTyContainsMutRefGo(st, a, seenNamed) { return true; }; };
+    if x.kind = TyKind::Named || x.kind = TyKind::Variant {
+        inst = if x.kind = TyKind::Named { instanceName(st, r) } else { clone(x.name) };
+        if (*seenNamed).insert(clone(inst)) {
+            tIdx = st.types.lookupIndex(&inst);
+            if tIdx >= 0 {
+                cs = st.types.valueRefAt(tIdx);
+                for ci in 0..size(cs) {
+                    if ci < size(cs) {
+                        cIdx = st.ctors.lookupIndex(&get(*cs, ci));
+                        if cIdx >= 0 {
+                            fts = &(*st.ctors.valueRefAt(cIdx)).types;
+                            for fi in 0..size(fts) {
+                                if fi < size(fts) && dynTyContainsMutRefGo(st, get(*fts, fi), seenNamed) { return true; };
+                            };
+                        };
+                    };
+                };
+            } else if x.kind = TyKind::Variant {
+                cIdxV = st.ctors.lookupIndex(&x.name);
+                if cIdxV >= 0 {
+                    ftsV = &(*st.ctors.valueRefAt(cIdxV)).types;
+                    for fi in 0..size(ftsV) {
+                        if fi < size(ftsV) && dynTyContainsMutRefGo(st, get(*ftsV, fi), seenNamed) { return true; };
+                    };
+                };
+            } else {
+                gIdx = st.generics.lookupIndex(&x.name);
+                if gIdx >= 0 {
+                    g = st.generics.valueRefAt(gIdx);
+                    if (*g).isEnum {
+                        for vfts in &(*g).variantFieldTypes {
+                            for ft in vfts { if dynTyContainsMutRefGo(st, ft, seenNamed) { return true; }; };
+                        };
+                    } else {
+                        for ft in &(*g).types { if dynTyContainsMutRefGo(st, ft, seenNamed) { return true; }; };
+                    };
+                };
+            };
+        };
     };
-    return true;
+    return false;
+};
+
+@noinline
+fn dynTyContainsMutRef(st: &St, t0: Int) -> Bool ~ {
+    let seenNamed: HashSet<String> = HashSet::new();
+    return dynTyContainsMutRefGo(st, t0, &mut seenNamed);
 };
 
 fn dynBuildQueryEqTokens(qSelfKey: String, selfPName: String, params: &List<String>, nExtra: Int) -> List<Token> ~ {
@@ -714,6 +931,94 @@ fn dynHarvestProjEqsForTrait(st: St, startIdx: Int, synthTy: Int, supName: &Stri
     return st;
 };
 
+struct DynProjCtx {
+    projEqs: List<ProjEq>,
+    constEqs: List<ConstEq>,
+    hasProjections: Bool,
+    eqScopeId: Int,
+    activeBounds: List<BoundInfo>,
+};
+
+@noinline
+fn dynSaveProjCtx(st: &St) -> DynProjCtx ~ {
+    return DynProjCtx {
+        projEqs: clone(st.projEqs),
+        constEqs: cloneConstEqs(&st.constEqs),
+        hasProjections: st.hasProjections,
+        eqScopeId: st.eqScopeId,
+        activeBounds: clone(st.activeBounds)
+    };
+};
+
+@noinline
+fn dynRestoreProjCtx(st: St, ctx: DynProjCtx) -> St ~ {
+    st.projEqs = ctx.projEqs;
+    st.constEqs = ctx.constEqs;
+    st.hasProjections = ctx.hasProjections;
+    st.eqScopeId = ctx.eqScopeId;
+    st.activeBounds = ctx.activeBounds;
+    return st;
+};
+
+@noinline
+fn dynLoadTraitWhereEqs(st: St, trName: &String, trParams: &List<String>, trArgTys: &List<Int>, eqNames: &List<String>, eqTys: &List<Int>, synthTy: Int, savedAB: &List<BoundInfo>) -> (St, List<BoundInfo>) ~ {
+    let whereBounds: List<BoundInfo> = [];
+    whIdx = st.traitWhere.lookupIndex(trName);
+    whNode = if whIdx >= 0 { *st.traitWhere.valueRefAt(whIdx) } else { 0 - 1 };
+    if whNode < 0 { return (st, whereBounds); };
+    st.activeBounds = [BoundInfo { p: String::fromStr("Self"), n: clone(*trName), ts: clone(*trArgTys), fnKind: Option::None }];
+    st = wherePredsOf(st, whNode);
+    st.activeBounds = clone(*savedAB);
+    if st.status != 0 { return (st, []); };
+    whereBounds = clone(st.boundsRes.bounds);
+    wProjEqs = clone(st.boundsRes.projEqs);
+    for wpe in &wProjEqs {
+        st = substTraitArgs(st, trParams, trArgTys, wpe.lhs);
+        st = substSelfAs(st, String::fromStr("Self"), synthTy, st.ty);
+        wl = st.ty;
+        st = dynSubstTraitAndSelf(st, trParams, trArgTys, eqNames, eqTys, synthTy, wpe.rhs);
+        wr = st.ty;
+        st.projEqs.push(ProjEq { lhs: wl, rhs: wr });
+        if st.eqScopeId = 0 { st.eqScopeId = 1; };
+        st.hasProjections = true;
+    };
+    return (st, whereBounds);
+};
+
+@noinline
+fn dynPushSuperIface(
+    st: St,
+    supName: String,
+    supArgs: List<Int>,
+    sEqNames0: List<String>,
+    sEqTys0: List<Int>,
+    eqNames: &List<String>,
+    eqTys: &List<Int>,
+    savedPELen: Int,
+    synthTy: Int,
+    seenKeys: &mut HashSet<String>,
+    out: &mut List<Int>
+) -> St writes(seenKeys, out) ~ {
+    sEqNames = sEqNames0;
+    sEqTys = sEqTys0;
+    for ei in 0..size(eqNames) {
+        if ei < size(eqNames) && ei < size(eqTys) {
+            en = get(*eqNames, ei);
+            if traitDeclaresAssoc(&st, &supName, &en, 16) {
+                dIns = dynInsertSortedEq(&mut sEqNames, &mut sEqTys, clone(en), get(*eqTys, ei));
+            };
+        };
+    };
+    st = dynHarvestProjEqsForTrait(st, savedPELen, synthTy, &supName, &mut sEqNames, &mut sEqTys);
+    dTy = iTraitIn(&mut st, supName, supArgs, sEqNames, sEqTys);
+    supIface = st.ty;
+    sk = instanceName(&st, supIface);
+    if (*seenKeys).insertBorrowed(&sk) {
+        (*out).push(supIface);
+    };
+    return st;
+};
+
 // Collect direct supertrait interfaces of a concrete ITrait (from both `trait Sub: Sup` and `where Self: Sup`),
 // propagating trait args, supertrait associated-type equalities, and matching associated-type bindings from `ifaceTy`.
 fn dynDirectSuperIfaces(st: St, ifaceTy: Int) -> (St, List<Int>) ~ {
@@ -731,13 +1036,9 @@ fn dynDirectSuperIfaces(st: St, ifaceTy: Int) -> (St, List<Int>) ~ {
         if nTrArgs <= size(&ix.args) && ei < size(&ix.args) - nTrArgs { eqTys.push(get(&ix.args, nTrArgs + ei)); };
     };
 
-    // Save/restore projection equality and bound context while resolving supertrait arguments & equalities
-    savedPE = clone(st.projEqs);
-    savedCE = cloneConstEqs(&st.constEqs);
-    savedPELen = size(&savedPE);
-    savedHasProj = st.hasProjections;
-    savedEqScope = st.eqScopeId;
-    savedAB = clone(st.activeBounds);
+    savedCtx = dynSaveProjCtx(&st);
+    savedPELen = size(&savedCtx.projEqs);
+    savedCELen = size(&savedCtx.constEqs);
 
     synthName = String::fromStr("$dyn_sup_self");
     dAtS = addTyIn(&mut st, Ty { kind: TyKind::Param, name: clone(synthName), args: [], n: 0, flag: false, sizes: [], types: [] });
@@ -746,10 +1047,9 @@ fn dynDirectSuperIfaces(st: St, ifaceTy: Int) -> (St, List<Int>) ~ {
     let visEq: HashSet<String> = HashSet::new();
     st = collectImpliedProjEqs(st, &synthName, synthTy, &trName, &trArgTys, &mut visEq, 16);
     if st.status != 0 {
-        st.projEqs = savedPE; st.constEqs = savedCE; st.hasProjections = savedHasProj; st.eqScopeId = savedEqScope; st.activeBounds = savedAB;
-        return (st, []);
+        return (dynRestoreProjCtx(st, savedCtx), []);
     };
-    if size(&st.projEqs) > savedPELen || size(&st.constEqs) > size(&savedCE) { st.hasProjections = true; };
+    if size(&st.projEqs) > savedPELen || size(&st.constEqs) > savedCELen { st.hasProjections = true; };
 
     for ei in 0..size(&eqNames) {
         if ei < size(&eqTys) {
@@ -765,32 +1065,9 @@ fn dynDirectSuperIfaces(st: St, ifaceTy: Int) -> (St, List<Int>) ~ {
         };
     };
 
-    // Pre-collect `where` predicates & projection equalities on `trName` so both sections see `where Self::Out = Int`
-    let whereBounds: List<BoundInfo> = [];
-    whIdx = st.traitWhere.lookupIndex(&trName);
-    whNode = if whIdx >= 0 { *st.traitWhere.valueRefAt(whIdx) } else { 0 - 1 };
-    if whNode >= 0 {
-        st.activeBounds = [BoundInfo { p: String::fromStr("Self"), n: clone(trName), ts: clone(trArgTys), fnKind: Option::None }];
-        st = wherePredsOf(st, whNode);
-        st.activeBounds = clone(savedAB);
-        if st.status != 0 {
-            st.projEqs = savedPE; st.constEqs = savedCE; st.hasProjections = savedHasProj; st.eqScopeId = savedEqScope; st.activeBounds = savedAB;
-            return (st, []);
-        };
-        whereBounds = clone(st.boundsRes.bounds);
-        wProjEqs = clone(st.boundsRes.projEqs);
-        for wpe in &wProjEqs {
-            st = substTraitArgs(st, &trParams, &trArgTys, wpe.lhs);
-            st = substSelfAs(st, String::fromStr("Self"), synthTy, st.ty);
-            wl = st.ty;
-            st = substTraitArgs(st, &trParams, &trArgTys, wpe.rhs);
-            st = dynSubstituteSelfAssocs(st, st.ty, &eqNames, &eqTys, 32);
-            st = substSelfAs(st, String::fromStr("Self"), synthTy, st.ty);
-            wr = st.ty;
-            st.projEqs.push(ProjEq { lhs: wl, rhs: wr });
-            if st.eqScopeId = 0 { st.eqScopeId = 1; };
-            st.hasProjections = true;
-        };
+    (st, whereBounds) = dynLoadTraitWhereEqs(st, &trName, &trParams, &trArgTys, &eqNames, &eqTys, synthTy, &savedCtx.activeBounds);
+    if st.status != 0 {
+        return (dynRestoreProjCtx(st, savedCtx), []);
     };
 
     let out: List<Int> = [];
@@ -818,7 +1095,7 @@ fn dynDirectSuperIfaces(st: St, ifaceTy: Int) -> (St, List<Int>) ~ {
             };
         };
         if supHasQuant {
-            st.projEqs = savedPE; st.constEqs = savedCE; st.hasProjections = savedHasProj; st.eqScopeId = savedEqScope; st.activeBounds = savedAB;
+            st = dynRestoreProjCtx(st, savedCtx);
             return (typeErrorStrS(st, "higher-ranked lifetime supertraits are not supported on dyn trait ", trName), []);
         };
         if supOk {
@@ -826,9 +1103,7 @@ fn dynDirectSuperIfaces(st: St, ifaceTy: Int) -> (St, List<Int>) ~ {
             rawSupArgs = clone(st.te.types);
             let supArgs: List<Int> = [];
             for sa in &rawSupArgs {
-                st = substTraitArgs(st, &trParams, &trArgTys, sa);
-                st = dynSubstituteSelfAssocs(st, st.ty, &eqNames, &eqTys, 32);
-                st = substSelfAs(st, String::fromStr("Self"), synthTy, st.ty);
+                st = dynSubstTraitAndSelf(st, &trParams, &trArgTys, &eqNames, &eqTys, synthTy, sa);
                 if st.hasProjections { tTmp0 = st.ty; dTy = normalizeTyIn(&mut st, tTmp0); if st.status != 0 { st.status = 0; st.msg = String::new(); }; };
                 supArgs.push(st.ty);
             };
@@ -844,30 +1119,13 @@ fn dynDirectSuperIfaces(st: St, ifaceTy: Int) -> (St, List<Int>) ~ {
                         aname = nameText(&st.nodes, teq.n);
                         rc = codecTypeAt(&st.nodes, teq.ty);
                         fcTy = fromCodec(&mut st, &rc);
-                        st = substTraitArgs(st, &trParams, &trArgTys, fcTy);
-                        st = dynSubstituteSelfAssocs(st, st.ty, &eqNames, &eqTys, 32);
-                        st = substSelfAs(st, String::fromStr("Self"), synthTy, st.ty);
+                        st = dynSubstTraitAndSelf(st, &trParams, &trArgTys, &eqNames, &eqTys, synthTy, fcTy);
                         if st.hasProjections { tTmp0 = st.ty; dTy = normalizeTyIn(&mut st, tTmp0); if st.status != 0 { st.status = 0; st.msg = String::new(); }; };
                         dIns1 = dynInsertSortedEq(&mut sEqNames, &mut sEqTys, aname, st.ty);
                     };
                 };
             };
-            // Propagate bindings from `ifaceTy` and `st.projEqs` (including `where Self::Out = Int`)
-            for ei in 0..size(&eqNames) {
-                if ei < size(&eqTys) {
-                    en = get(&eqNames, ei);
-                    if traitDeclaresAssoc(&st, &supName, &en, 16) {
-                        dIns2 = dynInsertSortedEq(&mut sEqNames, &mut sEqTys, clone(en), get(&eqTys, ei));
-                    };
-                };
-            };
-            st = dynHarvestProjEqsForTrait(st, savedPELen, synthTy, &supName, &mut sEqNames, &mut sEqTys);
-            dTy = iTraitIn(&mut st, supName, supArgs, sEqNames, sEqTys);
-            supIface = st.ty;
-            sk = instanceName(&st, supIface);
-            if seenKeys.insertBorrowed(&sk) {
-                out.push(supIface);
-            };
+            st = dynPushSuperIface(st, supName, supArgs, sEqNames, sEqTys, &eqNames, &eqTys, savedPELen, synthTy, &mut seenKeys, &mut out);
         };
     };
 
@@ -876,37 +1134,15 @@ fn dynDirectSuperIfaces(st: St, ifaceTy: Int) -> (St, List<Int>) ~ {
         if wb.p.eqStr("Self") {
             let wbArgs: List<Int> = [];
             for wba in &wb.ts {
-                st = substTraitArgs(st, &trParams, &trArgTys, wba);
-                st = dynSubstituteSelfAssocs(st, st.ty, &eqNames, &eqTys, 32);
-                st = substSelfAs(st, String::fromStr("Self"), synthTy, st.ty);
+                st = dynSubstTraitAndSelf(st, &trParams, &trArgTys, &eqNames, &eqTys, synthTy, wba);
                 if st.hasProjections { tTmp0 = st.ty; dTy = normalizeTyIn(&mut st, tTmp0); if st.status != 0 { st.status = 0; st.msg = String::new(); }; };
                 wbArgs.push(st.ty);
             };
-            let wEqNames: List<String> = [];
-            let wEqTys: List<Int> = [];
-            for ei in 0..size(&eqNames) {
-                if ei < size(&eqTys) {
-                    en = get(&eqNames, ei);
-                    if traitDeclaresAssoc(&st, &wb.n, &en, 16) {
-                        dInsW = dynInsertSortedEq(&mut wEqNames, &mut wEqTys, clone(en), get(&eqTys, ei));
-                    };
-                };
-            };
-            st = dynHarvestProjEqsForTrait(st, savedPELen, synthTy, &wb.n, &mut wEqNames, &mut wEqTys);
-            dTy = iTraitIn(&mut st, clone(wb.n), wbArgs, wEqNames, wEqTys);
-            wIface = st.ty;
-            wk = instanceName(&st, wIface);
-            if seenKeys.insertBorrowed(&wk) {
-                out.push(wIface);
-            };
+            st = dynPushSuperIface(st, clone(wb.n), wbArgs, [], [], &eqNames, &eqTys, savedPELen, synthTy, &mut seenKeys, &mut out);
         };
     };
 
-    st.projEqs = savedPE;
-    st.constEqs = savedCE;
-    st.hasProjections = savedHasProj;
-    st.eqScopeId = savedEqScope;
-    st.activeBounds = savedAB;
+    st = dynRestoreProjCtx(st, savedCtx);
     return (st, out);
 };
 
@@ -930,12 +1166,9 @@ fn dynCollectSlots(st: St, ifaceTy: Int) -> DynSlotsRes ~ {
     };
 
     // Fold supertrait- and where-implied associated-type equalities (e.g. `trait Sub: Base<Out = Int>`) into eqNames/eqTys
-    savedPEc = clone(st.projEqs);
-    savedCEc = cloneConstEqs(&st.constEqs);
-    savedPELenC = size(&savedPEc);
-    savedHasProjC = st.hasProjections;
-    savedEqScopeC = st.eqScopeId;
-    savedABC = clone(st.activeBounds);
+    savedCtxC = dynSaveProjCtx(&st);
+    savedPELenC = size(&savedCtxC.projEqs);
+    savedCELenC = size(&savedCtxC.constEqs);
     synthNameC = String::fromStr("$dyn_slot_self");
     dAtSC = addTyIn(&mut st, Ty { kind: TyKind::Param, name: clone(synthNameC), args: [], n: 0, flag: false, sizes: [], types: [] });
     synthTyC = st.ty;
@@ -945,40 +1178,15 @@ fn dynCollectSlots(st: St, ifaceTy: Int) -> DynSlotsRes ~ {
     let visEqC: HashSet<String> = HashSet::new();
     st = collectImpliedProjEqs(st, &synthNameC, synthTyC, &trName, &trArgTys, &mut visEqC, 16);
     if st.status != 0 {
-        st.projEqs = savedPEc; st.constEqs = savedCEc; st.hasProjections = savedHasProjC; st.eqScopeId = savedEqScopeC; st.activeBounds = savedABC;
-        return DynSlotsRes { st: st, slots: [] };
+        return DynSlotsRes { st: dynRestoreProjCtx(st, savedCtxC), slots: [] };
     };
-    if size(&st.projEqs) > savedPELenC || size(&st.constEqs) > size(&savedCEc) { st.hasProjections = true; };
-    whIdxC = st.traitWhere.lookupIndex(&trName);
-    whNodeC = if whIdxC >= 0 { *st.traitWhere.valueRefAt(whIdxC) } else { 0 - 1 };
-    if whNodeC >= 0 {
-        st.activeBounds = [BoundInfo { p: String::fromStr("Self"), n: clone(trName), ts: clone(trArgTys), fnKind: Option::None }];
-        st = wherePredsOf(st, whNodeC);
-        st.activeBounds = clone(savedABC);
-        if st.status != 0 {
-            st.projEqs = savedPEc; st.constEqs = savedCEc; st.hasProjections = savedHasProjC; st.eqScopeId = savedEqScopeC; st.activeBounds = savedABC;
-            return DynSlotsRes { st: st, slots: [] };
-        };
-        wpeC = clone(st.boundsRes.projEqs);
-        for wpe in &wpeC {
-            st = substTraitArgs(st, &trParams, &trArgTys, wpe.lhs);
-            st = substSelfAs(st, String::fromStr("Self"), synthTyC, st.ty);
-            wl = st.ty;
-            st = substTraitArgs(st, &trParams, &trArgTys, wpe.rhs);
-            st = dynSubstituteSelfAssocs(st, st.ty, &eqNames, &eqTys, 32);
-            st = substSelfAs(st, String::fromStr("Self"), synthTyC, st.ty);
-            wr = st.ty;
-            st.projEqs.push(ProjEq { lhs: wl, rhs: wr });
-            if st.eqScopeId = 0 { st.eqScopeId = 1; };
-            st.hasProjections = true;
-        };
+    if size(&st.projEqs) > savedPELenC || size(&st.constEqs) > savedCELenC { st.hasProjections = true; };
+    (st, unusedWB) = dynLoadTraitWhereEqs(st, &trName, &trParams, &trArgTys, &eqNames, &eqTys, synthTyC, &savedCtxC.activeBounds);
+    if st.status != 0 {
+        return DynSlotsRes { st: dynRestoreProjCtx(st, savedCtxC), slots: [] };
     };
     st = dynHarvestProjEqsForTrait(st, savedPELenC, synthTyC, &trName, &mut eqNames, &mut eqTys);
-    st.projEqs = savedPEc;
-    st.constEqs = savedCEc;
-    st.hasProjections = savedHasProjC;
-    st.eqScopeId = savedEqScopeC;
-    st.activeBounds = savedABC;
+    st = dynRestoreProjCtx(st, savedCtxC);
 
     outerTypeScope = clone(st.typeScope);
     outerSizeScope = clone(st.sizeScope);
@@ -996,95 +1204,106 @@ fn dynCollectSlots(st: St, ifaceTy: Int) -> DynSlotsRes ~ {
     for fid in &tfIds {
         tf = traitFnOf(&st, fid);
         mname = nameText(&st.nodes, tf.n);
-        if tf.isGhost {
-            slots.push(dynUnavailableSlot(mname, catSStr(catStrS("ghost method ", &mname), " cannot be dispatched dynamically")));
-        } else if traitMethodIsAsync(&st, &trName, &mname) {
-            slots.push(dynUnavailableSlot(mname, catSStr(catStrS("async method ", &mname), " is not supported on dynamic trait views")));
-        } else if dynMethodMayDiverge(&st, tf.term) {
-            slots.push(dynUnavailableSlot(mname, catSStr(catStrS("diverging (~) method ", &mname), " is not supported on dynamic trait views")));
-        } else if tf.wh >= 0 && !listIsEmpty(&st.nodes, tf.wh) {
-            slots.push(dynUnavailableSlot(mname, catSStr(catStrS("method ", &mname), " with method-level where bounds is not yet supported on dynamic trait views")));
-        } else {
+        isGhostSlot = tf.isGhost;
+        isAsyncSlot = !isGhostSlot && traitMethodIsAsync(&st, &trName, &mname);
+        isDivSlot = !isGhostSlot && !isAsyncSlot && dynMethodMayDiverge(&st, tf.term);
+        hasMethodWh = tf.wh >= 0 && !listIsEmpty(&st.nodes, tf.wh);
+        sigOk = false;
+        hasSlotGens = false;
+        hasSelfParam = false;
+        isSharedSelf = false;
+        isMutSelf = false;
+        fs = FnSig { params: [], ptys: [], rty: 0 - 1, sizes: [], types: [], writes: [], froms: [] };
+        if !isGhostSlot && !isAsyncSlot && !isDivSlot && !hasMethodWh {
             fs = fnSigOf(&mut st, tf.ps, tf.sig);
             if st.status != 0 {
                 st.status = 0; st.msg = String::new();
-                slots.push(dynUnavailableSlot(mname, catSStr(catStrS("method ", &mname), " signature cannot be represented on dynamic trait views")));
             } else {
-                if size(&fs.types) > 0 || size(&fs.sizes) > 0 {
-                    slots.push(dynUnavailableSlot(mname, catSStr(catStrS("generic method ", &mname), " cannot be dispatched dynamically")));
-                } else if size(&fs.ptys) = 0 {
-                    slots.push(dynUnavailableSlot(mname, catSStr(catStrS("associated function ", &mname), " has no self receiver and cannot be dispatched dynamically")));
-                } else {
+                sigOk = true;
+                hasSlotGens = size(&fs.types) > 0 || size(&fs.sizes) > 0;
+                hasSelfParam = size(&fs.ptys) > 0;
+                if !hasSlotGens && size(&fs.ptys) > 0 {
                     p0 = resolve(&st, get(&fs.ptys, 0));
                     p0x = tyAt(&st, p0);
-                    selfPName = if size(&fs.params) > 0 { clone(get(&fs.params, 0)) } else { String::fromStr("self") };
                     isSharedSelf = dynIsScopedSharedRef(&st, p0) && size(&p0x.args) > 0 && dynIsSelfTy(&st, get(&p0x.args, 0));
-                    isMutSelf = p0x.kind = TyKind::MutRef && size(&p0x.args) > 0 && dynIsSelfTy(&st, get(&p0x.args, 0));
-                    writesOk = if isMutSelf {
-                        size(&fs.writes) = 0 || (size(&fs.writes) = 1 && get(&fs.writes, 0) = selfPName)
-                    } else {
-                        size(&fs.writes) = 0
-                    };
-                    returnsSelfRef = isSharedSelf && size(&fs.froms) = 1 && get(&fs.froms, 0) = selfPName;
-                    fromsOk = size(&fs.froms) = 0 || returnsSelfRef;
-                    if !isSharedSelf && !isMutSelf {
-                        slots.push(dynUnavailableSlot(mname, catSStr(catStrS("method ", &mname), " requires receiver 'self: &Self' or 'self: &mut Self' to dispatch dynamically")));
-                    } else if !writesOk {
-                        slots.push(dynUnavailableSlot(mname, catSStr(catStrS("method ", &mname), " has writes(...) outside self and cannot dispatch dynamically")));
-                    } else if !fromsOk {
-                        slots.push(dynUnavailableSlot(mname, catSStr(catStrS("method ", &mname), " has unsupported from(...) loan clause for dynamic dispatch")));
-                    } else {
-                        let noSN: List<String> = [];
-                        let noSV: List<Int> = [];
+                    isMutSelf = dynIsScopedMutRef(&st, p0) && size(&p0x.args) > 0 && dynIsSelfTy(&st, get(&p0x.args, 0));
+                };
+            };
+        };
+        recvAdmissible = dynSlotReceiversAdmissible(isSharedSelf, isMutSelf, isGhostSlot, isAsyncSlot, isDivSlot, hasMethodWh, hasSlotGens);
+        if !recvAdmissible {
+            if isGhostSlot {
+                slots.push(dynUnavailableSlot(mname, catSStr(catStrS("ghost method ", &mname), " cannot be dispatched dynamically")));
+            } else if isAsyncSlot {
+                slots.push(dynUnavailableSlot(mname, catSStr(catStrS("async method ", &mname), " is not supported on dynamic trait views")));
+            } else if isDivSlot {
+                slots.push(dynUnavailableSlot(mname, catSStr(catStrS("diverging (~) method ", &mname), " is not supported on dynamic trait views")));
+            } else if hasMethodWh {
+                slots.push(dynUnavailableSlot(mname, catSStr(catStrS("method ", &mname), " with method-level where bounds is not yet supported on dynamic trait views")));
+            } else if !sigOk {
+                slots.push(dynUnavailableSlot(mname, catSStr(catStrS("method ", &mname), " signature cannot be represented on dynamic trait views")));
+            } else if hasSlotGens {
+                slots.push(dynUnavailableSlot(mname, catSStr(catStrS("generic method ", &mname), " cannot be dispatched dynamically")));
+            } else if !hasSelfParam {
+                slots.push(dynUnavailableSlot(mname, catSStr(catStrS("associated function ", &mname), " has no self receiver and cannot be dispatched dynamically")));
+            } else {
+                slots.push(dynUnavailableSlot(mname, catSStr(catStrS("method ", &mname), " requires receiver 'self: &Self' or 'self: &mut Self' to dispatch dynamically")));
+            };
+        } else {
+            selfPName = if size(&fs.params) > 0 { clone(get(&fs.params, 0)) } else { String::fromStr("self") };
+            writesEmpty = size(&fs.writes) = 0;
+            writesSelfOnly = size(&fs.writes) = 1 && get(&fs.writes, 0) = selfPName;
+            fromsEmpty = size(&fs.froms) = 0;
+            fromsSelfOnly = size(&fs.froms) = 1 && get(&fs.froms, 0) = selfPName;
+            returnsSelfRef = isSharedSelf && fromsSelfOnly;
+            writesOk = if isMutSelf { writesEmpty || writesSelfOnly } else { writesEmpty };
+            effAdmissible = dynSlotEffectsAdmissible(isSharedSelf, isMutSelf, writesSelfOnly, writesEmpty, fromsEmpty, fromsSelfOnly);
+            if !effAdmissible {
+                if !writesOk {
+                    slots.push(dynUnavailableSlot(mname, catSStr(catStrS("method ", &mname), " has writes(...) outside self and cannot dispatch dynamically")));
+                } else {
+                    slots.push(dynUnavailableSlot(mname, catSStr(catStrS("method ", &mname), " has unsupported from(...) loan clause for dynamic dispatch")));
+                };
+            } else {
                         let extraTys: List<Int> = [];
                         badReason = String::new();
-                        for pi in 1..size(&fs.ptys) {
-                            pt = get(&fs.ptys, pi);
-                            if size(&trParams) > 0 && size(&trParams) = size(&trArgTys) {
-                                st = substitute(st, pt, &noSN, &noSV, &trParams, &trArgTys);
-                                pt = st.ty;
+                        if size(&fs.ptys) > 0 {
+                            for pi in 1..size(&fs.ptys) {
+                                (st, pt) = dynSubstNormAssoc(st, &trParams, &trArgTys, &eqNames, &eqTys, get(&fs.ptys, pi));
+                                if dynTyContainsMutRef(&st, pt) && size(&badReason.bytes) = 0 {
+                                    badReason = catSStr(catStrS("method ", &mname), " taking a &mut parameter is not supported on dynamic trait views");
+                                };
+                                unb = dynFindUnboundSelfAssoc(&st, pt);
+                                if size(&unb.bytes) > 0 && size(&badReason.bytes) = 0 {
+                                    badReason = catStrings(catStrS("associated type ", &unb), catStrS(" must be bound on dynamic trait view to call ", &mname));
+                                } else if dynTyMentionsSelf(&st, pt) && size(&badReason.bytes) = 0 {
+                                    badReason = catSStr(catStrS("method ", &mname), " mentions Self outside the receiver and cannot dispatch dynamically");
+                                };
+                                extraTys.push(pt);
                             };
-                            st = dynSubstituteSelfAssocs(st, pt, &eqNames, &eqTys, 32);
-                            pt = st.ty;
-                            if st.hasProjections { dTy = normalizeTyIn(&mut st, pt); if st.status = 0 { pt = st.ty; } else { st.status = 0; st.msg = String::new(); }; };
-                            if kindOf(&st, resolve(&st, pt)) = TyKind::MutRef && size(&badReason.bytes) = 0 {
-                                badReason = catSStr(catStrS("method ", &mname), " taking a &mut parameter is not supported on dynamic trait views");
-                            };
-                            unb = dynFindUnboundSelfAssoc(&st, pt, 32);
-                            if size(&unb.bytes) > 0 && size(&badReason.bytes) = 0 {
-                                badReason = catStrings(catStrS("associated type ", &unb), catStrS(" must be bound on dynamic trait view to call ", &mname));
-                            } else if dynTyMentionsSelf(&st, pt, 32) && size(&badReason.bytes) = 0 {
-                                badReason = catSStr(catStrS("method ", &mname), " mentions Self outside the receiver and cannot dispatch dynamically");
-                            };
-                            extraTys.push(pt);
                         };
-                        rt = fs.rty;
-                        if size(&trParams) > 0 && size(&trParams) = size(&trArgTys) {
-                            st = substitute(st, rt, &noSN, &noSV, &trParams, &trArgTys);
-                            rt = st.ty;
-                        };
-                        st = dynSubstituteSelfAssocs(st, rt, &eqNames, &eqTys, 32);
-                        rt = st.ty;
-                        if st.hasProjections { dTy = normalizeTyIn(&mut st, rt); if st.status = 0 { rt = st.ty; } else { st.status = 0; st.msg = String::new(); }; };
-                        unbR = dynFindUnboundSelfAssoc(&st, rt, 32);
+                        (st, rt) = dynSubstNormAssoc(st, &trParams, &trArgTys, &eqNames, &eqTys, fs.rty);
+                        unbR = dynFindUnboundSelfAssoc(&st, rt);
                         if size(&unbR.bytes) > 0 && size(&badReason.bytes) = 0 {
                             badReason = catStrings(catStrS("associated type ", &unbR), catStrS(" must be bound on dynamic trait view to call ", &mname));
-                        } else if dynTyMentionsSelf(&st, rt, 32) && size(&badReason.bytes) = 0 {
+                        } else if dynTyMentionsSelf(&st, rt) && size(&badReason.bytes) = 0 {
                             badReason = catSStr(catStrS("method ", &mname), " returns Self and cannot dispatch dynamically");
                         };
                         if size(&badReason.bytes) = 0 {
                             rtR = resolve(&st, rt);
                             rtK = kindOf(&st, rtR);
                             if returnsSelfRef {
-                                if rtK != TyKind::Ref {
+                                if !dynIsScopedSharedRef(&st, rtR) {
                                     badReason = catSStr(catStrS("method ", &mname), " with from self must return a shared reference &T");
                                 } else {
                                     rtInner = resolve(&st, argAt(&st, rtR, 0));
                                     st = mayHoldRef(st, rtInner);
-                                    if st.status = 0 && st.ok {
+                                    if st.status != 0 {
+                                        badReason = catStrings(catSStr(catStrS("method ", &mname), " has a result type that cannot be checked dynamically: "), &st.msg);
+                                        st.status = 0; st.msg = String::new();
+                                    } else if st.ok {
                                         badReason = catSStr(catStrS("method ", &mname), " returning a reference to a borrowed type is not yet supported dynamically");
                                     };
-                                    st.status = 0; st.msg = String::new();
                                 };
                             } else if (rtK = TyKind::Ref && !isStaticRefTy(&st, rtR)) || rtK = TyKind::MutRef {
                                 badReason = catSStr(catStrS("method ", &mname), " returning a reference without from self is not supported dynamically");
@@ -1162,8 +1381,6 @@ fn dynCollectSlots(st: St, ifaceTy: Int) -> DynSlotsRes ~ {
                     };
                 };
             };
-        };
-    };
 
     st.typeScope = outerTypeScope;
     st.sizeScope = outerSizeScope;
@@ -1181,10 +1398,7 @@ fn dynStaticRefTy(st: St, innerTy: Int) -> St ~ {
 
 // Ensure the concrete VTable<I> struct (and all transitive supertrait VTable<Sup> structs)
 // exist in st.types, st.ctors, and (outside trialRound) st.genericOut.
-fn ensureDynVTableForTyDepth(st: St, vtTy: Int, ifaceTy: Int, depth: Int) -> St ~ {
-    if depth <= 0 {
-        return typeErrorStr(st, "supertrait hierarchy too deep for DynRef vtable synthesis");
-    };
+fn ensureDynVTableForTySeen(st: St, vtTy: Int, ifaceTy: Int, active: &mut HashSet<String>) -> St ~ {
     vr = resolve(&st, vtTy);
     ir = resolve(&st, ifaceTy);
     if kindOf(&st, ir) != TyKind::IfaceTrait { return st; };
@@ -1195,6 +1409,9 @@ fn ensureDynVTableForTyDepth(st: St, vtTy: Int, ifaceTy: Int, depth: Int) -> St 
     cIdxT = st.ctors.lookupIndex(&vtName);
     if st.trialRound && cIdxT >= 0 && size(&(*st.ctors.valueRefAt(cIdxT)).names) > 0 {
         return st;
+    };
+    if !(*active).insertBorrowed(&vtName) {
+        return typeErrorStr(st, "cyclic supertrait hierarchy in DynRef vtable synthesis");
     };
 
     vtProv = protocolName(&st, "DynVTable");
@@ -1213,7 +1430,7 @@ fn ensureDynVTableForTyDepth(st: St, vtTy: Int, ifaceTy: Int, depth: Int) -> St 
         supIf = get(&supIfaces, si);
         dTy = namedTyIn(&mut st, clone(vtProv), [supIf]);
         supVtTy = st.ty;
-        st = ensureDynVTableForTyDepth(st, supVtTy, supIf, depth -| 1);
+        st = ensureDynVTableForTySeen(st, supVtTy, supIf, active);
         if st.status != 0 { return st; };
         st = dynStaticRefTy(st, supVtTy);
         supRefTy = st.ty;
@@ -1223,6 +1440,7 @@ fn ensureDynVTableForTyDepth(st: St, vtTy: Int, ifaceTy: Int, depth: Int) -> St 
 
     res = dynCollectSlots(st, ir);
     st = res.st;
+    (*active).remove(&vtName);
     if st.status != 0 { return st; };
     for sl in &res.slots {
         if sl.available {
@@ -1272,7 +1490,8 @@ fn ensureDynVTableForTyDepth(st: St, vtTy: Int, ifaceTy: Int, depth: Int) -> St 
 };
 
 fn ensureDynVTableForTy(st: St, vtTy: Int, ifaceTy: Int) -> St ~ {
-    return ensureDynVTableForTyDepth(st, vtTy, ifaceTy, 16);
+    let active: HashSet<String> = HashSet::new();
+    return ensureDynVTableForTySeen(st, vtTy, ifaceTy, &mut active);
 };
 
 // Materialize every concrete VTable<I> referenced anywhere in this module (including signature-only DynRef<I> types)
@@ -1341,15 +1560,14 @@ fn dynBoxInterfaceArg(st: &St, t0: Int) -> Int ~ {
 };
 
 // Recursively check whether `t0` contains any unresolved type, size, interface, or inference parameter.
-fn dynTyHasUnresolvedParam(st: &St, t0: Int, seen: &mut HashSet<String>, depth: Int) -> Bool ~ {
-    if depth <= 0 { return true; };
+fn dynTyHasUnresolvedParam(st: &St, t0: Int, seen: &mut HashSet<String>) -> Bool ~ {
     r = resolve(st, t0);
     x = tyAt(st, r);
     if x.kind = TyKind::Param || x.kind = TyKind::Var || x.kind = TyKind::SizeParam || x.kind = TyKind::SizeVar || x.kind = TyKind::IfaceParam || x.kind = TyKind::IfaceVar {
         return true;
     };
     for a in &x.args {
-        if dynTyHasUnresolvedParam(st, a, seen, depth -| 1) { return true; };
+        if dynTyHasUnresolvedParam(st, a, seen) { return true; };
     };
     if x.kind = TyKind::Named {
         inst = instanceName(st, r);
@@ -1364,7 +1582,7 @@ fn dynTyHasUnresolvedParam(st: &St, t0: Int, seen: &mut HashSet<String>, depth: 
                     if cIdx >= 0 {
                         cRef = st.ctors.valueRefAt(cIdx);
                         for fi in 0..size(&(*cRef).types) {
-                            if fi < size(&(*cRef).types) && dynTyHasUnresolvedParam(st, get((*cRef).types, fi), seen, depth -| 1) { return true; };
+                            if fi < size(&(*cRef).types) && dynTyHasUnresolvedParam(st, get((*cRef).types, fi), seen) { return true; };
                         };
                     };
                 };

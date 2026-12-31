@@ -36,7 +36,7 @@ import data::intrinsics::intrinsics { AstPrim };
 import elaborate::asyncfn { asyncAssocFutureName };
 import elaborate::builtins { builtinOfValue, substitute };
 import elaborate::check { fnSigOf, fnSigOfSystemRegion };
-import elaborate::common::common { TyKind };
+import elaborate::common::common { BoundCallInfo, TyKind };
 import elaborate::core { baseNameOf, ctorInfo, ctorInfoRef, typeCtors, typeCtorsRef };
 import elaborate::expr { implementsMarker };
 import elaborate::out {
@@ -78,7 +78,9 @@ import elaborate::state {
     isWordTypeName,
     wordTyOfName,
     BoundInfo,
+    BoundMethodWhere,
     ConstEq,
+    CtorInfo,
     Defined,
     FnSig,
     ImplArgs,
@@ -708,7 +710,7 @@ fn normalizeHeaderTy(st: St, t: Int) -> St ~ {
                 for b in &bounds {
                     if b.p = key && size(tr.bytes) > 0 {
                         let supListH: List<List<Int>> = [];
-                        st = collectActiveBoundSuperArgs(st, &b.n, &b.ts, &tr, 16, &mut supListH);
+                        st = collectActiveBoundSuperArgs(st, &b.n, &b.ts, &tr, &mut supListH);
                         for shi in 0..size(&supListH) {
                             supHArgs = &get(supListH, shi);
                             normSup = [];
@@ -745,7 +747,7 @@ fn normalizeHeaderTy(st: St, t: Int) -> St ~ {
                     if ai < size(&args) { subArgs.push(get(&args, ai)); };
                 };
                 let supListH2: List<List<Int>> = [];
-                st = collectActiveBoundSuperArgs(st, &tr, &subArgs, &defTr, 16, &mut supListH2);
+                st = collectActiveBoundSuperArgs(st, &tr, &subArgs, &defTr, &mut supListH2);
                 foundSup2 = false;
                 let matchedSup2: List<Int> = [];
                 for sh2i in 0..size(&supListH2) {
@@ -1205,8 +1207,44 @@ fn openSizeProjections(st: St, t: Int, seen: &mut List<(Int, Int)>) -> St writes
     x.args = args;
     return addTy(st, x);
 };
+// Total coherence overlap decision predicate (proved, 0 assumptions).
+fn implOverlapDecision(sameArgCount: Bool, selfMayOverlap: Bool, argsMayOverlap: Bool) -> Bool
+    [{}]
+    [{
+        affirm !sameArgCount => !return;
+        affirm !selfMayOverlap => !return;
+        affirm !argsMayOverlap => !return;
+        affirm sameArgCount => (selfMayOverlap => (argsMayOverlap => return));
+    }]
+{
+    if !sameArgCount { return false; };
+    if !selfMayOverlap { return false; };
+    if !argsMayOverlap { return false; };
+    return true;
+};
+
+ghost fn lemmaDisjointArityCannotOverlap(sOk: Bool, aOk: Bool) -> Bool
+    [{}]
+    [{ affirm !implOverlapDecision(false, sOk, aOk); }]
+{
+    return true;
+};
+
+ghost fn lemmaUnresolvedProjConservativeOverlap(aOk: Bool) -> Bool
+    [{}]
+    [{ affirm implOverlapDecision(true, true, aOk) = aOk; }]
+{
+    if aOk {
+        affirm implOverlapDecision(true, true, aOk);
+    } else {
+        affirm !implOverlapDecision(true, true, aOk);
+    };
+    return true;
+};
+
 fn implHeadersOverlap(st: St, selfA: Int, argsA: &List<Int>, selfB: Int, argsB: &List<Int>, inherent: Bool) -> (St, Bool) ~ {
-    if size(argsA) != size(argsB) { return (st, false); };
+    sameArity = size(argsA) = size(argsB);
+    if !sameArity { return (st, implOverlapDecision(false, false, false)); };
     next = st.next;
     savedPending = clone(st.pendingProjEqs);
     prevIr = st.ignoreRegions;
@@ -1222,25 +1260,26 @@ fn implHeadersOverlap(st: St, selfA: Int, argsA: &List<Int>, selfB: Int, argsB: 
         st = openSizeProjections(st, oldSelf, &mut right);
         oldSelf = st.ty;
     };
-    overlaps = true;
+    selfMayOverlap = true;
     if !containsProjTy(&st, newSelf) && !containsProjTy(&st, oldSelf) {
         st = unify(st, newSelf, oldSelf);
-        overlaps = st.ok;
+        selfMayOverlap = st.ok;
     };
+    argsMayOverlap = selfMayOverlap;
     i = 0;
-    while overlaps && i < size(&newArgs) && i < size(&oldArgs) [{ affirm i >= 0; }] ~ {
+    while argsMayOverlap && i < size(&newArgs) && i < size(&oldArgs) [{ affirm i >= 0; }] ~ {
         naI = get(&newArgs, i);
         oaI = get(&oldArgs, i);
         if !containsProjTy(&st, naI) && !containsProjTy(&st, oaI) {
             st = unifyArg(st, naI, oaI);
-            overlaps = st.ok;
+            argsMayOverlap = st.ok;
         };
         i = i + 1;
     };
     st = undoTry(st, next);
     st.ignoreRegions = prevIr;
     st.pendingProjEqs = savedPending;
-    return (st, overlaps);
+    return (st, implOverlapDecision(sameArity, selfMayOverlap, argsMayOverlap));
 };
 
 struct OverlapCand { pub owner: String, pub spec: String, pub ty: Int, pub args: List<Int> };
@@ -1382,13 +1421,11 @@ fn takeErrMsg(st: &mut St, errMsg: &mut String) -> Bool writes(st, errMsg) ~ {
 fn implSuperErr(tname: &String, typeName: &String, detail: String) -> String ~ {
     return catStrings(cat3S(catStrS("impl ", clone(*tname)), " for ", clone(*typeName)), catStrS(": ", detail));
 };
-fn verifyImplConstEq(st: St, selfType: Int, visPlan: &TraitSubstPlan, rawLhs: Int, rawRhs: Int, tname: &String, typeName: &String, errMsg: &mut String) -> St writes(errMsg) ~ {
-    st = substWithPlan(st, selfType, visPlan, rawLhs);
-    st = normalizeSize(st, st.ty);
+fn verifyImplConstEqNorm(st: St, subLhs: Int, subRhs: Int, tname: &String, typeName: &String, errMsg: &mut String) -> St writes(errMsg) ~ {
+    st = normalizeSize(st, subLhs);
     if !takeErrMsg(&mut st, errMsg) {
         lhsN = st.ty;
-        st = substWithPlan(st, selfType, visPlan, rawRhs);
-        st = normalizeSize(st, st.ty);
+        st = normalizeSize(st, subRhs);
         if !takeErrMsg(&mut st, errMsg) {
             rhsN = st.ty;
             dZ1 = zonk(&mut st, lhsN); lhsZ = st.ty;
@@ -1399,6 +1436,12 @@ fn verifyImplConstEq(st: St, selfType: Int, visPlan: &TraitSubstPlan, rawLhs: In
         };
     };
     return st;
+};
+fn verifyImplConstEq(st: St, selfType: Int, visPlan: &TraitSubstPlan, rawLhs: Int, rawRhs: Int, tname: &String, typeName: &String, errMsg: &mut String) -> St writes(errMsg) ~ {
+    st = substWithPlan(st, selfType, visPlan, rawLhs);
+    lhsS = st.ty;
+    st = substWithPlan(st, selfType, visPlan, rawRhs);
+    return verifyImplConstEqNorm(st, lhsS, st.ty, tname, typeName, errMsg);
 };
 fn verifyTraitMatch(st: St, trName: String, subjTy: Int, wantArgs: &List<Int>, errMsg: &mut String) -> St writes(errMsg) ~ {
     st = traitArgumentsMatching(st, trName, subjTy, wantArgs);
@@ -1428,6 +1471,173 @@ fn verifyTraitMatch(st: St, trName: String, subjTy: Int, wantArgs: &List<Int>, e
     st.ok = ok;
     return st;
 };
+struct ImplCheckEnv {
+    impls: HashSet<(String, String)>,
+    implArgs: HashMap<(String, String), ImplArgs>,
+    implSpecs: HashMap<(String, String), List<String>>,
+    assoc: HashMap<(String, String), List<String>>,
+    fns: HashMap<String, Int>,
+    boundCalls: HashMap<String, BoundCallInfo>,
+    boundStubs: HashMap<String, Int>,
+    boundStubSigs: List<FnSig>,
+    boundMethodWhere: HashMap<String, BoundMethodWhere>,
+    ghostFns: HashSet<String>,
+    fnTargetName: HashMap<String, String>,
+    defAddedCallKeys: List<String>,
+    defAddedStubKeys: List<String>,
+    defAddedRefKeys: List<String>,
+    refResultNames: List<String>,
+    refResultParams: List<List<String>>,
+    refResultFroms: List<List<String>>,
+    defChecking: Bool,
+    activeBounds: List<BoundInfo>,
+    projEqs: List<ProjEq>,
+    constEqs: List<ConstEq>,
+    eqScopeId: Int,
+    scopedCtors: HashMap<(Int, String), CtorInfo>,
+    scopedInsts: HashSet<(Int, String)>,
+    hasProjections: Bool,
+};
+@noinline
+fn saveImplCheckEnv(st: &St) -> ImplCheckEnv ~ {
+    return ImplCheckEnv {
+        impls: clone(st.impls),
+        implArgs: clone(st.implArgs),
+        implSpecs: clone(st.implSpecs),
+        assoc: clone(st.assoc),
+        fns: clone(st.fns),
+        boundCalls: clone(st.defState.boundCalls),
+        boundStubs: clone(st.boundStubs),
+        boundStubSigs: clone(st.boundStubSigs),
+        boundMethodWhere: clone(st.boundMethodWhere),
+        ghostFns: clone(st.ghostFns),
+        fnTargetName: clone(st.defState.fnTargetName),
+        defAddedCallKeys: clone(st.defAddedCallKeys),
+        defAddedStubKeys: clone(st.defAddedStubKeys),
+        defAddedRefKeys: clone(st.defAddedRefKeys),
+        refResultNames: clone(st.refResultNames),
+        refResultParams: clone(st.refResultParams),
+        refResultFroms: clone(st.refResultFroms),
+        defChecking: st.defChecking,
+        activeBounds: clone(st.activeBounds),
+        projEqs: clone(st.projEqs),
+        constEqs: cloneConstEqs(&st.constEqs),
+        eqScopeId: st.eqScopeId,
+        scopedCtors: cloneScopedCtors(&st.scopedCtors),
+        scopedInsts: cloneScopedInsts(&st.scopedInsts),
+        hasProjections: st.hasProjections
+    };
+};
+@noinline
+fn restoreImplCheckEnv(st: St, env: ImplCheckEnv) -> St ~ {
+    st.defState.boundCalls = env.boundCalls;
+    st.defState.fnTargetName = env.fnTargetName;
+    st.impls = env.impls; st.implArgs = env.implArgs; st.implSpecs = env.implSpecs; st.assoc = env.assoc; st.fns = env.fns; st.boundStubs = env.boundStubs; st.boundStubSigs = env.boundStubSigs; st.boundMethodWhere = env.boundMethodWhere; st.ghostFns = env.ghostFns; st.defAddedCallKeys = env.defAddedCallKeys; st.defAddedStubKeys = env.defAddedStubKeys; st.defAddedRefKeys = env.defAddedRefKeys; st.refResultNames = env.refResultNames; st.refResultParams = env.refResultParams; st.refResultFroms = env.refResultFroms; st.defChecking = env.defChecking; st.activeBounds = env.activeBounds; st.projEqs = env.projEqs; st.constEqs = env.constEqs; st.eqScopeId = env.eqScopeId; st.scopedCtors = env.scopedCtors; st.scopedInsts = env.scopedInsts; st.hasProjections = env.hasProjections;
+    return st;
+};
+@noinline
+fn substNormTraitArgs(st: St, selfType: Int, visPlan: &TraitSubstPlan, rawArgs: &List<Int>, errMsg: &mut String) -> (St, List<Int>) writes(errMsg) ~ {
+    let out: List<Int> = [];
+    for ra in rawArgs {
+        if size(&(*errMsg).bytes) = 0 {
+            st = substWithPlan(st, selfType, visPlan, ra);
+            if st.hasProjections {
+                st = normalizeTy(st, st.ty);
+                dE = takeErrMsg(&mut st, errMsg);
+            };
+            out.push(st.ty);
+        };
+    };
+    return (st, out);
+};
+@noinline
+fn verifyAssocBoundConstraints(
+    st: St,
+    tname: &String,
+    typeName: &String,
+    selfType: Int,
+    visPlan: &TraitSubstPlan,
+    aname: &String,
+    assocTy: Int,
+    bsNode: Int,
+    filterParam: Bool,
+    errMsg: &mut String
+) -> (St, Bool, Bool, Bool) writes(errMsg) ~ {
+    st = boundsWithEqsOf(st, bsNode);
+    if takeErrMsg(&mut st, errMsg) { return (st, false, true, true); };
+    subBounds = takeBoundsOut(&mut st);
+    subEqs = takeProjEqsOut(&mut st);
+    subConstEqs = takeConstEqsOut(&mut st);
+    boundsOk = true;
+    projEqsOk = true;
+    constEqsOk = true;
+    for sb in &subBounds {
+        if boundsOk && size(&(*errMsg).bytes) = 0 && (!filterParam || (sb.p = *aname && !sb.n.startsWith("?"))) {
+            (st, sbArgs) = substNormTraitArgs(st, selfType, visPlan, &sb.ts, errMsg);
+            sbSpec = traitSpecOf(&st, &sb.n, &sbArgs);
+            if size(&(*errMsg).bytes) = 0 {
+                st = verifyTraitMatch(st, clone(sb.n), assocTy, &sbArgs, errMsg);
+                if !st.ok {
+                    boundsOk = false;
+                    if size(&(*errMsg).bytes) = 0 {
+                        if filterParam {
+                            *errMsg = implSuperErr(tname, typeName, catStrings(catStrS("needs ", aname), catStrings(catStrS(" to implement ", sbSpec), catStrS(" (got ", catSStr(render(&st, assocTy), ")")))));
+                        } else {
+                            *errMsg = implSuperErr(tname, typeName, catStrings(catStrS("supertrait associated type ", aname), catStrS(" (", catStrings(render(&st, assocTy), catStrS(") must implement ", sbSpec)))));
+                        };
+                    };
+                };
+            } else {
+                boundsOk = false;
+            };
+        };
+    };
+    assocSentNm = String::fromStr("$assoc_self");
+    assocSentTy = 0 - 1;
+    if size(&subEqs) > 0 || size(&subConstEqs) > 0 {
+        dAs = addTyIn(&mut st, Ty { kind: TyKind::Param, name: clone(assocSentNm), args: [], n: 0, flag: false, sizes: [], types: [] });
+        assocSentTy = st.ty;
+    };
+    for se in &subEqs {
+        if boundsOk && projEqsOk && size(&(*errMsg).bytes) = 0 {
+            st = rebaseProjOwner(st, se.lhs, aname, assocSentTy);
+            st = substWithPlan(st, selfType, visPlan, st.ty);
+            st = rebaseProjOwner(st, st.ty, &assocSentNm, assocTy);
+            st = normalizeTy(st, st.ty);
+            if takeErrMsg(&mut st, errMsg) {
+                projEqsOk = false;
+            } else {
+                lhsN = st.ty;
+                st = substWithPlan(st, selfType, visPlan, se.rhs);
+                st = normalizeTy(st, st.ty);
+                if takeErrMsg(&mut st, errMsg) {
+                    projEqsOk = false;
+                } else {
+                    rhsN = st.ty;
+                    dZ1 = zonk(&mut st, lhsN); lhsZ = st.ty;
+                    dZ2 = zonk(&mut st, rhsN); rhsZ = st.ty;
+                    if !sameTy(&st, lhsZ, rhsZ) {
+                        projEqsOk = false;
+                        eqPrefix = if filterParam { "associated type constraint on " } else { "supertrait nested constraint on " };
+                        *errMsg = implSuperErr(tname, typeName, catStrings(catStrS(eqPrefix, aname), catStrS(" = ", catStrings(render(&st, rhsZ), catStrS(" not satisfied (got ", catSStr(render(&st, lhsZ), ")"))))));
+                    };
+                };
+            };
+        };
+    };
+    for sce in &subConstEqs {
+        if boundsOk && projEqsOk && constEqsOk && size(&(*errMsg).bytes) = 0 {
+            st = rebaseConstEqOwner(st, sce.lhs, assocSentTy);
+            st = substWithPlan(st, selfType, visPlan, st.ty);
+            st = rebaseConstEqOwner(st, st.ty, assocTy);
+            lhsRebased = st.ty;
+            st = substWithPlan(st, selfType, visPlan, sce.rhs);
+            st = verifyImplConstEqNorm(st, lhsRebased, st.ty, tname, typeName, errMsg);
+            if size(&(*errMsg).bytes) > 0 { constEqsOk = false; };
+        };
+    };
+    return (st, boundsOk, projEqsOk, constEqsOk);
+};
 fn verifyImplSupers(st: St, tname: &String, traitArgs: &List<Int>, typeName: &String, selfType: Int, bounds: &List<BoundInfo>, projEqs: &List<ProjEq>) -> St ~ {
     tsIdxV = st.traitSupers.lookupIndex(tname);
     hasSupersV = tsIdxV >= 0 && size(st.traitSupers.valueRefAt(tsIdxV)) > 0;
@@ -1438,30 +1648,14 @@ fn verifyImplSupers(st: St, tname: &String, traitArgs: &List<Int>, typeName: &St
     if !hasSupersV && whNode < 0 && !hasNormTParams { return st; };
     supers = if tsIdxV >= 0 { clone(*st.traitSupers.valueRefAt(tsIdxV)) } else { [] };
     visPlan = buildTraitSubstPlan(&st, &tparams, traitArgs);
-    savedImpls = clone(st.impls);
-    savedImplArgs = clone(st.implArgs);
-    savedImplSpecs = clone(st.implSpecs);
-    savedAssoc = clone(st.assoc);
-    savedFns = clone(st.fns);
-    savedBoundCalls = clone(st.defState.boundCalls);
-    savedBoundStubs = clone(st.boundStubs);
-    savedBoundStubSigs = clone(st.boundStubSigs);
-    savedRefNames = clone(st.refResultNames);
-    savedRefParams = clone(st.refResultParams);
-    savedRefFroms = clone(st.refResultFroms);
-    savedDefChecking = st.defChecking;
-    savedActiveBounds = clone(st.activeBounds);
-    savedProjEqs = clone(st.projEqs);
-    savedConstEqs = cloneConstEqs(&st.constEqs);
-    savedEqScopeId = st.eqScopeId;
-    savedScopedCtors = cloneScopedCtors(&st.scopedCtors);
-    savedScopedInsts = cloneScopedInsts(&st.scopedInsts);
+    savedEnv = saveImplCheckEnv(&st);
+    errMsg = String::new();
     if size(bounds) > 0 {
         nextEq = if size(projEqs) > 0 || size(&st.constEqs) > 0 { st.eqScopeId +| 1 } else { st.eqScopeId };
         st.defChecking = true; stu82 = clone(bounds); st.activeBounds = stu82; stu83 = clone(projEqs); st.projEqs = stu83; st.eqScopeId = nextEq;
         st = expandBoundsAndImpliedEqs(st, bounds, false);
+        dExpSup = takeErrMsg(&mut st, &mut errMsg);
     };
-    errMsg = String::new();
     for sup in &supers {
         if size(&errMsg.bytes) = 0 {
             if size(&sup.lts) > 0 {
@@ -1471,15 +1665,7 @@ fn verifyImplSupers(st: St, tname: &String, traitArgs: &List<Int>, typeName: &St
         if size(&errMsg.bytes) = 0 {
             st = argListOf(st, sup.argsNode);
             rawSupArgs = takeTeTypes(&mut st);
-            wantArgs = [];
-            for sa in &rawSupArgs {
-                st = substWithPlan(st, selfType, &visPlan, sa);
-                if st.hasProjections {
-                    st = normalizeTy(st, st.ty);
-                    dE = takeErrMsg(&mut st, &mut errMsg);
-                };
-                wantArgs.push(st.ty);
-            };
+            (st, wantArgs) = substNormTraitArgs(st, selfType, &visPlan, &rawSupArgs, &mut errMsg);
             supSpec = traitSpecOf(&st, &sup.name, &wantArgs);
             if size(&errMsg.bytes) = 0 {
                 st = verifyTraitMatch(st, clone(sup.name), selfType, &wantArgs, &mut errMsg);
@@ -1521,55 +1707,7 @@ fn verifyImplSupers(st: St, tname: &String, traitArgs: &List<Int>, typeName: &St
                                     st = normalizeTy(st, st.ty);
                                     if !takeErrMsg(&mut st, &mut errMsg) {
                                         assocTy = st.ty;
-                                        st = boundsWithEqsOf(st, bsNode);
-                                        if !takeErrMsg(&mut st, &mut errMsg) {
-                                            subBounds = takeBoundsOut(&mut st);
-                                            subEqs = takeProjEqsOut(&mut st);
-                                            subConstEqs = takeConstEqsOut(&mut st);
-                                            for sb in &subBounds {
-                                                if size(&errMsg.bytes) = 0 {
-                                                    sbArgs = [];
-                                                    for sba in &sb.ts {
-                                                        st = substWithPlan(st, selfType, &visPlan, sba);
-                                                        if st.hasProjections { st = normalizeTy(st, st.ty); dE = takeErrMsg(&mut st, &mut errMsg); };
-                                                        sbArgs.push(st.ty);
-                                                    };
-                                                    sbSpec = traitSpecOf(&st, &sb.n, &sbArgs);
-                                                    if size(&errMsg.bytes) = 0 {
-                                                        st = verifyTraitMatch(st, clone(sb.n), assocTy, &sbArgs, &mut errMsg);
-                                                        if !st.ok && size(&errMsg.bytes) = 0 {
-                                                            errMsg = implSuperErr(tname, typeName, catStrings(catStrS("supertrait associated type ", aname), catStrS(" (", catStrings(render(&st, assocTy), catStrS(") must implement ", sbSpec)))));
-                                                        };
-                                                    };
-                                                };
-                                            };
-                                            for se in &subEqs {
-                                                if size(&errMsg.bytes) = 0 {
-                                                    st = rebaseProjOwner(st, se.lhs, &aname, assocTy);
-                                                    st = substWithPlan(st, selfType, &visPlan, st.ty);
-                                                    st = normalizeTy(st, st.ty);
-                                                    if !takeErrMsg(&mut st, &mut errMsg) {
-                                                        lhsN = st.ty;
-                                                        st = substWithPlan(st, selfType, &visPlan, se.rhs);
-                                                        st = normalizeTy(st, st.ty);
-                                                        if !takeErrMsg(&mut st, &mut errMsg) {
-                                                            rhsN = st.ty;
-                                                            dP4v386 = zonk(&mut st, lhsN); lhsZ = st.ty;
-                                                            dP4v387 = zonk(&mut st, rhsN); rhsZ = st.ty;
-                                                            if !sameTy(&st, lhsZ, rhsZ) {
-                                                                errMsg = implSuperErr(tname, typeName, catStrings(catStrS("supertrait nested constraint on ", aname), catStrS(" = ", catStrings(render(&st, rhsZ), catStrS(" not satisfied (got ", catSStr(render(&st, lhsZ), ")"))))));
-                                                            };
-                                                        };
-                                                    };
-                                                };
-                                            };
-                                            for sce in &subConstEqs {
-                                                if size(&errMsg.bytes) = 0 {
-                                                    st = rebaseConstEqOwner(st, sce.lhs, assocTy);
-                                                    st = verifyImplConstEq(st, selfType, &visPlan, st.ty, sce.rhs, tname, typeName, &mut errMsg);
-                                                };
-                                            };
-                                        };
+                                        (st, bOkS, pOkS, cOkS) = verifyAssocBoundConstraints(st, tname, typeName, selfType, &visPlan, &aname, assocTy, bsNode, false, &mut errMsg);
                                     };
                                 },
                                 AstAssocConstraint::ConstEq { n: an, e: eNode } => {
@@ -1631,14 +1769,7 @@ fn verifyImplSupers(st: St, tname: &String, traitArgs: &List<Int>, typeName: &St
                         st = resolveWhereSubjTy(st, &wb.p, &tparams, traitArgs, selfType);
                         subjTy = st.ty;
                         if st.hasProjections { st = normalizeTy(st, subjTy); if !takeErrMsg(&mut st, &mut errMsg) { subjTy = st.ty; }; };
-                        wbArgs = [];
-                        for wba in &wb.ts {
-                            if size(&errMsg.bytes) = 0 {
-                                st = substWithPlan(st, selfType, &visPlan, wba);
-                                if st.hasProjections { st = normalizeTy(st, st.ty); dE = takeErrMsg(&mut st, &mut errMsg); };
-                                wbArgs.push(st.ty);
-                            };
-                        };
+                        (st, wbArgs) = substNormTraitArgs(st, selfType, &visPlan, &wb.ts, &mut errMsg);
                         wbSpec = traitSpecOf(&st, &wb.n, &wbArgs);
                         if size(&errMsg.bytes) = 0 {
                             st = verifyTraitMatch(st, clone(wb.n), subjTy, &wbArgs, &mut errMsg);
@@ -1696,8 +1827,7 @@ fn verifyImplSupers(st: St, tname: &String, traitArgs: &List<Int>, typeName: &St
             };
         };
     };
-    st.defState.boundCalls = savedBoundCalls;
-    st.impls = savedImpls; st.implArgs = savedImplArgs; st.implSpecs = savedImplSpecs; st.assoc = savedAssoc; st.fns = savedFns; st.boundStubs = savedBoundStubs; st.boundStubSigs = savedBoundStubSigs; st.refResultNames = savedRefNames; st.refResultParams = savedRefParams; st.refResultFroms = savedRefFroms; st.defChecking = savedDefChecking; st.activeBounds = savedActiveBounds; st.projEqs = savedProjEqs; st.constEqs = savedConstEqs; st.eqScopeId = savedEqScopeId; st.scopedCtors = savedScopedCtors; st.scopedInsts = savedScopedInsts;
+    st = restoreImplCheckEnv(st, savedEnv);
     if size(&errMsg.bytes) > 0 { return typeError(st, errMsg); };
     return st;
 };

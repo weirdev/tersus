@@ -57,7 +57,7 @@ import elaborate::check {
     paramGhostInvariantInRelaxed,
     stmtOf
 };
-import elaborate::common::common { TyKind };
+import elaborate::common::common { DeclAttr, TyKind };
 import elaborate::core { baseNameOf, typeCtors, typeCtorsRef };
 import elaborate::implchecking { checkAgainstTrait, realSizeCount, wrapperParams };
 import elaborate::out { emit, emitIn, emitName, emitNames, emitProofs, emitVal };
@@ -802,6 +802,10 @@ fn checkImplFunctions(st: St, tname: &String, typeName: &String, selfName: &Stri
                     fnOutTysM = takeTeTypes(&mut st);
                     fnSigOutM = st.sigNode;
                     if isAsyncM && asyncStructM >= 0 { checked.push(asyncStructM); };
+                    if size(tname.bytes) > 0 && isMayDiverge(&st, native.term) {
+                        mdAttr = DeclAttr { name: String::fromStr("$mayDiverge"), argKind: 0, arg: String::new() };
+                        dMdAttr = mapPushDeclAttr(&mut st.declAttrs, &name, mdAttr);
+                    };
                     defined.push(Defined { name: part, params: clone(fs.params), ptys: clone(fs.ptys), rty: fs.rty, sizes: realSizeCount(&fs.sizes), term: native.term, sigNode: fnSigOutM, outsNode: native.outs });
                     if isAsyncM && (!listIsEmpty(&st.nodes, native.ins) || !listIsEmpty(&st.nodes, native.outs)) {
                         hasPostM2 = !listIsEmpty(&st.nodes, native.outs);
@@ -966,9 +970,10 @@ fn checkBoundedImpl(st: St, tname: String, traitArgs: List<Int>, typeName: Strin
             };
         };
     };
-    st = boundedImplSignatures(st, &selfName, selfType, &functions);
+    st = boundedImplSignatures(st, &tname, &typeName, &selfName, selfType, &functions);
+    if st.status != 0 { return st; };
     if size(tname.bytes) > 0 {
-        st = registerBoundedImpl(st, &tname, &traitSpec, &traitArgs, &typeName, selfInput, &bounds, &projEqs, tyNode, argsNode, boundsNode, &selfName, selfType);
+        st = registerBoundedImpl(st, &tname, &traitSpec, &traitArgs, &typeName, selfInput, &bounds, &projEqs, tyNode, argsNode, boundsNode, whereNode, &selfName, selfType);
         if st.status != 0 { return st; };
         if whereNode >= 0 { st.implWhereNodes.insert(pairKey(&traitSpec, &typeName), whereNode); };
     };
@@ -980,7 +985,7 @@ fn checkBoundedImpl(st: St, tname: String, traitArgs: List<Int>, typeName: Strin
 };
 
 // The signatures of an impl's functions with Self the type it is for (st.boundedParts)
-fn boundedImplSignatures(st: St, selfName: &String, selfType: Int, functions: &List<Int>) -> St ~ {
+fn boundedImplSignatures(st: St, tname: &String, typeName: &String, selfName: &String, selfType: Int, functions: &List<Int>) -> St ~ {
     for s0 in functions {
         st0 = stmtOf(st, s0);
         if st0 is AstStatement::GhostFnDef {
@@ -1007,12 +1012,15 @@ fn boundedImplSignatures(st: St, selfName: &String, selfType: Int, functions: &L
             curS = ad.s;
             stmt = stmtOf(st, curS);
         };
+        mBsPre = 0 - 1;
         if stmt is AstStatement::WhereDef {
             curS = (stmt as AstStatement::WhereDef).s;
             stmt = stmtOf(st, curS);
         };
         if stmt is AstStatement::BoundedDef {
-            curS = (stmt as AstStatement::BoundedDef).s;
+            bdPre = stmt as AstStatement::BoundedDef;
+            mBsPre = bdPre.bs;
+            curS = bdPre.s;
             stmt = stmtOf(st, curS);
         };
         if stmt is AstStatement::Assign {
@@ -1020,6 +1028,24 @@ fn boundedImplSignatures(st: St, selfName: &String, selfType: Int, functions: &L
             v = functionValue(st, a.e);
             if v >= 0 {
                 name = nameText(&st.nodes, a.n);
+                if size(tname.bytes) > 0 && mBsPre >= 0 {
+                    baseTrP = baseNameOf(tname);
+                    partP = implFunctionPart(&name);
+                    tfIdxP = st.traitFns.lookupIndex(&baseTrP);
+                    tfIdP = if tfIdxP >= 0 { traitFnNamed(&st, st.traitFns.valueRefAt(tfIdxP), partP) } else { 0 - 1 };
+                    if tfIdP >= 0 && listIsEmpty(&st.nodes, traitFnOf(&st, tfIdP).wh) {
+                        st = boundsWithEqsOf(st, mBsPre);
+                        if st.status != 0 { return st; };
+                        preBs = takeBoundsOut(&mut st);
+                        preEqs = takeProjEqsOut(&mut st);
+                        preCEqs = takeConstEqsOut(&mut st);
+                        preStrict = size(&preEqs) > 0 || size(&preCEqs) > 0;
+                        for pb in &preBs { if !pb.n.startsWith("?") { preStrict = true; }; };
+                        if preStrict {
+                            return typeError(st, catStrings(catStrings(catSStr(partP.toString(), " in impl "), clone(*tname)), catStrS(" for ", catSStr(clone(*typeName), " adds bounds or where predicates not declared by the trait"))));
+                        };
+                    };
+                };
                 isA = isAsyncDecl(&st, &name);
                 fs = implFnSigWithAsync(&mut st, v, selfName, selfType, isA);
                 native = nativeFn(&st.nodes, v);
@@ -1419,7 +1445,7 @@ fn boundedMethod(st: St, tname: &String, typeName: &String, selfName: &String, s
 };
 
 // An impl with bounds of a trait recorded and checked against the trait, with the functions that make those checks
-fn registerBoundedImpl(st: St, tname: &String, traitSpec: &String, traitArgs: &List<Int>, typeName: &String, selfInput: Int, bounds: &List<BoundInfo>, projEqs: &List<ProjEq>, tyNode: Int, argsNode: Int, boundsNode: Int, selfName: &String, selfType: Int) -> St ~ {
+fn registerBoundedImpl(st: St, tname: &String, traitSpec: &String, traitArgs: &List<Int>, typeName: &String, selfInput: Int, bounds: &List<BoundInfo>, projEqs: &List<ProjEq>, tyNode: Int, argsNode: Int, boundsNode: Int, whereNode: Int, selfName: &String, selfType: Int) -> St ~ {
     tfIdxRb = st.traitFns.lookupIndex(tname);
     if tfIdxRb < 0 { return typeErrorStrS(st, "unknown trait ", tname); };
     required = clone(*st.traitFns.valueRefAt(tfIdxRb));
@@ -1454,7 +1480,7 @@ fn registerBoundedImpl(st: St, tname: &String, traitSpec: &String, traitArgs: &L
         if size(projEqs) > 0 { st.implProjEqs.insert(clone(ekey), clone(projEqs)); };
         if size(&st.constEqs) > 0 { st.defState.implConstEqs.insert(clone(ekey), clone(st.constEqs)); };
         st = recordImplSpec(st, tname, traitSpec, typeName);
-        st = emitBoundedExactEqChecker(st, typeName, selfName, selfType, bounds, projEqs, boundsNode, 0 - 1, &eqBody);
+        st = emitBoundedExactEqChecker(st, typeName, selfName, selfType, bounds, projEqs, boundsNode, whereNode, &eqBody);
         return st;
     };
     onlyDropBs = size(projEqs) = 0;
@@ -1683,8 +1709,8 @@ fn checkQueued(st: St, name: &String) -> St ~ {
     return checkDefinition(st, name);
 };
 
-fn bodyMentionsName(nodes: &List<AstNode>, id: Int, target: &String, depth: Int) -> Bool ~ {
-    if depth <= 0 || id < 0 || id >= size(nodes) { return false; };
+fn bodyMentionsName(nodes: &List<AstNode>, id: Int, target: &String) -> Bool ~ {
+    if id < 0 || id >= size(nodes) { return false; };
     node = get(nodes, id);
     if node is AstNode::Expression {
         ev = (node as AstNode::Expression).value;
@@ -1699,7 +1725,7 @@ fn bodyMentionsName(nodes: &List<AstNode>, id: Int, target: &String, depth: Int)
         };
     };
     for c in childRefs(&node) {
-        if bodyMentionsName(nodes, c, target, depth -| 1) { return true; };
+        if bodyMentionsName(nodes, c, target) { return true; };
     };
     return false;
 };
@@ -1783,7 +1809,7 @@ fn checkDefBodyDirectRecursion(st: St, name: &String, tm: &Template) -> St ~ {
                     mPart = name.slice(prefLen, size(name.bytes));
                     selfPO = parameterOwner(String::fromStr("Self"));
                     selfBoundFn = implFunctionName(&selfPO, &selfSpec0, &mPart);
-                    if bodyMentionsName(&st.nodes, nth(&st.outs, 3), &selfBoundFn, 32) {
+                    if bodyMentionsName(&st.nodes, nth(&st.outs, 3), &selfBoundFn) {
                         dtIdx = st.defState.fnTargetName.lookupIndex(name);
                         defTarget = if dtIdx >= 0 && dtIdx < st.defState.fnTargetName.size() { clone(*st.defState.fnTargetName.valueRefAt(dtIdx)) } else { String::new() };
                         st = typeError(st, catSStr(catStrS("default method ", defTarget), " calls itself recursively without shrinks or ~"));
@@ -1834,7 +1860,7 @@ fn emitCheckedDefinition(st: St, name: &String, isAsyncDef: Bool, tm: &Template,
             if protocolIs(&st, "Copy", &b.n) { seenCopyP.insert(clone(b.p)); };
         };
         for b in &(*tm).bounds {
-            if !isPackTypeName(&b.p) && !isProjOwnerKey(&b.p) && !HashSet::contains(&seenCopyP, &b.p) && hasImpliedCopy(&st, &b.n, 16) {
+            if !isPackTypeName(&b.p) && !isProjOwnerKey(&b.p) && !HashSet::contains(&seenCopyP, &b.p) && hasImpliedCopy(&st, &b.n) {
                 seenCopyP.insert(clone(b.p));
                 extraCopy.push(BoundInfo { p: clone(b.p), n: clone(copyProv), ts: [], fnKind: Option::None });
             };
@@ -1852,7 +1878,7 @@ fn emitCheckedDefinition(st: St, name: &String, isAsyncDef: Bool, tm: &Template,
             if protocolIs(&st, "Clone", &b.n) { seenCloneP.insertBorrowed(&b.p); };
         };
         for b in &(*tm).bounds {
-            if !isProjOwnerKey(&b.p) && !HashSet::contains(&seenCloneP, &b.p) && hasImpliedClone(&st, &b.n, 16) {
+            if !isProjOwnerKey(&b.p) && !HashSet::contains(&seenCloneP, &b.p) && hasImpliedClone(&st, &b.n) {
                 seenCloneP.insertBorrowed(&b.p);
                 extraClone.push(BoundInfo { p: clone(b.p), n: clone(cloneProv), ts: [], fnKind: Option::None });
             };
