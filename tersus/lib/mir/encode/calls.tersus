@@ -109,7 +109,7 @@ import mir::encode::composites {
     validOperand
 };
 import mir::encode::contracts {
-    RuleState, appendSteps, applyEntryContractDefs, bindRuleLocal, calleeEnsuresContractWithDefs,
+    RuleState, appendSteps, applyEntryContractDefs, bindRuleLocal, calleeEnsuresContractWithDefs, ensuresUnproved,
     callsFunction, contractClauses, contractSteps, contractStepsWithDefs, exportContractDefs, functionContractWithDefs
 };
 import mir::encode::loops { exprOperand, mayDivergeFn, remapProofCallEnv, terminationAt };
@@ -1243,6 +1243,8 @@ fn proofCallVariantSteps(
     return varStep;
 };
 fn proofCallFactsForAdmitted(penv: &ProgramEnv, extra: List<AstNode>, callee: &String, fnInfo: &FnInfo, refs: &List<ValueRef>, resultLocal: Int, state: BuildState) -> ArenaStepsResult ~ {
+    // (a rule is applied by `rewrite`, never called)
+    if fnInfo.meta.kind = FnKind::Axiom || fnInfo.meta.kind = FnKind::Proof { return failHardProofCall(extra, state); };
     if fnInfo.hasTerm {
         term = terminationAt(&penv.baseArena, &extra, fnInfo.termNode);
         if term is Option::Some && (term as Option::Some).value is AstTermination::MayDiverge {
@@ -1280,7 +1282,9 @@ fn proofCallFactsForAdmitted(penv: &ProgramEnv, extra: List<AstNode>, callee: &S
         maxDepth = 2;
     };
     omitPost = state.inTemplate || state.inlineDepth >= maxDepth;
-    if omitPost && (!hasMandatoryPre || (state.inCalleeEnsures && !fnInfo.isSelected)) {
+    // (where nothing proves the clause, its terms are checked here also when the promise is left out)
+    checksTerms = state.symbols.inUnprovedEnsures && !state.inCalleeEnsures;
+    if omitPost && !checksTerms && (!hasMandatoryPre || (state.inCalleeEnsures && !fnInfo.isSelected)) {
         return ArenaStepsResult { ok: true, extra: extra, steps: tagSteps, state: state };
     };
     if state.inlineDepth >= 8 {
@@ -1337,12 +1341,18 @@ fn proofCallFactsForAdmitted(penv: &ProgramEnv, extra: List<AstNode>, callee: &S
     if !withRet.ok {
         return ArenaStepsResult { ok: false, extra: vExtra, steps: [], state: withInlineDepthState(withRet.state, savedDepth) };
     };
+    // Inside an axiom's own clauses a function lends no promise: the axiom grants only what it states
+    if withRet.state.symbols.inAxiom {
+        return ArenaStepsResult { ok: true, extra: vExtra, steps: withRet.steps, state: withInlineDepthState(withRet.state, savedDepth) };
+    };
     savedEns = mem::replace(&mut withRet.state.inCalleeEnsures, true);
     savedSkip = mem::replace(&mut withRet.state.symbols.skipIntRangeChecks, true);
+    savedUnp = mem::replace(&mut withRet.state.symbols.inUnprovedEnsures, ensuresUnproved(fnInfo));
     promised = calleeEnsuresContractWithDefs(penv, &required.defs, fnInfo.ensuresNode, RuleState { ok: true, extra: vExtra, steps: withRet.steps, state: withRet.state, env: env, nextLocal: 0 });
     promRs = promised.ruleState;
     dSkip = mem::replace(&mut promRs.state.symbols.skipIntRangeChecks, savedSkip);
     dEns = mem::replace(&mut promRs.state.inCalleeEnsures, savedEns);
+    dUnp = mem::replace(&mut promRs.state.symbols.inUnprovedEnsures, savedUnp);
     if !promRs.ok {
         return ArenaStepsResult { ok: false, extra: promRs.extra, steps: [], state: withInlineDepthState(promRs.state, savedDepth) };
     };
@@ -3497,7 +3507,7 @@ fn directCall(
     extra: List<AstNode>,
     state: BuildState
 ) -> CallProofResult ~ {
-    if size(args) != size(&callee.params) { return badCallProof(extra, state); };
+    if size(args) != size(&callee.params) || callee.meta.kind = FnKind::Axiom || callee.meta.kind = FnKind::Proof { return badCallProof(extra, state); };
     if !validDirectSizeArgs(caller, callee, args) { return badCallProof(extra, state); };
     if !callee.hasReturn { return badCallProof(extra, state); };
     if !state.physical && (isErasedCallSite(penv, caller) || isGhostFnInfo(penv, callee)) && calleeMayAbort(penv, callee) {
@@ -3637,12 +3647,14 @@ fn directCall(
     if !ensClauses.ok { return badCallProof(vExtra2, vState2); };
     if held.hasSkippedMutHolder && size(&ensClauses.items) > 0 { return badCallProof(vExtra2, vState2); };
     savedCallEns = mem::replace(&mut vState2.inCalleeEnsures, true);
+    savedCallUnp = mem::replace(&mut vState2.symbols.inUnprovedEnsures, ensuresUnproved(callee));
     savedEns = vState2.symbols.skipIntRangeChecks;
     vState2.symbols.skipIntRangeChecks = true;
     ensSec = contractStepsWithDefs(penv, true, &ensClauses.items, RuleState { ok: true, extra: vExtra2, steps: [], state: vState2, env: resultEnv, nextLocal: 0 });
     ensRs = ensSec.ruleState;
     ensStRestored = ensRs.state;
     dCallEns = mem::replace(&mut ensStRestored.inCalleeEnsures, savedCallEns);
+    dCallUnp = mem::replace(&mut ensStRestored.symbols.inUnprovedEnsures, savedCallUnp);
     ensStRestored.symbols.skipIntRangeChecks = savedEns;
     if !ensRs.ok { return badCallProof(ensRs.extra, ensStRestored); };
     expExtra = ensRs.extra;

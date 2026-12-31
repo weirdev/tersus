@@ -16,10 +16,13 @@ import data::ast::ast {
     AstValidations
 };
 import data::codec::codec { Token };
-import data::reader::reader { nameValue, transportNames };
+import data::meta::meta { FnKind };
+import data::reader::reader { nameValue };
 import data::validator::validator { ExecutionStep, ValueRef };
 
 import mir::analysis::fninfo {
+    FnInfo,
+    FnTable,
     SplitEnv,
     bindSplitEnv,
     bindSplitLocal,
@@ -27,10 +30,17 @@ import mir::analysis::fninfo {
     ownSeenBefore,
     sourceSuffix
 };
+import mir::encode::calls { checkProofArgBounds };
 import mir::encode::lifetimes { parseLifetimeProofOp };
 import mir::encode::notes { maybeNotedProof };
 import mir::encode::proofbuilders { mkApp, mkInt, mkProofList, mkRel };
-import mir::encode::proofs { isVariantProofName, proofCheck, proofOperand, proofValue };
+import mir::encode::proofs {
+    clauseObligations,
+    isVariantProofName,
+    proofCheck,
+    proofOperand,
+    proofValue
+};
 import mir::encode::quantifiers { assumedForall, assumedImplies };
 import mir::encode::types {
     ProgramEnv,
@@ -40,9 +50,13 @@ import mir::encode::types {
     splitEnvHas,
     splitEnvLookup
 };
-import mir::encode::variants { assumeVariantPredSteps };
+import mir::encode::variants {
+    argumentVariantRequirement,
+    assumeVariantPredSteps,
+    narrowedValueParam
+};
 import mir::encode::wire {
-    BuildState, EncStep, GhostCheckWindow, GhostInt, GhostRel, ProofRule, assignStep, assumeStep, checkStep, copyProofValueMeta, copyAstValidation, emptyProofRule,
+    BuildState, EncStep, GhostCheckWindow, GhostInt, GhostRel, ProofRule, StepsResult, assignStep, localRef, assumeStep, checkStep, copyProofValueMeta, copyAstValidation, emptyProofRule,
     encStep, encStepLeft, encStepRel, encStepRight, encStepTag, expectedValidatorRel, firstCheckInRange, firstClauseIsScalarRelInBase, freshLocal, ghostFirstIsScalarRelAssert, ghostProofAssertId, ghostScalarRelOfProof, ghostSnapExtra, ghostSnapSteps, ghostStepLen, isCheckEncStep,
     lemmaATermHeadNotScalarRel, lemmaFirstCheckAt3, lemmaFirstCheckPrefix3, lemmaScalarRelAssertInBaseAt, lemmaScalarRelInBase, lemmaScalarRelOfAssertAt, lemmaScalarRelPrefix, lemmaScalarRelPrefixIf, mkScalarRelWithHead,
     proofAssertId, scalarRelAssertInBase, scalarRelInBase, scalarRelOfAssertClause, scalarRelOfProof,
@@ -50,7 +64,7 @@ import mir::encode::wire {
 };
 import mir::full::full { FullFunction, FullProgram };
 import mir::full::records { splitNodeRef, EnvEntry, entryAt, envEnd, nodeRef, statementRef };
-import mir::full::tokens { integerAt, intToken, word, wordIs };
+import mir::full::tokens { integerAt, intToken, textAt, word, wordIs };
 import mir::pack::proofs { PackTerm };
 
 struct RuleRegistry {
@@ -94,7 +108,6 @@ struct ValidationsList { pub ok: Bool, pub items: List<Int> };
 struct SubstNode { pub ok: Bool, pub extra: List<AstNode>, pub id: Int };
 struct SubstList { pub ok: Bool, pub extra: List<AstNode>, pub items: List<Int>, pub changed: Bool };
 struct RuleSectionResult { pub ruleState: RuleState, pub boundNames: HashSet<String>, pub noteSubst: HashMap<String, Int> };
-struct RuleCollectAcc { pub ok: Bool, pub rules: HashMap<String, ProofRule>, pub seen: HashSet<String> };
 struct ContractSectionResult { pub ruleState: RuleState, pub defs: List<EnvEntry> };
 struct ContractSectionAcc { pub ruleState: RuleState, pub defs: List<EnvEntry>, pub noteSubst: HashMap<String, Int> };
 
@@ -242,82 +255,52 @@ fn contractClauses(base: &List<AstNode>, extra: &List<AstNode>, root: Int) -> Va
     };
     return ValidationsList { ok: false, items: [] };
 };
-fn collectRuleRow(arena: &List<AstNode>, row: &List<Token>, acc: RuleCollectAcc) -> RuleCollectAcc ~ {
-    if !wordIs(row, 0, "ghost") { return acc; };
-    isProof = wordIs(row, 1, "proof");
-    isAxiom = wordIs(row, 1, "axiom");
-    if !isProof && !isAxiom { return acc; };
-    pos = envEnd(row, 2);
-    payload = integerAt(row, pos);
-    if pos < 0 || pos +| 1 != size(row) || payload is Option::None {
-        acc.ok = false;
-        return acc;
-    };
-    match statementRef(arena, (payload as Option::Some).value) {
-        Option::None => { acc.ok = false; return acc; },
-        Option::Some { value: decl } => {
-            if isProof {
-                match decl {
-                    AstStatement::ProofDef { n, ps, ins: insId, outs: outsId, body: bodyId } => {
-                        name = nameValue(arena, n);
-                        if HashSet::contains(&acc.seen, &name) { acc.ok = false; return acc; };
-                        params = transportNames(arena, ps);
-                        if !hasDistinctNames(&params) { acc.ok = false; return acc; };
-                        ins = validationItems(arena, insId);
-                        outs = validationItems(arena, outsId);
-                        body = validationItems(arena, bodyId);
-                        if !ins.ok || !outs.ok || !body.ok { acc.ok = false; return acc; };
-                        rule = ProofRule { params: params, ins: ins.items, outs: outs.items, hasBody: true, body: body.items };
-                        acc.seen.insert(clone(name));
-                        acc.rules.insert(name, rule);
-                        acc.ok = true;
-                        return acc;
-                    },
-                    _ => { acc.ok = false; return acc; },
+// The rules are the functions of kind Axiom or Proof, by name. A proof's body is kept for the order of rules only: it is
+// checked as the body of its function.
+fn collectRules(arena: &List<AstNode>, fns: &FnTable) -> RuleRegistry ~ {
+    let rules: HashMap<String, ProofRule> = HashMap::new();
+    ok = true;
+    for info in &fns.items {
+        if info.meta.kind = FnKind::Axiom || info.meta.kind = FnKind::Proof {
+            let params: List<String> = [];
+            let paramTypes: List<List<Token>> = [];
+            let narrowed: List<String> = [];
+            for p in &info.params {
+                li = info.locals.lookupIndex(&p);
+                if li >= 0 && (*info.locals.valueRefAt(li)).hasName {
+                    params.push(clone((*info.locals.valueRefAt(li)).name));
+                    paramTypes.push(clone((*info.locals.valueRefAt(li)).ty));
+                } else { ok = false; };
+                nv = narrowedValueParam(info, p);
+                narrowed.push(if nv is Option::Some { (nv as Option::Some).value } else { String::new() });
+            };
+            let noExtra: List<AstNode> = [];
+            ins = contractClauses(arena, &noExtra, info.requiresNode);
+            outs = contractClauses(arena, &noExtra, info.ensuresNode);
+            let body: List<Int> = [];
+            for block in &info.blocks {
+                for row in &block.lines {
+                    if wordIs(row, 0, "ghost") && wordIs(row, 1, "validation") {
+                        payload = integerAt(row, envEnd(row, 2));
+                        if payload is Option::Some {
+                            match statementRef(arena, (payload as Option::Some).value) {
+                                Option::None => { ok = false; },
+                                Option::Some { value: stmt } => {
+                                    match stmt {
+                                        AstStatement::ValidationStatement { v } => { body.push(v); },
+                                        _ => { ok = false; },
+                                    };
+                                },
+                            };
+                        };
+                    };
                 };
             };
-            match decl {
-                AstStatement::AxiomDef { n, ps, ins: insId, outs: outsId } => {
-                    name = nameValue(arena, n);
-                    if HashSet::contains(&acc.seen, &name) { acc.ok = false; return acc; };
-                    params = transportNames(arena, ps);
-                    if !hasDistinctNames(&params) { acc.ok = false; return acc; };
-                    ins = validationItems(arena, insId);
-                    outs = validationItems(arena, outsId);
-                    if !ins.ok || !outs.ok { acc.ok = false; return acc; };
-                    rule = ProofRule { params: params, ins: ins.items, outs: outs.items, hasBody: false, body: [] };
-                    acc.seen.insert(clone(name));
-                    acc.rules.insert(name, rule);
-                    acc.ok = true;
-                    return acc;
-                },
-                _ => { acc.ok = false; return acc; },
-            };
-        },
-    };
-};
-fn collectRulesInFunction(arena: &List<AstNode>, fnValue: &FullFunction, acc: RuleCollectAcc) -> RuleCollectAcc ~ {
-    for block in &fnValue.blocks {
-        for row in &block.lines {
-            acc = collectRuleRow(arena, row, acc);
-            if !acc.ok { return acc; };
+            if !ins.ok || !outs.ok || !hasDistinctNames(&params) { ok = false; };
+            rules.insert(clone(info.name), ProofRule { params: params, paramTypes: paramTypes, narrowed: narrowed, ins: ins.items, outs: outs.items, hasBody: info.meta.kind = FnKind::Proof, body: body, env: clone(info.env) });
         };
     };
-    return acc;
-};
-fn collectRules(prog: &FullProgram) -> RuleRegistry ~ {
-    let initRules: HashMap<String, ProofRule> = HashMap::new();
-    let initSeen: HashSet<String> = HashSet::new();
-    acc = RuleCollectAcc { ok: true, rules: initRules, seen: initSeen };
-    acc = collectRulesInFunction(&prog.arena, &prog.entry, acc);
-    if acc.ok {
-        for fnValue in &prog.functions {
-            if acc.ok {
-                acc = collectRulesInFunction(&prog.arena, fnValue, acc);
-            };
-        };
-    };
-    return RuleRegistry { ok: acc.ok, extra: [], rules: acc.rules };
+    return RuleRegistry { ok: ok, extra: [], rules: rules };
 };
 fn addRuleClauseDeps(arena: &List<AstNode>, clauses: &List<Int>, out: List<String>) -> List<String> ~ {
     for cid in clauses {
@@ -983,7 +966,6 @@ fn substituteProof(penv: &ProgramEnv, env: &SplitEnv, extra: List<AstNode>, defi
 fn ruleProofClosed(
     penv: &ProgramEnv,
     env: &SplitEnv,
-    allowFnHeads: Bool,
     extra: &List<AstNode>,
     boundNames: &HashSet<String>,
     bound: &HashSet<String>,
@@ -1005,21 +987,21 @@ fn ruleProofClosed(
                     if HashSet::contains(bound, &name) || HashSet::contains(boundNames, &name) { return true; };
                     if isCallHead {
                         if isProofBuiltinHeadName(&name) { return true; };
-                        if allowFnHeads && (isCallName(penv, env, &name) || penv.instanceTargets.contains(&name)) { return true; };
+                        if isCallName(penv, env, &name) || penv.instanceTargets.contains(&name) { return true; };
                     };
                     return false;
                 },
                 AstProof::TupleIndex { target, index: _ } => {
-                    return ruleProofClosed(penv, env, allowFnHeads, extra, boundNames, bound, target, false);
+                    return ruleProofClosed(penv, env, extra, boundNames, bound, target, false);
                 },
                 AstProof::Implies { lhs, rhs } => {
-                    return ruleProofClosed(penv, env, allowFnHeads, extra, boundNames, bound, lhs, false)
-                        && ruleProofClosed(penv, env, allowFnHeads, extra, boundNames, bound, rhs, false);
+                    return ruleProofClosed(penv, env, extra, boundNames, bound, lhs, false)
+                        && ruleProofClosed(penv, env, extra, boundNames, bound, rhs, false);
                 },
                 AstProof::FApp { f, xs } => {
-                    if !ruleProofClosed(penv, env, allowFnHeads, extra, boundNames, bound, f, true) { return false; };
+                    if !ruleProofClosed(penv, env, extra, boundNames, bound, f, true) { return false; };
                     for argId in splitTermItems(&penv.baseArena, extra, xs) {
-                        if !ruleProofClosed(penv, env, allowFnHeads, extra, boundNames, bound, argId, false) { return false; };
+                        if !ruleProofClosed(penv, env, extra, boundNames, bound, argId, false) { return false; };
                     };
                     return true;
                 },
@@ -1028,9 +1010,9 @@ fn ruleProofClosed(
                     nextBound = clone(bound);
                     nextBound.insert(index);
                     for gId in splitTermItems(&penv.baseArena, extra, gs) {
-                        if !ruleProofClosed(penv, env, allowFnHeads, extra, boundNames, &nextBound, gId, false) { return false; };
+                        if !ruleProofClosed(penv, env, extra, boundNames, &nextBound, gId, false) { return false; };
                     };
-                    return ruleProofClosed(penv, env, allowFnHeads, extra, boundNames, &nextBound, b, false);
+                    return ruleProofClosed(penv, env, extra, boundNames, &nextBound, b, false);
                 },
                 _ => { return false; },
             };
@@ -1104,6 +1086,9 @@ fn callsFunction(penv: &ProgramEnv, extra: &List<AstNode>, env: &SplitEnv, id: I
         return false;
     };
     if t is PackTerm::Quantifier {
+        for g in splitTermItems(&penv.baseArena, extra, (t as PackTerm::Quantifier).gs) {
+            if callsFunction(penv, extra, env, g) { return true; };
+        };
         return callsFunction(penv, extra, env, (t as PackTerm::Quantifier).b);
     };
     if t is PackTerm::Implies {
@@ -1207,7 +1192,8 @@ fn ruleAssertionAssumeScalar(penv: &ProgramEnv, proofId: Int, relG: GhostRel, in
     inEnv = input.env;
     inNextLocal = input.nextLocal;
     savedAssume = inState.symbols.inAssume;
-    inState.symbols.inAssume = true;
+    // (what an axiom states is assumed, but nothing else checks what its terms need)
+    inState.symbols.inAssume = !inState.symbols.inAxiom;
     result = proofCheck(penv, inExtra, &inEnv, proofId, inState);
     if !result.ok {
         badSt = result.state;
@@ -1219,7 +1205,7 @@ fn ruleAssertionAssumeScalar(penv: &ProgramEnv, proofId: Int, relG: GhostRel, in
     resVal = result.value;
     resState = result.state;
     resState.symbols.inAssume = savedAssume;
-    keepAll = callsFunction(penv, &resExtra, &inEnv, proofId);
+    keepAll = resState.symbols.inAxiom || callsFunction(penv, &resExtra, &inEnv, proofId);
     assumed = assumedSteps(inSteps, &resSteps, &resVal, true, keepAll);
     return RuleState { ok: assumed.ok, extra: resExtra, steps: assumed.steps, state: resState, env: inEnv, nextLocal: inNextLocal };
 };
@@ -1257,6 +1243,7 @@ fn ruleAssertionAssumeGeneral(penv: &ProgramEnv, proofId: Int, input: RuleState)
             outState.symbols.inAssume = savedAssume;
         },
         _ => {
+            outState.symbols.inAssume = !outState.symbols.inAxiom;
             result = proofCheck(penv, outExtra, &inEnv, proofId, outState);
             outExtra = result.extra;
             outState = result.state;
@@ -1264,7 +1251,7 @@ fn ruleAssertionAssumeGeneral(penv: &ProgramEnv, proofId: Int, input: RuleState)
             if result.ok {
                 resSteps = result.steps;
                 resVal = result.value;
-                keepAll = callsFunction(penv, &outExtra, &inEnv, proofId);
+                keepAll = outState.symbols.inAxiom || callsFunction(penv, &outExtra, &inEnv, proofId);
                 assumed = assumedSteps(outSteps, &resSteps, &resVal, true, keepAll);
                 outOk = assumed.ok;
                 outSteps = assumed.steps;
@@ -1513,30 +1500,22 @@ fn appendDefAssignStep(inSteps: List<EncStep>, more: &List<EncStep>, assumeMode:
     };
     return AssumedSteps { ok: true, steps: appendStepsPush(inSteps, more, assignStep(local, val)) };
 };
-fn isolatedRuleEnv(forAxiom: Bool, callerEnv: &SplitEnv, paramOwn: List<EnvEntry>, paramNames: &HashSet<String>) -> SplitEnv ~ {
-    if !forAxiom {
-        return SplitEnv { own: paramOwn, oldOwn: [], sharedIdx: 0 - 1, onlyFnShared: false };
+// A rule sees its parameters and the functions of its own declaration, never the caller's names
+fn isolatedRuleEnv(rule: &ProofRule, paramOwn: List<EnvEntry>, paramNames: &HashSet<String>) -> SplitEnv ~ {
+    for e in &rule.env.own {
+        if isFnConstTokens(&e.value) && !HashSet::contains(paramNames, &e.name) { paramOwn.push(clone(e)); };
     };
-    own = paramOwn;
-    nOwn = size(&callerEnv.own);
-    for i in 0..nOwn {
-        e = get(&callerEnv.own, i);
-        if !ownSeenBefore(&callerEnv.own, i, &e.name) && isFnConstTokens(&e.value) && !HashSet::contains(paramNames, &e.name) {
-            own.push(clone(e));
-        };
-    };
-    return SplitEnv { own: own, oldOwn: [], sharedIdx: callerEnv.sharedIdx, onlyFnShared: true };
+    return SplitEnv { own: paramOwn, oldOwn: [], sharedIdx: rule.env.sharedIdx, onlyFnShared: true };
 };
 fn ruleProofClosedTop(
     penv: &ProgramEnv,
     env: &SplitEnv,
-    allowFnHeads: Bool,
     extra: &List<AstNode>,
     boundNames: &HashSet<String>,
     id: Int
 ) -> Bool ~ {
     let emptyBound: HashSet<String> = HashSet::new();
-    return ruleProofClosed(penv, env, allowFnHeads, extra, boundNames, &emptyBound, id, false);
+    return ruleProofClosed(penv, env, extra, boundNames, &emptyBound, id, false);
 };
 fn runRuleAssertCheck(
     penv: &ProgramEnv,
@@ -1570,7 +1549,6 @@ fn runRuleAssertCheck(
 };
 fn applyRuleSectionAssertCheck(
     penv: &ProgramEnv,
-    forAxiom: Bool,
     rawP: Int,
     acc: RuleSectionResult
 ) -> RuleSectionResult
@@ -1589,12 +1567,44 @@ fn applyRuleSectionAssertCheck(
             => scalarRelInBase(penv.baseArena, rawP).found === true
             => encStepRel(get(return.ruleState.steps, size(return.ruleState.steps) - 1)) === expectedValidatorRel(scalarRelInBase(penv.baseArena, rawP).rel);
     }] ~ {
-    if !ruleProofClosedTop(penv, &acc.ruleState.env, forAxiom, &acc.ruleState.extra, &acc.boundNames, rawP) {
+    if !ruleProofClosedTop(penv, &acc.ruleState.env, &acc.ruleState.extra, &acc.boundNames, rawP) {
         acc.ruleState.ok = false;
         return acc;
     };
     nextRs = runRuleAssertCheck(penv, rawP, &acc.noteSubst, acc.ruleState);
     return RuleSectionResult { ruleState: nextRs, boundNames: acc.boundNames, noteSubst: acc.noteSubst };
+};
+// (the function of a trait, of another language, or an axiom, has a contract and no body)
+fn ensuresUnproved(callee: &FnInfo) -> Bool ~ {
+    return callee.meta.kind = FnKind::TraitStub || callee.meta.kind = FnKind::ExternFn || callee.meta.kind = FnKind::Axiom;
+};
+// The marks that take the terms of an assumed contract for ones checked where its function is proved
+struct TermMarks { inEnsures: Bool, skipsRanges: Bool, inAssume: Bool };
+fn checkTerms(state: &mut BuildState) -> TermMarks writes(state) ~ {
+    inEnsures = mem::replace(&mut state.inCalleeEnsures, false);
+    skipsRanges = mem::replace(&mut state.symbols.skipIntRangeChecks, false);
+    inAssume = mem::replace(&mut state.symbols.inAssume, false);
+    return TermMarks { inEnsures: inEnsures, skipsRanges: skipsRanges, inAssume: inAssume };
+};
+fn assumeTerms(state: &mut BuildState, marks: &TermMarks) -> Bool writes(state) ~ {
+    state.inCalleeEnsures = marks.inEnsures;
+    state.symbols.skipIntRangeChecks = marks.skipsRanges;
+    state.symbols.inAssume = marks.inAssume;
+    return true;
+};
+// Nothing else proves an axiom, and what is assumed of a conditional or quantified clause leaves out what its terms need
+// (a cast or a `push` under its guard, whether or not the clause calls a function)
+fn checkAxiomTerms(penv: &ProgramEnv, id: Int, input: RuleState) -> RuleState
+    [{}]
+    [{
+        affirm size(return.steps) >= size(input.steps);
+        affirm forall i in 0..size(input.steps): get(return.steps, i) === get(input.steps, i);
+    }] ~ {
+    term = splitTermView(&penv.baseArena, &input.extra, id);
+    if !(term is PackTerm::Quantifier) && !(term is PackTerm::Implies) { return input; };
+    if input.state.inCalleeEnsures { return input; };
+    needed = clauseObligations(penv, input.extra, &input.env, id, input.state);
+    return RuleState { ok: input.ok && needed.ok, extra: needed.extra, steps: appendSteps(input.steps, &needed.steps), state: needed.state, env: input.env, nextLocal: input.nextLocal };
 };
 fn runRuleAssertAssume(
     penv: &ProgramEnv,
@@ -1615,12 +1625,17 @@ fn runRuleAssertAssume(
             => scalarRelInBase(penv.baseArena, rawP).found === true
             => encStepRel(get(return.steps, size(return.steps) - 1)) === expectedValidatorRel(scalarRelInBase(penv.baseArena, rawP).rel);
     }] ~ {
+    if input.state.symbols.inAxiom {
+        ready = checkAxiomTerms(penv, rawP, input);
+        if !ready.ok { return ready; };
+        ghost dReady = lemmaScalarRelInBase(&penv.baseArena, &ready.extra, rawP);
+        return ruleAssertionAssume(penv, rawP, ready);
+    };
     ghost dBase = lemmaScalarRelInBase(&penv.baseArena, &input.extra, rawP);
     return ruleAssertionAssume(penv, rawP, input);
 };
 fn applyRuleSectionAssertAssume(
     penv: &ProgramEnv,
-    forAxiom: Bool,
     rawP: Int,
     acc: RuleSectionResult
 ) -> RuleSectionResult
@@ -1638,7 +1653,7 @@ fn applyRuleSectionAssertAssume(
             => scalarRelInBase(penv.baseArena, rawP).found === true
             => encStepRel(get(return.ruleState.steps, size(return.ruleState.steps) - 1)) === expectedValidatorRel(scalarRelInBase(penv.baseArena, rawP).rel);
     }] ~ {
-    if !ruleProofClosedTop(penv, &acc.ruleState.env, forAxiom, &acc.ruleState.extra, &acc.boundNames, rawP) {
+    if !ruleProofClosedTop(penv, &acc.ruleState.env, &acc.ruleState.extra, &acc.boundNames, rawP) {
         acc.ruleState.ok = false;
         return acc;
     };
@@ -1647,7 +1662,6 @@ fn applyRuleSectionAssertAssume(
 };
 fn applyRuleSectionAssertWithNotes(
     penv: &ProgramEnv,
-    forAxiom: Bool,
     assumeMode: Bool,
     rawP: Int,
     acc: RuleSectionResult
@@ -1660,13 +1674,12 @@ fn applyRuleSectionAssertWithNotes(
     }] ~ {
     if !acc.ruleState.ok { return acc; };
     if assumeMode {
-        return applyRuleSectionAssertAssume(penv, forAxiom, rawP, acc);
+        return applyRuleSectionAssertAssume(penv, rawP, acc);
     };
-    return applyRuleSectionAssertCheck(penv, forAxiom, rawP, acc);
+    return applyRuleSectionAssertCheck(penv, rawP, acc);
 };
 fn applyRuleSectionDefWithNotes(
     penv: &ProgramEnv,
-    forAxiom: Bool,
     assumeMode: Bool,
     defN: Int,
     defE: Int,
@@ -1697,7 +1710,7 @@ fn applyRuleSectionDefWithNotes(
     inNextLocal = rs.nextLocal;
     converted = exprToProof(&penv.baseArena, outExtra, defE);
     outExtra = converted.extra;
-    if converted.ok && ruleProofClosedTop(penv, &outEnv, forAxiom, &outExtra, &boundNames, converted.id) {
+    if converted.ok && ruleProofClosedTop(penv, &outEnv, &outExtra, &boundNames, converted.id) {
         res = proofOperand(penv, outExtra, &outEnv, converted.id, outState);
         outExtra = res.extra;
         outState = res.state;
@@ -1706,7 +1719,8 @@ fn applyRuleSectionDefWithNotes(
             defLocal = saved.id;
             outState = saved.state;
             dDt0 = recordTempTypeFromHint(penv, &mut outState, defLocal, &res.value, res.tyHint);
-            app = appendDefAssignStep(outSteps, &res.steps, assumeMode, defLocal, res.value);
+            // (an axiom is not proved, so nothing else checks what its definitions need)
+            app = appendDefAssignStep(outSteps, &res.steps, assumeMode && !outState.symbols.inAxiom, defLocal, res.value);
             outSteps = app.steps;
             if app.ok {
                 if outState.keepNotes {
@@ -1730,7 +1744,6 @@ fn applyRuleSectionDefWithNotes(
 };
 fn applyRuleSectionRewriteWithNotes(
     penv: &ProgramEnv,
-    forAxiom: Bool,
     assumeMode: Bool,
     ruleId: Int,
     acc: RuleSectionResult
@@ -1763,7 +1776,7 @@ fn applyRuleSectionRewriteWithNotes(
         return acc;
     };
     if ruleKind = 1 {
-        if !ruleProofClosedTop(penv, &acc.ruleState.env, forAxiom, &acc.ruleState.extra, &acc.boundNames, rawP) {
+        if !ruleProofClosedTop(penv, &acc.ruleState.env, &acc.ruleState.extra, &acc.boundNames, rawP) {
             acc.ruleState.ok = false;
             return acc;
         };
@@ -1771,17 +1784,16 @@ fn applyRuleSectionRewriteWithNotes(
         zero = mkInt(&penv.baseArena, ex0, 0);
         gt = mkRel(&penv.baseArena, zero.extra, AstRel::Gt, rawP, zero.id);
         acc.ruleState.extra = gt.extra;
-        return applyRuleSectionAssertWithNotes(penv, forAxiom, assumeMode, gt.id, acc);
+        return applyRuleSectionAssertWithNotes(penv, assumeMode, gt.id, acc);
     };
     if ruleKind = 2 {
-        return applyRuleSectionAssertWithNotes(penv, forAxiom, assumeMode, rawP, acc);
+        return applyRuleSectionAssertWithNotes(penv, assumeMode, rawP, acc);
     };
     acc.ruleState.ok = false;
     return acc;
 };
 fn applyRuleSectionClauseNonAssert(
     penv: &ProgramEnv,
-    forAxiom: Bool,
     assumeMode: Bool,
     clause: &AstValidation,
     acc: RuleSectionResult
@@ -1795,17 +1807,16 @@ fn applyRuleSectionClauseNonAssert(
     if !acc.ruleState.ok { return acc; };
     if (*clause) is AstValidation::AssignProofVar {
         def = (*clause) as AstValidation::AssignProofVar;
-        return applyRuleSectionDefWithNotes(penv, forAxiom, assumeMode, def.n, def.e, acc);
+        return applyRuleSectionDefWithNotes(penv, assumeMode, def.n, def.e, acc);
     };
     if (*clause) is AstValidation::Rewrite {
-        return applyRuleSectionRewriteWithNotes(penv, forAxiom, assumeMode, ((*clause) as AstValidation::Rewrite).r, acc);
+        return applyRuleSectionRewriteWithNotes(penv, assumeMode, ((*clause) as AstValidation::Rewrite).r, acc);
     };
     acc.ruleState.ok = false;
     return acc;
 };
 fn applyRuleSectionClauseBaseCheck(
     penv: &ProgramEnv,
-    forAxiom: Bool,
     clauseId: Int,
     acc: RuleSectionResult
 ) -> RuleSectionResult
@@ -1835,13 +1846,12 @@ fn applyRuleSectionClauseBaseCheck(
         rawP = ((*val) as AstValidation::ProofAssert).p;
         ghost paId = ghostProofAssertId(val);
         affirm paId = rawP;
-        return applyRuleSectionAssertCheck(penv, forAxiom, rawP, acc);
+        return applyRuleSectionAssertCheck(penv, rawP, acc);
     };
-    return applyRuleSectionClauseNonAssert(penv, forAxiom, false, val, acc);
+    return applyRuleSectionClauseNonAssert(penv, false, val, acc);
 };
 fn applyRuleSectionClauseBaseAssume(
     penv: &ProgramEnv,
-    forAxiom: Bool,
     clauseId: Int,
     acc: RuleSectionResult
 ) -> RuleSectionResult
@@ -1874,13 +1884,12 @@ fn applyRuleSectionClauseBaseAssume(
         rawP = ((*val) as AstValidation::ProofAssert).p;
         ghost paId = ghostProofAssertId(val);
         affirm paId = rawP;
-        return applyRuleSectionAssertAssume(penv, forAxiom, rawP, acc);
+        return applyRuleSectionAssertAssume(penv, rawP, acc);
     };
-    return applyRuleSectionClauseNonAssert(penv, forAxiom, true, val, acc);
+    return applyRuleSectionClauseNonAssert(penv, true, val, acc);
 };
 fn applyRuleSectionClauseExtra(
     penv: &ProgramEnv,
-    forAxiom: Bool,
     assumeMode: Bool,
     clauseId: Int,
     acc: RuleSectionResult
@@ -1897,13 +1906,12 @@ fn applyRuleSectionClauseExtra(
     };
     clause = clone((get(&acc.ruleState.extra, ei) as AstNode::Validation).value);
     if clause is AstValidation::ProofAssert {
-        return applyRuleSectionAssertWithNotes(penv, forAxiom, assumeMode, (clause as AstValidation::ProofAssert).p, acc);
+        return applyRuleSectionAssertWithNotes(penv, assumeMode, (clause as AstValidation::ProofAssert).p, acc);
     };
-    return applyRuleSectionClauseNonAssert(penv, forAxiom, assumeMode, &clause, acc);
+    return applyRuleSectionClauseNonAssert(penv, assumeMode, &clause, acc);
 };
 fn applyRuleSectionClauseWithNotes(
     penv: &ProgramEnv,
-    forAxiom: Bool,
     assumeMode: Bool,
     clauseId: Int,
     acc: RuleSectionResult
@@ -1941,12 +1949,12 @@ fn applyRuleSectionClauseWithNotes(
         return acc;
     };
     if clauseId < bn {
-        if assumeMode { return applyRuleSectionClauseBaseAssume(penv, forAxiom, clauseId, acc); };
-        return applyRuleSectionClauseBaseCheck(penv, forAxiom, clauseId, acc);
+        if assumeMode { return applyRuleSectionClauseBaseAssume(penv, clauseId, acc); };
+        return applyRuleSectionClauseBaseCheck(penv, clauseId, acc);
     };
     affirm clauseId >= size(penv.baseArena);
     affirm scalarRelAssertInBase(penv.baseArena, clauseId).found === false;
-    return applyRuleSectionClauseExtra(penv, forAxiom, assumeMode, clauseId, acc);
+    return applyRuleSectionClauseExtra(penv, assumeMode, clauseId, acc);
 };
 fn emptyRuleSectionFail(extra: List<AstNode>, steps: List<EncStep>, state: BuildState, nextLocal: Int) -> RuleSectionResult
     [{}]
@@ -1959,9 +1967,63 @@ fn emptyRuleSectionFail(extra: List<AstNode>, steps: List<EncStep>, state: Build
         noteSubst: emptyNotes
     };
 };
+// A parameter's type bounds its argument, which a proof term does not (`n + 1` of an Int). The clauses after the arguments
+// are the rule's: an axiom's are read as an axiom's, whose terms nothing else checks
+fn checkRuleArgs(penv: &ProgramEnv, rule: &ProofRule, assumeInputs: Bool, acc: RuleSectionResult) -> RuleSectionResult
+    [{}]
+    [{
+        affirm size(return.ruleState.steps) >= size(acc.ruleState.steps);
+        affirm forall k in 0..size(acc.ruleState.steps): get(return.ruleState.steps, k) === get(acc.ruleState.steps, k);
+    }] ~ {
+    ghost initLen = ghostStepLen(&acc.ruleState.steps);
+    RuleState { ok: curOk, extra: curExtra, steps: curSteps, state: curState, env: ruleEnv, nextLocal: curNext } = acc.ruleState;
+    n = if assumeInputs { 0 } else { size(&rule.params) };
+    i = 0;
+    while i < n
+        [{
+            affirm i >= 0;
+            affirm size(curSteps) >= initLen;
+            affirm forall k in 0..initLen: get(curSteps, k) === get(acc.ruleState.steps, k);
+        }] ~ {
+        if i < size(&rule.paramTypes) && i < size(&rule.params) {
+            at = entryAt(&ruleEnv.own, &get(rule.params, i));
+            local = if at >= 0 && at < size(&ruleEnv.own) { integerAt(&get(ruleEnv.own, at).value, 1) } else { Option::None };
+            if local is Option::None {
+                curOk = false;
+            } else {
+                argRef = localRef((local as Option::Some).value);
+                bounded = checkProofArgBounds(penv, &get(rule.paramTypes, i), &argRef, [], curState);
+                curState = bounded.state;
+                curSteps = appendSteps(curSteps, &bounded.steps);
+                if !bounded.ok { curOk = false; };
+                // (a parameter of one variant's type takes only that variant, as at a call)
+                if i < size(&rule.narrowed) && size(&get(rule.narrowed, i).bytes) > 0 {
+                    if curState.inTemplate {
+                        curOk = false;
+                    } else {
+                        req = argumentVariantRequirement(&get(rule.narrowed, i), argRef, curState);
+                        curState = req.state;
+                        let tag: List<EncStep> = [req.value];
+                        curSteps = appendSteps(curSteps, &tag);
+                    };
+                };
+            };
+        };
+        i = i + 1;
+    };
+    if !rule.hasBody {
+        curState.symbols.inAxiom = true;
+        curState.symbols.inUnprovedEnsures = true;
+    };
+    return RuleSectionResult {
+        ruleState: RuleState { ok: curOk, extra: curExtra, steps: curSteps, state: curState, env: ruleEnv, nextLocal: curNext },
+        boundNames: acc.boundNames,
+        noteSubst: acc.noteSubst
+    };
+};
 fn bindRuleCallArgs(
     penv: &ProgramEnv,
-    forAxiom: Bool,
+    rule: &ProofRule,
     params: &List<String>,
     args: &List<Int>,
     assumeInputs: Bool,
@@ -2032,7 +2094,7 @@ fn bindRuleCallArgs(
         };
         i = i + 1;
     };
-    ruleEnv = if ok { isolatedRuleEnv(forAxiom, inEnv, paramOwn, &boundNames) } else { SplitEnv { own: [], oldOwn: [], sharedIdx: 0 - 1, onlyFnShared: false } };
+    ruleEnv = if ok { isolatedRuleEnv(rule, paramOwn, &boundNames) } else { SplitEnv { own: [], oldOwn: [], sharedIdx: 0 - 1, onlyFnShared: false } };
     return RuleSectionResult {
         ruleState: RuleState { ok: ok, extra: curExtra, steps: curSteps, state: curState, env: ruleEnv, nextLocal: inNextLocal },
         boundNames: boundNames,
@@ -2041,7 +2103,6 @@ fn bindRuleCallArgs(
 };
 fn applyRuleInsTail(
     penv: &ProgramEnv,
-    forAxiom: Bool,
     assumeInputs: Bool,
     clauses: &List<Int>,
     win: GhostCheckWindow,
@@ -2100,7 +2161,7 @@ fn applyRuleInsTail(
         if !acc.ruleState.ok { return acc; };
         ghost prevLen = ghostStepLen(&acc.ruleState.steps);
         ghost prevStepsSnap = ghostSnapSteps(&acc.ruleState.steps);
-        nextAcc = applyRuleSectionClauseWithNotes(penv, forAxiom, assumeInputs, get(clauses, k), acc);
+        nextAcc = applyRuleSectionClauseWithNotes(penv, assumeInputs, get(clauses, k), acc);
         ghost nextLen = ghostStepLen(&nextAcc.ruleState.steps);
         ghost dKeep = lemmaFirstCheckPrefix3(assumeInputs, nextAcc.ruleState.ok, win.flag, &prevStepsSnap, &nextAcc.ruleState.steps, win.startLen, prevLen, nextLen);
         acc = nextAcc;
@@ -2110,7 +2171,6 @@ fn applyRuleInsTail(
 };
 fn applyRuleInsClauses(
     penv: &ProgramEnv,
-    forAxiom: Bool,
     assumeInputs: Bool,
     clauses: &List<Int>,
     startLenG: GhostInt,
@@ -2139,12 +2199,12 @@ fn applyRuleInsClauses(
     nCl = size(clauses);
     if nCl <= 0 { return argAcc; };
     ghost c0IsSr = firstClauseIsScalarRelInBase(&penv.baseArena, clauses);
-    acc1 = applyRuleSectionClauseWithNotes(penv, forAxiom, assumeInputs, get(clauses, 0), argAcc);
+    acc1 = applyRuleSectionClauseWithNotes(penv, assumeInputs, get(clauses, 0), argAcc);
     ghost acc1Len = ghostStepLen(&acc1.ruleState.steps);
     ghost dFirst = lemmaFirstCheckAt3(assumeInputs, acc1.ruleState.ok, c0IsSr, &acc1.ruleState.steps, startLenG.v, acc1Len);
     if nCl <= 1 { return acc1; };
     ghost win = GhostCheckWindow { startLen: startLenG.v, flag: c0IsSr };
-    return applyRuleInsTail(penv, forAxiom, assumeInputs, clauses, win, acc1);
+    return applyRuleInsTail(penv, assumeInputs, clauses, win, acc1);
 };
 struct RuleInsWithEnv { pub ok: Bool, pub ruleState: RuleState, pub boundNames: HashSet<String>, pub noteSubst: HashMap<String, Int>, pub callerEnv: SplitEnv };
 fn makeRuleInsWithEnv(section: RuleSectionResult, callerEnv: SplitEnv) -> RuleInsWithEnv
@@ -2154,7 +2214,6 @@ fn makeRuleInsWithEnv(section: RuleSectionResult, callerEnv: SplitEnv) -> RuleIn
 };
 fn finishRuleInsWithEnv(
     penv: &ProgramEnv,
-    forAxiom: Bool,
     assumeInputs: Bool,
     clauses: &List<Int>,
     startLenG: GhostInt,
@@ -2182,7 +2241,7 @@ fn finishRuleInsWithEnv(
             => firstCheckInRange(return.ruleState.steps, startLenG.v, size(return.ruleState.steps))
                 < size(return.ruleState.steps);
     }] ~ {
-    sec = applyRuleInsClauses(penv, forAxiom, assumeInputs, clauses, startLenG, argAcc);
+    sec = applyRuleInsClauses(penv, assumeInputs, clauses, startLenG, argAcc);
     return makeRuleInsWithEnv(sec, callerEnv);
 };
 fn applyUserRewriteInsChecked(
@@ -2215,11 +2274,12 @@ fn applyUserRewriteInsChecked(
                 < size(return.ruleState.steps);
     }] ~ {
     ghost startLen = ghostStepLen(&inSteps);
-    forAxiom = !rule.hasBody;
-    argAcc = bindRuleCallArgs(penv, forAxiom, &rule.params, args, assumeInputs, noteSubst, inExtra, inSteps, inState, &inEnv, inNextLocal);
+    bound = bindRuleCallArgs(penv, rule, &rule.params, args, assumeInputs, noteSubst, inExtra, inSteps, inState, &inEnv, inNextLocal);
+    if !bound.ruleState.ok { return makeRuleInsWithEnv(bound, inEnv); };
+    argAcc = checkRuleArgs(penv, rule, assumeInputs, bound);
     if !argAcc.ruleState.ok { return makeRuleInsWithEnv(argAcc, inEnv); };
     ghost startLenG = GhostInt { v: startLen };
-    return finishRuleInsWithEnv(penv, forAxiom, assumeInputs, &rule.ins, startLenG, argAcc, inEnv);
+    return finishRuleInsWithEnv(penv, assumeInputs, &rule.ins, startLenG, argAcc, inEnv);
 };
 fn failRuleInsWithEnv(extra: List<AstNode>, steps: List<EncStep>, state: BuildState, callerEnv: SplitEnv, nextLocal: Int) -> RuleInsWithEnv
     [{}]
@@ -2292,11 +2352,10 @@ fn applyUserRewriteOuts(penv: &ProgramEnv, rule: &ProofRule, accIn: RuleSectionR
             => encStepRel(get(return.ruleState.steps, size(return.ruleState.steps) - 1)) === expectedValidatorRel(scalarRelAssertInBase(penv.baseArena, get(rule.outs, 0)).rel);
     }] ~ {
     if !accIn.ruleState.ok { return accIn; };
-    forAxiom = !rule.hasBody;
     nCl = size(&rule.outs);
     if nCl <= 0 { return accIn; };
     ghost initLen = ghostStepLen(&accIn.ruleState.steps);
-    acc1 = applyRuleSectionClauseWithNotes(penv, forAxiom, true, get(&rule.outs, 0), accIn);
+    acc1 = applyRuleSectionClauseWithNotes(penv, true, get(&rule.outs, 0), accIn);
     if !acc1.ruleState.ok || nCl <= 1 { return acc1; };
     acc = acc1;
     k = 1;
@@ -2309,7 +2368,7 @@ fn applyUserRewriteOuts(penv: &ProgramEnv, rule: &ProofRule, accIn: RuleSectionR
             affirm forall i in 0..initLen: get(acc.ruleState.steps, i) === get(accIn.ruleState.steps, i);
         }] ~ {
         if !acc.ruleState.ok { return acc; };
-        acc = applyRuleSectionClauseWithNotes(penv, forAxiom, true, get(&rule.outs, k), acc);
+        acc = applyRuleSectionClauseWithNotes(penv, true, get(&rule.outs, k), acc);
         k = k + 1;
     };
     return acc;
@@ -2505,7 +2564,8 @@ fn applyUserRewriteRuleCtx(penv: &ProgramEnv, rule: &ProofRule, argsId: Int, ctx
             => encStepRel(get(return.steps, size(return.steps) - 1)) === expectedValidatorRel(scalarRelAssertInBase(penv.baseArena, get(rule.outs, 0)).rel);
     }] ~ {
     if !input.ok { return input; };
-    if ruleContextAssumesInputs(ctx) {
+    // (a rule's input in a contract nothing proves, an extern's or a trait's, is checked at each use)
+    if ruleContextAssumesInputs(ctx) && !input.state.symbols.inUnprovedEnsures {
         return applyUserRewriteRuleAssumed(penv, rule, argsId, noteSubst, input);
     };
     return applyUserRewriteRuleChecked(penv, rule, argsId, noteSubst, input);
@@ -2518,12 +2578,32 @@ fn applyUserRewriteWithCtx(penv: &ProgramEnv, nameId: Int, argsId: Int, ctx: Rul
         affirm forall i in 0..size(input.steps): get(return.steps, i) === get(input.steps, i);
     }] ~ {
     if !input.ok { return input; };
-    name = splitNameValue(&penv.baseArena, &input.extra, nameId);
+    name = ruleTarget(penv, &input.env, splitNameValue(&penv.baseArena, &input.extra, nameId));
     if !penv.rules.contains(&name) {
         input.ok = false;
         return input;
     };
-    return applyUserRewriteRuleCtx(penv, penv.rules.lookupRef(&name), argsId, ctx, noteSubst, input);
+    rule = penv.rules.lookupRef(&name);
+    wasAxiom = input.state.symbols.inAxiom;
+    if !input.state.symbols.inUnprovedEnsures {
+        used = applyUserRewriteRuleCtx(penv, rule, argsId, ctx, noteSubst, input);
+        used.state.symbols.inAxiom = wasAxiom;
+        used.state.symbols.inUnprovedEnsures = false;
+        return used;
+    };
+    // Where nothing proves the contract, nothing has checked the terms of a rule it uses either
+    asProved = checkTerms(&mut input.state);
+    res = applyUserRewriteRuleCtx(penv, rule, argsId, ctx, noteSubst, input);
+    dTerms = assumeTerms(&mut res.state, &asProved);
+    res.state.symbols.inAxiom = wasAxiom;
+    res.state.symbols.inUnprovedEnsures = true;
+    return res;
+};
+// A rewrite names its rule as a call names its function
+fn ruleTarget(penv: &ProgramEnv, env: &SplitEnv, name: String) -> String ~ {
+    lu = splitEnvLookup(&penv.sharedData, env, &name);
+    if lu.found && isFnConstTokens(&lu.value) { return textAt(&lu.value, 2); };
+    return name;
 };
 fn assumeProof(penv: &ProgramEnv, proofId: Int, input: RuleState) -> RuleState
     [{}]
@@ -2921,9 +3001,13 @@ fn contractStepAssignProofVarWithDefs(penv: &ProgramEnv, assumeMode: Bool, nameI
         converted = exprToProof(&penv.baseArena, outExtra, exprId);
         outExtra = converted.extra;
         if converted.ok {
+            // (where nothing proves the contract, nothing else checks what its definitions need)
+            unproved = outState.symbols.inUnprovedEnsures;
+            asProved = if unproved { checkTerms(&mut outState) } else { TermMarks { inEnsures: false, skipsRanges: false, inAssume: false } };
             res = proofOperand(penv, outExtra, &outEnv, converted.id, outState);
             outExtra = res.extra;
             outState = res.state;
+            if unproved { dTerms = assumeTerms(&mut outState, &asProved); };
             if res.ok {
                 resSteps = res.steps;
                 resVal = res.value;
@@ -2931,7 +3015,7 @@ fn contractStepAssignProofVarWithDefs(penv: &ProgramEnv, assumeMode: Bool, nameI
                 local = saved.id;
                 outState = copyProofValueMeta(saved.state, &resVal, local);
                 dDt1 = recordTempTypeFromHint(penv, &mut outState, local, &resVal, res.tyHint);
-                app = appendDefAssignStep(outSteps, &resSteps, assumeMode, local, resVal);
+                app = appendDefAssignStep(outSteps, &resSteps, assumeMode && !unproved, local, resVal);
                 outSteps = app.steps;
                 if app.ok {
                     if outState.keepNotes {

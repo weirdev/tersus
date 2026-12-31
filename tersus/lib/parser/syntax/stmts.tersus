@@ -712,6 +712,9 @@ fn statementsFinal(sourceText: &lex::LexedSource, st: St) -> Res<List<Int>> ~ {
     if atKind(sourceText, s, lex::TokenKind::KwExtern) {
         return externStatements(sourceText, s);
     };
+    if atKind(sourceText, s, lex::TokenKind::KwAxiom) || atKind(sourceText, s, lex::TokenKind::KwProof) {
+        return ruleStatements(sourceText, s);
+    };
     if atKind(sourceText, s, lex::TokenKind::KwBuiltin) {
         return builtinStatements(sourceText, s);
     };
@@ -819,8 +822,8 @@ fn linearStatements(sourceText: &lex::LexedSource, st: St) -> Res<List<Int>> ~ {
             AstStatement::Let { n: a, e: b } => { isStruct = false; },
             AstStatement::Return { e: a } => { isStruct = false; },
             AstStatement::ValidationStatement { v: a } => { isStruct = false; },
-            AstStatement::AxiomDef { n: a, ps: b, ins: c, outs: d } => { isStruct = false; },
-            AstStatement::ProofDef { n: a, ps: b, ins: c, outs: d, body: e } => { isStruct = false; },
+            AstStatement::AxiomDef { n: a } => { isStruct = false; },
+            AstStatement::ProofDef { n: a } => { isStruct = false; },
             AstStatement::Block { xs: a } => { isStruct = false; },
             AstStatement::If { e: a, a: b, b: c } => { isStruct = false; },
             AstStatement::While { e: a, vs: b, t: c, xs: d } => { isStruct = false; },
@@ -936,6 +939,29 @@ fn ghostStatements(sourceText: &lex::LexedSource, st: St) -> Res<List<Int>> ~ {
     if gdOk is Option::None { return Res<List<Int>> { st: gdState, out: Option::None }; };
     out.push((gdOk as Option::Some).value);
     return ok(gdState, out);
+};
+// A rule is a ghost function with its marker before it: AxiomDef (trusted) or ProofDef (checked)
+fn ruleStatements(sourceText: &lex::LexedSource, st: St) -> Res<List<Int>> ~ {
+    isProof = atKind(sourceText, st, lex::TokenKind::KwProof);
+    Res { st: dState, out: dOk } = functStatement(sourceText, st);
+    if dOk is Option::None { return Res<List<Int>> { st: dState, out: Option::None }; };
+    inner = (dOk as Option::Some).value;
+    n = nodeAt(dState, inner);
+    while n is AstNode::Statement && (n as AstNode::Statement).value is AstStatement::WhereDef ~ {
+        inner = ((n as AstNode::Statement).value as AstStatement::WhereDef).s;
+        n = nodeAt(dState, inner);
+    };
+    parts = statementAssignParts(dState, inner);
+    if size(parts) != 2 { return failStr(dState, "expected a rule"); };
+    name = nameText(dState, get(parts, 0));
+    Res { st: rnState, out: rnOk } = putName(dState, &name);
+    Res { st: gnState, out: gnOk } = putName(rnState, &name);
+    if rnOk is Option::None || gnOk is Option::None { return Res<List<Int>> { st: gnState, out: Option::None }; };
+    rn = (rnOk as Option::Some).value;
+    Res { st: rdState, out: rdOk } = stmtNode(gnState, if isProof { AstStatement::ProofDef { n: rn } } else { AstStatement::AxiomDef { n: rn } });
+    Res { st: gdState, out: gdOk } = stmtNode(rdState, AstStatement::GhostFnDef { n: (gnOk as Option::Some).value });
+    if rdOk is Option::None || gdOk is Option::None { return Res<List<Int>> { st: gdState, out: Option::None }; };
+    return ok(gdState, [(rdOk as Option::Some).value, (dOk as Option::Some).value, (gdOk as Option::Some).value]);
 };
 fn cWordType(t: Type) -> Bool ~ {
     out = false;
@@ -1179,8 +1205,6 @@ fn statement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
         },
         lex::TokenKind::KwIf => { return ifStatement(sourceText, s); },
         lex::TokenKind::KwWhile => { return whileStatement(sourceText, s); },
-        lex::TokenKind::KwAxiom => { return axiomStatement(sourceText, s); },
-        lex::TokenKind::KwProof => { return proofDefStatement(sourceText, s); },
         lex::TokenKind::KwRewrite | lex::TokenKind::KwAffirm | lex::TokenKind::KwDefine => {
             v = validationStatementAllowBy(sourceText, s); Res { st: resultPartsvState, out: resultPartsvOk } = v;
             if resultPartsvOk is Option::None { return Res<Int> { st: resultPartsvState, out: Option::None }; };
@@ -1416,120 +1440,6 @@ fn whileStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     if resultPartsxsOk is Option::None { return Res<Int> { st: resultPartsxsState, out: resultPartsxsOk }; };
     resultPartsxsValue = (resultPartsxsOk as Option::Some).value;
     return stmtNode(resultPartsxsState, AstStatement::While { e: resultPartscondValue, vs: resultPartsvsValue, t: resultPartstermValue, xs: resultPartsxsValue });
-};
-fn axiomStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
-    k = eatKind(sourceText, st, lex::TokenKind::KwAxiom); Res { st: resultPartskState, out: resultPartskOk } = k;
-    s = resultPartskState;
-    v = parseVariable(sourceText, s); Res { st: resultPartsvState, out: resultPartsvOk } = v;
-    if resultPartsvOk is Option::None { return Res<Int> { st: resultPartsvState, out: Option::None }; };
-    resultPartsvValue = (resultPartsvOk as Option::Some).value;
-    name = resultPartsvValue;
-    s = resultPartsvState;
-    if !atKind(sourceText, s, lex::TokenKind::LParen) { return failStr(s, "expected ("); };
-    s.pos = s.pos +| 1;
-    args = [];
-    if !atKind(sourceText, s, lex::TokenKind::RParen) {
-        loop = true;
-        while loop ~ {
-            w = parseVariable(sourceText, s); Res { st: resultPartswState, out: resultPartswOk } = w;
-            if resultPartswOk is Option::None { return Res<Int> { st: resultPartswState, out: Option::None }; };
-            resultPartswValue = (resultPartswOk as Option::Some).value;
-            s = resultPartswState;
-            args.push(resultPartswValue);
-            if atKind(sourceText, s, lex::TokenKind::Comma) { s.pos = s.pos +| 1; } else { loop = false; };
-        };
-    };
-    if !atKind(sourceText, s, lex::TokenKind::RParen) { return failStr(s, "expected )"); };
-    s.pos = s.pos +| 1;
-    ins = validationBlock(sourceText, s); Res { st: resultPartsinsState, out: resultPartsinsOk } = ins;
-    if resultPartsinsOk is Option::None { return Res<Int> { st: resultPartsinsState, out: Option::None }; };
-    resultPartsinsValue = (resultPartsinsOk as Option::Some).value;
-    s = resultPartsinsState;
-    outs = validationBlock(sourceText, s); Res { st: resultPartsoutsState, out: resultPartsoutsOk } = outs;
-    if resultPartsoutsOk is Option::None { return Res<Int> { st: resultPartsoutsState, out: Option::None }; };
-    resultPartsoutsValue = (resultPartsoutsOk as Option::Some).value;
-    s = resultPartsoutsState;
-    nn = putName(s, name); Res { st: resultPartsnnState, out: resultPartsnnOk } = nn;
-    if resultPartsnnOk is Option::None { return Res<Int> { st: resultPartsnnState, out: resultPartsnnOk }; };
-    resultPartsnnValue = (resultPartsnnOk as Option::Some).value;
-    ps = namesList(resultPartsnnState, args); Res { st: resultPartspsState, out: resultPartspsOk } = ps;
-    if resultPartspsOk is Option::None { return Res<Int> { st: resultPartspsState, out: resultPartspsOk }; };
-    resultPartspsValue = (resultPartspsOk as Option::Some).value;
-    il = validationsList(resultPartspsState, resultPartsinsValue); Res { st: resultPartsilState, out: resultPartsilOk } = il;
-    if resultPartsilOk is Option::None { return Res<Int> { st: resultPartsilState, out: resultPartsilOk }; };
-    resultPartsilValue = (resultPartsilOk as Option::Some).value;
-    ol = validationsList(resultPartsilState, resultPartsoutsValue); Res { st: resultPartsolState, out: resultPartsolOk } = ol;
-    if resultPartsolOk is Option::None { return Res<Int> { st: resultPartsolState, out: resultPartsolOk }; };
-    resultPartsolValue = (resultPartsolOk as Option::Some).value;
-    return stmtNode(resultPartsolState, AstStatement::AxiomDef { n: resultPartsnnValue, ps: resultPartspsValue, ins: resultPartsilValue, outs: resultPartsolValue });
-};
-fn proofDefStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
-    k = eatKind(sourceText, st, lex::TokenKind::KwProof); Res { st: resultPartskState, out: resultPartskOk } = k;
-    s = resultPartskState;
-    v = parseVariable(sourceText, s); Res { st: resultPartsvState, out: resultPartsvOk } = v;
-    if resultPartsvOk is Option::None { return Res<Int> { st: resultPartsvState, out: Option::None }; };
-    resultPartsvValue = (resultPartsvOk as Option::Some).value;
-    name = resultPartsvValue;
-    s = resultPartsvState;
-    if !atKind(sourceText, s, lex::TokenKind::LParen) { return failStr(s, "expected ("); };
-    s.pos = s.pos +| 1;
-    args = [];
-    if !atKind(sourceText, s, lex::TokenKind::RParen) {
-        loop = true;
-        while loop ~ {
-            w = parseVariable(sourceText, s); Res { st: resultPartswState, out: resultPartswOk } = w;
-            if resultPartswOk is Option::None { return Res<Int> { st: resultPartswState, out: Option::None }; };
-            resultPartswValue = (resultPartswOk as Option::Some).value;
-            s = resultPartswState;
-            args.push(resultPartswValue);
-            if atKind(sourceText, s, lex::TokenKind::Comma) { s.pos = s.pos +| 1; } else { loop = false; };
-        };
-    };
-    if !atKind(sourceText, s, lex::TokenKind::RParen) { return failStr(s, "expected )"); };
-    s.pos = s.pos +| 1;
-    ins = validationBlock(sourceText, s); Res { st: resultPartsinsState, out: resultPartsinsOk } = ins;
-    if resultPartsinsOk is Option::None { return Res<Int> { st: resultPartsinsState, out: Option::None }; };
-    resultPartsinsValue = (resultPartsinsOk as Option::Some).value;
-    s = resultPartsinsState;
-    outs = validationBlock(sourceText, s); Res { st: resultPartsoutsState, out: resultPartsoutsOk } = outs;
-    if resultPartsoutsOk is Option::None { return Res<Int> { st: resultPartsoutsState, out: Option::None }; };
-    resultPartsoutsValue = (resultPartsoutsOk as Option::Some).value;
-    s = resultPartsoutsState;
-    if !atKind(sourceText, s, lex::TokenKind::LBrace) { return failStr(s, "expected {"); };
-    s.pos = s.pos +| 1;
-    bodyVals = [];
-    loop = true;
-    while loop ~ {
-        if atKind(sourceText, s, lex::TokenKind::RBrace) { s.pos = s.pos +| 1; loop = false; }
-        else {
-            vv = validationStatement(sourceText, s); Res { st: resultPartsvvState, out: resultPartsvvOk } = vv;
-            if resultPartsvvOk is Option::None { return Res<Int> { st: resultPartsvvState, out: Option::None }; };
-            resultPartsvvValue = (resultPartsvvOk as Option::Some).value;
-            s = resultPartsvvState;
-            sp = splitAffirm(s, resultPartsvvValue); Res { st: resultPartsspState, out: resultPartsspOk } = sp;
-            if resultPartsspOk is Option::None { return Res<Int> { st: resultPartsspState, out: Option::None }; };
-            resultPartsspValue = (resultPartsspOk as Option::Some).value;
-            s = resultPartsspState;
-            for x in resultPartsspValue { bodyVals.push(x); };
-            if atKind(sourceText, s, lex::TokenKind::Semi) { while atKind(sourceText, s, lex::TokenKind::Semi) ~ { s.pos = s.pos +| 1; }; };
-        };
-    };
-    nn = putName(s, name); Res { st: resultPartsnnState, out: resultPartsnnOk } = nn;
-    if resultPartsnnOk is Option::None { return Res<Int> { st: resultPartsnnState, out: resultPartsnnOk }; };
-    resultPartsnnValue = (resultPartsnnOk as Option::Some).value;
-    ps = namesList(resultPartsnnState, args); Res { st: resultPartspsState, out: resultPartspsOk } = ps;
-    if resultPartspsOk is Option::None { return Res<Int> { st: resultPartspsState, out: resultPartspsOk }; };
-    resultPartspsValue = (resultPartspsOk as Option::Some).value;
-    il = validationsList(resultPartspsState, resultPartsinsValue); Res { st: resultPartsilState, out: resultPartsilOk } = il;
-    if resultPartsilOk is Option::None { return Res<Int> { st: resultPartsilState, out: resultPartsilOk }; };
-    resultPartsilValue = (resultPartsilOk as Option::Some).value;
-    ol = validationsList(resultPartsilState, resultPartsoutsValue); Res { st: resultPartsolState, out: resultPartsolOk } = ol;
-    if resultPartsolOk is Option::None { return Res<Int> { st: resultPartsolState, out: resultPartsolOk }; };
-    resultPartsolValue = (resultPartsolOk as Option::Some).value;
-    bl = validationsList(resultPartsolState, bodyVals); Res { st: resultPartsblState, out: resultPartsblOk } = bl;
-    if resultPartsblOk is Option::None { return Res<Int> { st: resultPartsblState, out: resultPartsblOk }; };
-    resultPartsblValue = (resultPartsblOk as Option::Some).value;
-    return stmtNode(resultPartsblState, AstStatement::ProofDef { n: resultPartsnnValue, ps: resultPartspsValue, ins: resultPartsilValue, outs: resultPartsolValue, body: resultPartsblValue });
 };
 
 struct CompoundOp {

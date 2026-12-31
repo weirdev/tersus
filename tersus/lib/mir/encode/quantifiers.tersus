@@ -44,10 +44,12 @@ import mir::encode::types {
     recordTempTypeFromRef,
     splitEnvLookup
 };
+import mir::encode::variants { variantRequirement };
 import mir::encode::wire {
     ArenaStepsResult,
     BuildState,
     EncStep,
+    StepsResult,
     assignStep,
     checkStep,
     cloneBuildState,
@@ -84,34 +86,49 @@ fn copyFreeName(penv: &ProgramEnv, env: &SplitEnv, name: &String, acc: Capture) 
     return Capture { ok: true, env: p4t0, steps: p4t1, state: stAlloc };
 };
 
-struct Relations { pub ok: Bool, pub extra: List<AstNode>, pub state: BuildState, pub steps: List<EncStep>, pub checks: List<EncStep> };
+// (narrows has the variant a relation is about for each of the checks, and no step for one of another kind)
+struct Relations { pub ok: Bool, pub extra: List<AstNode>, pub state: BuildState, pub steps: List<EncStep>, pub checks: List<EncStep>, pub narrows: List<List<EncStep>> };
+// What `x is C` says of x, whose predicate is the last of the steps
+fn narrowStep(name: &String, steps: &List<EncStep>, state: BuildState) -> StepsResult ~ {
+    if size(steps) = 0 { return StepsResult { ok: true, steps: [], state: state }; };
+    test = last(steps).step;
+    if !(test is ExecutionStep::ApplyFresh) || size(&(test as ExecutionStep::ApplyFresh).arguments) != 1 {
+        return StepsResult { ok: true, steps: [], state: state };
+    };
+    req = variantRequirement(name, get(&(test as ExecutionStep::ApplyFresh).arguments, 0), state);
+    rv = req.value.step as ExecutionStep::RequireVariant;
+    return StepsResult { ok: true, steps: [encStep(ExecutionStep::AssumeVariant { object: rv.object, family: rv.family, constructor: rv.constructor, matches: true })], state: req.state };
+};
 fn addRelation(penv: &ProgramEnv, env: &SplitEnv, id: Int, acc: Relations) -> Relations ~ {
     vname = isVariantProofName(&penv.baseArena, &acc.extra, id);
     if size(&vname.bytes) > 0 {
         val = proofOperand(penv, acc.extra, env, id, acc.state);
-        if !val.ok { return Relations { ok: false, extra: val.extra, state: val.state, steps: acc.steps, checks: acc.checks }; };
+        if !val.ok { return Relations { ok: false, extra: val.extra, state: val.state, steps: acc.steps, checks: acc.checks, narrows: acc.narrows }; };
         trToks = [
             word(String::fromStr("const")),
             word(String::fromStr("bool")),
             word(String::fromStr("true")),
         ];
         tr = proofValue(&trToks, val.state);
-        if !tr.ok { return Relations { ok: false, extra: val.extra, state: tr.state, steps: acc.steps, checks: acc.checks }; };
+        if !tr.ok { return Relations { ok: false, extra: val.extra, state: tr.state, steps: acc.steps, checks: acc.checks, narrows: acc.narrows }; };
         steps = acc.steps;
         for s in &val.steps { steps.push(clone(s)); };
         acc.checks.push(checkStep(0, val.value, tr.value));
         p4tV = mem::replace(&mut acc.checks, []);
-        return Relations { ok: true, extra: val.extra, state: tr.state, steps: steps, checks: p4tV };
+        narrowed = narrowStep(&vname, &steps, tr.state);
+        acc.narrows.push(narrowed.steps);
+        return Relations { ok: true, extra: val.extra, state: narrowed.state, steps: steps, checks: p4tV, narrows: acc.narrows };
     };
     result = proofCheck(penv, acc.extra, env, id, acc.state);
-    if !result.ok { return Relations { ok: false, extra: result.extra, state: result.state, steps: acc.steps, checks: acc.checks }; };
+    if !result.ok { return Relations { ok: false, extra: result.extra, state: result.state, steps: acc.steps, checks: acc.checks, narrows: acc.narrows }; };
     if !(result.value.step is ExecutionStep::Check) {
-        return Relations { ok: false, extra: result.extra, state: result.state, steps: acc.steps, checks: acc.checks };
+        return Relations { ok: false, extra: result.extra, state: result.state, steps: acc.steps, checks: acc.checks, narrows: acc.narrows };
     };
     steps = acc.steps;
     for s in &result.steps { steps.push(clone(s)); };
     acc.checks.push(result.value); p4t2 = mem::replace(&mut acc.checks, []);
-    return Relations { ok: true, extra: result.extra, state: result.state, steps: steps, checks: p4t2 };
+    acc.narrows.push([]);
+    return Relations { ok: true, extra: result.extra, state: result.state, steps: steps, checks: p4t2, narrows: acc.narrows };
 };
 fn assumedImpliesPart(penv: &ProgramEnv, env: &SplitEnv, guards: &List<Int>, partId: Int, acc: ArenaStepsResult) -> ArenaStepsResult ~ {
     if !acc.ok { return acc; };
@@ -364,11 +381,11 @@ fn buildForallBoundEnv(penv: &ProgramEnv, env: &SplitEnv, hasBinder: Bool, index
 };
 fn stepsHaveMandatoryCheck(steps: &List<EncStep>) -> Bool ~ {
     for s in steps {
-        if s.step is ExecutionStep::Check || s.step is ExecutionStep::Scoped { return true; };
+        if s.step is ExecutionStep::Check || s.step is ExecutionStep::RequireVariant || s.step is ExecutionStep::Scoped { return true; };
     };
     return false;
 };
-fn buildTemplatePreCheck(hasBinder: Bool, marker: Int, checks: &List<EncStep>, steps: &List<EncStep>, stepGuards: &List<Int>) -> EncStep ~ {
+fn buildTemplatePreCheck(hasBinder: Bool, marker: Int, checks: &List<EncStep>, narrows: &List<List<EncStep>>, steps: &List<EncStep>, stepGuards: &List<Int>) -> EncStep ~ {
     let body: List<EncStep> = [];
     if hasBinder { body.push(havocStep(marker)); };
     nChecks = size(checks);
@@ -387,6 +404,9 @@ fn buildTemplatePreCheck(hasBinder: Bool, marker: Int, checks: &List<EncStep>, s
             } else if cs.step is ExecutionStep::RequireVariant {
                 rv = cs.step as ExecutionStep::RequireVariant;
                 body.push(encStep(ExecutionStep::AssumeVariant { object: rv.object, family: rv.family, constructor: rv.constructor, matches: true }));
+            };
+            if gi < size(narrows) {
+                for ns in get(narrows, gi) { body.push(clone(ns)); };
             };
         };
     };
@@ -417,7 +437,7 @@ fn prepareForallTemplate(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv
     savedInTpl = mem::replace(&mut tState.inTemplate, nextInTpl);
     savedSymEns = tState.symbols.skipIntRangeChecks;
     tState.symbols.skipIntRangeChecks = true;
-    checked = Relations { ok: true, extra: extra, state: tState, steps: [], checks: [] };
+    checked = Relations { ok: true, extra: extra, state: tState, steps: [], checks: [], narrows: [] };
     stepGuards = [];
     gi = 0;
     for id in guardIds {
@@ -461,7 +481,7 @@ fn prepareForallTemplate(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv
     hasCallPreChecks = (if inEns { hasSelPre } else { hasCallPre }) && stepsHaveMandatoryCheck(&result.steps);
     if !nextInTpl && hasCallPreChecks {
         preSteps0 = capture.steps;
-        preSteps0.push(buildTemplatePreCheck(hasBinder, marker, &result.checks, &result.steps, &stepGuards));
+        preSteps0.push(buildTemplatePreCheck(hasBinder, marker, &result.checks, &result.narrows, &result.steps, &stepGuards));
         return TemplateAttempt { omitted: true, result: ArenaStepsResult { ok: true, extra: result.extra, steps: preSteps0, state: finState } };
     };
     let preSteps: List<EncStep> = capture.steps;
@@ -470,7 +490,7 @@ fn prepareForallTemplate(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv
     emitPre = !skipPreCheck && hasCallPreChecks;
     if hasCallPreChecks {
         if emitPre {
-            preSteps.push(buildTemplatePreCheck(hasBinder, marker, &result.checks, &result.steps, &stepGuards));
+            preSteps.push(buildTemplatePreCheck(hasBinder, marker, &result.checks, &result.narrows, &result.steps, &stepGuards));
         };
         for si in 0..size(&result.steps) {
             s = &get(result.steps, si);

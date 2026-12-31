@@ -120,7 +120,7 @@ data FunctionSpec = FunctionSpec
     }
 data LoopSpec = LoopSpec { loopInvariant :: [ValidationStatement], loopTermination :: Maybe Termination, loopEnv :: Env }
 data Statement = Assign Local Rvalue | Ghost Env GhostStatement
-data GhostStatement = GhostValidation ValidationStatement | GhostAxiom ... | GhostProof ... | GhostFunction Name Variable Bool
+data GhostStatement = GhostValidation ValidationStatement | GhostFunction Name Variable Bool
 type Env = Map Variable Operand               -- a local (Copy), or a function (Const (CFn name))
 ```
 
@@ -484,7 +484,7 @@ return
 end
 ```
 
-`LocalKind` wire words are `user`, `return`, `temp`, `for_source`, `for_index`, `for_bound`, `match`, `destructure`, `pack_elem`, `old`, and `ghost`. Synthetic local-name prefixes (`$local <id> ...`, `$match`, `$list `, `$index `, `$lo `, `$hi `, `$tuple `, `$struct `, `$element `, `$old `) are decoded through a single table in `lib/data/meta/meta.tersus` (`SyntheticLocalTag`, `DecodedLocalName`, `decodeLocalName`, `classifyLocalName`, `stripLocalPrefix`, `isScopedLocalName`, `isPackElementLocalName`), shared by `lib/mir/encode/notes.tersus` and `lib/elaborate/{lower,lowerbuild}.tersus`. `FnKind` wire words are `entry`, `fn`, `extern`, `builtin`, `trait_impl`, `trait_check`, `trait_stub`, `closure_thunk`, and `pack_contract`. `MirAttr` propagates function attributes (`@noinline`, `@cold`, `@inline(always|never)` / `@inline`, `@export` / `@export("c_name")`, `@$localInvariantGen(...)`) from AST through `DefEntry.attrs` and `FnMeta.attrs` (preserved across `mir/copies` and `mir/mono`) to `lib/mir/verify/verify.tersus`, `lib/mir/reachability/prune.tersus`, `lib/mir/opt/{arith,inline}.tersus`, and `lib/mir/emit/functions.tersus`. In proof MIR, `isGeneric`, `isCovered`, `opaqueLocals`, and closed-world `dispatchTargets` live directly on `FnMeta` rather than as synthetic entries in `fun.env`.
+`LocalKind` wire words are `user`, `return`, `temp`, `for_source`, `for_index`, `for_bound`, `match`, `destructure`, `pack_elem`, `old`, and `ghost`. Synthetic local-name prefixes (`$local <id> ...`, `$match`, `$list `, `$index `, `$lo `, `$hi `, `$tuple `, `$struct `, `$element `, `$old `) are decoded through a single table in `lib/data/meta/meta.tersus` (`SyntheticLocalTag`, `DecodedLocalName`, `decodeLocalName`, `classifyLocalName`, `stripLocalPrefix`, `isScopedLocalName`, `isPackElementLocalName`), shared by `lib/mir/encode/notes.tersus` and `lib/elaborate/{lower,lowerbuild}.tersus`. `FnKind` wire words are `entry`, `fn`, `extern`, `builtin`, `trait_impl`, `trait_check`, `trait_stub`, `closure_thunk`, `pack_contract`, `axiom` and `proof` (a rule: a ghost function returning `()` that `rewrite` applies; an `axiom` has no body and its contract is trusted, a `proof` is checked as any ghost function). `MirAttr` propagates function attributes (`@noinline`, `@cold`, `@inline(always|never)` / `@inline`, `@export` / `@export("c_name")`, `@$localInvariantGen(...)`) from AST through `DefEntry.attrs` and `FnMeta.attrs` (preserved across `mir/copies` and `mir/mono`) to `lib/mir/verify/verify.tersus`, `lib/mir/reachability/prune.tersus`, `lib/mir/opt/{arith,inline}.tersus`, and `lib/mir/emit/functions.tersus`. In proof MIR, `isGeneric`, `isCovered`, `opaqueLocals`, and closed-world `dispatchTargets` live directly on `FnMeta` rather than as synthetic entries in `fun.env`.
 
 A type is `int`, `byte`, `bool`, `array T SIZE`, `fn N T... T`, `named "n" N ARG...` (each ARG `size SIZE`, `region REG`, `lifetime LT`, `interface IFACE`, or `type T`, where `IFACE` is `iparam "n"` or `itrait "n" N T... M ("a" T)...` with canonically sorted associated-type equalities), `variant "n"`, `var N`, `forall N "n"... N "n"... T`, `param "n" KIND` (where `KIND` is `type`, `size`, `pack`, `packidx I`, or `packdyn S`, decoded into `ParamKind`), `tuple N T...`, or `ref T`/`sref T`/`mutref T`/`addr T`/`block T REG`, and a size is `c N`, `any`, `p "n"` or `v N`. Legacy `"list"` and `"box"` MIR type wire-token shims are retired: `List<T, A>` and `Box<T, A>` are encoded strictly as `named` structs throughout the codec and all MIR passes. In memory, `Type::TNamed { base: String, args: List<GenericArg<Type>> }` carries structured `GenericArg` values (`TypeArg { ty }` / `SizeArg { sz }` / `RegionArg { rg }` / `LifetimeArg { lt }` / `InterfaceArg { iface }`, with `Interface<T>` variants `IParam` and `ITrait`) rather than raw `argTokens` or backtick-escaped rendered strings; `MIR` passes never re-parse type strings (`textTypeAt` and `name-classes` are removed). An operand is `copy L`, `move L` or `const C`, and a constant `int N`, `bool true`, `list N C...`, `array N C...`, `data "n" N ("f" C)...` or `fn "n"`. A statement is `assign L RVALUE`, `peek L RVALUE` or `drop L`, and a terminator `goto B`, `switch O B B`, `call O N O... L B`, `return` or `unreachable`. An rvalue is `use O`, `binary OP O O` (`add sub mul div mod eq noteq lt lteq gt gteq`), `listop OP N O...` (the names of the `MirIntrinsic`s, such as `get`, `newArray`, `writeByte`, and `trap` for `intrinsic::trap(code)` immediately preceding `unreachable`), `makelist N O...`, `makebox O`, `unbox O`, `unsize O`, `makedata "n" N ("f" O)...`, `readfield O "n" "f"`, `isvariant O "n"`, `asvariant O "n"`, `clone O` or `takefield L "n" "f"`.
 
@@ -584,8 +584,6 @@ larger. A ghost statement names its kind and carries its environment:
 
 ```
 ghost validation ENV P
-ghost axiom ENV P
-ghost proof ENV P
 ghost function ENV "name" "source name" true|false
 ghost position ENV LINE COLUMN
 ghost continuation ENV LINE COLUMN
@@ -627,11 +625,9 @@ does for its payloads.
 | Referred to by | Payload |
 |---|---|
 | `ghost validation` | `ValidationStatement V` |
-| `ghost axiom` | `AxiomDef NAME PARAMS REQUIRES ENSURES` |
-| `ghost proof` | `ProofDef NAME PARAMS REQUIRES ENSURES BODY` |
 | `requires`, `ensures`, `invariant` (of a loop or a struct) | `Block STATEMENTS`, each a `ValidationStatement` |
 | `termination` | `While` with the condition `true` (`Val (VBool true)`), no invariant, the termination and no body |
-| `assumes` | `ValidationStatement (Assume PROOF)` for an `assume`; `AxiomDef` for an `axiom`; `Return CALL` for a `Block::assumeRaw` or `Block::assumeShared` call |
+| `assumes` | `ValidationStatement (Assume PROOF)` for an `assume`; `AxiomDef NAME` (the marker of an `axiom` function) for an `axiom`; `Return CALL` for a `Block::assumeRaw` or `Block::assumeShared` call |
 
 The reader refuses a payload of the wrong kind, an index with no payload, a
 payload referred to twice or not at all, a shared environment that does not

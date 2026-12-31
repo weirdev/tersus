@@ -1893,6 +1893,43 @@ fn checkImplies(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, lhs: In
     d = trimRecipes(&mut acc.state, keep);
     return ProofCheckResult { ok: true, extra: acc.extra, steps: [], value: encStep(ExecutionStep::Scoped { steps: stripEncSteps(&acc.steps) }), state: acc.state };
 };
+// What the terms of a clause need, each under the conditions before it: the input contract of a call, the invariant of a
+// struct, the variant of an enum, the range of an integer. The clause itself is not claimed
+fn clauseObligations(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, id: Int, state: BuildState) -> ArenaStepsResult ~ {
+    keep = size(&state.lambdas);
+    term = splitTermView(&penv.baseArena, &extra, id);
+    if term is PackTerm::Implies {
+        imp = splitImpliesParts(&penv.baseArena, &extra, (term as PackTerm::Implies).lhs, (term as PackTerm::Implies).rhs);
+        return obligationsUnder(penv, env, &imp.guards, imp.body, keep, ArenaStepsResult { ok: true, extra: extra, steps: [], state: state });
+    };
+    if term is PackTerm::Quantifier {
+        q = term as PackTerm::Quantifier;
+        index = splitNameValue(&penv.baseArena, &extra, q.n);
+        guards = splitTermItems(&penv.baseArena, &extra, q.gs);
+        allocated = freshLocal(state);
+        bound = prependSplitEnv(env, index, [word(String::fromStr("copy")), intToken(allocated.id)]);
+        return obligationsUnder(penv, &bound, &guards, q.b, keep, ArenaStepsResult { ok: true, extra: extra, steps: [havocStep(allocated.id)], state: allocated.state });
+    };
+    checked = proofCheck(penv, extra, env, id, state);
+    // (a claim made of other claims would hide what they need)
+    ok = checked.ok && !(checked.value.step is ExecutionStep::Scoped);
+    return ArenaStepsResult { ok: ok, extra: checked.extra, steps: checked.steps, state: checked.state };
+};
+fn obligationsUnder(penv: &ProgramEnv, env: &SplitEnv, guards: &List<Int>, body: Int, keep: Int, acc: ArenaStepsResult) -> ArenaStepsResult ~ {
+    for guardId in guards {
+        acc = checkForallGuard(penv, env, guardId, acc);
+        if !acc.ok { return acc; };
+    };
+    for partId in splitConjuncts(&penv.baseArena, &acc.extra, body, []) {
+        part = clauseObligations(penv, acc.extra, env, partId, acc.state);
+        if !part.ok { return part; };
+        steps = acc.steps;
+        for s in &part.steps { steps.push(clone(s)); };
+        acc = ArenaStepsResult { ok: true, extra: part.extra, steps: steps, state: part.state };
+    };
+    d = trimRecipes(&mut acc.state, keep);
+    return ArenaStepsResult { ok: true, extra: acc.extra, steps: [encStep(ExecutionStep::Scoped { steps: stripEncSteps(&acc.steps) })], state: acc.state };
+};
 fn checkForall(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, name: Int, guards: Int, body: Int, state: BuildState) -> ProofCheckResult
     [{}]
     [{
@@ -1945,12 +1982,18 @@ fn checkForall(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, name: In
     d = trimRecipes(&mut acc.state, keep);
     return ProofCheckResult { ok: true, extra: acc.extra, steps: [], value: encStep(ExecutionStep::Scoped { steps: stripEncSteps(&acc.steps) }), state: acc.state };
 };
+// The steps a condition may take before what is under it: what it computes, and what that needs
+fn isGuardStep(step: &ExecutionStep) -> Bool ~ {
+    return *step is ExecutionStep::ApplyFresh || *step is ExecutionStep::Assign || *step is ExecutionStep::Push || *step is ExecutionStep::Pop
+        || *step is ExecutionStep::Set || *step is ExecutionStep::NewArray || *step is ExecutionStep::Assume || *step is ExecutionStep::AssumeForall
+        || *step is ExecutionStep::Check || *step is ExecutionStep::CheckWithin || *step is ExecutionStep::RequireVariant || *step is ExecutionStep::AssumeVariant || *step is ExecutionStep::Scoped;
+};
 fn checkForallGuard(penv: &ProgramEnv, env: &SplitEnv, guardId: Int, prefix: ArenaStepsResult) -> ArenaStepsResult ~ {
     checked = proofCheck(penv, prefix.extra, env, guardId, prefix.state);
     if !checked.ok { return ArenaStepsResult { ok: false, extra: checked.extra, steps: [], state: checked.state }; };
     steps = prefix.steps;
     for s in &checked.steps {
-        if !(s.step is ExecutionStep::ApplyFresh) && !(s.step is ExecutionStep::Assume) && !(s.step is ExecutionStep::Assign) && !(s.step is ExecutionStep::AssumeForall) && !(s.step is ExecutionStep::Check) && !(s.step is ExecutionStep::CheckWithin) && !(s.step is ExecutionStep::RequireVariant) && !(s.step is ExecutionStep::Scoped) {
+        if !isGuardStep(&s.step) {
             return ArenaStepsResult { ok: false, extra: checked.extra, steps: [], state: checked.state };
         };
         steps.push(clone(s));

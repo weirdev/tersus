@@ -23,7 +23,6 @@ import data::meta::meta { FnKind, hasMirModelAttr };
 import data::reader::reader { nameValue, nodeRefs };
 import data::validator::validator {
     ExecutionEnd,
-    LocalBindingPair,
     ValidatorContext,
     emptyValidatorContext
 };
@@ -46,7 +45,6 @@ import mir::analysis::fninfo {
     isModelSequenceNameStr,
     isModelSliceName,
     isModelSliceNameStr,
-    ownSplitEnv,
     parseFnInfo,
     protocolStorageOf,
     SplitEnv,
@@ -98,13 +96,10 @@ import mir::encode::checks {
 };
 import mir::encode::composites { buildInvariantsMap, buildInvariantsMapFiltered };
 import mir::encode::contracts {
-    RuleState,
     certifyAcyclicRuleAcceptance,
     checkRulesAcyclicity,
     collectRules,
     contractClauses,
-    genericClauses,
-    hasDistinctNames,
     ruleCycleName
 };
 import mir::encode::loops { mayDivergeFn };
@@ -127,7 +122,6 @@ import mir::encode::types {
     buildSharedEnvData,
     buildStubBlanketSpecs,
     refineCheckToImplMono,
-    ruleProgramEnv,
     splitEnvHas,
     splitEnvLookup
 };
@@ -135,10 +129,6 @@ import mir::encode::variants { narrowedValueParam, narrowedVariantType };
 import mir::encode::wire {
     BuildState,
     EncBlock,
-    ProofRule,
-    contextOf,
-    emptyBuildWithLocals,
-    emptyProofRule,
     encStepRel,
     encStepTag,
     expectedValidatorRel,
@@ -484,135 +474,15 @@ fn narrowedCopyBoundary(penv: &ProgramEnv, narrowed: &NarrowedCallees, fnInfo: &
     return false;
 };
 fn isValidatedFunction(penv: &ProgramEnv, narrowed: &NarrowedCallees, modelClosure: &HashSet<String>, physical: Bool, fnInfo: &FnInfo) -> Bool ~ {
-    if fnInfo.meta.kind = FnKind::TraitStub { return false; };
+    if fnInfo.meta.kind = FnKind::TraitStub || fnInfo.meta.kind = FnKind::Axiom { return false; };
+    // (a proof rule is checked whether or not a copy of it is made: a rewrite may be its only use)
+    if fnInfo.meta.kind = FnKind::Proof { return true; };
     // The generic proof may not see a tag precondition exposed at a concrete call.
     if fnInfo.meta.isCovered { return narrowedCopyBoundary(penv, narrowed, fnInfo); };
     if modelClosure.contains(&fnInfo.name) || hasMirModelAttr(&fnInfo.meta.attrs) { return true; };
     return physical || size(&fnInfo.typeParams) = 0 || fnInfo.meta.kind = FnKind::TraitCheck || fnInfo.meta.isGeneric;
 };
 
-struct RuleBindAcc { pub env: List<EnvEntry>, pub bindings: List<LocalBindingPair>, pub state: BuildState };
-fn addRuleParam(param: &String, index: Int, acc: RuleBindAcc) -> RuleBindAcc
-    [{}]
-    [{
-        affirm size(return.env) = size(acc.env) + 1;
-        affirm size(return.bindings) = size(acc.bindings) + 1;
-        affirm forall i in 0..size(acc.bindings): get(return.bindings, i) === get(acc.bindings, i);
-        affirm get(return.bindings, size(acc.bindings)).local = index;
-    }] ~ {
-    allocated = fresh(acc.state);
-    env = acc.env;
-    env.push(EnvEntry { name: clone(param), value: [word(String::fromStr("copy")), intToken(index)] });
-    bindings = acc.bindings;
-    bindings.push(LocalBindingPair { local: index, term: allocated.id });
-    return RuleBindAcc {
-        env: env,
-        bindings: bindings,
-        state: allocated.state
-    };
-};
-fn badRuleWire(extra: List<AstNode>) -> FunctionWireEncoding
-    [{}]
-    [{ affirm return.ok === false; }] ~ {
-    return FunctionWireEncoding {
-        ok: false, extra: extra, entry: 0, ctx: emptyValidatorContext(),
-        localBindings: [], hostLimit: 0, localLimit: 0, blocks: []
-    };
-};
-fn bindRuleParams(params: &List<String>, keepNotes: Bool) -> RuleBindAcc
-    [{}]
-    [{
-        affirm size(return.bindings) = size(params);
-        affirm forall k in 0..size(params): get(return.bindings, k).local = k;
-    }] ~ {
-    nParams = size(params);
-    base = emptyBuildWithLocals(nParams);
-    base.keepNotes = keepNotes;
-    racc = RuleBindAcc { env: [], bindings: [], state: base };
-    i = 0;
-    while i < nParams
-        [{
-            affirm i >= 0;
-            affirm i <= nParams;
-            affirm nParams = size(params);
-            affirm size(racc.bindings) = i;
-            affirm forall k in 0..i: get(racc.bindings, k).local = k;
-        }] ~ {
-        racc = addRuleParam(get(params, i), i, racc);
-        i = i + 1;
-    };
-    return racc;
-};
-fn encodeRuleInputsAndBody(penv: &ProgramEnv, ins: &List<Int>, bodyClauses: &List<Int>, initial: RuleState) -> RuleState
-    [{}]
-    [{ affirm initial.ok === false => return.ok === false; }] ~ {
-    inputs = genericClauses(penv, true, ins, initial);
-    if !inputs.ok { return inputs; };
-    // Preserve only formal parameters and input-clause definitions across the body so
-    // body-only `define`s cannot leak into or shadow bindings in `found.outs`.
-    inputsEnv = clone(inputs.env);
-    body = genericClauses(penv, false, bodyClauses, inputs);
-    if !body.ok { return body; };
-    body.env = inputsEnv;
-    return body;
-};
-fn finishRuleWire(outputs: RuleState, bindings: List<LocalBindingPair>) -> FunctionWireEncoding
-    [{ affirm outputs.ok === true; }]
-    [{
-        affirm return.ok === true;
-        affirm return.localBindings === bindings;
-        affirm size(return.blocks) = 1;
-        affirm get(return.blocks, 0).steps === outputs.steps;
-    }] ~ {
-    ctx = contextOf(&outputs.state);
-    hLim = outputs.state.nextTerm;
-    lLim = outputs.state.nextTempLocal;
-    blocks = [EncBlock { id: 0, steps: outputs.steps, loopCheckNotes: [], sourceMarks: [], sourceStepLimit: 0, end: ExecutionEnd::Done }];
-    return FunctionWireEncoding {
-        ok: true,
-        extra: outputs.extra,
-        entry: 0,
-        ctx: ctx,
-        localBindings: bindings,
-        hostLimit: hLim,
-        localLimit: lLim,
-        blocks: blocks
-    };
-};
-fn encodeRuleWire(penv: &ProgramEnv, extra: List<AstNode>, found: &ProofRule, keepNotes: Bool) -> FunctionWireEncoding
-    [{}]
-    [{
-        affirm found.hasBody === false => return.ok === false;
-        affirm hasDistinctNames(found.params) === false => return.ok === false;
-        affirm return.ok === true => size(return.localBindings) = size(found.params);
-        affirm forall i in 0..size(found.params): return.ok === true
-            => get(return.localBindings, i).local = i;
-        affirm return.ok === true => size(return.blocks) = 1;
-        affirm return.ok === true
-            => size(found.outs) > 0
-            => scalarRelAssertInBase(penv.baseArena, get(found.outs, size(found.outs) - 1)).found === true
-            => size(get(return.blocks, 0).steps) > 0;
-        affirm return.ok === true
-            => size(found.outs) > 0
-            => scalarRelAssertInBase(penv.baseArena, get(found.outs, size(found.outs) - 1)).found === true
-            => encStepTag(get(get(return.blocks, 0).steps, size(get(return.blocks, 0).steps) - 1))
-                = 1;
-        affirm return.ok === true
-            => size(found.outs) > 0
-            => scalarRelAssertInBase(penv.baseArena, get(found.outs, size(found.outs) - 1)).found === true
-            => encStepRel(get(get(return.blocks, 0).steps, size(get(return.blocks, 0).steps) - 1)) === expectedValidatorRel(scalarRelAssertInBase(penv.baseArena, get(found.outs, size(found.outs) - 1)).rel);
-    }] ~ {
-    if !found.hasBody { return badRuleWire(extra); };
-    if !hasDistinctNames(&found.params) { return badRuleWire(extra); };
-    nParams = size(&found.params);
-    racc = bindRuleParams(&found.params, keepNotes);
-    initial = RuleState { ok: true, extra: extra, steps: [], state: racc.state, env: ownSplitEnv(racc.env), nextLocal: nParams };
-    outputsIn = encodeRuleInputsAndBody(penv, &found.ins, &found.body, initial);
-    if !outputsIn.ok { return badRuleWire(outputsIn.extra); };
-    outputs = genericClauses(penv, false, &found.outs, outputsIn);
-    if !outputs.ok { return badRuleWire(outputs.extra); };
-    return finishRuleWire(outputs, racc.bindings);
-};
 
 struct WitnessAcc { pub ok: Bool, pub error: String, pub extra: List<AstNode>, pub witnesses: List<FnInfo> };
 fn addConversionWitness(
@@ -647,106 +517,6 @@ fn addConversionWitness(
     };
     acc.witnesses.push(w.fnInfo); p4t2 = mem::replace(&mut acc.witnesses, []);
     return WitnessAcc { ok: true, error: String::new(), extra: w.extra, witnesses: p4t2 };
-};
-ghost fn firstRuleNameMismatch(entryName: &String, rname: &String) -> Int
-    [{}]
-    [{
-        affirm return >= 0 - 6;
-        affirm return <= size(rname.bytes);
-        affirm return = 0 - 6 => size(entryName.bytes) != 5 + size(rname.bytes);
-        affirm return = 0 - 5 => get(entryName.bytes, 0) != toByte(114);
-        affirm return = 0 - 4 => get(entryName.bytes, 1) != toByte(117);
-        affirm return = 0 - 3 => get(entryName.bytes, 2) != toByte(108);
-        affirm return = 0 - 2 => get(entryName.bytes, 3) != toByte(101);
-        affirm return = 0 - 1 => get(entryName.bytes, 4) != toByte(32);
-        affirm return >= 0 => size(entryName.bytes) = 5 + size(rname.bytes);
-        affirm return >= 0 => get(entryName.bytes, 0) = toByte(114);
-        affirm return >= 0 => get(entryName.bytes, 1) = toByte(117);
-        affirm return >= 0 => get(entryName.bytes, 2) = toByte(108);
-        affirm return >= 0 => get(entryName.bytes, 3) = toByte(101);
-        affirm return >= 0 => get(entryName.bytes, 4) = toByte(32);
-        affirm return >= 0
-            => return < size(rname.bytes)
-            => get(entryName.bytes, 5 + return) != get(rname.bytes, return);
-        affirm forall j where return = size(rname.bytes), j >= 0, j
-            < size(rname.bytes): get(entryName.bytes, 5 + j) = get(rname.bytes, j);
-    }]
-{
-    n = size(&rname.bytes);
-    if size(&entryName.bytes) != 5 + n { return 0 - 6; };
-    if get(&entryName.bytes, 0) != toByte(114) { return 0 - 5; };
-    if get(&entryName.bytes, 1) != toByte(117) { return 0 - 4; };
-    if get(&entryName.bytes, 2) != toByte(108) { return 0 - 3; };
-    if get(&entryName.bytes, 3) != toByte(101) { return 0 - 2; };
-    if get(&entryName.bytes, 4) != toByte(32) { return 0 - 1; };
-    i = 0;
-    while i < n
-        [{
-            affirm i >= 0;
-            affirm i <= n;
-            affirm forall j in 0..i: get(entryName.bytes, 5 + j) = get(rname.bytes, j);
-        }]
-        shrinks n - i
-    {
-        if get(&entryName.bytes, 5 + i) != get(&rname.bytes, i) { return i; };
-        i = i + 1;
-    };
-    return n;
-};
-ghost fn lemmaRuleNameMatches(entryName: &String, rname: &String) -> Int
-    [{
-        affirm size(entryName.bytes) = 5 + size(rname.bytes);
-        affirm get(entryName.bytes, 0) = toByte(114);
-        affirm get(entryName.bytes, 1) = toByte(117);
-        affirm get(entryName.bytes, 2) = toByte(108);
-        affirm get(entryName.bytes, 3) = toByte(101);
-        affirm get(entryName.bytes, 4) = toByte(32);
-        affirm forall j in 0..size(rname.bytes): get(entryName.bytes, 5 + j) = get(rname.bytes, j);
-    }]
-    [{ affirm firstRuleNameMismatch(entryName, rname) = size(rname.bytes); }]
-{
-    mm = firstRuleNameMismatch(entryName, rname);
-    if mm >= 0 && mm < size(&rname.bytes) {
-        affirm get(entryName.bytes, 5 + mm) = get(rname.bytes, mm);
-    };
-    affirm mm = size(rname.bytes);
-    return 0;
-};
-fn ruleEntryName(rname: &String) -> String
-    [{}]
-    [{
-        affirm firstRuleNameMismatch(return, rname) = size(rname.bytes);
-        affirm size(return.bytes) = 5 + size(rname.bytes);
-    }]
-{
-    n = size(&rname.bytes);
-    out = List::withCapacity(5 + n);
-    out.push(toByte(114));
-    out.push(toByte(117));
-    out.push(toByte(108));
-    out.push(toByte(101));
-    out.push(toByte(32));
-    i = 0;
-    while i < n
-        [{
-            affirm i >= 0;
-            affirm i <= n;
-            affirm size(out) = 5 + i;
-            affirm get(out, 0) = toByte(114);
-            affirm get(out, 1) = toByte(117);
-            affirm get(out, 2) = toByte(108);
-            affirm get(out, 3) = toByte(101);
-            affirm get(out, 4) = toByte(32);
-            affirm forall j in 0..i: get(out, 5 + j) = get(rname.bytes, j);
-        }]
-        shrinks n - i
-    {
-        out.push(get(&rname.bytes, i));
-        i = i + 1;
-    };
-    res = String { bytes: out };
-    ghost d = lemmaRuleNameMatches(&res, rname);
-    return res;
 };
 fn makeCoreEntry(name: String, sourceDef: Int, keepNotes: Bool, enc: FunctionWireEncoding) -> CoreEntry
     [{ affirm enc.ok = true; }]
@@ -804,208 +574,6 @@ fn encodeOneFunction(
     acc.entries.push(entry); p4t3 = mem::replace(&mut acc.entries, []);
     return EncodeEntriesAcc { ok: true, error: String::new(), entries: p4t3 };
 };
-fn commitRuleWire(
-    acc: EncodeEntriesAcc,
-    entryName: String,
-    keepNotes: Bool,
-    renc: FunctionWireEncoding
-) -> EncodeEntriesAcc
-    [{}]
-    [{
-        affirm acc.ok === false => return.ok === false;
-        affirm acc.ok === false => return.error === acc.error;
-        affirm acc.ok === false => return.entries === acc.entries;
-        affirm renc.ok === false => return.ok === false;
-        affirm acc.ok === true => renc.ok === false => return.error === entryName;
-        affirm acc.ok === true => renc.ok === false => return.entries === acc.entries;
-        affirm acc.ok === true => return.ok === false => renc.ok === false;
-        affirm acc.ok === true => return.ok === false => return.error === entryName;
-        affirm acc.ok === true => renc.ok === true => return.ok === true;
-        affirm return.ok === true => acc.ok === true;
-        affirm return.ok === true => renc.ok === true;
-        affirm return.ok === true => size(return.entries) = size(acc.entries) + 1;
-        affirm forall j where return.ok === true, j >= 0, j
-            < size(acc.entries): get(return.entries, j) === get(acc.entries, j);
-        affirm return.ok === true => get(return.entries, size(acc.entries)).ok = true;
-        affirm return.ok === true => get(return.entries, size(acc.entries)).name === entryName;
-        affirm return.ok === true
-            => keepNotes === true
-            => get(return.entries, size(acc.entries)).blocks === renc.blocks;
-        affirm return.ok === true
-            => keepNotes === false
-            => size(get(return.entries, size(acc.entries)).blocks) = 0;
-    }] ~ {
-    if !acc.ok { return acc; };
-    if !renc.ok {
-        return EncodeEntriesAcc { ok: false, error: entryName, entries: acc.entries };
-    };
-    entry = makeCoreEntry(entryName, -1, keepNotes, renc);
-    acc.entries.push(entry); p4t4 = mem::replace(&mut acc.entries, []);
-    return EncodeEntriesAcc { ok: true, error: String::new(), entries: p4t4 };
-};
-fn encodeOneRule(
-    ruleEnv: &ProgramEnv,
-    rname: &String,
-    keepNotes: Bool,
-    acc: EncodeEntriesAcc
-) -> EncodeEntriesAcc
-    [{}]
-    [{
-        affirm acc.ok === false => return.ok === false;
-        affirm acc.ok === false => return.error === acc.error;
-        affirm acc.ok === false => return.entries === acc.entries;
-        affirm acc.ok === true
-            => return.ok === false
-            => firstRuleNameMismatch(return.error, rname) = size(rname.bytes);
-        affirm return.ok === true => acc.ok === true;
-        affirm return.ok === true => size(return.entries) = size(acc.entries) + 1;
-        affirm forall j where return.ok === true, j >= 0, j
-            < size(acc.entries): get(return.entries, j) === get(acc.entries, j);
-        affirm return.ok === true => get(return.entries, size(acc.entries)).ok = true;
-        affirm return.ok === true
-            => firstRuleNameMismatch(get(return.entries, size(acc.entries)).name, rname)
-                = size(rname.bytes);
-    }] ~ {
-    if !acc.ok { return acc; };
-    entryName = ruleEntryName(rname);
-    rIdx = ruleEnv.rules.lookupIndex(rname);
-    if rIdx < 0 {
-        return EncodeEntriesAcc { ok: false, error: entryName, entries: acc.entries };
-    };
-    renc = encodeRuleWire(ruleEnv, [], ruleEnv.rules.valueRefAt(rIdx), keepNotes);
-    return commitRuleWire(acc, entryName, keepNotes, renc);
-};
-fn encodeRulePrefix(
-    ruleEnv: &ProgramEnv,
-    ruleNames: &List<String>,
-    keepNotes: Bool,
-    initial: EncodeEntriesAcc
-) -> EncodeEntriesAcc
-    [{
-        affirm forall j where initial.ok === true, j >= 0, j
-            < size(initial.entries): get(initial.entries, j).ok = true;
-    }]
-    [{
-        affirm initial.ok === false => return.ok === false;
-        affirm initial.ok === false => return.error === initial.error;
-        affirm initial.ok === false => return.entries === initial.entries;
-        affirm initial.ok === true => size(ruleNames) = 0 => return.ok === true;
-        affirm initial.ok === true => return.ok === false => size(return.error.bytes) >= 5;
-        affirm initial.ok === true
-            => return.ok === false
-            => get(return.error.bytes, 0) = toByte(114);
-        affirm initial.ok === true
-            => return.ok === false
-            => get(return.error.bytes, 1) = toByte(117);
-        affirm initial.ok === true
-            => return.ok === false
-            => get(return.error.bytes, 2) = toByte(108);
-        affirm initial.ok === true
-            => return.ok === false
-            => get(return.error.bytes, 3) = toByte(101);
-        affirm initial.ok === true
-            => return.ok === false
-            => get(return.error.bytes, 4) = toByte(32);
-        affirm return.ok === true => initial.ok === true;
-        affirm return.ok === true => size(return.entries) = size(initial.entries) + size(ruleNames);
-        affirm forall j where return.ok === true, j >= 0, j
-            < size(return.entries): get(return.entries, j).ok = true;
-        affirm forall j where return.ok === true, j >= 0, j
-            < size(initial.entries): get(return.entries, j) === get(initial.entries, j);
-        affirm forall j where return.ok === true, j >= size(initial.entries), j
-            < size(initial.entries)
-            + size(ruleNames): firstRuleNameMismatch(get(return.entries, j).name, get(ruleNames, j - size(initial.entries)))
-            = size(get(ruleNames, j - size(initial.entries)).bytes);
-    }] ~ {
-    if !initial.ok { return initial; };
-    baseLen = size(&initial.entries);
-    n = size(ruleNames);
-    ruleAcc = initial;
-    i = 0;
-    while i < n
-        [{
-            affirm i >= 0;
-            affirm i <= n;
-            affirm ruleAcc.ok === true;
-            affirm size(ruleAcc.entries) = baseLen + i;
-            affirm forall j in 0..size(ruleAcc.entries): get(ruleAcc.entries, j).ok = true;
-            affirm forall j in 0..baseLen: get(ruleAcc.entries, j) === get(initial.entries, j);
-            affirm forall j in baseLen..baseLen
-                + i: firstRuleNameMismatch(get(ruleAcc.entries, j).name, get(ruleNames, j - baseLen))
-                = size(get(ruleNames, j - baseLen).bytes);
-        }]
-        shrinks n - i
-    {
-        ruleAcc = encodeOneRule(ruleEnv, &get(*ruleNames, i), keepNotes, ruleAcc);
-        if !ruleAcc.ok { return ruleAcc; };
-        i = i + 1;
-    };
-    return ruleAcc;
-};
-fn finishRuleEntries(ruleAcc: EncodeEntriesAcc, mainEntry: CoreEntry) -> CoreProgramEncoding
-    [{
-        affirm mainEntry.ok = true;
-        affirm forall j where ruleAcc.ok === true, j >= 0, j
-            < size(ruleAcc.entries): get(ruleAcc.entries, j).ok = true;
-    }]
-    [{
-        affirm ruleAcc.ok === false => return.ok === false;
-        affirm ruleAcc.ok === false => return.error === ruleAcc.error;
-        affirm ruleAcc.ok === false => size(return.entries) = 0;
-        affirm return.ok === false => ruleAcc.ok === false;
-        affirm return.ok === false => return.error === ruleAcc.error;
-        affirm return.ok === false => size(return.entries) = 0;
-        affirm ruleAcc.ok === true => return.ok === true;
-        affirm return.ok === true => ruleAcc.ok === true;
-        affirm return.ok === true => size(return.entries) = size(ruleAcc.entries) + 1;
-        affirm forall j where return.ok === true, j >= 0, j
-            < size(return.entries): get(return.entries, j).ok = true;
-        affirm forall j where return.ok === true, j >= 0, j
-            < size(ruleAcc.entries): get(return.entries, j) === get(ruleAcc.entries, j);
-        affirm return.ok === true => get(return.entries, size(ruleAcc.entries)) === mainEntry;
-    }]
-{
-    if !ruleAcc.ok { return coreError(ruleAcc.error); };
-    ruleAcc.entries.push(mainEntry); p4t8 = mem::replace(&mut ruleAcc.entries, []);
-    return CoreProgramEncoding { ok: true, error: String::new(), entries: p4t8 };
-};
-fn encodeRulesAndFinish(
-    ruleEnv: &ProgramEnv,
-    ruleNames: &List<String>,
-    keepNotes: Bool,
-    orderedEntries: List<CoreEntry>,
-    mainEntry: CoreEntry
-) -> CoreProgramEncoding
-    [{
-        affirm mainEntry.ok = true;
-        affirm forall j in 0..size(orderedEntries): get(orderedEntries, j).ok = true;
-    }]
-    [{
-        affirm size(ruleNames) = 0 => return.ok === true;
-        affirm return.ok === false => size(return.entries) = 0;
-        affirm return.ok === false => size(return.error.bytes) >= 5;
-        affirm return.ok === false => get(return.error.bytes, 0) = toByte(114);
-        affirm return.ok === false => get(return.error.bytes, 1) = toByte(117);
-        affirm return.ok === false => get(return.error.bytes, 2) = toByte(108);
-        affirm return.ok === false => get(return.error.bytes, 3) = toByte(101);
-        affirm return.ok === false => get(return.error.bytes, 4) = toByte(32);
-        affirm return.ok === true
-            => size(return.entries) = size(orderedEntries) + size(ruleNames) + 1;
-        affirm forall j where return.ok === true, j >= 0, j
-            < size(return.entries): get(return.entries, j).ok = true;
-        affirm forall j where return.ok === true, j >= 0, j
-            < size(orderedEntries): get(return.entries, j) === get(orderedEntries, j);
-        affirm forall j where return.ok === true, j >= size(orderedEntries), j
-            < size(orderedEntries)
-            + size(ruleNames): firstRuleNameMismatch(get(return.entries, j).name, get(ruleNames, j - size(orderedEntries)))
-            = size(get(ruleNames, j - size(orderedEntries)).bytes);
-        affirm return.ok === true
-            => get(return.entries, size(orderedEntries) + size(ruleNames)) === mainEntry;
-    }] ~ {
-    ruleAcc = encodeRulePrefix(ruleEnv, ruleNames, keepNotes, EncodeEntriesAcc { ok: true, error: String::new(), entries: orderedEntries });
-    return finishRuleEntries(ruleAcc, mainEntry);
-};
-
 // Find the first `#` at bracket depth 0 (outside `[...]` and `<...>`), so
 // `uniqueName` redefinition suffixes (`f#2`) are stripped without truncating
 // monomorphized local-arena region names (`ar#0`) inside generic arguments.
@@ -2658,26 +2226,18 @@ fn applyPhysicalOverlay(prog: &FullProgram, penv: &mut ProgramEnv) -> Bool
     return true;
 };
 
-fn finishProgramEntries(
-    penv: &mut ProgramEnv,
-    ruleNames: &List<String>,
-    keepNotes: Bool,
-    orderedEntries: List<CoreEntry>,
-    mainEntry: CoreEntry
-) -> CoreProgramEncoding
-    writes(penv)
-        [{
-            affirm mainEntry.ok = true;
-            affirm forall k in 0..size(orderedEntries): get(orderedEntries, k).ok = true;
-        }]
-        [{
-            affirm forall k where k >= 0, k < size(return.entries), return.ok
-                = true: get(return.entries, k).ok = true;
-        }]
-~ {
-    let emptyRules: HashMap<String, ProofRule> = HashMap::new();
-    ruleEnv = ruleProgramEnv(mem::replace(&mut (*penv).baseArena, []), mem::replace(&mut (*penv).rules, emptyRules));
-    return encodeRulesAndFinish(&ruleEnv, ruleNames, keepNotes, orderedEntries, mainEntry);
+fn finishProgramEntries(orderedEntries: List<CoreEntry>, mainEntry: CoreEntry) -> CoreProgramEncoding
+    [{
+        affirm mainEntry.ok = true;
+        affirm forall k in 0..size(orderedEntries): get(orderedEntries, k).ok = true;
+    }]
+    [{
+        affirm forall k where k >= 0, k < size(return.entries), return.ok
+            = true: get(return.entries, k).ok = true;
+    }]
+{
+    orderedEntries.push(mainEntry);
+    return CoreProgramEncoding { ok: true, error: String::new(), entries: orderedEntries };
 };
 
 fn encodeMainEntry(prog: &FullProgram, penv: &ProgramEnv, physical: Bool, keepNotes: Bool, mainInfo: &FnInfo) -> CoreEntry ~ {
@@ -2693,8 +2253,7 @@ fn encodeProgramEntries(
     physical: Bool,
     keepNotes: Bool,
     mainInfo: &FnInfo,
-    witnesses: &List<FnInfo>,
-    ruleNames: &List<String>
+    witnesses: &List<FnInfo>
 ) -> CoreProgramEncoding
     [{}]
     [{
@@ -2731,7 +2290,7 @@ fn encodeProgramEntries(
         if !normAcc2.ok { return coreError(normAcc2.error); };
         if !needPhys {
             if !mainEntry.ok { return coreError("an operation in ".concatString(&mainInfo.name)); };
-            return finishProgramEntries(&mut penv, ruleNames, true, normAcc2.entries, mainEntry);
+            return finishProgramEntries(normAcc2.entries, mainEntry);
         };
         if !applyPhysicalOverlay(prog, &mut penv) {
             return coreError(String::fromStr("an axiom or proof rule"));
@@ -2742,7 +2301,7 @@ fn encodeProgramEntries(
         if !allAcc.ok { return coreError(allAcc.error); };
         allAcc = appendEncodedWitnesses(prog, &penv, &penv, modelClosure, true, true, witnesses, &witPart.rightPos, allAcc);
         if !allAcc.ok { return coreError(allAcc.error); };
-        return finishProgramEntries(&mut penv, ruleNames, true, allAcc.entries, mainEntry);
+        return finishProgramEntries(allAcc.entries, mainEntry);
     };
 
     normWitAcc = encodeWitnessesSerial(prog, &penv, &penv, modelClosure, physical, false, witnesses, &witPart.leftPos);
@@ -2750,7 +2309,7 @@ fn encodeProgramEntries(
     if !needPhys {
         ordered0 = appendWireCoreEntries(normAcc.entries, &normWitAcc.entries);
         if !mainEntry.ok { return coreError("an operation in ".concatString(&mainInfo.name)); };
-        return finishProgramEntries(&mut penv, ruleNames, false, ordered0, mainEntry);
+        return finishProgramEntries(ordered0, mainEntry);
     };
     if !applyPhysicalOverlay(prog, &mut penv) {
         return coreError(String::fromStr("an axiom or proof rule"));
@@ -2766,7 +2325,7 @@ fn encodeProgramEntries(
     orderedEntries = mergePartitionedEntriesOwned(&witPart, normWitAcc.entries, physWitAcc.entries, orderedEntries);
     affirm size(orderedEntries) = nWork + nWit;
     affirm forall k in 0..size(orderedEntries): get(orderedEntries, k).ok = true;
-    return finishProgramEntries(&mut penv, ruleNames, false, orderedEntries, mainEntry);
+    return finishProgramEntries(orderedEntries, mainEntry);
 };
 
 fn encodeProgramCore(prog: &FullProgram, physical: Bool, keepNotes: Bool) -> CoreProgramEncoding
@@ -2900,7 +2459,7 @@ fn encodeProgramCore(prog: &FullProgram, physical: Bool, keepNotes: Bool) -> Cor
     };
 
     // 11. collectRules and verify noncircular proof-rule dependencies
-    registry = collectRules(prog);
+    registry = collectRules(&prog.arena, &allFns);
     if !registry.ok {
         return coreError(String::fromStr("an axiom or proof rule"));
     };
@@ -3039,7 +2598,7 @@ fn encodeProgramCore(prog: &FullProgram, physical: Bool, keepNotes: Bool) -> Cor
         }
     };
 
-    return encodeProgramEntries(prog, penv, &modelClosure, physical, keepNotes, &mainInfo, &witnesses, &ruleDeps.names);
+    return encodeProgramEntries(prog, penv, &modelClosure, physical, keepNotes, &mainInfo, &witnesses);
 };
 fn finalizeProgramEncoding(res: CoreProgramEncoding) -> ProgramEncoding
     [{

@@ -466,7 +466,7 @@ n = size(1);
 fn wrong() -> Int { return [1]; };
 ```
 
-A proof is a `Bool` expression and is checked the same way. The bodies of `axiom` and `proof` rules are not type checked (their parameters have no types), and a proof may name a proof variable exported by a called function's contract without the checker knowing its type.
+A proof is a `Bool` expression and is checked the same way. The parameters of `axiom` and `proof` rules have types, and their clauses and bodies are checked against them (see Axioms And Proof Rules). A proof may name a proof variable exported by a called function's contract without the checker knowing its type.
 
 ## Structs
 
@@ -2257,18 +2257,29 @@ The standard library (`std::core::types`, re-exported by `std::prelude`) also pr
 - `rewrite eqToLtPlus1 <proof>`: proves that the argument is less than itself plus one.
 - `rewrite eqToGtZero <proof>`: exports the argument as greater than zero after its input contract validates through `checkGtZero`.
 
-Unknown rule names parse as user rewrites and fail during validation if no matching rule has been defined.
+A rewrite of another name is typed as a call of it (see Axioms And Proof Rules).
 
 ## Axioms And Proof Rules
 
-User-defined rules are validation-only declarations. Concrete evaluation skips them.
+A rule is a ghost function that `rewrite` applies. Concrete evaluation skips it.
 
-`axiom` registers trusted output proofs. Its input contract is checked at each rewrite site, but its output contract is assumed rather than validated:
+```text
+axiom name<T: Bound, ...>(x: Type, ...) [where ...] [{ input }] [{ output }];
+proof name<T: Bound, ...>(x: Type, ...) [where ...] [{ input }] [{ output }] { body };
+```
+
+Parameters, type and size parameters, bounds, lifetimes and `where` clauses are written and checked as for a `fn`, and a rule returns `()`. Its clauses are typed in its own scope: its parameters, the definitions of its input clause, and the functions and types visible where it is declared, never the names at a rewrite. A rule is declared at the top of a module and is imported like a function; a function nested in another is never a rule, whatever its name. It is applied only by `rewrite`: calling it, in code or as a bare call in a `by { ... }` block, is refused when the program is validated. A rewrite uses its rule as a call uses its function, so a proof rule and a function cannot prove each other: a cycle through a rewrite is refused as recursion is.
+
+`rewrite name a b;` is typed as the call `name(a, b)`: each argument must have its parameter's type, and type, size and lifetime arguments are inferred as for a call. A name that is not an axiom or a proof rule is refused: a local variable by the type checker (`Type error: call is not a function, it is Int`), and any other name (an ordinary function, a builtin such as `size` or `toInt`, or a name defined nowhere) by the validator (`the program uses a feature the Tersus validator does not model yet: an operation in main`).
+
+At a rewrite the validator evaluates each argument once, with the checks its terms need, checks that it is a value of its parameter's type (an `Int` parameter bounds `n + 1`, and a parameter of type `E::A` takes only an `E::A`), checks the input clause, and assumes the output clause. In a contract that is checked elsewhere (an input contract, which each call checks, or the output contract of a function the validator proves) these checks are assumptions there. In the output contract of an `extern fn` or of a trait's function, which nothing proves, they are checked at each call: an `extern fn ext(n: Int) -> Int [{ }] [{ rewrite positive n; }]` with `axiom positive(n: Int) [{ affirm n > 0; }] [{ affirm n > 0; }]` refuses `ext(0)`.
+
+`axiom` registers trusted output facts. Its input contract is checked at each rewrite site, but its output contract is assumed rather than validated. A function that an axiom's clauses name lends no promise there: the axiom grants only what it states. The term itself, the function's input contract, the range of its arguments and what its terms need are still checked. To use what a function promises, call it where the fact is needed (`ghost w = lemma(&v);`), so that its input and the order of proofs are checked.
 
 The following example is deliberately unsound. The validator accepts `5 = 1` because the axiom says so. Use `./tersus assumptions examples/rules.tersus` to locate this trust point in the runnable example.
 
 ```tersus test:check-pass
-axiom positiveMeansOne(x) [{
+axiom positiveMeansOne(x: Int) [{
     affirm x > 0;
 }] [{
     affirm x = 1;
@@ -2280,11 +2291,11 @@ rewrite positiveMeansOne x;
 affirm x = 1;
 ```
 
-`proof` has the same input/output contract shape, but the body must validate when the rule is defined. Only validated exported output proofs are made available to callers:
+`proof` has the same shape and a body of validation statements, checked as the body of a ghost function is: the input clause is assumed, the body is checked, and the output clause must follow from it. A `define` of the body is not seen by the output clause. Only the output clause is available where the rule is applied:
 
 ```tersus test:check-pass
 // A proof rule must establish its output for every allowed input.
-proof positiveSuccessor(x) [{ affirm x >= 0; }] [{ affirm x + 1 > 0; }] {
+proof positiveSuccessor(x: Int) [{ affirm x >= 0; }] [{ affirm x + 1 > 0; }] {
     affirm x + 1 >= 1;
 };
 
@@ -2293,12 +2304,20 @@ rewrite positiveSuccessor x;
 affirm x + 1 > 0;
 ```
 
-Rule names share one validation rule namespace. Defining the same name twice fails validation. Rule bodies contain validation statements only.
+A generic rule is written as a generic function is, and a rewrite uses its copy for the argument types:
+
+```tersus test:check-pass
+proof nonNegativeSize<T>(l: List<T>) [{ }] [{ affirm size(l) >= 0; }] { affirm size(l) >= 0; };
+
+l = [true, false];
+rewrite nonNegativeSize l;
+affirm size(l) >= 0;
+```
 
 Rule declarations and applications obey three additional rules:
 
-- **Binding parity and closedness.** Rule formal parameters must be distinct. A `define` inside a rule's input contract, body, or output contract may not shadow a formal parameter or an earlier `define` in scope. A `proof` rule's output contract is checked against its formal parameters and input-contract definitions only (retaining facts proved by the body, never body-local variable bindings), so body-local helper `define`s can establish facts about formal parameters without leaking body-only names into the output contract. Neither `proof` nor `axiom` input/output clauses may reference unbound ambient variables from the caller's environment. At a `rewrite` site, every rule argument is evaluated once (including definedness checks even for unused parameters) and bound into an isolated rule-local environment, so caller names cannot be captured by `forall` binders inside a rule's clauses.
-- **Complete proof coverage.** Every declared `proof` rule must encode and pass validation; an unencodable `proof` rule fails validation rather than being skipped. Explicit `axiom` declarations remain trusted and attributed by `tersus assumptions`.
+- **Parameters and scope.** Rule parameters are distinct, as a function's are. A `define` in a rule's input or output contract that reuses the name of a parameter or of an earlier `define` is refused by the validator. A `define` in a proof's body that reuses a parameter's name does not rebind it: the body's later statements and the output clause still read the parameter (with `proof zero(x: Int) [{ }] [{ affirm x = 0; }] { define x = 0; }`, the output `x = 0` is not proved). At a `rewrite` site, every rule argument is evaluated once (including definedness checks even for unused parameters) and bound into a rule-local environment, so caller names cannot be captured by `forall` binders inside a rule's clauses.
+- **Complete proof coverage.** Every declared `proof` rule is checked, whether or not a copy of it is made; an unencodable `proof` rule fails validation rather than being skipped. Explicit `axiom` declarations remain trusted and attributed by `tersus assumptions`.
 - **Acyclicity.** Rewrite dependencies across rule input contracts, bodies, and output contracts must be acyclic; direct self-rewrites and mutually recursive rule cycles are rejected before any rule is assumed.
 
 ## Function Contracts

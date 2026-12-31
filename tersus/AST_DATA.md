@@ -72,8 +72,9 @@ builtins (`Ctor`, `Field`, `Is`, `Project`, `Cast`, `ToWord`, `FromWord`, `Rel`)
 own payloads. All fixed-width narrowing and widening intrinsics are covered.
 
 No `Iota`, solver, term table, rule environment or proof-engine execution state
-is serialized. Syntactic axioms and proofs are `AxiomDef` and `ProofDef`, not
-an execution `RuleContext`.
+is serialized. An axiom or a proof rule is a function (`Assign` of a `VFunct`)
+with a marker before it, `AxiomDef NAME` or `ProofDef NAME`, and a `GhostFnDef
+NAME` after it; there is no execution `RuleContext`.
 
 ## Parsed patterns and checked decision plans (version 2)
 
@@ -264,7 +265,7 @@ proof-MIR reader resolves these records before running MIR passes.
 
 An interface root is `Interface PACKAGE MODULE TYPES CTORS GENERICS INVARIANTS
 TRAITS TRAITPARAMS FUNCTIONS IMPLS ASSOC IMPLARGS IMPLBOUNDS COPIES LINEAR DROPS
-AXIOMS PROOFS EXTERNS TEMPLATES COMPANIONS`, the fields of
+EXTERNS TEMPLATES COMPANIONS`, the fields of
 `Interface.ModuleInterface` in order (`MODULE` is an optional name). A map is
 an `Entries` list (`EntriesEnd`, `EntriesCons ENTRY TAIL`) in ascending key
 order, with no key twice, and every entry of one map is of the one kind it

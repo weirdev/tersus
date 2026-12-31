@@ -2492,25 +2492,46 @@ fn packListHas(xs: &List<String>, x: &String) -> Bool ~ {
     for item in xs { if item = x { return true; }; };
     return false;
 };
-fn parseFnBodyAndEmit(sourceText: &lex::LexedSource, st: St, var: String, gps: &List<GenParam>, allSizes: &List<String>, allTypes: &List<String>, packName: &String, hVal: HeaderOut, outerParams: List<String>, outerPack: String) -> Res<Int> ~ {
+// rule: 0 a function, 1 an axiom (no body), 2 a proof rule (a body of validation statements); a rule's contracts follow its
+// where clause
+fn parseFnBodyAndEmit(sourceText: &lex::LexedSource, st: St, var: String, gps: &List<GenParam>, allSizes: &List<String>, allTypes: &List<String>, packName: &String, hVal: HeaderOut, outerParams: List<String>, outerPack: String, rule: Int) -> Res<Int> ~ {
     s = st;
     Res { st: fnWhState, out: fnWhOk } = parseOptWhereClause(sourceText, s);
     if fnWhOk is Option::None { fnWhState.typeParams = outerParams; fnWhState.pack = outerPack; return Res<Int> { st: fnWhState, out: Option::None }; };
     fnWhereIds = (fnWhOk as Option::Some).value;
+    if rule != 0 {
+        Res { st: insState, out: insOk } = optContract(sourceText, fnWhState);
+        Res { st: outsState, out: outsOk } = optContract(sourceText, insState);
+        if insOk is Option::None || outsOk is Option::None { return Res<Int> { st: outsState, out: Option::None }; };
+        hVal.ins = (insOk as Option::Some).value;
+        hVal.outs = (outsOk as Option::Some).value;
+        fnWhState = outsState;
+    };
     Res { st: termState, out: termOk } = terminationClause(sourceText, fnWhState);
     if termOk is Option::None { return Res<Int> { st: termState, out: Option::None }; };
     termVal = (termOk as Option::Some).value;
     s = termState;
-    if size(&fnWhereIds) = 0 {
+    if size(&fnWhereIds) = 0 && rule = 0 {
         Res { st: fnWh2State, out: fnWh2Ok } = parseOptWhereClause(sourceText, s);
         if fnWh2Ok is Option::None { fnWh2State.typeParams = outerParams; fnWh2State.pack = outerPack; return Res<Int> { st: fnWh2State, out: Option::None }; };
         fnWhereIds = (fnWh2Ok as Option::Some).value;
         s = fnWh2State;
     };
-    Res { st: bodyState, out: bodyOk } = curlyBlock(sourceText, s);
-    if bodyOk is Option::None { return Res<Int> { st: bodyState, out: Option::None }; };
-    bodyVal = (bodyOk as Option::Some).value;
-    s = bodyState;
+    let bodyVal: List<Int> = [];
+    if rule != 1 {
+        Res { st: bodyState, out: bodyOk } = curlyBlock(sourceText, s);
+        if bodyOk is Option::None { return Res<Int> { st: bodyState, out: Option::None }; };
+        bodyVal = (bodyOk as Option::Some).value;
+        s = bodyState;
+    };
+    if rule = 2 {
+        for b in &bodyVal {
+            bn = nodeAt(&s, b);
+            if !(bn is AstNode::Statement) || !((bn as AstNode::Statement).value is AstStatement::ValidationStatement || (bn as AstNode::Statement).value is AstStatement::Mark) {
+                return failStr(s, "the body of a proof rule holds validation statements only");
+            };
+        };
+    };
     s.typeParams = outerParams; s.pack = outerPack;
     allNames = clone(hVal.names);
     allTypesList = clone(hVal.types);
@@ -2534,9 +2555,12 @@ fn parseFnBodyAndEmit(sourceText: &lex::LexedSource, st: St, var: String, gps: &
     if bdOk is Option::None { return Res<Int> { st: bdState, out: Option::None }; };
     return wrapWithWhere(bdState, &fnWhereIds, (bdOk as Option::Some).value);
 };
+// at `fn`, `axiom` or `proof`: a function, or a rule declared as a ghost function that returns ()
 fn functStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
+    rule = if atKind(sourceText, st, lex::TokenKind::KwAxiom) { 1 } else if atKind(sourceText, st, lex::TokenKind::KwProof) { 2 } else { 0 };
     k = eatKind(sourceText, st, lex::TokenKind::KwFn); Res { st: resultPartskState, out: resultPartskOk } = k;
     s = resultPartskState;
+    if rule != 0 { s.pos = s.pos +| 1; };
     v = parseVariable(sourceText, s); Res { st: resultPartsvState, out: resultPartsvOk } = v;
     if resultPartsvOk is Option::None { return Res<Int> { st: resultPartsvState, out: Option::None }; };
     var = (resultPartsvOk as Option::Some).value;
@@ -2584,7 +2608,7 @@ fn functStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     allSizes = clone(sizes);
     for p in &s.implParams { if isTypeParamName(p) || isInterfaceParamName(p) { allTypes.push(clone(p)); } else { allSizes.push(clone(p)); }; };
     s.typeParams = clone(allTypes);
-    h = functHeader(sourceText, s); Res { st: resultPartshState, out: resultPartshOk } = h;
+    h = if rule = 0 { functHeader(sourceText, s) } else { ruleHeader(sourceText, s) }; Res { st: resultPartshState, out: resultPartshOk } = h;
     if resultPartshOk is Option::None { return Res<Int> { st: resultPartshState, out: Option::None }; };
     resultPartshValue = (resultPartshOk as Option::Some).value;
     s = resultPartshState;
@@ -2610,7 +2634,14 @@ fn functStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     if size(packName.bytes) > 0 && size(packParam.bytes) = 0 { return fail(s, catStrings(cat3(var, String::fromStr(" has the pack of types "), packName), cat3(String::fromStr(" and no pack parameter: its last parameter is args: "), packName, String::fromStr(" or args: &..T")))); };
     outerPack = clone(s.pack);
     s.pack = packParam;
-    return parseFnBodyAndEmit(sourceText, s, var, &gps, &allSizes, &allTypes, &packName, resultPartshValue, outerParams, outerPack);
+    return parseFnBodyAndEmit(sourceText, s, var, &gps, &allSizes, &allTypes, &packName, resultPartshValue, outerParams, outerPack, rule);
+};
+fn ruleHeader(sourceText: &lex::LexedSource, st: St) -> Res<HeaderOut> ~ {
+    if !atKind(sourceText, st, lex::TokenKind::LParen) { return failStr(st, "expected ("); };
+    Res { st: s, out: psOk } = parameters(sourceText, st, false);
+    if psOk is Option::None { return Res<HeaderOut> { st: s, out: Option::None }; };
+    ps = (psOk as Option::Some).value;
+    return ok(s, HeaderOut { names: ps.names, types: ps.types, ret: Type::TTuple { elems: [] }, ins: [], outs: [], writes: [], froms: [] });
 };
 fn functAssignFull(st: St, name: &String, h: HeaderOut, termNode: Int, body: &List<Int>, sizes: &List<String>, tps: &List<String>) -> Res<Int> ~ {
     Res { st: s1, out: sigOk } = signatureNode(st, &h.types, h.ret, sizes, tps, &h.writes, &h.froms);
@@ -3337,8 +3368,8 @@ fn statementAssignParts(st: &St, id: Int) -> List<Int> ~ {
             AstStatement::StructDef { n: a, ps: b, fs: c, vs: d } => { out = []; },
             AstStatement::EnumDef { n: a, vs: b } => { out = []; },
             AstStatement::GenericEnumDef { n: a, ps: p, vs: b } => { out = []; },
-            AstStatement::AxiomDef { n: a, ps: b, ins: c, outs: d } => { out = []; },
-            AstStatement::ProofDef { n: a, ps: b, ins: c, outs: d, body: e } => { out = []; },
+            AstStatement::AxiomDef { n: a } => { out = []; },
+            AstStatement::ProofDef { n: a } => { out = []; },
             AstStatement::Block { xs: a } => { out = []; },
             AstStatement::If { e: a, a: b, b: c } => { out = []; },
             AstStatement::While { e: a, vs: b, t: c, xs: d } => { out = []; },
