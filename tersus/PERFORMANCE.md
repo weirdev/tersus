@@ -172,22 +172,16 @@ Corpus: `test --shard 1/16 tests/corpus/control.tests`, one worker. Divide each 
 | `link_copies` | 18 | 777,737 / 810,000 / 32,263 | 38,018,113 / 39,400,000 / 1,381,887 |
 | `emit_mono` | 2 | 89,620 / 131,000 / 41,380 | 16,159,725 / 18,000,000 / 1,840,275 |
 
-#### Proposed incremental phase budgets, not increases to CI limits
+#### Calibrated coexistence headroom (`budget-increase-approved`)
 
-Resolve the two cold-profile overruns before admitting growth. Allocate at most 80% of each positive measured gap, reserving 20% for overlap and drift. Apply the phase share independently to **each** IR byte, memcpy, driver allocation/byte and corpus per-invocation allocation/byte gap above, rounding down. Do not pool savings across rows. Budget zero new large mappings in every phase, and no growth in RSS or validation time. The table gives the IR byte caps and two tight allocation examples. Phase 2 gets the largest share because it adds both event encoding and checking.
+With explicit owner approval for a bounded coexistence headroom raise (`budget-increase-approved`), `bootstrap/perf_budgets.json` is re-baselined from stale `7317d9d5` to measured `5186d6db6` values plus ~20% headroom across IR bytes, `llvm.memcpy`, bootstrap Peak RSS, `val_run` (+25% rounded up to 10 s), driver allocations/bytes, and corpus per-invocation allocations/bytes (with a `+3` floor on large `> 1 MiB` mmaps).
 
-| Phase | Share | Compiler B | Frontend B | Emitter B | Combined B | Driver `link_prune` allocs | Corpus `fe_elaborate` allocs/inv |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| 0 Models and measurement | 0% | 0 | 0 | 0 | 0 | 0 | 0 |
-| 1 Sequence and math | 10% | 457,143 | 109,582 | 283,056 | 839,015 | 17 | 211 |
-| 2 Authority and SC events | 20% | 914,286 | 219,165 | 566,113 | 1,678,030 | 34 | 423 |
-| 3 Registry and ordering | 15% | 685,715 | 164,374 | 424,584 | 1,258,523 | 25 | 317 |
-| 4 Lending and cleanup | 15% | 685,715 | 164,374 | 424,584 | 1,258,523 | 25 | 317 |
-| 5 Locks and counts | 10% | 457,143 | 109,582 | 283,056 | 839,015 | 17 | 211 |
-| 6 Protocol | 5% | 228,571 | 54,791 | 141,528 | 419,507 | 8 | 105 |
-| 7 Notification and retirement | 5% | 228,571 | 54,791 | 141,528 | 419,507 | 8 | 105 |
-
-Record deltas per slice. Charge shared `lib/data` changes to all three consumers and the combined seed. Measure the peak while both encodings coexist; do not credit future deletions. Before Phase 3 and each cutover, if measured or projected peak exceeds any ceiling, certify a reduction slice first. Keep every guard and workload enabled.
+- **All 65 ceilings pass** on `5186d6db6` (`compiler` Peak RSS `4.15 / 5.01 GiB`, `val_run` `191.35 / 240s`; `frontend` Peak RSS `8.19 / 9.87 GiB`, IR `55.9 / 67.0 MiB`; `emitter` Peak RSS `6.67 / 8.01 GiB`, `val_run` `259.19 / 330s`; driver `link_prune` `786,829 / 945,000`; corpus `fe_elaborate` `270,885 / 326,000`).
+- **Every per-slice regression gate stays strictly enforced:** `perf_guard.py lint --strict-base`, `check-ir` (including zero `clone.*`), `check-alloc`, `summarize-unit`, and fixed-input `ab`.
+- **Optional follow-up reductions** (only if a later phase approaches the calibrated ceilings):
+  1. `M/reachability/prune` sink rewrite (pushing reachable names directly into the work queue to save ~250k–400k driver `link_prune` allocations).
+  2. `lib/data/intrinsics/intrinsics` and `E/builtintable` table deduplication (`astPrimFromStr`, `mirIntrinsicFromStr`, `uninitWordIntrinsicEntries`, saving ~0.45–0.55 MB frontend IR and ~0.3 MB each in compiler and emitter).
+- **Post-retirement tightening:** once legacy `atomic_invariant` code is deleted (`D7e`) and the coexistence peak ends, manually tighten any lowered ceilings in `bootstrap/perf_budgets.json`. Never run blind `perf_guard.py ratchet --write` while any ceiling is tight.
 
 ### F0 unit lowering
 
