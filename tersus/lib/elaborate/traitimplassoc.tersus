@@ -21,7 +21,7 @@ import elaborate::asyncfn { isHiddenAsyncAssocName };
 import elaborate::check { checkFunction, emitConstInitFn, functionValue, stmtOf };
 import elaborate::common::common { DeclAttr, TyKind };
 import elaborate::consteval { ConstVal, emitConstValExpr, evalConstExpr };
-import elaborate::core { assocLinearError, checkType, holdsGhost, isDroppable, unrefOf };
+import elaborate::core { checkType, isDroppable, unrefOf };
 import elaborate::derive {
     DeriveShape,
     ShapeRes,
@@ -77,6 +77,7 @@ import elaborate::state { copyBoundCallTable,
     TypeOutlivesBound,
     addTy,
     addTyIn,
+    assocBoundsRelaxedDrop,
     collectLifetimesInTy,
     expect,
     cloneScopedCtors,
@@ -85,6 +86,7 @@ import elaborate::state { copyBoundCallTable,
     cloneImplConstEqs,
     indexIn,
     intText,
+    isDropBoundName,
     kindOf,
     lParam,
     lifetimeText,
@@ -100,6 +102,7 @@ import elaborate::state { copyBoundCallTable,
     resolve,
     sameTy,
     substAssocTy,
+    traitAssocRelaxedDropGo,
     traitDeclaresAssoc,
     traitDeclaresConst,
     tyAt,
@@ -149,6 +152,7 @@ import elaborate::traits {
     implFunctionPart,
     isGatTypeParamName,
     isMayDiverge,
+    normalizeRelaxedDropBounds,
     pairKey,
     rebaseConstEqOwner,
     recordImplSpec,
@@ -490,12 +494,7 @@ fn processImplTypeDefsLoop(st: St, tname: &String, traitArgs: &List<Int>, typeNa
             st = typeError(st, implBorrErr);
             return st;
         };
-        st = holdsGhost(st, rhsTy);
-        if st.ok {
-            st = assocLinearError(st, catStrS("associated type ", aname), rhsTy);
-            return st;
-        };
-        if !isHiddenAsyncAssocName(&aname) {
+        if !isHiddenAsyncAssocName(&aname) && !traitAssocRelaxedDropGo(&st, tname, &aname, 16) {
             st = isDroppable(st, rhsTy);
             if !st.ok {
                 st = typeError(st, catStrings(catSStr(catStrS("impl ", clone(tname)), " for "), catStrings(clone(typeName), catStrS(": associated type ", catStrings(clone(aname), catStrS(" (", catSStr(render(&st, rhsTy), ") must satisfy Drop")))))));
@@ -742,15 +741,12 @@ fn processImplDefaultAssocsLoop(st: St, tname: &String, traitArgs: &List<Int>, t
                     st = typeError(st, defBorrErr);
                     return st;
                 };
-                st = holdsGhost(st, defTy);
-                if st.ok {
-                    st = assocLinearError(st, catStrS("default associated type ", ta.name), defTy);
-                    return st;
-                };
-                st = isDroppable(st, defTy);
-                if !st.ok {
-                    st = typeError(st, catStrings(catSStr(catStrS("impl ", clone(tname)), " for "), catStrings(clone(typeName), catStrS(": default associated type ", catStrings(clone(ta.name), catStrS(" (", catSStr(render(&st, defTy), ") must satisfy Drop")))))));
-                    return st;
+                if !assocBoundsRelaxedDrop(&st.nodes, ta.boundsNode) {
+                    st = isDroppable(st, defTy);
+                    if !st.ok {
+                        st = typeError(st, catStrings(catSStr(catStrS("impl ", clone(tname)), " for "), catStrings(clone(typeName), catStrS(": default associated type ", catStrings(clone(ta.name), catStrS(" (", catSStr(render(&st, defTy), ") must satisfy Drop")))))));
+                        return st;
+                    };
                 };
             };
             (*definedNames).push(clone(ta.name));
@@ -845,8 +841,12 @@ fn processImplAssocConstsAndBounds(st: St, tname: &String, traitSpec: &String, t
         if st.status != 0 {
             return st;
         };
-        tBounds = takeBoundsOut(&mut st);
+        rawTBounds = takeBoundsOut(&mut st);
         tConstEqs = takeConstEqsOut(&mut st);
+        taParamsImpl = [clone(ta.name)];
+        taCtxImpl = catStrS(" of associated type ", clone(ta.name));
+        (tBounds, taRelImpl) = normalizeRelaxedDropBounds(&mut st, &taParamsImpl, &rawTBounds, false, taCtxImpl);
+        if st.status != 0 { return st; };
         if size(&tBounds) > 0 || size(&tConstEqs) > 0 {
             rhsFound = 0 - 1;
             for da in definedAssocs { if da.name = ta.name { rhsFound = da.rhsTy; }; };
@@ -854,7 +854,13 @@ fn processImplAssocConstsAndBounds(st: St, tname: &String, traitSpec: &String, t
                 rhsKind = kindOf(&st, rhsFound);
                 for tb in &tBounds {
                     if tb.p = ta.name {
-                        if rhsKind != TyKind::Param && rhsKind != TyKind::Proj {
+                        if isDropBoundName(&st, &tb.n) {
+                            st = isDroppable(st, rhsFound);
+                            if !st.ok {
+                                st = typeError(st, catStrings(catSStr(catStrS("impl ", clone(tname)), " for "), catStrings(clone(typeName), catStrS(": associated type ", catStrings(clone(ta.name), catStrS(" = ", catSStr(render(st, rhsFound), " does not satisfy Drop")))))));
+                                return st;
+                            };
+                        } else if rhsKind != TyKind::Param && rhsKind != TyKind::Proj {
                             bLabel = cat3S(tname, "::", ta.name);
                             let emptyS: List<String> = [];
                             let emptyI: List<Int> = [];

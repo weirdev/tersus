@@ -21,6 +21,7 @@ import elaborate::records {
     codecLifetimeAt,
     codecTypeAt,
     fromCodec,
+    isEmptyAstList,
     listItems,
     nodeIn
 };
@@ -472,7 +473,7 @@ fn checkGenericOutlives(st: St, instName: &String, g: &Generic, args: &List<Int>
     return st;
 };
 fn genericBoundsTriviallyOk(st: &St, g: &Generic, args: &List<Int>) -> Bool ~ {
-    if size(&g.projEqs) > 0 || size(&g.quantBounds) > 0 || g.whereNode >= 0 { return false; };
+    if size(&g.projEqs) > 0 || size(&g.quantBounds) > 0 || (g.whereNode >= 0 && !isEmptyAstList(&st.nodes, g.whereNode)) { return false; };
     for bi in 0..size(&g.bounds) {
         if bi < size(&g.bounds) {
             b = &get(g.bounds, bi);
@@ -481,8 +482,16 @@ fn genericBoundsTriviallyOk(st: &St, g: &Generic, args: &List<Int>) -> Bool ~ {
             if pIdx < 0 || pIdx >= size(args) { return false; };
             r = resolve(st, get(*args, pIdx));
             if r < 0 || r >= size(&st.tys) { return false; };
-            k = (*(&get(st.tys, r))).kind;
-            okK = isTrivialDropKind(k) || k = TyKind::Var || (k = TyKind::Param && size(&st.relaxedDropParams) = 0);
+            x = &get(st.tys, r);
+            k = (*x).kind;
+            okK = false;
+            if k = TyKind::Param && !(*x).name.eqStr("Self") {
+                okK = size(&st.relaxedDropParams) = 0;
+            } else if k = TyKind::Named {
+                okK = HashSet::contains(&st.drops, &(*x).name);
+            } else {
+                okK = isTrivialDropKind(k) || k = TyKind::Var;
+            };
             if !okK { return false; };
         };
     };
@@ -2164,15 +2173,66 @@ fn paramHasDropOrCopy(st: &St, pName: &String) -> Bool ~ {
     return paramHasDropOrCopyInState(st, pName);
 };
 
-fn isDroppable(st: St, t: Int) -> St ~ {
-    r0 = resolve(&st, t);
-    if r0 >= 0 && r0 < size(&st.tys) {
-        k0 = (*(&get(st.tys, r0))).kind;
-        if isTrivialDropKind(k0) || k0 = TyKind::Var || (k0 = TyKind::Param && size(&st.relaxedDropParams) = 0) {
-            st.ok = true;
-            return st;
+fn droppablePure(st: &St, t0: Int, depth: Int) -> Int ~ {
+    if depth <= 0 { return 0 - 1; };
+    t = resolve(st, t0);
+    if t < 0 || t >= size(&st.tys) { return 0 - 1; };
+    x = &get(st.tys, t);
+    k = (*x).kind;
+    if isTrivialDropKind(k) || k = TyKind::Var { return 1; };
+    if k = TyKind::Block { return 0; };
+    if k = TyKind::Param {
+        if (*x).name.eqStr("Self") { return 0 - 1; };
+        if size(&st.relaxedDropParams) = 0 && !st.defChecking { return 1; };
+        return 0 - 1;
+    };
+    if k = TyKind::Tuple {
+        for ai in 0..size(&(*x).args) {
+            if ai < size(&(*x).args) {
+                sub = droppablePure(st, get((*x).args, ai), depth -| 1);
+                if sub != 1 { return sub; };
+            };
         };
-        if k0 = TyKind::Block { st.ok = false; return st; };
+        return 1;
+    };
+    if k = TyKind::Array {
+        if size(&(*x).args) = 0 { return 0; };
+        return droppablePure(st, get((*x).args, 0), depth -| 1);
+    };
+    if k = TyKind::Named && !(*x).name.eqStr("Self") {
+        if isStorageTy(st, t) { return 0 - 1; };
+        if HashSet::contains(&st.linearTypes, &(*x).name) { return 0; };
+        if HashSet::contains(&st.drops, &(*x).name) || HashSet::contains(&st.pendingDrops, &(*x).name) || ((*x).name.endsWith("$Spec") && HashSet::contains(&st.ghostTypes, &(*x).name)) { return 1; };
+        if size(&(*x).args) = 0 {
+            tIdx = st.types.lookupIndex(&(*x).name);
+            if tIdx >= 0 {
+                ctorsR = st.types.valueRefAt(tIdx);
+                for ci in 0..size(*ctorsR) {
+                    if ci < size(*ctorsR) {
+                        cIdx = st.ctors.lookupIndex(&get(*ctorsR, ci));
+                        if cIdx >= 0 {
+                            ftsR = &(*st.ctors.valueRefAt(cIdx)).types;
+                            for fi in 0..size(*ftsR) {
+                                if fi < size(*ftsR) {
+                                    sub = droppablePure(st, get(*ftsR, fi), depth -| 1);
+                                    if sub != 1 { return sub; };
+                                };
+                            };
+                        };
+                    };
+                };
+                return 1;
+            };
+        };
+    };
+    return 0 - 1;
+};
+
+fn isDroppable(st: St, t: Int) -> St ~ {
+    pureR = droppablePure(&st, t, 12);
+    if pureR >= 0 {
+        st.ok = pureR = 1;
+        return st;
     };
     let seenD: HashSet<String> = HashSet::new();
     let emptyStack: List<String> = [];

@@ -70,7 +70,9 @@ import elaborate::records {
     codecLifetime,
     codecLifetimeAt
 };
-import elaborate::state { copyBoundCallTable,
+import elaborate::state {
+    copyBoundCallTable,
+    emptyBoundCallTable,
     StrPair,
     TraitLookup,
     isProjOwnerKey,
@@ -102,6 +104,7 @@ import elaborate::state { copyBoundCallTable,
     freshRegion,
     freshSize,
     freshVar,
+    futureBridgeEligible,
     implModuleKey,
     lookupImplOriginSlot,
     setImplOriginSlot,
@@ -125,6 +128,7 @@ import elaborate::state { copyBoundCallTable,
     nth,
     projOwnerKey,
     projTy,
+    protocolName,
     protocolStr,
     protocolIs,
     rParam,
@@ -1311,6 +1315,32 @@ fn checkImplOverlap(st: St, tname: &String, traitSpec: &String, typeName: &Strin
     } else {
         collectConcreteOverlapCands(&st, tname, traitSpec, typeName, nArgs)
     };
+    if futureBridgeEligible(&st) && nArgs = 0 {
+        crossTr = String::new();
+        if protocolIs(&st, "LinearFuture", tname) {
+            if st.implAssocTypes.lookupIndex(StrPair { a: traitSpec.asStr(), b: typeName.asStr() }) >= 0 {
+                crossTr = protocolName(&st, "Future");
+            };
+        } else if protocolIs(&st, "Future", tname) {
+            crossTr = protocolName(&st, "LinearFuture");
+        };
+        if size(&crossTr.bytes) > 0 {
+            noSkipC = String::new();
+            crossCands = if isBlanketSelf {
+                collectBlanketOverlapCands(&st, &crossTr, &noSkipC, 0)
+            } else {
+                collectConcreteOverlapCands(&st, &crossTr, &noSkipC, typeName, 0)
+            };
+            for xci in 0..size(&crossCands) {
+                if xci < size(&crossCands) {
+                    xc = &get(crossCands, xci);
+                    if !protocolIs(&st, "LinearFuture", &crossTr) || st.implAssocTypes.lookupIndex(StrPair { a: (*xc).spec.asStr(), b: (*xc).owner.asStr() }) >= 0 {
+                        cands.push(clone(*xc));
+                    };
+                };
+            };
+        };
+    };
     for ci in 0..size(&cands) {
         cand = &get(cands, ci);
         st = selfOf(st, &(*cand).owner, (*cand).ty);
@@ -1318,6 +1348,55 @@ fn checkImplOverlap(st: St, tname: &String, traitSpec: &String, typeName: &Strin
         (st, overlaps) = implHeadersOverlap(st, newSelfNorm, traitArgs, otherSelfNorm, &(*cand).args, false);
         if overlaps {
             return typeError3S(st, catStrS("conflicting implementations of trait ", tname), " for ", catStrings(displayImplOwner(typeName), catStrS(": ", catStrings(traitSpec, catStrS(" overlaps with ", catStrings(clone((*cand).spec), catStrS(" for ", displayImplOwner(&(*cand).owner))))))));
+        };
+    };
+    return st;
+};
+
+fn validateCrossRoleFutureOverlap(st: St) -> St ~ {
+    if !futureBridgeEligible(&st) { return st; };
+    fProto = protocolName(&st, "Future");
+    lfProto = protocolName(&st, "LinearFuture");
+    let lfOwners: List<(String, String, Int)> = [];
+    for ki in 0..st.implSpecs.size() {
+        if ki < st.implSpecs.size() {
+            e = st.implSpecs.entryRef(ki);
+            if (*e).key.0 = lfProto && !isSyntheticOwnerKey((*e).key.1) {
+                own = &(*e).key.1;
+                for si in 0..size(&(*e).value) {
+                    if si < size(&(*e).value) {
+                        sp = &get((*e).value, si);
+                        if st.implAssocTypes.lookupIndex(StrPair { a: (*sp).asStr(), b: (*own).asStr() }) >= 0 {
+                            iaIdx = st.implArgs.lookupIndex(StrPair { a: (*sp).asStr(), b: (*own).asStr() });
+                            if iaIdx >= 0 {
+                                iaTy = (*st.implArgs.valueRefAt(iaIdx)).ty;
+                                if iaTy >= 0 { lfOwners.push((clone(*own), clone(*sp), iaTy)); };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    for li in 0..size(&lfOwners) {
+        if li < size(&lfOwners) {
+            item = &get(lfOwners, li);
+            ownL = &(*item).0;
+            tyL = (*item).2;
+            noSkip = String::new();
+            fCands = collectConcreteOverlapCands(&st, &fProto, &noSkip, ownL, 0);
+            st = selfOf(st, ownL, tyL);
+            selfL = st.ty;
+            for ci in 0..size(&fCands) {
+                cand = &get(fCands, ci);
+                st = selfOf(st, &(*cand).owner, (*cand).ty);
+                selfF = st.ty;
+                let emptyOvArgs: List<Int> = [];
+                (st, ov) = implHeadersOverlap(st, selfL, &emptyOvArgs, selfF, &emptyOvArgs, false);
+                if ov {
+                    return typeError(st, catStrings(catSStr(catStrS("overlapping impls of ", clone(lfProto)), " and "), catStrings(clone(fProto), catStrS(" for ", clone(*ownL)))));
+                };
+            };
         };
     };
     return st;
@@ -1440,25 +1519,26 @@ fn verifyImplSupers(st: St, tname: &String, traitArgs: &List<Int>, typeName: &St
     if !hasSupersV && whNode < 0 && !hasNormTParams { return st; };
     supers = if tsIdxV >= 0 { clone(*st.traitSupers.valueRefAt(tsIdxV)) } else { [] };
     visPlan = buildTraitSubstPlan(&st, &tparams, traitArgs);
-    savedImpls = clone(st.impls);
-    savedImplArgs = clone(st.implArgs);
-    savedImplSpecs = clone(st.implSpecs);
-    savedAssoc = clone(st.assoc);
-    savedFns = clone(st.fns);
-    savedBoundCalls = copyBoundCallTable(&st.defState.boundCalls);
-    savedBoundStubs = clone(st.boundStubs);
-    savedBoundStubSigs = clone(st.boundStubSigs);
-    savedRefNames = clone(st.refResultNames);
-    savedRefParams = clone(st.refResultParams);
-    savedRefFroms = clone(st.refResultFroms);
+    hasBoundsV = size(bounds) > 0;
+    savedImpls = if hasBoundsV { clone(st.impls) } else { HashSet::new() };
+    savedImplArgs = if hasBoundsV { clone(st.implArgs) } else { HashMap::new() };
+    savedImplSpecs = if hasBoundsV { clone(st.implSpecs) } else { HashMap::new() };
+    savedAssoc = if hasBoundsV { clone(st.assoc) } else { HashMap::new() };
+    savedFns = if hasBoundsV { clone(st.fns) } else { HashMap::new() };
+    savedBoundCalls = if hasBoundsV { copyBoundCallTable(&st.defState.boundCalls) } else { emptyBoundCallTable() };
+    savedBoundStubs = if hasBoundsV { clone(st.boundStubs) } else { HashMap::new() };
+    savedBoundStubSigs = if hasBoundsV { clone(st.boundStubSigs) } else { [] };
+    savedRefNames = if hasBoundsV { clone(st.refResultNames) } else { [] };
+    savedRefParams = if hasBoundsV { clone(st.refResultParams) } else { [] };
+    savedRefFroms = if hasBoundsV { clone(st.refResultFroms) } else { [] };
     savedDefChecking = st.defChecking;
-    savedActiveBounds = clone(st.activeBounds);
-    savedProjEqs = clone(st.projEqs);
-    savedConstEqs = cloneConstEqs(&st.constEqs);
+    savedActiveBounds = if hasBoundsV { clone(st.activeBounds) } else { [] };
+    savedProjEqs = if hasBoundsV { clone(st.projEqs) } else { [] };
+    savedConstEqs = if hasBoundsV { cloneConstEqs(&st.constEqs) } else { [] };
     savedEqScopeId = st.eqScopeId;
-    savedScopedCtors = cloneScopedCtors(&st.scopedCtors);
-    savedScopedInsts = cloneScopedInsts(&st.scopedInsts);
-    if size(bounds) > 0 {
+    savedScopedCtors = if hasBoundsV { cloneScopedCtors(&st.scopedCtors) } else { HashMap::new() };
+    savedScopedInsts = if hasBoundsV { cloneScopedInsts(&st.scopedInsts) } else { HashSet::new() };
+    if hasBoundsV {
         nextEq = if size(projEqs) > 0 || size(&st.constEqs) > 0 { st.eqScopeId +| 1 } else { st.eqScopeId };
         st.defChecking = true; stu82 = clone(bounds); st.activeBounds = stu82; stu83 = clone(projEqs); st.projEqs = stu83; st.eqScopeId = nextEq;
         st = expandBoundsAndImpliedEqs(st, bounds, false);
@@ -1698,8 +1778,10 @@ fn verifyImplSupers(st: St, tname: &String, traitArgs: &List<Int>, typeName: &St
             };
         };
     };
-    st.defState.boundCalls = savedBoundCalls;
-    st.impls = savedImpls; st.implArgs = savedImplArgs; st.implSpecs = savedImplSpecs; st.assoc = savedAssoc; st.fns = savedFns; st.boundStubs = savedBoundStubs; st.boundStubSigs = savedBoundStubSigs; st.refResultNames = savedRefNames; st.refResultParams = savedRefParams; st.refResultFroms = savedRefFroms; st.defChecking = savedDefChecking; st.activeBounds = savedActiveBounds; st.projEqs = savedProjEqs; st.constEqs = savedConstEqs; st.eqScopeId = savedEqScopeId; st.scopedCtors = savedScopedCtors; st.scopedInsts = savedScopedInsts;
+    if hasBoundsV {
+        st.defState.boundCalls = savedBoundCalls;
+        st.impls = savedImpls; st.implArgs = savedImplArgs; st.implSpecs = savedImplSpecs; st.assoc = savedAssoc; st.fns = savedFns; st.boundStubs = savedBoundStubs; st.boundStubSigs = savedBoundStubSigs; st.refResultNames = savedRefNames; st.refResultParams = savedRefParams; st.refResultFroms = savedRefFroms; st.defChecking = savedDefChecking; st.activeBounds = savedActiveBounds; st.projEqs = savedProjEqs; st.constEqs = savedConstEqs; st.eqScopeId = savedEqScopeId; st.scopedCtors = savedScopedCtors; st.scopedInsts = savedScopedInsts;
+    };
     if size(&errMsg.bytes) > 0 { return typeError(st, errMsg); };
     return st;
 };
