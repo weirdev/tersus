@@ -1,23 +1,24 @@
+import std::core::ownership { Drop };
 import std::core::types { Option };
-import std::task::task { Poll, Context };
+import std::task::task { Poll, LinearPoll, Context };
 
 // Generic postcondition predicate over an output value `Out`, usable by any trait (e.g. `Future`, `Iterator`, `Stream`).
-trait SpecPred<Out> {
-    ghost fn holds(self: &Self, out: Out) -> Bool [{}] [{}];
+trait SpecPred<Out: ?Drop> {
+    ghost fn holds(self: &Self, out: &Out) -> Bool [{}] [{}];
 };
 
 // Zero-sized default specification for implementations that do not declare a custom postcondition.
-ghost struct TrivialSpec<Out> { };
+ghost struct TrivialSpec<Out: ?Drop> { };
 
-impl<Out> SpecPred<Out> for TrivialSpec<Out> {
-    ghost fn holds(self: &Self, out: Out) -> Bool [{}] [{ affirm return = true; }] {
+impl<Out: ?Drop> SpecPred<Out> for TrivialSpec<Out> {
+    ghost fn holds(self: &Self, out: &Out) -> Bool [{}] [{ affirm return = true; }] {
         return true;
     };
 };
 
 // Optional-spec predicate helper used by combinator reverse `holds` contracts to avoid
 // duplicating nested `SpecPred::holds` expansions across None/Some case splits.
-pub ghost fn optSpecHolds<T, S: SpecPred<T>>(sp: &Option<S>, out: T) -> Bool
+pub ghost fn optSpecHolds<T: ?Drop, S: SpecPred<T>>(sp: &Option<S>, out: &T) -> Bool
     [{}]
     [{
         affirm return = true
@@ -36,15 +37,15 @@ pub ghost fn optSpecHolds<T, S: SpecPred<T>>(sp: &Option<S>, out: T) -> Bool
 };
 
 // Asynchronous computation that resolves to a value of type `Self::Output`.
-// Movable futures take `self: &mut Self` directly without `Pin`.
+// Movable affine futures take `self: &mut Self` directly without `Pin` and can be dropped at any suspension point.
 @lang("future")
-trait Future where Self::Spec: SpecPred<Self::Output> {
-    type Output;
+trait Future: Drop where Self::Spec: SpecPred<Self::Output> {
+    type Output: ?Drop;
     type Spec = TrivialSpec<Self::Output>;
     ghost fn spec(self: &Self) -> Option<Self::Spec> [{}] [{}] {
         return Option::None;
     };
-    fn poll(self: &mut Self, cx: &mut Context) -> Poll<Self::Output>
+    fn poll(self: &mut Self, cx: &Context) -> Poll<Self::Output>
         [{}]
         [{
             affirm Future::spec(*self) === old(Future::spec(*self));
@@ -55,20 +56,29 @@ trait Future where Self::Spec: SpecPred<Self::Output> {
         }];
 };
 
+// Linear (must-complete) asynchronous computation.
+// Polling takes `self` by value and returns either `Ready { value }` or `Pending { next }`,
+// preventing silent drops across suspension points. Every `Future` entails `LinearFuture`.
+@lang("linear_future")
+trait LinearFuture {
+    type Output: ?Drop;
+    fn pollLinear(self: Self, cx: &Context) -> LinearPoll<Self::Output, Self>;
+};
+
 // Leaf future that resolves immediately on its first poll and returns `Pending` thereafter.
 pub ghost struct ReadySpec<T> {
     pub expected: T,
 };
 
 impl<T> SpecPred<T> for ReadySpec<T> {
-    ghost fn holds(self: &Self, out: T) -> Bool
+    ghost fn holds(self: &Self, out: &T) -> Bool
         [{}]
         [{
             affirm out === self.expected => return = true;
             affirm return = true => out === self.expected;
         }]
     {
-        return out === self.expected;
+        return *out === self.expected;
     };
 };
 
@@ -95,7 +105,7 @@ impl<T> Future for Ready<T> {
         };
         return Option::Some { value: (self as Ready::Done).spec };
     };
-    fn poll(self: &mut Self, cx: &mut Context) -> Poll<T> writes(self)
+    fn poll(self: &mut Self, cx: &Context) -> Poll<T> writes(self)
         [{}]
         [{
             affirm Future::spec(*self) === old(Future::spec(*self));
@@ -133,29 +143,29 @@ fn pending<T>() -> Pending<T> [{}] [{}] {
 
 impl<T> Future for Pending<T> {
     type Output = T;
-    fn poll(self: &mut Self, cx: &mut Context) -> Poll<T> writes(self) [{}] [{}] {
+    fn poll(self: &mut Self, cx: &Context) -> Poll<T> writes(self) [{}] [{}] {
         return Poll::Pending;
     };
 };
 
-// Leaf future backed by a stateful `Fn(&mut self, &mut Context) -> Poll<T>` closure.
+// Leaf future backed by a stateful `Fn(&mut self, &Context) -> Poll<T>` closure.
 struct PollFn<T, F> {
     f: F,
 };
 
-fn pollFn<T, F: Fn(&mut self, &mut Context) -> Poll<T>>(f: F) -> PollFn<T, F> [{}] [{}] {
+fn pollFn<T, F: Fn(&mut self, &Context) -> Poll<T>>(f: F) -> PollFn<T, F> [{}] [{}] {
     return PollFn<T, F> { f: f };
 };
 
-impl<T, F: Fn(&mut self, &mut Context) -> Poll<T>> Future for PollFn<T, F> {
+impl<T, F: Fn(&mut self, &Context) -> Poll<T>> Future for PollFn<T, F> {
     type Output = T;
-    fn poll(self: &mut Self, cx: &mut Context) -> Poll<T> [{}] [{}] {
+    fn poll(self: &mut Self, cx: &Context) -> Poll<T> [{}] [{}] {
         r = &mut (*self).f;
-        return r.call(&mut *cx);
+        return r.call(cx);
     };
 };
 
 // Single non-blocking poll step (terminating).
-fn pollOnce<F: Future>(f: &mut F, cx: &mut Context) -> Poll<F::Output> [{}] [{}] {
-    return f.poll(&mut *cx);
+fn pollOnce<F: Future>(f: &mut F, cx: &Context) -> Poll<F::Output> [{}] [{}] {
+    return f.poll(cx);
 };
