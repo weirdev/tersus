@@ -6,6 +6,34 @@ Tersus is self-hosted in Tersus (`compiler/`, `lib/`). There is no Haskell
 compiler, no MIR interpreter (`MirEval`), and no C runtime dependency for
 freestanding programs (`REPLACING_HASKELL.md`).
 
+## Networking
+
+`std::net` provides blocking TCP and UDP over numeric IPv4 and IPv6 addresses
+on Linux x86-64. IPv6 sockets are IPv6-only: a wildcard IPv6 listener does not
+accept IPv4, and IPv4-mapped address literals can be parsed and formatted but
+cannot be used to connect to an IPv4 endpoint through an IPv6 socket.
+`TcpListener::bind` binds and listens. It does not set `SO_REUSEADDR`, so
+rebinding a fixed port can fail while a previous connection is in `TIME_WAIT`.
+`TcpStream` works with `std::io::{Read, Write}`. Call `shutdownWrite()` when you are done sending
+but still expect to read a response. For UDP, `recvFrom` returns the sender,
+copied length, and whether the datagram was truncated. An empty datagram is a
+message, not EOF. A receive with a zero-byte limit still consumes one datagram;
+it reports truncation if the datagram was nonempty. Sockets close on drop;
+`close()` consumes the socket if you need to check the close result.
+
+Socket operations return `std::io::IoError` and preserve the OS error code.
+Import `socketErrorKind` with `import std::net { socketErrorKind };` and call
+`socketErrorKind(error)` to distinguish socket-specific cases such as
+`AddrInUse` and `ConnectionRefused` without changing generic I/O errors.
+
+These loopback examples use kernel-assigned ports and don't need a network
+service or name resolver:
+
+```sh
+./tersus run tests/integration/tcp_freestanding.tersus
+./tersus run tests/integration/udp_freestanding.tersus
+```
+
 ## Build and Tests
 
 For runtime checks, temporary directories and allocation tests, see
