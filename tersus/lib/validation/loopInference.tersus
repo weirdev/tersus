@@ -3,10 +3,12 @@ import std::multimap::multimap { MultiMap };
 import data::validator::validator {
     ConstantKind,
     ConstantTerm,
+    EqualityFact,
     ExecutionBlock,
     ExecutionEnd,
     ExecutionState,
     ExecutionStep,
+    LoopVariantMode,
     StepOutcome,
     ValidatorBuiltin,
     ValidatorContext,
@@ -31,7 +33,16 @@ import validation::model {
     ValidatorGoal,
     ValueLookup
 };
-import validation::relations { containsValue, emptyIntMap, intAt, leastClasses, sameIn, ufFind };
+import validation::relations {
+    containsValue,
+    emptyIntMap,
+    intAt,
+    leastClasses,
+    maxInt,
+    minInt,
+    sameIn,
+    ufFind
+};
 import validation::slice { goalSlice };
 import validation::state { resolveValue };
 import validation::validation { entailsGoalAnalyzedCached };
@@ -46,6 +57,7 @@ fn inferMaxKeptGoals() -> Int { return 32; };
 fn inferMaxSizeAssigned() -> Int { return 8; };
 fn inferMaxSizeAnchors() -> Int { return 12; };
 fn inferMaxCandidateGoals() -> Int { return 128; };
+fn inferMaxAccumulators() -> Int { return 4; };
 fn inferMaxStepDistance() -> Int { return 6; };
 
 
@@ -220,7 +232,8 @@ fn withTermAnchor(anchors: List<InferSubject>, term: Int) -> List<InferSubject> 
     return anchors;
 };
 
-fn inferLoopCandidateGoals(state: &ExecutionState, factIndex: &FactIndex, havoc: &List<Int>, mentioned: &HashSet<Int>, partners: &MultiMap<Int, Int>) -> List<InferGoal> {
+fn inferLoopCandidateGoals(state: &ExecutionState, factIndex: &FactIndex, havoc: &List<Int>, partners: &MultiMap<Int, Int>, blocks: &HashMap<Int, ExecutionBlock>, region: &List<Int>, mode: LoopVariantMode, variant: ValueRef, assumptions: &List<ExecutionStep>) -> List<InferGoal> {
+    mentioned = loopMentions(blocks, region);
     view = inferenceView(state, factIndex, havoc, mentioned, partners);
     work = clone(view);
     assigned = [];
@@ -272,19 +285,25 @@ fn inferLoopCandidateGoals(state: &ExecutionState, factIndex: &FactIndex, havoc:
     st = inferPhase6(st, state, factIndex);
     st = inferPhase7(st, state, factIndex);
     st = inferPhase8(st, state, factIndex);
-    st = inferPhase9(st, state, factIndex);
+    st.goals = entailedCandidates(st.work.context, st.goals, size(st.goals));
     st = inferPhase10(st, state, factIndex);
     st = inferPhase11(st, state, factIndex);
-    InferState { work: work, nextLocal: nextLocal, assigned: assigned, anchors: anchors, goals: goals } = st;
-    analysis = analyzeContext(work.context);
+    if mode is LoopVariantMode::CountingUp && variant is ValueRef::Local {
+        st = inferAccumulatorBounds(st, state, factIndex, blocks, region, assumptions, (variant as ValueRef::Local).local);
+    };
+    return entailedCandidates(st.work.context, st.goals, inferMaxKeptGoals());
+};
+
+fn entailedCandidates(context: &ValidatorContext, goals: &List<InferGoal>, limit: Int) -> List<InferGoal> {
+    analysis = analyzeContext(context);
     lc = emptyLinearCache();
     kept = [];
-    for gi in 0..size(goals) {
-        goal = clone(get(goals, gi));
+    for goal in goals {
+        if size(kept) >= limit { break; };
         holds = false;
-        if goal.relation is ValidatorRelation::Equal { holds = entailsGoalAnalyzedCached(work.context, analysis, &mut lc, ValidatorGoal::Equal { left: goal.left, right: goal.right }); };
-        if goal.relation is ValidatorRelation::AtMost { holds = entailsGoalAnalyzedCached(work.context, analysis, &mut lc, ValidatorGoal::AtMost { left: goal.left, right: goal.right }); };
-        if holds { if size(kept) < inferMaxKeptGoals() { kept.push(goal); }; };
+        if goal.relation is ValidatorRelation::Equal { holds = entailsGoalAnalyzedCached(context, analysis, &mut lc, ValidatorGoal::Equal { left: goal.left, right: goal.right }); };
+        if goal.relation is ValidatorRelation::AtMost { holds = entailsGoalAnalyzedCached(context, analysis, &mut lc, ValidatorGoal::AtMost { left: goal.left, right: goal.right }); };
+        if holds { kept.push(clone(goal)); };
     };
     return kept;
 };
@@ -335,6 +354,13 @@ fn inferPhase2(st: InferState, state: &ExecutionState, factIndex: &FactIndex) ->
     return InferState { work: work, nextLocal: nextLocal, assigned: assigned, anchors: anchors, goals: goals };
 };
 
+fn relationGoal(relation: ValidatorRelation, leftTerm: Int, rightTerm: Int, steps: List<ExecutionStep>, left: ValueRef, right: ValueRef) -> InferGoal {
+    assumes = clone(steps);
+    assumes.push(ExecutionStep::Assume { relation: relation, left: left, right: right });
+    steps.push(ExecutionStep::Check { relation: relation, left: left, right: right, quiet: false });
+    return InferGoal { relation: relation, left: leftTerm, right: rightTerm, assumes: assumes, checks: steps };
+};
+
 fn inferPhase4(st: InferState, state: &ExecutionState, factIndex: &FactIndex) -> InferState {
     InferState { work: work, nextLocal: nextLocal, assigned: assigned, anchors: anchors, goals: goals } = st;
     for subjPosition in 0..size(assigned) {
@@ -349,8 +375,9 @@ fn inferPhase4(st: InferState, state: &ExecutionState, factIndex: &FactIndex) ->
             if kLookup is ValueLookup::Found {
                 kTerm = (kLookup as ValueLookup::Found).term;
                 if size(goals) < inferMaxCandidateGoals() {
-                    goals.push(InferGoal { relation: ValidatorRelation::AtMost, left: kTerm, right: subj.term, assumes: appendSteps(subjectSteps(subj), [ExecutionStep::Assume { relation: ValidatorRelation::AtMost, left: ValueRef::Term { term: kTerm }, right: subjectRef(subj) }]), checks: appendSteps(subjectSteps(subj), [ExecutionStep::Check { relation: ValidatorRelation::AtMost, left: ValueRef::Term { term: kTerm }, right: subjectRef(subj), quiet: false }]) });
-                    goals.push(InferGoal { relation: ValidatorRelation::AtMost, left: subj.term, right: kTerm, assumes: appendSteps(subjectSteps(subj), [ExecutionStep::Assume { relation: ValidatorRelation::AtMost, left: subjectRef(subj), right: ValueRef::Term { term: kTerm } }]), checks: appendSteps(subjectSteps(subj), [ExecutionStep::Check { relation: ValidatorRelation::AtMost, left: subjectRef(subj), right: ValueRef::Term { term: kTerm }, quiet: false }]) });
+                    literal = ValueRef::Term { term: kTerm };
+                    goals.push(relationGoal(ValidatorRelation::AtMost, kTerm, subj.term, subjectSteps(subj), literal, subjectRef(subj)));
+                    goals.push(relationGoal(ValidatorRelation::AtMost, subj.term, kTerm, subjectSteps(subj), subjectRef(subj), literal));
                 };
             };
             };
@@ -388,7 +415,7 @@ fn inferPairGoal(st: InferState, state: &ExecutionState, factIndex: &FactIndex, 
     InferState { work: work, nextLocal: nextLocal, assigned: assigned, anchors: anchors, goals: goals } = st;
     delta = v1 -| v2;
     if delta = 0 {
-        goals.push(InferGoal { relation: ValidatorRelation::Equal, left: s1.term, right: s2.term, assumes: appendSteps(appendSteps(subjectSteps(s1), subjectSteps(s2)), [ExecutionStep::Assume { relation: ValidatorRelation::Equal, left: subjectRef(s1), right: subjectRef(s2) }]), checks: appendSteps(appendSteps(subjectSteps(s1), subjectSteps(s2)), [ExecutionStep::Check { relation: ValidatorRelation::Equal, left: subjectRef(s1), right: subjectRef(s2), quiet: false }]) });
+        goals.push(relationGoal(ValidatorRelation::Equal, s1.term, s2.term, appendSteps(subjectSteps(s1), subjectSteps(s2)), subjectRef(s1), subjectRef(s2)));
         return InferState { work: work, nextLocal: nextLocal, assigned: assigned, anchors: anchors, goals: goals };
     };
     work = withConstant(withConstant(work, state, factIndex, delta), state, factIndex, 1);
@@ -409,7 +436,8 @@ fn inferPairGoal(st: InferState, state: &ExecutionState, factIndex: &FactIndex, 
         work = made.state;
         sumTerm = resolveValue(work, ValueRef::Local { local: temp });
         if sumTerm is ValueLookup::Found {
-            goals.push(InferGoal { relation: ValidatorRelation::Equal, left: lhs.term, right: (sumTerm as ValueLookup::Found).term, assumes: appendSteps(appendSteps(appendSteps(subjectSteps(lhs), subjectSteps(rhs)), addSteps), [ExecutionStep::Assume { relation: ValidatorRelation::Equal, left: subjectRef(lhs), right: ValueRef::Local { local: temp } }]), checks: appendSteps(appendSteps(appendSteps(subjectSteps(lhs), subjectSteps(rhs)), addSteps), [ExecutionStep::Check { relation: ValidatorRelation::Equal, left: subjectRef(lhs), right: ValueRef::Local { local: temp }, quiet: false }]) });
+            steps = appendSteps(appendSteps(subjectSteps(lhs), subjectSteps(rhs)), addSteps);
+            goals.push(relationGoal(ValidatorRelation::Equal, lhs.term, (sumTerm as ValueLookup::Found).term, steps, subjectRef(lhs), ValueRef::Local { local: temp }));
         };
     };
     return InferState { work: work, nextLocal: nextLocal, assigned: assigned, anchors: anchors, goals: goals };
@@ -461,7 +489,8 @@ fn inferPairByConstants(st: InferState, state: &ExecutionState, factIndex: &Fact
                 work = madeD.state;
                 sumTerm = resolveValue(work, ValueRef::Local { local: temp });
                 if sumTerm is ValueLookup::Found {
-                    goals.push(InferGoal { relation: ValidatorRelation::Equal, left: s1.term, right: (sumTerm as ValueLookup::Found).term, assumes: appendSteps(appendSteps(appendSteps(subjectSteps(s1), subjectSteps(s2)), deltaSteps), [ExecutionStep::Assume { relation: ValidatorRelation::Equal, left: subjectRef(s1), right: ValueRef::Local { local: temp } }]), checks: appendSteps(appendSteps(appendSteps(subjectSteps(s1), subjectSteps(s2)), deltaSteps), [ExecutionStep::Check { relation: ValidatorRelation::Equal, left: subjectRef(s1), right: ValueRef::Local { local: temp }, quiet: false }]) });
+                    steps = appendSteps(appendSteps(subjectSteps(s1), subjectSteps(s2)), deltaSteps);
+                    goals.push(relationGoal(ValidatorRelation::Equal, s1.term, (sumTerm as ValueLookup::Found).term, steps, subjectRef(s1), ValueRef::Local { local: temp }));
                 };
             };
         };
@@ -476,7 +505,8 @@ fn inferPhase6(st: InferState, state: &ExecutionState, factIndex: &FactIndex) ->
         for anchorPosition in 0..size(anchors) {
             anchor = get(anchors, anchorPosition);
             if size(goals) < inferMaxCandidateGoals() {
-                goals.push(InferGoal { relation: ValidatorRelation::Equal, left: subj.term, right: anchor.term, assumes: appendSteps(appendSteps(subjectSteps(subj), subjectSteps(anchor)), [ExecutionStep::Assume { relation: ValidatorRelation::Equal, left: subjectRef(subj), right: subjectRef(anchor) }]), checks: appendSteps(appendSteps(subjectSteps(subj), subjectSteps(anchor)), [ExecutionStep::Check { relation: ValidatorRelation::Equal, left: subjectRef(subj), right: subjectRef(anchor), quiet: false }]) });
+                steps = appendSteps(subjectSteps(subj), subjectSteps(anchor));
+                goals.push(relationGoal(ValidatorRelation::Equal, subj.term, anchor.term, steps, subjectRef(subj), subjectRef(anchor)));
             };
         };
     };
@@ -490,8 +520,9 @@ fn inferPhase7(st: InferState, state: &ExecutionState, factIndex: &FactIndex) ->
         for anchorPosition in 0..size(anchors) {
             anchor = get(anchors, anchorPosition);
             if size(goals) < inferMaxCandidateGoals() {
-                goals.push(InferGoal { relation: ValidatorRelation::AtMost, left: subj.term, right: anchor.term, assumes: appendSteps(appendSteps(subjectSteps(subj), subjectSteps(anchor)), [ExecutionStep::Assume { relation: ValidatorRelation::AtMost, left: subjectRef(subj), right: subjectRef(anchor) }]), checks: appendSteps(appendSteps(subjectSteps(subj), subjectSteps(anchor)), [ExecutionStep::Check { relation: ValidatorRelation::AtMost, left: subjectRef(subj), right: subjectRef(anchor), quiet: false }]) });
-                goals.push(InferGoal { relation: ValidatorRelation::AtMost, left: anchor.term, right: subj.term, assumes: appendSteps(appendSteps(subjectSteps(subj), subjectSteps(anchor)), [ExecutionStep::Assume { relation: ValidatorRelation::AtMost, left: subjectRef(anchor), right: subjectRef(subj) }]), checks: appendSteps(appendSteps(subjectSteps(subj), subjectSteps(anchor)), [ExecutionStep::Check { relation: ValidatorRelation::AtMost, left: subjectRef(anchor), right: subjectRef(subj), quiet: false }]) });
+                steps = appendSteps(subjectSteps(subj), subjectSteps(anchor));
+                goals.push(relationGoal(ValidatorRelation::AtMost, subj.term, anchor.term, clone(steps), subjectRef(subj), subjectRef(anchor)));
+                goals.push(relationGoal(ValidatorRelation::AtMost, anchor.term, subj.term, steps, subjectRef(anchor), subjectRef(subj)));
             };
         };
     };
@@ -556,7 +587,8 @@ fn inferPhase8(st: InferState, state: &ExecutionState, factIndex: &FactIndex) ->
                                     };
                                     if buildRight {
                                         addSteps = [ExecutionStep::ApplyFresh { local: temp, function: fnBuiltin(ValidatorBuiltin::Add), arguments: [subjectRef(s1), subjectRef(s2)] }];
-                                        goals.push(InferGoal { relation: ValidatorRelation::Equal, left: (sumTerm as ValueLookup::Found).term, right: rightTerm, assumes: appendSteps(appendSteps(appendSteps(appendSteps(subjectSteps(s1), subjectSteps(s2)), addSteps), rightSteps), [ExecutionStep::Assume { relation: ValidatorRelation::Equal, left: ValueRef::Local { local: temp }, right: rightRef }]), checks: appendSteps(appendSteps(appendSteps(appendSteps(subjectSteps(s1), subjectSteps(s2)), addSteps), rightSteps), [ExecutionStep::Check { relation: ValidatorRelation::Equal, left: ValueRef::Local { local: temp }, right: rightRef, quiet: false }]) });
+                                        steps = appendSteps(appendSteps(appendSteps(subjectSteps(s1), subjectSteps(s2)), addSteps), rightSteps);
+                                        goals.push(relationGoal(ValidatorRelation::Equal, (sumTerm as ValueLookup::Found).term, rightTerm, steps, ValueRef::Local { local: temp }, rightRef));
                                     };
                                 };
                             };
@@ -569,26 +601,9 @@ fn inferPhase8(st: InferState, state: &ExecutionState, factIndex: &FactIndex) ->
     return InferState { work: work, nextLocal: nextLocal, assigned: assigned, anchors: anchors, goals: goals };
 };
 
-fn inferPhase9(st: InferState, state: &ExecutionState, factIndex: &FactIndex) -> InferState {
-    InferState { work: work, nextLocal: nextLocal, assigned: assigned, anchors: anchors, goals: goals } = st;
-    analysis0 = analyzeContext(work.context);
-    lc = emptyLinearCache();
-    trimmed = [];
-    for gi in 0..size(goals) {
-        goal = clone(get(goals, gi));
-        holds = false;
-        if goal.relation is ValidatorRelation::Equal { holds = entailsGoalAnalyzedCached(work.context, analysis0, &mut lc, ValidatorGoal::Equal { left: goal.left, right: goal.right }); };
-        if goal.relation is ValidatorRelation::AtMost { holds = entailsGoalAnalyzedCached(work.context, analysis0, &mut lc, ValidatorGoal::AtMost { left: goal.left, right: goal.right }); };
-        if holds { trimmed.push(goal); };
-    };
-    goals = trimmed;
-    return InferState { work: work, nextLocal: nextLocal, assigned: assigned, anchors: anchors, goals: goals };
-};
-
 fn inferPhase10(st: InferState, state: &ExecutionState, factIndex: &FactIndex) -> InferState {
     InferState { work: work, nextLocal: nextLocal, assigned: assigned, anchors: anchors, goals: goals } = st;
-    // inferPhase9 just filtered `goals` against `analyzeContext(work.context)`, so every
-    // Equal goal remaining in `goals` is already entailed by `work.context`.
+    // Only build on equalities already proved at entry.
     entailedEqs = [];
     for gi in 0..size(goals) {
         goal = get(goals, gi);
@@ -632,26 +647,17 @@ fn inferPhase10(st: InferState, state: &ExecutionState, factIndex: &FactIndex) -
                                         innerRef = ValueRef::Local { local: tempA };
                                     };
                                 };
-                                if k = 0 {
-                                    pairSteps = appendSteps(appendSteps(appendSteps(subjectSteps(subj), subjectSteps(other)), subjectSteps(anchorSubject)), [ExecutionStep::ApplyFresh { local: temp, function: fnBuiltin(ValidatorBuiltin::Add), arguments: [subjectRef(other), innerRef] }]);
+                                if k = 0 || size(innerSteps) > 0 {
+                                    pairSteps = appendSteps(appendSteps(subjectSteps(subj), subjectSteps(other)), subjectSteps(anchorSubject));
+                                    for step in innerSteps { pairSteps.push(clone(step)); };
+                                    pairSteps.push(ExecutionStep::ApplyFresh { local: temp, function: fnBuiltin(ValidatorBuiltin::Add), arguments: [subjectRef(other), innerRef] });
                                     made = executeSteps(clone(work), pairSteps);
                                     if made.outcome is StepOutcome::Ok {
                                         work = made.state;
-                                        sumTerm = resolveValue(work, ValueRef::Local { local: temp });
+                                        sumRef = ValueRef::Local { local: temp };
+                                        sumTerm = resolveValue(work, sumRef);
                                         if sumTerm is ValueLookup::Found {
-                                            goals.push(InferGoal { relation: ValidatorRelation::Equal, left: subj.term, right: (sumTerm as ValueLookup::Found).term, assumes: appendSteps(pairSteps, [ExecutionStep::Assume { relation: ValidatorRelation::Equal, left: subjectRef(subj), right: ValueRef::Local { local: temp } }]), checks: appendSteps(pairSteps, [ExecutionStep::Check { relation: ValidatorRelation::Equal, left: subjectRef(subj), right: ValueRef::Local { local: temp }, quiet: false }]) });
-                                        };
-                                    };
-                                } else {
-                                    if size(innerSteps) > 0 {
-                                        pairSteps = appendSteps(appendSteps(appendSteps(appendSteps(subjectSteps(subj), subjectSteps(other)), subjectSteps(anchorSubject)), innerSteps), [ExecutionStep::ApplyFresh { local: temp, function: fnBuiltin(ValidatorBuiltin::Add), arguments: [subjectRef(other), innerRef] }]);
-                                        made = executeSteps(clone(work), pairSteps);
-                                        if made.outcome is StepOutcome::Ok {
-                                            work = made.state;
-                                            sumTerm = resolveValue(work, ValueRef::Local { local: temp });
-                                            if sumTerm is ValueLookup::Found {
-                                                goals.push(InferGoal { relation: ValidatorRelation::Equal, left: subj.term, right: (sumTerm as ValueLookup::Found).term, assumes: appendSteps(pairSteps, [ExecutionStep::Assume { relation: ValidatorRelation::Equal, left: subjectRef(subj), right: ValueRef::Local { local: temp } }]), checks: appendSteps(pairSteps, [ExecutionStep::Check { relation: ValidatorRelation::Equal, left: subjectRef(subj), right: ValueRef::Local { local: temp }, quiet: false }]) });
-                                            };
+                                            goals.push(relationGoal(ValidatorRelation::Equal, subj.term, (sumTerm as ValueLookup::Found).term, pairSteps, subjectRef(subj), sumRef));
                                         };
                                     };
                                 };
@@ -696,7 +702,8 @@ fn inferPhase11(st: InferState, state: &ExecutionState, factIndex: &FactIndex) -
                                     sumTerm = resolveValue(work, ValueRef::Local { local: temp });
                                     if sumTerm is ValueLookup::Found {
                                         addSteps = [ExecutionStep::ApplyFresh { local: temp, function: fnBuiltin(ValidatorBuiltin::Add), arguments: [subjectRef(s1), subjectRef(s2)] }];
-                                        goals.push(InferGoal { relation: ValidatorRelation::Equal, left: (sumTerm as ValueLookup::Found).term, right: sumConst, assumes: appendSteps(appendSteps(appendSteps(subjectSteps(s1), subjectSteps(s2)), addSteps), [ExecutionStep::Assume { relation: ValidatorRelation::Equal, left: ValueRef::Local { local: temp }, right: ValueRef::Term { term: sumConst } }]), checks: appendSteps(appendSteps(appendSteps(subjectSteps(s1), subjectSteps(s2)), addSteps), [ExecutionStep::Check { relation: ValidatorRelation::Equal, left: ValueRef::Local { local: temp }, right: ValueRef::Term { term: sumConst }, quiet: false }]) });
+                                        steps = appendSteps(appendSteps(subjectSteps(s1), subjectSteps(s2)), addSteps);
+                                        goals.push(relationGoal(ValidatorRelation::Equal, (sumTerm as ValueLookup::Found).term, sumConst, steps, ValueRef::Local { local: temp }, ValueRef::Term { term: sumConst }));
                                     };
                                 };
                             };
@@ -708,6 +715,145 @@ fn inferPhase11(st: InferState, state: &ExecutionState, factIndex: &FactIndex) -
         };
     };
     return InferState { work: work, nextLocal: nextLocal, assigned: assigned, anchors: anchors, goals: goals };
+};
+
+struct IncrementBound { pub local: Int, pub slope: Int };
+
+// The loop's type bounds supply slopes, not facts about the update. A skipped
+// update contributes zero, so only look for negative floors and positive ceilings.
+fn incrementBounds(state: &ExecutionState, index: &FactIndex, assumptions: &List<ExecutionStep>) -> List<IncrementBound> {
+    bounds = [];
+    for step in assumptions {
+        if !(step is ExecutionStep::Assume) { continue; };
+        a = step as ExecutionStep::Assume;
+        if !(a.relation is ValidatorRelation::AtMost) { continue; };
+        lower = a.left is ValueRef::Term;
+        value = if lower { a.right } else { a.left };
+        bound = if lower { a.left } else { a.right };
+        if !(value is ValueRef::Local) || !(bound is ValueRef::Term) { continue; };
+        term = (bound as ValueRef::Term).term;
+        if index.rangeBoundIds.contains(term) { continue; };
+        p = index.constantAt.lookup(term, -1);
+        if p < 0 || p >= size(state.context.constants) { continue; };
+        c = get(state.context.constants, p);
+        if !(c.kind is ConstantKind::IntConst) || !viIsSmall(&c.value) { continue; };
+        slope = viAsSmall(&c.value);
+        if (lower && slope < 0) || (!lower && slope > 0) {
+            bounds.push(IncrementBound { local: (value as ValueRef::Local).local, slope: slope });
+        };
+    };
+    return bounds;
+};
+
+fn inferAccumulatorBounds(st: InferState, state: &ExecutionState, index: &FactIndex, blocks: &HashMap<Int, ExecutionBlock>, region: &List<Int>, assumptions: &List<ExecutionStep>, counter: Int) -> InferState {
+    if size(st.assigned) < 2 || !st.work.locals.contains(counter) || size(st.goals) >= inferMaxKeptGoals() { return st; };
+    bounds = incrementBounds(state, index, assumptions);
+    if size(bounds) = 0 { return st; };
+    // Follow copies and widening postconditions across blocks only to choose
+    // guesses. Neither these links nor any path-specific facts enter the proof.
+    copies = [];
+    updates = emptyIntMap();
+    for id in region {
+        p = blocks.lookupIndex(id);
+        if p < 0 { continue; };
+        block = blocks.valueRefAt(p);
+        for step in (*block).steps {
+            if step is ExecutionStep::Assign {
+                a = step as ExecutionStep::Assign;
+                if a.value is ValueRef::Local { copies.push(EqualityFact { left: a.local, right: (a.value as ValueRef::Local).local }); };
+            } else if step is ExecutionStep::Assume {
+                a = step as ExecutionStep::Assume;
+                if (a.relation is ValidatorRelation::Equal) && (a.left is ValueRef::Local) && (a.right is ValueRef::Local) {
+                    copies.push(EqualityFact { left: (a.left as ValueRef::Local).local, right: (a.right as ValueRef::Local).local });
+                };
+            } else if step is ExecutionStep::ApplyFresh {
+                a = step as ExecutionStep::ApplyFresh;
+                if a.local = counter || !st.work.locals.contains(a.local) || !isBuiltinFn(a.function, ValidatorBuiltin::Add) || size(a.arguments) != 2 { continue; };
+                x = get(a.arguments, 0);
+                y = get(a.arguments, 1);
+                if (x is ValueRef::Local) && (y is ValueRef::Local) {
+                    lhs = (x as ValueRef::Local).local;
+                    rhs = (y as ValueRef::Local).local;
+                    if (lhs = a.local || rhs = a.local) && updates.size() < inferMaxAccumulators() {
+                        // One addend suggests the range. All writes must preserve it.
+                        updates.insertIfAbsent(a.local, if lhs = a.local { rhs } else { lhs });
+                    };
+                };
+            };
+        };
+    };
+    if updates.size() = 0 { return st; };
+    aliases = unionOf(copies);
+    next = st;
+    for i in 0..updates.size() {
+        if size(next.goals) >= inferMaxKeptGoals() { break; };
+        entry = updates.entryRef(i);
+        sum = (*entry).key;
+        root = ufFind(aliases, (*entry).value);
+        low = 0;
+        high = 0;
+        for bound in bounds {
+            if ufFind(aliases, bound.local) = root {
+                low = minInt(low, bound.slope);
+                high = maxInt(high, bound.slope);
+            };
+        };
+        if high > 0 { next = accumulatorGoal(next, state, index, counter, sum, high); };
+        if (low < 0 || high > 0) && size(next.goals) < inferMaxKeptGoals() {
+            next = accumulatorGoal(next, state, index, counter, sum, low);
+        };
+    };
+    return next;
+};
+
+// Compare the current sum with sum_at_entry + slope * (i - i_at_entry).
+// Entry terms stay fixed across havoc; only the two locals are read afresh.
+fn accumulatorGoal(st: InferState, state: &ExecutionState, index: &FactIndex, counter: Int, sum: Int, slope: Int) -> InferState {
+    total = ValueRef::Local { local: sum };
+    sumEntry = resolveValue(state, total);
+    counterEntry = resolveValue(state, ValueRef::Local { local: counter });
+    if !(sumEntry is ValueLookup::Found) || !(counterEntry is ValueLookup::Found) { return st; };
+    initial = (sumEntry as ValueLookup::Found).term;
+    start = (counterEntry as ValueLookup::Found).term;
+    if slope = 0 {
+        // Phase 4 can name only literals that fit in its signed 64-bit index.
+        pos = index.constantAt.lookup(initial, -1);
+        if pos >= 0 && pos < size(state.context.constants) && viIsSmall(&get(state.context.constants, pos).value) { return st; };
+        seed = ValueRef::Term { term: initial };
+        st.goals.push(relationGoal(ValidatorRelation::AtMost, initial, initial, [], seed, total));
+        return st;
+    };
+    coefficient = stateConstant(state, index, slope);
+    if !(coefficient is ValueLookup::Found) || st.nextLocal > Int::maxValue() -| 3 { return st; };
+    InferState { work: work, nextLocal: nextLocal, assigned: assigned, anchors: anchors, goals: goals } = st;
+    work = withConstant(work, state, index, slope);
+    zero = index.valueAt.lookup(0, -1);
+    steps = [];
+    count = ValueRef::Local { local: counter };
+    if start != zero {
+        steps.push(ExecutionStep::ApplyFresh { local: nextLocal, function: fnBuiltin(ValidatorBuiltin::Sub), arguments: [count, ValueRef::Term { term: start }] });
+        count = ValueRef::Local { local: nextLocal };
+        nextLocal = nextLocal +| 1;
+    };
+    steps.push(ExecutionStep::ApplyFresh { local: nextLocal, function: fnBuiltin(ValidatorBuiltin::Mul), arguments: [ValueRef::Term { term: (coefficient as ValueLookup::Found).term }, count] });
+    if initial != zero {
+        scaled = ValueRef::Local { local: nextLocal };
+        nextLocal = nextLocal +| 1;
+        steps.push(ExecutionStep::ApplyFresh { local: nextLocal, function: fnBuiltin(ValidatorBuiltin::Add), arguments: [ValueRef::Term { term: initial }, scaled] });
+    };
+    made = executeSteps(clone(work), steps);
+    if made.outcome is StepOutcome::Ok {
+        work = made.state;
+        limit = ValueRef::Local { local: nextLocal };
+        left = if slope < 0 { limit } else { total };
+        right = if slope < 0 { total } else { limit };
+        lhs = resolveValue(work, left);
+        rhs = resolveValue(work, right);
+        if (lhs is ValueLookup::Found) && (rhs is ValueLookup::Found) {
+            goals.push(relationGoal(ValidatorRelation::AtMost, (lhs as ValueLookup::Found).term, (rhs as ValueLookup::Found).term, steps, left, right));
+        };
+    };
+    return InferState { work: work, nextLocal: nextLocal +| 1, assigned: assigned, anchors: anchors, goals: goals };
 };
 
 fn loopMentions(blocks: &HashMap<Int, ExecutionBlock>, region: &List<Int>) -> HashSet<Int> {

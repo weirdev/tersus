@@ -1,6 +1,6 @@
 import std::core::types { Option, Result };
 
-import data::codec::codec { closureModeConsumes, Type, pushIntDigits };
+import data::codec::codec { closureModeConsumes, Type, intKindOf, pushIntDigits };
 import data::intrinsics::intrinsics { MirIntrinsic, syscallArity, isSyncOrInteriorMutIntrinsic };
 import data::meta::meta { exportSymbolOfAttrs };
 
@@ -66,6 +66,7 @@ import mir::emit::values {
     operandLocalType,
     operandValue,
     slot,
+    ssaStore,
     typeText,
     zeroOf
 };
@@ -624,7 +625,7 @@ fn disqualifyRvalueAddressTaken(rv: &Rvalue, isRef: &List<Bool>, span: Int, used
     return 0;
 };
 
-// Identify referenced locals (to omit dead entry allocas), single-block SSA scalar locals
+// Identify referenced locals, immutable by-value integer parameters and single-block SSA scalars
 // (non-aggregate, non-param, non-return, address-untaken locals defined once via Statement::Assign
 // and read only within the same basic block after that definition — emitting zero alloca/store/load),
 // and per-local read counts (reused by switch-chain lowering to avoid a second full-function walk).
@@ -653,7 +654,13 @@ fn computeLocalEmitInfo(cx: &Ctx, f: &Function, peekPtrs: &List<Bool>) -> LocalE
     for p in &f.params {
         if p >= 0 && p < span {
             used = safeSetBool(used, p, true);
-            ssaOk = safeSetBool(ssaOk, p, false);
+            lt = localTypeOf(f, p);
+            // A parameter definition dominates every block. A write or an address use below revokes SSA.
+            if lt.ok && intKindOf(&lt.ty) is Option::Some && !lentInline(cx, f, p) {
+                defCount = safeSetInt(defCount, p, 1);
+            } else {
+                ssaOk = safeSetBool(ssaOk, p, false);
+            };
         };
     };
     bi = 0;
@@ -668,7 +675,7 @@ fn computeLocalEmitInfo(cx: &Ctx, f: &Function, peekPtrs: &List<Bool>) -> LocalE
                 if r >= 0 && r < span {
                     used = safeSetBool(used, r, true);
                     readCounts = safeSetInt(readCounts, r, intAtDef(&readCounts, r, 0) +| 1);
-                    if intAtDef(&defCount, r, 0) = 0 || intAtDef(&defBlock, r, 0 - 1) != bi {
+                    if intAtDef(&defCount, r, 0) = 0 || intAtDef(&defBlock, r, bi) >= 0 && intAtDef(&defBlock, r, bi) != bi {
                         ssaOk = safeSetBool(ssaOk, r, false);
                     };
                 };
@@ -714,7 +721,7 @@ fn computeLocalEmitInfo(cx: &Ctx, f: &Function, peekPtrs: &List<Bool>) -> LocalE
             if r >= 0 && r < span {
                 used = safeSetBool(used, r, true);
                 readCounts = safeSetInt(readCounts, r, intAtDef(&readCounts, r, 0) +| 1);
-                if intAtDef(&defCount, r, 0) = 0 || intAtDef(&defBlock, r, 0 - 1) != bi {
+                if intAtDef(&defCount, r, 0) = 0 || intAtDef(&defBlock, r, bi) >= 0 && intAtDef(&defBlock, r, bi) != bi {
                     ssaOk = safeSetBool(ssaOk, r, false);
                 };
             };
@@ -770,6 +777,11 @@ fn emitBodyWithDebug(cx: &Ctx, entry: Bool, f: &Function, pool: &mut ConstPool, 
     peekPtrs = computePeekPtrLocals(&mut g, cx, f);
     linfo = computeLocalEmitInfo(cx, f, &peekPtrs);
     g = withLocalEmitInfo(withPeekPtrs(g, peekPtrs), linfo.usedLocals, linfo.ssaLocals);
+    for p in &f.params {
+        if boolAt(&g.ssaLocals, p) {
+            ssaStore(&mut g, p, "%p.".thenString(showInt(p)));
+        };
+    };
     if size(f.blocks) = 0 { return g; };
     bspan = blockSpan(&f.blocks);
     bpos = blockPosMap(&f.blocks, bspan);
@@ -1260,7 +1272,7 @@ fn emitFunctionWithDebug(cx: &Ctx, entry: Bool, symbol: &String, f: &Function, p
         lt = localTypeOf(f, p);
         // (small 1..3-word aggregates arrive by value in registers; larger ones arrive by address)
         if lt.ok {
-            if !lentInline(cx, f, p) {
+            if !lentInline(cx, f, p) && !boolAt(&body.ssaLocals, p) {
                 if isRegAggregate(&mut sg, cx, lt.ty) {
                     lines.push(llvmParamStore(regAggregateText(&mut sg, cx, lt.ty), p));
                 } else if isAggregate(lt.ty) {

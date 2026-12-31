@@ -1,3 +1,4 @@
+import std::core::storage { listPopValue };
 import std::set::set { HashSet };
 
 import data::ast::ast { AstNode, AstValue };
@@ -352,6 +353,36 @@ fn buildForallTemplate(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, 
     d = trimRecipes(&mut attempted.result.state, keep);
     return attempted;
 };
+// The encoder checks the divisor before division and remainder. Preserve it
+// as an extra premise of a replayed implication, never an unconditional fact.
+fn guardedDivision(steps: &List<EncStep>, at: Int) -> Bool ~ {
+    if at < 0 || at >= size(steps) - 1 { return false; };
+    let ExecutionStep::Check { relation, left, right: _, quiet: _ } = get(steps, at).step else { return false; };
+    if !(relation is ValidatorRelation::Different) { return false; };
+    let ExecutionStep::ApplyFresh { function, arguments, local: _ } = get(steps, at + 1).step else { return false; };
+    let ValidatorFn::Builtin { op } = function else { return false; };
+    if !(op is ValidatorBuiltin::Div || op is ValidatorBuiltin::Mod) || size(arguments) != 2 { return false; };
+    divisor = get(arguments, 1);
+    if left is ValueRef::Local && divisor is ValueRef::Local { return (left as ValueRef::Local).local = (divisor as ValueRef::Local).local; };
+    if left is ValueRef::Term && divisor is ValueRef::Term { return (left as ValueRef::Term).term = (divisor as ValueRef::Term).term; };
+    return false;
+};
+
+fn withDivisorGuards(steps: &List<EncStep>, checks: List<EncStep>, guards: &List<Int>) -> (List<EncStep>, List<EncStep>)
+    [{ affirm size(checks) > 0; }] ~
+{
+    (conditions, body) = listPopValue(checks);
+    count = size(conditions);
+    apps = [];
+    for i in 0..size(steps) {
+        if i < size(guards) && get(guards, i) = count && guardedDivision(steps, i) {
+            conditions.push(clone(get(steps, i)));
+        } else { apps.push(clone(get(steps, i))); };
+    };
+    conditions.push(body);
+    return (apps, conditions);
+};
+
 fn prepareForallTemplate(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, hasBinder: Bool, setInTemplate: Bool, skipPreCheck: Bool, index: &String, guardIds: &List<Int>, body: Int, state: BuildState) -> TemplateAttempt ~ {
     names = addFreeNames(penv, &extra, env, body, []);
     for id in guardIds { names = addFreeNames(penv, &extra, env, id, names); };
@@ -433,6 +464,9 @@ fn prepareForallTemplate(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv
                 if si < size(&stepGuards) { pureGuards.push(get(&stepGuards, si)); };
             };
         };
+    } else if nextInTpl && !hasBinder && size(result.checks) > 1 && stepsHaveMandatoryCheck(&result.steps) {
+        (apps, checks) = withDivisorGuards(&result.steps, clone(result.checks), &stepGuards);
+        return finishForall(result.extra, false, marker, preSteps, &checks, &apps, finState);
     } else {
         pureApps = result.steps;
         pureGuards = stepGuards;

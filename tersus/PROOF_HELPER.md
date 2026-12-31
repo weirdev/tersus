@@ -55,6 +55,12 @@ the goal is false. A previous failure can prevent a later statement from being
 reached. Scoped obligations, synthetic loop checks, and source locations that
 do not survive lowering can have partial or no coverage.
 
+## Check the arithmetic first
+
+For a failed checked operation, look at the destination type and the bound the validator needed. For example, `n + 1` returning `Int` needs `n + 1 <= Int::MAX`. A missing proof is not itself a counterexample. Check whether the input contract admits `Int::MAX` before increasing the search budget. If it does, handle that input or widen the calculation. A cast of the result cannot prevent an intermediate overflow.
+
+See [range limits](LANGUAGE.md#stating-and-handling-range-limits) for checked conversions and optional results.
+
 ## Try a larger search
 
 ```sh

@@ -11,6 +11,12 @@
 
 ---
 
+## Integer ergonomics
+
+[Current surface rules](LANGUAGE.md#choosing-the-width-of-a-calculation) supersede the original restriction to literal coercion. Integer value conversion is implicit only when the source type's entire range is representable. A mixed pair has a symmetric join; a typed destination guides checked arithmetic, but never changes the width of an explicit wrapping, saturating or bitwise operation. An `as` conversion checks the range after evaluating its operand. Proof arithmetic stays mathematical. `T::fits` spells the two bounds without a runtime conversion.
+
+The validator checks inferred accumulator bounds at entry and on continuing paths. For checked multiplication at the widest width it can use an observed floor quotient and the sign of the divisor to compare a product to a bound. It must not infer equality from a floor quotient alone.
+
 ## Intent
 
 Tersus currently provides `Int` (64-bit signed, runtime overflow traps, alias `I64`), `Byte` (8-bit unsigned, alias `U8`), and five storage-only fixed-width integers (`I8`, `I16`, `I32`, `U16`, `U32`) that support only `from`/`toInt` and `=`/`!=`. There is no `U64`, `I128`, `U128`, `ISize`, `USize`, or floating-point type; arithmetic and ordering exist only on `Int`; wrapping and saturating operations do not exist; and bitwise operations are restricted to `intrinsic::bitAnd`/`bitOr`/`bitXor`/`shl`/`lshr` on `Int`.
@@ -35,7 +41,7 @@ This master plan establishes a complete, uniform, proof-checked numeric system:
 
 - Arbitrary-precision runtime `BigInt` or decimal fixed-point surface types (the validator's internal `BigInt` is an implementation detail of `lib/validation/`).
 - `F16` / `F128` half/quad floats or SIMD vector types (future extensions over the same `FloatKind` / primitive architecture).
-- Implicit numeric widening or narrowing between distinct primitive types (only unsuffixed literals coerce contextually).
+- Implicit narrowing, integer-to-float coercion and conversions justified only by path-dependent facts.
 - Changing the freestanding 2-seed bootstrap architecture (`tersus.ll` + `runtime.ll`) or introducing libc/`libm`/`libgcc` dependencies.
 
 ---
@@ -87,7 +93,7 @@ This master plan establishes a complete, uniform, proof-checked numeric system:
   - `ValInt` stores an inline 64-bit signed fast path (`Small { v: I64 }`) and promotes transparently to pure-Tersus arbitrary-precision `Big { neg: Bool, limbs: List<U32> }` only when a constant (e.g., `U64 >= 2^63`, `I128`, `U128`) or intermediate arithmetic bound (difference-graph path weight, `I64` overflow check, Fourier-Motzkin coefficient elimination) exceeds signed 64-bit range.
   - Wire encoding between `lib/mir/encode/` and `lib/validation/driver.tersus` keeps compact integer tokens for `I64`-fitting constants and emits tagged decimal strings for out-of-`I64` constants.
 - **Checked integer operations (`+`, `-`, `*`, `/`, `%`, unary `-`)**:
-  - Operands must share the same `IntKind` (modulo contextual literal coercion).
+  - After contextual literal typing and lossless operand conversion, both operands of a checked integer operation share one `IntKind`.
   - Proof obligations in `lib/mir/encode/`:
     - `a + b`, `a - b`, `a * b`: prove `MIN(T) <= math_result <= MAX(T)`.
     - `-a` (signed only; refused on unsigned): prove `a > MIN(T)`.
@@ -101,7 +107,7 @@ This master plan establishes a complete, uniform, proof-checked numeric system:
 - **Bitwise (`&`, `|`, `^`, `!`, `<<`, `>>`)**:
   - Shift count (`<<`, `>>`) takes the same integer type (contextual literal coercion supports `x << 3`) and requires proving `0 <= rhs < width(T)`.
   - Validator knows type range, exact constant folding, `0 <= a & b <= min(a, b)` when either operand is non-negative, `a | b >= max(a, b)` for non-negative operands, and right-shift upper/non-negative bounds.
-  - Standard bit-manipulation and checked/overflowing helpers (`rotl`, `rotr`, `countOnes`, `leadingZeros`, `trailingZeros`, `swapBytes`, `lshr`, `ashr`, `checkedAdd`, `overflowingAdd`, etc.) live in `std::num` over typed LLVM intrinsics.
+  - `std::word` provides bit operations. Import `std::num` for `checkedAdd`, `checkedSub`, `checkedMul`, `checkedDiv` and fallible integer conversions.
 
 ### 4. Floating-Point Semantics & Validator Model
 

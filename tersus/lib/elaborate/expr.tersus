@@ -33,6 +33,7 @@ import data::intrinsics::intrinsics {
     astPrimWord
 };
 
+import elaborate::arithkind { primitiveIntKind };
 import elaborate::asyncblocks { synthesizeAsyncBlock };
 import elaborate::asyncfn { isAsyncDecl };
 import elaborate::builtins {
@@ -53,7 +54,11 @@ import elaborate::calls {
     builtinIndexType,
     builtinRecord,
     checkCall,
+    castInteger,
     coerce,
+    coerceValue,
+    contextualIntList,
+    integerType,
     ctorArgTypes,
     head,
     inScope,
@@ -226,8 +231,22 @@ import elaborate::expplace {
     unwrapCloneBaseExpr,
     validateRebindTarget
 };
-import elaborate::exprmethods { autoBorrowMethodReceiver, inferDotArgs, inferMethodCall };
-import elaborate::exprnumeric { inferCheckedArith, inferIntOp, inferNotOp, inferOrdering };
+import elaborate::exprmethods {
+    autoBorrowMethodReceiver,
+    inferDotArgs,
+    inferMethodCall,
+    sequenceType
+};
+import elaborate::exprnumeric {
+    checkedArithmetic,
+    inferCheckedArith,
+    inferIntOp,
+    inferNotOp,
+    inferNumericPair,
+    inferOrdering
+};
+import elaborate::implchecking { realSizeCount };
+import elaborate::integerlimits { hasAssociatedFunction, integerLimit, integerLimitExpr };
 import elaborate::out {
     emitIn,
     emitCall,
@@ -270,6 +289,7 @@ import elaborate::refs {
     refsOf
 };
 import elaborate::state {
+    StrPair,
     TraitLookup,
     lScoped,
     lStatic,
@@ -392,13 +412,80 @@ fn inferAll(st: St, args: &List<Int>) -> St ~ {
     st.tes = tes;
     return st;
 };
+// Only an integer written in the declaration is a context. A parameter
+// inferred from an earlier argument must not widen later arguments.
+fn inferDeclaredArg(st: St, params: &List<Int>, i: Int, e: Int) -> St ~ {
+    wanted = nth(params, i);
+    if st.inGhost && kindOf(&st, unrefOf(&st, wanted)) = TyKind::Param {
+        st = inferExpr(st, e);
+        if st.status != 0 { return st; };
+        // The proof encoder sees arithmetic as Int. Bind its actual kind only
+        // when a generic parameter consumes it, before specialization.
+        ty = tyAt(&st, resolve(&st, teHead(&st.te)));
+        if let Option::Some { value: kind } = intKindOfTy(&ty) {
+            if !(kind is IntKind::I64) {
+                value = takeTE(&mut st);
+                return castInteger(st, value, kind);
+            };
+        };
+        return st;
+    };
+    if wanted < 0 || !integerType(&st, wanted) { return inferExpr(st, e); };
+    return inferIntegerArg(st, wanted, e);
+};
+fn sequenceIndex(op: AstPrim, i: Int) -> Bool {
+    if op is AstPrim::ListSliceCopy { return i = 1 || i = 2; };
+    return i = 1 && (op is AstPrim::Get || op is AstPrim::Set || op is AstPrim::SetMut || op is AstPrim::ListSet || op is AstPrim::Replace);
+};
+fn inferIndexArg(st: St, e: Int) -> St ~ {
+    st = simpleTy(st, TyKind::Int);
+    return inferIntegerArg(st, st.ty, e);
+};
+fn inferIntegerArg(st: St, wanted: Int, e: Int) -> St ~ {
+    if needsIntegerContext(&st, wanted, e) { return inferExpected(st, String::fromStr("argument"), wanted, e, false); };
+    st = inferExpr(st, e);
+    if st.status != 0 { return st; };
+    value = takeTE(&mut st);
+    return coerceValue(st, wanted, value);
+};
+fn inferDeclaredArgs(st: St, params: &List<Int>, args: &List<Int>, deferClosures: Bool) -> St ~ {
+    let out: List<TE> = [];
+    for a in args {
+        if deferClosures && isClosureExpr(&st, a) { out.push(TE { node: a, types: [] }); }
+        else {
+            st = inferDeclaredArg(st, params, size(&out), a);
+            if st.status != 0 { return st; };
+            out.push(takeTE(&mut st));
+        };
+    };
+    st.tes = out;
+    return st;
+};
+// Other arguments can wait for normal argument coercion and diagnostics.
+fn needsIntegerContext(st: &St, t: Int, e: Int) -> Bool ~ {
+    if st.inGhost || !integerType(st, t) { return false; };
+    ex = exprOf(st, e);
+    if ex is AstExpression::F {
+        op = builtinPrimAt(st, builtinHead(st, (ex as AstExpression::F).f));
+        return op is Option::Some && checkedArithmetic((op as Option::Some).value);
+    };
+    return ex is AstExpression::IfExpr || ex is AstExpression::BlockExpr || ex is AstExpression::MatchExpr || ex is AstExpression::IfLetExpr;
+};
 // binders: the callee's own type and size parameters still named by ft; callee: its node (see dynSeedInterface)
 fn inferArgs(st: St, ft: Int, args: &List<Int>, binders: &List<String>, callee: Int) -> St ~ {
     f = tyAt(st, resolve(&st, ft));
     if f.kind = TyKind::Forall && size(&f.args) > 0 { f = tyAt(st, resolve(&st, nth(&f.args, 0))); };
     params = [];
     if f.kind = TyKind::Fn { params = argsOfFn(&f); };
-    if size(params) != size(args) { return inferAll(st, args); };
+    if size(params) != size(args) {
+        // Size witnesses follow the source arguments in the signature.
+        if size(params) > size(args) && size(params) - size(args) = realSizeCount(binders) {
+            return inferDeclaredArgs(st, &params, args, false);
+        };
+        return inferAll(st, args);
+    };
+    calleeBuiltin = builtinHead(&st, callee);
+    prim = builtinPrimAt(&st, calleeBuiltin);
     tes = [];
     i = 0;
     while i < size(args) [{ affirm i >= 0; affirm size(params) = size(args); }] ~ {
@@ -422,6 +509,10 @@ fn inferArgs(st: St, ft: Int, args: &List<Int>, binders: &List<String>, callee: 
             };
         } else if hasDynOrConvertExpr(&st, a) {
             st = inferExpected(st, String::fromStr("expression result"), rawP, a, false);
+        } else if prim is Option::Some && sequenceIndex((prim as Option::Some).value, i) && sequenceType(&st, unrefOf(&st, resolve(&st, teHeadAt(&tes, 0)))) {
+            st = inferIntegerArg(st, rawP, a);
+        } else if calleeBuiltin < 0 && needsIntegerContext(&st, rawP, a) {
+            st = inferExpected(st, String::fromStr("argument"), rawP, a, false);
         } else if isListTy(st, p) && literalContext(st, a) {
             st = inferExpected(st, String::fromStr("expression result"), p, a, false);
         } else { st = inferExpr(st, a); };
@@ -559,6 +650,8 @@ fn inferExpectedExtraArgs(st: St, resolvedFn: &String, recvNode: Int, recvArg: T
                             st = tryExpectedTraitMethod(st, ea, cOkEa, cHeadEa, &cArgsEa, rawP);
                             if st.status != 0 { return (st, out); };
                             if !st.ok { st = inferExpr(st, ea); };
+                        } else if needsIntegerContext(&st, rawP, ea) {
+                            st = inferExpected(st, String::fromStr("argument"), rawP, ea, false);
                         } else if isListTy(&st, p) && literalContext(&st, ea) {
                             st = inferExpected(st, String::fromStr("expression result"), p, ea, false);
                         } else {
@@ -712,6 +805,19 @@ fn inferExpectedCore(st: St, context: String, wanted: Int, e: Int, returning: Bo
         };
     };
     lpHead = builtinPrimAt(&st, builtinHead(&st, cHead));
+    // Only checked arithmetic consumes the result width. Casts and other
+    // calls first evaluate at their own width, then widen the result.
+    if !st.inGhost && cOk && size(&cArgs) = 2 && lpHead is Option::Some && checkedArithmetic((lpHead as Option::Some).value) && integerType(&st, wanted) {
+        op = (lpHead as Option::Some).value;
+        st = inferExpected(st, clone(context), wanted, get(&cArgs, 0), false);
+        if st.status != 0 { return st; };
+        lhs = takeTE(&mut st);
+        st = inferExpected(st, context, wanted, get(&cArgs, 1), false);
+        if st.status != 0 { return st; };
+        rhs = takeTE(&mut st);
+        output = emitPrimCall(&mut st, op, [lhs.node, rhs.node]);
+        return typed(st, output, wanted, [lhs, rhs]);
+    };
     if isListTy(st, wanted) && cOk && lpHead is Option::Some && (lpHead as Option::Some).value is AstPrim::ListPush && size(&cArgs) = 2 && listBuilt(&st, get(&cArgs, 0)) {
         st = inferExpected(st, String::fromStr("argument 1 of push"), wanted, get(&cArgs, 0), false);
         if st.status != 0 { return st; };
@@ -784,6 +890,12 @@ fn inferExpectedCore(st: St, context: String, wanted: Int, e: Int, returning: Bo
         resTe = withResultType(&st, &arg, wanted);
         st.te = resTe;
         return st;
+    };
+    if !st.inGhost && ex is AstExpression::Val && isListTy(&st, wanted) && listLiteral(&st, e) {
+        element = storageShape(&st, wanted).elem;
+        st = contextualIntList(st, e, element);
+        if st.status != 0 { return st; };
+        e = st.nid;
     };
     st = inferExpr(st, e);
     if st.status != 0 { return st; };
@@ -1041,6 +1153,17 @@ fn inferValueExpr(st: St, e: Int, v: Int) -> St ~ {
     st = valueType(st, v);
     return leaf(st, st.ty, e);
 };
+fn constLeaf(st: St, t: Int, node: Int) -> St ~ {
+    ex = exprOf(&st, node);
+    if ex is AstExpression::TupleLit || ex is AstExpression::F {
+        // Rebuild child types, but bind empty collections to the declaration before the use site can.
+        st = inferExpr(st, node);
+        if st.status != 0 { return st; };
+        actual = teHead(&st.te);
+        return expectStr(st, "constant value", t, actual);
+    };
+    return leaf(st, t, node);
+};
 fn inferVarExpr(st: St, e: Int, n: Int) -> St ~ {
     name = nameText(&st.nodes, n);
     if HashMap::contains(&st.intrinsics, &name) && !inScope(st, &name) && !HashMap::contains(&st.fns, &name) {
@@ -1053,9 +1176,7 @@ fn inferVarExpr(st: St, e: Int, n: Int) -> St ~ {
             vNode = (*ci).valNode;
             cTy = (*ci).ty;
             if vNode >= 0 {
-                cex = exprOf(&st, vNode);
-                if cex is AstExpression::TupleLit || cex is AstExpression::F { return inferExpr(st, vNode); };
-                return leaf(st, cTy, vNode);
+                return constLeaf(st, cTy, vNode);
             };
         };
     };
@@ -1109,9 +1230,7 @@ fn inferVarExpr(st: St, e: Int, n: Int) -> St ~ {
                     vNode = (*ci).valNode;
                     cTy = (*ci).ty;
                     if vNode >= 0 {
-                        cex = exprOf(&st, vNode);
-                        if cex is AstExpression::TupleLit || cex is AstExpression::F { return inferExpr(st, vNode); };
-                        return leaf(st, cTy, vNode);
+                        return constLeaf(st, cTy, vNode);
                     };
                 };
             };
@@ -1159,10 +1278,11 @@ fn inferVarExpr(st: St, e: Int, n: Int) -> St ~ {
                     if st.status != 0 { return st; };
                 };
                 if hitAc {
-                    cex = exprOf(&st, acVal);
-                    if cex is AstExpression::TupleLit || cex is AstExpression::F { return inferExpr(st, acVal); };
-                    return leaf(st, acTy, acVal);
+                    return constLeaf(st, acTy, acVal);
                 };
+            };
+            if !isTp && size(qTrait.bytes) = 0 && !hasAssociatedFunction(&st, &qOwner, &qItem) {
+                if let Option::Some { value: limit } = integerLimit(&qOwner, &qItem) { return integerLimitExpr(st, limit); };
             };
         };
     };
@@ -1503,6 +1623,13 @@ fn inferVariantCall<'a>(st: St, funct: Int, key: Str<'a>, arg: Int) -> St ~ {
                     dArgTE = takeTE(&mut st);
                 };
                 return inferDynCast(st, dArgTE, &vname);
+            };
+            if rec is AstBuiltin::Cast && indexIn(&st.typeScope, &vname) < 0 {
+                dst = primitiveIntKind(&vname);
+                if dst is Option::Some {
+                    if !integerType(&st, dArgTy) { return typeErrorStr(st, "an integer cast expects an integer operand"); };
+                    return castInteger(st, dArgTE, (dst as Option::Some).value);
+                };
             };
             hasPreInferred = true;
             preArgTE = dArgTE;
@@ -1934,7 +2061,7 @@ fn inferCallDispatch(st: St, funct: Int, args: &List<Int>) -> St ~ {
             };
             if hbv is AstBuiltin::Primitive {
                 op2 = (hbv as AstBuiltin::Primitive).op;
-                if op2 is AstPrim::Plus || op2 is AstPrim::Minus || op2 is AstPrim::Times || op2 is AstPrim::Div || op2 is AstPrim::Mod {
+                if checkedArithmetic(op2) {
                     return inferCheckedArith(st, op2, args);
                 };
             };
@@ -2242,6 +2369,16 @@ fn pointerCall(st: St, name: String, index: Int, args: &List<Int>) -> St ~ {
         if isIntBinOpPrim(primIdx) || isIntShiftPrim(primIdx) || isIntUnaryPrim(primIdx) || isIntBitCountPrim(primIdx) || isIntRotatePrim(primIdx) {
             return inferIntOp(st, primIdx, args);
         };
+    };
+    if hasPrimIdx && sequenceIndex(primIdx, 1) {
+        let values: List<TE> = [];
+        for a in args {
+            if sequenceIndex(primIdx, size(&values)) { st = inferIndexArg(st, a); }
+            else { st = inferExpr(st, a); };
+            if st.status != 0 { return st; };
+            values.push(takeTE(&mut st));
+        };
+        return pointerCallInferred(st, name, index, bIdxOpt, hasPrimIdx, primIdx, values);
     };
     st = inferAll(st, args);
     if st.status != 0 { return st; };
@@ -2990,7 +3127,7 @@ fn regionMethodCall(st: St, rname: String, method: String, args: &List<Int>) -> 
 
 // a = b and a != b in code: the words of a primitive value are compared, and any other value by its Eq
 fn inferEquality(st: St, funct: Int, negated: Bool, args: &List<Int>) -> St ~ {
-    st = inferAll(st, args);
+    st = inferNumericPair(st, args);
     if st.status != 0 { return st; };
     inferred = takeTes(&mut st);
     dP4v147 = zonk(&mut st, teHeadAt(&inferred, 0));
@@ -3136,12 +3273,34 @@ fn inferGhostEquality(st: St, funct: Int, negated: Bool, args: &List<Int>) -> St
     return typed(st, st.nid, boolTy, &parts);
 };
 
+// A unique associated declaration can supply context before argument
+// inference. Leave overload selection and blanket impls to the resolver.
+fn associatedParams(st: &St, owner: &String, method: &String) -> List<Int> ~ {
+    idx = st.assoc.lookupIndex(StrPair { a: owner.asStr(), b: method.asStr() });
+    if idx < 0 || size(st.assoc.valueRefAt(idx)) != 1 || st.assoc.contains(StrPair { a: "$blanket", b: method.asStr() }) { return []; };
+    origin = firstText(st.assoc.valueRefAt(idx));
+    name = implFunctionName(owner, &origin, method);
+    fi = st.fns.lookupIndex(&name);
+    if fi >= 0 {
+        f = tyAt(st, resolve(st, *st.fns.valueRefAt(fi)));
+        if f.kind = TyKind::Forall { f = tyAt(st, nth(&f.args, 0)); };
+        if f.kind = TyKind::Fn { return argsOfFn(&f); };
+    };
+    ti = st.templates.lookupIndex(&name);
+    if ti >= 0 { return clone((*st.templates.valueRefAt(ti)).ptys); };
+    return [];
+};
 // Trait::f(x) and Type::f(x) (traitCall)
 fn traitCall(st: St, funct: Int, path: String, function: String, args: &List<Int>) -> St ~ {
     p5i7 = st.traitFns.lookupIndex(&path);
     if p5i7 >= 0 {
         fns = clone(*st.traitFns.valueRefAt(p5i7));
-        st = inferAll(st, args);
+        methodId = traitFnNamed(&st, &fns, function.asStr());
+        if methodId >= 0 {
+            method = traitFnOf(&st, methodId);
+            signature = fnSigOf(&mut st, method.ps, method.sig);
+            st = inferDeclaredArgs(st, &signature.ptys, args, false);
+        } else { st = inferAll(st, args); };
         if st.status != 0 { return st; };
         inferred = takeTes(&mut st);
         st = primitiveTraitCall(st, &path, &fns, &function, &inferred);
@@ -3162,9 +3321,10 @@ fn traitCall(st: St, funct: Int, path: String, function: String, args: &List<Int
         for a in args { if isClosureExpr(&st, a) { hasClosure = true; }; };
         assocFn = String::new();
         inferred = [];
+        params = associatedParams(&st, &path, &function);
         if hasClosure {
             if size(args) > 0 && !isClosureExpr(&st, nth(args, 0)) {
-                st = inferExpr(st, nth(args, 0));
+                st = inferDeclaredArg(st, &params, 0, nth(args, 0));
                 if st.status != 0 { return st; };
                 arg0 = takeTE(&mut st);
                 dZ0 = zonk(&mut st, teHead(&arg0));
@@ -3179,7 +3339,7 @@ fn traitCall(st: St, funct: Int, path: String, function: String, args: &List<Int
                     if deferCl && isClosureExpr(&st, a) {
                         inferred.push(TE { node: a, types: [] });
                     } else {
-                        st = inferExpr(st, a);
+                        st = inferDeclaredArg(st, &params, ai, a);
                         if st.status != 0 { return st; };
                         inferred.push(takeTE(&mut st));
                     };
@@ -3189,23 +3349,13 @@ fn traitCall(st: St, funct: Int, path: String, function: String, args: &List<Int
                 st = resolveAssociatedForEmptyPrefix(st, &path, &function, size(args), true);
                 if st.status != 0 { return st; };
                 assocFn = firstText(&st.names);
-                if HashMap::contains(&st.templates, &assocFn) || size(lookupInheritedDefault(&st, &assocFn).bytes) > 0 {
-                    for a in args {
-                        if isClosureExpr(&st, a) { inferred.push(TE { node: a, types: [] }); }
-                        else {
-                            st = inferExpr(st, a);
-                            if st.status != 0 { return st; };
-                            inferred.push(takeTE(&mut st));
-                        };
-                    };
-                } else {
-                    st = inferAll(st, args);
-                    if st.status != 0 { return st; };
-                    inferred = takeTes(&mut st);
-                };
+                deferCl = HashMap::contains(&st.templates, &assocFn) || size(lookupInheritedDefault(&st, &assocFn).bytes) > 0;
+                st = inferDeclaredArgs(st, &params, args, deferCl);
+                if st.status != 0 { return st; };
+                inferred = takeTes(&mut st);
             };
         } else if size(args) > 1 {
-            st = inferExpr(st, nth(args, 0));
+            st = inferDeclaredArg(st, &params, 0, nth(args, 0));
             if st.status != 0 { return st; };
             arg0 = takeTE(&mut st);
             dZ1 = zonk(&mut st, teHead(&arg0));
@@ -3218,7 +3368,7 @@ fn traitCall(st: St, funct: Int, path: String, function: String, args: &List<Int
             inferred.push(arg0);
             ai = 1;
             while ai < size(args) [{ affirm ai >= 1; }] ~ {
-                st = inferExpr(st, get(args, ai));
+                st = inferDeclaredArg(st, &params, ai, get(args, ai));
                 if st.status != 0 { return st; };
                 inferred.push(takeTE(&mut st));
                 ai = ai + 1;
@@ -3227,7 +3377,7 @@ fn traitCall(st: St, funct: Int, path: String, function: String, args: &List<Int
             if st.status != 0 { return st; };
             assocFn = firstText(&st.names);
         } else {
-            st = inferAll(st, args);
+            st = inferDeclaredArgs(st, &params, args, false);
             if st.status != 0 { return st; };
             inferred = takeTes(&mut st);
             st = resolveAssociatedForTes(st, &path, &function, &inferred);
@@ -3341,15 +3491,9 @@ fn general(st: St, funct: Int, args: &List<Int>) -> St ~ {
         if tmIdx >= 0 && !inScope(st, &name) {
             tm = clone(*st.templates.valueRefAt(tmIdx));
             // (a closure argument is checked after the others, against the shape its bound gives)
-            inferred = [];
-            for a in args {
-                if isClosureExpr(&st, a) { inferred.push(TE { node: a, types: [] }); }
-                else {
-                    st = inferExpr(st, a);
-                    if st.status != 0 { return st; };
-                    inferred.push(takeTE(&mut st));
-                };
-            };
+            st = inferDeclaredArgs(st, &tm.ptys, args, true);
+            if st.status != 0 { return st; };
+            inferred = takeTes(&mut st);
             st = templateCall(st, name, tm, &inferred);
             return refResultKnown(st, funct);
         };
@@ -3472,7 +3616,9 @@ fn generalCall(st: St, funct: Int, args: &List<Int>) -> St ~ {
         } else if size(&ftz.types) = 0 {
             st = inferArgs(st, ft, args, &ftz.sizes, funct);
         } else {
-            st = inferAll(st, args);
+            sig = tyAt(&st, nth(&ftz.args, 0));
+            params = argsOfFn(&sig);
+            st = inferDeclaredArgs(st, &params, args, false);
         };
         if st.status != 0 { return st; };
         inferredG = takeTes(&mut st);

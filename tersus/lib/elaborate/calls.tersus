@@ -13,6 +13,7 @@ import data::ast::ast {
 };
 import data::codec::codec {
     ClosureMode,
+    IntKind,
     closureModeTag,
     catStrS,
     catSStr,
@@ -28,6 +29,7 @@ import data::codec::codec {
 import data::intrinsics::intrinsics { AstPrim, astPrimWord };
 
 import elaborate::adapters { boxedNamedThunk, boxedOnceAdapter };
+import elaborate::arithkind { intCastPrim, intWidenOK };
 import elaborate::builtins {
     builtinOfValue,
     builtinPrim,
@@ -940,6 +942,40 @@ fn typedChild(st: &St, parent: &TE, wanted: Int) -> TE ~ {
     return TE { node: 0 - 1, types: [] };
 };
 
+fn integerType(st: &St, t: Int) -> Bool ~ {
+    k = kindOf(st, resolve(st, t));
+    return k = TyKind::Int || k = TyKind::Byte || k = TyKind::Word;
+};
+
+fn castInteger(st: St, arg: TE, dst: IntKind) -> St ~ {
+    st = intKindTy(st, dst);
+    t = st.ty;
+    node = emitPrimCall(&mut st, intCastPrim(dst), [arg.node]);
+    st.te = TE { node: node, types: prepend(t, &arg.types) };
+    return st;
+};
+
+// A value may widen. Borrowing a place, binding a generic parameter and
+// width-sensitive operators must keep the original type.
+fn coerceValue(st: St, wanted: Int, arg: TE) -> St ~ {
+    if st.status = 0 && integerType(&st, wanted) {
+        a = resolve(&st, teHead(&arg));
+        w = resolve(&st, wanted);
+        if a != w && integerType(&st, a) && intLiteralName(&st, arg.node) < 0 {
+            ax = tyAt(&st, a);
+            wx = tyAt(&st, w);
+            src = intKindOfTy(&ax);
+            dst = intKindOfTy(&wx);
+            if src is Option::Some && dst is Option::Some {
+                from = (src as Option::Some).value;
+                to = (dst as Option::Some).value;
+                if from != to && intWidenOK(from, to) { return castInteger(st, arg, to); };
+            };
+        };
+    };
+    return coerce(st, wanted, arg);
+};
+
 // Coercion consumes recorded types; it never evaluates or infers an expression again.
 fn coerce(st: St, wanted: Int, arg: TE) -> St ~ {
     if st.status != 0 { st.te = arg; return st; };
@@ -1355,7 +1391,7 @@ fn coerceCore(st: St, wanted: Int, arg: TE) -> St ~ {
     aSh = storageShape(&st, a);
     if wSh.isList && aSh.isList && kindOf(st, wSh.elem) = TyKind::Byte && kindOf(st, aSh.elem) = TyKind::Int {
         items = listLiteralInts(st, arg.node);
-        if items.ok {
+        if items.ok && size(&items.value) > 0 {
             inRange = true;
             for n in &items.value { if n < 0 || n >= 256 { inRange = false; }; };
             if inRange {
@@ -1373,7 +1409,7 @@ fn coerceCore(st: St, wanted: Int, arg: TE) -> St ~ {
     };
     if wSh.isList && aSh.isList && kindOf(st, wSh.elem) = TyKind::Word && kindOf(st, aSh.elem) = TyKind::Int {
         names = listLiteralIntNames(&st, arg.node);
-        if names.ok {
+        if names.ok && size(&names.value) > 0 {
             elemTy = tyAt(&st, wSh.elem);
             tkOpt = intKindOfTy(&elemTy);
             if tkOpt is Option::Some {
@@ -1384,19 +1420,7 @@ fn coerceCore(st: St, wanted: Int, arg: TE) -> St ~ {
                     if !decimalInIntKindRange(&nt, tk) { inRange = false; };
                 };
                 if inRange {
-                    dEm9 = emitIn(&mut st, AstNode::Values { value: AstValues::End });
-                    tail = st.nid;
-                    i = size(&names.value);
-                    while i > 0 [{ affirm i >= 0; affirm i <= size(names.value); }] shrinks i {
-                        i = i - 1;
-                        dEm9 = emitIn(&mut st, AstNode::Value { value: AstValue::VTypedInt { n: get(&names.value, i), kind: tk } });
-                        vId = st.nid;
-                        dEm9 = emitIn(&mut st, AstNode::Values { value: AstValues::Cons { head: vId, tail: tail } });
-                        tail = st.nid;
-                    };
-                    dEm9 = emitIn(&mut st, AstNode::Value { value: AstValue::VList { xs: tail } });
-                    pr4a23 = st.nid; dP4v24 = emitVal(&mut st, pr4a23);
-                    node = st.nid;
+                    node = emitIntList(&mut st, &names.value, tk);
                     st = intKindTy(st, tk);
                     st = listTy(st, st.ty);
                     ty = st.ty;
@@ -1598,6 +1622,53 @@ fn decimalValue(text: &String) -> IntResult ~ {
     };
     return IntResult { value: value, ok: true };
 };
+fn emitIntList(st: &mut St, names: &List<Int>, k: IntKind) -> Int writes(st) ~ {
+    tail = emitIn(st, AstNode::Values { value: AstValues::End });
+    i = size(names);
+    while i > 0 [{ affirm i >= 0; affirm i <= size(names); }] shrinks i {
+        i = i - 1;
+        v = emitIn(st, AstNode::Value { value: AstValue::VTypedInt { n: get(names, i), kind: k } });
+        tail = emitIn(st, AstNode::Values { value: AstValues::Cons { head: v, tail: tail } });
+    };
+    list = emitIn(st, AstNode::Value { value: AstValue::VList { xs: tail } });
+    return emitVal(st, list);
+};
+
+// A compact VList has no expression nodes for element casts. Check the
+// suffix ranges before valueType tries to unify the elements with each other.
+fn contextualIntList(st: St, e: Int, elem: Int) -> St ~ {
+    st.nid = e;
+    ty = tyAt(&st, resolve(&st, elem));
+    let Option::Some { value: k } = intKindOfTy(&ty) else { return st; };
+    let AstExpression::Val { v } = exprOf(&st, e) else { return st; };
+    let AstNode::Value { value: AstValue::VList { xs } } = nodeIn(&st.nodes, v) else { return st; };
+    names = [];
+    hasSuffix = false;
+    changed = false;
+    for item in listItems(&st.nodes, xs) {
+        let AstNode::Value { value } = nodeIn(&st.nodes, item) else { return st; };
+        if value is AstValue::VTypedInt {
+            lit = value as AstValue::VTypedInt;
+            if !intWidenOK(lit.kind, k) {
+                return typeError3S(st, catStrS("list element: expected ", intKindName(k).toString()), ", got ", intKindName(lit.kind).toString());
+            };
+            names.push(lit.n);
+            hasSuffix = true;
+            if lit.kind != k { changed = true; };
+        } else if value is AstValue::VInt {
+            names.push((value as AstValue::VInt).n);
+            changed = true;
+        } else { return st; };
+    };
+    if !hasSuffix || !changed { return st; };
+    for n in &names {
+        text = nameText(&st.nodes, n);
+        if !decimalInIntKindRange(&text, k) { return typeErrorStr(st, "integer literal out of range for list element"); };
+    };
+    node = emitIntList(&mut st, &names, k);
+    st.nid = node;
+    return st;
+};
 fn listLiteralIntNames(st: &St, e: Int) -> IntsResult ~ {
     bad = IntsResult { value: [], ok: false };
     node = nodeIn(&st.nodes, e);
@@ -1630,7 +1701,9 @@ fn listLiteralInts(st: &St, e: Int) -> IntsResult ~ {
     if !(value is AstValue::VList) { return bad; };
     out = [];
     for item in listItems(&st.nodes, (value as AstValue::VList).xs) {
-        r = valueInt(st, item);
+        let AstNode::Value { value: AstValue::VInt { n } } = nodeIn(&st.nodes, item) else { return bad; };
+        text = nameText(&st.nodes, n);
+        r = decimalValue(&text);
         if !r.ok { return bad; };
         out.push(r.value);
     };

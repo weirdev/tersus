@@ -126,17 +126,17 @@ Run the entry file, not a declarations-only module. The compiler resolves import
 
 ### The safe-access pattern
 
-`first` and `last` require a nonempty list. The caller proves the length bound, and `spread` borrows the list. Widening the two elements before subtracting keeps even the difference between the smallest and largest `Int` representable.
+`first` and `last` require a nonempty list. The caller proves the length bound, and `spread` borrows the list. The `I128` return type widens the two elements before subtraction, so even the difference between `Int::MIN` and `Int::MAX` fits.
 
 ```tersus test:run-eq
 // stdout: 38
-// Nonempty is enough for both reads. The difference of two Int values can
-// exceed Int's range, so widen the endpoints before subtracting.
+// The return type widens both operands before subtraction. Nonempty is
+// enough for safe reads, even if the endpoints span the full Int range.
 fn spread(lst: &List<Int>) -> I128
     [{ affirm size(lst) > 0; }]
-    [{ affirm size(lst) > 0; affirm return = I128::from(last(lst)) - I128::from(first(lst)); }]
+    [{ affirm size(lst) > 0; affirm return = last(lst) - first(lst); }]
 {
-    return I128::from(last(lst)) - I128::from(first(lst));
+    return last(lst) - first(lst);
 };
 
 a = spread([4, 8, 15, 16, 23, 42]);
