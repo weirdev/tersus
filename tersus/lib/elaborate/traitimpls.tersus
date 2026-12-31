@@ -44,7 +44,10 @@ import elaborate::asyncfn {
     asyncFutureName,
     asyncGenericParams,
     asyncImplFnName,
+    asyncOptionTypeNameFor,
     asyncOutputTy,
+    asyncProtoHasSpec,
+    asyncSpecPredBase,
     asyncStateName,
     attrsHaveAsync,
     isAffineAsyncDecl,
@@ -104,6 +107,7 @@ import elaborate::derive {
     deriveEqSymFn,
     deriveEqTransFn,
     deriveLinearFutureBridgeFn,
+    deriveLinearFutureBridgeSpecFn,
     resolveDeriveShape,
     shapeHasListSelf
 };
@@ -1105,8 +1109,8 @@ fn processImplTypeDefsLoop(st: St, tname: &String, traitArgs: &List<Int>, typeNa
             };
         };
         allowLoanAssoc = isHiddenAsyncAssocName(&aname)
-            || (aname.eqStr("Output") && protocolIs(&st, "LinearFuture", tname))
-            || (aname.eqStr("Output") && protocolIs(&st, "Future", tname) && typeName.endsWith("$Future"));
+            || ((aname.eqStr("Output") || aname.eqStr("Spec")) && protocolIs(&st, "LinearFuture", tname))
+            || ((aname.eqStr("Output") || aname.eqStr("Spec")) && protocolIs(&st, "Future", tname) && typeName.endsWith("$Future"));
         implOwnerCarriesLoans = false;
         if allowLoanAssoc {
             st = holdsRef(st, selfType);
@@ -1360,8 +1364,8 @@ fn processImplDefaultAssocsLoop(st: St, tname: &String, traitArgs: &List<Int>, t
                     };
                 };
                 allowDefLoanAssoc = isHiddenAsyncAssocName(&ta.name)
-                    || (ta.name.eqStr("Output") && protocolIs(&st, "LinearFuture", tname))
-                    || (ta.name.eqStr("Output") && protocolIs(&st, "Future", tname) && typeName.endsWith("$Future"));
+                    || ((ta.name.eqStr("Output") || ta.name.eqStr("Spec")) && protocolIs(&st, "LinearFuture", tname))
+                    || ((ta.name.eqStr("Output") || ta.name.eqStr("Spec")) && protocolIs(&st, "Future", tname) && typeName.endsWith("$Future"));
                 defOwnerCarriesLoans = false;
                 if allowDefLoanAssoc {
                     st = holdsRef(st, selfType);
@@ -2830,20 +2834,67 @@ fn checkScopedImpl(st: St, top: Bool, traitNode: Int, argsNode: Int, nameNode: I
                 brCtxTy = st.ty;
                 dAtBr = addTyIn(&mut st, Ty { kind: TyKind::Ref, name: String::new(), args: [brCtxTy], n: 0, flag: false, sizes: [], types: [] });
                 brCtxRefTy = st.ty;
-                brPollFn = implFunctionNameStr(&typeName, &tSpec, "poll");
                 brParams = collectDeriveParams(&st, brSelfTy);
-                st = deriveLinearFutureBridgeFn(st, clone(brPollLinName), &brPollFn, &pollProtoBr, &lpProtoBr, brSelfTy, brOutTy, brCtxRefTy, &brParams, brPollMayDiv);
-                brFns = [st.nid];
+                brLinSpecForOut = String::new();
+                brOptSomeForOut = String::new();
+                brSpecHoldsForOut = String::new();
+                let brSpecStmts: List<Int> = [];
+                brFutSpecFn = implFunctionNameStr(&typeName, &tSpec, "spec");
+                if (HashMap::contains(&st.fns, &brFutSpecFn) || HashMap::contains(&st.templates, &brFutSpecFn)) && asyncProtoHasSpec(&st, &lfProtoBr) {
+                    brLinSpecFn = implFunctionNameStr(&typeName, &lfProtoBr, "spec");
+                    if !HashMap::contains(&st.fns, &brLinSpecFn) && !HashMap::contains(&st.templates, &brLinSpecFn) {
+                        st = projTy(st, brSelfTy, clone(brTname), 0 - 1, [], String::fromStr("Spec"), []);
+                        brSpecTy = st.ty;
+                        if st.hasProjections {
+                            st = normalizeTy(st, brSpecTy);
+                            if st.status = 0 { brSpecTy = st.ty; } else { st.status = 0; stuBrS = String::new(); st.msg = stuBrS; };
+                        };
+                        optProtoBr = asyncOptionTypeNameFor(&st, &lfProtoBr);
+                        if size(&optProtoBr.bytes) > 0 {
+                            st = namedTy(st, clone(optProtoBr), [brSpecTy]);
+                            brOptSpecTy = st.ty;
+                            dAtSr = addTyIn(&mut st, Ty { kind: TyKind::Ref, name: String::new(), args: [brSelfTy], n: 0, flag: false, sizes: [], types: [] });
+                            brSelfRefTy = st.ty;
+                            st = deriveLinearFutureBridgeSpecFn(st, clone(brLinSpecFn), &brFutSpecFn, brSelfRefTy, brOptSpecTy, &brParams);
+                            for brSpStmt in &st.outs { brSpecStmts.push(brSpStmt); };
+                            st.derivedFns.push(clone(brLinSpecFn));
+                            spPredBr = asyncSpecPredBase(&st, &lfProtoBr);
+                            if size(&spPredBr.bytes) > 0 {
+                                brLinSpecForOut = brLinSpecFn;
+                                brOptSomeForOut = catSStr(optProtoBr, "::Some");
+                                brSpecHoldsForOut = catSStr(spPredBr, "::holds");
+                            };
+                        };
+                    };
+                };
+                brPollCheckFn = catSStr(cat3S(tSpec, " for ", typeName), "::poll");
+                brHasCheckTpl = size(&brLinSpecForOut.bytes) > 0 && HashMap::contains(&st.templates, &brPollCheckFn);
+                brUseCheckWrapper = size(&brLinSpecForOut.bytes) > 0 && (
+                    (!useBounded && size(&brParams.typeParams) = 0 && HashMap::contains(&st.fns, &brPollCheckFn))
+                    || brHasCheckTpl
+                );
+                brPollFn = if brUseCheckWrapper {
+                    brPollCheckFn
+                } else {
+                    implFunctionNameStr(&typeName, &tSpec, "poll")
+                };
+                st = deriveLinearFutureBridgeFn(st, clone(brPollLinName), &brPollFn, &pollProtoBr, &lpProtoBr, brSelfTy, brOutTy, brCtxRefTy, &brParams, brPollMayDiv, &brLinSpecForOut, &brOptSomeForOut, &brSpecHoldsForOut);
+                brFns = [];
+                for brSpStmt2 in &brSpecStmts { brFns.push(brSpStmt2); };
+                brFns.push(st.nid);
                 st.derivedFns.push(clone(brPollLinName));
                 if !skipStandaloneHeader {
                     st = localImplHeader(st, &lfProtoBr, &typeName, String::new(), String::new(), clone(pattern), false);
                     if st.status = 0 {
                         st = localImplHeader(st, &lfProtoBr, &typeName, String::fromStr("pollLinear"), clone(brPollLinName), clone(pattern), false);
                     };
+                    if st.status = 0 && size(&brLinSpecForOut.bytes) > 0 {
+                        st = localImplHeader(st, &lfProtoBr, &typeName, String::fromStr("spec"), clone(brLinSpecForOut), clone(pattern), false);
+                    };
                 };
                 if st.status = 0 {
                     let emptyBrTraitArgs: List<Int> = [];
-                    if useBounded {
+                    if useBounded || brHasCheckTpl {
                         st = checkBoundedImpl(st, clone(lfProtoBr), emptyBrTraitArgs, clone(typeName), selfInput, brBounds, clone(implProjEqs), brFns, tyNode, argsNode, boundsNode, whereNode);
                     } else {
                         st = checkImpl(st, clone(lfProtoBr), emptyBrTraitArgs, clone(typeName), nameNode, selfInput, brFns, tyNode, argsNode);
