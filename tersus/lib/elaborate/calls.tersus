@@ -52,14 +52,15 @@ import elaborate::core {
 import elaborate::out {
     emit,
     emitIn,
-    emitCall,
     emitExpressions,
     emitName,
     emitStatements,
     emitVal,
     emitVar,
-    emitPrimCall
+    emitPrimCall,
+    emitCallIn
 };
+import elaborate::proofvars { assignName, bindingAt, defineName, proofVarType, rebindName };
 import elaborate::records {
     codecRegion,
     codecSize,
@@ -156,9 +157,14 @@ impl Clone for BoundCallInfo { };
 
 // Variables: the scopes innermost first, then the functions every body sees, then the standard library (lookupVar)
 fn scopeLookup(st: &St, name: &String) -> Int ~ {
+    i = scopeIndex(st, name);
+    if i >= 0 && i < size(st.scopes.types) { return get(st.scopes.types, i); };
+    return 0 - 1;
+};
+fn scopeIndex(st: &St, name: &String) -> Int ~ {
     i = size(st.scopes.names) - 1;
     while i >= 0 [{ affirm i < size(st.scopes.names); }] shrinks i + 1 {
-        if get(st.scopes.names, i) = name && i < size(st.scopes.types) { return get(st.scopes.types, i); };
+        if get(st.scopes.names, i) = name { return i; };
         i = i - 1;
     };
     return 0 - 1;
@@ -184,6 +190,10 @@ fn lookupVar(st: St, name: &String) -> St ~ {
     if st.status != 0 { return st; };
     t = scopeLookup(st, name);
     if t >= 0 { return withTy(st, t); };
+    if st.inGhost {
+        (st, isProof) = proofVarType(st, name);
+        if st.status != 0 || isProof { return st; };
+    };
     eIdx = st.escapedLocals.lookupIndex(name);
     if eIdx >= 0 {
         rname = clone(*st.escapedLocals.valueRefAt(eIdx));
@@ -196,33 +206,58 @@ fn lookupVar(st: St, name: &String) -> St ~ {
     return fail(st, catStrS("Undefined variable: ", name));
 };
 
-// A name in a proof that nothing defines is an unknown, which the validator decides (lookupProofVar)
+// A name in a proof: a variable of the program, or else a proof variable, which has the type it was defined with. A name the
+// validator could resolve and the checker could not would be a value of any type (lookupProofVar)
 fn lookupProofVar(st: St, name: &String) -> St ~ {
     if st.status != 0 { return st; };
     t = scopeLookup(st, name);
     if t >= 0 { return withTy(st, t); };
+    (st, isProof) = proofVarType(st, name);
+    if st.status != 0 || isProof { return st; };
     fIdx = st.fns.lookupIndex(name);
     if fIdx >= 0 { ft = *st.fns.valueRefAt(fIdx); return withTy(st, ft); };
     sIdx = st.stdNames.lookupIndex(name);
     if sIdx >= 0 { si = *st.stdNames.valueRefAt(sIdx); return builtinIndexType(st, si); };
-    return freshVar(st);
+    // (a name the compiler gives a proof, which no program can write, and a function a trait's contract calls: a trait is read
+    // without the unit's functions, and its contracts are checked with them where its stubs are)
+    if name.startsWith("$") || (st.inTrait && size(&st.current.bytes) = 0) { return freshVar(st); };
+    return fail(st, catStrS("Undefined variable: ", name));
 };
 
 // Assigning an existing variable keeps its type, and a new one is local to the innermost scope (assignVar)
 fn assignVar(st: St, name: &String, t: Int) -> St ~ {
     if st.status != 0 { return st; };
     existing = scopeLookup(st, name);
-    if existing >= 0 { return expect(st, catStrS("assignment to ", name), existing, t); };
-    return bindInner(st, name, t);
+    if existing >= 0 {
+        at = scopeIndex(&st, name);
+        dA = assignName(&mut st, at);
+        return expect(st, catStrS("assignment to ", name), existing, t);
+    };
+    st = bindInner(st, name, t);
+    atNew = scopeIndex(&st, name);
+    dN = assignName(&mut st, atNew);
+    return st;
+};
+// A function defined where one of its name is in scope has its type, and takes the name until its block ends
+fn bindFunction(st: St, top: Bool, name: &String, t: Int) -> St ~ {
+    existing = scopeLookup(st, name);
+    if existing >= 0 { st = expect(st, catStrS("assignment to ", name), existing, t); };
+    outer = scopeIndex(&st, name);
+    binding = bindingAt(&st, outer);
+    st = bindInner(st, name, t);
+    at = scopeIndex(&st, name);
+    dF = defineName(&mut st, binding, top && outer >= 0, at);
+    return st;
 };
 fn bindInner(st: St, name: &String, t: Int) -> St ~ {
+    if size(&st.defState.contracts.names) > 0 { at = bindPlace(&st.scopes, name); d = rebindName(&mut st, name, at); };
     sc = mem::replace(&mut st.scopes, Scopes { names: [], types: [], marks: [] });
     st.scopes = bindIn(sc, name, t);
     return st;
 };
 
-// A binding in the innermost scope, which replaces one of the same name there
-fn bindIn(scopes: Scopes, name: &String, t: Int) -> Scopes ~ {
+// The place a binding in the innermost scope has: that of one of the same name there, or else a new one
+fn bindPlace(scopes: &Scopes, name: &String) -> Int [{}] [{ affirm return >= 0; }] ~ {
     start = 0;
     if size(scopes.marks) > 0 { start = last(scopes.marks); };
     i = size(scopes.names) - 1;
@@ -230,9 +265,14 @@ fn bindIn(scopes: Scopes, name: &String, t: Int) -> Scopes ~ {
         [{ affirm i < size(scopes.names); affirm i >= 0 - 1; }]
         shrinks i + 1
     {
-        if *(&get(scopes.names, i)) = *name && i < size(scopes.types) { scopes.types.set(i, t); return scopes; };
+        if get(scopes.names, i) = *name { return i; };
         i = i - 1;
     };
+    return size(scopes.names);
+};
+fn bindIn(scopes: Scopes, name: &String, t: Int) -> Scopes ~ {
+    at = bindPlace(&scopes, name);
+    if at < size(scopes.names) && at < size(scopes.types) { scopes.types.set(at, t); return scopes; };
     scopes.names.push(clone(name)); scopes.types.push(t);
     return scopes;
 };
@@ -1236,7 +1276,7 @@ fn coerceCore(st: St, wanted: Int, arg: TE) -> St ~ {
         target = TE { node: st.nid, types: [targetType] };
         dP4v13 = emitVar(&mut st, String::fromStr("$packClosure"));
         packed = [capture.node, target.node];
-        pr4a14 = st.nid; dP4v15 = emitCall(&mut st, pr4a14, &packed);
+        pr4a14 = st.nid; dP4v15 = emitCallIn(&mut st, pr4a14, &packed);
         nid = st.nid;
         p4t1 = prepend(w, &capture.types); p4t1.push(targetType); stu5 = TE { node: nid, types: p4t1 }; st.te = stu5;
         return st;

@@ -281,7 +281,12 @@ VALIDATIONS OPTTERMINATION STATEMENTS`, of which a call is checked against the
 name, bounds, return type, parameter names and signature: the elaborator writes
 the `TypeEntry NAME TYPE` list, the contracts, the termination and the body
 empty, and reads none of them (the record keeps them for the pinned seed until
-the next one). The companions map is written empty. A set is a `Names` list in ascending order; `OptNames` is a
+the next one). The companions map has, for each function
+whose contract has a `define`, the name of each proof variable and the data
+tokens of its type in turn, in the function's own parameters; the type is empty
+when the contract leaves it open. A variant of an enum is written there as the
+type `$variant::V` with its enum as the argument. An importer reads the types from
+here and does not read the contract again. A set is a `Names` list in ascending order; `OptNames` is a
 list of `NoName`/`SomeName`, and `NoType`/`SomeType TYPE` an optional type.
 Both readers refuse an entry of the wrong kind for its map and entries or set
 members out of order (Haskell in `InterfaceData`; names compare by code point,

@@ -216,7 +216,7 @@ In a receiver such as `impl Packet<N>` or `impl Packet<A::WIDTH>`, a size consta
 
 Disjoint receivers such as `Packet<3>` and `Packet<4>` still share the symbol `<Packet>::pick`. Until the compiler gives them distinct symbols, defining `pick` on both is rejected separately, even for identical bodies or receiverless functions. Use distinct method names or a single generic impl. This restriction does not apply to different trait inputs, such as `From<Int>` and `From<Bool>`.
 
-**Bounded functions and implementations.** Functions with bounds (`fn f<S: Sequence<Elem = Int>>`), implementations with bounds and functions of an impl with bounds of their own cross ordinary module and package interfaces by their signatures and bounds. Their signatures, bounds and bodies are checked before export, each body against its bounds alone (see Bounded types), and the body is lowered once, with its type parameters, in the unit of the module that defines it; an importer's call is checked against the signature and bounds alone. Each concrete copy is made from that lowered body in the linked program and validated normally, so the private types, helpers and nested functions with bounds it uses are found there by their canonical names, without adding those dependencies to the importing file's visible spellings. Caller-owned types may implement traits visible where the function is defined; a copy for one calls the caller's impl. Caller-only traits and helper functions are not dependencies. The checks of a bounded implementation's functions against their trait are made with each copy and keep the trait's contracts. Repeated imports, aliases and uses from separate modules name one canonical copy, which the program has once. Unbounded generic functions and structs continue to cross modules as signatures.
+**Bounded functions and implementations.** Functions with bounds (`fn f<S: Sequence<Elem = Int>>`), implementations with bounds and functions of an impl with bounds of their own cross ordinary module and package interfaces by their signatures and bounds. Their signatures, bounds and bodies are checked before export, each body against its bounds alone (see Bounded types), and the body is lowered once, with its type parameters, in the unit of the module that defines it; an importer's call is checked against the signature and bounds alone, and the types of the proof variables its contract exports cross with it. Each concrete copy is made from that lowered body in the linked program and validated normally, so the private types, helpers and nested functions with bounds it uses are found there by their canonical names, without adding those dependencies to the importing file's visible spellings. Caller-owned types may implement traits visible where the function is defined; a copy for one calls the caller's impl. Caller-only traits and helper functions are not dependencies. The checks of a bounded implementation's functions against their trait are made with each copy and keep the trait's contracts. Repeated imports, aliases and uses from separate modules name one canonical copy, which the program has once. Unbounded generic functions and structs continue to cross modules as signatures.
 
 **Standard package and prelude.** The standard library is the ordinary installed package `std` (`lib/std/`), which opts out of the prelude (`noPrelude = true;`) and imports its own modules explicitly. Its modules are importable by name from any package, standalone file, or stdin (`import std::core::types { List };`, `import std::map::HashMap;`, etc.), using the compiler installation's `std` root by default or `--std-root` when overridden. When a compilation unit's effective `noPrelude` is `false`, `elaborate::load` injects `import std::prelude;` bringing all `pub import` re-exports of `lib/std/prelude/prelude.tersus` into bare scope:
 - `std::core::types`: `List`, `Box`, `Option`, `Result`, `whole`, `eqToLtPlus1`, `eqToGtZero`
@@ -436,7 +436,7 @@ Type error: argument 1 of size: expected List<?>, got Int
 Type error: returned value: expected Int, got List<Int>
 ```
 
-A proof is a `Bool` expression and is checked the same way. The bodies of `axiom` and `proof` rules are not type checked (their parameters have no types), and a proof may name a proof variable exported by a called function's contract without the checker knowing its type.
+A proof is a `Bool` expression and is checked the same way. The bodies of `axiom` and `proof` rules are not type checked (their parameters have no types). A name a proof reads has to be a variable, a function or a proof variable: `affirm missing > 0;` is `Undefined variable: missing`.
 
 ## Structs
 
@@ -1932,6 +1932,20 @@ affirm s > 0;
 ```
 
 Proof variables are especially useful in function contracts, where they can be exported from input or output validation sections. A contract `define` may not collide with `return`, a function parameter, another non-function binding already in contract scope, or an earlier contract `define` of the same function. Contract `define` clauses are checked in clause order (earlier `affirm` and `rewrite` clauses are in scope; later clauses are not): callers must prove every input `define` well-defined (such as nonzero divisors for `/` and `%`, bounds, and callee preconditions), and providers must prove every output `define` well-defined on every normal return, even when no later `affirm` references that name.
+
+A proof variable has the type of its expression wherever a proof reads it, and is checked like any value: a `Down` given to `fn up(x: &Up)` is `argument 1 of up: expected Up, got Down`. One a call exports has the type its expression has in the callee's contract, with the callee's type and size parameters as the call gives them, whether the callee is generic, a method, called through a bound, defined later or imported. It is the type the check of the callee finds, whatever methods or constants the caller has of the same names. A callee that is defined later is read ahead of its check, and is refused there if an `impl` in between gives its contract another type (`mk is called before it is checked, and its contract has other types here`).
+
+The type has to follow from the contract: `define q = [];` alone leaves the element type open, and a caller cannot read `q`, but a later `affirm ints(q) = 0;` in the same contract settles it.
+
+A body has one table of proof variables. A `define`, or a call whose callee's contract defines the name, replaces the entry of that name, and an entry outlives the block it was written in; a variable of the program in scope hides it, and it hides a constant of its name from proofs. Calls in proofs and termination measures write nothing, and neither do calls of builtins and of function values. A function that the body assigns to is a value in all of the body, and so is one defined where a variable that is assigned to already has its name.
+
+When a name has entries of several types and the proof may read any of them, it is refused, and one of them needs another name. That is the case after a block that wrote it, after a call that is not the whole right side of its statement, and after a call of a function that the body has since assigned to. Assigning to a function after a proof relied on its call is refused too:
+
+```tersus
+if c { a = first(xs); } else { b = first(flags); };   // both contracts define h
+affirm h = h;
+// Type error: the proof variable h may be of type Int or Bool here: give one of them another name
+```
 
 ### `rewrite`
 

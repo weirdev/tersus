@@ -1,6 +1,14 @@
 import std::core::types { Option };
 
-import data::ast::ast { AstBody, AstBounds, AstNode, AstSignature, AstStatement, AstValue };
+import data::ast::ast {
+    AstBody,
+    AstBounds,
+    AstNode,
+    AstSignature,
+    AstStatement,
+    AstValidation,
+    AstValue
+};
 import data::codec::codec {
     catStrS,
     catSStr,
@@ -15,6 +23,7 @@ import data::prof::prof { profIsEnabled };
 import elaborate::asyncfn { attrsHaveAsync, isAsyncDecl, preRegisterAsyncFnWith };
 import elaborate::calls {
     assignVar,
+    bindFunction,
     bindIn,
     bindInner,
     bodyFunction,
@@ -81,7 +90,9 @@ pub import elaborate::checkfn {
     refResultFrom,
     resolveTermination,
     validationsUseLifetimeOutlives,
-    validationsUseLiveRef
+    validationsUseLiveRef,
+    checkLoopInvariant,
+    checkValidation
 };
 import elaborate::checkfn {
     checkAssignDeref,
@@ -129,6 +140,18 @@ import elaborate::patterns {
     stmtStructurallyExits
 };
 import elaborate::proofs { rewriteOldStatements, synthesizeGhostReturnEnsures };
+import elaborate::proofvars {
+    checkCallTargets,
+    contractTexts,
+    defineProofVar,
+    enterProofBlock,
+    keepContractTypes,
+    leaveProofBlock,
+    noteDefinition,
+    noteFunctionContract,
+    openProofVars,
+    settleStatement
+};
 import elaborate::records {
     isVar,
     listItems,
@@ -246,6 +269,7 @@ import elaborate::traits {
 
 // Statements: each gives back the statement it stands for (st.nid) and the types of its code (st.te.types)
 fn checkStatements(st: St, top: Bool, stmts: &List<Int>) -> St ~ {
+    if !top { dIn = enterProofBlock(&mut st); };
     outerPendingDrops = if top { clone(st.pendingDrops) } else { HashSet::new() };
     if top {
         for s0 in stmts {
@@ -322,7 +346,7 @@ fn checkStatements(st: St, top: Bool, stmts: &List<Int>) -> St ~ {
             return typeError(st, gRes.err);
         };
     };
-    if top { st.pendingDrops = outerPendingDrops; };
+    if top { st.pendingDrops = outerPendingDrops; } else { dOut = leaveProofBlock(&mut st); };
     dP4v1 = emitStatements(&mut st, &out);
     p9v2 = TE { node: st.nid, types: types }; st.te = p9v2;
     return st;
@@ -660,10 +684,10 @@ fn checkStatement(st: St, top: Bool, s: Int) -> St ~ {
     stmt = stmtOf(st, s);
     match stmt {
         AstStatement::Assign { n: n, e: e } => {
-            return checkStatementAssign(st, top, n, e);
+            return settleStatement(checkStatementAssign(st, top, n, e));
         },
         AstStatement::Let { n: n, e: e } => {
-            return checkStatementLet(st, n, e);
+            return settleStatement(checkStatementLet(st, n, e));
         },
         AstStatement::Return { e: e } => {
             if st.inLocalOpen { return typeErrorStr(st, "return is not allowed inside a local(...) invariant block"); };
@@ -1099,9 +1123,7 @@ fn checkStatementWhile(st: St, e: Int, vs: Int, t: Int, xs: Int) -> St ~ {
     if validationsUseLiveRef(&st, vs) {
         return typeErrorStr(st, "affirm live(...) is only allowed as a statement in a function body, not in loop invariants");
     };
-    st = pushScope(st);
-    st = checkValidations(st, vs);
-    st = popScope(st);
+    st = checkLoopInvariant(st, vs);
     if st.status != 0 { st.lifetimeOutlives = savedWhLtOut; st.typeOutlives = savedWhTyOut; return st; };
     invNode = st.nid;
     st = resolveTermination(st, t);
@@ -1512,11 +1534,12 @@ fn checkFunctionWith(st: St, top: Bool, name: String, n: Int, v: Int, fs: FnSig,
     extFnT = fnT;
     if isAsync { extFnT = HashMap::lookup(&st.fns, &name, fnT); };
     if top { st.fns.insert(clone(name), extFnT); };
-    st = assignVar(st, &name, extFnT);
+    st = bindFunction(st, top, &name, extFnT);
     if st.status != 0 { return st; };
     // (a function nested in a body checked against its bounds is checked as any function is: those bounds are not its)
     outerDefChecking = st.defChecking;
     st.defChecking = false;
+    dNote = noteFunctionContract(&mut st, top, &name, &fs, value.ins, value.outs);
     st = checkFunction(st, &name, clone(fs), value.ins, value.outs, value.term, value.stmts);
     if st.status != 0 { return st; };
     st.defChecking = outerDefChecking;
@@ -1549,9 +1572,42 @@ fn checkFunctionWith(st: St, top: Bool, name: String, n: Int, v: Int, fs: FnSig,
     };
     dEm9 = emitIn(&mut st, AstNode::Body { value: AstBody::NativeFunct { sig: sigNode, term: nth(&parts, 2), stmts: nth(&parts, 3) } });
     ndEm9 = AstNode::Value { value: AstValue::VFunct { ps: value.ps, ins: nth(&parts, 0), outs: nth(&parts, 1), body: st.nid, exports: value.exports } }; dEm9 = emitIn(&mut st, ndEm9);
-    pr4a45 = st.nid; dP4v46 = emitVal(&mut st, pr4a45);
+    pr4a45 = st.nid; dDef = noteDefinition(&mut st, &name, pr4a45); dP4v46 = emitVal(&mut st, pr4a45);
     ndEm9 = AstNode::Statement { value: AstStatement::Assign { n: n, e: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
     p9v24 = TE { node: st.nid, types: bodyTypes }; st.te = p9v24; st.sigNode = sigNode; st.fnSig = fs;
+    return st;
+};
+
+// The types of what a contract defines, and nothing else of the function (contractTypes): a definition the checker cannot
+// type here has none, and the rest of the contract is read for what it says of the types
+fn checkContractDefines(st: St, name: &String, params: &List<String>, ptys: &List<Int>, rty: Int, ins: Int, outs: Int) -> St ~ {
+    st.ignoreRegions = true;
+    st = checkClauseDefines(st, ins);
+    st = bindOldParams(st, params, ptys);
+    st = bindInner(st, String::fromStr("return"), rty);
+    st = rewriteOldStatements(st, outs);
+    if st.status != 0 { return st; };
+    st = checkClauseDefines(st, st.nid);
+    return contractTexts(st, name, ins, outs, false);
+};
+fn checkClauseDefines(st: St, clauses: Int) -> St ~ {
+    for c in listItems(&st.nodes, clauses) {
+        scopes = clone(st.scopes);
+        indexNames = clone(st.packIndexNames);
+        indexTypes = clone(st.packIndexTypes);
+        st = checkValidation(st, c);
+        if st.status != 0 {
+            st.status = 0;
+            st.msg = String::new();
+            st.inGhost = false;
+            st.scopes = scopes; st.packIndexNames = indexNames; st.packIndexTypes = indexTypes;
+            clause = nodeIn(&st.nodes, c);
+            if clause is AstNode::Validation && (clause as AstNode::Validation).value is AstValidation::AssignProofVar {
+                name = nameText(&st.nodes, ((clause as AstNode::Validation).value as AstValidation::AssignProofVar).n);
+                d = defineProofVar(&mut st, &name, 0 - 1);
+            };
+        };
+    };
     return st;
 };
 
@@ -1562,6 +1618,7 @@ fn checkFunctionBody(
     realSizes: &List<String>, types: &List<String>, writes: &List<String>,
     paramScope: Scopes, ins: Int, outs: Int, term: Int, body: Int
 ) -> St ~ {
+    if st.defState.contracts.typing { return checkContractDefines(st, name, params, ptys, rty, ins, outs); };
     if validationsUseLifetimeOutlives(&st.nodes, outs) {
         return typeErrorStr(st, "outlives assertions in function postconditions (ensures) are not supported; use requires or body affirm");
     };
@@ -1586,11 +1643,15 @@ fn checkFunctionBody(
     termNode = st.nid;
     savedOutsLtOut = clone(st.lifetimeOutlives);
     savedOutsTyOut = clone(st.typeOutlives);
+    entryProofs = clone(st.contractParams.proofs);
     st = bindOldParams(st, params, ptys);
     st = bindInner(st, String::fromStr("return"), rty);
     st = rewriteOldStatements(st, outs);
     outsOld = st.nid;
     st = checkValidations(st, outsOld);
+    if size(&st.contractParams.proofs.vars) > 0 { st = keepContractTypes(st, name, ins, outs); };
+    // (the body has what the input contract defines, not what the output contract does)
+    st.contractParams.proofs = entryProofs;
     st.lifetimeOutlives = savedOutsLtOut;
     st.typeOutlives = savedOutsTyOut;
     if st.status != 0 { return st; };
@@ -1612,6 +1673,8 @@ fn checkFunctionBody(
     st = drainPendingOutlives(st);
     if st.status != 0 { return st; };
     checkedBodyStmts = listItems(&st.nodes, bodyTE.node);
+    st = checkCallTargets(st, &checkedBodyStmts);
+    if st.status != 0 { return st; };
     needLtFacts = validationsUseLifetimeOutlives(&st.nodes, ins) || stmtsUseLifetimeRebind(&st.nodes, &checkedBodyStmts);
     let entryLtFactStmts: List<Int> = [];
     if needLtFacts {
@@ -1862,8 +1925,9 @@ fn checkFunction(st: St, name: &String, fs: FnSig, ins: Int, outs: Int, term: In
     st.ret = rty;
     stu55 = clone(paramScope);
     outerScopes = mem::replace(&mut st.scopes, stu55);
+    outerProofs = openProofVars(&mut st);
     st = checkFunctionBody(st, name, isTopFn, bodyStart, &params, &ptys, rty, &realSizes, &types, &writes, paramScope, ins, outs, term, body);
-    st.sizeScope = outerSizes; st.typeScope = outerTypes; st.regionScope = outerRegions; st.lifetimeScope = outerFnLtScope; st.paramLifetimes = outerParamLifetimes; st.lifetimeOutlives = outerFnLtOut; st.typeOutlives = outerFnTyOut; st.pendingLtOutlives = outerPendingLt; st.pendingTyOutlives = outerPendingTy; st.currentRegion = outerRegion; st.activeLocals = outerActive; st.withTargets = outerWithTargets; st.withLocals = outerWithLocals; st.escapedLocals = outerEscaped; st.current = outerCurrent; st.ret = outerRet; st.scopes = outerScopes; st.contractParams.old = outerOldParams; st.readOnly = outerReadOnly; st.mutParams = outerMut; st.contractParams.mutHolders = outerMutHolders; st.writes = outerWrites; st.aliasNames = outerAliasNames; st.aliasPlaces = outerAliasPlaces; st.resultFrom = outerResultFrom; st.params = outerParams; st.originNames = outerOriginNames; st.originRoots = outerOriginRoots; st.pack = outerPack; st.packType = outerPackType; st.packLent = outerPackLent; st.packTuples = outerPackTuples; st.packIndexNames = outerPackIndexNames; st.packIndexTypes = outerPackIndexTypes; st.packElements = outerPackElements; st.packElementTexts = outerPackElementTexts;
+    st.sizeScope = outerSizes; st.typeScope = outerTypes; st.regionScope = outerRegions; st.lifetimeScope = outerFnLtScope; st.paramLifetimes = outerParamLifetimes; st.lifetimeOutlives = outerFnLtOut; st.typeOutlives = outerFnTyOut; st.pendingLtOutlives = outerPendingLt; st.pendingTyOutlives = outerPendingTy; st.currentRegion = outerRegion; st.activeLocals = outerActive; st.withTargets = outerWithTargets; st.withLocals = outerWithLocals; st.escapedLocals = outerEscaped; st.current = outerCurrent; st.ret = outerRet; st.scopes = outerScopes; st.contractParams.proofs = outerProofs; st.contractParams.old = outerOldParams; st.readOnly = outerReadOnly; st.mutParams = outerMut; st.contractParams.mutHolders = outerMutHolders; st.writes = outerWrites; st.aliasNames = outerAliasNames; st.aliasPlaces = outerAliasPlaces; st.resultFrom = outerResultFrom; st.params = outerParams; st.originNames = outerOriginNames; st.originRoots = outerOriginRoots; st.pack = outerPack; st.packType = outerPackType; st.packLent = outerPackLent; st.packTuples = outerPackTuples; st.packIndexNames = outerPackIndexNames; st.packIndexTypes = outerPackIndexTypes; st.packElements = outerPackElements; st.packElementTexts = outerPackElementTexts;
     if st.status = 0 { st.names = from; };
     return st;
 };
@@ -1906,9 +1970,7 @@ fn checkStatementPackLoop(st: St, i: Int, a: Int, p: Int, lo: Int, hi: Int, take
     if validationsUseLiveRef(&st, inv) {
         return typeErrorStr(st, "affirm live(...) is only allowed as a statement in a function body, not in loop invariants");
     };
-    st = pushScope(st);
-    st = checkValidations(st, inv);
-    st = popScope(st);
+    st = checkLoopInvariant(st, inv);
     if st.status != 0 { st.lifetimeOutlives = savedPackLtOut; st.typeOutlives = savedPackTyOut; return st; };
     invNode = st.nid;
     outerReadOnly = clone(st.readOnly);

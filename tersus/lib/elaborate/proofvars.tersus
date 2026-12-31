@@ -1,0 +1,715 @@
+import std::core::types { Option };
+
+import data::ast::ast {
+    AstEntry,
+    AstExpression,
+    AstNode,
+    AstStatement,
+    AstValidation,
+    AstValidations,
+    AstValue
+};
+import data::codec::codec { catSStr, catStrS, catStrings, tokenize, typeAt };
+import data::meta::meta { stripLocalPrefix };
+
+import elaborate::builtins { substitute };
+import elaborate::calls { bodyFunction, scopeIndex };
+import elaborate::check { checkFunction, fnSigOf };
+import elaborate::checkdecls { stmtOf };
+import elaborate::core { baseNameOf, ctorInfoRef, ensureInstance, replaceVariantOwner };
+import elaborate::lower { scanAssignments };
+import elaborate::out { typeTokenText };
+import elaborate::records { exprOf, fromCodec, listItems, nameText, namesText, nodeIn, nodeRef };
+import elaborate::state {
+    ContractRecord,
+    ContractType,
+    FnSig,
+    NameBinding,
+    ProofVar,
+    ProofVars,
+    St,
+    TyKind,
+    addTyIn,
+    cat3S,
+    copyState,
+    defaultRegions,
+    emptyProofVars,
+    indexIn,
+    instanceName,
+    namedTyIn,
+    normalizeTy,
+    nth,
+    oneScope,
+    render,
+    rSystemIn,
+    resolve,
+    sameTyModuloRegions,
+    tyAt,
+    typeError,
+    typeErrorSStr,
+    withTy,
+    zonk
+};
+import elaborate::traitimpls { checkDefinition };
+
+// The proof variables of the function being checked, as the contract encoder keeps them (`BuildState.exports`): one table
+// for the whole body, which a `define` and every call whose callee's contract has a `define` write to by name. The encoder
+// reads the last write that dominates a proof and refuses any other, so what a proof may read here are the writes no later
+// one is sure to have replaced. A variable of the program in scope hides them. A write is typed when a proof reads it.
+
+// The names a contract section defines
+fn clauseDefines(nodes: &List<AstNode>, clauses: Int, out: &mut List<String>) -> Int writes(out) ~ {
+    at = clauses;
+    while at >= 0 ~ {
+        next = 0 - 1;
+        cell = nodeRef(nodes, at);
+        if cell is Option::Some {
+            cn = (cell as Option::Some).value;
+            if *cn is AstNode::Validations && ((*cn) as AstNode::Validations).value is AstValidations::Cons {
+                cons = ((*cn) as AstNode::Validations).value as AstValidations::Cons;
+                next = cons.tail;
+                clause = nodeRef(nodes, cons.head);
+                if clause is Option::Some {
+                    vn = (clause as Option::Some).value;
+                    if *vn is AstNode::Validation && ((*vn) as AstNode::Validation).value is AstValidation::AssignProofVar {
+                        name = nameText(nodes, (((*vn) as AstNode::Validation).value as AstValidation::AssignProofVar).n);
+                        if indexIn(out, &name) < 0 { (*out).push(name); };
+                    };
+                };
+            };
+        };
+        at = next;
+    };
+    return 0;
+};
+fn contractDefines(nodes: &List<AstNode>, ins: Int, outs: Int) -> List<String> ~ {
+    let names: List<String> = [];
+    d0 = clauseDefines(nodes, ins, &mut names);
+    d1 = clauseDefines(nodes, outs, &mut names);
+    return names;
+};
+
+// Every name a contract of the unit or of a module it reads defines. A call of a function whose contract is not known
+// may write any of them.
+fn collectContractDefines(st: &mut St) -> Int writes(st) ~ {
+    let names: List<String> = [];
+    for i in 0..size(&st.nodes) {
+        nr = nodeRef(&st.nodes, i);
+        if nr is Option::Some {
+            n = (nr as Option::Some).value;
+            if *n is AstNode::Value && ((*n) as AstNode::Value).value is AstValue::VFunct {
+                d0 = clauseDefines(&st.nodes, (((*n) as AstNode::Value).value as AstValue::VFunct).ins, &mut names);
+                d1 = clauseDefines(&st.nodes, (((*n) as AstNode::Value).value as AstValue::VFunct).outs, &mut names);
+            } else if *n is AstNode::TraitFn {
+                d2 = clauseDefines(&st.nodes, ((*n) as AstNode::TraitFn).value.ins, &mut names);
+                d3 = clauseDefines(&st.nodes, ((*n) as AstNode::TraitFn).value.outs, &mut names);
+            };
+        };
+    };
+    for c in &st.defState.contracts.types { if indexIn(&names, &c.proofVar) < 0 { names.push(clone(c.proofVar)); }; };
+    for ti in 0..st.templates.size() {
+        if ti < st.templates.size() {
+            te = st.templates.entryRef(ti);
+            tm = &(*te).value;
+            d4 = clauseDefines(&st.nodes, (*tm).ins, &mut names);
+            d5 = clauseDefines(&st.nodes, (*tm).outs, &mut names);
+        };
+    };
+    if size(&names) > 0 {
+        for fi in 0..st.fns.size() {
+            if fi < st.fns.size() {
+                fe = st.fns.entryRef(fi);
+                d6 = st.defState.contracts.known.insertBorrowed(&(*fe).key);
+            };
+        };
+    };
+    st.defState.contracts.names = names;
+    return 0;
+};
+
+fn recordIndex(records: &List<ContractRecord>, name: &String) -> Int ~ {
+    for i in 0..size(records) { if i < size(records) && get(records, i).name = *name { return i; }; };
+    return 0 - 1;
+};
+fn putRecord(records: &mut List<ContractRecord>, record: ContractRecord) -> Int writes(records) ~ {
+    at = recordIndex(records, &record.name);
+    if at >= 0 && at < size(records) { (*records).set(at, record); } else { (*records).push(record); };
+    return 0;
+};
+
+// The contract of a function the checker calls by name, kept when it defines something
+fn noteContract(st: &mut St, name: &String, ps: Int, sig: Int, ins: Int, outs: Int) -> Int writes(st) ~ {
+    defines = contractDefines(&st.nodes, ins, outs);
+    if size(&defines) > 0 {
+        fs = fnSigOf(st, ps, sig);
+        return putRecord(&mut st.defState.contracts.records, ContractRecord { name: clone(*name), fs: fs, ins: ins, outs: outs, defines: defines, at: 0 - 1, def: 0 - 1, held: false, relied: false, skipped: false });
+    };
+    return noteNoContract(st, name);
+};
+fn noteNoContract(st: &mut St, name: &String) -> Int writes(st) ~ {
+    if size(&st.defState.contracts.names) > 0 {
+        d = st.defState.contracts.known.insertBorrowed(name);
+        at = recordIndex(&st.defState.contracts.records, name);
+        if at >= 0 && at < size(&st.defState.contracts.records) {
+            none = clone(get(&st.defState.contracts.records, at));
+            none.defines = [];
+            st.defState.contracts.records.set(at, none);
+        };
+    };
+    return 0;
+};
+fn noteFunctionContract(st: &mut St, top: Bool, name: &String, fs: &FnSig, ins: Int, outs: Int) -> Int writes(st) ~ {
+    if size(&st.defState.contracts.names) = 0 { return 0; };
+    defines = contractDefines(&st.nodes, ins, outs);
+    if size(&defines) = 0 { return if top { noteNoContract(st, name) } else { 0 }; };
+    at = scopeIndex(st, name);
+    held = bindingAt(st, at).id = 0 - 2;
+    record = ContractRecord { name: clone(*name), fs: clone(*fs), ins: ins, outs: outs, defines: defines, at: at, def: 0 - 1, held: held, relied: false, skipped: false };
+    if top { d = putRecord(&mut st.defState.contracts.records, clone(record)); };
+    st.contractParams.proofs.functions.push(record);
+    return 0;
+};
+fn noteDefinition(st: &mut St, name: &String, def: Int) -> Int writes(st) ~ {
+    for i in 0..size(&st.contractParams.proofs.functions) {
+        if i < size(&st.contractParams.proofs.functions) && get(&st.contractParams.proofs.functions, i).name = *name && get(&st.contractParams.proofs.functions, i).def < 0 {
+            r = clone(get(&st.contractParams.proofs.functions, i));
+            r.def = def;
+            st.contractParams.proofs.functions.set(i, r);
+        };
+    };
+    return 0;
+};
+fn bindingAt(st: &St, at: Int) -> NameBinding ~ {
+    for b in &st.contractParams.proofs.bound { if b.at = at { return b; }; };
+    return NameBinding { at: at, id: 0 - 1, assigned: false, depth: 0 };
+};
+fn putBinding(st: &mut St, binding: NameBinding) -> Int writes(st) ~ {
+    for i in 0..size(&st.contractParams.proofs.bound) {
+        if i < size(&st.contractParams.proofs.bound) && get(&st.contractParams.proofs.bound, i).at = binding.at { st.contractParams.proofs.bound.set(i, binding); return 0; };
+    };
+    if binding.id != 0 - 1 { st.contractParams.proofs.bound.push(binding); };
+    return 0;
+};
+fn numbered(st: &mut St, binding: NameBinding, at: Int) -> NameBinding writes(st) ~ {
+    depth = st.contractParams.proofs.depth;
+    if binding.id != 0 - 1 { return NameBinding { at: at, id: binding.id, assigned: binding.assigned, depth: if at = binding.at { binding.depth } else { depth } }; };
+    st.contractParams.proofs.ids = st.contractParams.proofs.ids +| 1;
+    return NameBinding { at: at, id: st.contractParams.proofs.ids, assigned: false, depth: depth };
+};
+// A name bound anew at a place of the scopes is no longer what was there
+fn rebindName(st: &mut St, name: &String, at: Int) -> Int writes(st) ~ {
+    for i in 0..size(&st.contractParams.proofs.functions) {
+        if i < size(&st.contractParams.proofs.functions) && get(&st.contractParams.proofs.functions, i).at = at && get(&st.contractParams.proofs.functions, i).name = *name {
+            r = clone(get(&st.contractParams.proofs.functions, i));
+            r.at = 0 - 1;
+            st.contractParams.proofs.functions.set(i, r);
+        };
+    };
+    return putBinding(st, NameBinding { at: at, id: 0 - 1, assigned: false, depth: 0 });
+};
+fn assignName(st: &mut St, at: Int) -> Int writes(st) ~ {
+    if size(&st.defState.contracts.names) = 0 { return 0; };
+    outer = bindingAt(st, at);
+    binding = numbered(st, outer, at);
+    d = putBinding(st, binding);
+    for i in 0..size(&st.contractParams.proofs.bound) {
+        if i < size(&st.contractParams.proofs.bound) {
+            b = get(&st.contractParams.proofs.bound, i);
+            if b.id = binding.id { st.contractParams.proofs.bound.set(i, NameBinding { at: b.at, id: b.id, assigned: true, depth: b.depth }); };
+        };
+    };
+    return 0;
+};
+// A function takes the name at a place. outer: what the name was. top: the function is one of the unit, where a variable that has
+// the name keeps it
+fn defineName(st: &mut St, outer: NameBinding, top: Bool, at: Int) -> Int writes(st) ~ {
+    if size(&st.defState.contracts.names) = 0 { return 0; };
+    if top && outer.id = 0 - 1 { return putBinding(st, NameBinding { at: at, id: 0 - 2, assigned: true, depth: 0 }); };
+    binding = numbered(st, outer, at);
+    return putBinding(st, binding);
+};
+// The lowering says which calls are of a function and which of a variable with its name (scanAssignments), once the whole body is
+// there. A proof that was read the other way is refused
+fn checkCallTargets(st: St, stmts: &List<Int>) -> St ~ {
+    if size(&st.contractParams.proofs.functions) = 0 { return st; };
+    scan = scanAssignments(&st.nodes, stmts);
+    for r in &st.contractParams.proofs.functions {
+        id = HashMap::lookup(&scan.definitions, &r.def, r.def);
+        value = r.held || (size(&r.fs.sizes) = 0 && scan.writes.contains(id));
+        if (value && r.relied) || (!value && r.skipped) {
+            name = stripLocalPrefix(&r.name);
+            return typeErrorSStr(st, name, " is a function that this body also assigns to, so what a call of it defines is not known: give one of them another name");
+        };
+    };
+    return st;
+};
+
+// The function a name a call has is: a place in `functions`, -1 for one of the unit or of a module, or -2 for a builtin or a
+// function value, whose call says nothing of a contract
+fn callTarget(st: &St, callee: &String) -> Int ~ {
+    at = scopeIndex(st, callee);
+    if at < 0 { return if st.stdNames.contains(callee) && !st.fns.contains(callee) && !st.templates.contains(callee) { 0 - 2 } else { 0 - 1 }; };
+    seen = false;
+    for i in 0..size(&st.contractParams.proofs.functions) {
+        if i < size(&st.contractParams.proofs.functions) && get(&st.contractParams.proofs.functions, i).name = *callee {
+            if get(&st.contractParams.proofs.functions, i).at = at { return i; };
+            seen = true;
+        };
+    };
+    return if seen || size(&st.current.bytes) > 0 || bodyFunction(st, callee) { 0 - 2 } else { 0 - 1 };
+};
+
+// The function whose contract a call of `callee` has: the trait's for a function a bound gives, the template for a copy
+fn contractOwner(st: &St, callee: &String) -> String ~ {
+    if st.templates.contains(callee) || recordIndex(&st.defState.contracts.records, callee) >= 0 { return clone(*callee); };
+    bi = st.defState.boundCalls.lookupIndex(callee);
+    if bi >= 0 { return clone((*st.defState.boundCalls.valueRefAt(bi)).stubName); };
+    ri = st.references.lookupIndex(callee);
+    if ri >= 0 {
+        at = *st.references.valueRefAt(ri);
+        if at >= 0 && at < size(&st.referenceList) { return clone(get(&st.referenceList, at).f); };
+    };
+    return clone(*callee);
+};
+fn calleeDefines(st: &St, callee: &String, target: Int) -> List<String> ~ {
+    if target < 0 - 1 { return []; };
+    if target >= 0 && target < size(&st.contractParams.proofs.functions) { return clone(get(&st.contractParams.proofs.functions, target).defines); };
+    owner = contractOwner(st, callee);
+    ri = recordIndex(&st.defState.contracts.records, &owner);
+    if ri >= 0 && ri < size(&st.defState.contracts.records) { return clone(get(&st.defState.contracts.records, ri).defines); };
+    let names: List<String> = [];
+    for c in &st.defState.contracts.types { if c.owner = owner && c.ins < 0 && c.outs < 0 { names.push(clone(c.proofVar)); }; };
+    ti = st.templates.lookupIndex(&owner);
+    if size(&names) > 0 { return names; };
+    if ti >= 0 {
+        tm = st.templates.valueRefAt(ti);
+        return contractDefines(&st.nodes, (*tm).ins, (*tm).outs);
+    };
+    if st.defState.contracts.known.contains(&owner) { return []; };
+    return clone(st.defState.contracts.names);
+};
+
+fn unlinkedProofVar(name: String, node: Int, callee: String, target: Int) -> ProofVar ~ {
+    return ProofVar { name: name, ty: 0 - 1, node: node, callee: callee, target: target, linked: false, sizeNames: [], sizes: [], typeNames: [], types: [], hiddenAt: 0 - 1, hiddenBy: 0 - 1 };
+};
+
+// A call the body makes, as it is written: what its callee's contract defines may be read from here on, once linkCall says
+// what the callee's parameters are at the call
+fn noteCall(st: &mut St, funct: Int, node: Int) -> Int writes(st) ~ {
+    if st.inGhost || st.contractParams.proofs.quiet { return 0; };
+    fex = exprOf(st, funct);
+    if !(fex is AstExpression::Var) { return 0; };
+    callee = nameText(&st.nodes, (fex as AstExpression::Var).n);
+    target = callTarget(st, &callee);
+    if target >= 0 && target < size(&st.contractParams.proofs.functions) {
+        r = clone(get(&st.contractParams.proofs.functions, target));
+        if bindingAt(st, r.at).assigned {
+            r.skipped = true;
+            st.contractParams.proofs.functions.set(target, r);
+            return 0;
+        };
+    };
+    for q in calleeDefines(st, &callee, target) { st.contractParams.proofs.vars.push(unlinkedProofVar(clone(q), node, clone(callee), target)); };
+    return 0;
+};
+fn linkCall(st: &mut St, callee: &String, sizeNames: &List<String>, sizes: &List<Int>, typeNames: &List<String>, types: &List<Int>, node: Int) -> Int writes(st) ~ {
+    for i in 0..size(&st.contractParams.proofs.vars) {
+        if i < size(&st.contractParams.proofs.vars) && get(&st.contractParams.proofs.vars, i).node = node {
+            v = clone(get(&st.contractParams.proofs.vars, i));
+            v.callee = clone(*callee);
+            v.sizeNames = clone(*sizeNames);
+            v.sizes = clone(*sizes);
+            v.typeNames = clone(*typeNames);
+            v.types = clone(*types);
+            v.linked = true;
+            st.contractParams.proofs.vars.set(i, v);
+        };
+    };
+    return 0;
+};
+
+// A record that takes the place of a call's
+fn moveCall(st: &mut St, from: Int, to: Int) -> Int writes(st) ~ {
+    for i in 0..size(&st.contractParams.proofs.vars) {
+        if i < size(&st.contractParams.proofs.vars) && get(&st.contractParams.proofs.vars, i).node = from && from >= 0 {
+            v = clone(get(&st.contractParams.proofs.vars, i));
+            v.node = to;
+            st.contractParams.proofs.vars.set(i, v);
+        };
+    };
+    return 0;
+};
+
+// The entries of a name before the last hold no more in the block it is written in, and hold again after the block: the
+// block may not have run. keep: the call that writes it, or -2 for a `define`
+fn hideOlder(st: &mut St, name: &String, keep: Int) -> Int writes(st) ~ {
+    depth = st.contractParams.proofs.depth;
+    for i in 0..size(&st.contractParams.proofs.vars) {
+        if i < size(&st.contractParams.proofs.vars) {
+            old = &get(st.contractParams.proofs.vars, i);
+            if (*old).name = *name && (*old).node != keep && (*old).hiddenAt < 0 {
+                v = clone(*old);
+                v.hiddenAt = depth;
+                v.hiddenBy = keep;
+                st.contractParams.proofs.vars.set(i, v);
+            };
+        };
+    };
+    return 0;
+};
+fn defineProofVar(st: &mut St, name: &String, ty: Int) -> Int writes(st) ~ {
+    d = hideOlder(st, name, 0 - 2);
+    v = unlinkedProofVar(clone(*name), 0 - 1, String::new(), 0 - 1);
+    v.ty = ty;
+    st.contractParams.proofs.vars.push(v);
+    return 0;
+};
+
+// A statement that is only a call always makes it, and makes it last. A call inside an expression may be in a branch, as is the
+// one a pattern is matched against
+fn settleStatement(st: St) -> St ~ {
+    if st.status != 0 || size(&st.contractParams.proofs.vars) = 0 { return st; };
+    stmt = stmtOf(&st, st.te.node);
+    node = if stmt is AstStatement::Assign { (stmt as AstStatement::Assign).e } else if stmt is AstStatement::Let { (stmt as AstStatement::Let).e } else { 0 - 1 };
+    inside = true;
+    while inside ~ {
+        ex = exprOf(&st, node);
+        if ex is AstExpression::BlockExpr { node = (ex as AstExpression::BlockExpr).e; }
+        else if ex is AstExpression::Ascribed { node = (ex as AstExpression::Ascribed).e; }
+        else { inside = false; };
+    };
+    let names: List<String> = [];
+    for v in &st.contractParams.proofs.vars { if v.node = node && node >= 0 { names.push(clone(v.name)); }; };
+    for name in &names { d = hideOlder(&mut st, &name, node); };
+    return st;
+};
+fn enterProofBlock(st: &mut St) -> Int writes(st) ~ {
+    st.contractParams.proofs.depth = st.contractParams.proofs.depth +| 1;
+    return 0;
+};
+fn leaveProofBlock(st: &mut St) -> Int writes(st) ~ {
+    depth = st.contractParams.proofs.depth -| 1;
+    st.contractParams.proofs.depth = depth;
+    for i in 0..size(&st.contractParams.proofs.bound) {
+        if i < size(&st.contractParams.proofs.bound) {
+            b = get(&st.contractParams.proofs.bound, i);
+            if b.depth > depth { st.contractParams.proofs.bound.set(i, NameBinding { at: b.at, id: 0 - 1, assigned: false, depth: 0 }); };
+        };
+    };
+    for i in 0..size(&st.contractParams.proofs.vars) {
+        if i < size(&st.contractParams.proofs.vars) && get(&st.contractParams.proofs.vars, i).hiddenAt > depth {
+            v = clone(get(&st.contractParams.proofs.vars, i));
+            v.hiddenAt = 0 - 1;
+            st.contractParams.proofs.vars.set(i, v);
+        };
+    };
+    return 0;
+};
+
+// The proof variables of a function (or of a contract that is not a function's) are its own
+fn openProofVars(st: &mut St) -> ProofVars writes(st) ~ { return mem::replace(&mut st.contractParams.proofs, emptyProofVars()); };
+
+fn hasProofVar(st: &St, name: &String) -> Bool ~ {
+    for v in &st.contractParams.proofs.vars { if v.name = *name { return true; }; };
+    return false;
+};
+
+// The type of the proof variable a name is, and whether it is one. Every entry the name may be here has to have the one type.
+fn proofVarType(st: St, name: &String) -> (St, Bool) ~ {
+    found = 0 - 1;
+    for i in 0..size(&st.contractParams.proofs.vars) {
+        if entryIs(&st, i, name, false) {
+            st = entryType(st, i);
+            if st.status != 0 { return (st, true); };
+            if st.ty < 0 {
+                callee = if i < size(&st.contractParams.proofs.vars) { clone(get(&st.contractParams.proofs.vars, i).callee) } else { String::new() };
+                return (typeError(st, cat3S(catStrS("the type of the proof variable ", name), ", which the contract of ", catSStr(callee, " defines, is not known here"))), true);
+            };
+            if found < 0 { found = st.ty; } else if !sameTyModuloRegions(&st, found, st.ty) { return (mixedTypes(st, name, found, st.ty), true); };
+        };
+    };
+    if found < 0 { return (st, false); };
+    // (a call hides the entries before it only if it is of the function its name was bound to, and not of a value assigned to it)
+    for i in 0..size(&st.contractParams.proofs.vars) {
+        if entryIs(&st, i, name, true) && i < size(&st.contractParams.proofs.vars) {
+            hidden = get(&st.contractParams.proofs.vars, i).ty;
+            if hidden < 0 || !sameTyModuloRegions(&st, found, hidden) { d = relyOnCalls(&mut st, name); };
+        };
+    };
+    if st.fns.contains(name) || st.templates.contains(name) { return (typeError(st, catSStr(name, " is both a proof variable and a function here: give one of them another name")), true); };
+    return (withTy(st, found), true);
+};
+// Whether an entry is of a name and a proof may read it here, or a call hides it
+fn entryIs(st: &St, i: Int, name: &String, hidden: Bool) -> Bool ~ {
+    if i < 0 || i >= size(&st.contractParams.proofs.vars) { return false; };
+    v = &get(st.contractParams.proofs.vars, i);
+    return (*v).name = *name && (if hidden { (*v).hiddenAt >= 0 && (*v).hiddenBy >= 0 } else { (*v).hiddenAt < 0 });
+};
+fn mixedTypes(st: St, name: &String, a: Int, b: Int) -> St ~ {
+    dz0 = zonk(&mut st, a);
+    shown = render(&st, st.ty);
+    dz1 = zonk(&mut st, b);
+    return typeError(st, cat3S(catStrS("the proof variable ", name), " may be of type ", catStrings(catSStr(shown, " or "), catSStr(render(&st, st.ty), " here: give one of them another name"))));
+};
+// A proof is read as if the calls that write what a name is here are of the functions of their names (checkCallTargets)
+fn relyOnCalls(st: &mut St, name: &String) -> Int writes(st) ~ {
+    for i in 0..size(&st.contractParams.proofs.vars) {
+        if entryIs(st, i, name, false) && i < size(&st.contractParams.proofs.vars) {
+            t = get(&st.contractParams.proofs.vars, i).target;
+            if t >= 0 && t < size(&st.contractParams.proofs.functions) {
+                r = clone(get(&st.contractParams.proofs.functions, t));
+                r.relied = true;
+                st.contractParams.proofs.functions.set(t, r);
+            };
+        };
+    };
+    return 0;
+};
+// The type of an entry (st.ty), or -1
+fn entryType(st: St, i: Int) -> St ~ {
+    if i < 0 || i >= size(&st.contractParams.proofs.vars) { return withTy(st, 0 - 1); };
+    v = clone(get(&st.contractParams.proofs.vars, i));
+    if v.ty < 0 && v.linked {
+        (st, text) = exportedText(st, &v);
+        st = typeAtCall(st, &v, &text);
+        if st.status != 0 { return st; };
+        v.ty = st.ty;
+        if i < size(&st.contractParams.proofs.vars) { st.contractParams.proofs.vars.set(i, clone(v)); };
+    };
+    return withTy(st, if v.ty < 0 { v.ty } else { resolve(&st, v.ty) });
+};
+
+// The type a callee's contract gives a proof variable, as text: what the check of the callee found, or else what the contract
+// says before that check, which then has to find the same (keepContractTypes)
+fn exportedText(st: St, v: &ProofVar) -> (St, String) ~ {
+    owner = if v.target >= 0 { clone(v.callee) } else { contractOwner(&st, &v.callee) };
+    let record: Option<ContractRecord> = Option::None;
+    ins = 0 - 1;
+    outs = 0 - 1;
+    ri = recordIndex(&st.defState.contracts.records, &owner);
+    if v.target >= 0 {
+        if v.target < size(&st.contractParams.proofs.functions) { record = Option::Some { value: clone(get(&st.contractParams.proofs.functions, v.target)) }; };
+    } else if ri >= 0 && ri < size(&st.defState.contracts.records) { record = Option::Some { value: clone(get(&st.defState.contracts.records, ri)) }; };
+    ti = st.templates.lookupIndex(&owner);
+    if record is Option::Some { ins = (record as Option::Some).value.ins; outs = (record as Option::Some).value.outs; }
+    else if ti >= 0 { ins = (*st.templates.valueRefAt(ti)).ins; outs = (*st.templates.valueRefAt(ti)).outs; };
+    text = useType(&mut st, &owner, ins, outs, &v.name);
+    checked = false;
+    for c in &st.defState.contracts.types { if c.checked && isTypeOf(&c, &owner, ins, outs) { checked = true; }; };
+    if size(&text.bytes) = 0 && !checked && v.target < 0 && (ins >= 0 || outs >= 0) {
+        early = contractTypes(&st, &owner, record);
+        for c in &early { st.defState.contracts.types.push(clone(c)); };
+        text = useType(&mut st, &owner, ins, outs, &v.name);
+    };
+    return (st, text);
+};
+fn isTypeOf(c: &ContractType, owner: &String, ins: Int, outs: Int) -> Bool ~ { return c.owner = *owner && c.ins = ins && c.outs = outs; };
+fn useType(st: &mut St, owner: &String, ins: Int, outs: Int, proofVar: &String) -> String writes(st) ~ {
+    for i in 0..size(&st.defState.contracts.types) {
+        if i < size(&st.defState.contracts.types) {
+            c = clone(get(&st.defState.contracts.types, i));
+            if isTypeOf(&c, owner, ins, outs) && c.proofVar = *proofVar && (c.checked || size(&c.text.bytes) > 0) {
+                text = clone(c.text);
+                c.used = true;
+                st.defState.contracts.types.set(i, c);
+                return text;
+            };
+        };
+    };
+    return String::new();
+};
+// What the check of a function finds its contract to define, which calls after it have
+fn keepContractTypes(st: St, name: &String, ins: Int, outs: Int) -> St ~ {
+    if st.status != 0 { return st; };
+    st = contractTexts(st, name, ins, outs, true);
+    if st.status != 0 { return st; };
+    now = mem::replace(&mut st.defState.contracts.found, []);
+    let kept: List<ContractType> = [];
+    before = mem::replace(&mut st.defState.contracts.types, []);
+    for old in &before {
+        if !isTypeOf(&old, name, ins, outs) { kept.push(clone(old)); }
+        else if old.used && !old.checked {
+            for c in &now {
+                if c.proofVar = old.proofVar && c.text != old.text {
+                    a = typeOfText(&mut st, &old.text);
+                    b = typeOfText(&mut st, &c.text);
+                    if a < 0 || b < 0 || !sameTyModuloRegions(&st, a, b) { return typeErrorSStr(st, name, " is called before it is checked, and its contract has other types here"); };
+                };
+            };
+        };
+    };
+    for c in &now { kept.push(clone(c)); };
+    st.defState.contracts.types = kept;
+    return st;
+};
+// No type a proof has used is left that the check of its function did not give
+fn checkedContracts(st: St) -> St ~ {
+    for c in &st.defState.contracts.types {
+        if c.used && !c.checked { owner = clone(c.owner); return typeErrorSStr(st, owner, " is called, and its contract is not checked"); };
+    };
+    return st;
+};
+
+// What the contract of a function defines, read as the check of the function reads it (checkFunctionBody) in a copy of the state:
+// the function comes later in the unit
+fn contractTypes(st: &St, owner: &String, record: Option<ContractRecord>) -> List<ContractType> ~ {
+    work = copyState(st);
+    work.defState.contracts.typing = true;
+    work.defState.contracts.found = [];
+    work.inGhost = false;
+    work.inTrait = false;
+    work.defChecking = false;
+    work.current = String::new();
+    work.scopes = oneScope();
+    work.contractParams.proofs = emptyProofVars();
+    work.sizeScope = []; work.typeScope = []; work.regionScope = []; work.lifetimeScope = [];
+    work.lifetimeOutlives = []; work.typeOutlives = [];
+    work.activeBounds = []; work.relaxedDropParams = []; work.projEqs = []; work.constEqs = [];
+    work.eqScopeId = 0; work.scopedCtors = HashMap::new(); work.scopedInsts = HashSet::new();
+    work.currentRegion = 0 - 1;
+    if work.templates.contains(owner) { work = checkDefinition(work, owner); }
+    else if record is Option::Some {
+        r = (record as Option::Some).value;
+        work = checkFunction(work, owner, clone(r.fs), r.ins, r.outs, 0 - 1, 0 - 1);
+    };
+    return clone(work.defState.contracts.found);
+};
+// The types of the proof variables a contract has defined, as text (st.defState.contracts.found)
+fn contractTexts(st: St, name: &String, ins: Int, outs: Int, checked: Bool) -> St ~ {
+    let found: List<ContractType> = [];
+    regions = clone(st.regionSubst);
+    for v in clone(st.contractParams.proofs.vars) {
+        text = String::new();
+        if v.ty >= 0 && !openType(&st, v.ty, 0) {
+            st = normalizeTy(st, v.ty);
+            if st.status != 0 { return st; };
+            t = st.ty;
+            system = rSystemIn(&mut st);
+            st = defaultRegions(st, t, system);
+            st = variantsAs(st, t, true);
+            text = typeTokenText(&st, st.ty);
+        };
+        // (of two definitions of a name the later one is read)
+        if v.hiddenAt < 0 { found.push(ContractType { owner: clone(*name), ins: ins, outs: outs, proofVar: clone(v.name), text: text, checked: checked, used: false }); };
+    };
+    st.regionSubst = regions;
+    st.defState.contracts.found = found;
+    return st;
+};
+fn openType(st: &St, t: Int, depth: Int) -> Bool ~ {
+    x = tyAt(st, resolve(st, t));
+    if depth > 32 || x.kind = TyKind::Var || x.kind = TyKind::SizeVar || x.kind = TyKind::IfaceVar { return true; };
+    for a in &x.args { if openType(st, a, depth +| 1) { return true; }; };
+    return false;
+};
+// A type with each variant of an enum with parameters written as a type `$variant::V` of the enum's type, and back: the name of
+// a variant has the enum's arguments in it, where nothing replaces them
+fn variantsAs(st: St, t: Int, hide: Bool) -> St ~ {
+    if st.status != 0 { return st; };
+    r = resolve(&st, t);
+    x = tyAt(&st, r);
+    if hide && x.kind = TyKind::Variant {
+        owner = 0 - 1;
+        enumName = String::new();
+        info = ctorInfoRef(&st, &x.name);
+        if info is Option::Some { owner = (*((info as Option::Some).value)).ownerTy; enumName = clone((*((info as Option::Some).value)).owner); };
+        // (an enum with no parameters has only its name)
+        if owner < 0 && size(&enumName.bytes) > 0 && !st.generics.contains(&enumName) && baseNameOf(&enumName) = enumName.asStr() { owner = namedTyIn(&mut st, enumName, []); };
+        if owner < 0 { return withTy(st, r); };
+        x.kind = TyKind::Named;
+        x.name = replaceVariantOwner(&x.name, String::fromStr("$variant"));
+        x.args = [owner];
+    };
+    args = [];
+    for a in &x.args { st = variantsAs(st, a, hide); args.push(st.ty); };
+    if st.status != 0 || size(&args) = 0 { return if st.status != 0 { st } else { withTy(st, r) }; };
+    if !hide && x.kind = TyKind::Named && x.name.startsWith("$variant") {
+        st = ensureInstance(st, nth(&args, 0));
+        x.kind = TyKind::Variant;
+        x.name = replaceVariantOwner(&x.name, instanceName(&st, nth(&args, 0)));
+        args = [];
+    };
+    x.args = args;
+    d = addTyIn(&mut st, x);
+    return st;
+};
+// A type as it is in the parameters of its function: a scope, a bound or an equation of the function being checked, which may have
+// parameters of the same names, says nothing of them. -1 for no type
+fn typeOfText(st: &mut St, text: &String) -> Int writes(st) ~ {
+    tokens = tokenize(text);
+    if tokens.out is Option::None { return 0 - 1; };
+    ts = (tokens.out as Option::Some).value;
+    if size(&ts) = 0 { return 0 - 1; };
+    parsed = typeAt(&ts, 0);
+    if parsed.out is Option::None { return 0 - 1; };
+    let sizes: List<String> = [];
+    for i in 0..size(&ts) {
+        if i >= 1 && i < size(&ts) && get(&ts, i).quoted && !get(&ts, i - 1).quoted && get(&ts, i - 1).text.eqStr("p") { sizes.push(clone(get(&ts, i).text)); };
+    };
+    outerSizes = mem::replace(&mut st.sizeScope, sizes);
+    outerBounds = mem::replace(&mut st.activeBounds, []);
+    outerEqs = mem::replace(&mut st.projEqs, []);
+    outerConsts = mem::replace(&mut st.constEqs, []);
+    id = fromCodec(st, &(parsed.out as Option::Some).value);
+    st.sizeScope = outerSizes; st.activeBounds = outerBounds; st.projEqs = outerEqs; st.constEqs = outerConsts;
+    return id;
+};
+// The type a contract's definition has at a call, with the callee's parameters as the call gives them, and only then what the
+// function being checked knows of them. st.ty, or -1
+fn typeAtCall(st: St, v: &ProofVar, text: &String) -> St ~ {
+    t = typeOfText(&mut st, text);
+    if t < 0 || !boundBy(&st, t, v, 0) { return withTy(st, 0 - 1); };
+    st = substitute(st, t, &v.sizeNames, &v.sizes, &v.typeNames, &v.types);
+    st = normalizeTy(st, st.ty);
+    return variantsAs(st, st.ty, false);
+};
+// Whether the call gives every parameter of the callee that a type names
+fn boundBy(st: &St, t: Int, v: &ProofVar, depth: Int) -> Bool ~ {
+    if depth > 32 { return false; };
+    x = tyAt(st, resolve(st, t));
+    if x.kind = TyKind::Param { return indexIn(&v.typeNames, &x.name) >= 0; };
+    if x.kind = TyKind::SizeParam { return indexIn(&v.sizeNames, &x.name) >= 0; };
+    // (the name of a variant would hide what it needs: variantsAs writes each with its enum)
+    if x.kind = TyKind::Variant { return false; };
+    for a in &x.args { if !boundBy(st, a, v, depth +| 1) { return false; }; };
+    return true;
+};
+
+// Whether a type is of a function of the unit (a function of a block may have the name of one)
+fn isOfUnit(st: &St, c: &ContractType) -> Bool ~ {
+    if c.ins < 0 && c.outs < 0 { return false; };
+    ri = recordIndex(&st.defState.contracts.records, &c.owner);
+    if ri >= 0 && ri < size(&st.defState.contracts.records) { return get(&st.defState.contracts.records, ri).ins = c.ins && get(&st.defState.contracts.records, ri).outs = c.outs; };
+    ti = st.templates.lookupIndex(&c.owner);
+    return ti >= 0 && (*st.templates.valueRefAt(ti)).ins = c.ins && (*st.templates.valueRefAt(ti)).outs = c.outs;
+};
+// The functions of the unit whose contracts define something, and the names and types of one, in turn, as an interface has them
+fn typedFunctions(st: &St) -> List<String> ~ {
+    let owners: List<String> = [];
+    for c in &st.defState.contracts.types { if indexIn(&owners, &c.owner) < 0 && isOfUnit(st, &c) { owners.push(clone(c.owner)); }; };
+    return owners;
+};
+fn contractTypeNames(st: &St, owner: &String) -> List<String> ~ {
+    let names: List<String> = [];
+    for c in &st.defState.contracts.types { if c.owner = *owner && isOfUnit(st, &c) { names.push(clone(c.proofVar)); names.push(if c.checked { clone(c.text) } else { String::new() }); }; };
+    return names;
+};
+fn loadContractTypes(st: &mut St, nodes: &List<AstNode>, companions: Int) -> Int writes(st) ~ {
+    for e in listItems(nodes, companions) {
+        node = nodeIn(nodes, e);
+        if node is AstNode::Entry && (node as AstNode::Entry).value is AstEntry::NamesEntry {
+            ne = (node as AstNode::Entry).value as AstEntry::NamesEntry;
+            owner = nameText(nodes, ne.n);
+            // (an interface is read again for the facts of its context)
+            known = false;
+            for c in &st.defState.contracts.types { if isTypeOf(&c, &owner, 0 - 1, 0 - 1) { known = true; }; };
+            names = if known { [] } else { namesText(nodes, ne.ns) };
+            for i in 0..size(&names) {
+                if i >= 1 && i < size(&names) && i % 2 = 1 {
+                    st.defState.contracts.types.push(ContractType { owner: clone(owner), ins: 0 - 1, outs: 0 - 1, proofVar: clone(get(&names, i - 1)), text: clone(get(&names, i)), checked: true, used: false });
+                };
+            };
+        };
+    };
+    return 0;
+};

@@ -30,15 +30,16 @@ import data::intrinsics::intrinsics { isMutatingAstPrim };
 import elaborate::asyncfn { isHiddenAsyncAssocName };
 import elaborate::builtins { builtinPrimAt };
 import elaborate::calls {
-    assignVar,
     bindIn,
     builtinHead,
     head,
     inScope,
-    lookupVar,
     scopeLookup,
     teHead,
-    typedChild
+    typedChild,
+    lookupProofVar,
+    pushScope,
+    popScope
 };
 import elaborate::consteval { ConstVal, emitConstValExpr, emitConstValProof, evalConstExpr };
 import elaborate::core { checkType, holdsRef, readField, unrefOf };
@@ -57,6 +58,7 @@ import elaborate::out {
     emitValidations
 };
 import elaborate::proofs { inferProof };
+import elaborate::proofvars { defineProofVar, openProofVars };
 import elaborate::records {
     codecTypeAt,
     codecTypesAt,
@@ -286,7 +288,9 @@ fn checkConstDefItem(st: St, top: Bool, n: Int, tyNode: Int, eNode: Int, isPub: 
     if kindOf(&st, cty) = TyKind::Ref || kindOf(&st, cty) = TyKind::MutRef {
         return typeErrorSStr(st, catStrS("const ", cname), ": borrowed reference types are not allowed in const");
     };
+    outerProofs = openProofVars(&mut st);
     st = inferExpected(st, String::fromStr("const initializer"), cty, eNode, false);
+    st.contractParams.proofs = outerProofs;
     if st.status != 0 { return st; };
     texpr = takeTE(&mut st);
     ev = evalConstExpr(&st, texpr.node);
@@ -686,11 +690,14 @@ fn resolveTermination(st: St, t: Int) -> St ~ {
     if !(term is AstTermination::Shrinks) { st.nid = t; return st; };
     variant = (term as AstTermination::Shrinks).e;
     if !proofExpression(st, variant) { return typeErrorStr(st, "a termination measure cannot contain expression control flow"); };
+    quiet = st.contractParams.proofs.quiet;
+    st.contractParams.proofs.quiet = true;
     st = inferExpr(st, variant);
     if st.status != 0 { return st; };
     if containsListMutation(&st, st.te.node) { return typeErrorStr(st, "a mutable List operation cannot be used in a shrinks clause"); };
     teD = takeTE(&mut st);
     st = derefExpr(st, teD);
+    st.contractParams.proofs.quiet = quiet;
     if st.status != 0 { return st; };
     v0 = takeTE(&mut st);
     dP4v49 = zonk(&mut st, head(&v0.types));
@@ -736,8 +743,20 @@ fn checkInvariant(st: St, names: &List<String>, types: &List<Int>, vs: Int) -> S
         st.scopes = outerScopes;
         return typeErrorStr(st, "affirm live(...) is only allowed as a statement in a function body, not in loop invariants");
     };
+    outerProofs = openProofVars(&mut st);
     st = checkValidations(st, vs);
+    st.contractParams.proofs = outerProofs;
     st.scopes = outerScopes;
+    return st;
+};
+
+// The invariant of a loop: what it defines is only its own
+fn checkLoopInvariant(st: St, vs: Int) -> St ~ {
+    outerVars = clone(st.contractParams.proofs.vars);
+    st = pushScope(st);
+    st = checkValidations(st, vs);
+    st = popScope(st);
+    st.contractParams.proofs.vars = outerVars;
     return st;
 };
 fn validationOf(st: &St, v: Int) -> AstValidation ~ {
@@ -1239,6 +1258,13 @@ fn emitAssumeOutlivesStmt(st: St, opName: String, arg1: String, arg2: String) ->
 };
 // checkValidation: st.nid the checked validation statement
 fn checkValidation(st: St, v: Int) -> St ~ {
+    quiet = st.contractParams.proofs.quiet;
+    st.contractParams.proofs.quiet = true;
+    st = checkValidationKind(st, v);
+    st.contractParams.proofs.quiet = quiet;
+    return st;
+};
+fn checkValidationKind(st: St, v: Int) -> St ~ {
     scrutinee = validationOf(st, v);
     match scrutinee {
         AstValidation::ProofAssert { p: p } => {
@@ -1368,7 +1394,13 @@ fn checkValidation(st: St, v: Int) -> St ~ {
             st.inGhost = outer;
             if st.status != 0 { return st; };
             texpr = takeTE(&mut st);
-            st = assignVar(st, &name, head(&texpr.types));
+            definedTy = head(&texpr.types);
+            existing = scopeLookup(st, &name);
+            if existing >= 0 {
+                st = expect(st, catStrS("assignment to ", name), existing, definedTy);
+                if st.status != 0 { return st; };
+            };
+            dDef = defineProofVar(&mut st, &name, definedTy);
             dEm9 = emitIn(&mut st, AstNode::Validation { value: AstValidation::AssignProofVar { n: n, e: texpr.node } });
             return st;
         },
@@ -1387,7 +1419,7 @@ fn checkRule(st: St, r: Int) -> St ~ {
     scrutinee = (node as AstNode::Rule).value;
     match scrutinee {
         AstRule::Refl { p: p } => { st = inferProof(st, p); pr4a51 = AstNode::Rule { value: AstRule::Refl { p: st.nid } }; dP4v52 = emit(&mut st, pr4a51); return st; },
-        AstRule::Eval { n: n } => { termName = nameText(&st.nodes, n); st = lookupVar(st, &termName); st.nid = r; return st; },
+        AstRule::Eval { n: n } => { termName = nameText(&st.nodes, n); st = lookupProofVar(st, &termName); st.nid = r; return st; },
         AstRule::EvalAll => { st.nid = r; return st; },
         AstRule::CheckGtZero { p: p } => { st = inferProof(st, p); pr4a53 = AstNode::Rule { value: AstRule::CheckGtZero { p: st.nid } }; dP4v54 = emit(&mut st, pr4a53); return st; },
         AstRule::CheckRel { p: p } => { st = inferProof(st, p); pr4a55 = AstNode::Rule { value: AstRule::CheckRel { p: st.nid } }; dP4v56 = emit(&mut st, pr4a55); return st; },
