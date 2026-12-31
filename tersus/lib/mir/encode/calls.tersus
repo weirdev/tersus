@@ -158,12 +158,16 @@ import mir::encode::types {
     splitEnvLookup
 };
 import mir::encode::variants {
+    canonicalVariantName,
+    canonicalVariantFamily,
+    assumeVariantPredSteps,
     argumentVariantRequirement,
     narrowedValueParam,
     narrowedVariantType,
     requireNarrowedProofArgs
 };
 import mir::encode::wire {
+    stripEncSteps,
     ArenaStepsResult,
     BuildState,
     CtorFieldId,
@@ -579,6 +583,9 @@ fn typeHoldsBoundedInt(penv: &ProgramEnv, ty: &List<Token>, physical: Bool, dept
         return typeHoldsBoundedInt(penv, &inner, physical, depth);
     };
     if typeIntKindBounded(ty) is Option::Some { return true; };
+    if wordIs(ty, 0, "bool") || wordIs(ty, 0, "unit") || wordIs(ty, 0, "float") || wordIs(ty, 0, "f32") || wordIs(ty, 0, "f64") {
+        return false;
+    };
     if wordIs(ty, 0, "tuple") {
         n = numberAt(ty, 1);
         if n <= 0 { return false; };
@@ -592,13 +599,27 @@ fn typeHoldsBoundedInt(penv: &ProgramEnv, ty: &List<Token>, physical: Bool, dept
         };
         return false;
     };
-    if !wordIs(ty, 0, "named") { return false; };
+    if wordIs(ty, 0, "array") {
+        end = typeEnd(ty, 1);
+        if end <= 1 || end > size(ty) { return true; };
+        elemTy = sliceTokens(ty, 1, end);
+        return typeHoldsBoundedInt(penv, &elemTy, physical, depth - 1);
+    };
+    if !wordIs(ty, 0, "named") {
+        if wordIs(ty, 0, "param") || wordIs(ty, 0, "proj") { return true; };
+        return false;
+    };
     base = textAt(ty, 1);
     if !physical {
         bc = boxContent(&penv.storage, ty);
         if bc is Option::Some {
             bv = (bc as Option::Some).value;
-            return typeHoldsBoundedInt(penv, &bv, physical, depth);
+            return typeHoldsBoundedInt(penv, &bv, physical, depth - 1);
+        };
+        le = listElement(&penv.storage, ty);
+        if le is Option::Some {
+            lev = (le as Option::Some).value;
+            return typeHoldsBoundedInt(penv, &lev, physical, depth - 1);
         };
         if isModelStorageName(&penv.storage, &base) { return false; };
     };
@@ -607,23 +628,68 @@ fn typeHoldsBoundedInt(penv: &ProgramEnv, ty: &List<Token>, physical: Bool, dept
     if di < 0 { di = penv.table.decls.lookupIndex(&base); };
     if di < 0 { return false; };
     decl = penv.table.decls.valueRefAt(di);
-    if !(*decl).isStruct { return false; };
-    for f in &(*decl).structFields {
-        if typeHoldsBoundedInt(penv, &f.ty, physical, depth - 1) { return true; };
+    if (*decl).isStruct {
+        for f in &(*decl).structFields {
+            if typeHoldsBoundedInt(penv, &f.ty, physical, depth - 1) { return true; };
+        };
+        return false;
+    };
+    for ev in &(*decl).enumVariants {
+        for f in &ev.fields {
+            if typeHoldsBoundedInt(penv, &f.ty, physical, depth - 1) { return true; };
+        };
     };
     return false;
 };
 fn checkStructFieldBounds(penv: &ProgramEnv, decl: &TypeDeclInfo, argRef: &ValueRef, depth: Int, steps: List<EncStep>, state: BuildState) -> StepsResult ~ {
-    if !(*decl).isStruct { return StepsResult { ok: true, steps: steps, state: state }; };
     if depth <= 0 { return StepsResult { ok: false, steps: [], state: state }; };
     st = state;
+    if !(*decl).isStruct {
+        famName = canonicalVariantFamily(&(*decl).name);
+        famId = internSymbol(ValidatorSymbol::EnumFamily { family: famName.asStr() }, &mut st);
+        for ev in &(*decl).enumVariants {
+            hasBounded = false;
+            for f in &ev.fields {
+                if typeHoldsBoundedInt(penv, &f.ty, st.physical, depth - 1) { hasBounded = true; };
+            };
+            if hasBounded {
+                vName = canonicalVariantName(&ev.name);
+                vId = internSymbol(ValidatorSymbol::Variant { name: vName.asStr() }, &mut st);
+                vp = assumeVariantPredSteps(&ev.name, clone(*argRef), true, st);
+                if !vp.ok { return StepsResult { ok: false, steps: [], state: vp.state }; };
+                scopedSteps = [encStep(ExecutionStep::AssumeVariant { object: clone(*argRef), family: famId, constructor: vId, matches: true })];
+                scopedSteps = appendSteps(scopedSteps, &vp.steps);
+                st = vp.state;
+                for f in &ev.fields {
+                    if typeHoldsBoundedInt(penv, &f.ty, st.physical, depth - 1) {
+                        frId = internSymbol(ValidatorSymbol::Field { name: f.name.asStr() }, &mut st);
+                        fAlloc = freshLocal(st);
+                        floc = fAlloc.id;
+                        fSt = fAlloc.state;
+                        fSt.symbols.proofSeqs.push(ProofSeqEntry { local: floc, hasElem: false, elem: localRef(0), hasParent: false, parent: localRef(0), extracted: true });
+                        fref = localRef(floc);
+                        scopedSteps.push(applySymStep(floc, frId, [clone(*argRef)]));
+                        sub = checkProofArgBoundsAt(penv, &f.ty, &fref, depth - 1, scopedSteps, fSt);
+                        if !sub.ok { return sub; };
+                        scopedSteps = sub.steps;
+                        st = sub.state;
+                    };
+                };
+                steps.push(encStep(ExecutionStep::Scoped { steps: stripEncSteps(&scopedSteps) }));
+            };
+        };
+        return StepsResult { ok: true, steps: steps, state: st };
+    };
     for f in &(*decl).structFields {
         if typeHoldsBoundedInt(penv, &f.ty, st.physical, depth - 1) {
             frId = internSymbol(ValidatorSymbol::Field { name: f.name.asStr() }, &mut st);
             fAlloc = freshLocal(st);
-            fref = localRef(fAlloc.id);
-            steps.push(applySymStep(fAlloc.id, frId, [clone(*argRef)]));
-            sub = checkProofArgBoundsAt(penv, &f.ty, &fref, depth - 1, steps, fAlloc.state);
+            floc = fAlloc.id;
+            fSt = fAlloc.state;
+            fSt.symbols.proofSeqs.push(ProofSeqEntry { local: floc, hasElem: false, elem: localRef(0), hasParent: false, parent: localRef(0), extracted: true });
+            fref = localRef(floc);
+            steps.push(applySymStep(floc, frId, [clone(*argRef)]));
+            sub = checkProofArgBoundsAt(penv, &f.ty, &fref, depth - 1, steps, fSt);
             if !sub.ok { return sub; };
             steps = sub.steps;
             st = sub.state;
@@ -641,6 +707,7 @@ fn isProofSeqLocal(seqs: &List<ProofSeqEntry>, argRef: &ValueRef) -> Bool ~ {
     return false;
 };
 fn checkProofSeqElems(penv: &ProgramEnv, elemTy: &List<Token>, seqRef: &ValueRef, depth: Int, steps: List<EncStep>, state: BuildState) -> StepsResult ~ {
+    if !typeHoldsBoundedInt(penv, elemTy, state.physical, proofArgBoundsDepth()) { return StepsResult { ok: true, steps: steps, state: state }; };
     sv = clone(*seqRef);
     if !(sv is ValueRef::Local) { return StepsResult { ok: true, steps: steps, state: state }; };
     lid = (sv as ValueRef::Local).local;
@@ -704,9 +771,11 @@ fn checkProofArgBoundsAt(penv: &ProgramEnv, ty: &List<Token>, argRef: &ValueRef,
             frId = internSymbol(ValidatorSymbol::Field { name: idxName.asStr() }, &mut st);
             fAlloc = freshLocal(st);
             floc = fAlloc.id;
+            fSt = fAlloc.state;
+            fSt.symbols.proofSeqs.push(ProofSeqEntry { local: floc, hasElem: false, elem: localRef(0), hasParent: false, parent: localRef(0), extracted: true });
             steps.push(applySymStep(floc, frId, [clone(*argRef)]));
             fref = localRef(floc);
-            sub = checkProofArgBoundsAt(penv, &elemTy, &fref, depth, steps, fAlloc.state);
+            sub = checkProofArgBoundsAt(penv, &elemTy, &fref, depth, steps, fSt);
             if !sub.ok { return sub; };
             steps = sub.steps;
             st = sub.state;
@@ -782,19 +851,33 @@ fn markStored(state: BuildState, local: Int) -> BuildState ~ {
     isNew = state.symbols.storedLocals.insert(local);
     return state;
 };
-fn typeHasParamToken(ty: &List<Token>) -> Bool ~ {
-    n = size(ty);
-    for i in 0..n {
-        if wordIs(ty, i, "param") { return true; };
+fn isGenericSeqType(storage: &StorageInfo, ty: &List<Token>) -> Bool ~ {
+    ut = unwrapRefTokens(ty);
+    if !mentionsParameter(&ut) { return false; };
+    if wordIs(&ut, 0, "array") { return true; };
+    if wordIs(&ut, 0, "named") {
+        nm = instanceNameAt(&ut, 0);
+        bn = baseNameOf(&nm);
+        return isModelSequenceName(storage, &bn) || isModelSliceName(storage, &bn);
     };
     return false;
 };
-fn markProofCallReturn(fnInfo: &FnInfo, refs: &List<ValueRef>, resultLocal: Int, state: BuildState) -> BuildState ~ {
+fn markProofCallReturn(storage: &StorageInfo, fnInfo: &FnInfo, refs: &List<ValueRef>, resultLocal: Int, state: BuildState) -> BuildState ~ {
     st = state;
-    if !typeHasParamToken(&fnInfo.retType) {
+    retGeneric = mentionsParameter(&fnInfo.retType);
+    allArgsStored = true;
+    for r in refs {
+        if !isStoredValue(&st, r) || isProofSeqLocal(&st.symbols.proofSeqs, r) {
+            allArgsStored = false;
+        };
+    };
+    if !retGeneric || allArgsStored {
         st = markStored(st, resultLocal);
     };
+    retUnwrapped = unwrapRefTokens(&fnInfo.retType);
+    retIsParam = wordIs(&retUnwrapped, 0, "param");
     matchCount = 0;
+    matchedExactParam = false;
     foundEnt = ProofSeqEntry { local: resultLocal, hasElem: false, elem: localRef(0), hasParent: false, parent: localRef(0), extracted: true };
     nParams = size(&fnInfo.params);
     nRefs = size(refs);
@@ -803,7 +886,7 @@ fn markProofCallReturn(fnInfo: &FnInfo, refs: &List<ValueRef>, resultLocal: Int,
             lt = localTypeOf(fnInfo, get(&fnInfo.params, i));
             if lt is Option::Some {
                 pt = (lt as Option::Some).value;
-                if typeHasParamToken(&pt) {
+                if mentionsParameter(&pt) {
                     rv = clone(get(refs, i));
                     if rv is ValueRef::Local {
                         rlid = (rv as ValueRef::Local).local;
@@ -813,6 +896,8 @@ fn markProofCallReturn(fnInfo: &FnInfo, refs: &List<ValueRef>, resultLocal: Int,
                             if ent.local = rlid {
                                 matchCount = matchCount +| 1;
                                 if matchCount = 1 {
+                                    ptUnwrapped = unwrapRefTokens(&pt);
+                                    matchedExactParam = retIsParam && wordIs(&ptUnwrapped, 0, "param") && textAt(&ptUnwrapped, 1) = textAt(&retUnwrapped, 1);
                                     foundEnt = ProofSeqEntry {
                                         local: resultLocal,
                                         hasElem: ent.hasElem,
@@ -830,11 +915,13 @@ fn markProofCallReturn(fnInfo: &FnInfo, refs: &List<ValueRef>, resultLocal: Int,
         };
     };
     if matchCount > 0 {
-        if matchCount = 1 && wordIs(&fnInfo.retType, 0, "param") {
+        if matchCount = 1 && matchedExactParam {
             st.symbols.proofSeqs.push(foundEnt);
         } else {
             st.symbols.proofSeqs.push(ProofSeqEntry { local: resultLocal, hasElem: false, elem: localRef(0), hasParent: false, parent: localRef(0), extracted: true });
         };
+    } else if !allArgsStored && isGenericSeqType(storage, &fnInfo.retType) {
+        st.symbols.proofSeqs.push(ProofSeqEntry { local: resultLocal, hasElem: false, elem: localRef(0), hasParent: false, parent: localRef(0), extracted: true });
     };
     return st;
 };
@@ -859,22 +946,94 @@ fn erasedSeqExtendCapSteps(args: &List<List<Token>>, state: BuildState) -> Steps
     ];
     return StepsResult { ok: true, steps: steps, state: capLit.state };
 };
-fn isLengthPreservingCloneName(nm: &String) -> Bool ~ {
-    if nm.startsWith("std$core$storage$listClone")
-        || nm.startsWith("std$core$storage$listSliceCopy")
-        || nm.startsWith("std$core$clone$arrayFilled")
-    {
-        return true;
+fn isExactOrSpecialized(nm: &String, target: Str<'static>) -> Bool ~ {
+    if nm.eqStr(target) { return true; };
+    tl = size(target.bytes);
+    return nm.startsWith(target) && size(&nm.bytes) > tl && get(&nm.bytes, tl) = toByte(91);
+};
+fn isVerifiedStorageCloneHelper(nm: &String) -> Bool ~ {
+    return isExactOrSpecialized(nm, "std$core$storage$listClone")
+        || isExactOrSpecialized(nm, "std$core$storage$listSliceCopy")
+        || isExactOrSpecialized(nm, "std$core$clone$arrayFilled")
+        || isExactOrSpecialized(nm, "<std$core$types$Array as std$core$ownership$Clone>::clone")
+        || isExactOrSpecialized(nm, "<std$core$types$Box as std$core$ownership$Clone>::clone")
+        || isExactOrSpecialized(nm, "<std$core$types$Box>::new")
+        || isExactOrSpecialized(nm, "<std$core$types$Box>::unbox");
+};
+fn isCloneMethodName(nm: &String) -> Bool ~ {
+    return nm.contains(" as std$core$ownership$Clone>::clone")  // perf-lint: allow
+        || nm.startsWith("std$core$ownership$Clone for ")  // perf-lint: allow
+        || nm.eqStr("std$core$ownership$Clone::clone");  // perf-lint: allow
+};
+fn atomOrDerefName(penv: &ProgramEnv, id: Int) -> String ~ {
+    let emptyExtra: List<AstNode> = [];
+    pv = splitTermView(&penv.baseArena, &emptyExtra, id);
+    if pv is PackTerm::Atom {
+        return splitNameValue(&penv.baseArena, &emptyExtra, (pv as PackTerm::Atom).n);
     };
-    return nm.contains(" as std$core$ownership$Clone>::clone");
+    if pv is PackTerm::Call {
+        call = pv as PackTerm::Call;
+        b = proofBuiltin(&penv.baseArena, &emptyExtra, call.f);
+        if b.found && (b.value is AstBuiltin::Primitive) && ((b.value as AstBuiltin::Primitive).op is AstPrim::DerefOf) {
+            args = splitTermItems(&penv.baseArena, &emptyExtra, call.xs);
+            if size(&args) = 1 {
+                inner = splitTermView(&penv.baseArena, &emptyExtra, get(&args, 0));
+                if inner is PackTerm::Atom {
+                    return splitNameValue(&penv.baseArena, &emptyExtra, (inner as PackTerm::Atom).n);
+                };
+            };
+        };
+    };
+    return String::new();
+};
+fn isReturnEqSelfAssert(penv: &ProgramEnv, cid: Int) -> Bool ~ {
+    if cid < 0 || cid >= size(&penv.baseArena) { return false; };
+    let emptyExtra0: List<AstNode> = [];
+    vnode = splitNodeRef(&penv.baseArena, &emptyExtra0, cid);
+    if !((*vnode) is AstNode::Validation) { return false; };
+    val = &(((*vnode) as AstNode::Validation).value);
+    if !((*val) is AstValidation::ProofAssert) { return false; };
+    pid = ((*val) as AstValidation::ProofAssert).p;
+    let emptyExtra: List<AstNode> = [];
+    pv = splitTermView(&penv.baseArena, &emptyExtra, pid);
+    if !(pv is PackTerm::Call) { return false; };
+    call = pv as PackTerm::Call;
+    b = proofBuiltin(&penv.baseArena, &emptyExtra, call.f);
+    if !b.found { return false; };
+    isEqRel = (b.value is AstBuiltin::Rel) && (((b.value as AstBuiltin::Rel).r is AstRel::Identity) || ((b.value as AstBuiltin::Rel).r is AstRel::Eq));
+    if !isEqRel { return false; };
+    args = splitTermItems(&penv.baseArena, &emptyExtra, call.xs);
+    if size(&args) != 2 { return false; };
+    n0 = atomOrDerefName(penv, get(&args, 0));
+    n1 = atomOrDerefName(penv, get(&args, 1));
+    return (n0.eqStr("return") && n1.eqStr("self")) || (n0.eqStr("self") && n1.eqStr("return"));
+};
+fn isSimpleCloneImpl(penv: &ProgramEnv, info: &FnInfo) -> Bool ~ {
+    // A Clone impl with empty requires and at most `affirm return === self;` cannot smuggle a
+    // contradictory postcondition via internal List::push (the postcondition is always satisfiable).
+    if !isCloneMethodName(&info.name) { return false; };
+    let emptyExtra: List<AstNode> = [];
+    if info.requiresNode >= 0 {
+        reqClauses = contractClauses(&penv.baseArena, &emptyExtra, info.requiresNode);
+        if !reqClauses.ok || size(&reqClauses.items) > 0 { return false; };
+    };
+    if info.ensuresNode < 0 { return true; };
+    ensClauses = contractClauses(&penv.baseArena, &emptyExtra, info.ensuresNode);
+    if !ensClauses.ok { return false; };
+    n = size(&ensClauses.items);
+    if n = 0 { return true; };
+    if n = 1 { return isReturnEqSelfAssert(penv, get(&ensClauses.items, 0)); };
+    return false;
+};
+fn isGhostFnInfo(penv: &ProgramEnv, info: &FnInfo) -> Bool ~ {
+    if HashSet::contains(&penv.ghostFns, &info.name) { return true; };
+    bn = baseNameOf(&info.name);
+    return HashSet::contains(&penv.ghostFns, &bn);
 };
 fn fnInfoDirectlyAborts(penv: &ProgramEnv, info: &FnInfo) -> Bool ~ {
     if info.meta.kind = FnKind::ExternFn { return true; };
-    if isLengthPreservingCloneName(&info.name) { return false; };
-    bn = baseNameOf(&info.name);
-    isGhost = HashSet::contains(&penv.ghostFns, &info.name)
-        || HashSet::contains(&penv.ghostFns, &bn)
-        || info.meta.kind = FnKind::TraitStub;
+    if isVerifiedStorageCloneHelper(&info.name) { return false; };
+    isGhost = isGhostFnInfo(penv, info);
     if isGhost {
         for blk in &info.blocks {
             n = size(&blk.lines);
@@ -886,9 +1045,16 @@ fn fnInfoDirectlyAborts(penv: &ProgramEnv, info: &FnInfo) -> Bool ~ {
         };
         return false;
     };
+    if info.meta.kind = FnKind::TraitStub {
+        return !info.meta.hasDispatch;
+    };
     mtag = mirModelAttr(&info.meta.attrs);
-    if isSeqPushModelTag(&mtag) || mtag.eqStr("seqExtend") || info.name.startsWith("std$core$storage$listFilled") {
+    if isSeqPushModelTag(&mtag) || mtag.eqStr("seqExtend") || baseNameOf(&info.name).eqStr("std$core$storage$listFilled") {  // perf-lint: allow
         return true;
+    };
+    if size(&info.blocks) = 0 {
+        if isSimpleCloneImpl(penv, info) { return false; };
+        return HashSet::contains(&penv.inputReaders, &info.name);
     };
     for blk in &info.blocks {
         n = size(&blk.lines);
@@ -917,40 +1083,53 @@ fn calleeMayAbort(penv: &ProgramEnv, callee: &FnInfo) -> Bool ~ {
         nm = clone(get(&queue, head));
         head = head + 1;
         fi = fnTableIndex(&penv.functions, &nm);
-        if fi >= 0 && fi < size(&penv.functions.items) {
-            info = &get(penv.functions.items, fi);
-            if isLengthPreservingCloneName(&(*info).name) {
-                // Length-preserving Clone::clone cannot exceed 2^48; do not traverse its internal list allocation.
-            } else {
-            if fnInfoDirectlyAborts(penv, info) { return true; };
-            bn2 = baseNameOf(&(*info).name);
-            isGhost = HashSet::contains(&penv.ghostFns, &(*info).name)
-                || HashSet::contains(&penv.ghostFns, &bn2)
-                || (*info).meta.kind = FnKind::TraitStub;
-            cgi = penv.callGraph.lookupIndex(&nm);
-            if cgi >= 0 {
-                deps = penv.callGraph.valueRefAt(cgi);
-                for dep in deps {
-                    dfi = fnTableIndex(&penv.functions, dep);
-                    skipGhostPush = false;
-                    if isGhost && dfi >= 0 && dfi < size(&penv.functions.items) {
-                        dm = mirModelAttr(&get(penv.functions.items, dfi).meta.attrs);
-                        if isSeqPushModelTag(&dm) { skipGhostPush = true; };
-                    };
-                    if !skipGhostPush && seen.insertBorrowed(dep) {
-                        queue.push(clone(dep));
-                    };
-                };
+        if fi < 0 || fi >= size(&penv.functions.items) { return true; };
+        info = &get(penv.functions.items, fi);
+        if fnInfoDirectlyAborts(penv, info) { return true; };
+        isGhost = isGhostFnInfo(penv, info);
+        isCloneHelper = isVerifiedStorageCloneHelper(&(*info).name);
+        isSimpleClone = isSimpleCloneImpl(penv, info);
+        deps = callNamesOf(info);
+        for dep in &deps {
+            dfi = fnTableIndex(&penv.functions, dep);
+            skipDep = false;
+            if isCloneHelper {
+                // Verified storage clone helpers only need element Clone::clone checked.
+                skipDep = !isCloneMethodName(dep);
+            } else if (isGhost || isSimpleClone) && dfi >= 0 && dfi < size(&penv.functions.items) {
+                dm = mirModelAttr(&get(penv.functions.items, dfi).meta.attrs);
+                if isSeqPushModelTag(&dm) { skipDep = true; };
             };
+            if !skipDep && seen.insertBorrowed(dep) {
+                queue.push(clone(dep));
+            };
+        };
+        if !isCloneHelper {
+            for target in &(*info).meta.dispatchTargets {
+                if seen.insertBorrowed(target) {
+                    queue.push(clone(target));
+                };
             };
         };
     };
+    if head < size(&queue) { return true; };
     return false;
 };
-fn isErasedCallSite(penv: &ProgramEnv, erasedLocals: &HashSet<Int>, caller: &FnInfo, dest: Int, args: &List<List<Token>>) -> Bool ~ {
+fn isErasedCallSite(penv: &ProgramEnv, caller: &FnInfo) -> Bool ~ {
+    // Matches mir/erase::eraseFunction: calls to non-ghost callees inside non-ghost fns
+    // remain at runtime (redirecting ghost dests to a temp); only ghost-fn calls are erased.
+    return isGhostFnInfo(penv, caller);
+};
+fn isErasedMutCallSite(
+    penv: &ProgramEnv,
+    erasedLocals: &HashSet<Int>,
+    caller: &FnInfo,
+    dest: Int,
+    args: &List<List<Token>>
+) -> Bool ~ {
     if isGhostLocalOrFn(penv, caller, dest) || erasedLocals.contains(&dest) { return true; };
-    for a in args {
-        al = operandLocalTok(a);
+    if size(args) > 0 {
+        al = operandLocalTok(get(args, 0));
         if al is Option::Some {
             lv = (al as Option::Some).value;
             if isGhostLocalOrFn(penv, caller, lv) || erasedLocals.contains(&lv) { return true; };
@@ -1181,14 +1360,16 @@ fn proofCallFactsForAdmitted(penv: &ProgramEnv, extra: List<AstNode>, callee: &S
     withRet = if reqRs.state.symbols.skipIntRangeChecks {
         StepsResult { ok: true, steps: reqRs.steps, state: reqRs.state }
     } else {
-        assumeReturnIntBounds(penv, fnInfo, resultLocal, reqRs.steps, markProofCallReturn(fnInfo, refs, resultLocal, reqRs.state))
+        assumeReturnIntBounds(penv, fnInfo, resultLocal, reqRs.steps, markProofCallReturn(&penv.storage, fnInfo, refs, resultLocal, reqRs.state))
     };
     if !withRet.ok {
         return ArenaStepsResult { ok: false, extra: reqRs.extra, steps: [], state: withInlineDepthState(withRet.state, savedDepth) };
     };
     savedEns = mem::replace(&mut withRet.state.inCalleeEnsures, true);
+    savedSkip = mem::replace(&mut withRet.state.symbols.skipIntRangeChecks, true);
     promised = calleeEnsuresContractWithDefs(penv, &required.defs, fnInfo.ensuresNode, RuleState { ok: true, extra: reqRs.extra, steps: withRet.steps, state: withRet.state, env: env, nextLocal: 0 });
     promRs = promised.ruleState;
+    dSkip = mem::replace(&mut promRs.state.symbols.skipIntRangeChecks, savedSkip);
     dEns = mem::replace(&mut promRs.state.inCalleeEnsures, savedEns);
     if !promRs.ok {
         return ArenaStepsResult { ok: false, extra: promRs.extra, steps: [], state: withInlineDepthState(promRs.state, savedDepth) };
@@ -1263,7 +1444,7 @@ fn stripBuiltin(name: &String) -> String ~ {
     };
     return rest;
 };
-fn builtinCall(penv: &ProgramEnv, caller: &FnInfo, name: &String, args: &List<List<Token>>, dest: Int, state: BuildState) -> StepsResult ~ {
+fn builtinCall(penv: &ProgramEnv, erasedLocals: &HashSet<Int>, caller: &FnInfo, name: &String, args: &List<List<Token>>, dest: Int, state: BuildState) -> StepsResult ~ {
     prim = astPrimProofName(name);
     if prim is Option::None { return StepsResult { ok: false, steps: [], state: state }; };
     p = (prim as Option::Some).value;
@@ -1284,7 +1465,7 @@ fn builtinCall(penv: &ProgramEnv, caller: &FnInfo, name: &String, args: &List<Li
     if p is AstPrim::Size && size(&vals) = 1 { return StepsResult { ok: true, steps: [applyBuiltinStep(dest, ValidatorBuiltin::Size, vals)], state: cur }; };
     if p is AstPrim::Get && size(&vals) = 2 { return getSteps(dest, get(&vals, 0), get(&vals, 1), cur); };
     if p is AstPrim::ListPush && size(&vals) = 2 {
-        if isGhostLocalOrFn(penv, caller, dest) { return proofPushSteps(dest, get(&vals, 0), get(&vals, 1), cur); };
+        if isErasedMutCallSite(penv, erasedLocals, caller, dest, args) { return proofPushSteps(dest, get(&vals, 0), get(&vals, 1), cur); };
         return pushSteps(dest, get(&vals, 0), get(&vals, 1), cur);
     };
     if p is AstPrim::ListSet && size(&vals) = 3 { return setSteps(dest, get(&vals, 0), get(&vals, 1), get(&vals, 2), cur); };
@@ -1408,12 +1589,19 @@ fn mentionsParameter(startTy: &List<Token>) -> Bool ~ {
             elems = completeTupleElemTypes(&t);
             if elems is Option::None { return true; };
             for et in (elems as Option::Some).value { work.push(clone(et)); };
+        } else if tag.same("forall") {
+            te = typeEnd(&t, 1);
+            if te > 1 && te < size(&t) { work.push(sliceTokens(&t, te, size(&t))); }
+            else { return true; };
         } else if tag.same("fn") || tag.same("fnc") {
             info = fnValueType(&t);
             if info.found {
                 for a in &info.args { work.push(clone(a)); };
                 work.push(info.result);
             };
+        } else if tag.same("closure") || tag.same("closuremut") || tag.same("closureonce") {
+            bl = boxedLoanRef(&t);
+            if bl.found { work.push(bl.signature); };
         } else if tag.same("named") {
             n = numberAt(&t, 2);
             p = 3;
@@ -2028,7 +2216,7 @@ fn indirectCall(
     extra: List<AstNode>,
     state: BuildState
 ) -> CallProofResult ~ {
-    if !state.physical && HashSet::contains(&penv.ghostFns, &caller.name) {
+    if !state.physical && isErasedCallSite(penv, caller) {
         return badCallProof(extra, state);
     };
     lt = localTypeOf(caller, calleeLocal);
@@ -3356,7 +3544,7 @@ fn directCall(
     if size(args) != size(&callee.params) { return badCallProof(extra, state); };
     if !validDirectSizeArgs(caller, callee, args) { return badCallProof(extra, state); };
     if !callee.hasReturn { return badCallProof(extra, state); };
-    if !state.physical && isErasedCallSite(penv, erasedLocals, caller, dest, args) && calleeMayAbort(penv, callee) {
+    if !state.physical && (isErasedCallSite(penv, caller) || isGhostFnInfo(penv, callee)) && calleeMayAbort(penv, callee) {
         return badCallProof(extra, state);
     };
 
@@ -3725,7 +3913,7 @@ fn modelCallProof(
         if !r0.ok { return badCallProof(extra, r0.state); };
         r1 = operandAt(a1, 0, size(a1), r0.state);
         if !r1.ok { return badCallProof(extra, r1.state); };
-        res = if isErasedCallSite(penv, erasedLocals, caller, dest, args) {
+        res = if isErasedMutCallSite(penv, erasedLocals, caller, dest, args) {
             proofPushSteps(dest, r0.refVal, r1.refVal, r1.state)
         } else {
             pushSteps(dest, r0.refVal, r1.refVal, r1.state)
@@ -3875,7 +4063,7 @@ fn modelCallProof(
             a1 = get(args, 1);
             r1 = operandAt(a1, 0, size(a1), pa.state);
             if !r1.ok { StepsResult { ok: false, steps: [], state: r1.state } } else {
-                mutIsGhost = isErasedCallSite(penv, erasedLocals, caller, dest, args);
+                mutIsGhost = isErasedMutCallSite(penv, erasedLocals, caller, dest, args);
                 if mutIsGhost {
                     proofPushSteps(postLocal, r0.refVal, r1.refVal, r1.state)
                 } else {
@@ -3921,7 +4109,7 @@ fn modelCallProof(
         };
     };
     if mtag.eqStr("seqExtend") || mtag.eqStr("seqSliceCopy") || mtag.eqStr("sliceSub") {
-        capRes = if mtag.eqStr("seqExtend") && size(args) = 2 && !state.physical && isErasedCallSite(penv, erasedLocals, caller, dest, args) {
+        capRes = if mtag.eqStr("seqExtend") && size(args) = 2 && !state.physical && isErasedMutCallSite(penv, erasedLocals, caller, dest, args) {
             erasedSeqExtendCapSteps(args, state)
         } else {
             StepsResult { ok: true, steps: [], state: state }
@@ -4020,7 +4208,7 @@ fn callProof(
             };
         };
         stripped = stripBuiltin(&cname);
-        bi = builtinCall(penv, caller, &stripped, &args, (dest as Option::Some).value, state);
+        bi = builtinCall(penv, erasedLocals, caller, &stripped, &args, (dest as Option::Some).value, state);
         return CallProofResult {
             ok: bi.ok, extra: extra, steps: bi.steps, posts: [], heldPosts: [],
             state: bi.state, dest: (dest as Option::Some).value, target: (target as Option::Some).value, isDirect: false, calleeName: String::new(), args: []

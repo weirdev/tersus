@@ -1,6 +1,6 @@
 import std::core::types { Option };
 
-import data::ast::ast { AstNode, AstValue, AstBuiltin, AstOptName, AstRel, AstValidation };
+import data::ast::ast { AstNode, AstValue, AstBuiltin, AstOptName, AstRel, AstRule, AstValidation };
 import data::codec::codec { Token, IntKind, intKindMinDecimal, intKindMaxDecimal };
 import data::intrinsics::intrinsics { AstPrim, astPrimWord, astPrimCastTarget };
 import data::validator::validator {
@@ -229,10 +229,21 @@ fn proofOperand(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, id: Int
         if !object.ok { return object; };
         idxStr = String::fromInt(ti.index);
         stObj = object.state;
+        objStored = isStoredValue(&stObj, &object.value);
         fnId = internSymbol(ValidatorSymbol::Field { name: idxStr.asStr() }, &mut stObj);
         app = finishApplication(object.extra, fnSymbol(fnId), object.steps, [clone(object.value)], stObj);
         if app.ok && app.value is ValueRef::Local {
-            dTt = recordTupleElemTempType(penv, &mut app.state, (app.value as ValueRef::Local).local, &object.value, object.tyHint, ti.index);
+            floc = (app.value as ValueRef::Local).local;
+            dTt = recordTupleElemTempType(penv, &mut app.state, floc, &object.value, object.tyHint, ti.index);
+            if !app.state.inTemplate {
+                stRes = app.state;
+                if objStored {
+                    stRes = markStored(stRes, floc);
+                } else {
+                    stRes.symbols.proofSeqs.push(ProofSeqEntry { local: floc, hasElem: false, elem: localRef(0), hasParent: false, parent: localRef(0), extracted: true });
+                };
+                return ProofResult { ok: true, extra: app.extra, steps: app.steps, value: app.value, state: stRes, tyHint: app.tyHint };
+            };
         };
         return app;
     };
@@ -410,7 +421,12 @@ fn proofOperand(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, id: Int
         if accSym.found {
             sized = op is AstPrim::BlockFilled || op is AstPrim::BlockContents;
             symVal = if accSym.isGhost { ValidatorSymbol::GhostOp { name: accSym.name } } else { ValidatorSymbol::Op { name: accSym.name } };
-            return proofAccessor(penv, extra, env, symVal, sized, &args, state);
+            accRes = proofAccessor(penv, extra, env, symVal, sized, &args, state);
+            if accRes.ok && (op is AstPrim::BlockContents || op is AstPrim::CellPermAt || op is AstPrim::UninitAt) && (accRes.value is ValueRef::Local) {
+                stAcc = markStored(accRes.state, (accRes.value as ValueRef::Local).local);
+                return ProofResult { ok: true, extra: accRes.extra, steps: accRes.steps, value: accRes.value, state: stAcc, tyHint: accRes.tyHint };
+            };
+            return accRes;
         };
         pointerSym = pointerFunctSymbol(op);
         if !pointerSym.isEmpty() {
@@ -738,14 +754,11 @@ fn checkProofCtorInvariants(
     stepsIn: List<EncStep>,
     stateIn: BuildState
 ) -> ArenaStepsResult ~ {
-    if size(fields) != size(values) {
-        return ArenaStepsResult { ok: true, extra: extra, steps: stepsIn, state: stateIn };
-    };
     clauses = lookupInvariantClauses(penv, lookupName, cb);
     if size(&clauses) = 0 || (!stateIn.physical && isModelStorageName(&penv.storage, cb)) {
         return ArenaStepsResult { ok: true, extra: extra, steps: stepsIn, state: stateIn };
     };
-    if stateIn.inlineDepth >= 4 {
+    if size(fields) != size(values) || stateIn.inlineDepth >= 4 {
         return ArenaStepsResult { ok: false, extra: extra, steps: [], state: stateIn };
     };
     curExtra = extra;
@@ -770,28 +783,98 @@ fn checkProofCtorInvariants(
             fieldEnv = bindEnvEntry(fieldEnv, clone(get(fields, fi)), [word(String::fromStr("copy")), intToken(fLoc)]);
         };
     };
-    invEnv = invariantSplitEnv(penv, fieldEnv);
+    invEnv = invariantSplitEnv(penv, clone(fieldEnv));
     for cid in &clauses {
-        if cid >= 0 && cid < size(&penv.baseArena) + size(&curExtra) {
-            vn = splitNodeRef(&penv.baseArena, &curExtra, cid);
-            if (*vn) is AstNode::Validation {
-                v = clone(((*vn) as AstNode::Validation).value);
-                if v is AstValidation::ProofAssert {
-                    chk = proofCheck(penv, curExtra, &invEnv, (v as AstValidation::ProofAssert).p, st);
-                    if !chk.ok {
-                        stBad = chk.state;
-                        stBad.inlineDepth = savedDepth;
-                        return ArenaStepsResult { ok: false, extra: chk.extra, steps: [], state: stBad };
-                    };
-                    curExtra = chk.extra;
-                    for cs in &chk.steps { steps.push(clone(cs)); };
-                    steps.push(chk.value);
-                    st = chk.state;
-                } else {
-                    st.inlineDepth = savedDepth;
-                    return ArenaStepsResult { ok: false, extra: curExtra, steps: [], state: st };
-                };
+        if cid < 0 || cid >= size(&penv.baseArena) + size(&curExtra) {
+            st.inlineDepth = savedDepth;
+            return ArenaStepsResult { ok: false, extra: curExtra, steps: [], state: st };
+        };
+        vn = splitNodeRef(&penv.baseArena, &curExtra, cid);
+        if !((*vn) is AstNode::Validation) {
+            st.inlineDepth = savedDepth;
+            return ArenaStepsResult { ok: false, extra: curExtra, steps: [], state: st };
+        };
+        v = clone(((*vn) as AstNode::Validation).value);
+        if v is AstValidation::ProofAssert {
+            chk = proofCheck(penv, curExtra, &invEnv, (v as AstValidation::ProofAssert).p, st);
+            if !chk.ok {
+                stBad = chk.state;
+                stBad.inlineDepth = savedDepth;
+                return ArenaStepsResult { ok: false, extra: chk.extra, steps: [], state: stBad };
             };
+            curExtra = chk.extra;
+            for cs in &chk.steps { steps.push(clone(cs)); };
+            steps.push(chk.value);
+            st = chk.state;
+        } else if v is AstValidation::AssignProofVar {
+            def = v as AstValidation::AssignProofVar;
+            ev = proofOperand(penv, curExtra, &invEnv, def.e, st);
+            if !ev.ok {
+                stBad = ev.state;
+                stBad.inlineDepth = savedDepth;
+                return ArenaStepsResult { ok: false, extra: ev.extra, steps: [], state: stBad };
+            };
+            curExtra = ev.extra;
+            for es in &ev.steps { steps.push(clone(es)); };
+            st = ev.state;
+            dLoc = if ev.value is ValueRef::Local {
+                (ev.value as ValueRef::Local).local
+            } else {
+                da = freshLocal(st);
+                steps.push(assignStep(da.id, ev.value));
+                st = da.state;
+                da.id
+            };
+            nm = splitNameValue(&penv.baseArena, &curExtra, def.n);
+            fieldEnv = bindEnvEntry(fieldEnv, nm, [word(String::fromStr("copy")), intToken(dLoc)]);
+            invEnv = invariantSplitEnv(penv, clone(fieldEnv));
+        } else if v is AstValidation::Rewrite {
+            rid = (v as AstValidation::Rewrite).r;
+            if rid < 0 || rid >= size(&penv.baseArena) + size(&curExtra) {
+                st.inlineDepth = savedDepth;
+                return ArenaStepsResult { ok: false, extra: curExtra, steps: [], state: st };
+            };
+            rn = splitNodeRef(&penv.baseArena, &curExtra, rid);
+            if !((*rn) is AstNode::Rule) {
+                st.inlineDepth = savedDepth;
+                return ArenaStepsResult { ok: false, extra: curExtra, steps: [], state: st };
+            };
+            rv = clone(((*rn) as AstNode::Rule).value);
+            if rv is AstRule::CheckRel {
+                chk = proofCheck(penv, curExtra, &invEnv, (rv as AstRule::CheckRel).p, st);
+                if !chk.ok {
+                    stBad = chk.state;
+                    stBad.inlineDepth = savedDepth;
+                    return ArenaStepsResult { ok: false, extra: chk.extra, steps: [], state: stBad };
+                };
+                curExtra = chk.extra;
+                for cs in &chk.steps { steps.push(clone(cs)); };
+                steps.push(chk.value);
+                st = chk.state;
+            } else if rv is AstRule::CheckGtZero {
+                ev = proofOperand(penv, curExtra, &invEnv, (rv as AstRule::CheckGtZero).p, st);
+                if !ev.ok {
+                    stBad = ev.state;
+                    stBad.inlineDepth = savedDepth;
+                    return ArenaStepsResult { ok: false, extra: ev.extra, steps: [], state: stBad };
+                };
+                curExtra = ev.extra;
+                for es in &ev.steps { steps.push(clone(es)); };
+                z = literalInt(0, ev.state);
+                if !z.ok {
+                    stBad = z.state;
+                    stBad.inlineDepth = savedDepth;
+                    return ArenaStepsResult { ok: false, extra: curExtra, steps: [], state: stBad };
+                };
+                steps.push(checkStep(2, termRef(z.id), ev.value));
+                st = z.state;
+            } else {
+                st.inlineDepth = savedDepth;
+                return ArenaStepsResult { ok: false, extra: curExtra, steps: [], state: st };
+            };
+        } else {
+            st.inlineDepth = savedDepth;
+            return ArenaStepsResult { ok: false, extra: curExtra, steps: [], state: st };
         };
     };
     st.inlineDepth = savedDepth;
@@ -822,6 +905,7 @@ fn proofCtor(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, nameId: In
     if !stEval.inTemplate && !stEval.symbols.skipIntRangeChecks {
         lookupName = enumOwnerOf(&cname);
         cb = baseNameOf(&lookupName);
+        ctorChecked = false;
         di1 = penv.table.decls.lookupIndex(&lookupName);
         isVerifiedStruct = false;
         if di1 >= 0 {
@@ -833,6 +917,7 @@ fn proofCtor(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, nameId: In
             if (*d1).isStruct && structCtorAllFieldsVerified(penv, stEval.physical, &(*d1).structFields, &fields, &evalArgs.values) {
                 isVerifiedStruct = true;
             };
+            ctorChecked = !penv.aux.genericStructParams.contains(&lookupName);
         } else {
             di2 = penv.table.decls.lookupIndex(&cb);
             if di2 >= 0 {
@@ -840,14 +925,18 @@ fn proofCtor(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, nameId: In
                 if !chk2.ok { return unmodeledProof(curExtra, chk2.state); };
                 steps = chk2.steps;
                 stEval = chk2.state;
+                ctorChecked = !penv.aux.genericStructParams.contains(&cb);
             };
         };
-        if !stEval.inCalleeEnsures && variantFamily(&cname) = cname {
-            invRes = checkProofCtorInvariants(penv, &lookupName, &cb, &fields, &evalArgs.values, curExtra, steps, stEval);
-            if !invRes.ok { return unmodeledProof(invRes.extra, invRes.state); };
-            curExtra = invRes.extra;
-            steps = invRes.steps;
-            stEval = invRes.state;
+        if !stEval.inCalleeEnsures {
+            if variantFamily(&cname) = cname {
+                invRes = checkProofCtorInvariants(penv, &lookupName, &cb, &fields, &evalArgs.values, curExtra, steps, stEval);
+                if !invRes.ok { return unmodeledProof(invRes.extra, invRes.state); };
+                curExtra = invRes.extra;
+                steps = invRes.steps;
+                stEval = invRes.state;
+            };
+            if ctorChecked { stEval = markStored(stEval, local); };
         };
         if isVerifiedStruct {
             checkedCtorType = lookupName;
@@ -1362,7 +1451,20 @@ fn finishFieldProjection(penv: &ProgramEnv, hasOwner: Bool, ownerName: &String, 
     if !(rv is ValueRef::Local) { return res; };
     floc = (rv as ValueRef::Local).local;
     st = res.state;
-    if isStoredValue(&st, objRef) { st = markStored(st, floc); };
+    if isStoredValue(&st, objRef) {
+        st = markStored(st, floc);
+    } else {
+        st.symbols.proofSeqs.push(
+            ProofSeqEntry {
+                local: floc,
+                hasElem: false,
+                elem: localRef(0),
+                hasParent: false,
+                parent: localRef(0),
+                extracted: true
+            }
+        );
+    };
     owner = if hasOwner && size(&ownerName.bytes) > 0 { clone(*ownerName) } else { String::new() };
     if size(&owner.bytes) = 0 {
         ov = clone(*objRef);
