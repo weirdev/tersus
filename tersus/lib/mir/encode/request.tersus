@@ -1,16 +1,37 @@
 import std::core::storage { listPopValue };
-import std::core::types { Option };
+import std::core::types { Option, Result };
 import std::set::set { HashSet };
 
-import data::codec::codec { Token, quoteName };
-import data::meta::meta { hasMirAttr };
+import data::codec::codec {
+    ClosureMode,
+    Token,
+    isLifetimeParamName,
+    isRegionParamName,
+    pushIntDigits,
+    quoteName
+};
+import data::defs::defs { defImplNameForCheckNameMap };
+import data::meta::meta { FnKind, hasMirAttr, mirModelAttr };
 import data::prof::prof { profIsEnabled, profStart, profEnd };
 
+import mir::analysis::fninfo {
+    FnTable,
+    buildFnTable,
+    fnTableIndex,
+    parseFnInfo,
+    protocolStorageOf
+};
+import mir::analysis::types { buildTypeTableFiltered };
+import mir::encode::analysis { nonEmptyInvariants };
+import mir::encode::calls { conversionBefore, sameConversion };
+import mir::encode::checks { FnConversion, dynProgramCheckInit, fnConversions };
+import mir::encode::contracts { collectRules };
+import mir::encode::models { modelClosureNames };
 import mir::encode::program { ProgramEncoding, encodeProgram, obligationNoteProgram };
 import mir::encode::sites { SiteQuery, printValidationSites };
 import mir::full::full { FullFunction, FullProgram, FullRecord, fullAt };
 import mir::full::read { takeRows };
-import mir::full::tokens { integerAt, quotedAt, textAt, textStrAt, wordIs };
+import mir::full::tokens { integerAt, quotedAt, textAt, textStrAt, tokenLine, wordIs };
 import mir::full::write { sortFunctions, sortRecords };
 import mir::validationmono::mono {
     ValidationMonoOut,
@@ -297,4 +318,181 @@ fn encodeValidationDirect(prog: FullProgram, mono: Bool, physical: Bool) -> Prog
     res = encodeProgram(&prepared, physical);
     dpEnc = profEnd(String::fromStr("PROF:E0"), String::fromStr("val_encode_core"), &spEnc);
     return res;
+};
+
+fn isRealGenericFnParams(typeParams: &List<String>, sizeParams: &List<String>) -> Bool ~ {
+    if size(typeParams) > 0 { return true; };
+    for sp in sizeParams {
+        if !isLifetimeParamName(sp) && !isRegionParamName(sp) { return true; };
+    };
+    return false;
+};
+
+fn pushObligLine(out: &mut String, tagByte: Int, val: &String) -> Int writes(out)
+    [{ affirm tagByte >= 0; affirm tagByte <= 255; }]
+    [{}] ~ {
+    d0 = out.pushByte(toByte(tagByte));
+    d1 = out.pushByte(toByte(32));
+    d2 = out.pushStr(val);
+    d3 = out.pushByte(toByte(10));
+    return 0;
+};
+
+fn pushConvKeyLine(out: &mut String, c: &FnConversion) -> Int writes(out) ~ {
+    d0 = out.pushStrView(if c.isBoxed { "K boxed:" } else { "K thin:" });
+    d1 = out.pushStrView(if c.mode is ClosureMode::Once { "once:" } else if c.mode is ClosureMode::Mut { "mut:" } else { "ref:" });
+    d2 = out.pushStr(&c.name);
+    d3 = out.pushByte(toByte(58));
+    ct = tokenLine(&c.captureType);
+    d4 = out.pushStr(&ct);
+    d5 = out.pushByte(toByte(45));
+    d5b = out.pushByte(toByte(62));
+    tt = tokenLine(&c.targetType);
+    d6 = out.pushStr(&tt);
+    d7 = out.pushByte(toByte(10));
+    return 0;
+};
+
+fn appendPreparedWitnesses(out: &mut String, prepared: &FullProgram) -> Result<(), String> writes(out) ~ {
+    prepStorage = protocolStorageOf(prepared);
+    prepTable = buildTypeTableFiltered(prepared, &prepStorage, false);
+    prepInvNames = nonEmptyInvariants(prepared);
+    prepDynSt = dynProgramCheckInit(prepared);
+    prepFns = buildFnTable(&prepared.functions);
+    let sortedPrepNames: List<String> = [];
+    for i in 0..size(&prepFns.items) { sortedPrepNames.push(clone((*(&get(prepFns.items, i))).name)); };
+    dSpn = sortStringsInPlace(&mut sortedPrepNames);
+
+    mainInfo = parseFnInfo(&prepared.entry);
+    let rawConvs: List<FnConversion> = [];
+    mc = fnConversions(&prepInvNames, &prepTable, &prepFns, &mainInfo, &mut prepDynSt);
+    if !mc.ok { return Result::Err { error: mc.error }; };
+    for c in &mc.conversions { rawConvs.push(clone(c)); };
+    for name in &sortedPrepNames {
+        fi = fnTableIndex(&prepFns, name);
+        if fi >= 0 && fi < size(&prepFns.items) {
+            fItem = &get(prepFns.items, fi);
+            if !isRealGenericFnParams(&(*fItem).typeParams, &(*fItem).sizeParams) {
+                fc = fnConversions(&prepInvNames, &prepTable, &prepFns, fItem, &mut prepDynSt);
+                if !fc.ok { return Result::Err { error: fc.error }; };
+                for c in &fc.conversions { rawConvs.push(clone(c)); };
+            };
+        };
+    };
+    let conversions: List<FnConversion> = [];
+    for c in &rawConvs {
+        seen = false;
+        for u in &conversions { if sameConversion(u, c) { seen = true; }; };
+        if !seen {
+            inserted = false;
+            let next: List<FnConversion> = [];
+            for s in &conversions {
+                if !inserted && conversionBefore(c, s) { next.push(clone(c)); inserted = true; };
+                next.push(clone(s));
+            };
+            if !inserted { next.push(clone(c)); };
+            conversions = next;
+        };
+    };
+    for ci in 0..size(&conversions) {
+        convItem = &get(conversions, ci);
+        dW0 = out.pushStrView("W function conversion ");
+        dW1 = out.pushStr(&(*convItem).name);
+        dW2 = out.pushStrView(" #");
+        dW3 = pushIntDigits(out, ci + 1);
+        dW4 = out.pushByte(toByte(10));
+    };
+    return Result::Ok { value: () };
+};
+
+// Enumerate expected validation obligations + linked conversions inside E0 (where mir::encode is already compiled).
+fn enumerateLibObligationsDirect(
+    linked: &FullProgram,
+    prepared: &FullProgram,
+    selectedExports: &List<String>
+) -> Result<String, String> ~ {
+    out = String { bytes: List::withCapacity(2048) };
+    storage = protocolStorageOf(linked);
+    ownedFns = buildFnTable(&linked.functions);
+    checkToImpl = defImplNameForCheckNameMap(&linked.defs);
+    modelClosure = modelClosureNames(&storage, &checkToImpl, &ownedFns);
+
+    let sortedFnNames: List<String> = [];
+    for i in 0..size(&ownedFns.items) {
+        sortedFnNames.push(clone((*(&get(ownedFns.items, i))).name));
+    };
+    dSfn = sortStringsInPlace(&mut sortedFnNames);
+
+    let exportSet: HashSet<String> = HashSet::new();
+    let exportsOut: List<String> = [];
+    for ex in selectedExports {
+        if exportSet.insert(clone(ex)) { exportsOut.push(clone(ex)); };
+    };
+    dSex = sortStringsInPlace(&mut exportsOut);
+
+    for ex in &exportsOut {
+        fi = fnTableIndex(&ownedFns, ex);
+        if fi < 0 || fi >= size(&ownedFns.items) {
+            return Result::Err { error: "obligation ledger: exported function missing before validation: ".concatString(ex) };
+        };
+        fInfo = &get(ownedFns.items, fi);
+        if (*fInfo).meta.kind != FnKind::Fn || (*fInfo).meta.hasExtern || (*fInfo).meta.isCovered || isRealGenericFnParams(&(*fInfo).typeParams, &(*fInfo).sizeParams) {
+            return Result::Err { error: "obligation ledger: exported function is not a concrete validated body: ".concatString(ex) };
+        };
+        dE = pushObligLine(&mut out, 69, ex);
+    };
+
+    for name in &sortedFnNames {
+        fi = fnTableIndex(&ownedFns, name);
+        if fi >= 0 && fi < size(&ownedFns.items) {
+            fInfo = &get(ownedFns.items, fi);
+            if (*fInfo).meta.kind != FnKind::ExternFn && (*fInfo).meta.kind != FnKind::BuiltinWrapper && (*fInfo).meta.kind != FnKind::TraitStub {
+                if (*fInfo).meta.isCovered {
+                    dC = pushObligLine(&mut out, 67, name);
+                } else if isRealGenericFnParams(&(*fInfo).typeParams, &(*fInfo).sizeParams) {
+                    mtag = mirModelAttr(&(*fInfo).meta.attrs);
+                    if !((modelClosure.contains(name) || size(&mtag.bytes) > 0) && !mtag.eqStr("physicalBridge") && !mtag.eqStr("sliceFromSeq")) {
+                        dG = pushObligLine(&mut out, 71, name);
+                    };
+                } else {
+                    mtag2 = mirModelAttr(&(*fInfo).meta.attrs);
+                    if modelClosure.contains(&(*fInfo).name) || size(&mtag2.bytes) > 0 || size(&(*fInfo).typeParams) = 0 || (*fInfo).meta.kind = FnKind::TraitCheck || (*fInfo).meta.isGeneric {
+                        dB = pushObligLine(&mut out, 66, name);
+                    };
+                };
+            };
+        };
+    };
+
+    reg = collectRules(prepared);
+    if !reg.ok { return Result::Err { error: String::fromStr("obligation ledger: malformed proof rules") }; };
+    let ruleNames: List<String> = [];
+    for row in reg.rules.entries() {
+        if row.value.hasBody { ruleNames.push(clone(row.key)); };
+    };
+    dSrn = sortStringsInPlace(&mut ruleNames);
+    for rn in &ruleNames {
+        dR0 = out.pushStrView("R rule ");
+        dR1 = out.pushStr(rn);
+        dR2 = out.pushByte(toByte(10));
+    };
+
+    wRes = appendPreparedWitnesses(&mut out, prepared);
+    if wRes is Result::Err { return Result::Err { error: (wRes as Result::Err).error }; };
+
+    // Linked conversions (for GlobalContributions)
+    linkedTable = buildTypeTableFiltered(linked, &storage, false);
+    linkedInvNames = nonEmptyInvariants(linked);
+    linkedDynSt = dynProgramCheckInit(linked);
+    for i in 0..size(&ownedFns.items) {
+        fItem = &get(ownedFns.items, i);
+        if !isRealGenericFnParams(&(*fItem).typeParams, &(*fItem).sizeParams) {
+            fc = fnConversions(&linkedInvNames, &linkedTable, &ownedFns, fItem, &mut linkedDynSt);
+            if fc.ok {
+                for c in &fc.conversions { dK = pushConvKeyLine(&mut out, c); };
+            };
+        };
+    };
+
+    return Result::Ok { value: out };
 };

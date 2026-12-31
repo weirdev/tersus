@@ -9,12 +9,12 @@ import compiler::bootstrap::bootstrap { Toolchain, joinWrapStr };
 import compiler::bootstrap::toolchain { loadVerifiedRuntime, profileBuildEnabled };
 import compiler::elf { AuditResult, auditElfPath, auditElfSealedMemfd };
 import compiler::os {
-    MaybeString, StatusOut, dirName, ensureDir,
+    ExecOut, MaybeString, StatusOut, createDirExclusive, dirName, ensureDir,
     execMemfd, execToStderr,
-    getEnvStr, isFile, joinPath, joinPathStr, monotonicMs,
-    readFileAll, renamePath, statusErr, statusOk,
+    getEnvStr, isFile, joinPath, joinPathStr, monotonicMs, nextUniqueSeq,
+    readFileAll, removeTree, renamePath, statusErr, statusOk,
     unlinkPath,
-    writeFileMode
+    writeFileExclusiveSync, writeFileMode
 };
 
 struct BuildOptions {
@@ -38,7 +38,7 @@ fn runClang<'a>(clangPath: &String, args: &List<String>, report: Bool, remarks: 
     };
     if !report && !remarks {
         res = execMemfd(clangPath, args, String::new(), false);
-        if !res.ok || res.code != 0 {
+        if !res.ok || !res.exitedZero {
             return statusErr(failure.toString().concatStr(": ").concat(&res.stderr));
         };
         return statusOk(String::new());
@@ -60,10 +60,13 @@ fn runClang<'a>(clangPath: &String, args: &List<String>, report: Bool, remarks: 
 fn makeTag() -> String ~ {
     pid = id();
     ms = monotonicMs();
+    seq = nextUniqueSeq();
     out = String::new();
     d0 = Format::writeTo(pid, &mut out);
     d1 = out.pushByte(toByte(45));
     d2 = Format::writeTo(ms, &mut out);
+    d3 = out.pushByte(toByte(45));
+    d4 = Format::writeTo(seq, &mut out);
     return out;
 };
 
@@ -132,6 +135,102 @@ fn objectCompileFlags(args: &List<String>, profBuild: Bool) -> List<String> ~ {
 fn withSourceFilename(ir: String) -> String ~ {
     if ir.startsWith("source_filename =") { return ir; };
     return "source_filename = \"tersus_ir.ll\"\n".concatString(&ir);
+};
+
+struct ObjectCompileOut {
+    pub ok: Bool,
+    pub error: String,
+    pub objectPath: String,
+    pub stageDir: String,
+    pub compileFlags: String
+};
+impl Clone for ObjectCompileOut { };
+
+fn objCompileErr(msg: String) -> ObjectCompileOut ~ {
+    return ObjectCompileOut { ok: false, error: msg, objectPath: String::new(), stageDir: String::new(), compileFlags: String::new() };
+};
+
+fn joinFlagWords(flags: &List<String>) -> String ~ {
+    out = String::new();
+    for i in 0..size(flags) {
+        if i > 0 { d0 = out.pushByte(toByte(32)); };
+        d1 = out.pushStr(&get(*flags, i));
+    };
+    return out;
+};
+
+// Compile LLVM IR inside a kernel-exclusive per-compile staging directory (`createDirExclusive`),
+// staging both ir.ll and obj.o inside it so neither path can collide or credit an existing file.
+// When `allowProfileBuild` is false (used by `lib-build`), TERSUS_PROFILE_BUILD is ignored and
+// `compileFlags` is derived directly from the exact flag argv passed to clang (with strict -fno-lto).
+fn compileIrToObjectInExclusiveDir(
+    clangPath: String,
+    ir: String,
+    optLevel: String,
+    stagingDir: String,
+    disableLto: Bool,
+    allowProfileBuild: Bool
+) -> ObjectCompileOut ~ {
+    if !ensureDir(&stagingDir) {
+        return objCompileErr("could not create staging dir: ".concatString(&stagingDir));
+    };
+    tag = makeTag();
+    subName = "comp-".concatString(&tag);
+    stageSub = joinPath(&stagingDir, &subName);
+    if !createDirExclusive(&stageSub) {
+        return objCompileErr("could not create exclusive compile staging dir: ".concatString(&stageSub));
+    };
+    irTmp = joinPathStr(&stageSub, "ir.ll");
+    objTmp = joinPathStr(&stageSub, "obj.o");
+    profBuild = allowProfileBuild && profileBuildEnabled();
+    irBase = withSourceFilename(ir);
+    emptyAttrs = String::new();
+    irToWrite = if profBuild { injectCodegenAttrs(&irBase, &emptyAttrs, true) } else { irBase };
+    if !writeFileExclusiveSync(&irTmp, &irToWrite, 384) {
+        dRm = removeTree(&stageSub, 4);
+        return objCompileErr("could not exclusively stage IR file: ".concatString(&irTmp));
+    };
+    let flagList: List<String> = [];
+    flagList.push(optLevel);
+    if profBuild {
+        flagList.push(String::fromStr("-g1"));
+    };
+    if disableLto {
+        flagList.push(String::fromStr("-fno-lto"));
+    };
+    flagList.push(String::fromStr("-ffreestanding"));
+    flagList.push(String::fromStr("-fno-builtin"));
+    flagList.push(String::fromStr("-Wno-override-module"));
+    flagList.push(String::fromStr("-c"));
+    recordedFlags = joinFlagWords(&flagList);
+
+    let args: List<String> = [];
+    for fl in &flagList { args.push(clone(fl)); };
+    args.push(String::fromStr("-o"));
+    args.push(clone(objTmp));
+    args.push(clone(irTmp));
+    res = execMemfd(&clangPath, &args, String::new(), false);
+    d0 = unlinkPath(&irTmp);
+    if !res.ok || !res.exitedZero {
+        dRm = removeTree(&stageSub, 4);
+        return objCompileErr("clang object compile failed: ".concatString(&res.stderr));
+    };
+    if !isFile(&objTmp) {
+        dRm = removeTree(&stageSub, 4);
+        return objCompileErr("clang produced no object file: ".concatString(&objTmp));
+    };
+    return ObjectCompileOut { ok: true, error: String::new(), objectPath: objTmp, stageDir: stageSub, compileFlags: recordedFlags };
+};
+
+fn compileIrToObjectLibrary(clangPath: String, ir: String, optLevel: String, stagingDir: String) -> ObjectCompileOut ~ {
+    return compileIrToObjectInExclusiveDir(clangPath, ir, optLevel, stagingDir, true, false);
+};
+
+// Compile LLVM IR to an isolated, freshly staged ET_REL object without ever crediting an existing destination.
+fn compileIrToObjectIsolated(clangPath: String, ir: String, optLevel: String, stagingDir: String, disableLto: Bool) -> StatusOut ~ {
+    out = compileIrToObjectInExclusiveDir(clangPath, ir, optLevel, stagingDir, disableLto, true);
+    if !out.ok { return statusErr(out.error); };
+    return statusOk(out.objectPath);
 };
 
 // Content-keyed cache: never removes the shared destination, and a concurrent publisher of the same key may win the rename.

@@ -1,0 +1,493 @@
+// Atomic immutable native library artifact store & canonical manifest serialization for D3.
+// Publishes verified Linux x86-64 ET_REL objects + authenticated resolver facts + global composition
+// contributions + attributed assumptions + toolchain/runtime/support/flags bindings into private
+// compiler-managed state without ever overwriting an existing immutable key or leaving partial state.
+import std::core::types { Option, Result };
+import std::process { id };
+import std::set::set { HashSet };
+
+import data::codec::codec { pushIntDigits };
+
+import compiler::elf::reloc {
+    RelocAuditResult,
+    auditRelocObjectPath,
+    defaultAllowedRuntimeUndefined
+};
+import compiler::handoff {
+    ResolverFile,
+    ResolverInventory,
+    ResolverModule,
+    ResolverPkg,
+    ResolverReexport
+};
+import compiler::nativeabi::obligations {
+    AttributedAssumption,
+    GlobalContributions,
+    ObligationSummary
+};
+import compiler::os {
+    absPath, createDirExclusive, dirName, ensureDir, fsyncDir, isDir, isFile, joinPath, joinPathStr,
+    nextUniqueSeq, readFileAll, removeTree, renamePath, sha256String, writeFileExclusiveSync
+};
+
+fn hexNibble(n: Int) -> Byte [{ affirm n >= 0; affirm n < 16; }] [{}] {
+    if n < 10 { return toByte(48 + n); };
+    return toByte(87 + n);
+};
+
+// Strictly injective, collision-free native ELF symbol derived from a checked qualified declaration identity.
+// Never starts with `tersus_` and never mints @export or extern fn.
+fn nativeExportSymbol(decl: &String) -> String ~ {
+    cap = if size(&decl.bytes) < 1073741824 { 24 + size(&decl.bytes) * 2 } else { 1024 };
+    out = String { bytes: List::withCapacity(cap) };
+    d0 = out.pushStrView("__tersus_native_v1_");
+    for b in &decl.bytes {
+        c = toInt(b);
+        if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) {
+            d1 = out.pushByte(b);
+        } else if c = 95 {
+            d2 = out.pushStrView("_u");
+        } else if c = 36 {
+            d3 = out.pushStrView("_d");
+        } else {
+            d4 = out.pushStrView("_x");
+            d5 = out.pushByte(hexNibble(c / 16));
+            d6 = out.pushByte(hexNibble(c % 16));
+        };
+    };
+    return out;
+};
+
+fn storeAtom<'a>(out: &mut String, text: Str<'a>) -> () writes(out) ~ {
+    d0 = pushIntDigits(out, text.bytes.len);
+    d1 = out.pushByte(toByte(58));
+    d2 = out.pushStrView(text);
+    return ();
+};
+
+fn storeInt(out: &mut String, value: Int) -> () writes(out) ~ {
+    text = String::new();
+    d = pushIntDigits(&mut text, value);
+    storeAtom(out, text.asStr());
+    return ();
+};
+
+fn serializeResolverFacts(inv: &ResolverInventory) -> String ~ {
+    out = String { bytes: List::withCapacity(1024) };
+    storeAtom(&mut out, "tersus-resolver-facts-v1");
+    storeInt(&mut out, size(&inv.packages));
+    for p in &inv.packages {
+        storeAtom(&mut out, p.name.asStr());
+        storeAtom(&mut out, if p.noPrelude { "no-prelude" } else { "with-prelude" });
+        storeInt(&mut out, size(&p.coreModules));
+        for cm in &p.coreModules { storeAtom(&mut out, cm.asStr()); };
+        storeInt(&mut out, size(&p.rootFiles));
+        for rf in &p.rootFiles { storeAtom(&mut out, rf.asStr()); };
+        storeInt(&mut out, size(&p.modNames));
+        for mn in &p.modNames { storeAtom(&mut out, mn.asStr()); };
+        storeInt(&mut out, size(&p.modules));
+        for m in &p.modules {
+            storeAtom(&mut out, m.pkg.asStr());
+            if m.hasMod { storeAtom(&mut out, m.modu.asStr()); } else { storeAtom(&mut out, ""); };
+            storeAtom(&mut out, if m.collapsed { "collapsed" } else { "expanded" });
+            storeAtom(&mut out, m.collapsedStem.asStr());
+            storeInt(&mut out, size(&m.files));
+            for f in &m.files {
+                storeAtom(&mut out, f.stem.asStr());
+                storeInt(&mut out, size(&f.decls));
+                for dn in &f.decls { storeAtom(&mut out, dn.asStr()); };
+                storeInt(&mut out, size(&f.reexports));
+                for re in &f.reexports {
+                    storeAtom(&mut out, re.localName.asStr());
+                    storeAtom(&mut out, re.originPkg.asStr());
+                    if re.hasOriginMod { storeAtom(&mut out, re.originMod.asStr()); } else { storeAtom(&mut out, ""); };
+                    storeAtom(&mut out, re.originFile.asStr());
+                    storeAtom(&mut out, re.originName.asStr());
+                };
+            };
+        };
+    };
+    return out;
+};
+
+fn resolverDigest(inv: &ResolverInventory) -> String ~ {
+    bytes = serializeResolverFacts(inv);
+    return sha256String(&bytes);
+};
+
+struct PublishInputs {
+    pub packageName: String,
+    pub compilerSha: String,
+    pub validatorHash: String,
+    pub verdictNs: String,
+    pub runtimeSha: String,
+    pub clangPath: String,
+    pub clangSha: String,
+    pub compileFlags: String,
+    pub objectSha: String,
+    pub objectSize: Int,
+    pub definedGlobals: List<String>,
+    pub undefinedSymbols: List<String>,
+    pub exportLines: List<String>,
+    pub resolver: ResolverInventory,
+    pub resolverDigest: String,
+    pub contributions: GlobalContributions,
+    pub assumptions: List<AttributedAssumption>,
+    pub obligations: ObligationSummary
+};
+
+struct PublishResult {
+    pub ok: Bool,
+    pub error: String,
+    pub artifactKey: String,
+    pub recordDir: String,
+    pub objectPath: String,
+    pub manifestPath: String,
+    pub alreadyPresent: Bool
+};
+impl Clone for PublishResult { };
+
+fn publishErr(msg: String) -> PublishResult ~ {
+    return PublishResult {
+        ok: false,
+        error: msg,
+        artifactKey: String::new(),
+        recordDir: String::new(),
+        objectPath: String::new(),
+        manifestPath: String::new(),
+        alreadyPresent: false
+    };
+};
+
+// Escape backslash, CR, and LF so no value can inject or spoof a manifest record line.
+fn pushEscapedKvValue(out: &mut String, v: &String) -> Int writes(out) ~ {
+    n = size(&(*v).bytes);
+    for i in 0..n {
+        b = toInt(get(&(*v).bytes, i));
+        if b = 92 {
+            d0 = out.pushStrView("\\\\");
+        } else if b = 10 {
+            d1 = out.pushStrView("\\n");
+        } else if b = 13 {
+            d2 = out.pushStrView("\\r");
+        } else {
+            d3 = out.pushByte(toByte(b));
+        };
+    };
+    return 0;
+};
+
+fn pushKvLine<'a>(out: &mut String, k: Str<'a>, v: &String) -> Int writes(out) ~ {
+    d0 = out.pushStrView(k);
+    d1 = out.pushByte(toByte(61));
+    d2 = pushEscapedKvValue(out, v);
+    d3 = out.pushByte(toByte(10));
+    return 0;
+};
+
+fn pushKvInt<'a>(out: &mut String, k: Str<'a>, v: Int) -> Int writes(out) ~ {
+    d0 = out.pushStrView(k);
+    d1 = out.pushByte(toByte(61));
+    d2 = pushIntDigits(out, v);
+    d3 = out.pushByte(toByte(10));
+    return 0;
+};
+
+fn renderArtifactManifest(inp: &PublishInputs) -> String ~ {
+    out = String { bytes: List::withCapacity(4096) };
+    d0 = out.pushStrView("tersus-native-lib-manifest-v1\n");
+    d1 = pushKvLine(&mut out, "target", String::fromStr("linux-x86_64-elf"));
+    d2 = pushKvLine(&mut out, "package", &inp.packageName);
+    d3 = pushKvLine(&mut out, "compiler_sha256", &inp.compilerSha);
+    d4 = pushKvLine(&mut out, "validator_hash", &inp.validatorHash);
+    d5 = pushKvLine(&mut out, "verdict_ns", &inp.verdictNs);
+    d6 = pushKvLine(&mut out, "runtime_sha256", &inp.runtimeSha);
+    d7 = pushKvLine(&mut out, "clang_path", &inp.clangPath);
+    d7b = pushKvLine(&mut out, "clang_sha256", &inp.clangSha);
+    d8 = pushKvLine(&mut out, "compile_flags", &inp.compileFlags);
+    d9 = pushKvLine(&mut out, "object_sha256", &inp.objectSha);
+    d10 = pushKvInt(&mut out, "object_bytes", inp.objectSize);
+    d11 = pushKvLine(&mut out, "resolver_digest", &inp.resolverDigest);
+    d12 = pushKvLine(&mut out, "composition_digest", &inp.contributions.digest);
+    d13 = pushKvLine(&mut out, "obligation_ledger_digest", &inp.obligations.ledgerDigest);
+    d14 = pushKvInt(&mut out, "obligation_exports", inp.obligations.exportCount);
+    d15 = pushKvInt(&mut out, "obligation_bodies", inp.obligations.bodyCount);
+    d16 = pushKvInt(&mut out, "obligation_covered", inp.obligations.coveredCount);
+    d17 = pushKvInt(&mut out, "obligation_generics", inp.obligations.genericCount);
+    d18 = pushKvInt(&mut out, "obligation_rules", inp.obligations.ruleCount);
+    d19 = pushKvInt(&mut out, "obligation_witnesses", inp.obligations.witnessCount);
+    d20 = pushKvInt(&mut out, "obligation_bridges", inp.obligations.bridgeCount);
+    d21 = pushKvInt(&mut out, "obligation_checked_frames", inp.obligations.checkedFrameCount);
+
+    d22 = pushKvInt(&mut out, "defined_globals_count", size(&inp.definedGlobals));
+    for sym in &inp.definedGlobals {
+        dS = pushKvLine(&mut out, "defined_global", sym);
+    };
+    d23 = pushKvInt(&mut out, "undefined_symbols_count", size(&inp.undefinedSymbols));
+    for sym in &inp.undefinedSymbols {
+        dU = pushKvLine(&mut out, "undefined_symbol", sym);
+    };
+
+    d24 = pushKvInt(&mut out, "exports_count", size(&inp.exportLines));
+    for line in &inp.exportLines {
+        dE = pushKvLine(&mut out, "export", line);
+    };
+
+    d25 = pushKvInt(&mut out, "lang_items_count", size(&inp.contributions.langItems));
+    for li in &inp.contributions.langItems {
+        dL0 = out.pushStrView("lang_item=");
+        dL1 = pushEscapedKvValue(&mut out, &li.attr);
+        dL2 = out.pushByte(toByte(32));
+        dL3 = pushEscapedKvValue(&mut out, &li.canonicalName);
+        dL4 = out.pushByte(toByte(10));
+    };
+    d26 = pushKvInt(&mut out, "types_count", size(&inp.contributions.types));
+    for t in &inp.contributions.types { dT = pushKvLine(&mut out, "type", t); };
+    d27 = pushKvInt(&mut out, "impls_count", size(&inp.contributions.impls));
+    for im in &inp.contributions.impls { dI = pushKvLine(&mut out, "impl", im); };
+    d28 = pushKvInt(&mut out, "ownership_count", size(&inp.contributions.ownership));
+    for ow in &inp.contributions.ownership { dO = pushKvLine(&mut out, "ownership", ow); };
+    d29 = pushKvInt(&mut out, "instances_count", size(&inp.contributions.instances));
+    for ins in &inp.contributions.instances { dIn = pushKvLine(&mut out, "instance", ins); };
+    d30 = pushKvInt(&mut out, "conversions_count", size(&inp.contributions.conversions));
+    for cv in &inp.contributions.conversions { dCv = pushKvLine(&mut out, "conversion", cv); };
+    d31 = pushKvInt(&mut out, "specializations_count", size(&inp.contributions.specializations));
+    for sp in &inp.contributions.specializations { dSp = pushKvLine(&mut out, "specialization", sp); };
+    d32 = pushKvInt(&mut out, "dep_generations_count", size(&inp.contributions.depGenerations));
+    for dg in &inp.contributions.depGenerations {
+        dDg0 = out.pushStrView("dep_generation=");
+        dDg1 = pushEscapedKvValue(&mut out, &dg.pkg);
+        dDg2 = out.pushStrView("::");
+        dDg3 = pushEscapedKvValue(&mut out, &dg.modu);
+        dDg4 = out.pushByte(toByte(32));
+        dDg5 = pushEscapedKvValue(&mut out, &dg.digest);
+        dDg6 = out.pushByte(toByte(10));
+    };
+
+    d33 = pushKvInt(&mut out, "assumptions_count", size(&inp.assumptions));
+    for a in &inp.assumptions {
+        dA0 = out.pushStrView("assumption=");
+        dA1 = pushEscapedKvValue(&mut out, &a.unitPkg);
+        dA2 = out.pushStrView("::");
+        dA3 = pushEscapedKvValue(&mut out, &a.unitMod);
+        dA4 = out.pushByte(toByte(32));
+        dA5 = pushEscapedKvValue(&mut out, &a.fnName);
+        dA6 = out.pushByte(toByte(32));
+        dA7 = pushEscapedKvValue(&mut out, &a.kind);
+        dA8 = out.pushByte(toByte(32));
+        dA9 = pushIntDigits(&mut out, a.line);
+        dA10 = out.pushByte(toByte(58));
+        dA11 = pushIntDigits(&mut out, a.col);
+        dA12 = out.pushByte(toByte(32));
+        dA13 = pushEscapedKvValue(&mut out, &a.detail);
+        dA14 = out.pushByte(toByte(10));
+    };
+
+    // Embed full authenticated resolver inventory (module/file inventory, collapse, policy, re-export origins).
+    resEncoded = serializeResolverFacts(&inp.resolver);
+    d34 = pushKvLine(&mut out, "resolver_payload", &resEncoded);
+    return out;
+};
+
+fn verifyExistingImmutableRecord(
+    finalDir: &String,
+    artifactKey: &String,
+    expectedManifest: &String,
+    expectedObjBytes: &String
+) -> PublishResult ~ {
+    objPath = joinPathStr(finalDir, "object.o");
+    manPath = joinPathStr(finalDir, "manifest.rec");
+    manRd = readFileAll(&manPath);
+    objRd = readFileAll(&objPath);
+    if !manRd.ok || !objRd.ok {
+        return publishErr("immutable artifact record is incomplete or unreadable: ".concatString(finalDir));
+    };
+    if manRd.value != *expectedManifest || sha256String(&manRd.value) != *artifactKey {
+        return publishErr("immutable artifact manifest mismatch at existing key: ".concatString(artifactKey));
+    };
+    if objRd.value != *expectedObjBytes {
+        return publishErr("immutable artifact object bytes mismatch at existing key: ".concatString(artifactKey));
+    };
+    return PublishResult {
+        ok: true,
+        error: String::new(),
+        artifactKey: clone(*artifactKey),
+        recordDir: clone(*finalDir),
+        objectPath: objPath,
+        manifestPath: manPath,
+        alreadyPresent: true
+    };
+};
+
+// Ensure `path` exists and durably fsync every newly created directory plus its pre-existing parent.
+fn ensureDirDurable(path: &String) -> Bool ~ {
+    target = absPath(path);
+    let missing: List<String> = [];
+    cur = clone(target);
+    steps = 0;
+    while !isDir(&cur) && steps < 256
+        [{ affirm steps >= 0; affirm steps <= 256; }]
+        shrinks 256 - steps
+    {
+        missing.push(clone(cur));
+        parent = dirName(&cur);
+        if parent = cur {
+            steps = 256;
+        } else {
+            cur = parent;
+            steps = steps + 1;
+        };
+    };
+    if size(&missing) = 0 {
+        return isDir(&target);
+    };
+    if !ensureDir(&target) { return false; };
+    for i in 0..size(&missing) {
+        if !fsyncDir(&get(missing, i)) { return false; };
+    };
+    if isDir(&cur) && !fsyncDir(&cur) { return false; };
+    return true;
+};
+
+// Atomically publish an immutable library artifact record into `<storeRoot>/records/<artifactKey>/`.
+// Never overwrites an existing immutable key; stages exclusively, fsyncs both files + staging dir,
+// and publishes via atomic directory rename + parent dir fsync.
+fn publishLibraryArtifact(
+    storeRoot: &String,
+    inp: &PublishInputs,
+    objectBytes: &String
+) -> PublishResult ~ {
+    if sha256String(objectBytes) != inp.objectSha || size(&objectBytes.bytes) != inp.objectSize {
+        return publishErr(String::fromStr("publish refused: object bytes do not match audited object SHA-256/size"));
+    };
+    manifestText = renderArtifactManifest(inp);
+    artifactKey = sha256String(&manifestText);
+    if size(&artifactKey.bytes) != 64 {
+        return publishErr(String::fromStr("publish refused: could not compute artifact key digest"));
+    };
+
+    recordsDir = joinPathStr(storeRoot, "records");
+    stagingRoot = joinPathStr(storeRoot, "staging");
+    if !ensureDirDurable(storeRoot) || !ensureDirDurable(&recordsDir) || !ensureDirDurable(&stagingRoot) || !fsyncDir(storeRoot) {
+        return publishErr("publish refused: could not durably create private artifact store directories under ".concatString(storeRoot));
+    };
+
+    finalDir = joinPath(&recordsDir, &artifactKey);
+    if isDir(&finalDir) || isFile(&finalDir) {
+        return verifyExistingImmutableRecord(&finalDir, &artifactKey, &manifestText, objectBytes);
+    };
+
+    tag = String::fromInt(id()).concatStr("-").concat(String::fromInt(nextUniqueSeq()));
+    stageName = "pub-".concatString(&tag);
+    stageDir = joinPath(&stagingRoot, &stageName);
+    if !createDirExclusive(&stageDir) {
+        return publishErr("publish refused: could not create exclusive staging directory ".concatString(&stageDir));
+    };
+
+    stageObj = joinPathStr(&stageDir, "object.o");
+    stageMan = joinPathStr(&stageDir, "manifest.rec");
+    // Write read-only (0444 = 292) immutable files with O_CREAT|O_EXCL + fsync.
+    if !writeFileExclusiveSync(&stageObj, objectBytes, 292) {
+        dRm = removeTree(&stageDir, 4);
+        return publishErr(String::fromStr("publish refused: could not stage object.o exclusively"));
+    };
+    if !writeFileExclusiveSync(&stageMan, &manifestText, 292) {
+        dRm = removeTree(&stageDir, 4);
+        return publishErr(String::fromStr("publish refused: could not stage manifest.rec exclusively"));
+    };
+    if !fsyncDir(&stageDir) {
+        dRm = removeTree(&stageDir, 4);
+        return publishErr(String::fromStr("publish refused: could not fsync staging directory"));
+    };
+
+    if !renamePath(&stageDir, &finalDir) {
+        // Another concurrent publisher may have won the exact same immutable key: verify byte-for-byte, never overwrite!
+        dRm = removeTree(&stageDir, 4);
+        if isDir(&finalDir) {
+            return verifyExistingImmutableRecord(&finalDir, &artifactKey, &manifestText, objectBytes);
+        };
+        return publishErr("publish refused: atomic rename failed for artifact key ".concatString(&artifactKey));
+    };
+    if !fsyncDir(&recordsDir) {
+        return publishErr("publish refused: could not fsync records directory for artifact key ".concatString(&artifactKey));
+    };
+
+    return PublishResult {
+        ok: true,
+        error: String::new(),
+        artifactKey: artifactKey,
+        recordDir: clone(finalDir),
+        objectPath: joinPathStr(&finalDir, "object.o"),
+        manifestPath: joinPathStr(&finalDir, "manifest.rec"),
+        alreadyPresent: false
+    };
+};
+
+// Verify a published immutable record on disk: manifest SHA == artifactKey, exact line-anchored
+// header + unique object_sha256 + unique object_bytes match object.o, and dedicated ET_REL audit passes.
+fn verifyPublishedArtifact(
+    storeRoot: &String,
+    artifactKey: &String,
+    expectedExportSyms: &HashSet<String>
+) -> Result<RelocAuditResult, String> ~ {
+    recordsDir = joinPathStr(storeRoot, "records");
+    finalDir = joinPath(&recordsDir, artifactKey);
+    manPath = joinPathStr(&finalDir, "manifest.rec");
+    objPath = joinPathStr(&finalDir, "object.o");
+    manRd = readFileAll(&manPath);
+    if !manRd.ok { return Result::Err { error: "published artifact missing manifest.rec: ".concatString(&manPath) }; };
+    if sha256String(&manRd.value) != *artifactKey {
+        return Result::Err { error: "published artifact manifest SHA-256 mismatch".toString() };
+    };
+    objRd = readFileAll(&objPath);
+    if !objRd.ok { return Result::Err { error: "published artifact missing object.o: ".concatString(&objPath) }; };
+    objSha = sha256String(&objRd.value);
+    objBytesStr = String::fromInt(size(&objRd.value.bytes));
+
+    man = manRd.value;
+    n = size(&man.bytes);
+    pos = 0;
+    firstLine = true;
+    shaMatches = 0;
+    shaLines = 0;
+    bytesMatches = 0;
+    bytesLines = 0;
+    headerOk = false;
+    while pos < n [{ affirm pos >= 0; affirm pos <= n; affirm n = size(man.bytes); }] ~ {
+        nl = man.find(toByte(10), pos);
+        line = man.sub(pos, nl);
+        if firstLine {
+            if line.same("tersus-native-lib-manifest-v1") { headerOk = true; };
+            firstLine = false;
+        } else {
+            shaRest = line.stripPrefix("object_sha256=");
+            if shaRest is Option::Some {
+                shaLines = shaLines +| 1;
+                if (shaRest as Option::Some).value.same(objSha.asStr()) {
+                    shaMatches = shaMatches +| 1;
+                };
+            };
+            bytesRest = line.stripPrefix("object_bytes=");
+            if bytesRest is Option::Some {
+                bytesLines = bytesLines +| 1;
+                if (bytesRest as Option::Some).value.same(objBytesStr.asStr()) {
+                    bytesMatches = bytesMatches +| 1;
+                };
+            };
+        };
+        pos = if nl < n { nl + 1 } else { n };
+    };
+    if !headerOk {
+        return Result::Err { error: String::fromStr("published artifact manifest missing version header") };
+    };
+    if shaLines != 1 || shaMatches != 1 {
+        return Result::Err { error: String::fromStr("published artifact object.o SHA-256 does not match manifest") };
+    };
+    if bytesLines != 1 || bytesMatches != 1 {
+        return Result::Err { error: String::fromStr("published artifact object.o byte length does not match manifest") };
+    };
+    allowedUndef = defaultAllowedRuntimeUndefined();
+    aud = auditRelocObjectPath(&objPath, expectedExportSyms, &allowedUndef);
+    if !aud.ok { return Result::Err { error: aud.error }; };
+    return Result::Ok { value: aud };
+};

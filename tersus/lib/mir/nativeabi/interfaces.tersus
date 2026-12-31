@@ -1,0 +1,1289 @@
+import std::core::types { Option, Result };
+import std::map::map { HashMap };
+import std::set::set { HashSet };
+
+import data::arena::arena { compactArenaRoots, intAtOr };
+import data::ast::ast {
+    AstAttrs, AstEntries, AstEntry, AstInterface, AstNode, AstOptName, AstProgram, AstProofs,
+    AstSignature, AstValidation
+};
+import data::codec::codec { Lifetime, Token, Type, wordKindName };
+import data::defs::defs {
+    DefEntry,
+    DefKind,
+    LangItem,
+    defIsFnTrait,
+    defIsGhost,
+    defNameByLangItem,
+    defTrait,
+    parseRegionAllocCall
+};
+import data::intrinsics::intrinsics { MirIntrinsic, isWorldReaderIntrinsic, mirIntrinsicFromWord };
+import data::meta::meta { FnKind, LocalKind, mirModelAttr };
+import data::reader::reader { parseAstLines };
+
+import mir::abi::nativecalls {
+    NativeCallShape,
+    NativeMode,
+    NativeParam,
+    NativePass,
+    NativeValueShape,
+    nativeCallShape
+};
+import mir::abi::selected { SelectedImport, SelectedParam, SelectedParamBinding };
+import mir::analysis::rows { parseCallTerm, rvalueOperands };
+import mir::full::full { FullBlock, FullFunction, FullProgram, fnIndex };
+import mir::full::handoff { E0DirectUnit };
+import mir::full::records { EnvEntry, envEntries, envStart };
+import mir::full::tokens {
+    constantEnd,
+    integerAt,
+    numberAt,
+    operandEnd,
+    sliceTokens,
+    stepsEnd,
+    textAt,
+    textStrAt,
+    wordIs
+};
+import mir::nativeabi::contract {
+    ContractSummary, preflightAndSerializeClauses, strictBlockClauses,
+    strictNameValue, strictNamesList, strictSourceTermination, strictTerminationPayload,
+    strictTypesList, strictValidationList
+};
+import mir::nativeabi::records { atom, integer, sha256HexString };
+import mir::reader::reader { Function, headerAt, localDeclAt };
+
+struct NativeProjectionUnit {
+    unit: E0DirectUnit,
+    worldReaders: HashSet<String>,
+    inputReaders: HashSet<String>
+};
+
+fn makeNativeProjectionUnit(
+    unit: E0DirectUnit,
+    worldReaders: HashSet<String>,
+    inputReaders: HashSet<String>
+) -> NativeProjectionUnit ~ {
+    return NativeProjectionUnit {
+        unit: unit,
+        worldReaders: worldReaders,
+        inputReaders: inputReaders
+    };
+};
+
+fn unitIntListHas(xs: &List<Int>, target: Int) -> Bool ~ {
+    for x in xs { if x = target { return true; }; };
+    return false;
+};
+
+fn unitBaseName(n: &String) -> String ~ {
+    lt = n.find(toByte(60), 0);
+    if lt >= 0 && lt < size(&n.bytes) { return n.sub(0, lt).toString(); };
+    return clone(*n);
+};
+
+fn unitStmtRvPos(line: &List<Token>) -> Int ~ {
+    if wordIs(line, 0, "assign") || wordIs(line, 0, "peek") { return 2; };
+    if wordIs(line, 0, "assignref") { return stepsEnd(line, 2); };
+    return 0 - 1;
+};
+
+fn unitIsWorldWriterIntrinsic(op: MirIntrinsic) -> Bool [{}] [{}] {
+    return op is MirIntrinsic::WriteByte
+        || op is MirIntrinsic::WriteError
+        || op is MirIntrinsic::WriteBytes
+        || op is MirIntrinsic::WriteErrorBytes
+        || op is MirIntrinsic::CellBorrowMut
+        || op is MirIntrinsic::CellReplace;
+};
+
+fn unitReadsStatement(includeAlloc: Bool, line: &List<Token>) -> Bool ~ {
+    rvPos = unitStmtRvPos(line);
+    if rvPos < 0 || rvPos >= size(line) || size(line) - rvPos <= 1 || !wordIs(line, rvPos, "listop") { return false; };
+    op = mirIntrinsicFromWord(&get(line, rvPos + 1).text);
+    if op is Option::Some {
+        opv = (op as Option::Some).value;
+        return isWorldReaderIntrinsic(opv, includeAlloc) || (!includeAlloc && unitIsWorldWriterIntrinsic(opv));
+    };
+    return false;
+};
+
+fn unitIsTrapStmt(line: &List<Token>) -> Bool ~ {
+    rvPos = unitStmtRvPos(line);
+    if rvPos < 0 || rvPos >= size(line) || size(line) - rvPos <= 1 || !wordIs(line, rvPos, "listop") { return false; };
+    return wordIs(line, rvPos + 1, "trap");
+};
+
+fn unitIsUncheckedSeqGrowStmt(line: &List<Token>) -> Bool ~ {
+    rvPos = unitStmtRvPos(line);
+    if rvPos < 0 || rvPos >= size(line) || size(line) - rvPos <= 1 || !wordIs(line, rvPos, "listop") { return false; };
+    return wordIs(line, rvPos + 1, "newArray") || wordIs(line, rvPos + 1, "ListPush") || wordIs(line, rvPos + 1, "trap");
+};
+
+fn unitCollectConstFns(ts: &List<Token>, at: Int, out: &mut List<String>) -> Int writes(out) ~ {
+    if at < 0 || at >= size(ts) { return 0; };
+    if wordIs(ts, at, "fn") {
+        if at < size(ts) - 1 { out.push(textAt(ts, at + 1)); };
+        return 0;
+    };
+    if wordIs(ts, at, "list") || wordIs(ts, at, "array") {
+        if size(ts) - at <= 2 { return 0; };
+        n = numberAt(ts, at + 1);
+        if n <= 0 { return 0; };
+        p = at + 2;
+        for i in 0..n {
+            if p < 0 || p >= size(ts) { return 0; };
+            d0 = unitCollectConstFns(ts, p, out);
+            next = constantEnd(ts, p);
+            if next <= p { return 0; };
+            p = next;
+        };
+        return 0;
+    };
+    if wordIs(ts, at, "data") {
+        if size(ts) - at <= 3 { return 0; };
+        n = numberAt(ts, at + 2);
+        if n <= 0 { return 0; };
+        p = at + 3;
+        for i in 0..n {
+            if p < 0 || p >= size(ts) || size(ts) - p <= 1 { return 0; };
+            d0 = unitCollectConstFns(ts, p + 1, out);
+            next = constantEnd(ts, p + 1);
+            if next <= p + 1 { return 0; };
+            p = next;
+        };
+        return 0;
+    };
+    return 0;
+};
+
+fn unitCollectOpFns(op: &List<Token>, out: &mut List<String>) -> Int writes(out) ~ {
+    if wordIs(op, 0, "const") { return unitCollectConstFns(op, 1, out); };
+    return 0;
+};
+
+fn unitFunctionsNamed(blocks: &List<FullBlock>) -> List<String> ~ {
+    let names: List<String> = [];
+    for blk in blocks {
+        n = size(&blk.lines);
+        if n > 0 {
+            for i in 0..n - 1 {
+                line = get(&blk.lines, i);
+                rvPos = unitStmtRvPos(line);
+                if rvPos >= 0 {
+                    for op in rvalueOperands(line, rvPos) {
+                        d0 = unitCollectOpFns(&op, &mut names);
+                    };
+                };
+            };
+            term = get(&blk.lines, n - 1);
+            if wordIs(term, 0, "call") {
+                call = parseCallTerm(term);
+                d1 = unitCollectOpFns(&call.calleeOp, &mut names);
+                for arg in &call.args { d2 = unitCollectOpFns(arg, &mut names); };
+            } else if wordIs(term, 0, "switch") {
+                oe = operandEnd(term, 1);
+                if oe > 1 {
+                    cond = sliceTokens(term, 1, oe);
+                    d3 = unitCollectOpFns(&cond, &mut names);
+                };
+            };
+        };
+    };
+    let seen: HashSet<String> = HashSet::new();
+    let unique: List<String> = [];
+    for nm in &names {
+        if seen.insert(clone(nm)) { unique.push(clone(nm)); };
+    };
+    return unique;
+};
+
+fn unitCloseWorldReaders(initKnown: HashSet<String>, nodeNames: &List<String>, nodeDeps: &List<List<String>>) -> HashSet<String> ~ {
+    known = initKnown;
+    n = size(nodeNames);
+    changed = true;
+    while changed ~ {
+        changed = false;
+        for i in 0..n {
+            if i < size(nodeDeps) {
+                nm = get(nodeNames, i);
+                if !HashSet::contains(&known, nm) {
+                    reached = false;
+                    for dep in get(nodeDeps, i) {
+                        if HashSet::contains(&known, dep) { reached = true; };
+                    };
+                    if reached {
+                        known.insertBorrowed(nm);
+                        changed = true;
+                    };
+                };
+            };
+        };
+    };
+    return known;
+};
+
+fn computeUnitGraphReadersWithInit(
+    units: &List<E0DirectUnit>,
+    initFnNames: HashSet<String>,
+    initKnown: HashSet<String>,
+    includeAlloc: Bool
+) -> HashSet<String> ~ {
+    let instanceTargets: HashMap<String, String> = HashMap::new();
+    let boundCalls: HashSet<String> = HashSet::new();
+    fnNames = initFnNames;
+    let seqGrowAll: HashSet<String> = HashSet::new();
+    let seqGrowModelPush: HashSet<String> = HashSet::new();
+    known = initKnown;
+    allocTraitName = String::new();
+    // Pass 1: pre-collect all defined function names, instance targets, BoundCall defs, seqGrow sets, and Allocator trait name.
+    for u in units {
+        p = &u.program;
+        if size(&allocTraitName.bytes) = 0 {
+            at = defNameByLangItem(&(*p).defs, LangItem::Allocator);
+            if size(&at.bytes) > 0 { allocTraitName = at; };
+        };
+        for rec in &(*p).instances {
+            if wordIs(&rec.tokens, 0, "instance") && size(&rec.tokens) >= 3 {
+                instanceTargets.insertIfAbsent(clone(rec.name), textAt(&rec.tokens, 2));
+            };
+        };
+        for di in 0..size(&(*p).defs) {
+            d = &get((*p).defs, di);
+            if (*d).kind = DefKind::BoundCall && size(&(*d).canonicalName.bytes) > 0 {
+                boundCalls.insert(clone((*d).canonicalName));
+            };
+        };
+        for fi in 0..size(&(*p).functions) {
+            f = &get((*p).functions, fi);
+            if size(&(*f).header) > 1 {
+                fname = textAt(&(*f).header, 1);
+                if !trailerHas(p, "stubs", &fname) {
+                    if !includeAlloc {
+                        mtag = mirModelAttr(&(*f).meta.attrs);
+                        if mtag.eqStr("seqPush") || mtag.eqStr("seqPushMut") {
+                            seqGrowAll.insertBorrowed(&fname);
+                            seqGrowModelPush.insertBorrowed(&fname);
+                        } else if mtag.eqStr("seqExtend") || unitBaseName(&fname).eqStr("std$core$storage$listFilled") {  // perf-lint: allow: mirrors mir::encode::analysis::buildSeqGrowSetsFromInfos
+                            seqGrowAll.insertBorrowed(&fname);
+                        };
+                    };
+                    fnNames.insert(fname);
+                };
+            };
+        };
+    };
+    // Pass 2: classify direct readers (failing closed on externs, unknown dispatch, BoundCall, and unresolved callees).
+    let seenFns: HashSet<String> = HashSet::new();
+    let nodeNames: List<String> = [];
+    let nodeDeps: List<List<String>> = [];
+    for u in units {
+        p = &u.program;
+        for fi in 0..size(&(*p).functions) {
+            f = &get((*p).functions, fi);
+            if size(&(*f).header) > 1 {
+                fname = textAt(&(*f).header, 1);
+                if !trailerHas(p, "stubs", &fname) && !seenFns.contains(&fname) {
+                    seenFns.insert(clone(fname));
+                    isGhost = defIsGhost(&(*p).defs, (*f).meta.defId);
+                    direct = false;
+                    if (*f).meta.kind = FnKind::ExternFn || (*f).meta.hasExtern {
+                        direct = true;
+                    } else if !includeAlloc && seqGrowAll.contains(&fname) {
+                        direct = true;
+                    } else if (*f).meta.kind = FnKind::TraitStub {
+                        if defIsFnTrait(&(*p).defs, defTrait(&(*p).defs, (*f).meta.defId)) || !(*f).meta.hasDispatch {
+                            direct = true;
+                        } else {
+                            for target in &(*f).meta.dispatchTargets {
+                                if !fnNames.contains(target) { direct = true; };
+                            };
+                        };
+                    };
+                    if !direct {
+                        for blk in &(*f).blocks {
+                            n = size(&blk.lines);
+                            if n > 0 {
+                                term = get(&blk.lines, n - 1);
+                                if wordIs(term, 0, "call") && !(wordIs(term, 1, "const") && wordIs(term, 2, "fn")) {
+                                    direct = true;
+                                };
+                                if !direct {
+                                    for li in 0..n - 1 {
+                                        line = get(&blk.lines, li);
+                                        if unitReadsStatement(includeAlloc, line)
+                                            || (!includeAlloc && (unitIsTrapStmt(line) || (!isGhost && unitIsUncheckedSeqGrowStmt(line)))) {
+                                            direct = true;
+                                        };
+                                    };
+                                };
+                            };
+                        };
+                    };
+                    let deps: List<String> = [];
+                    if !direct {
+                        rawDeps = unitFunctionsNamed(&(*f).blocks);
+                        for dep in &rawDeps {
+                            if parseRegionAllocCall(&allocTraitName, dep).ok {
+                                if includeAlloc { direct = true; };
+                            } else if boundCalls.contains(dep) {
+                                direct = true;
+                            } else if !includeAlloc && isGhost && seqGrowModelPush.contains(dep) {
+                                // Ghost fns encode direct seqPush/seqPushMut via checked proof steps.
+                            } else if !includeAlloc && !isGhost && seqGrowAll.contains(dep) {
+                                direct = true;
+                            } else {
+                                deps.push(clone(dep));
+                                itIdx = instanceTargets.lookupIndex(dep);
+                                resolved = if itIdx >= 0 { clone(*instanceTargets.valueRefAt(itIdx)) } else { clone(dep) };
+                                if itIdx >= 0 { deps.push(clone(resolved)); };
+                                bn = unitBaseName(&resolved);
+                                if bn != resolved { deps.push(clone(bn)); };
+                                if !fnNames.contains(dep) && !fnNames.contains(&resolved) && !fnNames.contains(&bn) {
+                                    direct = true;
+                                };
+                            };
+                        };
+                        for dt in &(*f).meta.dispatchTargets {
+                            deps.push(clone(dt));
+                            if !fnNames.contains(dt) { direct = true; };
+                        };
+                    };
+                    if direct {
+                        known.insert(fname);
+                    } else {
+                        nodeNames.push(fname);
+                        nodeDeps.push(deps);
+                    };
+                };
+            };
+        };
+    };
+    return unitCloseWorldReaders(known, &nodeNames, &nodeDeps);
+};
+
+fn computeUnitGraphReadersForUnits(units: &List<E0DirectUnit>, includeAlloc: Bool) -> HashSet<String> ~ {
+    let fnNames: HashSet<String> = HashSet::new();
+    let known: HashSet<String> = HashSet::new();
+    return computeUnitGraphReadersWithInit(units, fnNames, known, includeAlloc);
+};
+
+fn computeUnitGraphReaders(
+    units: &List<E0DirectUnit>,
+    selected: &List<SelectedImport>,
+    includeAlloc: Bool
+) -> HashSet<String> ~ {
+    let fnNames: HashSet<String> = HashSet::new();
+    let known: HashSet<String> = HashSet::new();
+    for s in selected {
+        fnNames.insert(clone(s.declaration));
+        if (includeAlloc && s.readsWorld) || (!includeAlloc && s.readsInput) {
+            known.insert(clone(s.declaration));
+        };
+    };
+    return computeUnitGraphReadersWithInit(units, fnNames, known, includeAlloc);
+};
+
+struct CheckedInterface {
+    pub declaration: String,
+    pub params: List<SelectedParam>,
+    pub result: Type,
+    pub from: List<Int>,
+    pub writes: List<Int>,
+    pub bindings: List<SelectedParamBinding>,
+    pub arena: List<AstNode>,
+    pub requiresNode: Int,
+    pub ensuresNode: Int,
+    pub terminationNode: Int,
+    pub readsWorld: Bool,
+    pub readsInput: Bool,
+};
+struct NativeInterface { pub declaration: String, pub symbol: String, pub runtime: String, pub shape: NativeCallShape };
+struct ImportExpectation { pub declaration: String, pub contractFingerprint: String, pub nativeFingerprint: String };
+struct ProjectedInterface { pub checked: CheckedInterface, pub native: NativeInterface, pub expectation: ImportExpectation, pub reqDefs: List<String>, pub ensDefs: List<String> };
+
+struct SourceFunctionEntry {
+    pub n: Int,
+    pub ps: Int,
+    pub sig: Int,
+    pub ins: Int,
+    pub outs: Int,
+    pub term: Int,
+    pub exports: Int,
+};
+
+struct CheckedContractData {
+    pub headerBytes: String,
+    pub contractBytes: String,
+    pub reqDefs: List<String>,
+    pub ensDefs: List<String>,
+};
+
+fn ifaceErr<T>(msg: &Str<'static>) -> Result<T, String> ~ {
+    return Result::Err { error: "native interface: ".toString().concatStr(msg) };
+};
+
+fn unsupported(msg: &Str<'static>) -> Result<Box<ProjectedInterface>, String> ~ {
+    return ifaceErr(msg);
+};
+
+fn cloneMode(mode: &NativeMode) -> NativeMode ~ {
+    if mode is NativeMode::Update { return NativeMode::Update; };
+    if mode is NativeMode::Shared { return NativeMode::Shared; };
+    return NativeMode::Owned;
+};
+
+fn isScalarType(ty: &Type) -> Bool ~ {
+    return (*ty) is Type::TInt || (*ty) is Type::TBool || (*ty) is Type::TByte || (*ty) is Type::TWord;
+};
+
+fn scalar(out: &mut String, ty: &Type) -> Bool writes(out) ~ {
+    if (*ty) is Type::TInt { d0 = out.pushStrView("3:int"); return true; };
+    if (*ty) is Type::TBool { d1 = out.pushStrView("4:bool"); return true; };
+    if (*ty) is Type::TByte { d2 = out.pushStrView("4:byte"); return true; };
+    if (*ty) is Type::TWord { d3 = out.pushStrView("4:word"); atom(out, wordKindName(((*ty) as Type::TWord).kind)); return true; };
+    return false;
+};
+
+fn modeWord(mode: &NativeMode) -> Str<'static> ~ {
+    if (*mode) is NativeMode::Shared { return "shared"; };
+    if (*mode) is NativeMode::Update { return "update"; };
+    return "owned";
+};
+
+fn exactParam(source: &Type, lowered: &Type, mode: &NativeMode) -> Bool ~ {
+    if (*mode) is NativeMode::Shared && (*source) is Type::TRef {
+        ref = (*source) as Type::TRef;
+        return ref.lt is Lifetime::LScoped && Box::unbox(ref.inner) = *lowered;
+    };
+    if (*mode) is NativeMode::Update && (*source) is Type::TMutRef {
+        ref = (*source) as Type::TMutRef;
+        return ref.lt is Lifetime::LScoped && Box::unbox(ref.inner) = *lowered;
+    };
+    return (*mode) is NativeMode::Owned && *source = *lowered;
+};
+
+fn validBorrowOrigins(params: &List<SelectedParam>, result: &Type, origins: &List<Int>) -> Bool ~ {
+    if !((*result) is Type::TRef) && !((*result) is Type::TMutRef) { return size(origins) = 0; };
+    if size(origins) != 1 { return false; };
+    slot = get(origins, 0);
+    if slot < 0 || slot >= size(params) { return false; };
+    param = get(params, slot);
+    if (*result) is Type::TRef {
+        ref = (*result) as Type::TRef;
+        if !(ref.lt is Lifetime::LScoped) { return false; };
+        if !(param.mode is NativeMode::Shared) && !(param.mode is NativeMode::Update) { return false; };
+        return Box::unbox(ref.inner) = param.ty;
+    };
+    if (*result) is Type::TMutRef {
+        ref = (*result) as Type::TMutRef;
+        if !(ref.lt is Lifetime::LScoped) { return false; };
+        if !(param.mode is NativeMode::Update) { return false; };
+        return Box::unbox(ref.inner) = param.ty;
+    };
+    return false;
+};
+
+fn validWrites(params: &List<SelectedParam>, writesSlots: &List<Int>) -> Bool ~ {
+    let seen: HashSet<Int> = HashSet::new();
+    for slot in writesSlots {
+        if slot < 0 || slot >= size(params) || !(get(params, slot).mode is NativeMode::Update) { return false; };
+        if seen.contains(&slot) { return false; };
+        seen.insert(slot);
+    };
+    return true;
+};
+
+fn namesListContains(nodes: &List<AstNode>, start: Int, target: &String) -> Result<Bool, String> ~ {
+    nsRes = strictNamesList(nodes, start);
+    if nsRes is Result::Err { return Result::Err { error: (nsRes as Result::Err).error }; };
+    ns = (nsRes as Result::Ok).value;
+    for n in &ns {
+        if n = *target { return Result::Ok { value: true }; };
+    };
+    return Result::Ok { value: false };
+};
+
+fn entriesHasTarget(nodes: &List<AstNode>, start: Int, target: &String, checkAttrs: Bool) -> Result<Bool, String> ~ {
+    if checkAttrs && start < 0 { return Result::Ok { value: false }; };
+    id = start;
+    let seen: HashSet<Int> = HashSet::new();
+    while id >= 0 && id < size(nodes) ~ {
+        if seen.contains(&id) { return ifaceErr("cyclic source entries list"); };
+        seen.insert(id);
+        n = get(nodes, id);
+        if !(n is AstNode::Entries) { return ifaceErr("expected AstEntries in source interface"); };
+        v = (n as AstNode::Entries).value;
+        if v is AstEntries::End { return Result::Ok { value: false }; };
+        cell = v as AstEntries::Cons;
+        if cell.head < 0 || cell.head >= size(nodes) { return ifaceErr("source entry index out of range"); };
+        item = get(nodes, cell.head);
+        if item is AstNode::Entry {
+            ev = (item as AstNode::Entry).value;
+            if !checkAttrs && ev is AstEntry::TemplateEntry {
+                nm = strictNameValue(nodes, (ev as AstEntry::TemplateEntry).n);
+                if nm is Result::Err { return Result::Err { error: (nm as Result::Err).error }; };
+                if (nm as Result::Ok).value = *target { return Result::Ok { value: true }; };
+            } else if checkAttrs && ev is AstEntry::AttrsEntry {
+                ae = ev as AstEntry::AttrsEntry;
+                nm = strictNameValue(nodes, ae.n);
+                if nm is Result::Err { return Result::Err { error: (nm as Result::Err).error }; };
+                if (nm as Result::Ok).value = *target {
+                    if ae.attrs < 0 || ae.attrs >= size(nodes) || !(get(nodes, ae.attrs) is AstNode::Attrs) {
+                        return ifaceErr("invalid source attrs list");
+                    };
+                    if !((get(nodes, ae.attrs) as AstNode::Attrs).value is AstAttrs::End) {
+                        return Result::Ok { value: true };
+                    };
+                };
+            };
+        };
+        id = cell.tail;
+    };
+    return ifaceErr("unterminated source entries list");
+};
+
+fn sourceInterfaceIdx(ast: &AstProgram) -> Result<Int, String> ~ {
+    root = ast.root;
+    if !ast.stage.eqStr("interface") || root < 0 || root >= size(&ast.nodes) {
+        return ifaceErr("missing resolved source interface");
+    };
+    top = get(&ast.nodes, root);
+    if top is AstNode::OwnershipInterface {
+        base = (top as AstNode::OwnershipInterface).base;
+        if base < 0 || base >= size(&ast.nodes) { return ifaceErr("invalid ownership interface base"); };
+        if !(get(&ast.nodes, base) is AstNode::Interface) { return ifaceErr("source root is not an AstInterface"); };
+        return Result::Ok { value: base };
+    };
+    if !(top is AstNode::Interface) { return ifaceErr("source root is not an AstInterface"); };
+    return Result::Ok { value: root };
+};
+
+fn rejectSourceEntryName(
+    nodes: &List<AstNode>,
+    listId: Int,
+    target: &String,
+    isEntries: Bool,
+    checkAttrs: Bool,
+    msg: Str<'static>
+) -> Result<(), String> ~ {
+    if listId < 0 { return Result::Ok { value: () }; };
+    hit = if isEntries { entriesHasTarget(nodes, listId, target, checkAttrs) } else { namesListContains(nodes, listId, target) };
+    if hit is Result::Err { return Result::Err { error: (hit as Result::Err).error }; };
+    if (hit as Result::Ok).value { return ifaceErr(&msg); };
+    return Result::Ok { value: () };
+};
+
+fn sourceFunctionEntry(ast: &AstProgram, d: &DefEntry) -> Result<SourceFunctionEntry, String> ~ {
+    ifaceRes = sourceInterfaceIdx(ast);
+    if ifaceRes is Result::Err { return Result::Err { error: (ifaceRes as Result::Err).error }; };
+    ifaceIdx = (ifaceRes as Result::Ok).value;
+    if ifaceIdx < 0 || ifaceIdx >= size(&ast.nodes) || !(get(&ast.nodes, ifaceIdx) is AstNode::Interface) {
+        return ifaceErr("source root is not an AstInterface");
+    };
+    iface = (get(&ast.nodes, ifaceIdx) as AstNode::Interface).value;
+
+    pkgRes = strictNameValue(&ast.nodes, iface.pkg);
+    if pkgRes is Result::Err { return Result::Err { error: (pkgRes as Result::Err).error }; };
+    if (pkgRes as Result::Ok).value != d.pkg { return ifaceErr("source interface package mismatch"); };
+
+    if iface.modu < 0 || iface.modu >= size(&ast.nodes) || !(get(&ast.nodes, iface.modu) is AstNode::OptName) {
+        return ifaceErr("invalid source interface module name");
+    };
+    modName = (get(&ast.nodes, iface.modu) as AstNode::OptName).value;
+    if modName is AstOptName::SomeName {
+        mn = strictNameValue(&ast.nodes, (modName as AstOptName::SomeName).n);
+        if mn is Result::Err { return Result::Err { error: (mn as Result::Err).error }; };
+        if (mn as Result::Ok).value != d.modu { return ifaceErr("source interface module mismatch"); };
+    } else if !d.modu.eqStr("") {
+        return ifaceErr("source interface module mismatch");
+    };
+
+    rExt = rejectSourceEntryName(&ast.nodes, iface.externs, &d.canonicalName, false, false, "source function is extern");
+    if rExt is Result::Err { return Result::Err { error: (rExt as Result::Err).error }; };
+    rGh = rejectSourceEntryName(&ast.nodes, iface.ghostFns, &d.canonicalName, false, false, "source function is ghost");
+    if rGh is Result::Err { return Result::Err { error: (rGh as Result::Err).error }; };
+    rTmpl = rejectSourceEntryName(&ast.nodes, iface.templates, &d.canonicalName, true, false, "source function is a template");
+    if rTmpl is Result::Err { return Result::Err { error: (rTmpl as Result::Err).error }; };
+    rAt = rejectSourceEntryName(&ast.nodes, iface.attrs, &d.canonicalName, true, true, "source function carries unsupported attributes");
+    if rAt is Result::Err { return Result::Err { error: (rAt as Result::Err).error }; };
+
+    at = iface.functions;
+    let seen: HashSet<Int> = HashSet::new();
+    found = false;
+    foundEntry = SourceFunctionEntry { n: -1, ps: -1, sig: -1, ins: -1, outs: -1, term: -1, exports: -1 };
+    while at >= 0 && at < size(&ast.nodes) ~ {
+        if seen.contains(&at) { return ifaceErr("cyclic source functions entries list"); };
+        seen.insert(at);
+        n = get(&ast.nodes, at);
+        if !(n is AstNode::Entries) { return ifaceErr("expected AstEntries in source functions"); };
+        ev = (n as AstNode::Entries).value;
+        if ev is AstEntries::End {
+            if found { return Result::Ok { value: foundEntry }; };
+            return ifaceErr("missing resolved source function entry");
+        };
+        cell = ev as AstEntries::Cons;
+        if cell.head < 0 || cell.head >= size(&ast.nodes) { return ifaceErr("source function entry index out of range"); };
+        item = get(&ast.nodes, cell.head);
+        if item is AstNode::Entry && (item as AstNode::Entry).value is AstEntry::FunctionEntry {
+            f = (item as AstNode::Entry).value as AstEntry::FunctionEntry;
+            nm = strictNameValue(&ast.nodes, f.n);
+            if nm is Result::Err { return Result::Err { error: (nm as Result::Err).error }; };
+            if (nm as Result::Ok).value = d.canonicalName {
+                if found { return ifaceErr("duplicate source FunctionEntry for declaration"); };
+                found = true;
+                foundEntry = SourceFunctionEntry { n: f.n, ps: f.ps, sig: f.sig, ins: f.ins, outs: f.outs, term: f.term, exports: f.exports };
+            };
+        };
+        at = cell.tail;
+    };
+    return ifaceErr("unterminated source functions entries list");
+};
+
+fn mapNamesToSlots(names: &List<String>, nameToSlot: &HashMap<String, Int>) -> Result<List<Int>, String> ~ {
+    out = [];
+    for name in names {
+        slot = nameToSlot.lookup(name, -1);
+        if slot < 0 { return ifaceErr("source effect names unknown parameter"); };
+        out.push(slot);
+    };
+    return Result::Ok { value: out };
+};
+
+fn setIfaceErr(err: &mut String, msg: &Str<'static>) -> Bool writes(err) ~ {
+    d0 = err.pushStrView("native interface: ");
+    d1 = err.pushStrView(*msg);
+    return false;
+};
+
+fn setIfaceErrStr(err: &mut String, msg: &String) -> Bool writes(err) ~ {
+    d0 = err.pushStr(msg);
+    return false;
+};
+
+fn encodeSelectedParams(bytes: &mut String, params: &List<SelectedParam>, err: &mut String) -> Bool writes(bytes, err) ~ {
+    let seenLocals: HashSet<Int> = HashSet::new();
+    let seenNames: HashSet<String> = HashSet::new();
+    for p in params {
+        if p.local <= 0 || seenLocals.contains(&p.local) {
+            return setIfaceErr(err, "invalid or duplicate parameter local id");
+        };
+        if size(&p.name.bytes) = 0 || p.name.eqStr("return") || seenNames.contains(&p.name) {
+            return setIfaceErr(err, "invalid, reserved, or duplicate parameter name");
+        };
+        seenLocals.insert(p.local);
+        seenNames.insert(clone(p.name));
+        atom(bytes, modeWord(&p.mode));
+        if !scalar(bytes, &p.ty) { return setIfaceErr(err, "non-scalar parameter type"); };
+    };
+    return true;
+};
+
+fn checkCheckedBindings(params: &List<SelectedParam>, bindings: &List<SelectedParamBinding>, err: &mut String) -> Bool writes(err) ~ {
+    n = size(params);
+    if size(bindings) != n { return setIfaceErr(err, "parameter binding count mismatch"); };
+    let seenSlots: HashSet<Int> = HashSet::new();
+    let seenBindNames: HashSet<String> = HashSet::new();
+    for b in bindings {
+        if b.param < 0 || b.param >= n || seenSlots.contains(&b.param) || seenBindNames.contains(&b.name) {
+            return setIfaceErr(err, "invalid or duplicate parameter slot binding");
+        };
+        if b.name.eqStr("return") || get(params, b.param).name != b.name {
+            return setIfaceErr(err, "parameter binding does not match slot name");
+        };
+        seenSlots.insert(b.param);
+        seenBindNames.insert(clone(b.name));
+    };
+    return true;
+};
+
+fn appendCheckedHeaderBytes(bytes: &mut String, c: &CheckedInterface, isMayDiverge: Bool, err: &mut String) -> Bool writes(bytes, err) ~ {
+    if size(&c.declaration.bytes) = 0 { return setIfaceErr(err, "empty declaration identity"); };
+    if !validBorrowOrigins(&c.params, &c.result, &c.from) {
+        return setIfaceErr(err, "invalid result borrow origin or referent type");
+    };
+    if !validWrites(&c.params, &c.writes) {
+        return setIfaceErr(err, "writes must name distinct update scalar parameters");
+    };
+    dH0 = bytes.pushStrView("26:tersus-checked-contract-v1"); atom(bytes, c.declaration.asStr());
+    integer(bytes, size(&c.params));
+    if !encodeSelectedParams(bytes, &c.params, err) { return false; };
+    if c.result is Type::TRef {
+        ref = c.result as Type::TRef;
+        if !(ref.lt is Lifetime::LScoped) { return setIfaceErr(err, "unsupported result lifetime"); };
+        atom(bytes, "shared-result");
+        if !scalar(bytes, Box::unbox(ref.inner)) { return setIfaceErr(err, "non-scalar result referent type"); };
+    } else if c.result is Type::TMutRef {
+        ref = c.result as Type::TMutRef;
+        if !(ref.lt is Lifetime::LScoped) { return setIfaceErr(err, "unsupported result lifetime"); };
+        atom(bytes, "update-result");
+        if !scalar(bytes, Box::unbox(ref.inner)) { return setIfaceErr(err, "non-scalar result referent type"); };
+    } else {
+        atom(bytes, "owned-result");
+        if !scalar(bytes, &c.result) { return setIfaceErr(err, "non-scalar result type"); };
+    };
+    integer(bytes, size(&c.from)); for i in &c.from { integer(bytes, i); };
+    integer(bytes, size(&c.writes)); for i in &c.writes { integer(bytes, i); };
+    dT0 = bytes.pushStrView(if isMayDiverge { "11:may-diverge" } else { "10:terminates" });
+    if c.readsInput && !c.readsWorld {
+        return setIfaceErr(err, "input reader must also be a world reader");
+    };
+    dW0 = bytes.pushStrView(if c.readsWorld { "11:reads-world" } else { "13:no-world-read" });
+    dI0 = bytes.pushStrView(if c.readsInput { "11:reads-input" } else { "13:no-input-read" });
+    return checkCheckedBindings(&c.params, &c.bindings, err);
+};
+
+fn checkedContractDataInner(c: &CheckedInterface) -> Result<Box<CheckedContractData>, String> ~ {
+    termRes = strictTerminationPayload(&c.arena, c.terminationNode);
+    if termRes is Result::Err { return Result::Err { error: (termRes as Result::Err).error }; };
+    bytes = String::new();
+    err = String::new();
+    if !appendCheckedHeaderBytes(&mut bytes, c, (termRes as Result::Ok).value, &mut err) {
+        return Result::Err { error: err };
+    };
+
+    reqRes = strictBlockClauses(&c.arena, c.requiresNode);
+    if reqRes is Result::Err { return Result::Err { error: (reqRes as Result::Err).error }; };
+    ensRes = strictBlockClauses(&c.arena, c.ensuresNode);
+    if ensRes is Result::Err { return Result::Err { error: (ensRes as Result::Err).error }; };
+    reqIds = (reqRes as Result::Ok).value;
+    ensIds = (ensRes as Result::Ok).value;
+
+    summaryRes = preflightAndSerializeClauses(&c.arena, &c.params, &c.result, &reqIds, &ensIds);
+    if summaryRes is Result::Err { return Result::Err { error: (summaryRes as Result::Err).error }; };
+    summary = (summaryRes as Result::Ok).value;
+    return Result::Ok {
+        value: Box::new(CheckedContractData {
+            headerBytes: bytes,
+            contractBytes: summary.bytes,
+            reqDefs: summary.reqDefs,
+            ensDefs: summary.ensDefs,
+        })
+    };
+};
+
+fn checkedContractData(c: &CheckedInterface) -> Result<CheckedContractData, String> ~ {
+    r = checkedContractDataInner(c);
+    if r is Result::Err { return Result::Err { error: (r as Result::Err).error }; };
+    return Result::Ok { value: Box::unbox((r as Result::Ok).value) };
+};
+
+fn checkedDigestWithoutEncode(c: &CheckedInterface) -> Result<String, String> ~ {
+    dataRes = checkedContractData(c);
+    if dataRes is Result::Err { return Result::Err { error: (dataRes as Result::Err).error }; };
+    data = (dataRes as Result::Ok).value;
+    full = data.headerBytes;
+    d = full.pushStr(&data.contractBytes);
+    digest = sha256HexString(&full);
+    if size(&digest.bytes) != 64 { return ifaceErr("could not hash checked interface"); };
+    return Result::Ok { value: digest };
+};
+
+fn verifySourceSigSlots(
+    nodes: &List<AstNode>,
+    sig: &AstSignature,
+    fe: &SourceFunctionEntry,
+    checked: &CheckedInterface,
+    srcNameToSlot: &mut HashMap<String, Int>,
+    srcSlotSpecs: &mut List<SelectedParam>,
+    err: &mut String
+) -> Bool writes(srcNameToSlot, srcSlotSpecs, err) ~ {
+    ssRes = strictNamesList(nodes, (*sig).ss);
+    if ssRes is Result::Err { return setIfaceErrStr(err, &(ssRes as Result::Err).error); };
+    if size(&(ssRes as Result::Ok).value) != 0 { return setIfaceErr(err, "unsupported source size parameters"); };
+
+    spRes = strictNamesList(nodes, (*sig).ps);
+    if spRes is Result::Err { return setIfaceErrStr(err, &(spRes as Result::Err).error); };
+    if size(&(spRes as Result::Ok).value) != 0 { return setIfaceErr(err, "unsupported source generic or lifetime parameters"); };
+
+    srcNamesRes = strictNamesList(nodes, (*fe).ps);
+    if srcNamesRes is Result::Err { return setIfaceErrStr(err, &(srcNamesRes as Result::Err).error); };
+    srcNames = (srcNamesRes as Result::Ok).value;
+
+    srcTypesRes = strictTypesList(nodes, (*sig).ts);
+    if srcTypesRes is Result::Err { return setIfaceErrStr(err, &(srcTypesRes as Result::Err).error); };
+    srcTypes = (srcTypesRes as Result::Ok).value;
+
+    n = size(&checked.params);
+    if size(&srcNames) != n || size(&srcTypes) != n {
+        return setIfaceErr(err, "source and lowered parameter counts differ");
+    };
+    if (*sig).ret < 0 || (*sig).ret >= size(nodes) || !(get(nodes, (*sig).ret) is AstNode::Type) {
+        return setIfaceErr(err, "invalid source return type node");
+    };
+    if (get(nodes, (*sig).ret) as AstNode::Type).value != checked.result {
+        return setIfaceErr(err, "source result does not match lowering");
+    };
+    for j in 0..n {
+        sname = get(&srcNames, j);
+        if size(&sname.bytes) = 0 || sname.eqStr("return") || srcNameToSlot.contains(&sname) {
+            return setIfaceErr(err, "invalid or duplicate source parameter name");
+        };
+        lp = get(&checked.params, j);
+        if !exactParam(get(&srcTypes, j), &lp.ty, &lp.mode) {
+            return setIfaceErr(err, "unsupported lifetime or parameter mismatch");
+        };
+        srcNameToSlot.insert(clone(sname), j);
+        srcSlotSpecs.push(SelectedParam { local: lp.local, name: clone(sname), ty: clone(lp.ty), mode: cloneMode(&lp.mode) });
+    };
+    return true;
+};
+
+fn checkSourceSlotList(
+    nodes: &List<AstNode>,
+    namesNode: Int,
+    srcNameToSlot: &HashMap<String, Int>,
+    expected: &List<Int>,
+    isWrites: Bool,
+    err: &mut String
+) -> Bool writes(err) ~ {
+    namesRes = strictNamesList(nodes, namesNode);
+    if namesRes is Result::Err { return setIfaceErrStr(err, &(namesRes as Result::Err).error); };
+    slotsRes = mapNamesToSlots(&(namesRes as Result::Ok).value, srcNameToSlot);
+    if slotsRes is Result::Err { return setIfaceErrStr(err, &(slotsRes as Result::Err).error); };
+    if (slotsRes as Result::Ok).value != *expected {
+        return setIfaceErr(err, if isWrites { "source and lowered writes differ" } else { "source and lowered borrow origins differ" });
+    };
+    return true;
+};
+
+fn verifySourceEffectsAndContract(
+    nodes: &List<AstNode>,
+    sig: &AstSignature,
+    fe: &SourceFunctionEntry,
+    checked: &CheckedInterface,
+    srcNameToSlot: &HashMap<String, Int>,
+    srcSlotSpecs: &List<SelectedParam>,
+    loweredContractBytes: &String,
+    err: &mut String
+) -> Bool writes(err) ~ {
+    if !checkSourceSlotList(nodes, (*sig).fs, srcNameToSlot, &checked.from, false, err) { return false; };
+    if !checkSourceSlotList(nodes, (*sig).ws, srcNameToSlot, &checked.writes, true, err) { return false; };
+
+    srcTermRes = strictSourceTermination(nodes, (*fe).term);
+    if srcTermRes is Result::Err { return setIfaceErrStr(err, &(srcTermRes as Result::Err).error); };
+    lowTermRes = strictTerminationPayload(&checked.arena, checked.terminationNode);
+    if lowTermRes is Result::Err { return setIfaceErrStr(err, &(lowTermRes as Result::Err).error); };
+    if (srcTermRes as Result::Ok).value != (lowTermRes as Result::Ok).value {
+        return setIfaceErr(err, "source and lowered termination differ");
+    };
+
+    srcReqRes = strictValidationList(nodes, (*fe).ins);
+    if srcReqRes is Result::Err { return setIfaceErrStr(err, &(srcReqRes as Result::Err).error); };
+    srcEnsRes = strictValidationList(nodes, (*fe).outs);
+    if srcEnsRes is Result::Err { return setIfaceErrStr(err, &(srcEnsRes as Result::Err).error); };
+    srcSummaryRes = preflightAndSerializeClauses(
+        nodes,
+        srcSlotSpecs,
+        &checked.result,
+        &(srcReqRes as Result::Ok).value,
+        &(srcEnsRes as Result::Ok).value
+    );
+    if srcSummaryRes is Result::Err { return setIfaceErrStr(err, &(srcSummaryRes as Result::Err).error); };
+    if (srcSummaryRes as Result::Ok).value.bytes != *loweredContractBytes {
+        return setIfaceErr(err, "source and lowered contract clauses differ");
+    };
+    return true;
+};
+
+fn verifySourceEntryCorrespondenceWithBytes(
+    source: &AstProgram,
+    d: &DefEntry,
+    checked: &CheckedInterface,
+    loweredContractBytes: &String
+) -> Result<(), String> ~ {
+    feRes = sourceFunctionEntry(source, d);
+    if feRes is Result::Err { return Result::Err { error: (feRes as Result::Err).error }; };
+    fe = (feRes as Result::Ok).value;
+
+    if fe.exports < 0 || fe.exports >= size(&source.nodes) || !(get(&source.nodes, fe.exports) is AstNode::Proofs) || !((get(&source.nodes, fe.exports) as AstNode::Proofs).value is AstProofs::End) {
+        return ifaceErr("unsupported source function exports metadata");
+    };
+    if fe.sig < 0 || fe.sig >= size(&source.nodes) || !(get(&source.nodes, fe.sig) is AstNode::Signature) {
+        return ifaceErr("invalid source signature node");
+    };
+    sig = (get(&source.nodes, fe.sig) as AstNode::Signature).value;
+
+    let srcNameToSlot: HashMap<String, Int> = HashMap::new();
+    let srcSlotSpecs: List<SelectedParam> = [];
+    err = String::new();
+    if !verifySourceSigSlots(&source.nodes, &sig, &fe, checked, &mut srcNameToSlot, &mut srcSlotSpecs, &mut err) {
+        return Result::Err { error: err };
+    };
+    if !verifySourceEffectsAndContract(&source.nodes, &sig, &fe, checked, &srcNameToSlot, &srcSlotSpecs, loweredContractBytes, &mut err) {
+        return Result::Err { error: err };
+    };
+    return Result::Ok { value: () };
+};
+
+fn verifySourceEntryCorrespondence(source: &AstProgram, d: &DefEntry, checked: &CheckedInterface) -> Result<(), String> ~ {
+    dataRes = checkedContractData(checked);
+    if dataRes is Result::Err { return Result::Err { error: (dataRes as Result::Err).error }; };
+    data = (dataRes as Result::Ok).value;
+    return verifySourceEntryCorrespondenceWithBytes(source, d, checked, &data.contractBytes);
+};
+
+fn machineValue(out: &mut String, value: &NativeValueShape) -> () writes(out) ~ {
+    integer(out, value.layout.size); integer(out, value.layout.align);
+    if value.pass is NativePass::Direct {
+        d0 = out.pushStrView("6:direct"); atom(out, (value.pass as NativePass::Direct).llvm.asStr());
+    } else if value.pass is NativePass::Indirect { d1 = out.pushStrView("8:indirect"); }
+    else if value.pass is NativePass::Shared { d2 = out.pushStrView("6:shared"); }
+    else { d3 = out.pushStrView("6:update"); };
+    return ();
+};
+
+fn nativeFingerprint(n: &NativeInterface) -> String ~ {
+    bytes = String::new();
+    d0 = bytes.pushStrView("37:tersus-native-abi-v1-linux-x86_64-elf");
+    atom(&mut bytes, n.declaration.asStr()); atom(&mut bytes, n.symbol.asStr()); atom(&mut bytes, n.runtime.asStr());
+    integer(&mut bytes, size(&n.shape.params));
+    for p in &n.shape.params { machineValue(&mut bytes, p); };
+    result = &n.shape.result;
+    if (*result) is Option::Some {
+        v = (*result) as Option::Some;
+        d1 = bytes.pushStrView("6:result"); machineValue(&mut bytes, &v.value);
+    } else { d2 = bytes.pushStrView("4:void"); };
+    return sha256HexString(&bytes);
+};
+
+fn trailerHas(p: &FullProgram, tag: &Str<'static>, name: &String) -> Bool ~ {
+    for line in &p.trailer {
+        if size(line) > 2 && wordIs(line, 0, tag) {
+            for i in 2..size(line) { if textStrAt(line, i).sameString(name) { return true; }; };
+        };
+    };
+    return false;
+};
+
+fn indexLocalRows(f: &FullFunction) -> HashMap<Int, Int> ~ {
+    let out: HashMap<Int, Int> = HashMap::new();
+    for li in 0..size(&(*f).locals) {
+        row = &get((*f).locals, li);
+        lid = integerAt(&(*row).tokens, 1).unwrapOr(-1);
+        if lid >= 0 {
+            if out.contains(&lid) {
+                out.insert(lid, 0 - 2);
+            } else {
+                out.insert(lid, li);
+            };
+        };
+    };
+    return out;
+};
+
+struct SpecNameListOut { pub values: List<String>, pub next: Int };
+
+fn parseSpecNameList(ts: &List<Token>, at: Int) -> SpecNameListOut
+    [{ affirm at >= 0; affirm at <= size(ts); }]
+    [{ affirm return.next >= 0; affirm return.next <= size(ts); }] ~ {
+    let out: List<String> = [];
+    if at >= size(ts) { return SpecNameListOut { values: out, next: size(ts) }; };
+    n = integerAt(ts, at).unwrapOr(0);
+    if n <= 0 { return SpecNameListOut { values: out, next: at + 1 }; };
+    p = at + 1;
+    for i in 0..n [{ affirm p >= 0; affirm p <= size(ts); }] {
+        if p < size(ts) { out.push(textAt(ts, p)); p = p + 1; };
+    };
+    return SpecNameListOut { values: out, next: p };
+};
+
+struct LocalFnSpec {
+    pub requiresNode: Int,
+    pub ensuresNode: Int,
+    pub hasTerm: Bool,
+    pub termNode: Int,
+    pub specWrites: List<String>,
+    pub specMutParams: List<String>,
+    pub specFrom: List<String>,
+    pub ownEnv: List<EnvEntry>
+};
+
+fn parseLocalFnSpec(f: &FullFunction) -> LocalFnSpec ~ {
+    sp = &f.spec;
+    reqNode = 0;
+    ensNode = 0;
+    hasTerm = false;
+    termNode = 0 - 1;
+    let writes: List<String> = [];
+    let mutParams: List<String> = [];
+    let specFrom: List<String> = [];
+    if size(sp) > 0 && wordIs(sp, 0, "spec") {
+        q = 1;
+        if q < size(sp) && wordIs(sp, q, "requires") {
+            reqNode = integerAt(sp, q + 1).unwrapOr(0);
+            q = if q <= size(sp) - 2 { q + 2 } else { size(sp) };
+        };
+        if q < size(sp) && wordIs(sp, q, "ensures") {
+            ensNode = integerAt(sp, q + 1).unwrapOr(0);
+            q = if q <= size(sp) - 2 { q + 2 } else { size(sp) };
+        };
+        if q < size(sp) && wordIs(sp, q, "termination") {
+            if wordIs(sp, q + 1, "none") {
+                q = if q <= size(sp) - 2 { q + 2 } else { size(sp) };
+            } else {
+                hasTerm = true;
+                termNode = integerAt(sp, q + 1).unwrapOr(0);
+                q = if q <= size(sp) - 2 { q + 2 } else { size(sp) };
+            };
+        };
+        if q < size(sp) && wordIs(sp, q, "writes") { wr = parseSpecNameList(sp, q + 1); writes = wr.values; q = wr.next; };
+        if q < size(sp) && wordIs(sp, q, "mutparams") { mpr = parseSpecNameList(sp, q + 1); mutParams = mpr.values; q = mpr.next; };
+        if q < size(sp) && wordIs(sp, q, "from") { sfr = parseSpecNameList(sp, q + 1); specFrom = sfr.values; q = sfr.next; };
+    };
+    own = envEntries(&f.env, envStart(&f.env));
+    return LocalFnSpec {
+        requiresNode: reqNode,
+        ensuresNode: ensNode,
+        hasTerm: hasTerm,
+        termNode: termNode,
+        specWrites: writes,
+        specMutParams: mutParams,
+        specFrom: specFrom,
+        ownEnv: own
+    };
+};
+
+fn extractSelectedParamsAndEffects(
+    f: &FullFunction,
+    h: &Function,
+    spec: &LocalFnSpec,
+    params: &mut List<SelectedParam>,
+    nativeParams: &mut List<NativeParam>,
+    from: &mut List<Int>,
+    writes: &mut List<Int>,
+    bindings: &mut List<SelectedParamBinding>
+) -> Result<(), String> writes(params, nativeParams, from, writes, bindings) ~ {
+    let slots: HashMap<Int, Int> = HashMap::new();
+    let names: HashMap<String, Int> = HashMap::new();
+    let updates: List<String> = [];
+    localRowById = indexLocalRows(f);
+    for j in 0..size(&(*h).params) {
+        local = get(&(*h).params, j);
+        rowIdx = localRowById.lookup(local, 0 - 1);
+        if rowIdx < 0 || rowIdx >= size(&(*f).locals) { return ifaceErr("missing or unsupported parameter local"); };
+        row = &get((*f).locals, rowIdx);
+        parsed = localDeclAt(&(*row).tokens);
+        if parsed.out is Option::None { return ifaceErr("invalid parameter local"); };
+        param = (parsed.out as Option::Some).value;
+        if !param.named || param.kind != LocalKind::User || slots.contains(&local) || param.name.eqStr("return") || names.contains(&param.name) {
+            return ifaceErr("unsupported parameter local");
+        };
+        mode = if unitIntListHas(&(*h).mutBorrowed, local) { NativeMode::Update } else if unitIntListHas(&(*h).borrowed, local) { NativeMode::Shared } else { NativeMode::Owned };
+        if param.ty is Type::TFloat { return ifaceErr("floating-point parameter is not supported"); };
+        if param.ty is Type::TNamed { return ifaceErr("nominal parameter requires source visibility evidence"); };
+        if !isScalarType(&param.ty) { return ifaceErr("non-scalar parameter is not supported"); };
+        if mode is NativeMode::Update { updates.push(clone(param.name)); };
+        slots.insert(local, j); names.insert(clone(param.name), j);
+        nativeParams.push(NativeParam { ty: clone(param.ty), mode: cloneMode(&mode) });
+        params.push(SelectedParam { local: local, name: param.name, ty: param.ty, mode: mode });
+    };
+    if updates != (*spec).specMutParams { return ifaceErr("lowered update parameters differ from spec"); };
+    if (*h).returns is Type::TRef || (*h).returns is Type::TMutRef {
+        if size(&(*h).from) != 1 || size(&(*spec).specFrom) != 1 { return ifaceErr("expected one result borrow origin"); };
+        slot = slots.lookup(get(&(*h).from, 0), -1);
+        if slot < 0 || slot != names.lookup(get(&(*spec).specFrom, 0), -1) { return ifaceErr("result borrow origins differ"); };
+        from.push(slot);
+    } else if size(&(*h).from) != 0 || size(&(*spec).specFrom) != 0 { return ifaceErr("owned result has borrow origins"); };
+    if !validBorrowOrigins(params, &(*h).returns, from) { return ifaceErr("invalid result borrow mode or referent type"); };
+    for path in &(*spec).specWrites { writes.push(names.lookup(path, -1)); };
+    if !validWrites(params, writes) { return ifaceErr("writes must name distinct update scalar parameters"); };
+    for e in &(*spec).ownEnv {
+        if wordIs(&e.value, 0, "copy") {
+            slot = slots.lookup(integerAt(&e.value, 1).unwrapOr(-1), -1);
+            if slot >= 0 { bindings.push(SelectedParamBinding { name: clone(e.name), param: slot }); };
+        };
+    };
+    return Result::Ok { value: () };
+};
+
+struct CompactContractOut {
+    pub arena: List<AstNode>,
+    pub req: Int,
+    pub ens: Int,
+    pub term: Int,
+    pub isMayDiverge: Bool,
+    pub bytes: String,
+    pub reqDefs: List<String>,
+    pub ensDefs: List<String>
+};
+
+fn prepareCompactContract(
+    arenaIn: &List<AstNode>,
+    spec: &LocalFnSpec,
+    params: &List<SelectedParam>,
+    returns: &Type
+) -> Result<Box<CompactContractOut>, String> ~ {
+    rawTermId = if (*spec).hasTerm { (*spec).termNode } else { -1 };
+    rawTermCheck = strictTerminationPayload(arenaIn, rawTermId);
+    if rawTermCheck is Result::Err { return Result::Err { error: (rawTermCheck as Result::Err).error }; };
+    isMayDiverge = (rawTermCheck as Result::Ok).value;
+    rawReqRes = strictBlockClauses(arenaIn, (*spec).requiresNode);
+    if rawReqRes is Result::Err { return Result::Err { error: (rawReqRes as Result::Err).error }; };
+    rawEnsRes = strictBlockClauses(arenaIn, (*spec).ensuresNode);
+    if rawEnsRes is Result::Err { return Result::Err { error: (rawEnsRes as Result::Err).error }; };
+    rawPre = preflightAndSerializeClauses(arenaIn, params, returns, &(rawReqRes as Result::Ok).value, &(rawEnsRes as Result::Ok).value);
+    if rawPre is Result::Err { return Result::Err { error: (rawPre as Result::Err).error }; };
+    rawPreVal = (rawPre as Result::Ok).value;
+
+    compact = compactArenaRoots(arenaIn, [(*spec).requiresNode, (*spec).ensuresNode, rawTermId]);
+    req = intAtOr(&compact.map, (*spec).requiresNode, -1);
+    ens = intAtOr(&compact.map, (*spec).ensuresNode, -1);
+    term = if (*spec).hasTerm { intAtOr(&compact.map, (*spec).termNode, -1) } else { -1 };
+    if req < 0 || ens < 0 || ((*spec).hasTerm && term < 0) { return ifaceErr("missing compacted roots"); };
+    return Result::Ok {
+        value: Box::new(CompactContractOut {
+            arena: compact.program.nodes,
+            req: req,
+            ens: ens,
+            term: term,
+            isMayDiverge: isMayDiverge,
+            bytes: rawPreVal.bytes,
+            reqDefs: rawPreVal.reqDefs,
+            ensDefs: rawPreVal.ensDefs,
+        })
+    };
+};
+
+fn finalizeProjectedInterface(
+    arenaIn: &List<AstNode>,
+    source: &AstProgram,
+    d: &DefEntry,
+    spec: &LocalFnSpec,
+    returns: Type,
+    params: List<SelectedParam>,
+    nativeParams: List<NativeParam>,
+    from: List<Int>,
+    writes: List<Int>,
+    bindings: List<SelectedParamBinding>,
+    worldReaders: &HashSet<String>,
+    inputReaders: &HashSet<String>,
+    declaration: &String,
+    symbol: &String,
+    runtime: &String
+) -> Result<Box<ProjectedInterface>, String> ~ {
+    compRes = prepareCompactContract(arenaIn, spec, &params, &returns);
+    if compRes is Result::Err { return Result::Err { error: (compRes as Result::Err).error }; };
+    CompactContractOut {
+        arena: arena,
+        req: req,
+        ens: ens,
+        term: term,
+        isMayDiverge: isMayDiverge,
+        bytes: contractBytes,
+        reqDefs: reqDefs,
+        ensDefs: ensDefs
+    } = Box::unbox((compRes as Result::Ok).value);
+    isInput = inputReaders.contains(declaration);
+    isWorld = isInput || worldReaders.contains(declaration);
+    checked = CheckedInterface {
+        declaration: clone(*declaration),
+        params: params,
+        result: clone(returns),
+        from: from,
+        writes: writes,
+        bindings: bindings,
+        arena: arena,
+        requiresNode: req,
+        ensuresNode: ens,
+        terminationNode: term,
+        readsWorld: isWorld,
+        readsInput: isInput,
+    };
+
+    srcCheck = verifySourceEntryCorrespondenceWithBytes(source, d, &checked, &contractBytes);
+    if srcCheck is Result::Err { return Result::Err { error: (srcCheck as Result::Err).error }; };
+
+    fullBytes = String::new();
+    hdrErr = String::new();
+    if !appendCheckedHeaderBytes(&mut fullBytes, &checked, isMayDiverge, &mut hdrErr) {
+        return Result::Err { error: hdrErr };
+    };
+    dCb = fullBytes.pushStr(&contractBytes);
+    digest = sha256HexString(&fullBytes);
+
+    shaped = nativeCallShape([], &nativeParams, Option::Some { value: returns });
+    if shaped is Result::Err { return Result::Err { error: (shaped as Result::Err).error }; };
+    native = NativeInterface { declaration: clone(*declaration), symbol: clone(*symbol), runtime: clone(*runtime), shape: (shaped as Result::Ok).value };
+    abi = nativeFingerprint(&native);
+    if size(&digest.bytes) != 64 || size(&abi.bytes) != 64 { return unsupported("could not hash interface"); };
+    expectation = ImportExpectation { declaration: clone(*declaration), contractFingerprint: digest, nativeFingerprint: abi };
+    return Result::Ok { value: Box::new(ProjectedInterface { checked: checked, native: native, expectation: expectation, reqDefs: reqDefs, ensDefs: ensDefs }) };
+};
+
+fn projectNativeInterfaceWithReadersInner(
+    unit: &E0DirectUnit,
+    worldReaders: &HashSet<String>,
+    inputReaders: &HashSet<String>,
+    declaration: &String,
+    symbol: &String,
+    runtime: &String
+) -> Result<Box<ProjectedInterface>, String> ~ {
+    p = &unit.program;
+    if trailerHas(p, "stubs", declaration) { return unsupported("selected declaration is a source stub"); };
+    i = fnIndex(&(*p).functions, declaration);
+    if i < 0 || i >= size(&(*p).functions) || !trailerHas(p, "declared", declaration) { return unsupported("selected definition is missing"); };
+    f = &get((*p).functions, i);
+    id = (*f).defId;
+    if id < 0 || id >= size(&(*p).defs) { return unsupported("definition has no resolved identity"); };
+    d = &get((*p).defs, id);
+    if (*d).id != id || (*d).canonicalName != declaration || (*d).pkg.eqStr("") || (*d).fileStem.eqStr("") || (*d).kind != DefKind::Fn || (*d).isGhost || (*d).isGeneric || size(&(*d).attrs) != 0 || (*f).meta.kind != FnKind::Fn || (*f).meta.hasExtern || (*f).meta.hasDispatch || (*f).meta.isGeneric || size(&(*f).meta.attrs) != 0 || size(&(*f).blocks) = 0 || symbol.eqStr("") || runtime.eqStr("") {
+        return unsupported("expected an ordinary, qualified definition");
+    };
+    iface = parseAstLines(&unit.ifaceLines);
+    if iface.out is Option::None { return unsupported("missing resolved source interface"); };
+    source = (iface.out as Option::Some).value;
+    header = headerAt(&(*f).header);
+    if header.out is Option::None { return unsupported("invalid lowered signature"); };
+    h = (header.out as Option::Some).value;
+    if size(&h.sizeParams) != 0 || size(&h.typeParams) != 0 || !h.hasReturn {
+        return unsupported("unsupported signature");
+    };
+    spec = parseLocalFnSpec(f);
+    let params: List<SelectedParam> = [];
+    let nativeParams: List<NativeParam> = [];
+    let from: List<Int> = [];
+    let writes: List<Int> = [];
+    let bindings: List<SelectedParamBinding> = [];
+    extRes = extractSelectedParamsAndEffects(f, &h, &spec, &mut params, &mut nativeParams, &mut from, &mut writes, &mut bindings);
+    if extRes is Result::Err { return Result::Err { error: (extRes as Result::Err).error }; };
+    return finalizeProjectedInterface(
+        &(*p).arena, &source, d, &spec, h.returns, params, nativeParams,
+        from, writes, bindings, worldReaders, inputReaders, declaration, symbol, runtime
+    );
+};
+
+fn projectNativeInterfaceWithReaders(
+    unit: &E0DirectUnit,
+    worldReaders: &HashSet<String>,
+    inputReaders: &HashSet<String>,
+    declaration: &String,
+    symbol: &String,
+    runtime: &String
+) -> Result<ProjectedInterface, String> ~ {
+    r = projectNativeInterfaceWithReadersInner(unit, worldReaders, inputReaders, declaration, symbol, runtime);
+    if r is Result::Err { return Result::Err { error: (r as Result::Err).error }; };
+    return Result::Ok { value: Box::unbox((r as Result::Ok).value) };
+};
+
+fn projectNativeInterfaceWithoutEncode(input: &NativeProjectionUnit, declaration: &String, symbol: &String, runtime: &String) -> Result<ProjectedInterface, String> ~ {
+    return projectNativeInterfaceWithReaders(&input.unit, &input.worldReaders, &input.inputReaders, declaration, symbol, runtime);
+};
+
+fn toSelectedImport(c: &CheckedInterface) -> SelectedImport ~ {
+    return SelectedImport {
+        declaration: clone(c.declaration),
+        params: clone(c.params),
+        result: clone(c.result),
+        from: clone(c.from),
+        writes: clone(c.writes),
+        bindings: clone(c.bindings),
+        arena: clone(c.arena),
+        requiresNode: c.requiresNode,
+        ensuresNode: c.ensuresNode,
+        terminationNode: c.terminationNode,
+        readsWorld: c.readsWorld,
+        readsInput: c.readsInput
+    };
+};

@@ -1,0 +1,167 @@
+// Canonical two-role native ABI contract encoding verification (provider + caller) over mir::encode::contracts.
+// Shared identically by E0 op 12 (CLI `lib-build`) and `compiler::nativeabi::verify` (integration tests).
+import std::core::types { Result };
+import std::map::map { HashMap };
+
+import data::ast::ast { AstNode };
+import data::codec::codec { Token };
+
+import mir::abi::nativecalls { NativeMode };
+import mir::abi::selected { SelectedParam };
+import mir::analysis::fninfo { bindSplitLocal, bindSplitOldLocal, ownSplitEnv };
+import mir::encode::contracts {
+    RuleState, applyEntryContractDefs, calleeEnsuresContractWithDefs, exportContractDefs,
+    functionContractWithDefs, functionRequiresContractWithDefs
+};
+import mir::encode::types { ruleProgramEnv };
+import mir::encode::wire { ProofRule, emptyBuildWithLocals };
+import mir::full::records { EnvEntry, entryAt };
+import mir::full::tokens { intToken, word };
+
+fn nativeAbiErr(msg: Str<'static>) -> Result<(), String> ~ {
+    return Result::Err { error: "native interface: ".toString().concatStr(msg) };
+};
+
+fn nativeHasAllDefs(defs: &List<EnvEntry>, expected: &List<String>) -> Bool ~ {
+    for name in expected {
+        if entryAt(defs, name) < 0 { return false; };
+    };
+    return true;
+};
+
+fn nativeHasAllExports(exports: &HashMap<String, List<Token>>, expected: &List<String>) -> Bool ~ {
+    for name in expected {
+        if !exports.contains(name) { return false; };
+    };
+    return true;
+};
+
+fn buildParamCopyEnv(params: &List<SelectedParam>, usePostUpdate: Bool) -> List<EnvEntry> ~ {
+    n = size(params);
+    let own: List<EnvEntry> = [];
+    for i in 0..n {
+        p = get(params, i);
+        loc = if usePostUpdate && p.mode is NativeMode::Update { n + 1 + i } else { 1 + i };
+        own.push(EnvEntry { name: clone(p.name), value: [word(String::fromStr("copy")), intToken(loc)] });
+    };
+    return own;
+};
+
+fn checkNativeRoleContractEncoding(
+    isProvider: Bool,
+    arena: &List<AstNode>,
+    params: &List<SelectedParam>,
+    requiresNode: Int,
+    ensuresNode: Int,
+    expectedReqDefs: &List<String>,
+    expectedEnsDefs: &List<String>
+) -> Result<(), String> ~ {
+    n = size(params);
+    let emptyRules: HashMap<String, ProofRule> = HashMap::new();
+    penv = ruleProgramEnv(clone(*arena), emptyRules);
+    entryOwn = buildParamCopyEnv(params, false);
+    initState = emptyBuildWithLocals(2 * n + 1);
+    init = RuleState { ok: true, extra: [], steps: [], state: initState, env: ownSplitEnv(entryOwn), nextLocal: 0 };
+    req = if isProvider {
+        functionRequiresContractWithDefs(&penv, requiresNode, init)
+    } else {
+        functionContractWithDefs(&penv, requiresNode, false, init)
+    };
+    reqRs = req.ruleState;
+    reqDefs = req.defs;
+    reqOk = reqRs.ok && nativeHasAllDefs(&reqDefs, expectedReqDefs) && (!isProvider || nativeHasAllExports(&reqRs.state.exports, expectedReqDefs));
+    if !reqOk {
+        return nativeAbiErr(
+            if !reqRs.ok {
+                if isProvider { "provider requires encoding failed" } else { "caller requires encoding failed" }
+            } else if isProvider {
+                "provider requires missing exported definition"
+            } else {
+                "caller requires missing exported definition"
+            }
+        );
+    };
+
+    retOwn = buildParamCopyEnv(params, true);
+    retEnv = ownSplitEnv(retOwn);
+    for i in 0..n {
+        p = get(params, i);
+        if p.mode is NativeMode::Update {
+            retEnv = bindSplitOldLocal(retEnv, clone(p.name), 1 + i);
+        };
+    };
+    retEnv = bindSplitLocal(retEnv, String::fromStr("return"), 0);
+    if isProvider {
+        retEnv = applyEntryContractDefs(&penv, retEnv, &reqDefs);
+    };
+
+    ensInit = RuleState {
+        ok: true,
+        extra: reqRs.extra,
+        steps: reqRs.steps,
+        state: reqRs.state,
+        env: retEnv,
+        nextLocal: 0,
+    };
+    ens = if isProvider {
+        functionContractWithDefs(&penv, ensuresNode, false, ensInit)
+    } else {
+        calleeEnsuresContractWithDefs(&penv, &reqDefs, ensuresNode, ensInit)
+    };
+    ensRs = ens.ruleState;
+    ensDefs = ens.defs;
+    ensOk = ensRs.ok;
+    finalState = if isProvider {
+        exportContractDefs(ensRs.state, &ensDefs)
+    } else {
+        s1 = exportContractDefs(ensRs.state, &reqDefs);
+        exportContractDefs(s1, &ensDefs)
+    };
+    if !ensOk || !nativeHasAllDefs(&ensDefs, expectedEnsDefs) || !nativeHasAllExports(&finalState.exports, expectedReqDefs) || !nativeHasAllExports(&finalState.exports, expectedEnsDefs) {
+        return nativeAbiErr(
+            if !ensOk {
+                if isProvider { "provider ensures encoding failed" } else { "caller ensures encoding failed" }
+            } else if isProvider {
+                "provider ensures missing exported definition"
+            } else {
+                "caller ensures missing exported definition"
+            }
+        );
+    };
+    return Result::Ok { value: () };
+};
+
+fn checkNativeProviderContractEncoding(
+    arena: &List<AstNode>,
+    params: &List<SelectedParam>,
+    requiresNode: Int,
+    ensuresNode: Int,
+    expectedReqDefs: &List<String>,
+    expectedEnsDefs: &List<String>
+) -> Result<(), String> ~ {
+    return checkNativeRoleContractEncoding(true, arena, params, requiresNode, ensuresNode, expectedReqDefs, expectedEnsDefs);
+};
+
+fn checkNativeCallerContractEncoding(
+    arena: &List<AstNode>,
+    params: &List<SelectedParam>,
+    requiresNode: Int,
+    ensuresNode: Int,
+    expectedReqDefs: &List<String>,
+    expectedEnsDefs: &List<String>
+) -> Result<(), String> ~ {
+    return checkNativeRoleContractEncoding(false, arena, params, requiresNode, ensuresNode, expectedReqDefs, expectedEnsDefs);
+};
+
+fn checkNativeContractEncodingWithExpected(
+    arena: &List<AstNode>,
+    params: &List<SelectedParam>,
+    requiresNode: Int,
+    ensuresNode: Int,
+    expectedReqDefs: &List<String>,
+    expectedEnsDefs: &List<String>
+) -> Result<(), String> ~ {
+    prov = checkNativeProviderContractEncoding(arena, params, requiresNode, ensuresNode, expectedReqDefs, expectedEnsDefs);
+    if prov is Result::Err { return prov; };
+    return checkNativeCallerContractEncoding(arena, params, requiresNode, ensuresNode, expectedReqDefs, expectedEnsDefs);
+};

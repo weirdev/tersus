@@ -1,0 +1,1539 @@
+// Phase 1 D3 integration suite: verified library objects, dependency-role elaboration,
+// protected roots, complete pre-filtering obligation ledger, resolver facts, global composition
+// contributions, isolated staging, dedicated Linux x86-64 ET_REL audit, and atomic immutable publication.
+import std::core::types { Option, Result };
+import std::fs::fs { removeFile };
+import std::io::io { SeekFrom, readAll };
+import std::map::map { HashMap };
+import std::os::linux { Memfd };
+import std::process { Command, Stdio, id };
+import std::set::set { HashSet };
+import std::sys::exit { rtEntryFinish };
+
+import compiler::bootstrap { CompileSettings, compileIrToObjectIsolated, compileWholeIr };
+import compiler::capture { CaptureOpts, PkgRoot, captureFileEntrySync };
+import compiler::elf::reloc { auditRelocObjectPath, defaultAllowedRuntimeUndefined };
+import compiler::handoff { ResolverInventory };
+import compiler::nativeabi::obligations {
+    AttributedAssumption, ExpectedObligations, GlobalContributions, ObligationSummary, VerifiedBridgeEntry,
+    bridgeFunctionSpecDigest, reconcileAndFilterObligations
+};
+import compiler::nativeabi::store {
+    PublishInputs, nativeExportSymbol, publishLibraryArtifact, renderArtifactManifest, verifyPublishedArtifact
+};
+import compiler::nativeabi::verify { loadNativeProjectionUnit, projectNativeInterface };
+import compiler::os {
+    ExecOut, ensureDir, execMemfd, execOutFromStatus, getEnvStr, isFile, joinPath, joinPathStr,
+    readFileAll, removeTree, sha256String, startWorker, writeFileMode
+};
+import compiler::proof { EncodedFrame };
+import compiler::proofbatch { BatchKind, evaluateValidatorExec };
+import data::ast::ast { AstName, AstNode };
+import data::defs::defs { DefEntry, DefKind, emptyDefEntry };
+import data::meta::meta { FnKind, MirAttr, defaultFnMeta };
+import mir::full::full { FullBlock, FullFunction, FullProgram };
+import mir::full::read { noFull };
+import mir::full::tokens { intToken, name, word };
+
+fn fail(msg: &Str<'static>) -> Int ~ {
+    d0 = "FAIL native_lib_build: ".printError();
+    d1 = msg.printError();
+    d2 = "\n".printError();
+    return 1;
+};
+
+fn failDetail(msg: &Str<'static>, out: &ExecOut) -> Int ~ {
+    d0 = fail(msg);
+    d1 = "--- stdout ---\n".printError();
+    d2 = out.stdout.printError();
+    d3 = "--- stderr ---\n".printError();
+    d4 = out.stderr.printError();
+    return 1;
+};
+
+fn writeStr<'a>(path: &String, text: &Str<'a>) -> Bool ~ {
+    return writeFileMode(path, text.toString(), 420);
+};
+
+fn runCmd(exe: &String, args: &List<String>) -> ExecOut ~ {
+    bad = ExecOut { ok: false, exitedZero: false, code: 0 - 1, signaled: false, stdout: String::new(), stderr: String::new() };
+    outR = Memfd::create("lib-out", false);
+    if outR is Result::Err { return bad; };
+    outM = outR.unwrap();
+    errR = Memfd::create("lib-err", false);
+    if errR is Result::Err { return bad; };
+    errM = errR.unwrap();
+    cmd = Command::new(exe.asStr())
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::fromRawFd(outM.asRawFd()))
+        .stderr(Stdio::fromRawFd(errM.asRawFd()));
+    sr = cmd.status();
+    if sr is Result::Err { return bad; };
+    st = (sr as Result::Ok).value;
+    if (outM.seek(SeekFrom::Start { pos: 0 }) is Result::Err) || (errM.seek(SeekFrom::Start { pos: 0 }) is Result::Err) {
+        return bad;
+    };
+    outRead = readAll(&mut outM, 67108864);
+    errRead = readAll(&mut errM, 16777216);
+    if (outRead is Result::Err) || (errRead is Result::Err) { return bad; };
+    return execOutFromStatus(st, String::fromBytes((outRead as Result::Ok).value), String::fromBytes((errRead as Result::Ok).value));
+};
+
+fn lineValue<'a>(text: &String, prefix: Str<'a>) -> String ~ {
+    n = size(&text.bytes);
+    pos = 0;
+    while pos < n [{ affirm pos >= 0; affirm pos <= n; }] ~ {
+        nl = text.find(toByte(10), pos);
+        line = text.sub(pos, nl);
+        rest = line.stripPrefix(prefix);
+        if rest is Option::Some {
+            return (rest as Option::Some).value.toString();
+        };
+        pos = if nl < n { nl + 1 } else { n };
+    };
+    return String::new();
+};
+
+fn findExportLine(text: &String, decl: &String) -> String ~ {
+    pref = "EXPORT ".concatString(decl).concatStr(" ");
+    pv = pref.asStr();
+    return lineValue(text, pv);
+};
+
+fn splitSpaces(s: &String) -> List<String> ~ {
+    let out: List<String> = [];
+    sv = s.asStr();
+    n = sv.bytes.len;
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; affirm n = sv.bytes.len; }] ~ {
+        while i < n && toInt(sv.get(i)) = 32
+            [{ affirm i >= 0; affirm i <= n; affirm n = sv.bytes.len; }] ~ { i = i + 1; };
+        start = i;
+        while i < n && toInt(sv.get(i)) != 32
+            [{ affirm i >= start; affirm i <= n; affirm n = sv.bytes.len; }] ~ { i = i + 1; };
+        if i > start { out.push(sv.sub(start, i).toString()); };
+    };
+    return out;
+};
+
+fn libBuildArgs(repoRoot: &String, cacheDir: &String, pkgDir: &String, extra: &List<String>) -> List<String> ~ {
+    let args: List<String> = [
+        String::fromStr("--repo-root"), clone(*repoRoot),
+        String::fromStr("--cache-dir"), clone(*cacheDir),
+        String::fromStr("lib-build"), clone(*pkgDir)
+    ];
+    for a in extra { args.push(clone(a)); };
+    return args;
+};
+
+// Direct unit tests for the pre-filtering obligation ledger: missing witness, missing rule,
+// missing export, mismatched physical bridge evidence (listAsSlice/listSubSlice), zero physical frames,
+// missing core validation, and non-std physicalBridge masquerade.
+fn testObligationLedgerUnit() -> Int ~ {
+    p = noFull();
+    // Build two bridge functions in std::core::storage: listAsSlice and listSubSlice.
+    dSlice = emptyDefEntry();
+    dSlice.id = 0;
+    dSlice.kind = DefKind::Fn;
+    dSlice.canonicalName = String::fromStr("std$core$storage$listAsSlice");
+    dSlice.displayName = String::fromStr("listAsSlice");
+    dSlice.pkg = String::fromStr("std");
+    dSlice.modu = String::fromStr("core");
+    dSlice.fileStem = String::fromStr("storage");
+
+    dSub = emptyDefEntry();
+    dSub.id = 1;
+    dSub.kind = DefKind::Fn;
+    dSub.canonicalName = String::fromStr("std$core$storage$listSubSlice");
+    dSub.displayName = String::fromStr("listSubSlice");
+    dSub.pkg = String::fromStr("std");
+    dSub.modu = String::fromStr("core");
+    dSub.fileStem = String::fromStr("storage");
+
+    dUser = emptyDefEntry();
+    dUser.id = 2;
+    dUser.kind = DefKind::Fn;
+    dUser.canonicalName = String::fromStr("evil$api$fakeBridge");
+    dUser.displayName = String::fromStr("fakeBridge");
+    dUser.pkg = String::fromStr("evil");
+    dUser.modu = String::fromStr("api");
+    dUser.fileStem = String::fromStr("api");
+
+    p.defs = [dSlice, dSub, dUser];
+
+    mSlice = defaultFnMeta(FnKind::Fn);
+    mSlice.defId = 0;
+    mSlice.attrs = [MirAttr { name: String::fromStr("model"), hasArg: true, arg: String::fromStr("sliceFromSeq"), isStr: false }];
+    // Distinct AST nodes in p.arena (indices 1, 2, 3, 4) so canonical AST hashing is tested,
+    // including same-AST-at-different-raw-IDs matching and different-AST-at-same-raw-ID rejecting!
+    p.arena = [
+        AstNode::Name { value: AstName::End },
+        AstNode::Name { value: AstName::Part { text: String::fromStr("slice_req"), tail: 0 } },
+        AstNode::Name { value: AstName::Part { text: String::fromStr("slice_ens"), tail: 0 } },
+        AstNode::Name { value: AstName::Part { text: String::fromStr("sub_req"), tail: 0 } },
+        AstNode::Name { value: AstName::Part { text: String::fromStr("sub_ens"), tail: 0 } }
+    ];
+    fSlice = FullFunction {
+        defId: 0,
+        header: [word(String::fromStr("function")), name(String::fromStr("std$core$storage$listAsSlice"))],
+        meta: mSlice,
+        spec: [word(String::fromStr("spec")), word(String::fromStr("req")), intToken(1), word(String::fromStr("ens")), intToken(2), word(String::fromStr("term")), word(String::fromStr("none"))],
+        env: [],
+        locals: [],
+        loops: [],
+        blocks: [FullBlock { id: 0, lines: [[word(String::fromStr("return"))]] }]
+    };
+
+    mSub = defaultFnMeta(FnKind::Fn);
+    mSub.defId = 1;
+    mSub.attrs = [MirAttr { name: String::fromStr("model"), hasArg: true, arg: String::fromStr("physicalBridge"), isStr: false }];
+    fSub = FullFunction {
+        defId: 1,
+        header: [word(String::fromStr("function")), name(String::fromStr("std$core$storage$listSubSlice"))],
+        meta: mSub,
+        spec: [word(String::fromStr("spec")), word(String::fromStr("req")), intToken(3), word(String::fromStr("ens")), intToken(4), word(String::fromStr("term")), word(String::fromStr("none"))],
+        env: [],
+        locals: [],
+        loops: [],
+        blocks: [FullBlock { id: 0, lines: [[word(String::fromStr("return"))]] }]
+    };
+
+    mEvil = defaultFnMeta(FnKind::Fn);
+    mEvil.defId = 2;
+    mEvil.attrs = [MirAttr { name: String::fromStr("model"), hasArg: true, arg: String::fromStr("physicalBridge"), isStr: false }];
+    fEvil = FullFunction {
+        defId: 2,
+        header: [word(String::fromStr("function")), name(String::fromStr("evil$api$fakeBridge"))],
+        meta: mEvil,
+        spec: [],
+        env: [],
+        locals: [],
+        loops: [],
+        blocks: [FullBlock { id: 0, lines: [[word(String::fromStr("return"))]] }]
+    };
+
+    p.functions = [fSlice, fSub, fEvil];
+
+    // 1. Missing conversion witness MUST be rejected!
+    expWit = ExpectedObligations {
+        exports: [String::fromStr("pkg$api$f")],
+        bodiesAndSupport: [String::fromStr("pkg$api$f")],
+        coveredCopies: [],
+        generics: [],
+        rules: [],
+        conversionWitnesses: [String::fromStr("function conversion pkg$api$helper #1")],
+        conversionCount: 1
+    };
+    let emptyBridges: HashMap<String, VerifiedBridgeEntry> = HashMap::new();
+    rMissWit = reconcileAndFilterObligations(
+        &p,
+        &expWit,
+        [EncodedFrame { name: String::fromStr("pkg$api$f"), payload: String::fromStr("p") }],
+        &emptyBridges,
+        false
+    );
+    if rMissWit.ok || !rMissWit.error.contains("missing function conversion witness") {
+        return fail("reconcileAndFilterObligations failed to reject missing conversion witness");
+    };
+
+    // 2. Missing proof rule MUST be rejected!
+    expRule = ExpectedObligations {
+        exports: [String::fromStr("pkg$api$f")],
+        bodiesAndSupport: [String::fromStr("pkg$api$f")],
+        coveredCopies: [],
+        generics: [],
+        rules: [String::fromStr("rule pkg$api$myRule")],
+        conversionWitnesses: [],
+        conversionCount: 0
+    };
+    rMissRule = reconcileAndFilterObligations(
+        &p,
+        &expRule,
+        [EncodedFrame { name: String::fromStr("pkg$api$f"), payload: String::fromStr("p") }],
+        &emptyBridges,
+        false
+    );
+    if rMissRule.ok || !rMissRule.error.contains("missing encoded proof rule") {
+        return fail("reconcileAndFilterObligations failed to reject missing proof rule");
+    };
+
+    // 3. Canonical AST physical bridge digest:
+    //    - same AST renumbered to different arena IDs MUST produce IDENTICAL digest
+    //    - different AST at the SAME raw arena IDs MUST produce DIFFERENT digest
+    //    - listAsSlice carrying listSubSlice's digest MUST be REJECTED!
+    subDigest = bridgeFunctionSpecDigest(&get(p.functions, 1), &p.arena);
+    sliceDigest = bridgeFunctionSpecDigest(&get(p.functions, 0), &p.arena);
+    if subDigest = sliceDigest {
+        return fail("test setup error: listAsSlice and listSubSlice spec digests collided");
+    };
+    let shiftedArena: List<AstNode> = [
+        AstNode::Name { value: AstName::End },
+        AstNode::Name { value: AstName::End },
+        AstNode::Name { value: AstName::End },
+        AstNode::Name { value: AstName::Part { text: String::fromStr("slice_req"), tail: 0 } },
+        AstNode::Name { value: AstName::Part { text: String::fromStr("slice_ens"), tail: 0 } }
+    ];
+    fSliceShifted = clone(get(&p.functions, 0));
+    fSliceShifted.spec = [word(String::fromStr("spec")), word(String::fromStr("req")), intToken(3), word(String::fromStr("ens")), intToken(4), word(String::fromStr("term")), word(String::fromStr("none"))];
+    if bridgeFunctionSpecDigest(&fSliceShifted, &shiftedArena) != sliceDigest {
+        return fail("canonical AST bridgeFunctionSpecDigest changed after arena ID renumbering!");
+    };
+    let tamperedArena: List<AstNode> = [
+        AstNode::Name { value: AstName::End },
+        AstNode::Name { value: AstName::Part { text: String::fromStr("TAMPERED_req"), tail: 0 } },
+        AstNode::Name { value: AstName::Part { text: String::fromStr("slice_ens"), tail: 0 } }
+    ];
+    if bridgeFunctionSpecDigest(&get(p.functions, 0), &tamperedArena) = sliceDigest {
+        return fail("canonical AST bridgeFunctionSpecDigest collided on different AST with same raw node IDs!");
+    };
+    // 3b. Dropped generic with zero validated frames MUST be rejected!
+    expDropGen = ExpectedObligations {
+        exports: [String::fromStr("pkg$api$f")],
+        bodiesAndSupport: [String::fromStr("pkg$api$f")],
+        coveredCopies: [],
+        generics: [String::fromStr("pkg$api$uncalledGen")],
+        rules: [],
+        conversionWitnesses: [],
+        conversionCount: 0
+    };
+    rDropGen = reconcileAndFilterObligations(
+        &p,
+        &expDropGen,
+        [EncodedFrame { name: String::fromStr("pkg$api$f"), payload: String::fromStr("p") }],
+        &emptyBridges,
+        false
+    );
+    if rDropGen.ok || !rDropGen.error.contains("removed generic lacks validated frame") {
+        return fail("reconcileAndFilterObligations failed to reject dropped uncalled generic");
+    };
+    // 3c. Covered generated copy with origin ONLY in prog.functions (no validated frame) MUST be rejected!
+    expBadCov = ExpectedObligations {
+        exports: [String::fromStr("pkg$api$f")],
+        bodiesAndSupport: [String::fromStr("pkg$api$f")],
+        coveredCopies: [String::fromStr("evil$api$fakeBridge<Int>")],
+        generics: [],
+        rules: [],
+        conversionWitnesses: [],
+        conversionCount: 0
+    };
+    rBadCov = reconcileAndFilterObligations(
+        &p,
+        &expBadCov,
+        [EncodedFrame { name: String::fromStr("pkg$api$f"), payload: String::fromStr("p") }],
+        &emptyBridges,
+        false
+    );
+    if rBadCov.ok || !rBadCov.error.contains("lacks validated covering frame") {
+        return fail("reconcileAndFilterObligations credited progFnByName without validated covering frame");
+    };
+    let badBridges: HashMap<String, VerifiedBridgeEntry> = HashMap::new();
+    badBridges.insert(String::fromStr("std$core$storage$listAsSlice"), VerifiedBridgeEntry {
+        canonicalName: String::fromStr("std$core$storage$listAsSlice"),
+        modelTag: String::fromStr("sliceFromSeq"),
+        specDigest: clone(subDigest),
+        verifiedFrameNames: [String::fromStr("std$core$storage$listAsSlice<Int>")]
+    });
+    expBasic = ExpectedObligations {
+        exports: [String::fromStr("pkg$api$f")],
+        bodiesAndSupport: [String::fromStr("pkg$api$f")],
+        coveredCopies: [],
+        generics: [],
+        rules: [],
+        conversionWitnesses: [],
+        conversionCount: 0
+    };
+    rBadBridge = reconcileAndFilterObligations(
+        &p,
+        &expBasic,
+        [
+            EncodedFrame { name: String::fromStr("pkg$api$f"), payload: String::fromStr("p") },
+            EncodedFrame { name: String::fromStr("std$core$storage$listAsSlice<Int>"), payload: String::fromStr("b") }
+        ],
+        &badBridges,
+        true
+    );
+    if rBadBridge.ok || !rBadBridge.error.contains("mismatched physical bridge evidence") {
+        return fail("reconcileAndFilterObligations failed to reject mismatched physical bridge evidence (listAsSlice/listSubSlice)");
+    };
+
+    // 4. Bridge with zero validated physical frames -> REJECTED!
+    let zeroBridges: HashMap<String, VerifiedBridgeEntry> = HashMap::new();
+    zeroBridges.insert(String::fromStr("std$core$storage$listAsSlice"), VerifiedBridgeEntry {
+        canonicalName: String::fromStr("std$core$storage$listAsSlice"),
+        modelTag: String::fromStr("sliceFromSeq"),
+        specDigest: clone(sliceDigest),
+        verifiedFrameNames: []
+    });
+    rZeroBridge = reconcileAndFilterObligations(
+        &p,
+        &expBasic,
+        [
+            EncodedFrame { name: String::fromStr("pkg$api$f"), payload: String::fromStr("p") },
+            EncodedFrame { name: String::fromStr("std$core$storage$listAsSlice<Int>"), payload: String::fromStr("b") }
+        ],
+        &zeroBridges,
+        true
+    );
+    if rZeroBridge.ok || !rZeroBridge.error.contains("zero validated physical frames") {
+        return fail("reconcileAndFilterObligations failed to reject physical bridge with zero validated physical frames");
+    };
+
+    // 5. Bridge removal with hasCore = false -> REJECTED!
+    let okBridges: HashMap<String, VerifiedBridgeEntry> = HashMap::new();
+    okBridges.insert(String::fromStr("std$core$storage$listAsSlice"), VerifiedBridgeEntry {
+        canonicalName: String::fromStr("std$core$storage$listAsSlice"),
+        modelTag: String::fromStr("sliceFromSeq"),
+        specDigest: clone(sliceDigest),
+        verifiedFrameNames: [String::fromStr("std$core$storage$listAsSlice<Int>")]
+    });
+    rNoCore = reconcileAndFilterObligations(
+        &p,
+        &expBasic,
+        [
+            EncodedFrame { name: String::fromStr("pkg$api$f"), payload: String::fromStr("p") },
+            EncodedFrame { name: String::fromStr("std$core$storage$listAsSlice<Int>"), payload: String::fromStr("b") }
+        ],
+        &okBridges,
+        false
+    );
+    if rNoCore.ok || !rNoCore.error.contains("without core physical validation") {
+        return fail("reconcileAndFilterObligations failed to reject physical bridge removal without core validation");
+    };
+
+    // 6. Non-std function masquerading with @model(physicalBridge) -> REJECTED!
+    rEvil = reconcileAndFilterObligations(
+        &p,
+        &expBasic,
+        [
+            EncodedFrame { name: String::fromStr("pkg$api$f"), payload: String::fromStr("p") },
+            EncodedFrame { name: String::fromStr("evil$api$fakeBridge"), payload: String::fromStr("e") }
+        ],
+        &emptyBridges,
+        true
+    );
+    if rEvil.ok || !rEvil.error.contains("non-std physical bridge rejected") {
+        return fail("reconcileAndFilterObligations failed to reject non-std physicalBridge masquerade");
+    };
+
+    // 7. Exact matching physical bridge evidence with hasCore = true -> ACCEPTED and bridge filtered!
+    rOkBridge = reconcileAndFilterObligations(
+        &p,
+        &expBasic,
+        [
+            EncodedFrame { name: String::fromStr("pkg$api$f"), payload: String::fromStr("p") },
+            EncodedFrame { name: String::fromStr("std$core$storage$listAsSlice<Int>"), payload: String::fromStr("b") }
+        ],
+        &okBridges,
+        true
+    );
+    if !rOkBridge.ok || size(&rOkBridge.framesToCheck) != 1 || rOkBridge.summary.bridgeCount != 1 {
+        return fail("reconcileAndFilterObligations rejected exact verified physical bridge evidence");
+    };
+
+    return 0;
+};
+
+// Direct unit tests for nonzero validator exit refusal, isolated staging, and ET_REL audit rejections.
+fn testNonzeroValidatorAndRelocAudit(work: &String, clangPath: &String) -> Int ~ {
+    // 1. Nonzero validator exit with valid-looking stdout MUST be rejected!
+    fakeVal = joinPathStr(work, "fake-validator.sh");
+    if !writeFileMode(&fakeVal, String::fromStr("#!/bin/sh\necho 'VALID'\nexit 1\n"), 493) {
+        return fail("could not write fake validator script");
+    };
+    execRes = execMemfd(&fakeVal, [], String::new(), false);
+    if execRes.exitedZero {
+        return fail("execMemfd reported exitedZero=true on exit 1 script");
+    };
+    let fNames: List<String> = [String::fromStr("pkg$api$f")];
+    bOut = evaluateValidatorExec(0, 1, &fNames, &execRes);
+    if !(bOut.kind is BatchKind::ExecError) {
+        return fail("evaluateValidatorExec did not reject nonzero validator exit with VALID stdout");
+    };
+
+    // 2. Staging isolation: stale destination file is NEVER credited by fresh per-build compileWholeIr!
+    stageDir = joinPathStr(work, "stage-test");
+    if !ensureDir(&stageDir) { return fail("could not create staging test dir"); };
+    staleObj = joinPathStr(&stageDir, "stale.o");
+    staleContent = String::fromStr("CORRUPT_STALE_OBJECT_BYTES");
+    if !writeFileMode(&staleObj, &staleContent, 420) {
+        return fail("could not write stale object fixture");
+    };
+    symA = String::fromStr("__tersus_native_v1_stageA");
+    irA = String::fromStr("define i64 @__tersus_native_v1_stageA(i64 noundef %x) nounwind {\nentry:\n  %r = add i64 %x, 11\n  ret i64 %r\n}\n");
+    freshSettings = CompileSettings { args: [String::fromStr("-O2")], targetAttrs: String::new(), remarks: false };
+    cFresh = compileWholeIr(clangPath, clone(irA), &staleObj, &freshSettings, &stageDir, false);
+    if !cFresh.ok { return fail("compileWholeIr failed when overwriting stale destination"); };
+    rdFresh = readFileAll(&staleObj);
+    if !rdFresh.ok || rdFresh.value = staleContent {
+        return fail("compileWholeIr credited pre-existing stale destination file!");
+    };
+    let expA: HashSet<String> = HashSet::new();
+    expA.insert(clone(symA));
+    allowedU = defaultAllowedRuntimeUndefined();
+    audFresh = auditRelocObjectPath(&staleObj, &expA, &allowedU);
+    if !audFresh.ok { return fail("freshly compiled object failed ET_REL audit"); };
+
+    // Two isolated compiles produce two distinct staging paths and valid ET_REL objects.
+    iso1 = compileIrToObjectIsolated(clone(*clangPath), clone(irA), String::fromStr("-O2"), clone(stageDir), true);
+    iso2 = compileIrToObjectIsolated(clone(*clangPath), clone(irA), String::fromStr("-O2"), clone(stageDir), true);
+    if !iso1.ok || !iso2.ok { return fail("compileIrToObjectIsolated failed"); };
+    if iso1.value = iso2.value { return fail("compileIrToObjectIsolated reused identical staging path"); };
+
+    // 3. ET_REL audit negative cases:
+    // 3a. Rejects ET_EXEC (/proc/self/exe).
+    audExec = auditRelocObjectPath(String::fromStr("/proc/self/exe"), &expA, &allowedU);
+    if audExec.ok { return fail("ET_REL audit accepted ET_EXEC /proc/self/exe"); };
+
+    // 3b. Rejects leaked private global symbol (extra STB_GLOBAL not in expectedExports).
+    irLeak = String::fromStr("define i64 @leaked_helper(i64 %x) nounwind { entry: ret i64 %x }\ndefine i64 @__tersus_native_v1_stageA(i64 %x) nounwind { entry: %r = call i64 @leaked_helper(i64 %x)\n ret i64 %r }\n");
+    isoLeak = compileIrToObjectIsolated(clone(*clangPath), irLeak, String::fromStr("-O2"), clone(stageDir), true);
+    if !isoLeak.ok { return fail("could not compile leaked-global fixture"); };
+    audLeak = auditRelocObjectPath(&isoLeak.value, &expA, &allowedU);
+    if audLeak.ok || !audLeak.error.contains("unexpected defined global symbol") {
+        return fail("ET_REL audit failed to reject leaked private STB_GLOBAL symbol");
+    };
+
+    // 3c. Rejects unexpected undefined symbol (e.g., unknown_ext_fn).
+    irUndef = String::fromStr("declare i64 @unknown_ext_fn(i64)\ndefine i64 @__tersus_native_v1_stageA(i64 %x) nounwind { entry: %r = call i64 @unknown_ext_fn(i64 %x)\n ret i64 %r }\n");
+    isoUndef = compileIrToObjectIsolated(clone(*clangPath), irUndef, String::fromStr("-O2"), clone(stageDir), true);
+    if !isoUndef.ok { return fail("could not compile unexpected-undef fixture"); };
+    audUndef = auditRelocObjectPath(&isoUndef.value, &expA, &allowedU);
+    if audUndef.ok || !audUndef.error.contains("unexpected undefined symbol") {
+        return fail("ET_REL audit failed to reject unexpected undefined external symbol");
+    };
+
+    // 3d. Rejects STB_WEAK symbol.
+    irWeak = String::fromStr("define weak i64 @__tersus_native_v1_stageA(i64 %x) nounwind { entry: ret i64 %x }\n");
+    isoWeak = compileIrToObjectIsolated(clone(*clangPath), irWeak, String::fromStr("-O2"), clone(stageDir), true);
+    if !isoWeak.ok { return fail("could not compile weak-symbol fixture"); };
+    audWeak = auditRelocObjectPath(&isoWeak.value, &expA, &allowedU);
+    if audWeak.ok || !audWeak.error.contains("STB_WEAK") {
+        return fail("ET_REL audit failed to reject STB_WEAK global symbol");
+    };
+
+    // 3e. Rejects missing expected export.
+    let expMissing: HashSet<String> = HashSet::new();
+    expMissing.insert(clone(symA));
+    expMissing.insert(String::fromStr("__tersus_native_v1_missing_fn"));
+    audMiss = auditRelocObjectPath(&iso1.value, &expMissing, &allowedU);
+    if audMiss.ok || !audMiss.error.contains("missing expected exported global symbol") {
+        return fail("ET_REL audit failed to reject missing expected exported global symbol");
+    };
+
+    // 3f. Rejects forbidden .init_array section.
+    irInit = String::fromStr("@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @__tersus_native_v1_stageA, ptr null }]\ndefine i64 @__tersus_native_v1_stageA(i64 %x) nounwind { entry: ret i64 %x }\n");
+    isoInit = compileIrToObjectIsolated(clone(*clangPath), irInit, String::fromStr("-O2"), clone(stageDir), true);
+    if !isoInit.ok { return fail("could not compile init_array fixture"); };
+    audInit = auditRelocObjectPath(&isoInit.value, &expA, &allowedU);
+    if audInit.ok {
+        return fail("ET_REL audit failed to reject object with forbidden .init_array section");
+    };
+
+    // 3g. Rejects forbidden SHF_TLS section (thread_local global with volatile load so -O2 emits .tbss / STT_TLS).
+    irTls = String::fromStr("@tls_var = internal thread_local global i64 0, align 8\ndefine i64 @__tersus_native_v1_stageA(i64 %x) nounwind { entry: %v = load volatile i64, ptr @tls_var\n %r = add i64 %x, %v\n ret i64 %r }\n");
+    isoTls = compileIrToObjectIsolated(clone(*clangPath), irTls, String::fromStr("-O2"), clone(stageDir), true);
+    if !isoTls.ok { return fail("could not compile TLS fixture"); };
+    audTls = auditRelocObjectPath(&isoTls.value, &expA, &allowedU);
+    if audTls.ok {
+        return fail("ET_REL audit failed to reject object with SHF_TLS / TLS relocation");
+    };
+
+    return 0;
+};
+
+fn testAll() -> Int ~ {
+    binEnv = getEnvStr("TERSUS_BIN");
+    if !binEnv.ok || size(&binEnv.value.bytes) = 0 {
+        return fail("TERSUS_BIN is required");
+    };
+    tersusBin = binEnv.value;
+    rootEnv = getEnvStr("TERSUS_ROOT");
+    repoRoot = if rootEnv.ok && size(&rootEnv.value.bytes) > 0 { rootEnv.value } else { String::fromStr(".") };
+    clangEnv = getEnvStr("TERSUS_CLANG");
+    clangPath = if clangEnv.ok && size(&clangEnv.value.bytes) > 0 { clangEnv.value } else { String::fromStr("/usr/bin/clang") };
+
+    work = "/tmp/tersus-native-lib-build-test-".concatString(String::fromInt(id()));
+    dClean0 = removeTree(&work, 8);
+    if !ensureDir(&work) { return fail("could not create temp workspace"); };
+    cacheDir = joinPathStr(&work, "cache");
+    if !ensureDir(&cacheDir) { return fail("could not create cache dir"); };
+
+    // Unit tests: obligation ledger + nonzero validator + staging + ET_REL audit
+    rcU1 = testObligationLedgerUnit();
+    if rcU1 != 0 { dRm = removeTree(&work, 8); return rcU1; };
+    rcU2 = testNonzeroValidatorAndRelocAudit(&work, &clangPath);
+    if rcU2 != 0 { dRm = removeTree(&work, 8); return rcU2; };
+
+    // ---- Test 1: Dependency-role elaboration, collapsed module, same-named consumer local parity,
+    //              internal positive-only call + external negative call (opt/arith protection),
+    //              private helper internalization, and two-object collision-free native link! ----
+    pkg1 = joinPathStr(&work, "mathlib");
+    pkg1Api = joinPathStr(&pkg1, "api");
+    if !ensureDir(&pkg1Api) { return fail("could not create mathlib/api"); };
+    if !writeStr(joinPathStr(&pkg1, "package.tersus"), "noPrelude = true;\n") { return fail("write mathlib/package.tersus"); };
+    if !writeStr(joinPathStr(&pkg1Api, "api.tersus"),
+        "fn privHelper(v: Int) -> Int [{ affirm v >= 0; affirm v <= 1000000; }] [{ affirm return = v + 1; }] {\n".toString()
+        .concatStr("    return v + 1;\n")
+        .concatStr("};\n")
+        .concatStr("fn absVal(x: Int) -> Int [{ affirm x >= -100000; affirm x <= 100000; }] [{ affirm return >= 0; affirm return <= 100000; }] {\n")
+        .concatStr("    if x < 0 { return 0 - x; };\n")
+        .concatStr("    return x;\n")
+        .concatStr("};\n")
+        .concatStr("fn callPosOnly() -> Int [{ }] [{ affirm return >= 1; }] {\n")
+        .concatStr("    a = absVal(5);\n")
+        .concatStr("    return privHelper(a);\n")
+        .concatStr("};\n")
+        .asStr()
+    ) { return fail("write mathlib/api/api.tersus"); };
+
+    out1 = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &pkg1, [
+        String::fromStr("--export"), String::fromStr("mathlib::api::absVal"),
+        String::fromStr("--export"), String::fromStr("mathlib::api::callPosOnly")
+    ]));
+    if !out1.ok || !out1.exitedZero || !out1.stdout.contains("LIB_BUILD_OK") {
+        dRm = removeTree(&work, 8);
+        return failDetail("valid mathlib lib-build failed", &out1);
+    };
+    key1 = lineValue(&out1.stdout, "ARTIFACT_KEY=");
+    obj1 = lineValue(&out1.stdout, "OBJECT_PATH=");
+    man1 = lineValue(&out1.stdout, "MANIFEST_PATH=");
+    resDig1 = lineValue(&out1.stdout, "RESOLVER_DIGEST=");
+    storeDir = lineValue(&out1.stdout, "STORE_DIR=");
+    if size(&key1.bytes) != 64 || !isFile(&obj1) || !isFile(&man1) {
+        dRm = removeTree(&work, 8);
+        return failDetail("missing artifact outputs from mathlib lib-build", &out1);
+    };
+
+    exAbsLine = findExportLine(&out1.stdout, String::fromStr("mathlib$api$api$absVal"));
+    exAbsParts = splitSpaces(&exAbsLine);
+    if size(&exAbsParts) != 3 {
+        dRm = removeTree(&work, 8);
+        return failDetail("missing mathlib$api$api$absVal export line", &out1);
+    };
+    symAbs = clone(get(&exAbsParts, 0));
+    fpAbs = clone(get(&exAbsParts, 1));
+    exCallLine = findExportLine(&out1.stdout, String::fromStr("mathlib$api$api$callPosOnly"));
+    exCallParts = splitSpaces(&exCallLine);
+    if size(&exCallParts) != 3 {
+        dRm = removeTree(&work, 8);
+        return failDetail("missing mathlib$api$api$callPosOnly export line", &out1);
+    };
+    symCallPos = clone(get(&exCallParts, 0));
+
+    // Verify published artifact via store verifier + ET_REL audit!
+    let expSyms1: HashSet<String> = HashSet::new();
+    expSyms1.insert(clone(symAbs));
+    expSyms1.insert(clone(symCallPos));
+    ver1 = verifyPublishedArtifact(&storeDir, &key1, &expSyms1);
+    if ver1 is Result::Err {
+        dRm = removeTree(&work, 8);
+        return fail("verifyPublishedArtifact failed on mathlib");
+    };
+
+    // Compare exported identity/contract against ordinary source import with a SAME-NAMED consumer local!
+    consSame = joinPathStr(&work, "cons_same.tersus");
+    if !writeStr(&consSame,
+        "import mathlib::api as mlib;\n".toString()
+        .concatStr("fn absVal(x: Int) -> Int [{ }] [{ affirm return = 42; }] { return 42; };\n")
+        .concatStr("a = mlib::absVal(-7);\n")
+        .concatStr("b = absVal(-7);\n")
+        .concatStr("affirm a >= 0;\n")
+        .concatStr("affirm b = 42;\n")
+        .concatStr("return a + b;\n")
+        .asStr()
+    ) { return fail("write cons_same.tersus"); };
+    outConsSame = runCmd(&tersusBin, [
+        String::fromStr("--repo-root"), clone(repoRoot),
+        String::fromStr("--cache-dir"), clone(cacheDir),
+        String::fromStr("--no-prelude"),
+        String::fromStr("--package-root"), "mathlib=".concatString(&pkg1),
+        String::fromStr("check"), clone(consSame)
+    ]);
+    if !outConsSame.ok || !outConsSame.exitedZero {
+        dRm = removeTree(&work, 8);
+        return failDetail("ordinary source import with same-named consumer local failed", &outConsSame);
+    };
+    // Confirm the checked contract digest via source-import projection matches lib-build's contractFingerprint!
+    f0Proj = startWorker(&tersusBin, true);
+    if !f0Proj.ok {
+        dRm = removeTree(&work, 8);
+        return fail("could not start F0 worker for source-import projection");
+    };
+    projCapOpts = CaptureOpts {
+        noPrelude: true,
+        stdRoot: joinPathStr(&repoRoot, "lib/std"),
+        pkgRoots: [PkgRoot { name: String::fromStr("mathlib"), path: clone(pkg1) }],
+        catalog: String::new()
+    };
+    projCap = captureFileEntrySync(&projCapOpts, &consSame);
+    if !projCap.ok {
+        dCf = f0Proj.close();
+        dRm = removeTree(&work, 8);
+        return fail("captureFileEntrySync failed for source-import projection");
+    };
+    pUnitRes = loadNativeProjectionUnit(&f0Proj, &projCap.request, "mathlib", "api");
+    dCf = f0Proj.close();
+    if pUnitRes is Result::Err {
+        dRm = removeTree(&work, 8);
+        return fail("loadNativeProjectionUnit failed for mathlib::api");
+    };
+    pUnit = (pUnitRes as Result::Ok).value;
+    absDecl = String::fromStr("mathlib$api$api$absVal");
+    projRes = projectNativeInterface(&pUnit, &absDecl, &symAbs, String::fromStr("test-rt"));
+    if projRes is Result::Err {
+        dRm = removeTree(&work, 8);
+        return fail("projectNativeInterface failed for mathlib$api$api$absVal");
+    };
+    projVal = (projRes as Result::Ok).value;
+    if projVal.expectation.contractFingerprint != fpAbs {
+        dRm = removeTree(&work, 8);
+        return fail("lib-build contractFingerprint disagreed with source-import projection");
+    };
+
+    // Build a SECOND library package `otherlib` that ALSO has a private helper named `privHelper`!
+    pkg2 = joinPathStr(&work, "otherlib");
+    pkg2Api = joinPathStr(&pkg2, "api");
+    if !ensureDir(&pkg2Api) { return fail("could not create otherlib/api"); };
+    if !writeStr(joinPathStr(&pkg2, "package.tersus"), "noPrelude = true;\n") { return fail("write otherlib/package.tersus"); };
+    if !writeStr(joinPathStr(&pkg2Api, "api.tersus"),
+        "fn privHelper(v: Int) -> Int [{ affirm v >= 0; affirm v <= 1000000; }] [{ affirm return = v + 100; }] {\n".toString()
+        .concatStr("    return v + 100;\n")
+        .concatStr("};\n")
+        .concatStr("fn bump(x: Int) -> Int [{ affirm x >= 0; affirm x <= 1000; }] [{ affirm return = x + 100; }] {\n")
+        .concatStr("    return privHelper(x);\n")
+        .concatStr("};\n")
+        .asStr()
+    ) { return fail("write otherlib/api/api.tersus"); };
+    out2 = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &pkg2, [
+        String::fromStr("--export"), String::fromStr("otherlib::api::bump")
+    ]));
+    if !out2.ok || !out2.exitedZero || !out2.stdout.contains("LIB_BUILD_OK") {
+        dRm = removeTree(&work, 8);
+        return failDetail("otherlib lib-build failed", &out2);
+    };
+    obj2 = lineValue(&out2.stdout, "OBJECT_PATH=");
+    exBumpLine = findExportLine(&out2.stdout, String::fromStr("otherlib$api$api$bump"));
+    exBumpParts = splitSpaces(&exBumpLine);
+    if size(&exBumpParts) != 3 { dRm = removeTree(&work, 8); return fail("missing bump export"); };
+    symBump = clone(get(&exBumpParts, 0));
+
+    // Link BOTH verified ET_REL library objects + tiny C harness and EXECUTE external negative call absVal(-7) == 7
+    // AND callPosOnly() == 6 AND bump(23) == 123 (proving opt/arith didn't miscompile absVal(-7) AND private helpers didn't collide)!
+    harnessC = joinPathStr(&work, "harness.c");
+    harnessExe = joinPathStr(&work, "harness");
+    cSrc = "#include <stdint.h>\n#include <stdlib.h>\n".toString()
+        .concatStr("void tersus_overflow(void) { abort(); }\n")
+        .concatStr("extern int64_t ").concat(&symAbs).concatStr("(int64_t);\n")
+        .concatStr("extern int64_t ").concat(&symCallPos).concatStr("(void);\n")
+        .concatStr("extern int64_t ").concat(&symBump).concatStr("(int64_t);\n")
+        .concatStr("int main(void) {\n")
+        .concatStr("  int64_t neg = ").concat(&symAbs).concatStr("(-7);\n")
+        .concatStr("  int64_t pos = ").concat(&symCallPos).concatStr("();\n")
+        .concatStr("  int64_t bmp = ").concat(&symBump).concatStr("(23);\n")
+        .concatStr("  if (neg != 7) return 11;\n")
+        .concatStr("  if (pos != 6) return 12;\n")
+        .concatStr("  if (bmp != 123) return 13;\n")
+        .concatStr("  return 0;\n")
+        .concatStr("}\n");
+    if !writeFileMode(&harnessC, &cSrc, 420) { dRm = removeTree(&work, 8); return fail("write harness.c"); };
+    linkRes = runCmd(&clangPath, [
+        String::fromStr("-O2"), clone(harnessC), clone(obj1), clone(obj2),
+        String::fromStr("-o"), clone(harnessExe)
+    ]);
+    if !linkRes.ok || !linkRes.exitedZero {
+        dRm = removeTree(&work, 8);
+        return failDetail("linking two verified ET_REL library objects failed (possible private helper collision)", &linkRes);
+    };
+    runHarness = runCmd(&harnessExe, []);
+    if !runHarness.ok || !runHarness.exitedZero {
+        dRm = removeTree(&work, 8);
+        return failDetail("external negative call absVal(-7) or two-library link check failed", &runHarness);
+    };
+
+    // ---- Test 2: Idempotent immutable publication + tamper/overwrite refusal ----
+    out1Again = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &pkg1, [
+        String::fromStr("--export"), String::fromStr("mathlib::api::absVal"),
+        String::fromStr("--export"), String::fromStr("mathlib::api::callPosOnly")
+    ]));
+    if !out1Again.ok || !out1Again.exitedZero {
+        dRm = removeTree(&work, 8);
+        return failDetail("idempotent re-publish of mathlib failed", &out1Again);
+    };
+    key1Again = lineValue(&out1Again.stdout, "ARTIFACT_KEY=");
+    if key1Again != key1 {
+        dRm = removeTree(&work, 8);
+        return fail("identical library rebuild produced different immutable ARTIFACT_KEY");
+    };
+
+    // ---- Test 3: Resolver collapse sensitivity (adding unexported second file flips collapsed -> expanded!) ----
+    if !writeStr(joinPathStr(&pkg1Api, "extra.tersus"),
+        "fn unexportedHelper() -> Int [{ }] [{ affirm return = 9; }] { return 9; };\n"
+    ) { return fail("write mathlib/api/extra.tersus"); };
+    // Short collapsed spelling `mathlib::api::absVal` MUST now fail because module grew to 2 files!
+    outShortFail = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &pkg1, [
+        String::fromStr("--export"), String::fromStr("mathlib::api::absVal")
+    ]));
+    if outShortFail.exitedZero {
+        dRm = removeTree(&work, 8);
+        return fail("collapsed short spelling succeeded after adding second file to module");
+    };
+    // Full file-qualified spelling succeeds with SAME contractFingerprint, DIFFERENT RESOLVER_DIGEST and ARTIFACT_KEY!
+    outExpanded = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &pkg1, [
+        String::fromStr("--export"), String::fromStr("mathlib::api::api::absVal"),
+        String::fromStr("--export"), String::fromStr("mathlib::api::api::callPosOnly")
+    ]));
+    if !outExpanded.ok || !outExpanded.exitedZero || !outExpanded.stdout.contains("LIB_BUILD_OK") {
+        dRm = removeTree(&work, 8);
+        return failDetail("expanded 2-file mathlib lib-build failed", &outExpanded);
+    };
+    resDigExp = lineValue(&outExpanded.stdout, "RESOLVER_DIGEST=");
+    keyExp = lineValue(&outExpanded.stdout, "ARTIFACT_KEY=");
+    exAbsExpLine = findExportLine(&outExpanded.stdout, String::fromStr("mathlib$api$api$absVal"));
+    exAbsExpParts = splitSpaces(&exAbsExpLine);
+    if size(&exAbsExpParts) != 3 || get(&exAbsExpParts, 1) != fpAbs {
+        dRm = removeTree(&work, 8);
+        return fail("expanded module unexpectedly changed exported contractFingerprint");
+    };
+    if resDigExp = resDig1 || keyExp = key1 {
+        dRm = removeTree(&work, 8);
+        return fail("adding unexported second file did not change RESOLVER_DIGEST / ARTIFACT_KEY");
+    };
+
+    // ---- Test 4: Top-level executable statement in library module MUST be rejected! ----
+    pkgStmt = joinPathStr(&work, "badstmt");
+    pkgStmtApi = joinPathStr(&pkgStmt, "api");
+    if !ensureDir(&pkgStmtApi) { return fail("mkdir badstmt"); };
+    if !writeStr(joinPathStr(&pkgStmt, "package.tersus"), "noPrelude = true;\n") { return fail("write badstmt/package.tersus"); };
+    if !writeStr(joinPathStr(&pkgStmtApi, "api.tersus"),
+        "fn ok(x: Int) -> Int [{ }] [{ affirm return = x; }] { return x; };\n".toString()
+        .concatStr("y = ok(1);\n")
+        .concatStr("return y;\n")
+        .asStr()
+    ) { return fail("write badstmt/api/api.tersus"); };
+    outStmt = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &pkgStmt, [
+        String::fromStr("--export"), String::fromStr("badstmt::api::ok")
+    ]));
+    if outStmt.exitedZero || !outStmt.stderr.contains("modules declare, programs run") {
+        dRm = removeTree(&work, 8);
+        return failDetail("library with top-level executable statement was not rejected by declarations-only", &outStmt);
+    };
+
+    // ---- Test 5: Provider function named `main` cannot get application-entry exemptions! ----
+    // 5a. Infinite loop without `~` in pkg::api::main MUST fail!
+    pkgMainLoop = joinPathStr(&work, "mainloop");
+    pkgMainLoopApi = joinPathStr(&pkgMainLoop, "api");
+    if !ensureDir(&pkgMainLoopApi) { return fail("mkdir mainloop"); };
+    if !writeStr(joinPathStr(&pkgMainLoop, "package.tersus"), "noPrelude = true;\n") { return fail("write mainloop/package.tersus"); };
+    if !writeStr(joinPathStr(&pkgMainLoopApi, "api.tersus"),
+        "fn main() -> Int [{ }] [{ }] { while true [{ }] { }; return 0; };\n"
+    ) { return fail("write mainloop/api/api.tersus"); };
+    outMainLoop = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &pkgMainLoop, [
+        String::fromStr("--export"), String::fromStr("mainloop::api::main")
+    ]));
+    if outMainLoop.exitedZero {
+        dRm = removeTree(&work, 8);
+        return fail("provider function named `main` with infinite loop without ~ received application-entry exemption!");
+    };
+
+    // 5b. False postcondition on pkg::api::main MUST fail!
+    pkgMainFalse = joinPathStr(&work, "mainfalse");
+    pkgMainFalseApi = joinPathStr(&pkgMainFalse, "api");
+    if !ensureDir(&pkgMainFalseApi) { return fail("mkdir mainfalse"); };
+    if !writeStr(joinPathStr(&pkgMainFalse, "package.tersus"), "noPrelude = true;\n") { return fail("write mainfalse/package.tersus"); };
+    if !writeStr(joinPathStr(&pkgMainFalseApi, "api.tersus"),
+        "fn main(x: Int) -> Int [{ }] [{ affirm return = x + 1; }] { return x; };\n"
+    ) { return fail("write mainfalse/api/api.tersus"); };
+    outMainFalse = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &pkgMainFalse, [
+        String::fromStr("--export"), String::fromStr("mainfalse::api::main")
+    ]));
+    if outMainFalse.exitedZero {
+        dRm = removeTree(&work, 8);
+        return fail("provider function named `main` with false postcondition was accepted!");
+    };
+
+    // 5c. Valid proved pkg::api::main SUCCEEDS under qualified identity (NEVER bare `main` in ET_REL)!
+    pkgMainOk = joinPathStr(&work, "mainok");
+    pkgMainOkApi = joinPathStr(&pkgMainOk, "api");
+    if !ensureDir(&pkgMainOkApi) { return fail("mkdir mainok"); };
+    if !writeStr(joinPathStr(&pkgMainOk, "package.tersus"), "noPrelude = true;\n") { return fail("write mainok/package.tersus"); };
+    if !writeStr(joinPathStr(&pkgMainOkApi, "api.tersus"),
+        "fn main(x: Int) -> Int [{ affirm x >= 0; affirm x <= 1000; }] [{ affirm return = x + 2; }] { return x + 2; };\n"
+    ) { return fail("write mainok/api/api.tersus"); };
+    outMainOk = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &pkgMainOk, [
+        String::fromStr("--export"), String::fromStr("mainok::api::main")
+    ]));
+    if !outMainOk.ok || !outMainOk.exitedZero || !outMainOk.stdout.contains("EXPORT mainok$api$api$main ") {
+        dRm = removeTree(&work, 8);
+        return failDetail("valid proved provider function named `main` failed lib-build", &outMainOk);
+    };
+    manMainOkPath = lineValue(&outMainOk.stdout, "MANIFEST_PATH=");
+    manMainOk = readFileAll(&manMainOkPath);
+    if !manMainOk.ok || manMainOk.value.contains("defined_global=main\n") {
+        dRm = removeTree(&work, 8);
+        return fail("provider function named `main` leaked bare `main` ELF symbol!");
+    };
+
+    // ---- Test 6: Uncalled false export MUST be rejected! ----
+    pkgFalse = joinPathStr(&work, "falseexp");
+    pkgFalseApi = joinPathStr(&pkgFalse, "api");
+    if !ensureDir(&pkgFalseApi) { return fail("mkdir falseexp"); };
+    if !writeStr(joinPathStr(&pkgFalse, "package.tersus"), "noPrelude = true;\n") { return fail("write falseexp/package.tersus"); };
+    if !writeStr(joinPathStr(&pkgFalseApi, "api.tersus"),
+        "fn uncalledFalse(x: Int) -> Int [{ }] [{ affirm return = x + 1; }] { return x; };\n"
+    ) { return fail("write falseexp/api/api.tersus"); };
+    outFalse = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &pkgFalse, [
+        String::fromStr("--export"), String::fromStr("falseexp::api::uncalledFalse")
+    ]));
+    if outFalse.exitedZero {
+        dRm = removeTree(&work, 8);
+        return fail("uncalled false export was accepted by lib-build!");
+    };
+
+    // ---- Test 7: Unused invalid function conversion MUST be rejected! ----
+    pkgBadConv = joinPathStr(&work, "badconv");
+    pkgBadConvApi = joinPathStr(&pkgBadConv, "api");
+    if !ensureDir(&pkgBadConvApi) { return fail("mkdir badconv"); };
+    if !writeStr(joinPathStr(&pkgBadConv, "package.tersus"), "noPrelude = true;\n") { return fail("write badconv/package.tersus"); };
+    if !writeStr(joinPathStr(&pkgBadConvApi, "api.tersus"),
+        "fn rawFn(n: Int) -> Int [{ }] [{ affirm return = n; }] { return n; };\n".toString()
+        .concatStr("fn unusedBadConv(x: Int) -> Int [{ }] [{ affirm return = x; }] {\n")
+        .concatStr("    let f: fn(Int) -> Int [{ }] [{ affirm return > 0; }] = rawFn;\n")
+        .concatStr("    return x;\n")
+        .concatStr("};\n")
+        .asStr()
+    ) { return fail("write badconv/api/api.tersus"); };
+    outBadConv = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &pkgBadConv, [
+        String::fromStr("--export"), String::fromStr("badconv::api::unusedBadConv")
+    ]));
+    if outBadConv.exitedZero {
+        dRm = removeTree(&work, 8);
+        return fail("unused invalid function conversion was accepted by lib-build!");
+    };
+
+    // ---- Test 8: Reject bare export name and reject @export / extern fn ----
+    outBare = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &pkgMainOk, [
+        String::fromStr("--export"), String::fromStr("main")
+    ]));
+    if outBare.exitedZero {
+        dRm = removeTree(&work, 8);
+        return fail("bare unqualified export name was accepted");
+    };
+    pkgAtEx = joinPathStr(&work, "atexport");
+    pkgAtExApi = joinPathStr(&pkgAtEx, "api");
+    if !ensureDir(&pkgAtExApi) { return fail("mkdir atexport"); };
+    if !writeStr(joinPathStr(&pkgAtEx, "package.tersus"), "noPrelude = true;\n") { return fail("write atexport/package.tersus"); };
+    if !writeStr(joinPathStr(&pkgAtExApi, "api.tersus"),
+        "@export(\"raw_c_sym\")\nfn badAtEx(x: Int) -> Int [{ }] [{ affirm return = x; }] { return x; };\n"
+    ) { return fail("write atexport/api/api.tersus"); };
+    outAtEx = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &pkgAtEx, [
+        String::fromStr("--export"), String::fromStr("atexport::api::badAtEx")
+    ]));
+    if outAtEx.exitedZero {
+        dRm = removeTree(&work, 8);
+        return fail("@export function was accepted as checked library export");
+    };
+
+    // ---- Test 9: Attributed assumptions collected BEFORE merge + re-export origins + dependency generation + global contributions ----
+    pkgDep = joinPathStr(&work, "depkg");
+    pkgDepApi = joinPathStr(&pkgDep, "api");
+    if !ensureDir(&pkgDepApi) { return fail("mkdir depkg"); };
+    if !writeStr(joinPathStr(&pkgDep, "package.tersus"), "noPrelude = true;\n") { return fail("write depkg/package.tersus"); };
+    if !writeStr(joinPathStr(&pkgDepApi, "api.tersus"),
+        "fn depAdd(x: Int) -> Int [{ affirm x >= 0; affirm x <= 1000; }] [{ affirm return = x + 3; }] { return x + 3; };\n"
+    ) { return fail("write depkg/api/api.tersus"); };
+
+    pkgAsm = joinPathStr(&work, "asmlib");
+    pkgAsmM1 = joinPathStr(&pkgAsm, "m1");
+    pkgAsmM2 = joinPathStr(&pkgAsm, "m2");
+    if !ensureDir(&pkgAsmM1) || !ensureDir(&pkgAsmM2) { return fail("mkdir asmlib"); };
+    if !writeStr(joinPathStr(&pkgAsm, "package.tersus"), "noPrelude = true;\n") { return fail("write asmlib/package.tersus"); };
+    if !writeStr(joinPathStr(&pkgAsmM1, "m1.tersus"),
+        "pub import depkg::api { depAdd };\n".toString()
+        .concatStr("fn trustPos(x: Int) -> Int [{ }] [{ affirm return > 0; }] {\n")
+        .concatStr("    assume x > 0;\n")
+        .concatStr("    return x;\n")
+        .concatStr("};\n")
+        .asStr()
+    ) { return fail("write asmlib/m1/m1.tersus"); };
+    if !writeStr(joinPathStr(&pkgAsmM2, "m2.tersus"),
+        "import asmlib::m1 { trustPos };\n".toString()
+        .concatStr("import depkg::api { depAdd };\n")
+        .concatStr("axiom trivialAx(n) [{ }] [{ affirm n = n; }];\n")
+        .concatStr("fn useBoth(x: Int) -> Int [{ affirm x >= 0; affirm x <= 1000; }] [{ affirm return > 0; }] {\n")
+        .concatStr("    a = depAdd(x);\n")
+        .concatStr("    return trustPos(a);\n")
+        .concatStr("};\n")
+        .asStr()
+    ) { return fail("write asmlib/m2/m2.tersus"); };
+
+    outAsm = runCmd(&tersusBin, [
+        String::fromStr("--repo-root"), clone(repoRoot),
+        String::fromStr("--cache-dir"), clone(cacheDir),
+        String::fromStr("--package-root"), "depkg=".concatString(&pkgDep),
+        String::fromStr("lib-build"), clone(pkgAsm),
+        String::fromStr("--export"), String::fromStr("asmlib::m2::useBoth")
+    ]);
+    if !outAsm.ok || !outAsm.exitedZero || !outAsm.stdout.contains("LIB_BUILD_OK") {
+        dRm = removeTree(&work, 8);
+        return failDetail("asmlib lib-build failed", &outAsm);
+    };
+    manAsmPath = lineValue(&outAsm.stdout, "MANIFEST_PATH=");
+    manAsmRd = readFileAll(&manAsmPath);
+    if !manAsmRd.ok { dRm = removeTree(&work, 8); return fail("could not read asmlib manifest"); };
+    manAsm = manAsmRd.value;
+    if !manAsm.contains("assumption=asmlib::m1 asmlib$m1$m1$trustPos assume ") {
+        dRm = removeTree(&work, 8);
+        return fail("manifest missing pre-merge unit-attributed assume from asmlib::m1");
+    };
+    if !manAsm.contains("assumption=asmlib::m2 ") || !manAsm.contains(" axiom ") {
+        dRm = removeTree(&work, 8);
+        return fail("manifest missing pre-merge unit-attributed axiom from asmlib::m2");
+    };
+    if !manAsm.contains("dep_generation=depkg::api ") {
+        dRm = removeTree(&work, 8);
+        return fail("manifest missing logical dependency generation for depkg::api");
+    };
+    if !manAsm.contains("depAdd") || !manAsm.contains("depkg") {
+        dRm = removeTree(&work, 8);
+        return fail("manifest resolver payload missing pub import re-export origin");
+    };
+
+    // ---- Test 10: Live std::core::storage listAsSlice + listSubSlice physical bridges end-to-end ----
+    pkgList = joinPathStr(&work, "listlib");
+    pkgListApi = joinPathStr(&pkgList, "api");
+    if !ensureDir(&pkgListApi) { return fail("mkdir listlib"); };
+    if !writeStr(joinPathStr(&pkgList, "package.tersus"), "") { return fail("write listlib/package.tersus"); };
+    if !writeStr(joinPathStr(&pkgListApi, "api.tersus"),
+        "import std::core::storage { listAsSlice, listSubSlice };\n".toString()
+        .concatStr("fn sliceLens(a: Int, b: Int, c: Int) -> Int [{ affirm a >= 0; affirm a <= 1000; affirm b >= 0; affirm b <= 1000; affirm c >= 0; affirm c <= 1000; }] [{ affirm return = 5; }] {\n")
+        .concatStr("    let xs: List<Int> = [a, b, c];\n")
+        .concatStr("    sAll = listAsSlice(&xs);\n")
+        .concatStr("    sSub = listSubSlice(&xs, 1, 3);\n")
+        .concatStr("    return sAll.len + sSub.len;\n")
+        .concatStr("};\n")
+        .asStr()
+    ) { return fail("write listlib/api/api.tersus"); };
+    outList = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &pkgList, [
+        String::fromStr("--export"), String::fromStr("listlib::api::sliceLens")
+    ]));
+    if !outList.ok || !outList.exitedZero || !outList.stdout.contains("LIB_BUILD_OK") {
+        dRm = removeTree(&work, 8);
+        return failDetail("listlib calling live listAsSlice + listSubSlice failed lib-build", &outList);
+    };
+    manListPath = lineValue(&outList.stdout, "MANIFEST_PATH=");
+    manListRd = readFileAll(&manListPath);
+    if !manListRd.ok || !manListRd.value.contains("clang_sha256=") {
+        dRm = removeTree(&work, 8);
+        return fail("listlib manifest missing clang_sha256 binding");
+    };
+
+    // ---- Test 10b: Dropped/uncalled false generic MUST be rejected! ----
+    pkgBadGen = joinPathStr(&work, "badgen");
+    pkgBadGenApi = joinPathStr(&pkgBadGen, "api");
+    if !ensureDir(&pkgBadGenApi) { return fail("mkdir badgen"); };
+    if !writeStr(joinPathStr(&pkgBadGen, "package.tersus"), "noPrelude = true;\n") { return fail("write badgen/package.tersus"); };
+    if !writeStr(joinPathStr(&pkgBadGenApi, "api.tersus"),
+        "fn uncalledBadGen<T>(x: T) -> Int [{ }] [{ affirm return = 1; }] { return 0; };\n".toString()
+        .concatStr("fn okEntry(x: Int) -> Int [{ }] [{ affirm return = x; }] { return x; };\n")
+        .asStr()
+    ) { return fail("write badgen/api/api.tersus"); };
+    outBadGen = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &pkgBadGen, [
+        String::fromStr("--export"), String::fromStr("badgen::api::okEntry")
+    ]));
+    if outBadGen.exitedZero {
+        dRm = removeTree(&work, 8);
+        return fail("uncalled false generic was silently dropped and accepted by lib-build!");
+    };
+
+    // ---- Test 10c: Function conversion inside an instantiated generic (valid passes + records instances; invalid rejected!) ----
+    pkgGenConvOk = joinPathStr(&work, "genconvok");
+    pkgGenConvOkApi = joinPathStr(&pkgGenConvOk, "api");
+    if !ensureDir(&pkgGenConvOkApi) { return fail("mkdir genconvok"); };
+    if !writeStr(joinPathStr(&pkgGenConvOk, "package.tersus"), "noPrelude = true;\n") { return fail("write genconvok/package.tersus"); };
+    if !writeStr(joinPathStr(&pkgGenConvOkApi, "api.tersus"),
+        "fn posId(n: Int) -> Int [{ affirm n > 0; }] [{ affirm return > 0; }] { return n; };\n".toString()
+        .concatStr("fn genWrap<T>(x: T, n: Int) -> Int [{ affirm n > 0; }] [{ affirm return > 0; }] {\n")
+        .concatStr("    let f: fn(a: Int) -> Int [{ affirm a > 0; }] [{ affirm return > 0; }] = posId;\n")
+        .concatStr("    return f(n);\n")
+        .concatStr("};\n")
+        .concatStr("fn callGen(n: Int) -> Int [{ affirm n > 0; }] [{ affirm return > 0; }] { return genWrap(n, n); };\n")
+        .asStr()
+    ) { return fail("write genconvok/api/api.tersus"); };
+    outGenConvOk = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &pkgGenConvOk, [
+        String::fromStr("--export"), String::fromStr("genconvok::api::callGen")
+    ]));
+    if !outGenConvOk.ok || !outGenConvOk.exitedZero || !outGenConvOk.stdout.contains("LIB_BUILD_OK") {
+        dRm = removeTree(&work, 8);
+        return failDetail("valid function conversion inside instantiated generic failed lib-build", &outGenConvOk);
+    };
+    manGenPath = lineValue(&outGenConvOk.stdout, "MANIFEST_PATH=");
+    manGenRd = readFileAll(&manGenPath);
+    if !manGenRd.ok || manGenRd.value.contains("instances_count=0\n") || !manGenRd.value.contains("obligation_witnesses=1\n") {
+        dRm = removeTree(&work, 8);
+        return fail("genconvok manifest missing pre-finishCopies instances or post-validationmono conversion witness!");
+    };
+
+    pkgGenConvBad = joinPathStr(&work, "genconvbad");
+    pkgGenConvBadApi = joinPathStr(&pkgGenConvBad, "api");
+    if !ensureDir(&pkgGenConvBadApi) { return fail("mkdir genconvbad"); };
+    if !writeStr(joinPathStr(&pkgGenConvBad, "package.tersus"), "noPrelude = true;\n") { return fail("write genconvbad/package.tersus"); };
+    if !writeStr(joinPathStr(&pkgGenConvBadApi, "api.tersus"),
+        "fn anyId(n: Int) -> Int [{ }] [{ affirm return = n; }] { return n; };\n".toString()
+        .concatStr("fn genBadWrap<T>(x: T, n: Int) -> Int [{ }] [{ affirm return = n; }] {\n")
+        .concatStr("    let f: fn(Int) -> Int [{ }] [{ affirm return > 0; }] = anyId;\n")
+        .concatStr("    return n;\n")
+        .concatStr("};\n")
+        .concatStr("fn callBadGen(n: Int) -> Int [{ }] [{ affirm return = n; }] { return genBadWrap(n, n); };\n")
+        .asStr()
+    ) { return fail("write genconvbad/api/api.tersus"); };
+    outGenConvBad = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &pkgGenConvBad, [
+        String::fromStr("--export"), String::fromStr("genconvbad::api::callBadGen")
+    ]));
+    if outGenConvBad.exitedZero {
+        dRm = removeTree(&work, 8);
+        return fail("invalid unused function conversion inside instantiated generic was accepted!");
+    };
+
+    // ---- Test 10d: Multi-location assume (if-branch + >64-statement block) all collected & attributed! ----
+    pkgDeepAsm = joinPathStr(&work, "deepasm");
+    pkgDeepAsmApi = joinPathStr(&pkgDeepAsm, "api");
+    if !ensureDir(&pkgDeepAsmApi) { return fail("mkdir deepasm"); };
+    if !writeStr(joinPathStr(&pkgDeepAsm, "package.tersus"), "noPrelude = true;\n") { return fail("write deepasm/package.tersus"); };
+    deepSrc = "fn deepAssume(x: Int) -> Int [{ }] [{ affirm return > 0; }] {\n".toString();
+    deepSrc = deepSrc.concatStr("    y = 0;\n");
+    for di in 0..70 {
+        deepSrc = deepSrc.concatStr("    y = y + 0;\n");
+    };
+    deepSrc = deepSrc
+        .concatStr("    if x <= 0 {\n")
+        .concatStr("        assume x > 0;\n")
+        .concatStr("    };\n")
+        .concatStr("    return x + y;\n")
+        .concatStr("};\n");
+    if !writeStr(joinPathStr(&pkgDeepAsmApi, "api.tersus"), deepSrc.asStr()) { return fail("write deepasm/api/api.tersus"); };
+    outDeepAsm = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &pkgDeepAsm, [
+        String::fromStr("--export"), String::fromStr("deepasm::api::deepAssume")
+    ]));
+    if !outDeepAsm.ok || !outDeepAsm.exitedZero || !outDeepAsm.stdout.contains("LIB_BUILD_OK") {
+        dRm = removeTree(&work, 8);
+        return failDetail("deepasm lib-build failed", &outDeepAsm);
+    };
+    manDeepPath = lineValue(&outDeepAsm.stdout, "MANIFEST_PATH=");
+    manDeepRd = readFileAll(&manDeepPath);
+    if !manDeepRd.ok || !manDeepRd.value.contains("assumption=deepasm::api deepasm$api$api$deepAssume assume ") {
+        dRm = removeTree(&work, 8);
+        return fail("manifest missed assume inside >64-statement block / if branch!");
+    };
+
+    // ---- Test 11: Tampered immutable artifact + manifest newline escaping + spoofed object_sha256 substring refusal! ----
+    tamperStore = joinPathStr(&work, "tamper-store");
+    if !ensureDir(&tamperStore) { return fail("mkdir tamper-store"); };
+    obj1Rd = readFileAll(&obj1);
+    if !obj1Rd.ok { dRm = removeTree(&work, 8); return fail("read obj1"); };
+    tObjBytes = obj1Rd.value;
+    tObjSha = sha256String(&tObjBytes);
+    tInp = PublishInputs {
+        packageName: String::fromStr("tpkg"),
+        compilerSha: String::fromStr("0000000000000000000000000000000000000000000000000000000000000001"),
+        validatorHash: String::fromStr("0123456789abcdef"),
+        verdictNs: String::fromStr("verdicts-v2-test"),
+        runtimeSha: String::fromStr("0000000000000000000000000000000000000000000000000000000000000002"),
+        clangPath: clone(clangPath),
+        clangSha: String::fromStr("0000000000000000000000000000000000000000000000000000000000000009"),
+        compileFlags: String::fromStr("-O2 -fno-lto"),
+        objectSha: clone(tObjSha),
+        objectSize: size(&tObjBytes.bytes),
+        definedGlobals: [clone(symAbs), clone(symCallPos)],
+        undefinedSymbols: [],
+        exportLines: [],
+        resolver: ResolverInventory { packages: [] },
+        resolverDigest: String::fromStr("0000000000000000000000000000000000000000000000000000000000000003"),
+        contributions: GlobalContributions {
+            langItems: [], types: [], impls: [], ownership: [], instances: [],
+            conversions: [], specializations: [], depGenerations: [],
+            digest: String::fromStr("0000000000000000000000000000000000000000000000000000000000000004")
+        },
+        assumptions: [],
+        obligations: ObligationSummary {
+            exportCount: 2, bodyCount: 3, coveredCount: 0, genericCount: 0,
+            ruleCount: 0, witnessCount: 0, bridgeCount: 0, checkedFrameCount: 3,
+            ledgerDigest: String::fromStr("0000000000000000000000000000000000000000000000000000000000000005")
+        }
+    };
+    p1 = publishLibraryArtifact(&tamperStore, &tInp, &tObjBytes);
+    if !p1.ok || p1.alreadyPresent { dRm = removeTree(&work, 8); return fail("initial tamperStore publish failed"); };
+    p2 = publishLibraryArtifact(&tamperStore, &tInp, &tObjBytes);
+    if !p2.ok || !p2.alreadyPresent || p2.artifactKey != p1.artifactKey {
+        dRm = removeTree(&work, 8);
+        return fail("idempotent tamperStore re-publish failed");
+    };
+    // 11b. Spoofed embedded `object_sha256=<realObjSha>` inside an assumption detail (even with `\n`)
+    //      MUST be escaped by renderArtifactManifest AND rejected by verifyPublishedArtifact!
+    spoofInp = PublishInputs {
+        packageName: String::fromStr("tpkg"),
+        compilerSha: String::fromStr("0000000000000000000000000000000000000000000000000000000000000001"),
+        validatorHash: String::fromStr("0123456789abcdef"),
+        verdictNs: String::fromStr("verdicts-v2-test"),
+        runtimeSha: String::fromStr("0000000000000000000000000000000000000000000000000000000000000002"),
+        clangPath: clone(clangPath),
+        clangSha: String::fromStr("0000000000000000000000000000000000000000000000000000000000000009"),
+        compileFlags: String::fromStr("-O2 -fno-lto"),
+        objectSha: String::fromStr("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"),
+        objectSize: size(&tObjBytes.bytes),
+        definedGlobals: [clone(symAbs), clone(symCallPos)],
+        undefinedSymbols: [],
+        exportLines: [],
+        resolver: ResolverInventory { packages: [] },
+        resolverDigest: String::fromStr("0000000000000000000000000000000000000000000000000000000000000003"),
+        contributions: GlobalContributions {
+            langItems: [], types: [], impls: [], ownership: [], instances: [],
+            conversions: [], specializations: [], depGenerations: [],
+            digest: String::fromStr("0000000000000000000000000000000000000000000000000000000000000004")
+        },
+        assumptions: [AttributedAssumption {
+            unitPkg: String::fromStr("tpkg"),
+            unitMod: String::fromStr("m"),
+            fnName: String::fromStr("f"),
+            kind: String::fromStr("assume"),
+            detail: "x\nobject_sha256=".toString().concat(&tObjSha),
+            line: 1,
+            col: 1
+        }],
+        obligations: ObligationSummary {
+            exportCount: 2, bodyCount: 3, coveredCount: 0, genericCount: 0,
+            ruleCount: 0, witnessCount: 0, bridgeCount: 0, checkedFrameCount: 3,
+            ledgerDigest: String::fromStr("0000000000000000000000000000000000000000000000000000000000000005")
+        }
+    };
+    spoofMan = renderArtifactManifest(&spoofInp);
+    if spoofMan.contains("\nobject_sha256=".toString().concat(&tObjSha).asStr()) {
+        dRm = removeTree(&work, 8);
+        return fail("renderArtifactManifest failed to escape embedded newline in KV value!");
+    };
+    spoofKey = sha256String(&spoofMan);
+    spoofRecsDir = joinPathStr(&tamperStore, "records");
+    spoofDir = joinPath(&spoofRecsDir, &spoofKey);
+    if !ensureDir(&spoofDir) { dRm = removeTree(&work, 8); return fail("mkdir spoofDir"); };
+    spoofManPath = joinPathStr(&spoofDir, "manifest.rec");
+    spoofObjPath = joinPathStr(&spoofDir, "object.o");
+    if !writeFileMode(&spoofManPath, &spoofMan, 420) { dRm = removeTree(&work, 8); return fail("write spoof manifest"); };
+    if !writeFileMode(&spoofObjPath, &tObjBytes, 420) { dRm = removeTree(&work, 8); return fail("write spoof object"); };
+    vSpoof = verifyPublishedArtifact(&tamperStore, &spoofKey, &expSyms1);
+    if vSpoof is Result::Ok {
+        dRm = removeTree(&work, 8);
+        return fail("verifyPublishedArtifact accepted embedded object_sha256= substring spoof!");
+    };
+
+    // Tamper with existing object.o (remove + rewrite corrupt bytes): verifyPublishedArtifact AND publishLibraryArtifact MUST FAIL CLOSED!
+    dRmObj = removeFile(p1.objectPath.asStr());
+    if !writeFileMode(&p1.objectPath, String::fromStr("TAMPERED"), 420) {
+        dRm = removeTree(&work, 8);
+        return fail("could not tamper object.o");
+    };
+    vTamper = verifyPublishedArtifact(&tamperStore, &p1.artifactKey, &expSyms1);
+    if vTamper is Result::Ok {
+        dRm = removeTree(&work, 8);
+        return fail("verifyPublishedArtifact accepted tampered object.o!");
+    };
+    pTamper = publishLibraryArtifact(&tamperStore, &tInp, &tObjBytes);
+    if pTamper.ok {
+        dRm = removeTree(&work, 8);
+        return fail("publishLibraryArtifact silently overwrote tampered existing immutable key!");
+    };
+
+    // --- 7. Two-role contract encoding parity (bareFlag / bareFlagEns rejected; eqFlag / defFlag accepted)
+    //     and strict native build option rejection (-O0/-O1/-O3/--freestanding-checked/--lto=thin/--target-cpu/--opt-remarks/--build-info) ---
+    pkgEnc = joinPathStr(&work, "enclib");
+    pkgEncApi = joinPathStr(&pkgEnc, "api");
+    if !ensureDir(&pkgEncApi) { dRm = removeTree(&work, 8); return fail("mkdir enclib/api"); };
+    if !writeStr(joinPathStr(&pkgEnc, "package.tersus"), "noPrelude = true;\n") { dRm = removeTree(&work, 8); return fail("write enclib/package.tersus"); };
+    if !writeStr(joinPathStr(&pkgEncApi, "api.tersus"),
+        "fn bareFlag(flag: &Bool) -> Int [{ affirm *flag; }] [{ affirm return = 1; }] { return 1; };\n".toString()
+        .concatStr("fn bareFlagEns(flag: &Bool) -> Int [{ affirm *flag = true; }] [{ affirm *flag; affirm return = 1; }] { return 1; };\n")
+        .concatStr("fn eqFlag(flag: &Bool) -> Int [{ affirm *flag = true; }] [{ affirm return = 1; }] { return 1; };\n")
+        .concatStr("fn defFlag(flag: &Bool) -> Int [{ define v = *flag; affirm v; }] [{ affirm return = 1; }] { return 1; };\n")
+        .asStr()
+    ) { dRm = removeTree(&work, 8); return fail("write enclib/api/api.tersus"); };
+
+    outBareReq = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &pkgEnc, [
+        String::fromStr("--export"), String::fromStr("enclib::api::bareFlag")
+    ]));
+    if outBareReq.exitedZero || !outBareReq.stderr.contains("native interface: provider requires encoding failed") {
+        dRm = removeTree(&work, 8);
+        return failDetail("lib-build must reject bare `affirm *flag;` via shared two-role contract encoder", &outBareReq);
+    };
+    outBareEns = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &pkgEnc, [
+        String::fromStr("--export"), String::fromStr("enclib::api::bareFlagEns")
+    ]));
+    if outBareEns.exitedZero || !outBareEns.stderr.contains("native interface: provider ensures encoding failed") {
+        dRm = removeTree(&work, 8);
+        return failDetail("lib-build must reject bare `affirm *flag;` in ensures via shared two-role contract encoder", &outBareEns);
+    };
+    pkgEncOk = joinPathStr(&work, "encoklib");
+    pkgEncOkApi = joinPathStr(&pkgEncOk, "api");
+    if !ensureDir(&pkgEncOkApi) { dRm = removeTree(&work, 8); return fail("mkdir encoklib/api"); };
+    if !writeStr(joinPathStr(&pkgEncOk, "package.tersus"), "noPrelude = true;\n") { dRm = removeTree(&work, 8); return fail("write encoklib/package.tersus"); };
+    if !writeStr(joinPathStr(&pkgEncOkApi, "api.tersus"),
+        "fn eqFlag(flag: &Bool) -> Int [{ affirm *flag = true; }] [{ affirm return = 1; }] { return 1; };\n".toString()
+        .concatStr("fn defFlag(flag: &Bool) -> Int [{ define v = *flag; affirm v; }] [{ affirm return = 1; }] { return 1; };\n")
+        .asStr()
+    ) { dRm = removeTree(&work, 8); return fail("write encoklib/api/api.tersus"); };
+
+    outEqOk = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &pkgEncOk, [
+        String::fromStr("--export"), String::fromStr("encoklib::api::eqFlag"),
+        String::fromStr("--export"), String::fromStr("encoklib::api::defFlag")
+    ]));
+    if !outEqOk.ok || !outEqOk.exitedZero || !outEqOk.stdout.contains("LIB_BUILD_OK") {
+        dRm = removeTree(&work, 8);
+        return failDetail("lib-build must accept eqFlag and defFlag under shared two-role contract encoder", &outEqOk);
+    };
+    manEncPath = lineValue(&outEqOk.stdout, "MANIFEST_PATH=");
+    manEncRd = readFileAll(&manEncPath);
+    if !manEncRd.ok || !manEncRd.value.contains("\ncompile_flags=-O2 -fno-lto -ffreestanding -fno-builtin -Wno-override-module -c\n") {
+        dRm = removeTree(&work, 8);
+        return fail("encoklib manifest missing strict -O2 -fno-lto compile_flags");
+    };
+
+    // Incompatible native build options MUST be rejected before compilation (global and subcommand positions).
+    let badOptCases: List<List<String>> = [
+        [String::fromStr("-O0"), String::fromStr("--repo-root"), clone(repoRoot), String::fromStr("--cache-dir"), clone(cacheDir), String::fromStr("lib-build"), clone(pkgEncOk), String::fromStr("--export"), String::fromStr("encoklib::api::eqFlag")],
+        [String::fromStr("-O1"), String::fromStr("--repo-root"), clone(repoRoot), String::fromStr("--cache-dir"), clone(cacheDir), String::fromStr("lib-build"), clone(pkgEncOk), String::fromStr("--export"), String::fromStr("encoklib::api::eqFlag")],
+        [String::fromStr("-O3"), String::fromStr("--repo-root"), clone(repoRoot), String::fromStr("--cache-dir"), clone(cacheDir), String::fromStr("lib-build"), clone(pkgEncOk), String::fromStr("--export"), String::fromStr("encoklib::api::eqFlag")],
+        [String::fromStr("--freestanding-checked"), String::fromStr("--repo-root"), clone(repoRoot), String::fromStr("--cache-dir"), clone(cacheDir), String::fromStr("lib-build"), clone(pkgEncOk), String::fromStr("--export"), String::fromStr("encoklib::api::eqFlag")],
+        libBuildArgs(&repoRoot, &cacheDir, &pkgEncOk, [String::fromStr("--lto=thin"), String::fromStr("--export"), String::fromStr("encoklib::api::eqFlag")]),
+        libBuildArgs(&repoRoot, &cacheDir, &pkgEncOk, [String::fromStr("--target-cpu=native"), String::fromStr("--export"), String::fromStr("encoklib::api::eqFlag")]),
+        libBuildArgs(&repoRoot, &cacheDir, &pkgEncOk, [String::fromStr("--opt-remarks=inline"), String::fromStr("--export"), String::fromStr("encoklib::api::eqFlag")]),
+        libBuildArgs(&repoRoot, &cacheDir, &pkgEncOk, [String::fromStr("--build-info"), String::fromStr("--export"), String::fromStr("encoklib::api::eqFlag")])
+    ];
+    for badArgv in &badOptCases {
+        outBadOpt = runCmd(&tersusBin, badArgv);
+        if outBadOpt.exitedZero {
+            dRm = removeTree(&work, 8);
+            return failDetail("lib-build accepted incompatible native build option", &outBadOpt);
+        };
+    };
+
+    // --- 8. Assumption payload canonicalization: differing `assume` propositions at identical
+    //     source position and arena layout MUST produce distinct assumption records & artifact keys,
+    //     while rebuilding an identical `assume` MUST reproduce the exact same artifact key. ---
+    assumeRootA = joinPathStr(&work, "assume_a");
+    pkgAssumeA = joinPathStr(&assumeRootA, "assumpkg");
+    pkgAssumeAApi = joinPathStr(&pkgAssumeA, "api");
+    assumeRootA2 = joinPathStr(&work, "assume_a2");
+    pkgAssumeA2 = joinPathStr(&assumeRootA2, "assumpkg");
+    pkgAssumeA2Api = joinPathStr(&pkgAssumeA2, "api");
+    assumeRootB = joinPathStr(&work, "assume_b");
+    pkgAssumeB = joinPathStr(&assumeRootB, "assumpkg");
+    pkgAssumeBApi = joinPathStr(&pkgAssumeB, "api");
+    if !ensureDir(&pkgAssumeAApi) || !ensureDir(&pkgAssumeA2Api) || !ensureDir(&pkgAssumeBApi) {
+        dRm = removeTree(&work, 8);
+        return fail("mkdir assumpkg variants");
+    };
+    if !writeStr(joinPathStr(&pkgAssumeA, "package.tersus"), "noPrelude = true;\n")
+        || !writeStr(joinPathStr(&pkgAssumeA2, "package.tersus"), "noPrelude = true;\n")
+        || !writeStr(joinPathStr(&pkgAssumeB, "package.tersus"), "noPrelude = true;\n") {
+        dRm = removeTree(&work, 8);
+        return fail("write assumpkg package.tersus");
+    };
+    assumeSrc0 = "fn assumed(x: Int) -> Int [{}] [{ affirm return = 0; }] { assume x = 0; affirm x = 0; return 0; };\n";
+    assumeSrc1 = "fn assumed(x: Int) -> Int [{}] [{ affirm return = 0; }] { assume x = 1; affirm x = 1; return 0; };\n";
+    if !writeStr(joinPathStr(&pkgAssumeAApi, "api.tersus"), assumeSrc0)
+        || !writeStr(joinPathStr(&pkgAssumeA2Api, "api.tersus"), assumeSrc0)
+        || !writeStr(joinPathStr(&pkgAssumeBApi, "api.tersus"), assumeSrc1) {
+        dRm = removeTree(&work, 8);
+        return fail("write assumpkg api.tersus variants");
+    };
+    outAssumeA = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &pkgAssumeA, [
+        String::fromStr("--export"), String::fromStr("assumpkg::api::assumed")
+    ]));
+    if !outAssumeA.ok || !outAssumeA.exitedZero || !outAssumeA.stdout.contains("LIB_BUILD_OK") {
+        dRm = removeTree(&work, 8);
+        return failDetail("lib-build failed on assumpkg assume x = 0", &outAssumeA);
+    };
+    outAssumeA2 = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &pkgAssumeA2, [
+        String::fromStr("--export"), String::fromStr("assumpkg::api::assumed")
+    ]));
+    if !outAssumeA2.ok || !outAssumeA2.exitedZero || !outAssumeA2.stdout.contains("LIB_BUILD_OK") {
+        dRm = removeTree(&work, 8);
+        return failDetail("lib-build failed on identical assumpkg assume x = 0 rebuild", &outAssumeA2);
+    };
+    outAssumeB = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &pkgAssumeB, [
+        String::fromStr("--export"), String::fromStr("assumpkg::api::assumed")
+    ]));
+    if !outAssumeB.ok || !outAssumeB.exitedZero || !outAssumeB.stdout.contains("LIB_BUILD_OK") {
+        dRm = removeTree(&work, 8);
+        return failDetail("lib-build failed on assumpkg assume x = 1", &outAssumeB);
+    };
+    keyAssumeA = lineValue(&outAssumeA.stdout, "ARTIFACT_KEY=");
+    keyAssumeA2 = lineValue(&outAssumeA2.stdout, "ARTIFACT_KEY=");
+    keyAssumeB = lineValue(&outAssumeB.stdout, "ARTIFACT_KEY=");
+    if size(&keyAssumeA.bytes) != 64 || keyAssumeA != keyAssumeA2 {
+        dRm = removeTree(&work, 8);
+        return fail("identical `assume x = 0;` rebuild must reproduce the exact same artifact key");
+    };
+    if size(&keyAssumeB.bytes) != 64 || keyAssumeA = keyAssumeB {
+        dRm = removeTree(&work, 8);
+        return fail("differing `assume x = 0;` vs `assume x = 1;` at identical arena layout collided on the same artifact key");
+    };
+    manPathA = lineValue(&outAssumeA.stdout, "MANIFEST_PATH=");
+    manPathB = lineValue(&outAssumeB.stdout, "MANIFEST_PATH=");
+    manAssumeA = readFileAll(&manPathA);
+    manAssumeB = readFileAll(&manPathB);
+    if !manAssumeA.ok || !manAssumeB.ok || !manAssumeA.value.contains("payload_sha256=") || !manAssumeB.value.contains("payload_sha256=") || manAssumeA.value = manAssumeB.value {
+        dRm = removeTree(&work, 8);
+        return fail("assumption manifests must bind distinct canonical payload_sha256 digests");
+    };
+
+    // --- 9. Explicit `--package-root std=<custom-dir>` without any sibling `std/package.tersus`
+    //     MUST be honored during library capture (matching resolveStdRoot in ordinary file capture). ---
+    customStdDir = joinPathStr(&work, "custom_std_only");
+    customStdMarkerDir = joinPathStr(&customStdDir, "marker");
+    stdOvParent = joinPathStr(&work, "std_override_pkg");
+    pkgCustStd = joinPathStr(&stdOvParent, "custlib");
+    pkgCustStdApi = joinPathStr(&pkgCustStd, "api");
+    if !ensureDir(&customStdMarkerDir) || !ensureDir(&pkgCustStdApi) {
+        dRm = removeTree(&work, 8);
+        return fail("mkdir custom std override fixtures");
+    };
+    if !writeStr(joinPathStr(&customStdDir, "package.tersus"), "noPrelude = true;\n")
+        || !writeStr(joinPathStr(&customStdMarkerDir, "marker.tersus"), "fn customStdMagic() -> Int [{}] [{ affirm return = 777; }] { return 777; };\n")
+        || !writeStr(joinPathStr(&pkgCustStd, "package.tersus"), "noPrelude = true;\n")
+        || !writeStr(joinPathStr(&pkgCustStdApi, "api.tersus"),
+            "import std::marker { customStdMagic };\nfn readMagic() -> Int [{}] [{ affirm return = 777; }] { return customStdMagic(); };\n"
+        ) {
+        dRm = removeTree(&work, 8);
+        return fail("write custom std override fixtures");
+    };
+    outCustStdNoOverride = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &pkgCustStd, [
+        String::fromStr("--export"), String::fromStr("custlib::api::readMagic")
+    ]));
+    if outCustStdNoOverride.exitedZero {
+        dRm = removeTree(&work, 8);
+        return failDetail("lib-build unexpectedly succeeded without `--package-root std=<custom-dir>`", &outCustStdNoOverride);
+    };
+    stdPkgRootArg = "std=".concatString(&customStdDir);
+    let custStdArgv: List<String> = [
+        String::fromStr("--repo-root"), clone(repoRoot),
+        String::fromStr("--cache-dir"), clone(cacheDir),
+        String::fromStr("--package-root"), stdPkgRootArg,
+        String::fromStr("lib-build"), clone(pkgCustStd),
+        String::fromStr("--export"), String::fromStr("custlib::api::readMagic")
+    ];
+    outCustStdOverride = runCmd(&tersusBin, &custStdArgv);
+    if !outCustStdOverride.ok || !outCustStdOverride.exitedZero || !outCustStdOverride.stdout.contains("LIB_BUILD_OK") {
+        dRm = removeTree(&work, 8);
+        return failDetail("lib-build must honor explicit `--package-root std=<custom-dir>` without sibling std/", &outCustStdOverride);
+    };
+
+    // --- 10. Nested dependency beneath target package (`--package-root dep=<pkg>/vendor/dep`):
+    //     `discoverPackageModules` MUST stop at inner package boundaries (never emit `import hostpkg::vendor::dep;`). ---
+    pkgNestedHost = joinPathStr(&work, "hostpkg");
+    pkgNestedHostApi = joinPathStr(&pkgNestedHost, "api");
+    pkgNestedVendor = joinPathStr(&pkgNestedHost, "vendor");
+    pkgNestedDep = joinPathStr(&pkgNestedVendor, "dep");
+    pkgNestedDepApi = joinPathStr(&pkgNestedDep, "api");
+    if !ensureDir(&pkgNestedHostApi) || !ensureDir(&pkgNestedDepApi) {
+        dRm = removeTree(&work, 8);
+        return fail("mkdir nested vendor dep fixtures");
+    };
+    if !writeStr(joinPathStr(&pkgNestedHost, "package.tersus"), "noPrelude = true;\n")
+        || !writeStr(joinPathStr(&pkgNestedDep, "package.tersus"), "noPrelude = true;\n")
+        || !writeStr(joinPathStr(&pkgNestedDepApi, "api.tersus"), "fn depVal() -> Int [{}] [{ affirm return = 99; }] { return 99; };\n")
+        || !writeStr(joinPathStr(&pkgNestedHostApi, "api.tersus"),
+            "import dep::api { depVal };\nfn useNestedDep() -> Int [{}] [{ affirm return = 99; }] { return depVal(); };\n"
+        ) {
+        dRm = removeTree(&work, 8);
+        return fail("write nested vendor dep fixtures");
+    };
+    nestedDepRootArg = "dep=".concatString(&pkgNestedDep);
+    let nestedDepArgv: List<String> = [
+        String::fromStr("--repo-root"), clone(repoRoot),
+        String::fromStr("--cache-dir"), clone(cacheDir),
+        String::fromStr("--package-root"), nestedDepRootArg,
+        String::fromStr("lib-build"), clone(pkgNestedHost),
+        String::fromStr("--export"), String::fromStr("hostpkg::api::useNestedDep")
+    ];
+    outNestedDep = runCmd(&tersusBin, &nestedDepArgv);
+    if !outNestedDep.ok || !outNestedDep.exitedZero || !outNestedDep.stdout.contains("LIB_BUILD_OK") {
+        dRm = removeTree(&work, 8);
+        return failDetail("lib-build must ignore nested vendor dependency packages during target module discovery", &outNestedDep);
+    };
+
+    // --- 11. Unused `extern fn` contract/signature canonicalization: changing an unused `extern fn`'s
+    //     postcondition (`return = 0` vs `return = 1`) MUST produce distinct assumption records & artifact keys,
+    //     while rebuilding an identical `extern fn` MUST reproduce the exact same artifact key. ---
+    extRootA = joinPathStr(&work, "ext_a");
+    pkgExtA = joinPathStr(&extRootA, "extpkg");
+    pkgExtAApi = joinPathStr(&pkgExtA, "api");
+    extRootA2 = joinPathStr(&work, "ext_a2");
+    pkgExtA2 = joinPathStr(&extRootA2, "extpkg");
+    pkgExtA2Api = joinPathStr(&pkgExtA2, "api");
+    extRootB = joinPathStr(&work, "ext_b");
+    pkgExtB = joinPathStr(&extRootB, "extpkg");
+    pkgExtBApi = joinPathStr(&pkgExtB, "api");
+    if !ensureDir(&pkgExtAApi) || !ensureDir(&pkgExtA2Api) || !ensureDir(&pkgExtBApi) {
+        dRm = removeTree(&work, 8);
+        return fail("mkdir extpkg variants");
+    };
+    if !writeStr(joinPathStr(&pkgExtA, "package.tersus"), "noPrelude = true;\n")
+        || !writeStr(joinPathStr(&pkgExtA2, "package.tersus"), "noPrelude = true;\n")
+        || !writeStr(joinPathStr(&pkgExtB, "package.tersus"), "noPrelude = true;\n") {
+        dRm = removeTree(&work, 8);
+        return fail("write extpkg package.tersus");
+    };
+    extSrc0 = "extern fn unusedProbe(x: Int) -> Int [{}] [{ affirm return = 0; }];\nfn exportedOk(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return = x; }] { return x; };\n";
+    extSrc1 = "extern fn unusedProbe(x: Int) -> Int [{}] [{ affirm return = 1; }];\nfn exportedOk(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return = x; }] { return x; };\n";
+    if !writeStr(joinPathStr(&pkgExtAApi, "api.tersus"), extSrc0)
+        || !writeStr(joinPathStr(&pkgExtA2Api, "api.tersus"), extSrc0)
+        || !writeStr(joinPathStr(&pkgExtBApi, "api.tersus"), extSrc1) {
+        dRm = removeTree(&work, 8);
+        return fail("write extpkg api.tersus variants");
+    };
+    outExtA = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &pkgExtA, [
+        String::fromStr("--export"), String::fromStr("extpkg::api::exportedOk")
+    ]));
+    if !outExtA.ok || !outExtA.exitedZero || !outExtA.stdout.contains("LIB_BUILD_OK") {
+        dRm = removeTree(&work, 8);
+        return failDetail("lib-build failed on extpkg return = 0", &outExtA);
+    };
+    outExtA2 = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &pkgExtA2, [
+        String::fromStr("--export"), String::fromStr("extpkg::api::exportedOk")
+    ]));
+    if !outExtA2.ok || !outExtA2.exitedZero || !outExtA2.stdout.contains("LIB_BUILD_OK") {
+        dRm = removeTree(&work, 8);
+        return failDetail("lib-build failed on identical extpkg return = 0 rebuild", &outExtA2);
+    };
+    outExtB = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &pkgExtB, [
+        String::fromStr("--export"), String::fromStr("extpkg::api::exportedOk")
+    ]));
+    if !outExtB.ok || !outExtB.exitedZero || !outExtB.stdout.contains("LIB_BUILD_OK") {
+        dRm = removeTree(&work, 8);
+        return failDetail("lib-build failed on extpkg return = 1", &outExtB);
+    };
+    keyExtA = lineValue(&outExtA.stdout, "ARTIFACT_KEY=");
+    keyExtA2 = lineValue(&outExtA2.stdout, "ARTIFACT_KEY=");
+    keyExtB = lineValue(&outExtB.stdout, "ARTIFACT_KEY=");
+    if size(&keyExtA.bytes) != 64 || keyExtA != keyExtA2 {
+        dRm = removeTree(&work, 8);
+        return fail("identical unused `extern fn` rebuild must reproduce the exact same artifact key");
+    };
+    if size(&keyExtB.bytes) != 64 || keyExtA = keyExtB {
+        dRm = removeTree(&work, 8);
+        return fail("differing unused `extern fn` postconditions (`return = 0` vs `return = 1`) collided on the same artifact key");
+    };
+    manExtPathA = lineValue(&outExtA.stdout, "MANIFEST_PATH=");
+    manExtPathB = lineValue(&outExtB.stdout, "MANIFEST_PATH=");
+    manExtA = readFileAll(&manExtPathA);
+    manExtB = readFileAll(&manExtPathB);
+    if !manExtA.ok || !manExtB.ok || !manExtA.value.contains("extern_sha256=") || !manExtB.value.contains("extern_sha256=") || manExtA.value = manExtB.value {
+        dRm = removeTree(&work, 8);
+        return fail("extern_fn assumption manifests must bind distinct canonical extern_sha256 digests");
+    };
+
+    dRmFinal = removeTree(&work, 8);
+    "NATIVE_LIB_BUILD_OK\n".print();
+    return 0;
+};
+
+rtEntryFinish(testAll());
