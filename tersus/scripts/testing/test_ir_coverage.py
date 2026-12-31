@@ -1,6 +1,7 @@
 """Run with python3 -B scripts/testing/test_ir_coverage.py from tersus/."""
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -60,9 +61,11 @@ fn choose(n: Int) -> Int {
 };
 return choose(argCount());
 ''')
+            compiler = os.environ.get('TERSUS_BIN')
+            compiler_args = ['--compiler', compiler] if compiler else []
             missed = []
             for args, threshold in [([], '0'), (['x'], '100')]:
-                proc = subprocess.run([sys.executable, cov.__file__, '--program', source,
+                proc = subprocess.run([sys.executable, cov.__file__, *compiler_args, '--program', source,
                                        '--min-block-percent', threshold, '--', *args],
                                       capture_output=True, timeout=900)
                 self.assertEqual(proc.returncode, int(bool(args)), proc.stderr)

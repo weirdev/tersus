@@ -81,18 +81,30 @@ TERSUS_VAL_WORKERS=1 ./tersus test --shard "$k/7" -j 4 --weights corpus.tsv test
 ```
 
 The script assigns relative costs, not milliseconds. We used one Linux run of
-`219308c2` (7,144 passes, 12 lanes, one validation worker per lane). To refresh
-the table, collect a green JSONL run with those settings, check one result per
-listed ID, and group by path before the first `::`. For each file with at least
-five cases, round its mean `elapsedMs` divided by the overall mean to the nearest
-integer. Keep values above one. New cases inherit their file's weight; unlisted
-files cost one. Never use runner-local timing files to partition the same run.
+the corpus on `1cbb1201` (`8,978` remaining cases across `131` files after
+`examples/max_flow.tersus` moved out of `examples.tests`, 12 lanes, one
+validation worker per lane, `6,666.5` case-seconds total). To refresh the
+table, collect a green JSONL run with those settings and check one result per
+listed ID. Put any individual `>= 10 s` outlier into `CASE_COST`, compute the
+mean `elapsedMs` of the remaining cases (`740.9 ms` here), and round each
+outlier's duration divided by that mean. Group the remaining cases by path
+before the first `::`; for each file with at least five samples, round its
+mean divided by the non-outlier corpus mean and keep values above one. New
+cases inherit their file's weight; unlisted files cost one. Never use
+runner-local timing files to partition the same run.
 
-On the **previous nine-runner layout**, replaying the original timings gave a
-slowest lane of 176.3 s weighted versus 177.1 s round-robin. The weighted
-result got worse on all five held-out replays (181.8 s average). Each replay
-shuffled case indices with `random.Random(seed)` for seeds 0–4, split them
-into five folds by position modulo five, and predicted each fold's weights
-from the other four. The experiment also builds a supervisor on each runner
-and changes which cases share a verdict cache. These simulated lane totals
-are not measured CI times or estimates for the new seven-runner layout.
+Replaying those 8,978 durations across the current seven-runner, four-lane
+layout (`28` lanes, ideal mean `238.1 s`):
+
+- **Default round-robin (`28` sub-shards):** slowest lane `264.6 s` (spread
+  `41.5 s`).
+- **`CASE_COST` + refreshed `COST`:** slowest lane `259.5 s`, and `258.1 s`
+  average across five-fold held-out replays (`[259.9, 257.9, 257.7, 261.2,
+  254.0]` for `random.Random(seed)` seeds 0–4, splitting indices modulo five
+  and fitting on four folds).
+
+The experiment still builds a supervisor on each runner and changes which cases
+share a runner's verdict cache, while the replayed gain is modest (~2.5%).
+These replayed lane totals are local sums, not measured GitHub Actions wall
+times; compare real `ci-weighted-corpus` PR runs against default runs before
+changing the CI default.
