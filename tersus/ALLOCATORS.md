@@ -40,7 +40,7 @@ The types that own memory take a region parameter, written `a: Alloc`. These are
 struct Box<T, a: Alloc> {
     addr: Addr<T>,
     ghost blk: Block<T, a>,
-} invariant [{ affirm base(blk) = addr; affirm whole(blk); affirm cap(blk) = 1; affirm filled(blk, 0); affirm allocator(origin(blk)) = a; }];
+} invariant [{ affirm base(blk) === addr; affirm whole(blk); affirm cap(blk) = 1; affirm filled(blk, 0); affirm allocator(origin(blk)) = a; }];
 ```
 
 The same holds for `Buffer<T, a>`, `StdList<T, a>` (a `Box<Array<T>, a>` and a count), `Vec<T, a>` and `String<a>`. The layout of each is what it is today. The region is not a field, and `blk` is a ghost, which takes no room (`POINTERS.md`, Ghost values: a ghost field is not in `slotsOf`, and a ghost part of a result is not in the call). A `Box` is one word and a list three.
@@ -137,15 +137,15 @@ An allocator gives out and takes back the blocks of `POINTERS.md`. A block's gho
 ```tersus
 trait Allocator {
     fn alloc<T>(self: &Self, n: Int) -> (Addr<T>, ghost Block<T, Self>) [{ affirm n >= 0; }]
-        [{ affirm base(return.1) = return.0; affirm cap(return.1) = n; affirm whole(return.1); affirm fresh(origin(return.1));
+        [{ affirm base(return.1) === return.0; affirm cap(return.1) = n; affirm whole(return.1); affirm fresh(origin(return.1));
            affirm allocator(origin(return.1)) = self; affirm forall i in 0..n: !filled(return.1, i); }];
     fn resize<T>(self: &Self, p: Addr<T>, b: Block<T, Self>, n: Int) -> (Addr<T>, ghost Block<T, Self>)
-        [{ affirm base(b) = p; affirm whole(b); affirm allocator(origin(b)) = self; affirm n >= 0; affirm forall i in n..cap(b): !filled(b, i); }]
-        [{ affirm base(return.1) = return.0; affirm cap(return.1) = n; affirm whole(return.1); affirm allocator(origin(return.1)) = self;
+        [{ affirm base(b) === p; affirm whole(b); affirm allocator(origin(b)) = self; affirm n >= 0; affirm forall i in n..cap(b): !filled(b, i); }]
+        [{ affirm base(return.1) === return.0; affirm cap(return.1) = n; affirm whole(return.1); affirm allocator(origin(return.1)) = self;
            affirm forall i where i >= 0, i < n, i < cap(b): filled(return.1, i) = filled(b, i);
            affirm forall i where i >= 0, i < n, i < cap(b), filled(b, i): at(return.1, i) = at(b, i); }];
     fn free<T>(self: &Self, p: Addr<T>, b: Block<T, Self>)
-        [{ affirm base(b) = p; affirm whole(b); affirm allocator(origin(b)) = self; affirm forall i in 0..cap(b): !filled(b, i); }] [{ }];
+        [{ affirm base(b) === p; affirm whole(b); affirm allocator(origin(b)) = self; affirm forall i in 0..cap(b): !filled(b, i); }] [{ }];
 };
 ```
 

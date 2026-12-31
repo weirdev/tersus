@@ -27,7 +27,7 @@ These are the choices the rest of the document follows from, with the alternativ
 
 ### A Block names its memory, as a ghost
 
-A permission has to say which memory it is for. If it did not, nothing would stop a program from using the permission of one block with the address of another, and the proof about the first would be applied to memory it does not describe. So a `Block` has a ghost `base(b)`, an `Addr<T>`, and every operation asks `p = base(b)` of the address it is given.
+A permission has to say which memory it is for. If it did not, nothing would stop a program from using the permission of one block with the address of another, and the proof about the first would be applied to memory it does not describe. So a `Block` has a ghost `base(b)`, an `Addr<T>`, and every operation asks `p === base(b)` of the address it is given.
 
 The address is not *in* the `Block` as runtime data. If it were, the `Block` would be the owning pointer of the first draft (`Ptr<T>`), and could not be aliased. The two halves are separate values tied by one equation that the proof carries. Natively the operation uses `p`; the validator checks that `p` is the address the permission names.
 
@@ -59,11 +59,11 @@ A slot holds a whole `T`, and is filled or empty as a whole. Writing the fields 
 
 ### Primitives, and a buffer over them
 
-The builtins take the address and the permission apart, because that is the general form (an address can be in a node, in a C struct, in many places). The library adds `Buffer<T> { addr: Addr<T>, ghost blk: Block<T> }`, the two together with the invariant `base(blk) = addr`, with the same operations as methods. That is the type most code uses, and it reads like the owning pointer of the first draft.
+The builtins take the address and the permission apart, because that is the general form (an address can be in a node, in a C struct, in many places). The library adds `Buffer<T> { addr: Addr<T>, ghost blk: Block<T> }`, the two together with the invariant `base(blk) === addr`, with the same operations as methods. That is the type most code uses, and it reads like the owning pointer of the first draft.
 
 ## `Addr<T>`
 
-`Addr<T>` is the address of a `T`, or null. It is one word, Copy, and `=` compares addresses. These operations need no permission and are allowed anywhere:
+`Addr<T>` is the address of a `T`, or null. It is one word, Copy, and `=` compares the words (see Comparing addresses). These operations need no permission and are allowed anywhere:
 
 | Operation | Gives |
 |---|---|
@@ -72,7 +72,37 @@ The builtins take the address and the permission apart, because that is the gene
 | `Addr::cast(p)` | the same address as an `Addr<U>`, with `U` decided by the use, as for `Array::empty()` |
 | `Addr::toInt(p)` and `Addr::fromInt(n)` | the address as a number and back (for hashing, alignment, and memory-mapped I/O) |
 
-None of them can do harm: an address that is wrong is useless without a permission for it. The validator knows the two offset facts above and nothing else about addresses.
+None of them can do harm: an address that is wrong is useless without a permission for it. The validator knows the two offset facts above, and the word of an address that is made: `Addr::toInt(Addr::null()) = 0`, `Addr::toInt(Addr::cast(p)) = Addr::toInt(p)` and `Addr::toInt(Addr::fromInt(n)) = n`. These are given wherever the operation is written, in code or in a proof. `Addr::null()` is also its own `addrBase`, with `addrIdx` 0.
+
+**An address has the type of its slots.** The `Addr::null()` of `Addr<Int>` and that of `Addr<Byte>` hold one word and are two addresses, and so are two casts or two `fromInt` of one word. Nothing makes addresses of two types `===`. If they were one address, `Addr::offset(p, 1)` would be one address too, 8 bytes further on and 1 byte further on, and so would what a generic function gives for each. The types are those of the caller where a contract or an invariant is read, whatever its own parameters are called.
+
+**A call has the types and sizes it is made with.** A proof says something of a call by its function and its arguments, as in `affirm q === next(p);` after `q = next(p);`, and those do not always say the types. An empty `List<T>` and an empty `List<P<T>>` are one value to the validator, and `mk<T>() -> Addr<T>` has no argument at all, but the results can differ. So the types and sizes that a function is called with are part of the call, in code and in proofs: two calls of one function are one value when the arguments are, and the types and sizes are the same. A contract is read with them too: after `fn next<T>(p: Addr<T>) -> Addr<T> [{ }] [{ affirm return === Addr::offset(p, 1); }]`, a proof knows `next(p) === Addr::offset(p, 1)`. For a parameter `x: &T` and a `Big` `x`, `f(x)` and `f(&x)` are one call, with `T` = `Big`. In a `k<U>` that is called with `U` = `&Big`, `f(y)` and `f(&y)` of a `U` have `T` = `U`, which is `&Big`.
+
+An element of a pack `..T` has a type of its own, so a call on one is also of the place that the element has in the pack: that `get(args, 0)` and `get(args, 1)` are one value does not make `f(get(args, 0))` and `f(get(args, 1))` one. A `forall i in 0..size(args)` in a contract says its fact of each place, and one that is given a part of a pack, `g(slice(args, 1, size(args)))`, of the places from there on. A pack given on after other arguments, `g(x, args)`, has no place, and two such calls are never one value.
+
+Two things are not known, and what needs them is refused:
+
+- The type of `K::c()`, for a function of a bound on `K` that has no `self`. Two such calls in code are never one value.
+- That an associated type is what a bound says, where an invariant is read: with `struct Cur<X: Has> { p: Addr<X::Item>, e: Addr<X::Item> } invariant [{ affirm e === Addr::offset(p, 1); }]`, a function with `H: Has<Item = Int>` does not know that of a `Cur<H>`.
+
+What `Block::cast`, `Block::empty` and the second half of a `Block::split` say of `base` is known where code calls them. A proof that calls one is not told of what type the slots are, and knows nothing of the address.
+
+### Comparing addresses
+
+A program compares two addresses by their words, and the words do not decide everything a proof says of an address. `p` and `Addr::offset(p, 1)` hold one word when a `T` has no bytes, and have different `addrIdx`. The end of one allocation can be the start of the next, and has a different `addrBase`. So there are two relations:
+
+| Written | Where | Means |
+|---|---|---|
+| `p = q`, `p != q` | code, proofs, `define`, `Eq::eq`, a `T: Eq` that is an address | `Addr::toInt(p) = Addr::toInt(q)`, and its negation |
+| `p === q`, `p !== q` | proofs, `define` and the body of a `ghost fn` | `p` and `q` are the same value, and its negation |
+
+`p === q` gives `p = q`, and `p != q` gives `p !== q`. Nothing gives `p === q` from equal words, so `Addr` is not `ExactEq`, and neither is a type that holds one. `Addr` implements the `Eq` of the program only if what that trait promises holds of a comparison of words: a promise that `===` follows from `return` does not, and one that calls a function is not looked into and is refused. The laws `eqSym` and `eqTrans` of such a trait are `ghost fn`s, and its module has to prove them of addresses, in a `ghost fn addrEqSym<T>` and `addrEqTrans<T>` that take `Addr<T>` where the law takes `Self` and need no more than the law does. If `=` were read as identity, `if p = q` would give `addrIdx(p) = addrIdx(q)`, which can be `0 = 1`. This holds of every address, and null is no special case: `p != Addr::null()` says that the word of `p` is not 0.
+
+**A permission is used at its own address.** Each operation needs `p === base(b)`, and `p = base(b)` is not enough. The word alone would find the right memory, but native code relies on more: `Addr::alloc` gives an address that LLVM takes to alias no other (`noalias`), so a write through an address of another allocation that happens to hold the same word may not be seen by a read through `base(b)`. After `if p = a`, with a permission for `a`, write `Addr::free(a, b)` and not `Addr::free(p, b)`.
+
+**A `forall` and a test.** `forall j in 0..size(xs): get(xs, j) != p` is a fact about the word of each element, as `size(get(xs, j)) != 0` is about its size. The validator does not look for the element a test needs, so a branch that such a fact rules out needs the fact said of that element first: `affirm get(xs, i) != p; if get(xs, i) = p { ... };`.
+
+The native code compares the words too. LLVM would decide some comparisons without them: from `inbounds`, that an offset is null only if its base is, and from `noalias`, that no offset of an allocation is the address of a stack slot. So `Addr::offset` is compiled without `inbounds`, and the word of an address passes through an empty `asm` that touches no memory in a comparison, in `Addr::toInt` and in `intrinsic::refAddr`.
 
 **`void*` is `Addr<Opaque>`.** `Opaque` is a type with no size. Its address has no stride, so it cannot be offset; it can be compared, passed and cast, as in C. A `Block<Opaque>` cannot exist.
 
@@ -95,21 +125,21 @@ The validator knows a block through ghost functions, usable in contracts, `affir
 
 ### Operations on memory
 
-`p` is the address the permission names (each operation needs `p = base(b)`), and `i` an index with `0 <= i < cap(b)`.
+`p` is the address the permission names (each operation needs `p === base(b)`), and `i` an index with `0 <= i < cap(b)`.
 
 | Operation | Needs besides | Gives |
 |---|---|---|
-| `Addr::alloc(n)` | `n >= 0` | `(p, ghost b)`: `base(b) = p`, `cap(b) = n`, `whole(b)`, a new `origin(b)`, no slot filled |
+| `Addr::alloc(n)` | `n >= 0` | `(p, ghost b)`: `base(b) === p`, `cap(b) = n`, `whole(b)`, a new `origin(b)`, no slot filled |
 | `Addr::get(p, i, b)` | `filled(b, i)` | `at(b, i)`, a view: reading it moves nothing, and `b` is lent |
 | `Addr::getRef(p, i, b)` | `filled(b, i)`, `frac(b) > 0` | `&T from b` pointing to slot `i` (`*return = at(b, i)`), zero-copy scalar pointer borrow |
-| `Addr::getRefAt(p, i, b)` | `addrBase(p) = base(*b)`, `addrIdx(p) >= 0`, `i >= 0`, `addrIdx(p) + i < cap(*b)`, `filled(*b, addrIdx(p) + i)`, `frac(*b) > 0` | `&'a T` from `b: &'a Block<T>` pointing to subslice slot `addrIdx(p) + i` (`*return === at(*b, addrIdx(p) + i)`), zero-copy scalar pointer borrow |
-| `Block::empty()` | (none) | ghost `Block<T>` with `base = Addr::null()`, `whole`, `cap = 0`, `count = 0` (zero runtime cost) |
-| `Block::discardEmpty(b)` | `base(b) = Addr::null()`, `whole(b)`, `cap(b) = 0`, `count(b) = 0` | `0`; consumes empty ghost block `b` without calling `Addr::free` |
+| `Addr::getRefAt(p, i, b)` | `addrBase(p) === base(*b)`, `addrIdx(p) >= 0`, `i >= 0`, `addrIdx(p) + i < cap(*b)`, `filled(*b, addrIdx(p) + i)`, `frac(*b) > 0` | `&'a T` from `b: &'a Block<T>` pointing to subslice slot `addrIdx(p) + i` (`*return === at(*b, addrIdx(p) + i)`), zero-copy scalar pointer borrow |
+| `Block::empty()` | (none) | ghost `Block<T>` with `base === Addr::null()`, `whole`, `cap = 0`, `count = 0` (zero runtime cost) |
+| `Block::discardEmpty(b)` | `base(b) = Addr::null()` (the word is enough here), `whole(b)`, `cap(b) = 0`, `count(b) = 0` | `0`; consumes empty ghost block `b` without calling `Addr::free` |
 | `Addr::write(p, i, x, b)` | `!filled(b, i)` | a block with slot `i` filled with `x` |
 | `Addr::take(p, i, b)` | `filled(b, i)` | `(at(b, i), ghost b2)`: the value, and a block with slot `i` empty |
 | `Addr::dropValue(p, i, b)` | `filled(b, i)` | a block with slot `i` empty; the value is dropped in place |
 | `Addr::dropRange(p, i, n, b)` | `n >= 0`, `i + n <= cap(b)`, slots `i..i + n` filled | a block with those slots empty, each value dropped in place |
-| `Addr::resize(p, n, b)` | `whole(b)`, `n >= 0`, no slot from `n` filled | `(q, ghost b2)`: `base(b2) = q`, `cap(b2) = n`, `whole(b2)`, a new origin, slots below `min(n, cap(b))` as they were |
+| `Addr::resize(p, n, b)` | `whole(b)`, `n >= 0`, no slot from `n` filled | `(q, ghost b2)`: `base(b2) === q`, `cap(b2) = n`, `whole(b2)`, a new origin, slots below `min(n, cap(b))` as they were |
 | `Addr::free(p, b)` | `whole(b)`, no slot filled | `0` (there is no unit type); `b` is consumed |
 
 The move checker records the loans of what is written into a slot on its
@@ -139,8 +169,8 @@ Every operation that gives a block back says the rest: the same `base`, `cap`, `
 
 | Operation | Needs | Gives |
 |---|---|---|
-| `Block::split(b, i)` | `0 <= i <= cap(b)` | `(ghost lo, ghost hi)`: slots `0..i` and `i..cap(b)`; `base(lo) = base(b)`, `base(hi) = Addr::offset(base(b), i)`, slot `j` of `hi` is slot `i + j` of `b`, the same origin, neither whole unless the other is empty |
-| `Block::join(lo, hi)` | `origin(lo) = origin(hi)`, `base(hi) = Addr::offset(base(lo), cap(lo))` | one block of `cap(lo) + cap(hi)` slots, whole when it covers its origin |
+| `Block::split(b, i)` | `0 <= i <= cap(b)` | `(ghost lo, ghost hi)`: slots `0..i` and `i..cap(b)`; `base(lo) === base(b)`, `base(hi) === Addr::offset(base(b), i)`, slot `j` of `hi` is slot `i + j` of `b`, the same origin, neither whole unless the other is empty |
+| `Block::join(lo, hi)` | `origin(lo) = origin(hi)`, `base(hi) === Addr::offset(base(lo), cap(lo))` | one block of `cap(lo) + cap(hi)` slots, whole when it covers its origin |
 
 Both are ghost: they erase to nothing. Splitting is how a function gets part of a buffer (`fn fill(p: Addr<Byte>, ghost b: Block<Byte>)` given the upper half) and how an address into the middle of a block is the base of a permission (to pass to C). Linearity guarantees the parts can be joined back for `free`.
 
@@ -269,7 +299,7 @@ The address and the permission together, which is what most code that manages me
 struct Buffer<T> {
     addr: Addr<T>,
     ghost blk: Block<T>,
-} invariant [{ affirm base(blk) = addr; affirm whole(blk); }];
+} invariant [{ affirm base(blk) === addr; affirm whole(blk); }];
 ```
 
 with `Buffer::alloc(n)`, `get`, `write`, `take`, `dropValue`, `dropRange`, `resize` and `free` as methods that call the builtins with `self.addr` and `self.blk`, and contracts in terms of `cap(self.blk)`, `filled(self.blk, i)` and `at(self.blk, i)`.
@@ -282,7 +312,7 @@ A `Box` is a buffer of one filled slot. It has no assumption in it:
 struct Box<T> {
     addr: Addr<T>,
     ghost blk: Block<T>,
-} invariant [{ affirm base(blk) = addr; affirm whole(blk); affirm cap(blk) = 1; affirm filled(blk, 0); }];
+} invariant [{ affirm base(blk) === addr; affirm whole(blk); affirm cap(blk) = 1; affirm filled(blk, 0); }];
 
 impl<T> Box<T> {
     fn new(x: T) -> Self [{ }] [{ affirm at(return.blk, 0) = x; }] {
@@ -316,7 +346,7 @@ struct Vec<T> {
     len: Int,
     ghost blk: Block<T>,
 } invariant [{
-    affirm base(blk) = addr; affirm whole(blk); affirm cap(blk) = cap;
+    affirm base(blk) === addr; affirm whole(blk); affirm cap(blk) = cap;
     affirm 0 <= len; affirm len <= cap;
     affirm forall j in 0..len: filled(blk, j);
     affirm forall j in len..cap: !filled(blk, j);

@@ -80,6 +80,7 @@ import mir::full::records {
     payloadSlots
 };
 import mir::full::tokens {
+    typeArgumentAt,
     appendTokens,
     appendTokensInto,
     argEnd,
@@ -367,6 +368,14 @@ fn transformFunction(program: &FullProgram, cx: &CopyCx, fun: FullFunction, aren
     };
     return transformFunctionWith(program, cx, fun, arena);
 };
+// Whether a local of this type is a reference because a type is (typeRefLocals in data::meta)
+fn isTypeRef(program: &FullProgram, own: &CopyCx, ty: &List<Token>, types: &List<CopyBinding>) -> Bool ~ {
+    at = typeArgumentAt(ty, 0);
+    if at < 0 { return false; };
+    value = substituteType(sliceTokens(ty, at, size(ty)), &own.sizes, types);
+    if size(&program.assocTypes) > 0 { value = normalizeProjTypeWithSys(&value, &program.assocTypes, (*own.sh).sysAlloc, 64); };
+    return isRefAt(&value, 0);
+};
 fn transformFunctionWith(program: &FullProgram, own: &CopyCx, fun: FullFunction, arena: List<AstNode>) -> CopiedFunction ~ {
     returns = intsEnd(&fun.header, 3);
     end = returns +| 2;
@@ -376,6 +385,7 @@ fn transformFunctionWith(program: &FullProgram, own: &CopyCx, fun: FullFunction,
     constants = functionConstants(own, &fun.header, sizesAt);
     renames = renamesOf(program, own, &fun);
     locals = []; maxLocal = 0; maxBlock = 0; opaqueIds = [];
+    typeRefs = clone(fun.meta.typeRefLocals);
     fastLocals = size(&own.sizes) = 0 && size(&own.types) = 0 && own.localTypes.size() = 0 && renames.size() = 0 && own.copy.eqStr("") && size(&program.assocTypes) = 0;
     if fastLocals {
         for d in &fun.locals {
@@ -398,8 +408,12 @@ fn transformFunctionWith(program: &FullProgram, own: &CopyCx, fun: FullFunction,
                 for bi in 0..size(&own.types) {
                     if bi < size(&own.types) { extra.push(clone(get(&own.types, bi))); };
                 };
+                if isTypeRef(program, own, &ty, &extra) { typeRefs.push(id); };
                 ty = substituteType(&ty, &own.sizes, &extra);
-            } else { ty = substituteType(&ty, &own.sizes, &own.types); };
+            } else {
+                if isTypeRef(program, own, &ty, &own.types) { typeRefs.push(id); };
+                ty = substituteType(&ty, &own.sizes, &own.types);
+            };
             if size(&program.assocTypes) > 0 { ty = normalizeProjTypeWithSys(&ty, &program.assocTypes, (*own.sh).sysAlloc, 64); };
             ty = renameVariantTokens(&ty, &renames);
             rowCap = start +| size(&ty);
@@ -509,6 +523,7 @@ fn transformFunctionWith(program: &FullProgram, own: &CopyCx, fun: FullFunction,
         attrs: outAttrs,
         opaqueLocals: opaqueIds,
         exactEqLocals: baseMeta.exactEqLocals,
+        typeRefLocals: typeRefs,
         hasDispatch: false,
         dispatchTargets: []
     };
@@ -741,7 +756,8 @@ fn copyTypeParamsOfHeader(header: &List<Token>) -> List<String> ~ {
 fn isTrivialPrimitiveEqLaw(baseTrait: &String, cname: &String) -> Bool ~ {
     symName = String::fromStr("primitiveEqSym");
     transName = String::fromStr("primitiveEqTrans");
-    return (*cname = sameModuleHelper(baseTrait, &symName)) || (*cname = sameModuleHelper(baseTrait, &transName));
+    return (*cname = sameModuleHelper(baseTrait, &symName)) || (*cname = sameModuleHelper(baseTrait, &transName))
+        || cname.eqStr("std$eq$eq$addrEqSym") || cname.eqStr("std$eq$eq$addrEqTrans");
 };
 fn tySafeForSpecSubstAt(ty: &List<Token>, at: Int, end: Int, depth: Int) -> Bool ~ {
     if depth <= 0 || at < 0 || at >= end || end > size(ty) || quotedAt(ty, at) { return false; };
@@ -1314,6 +1330,7 @@ fn transformGhostContractFunction(program: &FullProgram, own: &CopyCx, fun: &Ful
         if loc is Option::Some { keptLocalIds.insert((loc as Option::Some).value); };
     };
     locals = []; opaqueIds = [];
+    typeRefs = clone(fun.meta.typeRefLocals);
     for d in &fun.locals {
         id = integerAt(&d.tokens, 1).unwrapOr(0);
         if HashSet::contains(&keptLocalIds, &id) {
@@ -1322,6 +1339,7 @@ fn transformGhostContractFunction(program: &FullProgram, own: &CopyCx, fun: &Ful
             if !own.copy.eqStr("") && opaqueType(program, own, &ty, 0) {
                 opaqueIds.push(id);
             };
+            if isTypeRef(program, own, &ty, &own.types) { typeRefs.push(id); };
             ty = substituteType(&ty, &own.sizes, &own.types);
             if size(&program.assocTypes) > 0 { ty = normalizeProjTypeWithSys(&ty, &program.assocTypes, (*own.sh).sysAlloc, 64); };
             ty = renameVariantTokens(&ty, &renames);
@@ -1363,6 +1381,7 @@ fn transformGhostContractFunction(program: &FullProgram, own: &CopyCx, fun: &Ful
         attrs: outAttrsG,
         opaqueLocals: opaqueIds,
         exactEqLocals: keptExactEq,
+        typeRefLocals: typeRefs,
         hasDispatch: false,
         dispatchTargets: []
     };
@@ -2070,11 +2089,17 @@ fn inlineCall(cx: &CopyRowCx, t: &CopyTarget, args: &List<List<Token>>, st: &mut
             };
         };
     };
+    ofWords = t is CopyTarget::InlineEq && (t as CopyTarget::InlineEq).words;
     before = [];
     for a in args {
         plain = plainInput(cx.fun, a, &mut *st);
         before = appendRows(before, &plain.before);
-        head = appendTokens(head, &plain.value);
+        if ofWords {
+            tmp = freshCopyLocal(&mut *st, [word(String::fromStr("int"))]);
+            rv = appendTokens([word(String::fromStr("listop")), word(String::fromStr("addrToInt")), intToken(1)], &plain.value);
+            before.push(assignRow(tmp, &rv));
+            head = appendTokens(head, copyOperand(tmp));
+        } else { head = appendTokens(head, &plain.value); };
     };
     return InlineInput { before: before, value: head };
 };
