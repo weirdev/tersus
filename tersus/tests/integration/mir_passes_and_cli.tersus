@@ -417,6 +417,10 @@ fn testStructuredErasedLayouts() -> String ~ {
     if size(&e.bytes) > 0 { return e; };
     e = expectStructuredDifferent("named \"Foo\" 1 type lref \"'a\" named \"Vec\" 1 type int", "named \"Foo\" 1 type lref \"'a\" named \"Vec\" 1 type bool");
     if size(&e.bytes) > 0 { return e; };
+    e = expectStructuredDifferent("named \"Out\" 1 type uninit ref int", "named \"Out\" 1 type ref int");
+    if size(&e.bytes) > 0 { return e; };
+    e = expectStructuredDifferent("named \"Out\" 1 type ref int", "named \"Out\" 1 type uninit ref int");
+    if size(&e.bytes) > 0 { return e; };
     return expectStructuredDifferent("named \"Foo\" 1 type uninit named \"Vec\" 1 type int", "named \"Foo\" 1 type block named \"Vec\" 1 type int");
 };
 
@@ -442,9 +446,7 @@ fn testWorkerErasureBinding() -> String ~ {
     omittedByCopy.header = mirRow("function \"ghostProducer[Int]\"");
     source.functions = [producer, clone(get(&parsed.functions, 1)), omittedByOrigin, omittedByCopy];
     source.ghostFns = [FullRecord { name: String::fromStr("ghostProducer"), defId: 0 - 1, tokens: mirRow("ghostfn \"ghostProducer\"") }];
-    after = replaceFirst(&before, String::fromStr("local 1 temp none uninit int"), String::fromStr("local 1 temp none int"));
-    after = replaceFirst(&after, String::fromStr("\"field\" uninit int"), String::fromStr("\"field\" int"));
-    after = replaceFirst(&after, String::fromStr("function \"thunk\" params 2 1 2"), String::fromStr("function \"thunk\" params 1 1"));
+    after = replaceFirst(&before, String::fromStr("function \"thunk\" params 2 1 2"), String::fromStr("function \"thunk\" params 1 1"));
     after = replaceFirst(&after, String::fromStr("local 2 ghost none block int\n"), String::new());
     good = parseMir12Text(&after, "1");
     if !good.ok { return good.error; };
@@ -483,12 +485,12 @@ fn testWorkerErasureBinding() -> String ~ {
 
     cases = [
         ("packclosure move 1", "packclosure move 2", "the eraser changed a concrete worker pack binding"),
-        ("local 1 temp none int", "local 1 temp none bool", "the eraser changed a concrete worker pack binding"),
+        ("local 1 temp none uninit int", "local 1 temp none int", "the eraser changed a concrete worker pack binding"),
         ("function \"producer\" params 0 returns some int sizeparams 0", "function \"producer\" params 0 returns some int sizeparams 1 \"N\"", "the eraser changed a concrete worker pack binding"),
         ("function \"thunk\" params 1 1 returns some int", "function \"thunk\" params 1 1 returns some bool", "the eraser changed a worker pack thunk header"),
         ("function \"producer\"", "function \"inheritedGhostBody\"", "the eraser changed the function set"),
         ("function \"producer\"", "function \"ghostProducer[Int]\"", "the eraser changed the function set"),
-        ("\"field\" int", "\"field\" uninit int", "the eraser changed the type declarations"),
+        ("\"field\" uninit int", "\"field\" int", "the eraser changed the type declarations"),
     ];
     for change in &cases {
         (needle, replacement, expected) = change;
@@ -874,6 +876,19 @@ fn testNativeCallShape() -> String ~ {
         params = [NativeParam { ty: clone(ty), mode: NativeMode::Owned }];
         rejected = nativeCallShape(&noDefs, &types, &params, Option::None);
         if rejected is Result::Ok { return String::fromStr("native ABI accepted a ghost, unresolved, or first-class callable type"); };
+    };
+    uScalar = Type::TUninit { inner: Box::new(Type::TInt) };
+    uStruct = Type::TNamed { defId: 5, base: String::fromStr("UWrap"), args: [GenericArg::TypeArg { ty: Type::TUninit { inner: Box::new(Type::TInt) } }] };
+    uTypes = [
+        TypeDecl::DStruct { defId: 5, name: String::fromStr("UWrap<Uninit<Int>>"), fields: [Field { name: String::fromStr("v"), ty: clone(uScalar) }] }
+    ];
+    uParams = [NativeParam { ty: uScalar, mode: NativeMode::Owned }, NativeParam { ty: uStruct, mode: NativeMode::Owned }];
+    uShape = nativeCallShape(&noDefs, &uTypes, &uParams, Option::Some { value: Type::TUninit { inner: Box::new(Type::TBool) } });
+    if uShape is Result::Err { return "native ABI refused Uninit<T>: ".concatString(&(uShape as Result::Err).error); };
+    uOk = (uShape as Result::Ok).value;
+    if size(&uOk.params) != 2 || !nativeDirect(get(&uOk.params, 0), "i64") || !nativeDirect(get(&uOk.params, 1), "[1 x i64]")
+        || !(uOk.result is Option::Some) || !nativeDirect(&(uOk.result as Option::Some).value, "i1") {
+        return String::fromStr("native ABI layout/passing changed for Uninit<T>");
     };
     return String::new();
 };
@@ -2569,7 +2584,72 @@ fn testAll() -> Int ~ {
     if size(&byteErr.bytes) > 0 {
         return fail(&byteErr);
     };
+
+    uninitConstErr = testUninitVerifyConstantsAndCaptures();
+    if size(&uninitConstErr.bytes) > 0 {
+        return fail(&uninitConstErr);
+    };
     return 0;
+};
+
+fn testUninitVerifyConstantsAndCaptures() -> String ~ {
+    // 1. constantFits & staticRefConstFits accept Uninit-typed fields and array elements symmetrically with mir/emit.
+    constRows = [
+        mirRow("tersus-mir 1"),
+        mirRow("struct \"Boxed<Uninit<Int>>\" 1 \"x\" uninit int"),
+        mirRow("main \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+        mirRow("fnmeta kind entry span 0 0 extern none flags 0 0 attrs 0"),
+        mirRow("local 0 return none int"),
+        mirRow("local 1 user some \"b\" named \"Boxed\" 1 type uninit int"),
+        mirRow("local 2 temp none sref named \"Boxed\" 1 type uninit int"),
+        mirRow("local 3 temp none array uninit int c 2"),
+        mirRow("local 4 temp none sref array uninit int c 2"),
+        mirRow("block 0"),
+        mirRow("assign 1 use const data \"Boxed<Uninit<Int>>\" 1 \"x\" int 5"),
+        mirRow("assign 2 listop staticRef 1 const data \"Boxed<Uninit<Int>>\" 1 \"x\" int 5"),
+        mirRow("assign 3 use const array 2 int 1 int 2"),
+        mirRow("assign 4 listop staticRef 1 const array 2 int 1 int 2"),
+        mirRow("assign 0 use const int 0"),
+        mirRow("return"),
+        mirRow("end"),
+    ];
+    constParsed = programAt(&constRows);
+    if constParsed.out is Option::None { return String::fromStr("uninit constant verify fixture failed to parse"); };
+    constErr = verifyProgram(&(constParsed.out as Option::Some).value);
+    if size(&constErr.bytes) > 0 {
+        return "mir/verify rejected valid Uninit constant/staticRef: ".concatString(&constErr);
+    };
+
+    // 2. Bare Uninit<Byte> boxed-closure capture is rejected symmetrically with bare Byte.
+    badCapRows = [
+        mirRow("tersus-mir 1"),
+        mirRow("function \"thunk\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+        mirRow("fnmeta kind fn span 0 0 extern none flags 0 0 attrs 0"),
+        mirRow("local 0 return none int"),
+        mirRow("local 1 user some \"c\" uninit byte"),
+        mirRow("block 0"),
+        mirRow("assign 0 use const int 0"),
+        mirRow("return"),
+        mirRow("end"),
+        mirRow("main \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+        mirRow("fnmeta kind entry span 0 0 extern none flags 0 0 attrs 0"),
+        mirRow("local 0 return none int"),
+        mirRow("local 1 temp none uninit byte"),
+        mirRow("local 2 temp none closureonce fn 0 int"),
+        mirRow("block 0"),
+        mirRow("assign 1 listop uninitEmpty 0"),
+        mirRow("assign 2 packclosure move 1 const fn \"thunk\""),
+        mirRow("assign 0 use const int 0"),
+        mirRow("return"),
+        mirRow("end"),
+    ];
+    badCapParsed = programAt(&badCapRows);
+    if badCapParsed.out is Option::None { return String::fromStr("uninit bare-byte capture fixture failed to parse"); };
+    badCapErr = verifyProgram(&(badCapParsed.out as Option::Some).value);
+    if !badCapErr.contains("cannot be a bare Byte or fixed-width integer") {
+        return "mir/verify did not reject bare Uninit<Byte> closure capture: ".concatString(&badCapErr);
+    };
+    return String::new();
 };
 
 fn packHeaderControl<'a>(prefix: &String, encoded: Str<'a>, sp: &EncodedFrameSpan, count: Int) -> String
