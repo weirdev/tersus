@@ -360,18 +360,6 @@ fn tagLlvmType(bytes: Int) -> Result<Str<'static>, String> ~ {
     return Result::Err { error: "Unsupported enum tag width in native layout: ".concatString(showInt(bytes)) };
 };
 
-fn shiftOffsetsIn(offs: &mut List<Int>, delta: Int) -> Int writes(offs)
-    [{}]
-    [{ affirm size(*offs) = old(size(*offs)); }]
-~ {
-    n = size(&(*offs));
-    for fi in 0..n [{ affirm size(*offs) = n; }] {
-        v = get(&(*offs), fi) +| delta;
-        (*offs).set(fi, v);
-    };
-    return 0;
-};
-
 fn layoutsSortedByAlign(layouts: &List<Layout>) -> Bool ~ {
     n = size(layouts);
     if n <= 1 { return true; };
@@ -420,12 +408,12 @@ fn sortedAlignOrder(layouts: &List<Layout>) -> List<Int> ~ {
     return order;
 };
 
-// Place a sequence of already-laid-out fields/elements strictly in declaration order (C padding, for `@repr(C)`),
-// returning both the aggregate Layout and per-field byte offsets indexed by declaration order, or None on Int overflow.
-fn packFieldLayoutsInOrder(layouts: &List<Layout>) -> Option<TupleLayout> ~ {
+// Place a sequence of already-laid-out fields/elements strictly in declaration order starting at `startPos`,
+// optionally rounding the final size up to the largest alignment, returning offsets indexed by declaration order.
+fn packFieldLayoutsInOrderFrom(layouts: &List<Layout>, startPos: Int, roundEnd: Bool) -> Option<TupleLayout> ~ {
     n = size(layouts);
     align = 1;
-    end = 0;
+    end = startPos;
     let offs: List<Int> = List::withCapacity(n);
     for i in 0..n {
         l = &get(*layouts, i);
@@ -437,27 +425,37 @@ fn packFieldLayoutsInOrder(layouts: &List<Layout>) -> Option<TupleLayout> ~ {
         offs.push(off);
         end = off +| (*l).size;
     };
-    finalSize = layoutRoundUp(end, align);
-    if finalSize is Option::None { return Option::None; };
+    sizeOut = end;
+    if roundEnd {
+        finalSize = layoutRoundUp(end, align);
+        if finalSize is Option::None { return Option::None; };
+        sizeOut = (finalSize as Option::Some).value;
+    };
     return Option::Some {
         value: TupleLayout {
-            layout: Layout { size: (finalSize as Option::Some).value, align: align },
+            layout: Layout { size: sizeOut, align: align },
             elemOffsets: offs
         }
     };
 };
 
-// Rule 1: place fields/elements by ascending alignment, breaking ties by declaration order,
-// then round total size up to the largest alignment. Returned offsets remain indexed by declaration order.
-fn packFieldLayouts(layouts: &List<Layout>) -> Option<TupleLayout> ~ {
-    if layoutsSortedByAlign(layouts) { return packFieldLayoutsInOrder(layouts); };
+// Place a sequence of already-laid-out fields/elements strictly in declaration order (C padding, for `@repr(C)`),
+// returning both the aggregate Layout and per-field byte offsets indexed by declaration order, or None on Int overflow.
+fn packFieldLayoutsInOrder(layouts: &List<Layout>) -> Option<TupleLayout> ~ {
+    return packFieldLayoutsInOrderFrom(layouts, 0, true);
+};
+
+// Rule 1 from `startPos`: place fields/elements by ascending alignment, breaking ties by declaration order,
+// optionally rounding total size up to the largest alignment. Returned offsets remain indexed by declaration order.
+fn packFieldLayoutsFrom(layouts: &List<Layout>, startPos: Int, roundEnd: Bool) -> Option<TupleLayout> ~ {
+    if layoutsSortedByAlign(layouts) { return packFieldLayoutsInOrderFrom(layouts, startPos, roundEnd); };
     n = size(layouts);
     order = sortedAlignOrder(layouts);
     if size(&order) != n { return Option::None; };
     let offs: List<Int> = List::withCapacity(n);
     for i in 0..n { offs.push(0); };
     align = 1;
-    end = 0;
+    end = startPos;
     for oi in 0..n [{ affirm size(offs) = n; }] {
         fi = get(&order, oi);
         if fi < 0 || fi >= n { return Option::None; };
@@ -470,14 +468,24 @@ fn packFieldLayouts(layouts: &List<Layout>) -> Option<TupleLayout> ~ {
         offs.set(fi, off);
         end = off +| (*l).size;
     };
-    finalSize = layoutRoundUp(end, align);
-    if finalSize is Option::None { return Option::None; };
+    sizeOut = end;
+    if roundEnd {
+        finalSize = layoutRoundUp(end, align);
+        if finalSize is Option::None { return Option::None; };
+        sizeOut = (finalSize as Option::Some).value;
+    };
     return Option::Some {
         value: TupleLayout {
-            layout: Layout { size: (finalSize as Option::Some).value, align: align },
+            layout: Layout { size: sizeOut, align: align },
             elemOffsets: offs
         }
     };
+};
+
+// Rule 1: place fields/elements by ascending alignment, breaking ties by declaration order,
+// then round total size up to the largest alignment. Returned offsets remain indexed by declaration order.
+fn packFieldLayouts(layouts: &List<Layout>) -> Option<TupleLayout> ~ {
+    return packFieldLayoutsFrom(layouts, 0, true);
 };
 
 // Single struct packing rule shared by FrameLayouts, LayoutGraph (verifier/native ABI), and Block::cast.
@@ -496,36 +504,36 @@ fn packStructLayouts(fieldLayouts: &List<Layout>, reprC: Bool) -> Option<PackedD
     };
 };
 
+// Rule 2 tag width: 1 byte (i8) for <=256 variants (including 0- and 1-variant enums),
+// 2 bytes (i16) for 257..=65,536 variants, and 4 bytes (i32) for >65,536 variants.
+fn enumTagBytes(variantCount: Int) -> Int [{}] [{}] {
+    if variantCount <= 256 { return 1; };
+    if variantCount <= 65536 { return 2; };
+    return 4;
+};
+
 // Single enum packing rule shared by FrameLayouts, LayoutGraph (verifier/native ABI), and Block::cast.
+// Rule 2: narrow tag at offset 0, with each variant packed separately by Rule 1 starting right after the tag.
 fn packEnumLayouts(variantFieldLayouts: &List<List<Layout>>) -> Option<PackedDecl> ~ {
     nv = size(variantFieldLayouts);
-    payload = 1;
-    widest = 0;
+    tagOffset = 0;
+    tagBytes = enumTagBytes(nv);
+    totalAlign = tagBytes;
+    maxEnd = tagBytes;
     let voffs: List<List<Int>> = List::withCapacity(nv);
     for vi in 0..nv {
-        packed = packFieldLayouts(&get(*variantFieldLayouts, vi));
+        packed = packFieldLayoutsFrom(&get(*variantFieldLayouts, vi), tagBytes, false);
         if packed is Option::None { return Option::None; };
         p = (packed as Option::Some).value;
-        if p.layout.align > payload { payload = p.layout.align; };
-        if p.layout.size > widest { widest = p.layout.size; };
+        if p.layout.align > totalAlign { totalAlign = p.layout.align; };
+        if p.layout.size > maxEnd { maxEnd = p.layout.size; };
         voffs.push(p.elemOffsets);
     };
-    tagOffset = 0;
-    tagBytes = 4;
-    start = layoutRoundUp(tagOffset +| tagBytes, payload);
-    if start is Option::None { return Option::None; };
-    payloadStart = (start as Option::Some).value;
-    if widest > 9223372036854775807 -| payloadStart { return Option::None; };
-    align = if payload < tagBytes { tagBytes } else { payload };
-    totalSize = layoutRoundUp(payloadStart +| widest, align);
+    totalSize = layoutRoundUp(maxEnd, totalAlign);
     if totalSize is Option::None { return Option::None; };
-    nvOff = size(&voffs);
-    for vi in 0..nvOff [{ affirm size(voffs) = nvOff; }] {
-        dSh = shiftOffsetsIn(&mut get(voffs, vi), payloadStart);
-    };
     return Option::Some {
         value: PackedDecl {
-            layout: Layout { size: (totalSize as Option::Some).value, align: align },
+            layout: Layout { size: (totalSize as Option::Some).value, align: totalAlign },
             decl: DeclLayout { tag: TagLayout { tagged: true, offset: tagOffset, bytes: tagBytes }, variantOffsets: voffs }
         }
     };

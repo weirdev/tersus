@@ -272,9 +272,9 @@ fn checkSizesAndStrides() -> Int ~ {
     if intrinsic::slotSize(pC) != 24 || intrinsic::slotAlign(pC) != 8 { return 3; };
     if intrinsic::slotSize(pW) != 24 || intrinsic::slotAlign(pW) != 8 { return 4; };
     if intrinsic::slotSize(pM) != 48 || intrinsic::slotAlign(pM) != 16 { return 5; };
-    if intrinsic::slotSize(pE1) != 24 || intrinsic::slotAlign(pE1) != 8 { return 6; };
-    if intrinsic::slotSize(pE2) != 24 || intrinsic::slotAlign(pE2) != 8 { return 7; };
-    if intrinsic::slotSize(pE3) != 48 || intrinsic::slotAlign(pE3) != 16 { return 8; };
+    if intrinsic::slotSize(pE1) != 16 || intrinsic::slotAlign(pE1) != 8 { return 6; };
+    if intrinsic::slotSize(pE2) != 16 || intrinsic::slotAlign(pE2) != 8 { return 7; };
+    if intrinsic::slotSize(pE3) != 32 || intrinsic::slotAlign(pE3) != 16 { return 8; };
 
     // Array<Header, 4> and List<Header> strides
     let arr: Array<Header, 4> = Array::fromList([

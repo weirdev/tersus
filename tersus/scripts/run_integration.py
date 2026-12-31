@@ -160,6 +160,7 @@ def manifest(compiler):
                 Suite('test_integration_worker', ['python3', '-B', 'scripts/test_integration_worker.py']),
                 python('layout_offsets_step1'),
                 python('layout_reorder_step5'),
+                python('layout_narrow_tags_step6'),
             ]),
         ]),
         Bucket('integration-runtime-b', [
