@@ -27,12 +27,20 @@ fn tagTypeText(g: &mut Gen, bytes: Int) -> Str<'static> writes(g) ~ {
     return "";
 };
 
-// Whether a settled declaration stores a non-empty tag in memory (excludes structs and tagless enums).
+fn validateNicheTag(g: &mut Gen, tag: &TagLayout) -> Bool writes(g) ~ {
+    if tag.bytes = 8 && tag.offset >= 0 && tag.emptyVariant >= 0 && tag.payloadVariant >= 0 && tag.emptyVariant != tag.payloadVariant {
+        return true;
+    };
+    d = failG(g, String::fromStr("Invalid niche tag layout in native layout"));
+    return false;
+};
+
+// Whether a settled declaration stores an explicit integer tag in memory (excludes structs and tagless/niche enums).
 fn declHasStoredTag(cx: &Ctx, declIdx: Int) -> Bool ~ {
     tr = frameDeclTag(&cx.layouts, declIdx);
     if !(tr is Result::Ok) { return false; };
     tag = (tr as Result::Ok).value;
-    return tag.tagged && tag.bytes > 0;
+    return tag.tagged && !tag.niche && tag.bytes > 0;
 };
 
 fn emitTagLoadTyped<'a>(g: &mut Gen, tagTy: Str<'a>, offset: Int, base: &String) -> String writes(g) ~ {
@@ -40,15 +48,30 @@ fn emitTagLoadTyped<'a>(g: &mut Gen, tagTy: Str<'a>, offset: Int, base: &String)
     return ins(g, "t", "load ".concat(tagTy).concatStr(", ptr ").then(&tagPtr));
 };
 
-// Load an enum's tag value from `base` at `tag.offset` using the validated width `tag.bytes`.
+// Load an enum's explicit integer tag value from `base` at `tag.offset` using the validated width `tag.bytes`.
 fn emitTagLoad(g: &mut Gen, tag: &TagLayout, base: &String) -> String writes(g) ~ {
+    if tag.niche {
+        d = failG(g, String::fromStr("Cannot load integer tag from a niche enum"));
+        return String::new();
+    };
     tagTy = tagTypeText(g, tag.bytes);
     if tagTy.isEmpty() { return String::new(); };
     return emitTagLoadTyped(g, tagTy, tag.offset, base);
 };
 
-// Test an enum's tag at `base` against `variantTag`; tagless layouts (`!tagged || bytes == 0`) are always true.
+// Test an enum's discriminant at `base` against `variantTag`; tagless non-niche layouts are always true.
 fn emitTagEq(g: &mut Gen, tag: &TagLayout, base: &String, variantTag: Int) -> String writes(g) ~ {
+    if tag.niche {
+        if !validateNicheTag(g, tag) { return String::new(); };
+        if variantTag != tag.emptyVariant && variantTag != tag.payloadVariant {
+            d = failG(g, "Invalid niche variant tag: ".concatString(showInt(variantTag)));
+            return String::new();
+        };
+        nichePtr = gepConst(g, "np", base, tag.offset);
+        nicheVal = ins(g, "nv", "load ptr, ptr ".thenString(&nichePtr));
+        cmpOp = if variantTag = tag.emptyVariant { "icmp eq ptr " } else { "icmp ne ptr " };
+        return ins(g, "c", cmpOp.thenString(&nicheVal).concatStr(", null"));
+    };
     if !tag.tagged || tag.bytes = 0 { return String::fromStr("true"); };
     tagTy = tagTypeText(g, tag.bytes);
     if tagTy.isEmpty() { return String::new(); };
@@ -56,8 +79,22 @@ fn emitTagEq(g: &mut Gen, tag: &TagLayout, base: &String, variantTag: Int) -> St
     return ins(g, "c", "icmp eq ".concat(tagTy).concatStr(" ").then(&found).concatStr(", ").then(showInt(variantTag)));
 };
 
-// Store `variantTag` into an enum's tag slot at `at + tag.offset`; no-op for tagless layouts.
-fn emitTagStore(g: &mut Gen, tag: &TagLayout, at: &String, variantTag: Int) -> Int writes(g) ~ {
+// Store `variantTag` into an enum's tag slot (or zero-initialize a niche enum's empty variant).
+fn emitTagStore(g: &mut Gen, tag: &TagLayout, at: &String, variantTag: Int, totalBytes: Int) -> Int writes(g) ~ {
+    if tag.niche {
+        if !validateNicheTag(g, tag) { return 0; };
+        if variantTag = tag.payloadVariant { return 0; };
+        if variantTag != tag.emptyVariant {
+            return failG(g, "Invalid niche variant tag: ".concatString(showInt(variantTag)));
+        };
+        if totalBytes <= 0 || tag.offset > totalBytes -| 8 {
+            return failG(g, "Invalid niche enum size: ".concatString(showInt(totalBytes)));
+        };
+        if totalBytes = 8 && tag.offset = 0 {
+            return emit(g, "store ptr null, ptr ".thenString(at));
+        };
+        return emit(g, "call void @llvm.memset.p0.i64(ptr ".thenString(at).concatStr(", i8 0, i64 ").then(showInt(totalBytes)).concatStr(", i1 false)"));
+    };
     if !tag.tagged || tag.bytes = 0 { return 0; };
     tagTy = tagTypeText(g, tag.bytes);
     if tagTy.isEmpty() { return 0; };
@@ -90,8 +127,27 @@ fn formatTagSwitch<'a, 'b, 'c>(tagTy: Str<'a>, scrutinee: Str<'b>, defaultLabel:
     return out;
 };
 
-// Load an enum's tag at `base` and emit a `switch` over `(armTags[i] -> bb<armTargets[i]>)` with `bb<defaultBlock>` fallback.
+// Load an enum's discriminant at `base` and branch over `(armTags[i] -> bb<armTargets[i]>)` with `bb<defaultBlock>` fallback.
 fn emitTagSwitch(g: &mut Gen, tag: &TagLayout, base: &String, armTags: &List<Int>, armTargets: &List<Int>, defaultBlock: Int) -> Int writes(g) ~ {
+    if tag.niche {
+        if !validateNicheTag(g, tag) { return 0; };
+        emptyTarget = defaultBlock;
+        payloadTarget = defaultBlock;
+        for ai in 0..size(armTags) {
+            if ai < size(armTargets) {
+                t = get(*armTags, ai);
+                if t = tag.emptyVariant { emptyTarget = get(*armTargets, ai); }
+                else if t = tag.payloadVariant { payloadTarget = get(*armTargets, ai); }
+                else { return failG(g, "Invalid niche variant tag: ".concatString(showInt(t))); };
+            };
+        };
+        nichePtr = gepConst(g, "np", base, tag.offset);
+        nicheVal = ins(g, "nv", "load ptr, ptr ".thenString(&nichePtr));
+        isEmpty = ins(g, "nc", "icmp eq ptr ".thenString(&nicheVal).concatStr(", null"));
+        eLbl = blockLabel(emptyTarget);
+        pLbl = blockLabel(payloadTarget);
+        return emit(g, "br i1 ".thenString(&isEmpty).concatStr(", label %").then(&eLbl).concatStr(", label %").then(&pLbl));
+    };
     if !tag.tagged || tag.bytes = 0 { return 0; };
     tagTy = tagTypeText(g, tag.bytes);
     if tagTy.isEmpty() { return 0; };
@@ -107,8 +163,23 @@ fn emitTagSwitch(g: &mut Gen, tag: &TagLayout, base: &String, armTags: &List<Int
     return emit(g, formatTagSwitch(tagTy, tagVal.asStr(), defLbl.asStr(), &cases));
 };
 
-// Append raw IR lines to load `%tag` from `slotPtr` and `switch` to `%v0 .. %v<variantCount-1>` (for drop/print helpers).
+// Append raw IR lines to branch from `slotPtr` to `%v0 .. %v<variantCount-1>` (for drop/print helpers).
 fn emitTagSwitchLines<'a, 'b>(g: &mut Gen, out: &mut List<String>, tag: &TagLayout, slotPtr: Str<'a>, variantCount: Int, defaultLabel: Str<'b>) -> Int writes(g, out) ~ {
+    if tag.niche {
+        if !validateNicheTag(g, tag) { return 0; };
+        if tag.emptyVariant >= variantCount || tag.payloadVariant >= variantCount {
+            return failG(g, String::fromStr("Niche variant index out of range in helper switch"));
+        };
+        if tag.offset = 0 {
+            (*out).push("    %nv = load ptr, ptr ".concat(slotPtr));
+        } else {
+            (*out).push("    %np = getelementptr i8, ptr ".concat(slotPtr).concatStr(", i64 ").then(showInt(tag.offset)));
+            (*out).push(String::fromStr("    %nv = load ptr, ptr %np"));
+        };
+        (*out).push(String::fromStr("    %nc = icmp eq ptr %nv, null"));
+        (*out).push("    br i1 %nc, label %v".thenString(showInt(tag.emptyVariant)).concatStr(", label %v").then(showInt(tag.payloadVariant)));
+        return 0;
+    };
     if !tag.tagged || tag.bytes = 0 { return 0; };
     tagTy = tagTypeText(g, tag.bytes);
     if tagTy.isEmpty() { return 0; };
@@ -129,8 +200,15 @@ fn emitTagSwitchLines<'a, 'b>(g: &mut Gen, out: &mut List<String>, tag: &TagLayo
     return 0;
 };
 
-// Build the static-record initializer piece for an enum tag, or `Option::None` for structs / tagless enums.
+// Build the static-record initializer piece for an enum tag, or `Option::None` for structs / tagless / niche enums.
 fn staticTagPiece(g: &mut Gen, tag: &TagLayout, variantTag: Int) -> Option<StaticPiece> writes(g) ~ {
+    if tag.niche {
+        if !validateNicheTag(g, tag) { return Option::None; };
+        if variantTag != tag.emptyVariant && variantTag != tag.payloadVariant {
+            d = failG(g, "Invalid niche variant tag: ".concatString(showInt(variantTag)));
+        };
+        return Option::None;
+    };
     if !tag.tagged || tag.bytes = 0 { return Option::None; };
     tt = tagTypeText(g, tag.bytes);
     if tt.isEmpty() { return Option::None; };

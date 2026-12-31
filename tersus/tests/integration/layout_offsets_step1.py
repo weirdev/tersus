@@ -29,7 +29,7 @@ import data::codec::codec { Lifetime, Size, Type };
 import data::defs::defs { DefEntry };
 import data::intrinsics::intrinsics { MirIntrinsic };
 import data::meta::meta { FnKind, FnMeta, LocalKind, defaultFnMeta };
-import mir::abi::layout { DeclLayout, TagLayout };
+import mir::abi::layout { DeclLayout, TagLayout, explicitTag, nicheTag, noTag };
 import mir::emit::functions { emitFunction };
 import mir::emit::helpers { dropOnlyFunctions, printFunctions };
 import mir::emit::tags {
@@ -300,11 +300,11 @@ fn testStructAndStaticMutation() -> Int ~ {
     // MUTATION PAIR: perturb offsets in `cx.layouts` to non-declaration memory order!
     // Rec: a@24, b@16, c@0 (size 32); SRec: a@8, b@0 (size 16).
     dM1 = setLayoutAt(&mut cx, 1, Layout { size: 32, align: 8 }, DeclLayout {
-        tag: TagLayout { tagged: false, offset: 0, bytes: 0 },
+        tag: noTag(),
         variantOffsets: [[24, 16, 0]]
     });
     dM2 = setLayoutAt(&mut cx, 2, Layout { size: 16, align: 8 }, DeclLayout {
-        tag: TagLayout { tagged: false, offset: 0, bytes: 0 },
+        tag: noTag(),
         variantOffsets: [[8, 0]]
     });
 
@@ -342,7 +342,7 @@ fn testStructAndStaticMutation() -> Int ~ {
 
     // Overlapping synthetic offsets must fail closed.
     dOv = setDeclLayoutAt(&mut cx, 2, DeclLayout {
-        tag: TagLayout { tagged: false, offset: 0, bytes: 0 },
+        tag: noTag(),
         variantOffsets: [[4, 0]]
     });
     gS2 = newGen(String::fromStr("srec2"));
@@ -354,7 +354,7 @@ fn testStructAndStaticMutation() -> Int ~ {
 
     // Piece extending past type size (`pos > total`) must fail closed.
     dPast = setLayoutAt(&mut cx, 2, Layout { size: 8, align: 8 }, DeclLayout {
-        tag: TagLayout { tagged: false, offset: 0, bytes: 0 },
+        tag: noTag(),
         variantOffsets: [[0, 8]]
     });
     gS3 = newGen(String::fromStr("srec3"));
@@ -492,11 +492,11 @@ fn testEnumTagAndVariantMutation() -> Int ~ {
     // Mutate TagE: 1-byte tag at offset 24, V1 fields swapped to [16, 8, 0] (size 32).
     // Mutate StaticE: 1-byte tag at offset 16, S1 fields swapped to [8, 0] (size 24).
     dE1 = setLayoutAt(&mut cx, 1, Layout { size: 32, align: 8 }, DeclLayout {
-        tag: TagLayout { tagged: true, offset: 24, bytes: 1 },
+        tag: explicitTag(24, 1),
         variantOffsets: [[], [16, 8, 0], [0], [0]]
     });
     dE2 = setLayoutAt(&mut cx, 2, Layout { size: 24, align: 8 }, DeclLayout {
-        tag: TagLayout { tagged: true, offset: 16, bytes: 1 },
+        tag: explicitTag(16, 1),
         variantOffsets: [[], [8, 0]]
     });
 
@@ -558,11 +558,11 @@ fn testEnumTagAndVariantMutation() -> Int ~ {
         wty = if w = 2 { "i16" } else { "i32" };
         tailPad = if w = 2 { "[6 x i8]" } else { "[4 x i8]" };
         dEw1 = setLayoutAt(&mut cx, 1, Layout { size: 32, align: 8 }, DeclLayout {
-            tag: TagLayout { tagged: true, offset: 24, bytes: w },
+            tag: explicitTag(24, w),
             variantOffsets: [[], [16, 8, 0], [0], [0]]
         });
         dEw2 = setLayoutAt(&mut cx, 2, Layout { size: 24, align: 8 }, DeclLayout {
-            tag: TagLayout { tagged: true, offset: 16, bytes: w },
+            tag: explicitTag(16, w),
             variantOffsets: [[], [8, 0]]
         });
         poolW = emptyConstPool();
@@ -605,11 +605,11 @@ fn testEnumTagAndVariantMutation() -> Int ~ {
 
     // Hardening: unsupported tag width (3 bytes) must fail closed across every consumer and helper.
     dBad1 = setLayoutAt(&mut cx, 1, Layout { size: 32, align: 8 }, DeclLayout {
-        tag: TagLayout { tagged: true, offset: 24, bytes: 3 },
+        tag: explicitTag(24, 3),
         variantOffsets: [[], [16, 8, 0], [0], [0]]
     });
     dBad2 = setLayoutAt(&mut cx, 2, Layout { size: 24, align: 8 }, DeclLayout {
-        tag: TagLayout { tagged: true, offset: 16, bytes: 3 },
+        tag: explicitTag(16, 3),
         variantOffsets: [[], [8, 0]]
     });
     poolBad = emptyConstPool();
@@ -634,8 +634,8 @@ fn testEnumTagAndVariantMutation() -> Int ~ {
         return failMsg("unsupported tag width 3 must fail closed in static record");
     };
     // Direct tag-helper unit checks on unsupported widths (3 and 0 for load).
-    badTag3 = TagLayout { tagged: true, offset: 0, bytes: 3 };
-    zeroTag = TagLayout { tagged: true, offset: 0, bytes: 0 };
+    badTag3 = explicitTag(0, 3);
+    zeroTag = explicitTag(0, 0);
     baseReg = String::fromStr("%obj");
     gH1 = newGen(String::fromStr("h_load3"));
     rH1 = emitTagLoad(&mut gH1, &badTag3, &baseReg);
@@ -653,7 +653,7 @@ fn testEnumTagAndVariantMutation() -> Int ~ {
         return failMsg("emitTagEq(bytes=3) must fail closed");
     };
     gH4 = newGen(String::fromStr("h_store3"));
-    rH4 = emitTagStore(&mut gH4, &badTag3, &baseReg, 1);
+    rH4 = emitTagStore(&mut gH4, &badTag3, &baseReg, 1, 8);
     if !gH4.error.contains("Unsupported enum tag width") || size(&gH4.lines) != 0 {
         return failMsg("emitTagStore(bytes=3) must fail closed");
     };
@@ -673,15 +673,28 @@ fn testEnumTagAndVariantMutation() -> Int ~ {
     if !gH7.error.contains("Unsupported enum tag width") || !(rH7 is Option::None) {
         return failMsg("staticTagPiece(bytes=3) must fail closed");
     };
+    // Direct niche emitTagSwitch checks: valid 2-arm switch + fail-closed on unknown variant tag.
+    nTag = nicheTag(8, 0, 1);
+    gN1 = newGen(String::fromStr("n_sw_ok"));
+    rN1 = emitTagSwitch(&mut gN1, &nTag, &baseReg, [0, 1], [10, 20], 30);
+    nSwIr = joinLines(&gN1.lines);
+    if size(&gN1.error.bytes) > 0 || !nSwIr.contains("load ptr, ptr ") || !nSwIr.contains("icmp eq ptr ") || !nSwIr.contains("label %bb10, label %bb20") {
+        return failMsg("emitTagSwitch on valid niche tag must emit ptr null check branch");
+    };
+    gN2 = newGen(String::fromStr("n_sw_bad"));
+    rN2 = emitTagSwitch(&mut gN2, &nTag, &baseReg, [0, 2], [10, 20], 30);
+    if !gN2.error.contains("Invalid niche variant tag") || size(&gN2.lines) != 0 {
+        return failMsg("emitTagSwitch on niche tag must fail closed on unknown variant tag");
+    };
 
     // Hardening: tag.bytes == 0 skips tag switch cleanly across emitFunction, drop, print, and static records,
     // and print still derives `enumKind` from TypeDecl::DEnum even when `tag.tagged == false`.
     dZero1 = setLayoutAt(&mut cx, 1, Layout { size: 24, align: 8 }, DeclLayout {
-        tag: TagLayout { tagged: true, offset: 0, bytes: 0 },
+        tag: explicitTag(0, 0),
         variantOffsets: [[], [16, 8, 0], [0], [0]]
     });
     dZero2 = setLayoutAt(&mut cx, 2, Layout { size: 16, align: 8 }, DeclLayout {
-        tag: TagLayout { tagged: false, offset: 0, bytes: 0 },
+        tag: noTag(),
         variantOffsets: [[], [8, 0]]
     });
     poolZ = emptyConstPool();
@@ -714,7 +727,7 @@ fn testEnumTagAndVariantMutation() -> Int ~ {
 
     // Static enum tag piece extending past type size (`pos > total`) must fail closed.
     dPastE = setLayoutAt(&mut cx, 2, Layout { size: 16, align: 8 }, DeclLayout {
-        tag: TagLayout { tagged: true, offset: 16, bytes: 4 },
+        tag: explicitTag(16, 4),
         variantOffsets: [[], [8, 0]]
     });
     gPastE = newGen(String::fromStr("se_past"));
@@ -751,7 +764,7 @@ fn testTaglessEnumPrintLabelAndBadSeqPrint() -> Int ~ {
     cx = contextOf(&prog);
     cx.storage.printBases.insert(String::fromStr("OnlyE<Int>"), String::fromStr("OnlyE"));
     dTagless = setLayoutAt(&mut cx, 0, Layout { size: 8, align: 8 }, DeclLayout {
-        tag: TagLayout { tagged: false, offset: 0, bytes: 0 },
+        tag: noTag(),
         variantOffsets: [[0]]
     });
     gP = newGen(String::fromStr("print_tagless_enum"));
@@ -843,11 +856,11 @@ fn testSeqAndSliceMutation() -> Int ~ {
     cx.storage.seqTypes.insert(String::fromStr("MyList"));
     // Mutate MyList offsets from [0, 8, 16] -> [16, 0, 8] and MySlice from [0, 8] -> [8, 0].
     dL1 = setDeclLayoutAt(&mut cx, 0, DeclLayout {
-        tag: TagLayout { tagged: false, offset: 0, bytes: 0 },
+        tag: noTag(),
         variantOffsets: [[16, 0, 8]]
     });
     dL2 = setDeclLayoutAt(&mut cx, 1, DeclLayout {
-        tag: TagLayout { tagged: false, offset: 0, bytes: 0 },
+        tag: noTag(),
         variantOffsets: [[8, 0]]
     });
 
