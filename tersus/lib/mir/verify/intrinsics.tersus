@@ -1,4 +1,4 @@
-import std::core::types { Option };
+import std::core::types { Option, Result };
 import std::map::map { HashMap };
 
 import data::codec::codec {
@@ -29,7 +29,8 @@ import data::intrinsics::intrinsics {
     isIntShiftMir,
     isIntUnaryMir,
     isIntBitCountMir,
-    isIntRotateMir
+    isIntRotateMir,
+    atomicDecodeCall
 };
 
 import mir::reader::reader {
@@ -157,12 +158,24 @@ fn permissionOrZero(d: &Type, rest: Int) -> List<String> ~ {
 fn intrinsicArityError(op: MirIntrinsic, n: Int) -> List<String> ~ {
     return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands"));
 };
-fn constIntWithin(o: &Operand, lo: Int, hi: Int) -> Bool [{}] [{}] {
-    if !(o is Operand::Const) { return false; };
-    v = (o as Operand::Const).value;
-    if !(v is Constant::CInt) { return false; };
-    k = (v as Constant::CInt).n;
-    return k >= lo && k <= hi;
+fn constIntOf(o: &Operand) -> Option<Int> [{}] [{}] {
+    match o {
+        Operand::Const { value: Constant::CInt { n } } => { return Option::Some { value: n }; },
+        _ => { return Option::None; },
+    };
+};
+// Orderings are checked on the intrinsic codes as requested, through the same table the emitter
+// uses, so a call is either emitted with exactly its orderings or refused here.
+fn atomicWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<Int, Int>, d: &Type, op: MirIntrinsic, args: &List<Operand>) -> List<String> ~ {
+    consts = [];
+    for o in args { consts.push(constIntOf(o)); };
+    match atomicDecodeCall(op, &consts) {
+        Result::Err { error } => { return one(error); },
+        Result::Ok { .. } => {},
+    };
+    out = intWhys(p, funcs, f, locals, args);
+    for w in resultWhy(d, Type::TInt) { out.push(clone(w)); };
+    return out;
 };
 fn argAt(args: &List<Operand>, i: Int) -> Operand [{}] [{}] {
     if i >= 0 && i < size(args) { return clone(get(args, i)); };
@@ -805,13 +818,13 @@ fn listOpWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<
             if n != 0 { return intrinsicArityError(op, n); };
             return resultWhy(d, Type::TInt);
         },
-        MirIntrinsic::Trap | MirIntrinsic::RawLoadInt | MirIntrinsic::AtomicFence => {
+        MirIntrinsic::Trap | MirIntrinsic::RawLoadInt => {
             if n != 1 { return intrinsicArityError(op, n); };
             out = intWhys(p, funcs, f, locals, args);
             for w in resultWhy(d, Type::TInt) { out.push(clone(w)); };
             return out;
         },
-        MirIntrinsic::RawStoreInt | MirIntrinsic::AtomicLoad32 | MirIntrinsic::AtomicLoad64 | MirIntrinsic::ThreadJoin => {
+        MirIntrinsic::RawStoreInt | MirIntrinsic::ThreadJoin => {
             if n != 2 { return intrinsicArityError(op, n); };
             out = intWhys(p, funcs, f, locals, args);
             for w in resultWhy(d, Type::TInt) { out.push(clone(w)); };
@@ -850,27 +863,10 @@ fn listOpWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<
             for w in resultWhy(d, Type::TInt) { out.push(clone(w)); };
             return out;
         },
-        MirIntrinsic::AtomicStore32 | MirIntrinsic::AtomicStore64 => {
-            if n != 3 { return intrinsicArityError(op, n); };
-            out = intWhys(p, funcs, f, locals, args);
-            for w in resultWhy(d, Type::TInt) { out.push(clone(w)); };
-            return out;
-        },
-        MirIntrinsic::AtomicRmw32 | MirIntrinsic::AtomicRmw64 => {
-            if n != 4 { return intrinsicArityError(op, n); };
-            out = intWhys(p, funcs, f, locals, args);
-            rmwOp = argAt(args, 1);
-            rmwOrder = argAt(args, 3);
-            if !constIntWithin(&rmwOp, 0, 5) { out.push(mirIntrinsicWord(op).concat(" operation must be a constant integer in 0..5")); };
-            if !constIntWithin(&rmwOrder, 0, 4) { out.push(mirIntrinsicWord(op).concat(" ordering must be a constant integer in 0..4")); };
-            for w in resultWhy(d, Type::TInt) { out.push(clone(w)); };
-            return out;
-        },
-        MirIntrinsic::AtomicCmpXchg32 | MirIntrinsic::AtomicCmpXchg64 => {
-            if n != 5 { return intrinsicArityError(op, n); };
-            out = intWhys(p, funcs, f, locals, args);
-            for w in resultWhy(d, Type::TInt) { out.push(clone(w)); };
-            return out;
+        MirIntrinsic::AtomicLoad32 | MirIntrinsic::AtomicStore32 | MirIntrinsic::AtomicRmw32 | MirIntrinsic::AtomicCmpXchg32
+        | MirIntrinsic::AtomicLoad64 | MirIntrinsic::AtomicStore64 | MirIntrinsic::AtomicRmw64 | MirIntrinsic::AtomicCmpXchg64
+        | MirIntrinsic::AtomicFence => {
+            return atomicWhy(p, funcs, f, locals, d, op, args);
         },
         MirIntrinsic::StaticList => {
             if n != 1 { return one(String::fromStr("staticList expects 1 operand")); };

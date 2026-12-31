@@ -170,6 +170,7 @@ def manifest(compiler):
                 native('pool_freestanding'),
                 native('thread_launch_failure'),
                 python('thread_launch_ir'),
+                python('sync_ir'),
                 native('positioned_io_freestanding', expect_marker='POSITIONED_IO_OK'),
                 Suite('owned-blocking', ['bash', 'scripts/check-owned-blocking-integration.sh', compiler]),
                 native('async_fs_freestanding', expect_marker='ASYNC_FS_FREESTANDING_OK'),

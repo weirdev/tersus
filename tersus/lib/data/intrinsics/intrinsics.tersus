@@ -1,4 +1,4 @@
-import std::core::types { Option };
+import std::core::types { Option, Result };
 import std::word { toByte, toInt };
 
 import data::codec::codec { IntKind, FloatKind };
@@ -1172,15 +1172,7 @@ fn isSyncOrInteriorMutIntrinsic(op: MirIntrinsic) -> Bool [{}] [{}] {
         || op is MirIntrinsic::CellBorrow
         || op is MirIntrinsic::CellBorrowMut
         || op is MirIntrinsic::CellReplace
-        || op is MirIntrinsic::AtomicLoad32
-        || op is MirIntrinsic::AtomicStore32
-        || op is MirIntrinsic::AtomicRmw32
-        || op is MirIntrinsic::AtomicCmpXchg32
-        || op is MirIntrinsic::AtomicLoad64
-        || op is MirIntrinsic::AtomicStore64
-        || op is MirIntrinsic::AtomicRmw64
-        || op is MirIntrinsic::AtomicCmpXchg64
-        || op is MirIntrinsic::AtomicFence
+        || isAtomicMemoryIntrinsic(op)
         || op is MirIntrinsic::SpinHint
         || op is MirIntrinsic::SwapRef
         || op is MirIntrinsic::ThreadSpawn
@@ -1211,6 +1203,295 @@ fn syscallArity(op: MirIntrinsic) -> Int [{}] [{ affirm return >= -1; affirm ret
     if op is MirIntrinsic::Syscall5 { return 6; };
     if op is MirIntrinsic::Syscall6 { return 7; };
     return 0 - 1;
+};
+
+// The atomic operation table: one row per atomic memory intrinsic, plus the orderings and
+// ordering pairs each access admits. The verifier and the emitter both decode calls through
+// `atomicDecodeCall`, so the orderings a call requests are the ones it is checked against and
+// the ones written to LLVM IR; nothing is strengthened, weakened or dropped on the way.
+
+// Memory orderings by their wire code, 0 to 4 in the order of `std::atomic::Ordering`.
+enum AtomicOrder {
+    Relaxed,
+    Acquire,
+    Release,
+    AcqRel,
+    SeqCst,
+};
+impl Clone for AtomicOrder { };
+impl Copy for AtomicOrder { };
+impl Eq for AtomicOrder { };
+
+enum AtomicAccess {
+    Load,
+    Store,
+    Rmw,
+    CmpXchg,
+    Fence,
+};
+impl Clone for AtomicAccess { };
+impl Copy for AtomicAccess { };
+impl Eq for AtomicAccess { };
+
+// Values cross as `Int`: a 32-bit access stores the low 32 bits and zero-extends what it reads.
+enum AtomicWidth {
+    W32,
+    W64,
+};
+impl Clone for AtomicWidth { };
+impl Copy for AtomicWidth { };
+impl Eq for AtomicWidth { };
+
+enum AtomicRmwOp {
+    Xchg,
+    Add,
+    Sub,
+    And,
+    Or,
+    Xor,
+};
+impl Clone for AtomicRmwOp { };
+impl Copy for AtomicRmwOp { };
+impl Eq for AtomicRmwOp { };
+
+// Operand layout by access: load (addr, order), store (addr, value, order),
+// rmw (addr, op, value, order), cmpxchg (addr, expected, desired, success, failure), fence (order).
+struct AtomicOp {
+    pub access: AtomicAccess,
+    pub width: Option<AtomicWidth>,
+};
+impl Clone for AtomicOp { };
+impl Copy for AtomicOp { };
+
+fn atomicRow(access: AtomicAccess, width: AtomicWidth) -> Option<AtomicOp> [{}] [{}] {
+    return Option::Some { value: AtomicOp { access: access, width: Option::Some { value: width } } };
+};
+
+fn atomicOpOf(op: MirIntrinsic) -> Option<AtomicOp> [{}] [{}] {
+    match op {
+        MirIntrinsic::AtomicLoad32 => { return atomicRow(AtomicAccess::Load, AtomicWidth::W32); },
+        MirIntrinsic::AtomicStore32 => { return atomicRow(AtomicAccess::Store, AtomicWidth::W32); },
+        MirIntrinsic::AtomicRmw32 => { return atomicRow(AtomicAccess::Rmw, AtomicWidth::W32); },
+        MirIntrinsic::AtomicCmpXchg32 => { return atomicRow(AtomicAccess::CmpXchg, AtomicWidth::W32); },
+        MirIntrinsic::AtomicLoad64 => { return atomicRow(AtomicAccess::Load, AtomicWidth::W64); },
+        MirIntrinsic::AtomicStore64 => { return atomicRow(AtomicAccess::Store, AtomicWidth::W64); },
+        MirIntrinsic::AtomicRmw64 => { return atomicRow(AtomicAccess::Rmw, AtomicWidth::W64); },
+        MirIntrinsic::AtomicCmpXchg64 => { return atomicRow(AtomicAccess::CmpXchg, AtomicWidth::W64); },
+        MirIntrinsic::AtomicFence => {
+            return Option::Some { value: AtomicOp { access: AtomicAccess::Fence, width: Option::None } };
+        },
+        _ => { return Option::None; },
+    };
+};
+
+fn isAtomicMemoryIntrinsic(op: MirIntrinsic) -> Bool [{}] [{}] {
+    return atomicOpOf(op) is Option::Some;
+};
+
+fn atomicArity(access: AtomicAccess) -> Int [{}] [{ affirm return >= 1; affirm return <= 5; }] {
+    match access {
+        AtomicAccess::Load => { return 2; },
+        AtomicAccess::Store => { return 3; },
+        AtomicAccess::Rmw => { return 4; },
+        AtomicAccess::CmpXchg => { return 5; },
+        AtomicAccess::Fence => { return 1; },
+    };
+    return 1;
+};
+
+// Operand index of the ordering (the success ordering of a compare-exchange).
+fn atomicOrderArg(access: AtomicAccess) -> Int [{}] [{ affirm return >= 0; affirm return <= 3; }] {
+    match access {
+        AtomicAccess::Load => { return 1; },
+        AtomicAccess::Store => { return 2; },
+        AtomicAccess::Rmw => { return 3; },
+        AtomicAccess::CmpXchg => { return 3; },
+        AtomicAccess::Fence => { return 0; },
+    };
+    return 0;
+};
+
+fn atomicWidthAlign(w: AtomicWidth) -> Int [{}] [{ affirm return >= 4; affirm return <= 8; }] {
+    match w {
+        AtomicWidth::W32 => { return 4; },
+        AtomicWidth::W64 => { return 8; },
+    };
+    return 8;
+};
+
+fn atomicWidthLlvm(w: AtomicWidth) -> Str<'static> [{}] [{}] {
+    match w {
+        AtomicWidth::W32 => { return "i32"; },
+        AtomicWidth::W64 => { return "i64"; },
+    };
+    return "i64";
+};
+
+fn atomicOrderOfCode(code: Int) -> Option<AtomicOrder> [{}] [{}] {
+    match code {
+        0 => { return Option::Some { value: AtomicOrder::Relaxed }; },
+        1 => { return Option::Some { value: AtomicOrder::Acquire }; },
+        2 => { return Option::Some { value: AtomicOrder::Release }; },
+        3 => { return Option::Some { value: AtomicOrder::AcqRel }; },
+        4 => { return Option::Some { value: AtomicOrder::SeqCst }; },
+        _ => { return Option::None; },
+    };
+};
+
+fn atomicOrderName(o: AtomicOrder) -> Str<'static> [{}] [{}] {
+    match o {
+        AtomicOrder::Relaxed => { return "Relaxed"; },
+        AtomicOrder::Acquire => { return "Acquire"; },
+        AtomicOrder::Release => { return "Release"; },
+        AtomicOrder::AcqRel => { return "AcqRel"; },
+        AtomicOrder::SeqCst => { return "SeqCst"; },
+    };
+    return "SeqCst";
+};
+
+fn atomicOrderLlvm(o: AtomicOrder) -> Str<'static> [{}] [{}] {
+    match o {
+        AtomicOrder::Relaxed => { return "monotonic"; },
+        AtomicOrder::Acquire => { return "acquire"; },
+        AtomicOrder::Release => { return "release"; },
+        AtomicOrder::AcqRel => { return "acq_rel"; },
+        AtomicOrder::SeqCst => { return "seq_cst"; },
+    };
+    return "seq_cst";
+};
+
+fn atomicRmwOpOfCode(code: Int) -> Option<AtomicRmwOp> [{}] [{}] {
+    match code {
+        0 => { return Option::Some { value: AtomicRmwOp::Xchg }; },
+        1 => { return Option::Some { value: AtomicRmwOp::Add }; },
+        2 => { return Option::Some { value: AtomicRmwOp::Sub }; },
+        3 => { return Option::Some { value: AtomicRmwOp::And }; },
+        4 => { return Option::Some { value: AtomicRmwOp::Or }; },
+        5 => { return Option::Some { value: AtomicRmwOp::Xor }; },
+        _ => { return Option::None; },
+    };
+};
+
+fn atomicRmwLlvm(op: AtomicRmwOp) -> Str<'static> [{}] [{}] {
+    match op {
+        AtomicRmwOp::Xchg => { return "xchg"; },
+        AtomicRmwOp::Add => { return "add"; },
+        AtomicRmwOp::Sub => { return "sub"; },
+        AtomicRmwOp::And => { return "and"; },
+        AtomicRmwOp::Or => { return "or"; },
+        AtomicRmwOp::Xor => { return "xor"; },
+    };
+    return "xchg";
+};
+
+// The orderings each access admits. A load has no release half, a store no acquire half, and a
+// relaxed fence orders nothing.
+fn atomicOrderAdmitted(access: AtomicAccess, o: AtomicOrder) -> Bool [{}] [{}] {
+    match (access, o) {
+        (AtomicAccess::Load, AtomicOrder::Release) => { return false; },
+        (AtomicAccess::Load, AtomicOrder::AcqRel) => { return false; },
+        (AtomicAccess::Store, AtomicOrder::Acquire) => { return false; },
+        (AtomicAccess::Store, AtomicOrder::AcqRel) => { return false; },
+        (AtomicAccess::Fence, AtomicOrder::Relaxed) => { return false; },
+        _ => { return true; },
+    };
+};
+
+// The (success, failure) pairs a compare-exchange admits: a failed compare-exchange is a load,
+// so its ordering has no release half and is no stronger than the success ordering.
+fn atomicCasPairAdmitted(ok: AtomicOrder, fail: AtomicOrder) -> Bool [{}] [{}] {
+    match (ok, fail) {
+        (AtomicOrder::Relaxed, AtomicOrder::Relaxed) => { return true; },
+        (AtomicOrder::Acquire, AtomicOrder::Relaxed) => { return true; },
+        (AtomicOrder::Acquire, AtomicOrder::Acquire) => { return true; },
+        (AtomicOrder::Release, AtomicOrder::Relaxed) => { return true; },
+        (AtomicOrder::AcqRel, AtomicOrder::Relaxed) => { return true; },
+        (AtomicOrder::AcqRel, AtomicOrder::Acquire) => { return true; },
+        (AtomicOrder::SeqCst, AtomicOrder::Relaxed) => { return true; },
+        (AtomicOrder::SeqCst, AtomicOrder::Acquire) => { return true; },
+        (AtomicOrder::SeqCst, AtomicOrder::SeqCst) => { return true; },
+        _ => { return false; },
+    };
+};
+
+// A decoded atomic call: exactly the orderings the verifier admitted and the emitter writes.
+struct AtomicCall {
+    pub row: AtomicOp,
+    pub order: AtomicOrder,
+    pub failure: Option<AtomicOrder>,
+    pub rmw: Option<AtomicRmwOp>,
+};
+impl Clone for AtomicCall { };
+impl Copy for AtomicCall { };
+
+fn atomicConstAt(consts: &List<Option<Int>>, i: Int) -> Option<Int> [{}] [{}] {
+    if i < 0 || i >= size(consts) { return Option::None; };
+    return clone(get(consts, i));
+};
+
+fn atomicDecodeOrder(op: MirIntrinsic, what: Str<'static>, code: Option<Int>) -> Result<AtomicOrder, String> [{}] [{}] {
+    if code is Option::None {
+        return Result::Err { error: mirIntrinsicWord(op).concat(" ").concatStr(what).concatStr(" must be a constant integer") };
+    };
+    k = (code as Option::Some).value;
+    o = atomicOrderOfCode(k);
+    if o is Option::None {
+        return Result::Err { error: mirIntrinsicWord(op).concat(" ").concatStr(what).concatStr(" ").concat(String::fromInt(k)).concatStr(" is not an ordering code in 0..4") };
+    };
+    return Result::Ok { value: (o as Option::Some).value };
+};
+
+// Decode the operands of an atomic call; `consts` holds each operand's value when it is a
+// constant integer. Every ordering must be a constant the table admits for this access, the
+// operation of a read-modify-write must be a constant in 0..5, and a constant address must be
+// a nonzero multiple of the access width.
+fn atomicDecodeCall(op: MirIntrinsic, consts: &List<Option<Int>>) -> Result<AtomicCall, String> ~ {
+    word = mirIntrinsicWord(op);
+    rowFound = atomicOpOf(op);
+    if rowFound is Option::None { return Result::Err { error: word.concat(" is not an atomic memory access") }; };
+    row = (rowFound as Option::Some).value;
+    if size(consts) != atomicArity(row.access) {
+        return Result::Err { error: word.concat(" is applied to ").concat(String::fromInt(size(consts))).concatStr(" operands") };
+    };
+    if row.width is Option::Some {
+        align = atomicWidthAlign((row.width as Option::Some).value);
+        addr = atomicConstAt(consts, 0);
+        if addr is Option::Some {
+            a = (addr as Option::Some).value;
+            if a = 0 || intrinsic::bitAnd(a, align - 1) != 0 {
+                return Result::Err { error: word.concat(" address ").concat(String::fromInt(a)).concatStr(" is not a nonzero multiple of ").concat(String::fromInt(align)) };
+            };
+        };
+    };
+    rmw = Option::None;
+    if row.access is AtomicAccess::Rmw {
+        rmwCode = atomicConstAt(consts, 1);
+        found = Option::None;
+        if rmwCode is Option::Some { found = atomicRmwOpOfCode((rmwCode as Option::Some).value); };
+        if found is Option::None { return Result::Err { error: word.concat(" operation must be a constant integer in 0..5") }; };
+        rmw = found;
+    };
+    order = AtomicOrder::SeqCst;
+    match atomicDecodeOrder(op, "ordering", atomicConstAt(consts, atomicOrderArg(row.access))) {
+        Result::Ok { value } => { order = value; },
+        Result::Err { error } => { return Result::Err { error: error }; },
+    };
+    if !atomicOrderAdmitted(row.access, order) {
+        return Result::Err { error: word.concat(" does not admit ").concatStr(atomicOrderName(order)).concatStr(" ordering") };
+    };
+    failure = Option::None;
+    if row.access is AtomicAccess::CmpXchg {
+        fail = AtomicOrder::SeqCst;
+        match atomicDecodeOrder(op, "failure ordering", atomicConstAt(consts, 4)) {
+            Result::Ok { value } => { fail = value; },
+            Result::Err { error } => { return Result::Err { error: error }; },
+        };
+        if !atomicCasPairAdmitted(order, fail) {
+            return Result::Err { error: word.concat(" does not admit the ordering pair (").concatStr(atomicOrderName(order)).concatStr(", ").concatStr(atomicOrderName(fail)).concatStr("): a failure ordering is Relaxed, Acquire or SeqCst and no stronger than the success ordering") };
+        };
+        failure = Option::Some { value: fail };
+    };
+    return Result::Ok { value: AtomicCall { row: row, order: order, failure: failure, rmw: rmw } };
 };
 
 enum AstPrim {

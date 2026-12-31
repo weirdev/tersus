@@ -14,6 +14,15 @@ import data::codec::codec {
     floatKindOf
 };
 import data::intrinsics::intrinsics {
+    AtomicAccess,
+    AtomicCall,
+    AtomicWidth,
+    atomicDecodeCall,
+    atomicOrderLlvm,
+    atomicRmwLlvm,
+    atomicWidthAlign,
+    atomicWidthLlvm,
+    mirIntrinsicWord,
     MirBinOp,
     MirIntrinsic,
     isListMutationIntrinsic,
@@ -367,166 +376,88 @@ fn syscallConstraints(n: Int) -> Str<'static> [{}] [{}] {
         _ => { return "={rax},{rax},{rdi},{rsi},{rdx},{r10},{r8},{r9},~{rcx},~{r11},~{memory}"; },
     };
 };
-fn constIntOr(o: &Operand, fallback: Int) -> Int [{}] [{}] {
+fn constIntOf(o: &Operand) -> Option<Int> [{}] [{}] {
     match o {
-        Operand::Const { value: Constant::CInt { n } } => { return n; },
-        _ => { return fallback; },
+        Operand::Const { value: Constant::CInt { n } } => { return Option::Some { value: n }; },
+        _ => { return Option::None; },
     };
 };
-fn loadOrdText(k: Int) -> Str<'static> [{}] [{}] {
-    match k {
-        0 => { return "monotonic"; },
-        1 => { return "acquire"; },
-        _ => { return "seq_cst"; },
-    };
-};
-fn storeOrdText(k: Int) -> Str<'static> [{}] [{}] {
-    match k {
-        0 => { return "monotonic"; },
-        2 => { return "release"; },
-        _ => { return "seq_cst"; },
-    };
-};
-fn rmwOrdText(k: Int) -> Str<'static> [{}] [{}] {
-    match k {
-        0 => { return "monotonic"; },
-        1 => { return "acquire"; },
-        2 => { return "release"; },
-        3 => { return "acq_rel"; },
-        _ => { return "seq_cst"; },
-    };
-};
-fn cmpxchgFailOrdText(okCode: Int, failCode: Int) -> Str<'static> [{}] [{}] {
-    match okCode {
-        0 | 2 => { return "monotonic"; },
-        1 | 3 => {
-            if failCode = 0 { return "monotonic"; };
-            return "acquire";
-        },
-        _ => {
-            match failCode {
-                0 => { return "monotonic"; },
-                1 => { return "acquire"; },
-                _ => { return "seq_cst"; },
-            };
-        },
-    };
-};
-fn rmwOpText(k: Int) -> Str<'static> [{}] [{}] {
-    match k {
-        0 => { return "xchg"; },
-        1 => { return "add"; },
-        2 => { return "sub"; },
-        3 => { return "and"; },
-        4 => { return "or"; },
-        5 => { return "xor"; },
-        _ => { return ""; },
-    };
-};
-fn fenceOrdText(k: Int) -> Str<'static> [{}] [{}] {
-    match k {
-        1 => { return "acquire"; },
-        2 => { return "release"; },
-        3 => { return "acq_rel"; },
-        _ => { return "seq_cst"; },
-    };
-};
+// Width, alignment and orderings all come from the decoded table row, so the instruction carries
+// exactly the orderings the verifier admitted; a call the table refuses is an emit error.
 fn atomicIntrinsicOp(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, op: MirIntrinsic, args: &List<Operand>) -> String ~ {
     n = size(args);
-    match op {
-        MirIntrinsic::AtomicLoad32 if n = 2 => {
-            a = operandValue(g, pool, cx, f, Type::TInt, get(args, 0));
-            ord = loadOrdText(constIntOr(get(args, 1), 4));
-            p = ins(g, "ap", "inttoptr i64 ".thenString(&a).concatStr(" to ptr"));
-            v32 = ins(g, "al", "load atomic i32, ptr ".thenString(&p).concatStr(" ").concatStr(ord).concatStr(", align 4"));
-            return ins(g, "az", "zext i32 ".thenString(&v32).concatStr(" to i64"));
-        },
-        MirIntrinsic::AtomicStore32 if n = 3 => {
-            a = operandValue(g, pool, cx, f, Type::TInt, get(args, 0));
-            v = operandValue(g, pool, cx, f, Type::TInt, get(args, 1));
-            ord = storeOrdText(constIntOr(get(args, 2), 4));
-            p = ins(g, "ap", "inttoptr i64 ".thenString(&a).concatStr(" to ptr"));
-            v32 = ins(g, "at", "trunc i64 ".thenString(&v).concatStr(" to i32"));
-            d = emit(g, "store atomic i32 ".thenString(&v32).concatStr(", ptr ").then(&p).concatStr(" ").concatStr(ord).concatStr(", align 4"));
-            return String::fromStr("0");
-        },
-        MirIntrinsic::AtomicRmw32 if n = 4 => {
-            a = operandValue(g, pool, cx, f, Type::TInt, get(args, 0));
-            opName = rmwOpText(constIntOr(get(args, 1), 0 - 1));
-            if opName.isEmpty() { return failGS(g, String::fromStr("atomicRmw operation must be a constant integer in 0..5")); };
-            v = operandValue(g, pool, cx, f, Type::TInt, get(args, 2));
-            ordCode = constIntOr(get(args, 3), 0 - 1);
-            if ordCode < 0 || ordCode > 4 { return failGS(g, String::fromStr("atomicRmw ordering must be a constant integer in 0..4")); };
-            ord = rmwOrdText(ordCode);
-            p = ins(g, "ap", "inttoptr i64 ".thenString(&a).concatStr(" to ptr"));
-            v32 = ins(g, "at", "trunc i64 ".thenString(&v).concatStr(" to i32"));
-            r32 = ins(g, "ar", "atomicrmw ".concat(opName).concatStr(" ptr ").then(&p).concatStr(", i32 ").then(&v32).concatStr(" ").concatStr(ord).concatStr(", align 4"));
-            return ins(g, "az", "zext i32 ".thenString(&r32).concatStr(" to i64"));
-        },
-        MirIntrinsic::AtomicCmpXchg32 if n = 5 => {
-            a = operandValue(g, pool, cx, f, Type::TInt, get(args, 0));
-            e = operandValue(g, pool, cx, f, Type::TInt, get(args, 1));
-            d = operandValue(g, pool, cx, f, Type::TInt, get(args, 2));
-            okCode = constIntOr(get(args, 3), 4);
-            failCode = constIntOr(get(args, 4), 4);
-            okOrd = rmwOrdText(okCode);
-            failOrd = cmpxchgFailOrdText(okCode, failCode);
-            p = ins(g, "ap", "inttoptr i64 ".thenString(&a).concatStr(" to ptr"));
-            e32 = ins(g, "ae", "trunc i64 ".thenString(&e).concatStr(" to i32"));
-            d32 = ins(g, "ad", "trunc i64 ".thenString(&d).concatStr(" to i32"));
-            cxRes = ins(g, "cx", "cmpxchg ptr ".thenString(&p).concatStr(", i32 ").then(&e32).concatStr(", i32 ").then(&d32).concatStr(" ").concatStr(okOrd).concatStr(" ").concatStr(failOrd).concatStr(", align 4"));
-            coVal = ins(g, "co", "extractvalue { i32, i1 } ".thenString(&cxRes).concatStr(", 0"));
-            return ins(g, "az", "zext i32 ".thenString(&coVal).concatStr(" to i64"));
-        },
-        MirIntrinsic::AtomicLoad64 if n = 2 => {
-            a = operandValue(g, pool, cx, f, Type::TInt, get(args, 0));
-            ord = loadOrdText(constIntOr(get(args, 1), 4));
-            p = ins(g, "ap", "inttoptr i64 ".thenString(&a).concatStr(" to ptr"));
-            return ins(g, "al", "load atomic i64, ptr ".thenString(&p).concatStr(" ").concatStr(ord).concatStr(", align 8"));
-        },
-        MirIntrinsic::AtomicStore64 if n = 3 => {
-            a = operandValue(g, pool, cx, f, Type::TInt, get(args, 0));
-            v = operandValue(g, pool, cx, f, Type::TInt, get(args, 1));
-            ord = storeOrdText(constIntOr(get(args, 2), 4));
-            p = ins(g, "ap", "inttoptr i64 ".thenString(&a).concatStr(" to ptr"));
-            d = emit(g, "store atomic i64 ".thenString(&v).concatStr(", ptr ").then(&p).concatStr(" ").concatStr(ord).concatStr(", align 8"));
-            return String::fromStr("0");
-        },
-        MirIntrinsic::AtomicRmw64 if n = 4 => {
-            a = operandValue(g, pool, cx, f, Type::TInt, get(args, 0));
-            opName = rmwOpText(constIntOr(get(args, 1), 0 - 1));
-            if opName.isEmpty() { return failGS(g, String::fromStr("atomicRmw operation must be a constant integer in 0..5")); };
-            v = operandValue(g, pool, cx, f, Type::TInt, get(args, 2));
-            ordCode = constIntOr(get(args, 3), 0 - 1);
-            if ordCode < 0 || ordCode > 4 { return failGS(g, String::fromStr("atomicRmw ordering must be a constant integer in 0..4")); };
-            ord = rmwOrdText(ordCode);
-            p = ins(g, "ap", "inttoptr i64 ".thenString(&a).concatStr(" to ptr"));
-            return ins(g, "ar", "atomicrmw ".concat(opName).concatStr(" ptr ").then(&p).concatStr(", i64 ").then(&v).concatStr(" ").concatStr(ord).concatStr(", align 8"));
-        },
-        MirIntrinsic::AtomicCmpXchg64 if n = 5 => {
-            a = operandValue(g, pool, cx, f, Type::TInt, get(args, 0));
-            e = operandValue(g, pool, cx, f, Type::TInt, get(args, 1));
-            d = operandValue(g, pool, cx, f, Type::TInt, get(args, 2));
-            okCode = constIntOr(get(args, 3), 4);
-            failCode = constIntOr(get(args, 4), 4);
-            okOrd = rmwOrdText(okCode);
-            failOrd = cmpxchgFailOrdText(okCode, failCode);
-            p = ins(g, "ap", "inttoptr i64 ".thenString(&a).concatStr(" to ptr"));
-            cxRes = ins(g, "cx", "cmpxchg ptr ".thenString(&p).concatStr(", i64 ").then(&e).concatStr(", i64 ").then(&d).concatStr(" ").concatStr(okOrd).concatStr(" ").concatStr(failOrd).concatStr(", align 8"));
-            return ins(g, "co", "extractvalue { i64, i1 } ".thenString(&cxRes).concatStr(", 0"));
-        },
-        MirIntrinsic::AtomicFence if n = 1 => {
-            k = constIntOr(get(args, 0), 4);
-            if k = 0 { return String::fromStr("0"); };
-            d = emit(g, "fence ".concat(fenceOrdText(k)));
-            return String::fromStr("0");
-        },
-        MirIntrinsic::SpinHint if n = 0 => {
-            d = emit(g, String::fromStr("call void asm sideeffect \"\", \"~{memory}\"()"));
-            return String::fromStr("0");
-        },
-        _ => { return failGS(g, String::fromStr("Native code does not support this atomic intrinsic")); },
+    if op is MirIntrinsic::SpinHint {
+        if n != 0 { return failGS(g, String::fromStr("spinHint takes no operands")); };
+        d = emit(g, String::fromStr("call void asm sideeffect \"\", \"~{memory}\"()"));
+        return String::fromStr("0");
     };
+    consts = [];
+    for o in args { consts.push(constIntOf(o)); };
+    match atomicDecodeCall(op, &consts) {
+        Result::Ok { value } => { return emitAtomicCall(g, pool, cx, f, op, args, value); },
+        Result::Err { error } => { return failGS(g, error); },
+    };
+};
+fn emitAtomicCall(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, op: MirIntrinsic, args: &List<Operand>, call: AtomicCall) -> String ~ {
+    n = size(args);
+    ord = atomicOrderLlvm(call.order);
+    if call.row.access is AtomicAccess::Fence {
+        d = emit(g, "fence ".concat(ord));
+        return String::fromStr("0");
+    };
+    if call.row.width is Option::None { return failGS(g, mirIntrinsicWord(op).concat(" has no access width")); };
+    w = (call.row.width as Option::Some).value;
+    ty = atomicWidthLlvm(w);
+    narrow = w is AtomicWidth::W32;
+    tail = " ".concat(ord).concatStr(", align ").concat(String::fromInt(atomicWidthAlign(w)));
+    match call.row.access {
+        AtomicAccess::Load if n = 2 => {
+            a = operandValue(g, pool, cx, f, Type::TInt, get(args, 0));
+            p = ins(g, "ap", "inttoptr i64 ".thenString(&a).concatStr(" to ptr"));
+            v = ins(g, "al", "load atomic ".concat(ty).concatStr(", ptr ").then(&p).then(&tail));
+            return widenAtomic(g, narrow, ty, &v);
+        },
+        AtomicAccess::Store if n = 3 => {
+            a = operandValue(g, pool, cx, f, Type::TInt, get(args, 0));
+            v64 = operandValue(g, pool, cx, f, Type::TInt, get(args, 1));
+            v = narrowAtomic(g, narrow, ty, &v64);
+            p = ins(g, "ap", "inttoptr i64 ".thenString(&a).concatStr(" to ptr"));
+            d = emit(g, "store atomic ".concat(ty).concatStr(" ").then(&v).concatStr(", ptr ").then(&p).then(&tail));
+            return String::fromStr("0");
+        },
+        AtomicAccess::Rmw if n = 4 => {
+            if call.rmw is Option::None { return failGS(g, mirIntrinsicWord(op).concat(" has no operation")); };
+            opName = atomicRmwLlvm((call.rmw as Option::Some).value);
+            a = operandValue(g, pool, cx, f, Type::TInt, get(args, 0));
+            v64 = operandValue(g, pool, cx, f, Type::TInt, get(args, 2));
+            v = narrowAtomic(g, narrow, ty, &v64);
+            p = ins(g, "ap", "inttoptr i64 ".thenString(&a).concatStr(" to ptr"));
+            r = ins(g, "ar", "atomicrmw ".concat(opName).concatStr(" ptr ").then(&p).concatStr(", ").concatStr(ty).concatStr(" ").then(&v).then(&tail));
+            return widenAtomic(g, narrow, ty, &r);
+        },
+        AtomicAccess::CmpXchg if n = 5 => {
+            if call.failure is Option::None { return failGS(g, mirIntrinsicWord(op).concat(" has no failure ordering")); };
+            failOrd = atomicOrderLlvm((call.failure as Option::Some).value);
+            a = operandValue(g, pool, cx, f, Type::TInt, get(args, 0));
+            e64 = operandValue(g, pool, cx, f, Type::TInt, get(args, 1));
+            d64 = operandValue(g, pool, cx, f, Type::TInt, get(args, 2));
+            e = narrowAtomic(g, narrow, ty, &e64);
+            d = narrowAtomic(g, narrow, ty, &d64);
+            p = ins(g, "ap", "inttoptr i64 ".thenString(&a).concatStr(" to ptr"));
+            cxRes = ins(g, "cx", "cmpxchg ptr ".thenString(&p).concatStr(", ").concatStr(ty).concatStr(" ").then(&e).concatStr(", ").concatStr(ty).concatStr(" ").then(&d).concatStr(" ").concatStr(ord).concatStr(" ").concatStr(failOrd).concatStr(", align ").concat(String::fromInt(atomicWidthAlign(w))));
+            old = ins(g, "co", "extractvalue { ".concat(ty).concatStr(", i1 } ").then(&cxRes).concatStr(", 0"));
+            return widenAtomic(g, narrow, ty, &old);
+        },
+        _ => { return failGS(g, mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); },
+    };
+};
+fn narrowAtomic(g: &mut Gen, narrow: Bool, ty: Str<'static>, v: &String) -> String writes(g) [{}] [{}] {
+    if !narrow { return clone(v); };
+    return ins(g, "at", "trunc i64 ".thenString(v).concatStr(" to ").concatStr(ty));
+};
+fn widenAtomic(g: &mut Gen, narrow: Bool, ty: Str<'static>, v: &String) -> String writes(g) [{}] [{}] {
+    if !narrow { return clone(v); };
+    return ins(g, "az", "zext ".concat(ty).concatStr(" ").then(v).concatStr(" to i64"));
 };
 fn convertIntWidth(g: &mut Gen, srcBits: Int, srcSigned: Bool, dstBits: Int, val: &String) -> String writes(g)
     [{}]

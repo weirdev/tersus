@@ -153,6 +153,10 @@ class ManifestTest(unittest.TestCase):
             ['failure_stages', 'direct_loop_guards', 'clone_elision', 'worker_wire',
              'source_fixtures', 'native_declarations', 'test_reports', 'test_schedule:checked', 'test_weights', 'test_integration_worker'],
         ])
+        runtime_b0 = [s.name for s in runtime_b.lanes[0].suites]
+        self.assertEqual(runtime_b0[runtime_b0.index('thread_launch_ir') + 1], 'sync_ir')
+        self.assertEqual(runtime_b.lanes[0].suites[runtime_b0.index('sync_ir')].argv,
+                         ['python3', 'tests/integration/sync_ir.py', './tersus'])
         self.assertEqual(runtime_b.lanes[1].suites[0].argv[1:3], ['scripts/perf_guard.py', 'check-alloc'])
         self.assertEqual([s.name for s in runtime_b.lanes[1].suites[-2:]],
                          ['validator_observation_launcher', 'loop_observation'])
