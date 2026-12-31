@@ -264,6 +264,18 @@ Once conditional output contracts (roadmap step 16: `affirm return is Poll::Read
 
 ---
 
+## Terminating notification design gate (D0e → D7a1)
+
+This is a model, not the current `AsyncOblOneshot` implementation. The sole sender writes the value, exchanges the open snapshot pointer for `Closed` **once**, then walks that finite snapshot without taking the edit gate. Strong `Arc<Slot>` references avoid upgrade retries. Keep the final snapshot until channel destruction: a paused builder may still be reading it.
+
+Clone before trying the gate. A loser checks only readiness; if open, `wakeByRef` must schedule a **later** poll (D7d), then return `Pending`. A winner reads `P` only under the gate, omits only `Canceled` slots when rebuilding, and tries one CAS. Release the gate before destroying the old snapshot on success or the candidate on loss to `Closed`. Wake and drop outside all openings.
+
+Use a **one-word state selector** over two inline waker banks. The exclusive receiver prepares the inactive bank and makes one strong compare-exchange from its last `Armed` selector, then rechecks readiness with SC ordering. Never expose `Empty` during replacement. Cancellation exchanges to `Canceled` without the gate; the sender sets `Taken` in one fetch-or. `Canceled` dominates if both bits are set. Neither terminal state can be rearmed.
+
+`python3 tests/integration/sync_notify_model.py --full-bench` models 100,000 poll/repoll/cancel cycles in waves of eight without send. Inline banks avoid 100,000 boxes at the cost of 100,000 more waker clones than a tagged owning pointer with cached `willWake`. Peak slots were 9 (array) vs 33 (log), with zero wakers left in either. Retention scales with concurrent registrations and deferred cleanup, plus the closed population until channel drop, not total polls.
+
+Prefer the **segmented log** for bursts: at 1,000 live receivers it needs 1,000 slot and 999 segment clones versus 500,500 slot clones for array rebuilds. Publish one pointer to an immutable `(segment, length)` cursor; compact when at least 32 entries and at least half the log are canceled. Check native costs against D0b before cutover. Keep the simpler array only if quadratic rebuilds fit that budget; Python wall times are not native timings.
+
 ## Compiler prerequisites and status
 
 1. **Generic enums (`enum Name<T, ...>`)** — **Done** (PR #358). Also unlocked `Option<T>` and `Result<T, E>` in `std::core::types` + prelude (PR #369).

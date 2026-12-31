@@ -117,6 +117,7 @@ def manifest(compiler):
                 python('validation_state_local_laws'),
                 native('parallel_passes_regression'),
                 native('property_models'),
+                python('sync_notify_model'),
                 *both('inproc_workers'),
                 *both('os_linux_freestanding'),
                 native('native_interfaces', mir, checked=False, entry_finish=True),

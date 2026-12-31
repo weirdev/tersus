@@ -135,7 +135,7 @@ class ManifestTest(unittest.TestCase):
         ])
         self.assertEqual([s.name for s in proof_cache.lanes[0].suites], [
             'proof_program_cache', 'ghost_validation_modes', 'validation_state_local_laws',
-            'parallel_passes_regression:checked', 'property_models:checked',
+            'parallel_passes_regression:checked', 'property_models:checked', 'sync_notify_model',
             'inproc_workers:checked', 'inproc_workers:fast',
             'os_linux_freestanding:checked', 'os_linux_freestanding:fast',
             'native_interfaces:fast', 'selected_imports:fast',
