@@ -102,6 +102,7 @@ import elaborate::state {
     freshLifetime,
     iTrait,
     cloneConstEqs,
+    drainPendingProjs,
     indexIn,
     instanceName,
     intText,
@@ -167,7 +168,11 @@ import elaborate::state {
     cat3S,
     typeError3S,
     typeErrorStrS,
-    typeErrorSStr
+    typeErrorSStr,
+    TypeOutlivesBound,
+    tParamIn,
+    tParam,
+    lParamIn
 };
 import elaborate::templates {
     boundParameterText,
@@ -186,13 +191,14 @@ import elaborate::traits {
     assocKey,
     boundTraitArguments,
     boundsWithEqsOf,
+    buildTraitSubstPlan,
     checkWhereOutlives,
     collapseFnTraitWantedArg,
+    declaredName,
     collectImpliedProjEqs,
     defaultFnName,
     directFnArgRecord,
     fnTraitDisplay,
-    fnTraitKindOf,
     implFunctionName,
     implFunctionNameStr,
     implSpecsOf,
@@ -201,11 +207,17 @@ import elaborate::traits {
     isFnTrait,
     substSelfAs,
     substTraitArgs,
+    substWithPlan,
     traitFnNamed,
     traitFnOf,
     traitSpecOf,
+    TraitSubstPlan,
+    unknownIn,
     whereNodeHasOutlives,
-    wherePredsOf
+    wherePredsOf,
+    loadOutlivesFromWhere,
+    projsInFull,
+    selfBound
 };
 import elaborate::transfer {
     TransferNeed,
@@ -309,7 +321,7 @@ fn collectPureSelfSupers(st: St, synthTy: Int, tname: &String, args: &List<Int>,
         // The trait's own `Self` bound resolves `where Self::C = N`, whose failure is no longer ignored.
         outerWAB = clone(st.activeBounds);
         trWAB = clone(outerWAB);
-        trWAB.push(BoundInfo { p: String::fromStr("Self"), n: clone(*tname), ts: clone(normArgs), fnKind: fnTraitKindOf(&st, tname) });
+        trWAB.push(selfBound(&st, tname, clone(normArgs)));
         st.activeBounds = trWAB;
         st = wherePredsOf(st, whNode);
         st.activeBounds = outerWAB;
@@ -371,7 +383,7 @@ fn checkConcreteTraitImpliesWithExtras(st: St, childIfaces: &List<Int>, extraEqs
     savedEqScope = st.eqScopeId;
 
     synthName = String::fromStr("$iface_self");
-    dAtS = addTyIn(&mut st, Ty { kind: TyKind::Param, name: clone(synthName), args: [], n: 0, flag: false, sizes: [], types: [] });
+    dAtS = tParamIn(&mut st, clone(synthName));
     synthTy = st.ty;
 
     okAll = true;
@@ -562,7 +574,7 @@ fn checkInterfaceParamImpliesConcrete(st: St, paramKey: &String, parentIface: In
     };
     if size(&childIfaces) = 0 { st.ok = false; return st; };
     synthName = String::fromStr("$iface_self");
-    dAtS = addTyIn(&mut st, Ty { kind: TyKind::Param, name: synthName, args: [], n: 0, flag: false, sizes: [], types: [] });
+    dAtS = tParamIn(&mut st, synthName);
     synthTy = st.ty;
     let extraEqs: List<ProjEq> = [];
     for pe in clone(st.projEqs) {
@@ -1122,7 +1134,7 @@ fn parseSimpleProjKey(st: St, key: &String) -> St ~ {
         trStr = clone(get(&parts, 1));
         assocStr = clone(get(&parts, 2));
         if indexOfByteIn(&ownerStr, 60) < 0 && indexOfByteIn(&trStr, 60) < 0 && indexOfByteIn(&assocStr, 60) < 0 {
-            dAt9 = addTyIn(&mut st, Ty { kind: TyKind::Param, name: ownerStr, args: [], n: 0, flag: false, sizes: [], types: [] });
+            dAt9 = tParamIn(&mut st, ownerStr);
             ownerTy = st.ty;
             dAt9 = addTyIn(&mut st, Ty { kind: TyKind::Proj, name: assocStr, args: [ownerTy], n: 0, flag: false, sizes: [], types: [trStr] });
             return st;
@@ -1140,7 +1152,7 @@ fn parseSimpleProjKey(st: St, key: &String) -> St ~ {
         if colonAt > 0 && colonAt + 2 < rn {
             ownerStr = rest.slice(0, colonAt);
             assocStr = rest.slice(colonAt + 2, rn);
-            dAt9 = addTyIn(&mut st, Ty { kind: TyKind::Param, name: ownerStr, args: [], n: 0, flag: false, sizes: [], types: [] });
+            dAt9 = tParamIn(&mut st, ownerStr);
             ownerTy = st.ty;
             dAt9 = addTyIn(&mut st, Ty { kind: TyKind::Proj, name: assocStr, args: [ownerTy], n: 0, flag: false, sizes: [], types: [String::new()] });
             return st;
@@ -1171,7 +1183,7 @@ fn resolveWhereSubjTyIndexed(st: St, key: &String, tparams: &List<String>, tpara
             return st;
         };
     };
-    dAt9 = addTyIn(&mut st, Ty { kind: TyKind::Param, name: clone(key), args: [], n: 0, flag: false, sizes: [], types: [] });
+    dAt9 = tParamIn(&mut st, clone(key));
     return st;
 };
 fn substWorklistArgs(st: St, tparams: &List<String>, traitArgs: &List<Int>, selfN: Int, rawArgs: &List<Int>) -> (St, List<Int>) ~ {
@@ -1216,7 +1228,7 @@ fn expandTraitAssocGhostEdges(st: St, tname: &String, traitArgs: &List<Int>, sel
             };
             outerWAB = clone(st.activeBounds);
             trWAB = clone(outerWAB);
-            trWAB.push(BoundInfo { p: String::fromStr("Self"), n: clone(*tname), ts: clone(*traitArgs), fnKind: fnTraitKindOf(&st, tname) });
+            trWAB.push(selfBound(&st, tname, clone(*traitArgs)));
             st.activeBounds = trWAB;
             st = wherePredsOf(st, whNode);
             st.activeBounds = outerWAB;
@@ -1518,17 +1530,18 @@ fn emptyBoundMethodWhere() -> BoundMethodWhere ~ {
 fn parseBoundMethodWhere(st: St, bmw: &BoundMethodWhere) -> St ~ {
     savedTS = clone(st.typeScope);
     savedAB = clone(st.activeBounds);
-    savedPE = clone(st.projEqs);
+    // The caller's equalities are about its own Self and names, not the clause's.
+    savedPE = mem::replace(&mut st.projEqs, []);
     savedCT = clone(st.currentTrait);
     let scopeTps: List<String> = [String::fromStr("Self")];
     let tparamTys: List<Int> = [];
     for tp in &bmw.tparams {
         scopeTps.push(clone(tp));
-        dAt9 = addTyIn(&mut st, Ty { kind: TyKind::Param, name: clone(tp), args: [], n: 0, flag: false, sizes: [], types: [] });
+        dAt9 = tParamIn(&mut st, clone(tp));
         tparamTys.push(st.ty);
     };
     for mt in &bmw.mtypes { if indexIn(&scopeTps, mt) < 0 { scopeTps.push(clone(mt)); }; };
-    let parseAB: List<BoundInfo> = [BoundInfo { p: String::fromStr("Self"), n: clone(bmw.tname), ts: tparamTys, fnKind: fnTraitKindOf(&st, &bmw.tname) }];
+    let parseAB: List<BoundInfo> = [selfBound(&st, &bmw.tname, tparamTys)];
     st.typeScope = scopeTps; st.activeBounds = parseAB; st.currentTrait = clone(bmw.tname);
     st = wherePredsOf(st, bmw.whNode);
     st.typeScope = savedTS; st.activeBounds = savedAB; st.projEqs = savedPE; st.currentTrait = savedCT;
@@ -1598,6 +1611,161 @@ fn checkBoundMethodWhere(st: St, name: &String, bmw: &BoundMethodWhere, mArgTys:
         ceLabelM = catStrS("call to ", name);
         st = checkConstEqs(st, &ceLabelM, &mConstEqs, &noSN, &noSV, &allNames, &allTys, false);
         if st.status != 0 { return st; };
+    };
+    return st;
+};
+// A type that the scope speaks of. An ambiguous one is left as it is, and matches none in full, unless it is `asked` of a call.
+fn scopeTypeInFull(st: St, t: Int, asked: Bool) -> St ~ {
+    st = projsInFull(st, t);
+    if st.status != 0 && !asked { st.status = 0; st.msg = String::new(); st.ty = t; };
+    return st;
+};
+fn scopeInFull(st: St, asked: Bool) -> St ~ {
+    // A bound on `T::E` is found by its name in full, so each round writes one more `::` of `T::E::F` in full.
+    let rounds: List<String> = [String::new()];
+    for b in &st.activeBounds { if isProjOwnerKey(&b.p) { rounds.push(clone(b.p)); }; };
+    for round in 0..size(&rounds) {
+        let bounds: List<BoundInfo> = [];
+        oldBounds = clone(st.activeBounds);
+        for b in &oldBounds {
+            key = clone(b.p);
+            if isProjOwnerKey(&key) {
+                st = reconstructProjTy(st, &key);
+                if st.ty >= 0 { st = scopeTypeInFull(st, st.ty, asked); key = projOwnerKey(&st, st.ty); };
+            };
+            ts = [];
+            for bt in &b.ts { st = scopeTypeInFull(st, bt, asked); ts.push(st.ty); };
+            bounds.push(BoundInfo { p: key, n: clone(b.n), ts: ts, fnKind: b.fnKind });
+        };
+        let eqs: List<ProjEq> = [];
+        oldEqs = clone(st.projEqs);
+        for e in &oldEqs {
+            st = scopeTypeInFull(st, e.lhs, asked);
+            lhs = st.ty;
+            st = scopeTypeInFull(st, e.rhs, asked);
+            eqs.push(ProjEq { lhs: lhs, rhs: st.ty });
+        };
+        let outlives: List<TypeOutlivesBound> = [];
+        oldOutlives = clone(st.typeOutlives);
+        for o in &oldOutlives {
+            st = scopeTypeInFull(st, o.ty, asked);
+            outlives.push(TypeOutlivesBound { ty: st.ty, lt: o.lt });
+        };
+        st.activeBounds = bounds; st.projEqs = eqs; st.typeOutlives = outlives;
+    };
+    return st;
+};
+// A type of the where clause as the call gives it. (Twice: what stands for a type can itself be written either way.)
+fn atCall(st: St, selfTy: Int, plan: &TraitSubstPlan, t: Int) -> St ~ {
+    st = substWithPlan(st, selfTy, plan, t);
+    for round in 0..2 {
+        st = projsInFull(st, st.ty);
+        if st.status = 0 { st = normalizeTy(st, st.ty); };
+    };
+    return st;
+};
+// A trait's function called in a proof has its own where clause to meet. `vars` are what the call gives its sizes and
+// lifetimes, and then its types.
+fn checkProofCallWhere(st: St, name: &String, sizeNames: &List<String>, vars: &List<Int>) -> St ~ {
+    at = st.boundMethodWhere.lookupIndex(name);
+    if at < 0 { return st; };
+    bmw = clone(*st.boundMethodWhere.valueRefAt(at));
+    label = catStrS("call to ", name);
+    // (all at once: the caller can have a type parameter of the same name)
+    plan = buildTraitSubstPlan(&st, &bmw.tparams, &bmw.targs);
+    for i in 0..size(vars) {
+        dZ = zonk(&mut st, get(vars, i));
+        if i < size(sizeNames) { plan.ltNames.push(declaredName(&get(sizeNames, i))); plan.ltVals.push(st.ty); }
+        else if i - size(sizeNames) < size(&bmw.mtypes) { plan.names.push(clone(get(&bmw.mtypes, i - size(sizeNames)))); plan.given.push(st.ty); };
+    };
+    plan.names.push(String::fromStr("Self")); plan.given.push(bmw.selfTy);
+    // unify takes a type parameter for any type in a trait's contract, which would meet any clause.
+    callerInTrait = mem::replace(&mut st.inTrait, false);
+    outerPending = mem::replace(&mut st.pendingProjEqs, []);
+    st = parseBoundMethodWhere(st, &bmw);
+    bounds = takeBoundsOut(&mut st);
+    eqs = takeProjEqsOut(&mut st);
+    constEqs = takeConstEqsOut(&mut st);
+    callerBounds = clone(st.activeBounds);
+    callerEqs = mem::replace(&mut st.projEqs, eqs);
+    callerOutlives = mem::replace(&mut st.typeOutlives, []);
+    callerLifetimes = clone(st.lifetimeOutlives);
+    // The clause is read in its own scope: what the trait says of Self and of its parameters, and the clause.
+    let params: List<Int> = [];
+    for tp in &bmw.tparams {
+        params.push(if isLifetimeParamName(tp) { lParamIn(&mut st, clone(tp)) } else { tParamIn(&mut st, clone(tp)) });
+    };
+    st.activeBounds = [selfBound(&st, &bmw.tname, params)];
+    traitWhere = HashMap::lookup(&st.traitWhere, &bmw.tname, 0 - 1);
+    if traitWhere >= 0 && st.status = 0 {
+        st = wherePredsOf(st, traitWhere);
+        traitBounds = takeBoundsOut(&mut st);
+        for b in &traitBounds { st.activeBounds.push(clone(b)); };
+    };
+    own = size(&st.activeBounds);
+    for b in &bounds { st.activeBounds.push(clone(b)); };
+    if st.status = 0 { st = scopeInFull(loadOutlivesFromWhere(st, bmw.whNode), true); };
+    bounds = mem::replace(&mut st.activeBounds, clone(callerBounds));
+    eqs = mem::replace(&mut st.projEqs, clone(callerEqs));
+    typesOutlive = mem::replace(&mut st.typeOutlives, clone(callerOutlives));
+    st.lifetimeOutlives = callerLifetimes;
+    if st.status = 0 { st = scopeInFull(st, false); };
+    for i in 0..size(&bounds) {
+        b = &get(bounds, i);
+        if st.status = 0 && i >= own && !(*b).n.startsWith("?") {
+            known = isProjOwnerKey(&(*b).p) || indexIn(&plan.names, &(*b).p) >= 0;
+            st = if isProjOwnerKey(&(*b).p) { reconstructProjTy(st, &(*b).p) } else { tParam(st, clone((*b).p)) };
+            known = known && st.ty >= 0;
+            if known { st = atCall(st, bmw.selfTy, &plan, st.ty); };
+            subject = st.ty;
+            wanted = [];
+            for bt in &(*b).ts { st = atCall(st, bmw.selfTy, &plan, bt); wanted.push(st.ty); };
+            if st.status = 0 && (!known || unknownIn(&st, subject)) { st = typeErrorSStr(st, clone(label), ": cannot tell a type in its where clause"); };
+            // (the types are the caller's by now, whose names can be the same: they are not replaced again)
+            asked = BoundInfo { p: clone((*b).p), n: clone((*b).n), ts: wanted, fnKind: (*b).fnKind };
+            if st.status = 0 { st = checkBound(st, name, [], [], [], [], &asked, subject); };
+        };
+    };
+    for eq in &eqs {
+        st = atCall(st, bmw.selfTy, &plan, eq.lhs);
+        lhs = st.ty;
+        st = atCall(st, bmw.selfTy, &plan, eq.rhs);
+        rhs = st.ty;
+        if st.status = 0 {
+            st = unify(st, lhs, rhs);
+            if !st.ok { st = typeError(st, cat3S(clone(label), ": method where constraint not satisfied: ", cat3S(render(&st, lhs), " != ", render(&st, rhs)))); };
+        };
+    };
+    if st.status = 0 { st = drainPendingProjs(st); };
+    if st.status = 0 && size(&st.pendingProjEqs) > 0 { st = typeErrorSStr(st, clone(label), ": cannot tell a type in its where clause"); };
+    if st.status = 0 { st = checkConstEqs(st, &label, &constEqs, &plan.ltNames, &plan.ltVals, &plan.names, &plan.given, false); };
+    if st.status = 0 { st = checkWhereOutlives(st, &label, bmw.whNode, &plan.ltNames, &plan.ltVals, &plan.names, &plan.given, &typesOutlive); };
+    st.activeBounds = callerBounds; st.projEqs = callerEqs; st.typeOutlives = callerOutlives;
+    st.inTrait = callerInTrait; st.pendingProjEqs = outerPending;
+    return st;
+};
+// Compares what the arguments of a proof's call left to compare, now that they are all read: the call may not leave it to
+// its caller. `T::W<U>` does not say U, so where the other side is the same `T::W<V>`, U is taken to be V.
+fn settleCallProjs(st: St, name: &String, vars: &List<Int>) -> St ~ {
+    st = drainPendingProjs(st);
+    if st.status != 0 || size(&st.pendingProjEqs) = 0 { return st; };
+    left = mem::replace(&mut st.pendingProjEqs, []);
+    for eq in &left {
+        st = projsInFull(st, eq.lhs);
+        lhs = st.ty;
+        st = projsInFull(st, eq.rhs);
+        rhs = st.ty;
+        if st.status != 0 { return st; };
+        l = tyAt(&st, resolve(&st, lhs));
+        r = tyAt(&st, resolve(&st, rhs));
+        if l.kind = r.kind && l.name = r.name && l.types = r.types && size(&l.args) = size(&r.args) {
+            for i in 0..size(&l.args) { st = unify(st, get(&l.args, i), nth(&r.args, i)); };
+        };
+        st.pendingProjEqs.push(ProjEq { lhs: lhs, rhs: rhs });
+    };
+    st = drainPendingProjs(st);
+    if st.status = 0 && size(&st.pendingProjEqs) > 0 {
+        for v in vars { if unknownIn(&st, v) { return typeErrorSStr(st, catStrS("call to ", name), ": the arguments do not say what its types are"); }; };
     };
     return st;
 };
@@ -1765,9 +1933,12 @@ fn finishResolvedCall(st: St, name: &String, resultTy: Int, args: &List<TE>, xSi
     argNodes = nodesOf(args);
     dP4v160 = emitCall(&mut st, functNode, &argNodes);
     st = typed(st, st.nid, resultTy, args);
-    szNamesCR = if isForall { clone(*xSizes) } else { [] };
+    // (what the call must meet is written with the names of the declaration)
+    szNamesCR = [];
+    if isForall { for n in xSizes { szNamesCR.push(declaredName(n)); }; };
     szVarsCR = if isForall { clone(*szVarsIn) } else { [] };
-    tyNamesCR = if isForall { clone(*xTypes) } else { [] };
+    tyNamesCR = [];
+    if isForall { for n in xTypes { tyNamesCR.push(declaredName(n)); }; };
     tyVarsCR = if isForall { clone(*tyVarsIn) } else { [] };
     if size(&(*name).bytes) > 0 && get(&(*name).bytes, 0) = toByte(60) {
         partsCR = parseImplFnParts(name);
@@ -4348,7 +4519,7 @@ fn traitArgumentsOfSpecs(st: St, tname: String, base: &String, args: &List<Int>,
                             };
                         };
                         if met && whereNodeHasOutlives(&st.nodes, whNodeImpl) {
-                            st = checkWhereOutlives(st, cat3S(catStrS("impl ", spec), " for ", base), whNodeImpl, &sizes.names, &sizes.types, &typeNames, &typeVals);
+                            st = checkWhereOutlives(st, cat3S(catStrS("impl ", spec), " for ", base), whNodeImpl, &sizes.names, &sizes.types, &typeNames, &typeVals, []);
                             if st.status != 0 {
                                 st.status = 0;
                                 st.msg = String::new();
