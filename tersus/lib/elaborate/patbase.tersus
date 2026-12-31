@@ -12,6 +12,7 @@ import data::codec::codec {
     intKindMaxDecimal,
     intKindMinDecimal,
     intKindName,
+    intKindSigned,
     intKindSuffix,
     intKindTag,
     parseInt,
@@ -24,6 +25,7 @@ import data::meta::meta { stripLocalPrefix };
 
 import elaborate::checkghost { isGhostTy };
 import elaborate::common::common { TyKind };
+import elaborate::consteval { ConstVal, evalConstExpr };
 import elaborate::core {
     baseNameOf,
     ctorInfo,
@@ -33,6 +35,11 @@ import elaborate::core {
     isFieldPrivate,
     splitVariantName,
     typeCtors
+};
+import elaborate::expplace {
+    concreteOwnerTyForConst,
+    findImplAssocConstVal,
+    lookupBlanketAssocConstVal
 };
 import elaborate::expr { derefTarget, implementsMarker, stringLiteralTarget, unwrapVariantOwnerTy };
 import elaborate::records {
@@ -48,11 +55,13 @@ import elaborate::state {
     CtorInfo,
     Refs,
     St,
+    TraitLookup,
     Ty,
     addTyIn,
     expect,
     fail,
     failIn,
+    findConstTraitInSuper,
     firstText,
     freshLifetime,
     indexIn,
@@ -68,6 +77,8 @@ import elaborate::state {
     protocolIs,
     render,
     resolve,
+    resolveShorthandConstTrait,
+    traitDeclaresConst,
     tyAt,
     typeError,
     typeErrorIn,
@@ -80,6 +91,36 @@ import elaborate::state {
 
 fn patternCoverageBudget() -> Int [{}] [{}] { return 8192; };
 fn patternEmissionBudget() -> Int [{}] [{}] { return 512; };
+
+fn patSplitLastColons(name: &String) -> (String, String) ~ {
+    n = size(&name.bytes);
+    depth = 0;
+    lastColon = 0 - 1;
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm lastColon >= -1; affirm lastColon <= n; }] ~ {
+        b = toInt(get(&name.bytes, i));
+        if b = 60 { depth = depth +| 1; }
+        else if b = 62 && depth > 0 { depth = depth -| 1; }
+        else if depth = 0 && b = 58 && i + 1 < n && toInt(get(&name.bytes, i + 1)) = 58 { lastColon = i; i = i + 1; };
+        i = i + 1;
+    };
+    if lastColon <= 0 || lastColon >= n - 2 { return (String::new(), String::new()); };
+    return (name.slice(0, lastColon), name.slice(lastColon + 2, n));
+};
+
+fn isConstPatCtorCandidate(st: &St, ctorNode: Int) -> Bool ~ {
+    sp = nameText(&st.nodes, ctorNode);
+    if st.consts.contains(&sp) { return true; };
+    if st.ctors.contains(&sp) { return false; };
+    (qOwner, qItem) = patSplitLastColons(&sp);
+    if size(&qOwner.bytes) = 0 { return false; };
+    gi = st.generics.lookupIndex(&qOwner);
+    if gi >= 0 {
+        g = st.generics.valueRefAt(gi);
+        if (*g).isEnum && indexIn(&(*g).variantNames, &sp) >= 0 { return false; };
+    };
+    return true;
+};
 
 fn patIntMin() -> Int [{}] [{ affirm return = -9223372036854775808; }] { return -9223372036854775808; };
 fn patIntMax() -> Int [{}] [{ affirm return = 9223372036854775807; }] { return 9223372036854775807; };
@@ -767,6 +808,411 @@ fn isPatAtNamed(nodes: &List<AstNode>, patNode: Int, rawName: &String) -> Bool ~
     return false;
 };
 
+struct ResolvedConstPat {
+    pub found: Bool,
+    pub ambiguous: Bool,
+    pub isGenericParam: Bool,
+    pub ty: Int,
+    pub valNode: Int,
+};
+
+fn noResolvedConstPat() -> ResolvedConstPat [{}] [{}] {
+    return ResolvedConstPat { found: false, ambiguous: false, isGenericParam: false, ty: -1, valNode: -1 };
+};
+
+fn resolveConstPat(st: St, rawName: &String) -> (St, ResolvedConstPat) ~ {
+    cIdx = st.consts.lookupIndex(rawName);
+    if cIdx >= 0 {
+        ci = st.consts.valueRefAt(cIdx);
+        if (*ci).valNode >= 0 {
+            return (st, ResolvedConstPat { found: true, ambiguous: false, isGenericParam: false, ty: (*ci).ty, valNode: (*ci).valNode });
+        };
+    };
+    (qOwner0, qItem) = patSplitLastColons(rawName);
+    if size(&qOwner0.bytes) = 0 || size(&qItem.bytes) = 0 {
+        return (st, noResolvedConstPat());
+    };
+    qOwner = qOwner0;
+    qTrait = String::new();
+    if qOwner.eqStr("Self") && size(&st.currentImplOwner.bytes) > 0 {
+        qOwner = clone(st.currentImplOwner);
+        if size(&st.currentImplTrait.bytes) > 0 {
+            baseCurC = baseNameOf(&st.currentImplTrait).toString();
+            if traitDeclaresConst(&st, &baseCurC, &qItem, 1) {
+                qTrait = clone(st.currentImplTrait);
+            } else {
+                supC = findConstTraitInSuper(&st, &baseCurC, &qItem, 16);
+                if supC is TraitLookup::Found { qTrait = (supC as TraitLookup::Found).name; }
+                else { qTrait = clone(st.currentImplTrait); };
+            };
+        };
+    };
+    if size(&qTrait.bytes) = 0 {
+        inhKey = catStrings(catSStr(clone(qOwner), "::"), clone(qItem));
+        icIdx = st.consts.lookupIndex(&inhKey);
+        if icIdx >= 0 {
+            ci = st.consts.valueRefAt(icIdx);
+            if (*ci).valNode >= 0 {
+                return (st, ResolvedConstPat { found: true, ambiguous: false, isGenericParam: false, ty: (*ci).ty, valNode: (*ci).valNode });
+            };
+        };
+    };
+    if indexIn(&st.typeScope, &qOwner) >= 0 || (qOwner.eqStr("Self") && st.inTrait) {
+        return (st, ResolvedConstPat { found: false, ambiguous: false, isGenericParam: true, ty: -1, valNode: -1 });
+    };
+    ownerBase = baseNameOf(&qOwner).toString();
+    st = concreteOwnerTyForConst(st, &ownerBase);
+    ownerConstTy = st.ty;
+    trRes2 = clone(qTrait);
+    if size(&trRes2.bytes) = 0 {
+        trLook2 = resolveShorthandConstTrait(&st, ownerConstTy, &qItem);
+        if trLook2 is TraitLookup::Ambiguous {
+            return (st, ResolvedConstPat { found: false, ambiguous: true, isGenericParam: false, ty: -1, valNode: -1 });
+        };
+        if trLook2 is TraitLookup::Found { trRes2 = (trLook2 as TraitLookup::Found).name; };
+    };
+    if size(&trRes2.bytes) > 0 {
+        (hitAc, acTy, acVal) = findImplAssocConstVal(&st, &trRes2, &ownerBase, &qItem, true);
+        if !hitAc && !ownerBase.eqStr("$blanket") {
+            (st, hitAc, acTy, acVal) = lookupBlanketAssocConstVal(st, &trRes2, ownerConstTy, &qItem);
+            if st.status != 0 { return (st, noResolvedConstPat()); };
+        };
+        if hitAc && acVal >= 0 {
+            return (st, ResolvedConstPat { found: true, ambiguous: false, isGenericParam: false, ty: acTy, valNode: acVal });
+        };
+    } else if !ownerBase.eqStr("$blanket") {
+        let bCandidates: List<String> = [];
+        for ei in 0..st.implAssocConsts.size() {
+            e = st.implAssocConsts.entryRef(ei);
+            if (*e).key.1.eqStr("$blanket") {
+                for ici in 0..size(&(*e).value) {
+                    if ici < size(&(*e).value) && get((*e).value, ici).name = qItem {
+                        bt = baseNameOf(&(*e).key.0).toString();
+                        if indexIn(&bCandidates, &bt) < 0 { bCandidates.push(bt); };
+                    };
+                };
+            };
+        };
+        hitCount = 0;
+        bestTy = -1;
+        bestVal = -1;
+        for bi in 0..size(&bCandidates) {
+            candTr = clone(get(&bCandidates, bi));
+            (st, bHit, bTy, bVal) = lookupBlanketAssocConstVal(st, &candTr, ownerConstTy, &qItem);
+            if st.status != 0 { return (st, noResolvedConstPat()); };
+            if bHit && bVal >= 0 {
+                hitCount = hitCount +| 1;
+                bestTy = bTy;
+                bestVal = bVal;
+            };
+        };
+        if hitCount > 1 {
+            return (st, ResolvedConstPat { found: false, ambiguous: true, isGenericParam: false, ty: -1, valNode: -1 });
+        };
+        if hitCount = 1 {
+            return (st, ResolvedConstPat { found: true, ambiguous: false, isGenericParam: false, ty: bestTy, valNode: bestVal });
+        };
+    };
+    return (st, noResolvedConstPat());
+};
+
+fn extractConstIntOrd(cv: &ConstVal) -> (Bool, IntKind, Int) ~ {
+    if *cv is ConstVal::CVInt { return (true, IntKind::I64, ((*cv) as ConstVal::CVInt).v); };
+    if *cv is ConstVal::CVByte { return (true, IntKind::U8, ((*cv) as ConstVal::CVByte).v); };
+    if *cv is ConstVal::CVWord {
+        w = (*cv) as ConstVal::CVWord;
+        return (true, w.kind, w.v);
+    };
+    if *cv is ConstVal::CVU64 {
+        u = (*cv) as ConstVal::CVU64;
+        return (true, u.kind, u64ToOrdInt(u.v));
+    };
+    return (false, IntKind::I64, 0);
+};
+
+fn extractConstStr(st: &St, cv: &ConstVal) -> Option<String> ~ {
+    if *cv is ConstVal::CVStr {
+        return Option::Some { value: clone(((*cv) as ConstVal::CVStr).v) };
+    };
+    if *cv is ConstVal::CVStruct {
+        sv = (*cv) as ConstVal::CVStruct;
+        tgt = stringLiteralTarget(st);
+        if tgt.ok && tgt.isStr && baseNameOf(&sv.owner).same(tgt.provider.asStr()) && size(&sv.fields) = 1 && get(&sv.fields, 0) is ConstVal::CVStr {
+            return Option::Some { value: clone((get(&sv.fields, 0) as ConstVal::CVStr).v) };
+        };
+    };
+    return Option::None;
+};
+
+fn elaborateConstValPat(
+    st: St, pool: &mut List<TPat>, rawName: &String, cty: Int, valNode: Int,
+    rawSlotTy: Int, slotGhost: Bool, inGhostFn: Bool, line: Int, col: Int
+) -> St ~ {
+    oldLine = st.curLine; oldCol = st.curCol;
+    st.curLine = line; st.curCol = col;
+    ev = evalConstExpr(&st, valNode);
+    if !ev.ok {
+        st = typeError(st, catStrings(catSStr(catStrS("cannot evaluate constant '", clone(*rawName)), "' in pattern: "), ev.err));
+        st.nid = -1;
+        return st;
+    };
+    ctyR = resolve(&st, cty);
+    if ev.val is ConstVal::CVBool {
+        empty = String::new();
+        sr = resolveSlotType(st, rawSlotTy, 2, &empty);
+        st = sr.st;
+        if st.status != 0 { st.nid = -1; return st; };
+        t = sr.ty;
+        hereGhost = slotGhost || isGhostTy(&st, t);
+        if kindOf(&st, t) != TyKind::Bool {
+            st = typeError(st, catStrings(catSStr(catStrS("cannot match Bool constant '", clone(*rawName)), "' against "), render(&st, t)));
+            st.nid = -1;
+            return st;
+        };
+        if hereGhost && !inGhostFn {
+            st = typeError(st, String::fromStr("a ghost value cannot control runtime branching"));
+            st.nid = -1;
+            return st;
+        };
+        st.curLine = oldLine; st.curCol = oldCol;
+        idx = size(pool);
+        (*pool).push(TPat::BoolLit { v: (ev.val as ConstVal::CVBool).v, isGhost: hereGhost, line: line, col: col });
+        st.nid = idx;
+        return st;
+    };
+    (isInt, cKind, ordVal) = extractConstIntOrd(&ev.val);
+    if isInt {
+        if !isSupportedPatIntKind(cKind) {
+            st = typeError(st, catStrings(catSStr(catStrS("constant '", clone(*rawName)), "' of type "), catSStr(render(&st, ctyR), " cannot be used as a pattern")));
+            st.nid = -1;
+            return st;
+        };
+        empty = String::new();
+        sr = resolveSlotType(st, rawSlotTy, 3, &empty);
+        st = sr.st;
+        if st.status != 0 { st.nid = -1; return st; };
+        t = sr.ty;
+        scrutTyV = tyAt(&st, t);
+        scrutKindOpt = intKindOfTy(&scrutTyV);
+        if scrutKindOpt is Option::None || (scrutKindOpt as Option::Some).value != cKind {
+            st = typeError(st, catStrings(catSStr(catStrings(catSStr(catStrS("cannot match ", intKindName(cKind).toString()), " constant '"), clone(*rawName)), "' against "), render(&st, t)));
+            st.nid = -1;
+            return st;
+        };
+        hereGhost = slotGhost || isGhostTy(&st, t);
+        if hereGhost && !inGhostFn {
+            st = typeError(st, String::fromStr("a ghost value cannot control runtime branching"));
+            st.nid = -1;
+            return st;
+        };
+        st.curLine = oldLine; st.curCol = oldCol;
+        idx = size(pool);
+        (*pool).push(TPat::IntRange { lo: ordVal, hi: ordVal, kind: cKind, isPoint: true, isGhost: hereGhost, line: line, col: col });
+        st.nid = idx;
+        return st;
+    };
+    strOpt = extractConstStr(&st, &ev.val);
+    if strOpt is Option::Some {
+        empty = String::new();
+        sr = resolveSlotType(st, rawSlotTy, 5, &empty);
+        st = sr.st;
+        if st.status != 0 { st.nid = -1; return st; };
+        t = sr.ty;
+        info = strSlotShape(&st, t);
+        if info.kind = 0 {
+            st = typeError(st, catStrings(catSStr(catStrS("cannot match string constant '", clone(*rawName)), "' against "), render(&st, t)));
+            st.nid = -1;
+            return st;
+        };
+        hereGhost = slotGhost || isGhostTy(&st, t);
+        if hereGhost && !inGhostFn {
+            st = typeError(st, String::fromStr("a ghost value cannot control runtime branching"));
+            st.nid = -1;
+            return st;
+        };
+        st.curLine = oldLine; st.curCol = oldCol;
+        idx = size(pool);
+        (*pool).push(TPat::StrLit {
+            text: (strOpt as Option::Some).value,
+            strKind: info.kind,
+            typeName: info.typeName,
+            fieldName: info.fieldName,
+            isGhost: hereGhost,
+            line: line,
+            col: col,
+        });
+        st.nid = idx;
+        return st;
+    };
+    st = typeError(st, catStrings(catSStr(catStrS("constant '", clone(*rawName)), "' of type "), catSStr(render(&st, ctyR), " cannot be used as a pattern")));
+    st.nid = -1;
+    return st;
+};
+
+fn resolveConstRangeEndpoint(st: St, optId: Int, mode: Int, scrutKind: IntKind, scrutTy: Int) -> (St, Bool, Int, String) ~ {
+    ond = nodeIn(&st.nodes, optId);
+    if !(ond is AstNode::OptName) || !((ond as AstNode::OptName).value is AstOptName::SomeName) {
+        return (fail(st, String::fromStr("malformed const range endpoint")), false, 0, String::new());
+    };
+    epName = nameText(&st.nodes, ((ond as AstNode::OptName).value as AstOptName::SomeName).n);
+    if mode = 1 || mode = 2 {
+        (st, res) = resolveConstPat(st, &epName);
+        if st.status != 0 { return (st, false, 0, String::new()); };
+        if res.ambiguous {
+            return (typeError(st, catStrS("ambiguous associated constant ", epName)), false, 0, String::new());
+        };
+        if res.isGenericParam {
+            return (typeError(st, catSStr(catStrS("generic associated constant '", epName), "' cannot be used as a range pattern endpoint")), false, 0, String::new());
+        };
+        if !res.found {
+            return (typeError(st, catSStr(catStrS("unknown constant '", epName), "' in range pattern")), false, 0, String::new());
+        };
+        ev = evalConstExpr(&st, res.valNode);
+        if !ev.ok {
+            return (typeError(st, catStrings(catSStr(catStrS("cannot evaluate constant '", epName), "' in range pattern: "), ev.err)), false, 0, String::new());
+        };
+        if !(extractConstStr(&st, &ev.val) is Option::None) {
+            return (typeError(st, String::fromStr("range patterns are only supported for integer types, not strings")), false, 0, String::new());
+        };
+        (isInt, cKind, ordVal) = extractConstIntOrd(&ev.val);
+        if !isInt || !isSupportedPatIntKind(cKind) {
+            ctyR = resolve(&st, res.ty);
+            return (typeError(st, catStrings(catSStr(catStrS("constant '", epName), "' of type "), catSStr(render(&st, ctyR), " cannot be used as a range pattern endpoint"))), false, 0, String::new());
+        };
+        if cKind != scrutKind {
+            return (typeError(st, catStrings(catSStr(catStrings(catSStr(catStrS("cannot match ", intKindName(cKind).toString()), " constant '"), epName), "' in range pattern against "), render(&st, scrutTy))), false, 0, String::new());
+        };
+        if mode = 2 {
+            if !intKindSigned(cKind) {
+                return (typeError(st, catStrS("negative range endpoint is not valid for unsigned type ", intKindName(cKind).toString())), false, 0, String::new());
+            };
+            if ordVal <= patDomainMin(cKind) {
+                return (typeError(st, catStrings(catSStr(catStrS("negating constant '", epName), "' overflows "), intKindName(cKind).toString())), false, 0, String::new());
+            };
+            return (st, true, 0 -| ordVal, catStrS("-", epName));
+        };
+        return (st, true, ordVal, epName);
+    };
+    if mode >= 4 {
+        ekOpt = intKindFromTag(mode -| 4);
+        if ekOpt is Option::None {
+            return (fail(st, String::fromStr("invalid integer pattern kind tag")), false, 0, String::new());
+        };
+        ek = (ekOpt as Option::Some).value;
+        if !isSupportedPatIntKind(ek) {
+            return (typeError(st, catStrS("128-bit integer patterns are not supported for ", intKindName(ek).toString())), false, 0, String::new());
+        };
+        if ek != scrutKind {
+            return (typeError(st, catStrings(catSStr(catStrS("cannot match ", intKindName(ek).toString()), " range pattern against "), render(&st, scrutTy))), false, 0, String::new());
+        };
+    };
+    if !decimalInIntKindRange(&epName, scrutKind) {
+        return (typeError(st, patOutOfRangeError(&epName, scrutKind)), false, 0, String::new());
+    };
+    if isUnsigned64Kind(scrutKind) {
+        pu = parseU64(&epName);
+        if pu.out is Option::None { return (typeError(st, patOutOfRangeError(&epName, scrutKind)), false, 0, String::new()); };
+        return (st, true, u64ToOrdInt((pu.out as Option::Some).value), epName);
+    };
+    pi = parseInt(&epName);
+    if pi.out is Option::None { return (typeError(st, patOutOfRangeError(&epName, scrutKind)), false, 0, String::new()); };
+    return (st, true, (pi.out as Option::Some).value, epName);
+};
+
+fn elaborateConstRangePat(
+    st: St, pool: &mut List<TPat>, nd: &AstNode, rawSlotTy: Int, slotGhost: Bool, inGhostFn: Bool
+) -> St ~ {
+    if !(*nd is AstNode::PatConstRange) { st = fail(st, String::fromStr("malformed const range pattern")); st.nid = -1; return st; };
+    pcr = (*nd) as AstNode::PatConstRange;
+    oldLine = st.curLine; oldCol = st.curCol;
+    st.curLine = pcr.line; st.curCol = pcr.col;
+    empty = String::new();
+    sr = resolveSlotType(st, rawSlotTy, 3, &empty);
+    st = sr.st;
+    if st.status != 0 { st.nid = -1; return st; };
+    t = sr.ty;
+    scrutTyV = tyAt(&st, t);
+    scrutKindOpt = intKindOfTy(&scrutTyV);
+    if scrutKindOpt is Option::None {
+        if strSlotShape(&st, t).kind > 0 {
+            st = typeError(st, String::fromStr("range patterns are only supported for integer types, not strings"));
+        } else {
+            st = typeError(st, catStrS("range patterns are only supported for integer types, not ", render(&st, t)));
+        };
+        st.nid = -1;
+        return st;
+    };
+    scrutKind = (scrutKindOpt as Option::Some).value;
+    if !isSupportedPatIntKind(scrutKind) {
+        st = typeError(st, catStrS("128-bit integer patterns are not supported for ", intKindName(scrutKind).toString()));
+        st.nid = -1;
+        return st;
+    };
+    loOrd = patDomainMin(scrutKind);
+    hiOrd = patDomainMax(scrutKind);
+    loDisp = String::new();
+    hiDisp = String::new();
+    if pcr.loMode > 0 {
+        (st, okL, lOrd, lDisp) = resolveConstRangeEndpoint(st, pcr.lo, pcr.loMode, scrutKind, t);
+        if !okL || st.status != 0 { st.nid = -1; return st; };
+        loOrd = lOrd;
+        loDisp = lDisp;
+    };
+    if pcr.hiMode > 0 {
+        (st, okH, hOrd, hDisp) = resolveConstRangeEndpoint(st, pcr.hi, pcr.hiMode, scrutKind, t);
+        if !okH || st.status != 0 { st.nid = -1; return st; };
+        hiOrd = hOrd;
+        hiDisp = hDisp;
+    };
+    cLo = loOrd;
+    cHi = hiOrd;
+    isPoint = false;
+    if pcr.loMode = 0 {
+        cLo = patDomainMin(scrutKind);
+        if pcr.inclusive {
+            cHi = hiOrd;
+        } else {
+            if hiOrd <= cLo {
+                st = typeError(st, String::fromStr("empty or inverted integer range pattern (upper bound is at domain minimum)"));
+                st.nid = -1;
+                return st;
+            };
+            cHi = hiOrd -| 1;
+        };
+    } else if pcr.hiMode = 0 {
+        cLo = loOrd;
+        cHi = patDomainMax(scrutKind);
+    } else if pcr.inclusive {
+        if loOrd > hiOrd {
+            st = typeError(st, catStrings(catSStr(catStrS("empty or inverted inclusive range pattern ", loDisp), "..="), hiDisp));
+            st.nid = -1;
+            return st;
+        };
+        cLo = loOrd;
+        cHi = hiOrd;
+        isPoint = pcr.loMode = 2 && pcr.hiMode = 2 && loOrd = hiOrd;
+    } else {
+        if loOrd >= hiOrd {
+            st = typeError(st, String::fromStr("empty or inverted integer range pattern (expected lo < hi in lo..hi)"));
+            st.nid = -1;
+            return st;
+        };
+        cLo = loOrd;
+        cHi = hiOrd -| 1;
+    };
+    hereGhost = slotGhost || isGhostTy(&st, t);
+    if hereGhost && !inGhostFn {
+        st = typeError(st, String::fromStr("a ghost value cannot control runtime branching"));
+        st.nid = -1;
+        return st;
+    };
+    st.curLine = oldLine; st.curCol = oldCol;
+    idx = size(pool);
+    (*pool).push(TPat::IntRange { lo: cLo, hi: cHi, kind: scrutKind, isPoint: isPoint, isGhost: hereGhost, line: pcr.line, col: pcr.col });
+    st.nid = idx;
+    return st;
+};
+
 fn elaboratePat(st: St, pool: &mut List<TPat>, patId: Int, rawSlotTy: Int, slotGhost: Bool, slotMode: Int, rootElemModes: &List<Int>, inGhostFn: Bool, seenBinders: &mut HashSet<String>) -> St ~ {
     nd = nodeIn(&st.nodes, patId);
     if nd is AstNode::PatWild {
@@ -779,6 +1225,15 @@ fn elaboratePat(st: St, pool: &mut List<TPat>, patId: Int, rawSlotTy: Int, slotG
         oldLine = st.curLine; oldCol = st.curCol;
         st.curLine = pb.line; st.curCol = pb.col;
         fullName = nameText(&st.nodes, pb.name);
+        if !fullName.startsWith("$local ") {
+            (st, cRes) = resolveConstPat(st, &fullName);
+            if st.status != 0 { return st; };
+            if cRes.found {
+                st.curLine = oldLine; st.curCol = oldCol;
+                return elaborateConstValPat(st, pool, &fullName, cRes.ty, cRes.valNode, rawSlotTy, slotGhost, inGhostFn, pb.line, pb.col);
+            };
+            return typeError(st, catSStr(catStrS("constant '", fullName), "' is not yet defined before this pattern (declare the const earlier or in an imported module)"));
+        };
         rawName = stripLocalPrefix(&fullName);
         st = checkBareVariantOnBind(st, rawSlotTy, &rawName, pb.line, pb.col);
         if st.status != 0 { return st; };
@@ -836,7 +1291,30 @@ fn elaboratePat(st: St, pool: &mut List<TPat>, patId: Int, rawSlotTy: Int, slotG
         return st;
     };
     if nd is AstNode::PatCtor || nd is AstNode::FlatPattern {
+        if nd is AstNode::PatCtor {
+            pc = nd as AstNode::PatCtor;
+            pfs = patFields(&st.nodes, pc.fields);
+            if !pc.hasRest && size(&pfs) = 0 && isConstPatCtorCandidate(&st, pc.ctor) {
+                sp = nameText(&st.nodes, pc.ctor);
+                (st, cRes) = resolveConstPat(st, &sp);
+                if st.status != 0 { return st; };
+                if cRes.ambiguous {
+                    st.curLine = pc.line; st.curCol = pc.col;
+                    return typeError(st, catStrS("ambiguous associated constant ", sp));
+                };
+                if cRes.isGenericParam {
+                    st.curLine = pc.line; st.curCol = pc.col;
+                    return typeError(st, catSStr(catStrS("generic associated constant '", sp), "' cannot be used as a pattern"));
+                };
+                if cRes.found {
+                    return elaborateConstValPat(st, pool, &sp, cRes.ty, cRes.valNode, rawSlotTy, slotGhost, inGhostFn, pc.line, pc.col);
+                };
+            };
+        };
         return elaborateCtorPat(st, pool, patId, &nd, rawSlotTy, slotGhost, slotMode, inGhostFn, seenBinders);
+    };
+    if nd is AstNode::PatConstRange {
+        return elaborateConstRangePat(st, pool, &nd, rawSlotTy, slotGhost, inGhostFn);
     };
     if nd is AstNode::PatBool || nd is AstNode::PatInt || nd is AstNode::PatIntRange || nd is AstNode::PatIntRangeIncl || nd is AstNode::PatTypedInt || nd is AstNode::PatTypedIntRange {
         return elaborateScalarPat(st, pool, &nd, rawSlotTy, slotGhost, inGhostFn);
@@ -1126,6 +1604,8 @@ fn elaborateCtorPat(st: St, pool: &mut List<TPat>, patId: Int, nd: &AstNode, raw
             bareCand = cat3S(family, "::", spelling);
             if indexIn(&declared, &bareCand) >= 0 { err = bareVariantError(&spelling, &base); }
             else if st.ctors.lookupIndex(&spelling) < 0 { err = catStrS("Unknown struct or variant ", spelling); };
+        } else if st.ctors.lookupIndex(&spelling) < 0 && st.ctors.lookupIndex(&can) < 0 {
+            err = catStrS("Unknown struct or variant ", spelling);
         };
         if size(&err.bytes) = 0 { err = cat3S(catStrS("Pattern ", spelling), " is not a constructor of ", family); };
     } else {

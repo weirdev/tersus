@@ -1996,6 +1996,73 @@ fn parsePatternIntAtom(sourceText: &lex::LexedSource, st: St) -> Res<ParsedPatIn
     return ok(s, ParsedPatIntAtom { dec: decStr, negative: negative, hasKind: false, kind: IntKind::I64 });
 };
 
+fn canStartPatConstPath(sourceText: &lex::LexedSource, st: &St) -> Bool ~ {
+    return atKind(sourceText, st, lex::TokenKind::Ident)
+        || ((*st).hasSelf && atKind(sourceText, st, lex::TokenKind::KwSelf) && atKindAt(sourceText, st, 1, lex::TokenKind::ColonColon));
+};
+fn canStartPatConstPathAt(sourceText: &lex::LexedSource, st: &St, offset: Int) -> Bool ~ {
+    return atKindAt(sourceText, st, offset, lex::TokenKind::Ident)
+        || ((*st).hasSelf && atKindAt(sourceText, st, offset, lex::TokenKind::KwSelf) && atKindAt(sourceText, st, offset +| 1, lex::TokenKind::ColonColon));
+};
+fn parsePatConstPath(sourceText: &lex::LexedSource, st: St) -> Res<String> ~ {
+    if st.hasSelf && atKind(sourceText, &st, lex::TokenKind::KwSelf) && atKindAt(sourceText, &st, 1, lex::TokenKind::ColonColon) {
+        s = st;
+        s.pos = s.pos +| 2;
+        Res { st: vs, out: vOk } = parseVariable(sourceText, s);
+        if vOk is Option::None { return Res<String> { st: vs, out: Option::None }; };
+        return ok(vs, cat3(String::fromStr("Self::"), (vOk as Option::Some).value, String::new()));
+    };
+    return qualifiedName(sourceText, st);
+};
+fn emitPatOptEndpoint(st: St, text: String, mode: Int) -> Res<Int> ~ {
+    if mode = 0 {
+        return emit(st, AstNode::OptName { value: AstOptName::NoName });
+    };
+    Res { st: ns, out: nid } = putName(st, text);
+    if nid is Option::None { return Res<Int> { st: ns, out: Option::None }; };
+    return emit(ns, AstNode::OptName { value: AstOptName::SomeName { n: (nid as Option::Some).value } });
+};
+fn emitPatConstRange(st: St, loText: String, loMode: Int, hiText: String, hiMode: Int, inclusive: Bool, line: Int, col: Int) -> Res<Int> ~ {
+    Res { st: s1, out: loOpt } = emitPatOptEndpoint(st, loText, loMode);
+    if loOpt is Option::None { return Res<Int> { st: s1, out: Option::None }; };
+    Res { st: s2, out: hiOpt } = emitPatOptEndpoint(s1, hiText, hiMode);
+    if hiOpt is Option::None { return Res<Int> { st: s2, out: Option::None }; };
+    return emit(s2, AstNode::PatConstRange {
+        lo: (loOpt as Option::Some).value,
+        hi: (hiOpt as Option::Some).value,
+        loMode: loMode,
+        hiMode: hiMode,
+        inclusive: inclusive,
+        line: line,
+        col: col,
+    });
+};
+fn parseConstRangeUpper(sourceText: &lex::LexedSource, st: St, inclusive: Bool) -> Res<(String, Int)> ~ {
+    if atKind(sourceText, &st, lex::TokenKind::IntLit) || (atKind(sourceText, &st, lex::TokenKind::Minus) && atKindAt(sourceText, &st, 1, lex::TokenKind::IntLit)) {
+        Res { st: hs, out: hiOk } = parsePatternIntAtom(sourceText, st);
+        if hiOk is Option::None { return Res<(String, Int)> { st: hs, out: Option::None }; };
+        hiAtom = (hiOk as Option::Some).value;
+        hiMode = if hiAtom.hasKind { 4 +| intKindTag(hiAtom.kind) } else { 3 };
+        return ok(hs, (hiAtom.dec, hiMode));
+    };
+    if atKind(sourceText, &st, lex::TokenKind::Minus) && canStartPatConstPathAt(sourceText, &st, 1) {
+        s = st;
+        s.pos = s.pos +| 1;
+        Res { st: hs, out: hiOk } = parsePatConstPath(sourceText, s);
+        if hiOk is Option::None { return Res<(String, Int)> { st: hs, out: Option::None }; };
+        return ok(hs, ((hiOk as Option::Some).value, 2));
+    };
+    if canStartPatConstPath(sourceText, &st) {
+        Res { st: hs, out: hiOk } = parsePatConstPath(sourceText, st);
+        if hiOk is Option::None { return Res<(String, Int)> { st: hs, out: Option::None }; };
+        return ok(hs, ((hiOk as Option::Some).value, 1));
+    };
+    if !inclusive {
+        return ok(st, (String::new(), 0));
+    };
+    return fail(st, String::fromStr("expected upper endpoint after ..= in range pattern"));
+};
+
 fn parseIntOrRangePattern(sourceText: &lex::LexedSource, st: St, line: Int, col: Int) -> Res<Int> ~ {
     Res { st: ls, out: loOk } = parsePatternIntAtom(sourceText, st);
     if loOk is Option::None { return Res<Int> { st: ls, out: Option::None }; };
@@ -2006,6 +2073,14 @@ fn parseIntOrRangePattern(sourceText: &lex::LexedSource, st: St, line: Int, col:
     if isDotDot || isDotDotEq {
         inclusive = isDotDotEq;
         s.pos = s.pos +| 1;
+        if canStartPatConstPath(sourceText, &s) || (atKind(sourceText, &s, lex::TokenKind::Minus) && canStartPatConstPathAt(sourceText, &s, 1)) {
+            hiMode = 1;
+            if atKind(sourceText, &s, lex::TokenKind::Minus) { hiMode = 2; s.pos = s.pos +| 1; };
+            Res { st: hs, out: hiOk } = parsePatConstPath(sourceText, s);
+            if hiOk is Option::None { return Res<Int> { st: hs, out: Option::None }; };
+            loMode = if loAtom.hasKind { 4 +| intKindTag(loAtom.kind) } else { 3 };
+            return emitPatConstRange(hs, loAtom.dec, loMode, (hiOk as Option::Some).value, hiMode, inclusive, line, col);
+        };
         if !atKind(sourceText, &s, lex::TokenKind::Minus) && !atKind(sourceText, &s, lex::TokenKind::IntLit) {
             if inclusive {
                 return fail(s, String::fromStr("expected upper integer literal endpoint after ..= in range pattern"));
@@ -2126,7 +2201,35 @@ fn parseAtomPattern(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
         return emit(lvState, AstNode::PatStr { v: (lvOk as Option::Some).value, line: line, col: col });
     };
     if atKind(sourceText, &st, lex::TokenKind::DotDot) || atKind(sourceText, &st, lex::TokenKind::DotDotEq) {
-        return fail(st, String::fromStr("range patterns require both lower and upper integer literal endpoints (a..b or a..=b)"));
+        isEq = atKind(sourceText, &st, lex::TokenKind::DotDotEq);
+        s = st;
+        s.pos = s.pos +| 1;
+        if canStartPatConstPath(sourceText, &s) || (atKind(sourceText, &s, lex::TokenKind::Minus) && canStartPatConstPathAt(sourceText, &s, 1)) {
+            hiMode = 1;
+            if atKind(sourceText, &s, lex::TokenKind::Minus) { hiMode = 2; s.pos = s.pos +| 1; };
+            Res { st: hs, out: hiOk } = parsePatConstPath(sourceText, s);
+            if hiOk is Option::None { return Res<Int> { st: hs, out: Option::None }; };
+            return emitPatConstRange(hs, String::new(), 0, (hiOk as Option::Some).value, hiMode, isEq, line, col);
+        };
+        s.pos = s.pos -| 1;
+        return fail(s, String::fromStr("range patterns require both lower and upper integer literal endpoints (a..b or a..=b)"));
+    };
+    if atKind(sourceText, &st, lex::TokenKind::Minus) && canStartPatConstPathAt(sourceText, &st, 1) {
+        s = st;
+        s.pos = s.pos +| 1;
+        Res { st: ls, out: loOk } = parsePatConstPath(sourceText, s);
+        if loOk is Option::None { return Res<Int> { st: ls, out: Option::None }; };
+        s = ls;
+        loPath = (loOk as Option::Some).value;
+        if atKind(sourceText, &s, lex::TokenKind::DotDot) || atKind(sourceText, &s, lex::TokenKind::DotDotEq) {
+            isEq = atKind(sourceText, &s, lex::TokenKind::DotDotEq);
+            s.pos = s.pos +| 1;
+            Res { st: hs, out: hiOk } = parseConstRangeUpper(sourceText, s, isEq);
+            if hiOk is Option::None { return Res<Int> { st: hs, out: Option::None }; };
+            (hiText, hiMode) = (hiOk as Option::Some).value;
+            return emitPatConstRange(hs, loPath, 2, hiText, hiMode, isEq, line, col);
+        };
+        return emitPatConstRange(s, clone(loPath), 2, loPath, 2, true, line, col);
     };
     if atKind(sourceText, &st, lex::TokenKind::Minus) || atKind(sourceText, &st, lex::TokenKind::IntLit) {
         return parseIntOrRangePattern(sourceText, st, line, col);
@@ -2237,11 +2340,32 @@ fn parseAtomPattern(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     ctor = String::new();
     isCtor = false;
     if s.hasSelf && atKind(sourceText, &s, lex::TokenKind::KwSelf) && atKindAt(sourceText, &s, 1, lex::TokenKind::ColonColon) {
+        saveSelf = checkpoint(&s);
         Res { st: cs, out: ctorOk } = declaredCtorNode(sourceText, s);
-        if ctorOk is Option::None { return Res<Int> { st: cs, out: Option::None }; };
-        s = cs;
-        ctor = (ctorOk as Option::Some).value;
-        isCtor = true;
+        if ctorOk is Option::Some {
+            s = cs;
+            ctor = (ctorOk as Option::Some).value;
+            isCtor = true;
+        } else {
+            s = restore(cs, saveSelf);
+            s.pos = s.pos +| 2;
+            Res { st: vs, out: vOk } = parseVariable(sourceText, s);
+            if vOk is Option::None { return Res<Int> { st: vs, out: Option::None }; };
+            s = vs;
+            ctor = cat3(String::fromStr("Self::"), (vOk as Option::Some).value, String::new());
+            if !atKind(sourceText, &s, lex::TokenKind::LBrace) && (atKind(sourceText, &s, lex::TokenKind::DotDot) || atKind(sourceText, &s, lex::TokenKind::DotDotEq)) {
+                isEq = atKind(sourceText, &s, lex::TokenKind::DotDotEq);
+                s.pos = s.pos +| 1;
+                Res { st: hs, out: hiOk } = parseConstRangeUpper(sourceText, s, isEq);
+                if hiOk is Option::None { return Res<Int> { st: hs, out: Option::None }; };
+                (hiText, hiMode) = (hiOk as Option::Some).value;
+                return emitPatConstRange(hs, ctor, 1, hiText, hiMode, isEq, line, col);
+            };
+            if atKind(sourceText, &s, lex::TokenKind::LBrace) {
+                return fail(s, cat3(String::fromStr("Unknown struct or variant "), ctor, String::new()));
+            };
+            isCtor = true;
+        };
     } else {
         Res { st: qs, out: qOk } = qualifiedName(sourceText, s);
         if qOk is Option::None { return Res<Int> { st: qs, out: Option::None }; };
@@ -2268,12 +2392,20 @@ fn parseAtomPattern(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
         };
         hasSep = hasGenVariant || containsText(&ctor, "::");
         hasBrace = atKind(sourceText, &s, lex::TokenKind::LBrace);
+        if !hasBrace && (atKind(sourceText, &s, lex::TokenKind::DotDot) || atKind(sourceText, &s, lex::TokenKind::DotDotEq)) {
+            isEq = atKind(sourceText, &s, lex::TokenKind::DotDotEq);
+            s.pos = s.pos +| 1;
+            Res { st: hs, out: hiOk } = parseConstRangeUpper(sourceText, s, isEq);
+            if hiOk is Option::None { return Res<Int> { st: hs, out: Option::None }; };
+            (hiText, hiMode) = (hiOk as Option::Some).value;
+            return emitPatConstRange(hs, ctor, 1, hiText, hiMode, isEq, line, col);
+        };
         if !hasSep && !hasBrace && size(matchedCtorName(&s, &ctor).bytes) = 0 {
             Res { st: ns, out: nid } = putName(s, ctor);
             if nid is Option::None { return Res<Int> { st: ns, out: Option::None }; };
             return emit(ns, AstNode::PatBind { name: (nid as Option::Some).value, line: line, col: col });
         };
-        if hasSep && size(matchedCtorName(&s, &ctor).bytes) = 0 {
+        if hasSep && hasBrace && size(matchedCtorName(&s, &ctor).bytes) = 0 {
             return fail(s, cat3(String::fromStr("Unknown struct or variant "), ctor, String::new()));
         };
         isCtor = true;
