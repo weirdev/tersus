@@ -16,11 +16,15 @@ import data::codec::codec {
     floatKindLlvmType
 };
 
+import mir::emit::tags { StaticPiece, emitTagStore, staticTagPiece };
+pub import mir::emit::tags { StaticPiece };
 import mir::emit::types {
     Ctx,
     Held,
     LT,
     allocaAlign,
+    appendDebugLocation,
+    blockLabel,
     boxAddrOffsetIn,
     bytesIn,
     cloneFieldKindsIn,
@@ -32,12 +36,15 @@ import mir::emit::types {
     derefAddrElem,
     dropKindsIn,
     dropSymbol,
+    emit,
     fieldIndex,
     fieldIndex2,
     fieldOffset,
     functionSymbolIn,
+    gepConst,
     global,
     globalWith,
+    ins,
     isArray,
     isListLayout,
     isRegAggregate,
@@ -52,7 +59,6 @@ import mir::emit::types {
     sequenceElem,
     slotsIn,
     storageAddrOffsetIn,
-    tagLlvmType,
     tupleElemOffset,
     tupleLayoutIn,
     Gen,
@@ -60,6 +66,7 @@ import mir::emit::types {
     failGS,
     newGen
 };
+pub import mir::emit::types { appendDebugLocation, blockLabel, emit, gepConst, ins };
 import mir::reader::reader { Constant, Operand, RefStep, Function };
 import mir::support::support {
     Res,
@@ -115,32 +122,11 @@ fn ssaLoad(g: &Gen, l: Int) -> String [{}] [{}] {
     };
     return String::new();
 };
-fn gepConst<'a>(g: &mut Gen, base: Str<'a>, ptrName: &String, offset: Int) -> String writes(g)
-    [{}]
-    [{}]
-{
-    if offset = 0 { return clone(*ptrName); };
-    return ins(g, base, "getelementptr i8, ptr ".thenString(ptrName).concatStr(", i64 ").then(showInt(offset)));
-};
 fn localAddress(g: &mut Gen, l: Int) -> String ~ {
     if isPeekPtr(g, l) {
         return ins(g, "pk", "load ptr, ptr ".thenString(slot(l)));
     };
     return slot(l);
-};
-
-fn appendDebugLocation(line: &mut String, loc: Int) -> Int writes(line) [{}] [{}] {
-    if loc < 0 { return 0; };
-    n = line.pushStrView(", !dbg !");
-    return n +| pushIntDigits(line, loc);
-};
-
-// An instruction
-fn emit(g: &mut Gen, line: &String) -> Int writes(g) [{}] [{}] {
-    text = "    ".thenString(line);
-    n = appendDebugLocation(&mut text, g.debugLoc);
-    (*g).lines.push(text);
-    return 0;
 };
 
 // The start of a block
@@ -157,37 +143,10 @@ fn freshLabel<'a>(g: &mut Gen, base: Str<'a>) -> String writes(g) [{}] [{}] {
     return lbl;
 };
 
-// An instruction that gives a value, and returns the name of that value
-fn ins<'a>(g: &mut Gen, base: Str<'a>, text: &String) -> String writes(g) [{}] [{}] {
-    n = (*g).count;
-    nameCap = base.bytes.len +| 12;
-    if nameCap < 0 { nameCap = 0; };
-    name = String { bytes: List::withCapacity(nameCap) };
-    dn0 = name.pushByte(toByte(37));
-    dn1 = name.pushStrView(base);
-    dn2 = pushIntDigits(&mut name, n);
-    lineCap = size(&name.bytes) +| size(&text.bytes) +| 7;
-    if lineCap < 0 { lineCap = 0; };
-    line = String { bytes: List::withCapacity(lineCap) };
-    dl0 = line.pushStrView("    ");
-    dl1 = line.pushStr(&name);
-    dl2 = line.pushStrView(" = ");
-    dl3 = line.pushStr(text);
-    dl4 = appendDebugLocation(&mut line, g.debugLoc);
-    (*g).lines.push(line);
-    (*g).count = n +| 1;
-    return name;
-};
 fn slot(l: Int) -> String [{}] [{}] {
     out = String { bytes: List::withCapacity(12) };
     d0 = out.pushStrView("%l.");
     d1 = pushIntDigits(&mut out, l);
-    return out;
-};
-fn blockLabel(b: Int) -> String [{}] [{}] {
-    out = String { bytes: List::withCapacity(10) };
-    d0 = out.pushStrView("bb");
-    d1 = pushIntDigits(&mut out, b);
     return out;
 };
 
@@ -571,7 +530,6 @@ fn constantWords(g: &mut Gen, pool: &mut ConstPool, elementTy: &Type, cs: &List<
 };
 
 struct StaticInitOut { pub tyText: String, pub valText: String, pub bytes: Int };
-struct StaticPiece { pub offset: Int, pub bytes: Int, pub tyText: String, pub valText: String };
 fn sortStaticPieceOrder(pieces: &List<StaticPiece>) -> List<Int> ~ {
     n = size(pieces);
     let order: List<Int> = [];
@@ -690,6 +648,13 @@ fn staticConstInit(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, ty: &Type, c: &C
             if elemSize > sub.bytes { dP = staticPadPart(elemSize -| sub.bytes, &mut tyParts, &mut valParts); pos = pos +| (elemSize -| sub.bytes); };
         };
         total = bytesIn(g, cx, ty);
+        if size((*g).error.bytes) > 0 {
+            return StaticInitOut { tyText: String::new(), valText: String::new(), bytes: 0 };
+        };
+        if pos > total {
+            dPastA = failG(g, String::fromStr("Static array layout exceeds type size"));
+            return StaticInitOut { tyText: String::new(), valText: String::new(), bytes: 0 };
+        };
         if total > pos { dP2 = staticPadPart(total -| pos, &mut tyParts, &mut valParts); pos = total; };
         if size(&tyParts) = 0 {
             return StaticInitOut { tyText: String::new(), valText: String::new(), bytes: 0 };
@@ -713,9 +678,12 @@ fn staticConstInit(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, ty: &Type, c: &C
         return StaticInitOut { tyText: String::new(), valText: String::new(), bytes: 0 };
     };
     let pieces: List<StaticPiece> = [];
-    if tag.tagged && tag.bytes > 0 {
-        tt = tagLlvmType(tag.bytes);
-        pieces.push(StaticPiece { offset: tag.offset, bytes: tag.bytes, tyText: tt.toString(), valText: tt.concat(" ").then(showInt((*ctor).tag)) });
+    tp = staticTagPiece(g, &tag, (*ctor).tag);
+    if size((*g).error.bytes) > 0 {
+        return StaticInitOut { tyText: String::new(), valText: String::new(), bytes: 0 };
+    };
+    if tp is Option::Some {
+        pieces.push((tp as Option::Some).value);
     };
     fi = 0;
     while fi < size(&(*ctor).fields) [{ affirm fi >= 0; affirm fi <= size((*ctor).fields); }] ~ {
@@ -757,6 +725,13 @@ fn staticConstInit(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, ty: &Type, c: &C
         };
     };
     total = bytesIn(g, cx, ty);
+    if size((*g).error.bytes) > 0 {
+        return StaticInitOut { tyText: String::new(), valText: String::new(), bytes: 0 };
+    };
+    if pos > total {
+        dPast = failG(g, "Static record layout exceeds type size in ".thenString(&cd.name));
+        return StaticInitOut { tyText: String::new(), valText: String::new(), bytes: 0 };
+    };
     if total > pos {
         dTail = staticPadPart(total -| pos, &mut tyParts, &mut valParts);
         pos = total;
@@ -867,10 +842,8 @@ fn writeConstant(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, ty: &Type, at: &St
     if (*ctor).tagged {
         tag = declTagIn(g, cx, (*ctor).declIdx);
         if size((*g).error.bytes) > 0 { return 0; };
-        if tag.bytes > 0 {
-            tagPtr = gepConst(g, "tp", at, tag.offset);
-            dt = emit(g, "store ".concat(tagLlvmType(tag.bytes)).concatStr(" ").then(showInt((*ctor).tag)).concatStr(", ptr ").then(&tagPtr));
-        };
+        dt = emitTagStore(g, &tag, at, (*ctor).tag);
+        if size((*g).error.bytes) > 0 { return 0; };
     };
     i = 0;
     while i < size(&(*ctor).fields) [{ affirm i >= 0; affirm i <= size((*ctor).fields); }] ~ {
