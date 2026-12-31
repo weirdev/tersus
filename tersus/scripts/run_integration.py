@@ -72,19 +72,19 @@ def manifest(compiler):
     # Lanes run concurrently; each lane runs its suites in order.
     return [
         Bucket('integration-heavy-a', [
-            Lane(4, [native('mir_passes_and_cli', mir, entry_finish=True)]),
+            Lane(4, [
+                native('mir_passes_and_cli', mir, entry_finish=True),
+                python('check_pack_origins'),
+            ]),
         ]),
         Bucket('integration-heavy-b1', [
             Lane(2, [
                 python('native_declarations'),
                 python('opt_replay'),
                 python('counted_loops'),
-                python('native_build_options', env=('TERSUS_THINLTO_JOBS=2',)),
                 Suite('hrtb-pr1', ['bash', 'scripts/check-hrtb-pr1.sh', compiler]),
             ]),
             Lane(2, [
-                python('protected_payloads'),
-                native('protected_payload_units', ('data', 'mir'), entry_finish=True),
                 native('selected_imports', mir, checked=False, entry_finish=True),
             ]),
         ]),
@@ -120,9 +120,9 @@ def manifest(compiler):
                 native('property_models'),
                 *both('inproc_workers'),
                 *both('os_linux_freestanding'),
+                native('failure_workers', mir),
             ]),
             Lane(2, [
-                native('failure_workers', mir),
                 native('native_interfaces', mir, checked=False, entry_finish=True),
                 native('native_lib_build', mir, checked=False, entry_finish=True),
             ]),
@@ -157,16 +157,20 @@ def manifest(compiler):
             ]),
         ]),
         Bucket('integration-patterns-b2', [
-            Lane(2, [patterns('b2b')]),
+            Lane(2, [
+                patterns('b2b'),
+                python('native_build_options', env=('TERSUS_THINLTO_JOBS=2',)),
+            ]),
             Lane(2, [
                 Suite('check_max_flow_certificate', ['bash', 'tests/integration/check_max_flow_certificate.sh', compiler]),
                 python('source_fixtures'),
+                python('protected_payloads'),
+                native('protected_payload_units', ('data', 'mir'), entry_finish=True),
             ]),
         ]),
         Bucket('integration-runtime-a', [
             Lane(2, [
                 native('worker_pack_origins', mir, (compiler,), entry_finish=True),
-                python('check_pack_origins'),
                 Suite('raw-task-source', ['python3', 'scripts/update_raw_task_source.py', '--check']),
                 python('test_supervisor'),
                 Suite('differential_backends', ['python3', '-B', 'scripts/testing/differential.py', compiler, '--suite', 'backends']),

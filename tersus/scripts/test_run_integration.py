@@ -111,7 +111,7 @@ class ManifestTest(unittest.TestCase):
                 'env', 'TERSUS_THINLTO_JOBS=2', 'python3', f'tests/integration/{suite.name}.py', './tersus',
             ])
         self.assertEqual([[s.name for s in lane.suites] for lane in heavy_a.lanes], [
-            ['mir_passes_and_cli:checked'],
+            ['mir_passes_and_cli:checked', 'check_pack_origins'],
         ])
         self.assertEqual([[s.name for s in lane.suites] for lane in patterns_b1.lanes], [
             ['flat-patterns-b1', 'profile_build', 'profile_entry'],
@@ -119,12 +119,9 @@ class ManifestTest(unittest.TestCase):
              'validator_observation_launcher', 'loop_observation'],
         ])
         self.assertEqual([s.name for s in heavy_b1.lanes[0].suites],
-                         ['native_declarations', 'opt_replay', 'counted_loops', 'native_build_options', 'hrtb-pr1'])
-        self.assertEqual(heavy_b1.lanes[0].suites[-2].argv, [
-            'env', 'TERSUS_THINLTO_JOBS=2', 'python3', 'tests/integration/native_build_options.py', './tersus',
-        ])
+                         ['native_declarations', 'opt_replay', 'counted_loops', 'hrtb-pr1'])
         self.assertEqual([s.name for s in heavy_b1.lanes[1].suites],
-                         ['protected_payloads', 'protected_payload_units:checked', 'selected_imports:fast'])
+                         ['selected_imports:fast'])
         self.assertEqual([[s.name for s in lane.suites] for lane in heavy_b2.lanes], [
             ['mir_passes_cli_subproc:checked'],
         ])
@@ -140,8 +137,9 @@ class ManifestTest(unittest.TestCase):
             ['proof_program_cache', 'ghost_validation_modes', 'validation_state_local_laws',
              'parallel_passes_regression:checked', 'property_models:checked',
              'inproc_workers:checked', 'inproc_workers:fast',
-             'os_linux_freestanding:checked', 'os_linux_freestanding:fast'],
-            ['failure_workers:checked', 'native_interfaces:fast', 'native_lib_build:fast'],
+             'os_linux_freestanding:checked', 'os_linux_freestanding:fast',
+             'failure_workers:checked'],
+            ['native_interfaces:fast', 'native_lib_build:fast'],
         ])
         patterns_a = buckets['integration-patterns-a']
         self.assertEqual([[s.name for s in lane.suites] for lane in patterns_a.lanes], [
@@ -149,16 +147,20 @@ class ManifestTest(unittest.TestCase):
             ['d2a_partition_stripe:checked', 'native_threads:checked', 'native_threads:fast'],
         ])
         self.assertEqual([[s.name for s in lane.suites] for lane in patterns_b2.lanes], [
-            ['flat-patterns-b2b'], ['check_max_flow_certificate', 'source_fixtures'],
+            ['flat-patterns-b2b', 'native_build_options'],
+            ['check_max_flow_certificate', 'source_fixtures', 'protected_payloads', 'protected_payload_units:checked'],
+        ])
+        self.assertEqual(patterns_b2.lanes[0].suites[-1].argv, [
+            'env', 'TERSUS_THINLTO_JOBS=2', 'python3', 'tests/integration/native_build_options.py', './tersus',
         ])
         self.assertEqual([[s.name for s in lane.suites] for lane in runtime_a.lanes], [
-            ['worker_pack_origins:checked', 'check_pack_origins', 'raw-task-source',
+            ['worker_pack_origins:checked', 'raw-task-source',
              'test_supervisor', 'differential_backends', 'differential_codec'],
             ['cache_and_seed_refusal:checked', 'failure_stages', 'unit', 'test_reports', 'test_schedule:checked',
              'test_weights', 'test_integration_worker', 'test_ir_coverage', 'test_mutations',
              'mutation_baselines'],
         ])
-        self.assertEqual(runtime_a.lanes[0].suites[2].argv[1:], ['scripts/update_raw_task_source.py', '--check'])
+        self.assertEqual(runtime_a.lanes[0].suites[1].argv[1:], ['scripts/update_raw_task_source.py', '--check'])
         self.assertEqual([s.name for s in runtime_b.lanes[0].suites[-2:]],
                          ['io_pool_teardown_posix:checked', 'io_pool_teardown_posix:fast'])
         self.assertEqual(runtime_b.lanes[1].suites[0].argv[1:3], ['scripts/perf_guard.py', 'check-alloc'])
