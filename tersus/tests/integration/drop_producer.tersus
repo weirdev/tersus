@@ -1,0 +1,99 @@
+import std::alloc { Arena };
+import std::arc { Arc };
+
+import data::ast::ast { AstNode, AstProgram, AstStatement };
+import elaborate::builtintable { defaultBuiltinTable };
+import elaborate::elaborate {
+    DropRequirement,
+    noProgram,
+    printAccepted,
+    printAnswerOwnership,
+    printAnswerBody,
+    printAnswerBodyWithMir,
+    printAnswerBodyWithMirFromMap,
+    withMir
+};
+import elaborate::implheaderfixture { producer };
+import elaborate::lower::lowerout {
+    lowerUnitAndPrintReady,
+    prepareLoweredUnit,
+    prepareLoweredUnitFromMap
+};
+
+enum Payload { Ordinary, Synthetic, Refusal, WithoutFacts, OutputRefusal };
+enum Printer { Cached, Stream, Map };
+
+fn printTransportFixture() -> Int ~ {
+    table = defaultBuiltinTable();
+    let ifaces: List<Arc<AstProgram>> = [];
+    let programs: HashMap<String, Arc<AstProgram>> = HashMap::new();
+    let seen: HashMap<String, AstProgram> = HashMap::new();
+    let keys: List<String> = [];
+    key = String::new();
+    let valid: HashSet<String> = HashSet::new();
+    let requests: HashSet<String> = HashSet::new();
+    ar = Arena::withChunkSize(262144, 16777216);
+    for kind in [Payload::Ordinary, Payload::Synthetic, Payload::Refusal, Payload::WithoutFacts, Payload::OutputRefusal] {
+        paths = if kind is Payload::OutputRefusal { [Printer::Stream, Printer::Map] } else { [Printer::Cached, Printer::Stream, Printer::Map] };
+        for mode in &paths {
+            a = producer(String::fromStr("@lang(\"drop\") trait Dispose { fn drop(self: Self) -> Int [{ }] [{ }]; }; struct Cart<A: ?Dispose, B: ?Dispose> { n: Int }; impl<X: ?Dispose, Y: ?Dispose> Dispose for Cart<X, Y> { fn drop(self: Self) -> Int { return 0; }; }; struct Shell<A: ?Dispose> { n: Int }; impl<U: ?Dispose> Dispose for Shell<U> { fn drop(self: Self) -> Int { return 0; }; };"), String::fromStr("caps"));
+            if a.status != 0 { a.msg.printError(); return 1; };
+            if size(&a.dropConditions) != 0 { return 2; };
+            if kind is Payload::Synthetic || kind is Payload::Refusal || kind is Payload::OutputRefusal {
+                // Only this fixture supplies requirements. Do not export the ordinary interface as conditional.
+                a.extracting = false;
+                a.dropConditions.push(DropRequirement { owner: String::fromStr("app$caps$types$Cart"), slots: [0, 1] });
+                a.dropConditions.push(DropRequirement { owner: String::fromStr("app$caps$types$Shell"), slots: [0] });
+            };
+            if kind is Payload::Synthetic {
+                // A family-wide Drop declaration conflicts with per-instance eligibility.
+                removed = 0;
+                for i in 0..size(&a.out.nodes) {
+                    if i < size(&a.out.nodes) {
+                        if let AstNode::Statement { value: AstStatement::DropDef { .. } } = get(&a.out.nodes, i) {
+                            a.out.nodes.set(i, AstNode::Statement { value: AstStatement::Mark { line: 0, col: 0 } });
+                            removed = removed +| 1;
+                        };
+                    };
+                };
+                if removed != 2 { return 3; };
+            } else if kind is Payload::Refusal {
+                bad = noProgram(String::fromStr("elaborated")); a.out = bad;
+            } else if kind is Payload::WithoutFacts {
+                absent = noProgram(String::fromStr("ownership")); a.facts = absent;
+            };
+            "tersus-elaborated 1\nmodule \"app\" \"caps\"\nlowering 0\n".print();
+            if kind is Payload::OutputRefusal {
+                u = if mode is Printer::Map {
+                    prepareLoweredUnitFromMap(&mut a.out, &programs, &seen, &keys, &table, &key, &mut valid, &mut requests, &a.providers, &a.unitKey, &a.ordinaryFrames, &a.unitMeta)
+                } else {
+                    prepareLoweredUnit(&mut a.out, &ifaces, &table, &a.providers, &a.unitKey, &a.ordinaryFrames, &a.unitMeta)
+                };
+                if !u.ok { return 5; };
+                // Only the output writer sees this out-of-range statement. Preparation already succeeded.
+                main = u.ls.functions.lookupIndex(&key);
+                if main < 0 || main >= u.ls.functions.size() { return 6; };
+                f = u.ls.functions.valueMutAt(main);
+                if size(&(*f).blocks) = 0 { return 7; };
+                block = clone(get((*f).blocks, 0));
+                block.stmts.push(-1);
+                (*f).blocks.set(0, block);
+                accepted = printAccepted(&a);
+                (ar, lowered) = lowerUnitAndPrintReady(u, &a.providers, &a.boundedFactLines, ar);
+                if lowered || ar.used() != 0 { return 8; };
+                facts = printAnswerOwnership(&a, lowered);
+            } else if mode is Printer::Cached {
+                a = withMir(a, &ifaces, &table);
+                d0 = printAnswerBody(&a);
+            } else if mode is Printer::Stream {
+                ar = printAnswerBodyWithMir(&mut a, &ifaces, &table, ar);
+            } else {
+                ar = printAnswerBodyWithMirFromMap(&mut a, &programs, &seen, &keys, &table, &key, &mut valid, &mut requests, ar);
+            };
+            if ar.used() != 0 { return 4; };
+            "end\n".print();
+        };
+    };
+    return 0;
+};
+return printTransportFixture();

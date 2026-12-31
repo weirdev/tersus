@@ -378,8 +378,10 @@ hook definitions must match the frame's package and module (`none` maps to
 an empty module). The provider must agree with both the AST's Drop protocol
 and the full MIR definitions, but may come from a different module.
 An extended frame is for metadata inspection only. The compiler rejects it
-before delivering a unit, even when the interface was not requested. F0
-still emits only `data N`.
+before delivering a unit, even when the interface was not requested. F0's
+answer printer supports the extended header, but source elaboration always
+supplies an empty list. This prints `data N` as before. The opt-in
+`check_drop_producer.py` fixture supplies a synthetic nonempty list.
 
 The production transformations are `insertOwnership` and `expandRefWrites` in
 `lib/mir/ownership/`, dispatched by `compiler/backend/` through

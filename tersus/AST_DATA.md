@@ -611,6 +611,13 @@ Drop, Clone and Deref provider/callee pairs. Empty pairs mean checked absence;
 a half-empty pair is malformed. Legacy DTOs carry `Nothing`, not a checked
 empty map. Readers and printers preserve this distinction.
 
+The ownership envelope can carry a separate counted list of conditional Drop
+requirements after a successful MIR block (see [MIR.md](MIR.md)). Both the
+cached and streaming printers use the same encoding. A lowering refusal
+retains the ordinary facts only. Source elaboration supplies no conditions;
+`python3 scripts/check_drop_producer.py ./tersus` injects them into test
+answers after elaboration and checks the handoff without enabling execution.
+
 The native elaborator produces this metadata only for version-2 requests,
 through its existing checked impl and bounded-call machinery. A selected callee
 that is a function with bounds is named as the copy a call of it names

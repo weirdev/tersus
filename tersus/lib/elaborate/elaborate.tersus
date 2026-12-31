@@ -109,6 +109,7 @@ import elaborate::lower::lowerout {
     MirOut,
     lowerUnit,
     noMir,
+    printLoweredMir,
     lowerUnitAndPrint,
     lowerUnitAndPrintFromMap
 };
@@ -2506,7 +2507,8 @@ fn readProtocols() -> Protocols ~ {
 // status: St.status, or -1 when the request does not give a library it names
 // lowered: 0 when the module was not lowered, 1 when mir holds its MIR, 2 when the lowering refused it (mir.msg)
 // (storage: the checked List, Box and Copy providers, which the lowering gives the list and Box syntax and Copy bounds of declarations)
-struct Answer { pub status: Int, pub msg: String, pub out: AstProgram, pub iface: Arc<AstProgram>, pub facts: AstProgram, pub extracting: Bool, pub providers: LangProviders, pub boundedFactLines: List<String>, pub ordinaryFrames: List<String>, pub unitKey: String, pub unitMeta: UnitMeta, pub lowered: Int, pub mir: MirOut };
+struct Answer { pub status: Int, pub msg: String, pub out: AstProgram, pub iface: Arc<AstProgram>, pub facts: AstProgram, pub dropConditions: List<DropRequirement>, pub extracting: Bool, pub providers: LangProviders, pub boundedFactLines: List<String>, pub ordinaryFrames: List<String>, pub unitKey: String, pub unitMeta: UnitMeta, pub lowered: Int, pub mir: MirOut };
+struct DropRequirement { pub owner: String, pub slots: List<Int> };
 fn assocTypeMetaLine(st: &St, trSpec: &String, ownName: &String, ia: &ImplAssocType) -> String ~ {
     akey = String::new();
     da0 = akey.pushStr(trSpec);
@@ -2710,6 +2712,8 @@ fn takeUnitAnswer(st: &mut St, out: AstProgram, iface: AstProgram, facts: AstPro
         out: out,
         iface: Arc::new(iface),
         facts: facts,
+        // Until exact cleanup and move checking agree, the declaration gate admits no conditional owner.
+        dropConditions: [],
         extracting: extracting,
         providers: providers,
         boundedFactLines: wireBoundedFactLines(&*st),
@@ -2722,7 +2726,7 @@ fn takeUnitAnswer(st: &mut St, out: AstProgram, iface: AstProgram, facts: AstPro
 };
 fn noProgram(stage: String) -> AstProgram ~ { return AstProgram { stage: stage, nodes: [], root: 0 }; };
 fn malformedAnswer() -> Answer ~ {
-    return Answer { status: 0 - 1, msg: String::new(), out: noProgram(String::fromStr("elaborated")), iface: Arc::new(noProgram(String::fromStr("interface"))), facts: noProgram(String::fromStr("ownership")), extracting: false, providers: emptyLangProviders(), boundedFactLines: [], ordinaryFrames: [], unitKey: String::new(), unitMeta: emptyUnitMeta(), lowered: 0, mir: noMir(String::new()) };
+    return Answer { status: 0 - 1, msg: String::new(), out: noProgram(String::fromStr("elaborated")), iface: Arc::new(noProgram(String::fromStr("interface"))), facts: noProgram(String::fromStr("ownership")), dropConditions: [], extracting: false, providers: emptyLangProviders(), boundedFactLines: [], ordinaryFrames: [], unitKey: String::new(), unitMeta: emptyUnitMeta(), lowered: 0, mir: noMir(String::new()) };
 };
 fn failedUnit(st: &mut St, extracting: Bool) -> Answer writes(st) ~ {
     return takeUnitAnswer(st, noProgram(String::fromStr("elaborated")), noProgram(String::fromStr("interface")), noProgram(String::fromStr("ownership")), extracting);
@@ -3038,16 +3042,36 @@ fn printAnswer(a: &Answer) -> Int ~ {
     n = "tersus-elaborated 1\n".print();
     return n +| printAnswerBody(a);
 };
+fn printAccepted(a: &Answer) -> Int ~ {
+    n = "accepted\n".print();
+    if !a.extracting { return n +| "interface none\n".print(); };
+    return n +| printAnswerInterface(a.iface.deref());
+};
+
+fn printAnswerOwnership(a: &Answer, lowered: Bool) -> Int ~ {
+    // A refused lowering has no definition table against which C1 can check a condition.
+    extended = lowered && size(&a.dropConditions) > 0;
+    if !extended && size(&a.facts.nodes) = 0 { return 0; };
+    n = "ownership\ndata".print() +| printIntWord(size(&a.facts.nodes) + 2);
+    if extended { n = n +| " dropif".print() +| printIntWord(size(&a.dropConditions)); };
+    n = n +| "\n".print() +| printAst(&a.facts);
+    if extended {
+        for row in &a.dropConditions {
+            n = n +| printQuoted(&row.owner) +| " dropif".print() +| printIntWord(size(&row.slots));
+            for slot in &row.slots { n = n +| printIntWord(slot); };
+            n = n +| "\n".print();
+        };
+    };
+    return n;
+};
+
 fn printAnswerBody(a: &Answer) -> Int ~ {
     n = 0;
     if a.status = 0 {
-        n = n +| "accepted\n".print();
-        if !a.extracting { n = n +| "interface none\n".print(); } else {
-            n = n +| printAnswerInterface(a.iface.deref());
-        };
-        n = n +| printMir(a);
-        if size(a.facts.nodes) > 0 { n = n +| "ownership\ndata".print() +| printIntWord(size(a.facts.nodes) + 2) +| "\n".print() +| printAst(&a.facts); };
-        return n;
+        n = printAccepted(a);
+        if a.lowered = 1 { n = n +| printLoweredMir(&a.mir); }
+        else { n = n +| "mir refused ".print() +| printQuoted(&a.mir.msg) +| "\n".print(); };
+        return n +| printAnswerOwnership(a, a.lowered = 1);
     };
     if a.status = 2 { return n +| "unmodelled ".print() +| printQuoted(&a.msg) +| "\n".print(); };
     if a.status = 3 { return n +| "interfaceRefused ".print() +| printQuoted(&a.msg) +| "\n".print(); };
@@ -3055,27 +3079,16 @@ fn printAnswerBody(a: &Answer) -> Int ~ {
     return n +| "refused ".print() +| printQuoted(&a.msg) +| "\n".print();
 };
 
-// The module's MIR (`mir N` and its lines, AST_DATA.md), or why it does not lower
-fn printMir(a: &Answer) -> Int ~ {
-    if a.lowered != 1 { return "mir refused ".print() +| printQuoted(&a.mir.msg) +| "\n".print(); };
-    count = size(a.mir.payload.nodes) + 2;
-    n = "mir".print() +| printIntWord(size(a.mir.lines) + 1 +| count) +| "\n".print();
-    for l in &a.mir.lines { n = n +| l.print() +| "\n".print(); };
-    return n +| "data".print() +| printIntWord(count) +| "\n".print() +| printAst(&a.mir.payload);
-};
 fn printAnswerInterface(iface: &AstProgram) -> Int ~ {
     return "interface\ndata".print() +| printIntWord(size(iface.nodes) + 2) +| "\n".print() +| printAst(iface);
 };
 
 fn printAnswerBodyWithMir(a: &mut Answer, ifaces: &List<Arc<AstProgram>>, table: &AstProgram, ar: Arena) -> Arena ~ {
     if (*a).status = 0 {
-        d0 = "accepted\n".print();
-        if !(*a).extracting { d1 = "interface none\n".print(); } else {
-            d2 = printAnswerInterface((*a).iface.deref());
-        };
+        d0 = printAccepted(a);
         outProg = mem::replace(&mut (*a).out, noProgram(String::fromStr("dropped")));
-        ar = lowerUnitAndPrint(&mut outProg, ifaces, table, &(*a).providers, &(*a).unitKey, &(*a).boundedFactLines, &(*a).ordinaryFrames, &(*a).unitMeta, ar);
-        if size((*a).facts.nodes) > 0 { d9 = "ownership\ndata".print() +| printIntWord(size((*a).facts.nodes) + 2) +| "\n".print() +| printAst(&(*a).facts); };
+        (ar, lowered) = lowerUnitAndPrint(&mut outProg, ifaces, table, &(*a).providers, &(*a).unitKey, &(*a).boundedFactLines, &(*a).ordinaryFrames, &(*a).unitMeta, ar);
+        d9 = printAnswerOwnership(a, lowered);
         return ar;
     };
     d10 = printAnswerBody(a);
@@ -3083,13 +3096,10 @@ fn printAnswerBodyWithMir(a: &mut Answer, ifaces: &List<Arc<AstProgram>>, table:
 };
 fn printAnswerBodyWithMirFromMap(a: &mut Answer, ifaceMap: &HashMap<String, Arc<AstProgram>>, seenMap: &HashMap<String, AstProgram>, keys: &List<String>, table: &AstProgram, tableKey: &String, validIfaces: &mut HashSet<String>, reqValid: &mut HashSet<String>, ar: Arena) -> Arena ~ {
     if (*a).status = 0 {
-        d0 = "accepted\n".print();
-        if !(*a).extracting { d1 = "interface none\n".print(); } else {
-            d2 = printAnswerInterface((*a).iface.deref());
-        };
+        d0 = printAccepted(a);
         outProg = mem::replace(&mut (*a).out, noProgram(String::fromStr("dropped")));
-        ar = lowerUnitAndPrintFromMap(&mut outProg, ifaceMap, seenMap, keys, table, tableKey, validIfaces, reqValid, &(*a).providers, &(*a).unitKey, &(*a).boundedFactLines, &(*a).ordinaryFrames, &(*a).unitMeta, ar);
-        if size((*a).facts.nodes) > 0 { d9 = "ownership\ndata".print() +| printIntWord(size((*a).facts.nodes) + 2) +| "\n".print() +| printAst(&(*a).facts); };
+        (ar, lowered) = lowerUnitAndPrintFromMap(&mut outProg, ifaceMap, seenMap, keys, table, tableKey, validIfaces, reqValid, &(*a).providers, &(*a).unitKey, &(*a).boundedFactLines, &(*a).ordinaryFrames, &(*a).unitMeta, ar);
+        d9 = printAnswerOwnership(a, lowered);
         return ar;
     };
     d10 = printAnswerBody(a);
