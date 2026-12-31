@@ -382,7 +382,7 @@ n = narrow(add(250, 5));
 affirm n = U8::MAX;
 ```
 
-The predicate can describe a whole collection, as in [pairwise sums](examples/parallel_sum.tersus). A bound on the final result alone does not prove every intermediate fits. `Int::MAX + 1 - 1` is in range mathematically, but the first operation would overflow an `Int`.
+The predicate can describe a whole collection, as in [pairwise sums](examples/parallel_sum.tersus). If a proof uses `fits` on elements of an initially empty list before the first `push`, declare the element type up front (`let xs: List<Int> = [];`). The predicate needs the type when it checks the proof. A bound on the final result alone does not prove every intermediate fits. `Int::MAX + 1 - 1` is in range mathematically, but the first operation would overflow an `Int`.
 
 If out-of-range input is part of the API, import `std::num` and return an `Option` instead of imposing a precondition. `checkedAdd`, `checkedSub`, `checkedMul` and `checkedDiv` return `None` when the result cannot be represented. Division also returns `None` for a zero divisor. `checkedToU8` and its counterparts check conversions that aren't always lossless.
 
@@ -392,6 +392,20 @@ import std::num;
 large = Int::MAX;
 small = 42;
 return (large.checkedAdd(1).isNone(), small.checkedDiv(0).isNone(), small.checkedToU8().unwrapOr(0u8));
+```
+
+Use `if` or `match` to inspect the result before unwrapping it. Even with literal operands, the validator may not prove an unconditional `unwrap()`. Inside the `Some` branch, the contract gives the exact value:
+
+```tersus test:check-pass
+import std::num;
+fn checkedSum(a: Int, b: Int) -> Option<Int> {
+    r = a.checkedAdd(b);
+    if r is Option::Some {
+        value = r.unwrap();
+        affirm value = a + b;
+    };
+    return r;
+};
 ```
 
 ### Accumulating small integers
