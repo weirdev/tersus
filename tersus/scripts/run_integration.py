@@ -115,6 +115,7 @@ def manifest(compiler):
                 python('proof_program_cache'),
                 python('ghost_validation_modes'),
                 python('validation_state_local_laws'),
+                python('sync_loan_model'),
                 native('parallel_passes_regression'),
                 native('property_models'),
                 *both('inproc_workers'),

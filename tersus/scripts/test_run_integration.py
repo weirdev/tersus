@@ -134,7 +134,7 @@ class ManifestTest(unittest.TestCase):
             'proof_entry_provenance', 'proof_helper', 'elf_audit_test:checked',
         ])
         self.assertEqual([s.name for s in proof_cache.lanes[0].suites], [
-            'proof_program_cache', 'ghost_validation_modes', 'validation_state_local_laws',
+            'proof_program_cache', 'ghost_validation_modes', 'validation_state_local_laws', 'sync_loan_model',
             'parallel_passes_regression:checked', 'property_models:checked',
             'inproc_workers:checked', 'inproc_workers:fast',
             'os_linux_freestanding:checked', 'os_linux_freestanding:fast',
@@ -220,6 +220,14 @@ class ManifestTest(unittest.TestCase):
             oversized, [],
             f'Oversized corpus CASE (>2000 lines) skews 1-worker shards; move to a dedicated integration test: {oversized}',
         )
+
+    def test_sync_loan_model_command(self):
+        compiler = '/tmp/alternate compiler'
+        bucket, = runner.select(runner.manifest(compiler), None, ['sync_loan_model'])
+        self.assertEqual(bucket.name, 'integration-proof-cache')
+        suite, = [s for lane in bucket.lanes for s in lane.suites]
+        self.assertEqual(suite.argv, ['python3', 'tests/integration/sync_loan_model.py', compiler])
+        self.assertFalse(suite.expect_zero_line)
 
     def test_selection_uses_requested_compiler_in_runtime_bucket(self):
         compiler = '/tmp/alternate compiler'
