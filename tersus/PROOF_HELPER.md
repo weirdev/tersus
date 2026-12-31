@@ -19,17 +19,22 @@ the column to see all mapped statement boundaries and checks on that line.
 switch the source file. Location queries cover the entry body and source-authored
 functions and methods with retained source marks. The output keeps different frames,
 blocks, and checks separate: a statement boundary is before the statement;
-a check may come after some of the statement has already been lowered. From the
-Tersus checkout, `tersus proof explain examples/frame_facts.tersus --at 12:1`
-shows both for the `affirm` about an element left unchanged by `set`.
+a check may come after some of the statement has already been lowered.
 
-Start by looking for the fact the goal needs. The default output names the
-source obligation and gives a reason when it can establish one. If you change
-`c.set(2, 99)` to `c.set(0, 99)` in the frame-facts example, the explanation at
-line 12 points out that the write hits the same index as the read. It also
-shows the two known values (`99` and `10`). For a symbolic write index, it
-instead says what is missing: evidence that the write and read indices differ.
-An unknown index is not reported as a definite overwrite.
+Try it from `tersus/` on a copy of [frame_facts.tersus](examples/frame_facts.tersus):
+
+```sh
+cp examples/frame_facts.tersus work.tersus
+./tersus proof explain work.tersus --at 10:1
+```
+
+The `affirm` about element zero has both a boundary and a check. Now change
+`items.set(2, 99)` to `items.set(0, 99)` in `work.tersus` and run
+`./tersus proof explain work.tersus` without a location. The write overwrote
+`10` with `99`, so the assertion that element zero is unchanged is false.
+For a symbolic write index, the explanation instead names the missing fact:
+the read and write indices must differ. See [Writing Tersus](WRITING_TERSUS.md)
+for how to track the old value without cloning the list.
 
 Use `--json` to see the facts in the attempted slice, counts for the full
 stored context, and the limits of the search. A boundary reports the stored
@@ -67,7 +72,7 @@ checking a smaller `affirm` that connects the existing facts to the goal.
 
 Save this as `example.tersus`:
 
-```tersus
+```tersus test:check-pass
 x = 5;
 return x;
 ```
@@ -88,10 +93,11 @@ on another incoming path; the tool does not infer that it was unrelated.
 reached check for the inserted goal. A probe accepts a single ordinary proof
 condition, not a scoped implication, a block of code, or an `assume`.
 
-For an existing failed check, ask the tool to try a short chain:
+For a longer proof, replace the file and location below with the failed check
+reported by `explain`. Ask the tool to try a short chain:
 
 ```sh
-tersus proof suggest example.tersus --at 12:5 --budget deep --json
+tersus proof suggest chain.tersus --at 12:5 --budget deep --json
 ```
 
 Suggestions are deliberately limited. For a goal like `a0 < a20`, the tool

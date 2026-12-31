@@ -1,27 +1,26 @@
 # Tersus Examples
 
-Runnable programs showing what the language and standard library can do today. Each file carries `//` comments explaining what it shows; this page gives the overview.
+Start with [Writing Tersus programs and proofs](../WRITING_TERSUS.md). From `tersus/`, after [building the compiler](../README.md#build-and-tests):
 
-`stack test` loads every file in this directory (`testExamples` in `test/TestTersus.hs`), so the results below are checked. The compiler's own Tersus programs (the MIR tools and the emitter, the parser, the AST reader and their shared data package) are under `lib/`, beside the validator; `MIR.md` and `AST_DATA.md` describe them.
-
-Run one yourself from the `tersus/` directory:
-
-```
-stack run -- run examples/safe_access.tersus     # validates, builds natively (needs clang), runs, prints 38
-stack run -- eval examples/safe_access.tersus    # validates, evaluates the MIR with the interpreter, prints 38
-stack run -- check examples/rules.tersus         # validates only, prints OK
-stack run -- run examples/rejected/affirm.tersus # prints the validation error, exits 1
+```sh
+./tersus check examples/safe_access.tersus          # OK
+./tersus run examples/safe_access.tersus            # 38
+./tersus check examples/rejected/unmet_contract.tersus  # expected refusal
+./tersus proof explain examples/rejected/unmet_contract.tersus
+./tersus assumptions examples/rules.tersus          # names the trusted axiom
 ```
 
-Each program in the top-level directory passes validation, and its concrete evaluation gives the listed result. Each program in `rejected/` is one the validator refuses.
+For a first program, try [functions](functions.tersus) and [contracts](contracts.tersus). For loops, compare [building a new list](build_list.tersus) with [updating an existing one](update_list.tersus). To see why the second invariant matters, check [the version missing a fact about untouched elements](rejected/forall_invariant_gap.tersus).
+
+`./tersus test tests/corpus/examples.tests` runs the [byte-counted cases](../tests/FORMAT.md). These contain copies of the source, not live links to this directory. When changing an example, check the actual file and update its matching case, including the `SOURCE` byte count. Some programs have separate tests, such as the [max-flow certificate check](../tests/integration/check_max_flow_certificate.sh).
 
 ## Accepted programs
 
 | File | Shows | Result |
 | --- | --- | --- |
-| `basics.tersus` | Integer lists, `size`/`first`/`last`, arithmetic, and a nested block that updates an outer variable | returns `6` |
+| `basics.tersus` | Integer lists, `size`/`first`/`last`, arithmetic and block scope | returns `6` |
 | `testing.tersus` | [Runtime expectations](../TESTING.md) on borrowed values, text, floats and an option | succeeds silently |
-| `functions.tersus` | `fn` definitions, multiple arguments, and a function that calls `first`/`last` under an input contract | returns `21` |
+| `functions.tersus` | Widening before addition, borrowing a nonempty list and exporting exact results | returns `21` |
 | `closures.tersus` | Closures: captures copied, borrowed and moved (`move fn`), an updating closure through an `Fn(&mut self)` bound, types taken from the bound, a capture-only contract proved at creation, and a closure called directly | returns `21130122` |
 | `stored_callbacks.tersus` | Owned boxed callbacks made from a named function and a capturing closure, stored in a list and a field, and returned from a function | returns `29` |
 | `higher_order.tersus` | Higher-order library functions: `map`/`filter`/`fold`/`any`/`all`/`find`/`sortBy` over lists, the `mapArray`/`sortArrayBy`/`foldArray` array forms, and the `hashMap`/`hashSet` `ForEach`/`Fold`/`RetainIf` free functions with closures | returns `187971457` |
@@ -38,9 +37,9 @@ Each program in the top-level directory passes validation, and its concrete eval
 | `booleans.tersus` | `true`/`false` literals and relations such as `x < 6` producing booleans | returns `true` |
 | `proofs.tersus` | `affirm`, `define`, and the `eval`, `eqToGtZero`, and `eqToLtPlus1` rewrites | validates |
 | `rewrites.tersus` | The primitive `refl` and `evalAll` rewrites | validates |
-| `safe_access.tersus` | A function that only accepts non-empty lists, so `first` and `last` are provably safe | returns `38` |
-| `contracts.tersus` | Output contracts, and a proof variable (`s`) exported from a callee to its caller | returns `8` |
-| `rules.tersus` | User-defined `axiom` and `proof` rewrite rules | validates |
+| `safe_access.tersus` | A nonempty input makes both reads safe. The contract gives the exact difference in `I128` | returns `38` |
+| `contracts.tersus` | An overflow precondition for `add1` and a proof variable exported to the caller | returns `8` |
+| `rules.tersus` | A checked `proof` rule and a deliberately false `axiom`. Use `assumptions` to see the trust point | validates |
 | `language_ergonomics.tersus` | Expression lists, composable `if`/`match`, typed local shadowing and a single-variant `if let` | returns `17` |
 | `let_else.tersus` | Irrefutable `let` tuple/struct patterns and `let ... else` early-return matching | returns `42` |
 | `while_let.tersus` | Verified `while let` pattern loop with pre-condition invariant, `shrinks` measure, and nested destructuring | returns `18` |
@@ -52,69 +51,69 @@ Each program in the top-level directory passes validation, and its concrete eval
 | `str_patterns.tersus` | `Str<'a>` and owned `String` literal patterns (empty, UTF-8, long `.rodata` literals, `Box<String>` deref, `\|`, `if` guards, `const fn`, and validator-proved length/byte facts) | returns `182` |
 | `at_patterns.tersus` | `@` bindings (`name @ Pat`) across `match`, `let`, `let ... else`, `while let`, or-patterns, and read-only guards, with owned `Copy`-inner moves, `&T` views with `from` provenance, `&mut T` mutation, and validator-proved variant/field equalities | returns `106` |
 | `branching.tersus` | `if`/`else if`/`else`, and a guard that makes `first` safe for a list only known at runtime | returns `106` |
-| `arithmetic.tersus` | `*`, `/` (rounding down, with a non-zero divisor contract), operator precedence and negative literals | returns `6` |
+| `arithmetic.tersus` | Operator precedence, negative literals and floor division with a positive divisor | returns `6` |
 | `helper_functions.tersus` | Functions calling other functions, with each call checked against the callee's contract | returns `11` |
-| `call_forward.tersus` | A function calling a function defined after it | returns `42` |
+| `call_forward.tersus` | A caller uses the contract of a function defined later in the file | returns `42` |
 | `mutual_recursion.tersus` | Functions that call each other, each saying what shrinks | returns `2` |
-| `recursion.tersus` | A function calling itself, validated assuming its own output contract, including recursion over a list; each says what shrinks | returns `26` |
+| `recursion.tersus` | Recursive calls on a smaller measure, borrowing a list, and proving which element the caller gets back | returns `26` |
 | `termination.tersus` | How code says it ends: `shrinks` on loops and recursive functions (an integer counting down, or a tree losing a field), and `~` for code that is not shown to end, including a call in unreachable code | returns `23` |
-| `generic_lists.tersus` | Lists of `Bool` and of lists, built by a `for` loop over the elements, and a contract about a pushed row | returns `[[1, 2], [3, 4], [1, 2]]` |
+| `generic_lists.tersus` | A `List<Bool>` with an elementwise contract and an explicit clone when repeating a row | returns `[[1, 2], [3, 4], [1, 2]]` |
 | `structs.tersus` | A `struct` that says it is `Clone` and `Copy`, literals, field reads, `..base` updates with a contract proving the other fields are unchanged, and updating one element of a list of structs | returns `11` |
 | `enums.tersus` | An `enum` with variants, `match` as an expression, a contract that demands a variant, a recursive tree that holds its subtrees in a `Box`, and an enum of numbers that is `Copy` | returns `27` |
-| `arrays.tersus` | `Array<T, N>`, `N` elements held inline with the size in the type: `array(5, 0)` and `#[7, 8, 9]`, `get`/`set` as for lists, `set` in a loop that stores into the array, a function that takes two arrays and returns one (`dot`, `squares`), and a grid of arrays inside an array | returns `42` |
-| `borrowing.tersus` | A parameter written `&T`, which a function only reads: a call lends it and the caller keeps it; an array lent and a new one given back; a lent parameter given on to another and, as a `clone`, to one that is owned | returns `138` |
-| `array_owners.tersus` | An array of structs that own lists: `Array::filled(n, x)` puts a clone in each slot (the struct says `impl Clone`), `clone(get(a, i))` is a copy of an element, `set` frees the element it replaces, and a clone of the array shares nothing | returns `207` |
-| `generic_structs.tersus` | `struct Pair<T>`, `struct Holder<T>` (a `Box` of an array of the type, with a contract) and `struct Vec<T, n>`: a struct for each type and size, written `Pair<Int>`; a function with type parameters over any of them (`swap` takes the pair apart, so it needs no bound; `holder` copies its element with `Array::boxed`, so it is `T: Clone`); one native struct for each | returns `2224` |
+| `arrays.tersus` | A fixed-length dot product, a `forall` over squares and an in-place update through a borrowed row | returns `42` |
+| `borrowing.tersus` | Shared borrows, a `Copy` array and an explicit clone when both the old and new lists are needed | returns `138` |
+| `array_owners.tersus` | `Array::filled` clones an owning struct into each slot. Cloning an element or the entire array gives independent lists | returns `207` |
+| `generic_structs.tersus` | Moving fields in `swap`, filling a heap slice of `T: Clone`, and borrowing an element with `from h` | returns `2224` |
 | `spec_functions.tersus` | A contract that calls functions of the program (`width(r)`, `offset(r, return)`: checked against the input contract of the function and known by its promise), and `struct Interval` with an `invariant` that is proved where an Interval is made and assumed for every Interval a function is given | returns `25070` |
 | `text.tersus` | Text helpers of `lib/std/string/string.tersus` and the connectives: `String::fromInt(n)` (an Int as decimal text), `find(b, from)`, `slice(from, to)` and `startsWith(prefix)`, with `&&` guarding the slices (the validator knows the left test when it checks the right one) | writes `width` and `-120`, and returns `504` |
 | `format.tersus` | `String.format` and the `Format` trait of `lib/std/string/string.tersus`: `"{} is at {}".format(name, p)` with lent arguments of several types, `{{` and `}}`, a `{}` with no argument left (written as nothing) and an argument left over (not written), `impl Format for Point` written with `formatInto`, a pack forwarded into `format`, and `formatInto` appending to a buffer | writes five lines, and returns `16003` (the bytes written, times 100, plus `p.x`) |
 | `upper.tersus` | Input: `readByte()` (the next byte of the standard input, or `-1` at its end) and `String::read(limit)` / `String::readLine(limit)` (a String of up to `limit` bytes; a line without its new line); it writes its input in capitals, with a loop that proves `size(text)` stays the same | returns `0` with no input |
-| `hashmap.tersus` | A `HashMap<K, V>` from the standard library (`lib/std/map/map.tersus`, which a program has when it mentions `HashMap`): word counts with `String` keys and squares by their root with `Int` keys, inserted past the count where the buckets spread, read back with `lookup` and one removed | returns `218420` |
+| `hashmap.tersus` | Inserting and replacing word counts, removing an integer key and reading a fallback on a miss | returns `218420` |
 | `vec.tersus` | A growable list written in Tersus using the prelude's associated-type `Sequence` (`type Elem;`, `size`, `ghost fn atSpec`, `getRef`, `getMut`, `set`) and `Growable: Sequence` (`push`), with `struct Vec<T>` (`0 <= len <= data.len`, `data.len >= 1` invariant), `impl<T> Sequence for Vec<T>` (`type Elem = T;`, no `Clone` bound) and `impl<T: Clone> Growable for Vec<T>`, `new` and `pop` in `impl<T: Clone> Vec<T>`, and `fn total<S: Sequence<Elem = Int>>` working uniformly across `Vec`, `List`, and `Array` | returns `2476212381` |
 | `addresses.tersus` | Memory by hand, proved with no assumption: an address `Addr<T>` and the permission to it `Block<T>` (a ghost value used exactly once). `struct Buffer<T>` (the two together, with the equation as its invariant), `struct Vec<T>` on an address (`Addr::resize` when full, `pop` gives the element back as a tuple, `free` drops what is left with `Addr::dropRange`), a buffer of 6 slots split with `Block::split` between two calls of a function that fills the block it is given and joined again to be freed, and a linked list in one block whose links are slots (an arena, with one `affirm` part way that keeps what `free` needs within reach) | returns `112` |
 | `drops.tersus` | A user-defined drop: `struct Vec<T>` on an address with `impl<T> Drop for Vec<T>`, whose `drop` empties the slots with `Addr::dropRange` and frees the memory, so a `Vec` is freed where it goes out of scope and is not linear. `push` and `pop` take the `Vec` apart (`Vec { addr: p, ... } = self;`), which uses it up without its drop; a struct that holds a `Vec` and a list of `Vec`s drop theirs with them | returns `70` |
 | `arena.tersus` | Custom allocators, regions, and `with` blocks (`ALLOCATORS.md`): `Arena` (bump allocator with growth and `reset`), `Checked` (leak-checking allocator), `Fixed<64>` (zero-syscall inline stack allocator), `System` (erased to direct `Addr::alloc`/`resize`/`free`), region-polymorphic `Slab<T, a: Alloc>` and functions compiled once per allocator kind, and a recursive function opening a `with` block at each depth | returns `190` |
-| `list_methods.tersus` | The functions of a list as methods (`l.push(x)`, `l.pop()`, `l.size()`, `a.set(1, 20)` on an array), `pop` and its contract, and a loop that builds a list and says `size(squares) = i` | returns `508221` |
+| `list_methods.tersus` | Appending, reading and removing elements, then replacing an array element and a nested list with `set` | returns `508221` |
 | `type_parameters.tersus` | `fn head<T: Clone>(items: &List<T>) -> T`: a function for any type, which the arguments decide, bounded by `Clone` where it copies a value of the type (`clone`, `Array::filled(n, x)`); a type in a result, a `Box` and an array; two types; a type with a size; one native copy for each type | returns `2045` |
 | `variadic.tersus` | `fn total<..T: Measure>(args: &..T) -> Int`: a function of any number of arguments of any types that meet a bound, with `size(args)`, `get(args, i)`, loops over the pack, a `forall` contract over it, a branch on `size(args)` that a copy for no arguments drops, and recursion that forwards `slice(args, 1, size(args))` | returns `60815` |
-| `array_sizes.tersus` | `fn dot<n>(a: Array<Int, n>, b: Array<Int, n>)`: a function over arrays of any size, with the size a value in the body and the contracts, a size in the result (`ones`), two sizes (`cells<rows, columns>`), and a function that passes on its own size; one copy is compiled for each size it is called with | returns `42` |
+| `array_sizes.tersus` | `dot<n>` borrows two arrays of the same length. `ones` returns an array of that length, and `cells` multiplies the dimensions of a grid | returns `42` |
 | `sized_structs.tersus` | `struct Packet<n>`: a struct for each size, written `Packet<3>`; a field that uses the size or holds another struct of it; a function with sizes over any of them; a struct update with `..base` | returns `71` |
-| `box_array.tersus` | `BoxSlice<Int>`: a fixed-length heap slice carrying its length at runtime (`BoxSlice::filled(n, x)`, `BoxSlice::fromArray(a)`), exercising `size`, `get`, and `Sequence::set` (`BoxSlice<T>` implements associated-type `Sequence { type Elem = T; }` alongside `Array<T, N>` and `List<T>`) | returns `34` |
-| `array_data.tersus` | An array as a field of a struct, as the fields of the variants of an enum (each as wide as its fields) and as the elements of a list; a function that builds a struct around a new array | returns `45` |
-| `strings.tersus` | String literals (the library struct `String` of UTF-8 bytes, `lib/std/string/string.tersus`): `size` counts bytes (`"caf\u{e9}"` is 5), `concat` and `push`, `get` on a pushed `Byte` proved, a string equal to another, and `total`, a function over any `Sequence<Elem = Byte>`, taking one | returns `980` |
+| `box_array.tersus` | A heap slice with a runtime length. The input contract bounds the largest square stored by `set` | returns `34` |
+| `array_data.tersus` | Borrowing a struct or enum that contains an array and updating a list of arrays | returns `45` |
+| `strings.tersus` | UTF-8 byte indexing on a borrowed `Str`, extending an owned `String`, and a generic byte sum with a proved bound | returns `980` |
 | `traits.tersus` | A `trait` with contracts, `impl`s for an enum and a struct, `Self`, and the three ways to call a function of a type (`Shape::unit()`, `s.sides()` and `Measure::sides(s)`); an impl that asks for less and promises more than its trait | returns `55` |
 | `files.tersus` | Files with `std::fs`: `readToString(path, limit)` and `writeStr(path, s)`, each a `Result` with an `IoError`; copies `in.txt` to `out.txt` in capitals, writing nothing when `in.txt` cannot be read | returns the size of the copy, or `-1` when `in.txt` cannot be read (as in the tests, which run it in a directory without one) |
 | `args.tersus` | Arguments: `argCount()`, `argByte(i, j)` (or -1) and `String::arg(i, limit)`, with a loop over the arguments that ends because the count is not negative (`shrinks n - i`); writes each argument on a line and returns how many there are | returns `0` with no arguments (`tersus run args.tersus one two` writes `one` and `two`) |
-| `bytes.tersus` | The type `Byte` (a whole number from 0 to 255 that is a type of its own): `toByte(x)` (x has to be proved to be in range, here with a clamp function) and `toInt(b)`, a struct of Bytes (`Pixel`), a list of Bytes, and a function whose result is bounded (0 to 765) because every Byte is known to be from 0 to 255 | returns `275020` |
+| `bytes.tersus` | Widening `Byte` channels before adding them, and a clamp with a proof for each case | returns `275020` |
 | `hello.tersus` | Output: `writeByte(b)` (the `Byte` `b` written to the standard output, and `b` as its value; a number written out is a `Byte` where one is wanted), `print()` on a String (writes its bytes and gives how many), and a call that is made for what it does as a statement of its own; what is written comes first and the returned value after it | writes `Hello, café!`, `ok`, and returns `14` |
-| `linked_list.tersus` | A doubly linked list stored in an array of structs: inserting a node keeps every link a valid index and keeps `prev` and `next` in agreement, and following links is memory safe | returns `9` |
+| `linked_list.tersus` | A `wellLinked` predicate states the bounds and agreement of both links. Insertion preserves it even for a one-node ring | returns `9` |
 | `stable_marriage.tersus` | Gale-Shapley stable marriage using `pred`, `forall in..where`, and `=>` implications, with an output contract proving agreement and stability (no blocking pair) and termination via `shrinks` | returns `102` |
 | `max_flow.tersus` | Edmonds–Karp on a directed multigraph with CSR adjacency lists (`O(V + E)` build and `O(V + E)` residual BFS), an independently checked min-cut certificate, arbitrary-cut optimality (`boundForCut`), completeness (`validEndpoints(g) = true => maxFlow(g) is Option::Some`), and proved parametric `O(V * E)` augmentation and `O(V * E * (V + E))` / `O(V * E^2)` runtime step bounds with zero assumptions | prints `max flow = 2, min cut = 2` and the fixture verdict; returns `0` |
 | `types.tersus` | Parameter and return types, a `Bool`-returning function, and a list built element by element | returns `6` |
 | `linear.tersus` | Sums of variables, multiples and division by a constant as linear arithmetic: contracts like `a + b <= 10` and `2 * x <= y`, a loop with an inferred `s + i = n`, `bits` that halves (`shrinks n`, `n / 2`), and a binary search over a range whose `if` states neither the invariant nor the variant | returns `633` |
 | `packet_parser.tersus` | A showcase: a parser for `[version, length, payload, checksum]` buffers that takes any input and is proved never to read out of range, with a `checksum` proved to be from 0 to 255 (`% 256`), a `slice` of exactly the requested size, an `encode` whose size and length field are proved, and an enum for the four outcomes | returns `711` |
-| `for_loops.tersus` | `for i in lo..hi` and `for x in list` / `for i, x in list`: a sum over a list, an early `return`, a list built to a given size, and nested ranges, with no invariant or termination clause | returns `33` |
+| `for_loops.tersus` | Element and index loops, two modular checksums, early return, inferred length and nested ranges | returns `33` |
 | `finite_iterator.tersus` | Drain `countUp(4)`, chain lazy `FiniteIterator` adapters (`skip`, `filter`, `map`, `take`), and consume owned `List`s with `intoIter`, `chain`, and `collectList` using the ghost progress bound | returns `([0, 1, 2, 3], [20, 40, 60], [10, 20, 30, 40])` |
-| `loops.tersus` | A `while` loop with an invariant, with the counter arithmetic proved by the validator | returns `30` |
+| `loops.tersus` | A `while` loop with an invariant relating the counter to the running total | returns `30` |
 | `loop_return.tersus` | `return` inside a `while` body: a bounded search whose invariant must still hold on the paths that keep looping | returns `7` |
-| `parallel_sum.tersus` | Parallel iteration: `get` on two lists in one index loop that `push`es each pair's sum, with the equal input sizes, the result's size and each element (the sum of its pair, a `forall`) stated in the function's contract and the loop invariant | returns `[11, 22, 33]` |
-| `build_list.tersus` | Building a list with `push` in a `for` loop, with the result's size (worked out for the loop) and each element (twice the input's) stated in an output contract | returns `[2, 4, 6]` |
-| `update_list.tersus` | Updating a list: `set` replaces an element of a `clone` in a loop, with the size worked out by the validator, the bumped and untouched elements carried by the invariant (two `forall`s) and stated in the output contract | returns `[101, 102, 103]` |
-| `frame_facts.tersus` | What `push` and `set` leave alone: every other element is unchanged | returns `149` |
-| `forall_facts.tersus` | `forall` facts: assumed by an axiom, required by an input contract, passed on by an output contract, and proved directly | returns `5` |
-| `element_facts.tersus` | What `set` and `push` say about elements: the element just written, repeated in a function's output contract and used by its caller | returns `106` |
-| `early_return.tersus` | Guard clauses: `return` inside an `if` ends the function, and the rest is validated under the guard | returns `104` |
+| `parallel_sum.tersus` | A `sumsFit` predicate bounds each sum, rather than each operand. The output contract proves the length and every element | returns `[11, 22, 33]` |
+| `build_list.tersus` | `doublesFit` rules out overflow. A `forall` describes the doubled prefix as it grows | returns `[2, 4, 6]` |
+| `update_list.tersus` | Updating a clone in place. Two `forall` clauses track the updated prefix and the untouched suffix | returns `[101, 102, 103]` |
+| `frame_facts.tersus` | Using `define` snapshots to show which elements survive `push` and `set` | returns `149` |
+| `forall_facts.tersus` | Proving a `forall` from a literal, passing it through a contract, and using it at one index | returns `5` |
+| `element_facts.tersus` | Contracts export the value written by `set` and the new and preserved elements after `push` | returns `106` |
+| `early_return.tersus` | An early return leaves the remaining path with the facts it needs to read a nonempty list | returns `104` |
 
 ## A package: modules
 
 `modules/` is not a set of standalone programs: it is one package (its `package.tersus` marker), run from its entry file:
 
-```
-stack run tersus-exe -- eval examples/modules/app/main.tersus   # prints 64
-stack run tersus-exe -- check examples/modules/app/main.tersus  # prints OK
+```sh
+./tersus check examples/modules/app/main.tersus  # OK
+./tersus run examples/modules/app/main.tersus    # 64
 ```
 
-The files are declarations-only modules, except the entry file, which runs. `testExamples` checks the package through the module pipeline with that result; the other top-level examples are single files checked on their own.
+Run the entry file, not a declarations-only module. The compiler resolves imports relative to the package marker.
 
 | File | Shows |
 | --- | --- |
@@ -127,31 +126,31 @@ The files are declarations-only modules, except the entry file, which runs. `tes
 
 ### The safe-access pattern
 
-`first` and `last` require a non-empty list. A function can carry that requirement in its input contract:
+`first` and `last` require a nonempty list. The caller proves the length bound, and `spread` borrows the list. Widening the two elements before subtracting keeps even the difference between the smallest and largest `Int` representable.
 
-```tersus
-// spread only accepts non-empty lists, which makes first and last safe inside it.
-// The input contract is assumed in the body and checked at every call.
-fn spread(lst: List<Int>) -> Int [{
-    define s = size(lst);
-    rewrite eqToGtZero s;
-    affirm s > 0;
-}] [{
-    affirm s > 0;
-}] {
-    return last(lst) - first(lst);
+```tersus test:run-eq
+// stdout: 38
+// Nonempty is enough for both reads. The difference of two Int values can
+// exceed Int's range, so widen the endpoints before subtracting.
+fn spread(lst: &List<Int>) -> I128
+    [{ affirm size(lst) > 0; }]
+    [{ affirm size(lst) > 0; affirm return = I128::from(last(lst)) - I128::from(first(lst)); }]
+{
+    return I128::from(last(lst)) - I128::from(first(lst));
 };
 
 a = spread([4, 8, 15, 16, 23, 42]);
 b = spread([7]);
+affirm a = 38;
+affirm b = 0;
 return a + b;
 ```
 
-The contract is assumed while validating the body, which is what makes `first(lst)` and `last(lst)` legal. It is checked at every call site, so a call that cannot show `size(lst) > 0` never passes validation. That is what `rejected/unmet_contract.tersus` demonstrates.
+The result contract justifies the two assertions at the call sites. Compare [unmet_contract.tersus](rejected/unmet_contract.tersus): `spread([])` fails because an empty list doesn't meet the input contract.
 
 ## Rejected programs
 
-Each of these parses, but fails validation (a few also fail concrete evaluation). The expected error text is asserted in `testExamples`.
+These examples fail at different stages: parsing, type or ownership checking, or proof validation. The matching corpus cases check the stage and diagnostic. Use `./tersus check` for the original error and `./tersus proof explain` for a proof refusal.
 
 | File | Why it is rejected |
 | --- | --- |
@@ -161,7 +160,7 @@ Each of these parses, but fails validation (a few also fail concrete evaluation)
 | `rejected/missing_contract.tersus` | A function calls `first(lst)` without any contract, so nothing proves `lst` is non-empty |
 | `rejected/output_contract.tersus` | The output contract says `return = i` but the body returns `i + 1` |
 | `rejected/bad_proof_rule.tersus` | A `proof` rule whose body does not establish its declared output |
-| `rejected/axiom_input.tersus` | `rewrite eqToGtZero x` when `x = 0`: the axiom's input contract fails |
+| `rejected/axiom_input.tersus` | `rewrite eqToGtZero x` when `x = 0`: the rule's input contract fails |
 | `rejected/unknown_rule.tersus` | `rewrite madeUpRule x` with no such rule defined |
 | `rejected/unguarded_access.tersus` | The `if` guard says `size(lst) > 1`, which does not show the `size(lst) > 0` that `first` needs |
 | `rejected/branch_fact.tersus` | `affirm n < 6` after an `if n < 6`: the condition only holds inside its branch |
@@ -207,7 +206,7 @@ Each of these parses, but fails validation (a few also fail concrete evaluation)
 | `rejected/forall_invariant_gap.tersus` | A loop invariant that does not say the elements from `i` on are untouched, so it is not preserved |
 | `rejected/forall_unproven.tersus` | An input contract needs `forall j in 0..size(l)`, but only `0..2` is known |
 | `rejected/frame_changed_index.tersus` | Claims `set` left the element it wrote unchanged |
-| `rejected/set_out_of_range.tersus` | `set(a, 3, 0)` on a three-element list: `3 < size(a)` does not hold |
+| `rejected/set_out_of_range.tersus` | `a.set(3, 0)` on a three-element list: `3 < size(a)` does not hold |
 | `rejected/set_size.tersus` | An output contract claims `set` makes the list one longer |
 | `rejected/element_wrong.tersus` | An output contract claims `set` left the old element at the index it overwrote |
 | `rejected/invariant_entry.tersus` | A loop whose invariant does not hold before the first iteration |
@@ -234,10 +233,8 @@ Each of these parses, but fails validation (a few also fail concrete evaluation)
 
 ## Writing your own
 
-- Infix operators bind in three levels, tightest first: `*` and `/`, then `+` and `-`, then the relations, so `affirm y = x + 1` means `y = (x + 1)`. Each level associates left.
-- Validation knows what rewrites and contracts have told it, plus integer comparisons and adding or subtracting a known constant, for example `s > 0` from `s = 3`. It also understands sums of variables, `x * c` and `x / c` for a known `c` (linear arithmetic, see LANGUAGE.md), and folds `*` and `/` on known values.
-- A function body sees its arguments, the standard library, the functions defined at the top of the program and itself, so functions can call each other and recurse (see `helper_functions.tersus`, `recursion.tersus` and `mutual_recursion.tersus`).
-- A variable first assigned inside an `if` branch is local to that branch, so declare it before the `if` (`r = fallback;`) if you want it afterwards.
-- Lists can be read with `get`, extended with `push` and updated with `set`, which returns a new list (`a = set(a, i, x)`). `push` and `set` say which element they wrote (`element_facts.tersus`) and the frame rules say the others are unchanged (`frame_facts.tersus`), one index at a time. A `forall` states a fact about every index (`forall_facts.tersus`, `parallel_sum.tersus`), and with lists of structs it expresses the linked-list motivating case, whose link invariants are proved by `linked_list.tersus`.
-- `get` and `set` need `0 <= index < size(list)` proved at the call. Concrete lists and indexes are checked directly, and a symbolic index needs a contract or loop invariant that says so (`rewrite checkRel` establishes the fact for concrete arguments at the call).
-- Counters in list loops need no axioms (`parallel_sum.tersus`, `build_list.tersus`, `update_list.tersus`), and `affirm` and invariants see through equalities on their own, so a loop needs no `rewrite refl`.
+- Choose the [argument mode](../LANGUAGE.md#argument-passing) first. Use `&T` to read, `&mut T` to update, and `T` to take ownership. Use `define` for a proof snapshot, not a runtime clone.
+- For `get` and `set`, prove that the index is nonnegative and less than the length. `xs.push(x)` and `xs.set(i, x)` update `xs` in place and return `0`. The free functions take `&mut xs`. See [element facts](element_facts.tersus) and [what a write preserves](frame_facts.tersus).
+- Prefer ordinary checked arithmetic. Prove bounds on the result, widen before computing, or handle out-of-range inputs explicitly. Use wrapping operators when the algorithm needs modular arithmetic, as in the [packet checksum](packet_parser.tersus).
+- Start a loop invariant with the result you want, restricted to the prefix processed so far. [parallel_sum.tersus](parallel_sum.tersus) uses one `forall`. [linked_list.tersus](linked_list.tersus) groups six related facts in a `pred`.
+- Check a proposed fact with `affirm` before introducing a rewrite. For [proof diagnostics](../PROOF_HELPER.md), start at the first failed check. A runtime [expectation](../TESTING.md) cannot supply a missing proof.

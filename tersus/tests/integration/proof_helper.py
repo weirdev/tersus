@@ -128,10 +128,10 @@ class ProofHelperTest(unittest.TestCase):
 
     def test_explain_connects_a_failed_preservation_claim_to_the_write(self):
         example = (ROOT / "examples/frame_facts.tersus").read_text()
-        self.source.write_text(example.replace("c.set(2, 99)", "c.set(0, 99)", 1))
+        self.source.write_text(example.replace("items.set(2, 99)", "items.set(0, 99)", 1))
         result = self.explain("--budget", "deep")
         site = result["sites"][0]
-        assertion = "affirm get(c, 0) = get(b, 0);"
+        assertion = "affirm get(items, 0) = get(beforeSet, 0);"
         assertion_line = example.count("\n", 0, example.index(assertion)) + 1
         self.assertEqual(site["line"], assertion_line)
         hint = site["diagnostic"]["visit"]["explanation"]
@@ -146,8 +146,8 @@ class ProofHelperTest(unittest.TestCase):
 
     def test_abbreviated_output_does_not_attribute_unrelated_equalities_to_set(self):
         text = (ROOT / "examples/frame_facts.tersus").read_text()
-        text = text.replace("c.set(2, 99)", "c.set(0, 99)", 1).replace(
-            "affirm get(c, 0) = get(b, 0);", "affirm 99 = 10;", 1)
+        text = text.replace("items.set(2, 99)", "items.set(0, 99)", 1).replace(
+            "affirm get(items, 0) = get(beforeSet, 0);", "affirm 99 = 10;", 1)
         self.source.write_text(text)
         hint = self.explain()["sites"][0]["diagnostic"]["visit"]["explanation"]
         self.assertEqual(hint["kind"], "known_integers_differ")
