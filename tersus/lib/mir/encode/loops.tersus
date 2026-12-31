@@ -16,7 +16,7 @@ import data::ast::ast {
     AstValue
 };
 import data::codec::codec { Token };
-import data::intrinsics::intrinsics { AstPrim };
+import data::intrinsics::intrinsics { AstPrim, astPrimCastTarget };
 import data::meta::meta { FnKind };
 import data::validator::validator {
     ExecutionEnd,
@@ -52,6 +52,7 @@ import mir::encode::calls {
     isStoredValue,
     assumeReturnIntBounds,
     checkProofArgBounds,
+    checkProofArgBoundsStrict,
     markProofCallReturn,
     markStored,
     proofCallFnAdmitted,
@@ -64,7 +65,7 @@ import mir::encode::calls {
     resolveProofFnIndex
 };
 import mir::encode::checks { localTypeOf };
-import mir::encode::composites { TypedSteps, typeSteps };
+import mir::encode::composites { TypedSteps, typeIntKindBounded, typeSteps };
 import mir::encode::contracts {
     RuleState,
     appendSteps,
@@ -594,6 +595,21 @@ fn exprOperandExpr(penv: &ProgramEnv, env: &SplitEnv, expr: &AstExpression, extr
     if !sym.found { return unmodeledExpr(extra, state); };
     if sym.value is AstBuiltin::Primitive {
         pop = (sym.value as AstBuiltin::Primitive).op;
+        castDst = astPrimCastTarget(pop);
+        if castDst is Option::Some {
+            if size(&args) != 1 { return unmodeledExpr(extra, state); };
+            arg = exprOperand(penv, env, get(&args, 0), extra, state);
+            if !arg.ok { return arg; };
+            // Float-to-integer intrinsics share these tags but are not value-preserving.
+            src = resolveProofTypeHint(penv, &arg.state, &arg.value, arg.tyHint);
+            if typeIntKindBounded(&src) is Option::None { return unmodeledExpr(arg.extra, arg.state); };
+            dst = [word(intKindWireStr((castDst as Option::Some).value).toString())];
+            // Stored operands fit their source type, not necessarily the cast target.
+            bounds = checkProofArgBoundsStrict(penv, &dst, &arg.value, arg.steps, arg.state);
+            if !bounds.ok { return unmodeledExpr(arg.extra, bounds.state); };
+            hint = addProofHint(&mut bounds.state, dst);
+            return ExprResult { ok: true, extra: arg.extra, steps: bounds.steps, value: arg.value, tyHint: hint, state: bounds.state };
+        };
         if pop is AstPrim::Size && size(&args) = 1 {
             return exprApply1(penv, env, fnBuiltin(ValidatorBuiltin::Size), get(&args, 0), extra, state);
         };
@@ -621,7 +637,13 @@ fn exprOperandExpr(penv: &ProgramEnv, env: &SplitEnv, expr: &AstExpression, extr
             if !right.ok { return right; };
             stAlloc = right.state;
             local = freshLocalIn(&mut stAlloc);
-            dIt = recordBinaryArithTempType(penv, &mut stAlloc, local, &left.value, left.tyHint, &right.value, right.tyHint);
+            if penv.aux.monoByBase.size() = 0 {
+                // Casts still need the arithmetic source type when generic dispatch is absent.
+                lt = resolveProofTypeHint(penv, &stAlloc, &left.value, left.tyHint);
+                if typeIntKindBounded(&lt) is Option::Some { stAlloc.lits.tempLocalTypeIds.insert(local, 0); };
+            } else {
+                dIt = recordBinaryArithTempType(penv, &mut stAlloc, local, &left.value, left.tyHint, &right.value, right.tyHint);
+            };
             p4t4 = appendSteps(left.steps, &right.steps); p4t4.push(applyBuiltinStep(local, (opOpt as Option::Some).value, [left.value, right.value])); steps = p4t4;
             return okExpr(right.extra, steps, localRef(local), stAlloc);
         };
