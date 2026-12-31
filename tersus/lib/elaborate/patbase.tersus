@@ -218,25 +218,53 @@ fn classifySeqType(st: &St, rawT: Int) -> SeqShape ~ {
     return SeqShape { seqKind: 0, constLen: -1, elemTy: -1, ltTy: -1 };
 };
 
-fn resolveSeqSlotType(st: St, rawTy: Int) -> St ~ {
+struct SlotResolve {
+    pub st: St,
+    pub ty: Int,
+    pub peeledShared: Bool,
+    pub peeledMut: Bool,
+};
+
+// Slot enclosure mode: 0 = owned (direct or owned Deref indirection), 1 = shared (&T), 2 = mutable (&mut T).
+fn childSlotMode(parentMode: Int, peeledShared: Bool, peeledMut: Bool) -> Int [{}] [{}] {
+    if peeledShared { return 1; };
+    if peeledMut { return if parentMode = 1 { 1 } else { 2 }; };
+    return parentMode;
+};
+
+fn resolveSeqSlotType(st: St, rawTy: Int) -> SlotResolve ~ {
     t = rawTy;
-    peeledRef = false;
+    peeledShared = false;
+    peeledMut = false;
     rounds = 0;
     while rounds < 32 ~ {
         st = normalizeTy(st, t);
-        if st.status != 0 { return st; };
-        rk = kindOf(&st, st.ty);
-        if rk = TyKind::Ref || rk = TyKind::MutRef { peeledRef = true; };
-        t = unwrapVariantOwnerTy(&st, st.ty);
-        if classifySeqType(&st, t).seqKind != 0 { st.ty = t; st.ok = peeledRef; return st; };
+        if st.status != 0 { return SlotResolve { st: st, ty: -1, peeledShared: peeledShared, peeledMut: peeledMut }; };
+        cur = resolve(&st, st.ty);
+        peeling = true;
+        while peeling ~ {
+            rk = kindOf(&st, cur);
+            if rk = TyKind::Ref {
+                peeledShared = true;
+                peeledMut = false;
+                cur = resolve(&st, argAt(&st, cur, 0));
+            } else if rk = TyKind::MutRef {
+                if !peeledShared { peeledMut = true; };
+                cur = resolve(&st, argAt(&st, cur, 0));
+            } else {
+                peeling = false;
+            };
+        };
+        t = cur;
+        if classifySeqType(&st, t).seqKind != 0 { return SlotResolve { st: st, ty: t, peeledShared: peeledShared, peeledMut: peeledMut }; };
         st = derefTarget(st, t);
-        if st.status != 0 { return st; };
-        if !st.ok { st.ty = t; st.ok = peeledRef; return st; };
-        peeledRef = true;
+        if st.status != 0 { return SlotResolve { st: st, ty: -1, peeledShared: peeledShared, peeledMut: peeledMut }; };
+        if !st.ok { return SlotResolve { st: st, ty: t, peeledShared: peeledShared, peeledMut: peeledMut }; };
         t = st.ty;
         rounds = rounds +| 1;
     };
-    return typeErrorStr(st, "too many Deref steps in pattern");
+    st = typeErrorStr(st, "too many Deref steps in pattern");
+    return SlotResolve { st: st, ty: -1, peeledShared: peeledShared, peeledMut: peeledMut };
 };
 
 fn patHasOr(pool: &List<TPat>, id: Int) -> Bool ~ {
@@ -434,21 +462,35 @@ fn extractStrLitBytes(nodes: &List<AstNode>, valId: Int) -> Option<String> ~ {
 };
 
 // wantKind: 0 = Ctor (Named), 1 = Tuple, 2 = Bool, 3 = Int, 5 = Str/String.
-// Returns resolved type in `st.ty` and whether any `&`/`&mut`/`Deref` was peeled in `st.ok`.
-fn resolveSlotType(st: St, rawTy: Int, wantKind: Int, targetBase: &String) -> St ~ {
+// Returns resolved type and explicit peel flags distinguishing shared `&T` from `&mut T` / owned `Deref`.
+fn resolveSlotType(st: St, rawTy: Int, wantKind: Int, targetBase: &String) -> SlotResolve ~ {
     t = rawTy;
-    peeledRef = false;
+    peeledShared = false;
+    peeledMut = false;
     rounds = 0;
     while rounds < 32 ~ {
         st = normalizeTy(st, t);
-        if st.status != 0 { return st; };
-        rk = kindOf(&st, st.ty);
-        if rk = TyKind::Ref || rk = TyKind::MutRef { peeledRef = true; };
-        t = unwrapVariantOwnerTy(&st, st.ty);
+        if st.status != 0 { return SlotResolve { st: st, ty: -1, peeledShared: peeledShared, peeledMut: peeledMut }; };
+        cur = resolve(&st, st.ty);
+        peeling = true;
+        while peeling ~ {
+            rk = kindOf(&st, cur);
+            if rk = TyKind::Ref {
+                peeledShared = true;
+                peeledMut = false;
+                cur = resolve(&st, argAt(&st, cur, 0));
+            } else if rk = TyKind::MutRef {
+                if !peeledShared { peeledMut = true; };
+                cur = resolve(&st, argAt(&st, cur, 0));
+            } else {
+                peeling = false;
+            };
+        };
+        t = cur;
         ty = tyAt(&st, t);
         if ty.kind = TyKind::Variant {
             st = ctorInfo(st, &ty.name);
-            if st.status != 0 { return st; };
+            if st.status != 0 { return SlotResolve { st: st, ty: -1, peeledShared: peeledShared, peeledMut: peeledMut }; };
             if st.ctor.ownerTy >= 0 { t = st.ctor.ownerTy; }
             else {
                 st = namedTy(st, clone(st.ctor.owner), []);
@@ -456,19 +498,19 @@ fn resolveSlotType(st: St, rawTy: Int, wantKind: Int, targetBase: &String) -> St
             };
             ty = tyAt(&st, t);
         };
-        if wantKind = 1 && ty.kind = TyKind::Tuple { st.ty = t; st.ok = peeledRef; return st; };
-        if wantKind = 0 && ty.kind = TyKind::Named && (size(&targetBase.bytes) = 0 || ty.name = *targetBase) { st.ty = t; st.ok = peeledRef; return st; };
-        if wantKind = 2 && ty.kind = TyKind::Bool { st.ty = t; st.ok = peeledRef; return st; };
-        if wantKind = 3 && !(intKindOfTy(&ty) is Option::None) { st.ty = t; st.ok = peeledRef; return st; };
-        if wantKind = 5 && strSlotShape(&st, t).kind > 0 { st.ty = t; st.ok = peeledRef; return st; };
+        if wantKind = 1 && ty.kind = TyKind::Tuple { return SlotResolve { st: st, ty: t, peeledShared: peeledShared, peeledMut: peeledMut }; };
+        if wantKind = 0 && ty.kind = TyKind::Named && (size(&targetBase.bytes) = 0 || ty.name = *targetBase) { return SlotResolve { st: st, ty: t, peeledShared: peeledShared, peeledMut: peeledMut }; };
+        if wantKind = 2 && ty.kind = TyKind::Bool { return SlotResolve { st: st, ty: t, peeledShared: peeledShared, peeledMut: peeledMut }; };
+        if wantKind = 3 && !(intKindOfTy(&ty) is Option::None) { return SlotResolve { st: st, ty: t, peeledShared: peeledShared, peeledMut: peeledMut }; };
+        if wantKind = 5 && strSlotShape(&st, t).kind > 0 { return SlotResolve { st: st, ty: t, peeledShared: peeledShared, peeledMut: peeledMut }; };
         st = derefTarget(st, t);
-        if st.status != 0 { return st; };
-        if !st.ok { st.ty = t; st.ok = peeledRef; return st; };
-        peeledRef = true;
+        if st.status != 0 { return SlotResolve { st: st, ty: -1, peeledShared: peeledShared, peeledMut: peeledMut }; };
+        if !st.ok { return SlotResolve { st: st, ty: t, peeledShared: peeledShared, peeledMut: peeledMut }; };
         t = st.ty;
         rounds = rounds +| 1;
     };
-    return typeErrorStr(st, "too many Deref steps in pattern");
+    st = typeErrorStr(st, "too many Deref steps in pattern");
+    return SlotResolve { st: st, ty: -1, peeledShared: peeledShared, peeledMut: peeledMut };
 };
 
 fn fieldIndexOf(ctor: &CtorInfo, field: &String) -> Int ~ {
@@ -482,7 +524,7 @@ fn validatePatField(st: &mut St, cinfo: &CtorInfo, can: &String, fname: &String,
     fidx = fieldIndexOf(cinfo, fname);
     if !(*seenFields).insertBorrowed(fname) {
         (*st).curLine = line; (*st).curCol = col;
-        d = typeErrorIn(st, String::fromStr("a pattern repeats a field or binding"));
+        d = typeErrorIn(st, catStrS("a pattern repeats a field or binding: ", clone(*fname)));
         return -1;
     };
     if fidx < 0 || fidx >= size(&cinfo.types) {
@@ -505,9 +547,10 @@ fn bareVariantError(rawName: &String, base: &String) -> String ~ {
 
 fn checkBareVariantOnBind(st: St, rawTy: Int, rawName: &String, line: Int, col: Int) -> St ~ {
     empty = String::new();
-    st = resolveSlotType(st, rawTy, 0, &empty);
+    sr = resolveSlotType(st, rawTy, 0, &empty);
+    t = sr.ty;
+    st = sr.st;
     if st.status != 0 { return st; };
-    t = st.ty;
     if kindOf(&st, t) != TyKind::Named { return st; };
     st = ensureInstance(st, t);
     if st.status != 0 { return st; };
@@ -637,9 +680,10 @@ fn elaborateScalarIntPat(
     oldLine = st.curLine; oldCol = st.curCol;
     st.curLine = line; st.curCol = col;
     empty = String::new();
-    st = resolveSlotType(st, rawSlotTy, 3, &empty);
+    sr = resolveSlotType(st, rawSlotTy, 3, &empty);
+    t = sr.ty;
+    st = sr.st;
     if st.status != 0 { st.nid = -1; return st; };
-    t = st.ty;
     res = validateScalarIntPat(&st, t, slotGhost, inGhostFn, loText, hiText, isRange, isInclusive, hasExplicitKind, explicitKindTag);
     if !res.ok {
         st = if res.isInternal { fail(st, res.err) } else { typeError(st, res.err) };
@@ -687,10 +731,11 @@ fn elaborateScalarPat(st: St, pool: &mut List<TPat>, nd: &AstNode, rawSlotTy: In
     oldLine = st.curLine; oldCol = st.curCol;
     st.curLine = pb.line; st.curCol = pb.col;
     empty = String::new();
-    st = resolveSlotType(st, rawSlotTy, 2, &empty);
+    sr = resolveSlotType(st, rawSlotTy, 2, &empty);
+    t = sr.ty;
+    st = sr.st;
     id = -1;
     if st.status = 0 {
-        t = st.ty;
         hereGhost = slotGhost || isGhostTy(&st, t);
         if kindOf(&st, t) != TyKind::Bool {
             st = typeError(st, catStrS("cannot match Bool pattern against ", render(&st, t)));
@@ -722,7 +767,7 @@ fn isPatAtNamed(nodes: &List<AstNode>, patNode: Int, rawName: &String) -> Bool ~
     return false;
 };
 
-fn elaboratePat(st: St, pool: &mut List<TPat>, patId: Int, rawSlotTy: Int, slotGhost: Bool, slotShared: Bool, inGhostFn: Bool, seenBinders: &mut HashSet<String>) -> St ~ {
+fn elaboratePat(st: St, pool: &mut List<TPat>, patId: Int, rawSlotTy: Int, slotGhost: Bool, slotMode: Int, rootElemModes: &List<Int>, inGhostFn: Bool, seenBinders: &mut HashSet<String>) -> St ~ {
     nd = nodeIn(&st.nodes, patId);
     if nd is AstNode::PatWild {
         // Wildcard skips loading, deref, linearity, and ghostness on this slot.
@@ -737,9 +782,10 @@ fn elaboratePat(st: St, pool: &mut List<TPat>, patId: Int, rawSlotTy: Int, slotG
         rawName = stripLocalPrefix(&fullName);
         st = checkBareVariantOnBind(st, rawSlotTy, &rawName, pb.line, pb.col);
         if st.status != 0 { return st; };
-        if !(*seenBinders).insert(rawName) {
-            return typeErrorStr(st, "a pattern repeats a field or binding");
+        if (*seenBinders).contains(&rawName) {
+            return typeError(st, catStrS("a pattern repeats a field or binding: ", rawName));
         };
+        dIns = (*seenBinders).insert(rawName);
         resolvedTy = resolve(&st, rawSlotTy);
         g = slotGhost || isGhostTy(&st, resolvedTy);
         st.curLine = oldLine; st.curCol = oldCol;
@@ -749,17 +795,18 @@ fn elaboratePat(st: St, pool: &mut List<TPat>, patId: Int, rawSlotTy: Int, slotG
         return st;
     };
     if nd is AstNode::PatAt {
-        return elaborateAtPat(st, pool, &nd, rawSlotTy, slotGhost, slotShared, inGhostFn, seenBinders);
+        return elaborateAtPat(st, pool, &nd, rawSlotTy, slotGhost, slotMode, inGhostFn, seenBinders);
     };
     if nd is AstNode::PatTuple {
         pt = nd as AstNode::PatTuple;
         oldLine = st.curLine; oldCol = st.curCol;
         st.curLine = pt.line; st.curCol = pt.col;
         empty = String::new();
-        st = resolveSlotType(st, rawSlotTy, 1, &empty);
+        sr = resolveSlotType(st, rawSlotTy, 1, &empty);
+        t = sr.ty;
+        childMode = childSlotMode(slotMode, sr.peeledShared, sr.peeledMut);
+        st = sr.st;
         if st.status != 0 { return st; };
-        t = st.ty;
-        childShared = slotShared || st.ok;
         if kindOf(&st, t) != TyKind::Tuple {
             return typeError(st, catStrS("cannot match tuple pattern against ", render(&st, t)));
         };
@@ -770,12 +817,15 @@ fn elaboratePat(st: St, pool: &mut List<TPat>, patId: Int, rawSlotTy: Int, slotG
             return typeError(st, msg);
         };
         hereGhost = slotGhost || isGhostTy(&st, t);
+        let noModes: List<Int> = [];
+        useRootModes = size(rootElemModes) = size(&itemIds);
         let elems: List<Int> = List::withCapacity(size(&itemIds));
         for i in 0..size(&itemIds) {
             if i >= size(&elemTys) { return fail(st, String::fromStr("malformed tuple element types")); };
             ety = get(&elemTys, i);
             eg = hereGhost || isGhostTy(&st, ety);
-            st = elaboratePat(st, pool, get(&itemIds, i), ety, eg, childShared, inGhostFn, seenBinders);
+            em = if useRootModes { get(rootElemModes, i) } else { childMode };
+            st = elaboratePat(st, pool, get(&itemIds, i), ety, eg, em, &noModes, inGhostFn, seenBinders);
             if st.status != 0 { return st; };
             elems.push(st.nid);
         };
@@ -786,17 +836,17 @@ fn elaboratePat(st: St, pool: &mut List<TPat>, patId: Int, rawSlotTy: Int, slotG
         return st;
     };
     if nd is AstNode::PatCtor || nd is AstNode::FlatPattern {
-        return elaborateCtorPat(st, pool, patId, &nd, rawSlotTy, slotGhost, slotShared, inGhostFn, seenBinders);
+        return elaborateCtorPat(st, pool, patId, &nd, rawSlotTy, slotGhost, slotMode, inGhostFn, seenBinders);
     };
     if nd is AstNode::PatBool || nd is AstNode::PatInt || nd is AstNode::PatIntRange || nd is AstNode::PatIntRangeIncl || nd is AstNode::PatTypedInt || nd is AstNode::PatTypedIntRange {
         return elaborateScalarPat(st, pool, &nd, rawSlotTy, slotGhost, inGhostFn);
     };
     if nd is AstNode::PatOr {
         po = nd as AstNode::PatOr;
-        return elaborateOrPat(st, pool, po.items, po.line, po.col, rawSlotTy, slotGhost, slotShared, inGhostFn, seenBinders);
+        return elaborateOrPat(st, pool, po.items, po.line, po.col, rawSlotTy, slotGhost, slotMode, rootElemModes, inGhostFn, seenBinders);
     };
     if nd is AstNode::PatSeq {
-        return elaborateSeqPat(st, pool, &nd, rawSlotTy, slotGhost, slotShared, inGhostFn, seenBinders);
+        return elaborateSeqPat(st, pool, &nd, rawSlotTy, slotGhost, slotMode, inGhostFn, seenBinders);
     };
     if nd is AstNode::PatStr {
         return elaborateStrPat(st, pool, &nd, rawSlotTy, slotGhost, inGhostFn);
@@ -805,7 +855,7 @@ fn elaboratePat(st: St, pool: &mut List<TPat>, patId: Int, rawSlotTy: Int, slotG
 };
 
 fn elaborateAtPat(
-    st: St, pool: &mut List<TPat>, nd: &AstNode, rawSlotTy: Int, slotGhost: Bool, slotShared: Bool, inGhostFn: Bool, seenBinders: &mut HashSet<String>
+    st: St, pool: &mut List<TPat>, nd: &AstNode, rawSlotTy: Int, slotGhost: Bool, slotMode: Int, inGhostFn: Bool, seenBinders: &mut HashSet<String>
 ) -> St ~ {
     if !((*nd) is AstNode::PatAt) { return fail(st, String::fromStr("malformed pattern")); };
     pa = (*nd) as AstNode::PatAt;
@@ -816,22 +866,25 @@ fn elaborateAtPat(
     st = checkBareVariantOnBind(st, rawSlotTy, &rawName, pa.line, pa.col);
     if st.status != 0 { return st; };
     if !(*seenBinders).insert(clone(rawName)) {
-        return typeErrorStr(st, "a pattern repeats a field or binding");
+        return typeError(st, catStrS("a pattern repeats a field or binding: ", rawName));
     };
     resolvedTy = resolve(&st, rawSlotTy);
     g = slotGhost || isGhostTy(&st, resolvedTy);
-    st = elaboratePat(st, pool, pa.pattern, rawSlotTy, slotGhost, slotShared, inGhostFn, seenBinders);
+    let noModes: List<Int> = [];
+    st = elaboratePat(st, pool, pa.pattern, rawSlotTy, slotGhost, slotMode, &noModes, inGhostFn, seenBinders);
     if st.status != 0 { return st; };
     innerId = st.nid;
     // Unified fail-closed ownership/borrowing rule: owned non-Copy and `&mut T` slots
+    // (including nested `@` under `&mut T` or owned `Box`/`Rc`/`Arc` deref)
     // require all inner binders to be Copy (emitted strictly before binding `name`).
     let innerIds: List<Int> = [];
     dIB = collectPatBinderIds(pool, innerId, &mut innerIds);
     if size(&innerIds) > 0 {
         rk = kindOf(&st, resolvedTy);
-        isMutRef = rk = TyKind::MutRef;
-        isShared = rk = TyKind::Ref || (slotShared && !isMutRef);
-        if isMutRef {
+        isDirectMutRef = rk = TyKind::MutRef;
+        isMut = isDirectMutRef || (slotMode = 2 && rk != TyKind::Ref);
+        isShared = rk = TyKind::Ref || (slotMode = 1 && !isDirectMutRef);
+        if isMut {
             for ibi in 0..size(&innerIds) {
                 ib = patBinderInfo(pool, get(&innerIds, ibi));
                 if ib.ok {
@@ -841,7 +894,11 @@ fn elaborateAtPat(
                     if !st.ok || kindOf(&st, ibTy) = TyKind::MutRef {
                         st.curLine = ib.line; st.curCol = ib.col;
                         ibRaw = stripLocalPrefix(&ib.name);
-                        msg = cat3S(catStrings(catSStr(catStrS("cannot bind '&mut' value '", rawName), "' alongside non-Copy inner binding '"), ibRaw), "' (mutable borrow aliasing); match '&...' or wildcard '", catSStr(ibRaw, "'"));
+                        msg = if isDirectMutRef {
+                            cat3S(catStrings(catSStr(catStrS("cannot bind '&mut' value '", rawName), "' alongside non-Copy inner binding '"), ibRaw), "' (mutable borrow aliasing); match '&...' or wildcard '", catSStr(ibRaw, "'"))
+                        } else {
+                            cat3S(catStrings(catSStr(catStrS("cannot bind '", rawName), "' under '&mut' alongside non-Copy inner binding '"), ibRaw), "' (mutable borrow aliasing); match '&...' or wildcard '", catSStr(ibRaw, "'"))
+                        };
                         return typeError(st, msg);
                     };
                 };
@@ -882,9 +939,10 @@ fn elaborateStrPat(
     oldLine = st.curLine; oldCol = st.curCol;
     st.curLine = ps.line; st.curCol = ps.col;
     empty = String::new();
-    st = resolveSlotType(st, rawSlotTy, 5, &empty);
+    sr = resolveSlotType(st, rawSlotTy, 5, &empty);
+    t = sr.ty;
+    st = sr.st;
     if st.status != 0 { return st; };
-    t = st.ty;
     info = strSlotShape(&st, t);
     if info.kind = 0 {
         return typeError(st, catStrS("cannot match string pattern against ", render(&st, t)));
@@ -913,10 +971,11 @@ fn elaborateStrPat(
 };
 
 fn elaborateSeqPatList(
-    st: St, pool: &mut List<TPat>, ids: &List<Int>, elemTy: Int, eg: Bool, childShared: Bool, inGhostFn: Bool, seenBinders: &mut HashSet<String>, out: &mut List<Int>
+    st: St, pool: &mut List<TPat>, ids: &List<Int>, elemTy: Int, eg: Bool, childMode: Int, inGhostFn: Bool, seenBinders: &mut HashSet<String>, out: &mut List<Int>
 ) -> St ~ {
+    let noModes: List<Int> = [];
     for i in 0..size(ids) {
-        st = elaboratePat(st, pool, get(ids, i), elemTy, eg, childShared, inGhostFn, seenBinders);
+        st = elaboratePat(st, pool, get(ids, i), elemTy, eg, childMode, &noModes, inGhostFn, seenBinders);
         if st.status != 0 { return st; };
         (*out).push(st.nid);
     };
@@ -924,16 +983,17 @@ fn elaborateSeqPatList(
 };
 
 fn elaborateSeqPat(
-    st: St, pool: &mut List<TPat>, nd: &AstNode, rawSlotTy: Int, slotGhost: Bool, slotShared: Bool, inGhostFn: Bool, seenBinders: &mut HashSet<String>
+    st: St, pool: &mut List<TPat>, nd: &AstNode, rawSlotTy: Int, slotGhost: Bool, slotMode: Int, inGhostFn: Bool, seenBinders: &mut HashSet<String>
 ) -> St ~ {
     if !((*nd) is AstNode::PatSeq) { return fail(st, String::fromStr("malformed pattern")); };
     ps = (*nd) as AstNode::PatSeq;
     oldLine = st.curLine; oldCol = st.curCol;
     st.curLine = ps.line; st.curCol = ps.col;
-    st = resolveSeqSlotType(st, rawSlotTy);
+    sr = resolveSeqSlotType(st, rawSlotTy);
+    t = sr.ty;
+    childMode = childSlotMode(slotMode, sr.peeledShared, sr.peeledMut);
+    st = sr.st;
     if st.status != 0 { return st; };
-    t = st.ty;
-    childShared = slotShared || st.ok;
     ss = classifySeqType(&st, t);
     preIds = patItems(&st.nodes, ps.prefix);
     sufIds = patItems(&st.nodes, ps.suffix);
@@ -988,20 +1048,22 @@ fn elaborateSeqPat(
         restTy = st.ty;
     };
     eg = hereGhost || isGhostTy(&st, elemSlotTy);
-    elemShared = childShared || !elemIsCopy || ss.seqKind = 2;
+    elemMode = if !elemIsCopy || ss.seqKind = 2 { 1 } else { childMode };
     let prefix: List<Int> = List::withCapacity(size(&preIds));
-    st = elaborateSeqPatList(st, pool, &preIds, elemSlotTy, eg, elemShared, inGhostFn, seenBinders, &mut prefix);
+    st = elaborateSeqPatList(st, pool, &preIds, elemSlotTy, eg, elemMode, inGhostFn, seenBinders, &mut prefix);
     if st.status != 0 { return st; };
     restBindId = -1;
     if hasRestBind {
-        if !(*seenBinders).insert(stripLocalPrefix(&restName)) {
-            return typeErrorStr(st, "a pattern repeats a field or binding");
+        rawRest = stripLocalPrefix(&restName);
+        if (*seenBinders).contains(&rawRest) {
+            return typeError(st, catStrS("a pattern repeats a field or binding: ", rawRest));
         };
+        dIns = (*seenBinders).insert(rawRest);
         restBindId = size(pool);
         (*pool).push(TPat::Bind { name: restName, nameNode: restNameNode, ty: restTy, isGhost: hereGhost, line: ps.line, col: ps.col });
     };
     let suffix: List<Int> = List::withCapacity(size(&sufIds));
-    st = elaborateSeqPatList(st, pool, &sufIds, elemSlotTy, eg, elemShared, inGhostFn, seenBinders, &mut suffix);
+    st = elaborateSeqPatList(st, pool, &sufIds, elemSlotTy, eg, elemMode, inGhostFn, seenBinders, &mut suffix);
     if st.status != 0 { return st; };
     st.curLine = oldLine; st.curCol = oldCol;
     idx = size(pool);
@@ -1014,7 +1076,7 @@ fn elaborateSeqPat(
     return st;
 };
 
-fn elaborateCtorPat(st: St, pool: &mut List<TPat>, patId: Int, nd: &AstNode, rawSlotTy: Int, slotGhost: Bool, slotShared: Bool, inGhostFn: Bool, seenBinders: &mut HashSet<String>) -> St ~ {
+fn elaborateCtorPat(st: St, pool: &mut List<TPat>, patId: Int, nd: &AstNode, rawSlotTy: Int, slotGhost: Bool, slotMode: Int, inGhostFn: Bool, seenBinders: &mut HashSet<String>) -> St ~ {
     isFlat = false; ctorNode = -1; fieldsNode = -1; line = 0; col = 0;
     if *nd is AstNode::FlatPattern {
         fp = (*nd) as AstNode::FlatPattern;
@@ -1029,14 +1091,18 @@ fn elaborateCtorPat(st: St, pool: &mut List<TPat>, patId: Int, nd: &AstNode, raw
     parts = splitVariantName(&spelling);
     ownerGuess = if size(&parts) = 2 { firstText(&parts) } else { clone(spelling) };
     targetBase = baseNameOf(&ownerGuess).toString();
-    st = resolveSlotType(st, rawSlotTy, 0, &targetBase);
-    if st.status = 0 && kindOf(&st, st.ty) != TyKind::Named {
+    sr = resolveSlotType(st, rawSlotTy, 0, &targetBase);
+    t = sr.ty;
+    childMode = childSlotMode(slotMode, sr.peeledShared, sr.peeledMut);
+    st = sr.st;
+    if st.status = 0 && kindOf(&st, t) != TyKind::Named {
         empty = String::new();
-        st = resolveSlotType(st, rawSlotTy, 0, &empty);
+        sr2 = resolveSlotType(st, rawSlotTy, 0, &empty);
+        t = sr2.ty;
+        childMode = childSlotMode(slotMode, sr2.peeledShared, sr2.peeledMut);
+        st = sr2.st;
     };
     if st.status != 0 { return st; };
-    t = st.ty;
-    childShared = slotShared || st.ok;
     if kindOf(&st, t) != TyKind::Named {
         return typeError(st, catStrS("cannot match a pattern against ", render(&st, t)));
     };
@@ -1092,10 +1158,11 @@ fn elaborateCtorPat(st: St, pool: &mut List<TPat>, patId: Int, nd: &AstNode, raw
                     if st.status = 0 && fidx >= 0 && fidx < size(&cinfo.types) {
                         fullBinder = nameText(&st.nodes, b.binder);
                         rawBinder = stripLocalPrefix(&fullBinder);
-                        if !(*seenBinders).insert(rawBinder) {
+                        if (*seenBinders).contains(&rawBinder) {
                             st.curLine = b.line; st.curCol = b.col;
-                            d = typeErrorIn(&mut st, String::fromStr("a pattern repeats a field or binding"));
+                            d = typeErrorIn(&mut st, catStrS("a pattern repeats a field or binding: ", rawBinder));
                         } else {
+                            dIns = (*seenBinders).insert(rawBinder);
                             fty = get(&cinfo.types, fidx);
                             fg = hereGhost || isGhostTy(&st, fty);
                             bidx = size(pool);
@@ -1118,7 +1185,8 @@ fn elaborateCtorPat(st: St, pool: &mut List<TPat>, patId: Int, nd: &AstNode, raw
                     if st.status = 0 && fidx >= 0 && fidx < size(&cinfo.types) {
                         fty = get(&cinfo.types, fidx);
                         fg = hereGhost || isGhostTy(&st, fty);
-                        st = elaboratePat(st, pool, f.pattern, fty, fg, childShared, inGhostFn, seenBinders);
+                        let noModes: List<Int> = [];
+                        st = elaboratePat(st, pool, f.pattern, fty, fg, childMode, &noModes, inGhostFn, seenBinders);
                         if st.status = 0 && fidx < size(&fieldPats) { fieldPats.set(fidx, st.nid); };
                     };
                 };
@@ -1143,7 +1211,7 @@ fn orPatErr(st: &mut St, line: Int, col: Int, pre: Str<'static>, name: String, s
     return typeErrorIn(st, catSStr(catStrS(pre, name), suf));
 };
 
-fn elaborateOrPat(st: St, pool: &mut List<TPat>, poItems: Int, poLine: Int, poCol: Int, rawSlotTy: Int, slotGhost: Bool, slotShared: Bool, inGhostFn: Bool, seenBinders: &mut HashSet<String>) -> St ~ {
+fn elaborateOrPat(st: St, pool: &mut List<TPat>, poItems: Int, poLine: Int, poCol: Int, rawSlotTy: Int, slotGhost: Bool, slotMode: Int, rootElemModes: &List<Int>, inGhostFn: Bool, seenBinders: &mut HashSet<String>) -> St ~ {
     oldLine = st.curLine; oldCol = st.curCol;
     st.curLine = poLine; st.curCol = poCol;
     altNodes = patItems(&st.nodes, poItems);
@@ -1154,7 +1222,7 @@ fn elaborateOrPat(st: St, pool: &mut List<TPat>, poItems: Int, poLine: Int, poCo
     for ai in 0..size(&altNodes) {
         if st.status = 0 {
             altSeen = clone(outerSeen);
-            st = elaboratePat(st, pool, get(&altNodes, ai), rawSlotTy, slotGhost, slotShared, inGhostFn, &mut altSeen);
+            st = elaboratePat(st, pool, get(&altNodes, ai), rawSlotTy, slotGhost, slotMode, rootElemModes, inGhostFn, &mut altSeen);
             if st.status = 0 {
                 aid = st.nid;
                 altIds.push(aid);
