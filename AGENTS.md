@@ -8,6 +8,15 @@ unless the task explicitly requires it. Update affected library code, examples,
 tests, documentation, and bootstrap artifacts as appropriate, and explain the
 resulting behavior and migration when a change is user-visible.
 
+## Writing Tersus programs and proofs
+
+Read [Writing Tersus](tersus/WRITING_TERSUS.md) first. For syntax, check [the language reference](tersus/LANGUAGE.md) and a working `.tersus` example on this branch. Run commands from `tersus/`.
+
+- State what callers need in the output contract. Keep the intended inputs, guarantees, termination and arithmetic semantics intact. Don't make a proof pass by dropping an assertion, adding an assumption or axiom, narrowing inputs, switching to wrapping arithmetic, or adding `~`. If the claim is false, show a failing input.
+- Start with `./tersus check <entry>`. For the first failed obligation, use `./tersus proof explain <entry>`. Check what changed at the last call, write, branch or loop. Use a local `affirm` to connect known facts, or correct the contract or invariant that should carry them. See [proof diagnostics](tersus/PROOF_HELPER.md).
+- Recheck the full entry at the ordinary budget. Compare `./tersus assumptions <entry>` before and after. A deep result, one observed visit and a clean assumptions list do not replace validation.
+- Run `./tersus test <file>` on files with test declarations. `check` skips test bodies. Pair a meaningful `proof test` with a `reject test` for the wrong result or missing precondition when practical. For standalone guide examples, use [executable Markdown fences](tersus/compiler/fixtures/README.md#markdown) and run `./tersus test <guide.md>`.
+
 ## No Implicit Clones Invariant
 Every clone of a non-`Copy` value in Tersus must be explicit (`clone(x)`, `x.clone()`, `..clone(base)`, `Array::filled`, `BoxSlice::filled`, or stdlib cloning methods).
 - Never insert compiler-synthesized `Rvalue::Copy` fallbacks in `lib/mir/ownership/`, `lib/elaborate/`, `lib/mir/copies/`, or `lib/mir/pack/`. Reaching the fallback paths in `ownership/rewrite.tersus` is a hard error.
@@ -41,7 +50,7 @@ Tersus is self-hosted in Tersus under `tersus/`. There is no Haskell implementat
   - `entry_fast.ll`: single-source freestanding Linux x86-64 `_start` entry shim (`@tersus_entry_checked_flag = weak dso_local global i64 0`, overridden at link time by a 1-line strong flag object for `--freestanding-checked`).
   - `build.sh`: cold-builds the freestanding static `tersus` executable from verified `tersus.ll` + `runtime.ll` + `entry_fast.ll` using only `clang`.
 - `tersus/tools/test/`: freestanding parallel test supervisor (`tools/testrun.tersus` and `tools/test/`) used by `tersus test` for `-j`, timeouts, replay, structured reports, weighted sharding, and integration bridging.
-- `tersus/examples/`: example Tersus programs checked by `tests/corpus/examples.tests`.
+- `tersus/examples/`: example programs. When editing a program with an embedded `SOURCE` in `tests/corpus/examples.tests`, keep the copy and its byte count in sync. Test the source as well as the corpus case.
 - `tersus/tests/`:
   - `tests/corpus/*.tests`: 131 byte-counted declarative test suites (format in `tests/FORMAT.md`).
   - `tests/unit/*.tersus`: native `test`, `proof test`, and `reject test` unit suites run by `./tersus test --unit` (see `LANGUAGE.md#tests-in-source-files`).
@@ -125,4 +134,6 @@ See `tersus/PERFORMANCE.md` for full details and profiling workflows. When chang
 - **Recertification discipline (Stage A vs. Stage B rebases)**: At initial certification (Stage A), verify bootstrap fixpoint (`T1 == T2`, or re-pin `T2` and check `T2 == T3` if `T1 != T2`; `R1 == R2` when `lib/std/sys/runtime.tersus` changes), `validate-self`, integration suites, 16-shard corpus, and `perf_guard.py`. On `master` / speculative rebases (Stage B), whenever compiler/stdlib (`compiler/`, `lib/{elaborate,mir,data,parser,std}/`) changed and `T1` differs from base, build `T1` and verify `T1 == T2` (re-pinning `T2` and checking `T2 == T3` if `T1 != T2`); single-stage warm `T1` is only for `lib/validation/`, `tests/`, docs, or CI. Always run every corpus/integration file added or modified on `master` since the previous base (`git diff --name-only <old_base>..<master> -- ':(top)tersus/tests/corpus/' ':(top)tersus/tests/integration/'`), PR-touched tests, conflict smoke tests, and `perf_guard.py lint --base <master> --strict-base` + `check-alloc` (when touching `compiler/` or `lib/`).
 
 ## Documentation Guidelines
-Keep `tersus/LANGUAGE.md`, `tersus/examples/README.md`, `tersus/README.md`, `tersus/REPLACING_HASKELL.md`, `tersus/PERFORMANCE.md`, and the design documents (`MIR.md`, `DATA_MODEL.md`, `POINTERS.md`, `DROPS.md`, `REFERENCES.md`, `ALLOCATORS.md`, `CONCURRENCY_PROOFS.md`, `ASYNC.md`, `STEP31.md`) in sync with implementation changes.
+Update the relevant runnable examples when syntax, APIs or proof behavior changes. Mark intentional refusals with their stage and diagnostic, and label fragments that need surrounding code. Run `./tersus test WRITING_TERSUS.md LANGUAGE.md PROOF_HELPER.md TESTING.md examples/README.md` from `tersus/`.
+
+Keep `tersus/WRITING_TERSUS.md`, `tersus/PROOF_HELPER.md`, `tersus/LANGUAGE.md`, `tersus/examples/README.md`, `tersus/README.md`, `tersus/REPLACING_HASKELL.md`, `tersus/PERFORMANCE.md`, and the design documents (`MIR.md`, `DATA_MODEL.md`, `POINTERS.md`, `DROPS.md`, `REFERENCES.md`, `ALLOCATORS.md`, `CONCURRENCY_PROOFS.md`, `ASYNC.md`, `STEP31.md`) in sync with implementation changes.
