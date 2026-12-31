@@ -37,12 +37,15 @@ import elaborate::lower::lowerstate {
     LBlock,
     LDecl,
     LFn,
+    LoopRec,
     LowSt,
     Stmt,
     Term,
     hasInt,
+    hasText,
     intAt,
     ltyRef,
+    lwBaseName,
     lwCat,
     lwCat3,
     lwKind,
@@ -1614,6 +1617,455 @@ struct CoroMaybeScan {
     pub msg: String,
     pub maybeLocals: List<Int>,
 };
+fn coroFindText(xs: &List<String>, needle: &String) -> Int ~ {
+    for i in 0..size(xs) {
+        if get(xs, i) = *needle { return i; };
+    };
+    return 0 - 1;
+};
+fn coroIsCopyParamTy(ls: &LowSt, fnName: &String, ty: Int) -> Bool ~ {
+    if lwKind(ls, ty) != TyKind::Param { return false; };
+    bIdx = ls.bounded.lookupIndex(fnName);
+    if bIdx < 0 { return false; };
+    xr = ltyRef(ls, ty);
+    if !(xr is Option::Some) { return false; };
+    return hasText(&(*ls.bounded.valueRefAt(bIdx)).copyParams, &(*(xr as Option::Some).value).name);
+};
+fn coroTyIsCopyGo(ls: &LowSt, fnName: &String, ty: Int, seen: &mut List<Int>) -> Bool writes(seen) ~ {
+    k = lwKind(ls, ty);
+    if k = TyKind::Int || k = TyKind::Byte || k = TyKind::Bool || k = TyKind::Word || k = TyKind::Float || k = TyKind::Addr || k = TyKind::Ref || k = TyKind::MutRef { return true; };
+    if k = TyKind::Param { return coroIsCopyParamTy(ls, fnName, ty); };
+    if k = TyKind::Named {
+        nm = typeNameOf(ls, ty);
+        base = lwBaseName(&nm);
+        return HashSet::contains(&ls.copies, &nm) || HashSet::contains(&ls.copies, &base);
+    };
+    if k = TyKind::Tuple || k = TyKind::Array {
+        for si in 0..size(*seen) {
+            if get(*seen, si) = ty { return false; };
+        };
+        xr = ltyRef(ls, ty);
+        if !(xr is Option::Some) { return false; };
+        (*seen).push(ty);
+        args = &(*(xr as Option::Some).value).args;
+        ok = true;
+        for ai in 0..size(args) {
+            if ok && !coroTyIsCopyGo(ls, fnName, get(args, ai), seen) { ok = false; };
+        };
+        if size(*seen) > 0 { dPopC = (*seen).pop(); };
+        return ok;
+    };
+    return false;
+};
+fn coroTyIsCopy(ls: &LowSt, fnName: &String, ty: Int) -> Bool ~ {
+    k = lwKind(ls, ty);
+    if k = TyKind::Int || k = TyKind::Byte || k = TyKind::Bool || k = TyKind::Word || k = TyKind::Float || k = TyKind::Addr || k = TyKind::Ref || k = TyKind::MutRef { return true; };
+    if k = TyKind::Param { return coroIsCopyParamTy(ls, fnName, ty); };
+    if k = TyKind::Named {
+        nm = typeNameOf(ls, ty);
+        base = lwBaseName(&nm);
+        return HashSet::contains(&ls.copies, &nm) || HashSet::contains(&ls.copies, &base);
+    };
+    if k = TyKind::Tuple || k = TyKind::Array {
+        let seen: List<Int> = [];
+        return coroTyIsCopyGo(ls, fnName, ty, &mut seen);
+    };
+    return false;
+};
+fn coroDirectCustomDrop(ls: &LowSt, ty: Int) -> Bool ~ {
+    if lwKind(ls, ty) != TyKind::Named { return false; };
+    nm = typeNameOf(ls, ty);
+    base = lwBaseName(&nm);
+    return HashSet::contains(&ls.drops, &nm) || HashSet::contains(&ls.drops, &base);
+};
+fn coroPushTermSuccs(t: &Term, out: &mut List<Int>) -> Int writes(out) ~ {
+    if (*t).k = 0 || (*t).k = 2 || (*t).k = 5 { (*out).push((*t).x); }
+    else if (*t).k = 1 { (*out).push((*t).x); (*out).push((*t).y); };
+    return 0;
+};
+fn coroAddPred(preds: &mut List<List<Int>>, target: Int, src: Int) -> Int writes(preds) ~ {
+    if target >= 0 && target < size(preds) {
+        ps = clone(get(*preds, target));
+        ps = pushUniqueInt(ps, src);
+        (*preds).set(target, ps);
+    };
+    return 0;
+};
+fn coroReachableFrom(f: &LFn, start: Int) -> List<Int> ~ {
+    numBlocks = size(&(*f).blocks);
+    let seen: HashSet<Int> = HashSet::new();
+    let work: List<Int> = [];
+    if start >= 0 && start < numBlocks {
+        seen.insert(start);
+        work.push(start);
+    };
+    wi = 0;
+    while wi < size(&work) [{ affirm wi >= 0; }] ~ {
+        ub = get(&work, wi);
+        wi = wi + 1;
+        if ub >= 0 && ub < size(&(*f).blocks) && get((*f).blocks, ub).present {
+            let succs: List<Int> = [];
+            dSc = coroPushTermSuccs(&get((*f).blocks, ub).term, &mut succs);
+            for nxt in &succs {
+                if nxt >= 0 && nxt < numBlocks && !HashSet::contains(&seen, &nxt) {
+                    seen.insert(nxt);
+                    work.push(nxt);
+                };
+            };
+        };
+    };
+    return work;
+};
+fn coroOtherFieldUsedOutside(ls: &LowSt, f: &LFn, reach: &List<Int>, v: Int, postFields: &List<String>) -> Bool ~ {
+    numBlocks = size(&(*f).blocks);
+    for bb in 0..numBlocks {
+        if bb < size(&(*f).blocks) && !hasInt(reach, bb) {
+            bblk = &get((*f).blocks, bb);
+            if (*bblk).present {
+                for si in 0..size(&(*bblk).stmts) {
+                    if si < size(&(*bblk).stmts) {
+                        sid = get(&(*bblk).stmts, si);
+                        if sid >= 0 && sid < size(&ls.stmts) {
+                            st = &get(ls.stmts, sid);
+                            if (*st).kind is LStmt::Assign {
+                                a = (*st).kind as LStmt::Assign;
+                                if a.rv is LRv::ReadField {
+                                    rf = a.rv as LRv::ReadField;
+                                    if rf.op.k = 0 && rf.op.l = v && coroFindText(postFields, &rf.field) < 0 { return true; };
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return false;
+};
+fn coroBlockDominates(f: &LFn, domB: Int, targetB: Int) -> Bool ~ {
+    if domB = targetB || domB = 0 { return true; };
+    numBlocks = size(&(*f).blocks);
+    let seen: HashSet<Int> = HashSet::new();
+    let work: List<Int> = [];
+    if numBlocks > 0 { seen.insert(0); work.push(0); };
+    wi = 0;
+    while wi < size(&work) [{ affirm wi >= 0; }] ~ {
+        ub = get(&work, wi);
+        wi = wi + 1;
+        if ub = targetB { return false; };
+        if ub >= 0 && ub < size(&(*f).blocks) && get((*f).blocks, ub).present {
+            let succs: List<Int> = [];
+            dSc = coroPushTermSuccs(&get((*f).blocks, ub).term, &mut succs);
+            for nxt in &succs {
+                if nxt >= 0 && nxt < numBlocks && nxt != domB && !HashSet::contains(&seen, &nxt) {
+                    seen.insert(nxt);
+                    work.push(nxt);
+                };
+            };
+        };
+    };
+    return true;
+};
+fn coroFieldReadDomBefore(ls: &LowSt, f: &LFn, rwork: &List<Int>, pointB: Int, v: Int, fieldName: &String) -> Bool ~ {
+    numBlocks = size(&(*f).blocks);
+    for bb in 0..numBlocks {
+        if bb < size(&(*f).blocks) && !hasInt(rwork, bb) && coroBlockDominates(f, bb, pointB) {
+            bblk = &get((*f).blocks, bb);
+            if (*bblk).present {
+                for si in 0..size(&(*bblk).stmts) {
+                    if si < size(&(*bblk).stmts) {
+                        sid = get(&(*bblk).stmts, si);
+                        if sid >= 0 && sid < size(&ls.stmts) {
+                            st = &get(ls.stmts, sid);
+                            if (*st).kind is LStmt::Assign {
+                                a = (*st).kind as LStmt::Assign;
+                                if a.rv is LRv::ReadField {
+                                    rf = a.rv as LRv::ReadField;
+                                    if rf.op.k = 0 && rf.op.l = v && rf.field = *fieldName { return true; };
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return false;
+};
+fn coroCheckFieldsDropConsumed(ls: &LowSt, fnName: &String, f: &LFn, reach: &List<Int>, pointB: Int, v: Int, fnames: &List<String>, ftypes: &List<Int>) -> Bool ~ {
+    if size(fnames) = 0 || size(fnames) != size(ftypes) { return false; };
+    for sfi in 0..size(fnames) {
+        if sfi < size(fnames) && sfi < size(ftypes) {
+            sfn = &get(*fnames, sfi);
+            sft = get(ftypes, sfi);
+            if typeMayHaveUserDropL(ls, sft) && !coroTyIsCopy(ls, fnName, sft) && !coroFieldReadDomBefore(ls, f, reach, pointB, v, sfn) {
+                return false;
+            };
+        };
+    };
+    return true;
+};
+fn coroAllDropFieldsConsumedOutside(ls: &LowSt, fnName: &String, f: &LFn, reach: &List<Int>, pointB: Int, v: Int, vty: Int) -> Bool ~ {
+    if !typeMayHaveUserDropL(ls, vty) { return true; };
+    if coroDirectCustomDrop(ls, vty) || lwKind(ls, vty) != TyKind::Named { return false; };
+    vnm = typeNameOf(ls, vty);
+    vbase = lwBaseName(&vnm);
+    fnIdx = ls.structFieldNames.lookupIndex(&vnm);
+    ftIdx = ls.typeFields.lookupIndex(&vnm);
+    if fnIdx >= 0 && ftIdx >= 0 {
+        return coroCheckFieldsDropConsumed(ls, fnName, f, reach, pointB, v, ls.structFieldNames.valueRefAt(fnIdx), ls.typeFields.valueRefAt(ftIdx));
+    };
+    gfnIdx = ls.structFieldNames.lookupIndex(&vbase);
+    gftIdx = ls.genericFields.lookupIndex(&vbase);
+    if gfnIdx >= 0 && gftIdx >= 0 {
+        return coroCheckFieldsDropConsumed(ls, fnName, f, reach, pointB, v, ls.structFieldNames.valueRefAt(gfnIdx), ls.genericFields.valueRefAt(gftIdx));
+    };
+    return false;
+};
+fn coroTrySplitLocalAtAwait(ls: LowSt, fnName: &String, f: &mut LFn, awBlockId: Int, rwork: &List<Int>, v: Int) -> LowSt ~ {
+    if awBlockId < 0 || awBlockId >= size(&(*f).blocks) { return ls; };
+    onlyFieldReads = true;
+    let postFields: List<String> = [];
+    let postFieldCtors: List<String> = [];
+    let postFieldTys: List<Int> = [];
+    let postStmtIds: List<Int> = [];
+    let postStmtBlocks: List<Int> = [];
+    let postStmtIdxs: List<Int> = [];
+    let postStmtFieldIdx: List<Int> = [];
+    for ri in 0..size(rwork) {
+        if ri < size(rwork) && onlyFieldReads {
+            rb = get(rwork, ri);
+            if rb >= 0 && rb < size(&(*f).blocks) {
+                rblk = &get((*f).blocks, rb);
+                if (*rblk).present {
+                    trw = scanTermRW(&ls, &(*rblk).term);
+                    if hasInt(&trw.reads, v) || hasInt(&trw.writes, v) { onlyFieldReads = false; };
+                    for si in 0..size(&(*rblk).stmts) {
+                        if si < size(&(*rblk).stmts) && onlyFieldReads {
+                            sid = get(&(*rblk).stmts, si);
+                            if sid >= 0 && sid < size(&ls.stmts) {
+                                st = &get(ls.stmts, sid);
+                                rw = scanStmtRW(st);
+                                if hasInt(&rw.writes, v) { onlyFieldReads = false; }
+                                else if hasInt(&rw.reads, v) {
+                                    if (*st).kind is LStmt::Assign {
+                                        a = (*st).kind as LStmt::Assign;
+                                        if a.rv is LRv::ReadField {
+                                            rf = a.rv as LRv::ReadField;
+                                            if rf.op.k = 0 && rf.op.l = v {
+                                                fIdx = coroFindText(&postFields, &rf.field);
+                                                if fIdx < 0 {
+                                                    fIdx = size(&postFields);
+                                                    postFields.push(clone(rf.field));
+                                                    postFieldCtors.push(clone(rf.name));
+                                                    postFieldTys.push(localTyAt(&(*f).locals, a.dest));
+                                                };
+                                                postStmtIds.push(sid);
+                                                postStmtBlocks.push(rb);
+                                                postStmtIdxs.push(si);
+                                                postStmtFieldIdx.push(fIdx);
+                                            } else { onlyFieldReads = false; };
+                                        } else { onlyFieldReads = false; };
+                                    } else { onlyFieldReads = false; };
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    if !onlyFieldReads || size(&postFields) = 0 { return ls; };
+    for diD in 0..size(&postStmtBlocks) {
+        if diD < size(&postStmtBlocks) {
+            if !coroBlockDominates(&*f, awBlockId, get(&postStmtBlocks, diD)) { return ls; };
+        };
+    };
+    for pti in 0..size(&postFieldTys) {
+        if pti < size(&postFieldTys) {
+            pft = get(&postFieldTys, pti);
+            if typeMayHaveUserDropL(&ls, pft) && !coroTyIsCopy(&ls, fnName, pft) { return ls; };
+        };
+    };
+    if !coroOtherFieldUsedOutside(&ls, &*f, rwork, v, &postFields) { return ls; };
+    vtyS = localTyAt(&(*f).locals, v);
+    if !coroAllDropFieldsConsumedOutside(&ls, fnName, &*f, rwork, awBlockId, v, vtyS) { return ls; };
+    let fieldLocals: List<Int> = [];
+    awBlk = clone(get(&(*f).blocks, awBlockId));
+    nPf = size(&postFields);
+    for fi in 0..nPf {
+        if fi < size(&postFieldTys) && fi < size(&postFieldCtors) && fi < size(&postFields) {
+            fl = size(&(*f).locals);
+            (*f).locals.push(LDecl { present: true, kind: LocalKind::Temp, ty: get(&postFieldTys, fi), hasName: false, name: String::new() });
+            fieldLocals.push(fl);
+            dRf = addAssignLRv(&mut ls, fl, LRv::ReadField { op: copyOp(v), name: clone(get(&postFieldCtors, fi)), field: clone(get(&postFields, fi)) });
+            awBlk.stmts.push(dRf);
+        };
+    };
+    if awBlockId >= 0 && awBlockId < size(&(*f).blocks) {
+        (*f).blocks.set(awBlockId, awBlk);
+    };
+    nPs = size(&postStmtIds);
+    for pi in 0..nPs {
+        if pi < size(&postStmtBlocks) && pi < size(&postStmtIdxs) && pi < size(&postStmtIds) && pi < size(&postStmtFieldIdx) {
+            rb = get(&postStmtBlocks, pi);
+            si = get(&postStmtIdxs, pi);
+            sid = get(&postStmtIds, pi);
+            fIdxP = get(&postStmtFieldIdx, pi);
+            if fIdxP >= 0 && fIdxP < size(&fieldLocals) && sid >= 0 && sid < size(&ls.stmts) && rb >= 0 && rb < size(&(*f).blocks) {
+                fl = get(&fieldLocals, fIdxP);
+                stOrig = get(&ls.stmts, sid);
+                if stOrig.kind is LStmt::Assign {
+                    origDest = (stOrig.kind as LStmt::Assign).dest;
+                    newSid = addAssignLRv(&mut ls, origDest, LRv::Use { op: copyOp(fl) });
+                    rblkM = clone(get(&(*f).blocks, rb));
+                    if si >= 0 && si < size(&rblkM.stmts) {
+                        rblkM.stmts.set(si, newSid);
+                        (*f).blocks.set(rb, rblkM);
+                    };
+                };
+            };
+        };
+    };
+    return ls;
+};
+fn coroSplitPartialMoves(ls: LowSt, fnName: &String, f: &mut LFn, awaits: &List<CoroAwait>, refParams: &List<Int>) -> LowSt ~ {
+    numAwaits = size(awaits);
+    if numAwaits = 0 { return ls; };
+    numBlocks = size(&(*f).blocks);
+    let fieldReadLocals: HashSet<Int> = HashSet::new();
+    for b in 0..numBlocks {
+        if b < size(&(*f).blocks) {
+            blk = &get((*f).blocks, b);
+            if (*blk).present {
+                for si in 0..size(&(*blk).stmts) {
+                    if si < size(&(*blk).stmts) {
+                        sid = get(&(*blk).stmts, si);
+                        if sid >= 0 && sid < size(&ls.stmts) {
+                            st = &get(ls.stmts, sid);
+                            if (*st).kind is LStmt::Assign {
+                                a = (*st).kind as LStmt::Assign;
+                                if a.rv is LRv::ReadField {
+                                    rf = a.rv as LRv::ReadField;
+                                    if rf.op.k = 0 && rf.op.l > 0 { fieldReadLocals.insert(rf.op.l); };
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    if fieldReadLocals.size() = 0 { return ls; };
+    let candLocals: List<Int> = [];
+    for vi in 0..fieldReadLocals.size() {
+        if vi < fieldReadLocals.size() {
+            v = *fieldReadLocals.elementRef(vi);
+            if v > 0 && !hasInt(refParams, v) && localPresentAt(&(*f).locals, v) {
+                vty = localTyAt(&(*f).locals, v);
+                if lwKind(&ls, vty) = TyKind::Named {
+                    vnm = typeNameOf(&ls, vty);
+                    vbase = lwBaseName(&vnm);
+                    isCustDrop = HashSet::contains(&ls.drops, &vnm) || HashSet::contains(&ls.drops, &vbase);
+                    isNomLin = HashSet::contains(&ls.linears, &vnm) || HashSet::contains(&ls.linears, &vbase);
+                    tIdx = ls.types.lookupIndex(&vnm);
+                    isStructV = (tIdx >= 0 && (*ls.types.valueRefAt(tIdx)).isStruct) || (HashMap::contains(&ls.generics, &vbase) && !HashSet::contains(&ls.genericEnums, &vbase));
+                    if isStructV && !isCustDrop && !isNomLin {
+                        candLocals.push(v);
+                    };
+                };
+            };
+        };
+    };
+    if size(&candLocals) = 0 { return ls; };
+    for k in 0..numAwaits {
+        ca = coroAwaitAt(awaits, k);
+        rwork = coroReachableFrom(&*f, ca.nextBlock);
+        if !hasInt(&rwork, ca.blockId) {
+            for ci in 0..size(&candLocals) {
+                if ci < size(&candLocals) {
+                    ls = coroTrySplitLocalAtAwait(ls, fnName, &mut *f, ca.blockId, &rwork, get(&candLocals, ci));
+                };
+            };
+        };
+    };
+    return ls;
+};
+fn coroLoopHasAwait(f: &LFn, lp: &LoopRec) -> Bool ~ {
+    numBlocks = size(f.blocks);
+    hdr = lp.header;
+    if hdr < 0 || hdr >= numBlocks { return false; };
+    if get(&f.blocks, hdr).present && get(&f.blocks, hdr).term.k = 5 { return true; };
+    let fwd: HashSet<Int> = HashSet::new();
+    let fwork: List<Int> = [];
+    if lp.body >= 0 && lp.body < numBlocks && lp.body != hdr {
+        fwd.insert(lp.body);
+        fwork.push(lp.body);
+    };
+    if get(&f.blocks, hdr).present {
+        let hSuccs: List<Int> = [];
+        dHs = coroPushTermSuccs(&get(f.blocks, hdr).term, &mut hSuccs);
+        for hs in &hSuccs {
+            if hs >= 0 && hs < numBlocks && hs != hdr && !HashSet::contains(&fwd, &hs) {
+                fwd.insert(hs);
+                fwork.push(hs);
+            };
+        };
+    };
+    let preds: List<List<Int>> = [];
+    for bi in 0..numBlocks { preds.push([]); };
+    for b in 0..numBlocks {
+        if b < size(&f.blocks) && get(f.blocks, b).present {
+            let pSuccs: List<Int> = [];
+            dPs = coroPushTermSuccs(&get(f.blocks, b).term, &mut pSuccs);
+            for ps in &pSuccs { dAp = coroAddPred(&mut preds, ps, b); };
+        };
+    };
+    fi = 0;
+    while fi < size(&fwork) [{ affirm fi >= 0; }] ~ {
+        u = get(&fwork, fi);
+        fi = fi + 1;
+        if u >= 0 && u < size(&f.blocks) && get(f.blocks, u).present {
+            let succs: List<Int> = [];
+            dUs = coroPushTermSuccs(&get(f.blocks, u).term, &mut succs);
+            for s in &succs {
+                if s >= 0 && s < numBlocks && s != hdr && !HashSet::contains(&fwd, &s) {
+                    fwd.insert(s);
+                    fwork.push(s);
+                };
+            };
+        };
+    };
+    let bodySet: HashSet<Int> = HashSet::new();
+    let bwork: List<Int> = [];
+    if hdr >= 0 && hdr < size(&preds) {
+        for bp in get(&preds, hdr) {
+            if HashSet::contains(&fwd, &bp) && !HashSet::contains(&bodySet, &bp) {
+                bodySet.insert(bp);
+                bwork.push(bp);
+            };
+        };
+    };
+    if lp.body >= 0 && lp.body < numBlocks && HashSet::contains(&fwd, &lp.body) && !HashSet::contains(&bodySet, &lp.body) {
+        bodySet.insert(lp.body);
+        bwork.push(lp.body);
+    };
+    bi = 0;
+    while bi < size(&bwork) [{ affirm bi >= 0; }] ~ {
+        u = get(&bwork, bi);
+        bi = bi + 1;
+        if u >= 0 && u < size(&f.blocks) && get(&f.blocks, u).present && get(&f.blocks, u).term.k = 5 { return true; };
+        if u >= 0 && u < size(&preds) {
+            for p in get(&preds, u) {
+                if HashSet::contains(&fwd, &p) && !HashSet::contains(&bodySet, &p) {
+                    bodySet.insert(p);
+                    bwork.push(p);
+                };
+            };
+        };
+    };
+    return false;
+};
 fn coroCollectMaybeDropLocals(ls: &LowSt, f: &LFn, refParams: &List<Int>, liveIn: &List<BitSet>, awaits: &List<CoroAwait>, own: &CoroOwnResult) -> CoroMaybeScan ~ {
     let maybeLocals: List<Int> = [];
     nLoc = size(&f.locals);
@@ -1639,8 +2091,9 @@ fn coroCollectMaybeDropLocals(ls: &LowSt, f: &LFn, refParams: &List<Int>, liveIn
     };
     if size(awaits) > 0 {
         for lpi in 0..size(&f.loops) {
-            lh = get(&f.loops, lpi).header;
-            if lh >= 0 && lh < size(&own.ownIn) && boolListAt(&own.reachable, lh) {
+            lpM = &get(f.loops, lpi);
+            lh = (*lpM).header;
+            if lh >= 0 && lh < size(&own.ownIn) && boolListAt(&own.reachable, lh) && coroLoopHasAwait(f, lpM) {
                 hdrLive = bitSetAt(liveIn, lh);
                 inVec = get(&own.ownIn, lh);
                 v = 1;
@@ -1665,7 +2118,7 @@ struct CoroSavedAppend {
     pub msg: String,
     pub saved: List<Int>,
 };
-fn coroAppendOwnedDropLocals(ls: &LowSt, f: &LFn, refParams: &List<Int>, skipA: Int, skipB: Int, ownVec: &List<Int>, saved0: List<Int>) -> CoroSavedAppend ~ {
+fn coroAppendOwnedDropLocals(ls: &LowSt, f: &LFn, refParams: &List<Int>, skipA: Int, skipB: Int, ownVec: &List<Int>, isLinearCoro: Bool, saved0: List<Int>) -> CoroSavedAppend ~ {
     saved = saved0;
     nLoc = size(&f.locals);
     v = 1;
@@ -1677,7 +2130,7 @@ fn coroAppendOwnedDropLocals(ls: &LowSt, f: &LFn, refParams: &List<Int>, skipA: 
             } else if !hasInt(&saved, v) {
                 if st = 1 {
                     vty = localTyAt(&f.locals, v);
-                    if isLinearLTy(ls, vty) {
+                    if !isLinearCoro && isLinearLTy(ls, vty) {
                         return CoroSavedAppend { ok: false, msg: lwCat3S("Type error: linear value ", localDisplayName(&f.locals, v), String::fromStr(" cannot be held across await")), saved: [] };
                     };
                     saved.push(v);
@@ -1822,6 +2275,7 @@ fn collectCoroSavedVars(
     awaits: &List<CoroAwait>, refParams: &List<Int>,
     liveIn: &List<BitSet>, own: &CoroOwnResult,
     initRank: &List<Int>, optOrigLocal: &HashMap<Int, Int>,
+    isLinearCoro: Bool,
     savedPerAwait: &mut List<List<Int>>, loopHeaders: &mut List<Int>, savedPerLoop: &mut List<List<Int>>
 ) -> String ~ {
     numAwaits = size(awaits);
@@ -1844,7 +2298,7 @@ fn collectCoroSavedVars(
                 if vk = TyKind::Ref || vk = TyKind::MutRef {
                     return lwCat3S("Type error: borrow ", localDisplayName(&f.locals, v), String::fromStr(" of a local variable cannot be held across await"));
                 };
-                if isLinearLTy(ls, vty) {
+                if !isLinearCoro && isLinearLTy(ls, vty) {
                     return lwCat3S("Type error: linear value ", localDisplayName(&f.locals, v), String::fromStr(" cannot be held across await"));
                 };
                 saved.push(v);
@@ -1852,7 +2306,7 @@ fn collectCoroSavedVars(
         };
         if ca.blockId >= 0 && ca.blockId < size(&own.ownOut) && boolListAt(&own.reachable, ca.blockId) {
             outVec = get(&own.ownOut, ca.blockId);
-            ap = coroAppendOwnedDropLocals(ls, f, refParams, site.dest, site.fut, &outVec, saved);
+            ap = coroAppendOwnedDropLocals(ls, f, refParams, site.dest, site.fut, &outVec, isLinearCoro, saved);
             if !ap.ok { return ap.msg; };
             saved = ap.saved;
         };
@@ -1861,7 +2315,7 @@ fn collectCoroSavedVars(
     if numAwaits > 0 && size(&f.loops) > 0 {
         for lpi in 0..size(&f.loops) {
             lp = &get(f.loops, lpi);
-            if !hasInt(loopHeaders, (*lp).header) {
+            if !hasInt(loopHeaders, (*lp).header) && coroLoopHasAwait(f, lp) {
                 (*loopHeaders).push((*lp).header);
                 let savedL: List<Int> = [];
                 hdrLive = bitSetAt(liveIn, (*lp).header);
@@ -1873,7 +2327,7 @@ fn collectCoroSavedVars(
                         if vk = TyKind::Ref || vk = TyKind::MutRef {
                             return lwCat3S("Type error: borrow ", localDisplayName(&f.locals, v), String::fromStr(" of a local variable cannot be held across await"));
                         };
-                        if isLinearLTy(ls, vty) {
+                        if !isLinearCoro && isLinearLTy(ls, vty) {
                             return lwCat3S("Type error: linear value ", localDisplayName(&f.locals, v), String::fromStr(" cannot be held across await"));
                         };
                         savedL.push(v);
@@ -1881,7 +2335,7 @@ fn collectCoroSavedVars(
                 };
                 if (*lp).header >= 0 && (*lp).header < size(&own.ownIn) && boolListAt(&own.reachable, (*lp).header) {
                     inVec = get(&own.ownIn, (*lp).header);
-                    apL = coroAppendOwnedDropLocals(ls, f, refParams, 0 - 1, 0 - 1, &inVec, savedL);
+                    apL = coroAppendOwnedDropLocals(ls, f, refParams, 0 - 1, 0 - 1, &inVec, isLinearCoro, savedL);
                     if !apL.ok { return apL.msg; };
                     savedL = apL.saved;
                 };

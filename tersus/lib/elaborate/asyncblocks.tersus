@@ -20,7 +20,7 @@ import data::ast::ast {
 import data::codec::codec { Type, catStrS, catSStr, catStrings };
 import data::intrinsics::intrinsics { AstPrim, sameAstPrim };
 
-import elaborate::asyncfn { preRegisterAsyncFn };
+import elaborate::asyncfn { asyncFutureName, preRegisterAsyncFn };
 import elaborate::builtins { builtinOfValue, builtinIndexOf };
 import elaborate::calls { emitIntValue, intLiteral, scopeLookup };
 import elaborate::check { checkFunction };
@@ -39,6 +39,8 @@ import elaborate::out {
 };
 import elaborate::records { codecTypeAt, exprOf, listItems, nameText, nodeIn };
 import elaborate::state {
+    wrapTyIn,
+    simpleTyIn,
     FnSig,
     St,
     StrPair,
@@ -745,7 +747,7 @@ fn asyncRewriteRefCaptures(st: St, ids: &List<Int>, byRefNames: &List<String>) -
     };
     return st;
 };
-fn buildAsyncAttrDefNode(st: St, fnName: &String, fsConcrete: &FnSig, parts: &List<Int>) -> St ~ {
+fn buildAsyncAttrDefNode(st: St, fnName: &String, fsConcrete: &FnSig, parts: &List<Int>, isLinearBlock: Bool, isAffineBlock: Bool) -> St ~ {
     if size(parts) < 4 { return typeErrorStr(st, "async block check failed"); };
     p0 = get(parts, 0);
     p1 = get(parts, 1);
@@ -770,16 +772,34 @@ fn buildAsyncAttrDefNode(st: St, fnName: &String, fsConcrete: &FnSig, parts: &Li
     ndEm9 = AstNode::Attr { value: AstAttr { n: st.nid, arg: AstAttrArg::NoArg } }; dEm9 = emitIn(&mut st, ndEm9);
     aHead = st.nid;
     dEm9 = emitIn(&mut st, AstNode::Attrs { value: AstAttrs::End });
-    ndEm9 = AstNode::Attrs { value: AstAttrs::Cons { head: aHead, tail: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
+    attrsTail = st.nid;
+    if isLinearBlock {
+        dP4v9L = emitName(&mut st, String::fromStr("$asyncLinear"));
+        ndEm9L = AstNode::Attr { value: AstAttr { n: st.nid, arg: AstAttrArg::NoArg } }; dEm9 = emitIn(&mut st, ndEm9L);
+        ndEm9LC = AstNode::Attrs { value: AstAttrs::Cons { head: st.nid, tail: attrsTail } }; dEm9 = emitIn(&mut st, ndEm9LC);
+        attrsTail = st.nid;
+    } else if isAffineBlock {
+        dP4v9A = emitName(&mut st, String::fromStr("$asyncAffine"));
+        ndEm9A = AstNode::Attr { value: AstAttr { n: st.nid, arg: AstAttrArg::NoArg } }; dEm9 = emitIn(&mut st, ndEm9A);
+        ndEm9AC = AstNode::Attrs { value: AstAttrs::Cons { head: st.nid, tail: attrsTail } }; dEm9 = emitIn(&mut st, ndEm9AC);
+        attrsTail = st.nid;
+    };
+    ndEm9 = AstNode::Attrs { value: AstAttrs::Cons { head: aHead, tail: attrsTail } }; dEm9 = emitIn(&mut st, ndEm9);
     attrsNode = st.nid;
     dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::AttrDef { attrs: attrsNode, s: assignNode } });
     return st;
 };
-fn emitAsyncBlockDecl(st: St, fnName: &String, fsConcrete: &FnSig, parts: &List<Int>, structNode: Int, bodyTypes: &List<Int>) -> St ~ {
-    st = buildAsyncAttrDefNode(st, fnName, fsConcrete, parts);
+fn emitAsyncBlockDecl(st: St, fnName: &String, fsConcrete: &FnSig, parts: &List<Int>, structNode: Int, bodyTypes: &List<Int>, isLinearBlock: Bool, isAffineBlock: Bool) -> St ~ {
+    st = buildAsyncAttrDefNode(st, fnName, fsConcrete, parts, isLinearBlock, isAffineBlock);
     if st.status != 0 { return st; };
     attrDefNode = st.nid;
     st.genericOut.push(structNode);
+    if isLinearBlock {
+        dLn = emitName(&mut st, asyncFutureName(fnName));
+        lnId = st.nid;
+        dLd = emitIn(&mut st, AstNode::Statement { value: AstStatement::LinearDef { n: lnId } });
+        st.genericOut.push(st.nid);
+    };
     st.genericOut.push(attrDefNode);
     for bti in 0..size(bodyTypes) { st.genericTypes.push(get(bodyTypes, bti)); };
     return st;
@@ -824,6 +844,8 @@ fn synthesizeAsyncBlock(st: St, blockNode: Int) -> St ~ {
     if fl.ok && fl.value >= 0 { flags = fl.value; };
     isMove = intrinsic::bitAnd(flags, 1) != 0;
     mayDiverge = intrinsic::bitAnd(flags, 2) != 0;
+    isLinearBlock = intrinsic::bitAnd(flags, 4) != 0;
+    isAffineBlock = intrinsic::bitAnd(flags, 8) != 0;
 
     ids = closureNodes(&st, &rawStmts);
     let capModes: HashMap<String, Int> = HashMap::new();
@@ -849,7 +871,13 @@ fn synthesizeAsyncBlock(st: St, blockNode: Int) -> St ~ {
                 };
                 st = asyncBlockIsCopy(st, vty);
                 vIsCopy = st.ok;
-                if isMove || vk = TyKind::Ref || vIsCopy {
+                isRoParam = indexIn(&st.readOnly, &nm) >= 0;
+                if isRoParam {
+                    dIn101 = wrapTyIn(&mut st, TyKind::Ref, vty);
+                    capNames.push(nm);
+                    capTys.push(st.ty);
+                    capByRef.push(true);
+                } else if isMove || vk = TyKind::Ref || vIsCopy {
                     capNames.push(nm);
                     capTys.push(vty);
                     capByRef.push(false);
@@ -862,7 +890,7 @@ fn synthesizeAsyncBlock(st: St, blockNode: Int) -> St ~ {
                     if capMode = 1 || closureCapMoved(&st, &ids, &nm) {
                         return typeErrorSStr(st, catStrS("cannot move non-Copy variable ", nm), " into async block; write async move { ... }");
                     };
-                    st = wrapTy(st, TyKind::Ref, vty);
+                    dIn102 = wrapTyIn(&mut st, TyKind::Ref, vty);
                     capNames.push(clone(nm));
                     capTys.push(st.ty);
                     capByRef.push(true);
@@ -878,7 +906,7 @@ fn synthesizeAsyncBlock(st: St, blockNode: Int) -> St ~ {
 
     hasDummy = size(&capNames) = 0;
     if hasDummy {
-        st = simpleTy(st, TyKind::Int);
+        dIn103 = simpleTyIn(&mut st, TyKind::Int);
         dPs = pushStrLit(&mut capNames, "$asyncUnit");
         capTys.push(st.ty);
         capByRef.push(false);
@@ -886,7 +914,10 @@ fn synthesizeAsyncBlock(st: St, blockNode: Int) -> St ~ {
 
     fnName = cat3S(catStrS("$asyncBlock$", &st.unitKey), "$", intText(st.next));
     p9v4 = st.next +| 1; st.next = p9v4;
-    st.declAttrs.insert(clone(fnName), [DeclAttr { name: String::fromStr("$async"), argKind: 0, arg: String::new() }]);
+    let blkAttrs: List<DeclAttr> = [DeclAttr { name: String::fromStr("$async"), argKind: 0, arg: String::new() }];
+    if isLinearBlock { blkAttrs.push(DeclAttr { name: String::fromStr("$asyncLinear"), argKind: 0, arg: String::new() }); }
+    else if isAffineBlock { blkAttrs.push(DeclAttr { name: String::fromStr("$asyncAffine"), argKind: 0, arg: String::new() }); };
+    st.declAttrs.insert(clone(fnName), blkAttrs);
 
     st = freshVar(st);
     retVar = st.ty;
@@ -928,7 +959,7 @@ fn synthesizeAsyncBlock(st: St, blockNode: Int) -> St ~ {
     if st.status != 0 { return st; };
     structNode = st.nid;
 
-    st = emitAsyncBlockDecl(st, &fnName, &fsConcrete, &parts, structNode, &bodyTypes);
+    st = emitAsyncBlockDecl(st, &fnName, &fsConcrete, &parts, structNode, &bodyTypes, isLinearBlock, isAffineBlock);
     if st.status != 0 { return st; };
     st.outs = outerOuts; st.te = outerTe; st.tes = outerTes; st.current = outerCurrent; st.names = outerNames; st.scopes = outerScopes; st.defChecking = outerDefChecking;
     return emitAsyncBlockCall(st, fnName, &capNames, &capByRef, hasDummy);
