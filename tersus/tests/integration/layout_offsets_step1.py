@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
-"""Verify Step 1 single-source layout offsets:
-1. Mutation pairs proving perturbing offsets or enum tag position/width in `FrameLayouts`
-   moves every emitter consumer consistently (MakeData, ReadField/TakeField/Borrow,
-   IsVariant + switch-chain, drop helpers, print helpers, static records, List/Slice ops).
-2. Static record emission writes fields in ascending memory offset order even when a
-   synthetic layout has non-declaration offset order, and fails closed on overlaps.
-3. End-to-end runtime checks on the Step 1 program set (structs/I128, tuples, enums,
-   static records, nested drops, printing, closures, threads, List/Slice/Box).
+"""Verify Step 1 single-source layout offsets and Step 2 shared enum tag helpers:
+1. Mutation pairs proving perturbing offsets or enum tag position/width (1/2/4 bytes) in
+   `FrameLayouts` moves every emitter consumer consistently (MakeData, writeConstant,
+   ReadField/TakeField/Borrow, IsVariant + switch-chain, drop helpers, print helpers,
+   static records, List/Slice ops).
+2. Hardening checks: static record `pos > total` and overlapping offsets fail closed,
+   unsupported tag widths (e.g. 3 bytes, or 0 bytes for load) fail closed across every
+   consumer and helper, `tag.bytes == 0` skips tag switches cleanly while preserving
+   `Enum::Variant` print labels from `TypeDecl::DEnum`, and malformed sequence structs
+   early-return on `!so.ok` in print helpers.
+3. End-to-end runtime checks (and optional byte-identical LLVM IR comparison against a
+   Step 1 base compiler via `--base-compiler`) on the full Step 1 program set.
 """
 
+import argparse
 import os
 import shutil
 import subprocess
@@ -27,6 +32,14 @@ import data::meta::meta { FnKind, FnMeta, LocalKind, defaultFnMeta };
 import mir::abi::layout { DeclLayout, TagLayout };
 import mir::emit::functions { emitFunction };
 import mir::emit::helpers { dropOnlyFunctions, printFunctions };
+import mir::emit::tags {
+    emitTagEq,
+    emitTagLoad,
+    emitTagStore,
+    emitTagSwitch,
+    emitTagSwitchLines,
+    staticTagPiece
+};
 import mir::emit::types { Ctx, contextOf, newGen };
 import mir::emit::values { constantStaticRecord, emptyConstPool };
 import mir::reader::reader {
@@ -338,6 +351,18 @@ fn testStructAndStaticMutation() -> Int ~ {
     if !gS2.error.contains("Overlapping static record field layout") {
         return failMsg("overlapping static record offsets must fail closed");
     };
+
+    // Piece extending past type size (`pos > total`) must fail closed.
+    dPast = setLayoutAt(&mut cx, 2, Layout { size: 8, align: 8 }, DeclLayout {
+        tag: TagLayout { tagged: false, offset: 0, bytes: 0 },
+        variantOffsets: [[0, 8]]
+    });
+    gS3 = newGen(String::fromStr("srec3"));
+    poolS3 = emptyConstPool();
+    symS3 = constantStaticRecord(&mut gS3, &mut poolS3, &cx, &srecTy, &srecConst);
+    if !gS3.error.contains("Static record layout exceeds type size") {
+        return failMsg("static record piece extending past type size must fail closed");
+    };
     return 0;
 };
 
@@ -348,7 +373,7 @@ fn testEnumTagAndVariantMutation() -> Int ~ {
 
     meta = ownedMeta();
 
-    // Function with MakeData(V1), IsVariant(V1), and a 3-arm IsVariant switch chain.
+    // Function with MakeData(V1), writeConstant(CData V2), IsVariant(V1), and a 3-arm IsVariant switch chain.
     fEnum = mkFn(
         "use_enum",
         FnKind::Fn,
@@ -364,7 +389,8 @@ fn testEnumTagAndVariantMutation() -> Int ~ {
             mkLocal(6, Type::TBool),
             mkLocal(7, Type::TBool),
             mkLocal(8, Type::TBool),
-            mkLocal(9, Type::TByte)
+            mkLocal(9, Type::TByte),
+            mkLocal(10, clone(eTy))
         ],
         [
             MirBlock {
@@ -377,6 +403,19 @@ fn testEnumTagAndVariantMutation() -> Int ~ {
                             name: String::fromStr("V1"),
                             fields: [String::fromStr("a"), String::fromStr("b"), String::fromStr("c")],
                             values: [Operand::Copy { local: 1 }, Operand::Copy { local: 2 }, Operand::Move { local: 3 }]
+                        }
+                    },
+                    Statement::Assign {
+                        local: 10,
+                        rv: Rvalue::Use {
+                            o: Operand::Const {
+                                value: Constant::CData {
+                                    defId: 1,
+                                    name: String::fromStr("V2"),
+                                    fields: [String::fromStr("x")],
+                                    values: [Constant::CInt { n: 77 }]
+                                }
+                            }
                         }
                     },
                     Statement::Assign {
@@ -508,6 +547,228 @@ fn testEnumTagAndVariantMutation() -> Int ~ {
     if !lineS1.contains("<{ i64, i8, [7 x i8], i8, [7 x i8] }> <{ i64 99, i8 5, [7 x i8] zeroinitializer, i8 1, [7 x i8] zeroinitializer }>") {
         return failMsg("mutated static enum did not sort fields + tag by ascending memory offset");
     };
+    if !ir1.contains("store i8 2, ptr %tp") {
+        return failMsg("mutated writeConstant(V2) did not use 1-byte tag helper");
+    };
+
+    // Verify 2-byte (`i16`) and 4-byte (`i32`) tag widths consistently across all 7 tag consumers.
+    widths = [2, 4];
+    for wi in 0..size(&widths) {
+        w = get(&widths, wi);
+        wty = if w = 2 { "i16" } else { "i32" };
+        tailPad = if w = 2 { "[6 x i8]" } else { "[4 x i8]" };
+        dEw1 = setLayoutAt(&mut cx, 1, Layout { size: 32, align: 8 }, DeclLayout {
+            tag: TagLayout { tagged: true, offset: 24, bytes: w },
+            variantOffsets: [[], [16, 8, 0], [0], [0]]
+        });
+        dEw2 = setLayoutAt(&mut cx, 2, Layout { size: 24, align: 8 }, DeclLayout {
+            tag: TagLayout { tagged: true, offset: 16, bytes: w },
+            variantOffsets: [[], [8, 0]]
+        });
+        poolW = emptyConstPool();
+        fnW = emitFunction(&cx, false, String::fromStr("@fn.use_enum"), &fEnum, &mut poolW, false);
+        if !fnW.ok { return failMsg("emitFunction failed for 2/4-byte tag mutation"); };
+        irW = joinLines(&fnW.lines);
+        if !irW.contains("store ".concat(wty).concatStr(" 1, ptr %tp").asStr())
+            || !irW.contains("store ".concat(wty).concatStr(" 2, ptr %tp").asStr())
+            || !irW.contains("load ".concat(wty).concatStr(", ptr %tp").asStr())
+            || !irW.contains("icmp eq ".concat(wty).concatStr(" ").asStr())
+            || !irW.contains("switch ".concat(wty).concatStr(" ").asStr()) {
+            return failMsg("use_enum did not emit consistent i16/i32 tag ops across MakeData/writeConstant/IsVariant/switch");
+        };
+        gDw = newGen(String::fromStr("drop_w"));
+        drW = joinLines(dropOnlyFunctions(&mut gDw, &cx, &prog, [clone(eTy)]));
+        if size(&gDw.error.bytes) > 0
+            || !drW.contains("%tag = load ".concat(wty).concatStr(", ptr %tagp").asStr())
+            || !drW.contains("switch ".concat(wty).concatStr(" %tag, label %done [ ").concatStr(wty).concatStr(" 0, label %v0 ").concatStr(wty).concatStr(" 1, label %v1").asStr()) {
+            return failMsg("drop helper did not emit consistent i16/i32 tag switch");
+        };
+        gPw = newGen(String::fromStr("print_w"));
+        prW = joinLines(printFunctions(&mut gPw, &cx, [clone(eTy)]));
+        if size(&gPw.error.bytes) > 0
+            || !prW.contains("%tag = load ".concat(wty).concatStr(", ptr %tagp").asStr())
+            || !prW.contains("switch ".concat(wty).concatStr(" %tag, label %done [ ").concatStr(wty).concatStr(" 0, label %v0 ").concatStr(wty).concatStr(" 1, label %v1").asStr()) {
+            return failMsg("print helper did not emit consistent i16/i32 tag switch");
+        };
+        gSw = newGen(String::fromStr("se_w"));
+        poolSw = emptyConstPool();
+        symSw = constantStaticRecord(&mut gSw, &mut poolSw, &cx, &seTy, &seConst);
+        if size(&gSw.error.bytes) > 0 || size(&poolSw.statics) != 1 {
+            return failMsg("static enum failed for 2/4-byte tag mutation");
+        };
+        lineSw = clone(get(&poolSw.statics, 0).line);
+        wantStatic = "<{ i64, i8, [7 x i8], ".concat(wty).concatStr(", ").concatStr(tailPad).concatStr(" }> <{ i64 99, i8 5, [7 x i8] zeroinitializer, ").concatStr(wty).concatStr(" 1, ").concatStr(tailPad).concatStr(" zeroinitializer }>");
+        if !lineSw.contains(wantStatic.asStr()) {
+            return failMsg("static enum did not emit consistent i16/i32 tag piece");
+        };
+    };
+
+    // Hardening: unsupported tag width (3 bytes) must fail closed across every consumer and helper.
+    dBad1 = setLayoutAt(&mut cx, 1, Layout { size: 32, align: 8 }, DeclLayout {
+        tag: TagLayout { tagged: true, offset: 24, bytes: 3 },
+        variantOffsets: [[], [16, 8, 0], [0], [0]]
+    });
+    dBad2 = setLayoutAt(&mut cx, 2, Layout { size: 24, align: 8 }, DeclLayout {
+        tag: TagLayout { tagged: true, offset: 16, bytes: 3 },
+        variantOffsets: [[], [8, 0]]
+    });
+    poolBad = emptyConstPool();
+    fnBad = emitFunction(&cx, false, String::fromStr("@fn.use_enum"), &fEnum, &mut poolBad, false);
+    if fnBad.ok || !fnBad.error.contains("Unsupported enum tag width") {
+        return failMsg("unsupported tag width 3 must fail closed in emitFunction");
+    };
+    gBadDrop = newGen(String::fromStr("drop_bad"));
+    drBad = dropOnlyFunctions(&mut gBadDrop, &cx, &prog, [clone(eTy)]);
+    if !gBadDrop.error.contains("Unsupported enum tag width") {
+        return failMsg("unsupported tag width 3 must fail closed in drop helper");
+    };
+    gBadPrint = newGen(String::fromStr("print_bad"));
+    prBad = printFunctions(&mut gBadPrint, &cx, [clone(eTy)]);
+    if !gBadPrint.error.contains("Unsupported enum tag width") {
+        return failMsg("unsupported tag width 3 must fail closed in print helper");
+    };
+    gBadStatic = newGen(String::fromStr("se_bad"));
+    poolBadS = emptyConstPool();
+    symBadS = constantStaticRecord(&mut gBadStatic, &mut poolBadS, &cx, &seTy, &seConst);
+    if !gBadStatic.error.contains("Unsupported enum tag width") {
+        return failMsg("unsupported tag width 3 must fail closed in static record");
+    };
+    // Direct tag-helper unit checks on unsupported widths (3 and 0 for load).
+    badTag3 = TagLayout { tagged: true, offset: 0, bytes: 3 };
+    zeroTag = TagLayout { tagged: true, offset: 0, bytes: 0 };
+    baseReg = String::fromStr("%obj");
+    gH1 = newGen(String::fromStr("h_load3"));
+    rH1 = emitTagLoad(&mut gH1, &badTag3, &baseReg);
+    if !gH1.error.contains("Unsupported enum tag width") || size(&gH1.lines) != 0 {
+        return failMsg("emitTagLoad(bytes=3) must fail closed without emitting IR");
+    };
+    gH2 = newGen(String::fromStr("h_load0"));
+    rH2 = emitTagLoad(&mut gH2, &zeroTag, &baseReg);
+    if !gH2.error.contains("Unsupported enum tag width") || size(&gH2.lines) != 0 {
+        return failMsg("emitTagLoad(bytes=0) must fail closed without emitting IR");
+    };
+    gH3 = newGen(String::fromStr("h_eq3"));
+    rH3 = emitTagEq(&mut gH3, &badTag3, &baseReg, 1);
+    if !gH3.error.contains("Unsupported enum tag width") || size(&gH3.lines) != 0 {
+        return failMsg("emitTagEq(bytes=3) must fail closed");
+    };
+    gH4 = newGen(String::fromStr("h_store3"));
+    rH4 = emitTagStore(&mut gH4, &badTag3, &baseReg, 1);
+    if !gH4.error.contains("Unsupported enum tag width") || size(&gH4.lines) != 0 {
+        return failMsg("emitTagStore(bytes=3) must fail closed");
+    };
+    gH5 = newGen(String::fromStr("h_sw3"));
+    rH5 = emitTagSwitch(&mut gH5, &badTag3, &baseReg, [0, 1, 2], [3, 4, 5], 6);
+    if !gH5.error.contains("Unsupported enum tag width") || size(&gH5.lines) != 0 {
+        return failMsg("emitTagSwitch(bytes=3) must fail closed");
+    };
+    gH6 = newGen(String::fromStr("h_swl3"));
+    let swlOut: List<String> = [];
+    rH6 = emitTagSwitchLines(&mut gH6, &mut swlOut, &badTag3, "%slot", 2, "done");
+    if !gH6.error.contains("Unsupported enum tag width") || size(&swlOut) != 0 {
+        return failMsg("emitTagSwitchLines(bytes=3) must fail closed");
+    };
+    gH7 = newGen(String::fromStr("h_sp3"));
+    rH7 = staticTagPiece(&mut gH7, &badTag3, 1);
+    if !gH7.error.contains("Unsupported enum tag width") || !(rH7 is Option::None) {
+        return failMsg("staticTagPiece(bytes=3) must fail closed");
+    };
+
+    // Hardening: tag.bytes == 0 skips tag switch cleanly across emitFunction, drop, print, and static records,
+    // and print still derives `enumKind` from TypeDecl::DEnum even when `tag.tagged == false`.
+    dZero1 = setLayoutAt(&mut cx, 1, Layout { size: 24, align: 8 }, DeclLayout {
+        tag: TagLayout { tagged: true, offset: 0, bytes: 0 },
+        variantOffsets: [[], [16, 8, 0], [0], [0]]
+    });
+    dZero2 = setLayoutAt(&mut cx, 2, Layout { size: 16, align: 8 }, DeclLayout {
+        tag: TagLayout { tagged: false, offset: 0, bytes: 0 },
+        variantOffsets: [[], [8, 0]]
+    });
+    poolZ = emptyConstPool();
+    fnZ = emitFunction(&cx, false, String::fromStr("@fn.use_enum"), &fEnum, &mut poolZ, false);
+    if !fnZ.ok { return failMsg("tag.bytes == 0 must emit cleanly in emitFunction"); };
+    irZ = joinLines(&fnZ.lines);
+    if irZ.contains("switch ") || irZ.contains("icmp eq ") {
+        return failMsg("tag.bytes == 0 must skip tag switch and tag icmp cleanly");
+    };
+    gDz = newGen(String::fromStr("drop_z"));
+    drZ = joinLines(dropOnlyFunctions(&mut gDz, &cx, &prog, [clone(eTy)]));
+    if size(&gDz.error.bytes) > 0 || drZ.contains("switch ") || drZ.contains("%tag") {
+        return failMsg("tag.bytes == 0 must skip tag switch cleanly in drop helper");
+    };
+    gPz = newGen(String::fromStr("print_z"));
+    prZ = joinLines(printFunctions(&mut gPz, &cx, [clone(eTy)]));
+    if size(&gPz.error.bytes) > 0 || prZ.contains("switch ") || prZ.contains("%tag") {
+        return failMsg("tag.bytes == 0 must skip tag switch cleanly in print helper");
+    };
+    gSz = newGen(String::fromStr("se_z"));
+    poolSz = emptyConstPool();
+    symSz = constantStaticRecord(&mut gSz, &mut poolSz, &cx, &seTy, &seConst);
+    if size(&gSz.error.bytes) > 0 || size(&poolSz.statics) != 1 {
+        return failMsg("tag.bytes == 0 must emit static record cleanly without tag piece");
+    };
+    lineSz = clone(get(&poolSz.statics, 0).line);
+    if !lineSz.contains("<{ i64, i8, [7 x i8] }> <{ i64 99, i8 5, [7 x i8] zeroinitializer }>") {
+        return failMsg("tag.bytes == 0 static enum must omit tag piece");
+    };
+
+    // Static enum tag piece extending past type size (`pos > total`) must fail closed.
+    dPastE = setLayoutAt(&mut cx, 2, Layout { size: 16, align: 8 }, DeclLayout {
+        tag: TagLayout { tagged: true, offset: 16, bytes: 4 },
+        variantOffsets: [[], [8, 0]]
+    });
+    gPastE = newGen(String::fromStr("se_past"));
+    poolPastE = emptyConstPool();
+    symPastE = constantStaticRecord(&mut gPastE, &mut poolPastE, &cx, &seTy, &seConst);
+    if !gPastE.error.contains("Static record layout exceeds type size") {
+        return failMsg("static enum tag extending past type size must fail closed");
+    };
+    return 0;
+};
+
+fn testTaglessEnumPrintLabelAndBadSeqPrint() -> Int ~ {
+    // Verify `printFunctionBodyLines` derives `enumKind` from `TypeDecl::DEnum` (not `tag.tagged`)
+    // so a tagless generic enum still prints `Base::Variant` instead of `Base`, and early-returns on `!so.ok`.
+    singleTy = namedTy(0, "OnlyE<Int>");
+    badSeqTy = namedTy(1, "BadSeq");
+    types = [
+        TypeDecl::DEnum { defId: 0, name: String::fromStr("OnlyE<Int>"), variants: [
+            Variant { name: String::fromStr("OnlyE<Int>::One"), fields: [fieldDecl("v", Type::TInt)] }
+        ] },
+        TypeDecl::DStruct { defId: 1, name: String::fromStr("BadSeq"), fields: [
+            fieldDecl("addr", Type::TAddr { inner: Box::new(Type::TInt) })
+        ] }
+    ];
+    meta = noMeta();
+    dIdx = indexProgramTypes(&mut meta, &types);
+    prog = Program {
+        defs: [],
+        types: types,
+        functions: [],
+        entry: dummyMain(),
+        meta: meta
+    };
+    cx = contextOf(&prog);
+    cx.storage.printBases.insert(String::fromStr("OnlyE<Int>"), String::fromStr("OnlyE"));
+    dTagless = setLayoutAt(&mut cx, 0, Layout { size: 8, align: 8 }, DeclLayout {
+        tag: TagLayout { tagged: false, offset: 0, bytes: 0 },
+        variantOffsets: [[0]]
+    });
+    gP = newGen(String::fromStr("print_tagless_enum"));
+    pr = joinLines(printFunctions(&mut gP, &cx, [clone(singleTy)]));
+    // Byte 58 is ':', written twice for "OnlyE::One"; a struct (`enumKind == false`) would print only "OnlyE".
+    if size(&gP.error.bytes) > 0 || pr.contains("switch ") || pr.contains("%tag")
+        || !pr.contains("call i64 @tersus_writeByte(i64 58)") {
+        return failMsg("tagless DEnum print must skip switch and keep Enum::Variant label");
+    };
+
+    cx.storage.seqTypes.insert(String::fromStr("BadSeq"));
+    gBadSeq = newGen(String::fromStr("print_bad_seq"));
+    prBadSeq = joinLines(printFunctions(&mut gBadSeq, &cx, [clone(badSeqTy)]));
+    if !gBadSeq.error.contains("Sequence struct does not match")
+        || prBadSeq.contains("%addrp") || prBadSeq.contains("%lenp") {
+        return failMsg("printFunctionBodyLines must early-return on !so.ok");
+    };
     return 0;
 };
 
@@ -619,6 +880,8 @@ rc2 = testEnumTagAndVariantMutation();
 if rc2 != 0 { return rc2; };
 rc3 = testSeqAndSliceMutation();
 if rc3 != 0 { return rc3; };
+rc4 = testTaglessEnumPrintLabelAndBadSeqPrint();
+if rc4 != 0 { return rc4; };
 "LAYOUT_OFFSETS_STEP1_MUTATION_OK\n".print();
 return 0;
 '''
@@ -787,6 +1050,44 @@ return get(arr, 0) +% get(arr, 2) +% s.bytes.len +% (*b).1;
 """,
         "67\n",
     ),
+    (
+        "tuple_clone_and_mut_borrow",
+        """
+t = (toByte(3), [10, 20], 7);
+t2 = clone(t);
+r = &mut t2.2;
+*r = *r +% 5;
+return toInt(t.0) +% size(&t.1) +% size(&t2.1) +% t2.2;
+""",
+        "19\n",
+    ),
+    (
+        "enums_arity_1_2_3_4_and_zst",
+        """
+struct Zst { };
+enum One { A { z: Zst, x: Int } };
+enum Two { L { a: Byte }, R { b: Int } };
+enum Three { X, Y { n: Int }, Z { p: Byte, q: Bool } };
+fn evalThree(v: &Three) -> Int {
+    match v {
+        Three::X => { return 1; },
+        Three::Y { n } => { return n; },
+        Three::Z { p, q } => { return toInt(p) +% (if q { 10 } else { 0 }); },
+    };
+};
+o = One::A { z: Zst { }, x: 5 };
+t1 = Two::L { a: toByte(2) };
+t2 = Two::R { b: 8 };
+h1 = Three::X;
+h2 = Three::Y { n: 20 };
+h3 = Three::Z { p: toByte(4), q: true };
+vOne = match o { One::A { z: _, x } => x };
+vT1 = match t1 { Two::L { a } => toInt(a), Two::R { b } => b };
+vT2 = match t2 { Two::L { a } => toInt(a), Two::R { b } => b };
+return vOne +% vT1 +% vT2 +% evalThree(&h1) +% evalThree(&h2) +% evalThree(&h3);
+""",
+        "50\n",
+    ),
 ]
 
 
@@ -835,10 +1136,44 @@ def run_runtime_programs(compiler: str) -> None:
             raise AssertionError(f"{name}: expected {expected!r}, got {res.stdout!r}")
 
 
+def run_ir_byte_identical_check(base_compiler: str, head_compiler: str) -> None:
+    for name, src, _expected in RUNTIME_PROGRAMS:
+        r_base = subprocess.run(
+            [base_compiler, "llvm", "-"],
+            cwd=REPO,
+            input=src,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        if r_base.returncode != 0:
+            raise AssertionError(f"base llvm {name} failed (rc={r_base.returncode}):\n{r_base.stderr}")
+        r_head = subprocess.run(
+            [head_compiler, "llvm", "-"],
+            cwd=REPO,
+            input=src,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        if r_head.returncode != 0:
+            raise AssertionError(f"head llvm {name} failed (rc={r_head.returncode}):\n{r_head.stderr}")
+        if r_base.stdout != r_head.stdout:
+            raise AssertionError(
+                f"{name}: LLVM IR differs between base ({len(r_base.stdout)} B) and head ({len(r_head.stdout)} B)"
+            )
+        print(f"IR_IDENTICAL {name} {len(r_head.stdout)}")
+
+
 def main() -> int:
-    compiler = sys.argv[1] if len(sys.argv) > 1 else "./tersus"
-    run_mutation_pairs(compiler)
-    run_runtime_programs(compiler)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("compiler", nargs="?", default="./tersus")
+    parser.add_argument("--base-compiler", default=None, help="optional Step 1 compiler to assert byte-identical LLVM IR")
+    args = parser.parse_args()
+    run_mutation_pairs(args.compiler)
+    run_runtime_programs(args.compiler)
+    if args.base_compiler:
+        run_ir_byte_identical_check(args.base_compiler, args.compiler)
     print("LAYOUT_OFFSETS_STEP1_OK")
     return 0
 
