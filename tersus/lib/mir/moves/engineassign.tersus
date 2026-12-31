@@ -97,6 +97,7 @@ import mir::moves::domain {
     ancestorsOrSelf,
     loansOfState,
     mutableHolderLoan,
+    LoanRow,
     loanRows,
     loanPlacesOf,
     callersPlace,
@@ -1027,6 +1028,43 @@ fn assignThroughVal(
     if size(&merged) = 0 { return []; };
     return sortInts(&merged);
 };
+fn destinationLoanConflict(
+    row: &LoanRow,
+    d: Int,
+    liveAfter: &HashSet<Int>,
+    pendingDrops: &HashSet<Int>,
+    deferredLiveRefs: &HashSet<Int>,
+    inPlace: &List<LoanRow>
+) -> Bool ~ {
+    r = row.refLocal;
+    if row.place.root != d || r = d || deferredLiveRefs.contains(&r) { return false; };
+    if !liveAfter.contains(&r) && !pendingDrops.contains(&r) { return false; };
+    for old in inPlace {
+        if old.refLocal = r && !old.mutable && !row.mutable && old.hasVia = row.hasVia && old.via = row.via && samePlace(&old.place, &row.place) { return false; };
+    };
+    return true;
+};
+fn destinationLoanErrors(
+    fnInfo: &FnInfo,
+    pos: &Pos,
+    d: Int,
+    rows: &List<LoanRow>,
+    liveAfter: &HashSet<Int>,
+    pendingDrops: &HashSet<Int>,
+    deferredLiveRefs: &HashSet<Int>,
+    inPlace: &List<LoanRow>
+) -> List<String> ~ {
+    out = [];
+    for row in rows {
+        if destinationLoanConflict(row, d, liveAfter, pendingDrops, deferredLiveRefs, inPlace) {
+            refDesc = describeLocal(fnInfo, row.refLocal);
+            txt = describeLocal(fnInfo, d).concatStr(" cannot be assigned while it is borrowed by ").concat(&refDesc)
+                .concatStr(": the borrow ends at the last use of ").concat(&refDesc);
+            out.push(message(fnInfo, pos, &txt));
+        };
+    };
+    return out;
+};
 fn assignLoanAndReadErrors(
     mp: &MoveProgram,
     cache: &MoveCache,
@@ -1052,16 +1090,10 @@ fn assignLoanAndReadErrors(
     tag = textStrAt(line, rvPos);
     outErrs = [];
 
-    activeLoans = [];
-    for row in loanRows(mp, cache, fnInfo, st1) {
-        if HashSet::contains(liveNow, &row.refLocal) && row.refLocal != d {
-            activeLoans.push(clone(row));
-        };
-    };
     if hasBorrow {
         anc = ancestorsOrSelf(st1, borrowParents);
-        for row in &activeLoans {
-            if !HashSet::contains(&anc, &row.refLocal) && !HashSet::contains(deferredLiveRefs, &row.refLocal) && overlaps(borrowTarget, &row.place) && (borrowMut || row.mutable) {
+        for row in loanRows(mp, cache, fnInfo, st1) {
+            if liveNow.contains(&row.refLocal) && row.refLocal != d && !HashSet::contains(&anc, &row.refLocal) && !HashSet::contains(deferredLiveRefs, &row.refLocal) && overlaps(borrowTarget, &row.place) && (borrowMut || row.mutable) {
                 refDesc = describeLocal(fnInfo, row.refLocal);
                 suffix = String::new();
                 if borrowMut { suffix = String::fromStr(" for updating"); };
@@ -1072,14 +1104,7 @@ fn assignLoanAndReadErrors(
             };
         };
     } else {
-        for row in &activeLoans {
-            if row.place.root = d && !HashSet::contains(deferredLiveRefs, &row.refLocal) {
-                refDesc = describeLocal(fnInfo, row.refLocal);
-                txt = describeLocal(fnInfo, d).concatStr(" cannot be assigned while it is borrowed by ").concat(&refDesc)
-                    .concatStr(": the borrow ends at the last use of ").concat(&refDesc);
-                outErrs.push(message(fnInfo, pos, &txt));
-            };
-        };
+        outErrs = destinationLoanErrors(fnInfo, pos, d, loanRows(mp, cache, fnInfo, st1), liveNow, &st1.mayLiveDrop, deferredLiveRefs, []);
     };
 
     if isMutRef(ty) {
