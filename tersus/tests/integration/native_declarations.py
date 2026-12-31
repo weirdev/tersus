@@ -23,7 +23,7 @@ def seed_private_cache(root, original_cache):
     cache.mkdir()
     if original_cache:
         for path in Path(original_cache).resolve().glob('*'):
-            if path.name.startswith(('validator-', 'std-cache-')) or path.suffix == '.o':
+            if '.tmp.' not in path.name and (path.name.startswith(('validator-', 'std-cache-', 'verdicts-v2-', 'testrun-v1-')) or path.suffix == '.o'):
                 (cache / path.name).symlink_to(path)
     return cache
 
@@ -253,7 +253,7 @@ def public_suites(root, base_env):
     cache.mkdir()
     if original := base_env.get('TERSUS_CACHE_DIR'):
         for path in Path(original).resolve().iterdir():
-            if path.name.startswith(('validator-', 'std-cache-')) or path.suffix == '.o':
+            if '.tmp.' not in path.name and (path.name.startswith(('validator-', 'std-cache-', 'verdicts-v2-', 'testrun-v1-')) or path.suffix == '.o'):
                 (cache / path.name).symlink_to(path)
     main = root / 'tests/unit/main.tersus'
     main.write_text('test "bad" { return 1; }; test "skipped" { return 77; }; test "good" { };')

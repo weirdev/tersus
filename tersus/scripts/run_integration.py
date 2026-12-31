@@ -72,17 +72,15 @@ def manifest(compiler):
     # Lanes run concurrently; each lane runs its suites in order.
     return [
         Bucket('integration-heavy-a', [
-            Lane(2, [native('mir_passes_and_cli', mir, entry_finish=True)]),
-            Lane(2, [
-                python('opt_replay'),
-                python('counted_loops'),
-                python('native_build_options', env=('TERSUS_THINLTO_JOBS=2',)),
-                Suite('hrtb-pr1', ['bash', 'scripts/check-hrtb-pr1.sh', compiler]),
-            ]),
+            Lane(4, [native('mir_passes_and_cli', mir, entry_finish=True)]),
         ]),
         Bucket('integration-heavy-b1', [
             Lane(2, [
                 python('native_declarations'),
+                python('opt_replay'),
+                python('counted_loops'),
+                python('native_build_options', env=('TERSUS_THINLTO_JOBS=2',)),
+                Suite('hrtb-pr1', ['bash', 'scripts/check-hrtb-pr1.sh', compiler]),
             ]),
             Lane(2, [
                 python('protected_payloads'),
@@ -100,9 +98,6 @@ def manifest(compiler):
                 native('parser_unicode', ('data', 'parser'), entry_finish=True),
                 python('formatter_cli'),
                 python('check_format'),
-                native('worker_pack_origins', mir, (compiler,), entry_finish=True),
-                python('check_pack_origins'),
-                Suite('raw-task-source', ['python3', 'scripts/update_raw_task_source.py', '--check']),
             ]),
             Lane(1, [
                 python('proof_entry_provenance'),
@@ -116,7 +111,7 @@ def manifest(compiler):
             Lane(4, [patterns('c')]),
         ], warm_proof=True),
         Bucket('integration-proof-cache', [
-            Lane(4, [
+            Lane(2, [
                 python('proof_program_cache'),
                 python('ghost_validation_modes'),
                 python('validation_state_local_laws'),
@@ -124,17 +119,23 @@ def manifest(compiler):
                 native('property_models'),
                 *both('inproc_workers'),
                 *both('os_linux_freestanding'),
+            ]),
+            Lane(2, [
                 native('failure_workers', mir),
                 native('native_interfaces', mir, checked=False, entry_finish=True),
                 native('native_lib_build', mir, checked=False, entry_finish=True),
             ]),
         ]),
-        Bucket('integration-patterns-a', [Lane(4, [
-            patterns('a'),
-            Suite('impl-headers', ['bash', 'scripts/check-impl-header-integration.sh', compiler]),
-            native('d2a_partition_stripe', mir, expect_marker='D2A_PARTITION_STRIPE_OK'),
-            *both('native_threads'),
-        ])]),
+        Bucket('integration-patterns-a', [
+            Lane(2, [
+                patterns('a'),
+                Suite('impl-headers', ['bash', 'scripts/check-impl-header-integration.sh', compiler]),
+            ]),
+            Lane(2, [
+                native('d2a_partition_stripe', mir, expect_marker='D2A_PARTITION_STRIPE_OK'),
+                *both('native_threads'),
+            ]),
+        ]),
         Bucket('integration-patterns-b1', [
             Lane(2, [
                 patterns('b1'),
@@ -143,7 +144,15 @@ def manifest(compiler):
             ]),
             Lane(2, [
                 native('mir_passes_and_cli_p2', mir, entry_finish=True),
-                native('cache_and_seed_refusal', ('compiler',), entry_finish=True),
+                python('alloc_attribution'),
+                Suite('validator_observation_launcher', [
+                    'bash', 'tests/integration/check_validator_observation_launcher.sh',
+                    compiler, str(ROOT), os.environ.get('RUNNER_TEMP') or tempfile.gettempdir(),
+                ]),
+                Suite('loop_observation', [
+                    'python3', '-O', 'tests/integration/loop_observation.py',
+                    compiler, str(ROOT), os.environ.get('RUNNER_TEMP') or tempfile.gettempdir(),
+                ]),
             ]),
         ]),
         Bucket('integration-patterns-b2', [
@@ -155,11 +164,15 @@ def manifest(compiler):
         ]),
         Bucket('integration-runtime-a', [
             Lane(2, [
+                native('worker_pack_origins', mir, (compiler,), entry_finish=True),
+                python('check_pack_origins'),
+                Suite('raw-task-source', ['python3', 'scripts/update_raw_task_source.py', '--check']),
                 python('test_supervisor'),
                 Suite('differential_backends', ['python3', '-B', 'scripts/testing/differential.py', compiler, '--suite', 'backends']),
                 Suite('differential_codec', ['python3', '-B', 'scripts/testing/differential.py', compiler, '--suite', 'codec']),
             ]),
             Lane(2, [
+                native('cache_and_seed_refusal', ('compiler',), entry_finish=True),
                 python('failure_stages'),
                 Suite('unit', ['env', 'TERSUS_INTEGRATION_WORKER_ACTIVE=1', compiler, '--freestanding-checked', 'test', '--unit']),
                 python('test_reports'),
@@ -196,16 +209,7 @@ def manifest(compiler):
                 Suite('check-alloc', ['python3', 'scripts/perf_guard.py', 'check-alloc', compiler]),
                 python('test_selection'),
                 *both('mt_alloc_cache'),
-                python('alloc_attribution'),
                 *both('alloc_reclaim_freestanding', entry_finish=True),
-                Suite('validator_observation_launcher', [
-                    'bash', 'tests/integration/check_validator_observation_launcher.sh',
-                    compiler, str(ROOT), os.environ.get('RUNNER_TEMP') or tempfile.gettempdir(),
-                ]),
-                Suite('loop_observation', [
-                    'python3', '-O', 'tests/integration/loop_observation.py',
-                    compiler, str(ROOT), os.environ.get('RUNNER_TEMP') or tempfile.gettempdir(),
-                ]),
                 patterns('b2a'),
             ]),
         ]),

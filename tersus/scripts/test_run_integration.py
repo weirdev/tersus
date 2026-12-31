@@ -47,9 +47,10 @@ class ManifestTest(unittest.TestCase):
             f'post-prepare CI runner cap exceeded: {len(corpus_shards)} corpus + {len(shards)} integration + {bootstrap_units} bootstrap > 20',
         )
         parallel = {
-            'integration-heavy-a': [2, 2],
             'integration-heavy-b1': [2, 2],
             'integration-proof-helper': [1, 1, 4],
+            'integration-proof-cache': [2, 2],
+            'integration-patterns-a': [2, 2],
             'integration-patterns-b1': [2, 2], 'integration-patterns-b2': [2, 2],
             'integration-runtime-a': [2, 2], 'integration-runtime-b': [2, 2],
         }
@@ -110,17 +111,18 @@ class ManifestTest(unittest.TestCase):
                 'env', 'TERSUS_THINLTO_JOBS=2', 'python3', f'tests/integration/{suite.name}.py', './tersus',
             ])
         self.assertEqual([[s.name for s in lane.suites] for lane in heavy_a.lanes], [
-            ['mir_passes_and_cli:checked'], ['opt_replay', 'counted_loops', 'native_build_options', 'hrtb-pr1'],
-        ])
-        self.assertEqual(heavy_a.lanes[1].suites[-2].argv, [
-            'env', 'TERSUS_THINLTO_JOBS=2', 'python3', 'tests/integration/native_build_options.py', './tersus',
+            ['mir_passes_and_cli:checked'],
         ])
         self.assertEqual([[s.name for s in lane.suites] for lane in patterns_b1.lanes], [
             ['flat-patterns-b1', 'profile_build', 'profile_entry'],
-            ['mir_passes_and_cli_p2:checked', 'cache_and_seed_refusal:checked'],
+            ['mir_passes_and_cli_p2:checked', 'alloc_attribution',
+             'validator_observation_launcher', 'loop_observation'],
         ])
         self.assertEqual([s.name for s in heavy_b1.lanes[0].suites],
-                         ['native_declarations'])
+                         ['native_declarations', 'opt_replay', 'counted_loops', 'native_build_options', 'hrtb-pr1'])
+        self.assertEqual(heavy_b1.lanes[0].suites[-2].argv, [
+            'env', 'TERSUS_THINLTO_JOBS=2', 'python3', 'tests/integration/native_build_options.py', './tersus',
+        ])
         self.assertEqual([s.name for s in heavy_b1.lanes[1].suites],
                          ['protected_payloads', 'protected_payload_units:checked', 'selected_imports:fast'])
         self.assertEqual([[s.name for s in lane.suites] for lane in heavy_b2.lanes], [
@@ -129,39 +131,39 @@ class ManifestTest(unittest.TestCase):
         proof_helper = buckets['integration-proof-helper']
         self.assertEqual([s.name for s in proof_helper.lanes[0].suites], [
             'validation_sites', 'proofedit_overlay', 'parser_unicode:checked', 'formatter_cli', 'check_format',
-            'worker_pack_origins:checked', 'check_pack_origins', 'raw-task-source',
         ])
-        self.assertEqual(proof_helper.lanes[0].suites[-1].argv[1:], ['scripts/update_raw_task_source.py', '--check'])
         self.assertEqual([s.name for s in proof_helper.lanes[1].suites], [
             'proof_entry_provenance', 'proof_helper', 'elf_audit_test:checked',
             'direct_loop_guards', 'clone_elision', 'worker_wire',
         ])
-        self.assertEqual([s.name for s in proof_cache.lanes[0].suites], [
-            'proof_program_cache', 'ghost_validation_modes', 'validation_state_local_laws',
-            'parallel_passes_regression:checked', 'property_models:checked',
-            'inproc_workers:checked', 'inproc_workers:fast',
-            'os_linux_freestanding:checked', 'os_linux_freestanding:fast',
-            'failure_workers:checked', 'native_interfaces:fast', 'native_lib_build:fast',
+        self.assertEqual([[s.name for s in lane.suites] for lane in proof_cache.lanes], [
+            ['proof_program_cache', 'ghost_validation_modes', 'validation_state_local_laws',
+             'parallel_passes_regression:checked', 'property_models:checked',
+             'inproc_workers:checked', 'inproc_workers:fast',
+             'os_linux_freestanding:checked', 'os_linux_freestanding:fast'],
+            ['failure_workers:checked', 'native_interfaces:fast', 'native_lib_build:fast'],
         ])
         patterns_a = buckets['integration-patterns-a']
-        self.assertEqual([s.name for s in patterns_a.lanes[0].suites], [
-            'flat-patterns-a', 'impl-headers', 'd2a_partition_stripe:checked',
-            'native_threads:checked', 'native_threads:fast',
+        self.assertEqual([[s.name for s in lane.suites] for lane in patterns_a.lanes], [
+            ['flat-patterns-a', 'impl-headers'],
+            ['d2a_partition_stripe:checked', 'native_threads:checked', 'native_threads:fast'],
         ])
         self.assertEqual([[s.name for s in lane.suites] for lane in patterns_b2.lanes], [
             ['flat-patterns-b2b'], ['check_max_flow_certificate', 'source_fixtures'],
         ])
         self.assertEqual([[s.name for s in lane.suites] for lane in runtime_a.lanes], [
-            ['test_supervisor', 'differential_backends', 'differential_codec'],
-            ['failure_stages', 'unit', 'test_reports', 'test_schedule:checked',
+            ['worker_pack_origins:checked', 'check_pack_origins', 'raw-task-source',
+             'test_supervisor', 'differential_backends', 'differential_codec'],
+            ['cache_and_seed_refusal:checked', 'failure_stages', 'unit', 'test_reports', 'test_schedule:checked',
              'test_weights', 'test_integration_worker', 'test_ir_coverage', 'test_mutations',
              'mutation_baselines'],
         ])
+        self.assertEqual(runtime_a.lanes[0].suites[2].argv[1:], ['scripts/update_raw_task_source.py', '--check'])
         self.assertEqual([s.name for s in runtime_b.lanes[0].suites[-2:]],
                          ['io_pool_teardown_posix:checked', 'io_pool_teardown_posix:fast'])
         self.assertEqual(runtime_b.lanes[1].suites[0].argv[1:3], ['scripts/perf_guard.py', 'check-alloc'])
-        self.assertEqual([s.name for s in runtime_b.lanes[1].suites[-3:]],
-                         ['validator_observation_launcher', 'loop_observation', 'flat-patterns-b2a'])
+        self.assertEqual([s.name for s in runtime_b.lanes[1].suites[-2:]],
+                         ['alloc_reclaim_freestanding:fast', 'flat-patterns-b2a'])
 
     def test_ci_latency_guardrails(self):
         # 1. No CI-default integration suite may pass --with-* or compile full lib/elaborate unconditionally.
@@ -398,12 +400,12 @@ if sys.argv[1] == os.environ.get('FAIL'):
         result = self.run_cli('worker_pack_origins', stdout='', stderr='worker diagnostic\n')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('worker diagnostic', result.stdout)
-        result = self.run_cli('freestanding_sys', stdout='0\n', fail='-O1')
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn('FAILED: freestanding_sys:checked (status 9)', result.stdout)
         result = self.run_cli('native_interfaces', stdout='0\n', fail='-O1')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('FAILED: native_interfaces:fast (status 9)', result.stdout)
+        result = self.run_cli('mir_passes_cli_subproc', stdout='0\n', fail='-O1')
         self.assertEqual(result.returncode, 9, result.stderr)
-        self.assertIn('FAILED: native_interfaces:fast (status 9)', result.stderr)
+        self.assertIn('FAILED: mir_passes_cli_subproc:checked (status 9)', result.stderr)
 
     def test_runtime_lane_separates_stdout_from_stderr_and_replays_both(self):
         result = self.run_cli('mt_alloc_cache', stdout='diagnostic\n7\n', stderr='0\n')
@@ -426,11 +428,10 @@ if sys.argv[1] == os.environ.get('FAIL'):
     def test_argv_and_selection_order(self):
         result = self.run_cli('env_time_freestanding:fast', 'env_time_freestanding', 'worker_pack_origins')
         self.assertEqual(result.returncode, 0, result.stderr)
-        warm, warm_proof, worker, warm_again, checked, fast = self.calls()
+        warm, worker, warm_again, checked, fast = self.calls()
         self.assertEqual(warm, [['check', 'examples/hello.tersus'], '4', str(self.root), str(self.compiler)])
-        self.assertEqual(warm_proof[0][0], 'proof')
         self.assertEqual(warm_again, warm)
-        self.assertEqual(worker[1], '1')
+        self.assertEqual(worker[1], '2')
         self.assertEqual(worker[0][-1], str(self.compiler))
         self.assertEqual(worker[0][1:7], ['--package-root', f'data={self.root}/lib/data',
                                           '--package-root', f'mir={self.root}/lib/mir',
