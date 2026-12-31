@@ -68,7 +68,8 @@ class ManifestTest(unittest.TestCase):
         for script in ('scripts/check-flat-pattern-integration.sh',
                        'scripts/check-owned-blocking-integration.sh',
                        'scripts/check-impl-header-integration.sh',
-                       'scripts/check-hrtb-pr1.sh'):
+                       'scripts/check-hrtb-pr1.sh',
+                       'scripts/check-hrtb-pr2.sh'):
             shell = (runner.ROOT / script).read_text()
             delegated.update(re.findall(r'tests/integration/([\w.]+)(?![\w./])', shell))
         helpers = {
@@ -81,6 +82,7 @@ class ManifestTest(unittest.TestCase):
             'impl_header_context.tersus',  # check-impl-header-integration.sh --with-context (compiles full lib/elaborate)
             'out_serializer.tersus',  # check-out-serializer.sh (compiles full lib/elaborate)
             'hrtb_elaborate_pr1.tersus',  # check-hrtb-pr1.sh --with-elaborate (compiles full lib/elaborate)
+            'hrtb_proof_engine_pr2.tersus',  # check-hrtb-pr2.sh --with-elaborate (compiles full lib/elaborate)
             'handoff_spawn_failure.py',  # strace/prlimit on an already-built MIR fixture
             # check-formatter-integration.sh (offline unit fixtures; CI keeps formatter_cli.py)
             'formatter_trivia.tersus', 'formatter_imports.tersus', 'formatter_contracts.tersus',
@@ -119,7 +121,7 @@ class ManifestTest(unittest.TestCase):
              'validator_observation_launcher', 'loop_observation'],
         ])
         self.assertEqual([s.name for s in heavy_b1.lanes[0].suites],
-                         ['native_declarations', 'opt_replay', 'counted_loops', 'hrtb-pr1'])
+                         ['native_declarations', 'opt_replay', 'counted_loops', 'hrtb-pr1', 'hrtb-pr2'])
         self.assertEqual([s.name for s in heavy_b1.lanes[1].suites],
                          ['selected_imports:fast'])
         self.assertEqual([[s.name for s in lane.suites] for lane in heavy_b2.lanes], [

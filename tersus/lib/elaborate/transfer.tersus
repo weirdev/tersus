@@ -1,11 +1,13 @@
 import std::core::types { Option };
 
-import data::codec::codec { ClosureMode, closureModeTag, isRegionParamName };
+import data::ast::ast { AstNode, AstWherePred };
+import data::codec::codec { ClosureMode, Type, closureModeTag, isRegionParamName };
 import data::defs::defs { DefKind, LangItem, langItemRoleName };
 import data::meta::meta { opaqueTransferAttr };
 
 import elaborate::common::common { TyKind };
 import elaborate::core { ctorInfoRef, genericRef, instanceFieldsIn, typeCtorsRef };
+import elaborate::records { codecTypeRef, listItems, nameText, nodeRef };
 import elaborate::state {
     St,
     StrPair,
@@ -13,6 +15,7 @@ import elaborate::state {
     argsLen,
     indexIn,
     instanceName,
+    isLifetime,
     isLifetimeKind,
     kindOf,
     nameOf,
@@ -78,10 +81,122 @@ fn evaluateTransfer(st: &mut St, t: Int, need: TransferNeed, fuel: Int) -> Trans
     return verdict;
 };
 
-fn hasTransferBound(st: &St, key: &String, need: TransferNeed) -> Bool ~ {
+fn traitImpliesMarkerRoot(st: &St, trName: &String, marker: &String) -> Bool ~ {
+    let seen: List<String> = [];
+    return traitImpliesMarker(st, trName, marker, &mut seen);
+};
+fn traitImpliesMarker(st: &St, trName: &String, marker: &String, seen: &mut List<String>) -> Bool writes(seen) ~ {
+    if *trName = *marker { return true; };
+    if indexIn(seen, trName) >= 0 { return false; };
+    seen.push(clone(*trName));
+    sIdx = st.traitSupers.lookupIndex(trName);
+    if sIdx >= 0 {
+        sups = st.traitSupers.valueRefAt(sIdx);
+        for i in 0..size(*sups) {
+            if i < size(*sups) {
+                sup = &get(*sups, i);
+                if traitImpliesMarker(st, &(*sup).name, marker, seen) { return true; };
+            };
+        };
+    };
+    wIdx = st.traitWhere.lookupIndex(trName);
+    if wIdx >= 0 {
+        whNode = *st.traitWhere.valueRefAt(wIdx);
+        for pid in listItems(&st.nodes, whNode) {
+            pnr = nodeRef(&st.nodes, pid);
+            if pnr is Option::Some {
+                pnode = (pnr as Option::Some).value;
+                if *pnode is AstNode::WherePred {
+                    wp = &((*pnode) as AstNode::WherePred).value;
+                    predTy = 0 - 1;
+                    predBs = 0 - 1;
+                    if *wp is AstWherePred::TypeBound {
+                        tb = &((*wp) as AstWherePred::TypeBound);
+                        predTy = (*tb).ty;
+                        predBs = (*tb).bs;
+                    } else if *wp is AstWherePred::QuantTypeBound {
+                        qtb = &((*wp) as AstWherePred::QuantTypeBound);
+                        predTy = (*qtb).ty;
+                        predBs = (*qtb).bs;
+                    };
+                    if predTy >= 0 {
+                        tr = codecTypeRef(&st.nodes, predTy);
+                        isSelf = false;
+                        if tr is Option::Some {
+                            tv = (tr as Option::Some).value;
+                            if *tv is Type::TNamed && ((*tv) as Type::TNamed).base.eqStr("Self") { isSelf = true; };
+                            if *tv is Type::TParam && ((*tv) as Type::TParam).name.eqStr("Self") { isSelf = true; };
+                        };
+                        if isSelf {
+                            for bid in listItems(&st.nodes, predBs) {
+                                bnr = nodeRef(&st.nodes, bid);
+                                if bnr is Option::Some {
+                                    bn = (bnr as Option::Some).value;
+                                    bnm = String::new();
+                                    if *bn is AstNode::Bound {
+                                        bnm = nameText(&st.nodes, ((*bn) as AstNode::Bound).value.n);
+                                    } else if *bn is AstNode::QuantBound {
+                                        bnm = nameText(&st.nodes, ((*bn) as AstNode::QuantBound).value.n);
+                                    };
+                                    if size(&bnm.bytes) > 0 && !bnm.startsWith("?") && traitImpliesMarker(st, &bnm, marker, seen) { return true; };
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return false;
+};
+
+fn matchQuantTransferSubj(st: &St, pat: Int, actual: Int, lts: &List<String>, qLk: &mut List<String>, qLv: &mut List<Int>) -> Bool writes(qLk, qLv) ~ {
+    if pat < 0 || actual < 0 { return false; };
+    pa = resolve(st, pat);
+    wa = resolve(st, actual);
+    pxr = tyRef(st, pa);
+    wxr = tyRef(st, wa);
+    if !(pxr is Option::Some) || !(wxr is Option::Some) { return false; };
+    px = (pxr as Option::Some).value;
+    wx = (wxr as Option::Some).value;
+    if (*px).kind = TyKind::LifetimeParam && indexIn(lts, &(*px).name) >= 0 {
+        if !isLifetime(st, wa) { return false; };
+        prev = indexIn(qLk, &(*px).name);
+        if prev >= 0 && prev < size(qLv) { return sameTy(st, get(qLv, prev), wa); };
+        qLk.push(clone((*px).name));
+        qLv.push(wa);
+        return true;
+    };
+    if (*px).kind != (*wx).kind || (*px).n != (*wx).n || (*px).flag != (*wx).flag || (*px).name != (*wx).name { return false; };
+    if size(&(*px).args) != size(&(*wx).args) || size(&(*px).sizes) != size(&(*wx).sizes) || size(&(*px).types) != size(&(*wx).types) { return false; };
+    for i in 0..size(&(*px).args) {
+        if i < size(&(*px).args) && i < size(&(*wx).args) {
+            if !matchQuantTransferSubj(st, get(&(*px).args, i), get(&(*wx).args, i), lts, qLk, qLv) { return false; };
+        };
+    };
+    for i in 0..size(&(*px).sizes) {
+        if i < size(&(*px).sizes) && i < size(&(*wx).sizes) && get(&(*px).sizes, i) != get(&(*wx).sizes, i) { return false; };
+    };
+    for i in 0..size(&(*px).types) {
+        if i < size(&(*px).types) && i < size(&(*wx).types) && get(&(*px).types, i) != get(&(*wx).types, i) { return false; };
+    };
+    return true;
+};
+
+fn hasTransferBound(st: &St, key: &String, subjTy: Int, need: TransferNeed) -> Bool ~ {
     marker = transferMarkerName(need);
     for b in &st.activeBounds {
-        if b.p = *key && traitHasSuperInState(st, &b.n, &marker, 8) { return true; };
+        if b.p = *key && traitImpliesMarkerRoot(st, &b.n, &marker) { return true; };
+    };
+    for qb in &st.defState.activeQuantBounds {
+        if traitImpliesMarkerRoot(st, &qb.n, &marker) {
+            if qb.p = *key { return true; };
+            if subjTy >= 0 {
+                let qLk: List<String> = [];
+                let qLv: List<Int> = [];
+                if matchQuantTransferSubj(st, qb.subjTy, subjTy, &qb.lts, &mut qLk, &mut qLv) { return true; };
+            };
+        };
     };
     // Pack destructuring installs element constraints as synthetic impls scoped to the definition.
     owner = if key.startsWith("$proj ") { clone(*key) } else { parameterOwner(key) };
@@ -98,7 +213,8 @@ fn transferArg(st: &mut St, t: Int, need: TransferNeed, seen: &mut List<(Int, Tr
 };
 
 fn transferType(st: &mut St, t: Int, need: TransferNeed, seen: &mut List<(Int, TransferNeed)>, fuel: Int) -> TransferVerdict ~ {
-    if st.status != 0 || fuel <= 0 { return TransferVerdict::Refused; };
+    if st.status != 0 { return TransferVerdict::Refused; };
+    if fuel <= 0 { return TransferVerdict::Deferred; };
     if need = TransferNeed::Both {
         owned = transferType(st, t, TransferNeed::Send, seen, fuel - 1);
         if owned = TransferVerdict::Refused { return owned; };
@@ -111,12 +227,12 @@ fn transferType(st: &mut St, t: Int, need: TransferNeed, seen: &mut List<(Int, T
         TyKind::Var | TyKind::RegionVar | TyKind::RegionParam | TyKind::SizeVar | TyKind::SizeAssoc => { return TransferVerdict::Deferred; },
         TyKind::Param => {
             key = nameOf(st, r);
-            if hasTransferBound(st, &key, need) { return TransferVerdict::Proved; };
+            if hasTransferBound(st, &key, r, need) { return TransferVerdict::Proved; };
             return TransferVerdict::Deferred;
         },
         TyKind::Proj => {
             key = projOwnerKey(st, r);
-            if hasTransferBound(st, &key, need) { return TransferVerdict::Proved; };
+            if hasTransferBound(st, &key, r, need) { return TransferVerdict::Proved; };
             return TransferVerdict::Deferred;
         },
         TyKind::Closure => {
@@ -145,7 +261,7 @@ fn transferType(st: &mut St, t: Int, need: TransferNeed, seen: &mut List<(Int, T
         TyKind::Named => {
             base = nameOf(st, r);
             if base.eqStr("Self") {
-                if hasTransferBound(st, &base, need) { return TransferVerdict::Proved; };
+                if hasTransferBound(st, &base, r, need) { return TransferVerdict::Proved; };
                 return TransferVerdict::Deferred;
             };
             return transferNamed(st, r, &base, need, seen, fuel - 1);
@@ -371,7 +487,7 @@ fn transferNamedRO(st: &St, ty: Int, base: &String, need: TransferNeed, sendBox:
 };
 
 fn transferBoundVerdict(st: &St, key: &String, need: TransferNeed) -> TransferVerdict ~ {
-    if hasTransferBound(st, key, need) { return TransferVerdict::Proved; };
+    if hasTransferBound(st, key, 0 - 1, need) { return TransferVerdict::Proved; };
     return TransferVerdict::Deferred;
 };
 
@@ -382,7 +498,7 @@ fn transferTypeRORoot(st: &St, t: Int, need: TransferNeed, sendBox: Bool, seen: 
 };
 
 fn transferTypeRO(st: &St, t: Int, need: TransferNeed, sendBox: Bool, pNames: &List<String>, pArgs: &List<Int>, seen: &mut List<(Int, TransferNeed)>, fuel: Int) -> TransferVerdict ~ {
-    if fuel <= 0 { return TransferVerdict::Refused; };
+    if fuel <= 0 { return TransferVerdict::Deferred; };
     if need = TransferNeed::Both {
         owned = transferTypeRO(st, t, TransferNeed::Send, sendBox, pNames, pArgs, seen, fuel - 1);
         if owned = TransferVerdict::Refused { return owned; };

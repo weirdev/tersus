@@ -85,11 +85,13 @@ import elaborate::state {
     argAt,
     checkRefWellFormed,
     collectLifetimesInTy,
+    collectUnknownVars,
     drainPendingProjs,
     expect,
     fail,
     firstText,
     fnTy,
+    headOwnerOfTy,
     indexIn,
     intText,
     isInterface,
@@ -143,6 +145,7 @@ import elaborate::traitresolve {
 import elaborate::traits {
     PackedTemplate,
     checkWhereOutlives,
+    implSpecsOf,
     isFnTrait,
     sortTexts,
     tyHasProj,
@@ -589,18 +592,41 @@ fn canDeferBoundCall(st: &St, name: &String, tm: &Template, forwardAt: Int) -> B
     return true;
 };
 
-fn pendingCallReady(st: &St, pbc: &PendingBoundCall) -> Bool ~ {
+// Whether a type of a template's mentions one of its parameters that the call leaves unknown
+fn mentionsUnknownParam(st: &St, t: Int, tm: &Template, sizeVars: &List<Int>, typeVars: &List<Int>) -> Bool ~ {
+    x = tyAt(st, resolve(st, t));
+    if x.kind = TyKind::Param { return unknownIn(st, nth(typeVars, indexIn(&tm.types, &x.name))); };
+    if x.kind = TyKind::SizeParam { return unknownIn(st, nth(sizeVars, indexIn(&tm.sizes, &x.name))); };
+    for a in &x.args { if mentionsUnknownParam(st, a, tm, sizeVars, typeVars) { return true; }; };
+    return false;
+};
+// Whether meeting a bound on the known type `t` would choose between impls: its arguments are not all known, and more
+// than one impl of the trait may be for the type
+fn boundChooses(st: &St, b: &BoundInfo, t: Int, tm: &Template, sizeVars: &List<Int>, typeVars: &List<Int>) -> Bool ~ {
+    open = false;
+    for a in &b.ts { if mentionsUnknownParam(st, a, tm, sizeVars, typeVars) { open = true; }; };
+    if !open { return false; };
+    own = implSpecsOf(st, &b.n, headOwnerOfTy(st, t));
+    blanket = implSpecsOf(st, &b.n, String::fromStr("$blanket"));
+    return size(&own) > 1 || size(&blanket) > 1 || (size(&own) > 0 && size(&blanket) > 0);
+};
+
+// Whether the call can be completed now: nothing in it is unknown, or a bound of a known type decides something. `sure`:
+// without a bound that would choose between impls.
+fn pendingCallReady(st: &St, pbc: &PendingBoundCall, sure: Bool) -> Bool ~ {
     if !hasUnknownTypeVar(st, &pbc.typeVars) { return true; };
+    decides = false;
     for b in &pbc.tm.bounds {
         if size(&b.ts) > 0 && !isProjOwnerKey(&b.p) {
-            at = indexIn(&pbc.tm.types, &b.p);
-            if at >= 0 && at < size(&pbc.typeVars) {
-                k = kindOf(st, resolve(st, get(&pbc.typeVars, at)));
-                if k != TyKind::Var && k != TyKind::IfaceVar { return true; };
+            t = nth(&pbc.typeVars, indexIn(&pbc.tm.types, &b.p));
+            k = kindOf(st, resolve(st, t));
+            if t >= 0 && k != TyKind::Var && k != TyKind::IfaceVar {
+                if sure && boundChooses(st, b, t, &pbc.tm, &pbc.sizeVars, &pbc.typeVars) { return false; };
+                decides = true;
             };
         };
     };
-    return false;
+    return decides;
 };
 
 fn drainPendingBoundCalls(st: St, fromIdx: Int) -> St [{ affirm fromIdx >= 0; }] [{}] ~ {
@@ -627,6 +653,7 @@ fn drainPendingBoundCalls(st: St, fromIdx: Int) -> St [{ affirm fromIdx >= 0; }]
     remaining = size(&todo);
     while remaining > 0 [{ affirm remaining >= 0; affirm size(done) = size(todo); }] ~ {
         pick = 0 - 1;
+        firstLoose = 0 - 1;
         firstOpen = 0 - 1;
         k = 0;
         while k < size(&todo)
@@ -635,11 +662,17 @@ fn drainPendingBoundCalls(st: St, fromIdx: Int) -> St [{ affirm fromIdx >= 0; }]
         {
             if !get(&done, k) {
                 if firstOpen < 0 { firstOpen = k; };
-                if pendingCallReady(&st, &get(todo, k)) { pick = k; k = size(&todo); } else { k = k + 1; };
+                if pendingCallReady(&st, &get(todo, k), true) { pick = k; k = size(&todo); } else {
+                    if firstLoose < 0 && pendingCallReady(&st, &get(todo, k), false) { firstLoose = k; };
+                    k = k + 1;
+                };
             } else {
                 k = k + 1;
             };
         };
+        // (each call completed may decide what another waits on, so one that would choose between impls goes only when no
+        // other can, and one that nothing decides goes last)
+        if pick < 0 { pick = firstLoose; };
         if pick < 0 { pick = firstOpen; };
         if pick < 0 || pick >= size(&todo) { return st; };
         done.set(pick, true);
@@ -1008,70 +1041,7 @@ fn recordResolvedSpec(active: Bool, names: &List<String>, resolvedSpecs: &mut Ha
     if active && size(names) >= 2 { (*resolvedSpecs).insert(clone(get(names, 0)), clone(get(names, 1))); };
     return 0;
 };
-fn templateBounds(st: St, name: &String, tm: &Template, sizeVars: &List<Int>, typeVars: &List<Int>, resolvedSpecs: &mut HashMap<String, String>) -> St ~ {
-    if size(&(*tm).quantBounds) > 0 {
-        return typeErrorStrS(st, "call to ", catSStr(clone(*name), ": higher-ranked lifetime bounds are not yet supported"));
-    };
-    pending = clone(tm.bounds);
-    while size(pending) > 0 [{}] ~ {
-        st = drainPendingProjs(st);
-        if st.status != 0 { return st; };
-        left = [];
-        for b in &pending {
-            if isProjOwnerKey(&b.p) {
-                // Projection bound (e.g. `where F::Output: Clone` / `where Self::Elem: Clone`):
-                // reconstruct if absent from local ty table, substitute, normalize, defer while TVar remains, never silently skip.
-                st = reconstructProjTy(st, &b.p);
-                pty = st.ty;
-                if pty < 0 {
-                    return typeErrorCat(st, catStrings(catStrS("unresolved projection bound ", b.p), catStrS(": ", b.n)), catStrS(" in call to ", name));
-                };
-                st = substitute(st, pty, &tm.sizes, sizeVars, &tm.types, typeVars);
-                st = normalizeTy(st, st.ty);
-                if st.status != 0 { return st; };
-                t = st.ty;
-                if kindOf(&st, t) = TyKind::Var || tyContainsVar(&st, t) {
-                    left.push(clone(b));
-                } else {
-                    st = checkBoundCore(st, name, &tm.sizes, sizeVars, &tm.types, typeVars, b, t, false);
-                    if st.status != 0 { return st; };
-                    dRs1 = recordResolvedSpec(!st.defChecking && st.implAssocTypes.size() > 0 && (st.traitAssocTypes.contains(&b.n) || st.traitSupers.contains(&b.n) || st.traitWhere.contains(&b.n)), &st.names, resolvedSpecs);
-                };
-            } else {
-                at = indexIn(&tm.types, &b.p);
-                t = 0 - 1;
-                if at >= 0 && at < size(typeVars) {
-                    dP4v135 = zonk(&mut st, get(typeVars, at));
-                    t = st.ty;
-                } else {
-                    st = simpleTy(st, TyKind::Int);
-                    t = st.ty;
-                };
-                waitIface = false;
-                if isInterfaceParamName(&b.n) {
-                    bi = indexIn(&tm.types, &b.n);
-                    if bi >= 0 && bi < size(typeVars) {
-                        dP4r1 = zonk(&mut st, get(typeVars, bi));
-                        if kindOf(st, st.ty) = TyKind::IfaceVar { waitIface = true; };
-                    };
-                };
-                if kindOf(st, t) = TyKind::Var || kindOf(st, t) = TyKind::IfaceVar || waitIface { left.push(clone(b)); } else {
-                    st = checkBoundCore(st, name, &tm.sizes, sizeVars, &tm.types, typeVars, b, t, false);
-                    if st.status != 0 { return st; };
-                    dRs2 = recordResolvedSpec(!st.defChecking && st.implAssocTypes.size() > 0 && (st.traitAssocTypes.contains(&b.n) || st.traitSupers.contains(&b.n) || st.traitWhere.contains(&b.n)), &st.names, resolvedSpecs);
-                };
-            };
-        };
-        if size(left) = size(pending) {
-            firstLeft = get(left, 0);
-            if isProjOwnerKey(&firstLeft.p) {
-                return typeErrorCat(st, catStrings(catStrS("cannot resolve projection bound ", firstLeft.p), catStrS(": ", firstLeft.n)), catStrS(" in call to ", name));
-            };
-            return typeErrorSStr(st, cat3S(catStrS("the type ", firstLeft.p), " of ", name), " cannot be worked out from its arguments");
-        };
-        pending = left;
-    };
-    // Enforce template associated-type equality constraints (`Trait<Assoc = Ty>` / `where T::Assoc = Ty`)
+fn templateProjEqs(st: St, name: &String, tm: &Template, sizeVars: &List<Int>, typeVars: &List<Int>) -> St ~ {
     for pe in &tm.projEqs {
         st = substitute(st, pe.lhs, &tm.sizes, sizeVars, &tm.types, typeVars);
         lhsI = st.ty;
@@ -1097,6 +1067,128 @@ fn templateBounds(st: St, name: &String, tm: &Template, sizeVars: &List<Int>, ty
             };
         };
     };
+    return st;
+};
+// The associated equalities that decide something now: one side known, the other with an unknown in it. A bound on what
+// they decide is then met at that type, not at the first one an impl offers. One that fails is left for templateProjEqs to
+// report, in its place after the bounds.
+fn templateReadyProjEqs(st: St, tm: &Template, sizeVars: &List<Int>, typeVars: &List<Int>) -> St ~ {
+    for pe in &tm.projEqs {
+        st = substitute(st, pe.lhs, &tm.sizes, sizeVars, &tm.types, typeVars);
+        lhsI = st.ty;
+        st = substitute(st, pe.rhs, &tm.sizes, sizeVars, &tm.types, typeVars);
+        rhsI = st.ty;
+        lhsKnown = !unknownIn(&st, lhsI);
+        known = if lhsKnown { lhsI } else { rhsI };
+        open = if lhsKnown { rhsI } else { lhsI };
+        if !unknownIn(&st, known) && unknownIn(&st, open) && kindOf(&st, resolve(&st, open)) != TyKind::Proj {
+            st = normalizeTy(st, known);
+            if st.status != 0 {
+                st.status = 0;
+                noMsg = String::new(); st.msg = noMsg;
+            } else {
+                knownN = st.ty;
+                // (a projection left is a type of its own only for a type parameter: any other lacks the impl)
+                ownerK = kindOf(&st, resolve(&st, argAt(&st, knownN, 0)));
+                if kindOf(&st, knownN) != TyKind::Proj || ownerK = TyKind::Param || ownerK = TyKind::Proj { st = unify(st, knownN, open); };
+                if st.status != 0 { return st; };
+            };
+        };
+    };
+    return st;
+};
+// How many inference variables a call's arguments still hold
+fn callUnknowns(st: &St, sizeVars: &List<Int>, typeVars: &List<Int>) -> Int ~ {
+    let vars: List<Int> = [];
+    for v in sizeVars { dS = collectUnknownVars(st, v, &mut vars); };
+    for v in typeVars { dT = collectUnknownVars(st, v, &mut vars); };
+    return size(&vars);
+};
+fn templateBounds(st: St, name: &String, tm: &Template, sizeVars: &List<Int>, typeVars: &List<Int>, resolvedSpecs: &mut HashMap<String, String>) -> St ~ {
+    if size(&(*tm).quantBounds) > 0 {
+        return typeErrorStrS(st, "call to ", catSStr(clone(*name), ": higher-ranked lifetime bounds are not yet supported"));
+    };
+    pending = clone(tm.bounds);
+    // (while an equality may still decide a bound's arguments, one that would choose between impls is held; when nothing
+    // else goes on, the first held is let choose)
+    choose = false;
+    while size(pending) > 0 [{}] ~ {
+        st = drainPendingProjs(st);
+        if st.status != 0 { return st; };
+        st = templateReadyProjEqs(st, tm, sizeVars, typeVars);
+        if st.status != 0 { return st; };
+        left = [];
+        held = false;
+        for b in &pending {
+            t = 0 - 1;
+            wait = false;
+            if isProjOwnerKey(&b.p) {
+                // Projection bound (e.g. `where F::Output: Clone` / `where Self::Elem: Clone`):
+                // reconstruct if absent from local ty table, substitute, normalize, defer while TVar remains, never silently skip.
+                st = reconstructProjTy(st, &b.p);
+                pty = st.ty;
+                if pty < 0 {
+                    return typeErrorCat(st, catStrings(catStrS("unresolved projection bound ", b.p), catStrS(": ", b.n)), catStrS(" in call to ", name));
+                };
+                st = substitute(st, pty, &tm.sizes, sizeVars, &tm.types, typeVars);
+                st = normalizeTy(st, st.ty);
+                if st.status != 0 { return st; };
+                t = st.ty;
+                wait = tyContainsVar(&st, t);
+            } else {
+                at = indexIn(&tm.types, &b.p);
+                if at >= 0 && at < size(typeVars) {
+                    dP4v135 = zonk(&mut st, get(typeVars, at));
+                    t = st.ty;
+                } else {
+                    st = simpleTy(st, TyKind::Int);
+                    t = st.ty;
+                };
+                if isInterfaceParamName(&b.n) {
+                    bi = indexIn(&tm.types, &b.n);
+                    if bi >= 0 && bi < size(typeVars) {
+                        dP4r1 = zonk(&mut st, get(typeVars, bi));
+                        if kindOf(st, st.ty) = TyKind::IfaceVar { wait = true; };
+                    };
+                };
+                if kindOf(st, t) = TyKind::Var || kindOf(st, t) = TyKind::IfaceVar { wait = true; };
+            };
+            chooses = !wait && boundChooses(&st, b, t, tm, sizeVars, typeVars);
+            if wait || (chooses && !choose) {
+                left.push(clone(b));
+                if chooses { held = true; };
+            } else {
+                if chooses { choose = false; };
+                st = checkBoundCore(st, name, &tm.sizes, sizeVars, &tm.types, typeVars, b, t, false);
+                if st.status != 0 { return st; };
+                dRs1 = recordResolvedSpec(!st.defChecking && st.implAssocTypes.size() > 0 && (st.traitAssocTypes.contains(&b.n) || st.traitSupers.contains(&b.n) || st.traitWhere.contains(&b.n)), &st.names, resolvedSpecs);
+            };
+        };
+        stuck = size(left) = size(pending);
+        choose = stuck && held;
+        if stuck && !held {
+            // (an associated equality whose own subject is known can still decide what the bounds left wait on, as
+            // `P::Out = U` does for `U: Clone`: the equalities are read before the bounds are given up)
+            settled = false;
+            if size(&tm.projEqs) > 0 {
+                unknownBefore = callUnknowns(&st, sizeVars, typeVars);
+                st = templateProjEqs(st, name, tm, sizeVars, typeVars);
+                if st.status != 0 { return st; };
+                settled = callUnknowns(&st, sizeVars, typeVars) < unknownBefore;
+            };
+            if !settled && size(left) > 0 {
+                firstLeft = get(left, 0);
+                if isProjOwnerKey(&firstLeft.p) {
+                    return typeErrorCat(st, catStrings(catStrS("cannot resolve projection bound ", firstLeft.p), catStrS(": ", firstLeft.n)), catStrS(" in call to ", name));
+                };
+                return typeErrorSStr(st, cat3S(catStrS("the type ", firstLeft.p), " of ", name), " cannot be worked out from its arguments");
+            };
+        };
+        pending = left;
+    };
+    // Enforce template associated-type equality constraints (`Trait<Assoc = Ty>` / `where T::Assoc = Ty`)
+    st = templateProjEqs(st, name, tm, sizeVars, typeVars);
+    if st.status != 0 { return st; };
     // Enforce template associated-constant equality constraints (`Trait<CONST = N>` / `where const ... = N`)
     if size(&tm.constEqs) > 0 {
         ceLabel = catStrS("call to ", name);

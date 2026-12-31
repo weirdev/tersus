@@ -105,6 +105,14 @@ import elaborate::out {
     emitNameS
 };
 import elaborate::proofs { rewriteOldStatements };
+pub import elaborate::quantproof {
+    QuantOutcome,
+    inferQuantBounds,
+    proveQuantBound,
+    proveQuantBoundWith,
+    proveQuantBounds,
+    solveQuantObligations
+};
 import elaborate::records {
     listIsEmpty,
     listLen,
@@ -131,7 +139,7 @@ import elaborate::records {
     codecLifetimeAt
 };
 import elaborate::refs { fromsOfStr, putRefResult };
-import elaborate::state {
+import elaborate::state { boundCallInsert, boundCallPos, copyBoundCallTable, emptyBoundCallTable, fnTraitKindFromTag, fnTraitKindTag,
     StrPair,
     TraitLookup,
     isProjOwnerKey,
@@ -623,9 +631,9 @@ fn isDropImplFn(st: &St, name: &String) -> Bool ~ {
             return *st.defState.fnTraitName.valueRefAt(trIdx) = dropTrait && st.defState.fnMethodName.valueRefAt(mIdx).eqStr("drop");
         };
     };
-    bcIdx = st.defState.boundCalls.lookupIndex(name);
-    if bcIdx >= 0 {
-        bc = st.defState.boundCalls.valueRefAt(bcIdx);
+    bcP = boundCallPos(&st.defState.boundCalls, name);
+    if bcP >= 0 && bcP < size(&st.defState.boundCalls.pool) {
+        bc = &get(st.defState.boundCalls.pool, bcP);
         return baseNameOf(&(*bc).traitName).sameString(&dropTrait) && (*bc).method.eqStr("drop");
     };
     return false;
@@ -1220,7 +1228,7 @@ fn validateLoadedDropProvider(st: St) -> St ~ {
     whIdx = st.traitWhere.lookupIndex(&dropProv);
     whNode = if whIdx >= 0 { *st.traitWhere.valueRefAt(whIdx) } else { 0 - 1 };
     fkIdx = st.defState.fnTraitKinds.lookupIndex(&dropProv);
-    fkOpt = if fkIdx >= 0 { Option::Some { value: *st.defState.fnTraitKinds.valueRefAt(fkIdx) } } else { Option::None };
+    fkOpt = if fkIdx >= 0 { Option::Some { value: fnTraitKindFromTag(*st.defState.fnTraitKinds.valueRefAt(fkIdx)) } } else { Option::None };
     errLd = validateDropProviderTraitErr(&st, &dropProv, &params, supersCount, &fns, itemsCount, fkOpt, whNode);
     if size(&errLd.bytes) > 0 { return typeError(st, errLd); };
     return st;
@@ -1890,7 +1898,7 @@ fn checkTraitOneMethod(st: St, name: &String, params: &List<String>, f: Int, sel
             savedRefResultFroms = if methodProof { clone(st.refResultFroms) } else { [] };
             savedBoundStubs = if methodProof { clone(st.boundStubs) } else { HashMap::new() };
             savedBoundStubSigs = if methodProof { clone(st.boundStubSigs) } else { [] };
-            savedBoundCalls = if methodProof { clone(st.defState.boundCalls) } else { HashMap::new() };
+            savedBoundCalls = if methodProof { copyBoundCallTable(&st.defState.boundCalls) } else { emptyBoundCallTable() };
             savedFnTargetName = if methodProof { clone(st.defState.fnTargetName) } else { HashMap::new() };
             if methodProof {
                 methodBounds = clone(st.activeBounds);
@@ -1964,7 +1972,7 @@ fn checkTraitMethodsPhase(st: St, name: &String, params: &List<String>, supers: 
     outerTrRefFroms = clone(st.refResultFroms);
     outerTrBoundStubs = clone(st.boundStubs);
     outerTrBoundStubSigs = clone(st.boundStubSigs);
-    outerTrBoundCalls = clone(st.defState.boundCalls);
+    outerTrBoundCalls = copyBoundCallTable(&st.defState.boundCalls);
     outerTrTraitFns = clone(st.traitFns);
     outerTrTraitParams = clone(st.traitParams);
     // Register traitFns/traitParams temporarily and expand Self: <name> (which transitively expands supertraits
@@ -2278,7 +2286,7 @@ fn checkTrait(st: St, name: String, params: List<String>, supers: List<TraitSupe
     if transferMarkerNeed(&name) is Option::Some && (size(&params) > 0 || size(&supers) > 0 || size(&fns) > 0 || size(&items) > 0 || !listIsEmpty(&st.nodes, whNode) || fnKind is Option::Some) {
         return typeErrorStr(st, "compiler-owned Send and Sync must be empty marker traits");
     };
-    if fnKind is Option::Some { st.defState.fnTraitKinds.insert(clone(name), (fnKind as Option::Some).value); };
+    if fnKind is Option::Some { st.defState.fnTraitKinds.insert(clone(name), fnTraitKindTag((fnKind as Option::Some).value)); };
     if !(fnKind is Option::None) && HashSet::contains(&st.traits, &name) {
         tpIdx = st.traitParams.lookupIndex(&name);
         tpLen = if tpIdx >= 0 { size(st.traitParams.valueRefAt(tpIdx)) } else { 0 };
@@ -2373,7 +2381,7 @@ fn checkTrait(st: St, name: String, params: List<String>, supers: List<TraitSupe
     stubFns = clone(fns);
     stubParams = clone(params);
     st.traits.insertBorrowed(&name); st.traitFns.insert(clone(name), fns); st.traitParams.insert(clone(name), params); st.traitSupers.insert(clone(name), supers);
-    if fnKind is Option::Some { st.defState.fnTraitKinds.insert(clone(name), (fnKind as Option::Some).value); };
+    if fnKind is Option::Some { st.defState.fnTraitKinds.insert(clone(name), fnTraitKindTag((fnKind as Option::Some).value)); };
     i = 0;
     while i < size(refNames) && i < size(refParams) && i < size(refFroms) [{ affirm i >= 0; }] ~ {
         st = putRefResult(st, clone(get(refNames, i)), clone(get(refParams, i)), clone(get(refFroms, i)));
@@ -2719,7 +2727,7 @@ fn traitStub(st: St, tname: &String, tparams: &List<String>, f: Int, traitConstE
     tm.projEqs = stubProjEqs; tm.constEqs = stubConstEqs; tm.whereNode = stubWhNode;
     stubName = cat3S(catSStr(tname, " for $Self::"), "", fname);
     selfCallName = implFunctionName(&selfOwner, &selfSpec, &fname);
-    st.defState.boundCalls.insert(selfCallName, BoundCallInfo { param: String::fromStr("Self"), traitName: clone(selfSpec), method: clone(fname), stubName: clone(stubName) });
+    dBcIns = boundCallInsert(&mut st.defState.boundCalls, selfCallName, BoundCallInfo { param: String::fromStr("Self"), traitName: clone(selfSpec), method: clone(fname), stubName: clone(stubName) });
     st.defState.traitWrappers.insertBorrowed(&stubName);
     st.defState.traitStubs.insertBorrowed(&stubName);
     st.defState.fnMethodName.insert(clone(stubName), clone(fname));
@@ -3659,20 +3667,24 @@ fn argListOfIn(st: St, nodes: &List<AstNode>, id: Int) -> St ~ {
     stu10 = TE { node: 0 - 1, types: out }; st.te = stu10;
     return st;
 };
-fn argListOf(st: St, id: Int) -> St ~ {
+fn argListIn(st: &mut St, id: Int) -> List<Int> writes(st) ~ {
     out = [];
     for a in listItems(&st.nodes, id) {
         node = nodeIn(&st.nodes, a);
         if node is AstNode::Arg {
             arg = (node as AstNode::Arg).value;
             match arg {
-                AstArg::ArgSize { s: s } => { sz = codecSizeAt(&st.nodes, s); out.push(codecSize(&mut st, &sz)); },
-                AstArg::ArgType { t: t } => { tyc = codecTypeAt(&st.nodes, t); out.push(fromCodec(&mut st, &tyc)); },
-                AstArg::ArgRegion { r: r } => { rg = codecRegionAt(&st.nodes, r); out.push(codecRegion(&mut st, &rg)); },
-                AstArg::ArgLifetime { l: l } => { lt = codecLifetimeAt(&st.nodes, l); out.push(codecLifetime(&mut st, &lt)); },
+                AstArg::ArgSize { s: s } => { sz = codecSizeAt(&st.nodes, s); out.push(codecSize(st, &sz)); },
+                AstArg::ArgType { t: t } => { tyc = codecTypeAt(&st.nodes, t); out.push(fromCodec(st, &tyc)); },
+                AstArg::ArgRegion { r: r } => { rg = codecRegionAt(&st.nodes, r); out.push(codecRegion(st, &rg)); },
+                AstArg::ArgLifetime { l: l } => { lt = codecLifetimeAt(&st.nodes, l); out.push(codecLifetime(st, &lt)); },
             };
         };
     };
+    return out;
+};
+fn argListOf(st: St, id: Int) -> St ~ {
+    out = argListIn(&mut st, id);
     stu10 = TE { node: 0 - 1, types: out }; st.te = stu10;
     return st;
 };
@@ -3884,7 +3896,8 @@ fn templateOf(st: &St, v: Int, bounds: &List<BoundInfo>, boundsNode: Int, fs: &F
     return Template { bounds: clone(bounds), projEqs: [], constEqs: [], quantBounds: [], params: clone(fs.params), ptys: clone(fs.ptys), rty: fs.rty, sizes: clone(fs.sizes), types: clone(fs.types), from: clone(fs.froms), ins: value.ins, outs: value.outs, term: value.term, body: value.stmts, boundsNode: boundsNode, whereNode: 0 - 1, paramsNode: value.ps, sigNode: sig, retNode: 0 - 1 };
 };
 
-// Whether a type still has an unknown in it (templateCall's unknown)
+// Whether a type still has an unknown in it (templateCall's unknown). An unknown lifetime or region is none: what a call
+// leaves of those is given its default later (defaultRegions, drainPendingOutlives), and no impl is chosen by one.
 fn unknownIn(st: &St, t: Int) -> Bool ~ {
     x = tyAt(st, resolve(st, t));
     match x.kind {
@@ -4461,8 +4474,8 @@ fn boundAsImpl(st: St, p: &String, pty: Int, tname: &String, args: &List<Int>) -
         fty = st.ty;
         bname = implFunctionName(&owner, &traitSpec, &fname);
         stubN = cat3S(tname, " for $Self::", fname);
-        if st.defChecking && !HashMap::contains(&st.defState.boundCalls, &bname) { st.defAddedCallKeys.push(clone(bname)); };
-        st.defState.boundCalls.insert(clone(bname), BoundCallInfo { param: clone(p), traitName: clone(traitSpec), method: clone(fname), stubName: stubN });
+        if st.defChecking && !HashMap::contains(&st.defState.boundCalls.idx, &bname) { st.defAddedCallKeys.push(clone(bname)); };
+        dBcIns = boundCallInsert(&mut st.defState.boundCalls, clone(bname), BoundCallInfo { param: clone(p), traitName: clone(traitSpec), method: clone(fname), stubName: stubN });
         st = addAssoc(st, &owner, &fname, &traitSpec);
         if !HashMap::contains(&st.boundStubs, &bname) {
             if st.defChecking { st.defAddedStubKeys.push(clone(bname)); };
@@ -4502,8 +4515,8 @@ fn boundAsImpl(st: St, p: &String, pty: Int, tname: &String, args: &List<Int>) -
         cFty = st.ty;
         cbName = implFunctionName(&owner, &traitSpec, &cMethod);
         cStubN = cat3S(tname, " for $Self::", cMethod);
-        if st.defChecking && !HashMap::contains(&st.defState.boundCalls, &cbName) { st.defAddedCallKeys.push(clone(cbName)); };
-        st.defState.boundCalls.insert(clone(cbName), BoundCallInfo { param: clone(p), traitName: clone(traitSpec), method: clone(cMethod), stubName: cStubN });
+        if st.defChecking && !HashMap::contains(&st.defState.boundCalls.idx, &cbName) { st.defAddedCallKeys.push(clone(cbName)); };
+        dBcIns = boundCallInsert(&mut st.defState.boundCalls, clone(cbName), BoundCallInfo { param: clone(p), traitName: clone(traitSpec), method: clone(cMethod), stubName: cStubN });
         st = addAssoc(st, &owner, &cMethod, &traitSpec);
         if !HashMap::contains(&st.boundStubs, &cbName) {
             if st.defChecking { st.defAddedStubKeys.push(clone(cbName)); };
@@ -4555,7 +4568,7 @@ fn collapseFnTraitWantedArg(st: &St, traitName: &String, idx: Int, argTy: Int) -
 fn fnTraitKindOf(st: &St, name: &String) -> Option<FnTraitKind> ~ {
     idx = st.defState.fnTraitKinds.lookupIndex(name);
     if idx >= 0 {
-        return Option::Some { value: *st.defState.fnTraitKinds.valueRefAt(idx) };
+        return Option::Some { value: fnTraitKindFromTag(*st.defState.fnTraitKinds.valueRefAt(idx)) };
     };
     return Option::None;
 };
