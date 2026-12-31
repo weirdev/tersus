@@ -2528,6 +2528,8 @@ fn traitDefaultTemplate(st: St, tname: &String, tparams: &List<String>, f: Int, 
         ins: tf.ins, outs: tf.outs, term: tf.term, body: bodyId,
         boundsNode: boundsNode, whereNode: defWhNode, paramsNode: tf.ps, sigNode: sigNode, retNode: 0 - 1
     };
+    st = resolveTemplateSizes(st, &mut tm);
+    if st.status != 0 { return st; };
     st.templates.insert(clone(dname), tm);
     st.defQueue.push(clone(dname));
     st.derivedFns.push(clone(dname));
@@ -3732,6 +3734,46 @@ fn checkBoundTrait(st: St, b: &BoundInfo, noTypesWhere: String, whereText: Strin
 
 // fn name<bounds>(...) at the top: kept, checked against its bounds once the module is, and given to the program with its
 // type parameters (checkDefinitions)
+fn namesAssocSize(st: &St, ptys: &List<Int>, rty: Int) -> Bool ~ {
+    for t in ptys { if tyContainsAssocSize(st, t) { return true; }; };
+    return tyContainsAssocSize(st, rty);
+};
+// Its bounds say what trait, with what arguments, the size `T::WIDTH` of a signature is of; its own sizes hide constants
+fn resolveSignatureSizes(st: St, fs: &mut FnSig) -> St writes(fs) ~ {
+    if !namesAssocSize(&st, &(*fs).ptys, (*fs).rty) { return st; };
+    outerSizes = mem::replace(&mut st.sizeScope, clone((*fs).sizes));
+    for i in 0..size(&(*fs).ptys) {
+        if st.status = 0 && tyContainsAssocSize(&st, nth(&(*fs).ptys, i)) {
+            st = normalizeHeaderTy(st, nth(&(*fs).ptys, i));
+            if i < size(&(*fs).ptys) { (*fs).ptys.set(i, st.ty); };
+        };
+    };
+    if st.status = 0 && tyContainsAssocSize(&st, (*fs).rty) { st = normalizeHeaderTy(st, (*fs).rty); (*fs).rty = st.ty; };
+    st.sizeScope = outerSizes;
+    return st;
+};
+fn resolveTemplateSizes(st: St, tm: &mut Template) -> St writes(tm) ~ {
+    if !namesAssocSize(&st, &(*tm).ptys, (*tm).rty) { return st; };
+    outerBounds = mem::replace(&mut st.activeBounds, clone((*tm).bounds));
+    fs = FnSig { params: [], ptys: clone((*tm).ptys), rty: (*tm).rty, sizes: clone((*tm).sizes), types: [], writes: [], froms: [] };
+    st = resolveSignatureSizes(st, &mut fs);
+    st.activeBounds = outerBounds;
+    (*tm).ptys = fs.ptys; (*tm).rty = fs.rty;
+    return st;
+};
+// `Self::WIDTH` in a function of a trait is of the trait itself, whatever other bounds a caller's type has
+fn resolveTraitSizes(st: St, tname: &String, params: &List<String>, fs: &mut FnSig) -> St writes(fs) ~ {
+    if !namesAssocSize(&st, &(*fs).ptys, (*fs).rty) { return st; };
+    ts = [];
+    for p in params {
+        if isLifetimeParamName(p) { st = lParam(st, clone(p)); } else { dP = addTyIn(&mut st, Ty { kind: TyKind::Param, name: clone(p), args: [], n: 0, flag: false, sizes: [], types: [] }); };
+        ts.push(st.ty);
+    };
+    outerBounds = mem::replace(&mut st.activeBounds, [BoundInfo { p: String::fromStr("Self"), n: clone(*tname), ts: ts, fnKind: Option::None }]);
+    st = resolveSignatureSizes(st, fs);
+    st.activeBounds = outerBounds;
+    return st;
+};
 fn declareTemplate(st: St, name: String, bounds: List<BoundInfo>, tm: Template) -> St ~ {
     if size(&tm.quantBounds) > 0 { return typeErrorSStr(st, name, ": higher-ranked lifetime bounds are not yet supported on generic functions"); };
     if HashMap::contains(&st.fns, &name) || HashMap::contains(&st.templates, &name) || HashMap::contains(&st.stdNames, &name) { return typeErrorSStr(st, name, " is already defined"); };
@@ -3756,6 +3798,8 @@ fn declareTemplate(st: St, name: String, bounds: List<BoundInfo>, tm: Template) 
         if st.status != 0 { st.activeBounds = savedBoundAB; return st; };
     };
     st.activeBounds = savedBoundAB;
+    st = resolveTemplateSizes(st, &mut tm);
+    if st.status != 0 { return st; };
     writes = namesText(&st.nodes, signatureOf(&st.nodes, tm.sigNode).ws);
     fs = FnSig { params: clone(tm.params), ptys: clone(tm.ptys), rty: tm.rty, sizes: clone(tm.sizes), types: clone(tm.types), writes: writes, froms: clone(tm.from) };
     if isAsyncDecl(&st, &name) {
@@ -4418,6 +4462,7 @@ fn boundAsImpl(st: St, p: &String, pty: Int, tname: &String, args: &List<Int>) -
         tf = traitFnOf(&st, f);
         fname = nameText(&st.nodes, tf.n);
         fs = fnSigOf(&mut st, tf.ps, tf.sig);
+        st = resolveTraitSizes(st, tname, &params, &mut fs);
         ptys = [];
         // Simultaneous substitution of Self -> pty and trait params -> args (avoiding capture in either direction).
         for q in &fs.ptys {

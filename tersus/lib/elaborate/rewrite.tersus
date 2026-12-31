@@ -23,6 +23,9 @@ import data::ast::ast {
     AstWherePred
 };
 import data::codec::codec {
+    failed,
+    genericArgAt,
+    genericArgToTokens,
     typeAt,
     typeToTokens,
     sizeAt,
@@ -340,10 +343,11 @@ fn storageBound(t: &Type, list: &String, rawCell: &String, cellPerm: &String, sl
 struct RwSz { pub ok: Bool, pub changed: Bool, pub sz: Size, pub msg: String };
 fn rwSzOk(sz: Size, changed: Bool) -> RwSz ~ { return RwSz { ok: true, changed: changed, sz: sz, msg: String::new() }; };
 fn rwSzFail(msg: String) -> RwSz ~ { return RwSz { ok: false, changed: false, sz: Size::SConst { n: 0 }, msg: msg }; };
-fn rwHeaderSize(m: &Maps, cn: &Canon, params: &HashSet<String>, sz: &Size) -> RwSz ~ {
+// (named: in the header of an impl, where the file alone says which constant a name is; other names are read later)
+fn rwHeaderSize(m: &Maps, cn: &Canon, params: &HashSet<String>, named: Bool, sz: &Size) -> RwSz ~ {
     if sz is Size::SParam {
         name = (sz as Size::SParam).name;
-        if params.contains(&name) { return rwSzOk(clone(sz), false); };
+        if !named || params.contains(&name) { return rwSzOk(clone(sz), false); };
         i = m.fns.lookupIndex(&name);
         if i >= 0 {
             next = clone(*m.fns.valueRefAt(i));
@@ -353,42 +357,67 @@ fn rwHeaderSize(m: &Maps, cn: &Canon, params: &HashSet<String>, sz: &Size) -> Rw
     };
     if !(sz is Size::SAssoc) { return rwSzOk(clone(sz), false); };
     a = sz as Size::SAssoc;
-    if size(&a.selfTokens) = 0 { return rwSzOk(clone(sz), false); };
-    parsed = typeAt(&a.selfTokens, 0);
-    if parsed.out is Option::None { return rwSzOk(clone(sz), false); };
+    parsed = if size(&a.selfTokens) = 0 { failed(&a.selfTokens) } else { typeAt(&a.selfTokens, 0) };
+    if parsed.out is Option::None { return rwSzFail(String::fromStr("internal compiler error: an associated size has a malformed owner")); };
     owner = (parsed.out as Option::Some).value;
-    // file::N and A::WIDTH share a parse. Only a covered value path is a file alias.
+    // file::N and A::WIDTH share a parse. Only a covered value path is a file alias, and neither is read outside a header.
     if owner is Type::TNamed && size((owner as Type::TNamed).args) = 0 && size(&a.traitName.bytes) = 0 && size(&a.traitArgs) = 0 {
+        if !named { return rwSzOk(clone(sz), false); };
         base = (owner as Type::TNamed).base;
         path = cat3S(base, "::", a.assoc);
         i = m.fns.lookupIndex(&path);
         if !params.contains(&base) && i >= 0 { return rwSzOk(Size::SParam { name: clone(*m.fns.valueRefAt(i)) }, true); };
     };
-    x = rwType(m, cn, params, true, &owner);
+    x = rwType(m, cn, params, named, &owner);
     if !x.ok { return rwSzFail(x.msg); };
-    rows = [];
+    args = [];
     for row in &a.traitArgs {
-        if size(row) > 1 && get(row, 0).text.eqStr("type") {
-            t = typeAt(row, 1);
-            if t.out is Option::None { return rwSzOk(clone(sz), false); };
-            ty = (t.out as Option::Some).value;
-            y = rwType(m, cn, params, true, &ty);
-            if !y.ok { return rwSzFail(y.msg); };
-            tokens = typeToTokens(&y.ty);
-            rows.push(pushTokens([clone(get(row, 0))], &tokens));
-        } else if size(row) > 1 && get(row, 0).text.eqStr("size") {
-            v = sizeAt(row, 1);
-            if v.out is Option::None { return rwSzOk(clone(sz), false); };
-            inner = (v.out as Option::Some).value;
-            z = rwHeaderSize(m, cn, params, &inner);
-            if !z.ok { return z; };
-            tokens = sizeToTokens(&z.sz);
-            rows.push(pushTokens([clone(get(row, 0))], &tokens));
-        } else { rows.push(clone(row)); };
+        arg = if size(row) = 0 { failed(row) } else { genericArgAt(row, 0) };
+        if arg.out is Option::None { return rwSzFail(String::fromStr("internal compiler error: an associated size has a malformed argument")); };
+        args.push((arg.out as Option::Some).value);
     };
-    res = Size::SAssoc { selfTokens: typeToTokens(&x.ty), traitDef: a.traitDef, traitName: traitTarget(m, &a.traitName), traitArgs: rows, assoc: clone(a.assoc) };
+    y = rwArgs(m, cn, params, named, &args);
+    if !y.ok { return rwSzFail(y.msg); };
+    rows = [];
+    for arg in &y.args { rows.push(genericArgToTokens(arg)); };
+    res = Size::SAssoc { selfTokens: typeToTokens(&x.ty), traitDef: a.traitDef, traitName: rwTraitName(m, cn, &a.traitName), traitArgs: rows, assoc: clone(a.assoc) };
     changed = res != *sz;
     return rwSzOk(res, changed);
+};
+struct RwArgs { pub ok: Bool, pub changed: Bool, pub args: List<GenericArg<Type>>, pub msg: String };
+fn rwArgsFail(msg: String) -> RwArgs ~ { return RwArgs { ok: false, changed: false, args: [], msg: msg }; };
+fn rwArgs(m: &Maps, cn: &Canon, params: &HashSet<String>, resolveSizes: Bool, args: &List<GenericArg<Type>>) -> RwArgs ~ {
+    out = [];
+    changed = false;
+    for arg in args {
+        match arg {
+            GenericArg::SizeArg { sz: sz } => {
+                z = rwHeaderSize(m, cn, params, resolveSizes, sz);
+                if !z.ok { return rwArgsFail(z.msg); };
+                changed = changed || z.changed;
+                out.push(GenericArg::SizeArg { sz: z.sz });
+            },
+            GenericArg::RegionArg { rg: rg } => { out.push(GenericArg::RegionArg { rg: clone(rg) }); },
+            GenericArg::LifetimeArg { lt: lt } => { out.push(GenericArg::LifetimeArg { lt: clone(lt) }); },
+            GenericArg::InterfaceArg { iface: ifv } => {
+                ix = rwInterface(m, cn, params, resolveSizes, ifv);
+                if !ix.ok { return rwArgsFail(ix.msg); };
+                changed = changed || ix.changed;
+                out.push(GenericArg::InterfaceArg { iface: ix.iface });
+            },
+            GenericArg::TypeArg { ty: ty } => {
+                x = rwType(m, cn, params, resolveSizes, ty);
+                if !x.ok { return rwArgsFail(x.msg); };
+                changed = changed || x.changed;
+                out.push(GenericArg::TypeArg { ty: x.ty });
+            },
+        };
+    };
+    return RwArgs { ok: true, changed: changed, args: out, msg: String::new() };
+};
+// The trait a name in a file is of
+fn rwTraitName(m: &Maps, cn: &Canon, name: &String) -> String ~ {
+    return if cn.on { canonName(cn, name) } else { traitTarget(m, name) };
 };
 fn rwType(m: &Maps, cn: &Canon, params: &HashSet<String>, resolveSizes: Bool, t: &Type) -> RwTy ~ {
     match t {
@@ -425,8 +454,7 @@ fn rwType(m: &Maps, cn: &Canon, params: &HashSet<String>, resolveSizes: Bool, t:
         Type::TArray { elem: e, size: s } => {
             x = rwType(m, cn, params, resolveSizes, &*e);
             if !x.ok { return x; };
-            if !resolveSizes { return rwTyOk(Type::TArray { elem: Box::new(x.ty), size: clone(s) }, x.changed); };
-            z = rwHeaderSize(m, cn, params, s);
+            z = rwHeaderSize(m, cn, params, resolveSizes, s);
             if !z.ok { return rwTyFail(z.msg); };
             return rwTyOk(Type::TArray { elem: Box::new(x.ty), size: z.sz }, x.changed || z.changed);
         },
@@ -468,36 +496,11 @@ fn rwType(m: &Maps, cn: &Canon, params: &HashSet<String>, resolveSizes: Bool, t:
             target = namedTarget(m, cn, params, base);
             if !target.ok { return rwTyFail(target.msg); };
             changed = target.variant || target.name != clone(base);
-            outArgs = [];
-            for arg in args {
-                match arg {
-                    GenericArg::SizeArg { sz: sz } => {
-                        if !resolveSizes { outArgs.push(GenericArg::SizeArg { sz: clone(sz) }); }
-                        else {
-                            z = rwHeaderSize(m, cn, params, sz);
-                            if !z.ok { return rwTyFail(z.msg); };
-                            changed = changed || z.changed;
-                            outArgs.push(GenericArg::SizeArg { sz: z.sz });
-                        };
-                    },
-                    GenericArg::RegionArg { rg: rg } => { outArgs.push(GenericArg::RegionArg { rg: clone(rg) }); },
-                    GenericArg::LifetimeArg { lt: lt } => { outArgs.push(GenericArg::LifetimeArg { lt: clone(lt) }); },
-                    GenericArg::InterfaceArg { iface: ifv } => {
-                        ix = rwInterface(m, cn, params, resolveSizes, ifv);
-                        if !ix.ok { return rwTyFail(ix.msg); };
-                        changed = changed || ix.changed;
-                        outArgs.push(GenericArg::InterfaceArg { iface: ix.iface });
-                    },
-                    GenericArg::TypeArg { ty: ty } => {
-                        x = rwType(m, cn, params, resolveSizes, ty);
-                        if !x.ok { return x; };
-                        changed = changed || x.changed;
-                        outArgs.push(GenericArg::TypeArg { ty: x.ty });
-                    },
-                };
-            };
+            outArgs = rwArgs(m, cn, params, resolveSizes, args);
+            if !outArgs.ok { return rwTyFail(outArgs.msg); };
+            changed = changed || outArgs.changed;
             if target.variant { return rwTyOk(Type::TVariant { name: target.name }, changed); };
-            return rwTyOk(Type::TNamed { defId: 0 - 1, base: target.name, args: outArgs }, changed);
+            return rwTyOk(Type::TNamed { defId: 0 - 1, base: target.name, args: outArgs.args }, changed);
         },
         Type::TVariant { name: name } => {
             target = variantTarget(m, cn, params, name);
@@ -536,63 +539,12 @@ fn rwType(m: &Maps, cn: &Canon, params: &HashSet<String>, resolveSizes: Bool, t:
                 tn2 = traitTarget(m, &tn);
                 if tn2 != tn { tn = tn2; changed = true; };
             };
-            nt = [];
-            for arg in traitArgs {
-                match arg {
-                    GenericArg::TypeArg { ty: ty } => {
-                        ax = rwType(m, cn, params, resolveSizes, ty);
-                        if !ax.ok { return ax; };
-                        changed = changed || ax.changed;
-                        nt.push(GenericArg::TypeArg { ty: ax.ty });
-                    },
-                    GenericArg::SizeArg { sz: sz } => {
-                        if !resolveSizes { nt.push(GenericArg::SizeArg { sz: clone(sz) }); }
-                        else {
-                            z = rwHeaderSize(m, cn, params, sz);
-                            if !z.ok { return rwTyFail(z.msg); };
-                            changed = changed || z.changed;
-                            nt.push(GenericArg::SizeArg { sz: z.sz });
-                        };
-                    },
-                    GenericArg::RegionArg { rg: rg } => { nt.push(GenericArg::RegionArg { rg: clone(rg) }); },
-                    GenericArg::LifetimeArg { lt: lt } => { nt.push(GenericArg::LifetimeArg { lt: clone(lt) }); },
-                    GenericArg::InterfaceArg { iface: ifv } => {
-                        ix = rwInterface(m, cn, params, resolveSizes, ifv);
-                        if !ix.ok { return rwTyFail(ix.msg); };
-                        changed = changed || ix.changed;
-                        nt.push(GenericArg::InterfaceArg { iface: ix.iface });
-                    },
-                };
-            };
-            na = [];
-            for arg in assocArgs {
-                match arg {
-                    GenericArg::TypeArg { ty: ty } => {
-                        ax2 = rwType(m, cn, params, resolveSizes, ty);
-                        if !ax2.ok { return ax2; };
-                        changed = changed || ax2.changed;
-                        na.push(GenericArg::TypeArg { ty: ax2.ty });
-                    },
-                    GenericArg::SizeArg { sz: sz } => {
-                        if !resolveSizes { na.push(GenericArg::SizeArg { sz: clone(sz) }); }
-                        else {
-                            z = rwHeaderSize(m, cn, params, sz);
-                            if !z.ok { return rwTyFail(z.msg); };
-                            changed = changed || z.changed;
-                            na.push(GenericArg::SizeArg { sz: z.sz });
-                        };
-                    },
-                    GenericArg::RegionArg { rg: rg } => { na.push(GenericArg::RegionArg { rg: clone(rg) }); },
-                    GenericArg::LifetimeArg { lt: lt } => { na.push(GenericArg::LifetimeArg { lt: clone(lt) }); },
-                    GenericArg::InterfaceArg { iface: ifv } => {
-                        ix2 = rwInterface(m, cn, params, resolveSizes, ifv);
-                        if !ix2.ok { return rwTyFail(ix2.msg); };
-                        changed = changed || ix2.changed;
-                        na.push(GenericArg::InterfaceArg { iface: ix2.iface });
-                    },
-                };
-            };
-            return rwTyOk(Type::TProj { selfTy: Box::new(sx.ty), traitDef: traitDef, traitName: tn, traitArgs: nt, assoc: clone(assoc), assocArgs: na }, changed);
+            nt = rwArgs(m, cn, params, resolveSizes, traitArgs);
+            if !nt.ok { return rwTyFail(nt.msg); };
+            na = rwArgs(m, cn, params, resolveSizes, assocArgs);
+            if !na.ok { return rwTyFail(na.msg); };
+            changed = changed || nt.changed || na.changed;
+            return rwTyOk(Type::TProj { selfTy: Box::new(sx.ty), traitDef: traitDef, traitName: tn, traitArgs: nt.args, assoc: clone(assoc), assocArgs: na.args }, changed);
         },
     };
 };
@@ -611,7 +563,7 @@ fn rwInterface(m: &Maps, cn: &Canon, params: &HashSet<String>, resolveSizes: Boo
     match iface {
         Interface::IParam { name: n } => { return RwIf { ok: true, changed: false, iface: Interface::IParam { name: clone(n) }, msg: String::new() }; },
         Interface::ITrait { name: n, args: args, eqNames: eqNames, eqTypes: eqTypes } => {
-            tname = if cn.on { canonName(cn, n) } else { traitTarget(m, n) };
+            tname = rwTraitName(m, cn, n);
             changed = tname != n;
             outArgs = [];
             for a in args {
@@ -1547,7 +1499,7 @@ fn rwImpl(rw: Rw, stmt: &AstStatement) -> Rw ~ {
                         snode = nodeIn(&rw.nodes, sid);
                         if snode is AstNode::Size {
                             szv = (snode as AstNode::Size).value;
-                            sx = rwHeaderSize(&rw.m, &rw.cn, &implParams, &szv);
+                            sx = rwHeaderSize(&rw.m, &rw.cn, &implParams, true, &szv);
                             if !sx.ok { rw = rwFail(rw, sx.msg); }
                             else if sx.changed {
                                 hid = size(&rw.nodes);
