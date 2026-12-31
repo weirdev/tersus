@@ -497,6 +497,95 @@ fn emitAuditAndPublishLibrary(
     return 0;
 };
 
+struct ResolvedLibBuildExports {
+    pub resolvedDecls: List<String>,
+    pub exportSyms: List<String>,
+    pub expectedSymSet: HashSet<String>,
+    pub exportRootSet: HashSet<String>
+};
+
+fn resolveLibBuildExports(
+    units: &List<ElaboratedUnit>,
+    rp: &ResolverPkg,
+    pkgName: &String,
+    rawExports: &List<String>
+) -> Result<ResolvedLibBuildExports, String> ~ {
+    let resolvedDecls: List<String> = [];
+    let seenExportDecls: HashSet<String> = HashSet::new();
+    for rawEx in rawExports {
+        rEx = resolveQualifiedExport(units, rp, pkgName, rawEx);
+        if rEx is Result::Err {
+            return Result::Err { error: (rEx as Result::Err).error };
+        };
+        canon = (rEx as Result::Ok).value;
+        if !seenExportDecls.insert(clone(canon)) {
+            return Result::Err { error: "duplicate --export declaration: ".concatString(&canon) };
+        };
+        resolvedDecls.push(canon);
+    };
+    dSortEx = sortStringsInPlace(&mut resolvedDecls);
+    let exportSyms: List<String> = [];
+    let expectedSymSet: HashSet<String> = HashSet::new();
+    let exportRootSet: HashSet<String> = HashSet::new();
+    for decl in &resolvedDecls {
+        sym = nativeExportSymbol(decl);
+        exportSyms.push(clone(sym));
+        expectedSymSet.insert(sym);
+        exportRootSet.insert(clone(decl));
+    };
+    return Result::Ok {
+        value: ResolvedLibBuildExports {
+            resolvedDecls: resolvedDecls,
+            exportSyms: exportSyms,
+            expectedSymSet: expectedSymSet,
+            exportRootSet: exportRootSet
+        }
+    };
+};
+
+fn collectLibBuildLinkRoots(
+    resolvedDecls: &List<String>,
+    units: &List<ElaboratedUnit>,
+    pkgName: &String
+) -> List<String> ~ {
+    let linkRoots: List<String> = [];
+    let seenLinkRoots: HashSet<String> = HashSet::new();
+    for rd in resolvedDecls {
+        if seenLinkRoots.insert(clone(rd)) { linkRoots.push(clone(rd)); };
+    };
+    for u in units {
+        if u.pkg = *pkgName {
+            for f in &u.program.functions {
+                if size(&f.header) > 1 {
+                    fnm = textAt(&f.header, 1);
+                    if !trailerHas(&u.program, "stubs", &fnm) && seenLinkRoots.insert(clone(fnm)) {
+                        linkRoots.push(fnm);
+                    };
+                };
+            };
+        };
+    };
+    return linkRoots;
+};
+
+fn validateLibBuildCoreBridges(
+    e0: &Worker,
+    val: &ValInfo,
+    cacheDir: &String,
+    coreProg: FullProgram
+) -> Result<HashMap<String, VerifiedBridgeEntry>, String> ~ {
+    corePrep = extractModelStorage(coreProg);
+    if !corePrep.ok { return Result::Err { error: corePrep.error }; };
+    sEncRes = encodeProgramFrames(e0, corePrep.view.clone(), true, true);
+    if sEncRes is Result::Err { return Result::Err { error: (sEncRes as Result::Err).error }; };
+    sFrames = (sEncRes as Result::Ok).value;
+    let sNames: List<String> = [];
+    for sf in &sFrames { sNames.push(clone(sf.name)); };
+    sVal = runValidatorFramesDetailed(&val.path, &val.hash16, &val.verdictNs, cacheDir, sFrames, false, false, false, e0, true, String::new(), false, &corePrep.view, false, false);
+    if !sVal.ok { return Result::Err { error: sVal.error }; };
+    return buildVerifiedPhysicalBridges(&corePrep.view, &sNames);
+};
+
 fn runLibBuildCommand(tc: &Toolchain, f0: Worker, e0In: Worker, val: &ValInfo, cli: &CliArgs, stdRoot: String) -> Int ~ {
     e0 = e0In;
     optErr = libBuildIncompatibleNativeOption(cli);
@@ -563,26 +652,19 @@ fn runLibBuildCommand(tc: &Toolchain, f0: Worker, e0In: Worker, val: &ValInfo, c
     rp = (rpOpt as Option::Some).value;
 
     // 2. Resolve and deduplicate explicit qualified exports (NEVER pub/@export/extern fn).
-    let resolvedDecls: List<String> = [];
-    let seenExportDecls: HashSet<String> = HashSet::new();
-    for rawEx in &cfg.exports {
-        rEx = resolveQualifiedExport(&parsed.units, rp, &cfg.pkgName, rawEx);
-        if rEx is Result::Err {
-            dc2 = e0.close();
-            err = (rEx as Result::Err).error;
-            d = eprintLine(&err);
-            return 1;
-        };
-        canon = (rEx as Result::Ok).value;
-        if !seenExportDecls.insert(clone(canon)) {
-            dc2 = e0.close();
-            err = "duplicate --export declaration: ".concatString(&canon);
-            d = eprintLine(&err);
-            return 1;
-        };
-        resolvedDecls.push(canon);
+    exRes = resolveLibBuildExports(&parsed.units, rp, &cfg.pkgName, &cfg.exports);
+    if exRes is Result::Err {
+        dc2 = e0.close();
+        err = (exRes as Result::Err).error;
+        d = eprintLine(&err);
+        return 1;
     };
-    dSortEx = sortStringsInPlace(&mut resolvedDecls);
+    ResolvedLibBuildExports {
+        resolvedDecls: resolvedDecls,
+        exportSyms: exportSyms,
+        expectedSymSet: expectedSymSet,
+        exportRootSet: exportRootSet
+    } = (exRes as Result::Ok).value;
 
     // 3. Compute exact runtime/compiler identities & export native symbols.
     rtShaRes = sha256FileStd(&tc.runtimeObj);
@@ -599,16 +681,6 @@ fn runLibBuildCommand(tc: &Toolchain, f0: Worker, e0In: Worker, val: &ValInfo, c
         return 1;
     };
     compilerSha = compShaRes.value;
-
-    let exportSyms: List<String> = [];
-    let expectedSymSet: HashSet<String> = HashSet::new();
-    let exportRootSet: HashSet<String> = HashSet::new();
-    for decl in &resolvedDecls {
-        sym = nativeExportSymbol(decl);
-        exportSyms.push(clone(sym));
-        expectedSymSet.insert(sym);
-        exportRootSet.insert(clone(decl));
-    };
 
     // 4. Finish units + link with explicit export roots threaded through copies.
     let workUnits: List<ElaboratedUnit> = clone(parsed.units);
@@ -648,23 +720,7 @@ fn runLibBuildCommand(tc: &Toolchain, f0: Worker, e0In: Worker, val: &ValInfo, c
     // Protect all explicit exports AND every function declared in the target library package during
     // pre-validation link/prune so no uncalled library function or generic can ever be silently dropped
     // before obligation enumeration and validation (while still pruning unreachable std library code).
-    let linkRoots: List<String> = [];
-    let seenLinkRoots: HashSet<String> = HashSet::new();
-    for rd in &resolvedDecls {
-        if seenLinkRoots.insert(clone(rd)) { linkRoots.push(clone(rd)); };
-    };
-    for u in &parsed.units {
-        if u.pkg = cfg.pkgName {
-            for f in &u.program.functions {
-                if size(&f.header) > 1 {
-                    fnm = textAt(&f.header, 1);
-                    if !trailerHas(&u.program, "stubs", &fnm) && seenLinkRoots.insert(clone(fnm)) {
-                        linkRoots.push(fnm);
-                    };
-                };
-            };
-        };
-    };
+    linkRoots = collectLibBuildLinkRoots(&resolvedDecls, &parsed.units, &cfg.pkgName);
 
     linked = finishLinkAndCheckCellWithRoots(
         &e0, libUnits, libProgs, libMirs, libKeys,
@@ -686,29 +742,7 @@ fn runLibBuildCommand(tc: &Toolchain, f0: Worker, e0In: Worker, val: &ValInfo, c
 
     let verifiedBridges: HashMap<String, VerifiedBridgeEntry> = HashMap::new();
     if linked.hasCore {
-        corePrep = extractModelStorage(linked.coreProg.clone());
-        if !corePrep.ok {
-            dc2 = e0.close();
-            d = eprintLine(&corePrep.error);
-            return 1;
-        };
-        sEncRes = encodeProgramFrames(&e0, corePrep.view.clone(), true, true);
-        if sEncRes is Result::Err {
-            dc2 = e0.close();
-            err = (sEncRes as Result::Err).error;
-            d = eprintLine(&err);
-            return 1;
-        };
-        sFrames = (sEncRes as Result::Ok).value;
-        let sNames: List<String> = [];
-        for sf in &sFrames { sNames.push(clone(sf.name)); };
-        sVal = runValidatorFramesDetailed(&val.path, &val.hash16, &val.verdictNs, &tc.cacheDir, sFrames, false, false, false, &e0, true, String::new(), false, &corePrep.view, false, false);
-        if !sVal.ok {
-            dc2 = e0.close();
-            d = eprintLine(&sVal.error);
-            return 1;
-        };
-        vbRes = buildVerifiedPhysicalBridges(&corePrep.view, &sNames);
+        vbRes = validateLibBuildCoreBridges(&e0, val, &tc.cacheDir, linked.coreProg.clone());
         if vbRes is Result::Err {
             dc2 = e0.close();
             err = (vbRes as Result::Err).error;

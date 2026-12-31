@@ -14,7 +14,14 @@ import data::ast::ast {
     pushNode
 };
 import data::codec::codec { Token, isLifetimeParamName, isRegionParamName, pushIntDigits };
-import data::defs::defs { DefEntry, DefKind, langItemAttrName };
+import data::defs::defs {
+    DefEntry,
+    DefKind,
+    ModelKind,
+    langItemAttrName,
+    modelKindFromWord,
+    modelKindIs
+};
 import data::meta::meta { FnKind, mirModelAttr };
 import mir::full::full { FullFunction, FullProgram };
 import mir::full::records { payloadSlots };
@@ -435,6 +442,242 @@ fn parseExpectedObligationsFromE0(text: &String) -> ParsedLibObligations ~ {
     };
 };
 
+fn appendLedgerStringSection(buf: &mut String, items: &List<String>) -> Int ~ {
+    integer(buf, size(items));
+    for s in items { atom(buf, s.asStr()); };
+    return 0;
+};
+
+fn indexProgFunctionsByName(prog: &FullProgram) -> HashMap<String, Int> ~ {
+    let progFnByName: HashMap<String, Int> = HashMap::withCapacity(size(&prog.functions));
+    for fi in 0..size(&prog.functions) {
+        f = &get(prog.functions, fi);
+        if size(&(*f).header) > 1 {
+            progFnByName.insert(textAt(&(*f).header, 1), fi);
+        };
+    };
+    return progFnByName;
+};
+
+fn checkExpectedObligationPresence(
+    expected: &ExpectedObligations,
+    rawFrameSet: &HashSet<String>,
+    rawBaseSet: &HashSet<String>,
+    verifiedBridges: &HashMap<String, VerifiedBridgeEntry>
+) -> Result<Int, String> ~ {
+    // 1. Every selected export MUST have an encoded frame in rawFrames (exports can never be skipped as bridges).
+    for ex in &expected.exports {
+        if !rawFrameSet.contains(ex) {
+            return Result::Err { error: "obligation ledger: missing encoded frame for export ".concatString(ex) };
+        };
+    };
+    // 2. Every non-generic body/support function MUST appear in rawFrames (unless it is a verified physical bridge).
+    for bn in &expected.bodiesAndSupport {
+        if !rawFrameSet.contains(bn) && !verifiedBridges.contains(bn) {
+            return Result::Err { error: "obligation ledger: missing encoded frame for body/support ".concatString(bn) };
+        };
+    };
+    // 3. Every reachable non-axiom proof rule MUST appear in rawFrames.
+    for rn in &expected.rules {
+        if !rawFrameSet.contains(rn) {
+            return Result::Err { error: "obligation ledger: missing encoded proof rule frame ".concatString(rn) };
+        };
+    };
+    // 4. Every function-conversion witness MUST appear in rawFrames (even when never called!).
+    for wn in &expected.conversionWitnesses {
+        if !rawFrameSet.contains(wn) {
+            return Result::Err { error: "obligation ledger: missing function conversion witness ".concatString(wn) };
+        };
+    };
+    // 5. Generated-copy coverage: every covered copy MUST trace back to an ACTUAL validated covering
+    //    frame in rawFrames (or a verified physical bridge) — never merely a function entry in prog!
+    for cov in &expected.coveredCopies {
+        base = copyOriginBaseName(cov);
+        hasOrigin = rawFrameSet.contains(&base) || rawBaseSet.contains(&base) || verifiedBridges.contains(&base);
+        if !hasOrigin {
+            return Result::Err { error: "obligation ledger: covered generated copy lacks validated covering frame: ".concatString(cov) };
+        };
+    };
+    return Result::Ok { value: 0 };
+};
+
+fn reconcileGenericObligations(
+    prog: &FullProgram,
+    progFnByName: &HashMap<String, Int>,
+    expected: &ExpectedObligations,
+    rawFrameSet: &HashSet<String>,
+    rawBaseSet: &HashSet<String>,
+    verifiedBridges: &HashMap<String, VerifiedBridgeEntry>,
+    hasCore: Bool
+) -> Result<List<String>, String> ~ {
+    // 5b. Explicit reconciliation of every validated non-@model generic.
+    concreteRefs = collectConcreteReferencedNames(prog);
+    let unusedStdGenerics: List<String> = [];
+    for genName in &expected.generics {
+        if verifiedBridges.contains(genName) {
+            if !hasCore {
+                return Result::Err { error: "obligation ledger: physical bridge generic without core physical validation: ".concatString(genName) };
+            };
+            gvbIdx = verifiedBridges.lookupIndex(genName);
+            if gvbIdx < 0 {
+                return Result::Err { error: "obligation ledger: missing verified physical bridge entry for generic: ".concatString(genName) };
+            };
+            gvb = verifiedBridges.valueRefAt(gvbIdx);
+            if size(&(*gvb).verifiedFrameNames) = 0 {
+                return Result::Err { error: "obligation ledger: physical bridge generic has zero validated physical frames: ".concatString(genName) };
+            };
+            gfi = progFnByName.lookup(genName, 0 - 1);
+            if gfi < 0 || gfi >= size(&prog.functions) {
+                return Result::Err { error: "obligation ledger: generic physical bridge missing from linked program: ".concatString(genName) };
+            };
+            gf = &get(prog.functions, gfi);
+            if !isStdCoreStorageOwner(&prog.defs, (*gf).defId, genName) {
+                return Result::Err { error: "obligation ledger: generic physical bridge owner mismatch for ".concatString(genName) };
+            };
+            if mirModelAttr(&(*gf).meta.attrs) != (*gvb).modelTag {
+                return Result::Err { error: "obligation ledger: generic physical bridge @model tag mismatch for ".concatString(genName) };
+            };
+            if bridgeFunctionSpecDigest(gf, &prog.arena) != (*gvb).specDigest {
+                return Result::Err { error: "obligation ledger: mismatched physical bridge evidence for generic ".concatString(genName) };
+            };
+        } else if !rawFrameSet.contains(genName) && !rawBaseSet.contains(genName) {
+            gfi2 = progFnByName.lookup(genName, 0 - 1);
+            gDefId = if gfi2 >= 0 && gfi2 < size(&prog.functions) { (*(&get(prog.functions, gfi2))).defId } else { 0 - 1 };
+            if isStdPkgOwner(&prog.defs, gDefId, genName) && !concreteRefs.contains(genName) {
+                unusedStdGenerics.push(clone(genName));
+            } else {
+                return Result::Err { error: "obligation ledger: removed generic lacks validated frame or verified correspondence: ".concatString(genName) };
+            };
+        };
+    };
+    return Result::Ok { value: unusedStdGenerics };
+};
+
+struct FilteredBridgeFrames {
+    pub framesToCheck: List<EncodedFrame>,
+    pub removedBridges: List<String>
+};
+
+fn filterPhysicalBridgeFrames(
+    prog: &FullProgram,
+    progFnByName: &HashMap<String, Int>,
+    expected: &ExpectedObligations,
+    rawFrames: List<EncodedFrame>,
+    verifiedBridges: &HashMap<String, VerifiedBridgeEntry>,
+    hasCore: Bool
+) -> Result<FilteredBridgeFrames, String> ~ {
+    // 6. Filter physical bridges ONLY with strict verified correspondence.
+    let framesToCheck: List<EncodedFrame> = [];
+    let removedBridges: List<String> = [];
+    let exportSet: HashSet<String> = HashSet::new();
+    for ex in &expected.exports { exportSet.insert(clone(ex)); };
+
+    for fr in &rawFrames {
+        fbase = bridgeBaseName(&fr.name);
+        if verifiedBridges.contains(&fbase) {
+            if exportSet.contains(&fr.name) || exportSet.contains(&fbase) {
+                return Result::Err { error: "obligation ledger: native export cannot be filtered as a physical bridge: ".concatString(&fr.name) };
+            };
+            if !hasCore {
+                return Result::Err { error: "obligation ledger: physical bridge removal without core physical validation: ".concatString(&fr.name) };
+            };
+            vbIdx = verifiedBridges.lookupIndex(&fbase);
+            if vbIdx < 0 {
+                return Result::Err { error: "obligation ledger: missing verified physical bridge entry: ".concatString(&fr.name) };
+            };
+            vb = verifiedBridges.valueRefAt(vbIdx);
+            if size(&(*vb).verifiedFrameNames) = 0 {
+                return Result::Err { error: "obligation ledger: physical bridge has zero validated physical frames: ".concatString(&fr.name) };
+            };
+            pfi = progFnByName.lookup(&fbase, 0 - 1);
+            if pfi < 0 || pfi >= size(&prog.functions) {
+                return Result::Err { error: "obligation ledger: removed physical bridge missing from linked program: ".concatString(&fr.name) };
+            };
+            pf = &get(prog.functions, pfi);
+            if !isStdCoreStorageOwner(&prog.defs, (*pf).defId, &fbase) {
+                return Result::Err { error: "obligation ledger: physical bridge owner mismatch for ".concatString(&fr.name) };
+            };
+            pfModel = mirModelAttr(&(*pf).meta.attrs);
+            if pfModel != (*vb).modelTag {
+                return Result::Err { error: "obligation ledger: physical bridge @model tag mismatch for ".concatString(&fr.name) };
+            };
+            pfDigest = bridgeFunctionSpecDigest(pf, &prog.arena);
+            if pfDigest != (*vb).specDigest {
+                return Result::Err { error: "obligation ledger: mismatched physical bridge evidence for ".concatString(&fr.name) };
+            };
+            removedBridges.push(clone(fr.name));
+        } else {
+            pfi2 = progFnByName.lookup(&fbase, 0 - 1);
+            if pfi2 >= 0 && pfi2 < size(&prog.functions) {
+                pf2 = &get(prog.functions, pfi2);
+                m2 = mirModelAttr(&(*pf2).meta.attrs);
+                mk2 = modelKindFromWord(&m2);
+                if (modelKindIs(mk2, ModelKind::PhysicalBridge) || modelKindIs(mk2, ModelKind::SliceFromSeq))
+                    && !isStdCoreStorageOwner(&prog.defs, (*pf2).defId, &fbase) {
+                    return Result::Err { error: "obligation ledger: non-std physical bridge rejected: ".concatString(&fr.name) };
+                };
+            };
+            framesToCheck.push(clone(fr));
+        };
+    };
+    return Result::Ok { value: FilteredBridgeFrames { framesToCheck: framesToCheck, removedBridges: removedBridges } };
+};
+
+fn verifyKeptObligationFrames(
+    expected: &ExpectedObligations,
+    framesToCheck: &List<EncodedFrame>
+) -> Result<Int, String> ~ {
+    let keptSet: HashSet<String> = HashSet::new();
+    for kfr in framesToCheck { keptSet.insert(clone(kfr.name)); };
+    for ex in &expected.exports {
+        if !keptSet.contains(ex) {
+            return Result::Err { error: "obligation ledger: export dropped during frame filtering: ".concatString(ex) };
+        };
+    };
+    for rn in &expected.rules {
+        if !keptSet.contains(rn) {
+            return Result::Err { error: "obligation ledger: proof rule dropped during frame filtering: ".concatString(rn) };
+        };
+    };
+    for wn in &expected.conversionWitnesses {
+        if !keptSet.contains(wn) {
+            return Result::Err { error: "obligation ledger: conversion witness dropped during frame filtering: ".concatString(wn) };
+        };
+    };
+    return Result::Ok { value: 0 };
+};
+
+fn buildObligationLedgerSummary(
+    expected: &ExpectedObligations,
+    removedBridges: &mut List<String>,
+    unusedStdGenerics: &mut List<String>,
+    checkedFrameCount: Int
+) -> ObligationSummary ~ {
+    dRb = sortStringsInPlace(removedBridges);
+    dUsg = sortStringsInPlace(unusedStdGenerics);
+    buf = String { bytes: List::withCapacity(1024) };
+    atom(&mut buf, "tersus-obligation-ledger-v1");
+    d1 = appendLedgerStringSection(&mut buf, &expected.exports);
+    d2 = appendLedgerStringSection(&mut buf, &expected.bodiesAndSupport);
+    d3 = appendLedgerStringSection(&mut buf, &expected.coveredCopies);
+    d4 = appendLedgerStringSection(&mut buf, &expected.generics);
+    d5 = appendLedgerStringSection(&mut buf, &expected.rules);
+    d6 = appendLedgerStringSection(&mut buf, &expected.conversionWitnesses);
+    d7 = appendLedgerStringSection(&mut buf, removedBridges);
+    d8 = appendLedgerStringSection(&mut buf, unusedStdGenerics);
+    return ObligationSummary {
+        exportCount: size(&expected.exports),
+        bodyCount: size(&expected.bodiesAndSupport),
+        coveredCount: size(&expected.coveredCopies),
+        genericCount: size(&expected.generics),
+        ruleCount: size(&expected.rules),
+        witnessCount: size(&expected.conversionWitnesses),
+        bridgeCount: size(removedBridges),
+        checkedFrameCount: checkedFrameCount,
+        ledgerDigest: sha256String(&buf)
+    };
+};
+
 // Verify complete pre-filtering obligation ledger, enforce strict physical-bridge correspondence
 // (never dropping by name alone!), verify generated-copy and removed-generic correspondence, and
 // return the exact frames to validate plus the ledger summary.
@@ -452,208 +695,22 @@ fn reconcileAndFilterObligations(
         rawBaseSet.insert(bridgeBaseName(&fr.name));
     };
 
-    // Index functions in prog by name for exact DefEntry / bridge spec verification.
-    let progFnByName: HashMap<String, Int> = HashMap::withCapacity(size(&prog.functions));
-    for fi in 0..size(&prog.functions) {
-        f = &get(prog.functions, fi);
-        if size(&(*f).header) > 1 {
-            progFnByName.insert(textAt(&(*f).header, 1), fi);
-        };
-    };
+    progFnByName = indexProgFunctionsByName(prog);
+    pres = checkExpectedObligationPresence(expected, &rawFrameSet, &rawBaseSet, verifiedBridges);
+    if pres is Result::Err { return reconcileErr((pres as Result::Err).error); };
 
-    // 1. Every selected export MUST have an encoded frame in rawFrames (exports can never be skipped as bridges).
-    for ex in &expected.exports {
-        if !rawFrameSet.contains(ex) {
-            return reconcileErr("obligation ledger: missing encoded frame for export ".concatString(ex));
-        };
-    };
+    genRes = reconcileGenericObligations(prog, &progFnByName, expected, &rawFrameSet, &rawBaseSet, verifiedBridges, hasCore);
+    if genRes is Result::Err { return reconcileErr((genRes as Result::Err).error); };
+    unusedStdGenerics = (genRes as Result::Ok).value;
 
-    // 2. Every non-generic body/support function MUST appear in rawFrames (unless it is a verified physical bridge).
-    for bn in &expected.bodiesAndSupport {
-        if !rawFrameSet.contains(bn) && !verifiedBridges.contains(bn) {
-            return reconcileErr("obligation ledger: missing encoded frame for body/support ".concatString(bn));
-        };
-    };
+    filtRes = filterPhysicalBridgeFrames(prog, &progFnByName, expected, rawFrames, verifiedBridges, hasCore);
+    if filtRes is Result::Err { return reconcileErr((filtRes as Result::Err).error); };
+    FilteredBridgeFrames { framesToCheck: framesToCheck, removedBridges: removedBridges } = (filtRes as Result::Ok).value;
 
-    // 3. Every reachable non-axiom proof rule MUST appear in rawFrames.
-    for rn in &expected.rules {
-        if !rawFrameSet.contains(rn) {
-            return reconcileErr("obligation ledger: missing encoded proof rule frame ".concatString(rn));
-        };
-    };
+    keptRes = verifyKeptObligationFrames(expected, &framesToCheck);
+    if keptRes is Result::Err { return reconcileErr((keptRes as Result::Err).error); };
 
-    // 4. Every function-conversion witness MUST appear in rawFrames (even when never called!).
-    for wn in &expected.conversionWitnesses {
-        if !rawFrameSet.contains(wn) {
-            return reconcileErr("obligation ledger: missing function conversion witness ".concatString(wn));
-        };
-    };
-
-    // 5. Generated-copy coverage: every covered copy MUST trace back to an ACTUAL validated covering
-    //    frame in rawFrames (or a verified physical bridge) — never merely a function entry in prog!
-    for cov in &expected.coveredCopies {
-        base = copyOriginBaseName(cov);
-        hasOrigin = rawFrameSet.contains(&base) || rawBaseSet.contains(&base) || verifiedBridges.contains(&base);
-        if !hasOrigin {
-            return reconcileErr("obligation ledger: covered generated copy lacks validated covering frame: ".concatString(cov));
-        };
-    };
-
-    // 5b. Explicit reconciliation of every validated non-@model generic:
-    //     every generic MUST either:
-    //       - be a verified std::core::storage physical bridge with matching canonical AST evidence, OR
-    //       - have a validated frame / concrete monomorphised frame(s) in rawFrames, OR
-    //       - be an unreferenced std-owned prelude generic with zero occurrences in any concrete body.
-    //     Any uncalled/dropped non-std generic (or any referenced std generic without frames) is REJECTED!
-    concreteRefs = collectConcreteReferencedNames(prog);
-    let unusedStdGenerics: List<String> = [];
-    for genName in &expected.generics {
-        if verifiedBridges.contains(genName) {
-            if !hasCore {
-                return reconcileErr("obligation ledger: physical bridge generic without core physical validation: ".concatString(genName));
-            };
-            gvbIdx = verifiedBridges.lookupIndex(genName);
-            if gvbIdx < 0 {
-                return reconcileErr("obligation ledger: missing verified physical bridge entry for generic: ".concatString(genName));
-            };
-            gvb = verifiedBridges.valueRefAt(gvbIdx);
-            if size(&(*gvb).verifiedFrameNames) = 0 {
-                return reconcileErr("obligation ledger: physical bridge generic has zero validated physical frames: ".concatString(genName));
-            };
-            gfi = progFnByName.lookup(genName, 0 - 1);
-            if gfi < 0 || gfi >= size(&prog.functions) {
-                return reconcileErr("obligation ledger: generic physical bridge missing from linked program: ".concatString(genName));
-            };
-            gf = &get(prog.functions, gfi);
-            if !isStdCoreStorageOwner(&prog.defs, (*gf).defId, genName) {
-                return reconcileErr("obligation ledger: generic physical bridge owner mismatch for ".concatString(genName));
-            };
-            if mirModelAttr(&(*gf).meta.attrs) != (*gvb).modelTag {
-                return reconcileErr("obligation ledger: generic physical bridge @model tag mismatch for ".concatString(genName));
-            };
-            if bridgeFunctionSpecDigest(gf, &prog.arena) != (*gvb).specDigest {
-                return reconcileErr("obligation ledger: mismatched physical bridge evidence for generic ".concatString(genName));
-            };
-        } else if !rawFrameSet.contains(genName) && !rawBaseSet.contains(genName) {
-            gfi2 = progFnByName.lookup(genName, 0 - 1);
-            gDefId = if gfi2 >= 0 && gfi2 < size(&prog.functions) { (*(&get(prog.functions, gfi2))).defId } else { 0 - 1 };
-            if isStdPkgOwner(&prog.defs, gDefId, genName) && !concreteRefs.contains(genName) {
-                unusedStdGenerics.push(clone(genName));
-            } else {
-                return reconcileErr("obligation ledger: removed generic lacks validated frame or verified correspondence: ".concatString(genName));
-            };
-        };
-    };
-
-    // 6. Filter physical bridges ONLY with strict verified correspondence:
-    //    - requires hasCore and verified physical frame in sFrames
-    //    - requires std::core::storage DefEntry ownership
-    //    - requires matching @model tag AND matching canonical AST bridgeFunctionSpecDigest!
-    let framesToCheck: List<EncodedFrame> = [];
-    let removedBridges: List<String> = [];
-    let exportSet: HashSet<String> = HashSet::new();
-    for ex in &expected.exports { exportSet.insert(clone(ex)); };
-
-    for fr in &rawFrames {
-        fbase = bridgeBaseName(&fr.name);
-        if verifiedBridges.contains(&fbase) {
-            if exportSet.contains(&fr.name) || exportSet.contains(&fbase) {
-                return reconcileErr("obligation ledger: native export cannot be filtered as a physical bridge: ".concatString(&fr.name));
-            };
-            if !hasCore {
-                return reconcileErr("obligation ledger: physical bridge removal without core physical validation: ".concatString(&fr.name));
-            };
-            vbIdx = verifiedBridges.lookupIndex(&fbase);
-            if vbIdx < 0 {
-                return reconcileErr("obligation ledger: missing verified physical bridge entry: ".concatString(&fr.name));
-            };
-            vb = verifiedBridges.valueRefAt(vbIdx);
-            if size(&(*vb).verifiedFrameNames) = 0 {
-                return reconcileErr("obligation ledger: physical bridge has zero validated physical frames: ".concatString(&fr.name));
-            };
-            pfi = progFnByName.lookup(&fbase, 0 - 1);
-            if pfi < 0 || pfi >= size(&prog.functions) {
-                return reconcileErr("obligation ledger: removed physical bridge missing from linked program: ".concatString(&fr.name));
-            };
-            pf = &get(prog.functions, pfi);
-            if !isStdCoreStorageOwner(&prog.defs, (*pf).defId, &fbase) {
-                return reconcileErr("obligation ledger: physical bridge owner mismatch for ".concatString(&fr.name));
-            };
-            pfModel = mirModelAttr(&(*pf).meta.attrs);
-            if pfModel != (*vb).modelTag {
-                return reconcileErr("obligation ledger: physical bridge @model tag mismatch for ".concatString(&fr.name));
-            };
-            pfDigest = bridgeFunctionSpecDigest(pf, &prog.arena);
-            if pfDigest != (*vb).specDigest {
-                return reconcileErr("obligation ledger: mismatched physical bridge evidence for ".concatString(&fr.name));
-            };
-            removedBridges.push(clone(fr.name));
-        } else {
-            // Also verify no non-std function tries to masquerade as @model(physicalBridge) / @model(sliceFromSeq) without being verified.
-            pfi2 = progFnByName.lookup(&fbase, 0 - 1);
-            if pfi2 >= 0 && pfi2 < size(&prog.functions) {
-                pf2 = &get(prog.functions, pfi2);
-                m2 = mirModelAttr(&(*pf2).meta.attrs);
-                if (m2.eqStr("physicalBridge") || m2.eqStr("sliceFromSeq")) && !isStdCoreStorageOwner(&prog.defs, (*pf2).defId, &fbase) {
-                    return reconcileErr("obligation ledger: non-std physical bridge rejected: ".concatString(&fr.name));
-                };
-            };
-            framesToCheck.push(clone(fr));
-        };
-    };
-
-    // Verify no witness or rule or export was accidentally removed by filtering.
-    let keptSet: HashSet<String> = HashSet::new();
-    for kfr in &framesToCheck { keptSet.insert(clone(kfr.name)); };
-    for ex in &expected.exports {
-        if !keptSet.contains(ex) {
-            return reconcileErr("obligation ledger: export dropped during frame filtering: ".concatString(ex));
-        };
-    };
-    for rn in &expected.rules {
-        if !keptSet.contains(rn) {
-            return reconcileErr("obligation ledger: proof rule dropped during frame filtering: ".concatString(rn));
-        };
-    };
-    for wn in &expected.conversionWitnesses {
-        if !keptSet.contains(wn) {
-            return reconcileErr("obligation ledger: conversion witness dropped during frame filtering: ".concatString(wn));
-        };
-    };
-
-    // 7. Build deterministic digest of the complete obligation ledger.
-    dRb = sortStringsInPlace(&mut removedBridges);
-    buf = String { bytes: List::withCapacity(1024) };
-    atom(&mut buf, "tersus-obligation-ledger-v1");
-    integer(&mut buf, size(&expected.exports));
-    for s in &expected.exports { atom(&mut buf, s.asStr()); };
-    integer(&mut buf, size(&expected.bodiesAndSupport));
-    for s in &expected.bodiesAndSupport { atom(&mut buf, s.asStr()); };
-    integer(&mut buf, size(&expected.coveredCopies));
-    for s in &expected.coveredCopies { atom(&mut buf, s.asStr()); };
-    integer(&mut buf, size(&expected.generics));
-    for s in &expected.generics { atom(&mut buf, s.asStr()); };
-    integer(&mut buf, size(&expected.rules));
-    for s in &expected.rules { atom(&mut buf, s.asStr()); };
-    integer(&mut buf, size(&expected.conversionWitnesses));
-    for s in &expected.conversionWitnesses { atom(&mut buf, s.asStr()); };
-    integer(&mut buf, size(&removedBridges));
-    for s in &removedBridges { atom(&mut buf, s.asStr()); };
-    dUsg = sortStringsInPlace(&mut unusedStdGenerics);
-    integer(&mut buf, size(&unusedStdGenerics));
-    for s in &unusedStdGenerics { atom(&mut buf, s.asStr()); };
-
-    summary = ObligationSummary {
-        exportCount: size(&expected.exports),
-        bodyCount: size(&expected.bodiesAndSupport),
-        coveredCount: size(&expected.coveredCopies),
-        genericCount: size(&expected.generics),
-        ruleCount: size(&expected.rules),
-        witnessCount: size(&expected.conversionWitnesses),
-        bridgeCount: size(&removedBridges),
-        checkedFrameCount: size(&framesToCheck),
-        ledgerDigest: sha256String(&buf)
-    };
+    summary = buildObligationLedgerSummary(expected, &mut removedBridges, &mut unusedStdGenerics, size(&framesToCheck));
     return ReconciledFrames {
         ok: true,
         error: String::new(),
@@ -983,22 +1040,16 @@ fn unitGenerationDigest(u: &ElaboratedUnit) -> String ~ {
 
 // Collect global composition contributions (@lang items, types, impls, ownership, instances,
 // conversions, specializations, and logical dependency generations).
-fn collectGlobalContributions(
+fn collectUnitGlobalContributions(
     units: &List<ElaboratedUnit>,
-    linkedProg: &FullProgram,
-    linkedConversions: &List<String>,
-    targetPkg: &String
-) -> GlobalContributions ~ {
-    let langMap: HashMap<String, String> = HashMap::new();
-    let typeSet: HashSet<String> = HashSet::new();
-    let implSet: HashSet<String> = HashSet::new();
-    let ownSet: HashSet<String> = HashSet::new();
-    let instSet: HashSet<String> = HashSet::new();
-    let convSet: HashSet<String> = HashSet::new();
-    let specSet: HashSet<String> = HashSet::new();
-    let depGens: List<GlobalDepGen> = [];
+    targetPkg: &String,
+    langMap: &mut HashMap<String, String>,
+    typeSet: &mut HashSet<String>,
+    implSet: &mut HashSet<String>,
+    instSet: &mut HashSet<String>,
+    depGens: &mut List<GlobalDepGen>
+) -> Int ~ {
     let seenDeps: HashSet<String> = HashSet::new();
-
     for u in units {
         if !u.pkg.eqStr("<native-lib-carrier>") {
             p = &u.program;
@@ -1030,7 +1081,18 @@ fn collectGlobalContributions(
             };
         };
     };
+    return 0;
+};
 
+fn collectLinkedGlobalContributions(
+    linkedProg: &FullProgram,
+    linkedConversions: &List<String>,
+    langMap: &mut HashMap<String, String>,
+    ownSet: &mut HashSet<String>,
+    instSet: &mut HashSet<String>,
+    convSet: &mut HashSet<String>,
+    specSet: &mut HashSet<String>
+) -> Int ~ {
     for d in &linkedProg.defs {
         if d.originDef < 0 && d.langItem is Option::Some {
             aname = langItemAttrName((d.langItem as Option::Some).value).toString();
@@ -1056,7 +1118,10 @@ fn collectGlobalContributions(
     for ck in linkedConversions {
         convSet.insert(clone(ck));
     };
+    return 0;
+};
 
+fn sortGlobalLangItems(langMap: &HashMap<String, String>) -> List<GlobalLangItem> ~ {
     langKeys = langMap.keys();
     dSl = sortStringsInPlace(&mut langKeys);
     let langItems: List<GlobalLangItem> = [];
@@ -1069,7 +1134,77 @@ fn collectGlobalContributions(
             });
         };
     };
+    return langItems;
+};
 
+fn sortGlobalDepGenerations(depGens: &List<GlobalDepGen>) -> List<GlobalDepGen> ~ {
+    let depKeys: List<String> = [];
+    let depByKey: HashMap<String, Int> = HashMap::new();
+    for di in 0..size(depGens) {
+        dg = &get(*depGens, di);
+        dk = clone((*dg).pkg).concatStr("::").concat(&(*dg).modu);
+        depByKey.insert(clone(dk), di);
+        depKeys.push(dk);
+    };
+    dSd = sortStringsInPlace(&mut depKeys);
+    let sortedDeps: List<GlobalDepGen> = [];
+    for dk in &depKeys {
+        idx = depByKey.lookup(dk, 0 - 1);
+        if idx >= 0 && idx < size(depGens) {
+            sortedDeps.push(clone(*(&get(*depGens, idx))));
+        };
+    };
+    return sortedDeps;
+};
+
+fn digestGlobalContributions(
+    langItems: &List<GlobalLangItem>,
+    types: &List<String>,
+    impls: &List<String>,
+    ownership: &List<String>,
+    instances: &List<String>,
+    conversions: &List<String>,
+    specializations: &List<String>,
+    sortedDeps: &List<GlobalDepGen>
+) -> String ~ {
+    buf = String { bytes: List::withCapacity(1024) };
+    atom(&mut buf, "tersus-global-contributions-v1");
+    integer(&mut buf, size(langItems));
+    for li in langItems { atom(&mut buf, li.attr.asStr()); atom(&mut buf, li.canonicalName.asStr()); };
+    d1 = appendLedgerStringSection(&mut buf, types);
+    d2 = appendLedgerStringSection(&mut buf, impls);
+    d3 = appendLedgerStringSection(&mut buf, ownership);
+    d4 = appendLedgerStringSection(&mut buf, instances);
+    d5 = appendLedgerStringSection(&mut buf, conversions);
+    d6 = appendLedgerStringSection(&mut buf, specializations);
+    integer(&mut buf, size(sortedDeps));
+    for dg in sortedDeps {
+        atom(&mut buf, dg.pkg.asStr());
+        atom(&mut buf, dg.modu.asStr());
+        atom(&mut buf, dg.digest.asStr());
+    };
+    return sha256String(&buf);
+};
+
+fn collectGlobalContributions(
+    units: &List<ElaboratedUnit>,
+    linkedProg: &FullProgram,
+    linkedConversions: &List<String>,
+    targetPkg: &String
+) -> GlobalContributions ~ {
+    let langMap: HashMap<String, String> = HashMap::new();
+    let typeSet: HashSet<String> = HashSet::new();
+    let implSet: HashSet<String> = HashSet::new();
+    let ownSet: HashSet<String> = HashSet::new();
+    let instSet: HashSet<String> = HashSet::new();
+    let convSet: HashSet<String> = HashSet::new();
+    let specSet: HashSet<String> = HashSet::new();
+    let depGens: List<GlobalDepGen> = [];
+
+    du = collectUnitGlobalContributions(units, targetPkg, &mut langMap, &mut typeSet, &mut implSet, &mut instSet, &mut depGens);
+    dl = collectLinkedGlobalContributions(linkedProg, linkedConversions, &mut langMap, &mut ownSet, &mut instSet, &mut convSet, &mut specSet);
+
+    langItems = sortGlobalLangItems(&langMap);
     types = typeSet.elements();
     dSt = sortStringsInPlace(&mut types);
     impls = implSet.elements();
@@ -1082,47 +1217,8 @@ fn collectGlobalContributions(
     dSc = sortStringsInPlace(&mut conversions);
     specializations = specSet.elements();
     dSp = sortStringsInPlace(&mut specializations);
-
-    // Sort depGenerations deterministically by (pkg, modu).
-    let depKeys: List<String> = [];
-    let depByKey: HashMap<String, Int> = HashMap::new();
-    for di in 0..size(&depGens) {
-        dg = &get(depGens, di);
-        dk = clone((*dg).pkg).concatStr("::").concat(&(*dg).modu);
-        depByKey.insert(clone(dk), di);
-        depKeys.push(dk);
-    };
-    dSd = sortStringsInPlace(&mut depKeys);
-    let sortedDeps: List<GlobalDepGen> = [];
-    for dk in &depKeys {
-        idx = depByKey.lookup(dk, 0 - 1);
-        if idx >= 0 && idx < size(&depGens) {
-            sortedDeps.push(clone(*(&get(depGens, idx))));
-        };
-    };
-
-    buf = String { bytes: List::withCapacity(1024) };
-    atom(&mut buf, "tersus-global-contributions-v1");
-    integer(&mut buf, size(&langItems));
-    for li in &langItems { atom(&mut buf, li.attr.asStr()); atom(&mut buf, li.canonicalName.asStr()); };
-    integer(&mut buf, size(&types));
-    for s in &types { atom(&mut buf, s.asStr()); };
-    integer(&mut buf, size(&impls));
-    for s in &impls { atom(&mut buf, s.asStr()); };
-    integer(&mut buf, size(&ownership));
-    for s in &ownership { atom(&mut buf, s.asStr()); };
-    integer(&mut buf, size(&instances));
-    for s in &instances { atom(&mut buf, s.asStr()); };
-    integer(&mut buf, size(&conversions));
-    for s in &conversions { atom(&mut buf, s.asStr()); };
-    integer(&mut buf, size(&specializations));
-    for s in &specializations { atom(&mut buf, s.asStr()); };
-    integer(&mut buf, size(&sortedDeps));
-    for dg in &sortedDeps {
-        atom(&mut buf, dg.pkg.asStr());
-        atom(&mut buf, dg.modu.asStr());
-        atom(&mut buf, dg.digest.asStr());
-    };
+    sortedDeps = sortGlobalDepGenerations(&depGens);
+    digest = digestGlobalContributions(&langItems, &types, &impls, &ownership, &instances, &conversions, &specializations, &sortedDeps);
 
     return GlobalContributions {
         langItems: langItems,
@@ -1133,6 +1229,6 @@ fn collectGlobalContributions(
         conversions: conversions,
         specializations: specializations,
         depGenerations: sortedDeps,
-        digest: sha256String(&buf)
+        digest: digest
     };
 };
