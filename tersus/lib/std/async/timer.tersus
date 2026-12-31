@@ -15,14 +15,14 @@ import std::core::ownership { Clone, Copy, Drop };
 import std::core::storage { listPopValue };
 import std::core::types { List, Option, Result };
 import std::eq { Eq };
-import std::future::future { Future, SpecPred, optSpecHolds };
+import std::future::future { Future, LinearFuture, SpecPred, optSpecHolds };
 import std::ops { Hash };
 import std::string { String, Format };
 import std::sync::channel { MpmcChannel, MpmcRing, RecvResult, SendResult };
 import std::sync::park { defaultBackend };
 import std::sys::linux { pageAlloc, pageFree, sysFutexWait, sysFutexWaitTimeout, sysFutexWakeAll };
 import std::sys::mem { rtWordAddr, slotTimerDriverState, rtThreadBackend };
-import std::task::task { Poll, Waker, Context };
+import std::task::task { Poll, LinearPoll, Waker, Context };
 import std::thread { JoinHandle };
 import std::time { Duration, Instant };
 
@@ -470,18 +470,20 @@ ghost fn proveTimeoutHolds<T: ?Drop, S: SpecPred<T>>(
     return 0;
 };
 
-// Races inner future `F` against `Sleep`, polling `F` first so an already-ready future
+// Races inner droppable future `F` against `Sleep`, polling `F` first so an already-ready future
 // succeeds even with Duration::zero(). Drops `F` cleanly on expiry and cancels `Sleep` on Ok.
-struct Timeout<F: Future> {
+// Accepts both `Future` and consuming-only droppable `LinearFuture`, with `?Drop` output.
+struct Timeout<F: LinearFuture> {
     inner: Option<F>,
     timer: Sleep,
     ghost spec: TimeoutSpec<F::Spec>,
 } invariant
     [{
-        affirm inner is Option::Some => Future::spec((inner as Option::Some).value) === spec.inner;
+        affirm inner is Option::Some
+            => LinearFuture::spec((inner as Option::Some).value) === spec.inner;
     }];
 
-impl<F: Future> Future for Timeout<F> {
+impl<F: LinearFuture> Future for Timeout<F> {
     type Output = Result<F::Output, Elapsed>;
     type Spec = TimeoutSpec<F::Spec>;
     ghost fn spec(self: &Self) -> Option<TimeoutSpec<F::Spec>> [{}] [{
@@ -501,17 +503,15 @@ impl<F: Future> Future for Timeout<F> {
         taken = mem::replace(&mut (*self).inner, Option::None);
         match taken {
             Option::Some { value: f0 } => {
-                f = f0;
-                rf = &mut f;
-                match rf.poll(cx) {
-                    Poll::Ready { value: v } => {
+                match f0.pollLinear(cx) {
+                    LinearPoll::Ready { value: v } => {
                         dCancel = (*self).timer.cancelNow();
                         let okRes: Result<F::Output, Elapsed> = Result::Ok { value: v };
                         ghost dOk = proveTimeoutHolds(&(*self).spec, &okRes);
                         return Poll::Ready { value: okRes };
                     },
-                    Poll::Pending => {
-                        (*self).inner = Option::Some { value: f };
+                    LinearPoll::Pending { next: nf } => {
+                        (*self).inner = Option::Some { value: nf };
                     },
                 };
             },
@@ -535,21 +535,21 @@ impl<F: Future> Future for Timeout<F> {
     };
 };
 
-ghost fn mkTimeoutSpec<F: Future>(fut: &F) -> TimeoutSpec<F::Spec> [{}] [{
-    affirm return === TimeoutSpec<F::Spec> { inner: Future::spec(*fut) };
+ghost fn mkTimeoutSpec<F: LinearFuture>(fut: &F) -> TimeoutSpec<F::Spec> [{}] [{
+    affirm return === TimeoutSpec<F::Spec> { inner: LinearFuture::spec(*fut) };
 }] {
-    return TimeoutSpec<F::Spec> { inner: Future::spec(fut) };
+    return TimeoutSpec<F::Spec> { inner: LinearFuture::spec(fut) };
 };
 
-fn timeoutAt<F: Future>(deadline: Instant, fut: F) -> Timeout<F> [{}] [{
-    affirm Future::spec(return) === Option::Some { value: TimeoutSpec<F::Spec> { inner: Future::spec(fut) } };
+fn timeoutAt<F: LinearFuture>(deadline: Instant, fut: F) -> Timeout<F> [{}] [{
+    affirm Future::spec(return) === Option::Some { value: TimeoutSpec<F::Spec> { inner: LinearFuture::spec(fut) } };
 }] {
     ghost sp = mkTimeoutSpec(&fut);
     return Timeout<F> { inner: Option::Some { value: fut }, timer: sleepUntil(deadline), spec: sp };
 };
 
-fn timeout<F: Future>(dur: Duration, fut: F) -> Timeout<F> [{}] [{
-    affirm Future::spec(return) === Option::Some { value: TimeoutSpec<F::Spec> { inner: Future::spec(fut) } };
+fn timeout<F: LinearFuture>(dur: Duration, fut: F) -> Timeout<F> [{}] [{
+    affirm Future::spec(return) === Option::Some { value: TimeoutSpec<F::Spec> { inner: LinearFuture::spec(fut) } };
 }] {
     ghost sp = mkTimeoutSpec(&fut);
     return Timeout<F> { inner: Option::Some { value: fut }, timer: sleep(dur), spec: sp };
