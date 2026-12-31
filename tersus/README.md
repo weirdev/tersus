@@ -22,9 +22,10 @@ for seed in tersus runtime; do
     gh release download "$tag" --repo weirdev/tersus -p "$seed.ll" -D bootstrap
 done
 sh bootstrap/build.sh ./tersus
-./tersus test WRITING_TERSUS.md LANGUAGE.md PROOF_HELPER.md TESTING.md examples/README.md
+./tersus test WRITING_TERSUS.md LANGUAGE.md PROOF_HELPER.md TESTING.md examples/README.md compiler/fixtures/README.md
 ```
 
+If a pin changes, move the old seed out of `bootstrap/` before downloading its replacement.
 To use existing seeds outside `bootstrap/`, export `TERSUS_SEED_FILE` and
 `TERSUS_RUNTIME_SEED_FILE` with their paths instead of downloading them.
 
