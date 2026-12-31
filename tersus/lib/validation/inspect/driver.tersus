@@ -50,9 +50,10 @@ import validation::execution {
 };
 import validation::flow { sweepObserved };
 import validation::model { FactIndex, IntegerLookup, ValidatorGoal };
-import validation::relations { leastClasses, sameIn };
+import validation::relations { hasOrderIn, leastClasses, sameIn };
 import validation::slice { goalSlice, goalSliceWithRadius, nearApplications };
 import validation::validation { entailsGoal };
+import validation::valint { viAdd, viAsSmall, viIsSmall, viSmall, viSub };
 
 struct ProofWriteHint { pub sameIndex: Bool, pub readIndex: Option<Int> };
 impl Clone for ProofWriteHint { };
@@ -289,12 +290,67 @@ fn jsonOptionalInt(out: &mut String, value: Option<Int>) -> Int writes(out) {
     return out.pushStrView("null");
 };
 
+// Explain a stored equation for the goal term, not a guessed source expression or a counterexample.
+fn jsonOffsetBound(out: &mut String, facts: &ValidatorContext, classes: &HashMap<Int, Int>, result: Int, limit: Int, bound: Int, upper: Bool) -> Int writes(out) {
+    for app in facts.applications {
+        add = isBuiltinFn(app.function, ValidatorBuiltin::Add);
+        sub = isBuiltinFn(app.function, ValidatorBuiltin::Sub);
+        if app.id != result || !(add || sub) || size(app.arguments) != 2 { continue; };
+        base = get(app.arguments, 0);
+        delta = knownSmallInt(facts, classes, get(app.arguments, 1));
+        if add && delta is Option::None {
+            delta = knownSmallInt(facts, classes, base);
+            base = get(app.arguments, 1);
+        };
+        if !(delta is Option::Some) { continue; };
+        amount = (delta as Option::Some).value;
+        // Shift in mathematical integers. A required endpoint can itself exceed Int.
+        needed = if add { viSub(viSmall(bound), viSmall(amount)) } else { viAdd(viSmall(bound), viSmall(amount)) };
+        if !viIsSmall(&needed) { continue; };
+        target = viAsSmall(&needed);
+        if (upper && target >= bound) || (!upper && target <= bound) { continue; };
+        known = if upper { hasOrderIn(classes, facts.orders, base, limit, false) } else { hasOrderIn(classes, facts.orders, limit, base, false) };
+        if !known { continue; };
+        cmp = if upper { " <= " } else { " >= " };
+        out.pushStrView("{\"kind\":\"integer_offset_bound\",\"base_term\":"); jsonInt(out, base);
+        out.pushStrView(",\"operation\":"); out.pushStrView(if add { "\"add\"" } else { "\"sub\"" });
+        out.pushStrView(",\"amount\":"); jsonInt(out, amount);
+        out.pushStrView(",\"upper\":"); jsonBool(out, upper);
+        out.pushStrView(",\"known_bound\":"); jsonInt(out, bound);
+        out.pushStrView(",\"required_bound\":"); jsonInt(out, target);
+        out.pushStrView(",\"message\":\"Known on this visit: before ");
+        out.pushStrView(if add { "adding " } else { "subtracting " }); jsonInt(out, amount);
+        out.pushStrView(", the value is"); out.pushStrView(cmp); jsonInt(out, bound);
+        out.pushStrView(". This check requires it to be"); out.pushStrView(cmp); jsonInt(out, target);
+        return out.pushStrView(".\"}");
+    };
+    return out.pushStrView("null");
+};
+
 fn jsonExplanation(out: &mut String, visit: &ProofVisit, goal: &ProofGoal, index: &FactIndex, facts: &ValidatorContext) -> Int writes(out) {
     out.pushStrView(",\"explanation\":");
-    if !(visit.outcome is StepOutcome::Unproved) || !(goal.relation is ValidatorRelation::Equal) { return out.pushStrView("null"); };
+    if !(visit.outcome is StepOutcome::Unproved) || goal.relation is ValidatorRelation::Less { return out.pushStrView("null"); };
     classes = leastClasses(closeContext(facts));
     left = knownSmallInt(facts, &classes, goal.left);
     right = knownSmallInt(facts, &classes, goal.right);
+    if goal.relation is ValidatorRelation::AtMost {
+        if right is Option::Some && left is Option::None { return jsonOffsetBound(out, facts, classes, goal.left, goal.right, (right as Option::Some).value, true); };
+        if left is Option::Some && right is Option::None { return jsonOffsetBound(out, facts, classes, goal.right, goal.left, (left as Option::Some).value, false); };
+    };
+    if !(goal.relation is ValidatorRelation::Equal) {
+        if left is Option::Some && right is Option::Some {
+            a = (left as Option::Some).value;
+            b = (right as Option::Some).value;
+            if (goal.relation is ValidatorRelation::AtMost && a > b) || (goal.relation is ValidatorRelation::Different && a = b) {
+                out.pushStrView("{\"kind\":\"known_integer_conflict\",\"left_int\":"); jsonInt(out, a);
+                out.pushStrView(",\"right_int\":"); jsonInt(out, b);
+                out.pushStrView(",\"message\":\"Known on this visit: "); jsonInt(out, a);
+                out.pushStrView(if a = b { " = " } else { " > " }); jsonInt(out, b);
+                return out.pushStrView(", which contradicts the required relation.\"}");
+            };
+        };
+        return out.pushStrView("null");
+    };
     mismatch = left is Option::Some && right is Option::Some && (left as Option::Some).value != (right as Option::Some).value;
     writeHint = proofWriteHint(visit.state.context, index, visit.reads);
     kind = "known_integers_differ";

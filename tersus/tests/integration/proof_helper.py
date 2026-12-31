@@ -58,6 +58,81 @@ class ProofHelperTest(unittest.TestCase):
         self.assertIn("Could not prove", checked.stderr)
         self.assertEqual(self.source.read_text(), text)
 
+    def test_increment_reports_the_missing_bound_not_the_callers_literal(self):
+        source = "fn inc(n: Int) -> Int { return n+1; }; return inc(41);\n"
+        self.source.write_text(source)
+        goal = "checked Int: n + 1 <= 9223372036854775807 (upper bound)"
+        checked = self.run_cli("check", self.source)
+        self.assertEqual(checked.returncode, 1, checked.stderr)
+        self.assertIn("(in inc, block 0, step 2)", checked.stderr)
+        self.assertIn(goal, checked.stderr)
+        self.assertIn("function declared at line 1:1", checked.stderr)
+        text = self.run_cli("proof", "explain", self.source)
+        self.assertEqual(text.returncode, 0, text.stderr)
+        self.assertIn("inc:1:25:", text.stdout)
+        self.assertIn(goal, text.stdout)
+        self.assertIn("unproved at the normal budget", text.stdout)
+        self.assertIn("9223372036854775806", text.stdout)
+        self.assertNotIn("41", text.stdout)
+        self.assertNotIn("affirm", text.stdout)
+        doc = self.explain()
+        self.assertEqual(doc["status"], "unproved")
+        site, = doc["sites"]
+        self.assertEqual((site["frame"], site["line"], site["column"]), ("inc", 1, 25))
+        self.assertIn(goal, site["note"])
+        self.assertFalse(site["note"].startswith("check: "))  # Not a replayable affirm.
+        visit = site["diagnostic"]["visit"]
+        self.assertEqual(visit["default"], "unproved")
+        hint = visit["explanation"]
+        self.assertEqual(hint["kind"], "integer_offset_bound")
+        self.assertEqual(hint["known_bound"], 2**63 - 1)
+        self.assertEqual(hint["required_bound"], 2**63 - 2)
+        self.assertIn(hint["message"], text.stdout)
+        self.assertEqual(self.source.read_text(), source)
+
+    def test_arithmetic_sites_distinguish_bounds_and_divisors(self):
+        for kind, expr, expected in (
+            ("I8", "n - 1", "n - 1 >= -128 (lower bound)"),
+            ("I8", "20i8 * 10i8", "20 * 10 <= 127 (upper bound)"),
+            ("Int", "n / d", "n / d requires a nonzero divisor (d != 0)"),
+            ("Int", "n % d", "n % d requires a nonzero divisor (d != 0)"),
+            ("I8", "-128i8 / -1i8", "-128 / -1 <= 127 (upper bound)"),
+            ("U128", "n + 1", f"n + 1 <= {2**128 - 1} (upper bound)"),
+        ):
+            with self.subTest(expr=expr):
+                self.source.write_text(
+                    f"fn f(n: {kind}, d: {kind}) -> {kind} {{\n    return {expr};\n}}; return 0;\n"
+                )
+                doc = self.explain()
+                self.assertEqual(doc["status"], "unproved")
+                site, = doc["sites"]
+                self.assertEqual((site["line"], site["column"]), (2, 5))
+                self.assertIn(f"checked {kind}: {expected}", site["note"])
+                hint = site["diagnostic"]["visit"]["explanation"]
+                if expr == "20i8 * 10i8":
+                    self.assertEqual((hint["left_int"], hint["right_int"]), (200, 127))
+                elif expr == "n - 1":
+                    self.assertFalse(hint["upper"])
+                    self.assertEqual((hint["known_bound"], hint["required_bound"]), (-128, -127))
+                elif expr in ("n / d", "n % d"):
+                    self.assertIsNone(hint)  # Not proving d != 0 does not establish d = 0.
+
+    def test_proved_arithmetic_sites_do_not_claim_failure(self):
+        self.source.write_text(
+            "fn inc(n: Int) -> Int [{ affirm n < 9223372036854775807; }] {\n"
+            "    return n + 1;\n}; return inc(41);\n"
+        )
+        checked = self.run_cli("check", self.source)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        sites = self.explain("--at", "2:5")["sites"]
+        checks = [s for s in sites if "checked Int" in s["note"]]
+        self.assertEqual(len(checks), 2)
+        for site in checks:
+            visit = site["diagnostic"]["visit"]
+            self.assertEqual(visit["default"], "proved")
+            self.assertIsNone(visit["explanation"])
+            self.assertNotIn("unproved", site["note"])
+
     def test_deep_proof_does_not_admit_a_build(self):
         n = 230
         names = ["x", "y", *[f"a{i}" for i in range(n)], *[f"b{i}" for i in range(n)]]

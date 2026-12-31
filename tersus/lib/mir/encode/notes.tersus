@@ -15,6 +15,10 @@ import data::ast::ast {
 };
 import data::codec::codec {
     ClosureMode,
+    IntKind,
+    intKindName,
+    intKindMinDecimal,
+    intKindMaxDecimal,
     GenericArg,
     Interface,
     Size,
@@ -32,17 +36,26 @@ import data::codec::codec {
 import data::intrinsics::intrinsics { AstPrim, astPrimWord, sameAstPrim };
 import data::meta::meta {
     SyntheticLocalTag,
+    LocalKind,
     stripLocalPrefix,
     stripLocalPrefixStart,
     syntheticLocalPrefixLen,
     syntheticLocalTagAt,
     syntheticLocalTagOfStr
 };
-import data::validator::validator { ExecutionEnd, ExecutionStep };
+import data::validator::validator { ExecutionEnd, ExecutionStep, ValidatorBuiltin, ValueRef };
 
-import mir::encode::wire { EncBlock, EncStep, splitImpliesParts, splitNameValue, splitTermItems };
+import mir::analysis::fninfo { FnInfo };
+import mir::encode::wire {
+    BuildState,
+    EncBlock,
+    EncStep,
+    splitImpliesParts,
+    splitNameValue,
+    splitTermItems
+};
 import mir::full::records { splitNodeRef };
-import mir::full::tokens { decimalText };
+import mir::full::tokens { decimalText, textAt, wordIs };
 
 struct InfixOp { pub found: Bool, pub op: Str<'static>, pub level: Int };
 
@@ -1115,6 +1128,90 @@ fn renderExpressionSplit(base: &List<AstNode>, extra: &List<AstNode>, id: Int) -
 };
 
 // Obligation notes carried on typed EncStep values for refusal diagnostics (`pass validation-note`).
+enum ArithmeticCheck { Lower, Upper, Divisor };
+
+struct ArithmeticLabel { pub expression: String, pub right: String, pub declaration: String };
+
+// Lowering may materialize a literal in a temporary. Do not look past another write.
+fn precedingOperand(steps: &List<EncStep>, id: Int) -> ValueRef ~ {
+    pos = size(steps);
+    while pos > 0 ~ {
+        pos = pos - 1;
+        prev = get(steps, pos);
+        if !(prev.step is ExecutionStep::Assume) {
+            if prev.step is ExecutionStep::Assign {
+                assign = prev.step as ExecutionStep::Assign;
+                if assign.local = id { return assign.value; };
+            };
+            return ValueRef::Local { local: id };
+        };
+    };
+    return ValueRef::Local { local: id };
+};
+
+fn arithmeticOperand(info: &FnInfo, state: &BuildState, steps: &List<EncStep>, operand: ValueRef) -> String ~ {
+    if operand is ValueRef::Local {
+        id = (operand as ValueRef::Local).local;
+        idx = info.locals.lookupIndex(&id);
+        if idx < 0 { return String::fromStr("<?>"); };
+        loc = info.locals.valueRefAt(idx);
+        if (*loc).hasName && (*loc).kind = LocalKind::User && size(&(*loc).name.bytes) <= 96 {
+            return sourceVariable(&(*loc).name);
+        };
+        if (*loc).kind = LocalKind::Temp { operand = precedingOperand(steps, id); };
+    };
+    if operand is ValueRef::Term {
+        term = (operand as ValueRef::Term).term;
+        idx = state.lits.tokens.lookupIndex(&term);
+        if idx >= 0 {
+            toks = state.lits.tokens.valueRefAt(idx);
+            if wordIs(toks, 0, "const") && wordIs(toks, 1, "int") { return textAt(toks, 2); };
+        };
+    };
+    return String::fromStr("<?>");
+};
+
+fn arithmeticLabel(info: &FnInfo, state: &BuildState, steps: &List<EncStep>, op: ValidatorBuiltin, lhs: ValueRef, rhs: ValueRef) -> Option<ArithmeticLabel> ~ {
+    if !state.keepNotes { return Option::None; };
+    symbol = match op {
+        ValidatorBuiltin::Add => " + ",
+        ValidatorBuiltin::Sub => " - ",
+        ValidatorBuiltin::Mul => " * ",
+        ValidatorBuiltin::Div => " / ",
+        ValidatorBuiltin::Mod => " % ",
+        _ => "",
+    };
+    if symbol.isEmpty() { return Option::None; };
+    left = arithmeticOperand(info, state, steps, lhs);
+    right = arithmeticOperand(info, state, steps, rhs);
+    expr = left.concatStr(symbol).concat(&right);
+    // Ordinary check drops statement positions. A declaration is not the failing statement.
+    decl = String::new();
+    if state.currentLine <= 0 && info.meta.spanLine > 0 && info.meta.spanCol > 0 {
+        decl = ", function declared at line ".concatString(String::fromInt(info.meta.spanLine)).concatStr(":").concat(String::fromInt(info.meta.spanCol));
+    };
+    return Option::Some { value: ArithmeticLabel { expression: expr, right: right, declaration: decl } };
+};
+
+fn arithmeticNote(label: &Option<ArithmeticLabel>, kind: IntKind, goal: ArithmeticCheck, step: EncStep) -> EncStep
+    [{}]
+    [{ affirm return.step === step.step; }] ~
+{
+    if !(label is Option::Some) { return step; };
+    detail = &(label as Option::Some).value;
+    // Context-only notes retain the original frame/block/step in ordinary refusals.
+    text = "\tchecked ".concat(intKindName(kind)).concatStr(": ").concat(&(*detail).expression);
+    if goal is ArithmeticCheck::Divisor {
+        text.pushStrView(" requires a nonzero divisor ("); text.pushStr(&(*detail).right); text.pushStrView(" != 0)");
+    } else if goal is ArithmeticCheck::Lower {
+        text.pushStrView(" >= "); text.pushStrView(intKindMinDecimal(kind)); text.pushStrView(" (lower bound)");
+    } else {
+        text.pushStrView(" <= "); text.pushStrView(intKindMaxDecimal(kind)); text.pushStrView(" (upper bound)");
+    };
+    text.pushStr(&(*detail).declaration);
+    return withNote(text, step);
+};
+
 fn withNote(text: String, value: EncStep) -> EncStep [{}] [{ affirm return.step === value.step; }] ~ {
     return EncStep { step: value.step, note: text };
 };
