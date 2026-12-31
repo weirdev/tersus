@@ -57,6 +57,12 @@ import data::defs::defs {
 import data::intrinsics::intrinsics { MirIntrinsic, isGhostIntrinsic };
 import data::meta::meta { LocalKind, MirAttr };
 
+import mir::abi::layout {
+    arrayLayout,
+    packEnumLayouts,
+    packFieldLayouts,
+    packStructLayouts
+};
 import mir::reader::reader {
     Field,
     Variant,
@@ -84,7 +90,6 @@ import mir::support::support {
     lookupDecl,
     sizedArray,
     declaredName,
-    roundUp,
     wordLayout,
     simpleLayout
 };
@@ -2450,22 +2455,23 @@ fn declOnPath(path: &List<String>, name: &String) -> Bool ~ {
     for i in 0..size(path) { if (*(&get(*path, i))) = *name { return true; }; };
     return false;
 };
-fn fieldsCastLayout(types: &List<TypeDecl>, fields: &List<Field>, path: &List<String>, depth: Int) -> CastLayout ~ {
-    align = 1;
-    end = 0;
-    for f in fields {
-        l = castLayoutAt(types, f.ty, path, depth +| 1);
-        if !l.ok { return unknownLayout(); };
-        if l.layout.align > align { align = l.layout.align; };
-        end = roundUp(end, l.layout.align) +| l.layout.size;
+fn collectCastFieldLayouts(types: &List<TypeDecl>, fields: &List<Field>, path: &List<String>, depth: Int) -> Option<List<Layout>> ~ {
+    n = size(fields);
+    let out: List<Layout> = List::withCapacity(n);
+    for fi in 0..n {
+        f = &get(*fields, fi);
+        l = castLayoutAt(types, &(*f).ty, path, depth +| 1);
+        if !l.ok { return Option::None; };
+        out.push(l.layout);
     };
-    return CastLayout { ok: true, layout: Layout { size: roundUp(end, align), align: align } };
+    return Option::Some { value: out };
 };
 // The layout of a slot of `t` as the ghost data declares it, or not ok where it is not known. An `Uninit<T>` is a `T`; an
 // address, a reference or a function is a word and a permission is nothing, whatever they are to, so the walk stops
 // there (a `struct Node { next: Addr<Node> }` is sized). A named type is sized from its own declaration, the one with
-// its `Uninit` arguments (`W<Uninit<Int>>`); a parameter, a variant, an inference variable, a missing declaration, a
-// by-value cycle or nesting past the cap is not known, where a word would only be a guess.
+// its `Uninit` arguments (`W<Uninit<Int>>`); a parameter, a variant, an inference variable, a missing declaration,
+// an Int size overflow, a by-value cycle or nesting past the cap is not known, where a word would only be a guess.
+// Aggregate packing shares `mir::abi::layout::{arrayLayout, packFieldLayouts, packStructLayouts, packEnumLayouts}`.
 fn castLayoutAt(types: &List<TypeDecl>, t: &Type, path: &List<String>, depth: Int) -> CastLayout ~ {
     if depth > 16 { return unknownLayout(); };
     if t is Type::TBlock { return CastLayout { ok: true, layout: Layout { size: 0, align: 1 } }; };
@@ -2478,20 +2484,24 @@ fn castLayoutAt(types: &List<TypeDecl>, t: &Type, path: &List<String>, depth: In
     if t is Type::TArray {
         arr = sizedArray(t);
         if !arr.ok { return unknownLayout(); };
-        e = castLayoutAt(types, arr.elem, path, depth +| 1);
+        e = castLayoutAt(types, &arr.elem, path, depth +| 1);
         if !e.ok { return unknownLayout(); };
-        return CastLayout { ok: true, layout: Layout { size: arr.length *| e.layout.size, align: e.layout.align } };
+        al = arrayLayout(&e.layout, arr.length);
+        if al is Option::None { return unknownLayout(); };
+        return CastLayout { ok: true, layout: (al as Option::Some).value };
     };
     if t is Type::TTuple {
-        align = 1;
-        end = 0;
-        for e in (t as Type::TTuple).elems {
-            l = castLayoutAt(types, e, path, depth +| 1);
+        es = (t as Type::TTuple).elems;
+        n = size(&es);
+        let elemLayouts: List<Layout> = List::withCapacity(n);
+        for ei in 0..n {
+            l = castLayoutAt(types, get(&es, ei), path, depth +| 1);
             if !l.ok { return unknownLayout(); };
-            if l.layout.align > align { align = l.layout.align; };
-            end = roundUp(end, l.layout.align) +| l.layout.size;
+            elemLayouts.push(l.layout);
         };
-        return CastLayout { ok: true, layout: Layout { size: roundUp(end, align), align: align } };
+        packed = packFieldLayouts(&elemLayouts);
+        if packed is Option::None { return unknownLayout(); };
+        return CastLayout { ok: true, layout: (packed as Option::Some).value.layout };
     };
     if !(t is Type::TNamed) { return unknownLayout(); };
     n = declaredName(types, t);
@@ -2505,30 +2515,26 @@ fn castLayoutAt(types: &List<TypeDecl>, t: &Type, path: &List<String>, depth: In
     if i < 0 || declOnPath(path, &n.text) { return unknownLayout(); };
     nextPath = clone(*path);
     nextPath.push(clone(n.text));
-    r = unknownLayout();
-    match get(types, i) {
-        TypeDecl::DStruct { defId: defId, name: name, fields: fields } => {
-            r = fieldsCastLayout(types, &fields, &nextPath, depth);
-        },
-        TypeDecl::DEnum { defId: defId, name: name, variants: variants } => {
-            payload = 1;
-            widest = 0;
-            known = true;
-            for v in variants {
-                l = fieldsCastLayout(types, &v.fields, &nextPath, depth);
-                if !l.ok { known = false; };
-                if l.layout.align > payload { payload = l.layout.align; };
-                if l.layout.size > widest { widest = l.layout.size; };
-            };
-            if known {
-                start = roundUp(4, payload);
-                align = payload;
-                if align < 4 { align = 4; };
-                r = CastLayout { ok: true, layout: Layout { size: roundUp(start +| widest, align), align: align } };
-            };
-        },
+    td = &get(*types, i);
+    if (*td) is TypeDecl::DStruct {
+        fls = collectCastFieldLayouts(types, &((*td) as TypeDecl::DStruct).fields, &nextPath, depth);
+        if fls is Option::None { return unknownLayout(); };
+        packed = packStructLayouts(&(fls as Option::Some).value);
+        if packed is Option::None { return unknownLayout(); };
+        return CastLayout { ok: true, layout: (packed as Option::Some).value.layout };
     };
-    return r;
+    variants = &((*td) as TypeDecl::DEnum).variants;
+    nv = size(variants);
+    let vLayouts: List<List<Layout>> = List::withCapacity(nv);
+    for vi in 0..nv {
+        v = &get(*variants, vi);
+        fls = collectCastFieldLayouts(types, &(*v).fields, &nextPath, depth);
+        if fls is Option::None { return unknownLayout(); };
+        vLayouts.push((fls as Option::Some).value);
+    };
+    packed = packEnumLayouts(&vLayouts);
+    if packed is Option::None { return unknownLayout(); };
+    return CastLayout { ok: true, layout: (packed as Option::Some).value.layout };
 };
 fn castProblemIn(types: &List<TypeDecl>, f: &Function, locals: &HashMap<Int, LocalInfo>) -> String ~ {
     for b in f.blocks {

@@ -21,10 +21,8 @@ import mir::support::support {
     declName,
     declaredName,
     joinWith,
-    lookupDecl,
     noStrings,
     renderType,
-    roundUp,
     showInt,
     simpleLayout,
     sizedArray,
@@ -83,11 +81,6 @@ fn boundedDeclIndex(types: &List<TypeDecl>, t: &Type, g: &LayoutGraph) -> Int ~ 
     return g.index.lookup(&n.text, 0 - 1);
 };
 
-// A graph that resolves no declaration: register flattening then reads no memoized zero-size layouts.
-fn emptyLayoutGraph() -> LayoutGraph ~ {
-    return LayoutGraph { bounded: false, index: HashMap::new(), variantOwners: HashMap::new(), visited: HashMap::new(), pending: [], error: String::new() };
-};
-
 fn layoutRoundUp(n: Int, a: Int) -> Option<Int> ~ {
     if a <= 1 { return Option::Some { value: n }; };
     rem = n % a;
@@ -101,20 +94,9 @@ fn plainAbiLayout(size: Int, align: Int) -> AbiLayout ~ {
     return AbiLayout { layout: Layout { size: size, align: align }, pointers: false };
 };
 
-fn placeLayoutField(total: &AbiLayout, field: &AbiLayout) -> Option<AbiLayout> ~ {
-    start = layoutRoundUp(total.layout.size, field.layout.align);
-    if start is Option::None { return Option::None; };
-    off = (start as Option::Some).value;
-    if field.layout.size > 9223372036854775807 -| off { return Option::None; };
-    align = if field.layout.align > total.layout.align { field.layout.align } else { total.layout.align };
-    return Option::Some { value: AbiLayout { layout: Layout { size: off +| field.layout.size, align: align }, pointers: total.pointers || field.pointers } };
-};
-
-fn finishLayout(total: AbiLayout) -> Option<AbiLayout> ~ {
-    n = layoutRoundUp(total.layout.size, total.layout.align);
-    if n is Option::None { return Option::None; };
-    total.layout.size = (n as Option::Some).value;
-    return Option::Some { value: total };
+fn arrayLayout(elem: &Layout, length: Int) -> Option<Layout> ~ {
+    if length < 0 || (elem.size > 0 && length > 9223372036854775807 / elem.size) { return Option::None; };
+    return Option::Some { value: Layout { size: length *| elem.size, align: elem.align } };
 };
 
 fn resolvedLayoutIndex(types: &List<TypeDecl>, g: &LayoutGraph, t: &Type) -> Int ~ {
@@ -162,36 +144,41 @@ fn pointerLayout(g: &mut LayoutGraph, pointee: &Type) -> Option<AbiLayout> ~ {
     return Option::Some { value: AbiLayout { layout: wordLayout(), pointers: true } };
 };
 
-fn fieldListLayout(types: &List<TypeDecl>, fields: &List<Field>, g: &mut LayoutGraph) -> Option<AbiLayout> ~ {
-    total = plainAbiLayout(0, 1);
-    for f in fields {
-        field = walkLayout(types, &f.ty, &mut *g);
+fn collectFieldAbiLayouts(types: &List<TypeDecl>, fields: &List<Field>, g: &mut LayoutGraph, pointersOut: &mut Bool) -> Option<List<Layout>> ~ {
+    n = size(fields);
+    let layouts: List<Layout> = List::withCapacity(n);
+    for fi in 0..n {
+        f = &get(*fields, fi);
+        field = walkLayout(types, &(*f).ty, &mut *g);
         if field is Option::None { return Option::None; };
-        next = placeLayoutField(&total, (field as Option::Some).value);
-        if next is Option::None { return Option::None; };
-        total = (next as Option::Some).value;
+        fl = (field as Option::Some).value;
+        if fl.pointers { *pointersOut = true; };
+        layouts.push(fl.layout);
     };
-    return finishLayout(total);
+    return Option::Some { value: layouts };
 };
 
 fn nominalLayout(types: &List<TypeDecl>, decl: &TypeDecl, g: &mut LayoutGraph) -> Option<AbiLayout> ~ {
-    if decl is TypeDecl::DStruct { return fieldListLayout(types, (decl as TypeDecl::DStruct).fields, &mut *g); };
-    payload = plainAbiLayout(0, 1);
-    for v in (decl as TypeDecl::DEnum).variants {
-        shape = fieldListLayout(types, &v.fields, &mut *g);
-        if shape is Option::None { return Option::None; };
-        l = (shape as Option::Some).value;
-        if l.layout.align > payload.layout.align { payload.layout.align = l.layout.align; };
-        if l.layout.size > payload.layout.size { payload.layout.size = l.layout.size; };
-        if l.pointers { payload.pointers = true; };
+    pointers = false;
+    if decl is TypeDecl::DStruct {
+        fls = collectFieldAbiLayouts(types, (decl as TypeDecl::DStruct).fields, &mut *g, &mut pointers);
+        if fls is Option::None { return Option::None; };
+        packed = packStructLayouts(&(fls as Option::Some).value);
+        if packed is Option::None { return Option::None; };
+        return Option::Some { value: AbiLayout { layout: (packed as Option::Some).value.layout, pointers: pointers } };
     };
-    start = layoutRoundUp(4, payload.layout.align);
-    if start is Option::None { return Option::None; };
-    off = (start as Option::Some).value;
-    if payload.layout.size > 9223372036854775807 -| off { return Option::None; };
-    payload.layout.size = payload.layout.size +| off;
-    if payload.layout.align < 4 { payload.layout.align = 4; };
-    return finishLayout(payload);
+    variants = (decl as TypeDecl::DEnum).variants;
+    nv = size(&variants);
+    let vLayouts: List<List<Layout>> = List::withCapacity(nv);
+    for vi in 0..nv {
+        v = &get(variants, vi);
+        fls = collectFieldAbiLayouts(types, &(*v).fields, &mut *g, &mut pointers);
+        if fls is Option::None { return Option::None; };
+        vLayouts.push((fls as Option::Some).value);
+    };
+    packed = packEnumLayouts(&vLayouts);
+    if packed is Option::None { return Option::None; };
+    return Option::Some { value: AbiLayout { layout: (packed as Option::Some).value.layout, pointers: pointers } };
 };
 
 fn boundedNominalLayout(types: &List<TypeDecl>, t: &Type, i: Int, g: &mut LayoutGraph) -> Option<AbiLayout> ~ {
@@ -234,19 +221,25 @@ fn walkLayout(types: &List<TypeDecl>, t: &Type, g: &mut LayoutGraph) -> Option<A
         elem = walkLayout(types, arr.elem, &mut *g);
         if elem is Option::None { return Option::None; };
         e = (elem as Option::Some).value;
-        if (arr.length < 0 || (e.layout.size > 0 && arr.length > 9223372036854775807 / e.layout.size)) { return Option::None; };
-        return Option::Some { value: AbiLayout { layout: Layout { size: arr.length *| e.layout.size, align: e.layout.align }, pointers: arr.length > 0 && e.pointers } };
+        al = arrayLayout(&e.layout, arr.length);
+        if al is Option::None { return Option::None; };
+        return Option::Some { value: AbiLayout { layout: (al as Option::Some).value, pointers: arr.length > 0 && e.pointers } };
     };
     if t is Type::TTuple {
-        total = plainAbiLayout(0, 1);
-        for e in (t as Type::TTuple).elems {
-            field = walkLayout(types, e, &mut *g);
+        es = (t as Type::TTuple).elems;
+        n = size(&es);
+        pointers = false;
+        let elemLayouts: List<Layout> = List::withCapacity(n);
+        for ei in 0..n {
+            field = walkLayout(types, get(&es, ei), &mut *g);
             if field is Option::None { return Option::None; };
-            next = placeLayoutField(&total, (field as Option::Some).value);
-            if next is Option::None { return Option::None; };
-            total = (next as Option::Some).value;
+            fl = (field as Option::Some).value;
+            if fl.pointers { pointers = true; };
+            elemLayouts.push(fl.layout);
         };
-        return finishLayout(total);
+        packed = packFieldLayouts(&elemLayouts);
+        if packed is Option::None { return Option::None; };
+        return Option::Some { value: AbiLayout { layout: (packed as Option::Some).value.layout, pointers: pointers } };
     };
     if g.bounded {
         i = boundedDeclIndex(types, t, g);
@@ -314,9 +307,11 @@ struct DeclLayout { pub tag: TagLayout, pub variantOffsets: List<List<Int>> };
 impl Clone for DeclLayout { };
 struct TupleLayout { pub layout: Layout, pub elemOffsets: List<Int> };
 impl Clone for TupleLayout { };
+struct PackedDecl { pub layout: Layout, pub decl: DeclLayout };
+impl Clone for PackedDecl { };
 struct FrameLayouts { pub owners: HashMap<String, Int>, pub state: List<Int>, pub shapes: List<Layout>, pub decls: List<DeclLayout>, pub errors: List<String> };
 enum FrameShape { Ready { layout: Layout }, Pending { decl: Int }, Failed { error: String } };
-enum SettledFields { Ready { layout: Layout, offsets: List<Int> }, Failed { error: String } };
+enum SettledFieldLayouts { Ready { layouts: List<Layout> }, Failed { error: String } };
 enum SettledDecl { Ready { layout: Layout, decl: DeclLayout }, Failed { error: String } };
 
 fn emptyDeclLayout() -> DeclLayout [{}] [{}] {
@@ -331,9 +326,21 @@ fn tagLlvmType(bytes: Int) -> Result<Str<'static>, String> ~ {
     return Result::Err { error: "Unsupported enum tag width in native layout: ".concatString(showInt(bytes)) };
 };
 
+fn shiftOffsetsIn(offs: &mut List<Int>, delta: Int) -> Int writes(offs)
+    [{}]
+    [{ affirm size(*offs) = old(size(*offs)); }]
+~ {
+    n = size(&(*offs));
+    for fi in 0..n [{ affirm size(*offs) = n; }] {
+        v = get(&(*offs), fi) +| delta;
+        (*offs).set(fi, v);
+    };
+    return 0;
+};
+
 // Place a sequence of already-laid-out fields/elements in declaration order, returning both
-// the aggregate Layout and per-field byte offsets indexed by declaration order.
-fn packFieldLayouts(layouts: &List<Layout>) -> TupleLayout ~ {
+// the aggregate Layout and per-field byte offsets indexed by declaration order, or None on Int overflow.
+fn packFieldLayouts(layouts: &List<Layout>) -> Option<TupleLayout> ~ {
     n = size(layouts);
     align = 1;
     end = 0;
@@ -341,11 +348,71 @@ fn packFieldLayouts(layouts: &List<Layout>) -> TupleLayout ~ {
     for i in 0..n {
         l = &get(*layouts, i);
         if (*l).align > align { align = (*l).align; };
-        off = roundUp(end, (*l).align);
+        start = layoutRoundUp(end, (*l).align);
+        if start is Option::None { return Option::None; };
+        off = (start as Option::Some).value;
+        if (*l).size > 9223372036854775807 -| off { return Option::None; };
         offs.push(off);
         end = off +| (*l).size;
     };
-    return TupleLayout { layout: Layout { size: roundUp(end, align), align: align }, elemOffsets: offs };
+    finalSize = layoutRoundUp(end, align);
+    if finalSize is Option::None { return Option::None; };
+    return Option::Some {
+        value: TupleLayout {
+            layout: Layout { size: (finalSize as Option::Some).value, align: align },
+            elemOffsets: offs
+        }
+    };
+};
+
+// Single struct packing rule shared by FrameLayouts, LayoutGraph (verifier/native ABI), and Block::cast.
+fn packStructLayouts(fieldLayouts: &List<Layout>) -> Option<PackedDecl> ~ {
+    packed = packFieldLayouts(fieldLayouts);
+    if packed is Option::None { return Option::None; };
+    p = (packed as Option::Some).value;
+    let voffs: List<List<Int>> = List::withCapacity(1);
+    voffs.push(p.elemOffsets);
+    return Option::Some {
+        value: PackedDecl {
+            layout: p.layout,
+            decl: DeclLayout { tag: TagLayout { tagged: false, offset: 0, bytes: 0 }, variantOffsets: voffs }
+        }
+    };
+};
+
+// Single enum packing rule shared by FrameLayouts, LayoutGraph (verifier/native ABI), and Block::cast.
+fn packEnumLayouts(variantFieldLayouts: &List<List<Layout>>) -> Option<PackedDecl> ~ {
+    nv = size(variantFieldLayouts);
+    payload = 1;
+    widest = 0;
+    let voffs: List<List<Int>> = List::withCapacity(nv);
+    for vi in 0..nv {
+        packed = packFieldLayouts(&get(*variantFieldLayouts, vi));
+        if packed is Option::None { return Option::None; };
+        p = (packed as Option::Some).value;
+        if p.layout.align > payload { payload = p.layout.align; };
+        if p.layout.size > widest { widest = p.layout.size; };
+        voffs.push(p.elemOffsets);
+    };
+    tagOffset = 0;
+    tagBytes = 4;
+    start = layoutRoundUp(tagOffset +| tagBytes, payload);
+    if start is Option::None { return Option::None; };
+    payloadStart = (start as Option::Some).value;
+    if widest > 9223372036854775807 -| payloadStart { return Option::None; };
+    align = if payload < tagBytes { tagBytes } else { payload };
+    totalSize = layoutRoundUp(payloadStart +| widest, align);
+    if totalSize is Option::None { return Option::None; };
+    nvOff = size(&voffs);
+    for vi in 0..nvOff [{ affirm size(voffs) = nvOff; }] {
+        dSh = shiftOffsetsIn(&mut get(voffs, vi), payloadStart);
+    };
+    return Option::Some {
+        value: PackedDecl {
+            layout: Layout { size: (totalSize as Option::Some).value, align: align },
+            decl: DeclLayout { tag: TagLayout { tagged: true, offset: tagOffset, bytes: tagBytes }, variantOffsets: voffs }
+        }
+    };
 };
 
 // Declaration states: 0 unvisited, 1 being laid out, 2 laid out, 3 failed.
@@ -399,7 +466,9 @@ fn frameShapeOf(index: &HashMap<String, Int>, fl: &FrameLayouts, t: &Type) -> Fr
         elem = frameShapeOf(index, fl, &arr.elem);
         if !(elem is FrameShape::Ready) { return elem; };
         e = (elem as FrameShape::Ready).layout;
-        return FrameShape::Ready { layout: Layout { size: arr.length *| e.size, align: e.align } };
+        al = arrayLayout(&e, arr.length);
+        if al is Option::None { return FrameShape::Failed { error: "Layout size overflow: ".concatString(renderType(t)) }; };
+        return FrameShape::Ready { layout: (al as Option::Some).value };
     };
     if t is Type::TTuple {
         es = (t as Type::TTuple).elems;
@@ -411,7 +480,8 @@ fn frameShapeOf(index: &HashMap<String, Int>, fl: &FrameLayouts, t: &Type) -> Fr
             elemLayouts.push((shape as FrameShape::Ready).layout);
         };
         packed = packFieldLayouts(&elemLayouts);
-        return FrameShape::Ready { layout: packed.layout };
+        if packed is Option::None { return FrameShape::Failed { error: "Layout size overflow: ".concatString(renderType(t)) }; };
+        return FrameShape::Ready { layout: (packed as Option::Some).value.layout };
     };
     if !(t is Type::TNamed) && !(t is Type::TVariant) { return FrameShape::Ready { layout: wordLayout() }; };
     i = frameDeclIndex(index, fl, t);
@@ -438,7 +508,9 @@ fn frameTupleLayout(index: &HashMap<String, Int>, fl: &FrameLayouts, elems: &Lis
         if r is Result::Err { return Result::Err { error: (r as Result::Err).error }; };
         elemLayouts.push((r as Result::Ok).value);
     };
-    return Result::Ok { value: packFieldLayouts(&elemLayouts) };
+    packed = packFieldLayouts(&elemLayouts);
+    if packed is Option::None { return Result::Err { error: String::fromStr("Layout size overflow in tuple") }; };
+    return Result::Ok { value: (packed as Option::Some).value };
 };
 
 fn frameTupleElemOffset(index: &HashMap<String, Int>, fl: &FrameLayouts, elems: &List<Type>, elemIdx: Int) -> Result<Int, String> ~ {
@@ -547,7 +619,7 @@ fn settledFrameShape(types: &List<TypeDecl>, index: &HashMap<String, Int>, fl: &
     return shape;
 };
 
-fn frameFieldsLayout(types: &List<TypeDecl>, index: &HashMap<String, Int>, fl: &mut FrameLayouts, fields: &List<Field>) -> SettledFields ~ {
+fn collectFrameFieldLayouts(types: &List<TypeDecl>, index: &HashMap<String, Int>, fl: &mut FrameLayouts, fields: &List<Field>) -> SettledFieldLayouts ~ {
     n = size(fields);
     let fieldLayouts: List<Layout> = List::withCapacity(n);
     for fi in 0..n {
@@ -557,69 +629,40 @@ fn frameFieldsLayout(types: &List<TypeDecl>, index: &HashMap<String, Int>, fl: &
             fieldLayouts.push((shape as FrameShape::Ready).layout);
         } else {
             err = if shape is FrameShape::Failed { (shape as FrameShape::Failed).error } else { String::fromStr("Unsettled native layout") };
-            return SettledFields::Failed { error: err };
+            return SettledFieldLayouts::Failed { error: err };
         };
     };
-    packed = packFieldLayouts(&fieldLayouts);
-    return SettledFields::Ready { layout: packed.layout, offsets: packed.elemOffsets };
-};
-
-fn shiftOffsetsIn(offs: &mut List<Int>, delta: Int) -> Int writes(offs)
-    [{}]
-    [{ affirm size(*offs) = old(size(*offs)); }]
-~ {
-    n = size(&(*offs));
-    for fi in 0..n [{ affirm size(*offs) = n; }] {
-        v = get(&(*offs), fi) +| delta;
-        (*offs).set(fi, v);
-    };
-    return 0;
+    return SettledFieldLayouts::Ready { layouts: fieldLayouts };
 };
 
 fn frameDeclSettled(types: &List<TypeDecl>, index: &HashMap<String, Int>, fl: &mut FrameLayouts, decl: &TypeDecl) -> SettledDecl ~ {
     if decl is TypeDecl::DStruct {
-        fs = frameFieldsLayout(types, index, &mut *fl, (decl as TypeDecl::DStruct).fields);
+        fs = collectFrameFieldLayouts(types, index, &mut *fl, (decl as TypeDecl::DStruct).fields);
         match fs {
-            SettledFields::Failed { error } => { return SettledDecl::Failed { error: error }; },
-            SettledFields::Ready { layout, offsets } => {
-                let voffs: List<List<Int>> = List::withCapacity(1);
-                voffs.push(offsets);
-                return SettledDecl::Ready {
-                    layout: layout,
-                    decl: DeclLayout { tag: TagLayout { tagged: false, offset: 0, bytes: 0 }, variantOffsets: voffs }
-                };
+            SettledFieldLayouts::Failed { error } => { return SettledDecl::Failed { error: error }; },
+            SettledFieldLayouts::Ready { layouts } => {
+                packed = packStructLayouts(&layouts);
+                if packed is Option::None { return SettledDecl::Failed { error: "Layout size overflow: ".concatString(declName(decl)) }; };
+                p = (packed as Option::Some).value;
+                return SettledDecl::Ready { layout: p.layout, decl: p.decl };
             },
         };
     };
     variants = (decl as TypeDecl::DEnum).variants;
     nv = size(&variants);
-    payload = 1;
-    widest = 0;
-    let voffs: List<List<Int>> = List::withCapacity(nv);
+    let vLayouts: List<List<Layout>> = List::withCapacity(nv);
     for vi in 0..nv {
         v = &get(variants, vi);
-        fs = frameFieldsLayout(types, index, &mut *fl, &(*v).fields);
+        fs = collectFrameFieldLayouts(types, index, &mut *fl, &(*v).fields);
         match fs {
-            SettledFields::Failed { error } => { return SettledDecl::Failed { error: error }; },
-            SettledFields::Ready { layout, offsets } => {
-                if layout.align > payload { payload = layout.align; };
-                if layout.size > widest { widest = layout.size; };
-                voffs.push(offsets);
-            },
+            SettledFieldLayouts::Failed { error } => { return SettledDecl::Failed { error: error }; },
+            SettledFieldLayouts::Ready { layouts } => { vLayouts.push(layouts); },
         };
     };
-    tagOffset = 0;
-    tagBytes = 4;
-    payloadStart = roundUp(tagOffset +| tagBytes, payload);
-    align = if payload < tagBytes { tagBytes } else { payload };
-    nvOff = size(&voffs);
-    for vi in 0..nvOff [{ affirm size(voffs) = nvOff; }] {
-        dSh = shiftOffsetsIn(&mut get(voffs, vi), payloadStart);
-    };
-    return SettledDecl::Ready {
-        layout: Layout { size: roundUp(payloadStart +| widest, align), align: align },
-        decl: DeclLayout { tag: TagLayout { tagged: true, offset: tagOffset, bytes: tagBytes }, variantOffsets: voffs }
-    };
+    packed = packEnumLayouts(&vLayouts);
+    if packed is Option::None { return SettledDecl::Failed { error: "Layout size overflow: ".concatString(declName(decl)) }; };
+    p = (packed as Option::Some).value;
+    return SettledDecl::Ready { layout: p.layout, decl: p.decl };
 };
 
 fn llvmType(t: &Type) -> Result<Str<'static>, String> ~ {
@@ -641,21 +684,55 @@ fn llvmType(t: &Type) -> Result<Str<'static>, String> ~ {
 
 struct RegWords { pub ok: Bool, pub words: List<String> };
 
-fn memoizedZeroLayout(types: &List<TypeDecl>, t: &Type, g: &LayoutGraph) -> Bool ~ {
-    if g.bounded || !(t is Type::TNamed) { return false; };
-    i = resolvedLayoutIndex(types, g, t);
-    at = g.visited.lookupIndex(&i);
-    if at < 0 { return false; };
-    visit = clone(*g.visited.valueRefAt(at));
-    return visit is LayoutVisit::Done && (visit as LayoutVisit::Done).shape.layout.size = 0;
+// Sort indices 0..n by ascending byte offset (stable on declaration index for zero-sized ties).
+fn sortedOffsetOrder(offs: &List<Int>) -> List<Int> ~ {
+    n = size(offs);
+    let order: List<Int> = List::withCapacity(n);
+    for i in 0..n { order.push(i); };
+    if n <= 1 || size(&order) != n || size(offs) != n { return order; };
+    oi = 1;
+    while oi < n
+        [{ affirm oi >= 1; affirm oi <= n; affirm size(order) = n; affirm size(*offs) = n; }] ~ {
+        key = get(&order, oi);
+        keyOff = if key >= 0 && key < n { get(*offs, key) } else { 0 };
+        oj = oi;
+        shifting = true;
+        while oj > 0 && shifting
+            [{
+                affirm oj >= 0;
+                affirm oj <= oi;
+                affirm oi < n;
+                affirm size(order) = n;
+                affirm size(*offs) = n;
+            }] ~ {
+            prev = get(&order, oj - 1);
+            prevOff = if prev >= 0 && prev < n { get(*offs, prev) } else { 0 };
+            if prevOff > keyOff || (prevOff = keyOff && prev > key) {
+                order.set(oj, prev);
+                oj = oj - 1;
+            } else {
+                shifting = false;
+            };
+        };
+        order.set(oj, key);
+        oi = oi + 1;
+    };
+    return order;
 };
 
-fn flattenRegWords(types: &List<TypeDecl>, t: &Type, out: List<String>, depth: Int, g: &LayoutGraph) -> RegWords ~ {
+fn settledZeroLayout(index: &HashMap<String, Int>, fl: &FrameLayouts, t: &Type) -> Bool ~ {
+    if !(t is Type::TNamed) { return false; };
+    i = index.lookup(typeNamedKey(t), 0 - 1);
+    if !frameDeclReady(fl, i) || i >= size(&fl.shapes) { return false; };
+    return get(&fl.shapes, i).size = 0;
+};
+
+fn flattenRegWords(types: &List<TypeDecl>, index: &HashMap<String, Int>, fl: &FrameLayouts, t: &Type, out: List<String>, depth: Int) -> RegWords ~ {
     if size(&out) > 3 { return RegWords { ok: false, words: noStrings() }; };
-    if memoizedZeroLayout(types, t, g) { return RegWords { ok: true, words: out }; };
+    if settledZeroLayout(index, fl, t) { return RegWords { ok: true, words: out }; };
     if depth <= 0 { return RegWords { ok: false, words: noStrings() }; };
     if t is Type::TBlock { return RegWords { ok: true, words: out }; };
-    if t is Type::TUninit { return flattenRegWords(types, Box::unbox((t as Type::TUninit).inner), out, depth - 1, g); };
+    if t is Type::TUninit { return flattenRegWords(types, index, fl, Box::unbox((t as Type::TUninit).inner), out, depth - 1); };
     if t is Type::TAddr || t is Type::TRef || t is Type::TMutRef || t is Type::TFn || t is Type::TBoxedClosure {
         out.push(String::fromStr("ptr"));
         return RegWords { ok: true, words: out };
@@ -665,23 +742,55 @@ fn flattenRegWords(types: &List<TypeDecl>, t: &Type, out: List<String>, depth: I
         return RegWords { ok: true, words: out };
     };
     if t is Type::TTuple {
+        es = (t as Type::TTuple).elems;
+        n = size(&es);
+        if n = 0 { return RegWords { ok: true, words: out }; };
+        tl = frameTupleLayout(index, fl, &es);
+        if tl is Result::Err { return RegWords { ok: false, words: noStrings() }; };
+        offs = (tl as Result::Ok).value.elemOffsets;
+        if size(&offs) != n { return RegWords { ok: false, words: noStrings() }; };
+        order = sortedOffsetOrder(&offs);
         cur = out;
-        for e in (t as Type::TTuple).elems {
-            r = flattenRegWords(types, e, cur, depth - 1, g);
+        baseWords = size(&cur);
+        for oi in 0..size(&order) {
+            ei = get(&order, oi);
+            if ei < 0 || ei >= n || ei >= size(&offs) { return RegWords { ok: false, words: noStrings() }; };
+            off = get(&offs, ei);
+            before = size(&cur);
+            r = flattenRegWords(types, index, fl, get(&es, ei), cur, depth - 1);
             if !r.ok { return r; };
+            if size(&r.words) > before && off != (before -| baseWords) *| 8 {
+                return RegWords { ok: false, words: noStrings() };
+            };
             cur = r.words;
         };
         return RegWords { ok: true, words: cur };
     };
     if t is Type::TNamed {
-        i = lookupDecl(types, typeNamedKey(t));
-        if i >= 0 && i < size(types) {
-            d = get(types, i);
-            if d is TypeDecl::DStruct {
+        i = index.lookup(typeNamedKey(t), 0 - 1);
+        if i >= 0 && i < size(types) && frameDeclReady(fl, i) {
+            d = &get(*types, i);
+            if (*d) is TypeDecl::DStruct {
+                fields = &((*d) as TypeDecl::DStruct).fields;
+                n = size(fields);
+                if n = 0 { return RegWords { ok: true, words: out }; };
+                dl = &get(fl.decls, i);
+                if size(&(*dl).variantOffsets) = 0 { return RegWords { ok: false, words: noStrings() }; };
+                offs = &get((*dl).variantOffsets, 0);
+                if size(offs) != n { return RegWords { ok: false, words: noStrings() }; };
+                order = sortedOffsetOrder(offs);
                 cur = out;
-                for f in (d as TypeDecl::DStruct).fields {
-                    r = flattenRegWords(types, &f.ty, cur, depth - 1, g);
+                baseWords = size(&cur);
+                for oi in 0..size(&order) {
+                    fi = get(&order, oi);
+                    if fi < 0 || fi >= n || fi >= size(offs) { return RegWords { ok: false, words: noStrings() }; };
+                    off = get(*offs, fi);
+                    before = size(&cur);
+                    r = flattenRegWords(types, index, fl, &get(*fields, fi).ty, cur, depth - 1);
                     if !r.ok { return r; };
+                    if size(&r.words) > before && off != (before -| baseWords) *| 8 {
+                        return RegWords { ok: false, words: noStrings() };
+                    };
                     cur = r.words;
                 };
                 return RegWords { ok: true, words: cur };
@@ -695,13 +804,8 @@ fn isRegLayout(l: &Layout) -> Bool [{}] [{}] {
     return l.align >= 8 && (l.size = 8 || l.size = 16 || l.size = 24);
 };
 
-fn pointerRegAggregateText(types: &List<TypeDecl>, t: &Type, slots: Int) -> Option<String> ~ {
-    g = emptyLayoutGraph();
-    return pointerRegAggregateTextOf(types, t, slots, &g);
-};
-
-fn pointerRegAggregateTextOf(types: &List<TypeDecl>, t: &Type, slots: Int, g: &LayoutGraph) -> Option<String> ~ {
-    flat = flattenRegWords(types, t, noStrings(), 16, g);
+fn pointerRegAggregateTextOf(types: &List<TypeDecl>, index: &HashMap<String, Int>, fl: &FrameLayouts, t: &Type, slots: Int) -> Option<String> ~ {
+    flat = flattenRegWords(types, index, fl, t, noStrings(), 16);
     if flat.ok && size(&flat.words) = slots && slots >= 1 && slots <= 3 {
         for w in &flat.words {
             if w.eqStr("ptr") { return Option::Some { value: "{ ".concatString(joinWith(", ", &flat.words)).concatStr(" }") }; };
