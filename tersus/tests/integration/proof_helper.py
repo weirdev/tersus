@@ -451,6 +451,40 @@ class ProofHelperTest(unittest.TestCase):
         self.assertNotIn("helperA", plain.stdout)
         self.assertNotIn("propA", plain.stdout)
 
+    def test_explain_variant_implication_forwarding(self):
+        ok_text = (
+            "import std::core::types { Option };\n"
+            "fn produce(p: Bool) -> Option<Int> [{ }] [{\n"
+            "    affirm p = true => return is Option::Some;\n"
+            "}] {\n"
+            "    if p { return Option::Some { value: 42 }; };\n"
+            "    return Option::None;\n"
+            "};\n"
+            "fn consume(p: Bool) -> Int [{ affirm p = true; }] [{ }] {\n"
+            "    out = produce(p);\n"
+            "    affirm out is Option::Some;\n"
+            "    return (out as Option::Some).value;\n"
+            "};\n"
+            "return consume(true);\n"
+        )
+        self.source.write_text(ok_text)
+        checked = self.run_cli("check", self.source)
+        self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
+        explained = self.explain("--function", "consume", "--at", "10:5")
+        self.assertEqual(explained["status"], "mapped")
+        self.assertEqual(explained["sites"][0]["diagnostic"]["visit"]["default"], "ok")
+
+        bad_text = ok_text.replace("[{ affirm p = true; }]", "[{ }]", 1)
+        self.source.write_text(bad_text)
+        explained_bad = self.explain("--budget", "deep")
+        self.assertEqual(explained_bad["status"], "unproved")
+        self.assertEqual(explained_bad["sites"][0]["frame"], "consume")
+        self.assertEqual(explained_bad["sites"][0]["diagnostic"]["normal"]["code"], 1)
+        self.assertEqual(explained_bad["sites"][0]["diagnostic"]["visit"]["default"], "unproved")
+        explained_bad_at = self.explain("--function", "consume", "--at", "10:5", "--budget", "deep")
+        self.assertEqual(explained_bad_at["sites"][0]["line"], 10)
+        self.assertEqual(explained_bad_at["sites"][0]["diagnostic"]["visit"]["default"], "unproved")
+
 
 if __name__ == "__main__":
     unittest.main()
