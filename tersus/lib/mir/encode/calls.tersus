@@ -24,9 +24,9 @@ import data::codec::codec {
     intKindMaxDecimal,
     parseInt
 };
-import data::defs::defs { parseRegionAllocCall };
+import data::defs::defs { parseRegionAllocCall, ModelKind, mirModelKind, modelKindIs };
 import data::intrinsics::intrinsics { AstPrim, astPrimProofName };
-import data::meta::meta { LocalKind, FnKind, defaultFnMeta, mirModelAttr };
+import data::meta::meta { LocalKind, FnKind, defaultFnMeta };
 import data::validator::validator {
     ExecutionStep,
     ValidatorBuiltin,
@@ -197,6 +197,7 @@ import mir::encode::wire {
     mayDivergeInBase,
     operandAt,
     prependCtorFields,
+    seqLenCapLiteral,
     splitAddPayload,
     splitNameValue,
     splitTermItems,
@@ -734,7 +735,7 @@ fn checkProofArgBoundsAt(penv: &ProgramEnv, ty: &List<Token>, argRef: &ValueRef,
             return StepsResult { ok: true, steps: steps, state: state };
         };
         szAlloc = freshLocal(state);
-        szCap = literalBigInt(String::fromStr("281474976710656"), szAlloc.state);
+        szCap = seqLenCapLiteral(szAlloc.state);
         if !szCap.ok { return StepsResult { ok: false, steps: [], state: szCap.state }; };
         steps.push(applyBuiltinStep(szAlloc.id, ValidatorBuiltin::Size, [clone(*argRef)]));
         steps.push(checkStep(3, localRef(szAlloc.id), termRef(szCap.id)));
@@ -748,7 +749,7 @@ fn checkProofArgBoundsAt(penv: &ProgramEnv, ty: &List<Token>, argRef: &ValueRef,
             };
             elemTy = sliceTokens(ty, 1, end);
             szAlloc = freshLocal(state);
-            szCap = literalBigInt(String::fromStr("281474976710656"), szAlloc.state);
+            szCap = seqLenCapLiteral(szAlloc.state);
             if !szCap.ok { return StepsResult { ok: false, steps: [], state: szCap.state }; };
             steps.push(applyBuiltinStep(szAlloc.id, ValidatorBuiltin::Size, [clone(*argRef)]));
             steps.push(checkStep(3, localRef(szAlloc.id), termRef(szCap.id)));
@@ -758,7 +759,7 @@ fn checkProofArgBoundsAt(penv: &ProgramEnv, ty: &List<Token>, argRef: &ValueRef,
     if wordIs(ty, 0, "named") {
         inst = instanceNameAt(ty, 0);
         base = textAt(ty, 1);
-        if base.eqStr("std$cell$cell$CellPerm") || (size(&penv.storage.cellPermName.bytes) > 0 && (base = penv.storage.cellPermName || inst = penv.storage.cellPermName)) {
+        if size(&penv.storage.cellPermName.bytes) > 0 && (base = penv.storage.cellPermName || inst = penv.storage.cellPermName) {
             return StepsResult { ok: true, steps: steps, state: state };
         };
         if !state.physical && isModelStorageName(&penv.storage, &base) {
@@ -880,7 +881,7 @@ fn erasedSeqExtendCapSteps(args: &List<List<Token>>, state: BuildState) -> Steps
     s0 = freshLocal(r1.state);
     s1 = freshLocal(s0.state);
     sumLoc = freshLocal(s1.state);
-    capLit = literalBigInt(String::fromStr("281474976710656"), sumLoc.state);
+    capLit = seqLenCapLiteral(sumLoc.state);
     if !capLit.ok { return StepsResult { ok: false, steps: [], state: capLit.state }; };
     steps = [
         applyBuiltinStep(s0.id, ValidatorBuiltin::Size, [r0.refVal]),
@@ -992,8 +993,8 @@ fn fnInfoDirectlyAborts(penv: &ProgramEnv, info: &FnInfo) -> Bool ~ {
     if info.meta.kind = FnKind::TraitStub {
         return !info.meta.hasDispatch;
     };
-    mtag = mirModelAttr(&info.meta.attrs);
-    if isSeqPushModelTag(&mtag) || mtag.eqStr("seqExtend") || baseNameOf(&info.name).eqStr("std$core$storage$listFilled") {  // perf-lint: allow
+    mtag = mirModelKind(&info.meta.attrs);
+    if isSeqPushModelTag(mtag) || modelKindIs(mtag, ModelKind::SeqExtend) || baseNameOf(&info.name).eqStr("std$core$storage$listFilled") {  // perf-lint: allow
         return true;
     };
     if size(&info.blocks) = 0 {
@@ -1041,8 +1042,8 @@ fn calleeMayAbort(penv: &ProgramEnv, callee: &FnInfo) -> Bool ~ {
                 // Verified storage clone helpers only need element Clone::clone checked.
                 skipDep = !isCloneMethodName(dep);
             } else if (isGhost || isSimpleClone) && dfi >= 0 && dfi < size(&penv.functions.items) {
-                dm = mirModelAttr(&get(penv.functions.items, dfi).meta.attrs);
-                if isSeqPushModelTag(&dm) { skipDep = true; };
+                dm = mirModelKind(&get(penv.functions.items, dfi).meta.attrs);
+                if isSeqPushModelTag(dm) { skipDep = true; };
             };
             if !skipDep && seen.insertBorrowed(dep) {
                 queue.push(clone(dep));
@@ -3749,7 +3750,7 @@ fn modelCallProof(
     erasedLocals: &HashSet<Int>,
     caller: &FnInfo,
     callee: &FnInfo,
-    mtag: &String,
+    mtag: Option<ModelKind>,
     args: &List<List<Token>>,
     dest: Int,
     target: Int,
@@ -3758,7 +3759,7 @@ fn modelCallProof(
 ) -> CallProofResult ~ {
     if state.physical || callee.name = caller.name { return badCallProof(extra, state); };
     n = size(args);
-    if mtag.eqStr("boxNew") || mtag.eqStr("boxUnbox") || mtag.eqStr("boxDeref") {
+    if modelKindIs(mtag, ModelKind::BoxNew) || modelKindIs(mtag, ModelKind::BoxUnbox) || modelKindIs(mtag, ModelKind::BoxDeref) {
         if n != 1 { return badCallProof(extra, state); };
         a0 = get(args, 0);
         r0 = operandAt(a0, 0, size(a0), state);
@@ -3769,7 +3770,7 @@ fn modelCallProof(
             isDirect: true, calleeName: clone(callee.name), args: clone(args)
         };
     };
-    if mtag.eqStr("seqNew") {
+    if modelKindIs(mtag, ModelKind::SeqNew) {
         if n != 0 { return badCallProof(extra, state); };
         zero = literalInt(0, state);
         if !zero.ok { return badCallProof(extra, zero.state); };
@@ -3786,7 +3787,7 @@ fn modelCallProof(
             isDirect: true, calleeName: clone(callee.name), args: clone(args)
         };
     };
-    if mtag.eqStr("seqWithCapacity") {
+    if modelKindIs(mtag, ModelKind::SeqWithCapacity) {
         if n != 1 { return badCallProof(extra, state); };
         a0 = get(args, 0);
         c0 = operandAt(a0, 0, size(a0), state);
@@ -3807,7 +3808,7 @@ fn modelCallProof(
             isDirect: true, calleeName: clone(callee.name), args: clone(args)
         };
     };
-    if mtag.eqStr("seqLen") {
+    if modelKindIs(mtag, ModelKind::SeqLen) {
         if n != 1 { return badCallProof(extra, state); };
         a0 = get(args, 0);
         r0 = operandAt(a0, 0, size(a0), state);
@@ -3824,7 +3825,7 @@ fn modelCallProof(
             isDirect: true, calleeName: clone(callee.name), args: clone(args)
         };
     };
-    if mtag.eqStr("seqGetRef") || mtag.eqStr("seqGet") || mtag.eqStr("sliceGet") || mtag.eqStr("sliceGetRef") {
+    if modelKindIs(mtag, ModelKind::SeqGetRef) || modelKindIs(mtag, ModelKind::SeqGet) || modelKindIs(mtag, ModelKind::SliceGet) || modelKindIs(mtag, ModelKind::SliceGetRef) {
         if n != 2 { return badCallProof(extra, state); };
         a0 = get(args, 0);
         a1 = get(args, 1);
@@ -3841,7 +3842,7 @@ fn modelCallProof(
             isDirect: true, calleeName: clone(callee.name), args: clone(args)
         };
     };
-    if mtag.eqStr("seqFirstRef") || mtag.eqStr("seqFirst") {
+    if modelKindIs(mtag, ModelKind::SeqFirstRef) || modelKindIs(mtag, ModelKind::SeqFirst) {
         if n != 1 { return badCallProof(extra, state); };
         a0 = get(args, 0);
         r0 = operandAt(a0, 0, size(a0), state);
@@ -3856,7 +3857,7 @@ fn modelCallProof(
             isDirect: true, calleeName: clone(callee.name), args: clone(args)
         };
     };
-    if mtag.eqStr("seqLastRef") || mtag.eqStr("seqLast") {
+    if modelKindIs(mtag, ModelKind::SeqLastRef) || modelKindIs(mtag, ModelKind::SeqLast) {
         if n != 1 { return badCallProof(extra, state); };
         a0 = get(args, 0);
         r0 = operandAt(a0, 0, size(a0), state);
@@ -3884,7 +3885,7 @@ fn modelCallProof(
             isDirect: true, calleeName: clone(callee.name), args: clone(args)
         };
     };
-    if mtag.eqStr("seqPush") {
+    if modelKindIs(mtag, ModelKind::SeqPush) {
         if n != 2 { return badCallProof(extra, state); };
         a0 = get(args, 0);
         a1 = get(args, 1);
@@ -3904,7 +3905,7 @@ fn modelCallProof(
             isDirect: true, calleeName: clone(callee.name), args: clone(args)
         };
     };
-    if mtag.eqStr("seqPop") {
+    if modelKindIs(mtag, ModelKind::SeqPop) {
         if n != 1 { return badCallProof(extra, state); };
         a0 = get(args, 0);
         r0 = operandAt(a0, 0, size(a0), state);
@@ -3917,7 +3918,7 @@ fn modelCallProof(
             isDirect: true, calleeName: clone(callee.name), args: clone(args)
         };
     };
-    if mtag.eqStr("seqSet") {
+    if modelKindIs(mtag, ModelKind::SeqSet) {
         if n != 3 { return badCallProof(extra, state); };
         a0 = get(args, 0);
         a1 = get(args, 1);
@@ -3936,7 +3937,7 @@ fn modelCallProof(
             isDirect: true, calleeName: clone(callee.name), args: clone(args)
         };
     };
-    if mtag.eqStr("seqReplace") {
+    if modelKindIs(mtag, ModelKind::SeqReplace) {
         if n != 3 { return badCallProof(extra, state); };
         a0 = get(args, 0);
         a1 = get(args, 1);
@@ -3979,7 +3980,7 @@ fn modelCallProof(
             isDirect: true, calleeName: clone(callee.name), args: clone(args)
         };
     };
-    if mtag.eqStr("seqSwapRemove") {
+    if modelKindIs(mtag, ModelKind::SeqSwapRemove) {
         if n != 2 { return badCallProof(extra, state); };
         a0 = get(args, 0);
         a1 = get(args, 1);
@@ -4029,7 +4030,7 @@ fn modelCallProof(
             isDirect: true, calleeName: clone(callee.name), args: clone(args)
         };
     };
-    if mtag.eqStr("seqPushMut") || mtag.eqStr("seqSetMut") || mtag.eqStr("seqPopMut") {
+    if modelKindIs(mtag, ModelKind::SeqPushMut) || modelKindIs(mtag, ModelKind::SeqSetMut) || modelKindIs(mtag, ModelKind::SeqPopMut) {
         pNames = paramNameLocalsOf(callee);
         if size(&pNames) = 0 || n = 0 { return badCallProof(extra, state); };
         p0Name = clone(get(&pNames, 0).name);
@@ -4038,7 +4039,7 @@ fn modelCallProof(
         if !r0.ok { return badCallProof(extra, r0.state); };
         pa = freshLocal(r0.state);
         postLocal = pa.id;
-        res = if mtag.eqStr("seqPushMut") && n = 2 {
+        res = if modelKindIs(mtag, ModelKind::SeqPushMut) && n = 2 {
             a1 = get(args, 1);
             r1 = operandAt(a1, 0, size(a1), pa.state);
             if !r1.ok { StepsResult { ok: false, steps: [], state: r1.state } } else {
@@ -4049,7 +4050,7 @@ fn modelCallProof(
                     pushSteps(postLocal, r0.refVal, r1.refVal, r1.state)
                 }
             }
-        } else if mtag.eqStr("seqSetMut") && n = 3 {
+        } else if modelKindIs(mtag, ModelKind::SeqSetMut) && n = 3 {
             a1 = get(args, 1);
             a2 = get(args, 2);
             r1 = operandAt(a1, 0, size(a1), pa.state);
@@ -4059,7 +4060,7 @@ fn modelCallProof(
                     setSteps(postLocal, r0.refVal, r1.refVal, r2.refVal, r2.state)
                 }
             }
-        } else if mtag.eqStr("seqPopMut") && n = 1 {
+        } else if modelKindIs(mtag, ModelKind::SeqPopMut) && n = 1 {
             popSteps(postLocal, r0.refVal, pa.state)
         } else {
             StepsResult { ok: false, steps: [], state: pa.state }
@@ -4076,7 +4077,7 @@ fn modelCallProof(
             isDirect: true, calleeName: clone(callee.name), args: clone(args)
         };
     };
-    if mtag.eqStr("sliceFromSeq") || mtag.eqStr("sliceClone") {
+    if modelKindIs(mtag, ModelKind::SliceFromSeq) || modelKindIs(mtag, ModelKind::SliceClone) {
         if n != 1 { return badCallProof(extra, state); };
         a0 = get(args, 0);
         r0 = operandAt(a0, 0, size(a0), state);
@@ -4087,8 +4088,8 @@ fn modelCallProof(
             isDirect: true, calleeName: clone(callee.name), args: clone(args)
         };
     };
-    if mtag.eqStr("seqExtend") || mtag.eqStr("seqSliceCopy") || mtag.eqStr("sliceSub") {
-        capRes = if mtag.eqStr("seqExtend") && size(args) = 2 && !state.physical && isErasedMutCallSite(penv, erasedLocals, caller, dest, args) {
+    if modelKindIs(mtag, ModelKind::SeqExtend) || modelKindIs(mtag, ModelKind::SeqSliceCopy) || modelKindIs(mtag, ModelKind::SliceSub) {
+        capRes = if modelKindIs(mtag, ModelKind::SeqExtend) && size(args) = 2 && !state.physical && isErasedMutCallSite(penv, erasedLocals, caller, dest, args) {
             erasedSeqExtendCapSteps(args, state)
         } else {
             StepsResult { ok: true, steps: [], state: state }
@@ -4096,7 +4097,7 @@ fn modelCallProof(
         if !capRes.ok { return badCallProof(extra, capRes.state); };
         capSteps = capRes.steps;
         stExt = capRes.state;
-        opName = if mtag.eqStr("seqExtend") { String::fromStr("listExtend") } else { String::fromStr("listSliceCopy") };
+        opName = if modelKindIs(mtag, ModelKind::SeqExtend) { String::fromStr("listExtend") } else { String::fromStr("listSliceCopy") };
         synRow = [
             word(String::fromStr("assign")),
             intToken(dest),
@@ -4154,12 +4155,12 @@ fn callProof(
             calleeFn = &get(penv.functions.items, fi);
             if !state.physical {
                 mtag = effectiveModelTag(&penv.storage, &penv.checkToImpl, calleeFn);
-                if size(&mtag.bytes) > 0 && !mtag.eqStr("physicalBridge") {
+                if mtag is Option::Some && !modelKindIs(mtag, ModelKind::PhysicalBridge) {
                     // Model shortcuts do not use the ordinary argument snapshots.
                     for p in &(*calleeFn).params {
                         if narrowedValueParam(calleeFn, p) is Option::Some { return badCallProof(extra, state); };
                     };
-                    return modelCallProof(penv, erasedLocals, caller, calleeFn, &mtag, &args, (dest as Option::Some).value, (target as Option::Some).value, extra, state);
+                    return modelCallProof(penv, erasedLocals, caller, calleeFn, mtag, &args, (dest as Option::Some).value, (target as Option::Some).value, extra, state);
                 };
             };
             rec = reachesNameGraph(&penv.callGraph, caller, &cname, &caller.name);
