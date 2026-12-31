@@ -132,12 +132,14 @@ class ManifestTest(unittest.TestCase):
         ])
         self.assertEqual([s.name for s in proof_helper.lanes[1].suites], [
             'proof_entry_provenance', 'proof_helper', 'elf_audit_test:checked',
+            'direct_loop_guards', 'clone_elision', 'worker_wire',
         ])
         self.assertEqual([s.name for s in proof_cache.lanes[0].suites], [
             'proof_program_cache', 'ghost_validation_modes', 'validation_state_local_laws',
             'parallel_passes_regression:checked', 'property_models:checked',
             'inproc_workers:checked', 'inproc_workers:fast',
             'os_linux_freestanding:checked', 'os_linux_freestanding:fast',
+            'cache_and_seed_refusal:checked', 'failure_workers:checked',
         ])
         patterns_a = buckets['integration-patterns-a']
         self.assertEqual([s.name for s in patterns_a.lanes[0].suites], [
@@ -145,12 +147,11 @@ class ManifestTest(unittest.TestCase):
             'native_threads:checked', 'native_threads:fast',
         ])
         self.assertEqual([[s.name for s in lane.suites] for lane in patterns_b2.lanes], [
-            ['flat-patterns-b2b'], ['check_max_flow_certificate'],
+            ['flat-patterns-b2b'], ['check_max_flow_certificate', 'source_fixtures'],
         ])
         self.assertEqual([[s.name for s in lane.suites] for lane in runtime_a.lanes], [
-            ['cache_and_seed_refusal:checked', 'failure_workers:checked', 'test_supervisor'],
-            ['failure_stages', 'direct_loop_guards', 'clone_elision', 'worker_wire',
-             'source_fixtures', 'test_reports', 'test_schedule:checked', 'test_weights', 'test_integration_worker'],
+            ['test_supervisor'],
+            ['failure_stages', 'test_reports', 'test_schedule:checked', 'test_weights', 'test_integration_worker'],
         ])
         self.assertEqual([s.name for s in runtime_b.lanes[0].suites[-1:]], ['native_interfaces:fast'])
         self.assertEqual(runtime_b.lanes[1].suites[0].argv[1:3], ['scripts/perf_guard.py', 'check-alloc'])
@@ -289,7 +290,9 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(calls[:2], [('check', '4', False), ('proof', '4', True)])
         self.assertCountEqual(calls[2:], [
             ('validation_sites', '1', False), ('proof_entry_provenance', '1', False),
-            ('proof_helper', '1', False), ('-O1', '1', False), ('--part=c', '4', False),
+            ('proof_helper', '1', False), ('-O1', '1', False),
+            ('direct_loop_guards', '1', False), ('clone_elision', '1', False),
+            ('worker_wire', '1', False), ('--part=c', '4', False),
         ])
         self.assertLess(log.index(b'FAILED: validation_sites'), log.index(b'proof_entry_provenance'))
         self.assertLess(log.index(b'proof_helper'), log.index(b'--part=c'))

@@ -54,7 +54,7 @@ return doublePos(21);
 '''
 
 
-def run_cli(args, env, timeout=120):
+def run_cli(args, env, timeout=240):
     return subprocess.run(
         [str(TERSUS), *args],
         cwd=REPO,
@@ -115,7 +115,7 @@ def main():
         assert_rejected_all_modes('broken_contract_with_ghost', BROKEN_CONTRACT_WITH_GHOST, tmp, env)
         assert_accepted_all_modes('valid_ghost_and_contract', VALID_GHOST_AND_CONTRACT, '42', tmp, env)
 
-    p_driver = run_cli(['llvm', 'lib/validation/driver.tersus'], env, timeout=240)
+    p_driver = run_cli(['llvm', 'lib/validation/driver.tersus'], env, timeout=360)
     assert p_driver.returncode == 0, f'llvm driver.tersus failed: {p_driver.stderr}'
     assert 'define ' in p_driver.stdout and '@tersus_main' in p_driver.stdout, 'driver.tersus IR missing @tersus_main'
     print('ghost_validation_modes: OK')

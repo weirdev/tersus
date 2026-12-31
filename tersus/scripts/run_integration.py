@@ -108,6 +108,9 @@ def manifest(compiler):
                 python('proof_entry_provenance'),
                 python('proof_helper'),
                 native('elf_audit_test', ('compiler',), entry_finish=True),
+                python('direct_loop_guards'),
+                python('clone_elision'),
+                python('worker_wire'),
             ]),
             # Part C inherits four workers for setup, then runs D3 with two.
             Lane(4, [patterns('c')]),
@@ -121,6 +124,8 @@ def manifest(compiler):
                 native('property_models'),
                 *both('inproc_workers'),
                 *both('os_linux_freestanding'),
+                native('cache_and_seed_refusal', ('compiler',), entry_finish=True),
+                native('failure_workers', mir),
             ]),
         ]),
         Bucket('integration-patterns-a', [Lane(4, [
@@ -139,20 +144,15 @@ def manifest(compiler):
         ]),
         Bucket('integration-patterns-b2', [
             Lane(2, [patterns('b2b')]),
-            Lane(2, [Suite('check_max_flow_certificate', ['bash', 'tests/integration/check_max_flow_certificate.sh', compiler])]),
+            Lane(2, [
+                Suite('check_max_flow_certificate', ['bash', 'tests/integration/check_max_flow_certificate.sh', compiler]),
+                python('source_fixtures'),
+            ]),
         ]),
         Bucket('integration-runtime-a', [
-            Lane(2, [
-                native('cache_and_seed_refusal', ('compiler',), entry_finish=True),
-                native('failure_workers', mir),
-                python('test_supervisor'),
-            ]),
+            Lane(2, [python('test_supervisor')]),
             Lane(2, [
                 python('failure_stages'),
-                python('direct_loop_guards'),
-                python('clone_elision'),
-                python('worker_wire'),
-                python('source_fixtures'),
                 python('test_reports'),
                 native('test_schedule', ('testrun',)),
                 Suite('test_weights', ['python3', 'tests/integration/test_weights.py']),

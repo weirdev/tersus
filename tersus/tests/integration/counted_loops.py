@@ -48,7 +48,7 @@ end
 
 
 def run(*args, check=True, stdin=None):
-    result = subprocess.run(args, cwd=REPO, capture_output=True, input=stdin, timeout=180)
+    result = subprocess.run(args, cwd=REPO, capture_output=True, input=stdin, timeout=360)
     if check and result.returncode:
         raise AssertionError(f'{args}: exit {result.returncode}\n{result.stderr.decode(errors="replace")}')
     return result

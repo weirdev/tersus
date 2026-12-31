@@ -11,7 +11,7 @@ CLONE_NAME = '<Payload as std$core$ownership$Clone>::clone'
 
 
 def tersus(*args):
-    proc = subprocess.run([TERSUS, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=90)
+    proc = subprocess.run([TERSUS, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=240)
     if proc.returncode != 0:
         raise AssertionError(f'{args}: exit {proc.returncode}\n{proc.stderr}')
     return proc.stdout

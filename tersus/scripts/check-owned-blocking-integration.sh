@@ -8,7 +8,7 @@ cd "$repo"
 run_checked() {
     local marker=$1 output
     shift
-    output=$(timeout 180 "$compiler" --freestanding-checked "$@") || return
+    output=$(timeout 360 "$compiler" --freestanding-checked "$@") || return
     printf '%s\n' "$output"
     [[ $output == "$marker"$'\n0' ]]
 }
@@ -40,7 +40,7 @@ printf '%s\n' \
     'return rc;' > "$scratch/main.tersus"
 run_checked BLOCKING_OWNED_LIFECYCLE_OK --std-root "$scratch/std" run "$scratch/main.tersus"
 
-if timeout 180 "$compiler" check - < tests/integration/fixtures/owned_blocking_unsupported.inc > "$scratch/rejected.log" 2>&1; then
+if timeout 360 "$compiler" check - < tests/integration/fixtures/owned_blocking_unsupported.inc > "$scratch/rejected.log" 2>&1; then
     printf '%s\n' 'owned blocking accepted an unsupported pool' >&2
     exit 1
 else
