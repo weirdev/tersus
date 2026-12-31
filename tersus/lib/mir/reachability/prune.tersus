@@ -3,6 +3,7 @@ import std::core::storage { listPopValue, listReplace };
 import std::core::types { Option };
 
 import data::ast::ast {
+    AstName,
     AstNode,
     AstOptTermination,
     AstTermination,
@@ -69,154 +70,282 @@ import mir::full::tokens {
     rvalueOperandStarts
 };
 import mir::instances::names { instanceNameAt };
-fn listIds(nodes: &List<AstNode>, root: Int, kind: Int) -> List<Int> ~ {
-    out = []; at = root;
-    while at >= 0 && at < size(nodes) [{}] ~ {
-        n = get(nodes, at); if nodeKind(n) != kind { return out; };
-        (h, t) = nodeConsPair(n); if h < 0 { return out; };
-        out.push(h); at = t;
-    };
-    return out;
-};
 fn addTexts(a: List<String>, b: &List<String>) -> List<String> ~ { for n in b { a.push(clone(n)); }; return a; };
-fn proofRefs(nodes: &List<AstNode>, id: Int) -> List<String> ~ {
-    n = nodeAt(nodes, id); if !(n is AstNode::Proof) { return []; }; p = (n as AstNode::Proof).value;
-    if p is AstProof::ATerm { return [nameValue(nodes, (p as AstProof::ATerm).n)]; };
-    if p is AstProof::CTerm { return valueFnRef(nodes, (p as AstProof::CTerm).v); };
-    if p is AstProof::FApp { v = p as AstProof::FApp; return addTexts(proofRefs(nodes, v.f), proofListRefs(nodes, v.xs)); };
-    if p is AstProof::Forall { v = p as AstProof::Forall; return addTexts(proofListRefs(nodes, v.gs), proofRefs(nodes, v.b)); };
-    if p is AstProof::Implies { v = p as AstProof::Implies; return addTexts(proofRefs(nodes, v.lhs), proofRefs(nodes, v.rhs)); };
-    if p is AstProof::TupleIndex { return proofRefs(nodes, (p as AstProof::TupleIndex).target); };
-    if p is AstProof::StringLit { return []; };
-    return [];
+fn recordFnNameRef(nodes: &List<AstNode>, nameId: Int, idx: &ReachIndex, out: &mut List<Int>) -> Int writes(out) ~ {
+    if nameId < 0 || nameId >= size(nodes) { return 0; };
+    nd = &get(*nodes, nameId);
+    if !(*nd is AstNode::Name) { return 0; };
+    nv = &((*nd) as AstNode::Name).value;
+    if *nv is AstName::Part {
+        part = &((*nv) as AstName::Part);
+        tail = (*part).tail;
+        isSingle = true;
+        if tail >= 0 && tail < size(nodes) {
+            tn = &get(*nodes, tail);
+            isSingle = !(*tn is AstNode::Name) || ((*tn) as AstNode::Name).value is AstName::End;
+        };
+        if isSingle {
+            fi = idx.fns.lookupIndex(&(*part).text);
+            if fi >= 0 { (*out).push(*idx.fns.valueRefAt(fi)); };
+            return 0;
+        };
+    } else {
+        return 0;
+    };
+    full = nameValue(nodes, nameId);
+    fi2 = idx.fns.lookupIndex(&full);
+    if fi2 >= 0 { (*out).push(*idx.fns.valueRefAt(fi2)); };
+    return 0;
 };
-fn proofListRefs(nodes: &List<AstNode>, id: Int) -> List<String> ~ { out = []; for p in listIds(nodes, id, 27) { out = addTexts(out, proofRefs(nodes, p)); }; return out; };
-fn valueFnRef(nodes: &List<AstNode>, id: Int) -> List<String> ~ {
-    n = nodeAt(nodes, id); if !(n is AstNode::Value) { return []; }; v = (n as AstNode::Value).value;
-    if v is AstValue::VFnRef { return [nameValue(nodes, (v as AstValue::VFnRef).n)]; };
-    return [];
+fn collectValueFnRef(nodes: &List<AstNode>, id: Int, idx: &ReachIndex, out: &mut List<Int>) -> Int writes(out) ~ {
+    if id < 0 || id >= size(nodes) { return 0; };
+    nd = &get(*nodes, id);
+    if !(*nd is AstNode::Value) { return 0; };
+    v = &((*nd) as AstNode::Value).value;
+    if *v is AstValue::VFnRef { return recordFnNameRef(nodes, ((*v) as AstValue::VFnRef).n, idx, out); };
+    return 0;
 };
-fn exprRefs(nodes: &List<AstNode>, id: Int) -> List<String> ~ {
-    n = nodeAt(nodes, id); if !(n is AstNode::Expression) { return []; }; e = (n as AstNode::Expression).value;
-    if e is AstExpression::Var { return [nameValue(nodes, (e as AstExpression::Var).n)]; };
-    if e is AstExpression::Val { return valueFnRef(nodes, (e as AstExpression::Val).v); };
-    if e is AstExpression::IfExpr {
-        c = e as AstExpression::IfExpr;
-        return addTexts(addTexts(exprRefs(nodes, c.c), exprRefs(nodes, c.a)), exprRefs(nodes, c.b));
+fn collectProofRefs(nodes: &List<AstNode>, id: Int, idx: &ReachIndex, out: &mut List<Int>) -> Int writes(out) ~ {
+    if id < 0 || id >= size(nodes) { return 0; };
+    nd = &get(*nodes, id);
+    if !(*nd is AstNode::Proof) { return 0; };
+    p = &((*nd) as AstNode::Proof).value;
+    if *p is AstProof::ATerm { return recordFnNameRef(nodes, ((*p) as AstProof::ATerm).n, idx, out); };
+    if *p is AstProof::CTerm { return collectValueFnRef(nodes, ((*p) as AstProof::CTerm).v, idx, out); };
+    if *p is AstProof::FApp {
+        v = &((*p) as AstProof::FApp);
+        d0 = collectProofRefs(nodes, (*v).f, idx, out);
+        return collectProofListRefs(nodes, (*v).xs, idx, out);
     };
-    if e is AstExpression::BlockExpr {
-        b = e as AstExpression::BlockExpr;
-        return addTexts(statementsRefs(nodes, b.xs), exprRefs(nodes, b.e));
+    if *p is AstProof::Forall {
+        v = &((*p) as AstProof::Forall);
+        d0 = collectProofListRefs(nodes, (*v).gs, idx, out);
+        return collectProofRefs(nodes, (*v).b, idx, out);
     };
-    // An ascription's second child is the type it is read at, not an expression.
-    if e is AstExpression::Ascribed { return exprRefs(nodes, (e as AstExpression::Ascribed).e); };
-    if e is AstExpression::Rebind { return exprRefs(nodes, (e as AstExpression::Rebind).e); };
-    if e is AstExpression::MethodCall {
-        mc = e as AstExpression::MethodCall;
-        out = exprRefs(nodes, mc.target);
-        for a in listIds(nodes, mc.args, 25) { out = addTexts(out, exprRefs(nodes, a)); };
-        return out;
+    if *p is AstProof::Implies {
+        v = &((*p) as AstProof::Implies);
+        d0 = collectProofRefs(nodes, (*v).lhs, idx, out);
+        return collectProofRefs(nodes, (*v).rhs, idx, out);
     };
-    if e is AstExpression::TupleLit {
-        out = [];
-        for a in listIds(nodes, (e as AstExpression::TupleLit).xs, 25) { out = addTexts(out, exprRefs(nodes, a)); };
-        return out;
-    };
-    if e is AstExpression::TupleIndex {
-        return exprRefs(nodes, (e as AstExpression::TupleIndex).target);
-    };
-    if e is AstExpression::StringLit {
-        return [];
-    };
-    if e is AstExpression::Range {
-        rg = e as AstExpression::Range;
-        return addTexts(exprRefs(nodes, rg.start), exprRefs(nodes, rg.end));
-    };
-    // Raw control is refused by the checked arena and wire reader.
-    if e is AstExpression::MatchExpr { return []; };
-    if e is AstExpression::IfLetExpr { return []; };
-    if e is AstExpression::MatchPlanExpr || e is AstExpression::InvOpen { return []; };
-    v = e as AstExpression::F; out = exprRefs(nodes, v.f); for a in listIds(nodes, v.xs, 25) { out = addTexts(out, exprRefs(nodes, a)); };
-    return out;
+    if *p is AstProof::TupleIndex { return collectProofRefs(nodes, ((*p) as AstProof::TupleIndex).target, idx, out); };
+    return 0;
 };
-fn statementsRefs(nodes: &List<AstNode>, id: Int) -> List<String> ~ {
-    out = []; for s in listIds(nodes, id, 24) { out = addTexts(out, statementRefs(nodes, s)); };
-    return out;
-};
-fn statementRefs(nodes: &List<AstNode>, id: Int) -> List<String> ~ {
-    s = statementAt(nodes, id);
-    if s is AstStatement::Assign { return exprRefs(nodes, (s as AstStatement::Assign).e); };
-    if s is AstStatement::AssignDeref { v = s as AstStatement::AssignDeref; return addTexts(exprRefs(nodes, v.a), exprRefs(nodes, v.b)); };
-    if s is AstStatement::Let { return exprRefs(nodes, (s as AstStatement::Let).e); };
-    if s is AstStatement::LoopStep { return statementRefs(nodes, (s as AstStatement::LoopStep).s); };
-    if s is AstStatement::Return { return exprRefs(nodes, (s as AstStatement::Return).e); };
-    if s is AstStatement::ValidationStatement { return validationRefs(nodes, (s as AstStatement::ValidationStatement).v, true); };
-    if s is AstStatement::Block { return statementsRefs(nodes, (s as AstStatement::Block).xs); };
-    if s is AstStatement::If {
-        v = s as AstStatement::If;
-        return addTexts(addTexts(exprRefs(nodes, v.e), statementsRefs(nodes, v.a)), statementsRefs(nodes, v.b));
+fn collectProofListRefs(nodes: &List<AstNode>, id: Int, idx: &ReachIndex, out: &mut List<Int>) -> Int writes(out) ~ {
+    at = id;
+    while at >= 0 && at < size(nodes) [{}] ~ {
+        n = &get(*nodes, at);
+        if nodeKind(n) != 27 { return 0; };
+        (h, t) = nodeConsPair(n);
+        if h < 0 { return 0; };
+        d = collectProofRefs(nodes, h, idx, out);
+        at = t;
     };
-    if s is AstStatement::While {
-        v = s as AstStatement::While;
-        return addTexts(addTexts(addTexts(exprRefs(nodes, v.e), validationsRefs(nodes, v.vs, true)), optTerminationRefs(nodes, v.t)), statementsRefs(nodes, v.xs));
-    };
-    if s is AstStatement::PackLoop {
-        v = s as AstStatement::PackLoop;
-        return addTexts(addTexts(addTexts(exprRefs(nodes, v.lo), exprRefs(nodes, v.hi)), validationsRefs(nodes, v.inv, true)), statementsRefs(nodes, v.xs));
-    };
-    if s is AstStatement::AxiomDef || s is AstStatement::ProofDef { return payloadRefs(nodes, id, true); };
-    return [];
+    return 0;
 };
-fn ruleRefs(nodes: &List<AstNode>, id: Int) -> List<String> ~ {
-    n = nodeAt(nodes, id); if !(n is AstNode::Rule) { return []; }; r = (n as AstNode::Rule).value;
-    if r is AstRule::UserRewrite { return proofListRefs(nodes, (r as AstRule::UserRewrite).xs); };
-    if r is AstRule::Refl { return proofRefs(nodes, (r as AstRule::Refl).p); };
-    if r is AstRule::CheckGtZero { return proofRefs(nodes, (r as AstRule::CheckGtZero).p); };
-    if r is AstRule::CheckRel { return proofRefs(nodes, (r as AstRule::CheckRel).p); };
-    return [];
+fn collectExprListRefs(nodes: &List<AstNode>, id: Int, idx: &ReachIndex, out: &mut List<Int>) -> Int writes(out) ~ {
+    at = id;
+    while at >= 0 && at < size(nodes) [{}] ~ {
+        n = &get(*nodes, at);
+        if nodeKind(n) != 25 { return 0; };
+        (h, t) = nodeConsPair(n);
+        if h < 0 { return 0; };
+        d = collectExprRefs(nodes, h, idx, out);
+        at = t;
+    };
+    return 0;
 };
-fn validationRefs(nodes: &List<AstNode>, id: Int, full: Bool) -> List<String> ~ {
-    n = nodeAt(nodes, id); if !(n is AstNode::Validation) { return []; }; v = (n as AstNode::Validation).value;
-    if v is AstValidation::ProofAssert { return proofRefs(nodes, (v as AstValidation::ProofAssert).p); };
-    if v is AstValidation::Assume { return proofRefs(nodes, (v as AstValidation::Assume).p); };
+fn collectExprRefs(nodes: &List<AstNode>, id: Int, idx: &ReachIndex, out: &mut List<Int>) -> Int writes(out) ~ {
+    if id < 0 || id >= size(nodes) { return 0; };
+    nd = &get(*nodes, id);
+    if !(*nd is AstNode::Expression) { return 0; };
+    e = &((*nd) as AstNode::Expression).value;
+    if *e is AstExpression::Var { return recordFnNameRef(nodes, ((*e) as AstExpression::Var).n, idx, out); };
+    if *e is AstExpression::Val { return collectValueFnRef(nodes, ((*e) as AstExpression::Val).v, idx, out); };
+    if *e is AstExpression::IfExpr {
+        c = &((*e) as AstExpression::IfExpr);
+        d0 = collectExprRefs(nodes, (*c).c, idx, out);
+        d1 = collectExprRefs(nodes, (*c).a, idx, out);
+        return collectExprRefs(nodes, (*c).b, idx, out);
+    };
+    if *e is AstExpression::BlockExpr {
+        b = &((*e) as AstExpression::BlockExpr);
+        d0 = collectStatementsRefs(nodes, (*b).xs, idx, out);
+        return collectExprRefs(nodes, (*b).e, idx, out);
+    };
+    if *e is AstExpression::Ascribed { return collectExprRefs(nodes, ((*e) as AstExpression::Ascribed).e, idx, out); };
+    if *e is AstExpression::Rebind { return collectExprRefs(nodes, ((*e) as AstExpression::Rebind).e, idx, out); };
+    if *e is AstExpression::MethodCall {
+        mc = &((*e) as AstExpression::MethodCall);
+        d0 = collectExprRefs(nodes, (*mc).target, idx, out);
+        return collectExprListRefs(nodes, (*mc).args, idx, out);
+    };
+    if *e is AstExpression::TupleLit {
+        return collectExprListRefs(nodes, ((*e) as AstExpression::TupleLit).xs, idx, out);
+    };
+    if *e is AstExpression::TupleIndex {
+        return collectExprRefs(nodes, ((*e) as AstExpression::TupleIndex).target, idx, out);
+    };
+    if *e is AstExpression::Range {
+        rg = &((*e) as AstExpression::Range);
+        d0 = collectExprRefs(nodes, (*rg).start, idx, out);
+        return collectExprRefs(nodes, (*rg).end, idx, out);
+    };
+    if *e is AstExpression::StringLit || *e is AstExpression::MatchExpr || *e is AstExpression::IfLetExpr
+        || *e is AstExpression::MatchPlanExpr || *e is AstExpression::InvOpen { return 0; };
+    if *e is AstExpression::F {
+        v = &((*e) as AstExpression::F);
+        d0 = collectExprRefs(nodes, (*v).f, idx, out);
+        return collectExprListRefs(nodes, (*v).xs, idx, out);
+    };
+    return 0;
+};
+fn collectStatementsRefs(nodes: &List<AstNode>, id: Int, idx: &ReachIndex, out: &mut List<Int>) -> Int writes(out) ~ {
+    at = id;
+    while at >= 0 && at < size(nodes) [{}] ~ {
+        n = &get(*nodes, at);
+        if nodeKind(n) != 24 { return 0; };
+        (h, t) = nodeConsPair(n);
+        if h < 0 { return 0; };
+        d = collectStatementRefs(nodes, h, idx, out);
+        at = t;
+    };
+    return 0;
+};
+fn collectStatementRefs(nodes: &List<AstNode>, id: Int, idx: &ReachIndex, out: &mut List<Int>) -> Int writes(out) ~ {
+    if id < 0 || id >= size(nodes) { return 0; };
+    nd = &get(*nodes, id);
+    if !(*nd is AstNode::Statement) { return 0; };
+    s = &((*nd) as AstNode::Statement).value;
+    if *s is AstStatement::Assign { return collectExprRefs(nodes, ((*s) as AstStatement::Assign).e, idx, out); };
+    if *s is AstStatement::AssignDeref {
+        v = &((*s) as AstStatement::AssignDeref);
+        d0 = collectExprRefs(nodes, (*v).a, idx, out);
+        return collectExprRefs(nodes, (*v).b, idx, out);
+    };
+    if *s is AstStatement::Let { return collectExprRefs(nodes, ((*s) as AstStatement::Let).e, idx, out); };
+    if *s is AstStatement::LoopStep { return collectStatementRefs(nodes, ((*s) as AstStatement::LoopStep).s, idx, out); };
+    if *s is AstStatement::Return { return collectExprRefs(nodes, ((*s) as AstStatement::Return).e, idx, out); };
+    if *s is AstStatement::ValidationStatement { return collectValidationRefs(nodes, ((*s) as AstStatement::ValidationStatement).v, true, idx, out); };
+    if *s is AstStatement::Block { return collectStatementsRefs(nodes, ((*s) as AstStatement::Block).xs, idx, out); };
+    if *s is AstStatement::If {
+        v = &((*s) as AstStatement::If);
+        d0 = collectExprRefs(nodes, (*v).e, idx, out);
+        d1 = collectStatementsRefs(nodes, (*v).a, idx, out);
+        return collectStatementsRefs(nodes, (*v).b, idx, out);
+    };
+    if *s is AstStatement::While {
+        v = &((*s) as AstStatement::While);
+        d0 = collectExprRefs(nodes, (*v).e, idx, out);
+        d1 = collectValidationsRefs(nodes, (*v).vs, true, idx, out);
+        d2 = collectOptTerminationRefs(nodes, (*v).t, idx, out);
+        return collectStatementsRefs(nodes, (*v).xs, idx, out);
+    };
+    if *s is AstStatement::PackLoop {
+        v = &((*s) as AstStatement::PackLoop);
+        d0 = collectExprRefs(nodes, (*v).lo, idx, out);
+        d1 = collectExprRefs(nodes, (*v).hi, idx, out);
+        d2 = collectValidationsRefs(nodes, (*v).inv, true, idx, out);
+        return collectStatementsRefs(nodes, (*v).xs, idx, out);
+    };
+    if *s is AstStatement::AxiomDef || *s is AstStatement::ProofDef { return collectPayloadRefs(nodes, id, true, idx, out); };
+    return 0;
+};
+fn collectRuleRefs(nodes: &List<AstNode>, id: Int, idx: &ReachIndex, out: &mut List<Int>) -> Int writes(out) ~ {
+    if id < 0 || id >= size(nodes) { return 0; };
+    nd = &get(*nodes, id);
+    if !(*nd is AstNode::Rule) { return 0; };
+    r = &((*nd) as AstNode::Rule).value;
+    if *r is AstRule::UserRewrite { return collectProofListRefs(nodes, ((*r) as AstRule::UserRewrite).xs, idx, out); };
+    if *r is AstRule::Refl { return collectProofRefs(nodes, ((*r) as AstRule::Refl).p, idx, out); };
+    if *r is AstRule::CheckGtZero { return collectProofRefs(nodes, ((*r) as AstRule::CheckGtZero).p, idx, out); };
+    if *r is AstRule::CheckRel { return collectProofRefs(nodes, ((*r) as AstRule::CheckRel).p, idx, out); };
+    return 0;
+};
+fn collectValidationRefs(nodes: &List<AstNode>, id: Int, full: Bool, idx: &ReachIndex, out: &mut List<Int>) -> Int writes(out) ~ {
+    if id < 0 || id >= size(nodes) { return 0; };
+    nd = &get(*nodes, id);
+    if !(*nd is AstNode::Validation) { return 0; };
+    v = &((*nd) as AstNode::Validation).value;
+    if *v is AstValidation::ProofAssert { return collectProofRefs(nodes, ((*v) as AstValidation::ProofAssert).p, idx, out); };
+    if *v is AstValidation::Assume { return collectProofRefs(nodes, ((*v) as AstValidation::Assume).p, idx, out); };
     if full {
-        if v is AstValidation::AssignProofVar { return exprRefs(nodes, (v as AstValidation::AssignProofVar).e); };
-        if v is AstValidation::Rewrite { return ruleRefs(nodes, (v as AstValidation::Rewrite).r); };
+        if *v is AstValidation::AssignProofVar { return collectExprRefs(nodes, ((*v) as AstValidation::AssignProofVar).e, idx, out); };
+        if *v is AstValidation::Rewrite { return collectRuleRefs(nodes, ((*v) as AstValidation::Rewrite).r, idx, out); };
     };
-    return [];
+    return 0;
 };
-fn validationsRefs(nodes: &List<AstNode>, id: Int, full: Bool) -> List<String> ~ { out = []; for v in listIds(nodes, id, 26) { out = addTexts(out, validationRefs(nodes, v, full)); }; return out; };
-fn terminationRefs(nodes: &List<AstNode>, id: Int) -> List<String> ~ {
-    n = nodeAt(nodes, id);
-    if !(n is AstNode::Termination) { return []; };
-    t = (n as AstNode::Termination).value;
-    if t is AstTermination::Shrinks { return exprRefs(nodes, (t as AstTermination::Shrinks).e); };
-    if t is AstTermination::Counting { return exprRefs(nodes, (t as AstTermination::Counting).e); };
-    if t is AstTermination::Parts { return exprRefs(nodes, (t as AstTermination::Parts).e); };
-    if t is AstTermination::Recursing { return optTerminationRefs(nodes, (t as AstTermination::Recursing).t); };
-    return [];
-};
-fn optTerminationRefs(nodes: &List<AstNode>, id: Int) -> List<String> ~ {
-    optNode = nodeAt(nodes, id);
-    if !(optNode is AstNode::OptTermination) { return []; };
-    opt = (optNode as AstNode::OptTermination).value;
-    if opt is AstOptTermination::SomeTermination { return terminationRefs(nodes, (opt as AstOptTermination::SomeTermination).t); };
-    return [];
-};
-fn payloadRefs(nodes: &List<AstNode>, id: Int, full: Bool) -> List<String> ~ {
-    n = nodeAt(nodes, id);
-    if n is AstNode::OptTermination { return optTerminationRefs(nodes, id); };
-    if n is AstNode::Termination { return terminationRefs(nodes, id); };
-    s = statementAt(nodes, id);
-    if s is AstStatement::ValidationStatement { return validationRefs(nodes, (s as AstStatement::ValidationStatement).v, full); };
-    if s is AstStatement::Block {
-        out = []; for v in listIds(nodes, (s as AstStatement::Block).xs, 24) { inner = statementAt(nodes, v); if inner is AstStatement::ValidationStatement { out = addTexts(out, validationRefs(nodes, (inner as AstStatement::ValidationStatement).v, full)); }; };
-        return out;
+fn collectValidationsRefs(nodes: &List<AstNode>, id: Int, full: Bool, idx: &ReachIndex, out: &mut List<Int>) -> Int writes(out) ~ {
+    at = id;
+    while at >= 0 && at < size(nodes) [{}] ~ {
+        n = &get(*nodes, at);
+        if nodeKind(n) != 26 { return 0; };
+        (h, t) = nodeConsPair(n);
+        if h < 0 { return 0; };
+        d = collectValidationRefs(nodes, h, full, idx, out);
+        at = t;
     };
-    if s is AstStatement::While { return optTerminationRefs(nodes, (s as AstStatement::While).t); };
-    if s is AstStatement::AxiomDef { v = s as AstStatement::AxiomDef; return addTexts(validationsRefs(nodes, v.ins, true), validationsRefs(nodes, v.outs, true)); };
-    if s is AstStatement::ProofDef { v = s as AstStatement::ProofDef; return addTexts(addTexts(validationsRefs(nodes, v.ins, true), validationsRefs(nodes, v.outs, true)), validationsRefs(nodes, v.body, true)); };
-    return [];
+    return 0;
+};
+fn collectTerminationRefs(nodes: &List<AstNode>, id: Int, idx: &ReachIndex, out: &mut List<Int>) -> Int writes(out) ~ {
+    if id < 0 || id >= size(nodes) { return 0; };
+    nd = &get(*nodes, id);
+    if !(*nd is AstNode::Termination) { return 0; };
+    t = &((*nd) as AstNode::Termination).value;
+    if *t is AstTermination::Shrinks { return collectExprRefs(nodes, ((*t) as AstTermination::Shrinks).e, idx, out); };
+    if *t is AstTermination::Counting { return collectExprRefs(nodes, ((*t) as AstTermination::Counting).e, idx, out); };
+    if *t is AstTermination::Parts { return collectExprRefs(nodes, ((*t) as AstTermination::Parts).e, idx, out); };
+    if *t is AstTermination::Recursing { return collectOptTerminationRefs(nodes, ((*t) as AstTermination::Recursing).t, idx, out); };
+    return 0;
+};
+fn collectOptTerminationRefs(nodes: &List<AstNode>, id: Int, idx: &ReachIndex, out: &mut List<Int>) -> Int writes(out) ~ {
+    if id < 0 || id >= size(nodes) { return 0; };
+    nd = &get(*nodes, id);
+    if !(*nd is AstNode::OptTermination) { return 0; };
+    opt = &((*nd) as AstNode::OptTermination).value;
+    if *opt is AstOptTermination::SomeTermination { return collectTerminationRefs(nodes, ((*opt) as AstOptTermination::SomeTermination).t, idx, out); };
+    return 0;
+};
+fn collectPayloadRefs(nodes: &List<AstNode>, id: Int, full: Bool, idx: &ReachIndex, out: &mut List<Int>) -> Int writes(out) ~ {
+    if id < 0 || id >= size(nodes) { return 0; };
+    nd = &get(*nodes, id);
+    if *nd is AstNode::OptTermination { return collectOptTerminationRefs(nodes, id, idx, out); };
+    if *nd is AstNode::Termination { return collectTerminationRefs(nodes, id, idx, out); };
+    if !(*nd is AstNode::Statement) { return 0; };
+    s = &((*nd) as AstNode::Statement).value;
+    if *s is AstStatement::ValidationStatement { return collectValidationRefs(nodes, ((*s) as AstStatement::ValidationStatement).v, full, idx, out); };
+    if *s is AstStatement::Block {
+        at = ((*s) as AstStatement::Block).xs;
+        while at >= 0 && at < size(nodes) [{}] ~ {
+            n = &get(*nodes, at);
+            if nodeKind(n) != 24 { return 0; };
+            (h, t) = nodeConsPair(n);
+            if h < 0 { return 0; };
+            if h < size(nodes) {
+                ih = &get(*nodes, h);
+                if *ih is AstNode::Statement {
+                    isv = &((*ih) as AstNode::Statement).value;
+                    if *isv is AstStatement::ValidationStatement {
+                        d = collectValidationRefs(nodes, ((*isv) as AstStatement::ValidationStatement).v, full, idx, out);
+                    };
+                };
+            };
+            at = t;
+        };
+        return 0;
+    };
+    if *s is AstStatement::While { return collectOptTerminationRefs(nodes, ((*s) as AstStatement::While).t, idx, out); };
+    if *s is AstStatement::AxiomDef {
+        v = &((*s) as AstStatement::AxiomDef);
+        d0 = collectValidationsRefs(nodes, (*v).ins, true, idx, out);
+        return collectValidationsRefs(nodes, (*v).outs, true, idx, out);
+    };
+    if *s is AstStatement::ProofDef {
+        v = &((*s) as AstStatement::ProofDef);
+        d0 = collectValidationsRefs(nodes, (*v).ins, true, idx, out);
+        d1 = collectValidationsRefs(nodes, (*v).outs, true, idx, out);
+        return collectValidationsRefs(nodes, (*v).body, true, idx, out);
+    };
+    return 0;
 };
 fn emptyIndexMap() -> HashMap<String, Int> ~ { return HashMap::new(); };
 fn emptyTextMap() -> HashMap<String, String> ~ { return HashMap::new(); };
@@ -374,23 +503,25 @@ fn functionRefsWith(p: &FullProgram, idx: &ReachIndex, f: &FullFunction) -> List
         for ri in 0..size(&(*b).lines) {
             row = &get((*b).lines, ri);
             if wordIs(row, 0, "ghost") {
-                if wordIs(row, 1, "validation") || wordIs(row, 1, "axiom") || wordIs(row, 1, "proof") { out = addKeptIndices(out, payloadRefs(&p.arena, integerAt(row, envEnd(row, 2)).unwrapOr(0), true), idx); };
+                if wordIs(row, 1, "validation") || wordIs(row, 1, "axiom") || wordIs(row, 1, "proof") {
+                    d0 = collectPayloadRefs(&p.arena, integerAt(row, envEnd(row, 2)).unwrapOr(0), true, idx, &mut out);
+                };
             } else {
                 if wordIs(row, 0, "assign") || wordIs(row, 0, "peek") || wordIs(row, 0, "assignref") || wordIs(row, 0, "call") || wordIs(row, 0, "switch") { out = addKeptIndices(out, runtimeRefs(row), idx); };
             };
         };
     };
-    out = addKeptIndices(out, payloadRefs(&p.arena, integerAt(&f.spec, 2).unwrapOr(0), true), idx);
-    out = addKeptIndices(out, payloadRefs(&p.arena, integerAt(&f.spec, 4).unwrapOr(0), true), idx);
+    d1 = collectPayloadRefs(&p.arena, integerAt(&f.spec, 2).unwrapOr(0), true, idx, &mut out);
+    d2 = collectPayloadRefs(&p.arena, integerAt(&f.spec, 4).unwrapOr(0), true, idx, &mut out);
     if !wordIs(&f.spec, 6, "none") {
         tId = integerAt(&f.spec, 6);
-        if tId is Option::Some { out = addKeptIndices(out, payloadRefs(&p.arena, (tId as Option::Some).value, true), idx); };
+        if tId is Option::Some { d3 = collectPayloadRefs(&p.arena, (tId as Option::Some).value, true, idx, &mut out); };
     };
     for li in 0..size(&f.loops) {
         lp = &get(f.loops, li);
-        out = addKeptIndices(out, payloadRefs(&p.arena, loopInvariant(&(*lp).tokens), true), idx);
+        d4 = collectPayloadRefs(&p.arena, loopInvariant(&(*lp).tokens), true, idx, &mut out);
         ltId = loopTermination(&(*lp).tokens);
-        if ltId is Option::Some { out = addKeptIndices(out, payloadRefs(&p.arena, (ltId as Option::Some).value, true), idx); };
+        if ltId is Option::Some { d5 = collectPayloadRefs(&p.arena, (ltId as Option::Some).value, true, idx, &mut out); };
     };
     return out;
 };
@@ -639,29 +770,302 @@ fn envRowHasMissingFn(row: &List<Token>, at: Int, allFns: &HashMap<String, Int>,
     };
     return false;
 };
+fn recordFnNameIntoSet(nodes: &List<AstNode>, nameId: Int, out: &mut HashSet<String>) -> Int writes(out) ~ {
+    if nameId < 0 || nameId >= size(nodes) { return 0; };
+    nd = &get(*nodes, nameId);
+    if !(*nd is AstNode::Name) { return 0; };
+    nv = &((*nd) as AstNode::Name).value;
+    if *nv is AstName::Part {
+        part = &((*nv) as AstName::Part);
+        tail = (*part).tail;
+        isSingle = true;
+        if tail >= 0 && tail < size(nodes) {
+            tn = &get(*nodes, tail);
+            isSingle = !(*tn is AstNode::Name) || ((*tn) as AstNode::Name).value is AstName::End;
+        };
+        if isSingle {
+            (*out).insertBorrowed(&(*part).text);
+            return 0;
+        };
+    } else {
+        return 0;
+    };
+    full = nameValue(nodes, nameId);
+    (*out).insert(full);
+    return 0;
+};
+fn collectValueFnNameIntoSet(nodes: &List<AstNode>, id: Int, out: &mut HashSet<String>) -> Int writes(out) ~ {
+    if id < 0 || id >= size(nodes) { return 0; };
+    nd = &get(*nodes, id);
+    if !(*nd is AstNode::Value) { return 0; };
+    v = &((*nd) as AstNode::Value).value;
+    if *v is AstValue::VFnRef { return recordFnNameIntoSet(nodes, ((*v) as AstValue::VFnRef).n, out); };
+    return 0;
+};
+fn collectProofNamesIntoSet(nodes: &List<AstNode>, id: Int, out: &mut HashSet<String>) -> Int writes(out) ~ {
+    if id < 0 || id >= size(nodes) { return 0; };
+    nd = &get(*nodes, id);
+    if !(*nd is AstNode::Proof) { return 0; };
+    p = &((*nd) as AstNode::Proof).value;
+    if *p is AstProof::ATerm { return recordFnNameIntoSet(nodes, ((*p) as AstProof::ATerm).n, out); };
+    if *p is AstProof::CTerm { return collectValueFnNameIntoSet(nodes, ((*p) as AstProof::CTerm).v, out); };
+    if *p is AstProof::FApp {
+        v = &((*p) as AstProof::FApp);
+        d0 = collectProofNamesIntoSet(nodes, (*v).f, out);
+        return collectProofListNamesIntoSet(nodes, (*v).xs, out);
+    };
+    if *p is AstProof::Forall {
+        v = &((*p) as AstProof::Forall);
+        d0 = collectProofListNamesIntoSet(nodes, (*v).gs, out);
+        return collectProofNamesIntoSet(nodes, (*v).b, out);
+    };
+    if *p is AstProof::Implies {
+        v = &((*p) as AstProof::Implies);
+        d0 = collectProofNamesIntoSet(nodes, (*v).lhs, out);
+        return collectProofNamesIntoSet(nodes, (*v).rhs, out);
+    };
+    if *p is AstProof::TupleIndex { return collectProofNamesIntoSet(nodes, ((*p) as AstProof::TupleIndex).target, out); };
+    return 0;
+};
+fn collectProofListNamesIntoSet(nodes: &List<AstNode>, id: Int, out: &mut HashSet<String>) -> Int writes(out) ~ {
+    at = id;
+    while at >= 0 && at < size(nodes) [{}] ~ {
+        n = &get(*nodes, at);
+        if nodeKind(n) != 27 { return 0; };
+        (h, t) = nodeConsPair(n);
+        if h < 0 { return 0; };
+        d = collectProofNamesIntoSet(nodes, h, out);
+        at = t;
+    };
+    return 0;
+};
+fn collectExprListNamesIntoSet(nodes: &List<AstNode>, id: Int, out: &mut HashSet<String>) -> Int writes(out) ~ {
+    at = id;
+    while at >= 0 && at < size(nodes) [{}] ~ {
+        n = &get(*nodes, at);
+        if nodeKind(n) != 25 { return 0; };
+        (h, t) = nodeConsPair(n);
+        if h < 0 { return 0; };
+        d = collectExprNamesIntoSet(nodes, h, out);
+        at = t;
+    };
+    return 0;
+};
+fn collectExprNamesIntoSet(nodes: &List<AstNode>, id: Int, out: &mut HashSet<String>) -> Int writes(out) ~ {
+    if id < 0 || id >= size(nodes) { return 0; };
+    nd = &get(*nodes, id);
+    if !(*nd is AstNode::Expression) { return 0; };
+    e = &((*nd) as AstNode::Expression).value;
+    if *e is AstExpression::Var { return recordFnNameIntoSet(nodes, ((*e) as AstExpression::Var).n, out); };
+    if *e is AstExpression::Val { return collectValueFnNameIntoSet(nodes, ((*e) as AstExpression::Val).v, out); };
+    if *e is AstExpression::IfExpr {
+        c = &((*e) as AstExpression::IfExpr);
+        d0 = collectExprNamesIntoSet(nodes, (*c).c, out);
+        d1 = collectExprNamesIntoSet(nodes, (*c).a, out);
+        return collectExprNamesIntoSet(nodes, (*c).b, out);
+    };
+    if *e is AstExpression::BlockExpr {
+        b = &((*e) as AstExpression::BlockExpr);
+        d0 = collectStatementsNamesIntoSet(nodes, (*b).xs, out);
+        return collectExprNamesIntoSet(nodes, (*b).e, out);
+    };
+    if *e is AstExpression::Ascribed { return collectExprNamesIntoSet(nodes, ((*e) as AstExpression::Ascribed).e, out); };
+    if *e is AstExpression::Rebind { return collectExprNamesIntoSet(nodes, ((*e) as AstExpression::Rebind).e, out); };
+    if *e is AstExpression::MethodCall {
+        mc = &((*e) as AstExpression::MethodCall);
+        d0 = collectExprNamesIntoSet(nodes, (*mc).target, out);
+        return collectExprListNamesIntoSet(nodes, (*mc).args, out);
+    };
+    if *e is AstExpression::TupleLit {
+        return collectExprListNamesIntoSet(nodes, ((*e) as AstExpression::TupleLit).xs, out);
+    };
+    if *e is AstExpression::TupleIndex {
+        return collectExprNamesIntoSet(nodes, ((*e) as AstExpression::TupleIndex).target, out);
+    };
+    if *e is AstExpression::Range {
+        rg = &((*e) as AstExpression::Range);
+        d0 = collectExprNamesIntoSet(nodes, (*rg).start, out);
+        return collectExprNamesIntoSet(nodes, (*rg).end, out);
+    };
+    if *e is AstExpression::StringLit || *e is AstExpression::MatchExpr || *e is AstExpression::IfLetExpr
+        || *e is AstExpression::MatchPlanExpr || *e is AstExpression::InvOpen { return 0; };
+    if *e is AstExpression::F {
+        v = &((*e) as AstExpression::F);
+        d0 = collectExprNamesIntoSet(nodes, (*v).f, out);
+        return collectExprListNamesIntoSet(nodes, (*v).xs, out);
+    };
+    return 0;
+};
+fn collectStatementsNamesIntoSet(nodes: &List<AstNode>, id: Int, out: &mut HashSet<String>) -> Int writes(out) ~ {
+    at = id;
+    while at >= 0 && at < size(nodes) [{}] ~ {
+        n = &get(*nodes, at);
+        if nodeKind(n) != 24 { return 0; };
+        (h, t) = nodeConsPair(n);
+        if h < 0 { return 0; };
+        d = collectStatementNamesIntoSet(nodes, h, out);
+        at = t;
+    };
+    return 0;
+};
+fn collectStatementNamesIntoSet(nodes: &List<AstNode>, id: Int, out: &mut HashSet<String>) -> Int writes(out) ~ {
+    if id < 0 || id >= size(nodes) { return 0; };
+    nd = &get(*nodes, id);
+    if !(*nd is AstNode::Statement) { return 0; };
+    s = &((*nd) as AstNode::Statement).value;
+    if *s is AstStatement::Assign { return collectExprNamesIntoSet(nodes, ((*s) as AstStatement::Assign).e, out); };
+    if *s is AstStatement::AssignDeref {
+        v = &((*s) as AstStatement::AssignDeref);
+        d0 = collectExprNamesIntoSet(nodes, (*v).a, out);
+        return collectExprNamesIntoSet(nodes, (*v).b, out);
+    };
+    if *s is AstStatement::Let { return collectExprNamesIntoSet(nodes, ((*s) as AstStatement::Let).e, out); };
+    if *s is AstStatement::LoopStep { return collectStatementNamesIntoSet(nodes, ((*s) as AstStatement::LoopStep).s, out); };
+    if *s is AstStatement::Return { return collectExprNamesIntoSet(nodes, ((*s) as AstStatement::Return).e, out); };
+    if *s is AstStatement::ValidationStatement { return collectValidationNamesIntoSet(nodes, ((*s) as AstStatement::ValidationStatement).v, true, out); };
+    if *s is AstStatement::Block { return collectStatementsNamesIntoSet(nodes, ((*s) as AstStatement::Block).xs, out); };
+    if *s is AstStatement::If {
+        v = &((*s) as AstStatement::If);
+        d0 = collectExprNamesIntoSet(nodes, (*v).e, out);
+        d1 = collectStatementsNamesIntoSet(nodes, (*v).a, out);
+        return collectStatementsNamesIntoSet(nodes, (*v).b, out);
+    };
+    if *s is AstStatement::While {
+        v = &((*s) as AstStatement::While);
+        d0 = collectExprNamesIntoSet(nodes, (*v).e, out);
+        d1 = collectValidationsNamesIntoSet(nodes, (*v).vs, true, out);
+        d2 = collectOptTerminationNamesIntoSet(nodes, (*v).t, out);
+        return collectStatementsNamesIntoSet(nodes, (*v).xs, out);
+    };
+    if *s is AstStatement::PackLoop {
+        v = &((*s) as AstStatement::PackLoop);
+        d0 = collectExprNamesIntoSet(nodes, (*v).lo, out);
+        d1 = collectExprNamesIntoSet(nodes, (*v).hi, out);
+        d2 = collectValidationsNamesIntoSet(nodes, (*v).inv, true, out);
+        return collectStatementsNamesIntoSet(nodes, (*v).xs, out);
+    };
+    if *s is AstStatement::AxiomDef || *s is AstStatement::ProofDef { return collectPayloadNamesIntoSet(nodes, id, true, out); };
+    return 0;
+};
+fn collectRuleNamesIntoSet(nodes: &List<AstNode>, id: Int, out: &mut HashSet<String>) -> Int writes(out) ~ {
+    if id < 0 || id >= size(nodes) { return 0; };
+    nd = &get(*nodes, id);
+    if !(*nd is AstNode::Rule) { return 0; };
+    r = &((*nd) as AstNode::Rule).value;
+    if *r is AstRule::UserRewrite { return collectProofListNamesIntoSet(nodes, ((*r) as AstRule::UserRewrite).xs, out); };
+    if *r is AstRule::Refl { return collectProofNamesIntoSet(nodes, ((*r) as AstRule::Refl).p, out); };
+    if *r is AstRule::CheckGtZero { return collectProofNamesIntoSet(nodes, ((*r) as AstRule::CheckGtZero).p, out); };
+    if *r is AstRule::CheckRel { return collectProofNamesIntoSet(nodes, ((*r) as AstRule::CheckRel).p, out); };
+    return 0;
+};
+fn collectValidationNamesIntoSet(nodes: &List<AstNode>, id: Int, full: Bool, out: &mut HashSet<String>) -> Int writes(out) ~ {
+    if id < 0 || id >= size(nodes) { return 0; };
+    nd = &get(*nodes, id);
+    if !(*nd is AstNode::Validation) { return 0; };
+    v = &((*nd) as AstNode::Validation).value;
+    if *v is AstValidation::ProofAssert { return collectProofNamesIntoSet(nodes, ((*v) as AstValidation::ProofAssert).p, out); };
+    if *v is AstValidation::Assume { return collectProofNamesIntoSet(nodes, ((*v) as AstValidation::Assume).p, out); };
+    if full {
+        if *v is AstValidation::AssignProofVar { return collectExprNamesIntoSet(nodes, ((*v) as AstValidation::AssignProofVar).e, out); };
+        if *v is AstValidation::Rewrite { return collectRuleNamesIntoSet(nodes, ((*v) as AstValidation::Rewrite).r, out); };
+    };
+    return 0;
+};
+fn collectValidationsNamesIntoSet(nodes: &List<AstNode>, id: Int, full: Bool, out: &mut HashSet<String>) -> Int writes(out) ~ {
+    at = id;
+    while at >= 0 && at < size(nodes) [{}] ~ {
+        n = &get(*nodes, at);
+        if nodeKind(n) != 26 { return 0; };
+        (h, t) = nodeConsPair(n);
+        if h < 0 { return 0; };
+        d = collectValidationNamesIntoSet(nodes, h, full, out);
+        at = t;
+    };
+    return 0;
+};
+fn collectTerminationNamesIntoSet(nodes: &List<AstNode>, id: Int, out: &mut HashSet<String>) -> Int writes(out) ~ {
+    if id < 0 || id >= size(nodes) { return 0; };
+    nd = &get(*nodes, id);
+    if !(*nd is AstNode::Termination) { return 0; };
+    t = &((*nd) as AstNode::Termination).value;
+    if *t is AstTermination::Shrinks { return collectExprNamesIntoSet(nodes, ((*t) as AstTermination::Shrinks).e, out); };
+    if *t is AstTermination::Counting { return collectExprNamesIntoSet(nodes, ((*t) as AstTermination::Counting).e, out); };
+    if *t is AstTermination::Parts { return collectExprNamesIntoSet(nodes, ((*t) as AstTermination::Parts).e, out); };
+    if *t is AstTermination::Recursing { return collectOptTerminationNamesIntoSet(nodes, ((*t) as AstTermination::Recursing).t, out); };
+    return 0;
+};
+fn collectOptTerminationNamesIntoSet(nodes: &List<AstNode>, id: Int, out: &mut HashSet<String>) -> Int writes(out) ~ {
+    if id < 0 || id >= size(nodes) { return 0; };
+    nd = &get(*nodes, id);
+    if !(*nd is AstNode::OptTermination) { return 0; };
+    opt = &((*nd) as AstNode::OptTermination).value;
+    if *opt is AstOptTermination::SomeTermination { return collectTerminationNamesIntoSet(nodes, ((*opt) as AstOptTermination::SomeTermination).t, out); };
+    return 0;
+};
+fn collectPayloadNamesIntoSet(nodes: &List<AstNode>, id: Int, full: Bool, out: &mut HashSet<String>) -> Int writes(out) ~ {
+    if id < 0 || id >= size(nodes) { return 0; };
+    nd = &get(*nodes, id);
+    if *nd is AstNode::OptTermination { return collectOptTerminationNamesIntoSet(nodes, id, out); };
+    if *nd is AstNode::Termination { return collectTerminationNamesIntoSet(nodes, id, out); };
+    if !(*nd is AstNode::Statement) { return 0; };
+    s = &((*nd) as AstNode::Statement).value;
+    if *s is AstStatement::ValidationStatement { return collectValidationNamesIntoSet(nodes, ((*s) as AstStatement::ValidationStatement).v, full, out); };
+    if *s is AstStatement::Block {
+        at = ((*s) as AstStatement::Block).xs;
+        while at >= 0 && at < size(nodes) [{}] ~ {
+            n = &get(*nodes, at);
+            if nodeKind(n) != 24 { return 0; };
+            (h, t) = nodeConsPair(n);
+            if h < 0 { return 0; };
+            if h < size(nodes) {
+                ih = &get(*nodes, h);
+                if *ih is AstNode::Statement {
+                    isv = &((*ih) as AstNode::Statement).value;
+                    if *isv is AstStatement::ValidationStatement {
+                        d = collectValidationNamesIntoSet(nodes, ((*isv) as AstStatement::ValidationStatement).v, full, out);
+                    };
+                };
+            };
+            at = t;
+        };
+        return 0;
+    };
+    if *s is AstStatement::While { return collectOptTerminationNamesIntoSet(nodes, ((*s) as AstStatement::While).t, out); };
+    if *s is AstStatement::AxiomDef {
+        v = &((*s) as AstStatement::AxiomDef);
+        d0 = collectValidationsNamesIntoSet(nodes, (*v).ins, true, out);
+        return collectValidationsNamesIntoSet(nodes, (*v).outs, true, out);
+    };
+    if *s is AstStatement::ProofDef {
+        v = &((*s) as AstStatement::ProofDef);
+        d0 = collectValidationsNamesIntoSet(nodes, (*v).ins, true, out);
+        d1 = collectValidationsNamesIntoSet(nodes, (*v).outs, true, out);
+        return collectValidationsNamesIntoSet(nodes, (*v).body, true, out);
+    };
+    return 0;
+};
 fn collectRowPayloadNamesInto(nodes: &List<AstNode>, row: &List<Token>, out: &mut HashSet<String>) -> Int writes(out) ~ {
     if wordIs(row, 0, "spec") {
-        for n in payloadRefs(nodes, integerAt(row, 2).unwrapOr(0), true) { out.insertBorrowed(&n); };
-        for n in payloadRefs(nodes, integerAt(row, 4).unwrapOr(0), true) { out.insertBorrowed(&n); };
+        d0 = collectPayloadNamesIntoSet(nodes, integerAt(row, 2).unwrapOr(0), true, out);
+        d1 = collectPayloadNamesIntoSet(nodes, integerAt(row, 4).unwrapOr(0), true, out);
         if !wordIs(row, 6, "none") {
             tId = integerAt(row, 6);
             if tId is Option::Some {
-                for n in payloadRefs(nodes, (tId as Option::Some).value, true) { out.insertBorrowed(&n); };
+                d2 = collectPayloadNamesIntoSet(nodes, (tId as Option::Some).value, true, out);
             };
         };
         return 0;
     };
     if wordIs(row, 0, "loop") {
-        for n in payloadRefs(nodes, loopInvariant(row), true) { out.insertBorrowed(&n); };
+        d0 = collectPayloadNamesIntoSet(nodes, loopInvariant(row), true, out);
         ltId = loopTermination(row);
         if ltId is Option::Some {
-            for n in payloadRefs(nodes, (ltId as Option::Some).value, true) { out.insertBorrowed(&n); };
+            d1 = collectPayloadNamesIntoSet(nodes, (ltId as Option::Some).value, true, out);
         };
         return 0;
     };
     if wordIs(row, 0, "ghost") && (wordIs(row, 1, "validation") || wordIs(row, 1, "axiom") || wordIs(row, 1, "proof")) {
-        for n in payloadRefs(nodes, integerAt(row, envEnd(row, 2)).unwrapOr(0), true) { out.insertBorrowed(&n); };
-        return 0;
+        return collectPayloadNamesIntoSet(nodes, integerAt(row, envEnd(row, 2)).unwrapOr(0), true, out);
     };
     return 0;
 };
@@ -917,8 +1321,10 @@ fn programUsedSelectedNames(p: &FullProgram) -> HashSet<String> ~ {
         d1 = collectFnUsedSelected(&get(p.functions, fi), &p.arena, &p.shared, &selSet, &mut used, &mut unusedDangling, false);
     };
     for inv in &p.invariants {
-        refs = payloadRefs(&p.arena, integerAt(&inv.tokens, 2).unwrapOr(0), true);
-        for rn in &refs {
+        let invNames: HashSet<String> = HashSet::new();
+        dI = collectPayloadNamesIntoSet(&p.arena, integerAt(&inv.tokens, 2).unwrapOr(0), true, &mut invNames);
+        for ri in 0..invNames.size() {
+            rn = invNames.elementRef(ri);
             if HashSet::contains(&selSet, rn) { used.insertBorrowed(rn); };
         };
     };
@@ -1351,8 +1757,8 @@ fn liveRootsWithExtra(p: &FullProgram, idx: &ReachIndex, extraFnRoots: &HashSet<
             fnQ = enqueueFns(fnQ, &fcIdx, nFns);
             i = HashMap::lookup(&idx.invariants, &n, 0 - 1);
             if i >= 0 && i < nInvs {
-                refs = payloadRefs(&p.arena, integerAt(&get(p.invariants, i).tokens, 2).unwrapOr(0), true);
-                invIdx = addKeptIndices([], &refs, idx);
+                let invIdx: List<Int> = [];
+                dInv = collectPayloadRefs(&p.arena, integerAt(&get(p.invariants, i).tokens, 2).unwrapOr(0), true, idx, &mut invIdx);
                 fnQ = enqueueFns(fnQ, &invIdx, nFns);
             };
             i = HashMap::lookup(&idx.types, &n, 0 - 1);
@@ -1423,8 +1829,10 @@ fn collectPruneSelected(p: &FullProgram, fns: &HashSet<String>, invariants: &Lis
         };
     };
     for inv in invariants {
-        refs = payloadRefs(&p.arena, integerAt(&inv.tokens, 2).unwrapOr(0), true);
-        for rn in &refs {
+        let invNames: HashSet<String> = HashSet::new();
+        dI = collectPayloadNamesIntoSet(&p.arena, integerAt(&inv.tokens, 2).unwrapOr(0), true, &mut invNames);
+        for ri in 0..invNames.size() {
+            rn = invNames.elementRef(ri);
             if needDangling { livePayloadNames.insertBorrowed(rn); };
             if HashSet::contains(&selSet, rn) { usedSel.insertBorrowed(rn); };
         };

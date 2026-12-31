@@ -1,5 +1,6 @@
 import std::io { Write, writeAll };
 
+import data::ast::ast { AstNode, AstOptTermination, AstStatement, AstTermination };
 import data::codec::codec { Token };
 import data::defs::defs { DefEntry, defRecordAt, pushDefs, defTypeIndexMap, defFnIndexMap };
 import data::meta::meta { fnMetaAt };
@@ -8,7 +9,7 @@ import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord };
 import mir::full::read { noFull, noFunction };
 import mir::full::records { envEnd };
 pub import mir::full::runtimewire { ParsedMir12, localTypeStart, sortBlocksNumeric };
-import mir::full::runtimewire { pushFnMir, pushRow };
+import mir::full::runtimewire { pushFnMir, pushFnMirWithTerm, pushRow };
 import mir::full::tokens { intToken, integerAt, textAt, word, wordIs };
 import mir::full::write { outputFull, sortFunctions, sortRecords };
 import mir::ownership::mono { checkedMeta, ownershipRows };
@@ -68,6 +69,30 @@ fn keepSourceLocations(p: FullProgram) -> FullProgram ~ {
     return p;
 };
 
+fn termPayloadIsMayDiverge(arena: &List<AstNode>, pid: Int) -> Bool ~ {
+    if pid < 0 || pid >= size(arena) { return false; };
+    nd = &get(*arena, pid);
+    if !((*nd) is AstNode::Statement) || !(((*nd) as AstNode::Statement).value is AstStatement::While) { return false; };
+    tid0 = (((*nd) as AstNode::Statement).value as AstStatement::While).t;
+    if tid0 < 0 || tid0 >= size(arena) { return false; };
+    optNd = &get(*arena, tid0);
+    if !((*optNd) is AstNode::OptTermination) || !(((*optNd) as AstNode::OptTermination).value is AstOptTermination::SomeTermination) { return false; };
+    tid = (((*optNd) as AstNode::OptTermination).value as AstOptTermination::SomeTermination).t;
+    if tid < 0 || tid >= size(arena) { return false; };
+    tNd = &get(*arena, tid);
+    if !((*tNd) is AstNode::Termination) { return false; };
+    return ((*tNd) as AstNode::Termination).value is AstTermination::MayDiverge;
+};
+fn fullFnMayDiverge(arena: &List<AstNode>, spec: &List<Token>) -> Bool ~ {
+    q = 1;
+    if wordIs(spec, q, "requires") { q = q +| 2; };
+    if wordIs(spec, q, "ensures") { q = q +| 2; };
+    if !wordIs(spec, q, "termination") || wordIs(spec, q +| 1, "none") { return false; };
+    pidOpt = integerAt(spec, q +| 1);
+    if pidOpt is Option::None { return false; };
+    return termPayloadIsMayDiverge(arena, (pidOpt as Option::Some).value);
+};
+
 fn emitMirForEraseTo<W: Write>(w: &mut W, p: &FullProgram) -> Result<(), String> writes(w) ~ {
     buf = String { bytes: List::withCapacity(65536) };
     dh = buf.pushStrView("pass erase\ntersus-mir 2\n");
@@ -75,8 +100,11 @@ fn emitMirForEraseTo<W: Write>(w: &mut W, p: &FullProgram) -> Result<(), String>
     for r in sortRecords(clone(p.types)) { d = pushRow(&mut buf, &r.tokens); };
     for r in sortRecords(clone(p.ghostTypes)) { d = pushRow(&mut buf, &r.tokens); };
     for r in sortRecords(clone(p.ghostFns)) { d = pushRow(&mut buf, &r.tokens); };
-    for f in sortFunctions(clone(p.functions)) { d = pushFnMir(&mut buf, &f, false, 1); };
-    d = pushFnMir(&mut buf, &p.entry, true, 1);
+    for f in sortFunctions(clone(p.functions)) {
+        tTag = if fullFnMayDiverge(&p.arena, &f.spec) { 2 } else { 1 };
+        d = pushFnMirWithTerm(&mut buf, &f, false, 1, tTag);
+    };
+    d = pushFnMirWithTerm(&mut buf, &p.entry, true, 1, 2);
     r = writeAll(w, buf.asStr().bytes);
     if r is Result::Err { return Result::Err { error: String::fromStr("could not write erase prep MIR") }; };
     return Result::Ok { value: () };

@@ -4,9 +4,9 @@ import std::set::set { HashSet };
 import data::codec::codec { pushIntDigits, validUtf8 };
 
 import compiler::os {
-    DirListing, MaybeString, ReadBytes, absPath, baseName, countNewlines, dirName,
+    DirListing, MaybeString, ReadBytes, Sha256DigestBuf, absPath, baseName, countNewlines, dirName,
     isDir, isFile, joinPath, joinPathStr, listDirectory, listPackageDirectory, normalizePath, readFileAll,
-    readStdinBlocking, sameFileOrDir, sortStrings
+    readStdinBlocking, sameFileOrDir, sha256BufFinish, sha256BufMaybeFlush, sha256BufNew, sortStrings
 };
 
 struct PkgRoot { pub name: String, pub path: String };
@@ -1024,4 +1024,572 @@ fn captureLibraryPackageSync(opts: &CaptureOpts, pkgDir: &String, pkgName: &Stri
     let emptyDirs: HashMap<String, DirNode> = HashMap::new();
     let emptyFiles: HashMap<String, String> = HashMap::new();
     return serializeRequestWithKind(&libOpts, "library", !hasUserStd, &carrierEntry, false, &cKeys, &cVals, &emptyDirs, &emptyFiles, &acc.dirs, &acc.files);
+};
+
+struct ReqSpan { pub start: Int, pub end: Int };
+impl Clone for ReqSpan { };
+impl Copy for ReqSpan { };
+
+fn unquoteWireSlice<'a>(req: Str<'a>, start: Int, end: Int) -> MaybeString ~ {
+    n = req.bytes.len;
+    if start < 0 || start >= n || end <= start + 1 || end > n || toInt(req.get(start)) != 34 || toInt(req.get(end - 1)) != 34 {
+        return MaybeString { ok: false, value: String::new() };
+    };
+    uCap = end - start - 2;
+    if uCap < 0 { uCap = 0; };
+    out = String { bytes: List::withCapacity(uCap) };
+    i = start + 1;
+    while i >= 0 && i < end - 1 && i < n [{ affirm i >= 0; affirm n = req.bytes.len; }] ~ {
+        b = req.get(i);
+        if toInt(b) = 92 {
+            i = i + 1;
+            if i >= end - 1 || i >= n { return MaybeString { ok: false, value: String::new() }; };
+            b = req.get(i);
+        };
+        out.pushByte(b);
+        i = i + 1;
+    };
+    return MaybeString { ok: true, value: out };
+};
+
+fn parseQuotedPairLine<'a>(req: Str<'a>, start: Int, lineEnd: Int, kOut: &mut List<String>, vOut: &mut List<String>) -> Bool writes(kOut, vOut) ~ {
+    n = req.bytes.len;
+    if start < 0 || lineEnd < start || lineEnd > n { return false; };
+    sp0 = req.find(toByte(32), start);
+    cntEnd = if sp0 >= start && sp0 < lineEnd { sp0 } else { lineEnd };
+    count = wireCount(req, start, cntEnd);
+    if count < 0 { return false; };
+    pos = cntEnd;
+    for i in 0..count {
+        if pos >= lineEnd || captureByte(req, pos) != 32 { return false; };
+        kStart = pos +| 1;
+        kEnd = wireQuoteEnd(req, kStart, lineEnd);
+        if kEnd <= kStart || kEnd >= lineEnd || captureByte(req, kEnd) != 32 { return false; };
+        vStart = kEnd +| 1;
+        vEnd = wireQuoteEnd(req, vStart, lineEnd);
+        if vEnd <= vStart || vEnd > lineEnd { return false; };
+        ku = unquoteWireSlice(req, kStart, kEnd);
+        vu = unquoteWireSlice(req, vStart, vEnd);
+        if !ku.ok || !vu.ok { return false; };
+        kOut.push(ku.value);
+        vOut.push(vu.value);
+        pos = vEnd;
+    };
+    return pos = lineEnd;
+};
+
+fn isIdentByte(c: Int) -> Bool [{}] [{}] {
+    return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c = 95 || c >= 128;
+};
+
+fn isIdentStartByte(c: Int) -> Bool [{}] [{}] {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c = 95 || c >= 128;
+};
+
+fn skipWsAndComments<'a>(body: Str<'a>, start: Int) -> Int ~ {
+    n = body.bytes.len;
+    if start < 0 { return 0; };
+    i = start;
+    while i >= 0 && i < n [{ affirm i >= 0; affirm n = body.bytes.len; }] ~ {
+        c = toInt(body.get(i));
+        if c = 32 || c = 9 || c = 10 || c = 13 {
+            i = i + 1;
+        } else if c = 47 && i + 1 < n && toInt(body.get(i + 1)) = 47 {
+            i = i + 2;
+            while i >= 0 && i < n && toInt(body.get(i)) != 10
+                [{ affirm i >= 0; affirm n = body.bytes.len; }] ~ { i = i + 1; };
+        } else if c = 47 && i + 1 < n && toInt(body.get(i + 1)) = 42 {
+            i = i + 2;
+            closed = false;
+            while i >= 0 && i + 1 < n && !closed [{ affirm i >= 0; affirm n = body.bytes.len; }] ~ {
+                if toInt(body.get(i)) = 42 && toInt(body.get(i + 1)) = 47 {
+                    i = i + 2;
+                    closed = true;
+                } else {
+                    i = i + 1;
+                };
+            };
+            if !closed { i = n; };
+        } else {
+            return i;
+        };
+    };
+    return i;
+};
+
+fn scanImportPackages<'a>(body: Str<'a>, out: &mut HashSet<String>) -> Int writes(out) ~ {
+    n = body.bytes.len;
+    i = 0;
+    while i >= 0 && i < n [{ affirm i >= 0; affirm n = body.bytes.len; }] ~ {
+        c = toInt(body.get(i));
+        if c = 34 {
+            i = i + 1;
+            inStr = true;
+            while i >= 0 && i < n && inStr [{ affirm i >= 0; affirm n = body.bytes.len; }] ~ {
+                sc = toInt(body.get(i));
+                if sc = 92 {
+                    i = if i + 1 < n { i + 2 } else { n };
+                } else if sc = 34 {
+                    i = i + 1;
+                    inStr = false;
+                } else {
+                    i = i + 1;
+                };
+            };
+        } else if c = 47 && i + 1 < n && toInt(body.get(i + 1)) = 47 {
+            i = i + 2;
+            while i >= 0 && i < n && toInt(body.get(i)) != 10
+                [{ affirm i >= 0; affirm n = body.bytes.len; }] ~ { i = i + 1; };
+        } else if c = 47 && i + 1 < n && toInt(body.get(i + 1)) = 42 {
+            i = i + 2;
+            closed = false;
+            while i >= 0 && i + 1 < n && !closed [{ affirm i >= 0; affirm n = body.bytes.len; }] ~ {
+                if toInt(body.get(i)) = 42 && toInt(body.get(i + 1)) = 47 {
+                    i = i + 2;
+                    closed = true;
+                } else {
+                    i = i + 1;
+                };
+            };
+            if !closed { i = n; };
+        } else if isIdentStartByte(c) {
+            wStart = i;
+            i = i + 1;
+            while i >= wStart && i < n && isIdentByte(toInt(body.get(i)))
+                [{ affirm i >= wStart; affirm wStart >= 0; affirm n = body.bytes.len; }] ~ { i = i + 1; };
+            if i - wStart = 6 && i <= n && body.sub(wStart, i).same("import") {
+                j = skipWsAndComments(body, i);
+                if j >= 0 && j < n && isIdentStartByte(toInt(body.get(j))) {
+                    pStart = j;
+                    j = j + 1;
+                    while j >= pStart && j < n && isIdentByte(toInt(body.get(j)))
+                        [{ affirm j >= pStart; affirm pStart >= 0; affirm n = body.bytes.len; }] ~ { j = j + 1; };
+                    if j <= n {
+                        pkgStr = body.sub(pStart, j).toString();
+                        out.insertBorrowed(&pkgStr);
+                    };
+                    i = j;
+                };
+            };
+        } else {
+            i = i + 1;
+        };
+    };
+    return 0;
+};
+
+fn canonPathLookup(canonMap: &HashMap<String, String>, p: &String) -> String ~ {
+    idx = canonMap.lookupIndex(p);
+    if idx >= 0 { return clone(*canonMap.valueRefAt(idx)); };
+    return p.clone();
+};
+
+fn addResolvedPkgRoot(resolvedPkgs: &mut HashMap<String, List<String>>, pkg: &String, root: &String) -> Int writes(resolvedPkgs) ~ {
+    idx = resolvedPkgs.lookupIndex(pkg);
+    if idx >= 0 {
+        xsRef = resolvedPkgs.valueRefAt(idx);
+        for x in xsRef { if x = *root { return 0; }; };
+        xsMut = resolvedPkgs.valueMutAt(idx);
+        (*xsMut).push(root.clone());
+        return 0;
+    };
+    resolvedPkgs.insert(pkg.clone(), [root.clone()]);
+    return 0;
+};
+
+fn includeRootForCert(includedRoots: &mut HashSet<String>, scannedRoots: &mut HashSet<String>, worklist: &mut List<String>, root: &String) -> Int writes(includedRoots, scannedRoots, worklist) ~ {
+    includedRoots.insertBorrowed(root);
+    if !HashSet::contains(scannedRoots, root) {
+        scannedRoots.insertBorrowed(root);
+        worklist.push(root.clone());
+    };
+    return 0;
+};
+
+fn resolveImportedPkgForCert(
+    pkg: &String,
+    hasStd: Bool,
+    isPkgRoot: Bool,
+    rDir: &String,
+    rootNames: &List<String>,
+    rootPaths: &List<String>,
+    canonMap: &HashMap<String, String>,
+    fileIdx: &HashMap<String, Int>,
+    includedRoots: &mut HashSet<String>,
+    scannedRoots: &mut HashSet<String>,
+    worklist: &mut List<String>,
+    resolvedPkgs: &mut HashMap<String, List<String>>
+) -> Int writes(includedRoots, scannedRoots, worklist, resolvedPkgs) ~ {
+    mount = virtualStdMount();
+    foundFirstRoot = false;
+    for ri in 0..size(rootNames) {
+        if !foundFirstRoot && ri < size(rootPaths) && get(rootNames, ri) = *pkg {
+            foundFirstRoot = true;
+            rp = &get(*rootPaths, ri);
+            rc = canonPathLookup(canonMap, rp);
+            dA0 = addResolvedPkgRoot(resolvedPkgs, pkg, &rc);
+            marker = joinPathStr(rp, "package.tersus");
+            if fileIdx.contains(&marker) && !rc.eqStr(mount) {
+                dI0 = includeRootForCert(includedRoots, scannedRoots, worklist, rp);
+            };
+        };
+    };
+    if pkg.eqStr("std") && hasStd {
+        stdM = mount.toString();
+        dA1 = addResolvedPkgRoot(resolvedPkgs, pkg, &stdM);
+    };
+    if isPkgRoot {
+        rBase = baseName(rDir);
+        if *pkg = rBase {
+            rcSelf = canonPathLookup(canonMap, rDir);
+            dA2 = addResolvedPkgRoot(resolvedPkgs, pkg, &rcSelf);
+        };
+        parentDir = dirName(rDir);
+        sib = joinPath(&parentDir, pkg);
+        sibMarker = joinPathStr(&sib, "package.tersus");
+        if fileIdx.contains(&sibMarker) {
+            sibCanon = canonPathLookup(canonMap, &sib);
+            dA3 = addResolvedPkgRoot(resolvedPkgs, pkg, &sibCanon);
+            if !sibCanon.eqStr(mount) {
+                dI1 = includeRootForCert(includedRoots, scannedRoots, worklist, &sib);
+            };
+        };
+    };
+    return 0;
+};
+
+fn pathUnderAnyRoot(p: &String, includedRoots: &HashSet<String>) -> Bool ~ {
+    for i in 0..includedRoots.size() {
+        if i < includedRoots.size() {
+            r = includedRoots.elementRef(i);
+            if *p = *r { return true; };
+            rLen = size(&(*r).bytes);
+            if rLen = 1 && toInt(get(&(*r).bytes, 0)) = 47 {
+                if size(&p.bytes) >= 1 && toInt(get(&p.bytes, 0)) = 47 { return true; };
+            } else if size(&p.bytes) > rLen && p.startsWith((*r).asStr()) && toInt(get(&p.bytes, rLen)) = 47 {
+                return true;
+            };
+        };
+    };
+    return false;
+};
+
+fn hashPushLenPrefixed(h: &mut Sha256DigestBuf, s: &String) -> Int writes(h) ~ {
+    d0 = pushIntDigits(&mut (*h).chunk, size(&s.bytes));
+    d1 = (*h).chunk.pushByte(toByte(58));
+    d2 = (*h).chunk.pushStr(s);
+    d3 = (*h).chunk.pushByte(toByte(10));
+    return 0;
+};
+
+fn hashPushLenPrefixedStr<'a>(h: &mut Sha256DigestBuf, s: Str<'a>) -> Int writes(h) ~ {
+    d0 = pushIntDigits(&mut (*h).chunk, s.bytes.len);
+    d1 = (*h).chunk.pushByte(toByte(58));
+    d2 = (*h).chunk.pushStrView(s);
+    d3 = (*h).chunk.pushByte(toByte(10));
+    return 0;
+};
+
+// Hash the exact canonical source closure of a captured request (ignoring the trailing stdlib
+// catalog and unimported sibling packages, while committing to every byte of every reachable
+// source file, std file, directory listing, entry path, and compiler flag).
+fn canonicalSourceCertHash(cap: &CaptureOut) -> String ~ {
+    if !cap.ok { return String::new(); };
+    req = cap.request.asStr();
+    n = req.bytes.len;
+    header = "tersus-elaborate 2\nload package\nprotocols 0\n";
+    if !capturePrefix(req, 0, header) { return String::new(); };
+    at = header.bytes.len;
+
+    if !capturePrefix(req, at, "noPrelude ") { return String::new(); };
+    nl = captureLineEnd(req, at);
+    if nl < 0 || nl < at || nl >= n { return String::new(); };
+    noPreludeVal = captureSlice(req, at +| 10, nl);
+    noPrelude = noPreludeVal.same("true");
+    if !noPrelude && !noPreludeVal.same("false") { return String::new(); };
+    at = nl + 1;
+
+    if !capturePrefix(req, at, "reserving ") { return String::new(); };
+    nl = captureLineEnd(req, at);
+    if nl < 0 || nl < at || nl >= n { return String::new(); };
+    reservingVal = captureSlice(req, at +| 10, nl);
+    reserving = reservingVal.same("true");
+    if !reserving && !reservingVal.same("false") { return String::new(); };
+    at = nl + 1;
+
+    if !capturePrefix(req, at, "roots ") { return String::new(); };
+    nl = captureLineEnd(req, at);
+    if nl < 0 || nl < at || nl >= n { return String::new(); };
+    let rootNames: List<String> = [];
+    let rootPaths: List<String> = [];
+    if !parseQuotedPairLine(req, at +| 6, nl, &mut rootNames, &mut rootPaths) { return String::new(); };
+    at = nl + 1;
+
+    if !capturePrefix(req, at, "std ") { return String::new(); };
+    nl = captureLineEnd(req, at);
+    if nl < 0 || nl < at || nl >= n { return String::new(); };
+    stdTok = captureSlice(req, at +| 4, nl);
+    hasStdWire = stdTok.same("\"<std>\"");
+    if (!hasStdWire && !stdTok.same("none")) || hasStdWire != cap.hasStd { return String::new(); };
+    at = nl + 1;
+
+    if !capturePrefix(req, at, "entry ") { return String::new(); };
+    nl = captureLineEnd(req, at);
+    pathStart = at +| 6;
+    pathEnd = wireQuoteEnd(req, pathStart, nl);
+    if nl < 0 || pathEnd <= pathStart || nl < pathEnd || nl >= n { return String::new(); };
+    mode = captureSlice(req, pathEnd, nl);
+    fromSource = mode.same(" source");
+    if !fromSource && !mode.same(" file") { return String::new(); };
+    entryUnq = unquoteWireSlice(req, pathStart, pathEnd);
+    if !entryUnq.ok { return String::new(); };
+    entryPath = entryUnq.value;
+    at = nl + 1;
+
+    if !capturePrefix(req, at, "canonical ") { return String::new(); };
+    nl = captureLineEnd(req, at);
+    if nl < 0 || nl < at || nl >= n { return String::new(); };
+    let cKeys: List<String> = [];
+    let cVals: List<String> = [];
+    if !parseQuotedPairLine(req, at +| 10, nl, &mut cKeys, &mut cVals) { return String::new(); };
+    let canonMap: HashMap<String, String> = HashMap::withCapacity(size(&cKeys));
+    for ci in 0..size(&cKeys) {
+        if ci < size(&cVals) {
+            canonMap.insert(clone(get(&cKeys, ci)), clone(get(&cVals, ci)));
+        };
+    };
+    at = nl + 1;
+
+    if !capturePrefix(req, at, "dirs ") { return String::new(); };
+    nl = captureLineEnd(req, at);
+    dirCount = wireCount(req, at +| 5, nl);
+    if dirCount < 0 || nl < 0 || nl >= n { return String::new(); };
+    at = nl + 1;
+    let dirPaths: List<String> = List::withCapacity(dirCount);
+    let dirSpans: List<ReqSpan> = List::withCapacity(dirCount);
+    for di in 0..dirCount {
+        if !capturePrefix(req, at, "dir ") { return String::new(); };
+        dl = captureLineEnd(req, at);
+        dpStart = at +| 4;
+        dpEnd = wireQuoteEnd(req, dpStart, dl);
+        if dl < 0 || dpEnd <= dpStart || dl < dpEnd || dl >= n { return String::new(); };
+        dpUnq = unquoteWireSlice(req, dpStart, dpEnd);
+        if !dpUnq.ok { return String::new(); };
+        dirPaths.push(dpUnq.value);
+        dirSpans.push(ReqSpan { start: dpEnd, end: dl });
+        at = dl + 1;
+    };
+
+    if !capturePrefix(req, at, "files ") { return String::new(); };
+    nl = captureLineEnd(req, at);
+    fileCount = wireCount(req, at +| 6, nl);
+    if fileCount < 0 || nl < 0 || nl >= n { return String::new(); };
+    at = nl + 1;
+    let filePaths: List<String> = List::withCapacity(fileCount);
+    let fileSpans: List<ReqSpan> = List::withCapacity(fileCount);
+    let fileIdx: HashMap<String, Int> = HashMap::withCapacity(fileCount);
+    for fi in 0..fileCount {
+        if !capturePrefix(req, at, "file ") { return String::new(); };
+        fl = captureLineEnd(req, at);
+        fpStart = at +| 5;
+        fpEnd = wireQuoteEnd(req, fpStart, fl);
+        if fl < 0 || fpEnd <= fpStart || fpEnd >= fl || fl >= n || captureByte(req, fpEnd) != 32 { return String::new(); };
+        count = wireCount(req, fpEnd +| 1, fl);
+        if count < 0 || count >= n - fl - 1 { return String::new(); };
+        bodyStart = fl + 1;
+        bodyEnd = bodyStart + count;
+        if bodyEnd < 0 || bodyEnd >= n || captureByte(req, bodyEnd) != 10 { return String::new(); };
+        fpUnq = unquoteWireSlice(req, fpStart, fpEnd);
+        if !fpUnq.ok { return String::new(); };
+        fileIdx.insert(fpUnq.value.clone(), size(&filePaths));
+        filePaths.push(fpUnq.value);
+        fileSpans.push(ReqSpan { start: bodyStart, end: bodyEnd });
+        at = bodyEnd + 1;
+    };
+    if !capturePrefix(req, at, "sources 0\nbuiltins default\n") { return String::new(); };
+    if !fileIdx.contains(&entryPath) { return String::new(); };
+
+    entryIsPkg = false;
+    entryPkgRoot = String::new();
+    entryDir = dirName(&entryPath);
+    if !fromSource {
+        cur = entryDir.clone();
+        steps = 0;
+        going = true;
+        while going && steps < 64 [{ affirm steps >= 0; affirm steps <= 64; }] shrinks 64 - steps {
+            marker = joinPathStr(&cur, "package.tersus");
+            if fileIdx.contains(&marker) {
+                entryIsPkg = true;
+                entryPkgRoot = cur.clone();
+                going = false;
+            } else {
+                parent = dirName(&cur);
+                if parent = cur { going = false; } else { cur = parent; };
+            };
+            steps = steps + 1;
+        };
+        if going { return String::new(); };
+    };
+
+    let includedRoots: HashSet<String> = HashSet::new();
+    let scannedRoots: HashSet<String> = HashSet::new();
+    let worklist: List<String> = [];
+    let resolvedPkgs: HashMap<String, List<String>> = HashMap::new();
+    mountStr = virtualStdMount().toString();
+    stdKey = String::fromStr("std");
+    if cap.hasStd {
+        dStdInc = includeRootForCert(&mut includedRoots, &mut scannedRoots, &mut worklist, &mountStr);
+    };
+    if !noPrelude {
+        dStdEntry = resolveImportedPkgForCert(&stdKey, cap.hasStd, entryIsPkg, &entryPkgRoot, &rootNames, &rootPaths, &canonMap, &fileIdx, &mut includedRoots, &mut scannedRoots, &mut worklist, &mut resolvedPkgs);
+    };
+    if entryIsPkg {
+        dInc0 = includeRootForCert(&mut includedRoots, &mut scannedRoots, &mut worklist, &entryPkgRoot);
+        epName = baseName(&entryPkgRoot);
+        epCanon = canonPathLookup(&canonMap, &entryPkgRoot);
+        dAdd0 = addResolvedPkgRoot(&mut resolvedPkgs, &epName, &epCanon);
+    } else {
+        eIdx = fileIdx.lookupIndex(&entryPath);
+        if eIdx >= 0 {
+            eFi = *fileIdx.valueRefAt(eIdx);
+            if eFi >= 0 && eFi < size(&fileSpans) {
+                eSp = get(&fileSpans, eFi);
+                let soloPkgs: HashSet<String> = HashSet::new();
+                dSc0 = scanImportPackages(captureSlice(req, eSp.start, eSp.end), &mut soloPkgs);
+                emptyRoot = String::new();
+                for pi in 0..soloPkgs.size() {
+                    if pi < soloPkgs.size() {
+                        dRes0 = resolveImportedPkgForCert(soloPkgs.elementRef(pi), cap.hasStd, false, &emptyRoot, &rootNames, &rootPaths, &canonMap, &fileIdx, &mut includedRoots, &mut scannedRoots, &mut worklist, &mut resolvedPkgs);
+                    };
+                };
+            };
+        };
+    };
+
+    while size(&worklist) > 0 ~ {
+        wLen = size(&worklist);
+        if wLen > 0 {
+            rDir = clone(get(&worklist, wLen - 1));
+            dPop = worklist.pop();
+            rIsStdMount = rDir = mountStr;
+            rPref = if rDir.eqStr("/") { rDir.clone() } else { rDir.clone().concatStr("/") };
+            let foundPkgs: HashSet<String> = HashSet::new();
+            for fi in 0..size(&filePaths) {
+                if fi < size(&fileSpans) {
+                    fp = &get(filePaths, fi);
+                    if fp.startsWith(rPref.asStr()) {
+                        sp = get(&fileSpans, fi);
+                        dSc = scanImportPackages(captureSlice(req, sp.start, sp.end), &mut foundPkgs);
+                    };
+                };
+            };
+            if !rIsStdMount {
+                dStdPkg = resolveImportedPkgForCert(&stdKey, cap.hasStd, true, &rDir, &rootNames, &rootPaths, &canonMap, &fileIdx, &mut includedRoots, &mut scannedRoots, &mut worklist, &mut resolvedPkgs);
+            };
+            for pi in 0..foundPkgs.size() {
+                if pi < foundPkgs.size() {
+                    dRes = resolveImportedPkgForCert(foundPkgs.elementRef(pi), cap.hasStd, !rIsStdMount, &rDir, &rootNames, &rootPaths, &canonMap, &fileIdx, &mut includedRoots, &mut scannedRoots, &mut worklist, &mut resolvedPkgs);
+                };
+            };
+        };
+    };
+
+    h = sha256BufNew();
+    dH0 = h.chunk.pushStrView("validated-src-content-v2\n");
+    dH1 = h.chunk.pushStrView(if noPrelude { "np 1\n" } else { "np 0\n" });
+    dH2 = h.chunk.pushStrView(if reserving { "rs 1\n" } else { "rs 0\n" });
+    dH3 = h.chunk.pushStrView(if cap.hasStd { "st 1\n" } else { "st 0\n" });
+    dH4 = h.chunk.pushStrView(if fromSource { "fs 1\n" } else { "fs 0\n" });
+    entryCanon = canonPathLookup(&canonMap, &entryPath);
+    dH5 = h.chunk.pushStrView("entry ");
+    dH6 = hashPushLenPrefixed(&mut h, &entryCanon);
+
+    let pkgKeys: List<String> = List::withCapacity(resolvedPkgs.size());
+    for pi in 0..resolvedPkgs.size() {
+        if pi < resolvedPkgs.size() { pkgKeys.push((*resolvedPkgs.entryRef(pi)).key.clone()); };
+    };
+    pkgKeys = sortStrings(pkgKeys);
+    dPkC0 = h.chunk.pushStrView("pkgs ");
+    dPkC1 = pushIntDigits(&mut h.chunk, size(&pkgKeys));
+    dPkC2 = h.chunk.pushByte(toByte(10));
+    for pk in &pkgKeys {
+        pIdx = resolvedPkgs.lookupIndex(pk);
+        if pIdx >= 0 {
+            vals = sortStrings(clone(*resolvedPkgs.valueRefAt(pIdx)));
+            dP0 = h.chunk.pushStrView("pkg ");
+            dP1 = hashPushLenPrefixed(&mut h, pk);
+            dP2 = h.chunk.pushStrView("vals ");
+            dP3 = pushIntDigits(&mut h.chunk, size(&vals));
+            dP4 = h.chunk.pushByte(toByte(10));
+            for v in &vals {
+                dPv = hashPushLenPrefixed(&mut h, v);
+            };
+            dPf = sha256BufMaybeFlush(&mut h);
+        };
+    };
+
+    let keptDirs: List<Int> = [];
+    for di in 0..size(&dirPaths) {
+        if di < size(&dirSpans) {
+            dp = &get(dirPaths, di);
+            if pathUnderAnyRoot(dp, &includedRoots) || (!entryIsPkg && *dp = entryDir) {
+                keptDirs.push(di);
+            };
+        };
+    };
+    dDc0 = h.chunk.pushStrView("dirs ");
+    dDc1 = pushIntDigits(&mut h.chunk, size(&keptDirs));
+    dDc2 = h.chunk.pushByte(toByte(10));
+    for ki in 0..size(&keptDirs) {
+        di = get(&keptDirs, ki);
+        if di >= 0 && di < size(&dirPaths) && di < size(&dirSpans) {
+            dp = &get(dirPaths, di);
+            ds = get(&dirSpans, di);
+            dD0 = hashPushLenPrefixed(&mut h, dp);
+            dD1 = hashPushLenPrefixedStr(&mut h, captureSlice(req, ds.start, ds.end));
+            dDf = sha256BufMaybeFlush(&mut h);
+        };
+    };
+
+    let keptFiles: List<Int> = [];
+    for fi in 0..size(&filePaths) {
+        if fi < size(&fileSpans) {
+            fp = &get(filePaths, fi);
+            if pathUnderAnyRoot(fp, &includedRoots) || (!entryIsPkg && *fp = entryPath) {
+                keptFiles.push(fi);
+            };
+        };
+    };
+    dFc0 = h.chunk.pushStrView("files ");
+    dFc1 = pushIntDigits(&mut h.chunk, size(&keptFiles));
+    dFc2 = h.chunk.pushByte(toByte(10));
+    for ki in 0..size(&keptFiles) {
+        fi = get(&keptFiles, ki);
+        if fi >= 0 && fi < size(&filePaths) && fi < size(&fileSpans) {
+            fp = &get(filePaths, fi);
+            fs = get(&fileSpans, fi);
+            dF0 = hashPushLenPrefixed(&mut h, fp);
+            dF1 = hashPushLenPrefixedStr(&mut h, captureSlice(req, fs.start, fs.end));
+            dFf = sha256BufMaybeFlush(&mut h);
+        };
+    };
+
+    return sha256BufFinish(&mut h);
+};
+
+fn rewriteRequestStripProofs(req: String) -> String ~ {
+    oldPrefix = "tersus-elaborate 2\nload package\n";
+    rv = req.asStr();
+    n = rv.bytes.len;
+    oldLen = oldPrefix.bytes.len;
+    if n < oldLen || !rv.sub(0, oldLen).same(oldPrefix) { return req; };
+    newPrefix = "tersus-elaborate 2\nload package strip-proofs\n";
+    newLen = newPrefix.bytes.len;
+    tailLen = n -| oldLen;
+    cap = if newLen <= 1073741824 && tailLen >= 0 && tailLen <= 1073741824 { newLen +| tailLen } else { 0 };
+    if cap < 0 { cap = 0; };
+    out = String { bytes: List::withCapacity(cap) };
+    d0 = out.pushStrView(newPrefix);
+    d1 = out.pushStrView(rv.sub(oldLen, n));
+    return out;
 };
