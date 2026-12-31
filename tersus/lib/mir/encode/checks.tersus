@@ -98,13 +98,21 @@ import mir::pack::proofs { ghostValidationAt };
 // Structural pre-checks, function conversion discovery, indirect-call cycle
 // detection, and call-graph reachability matching SelfHostedMir.hs.
 
+// A staticRef vtable field a function initializes: its owned or noop drop_fn, or a (mutable) dynamic slot.
+enum VTableSlot {
+    None,
+    Drop { vtKey: String, fieldKey: String },
+    Noop { fieldKey: String },
+    Slot { isMut: Bool, slotKey: String, fieldKey: String }
+};
+impl Clone for VTableSlot { };
 struct FnConversion {
     pub isBoxed: Bool,
     pub name: String,
     pub mode: ClosureMode,
     pub captureType: List<Token>,
     pub targetType: List<Token>,
-    pub vtableField: String
+    pub vtableSlot: VTableSlot
 };
 impl Clone for FnConversion { };
 
@@ -268,6 +276,14 @@ fn dynMutCalleeReceiverType(allFns: &FnTable, cname: &String) -> Option<List<Tok
     if lt is Option::None { return Option::None; };
     ltVal = (lt as Option::Some).value;
     return Option::Some { value: unref(&ltVal) };
+};
+// An ordinary callback whose own signature is the field's type (`fn(Addr<Byte>) -> Int` taking the address by
+// value), as opposed to a dynamic slot whose callee takes the erased receiver as &Self.
+fn calleeHasExactFnType(allFns: &FnTable, cname: &String, fty: &List<Token>) -> Bool ~ {
+    fi = fnTableIndex(allFns, cname);
+    if fi < 0 || fi >= size(&allFns.items) { return false; };
+    want = fnTypeShapeKey(fty);
+    return size(&want.bytes) > 0 && functionShapeKey(&get(allFns.items, fi)) = want;
 };
 fn staticRefFieldType(table: &TypeTable, sname: &String, fname: &String) -> Option<List<Token>> ~ {
     di = table.decls.lookupIndex(sname);
@@ -516,8 +532,8 @@ fn collectStaticRefConversions(progInvs: &HashSet<String>, table: &TypeTable, al
                     return dynScanFail(String::fromStr("non-function field initialized with function in staticRef"));
                 };
                 cname = textAt(ts, valAt +| 1);
-                sBaseVt = baseNameOf(&sname);
-                vtFieldTag = String::new();
+                fieldKey = baseNameOf(&sname).concatStr(".").concat(&fname);
+                vtSlot = VTableSlot::None;
                 if fname.eqStr("drop_fn") && isDynDropFnType(&fty) {
                     dtOpt = dynDropCalleeElemType(allFns, &cname);
                     if dtOpt is Option::Some {
@@ -532,14 +548,14 @@ fn collectStaticRefConversions(progInvs: &HashSet<String>, table: &TypeTable, al
                             return dynScanFail(String::fromStr("mismatched drop_fn and dynSharedSlot receiver types inside intrinsic::staticRef"));
                         };
                         cur = StaticRefScan { ok: true, error: String::new(), hasDynRecv: cur.hasDynRecv, dynRecvTy: cur.dynRecvTy, hasDynDrop: true, dynDropTy: dt, sawNoopDrop: false, noopDropName: String::new(), noopDropMismatch: false };
-                        vtFieldTag = String::fromStr("DROP:").concat(&sname).concatStr("|").concat(&sBaseVt).concatStr(".").concat(&fname);
+                        vtSlot = VTableSlot::Drop { vtKey: clone(sname), fieldKey: fieldKey };
                     } else if isDynNoopDropFn(allFns, &cname) {
                         if cur.hasDynDrop {
                             return dynScanFail(String::fromStr("mixed noop and owned drop_fn inside intrinsic::staticRef"));
                         };
                         mismatchN = cur.noopDropMismatch || (cur.sawNoopDrop && cur.noopDropName != cname);
                         cur = StaticRefScan { ok: true, error: String::new(), hasDynRecv: cur.hasDynRecv, dynRecvTy: cur.dynRecvTy, hasDynDrop: false, dynDropTy: [], sawNoopDrop: true, noopDropName: clone(cname), noopDropMismatch: mismatchN };
-                        vtFieldTag = String::fromStr("NOOP:").concat(&sBaseVt).concatStr(".").concat(&fname);
+                        vtSlot = VTableSlot::Noop { fieldKey: fieldKey };
                     } else {
                         return dynScanFail(String::fromStr("invalid drop_fn inside intrinsic::staticRef"));
                     };
@@ -558,13 +574,14 @@ fn collectStaticRefConversions(progInvs: &HashSet<String>, table: &TypeTable, al
                             };
                             cur = StaticRefScan { ok: true, error: String::new(), hasDynRecv: true, dynRecvTy: rt, hasDynDrop: cur.hasDynDrop, dynDropTy: cur.dynDropTy, sawNoopDrop: cur.sawNoopDrop, noopDropName: cur.noopDropName, noopDropMismatch: cur.noopDropMismatch };
                         };
-                        pfxSl = if isMutFld { "MSLOT:" } else { "SLOT:" };
-                        vtFieldTag = String::fromStr(pfxSl).concat(&sname).concatStr(".").concat(&fname).concatStr("|").concat(&sBaseVt).concatStr(".").concat(&fname);
+                        vtSlot = VTableSlot::Slot { isMut: isMutFld, slotKey: clone(sname).concatStr(".").concat(&fname), fieldKey: fieldKey };
                     } else if isMutFld {
                         return dynScanFail(String::fromStr("mutable vtable slot requires a &mut Self callee inside intrinsic::staticRef"));
+                    } else if !calleeHasExactFnType(allFns, &cname, &fty) {
+                        return dynScanFail(String::fromStr("shared vtable slot requires a &Self callee inside intrinsic::staticRef"));
                     };
                 };
-                out.push(FnConversion { isBoxed: false, name: cname, mode: ClosureMode::Ref, captureType: [], targetType: fty, vtableField: vtFieldTag });
+                out.push(FnConversion { isBoxed: false, name: cname, mode: ClosureMode::Ref, captureType: [], targetType: fty, vtableSlot: vtSlot });
             } else {
                 cur = collectStaticRefConversions(progInvs, table, allFns, ts, valAt, out, cur);
                 if !cur.ok { return cur; };
@@ -1188,7 +1205,7 @@ fn fnConversions(progInvs: &HashSet<String>, table: &TypeTable, allFns: &FnTable
                                 if isDynSharedSlotFnType(&dtTy) && (dynCalleeReceiverType(allFns, &cname) is Option::Some || dynMutCalleeReceiverType(allFns, &cname) is Option::Some || dynDropCalleeElemType(allFns, &cname) is Option::Some) {
                                     return ConversionsResult { ok: false, error: String::fromStr("erased-receiver function conversion is only allowed inside intrinsic::staticRef in ").concat(&fnInfo.name), conversions: [] };
                                 };
-                                out.push(FnConversion { isBoxed: false, name: cname, mode: ClosureMode::Ref, captureType: [], targetType: dtTy, vtableField: String::new() });
+                                out.push(FnConversion { isBoxed: false, name: cname, mode: ClosureMode::Ref, captureType: [], targetType: dtTy, vtableSlot: VTableSlot::None });
                             } else {
                                 return ConversionsResult { ok: false, error: String::fromStr("a function pointer without a function type in ").concat(&fnInfo.name), conversions: [] };
                             };
@@ -1208,7 +1225,7 @@ fn fnConversions(progInvs: &HashSet<String>, table: &TypeTable, allFns: &FnTable
                             dtTy = (dt as Option::Some).value;
                             bl = boxedLoan(&dtTy);
                             if bl.found && !intListHas(&fnInfo.borrowed, src) && !intListHas(&fnInfo.mutBorrowed, src) {
-                                out.push(FnConversion { isBoxed: true, name: thunk, mode: bl.mode, captureType: stTy, targetType: bl.signature, vtableField: String::new() });
+                                out.push(FnConversion { isBoxed: true, name: thunk, mode: bl.mode, captureType: stTy, targetType: bl.signature, vtableSlot: VTableSlot::None });
                             } else {
                                 return ConversionsResult { ok: false, error: String::fromStr("an invalid boxed closure allocation in ").concat(&fnInfo.name), conversions: [] };
                             };
@@ -2863,26 +2880,15 @@ fn checkProgramDynSlotCalls(allFns: &FnTable, mainInfo: &FnInfo, fnNames: &List<
     let dynDropFields: HashSet<String> = HashSet::new();
     let dynSlotSigs: HashSet<String> = HashSet::new();
     for conv in conversions {
-        if !conv.isBoxed && size(&conv.vtableField.bytes) > 0 {
-            if size(&conv.vtableField.bytes) >= 5 && conv.vtableField.startsWith("DROP:") {
-                barAt = conv.vtableField.find(toByte(124), 5);
-                if barAt >= 5 && barAt < size(&conv.vtableField.bytes) - 1 {
-                    dynDropFields.insert(conv.vtableField.sub(barAt + 1, size(&conv.vtableField.bytes)).toString());
-                };
-            } else if size(&conv.vtableField.bytes) >= 5 && conv.vtableField.startsWith("NOOP:") {
-                dynDropFields.insert(conv.vtableField.sub(5, size(&conv.vtableField.bytes)).toString());
-            } else if size(&conv.vtableField.bytes) >= 6 && conv.vtableField.startsWith("MSLOT:") {
-                barAtM = conv.vtableField.find(toByte(124), 6);
-                if barAtM >= 6 && barAtM < size(&conv.vtableField.bytes) - 1 {
-                    dynMutSlotFields.insert(conv.vtableField.sub(barAtM + 1, size(&conv.vtableField.bytes)).toString());
-                };
-            } else if size(&conv.vtableField.bytes) >= 5 && conv.vtableField.startsWith("SLOT:") {
-                barAtS = conv.vtableField.find(toByte(124), 5);
-                if barAtS >= 5 && barAtS < size(&conv.vtableField.bytes) - 1 {
-                    dynSlotFields.insert(conv.vtableField.sub(barAtS + 1, size(&conv.vtableField.bytes)).toString());
-                };
-            } else {
-                dynSlotFields.insert(clone(conv.vtableField));
+        slot = &conv.vtableSlot;
+        if !conv.isBoxed && !((*slot) is VTableSlot::None) {
+            if (*slot) is VTableSlot::Drop {
+                dynDropFields.insert(clone(((*slot) as VTableSlot::Drop).fieldKey));
+            } else if (*slot) is VTableSlot::Noop {
+                dynDropFields.insert(clone(((*slot) as VTableSlot::Noop).fieldKey));
+            } else if (*slot) is VTableSlot::Slot {
+                sl = &((*slot) as VTableSlot::Slot);
+                if (*sl).isMut { dynMutSlotFields.insert(clone((*sl).fieldKey)); } else { dynSlotFields.insert(clone((*sl).fieldKey)); };
             };
         } else if !conv.isBoxed && isDynSharedSlotFnType(&conv.targetType) {
             if dynCalleeReceiverType(allFns, &conv.name) is Option::Some || dynMutCalleeReceiverType(allFns, &conv.name) is Option::Some || dynDropCalleeElemType(allFns, &conv.name) is Option::Some {
@@ -2929,21 +2935,13 @@ fn indirectCycleWithMainCore(withClones: Bool, withProofBy: Bool, arena: &List<A
     let dropTaken: HashMap<String, List<String>> = HashMap::new();
     let slotTaken: HashMap<String, List<String>> = HashMap::new();
     for conv in conversions {
-        if !conv.isBoxed && size(&conv.vtableField.bytes) >= 5 && conv.vtableField.startsWith("DROP:") {
-            barAt = conv.vtableField.find(toByte(124), 5);
-            if barAt > 5 && barAt < size(&conv.vtableField.bytes) {
-                vtKey = conv.vtableField.sub(5, barAt).toString();
-                dDt = pushStringMapEntry(&mut dropTaken, vtKey, clone(conv.name));
-            };
-        } else if !conv.isBoxed && ((size(&conv.vtableField.bytes) >= 5 && conv.vtableField.startsWith("SLOT:")) || (size(&conv.vtableField.bytes) >= 6 && conv.vtableField.startsWith("MSLOT:"))) {
-            pfxLenS = if size(&conv.vtableField.bytes) >= 6 && conv.vtableField.startsWith("MSLOT:") { 6 } else { 5 };
-            if pfxLenS <= size(&conv.vtableField.bytes) {
-                barAtS2 = conv.vtableField.find(toByte(124), pfxLenS);
-                if barAtS2 > pfxLenS && barAtS2 < size(&conv.vtableField.bytes) {
-                    slKey = conv.vtableField.sub(pfxLenS, barAtS2).toString();
-                    dSt = pushStringMapEntry(&mut slotTaken, slKey, clone(conv.name));
-                };
-            };
+        slot = &conv.vtableSlot;
+        if !conv.isBoxed && (*slot) is VTableSlot::Drop {
+            vtKey = clone(((*slot) as VTableSlot::Drop).vtKey);
+            dDt = pushStringMapEntry(&mut dropTaken, vtKey, clone(conv.name));
+        } else if !conv.isBoxed && (*slot) is VTableSlot::Slot {
+            slKey = clone(((*slot) as VTableSlot::Slot).slotKey);
+            dSt = pushStringMapEntry(&mut slotTaken, slKey, clone(conv.name));
             tskS = fnTypeShapeKey(&conv.targetType);
             if size(tskS.bytes) > 0 {
                 dAtS = pushStringMapEntry(&mut addrTaken, tskS, clone(conv.name));

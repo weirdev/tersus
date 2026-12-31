@@ -141,11 +141,22 @@ import mir::abi::layout {
     frameLayouts,
     layoutGraph
 };
-import mir::analysis::fninfo { isSliceCloneFn, noStorage, protocolStorageOf };
+import mir::analysis::fninfo {
+    FnTable,
+    buildFnTable,
+    emptyFnInfo,
+    emptyFnTable,
+    isSliceCloneFn,
+    noStorage,
+    ownSplitEnv,
+    protocolStorageOf
+};
 import mir::analysis::types {
     FieldSpec,
     TypeDeclInfo,
+    TypeTable,
     boxedLoanRef,
+    buildTypeTable,
     emptyTypeTable,
     holdsMutRef,
     holdsRefStored,
@@ -176,11 +187,21 @@ import mir::copies::worklist {
     buildVariantOwnersMap,
     copySources
 };
-import mir::encode::calls { fnValueSignature, mentionsParameter, permissionFree };
+import mir::encode::calls {
+    ProofHead,
+    fnValueSignature,
+    mentionsParameter,
+    permissionFree,
+    resolveProofHead
+};
+import mir::encode::checks { FnConversion, VTableSlot, collectStaticRefConversions, dynScanInit };
 import mir::encode::program { validAnnotation };
+import mir::encode::refstate { resolveAtomFn };
+import mir::encode::types { ProgramEnv, ProgramEnvAux, buildMonoByBase, emptyProofEnvSets };
 import mir::erase::erase { castLayoutAt, plainName };
 import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord, fullAt };
 import mir::full::read { noFull, noFunction };
+import mir::full::records { EnvEntry };
 import mir::full::tokens { textAt, tokenLine };
 import mir::mono::mono { MonoResult, monomorphize };
 import mir::mono::tokens { monoNamedName };
@@ -1855,6 +1876,156 @@ fn testPolyGhostRecheckByDef() -> String ~ {
     };
     return String::new();
 };
+fn proofHeadEnv(functions: FnTable, instanceTargets: HashMap<String, String>, monoNames: List<String>) -> ProgramEnv ~ {
+    noTypes = emptyTypeTable();
+    monoByBase = buildMonoByBase(&functions, &noTypes, &monoNames);
+    return ProgramEnv {
+        baseArena: [], functions: functions, functionNames: [], callGraph: HashMap::new(), rules: HashMap::new(), sharedData: [],
+        readers: HashSet::new(), inputReaders: HashSet::new(), mutRefParamFns: HashSet::new(), storage: noStorage(), table: emptyTypeTable(),
+        invariants: HashMap::new(), checkToImpl: HashMap::new(), instanceTargets: instanceTargets, proofSets: emptyProofEnvSets(),
+        aux: ProgramEnvAux { stubBlankets: HashMap::new(), genericStructParams: HashMap::new(), dropByOwner: HashMap::new(), monoByBase: monoByBase }
+    };
+};
+fn proofHeadTarget(head: &ProofHead) -> String ~ {
+    if (*head) is ProofHead::User { return clone(((*head) as ProofHead::User).target); };
+    if (*head) is ProofHead::Builtin { return String::fromStr("<builtin>"); };
+    return String::fromStr("<unresolved>");
+};
+// Every proof-term callee resolution (operands, narrowed heads, atoms, strict callee heads) follows one chain.
+fn testResolveProofHead() -> String ~ {
+    tableInfo = emptyFnInfo();
+    tableInfo.name = String::fromStr("tableFn");
+    let tableIndex: HashMap<String, Int> = HashMap::new();
+    tableIndex.insert(String::fromStr("tableFn"), 0);
+    let targets: HashMap<String, String> = HashMap::new();
+    targets.insert(String::fromStr("inst"), String::fromStr("boundTarget"));
+    targets.insert(String::fromStr("bareInst"), String::fromStr("bareTarget"));
+    penv = proofHeadEnv(FnTable { items: [tableInfo], index: tableIndex }, targets, [String::fromStr("genBase<Int>")]);
+    env = ownSplitEnv([
+        EnvEntry { name: String::fromStr("local"), value: mirRow("const fn \"localTarget\"") },
+        EnvEntry { name: String::fromStr("x"), value: mirRow("copy 3") },
+        EnvEntry { name: String::fromStr("boundTarget"), value: mirRow("const fn \"realTarget\"") },
+        EnvEntry { name: String::fromStr("m::helper"), value: mirRow("const fn \"m$helper\"") },
+        EnvEntry { name: String::fromStr("exact"), value: mirRow("const fn \"exactTarget\"") },
+        EnvEntry { name: String::fromStr("m::exact"), value: mirRow("const fn \"m$exact\"") },
+        EnvEntry { name: String::fromStr("k::tableFn"), value: mirRow("const fn \"k$tableFn\"") }
+    ]);
+    names = [
+        "local",
+        "x",
+        "inst",
+        "bareInst",
+        "tableFn",
+        "genBase",
+        "size",
+        "helper",
+        "m$helper",
+        "nothing",
+        "exact",
+    ];
+    heads = [
+        "localTarget",
+        "<unresolved>",
+        "realTarget",
+        "bareTarget",
+        "tableFn",
+        "genBase",
+        "<builtin>",
+        "m$helper",
+        "<unresolved>",
+        "<unresolved>",
+        "exactTarget",
+    ];
+    atoms = [
+        "localTarget",
+        "<none>",
+        "realTarget",
+        "bareTarget",
+        "tableFn",
+        "genBase",
+        "<none>",
+        "m$helper",
+        "<none>",
+        "<none>",
+        "exactTarget",
+    ];
+    for i in 0..size(&names) {
+        name = get(&names, i);
+        nameS = name.toString();
+        head = resolveProofHead(&penv, &env, &nameS);
+        got = proofHeadTarget(&head);
+        if !got.eqStr(get(&heads, i)) { return "resolveProofHead(".concat(name).concatStr(") = ").concat(&got); };
+        atom = resolveAtomFn(&penv, &env, &nameS);
+        atomTarget = if atom is Option::Some { (atom as Option::Some).value } else { String::fromStr("<none>") };
+        if !atomTarget.eqStr(get(&atoms, i)) { return "resolveAtomFn(".concat(name).concatStr(") = ").concat(&atomTarget); };
+    };
+    userSizeEnv = proofHeadEnv(emptyFnTable(), HashMap::new(), [String::fromStr("size<Int>")]);
+    sizeName = String::fromStr("size");
+    userSize = resolveProofHead(&userSizeEnv, &env, &sizeName);
+    userSizeTarget = proofHeadTarget(&userSize);
+    if !userSizeTarget.eqStr("size") { return "a specialized user size resolved as ".concatString(&userSizeTarget); };
+    return String::new();
+};
+fn vtableCallee<'a, 'b, 'c>(name: Str<'a>, borrows: Str<'b>, paramTy: Str<'c>) -> FullFunction ~ {
+    f = noFunction();
+    header = String::fromStr("function \"").concatStr(name).concatStr("\" params 1 1 returns some int sizeparams 0 typeparams 0 ").concatStr(borrows);
+    f.header = mirRow(header.asStr());
+    f.spec = mirRow("spec requires 0 ensures 1 termination none writes 0 mutparams 0 from 0");
+    paramLocal = String::fromStr("local 1 user some \"s\" ").concatStr(paramTy);
+    f.locals = [
+        FullRecord { name: String::new(), defId: 0 - 1, tokens: mirRow("local 0 return none int") },
+        FullRecord { name: String::fromStr("s"), defId: 0 - 1, tokens: mirRow(paramLocal.asStr()) }
+    ];
+    f.blocks = [FullBlock { id: 0, lines: [mirRow("return")] }];
+    return f;
+};
+fn vtableSlotOf<'a, 'b>(table: &TypeTable, fns: &FnTable, field: Str<'a>, callee: Str<'b>) -> (Bool, String, List<FnConversion>) ~ {
+    constant = String::fromStr("data \"VT\" 1 \"").concatStr(field).concatStr("\" fn \"").concatStr(callee).concatStr("\"");
+    let invs: HashSet<String> = HashSet::new();
+    let out: List<FnConversion> = [];
+    constTokens = mirRow(constant.asStr());
+    scan = collectStaticRefConversions(&invs, table, fns, &constTokens, 0, &mut out, dynScanInit());
+    return (scan.ok, scan.error, out);
+};
+// staticRef vtable fields are typed slots; a callback whose own signature is the field's type is an ordinary
+// function value, and any other shared slot callee that does not take &Self is refused.
+fn testVTableSlots() -> String ~ {
+    prog = noFull();
+    prog.types = [FullRecord { name: String::fromStr("VT"), defId: 0 - 1, tokens: mirRow("struct \"VT\" 2 \"slot_get\" fn 1 addr byte int \"slot_mut_set\" fn 1 addr byte int") }];
+    prog.functions = [
+        vtableCallee("sharedGet", "borrowed 1 1", "int"),
+        vtableCallee("mutSet", "borrowed 1 1 mutborrowed 1 1", "int"),
+        vtableCallee("byValue", "borrowed 0", "int"),
+        vtableCallee("exactCallback", "borrowed 0", "addr byte")
+    ];
+    table = buildTypeTable(&prog);
+    fns = buildFnTable(&prog.functions);
+    (sharedOk, sharedErr, sharedOut) = vtableSlotOf(&table, &fns, "slot_get", "sharedGet");
+    if !sharedOk || size(&sharedOut) != 1 { return "shared vtable slot refused: ".concatString(&sharedErr); };
+    sharedConv = &get(sharedOut, 0);
+    sharedSlot = &(*sharedConv).vtableSlot;
+    if !((*sharedSlot) is VTableSlot::Slot) { return String::fromStr("shared vtable slot is not a typed slot"); };
+    ss = &((*sharedSlot) as VTableSlot::Slot);
+    if (*ss).isMut || !(*ss).slotKey.eqStr("VT.slot_get") || !(*ss).fieldKey.eqStr("VT.slot_get") {
+        return String::fromStr("shared vtable slot keys changed");
+    };
+    (mutOk, mutErr, mutOut) = vtableSlotOf(&table, &fns, "slot_mut_set", "mutSet");
+    if !mutOk || size(&mutOut) != 1 { return "mutable vtable slot refused: ".concatString(&mutErr); };
+    mutConv = &get(mutOut, 0);
+    mutSlot = &(*mutConv).vtableSlot;
+    if !((*mutSlot) is VTableSlot::Slot) || !((*mutSlot) as VTableSlot::Slot).isMut {
+        return String::fromStr("mutable vtable slot is not a typed mutable slot");
+    };
+    (plainOk, plainErr, plainOut) = vtableSlotOf(&table, &fns, "slot_get", "byValue");
+    if plainOk || !plainErr.contains("shared vtable slot requires a &Self callee") {
+        return "shared vtable slot accepted a callee without &Self: ".concatString(&plainErr);
+    };
+    (exactOk, exactErr, exactOut) = vtableSlotOf(&table, &fns, "slot_get", "exactCallback");
+    if !exactOk || size(&exactOut) != 1 { return "exact-signature fn(Addr<Byte>) -> Int callback refused: ".concatString(&exactErr); };
+    exactConv = &get(exactOut, 0);
+    if !((*exactConv).vtableSlot is VTableSlot::None) { return String::fromStr("exact-signature callback recorded as a vtable slot"); };
+    return String::new();
+};
 fn testPhase18c(f0: &Worker, e0: &Worker, stdRoot: &String, workBase: &String) -> String ~ {
     baseDef = emptyDefEntry();
 
@@ -2795,6 +2966,12 @@ fn testAll() -> Int ~ {
 
     polyGhostErr = testPolyGhostRecheckByDef();
     if size(&polyGhostErr.bytes) > 0 { return fail(&polyGhostErr); };
+
+    proofHeadErr = testResolveProofHead();
+    if size(&proofHeadErr.bytes) > 0 { return fail(&proofHeadErr); };
+
+    vtableErr = testVTableSlots();
+    if size(&vtableErr.bytes) > 0 { return fail(&vtableErr); };
 
     repo = findRepo();
     stdRoot = joinPath(&repo, String::fromStr("lib/std"));
