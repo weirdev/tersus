@@ -44,6 +44,7 @@ import mir::moves::base {
     decimalBefore,
     placeKey,
     placeListHas,
+    nubPlaces,
     LinearPartKind,
     containsPlaceCompat,
     sortPlaces,
@@ -99,6 +100,7 @@ import mir::moves::domain {
     placesOf,
     mayPlacesOf,
     readPlace,
+    readPlaces,
     ancestorsOrSelf,
     descendsFrom,
     loansOfState,
@@ -298,11 +300,36 @@ fn forwardedOutside(fnInfo: &FnInfo, args: &List<List<Token>>, l: Int, q: &Place
     };
     return false;
 };
-fn appendErrs(a: List<String>, b: &List<String>) -> List<String> ~ {
-    for e in b { a.push(clone(e)); };
+fn appendErrs(a: List<String>, b: &List<String>) -> List<String>
+    [{}]
+    [{
+        affirm size(return) = size(a) + size(b);
+        affirm size(a) > 0 => size(return) > 0;
+        affirm size(b) > 0 => size(return) > 0;
+    }]
+{
+    n0 = size(&a);
+    nb = size(b);
+    for i in 0..nb [{ affirm nb = size(b); affirm size(a) = n0 + i; }] {
+        a.push(clone(get(b, i)));
+    };
     return a;
 };
-fn take1Err(es: &List<String>) -> List<String> ~ {
+fn pushErrs(errs: &mut List<String>, xs: &List<String>) -> Int writes(errs)
+    [{}]
+    [{ affirm size(*errs) = old(size(*errs)) + size(xs); affirm size(*errs) >= old(size(*errs)); }]
+{
+    n0 = size(&(*errs));
+    n = size(xs);
+    for i in 0..n [{ affirm n = size(xs); affirm size(*errs) = n0 + i; }] {
+        (*errs).push(clone(get(xs, i)));
+    };
+    return 0;
+};
+fn take1Err(es: &List<String>) -> List<String>
+    [{}]
+    [{ affirm size(es) = 0 => size(return) = 0; affirm size(es) > 0 => size(return) = 1; }]
+{
     if size(es) > 0 { return [clone(get(es, 0))]; };
     return [];
 };
@@ -595,10 +622,10 @@ fn pushUniqueExtraLoan(extras: &mut HashMap<Int, List<Place>>, k: Int, dp: Place
     };
     return 0;
 };
-// Transfer live shared loans from moved ghost-permission operands onto `dest` so
+// Transfer live shared loans from moved ghost-permission operands onto `destPlaces` so
 // pure ghost steps (Block::unshare, ghost structs, ghost fns) never drop a live
 // borrow: any subsequent freeing op (Addr::free / Addr::dropValue) still sees the loan.
-fn transferGhostPermLoans(
+fn transferGhostPermLoansToPlaces(
     mp: &MoveProgram,
     cache: &MoveCache,
     fnInfo: &FnInfo,
@@ -606,8 +633,9 @@ fn transferGhostPermLoans(
     stBefore: &MoveState,
     out: &mut MoveState,
     movedLocals: &List<Int>,
-    dest: Int
+    destPlaces: &List<Place>
 ) -> Int ~ {
+    if size(destPlaces) = 0 { return 0; };
     hasAny = false;
     for ml in movedLocals {
         mlTy = localTypeRefOr(fnInfo, ml, &mp.intTy);
@@ -618,18 +646,33 @@ fn transferGhostPermLoans(
     for ml in movedLocals {
         mlTy = localTypeRefOr(fnInfo, ml, &mp.intTy);
         if isGhostPermType(mp, mlTy) {
-            mPlaces = placesOf(stBefore, ml);
+            mPlaces = mayPlacesOf(stBefore, ml);
             for q in &mPlaces {
                 for row in &lrows {
-                    if HashSet::contains(liveNow, &row.refLocal) && !row.mutable && row.refLocal != ml && row.refLocal != dest && overlaps(q, &row.place) {
-                        dp = Place { root: dest, steps: [] };
-                        d0 = pushUniqueExtraLoan(&mut (*out).extraLoans, row.refLocal, dp);
+                    if HashSet::contains(liveNow, &row.refLocal) && !row.mutable && row.refLocal != ml && overlaps(q, &row.place) {
+                        for dp in destPlaces {
+                            if row.refLocal != dp.root {
+                                d0 = pushUniqueExtraLoan(&mut (*out).extraLoans, row.refLocal, clone(dp));
+                            };
+                        };
                     };
                 };
             };
         };
     };
     return 0;
+};
+fn transferGhostPermLoans(
+    mp: &MoveProgram,
+    cache: &MoveCache,
+    fnInfo: &FnInfo,
+    liveNow: &HashSet<Int>,
+    stBefore: &MoveState,
+    out: &mut MoveState,
+    movedLocals: &List<Int>,
+    dest: Int
+) -> Int ~ {
+    return transferGhostPermLoansToPlaces(mp, cache, fnInfo, liveNow, stBefore, &mut *out, movedLocals, [Place { root: dest, steps: [] }]);
 };
 fn accessTakeState(
     mp: &MoveProgram,
@@ -640,7 +683,7 @@ fn accessTakeState(
     l: Int,
     steps: &List<Step>,
     places: &List<Place>
-) -> Int ~ {
+) -> Int writes(st) ~ {
     lWidened = size(&(*st).widenedLocals) > 0 && intListContains(&(*st).widenedLocals, l);
     movedPlaces = [];
     usedPlaces = [];
@@ -700,7 +743,10 @@ fn accessStep(
     st: &mut MoveState,
     errs: &mut List<String>,
     item: &AccessItem
-) -> Int ~ {
+) -> Int writes(st, errs)
+    [{}]
+    [{ affirm size(*errs) >= old(size(*errs)); }] ~
+{
     l = item.local;
     steps = &item.steps;
     taking = item.consume && !isCopyLocal(mp, cache, fnInfo, cx, l);
@@ -711,27 +757,29 @@ fn accessStep(
         places.push(Place { root: bp.root, steps: concatSteps(&bp.steps, steps) });
     };
 
-    if collectErrs {
-        useErrs = accessUseErrors(fnInfo, pos, &*st, l, &places, checkFwd, fwdArgs);
-        for ue in &useErrs { (*errs).push(clone(ue)); };
+    if !collectErrs {
+        dAt0 = accessTakeState(mp, fnInfo, cx, pos, st, l, steps, &places);
+        return 0;
     };
+
+    useErrs = accessUseErrors(fnInfo, pos, &*st, l, &places, checkFwd, fwdArgs);
+    dUse = pushErrs(errs, &useErrs);
     if !taking { return 0; };
 
-    if collectErrs {
-        moveErrs = accessMoveErrors(mp, fnInfo, cx, pos, &*st, l, steps, &places);
-        for me in &moveErrs { (*errs).push(clone(me)); };
-        if size(&moveErrs) = 0 && sharedHeld(mp, cache, fnInfo, cx, &*st, l) {
-            (*errs).push(sharedPathError(fnInfo, pos, l, String::fromStr("given on")));
-        };
-        loanErrs = accessLoanErrors(mp, cache, fnInfo, liveNow, pos, &*st, l, &places, checkFwd, fwdArgs, allowGhostTransfer);
-        for le in &loanErrs { (*errs).push(clone(le)); };
-        rawDist = [];
-        for q in &places {
-            rawDist = appendErrs(rawDist, viewsDisturbed(mp, cache, fnInfo, cx, liveNow, pos, &*st, [l], String::fromStr("is moved"), q));
-        };
-        for rd in take1Err(&rawDist) { (*errs).push(clone(rd)); };
+    moveErrs = accessMoveErrors(mp, fnInfo, cx, pos, &*st, l, steps, &places);
+    if size(&moveErrs) = 0 && sharedHeld(mp, cache, fnInfo, cx, &*st, l) {
+        moveErrs.push(sharedPathError(fnInfo, pos, l, String::fromStr("given on")));
     };
-    dAt = accessTakeState(mp, fnInfo, cx, pos, &mut *st, l, steps, &places);
+    dMove = pushErrs(errs, &moveErrs);
+    loanErrs = accessLoanErrors(mp, cache, fnInfo, liveNow, pos, &*st, l, &places, checkFwd, fwdArgs, allowGhostTransfer);
+    dLoan = pushErrs(errs, &loanErrs);
+    rawDist = [];
+    for q in &places {
+        rawDist = appendErrs(rawDist, viewsDisturbed(mp, cache, fnInfo, cx, liveNow, pos, &*st, [l], String::fromStr("is moved"), q));
+    };
+    dist1 = take1Err(&rawDist);
+    dDist = pushErrs(errs, &dist1);
+    dAt = accessTakeState(mp, fnInfo, cx, pos, st, l, steps, &places);
     return 0;
 };
 fn lentAndMoved(
@@ -815,9 +863,12 @@ fn placeReads(
         hasThrough = thIdx >= 0;
         if !isReferenceLocal(fnInfo, l) || hasThrough {
             qs = [];
-            for bp in placesOf(st, l) {
-                qs.push(readPlace(fnInfo, st, Place { root: bp.root, steps: concatSteps(&bp.steps, &req.steps) }));
+            for bp in mayPlacesOf(st, l) {
+                for rp in readPlaces(fnInfo, st, Place { root: bp.root, steps: concatSteps(&bp.steps, &req.steps) }) {
+                    qs.push(clone(rp));
+                };
             };
+            qs = nubPlaces(&qs);
             for q in &qs {
                 for row in &lrows {
                     if row.mutable && !intListContains(except, row.refLocal) && HashSet::contains(liveNow, &row.refLocal) && overlaps(q, &row.place) && (req.whole || size(&row.place.steps) <= size(&q.steps)) {
@@ -1933,7 +1984,7 @@ fn addKeepWork(keep: &mut HashSet<Int>, work: &mut List<Int>, id: Int) -> Int ~ 
     };
     return 0;
 };
-fn pruneIntPlaceListMap(m: &mut HashMap<Int, List<Place>>, keep: &HashSet<Int>) -> Int ~ {
+fn pruneIntPlaceListMap(m: &mut HashMap<Int, List<Place>>, keep: &HashSet<Int>) -> Int writes(m) ~ {
     if m.size() = 0 { return 0; };
     ks = m.keys();
     for ki in 0..size(&ks) {
@@ -1942,7 +1993,7 @@ fn pruneIntPlaceListMap(m: &mut HashMap<Int, List<Place>>, keep: &HashSet<Int>) 
     };
     return 0;
 };
-fn pruneIntIntListMap(m: &mut HashMap<Int, List<Int>>, keep: &HashSet<Int>) -> Int ~ {
+fn pruneIntIntListMap(m: &mut HashMap<Int, List<Int>>, keep: &HashSet<Int>) -> Int writes(m) ~ {
     if m.size() = 0 { return 0; };
     ks = m.keys();
     for ki in 0..size(&ks) {
@@ -1951,7 +2002,7 @@ fn pruneIntIntListMap(m: &mut HashMap<Int, List<Int>>, keep: &HashSet<Int>) -> I
     };
     return 0;
 };
-fn pruneIntStringMap(m: &mut HashMap<Int, String>, keep: &HashSet<Int>) -> Int ~ {
+fn pruneIntStringMap(m: &mut HashMap<Int, String>, keep: &HashSet<Int>) -> Int writes(m) ~ {
     if m.size() = 0 { return 0; };
     ks = m.keys();
     for ki in 0..size(&ks) {
@@ -1960,7 +2011,7 @@ fn pruneIntStringMap(m: &mut HashMap<Int, String>, keep: &HashSet<Int>) -> Int ~
     };
     return 0;
 };
-fn pruneIntLoanMap(m: &mut HashMap<Int, Loan>, keep: &HashSet<Int>) -> Int ~ {
+fn pruneIntLoanMap(m: &mut HashMap<Int, Loan>, keep: &HashSet<Int>) -> Int writes(m) ~ {
     if m.size() = 0 { return 0; };
     ks = m.keys();
     for ki in 0..size(&ks) {
@@ -1969,13 +2020,72 @@ fn pruneIntLoanMap(m: &mut HashMap<Int, Loan>, keep: &HashSet<Int>) -> Int ~ {
     };
     return 0;
 };
-fn pruneIntPlaceMap(m: &mut HashMap<Int, Place>, keep: &HashSet<Int>) -> Int ~ {
+fn pruneIntPlaceMap(m: &mut HashMap<Int, Place>, keep: &HashSet<Int>) -> Int writes(m) ~ {
     if m.size() = 0 { return 0; };
     ks = m.keys();
     for ki in 0..size(&ks) {
         k = get(&ks, ki);
         if !keep.contains(&k) { m.remove(&k); };
     };
+    return 0;
+};
+fn pruneMovedMap(m: &mut HashMap<String, MovedEntry>, keep: &HashSet<Int>) -> Int writes(m) ~ {
+    if (*m).size() = 0 { return 0; };
+    mks = (*m).keys();
+    for mi in 0..size(&mks) {
+        mk = &get(mks, mi);
+        midx = (*m).lookupIndex(mk);
+        if midx >= 0 && !keep.contains(&(*(*m).valueRefAt(midx)).place.root) {
+            (*m).remove(mk);
+        };
+    };
+    return 0;
+};
+fn pruneFieldLoansMap(m: &mut HashMap<String, FieldLoanEntry>, keep: &HashSet<Int>, flKs: &List<String>) -> Int writes(m) ~ {
+    if (*m).size() = 0 { return 0; };
+    for fi in 0..size(flKs) {
+        fk = get(flKs, fi);
+        fidx = (*m).lookupIndex(fk);
+        if fidx >= 0 && !keep.contains(&(*(*m).valueRefAt(fidx)).local) {
+            (*m).remove(fk);
+        };
+    };
+    return 0;
+};
+fn pruneSharedSet(s: &mut HashSet<Int>, keep: &HashSet<Int>) -> Int writes(s) ~ {
+    if (*s).size() = 0 { return 0; };
+    shItems = (*s).elements();
+    for si in 0..size(&shItems) {
+        sv = get(&shItems, si);
+        if !keep.contains(&sv) { (*s).remove(&sv); };
+    };
+    return 0;
+};
+fn pruneIsVarTestsList(xs: &mut List<IsVarTestEntry>, keep: &HashSet<Int>) -> Int writes(xs) ~ {
+    if size(xs) = 0 { return 0; };
+    keptIv = [];
+    for iv in &*xs {
+        if keep.contains(&iv.cond) && keep.contains(&iv.place.root) { keptIv.push(clone(iv)); };
+    };
+    *xs = keptIv;
+    return 0;
+};
+fn pruneRuledOutList(xs: &mut List<RuledOutEntry>, keep: &HashSet<Int>) -> Int writes(xs) ~ {
+    if size(xs) = 0 { return 0; };
+    keptRo = [];
+    for ro in &*xs {
+        if keep.contains(&ro.place.root) { keptRo.push(clone(ro)); };
+    };
+    *xs = keptRo;
+    return 0;
+};
+fn pruneWidenedList(xs: &mut List<Int>, keep: &HashSet<Int>) -> Int writes(xs) ~ {
+    if size(xs) = 0 { return 0; };
+    keptW = [];
+    for wl in &*xs {
+        if keep.contains(&wl) { keptW.push(wl); };
+    };
+    *xs = keptW;
     return 0;
 };
 fn isPruneParam(params: &List<Int>, k: Int) -> Bool ~ {
@@ -1984,7 +2094,69 @@ fn isPruneParam(params: &List<Int>, k: Int) -> Bool ~ {
     };
     return false;
 };
-fn pruneDeadMoveState(st: &mut MoveState, liveOut: &HashSet<Int>, params: &List<Int>) -> Int ~ {
+fn pruneDeadMoveStateMapsA(st: &mut MoveState, keep: &HashSet<Int>) -> Int writes(st)
+    [{}]
+    [{
+        affirm (*st).held === old((*st).held);
+        affirm (*st).mayLiveDrop === old((*st).mayLiveDrop);
+    }] ~
+{
+    dp1 = pruneIntPlaceListMap(&mut (*st).views, keep);
+    dp2 = pruneIntPlaceListMap(&mut (*st).may, keep);
+    dp3 = pruneIntLoanMap(&mut (*st).loans, keep);
+    dp4 = pruneIntPlaceListMap(&mut (*st).extraLoans, keep);
+    dp5 = pruneIntStringMap(&mut (*st).consts, keep);
+    dp6 = pruneIntStringMap(&mut (*st).fnAlias, keep);
+    return 0;
+};
+fn pruneDeadMoveStateMapsB(st: &mut MoveState, keep: &HashSet<Int>) -> Int writes(st)
+    [{}]
+    [{
+        affirm (*st).held === old((*st).held);
+        affirm (*st).mayLiveDrop === old((*st).mayLiveDrop);
+    }] ~
+{
+    dp7 = pruneIntIntListMap(&mut (*st).parents, keep);
+    dp8 = pruneIntIntListMap(&mut (*st).through, keep);
+    dp9 = pruneIntIntListMap(&mut (*st).reborrowedThrough, keep);
+    dp9b = pruneIntIntListMap(&mut (*st).directBorrows, keep);
+    dp10 = pruneIntPlaceMap(&mut (*st).exact, keep);
+    dp11 = pruneMovedMap(&mut (*st).moved, keep);
+    return 0;
+};
+fn pruneDeadMoveStateMapsC(st: &mut MoveState, keep: &HashSet<Int>, flKs: &List<String>) -> Int writes(st)
+    [{}]
+    [{
+        affirm (*st).held === old((*st).held);
+        affirm (*st).mayLiveDrop === old((*st).mayLiveDrop);
+    }] ~
+{
+    dp12 = pruneFieldLoansMap(&mut (*st).fieldLoans, keep, flKs);
+    dp13 = pruneSharedSet(&mut (*st).shared, keep);
+    dp14 = pruneIsVarTestsList(&mut (*st).isVarTests, keep);
+    dp15 = pruneRuledOutList(&mut (*st).ruledOut, keep);
+    dp16 = pruneWidenedList(&mut (*st).widenedLocals, keep);
+    return 0;
+};
+fn pruneDeadMoveStateApply(st: &mut MoveState, keep: &HashSet<Int>, flKs: &List<String>) -> Int writes(st)
+    [{}]
+    [{
+        affirm (*st).held === old((*st).held);
+        affirm (*st).mayLiveDrop === old((*st).mayLiveDrop);
+    }] ~
+{
+    da = pruneDeadMoveStateMapsA(st, keep);
+    db = pruneDeadMoveStateMapsB(st, keep);
+    dc = pruneDeadMoveStateMapsC(st, keep, flKs);
+    return 0;
+};
+fn pruneDeadMoveState(st: &mut MoveState, liveOut: &HashSet<Int>, params: &List<Int>) -> Int writes(st)
+    [{}]
+    [{
+        affirm (*st).held === old((*st).held);
+        affirm (*st).mayLiveDrop === old((*st).mayLiveDrop);
+    }] ~
+{
     tot = (*st).moved.size() +| (*st).views.size() +| (*st).may.size() +| (*st).loans.size() +| (*st).extraLoans.size()
         +| (*st).consts.size() +| (*st).fnAlias.size() +| (*st).parents.size() +| (*st).through.size()
         +| (*st).reborrowedThrough.size() +| (*st).directBorrows.size() +| (*st).exact.size();
@@ -2107,66 +2279,7 @@ fn pruneDeadMoveState(st: &mut MoveState, liveOut: &HashSet<Int>, params: &List<
         };
     };
 
-    dp1 = pruneIntPlaceListMap(&mut (*st).views, &keep);
-    dp2 = pruneIntPlaceListMap(&mut (*st).may, &keep);
-    dp3 = pruneIntLoanMap(&mut (*st).loans, &keep);
-    dp4 = pruneIntPlaceListMap(&mut (*st).extraLoans, &keep);
-    dp5 = pruneIntStringMap(&mut (*st).consts, &keep);
-    dp6 = pruneIntStringMap(&mut (*st).fnAlias, &keep);
-    dp7 = pruneIntIntListMap(&mut (*st).parents, &keep);
-    dp8 = pruneIntIntListMap(&mut (*st).through, &keep);
-    dp9 = pruneIntIntListMap(&mut (*st).reborrowedThrough, &keep);
-    dp9b = pruneIntIntListMap(&mut (*st).directBorrows, &keep);
-    dp10 = pruneIntPlaceMap(&mut (*st).exact, &keep);
-
-    if (*st).moved.size() > 0 {
-        mks = (*st).moved.keys();
-        for mi in 0..size(&mks) {
-            mk = &get(mks, mi);
-            midx = (*st).moved.lookupIndex(mk);
-            if midx >= 0 && !keep.contains(&(*(*st).moved.valueRefAt(midx)).place.root) {
-                (*st).moved.remove(mk);
-            };
-        };
-    };
-    if (*st).fieldLoans.size() > 0 {
-        for fi in 0..size(&flKs) {
-            fk = &get(flKs, fi);
-            fidx = (*st).fieldLoans.lookupIndex(fk);
-            if fidx >= 0 && !keep.contains(&(*(*st).fieldLoans.valueRefAt(fidx)).local) {
-                (*st).fieldLoans.remove(fk);
-            };
-        };
-    };
-    if (*st).shared.size() > 0 {
-        shItems = (*st).shared.elements();
-        for si in 0..size(&shItems) {
-            sv = get(&shItems, si);
-            if !keep.contains(&sv) { (*st).shared.remove(&sv); };
-        };
-    };
-    if size(&(*st).isVarTests) > 0 {
-        keptIv = [];
-        for iv in &(*st).isVarTests {
-            if keep.contains(&iv.cond) && keep.contains(&iv.place.root) { keptIv.push(clone(iv)); };
-        };
-        (*st).isVarTests = keptIv;
-    };
-    if size(&(*st).ruledOut) > 0 {
-        keptRo = [];
-        for ro in &(*st).ruledOut {
-            if keep.contains(&ro.place.root) { keptRo.push(clone(ro)); };
-        };
-        (*st).ruledOut = keptRo;
-    };
-    if size(&(*st).widenedLocals) > 0 {
-        keptW = [];
-        for wl in &(*st).widenedLocals {
-            if keep.contains(&wl) { keptW.push(wl); };
-        };
-        (*st).widenedLocals = keptW;
-    };
-    return 0;
+    return pruneDeadMoveStateApply(st, &keep, &flKs);
 };
 fn setMoveStateAt(known: &mut HashMap<Int, MoveState>, ki: Int, st: MoveState) -> Int writes(known) ~ {
     if ki >= 0 && ki < (*known).size() {

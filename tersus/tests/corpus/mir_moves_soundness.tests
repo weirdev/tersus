@@ -1,0 +1,270 @@
+# M2 mir::moves soundness regression tests
+CASE mir_moves_soundness / multi-view borrow rejects mutable borrow of second view target
+KIND check-fail
+EXPECT 89
+p.right is borrowed by r, so it cannot be borrowed for updating while that borrow is live
+SOURCE 311
+struct Pair { pub left: List<Int>, pub right: List<Int> };
+
+fn triggerMultiView(cond: Bool) -> Int ~ {
+    p = Pair { left: [1, 2], right: [3, 4] };
+    v = p.left;
+    if cond {
+        v = p.right;
+    };
+    r = &v;
+    p.right.push(99);
+    return size(r) + size(&p.left);
+};
+
+return triggerMultiView(true);
+END
+CASE mir_moves_soundness / multi-view borrow rejects aliasing &mut ref to second view target
+KIND check-fail
+EXPECT 89
+p.right is borrowed by r, so it cannot be borrowed for updating while that borrow is live
+SOURCE 424
+struct Pair { pub left: List<Int>, pub right: List<Int> };
+
+fn triggerMutAlias(cond: Bool) -> Int ~ {
+    p = Pair { left: [1, 2], right: [3, 4] };
+    v = p.left;
+    if cond {
+        v = p.right;
+    };
+    r = &v;
+    // v is dead; r borrows p.right when cond = true, yet MirMoves only put p.left in loans[r]!
+    q = &mut p.right;
+    (*q).push(99);
+    return size(r) + size(&p.left);
+};
+
+return triggerMutAlias(true);
+END
+CASE mir_moves_soundness / use move fast path transfers live shared loan on ghost Block permission
+KIND check-fail
+EXPECT 68
+p2 is borrowed by r, so it cannot be moved while that borrow is live
+SOURCE 269
+fn triggerBlockUaf() -> Int ~ {
+    (a, ghost p) = Addr::alloc(1);
+    ghost p = Addr::write(a, 0, 42, p);
+    r = Addr::getRef(a, 0, p);
+    ghost p2 = p;
+    (v, ghost p3) = Addr::take(a, 0, p2);
+    d = Addr::free(a, p3);
+    return *r;
+};
+
+return triggerBlockUaf();
+END
+CASE mir_moves_soundness / ghost callee &mut param transfers live shared loan on moved ghost Block permission
+KIND check-fail
+EXPECT 68
+p2 is borrowed by r, so it cannot be moved while that borrow is live
+SOURCE 526
+ghost fn swapBlock(dst: &mut Block<Int>, src: Block<Int>) -> Block<Int> writes(dst) {
+    return mem::replace(dst, src);
+};
+
+fn triggerGhostCallUaf() -> Int ~ {
+    (a1, ghost p1) = Addr::alloc(1);
+    ghost p1 = Addr::write(a1, 0, 42, p1);
+    (a2, ghost p2) = Addr::alloc(1);
+    r = Addr::getRef(a1, 0, p1);
+    ghost old2 = swapBlock(&mut p2, p1);
+    (v, ghost p1done) = Addr::take(a1, 0, p2);
+    d1 = Addr::free(a1, p1done);
+    res = *r;
+    d2 = Addr::free(a2, old2);
+    return res;
+};
+
+return triggerGhostCallUaf();
+END
+CASE mir_moves_soundness / carried &mut in tuple remains mutable after source ref reassignment
+KIND check-fail
+EXPECT 70
+x is borrowed by h, so it cannot be borrowed while that borrow is live
+SOURCE 402
+fn triggerCarriedAlias2() -> Int ~ {
+    x = 10;
+    y = 20;
+    r1 = &mut x;
+    h = (r1, 0);
+    // Reassign r1 -> st.loans[r1] becomes y!
+    r1 = &mut y;
+    *r1 = 21;
+    // h STILL holds &mut x and is LIVE through line 12!
+    // Creating s = &x (and reading *s!) while h holds &mut x MUST BE REJECTED!
+    s = &x;
+    a = *s;
+    *(h.0) = 99;
+    return a + x;
+};
+
+return triggerCarriedAlias2();
+END
+CASE mir_moves_soundness / shared borrow of holder blocks mutation through carried &mut scalar field
+KIND check-fail
+EXPECT 95
+x is borrowed by s, so it cannot be changed through another reference while that borrow is live
+SOURCE 301
+struct Holder<'a> { pub r: &'a mut Int };
+
+fn triggerViaMut() -> Int ~ {
+    x = 10;
+    h = Holder { r: &mut x };
+    s = &h;
+    // s is a LIVE shared borrow of h (and transitively of x)!
+    // Can we mutate *(h.r) while s is live?
+    *(h.r) = 99;
+    return *((*s).r);
+};
+
+return triggerViaMut();
+END
+CASE mir_moves_soundness / shared borrow of holder blocks mutation through carried &mut heap list field
+KIND check-fail
+EXPECT 96
+xs is borrowed by s, so it cannot be changed through another reference while that borrow is live
+SOURCE 351
+struct Holder<'a> { pub r: &'a mut List<Int> };
+
+fn triggerViaMutList2() -> Int ~ {
+    xs = [1, 2];
+    h = Holder { r: &mut xs };
+    s = &h;
+    // s is a LIVE shared borrow of h!
+    // Writing *(h.r) = [99, 100, 101] drops the old List<Int> while s borrows h!
+    *(h.r) = [99, 100, 101];
+    return size((*s).r);
+};
+
+return triggerViaMutList2();
+END
+CASE mir_moves_soundness / branch join upgrades shared loan to mutable monotonically
+KIND check-fail
+EXPECT 70
+x is borrowed by r, so it cannot be borrowed while that borrow is live
+SOURCE 201
+fn testJoinMut(cond: Bool) -> Int {
+    x = 1;
+    y = 2;
+    r = &x;
+    if cond {
+        r = &y;
+    } else {
+        r = &mut x;
+    };
+    s = &x;
+    return *r + *s;
+};
+return testJoinMut(false);
+END
+CASE mir_moves_soundness / RefCell borrowMut + RefMut getMut sub-field mutation remains allowed
+KIND run-eq
+EXPECT 3
+11
+
+SOURCE 397
+import std::cell { RefCell };
+
+struct Inner { pub units: List<Int> };
+
+fn bump(sc: &RefCell<Inner>, idx: Int) -> Int {
+    g = sc.borrowMut();
+    s = g.getMut();
+    if idx < 0 || idx >= size(&(*s).units) { return 0; };
+    u = &get((*s).units, idx);
+    v = *u;
+    (*s).units.set(idx, v +| 1);
+    return get((*s).units, idx);
+};
+c = RefCell::new(Inner { units: [10, 20] });
+return bump(&c, 0);
+END
+CASE mir_moves_soundness / loop consuming Box::unbox alongside owned branch remains allowed
+KIND run-eq
+EXPECT 2
+0
+
+SOURCE 1066
+enum Type {
+    TInt,
+    TArray { elem: Box<Type> },
+    TNamed { name: String }
+};
+impl Clone for Type { };
+struct TyRes { pub ok: Bool, pub ty: Type };
+impl Clone for TyRes { };
+
+fn boxInnerOf(ty: &Type) -> TyRes {
+    return TyRes { ok: false, ty: Type::TInt };
+};
+
+fn testPlaceTy(n: Int, tyIn: Type) -> TyRes {
+    if n < 0 { return TyRes { ok: false, ty: Type::TInt }; };
+    ty = tyIn;
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
+        if ty is Type::TArray {
+            ty = Box::unbox((ty as Type::TArray).elem);
+        } else if ty is Type::TNamed {
+            bt = boxInnerOf(&ty);
+            if bt.ok && bt.ty is Type::TArray {
+                ty = Box::unbox((bt.ty as Type::TArray).elem);
+            } else {
+                le = boxInnerOf(&ty);
+                if le.ok { ty = le.ty; } else { return TyRes { ok: false, ty: Type::TInt }; };
+            };
+        };
+        i = i + 1;
+    };
+    return TyRes { ok: true, ty: ty };
+};
+r = testPlaceTy(2, Type::TNamed { name: String::fromStr("x") }); return 0;
+END
+CASE mir_moves_soundness / ghost callee carrying &mut Block inside struct transfers live shared loan
+KIND check-fail
+EXPECT 68
+p2 is borrowed by r, so it cannot be moved while that borrow is live
+SOURCE 608
+struct PermWrap<'a> { pub slot: &'a mut Block<Int> };
+
+ghost fn swapViaWrap<'a>(w: PermWrap<'a>, src: Block<Int>) -> Block<Int> {
+    return mem::replace(w.slot, src);
+};
+
+fn triggerSwapViaWrap() -> Int ~ {
+    (a1, ghost p1) = Addr::alloc(1);
+    ghost p1 = Addr::write(a1, 0, 42, p1);
+    (a2, ghost p2) = Addr::alloc(1);
+    r = Addr::getRef(a1, 0, p1);
+    ghost w = PermWrap { slot: &mut p2 };
+    ghost old2 = swapViaWrap(w, p1);
+    (v, ghost p1done) = Addr::take(a1, 0, p2);
+    d1 = Addr::free(a1, p1done);
+    res = *r;
+    d2 = Addr::free(a2, old2);
+    return res;
+};
+return triggerSwapViaWrap();
+END
+CASE mir_moves_soundness / mutating borrowed field directly while &mut holder borrow is live is rejected
+KIND check-fail
+EXPECT 72
+b.xs is borrowed by q, so it cannot be changed while that borrow is live
+SOURCE 285
+struct Boxed { pub xs: List<Int> };
+struct Holder<'a> { pub r: &'a mut List<Int> };
+
+fn triggerViaMutBypass() -> Int {
+    b = Boxed { xs: [1, 2, 3] };
+    h = Holder { r: &mut b.xs };
+    q = &mut h;
+    b.xs = [99, 100, 101];
+    return size((*q).r);
+};
+return triggerViaMutBypass();
+END

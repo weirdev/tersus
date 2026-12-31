@@ -259,6 +259,61 @@ return x;
 
     compare('early-drop-trivial', temporary % (b'', b'return 0;', b''), b'B3\n', check_ir=drop_moved)
 
+    assignref_probe = b'''struct Probe { n: Int };
+impl Drop for Probe { fn drop(self: Self) -> Int { return 0; }; };
+@noinline
+fn overwriteProbe(out: &mut Probe, n: Int) -> Int [{}] [{ affirm return = n; affirm (*out).n = n; }] {
+    *out = Probe { n: n };
+    return (*out).n;
+};
+p = Probe { n: 1 };
+v = overwriteProbe(&mut p, 42);
+return v + p.n;
+'''
+    def no_extra_probe_drop(optimized, plain):
+        def count_drops(ir):
+            header = next(line for line in ir.splitlines() if line.startswith(b'define ') and b'overwriteProbe' in line)
+            body = ir.split(header + b'\n', 1)[1].split(b'\n}', 1)[0]
+            return body.count(b'call void @"drop.Probe"(')
+        assert count_drops(optimized) <= count_drops(plain) and count_drops(optimized) <= 1, (
+            f'earlydrop inserted duplicate drop in overwriteProbe: opt={count_drops(optimized)} plain={count_drops(plain)}'
+        )
+    compare('early-drop-assignref', assignref_probe, b'84\n', check_ir=no_extra_probe_drop)
+
+    arith_regression = b'''@noinline
+fn incGuard(x: Int) -> Int [{ affirm x >= -100; affirm x <= 100; }] [{}] {
+    i = x;
+    i = i + 1;
+    if i <= 10 {
+        if i > 9 { return 1; };
+    };
+    return 0;
+};
+@noinline
+fn staleCmp(x: Int, y: Int) -> Int {
+    c = x < 10;
+    x = y;
+    if c {
+        if x < 10 { return 1; };
+        return 2;
+    };
+    return 0;
+};
+@noinline
+fn checkNeg(x: Int) -> Int {
+    if x < 0 { return 1; };
+    return 0;
+};
+a = incGuard(9);
+b = staleCmp(3, 20);
+c = checkNeg(5);
+pair = (checkNeg, 0);
+f = pair.0;
+d = f(0 - 3);
+return a *| 1000 +| b *| 100 +| c *| 10 +| d;
+'''
+    compare('arith-soundness-regressions', arith_regression, b'1201\n')
+
     literal = b'''struct Wrapped { items: List<Int> };
 %s
 w = Wrapped { items: [10, 20, 30] };

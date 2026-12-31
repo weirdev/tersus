@@ -1,6 +1,7 @@
 import std::bitset::bitset { BitSet };
 
-import data::codec::codec { Type };
+import data::codec::codec { GenericArg, Type };
+import data::intrinsics::intrinsics { MirIntrinsic };
 
 import mir::opt::common {
     OptIndex,
@@ -18,8 +19,24 @@ import mir::ownership::common {
     sortBlocks
 };
 import mir::reader::reader {
-    Program, Function, LocalDecl, MirBlock, Statement, Terminator,
-    Operand, Constant, Rvalue, TypeDecl, declIndex, dropOf, swapRefRoot
+    Program,
+    Function,
+    LocalDecl,
+    MirBlock,
+    Statement,
+    Terminator,
+    Operand,
+    Constant,
+    Rvalue,
+    RefStep,
+    StorageRole,
+    TypeDecl,
+    declIndex,
+    declSequenceLayoutElem,
+    declSingleAddrLayoutElem,
+    declStorageRoleOf,
+    dropOf,
+    swapRefRoot
 };
 import mir::support::cfg {
     boolAt,
@@ -40,38 +57,470 @@ import mir::support::cfg {
 import mir::support::support { declaredName };
 
 // Move Drop of pure-memory unnamed temporaries (types whose transitive Drop impls are
-// solely std List/Box storage) to right after their last use in their defining block
+// solely elidable/pure storage) to right after their last use in their defining block
 // (or at the start of a Call continuation block when last-used as a lent Call arg).
 // This eliminates O(N^2) return-path drop cascades and makes short-lived drop flags dead.
 
+ghost struct EligibleModel {
+    pub bits: List<Int>
+} invariant
+    [{
+        affirm forall j in 0..size(bits): get(bits, j) >= 0;
+        affirm forall j in 0..size(bits): get(bits, j) <= 1;
+    }];
+
+ghost fn snapEligModel(e: &EligibleSet) -> List<Int>
+    [{}]
+    [{
+        affirm return === e.model.bits;
+        affirm size(return) = size(e.model.bits);
+        affirm forall k in 0..size(e.model.bits): get(return, k) = get(e.model.bits, k);
+    }]
+{
+    return clone(e.model.bits);
+};
+
+ghost fn snapEligBits(xs: &List<Int>) -> List<Int>
+    [{}]
+    [{
+        affirm return === *xs;
+        affirm size(return) = size(*xs);
+        affirm forall k in 0..size(*xs): get(return, k) = get(*xs, k);
+    }]
+{
+    return clone(*xs);
+};
+
+impl EligibleModel {
+    ghost fn zeros(n: Int) -> Self
+        [{ affirm n >= 0; affirm n <= 281474976710656; }]
+        [{ affirm size(return.bits) = n; affirm forall k in 0..n: get(return.bits, k) = 0; }]
+    {
+        xs = [];
+        i = 0;
+        while i < n
+            [{
+                affirm i >= 0;
+                affirm i <= n;
+                affirm size(xs) = i;
+                affirm forall k in 0..i: get(xs, k) = 0;
+            }]
+            shrinks n - i
+        {
+            xs.push(0);
+            i = i + 1;
+        };
+        return Self { bits: xs };
+    };
+
+    ghost fn setAt(self: Self, idx: Int, v: Int) -> Self
+        [{ affirm v >= 0; affirm v <= 1; }]
+        [{
+            affirm size(return.bits) = size(self.bits);
+            affirm idx >= 0 && idx < size(self.bits) => get(return.bits, idx) = v;
+            affirm forall k where k >= 0, k < size(self.bits), k != idx:
+                get(return.bits, k) = get(self.bits, k);
+        }]
+    {
+        EligibleModel { bits: xs } = self;
+        if idx >= 0 && idx < size(&xs) {
+            xs.set(idx, v);
+        };
+        return Self { bits: xs };
+    };
+};
+
+struct EligibleSet {
+    pub set: BitSet,
+    pub ghost model: EligibleModel
+};
+
 struct TempInfo {
     pub eligible: BitSet,
+    pub ghost eligModel: EligibleModel,
     pub defBlock: List<Int>,
     pub defStmt: List<Int>,
     pub lastStmt: List<Int>,
     pub usedInTerm: BitSet,
 };
-fn isRefOrHolder(p: &Program, ix: &OptIndex, ty: &Type) -> Bool ~ {
-    if ty is Type::TAddr { return true; };
-    return referenceTypeFast(p, &ix.own, ty);
+
+fn typeMayHoldRefOrAddr(p: &Program, ix: &OptIndex, ty: &Type, allowOwnedStorage: Bool, budget: &mut Int) -> Bool writes(budget)
+    [{ affirm *budget >= 0; }]
+    [{ affirm *budget >= 0; affirm *budget <= old(*budget); }]
+~ {
+    b0 = *budget;
+    if b0 <= 0 { return true; };
+    remaining = b0 - 1;
+    *budget = remaining;
+    if ty is Type::TInt || ty is Type::TByte || ty is Type::TBool || ty is Type::TWord || ty is Type::TFloat {
+        return false;
+    };
+    if ty is Type::TAddr || ty is Type::TBlock || ty is Type::TRef || ty is Type::TMutRef
+        || ty is Type::TParam || ty is Type::TVar || ty is Type::TBoxedClosure {
+        return true;
+    };
+    if ty is Type::TArray {
+        return typeMayHoldRefOrAddr(p, ix, Box::unbox((ty as Type::TArray).elem), allowOwnedStorage, budget);
+    };
+    if ty is Type::TUninit {
+        return typeMayHoldRefOrAddr(p, ix, Box::unbox((ty as Type::TUninit).inner), allowOwnedStorage, budget);
+    };
+    if ty is Type::TTuple {
+        for t in &(ty as Type::TTuple).elems [{ affirm *budget >= 0; affirm *budget <= b0; }] {
+            if typeMayHoldRefOrAddr(p, ix, t, allowOwnedStorage, budget) { return true; };
+        };
+        return false;
+    };
+    if referenceTypeFast(p, &ix.own, ty) { return true; };
+    if !(ty is Type::TNamed) && !(ty is Type::TVariant) { return true; };
+    n = declaredName(&p.types, ty);
+    if !n.ok { return true; };
+    di = declIndex(p, &n.text);
+    if di < 0 || di >= size(&p.types) { return true; };
+    d = &get(p.types, di);
+    if allowOwnedStorage && (*d) is TypeDecl::DStruct {
+        role = declStorageRoleOf(&p.defs, *d);
+        if role = StorageRole::Sequence || role = StorageRole::Box {
+            if !(ty is Type::TNamed) { return true; };
+            elemP = if role = StorageRole::Sequence {
+                declSequenceLayoutElem(*d)
+            } else {
+                declSingleAddrLayoutElem(*d)
+            };
+            if elemP.out is Option::None { return true; };
+            elemTy = (elemP.out as Option::Some).value;
+            if typeMayHoldRefOrAddr(p, ix, &elemTy, allowOwnedStorage, budget) { return true; };
+            for a in &(ty as Type::TNamed).args
+                [{ affirm *budget >= 0; affirm *budget <= b0; }]
+            {
+                if a is GenericArg::TypeArg {
+                    ta = a as GenericArg::TypeArg;
+                    if typeMayHoldRefOrAddr(p, ix, &ta.ty, allowOwnedStorage, budget) {
+                        return true;
+                    };
+                };
+            };
+            return false;
+        };
+    };
+    if (*d) is TypeDecl::DStruct {
+        for field in &((*d) as TypeDecl::DStruct).fields
+            [{ affirm *budget >= 0; affirm *budget <= b0; }]
+        {
+            if typeMayHoldRefOrAddr(p, ix, &field.ty, allowOwnedStorage, budget) { return true; };
+        };
+        return false;
+    };
+    for v in &((*d) as TypeDecl::DEnum).variants [{ affirm *budget >= 0; affirm *budget <= b0; }] {
+        for field in &v.fields [{ affirm *budget >= 0; affirm *budget <= b0; }] {
+            if typeMayHoldRefOrAddr(p, ix, &field.ty, allowOwnedStorage, budget) { return true; };
+        };
+    };
+    return false;
 };
-fn clearSwapRefs(blocks: &List<MirBlock>, span: Int, eligible: &mut BitSet) -> Int ~ {
-    for b in blocks {
-        for st in &b.stmts {
-            sr = swapRefRoot(st);
-            if sr >= 0 && sr < span { (*eligible).remove(sr); };
+
+fn isRefOrHolder(p: &Program, ix: &OptIndex, ty: &Type) -> Bool ~ {
+    budget = 64;
+    return typeMayHoldRefOrAddr(p, ix, ty, true, &mut budget);
+};
+
+fn destMayHoldRefOrAddr(p: &Program, ix: &OptIndex, f: &Function, lpos: &List<Int>, destLocal: Int) -> Bool ~ {
+    dp = intAtDef(lpos, destLocal, 0 - 1);
+    if dp < 0 || dp >= size(&f.locals) { return true; };
+    budget = 64;
+    ld = &get(f.locals, dp);
+    return typeMayHoldRefOrAddr(p, ix, &(*ld).ty, false, &mut budget);
+};
+
+fn disqualifyLocal(eligible: &mut EligibleSet, l: Int) -> Int writes(eligible)
+    [{}]
+    [{
+        affirm size((*eligible).model.bits) = old(size((*eligible).model.bits));
+        affirm l >= 0 && l < size((*eligible).model.bits) => get((*eligible).model.bits, l) = 0;
+        affirm forall k where k >= 0, k < size((*eligible).model.bits), get((*eligible).model.bits, k) = 1:
+            old(get((*eligible).model.bits, k)) = 1;
+        affirm forall k where k >= 0, k < size((*eligible).model.bits), old(get((*eligible).model.bits, k)) = 0:
+            get((*eligible).model.bits, k) = 0;
+    }]
+{
+    if l >= 0 {
+        prev = mem::replace(eligible, EligibleSet { set: BitSet::new(), model: EligibleModel::zeros(0) });
+        EligibleSet { set: s, model: m0 } = prev;
+        d = s.remove(l);
+        ghost m1 = m0.setAt(l, 0);
+        *eligible = EligibleSet { set: s, model: m1 };
+    };
+    return 0;
+};
+
+fn disqualifyOperand(eligible: &mut EligibleSet, o: &Operand) -> Int writes(eligible)
+    [{}]
+    [{
+        affirm size((*eligible).model.bits) = old(size((*eligible).model.bits));
+        affirm forall k where k >= 0, k < size((*eligible).model.bits), get((*eligible).model.bits, k) = 1:
+            old(get((*eligible).model.bits, k)) = 1;
+        affirm forall k where k >= 0, k < size((*eligible).model.bits), old(get((*eligible).model.bits, k)) = 0:
+            get((*eligible).model.bits, k) = 0;
+    }]
+{
+    l = operandLocal(o);
+    return disqualifyLocal(eligible, l);
+};
+
+fn disqualifyMoveOperand(eligible: &mut EligibleSet, o: &Operand) -> Int writes(eligible)
+    [{}]
+    [{
+        affirm size((*eligible).model.bits) = old(size((*eligible).model.bits));
+        affirm forall k where k >= 0, k < size((*eligible).model.bits), get((*eligible).model.bits, k) = 1:
+            old(get((*eligible).model.bits, k)) = 1;
+        affirm forall k where k >= 0, k < size((*eligible).model.bits), old(get((*eligible).model.bits, k)) = 0:
+            get((*eligible).model.bits, k) = 0;
+    }]
+{
+    if o is Operand::Move {
+        return disqualifyLocal(eligible, (o as Operand::Move).local);
+    };
+    return 0;
+};
+
+fn disqualifySteps(eligible: &mut EligibleSet, steps: &List<RefStep>) -> Int writes(eligible)
+    [{}]
+    [{
+        affirm size((*eligible).model.bits) = old(size((*eligible).model.bits));
+        affirm forall k where k >= 0, k < size((*eligible).model.bits), get((*eligible).model.bits, k) = 1:
+            old(get((*eligible).model.bits, k)) = 1;
+        affirm forall k where k >= 0, k < size((*eligible).model.bits), old(get((*eligible).model.bits, k)) = 0:
+            get((*eligible).model.bits, k) = 0;
+    }]
+{
+    ghost origBits = snapEligModel(eligible);
+    for i in 0..size(steps)
+        [{
+            affirm size((*eligible).model.bits) = size(origBits);
+            affirm forall k where k >= 0, k < size(origBits), get((*eligible).model.bits, k) = 1:
+                get(origBits, k) = 1;
+            affirm forall k where k >= 0, k < size(origBits), get(origBits, k) = 0:
+                get((*eligible).model.bits, k) = 0;
+        }]
+    {
+        s = get(steps, i);
+        if s is RefStep::Index {
+            si = s as RefStep::Index;
+            d = disqualifyMoveOperand(eligible, &si.o);
         };
     };
     return 0;
 };
-fn dropCanMoveEarlier(p: &Program, ix: &OptIndex, ty: &Type, budget: &mut Int) -> Bool ~ {
-    if *budget <= 0 { return false; };
-    remaining = *budget - 1;
+
+fn listOpReadOnlyScalar(op: &MirIntrinsic) -> Bool {
+    match op {
+        MirIntrinsic::Length
+        | MirIntrinsic::First
+        | MirIntrinsic::Last
+        | MirIntrinsic::Get
+        | MirIntrinsic::AddrGet
+        | MirIntrinsic::UninitGet
+        | MirIntrinsic::ToByte
+        | MirIntrinsic::FromByte
+        | MirIntrinsic::NarrowI8
+        | MirIntrinsic::NarrowI16
+        | MirIntrinsic::NarrowI32
+        | MirIntrinsic::NarrowU16
+        | MirIntrinsic::NarrowU32
+        | MirIntrinsic::IntCast
+        | MirIntrinsic::IntBitCast
+        | MirIntrinsic::BitAnd
+        | MirIntrinsic::BitOr
+        | MirIntrinsic::BitXor
+        | MirIntrinsic::BitNot
+        | MirIntrinsic::Shl
+        | MirIntrinsic::Shr
+        | MirIntrinsic::Lshr
+        | MirIntrinsic::WrapAdd
+        | MirIntrinsic::WrapSub
+        | MirIntrinsic::WrapMul
+        | MirIntrinsic::WrapNeg
+        | MirIntrinsic::SatAdd
+        | MirIntrinsic::SatSub
+        | MirIntrinsic::SatMul
+        | MirIntrinsic::SlotSize
+        | MirIntrinsic::SlotAlign => { return true; },
+        _ => { return false; },
+    };
+};
+
+fn disqualifyRvalue(
+    p: &Program,
+    ix: &OptIndex,
+    f: &Function,
+    lpos: &List<Int>,
+    destLocal: Int,
+    isAssignRef: Bool,
+    rv: &Rvalue,
+    eligible: &mut EligibleSet
+) -> Int writes(eligible)
+    [{}]
+    [{
+        affirm size((*eligible).model.bits) = old(size((*eligible).model.bits));
+        affirm forall k where k >= 0, k < size((*eligible).model.bits), get((*eligible).model.bits, k) = 1:
+            old(get((*eligible).model.bits, k)) = 1;
+        affirm forall k where k >= 0, k < size((*eligible).model.bits), old(get((*eligible).model.bits, k)) = 0:
+            get((*eligible).model.bits, k) = 0;
+    }]
+~ {
+    ghost origBits = snapEligModel(eligible);
+    match rv {
+        Rvalue::Borrow { root, steps, mutable: _ } => {
+            d0 = disqualifyLocal(eligible, root);
+            return disqualifySteps(eligible, steps);
+        },
+        Rvalue::TakeField { local, defId: _, name: _, field: _ } => {
+            return disqualifyLocal(eligible, local);
+        },
+        Rvalue::TakeTupleIndex { local, index: _ } => {
+            return disqualifyLocal(eligible, local);
+        },
+        Rvalue::Use { o } => {
+            return disqualifyOperand(eligible, o);
+        },
+        Rvalue::Copy { o } => {
+            return disqualifyOperand(eligible, o);
+        },
+        Rvalue::PackClosure { env, defId: _, thunk: _ } => {
+            return disqualifyOperand(eligible, env);
+        },
+        Rvalue::MakeData { defId: _, name: _, fields: _, values } => {
+            for vi in 0..size(values)
+                [{
+                    affirm size((*eligible).model.bits) = size(origBits);
+                    affirm forall k where k >= 0, k < size(origBits), get((*eligible).model.bits, k) = 1:
+                        get(origBits, k) = 1;
+                    affirm forall k where k >= 0, k < size(origBits), get(origBits, k) = 0:
+                        get((*eligible).model.bits, k) = 0;
+                }]
+            {
+                d = disqualifyOperand(eligible, get(values, vi));
+            };
+            return 0;
+        },
+        Rvalue::MakeTuple { values } => {
+            for vi in 0..size(values)
+                [{
+                    affirm size((*eligible).model.bits) = size(origBits);
+                    affirm forall k where k >= 0, k < size(origBits), get((*eligible).model.bits, k) = 1:
+                        get(origBits, k) = 1;
+                    affirm forall k where k >= 0, k < size(origBits), get(origBits, k) = 0:
+                        get((*eligible).model.bits, k) = 0;
+                }]
+            {
+                d = disqualifyOperand(eligible, get(values, vi));
+            };
+            return 0;
+        },
+        Rvalue::ReadField { o, defId: _, name: _, field: _ } => {
+            if isAssignRef || destMayHoldRefOrAddr(p, ix, f, lpos, destLocal) {
+                return disqualifyOperand(eligible, o);
+            };
+            return disqualifyMoveOperand(eligible, o);
+        },
+        Rvalue::TupleIndex { o, index: _ } => {
+            if isAssignRef || destMayHoldRefOrAddr(p, ix, f, lpos, destLocal) {
+                return disqualifyOperand(eligible, o);
+            };
+            return disqualifyMoveOperand(eligible, o);
+        },
+        Rvalue::AsVariant { o, defId: _, name: _ } => {
+            if isAssignRef || destMayHoldRefOrAddr(p, ix, f, lpos, destLocal) {
+                return disqualifyOperand(eligible, o);
+            };
+            return disqualifyMoveOperand(eligible, o);
+        },
+        Rvalue::Deref { o } => {
+            if isAssignRef || destMayHoldRefOrAddr(p, ix, f, lpos, destLocal) {
+                return disqualifyOperand(eligible, o);
+            };
+            return disqualifyMoveOperand(eligible, o);
+        },
+        Rvalue::ListOp { op, args } => {
+            aliasRisk = isAssignRef || !listOpReadOnlyScalar(op) || destMayHoldRefOrAddr(p, ix, f, lpos, destLocal);
+            for ai in 0..size(args)
+                [{
+                    affirm size((*eligible).model.bits) = size(origBits);
+                    affirm forall k where k >= 0, k < size(origBits), get((*eligible).model.bits, k) = 1:
+                        get(origBits, k) = 1;
+                    affirm forall k where k >= 0, k < size(origBits), get(origBits, k) = 0:
+                        get((*eligible).model.bits, k) = 0;
+                }]
+            {
+                if aliasRisk {
+                    d = disqualifyOperand(eligible, get(args, ai));
+                } else {
+                    d = disqualifyMoveOperand(eligible, get(args, ai));
+                };
+            };
+            return 0;
+        },
+        Rvalue::BinaryOp { op: _, a, b } => {
+            d0 = disqualifyMoveOperand(eligible, a);
+            return disqualifyMoveOperand(eligible, b);
+        },
+        Rvalue::IsVariant { o, defId: _, name: _ } => {
+            return disqualifyMoveOperand(eligible, o);
+        },
+    };
+};
+
+fn clearSwapRefs(blocks: &List<MirBlock>, span: Int, eligible: &mut EligibleSet) -> Int writes(eligible)
+    [{}]
+    [{
+        affirm size((*eligible).model.bits) = old(size((*eligible).model.bits));
+        affirm forall k where k >= 0, k < size((*eligible).model.bits), get((*eligible).model.bits, k) = 1:
+            old(get((*eligible).model.bits, k)) = 1;
+        affirm forall k where k >= 0, k < size((*eligible).model.bits), old(get((*eligible).model.bits, k)) = 0:
+            get((*eligible).model.bits, k) = 0;
+    }]
+~ {
+    ghost origBits = snapEligModel(eligible);
+    for bi in 0..size(blocks)
+        [{
+            affirm size((*eligible).model.bits) = size(origBits);
+            affirm forall k where k >= 0, k < size(origBits), get((*eligible).model.bits, k) = 1:
+                get(origBits, k) = 1;
+            affirm forall k where k >= 0, k < size(origBits), get(origBits, k) = 0:
+                get((*eligible).model.bits, k) = 0;
+        }]
+    {
+        b = get(blocks, bi);
+        for si in 0..size(&b.stmts)
+            [{
+                affirm size((*eligible).model.bits) = size(origBits);
+                affirm forall k where k >= 0, k < size(origBits), get((*eligible).model.bits, k) = 1:
+                    get(origBits, k) = 1;
+                affirm forall k where k >= 0, k < size(origBits), get(origBits, k) = 0:
+                    get((*eligible).model.bits, k) = 0;
+            }]
+        {
+            sr = swapRefRoot(get(&b.stmts, si));
+            if sr >= 0 && sr < span { d = disqualifyLocal(eligible, sr); };
+        };
+    };
+    return 0;
+};
+
+fn dropCanMoveEarlier(p: &Program, ix: &OptIndex, ty: &Type, budget: &mut Int) -> Bool writes(budget)
+    [{ affirm *budget >= 0; }]
+    [{ affirm *budget >= 0; affirm *budget <= old(*budget); }]
+~ {
+    b0 = *budget;
+    if b0 <= 0 { return false; };
+    remaining = b0 - 1;
     *budget = remaining;
     if ty is Type::TInt || ty is Type::TByte || ty is Type::TBool || ty is Type::TWord || ty is Type::TFloat { return true; };
     if ty is Type::TArray { return dropCanMoveEarlier(p, ix, Box::unbox((ty as Type::TArray).elem), budget); };
     if ty is Type::TTuple {
-        for t in &(ty as Type::TTuple).elems { if !dropCanMoveEarlier(p, ix, t, budget) { return false; }; };
+        for t in &(ty as Type::TTuple).elems [{ affirm *budget >= 0; affirm *budget <= b0; }] {
+            if !dropCanMoveEarlier(p, ix, t, budget) { return false; };
+        };
         return true;
     };
     if !(ty is Type::TNamed) && !(ty is Type::TVariant) { return false; };
@@ -85,56 +534,137 @@ fn dropCanMoveEarlier(p: &Program, ix: &OptIndex, ty: &Type, budget: &mut Int) -
     };
     d = &get(p.types, di);
     if (*d) is TypeDecl::DStruct {
-        for field in &((*d) as TypeDecl::DStruct).fields { if !dropCanMoveEarlier(p, ix, &field.ty, budget) { return false; }; };
+        for field in &((*d) as TypeDecl::DStruct).fields
+            [{ affirm *budget >= 0; affirm *budget <= b0; }]
+        {
+            if !dropCanMoveEarlier(p, ix, &field.ty, budget) { return false; };
+        };
     } else {
-        for v in &((*d) as TypeDecl::DEnum).variants {
-            for field in &v.fields { if !dropCanMoveEarlier(p, ix, &field.ty, budget) { return false; }; };
+        for v in &((*d) as TypeDecl::DEnum).variants
+            [{ affirm *budget >= 0; affirm *budget <= b0; }]
+        {
+            for field in &v.fields [{ affirm *budget >= 0; affirm *budget <= b0; }] {
+                if !dropCanMoveEarlier(p, ix, &field.ty, budget) { return false; };
+            };
         };
     };
     return true;
 };
-fn analyzeEarlyDropTemps(p: &Program, ix: &OptIndex, f: &Function, span: Int) -> TempInfo
-    [{ affirm span >= 1; }]
-    [{}] ~ {
-    eligible = BitSet::withCapacity(span);
-    lpos = localPosMap(&f.locals, span);
-    isParam = BitSet::withCapacity(span);
-    for pid in &f.params {
-        if pid >= 0 && pid < span { isParam.insert(pid); };
-    };
-    for l in &f.borrowed {
-        if l >= 0 && l < span { isParam.insert(l); };
-    };
-    for l in &f.mutBorrowed {
-        if l >= 0 && l < span { isParam.insert(l); };
-    };
-    for d in &f.locals {
-        if d.id > 0 && d.id < span && !d.named && !isParam.contains(d.id) {
-            budget = 64;
-            if needsDropFast(p, &ix.own, &d.ty) && typePureDropFast(p, ix, &d.ty) && dropCanMoveEarlier(p, ix, &d.ty, &mut budget) {
-                eligible.insert(d.id);
-            };
-        };
-    };
 
+struct DefScanOut {
+    pub defBlock: List<Int>,
+    pub defStmt: List<Int>
+};
+
+fn disqualifyLocalList(eligible: &mut EligibleSet, ls: &List<Int>) -> Int writes(eligible)
+    [{}]
+    [{
+        affirm size((*eligible).model.bits) = old(size((*eligible).model.bits));
+        affirm forall k where k >= 0, k < size((*eligible).model.bits), get((*eligible).model.bits, k) = 1:
+            old(get((*eligible).model.bits, k)) = 1;
+        affirm forall k where k >= 0, k < size((*eligible).model.bits), old(get((*eligible).model.bits, k)) = 0:
+            get((*eligible).model.bits, k) = 0;
+    }]
+{
+    ghost origBits = snapEligModel(eligible);
+    for si in 0..size(ls)
+        [{
+            affirm size((*eligible).model.bits) = size(origBits);
+            affirm forall k where k >= 0, k < size(origBits), get((*eligible).model.bits, k) = 1:
+                get(origBits, k) = 1;
+            affirm forall k where k >= 0, k < size(origBits), get(origBits, k) = 0:
+                get((*eligible).model.bits, k) = 0;
+        }]
+    {
+        d = disqualifyLocal(eligible, get(ls, si));
+    };
+    return 0;
+};
+
+fn filterSingleDefDroppedLocals(
+    span: Int,
+    defCount: &List<Int>,
+    dropCount: &List<Int>,
+    defBlock: &List<Int>,
+    defStmt: &List<Int>,
+    eligible: &mut EligibleSet
+) -> Int writes(eligible)
+    [{
+        affirm span >= 1;
+        affirm size(defCount) = span;
+        affirm size(dropCount) = span;
+        affirm size(defBlock) = span;
+        affirm size(defStmt) = span;
+        affirm size((*eligible).model.bits) = span;
+        affirm get((*eligible).model.bits, 0) = 0;
+    }]
+    [{
+        affirm size((*eligible).model.bits) = span;
+        affirm get((*eligible).model.bits, 0) = 0;
+        affirm forall k where k >= 0, k < span, get((*eligible).model.bits, k) = 1:
+            get(defBlock, k) >= 0;
+        affirm forall k where k >= 0, k < span, get((*eligible).model.bits, k) = 1:
+            get(defStmt, k) >= 0;
+    }]
+{
+    for l in 0..span
+        [{
+            affirm size((*eligible).model.bits) = span;
+            affirm get((*eligible).model.bits, 0) = 0;
+            affirm forall k where k >= 0, k < l, get((*eligible).model.bits, k) = 1:
+                get(defBlock, k) >= 0;
+            affirm forall k where k >= 0, k < l, get((*eligible).model.bits, k) = 1:
+                get(defStmt, k) >= 0;
+        }]
+    {
+        if get(defCount, l) != 1 { d0 = disqualifyLocal(eligible, l); continue; };
+        if get(dropCount, l) = 0 { d1 = disqualifyLocal(eligible, l); continue; };
+        if get(defBlock, l) < 0 { d2 = disqualifyLocal(eligible, l); continue; };
+        if get(defStmt, l) < 0 { d3 = disqualifyLocal(eligible, l); continue; };
+    };
+    return 0;
+};
+
+fn collectEarlyDropDefs(f: &Function, span: Int, eligible: &mut EligibleSet) -> DefScanOut writes(eligible)
+    [{
+        affirm span >= 1;
+        affirm size((*eligible).model.bits) = span;
+        affirm get((*eligible).model.bits, 0) = 0;
+    }]
+    [{
+        affirm size(return.defBlock) = span;
+        affirm size(return.defStmt) = span;
+        affirm size((*eligible).model.bits) = span;
+        affirm get((*eligible).model.bits, 0) = 0;
+        affirm forall k where k >= 0, k < span, get((*eligible).model.bits, k) = 1:
+            get(return.defBlock, k) >= 0;
+        affirm forall k where k >= 0, k < span, get((*eligible).model.bits, k) = 1:
+            get(return.defStmt, k) >= 0;
+    }]
+~ {
     defCount = makeInts(span, 0);
     dropCount = makeInts(span, 0);
     defBlock = makeInts(span, 0 - 1);
     defStmt = makeInts(span, 0 - 1);
-    for b in &f.blocks
+    for bi in 0..size(&f.blocks)
         [{
             affirm size(defCount) = span;
             affirm size(dropCount) = span;
             affirm size(defBlock) = span;
             affirm size(defStmt) = span;
+            affirm size((*eligible).model.bits) = span;
+            affirm get((*eligible).model.bits, 0) = 0;
         }]
     {
-        for i in 0..size(b.stmts)
+        b = get(&f.blocks, bi);
+        for i in 0..size(&b.stmts)
             [{
                 affirm size(defCount) = span;
                 affirm size(dropCount) = span;
                 affirm size(defBlock) = span;
                 affirm size(defStmt) = span;
+                affirm size((*eligible).model.bits) = span;
+                affirm get((*eligible).model.bits, 0) = 0;
             }]
         {
             st = get(&b.stmts, i);
@@ -149,146 +679,390 @@ fn analyzeEarlyDropTemps(p: &Program, ix: &OptIndex, f: &Function, span: Int) ->
                 d = (st as Statement::Peek).local;
                 if d >= 0 && d < span {
                     p4v1 = get(&defCount, d) +| 1; defCount.set(d, p4v1);
-                    eligible.remove(d);
+                    d0 = disqualifyLocal(eligible, d);
                 };
             } else if st is Statement::Drop {
                 l = (st as Statement::Drop).local;
                 if l >= 0 && l < span { p4v2 = get(&dropCount, l) +| 1; dropCount.set(l, p4v2); };
             } else if st is Statement::Dissolve {
                 l = (st as Statement::Dissolve).local;
-                if l >= 0 && l < span { eligible.remove(l); };
+                if l >= 0 && l < span { d1 = disqualifyLocal(eligible, l); };
             } else if st is Statement::AssignRef {
                 l = (st as Statement::AssignRef).local;
-                if l >= 0 && l < span { eligible.remove(l); };
+                if l >= 0 && l < span { d2 = disqualifyLocal(eligible, l); };
             } else if st is Statement::ScopeEnd {
                 se = st as Statement::ScopeEnd;
-                if se.guard = 0 - 4 {
-                    for sl in &se.locals {
-                        if sl >= 0 && sl < span { eligible.remove(sl); };
-                    };
-                };
+                d3 = disqualifyLocal(eligible, se.guard);
+                d4 = disqualifyLocalList(eligible, &se.locals);
             };
         };
         td = termDef(&b.term);
         if td >= 0 && td < span {
             p4v3 = get(&defCount, td) +| 1; defCount.set(td, p4v3);
-            eligible.remove(td);
+            d5 = disqualifyLocal(eligible, td);
         };
     };
-    dSwap = clearSwapRefs(&f.blocks, span, &mut eligible);
+    dSwap = clearSwapRefs(&f.blocks, span, eligible);
+    dFilt = filterSingleDefDroppedLocals(span, &defCount, &dropCount, &defBlock, &defStmt, eligible);
+    return DefScanOut { defBlock: defBlock, defStmt: defStmt };
+};
 
-    for l in eligible.toList() {
-        if l >= 0 && l < span && (get(&defCount, l) != 1 || get(&dropCount, l) = 0) {
-            eligible.remove(l);
+fn scanStmtReads(
+    span: Int,
+    bId: Int,
+    i: Int,
+    isPeek: Bool,
+    reads: &List<Int>,
+    defBlock: &List<Int>,
+    defStmt: &List<Int>,
+    eligible: &mut EligibleSet,
+    lastStmt: &mut List<Int>
+) -> Int writes(eligible, lastStmt)
+    [{
+        affirm span >= 1;
+        affirm size(defBlock) = span;
+        affirm size(defStmt) = span;
+        affirm size(*lastStmt) = span;
+        affirm size((*eligible).model.bits) = span;
+    }]
+    [{
+        affirm size(*lastStmt) = span;
+        affirm size((*eligible).model.bits) = span;
+        affirm forall k where k >= 0, k < span, get((*eligible).model.bits, k) = 1:
+            old(get((*eligible).model.bits, k)) = 1;
+        affirm forall k where k >= 0, k < span, old(get((*eligible).model.bits, k)) = 0:
+            get((*eligible).model.bits, k) = 0;
+        affirm forall k in 0..span: get(*lastStmt, k) >= old(get(*lastStmt, k));
+    }]
+{
+    ghost origBits = snapEligModel(eligible);
+    ghost origLast = snapEligBits(lastStmt);
+    for ri in 0..size(reads)
+        [{
+            affirm size(*lastStmt) = span;
+            affirm size((*eligible).model.bits) = span;
+            affirm forall k where k >= 0, k < span, get((*eligible).model.bits, k) = 1:
+                get(origBits, k) = 1;
+            affirm forall k where k >= 0, k < span, get(origBits, k) = 0:
+                get((*eligible).model.bits, k) = 0;
+            affirm forall k in 0..span: get(*lastStmt, k) >= get(origLast, k);
+        }]
+    {
+        l = get(reads, ri);
+        if l < 0 || l >= span { continue; };
+        if !(*eligible).set.contains(l) { continue; };
+        if isPeek || bId != get(defBlock, l) || i <= get(defStmt, l) {
+            d0 = disqualifyLocal(eligible, l);
+            continue;
+        };
+        if i > get(lastStmt, l) {
+            (*lastStmt).set(l, i);
+            continue;
         };
     };
+    return 0;
+};
 
-    // Disqualify locals read outside their defining block, read at/before defStmt, moved, borrowed, or peeked
-    lastStmt = clone(defStmt);
-    usedInTerm = BitSet::withCapacity(span);
-    for b in &f.blocks {
-        for i in 0..size(b.stmts) {
-            st = get(&b.stmts, i);
-            if !(st is Statement::Drop) {
-                isPeek = st is Statement::Peek;
-                reads = stmtReadLocals(st);
-                for l in &reads {
-                    if eligible.contains(l) {
-                        if isPeek || b.id != intAtDef(&defBlock, l, 0 - 1) || i <= intAtDef(&defStmt, l, 0 - 1) {
-                            eligible.remove(l);
-                        } else if i > intAtDef(&lastStmt, l, 0 - 1) {
-                            lastStmt = safeSetInt(lastStmt, l, i);
-                        };
-                    };
-                };
-                // Also disqualify any Move / TakeField / Borrow of l
-                if st is Statement::Assign {
-                    rv = (st as Statement::Assign).rv;
-                    if rv is Rvalue::Borrow {
-                        r = (rv as Rvalue::Borrow).root;
-                        eligible.remove(r);
-                    } else if rv is Rvalue::ReadField {
-                        ad = (st as Statement::Assign).local;
-                        adp = intAtDef(&lpos, ad, 0 - 1);
-                        if adp >= 0 && adp < size(f.locals) && get(&f.locals, adp).ty is Type::TAddr {
-                            r = operandLocal((rv as Rvalue::ReadField).o);
-                            eligible.remove(r);
-                        };
-                    } else if rv is Rvalue::TakeField {
-                        r = (rv as Rvalue::TakeField).local;
-                        eligible.remove(r);
-                    } else if rv is Rvalue::TakeTupleIndex {
-                        r = (rv as Rvalue::TakeTupleIndex).local;
-                        eligible.remove(r);
-                    } else if rv is Rvalue::Use && (rv as Rvalue::Use).o is Operand::Move {
-                        r = ((rv as Rvalue::Use).o as Operand::Move).local;
-                        eligible.remove(r);
-                    } else if rv is Rvalue::AsVariant && (rv as Rvalue::AsVariant).o is Operand::Move {
-                        r = ((rv as Rvalue::AsVariant).o as Operand::Move).local;
-                        eligible.remove(r);
-                    } else if rv is Rvalue::MakeData {
-                        for o in (rv as Rvalue::MakeData).values {
-                            if o is Operand::Move {
-                                r = (o as Operand::Move).local;
-                                eligible.remove(r);
-                            };
-                        };
-                    } else if rv is Rvalue::MakeTuple {
-                        for o in (rv as Rvalue::MakeTuple).values {
-                            if o is Operand::Move {
-                                r = (o as Operand::Move).local;
-                                eligible.remove(r);
-                            };
-                        };
-                    } else if rv is Rvalue::ListOp {
-                        for o in (rv as Rvalue::ListOp).args {
-                            if o is Operand::Move {
-                                r = (o as Operand::Move).local;
-                                eligible.remove(r);
-                            };
-                        };
-                    } else if rv is Rvalue::PackClosure {
-                        o = (rv as Rvalue::PackClosure).env;
-                        if o is Operand::Move {
-                            r = (o as Operand::Move).local;
-                            eligible.remove(r);
-                        };
-                    };
-                };
-            };
+fn scanOneStmtEarlyDrop(
+    p: &Program,
+    ix: &OptIndex,
+    f: &Function,
+    lpos: &List<Int>,
+    span: Int,
+    bId: Int,
+    i: Int,
+    st: &Statement,
+    defBlock: &List<Int>,
+    defStmt: &List<Int>,
+    eligible: &mut EligibleSet,
+    lastStmt: &mut List<Int>
+) -> Int writes(eligible, lastStmt)
+    [{
+        affirm span >= 1;
+        affirm size(defBlock) = span;
+        affirm size(defStmt) = span;
+        affirm size(*lastStmt) = span;
+        affirm size((*eligible).model.bits) = span;
+    }]
+    [{
+        affirm size(*lastStmt) = span;
+        affirm size((*eligible).model.bits) = span;
+        affirm forall k where k >= 0, k < span, get((*eligible).model.bits, k) = 1:
+            old(get((*eligible).model.bits, k)) = 1;
+        affirm forall k where k >= 0, k < span, old(get((*eligible).model.bits, k)) = 0:
+            get((*eligible).model.bits, k) = 0;
+        affirm forall k in 0..span: get(*lastStmt, k) >= old(get(*lastStmt, k));
+    }]
+~ {
+    if st is Statement::Drop { return 0; };
+    isPeek = st is Statement::Peek;
+    reads = stmtReadLocals(st);
+    dR = scanStmtReads(span, bId, i, isPeek, &reads, defBlock, defStmt, eligible, lastStmt);
+    if st is Statement::Assign {
+        sa = st as Statement::Assign;
+        d8 = disqualifyRvalue(p, ix, f, lpos, sa.local, false, &sa.rv, eligible);
+        return 0;
+    };
+    if st is Statement::AssignRef {
+        ar = st as Statement::AssignRef;
+        d9 = disqualifyLocal(eligible, ar.local);
+        d10 = disqualifySteps(eligible, &ar.steps);
+        d11 = disqualifyRvalue(p, ix, f, lpos, ar.local, true, &ar.rv, eligible);
+        return 0;
+    };
+    return 0;
+};
+
+fn scanBlockEarlyDropUses(
+    p: &Program,
+    ix: &OptIndex,
+    f: &Function,
+    lpos: &List<Int>,
+    span: Int,
+    defBlock: &List<Int>,
+    defStmt: &List<Int>,
+    b: &MirBlock,
+    eligible: &mut EligibleSet,
+    lastStmt: &mut List<Int>,
+    usedInTerm: &mut BitSet
+) -> Int writes(eligible, lastStmt, usedInTerm)
+    [{
+        affirm span >= 1;
+        affirm size(defBlock) = span;
+        affirm size(defStmt) = span;
+        affirm size(*lastStmt) = span;
+        affirm size((*eligible).model.bits) = span;
+    }]
+    [{
+        affirm size(*lastStmt) = span;
+        affirm size((*eligible).model.bits) = span;
+        affirm old(get((*eligible).model.bits, 0)) = 0 => get((*eligible).model.bits, 0) = 0;
+        affirm forall k where k >= 0, k < span, get((*eligible).model.bits, k) = 1:
+            old(get((*eligible).model.bits, k)) = 1;
+        affirm forall k where k >= 0, k < span, old(get((*eligible).model.bits, k)) = 0:
+            get((*eligible).model.bits, k) = 0;
+        affirm forall k in 0..span: get(*lastStmt, k) >= old(get(*lastStmt, k));
+    }]
+~ {
+    ghost origBits = snapEligModel(eligible);
+    ghost origLast = snapEligBits(lastStmt);
+    for i in 0..size(&b.stmts)
+        [{
+            affirm size(*lastStmt) = span;
+            affirm size((*eligible).model.bits) = span;
+            affirm forall k where k >= 0, k < span, get((*eligible).model.bits, k) = 1:
+                get(origBits, k) = 1;
+            affirm forall k where k >= 0, k < span, get(origBits, k) = 0:
+                get((*eligible).model.bits, k) = 0;
+            affirm forall k in 0..span: get(*lastStmt, k) >= get(origLast, k);
+        }]
+    {
+        dSt = scanOneStmtEarlyDrop(p, ix, f, lpos, span, b.id, i, get(&b.stmts, i), defBlock, defStmt, eligible, lastStmt);
+    };
+    if b.term is Terminator::Call {
+        c = b.term as Terminator::Call;
+        cl = operandLocal(&c.callee);
+        d12 = disqualifyLocal(eligible, cl);
+        destReturnsRef = false;
+        dp = intAtDef(lpos, c.dest, 0 - 1);
+        if dp < 0 || dp >= size(&f.locals) {
+            destReturnsRef = true;
+        } else {
+            dld = &get(f.locals, dp);
+            destReturnsRef = isRefOrHolder(p, ix, &(*dld).ty);
         };
-        if b.term is Terminator::Call {
-            c = b.term as Terminator::Call;
-            cl = operandLocal(&c.callee);
-            eligible.remove(cl);
-            destReturnsRef = false;
-            dp = intAtDef(&lpos, c.dest, 0 - 1);
-            if dp >= 0 && dp < size(f.locals) { destReturnsRef = isRefOrHolder(p, ix, get(&f.locals, dp).ty); };
-            if !destReturnsRef && c.callee is Operand::Const && (c.callee as Operand::Const).value is Constant::CFn {
+        if !destReturnsRef {
+            if c.callee is Operand::Const && (c.callee as Operand::Const).value is Constant::CFn {
                 cn = ((c.callee as Operand::Const).value as Constant::CFn).name;
                 fi = HashMap::lookup(&ix.own.fnIdx, &cn, 0 - 1);
-                if fi >= 0 && fi < size(p.functions) && size(&get(p.functions, fi).from) > 0 {
+                if fi < 0 || fi >= size(&p.functions) {
                     destReturnsRef = true;
-                };
-            };
-            for a in &c.args {
-                l = operandLocal(a);
-                if eligible.contains(l) {
-                    if a is Operand::Move || destReturnsRef || b.id != intAtDef(&defBlock, l, 0 - 1) || l = c.dest {
-                        eligible.remove(l);
-                    } else if l >= 0 {
-                        usedInTerm.insert(l);
+                } else {
+                    calleeFn = &get(p.functions, fi);
+                    if isExternFn(*calleeFn) || size(&(*calleeFn).from) > 0 || size(&(*calleeFn).fromThrough) > 0 {
+                        destReturnsRef = true;
                     };
                 };
+            } else {
+                destReturnsRef = true;
             };
-        } else {
-            for l in termReadLocals(&b.term) {
-                eligible.remove(l);
+        };
+        for ai in 0..size(&c.args)
+            [{
+                affirm size(*lastStmt) = span;
+                affirm size((*eligible).model.bits) = span;
+                affirm forall k where k >= 0, k < span, get((*eligible).model.bits, k) = 1:
+                    get(origBits, k) = 1;
+                affirm forall k where k >= 0, k < span, get(origBits, k) = 0:
+                    get((*eligible).model.bits, k) = 0;
+                affirm forall k in 0..span: get(*lastStmt, k) >= get(origLast, k);
+            }]
+        {
+            a = get(&c.args, ai);
+            l = operandLocal(a);
+            if l >= 0 && l < span && (*eligible).set.contains(l) {
+                if a is Operand::Move || destReturnsRef || b.id != get(defBlock, l) || l = c.dest {
+                    d13 = disqualifyLocal(eligible, l);
+                } else {
+                    (*usedInTerm).insert(l);
+                };
+            };
+        };
+        affirm get(origBits, 0) = 0 => get((*eligible).model.bits, 0) = 0;
+        return 0;
+    };
+    treads = termReadLocals(&b.term);
+    for ti in 0..size(&treads)
+        [{
+            affirm size(*lastStmt) = span;
+            affirm size((*eligible).model.bits) = span;
+            affirm forall k where k >= 0, k < span, get((*eligible).model.bits, k) = 1:
+                get(origBits, k) = 1;
+            affirm forall k where k >= 0, k < span, get(origBits, k) = 0:
+                get((*eligible).model.bits, k) = 0;
+            affirm forall k in 0..span: get(*lastStmt, k) >= get(origLast, k);
+        }]
+    {
+        d14 = disqualifyLocal(eligible, get(&treads, ti));
+    };
+    affirm get(origBits, 0) = 0 => get((*eligible).model.bits, 0) = 0;
+    return 0;
+};
+
+fn initEligibleLocals(p: &Program, ix: &OptIndex, f: &Function, span: Int) -> EligibleSet
+    [{ affirm span >= 1; affirm span <= 281474976710656; }]
+    [{ affirm size(return.model.bits) = span; affirm get(return.model.bits, 0) = 0; }]
+~ {
+    isParam = BitSet::withCapacity(span);
+    for pid in &f.params {
+        if pid >= 0 && pid < span { isParam.insert(pid); };
+    };
+    for l in &f.borrowed {
+        if l >= 0 && l < span { isParam.insert(l); };
+    };
+    for l in &f.mutBorrowed {
+        if l >= 0 && l < span { isParam.insert(l); };
+    };
+    eligible = EligibleSet { set: BitSet::withCapacity(span), model: EligibleModel::zeros(span) };
+    for di in 0..size(&f.locals)
+        [{ affirm size(eligible.model.bits) = span; affirm get(eligible.model.bits, 0) = 0; }]
+    {
+        d = get(&f.locals, di);
+        if d.id > 0 && d.id < span && !d.named && !isParam.contains(d.id) {
+            budget = 64;
+            if needsDropFast(p, &ix.own, &d.ty) && typePureDropFast(p, ix, &d.ty) && dropCanMoveEarlier(p, ix, &d.ty, &mut budget) {
+                EligibleSet { set: sIns, model: mIns } = eligible;
+                sIns.insert(d.id);
+                ghost mNext = mIns.setAt(d.id, 1);
+                eligible = EligibleSet { set: sIns, model: mNext };
             };
         };
     };
+    return eligible;
+};
 
-    return TempInfo { eligible: eligible, defBlock: defBlock, defStmt: defStmt, lastStmt: lastStmt, usedInTerm: usedInTerm };
+fn copyInts(xs: &List<Int>) -> List<Int>
+    [{}]
+    [{
+        affirm size(return) = size(xs);
+        affirm forall k in 0..size(xs): get(return, k) = get(xs, k);
+    }]
+{
+    n = size(xs);
+    out = List::withCapacity(n);
+    i = 0;
+    while i < n
+        [{
+            affirm i >= 0;
+            affirm i <= n;
+            affirm size(out) = i;
+            affirm forall k in 0..i: get(out, k) = get(xs, k);
+        }]
+        shrinks n - i
+    {
+        out.push(get(xs, i));
+        i = i + 1;
+    };
+    return out;
+};
+
+fn scanAllBlocksEarlyDropUses(
+    p: &Program,
+    ix: &OptIndex,
+    f: &Function,
+    lpos: &List<Int>,
+    span: Int,
+    defBlock: &List<Int>,
+    defStmt: &List<Int>,
+    eligible: &mut EligibleSet,
+    lastStmt: &mut List<Int>,
+    usedInTerm: &mut BitSet
+) -> Int writes(eligible, lastStmt, usedInTerm)
+    [{
+        affirm span >= 1;
+        affirm size(defBlock) = span;
+        affirm size(defStmt) = span;
+        affirm size(*lastStmt) = span;
+        affirm size((*eligible).model.bits) = span;
+        affirm get((*eligible).model.bits, 0) = 0;
+        affirm forall k where k >= 0, k < span, get((*eligible).model.bits, k) = 1:
+            get(defBlock, k) >= 0;
+        affirm forall k where k >= 0, k < span, get((*eligible).model.bits, k) = 1:
+            get(defStmt, k) >= 0;
+        affirm forall k in 0..span: get(*lastStmt, k) >= get(defStmt, k);
+    }]
+    [{
+        affirm size(*lastStmt) = span;
+        affirm size((*eligible).model.bits) = span;
+        affirm get((*eligible).model.bits, 0) = 0;
+        affirm forall k where k >= 0, k < span, get((*eligible).model.bits, k) = 1:
+            get(defBlock, k) >= 0;
+        affirm forall k where k >= 0, k < span, get((*eligible).model.bits, k) = 1:
+            get(defStmt, k) >= 0;
+        affirm forall k in 0..span: get(*lastStmt, k) >= get(defStmt, k);
+    }]
+~ {
+    for bi in 0..size(&f.blocks)
+        [{
+            affirm size(*lastStmt) = span;
+            affirm size((*eligible).model.bits) = span;
+            affirm get((*eligible).model.bits, 0) = 0;
+            affirm forall k where k >= 0, k < span, get((*eligible).model.bits, k) = 1:
+                get(defBlock, k) >= 0;
+            affirm forall k where k >= 0, k < span, get((*eligible).model.bits, k) = 1:
+                get(defStmt, k) >= 0;
+            affirm forall k in 0..span: get(*lastStmt, k) >= get(defStmt, k);
+        }]
+    {
+        dScan = scanBlockEarlyDropUses(p, ix, f, lpos, span, defBlock, defStmt, get(&f.blocks, bi), eligible, lastStmt, usedInTerm);
+    };
+    return 0;
+};
+
+fn analyzeEarlyDropTemps(p: &Program, ix: &OptIndex, f: &Function, span: Int) -> TempInfo
+    [{ affirm span >= 1; affirm span <= 281474976710656; }]
+    [{
+        affirm size(return.defBlock) = span;
+        affirm size(return.defStmt) = span;
+        affirm size(return.lastStmt) = span;
+        affirm size(return.eligModel.bits) = span;
+        affirm get(return.eligModel.bits, 0) = 0;
+        affirm forall l where l >= 0, l < span, get(return.eligModel.bits, l) = 1:
+            get(return.defBlock, l) >= 0;
+        affirm forall l where l >= 0, l < span, get(return.eligModel.bits, l) = 1:
+            get(return.defStmt, l) >= 0;
+        affirm forall l where l >= 0, l < span, get(return.eligModel.bits, l) = 1:
+            get(return.lastStmt, l) >= get(return.defStmt, l);
+    }]
+~ {
+    lpos = localPosMap(&f.locals, span);
+    eligible = initEligibleLocals(p, ix, f, span);
+    DefScanOut { defBlock: defBlock, defStmt: defStmt } = collectEarlyDropDefs(f, span, &mut eligible);
+    lastStmt = copyInts(&defStmt);
+    usedInTerm = BitSet::withCapacity(span);
+    dAll = scanAllBlocksEarlyDropUses(p, ix, f, &lpos, span, &defBlock, &defStmt, &mut eligible, &mut lastStmt, &mut usedInTerm);
+    EligibleSet { set: eligSet, model: eligModel } = eligible;
+    return TempInfo { eligible: eligSet, eligModel: eligModel, defBlock: defBlock, defStmt: defStmt, lastStmt: lastStmt, usedInTerm: usedInTerm };
 };
 fn stripEarlyDropMarkers(f: Function) -> Function ~ {
     hasAny = false;
@@ -312,6 +1086,7 @@ fn stripEarlyDropMarkers(f: Function) -> Function ~ {
 fn earlyDropFunction(p: &Program, ix: &OptIndex, f: Function) -> Function ~ {
     if isExternFn(f) || size(f.blocks) = 0 { return stripEarlyDropMarkers(f); };
     span = localSpan(&f.locals);
+    if span > 281474976710656 { return stripEarlyDropMarkers(f); };
     info = analyzeEarlyDropTemps(p, ix, &f, span);
     if info.eligible.isEmpty() { return stripEarlyDropMarkers(f); };
     eligibleList = info.eligible.toList();
@@ -370,7 +1145,7 @@ fn earlyDropFunction(p: &Program, ix: &OptIndex, f: Function) -> Function ~ {
             tdrops = get(&termDropLists, b.id);
             if size(tdrops) > 0 && b.term is Terminator::Call {
                 c = b.term as Terminator::Call;
-                if c.next > 0 && c.next < bspan && intAtDef(&preds, c.next, 0) = 1 && c.next < size(prependToBlock) {
+                if c.next > 0 && c.next != b.id && c.next < bspan && intAtDef(&preds, c.next, 0) = 1 && c.next < size(prependToBlock) {
                     cur = clone(get(&prependToBlock, c.next));
                     for l in tdrops { cur.push(l); };
                     prependToBlock.set(c.next, cur);

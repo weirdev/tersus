@@ -62,6 +62,7 @@ import mir::moves::domain {
     removeFieldLoansFor,
     placesOf,
     mayPlacesOf,
+    resolvePlaceAll,
     readPlace,
     ancestorsOrSelf,
     loansOfState,
@@ -107,10 +108,11 @@ import mir::moves::engine {
     isOwnedLocalPlace,
     lentAndMoved,
     placeReads,
+    pushErrs,
     sharedThrough,
     suspendedReads,
     take1Err,
-    transferGhostPermLoans
+    transferGhostPermLoansToPlaces
 };
 import mir::moves::engineassign { readOutLoanRule, readOutParents, setExtrasIn };
 import mir::moves::operands { AccessItem, refStepConst };
@@ -780,7 +782,10 @@ fn checkCallTerminator(
     blockId: Int,
     term: &List<Token>,
     deferredLiveRefs: &HashSet<Int>
-) -> Int ~ {
+) -> Int writes(stIn, errsOut)
+    [{}]
+    [{ affirm size(*errsOut) >= old(size(*errsOut)); }] ~
+{
     call = parseCallTerm(term);
     callName0 = knownCallee(&*stIn, &call.calleeOp);
     modelTag = calleeModelKind(mp, &callName0);
@@ -1044,10 +1049,32 @@ fn checkCallTerminator(
     if isGhostCallee {
         movedCallArgs = [];
         for al in &argLocals { if !al.borrowed { movedCallArgs.push(al.local); }; };
-        dTgpC = transferGhostPermLoans(mp, cache, fnInfo, liveNow, &st, &mut *stIn, &movedCallArgs, call.dest);
+        destPlaces = [Place { root: call.dest, steps: [] }];
+        for ml in &updLocals {
+            for ap in argPlacesOf(&st, ml) {
+                for rp in resolvePlaceAll(fnInfo, &st, ap) {
+                    destPlaces.push(clone(rp));
+                };
+            };
+        };
+        for hm in heldMutationPlaces(mp, fnInfo, &st, &call.calleeOp, &call.args) {
+            for target in &hm.mutable {
+                for rp in resolvePlaceAll(fnInfo, &st, target) {
+                    destPlaces.push(clone(rp));
+                };
+            };
+        };
+        destPlaces = nubPlaces(&destPlaces);
+        dTgpC = transferGhostPermLoansToPlaces(mp, cache, fnInfo, liveNow, &st, &mut *stIn, &movedCallArgs, &destPlaces);
     };
-    for oe in &outErrs { (*errsOut).push(clone(oe)); };
+    dPushCall = pushErrs(errsOut, &outErrs);
     return 0;
+};
+ghost fn ghostStrListLen(xs: &List<String>) -> Int
+    [{}]
+    [{ affirm return = size(xs); }]
+{
+    return size(*xs);
 };
 fn checkReturnTerminator(
     mp: &MoveProgram,
@@ -1059,7 +1086,10 @@ fn checkReturnTerminator(
     collectErrs: Bool,
     st: &MoveState,
     errs: &mut List<String>
-) -> Int ~ {
+) -> Int writes(errs)
+    [{}]
+    [{ affirm size(*errs) >= old(size(*errs)); }] ~
+{
     if !collectErrs { return 0; };
     accSt = clone(*st);
     let accErrs: List<String> = [];
@@ -1067,7 +1097,7 @@ fn checkReturnTerminator(
         dAsR = accessStep(mp, cache, fnInfo, cx, liveNow, pos, true, false, [], false, &mut accSt, &mut accErrs, AccessItem { local: 0, steps: [], consume: true });
     };
     ownReturned = [];
-    if fnInfo.locals.contains(0) && (cachedMayHoldRef(mp, cache, localTypeRefOr(fnInfo, 0, &mp.intTy)) || st.extraLoans.contains(0)) {
+    if fnInfo.locals.contains(0) && (cachedMayHoldRef(mp, cache, localTypeRefOr(fnInfo, 0, &mp.intTy)) || st.loans.contains(0) || st.extraLoans.contains(0)) {
         ps = [];
         l0Idx = st.loans.lookupIndex(0);
         if l0Idx >= 0 { ps.push(clone((*st.loans.valueRefAt(l0Idx)).place)); };
@@ -1128,32 +1158,44 @@ fn checkReturnTerminator(
             };
         };
     };
-    for ae in &accErrs { (*errs).push(clone(ae)); };
-    for oe in &ownReturned { (*errs).push(clone(oe)); };
+    dAcc = pushErrs(errs, &accErrs);
+    dOwn = pushErrs(errs, &ownReturned);
+    let mldErrs: List<String> = [];
     if st.mayLiveDrop.size() > 0 {
-        for wi in 0..st.mayLiveDrop.size() {
-            if wi < st.mayLiveDrop.size() {
-                w = *st.mayLiveDrop.elementRef(wi);
-                if w != 0 && !HashSet::contains(&cx.lent, &w) {
-                    for p in loansOfState(st, w) {
-                        if p.root > w && p.root != 0 && !HashSet::contains(&cx.lent, &p.root) && !intListContains(&fnInfo.params, p.root) {
-                            hTy = localTypeOf(fnInfo, p.root);
-                            if ownsHeap(mp, &hTy) || cachedHoldsDrop(mp, cache, &cx.drops, &hTy) {
-                                txt = describeLocal(fnInfo, p.root).concatStr(" is declared after ").concat(describeLocal(fnInfo, w))
-                                    .concatStr(", so it would be dropped before ").concat(describeLocal(fnInfo, w))
-                                    .concatStr("'s destructor runs while borrowed: declare it earlier or dispose of ")
-                                    .concat(describeLocal(fnInfo, w)).concatStr(" first");
-                                (*errs).push(message(fnInfo, pos, &txt));
-                            };
+        nMld = st.mayLiveDrop.size();
+        for wi in 0..nMld [{ affirm nMld = HashSet::size(st.mayLiveDrop); }] {
+            w = *st.mayLiveDrop.elementRef(wi);
+            if w != 0 && !HashSet::contains(&cx.lent, &w) {
+                wLoans = loansOfState(st, w);
+                for p in &wLoans {
+                    if p.root > w && p.root != 0 && !HashSet::contains(&cx.lent, &p.root) && !intListContains(&fnInfo.params, p.root) {
+                        hTy = localTypeOf(fnInfo, p.root);
+                        if ownsHeap(mp, &hTy) || cachedHoldsDrop(mp, cache, &cx.drops, &hTy) {
+                            txt = describeLocal(fnInfo, p.root).concatStr(" is declared after ").concat(describeLocal(fnInfo, w))
+                                .concatStr(", so it would be dropped before ").concat(describeLocal(fnInfo, w))
+                                .concatStr("'s destructor runs while borrowed: declare it earlier or dispose of ")
+                                .concat(describeLocal(fnInfo, w)).concatStr(" first");
+                            mldErrs.push(message(fnInfo, pos, &txt));
                         };
                     };
                 };
             };
         };
     };
-    for he in sortedHeldEntries(&accSt) {
-        (*errs).push(message(fnInfo, pos, unusedText(mp, fnInfo, &accSt, &he.place, &he.pos)));
+    dMld = pushErrs(errs, &mldErrs);
+    heldOut = sortedHeldEntries(&accSt);
+    nHeldOut = size(&heldOut);
+    let heldErrs: List<String> = [];
+    for hi in 0..nHeldOut
+        [{ affirm nHeldOut = size(heldOut); affirm size(heldErrs) = hi; }]
+    {
+        he = get(&heldOut, hi);
+        heldErrs.push(message(fnInfo, pos, unusedText(mp, fnInfo, &accSt, &he.place, &he.pos)));
     };
+    affirm size(heldErrs) = HashMap::size(accSt.held);
+    ghost beforeHeld = ghostStrListLen(&*errs);
+    dHeld = pushErrs(errs, &heldErrs);
+    affirm HashMap::size(accSt.held) > 0 => size(*errs) > beforeHeld;
     return 0;
 };
 fn checkTerminator(
@@ -1169,21 +1211,24 @@ fn checkTerminator(
     blockId: Int,
     term: &List<Token>,
     deferredLiveRefs: &HashSet<Int>
-) -> Int ~ {
+) -> Int writes(st, errs)
+    [{}]
+    [{ affirm size(*errs) >= old(size(*errs)); }] ~
+{
     if wordIs(term, 0, "switch") {
         if !collectErrs { return 0; };
         ol = operandLocalAt(term, 1);
         if (ol is Option::None) { return 0; };
-        dAsSw = accessStep(mp, cache, fnInfo, cx, liveNow, pos, true, false, [], false, &mut *st, &mut *errs, AccessItem { local: (ol as Option::Some).value, steps: [], consume: false });
+        dAsSw = accessStep(mp, cache, fnInfo, cx, liveNow, pos, true, false, [], false, st, errs, AccessItem { local: (ol as Option::Some).value, steps: [], consume: false });
         prErrs = placeReads(mp, cache, fnInfo, liveNow, pos, &*st, [], [PlaceReadReq { local: (ol as Option::Some).value, steps: [], whole: true }]);
-        for pe in &prErrs { (*errs).push(clone(pe)); };
+        dPr = pushErrs(errs, &prErrs);
         return 0;
     };
     if wordIs(term, 0, "call") {
-        return checkCallTerminator(mp, cache, fnInfo, cx, liveNow, pos, collectErrs, &mut *st, &mut *errs, blockId, term, deferredLiveRefs);
+        return checkCallTerminator(mp, cache, fnInfo, cx, liveNow, pos, collectErrs, st, errs, blockId, term, deferredLiveRefs);
     };
     if wordIs(term, 0, "return") {
-        return checkReturnTerminator(mp, cache, fnInfo, cx, liveNow, pos, collectErrs, &*st, &mut *errs);
+        return checkReturnTerminator(mp, cache, fnInfo, cx, liveNow, pos, collectErrs, &*st, errs);
     };
     return 0;
 };

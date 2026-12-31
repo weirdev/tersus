@@ -1,7 +1,6 @@
-import std::bitset::bitset { BitSet };
-
 import data::codec::codec { Token };
 import data::defs::defs { DefEntry, defTypeIndexMap, defAllIndexMap, defFnIndexMap };
+import data::intrinsics::intrinsics { isGhostIntrinsic, mirIntrinsicFromStr };
 import data::reader::reader { tokenizeMirStr };
 
 import mir::copies::keys { sameTokens };
@@ -70,7 +69,10 @@ fn ghostRecordSet(recs: &List<FullRecord>) -> HashSet<String> ~ {
 };
 
 // Reuse the shared eraser's declaration projection as the sole authority for licensed changes.
-fn licensedTypes(origDefs: &List<DefEntry>, origTypes: &List<FullRecord>, origGhostTypes: &List<FullRecord>, replyTypes: &List<FullRecord>) -> Result<List<FullRecord>, String> ~ {
+fn licensedTypes(origDefs: &List<DefEntry>, origTypes: &List<FullRecord>, origGhostTypes: &List<FullRecord>, replyTypes: &List<FullRecord>) -> Result<List<FullRecord>, String>
+    [{}]
+    [{ affirm return is Result::Ok => size((return as Result::Ok).value) = size(replyTypes); }] ~
+{
     origDecls = declsOfRecords(origTypes);
     if !origDecls.ok { return Result::Err { error: String::fromStr("split backend: unreadable original type declarations") }; };
     replyDecls = declsOfRecords(replyTypes);
@@ -88,6 +90,7 @@ fn licensedTypes(origDefs: &List<DefEntry>, origTypes: &List<FullRecord>, origGh
         [{
             affirm size(expected) = size(replyDecls.decls);
             affirm size(expected) = size(replyTypes);
+            affirm size(retained) = i;
         }]
     {
         source = &get(expected, i);
@@ -231,7 +234,181 @@ fn concreteWorkerErasureMatches(defs: &List<DefEntry>, view: &Option<WorkerErasu
     return true;
 };
 
-fn checkErasure(orig: &FullProgram, erased: &ParsedMir12) -> Result<ErasureProjection, String> ~ {
+fn callRowIsGhostFn(defs: &List<DefEntry>, meta: &ProgramMeta, fnDefs: &HashMap<String, Int>, row: &List<Token>) -> Bool ~ {
+    if !wordIs(row, 0, "call") || !wordIs(row, 1, "const") || !wordIs(row, 2, "fn") || !quotedAt(row, 3) { return false; };
+    cname = textAt(row, 3);
+    cid = fnDefs.lookup(&cname, 0 - 1);
+    return isGhostFnName(defs, meta, cid, &cname);
+};
+fn erasedTermCfgMatches(defs: &List<DefEntry>, meta: &ProgramMeta, fnDefs: &HashMap<String, Int>, ot: &List<Token>, et: &List<Token>) -> Bool ~ {
+    if wordIs(ot, 0, "goto") {
+        if !wordIs(et, 0, "goto") { return false; };
+        return integerAt(ot, 1) = integerAt(et, 1) && integerAt(ot, 1) is Option::Some;
+    };
+    if wordIs(ot, 0, "switch") {
+        if !wordIs(et, 0, "switch") || size(ot) < 4 || size(et) < 4 { return false; };
+        return integerAt(ot, size(ot) - 2) = integerAt(et, size(et) - 2)
+            && integerAt(ot, size(ot) - 1) = integerAt(et, size(et) - 1)
+            && integerAt(ot, size(ot) - 2) is Option::Some
+            && integerAt(ot, size(ot) - 1) is Option::Some;
+    };
+    if wordIs(ot, 0, "return") { return wordIs(et, 0, "return"); };
+    if wordIs(ot, 0, "unreachable") { return wordIs(et, 0, "unreachable"); };
+    if wordIs(ot, 0, "call") {
+        if size(ot) < 4 { return false; };
+        origNext = integerAt(ot, size(ot) - 1);
+        if !(origNext is Option::Some) { return false; };
+        if wordIs(et, 0, "goto") {
+            return integerAt(et, 1) = origNext && callRowIsGhostFn(defs, meta, fnDefs, ot);
+        };
+        if wordIs(et, 0, "call") && size(et) >= 4 {
+            return integerAt(et, size(et) - 1) = origNext
+                && !callRowIsGhostFn(defs, meta, fnDefs, ot)
+                && !callRowIsGhostFn(defs, meta, fnDefs, et);
+        };
+        return false;
+    };
+    return false;
+};
+fn rowHasGhostListOp(row: &List<Token>) -> Bool ~ {
+    if (wordIs(row, 0, "assign") || wordIs(row, 0, "peek")) && wordIs(row, 2, "listop") {
+        opOpt = mirIntrinsicFromStr(textStrAt(row, 3));
+        return opOpt is Option::Some && isGhostIntrinsic((opOpt as Option::Some).value);
+    };
+    if wordIs(row, 0, "assignref") && size(row) >= 5 {
+        for ti in 3..size(row) - 1 {
+            if wordIs(row, ti, "listop") {
+                opOpt = mirIntrinsicFromStr(textStrAt(row, ti + 1));
+                if opOpt is Option::Some && isGhostIntrinsic((opOpt as Option::Some).value) { return true; };
+            };
+        };
+    };
+    return false;
+};
+fn erasedFnCfgAndLeakError(defs: &List<DefEntry>, meta: &ProgramMeta, fnDefs: &HashMap<String, Int>, orig: &FullFunction, erased: &FullFunction) -> String ~ {
+    for rec in &(*erased).locals {
+        if wordIs(&rec.tokens, 2, "ghost") {
+            return String::fromStr("the eraser leaked a ghost local declaration");
+        };
+    };
+    if size(&orig.blocks) != size(&erased.blocks) {
+        return String::fromStr("the eraser changed the runtime CFG block set");
+    };
+    for bi in 0..size(&orig.blocks) {
+        ob = &get(orig.blocks, bi);
+        eb = &get(erased.blocks, bi);
+        if (*ob).id != (*eb).id {
+            return String::fromStr("the eraser changed the runtime CFG block set");
+        };
+        for row in &(*eb).lines {
+            if wordIs(row, 0, "ghost") || wordIs(row, 0, "dissolve") {
+                return String::fromStr("the eraser leaked a ghost or dissolve statement");
+            };
+            if rowHasGhostListOp(row) {
+                return String::fromStr("the eraser leaked a ghost intrinsic");
+            };
+        };
+        if size(&(*ob).lines) = 0 || size(&(*eb).lines) = 0 {
+            return String::fromStr("the eraser produced an empty CFG block");
+        };
+        ot = &get((*ob).lines, size(&(*ob).lines) - 1);
+        et = &get((*eb).lines, size(&(*eb).lines) - 1);
+        if !erasedTermCfgMatches(defs, meta, fnDefs, ot, et) {
+            return String::fromStr("the eraser changed a runtime CFG edge or leaked a ghost call");
+        };
+    };
+    return String::new();
+};
+
+fn makeFalseBools(n: Int) -> List<Bool>
+    [{ affirm n >= 0; }]
+    [{ affirm size(return) = n; affirm forall j in 0..n: get(return, j) = false; }]
+{
+    let out: List<Bool> = List::withCapacity(n);
+    k = 0;
+    while k < n
+        [{
+            affirm k >= 0;
+            affirm k <= n;
+            affirm size(out) = k;
+            affirm forall j in 0..k: get(out, j) = false;
+        }]
+        shrinks n - k
+    {
+        out.push(false);
+        k = k + 1;
+    };
+    return out;
+};
+
+ghost struct ErasureSourceInv { pub owner: List<Int> };
+
+impl ErasureSourceInv {
+    ghost fn empty(n: Int) -> Self
+        [{ affirm n >= 0; affirm n <= 281474976710656; }]
+        [{ affirm size(return.owner) = n; affirm forall j in 0..n: get(return.owner, j) = 0 - 1; }]
+    {
+        let xs: List<Int> = [];
+        k = 0;
+        while k < n
+            [{
+                affirm k >= 0;
+                affirm k <= n;
+                affirm size(xs) = k;
+                affirm forall j in 0..k: get(xs, j) = 0 - 1;
+            }]
+            shrinks n - k
+        {
+            xs.push(0 - 1);
+            k = k + 1;
+        };
+        return Self { owner: xs };
+    };
+
+    ghost fn setOwner(self: Self, origIdx: Int, erasedIdx: Int) -> Self
+        [{ affirm origIdx >= 0; affirm origIdx < size(self.owner); }]
+        [{
+            affirm size(return.owner) = size(self.owner);
+            affirm get(return.owner, origIdx) = erasedIdx;
+            affirm forall k where k >= 0, k < size(self.owner), k != origIdx: get(return.owner, k)
+                = get(self.owner, k);
+        }]
+    {
+        xs = self.owner;
+        xs.set(origIdx, erasedIdx);
+        return Self { owner: xs };
+    };
+};
+
+ghost fn lemmaErasureSourcesUnique(sources: &List<Int>, inv: &ErasureSourceInv, i: Int, j: Int) -> Int
+    [{
+        affirm i >= 0;
+        affirm j >= 0;
+        affirm i < size(sources);
+        affirm j < size(sources);
+        affirm i != j;
+        affirm forall k in 0..size(sources): get(sources, k) >= 0;
+        affirm forall k in 0..size(sources): get(sources, k) < size(inv.owner);
+        affirm forall k in 0..size(sources): get(inv.owner, get(sources, k)) = k;
+    }]
+    [{ affirm get(sources, i) != get(sources, j); }]
+{
+    return 0;
+};
+
+fn checkErasure(orig: &FullProgram, erased: &ParsedMir12) -> Result<ErasureProjection, String>
+    [{}]
+    [{
+        affirm return is Result::Ok
+            => size((return as Result::Ok).value.types) = size(erased.types);
+        affirm return is Result::Ok
+            => size((return as Result::Ok).value.sources) = size(erased.functions);
+        affirm forall i where i >= 0, i < size(erased.functions), return is Result::Ok:
+            get((return as Result::Ok).value.sources, i) >= 0;
+        affirm forall i where i >= 0, i < size(erased.functions), return is Result::Ok:
+            get((return as Result::Ok).value.sources, i) < size(orig.functions);
+    }] ~
+{
     meta = noProgram().meta;
     meta.ghostFns = ghostRecordSet(&orig.ghostFns);
     fnDefs = defFnIndexMap(&orig.defs);
@@ -266,23 +443,45 @@ fn checkErasure(orig: &FullProgram, erased: &ParsedMir12) -> Result<ErasureProje
     if !concreteWorkerErasureMatches(&orig.defs, &workerTypes, &orig.entry, &erased.entry, true, &mut workerThunks) {
         return Result::Err { error: String::fromStr("the eraser changed a concrete worker pack binding") };
     };
+    entryCfgErr = erasedFnCfgAndLeakError(&orig.defs, &meta, &fnDefs, &orig.entry, &erased.entry);
+    if size(&entryCfgErr.bytes) > 0 { return Result::Err { error: entryCfgErr }; };
 
     let sources: List<Int> = List::withCapacity(size(&erased.functions));
-    usedOrig = BitSet::withCapacity(size(&orig.functions));
-    for ef in &erased.functions {
+    nOrig = size(&orig.functions);
+    usedOrig = makeFalseBools(nOrig);
+    ghost inv = ErasureSourceInv::empty(nOrig);
+    for ei in 0..size(&erased.functions)
+        [{
+            affirm size(sources) = ei;
+            affirm nOrig = size(orig.functions);
+            affirm size(usedOrig) = nOrig;
+            affirm size(inv.owner) = nOrig;
+            affirm forall k in 0..ei: get(sources, k) >= 0;
+            affirm forall k in 0..ei: get(sources, k) < nOrig;
+            affirm forall k in 0..ei: get(usedOrig, get(sources, k)) = true;
+            affirm forall k in 0..ei: get(inv.owner, get(sources, k)) = k;
+            affirm forall j where j >= 0, j < nOrig, get(usedOrig, j) = false:
+                get(inv.owner, j) = 0 - 1;
+        }]
+    {
+        ef = get(&erased.functions, ei);
         fname = textStrAt(&ef.header, 1);
         oi = keptFnIndex.lookup(&fname, 0 - 1);
         if oi < 0 || oi >= size(&orig.functions) {
             return Result::Err { error: String::fromStr("the eraser changed the function set") };
         };
-        if !usedOrig.insert(oi) {
+        if get(&usedOrig, oi) {
             return Result::Err { error: String::fromStr("the eraser returned one original function twice") };
         };
+        usedOrig.set(oi, true);
+        ghost inv = inv.setOwner(oi, ei);
         of = get(&orig.functions, oi);
         // Keep the source capture check bound to the same pack in the real erase reply.
         if !concreteWorkerErasureMatches(&orig.defs, &workerTypes, of, ef, false, &mut workerThunks) {
             return Result::Err { error: String::fromStr("the eraser changed a concrete worker pack binding") };
         };
+        cfgErr = erasedFnCfgAndLeakError(&orig.defs, &meta, &fnDefs, of, ef);
+        if size(&cfgErr.bytes) > 0 { return Result::Err { error: cfgErr }; };
         sources.push(oi);
     };
     if workerThunks.size() > 0 && workerTypes is Option::Some {

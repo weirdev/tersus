@@ -24,6 +24,7 @@ import mir::ownership::analysis {
     reaches
 };
 import mir::ownership::common {
+    BlockLoans,
     BlockLives,
     Context,
     MutBorrowOrigin,
@@ -32,9 +33,11 @@ import mir::ownership::common {
     FieldName,
     OwnIndex,
     LocalInfo,
+    loanFindPos,
     buildOwnIndex,
     buildOwnIndexWithSelected,
     buildLocalInfo,
+    ownBoolAt,
     needsDropFast,
     holdsOwnDropFast,
     interiorMutFast,
@@ -435,29 +438,129 @@ fn withOperands(rv: &Rvalue, os: &List<Operand>) -> Rvalue ~ {
     };
     return clone(rv);
 };
-fn rewriteOperands(cx: &Context, after: &List<Key>, operands: &List<RoleOperand>, r: &mut Rewrite) -> PreparedOperands ~ {
+ghost fn operandRewrittenNoCopy(info: &LocalInfo, ro: &RoleOperand, outOp: &Operand) -> Bool
+    [{}]
+    [{
+        affirm (*ro).consume = false => return = true;
+        affirm operandLocal((*ro).operand) < 0 => return = true;
+        affirm (*outOp) is Operand::Move => return = true;
+        affirm ownBoolAt(info.needsDrop, operandLocal((*ro).operand)) = false
+            && ownBoolAt(info.isInteriorMut, operandLocal((*ro).operand)) = false
+            => return = true;
+        affirm return = true && (*ro).consume = true && operandLocal((*ro).operand) >= 0
+            && ownBoolAt(info.needsDrop, operandLocal((*ro).operand)) = true
+            => (*outOp) is Operand::Move;
+        affirm return = true && (*ro).consume = true && operandLocal((*ro).operand) >= 0
+            && ownBoolAt(info.isInteriorMut, operandLocal((*ro).operand)) = true
+            => (*outOp) is Operand::Move;
+    }]
+{
+    if !(*ro).consume { return true; };
+    l = operandLocal(&(*ro).operand);
+    if l < 0 { return true; };
+    if ownBoolAt(&info.needsDrop, l) {
+        if (*outOp) is Operand::Move { return true; };
+        return false;
+    };
+    if ownBoolAt(&info.isInteriorMut, l) {
+        if (*outOp) is Operand::Move { return true; };
+        return false;
+    };
+    return true;
+};
+fn rewriteOneOperand(
+    cx: &Context,
+    after: &List<Key>,
+    readHere: &List<Int>,
+    counts: &mut List<Count>,
+    ro: &RoleOperand,
+    r: &mut Rewrite
+) -> Operand
+    [{}]
+    [{ affirm operandRewrittenNoCopy(cx.info, ro, return) = true; }] ~
+{
+    o = clone((*ro).operand);
+    if !(*ro).consume {
+        ghost dok0 = operandRewrittenNoCopy(&cx.info, ro, &o);
+        return o;
+    };
+    l = operandLocal(&(*ro).operand);
+    if l < 0 {
+        ghost dok1 = operandRewrittenNoCopy(&cx.info, ro, &o);
+        return o;
+    };
+    if !ownBoolAt(&cx.info.needsDrop, l) && !ownBoolAt(&cx.info.isInteriorMut, l) {
+        ghost dok2 = operandRewrittenNoCopy(&cx.info, ro, &o);
+        return o;
+    };
+    left = countOf(counts, l) -| 1;
+    next = [];
+    for c in &*counts {
+        if c.local = l { next.push(Count { local: l, count: left }); } else { next.push(clone(c)); };
+    };
+    *counts = next;
+    if left > 0 || ownBoolAt(&cx.info.isBorrowed, l) || keysHaveLocal(after, l) || intSetHas(readHere, l) {
+        (*r).errors.push("in ".concatString(&cx.function.name).concatStr(": implicit copy of ").concat(localText(&cx.function, l)).concatStr(" is not permitted; write clone(...) explicitly"));
+    };
+    mo = Operand::Move { local: l };
+    ghost dokM = operandRewrittenNoCopy(&cx.info, ro, &mo);
+    return mo;
+};
+fn rewriteOperands(cx: &Context, after: &List<Key>, operands: &List<RoleOperand>, r: &mut Rewrite) -> PreparedOperands
+    [{}]
+    [{
+        affirm size(return.operands) = size(operands);
+        affirm size(return.before) = 0;
+        affirm size(return.after) = 0;
+        affirm forall i in 0..size(operands): operandRewrittenNoCopy(cx.info, get(operands, i), get(return.operands, i))
+            = true;
+    }] ~
+{
     readHere = []; counts = [];
     for ro in operands {
         l = operandLocal(&ro.operand);
         if l >= 0 {
             if !ro.consume { readHere = intSetInsert(readHere, l); }
-            else { if boolAt(&cx.info.needsDrop, l) { counts = countAdd(&counts, l); }; };
+            else { if ownBoolAt(&cx.info.needsDrop, l) || ownBoolAt(&cx.info.isInteriorMut, l) { counts = countAdd(&counts, l); }; };
         };
     };
-    before = []; afters = []; os = [];
-    for ro in operands {
-        o = clone(ro.operand); l = operandLocal(&o);
-        if ro.consume && l >= 0 && boolAt(&cx.info.needsDrop, l) {
-            left = countOf(&counts, l) -| 1; next = [];
-            for c in &counts { if c.local = l { next.push(Count { local: l, count: left }); } else { next.push(clone(c)); }; }; counts = next;
-            if left > 0 || boolAt(&cx.info.isBorrowed, l) || keysHaveLocal(after, l) || intSetHas(&readHere, l) {
-                (*r).errors.push("in ".concatString(&cx.function.name).concatStr(": implicit copy of ").concat(localText(&cx.function, l)).concatStr(" is not permitted; write clone(...) explicitly"));
-            };
-            o = Operand::Move { local: l };
-        };
+    let before: List<Statement> = [];
+    let afters: List<Statement> = [];
+    let os: List<Operand> = [];
+    for oi in 0..size(operands)
+        [{
+            affirm size(os) = oi;
+            affirm size(before) = 0;
+            affirm size(afters) = 0;
+            affirm forall i in 0..oi: operandRewrittenNoCopy(cx.info, get(operands, i), get(os, i))
+                = true;
+        }]
+    {
+        ro = get(operands, oi);
+        o = rewriteOneOperand(cx, after, &readHere, &mut counts, &ro, &mut *r);
         os.push(o);
     };
     return PreparedOperands { before: before, after: afters, operands: os };
+};
+fn otherLiveLoanToSource(loans: &List<BlockLoans>, block: Int, index: Int, afters: &List<Key>, dest: Int, source: Int) -> Bool ~ {
+    if block < 0 || block >= size(loans) { return false; };
+    bl = &get(*loans, block);
+    stLoans = &(*bl).last;
+    if index >= 0 && index < size(&(*bl).stateIdx) {
+        uidx = get(&(*bl).stateIdx, index);
+        if uidx >= 0 && uidx < size(&(*bl).uniqueStates) { stLoans = &get((*bl).uniqueStates, uidx); };
+    };
+    for k in afters {
+        if k.local != dest && k.local != source {
+            lpos = loanFindPos(stLoans, k.local);
+            if lpos >= 0 {
+                ln = &get(*stLoans, lpos);
+                for rk in &(*ln).refs { if rk.local = source { return true; }; };
+                for vk in &(*ln).view { if vk.local = source { return true; }; };
+            };
+        };
+    };
+    return false;
 };
 fn localDirectlyUsedAfter(cx: &Context, block: Int, index: Int, target: Int) -> Bool ~ {
     bi0 = intAtDef(&cx.blockPos, block, 0 - 1);
@@ -667,7 +770,7 @@ fn rewriteAssign(p: &Program, ix: &OwnIndex, cx: &Context, block: Int, index: In
                 return singleton(Statement::Peek { local: d, rv: clone(rv) });
             };
         };
-        if rv is Rvalue::AsVariant && sourceIsCopy && source >= 0 && !boolAt(&cx.info.isBorrowed, source) && !boolAt(&cx.info.isRef, source) && (!boolAt(&cx.isProjected, source) || boolAt(&cx.isTaken, source)) && !localDirectlyUsedAfter(cx, block, index, source) {
+        if rv is Rvalue::AsVariant && sourceIsCopy && source >= 0 && !boolAt(&cx.info.isBorrowed, source) && !boolAt(&cx.info.isRef, source) && (!boolAt(&cx.isProjected, source) || boolAt(&cx.isTaken, source)) && !localDirectlyUsedAfter(cx, block, index, source) && !otherLiveLoanToSource(&cx.loans, block, index, &afters, d, source) {
             av = rv as Rvalue::AsVariant;
             return singleton(Statement::Assign { local: d, rv: Rvalue::AsVariant { o: Operand::Move { local: source }, defId: av.defId, name: clone(av.name) } });
         };
@@ -864,28 +967,61 @@ fn mutRefMutationTag(p: &Program, ix: &OwnIndex, cx: &Context, d: &LocalDecl, st
     if (*d).named { for b in &(*d).name.bytes { if toInt(b) = 64 || toInt(b) = 126 { return String::new(); }; }; };
     return mutRefPlaceTag(p, ix, cx, (*d).id, steps);
 };
+ghost fn stmtHasNoCopy(st: &Statement) -> Bool
+    [{}]
+    [{
+        affirm (*st) is Statement::Assign && ((*st) as Statement::Assign).rv is Rvalue::Borrow
+            => return = true;
+        affirm (*st) is Statement::Assign && ((*st) as Statement::Assign).rv is Rvalue::Use
+            => return = true;
+        affirm (*st) is Statement::Assign && ((*st) as Statement::Assign).rv is Rvalue::Deref
+            => return = true;
+        affirm (*st) is Statement::Assign && !(((*st) as Statement::Assign).rv is Rvalue::Copy)
+            => return = true;
+        affirm (*st) is Statement::Drop => return = true;
+        affirm (*st) is Statement::Assign && ((*st) as Statement::Assign).rv is Rvalue::Copy
+            => return = false;
+    }]
+{
+    if (*st) is Statement::Assign {
+        if ((*st) as Statement::Assign).rv is Rvalue::Copy { return false; };
+        return true;
+    };
+    if (*st) is Statement::Peek {
+        if ((*st) as Statement::Peek).rv is Rvalue::Copy { return false; };
+        return true;
+    };
+    if (*st) is Statement::AssignRef {
+        if ((*st) as Statement::AssignRef).rv is Rvalue::Copy { return false; };
+        return true;
+    };
+    return true;
+};
 // Native code stores over the place, so what it owned is freed here, through a shallow copy that owns it
-fn releaseReferent(p: &Program, ix: &OwnIndex, cx: &Context, root: Int, steps: &List<RefStep>, r: &mut Rewrite) -> List<Statement> ~ {
+fn releaseReferent(p: &Program, ix: &OwnIndex, cx: &Context, root: Int, steps: &List<RefStep>, r: &mut Rewrite) -> List<Statement>
+    [{}]
+    [{ affirm forall i in 0..size(return): stmtHasNoCopy(get(return, i)) = true; }] ~
+{
+    let emptyOut: List<Statement> = [];
     isMutRef = boolAt(&cx.info.isMutRef, root);
     isMutParam = !isMutRef && intSetHas(cx.function.mutBorrowed, root);
     isOwnedPlace = !isMutRef && !isMutParam && size(steps) > 0;
-    if !isMutRef && !isMutParam && !isOwnedPlace { return []; };
+    if !isMutRef && !isMutParam && !isOwnedPlace { return emptyOut; };
     rpos = intAtDef(&cx.info.pos, root, 0 - 1);
-    if rpos < 0 || rpos >= size(cx.function.locals) { return []; };
+    if rpos < 0 || rpos >= size(cx.function.locals) { return emptyOut; };
     refType = get(&cx.function.locals, rpos).ty;
     baseTy = clone(refType);
     if refType is Type::TMutRef {
         baseTy = clone(Box::unbox((refType as Type::TMutRef).inner));
         isMutParam = false;
     } else if refType is Type::TRef {
-        return [];
+        return emptyOut;
     };
     placeTy = stepsType(p, &baseTy, steps);
-    if !needsDropFast(p, ix, &placeTy) { return []; };
-    out = []; place = root;
+    if !needsDropFast(p, ix, &placeTy) { return emptyOut; };
+    place = root;
     if size(steps) > 0 {
         place = freshLocal(&mut *r, Type::TMutRef { inner: Box::new(clone(placeTy)), lt: Lifetime::LScoped });
-        out.push(Statement::Assign { local: place, rv: Rvalue::Borrow { root: root, steps: clone(steps), mutable: true } });
     };
     old = 0;
     if size(steps) = 0 && isMutParam {
@@ -896,13 +1032,33 @@ fn releaseReferent(p: &Program, ix: &OwnIndex, cx: &Context, root: Int, steps: &
     } else {
         old = freshTaggedLocal(&mut *r, placeTy, mutRefPlaceTag(p, ix, cx, root, steps));
     };
-    if size(steps) = 0 && isMutParam {
-        out.push(Statement::Assign { local: old, rv: Rvalue::Use { o: Operand::Copy { local: root } } });
-    } else {
-        out.push(Statement::Assign { local: old, rv: Rvalue::Deref { o: Operand::Copy { local: place } } });
+    sDrop = Statement::Drop { local: old };
+    ghost dd0 = stmtHasNoCopy(&sDrop);
+    if size(steps) > 0 {
+        sBor = Statement::Assign { local: place, rv: Rvalue::Borrow { root: root, steps: clone(steps), mutable: true } };
+        sRead = Statement::Assign { local: old, rv: Rvalue::Deref { o: Operand::Copy { local: place } } };
+        ghost db0 = stmtHasNoCopy(&sBor);
+        ghost dr0 = stmtHasNoCopy(&sRead);
+        let outA: List<Statement> = [];
+        outA.push(sBor);
+        outA.push(sRead);
+        outA.push(sDrop);
+        return outA;
     };
-    out.push(Statement::Drop { local: old });
-    return out;
+    if isMutParam {
+        sRead = Statement::Assign { local: old, rv: Rvalue::Use { o: Operand::Copy { local: root } } };
+        ghost dr1 = stmtHasNoCopy(&sRead);
+        let outB: List<Statement> = [];
+        outB.push(sRead);
+        outB.push(sDrop);
+        return outB;
+    };
+    sRead = Statement::Assign { local: old, rv: Rvalue::Deref { o: Operand::Copy { local: root } } };
+    ghost dr2 = stmtHasNoCopy(&sRead);
+    let outC: List<Statement> = [];
+    outC.push(sRead);
+    outC.push(sDrop);
+    return outC;
 };
 fn rewriteStatement(p: &Program, ix: &OwnIndex, cx: &Context, block: Int, index: Int, after: &List<Key>, st: &Statement, r: &mut Rewrite) -> List<Statement> ~ {
     if st is Statement::AssignRef {
@@ -967,9 +1123,52 @@ fn rewriteStatement(p: &Program, ix: &OwnIndex, cx: &Context, block: Int, index:
     };
     return singleton(clone(st));
 };
-fn rewriteTerminator(p: &Program, ix: &OwnIndex, cx: &Context, out: &List<Key>, term: &Terminator, r: &mut Rewrite) -> PreparedTerm ~ {
-    if term is Terminator::Call {
-        c = term as Terminator::Call;
+fn rewriteOnceCallTerm(cx: &Context, out: &List<Key>, callee: &Operand, cArgs: &List<Operand>, lent: &List<Bool>, dest: Int, next: Int, r: &mut Rewrite) -> PreparedTerm
+    [{}]
+    [{
+        affirm size(return.before) = 0;
+        affirm return.term is Terminator::Call;
+        affirm (return.term as Terminator::Call).dest = dest;
+        affirm (return.term as Terminator::Call).next = next;
+        affirm size((return.term as Terminator::Call).args) = size(cArgs);
+    }] ~
+{
+    let args1: List<RoleOperand> = [];
+    args1.push(role(clone(callee), true));
+    for i in 0..size(cArgs)
+        [{ affirm size(args1) = 1 + i; }]
+    {
+        consumeArg = i >= size(lent) || !get(lent, i);
+        p4v4 = role(clone(get(cArgs, i)), consumeArg);
+        args1.push(p4v4);
+    };
+    ops1 = rewriteOperands(cx, forgetLocal(out, dest), &args1, &mut *r);
+    newCallee = clone(get(&ops1.operands, 0));
+    let rest: List<Operand> = [];
+    for j in 1..size(&ops1.operands)
+        [{ affirm size(rest) = j - 1; }]
+    {
+        rest.push(clone(get(&ops1.operands, j)));
+    };
+    return PreparedTerm { before: ops1.before, term: Terminator::Call { callee: newCallee, args: rest, dest: dest, next: next } };
+};
+fn rewriteTerminator(p: &Program, ix: &OwnIndex, cx: &Context, out: &List<Key>, term: &Terminator, r: &mut Rewrite) -> PreparedTerm
+    [{}]
+    [{
+        affirm size(return.before) = 0;
+        affirm (*term) is Terminator::Call => return.term is Terminator::Call;
+        affirm (*term) is Terminator::Call
+            => (return.term as Terminator::Call).dest = ((*term) as Terminator::Call).dest;
+        affirm (*term) is Terminator::Call
+            => (return.term as Terminator::Call).next = ((*term) as Terminator::Call).next;
+        affirm (*term) is Terminator::Call
+            => size((return.term as Terminator::Call).args)
+                = size(((*term) as Terminator::Call).args);
+        affirm !((*term) is Terminator::Call) => return.term === (*term);
+    }] ~
+{
+    if (*term) is Terminator::Call {
+        c = (*term) as Terminator::Call;
         lent = borrowedArguments(p, ix, cx, &c.callee, size(c.args));
         calleeOnce = false;
         cl = operandLocal(&c.callee);
@@ -980,17 +1179,19 @@ fn rewriteTerminator(p: &Program, ix: &OwnIndex, cx: &Context, out: &List<Key>, 
                 if cty is Type::TBoxedClosure && closureModeConsumes((cty as Type::TBoxedClosure).mode) { calleeOnce = true; };
             };
         };
-        args = [];
-        if calleeOnce { args.push(role(clone(c.callee), true)); };
-        for i in 0..size(c.args) { if i < size(lent) { p4v4 = role(clone(get(&c.args, i)), !get(&lent, i)); args.push(p4v4); }; };
-        ops = rewriteOperands(cx, forgetLocal(out, c.dest), &args, &mut *r);
-        if calleeOnce && size(&ops.operands) > 0 {
-            newCallee = clone(get(&ops.operands, 0));
-            rest = [];
-            for j in 1..size(&ops.operands) { rest.push(clone(get(&ops.operands, j))); };
-            return PreparedTerm { before: ops.before, term: Terminator::Call { callee: newCallee, args: rest, dest: c.dest, next: c.next } };
+        if calleeOnce {
+            return rewriteOnceCallTerm(cx, out, &c.callee, &c.args, &lent, c.dest, c.next, &mut *r);
         };
-        return PreparedTerm { before: ops.before, term: Terminator::Call { callee: clone(c.callee), args: ops.operands, dest: c.dest, next: c.next } };
+        let args0: List<RoleOperand> = [];
+        for i in 0..size(&c.args)
+            [{ affirm size(args0) = i; }]
+        {
+            consumeArg = i >= size(&lent) || !get(&lent, i);
+            p4v4 = role(clone(get(&c.args, i)), consumeArg);
+            args0.push(p4v4);
+        };
+        ops0 = rewriteOperands(cx, forgetLocal(out, c.dest), &args0, &mut *r);
+        return PreparedTerm { before: ops0.before, term: Terminator::Call { callee: clone(c.callee), args: ops0.operands, dest: c.dest, next: c.next } };
     };
     return PreparedTerm { before: [], term: clone(term) };
 };
@@ -2077,13 +2278,14 @@ fn isViewBlockUndisturbed(
     owners: &List<ViewOwner>,
     viewSeq: &SeqIndexAccess
 ) -> Bool ~ {
+    interiorView = boolAt(&cx.info.isInteriorMut, viewLocal);
     for i in 0..size((*b).stmts) {
         if i < size(&(*lives).afters) {
             st = &get((*b).stmts, i);
             sd = stmtDef(st);
             skipDef = sd = viewLocal || (excludeSelf && sd >= 0 && intSetHas(selfViews, sd));
             if !skipDef && (anyDepLive(get(&(*lives).afters, i), deps) || anyDepUsed(st, deps)) {
-                found = disturbance(cx, (*b).id, i, st, owners);
+                found = disturbance(cx, (*b).id, i, st, owners, interiorView, deps);
                 if found.owner >= 0 { return false; };
             };
         };
@@ -2100,7 +2302,7 @@ fn isViewBlockUndisturbed(
                 if ol >= 0 && intSetHas(deps, ol) { passed = true; };
             };
             if anyDepLive(&(*lives).out, deps) || passed {
-                found = callDisturbance(p, ix, cx, (*b).id, size((*b).stmts), &(*b).term, owners, viewSeq);
+                found = callDisturbance(p, ix, cx, (*b).id, size((*b).stmts), &(*b).term, owners, viewSeq, true, interiorView, deps);
                 if found.owner >= 0 { return false; };
             };
         };
@@ -2255,23 +2457,52 @@ fn seqIndexOf(p: &Program, ix: &OwnIndex, cx: &Context, local: Int) -> SeqIndexA
     };
     return seqIndexOfCallDest(p, ix, cx, local);
 };
-fn reachesOwner(cx: &Context, block: Int, index: Int, l: Int, owners: &List<ViewOwner>) -> Int ~ {
+struct SimpleBorrowRoot { pub root: Int, pub steps: List<RefStep> };
+impl Clone for SimpleBorrowRoot { };
+
+fn stepDisjointFromField(steps: &List<RefStep>, field: &String) -> Bool ~ {
+    if size(field.bytes) = 0 || size(steps) = 0 { return false; };
+    s0 = get(steps, 0);
+    if s0 is RefStep::Field { return (s0 as RefStep::Field).field != *field; };
+    if s0 is RefStep::TupleIndex { return String::fromInt((s0 as RefStep::TupleIndex).index) != *field; };
+    return false;
+};
+
+fn directOwnerWithSteps(cx: &Context, l: Int, steps: &List<RefStep>, owners: &List<ViewOwner>) -> Int ~ {
     if l < 0 { return 0 - 1; };
-    if ownerIn(owners, l) { return l; };
+    canSplit = !boolAt(&cx.info.isRef, l) && size(steps) > 0;
+    for o in owners {
+        if o.local = l {
+            if !canSplit || !stepDisjointFromField(steps, &o.field) { return l; };
+        };
+    };
+    return 0 - 1;
+};
+
+fn reachesOwnerWithSteps(cx: &Context, block: Int, index: Int, l: Int, steps: &List<RefStep>, owners: &List<ViewOwner>) -> Int ~ {
+    if l < 0 { return 0 - 1; };
+    if ownerIn(owners, l) {
+        if !boolAt(&cx.info.isRef, l) && size(steps) > 0 {
+            hitDirect = directOwnerWithSteps(cx, l, steps, owners);
+            if hitDirect >= 0 { return hitDirect; };
+        } else {
+            return l;
+        };
+    };
     if boolAt(&cx.info.isMutRef, l) {
         // If `l` is solely a `&mut` borrow of a non-`mayHoldMutRef` local `root` (e.g. `&mut it`
         // for a read-only borrowing iterator), mutating through `l` can only disturb `root`, never
         // a backing owner reached through a shared reference field of `root`.
         onlySimpleRoot = true;
-        simpleRoots = [];
+        let simpleRoots: List<SimpleBorrowRoot> = [];
         for b in &cx.function.blocks {
             for st in &b.stmts {
                 if st is Statement::Assign && (st as Statement::Assign).local = l {
                     rv = (st as Statement::Assign).rv;
                     if rv is Rvalue::Borrow && (rv as Rvalue::Borrow).mutable {
-                        br = (rv as Rvalue::Borrow).root;
-                        if br >= 0 && !boolAt(&cx.info.mayHoldMutRef, br) {
-                            simpleRoots.push(br);
+                        brv = rv as Rvalue::Borrow;
+                        if brv.root >= 0 && !boolAt(&cx.info.mayHoldMutRef, brv.root) {
+                            simpleRoots.push(SimpleBorrowRoot { root: brv.root, steps: clone(brv.steps) });
                         } else {
                             onlySimpleRoot = false;
                         };
@@ -2284,26 +2515,40 @@ fn reachesOwner(cx: &Context, block: Int, index: Int, l: Int, owners: &List<View
         };
         if onlySimpleRoot && size(&simpleRoots) > 0 {
             for sr in &simpleRoots {
-                if ownerIn(owners, sr) { return sr; };
+                hitSr = directOwnerWithSteps(cx, sr.root, &sr.steps, owners);
+                if hitSr >= 0 { return hitSr; };
                 for o in owners {
-                    if reaches(&cx.loans, &cx.info, block, index, sr, o.local, false) { return o.local; };
+                    if o.local != sr.root && reaches(&cx.loans, &cx.info, block, index, sr.root, o.local, false) { return o.local; };
                 };
             };
             return 0 - 1;
         };
     } else if !boolAt(&cx.info.mayHoldMutRef, l) {
         for o in owners {
-            if reaches(&cx.loans, &cx.info, block, index, l, o.local, false) { return o.local; };
+            if o.local != l && reaches(&cx.loans, &cx.info, block, index, l, o.local, false) { return o.local; };
         };
         return 0 - 1;
     };
     for o in owners {
-        if reaches(&cx.loans, &cx.info, block, index, l, o.local, true) { return o.local; };
+        if o.local != l && reaches(&cx.loans, &cx.info, block, index, l, o.local, true) { return o.local; };
     };
     return 0 - 1;
 };
 
-fn disturbance(cx: &Context, block: Int, index: Int, st: &Statement, owners: &List<ViewOwner>) -> Disturbed ~ {
+fn reachesOwner(cx: &Context, block: Int, index: Int, l: Int, owners: &List<ViewOwner>) -> Int ~ {
+    let noSteps: List<RefStep> = [];
+    return reachesOwnerWithSteps(cx, block, index, l, &noSteps, owners);
+};
+
+fn disturbance(
+    cx: &Context,
+    block: Int,
+    index: Int,
+    st: &Statement,
+    owners: &List<ViewOwner>,
+    interiorView: Bool,
+    rawDeps: &List<Int>
+) -> Disturbed ~ {
     d = stmtDef(st);
     if d >= 0 && ownerIn(owners, d) { return Disturbed { how: String::fromStr("is given another value"), owner: d }; };
     if st is Statement::ScopeEnd {
@@ -2318,19 +2563,25 @@ fn disturbance(cx: &Context, block: Int, index: Int, st: &Statement, owners: &Li
         };
     };
     if st is Statement::AssignRef {
-        ro = reachesOwner(cx, block, index, (st as Statement::AssignRef).local, owners);
-        if ro >= 0 { return Disturbed { how: String::fromStr("is changed through a reference"), owner: ro }; };
+        ar = st as Statement::AssignRef;
+        if !(interiorView && intSetHas(rawDeps, ar.local)) {
+            ro = reachesOwnerWithSteps(cx, block, index, ar.local, &ar.steps, owners);
+            if ro >= 0 { return Disturbed { how: String::fromStr("is changed through a reference"), owner: ro }; };
+        };
     };
     sr = swapRefRoot(st);
-    if sr >= 0 {
+    if sr >= 0 && !(interiorView && intSetHas(rawDeps, sr)) {
         sro = reachesOwner(cx, block, index, sr, owners);
         if sro >= 0 { return Disturbed { how: String::fromStr("is changed through a reference"), owner: sro }; };
     };
     if st is Statement::Assign {
         rv = (st as Statement::Assign).rv;
         if rv is Rvalue::Borrow && (rv as Rvalue::Borrow).mutable {
-            bro = reachesOwner(cx, block, index, (rv as Rvalue::Borrow).root, owners);
-            if bro >= 0 { return Disturbed { how: String::fromStr("is lent for updating"), owner: bro }; };
+            brv = rv as Rvalue::Borrow;
+            if !(interiorView && intSetHas(rawDeps, brv.root)) {
+                bro = reachesOwnerWithSteps(cx, block, index, brv.root, &brv.steps, owners);
+                if bro >= 0 { return Disturbed { how: String::fromStr("is lent for updating"), owner: bro }; };
+            };
         };
         if rv is Rvalue::ReadField && takesAt(cx, block, index) {
             read = rv as Rvalue::ReadField;
@@ -2348,14 +2599,26 @@ fn disturbance(cx: &Context, block: Int, index: Int, st: &Statement, owners: &Li
     return untouched();
 };
 
-fn callDisturbance(p: &Program, ix: &OwnIndex, cx: &Context, block: Int, termIdx: Int, term: &Terminator, owners: &List<ViewOwner>, viewSeq: &SeqIndexAccess) -> Disturbed ~ {
+fn callDisturbance(
+    p: &Program,
+    ix: &OwnIndex,
+    cx: &Context,
+    block: Int,
+    termIdx: Int,
+    term: &Terminator,
+    owners: &List<ViewOwner>,
+    viewSeq: &SeqIndexAccess,
+    checkDest: Bool,
+    interiorView: Bool,
+    rawDeps: &List<Int>
+) -> Disturbed ~ {
     if !(term is Terminator::Call) { return untouched(); };
     call = term as Terminator::Call;
-    if ownerIn(owners, call.dest) { return Disturbed { how: String::fromStr("is given another value"), owner: call.dest }; };
+    if checkDest && ownerIn(owners, call.dest) { return Disturbed { how: String::fromStr("is given another value"), owner: call.dest }; };
     cl = operandLocal(&call.callee);
     if cl >= 0 {
         if ownerIn(owners, cl) { return Disturbed { how: String::fromStr("is moved"), owner: cl }; };
-        if boolAt(&cx.info.isMutRef, cl) || boolAt(&cx.info.mayHoldMutRef, cl) {
+        if (boolAt(&cx.info.isMutRef, cl) || boolAt(&cx.info.mayHoldMutRef, cl)) && !(interiorView && intSetHas(rawDeps, cl)) {
             cro = reachesOwner(cx, block, termIdx, cl, owners);
             if cro >= 0 { return Disturbed { how: String::fromStr("is changed through a reference"), owner: cro }; };
         };
@@ -2366,7 +2629,7 @@ fn callDisturbance(p: &Program, ix: &OwnIndex, cx: &Context, block: Int, termIdx
         l = operandLocal(get(&call.args, i));
         if ownerIn(owners, l) && (i >= size(args) || !get(&args, i)) { return Disturbed { how: String::fromStr("is moved"), owner: l }; };
         mayMutArg = boolAt(&cx.info.isMutRef, l) || (boolAt(&cx.info.mayHoldMutRef, l) && (i >= size(args) || !get(&args, i) || (i < size(mutArgs) && get(&mutArgs, i))));
-        if l >= 0 && mayMutArg {
+        if l >= 0 && mayMutArg && !(interiorView && intSetHas(rawDeps, l)) {
             disjointSeq = false;
             if viewSeq.valid && viewSeq.hasIndex {
                 ms = seqIndexOf(p, ix, cx, l);
@@ -2387,6 +2650,9 @@ fn viewErrInBlock(
     b: &MirBlock,
     lives: &BlockLives,
     viewLocal: Int,
+    interiorView: Bool,
+    rawDeps: &List<Int>,
+    deps: &List<Int>,
     owners: &List<ViewOwner>,
     viewSeq: &SeqIndexAccess
 ) -> Disturbed ~ {
@@ -2394,18 +2660,23 @@ fn viewErrInBlock(
     for i in 0..size(b.stmts) {
         if hit.owner < 0 && i < size((*lives).afters) {
             st = get(&b.stmts, i);
-            if stmtDef(st) != viewLocal && (keysHaveLocal(get(&(*lives).afters, i), viewLocal) || usesLocal(st, viewLocal)) {
-                found = disturbance(cx, b.id, i, st, owners);
+            if stmtDef(st) != viewLocal && (anyDepLive(get(&(*lives).afters, i), deps) || anyDepUsed(st, deps)) {
+                found = disturbance(cx, b.id, i, st, owners, interiorView, rawDeps);
                 if found.owner >= 0 { hit = found; };
             };
         };
     };
     if hit.owner < 0 && b.term is Terminator::Call {
         call = b.term as Terminator::Call;
-        passed = operandLocal(&call.callee) = viewLocal || reaches(&cx.loans, &cx.info, b.id, size(b.stmts), operandLocal(&call.callee), viewLocal, false);
-        for o in &call.args { if operandLocal(o) = viewLocal { passed = true; }; };
-        if keysHaveLocal(&(*lives).out, viewLocal) || passed {
-            found = callDisturbance(p, ix, cx, b.id, size(b.stmts), &b.term, owners, viewSeq);
+        cl = operandLocal(&call.callee);
+        passed = (cl >= 0 && intSetHas(deps, cl)) || reaches(&cx.loans, &cx.info, b.id, size(b.stmts), cl, viewLocal, false);
+        for o in &call.args {
+            ol = operandLocal(o);
+            if ol >= 0 && intSetHas(deps, ol) { passed = true; };
+        };
+        depLiveOut = anyDepLive(&(*lives).out, deps);
+        if depLiveOut || passed {
+            found = callDisturbance(p, ix, cx, b.id, size(b.stmts), &b.term, owners, viewSeq, depLiveOut, interiorView, rawDeps);
             if found.owner >= 0 { hit = found; };
         };
     };
@@ -2416,6 +2687,12 @@ fn viewErrors(p: &Program, ix: &OwnIndex, cx: &Context, sources: &List<Alias>) -
     if size(sources) = 0 { return out; };
     for a in sources {
         if a.source >= 0 && (boolAt(&cx.info.needsDrop, a.local) || boolAt(&cx.info.isInteriorMut, a.local)) && !boolAt(&cx.allViewPeeks, a.local) {
+            interiorView = boolAt(&cx.info.isInteriorMut, a.local);
+            rawDeps = viewDependents(p, ix, cx, a.local);
+            let deps: List<Int> = [];
+            for dl in &rawDeps {
+                if dl = a.local || !boolAt(&cx.info.isMutRef, dl) { deps.push(dl); };
+            };
             rawOwners = viewOwners(p, ix, &cx.function, &cx.info, sources, a.local);
             owners = [];
             for o in &rawOwners {
@@ -2431,9 +2708,9 @@ fn viewErrors(p: &Program, ix: &OwnIndex, cx: &Context, sources: &List<Alias>) -
                     b = get(&cx.function.blocks, bi);
                     lIdx = livesIndex(&cx.afters, bi, b.id);
                     bh = if lIdx >= 0 && lIdx < size(cx.afters) {
-                        viewErrInBlock(p, ix, cx, b, &get(cx.afters, lIdx), a.local, &owners, &viewSeq)
+                        viewErrInBlock(p, ix, cx, b, &get(cx.afters, lIdx), a.local, interiorView, &rawDeps, &deps, &owners, &viewSeq)
                     } else {
-                        viewErrInBlock(p, ix, cx, b, &emptyLivesV, a.local, &owners, &viewSeq)
+                        viewErrInBlock(p, ix, cx, b, &emptyLivesV, a.local, interiorView, &rawDeps, &deps, &owners, &viewSeq)
                     };
                     if bh.owner >= 0 { hit = bh; at = b.id; };
                 };
@@ -2454,17 +2731,41 @@ fn viewErrors(p: &Program, ix: &OwnIndex, cx: &Context, sources: &List<Alias>) -
 };
 fn copyErrors(p: &Program, ix: &OwnIndex, f: &Function) -> List<String> ~ {
     out = [];
-    for b in &f.blocks { for st in &b.stmts {
-        if st is Statement::Assign && (st as Statement::Assign).rv is Rvalue::Copy {
-            d = (st as Statement::Assign).local;
-            dty = getLocal(f, d).ty;
-            if holdsOwnDropFast(p, ix, &dty) {
-                out.push("in ".concatString(&f.name).concatStr(", block ").concat(String::fromInt(b.id)).concatStr(": ").concat(localText(f, d)).concatStr(" would be a copy of a value with a drop that has no Clone of its own, which frees it twice"));
-            } else if interiorMutFast(p, ix, &dty) {
-                out.push("in ".concatString(&f.name).concatStr(", block ").concat(String::fromInt(b.id)).concatStr(": ").concat(localText(f, d)).concatStr(" would be a shallow copy of an interior-mutable value that cannot be copied"));
+    for b in &f.blocks {
+        for st in &b.stmts {
+            hasCopy = false;
+            d = 0 - 1;
+            dty = Type::TInt;
+            if st is Statement::Assign && (st as Statement::Assign).rv is Rvalue::Copy {
+                d = (st as Statement::Assign).local;
+                dty = getLocal(f, d).ty;
+                hasCopy = true;
+            } else if st is Statement::Peek && (st as Statement::Peek).rv is Rvalue::Copy {
+                d = (st as Statement::Peek).local;
+                dty = getLocal(f, d).ty;
+                hasCopy = true;
+            } else if st is Statement::AssignRef && (st as Statement::AssignRef).rv is Rvalue::Copy {
+                ar = st as Statement::AssignRef;
+                d = ar.local;
+                refTy = getLocal(f, ar.local).ty;
+                baseTy = clone(refTy);
+                if refTy is Type::TMutRef {
+                    baseTy = clone(Box::unbox((refTy as Type::TMutRef).inner));
+                } else if refTy is Type::TRef {
+                    baseTy = clone(Box::unbox((refTy as Type::TRef).inner));
+                };
+                dty = stepsType(p, &baseTy, &ar.steps);
+                hasCopy = true;
+            };
+            if hasCopy {
+                if holdsOwnDropFast(p, ix, &dty) {
+                    out.push("in ".concatString(&f.name).concatStr(", block ").concat(String::fromInt(b.id)).concatStr(": ").concat(localText(f, d)).concatStr(" would be a copy of a value with a drop that has no Clone of its own, which frees it twice"));
+                } else if interiorMutFast(p, ix, &dty) {
+                    out.push("in ".concatString(&f.name).concatStr(", block ").concat(String::fromInt(b.id)).concatStr(": ").concat(localText(f, d)).concatStr(" would be a shallow copy of an interior-mutable value that cannot be copied"));
+                };
             };
         };
-    }; };
+    };
     return out;
 };
 fn ownFunction(p: &Program, ix: &OwnIndex, original: &Function) -> OwnedFunction ~ {
@@ -2552,16 +2853,33 @@ fn ownStripe(p: &Program, ix: &OwnIndex, order: &List<Int>, workers: Int, w: Int
     return OwnStripeOut { ok: true, items: out };
 };
 
-fn scatterOwnSlots(items: List<OwnSlot>, outFns: &mut List<Function>) -> Int ~ {
+fn scatterOwnSlots(items: List<OwnSlot>, outFns: &mut List<Function>, filled: &mut List<Bool>) -> Int
+    [{ affirm size(*outFns) = size(*filled); }]
+    [{ affirm size(*outFns) = size(*filled); affirm return >= 0; affirm return <= size(items); }] ~
+{
+    nItems = size(&items);
     xs = items;
-    while size(&xs) > 0 [{ affirm size(xs) >= 0; }] shrinks size(xs) {
+    added = 0;
+    while size(&xs) > 0
+        [{
+            affirm size(xs) >= 0;
+            affirm size(*outFns) = size(*filled);
+            affirm added >= 0;
+            affirm added + size(xs) <= nItems;
+        }]
+        shrinks size(xs)
+    {
         (xs2, it) = listPopValue(xs);
         xs = xs2;
         if it.idx >= 0 && it.idx < size(outFns) {
             outFns.set(it.idx, it.func);
+            if !get(&*filled, it.idx) {
+                (*filled).set(it.idx, true);
+                added = added + 1;
+            };
         };
     };
-    return 0;
+    return added;
 };
 
 fn insertOwnershipWithSelected(p: &Program, selected: &List<SelectedBinding>) -> OwnedProgram ~ {
@@ -2571,6 +2889,7 @@ fn insertOwnershipWithSelected(p: &Program, selected: &List<SelectedBinding>) ->
     entry = ownFunction(p, &ix, &p.entry);
     if size(&entry.errors) > 0 { return insertOwnershipSerial(p, &ix); };
     order = lptFnOrder(&p.functions);
+    if size(&order) != nFns { return insertOwnershipSerial(p, &ix); };
     (s0, s1, s2, s3) = parallel(
         fn(self) -> OwnStripeOut ~ => ownStripe(p, &ix, &order, 4, 0),
         fn(self) -> OwnStripeOut ~ => ownStripe(p, &ix, &order, 4, 1),
@@ -2579,7 +2898,9 @@ fn insertOwnershipWithSelected(p: &Program, selected: &List<SelectedBinding>) ->
     );
     if !s0.ok || !s1.ok || !s2.ok || !s3.ok { return insertOwnershipSerial(p, &ix); };
     let outFns: List<Function> = [];
-    for fi in 0..nFns {
+    for fi in 0..nFns
+        [{ affirm size(outFns) = fi; }]
+    {
         outFns.push(Function {
             defId: 0 - 1, name: String::new(), meta: clone(entry.function.meta),
             params: [], hasReturn: false, returns: Type::TInt,
@@ -2587,10 +2908,12 @@ fn insertOwnershipWithSelected(p: &Program, selected: &List<SelectedBinding>) ->
             locals: [], blocks: []
         });
     };
-    d0 = scatterOwnSlots(s0.items, &mut outFns);
-    d1 = scatterOwnSlots(s1.items, &mut outFns);
-    d2 = scatterOwnSlots(s2.items, &mut outFns);
-    d3 = scatterOwnSlots(s3.items, &mut outFns);
+    filled = makeBools(nFns, false);
+    c0 = scatterOwnSlots(s0.items, &mut outFns, &mut filled);
+    c1 = scatterOwnSlots(s1.items, &mut outFns, &mut filled);
+    c2 = scatterOwnSlots(s2.items, &mut outFns, &mut filled);
+    c3 = scatterOwnSlots(s3.items, &mut outFns, &mut filled);
+    if c0 + c1 + c2 + c3 != nFns { return insertOwnershipSerial(p, &ix); };
     return OwnedProgram { program: Program { defs: clone(p.defs), functions: outFns, entry: entry.function, types: clone(p.types), meta: clone(p.meta) }, errors: [] };
 };
 fn insertOwnership(p: &Program) -> OwnedProgram ~ {
