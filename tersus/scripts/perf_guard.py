@@ -503,7 +503,9 @@ def cmd_summarize_unit(args: argparse.Namespace) -> int:
             rows.append(f"| Peak RSS | `{rss_str}` |")
 
     val_run_limit = (budgets.get("bootstrap_max_val_run_s") or {}).get(args.unit)
+    val_encode_limit = (budgets.get("bootstrap_max_val_encode_s") or {}).get(args.unit)
     val_run_fail = None
+    val_encode_fail = None
     for p in key_phases:
         if p in phases:
             secs = phases[p]["ms"] / 1000.0
@@ -511,13 +513,17 @@ def cmd_summarize_unit(args: argparse.Namespace) -> int:
                 rows.append(f"| `{p}` (budget {val_run_limit}s) | `{secs:.2f}s` |")
                 if secs > val_run_limit:
                     val_run_fail = f"`{args.unit}` val_run {secs:.2f}s > budget {val_run_limit}s"
+            elif p == "val_encode" and val_encode_limit is not None:
+                rows.append(f"| `{p}` (budget {val_encode_limit}s) | `{secs:.2f}s` |")
+                if secs > val_encode_limit:
+                    val_encode_fail = f"`{args.unit}` val_encode {secs:.2f}s > budget {val_encode_limit}s"
             else:
                 rows.append(f"| `{p}` | `{secs:.2f}s` |")
 
     md = "\n".join(rows) + "\n"
     print(md)
     append_step_summary(md)
-    failures = [f for f in (rss_fail, val_run_fail) if f]
+    failures = [f for f in (rss_fail, val_run_fail, val_encode_fail) if f]
     if failures:
         for f in failures:
             print(f"PERF GUARD FAILED: {f}", file=sys.stderr)
