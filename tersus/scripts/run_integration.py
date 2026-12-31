@@ -100,6 +100,9 @@ def manifest(compiler):
                 native('parser_unicode', ('data', 'parser'), entry_finish=True),
                 python('formatter_cli'),
                 python('check_format'),
+                native('worker_pack_origins', mir, (compiler,), entry_finish=True),
+                python('check_pack_origins'),
+                Suite('raw-task-source', ['python3', 'scripts/update_raw_task_source.py', '--check']),
             ]),
             Lane(1, [
                 python('proof_entry_provenance'),
@@ -122,6 +125,7 @@ def manifest(compiler):
                 *both('inproc_workers'),
                 *both('os_linux_freestanding'),
                 native('failure_workers', mir),
+                native('native_interfaces', mir, checked=False, entry_finish=True),
             ]),
         ]),
         Bucket('integration-patterns-a', [Lane(4, [
@@ -136,7 +140,10 @@ def manifest(compiler):
                 python('profile_build', env=('TERSUS_THINLTO_JOBS=2',)),
                 python('profile_entry', env=('TERSUS_THINLTO_JOBS=2',)),
             ]),
-            Lane(2, [native('mir_passes_and_cli_p2', mir, entry_finish=True)]),
+            Lane(2, [
+                native('mir_passes_and_cli_p2', mir, entry_finish=True),
+                native('cache_and_seed_refusal', ('compiler',), entry_finish=True),
+            ]),
         ]),
         Bucket('integration-patterns-b2', [
             Lane(2, [patterns('b2b')]),
@@ -147,15 +154,11 @@ def manifest(compiler):
         ]),
         Bucket('integration-runtime-a', [
             Lane(2, [
-                native('worker_pack_origins', mir, (compiler,), entry_finish=True),
-                python('check_pack_origins'),
-                Suite('raw-task-source', ['python3', 'scripts/update_raw_task_source.py', '--check']),
                 python('test_supervisor'),
                 Suite('differential_backends', ['python3', '-B', 'scripts/testing/differential.py', compiler, '--suite', 'backends']),
                 Suite('differential_codec', ['python3', '-B', 'scripts/testing/differential.py', compiler, '--suite', 'codec']),
             ]),
             Lane(2, [
-                native('cache_and_seed_refusal', ('compiler',), entry_finish=True),
                 python('failure_stages'),
                 Suite('unit', ['env', 'TERSUS_INTEGRATION_WORKER_ACTIVE=1', compiler, '--freestanding-checked', 'test', '--unit']),
                 python('test_reports'),
@@ -187,7 +190,6 @@ def manifest(compiler):
                 native('os_threads_posix', checked=False, opt=False),
                 native('io_pool_teardown'),
                 *both('io_pool_teardown_posix'),
-                native('native_interfaces', mir, checked=False, entry_finish=True),
             ]),
             Lane(2, [
                 Suite('check-alloc', ['python3', 'scripts/perf_guard.py', 'check-alloc', compiler]),
