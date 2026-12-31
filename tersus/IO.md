@@ -5,13 +5,13 @@
 ## Errors
 
 - `IoErrorKind`: `NotFound`, `PermissionDenied`, `AlreadyExists`, `WouldBlock`, `InvalidInput`, `Interrupted`, `BrokenPipe`, `UnexpectedEof`, `WriteZero`, `IsADirectory`, `NotADirectory`, `DirectoryNotEmpty`, `OutOfSpace`, `Other`.
-- `IoError { pub kind: IoErrorKind, pub osCode: Int }`: implements `Clone`, `Copy`, `Eq`, and `Format`; construct with `IoError::new(kind)` or `IoError::fromErrno(raw)`.
+- `IoError { pub kind: IoErrorKind, pub osCode: I64 }`: implements `Clone`, `Copy`, `Eq`, and `Format`; construct with `IoError::new(kind)` or `IoError::fromErrno(raw)`.
 
 ## Traits
 
-- `Read::read(&mut self, dst: &mut List<Byte>, maxBytes: Int) -> Result<Int, IoError>`: appends `0..=maxBytes` bytes to `dst` and proves `size(*dst) >= old(size(*dst))` and `size(*dst) <= old(size(*dst)) + maxBytes`.
-- `Write::write(&mut self, src: &List<Byte>, off: Int, len: Int) -> Result<Int, IoError>` and `Write::flush(&mut self) -> Result<Int, IoError>`: writes `0..=len` bytes from `src[off..off+len]`.
-- `Seek::seek(&mut self, pos: SeekFrom) -> Result<Int, IoError>`: seeks with `SeekFrom::{Start, Current, End}`.
+- `Read::read(&mut self, dst: &mut List<U8>, maxBytes: I64) -> Result<I64, IoError>`: appends `0..=maxBytes` bytes to `dst` and proves `size(*dst) >= old(size(*dst))` and `size(*dst) <= old(size(*dst)) + maxBytes`.
+- `Write::write(&mut self, src: &List<U8>, off: I64, len: I64) -> Result<I64, IoError>` and `Write::flush(&mut self) -> Result<I64, IoError>`: writes `0..=len` bytes from `src[off..off+len]`.
+- `Seek::seek(&mut self, pos: SeekFrom) -> Result<I64, IoError>`: seeks with `SeekFrom::{Start, Current, End}`.
 
 Trait declarations carry no `~`; syscall-backed implementations and generic loop helpers are openly `~`.
 
@@ -21,7 +21,7 @@ Trait declarations carry no `~`; syscall-backed implementations and generic loop
 - `readExact<R: Read>(r, dst, n)` (`UnexpectedEof` on short stream)
 - `writeAll<W: Write>(w, src)`, `writeSliceAll`, `writeStr` (`WriteZero` on `Ok(0)`)
 - `copy<R: Read, W: Write>(src, dst, limit)` (copies up to `limit` bytes)
-- `Cursor`: in-memory `Read` + `Write` + `Seek` over `List<Byte>`
+- `Cursor`: in-memory `Read` + `Write` + `Seek` over `List<U8>`
 - `BufReader<R: Read>`: buffered `Read`, `readUntil(delim, out, limit)`, `readLine(limit)`
 - `BufWriter<W: Write>`: buffered `Write` with explicit `flush()` and checked `intoInner(self) -> Result<W, (W, IoError)>` (callers flush or call `intoInner` before dropping so buffered bytes and flush errors are handled explicitly).
 - `Stdin`, `Stdout`, `Stderr` (`stdin()`, `stdout()`, `stderr()`): zero-copy console handles backed by locked `std::sys::console::{rtReadStdinRange, rtWriteStdoutRange, rtWriteStderrRange}` and `std::core::storage::listByteFillFrom` (`Addr::fillRaw`) so output and input stay ordered with `print` and `String::readLine`.
@@ -32,7 +32,7 @@ Trait declarations carry no `~`; syscall-backed implementations and generic loop
 
 ## Handles
 
-- **Affine `File`**: closes its fd automatically on `Drop` (calling `close(2)` once without `EINTR` retry) or explicitly via `File::close(self) -> Result<Int, IoError>` (destructuring `self` to suppress `Drop` and return any `close(2)` error). Implements `Read`, `Write`, `Seek`, plus `readAt`, `writeAt`, `syncAll`, `syncData`, `setLen`, `metadata`, and `intoChecked`.
+- **Affine `File`**: closes its fd automatically on `Drop` (calling `close(2)` once without `EINTR` retry) or explicitly via `File::close(self) -> Result<I64, IoError>` (destructuring `self` to suppress `Drop` and return any `close(2)` error). Implements `Read`, `Write`, `Seek`, plus `readAt`, `writeAt`, `syncAll`, `syncData`, `setLen`, `metadata`, and `intoChecked`.
 - **Linear `CheckedFile`**: `linear struct CheckedFile` wrapping `File` (via `file.intoChecked()` / `CheckedFile::fromFile(file)`); compile-time linear checking guarantees every handle is consumed via `close(self)`, `syncAndClose(self)`, or `intoFile(self)`.
 - **`OpenOptions`**: builder for `read`, `write`, `append`, `truncate`, `create`, `createNew`, `mode`, `open`.
 
@@ -47,7 +47,7 @@ Trait declarations carry no `~`; syscall-backed implementations and generic loop
 
 ## `std::async::io`
 
-- Poll-based `trait AsyncRead` (`pollRead(self: &mut Self, cx: &mut Context, dst: &mut List<Byte>, maxBytes: Int)`) and `trait AsyncWrite` (`pollWrite`, `pollFlush`), with unconditional growth bounds on `pollRead` matching `std::io::Read`.
+- Poll-based `trait AsyncRead` (`pollRead(self: &mut Self, cx: &mut Context, dst: &mut List<U8>, maxBytes: I64)`) and `trait AsyncWrite` (`pollWrite`, `pollFlush`), with unconditional growth bounds on `pollRead` matching `std::io::Read`.
 - Adapters: `AsyncCursor`, `AsyncBufReader<R: AsyncRead>`, `AsyncBufWriter<W: AsyncWrite>` (explicit `flushAsync` / `intoInner`).
 - Owned-stream `Future` combinators: `readChunkAsync`, `readExactAsync` (`UnexpectedEof`), `readAllAsync(r, limit)` (proves `size(out) <= limit`), `writeAllAsync`, `writeStrAsync`, `flushAsync`, `copyAsync(src, dst, limit)`.
 

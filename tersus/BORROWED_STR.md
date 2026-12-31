@@ -1,12 +1,12 @@
 # Borrowed `Str`, Userspace Fat Pointers, `'static` Lifetimes, and Trait Conversions (Design)
 
-> **Status: Tracks 0–4 + Phase 7a.** Follow-up to the stdlib containers optimization series (Phases 1–6a landed on `master`). Replaced the unverified post-validation `cap = 0` copy-on-write literal hack on `List<Byte>` with verified userspace fat-pointer views (`Slice<'a, T>`, `Str<'a>`, `BoxSlice<T>`), a sound 2-state `'static` lifetime system (`&'static T`, `<'a>`, `NoRef` for `&'static`), multi-target trait conversions (`From`/`Into`/`AsRef`), compact deduplicated `.rodata` `StaticBytes` string literals (`"..." : Str<'static>`), borrowed `HashMap`/`HashSet`/`Interner` lookups and conditional-owned inserts (`hashMapLookupStr`, `hashMapContainsStr`, `hashMapInsertIfAbsentStr`, `hashSetContainsStr`, `hashSetInsertStr`, `internerLookupStr`, `internerInternStr`), zero-copy cursors (`Iter<'a, T>`, `Lines`, `Split`), and verified `Cow<'a, T>` / `CowStr<'a>`. The `cap = 0` COW sentinel (`listMaterialize` and `if l.cap = 0` materialization branches) has been completely deleted from `lib/std/core/storage.tersus`, `lib/mir/opt/`, and `lib/mir/emit/`.
+> **Status: Tracks 0–4 + Phase 7a.** Follow-up to the stdlib containers optimization series (Phases 1–6a landed on `master`). Replaced the unverified post-validation `cap = 0` copy-on-write literal hack on `List<U8>` with verified userspace fat-pointer views (`Slice<'a, T>`, `Str<'a>`, `BoxSlice<T>`), a sound 2-state `'static` lifetime system (`&'static T`, `<'a>`, `NoRef` for `&'static`), multi-target trait conversions (`From`/`Into`/`AsRef`), compact deduplicated `.rodata` `StaticBytes` string literals (`"..." : Str<'static>`), borrowed `HashMap`/`HashSet`/`Interner` lookups and conditional-owned inserts (`hashMapLookupStr`, `hashMapContainsStr`, `hashMapInsertIfAbsentStr`, `hashSetContainsStr`, `hashSetInsertStr`, `internerLookupStr`, `internerInternStr`), zero-copy cursors (`Iter<'a, T>`, `Lines`, `Split`), and verified `Cow<'a, T>` / `CowStr<'a>`. The `cap = 0` COW sentinel (`listMaterialize` and `if l.cap = 0` materialization branches) has been completely deleted from `lib/std/core/storage.tersus`, `lib/mir/opt/`, and `lib/mir/emit/`.
 
 ## Motivation
 
-Native code already avoids `alloc + memcpy + free` for string literals, but it does so through an **unverified post-validation optimizer hack** (`MIR.md:664`, `lib/mir/opt/collections.tersus:12`, `lib/mir/emit/operations.tersus:1095-1106`): string literals emit a `List<Byte>` pointing to a private `.rodata` constant with `cap = 0` and `len > 0`, which directly violates `List<T>`'s verified `len <= cap && whole(blk)` invariant (`lib/std/core/types.tersus:26`), forces defensive `if l.cap = 0 { listMaterialize(...) }` COW branches into `lib/std/core/storage.tersus:89-90,131,157` and `List::drop`, and emits un-deduplicated per-function `const.<owner>#<n>` globals (`lib/mir/emit/values.tersus:249-263`). Worse, the parser expands every byte of every string literal into its own `VInt` AST node (~184K AST nodes in `lib/` + `compiler/`).
+Native code already avoids `alloc + memcpy + free` for string literals, but it does so through an **unverified post-validation optimizer hack** (`MIR.md:664`, `lib/mir/opt/collections.tersus:12`, `lib/mir/emit/operations.tersus:1095-1106`): string literals emit a `List<U8>` pointing to a private `.rodata` constant with `cap = 0` and `len > 0`, which directly violates `List<T>`'s verified `len <= cap && whole(blk)` invariant (`lib/std/core/types.tersus:26`), forces defensive `if l.cap = 0 { listMaterialize(...) }` COW branches into `lib/std/core/storage.tersus:89-90,131,157` and `List::drop`, and emits un-deduplicated per-function `const.<owner>#<n>` globals (`lib/mir/emit/values.tersus:249-263`). Worse, the parser expands every byte of every string literal into its own `VInt` AST node (~184K AST nodes in `lib/` + `compiler/`).
 
-At the same time, the existing `struct Str { pub base: &String, pub start: Int, pub end: Int }` (`lib/std/string/string.tersus:64-72`) can only slice a live `String`, not `.rodata`.
+At the same time, the existing `struct Str { pub base: &String, pub start: I64, pub end: I64 }` (`lib/std/string/string.tersus:64-72`) can only slice a live `String`, not `.rodata`.
 
 This design fixes all of these cleanly and deletes the unverified `cap = 0` sentinel completely:
 
@@ -34,7 +34,7 @@ Standalone performance and IR-size win with zero type-system changes:
 
 Today `lib/elaborate/traits.tersus` keys `st.impls`, `st.implArgs`, `st.implBounds`, and `st.implBoundsNodes` by `(Trait, Type)`, permitting at most one impl of a trait per type. Moreover, mangled symbol names omit trait arguments:
 
-- Function symbol: `implFunctionName` (`lib/elaborate/traits.tersus:62-64`) produces `<String as From>::from`, colliding on `impl From<Str> for String` vs `impl From<List<Byte>> for String`.
+- Function symbol: `implFunctionName` (`lib/elaborate/traits.tersus:62-64`) produces `<String as From>::from`, colliding on `impl From<Str> for String` vs `impl From<List<U8>> for String`.
 - Check wrapper: `"From for String::from"` (`lib/elaborate/traits.tersus:3264`) collides identically.
 - Downstream MIR parsers (`companionOf` and `parseImplCheckName` in `lib/mir/copies/keys.tersus:221-235`, `lib/mir/copies/calls.tersus:196-201`, `lib/mir/encode/wire.tersus:128-133`, `lib/mir/pack/proofs.tersus:438`, `lib/mir/opt/inline.tersus:295`) split on the first `>` or `" for "` and ICE if `<...>` appears inside the trait name.
 - Module interfaces export one entry per `(trait, type)` (`lib/elaborate/exports.tersus:750-761`) and silently drop later entries on import (`lib/elaborate/elaborate.tersus:210-221`).
@@ -65,7 +65,7 @@ Today `lib/elaborate/traits.tersus` keys `st.impls`, `st.implArgs`, `st.implBoun
   ```tersus
   struct BoxSlice<T> {
       addr: Addr<T>,
-      len: Int,
+      len: I64,
       ghost blk: Block<T>,
   } invariant [{
       affirm base(blk) = addr;
@@ -91,7 +91,7 @@ Thin references (`&T`, `&mut T`, `&'static T`) remain 1-word LLVM `ptr`s. Fat-po
 ```tersus
 struct Slice<'a, T> {
     addr: Addr<T>,
-    len: Int,
+    len: I64,
     ghost blk: &'a Block<T>,
 } invariant [{
     affirm len >= 0;
@@ -99,7 +99,7 @@ struct Slice<'a, T> {
 }];
 
 struct Str<'a> {
-    bytes: Slice<'a, Byte>,
+    bytes: Slice<'a, U8>,
 };
 ```
 
@@ -113,7 +113,7 @@ struct Str<'a> {
   - Extend `AddrOffset` in `lib/mir/encode/specs.tersus:212-213` and `Addr::get` in `lib/elaborate/builtintable.tersus:363` / `lib/mir/encode/specs.tersus:66-70` with an offset-aware read model:
     - `Addr::get` accepts `&Block<T>` (borrowed read-only block) and checks `addr = Addr::offset(base(*blk), off)` with `0 <= off`, `off + i < cap(*blk)`, `filled(*blk, off + i) = true`, returning `at(*blk, off + i)`.
     - `AddrOffset` specifies `Addr::offset(p, 0) = p` and `Addr::offset(Addr::offset(p, a), b) = Addr::offset(p, a + b)`.
-    - `Slice::sub(self: Slice<'a, T>, start: Int, end: Int) -> Slice<'a, T>` computes `Addr::offset(self.addr, start)` and proves the invariant with zero extra runtime word (keeping `Slice` strictly 16 bytes; fallback if offset proofs hit slice limits: 3-word `(base, start, len)` with `start` at runtime).
+    - `Slice::sub(self: Slice<'a, T>, start: I64, end: I64) -> Slice<'a, T>` computes `Addr::offset(self.addr, start)` and proves the invariant with zero extra runtime word (keeping `Slice` strictly 16 bytes; fallback if offset proofs hit slice limits: 3-word `(base, start, len)` with `start` at runtime).
 
 ### 4.2 Sound Minimal 2-State `'static` Lifetime System
 
@@ -123,7 +123,7 @@ One type (`Str<'a>`, `Slice<'a, T>`), **zero separate `StaticStr` type**, and **
   - Tokenize `'static` and lifetime identifiers (`'a`) — single quote `'` is currently unused (`lexer.tersus:487`), requiring a 2-stage bootstrap seed (lexer first).
   - Fix diagnostics (`syntax.tersus:1053`) so type parameters are no longer printed as `'T` (avoiding collision with `'a`).
   - Reference types: `&'static T`, `&'a T`, `&T`, `&mut T` (`&mut 'static` is not added).
-  - Structs: `struct Slice<'a, T>`, `struct Str<'a>`. Omitting the lifetime at use sites (`Str`, `Slice<T>`) means scoped; writing `'static` (`Str<'static>`, `Slice<'static, Byte>`) means static.
+  - Structs: `struct Slice<'a, T>`, `struct Str<'a>`. Omitting the lifetime at use sites (`Str`, `Slice<T>`) means scoped; writing `'static` (`Str<'static>`, `Slice<'static, U8>`) means static.
 - **Two compile-time lifetime states (`'static` vs scoped):**
   - Carried in `codec::Type` (`lib/data/codec/codec.tersus`), elaborator `Ty` (`lib/elaborate/state.tersus`), and MIR type tokens (`lib/mir/`) across the link wire format so post-link `check-spawns` (`compiler/compiler.tersus:526-531`, `lib/mir/moves/moves.tersus:316`) sees the `'static` bit accurately (**fixes H2**).
   - Erased only when generating monomorphized instance names and LLVM layouts (`MirMono` / `MirEmit`), so `Str<'static>` and scoped `Str` share one `{ ptr, i64 }` implementation with zero duplicate codegen.
@@ -153,7 +153,7 @@ One type (`Str<'a>`, `Slice<'a, T>`), **zero separate `StaticStr` type**, and **
     - Static `.rodata` literals carry a compiler-verified byte-sequence specification (`size(lit) = N`, `get(lit, i) = b_i`, immutable static block), so `affirm s = "foo"`, `size("foo") = 3`, and `get("foo", 0) = 102` validate cleanly.
     - `impl Eq for Str<'a>` compares lengths and bytes, proving `affirm return = (self = other)` via byte-sequence extensionality.
 - **Provable borrowed map lookup (H7):**
-  - Extract a single shared byte-sequence hash function `hashBytes(s: Str) -> Int` (backed by a shared ghost byte-hash specification) used by both `String::hash` and `Str::hash`, so `hash(s) = hash(s.asStr())` is provable.
+  - Extract a single shared byte-sequence hash function `hashBytes(s: Str) -> I64` (backed by a shared ghost byte-hash specification) used by both `String::hash` and `Str::hash`, so `hash(s) = hash(s.asStr())` is provable.
   - Add `HashMap<String, V>::lookupStr` / `containsStr` / `lookupIndexStr` (and `HashSet<String>::containsStr`) comparing stored `String` keys against `Str` via byte equality.
 - **Full codebase migration (no backwards-compatibility shims):**
   - Migrate all **~18,053** string literals across `lib/`, `compiler/`, `examples/`, and `tests/`:

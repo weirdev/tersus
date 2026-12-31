@@ -50,7 +50,7 @@ codec's type writer has one mode for older MIR data (`printTypeWith` with
 
 - `readAst() -> Parsed<AstProgram>` reads standard input. Only `ok: true` gives
   a usable program.
-- `printAst(p: &AstProgram) -> Int` writes the program and returns its byte count.
+- `printAst(p: &AstProgram) -> I64` writes the program and returns its byte count.
 - `AstProgram` carries its stage, `List<AstNode>` arena and root ID.
   `AstNode` is a discriminated union of typed syntax payloads: `AstValue`,
   `AstBody`, `AstExpression`, `AstStatement`, `AstTermination`, `AstValidation`,
@@ -158,7 +158,7 @@ the module defines: its body as checked against its bounds, an `Assign` of the
 function with its type parameters as parameters, whose expression types follow
 the module's in the type list. `Instance NAME FUNCTION ARGS NAMES SIGNATURE`
 (response only; no parser writes it) says what a callee name the program uses
-and does not define stands for: the copy `NAME` (`total[List<Int>]`) of the
+and does not define stands for: the copy `NAME` (`total[List<I64>]`) of the
 function with bounds `FUNCTION` for the type and size `ARGS`, which may name the
 type parameters of the function with bounds that uses it, or, with an empty
 `FUNCTION` and no `ARGS`, a function a bound gives (`<$param T as Tr>::g`;
