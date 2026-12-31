@@ -10,8 +10,8 @@ import data::ast::ast {
     AstStatement,
     AstValue
 };
-import data::codec::codec { Type, parseInt };
-import data::defs::defs { LangItem, langTypeOf };
+import data::codec::codec { Type, catSStr, catStrS, catStrings, parseInt };
+import data::defs::defs { LangItem, MathSortSpec, langItemRoleName, langTypeOf, mathSortAt, mathSortCount };
 import data::intrinsics::intrinsics {
     AstPrim,
     isImpureGhostPrim,
@@ -24,6 +24,8 @@ import data::intrinsics::intrinsics {
 import elaborate::builtins { builtinAt, builtinIndexOfKey, builtinKeyOf };
 import elaborate::calls { builtinHead, scopeLookup };
 import elaborate::check { functionValue, indexOfByte, stmtOf };
+import elaborate::core { holdsGhost, holdsRef };
+import elaborate::expcalls { implementsMarker };
 import elaborate::records {
     codecTypeAt,
     decisionCases,
@@ -35,10 +37,18 @@ import elaborate::records {
 };
 import elaborate::refs { derefRoot };
 import elaborate::state {
+    BoundInfo,
     StrPair,
     St,
     TyKind,
+    indexIn,
     instanceName,
+    intText,
+    kindOf,
+    normalizeTy,
+    protocolIs,
+    render,
+    typeError,
     tyNameStr,
     nth,
     protocolName,
@@ -1154,6 +1164,10 @@ fn checkGhostExpr(st: &St, inGhostFn: Bool, retTy: Int, e: Int, gVars0: HashSet<
                             cIdx = st.ctors.lookupIndex(&cname);
                             if cIdx >= 0 {
                                 ci = st.ctors.valueRefAt(cIdx);
+                                if mathSortsDeclared(st) {
+                                    ctorMathErr = mathArgsEffectError(st, &(*ci).types, &args);
+                                    if size(&ctorMathErr.bytes) > 0 { return gErr(ctorMathErr, gVars, rVars, varShapes); };
+                                };
                                 if HashSet::contains(&st.ghostTypes, &(*ci).owner) {
                                     return gOkShape(true, gsTypedLeaf(true, true), gVars, rVars, varShapes);
                                 };
@@ -1259,6 +1273,10 @@ fn checkGhostExpr(st: &St, inGhostFn: Bool, retTy: Int, e: Int, gVars0: HashSet<
         };
         if fex is AstExpression::Var {
             fname = nameText(&st.nodes, (fex as AstExpression::Var).n);
+            if mathSortsDeclared(st) {
+                callMathErr = mathCallError(st, &fname, &args);
+                if size(&callMathErr.bytes) > 0 { return gErr(callMathErr, gVars, rVars, varShapes); };
+            };
             fnVsIdx = varShapes.lookupIndex(&fname);
             if fnVsIdx >= 0 {
                 fnVsSh = clone(*varShapes.valueRefAt(fnVsIdx));
@@ -1345,4 +1363,411 @@ fn checkGhostExpr(st: &St, inGhostFn: Bool, retTy: Int, e: Int, gVars0: HashSet<
         return gOk(false, gVars, rVars, varShapes);
     };
     return gOk(false, gVars0, rVars0, varShapes0);
+};
+
+// ---- Mathematical collection sorts (D1a: identities, descriptive sorts and boundaries; no laws) ----
+//
+// A `@lang("math_set" | "math_map" | "math_seq")` provider is a zero-field ghost struct. Its values describe what a
+// proof knows; they are never stored at runtime, never confer authority, and have no representation to construct,
+// compare, match or mutate until checked collection laws exist. Every rule below fails closed.
+
+fn mathSortOfName(st: &St, name: &String) -> Option<MathSortSpec> ~ {
+    tag = 0;
+    while tag < mathSortCount() ~ {
+        row = mathSortAt(tag);
+        if row is Option::Some {
+            role = langItemRoleName((row as Option::Some).value.item);
+            idx = st.wireProtocols.lookupIndex(&role);
+            if idx >= 0 && indexIn(st.wireProtocols.valueRefAt(idx), name) >= 0 { return row; };
+        };
+        tag = tag + 1;
+    };
+    return Option::None;
+};
+fn mathSortsDeclared(st: &St) -> Bool ~ {
+    tag = 0;
+    while tag < mathSortCount() ~ {
+        row = mathSortAt(tag);
+        if row is Option::Some {
+            role = langItemRoleName((row as Option::Some).value.item);
+            idx = st.wireProtocols.lookupIndex(&role);
+            if idx >= 0 && size(st.wireProtocols.valueRefAt(idx)) > 0 { return true; };
+        };
+        tag = tag + 1;
+    };
+    return false;
+};
+fn activeHas(active: &List<Int>, t: Int) -> Bool ~ {
+    for i in 0..size(active) { if get(active, i) = t { return true; }; };
+    return false;
+};
+fn withActive(active: &List<Int>, t: Int) -> List<Int> ~ {
+    out = clone(*active);
+    out.push(t);
+    return out;
+};
+fn isTypeArgKind(k: TyKind) -> Bool ~ {
+    return !(k = TyKind::SizeConst || k = TyKind::SizeParam || k = TyKind::SizeVar || k = TyKind::SizeAssoc
+        || k = TyKind::RegionSystem || k = TyKind::RegionParam || k = TyKind::RegionLocal || k = TyKind::RegionVar || k = TyKind::RegionKind
+        || k = TyKind::LifetimeScoped || k = TyKind::LifetimeStatic || k = TyKind::LifetimeParam || k = TyKind::LifetimeVar
+        || k = TyKind::IfaceParam || k = TyKind::IfaceTrait || k = TyKind::IfaceVar);
+};
+// Whether a type mentions a mathematical collection anywhere in its tree; `active` holds the types being walked, so a
+// cyclic type graph is reported (as a mention) instead of looping.
+fn tyMentionsMathIn(st: &St, t0: Int, active: &List<Int>) -> Bool ~ {
+    if t0 < 0 { return false; };
+    t = resolve(st, t0);
+    if activeHas(active, t) { return true; };
+    x = tyAt(st, t);
+    if x.kind = TyKind::Named && mathSortOfName(st, &x.name) is Option::Some { return true; };
+    inner = withActive(active, t);
+    found = false;
+    for a in &x.args {
+        if !found && tyMentionsMathIn(st, a, &inner) { found = true; };
+    };
+    return found;
+};
+fn tyMentionsMath(st: &St, t: Int) -> Bool ~ {
+    let active: List<Int> = [];
+    return tyMentionsMathIn(st, t, &active);
+};
+fn boundsHave(st: &St, bounds: &List<BoundInfo>, p: &String, role: Str<'static>) -> Bool ~ {
+    for b in bounds {
+        if b.p = *p && protocolIs(st, role, &b.n) { return true; };
+    };
+    return false;
+};
+fn mathPayloadError(st: St, ctx: &String, t: Int, why: Str<'static>) -> St ~ {
+    shown = render(&st, t);
+    return typeError(st, catStrings(catSStr(catStrings(catSStr(ctx, " has a non-descriptive payload "), &shown), ": "), why.toString()));
+};
+// A payload of a mathematical collection must be descriptive: resolved, copyable, holding no reference, permission,
+// linear value or executable code, and parameters only when bounded by Copy + NoRef.
+fn mathPayloadCheck(st: St, ctx: &String, t0: Int, bounds: &List<BoundInfo>, active: &List<Int>) -> St ~ {
+    if st.status != 0 { return st; };
+    t = resolve(&st, t0);
+    if activeHas(active, t) { return mathPayloadError(st, ctx, t, "the payload type recurses through itself"); };
+    x = tyAt(&st, t);
+    match x.kind {
+        TyKind::Int | TyKind::Byte | TyKind::Bool | TyKind::Word | TyKind::Float | TyKind::Addr => { return st; },
+        TyKind::Var => { return mathPayloadError(st, ctx, t, "the payload type is unresolved; annotate it"); },
+        TyKind::Ref | TyKind::MutRef => { return mathPayloadError(st, ctx, t, "a reference carries a loan, not a description"); },
+        TyKind::Block | TyKind::Uninit => { return mathPayloadError(st, ctx, t, "a permission confers authority"); },
+        TyKind::Fn | TyKind::Closure | TyKind::Forall => { return mathPayloadError(st, ctx, t, "executable code is not a description"); },
+        TyKind::Param => {
+            if boundsHave(&st, bounds, &x.name, "Copy") && boundsHave(&st, bounds, &x.name, "NoRef") { return st; };
+            return mathPayloadError(st, ctx, t, "a type parameter must be bounded by Copy + NoRef");
+        },
+        TyKind::Proj => {
+            if st.hasProjections {
+                st = normalizeTy(st, t);
+                if st.status != 0 { return st; };
+                nt = st.ty;
+                if kindOf(&st, nt) != TyKind::Proj {
+                    inner = withActive(active, t);
+                    st = mathPayloadCheck(st, ctx, nt, bounds, &inner);
+                    return st;
+                };
+            };
+            return mathPayloadError(st, ctx, t, "an unnormalized associated type is unresolved");
+        },
+        TyKind::Tuple => {
+            inner = withActive(active, t);
+            for a in &x.args { st = mathPayloadCheck(st, ctx, a, bounds, &inner); };
+            return st;
+        },
+        TyKind::Array => {
+            inner = withActive(active, t);
+            st = mathPayloadCheck(st, ctx, nth(&x.args, 0), bounds, &inner);
+            return st;
+        },
+        TyKind::Named => {
+            if mathSortOfName(&st, &x.name) is Option::Some {
+                inner = withActive(active, t);
+                st = mathSortArgsCheck(st, t, bounds, &inner);
+                return st;
+            };
+            if HashSet::contains(&st.linearTypes, &x.name) { return mathPayloadError(st, ctx, t, "a linear value is a resource, not a description"); };
+            st = holdsGhost(st, t);
+            if st.status != 0 { return st; };
+            if st.ok { return mathPayloadError(st, ctx, t, "it holds a permission or a linear value"); };
+            st = holdsRef(st, t);
+            if st.status != 0 { return st; };
+            if st.ok { return mathPayloadError(st, ctx, t, "it holds a reference"); };
+            inner = withActive(active, t);
+            for a in &x.args {
+                if isTypeArgKind(kindOf(&st, a)) { st = mathPayloadCheck(st, ctx, a, bounds, &inner); };
+            };
+            if st.status != 0 { return st; };
+            st = implementsMarker(st, String::fromStr("Copy"), t);
+            if st.status != 0 { return st; };
+            if !st.ok { return mathPayloadError(st, ctx, t, "a description must be Copy"); };
+            return st;
+        },
+        _ => { return mathPayloadError(st, ctx, t, "it is not a descriptive type"); },
+    };
+};
+fn mathSortArgsCheck(st: St, t: Int, bounds: &List<BoundInfo>, active: &List<Int>) -> St ~ {
+    x = tyAt(&st, t);
+    specOpt = mathSortOfName(&st, &x.name);
+    if specOpt is Option::None { return st; };
+    spec = (specOpt as Option::Some).value;
+    ctx = render(&st, t);
+    nTypes = 0;
+    for a in &x.args {
+        if !isTypeArgKind(kindOf(&st, a)) { return typeError(st, catSStr(&ctx, " takes only type arguments")); };
+        nTypes = nTypes +| 1;
+    };
+    if nTypes != spec.arity {
+        return typeError(st, catStrings(catSStr(&ctx, " needs exactly "), catSStr(intText(spec.arity), " type argument(s)")));
+    };
+    for a in &x.args { st = mathPayloadCheck(st, &ctx, a, bounds, active); };
+    return st;
+};
+// Where a mathematical collection may sit: an erasable position (a whole local, parameter, result or field, a tuple part,
+// behind `&`, or inside another ghost type) is dropped by erasure; anything else would store it at runtime.
+fn mathPlaceCheck(st: St, t0: Int, erasable: Bool, bounds: &List<BoundInfo>, active: &List<Int>) -> St ~ {
+    if st.status != 0 || t0 < 0 { return st; };
+    t = resolve(&st, t0);
+    if activeHas(active, t) { return typeError(st, catSStr(render(&st, t), " recurses through itself around a mathematical collection")); };
+    x = tyAt(&st, t);
+    inner = withActive(active, t);
+    match x.kind {
+        TyKind::Named => {
+            if mathSortOfName(&st, &x.name) is Option::Some {
+                if !erasable {
+                    shown = render(&st, t);
+                    st = typeError(st, catSStr(&shown, " is stored in a runtime position: a mathematical collection has no runtime layout, so it may only be a whole ghost local, parameter, result or field, a tuple part, or behind &"));
+                } else {
+                    st = mathSortArgsCheck(st, t, bounds, &inner);
+                };
+            } else {
+                argsErasable = isGhostTy(&st, t);
+                for a in &x.args {
+                    if isTypeArgKind(kindOf(&st, a)) { st = mathPlaceCheck(st, a, argsErasable, bounds, &inner); };
+                };
+            };
+        },
+        TyKind::Ref => { st = mathPlaceCheck(st, nth(&x.args, 0), erasable, bounds, &inner); },
+        TyKind::MutRef => {
+            mutInner = nth(&x.args, 0);
+            if tyMentionsMath(&st, mutInner) {
+                shown = render(&st, t);
+                st = typeError(st, catSStr(&shown, " is a mutable reference to a mathematical collection; a description is replaced, never mutated in place"));
+            };
+        },
+        TyKind::Tuple => { for a in &x.args { st = mathPlaceCheck(st, a, erasable, bounds, &inner); }; },
+        TyKind::Array | TyKind::Addr | TyKind::Block | TyKind::Uninit => { st = mathPlaceCheck(st, nth(&x.args, 0), false, bounds, &inner); },
+        TyKind::Fn | TyKind::Closure | TyKind::Forall => { for a in &x.args { st = mathPlaceCheck(st, a, true, bounds, &inner); }; },
+        TyKind::Proj => {
+            if st.hasProjections {
+                st = normalizeTy(st, t);
+                nt = st.ty;
+                if st.status = 0 && kindOf(&st, nt) != TyKind::Proj { st = mathPlaceCheck(st, nt, erasable, bounds, &inner); };
+            };
+        },
+        _ => { },
+    };
+    return st;
+};
+fn mathPlaceCheckTop(st: St, t: Int, bounds: &List<BoundInfo>) -> St ~ {
+    let active: List<Int> = [];
+    return mathPlaceCheck(st, t, true, bounds, &active);
+};
+// The signature and every expression type of one checked function.
+fn checkMathSortsInFn(st: St, name: &String, isGhostFn: Bool, ptys: &List<Int>, rty: Int, exprTys: &List<Int>) -> St ~ {
+    if st.status != 0 || !mathSortsDeclared(&st) { return st; };
+    bounds = clone(st.activeBounds);
+    for p in ptys { st = mathPlaceCheckTop(st, p, &bounds); };
+    st = mathPlaceCheckTop(st, rty, &bounds);
+    if st.status != 0 { return st; };
+    for e in exprTys {
+        st = mathPlaceCheckTop(st, e, &bounds);
+        if st.status != 0 { return st; };
+    };
+    return st;
+};
+fn checkMathFieldTypes(st: St, tys: &List<Int>, bounds: &List<BoundInfo>) -> St ~ {
+    for t in tys { st = mathPlaceCheckTop(st, t, bounds); };
+    return st;
+};
+fn declCore(st: &St, s0: Int) -> Int ~ {
+    cur = s0;
+    stmt = stmtOf(st, cur);
+    while stmt is AstStatement::AttrDef || stmt is AstStatement::WhereDef ~ {
+        if stmt is AstStatement::AttrDef { cur = (stmt as AstStatement::AttrDef).s; }
+        else if stmt is AstStatement::WhereDef { cur = (stmt as AstStatement::WhereDef).s; };
+        stmt = stmtOf(st, cur);
+    };
+    return cur;
+};
+// Field types of this module's structs and enums, checked after every declaration and impl is known.
+fn checkMathSortsInDecls(st: St, stmts: &List<Int>) -> St ~ {
+    if st.status != 0 || !mathSortsDeclared(&st) { return st; };
+    let noBounds: List<BoundInfo> = [];
+    for s0 in stmts {
+        coreId = declCore(&st, s0);
+        stmt = stmtOf(&st, coreId);
+        declName = String::new();
+        if stmt is AstStatement::StructDef { declName = nameText(&st.nodes, (stmt as AstStatement::StructDef).n); }
+        else if stmt is AstStatement::EnumDef { declName = nameText(&st.nodes, (stmt as AstStatement::EnumDef).n); }
+        else if stmt is AstStatement::GenericEnumDef { declName = nameText(&st.nodes, (stmt as AstStatement::GenericEnumDef).n); };
+        if size(&declName.bytes) > 0 {
+            gIdx = st.generics.lookupIndex(&declName);
+            if gIdx >= 0 {
+                g = clone(*st.generics.valueRefAt(gIdx));
+                st = checkMathFieldTypes(st, &g.types, &g.bounds);
+                for vts in &g.variantFieldTypes { st = checkMathFieldTypes(st, vts, &g.bounds); };
+            } else {
+                tIdx = st.types.lookupIndex(&declName);
+                if tIdx >= 0 {
+                    ctorNames = clone(*st.types.valueRefAt(tIdx));
+                    for c in &ctorNames {
+                        cIdx = st.ctors.lookupIndex(c);
+                        if cIdx >= 0 {
+                            fts = clone((*st.ctors.valueRefAt(cIdx)).types);
+                            st = checkMathFieldTypes(st, &fts, &noBounds);
+                        };
+                    };
+                };
+            };
+            if st.status != 0 { return st; };
+        };
+    };
+    return st;
+};
+// A mathematical collection admits no impl yet: every trait method or inherent method would need a collection law,
+// and even Clone (and so Copy) states whole-value identity in its contract.
+fn checkMathSortImpls(st: St, stmts: &List<Int>) -> St ~ {
+    if st.status != 0 || !mathSortsDeclared(&st) { return st; };
+    for s0 in stmts {
+        stmt = stmtOf(&st, declCore(&st, s0));
+        if stmt is AstStatement::ImplDef {
+            selfName = nameText(&st.nodes, (stmt as AstStatement::ImplDef).n);
+            if mathSortOfName(&st, &selfName) is Option::Some {
+                return typeError(st, catSStr(&selfName, " is a mathematical collection, which admits no impl until its collection laws are checked"));
+            };
+        };
+    };
+    return st;
+};
+// A mathematical collection has no representation: it is not built from fields, destructured, or compared as a whole.
+fn mathCtorError(st: &St, owner: &String) -> String ~ {
+    if !mathSortsDeclared(st) { return String::new(); };
+    if mathSortOfName(st, owner) is Option::Some {
+        return catSStr(owner, " is a mathematical collection and cannot be constructed directly; it has no fields to build it from");
+    };
+    return String::new();
+};
+fn mathHeadSort(st: &St, t0: Int) -> Bool ~ {
+    if t0 < 0 { return false; };
+    t = resolve(st, t0);
+    x = tyAt(st, t);
+    if (x.kind = TyKind::Ref || x.kind = TyKind::MutRef) && size(&x.args) > 0 { return mathHeadSort(st, get(&x.args, 0)); };
+    return x.kind = TyKind::Named && mathSortOfName(st, &x.name) is Option::Some;
+};
+fn mathMatchError(st: &St, t: Int) -> String ~ {
+    if !mathSortsDeclared(st) { return String::new(); };
+    if mathHeadSort(st, t) {
+        return catSStr(render(st, t), " cannot be matched or destructured: a mathematical collection has no representation");
+    };
+    return String::new();
+};
+fn mathCompareError(st: &St, t: Int) -> String ~ {
+    if !mathSortsDeclared(st) { return String::new(); };
+    if t >= 0 && tyMentionsMath(st, t) {
+        return catSStr(render(st, t), " cannot be compared as a whole: mathematical collection equality needs a law that is not checked yet");
+    };
+    return String::new();
+};
+// An argument in a mathematical collection position is a description: it may name values, project them, build
+// tuples and call ghost fns, but it may not run a runtime function or a side-effecting builtin.
+fn mathArgEffectError(st: &St, e: Int) -> String ~ {
+    ex = exprOf(st, e);
+    if ex is AstExpression::Var || ex is AstExpression::Val || ex is AstExpression::StringLit { return String::new(); };
+    if ex is AstExpression::Ascribed { return mathArgEffectError(st, (ex as AstExpression::Ascribed).e); };
+    if ex is AstExpression::Rebind { return mathArgEffectError(st, (ex as AstExpression::Rebind).e); };
+    if ex is AstExpression::TupleIndex { return mathArgEffectError(st, (ex as AstExpression::TupleIndex).target); };
+    if ex is AstExpression::TupleLit {
+        for a in listItems(&st.nodes, (ex as AstExpression::TupleLit).xs) {
+            r = mathArgEffectError(st, a);
+            if size(&r.bytes) > 0 { return r; };
+        };
+        return String::new();
+    };
+    if ex is AstExpression::F {
+        call = ex as AstExpression::F;
+        pureHead = false;
+        fex = exprOf(st, call.f);
+        if fex is AstExpression::Var {
+            calleeName = nameText(&st.nodes, (fex as AstExpression::Var).n);
+            pureHead = isGhostFnInSt(st, &calleeName);
+        } else {
+            hbOpt = builtinAt(st, builtinHead(st, call.f));
+            if hbOpt is Option::Some {
+                hb = (hbOpt as Option::Some).value;
+                if hb is AstBuiltin::Ctor || isPureOpBuiltin(&hb) { pureHead = true; };
+                if hb is AstBuiltin::Primitive {
+                    op = (hb as AstBuiltin::Primitive).op;
+                    pureHead = !isImpureGhostPrim(op) && (isPureOpPrim(op) || op is AstPrim::BorrowOf || op is AstPrim::DerefOf);
+                };
+            };
+        };
+        if !pureHead {
+            return String::fromStr("an argument in a mathematical collection position must be a description, not an effectful computation: bind the runtime result with let first");
+        };
+        for a in listItems(&st.nodes, call.xs) {
+            r = mathArgEffectError(st, a);
+            if size(&r.bytes) > 0 { return r; };
+        };
+        return String::new();
+    };
+    return String::fromStr("an argument in a mathematical collection position must be a plain description (a name, projection, tuple or ghost fn call), not control flow");
+};
+fn mathArgsEffectError(st: &St, paramTys: &List<Int>, args: &List<Int>) -> String ~ {
+    for i in 0..size(paramTys) {
+        if i < size(args) && tyMentionsMath(st, get(paramTys, i)) {
+            r = mathArgEffectError(st, get(args, i));
+            if size(&r.bytes) > 0 { return r; };
+        };
+    };
+    return String::new();
+};
+// Whether matching a declared parameter type against an argument type binds a type parameter to a type that
+// mentions a mathematical collection.
+fn paramBindsMathIn(st: &St, pt0: Int, at0: Int, active: &List<Int>) -> Bool ~ {
+    if pt0 < 0 || at0 < 0 { return false; };
+    pt = resolve(st, pt0);
+    at = resolve(st, at0);
+    if activeHas(active, pt) { return false; };
+    px = tyAt(st, pt);
+    if px.kind = TyKind::Param || px.kind = TyKind::Proj { return tyMentionsMath(st, at); };
+    ax = tyAt(st, at);
+    if px.kind != ax.kind || size(&px.args) != size(&ax.args) { return false; };
+    inner = withActive(active, pt);
+    for i in 0..size(&px.args) {
+        if i < size(&ax.args) && paramBindsMathIn(st, get(&px.args, i), get(&ax.args, i), &inner) { return true; };
+    };
+    return false;
+};
+// A runtime generic function is instantiated after erasure, so a mathematical collection bound to one of its type
+// parameters would be given a runtime layout there; only ghost fns may be instantiated with one.
+fn mathParamInstError(st: &St, paramTys: &List<Int>, args: &List<Int>) -> String ~ {
+    let none: List<Int> = [];
+    for i in 0..size(paramTys) {
+        if i < size(args) {
+            argTy = ghostExprStaticTy(st, get(args, i));
+            if argTy >= 0 && paramBindsMathIn(st, get(paramTys, i), argTy, &none) {
+                return catSStr(render(st, argTy), " cannot instantiate a type parameter of a runtime function: a mathematical collection has no runtime layout");
+            };
+        };
+    };
+    return String::new();
+};
+fn mathCallError(st: &St, fname: &String, args: &List<Int>) -> String ~ {
+    (fnOk, pts, ignoredRet) = fnParamTysAndRet(st, fname);
+    if !fnOk { return String::new(); };
+    effectErr = mathArgsEffectError(st, &pts, args);
+    if size(&effectErr.bytes) > 0 || isGhostFnInSt(st, fname) { return effectErr; };
+    return mathParamInstError(st, &pts, args);
 };
