@@ -1377,7 +1377,10 @@ fn workerFtruncate(guard: SharedFd, newLen: Int) -> Result<Int, IoError> [{}] [{
     return Result::Ok { value: 0 };
 };
 
-fn workerCloseFd(fd: Int) -> Result<Int, IoError> [{}] [{}] ~ {
+fn workerCloseFd(fd: Int) -> Result<Int, IoError>
+    [{}]
+    [{ affirm return is Result::Ok => (return as Result::Ok).value = 0; }] ~
+{
     if fd < 0 { return Result::Ok { value: 0 }; };
     // Rule 3: never retry sysClose on EINTR or error.
     r = sysClose(fd);
@@ -1387,10 +1390,43 @@ fn workerCloseFd(fd: Int) -> Result<Int, IoError> [{}] [{}] ~ {
     return Result::Ok { value: 0 };
 };
 
+fn flattenCloseResult(r: Result<Result<Int, IoError>, PoolError>) -> Result<Int, IoError>
+    [{}]
+    [{ affirm return is Result::Ok => (return as Result::Ok).value = 0; }]
+{
+    match r {
+        Result::Ok { value: inner } => {
+            match inner {
+                Result::Ok { value: _ } => { return Result::Ok { value: 0 }; },
+                Result::Err { error: e } => { return Result::Err { error: e }; },
+            };
+        },
+        Result::Err { error: pe } => { return Result::Err { error: mapPoolIoErr(pe) }; },
+    };
+    return Result::Ok { value: 0 };
+};
+
 // ---------------- Cancellable AsyncCloseFuture ----------------
 // Waits until in-flight worker refs drop to 1 (using SharedFd's closeWq), then runs sysClose
 // on the target pool. If dropped early (e.g. select2 cancellation), Drop cancels the waiter
 // and releases the final SharedFd ref so the last worker (or Drop itself) closes the fd cleanly.
+
+pub ghost struct AsyncCloseSpec { };
+
+impl SpecPred<Result<Int, IoError>> for AsyncCloseSpec {
+    ghost fn holds(self: &Self, out: &Result<Int, IoError>) -> Bool
+        [{}]
+        [{
+            affirm return = true => out is Result::Ok => (out as Result::Ok).value = 0;
+            affirm out is Result::Err => return = true;
+            affirm out is Result::Ok => (out as Result::Ok).value = 0 => return = true;
+        }]
+    {
+        if out is Result::Err { return true; };
+        if (out as Result::Ok).value = 0 { return true; };
+        return false;
+    };
+};
 
 struct AsyncCloseFuture {
     sfd: Option<SharedFd>,
@@ -1419,11 +1455,23 @@ fn spawnCloseOnIoPool(fd: Int) -> BlockingFuture<Result<Int, IoError>> [{}] [{}]
     return spawnBlocking(&p, move fn(self) -> Result<Int, IoError> ~ => workerCloseFd(fd));
 };
 
-impl Future for AsyncCloseFuture  {
+impl Future for AsyncCloseFuture {
     type Output = Result<Int, IoError>;
+    type Spec = AsyncCloseSpec;
+    ghost fn spec(self: &Self) -> Option<AsyncCloseSpec> [{}] [{
+        affirm return === Option::Some { value: AsyncCloseSpec { } };
+    }] {
+        return Option::Some { value: AsyncCloseSpec { } };
+    };
     fn poll(self: &mut Self, cx: &Context) -> Poll<Result<Int, IoError>> writes(self)
         [{}]
-        [{}] ~ {
+        [{
+            affirm Future::spec(*self) === old(Future::spec(*self));
+            affirm return is Poll::Ready
+                => Future::spec(*self) is Option::Some
+                => SpecPred::holds((Future::spec(*self) as Option::Some).value, (return as Poll::Ready).value)
+                    = true;
+        }] ~ {
         if self.finished { return Poll::Pending; };
         cfOpt = mem::replace(&mut self.closeFut, Option::None);
         match cfOpt {
@@ -1439,7 +1487,9 @@ impl Future for AsyncCloseFuture  {
                         self.finished = true;
                         // Release SharedFd cell now (closed=1 so Drop frees cell without closing again)
                         self.sfd = Option::None;
-                        return Poll::Ready { value: flattenIoResult(res) };
+                        out = flattenCloseResult(res);
+                        if out is Result::Err { return Poll::Ready { value: out }; };
+                        return Poll::Ready { value: out };
                     },
                 };
             },
@@ -1496,7 +1546,9 @@ impl Future for AsyncCloseFuture  {
                             Poll::Ready { value: res2 } => {
                                 self.finished = true;
                                 self.sfd = Option::None;
-                                return Poll::Ready { value: flattenIoResult(res2) };
+                                out2 = flattenCloseResult(res2);
+                                if out2 is Result::Err { return Poll::Ready { value: out2 }; };
+                                return Poll::Ready { value: out2 };
                             },
                         };
                     },
@@ -1911,7 +1963,10 @@ impl AsyncFile {
     fn metadata(self: &Self) -> AsyncIoFuture<Metadata> [{}] [{}] ~ { return asyncFileMetadataDefault(self); };
     fn shareFd(self: &Self) -> SharedFd [{}] [{}] { return self.sfd.share(); };
 
-    fn close(self: Self) -> AsyncCloseFuture [{}] [{}] {
+    fn close(self: Self) -> AsyncCloseFuture
+        [{}]
+        [{ affirm Future::spec(return) === Option::Some { value: AsyncCloseSpec { } }; }]
+    {
         return AsyncCloseFuture {
             sfd: Option::Some { value: self.sfd },
             closeFut: Option::None,
