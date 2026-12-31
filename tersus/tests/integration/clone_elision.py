@@ -129,7 +129,20 @@ return returnClone().num;
     mir = tersus('owned', move)
     caller = re.search(r'^function "returnClone"[^\n]*\n.*?^end$', mir, re.M | re.S)
     assert caller and f'call const fn "{CLONE_NAME}" ' in caller[0], 'move fixture did not contain a Clone'
-    assert not ir_has_clone(tersus('llvm', move), '"fn.returnClone"'), 'safe return-slot Clone was not elided'
+    move_ir = tersus('llvm', move)
+    assert not ir_has_clone(move_ir, '"fn.returnClone"'), 'safe return-slot Clone was not elided'
+    assert not re.search(r'^define [^\n]*@[^\n]*clone\.', move_ir, re.M), 'unexpected structural clone.* helper in emitted LLVM IR'
+
+    # M3 No Implicit Clones: consuming a Drop value twice without explicit clone(...) must fail closed.
+    bad_dup = source('bad_dup', program('', '', entry='''@noinline
+fn take(p: Payload) -> Int { return p.num; };
+x = Payload { num: 3 };
+a = take(x);
+b = take(x);
+return a + b;
+'''))
+    proc = subprocess.run([TERSUS, 'check', bad_dup], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=90)
+    assert proc.returncode != 0, 'implicit duplicate move of Payload was unexpectedly accepted'
 
 
 if __name__ == '__main__':

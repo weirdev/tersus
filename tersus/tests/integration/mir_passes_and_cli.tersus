@@ -90,7 +90,17 @@ import compiler::os {
     unlinkPath,
     writeFileMode
 };
-import compiler::proof { EncodedFrameSpan, pushBatchHeaderAndView };
+import compiler::proof {
+    EncodedFrame,
+    EncodedFrameSpan,
+    blocksSortedNumeric,
+    extractModelStorage,
+    packFrameViewsBatch,
+    packFramesBatch,
+    parseEncodedFrames,
+    prepareProofView,
+    pushBatchHeaderAndView
+};
 import data::ast::ast { AstName, AstNode, AstProof, AstProofs };
 import data::codec::codec {
     GenericArg,
@@ -107,7 +117,15 @@ import data::codec::codec {
     renderTypeForName,
     typeNamedKey
 };
-import data::defs::defs { LangItem, defIsLocalCell, langItemTag, langTypeOf, modelTypeOf };
+import data::defs::defs {
+    LangItem,
+    defIsLocalCell,
+    emptyDefEntry,
+    langItemTag,
+    langTypeOf,
+    modelTypeOf
+};
+import data::meta::meta { MirAttr };
 import data::reader::reader { parseAstLines, parseAstStr, tokenizeMir };
 import data::validator::decimal { viParseDecimalStr };
 import data::validator::validator {
@@ -164,11 +182,54 @@ import mir::abi::nativecalls {
 import mir::analysis::types { TypeTable, buildTypeTable, buildTypeTableFiltered, fieldPaths };
 import mir::copies::keys { sameTokens };
 import mir::encode::lifetimes { parseLifetimeProofOp };
+import mir::erase::erase {
+    LocalInfo,
+    buildGhostStructs,
+    eraseProgram,
+    ghostEscapeProblem,
+    indexLocals
+};
 import mir::full::full { FullBlock, FullRecord, fullAt };
 import mir::full::read { noFull, noFunction };
 import mir::full::write { outputFull, writeFull, writeProgram };
-import mir::moves::base { buildMoveProgram, lookupFieldInType, mayHoldReference, ownerOfStr };
-import mir::reader::reader { Field, TypeDecl, Variant, ghostProgramAt, programAt, typeDeclDefId };
+import mir::moves::base {
+    LinearPartKind,
+    Place,
+    Pos,
+    buildMoveProgram,
+    lookupFieldInType,
+    mayHoldReference,
+    noPos,
+    ownerOfStr,
+    samePlace
+};
+import mir::moves::domain {
+    FieldLoanEntry,
+    HeldEntry,
+    Loan,
+    MoveState,
+    MovedEntry,
+    emptyMoveState,
+    joinState,
+    sameState
+};
+import mir::opt::arith { optimizeArithmetic };
+import mir::opt::common { buildOptIndex };
+import mir::opt::earlydrop { earlyDropFunction };
+import mir::ownership::rewrite { insertOwnership };
+import mir::reader::reader {
+    Constant,
+    Field,
+    Operand,
+    Rvalue,
+    Statement,
+    Terminator,
+    TypeDecl,
+    Variant,
+    ghostProgramAt,
+    programAt,
+    typeDeclDefId
+};
 import mir::verify::verify { verifyProgram };
 import mir::writer::writer { writeProgramWithGhosts };
 
@@ -453,6 +514,10 @@ fn testWorkerErasureBinding() -> String ~ {
         ("function \"producer\"", "function \"inheritedGhostBody\"", "the eraser changed the function set"),
         ("function \"producer\"", "function \"ghostProducer[Int]\"", "the eraser changed the function set"),
         ("\"field\" int", "\"field\" uninit int", "the eraser changed the type declarations"),
+        ("block 0\nassign 0 use const int 0\nreturn", "block 0\nassign 0 use const int 0\ngoto 0", "the eraser changed a runtime CFG edge or leaked a ghost call"),
+        ("block 0\nassign 0 use const int 0\nreturn", "block 0\ndissolve 0\nassign 0 use const int 0\nreturn", "the eraser leaked a ghost or dissolve statement"),
+        ("block 0\nassign 0 use const int 0\nreturn", "block 0\nghost validation none 0 1\nassign 0 use const int 0\nreturn", "the eraser leaked a ghost or dissolve statement"),
+        ("local 2 temp none int", "local 2 ghost none int", "the eraser leaked a ghost local declaration"),
     ];
     for change in &cases {
         (needle, replacement, expected) = change;
@@ -1318,6 +1383,8 @@ fn testAll() -> Int ~ {
     if size(&abiLifetimeErr.bytes) > 0 { return fail(&abiLifetimeErr); };
     ltOpErr = testLifetimeProofOpDecoding();
     if size(&ltOpErr.bytes) > 0 { return fail(&ltOpErr); };
+    movesDomErr = testMirMovesDomainLatticeSoundness();
+    if size(&movesDomErr.bytes) > 0 { return fail(&movesDomErr); };
     repo = findRepo();
     stdRoot = joinPath(&repo, String::fromStr("lib/std"));
     evCache = getEnv(String::fromStr("TERSUS_CACHE_DIR"));
@@ -1960,7 +2027,660 @@ fn testAll() -> Int ~ {
     if size(&byteErr.bytes) > 0 {
         return fail(&byteErr);
     };
+    m1Err = testM1ProofViewAndOptSoundness();
+    if size(&m1Err.bytes) > 0 {
+        return fail(&m1Err);
+    };
+    m3Err = testM3EraseAndOwnershipSoundness();
+    if size(&m3Err.bytes) > 0 {
+        return fail(&m3Err);
+    };
     return 0;
+};
+
+fn testM1ProofViewAndOptSoundness() -> String ~ {
+    // 1. prepareProofView preserves 7-row trailer (linear/drops/stubs), sorts blocks numerically,
+    //    dedupes duplicate ghost function markers, and keeps non-marker obligations.
+    p = noFull();
+    e = noFunction();
+    e.header = mirRow("main \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0");
+    e.blocks = [
+        FullBlock { id: 2, lines: [mirRow("ghost function env 0 \"dupFn\" \"dupFn\" false"), mirRow("return")] },
+        FullBlock { id: 0, lines: [mirRow("ghost function env 0 \"dupFn\" \"dupFn\" false"), mirRow("ghost affirm 0"), mirRow("goto 1")] },
+        FullBlock { id: 1, lines: [mirRow("goto 2")] },
+    ];
+    p.entry = e;
+    p.trailer = [
+        mirRow("copies 1 \"CopyT\""),
+        mirRow("linear 1 \"LinT\""),
+        mirRow("drops 1 \"DropT\""),
+        mirRow("stubs 1 \"stubFn\""),
+        mirRow("declared 1 \"main\""),
+        mirRow("nested 0"),
+        mirRow("assumes 0"),
+    ];
+    prep = prepareProofView(p);
+    if !prep.ok { return String::fromStr("M1: prepareProofView returned ok=false"); };
+    if size(&prep.view.trailer) != 7 { return String::fromStr("M1: prepareProofView lost trailer row count"); };
+    expLin = mirRow("linear 1 \"LinT\"");
+    if !sameTokens(get(&prep.view.trailer, 1), &expLin) {
+        return String::fromStr("M1: prepareProofView wiped linear trailer row");
+    };
+    expDrops = mirRow("drops 1 \"DropT\"");
+    if !sameTokens(get(&prep.view.trailer, 2), &expDrops) {
+        return String::fromStr("M1: prepareProofView wiped drops trailer row");
+    };
+    if !blocksSortedNumeric(&prep.view.entry.blocks) || size(&prep.view.entry.blocks) != 3 {
+        return String::fromStr("M1: prepareProofView failed to sort entry blocks numerically");
+    };
+    if get(&prep.view.entry.blocks, 0).id != 0 || get(&prep.view.entry.blocks, 1).id != 1 || get(&prep.view.entry.blocks, 2).id != 2 {
+        return String::fromStr("M1: prepareProofView block order mismatch");
+    };
+    // Block 0 keeps first dupFn + ghost affirm + goto 1 (3 lines); block 2 drops duplicate dupFn (1 line).
+    b0 = &get(prep.view.entry.blocks, 0);
+    b2 = &get(prep.view.entry.blocks, 2);
+    if size(&(*b0).lines) != 3 || size(&(*b2).lines) != 1 {
+        return String::fromStr("M1: prepareProofView ghost marker dedupe/obligation preservation mismatch");
+    };
+
+    // 1b. extractModelStorage filters all 7 trailer rows cleanly (including declared = keepFns U keepTypes and nested = keepTypes).
+    ms = noFull();
+    deM = emptyDefEntry();
+    deM.canonicalName = String::fromStr("ModelList");
+    deM.attrs = [MirAttr { name: String::fromStr("model"), hasArg: true, arg: String::fromStr("sequence"), isStr: false }];
+    ms.defs = [deM];
+    ms.ownership = [
+        FullRecord {
+            defId: 0 - 1,
+            name: String::fromStr("ModelList"),
+            tokens: mirRow("owned \"ModelList\" \"\" \"Drop\" \"dropModelList\" \"\" \"\" \"\" \"\""),
+        },
+    ];
+    ms.trailer = [
+        mirRow("copies 2 \"ModelList<Int>\" \"OtherT\""),
+        mirRow("linear 2 \"ModelList<Int>\" \"OtherT\""),
+        mirRow("drops 2 \"ModelList<Int>\" \"OtherT\""),
+        mirRow("stubs 2 \"dropModelList\" \"otherFn\""),
+        mirRow("declared 4 \"dropModelList\" \"ModelList\" \"otherFn\" \"OtherT\""),
+        mirRow("nested 2 \"ModelList<Int>\" \"OtherT\""),
+        mirRow("assumes 1 0"),
+    ];
+    msPrep = extractModelStorage(ms);
+    if !msPrep.ok || size(&msPrep.view.trailer) != 7 {
+        return String::fromStr("M1: extractModelStorage failed or lost 7-row trailer");
+    };
+    expMs0 = mirRow("copies 1 \"ModelList<Int>\"");
+    expMs1 = mirRow("linear 1 \"ModelList<Int>\"");
+    expMs2 = mirRow("drops 1 \"ModelList<Int>\"");
+    expMs3 = mirRow("stubs 1 \"dropModelList\"");
+    expMs4 = mirRow("declared 2 \"dropModelList\" \"ModelList\"");
+    expMs5 = mirRow("nested 1 \"ModelList<Int>\"");
+    expMs6 = mirRow("assumes 0");
+    if !sameTokens(get(&msPrep.view.trailer, 0), &expMs0)
+        || !sameTokens(get(&msPrep.view.trailer, 1), &expMs1)
+        || !sameTokens(get(&msPrep.view.trailer, 2), &expMs2)
+        || !sameTokens(get(&msPrep.view.trailer, 3), &expMs3)
+        || !sameTokens(get(&msPrep.view.trailer, 4), &expMs4)
+        || !sameTokens(get(&msPrep.view.trailer, 5), &expMs5)
+        || !sameTokens(get(&msPrep.view.trailer, 6), &expMs6) {
+        return String::fromStr("M1: extractModelStorage trailer row filtering mismatch");
+    };
+
+    // 2. parseEncodedFrames rejects empty ENTRY name and accepts non-overlapping frames.
+    emptyNm = parseEncodedFrames("OK 1\nENTRY \"\" 2\n0\n\n");
+    if emptyNm.ok { return String::fromStr("M1: parseEncodedFrames accepted empty ENTRY name"); };
+    goodEnc = "OK 2\nENTRY \"a\" 2\n0\n\nENTRY \"b\" 3\n12\n\n";
+    goodBatch = parseEncodedFrames(goodEnc);
+    if !goodBatch.ok || size(&goodBatch.spans) != 2 {
+        return String::fromStr("M1: parseEncodedFrames rejected valid 2-frame batch");
+    };
+    idxs = [0, 1];
+    packedV = packFrameViewsBatch(goodEnc, &goodBatch.spans, &idxs, 0, 2);
+    if !packedV.eqStr("2\n0\n12\n") {
+        return String::fromStr("M1: packFrameViewsBatch output mismatch");
+    };
+    frames2 = [
+        EncodedFrame { name: String::fromStr("a"), payload: String::fromStr("0") },
+        EncodedFrame { name: String::fromStr("b"), payload: String::fromStr("12\n") },
+    ];
+    packedF = packFramesBatch(&frames2);
+    if !packedF.eqStr("2\n0\n12\n") {
+        return String::fromStr("M1: packFramesBatch output mismatch");
+    };
+
+    // 3. arith.tersus: in-place increment (addDest == addBase) + <= guard must NOT mis-fold i > 9 to false.
+    incRows = [
+        mirRow("tersus-mir 1"),
+        mirRow("function \"incGuard\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+        mirRow("fnmeta kind fn span 0 0 extern none flags 0 0 attrs 0"),
+        mirRow("local 0 return none int"),
+        mirRow("local 1 user some \"i\" int"),
+        mirRow("local 2 temp none bool"),
+        mirRow("local 3 temp none bool"),
+        mirRow("block 0"),
+        mirRow("assign 1 binary add copy 1 const int 1"),
+        mirRow("assign 2 binary lteq copy 1 const int 10"),
+        mirRow("switch copy 2 1 2"),
+        mirRow("block 1"),
+        mirRow("assign 3 binary gt copy 1 const int 9"),
+        mirRow("switch copy 3 3 2"),
+        mirRow("block 2"),
+        mirRow("assign 0 use const int 0"),
+        mirRow("return"),
+        mirRow("block 3"),
+        mirRow("assign 0 use const int 1"),
+        mirRow("return"),
+        mirRow("end"),
+        mirRow("main \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+        mirRow("fnmeta kind entry span 0 0 extern none flags 0 0 attrs 0"),
+        mirRow("local 0 return none int"),
+        mirRow("block 0"),
+        mirRow("assign 0 use const int 0"),
+        mirRow("return"),
+        mirRow("end"),
+    ];
+    incParsed = programAt(&incRows);
+    if incParsed.out is Option::None { return String::fromStr("M1: incRows failed to parse"); };
+    incProg = (incParsed.out as Option::Some).value;
+    incIx = buildOptIndex(&incProg);
+    incOpt = optimizeArithmetic(incProg, &incIx);
+    if size(&incOpt.functions) = 0 { return String::fromStr("M1: incOpt missing function"); };
+    incFn = get(&incOpt.functions, 0);
+    incFoundGt = false;
+    for b in &incFn.blocks {
+        for st in &b.stmts {
+            if st is Statement::Assign {
+                sa = st as Statement::Assign;
+                if sa.local = 3 && sa.rv is Rvalue::Use {
+                    u = (sa.rv as Rvalue::Use).o;
+                    if u is Operand::Const {
+                        c = (u as Operand::Const).value;
+                        if c is Constant::CBool && !(c as Constant::CBool).b {
+                            return String::fromStr("M1: arith mis-folded i > 9 to false after in-place i = i + 1; i <= 10");
+                        };
+                    };
+                };
+                if sa.local = 3 && sa.rv is Rvalue::BinaryOp { incFoundGt = true; };
+            };
+        };
+    };
+    if !incFoundGt { return String::fromStr("M1: arith unexpectedly dropped i > 9 comparison"); };
+
+    // 4. arith.tersus: overwriting cmpA with unknown y before Switch must invalidate cmpLocal refinement.
+    staleRows = [
+        mirRow("tersus-mir 1"),
+        mirRow("function \"staleCmp\" params 2 1 4 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+        mirRow("fnmeta kind fn span 0 0 extern none flags 0 0 attrs 0"),
+        mirRow("local 0 return none int"),
+        mirRow("local 1 user some \"x\" int"),
+        mirRow("local 2 temp none bool"),
+        mirRow("local 3 temp none bool"),
+        mirRow("local 4 user some \"y\" int"),
+        mirRow("block 0"),
+        mirRow("assign 2 binary lt copy 1 const int 10"),
+        mirRow("assign 1 use copy 4"),
+        mirRow("switch copy 2 1 2"),
+        mirRow("block 1"),
+        mirRow("assign 3 binary lt copy 1 const int 10"),
+        mirRow("switch copy 3 3 2"),
+        mirRow("block 2"),
+        mirRow("assign 0 use const int 2"),
+        mirRow("return"),
+        mirRow("block 3"),
+        mirRow("assign 0 use const int 1"),
+        mirRow("return"),
+        mirRow("end"),
+        mirRow("main \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+        mirRow("fnmeta kind entry span 0 0 extern none flags 0 0 attrs 0"),
+        mirRow("local 0 return none int"),
+        mirRow("block 0"),
+        mirRow("assign 0 use const int 0"),
+        mirRow("return"),
+        mirRow("end"),
+    ];
+    staleParsed = programAt(&staleRows);
+    if staleParsed.out is Option::None { return String::fromStr("M1: staleRows failed to parse"); };
+    staleProg = (staleParsed.out as Option::Some).value;
+    staleIx = buildOptIndex(&staleProg);
+    staleOpt = optimizeArithmetic(staleProg, &staleIx);
+    if size(&staleOpt.functions) = 0 { return String::fromStr("M1: staleOpt missing function"); };
+    staleFn = get(&staleOpt.functions, 0);
+    staleFoundLt = false;
+    for b in &staleFn.blocks {
+        for st in &b.stmts {
+            if st is Statement::Assign {
+                sa = st as Statement::Assign;
+                if sa.local = 3 && sa.rv is Rvalue::Use {
+                    return String::fromStr("M1: arith mis-folded overwritten x < 10 via stale cmpLocal");
+                };
+                if sa.local = 3 && sa.rv is Rvalue::BinaryOp { staleFoundLt = true; };
+            };
+        };
+    };
+    if !staleFoundLt { return String::fromStr("M1: arith unexpectedly dropped x < 10 in staleCmp"); };
+
+    // 5. arith.tersus: function pointer inside Rvalue::MakeTuple must be treated as address-taken.
+    tupFnRows = [
+        mirRow("tersus-mir 1"),
+        mirRow("function \"checkNeg\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+        mirRow("fnmeta kind fn span 0 0 extern none flags 0 0 attrs 0"),
+        mirRow("local 0 return none int"),
+        mirRow("local 1 user some \"x\" int"),
+        mirRow("local 2 temp none bool"),
+        mirRow("block 0"),
+        mirRow("assign 2 binary lt copy 1 const int 0"),
+        mirRow("switch copy 2 1 2"),
+        mirRow("block 1"),
+        mirRow("assign 0 use const int 1"),
+        mirRow("return"),
+        mirRow("block 2"),
+        mirRow("assign 0 use const int 0"),
+        mirRow("return"),
+        mirRow("end"),
+        mirRow("main \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+        mirRow("fnmeta kind entry span 0 0 extern none flags 0 0 attrs 0"),
+        mirRow("local 0 return none int"),
+        mirRow("local 1 temp none tuple 2 fn 1 int int int"),
+        mirRow("local 2 temp none fn 1 int int"),
+        mirRow("local 3 temp none int"),
+        mirRow("block 0"),
+        mirRow("call const fn \"checkNeg\" 1 const int 5 3 1"),
+        mirRow("block 1"),
+        mirRow("assign 1 maketuple 2 const fn \"checkNeg\" const int 0"),
+        mirRow("assign 2 tupleindex copy 1 0"),
+        mirRow("call copy 2 1 const int -3 0 2"),
+        mirRow("block 2"),
+        mirRow("return"),
+        mirRow("end"),
+    ];
+    tupFnParsed = programAt(&tupFnRows);
+    if tupFnParsed.out is Option::None { return String::fromStr("M1: tupFnRows failed to parse"); };
+    tupFnProg = (tupFnParsed.out as Option::Some).value;
+    tupFnIx = buildOptIndex(&tupFnProg);
+    tupFnOpt = optimizeArithmetic(tupFnProg, &tupFnIx);
+    if size(&tupFnOpt.functions) = 0 { return String::fromStr("M1: tupFnOpt missing function"); };
+    chkFn = get(&tupFnOpt.functions, 0);
+    chkFoundLt = false;
+    for b in &chkFn.blocks {
+        for st in &b.stmts {
+            if st is Statement::Assign {
+                sa = st as Statement::Assign;
+                if sa.local = 2 && sa.rv is Rvalue::Use {
+                    return String::fromStr("M1: arith mis-specialized address-taken fn stored in MakeTuple");
+                };
+                if sa.local = 2 && sa.rv is Rvalue::BinaryOp { chkFoundLt = true; };
+            };
+        };
+    };
+    if !chkFoundLt { return String::fromStr("M1: arith unexpectedly dropped x < 0 in tuple-captured fn"); };
+
+    // 6. earlydrop.tersus: AssignRef moving a pure-drop temp must NOT insert an early Drop after AssignRef.
+    edRows = [
+        mirRow("tersus-mir 1"),
+        mirRow("struct \"Probe\" 1 \"n\" int"),
+        mirRow("ownership 1"),
+        mirRow("owned \"Probe\" \"\" \"Drop\" \"dropProbe\" \"\" \"\" \"\" \"\""),
+        mirRow("function \"dropProbe\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+        mirRow("fnmeta kind fn span 0 0 extern none flags 0 0 attrs 0"),
+        mirRow("local 0 return none int"),
+        mirRow("local 1 user some \"self\" named \"Probe\" 0"),
+        mirRow("block 0"),
+        mirRow("assign 0 use const int 0"),
+        mirRow("return"),
+        mirRow("end"),
+        mirRow("function \"writeRef\" params 2 1 3 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+        mirRow("fnmeta kind fn span 0 0 extern none flags 0 0 attrs 0"),
+        mirRow("local 0 return none int"),
+        mirRow("local 1 user some \"out\" mutref named \"Probe\" 0"),
+        mirRow("local 2 temp none named \"Probe\" 0"),
+        mirRow("local 3 user some \"cond\" bool"),
+        mirRow("block 0"),
+        mirRow("assign 2 makedata \"Probe\" 1 \"n\" const int 7"),
+        mirRow("assignref 1 0 use move 2"),
+        mirRow("switch copy 3 1 2"),
+        mirRow("block 1"),
+        mirRow("drop 2"),
+        mirRow("goto 2"),
+        mirRow("block 2"),
+        mirRow("assign 0 use const int 1"),
+        mirRow("return"),
+        mirRow("end"),
+        mirRow("main \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+        mirRow("fnmeta kind entry span 0 0 extern none flags 0 0 attrs 0"),
+        mirRow("local 0 return none int"),
+        mirRow("block 0"),
+        mirRow("assign 0 use const int 0"),
+        mirRow("return"),
+        mirRow("end"),
+    ];
+    edParsed = programAt(&edRows);
+    if edParsed.out is Option::None { return String::fromStr("M1: edRows failed to parse"); };
+    edProg = (edParsed.out as Option::Some).value;
+    if size(&edProg.functions) < 2 { return String::fromStr("M1: edProg missing writeRef"); };
+    edIx = buildOptIndex(&edProg);
+    edFn = earlyDropFunction(&edProg, &edIx, clone(*(&get(edProg.functions, 1))));
+    if size(&edFn.blocks) = 0 { return String::fromStr("M1: edFn missing block 0"); };
+    edB0 = get(&edFn.blocks, 0);
+    for st in &edB0.stmts {
+        if st is Statement::Drop && (st as Statement::Drop).local = 2 {
+            return String::fromStr("M1: earlydrop inserted early Drop after AssignRef move (double-free/UAF)");
+        };
+    };
+
+    return String::new();
+};
+
+fn m3CheckGhostEscape(rows: &List<List<Token>>, label: String) -> String ~ {
+    parsed = ghostProgramAt(rows);
+    if parsed.out is Option::None {
+        return String::fromStr("M3 ghost-escape fixture failed to parse: ").concat(&label);
+    };
+    prog = (parsed.out as Option::Some).value;
+    gs = buildGhostStructs(&prog.defs, &prog.meta, &prog.types);
+    idxs = [];
+    for f in &prog.functions { idxs.push(indexLocals(&prog.defs, &prog.meta, &gs, f)); };
+    eIdx = indexLocals(&prog.defs, &prog.meta, &gs, &prog.entry);
+    err = ghostEscapeProblem(&prog, &gs, &idxs, &eIdx);
+    if size(&err.bytes) = 0 {
+        return String::fromStr("M3 ghostEscapeProblem failed to reject: ").concat(&label);
+    };
+    return String::new();
+};
+
+fn testM3EraseAndOwnershipSoundness() -> String ~ {
+    // 1. E4: fail-closed ghost escape checks (return, switch cond, ghost fn const, assignref ghost index)
+    escRetRows = [
+        mirRow("tersus-mir 2"),
+        mirRow("struct \"GhostTok\" 0"),
+        mirRow("ghosttype \"GhostTok\""),
+        mirRow("main \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+        mirRow("fnmeta kind entry span 0 0 extern none flags 0 0 attrs 0"),
+        mirRow("local 0 return none int"),
+        mirRow("local 1 ghost none named \"GhostTok\" 0"),
+        mirRow("block 0"),
+        mirRow("assign 0 use copy 1"),
+        mirRow("return"),
+        mirRow("end"),
+    ];
+    e1 = m3CheckGhostEscape(&escRetRows, String::fromStr("ghost local assigned to runtime return"));
+    if size(&e1.bytes) > 0 { return e1; };
+
+    escSwitchRows = [
+        mirRow("tersus-mir 2"),
+        mirRow("main \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+        mirRow("fnmeta kind entry span 0 0 extern none flags 0 0 attrs 0"),
+        mirRow("local 0 return none int"),
+        mirRow("local 1 ghost none bool"),
+        mirRow("block 0"),
+        mirRow("assign 0 use const int 0"),
+        mirRow("switch copy 1 1 1"),
+        mirRow("block 1"),
+        mirRow("return"),
+        mirRow("end"),
+    ];
+    e2 = m3CheckGhostEscape(&escSwitchRows, String::fromStr("ghost local in runtime switch cond"));
+    if size(&e2.bytes) > 0 { return e2; };
+
+    escFnConstRows = [
+        mirRow("tersus-mir 2"),
+        mirRow("ghostfn \"secretGhost\""),
+        mirRow("function \"secretGhost\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+        mirRow("fnmeta kind fn span 0 0 extern none flags 0 0 attrs 0"),
+        mirRow("local 0 return none int"),
+        mirRow("block 0"),
+        mirRow("assign 0 use const int 0"),
+        mirRow("return"),
+        mirRow("end"),
+        mirRow("main \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+        mirRow("fnmeta kind entry span 0 0 extern none flags 0 0 attrs 0"),
+        mirRow("local 0 return none int"),
+        mirRow("local 1 temp none fn 0 int"),
+        mirRow("block 0"),
+        mirRow("assign 1 use const fn \"secretGhost\""),
+        mirRow("assign 0 use const int 0"),
+        mirRow("return"),
+        mirRow("end"),
+    ];
+    e3 = m3CheckGhostEscape(&escFnConstRows, String::fromStr("ghost fn constant in runtime assign"));
+    if size(&e3.bytes) > 0 { return e3; };
+
+    escRefIdxRows = [
+        mirRow("tersus-mir 2"),
+        mirRow("main \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+        mirRow("fnmeta kind entry span 0 0 extern none flags 0 0 attrs 0"),
+        mirRow("local 0 return none int"),
+        mirRow("local 1 user some \"xs\" int"),
+        mirRow("local 2 ghost none int"),
+        mirRow("block 0"),
+        mirRow("assignref 1 1 index copy 2 use const int 7"),
+        mirRow("assign 0 use const int 0"),
+        mirRow("return"),
+        mirRow("end"),
+    ];
+    e4 = m3CheckGhostEscape(&escRefIdxRows, String::fromStr("ghost local as assignref index"));
+    if size(&e4.bytes) > 0 { return e4; };
+
+    // 2. E1 + E2: uninit + lifetime-parameterized all-ghost struct + ghost data const erased cleanly
+    eraseOkRows = [
+        mirRow("tersus-mir 2"),
+        mirRow("struct \"GhostTok\" 0"),
+        mirRow("struct \"GhostWrap\" 1 \"tok\" uninit named \"GhostTok\" 0"),
+        mirRow("struct \"Carrier\" 2 \"n\" int \"w\" named \"GhostWrap\" 1 lifetime lscoped"),
+        mirRow("ghosttype \"GhostTok\""),
+        mirRow("main \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+        mirRow("fnmeta kind entry span 0 0 extern none flags 0 0 attrs 0"),
+        mirRow("local 0 return none int"),
+        mirRow("local 1 temp none named \"Carrier\" 0"),
+        mirRow("block 0"),
+        mirRow("assign 1 makedata \"Carrier\" 2 \"n\" const int 7 \"w\" const data \"GhostWrap\" 0"),
+        mirRow("assign 0 readfield copy 1 \"Carrier\" \"n\""),
+        mirRow("return"),
+        mirRow("end"),
+    ];
+    eOkParsed = ghostProgramAt(&eraseOkRows);
+    if eOkParsed.out is Option::None {
+        return String::fromStr("M3 eraseOkRows failed to parse");
+    };
+    eOkProg = (eOkParsed.out as Option::Some).value;
+    eOkGs = buildGhostStructs(&eOkProg.defs, &eOkProg.meta, &eOkProg.types);
+    eOkIdx = indexLocals(&eOkProg.defs, &eOkProg.meta, &eOkGs, &eOkProg.entry);
+    let noIdxs: List<HashMap<Int, LocalInfo>> = [];
+    eOkEsc = ghostEscapeProblem(&eOkProg, &eOkGs, &noIdxs, &eOkIdx);
+    if size(&eOkEsc.bytes) > 0 {
+        return String::fromStr("M3 valid ghost constant in makedata falsely rejected: ").concat(&eOkEsc);
+    };
+    eOkOut = eraseProgram(&eOkProg, &eOkGs, &noIdxs, &eOkIdx);
+    if size(&eOkOut.types) != 2 {
+        return String::fromStr("M3 expected GhostTok to be erased leaving GhostWrap(0) and Carrier(1)");
+    };
+    carrierOk = false;
+    for td in &eOkOut.types {
+        if td is TypeDecl::DStruct {
+            ds = td as TypeDecl::DStruct;
+            if ds.name.eqStr("GhostWrap") && size(&ds.fields) != 0 {
+                return String::fromStr("M3 GhostWrap uninit ghost field was not erased");
+            };
+            if ds.name.eqStr("Carrier") && size(&ds.fields) = 1 {
+                carrierOk = true;
+            };
+        };
+    };
+    if !carrierOk {
+        return String::fromStr("M3 Carrier lifetime-parameterized all-ghost field was not erased");
+    };
+    if size(&eOkOut.entry.blocks) != 1 {
+        return String::fromStr("M3 eraseProgram altered entry block count");
+    };
+    // Assert E1: MakeData stripped the ghost constant field "w" leaving only runtime field "n".
+    eOkBlk0 = &get(eOkOut.entry.blocks, 0);
+    if size(&(*eOkBlk0).stmts) < 1 || !((*(&get((*eOkBlk0).stmts, 0))) is Statement::Assign) {
+        return String::fromStr("M3 expected MakeData assign in erased entry block 0");
+    };
+    eOkRv = ((*(&get((*eOkBlk0).stmts, 0))) as Statement::Assign).rv;
+    if !(eOkRv is Rvalue::MakeData) {
+        return String::fromStr("M3 expected MakeData rvalue after erasure");
+    };
+    eOkMd = eOkRv as Rvalue::MakeData;
+    if size(&eOkMd.fields) != 1 || size(&eOkMd.values) != 1 || !get(&eOkMd.fields, 0).eqStr("n") {
+        return String::fromStr("M3 MakeData did not strip ghost data constant field w");
+    };
+
+    // 2b. E4: ghost local of runtime type Int placed into runtime MakeData must be rejected.
+    escMdGhostIntRows = [
+        mirRow("tersus-mir 2"),
+        mirRow("struct \"Pair\" 1 \"n\" int"),
+        mirRow("main \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+        mirRow("fnmeta kind entry span 0 0 extern none flags 0 0 attrs 0"),
+        mirRow("local 0 return none int"),
+        mirRow("local 1 ghost none int"),
+        mirRow("local 2 temp none named \"Pair\" 0"),
+        mirRow("block 0"),
+        mirRow("assign 2 makedata \"Pair\" 1 \"n\" copy 1"),
+        mirRow("assign 0 use const int 0"),
+        mirRow("return"),
+        mirRow("end"),
+    ];
+    e5 = m3CheckGhostEscape(&escMdGhostIntRows, String::fromStr("ghost local of runtime Int type in MakeData"));
+    if size(&e5.bytes) > 0 { return e5; };
+
+    // 3. O7: copyErrors rejects Rvalue::Copy in Peek and AssignRef on drop-bearing non-Clone struct
+    peekCopyRows = [
+        mirRow("tersus-mir 1"),
+        mirRow("struct \"Res\" 1 \"x\" int"),
+        mirRow("ownership 1"),
+        mirRow("owned \"Res\" \"\" \"std$core$ownership$Drop\" \"dropRes\" \"\" \"\" \"\" \"\""),
+        mirRow("function \"dropRes\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+        mirRow("fnmeta kind fn span 0 0 extern none flags 0 0 attrs 0"),
+        mirRow("local 0 return none int"),
+        mirRow("local 1 user some \"self\" named \"Res\" 0"),
+        mirRow("block 0"),
+        mirRow("assign 0 use const int 0"),
+        mirRow("return"),
+        mirRow("end"),
+        mirRow("main \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+        mirRow("fnmeta kind entry span 0 0 extern none flags 0 0 attrs 0"),
+        mirRow("local 0 return none int"),
+        mirRow("local 1 user some \"a\" named \"Res\" 0"),
+        mirRow("local 2 temp none named \"Res\" 0"),
+        mirRow("block 0"),
+        mirRow("assign 1 makedata \"Res\" 1 \"x\" const int 1"),
+        mirRow("peek 2 clone copy 1"),
+        mirRow("assign 0 use const int 0"),
+        mirRow("return"),
+        mirRow("end"),
+    ];
+    pkParsed = programAt(&peekCopyRows);
+    if pkParsed.out is Option::None { return String::fromStr("M3 peekCopyRows failed to parse"); };
+    pkProg = (pkParsed.out as Option::Some).value;
+    pkOwned = insertOwnership(&pkProg);
+    if size(&pkOwned.errors) = 0 {
+        return String::fromStr("M3 copyErrors did not reject Rvalue::Copy in Statement::Peek");
+    };
+
+    // 4. O2: back-edge to block 0 with drop flag splits block 0 so flag init is entry-only
+    b0LoopRows = [
+        mirRow("tersus-mir 1"),
+        mirRow("struct \"Res\" 1 \"x\" int"),
+        mirRow("ownership 1"),
+        mirRow("owned \"Res\" \"\" \"std$core$ownership$Drop\" \"dropRes\" \"\" \"\" \"\" \"\""),
+        mirRow("function \"dropRes\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+        mirRow("fnmeta kind fn span 0 0 extern none flags 0 0 attrs 0"),
+        mirRow("local 0 return none int"),
+        mirRow("local 1 user some \"self\" named \"Res\" 0"),
+        mirRow("block 0"),
+        mirRow("assign 0 use const int 0"),
+        mirRow("return"),
+        mirRow("end"),
+        mirRow("main \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+        mirRow("fnmeta kind entry span 0 0 extern none flags 0 0 attrs 0"),
+        mirRow("local 0 return none int"),
+        mirRow("local 1 user some \"flag\" bool"),
+        mirRow("local 2 user some \"r\" named \"Res\" 0"),
+        mirRow("block 0"),
+        mirRow("assign 1 use const bool false"),
+        mirRow("switch copy 1 1 2"),
+        mirRow("block 1"),
+        mirRow("assign 2 makedata \"Res\" 1 \"x\" const int 5"),
+        mirRow("goto 2"),
+        mirRow("block 2"),
+        mirRow("assign 0 use const int 0"),
+        mirRow("switch copy 1 0 3"),
+        mirRow("block 3"),
+        mirRow("return"),
+        mirRow("end"),
+    ];
+    b0Parsed = programAt(&b0LoopRows);
+    if b0Parsed.out is Option::None { return String::fromStr("M3 b0LoopRows failed to parse"); };
+    b0Prog = (b0Parsed.out as Option::Some).value;
+    b0Owned = insertOwnership(&b0Prog);
+    if size(&b0Owned.errors) > 0 {
+        return String::fromStr("M3 b0LoopRows ownership failed: ").concat(get(&b0Owned.errors, 0));
+    };
+    b0BackToZero = false;
+    for blk in &b0Owned.program.entry.blocks {
+        if blk.term is Terminator::Goto && (blk.term as Terminator::Goto).block = 0 { b0BackToZero = true; };
+        if blk.term is Terminator::Switch {
+            sw = blk.term as Terminator::Switch;
+            if sw.yes = 0 || sw.no = 0 { b0BackToZero = true; };
+        };
+    };
+    if b0BackToZero {
+        return String::fromStr("M3 elaborateDrops did not split block 0 when back-edge targets block 0 with drop flags");
+    };
+
+    // 5. O6: viewErrors rejects mutating owner while a derived non-&mut ref to a Peek view is still live
+    o6ViewDepRows = [
+        mirRow("tersus-mir 1"),
+        mirRow("struct \"Res\" 1 \"x\" int"),
+        mirRow("struct \"Wrap\" 1 \"r\" named \"Res\" 0"),
+        mirRow("ownership 2"),
+        mirRow("owned \"Res\" \"\" \"std$core$ownership$Drop\" \"dropRes\" \"\" \"\" \"\" \"\""),
+        mirRow("owned \"Wrap\" \"\" \"std$core$ownership$Drop\" \"dropWrap\" \"\" \"\" \"\" \"\""),
+        mirRow("function \"dropRes\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+        mirRow("fnmeta kind fn span 0 0 extern none flags 0 0 attrs 0"),
+        mirRow("local 0 return none int"),
+        mirRow("local 1 user some \"self\" named \"Res\" 0"),
+        mirRow("block 0"),
+        mirRow("assign 0 use const int 0"),
+        mirRow("return"),
+        mirRow("end"),
+        mirRow("function \"dropWrap\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+        mirRow("fnmeta kind fn span 0 0 extern none flags 0 0 attrs 0"),
+        mirRow("local 0 return none int"),
+        mirRow("local 1 user some \"self\" named \"Wrap\" 0"),
+        mirRow("block 0"),
+        mirRow("assign 0 use const int 0"),
+        mirRow("return"),
+        mirRow("end"),
+        mirRow("main \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+        mirRow("fnmeta kind entry span 0 0 extern none flags 0 0 attrs 0"),
+        mirRow("local 0 return none int"),
+        mirRow("local 1 user some \"w\" named \"Wrap\" 0"),
+        mirRow("local 2 temp none named \"Res\" 0"),
+        mirRow("local 3 user some \"v\" named \"Res\" 0"),
+        mirRow("local 4 user some \"rv\" sref named \"Res\" 0"),
+        mirRow("local 5 temp none named \"Res\" 0"),
+        mirRow("local 6 temp none named \"Res\" 0"),
+        mirRow("block 0"),
+        mirRow("assign 2 makedata \"Res\" 1 \"x\" const int 10"),
+        mirRow("assign 1 makedata \"Wrap\" 1 \"r\" copy 2"),
+        mirRow("assign 3 readfield copy 1 \"Wrap\" \"r\""),
+        mirRow("assign 4 borrow 3 0"),
+        mirRow("assign 5 makedata \"Res\" 1 \"x\" const int 20"),
+        mirRow("assign 1 makedata \"Wrap\" 1 \"r\" copy 5"),
+        mirRow("assign 6 deref copy 4"),
+        mirRow("assign 0 readfield copy 6 \"Res\" \"x\""),
+        mirRow("return"),
+        mirRow("end"),
+    ];
+    o6Parsed = programAt(&o6ViewDepRows);
+    if o6Parsed.out is Option::None { return String::fromStr("M3 o6ViewDepRows failed to parse"); };
+    o6Prog = (o6Parsed.out as Option::Some).value;
+    o6Owned = insertOwnership(&o6Prog);
+    if size(&o6Owned.errors) = 0 {
+        return String::fromStr("M3 viewErrors did not reject owner overwrite while derived ref to Peek view is live");
+    };
+    return String::new();
 };
 
 fn packHeaderControl<'a>(prefix: &String, encoded: Str<'a>, sp: &EncodedFrameSpan, count: Int) -> String
@@ -2024,6 +2744,70 @@ fn testBytePushAndDigitContracts() -> String {
     d18 = pushIntDigits(&mut buf, 0 - 9223372036854775807 - 1);
     if !buf.eqStr("!0,7,10,1203,-1,-10,-45,9223372036854775807,-9223372036854775800,-9223372036854775808") {
         return String::fromStr("pushIntDigits edge-case bytes mismatch");
+    };
+    return String::new();
+};
+
+fn testMirMovesDomainLatticeSoundness() -> String ~ {
+    p1 = Place { root: 1, steps: [] };
+    p2 = Place { root: 2, steps: [] };
+    zPos = noPos();
+
+    a = emptyMoveState();
+    a.moved.insert(String::fromStr("1|"), MovedEntry { place: clone(p1), pos: clone(zPos), hasVia: false, via: String::new() });
+    a.held.insert(String::fromStr("1|"), HeldEntry { place: clone(p1), kind: LinearPartKind::Value, variant: String::new(), pos: clone(zPos) });
+    a.loans.insert(3, Loan { place: clone(p1), mutable: false, pos: clone(zPos) });
+    a.may.insert(4, [clone(p1)]);
+    a.shared.insert(5);
+    a.mayLiveDrop.insert(6);
+
+    b = emptyMoveState();
+    b.moved.insert(String::fromStr("2|"), MovedEntry { place: clone(p2), pos: clone(zPos), hasVia: false, via: String::new() });
+    b.held.insert(String::fromStr("2|"), HeldEntry { place: clone(p2), kind: LinearPartKind::Value, variant: String::new(), pos: clone(zPos) });
+    b.loans.insert(3, Loan { place: clone(p2), mutable: true, pos: clone(zPos) });
+    b.fieldLoans.insert(String::fromStr("7:r"), FieldLoanEntry { local: 7, field: String::fromStr("r"), places: [clone(p2)] });
+    b.may.insert(4, [clone(p2)]);
+    b.shared.insert(8);
+    b.mayLiveDrop.insert(9);
+
+    j = joinState(&a, &b);
+    if !j.moved.contains("1|") || !j.moved.contains("2|") {
+        return String::fromStr("joinState dropped moved entry");
+    };
+    if !j.held.contains("1|") || !j.held.contains("2|") {
+        return String::fromStr("joinState dropped held linear entry");
+    };
+    l3Idx = j.loans.lookupIndex(3);
+    if l3Idx < 0 || !(*j.loans.valueRefAt(l3Idx)).mutable {
+        return String::fromStr("joinState failed to upgrade shared loan to mutable monotonically");
+    };
+    if !samePlace(&(*j.loans.valueRefAt(l3Idx)).place, &p1) {
+        return String::fromStr("joinState did not preserve primary loan place");
+    };
+    ex3Idx = j.extraLoans.lookupIndex(3);
+    if ex3Idx < 0 || size(j.extraLoans.valueRefAt(ex3Idx)) < 1 {
+        return String::fromStr("joinState dropped differing branch loan target from extraLoans");
+    };
+    if !j.fieldLoans.contains("7:r") {
+        return String::fromStr("joinState dropped fieldLoans entry");
+    };
+    may4Idx = j.may.lookupIndex(4);
+    if may4Idx < 0 || size(j.may.valueRefAt(may4Idx)) != 2 {
+        return String::fromStr("joinState did not union may view places");
+    };
+    if !j.shared.contains(5) || !j.shared.contains(8) {
+        return String::fromStr("joinState dropped shared local");
+    };
+    if !j.mayLiveDrop.contains(6) || !j.mayLiveDrop.contains(9) {
+        return String::fromStr("joinState dropped mayLiveDrop local");
+    };
+    if sameState(&a, &b) || !sameState(&j, &j) {
+        return String::fromStr("sameState failed reflexivity or inequality check");
+    };
+    aMut = clone(a);
+    aMut.loans.insert(3, Loan { place: clone(p1), mutable: true, pos: clone(zPos) });
+    if sameState(&a, &aMut) {
+        return String::fromStr("sameState failed to distinguish shared vs mutable loan");
     };
     return String::new();
 };

@@ -7,7 +7,7 @@ import mir::opt::cfg { simplifyFunctionCfg };
 import mir::opt::common { OptIndex, isExternFn };
 import mir::reader::reader {
     Program, Function, LocalDecl, MirBlock, Statement, Terminator,
-    Operand, Constant, Rvalue, StorageRole, TypeDecl, declIndex, declStorageRoleOf, swapRefRoot
+    Operand, Constant, Rvalue, RefStep, StorageRole, TypeDecl, declIndex, declStorageRoleOf, swapRefRoot
 };
 import mir::support::cfg {
     intAtDef,
@@ -40,112 +40,814 @@ const HalfMin: Int = 0 - 4611686018427387900;
 const MulMax: Int = 3037000499;
 const MulMin: Int = 0 - 3037000499;
 
-struct ArithRange { pub lo: Int, pub hi: Int };
+struct ArithRange { pub lo: Int, pub hi: Int } invariant [{ affirm lo <= hi; }];
 impl Clone for ArithRange { };
-fn topRange() -> ArithRange [{}] [{}] { return ArithRange { lo: IMinVal, hi: IMaxVal }; };
-fn constRange(n: Int) -> ArithRange [{}] [{}] { return ArithRange { lo: n, hi: n }; };
-fn nonNegRange() -> ArithRange [{}] [{}] { return ArithRange { lo: 0, hi: IMaxVal }; };
-fn minInt(a: Int, b: Int) -> Int [{}] [{}] { if a < b { return a; }; return b; };
-fn maxInt(a: Int, b: Int) -> Int [{}] [{}] { if a > b { return a; }; return b; };
-fn joinRange(a: ArithRange, b: ArithRange) -> ArithRange [{}] [{}] {
+impl Copy for ArithRange { };
+
+ghost fn rangeContains(r: ArithRange, x: Int) -> Bool
+    [{}]
+    [{
+        affirm return => r.lo <= x;
+        affirm return => x <= r.hi;
+        affirm r.lo <= x && x <= r.hi => return;
+    }]
+{
+    if r.lo <= x {
+        if x <= r.hi { return true; };
+        return false;
+    };
+    return false;
+};
+
+ghost fn cmpHolds(op: MirBinOp, x: Int, y: Int) -> Bool
+    [{}]
+    [{
+        affirm op is MirBinOp::Eq => return = (x = y);
+        affirm op is MirBinOp::NotEq => return = (x != y);
+        affirm op is MirBinOp::Lt => return = (x < y);
+        affirm op is MirBinOp::LtEq => return = (x <= y);
+        affirm op is MirBinOp::Gt => return = (x > y);
+        affirm op is MirBinOp::GtEq => return = (x >= y);
+    }]
+{
+    if op is MirBinOp::Eq { return x = y; };
+    if op is MirBinOp::NotEq { return x != y; };
+    if op is MirBinOp::Lt { return x < y; };
+    if op is MirBinOp::LtEq { return x <= y; };
+    if op is MirBinOp::Gt { return x > y; };
+    if op is MirBinOp::GtEq { return x >= y; };
+    return false;
+};
+
+ghost fn gConst(r: ArithRange, v: Int) -> Bool
+    [{}]
+    [{
+        affirm return => r.lo = v;
+        affirm return => r.hi = v;
+        affirm r.lo = v && r.hi = v => return;
+    }]
+{
+    if r.lo = v {
+        if r.hi = v { return true; };
+        return false;
+    };
+    return false;
+};
+
+ghost fn gInHalf(r: ArithRange) -> Bool
+    [{}]
+    [{
+        affirm return => r.lo >= -4611686018427387900;
+        affirm return => r.hi <= 4611686018427387900;
+        affirm r.lo >= -4611686018427387900 && r.hi <= 4611686018427387900 => return;
+    }]
+{
+    if r.lo >= HalfMin {
+        if r.hi <= HalfMax { return true; };
+        return false;
+    };
+    return false;
+};
+
+ghost fn gInMul(r: ArithRange) -> Bool
+    [{}]
+    [{
+        affirm return => r.lo >= -3037000499;
+        affirm return => r.hi <= 3037000499;
+        affirm r.lo >= -3037000499 && r.hi <= 3037000499 => return;
+    }]
+{
+    if r.lo >= MulMin {
+        if r.hi <= MulMax { return true; };
+        return false;
+    };
+    return false;
+};
+
+ghost fn gAddPos(a: ArithRange, b: ArithRange) -> Bool
+    [{}]
+    [{
+        affirm return => b.lo >= 0;
+        affirm return => b.hi >= 0;
+        affirm return => a.hi <= 9223372036854775807 - b.hi;
+        affirm b.lo >= 0 && b.hi >= 0 && a.hi <= 9223372036854775807 - b.hi => return;
+    }]
+{
+    if b.lo >= 0 {
+        if b.hi >= 0 {
+            if a.hi <= IMaxVal - b.hi { return true; };
+            return false;
+        };
+        return false;
+    };
+    return false;
+};
+
+ghost fn gAddNeg(a: ArithRange, b: ArithRange) -> Bool
+    [{}]
+    [{
+        affirm return => b.hi <= 0;
+        affirm return => b.lo > -9223372036854775807 - 1;
+        affirm return => a.lo >= -9223372036854775807 - 1 - b.lo;
+        affirm b.hi <= 0 && b.lo > -9223372036854775807 - 1 && a.lo
+            >= -9223372036854775807 - 1 - b.lo
+            => return;
+    }]
+{
+    if b.hi <= 0 {
+        if b.lo > IMinVal {
+            if a.lo >= IMinVal - b.lo { return true; };
+            return false;
+        };
+        return false;
+    };
+    return false;
+};
+
+ghost fn gSubNonNeg(a: ArithRange, b: ArithRange) -> Bool
+    [{}]
+    [{
+        affirm return => a.lo >= 0;
+        affirm return => b.lo >= 0;
+        affirm a.lo >= 0 && b.lo >= 0 => return;
+    }]
+{
+    if a.lo >= 0 {
+        if b.lo >= 0 { return true; };
+        return false;
+    };
+    return false;
+};
+
+ghost fn gSubPos(a: ArithRange, b: ArithRange) -> Bool
+    [{}]
+    [{
+        affirm return => b.lo >= 0;
+        affirm return => b.hi < 9223372036854775807;
+        affirm return => a.lo >= -9223372036854775807 - 1 + b.hi;
+        affirm b.lo >= 0 && b.hi < 9223372036854775807 && a.lo >= -9223372036854775807 - 1 + b.hi
+            => return;
+    }]
+{
+    if b.lo >= 0 {
+        if b.hi < IMaxVal {
+            if a.lo >= IMinVal + b.hi { return true; };
+            return false;
+        };
+        return false;
+    };
+    return false;
+};
+
+ghost fn gSubNeg(a: ArithRange, b: ArithRange) -> Bool
+    [{}]
+    [{
+        affirm return => b.hi <= 0;
+        affirm return => b.lo > -9223372036854775807 - 1;
+        affirm return => a.hi <= 9223372036854775807 + b.lo;
+        affirm b.hi <= 0 && b.lo > -9223372036854775807 - 1 && a.hi <= 9223372036854775807 + b.lo
+            => return;
+    }]
+{
+    if b.hi <= 0 {
+        if b.lo > IMinVal {
+            if a.hi <= IMaxVal + b.lo { return true; };
+            return false;
+        };
+        return false;
+    };
+    return false;
+};
+
+ghost fn safeAddKind(a: ArithRange, b: ArithRange) -> Int
+    [{}]
+    [{
+        affirm return >= 0;
+        affirm return <= 5;
+        affirm return = 1 => gAddPos(a, b);
+        affirm return = 2 => gAddPos(b, a);
+        affirm return = 3 => gAddNeg(a, b);
+        affirm return = 4 => gAddNeg(b, a);
+        affirm return = 5 => gInHalf(a);
+        affirm return = 5 => gInHalf(b);
+        affirm gAddPos(a, b) => return > 0;
+        affirm gAddPos(b, a) => return > 0;
+        affirm gAddNeg(a, b) => return > 0;
+        affirm gAddNeg(b, a) => return > 0;
+        affirm gInHalf(a) && gInHalf(b) => return > 0;
+    }]
+{
+    if gAddPos(a, b) { return 1; };
+    if gAddPos(b, a) { return 2; };
+    if gAddNeg(a, b) { return 3; };
+    if gAddNeg(b, a) { return 4; };
+    if gInHalf(a) {
+        if gInHalf(b) { return 5; };
+        return 0;
+    };
+    return 0;
+};
+
+ghost fn safeSubKind(a: ArithRange, b: ArithRange) -> Int
+    [{}]
+    [{
+        affirm return >= 0;
+        affirm return <= 4;
+        affirm return = 1 => gSubNonNeg(a, b);
+        affirm return = 2 => gInHalf(a);
+        affirm return = 2 => gInHalf(b);
+        affirm return = 3 => gSubPos(a, b);
+        affirm return = 4 => gSubNeg(a, b);
+        affirm gSubNonNeg(a, b) => return > 0;
+        affirm gInHalf(a) && gInHalf(b) => return > 0;
+        affirm gSubPos(a, b) => return > 0;
+        affirm gSubNeg(a, b) => return > 0;
+    }]
+{
+    if gSubNonNeg(a, b) { return 1; };
+    if gInHalf(a) {
+        if gInHalf(b) { return 2; };
+        if gSubPos(a, b) { return 3; };
+        if gSubNeg(a, b) { return 4; };
+        return 0;
+    };
+    if gSubPos(a, b) { return 3; };
+    if gSubNeg(a, b) { return 4; };
+    return 0;
+};
+
+ghost fn safeMulKind(a: ArithRange, b: ArithRange) -> Int
+    [{}]
+    [{
+        affirm return >= 0;
+        affirm return <= 7;
+        affirm return = 1 => gConst(a, 0);
+        affirm return = 2 => gConst(b, 0);
+        affirm return = 3 => gConst(a, 1);
+        affirm return = 4 => gConst(b, 1);
+        affirm return = 5 => gInMul(a);
+        affirm return = 5 => gInMul(b);
+        affirm return = 6 => gConst(b, 2);
+        affirm return = 6 => gInHalf(a);
+        affirm return = 7 => gConst(a, 2);
+        affirm return = 7 => gInHalf(b);
+        affirm gConst(a, 0) => return > 0;
+        affirm gConst(b, 0) => return > 0;
+        affirm gConst(a, 1) => return > 0;
+        affirm gConst(b, 1) => return > 0;
+        affirm gInMul(a) && gInMul(b) => return > 0;
+        affirm gConst(b, 2) && gInHalf(a) => return > 0;
+        affirm gConst(a, 2) && gInHalf(b) => return > 0;
+    }]
+{
+    if gConst(a, 0) { return 1; };
+    if gConst(b, 0) { return 2; };
+    if gConst(a, 1) { return 3; };
+    if gConst(b, 1) { return 4; };
+    if gInMul(a) {
+        if gInMul(b) { return 5; };
+        if gConst(b, 2) {
+            if gInHalf(a) { return 6; };
+            if gConst(a, 2) {
+                if gInHalf(b) { return 7; };
+                return 0;
+            };
+            return 0;
+        };
+        if gConst(a, 2) {
+            if gInHalf(b) { return 7; };
+            return 0;
+        };
+        return 0;
+    };
+    if gConst(b, 2) {
+        if gInHalf(a) { return 6; };
+        if gConst(a, 2) {
+            if gInHalf(b) { return 7; };
+            return 0;
+        };
+        return 0;
+    };
+    if gConst(a, 2) {
+        if gInHalf(b) { return 7; };
+        return 0;
+    };
+    return 0;
+};
+
+fn topRange() -> ArithRange
+    [{}]
+    [{ affirm return.lo = -9223372036854775807 - 1; affirm return.hi = 9223372036854775807; }]
+{
+    return ArithRange { lo: IMinVal, hi: IMaxVal };
+};
+fn constRange(n: Int) -> ArithRange
+    [{}]
+    [{ affirm return.lo = n; affirm return.hi = n; }]
+{
+    return ArithRange { lo: n, hi: n };
+};
+fn nonNegRange() -> ArithRange
+    [{}]
+    [{ affirm return.lo = 0; affirm return.hi = 9223372036854775807; }]
+{
+    return ArithRange { lo: 0, hi: IMaxVal };
+};
+fn minInt(a: Int, b: Int) -> Int
+    [{}]
+    [{
+        affirm return <= a;
+        affirm return <= b;
+        affirm a < b => return = a;
+        affirm a >= b => return = b;
+        affirm a >= 0 && b >= 0 => return >= 0;
+    }]
+{
+    if a < b { return a; };
+    return b;
+};
+fn maxInt(a: Int, b: Int) -> Int
+    [{}]
+    [{
+        affirm return >= a;
+        affirm return >= b;
+        affirm a > b => return = a;
+        affirm a <= b => return = b;
+    }]
+{
+    if a > b { return a; };
+    return b;
+};
+fn joinRange(a: ArithRange, b: ArithRange) -> ArithRange
+    [{}]
+    [{
+        affirm return.lo <= a.lo;
+        affirm return.lo <= b.lo;
+        affirm return.hi >= a.hi;
+        affirm return.hi >= b.hi;
+        affirm a.lo < b.lo => return.lo = a.lo;
+        affirm a.lo >= b.lo => return.lo = b.lo;
+        affirm a.hi > b.hi => return.hi = a.hi;
+        affirm a.hi <= b.hi => return.hi = b.hi;
+    }]
+{
     return ArithRange { lo: minInt(a.lo, b.lo), hi: maxInt(a.hi, b.hi) };
 };
-fn meetRange(a: ArithRange, b: ArithRange) -> ArithRange [{}] [{}] {
+fn meetRange(a: ArithRange, b: ArithRange) -> ArithRange
+    [{}]
+    [{
+        affirm return.lo >= a.lo;
+        affirm return.hi <= a.hi;
+        affirm a.lo <= b.hi && b.lo <= a.hi => return.lo >= b.lo;
+        affirm a.lo <= b.hi && b.lo <= a.hi => return.hi <= b.hi;
+        affirm a.lo <= b.hi && b.lo <= a.hi && a.lo > b.lo => return.lo = a.lo;
+        affirm a.lo <= b.hi && b.lo <= a.hi && a.lo <= b.lo => return.lo = b.lo;
+        affirm a.lo <= b.hi && b.lo <= a.hi && a.hi < b.hi => return.hi = a.hi;
+        affirm a.lo <= b.hi && b.lo <= a.hi && a.hi >= b.hi => return.hi = b.hi;
+    }]
+{
     lo = maxInt(a.lo, b.lo);
     hi = minInt(a.hi, b.hi);
     if lo > hi { return a; };
     return ArithRange { lo: lo, hi: hi };
 };
-fn safeAdd(a: &ArithRange, b: &ArithRange) -> Bool [{}] [{}] {
-    if b.lo >= 0 && b.hi >= 0 && a.hi <= IMaxVal -| b.hi { return true; };
-    if a.lo >= 0 && a.hi >= 0 && b.hi <= IMaxVal -| a.hi { return true; };
-    if b.hi <= 0 && b.lo > IMinVal && a.lo >= IMinVal -| b.lo { return true; };
-    if a.hi <= 0 && a.lo > IMinVal && b.lo >= IMinVal -| a.lo { return true; };
-    if a.lo >= HalfMin && a.hi <= HalfMax && b.lo >= HalfMin && b.hi <= HalfMax { return true; };
+fn safeAdd(a: ArithRange, b: ArithRange) -> Bool
+    [{}]
+    [{ affirm return => safeAddKind(a, b) > 0; }]
+{
+    if b.lo >= 0 && b.hi >= 0 && a.hi <= IMaxVal - b.hi { ghost d = gAddPos(a, b); return true; };
+    if a.lo >= 0 && a.hi >= 0 && b.hi <= IMaxVal - a.hi { ghost d = gAddPos(b, a); return true; };
+    if b.hi <= 0 && b.lo > IMinVal && a.lo >= IMinVal - b.lo { ghost d = gAddNeg(a, b); return true; };
+    if a.hi <= 0 && a.lo > IMinVal && b.lo >= IMinVal - a.lo { ghost d = gAddNeg(b, a); return true; };
+    if a.lo >= HalfMin && a.hi <= HalfMax && b.lo >= HalfMin && b.hi <= HalfMax {
+        ghost d1 = gInHalf(a);
+        ghost d2 = gInHalf(b);
+        return true;
+    };
     return false;
 };
-fn safeSub(a: &ArithRange, b: &ArithRange) -> Bool [{}] [{}] {
-    if a.lo >= 0 && b.lo >= 0 { return true; };
-    if a.lo >= HalfMin && a.hi <= HalfMax && b.lo >= HalfMin && b.hi <= HalfMax { return true; };
-    if b.lo >= 0 && b.hi < IMaxVal && a.lo >= IMinVal +| b.hi { return true; };
-    if b.hi <= 0 && b.lo > IMinVal && a.hi <= IMaxVal +| b.lo { return true; };
+fn safeSub(a: ArithRange, b: ArithRange) -> Bool
+    [{}]
+    [{ affirm return => safeSubKind(a, b) > 0; }]
+{
+    if a.lo >= 0 && b.lo >= 0 { ghost d = gSubNonNeg(a, b); return true; };
+    if a.lo >= HalfMin && a.hi <= HalfMax && b.lo >= HalfMin && b.hi <= HalfMax {
+        ghost d1 = gInHalf(a);
+        ghost d2 = gInHalf(b);
+        return true;
+    };
+    if b.lo >= 0 && b.hi < IMaxVal && a.lo >= IMinVal + b.hi { ghost d = gSubPos(a, b); return true; };
+    if b.hi <= 0 && b.lo > IMinVal && a.hi <= IMaxVal + b.lo { ghost d = gSubNeg(a, b); return true; };
     return false;
 };
-fn safeMul(a: &ArithRange, b: &ArithRange) -> Bool [{}] [{}] {
-    if (a.lo = 0 && a.hi = 0) || (b.lo = 0 && b.hi = 0) { return true; };
-    if (a.lo = 1 && a.hi = 1) || (b.lo = 1 && b.hi = 1) { return true; };
-    if a.lo >= MulMin && a.hi <= MulMax && b.lo >= MulMin && b.hi <= MulMax { return true; };
-    if b.lo = 2 && b.hi = 2 && a.lo >= HalfMin && a.hi <= HalfMax { return true; };
-    if a.lo = 2 && a.hi = 2 && b.lo >= HalfMin && b.hi <= HalfMax { return true; };
-    return false;
-};
-fn addRange(a: ArithRange, b: ArithRange) -> ArithRange [{}] [{}] {
-    if !safeAdd(&a, &b) {
-        lo = IMinVal;
-        if a.lo >= 0 && b.lo >= 0 { lo = 0; };
-        return ArithRange { lo: lo, hi: IMaxVal };
-    };
-    lo = IMinVal;
-    if a.lo >= HalfMin && b.lo >= HalfMin && a.lo <= HalfMax && b.lo <= HalfMax {
-        lo = a.lo +| b.lo;
-    } else if b.lo >= 0 && a.lo <= IMaxVal -| b.lo {
-        lo = a.lo +| b.lo;
-    } else if a.lo >= 0 && b.lo <= IMaxVal -| a.lo {
-        lo = a.lo +| b.lo;
-    } else if b.lo < 0 && b.lo > IMinVal && a.lo >= IMinVal -| b.lo {
-        lo = a.lo +| b.lo;
-    };
-    hi = IMaxVal;
-    if a.hi >= HalfMin && b.hi >= HalfMin && a.hi <= HalfMax && b.hi <= HalfMax {
-        hi = a.hi +| b.hi;
-    } else if b.hi >= 0 && a.hi <= IMaxVal -| b.hi {
-        hi = a.hi +| b.hi;
-    } else if a.hi >= 0 && b.hi <= IMaxVal -| a.hi {
-        hi = a.hi +| b.hi;
-    } else if b.hi < 0 && b.hi > IMinVal && a.hi >= IMinVal -| b.hi {
-        hi = a.hi +| b.hi;
-    };
-    if lo > hi { return topRange(); };
-    return ArithRange { lo: lo, hi: hi };
-};
-fn subRange(a: ArithRange, b: ArithRange) -> ArithRange [{}] [{}] {
-    if !safeSub(&a, &b) { return topRange(); };
-    lo = IMinVal;
-    if a.lo >= HalfMin && b.hi >= HalfMin && a.lo <= HalfMax && b.hi <= HalfMax {
-        lo = a.lo -| b.hi;
-    } else if a.lo >= 0 && b.hi >= 0 {
-        lo = a.lo -| b.hi;
-    } else if b.hi >= 0 && b.hi < IMaxVal && a.lo >= IMinVal +| b.hi {
-        lo = a.lo -| b.hi;
-    };
-    hi = IMaxVal;
-    if a.hi >= HalfMin && b.lo >= HalfMin && a.hi <= HalfMax && b.lo <= HalfMax {
-        hi = a.hi -| b.lo;
-    } else if a.hi >= 0 && b.lo >= 0 {
-        hi = a.hi -| b.lo;
-    } else if b.lo <= 0 && b.lo > IMinVal && a.hi <= IMaxVal +| b.lo {
-        hi = a.hi -| b.lo;
-    };
-    if lo > hi { return topRange(); };
-    return ArithRange { lo: lo, hi: hi };
-};
-fn mulRange(a: ArithRange, b: ArithRange) -> ArithRange [{}] [{}] {
-    if (a.lo = 0 && a.hi = 0) || (b.lo = 0 && b.hi = 0) { return constRange(0); };
-    if b.lo = 1 && b.hi = 1 { return a; };
-    if a.lo = 1 && a.hi = 1 { return b; };
+fn safeMul(a: ArithRange, b: ArithRange) -> Bool
+    [{}]
+    [{ affirm return => safeMulKind(a, b) > 0; }]
+{
+    if a.lo = 0 && a.hi = 0 { ghost d = gConst(a, 0); return true; };
+    if b.lo = 0 && b.hi = 0 { ghost d = gConst(b, 0); return true; };
+    if a.lo = 1 && a.hi = 1 { ghost d = gConst(a, 1); return true; };
+    if b.lo = 1 && b.hi = 1 { ghost d = gConst(b, 1); return true; };
     if a.lo >= MulMin && a.hi <= MulMax && b.lo >= MulMin && b.hi <= MulMax {
-        p1 = a.lo *| b.lo;
-        p2 = a.lo *| b.hi;
-        p3 = a.hi *| b.lo;
-        p4 = a.hi *| b.hi;
-        lo = minInt(minInt(p1, p2), minInt(p3, p4));
-        hi = maxInt(maxInt(p1, p2), maxInt(p3, p4));
-        return ArithRange { lo: lo, hi: hi };
+        ghost d1 = gInMul(a);
+        ghost d2 = gInMul(b);
+        return true;
     };
-    if a.lo >= 0 && b.lo >= 0 { return nonNegRange(); };
+    if b.lo = 2 && b.hi = 2 && a.lo >= HalfMin && a.hi <= HalfMax {
+        ghost d1 = gConst(b, 2);
+        ghost d2 = gInHalf(a);
+        return true;
+    };
+    if a.lo = 2 && a.hi = 2 && b.lo >= HalfMin && b.hi <= HalfMax {
+        ghost d1 = gConst(a, 2);
+        ghost d2 = gInHalf(b);
+        return true;
+    };
+    return false;
+};
+fn addLoBound(a: ArithRange, b: ArithRange) -> Int
+    [{}]
+    [{
+        affirm a.lo + b.lo >= -9223372036854775807 - 1 => return <= a.lo + b.lo;
+        affirm a.lo + b.lo < -9223372036854775807 - 1 => return <= -9223372036854775807 - 1;
+        affirm a.lo >= 0 && b.lo >= 0 => return >= 0;
+    }]
+{
+    if a.lo >= HalfMin && b.lo >= HalfMin && a.lo <= HalfMax && b.lo <= HalfMax {
+        return a.lo + b.lo;
+    };
+    if b.lo >= 0 && a.lo <= IMaxVal - b.lo {
+        return a.lo + b.lo;
+    };
+    if a.lo >= 0 && b.lo <= IMaxVal - a.lo {
+        return a.lo + b.lo;
+    };
+    if b.lo < 0 && b.lo > IMinVal && a.lo >= IMinVal - b.lo {
+        return a.lo + b.lo;
+    };
+    if a.lo >= 0 {
+        if b.lo >= 0 { return 0; };
+        return IMinVal;
+    };
+    return IMinVal;
+};
+
+fn addHiBound(a: ArithRange, b: ArithRange) -> Int
+    [{}]
+    [{
+        affirm a.hi + b.hi <= 9223372036854775807 => return >= a.hi + b.hi;
+        affirm a.hi + b.hi > 9223372036854775807 => return >= 9223372036854775807;
+    }]
+{
+    if a.hi >= HalfMin && b.hi >= HalfMin && a.hi <= HalfMax && b.hi <= HalfMax {
+        return a.hi + b.hi;
+    };
+    if b.hi >= 0 && a.hi <= IMaxVal - b.hi {
+        return a.hi + b.hi;
+    };
+    if a.hi >= 0 && b.hi <= IMaxVal - a.hi {
+        return a.hi + b.hi;
+    };
+    if b.hi < 0 && b.hi > IMinVal && a.hi >= IMinVal - b.hi {
+        return a.hi + b.hi;
+    };
+    return IMaxVal;
+};
+
+fn addRange(a: ArithRange, b: ArithRange) -> ArithRange
+    [{}]
+    [{
+        affirm a.lo + b.lo >= -9223372036854775807 - 1 => return.lo <= a.lo + b.lo;
+        affirm a.lo + b.lo < -9223372036854775807 - 1 => return.lo <= -9223372036854775807 - 1;
+        affirm a.lo >= 0 && b.lo >= 0 => return.lo >= 0;
+        affirm a.hi + b.hi <= 9223372036854775807 => return.hi >= a.hi + b.hi;
+        affirm a.hi + b.hi > 9223372036854775807 => return.hi >= 9223372036854775807;
+    }]
+{
+    if !safeAdd(a, b) {
+        if a.lo >= 0 {
+            if b.lo >= 0 { return nonNegRange(); };
+            return topRange();
+        };
+        return topRange();
+    };
+    lo = addLoBound(a, b);
+    hi = addHiBound(a, b);
+    if lo > hi {
+        if a.lo >= 0 {
+            if b.lo >= 0 { return nonNegRange(); };
+            return topRange();
+        };
+        return topRange();
+    };
+    return ArithRange { lo: lo, hi: hi };
+};
+fn subLoBound(a: ArithRange, b: ArithRange) -> Int
+    [{}]
+    [{
+        affirm a.lo - b.hi >= -9223372036854775807 - 1 => return <= a.lo - b.hi;
+        affirm a.lo - b.hi < -9223372036854775807 - 1 => return <= -9223372036854775807 - 1;
+    }]
+{
+    if a.lo >= HalfMin && b.hi >= HalfMin && a.lo <= HalfMax && b.hi <= HalfMax {
+        return a.lo - b.hi;
+    };
+    if a.lo >= 0 && b.hi >= 0 {
+        return a.lo - b.hi;
+    };
+    if b.hi >= 0 && b.hi < IMaxVal && a.lo >= IMinVal + b.hi {
+        return a.lo - b.hi;
+    };
+    return IMinVal;
+};
+
+fn subHiBound(a: ArithRange, b: ArithRange) -> Int
+    [{}]
+    [{
+        affirm a.hi - b.lo <= 9223372036854775807 => return >= a.hi - b.lo;
+        affirm a.hi - b.lo > 9223372036854775807 => return >= 9223372036854775807;
+    }]
+{
+    if a.hi >= HalfMin && b.lo >= HalfMin && a.hi <= HalfMax && b.lo <= HalfMax {
+        return a.hi - b.lo;
+    };
+    if a.hi >= 0 && b.lo >= 0 {
+        return a.hi - b.lo;
+    };
+    if b.lo <= 0 && b.lo > IMinVal && a.hi <= IMaxVal + b.lo {
+        return a.hi - b.lo;
+    };
+    return IMaxVal;
+};
+
+fn subRange(a: ArithRange, b: ArithRange) -> ArithRange
+    [{}]
+    [{
+        affirm a.lo - b.hi >= -9223372036854775807 - 1 => return.lo <= a.lo - b.hi;
+        affirm a.lo - b.hi < -9223372036854775807 - 1 => return.lo <= -9223372036854775807 - 1;
+        affirm a.hi - b.lo <= 9223372036854775807 => return.hi >= a.hi - b.lo;
+        affirm a.hi - b.lo > 9223372036854775807 => return.hi >= 9223372036854775807;
+    }]
+{
+    if !safeSub(a, b) { return topRange(); };
+    lo = subLoBound(a, b);
+    hi = subHiBound(a, b);
+    if lo > hi { return topRange(); };
+    return ArithRange { lo: lo, hi: hi };
+};
+fn isConstRange(r: ArithRange, v: Int) -> Bool
+    [{}]
+    [{
+        affirm return => r.lo = v;
+        affirm return => r.hi = v;
+        affirm r.lo = v && r.hi = v => return;
+    }]
+{
+    if r.lo = v {
+        if r.hi = v { return true; };
+    };
+    return false;
+};
+
+fn bothInMulBox(a: ArithRange, b: ArithRange) -> Bool
+    [{}]
+    [{
+        affirm return => a.lo >= -3037000499;
+        affirm return => a.hi <= 3037000499;
+        affirm return => b.lo >= -3037000499;
+        affirm return => b.hi <= 3037000499;
+        affirm a.lo >= -3037000499 && a.hi <= 3037000499 && b.lo >= -3037000499 && b.hi
+            <= 3037000499
+            => return;
+    }]
+{
+    if a.lo >= MulMin {
+        if a.hi <= MulMax {
+            if b.lo >= MulMin {
+                if b.hi <= MulMax { return true; };
+            };
+        };
+    };
+    return false;
+};
+
+ghost fn mulIsFallback(a: ArithRange, b: ArithRange) -> Bool
+    [{}]
+    [{
+        affirm a.lo = 0 && a.hi = 0 => !return;
+        affirm b.lo = 0 && b.hi = 0 => !return;
+        affirm a.lo = 1 && a.hi = 1 => !return;
+        affirm b.lo = 1 && b.hi = 1 => !return;
+        affirm a.lo >= -3037000499 && a.hi <= 3037000499 && b.lo >= -3037000499 && b.hi
+            <= 3037000499
+            => !return;
+    }]
+{
+    if gConst(a, 0) { return false; };
+    if gConst(b, 0) { return false; };
+    if gConst(a, 1) { return false; };
+    if gConst(b, 1) { return false; };
+    if a.lo >= MulMin {
+        if a.hi <= MulMax {
+            if b.lo >= MulMin {
+                if b.hi <= MulMax { return false; };
+                return true;
+            };
+            return true;
+        };
+        return true;
+    };
+    return true;
+};
+
+fn mulBoxSigned(a: ArithRange, b: ArithRange) -> ArithRange
+    [{
+        affirm a.lo >= -3037000499;
+        affirm a.hi <= 3037000499;
+        affirm b.lo >= -3037000499;
+        affirm b.hi <= 3037000499;
+    }]
+    [{
+        affirm return.lo <= a.lo * b.lo;
+        affirm return.lo <= a.lo * b.hi;
+        affirm return.lo <= a.hi * b.lo;
+        affirm return.lo <= a.hi * b.hi;
+        affirm return.hi >= a.lo * b.lo;
+        affirm return.hi >= a.lo * b.hi;
+        affirm return.hi >= a.hi * b.lo;
+        affirm return.hi >= a.hi * b.hi;
+    }]
+{
+    p1 = a.lo * b.lo;
+    p2 = a.lo * b.hi;
+    p3 = a.hi * b.lo;
+    p4 = a.hi * b.hi;
+    lo = minInt(minInt(p1, p2), minInt(p3, p4));
+    hi = maxInt(maxInt(p1, p2), maxInt(p3, p4));
+    return ArithRange { lo: lo, hi: hi };
+};
+
+fn mulBoxNonNeg(a: ArithRange, b: ArithRange) -> ArithRange
+    [{
+        affirm a.lo >= 0;
+        affirm a.hi <= 3037000499;
+        affirm b.lo >= 0;
+        affirm b.hi <= 3037000499;
+    }]
+    [{
+        affirm return.lo >= 0;
+        affirm return.lo <= a.lo * b.lo;
+        affirm return.lo <= a.lo * b.hi;
+        affirm return.lo <= a.hi * b.lo;
+        affirm return.lo <= a.hi * b.hi;
+        affirm return.hi >= a.lo * b.lo;
+        affirm return.hi >= a.lo * b.hi;
+        affirm return.hi >= a.hi * b.lo;
+        affirm return.hi >= a.hi * b.hi;
+    }]
+{
+    affirm a.lo <= 3037000499;
+    affirm a.hi >= 0;
+    affirm b.lo <= 3037000499;
+    affirm b.hi >= 0;
+    q1 = a.lo * b.lo;
+    q2 = a.lo * b.hi;
+    q3 = a.hi * b.lo;
+    q4 = a.hi * b.hi;
+    lo0 = minInt(minInt(q1, q2), minInt(q3, q4));
+    hi0 = maxInt(maxInt(q1, q2), maxInt(q3, q4));
+    return ArithRange { lo: lo0, hi: hi0 };
+};
+
+fn mulRange(a: ArithRange, b: ArithRange) -> ArithRange
+    [{}]
+    [{
+        affirm a.lo = 0 && a.hi = 0 => return.lo = 0;
+        affirm a.lo = 0 && a.hi = 0 => return.hi = 0;
+        affirm b.lo = 0 && b.hi = 0 => return.lo = 0;
+        affirm b.lo = 0 && b.hi = 0 => return.hi = 0;
+        affirm b.lo = 1 && b.hi = 1 => return.lo = a.lo;
+        affirm b.lo = 1 && b.hi = 1 => return.hi = a.hi;
+        affirm a.lo = 1 && a.hi = 1 => return.lo = b.lo;
+        affirm a.lo = 1 && a.hi = 1 => return.hi = b.hi;
+        affirm a.lo >= -3037000499 && a.hi <= 3037000499 && b.lo >= -3037000499 && b.hi
+            <= 3037000499
+            => return.lo <= a.lo * b.lo;
+        affirm a.lo >= -3037000499 && a.hi <= 3037000499 && b.lo >= -3037000499 && b.hi
+            <= 3037000499
+            => return.lo <= a.lo * b.hi;
+        affirm a.lo >= -3037000499 && a.hi <= 3037000499 && b.lo >= -3037000499 && b.hi
+            <= 3037000499
+            => return.lo <= a.hi * b.lo;
+        affirm a.lo >= -3037000499 && a.hi <= 3037000499 && b.lo >= -3037000499 && b.hi
+            <= 3037000499
+            => return.lo <= a.hi * b.hi;
+        affirm a.lo >= -3037000499 && a.hi <= 3037000499 && b.lo >= -3037000499 && b.hi
+            <= 3037000499
+            => return.hi >= a.lo * b.lo;
+        affirm a.lo >= -3037000499 && a.hi <= 3037000499 && b.lo >= -3037000499 && b.hi
+            <= 3037000499
+            => return.hi >= a.lo * b.hi;
+        affirm a.lo >= -3037000499 && a.hi <= 3037000499 && b.lo >= -3037000499 && b.hi
+            <= 3037000499
+            => return.hi >= a.hi * b.lo;
+        affirm a.lo >= -3037000499 && a.hi <= 3037000499 && b.lo >= -3037000499 && b.hi
+            <= 3037000499
+            => return.hi >= a.hi * b.hi;
+        affirm a.lo >= 0 && b.lo >= 0 => return.lo >= 0;
+        affirm mulIsFallback(a, b) && a.lo >= 0 && b.lo >= 0 => return.lo = 0;
+        affirm mulIsFallback(a, b) && a.lo >= 0 && b.lo >= 0 => return.hi = 9223372036854775807;
+        affirm mulIsFallback(a, b) && a.lo < 0 => return.lo = -9223372036854775807 - 1;
+        affirm mulIsFallback(a, b) && a.lo < 0 => return.hi = 9223372036854775807;
+        affirm mulIsFallback(a, b) && b.lo < 0 => return.lo = -9223372036854775807 - 1;
+        affirm mulIsFallback(a, b) && b.lo < 0 => return.hi = 9223372036854775807;
+    }]
+{
+    if isConstRange(a, 0) { return constRange(0); };
+    if isConstRange(b, 0) { return constRange(0); };
+    if isConstRange(b, 1) { return a; };
+    if isConstRange(a, 1) { return b; };
+    if bothInMulBox(a, b) {
+        if a.lo >= 0 {
+            if b.lo >= 0 { return mulBoxNonNeg(a, b); };
+            return mulBoxSigned(a, b);
+        };
+        return mulBoxSigned(a, b);
+    };
+    if a.lo >= 0 {
+        if b.lo >= 0 { return nonNegRange(); };
+        return topRange();
+    };
     return topRange();
 };
-fn lshrHi(shift: Int) -> Int [{}] [{}] {
+fn divRange(a: ArithRange, b: ArithRange) -> ArithRange
+    [{}]
+    [{
+        affirm a.lo >= 0 && b.lo >= 1 => return.lo = 0;
+        affirm a.lo >= 0 && b.lo >= 1 => return.hi = a.hi / b.lo;
+        affirm a.lo < 0 => return.lo = -9223372036854775807 - 1;
+        affirm a.lo < 0 => return.hi = 9223372036854775807;
+        affirm b.lo < 1 => return.lo = -9223372036854775807 - 1;
+        affirm b.lo < 1 => return.hi = 9223372036854775807;
+    }]
+{
+    if a.lo >= 0 {
+        if b.lo >= 1 {
+            if b.lo > 1 { return ArithRange { lo: 0, hi: a.hi / b.lo }; };
+            return ArithRange { lo: 0, hi: a.hi };
+        };
+        return topRange();
+    };
+    return topRange();
+};
+fn modRange(a: ArithRange, b: ArithRange) -> ArithRange
+    [{}]
+    [{
+        affirm b.lo >= 1 => return.lo = 0;
+        affirm b.lo >= 1 => return.hi <= b.hi - 1;
+        affirm b.lo >= 1 && a.lo >= 0 => return.hi <= a.hi;
+        affirm b.lo >= 1 && a.lo < 0 => return.hi = b.hi - 1;
+        affirm b.lo >= 1 && a.lo >= 0 && a.hi < b.hi - 1 => return.hi = a.hi;
+        affirm b.lo >= 1 && a.lo >= 0 && a.hi >= b.hi - 1 => return.hi = b.hi - 1;
+        affirm b.lo < 1 => return.lo = -9223372036854775807 - 1;
+        affirm b.lo < 1 => return.hi = 9223372036854775807;
+    }]
+{
+    if b.lo >= 1 {
+        hiR = b.hi - 1;
+        if a.lo >= 0 {
+            if a.hi < hiR { return ArithRange { lo: 0, hi: a.hi }; };
+            return ArithRange { lo: 0, hi: hiR };
+        };
+        return ArithRange { lo: 0, hi: hiR };
+    };
+    return topRange();
+};
+fn bitAndRange(a: ArithRange, b: ArithRange) -> ArithRange
+    [{}]
+    [{
+        affirm a.lo >= 0 && b.lo >= 0 => return.lo = 0;
+        affirm a.lo >= 0 && b.lo >= 0 => return.hi <= a.hi;
+        affirm a.lo >= 0 && b.lo >= 0 => return.hi <= b.hi;
+        affirm a.lo < 0 && b.lo >= 0 => return.lo = 0;
+        affirm a.lo < 0 && b.lo >= 0 => return.hi = b.hi;
+        affirm a.lo >= 0 && b.lo < 0 => return.lo = 0;
+        affirm a.lo >= 0 && b.lo < 0 => return.hi = a.hi;
+        affirm a.lo < 0 && b.lo < 0 => return.lo = -9223372036854775807 - 1;
+        affirm a.lo < 0 && b.lo < 0 => return.hi = 9223372036854775807;
+    }]
+{
+    if a.lo >= 0 {
+        if b.lo >= 0 { return ArithRange { lo: 0, hi: minInt(a.hi, b.hi) }; };
+        return ArithRange { lo: 0, hi: a.hi };
+    };
+    if b.lo >= 0 { return ArithRange { lo: 0, hi: b.hi }; };
+    return topRange();
+};
+fn lshrHi(shift: Int) -> Int
+    [{}]
+    [{ affirm return >= 1; affirm return <= 9223372036854775807; }]
+{
     if shift <= 0 { return IMaxVal; };
     if shift >= 63 { return 1; };
     if shift = 1 { return IMaxVal; };
@@ -153,13 +855,630 @@ fn lshrHi(shift: Int) -> Int [{}] [{}] {
         rem = 64 - shift;
         r = 1;
         i = 0;
-        while i < rem [{ affirm i >= 0; affirm i <= rem; affirm r >= 1; }] shrinks rem - i {
+        while i < rem
+            [{
+                affirm i >= 0;
+                affirm i <= rem;
+                affirm r >= 1;
+                affirm r <= 9223372036854775807;
+            }]
+            shrinks rem - i
+        {
             if r <= 4611686018427387900 { r = r * 2; };
             i = i + 1;
         };
-        return r - 1;
+        if r > 1 { return r - 1; };
+        return 1;
     };
     return IMaxVal;
+};
+
+ghost fn disjointRanges(a: ArithRange, b: ArithRange) -> Bool
+    [{}]
+    [{
+        affirm a.hi < b.lo => return;
+        affirm b.hi < a.lo => return;
+        affirm a.hi >= b.lo && b.hi >= a.lo => !return;
+    }]
+{
+    if a.hi < b.lo { return true; };
+    if b.hi < a.lo { return true; };
+    return false;
+};
+
+fn foldCmpRange(op: MirBinOp, ra: ArithRange, rb: ArithRange) -> Int
+    [{}]
+    [{
+        affirm return >= 0;
+        affirm return <= 2;
+        affirm op is MirBinOp::Eq && return = 2 => ra.lo = ra.hi;
+        affirm op is MirBinOp::Eq && return = 2 => rb.lo = rb.hi;
+        affirm op is MirBinOp::Eq && return = 2 => ra.lo = rb.lo;
+        affirm op is MirBinOp::Eq && return = 1 => disjointRanges(ra, rb);
+        affirm op is MirBinOp::NotEq && return = 1 => ra.lo = ra.hi;
+        affirm op is MirBinOp::NotEq && return = 1 => rb.lo = rb.hi;
+        affirm op is MirBinOp::NotEq && return = 1 => ra.lo = rb.lo;
+        affirm op is MirBinOp::NotEq && return = 2 => disjointRanges(ra, rb);
+        affirm op is MirBinOp::Lt && return = 2 => ra.hi < rb.lo;
+        affirm op is MirBinOp::Lt && return = 1 => ra.lo >= rb.hi;
+        affirm op is MirBinOp::LtEq && return = 2 => ra.hi <= rb.lo;
+        affirm op is MirBinOp::LtEq && return = 1 => ra.lo > rb.hi;
+        affirm op is MirBinOp::Gt && return = 2 => ra.lo > rb.hi;
+        affirm op is MirBinOp::Gt && return = 1 => ra.hi <= rb.lo;
+        affirm op is MirBinOp::GtEq && return = 2 => ra.lo >= rb.hi;
+        affirm op is MirBinOp::GtEq && return = 1 => ra.hi < rb.lo;
+    }]
+{
+    if op is MirBinOp::Eq {
+        if ra.lo = ra.hi && rb.lo = rb.hi && ra.lo = rb.lo { return 2; };
+        if ra.hi < rb.lo || rb.hi < ra.lo { return 1; };
+        return 0;
+    };
+    if op is MirBinOp::NotEq {
+        if ra.lo = ra.hi && rb.lo = rb.hi && ra.lo = rb.lo { return 1; };
+        if ra.hi < rb.lo || rb.hi < ra.lo { return 2; };
+        return 0;
+    };
+    if op is MirBinOp::Lt {
+        if ra.hi < rb.lo { return 2; };
+        if ra.lo >= rb.hi { return 1; };
+        return 0;
+    };
+    if op is MirBinOp::LtEq {
+        if ra.hi <= rb.lo { return 2; };
+        if ra.lo > rb.hi { return 1; };
+        return 0;
+    };
+    if op is MirBinOp::Gt {
+        if ra.lo > rb.hi { return 2; };
+        if ra.hi <= rb.lo { return 1; };
+        return 0;
+    };
+    if op is MirBinOp::GtEq {
+        if ra.lo >= rb.hi { return 2; };
+        if ra.hi < rb.lo { return 1; };
+        return 0;
+    };
+    return 0;
+};
+
+// Zero-assumption mathematical soundness lemmas over exact integers (completely erased).
+ghost fn lemmaJoinRangeLeft(a: ArithRange, b: ArithRange, out: ArithRange, x: Int) -> Int
+    [{
+        affirm out.lo <= a.lo;
+        affirm out.hi >= a.hi;
+        affirm rangeContains(a, x);
+    }]
+    [{ affirm rangeContains(out, x); }]
+{
+    return 0;
+};
+
+ghost fn lemmaJoinRangeRight(a: ArithRange, b: ArithRange, out: ArithRange, x: Int) -> Int
+    [{
+        affirm out.lo <= b.lo;
+        affirm out.hi >= b.hi;
+        affirm rangeContains(b, x);
+    }]
+    [{ affirm rangeContains(out, x); }]
+{
+    return 0;
+};
+
+ghost fn lemmaMeetRangeSound(a: ArithRange, b: ArithRange, out: ArithRange, x: Int) -> Int
+    [{
+        affirm out.lo >= a.lo;
+        affirm out.hi <= a.hi;
+        affirm a.lo <= b.hi && b.lo <= a.hi && a.lo > b.lo => out.lo = a.lo;
+        affirm a.lo <= b.hi && b.lo <= a.hi && a.lo <= b.lo => out.lo = b.lo;
+        affirm a.lo <= b.hi && b.lo <= a.hi && a.hi < b.hi => out.hi = a.hi;
+        affirm a.lo <= b.hi && b.lo <= a.hi && a.hi >= b.hi => out.hi = b.hi;
+        affirm rangeContains(a, x);
+        affirm rangeContains(b, x);
+    }]
+    [{ affirm rangeContains(out, x); }]
+{
+    affirm a.lo <= b.hi;
+    affirm b.lo <= a.hi;
+    if a.lo > b.lo {
+        affirm out.lo = a.lo;
+        affirm out.lo <= x;
+    } else {
+        affirm out.lo = b.lo;
+        affirm out.lo <= x;
+    };
+    if a.hi < b.hi {
+        affirm out.hi = a.hi;
+        affirm x <= out.hi;
+    } else {
+        affirm out.hi = b.hi;
+        affirm x <= out.hi;
+    };
+    return 0;
+};
+
+ghost fn lemmaAddPosSound(a: ArithRange, b: ArithRange, x: Int, y: Int) -> Int
+    [{
+        affirm gAddPos(a, b);
+        affirm rangeContains(a, x);
+        affirm rangeContains(b, y);
+        affirm -9223372036854775807 - 1 <= x;
+        affirm y <= 9223372036854775807;
+    }]
+    [{ affirm -9223372036854775807 - 1 <= x + y; affirm x + y <= 9223372036854775807; }]
+{
+    affirm y >= 0;
+    affirm x <= 9223372036854775807 - b.hi;
+    return 0;
+};
+
+ghost fn lemmaAddNegSound(a: ArithRange, b: ArithRange, x: Int, y: Int) -> Int
+    [{
+        affirm gAddNeg(a, b);
+        affirm rangeContains(a, x);
+        affirm rangeContains(b, y);
+        affirm x <= 9223372036854775807;
+        affirm -9223372036854775807 - 1 <= y;
+    }]
+    [{ affirm -9223372036854775807 - 1 <= x + y; affirm x + y <= 9223372036854775807; }]
+{
+    affirm y <= 0;
+    affirm x >= -9223372036854775807 - 1 - b.lo;
+    return 0;
+};
+
+ghost fn lemmaAddHalfSound(a: ArithRange, b: ArithRange, x: Int, y: Int) -> Int
+    [{
+        affirm gInHalf(a);
+        affirm gInHalf(b);
+        affirm rangeContains(a, x);
+        affirm rangeContains(b, y);
+    }]
+    [{ affirm -9223372036854775807 - 1 <= x + y; affirm x + y <= 9223372036854775807; }]
+{
+    return 0;
+};
+
+ghost fn lemmaSafeAddSound(a: ArithRange, b: ArithRange, x: Int, y: Int) -> Int
+    [{
+        affirm safeAddKind(a, b) > 0;
+        affirm rangeContains(a, x);
+        affirm rangeContains(b, y);
+        affirm -9223372036854775807 - 1 <= x;
+        affirm x <= 9223372036854775807;
+        affirm -9223372036854775807 - 1 <= y;
+        affirm y <= 9223372036854775807;
+    }]
+    [{ affirm -9223372036854775807 - 1 <= x + y; affirm x + y <= 9223372036854775807; }]
+{
+    ghost k = safeAddKind(a, b);
+    if k <= 1 {
+        affirm k = 1;
+        ghost d = lemmaAddPosSound(a, b, x, y);
+        return 0;
+    };
+    if k <= 2 {
+        affirm k = 2;
+        ghost d = lemmaAddPosSound(b, a, y, x);
+        return 0;
+    };
+    if k <= 3 {
+        affirm k = 3;
+        ghost d = lemmaAddNegSound(a, b, x, y);
+        return 0;
+    };
+    if k <= 4 {
+        affirm k = 4;
+        ghost d = lemmaAddNegSound(b, a, y, x);
+        return 0;
+    };
+    affirm k = 5;
+    ghost d = lemmaAddHalfSound(a, b, x, y);
+    return 0;
+};
+
+ghost fn lemmaAddRangeSound(a: ArithRange, b: ArithRange, out: ArithRange, x: Int, y: Int) -> Int
+    [{
+        affirm a.lo + b.lo >= -9223372036854775807 - 1 => out.lo <= a.lo + b.lo;
+        affirm a.lo + b.lo < -9223372036854775807 - 1 => out.lo <= -9223372036854775807 - 1;
+        affirm a.hi + b.hi <= 9223372036854775807 => out.hi >= a.hi + b.hi;
+        affirm a.hi + b.hi > 9223372036854775807 => out.hi >= 9223372036854775807;
+        affirm rangeContains(a, x);
+        affirm rangeContains(b, y);
+        affirm -9223372036854775807 - 1 <= x + y;
+        affirm x + y <= 9223372036854775807;
+    }]
+    [{ affirm rangeContains(out, x + y); }]
+{
+    if a.lo + b.lo >= IMinVal {
+        affirm out.lo <= x + y;
+    } else {
+        affirm out.lo <= x + y;
+    };
+    if a.hi + b.hi <= IMaxVal {
+        affirm x + y <= out.hi;
+    } else {
+        affirm x + y <= out.hi;
+    };
+    return 0;
+};
+
+ghost fn lemmaSubNonNegSound(a: ArithRange, b: ArithRange, x: Int, y: Int) -> Int
+    [{
+        affirm gSubNonNeg(a, b);
+        affirm rangeContains(a, x);
+        affirm rangeContains(b, y);
+        affirm x <= 9223372036854775807;
+        affirm y <= 9223372036854775807;
+    }]
+    [{ affirm -9223372036854775807 - 1 <= x - y; affirm x - y <= 9223372036854775807; }]
+{
+    return 0;
+};
+
+ghost fn lemmaSubHalfSound(a: ArithRange, b: ArithRange, x: Int, y: Int) -> Int
+    [{
+        affirm gInHalf(a);
+        affirm gInHalf(b);
+        affirm rangeContains(a, x);
+        affirm rangeContains(b, y);
+    }]
+    [{ affirm -9223372036854775807 - 1 <= x - y; affirm x - y <= 9223372036854775807; }]
+{
+    return 0;
+};
+
+ghost fn lemmaSubPosSound(a: ArithRange, b: ArithRange, x: Int, y: Int) -> Int
+    [{
+        affirm gSubPos(a, b);
+        affirm rangeContains(a, x);
+        affirm rangeContains(b, y);
+        affirm x <= 9223372036854775807;
+    }]
+    [{ affirm -9223372036854775807 - 1 <= x - y; affirm x - y <= 9223372036854775807; }]
+{
+    affirm y >= 0;
+    affirm x >= -9223372036854775807 - 1 + b.hi;
+    return 0;
+};
+
+ghost fn lemmaSubNegSound(a: ArithRange, b: ArithRange, x: Int, y: Int) -> Int
+    [{
+        affirm gSubNeg(a, b);
+        affirm rangeContains(a, x);
+        affirm rangeContains(b, y);
+        affirm -9223372036854775807 - 1 <= x;
+    }]
+    [{ affirm -9223372036854775807 - 1 <= x - y; affirm x - y <= 9223372036854775807; }]
+{
+    affirm y <= 0;
+    affirm x <= 9223372036854775807 + b.lo;
+    return 0;
+};
+
+ghost fn lemmaSafeSubSound(a: ArithRange, b: ArithRange, x: Int, y: Int) -> Int
+    [{
+        affirm safeSubKind(a, b) > 0;
+        affirm rangeContains(a, x);
+        affirm rangeContains(b, y);
+        affirm -9223372036854775807 - 1 <= x;
+        affirm x <= 9223372036854775807;
+        affirm -9223372036854775807 - 1 <= y;
+        affirm y <= 9223372036854775807;
+    }]
+    [{ affirm -9223372036854775807 - 1 <= x - y; affirm x - y <= 9223372036854775807; }]
+{
+    ghost k = safeSubKind(a, b);
+    if k <= 1 {
+        affirm k = 1;
+        ghost d = lemmaSubNonNegSound(a, b, x, y);
+        return 0;
+    };
+    if k <= 2 {
+        affirm k = 2;
+        ghost d = lemmaSubHalfSound(a, b, x, y);
+        return 0;
+    };
+    if k <= 3 {
+        affirm k = 3;
+        ghost d = lemmaSubPosSound(a, b, x, y);
+        return 0;
+    };
+    affirm k = 4;
+    ghost d = lemmaSubNegSound(a, b, x, y);
+    return 0;
+};
+
+ghost fn lemmaSubRangeSound(a: ArithRange, b: ArithRange, out: ArithRange, x: Int, y: Int) -> Int
+    [{
+        affirm a.lo - b.hi >= -9223372036854775807 - 1 => out.lo <= a.lo - b.hi;
+        affirm a.lo - b.hi < -9223372036854775807 - 1 => out.lo <= -9223372036854775807 - 1;
+        affirm a.hi - b.lo <= 9223372036854775807 => out.hi >= a.hi - b.lo;
+        affirm a.hi - b.lo > 9223372036854775807 => out.hi >= 9223372036854775807;
+        affirm rangeContains(a, x);
+        affirm rangeContains(b, y);
+        affirm -9223372036854775807 - 1 <= x - y;
+        affirm x - y <= 9223372036854775807;
+    }]
+    [{ affirm rangeContains(out, x - y); }]
+{
+    if a.lo - b.hi >= IMinVal {
+        affirm out.lo <= x - y;
+    } else {
+        affirm out.lo <= x - y;
+    };
+    if a.hi - b.lo <= IMaxVal {
+        affirm x - y <= out.hi;
+    } else {
+        affirm x - y <= out.hi;
+    };
+    return 0;
+};
+
+ghost fn lemmaMulSafeBounds(a: ArithRange, b: ArithRange, x: Int, y: Int) -> Int
+    [{
+        affirm a.lo >= -3037000499;
+        affirm a.hi <= 3037000499;
+        affirm b.lo >= -3037000499;
+        affirm b.hi <= 3037000499;
+        affirm rangeContains(a, x);
+        affirm rangeContains(b, y);
+    }]
+    [{ affirm -9223372036854775807 - 1 <= x * y; affirm x * y <= 9223372036854775807; }]
+{
+    affirm x >= -3037000499;
+    affirm x <= 3037000499;
+    affirm y >= -3037000499;
+    affirm y <= 3037000499;
+    ghost p = x * y;
+    affirm p >= -9223372036854775807 - 1;
+    affirm p <= 9223372036854775807;
+    return 0;
+};
+
+ghost fn lemmaMulConst0Sound(a: ArithRange, x: Int, y: Int) -> Int
+    [{ affirm gConst(a, 0); affirm rangeContains(a, x); }]
+    [{ affirm -9223372036854775807 - 1 <= x * y; affirm x * y <= 9223372036854775807; }]
+{
+    affirm x = 0;
+    return 0;
+};
+
+ghost fn lemmaMulConst1Sound(a: ArithRange, x: Int, y: Int) -> Int
+    [{
+        affirm gConst(a, 1);
+        affirm rangeContains(a, x);
+        affirm -9223372036854775807 - 1 <= y;
+        affirm y <= 9223372036854775807;
+    }]
+    [{ affirm -9223372036854775807 - 1 <= x * y; affirm x * y <= 9223372036854775807; }]
+{
+    affirm x = 1;
+    return 0;
+};
+
+ghost fn lemmaMulConst2Sound(a: ArithRange, b: ArithRange, x: Int, y: Int) -> Int
+    [{
+        affirm gConst(a, 2);
+        affirm gInHalf(b);
+        affirm rangeContains(a, x);
+        affirm rangeContains(b, y);
+    }]
+    [{ affirm -9223372036854775807 - 1 <= x * y; affirm x * y <= 9223372036854775807; }]
+{
+    affirm x = 2;
+    affirm y >= -4611686018427387900;
+    affirm y <= 4611686018427387900;
+    return 0;
+};
+
+ghost fn lemmaMulConst0RightSound(b: ArithRange, x: Int, y: Int) -> Int
+    [{ affirm gConst(b, 0); affirm rangeContains(b, y); }]
+    [{ affirm -9223372036854775807 - 1 <= x * y; affirm x * y <= 9223372036854775807; }]
+{
+    affirm y = 0;
+    return 0;
+};
+
+ghost fn lemmaMulConst1RightSound(b: ArithRange, x: Int, y: Int) -> Int
+    [{
+        affirm gConst(b, 1);
+        affirm rangeContains(b, y);
+        affirm -9223372036854775807 - 1 <= x;
+        affirm x <= 9223372036854775807;
+    }]
+    [{ affirm -9223372036854775807 - 1 <= x * y; affirm x * y <= 9223372036854775807; }]
+{
+    affirm y = 1;
+    return 0;
+};
+
+ghost fn lemmaMulConst2RightSound(a: ArithRange, b: ArithRange, x: Int, y: Int) -> Int
+    [{
+        affirm gConst(b, 2);
+        affirm gInHalf(a);
+        affirm rangeContains(a, x);
+        affirm rangeContains(b, y);
+    }]
+    [{ affirm -9223372036854775807 - 1 <= x * y; affirm x * y <= 9223372036854775807; }]
+{
+    affirm y = 2;
+    affirm x >= -4611686018427387900;
+    affirm x <= 4611686018427387900;
+    return 0;
+};
+
+ghost fn lemmaSafeMulSound(a: ArithRange, b: ArithRange, x: Int, y: Int) -> Int
+    [{
+        affirm safeMulKind(a, b) > 0;
+        affirm rangeContains(a, x);
+        affirm rangeContains(b, y);
+        affirm -9223372036854775807 - 1 <= x;
+        affirm x <= 9223372036854775807;
+        affirm -9223372036854775807 - 1 <= y;
+        affirm y <= 9223372036854775807;
+    }]
+    [{ affirm -9223372036854775807 - 1 <= x * y; affirm x * y <= 9223372036854775807; }]
+{
+    ghost k = safeMulKind(a, b);
+    if k <= 1 {
+        affirm k = 1;
+        ghost d = lemmaMulConst0Sound(a, x, y);
+        return 0;
+    };
+    if k <= 2 {
+        affirm k = 2;
+        ghost d = lemmaMulConst0RightSound(b, x, y);
+        return 0;
+    };
+    if k <= 3 {
+        affirm k = 3;
+        ghost d = lemmaMulConst1Sound(a, x, y);
+        return 0;
+    };
+    if k <= 4 {
+        affirm k = 4;
+        ghost d = lemmaMulConst1RightSound(b, x, y);
+        return 0;
+    };
+    if k <= 5 {
+        affirm k = 5;
+        ghost d1 = gInMul(a);
+        ghost d2 = gInMul(b);
+        ghost d3 = lemmaMulSafeBounds(a, b, x, y);
+        return 0;
+    };
+    if k <= 6 {
+        affirm k = 6;
+        ghost d = lemmaMulConst2RightSound(a, b, x, y);
+        return 0;
+    };
+    affirm k = 7;
+    ghost d = lemmaMulConst2Sound(a, b, x, y);
+    return 0;
+};
+
+ghost fn lemmaDivNonNegSound(x: Int, y: Int, aHi: Int) -> Int
+    [{
+        affirm x >= 0;
+        affirm x <= aHi;
+        affirm y >= 1;
+    }]
+    [{
+        affirm x / y >= 0;
+        affirm x / y <= x;
+        affirm x / y <= aHi;
+    }]
+{
+    ghost q = x / y;
+    affirm q >= 0;
+    affirm q <= x;
+    return 0;
+};
+
+ghost fn lemmaModRangeSound(a: ArithRange, b: ArithRange, out: ArithRange, x: Int, y: Int) -> Int
+    [{
+        affirm b.lo >= 1 => out.lo = 0;
+        affirm b.lo >= 1 && a.lo < 0 => out.hi = b.hi - 1;
+        affirm b.lo >= 1 && a.lo >= 0 && a.hi < b.hi - 1 => out.hi = a.hi;
+        affirm b.lo >= 1 && a.lo >= 0 && a.hi >= b.hi - 1 => out.hi = b.hi - 1;
+        affirm b.lo < 1 => out.lo = -9223372036854775807 - 1;
+        affirm b.lo < 1 => out.hi = 9223372036854775807;
+        affirm rangeContains(a, x);
+        affirm rangeContains(b, y);
+        affirm y >= 1;
+    }]
+    [{ affirm b.lo >= 1 => out.lo <= x % y; affirm b.lo >= 1 => x % y <= b.hi - 1; }]
+{
+    ghost r = x % y;
+    affirm r >= 0;
+    affirm r < y;
+    return 0;
+};
+
+ghost fn lemmaFoldEqSound(ra: ArithRange, rb: ArithRange, folded: Int, x: Int, y: Int) -> Int
+    [{
+        affirm folded = 2 => ra.lo = ra.hi;
+        affirm folded = 2 => rb.lo = rb.hi;
+        affirm folded = 2 => ra.lo = rb.lo;
+        affirm folded = 1 => disjointRanges(ra, rb);
+        affirm rangeContains(ra, x);
+        affirm rangeContains(rb, y);
+    }]
+    [{ affirm folded = 2 => x = y; affirm folded = 1 => x != y; }]
+{
+    if folded = 2 { affirm x = y; return 0; };
+    if folded = 1 {
+        if ra.hi < rb.lo { affirm x != y; return 0; };
+        affirm rb.hi < ra.lo;
+        affirm x != y;
+        return 0;
+    };
+    return 0;
+};
+
+ghost fn lemmaFoldLtSound(ra: ArithRange, rb: ArithRange, folded: Int, x: Int, y: Int) -> Int
+    [{
+        affirm folded = 2 => ra.hi < rb.lo;
+        affirm folded = 1 => ra.lo >= rb.hi;
+        affirm rangeContains(ra, x);
+        affirm rangeContains(rb, y);
+    }]
+    [{ affirm folded = 2 => x < y; affirm folded = 1 => x >= y; }]
+{
+    return 0;
+};
+
+ghost fn lemmaFoldLtEqSound(ra: ArithRange, rb: ArithRange, folded: Int, x: Int, y: Int) -> Int
+    [{
+        affirm folded = 2 => ra.hi <= rb.lo;
+        affirm folded = 1 => ra.lo > rb.hi;
+        affirm rangeContains(ra, x);
+        affirm rangeContains(rb, y);
+    }]
+    [{ affirm folded = 2 => x <= y; affirm folded = 1 => x > y; }]
+{
+    return 0;
+};
+
+ghost fn lemmaFoldGtSound(ra: ArithRange, rb: ArithRange, folded: Int, x: Int, y: Int) -> Int
+    [{
+        affirm folded = 2 => ra.lo > rb.hi;
+        affirm folded = 1 => ra.hi <= rb.lo;
+        affirm rangeContains(ra, x);
+        affirm rangeContains(rb, y);
+    }]
+    [{ affirm folded = 2 => x > y; affirm folded = 1 => x <= y; }]
+{
+    return 0;
+};
+
+ghost fn lemmaFoldGtEqSound(ra: ArithRange, rb: ArithRange, folded: Int, x: Int, y: Int) -> Int
+    [{
+        affirm folded = 2 => ra.lo >= rb.hi;
+        affirm folded = 1 => ra.hi < rb.lo;
+        affirm rangeContains(ra, x);
+        affirm rangeContains(rb, y);
+    }]
+    [{ affirm folded = 2 => x >= y; affirm folded = 1 => x < y; }]
+{
+    return 0;
+};
+
+ghost fn lemmaRefineAddLtEqSound(rb: ArithRange, addK: Int, baseX: Int, y: Int) -> Int
+    [{
+        affirm addK > 0;
+        affirm rb.hi >= -9223372036854775807 - 1 + addK;
+        affirm rangeContains(rb, y);
+        affirm -9223372036854775807 - 1 <= baseX;
+        affirm -9223372036854775807 - 1 <= baseX + addK;
+        affirm baseX + addK <= 9223372036854775807;
+        affirm baseX + addK <= y;
+    }]
+    [{ affirm rangeContains(ArithRange { lo: -9223372036854775807 - 1, hi: rb.hi - addK }, baseX); }]
+{
+    affirm baseX <= rb.hi - addK;
+    return 0;
 };
 
 struct IntIndex { pub map: List<Int>, pub count: Int };
@@ -231,17 +1550,25 @@ fn opRange(imap: &List<Int>, lo: &List<Int>, hi: &List<Int>, o: &Operand) -> Ari
     };
     slot = intAtDef(imap, opLocalId(o), 0 - 1);
     if slot >= 0 && slot < size(lo) && slot < size(hi) {
-        return ArithRange { lo: get(lo, slot), hi: get(hi, slot) };
+        lv = get(lo, slot);
+        hv = get(hi, slot);
+        if lv <= hv { return ArithRange { lo: lv, hi: hv }; };
     };
     return topRange();
 };
 
 struct BlockEnv { pub lo: List<Int>, pub hi: List<Int> };
 impl Clone for BlockEnv { };
-fn topEnv(nInt: Int) -> BlockEnv [{ affirm nInt >= 0; }] [{}] {
+fn topEnv(nInt: Int) -> BlockEnv
+    [{ affirm nInt >= 0; }]
+    [{ affirm size(return.lo) = nInt; affirm size(return.hi) = nInt; }]
+{
     return BlockEnv { lo: makeInts(nInt, IMinVal), hi: makeInts(nInt, IMaxVal) };
 };
-fn setSlotRange(env: BlockEnv, slot: Int, r: ArithRange) -> BlockEnv [{}] [{}] {
+fn setSlotRange(env: BlockEnv, slot: Int, r: ArithRange) -> BlockEnv
+    [{}]
+    [{ affirm size(return.lo) = size(env.lo); affirm size(return.hi) = size(env.hi); }]
+{
     if slot < 0 || slot >= size(env.lo) || slot >= size(env.hi) { return env; };
     return BlockEnv { lo: safeSetInt(env.lo, slot, r.lo), hi: safeSetInt(env.hi, slot, r.hi) };
 };
@@ -312,23 +1639,8 @@ fn evalRvalueRange(p: &Program, imap: &List<Int>, lo: &List<Int>, hi: &List<Int>
         if bo.op is MirBinOp::Add || bo.op is MirBinOp::AddNsw { return addRange(ra, rb); };
         if bo.op is MirBinOp::Sub || bo.op is MirBinOp::SubNsw { return subRange(ra, rb); };
         if bo.op is MirBinOp::Mul || bo.op is MirBinOp::MulNsw { return mulRange(ra, rb); };
-        if bo.op is MirBinOp::Div || bo.op is MirBinOp::UDiv {
-            if ra.lo >= 0 && rb.lo >= 1 {
-                hiQ = ra.hi;
-                if rb.lo > 1 { hiQ = ra.hi / rb.lo; };
-                return ArithRange { lo: 0, hi: hiQ };
-            };
-            return topRange();
-        };
-        if bo.op is MirBinOp::Mod || bo.op is MirBinOp::URem {
-            if rb.lo >= 1 {
-                hiR = IMaxVal;
-                if rb.hi > 0 { hiR = rb.hi -| 1; };
-                if ra.lo >= 0 && ra.hi < hiR { hiR = ra.hi; };
-                return ArithRange { lo: 0, hi: hiR };
-            };
-            return topRange();
-        };
+        if bo.op is MirBinOp::Div || bo.op is MirBinOp::UDiv { return divRange(ra, rb); };
+        if bo.op is MirBinOp::Mod || bo.op is MirBinOp::URem { return modRange(ra, rb); };
         return topRange();
     };
     if rv is Rvalue::ListOp {
@@ -341,15 +1653,12 @@ fn evalRvalueRange(p: &Program, imap: &List<Int>, lo: &List<Int>, hi: &List<Int>
         if op is MirIntrinsic::BitAnd && size(args) = 2 {
             ra = opRange(imap, lo, hi, &get(args, 0));
             rb = opRange(imap, lo, hi, &get(args, 1));
-            if ra.lo >= 0 && rb.lo >= 0 { return ArithRange { lo: 0, hi: minInt(ra.hi, rb.hi) }; };
-            if rb.lo >= 0 { return ArithRange { lo: 0, hi: rb.hi }; };
-            if ra.lo >= 0 { return ArithRange { lo: 0, hi: ra.hi }; };
-            return topRange();
+            return bitAndRange(ra, rb);
         };
         if op is MirIntrinsic::Lshr && size(args) = 2 {
             rb = opRange(imap, lo, hi, &get(args, 1));
-            if rb.lo >= 1 && rb.lo = rb.hi { return ArithRange { lo: 0, hi: lshrHi(rb.lo) }; };
-            if rb.lo >= 1 { return nonNegRange(); };
+            if rb.lo >= 1 && rb.hi <= 63 && rb.lo = rb.hi { return ArithRange { lo: 0, hi: lshrHi(rb.lo) }; };
+            if rb.lo >= 1 && rb.hi <= 63 { return nonNegRange(); };
             return topRange();
         };
         return topRange();
@@ -359,7 +1668,17 @@ fn evalRvalueRange(p: &Program, imap: &List<Int>, lo: &List<Int>, hi: &List<Int>
 fn isCmpBinOp(op: MirBinOp) -> Bool [{}] [{}] {
     return op is MirBinOp::Eq || op is MirBinOp::NotEq || op is MirBinOp::Lt || op is MirBinOp::LtEq || op is MirBinOp::Gt || op is MirBinOp::GtEq;
 };
-fn negateCmp(op: MirBinOp) -> MirBinOp [{}] [{}] {
+fn negateCmp(op: MirBinOp) -> MirBinOp
+    [{}]
+    [{
+        affirm (op is MirBinOp::Eq) => (return is MirBinOp::NotEq);
+        affirm (op is MirBinOp::NotEq) => (return is MirBinOp::Eq);
+        affirm (op is MirBinOp::Lt) => (return is MirBinOp::GtEq);
+        affirm (op is MirBinOp::LtEq) => (return is MirBinOp::Gt);
+        affirm (op is MirBinOp::Gt) => (return is MirBinOp::LtEq);
+        affirm (op is MirBinOp::GtEq) => (return is MirBinOp::Lt);
+    }]
+{
     if op is MirBinOp::Eq { return MirBinOp::NotEq; };
     if op is MirBinOp::NotEq { return MirBinOp::Eq; };
     if op is MirBinOp::Lt { return MirBinOp::GtEq; };
@@ -368,9 +1687,14 @@ fn negateCmp(op: MirBinOp) -> MirBinOp [{}] [{}] {
     if op is MirBinOp::GtEq { return MirBinOp::Lt; };
     return MirBinOp::Add;
 };
-fn refineSlot(env: BlockEnv, slot: Int, r: ArithRange) -> BlockEnv [{}] [{}] {
+fn refineSlot(env: BlockEnv, slot: Int, r: ArithRange) -> BlockEnv
+    [{}]
+    [{ affirm size(return.lo) = size(env.lo); affirm size(return.hi) = size(env.hi); }]
+{
     if slot < 0 || slot >= size(env.lo) || slot >= size(env.hi) { return env; };
-    cur = ArithRange { lo: get(&env.lo, slot), hi: get(&env.hi, slot) };
+    lv = get(&env.lo, slot);
+    hv = get(&env.hi, slot);
+    cur = if lv <= hv { ArithRange { lo: lv, hi: hv } } else { topRange() };
     m = meetRange(cur, r);
     return BlockEnv { lo: safeSetInt(env.lo, slot, m.lo), hi: safeSetInt(env.hi, slot, m.hi) };
 };
@@ -393,27 +1717,27 @@ fn refineByCmp(env: BlockEnv, imap: &List<Int>, op: MirBinOp, a: &Operand, b: &O
         return e;
     };
     if op is MirBinOp::Lt {
-        if rb.hi > IMinVal { e = refineSlot(e, sa, ArithRange { lo: IMinVal, hi: rb.hi -| 1 }); };
-        if ra.lo < IMaxVal { e = refineSlot(e, sb, ArithRange { lo: ra.lo +| 1, hi: IMaxVal }); };
+        if rb.hi > IMinVal { e = refineSlot(e, sa, ArithRange { lo: IMinVal, hi: rb.hi - 1 }); };
+        if ra.lo < IMaxVal { e = refineSlot(e, sb, ArithRange { lo: ra.lo + 1, hi: IMaxVal }); };
         return e;
     };
     if op is MirBinOp::LtEq {
-        e = refineSlot(e, sa, ArithRange { lo: IMinVal, hi: rb.hi });
-        e = refineSlot(e, sb, ArithRange { lo: ra.lo, hi: IMaxVal });
-        if la >= 0 && la = addDest && addK > 0 && rb.hi >= IMinVal +| addK {
+        if rb.hi >= IMinVal { e = refineSlot(e, sa, ArithRange { lo: IMinVal, hi: rb.hi }); };
+        if ra.lo <= IMaxVal { e = refineSlot(e, sb, ArithRange { lo: ra.lo, hi: IMaxVal }); };
+        if la >= 0 && la = addDest && addK > 0 && rb.hi >= IMinVal + addK {
             sx = intAtDef(imap, addBase, 0 - 1);
-            e = refineSlot(e, sx, ArithRange { lo: IMinVal, hi: rb.hi -| addK });
+            e = refineSlot(e, sx, ArithRange { lo: IMinVal, hi: rb.hi - addK });
         };
         return e;
     };
     if op is MirBinOp::Gt {
-        if ra.hi > IMinVal { e = refineSlot(e, sb, ArithRange { lo: IMinVal, hi: ra.hi -| 1 }); };
-        if rb.lo < IMaxVal { e = refineSlot(e, sa, ArithRange { lo: rb.lo +| 1, hi: IMaxVal }); };
+        if ra.hi > IMinVal { e = refineSlot(e, sb, ArithRange { lo: IMinVal, hi: ra.hi - 1 }); };
+        if rb.lo < IMaxVal { e = refineSlot(e, sa, ArithRange { lo: rb.lo + 1, hi: IMaxVal }); };
         return e;
     };
     if op is MirBinOp::GtEq {
-        e = refineSlot(e, sb, ArithRange { lo: IMinVal, hi: ra.hi });
-        e = refineSlot(e, sa, ArithRange { lo: rb.lo, hi: IMaxVal });
+        if ra.hi >= IMinVal { e = refineSlot(e, sb, ArithRange { lo: IMinVal, hi: ra.hi }); };
+        if rb.lo <= IMaxVal { e = refineSlot(e, sa, ArithRange { lo: rb.lo, hi: IMaxVal }); };
         return e;
     };
     return e;
@@ -421,56 +1745,170 @@ fn refineByCmp(env: BlockEnv, imap: &List<Int>, op: MirBinOp, a: &Operand, b: &O
 
 struct MergeRes { pub env: BlockEnv, pub changed: Bool };
 impl Clone for MergeRes { };
-fn mergeBlockEnv(cur: BlockEnv, inc: &BlockEnv, widen: Bool) -> MergeRes [{}] [{}] {
-    n = size(cur.lo);
-    nlo = cur.lo;
-    nhi = cur.hi;
-    changed = false;
+fn widenLo(clo: Int, ilo: Int, widen: Bool) -> Int
+    [{ affirm ilo < clo; }]
+    [{ affirm return < clo; affirm return <= ilo; }]
+{
+    if widen {
+        if ilo >= 0 { return 0; };
+        if ilo >= IMinVal + 1 { return IMinVal + 1; };
+        if ilo >= IMinVal { return IMinVal; };
+    };
+    return ilo;
+};
+fn widenHi(chi: Int, ihi: Int, widen: Bool) -> Int
+    [{ affirm ihi > chi; }]
+    [{ affirm return > chi; affirm return >= ihi; }]
+{
+    if widen {
+        if ihi <= IMaxVal - 1 { return IMaxVal - 1; };
+        if ihi <= IMaxVal { return IMaxVal; };
+    };
+    return ihi;
+};
+ghost fn snapInts(xs: &List<Int>) -> List<Int>
+    [{}]
+    [{
+        affirm return === *xs;
+        affirm size(return) = size(*xs);
+        affirm forall k in 0..size(*xs): get(return, k) = get(*xs, k);
+    }]
+{
+    return clone(*xs);
+};
+fn mergeLoVec(nlo: List<Int>, incLo: &List<Int>, n: Int, widen: Bool) -> (List<Int>, Bool)
+    [{
+        affirm n >= 0;
+        affirm n <= size(nlo);
+        affirm n <= size(incLo);
+    }]
+    [{
+        affirm size(return.0) = size(nlo);
+        affirm forall k where k >= 0, k < n: get(return.0, k) <= get(nlo, k);
+        affirm forall k where k >= 0, k < n: get(return.0, k) <= get(incLo, k);
+        affirm forall k where k >= 0, k < n: !return.1 => get(incLo, k) >= get(nlo, k);
+    }]
+{
+    ghost origLo = snapInts(&nlo);
+    ch = 0;
     i = 0;
-    while i < n && i < size(nlo) && i < size(nhi) && i < size(inc.lo) && i < size(inc.hi)
-        [{ affirm i >= 0; affirm i <= n; }]
+    while i < n
+        [{
+            affirm i >= 0;
+            affirm i <= n;
+            affirm ch >= 0;
+            affirm size(nlo) = size(origLo);
+            affirm forall k where k >= 0, k < i: get(nlo, k) <= get(origLo, k);
+            affirm forall k where k >= 0, k < i: get(nlo, k) <= get(incLo, k);
+            affirm forall k where k >= i, k < n: get(nlo, k) = get(origLo, k);
+            affirm forall k where k >= 0, k < i, ch = 0: get(incLo, k) >= get(origLo, k);
+        }]
         shrinks n - i
     {
         clo = get(&nlo, i);
-        chi = get(&nhi, i);
-        ilo = get(&inc.lo, i);
-        ihi = get(&inc.hi, i);
-        newLo = clo;
-        newHi = chi;
+        affirm clo = get(origLo, i);
+        ilo = get(incLo, i);
         if ilo < clo {
-            if widen {
-                if ilo >= 0 { newLo = 0; }
-                else if ilo >= IMinVal +| 1 { newLo = IMinVal +| 1; }
-                else { newLo = IMinVal; };
-            } else {
-                newLo = ilo;
-            };
+            newLo = widenLo(clo, ilo, widen);
+            nlo.set(i, newLo);
+            ch = 1;
+            i = i + 1;
+            continue;
         };
-        if ihi > chi {
-            if widen {
-                if ihi <= IMaxVal -| 1 { newHi = IMaxVal -| 1; }
-                else { newHi = IMaxVal; };
-            } else {
-                newHi = ihi;
-            };
-        };
-        if newLo != clo {
-            nlo = safeSetInt(nlo, i, newLo);
-            changed = true;
-        };
-        if newHi != chi {
-            nhi = safeSetInt(nhi, i, newHi);
-            changed = true;
-        };
+        affirm get(incLo, i) >= get(origLo, i);
         i = i + 1;
     };
-    return MergeRes { env: BlockEnv { lo: nlo, hi: nhi }, changed: changed };
+    return (nlo, ch > 0);
 };
-fn mergeEnvWouldChange(cur: &BlockEnv, inc: &BlockEnv) -> Bool [{}] [{}] {
+fn mergeHiVec(nhi: List<Int>, incHi: &List<Int>, n: Int, widen: Bool) -> (List<Int>, Bool)
+    [{
+        affirm n >= 0;
+        affirm n <= size(nhi);
+        affirm n <= size(incHi);
+    }]
+    [{
+        affirm size(return.0) = size(nhi);
+        affirm forall k where k >= 0, k < n: get(return.0, k) >= get(nhi, k);
+        affirm forall k where k >= 0, k < n: get(return.0, k) >= get(incHi, k);
+        affirm forall k where k >= 0, k < n: !return.1 => get(incHi, k) <= get(nhi, k);
+    }]
+{
+    ghost origHi = snapInts(&nhi);
+    ch = 0;
+    i = 0;
+    while i < n
+        [{
+            affirm i >= 0;
+            affirm i <= n;
+            affirm ch >= 0;
+            affirm size(nhi) = size(origHi);
+            affirm forall k where k >= 0, k < i: get(nhi, k) >= get(origHi, k);
+            affirm forall k where k >= 0, k < i: get(nhi, k) >= get(incHi, k);
+            affirm forall k where k >= i, k < n: get(nhi, k) = get(origHi, k);
+            affirm forall k where k >= 0, k < i, ch = 0: get(incHi, k) <= get(origHi, k);
+        }]
+        shrinks n - i
+    {
+        chi = get(&nhi, i);
+        affirm chi = get(origHi, i);
+        ihi = get(incHi, i);
+        if ihi > chi {
+            newHi = widenHi(chi, ihi, widen);
+            nhi.set(i, newHi);
+            ch = 1;
+            i = i + 1;
+            continue;
+        };
+        affirm get(incHi, i) <= get(origHi, i);
+        i = i + 1;
+    };
+    return (nhi, ch > 0);
+};
+fn mergeBlockEnv(cur: BlockEnv, inc: &BlockEnv, widen: Bool) -> MergeRes
+    [{}]
+    [{
+        affirm size(return.env.lo) = size(cur.lo);
+        affirm size(return.env.hi) = size(cur.hi);
+        affirm forall k where k >= 0, k < minInt(size(cur.lo), size(inc.lo)):
+            get(return.env.lo, k) <= get(cur.lo, k);
+        affirm forall k where k >= 0, k < minInt(size(cur.lo), size(inc.lo)):
+            get(return.env.lo, k) <= get(inc.lo, k);
+        affirm forall k where k >= 0, k < minInt(size(cur.hi), size(inc.hi)):
+            get(return.env.hi, k) >= get(cur.hi, k);
+        affirm forall k where k >= 0, k < minInt(size(cur.hi), size(inc.hi)):
+            get(return.env.hi, k) >= get(inc.hi, k);
+        affirm forall k where k >= 0, k < minInt(size(cur.lo), size(inc.lo)):
+            !return.changed => get(inc.lo, k) >= get(cur.lo, k);
+        affirm forall k where k >= 0, k < minInt(size(cur.hi), size(inc.hi)):
+            !return.changed => get(inc.hi, k) <= get(cur.hi, k);
+    }]
+{
+    BlockEnv { lo: curLo, hi: curHi } = cur;
+    nLo = minInt(size(&curLo), size(&inc.lo));
+    nHi = minInt(size(&curHi), size(&inc.hi));
+    (nlo, cLo) = mergeLoVec(curLo, &inc.lo, nLo, widen);
+    (nhi, cHi) = mergeHiVec(curHi, &inc.hi, nHi, widen);
+    if cLo { return MergeRes { env: BlockEnv { lo: nlo, hi: nhi }, changed: true }; };
+    return MergeRes { env: BlockEnv { lo: nlo, hi: nhi }, changed: cHi };
+};
+fn mergeEnvWouldChange(cur: &BlockEnv, inc: &BlockEnv) -> Bool
+    [{}]
+    [{
+        affirm forall k where !return, k >= 0, k < size(cur.lo), k < size(cur.hi), k < size(inc.lo), k < size(inc.hi):
+            get(inc.lo, k) >= get(cur.lo, k);
+        affirm forall k where !return, k >= 0, k < size(cur.lo), k < size(cur.hi), k < size(inc.lo), k < size(inc.hi):
+            get(inc.hi, k) <= get(cur.hi, k);
+    }]
+{
     n = size(cur.lo);
     i = 0;
     while i < n && i < size(cur.lo) && i < size(cur.hi) && i < size(inc.lo) && i < size(inc.hi)
-        [{ affirm i >= 0; affirm i <= n; }]
+        [{
+            affirm i >= 0;
+            affirm i <= n;
+            affirm forall k where k >= 0, k < i: get(inc.lo, k) >= get(cur.lo, k);
+            affirm forall k where k >= 0, k < i: get(inc.hi, k) <= get(cur.hi, k);
+        }]
         shrinks n - i
     {
         if get(&inc.lo, i) < get(&cur.lo, i) { return true; };
@@ -533,6 +1971,14 @@ fn evalOneStmtRange(p: &Program, ii: &IntIndex, nInt: Int, st: &Statement, stOut
     addK = stOut.addK;
     if st is Statement::Assign {
         sa = st as Statement::Assign;
+        if sa.local = cmpLocal || sa.local = opLocalId(&cmpA) || sa.local = opLocalId(&cmpB) {
+            cmpLocal = 0 - 1;
+        };
+        if sa.local = addDest || sa.local = addBase {
+            addDest = 0 - 1;
+            addBase = 0 - 1;
+            addK = 0;
+        };
         slot = intAtDef(&ii.map, sa.local, 0 - 1);
         if slot >= 0 {
             r = evalRvalueRange(p, &ii.map, &cur.lo, &cur.hi, &sa.rv);
@@ -541,9 +1987,10 @@ fn evalOneStmtRange(p: &Program, ii: &IntIndex, nInt: Int, st: &Statement, stOut
                 bo1 = sa.rv as Rvalue::BinaryOp;
                 if (bo1.op is MirBinOp::Add || bo1.op is MirBinOp::AddNsw) && bo1.b is Operand::Const {
                     c1 = (bo1.b as Operand::Const).value;
-                    if c1 is Constant::CInt && (c1 as Constant::CInt).n > 0 {
+                    baseId = opLocalId(&bo1.a);
+                    if c1 is Constant::CInt && (c1 as Constant::CInt).n > 0 && baseId >= 0 && baseId != sa.local && intAtDef(&ii.map, baseId, 0 - 1) >= 0 {
                         addDest = sa.local;
-                        addBase = opLocalId(&bo1.a);
+                        addBase = baseId;
                         addK = (c1 as Constant::CInt).n;
                     };
                 };
@@ -566,6 +2013,14 @@ fn evalOneStmtRange(p: &Program, ii: &IntIndex, nInt: Int, st: &Statement, stOut
         };
     } else if st is Statement::Peek {
         sp = st as Statement::Peek;
+        if sp.local = cmpLocal || sp.local = opLocalId(&cmpA) || sp.local = opLocalId(&cmpB) {
+            cmpLocal = 0 - 1;
+        };
+        if sp.local = addDest || sp.local = addBase {
+            addDest = 0 - 1;
+            addBase = 0 - 1;
+            addK = 0;
+        };
         slot = intAtDef(&ii.map, sp.local, 0 - 1);
         if slot >= 0 {
             r = evalRvalueRange(p, &ii.map, &cur.lo, &cur.hi, &sp.rv);
@@ -573,6 +2028,10 @@ fn evalOneStmtRange(p: &Program, ii: &IntIndex, nInt: Int, st: &Statement, stOut
         };
     } else if st is Statement::AssignRef {
         ar = st as Statement::AssignRef;
+        cmpLocal = 0 - 1;
+        addDest = 0 - 1;
+        addBase = 0 - 1;
+        addK = 0;
         slot = intAtDef(&ii.map, ar.local, 0 - 1);
         if slot >= 0 { cur = setSlotRange(cur, slot, topRange()); };
     };
@@ -628,7 +2087,11 @@ fn analyzeFunctionRanges(p: &Program, f: &Function, ii: &IntIndex, lpos: &List<I
                 pl = get(&f.params, pi);
                 ps = intAtDef(&ii.map, pl, 0 - 1);
                 if ps >= 0 {
-                    entryEnv = setSlotRange(entryEnv, ps, ArithRange { lo: get(*plo, pi), hi: get(*phi, pi) });
+                    pLoV = get(*plo, pi);
+                    pHiV = get(*phi, pi);
+                    if pLoV <= pHiV {
+                        entryEnv = setSlotRange(entryEnv, ps, ArithRange { lo: pLoV, hi: pHiV });
+                    };
                 };
                 pi = pi + 1;
             };
@@ -753,7 +2216,9 @@ fn analyzeFunctionRanges(p: &Program, f: &Function, ii: &IntIndex, lpos: &List<I
                     cname = calleeNameOf(&tc.callee);
                     rRet = topRange();
                     if size(cname.bytes) > 0 && HashMap::contains(&sum.retLo, &cname) {
-                        rRet = ArithRange { lo: HashMap::lookup(&sum.retLo, &cname, IMinVal), hi: HashMap::lookup(&sum.retHi, &cname, IMaxVal) };
+                        rLoV = HashMap::lookup(&sum.retLo, &cname, IMinVal);
+                        rHiV = HashMap::lookup(&sum.retHi, &cname, IMaxVal);
+                        if rLoV <= rHiV { rRet = ArithRange { lo: rLoV, hi: rHiV }; };
                     };
                     nextEnv = setSlotRange(nextEnv, ds, rRet);
                 };
@@ -789,6 +2254,11 @@ fn analyzeFunctionRanges(p: &Program, f: &Function, ii: &IntIndex, lpos: &List<I
         };
     };
 
+    // Unconverged worklist is NOT a valid post-fixpoint: discard partial ranges conservatively.
+    if qHead < size(queue) {
+        return FlowOut { envs: envs, visited: makeBools(nb, false), retRange: topRange(), hasRet: false };
+    };
+
     hasRet = false;
     retR = topRange();
     retSlot = intAtDef(&ii.map, 0, 0 - 1);
@@ -798,26 +2268,11 @@ fn analyzeFunctionRanges(p: &Program, f: &Function, ii: &IntIndex, lpos: &List<I
             if boolAt(&visited, bi) {
                 blk = &get(f.blocks, bi);
                 if (*blk).term is Terminator::Return {
-                    cur = clone(get(&envs, bi));
-                    for st2 in &(*blk).stmts {
-                        if st2 is Statement::Assign {
-                            sa2 = st2 as Statement::Assign;
-                            slot = intAtDef(&ii.map, sa2.local, 0 - 1);
-                            if slot >= 0 {
-                                r = evalRvalueRange(p, &ii.map, &cur.lo, &cur.hi, &sa2.rv);
-                                cur = setSlotRange(cur, slot, r);
-                            };
-                        } else if st2 is Statement::Peek {
-                            sp2 = st2 as Statement::Peek;
-                            slot = intAtDef(&ii.map, sp2.local, 0 - 1);
-                            if slot >= 0 {
-                                r = evalRvalueRange(p, &ii.map, &cur.lo, &cur.hi, &sp2.rv);
-                                cur = setSlotRange(cur, slot, r);
-                            };
-                        };
-                    };
+                    cur = evalBlockStmtsRange(p, ii, nInt, *blk, clone(get(&envs, bi))).cur;
                     if retSlot < size(cur.lo) && retSlot < size(cur.hi) {
-                        rr = ArithRange { lo: get(&cur.lo, retSlot), hi: get(&cur.hi, retSlot) };
+                        rvLo = get(&cur.lo, retSlot);
+                        rvHi = get(&cur.hi, retSlot);
+                        rr = if rvLo <= rvHi { ArithRange { lo: rvLo, hi: rvHi } } else { topRange() };
                         if !hasRet { retR = rr; hasRet = true; } else { retR = joinRange(retR, rr); };
                     };
                 };
@@ -847,27 +2302,48 @@ fn collectAddrTakenOp(o: &Operand, out: HashSet<String>) -> HashSet<String> ~ {
     if o is Operand::Const { oc = o as Operand::Const; return collectAddrTakenConst(&oc.value, out); };
     return out;
 };
-fn collectAddrTakenRv(rv: &Rvalue, out: HashSet<String>) -> HashSet<String> ~ {
+fn collectAddrTakenSteps(steps: &List<RefStep>, out: HashSet<String>) -> HashSet<String> ~ {
     acc = out;
-    if rv is Rvalue::Use { ru = rv as Rvalue::Use; return collectAddrTakenOp(&ru.o, acc); };
-    if rv is Rvalue::Copy { rc = rv as Rvalue::Copy; return collectAddrTakenOp(&rc.o, acc); };
-    if rv is Rvalue::PackClosure {
-        pc = rv as Rvalue::PackClosure;
-        acc = collectAddrTakenOp(&pc.env, acc);
-        acc.insert(clone(pc.thunk));
-        return acc;
-    };
-    if rv is Rvalue::MakeData {
-        md = rv as Rvalue::MakeData;
-        for v in &md.values { acc = collectAddrTakenOp(v, acc); };
-        return acc;
-    };
-    if rv is Rvalue::ListOp {
-        lo = rv as Rvalue::ListOp;
-        for a in &lo.args { acc = collectAddrTakenOp(a, acc); };
-        return acc;
+    for s in steps {
+        if s is RefStep::Index { acc = collectAddrTakenOp(&(s as RefStep::Index).o, acc); };
     };
     return acc;
+};
+fn collectAddrTakenRv(rv: &Rvalue, out: HashSet<String>) -> HashSet<String> ~ {
+    acc = out;
+    match rv {
+        Rvalue::Use { o } => { return collectAddrTakenOp(o, acc); },
+        Rvalue::Copy { o } => { return collectAddrTakenOp(o, acc); },
+        Rvalue::BinaryOp { op: _, a, b } => {
+            acc = collectAddrTakenOp(a, acc);
+            return collectAddrTakenOp(b, acc);
+        },
+        Rvalue::PackClosure { env, defId: _, thunk } => {
+            acc = collectAddrTakenOp(env, acc);
+            acc.insert(clone(thunk));
+            return acc;
+        },
+        Rvalue::MakeData { defId: _, name: _, fields: _, values } => {
+            for v in values { acc = collectAddrTakenOp(v, acc); };
+            return acc;
+        },
+        Rvalue::MakeTuple { values } => {
+            for v in values { acc = collectAddrTakenOp(v, acc); };
+            return acc;
+        },
+        Rvalue::ListOp { op: _, args } => {
+            for a in args { acc = collectAddrTakenOp(a, acc); };
+            return acc;
+        },
+        Rvalue::ReadField { o, defId: _, name: _, field: _ } => { return collectAddrTakenOp(o, acc); },
+        Rvalue::TupleIndex { o, index: _ } => { return collectAddrTakenOp(o, acc); },
+        Rvalue::IsVariant { o, defId: _, name: _ } => { return collectAddrTakenOp(o, acc); },
+        Rvalue::AsVariant { o, defId: _, name: _ } => { return collectAddrTakenOp(o, acc); },
+        Rvalue::Deref { o } => { return collectAddrTakenOp(o, acc); },
+        Rvalue::Borrow { root: _, steps, mutable: _ } => { return collectAddrTakenSteps(steps, acc); },
+        Rvalue::TakeField { local: _, defId: _, name: _, field: _ } => { return acc; },
+        Rvalue::TakeTupleIndex { local: _, index: _ } => { return acc; },
+    };
 };
 fn collectAddrTakenFn(f: &Function, out: HashSet<String>) -> HashSet<String> ~ {
     acc = out;
@@ -875,11 +2351,18 @@ fn collectAddrTakenFn(f: &Function, out: HashSet<String>) -> HashSet<String> ~ {
         for st in &blk.stmts {
             if st is Statement::Assign { sa = st as Statement::Assign; acc = collectAddrTakenRv(&sa.rv, acc); }
             else if st is Statement::Peek { sp = st as Statement::Peek; acc = collectAddrTakenRv(&sp.rv, acc); }
-            else if st is Statement::AssignRef { sr = st as Statement::AssignRef; acc = collectAddrTakenRv(&sr.rv, acc); };
+            else if st is Statement::AssignRef {
+                sr = st as Statement::AssignRef;
+                acc = collectAddrTakenSteps(&sr.steps, acc);
+                acc = collectAddrTakenRv(&sr.rv, acc);
+            };
         };
         if blk.term is Terminator::Call {
             tc = blk.term as Terminator::Call;
             for a in &tc.args { acc = collectAddrTakenOp(a, acc); };
+        } else if blk.term is Terminator::Switch {
+            sw = blk.term as Terminator::Switch;
+            acc = collectAddrTakenOp(&sw.cond, acc);
         };
     };
     return acc;
@@ -1045,7 +2528,12 @@ fn collectSimpleCallArgs(p: &Program, f: &Function, intParamFns: &HashSet<String
 
 struct RewriteFnRes { pub f: Function, pub foldedCmp: Bool };
 impl Clone for RewriteFnRes { };
-fn rewriteArithInFn(p: &Program, f: Function, ii: &IntIndex, fl: &FlowOut) -> RewriteFnRes ~ {
+fn localIsIntType(f: &Function, lpos: &List<Int>, local: Int) -> Bool ~ {
+    lp = intAtDef(lpos, local, 0 - 1);
+    if lp >= 0 && lp < size(&f.locals) { return get(&f.locals, lp).ty is Type::TInt; };
+    return false;
+};
+fn rewriteArithInFn(p: &Program, f: Function, ii: &IntIndex, lpos: &List<Int>, fl: &FlowOut) -> RewriteFnRes ~ {
     nb = size(f.blocks);
     if nb = 0 { return RewriteFnRes { f: f, foldedCmp: false }; };
     outBlocks = [];
@@ -1066,65 +2554,25 @@ fn rewriteArithInFn(p: &Program, f: Function, ii: &IntIndex, fl: &FlowOut) -> Re
                         bo = sa.rv as Rvalue::BinaryOp;
                         ra = opRange(&ii.map, &cur.lo, &cur.hi, &bo.a);
                         rb = opRange(&ii.map, &cur.lo, &cur.hi, &bo.b);
-                        if bo.op is MirBinOp::Add && safeAdd(&ra, &rb) {
+                        destIsInt = localIsIntType(&f, lpos, sa.local);
+                        if destIsInt && bo.op is MirBinOp::Add && safeAdd(ra, rb) {
                             newRv = Rvalue::BinaryOp { op: MirBinOp::AddNsw, a: clone(bo.a), b: clone(bo.b) };
-                        } else if bo.op is MirBinOp::Sub && safeSub(&ra, &rb) {
+                        } else if destIsInt && bo.op is MirBinOp::Sub && safeSub(ra, rb) {
                             newRv = Rvalue::BinaryOp { op: MirBinOp::SubNsw, a: clone(bo.a), b: clone(bo.b) };
-                        } else if bo.op is MirBinOp::Mul && safeMul(&ra, &rb) {
+                        } else if destIsInt && bo.op is MirBinOp::Mul && safeMul(ra, rb) {
                             newRv = Rvalue::BinaryOp { op: MirBinOp::MulNsw, a: clone(bo.a), b: clone(bo.b) };
-                        } else if bo.op is MirBinOp::Div && ra.lo >= 0 && rb.lo >= 1 {
+                        } else if destIsInt && bo.op is MirBinOp::Div && ra.lo >= 0 && rb.lo >= 1 {
                             newRv = Rvalue::BinaryOp { op: MirBinOp::UDiv, a: clone(bo.a), b: clone(bo.b) };
-                        } else if bo.op is MirBinOp::Mod && ra.lo >= 0 && rb.lo >= 1 {
+                        } else if destIsInt && bo.op is MirBinOp::Mod && ra.lo >= 0 && rb.lo >= 1 {
                             newRv = Rvalue::BinaryOp { op: MirBinOp::URem, a: clone(bo.a), b: clone(bo.b) };
                         } else if isCmpBinOp(bo.op) && isIntOperandIdx(&ii.map, &bo.a) && isIntOperandIdx(&ii.map, &bo.b) {
-                            if bo.op is MirBinOp::Eq {
-                                if ra.lo = ra.hi && rb.lo = rb.hi && ra.lo = rb.lo {
-                                    newRv = Rvalue::Use { o: Operand::Const { value: Constant::CBool { b: true } } };
-                                    folded = true;
-                                } else if ra.hi < rb.lo || rb.hi < ra.lo {
-                                    newRv = Rvalue::Use { o: Operand::Const { value: Constant::CBool { b: false } } };
-                                    folded = true;
-                                };
-                            } else if bo.op is MirBinOp::NotEq {
-                                if ra.lo = ra.hi && rb.lo = rb.hi && ra.lo = rb.lo {
-                                    newRv = Rvalue::Use { o: Operand::Const { value: Constant::CBool { b: false } } };
-                                    folded = true;
-                                } else if ra.hi < rb.lo || rb.hi < ra.lo {
-                                    newRv = Rvalue::Use { o: Operand::Const { value: Constant::CBool { b: true } } };
-                                    folded = true;
-                                };
-                            } else if bo.op is MirBinOp::Lt {
-                                if ra.hi < rb.lo {
-                                    newRv = Rvalue::Use { o: Operand::Const { value: Constant::CBool { b: true } } };
-                                    folded = true;
-                                } else if ra.lo >= rb.hi {
-                                    newRv = Rvalue::Use { o: Operand::Const { value: Constant::CBool { b: false } } };
-                                    folded = true;
-                                };
-                            } else if bo.op is MirBinOp::LtEq {
-                                if ra.hi <= rb.lo {
-                                    newRv = Rvalue::Use { o: Operand::Const { value: Constant::CBool { b: true } } };
-                                    folded = true;
-                                } else if ra.lo > rb.hi {
-                                    newRv = Rvalue::Use { o: Operand::Const { value: Constant::CBool { b: false } } };
-                                    folded = true;
-                                };
-                            } else if bo.op is MirBinOp::Gt {
-                                if ra.lo > rb.hi {
-                                    newRv = Rvalue::Use { o: Operand::Const { value: Constant::CBool { b: true } } };
-                                    folded = true;
-                                } else if ra.hi <= rb.lo {
-                                    newRv = Rvalue::Use { o: Operand::Const { value: Constant::CBool { b: false } } };
-                                    folded = true;
-                                };
-                            } else if bo.op is MirBinOp::GtEq {
-                                if ra.lo >= rb.hi {
-                                    newRv = Rvalue::Use { o: Operand::Const { value: Constant::CBool { b: true } } };
-                                    folded = true;
-                                } else if ra.hi < rb.lo {
-                                    newRv = Rvalue::Use { o: Operand::Const { value: Constant::CBool { b: false } } };
-                                    folded = true;
-                                };
+                            fc = foldCmpRange(bo.op, ra, rb);
+                            if fc = 2 {
+                                newRv = Rvalue::Use { o: Operand::Const { value: Constant::CBool { b: true } } };
+                                folded = true;
+                            } else if fc = 1 {
+                                newRv = Rvalue::Use { o: Operand::Const { value: Constant::CBool { b: false } } };
+                                folded = true;
                             };
                         };
                     };
@@ -1158,7 +2606,8 @@ fn rewriteArithInFn(p: &Program, f: Function, ii: &IntIndex, fl: &FlowOut) -> Re
         };
         bi = bi + 1;
     };
-    return RewriteFnRes { f: Function { blocks: outBlocks, ..f }, foldedCmp: folded };
+    f.blocks = outBlocks;
+    return RewriteFnRes { f: f, foldedCmp: folded };
 };
 fn optimizeArithmetic(p: Program, ix: &OptIndex) -> Program ~ {
     // 1. Collect address-taken & @export functions, plus identify Int-param callees
@@ -1194,7 +2643,7 @@ fn optimizeArithmetic(p: Program, ix: &OptIndex) -> Program ~ {
         paramHi: HashMap::new()
     };
     for f in &p.functions {
-        if f.returns is Type::TInt && size(f.blocks) > 0 {
+        if !isExternFn(f) && f.returns is Type::TInt && size(f.blocks) > 0 {
             span = localSpan(&f.locals);
             ii = buildIntIndex(f, span);
             if ii.count > 0 {
@@ -1226,7 +2675,7 @@ fn optimizeArithmetic(p: Program, ix: &OptIndex) -> Program ~ {
             } else {
                 lpos = localPosMap(&f.locals, span);
                 fl = analyzeFunctionRanges(&p, f, &ii, &lpos, &sum, true);
-                rw = rewriteArithInFn(&p, clone(f), &ii, &fl);
+                rw = rewriteArithInFn(&p, clone(f), &ii, &lpos, &fl);
                 if rw.foldedCmp {
                     functions.push(simplifyFunctionCfg(&p, ix, rw.f));
                 } else {
@@ -1242,10 +2691,12 @@ fn optimizeArithmetic(p: Program, ix: &OptIndex) -> Program ~ {
         if iiE.count > 0 {
             lposE = localPosMap(&p.entry.locals, spanE);
             flE = analyzeFunctionRanges(&p, &p.entry, &iiE, &lposE, &sum, false);
-            rwE = rewriteArithInFn(&p, entryOut, &iiE, &flE);
+            rwE = rewriteArithInFn(&p, entryOut, &iiE, &lposE, &flE);
             entryOut = rwE.f;
             if rwE.foldedCmp { entryOut = simplifyFunctionCfg(&p, ix, entryOut); };
         };
     };
-    return Program { functions: functions, entry: entryOut, ..p };
+    p.functions = functions;
+    p.entry = entryOut;
+    return p;
 };
