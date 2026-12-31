@@ -2,7 +2,8 @@
 
 Import the helpers in a test program and call them as statements:
 
-```tersus
+```tersus test:run-eq
+// stdout-exact:
 import std::testing { expect, expectEqual, expectNotEqual, expectOk, expectSome };
 
 fn sample() -> Int ~ {
@@ -39,7 +40,8 @@ to test the skip helper itself.
 
 ## Comparing text, slices and floats
 
-```tersus
+```tersus test:run-eq
+// stdout-exact:
 import std::testing { expectEqualStrings, expectEqualSlices, expectApprox };
 
 text = String::fromStr("hello");
@@ -61,7 +63,8 @@ must be finite and nonnegative. An infinity only matches itself.
 
 ## Temporary directories
 
-```tersus
+```tersus test:run-eq
+// stdout-exact:
 import std::testing { tempDir, expectOk, fail };
 import std::fs { writeStr };
 
@@ -87,7 +90,8 @@ Immediate process exits, including `fail` and `skip`, bypass cleanup.
 
 ## Checking allocations
 
-```tersus
+```tersus test:run-eq
+// stdout-exact:
 import std::testing { Checked, StatsAlloc, expectEqual, expectNoLeaks, expectAllocationCount, expectAllocationBudget };
 
 ck = Checked::new();
@@ -115,7 +119,8 @@ instance to isolate an operation. The budget is a check, not a memory cap.
 
 ## Injecting allocation failures
 
-```tersus
+```tersus test:run-eq
+// stdout-exact:
 import std::testing { FailingAllocator, expect, expectEqual, fail };
 
 allocator = FailingAllocator::new(1);
